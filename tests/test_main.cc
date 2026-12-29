@@ -5,6 +5,8 @@
 #include "js/wasm.h"
 #include "media/jit.h"
 #include "media/jit_dsp.h"
+#include "media/media.h"
+#include "media/player.h"
 #include "net/http2.h"
 #include "net/webcrypto.h"
 #include "net/websocket.h"
@@ -1774,6 +1776,59 @@ void test_rivr_media_jit_and_binary_streaming() {
         CHECK(b.js_engine().eval("window.__xhrAb", &s) && s == "0,1,127,128,254,255");
         CHECK(b.js_engine().eval("window.__mseCodecs", &s) && s == "true,true,true,true,true");
     }
+
+    // 3. End-to-end dual-track MSE playback in MediaElementPlayer with rivr JIT DSP active:
+    //    Video track = H.264 Annex-B (SPS+PPS+IDR I_PCM red frame) + Audio track = Ogg/Opus 48kHz stereo!
+    struct EgW {
+        std::vector<uint8_t> out; uint8_t cur = 0; int n = 0;
+        void put(uint32_t v, int bits) {
+            for (int i = bits - 1; i >= 0; --i) {
+                cur = static_cast<uint8_t>((cur << 1) | ((v >> i) & 1u));
+                if (++n == 8) { out.push_back(cur); cur = 0; n = 0; }
+            }
+        }
+        void ue(uint32_t v) { uint32_t x = v + 1u; int bits = 0; for (uint32_t t = x; t > 1; t >>= 1) ++bits; put(0, bits); put(x, bits + 1); }
+        void se(int32_t v) { ue(v <= 0 ? static_cast<uint32_t>(-2 * v) : static_cast<uint32_t>(2 * v - 1)); }
+        void align() { if (n) { out.push_back(static_cast<uint8_t>(cur << (8 - n))); cur = 0; n = 0; } }
+        std::vector<uint8_t> rbsp() { put(1, 1); align(); return out; }
+    };
+    auto nal = [](uint8_t h, const std::vector<uint8_t>& r) {
+        std::vector<uint8_t> v = {0, 0, 0, 1, h}; int z = 0;
+        for (uint8_t b : r) { if (z == 2 && b <= 3) { v.push_back(3); z = 0; } v.push_back(b); z = (b == 0) ? (z + 1) : 0; }
+        return v;
+    };
+    EgW sps; sps.put(66,8); sps.put(0xC0,8); sps.put(30,8); sps.ue(0); sps.ue(0); sps.ue(0); sps.ue(0); sps.ue(1); sps.put(0,1); sps.ue(0); sps.ue(0); sps.put(1,1); sps.put(1,1); sps.put(0,1); sps.put(0,1);
+    EgW pps; pps.ue(0); pps.ue(0); pps.put(0,1); pps.put(0,1); pps.ue(0); pps.ue(0); pps.ue(0); pps.put(0,1); pps.put(0,2); pps.se(0); pps.se(0); pps.se(0); pps.put(0,1); pps.put(0,1); pps.put(0,1);
+    EgW idr; idr.ue(0); idr.ue(2); idr.ue(0); idr.put(0,4); idr.ue(0); idr.put(0,4); idr.put(0,1); idr.put(0,1); idr.se(0); idr.ue(25); idr.align();
+    for (int i = 0; i < 256; ++i) idr.put(81, 8);
+    for (int i = 0; i < 64; ++i)  idr.put(90, 8);
+    for (int i = 0; i < 64; ++i)  idr.put(240, 8);
+    std::vector<uint8_t> h264_vid;
+    for (auto part : {nal(0x67, sps.rbsp()), nal(0x68, pps.rbsp()), nal(0x65, idr.rbsp())})
+        h264_vid.insert(h264_vid.end(), part.begin(), part.end());
+
+    // Minimal Ogg/Opus audio stream
+    auto ogg_pg = [](uint8_t ht, uint64_t g, uint32_t seq, const std::vector<uint8_t>& pkt) {
+        std::vector<uint8_t> pg = {'O','g','g','S', 0, ht};
+        for (int i = 0; i < 8; ++i) pg.push_back(static_cast<uint8_t>((g >> (8 * i)) & 0xFF));
+        for (int i = 0; i < 4; ++i) pg.push_back(static_cast<uint8_t>((7u >> (8 * i)) & 0xFF));
+        for (int i = 0; i < 4; ++i) pg.push_back(static_cast<uint8_t>((seq >> (8 * i)) & 0xFF));
+        pg.insert(pg.end(), {0,0,0,0, 1, static_cast<uint8_t>(pkt.size())});
+        pg.insert(pg.end(), pkt.begin(), pkt.end());
+        return pg;
+    };
+    std::vector<uint8_t> ogg_opus = ogg_pg(0x02, 0, 0, {'O','p','u','s','H','e','a','d', 1, 2, 0,0, 0x80,0xBB,0,0, 0,0, 0});
+    auto op2 = ogg_pg(0x04, 960, 1, {0xFC, 0x48, 0xA3, 0x19, 0x7E, 0x55, 0xC2, 0x31, 0x88, 0x44});
+    ogg_opus.insert(ogg_opus.end(), op2.begin(), op2.end());
+
+    brwsr::Node vnode;
+    vnode.type = brwsr::NodeType::Element;
+    vnode.tag = "video";
+    brwsr::MediaElementPlayer mp;
+    CHECK(mp.append_bytes(h264_vid.data(), h264_vid.size(), &vnode, "video/mp4; codecs=\"avc1.42E01E\""));
+    CHECK(mp.append_bytes(ogg_opus.data(), ogg_opus.size(), &vnode, "audio/ogg; codecs=\"opus\""));
+    CHECK(mp.decoded_video_frames() >= 1 && mp.decoded_audio_frames() == 960);
+    CHECK(vnode.media_image && vnode.media_image->valid() && vnode.media_image->width == 16 && vnode.media_image->rgba[0] >= 220);
 }
 
 } // namespace
