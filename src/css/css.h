@@ -74,6 +74,7 @@ struct StyleRule {
     std::vector<ComplexSelector> selectors;
     std::vector<Declaration> declarations;
     uint32_t order = 0;
+    std::string layer; // cascade layer name (empty = unlayered)
 };
 
 struct KeyframeStop {
@@ -97,6 +98,7 @@ struct Stylesheet {
     std::vector<StyleRule> rules;
     std::vector<KeyframesRule> keyframes;
     std::vector<FontFaceRule> font_faces;
+    std::vector<std::string> layer_order; // ordered cascade layers (earliest = lowest normal priority)
 };
 
 struct MediaEnv {

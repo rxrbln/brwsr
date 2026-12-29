@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <time.h>
 #include <unordered_set>
 #ifndef BRWSR_KRNL
 #include <atomic>
@@ -292,6 +293,11 @@ bool Browser::load_html(std::string_view html, const Url& base_url) {
     _seen_module_urls.clear();
     _loaded_font_urls.clear();
     _fired_links.clear();
+    _attempted_image_keys.clear();
+    _failed_iframe_keys.clear();
+    _pending_async_images.clear();
+    _http.cancel_pending_async();
+    _initial_load_done = false;
     _total_ext_scripts = 0;
     _dirty_chrome = true;
     _dirty_present = true;
@@ -564,6 +570,7 @@ bool Browser::load_html(std::string_view html, const Url& base_url) {
     update();
     load_iframes();
     collect_media_elements();
+    _initial_load_done = true;
     return true;
 }
 
@@ -762,9 +769,12 @@ void Browser::collect_visible_images() {
 
     std::vector<std::pair<std::string, Url>> img_reqs;
     std::unordered_set<std::string> seen_keys;
+    const size_t total_budget = 192;
     auto queue_img = [&](const std::string& raw, bool eager) {
         if (raw.empty() || _images.find(raw) != _images.end()) return;
+        if (_attempted_image_keys.find(raw) != _attempted_image_keys.end()) return;
         if (!seen_keys.insert(raw).second) return;
+        if (_images.size() + _pending_async_images.size() + img_reqs.size() >= total_budget) return;
         if (!ascii_istarts_with(raw, "data:") && img_reqs.size() >= (eager ? 96u : 64u)) return;
         Url iu = Url::resolve(_current_url, raw);
         if (iu.valid && !is_tracker_host(iu.host))
@@ -806,45 +816,67 @@ void Browser::collect_visible_images() {
     walk(_doc->root.get());
 
     if (img_reqs.empty()) return;
-    std::vector<Url> img_urls;
-    img_urls.reserve(img_reqs.size());
-    for (const auto& kv : img_reqs) img_urls.push_back(kv.second);
-    auto img_res = _http.fetch_batch(img_urls, 8);
-    std::vector<std::shared_ptr<Image>> decoded(img_reqs.size());
+
+    // Mark keys attempted immediately so failed/in-flight URLs never stall future hover/style passes
+    for (const auto& kv : img_reqs) _attempted_image_keys.insert(kv.first);
+
+    // After initial page load in interactive mode, fetch newly discovered remote images asynchronously
+    // so hover/JS DOM updates never block the UI thread on network I/O.
+    std::vector<std::pair<std::string, Url>> sync_reqs;
+    if (_initial_load_done && !_headless) {
+        for (auto& kv : img_reqs) {
+            if (kv.second.scheme == "http" || kv.second.scheme == "https") {
+                uint64_t fid = _http.fetch_async(kv.second, 6, false);
+                _pending_async_images[fid] = kv.first;
+            } else {
+                sync_reqs.push_back(std::move(kv));
+            }
+        }
+    } else {
+        sync_reqs = std::move(img_reqs);
+    }
+
+    if (!sync_reqs.empty()) {
+        std::vector<Url> img_urls;
+        img_urls.reserve(sync_reqs.size());
+        for (const auto& kv : sync_reqs) img_urls.push_back(kv.second);
+        auto img_res = _http.fetch_batch(img_urls, 8);
+        std::vector<std::shared_ptr<Image>> decoded(sync_reqs.size());
 #ifndef BRWSR_KRNL
-    const int nthreads = std::min<int>(8, static_cast<int>(img_reqs.size()));
-    if (nthreads > 1) {
-        std::atomic<size_t> next_idx{0};
-        auto worker = [&]() {
-            for (;;) {
-                size_t i = next_idx.fetch_add(1);
-                if (i >= img_reqs.size()) break;
-                auto it = img_res.find(img_reqs[i].second.str());
+        const int nthreads = std::min<int>(8, static_cast<int>(sync_reqs.size()));
+        if (nthreads > 1) {
+            std::atomic<size_t> next_idx{0};
+            auto worker = [&]() {
+                for (;;) {
+                    size_t i = next_idx.fetch_add(1);
+                    if (i >= sync_reqs.size()) break;
+                    auto it = img_res.find(sync_reqs[i].second.str());
+                    if (it != img_res.end() && it->second.ok() && !it->second.body.empty()) {
+                        auto img = std::make_shared<Image>();
+                        if (decode_image(it->second.body.data(), it->second.body.size(), *img))
+                            decoded[i] = std::move(img);
+                    }
+                }
+            };
+            std::vector<std::thread> pool;
+            pool.reserve(static_cast<size_t>(nthreads));
+            for (int t = 0; t < nthreads; ++t) pool.emplace_back(worker);
+            for (auto& th : pool) th.join();
+        } else
+#endif
+        {
+            for (size_t i = 0; i < sync_reqs.size(); ++i) {
+                auto it = img_res.find(sync_reqs[i].second.str());
                 if (it != img_res.end() && it->second.ok() && !it->second.body.empty()) {
                     auto img = std::make_shared<Image>();
                     if (decode_image(it->second.body.data(), it->second.body.size(), *img))
                         decoded[i] = std::move(img);
                 }
             }
-        };
-        std::vector<std::thread> pool;
-        pool.reserve(static_cast<size_t>(nthreads));
-        for (int t = 0; t < nthreads; ++t) pool.emplace_back(worker);
-        for (auto& th : pool) th.join();
-    } else
-#endif
-    {
-        for (size_t i = 0; i < img_reqs.size(); ++i) {
-            auto it = img_res.find(img_reqs[i].second.str());
-            if (it != img_res.end() && it->second.ok() && !it->second.body.empty()) {
-                auto img = std::make_shared<Image>();
-                if (decode_image(it->second.body.data(), it->second.body.size(), *img))
-                    decoded[i] = std::move(img);
-            }
         }
-    }
-    for (size_t i = 0; i < img_reqs.size(); ++i) {
-        if (decoded[i]) _images[img_reqs[i].first] = std::move(decoded[i]);
+        for (size_t i = 0; i < sync_reqs.size(); ++i) {
+            if (decoded[i]) _images[sync_reqs[i].first] = std::move(decoded[i]);
+        }
     }
     // Sync decoded images onto <img> nodes so CanvasRenderingContext2D.drawImage(img, ...) works
     std::function<void(Node*)> attach_imgs = [&](Node* node) {
@@ -866,6 +898,51 @@ void Browser::collect_visible_images() {
         for (const auto& ch : node->children) attach_imgs(ch.get());
     };
     attach_imgs(_doc->root.get());
+}
+
+bool Browser::drain_async_fetches() {
+    if (_pending_async_images.empty() && !_http.has_pending_async()) return false;
+    std::vector<CompletedFetch> done;
+    if (_http.poll_completed(done) == 0) return false;
+    bool any_new = false;
+    for (auto& cf : done) {
+        auto pit = _pending_async_images.find(cf.id);
+        if (pit == _pending_async_images.end()) continue;
+        std::string raw_key = std::move(pit->second);
+        _pending_async_images.erase(pit);
+        if (cf.response.ok() && !cf.response.body.empty()) {
+            auto img = std::make_shared<Image>();
+            if (decode_image(cf.response.body.data(), cf.response.body.size(), *img) && img->valid()) {
+                _images[raw_key] = std::move(img);
+                any_new = true;
+            }
+        }
+    }
+    if (any_new && _doc && _doc->root) {
+        std::function<void(Node*)> attach_imgs = [&](Node* node) {
+            if (!node) return;
+            if (node->is_element() && node->tag == "img" && !node->media_image) {
+                auto try_attach = [&](std::string_view k) -> bool {
+                    if (k.empty()) return false;
+                    auto it = _images.find(std::string(k));
+                    if (it != _images.end() && it->second && it->second->valid()) {
+                        node->media_image = it->second;
+                        return true;
+                    }
+                    return false;
+                };
+                if (!try_attach(node->attr("data-resolved-src")) && !try_attach(node->attr("src")))
+                    try_attach(node->attr("data-src"));
+            }
+            if (node->shadow_root) attach_imgs(node->shadow_root.get());
+            for (const auto& ch : node->children) attach_imgs(ch.get());
+        };
+        attach_imgs(_doc->root.get());
+        _doc->dirty_layout = true;
+        _doc->dirty_paint = true;
+        _dirty_present = true;
+    }
+    return any_new;
 }
 
 void Browser::run_scripts(Node* root) {
@@ -907,7 +984,7 @@ void Browser::run_scripts(Node* root) {
                                 } else {
                                     Url su = Url::resolve(_current_url, raw_src);
                                     std::string ustr = su.str();
-                                    if (su.valid && !is_tracker_host(su.host) && _total_ext_scripts < 512) {
+                                    if (su.valid && !is_tracker_host(su.host) && _total_ext_scripts < 512 && ext_urls.size() < 32) {
                                         // HTML5 §4.12.1.1 Module Map: deduplicate module script URLs
                                         if (!is_mod || _seen_module_urls.insert(ustr).second) {
                                             slots.push_back({node, false, is_mod, ustr, ustr});
@@ -958,11 +1035,20 @@ void Browser::run_scripts(Node* root) {
         return ran + onload_links.size();
     };
 
-    // Execute initial document scripts, then up to 5 rounds of dynamically inserted <script> elements
-    for (int round = 0; round < 6; ++round) {
+    // Execute initial document scripts, then bounded rounds of dynamically inserted <script> elements
+    auto mono_ms = []() -> int64_t {
+        struct timespec ts{};
+        ::clock_gettime(CLOCK_MONOTONIC, &ts);
+        return static_cast<int64_t>(ts.tv_sec) * 1000 + static_cast<int64_t>(ts.tv_nsec / 1000000);
+    };
+    const int64_t t_start_ms = mono_ms();
+    const bool interactive_tick = _initial_load_done && !_headless;
+    const int max_rounds = interactive_tick ? 3 : 6;
+    for (int round = 0; round < max_rounds; ++round) {
         size_t ran = run_round();
-        _js.tick_timers(20.0);
         if (ran == 0) break;
+        _js.tick_timers(20.0);
+        if (interactive_tick && (mono_ms() - t_start_ms) >= 25) break;
     }
 }
 
@@ -1124,6 +1210,8 @@ void Browser::reset_zoom(bool smooth) {
 
 bool Browser::needs_redraw() const {
     if (_dirty_present || _dirty_chrome) return true;
+    if (_has_active_animations) return true;
+    if (_http.has_pending_async()) return true;
     if (_doc && (_doc->dirty_style || _doc->dirty_layout || _doc->dirty_paint)) return true;
     if (std::fabs(_target_scroll_y - _scroll_y) >= 0.25f) return true;
     if (std::fabs(_target_scroll_x - _scroll_x) >= 0.25f) return true;
@@ -1231,7 +1319,10 @@ bool Browser::tick_frame(bool allow_idle_prerender, float dt_sec) {
     ease_axis(_scroll_x, _target_scroll_x);
     ease_axis(_scroll_y, _target_scroll_y);
 
-    // 4b. Tick CSS @keyframes animations & active <audio>/<video> players
+    // 4b. Drain completed background subresource fetches & tick CSS animations / media players
+    if (drain_async_fetches()) {
+        moved = true;
+    }
     if (tick_css_animations(dt)) {
         moved = true;
     }
@@ -1445,7 +1536,8 @@ void Browser::load_iframes() {
                     if (u.valid && !is_tracker_host(u.host)) {
                         key = "src:" + u.str();
                         auto it = _iframes.find(n->id);
-                        if (it == _iframes.end() || it->second.loaded_key != key) {
+                        if ((it == _iframes.end() || it->second.loaded_key != key) &&
+                            _failed_iframe_keys.find(key) == _failed_iframe_keys.end()) {
                             sub_url = u;
                             if (u.scheme == "about") {
                                 sub_html = "<!doctype html><html><head></head><body></body></html>";
@@ -1484,7 +1576,10 @@ void Browser::load_iframes() {
     for (auto& item : pending) {
         if (item.need_fetch) {
             auto it = fetched_iframes.find(item.sub_url.str());
-            if (it == fetched_iframes.end() || !it->second.ok() || it->second.body.empty()) continue;
+            if (it == fetched_iframes.end() || !it->second.ok() || it->second.body.empty()) {
+                _failed_iframe_keys.insert(item.key);
+                continue;
+            }
             if (it->second.final_url.valid) item.sub_url = it->second.final_url;
             item.sub_html = it->second.body_text();
         }
@@ -1784,6 +1879,7 @@ bool Browser::tick_css_animations(float dt_sec) {
     };
 
     bool any_changed = false;
+    bool any_still_running = false;
     for (auto& kv : _styles) {
         ComputedStyle& st = kv.second;
         if (st.animation_name.empty() || st.animation_duration <= 0.0f) continue;
@@ -1791,12 +1887,23 @@ bool Browser::tick_css_animations(float dt_sec) {
         if (!kr || kr->stops.empty()) continue;
 
         float elapsed = _anim_time_sec - st.animation_delay;
-        if (elapsed < 0.0f) continue;
+        if (elapsed < 0.0f) {
+            any_still_running = true;
+            continue;
+        }
         float cyc = elapsed / st.animation_duration;
-        if (!st.animation_infinite && cyc > st.animation_iterations) cyc = st.animation_iterations;
+        const bool finished = !st.animation_infinite && (cyc >= st.animation_iterations);
+        if (!finished) any_still_running = true;
+        if (finished) cyc = st.animation_iterations;
+
         int iter_idx = static_cast<int>(std::floor(cyc));
         float prog = cyc - std::floor(cyc);
-        if (!st.animation_infinite && cyc >= st.animation_iterations) prog = 1.0f;
+        if (finished) {
+            if (st.animation_iterations >= 1.0f && std::floor(st.animation_iterations) == st.animation_iterations) {
+                iter_idx = static_cast<int>(st.animation_iterations) - 1;
+                prog = 1.0f;
+            }
+        }
         if (st.animation_alternate && (iter_idx & 1)) prog = 1.0f - prog;
 
         // Locate surrounding keyframe stops [s0, s1]
@@ -1812,8 +1919,9 @@ bool Browser::tick_css_animations(float dt_sec) {
         float span = s1->offset - s0->offset;
         float t = (span > 1e-5f) ? std::clamp((prog - s0->offset) / span, 0.0f, 1.0f) : 1.0f;
 
-        auto eval_stop = [&](const KeyframeStop* s, float& op, Color& bg, float& tx, float& ty, float& sx, float& sy,
-                             bool& has_op, bool& has_bg, bool& has_tf) {
+        auto eval_stop = [&](const KeyframeStop* s, float& op, Color& bg, Color& fg,
+                             float& tx, float& ty, float& sx, float& sy, float& rot,
+                             bool& has_op, bool& has_bg, bool& has_fg, bool& has_tf) {
             for (const auto& d : s->declarations) {
                 if (d.property == "opacity") {
                     float v = 1.0f;
@@ -1821,38 +1929,96 @@ bool Browser::tick_css_animations(float dt_sec) {
                 } else if (d.property == "background-color" || d.property == "background") {
                     Color c;
                     if (parse_css_color(d.value, c)) { bg = c; has_bg = true; }
+                } else if (d.property == "color") {
+                    Color c;
+                    if (parse_css_color(d.value, c)) { fg = c; has_fg = true; }
                 } else if (d.property == "transform") {
                     has_tf = true;
                     for (auto tok : split_ws(d.value)) {
-                        if (ascii_istarts_with(tok, "translateX(") && tok.back() == ')') parse_float(tok.substr(11, tok.size() - 12), tx);
-                        else if (ascii_istarts_with(tok, "translateY(") && tok.back() == ')') parse_float(tok.substr(11, tok.size() - 12), ty);
-                        else if (ascii_istarts_with(tok, "scale(") && tok.back() == ')') {
+                        if (ascii_istarts_with(tok, "translateX(") && tok.back() == ')') {
+                            parse_float(tok.substr(11, tok.size() - 12), tx);
+                        } else if (ascii_istarts_with(tok, "translateY(") && tok.back() == ')') {
+                            parse_float(tok.substr(11, tok.size() - 12), ty);
+                        } else if (ascii_istarts_with(tok, "translate(") && tok.back() == ')') {
+                            std::string_view inner = tok.substr(10, tok.size() - 11);
+                            size_t comma = inner.find(',');
+                            if (comma == std::string_view::npos) {
+                                parse_float(inner, tx);
+                            } else {
+                                parse_float(inner.substr(0, comma), tx);
+                                parse_float(inner.substr(comma + 1), ty);
+                            }
+                        } else if (ascii_istarts_with(tok, "scaleX(") && tok.back() == ')') {
+                            parse_float(tok.substr(7, tok.size() - 8), sx);
+                        } else if (ascii_istarts_with(tok, "scaleY(") && tok.back() == ')') {
+                            parse_float(tok.substr(7, tok.size() - 8), sy);
+                        } else if (ascii_istarts_with(tok, "scale(") && tok.back() == ')') {
                             float sc = 1.0f;
                             if (parse_float(tok.substr(6, tok.size() - 7), sc)) sx = sy = sc;
+                        } else if (ascii_istarts_with(tok, "rotate(") && tok.back() == ')') {
+                            float deg = 0.0f;
+                            std::string_view inner = tok.substr(7, tok.size() - 8);
+                            if (parse_float(inner, deg)) {
+                                if (inner.find("turn") != std::string_view::npos) deg *= 360.0f;
+                                else if (inner.find("rad") != std::string_view::npos) deg *= 57.2957795f;
+                                rot = deg;
+                            }
                         }
                     }
                 }
             }
         };
 
-        float op0 = st.opacity, op1 = st.opacity, tx0 = 0, ty0 = 0, tx1 = 0, ty1 = 0, sx0 = 1, sy0 = 1, sx1 = 1, sy1 = 1;
+        float op0 = st.opacity, op1 = st.opacity;
+        float tx0 = 0, ty0 = 0, tx1 = 0, ty1 = 0;
+        float sx0 = 1, sy0 = 1, sx1 = 1, sy1 = 1;
+        float rot0 = 0, rot1 = 0;
         Color bg0 = st.background, bg1 = st.background;
-        bool hop0 = false, hop1 = false, hbg0 = false, hbg1 = false, htf0 = false, htf1 = false;
-        eval_stop(s0, op0, bg0, tx0, ty0, sx0, sy0, hop0, hbg0, htf0);
-        eval_stop(s1, op1, bg1, tx1, ty1, sx1, sy1, hop1, hbg1, htf1);
-        if (hop0 || hop1) { st.opacity = op0 + (op1 - op0) * t; any_changed = true; }
+        Color fg0 = st.color, fg1 = st.color;
+        bool hop0 = false, hop1 = false, hbg0 = false, hbg1 = false, hfg0 = false, hfg1 = false, htf0 = false, htf1 = false;
+        eval_stop(s0, op0, bg0, fg0, tx0, ty0, sx0, sy0, rot0, hop0, hbg0, hfg0, htf0);
+        eval_stop(s1, op1, bg1, fg1, tx1, ty1, sx1, sy1, rot1, hop1, hbg1, hfg1, htf1);
+        auto l8 = [t](uint8_t a, uint8_t b) {
+            return static_cast<uint8_t>(std::clamp(static_cast<int>(std::round(a + (b - a) * t)), 0, 255));
+        };
+        if (hop0 || hop1) {
+            float nop = op0 + (op1 - op0) * t;
+            if (std::fabs(nop - st.opacity) > 1e-4f) { st.opacity = nop; any_changed = true; }
+        }
         if (hbg0 || hbg1) {
-            auto l8 = [t](uint8_t a, uint8_t b) { return static_cast<uint8_t>(std::clamp(static_cast<int>(std::round(a + (b - a) * t)), 0, 255)); };
-            st.background = {l8(bg0.r, bg1.r), l8(bg0.g, bg1.g), l8(bg0.b, bg1.b), l8(bg0.a, bg1.a)};
-            any_changed = true;
+            Color nbg{l8(bg0.r, bg1.r), l8(bg0.g, bg1.g), l8(bg0.b, bg1.b), l8(bg0.a, bg1.a)};
+            if (nbg.r != st.background.r || nbg.g != st.background.g || nbg.b != st.background.b || nbg.a != st.background.a) {
+                st.background = nbg;
+                any_changed = true;
+            }
+        }
+        if (hfg0 || hfg1) {
+            Color nfg{l8(fg0.r, fg1.r), l8(fg0.g, fg1.g), l8(fg0.b, fg1.b), l8(fg0.a, fg1.a)};
+            if (nfg.r != st.color.r || nfg.g != st.color.g || nfg.b != st.color.b || nfg.a != st.color.a) {
+                st.color = nfg;
+                any_changed = true;
+            }
         }
         if (htf0 || htf1) {
-            st.translate_x = Length::px(tx0 + (tx1 - tx0) * t);
-            st.translate_y = Length::px(ty0 + (ty1 - ty0) * t);
-            st.scale_x = sx0 + (sx1 - sx0) * t;
-            st.scale_y = sy0 + (sy1 - sy0) * t;
-            any_changed = true;
+            float ntx = tx0 + (tx1 - tx0) * t;
+            float nty = ty0 + (ty1 - ty0) * t;
+            float nsx = sx0 + (sx1 - sx0) * t;
+            float nsy = sy0 + (sy1 - sy0) * t;
+            float nrot = rot0 + (rot1 - rot0) * t;
+            if (std::fabs(ntx - st.translate_x.value) > 1e-3f || std::fabs(nty - st.translate_y.value) > 1e-3f ||
+                std::fabs(nsx - st.scale_x) > 1e-4f || std::fabs(nsy - st.scale_y) > 1e-4f ||
+                std::fabs(nrot - st.rotate_deg) > 1e-3f) {
+                st.translate_x = Length::px(ntx);
+                st.translate_y = Length::px(nty);
+                st.scale_x = nsx;
+                st.scale_y = nsy;
+                st.rotate_deg = nrot;
+                any_changed = true;
+            }
         }
+    }
+    if (!any_still_running) {
+        _has_active_animations = false;
     }
     if (any_changed) {
         _doc->dirty_layout = true;

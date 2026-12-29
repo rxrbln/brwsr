@@ -59,9 +59,334 @@ inline Color hsl_to_rgba(float h, float s, float l, float a) {
             clamp_u8((b + m) * 255.0f), clamp_u8(std::clamp(a, 0.0f, 1.0f) * 255.0f)};
 }
 
-inline bool parse_css_color(std::string_view raw, Color& out) {
+namespace color_detail {
+
+inline constexpr float kPi = 3.14159265358979323846f;
+
+inline float srgb_to_linear(float c) {
+    float a = std::fabs(c);
+    float lin = (a <= 0.04045f) ? (a / 12.92f) : std::pow((a + 0.055f) / 1.055f, 2.4f);
+    return (c < 0.0f) ? -lin : lin;
+}
+
+inline float linear_to_srgb(float c) {
+    float a = std::fabs(c);
+    float enc = (a <= 0.0031308f) ? (12.92f * a) : (1.055f * std::pow(a, 1.0f / 2.4f) - 0.055f);
+    return (c < 0.0f) ? -enc : enc;
+}
+
+inline Color linear_srgb_to_rgba(float lr, float lg, float lb, float alpha) {
+    float sr = std::clamp(linear_to_srgb(lr), 0.0f, 1.0f);
+    float sg = std::clamp(linear_to_srgb(lg), 0.0f, 1.0f);
+    float sb = std::clamp(linear_to_srgb(lb), 0.0f, 1.0f);
+    return {clamp_u8(sr * 255.0f), clamp_u8(sg * 255.0f),
+            clamp_u8(sb * 255.0f), clamp_u8(std::clamp(alpha, 0.0f, 1.0f) * 255.0f)};
+}
+
+inline float cbrt_compat(float x) {
+    if (x == 0.0f) return 0.0f;
+    return std::copysign(std::pow(std::fabs(x), 1.0f / 3.0f), x);
+}
+
+inline void xyz_d65_to_linear_srgb(float x, float y, float z, float& lr, float& lg, float& lb) {
+    lr =  3.2409699419f * x - 1.5373831776f * y - 0.4986107603f * z;
+    lg = -0.9692436363f * x + 1.8759675015f * y + 0.0415550574f * z;
+    lb =  0.0556300797f * x - 0.2039769589f * y + 1.0569715142f * z;
+}
+
+inline void xyz_d50_to_d65(float x50, float y50, float z50, float& x65, float& y65, float& z65) {
+    x65 =  0.9554734527f * x50 - 0.0230985369f * y50 + 0.0632593087f * z50;
+    y65 = -0.0283697069f * x50 + 1.0099954580f * y50 + 0.0210413990f * z50;
+    z65 =  0.0123140017f * x50 - 0.0205076964f * y50 + 1.3303659366f * z50;
+}
+
+inline Color display_p3_to_rgba(float r, float g, float b, float alpha) {
+    float pr = srgb_to_linear(r);
+    float pg = srgb_to_linear(g);
+    float pb = srgb_to_linear(b);
+    float x = 0.4865709486f * pr + 0.2656676932f * pg + 0.1982172852f * pb;
+    float y = 0.2289745641f * pr + 0.6917385218f * pg + 0.0792869141f * pb;
+    float z = 0.0000000000f * pr + 0.0451133819f * pg + 1.0439443689f * pb;
+    float lr = 0, lg = 0, lb = 0;
+    xyz_d65_to_linear_srgb(x, y, z, lr, lg, lb);
+    return linear_srgb_to_rgba(lr, lg, lb, alpha);
+}
+
+inline Color hwb_to_rgba(float h, float w, float b, float alpha) {
+    if (w + b >= 1.0f) {
+        float gray = std::clamp(w / (w + b), 0.0f, 1.0f);
+        uint8_t g8 = clamp_u8(gray * 255.0f);
+        return {g8, g8, g8, clamp_u8(std::clamp(alpha, 0.0f, 1.0f) * 255.0f)};
+    }
+    Color pure = hsl_to_rgba(h, 1.0f, 0.5f, 1.0f);
+    float scale = 1.0f - w - b;
+    float rr = std::clamp((pure.r / 255.0f) * scale + w, 0.0f, 1.0f);
+    float gg = std::clamp((pure.g / 255.0f) * scale + w, 0.0f, 1.0f);
+    float bb = std::clamp((pure.b / 255.0f) * scale + w, 0.0f, 1.0f);
+    return {clamp_u8(rr * 255.0f), clamp_u8(gg * 255.0f),
+            clamp_u8(bb * 255.0f), clamp_u8(std::clamp(alpha, 0.0f, 1.0f) * 255.0f)};
+}
+
+inline Color oklab_to_rgba(float L, float a, float b, float alpha) {
+    L = std::clamp(L, 0.0f, 1.0f);
+    float l_ = L + 0.3963377774f * a + 0.2158037573f * b;
+    float m_ = L - 0.1055613458f * a - 0.0638541728f * b;
+    float s_ = L - 0.0894841775f * a - 1.2914855480f * b;
+    float l = l_ * l_ * l_;
+    float m = m_ * m_ * m_;
+    float s = s_ * s_ * s_;
+    float lr = +4.0767416621f * l - 3.3077115913f * m + 0.2309699292f * s;
+    float lg = -1.2684380046f * l + 2.6097574011f * m - 0.3413193965f * s;
+    float lb = -0.0041960863f * l - 0.7034186147f * m + 1.7076147010f * s;
+    return linear_srgb_to_rgba(lr, lg, lb, alpha);
+}
+
+inline void rgba_to_oklab(Color c, float& L, float& a, float& b) {
+    float lr = srgb_to_linear(c.r / 255.0f);
+    float lg = srgb_to_linear(c.g / 255.0f);
+    float lb = srgb_to_linear(c.b / 255.0f);
+    float l = 0.4122214708f * lr + 0.5363325363f * lg + 0.0514459929f * lb;
+    float m = 0.2119034982f * lr + 0.6806995451f * lg + 0.1073969566f * lb;
+    float s = 0.0883024619f * lr + 0.2817188376f * lg + 0.6299787005f * lb;
+    float l_ = cbrt_compat(l);
+    float m_ = cbrt_compat(m);
+    float s_ = cbrt_compat(s);
+    L = 0.2104542553f * l_ + 0.7936177850f * m_ - 0.0040720468f * s_;
+    a = 1.9779984951f * l_ - 2.4285922050f * m_ + 0.4505937099f * s_;
+    b = 0.0259040371f * l_ + 0.7827717662f * m_ - 0.8086757660f * s_;
+}
+
+inline Color oklch_to_rgba(float L, float C, float H_deg, float alpha) {
+    C = std::max(0.0f, C);
+    float rad = H_deg * (kPi / 180.0f);
+    return oklab_to_rgba(L, C * std::cos(rad), C * std::sin(rad), alpha);
+}
+
+inline void rgba_to_oklch(Color c, float& L, float& C, float& H_deg, bool& achromatic) {
+    float a = 0.0f, b = 0.0f;
+    rgba_to_oklab(c, L, a, b);
+    C = std::sqrt(a * a + b * b);
+    if (C < 1e-5f) {
+        H_deg = 0.0f;
+        achromatic = true;
+    } else {
+        H_deg = std::atan2(b, a) * (180.0f / kPi);
+        if (H_deg < 0.0f) H_deg += 360.0f;
+        achromatic = false;
+    }
+}
+
+inline Color lab_to_rgba(float L, float a, float b, float alpha) {
+    L = std::clamp(L, 0.0f, 100.0f);
+    constexpr float kKappa = 24389.0f / 27.0f;
+    constexpr float kEpsilon = 216.0f / 24389.0f;
+    float f1 = (L + 16.0f) / 116.0f;
+    float f0 = a / 500.0f + f1;
+    float f2 = f1 - b / 200.0f;
+    float f0_3 = f0 * f0 * f0;
+    float f1_3 = f1 * f1 * f1;
+    float f2_3 = f2 * f2 * f2;
+    float x = (f0_3 > kEpsilon) ? f0_3 : ((116.0f * f0 - 16.0f) / kKappa);
+    float y = (L > kKappa * kEpsilon) ? f1_3 : (L / kKappa);
+    float z = (f2_3 > kEpsilon) ? f2_3 : ((116.0f * f2 - 16.0f) / kKappa);
+    float x50 = x * 0.9642956764f;
+    float y50 = y * 1.0f;
+    float z50 = z * 0.8251046025f;
+    float x65 = 0, y65 = 0, z65 = 0;
+    xyz_d50_to_d65(x50, y50, z50, x65, y65, z65);
+    float lr = 0, lg = 0, lb = 0;
+    xyz_d65_to_linear_srgb(x65, y65, z65, lr, lg, lb);
+    return linear_srgb_to_rgba(lr, lg, lb, alpha);
+}
+
+inline Color lch_to_rgba(float L, float C, float H_deg, float alpha) {
+    C = std::max(0.0f, C);
+    float rad = H_deg * (kPi / 180.0f);
+    return lab_to_rgba(L, C * std::cos(rad), C * std::sin(rad), alpha);
+}
+
+inline void rgba_to_hsl(Color c, float& h, float& s, float& l, bool& achromatic) {
+    float r = c.r / 255.0f, g = c.g / 255.0f, b = c.b / 255.0f;
+    float mx = std::max(r, std::max(g, b));
+    float mn = std::min(r, std::min(g, b));
+    float d = mx - mn;
+    l = 0.5f * (mx + mn);
+    if (d < 1e-6f) {
+        h = 0.0f; s = 0.0f; achromatic = true;
+        return;
+    }
+    achromatic = false;
+    s = d / (1.0f - std::fabs(2.0f * l - 1.0f));
+    if (mx == r) h = 60.0f * std::fmod((g - b) / d, 6.0f);
+    else if (mx == g) h = 60.0f * ((b - r) / d + 2.0f);
+    else h = 60.0f * ((r - g) / d + 4.0f);
+    if (h < 0.0f) h += 360.0f;
+}
+
+inline bool parse_num_strict(std::string_view s, float& out) {
+    s = trim_view(s);
+    if (s.empty()) return false;
+    std::string tmp(s);
+    char* end = nullptr;
+    float v = std::strtof(tmp.c_str(), &end);
+    if (end == tmp.c_str() || *end != '\0' || !std::isfinite(v)) return false;
+    out = v;
+    return true;
+}
+
+inline bool parse_angle(std::string_view tok, float& deg) {
+    tok = trim_view(tok);
+    if (tok.empty()) return false;
+    if (ascii_ieq(tok, "none")) { deg = 0.0f; return true; }
+    float scale = 1.0f;
+    if (tok.size() > 4 && ascii_ieq(tok.substr(tok.size() - 4), "grad")) {
+        tok.remove_suffix(4); scale = 0.9f;
+    } else if (tok.size() > 4 && ascii_ieq(tok.substr(tok.size() - 4), "turn")) {
+        tok.remove_suffix(4); scale = 360.0f;
+    } else if (tok.size() > 3 && ascii_ieq(tok.substr(tok.size() - 3), "deg")) {
+        tok.remove_suffix(3); scale = 1.0f;
+    } else if (tok.size() > 3 && ascii_ieq(tok.substr(tok.size() - 3), "rad")) {
+        tok.remove_suffix(3); scale = 180.0f / kPi;
+    }
+    float v = 0.0f;
+    if (!parse_num_strict(tok, v)) return false;
+    deg = v * scale;
+    return true;
+}
+
+inline bool parse_chan(std::string_view tok, float& val, bool& is_pct) {
+    tok = trim_view(tok);
+    if (tok.empty()) return false;
+    if (ascii_ieq(tok, "none")) { val = 0.0f; is_pct = false; return true; }
+    is_pct = false;
+    if (tok.back() == '%') {
+        is_pct = true;
+        tok.remove_suffix(1);
+    }
+    return parse_num_strict(tok, val);
+}
+
+inline bool parse_alpha(std::string_view tok, float& alpha) {
+    float v = 1.0f;
+    bool pct = false;
+    if (!parse_chan(tok, v, pct)) return false;
+    alpha = std::clamp(pct ? (v * 0.01f) : v, 0.0f, 1.0f);
+    return true;
+}
+
+// Splits a color function body into 3 channel tokens + optional alpha token.
+// Supports both modern CSS Color 4 (`c1 c2 c3 [/ alpha]`) and legacy comma (`c1, c2, c3 [, alpha]`).
+inline bool split_color_args(std::string_view body, bool allow_commas,
+                             std::string_view toks[4], int& count) {
+    body = trim_view(body);
+    if (body.empty()) return false;
+    count = 0;
+
+    size_t slash = body.find('/');
+    size_t comma = body.find(',');
+    if (slash != std::string_view::npos) {
+        if (comma != std::string_view::npos) return false;
+        if (body.find('/', slash + 1) != std::string_view::npos) return false;
+        auto left = split_ws(body.substr(0, slash));
+        auto right = split_ws(body.substr(slash + 1));
+        if (left.size() != 3 || right.size() != 1) return false;
+        toks[0] = left[0]; toks[1] = left[1]; toks[2] = left[2]; toks[3] = right[0];
+        count = 4;
+        return true;
+    }
+    if (comma != std::string_view::npos) {
+        if (!allow_commas) return false;
+        size_t s = 0;
+        while (s <= body.size()) {
+            size_t c = body.find(',', s);
+            std::string_view part = trim_view(c == std::string_view::npos ? body.substr(s) : body.substr(s, c - s));
+            if (part.empty() || count >= 4) return false;
+            toks[count++] = part;
+            if (c == std::string_view::npos) break;
+            s = c + 1;
+        }
+        return count == 3 || count == 4;
+    }
+    auto parts = split_ws(body);
+    if (parts.size() != 3) return false;
+    toks[0] = parts[0]; toks[1] = parts[1]; toks[2] = parts[2];
+    count = 3;
+    return true;
+}
+
+inline std::vector<std::string_view> split_top_level_commas(std::string_view s) {
+    std::vector<std::string_view> out;
+    size_t start = 0;
+    int depth = 0;
+    for (size_t i = 0; i <= s.size(); ++i) {
+        if (i < s.size()) {
+            if (s[i] == '(') ++depth;
+            else if (s[i] == ')' && depth > 0) --depth;
+        }
+        if (i == s.size() || (s[i] == ',' && depth == 0)) {
+            out.push_back(trim_view(s.substr(start, i - start)));
+            start = i + 1;
+        }
+    }
+    return out;
+}
+
+inline std::vector<std::string_view> split_top_level_ws(std::string_view s) {
+    std::vector<std::string_view> out;
+    size_t i = 0, n = s.size();
+    while (i < n) {
+        while (i < n && is_ascii_space(s[i])) ++i;
+        if (i >= n) break;
+        size_t start = i;
+        int depth = 0;
+        while (i < n && (!is_ascii_space(s[i]) || depth > 0)) {
+            if (s[i] == '(') ++depth;
+            else if (s[i] == ')' && depth > 0) --depth;
+            ++i;
+        }
+        out.push_back(s.substr(start, i - start));
+    }
+    return out;
+}
+
+enum class HueMethod : uint8_t { Shorter, Longer, Increasing, Decreasing };
+
+inline float interp_hue(float h1, bool ach1, float h2, bool ach2, float w1, float w2, HueMethod method) {
+    if (ach1 && ach2) return 0.0f;
+    if (ach1) return h2;
+    if (ach2) return h1;
+    h1 = std::fmod(h1, 360.0f); if (h1 < 0.0f) h1 += 360.0f;
+    h2 = std::fmod(h2, 360.0f); if (h2 < 0.0f) h2 += 360.0f;
+    float diff = h2 - h1;
+    switch (method) {
+    case HueMethod::Shorter:
+        if (diff > 180.0f) h1 += 360.0f;
+        else if (diff < -180.0f) h2 += 360.0f;
+        break;
+    case HueMethod::Longer:
+        if (diff > 0.0f && diff < 180.0f) h1 += 360.0f;
+        else if (diff > -180.0f && diff <= 0.0f) h2 += 360.0f;
+        break;
+    case HueMethod::Increasing:
+        if (h2 < h1) h2 += 360.0f;
+        break;
+    case HueMethod::Decreasing:
+        if (h1 < h2) h1 += 360.0f;
+        break;
+    }
+    float h = std::fmod(w1 * h1 + w2 * h2, 360.0f);
+    return (h < 0.0f) ? (h + 360.0f) : h;
+}
+
+inline bool parse_css_color_impl(std::string_view raw, Color& out, const Color* current_color, int depth) {
+    if (depth > 8) return false;
     std::string_view s = trim_view(raw);
     if (s.empty()) return false;
+
+    if (current_color && ascii_ieq(s, "currentColor")) {
+        out = *current_color;
+        return true;
+    }
 
     if (s[0] == '#') {
         std::string_view h = s.substr(1);
@@ -88,53 +413,310 @@ inline bool parse_css_color(std::string_view raw, Color& out) {
         return false;
     }
 
-    auto parse_func_args = [](std::string_view body, float vals[4], bool pct[4], int& count) -> bool {
-        count = 0;
-        size_t i = 0, n = body.size();
-        while (i < n && count < 4) {
-            while (i < n && (is_ascii_space(body[i]) || body[i] == ',' || body[i] == '/')) ++i;
-            if (i >= n) break;
-            size_t start = i;
-            while (i < n && !is_ascii_space(body[i]) && body[i] != ',' && body[i] != '/') ++i;
-            std::string_view tok = body.substr(start, i - start);
-            bool is_pct = false;
-            if (!tok.empty() && tok.back() == '%') {
-                is_pct = true;
-                tok.remove_suffix(1);
-            } else if (tok.size() >= 3 && ascii_ieq(tok.substr(tok.size() - 3), "deg")) {
-                tok.remove_suffix(3);
+    if (s.back() == ')') {
+        size_t open = s.find('(');
+        if (open != std::string_view::npos && open > 0) {
+            int pd = 0;
+            bool wraps = true;
+            for (size_t i = open; i < s.size(); ++i) {
+                if (s[i] == '(') ++pd;
+                else if (s[i] == ')') {
+                    --pd;
+                    if (pd == 0 && i + 1 < s.size()) { wraps = false; break; }
+                }
             }
-            float v = 0.0f;
-            if (!parse_float(tok, v)) return false;
-            vals[count] = v;
-            pct[count] = is_pct;
-            ++count;
+            if (pd != 0) wraps = false;
+            std::string_view fn = wraps ? s.substr(0, open) : std::string_view{};
+            std::string_view body = wraps ? s.substr(open + 1, s.size() - open - 2) : std::string_view{};
+            if (!wraps) fn = {};
+
+            // CSS Color 4: rgb() / rgba() (legacy comma & modern space + / alpha)
+            if (ascii_ieq(fn, "rgb") || ascii_ieq(fn, "rgba")) {
+                std::string_view toks[4];
+                int cnt = 0;
+                if (!split_color_args(body, true, toks, cnt)) return false;
+                float c[3]{}; bool p[3]{};
+                for (int k = 0; k < 3; ++k)
+                    if (!parse_chan(toks[k], c[k], p[k])) return false;
+                float alpha = 1.0f;
+                if (cnt == 4 && !parse_alpha(toks[3], alpha)) return false;
+                auto chan = [](float val, bool is_p) { return clamp_u8(is_p ? val * 2.55f : val); };
+                out = {chan(c[0], p[0]), chan(c[1], p[1]), chan(c[2], p[2]), clamp_u8(alpha * 255.0f)};
+                return true;
+            }
+
+            // CSS Color 4: hsl() / hsla() (legacy comma & modern space + / alpha)
+            if (ascii_ieq(fn, "hsl") || ascii_ieq(fn, "hsla")) {
+                std::string_view toks[4];
+                int cnt = 0;
+                if (!split_color_args(body, true, toks, cnt)) return false;
+                float h = 0.0f, sat = 0.0f, lit = 0.0f;
+                bool ps = false, pl = false;
+                if (!parse_angle(toks[0], h) || !parse_chan(toks[1], sat, ps) || !parse_chan(toks[2], lit, pl))
+                    return false;
+                float alpha = 1.0f;
+                if (cnt == 4 && !parse_alpha(toks[3], alpha)) return false;
+                out = hsl_to_rgba(h, sat * 0.01f, lit * 0.01f, alpha);
+                return true;
+            }
+
+            // CSS Color 4: hwb(H W% B% [/ A])
+            if (ascii_ieq(fn, "hwb")) {
+                std::string_view toks[4];
+                int cnt = 0;
+                if (!split_color_args(body, false, toks, cnt)) return false;
+                float h = 0.0f, w = 0.0f, b = 0.0f;
+                bool pw = false, pb = false;
+                if (!parse_angle(toks[0], h) || !parse_chan(toks[1], w, pw) || !parse_chan(toks[2], b, pb))
+                    return false;
+                float alpha = 1.0f;
+                if (cnt == 4 && !parse_alpha(toks[3], alpha)) return false;
+                out = hwb_to_rgba(h, w * 0.01f, b * 0.01f, alpha);
+                return true;
+            }
+
+            // CSS Color 4: oklab(L a b [/ A])
+            if (ascii_ieq(fn, "oklab")) {
+                std::string_view toks[4];
+                int cnt = 0;
+                if (!split_color_args(body, false, toks, cnt)) return false;
+                float L = 0.0f, a = 0.0f, b = 0.0f;
+                bool pL = false, pa = false, pb = false;
+                if (!parse_chan(toks[0], L, pL) || !parse_chan(toks[1], a, pa) || !parse_chan(toks[2], b, pb))
+                    return false;
+                float alpha = 1.0f;
+                if (cnt == 4 && !parse_alpha(toks[3], alpha)) return false;
+                if (pL) L *= 0.01f;
+                if (pa) a *= 0.004f; // 100% = 0.4
+                if (pb) b *= 0.004f;
+                out = oklab_to_rgba(L, a, b, alpha);
+                return true;
+            }
+
+            // CSS Color 4: oklch(L C H [/ A])
+            if (ascii_ieq(fn, "oklch")) {
+                std::string_view toks[4];
+                int cnt = 0;
+                if (!split_color_args(body, false, toks, cnt)) return false;
+                float L = 0.0f, C = 0.0f, H = 0.0f;
+                bool pL = false, pC = false;
+                if (!parse_chan(toks[0], L, pL) || !parse_chan(toks[1], C, pC) || !parse_angle(toks[2], H))
+                    return false;
+                float alpha = 1.0f;
+                if (cnt == 4 && !parse_alpha(toks[3], alpha)) return false;
+                if (pL) L *= 0.01f;
+                if (pC) C *= 0.004f; // 100% = 0.4
+                out = oklch_to_rgba(L, C, H, alpha);
+                return true;
+            }
+
+            // CSS Color 4: lab(L a b [/ A])
+            if (ascii_ieq(fn, "lab")) {
+                std::string_view toks[4];
+                int cnt = 0;
+                if (!split_color_args(body, false, toks, cnt)) return false;
+                float L = 0.0f, a = 0.0f, b = 0.0f;
+                bool pL = false, pa = false, pb = false;
+                if (!parse_chan(toks[0], L, pL) || !parse_chan(toks[1], a, pa) || !parse_chan(toks[2], b, pb))
+                    return false;
+                float alpha = 1.0f;
+                if (cnt == 4 && !parse_alpha(toks[3], alpha)) return false;
+                if (pa) a *= 1.25f; // 100% = 125
+                if (pb) b *= 1.25f;
+                out = lab_to_rgba(L, a, b, alpha);
+                return true;
+            }
+
+            // CSS Color 4: lch(L C H [/ A])
+            if (ascii_ieq(fn, "lch")) {
+                std::string_view toks[4];
+                int cnt = 0;
+                if (!split_color_args(body, false, toks, cnt)) return false;
+                float L = 0.0f, C = 0.0f, H = 0.0f;
+                bool pL = false, pC = false;
+                if (!parse_chan(toks[0], L, pL) || !parse_chan(toks[1], C, pC) || !parse_angle(toks[2], H))
+                    return false;
+                float alpha = 1.0f;
+                if (cnt == 4 && !parse_alpha(toks[3], alpha)) return false;
+                if (pC) C *= 1.5f; // 100% = 150
+                out = lch_to_rgba(L, C, H, alpha);
+                return true;
+            }
+
+            // CSS Color 4: color(<colorspace> c1 c2 c3 [/ alpha])
+            if (ascii_ieq(fn, "color")) {
+                std::string_view b = trim_view(body);
+                if (b.find(',') != std::string_view::npos) return false;
+                size_t slash = b.find('/');
+                float alpha = 1.0f;
+                std::string_view left = b;
+                if (slash != std::string_view::npos) {
+                    if (b.find('/', slash + 1) != std::string_view::npos) return false;
+                    auto rt = split_ws(b.substr(slash + 1));
+                    if (rt.size() != 1 || !parse_alpha(rt[0], alpha)) return false;
+                    left = b.substr(0, slash);
+                }
+                auto parts = split_ws(left);
+                if (parts.size() != 4) return false;
+                float c[3]{}; bool p[3]{};
+                for (int k = 0; k < 3; ++k) {
+                    if (!parse_chan(parts[k + 1], c[k], p[k])) return false;
+                    if (p[k]) c[k] *= 0.01f;
+                }
+                std::string_view cs = parts[0];
+                if (ascii_ieq(cs, "srgb")) {
+                    out = {clamp_u8(std::clamp(c[0], 0.0f, 1.0f) * 255.0f),
+                           clamp_u8(std::clamp(c[1], 0.0f, 1.0f) * 255.0f),
+                           clamp_u8(std::clamp(c[2], 0.0f, 1.0f) * 255.0f),
+                           clamp_u8(alpha * 255.0f)};
+                    return true;
+                }
+                if (ascii_ieq(cs, "srgb-linear")) {
+                    out = linear_srgb_to_rgba(c[0], c[1], c[2], alpha);
+                    return true;
+                }
+                if (ascii_ieq(cs, "display-p3")) {
+                    out = display_p3_to_rgba(c[0], c[1], c[2], alpha);
+                    return true;
+                }
+                if (ascii_ieq(cs, "xyz") || ascii_ieq(cs, "xyz-d65")) {
+                    float lr = 0, lg = 0, lb = 0;
+                    xyz_d65_to_linear_srgb(c[0], c[1], c[2], lr, lg, lb);
+                    out = linear_srgb_to_rgba(lr, lg, lb, alpha);
+                    return true;
+                }
+                if (ascii_ieq(cs, "xyz-d50")) {
+                    float x65 = 0, y65 = 0, z65 = 0, lr = 0, lg = 0, lb = 0;
+                    xyz_d50_to_d65(c[0], c[1], c[2], x65, y65, z65);
+                    xyz_d65_to_linear_srgb(x65, y65, z65, lr, lg, lb);
+                    out = linear_srgb_to_rgba(lr, lg, lb, alpha);
+                    return true;
+                }
+                return false;
+            }
+
+            // CSS Color 5: light-dark(<light-color>, <dark-color>) -> resolves to <light-color>
+            if (ascii_ieq(fn, "light-dark")) {
+                auto args = split_top_level_commas(body);
+                if (args.size() != 2 || args[0].empty() || args[1].empty()) return false;
+                Color dark_dummy;
+                if (!ascii_ieq(args[1], "currentColor") &&
+                    !parse_css_color_impl(args[1], dark_dummy, current_color, depth + 1))
+                    return false;
+                return parse_css_color_impl(args[0], out, current_color, depth + 1);
+            }
+
+            // CSS Color 5: color-mix(in <space> [<hue-method>], <color1> [<pct1>], <color2> [<pct2>])
+            if (ascii_ieq(fn, "color-mix")) {
+                auto args = split_top_level_commas(body);
+                if (args.size() != 3) return false;
+                auto space_toks = split_ws(args[0]);
+                if (space_toks.size() < 2 || !ascii_ieq(space_toks[0], "in")) return false;
+                std::string_view space = space_toks[1];
+                HueMethod hmethod = HueMethod::Shorter;
+                if (space_toks.size() == 4 && ascii_ieq(space_toks[3], "hue")) {
+                    if (ascii_ieq(space_toks[2], "shorter")) hmethod = HueMethod::Shorter;
+                    else if (ascii_ieq(space_toks[2], "longer")) hmethod = HueMethod::Longer;
+                    else if (ascii_ieq(space_toks[2], "increasing")) hmethod = HueMethod::Increasing;
+                    else if (ascii_ieq(space_toks[2], "decreasing")) hmethod = HueMethod::Decreasing;
+                    else return false;
+                } else if (space_toks.size() != 2) {
+                    return false;
+                }
+
+                auto parse_mix_stop = [&](std::string_view arg, Color& col, float& pct, bool& has_pct) -> bool {
+                    auto toks = split_top_level_ws(arg);
+                    if (toks.empty() || toks.size() > 2) return false;
+                    has_pct = false;
+                    pct = 0.0f;
+                    if (toks.size() == 1) {
+                        return parse_css_color_impl(toks[0], col, current_color, depth + 1);
+                    }
+                    bool p0 = (!toks[0].empty() && toks[0].back() == '%');
+                    bool p1 = (!toks[1].empty() && toks[1].back() == '%');
+                    if (p1 && !p0) {
+                        if (!parse_num_strict(toks[1].substr(0, toks[1].size() - 1), pct)) return false;
+                        has_pct = true;
+                        return parse_css_color_impl(toks[0], col, current_color, depth + 1);
+                    }
+                    if (p0 && !p1) {
+                        if (!parse_num_strict(toks[0].substr(0, toks[0].size() - 1), pct)) return false;
+                        has_pct = true;
+                        return parse_css_color_impl(toks[1], col, current_color, depth + 1);
+                    }
+                    return false;
+                };
+
+                Color c1, c2;
+                float p1 = 0.0f, p2 = 0.0f;
+                bool hp1 = false, hp2 = false;
+                if (!parse_mix_stop(args[1], c1, p1, hp1) || !parse_mix_stop(args[2], c2, p2, hp2))
+                    return false;
+                if (!hp1 && !hp2) { p1 = 50.0f; p2 = 50.0f; }
+                else if (hp1 && !hp2) { p2 = 100.0f - p1; }
+                else if (!hp1 && hp2) { p1 = 100.0f - p2; }
+                if (p1 < 0.0f || p2 < 0.0f || p1 > 100.0f || p2 > 100.0f) return false;
+                float psum = p1 + p2;
+                if (psum <= 1e-6f) return false;
+                float alpha_mult = (psum < 100.0f) ? (psum * 0.01f) : 1.0f;
+                float w1 = p1 / psum;
+                float w2 = p2 / psum;
+
+                float a1 = c1.a / 255.0f;
+                float a2 = c2.a / 255.0f;
+                float a_interp = w1 * a1 + w2 * a2;
+                float a_final = std::clamp(a_interp * alpha_mult, 0.0f, 1.0f);
+                auto mix_premul = [&](float x1, float x2) {
+                    if (a_interp <= 1e-6f) return w1 * x1 + w2 * x2;
+                    return (w1 * x1 * a1 + w2 * x2 * a2) / a_interp;
+                };
+
+                if (ascii_ieq(space, "srgb")) {
+                    float r = std::clamp(mix_premul(c1.r / 255.0f, c2.r / 255.0f), 0.0f, 1.0f);
+                    float g = std::clamp(mix_premul(c1.g / 255.0f, c2.g / 255.0f), 0.0f, 1.0f);
+                    float b = std::clamp(mix_premul(c1.b / 255.0f, c2.b / 255.0f), 0.0f, 1.0f);
+                    out = {clamp_u8(r * 255.0f), clamp_u8(g * 255.0f), clamp_u8(b * 255.0f), clamp_u8(a_final * 255.0f)};
+                    return true;
+                }
+                if (ascii_ieq(space, "srgb-linear")) {
+                    float r = mix_premul(srgb_to_linear(c1.r / 255.0f), srgb_to_linear(c2.r / 255.0f));
+                    float g = mix_premul(srgb_to_linear(c1.g / 255.0f), srgb_to_linear(c2.g / 255.0f));
+                    float b = mix_premul(srgb_to_linear(c1.b / 255.0f), srgb_to_linear(c2.b / 255.0f));
+                    out = linear_srgb_to_rgba(r, g, b, a_final);
+                    return true;
+                }
+                if (ascii_ieq(space, "oklab")) {
+                    float L1, ca1, cb1, L2, ca2, cb2;
+                    rgba_to_oklab(c1, L1, ca1, cb1);
+                    rgba_to_oklab(c2, L2, ca2, cb2);
+                    out = oklab_to_rgba(mix_premul(L1, L2), mix_premul(ca1, ca2), mix_premul(cb1, cb2), a_final);
+                    return true;
+                }
+                if (ascii_ieq(space, "oklch")) {
+                    float L1, C1, H1, L2, C2, H2;
+                    bool ach1 = false, ach2 = false;
+                    rgba_to_oklch(c1, L1, C1, H1, ach1);
+                    rgba_to_oklch(c2, L2, C2, H2, ach2);
+                    float L = mix_premul(L1, L2);
+                    float C = mix_premul(C1, C2);
+                    float H = interp_hue(H1, ach1, H2, ach2, w1, w2, hmethod);
+                    out = oklch_to_rgba(L, C, H, a_final);
+                    return true;
+                }
+                if (ascii_ieq(space, "hsl")) {
+                    float h1, s1, l1, h2, s2, l2;
+                    bool ach1 = false, ach2 = false;
+                    rgba_to_hsl(c1, h1, s1, l1, ach1);
+                    rgba_to_hsl(c2, h2, s2, l2, ach2);
+                    float h = interp_hue(h1, ach1, h2, ach2, w1, w2, hmethod);
+                    float sat = mix_premul(s1, s2);
+                    float lit = mix_premul(l1, l2);
+                    out = hsl_to_rgba(h, sat, lit, a_final);
+                    return true;
+                }
+                return false;
+            }
         }
-        return count >= 3;
-    };
-
-    if ((ascii_istarts_with(s, "rgb(") || ascii_istarts_with(s, "rgba(")) && s.back() == ')') {
-        size_t open = s.find('(');
-        float v[4]{};
-        bool p[4]{};
-        int cnt = 0;
-        if (!parse_func_args(s.substr(open + 1, s.size() - open - 2), v, p, cnt)) return false;
-        auto chan = [](float val, bool is_p) { return clamp_u8(is_p ? val * 2.55f : val); };
-        float alpha = (cnt >= 4) ? (p[3] ? v[3] * 0.01f : v[3]) : 1.0f;
-        out = {chan(v[0], p[0]), chan(v[1], p[1]), chan(v[2], p[2]),
-               clamp_u8(std::clamp(alpha, 0.0f, 1.0f) * 255.0f)};
-        return true;
-    }
-
-    if ((ascii_istarts_with(s, "hsl(") || ascii_istarts_with(s, "hsla(")) && s.back() == ')') {
-        size_t open = s.find('(');
-        float v[4]{};
-        bool p[4]{};
-        int cnt = 0;
-        if (!parse_func_args(s.substr(open + 1, s.size() - open - 2), v, p, cnt)) return false;
-        float alpha = (cnt >= 4) ? (p[3] ? v[3] * 0.01f : v[3]) : 1.0f;
-        out = hsl_to_rgba(v[0], v[1] * 0.01f, v[2] * 0.01f, alpha);
-        return true;
     }
 
     struct NamedColor { const char* name; uint8_t r, g, b, a; };
@@ -230,6 +812,16 @@ inline bool parse_css_color(std::string_view raw, Color& out) {
         }
     }
     return false;
+}
+
+} // namespace color_detail
+
+inline bool parse_css_color(std::string_view raw, Color& out) {
+    return color_detail::parse_css_color_impl(raw, out, nullptr, 0);
+}
+
+inline bool parse_css_color_with_current(std::string_view raw, Color current_color, Color& out) {
+    return color_detail::parse_css_color_impl(raw, out, &current_color, 0);
 }
 
 } // namespace brwsr

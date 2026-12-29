@@ -484,9 +484,7 @@ bool eval_supports_condition(std::string_view cond) {
         prop == "position-anchor" || prop == "container-type" || prop == "container-name" ||
         prop == "overflow-clip-margin" || prop == "text-wrap" || prop == "field-sizing")
         return false;
-    if (val.find("color-mix(") != std::string_view::npos || val.find("oklch(") != std::string_view::npos ||
-        val.find("light-dark(") != std::string_view::npos || val.find("subgrid") != std::string_view::npos ||
-        val.find("anchor(") != std::string_view::npos)
+    if (val.find("subgrid") != std::string_view::npos || val.find("anchor(") != std::string_view::npos)
         return false;
     return true;
 }
@@ -543,8 +541,45 @@ std::string expand_nested_selector(std::string_view parent_sel, std::string_view
     return out;
 }
 
+std::string normalize_layer_name(std::string_view raw) {
+    raw = trim_view(raw);
+    if (raw.empty()) return {};
+    std::string out;
+    size_t s = 0;
+    while (s <= raw.size()) {
+        size_t dot = raw.find('.', s);
+        std::string_view seg = trim_view(dot == std::string_view::npos ? raw.substr(s) : raw.substr(s, dot - s));
+        if (seg.empty()) return {};
+        if (!out.empty()) out.push_back('.');
+        out.append(seg);
+        if (dot == std::string_view::npos) break;
+        s = dot + 1;
+    }
+    return out;
+}
+
+// Registers a cascade layer in sheet.layer_order (CSS Cascade L5 §6.4):
+// first declaration fixes a layer's order, and sub-layers ("a.b") precede their parent ("a").
+void register_layer(Stylesheet& sheet, const std::string& full_name) {
+    if (full_name.empty()) return;
+    auto& lo = sheet.layer_order;
+    if (std::find(lo.begin(), lo.end(), full_name) != lo.end()) return;
+    size_t dot = full_name.rfind('.');
+    if (dot != std::string::npos) {
+        std::string parent = full_name.substr(0, dot);
+        register_layer(sheet, parent);
+        auto it = std::find(lo.begin(), lo.end(), parent);
+        if (it != lo.end()) {
+            lo.insert(it, full_name);
+            return;
+        }
+    }
+    lo.push_back(full_name);
+}
+
 void parse_style_block(std::string_view sel_text, std::string_view decl_text,
-                       Stylesheet& sheet, uint32_t& order, const MediaEnv& env, int depth) {
+                       Stylesheet& sheet, uint32_t& order, const MediaEnv& env, int depth,
+                       const std::string& cur_layer) {
     if (depth > 8) return;
     std::string flat_decls;
     std::vector<std::pair<std::string, std::string>> nested_rules;
@@ -607,14 +642,16 @@ void parse_style_block(std::string_view sel_text, std::string_view decl_text,
     rule.selectors = parse_selector_list(sel_text);
     rule.declarations = parse_inline_style(flat_decls);
     rule.order = order++;
+    rule.layer = cur_layer;
     if (!rule.selectors.empty() && !rule.declarations.empty())
         sheet.rules.push_back(std::move(rule));
 
     for (const auto& nr : nested_rules)
-        parse_style_block(nr.first, nr.second, sheet, order, env, depth + 1);
+        parse_style_block(nr.first, nr.second, sheet, order, env, depth + 1, cur_layer);
 }
 
-void parse_rules_into(std::string_view s, Stylesheet& sheet, uint32_t& order, const MediaEnv& env, int depth = 0) {
+void parse_rules_into(std::string_view s, Stylesheet& sheet, uint32_t& order, const MediaEnv& env,
+                      int depth, const std::string& cur_layer, uint32_t& anon_layer_id) {
     if (depth > 8) return;
     size_t i = 0, n = s.size();
     while (i < n) {
@@ -633,8 +670,28 @@ void parse_rules_into(std::string_view s, Stylesheet& sheet, uint32_t& order, co
                 ++i;
             }
             if (i >= n) break;
-            if (s[i] == ';') { ++i; continue; }
             std::string_view prelude = trim_view(s.substr(start, i - start));
+            if (s[i] == ';') {
+                ++i;
+                // CSS Cascade L5: `@layer a, b, c;` statement declaration
+                if (ascii_istarts_with(prelude, "@layer") &&
+                    (prelude.size() == 6 || is_ascii_space(prelude[6]))) {
+                    std::string_view list = trim_view(prelude.substr(6));
+                    size_t p = 0;
+                    while (p <= list.size()) {
+                        size_t comma = list.find(',', p);
+                        std::string nm = normalize_layer_name(
+                            comma == std::string_view::npos ? list.substr(p) : list.substr(p, comma - p));
+                        if (!nm.empty()) {
+                            std::string full = cur_layer.empty() ? std::move(nm) : (cur_layer + "." + nm);
+                            register_layer(sheet, full);
+                        }
+                        if (comma == std::string_view::npos) break;
+                        p = comma + 1;
+                    }
+                }
+                continue;
+            }
             ++i;
             size_t body_start = i;
             int bd = 1;
@@ -650,15 +707,29 @@ void parse_rules_into(std::string_view s, Stylesheet& sheet, uint32_t& order, co
             std::string_view body = s.substr(body_start, (i > body_start ? i - body_start - 1 : 0));
             if (ascii_istarts_with(prelude, "@media")) {
                 if (eval_media_query(prelude.substr(6), env))
-                    parse_rules_into(body, sheet, order, env, depth + 1);
-            } else if (ascii_istarts_with(prelude, "@layer")) {
-                parse_rules_into(body, sheet, order, env, depth + 1);
+                    parse_rules_into(body, sheet, order, env, depth + 1, cur_layer, anon_layer_id);
+            } else if (ascii_istarts_with(prelude, "@layer") &&
+                       (prelude.size() == 6 || is_ascii_space(prelude[6]))) {
+                std::string_view raw_nm = trim_view(prelude.substr(6));
+                if (raw_nm.find(',') == std::string_view::npos) {
+                    std::string sub_nm;
+                    if (raw_nm.empty()) {
+                        sub_nm = "#anon" + std::to_string(anon_layer_id++);
+                    } else {
+                        sub_nm = normalize_layer_name(raw_nm);
+                    }
+                    if (!sub_nm.empty()) {
+                        std::string full = cur_layer.empty() ? std::move(sub_nm) : (cur_layer + "." + sub_nm);
+                        register_layer(sheet, full);
+                        parse_rules_into(body, sheet, order, env, depth + 1, full, anon_layer_id);
+                    }
+                }
             } else if (ascii_istarts_with(prelude, "@supports")) {
                 if (eval_supports_condition(prelude.substr(9)))
-                    parse_rules_into(body, sheet, order, env, depth + 1);
+                    parse_rules_into(body, sheet, order, env, depth + 1, cur_layer, anon_layer_id);
             } else if (ascii_istarts_with(prelude, "@container")) {
                 if (eval_container_query(prelude.substr(10), env))
-                    parse_rules_into(body, sheet, order, env, depth + 1);
+                    parse_rules_into(body, sheet, order, env, depth + 1, cur_layer, anon_layer_id);
             } else if (ascii_istarts_with(prelude, "@keyframes") || ascii_istarts_with(prelude, "@-webkit-keyframes")) {
                 size_t klen = ascii_istarts_with(prelude, "@keyframes") ? 10 : 18;
                 std::string kname(trim_view(prelude.substr(klen)));
@@ -769,7 +840,7 @@ void parse_rules_into(std::string_view s, Stylesheet& sheet, uint32_t& order, co
             else if (c == '}') --bd;
         }
         std::string_view decl_text = s.substr(body_start, (i > body_start ? i - body_start - 1 : 0));
-        parse_style_block(sel_text, decl_text, sheet, order, env, depth);
+        parse_style_block(sel_text, decl_text, sheet, order, env, depth, cur_layer);
     }
 }
 
@@ -1159,7 +1230,8 @@ Stylesheet parse_css(std::string_view css, const MediaEnv& env) {
     Stylesheet sheet;
     std::string clean = strip_comments(css);
     uint32_t order = 0;
-    parse_rules_into(clean, sheet, order, env);
+    uint32_t anon_layer_id = 0;
+    parse_rules_into(clean, sheet, order, env, 0, {}, anon_layer_id);
     return sheet;
 }
 

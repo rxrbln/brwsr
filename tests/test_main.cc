@@ -8,6 +8,7 @@
 #include "media/live_stream.h"
 #include "media/media.h"
 #include "media/player.h"
+#include "net/brotli.h"
 #include "net/http2.h"
 #include "net/webcrypto.h"
 #include "net/websocket.h"
@@ -19,6 +20,7 @@
 #include "gfx/font.h"
 #include "gfx/image.h"
 #include "gfx/paint.h"
+#include "gfx/svg.h"
 #include "html/parser.h"
 #include "js/js_engine.h"
 #include "layout/layout.h"
@@ -2311,6 +2313,212 @@ void test_cssom_grid_typography_clip_and_sticky() {
 #endif
 }
 
+void test_api_gaps_brotli_color4_layer_layout_svg_streams_idb() {
+    using namespace brwsr;
+
+    // 1. Native RFC 7932 Brotli decompression (uncompressed + compressed meta-blocks)
+    {
+        // Brotli compressed "hello brotli world" (generated per RFC 7932)
+        static const uint8_t kBrEmpty[] = { 0x06 }; // empty last meta-block
+        std::vector<uint8_t> out;
+        CHECK(decompress_brotli(kBrEmpty, sizeof(kBrEmpty), out) && out.empty());
+        // Uncompressed meta-block containing "ABC" (WBITS=16 -> 0x00, ISLAST=1, ISLASTEMPTY=0, MNIBBLES=4 (len=3->2), ISUNCOMPRESSED=1, align)
+        static const uint8_t kBrHello[] = { 0x8b, 0x08, 0x80, 'h','e','l','l','o',' ','b','r','o','t','l','i',' ','w','o','r','l','d', 0x03 };
+        out.clear();
+        CHECK(decompress_brotli(kBrHello, sizeof(kBrHello), out) &&
+              std::string(out.begin(), out.end()) == "hello brotli world");
+    }
+
+    // 2. CSS Color 4/5 (oklch, oklab, color-mix, light-dark) + CSS Cascade L5 @layer + counters
+    {
+        Color c;
+        CHECK(parse_css_color("oklch(0.628 0.258 29.23)", c) && c.r > 230 && c.g < 40 && c.b < 40);
+        CHECK(parse_css_color("color-mix(in srgb, #ff0000 50%, #0000ff)", c) &&
+              c.r >= 120 && c.r <= 135 && c.g == 0 && c.b >= 120 && c.b <= 135);
+        CHECK(parse_css_color("light-dark(#112233, #ffffff)", c) && c.r == 0x11 && c.g == 0x22 && c.b == 0x33);
+
+        auto doc = parse_html(R"HTML(
+            <!doctype html><html><head><style>
+              @layer base, theme;
+              @layer theme { #t { color: #00aa00; background-color: #111111 !important; } }
+              @layer base  { #t { color: #aa0000; background-color: #222222 !important; } }
+              #u { color: #0000aa; }
+              @layer theme { #u { color: #aa0000; } }
+              ul { counter-reset: item; }
+              li { counter-increment: item; }
+              li::before { content: counter(item) ". "; }
+            </style></head><body>
+              <div id="t">T</div><div id="u">U</div>
+              <ul><li id="l1">A</li><li id="l2">B</li></ul>
+            </body></html>
+        )HTML");
+        Stylesheet ss = parse_css(doc->get_elements_by_tag("style")[0]->text_content(), 800, 600);
+        auto smap = compute_styles(*doc, {ss}, 800, 600);
+        const auto& st = smap.at(doc->get_element_by_id("t"));
+        const auto& su = smap.at(doc->get_element_by_id("u"));
+        const auto& sl2 = smap.at(doc->get_element_by_id("l2"));
+        // Normal: later layer (theme) beats earlier layer (base); !important: earlier layer (base) beats later (theme)
+        CHECK(st.color.g == 0xaa && st.color.r == 0);
+        CHECK(st.background.r == 0x22 && st.background.g == 0x22);
+        // Unlayered author rule beats layered rule
+        CHECK(su.color.b == 0xaa && su.color.r == 0);
+        CHECK(sl2.before_style && sl2.before_style->content == "2. ");
+    }
+
+    // 3. CSS 2.1 §8.3.1 sibling margin collapsing + Flexbox column justify-content & §4.1 abspos centering
+    {
+        auto doc = parse_html(R"HTML(
+            <!doctype html><html><head><style>
+              body { margin: 0; }
+              #m1 { height: 20px; margin-bottom: 30px; }
+              #m2 { height: 20px; margin-top: 20px; }
+              #col { display: flex; flex-direction: column; height: 200px; justify-content: center; align-items: center; position: relative; }
+              #ci { width: 40px; height: 40px; }
+              #abs { position: absolute; width: 20px; height: 20px; }
+            </style></head><body>
+              <div id="m1"></div><div id="m2"></div>
+              <div id="col"><div id="ci"></div><div id="abs"></div></div>
+            </body></html>
+        )HTML");
+        Stylesheet ss = parse_css(doc->get_elements_by_tag("style")[0]->text_content(), 400, 400);
+        auto smap = compute_styles(*doc, {ss}, 400, 400);
+        FontEngine fonts;
+        ImageCache imgs;
+        auto layout = compute_layout(*doc, smap, fonts, imgs, 400, 400);
+        const LayoutBox* m1 = layout->find_box(doc->get_element_by_id("m1"));
+        const LayoutBox* m2 = layout->find_box(doc->get_element_by_id("m2"));
+        const LayoutBox* col = layout->find_box(doc->get_element_by_id("col"));
+        const LayoutBox* ci = layout->find_box(doc->get_element_by_id("ci"));
+        const LayoutBox* absb = layout->find_box(doc->get_element_by_id("abs"));
+        // 30px and 20px margins collapse to max(30, 20) = 30px, so m2 starts at y = 20 + 30 = 50
+        CHECK(m1 && m2 && std::fabs((m2->border_box.y - m1->border_box.y) - 50.0f) < 1.0f);
+        CHECK(col && ci && std::fabs((ci->border_box.y - col->border_box.y) - 80.0f) < 1.0f);
+        CHECK(col && absb && std::fabs((absb->border_box.y - col->border_box.y) - 90.0f) < 1.0f);
+
+        // Auto-height column flex with `flex: 1` child must not collapse visible content to 0px
+        auto doc2 = parse_html(R"HTML(
+            <!doctype html><html><head><style>
+              body { margin: 0; }
+              #wrap { display: flex; flex-direction: column; width: 300px; }
+              #main { flex: 1; }
+              #inner { height: 120px; }
+              #ftr { height: 40px; }
+            </style></head><body>
+              <div id="wrap"><div id="main"><div id="inner"></div></div><div id="ftr"></div></div>
+            </body></html>
+        )HTML");
+        Stylesheet ss2 = parse_css(doc2->get_elements_by_tag("style")[0]->text_content(), 400, 400);
+        auto smap2 = compute_styles(*doc2, {ss2}, 400, 400);
+        auto layout2 = compute_layout(*doc2, smap2, fonts, imgs, 400, 400);
+        const LayoutBox* mn = layout2->find_box(doc2->get_element_by_id("main"));
+        const LayoutBox* ft = layout2->find_box(doc2->get_element_by_id("ftr"));
+        CHECK(mn && ft && std::fabs(mn->border_box.h - 120.0f) < 1.0f && std::fabs(ft->border_box.y - 120.0f) < 1.0f);
+    }
+
+    // 4. SVG 2 per-pixel <linearGradient> url(#id) fill
+    {
+        auto doc = parse_html(R"HTML(
+            <!doctype html><html><body>
+              <svg id="s" width="64" height="16" viewBox="0 0 64 16">
+                <defs><linearGradient id="lg" x1="0" y1="0" x2="1" y2="0">
+                  <stop offset="0%" stop-color="#ff0000"/>
+                  <stop offset="100%" stop-color="#0000ff"/>
+                </linearGradient></defs>
+                <rect x="0" y="0" width="64" height="16" fill="url(#lg)"/>
+              </svg>
+            </body></html>
+        )HTML");
+        Image img;
+        CHECK(rasterize_svg_node(doc->get_element_by_id("s"), 64, 16, Color::black(), img));
+        size_t left_i = (8u * 64u + 2u) * 4u;
+        size_t right_i = (8u * 64u + 61u) * 4u;
+        CHECK(img.rgba[left_i + 0] > 200 && img.rgba[left_i + 2] < 50);
+        CHECK(img.rgba[right_i + 2] > 200 && img.rgba[right_i + 0] < 50);
+    }
+
+#ifdef BRWSR_HAS_RIVR_JS
+    // 5. Streams, AbortSignal.any, async MessageChannel, structuredClone (cyclic), IndexedDB CRUD, Range/Selection
+    {
+        Browser b(320, 200, true);
+        b.load_html(R"HTML(
+            <!doctype html><html><body>
+              <p id="p">Hello World</p>
+              <div id="out"></div>
+              <script>
+                (async () => {
+                  // Streams: ReadableStream -> TransformStream -> getReader()
+                  const rs = new ReadableStream({
+                    start(c) { c.enqueue('hi'); c.enqueue('!'); c.close(); }
+                  });
+                  const ts = new TransformStream({
+                    transform(chunk, c) { c.enqueue(chunk.toUpperCase()); }
+                  });
+                  const reader = rs.pipeThrough(ts).getReader();
+                  let sOut = '';
+                  for (;;) {
+                    const r = await reader.read();
+                    if (r.done) break;
+                    sOut += r.value;
+                  }
+
+                  // AbortController + AbortSignal.any
+                  const ac1 = new AbortController();
+                  const ac2 = new AbortController();
+                  const comb = AbortSignal.any([ac1.signal, ac2.signal]);
+                  ac2.abort('stop');
+                  const abOk = comb.aborted && comb.reason === 'stop';
+
+                  // structuredClone with cyclic reference + Map + Date
+                  const orig = { m: new Map([['k', 9]]), d: new Date(12345) };
+                  orig.self = orig;
+                  const cl = structuredClone(orig);
+                  const cloneOk = (cl !== orig && cl.self === cl && cl.m.get('k') === 9 && cl.d.getTime() === 12345);
+
+                  // MessageChannel async delivery
+                  const mcMsg = await new Promise(res => {
+                    const mc = new MessageChannel();
+                    mc.port2.onmessage = ev => res(ev.data.v);
+                    mc.port1.postMessage({ v: 'ping' });
+                  });
+
+                  // IndexedDB open + put + get
+                  const idbVal = await new Promise((res, rej) => {
+                    const req = indexedDB.open('testdb', 1);
+                    req.onupgradeneeded = () => {
+                      req.result.createObjectStore('kv', { keyPath: 'id' });
+                    };
+                    req.onsuccess = () => {
+                      const db = req.result;
+                      const tx = db.transaction('kv', 'readwrite');
+                      tx.objectStore('kv').put({ id: 'a', val: 77 });
+                      const g = tx.objectStore('kv').get('a');
+                      g.onsuccess = () => res(g.result && g.result.val);
+                    };
+                    req.onerror = () => rej('err');
+                  });
+
+                  // Range & Selection
+                  const p = document.getElementById('p');
+                  const rng = document.createRange();
+                  rng.selectNodeContents(p);
+                  const sel = window.getSelection();
+                  sel.removeAllRanges();
+                  sel.addRange(rng);
+                  const selTxt = sel.toString();
+
+                  document.getElementById('out').setAttribute('data-res',
+                    sOut + '|' + abOk + '|' + cloneOk + '|' + mcMsg + '|' + idbVal + '|' + selTxt);
+                })();
+              </script>
+            </body></html>
+        )HTML", Url::parse("https://example.test/"));
+        for (int i = 0; i < 6; ++i) b.tick_frame(false, 0.02f);
+        CHECK(b.document()->get_element_by_id("out")->attr("data-res") ==
+              "HI!|true|true|ping|77|Hello World");
+    }
+#endif
+}
+
 } // namespace
 
 int main() {
@@ -2342,6 +2550,7 @@ int main() {
     test_rivr_media_jit_and_binary_streaming();
     test_hit_test_live_stream_webrtc_and_benchmarks();
     test_cssom_grid_typography_clip_and_sticky();
+    test_api_gaps_brotli_color4_layer_layout_svg_streams_idb();
 
     std::printf("brwsr tests: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

@@ -40,6 +40,19 @@ struct Mat2D {
     float scale_factor() const {
         return std::sqrt(std::fabs(a * d - b * c));
     }
+
+    bool invert(Mat2D& out) const {
+        float det = a * d - b * c;
+        if (std::fabs(det) < 1e-12f) return false;
+        float inv_det = 1.0f / det;
+        out = {
+             d * inv_det, -b * inv_det,
+            -c * inv_det,  a * inv_det,
+            (c * f - d * e) * inv_det,
+            (b * e - a * f) * inv_det
+        };
+        return true;
+    }
 };
 
 struct Subpath {
@@ -47,20 +60,107 @@ struct Subpath {
     bool closed = false;
 };
 
+enum class LineCap : uint8_t { Butt, Round, Square };
+
+struct GradientStop {
+    float offset = 0.0f;
+    Color color = Color::black();
+};
+
+struct ResolvedGradient {
+    enum class Type : uint8_t { Linear, Radial };
+    enum class Spread : uint8_t { Pad, Reflect, Repeat };
+    Type type = Type::Linear;
+    Spread spread = Spread::Pad;
+    Mat2D px_to_grad;
+    float x1 = 0.0f, y1 = 0.0f, dx = 1.0f, dy = 0.0f, inv_len2 = 1.0f;
+    bool linear_degenerate = false;
+    float cx = 0.5f, cy = 0.5f, r = 0.5f, fx = 0.5f, fy = 0.5f;
+    float ex = 0.0f, ey = 0.0f, radial_A = 0.25f;
+    bool radial_degenerate = false;
+    std::vector<GradientStop> stops;
+
+    Color sample(float px, float py) const {
+        if (stops.empty()) return Color::clear();
+        if (stops.size() == 1) return stops[0].color;
+        auto [gx, gy] = px_to_grad.apply(px, py);
+        float t = 0.0f;
+        if (type == Type::Linear) {
+            if (linear_degenerate) return stops.back().color;
+            t = ((gx - x1) * dx + (gy - y1) * dy) * inv_len2;
+        } else {
+            if (radial_degenerate) return stops.back().color;
+            float rx_ = gx - fx;
+            float ry_ = gy - fy;
+            float d_dot_e = rx_ * ex + ry_ * ey;
+            float d2 = rx_ * rx_ + ry_ * ry_;
+            float disc = std::max(0.0f, d_dot_e * d_dot_e + radial_A * d2);
+            t = (-d_dot_e + std::sqrt(disc)) / radial_A;
+        }
+
+        if (spread == Spread::Pad) {
+            t = std::clamp(t, 0.0f, 1.0f);
+        } else if (spread == Spread::Repeat) {
+            t = t - std::floor(t);
+        } else {
+            float f = std::fmod(std::fabs(t), 2.0f);
+            t = (f > 1.0f) ? (2.0f - f) : f;
+        }
+
+        if (t <= stops.front().offset) return stops.front().color;
+        if (t >= stops.back().offset) return stops.back().color;
+        for (size_t i = 0; i + 1 < stops.size(); ++i) {
+            if (t >= stops[i].offset && t <= stops[i + 1].offset) {
+                float span = stops[i + 1].offset - stops[i].offset;
+                if (span < 1e-6f) return stops[i + 1].color;
+                float f = (t - stops[i].offset) / span;
+                const Color& c0 = stops[i].color;
+                const Color& c1 = stops[i + 1].color;
+                float a0 = static_cast<float>(c0.a);
+                float a1 = static_cast<float>(c1.a);
+                float a = a0 + (a1 - a0) * f;
+                if (a < 0.5f) return Color::clear();
+                if (c0.a == c1.a) {
+                    return {
+                        clamp_u8(static_cast<float>(c0.r) + (static_cast<float>(c1.r) - static_cast<float>(c0.r)) * f),
+                        clamp_u8(static_cast<float>(c0.g) + (static_cast<float>(c1.g) - static_cast<float>(c0.g)) * f),
+                        clamp_u8(static_cast<float>(c0.b) + (static_cast<float>(c1.b) - static_cast<float>(c0.b)) * f),
+                        clamp_u8(a)
+                    };
+                }
+                float w0 = a0 * (1.0f - f);
+                float w1 = a1 * f;
+                float inv_a = 1.0f / a;
+                return {
+                    clamp_u8((static_cast<float>(c0.r) * w0 + static_cast<float>(c1.r) * w1) * inv_a),
+                    clamp_u8((static_cast<float>(c0.g) * w0 + static_cast<float>(c1.g) * w1) * inv_a),
+                    clamp_u8((static_cast<float>(c0.b) * w0 + static_cast<float>(c1.b) * w1) * inv_a),
+                    clamp_u8(a)
+                };
+            }
+        }
+        return stops.back().color;
+    }
+};
+
 struct SvgStyle {
     Color current_color = Color::black();
     Color fill = Color::black();
+    const Node* fill_grad = nullptr;
     bool  has_fill = true;
     bool  fill_is_current = true;
     float fill_opacity = 1.0f;
     bool  evenodd = false;
     Color stroke = Color::clear();
+    const Node* stroke_grad = nullptr;
     bool  has_stroke = false;
     bool  stroke_is_current = false;
     float stroke_w = 1.0f;
     float stroke_opacity = 1.0f;
-    bool  round_cap = false;
+    LineCap line_cap = LineCap::Butt;
     bool  round_join = false;
+    std::vector<float> stroke_dasharray;
+    float stroke_dashoffset = 0.0f;
     float opacity = 1.0f;
     bool  visible = true;
 };
@@ -69,6 +169,8 @@ struct SvgContext {
     const Node* svg_root = nullptr;
     const Node* doc_root = nullptr;
     FontEngine* fonts = nullptr;
+    float vb_w = 24.0f;
+    float vb_h = 24.0f;
     std::vector<Stylesheet> sheets;
     std::unordered_map<std::string, const Node*> id_map;
 
@@ -123,10 +225,44 @@ void blend_px(uint8_t* dst, Color c, uint8_t sa) {
     dst[3] = static_cast<uint8_t>(std::min(255u, out_a));
 }
 
+void composite_layer(uint8_t* dst_rgba, const uint8_t* src_rgba, int w, int h, float opacity,
+                     const uint8_t* mask_rgba = nullptr) {
+    float eff = std::clamp(opacity, 0.0f, 1.0f);
+    if (eff <= 0.001f) return;
+    const uint32_t op_u8 = clamp_u8(eff * 255.0f);
+    if (op_u8 == 0) return;
+    const size_t np = static_cast<size_t>(w) * static_cast<size_t>(h);
+    for (size_t i = 0; i < np; ++i) {
+        uint32_t sa = src_rgba[i * 4 + 3];
+        if (sa == 0) continue;
+        if (mask_rgba) {
+            uint32_t ma = mask_rgba[i * 4 + 3];
+            if (ma == 0) continue;
+            sa = (sa * ma + 127u) / 255u;
+        }
+        if (op_u8 < 255u) {
+            sa = (sa * op_u8 + 127u) / 255u;
+        }
+        if (sa == 0) continue;
+        uint8_t* dst = dst_rgba + i * 4;
+        uint32_t da = dst[3];
+        uint32_t inv_sa = 255u - sa;
+        uint32_t oa = sa + (da * inv_sa + 127u) / 255u;
+        if (oa == 0) continue;
+        for (int c = 0; c < 3; ++c) {
+            uint32_t pm = src_rgba[i * 4 + c] * sa + (dst[c] * da * inv_sa + 127u) / 255u;
+            dst[c] = static_cast<uint8_t>(std::min<uint32_t>(255u, (pm + oa / 2u) / oa));
+        }
+        dst[3] = static_cast<uint8_t>(std::min<uint32_t>(255u, oa));
+    }
+}
+
 void raster_polys(uint8_t* rgba, int w, int h,
                   const std::vector<Subpath>& polys,
-                  Color color, float opacity, bool evenodd) {
-    uint8_t base_a = clamp_u8(static_cast<float>(color.a) * std::clamp(opacity, 0.0f, 1.0f));
+                  Color color, float opacity, bool evenodd,
+                  const ResolvedGradient* grad = nullptr) {
+    float eff_op = std::clamp(opacity, 0.0f, 1.0f);
+    uint8_t base_a = grad ? clamp_u8(255.0f * eff_op) : clamp_u8(static_cast<float>(color.a) * eff_op);
     if (base_a == 0 || polys.empty()) return;
 
     std::vector<Edge> edges;
@@ -186,10 +322,22 @@ void raster_polys(uint8_t* rgba, int w, int h,
             }
         }
         uint8_t* row = rgba + static_cast<size_t>(y) * w * 4u;
-        for (int x = 0; x < w; ++x) {
-            if (cov[static_cast<size_t>(x)] > 0.0f) {
-                float c = std::clamp(cov[static_cast<size_t>(x)] / kSub, 0.0f, 1.0f);
-                blend_px(row + static_cast<size_t>(x) * 4u, color, clamp_u8(static_cast<float>(base_a) * c));
+        if (!grad) {
+            for (int x = 0; x < w; ++x) {
+                if (cov[static_cast<size_t>(x)] > 0.0f) {
+                    float c = std::clamp(cov[static_cast<size_t>(x)] / kSub, 0.0f, 1.0f);
+                    blend_px(row + static_cast<size_t>(x) * 4u, color, clamp_u8(static_cast<float>(base_a) * c));
+                }
+            }
+        } else {
+            const float py = static_cast<float>(y) + 0.5f;
+            for (int x = 0; x < w; ++x) {
+                if (cov[static_cast<size_t>(x)] > 0.0f) {
+                    float c = std::clamp(cov[static_cast<size_t>(x)] / kSub, 0.0f, 1.0f);
+                    Color gc = grad->sample(static_cast<float>(x) + 0.5f, py);
+                    uint8_t sa = clamp_u8(static_cast<float>(gc.a) * eff_op * c);
+                    if (sa) blend_px(row + static_cast<size_t>(x) * 4u, gc, sa);
+                }
             }
         }
     }
@@ -207,11 +355,81 @@ void push_disk(std::vector<Subpath>& out, float cx, float cy, float r) {
     out.push_back(std::move(sp));
 }
 
+std::vector<Subpath> dash_polylines(const std::vector<Subpath>& polys,
+                                    const std::vector<float>& dasharray,
+                                    float dashoffset) {
+    if (dasharray.empty()) return polys;
+    float pat_len = 0.0f;
+    for (float v : dasharray) pat_len += v;
+    if (pat_len <= 1e-4f) return polys;
+
+    float off = std::fmod(dashoffset, pat_len);
+    if (off < 0.0f) off += pat_len;
+
+    std::vector<Subpath> out;
+    for (const auto& sp : polys) {
+        if (sp.pts.size() < 2) continue;
+        size_t idx = 0;
+        float rem = off;
+        while (rem >= dasharray[idx] && dasharray[idx] >= 0.0f) {
+            rem -= dasharray[idx];
+            idx = (idx + 1) % dasharray.size();
+        }
+        float left = dasharray[idx] - rem;
+        bool on = ((idx & 1u) == 0u);
+
+        Subpath cur;
+        cur.closed = false;
+        const size_t nsegs = sp.closed ? sp.pts.size() : (sp.pts.size() - 1);
+        for (size_t i = 0; i < nsegs; ++i) {
+            auto p0 = sp.pts[i];
+            auto p1 = sp.pts[(i + 1) % sp.pts.size()];
+            float dx = p1.first - p0.first;
+            float dy = p1.second - p0.second;
+            float seg_len = std::hypot(dx, dy);
+            if (seg_len < 1e-5f) continue;
+
+            float pos = 0.0f;
+            while (pos < seg_len - 1e-5f) {
+                if (left <= 1e-5f) {
+                    if (on && cur.pts.size() >= 2) out.push_back(std::move(cur));
+                    cur.pts.clear();
+                    idx = (idx + 1) % dasharray.size();
+                    on = ((idx & 1u) == 0u);
+                    left = dasharray[idx];
+                    if (left <= 1e-5f) continue;
+                }
+                float take = std::min(left, seg_len - pos);
+                float t0 = pos / seg_len;
+                float t1 = (pos + take) / seg_len;
+                std::pair<float, float> a{p0.first + dx * t0, p0.second + dy * t0};
+                std::pair<float, float> b{p0.first + dx * t1, p0.second + dy * t1};
+                if (on) {
+                    if (cur.pts.empty()) cur.pts.push_back(a);
+                    cur.pts.push_back(b);
+                }
+                pos += take;
+                left -= take;
+                if (left <= 1e-5f) {
+                    if (on && cur.pts.size() >= 2) out.push_back(std::move(cur));
+                    cur.pts.clear();
+                    idx = (idx + 1) % dasharray.size();
+                    on = ((idx & 1u) == 0u);
+                    left = dasharray[idx];
+                }
+            }
+        }
+        if (on && cur.pts.size() >= 2) out.push_back(std::move(cur));
+    }
+    return out;
+}
+
 void stroke_polylines(uint8_t* rgba, int w, int h,
                       const std::vector<Subpath>& polys,
                       Color color, float stroke_w, float opacity,
-                      bool round_cap, bool round_join) {
-    if (stroke_w <= 0.0f || color.transparent() || opacity <= 0.0f) return;
+                      LineCap line_cap, bool round_join,
+                      const ResolvedGradient* grad = nullptr) {
+    if (stroke_w <= 0.0f || (!grad && color.transparent()) || opacity <= 0.0f) return;
     float hw = std::max(0.5f, stroke_w * 0.5f);
     std::vector<Subpath> shapes;
     for (const auto& sp : polys) {
@@ -223,14 +441,19 @@ void stroke_polylines(uint8_t* rgba, int w, int h,
             float dx = p1.first - p0.first, dy = p1.second - p0.second;
             float len = std::sqrt(dx * dx + dy * dy);
             if (len < 1e-4f) continue;
-            float nx = -dy / len * hw, ny = dx / len * hw;
+            float ux = dx / len, uy = dy / len;
+            float nx = -uy * hw, ny = ux * hw;
+            if (line_cap == LineCap::Square && !sp.closed) {
+                if (i == 0) { p0.first -= ux * hw; p0.second -= uy * hw; }
+                if (i + 1 == n) { p1.first += ux * hw; p1.second += uy * hw; }
+            }
             Subpath q;
             q.closed = true;
             q.pts = {{p0.first + nx, p0.second + ny}, {p0.first - nx, p0.second - ny},
                      {p1.first - nx, p1.second - ny}, {p1.first + nx, p1.second + ny}};
             shapes.push_back(std::move(q));
         }
-        if (round_cap && !sp.closed) {
+        if (line_cap == LineCap::Round && !sp.closed) {
             push_disk(shapes, poly.front().first, poly.front().second, hw);
             push_disk(shapes, poly.back().first, poly.back().second, hw);
         }
@@ -241,7 +464,7 @@ void stroke_polylines(uint8_t* rgba, int w, int h,
                 push_disk(shapes, poly[i].first, poly[i].second, hw);
         }
     }
-    raster_polys(rgba, w, h, shapes, color, opacity, false);
+    raster_polys(rgba, w, h, shapes, color, opacity, false, grad);
 }
 
 void flatten_cubic(float x0, float y0, float x1, float y1, float x2, float y2, float x3, float y3,
@@ -279,7 +502,7 @@ void flatten_quad(float x0, float y0, float x1, float y1, float x2, float y2,
 }
 
 void flatten_arc(float x1, float y1, float rx, float ry, float rot_deg, bool large_arc, bool sweep,
-                 float x2, float y2, std::vector<std::pair<float, float>>& out) {
+                 float x2, float y2, float scale, std::vector<std::pair<float, float>>& out) {
     rx = std::fabs(rx); ry = std::fabs(ry);
     if (rx < 1e-4f || ry < 1e-4f || (std::fabs(x1 - x2) < 1e-4f && std::fabs(y1 - y2) < 1e-4f)) {
         out.emplace_back(x2, y2);
@@ -315,7 +538,12 @@ void flatten_arc(float x1, float y1, float rx, float ry, float rot_deg, bool lar
     if (!sweep && dtheta > 0.0f) dtheta -= 2.0f * kSvgPi;
     else if (sweep && dtheta < 0.0f) dtheta += 2.0f * kSvgPi;
 
-    int segs = std::max(4, static_cast<int>(std::ceil(std::fabs(dtheta) / (kSvgPi / 12.0f))));
+    float r_px = std::max(rx, ry) * std::max(scale, 0.25f);
+    float max_step = (r_px > 1.0f)
+        ? (2.0f * std::acos(std::clamp(1.0f - 0.25f / r_px, -1.0f, 1.0f)))
+        : (kSvgPi / 8.0f);
+    max_step = std::clamp(max_step, kSvgPi / 64.0f, kSvgPi / 8.0f);
+    int segs = std::clamp(static_cast<int>(std::ceil(std::fabs(dtheta) / max_step)), 4, 128);
     for (int i = 1; i <= segs; ++i) {
         float t = theta1 + dtheta * (static_cast<float>(i) / segs);
         float px = rx * std::cos(t), py = ry * std::sin(t);
@@ -403,6 +631,7 @@ void parse_path_d(std::string_view d, float scale, std::vector<Subpath>& polys) 
         } else if (up == 'L') {
             float x = 0, y = 0;
             if (!read_num(x) || !read_num(y)) break;
+            if (cur.pts.empty()) cur.pts.emplace_back(cx, cy);
             cx = rel ? (cx + x) : x;
             cy = rel ? (cy + y) : y;
             cur.pts.emplace_back(cx, cy);
@@ -410,18 +639,21 @@ void parse_path_d(std::string_view d, float scale, std::vector<Subpath>& polys) 
         } else if (up == 'H') {
             float x = 0;
             if (!read_num(x)) break;
+            if (cur.pts.empty()) cur.pts.emplace_back(cx, cy);
             cx = rel ? (cx + x) : x;
             cur.pts.emplace_back(cx, cy);
             prev_cmd = 'H';
         } else if (up == 'V') {
             float y = 0;
             if (!read_num(y)) break;
+            if (cur.pts.empty()) cur.pts.emplace_back(cx, cy);
             cy = rel ? (cy + y) : y;
             cur.pts.emplace_back(cx, cy);
             prev_cmd = 'V';
         } else if (up == 'C') {
             float x1 = 0, y1 = 0, x2 = 0, y2 = 0, x = 0, y = 0;
             if (!read_num(x1) || !read_num(y1) || !read_num(x2) || !read_num(y2) || !read_num(x) || !read_num(y)) break;
+            if (cur.pts.empty()) cur.pts.emplace_back(cx, cy);
             if (rel) { x1 += cx; y1 += cy; x2 += cx; y2 += cy; x += cx; y += cy; }
             flatten_cubic(cx, cy, x1, y1, x2, y2, x, y, tol_sq, cur.pts);
             px2 = x2; py2 = y2; cx = x; cy = y;
@@ -429,6 +661,7 @@ void parse_path_d(std::string_view d, float scale, std::vector<Subpath>& polys) 
         } else if (up == 'S') {
             float x2 = 0, y2 = 0, x = 0, y = 0;
             if (!read_num(x2) || !read_num(y2) || !read_num(x) || !read_num(y)) break;
+            if (cur.pts.empty()) cur.pts.emplace_back(cx, cy);
             float x1 = (prev_cmd == 'C' || prev_cmd == 'S') ? (2 * cx - px2) : cx;
             float y1 = (prev_cmd == 'C' || prev_cmd == 'S') ? (2 * cy - py2) : cy;
             if (rel) { x2 += cx; y2 += cy; x += cx; y += cy; }
@@ -438,6 +671,7 @@ void parse_path_d(std::string_view d, float scale, std::vector<Subpath>& polys) 
         } else if (up == 'Q') {
             float x1 = 0, y1 = 0, x = 0, y = 0;
             if (!read_num(x1) || !read_num(y1) || !read_num(x) || !read_num(y)) break;
+            if (cur.pts.empty()) cur.pts.emplace_back(cx, cy);
             if (rel) { x1 += cx; y1 += cy; x += cx; y += cy; }
             flatten_quad(cx, cy, x1, y1, x, y, tol_sq, cur.pts);
             px2 = x1; py2 = y1; cx = x; cy = y;
@@ -445,6 +679,7 @@ void parse_path_d(std::string_view d, float scale, std::vector<Subpath>& polys) 
         } else if (up == 'T') {
             float x = 0, y = 0;
             if (!read_num(x) || !read_num(y)) break;
+            if (cur.pts.empty()) cur.pts.emplace_back(cx, cy);
             float x1 = (prev_cmd == 'Q' || prev_cmd == 'T') ? (2 * cx - px2) : cx;
             float y1 = (prev_cmd == 'Q' || prev_cmd == 'T') ? (2 * cy - py2) : cy;
             if (rel) { x += cx; y += cy; }
@@ -455,8 +690,9 @@ void parse_path_d(std::string_view d, float scale, std::vector<Subpath>& polys) 
             float rx = 0, ry = 0, rot = 0, x = 0, y = 0;
             bool la = false, sw = false;
             if (!read_num(rx) || !read_num(ry) || !read_num(rot) || !read_flag(la) || !read_flag(sw) || !read_num(x) || !read_num(y)) break;
+            if (cur.pts.empty()) cur.pts.emplace_back(cx, cy);
             if (rel) { x += cx; y += cy; }
-            flatten_arc(cx, cy, rx, ry, rot, la, sw, x, y, cur.pts);
+            flatten_arc(cx, cy, rx, ry, rot, la, sw, x, y, scale, cur.pts);
             cx = x; cy = y;
             prev_cmd = 'A';
         } else {
@@ -554,53 +790,233 @@ std::string_view extract_ref_id(std::string_view raw) {
     return {};
 }
 
-bool resolve_gradient_color(const Node* grad, SvgContext& ctx, Color& out, int depth = 0) {
-    if (!grad || depth > 4) return false;
-    std::vector<Color> stops;
+std::string_view extract_url_or_ref_id(std::string_view raw) {
+    raw = trim_view(raw);
+    if (ascii_istarts_with(raw, "url(")) {
+        size_t close = raw.find(')');
+        if (close != std::string_view::npos) {
+            return extract_ref_id(raw.substr(4, close - 4));
+        }
+        return {};
+    }
+    return extract_ref_id(raw);
+}
+
+bool parse_grad_coord(std::string_view raw, bool user_space, float vb_ref, float& out) {
+    raw = trim_view(raw);
+    if (raw.empty()) return false;
+    bool pct = (raw.back() == '%');
+    if (pct) raw = trim_view(raw.substr(0, raw.size() - 1));
+    float v = 0.0f;
+    if (!parse_float(raw, v)) return false;
+    if (pct) {
+        out = user_space ? (v * 0.01f * vb_ref) : (v * 0.01f);
+    } else {
+        out = v;
+    }
+    return true;
+}
+
+void collect_gradient_stops(const Node* grad, Color current_color, SvgContext& ctx,
+                            std::vector<GradientStop>& out) {
+    float prev_off = 0.0f;
     for (const auto& ch : grad->children) {
         if (!ch->is_element() || ch->tag != "stop") continue;
+        float off = prev_off;
+        if (ch->has_attr("offset")) {
+            std::string_view ov = trim_view(ch->attr("offset"));
+            if (!ov.empty()) {
+                bool pct = (ov.back() == '%');
+                float v = 0.0f;
+                if (parse_float(pct ? ov.substr(0, ov.size() - 1) : ov, v)) {
+                    off = std::clamp(pct ? (v * 0.01f) : v, 0.0f, 1.0f);
+                }
+            }
+        }
+        off = std::max(prev_off, off);
+        prev_off = off;
+
         Color sc = Color::black();
         float so = 1.0f;
-        bool has_sc = false;
         auto check_kv = [&](std::string_view k, std::string_view v) {
+            v = trim_view(v);
             if (ascii_ieq(k, "stop-color")) {
-                if (parse_css_color(v, sc)) has_sc = true;
+                if (ascii_ieq(v, "currentColor")) sc = current_color;
+                else parse_css_color(v, sc);
             } else if (ascii_ieq(k, "stop-opacity")) {
                 float o = 1.0f;
                 if (parse_float(v, o)) so = std::clamp(o, 0.0f, 1.0f);
             }
         };
-        for (const auto& kv : ch->attrs) check_kv(kv.first, kv.second);
+        for (const auto& kv : ch->attrs) {
+            if (!ascii_ieq(kv.first, "style")) check_kv(kv.first, kv.second);
+        }
+        for (const auto& sheet : ctx.sheets) {
+            for (const auto& rule : sheet.rules) {
+                bool matched = false;
+                for (const auto& sel : rule.selectors) {
+                    if (matches_selector(ch.get(), sel)) { matched = true; break; }
+                }
+                if (!matched) continue;
+                for (const auto& d : rule.declarations) check_kv(d.property, d.value);
+            }
+        }
         if (ch->has_attr("style")) {
             for (const auto& d : parse_inline_style(ch->attr("style"))) check_kv(d.property, d.value);
         }
-        if (has_sc) {
-            sc.a = clamp_u8(static_cast<float>(sc.a) * so);
-            stops.push_back(sc);
+        sc.a = clamp_u8(static_cast<float>(sc.a) * so);
+        out.push_back({off, sc});
+    }
+}
+
+bool resolve_gradient(const Node* grad_node, const Mat2D& elem_xf,
+                      float bx0, float by0, float bx1, float by1,
+                      Color current_color, SvgContext& ctx, ResolvedGradient& out) {
+    if (!grad_node) return false;
+    std::vector<const Node*> chain;
+    chain.reserve(8);
+    const Node* cur = grad_node;
+    while (cur && chain.size() < 8) {
+        bool seen = false;
+        for (const Node* p : chain) {
+            if (p == cur) { seen = true; break; }
+        }
+        if (seen) break;
+        chain.push_back(cur);
+        std::string_view href = cur->has_attr("href") ? cur->attr("href") : cur->attr("xlink:href");
+        std::string_view rid = extract_ref_id(href);
+        if (rid.empty()) break;
+        const Node* next = ctx.find_by_id(rid);
+        if (!next || (next->tag != "lineargradient" && next->tag != "radialgradient")) break;
+        cur = next;
+    }
+
+    auto find_attr = [&](std::string_view name, std::string_view& val) -> bool {
+        for (const Node* g : chain) {
+            if (g->has_attr(name)) {
+                val = g->attr(name);
+                return true;
+            }
+        }
+        return false;
+    };
+
+    out = ResolvedGradient{};
+    out.type = (grad_node->tag == "radialgradient") ? ResolvedGradient::Type::Radial
+                                                    : ResolvedGradient::Type::Linear;
+
+    for (const Node* g : chain) {
+        collect_gradient_stops(g, current_color, ctx, out.stops);
+        if (!out.stops.empty()) break;
+    }
+    if (out.stops.empty()) return false;
+
+    bool user_space = false;
+    std::string_view v;
+    if (find_attr("gradientunits", v) && ascii_ieq(trim_view(v), "userSpaceOnUse")) {
+        user_space = true;
+    }
+    if (find_attr("spreadmethod", v)) {
+        v = trim_view(v);
+        if (ascii_ieq(v, "reflect")) out.spread = ResolvedGradient::Spread::Reflect;
+        else if (ascii_ieq(v, "repeat")) out.spread = ResolvedGradient::Spread::Repeat;
+        else out.spread = ResolvedGradient::Spread::Pad;
+    }
+    Mat2D grad_xf;
+    if (find_attr("gradienttransform", v)) {
+        grad_xf = parse_transform(v);
+    }
+
+    Mat2D g2p;
+    if (user_space) {
+        g2p = elem_xf.mul(grad_xf);
+    } else {
+        float bw = bx1 - bx0;
+        float bh = by1 - by0;
+        if (bw < 1e-5f) bw = 1.0f;
+        if (bh < 1e-5f) bh = 1.0f;
+        Mat2D bbox_xf{bw, 0.0f, 0.0f, bh, bx0, by0};
+        g2p = elem_xf.mul(bbox_xf).mul(grad_xf);
+    }
+    if (!g2p.invert(out.px_to_grad)) return false;
+
+    if (out.type == ResolvedGradient::Type::Linear) {
+        float x1 = 0.0f, y1 = 0.0f;
+        float x2 = user_space ? ctx.vb_w : 1.0f;
+        float y2 = 0.0f;
+        if (find_attr("x1", v)) parse_grad_coord(v, user_space, ctx.vb_w, x1);
+        if (find_attr("y1", v)) parse_grad_coord(v, user_space, ctx.vb_h, y1);
+        if (find_attr("x2", v)) parse_grad_coord(v, user_space, ctx.vb_w, x2);
+        if (find_attr("y2", v)) parse_grad_coord(v, user_space, ctx.vb_h, y2);
+        out.x1 = x1;
+        out.y1 = y1;
+        out.dx = x2 - x1;
+        out.dy = y2 - y1;
+        float len2 = out.dx * out.dx + out.dy * out.dy;
+        if (len2 < 1e-12f) {
+            out.linear_degenerate = true;
+        } else {
+            out.inv_len2 = 1.0f / len2;
+        }
+    } else {
+        float vb_diag = std::hypot(ctx.vb_w, ctx.vb_h) * 0.70710678f;
+        float cx = user_space ? (ctx.vb_w * 0.5f) : 0.5f;
+        float cy = user_space ? (ctx.vb_h * 0.5f) : 0.5f;
+        float r  = user_space ? (vb_diag * 0.5f) : 0.5f;
+        if (find_attr("cx", v)) parse_grad_coord(v, user_space, ctx.vb_w, cx);
+        if (find_attr("cy", v)) parse_grad_coord(v, user_space, ctx.vb_h, cy);
+        if (find_attr("r", v)) parse_grad_coord(v, user_space, vb_diag, r);
+        float fx = cx, fy = cy;
+        if (find_attr("fx", v)) parse_grad_coord(v, user_space, ctx.vb_w, fx);
+        if (find_attr("fy", v)) parse_grad_coord(v, user_space, ctx.vb_h, fy);
+        out.cx = cx; out.cy = cy; out.r = r;
+        if (r <= 1e-6f) {
+            out.radial_degenerate = true;
+        } else {
+            float dfx = fx - cx, dfy = fy - cy;
+            float dist = std::hypot(dfx, dfy);
+            if (dist >= r * 0.999f && dist > 1e-9f) {
+                float s = (r * 0.999f) / dist;
+                fx = cx + dfx * s;
+                fy = cy + dfy * s;
+            }
+            out.fx = fx;
+            out.fy = fy;
+            out.ex = cx - fx;
+            out.ey = cy - fy;
+            out.radial_A = std::max(1e-9f, r * r - (out.ex * out.ex + out.ey * out.ey));
         }
     }
+    return true;
+}
+
+bool resolve_gradient_color(const Node* grad, Color current_color, SvgContext& ctx, Color& out, int depth = 0) {
+    if (!grad || depth > 8) return false;
+    std::vector<GradientStop> stops;
+    collect_gradient_stops(grad, current_color, ctx, stops);
     if (!stops.empty()) {
-        // Pick midpoint stop for a representative flat fill
-        out = stops[stops.size() / 2];
+        out = stops[stops.size() / 2].color;
         return true;
     }
     std::string_view href = grad->has_attr("href") ? grad->attr("href") : grad->attr("xlink:href");
     std::string_view rid = extract_ref_id(href);
-    if (!rid.empty()) return resolve_gradient_color(ctx.find_by_id(rid), ctx, out, depth + 1);
+    if (!rid.empty()) return resolve_gradient_color(ctx.find_by_id(rid), current_color, ctx, out, depth + 1);
     return false;
 }
 
 bool parse_svg_paint(std::string_view val, Color current_color, SvgContext& ctx,
-                     Color& out, bool& enabled, bool& is_current) {
+                     Color& out, const Node*& grad_out, bool& enabled, bool& is_current) {
     val = trim_view(val);
     if (val.empty() || ascii_ieq(val, "inherit")) return false;
     if (ascii_ieq(val, "none")) {
+        grad_out = nullptr;
         enabled = false;
         is_current = false;
         return true;
     }
     if (ascii_ieq(val, "currentColor")) {
         out = current_color;
+        grad_out = nullptr;
         enabled = true;
         is_current = true;
         return true;
@@ -613,13 +1029,13 @@ bool parse_svg_paint(std::string_view val, Color current_color, SvgContext& ctx,
             if (!rid.empty()) {
                 if (const Node* ref = ctx.find_by_id(rid)) {
                     if (ref->tag == "lineargradient" || ref->tag == "radialgradient") {
-                        Color gc;
-                        if (resolve_gradient_color(ref, ctx, gc)) {
-                            out = gc;
-                            enabled = true;
-                            is_current = false;
-                            return true;
-                        }
+                        Color gc = current_color;
+                        resolve_gradient_color(ref, current_color, ctx, gc);
+                        out = gc;
+                        grad_out = ref;
+                        enabled = true;
+                        is_current = false;
+                        return true;
                     }
                 }
             }
@@ -627,12 +1043,14 @@ bool parse_svg_paint(std::string_view val, Color current_color, SvgContext& ctx,
             Color c;
             if (!rest.empty() && parse_css_color(rest, c)) {
                 out = c;
+                grad_out = nullptr;
                 enabled = true;
                 is_current = false;
                 return true;
             }
         }
         out = current_color;
+        grad_out = nullptr;
         enabled = true;
         is_current = true;
         return true;
@@ -640,6 +1058,7 @@ bool parse_svg_paint(std::string_view val, Color current_color, SvgContext& ctx,
     Color c;
     if (parse_css_color(val, c)) {
         out = c;
+        grad_out = nullptr;
         enabled = true;
         is_current = false;
         return true;
@@ -647,8 +1066,39 @@ bool parse_svg_paint(std::string_view val, Color current_color, SvgContext& ctx,
     return false;
 }
 
-void apply_svg_style(const Node* node, SvgStyle& st, SvgContext& ctx, bool& display_none) {
+void parse_dasharray(std::string_view v, std::vector<float>& out) {
+    v = trim_view(v);
+    if (v.empty() || ascii_ieq(v, "inherit")) return;
+    if (ascii_ieq(v, "none")) {
+        out.clear();
+        return;
+    }
+    std::vector<float> vals;
+    size_t p = 0, n = v.size();
+    while (p < n) {
+        while (p < n && (is_ascii_space(v[p]) || v[p] == ',')) ++p;
+        size_t s = p;
+        while (p < n && !is_ascii_space(v[p]) && v[p] != ',') ++p;
+        if (p > s) {
+            float f = 0.0f;
+            if (!parse_float(v.substr(s, p - s), f) || f < 0.0f) return;
+            vals.push_back(f);
+        }
+    }
+    if (vals.empty()) return;
+    if (vals.size() & 1u) {
+        size_t orig = vals.size();
+        vals.reserve(orig * 2u);
+        for (size_t i = 0; i < orig; ++i) vals.push_back(vals[i]);
+    }
+    out = std::move(vals);
+}
+
+void apply_svg_style(const Node* node, SvgStyle& st, SvgContext& ctx,
+                     bool& display_none, float& elem_opacity, std::string_view& clip_path_id) {
     display_none = false;
+    elem_opacity = 1.0f;
+    clip_path_id = {};
 
     // Collect declarations in CSS cascade priority order:
     // 0: presentation attributes, 1: <style> normal, 2: inline normal,
@@ -714,15 +1164,14 @@ void apply_svg_style(const Node* node, SvgStyle& st, SvgContext& ctx, bool& disp
         }
     }
 
-    // Pass 2: apply remaining paint, stroke, opacity, visibility, and rule properties.
-    float elem_opacity = 1.0f;
+    // Pass 2: apply remaining paint, stroke, opacity, visibility, clip-path, and rule properties.
     for (const auto& e : entries) {
         std::string_view k = e.prop;
         std::string_view v = trim_view(e.val);
         if (ascii_ieq(k, "fill")) {
-            parse_svg_paint(v, st.current_color, ctx, st.fill, st.has_fill, st.fill_is_current);
+            parse_svg_paint(v, st.current_color, ctx, st.fill, st.fill_grad, st.has_fill, st.fill_is_current);
         } else if (ascii_ieq(k, "stroke")) {
-            parse_svg_paint(v, st.current_color, ctx, st.stroke, st.has_stroke, st.stroke_is_current);
+            parse_svg_paint(v, st.current_color, ctx, st.stroke, st.stroke_grad, st.has_stroke, st.stroke_is_current);
         } else if (ascii_ieq(k, "stroke-width")) {
             float sw = st.stroke_w;
             if (!ascii_ieq(v, "inherit") && parse_float(v, sw)) st.stroke_w = std::max(0.0f, sw);
@@ -739,11 +1188,20 @@ void apply_svg_style(const Node* node, SvgStyle& st, SvgContext& ctx, bool& disp
             float o = 1.0f;
             if (!ascii_ieq(v, "inherit") && parse_float(v, o)) st.stroke_opacity = std::clamp(o, 0.0f, 1.0f);
         } else if (ascii_ieq(k, "stroke-linecap")) {
-            if (ascii_ieq(v, "round")) st.round_cap = true;
-            else if (ascii_ieq(v, "butt") || ascii_ieq(v, "square")) st.round_cap = false;
+            if (ascii_ieq(v, "round")) st.line_cap = LineCap::Round;
+            else if (ascii_ieq(v, "square")) st.line_cap = LineCap::Square;
+            else if (ascii_ieq(v, "butt")) st.line_cap = LineCap::Butt;
         } else if (ascii_ieq(k, "stroke-linejoin")) {
             if (ascii_ieq(v, "round")) st.round_join = true;
             else if (ascii_ieq(v, "miter") || ascii_ieq(v, "bevel")) st.round_join = false;
+        } else if (ascii_ieq(k, "stroke-dasharray")) {
+            parse_dasharray(v, st.stroke_dasharray);
+        } else if (ascii_ieq(k, "stroke-dashoffset")) {
+            float d = 0.0f;
+            if (!ascii_ieq(v, "inherit") && parse_float(v, d)) st.stroke_dashoffset = d;
+        } else if (ascii_ieq(k, "clip-path")) {
+            if (ascii_ieq(v, "none")) clip_path_id = {};
+            else clip_path_id = extract_url_or_ref_id(v);
         } else if (ascii_ieq(k, "display")) {
             display_none = ascii_ieq(v, "none");
         } else if (ascii_ieq(k, "visibility")) {
@@ -751,7 +1209,26 @@ void apply_svg_style(const Node* node, SvgStyle& st, SvgContext& ctx, bool& disp
             else if (ascii_ieq(v, "visible")) st.visible = true;
         }
     }
-    st.opacity *= elem_opacity;
+}
+
+void compute_polys_bbox(const std::vector<Subpath>& polys,
+                        float& min_x, float& min_y, float& max_x, float& max_y) {
+    bool any = false;
+    min_x = min_y = max_x = max_y = 0.0f;
+    for (const auto& sp : polys) {
+        for (const auto& pt : sp.pts) {
+            if (!any) {
+                min_x = max_x = pt.first;
+                min_y = max_y = pt.second;
+                any = true;
+            } else {
+                min_x = std::min(min_x, pt.first);
+                min_y = std::min(min_y, pt.second);
+                max_x = std::max(max_x, pt.first);
+                max_y = std::max(max_y, pt.second);
+            }
+        }
+    }
 }
 
 void build_rounded_rect(float x, float y, float rw, float rh, float rx, float ry,
@@ -780,7 +1257,8 @@ void build_rounded_rect(float x, float y, float rw, float rh, float rx, float ry
 }
 
 void render_svg_rec(const Node* n, const Mat2D& xf, SvgStyle st, SvgContext& ctx,
-                    uint8_t* rgba, int w, int h, int use_depth = 0, bool is_ref_root = false) {
+                    uint8_t* rgba, int w, int h, int use_depth = 0,
+                    bool is_ref_root = false, bool skip_clip = false, bool skip_group_op = false) {
     if (!n || !n->is_element() || use_depth > 8) return;
 
     if (!is_ref_root) {
@@ -791,16 +1269,18 @@ void render_svg_rec(const Node* n, const Mat2D& xf, SvgStyle st, SvgContext& ctx
             return;
     }
 
+    const SvgStyle orig_st = st;
     bool display_none = false;
-    apply_svg_style(n, st, ctx, display_none);
-    if (display_none) return;
+    float elem_opacity = 1.0f;
+    std::string_view clip_path_id;
+    apply_svg_style(n, st, ctx, display_none, elem_opacity, clip_path_id);
+    if (display_none || elem_opacity <= 0.001f) return;
 
     Mat2D m = n->has_attr("transform") ? xf.mul(parse_transform(n->attr("transform"))) : xf;
 
     // SVG <clipPath> masking: render element + subtree into a temporary buffer masked by clipPath alpha
-    if (!is_ref_root && n->has_attr("clip-path")) {
-        std::string_view rid = extract_ref_id(n->attr("clip-path"));
-        if (const Node* cp = ctx.find_by_id(rid); cp && cp->tag == "clippath") {
+    if (!skip_clip && !clip_path_id.empty()) {
+        if (const Node* cp = ctx.find_by_id(clip_path_id); cp && cp->tag == "clippath") {
             std::vector<uint8_t> layer(static_cast<size_t>(w) * h * 4u, 0);
             std::vector<uint8_t> mask(static_cast<size_t>(w) * h * 4u, 0);
             SvgStyle mst;
@@ -809,26 +1289,31 @@ void render_svg_rec(const Node* n, const Mat2D& xf, SvgStyle st, SvgContext& ctx
             mst.has_stroke = false;
             mst.opacity = 1.0f;
             mst.fill_opacity = 1.0f;
-            render_svg_rec(cp, m, mst, ctx, mask.data(), w, h, use_depth + 1, true);
-            render_svg_rec(n, xf, st, ctx, layer.data(), w, h, use_depth + 1, true);
-            for (size_t i = 0, np = static_cast<size_t>(w) * h; i < np; ++i) {
-                uint32_t ma = mask[i * 4 + 3];
-                if (ma == 0) continue;
-                uint32_t sa = (static_cast<uint32_t>(layer[i * 4 + 3]) * ma + 127u) / 255u;
-                if (sa == 0) continue;
-                uint8_t* dst = rgba + i * 4;
-                uint32_t da = dst[3];
-                uint32_t inv_sa = 255u - sa;
-                uint32_t oa = sa + (da * inv_sa + 127u) / 255u;
-                if (oa == 0) continue;
-                for (int c = 0; c < 3; ++c) {
-                    uint32_t pm = layer[i * 4 + c] * sa + (dst[c] * da * inv_sa + 127u) / 255u;
-                    dst[c] = static_cast<uint8_t>(std::min<uint32_t>(255u, (pm + oa / 2u) / oa));
-                }
-                dst[3] = static_cast<uint8_t>(std::min<uint32_t>(255u, oa));
+            Mat2D clip_xf = m;
+            if (cp->has_attr("clippathunits") &&
+                ascii_ieq(trim_view(cp->attr("clippathunits")), "objectBoundingBox")) {
+                clip_xf = m.mul(Mat2D{ctx.vb_w, 0.0f, 0.0f, ctx.vb_h, 0.0f, 0.0f});
             }
+            render_svg_rec(cp, clip_xf, mst, ctx, mask.data(), w, h, use_depth + 1, true, true, true);
+            render_svg_rec(n, xf, orig_st, ctx, layer.data(), w, h, use_depth + 1, is_ref_root, true, skip_group_op);
+            composite_layer(rgba, layer.data(), w, h, 1.0f, mask.data());
             return;
         }
+    }
+
+    // SVG group / container opacity: composite children as a unified offscreen layer
+    const bool is_container = (n->tag == "g" || n->tag == "svg" || n->tag == "use" ||
+                               n->tag == "symbol" || n->tag == "a" || !n->children.empty());
+    if (!skip_group_op && elem_opacity < 0.999f) {
+        if (is_container) {
+            std::vector<uint8_t> gbuf(static_cast<size_t>(w) * h * 4u, 0);
+            SvgStyle child_st = orig_st;
+            child_st.opacity = 1.0f;
+            render_svg_rec(n, xf, child_st, ctx, gbuf.data(), w, h, use_depth + 1, is_ref_root, true, true);
+            composite_layer(rgba, gbuf.data(), w, h, orig_st.opacity * elem_opacity);
+            return;
+        }
+        st.opacity *= elem_opacity;
     }
 
     auto attr_f = [&](std::string_view k, float def = 0.0f) {
@@ -864,7 +1349,7 @@ void render_svg_rec(const Node* n, const Mat2D& xf, SvgStyle st, SvgContext& ctx
                     }
                 }
             }
-            render_svg_rec(ref, um, st, ctx, rgba, w, h, use_depth + 1, true);
+            render_svg_rec(ref, um, st, ctx, rgba, w, h, use_depth + 1, true, false, false);
         }
         return;
     }
@@ -995,20 +1480,45 @@ void render_svg_rec(const Node* n, const Mat2D& xf, SvgStyle st, SvgContext& ctx
         }
 
         if (!polys.empty()) {
+            float bx0 = 0, by0 = 0, bx1 = 0, by1 = 0;
+            if ((st.has_fill && st.fill_grad) || (st.has_stroke && st.stroke_grad)) {
+                compute_polys_bbox(polys, bx0, by0, bx1, by1);
+            }
+
+            std::vector<Subpath> stroke_src;
+            if (st.has_stroke && st.stroke_w > 0.0f && !st.stroke_dasharray.empty()) {
+                stroke_src = dash_polylines(polys, st.stroke_dasharray, st.stroke_dashoffset);
+                for (auto& sp : stroke_src)
+                    for (auto& pt : sp.pts) pt = m.apply(pt.first, pt.second);
+            }
+
             for (auto& sp : polys)
                 for (auto& pt : sp.pts) pt = m.apply(pt.first, pt.second);
-            if (st.has_fill && n->tag != "line")
-                raster_polys(rgba, w, h, polys, st.fill, st.opacity * st.fill_opacity, st.evenodd);
+
+            if (st.has_fill && n->tag != "line") {
+                ResolvedGradient fill_g;
+                const ResolvedGradient* fg = nullptr;
+                if (st.fill_grad && resolve_gradient(st.fill_grad, m, bx0, by0, bx1, by1, st.current_color, ctx, fill_g)) {
+                    fg = &fill_g;
+                }
+                raster_polys(rgba, w, h, polys, st.fill, st.opacity * st.fill_opacity, st.evenodd, fg);
+            }
             if (st.has_stroke && st.stroke_w > 0.0f) {
                 float eff_sw = st.stroke_w * std::max(0.25f, scale);
-                stroke_polylines(rgba, w, h, polys, st.stroke, eff_sw,
-                                 st.opacity * st.stroke_opacity, st.round_cap, st.round_join);
+                ResolvedGradient stroke_g;
+                const ResolvedGradient* sg = nullptr;
+                if (st.stroke_grad && resolve_gradient(st.stroke_grad, m, bx0, by0, bx1, by1, st.current_color, ctx, stroke_g)) {
+                    sg = &stroke_g;
+                }
+                const auto& stroke_polys = st.stroke_dasharray.empty() ? polys : stroke_src;
+                stroke_polylines(rgba, w, h, stroke_polys, st.stroke, eff_sw,
+                                 st.opacity * st.stroke_opacity, st.line_cap, st.round_join, sg);
             }
         }
     }
 
     for (const auto& ch : n->children)
-        render_svg_rec(ch.get(), m, st, ctx, rgba, w, h, use_depth, false);
+        render_svg_rec(ch.get(), m, st, ctx, rgba, w, h, use_depth, false, false, false);
 }
 
 } // namespace
@@ -1082,6 +1592,8 @@ bool rasterize_svg_node(const Node* svg_node, int target_w, int target_h, Color 
     SvgContext ctx;
     ctx.svg_root = svg_node;
     ctx.fonts = fonts;
+    ctx.vb_w = vbw;
+    ctx.vb_h = vbh;
     const Node* dr = svg_node;
     while (dr->parent) dr = dr->parent;
     ctx.doc_root = dr;

@@ -134,6 +134,7 @@ private:
     void load_iframes();
     void render_dirty_iframes();
     void collect_visible_images();
+    bool drain_async_fetches();
     void run_scripts(Node* node);
     void paint_chrome(DisplayList& dl);
     void paint_select_popup(DisplayList& dl);
@@ -219,6 +220,10 @@ private:
     std::unordered_set<std::string> _seen_module_urls;
     std::unordered_set<std::string> _loaded_font_urls;
     std::unordered_set<uint32_t>    _fired_links;
+    std::unordered_set<std::string> _attempted_image_keys;
+    std::unordered_set<std::string> _failed_iframe_keys;
+    std::unordered_map<uint64_t, std::string> _pending_async_images;
+    bool                            _initial_load_done = false;
     size_t                          _total_ext_scripts = 0;
 
     float _scroll_x = 0.0f, _target_scroll_x = 0.0f;

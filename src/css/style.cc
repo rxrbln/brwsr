@@ -100,8 +100,16 @@ bool parse_length(std::string_view raw, Length& out, float font_px, float root_p
         out = Length::auto_len();
         return true;
     }
-    if (ascii_ieq(s, "max-content") || ascii_ieq(s, "fit-content") || ascii_ieq(s, "min-content")) {
+    if (ascii_ieq(s, "max-content")) {
         out = Length::max_content();
+        return true;
+    }
+    if (ascii_ieq(s, "min-content")) {
+        out = Length::min_content();
+        return true;
+    }
+    if (ascii_ieq(s, "fit-content") || (ascii_istarts_with(s, "fit-content(") && s.back() == ')')) {
+        out = Length::fit_content();
         return true;
     }
     if (s == "0") {
@@ -202,8 +210,7 @@ void parse_edges(std::string_view val, Edges& e, float font_px, float root_px, f
 }
 
 bool parse_color_or_current(std::string_view tok, Color current_color, Color& out) {
-    if (ascii_ieq(trim_view(tok), "currentColor")) { out = current_color; return true; }
-    return parse_css_color(tok, out);
+    return parse_css_color_with_current(tok, current_color, out);
 }
 
 void parse_border_side(std::string_view val, float& w, Color& c, float font_px, float root_px, float vw, float vh, Color current_color, BorderStyle* out_style = nullptr) {
@@ -412,8 +419,191 @@ std::string resolve_vars(std::string_view val, const std::unordered_map<std::str
     return out;
 }
 
+struct CounterSave {
+    std::string name;
+    bool existed = false;
+    int prev_value = 0;
+};
+
+struct CounterEnv {
+    std::unordered_map<std::string, int> values;
+};
+
+void parse_counter_list(std::string_view val, int default_num,
+                        std::vector<std::pair<std::string, int>>& out) {
+    out.clear();
+    if (ascii_ieq(trim_view(val), "none")) return;
+    auto toks = split_css_tokens(val);
+    size_t i = 0;
+    while (i < toks.size()) {
+        std::string_view name = toks[i++];
+        if (name.empty()) continue;
+        int num = default_num;
+        if (i < toks.size()) {
+            int parsed = 0;
+            std::string tmp(toks[i]);
+            char* end = nullptr;
+            long lv = std::strtol(tmp.c_str(), &end, 10);
+            if (end != tmp.c_str() && *end == '\0') {
+                parsed = static_cast<int>(lv);
+                num = parsed;
+                ++i;
+            }
+        }
+        out.emplace_back(std::string(name), num);
+    }
+}
+
+std::string format_counter_value(int val, std::string_view style) {
+    style = trim_view(style);
+    if (style.empty() || ascii_ieq(style, "decimal")) {
+        return std::to_string(val);
+    }
+    if (ascii_ieq(style, "decimal-leading-zero")) {
+        if (val >= 0 && val < 10) return "0" + std::to_string(val);
+        if (val < 0 && val > -10) return "-0" + std::to_string(-val);
+        return std::to_string(val);
+    }
+    if (ascii_ieq(style, "lower-alpha") || ascii_ieq(style, "lower-latin") ||
+        ascii_ieq(style, "upper-alpha") || ascii_ieq(style, "upper-latin")) {
+        if (val <= 0) return std::to_string(val);
+        char base = (style[0] == 'u' || style[0] == 'U') ? 'A' : 'a';
+        std::string rev;
+        int n = val;
+        while (n > 0) {
+            --n;
+            rev.push_back(static_cast<char>(base + (n % 26)));
+            n /= 26;
+        }
+        std::reverse(rev.begin(), rev.end());
+        return rev;
+    }
+    if (ascii_ieq(style, "lower-roman") || ascii_ieq(style, "upper-roman")) {
+        if (val <= 0 || val >= 4000) return std::to_string(val);
+        static constexpr int kVals[] = {1000, 900, 500, 400, 100, 90, 50, 40, 10, 9, 5, 4, 1};
+        static constexpr const char* kUpper[] = {"M", "CM", "D", "CD", "C", "XC", "L", "XL", "X", "IX", "V", "IV", "I"};
+        static constexpr const char* kLower[] = {"m", "cm", "d", "cd", "c", "xc", "l", "xl", "x", "ix", "v", "iv", "i"};
+        const char* const* syms = (style[0] == 'u' || style[0] == 'U') ? kUpper : kLower;
+        std::string out;
+        int n = val;
+        for (int k = 0; k < 13; ++k) {
+            while (n >= kVals[k]) { out += syms[k]; n -= kVals[k]; }
+        }
+        return out;
+    }
+    return std::to_string(val);
+}
+
+void eval_content_value(std::string_view raw, const CounterEnv& env, bool& has_content, std::string& out) {
+    std::string_view v = trim_view(raw);
+    if (v.empty() || ascii_ieq(v, "none") || ascii_ieq(v, "normal")) {
+        has_content = false;
+        out.clear();
+        return;
+    }
+    std::string res;
+    bool any = false;
+    size_t i = 0, n = v.size();
+    while (i < n) {
+        while (i < n && is_ascii_space(v[i])) ++i;
+        if (i >= n) break;
+        if (v[i] == '"' || v[i] == '\'') {
+            char q = v[i++];
+            size_t start = i;
+            while (i < n && v[i] != q) {
+                if (v[i] == '\\' && i + 1 < n) ++i;
+                ++i;
+            }
+            std::string_view seg = v.substr(start, i - start);
+            if (i < n && v[i] == q) ++i;
+            for (size_t k = 0; k < seg.size(); ++k) {
+                if (seg[k] == '\\' && k + 1 < seg.size()) {
+                    ++k;
+                    if (seg[k] == 'a' || seg[k] == 'A') res.push_back('\n');
+                    else res.push_back(seg[k]);
+                } else {
+                    res.push_back(seg[k]);
+                }
+            }
+            any = true;
+        } else if (ascii_istarts_with(v.substr(i), "counter(") || ascii_istarts_with(v.substr(i), "counters(")) {
+            bool is_plural = ascii_istarts_with(v.substr(i), "counters(");
+            size_t open = i + (is_plural ? 9 : 8);
+            int d = 1;
+            size_t p = open;
+            char q = 0;
+            while (p < n && d > 0) {
+                char c = v[p++];
+                if (q) { if (c == '\\' && p < n) ++p; else if (c == q) q = 0; }
+                else if (c == '"' || c == '\'') q = c;
+                else if (c == '(') ++d;
+                else if (c == ')') --d;
+            }
+            std::string_view inner = v.substr(open, (p > open ? p - open - 1 : 0));
+            i = p;
+            // Split comma arguments
+            std::vector<std::string_view> args;
+            size_t a0 = 0;
+            char aq = 0;
+            for (size_t k = 0; k <= inner.size(); ++k) {
+                if (k < inner.size()) {
+                    if (aq) { if (inner[k] == '\\' && k + 1 < inner.size()) ++k; else if (inner[k] == aq) aq = 0; }
+                    else if (inner[k] == '"' || inner[k] == '\'') aq = inner[k];
+                }
+                if (k == inner.size() || (inner[k] == ',' && !aq)) {
+                    args.push_back(trim_view(inner.substr(a0, k - a0)));
+                    a0 = k + 1;
+                }
+            }
+            if (!args.empty() && !args[0].empty()) {
+                std::string cname(args[0]);
+                auto it = env.values.find(cname);
+                int cval = (it != env.values.end()) ? it->second : 0;
+                std::string_view cstyle;
+                if (!is_plural && args.size() >= 2) cstyle = args[1];
+                else if (is_plural && args.size() >= 3) cstyle = args[2];
+                res += format_counter_value(cval, cstyle);
+                any = true;
+            }
+        } else {
+            // Skip unrecognized token (e.g. / "alt text")
+            if (v[i] == '/') break;
+            while (i < n && !is_ascii_space(v[i])) ++i;
+        }
+    }
+    if (any) {
+        has_content = true;
+        out = std::move(res);
+    }
+}
+
+void apply_counters(const ComputedStyle& st, CounterEnv& env, std::vector<CounterSave>& saves) {
+    for (const auto& [name, init_val] : st.counter_reset) {
+        bool already_saved = false;
+        for (const auto& s : saves) {
+            if (s.name == name) { already_saved = true; break; }
+        }
+        if (!already_saved) {
+            auto it = env.values.find(name);
+            saves.push_back({name, it != env.values.end(), it != env.values.end() ? it->second : 0});
+        }
+        env.values[name] = init_val;
+    }
+    for (const auto& [name, delta] : st.counter_increment) {
+        env.values[name] += delta;
+    }
+}
+
+void restore_counters(CounterEnv& env, const std::vector<CounterSave>& saves) {
+    for (size_t i = saves.size(); i > 0; --i) {
+        const auto& s = saves[i - 1];
+        if (s.existed) env.values[s.name] = s.prev_value;
+        else env.values.erase(s.name);
+    }
+}
+
 void apply_decl(ComputedStyle& st, const ComputedStyle* parent, const std::string& prop, std::string_view raw_val,
-                float parent_font, float root_font, float vw, float vh) {
+                float parent_font, float root_font, float vw, float vh, std::string* out_content_expr = nullptr) {
     if (prop.size() >= 2 && prop[0] == '-' && prop[1] == '-') {
         st.custom_props[prop] = std::string(raw_val);
         return;
@@ -540,6 +730,39 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, const std::strin
             if (parse_fn_val("brightness(", fv)) st.filter_brightness = std::max(0.0f, fv);
             if (parse_fn_val("grayscale(", fv)) st.filter_grayscale = std::clamp(fv, 0.0f, 1.0f);
         }
+    } else if (prop == "backdrop-filter" || prop == "-webkit-backdrop-filter") {
+        std::string low = ascii_lower(val);
+        if (low == "none") {
+            st.backdrop_blur = 0.0f;
+        } else {
+            size_t pos = low.find("blur(");
+            if (pos != std::string::npos) {
+                size_t close = low.find(')', pos + 5);
+                if (close != std::string::npos) {
+                    float px = parse_px_val(std::string_view(low).substr(pos + 5, close - pos - 5),
+                                            fp, root_font, vw, vh, 0.0f);
+                    st.backdrop_blur = std::max(0.0f, px);
+                }
+            }
+        }
+    } else if (prop == "mix-blend-mode") {
+        if (ascii_ieq(val, "normal")) st.mix_blend_mode = BlendMode::Normal;
+        else if (ascii_ieq(val, "multiply")) st.mix_blend_mode = BlendMode::Multiply;
+        else if (ascii_ieq(val, "screen")) st.mix_blend_mode = BlendMode::Screen;
+        else if (ascii_ieq(val, "overlay")) st.mix_blend_mode = BlendMode::Overlay;
+        else if (ascii_ieq(val, "darken")) st.mix_blend_mode = BlendMode::Darken;
+        else if (ascii_ieq(val, "lighten")) st.mix_blend_mode = BlendMode::Lighten;
+        else if (ascii_ieq(val, "color-dodge")) st.mix_blend_mode = BlendMode::ColorDodge;
+        else if (ascii_ieq(val, "color-burn")) st.mix_blend_mode = BlendMode::ColorBurn;
+        else if (ascii_ieq(val, "hard-light")) st.mix_blend_mode = BlendMode::HardLight;
+        else if (ascii_ieq(val, "soft-light")) st.mix_blend_mode = BlendMode::SoftLight;
+        else if (ascii_ieq(val, "difference")) st.mix_blend_mode = BlendMode::Difference;
+        else if (ascii_ieq(val, "exclusion")) st.mix_blend_mode = BlendMode::Exclusion;
+        else if (ascii_ieq(val, "hue")) st.mix_blend_mode = BlendMode::Hue;
+        else if (ascii_ieq(val, "saturation")) st.mix_blend_mode = BlendMode::Saturation;
+        else if (ascii_ieq(val, "color")) st.mix_blend_mode = BlendMode::Color;
+        else if (ascii_ieq(val, "luminosity")) st.mix_blend_mode = BlendMode::Luminosity;
+        else if (ascii_ieq(val, "plus-lighter")) st.mix_blend_mode = BlendMode::PlusLighter;
     } else if (prop == "z-index") {
         if (ascii_ieq(val, "auto")) {
             st.z_index = 0;
@@ -547,23 +770,19 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, const std::strin
         } else if (parse_int(val, st.z_index)) {
             st.z_index_auto = false;
         }
+    } else if (prop == "counter-reset") {
+        parse_counter_list(val, 0, st.counter_reset);
+    } else if (prop == "counter-increment") {
+        parse_counter_list(val, 1, st.counter_increment);
     } else if (prop == "content") {
         std::string_view v = trim_view(val);
+        if (out_content_expr) *out_content_expr = std::string(v);
         if (ascii_ieq(v, "none") || ascii_ieq(v, "normal")) {
             st.has_content = false;
             st.content.clear();
-        } else if (v.size() >= 2 && (v.front() == '"' || v.front() == '\'') && v.back() == v.front()) {
-            st.has_content = true;
-            st.content.clear();
-            for (size_t i = 1; i + 1 < v.size(); ++i) {
-                if (v[i] == '\\' && i + 2 < v.size()) {
-                    ++i;
-                    if (v[i] == 'a' || v[i] == 'A') st.content.push_back('\n');
-                    else st.content.push_back(v[i]);
-                } else {
-                    st.content.push_back(v[i]);
-                }
-            }
+        } else if (!out_content_expr) {
+            CounterEnv empty_env;
+            eval_content_value(v, empty_env, st.has_content, st.content);
         }
     } else if (prop == "width" || prop == "inline-size") {
         parse_length(val, st.width, fp, root_font, vw, vh);
@@ -733,6 +952,64 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, const std::strin
     } else if (prop == "border-spacing") {
         auto t = split_css_tokens(val);
         if (!t.empty()) st.border_spacing = parse_px_val(t[0], fp, root_font, vw, vh, 0.0f);
+    } else if (prop == "outline") {
+        auto toks = split_css_tokens(val);
+        bool none = false, got_w = false, got_s = false, got_c = false;
+        float w = 3.0f; // CSS UI initial outline-width: medium (3px)
+        Color c = st.color;
+        BorderStyle bs = BorderStyle::None;
+        for (auto t : toks) {
+            if (ascii_ieq(t, "none") || ascii_ieq(t, "hidden")) { none = true; bs = BorderStyle::None; got_s = true; continue; }
+            if (t == "0") { w = 0.0f; got_w = true; continue; }
+            if (ascii_ieq(t, "dashed")) { bs = BorderStyle::Dashed; got_s = true; continue; }
+            if (ascii_ieq(t, "dotted")) { bs = BorderStyle::Dotted; got_s = true; continue; }
+            if (ascii_ieq(t, "solid") || ascii_ieq(t, "double") || ascii_ieq(t, "auto") ||
+                ascii_ieq(t, "groove") || ascii_ieq(t, "ridge") || ascii_ieq(t, "inset") || ascii_ieq(t, "outset")) {
+                bs = BorderStyle::Solid; got_s = true; continue;
+            }
+            if (ascii_ieq(t, "thin")) { w = 1.0f; got_w = true; continue; }
+            if (ascii_ieq(t, "medium")) { w = 3.0f; got_w = true; continue; }
+            if (ascii_ieq(t, "thick")) { w = 5.0f; got_w = true; continue; }
+            if (ascii_ieq(t, "invert")) { c = st.color; got_c = true; continue; }
+            Length l;
+            if (!got_w && parse_length(t, l, fp, root_font, vw, vh) && !l.is_auto()) {
+                w = std::max(0.0f, l.resolve(0.0f, fp, root_font, vw, vh));
+                got_w = true;
+                continue;
+            }
+            Color col;
+            if (parse_color_or_current(t, st.color, col)) { c = col; got_c = true; }
+        }
+        if (none || (got_w && w == 0.0f && !got_s)) {
+            st.outline_width = 0.0f;
+            st.outline_style = BorderStyle::None;
+        } else {
+            st.outline_width = w;
+            st.outline_style = got_s ? bs : BorderStyle::None;
+            st.outline_color = got_c ? c : st.color;
+        }
+    } else if (prop == "outline-width") {
+        if (ascii_ieq(val, "thin")) st.outline_width = 1.0f;
+        else if (ascii_ieq(val, "medium")) st.outline_width = 3.0f;
+        else if (ascii_ieq(val, "thick")) st.outline_width = 5.0f;
+        else st.outline_width = std::max(0.0f, parse_px_val(val, fp, root_font, vw, vh, 0.0f));
+    } else if (prop == "outline-style") {
+        if (ascii_ieq(val, "none") || ascii_ieq(val, "hidden")) {
+            st.outline_style = BorderStyle::None;
+            st.outline_width = 0.0f;
+        } else if (ascii_ieq(val, "dashed")) st.outline_style = BorderStyle::Dashed;
+        else if (ascii_ieq(val, "dotted")) st.outline_style = BorderStyle::Dotted;
+        else if (ascii_ieq(val, "solid") || ascii_ieq(val, "double") || ascii_ieq(val, "auto") ||
+                 ascii_ieq(val, "groove") || ascii_ieq(val, "ridge") || ascii_ieq(val, "inset") || ascii_ieq(val, "outset"))
+            st.outline_style = BorderStyle::Solid;
+        if (st.outline_style != BorderStyle::None && st.outline_width <= 0.0f) st.outline_width = 3.0f;
+        if (st.outline_style != BorderStyle::None && st.outline_color.transparent()) st.outline_color = st.color;
+    } else if (prop == "outline-color") {
+        Color c;
+        if (ascii_ieq(val, "invert")) st.outline_color = st.color;
+        else if (parse_color_or_current(val, st.color, c)) st.outline_color = c;
+    } else if (prop == "outline-offset") {
+        st.outline_offset = parse_px_val(val, fp, root_font, vw, vh, 0.0f);
     } else if (prop == "transform") {
         if (ascii_ieq(val, "none")) {
             st.translate_x = Length::px(0);
@@ -974,11 +1251,11 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, const std::strin
         if (parse_color_or_current(val, st.color, c)) st.background = c;
     } else if (prop == "color") {
         Color c;
-        if (parse_css_color(val, c)) st.color = c;
+        if (parse_color_or_current(val, st.color, c)) st.color = c;
     } else if (prop == "fill") {
         Color c;
         if (ascii_ieq(val, "currentColor")) st.svg_fill = Color::clear();
-        else if (parse_css_color(val, c)) st.svg_fill = c;
+        else if (parse_color_or_current(val, st.color, c)) st.svg_fill = c;
     } else if (prop == "animation-name") {
         st.animation_name = ascii_ieq(val, "none") ? std::string{} : std::string(trim_view(val));
     } else if (prop == "animation-duration" || prop == "animation-delay" || prop == "transition-duration") {
@@ -1053,26 +1330,41 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, const std::strin
         if (parse_float(val, o)) st.opacity = std::clamp(o, 0.0f, 1.0f);
     } else if (prop == "box-shadow") {
         if (ascii_ieq(val, "none")) {
-            st.shadow.present = false;
+            st.shadow = BoxShadow{};
         } else {
-            BoxShadow bs;
-            float nums[4]{};
-            int ncnt = 0;
-            for (auto tok : split_css_tokens(val)) {
-                if (ascii_ieq(tok, "inset")) continue;
-                Color c;
-                Length l;
-                if (parse_color_or_current(tok, st.color, c)) bs.color = c;
-                else if (ncnt < 4 && parse_length(tok, l, fp, root_font, vw, vh) && !l.is_auto())
-                    nums[ncnt++] = l.resolve(0.0f, fp, root_font, vw, vh);
-            }
-            if (ncnt >= 2) {
-                bs.offset_x = nums[0]; bs.offset_y = nums[1];
-                bs.blur = (ncnt >= 3) ? nums[2] : 0.0f;
-                bs.spread = (ncnt >= 4) ? nums[3] : 0.0f;
-                if (bs.color.transparent()) bs.color = Color::rgba(0, 0, 0, 48);
-                bs.present = true;
-                st.shadow = bs;
+            // Split top-level comma-separated shadow layers and apply the first valid shadow
+            size_t seg_s = 0;
+            int pd = 0;
+            for (size_t i = 0; i <= val.size(); ++i) {
+                if (i < val.size()) {
+                    if (val[i] == '(') ++pd;
+                    else if (val[i] == ')' && pd > 0) --pd;
+                }
+                if (i == val.size() || (val[i] == ',' && pd == 0)) {
+                    std::string_view seg = trim_view(val.substr(seg_s, i - seg_s));
+                    seg_s = i + 1;
+                    if (seg.empty()) continue;
+                    BoxShadow bs;
+                    float nums[4]{};
+                    int ncnt = 0;
+                    for (auto tok : split_css_tokens(seg)) {
+                        if (ascii_ieq(tok, "inset")) { bs.inset = true; continue; }
+                        Color c;
+                        Length l;
+                        if (parse_color_or_current(tok, st.color, c)) bs.color = c;
+                        else if (ncnt < 4 && parse_length(tok, l, fp, root_font, vw, vh) && !l.is_auto())
+                            nums[ncnt++] = l.resolve(0.0f, fp, root_font, vw, vh);
+                    }
+                    if (ncnt >= 2) {
+                        bs.offset_x = nums[0]; bs.offset_y = nums[1];
+                        bs.blur = (ncnt >= 3) ? nums[2] : 0.0f;
+                        bs.spread = (ncnt >= 4) ? nums[3] : 0.0f;
+                        if (bs.color.transparent()) bs.color = Color::rgba(0, 0, 0, 48);
+                        bs.present = true;
+                        st.shadow = bs;
+                        break;
+                    }
+                }
             }
         }
     } else if (prop == "font") {
@@ -1298,6 +1590,24 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, const std::strin
         st.row_gap = parse_px_val(val, fp, root_font, vw, vh, 0.0f);
     } else if (prop == "column-gap" || prop == "grid-column-gap") {
         st.col_gap = parse_px_val(val, fp, root_font, vw, vh, 0.0f);
+    } else if (prop == "column-count") {
+        if (ascii_ieq(val, "auto")) {
+            st.column_count = 0;
+        } else {
+            int n = 0;
+            if (parse_int(val, n) && n > 0) st.column_count = n;
+        }
+    } else if (prop == "columns") {
+        st.column_count = 0;
+        for (auto tok : split_css_tokens(val)) {
+            if (ascii_ieq(tok, "auto")) continue;
+            bool digits_only = !tok.empty();
+            for (char ch : tok) if (!is_ascii_digit(ch)) { digits_only = false; break; }
+            if (digits_only) {
+                int n = 0;
+                if (parse_int(tok, n) && n > 0) st.column_count = n;
+            }
+        }
     } else if (prop == "grid-template-columns") {
         st.grid_cols = parse_grid_tracks(val, fp, root_font, vw, vh);
     } else if (prop == "grid-template-rows") {
@@ -1393,12 +1703,74 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, const std::strin
 struct MatchedDecl {
     const Declaration* decl;
     uint8_t origin; // 0=UA, 1=author, 2=inline
+    uint32_t layer_rank; // 0..N-1 for declared cascade layers, UINT32_MAX for unlayered
     uint32_t specificity;
     uint32_t sheet_idx;
     uint32_t order;
 };
 
 using ShadowSheetCache = std::unordered_map<std::string, Stylesheet>;
+using SheetLayerRanks = std::vector<std::vector<uint32_t>>;
+
+std::string disambiguate_anon_layer(const std::string& name, size_t sheet_idx) {
+    if (name.find("#anon") == std::string::npos) return name;
+    std::string out;
+    out.reserve(name.size() + 8);
+    size_t pos = 0;
+    while (pos < name.size()) {
+        size_t hit = name.find("#anon", pos);
+        if (hit == std::string::npos) {
+            out.append(name, pos, std::string::npos);
+            break;
+        }
+        out.append(name, pos, hit - pos);
+        out += "#s" + std::to_string(sheet_idx) + "_anon";
+        pos = hit + 5;
+    }
+    return out;
+}
+
+void merge_layer_name(std::vector<std::string>& merged, const std::string& full_name) {
+    if (full_name.empty()) return;
+    if (std::find(merged.begin(), merged.end(), full_name) != merged.end()) return;
+    size_t dot = full_name.rfind('.');
+    if (dot != std::string::npos) {
+        std::string parent = full_name.substr(0, dot);
+        merge_layer_name(merged, parent);
+        auto it = std::find(merged.begin(), merged.end(), parent);
+        if (it != merged.end()) {
+            merged.insert(it, full_name);
+            return;
+        }
+    }
+    merged.push_back(full_name);
+}
+
+SheetLayerRanks build_layer_ranks(const std::vector<const Stylesheet*>& sheets, size_t first_author = 1) {
+    std::vector<std::string> merged;
+    for (size_t s_idx = first_author; s_idx < sheets.size(); ++s_idx) {
+        for (const auto& lname : sheets[s_idx]->layer_order) {
+            merge_layer_name(merged, disambiguate_anon_layer(lname, s_idx));
+        }
+    }
+    std::unordered_map<std::string, uint32_t> rank_map;
+    rank_map.reserve(merged.size());
+    for (size_t i = 0; i < merged.size(); ++i)
+        rank_map.emplace(merged[i], static_cast<uint32_t>(i));
+
+    SheetLayerRanks out(sheets.size());
+    for (size_t s_idx = 0; s_idx < sheets.size(); ++s_idx) {
+        const auto& rules = sheets[s_idx]->rules;
+        out[s_idx].assign(rules.size(), UINT32_MAX);
+        if (s_idx < first_author || rank_map.empty()) continue;
+        for (size_t r_idx = 0; r_idx < rules.size(); ++r_idx) {
+            if (rules[r_idx].layer.empty()) continue;
+            auto it = rank_map.find(disambiguate_anon_layer(rules[r_idx].layer, s_idx));
+            if (it != rank_map.end()) out[s_idx][r_idx] = it->second;
+        }
+    }
+    return out;
+}
 
 void collect_shadow_styles(const Node* host, ShadowSheetCache& cache, const MediaEnv& env,
                            std::vector<const Stylesheet*>& out_sheets) {
@@ -1418,8 +1790,10 @@ void collect_shadow_styles(const Node* host, ShadowSheetCache& cache, const Medi
 }
 
 void compute_rec(const Node* node, const ComputedStyle* parent, float root_font,
-                 const std::vector<const Stylesheet*>& sheets, StyleMap& out,
+                 const std::vector<const Stylesheet*>& sheets,
+                 const SheetLayerRanks& sheet_ranks, StyleMap& out,
                  const MediaEnv& env, ShadowSheetCache& shadow_cache,
+                 CounterEnv& counters, std::vector<CounterSave>& parent_saves,
                  std::string_view doc_hash = {},
                  const Node* shadow_host = nullptr,
                  const std::vector<const Stylesheet*>* parent_shadow_sheets = nullptr) {
@@ -1487,7 +1861,7 @@ void compute_rec(const Node* node, const ComputedStyle* parent, float root_font,
                 }
                 if (hit) {
                     for (const auto& d : rule.declarations)
-                        matched.push_back({&d, 1, best_spec, 0u, rule.order});
+                        matched.push_back({&d, 1, UINT32_MAX, best_spec, 0u, rule.order});
                 }
             }
         }
@@ -1507,7 +1881,7 @@ void compute_rec(const Node* node, const ComputedStyle* parent, float root_font,
                     }
                     if (hit) {
                         for (const auto& d : rule.declarations)
-                            matched.push_back({&d, 1, best_spec, 0u, rule.order});
+                            matched.push_back({&d, 1, UINT32_MAX, best_spec, 0u, rule.order});
                     }
                 }
             }
@@ -1516,7 +1890,10 @@ void compute_rec(const Node* node, const ComputedStyle* parent, float root_font,
         for (size_t s_idx = 0; s_idx < sheets.size(); ++s_idx) {
             uint8_t origin = (s_idx == 0) ? 0 : 1;
             const auto& sheet = *sheets[s_idx];
-            for (const auto& rule : sheet.rules) {
+            const auto& ranks = sheet_ranks[s_idx];
+            for (size_t r_idx = 0; r_idx < sheet.rules.size(); ++r_idx) {
+                const auto& rule = sheet.rules[r_idx];
+                uint32_t lrank = ranks[r_idx];
                 bool hit = false, hit_b = false, hit_a = false;
                 uint32_t best_spec = 0, best_b = 0, best_a = 0;
                 for (const auto& sel : rule.selectors) {
@@ -1545,16 +1922,16 @@ void compute_rec(const Node* node, const ComputedStyle* parent, float root_font,
                 uint32_t eff_sheet = static_cast<uint32_t>(s_idx + 1);
                 if (hit) {
                     for (const auto& d : rule.declarations)
-                        matched.push_back({&d, origin, best_spec, eff_sheet, rule.order});
+                        matched.push_back({&d, origin, lrank, best_spec, eff_sheet, rule.order});
                 }
                 if (hit_b) {
                     for (const auto& d : rule.declarations)
-                        matched_before.push_back({&d, origin, best_b, eff_sheet, rule.order});
+                        matched_before.push_back({&d, origin, lrank, best_b, eff_sheet, rule.order});
                 }
                 if (hit_a) {
                     for (const auto& d : rule.declarations) {
                         if (d.property == "clear" && !ascii_ieq(d.value, "none")) st.has_clearfix = true;
-                        matched_after.push_back({&d, origin, best_a, eff_sheet, rule.order});
+                        matched_after.push_back({&d, origin, lrank, best_a, eff_sheet, rule.order});
                     }
                 }
             }
@@ -1564,13 +1941,16 @@ void compute_rec(const Node* node, const ComputedStyle* parent, float root_font,
         if (node->has_attr("style")) {
             inline_decls = parse_inline_style(node->attr("style"));
             for (const auto& d : inline_decls)
-                matched.push_back({&d, 2, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu});
+                matched.push_back({&d, 2, UINT32_MAX, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu});
         }
 
+        // CSS Cascade L5 §6.1: !important > origin > cascade layer (inverted for !important) > specificity > order
         auto sort_decls = [](std::vector<MatchedDecl>& v) {
             std::stable_sort(v.begin(), v.end(), [](const MatchedDecl& a, const MatchedDecl& b) {
                 if (a.decl->important != b.decl->important) return !a.decl->important && b.decl->important;
                 if (a.origin != b.origin) return a.origin < b.origin;
+                if (a.layer_rank != b.layer_rank)
+                    return a.decl->important ? (a.layer_rank > b.layer_rank) : (a.layer_rank < b.layer_rank);
                 if (a.specificity != b.specificity) return a.specificity < b.specificity;
                 if (a.sheet_idx != b.sheet_idx) return a.sheet_idx < b.sheet_idx;
                 return a.order < b.order;
@@ -1592,11 +1972,17 @@ void compute_rec(const Node* node, const ComputedStyle* parent, float root_font,
             if (node->has_attr("height")) parse_length(node->attr("height"), st.height, st.font_size, root_font, vw, vh);
         }
 
+        std::string content_expr;
         for (const auto& m : matched) {
             if (m.decl->property == "font-size" ||
                 (m.decl->property.size() >= 2 && m.decl->property[0] == '-' && m.decl->property[1] == '-'))
                 continue;
-            apply_decl(st, parent, m.decl->property, m.decl->value, pfont, root_font, vw, vh);
+            apply_decl(st, parent, m.decl->property, m.decl->value, pfont, root_font, vw, vh, &content_expr);
+        }
+        if (st.display != Display::None) {
+            apply_counters(st, counters, parent_saves);
+            if (!content_expr.empty())
+                eval_content_value(content_expr, counters, st.has_content, st.content);
         }
 
         auto build_pseudo = [&](std::vector<MatchedDecl>& pdecls) -> std::shared_ptr<ComputedStyle> {
@@ -1619,13 +2005,20 @@ void compute_rec(const Node* node, const ComputedStyle* parent, float root_font,
                     m.decl->property == "font-size")
                     apply_decl(*ps, &st, m.decl->property, m.decl->value, st.font_size, root_font, vw, vh);
             }
+            std::string pcontent_expr;
             for (const auto& m : pdecls) {
                 if (m.decl->property == "font-size" ||
                     (m.decl->property.size() >= 2 && m.decl->property[0] == '-' && m.decl->property[1] == '-'))
                     continue;
-                apply_decl(*ps, &st, m.decl->property, m.decl->value, st.font_size, root_font, vw, vh);
+                apply_decl(*ps, &st, m.decl->property, m.decl->value, st.font_size, root_font, vw, vh, &pcontent_expr);
             }
-            if (!ps->has_content || ps->display == Display::None) return nullptr;
+            if (ps->display == Display::None) return nullptr;
+            std::vector<CounterSave> pseudo_saves;
+            apply_counters(*ps, counters, pseudo_saves);
+            if (!pcontent_expr.empty())
+                eval_content_value(pcontent_expr, counters, ps->has_content, ps->content);
+            restore_counters(counters, pseudo_saves);
+            if (!ps->has_content) return nullptr;
             return ps;
         };
         if (st.display != Display::None) {
@@ -1645,13 +2038,18 @@ void compute_rec(const Node* node, const ComputedStyle* parent, float root_font,
         scoped.reserve(1 + own_shadow_sheets.size());
         if (!sheets.empty()) scoped.push_back(sheets[0]); // UA stylesheet
         for (const Stylesheet* ss : own_shadow_sheets) scoped.push_back(ss);
+        SheetLayerRanks scoped_ranks = build_layer_ranks(scoped, 1);
+        std::vector<CounterSave> shadow_saves;
         for (const auto& ch : node->shadow_root->children)
-            compute_rec(ch.get(), self_st, root_font, scoped, out, env, shadow_cache, doc_hash, node, nullptr);
+            compute_rec(ch.get(), self_st, root_font, scoped, scoped_ranks, out, env, shadow_cache, counters, shadow_saves, doc_hash, node, nullptr);
+        restore_counters(counters, shadow_saves);
     }
 
     const std::vector<const Stylesheet*>* child_slotted = own_shadow_sheets.empty() ? nullptr : &own_shadow_sheets;
+    std::vector<CounterSave> child_saves;
     for (const auto& ch : node->children)
-        compute_rec(ch.get(), self_st, root_font, sheets, out, env, shadow_cache, doc_hash, shadow_host, child_slotted);
+        compute_rec(ch.get(), self_st, root_font, sheets, sheet_ranks, out, env, shadow_cache, counters, child_saves, doc_hash, shadow_host, child_slotted);
+    restore_counters(counters, child_saves);
 }
 
 } // namespace
@@ -1705,10 +2103,13 @@ StyleMap compute_styles(const Document& doc, const std::vector<Stylesheet>& auth
     all.reserve(1 + author_sheets.size());
     all.push_back(&default_ua_stylesheet());
     for (const auto& s : author_sheets) all.push_back(&s);
+    SheetLayerRanks ranks = build_layer_ranks(all, 1);
 
     StyleMap out;
     ShadowSheetCache shadow_cache;
-    if (doc.root) compute_rec(doc.root.get(), nullptr, 16.0f, all, out, env, shadow_cache, doc.url_hash);
+    CounterEnv counters;
+    std::vector<CounterSave> root_saves;
+    if (doc.root) compute_rec(doc.root.get(), nullptr, 16.0f, all, ranks, out, env, shadow_cache, counters, root_saves, doc.url_hash);
     return out;
 }
 

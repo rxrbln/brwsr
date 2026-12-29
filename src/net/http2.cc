@@ -7,8 +7,9 @@
 #include "abi/endian.h"
 
 #include <algorithm>
-#include <chrono>
+#include <array>
 #include <cstring>
+#include <time.h>
 
 namespace brwsr {
 
@@ -131,28 +132,27 @@ struct HuffNode {
     int16_t sym = -1;
 };
 
-const std::vector<HuffNode>& huff_trie() {
-    static std::vector<HuffNode> nodes;
-    if (nodes.empty()) {
-        nodes.reserve(514);
-        nodes.push_back(HuffNode{});
-        for (int s = 0; s < 257; ++s) {
-            int cur = 0;
-            uint32_t code = kHuffTable[s].code;
-            uint8_t bits = kHuffTable[s].bits;
-            for (int b = bits - 1; b >= 0; --b) {
-                int bit = static_cast<int>((code >> b) & 1u);
-                if (nodes[cur].child[bit] < 0) {
-                    nodes[cur].child[bit] = static_cast<int16_t>(nodes.size());
-                    nodes.push_back(HuffNode{});
-                }
-                cur = nodes[cur].child[bit];
+constexpr std::array<HuffNode, 513> build_huff_trie() {
+    std::array<HuffNode, 513> nodes{};
+    int next_node = 1;
+    for (int s = 0; s < 257; ++s) {
+        int cur = 0;
+        uint32_t code = kHuffTable[s].code;
+        uint8_t bits = kHuffTable[s].bits;
+        for (int b = bits - 1; b >= 0; --b) {
+            int bit = static_cast<int>((code >> b) & 1u);
+            if (nodes[static_cast<size_t>(cur)].child[bit] < 0) {
+                nodes[static_cast<size_t>(cur)].child[bit] = static_cast<int16_t>(next_node++);
             }
-            nodes[cur].sym = static_cast<int16_t>(s);
+            cur = nodes[static_cast<size_t>(cur)].child[bit];
         }
+        nodes[static_cast<size_t>(cur)].sym = static_cast<int16_t>(s);
     }
     return nodes;
 }
+
+// Compile-time immutable RFC 7541 Appendix B Huffman trie (thread-safe with -fno-threadsafe-statics)
+inline constexpr std::array<HuffNode, 513> kHuffTrie = build_huff_trie();
 
 void encode_int(uint32_t value, uint8_t prefix_bits, uint8_t prefix_mask, std::vector<uint8_t>& out) {
     const uint32_t max_pfx = (1u << prefix_bits) - 1u;
@@ -252,7 +252,7 @@ bool h2_decode_frame(const uint8_t* data, size_t len, H2Frame& out, size_t& cons
 }
 
 bool hpack_huffman_decode(const uint8_t* src, size_t len, std::string& out) {
-    const auto& trie = huff_trie();
+    const auto& trie = kHuffTrie;
     out.clear();
     out.reserve(len * 2);
     int cur = 0;
@@ -480,14 +480,19 @@ H2ExchangeResult h2_perform_request(const H2HeaderList& req_headers,
 
     // 3. Receive frames until stream 1 END_STREAM (or RST_STREAM / GOAWAY / deadline / size cap)
     constexpr size_t kMaxH2BodyBytes = 24u << 20;
-    const auto h2_deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(12000);
+    auto monotonic_ms = []() -> int64_t {
+        struct timespec ts{};
+        ::clock_gettime(CLOCK_MONOTONIC, &ts);
+        return static_cast<int64_t>(ts.tv_sec) * 1000 + static_cast<int64_t>(ts.tv_nsec / 1000000);
+    };
+    const int64_t h2_deadline_ms = monotonic_ms() + 12000;
     std::vector<uint8_t> hdr_block;
     bool stream_ended = false;
     uint32_t pending_window_conn = 0;
     uint32_t pending_window_stream = 0;
 
     while (!stream_ended) {
-        if (std::chrono::steady_clock::now() >= h2_deadline) {
+        if (monotonic_ms() >= h2_deadline_ms) {
             if (res.status == 0) res.error = "HTTP/2 request timed out";
             break;
         }
@@ -515,6 +520,12 @@ H2ExchangeResult h2_perform_request(const H2HeaderList& req_headers,
 
         if (f.type == H2FrameType::Settings) {
             if ((f.flags & h2_flags::kAck) == 0) {
+                // Respect peer SETTINGS_HEADER_TABLE_SIZE (0x0001) if advertised
+                for (size_t off = 0; off + 6 <= f.payload.size(); off += 6) {
+                    uint16_t sid = abi::rd_be16(f.payload.data() + off);
+                    uint32_t sval = abi::rd_be32(f.payload.data() + off + 2);
+                    if (sid == 0x0001u) enc.set_max_table_size(std::min<size_t>(sval, 65536u));
+                }
                 H2Frame ack;
                 ack.type = H2FrameType::Settings;
                 ack.flags = h2_flags::kAck;
@@ -543,14 +554,22 @@ H2ExchangeResult h2_perform_request(const H2HeaderList& req_headers,
                     if (f.flags & h2_flags::kPadded) {
                         if (start < end) pad = f.payload[start++];
                     }
-                    if (f.flags & h2_flags::kPriority) start += 5;
-                    if (end >= pad) end -= pad;
+                    if (f.flags & h2_flags::kPriority) {
+                        start = (start + 5 <= end) ? (start + 5) : end;
+                    }
+                    if (pad <= end - start) end -= pad;
+                    else end = start;
                 }
                 if (start < end) hdr_block.insert(hdr_block.end(), f.payload.begin() + static_cast<ptrdiff_t>(start),
                                                   f.payload.begin() + static_cast<ptrdiff_t>(end));
                 if (f.flags & h2_flags::kEndHeaders) {
                     H2HeaderList decoded;
                     if (dec.decode(hdr_block.data(), hdr_block.size(), decoded)) {
+                        // RFC 9113 §8.1: discard interim 1xx headers when final response HEADERS arrive
+                        if (res.status >= 100 && res.status < 200) {
+                            res.status = 0;
+                            res.headers.clear();
+                        }
                         for (auto& kv : decoded) {
                             if (kv.first == ":status") {
                                 res.status = std::atoi(kv.second.c_str());
@@ -567,7 +586,8 @@ H2ExchangeResult h2_perform_request(const H2HeaderList& req_headers,
                 size_t end = f.payload.size();
                 if (f.flags & h2_flags::kPadded) {
                     uint8_t pad = (start < end) ? f.payload[start++] : 0;
-                    if (end >= pad) end -= pad;
+                    if (pad <= end - start) end -= pad;
+                    else end = start;
                 }
                 if (start < end) {
                     size_t n = end - start;

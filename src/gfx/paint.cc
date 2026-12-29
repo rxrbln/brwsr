@@ -47,17 +47,20 @@ void paint_box_self(const LayoutBox& box, std::vector<DrawCmd>& out, float op, b
     if (st.visible) {
         // 1. Box shadow
         if (st.shadow.present && !st.shadow.color.transparent()) {
-            DrawCmd cmd;
-            cmd.op = DrawOp::ShadowRect;
-            cmd.rect = {bb.x + st.shadow.offset_x - st.shadow.spread,
-                        bb.y + st.shadow.offset_y - st.shadow.spread,
-                        bb.w + st.shadow.spread * 2.0f,
-                        bb.h + st.shadow.spread * 2.0f};
-            cmd.color = st.shadow.color;
-            cmd.radius = radius;
-            cmd.blur = st.shadow.blur;
-            cmd.opacity = op;
-            out.push_back(std::move(cmd));
+            Rect sr{bb.x + st.shadow.offset_x - st.shadow.spread,
+                    bb.y + st.shadow.offset_y - st.shadow.spread,
+                    bb.w + st.shadow.spread * 2.0f,
+                    bb.h + st.shadow.spread * 2.0f};
+            if (!sr.empty()) {
+                DrawCmd cmd;
+                cmd.op = DrawOp::ShadowRect;
+                cmd.rect = sr;
+                cmd.color = st.shadow.color;
+                cmd.radius = (radius > 0.0f) ? std::max(0.0f, radius + st.shadow.spread) : 0.0f;
+                cmd.blur = st.shadow.blur;
+                cmd.opacity = op;
+                out.push_back(std::move(cmd));
+            }
         }
 
         // 2. Background color, CSS gradients, & background-image (CSS Backgrounds & Borders L3)
@@ -159,7 +162,7 @@ void paint_box_self(const LayoutBox& box, std::vector<DrawCmd>& out, float op, b
                         cmd.rect = {bb.x + px, bb.y + py, iw, ih};
                         cmd.image = box.bg_image;
                         cmd.opacity = op;
-                        cmd.radius = radius;
+                        cmd.radius = 0.0f;
                         cmd.filter_invert = st.filter_invert;
                         cmd.filter_brightness = st.filter_brightness;
                         cmd.filter_grayscale = st.filter_grayscale;
@@ -208,11 +211,22 @@ void paint_box_self(const LayoutBox& box, std::vector<DrawCmd>& out, float op, b
         }
     }
 
-    // 4. Optional clipping (also clip form input/textarea/select text to border box; preserve border-radius)
+    // 4. Optional clipping (clip to padding box so children never overwrite borders; preserve inner border-radius)
     bool is_form_clip = (box.node && box.node->is_element() &&
                          (box.node->tag == "input" || box.node->tag == "textarea" || box.node->tag == "select"));
-    pushed_clip = is_form_clip || (st.overflow == Overflow::Hidden || st.overflow == Overflow::Scroll || st.overflow == Overflow::Auto);
-    if (pushed_clip) DisplayList::push_clip_into(out, bb, radius);
+    bool has_overflow_clip = (st.overflow != Overflow::Visible ||
+                              st.overflow_x != Overflow::Visible ||
+                              st.overflow_y != Overflow::Visible);
+    pushed_clip = is_form_clip || has_overflow_clip;
+    if (pushed_clip) {
+        Rect pb{bb.x + st.border_left,
+                bb.y + st.border_top,
+                std::max(0.0f, bb.w - st.border_left - st.border_right),
+                std::max(0.0f, bb.h - st.border_top - st.border_bottom)};
+        float min_bw = std::min({st.border_top, st.border_right, st.border_bottom, st.border_left});
+        float clip_radius = std::max(0.0f, radius - min_bw);
+        DisplayList::push_clip_into(out, pb, clip_radius);
+    }
 
     // 5. Image / inline SVG payload
     if (st.visible && box.image && box.image->valid()) {
@@ -222,7 +236,9 @@ void paint_box_self(const LayoutBox& box, std::vector<DrawCmd>& out, float op, b
         cmd.image = box.image;
         cmd.object_fit = st.object_fit;
         cmd.opacity = op;
-        cmd.radius = radius;
+        cmd.radius = st.border_radius_pct
+            ? (std::min(cb.w, cb.h) * (st.border_radius * 0.01f))
+            : std::max(0.0f, radius - std::max({st.border_top, st.border_right, st.border_bottom, st.border_left}));
         cmd.filter_invert = st.filter_invert;
         cmd.filter_brightness = st.filter_brightness;
         cmd.filter_grayscale = st.filter_grayscale;

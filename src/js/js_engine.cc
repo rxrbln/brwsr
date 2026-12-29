@@ -67,6 +67,8 @@ struct DomBridge {
     int         vw = 1280, vh = 800;
     float       dpr = 1.0f;
     bool        coarse_pointer = false;
+    bool        detached = false;
+    bool        reporting_error = false;
     int         dispatch_depth = 0;
     int         module_load_count = 0;
     int         http_fetch_count = 0;
@@ -1381,6 +1383,146 @@ void remove_listener(DomBridge* br, JSRuntime* r, uint32_t nid, const JSVal* a, 
     }
 }
 
+bool dispatch_event_internal(DomBridge* b, uint32_t start_nid, JSVal ev_val, bool bubbles);
+
+struct BoolFlagGuard {
+    bool& flag;
+    explicit BoolFlagGuard(bool& f) : flag(f) { flag = true; }
+    ~BoolFlagGuard() { flag = false; }
+};
+
+void report_uncaught_error(JSRuntime& rt, JSVal err_val) {
+    DomBridge* br = get_bridge(&rt);
+    if (!br || br->detached || br->reporting_error) return;
+    BoolFlagGuard guard(br->reporting_error);
+
+    JSVal roots[3] = { err_val, JS_UNDEF, JS_UNDEF }; // err, msg, ev
+    GcFrame gf{rt.gcTop, roots, 3};
+    rt.gcTop = &gf;
+
+    std::string msg_str = "Uncaught error";
+    {
+        ErrFrame ef;
+        rt.pushErrFrame(ef);
+        if (setjmp(ef.env) == 0) {
+            if (isTag(roots[0], TAG_OBJ)) {
+                JSVal mv = rt.getObjProp(asPtr<JSObject>(roots[0]), rt.internProp("message"));
+                if (mv != JS_UNDEF && mv != JS_NULL) msg_str = rt.toString(mv);
+                else msg_str = rt.toString(roots[0]);
+            } else {
+                msg_str = rt.toString(roots[0]);
+            }
+            rt.errTop = ef.prev;
+        } else {
+            rt.errTop = ef.prev;
+        }
+    }
+    roots[1] = fromPtr(TAG_STR, rt.newString(msg_str));
+
+    JSObject* err_proto = rt.eventProto ? rt.eventProto : rt.objProto;
+    JSVal ee_ctor = rt.globals[rt.internGlobal("ErrorEvent")];
+    if (isTag(ee_ctor, TAG_FUNC)) {
+        JSVal ep = rt.getProp(ee_ctor, rt.internProp("prototype"));
+        if (isTag(ep, TAG_OBJ)) err_proto = asPtr<JSObject>(ep);
+    }
+    JSObject* ev = rt.newObject(0, err_proto);
+    roots[2] = fromPtr(TAG_OBJ, ev);
+    rt.setObjProp(ev, rt.internProp("type"), fromPtr(TAG_STR, rt.newString("error")));
+    rt.setObjProp(ev, rt.internProp("bubbles"), JS_FALSE);
+    rt.setObjProp(ev, rt.internProp("cancelable"), JS_TRUE);
+    rt.setObjProp(ev, rt.internProp("composed"), JS_FALSE);
+    rt.setObjProp(ev, rt.internProp("defaultPrevented"), JS_FALSE);
+    rt.setObjProp(ev, rt.internProp("target"), rt.globalThisVal);
+    rt.setObjProp(ev, rt.internProp("currentTarget"), JS_NULL);
+    rt.setObjProp(ev, rt.internProp("message"), roots[1]);
+    rt.setObjProp(ev, rt.internProp("filename"), fromPtr(TAG_STR, rt.newString(br->url)));
+    rt.setObjProp(ev, rt.internProp("lineno"), fromNum(0.0));
+    rt.setObjProp(ev, rt.internProp("colno"), fromNum(0.0));
+    rt.setObjProp(ev, rt.internProp("error"), roots[0]);
+    rt.setObjProp(ev, rt.internProp("timeStamp"), fromNum(vmNowMs() - rt.startTimeMs));
+    rt.setObjProp(ev, rt.internProp("__stopProp"), JS_FALSE);
+    rt.setObjProp(ev, rt.internProp("__stopImm"), JS_FALSE);
+
+    // Invoke window.onerror(message, source, lineno, colno, error) if set
+    JSVal onerr = isTag(rt.globalThisVal, TAG_OBJ)
+        ? rt.getObjProp(asPtr<JSObject>(rt.globalThisVal), rt.internProp("onerror"))
+        : JS_UNDEF;
+    if (isTag(onerr, TAG_FUNC)) {
+        ErrFrame ef;
+        rt.pushErrFrame(ef);
+        if (setjmp(ef.env) == 0) {
+            JSVal args[5] = { roots[1], fromPtr(TAG_STR, rt.newString(br->url)), fromNum(0.0), fromNum(0.0), roots[0] };
+            GcFrame gf2{rt.gcTop, args, 5};
+            rt.gcTop = &gf2;
+            rt.call(onerr, rt.globalThisVal, args, 5);
+            rt.gcTop = gf2.prev;
+            rt.errTop = ef.prev;
+        } else {
+            rt.errTop = ef.prev;
+        }
+    }
+
+    // Dispatch 'error' event to window addEventListener('error', ...) listeners
+    if (!br->detached) {
+        std::vector<JSVal> fns;
+        for (const auto& l : br->listeners) {
+            if (l.node_id == kWinNodeId && l.type == "error") fns.push_back(l.fn);
+        }
+        if (!fns.empty()) {
+            GcFrame gf_fns{rt.gcTop, fns.data(), fns.size()};
+            rt.gcTop = &gf_fns;
+            for (JSVal fn : fns) {
+                if (br->detached || isTruthy(rt.getObjProp(ev, rt.internProp("__stopImm")))) break;
+                ErrFrame ef;
+                rt.pushErrFrame(ef);
+                if (setjmp(ef.env) == 0) {
+                    if (isTag(fn, TAG_FUNC)) rt.call(fn, rt.globalThisVal, &roots[2], 1);
+                    rt.errTop = ef.prev;
+                } else {
+                    rt.errTop = ef.prev;
+                }
+            }
+            rt.gcTop = gf_fns.prev;
+        }
+    }
+
+    rt.gcTop = gf.prev;
+}
+
+void report_unhandled_rejection(JSRuntime* rt, JSObject* pObj, JSVal reason, void* userdata) {
+    auto* br = static_cast<DomBridge*>(userdata);
+    if (!rt || !br || br->detached || br->reporting_error) return;
+    BoolFlagGuard guard(br->reporting_error);
+
+    JSVal roots[3] = { pObj ? fromPtr(TAG_OBJ, pObj) : JS_NULL, reason, JS_UNDEF };
+    GcFrame gf{rt->gcTop, roots, 3};
+    rt->gcTop = &gf;
+
+    JSObject* pre_proto = rt->eventProto ? rt->eventProto : rt->objProto;
+    JSVal pre_ctor = rt->globals[rt->internGlobal("PromiseRejectionEvent")];
+    if (isTag(pre_ctor, TAG_FUNC)) {
+        JSVal pp = rt->getProp(pre_ctor, rt->internProp("prototype"));
+        if (isTag(pp, TAG_OBJ)) pre_proto = asPtr<JSObject>(pp);
+    }
+    JSObject* ev = rt->newObject(0, pre_proto);
+    roots[2] = fromPtr(TAG_OBJ, ev);
+    rt->setObjProp(ev, rt->internProp("type"), fromPtr(TAG_STR, rt->newString("unhandledrejection")));
+    rt->setObjProp(ev, rt->internProp("bubbles"), JS_FALSE);
+    rt->setObjProp(ev, rt->internProp("cancelable"), JS_TRUE);
+    rt->setObjProp(ev, rt->internProp("composed"), JS_FALSE);
+    rt->setObjProp(ev, rt->internProp("defaultPrevented"), JS_FALSE);
+    rt->setObjProp(ev, rt->internProp("target"), rt->globalThisVal);
+    rt->setObjProp(ev, rt->internProp("currentTarget"), JS_NULL);
+    rt->setObjProp(ev, rt->internProp("promise"), roots[0]);
+    rt->setObjProp(ev, rt->internProp("reason"), roots[1]);
+    rt->setObjProp(ev, rt->internProp("timeStamp"), fromNum(vmNowMs() - rt->startTimeMs));
+    rt->setObjProp(ev, rt->internProp("__stopProp"), JS_FALSE);
+    rt->setObjProp(ev, rt->internProp("__stopImm"), JS_FALSE);
+
+    dispatch_event_internal(br, kWinNodeId, roots[2], false);
+    rt->gcTop = gf.prev;
+}
+
 void invoke_listener_safe(JSRuntime* rt, JSVal listener, JSVal this_val, JSVal ev_arg, bool& handled) {
     ErrFrame ef;
     rt->pushErrFrame(ef);
@@ -1395,15 +1537,17 @@ void invoke_listener_safe(JSRuntime* rt, JSVal listener, JSVal this_val, JSVal e
                 handled = true;
             }
         }
-        rt->drainMicrotasks();
+        DomBridge* br = get_bridge(rt);
+        if (!br || !br->detached) rt->drainMicrotasks();
         rt->errTop = ef.prev;
     } else {
         rt->errTop = ef.prev;
+        report_uncaught_error(*rt, rt->thrownVal);
     }
 }
 
 bool dispatch_event_internal(DomBridge* b, uint32_t start_nid, JSVal ev_val, bool bubbles) {
-    if (!b || !b->rt || !isTag(ev_val, TAG_OBJ)) return false;
+    if (!b || !b->rt || b->detached || !isTag(ev_val, TAG_OBJ)) return false;
     if (b->dispatch_depth >= kMaxDispatchDepth) return false;
     DispatchDepthGuard guard(b->dispatch_depth);
 
@@ -1549,11 +1693,11 @@ bool dispatch_event_internal(DomBridge* b, uint32_t start_nid, JSVal ev_val, boo
         }
 
         for (JSVal fn : fns) {
-            if (isTruthy(rt->getObjProp(ev, pid_stop_imm))) break;
+            if (b->detached || isTruthy(rt->getObjProp(ev, pid_stop_imm))) break;
             invoke_listener_safe(rt, fn, this_val, roots[0], handled);
         }
 
-        bool cont_prop = !(isTruthy(rt->getObjProp(ev, pid_stop_prop)) || isTruthy(rt->getObjProp(ev, pid_stop_imm)));
+        bool cont_prop = !b->detached && !(isTruthy(rt->getObjProp(ev, pid_stop_prop)) || isTruthy(rt->getObjProp(ev, pid_stop_imm)));
         pop_local();
         return cont_prop;
     };
@@ -1561,17 +1705,18 @@ bool dispatch_event_internal(DomBridge* b, uint32_t start_nid, JSVal ev_val, boo
     // Phase 1: Capture (window -> document -> ancestors down to target's parent)
     bool cont = true;
     for (size_t i = path.size(); i-- > 1;) {
+        if (b->detached) break;
         cont = invoke_at(path[i], 1);
         if (!cont) break;
     }
     // Phase 2: Target
-    if (cont && !path.empty()) {
+    if (cont && !b->detached && !path.empty()) {
         cont = invoke_at(path[0], 2);
     }
     // Phase 3: Bubble (parent -> ... -> document -> window)
-    if (cont && bubbles) {
+    if (cont && !b->detached && bubbles) {
         for (size_t i = 1; i < path.size(); ++i) {
-            if (!invoke_at(path[i], 3)) break;
+            if (b->detached || !invoke_at(path[i], 3)) break;
         }
     }
 
@@ -2143,6 +2288,18 @@ constexpr const char* kWebApiPrelude = R"JS(
     }
     setMediaKeys() { return Promise.resolve(); }
   }
+  class MediaError {
+    constructor(code, message) {
+      this.code = code | 0;
+      this.message = message ? String(message) : '';
+    }
+  }
+  MediaError.MEDIA_ERR_ABORTED = MediaError.prototype.MEDIA_ERR_ABORTED = 1;
+  MediaError.MEDIA_ERR_NETWORK = MediaError.prototype.MEDIA_ERR_NETWORK = 2;
+  MediaError.MEDIA_ERR_DECODE = MediaError.prototype.MEDIA_ERR_DECODE = 3;
+  MediaError.MEDIA_ERR_SRC_NOT_SUPPORTED = MediaError.prototype.MEDIA_ERR_SRC_NOT_SUPPORTED = 4;
+  G.MediaError = MediaError;
+
   HTMLMediaElement.HAVE_NOTHING = 0; HTMLMediaElement.HAVE_METADATA = 1;
   HTMLMediaElement.HAVE_CURRENT_DATA = 2; HTMLMediaElement.HAVE_FUTURE_DATA = 3; HTMLMediaElement.HAVE_ENOUGH_DATA = 4;
   HTMLMediaElement.NETWORK_EMPTY = 0; HTMLMediaElement.NETWORK_IDLE = 1;
@@ -3323,6 +3480,51 @@ constexpr const char* kWebApiPrelude = R"JS(
   if (!G.caches) G.caches = new CacheStorage();
 
   // --- W3C DOM Range, StaticRange & Selection ---
+  function _nodeLength(n) {
+    if (!n) return 0;
+    if (n.nodeType === 3 || n.nodeType === 8 || n.nodeType === 7) return (n.nodeValue || '').length;
+    return (n.childNodes && n.childNodes.length) || 0;
+  }
+  function _nodeIndex(n) {
+    if (!n || !n.parentNode) return -1;
+    return Array.prototype.indexOf.call(n.parentNode.childNodes || [], n);
+  }
+  function _ancestors(n) {
+    const out = [];
+    for (let cur = n; cur; cur = cur.parentNode) out.push(cur);
+    return out;
+  }
+  function _comparePoints(cA, oA, cB, oB) {
+    if (cA === cB) return oA < oB ? -1 : (oA > oB ? 1 : 0);
+    if (!cA || !cB) return 0;
+    const ancA = _ancestors(cA), ancB = _ancestors(cB);
+    const idxAinB = ancB.indexOf(cA);
+    if (idxAinB > 0) {
+      const child = ancB[idxAinB - 1];
+      const ci = _nodeIndex(child);
+      return oA <= ci ? -1 : 1;
+    }
+    const idxBinA = ancA.indexOf(cB);
+    if (idxBinA > 0) {
+      const child = ancA[idxBinA - 1];
+      const ci = _nodeIndex(child);
+      return ci < oB ? -1 : 1;
+    }
+    let i = ancA.length - 1, j = ancB.length - 1;
+    while (i >= 0 && j >= 0 && ancA[i] === ancB[j]) { i--; j--; }
+    if (i < 0 || j < 0) return 0;
+    return _nodeIndex(ancA[i]) < _nodeIndex(ancB[j]) ? -1 : 1;
+  }
+  function _nextTreeNode(node, root) {
+    if (!node) return null;
+    if (node.firstChild) return node.firstChild;
+    let cur = node;
+    while (cur && cur !== root) {
+      if (cur.nextSibling) return cur.nextSibling;
+      cur = cur.parentNode;
+    }
+    return null;
+  }
   class AbstractRange {
     constructor(sc, so, ec, eo) {
       this.startContainer = sc || G.document || null;
@@ -3340,50 +3542,245 @@ constexpr const char* kWebApiPrelude = R"JS(
   }
   class Range extends AbstractRange {
     constructor() { super(G.document || null, 0, G.document || null, 0); }
-    get commonAncestorContainer() { return this.startContainer || G.document || null; }
-    setStart(node, offset) { this.startContainer = node; this.startOffset = offset | 0; }
-    setEnd(node, offset) { this.endContainer = node; this.endOffset = offset | 0; }
+    get commonAncestorContainer() {
+      const a = this.startContainer, b = this.endContainer;
+      if (!a) return b || G.document || null;
+      if (!b || a === b) return a;
+      const ancA = new Set(_ancestors(a));
+      for (let cur = b; cur; cur = cur.parentNode) {
+        if (ancA.has(cur)) return cur;
+      }
+      return a;
+    }
+    setStart(node, offset) {
+      this.startContainer = node;
+      this.startOffset = Math.max(0, Math.min(offset | 0, _nodeLength(node)));
+      if (!this.endContainer || _comparePoints(this.startContainer, this.startOffset, this.endContainer, this.endOffset) > 0) {
+        this.endContainer = this.startContainer;
+        this.endOffset = this.startOffset;
+      }
+    }
+    setEnd(node, offset) {
+      this.endContainer = node;
+      this.endOffset = Math.max(0, Math.min(offset | 0, _nodeLength(node)));
+      if (!this.startContainer || _comparePoints(this.startContainer, this.startOffset, this.endContainer, this.endOffset) > 0) {
+        this.startContainer = this.endContainer;
+        this.startOffset = this.endOffset;
+      }
+    }
     setStartBefore(node) {
       if (!node || !node.parentNode) return;
-      const idx = Array.prototype.indexOf.call(node.parentNode.childNodes || [], node);
-      this.setStart(node.parentNode, Math.max(0, idx));
+      this.setStart(node.parentNode, Math.max(0, _nodeIndex(node)));
     }
     setStartAfter(node) {
       if (!node || !node.parentNode) return;
-      const idx = Array.prototype.indexOf.call(node.parentNode.childNodes || [], node);
-      this.setStart(node.parentNode, Math.max(0, idx + 1));
+      this.setStart(node.parentNode, Math.max(0, _nodeIndex(node) + 1));
     }
     setEndBefore(node) {
       if (!node || !node.parentNode) return;
-      const idx = Array.prototype.indexOf.call(node.parentNode.childNodes || [], node);
-      this.setEnd(node.parentNode, Math.max(0, idx));
+      this.setEnd(node.parentNode, Math.max(0, _nodeIndex(node)));
     }
     setEndAfter(node) {
       if (!node || !node.parentNode) return;
-      const idx = Array.prototype.indexOf.call(node.parentNode.childNodes || [], node);
-      this.setEnd(node.parentNode, Math.max(0, idx + 1));
+      this.setEnd(node.parentNode, Math.max(0, _nodeIndex(node) + 1));
     }
     collapse(toStart) {
       if (toStart) { this.endContainer = this.startContainer; this.endOffset = this.startOffset; }
       else { this.startContainer = this.endContainer; this.startOffset = this.endOffset; }
     }
-    selectNode(node) { this.setStartBefore(node); this.setEndAfter(node); }
+    selectNode(node) {
+      if (!node || !node.parentNode) return;
+      const idx = Math.max(0, _nodeIndex(node));
+      this.startContainer = node.parentNode; this.startOffset = idx;
+      this.endContainer = node.parentNode; this.endOffset = idx + 1;
+    }
     selectNodeContents(node) {
       if (!node) return;
       this.startContainer = node; this.startOffset = 0;
-      this.endContainer = node;
-      this.endOffset = node.nodeType === 3 ? (node.nodeValue || '').length : ((node.childNodes && node.childNodes.length) || 0);
+      this.endContainer = node; this.endOffset = _nodeLength(node);
     }
-    compareBoundaryPoints() { return 0; }
-    deleteContents() {}
-    extractContents() { return G.document ? G.document.createDocumentFragment() : null; }
-    cloneContents() { return G.document ? G.document.createDocumentFragment() : null; }
+    compareBoundaryPoints(how, sourceRange) {
+      if (!sourceRange) return 0;
+      if (how === Range.START_TO_START) return _comparePoints(this.startContainer, this.startOffset, sourceRange.startContainer, sourceRange.startOffset);
+      if (how === Range.START_TO_END) return _comparePoints(this.endContainer, this.endOffset, sourceRange.startContainer, sourceRange.startOffset);
+      if (how === Range.END_TO_END) return _comparePoints(this.endContainer, this.endOffset, sourceRange.endContainer, sourceRange.endOffset);
+      if (how === Range.END_TO_START) return _comparePoints(this.startContainer, this.startOffset, sourceRange.endContainer, sourceRange.endOffset);
+      return 0;
+    }
+    isPointInRange(node, offset) {
+      return _comparePoints(node, offset | 0, this.startContainer, this.startOffset) >= 0 &&
+             _comparePoints(node, offset | 0, this.endContainer, this.endOffset) <= 0;
+    }
+    comparePoint(node, offset) {
+      if (_comparePoints(node, offset | 0, this.startContainer, this.startOffset) < 0) return -1;
+      if (_comparePoints(node, offset | 0, this.endContainer, this.endOffset) > 0) return 1;
+      return 0;
+    }
+    intersectsNode(node) {
+      if (!node || !node.parentNode) return false;
+      const idx = _nodeIndex(node);
+      return _comparePoints(node.parentNode, idx, this.endContainer, this.endOffset) < 0 &&
+             _comparePoints(node.parentNode, idx + 1, this.startContainer, this.startOffset) > 0;
+    }
+    _isContained(node) {
+      if (!node || !node.parentNode) return false;
+      const idx = _nodeIndex(node);
+      return _comparePoints(node.parentNode, idx, this.startContainer, this.startOffset) >= 0 &&
+             _comparePoints(node.parentNode, idx + 1, this.endContainer, this.endOffset) <= 0;
+    }
+    _extractOrClone(doExtract, doDelete) {
+      const frag = doDelete ? null : (G.document ? G.document.createDocumentFragment() : null);
+      const sc = this.startContainer, so = this.startOffset;
+      const ec = this.endContainer, eo = this.endOffset;
+      if (!sc || !ec || this.collapsed) return frag;
+      // Same node fast-paths
+      if (sc === ec) {
+        if (sc.nodeType === 3 || sc.nodeType === 8) {
+          const txt = sc.nodeValue || '';
+          const sub = txt.slice(so, eo);
+          if (frag && G.document) frag.appendChild(sc.nodeType === 3 ? G.document.createTextNode(sub) : G.document.createComment(sub));
+          if (doExtract || doDelete) {
+            sc.nodeValue = txt.slice(0, so) + txt.slice(eo);
+            this.collapse(true);
+          }
+          return frag;
+        }
+        const kids = Array.prototype.slice.call(sc.childNodes || [], so, eo);
+        for (const ch of kids) {
+          if (doDelete) { if (sc.removeChild) sc.removeChild(ch); }
+          else if (doExtract) { if (frag) frag.appendChild(ch); }
+          else { if (frag && ch.cloneNode) frag.appendChild(ch.cloneNode(true)); }
+        }
+        if (doExtract || doDelete) this.collapse(true);
+        return frag;
+      }
+      // Cross-container: walk common ancestor's children
+      const ca = this.commonAncestorContainer;
+      if (!ca) return frag;
+      const ancS = _ancestors(sc), ancE = _ancestors(ec);
+      const isAncS = (n) => ancS.indexOf(n) >= 0;
+      const isAncE = (n) => ancE.indexOf(n) >= 0;
+      const firstPartial = (sc !== ca) ? ancS[ancS.indexOf(ca) - 1] : null;
+      const lastPartial = (ec !== ca) ? ancE[ancE.indexOf(ca) - 1] : null;
+      let newSc = ca, newSo = 0;
+      if (firstPartial) {
+        newSc = ca; newSo = _nodeIndex(firstPartial) + 1;
+      } else {
+        newSc = sc; newSo = so;
+      }
+      const processPartialStart = (node, targetParent) => {
+        if (node === sc) {
+          if (sc.nodeType === 3 || sc.nodeType === 8) {
+            const txt = sc.nodeValue || '';
+            const sub = txt.slice(so);
+            if (targetParent && G.document) targetParent.appendChild(sc.nodeType === 3 ? G.document.createTextNode(sub) : G.document.createComment(sub));
+            if (doExtract || doDelete) sc.nodeValue = txt.slice(0, so);
+            return;
+          }
+          const kids = Array.prototype.slice.call(sc.childNodes || [], so);
+          for (const ch of kids) {
+            if (doDelete) { if (sc.removeChild) sc.removeChild(ch); }
+            else if (doExtract) { if (targetParent) targetParent.appendChild(ch); }
+            else if (targetParent && ch.cloneNode) targetParent.appendChild(ch.cloneNode(true));
+          }
+          return;
+        }
+        const clone = targetParent && node.cloneNode ? node.cloneNode(false) : null;
+        if (clone && targetParent) targetParent.appendChild(clone);
+        const kids = Array.prototype.slice.call(node.childNodes || []);
+        let seenStart = false;
+        for (const ch of kids) {
+          if (isAncS(ch)) {
+            seenStart = true;
+            processPartialStart(ch, clone);
+          } else if (seenStart) {
+            if (doDelete) { if (node.removeChild) node.removeChild(ch); }
+            else if (doExtract) { if (clone) clone.appendChild(ch); }
+            else if (clone && ch.cloneNode) clone.appendChild(ch.cloneNode(true));
+          }
+        }
+      };
+      const processPartialEnd = (node, targetParent) => {
+        if (node === ec) {
+          if (ec.nodeType === 3 || ec.nodeType === 8) {
+            const txt = ec.nodeValue || '';
+            const sub = txt.slice(0, eo);
+            if (targetParent && G.document) targetParent.appendChild(ec.nodeType === 3 ? G.document.createTextNode(sub) : G.document.createComment(sub));
+            if (doExtract || doDelete) ec.nodeValue = txt.slice(eo);
+            return;
+          }
+          const kids = Array.prototype.slice.call(ec.childNodes || [], 0, eo);
+          for (const ch of kids) {
+            if (doDelete) { if (ec.removeChild) ec.removeChild(ch); }
+            else if (doExtract) { if (targetParent) targetParent.appendChild(ch); }
+            else if (targetParent && ch.cloneNode) targetParent.appendChild(ch.cloneNode(true));
+          }
+          return;
+        }
+        const clone = targetParent && node.cloneNode ? node.cloneNode(false) : null;
+        if (clone && targetParent) targetParent.appendChild(clone);
+        const kids = Array.prototype.slice.call(node.childNodes || []);
+        for (const ch of kids) {
+          if (isAncE(ch)) {
+            processPartialEnd(ch, clone);
+            break;
+          } else {
+            if (doDelete) { if (node.removeChild) node.removeChild(ch); }
+            else if (doExtract) { if (clone) clone.appendChild(ch); }
+            else if (clone && ch.cloneNode) clone.appendChild(ch.cloneNode(true));
+          }
+        }
+      };
+      const caKids = Array.prototype.slice.call(ca.childNodes || []);
+      const middle = [];
+      for (const ch of caKids) {
+        if (ch !== firstPartial && ch !== lastPartial && this._isContained(ch)) middle.push(ch);
+      }
+      if (firstPartial) processPartialStart(firstPartial, frag);
+      for (const ch of middle) {
+        if (doDelete) { if (ca.removeChild) ca.removeChild(ch); }
+        else if (doExtract) { if (frag) frag.appendChild(ch); }
+        else if (frag && ch.cloneNode) frag.appendChild(ch.cloneNode(true));
+      }
+      if (lastPartial) processPartialEnd(lastPartial, frag);
+      if (doExtract || doDelete) {
+        this.startContainer = newSc;
+        this.startOffset = Math.min(newSo, _nodeLength(newSc));
+        this.endContainer = this.startContainer;
+        this.endOffset = this.startOffset;
+      }
+      return frag;
+    }
+    deleteContents() { this._extractOrClone(false, true); }
+    extractContents() { return this._extractOrClone(true, false); }
+    cloneContents() { return this._extractOrClone(false, false); }
     insertNode(node) {
       if (!node || !this.startContainer) return;
-      const p = this.startContainer.nodeType === 3 ? this.startContainer.parentNode : this.startContainer;
-      if (p && p.appendChild) p.appendChild(node);
+      const sc = this.startContainer, so = this.startOffset;
+      if (sc.nodeType === 3) {
+        const p = sc.parentNode;
+        if (!p || !p.insertBefore) return;
+        const txt = sc.nodeValue || '';
+        const head = txt.slice(0, so), tail = txt.slice(so);
+        sc.nodeValue = head;
+        const tailNode = G.document ? G.document.createTextNode(tail) : null;
+        const after = sc.nextSibling || null;
+        if (tailNode && tail.length > 0) p.insertBefore(tailNode, after);
+        p.insertBefore(node, (tailNode && tail.length > 0) ? tailNode : after);
+        return;
+      }
+      const ref = (sc.childNodes && so < sc.childNodes.length) ? sc.childNodes[so] : null;
+      if (sc.insertBefore) sc.insertBefore(node, ref);
+      else if (sc.appendChild) sc.appendChild(node);
     }
-    surroundContents(newParent) { if (newParent) this.insertNode(newParent); }
+    surroundContents(newParent) {
+      if (!newParent) return;
+      const frag = this.extractContents();
+      while (newParent.firstChild) newParent.removeChild(newParent.firstChild);
+      this.insertNode(newParent);
+      if (frag) newParent.appendChild(frag);
+      this.selectNode(newParent);
+    }
     cloneRange() {
       const r = new Range();
       r.startContainer = this.startContainer; r.startOffset = this.startOffset;
@@ -3399,14 +3796,52 @@ constexpr const char* kWebApiPrelude = R"JS(
       while (tmp.firstChild) frag.appendChild(tmp.firstChild);
       return frag;
     }
-    getBoundingClientRect() {
-      if (this.startContainer && typeof this.startContainer.getBoundingClientRect === 'function')
-        return this.startContainer.getBoundingClientRect();
-      return new DOMRect(0, 0, 0, 0);
+    getClientRects() {
+      const rects = [];
+      const addNodeRect = (n) => {
+        const el = (n && n.nodeType === 1) ? n : (n && n.parentNode && n.parentNode.nodeType === 1 ? n.parentNode : null);
+        if (el && typeof el.getBoundingClientRect === 'function') rects.push(el.getBoundingClientRect());
+      };
+      if (this.startContainer === this.endContainer) {
+        if (this.startContainer && this.startContainer.nodeType === 1 && !this.collapsed) {
+          const kids = this.startContainer.childNodes || [];
+          for (let i = this.startOffset; i < this.endOffset && i < kids.length; i++) addNodeRect(kids[i]);
+        }
+        if (rects.length === 0) addNodeRect(this.startContainer);
+      } else {
+        const ca = this.commonAncestorContainer;
+        let cur = this.startContainer;
+        let guard = 0;
+        while (cur && guard++ < 256) {
+          if (cur.nodeType === 1 && this.intersectsNode(cur)) addNodeRect(cur);
+          if (cur === this.endContainer) break;
+          cur = _nextTreeNode(cur, ca);
+        }
+        if (rects.length === 0) addNodeRect(this.startContainer);
+      }
+      return rects.length ? rects : [new DOMRect(0, 0, 0, 0)];
     }
-    getClientRects() { return [this.getBoundingClientRect()]; }
+    getBoundingClientRect() {
+      const rects = this.getClientRects();
+      if (!rects || rects.length === 0) return new DOMRect(0, 0, 0, 0);
+      if (rects.length === 1) return rects[0];
+      let l = Infinity, t = Infinity, r = -Infinity, b = -Infinity;
+      for (const rc of rects) {
+        if (rc.left < l) l = rc.left;
+        if (rc.top < t) t = rc.top;
+        if (rc.right > r) r = rc.right;
+        if (rc.bottom > b) b = rc.bottom;
+      }
+      if (!isFinite(l)) return new DOMRect(0, 0, 0, 0);
+      return new DOMRect(l, t, Math.max(0, r - l), Math.max(0, b - t));
+    }
     toString() {
-      return (this.startContainer && this.startContainer.textContent) ? this.startContainer.textContent : '';
+      if (!this.startContainer || !this.endContainer || this.collapsed) return '';
+      if (this.startContainer === this.endContainer && this.startContainer.nodeType === 3) {
+        return (this.startContainer.nodeValue || '').slice(this.startOffset, this.endOffset);
+      }
+      const frag = this.cloneContents();
+      return frag ? (frag.textContent || '') : '';
     }
   }
   Range.START_TO_START = 0; Range.START_TO_END = 1; Range.END_TO_END = 2; Range.END_TO_START = 3;
@@ -3419,14 +3854,43 @@ constexpr const char* kWebApiPrelude = R"JS(
     get focusNode() { return this._ranges.length ? this._ranges[0].endContainer : null; }
     get focusOffset() { return this._ranges.length ? this._ranges[0].endOffset : 0; }
     get type() { return this._ranges.length ? (this.isCollapsed ? 'Caret' : 'Range') : 'None'; }
-    getRangeAt(i) { return this._ranges[i | 0] || new Range(); }
+    getRangeAt(i) {
+      const idx = i | 0;
+      if (idx < 0 || idx >= this._ranges.length) throw new RangeError('IndexSizeError: Invalid range index');
+      return this._ranges[idx];
+    }
     addRange(r) { if (r) this._ranges.push(r); }
     removeRange(r) { const i = this._ranges.indexOf(r); if (i >= 0) this._ranges.splice(i, 1); }
     removeAllRanges() { this._ranges.length = 0; }
     empty() { this.removeAllRanges(); }
-    collapse(node, offset) { this._ranges = [new Range()]; this._ranges[0].setStart(node, offset | 0); this._ranges[0].collapse(true); }
+    collapse(node, offset) {
+      if (!node) { this.removeAllRanges(); return; }
+      const r = new Range();
+      r.setStart(node, offset | 0);
+      r.collapse(true);
+      this._ranges = [r];
+    }
+    collapseToStart() { if (this._ranges.length) this._ranges[0].collapse(true); }
+    collapseToEnd() { if (this._ranges.length) this._ranges[0].collapse(false); }
+    setPosition(node, offset) { this.collapse(node, offset); }
+    extend(node, offset) {
+      if (!this._ranges.length) { this.collapse(node, offset); return; }
+      this._ranges[0].setEnd(node, offset | 0);
+    }
+    setBaseAndExtent(an, ao, fn, fo) {
+      const r = new Range();
+      if (_comparePoints(an, ao | 0, fn, fo | 0) <= 0) {
+        r.setStart(an, ao | 0); r.setEnd(fn, fo | 0);
+      } else {
+        r.setStart(fn, fo | 0); r.setEnd(an, ao | 0);
+      }
+      this._ranges = [r];
+    }
     selectAllChildren(node) { const r = new Range(); r.selectNodeContents(node); this._ranges = [r]; }
-    containsNode(node) { return this._ranges.some(r => r.startContainer === node || r.endContainer === node); }
+    deleteFromDocument() { if (this._ranges.length) this._ranges[0].deleteContents(); }
+    containsNode(node, partial) {
+      return this._ranges.some(r => partial ? r.intersectsNode(node) : (r._isContained(node) || r.startContainer === node || r.endContainer === node));
+    }
     toString() { return this._ranges.map(r => r.toString()).join(''); }
   }
   const _windowSelection = new Selection();
@@ -3828,121 +4292,395 @@ constexpr const char* kWebApiPrelude = R"JS(
     for (const [k, v] of _idbDbs.entries()) obj[k] = v;
     try { G.__brwsr_idb_save(JSON.stringify(obj)); } catch (_) {}
   }
+  function _idbClone(v) {
+    if (v === null || v === undefined || typeof v !== 'object') return v;
+    try { return G.structuredClone ? G.structuredClone(v) : JSON.parse(JSON.stringify(v)); }
+    catch (_) { return v; }
+  }
+  function _idbTypeRank(k) {
+    if (typeof k === 'number') return 1;
+    if (k instanceof Date) return 2;
+    if (typeof k === 'string') return 3;
+    if (ArrayBuffer.isView(k) || k instanceof ArrayBuffer) return 4;
+    if (Array.isArray(k)) return 5;
+    return 6;
+  }
+  function _idbCmp(a, b) {
+    const ra = _idbTypeRank(a), rb = _idbTypeRank(b);
+    if (ra !== rb) return ra < rb ? -1 : 1;
+    if (ra === 1) return a < b ? -1 : (a > b ? 1 : 0);
+    if (ra === 2) { const ta = a.getTime(), tb = b.getTime(); return ta < tb ? -1 : (ta > tb ? 1 : 0); }
+    if (ra === 3) return a < b ? -1 : (a > b ? 1 : 0);
+    if (ra === 5) {
+      const n = Math.min(a.length, b.length);
+      for (let i = 0; i < n; i++) { const c = _idbCmp(a[i], b[i]); if (c !== 0) return c; }
+      return a.length < b.length ? -1 : (a.length > b.length ? 1 : 0);
+    }
+    const sa = String(a), sb = String(b);
+    return sa < sb ? -1 : (sa > sb ? 1 : 0);
+  }
+  function _idbKeyMatch(query, key) {
+    if (query === undefined || query === null) return true;
+    if (query instanceof IDBKeyRange) {
+      if (query.lower !== undefined) {
+        const c = _idbCmp(key, query.lower);
+        if (query.lowerOpen ? c <= 0 : c < 0) return false;
+      }
+      if (query.upper !== undefined) {
+        const c = _idbCmp(key, query.upper);
+        if (query.upperOpen ? c >= 0 : c > 0) return false;
+      }
+      return true;
+    }
+    return _idbCmp(key, query) === 0;
+  }
+  function _idbEvalKeyPath(val, keyPath) {
+    if (!keyPath || val === null || val === undefined || typeof val !== 'object') return undefined;
+    if (Array.isArray(keyPath)) return keyPath.map(kp => _idbEvalKeyPath(val, kp));
+    const parts = String(keyPath).split('.');
+    let cur = val;
+    for (const p of parts) {
+      if (cur === null || cur === undefined || typeof cur !== 'object' || !(p in cur)) return undefined;
+      cur = cur[p];
+    }
+    return cur;
+  }
+  function _idbSetKeyPath(val, keyPath, key) {
+    if (!keyPath || typeof keyPath !== 'string' || !val || typeof val !== 'object') return;
+    const parts = keyPath.split('.');
+    let cur = val;
+    for (let i = 0; i < parts.length - 1; i++) {
+      if (!cur[parts[i]] || typeof cur[parts[i]] !== 'object') cur[parts[i]] = {};
+      cur = cur[parts[i]];
+    }
+    cur[parts[parts.length - 1]] = key;
+  }
   class IDBRequest extends G.EventTarget {
-    constructor() {
+    constructor(tx) {
       super();
       this.result = undefined; this.error = null;
+      this.source = null;
+      this.transaction = tx || null;
       this.readyState = 'pending';
       this.onsuccess = null; this.onerror = null;
+      if (this.transaction) this.transaction._pending++;
     }
     _resolve(val) {
       this.result = val; this.readyState = 'done';
       const ev = new G.Event('success');
-      ev.target = this;
+      ev.target = this; ev.currentTarget = this;
       this.dispatchEvent(ev);
       if (typeof this.onsuccess === 'function') this.onsuccess(ev);
+      if (this.transaction) this.transaction._doneOne();
     }
     _reject(err) {
       this.error = err; this.readyState = 'done';
       const ev = new G.Event('error');
-      ev.target = this;
+      ev.target = this; ev.currentTarget = this;
       this.dispatchEvent(ev);
       if (typeof this.onerror === 'function') this.onerror(ev);
+      if (this.transaction) this.transaction._doneOne();
     }
   }
   class IDBOpenDBRequest extends IDBRequest {
-    constructor() { super(); this.onupgradeneeded = null; this.onblocked = null; }
+    constructor() { super(null); this.onupgradeneeded = null; this.onblocked = null; }
+  }
+  class IDBCursor {
+    constructor(source, direction, entries, withValue, store, req) {
+      this.source = source;
+      this.direction = direction || 'next';
+      this._entries = entries;
+      this._idx = 0;
+      this._withValue = !!withValue;
+      this._store = store;
+      this._req = req;
+      this.key = undefined;
+      this.primaryKey = undefined;
+      if (this._withValue) this.value = undefined;
+    }
+    _sync() {
+      const cur = this._entries[this._idx];
+      this.key = cur.indexKey !== undefined ? cur.indexKey : cur.key;
+      this.primaryKey = cur.key;
+      if (this._withValue) this.value = _idbClone(cur.value);
+    }
+    continue(key) {
+      if (key !== undefined) {
+        const rev = this.direction === 'prev' || this.direction === 'prevunique';
+        this._idx++;
+        while (this._idx < this._entries.length) {
+          const k = this._entries[this._idx].indexKey !== undefined ? this._entries[this._idx].indexKey : this._entries[this._idx].key;
+          if (rev ? _idbCmp(k, key) <= 0 : _idbCmp(k, key) >= 0) break;
+          this._idx++;
+        }
+      } else {
+        this._idx++;
+      }
+      this._req.readyState = 'pending';
+      if (this._req.transaction) this._req.transaction._pending++;
+      G.queueMicrotask(() => {
+        if (this._idx >= this._entries.length) { this._req._resolve(null); return; }
+        this._sync();
+        this._req._resolve(this);
+      });
+    }
+    advance(count) {
+      const n = Math.max(1, count | 0);
+      this._idx += n;
+      this._req.readyState = 'pending';
+      if (this._req.transaction) this._req.transaction._pending++;
+      G.queueMicrotask(() => {
+        if (this._idx >= this._entries.length) { this._req._resolve(null); return; }
+        this._sync();
+        this._req._resolve(this);
+      });
+    }
+    update(value) { return this._store.put(value, this._store.keyPath ? undefined : this.primaryKey); }
+    delete() { return this._store.delete(this.primaryKey); }
+  }
+  class IDBCursorWithValue extends IDBCursor {
+    constructor(source, direction, entries, store, req) {
+      super(source, direction, entries, true, store, req);
+    }
+  }
+  class IDBIndex {
+    constructor(store, def) {
+      this.objectStore = store;
+      this.name = def.name;
+      this.keyPath = def.keyPath;
+      this.unique = !!def.unique;
+      this.multiEntry = !!def.multiEntry;
+    }
+    _entries(query, direction) {
+      const out = [];
+      for (const e of Object.values(this.objectStore._rec.items)) {
+        const ik = _idbEvalKeyPath(e.value, this.keyPath);
+        if (ik === undefined) continue;
+        const keys = (this.multiEntry && Array.isArray(ik)) ? ik : [ik];
+        for (const k of keys) {
+          if (_idbKeyMatch(query, k)) out.push({ indexKey: k, key: e.key, value: e.value });
+        }
+      }
+      out.sort((a, b) => _idbCmp(a.indexKey, b.indexKey) || _idbCmp(a.key, b.key));
+      if (direction === 'prev' || direction === 'prevunique') out.reverse();
+      if (direction === 'nextunique' || direction === 'prevunique') {
+        const uniq = [];
+        for (const e of out) {
+          if (uniq.length === 0 || _idbCmp(uniq[uniq.length - 1].indexKey, e.indexKey) !== 0) uniq.push(e);
+        }
+        return uniq;
+      }
+      return out;
+    }
+    get(query) {
+      const req = new IDBRequest(this.objectStore.transaction); req.source = this;
+      const es = this._entries(query, 'next');
+      G.queueMicrotask(() => req._resolve(es.length ? _idbClone(es[0].value) : undefined));
+      return req;
+    }
+    getKey(query) {
+      const req = new IDBRequest(this.objectStore.transaction); req.source = this;
+      const es = this._entries(query, 'next');
+      G.queueMicrotask(() => req._resolve(es.length ? es[0].key : undefined));
+      return req;
+    }
+    getAll(query, count) {
+      const req = new IDBRequest(this.objectStore.transaction); req.source = this;
+      let es = this._entries(query, 'next');
+      if (count !== undefined && count >= 0) es = es.slice(0, count | 0);
+      G.queueMicrotask(() => req._resolve(es.map(e => _idbClone(e.value))));
+      return req;
+    }
+    getAllKeys(query, count) {
+      const req = new IDBRequest(this.objectStore.transaction); req.source = this;
+      let es = this._entries(query, 'next');
+      if (count !== undefined && count >= 0) es = es.slice(0, count | 0);
+      G.queueMicrotask(() => req._resolve(es.map(e => e.key)));
+      return req;
+    }
+    count(query) {
+      const req = new IDBRequest(this.objectStore.transaction); req.source = this;
+      const n = this._entries(query, 'next').length;
+      G.queueMicrotask(() => req._resolve(n));
+      return req;
+    }
+    openCursor(query, direction) {
+      const req = new IDBRequest(this.objectStore.transaction); req.source = this;
+      const es = this._entries(query, direction || 'next');
+      G.queueMicrotask(() => {
+        if (!es.length) { req._resolve(null); return; }
+        const cur = new IDBCursorWithValue(this, direction || 'next', es, this.objectStore, req);
+        cur._sync();
+        req._resolve(cur);
+      });
+      return req;
+    }
+    openKeyCursor(query, direction) {
+      const req = new IDBRequest(this.objectStore.transaction); req.source = this;
+      const es = this._entries(query, direction || 'next');
+      G.queueMicrotask(() => {
+        if (!es.length) { req._resolve(null); return; }
+        const cur = new IDBCursor(this, direction || 'next', es, false, this.objectStore, req);
+        cur._sync();
+        req._resolve(cur);
+      });
+      return req;
+    }
   }
   class IDBObjectStore {
-    constructor(name, rec) {
+    constructor(name, rec, tx) {
       this.name = name;
       this._rec = rec;
+      if (!this._rec.indexes) this._rec.indexes = {};
+      this.transaction = tx || null;
       this.keyPath = rec.keyPath || null;
       this.autoIncrement = !!rec.autoIncrement;
     }
+    get indexNames() {
+      const names = Object.keys(this._rec.indexes || {});
+      names.contains = (n) => names.indexOf(String(n)) >= 0;
+      return names;
+    }
+    createIndex(name, keyPath, opts) {
+      const s = String(name);
+      const def = { name: s, keyPath: keyPath, unique: !!(opts && opts.unique), multiEntry: !!(opts && opts.multiEntry) };
+      this._rec.indexes[s] = def;
+      _idbPersist();
+      return new IDBIndex(this, def);
+    }
+    deleteIndex(name) { delete this._rec.indexes[String(name)]; _idbPersist(); }
+    index(name) {
+      const def = this._rec.indexes[String(name)];
+      if (!def) throw new Error('NotFoundError: Index not found: ' + name);
+      return new IDBIndex(this, def);
+    }
     _extractKey(val, explicitKey) {
       if (explicitKey !== undefined) return explicitKey;
-      if (this.keyPath && val && typeof val === 'object' && this.keyPath in val) return val[this.keyPath];
+      if (this.keyPath) {
+        const k = _idbEvalKeyPath(val, this.keyPath);
+        if (k !== undefined) return k;
+      }
       if (this.autoIncrement) {
         const k = this._rec.nextKey++;
-        if (this.keyPath && val && typeof val === 'object') val[this.keyPath] = k;
+        if (this.keyPath) _idbSetKeyPath(val, this.keyPath, k);
         return k;
       }
-      return String(this._rec.nextKey++);
+      return this._rec.nextKey++;
+    }
+    _sortedEntries(query, direction) {
+      const out = [];
+      for (const e of Object.values(this._rec.items)) {
+        if (_idbKeyMatch(query, e.key)) out.push(e);
+      }
+      out.sort((a, b) => _idbCmp(a.key, b.key));
+      if (direction === 'prev' || direction === 'prevunique') out.reverse();
+      return out;
     }
     put(val, key) {
-      const req = new IDBRequest();
-      const k = this._extractKey(val, key);
+      const req = new IDBRequest(this.transaction); req.source = this;
+      const stored = _idbClone(val);
+      const k = this._extractKey(stored, key);
       const ks = JSON.stringify(k);
-      this._rec.items[ks] = { key: k, value: val };
+      this._rec.items[ks] = { key: k, value: stored };
       _idbPersist();
       G.queueMicrotask(() => req._resolve(k));
       return req;
     }
     add(val, key) {
-      const req = new IDBRequest();
-      const k = this._extractKey(val, key);
+      const req = new IDBRequest(this.transaction); req.source = this;
+      const stored = _idbClone(val);
+      const k = this._extractKey(stored, key);
       const ks = JSON.stringify(k);
       if (ks in this._rec.items) {
         G.queueMicrotask(() => req._reject(new Error('ConstraintError: Key already exists')));
       } else {
-        this._rec.items[ks] = { key: k, value: val };
+        this._rec.items[ks] = { key: k, value: stored };
         _idbPersist();
         G.queueMicrotask(() => req._resolve(k));
       }
       return req;
     }
-    get(key) {
-      const req = new IDBRequest();
-      const entry = this._rec.items[JSON.stringify(key)];
-      G.queueMicrotask(() => req._resolve(entry ? entry.value : undefined));
+    get(query) {
+      const req = new IDBRequest(this.transaction); req.source = this;
+      let val = undefined;
+      if (query instanceof IDBKeyRange) {
+        const es = this._sortedEntries(query, 'next');
+        if (es.length) val = _idbClone(es[0].value);
+      } else {
+        const entry = this._rec.items[JSON.stringify(query)];
+        if (entry) val = _idbClone(entry.value);
+      }
+      G.queueMicrotask(() => req._resolve(val));
       return req;
     }
-    getAll() {
-      const req = new IDBRequest();
-      const out = Object.values(this._rec.items).map(e => e.value);
-      G.queueMicrotask(() => req._resolve(out));
+    getKey(query) {
+      const req = new IDBRequest(this.transaction); req.source = this;
+      const es = this._sortedEntries(query, 'next');
+      G.queueMicrotask(() => req._resolve(es.length ? es[0].key : undefined));
       return req;
     }
-    getAllKeys() {
-      const req = new IDBRequest();
-      const out = Object.values(this._rec.items).map(e => e.key);
-      G.queueMicrotask(() => req._resolve(out));
+    getAll(query, count) {
+      const req = new IDBRequest(this.transaction); req.source = this;
+      let es = this._sortedEntries(query, 'next');
+      if (count !== undefined && count >= 0) es = es.slice(0, count | 0);
+      G.queueMicrotask(() => req._resolve(es.map(e => _idbClone(e.value))));
       return req;
     }
-    delete(key) {
-      const req = new IDBRequest();
-      delete this._rec.items[JSON.stringify(key)];
+    getAllKeys(query, count) {
+      const req = new IDBRequest(this.transaction); req.source = this;
+      let es = this._sortedEntries(query, 'next');
+      if (count !== undefined && count >= 0) es = es.slice(0, count | 0);
+      G.queueMicrotask(() => req._resolve(es.map(e => e.key)));
+      return req;
+    }
+    delete(query) {
+      const req = new IDBRequest(this.transaction); req.source = this;
+      if (query instanceof IDBKeyRange) {
+        for (const ks of Object.keys(this._rec.items)) {
+          if (_idbKeyMatch(query, this._rec.items[ks].key)) delete this._rec.items[ks];
+        }
+      } else {
+        delete this._rec.items[JSON.stringify(query)];
+      }
       _idbPersist();
       G.queueMicrotask(() => req._resolve(undefined));
       return req;
     }
     clear() {
-      const req = new IDBRequest();
+      const req = new IDBRequest(this.transaction); req.source = this;
       this._rec.items = {};
       _idbPersist();
       G.queueMicrotask(() => req._resolve(undefined));
       return req;
     }
-    count() {
-      const req = new IDBRequest();
-      const n = Object.keys(this._rec.items).length;
+    count(query) {
+      const req = new IDBRequest(this.transaction); req.source = this;
+      const n = (query === undefined || query === null)
+        ? Object.keys(this._rec.items).length
+        : this._sortedEntries(query, 'next').length;
       G.queueMicrotask(() => req._resolve(n));
       return req;
     }
-    openCursor() {
-      const req = new IDBRequest();
-      const entries = Object.values(this._rec.items);
-      let idx = 0;
-      function emit() {
-        if (idx >= entries.length) { req._resolve(null); return; }
-        const cur = entries[idx];
-        req._resolve({
-          key: cur.key, primaryKey: cur.key, value: cur.value,
-          continue() { idx++; G.queueMicrotask(emit); }
-        });
-      }
-      G.queueMicrotask(emit);
+    openCursor(query, direction) {
+      const req = new IDBRequest(this.transaction); req.source = this;
+      const es = this._sortedEntries(query, direction || 'next');
+      G.queueMicrotask(() => {
+        if (!es.length) { req._resolve(null); return; }
+        const cur = new IDBCursorWithValue(this, direction || 'next', es, this, req);
+        cur._sync();
+        req._resolve(cur);
+      });
+      return req;
+    }
+    openKeyCursor(query, direction) {
+      const req = new IDBRequest(this.transaction); req.source = this;
+      const es = this._sortedEntries(query, direction || 'next');
+      G.queueMicrotask(() => {
+        if (!es.length) { req._resolve(null); return; }
+        const cur = new IDBCursor(this, direction || 'next', es, false, this, req);
+        cur._sync();
+        req._resolve(cur);
+      });
       return req;
     }
   }
@@ -3951,10 +4689,29 @@ constexpr const char* kWebApiPrelude = R"JS(
       super();
       this.db = db;
       this.mode = mode || 'readonly';
-      this.objectStoreNames = Array.isArray(stores) ? stores : [stores];
+      const arr = Array.isArray(stores) ? stores.map(String) : [String(stores)];
+      arr.contains = (n) => arr.indexOf(String(n)) >= 0;
+      this.objectStoreNames = arr;
+      this.error = null;
       this.oncomplete = null; this.onerror = null; this.onabort = null;
+      this._pending = 0;
+      this._finished = false;
+      this._scheduled = false;
+      this._maybeFinish();
+    }
+    _doneOne() {
+      if (this._pending > 0) this._pending--;
+      this._maybeFinish();
+    }
+    _maybeFinish() {
+      if (this._finished || this._scheduled) return;
+      this._scheduled = true;
       G.queueMicrotask(() => {
+        this._scheduled = false;
+        if (this._finished || this._pending > 0) return;
+        this._finished = true;
         const ev = new G.Event('complete');
+        ev.target = this; ev.currentTarget = this;
         this.dispatchEvent(ev);
         if (typeof this.oncomplete === 'function') this.oncomplete(ev);
       });
@@ -3962,9 +4719,17 @@ constexpr const char* kWebApiPrelude = R"JS(
     objectStore(name) {
       const rec = this.db._meta.stores[String(name)];
       if (!rec) throw new Error('NotFoundError: Object store not found: ' + name);
-      return new IDBObjectStore(String(name), rec);
+      return new IDBObjectStore(String(name), rec, this);
     }
-    abort() {}
+    commit() {}
+    abort() {
+      if (this._finished) return;
+      this._finished = true;
+      const ev = new G.Event('abort');
+      ev.target = this; ev.currentTarget = this;
+      this.dispatchEvent(ev);
+      if (typeof this.onabort === 'function') this.onabort(ev);
+    }
   }
   class IDBDatabase extends G.EventTarget {
     constructor(name, meta) {
@@ -3972,6 +4737,8 @@ constexpr const char* kWebApiPrelude = R"JS(
       this.name = name;
       this._meta = meta;
       this.version = meta.version;
+      this.onabort = null; this.onclose = null; this.onerror = null; this.onversionchange = null;
+      this._upgradeTx = null;
     }
     get objectStoreNames() {
       const names = Object.keys(this._meta.stores);
@@ -3980,18 +4747,15 @@ constexpr const char* kWebApiPrelude = R"JS(
     }
     createObjectStore(name, opts) {
       const s = String(name);
-      const rec = { keyPath: (opts && opts.keyPath) || null, autoIncrement: !!(opts && opts.autoIncrement), nextKey: 1, items: {} };
+      const rec = { keyPath: (opts && opts.keyPath) || null, autoIncrement: !!(opts && opts.autoIncrement), nextKey: 1, items: {}, indexes: {} };
       this._meta.stores[s] = rec;
       _idbPersist();
-      return new IDBObjectStore(s, rec);
+      return new IDBObjectStore(s, rec, this._upgradeTx);
     }
     deleteObjectStore(name) { delete this._meta.stores[String(name)]; _idbPersist(); }
     transaction(stores, mode) { return new IDBTransaction(this, stores, mode); }
     close() {}
   }
-  class IDBIndex {}
-  class IDBCursor {}
-  class IDBCursorWithValue extends IDBCursor {}
   G.IDBRequest = IDBRequest;
   G.IDBOpenDBRequest = IDBOpenDBRequest;
   G.IDBObjectStore = IDBObjectStore;
@@ -4018,23 +4782,34 @@ constexpr const char* kWebApiPrelude = R"JS(
         const db = new IDBDatabase(dbName, meta);
         req.result = db;
         if (needUpgrade) {
+          const tx = new IDBTransaction(db, Object.keys(meta.stores), 'versionchange');
+          db._upgradeTx = tx;
+          req.transaction = tx;
           const uev = new G.Event('upgradeneeded');
-          uev.oldVersion = oldVer; uev.newVersion = targetVer; uev.target = req;
+          uev.oldVersion = oldVer; uev.newVersion = targetVer; uev.target = req; uev.currentTarget = req;
           req.dispatchEvent(uev);
           if (typeof req.onupgradeneeded === 'function') req.onupgradeneeded(uev);
+          db._upgradeTx = null;
           _idbPersist();
         }
+        req.transaction = null;
         req._resolve(db);
       });
       return req;
     },
     deleteDatabase(name) {
-      const req = new IDBRequest();
+      const req = new IDBOpenDBRequest();
       _idbDbs.delete(String(name || 'default'));
       _idbPersist();
       G.queueMicrotask(() => req._resolve(undefined));
       return req;
-    }
+    },
+    databases() {
+      const list = [];
+      for (const [name, meta] of _idbDbs.entries()) list.push({ name, version: meta.version });
+      return Promise.resolve(list);
+    },
+    cmp(a, b) { return _idbCmp(a, b); }
   };
 
   // --- W3C Web Cryptography API (crypto.getRandomValues / randomUUID / crypto.subtle) ---
@@ -5260,9 +6035,6 @@ constexpr const char* kWebApiPrelude = R"JS(
       }
     });
   };
-  G.getSelection = function() {
-    return { rangeCount: 0, toString() { return ''; }, removeAllRanges() {}, addRange() {}, getRangeAt() { return null; } };
-  };
   G.matchMedia = function(q) {
     const qs = String(q || '');
     const m = _matchMediaNative ? !!_matchMediaNative(qs) : false;
@@ -5334,8 +6106,262 @@ constexpr const char* kWebApiPrelude = R"JS(
   PerformanceObserver.supportedEntryTypes = [];
   G.PerformanceObserver = PerformanceObserver;
 
-  // Materialize lazy Web platform globals onto window/globalThis so `window.MessageChannel` etc. exist
-  try { void MessageChannel; void MessagePort; void AbortController; void AbortSignal; void TextEncoder; void TextDecoder; void BroadcastChannel; } catch (_) {}
+  // Materialize & bind Web platform globals onto window/globalThis
+  try {
+    if (typeof TextEncoder === 'function' && !G.TextEncoder) G.TextEncoder = TextEncoder;
+    if (typeof TextDecoder === 'function' && !G.TextDecoder) G.TextDecoder = TextDecoder;
+    if (typeof DOMException === 'function' && !G.DOMException) G.DOMException = DOMException;
+  } catch (_) {}
+  if (typeof G.DOMException !== 'function') {
+    class DOMException extends Error {
+      constructor(message, name) {
+        super(message !== undefined ? String(message) : '');
+        this.name = name !== undefined ? String(name) : 'Error';
+      }
+    }
+    G.DOMException = DOMException;
+  }
+
+  // --- Full structuredClone(value) with circular reference support ---
+  (function() {
+    let nativeSC = null;
+    try { if (typeof structuredClone === 'function') nativeSC = structuredClone; } catch (_) {}
+    function _jsStructuredClone(val, seen) {
+      if (val === null || val === undefined || typeof val !== 'object') {
+        if (typeof val === 'function' || typeof val === 'symbol')
+          throw new G.DOMException('Value could not be cloned', 'DataCloneError');
+        return val;
+      }
+      if (seen.has(val)) return seen.get(val);
+      if (val instanceof Date) { const d = new Date(val.getTime()); seen.set(val, d); return d; }
+      if (val instanceof RegExp) { const r = new RegExp(val.source, val.flags); r.lastIndex = val.lastIndex; seen.set(val, r); return r; }
+      if (val instanceof ArrayBuffer) { const ab = val.slice(0); seen.set(val, ab); return ab; }
+      if (ArrayBuffer.isView(val)) {
+        const ab = _jsStructuredClone(val.buffer, seen);
+        const Ctor = val.constructor;
+        const view = (val instanceof DataView)
+          ? new DataView(ab, val.byteOffset, val.byteLength)
+          : new Ctor(ab, val.byteOffset, val.length);
+        seen.set(val, view);
+        return view;
+      }
+      if (val instanceof Map) {
+        const m = new Map();
+        seen.set(val, m);
+        for (const [k, v] of val.entries()) m.set(_jsStructuredClone(k, seen), _jsStructuredClone(v, seen));
+        return m;
+      }
+      if (val instanceof Set) {
+        const s = new Set();
+        seen.set(val, s);
+        for (const v of val.values()) s.add(_jsStructuredClone(v, seen));
+        return s;
+      }
+      if (Array.isArray(val)) {
+        const a = new Array(val.length);
+        seen.set(val, a);
+        for (let i = 0; i < val.length; i++) if (i in val) a[i] = _jsStructuredClone(val[i], seen);
+        return a;
+      }
+      if (val instanceof Error) {
+        const e = new (val.constructor || Error)(val.message);
+        e.name = val.name;
+        if (val.stack) e.stack = val.stack;
+        seen.set(val, e);
+        return e;
+      }
+      const out = {};
+      seen.set(val, out);
+      for (const k of Object.keys(val)) out[k] = _jsStructuredClone(val[k], seen);
+      return out;
+    }
+    G.structuredClone = nativeSC || function structuredClone(value) {
+      return _jsStructuredClone(value, new Map());
+    };
+  })();
+
+  // --- Full AbortController & AbortSignal ---
+  try {
+    if (typeof AbortController === 'function') G.AbortController = AbortController;
+    if (typeof AbortSignal === 'function') G.AbortSignal = AbortSignal;
+  } catch (_) {}
+  if (typeof G.AbortSignal !== 'function' || typeof G.AbortController !== 'function') {
+    class AbortSignal extends G.EventTarget {
+      constructor() {
+        super();
+        this.aborted = false;
+        this.reason = undefined;
+        this._onabort = null;
+        this._deps = [];
+      }
+      get onabort() { return this._onabort; }
+      set onabort(fn) { this._onabort = typeof fn === 'function' ? fn : null; }
+      throwIfAborted() { if (this.aborted) throw this.reason; }
+      _abort(reason) {
+        if (this.aborted) return;
+        this.aborted = true;
+        this.reason = reason !== undefined ? reason : new G.DOMException('This operation was aborted', 'AbortError');
+        const ev = new G.Event('abort');
+        ev.target = this; ev.currentTarget = this;
+        if (typeof this._onabort === 'function') this._onabort(ev);
+        this.dispatchEvent(ev);
+        const deps = this._deps.splice(0);
+        for (const d of deps) d._abort(this.reason);
+      }
+      static abort(reason) {
+        const s = new AbortSignal();
+        s.aborted = true;
+        s.reason = reason !== undefined ? reason : new G.DOMException('This operation was aborted', 'AbortError');
+        return s;
+      }
+      static timeout(ms) {
+        const n = Number(ms);
+        if (!isFinite(n) || n < 0) throw new TypeError('AbortSignal.timeout requires a non-negative finite number');
+        const s = new AbortSignal();
+        G.setTimeout(() => s._abort(new G.DOMException('The operation was aborted due to timeout', 'TimeoutError')), n);
+        return s;
+      }
+      static any(signals) {
+        const out = new AbortSignal();
+        for (const sig of signals || []) {
+          if (!sig) continue;
+          if (sig.aborted) { out.aborted = true; out.reason = sig.reason; return out; }
+          if (Array.isArray(sig._deps)) sig._deps.push(out);
+          else if (typeof sig.addEventListener === 'function') sig.addEventListener('abort', () => out._abort(sig.reason), { once: true });
+        }
+        return out;
+      }
+    }
+    class AbortController {
+      constructor() { this.signal = new AbortSignal(); }
+      abort(reason) { this.signal._abort(reason); }
+    }
+    G.AbortSignal = AbortSignal;
+    G.AbortController = AbortController;
+  }
+
+  // --- Real Async MessageChannel / MessagePort & BroadcastChannel ---
+  function _safeCloneMsg(msg) {
+    if (msg === null || msg === undefined || typeof msg !== 'object') return msg;
+    try { return G.structuredClone(msg); } catch (_) { return msg; }
+  }
+  class MessagePort extends G.EventTarget {
+    constructor() {
+      super();
+      this._peer = null;
+      this._queue = [];
+      this._started = false;
+      this._closed = false;
+      this._scheduled = false;
+      this._onmessage = null;
+      this._onmessageerror = null;
+    }
+    get onmessage() { return this._onmessage; }
+    set onmessage(fn) {
+      if (this._onmessage) this.removeEventListener('message', this._onmessage);
+      this._onmessage = typeof fn === 'function' ? fn : null;
+      if (this._onmessage) {
+        this.addEventListener('message', this._onmessage);
+        this.start();
+      }
+    }
+    get onmessageerror() { return this._onmessageerror; }
+    set onmessageerror(fn) {
+      if (this._onmessageerror) this.removeEventListener('messageerror', this._onmessageerror);
+      this._onmessageerror = typeof fn === 'function' ? fn : null;
+      if (this._onmessageerror) this.addEventListener('messageerror', this._onmessageerror);
+    }
+    start() {
+      if (this._closed) return;
+      this._started = true;
+      if (this._queue.length > 0) this._schedule();
+    }
+    _schedule() {
+      if (this._scheduled || this._closed || !this._started || this._queue.length === 0) return;
+      this._scheduled = true;
+      G.setTimeout(() => {
+        this._scheduled = false;
+        while (!this._closed && this._started && this._queue.length > 0) {
+          const item = this._queue.shift();
+          const ev = new MessageEvent('message', { data: item.data, origin: '', source: null, ports: item.ports });
+          this.dispatchEvent(ev);
+        }
+      }, 0);
+    }
+    postMessage(msg, transfer) {
+      if (this._closed || !this._peer || this._peer._closed) return;
+      const cloned = _safeCloneMsg(msg);
+      const ports = Array.isArray(transfer) ? transfer.filter(x => x instanceof MessagePort) : [];
+      this._peer._queue.push({ data: cloned, ports });
+      if (this._peer._started) this._peer._schedule();
+    }
+    close() {
+      this._closed = true;
+      this._queue.length = 0;
+    }
+    ref() { return this; }
+    unref() { return this; }
+  }
+  class MessageChannel {
+    constructor() {
+      this.port1 = new MessagePort();
+      this.port2 = new MessagePort();
+      this.port1._peer = this.port2;
+      this.port2._peer = this.port1;
+    }
+  }
+  const _bcRegistry = new Map();
+  class BroadcastChannel extends G.EventTarget {
+    constructor(name) {
+      super();
+      this.name = String(name);
+      this._closed = false;
+      this._onmessage = null;
+      this._onmessageerror = null;
+      let set = _bcRegistry.get(this.name);
+      if (!set) { set = new Set(); _bcRegistry.set(this.name, set); }
+      set.add(this);
+    }
+    get onmessage() { return this._onmessage; }
+    set onmessage(fn) {
+      if (this._onmessage) this.removeEventListener('message', this._onmessage);
+      this._onmessage = typeof fn === 'function' ? fn : null;
+      if (this._onmessage) this.addEventListener('message', this._onmessage);
+    }
+    get onmessageerror() { return this._onmessageerror; }
+    set onmessageerror(fn) {
+      if (this._onmessageerror) this.removeEventListener('messageerror', this._onmessageerror);
+      this._onmessageerror = typeof fn === 'function' ? fn : null;
+      if (this._onmessageerror) this.addEventListener('messageerror', this._onmessageerror);
+    }
+    postMessage(msg) {
+      if (this._closed) throw new G.DOMException('Channel is closed', 'InvalidStateError');
+      const set = _bcRegistry.get(this.name);
+      if (!set) return;
+      const targets = [];
+      for (const ch of set) if (ch !== this && !ch._closed) targets.push(ch);
+      const origin = (G.location && G.location.origin) ? G.location.origin : '';
+      for (const dst of targets) {
+        const cloned = _safeCloneMsg(msg);
+        G.setTimeout(() => {
+          if (dst._closed) return;
+          const ev = new MessageEvent('message', { data: cloned, origin, source: null, ports: [] });
+          dst.dispatchEvent(ev);
+        }, 0);
+      }
+    }
+    close() {
+      if (this._closed) return;
+      this._closed = true;
+      const set = _bcRegistry.get(this.name);
+      if (set) { set.delete(this); if (set.size === 0) _bcRegistry.delete(this.name); }
+    }
+    ref() { return this; }
+    unref() { return this; }
+  }
+  G.MessagePort = MessagePort;
+  G.MessageChannel = MessageChannel;
+  G.BroadcastChannel = BroadcastChannel;
 
   // --- RFC 6455 WebSocket & WHATWG Server-Sent Events (EventSource) ---
   const _wsRegistry = new Map();
@@ -5839,53 +6865,515 @@ constexpr const char* kWebApiPrelude = R"JS(
     }
     clone() { return new Request(this.url, this); }
   }
+  // --- Full WHATWG Streams (ReadableStream, WritableStream, TransformStream, TextEncoder/DecoderStream) ---
+  class ByteLengthQueuingStrategy {
+    constructor(init) { this.highWaterMark = init && init.highWaterMark !== undefined ? Number(init.highWaterMark) : 0; }
+    size(chunk) { return chunk && chunk.byteLength !== undefined ? chunk.byteLength : 0; }
+  }
+  class CountQueuingStrategy {
+    constructor(init) { this.highWaterMark = init && init.highWaterMark !== undefined ? Number(init.highWaterMark) : 1; }
+    size() { return 1; }
+  }
   class ReadableStream {
-    constructor(bytes) {
-      if (bytes instanceof Uint8Array) this._u8 = bytes;
-      else if (bytes instanceof ArrayBuffer) this._u8 = new Uint8Array(bytes);
-      else if (bytes && typeof bytes === 'object' && typeof bytes.start === 'function') {
-        const parts = [];
-        let total = 0;
-        const ctrl = {
-          enqueue(chunk) {
-            const u = (chunk instanceof Uint8Array) ? chunk : (chunk instanceof ArrayBuffer ? new Uint8Array(chunk) : _utf8ToBytes(chunk));
-            parts.push(u); total += u.length;
-          },
-          close() {}
-        };
-        try { bytes.start(ctrl); } catch (_) {}
-        this._u8 = new Uint8Array(total);
-        let off = 0;
-        for (const p of parts) { this._u8.set(p, off); off += p.length; }
-      } else {
-        this._u8 = new Uint8Array(0);
+    constructor(underlyingSource, strategy) {
+      this._queue = [];
+      this._queueTotalSize = 0;
+      this._hwm = (strategy && typeof strategy.highWaterMark === 'number') ? strategy.highWaterMark : 1;
+      this._sizeFn = (strategy && typeof strategy.size === 'function') ? strategy.size : null;
+      this._state = 'readable'; // 'readable' | 'closed' | 'errored'
+      this._storedError = undefined;
+      this._locked = false;
+      this._waiters = [];
+      this._closedResolvers = [];
+      this._pulling = false;
+      this._pullAgain = false;
+      this._started = false;
+      this._u8 = null;
+
+      if (underlyingSource instanceof Uint8Array || underlyingSource instanceof ArrayBuffer) {
+        const u8 = underlyingSource instanceof Uint8Array ? underlyingSource : new Uint8Array(underlyingSource);
+        this._u8 = u8;
+        this._source = {};
+        if (u8.length > 0) this._queue.push({ value: u8, size: 1 });
+        this._state = 'closed';
+        this._started = true;
+        return;
       }
-      this.locked = false;
+
+      this._source = (underlyingSource && typeof underlyingSource === 'object') ? underlyingSource : {};
+      const self = this;
+      const ctrl = {
+        get desiredSize() {
+          if (self._state === 'errored') return null;
+          if (self._state === 'closed') return 0;
+          return self._hwm - self._queueTotalSize;
+        },
+        enqueue(chunk) {
+          if (self._state !== 'readable') return;
+          if (self._waiters.length > 0) {
+            self._waiters.shift().resolve({ value: chunk, done: false });
+          } else {
+            let sz = 1;
+            if (self._sizeFn) {
+              try { sz = Number(self._sizeFn(chunk)) || 0; } catch (e) { ctrl.error(e); return; }
+            }
+            self._queue.push({ value: chunk, size: sz });
+            self._queueTotalSize += sz;
+          }
+        },
+        close() {
+          if (self._state !== 'readable') return;
+          self._state = 'closed';
+          while (self._waiters.length > 0) self._waiters.shift().resolve({ value: undefined, done: true });
+          if (self._queue.length === 0) self._settleClosed(false);
+        },
+        error(e) {
+          if (self._state !== 'readable') return;
+          self._state = 'errored';
+          self._storedError = e;
+          self._queue.length = 0;
+          self._queueTotalSize = 0;
+          while (self._waiters.length > 0) self._waiters.shift().reject(e);
+          self._settleClosed(true, e);
+        }
+      };
+      this._ctrl = ctrl;
+      if (typeof this._source.start === 'function') {
+        try {
+          const r = this._source.start(ctrl);
+          if (r && typeof r.then === 'function') {
+            r.then(() => { self._started = true; self._maybePull(); }, (e) => ctrl.error(e));
+          } else {
+            this._started = true;
+          }
+        } catch (e) {
+          ctrl.error(e);
+          this._started = true;
+        }
+      } else {
+        this._started = true;
+      }
+    }
+    get locked() { return this._locked; }
+    _settleClosed(isErr, err) {
+      const list = this._closedResolvers.splice(0);
+      for (const r of list) {
+        if (isErr) r.reject(err); else r.resolve(undefined);
+      }
+    }
+    _maybePull() {
+      if (!this._started || this._state !== 'readable' || typeof this._source.pull !== 'function') return;
+      if (this._waiters.length === 0 && this._queueTotalSize >= this._hwm) return;
+      if (this._pulling) { this._pullAgain = true; return; }
+      this._pulling = true;
+      const done = () => {
+        this._pulling = false;
+        if (this._pullAgain) { this._pullAgain = false; this._maybePull(); }
+      };
+      try {
+        const pr = this._source.pull(this._ctrl);
+        if (pr && typeof pr.then === 'function') {
+          pr.then(done, (e) => { this._pulling = false; this._ctrl.error(e); });
+        } else {
+          done();
+        }
+      } catch (e) {
+        this._pulling = false;
+        this._ctrl.error(e);
+      }
+    }
+    _readNext() {
+      if (this._queue.length > 0) {
+        const item = this._queue.shift();
+        this._queueTotalSize = Math.max(0, this._queueTotalSize - item.size);
+        if (this._state === 'closed' && this._queue.length === 0) this._settleClosed(false);
+        return Promise.resolve({ value: item.value, done: false });
+      }
+      if (this._state === 'errored') return Promise.reject(this._storedError);
+      if (this._state === 'closed') {
+        this._settleClosed(false);
+        return Promise.resolve({ value: undefined, done: true });
+      }
+      const p = new Promise((resolve, reject) => { this._waiters.push({ resolve, reject }); });
+      this._maybePull();
+      return p;
+    }
+    _drainSyncBytes() {
+      if (this._u8) return this._u8;
+      if (this._queue.length === 0) return new Uint8Array(0);
+      const parts = [];
+      let total = 0;
+      for (const item of this._queue) {
+        const c = item.value;
+        const u = (c instanceof Uint8Array) ? c
+          : (c instanceof ArrayBuffer ? new Uint8Array(c)
+          : (ArrayBuffer.isView(c) ? new Uint8Array(c.buffer, c.byteOffset, c.byteLength) : _utf8ToBytes(c)));
+        parts.push(u); total += u.length;
+      }
+      const out = new Uint8Array(total);
+      let off = 0;
+      for (const p of parts) { out.set(p, off); off += p.length; }
+      return out;
     }
     getReader() {
-      this.locked = true;
-      let done = false;
-      const chunk = this._u8;
+      if (this._locked) throw new TypeError('ReadableStream is locked');
+      this._locked = true;
+      const self = this;
+      let released = false;
+      const closedPromise = new Promise((resolve, reject) => {
+        if (self._state === 'errored') reject(self._storedError);
+        else if (self._state === 'closed' && self._queue.length === 0) resolve(undefined);
+        else self._closedResolvers.push({ resolve, reject });
+      });
       return {
+        get closed() { return closedPromise; },
         read() {
-          if (done) return Promise.resolve({ value: undefined, done: true });
-          done = true;
-          return Promise.resolve(chunk.length > 0 ? { value: chunk, done: false } : { value: undefined, done: true });
+          if (released) return Promise.reject(new TypeError('Reader lock has been released'));
+          return self._readNext();
         },
-        releaseLock() {},
-        cancel() { done = true; return Promise.resolve(); }
+        releaseLock() {
+          if (released) return;
+          released = true;
+          self._locked = false;
+        },
+        cancel(reason) {
+          if (released) return Promise.reject(new TypeError('Reader lock has been released'));
+          return self._cancelInternal(reason);
+        }
       };
     }
-    pipeThrough(transform) {
-      if (transform && typeof transform._transformBytes === 'function') {
-        return new ReadableStream(transform._transformBytes(this._u8));
+    _cancelInternal(reason) {
+      if (this._state === 'closed') return Promise.resolve();
+      if (this._state === 'errored') return Promise.reject(this._storedError);
+      this._state = 'closed';
+      this._queue.length = 0;
+      this._queueTotalSize = 0;
+      while (this._waiters.length > 0) this._waiters.shift().resolve({ value: undefined, done: true });
+      this._settleClosed(false);
+      if (typeof this._source.cancel === 'function') {
+        try { return Promise.resolve(this._source.cancel(reason)).then(() => undefined); }
+        catch (e) { return Promise.reject(e); }
       }
-      return new ReadableStream(this._u8);
+      return Promise.resolve();
+    }
+    cancel(reason) {
+      if (this._locked) return Promise.reject(new TypeError('ReadableStream is locked'));
+      return this._cancelInternal(reason);
+    }
+    tee() {
+      const reader = this.getReader();
+      let reading = false, canceled1 = false, canceled2 = false, reason1, reason2;
+      let c1, c2;
+      let cancelResolve, cancelReject;
+      const cancelPromise = new Promise((res, rej) => { cancelResolve = res; cancelReject = rej; });
+      const pull = () => {
+        if (reading) return Promise.resolve();
+        reading = true;
+        return reader.read().then((res) => {
+          reading = false;
+          if (res.done) {
+            if (!canceled1) c1.close();
+            if (!canceled2) c2.close();
+            return;
+          }
+          if (!canceled1) c1.enqueue(res.value);
+          if (!canceled2) c2.enqueue(res.value);
+        }, (err) => {
+          reading = false;
+          if (!canceled1) c1.error(err);
+          if (!canceled2) c2.error(err);
+        });
+      };
+      const b1 = new ReadableStream({
+        start(c) { c1 = c; },
+        pull() { return pull(); },
+        cancel(r) {
+          canceled1 = true; reason1 = r;
+          if (canceled2) reader.cancel([reason1, reason2]).then(cancelResolve, cancelReject);
+          return cancelPromise;
+        }
+      });
+      const b2 = new ReadableStream({
+        start(c) { c2 = c; },
+        pull() { return pull(); },
+        cancel(r) {
+          canceled2 = true; reason2 = r;
+          if (canceled1) reader.cancel([reason1, reason2]).then(cancelResolve, cancelReject);
+          return cancelPromise;
+        }
+      });
+      return [b1, b2];
+    }
+    pipeTo(destination, options) {
+      const opts = options || {};
+      if (!destination || typeof destination.getWriter !== 'function')
+        return Promise.reject(new TypeError('pipeTo destination must be a WritableStream'));
+      if (this._locked) return Promise.reject(new TypeError('ReadableStream is locked'));
+      if (destination.locked) return Promise.reject(new TypeError('WritableStream is locked'));
+      const reader = this.getReader();
+      const writer = destination.getWriter();
+      const signal = opts.signal;
+      return (async () => {
+        try {
+          if (signal && signal.aborted) throw (signal.reason || new G.DOMException('The operation was aborted', 'AbortError'));
+          while (true) {
+            if (signal && signal.aborted) throw (signal.reason || new G.DOMException('The operation was aborted', 'AbortError'));
+            const step = await reader.read();
+            if (step.done) break;
+            await writer.write(step.value);
+          }
+          if (!opts.preventClose) await writer.close();
+        } catch (err) {
+          if (!opts.preventAbort) { try { await writer.abort(err); } catch (_) {} }
+          if (!opts.preventCancel) { try { await reader.cancel(err); } catch (_) {} }
+          throw err;
+        } finally {
+          reader.releaseLock();
+          writer.releaseLock();
+        }
+      })();
+    }
+    pipeThrough(transform, options) {
+      if (transform && transform.writable && transform.readable) {
+        this.pipeTo(transform.writable, options).catch(() => {});
+        return transform.readable;
+      }
+      if (transform && typeof transform._transformBytes === 'function') {
+        return new ReadableStream(transform._transformBytes(this._drainSyncBytes()));
+      }
+      return new ReadableStream(this._drainSyncBytes());
+    }
+    async *values(options) {
+      const preventCancel = !!(options && options.preventCancel);
+      const reader = this.getReader();
+      try {
+        while (true) {
+          const step = await reader.read();
+          if (step.done) return;
+          yield step.value;
+        }
+      } finally {
+        if (!preventCancel) { try { await reader.cancel(); } catch (_) {} }
+        reader.releaseLock();
+      }
+    }
+    [Symbol.asyncIterator](options) { return this.values(options); }
+    static from(asyncIterable) {
+      const iterFn = asyncIterable && (asyncIterable[Symbol.asyncIterator] || asyncIterable[Symbol.iterator]);
+      if (typeof iterFn !== 'function') throw new TypeError('ReadableStream.from requires an iterable');
+      const it = iterFn.call(asyncIterable);
+      return new ReadableStream({
+        async pull(controller) {
+          const step = await it.next();
+          if (step.done) controller.close();
+          else controller.enqueue(step.value);
+        },
+        async cancel(reason) {
+          if (typeof it.return === 'function') await it.return(reason);
+        }
+      });
+    }
+  }
+  class WritableStream {
+    constructor(underlyingSink, strategy) {
+      this._sink = (underlyingSink && typeof underlyingSink === 'object') ? underlyingSink : {};
+      this._hwm = (strategy && typeof strategy.highWaterMark === 'number') ? strategy.highWaterMark : 1;
+      this._state = 'writable'; // 'writable' | 'closed' | 'errored'
+      this._storedError = undefined;
+      this._locked = false;
+      this._closedResolvers = [];
+      this._abortCtrl = new G.AbortController();
+      const self = this;
+      this._ctrl = {
+        get signal() { return self._abortCtrl.signal; },
+        error(e) {
+          if (self._state !== 'writable') return;
+          self._state = 'errored';
+          self._storedError = e;
+          self._settleClosed(true, e);
+        }
+      };
+      this._startPromise = Promise.resolve();
+      if (typeof this._sink.start === 'function') {
+        try {
+          const r = this._sink.start(this._ctrl);
+          if (r && typeof r.then === 'function') {
+            this._startPromise = r.catch((e) => { this._ctrl.error(e); throw e; });
+          }
+        } catch (e) {
+          this._ctrl.error(e);
+        }
+      }
+    }
+    get locked() { return this._locked; }
+    _settleClosed(isErr, err) {
+      const list = this._closedResolvers.splice(0);
+      for (const r of list) { if (isErr) r.reject(err); else r.resolve(undefined); }
+    }
+    _writeInternal(chunk) {
+      if (this._state === 'errored') return Promise.reject(this._storedError);
+      if (this._state === 'closed') return Promise.reject(new TypeError('WritableStream is closed'));
+      return this._startPromise.then(() => {
+        if (this._state === 'errored') throw this._storedError;
+        if (this._state === 'closed') throw new TypeError('WritableStream is closed');
+        if (typeof this._sink.write === 'function') return this._sink.write(chunk, this._ctrl);
+      }).then(() => undefined, (e) => { this._ctrl.error(e); throw e; });
+    }
+    _closeInternal() {
+      if (this._state === 'errored') return Promise.reject(this._storedError);
+      if (this._state === 'closed') return Promise.resolve();
+      this._state = 'closed';
+      return this._startPromise.then(() => {
+        if (typeof this._sink.close === 'function') return this._sink.close();
+      }).then(() => { this._settleClosed(false); }, (e) => { this._state = 'errored'; this._storedError = e; this._settleClosed(true, e); throw e; });
+    }
+    _abortInternal(reason) {
+      if (this._state === 'closed') return Promise.resolve();
+      if (this._state === 'errored') return Promise.resolve();
+      this._state = 'errored';
+      this._storedError = reason;
+      try { this._abortCtrl.abort(reason); } catch (_) {}
+      this._settleClosed(true, reason);
+      if (typeof this._sink.abort === 'function') {
+        try { return Promise.resolve(this._sink.abort(reason)).then(() => undefined); }
+        catch (e) { return Promise.reject(e); }
+      }
+      return Promise.resolve();
+    }
+    close() {
+      if (this._locked) return Promise.reject(new TypeError('WritableStream is locked'));
+      return this._closeInternal();
+    }
+    abort(reason) {
+      if (this._locked) return Promise.reject(new TypeError('WritableStream is locked'));
+      return this._abortInternal(reason);
+    }
+    getWriter() {
+      if (this._locked) throw new TypeError('WritableStream is locked');
+      this._locked = true;
+      const self = this;
+      let released = false;
+      const closedPromise = new Promise((resolve, reject) => {
+        if (self._state === 'errored') reject(self._storedError);
+        else if (self._state === 'closed') resolve(undefined);
+        else self._closedResolvers.push({ resolve, reject });
+      });
+      return {
+        get desiredSize() { return self._state === 'writable' ? self._hwm : (self._state === 'closed' ? 0 : null); },
+        get ready() { return self._state === 'errored' ? Promise.reject(self._storedError) : Promise.resolve(); },
+        get closed() { return closedPromise; },
+        write(chunk) {
+          if (released) return Promise.reject(new TypeError('Writer lock has been released'));
+          return self._writeInternal(chunk);
+        },
+        close() {
+          if (released) return Promise.reject(new TypeError('Writer lock has been released'));
+          return self._closeInternal();
+        },
+        abort(reason) {
+          if (released) return Promise.reject(new TypeError('Writer lock has been released'));
+          return self._abortInternal(reason);
+        },
+        releaseLock() {
+          if (released) return;
+          released = true;
+          self._locked = false;
+        }
+      };
+    }
+  }
+  class TransformStream {
+    constructor(transformer, writableStrategy, readableStrategy) {
+      const tr = (transformer && typeof transformer === 'object') ? transformer : {};
+      let rCtrl = null;
+      this.readable = new ReadableStream({ start(c) { rCtrl = c; } }, readableStrategy);
+      const tCtrl = {
+        get desiredSize() { return rCtrl ? rCtrl.desiredSize : 0; },
+        enqueue(chunk) { if (rCtrl) rCtrl.enqueue(chunk); },
+        error(e) { if (rCtrl) rCtrl.error(e); },
+        terminate() { if (rCtrl) rCtrl.close(); }
+      };
+      this.writable = new WritableStream({
+        start() {
+          if (typeof tr.start === 'function') return tr.start(tCtrl);
+        },
+        write(chunk) {
+          if (typeof tr.transform === 'function') return tr.transform(chunk, tCtrl);
+          tCtrl.enqueue(chunk);
+        },
+        close() {
+          if (typeof tr.flush === 'function') {
+            return Promise.resolve(tr.flush(tCtrl)).then(() => { if (rCtrl) rCtrl.close(); });
+          }
+          if (rCtrl) rCtrl.close();
+        },
+        abort(reason) { if (rCtrl) rCtrl.error(reason); }
+      }, writableStrategy);
+    }
+  }
+  class TextEncoderStream {
+    constructor() {
+      this.encoding = 'utf-8';
+      const enc = (typeof G.TextEncoder === 'function') ? new G.TextEncoder() : null;
+      const ts = new TransformStream({
+        transform(chunk, controller) {
+          const s = String(chunk);
+          controller.enqueue(enc ? enc.encode(s) : _utf8ToBytes(s));
+        }
+      });
+      this.readable = ts.readable;
+      this.writable = ts.writable;
+    }
+  }
+  class TextDecoderStream {
+    constructor(label, options) {
+      const opts = options || {};
+      this.encoding = String(label || 'utf-8').toLowerCase();
+      this.fatal = !!opts.fatal;
+      this.ignoreBOM = !!opts.ignoreBOM;
+      const dec = (typeof G.TextDecoder === 'function') ? new G.TextDecoder(this.encoding, opts) : null;
+      const ts = new TransformStream({
+        transform(chunk, controller) {
+          const u8 = (chunk instanceof Uint8Array) ? chunk
+            : (chunk instanceof ArrayBuffer ? new Uint8Array(chunk)
+            : (ArrayBuffer.isView(chunk) ? new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength) : _utf8ToBytes(chunk)));
+          const s = dec ? dec.decode(u8, { stream: true }) : _bytesToUtf8(u8);
+          if (s.length > 0) controller.enqueue(s);
+        },
+        flush(controller) {
+          if (dec) {
+            const s = dec.decode(new Uint8Array(0), { stream: false });
+            if (s.length > 0) controller.enqueue(s);
+          }
+        }
+      });
+      this.readable = ts.readable;
+      this.writable = ts.writable;
     }
   }
   class DecompressionStream {
     constructor(format) {
       this.format = String(format || 'deflate').toLowerCase();
+      const chunks = [];
+      let total = 0;
+      const self = this;
+      const ts = new TransformStream({
+        transform(chunk) {
+          const u = (chunk instanceof Uint8Array) ? chunk
+            : (chunk instanceof ArrayBuffer ? new Uint8Array(chunk)
+            : (ArrayBuffer.isView(chunk) ? new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength) : _utf8ToBytes(chunk)));
+          chunks.push(u); total += u.length;
+        },
+        flush(controller) {
+          const merged = new Uint8Array(total);
+          let off = 0;
+          for (const c of chunks) { merged.set(c, off); off += c.length; }
+          const out = self._transformBytes(merged);
+          if (out && out.length > 0) controller.enqueue(out);
+        }
+      });
+      this.readable = ts.readable;
+      this.writable = ts.writable;
     }
     _transformBytes(u8) {
       if (typeof G.__brwsr_inflate === 'function') {
@@ -5898,12 +7386,28 @@ constexpr const char* kWebApiPrelude = R"JS(
   class CompressionStream {
     constructor(format) {
       this.format = String(format || 'deflate').toLowerCase();
+      const ts = new TransformStream({
+        transform(chunk, controller) {
+          const u = (chunk instanceof Uint8Array) ? chunk
+            : (chunk instanceof ArrayBuffer ? new Uint8Array(chunk)
+            : (ArrayBuffer.isView(chunk) ? new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength) : _utf8ToBytes(chunk)));
+          controller.enqueue(u);
+        }
+      });
+      this.readable = ts.readable;
+      this.writable = ts.writable;
     }
     _transformBytes(u8) { return u8; }
   }
   G.ReadableStream = ReadableStream;
+  G.WritableStream = WritableStream;
+  G.TransformStream = TransformStream;
+  G.TextEncoderStream = TextEncoderStream;
+  G.TextDecoderStream = TextDecoderStream;
   G.DecompressionStream = DecompressionStream;
   G.CompressionStream = CompressionStream;
+  G.ByteLengthQueuingStrategy = ByteLengthQueuingStrategy;
+  G.CountQueuingStrategy = CountQueuingStrategy;
 
   class Response {
     constructor(body, init) {
@@ -5912,8 +7416,9 @@ constexpr const char* kWebApiPrelude = R"JS(
         this._ab = o._ab;
         this._body = body !== undefined && body !== null ? String(body) : _bytesToUtf8(new Uint8Array(this._ab));
       } else if (body instanceof ReadableStream) {
-        this._ab = G.__brwsr_crypto_copy_ab(body._u8);
-        this._body = _bytesToUtf8(body._u8);
+        const u8 = body._drainSyncBytes();
+        this._ab = G.__brwsr_crypto_copy_ab(u8);
+        this._body = _bytesToUtf8(u8);
       } else if (body instanceof Blob) {
         this._ab = G.__brwsr_crypto_copy_ab(body._u8);
         this._body = body._text || _bytesToUtf8(body._u8);
@@ -5998,6 +7503,9 @@ constexpr const char* kWebApiPrelude = R"JS(
 
   G.fetch = function(input, init) {
     const req = (input instanceof Request) ? (init ? new Request(input, init) : input) : new Request(input, init);
+    if (req.signal && req.signal.aborted) {
+      return Promise.reject(req.signal.reason || new G.DOMException('The operation was aborted.', 'AbortError'));
+    }
     let url = req.url;
     if (G.__brwsr_blob_objs && G.__brwsr_blob_objs.has(url)) {
       const b = G.__brwsr_blob_objs.get(url);
@@ -8245,19 +9753,25 @@ void init_dom_bindings(DomBridge* b) {
 
     rt->globals[rt->internGlobal("__brwsr_submit")] = make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
         auto* br = get_bridge(r);
+        if (!br || br->detached) return JS_UNDEF;
         Node* form = (argc > 0) ? unwrap_node(r, a[0]) : nullptr;
         Node* sub = (argc > 1) ? unwrap_node(r, a[1]) : nullptr;
         bool fire_ev = (argc > 2) ? isTruthy(a[2]) : false;
-        if (!br || !form) return JS_UNDEF;
+        if (!form) return JS_UNDEF;
         if (fire_ev) {
             JSObject* ev = r->newObject(0, r->eventProto ? r->eventProto : r->objProto);
+            JSVal ev_root = fromPtr(TAG_OBJ, ev);
+            GcFrame gf{r->gcTop, &ev_root, 1};
+            r->gcTop = &gf;
             r->setObjProp(ev, r->internProp("type"), fromPtr(TAG_STR, r->newString("submit")));
             r->setObjProp(ev, r->internProp("bubbles"), JS_TRUE);
             r->setObjProp(ev, r->internProp("cancelable"), JS_TRUE);
             r->setObjProp(ev, r->internProp("defaultPrevented"), JS_FALSE);
             r->setObjProp(ev, r->internProp("submitter"), sub ? wrap_node(br, sub) : JS_NULL);
-            dispatch_event_internal(br, form->id, fromPtr(TAG_OBJ, ev), true);
-            if (isTruthy(r->getObjProp(ev, r->internProp("defaultPrevented")))) return JS_UNDEF;
+            dispatch_event_internal(br, form->id, ev_root, true);
+            bool prevented = isTruthy(r->getObjProp(ev, r->internProp("defaultPrevented")));
+            r->gcTop = gf.prev;
+            if (prevented || br->detached) return JS_UNDEF;
         }
         if (br->submit_handler && *br->submit_handler) (*br->submit_handler)(form, sub);
         return JS_UNDEF;
@@ -8266,14 +9780,19 @@ void init_dom_bindings(DomBridge* b) {
     rt->globals[rt->internGlobal("__brwsr_reset_form")] = make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
         auto* br = get_bridge(r);
         Node* form = (argc > 0) ? unwrap_node(r, a[0]) : nullptr;
-        if (!br || !br->doc || !form) return JS_UNDEF;
+        if (!br || br->detached || !br->doc || !form) return JS_UNDEF;
         JSObject* ev = r->newObject(0, r->eventProto ? r->eventProto : r->objProto);
+        JSVal ev_root = fromPtr(TAG_OBJ, ev);
+        GcFrame gf{r->gcTop, &ev_root, 1};
+        r->gcTop = &gf;
         r->setObjProp(ev, r->internProp("type"), fromPtr(TAG_STR, r->newString("reset")));
         r->setObjProp(ev, r->internProp("bubbles"), JS_TRUE);
         r->setObjProp(ev, r->internProp("cancelable"), JS_TRUE);
         r->setObjProp(ev, r->internProp("defaultPrevented"), JS_FALSE);
-        dispatch_event_internal(br, form->id, fromPtr(TAG_OBJ, ev), true);
-        if (isTruthy(r->getObjProp(ev, r->internProp("defaultPrevented")))) return JS_UNDEF;
+        dispatch_event_internal(br, form->id, ev_root, true);
+        bool prevented = isTruthy(r->getObjProp(ev, r->internProp("defaultPrevented")));
+        r->gcTop = gf.prev;
+        if (prevented || br->detached || !br->doc) return JS_UNDEF;
         std::function<void(Node*)> walk = [&](Node* n) {
             if (!n) return;
             if (n->is_element() && (n->tag == "input" || n->tag == "textarea" || n->tag == "select")) {
@@ -10175,6 +11694,8 @@ void init_dom_bindings(DomBridge* b) {
 }
 
 [[gnu::noinline]] void drain_microtasks_safe(JSRuntime& rt) {
+    DomBridge* br = get_bridge(&rt);
+    if (br && br->detached) return;
     ErrFrame ef;
     rt.pushErrFrame(ef);
     if (setjmp(ef.env) == 0) {
@@ -10182,10 +11703,13 @@ void init_dom_bindings(DomBridge* b) {
         rt.errTop = ef.prev;
     } else {
         rt.errTop = ef.prev;
+        report_uncaught_error(rt, rt.thrownVal);
     }
 }
 
 [[gnu::noinline]] void call_timer_safe(JSRuntime& rt, JSVal fn, JSVal* args, u32 argc) {
+    DomBridge* br = get_bridge(&rt);
+    if (br && br->detached) return;
     ErrFrame ef;
     rt.pushErrFrame(ef);
     if (setjmp(ef.env) == 0) {
@@ -10193,14 +11717,32 @@ void init_dom_bindings(DomBridge* b) {
         rt.errTop = ef.prev;
     } else {
         rt.errTop = ef.prev;
+        report_uncaught_error(rt, rt.thrownVal);
     }
 }
 
 } // namespace
 
 struct JsEngine::Impl {
-    std::unique_ptr<JSRuntime> rt;
-    DomBridge bridge;
+    struct RuntimeState {
+        std::unique_ptr<JSRuntime> rt;
+        DomBridge bridge;
+
+        ~RuntimeState() {
+            for (auto& kv : bridge.workers) {
+                if (kv.second && kv.second->rt) worker_rt_map().erase(kv.second->rt.get());
+            }
+            bridge.workers.clear();
+            if (rt) {
+                rt->hostMarkRoots = nullptr;
+                rt->hostUnhandledRejection = nullptr;
+                rt->hostMarkData = nullptr;
+                bridge_map().erase(rt.get());
+            }
+        }
+    };
+
+    std::shared_ptr<RuntimeState> active;
     JsEngine::ModuleFetcher module_fetcher;
     JsEngine::HttpFetcher   http_fetcher;
     JsEngine::FocusHandler  focus_handler;
@@ -10219,14 +11761,10 @@ struct JsEngine::Impl {
     JsEngine::ImageLoaderHandler      image_loader;
 
     ~Impl() {
-        for (auto& kv : bridge.workers) {
-            if (kv.second && kv.second->rt) worker_rt_map().erase(kv.second->rt.get());
-        }
-        bridge.workers.clear();
-        if (rt) {
-            rt->hostMarkRoots = nullptr;
-            rt->hostMarkData = nullptr;
-            bridge_map().erase(rt.get());
+        if (active) {
+            active->bridge.detached = true;
+            active->bridge.doc = nullptr;
+            active.reset();
         }
     }
 };
@@ -10276,72 +11814,73 @@ bool JsEngine::available() const { return true; }
 
 void JsEngine::set_module_fetcher(ModuleFetcher fn) {
     _impl->module_fetcher = std::move(fn);
-    _impl->bridge.module_fetcher = &_impl->module_fetcher;
+    if (_impl->active) _impl->active->bridge.module_fetcher = &_impl->module_fetcher;
 }
 
 void JsEngine::set_http_fetcher(HttpFetcher fn) {
     _impl->http_fetcher = std::move(fn);
-    _impl->bridge.http_fetcher = &_impl->http_fetcher;
+    if (_impl->active) _impl->active->bridge.http_fetcher = &_impl->http_fetcher;
 }
 
 void JsEngine::set_focus_handler(FocusHandler fn) {
     _impl->focus_handler = std::move(fn);
-    _impl->bridge.focus_handler = &_impl->focus_handler;
+    if (_impl->active) _impl->active->bridge.focus_handler = &_impl->focus_handler;
 }
 
 void JsEngine::set_submit_handler(SubmitHandler fn) {
     _impl->submit_handler = std::move(fn);
-    _impl->bridge.submit_handler = &_impl->submit_handler;
+    if (_impl->active) _impl->active->bridge.submit_handler = &_impl->submit_handler;
 }
 
 void JsEngine::set_media_op_handler(MediaOpHandler fn) {
     _impl->media_op_handler = std::move(fn);
-    _impl->bridge.media_op_handler = &_impl->media_op_handler;
+    if (_impl->active) _impl->active->bridge.media_op_handler = &_impl->media_op_handler;
 }
 
 void JsEngine::set_layout_rect_query(LayoutRectQuery fn) {
     _impl->layout_rect_query = std::move(fn);
-    _impl->bridge.layout_rect_query = &_impl->layout_rect_query;
+    if (_impl->active) _impl->active->bridge.layout_rect_query = &_impl->layout_rect_query;
 }
 
 void JsEngine::set_enumerate_devices_handler(EnumerateDevicesHandler fn) {
     _impl->enumerate_devices_handler = std::move(fn);
-    _impl->bridge.enumerate_devices_handler = &_impl->enumerate_devices_handler;
+    if (_impl->active) _impl->active->bridge.enumerate_devices_handler = &_impl->enumerate_devices_handler;
 }
 
 void JsEngine::set_capture_open_handler(CaptureOpenHandler fn) {
     _impl->capture_open_handler = std::move(fn);
-    _impl->bridge.capture_open_handler = &_impl->capture_open_handler;
+    if (_impl->active) _impl->active->bridge.capture_open_handler = &_impl->capture_open_handler;
 }
 
 void JsEngine::set_attach_stream_handler(AttachStreamHandler fn) {
     _impl->attach_stream_handler = std::move(fn);
-    _impl->bridge.attach_stream_handler = &_impl->attach_stream_handler;
+    if (_impl->active) _impl->active->bridge.attach_stream_handler = &_impl->attach_stream_handler;
 }
 
 void JsEngine::set_recorder_chunk_handler(RecorderChunkHandler fn) {
     _impl->recorder_chunk_handler = std::move(fn);
-    _impl->bridge.recorder_chunk_handler = &_impl->recorder_chunk_handler;
+    if (_impl->active) _impl->active->bridge.recorder_chunk_handler = &_impl->recorder_chunk_handler;
 }
 
 void JsEngine::set_rtc_offer_handler(RtcOfferHandler fn) {
     _impl->rtc_offer_handler = std::move(fn);
-    _impl->bridge.rtc_offer_handler = &_impl->rtc_offer_handler;
+    if (_impl->active) _impl->active->bridge.rtc_offer_handler = &_impl->rtc_offer_handler;
 }
 
 void JsEngine::set_rtc_answer_handler(RtcAnswerHandler fn) {
     _impl->rtc_answer_handler = std::move(fn);
-    _impl->bridge.rtc_answer_handler = &_impl->rtc_answer_handler;
+    if (_impl->active) _impl->active->bridge.rtc_answer_handler = &_impl->rtc_answer_handler;
 }
 
 void JsEngine::set_image_loader_handler(ImageLoaderHandler fn) {
     _impl->image_loader = std::move(fn);
-    _impl->bridge.image_loader = &_impl->image_loader;
+    if (_impl->active) _impl->active->bridge.image_loader = &_impl->image_loader;
 }
 
 void JsEngine::notify_layout_and_scroll(float scroll_x, float scroll_y, float vw, float vh) {
-    if (!_impl->rt) return;
-    JSRuntime& rt = *_impl->rt;
+    auto state = _impl->active;
+    if (!state || !state->rt || state->bridge.detached) return;
+    JSRuntime& rt = *state->rt;
     JSVal fn = rt.globals[rt.internGlobal("__brwsr_check_observers")];
     if (!isTag(fn, TAG_FUNC)) return;
     ErrFrame ef;
@@ -10349,7 +11888,7 @@ void JsEngine::notify_layout_and_scroll(float scroll_x, float scroll_y, float vw
     if (setjmp(ef.env) == 0) {
         JSVal args[4] = { fromNum(scroll_x), fromNum(scroll_y), fromNum(vw), fromNum(vh) };
         rt.runFunc(asPtr<JSClosure>(fn), rt.globalThisVal, args, 4);
-        rt.drainMicrotasks();
+        if (!state->bridge.detached) rt.drainMicrotasks();
         rt.errTop = ef.prev;
     } else {
         rt.errTop = ef.prev;
@@ -10358,58 +11897,66 @@ void JsEngine::notify_layout_and_scroll(float scroll_x, float scroll_y, float vw
 
 void JsEngine::set_media_append_handler(MediaAppendHandler fn) {
     _impl->media_append_handler = std::move(fn);
-    _impl->bridge.media_append_handler = &_impl->media_append_handler;
+    if (_impl->active) _impl->active->bridge.media_append_handler = &_impl->media_append_handler;
 }
 
 void JsEngine::set_audio_decode_handler(AudioDecodeHandler fn) {
     _impl->audio_decode_handler = std::move(fn);
-    _impl->bridge.audio_decode_handler = &_impl->audio_decode_handler;
+    if (_impl->active) _impl->active->bridge.audio_decode_handler = &_impl->audio_decode_handler;
 }
 
 void JsEngine::set_audio_push_handler(AudioPushHandler fn) {
     _impl->audio_push_handler = std::move(fn);
-    _impl->bridge.audio_push_handler = &_impl->audio_push_handler;
+    if (_impl->active) _impl->active->bridge.audio_push_handler = &_impl->audio_push_handler;
 }
 
 void JsEngine::attach(Document* doc, const std::string& url, int vw, int vh,
                       float dpr, bool coarse_pointer) {
-    if (_impl->rt) bridge_map().erase(_impl->rt.get());
-    _impl->bridge = DomBridge{};
-    _impl->rt = std::make_unique<JSRuntime>();
-    _impl->rt->jitEnabled = true;
-    _impl->bridge.doc = doc;
-    _impl->bridge.url = url;
-    _impl->bridge.vw = vw;
-    _impl->bridge.vh = vh;
-    _impl->bridge.dpr = (dpr > 0.1f) ? dpr : 1.0f;
-    _impl->bridge.coarse_pointer = coarse_pointer;
-    _impl->bridge.rt = _impl->rt.get();
-    _impl->bridge.module_fetcher = &_impl->module_fetcher;
-    _impl->bridge.http_fetcher = &_impl->http_fetcher;
-    _impl->bridge.focus_handler = &_impl->focus_handler;
-    _impl->bridge.submit_handler = &_impl->submit_handler;
-    _impl->bridge.media_op_handler = &_impl->media_op_handler;
-    _impl->bridge.media_append_handler = &_impl->media_append_handler;
-    _impl->bridge.audio_decode_handler = &_impl->audio_decode_handler;
-    _impl->bridge.audio_push_handler = &_impl->audio_push_handler;
-    _impl->bridge.layout_rect_query = &_impl->layout_rect_query;
-    _impl->bridge.enumerate_devices_handler = &_impl->enumerate_devices_handler;
-    _impl->bridge.capture_open_handler = &_impl->capture_open_handler;
-    _impl->bridge.attach_stream_handler = &_impl->attach_stream_handler;
-    _impl->bridge.recorder_chunk_handler = &_impl->recorder_chunk_handler;
-    _impl->bridge.rtc_offer_handler = &_impl->rtc_offer_handler;
-    _impl->bridge.rtc_answer_handler = &_impl->rtc_answer_handler;
-    _impl->bridge.image_loader = &_impl->image_loader;
-    _impl->rt->hostMarkRoots = mark_dom_bridge_roots;
-    _impl->rt->hostMarkData = &_impl->bridge;
-    bridge_map()[_impl->rt.get()] = &_impl->bridge;
-    init_dom_bindings(&_impl->bridge);
+    if (_impl->active) {
+        _impl->active->bridge.detached = true;
+        _impl->active->bridge.doc = nullptr;
+        _impl->active->bridge.node_ptrs.clear();
+        _impl->active->bridge.iframe_root_to_el.clear();
+    }
+    auto st = std::make_shared<Impl::RuntimeState>();
+    st->rt = std::make_unique<JSRuntime>();
+    st->rt->jitEnabled = true;
+    st->bridge.doc = doc;
+    st->bridge.url = url;
+    st->bridge.vw = vw;
+    st->bridge.vh = vh;
+    st->bridge.dpr = (dpr > 0.1f) ? dpr : 1.0f;
+    st->bridge.coarse_pointer = coarse_pointer;
+    st->bridge.rt = st->rt.get();
+    st->bridge.module_fetcher = &_impl->module_fetcher;
+    st->bridge.http_fetcher = &_impl->http_fetcher;
+    st->bridge.focus_handler = &_impl->focus_handler;
+    st->bridge.submit_handler = &_impl->submit_handler;
+    st->bridge.media_op_handler = &_impl->media_op_handler;
+    st->bridge.media_append_handler = &_impl->media_append_handler;
+    st->bridge.audio_decode_handler = &_impl->audio_decode_handler;
+    st->bridge.audio_push_handler = &_impl->audio_push_handler;
+    st->bridge.layout_rect_query = &_impl->layout_rect_query;
+    st->bridge.enumerate_devices_handler = &_impl->enumerate_devices_handler;
+    st->bridge.capture_open_handler = &_impl->capture_open_handler;
+    st->bridge.attach_stream_handler = &_impl->attach_stream_handler;
+    st->bridge.recorder_chunk_handler = &_impl->recorder_chunk_handler;
+    st->bridge.rtc_offer_handler = &_impl->rtc_offer_handler;
+    st->bridge.rtc_answer_handler = &_impl->rtc_answer_handler;
+    st->bridge.image_loader = &_impl->image_loader;
+    st->rt->hostMarkRoots = mark_dom_bridge_roots;
+    st->rt->hostUnhandledRejection = report_unhandled_rejection;
+    st->rt->hostMarkData = &st->bridge;
+    bridge_map()[st->rt.get()] = &st->bridge;
+    _impl->active = st;
+    init_dom_bindings(&st->bridge);
 }
 
 void JsEngine::sync_visual_viewport(float offset_x, float offset_y, float page_x, float page_y,
                                     float width, float height, float scale) {
-    if (!_impl->rt) return;
-    JSRuntime& rt = *_impl->rt;
+    auto state = _impl->active;
+    if (!state || !state->rt || state->bridge.detached) return;
+    JSRuntime& rt = *state->rt;
     JSVal vv = rt.globals[rt.internGlobal("visualViewport")];
     if (!isTag(vv, TAG_OBJ)) return;
     JSObject* o = asPtr<JSObject>(vv);
@@ -10454,8 +12001,9 @@ void JsEngine::sync_visual_viewport(float offset_x, float offset_y, float page_x
 }
 
 bool JsEngine::eval(std::string_view code, std::string* out_result, std::string* out_error) {
-    if (!_impl->rt) return false;
-    JSRuntime& rt = *_impl->rt;
+    auto state = _impl->active;
+    if (!state || !state->rt || state->bridge.detached) return false;
+    JSRuntime& rt = *state->rt;
     ErrFrame ef;
     rt.pushErrFrame(ef);
     if (setjmp(ef.env) == 0) {
@@ -10466,7 +12014,7 @@ bool JsEngine::eval(std::string_view code, std::string* out_result, std::string*
         JSProto* p = comp.compileProgram(prog, out_result != nullptr);
         JSClosure* cl = rt.newClosure(p);
         JSVal res = rt.runFunc(cl, rt.globalThisVal, nullptr, 0);
-        rt.drainMicrotasks();
+        if (!state->bridge.detached) rt.drainMicrotasks();
         rt.errTop = ef.prev;
         if (out_result) *out_result = rt.toString(res);
         return true;
@@ -10502,9 +12050,10 @@ bool JsEngine::eval(std::string_view code, std::string* out_result, std::string*
 
 bool JsEngine::eval_module(std::string_view code, std::string_view module_url,
                            std::string* out_result, std::string* out_error) {
-    if (!_impl->rt) return false;
-    JSRuntime& rt = *_impl->rt;
-    DomBridge* b = &_impl->bridge;
+    auto state = _impl->active;
+    if (!state || !state->rt || state->bridge.detached) return false;
+    JSRuntime& rt = *state->rt;
+    DomBridge* b = &state->bridge;
     std::string resolved_url = module_url.empty() ? b->url : std::string(module_url);
     bool should_cache = !module_url.empty() && resolved_url != b->url && b->module_cache != nullptr;
 
@@ -10557,17 +12106,19 @@ bool JsEngine::eval_module(std::string_view code, std::string_view module_url,
 }
 
 void JsEngine::set_current_script(Node* script_node) {
-    if (!_impl->rt || !_impl->bridge.doc_obj) return;
-    JSRuntime& rt = *_impl->rt;
-    JSVal v = script_node ? wrap_node(&_impl->bridge, script_node) : JS_NULL;
-    rt.setObjProp(_impl->bridge.doc_obj, rt.internProp("currentScript"), v);
+    auto state = _impl->active;
+    if (!state || !state->rt || !state->bridge.doc_obj) return;
+    JSRuntime& rt = *state->rt;
+    JSVal v = script_node ? wrap_node(&state->bridge, script_node) : JS_NULL;
+    rt.setObjProp(state->bridge.doc_obj, rt.internProp("currentScript"), v);
 }
 
 bool JsEngine::eval_in_iframe(Node* iframe, std::string_view code, std::string_view base_url,
                               std::string* out_error) {
-    if (!_impl->rt || !iframe || !iframe->iframe_doc || !iframe->iframe_doc->root) return false;
-    JSRuntime& rt = *_impl->rt;
-    DomBridge* b = &_impl->bridge;
+    auto state = _impl->active;
+    if (!state || !state->rt || state->bridge.detached || !iframe || !iframe->iframe_doc || !iframe->iframe_doc->root) return false;
+    JSRuntime& rt = *state->rt;
+    DomBridge* b = &state->bridge;
 
     ErrFrame ef;
     rt.pushErrFrame(ef);
@@ -10707,9 +12258,10 @@ bool JsEngine::eval_in_iframe(Node* iframe, std::string_view code, std::string_v
 }
 
 bool JsEngine::dispatch_iframe_window_event(Node* iframe, std::string_view event_type) {
-    if (!_impl->rt || !iframe || !iframe->iframe_doc) return false;
-    JSRuntime& rt = *_impl->rt;
-    DomBridge* b = &_impl->bridge;
+    auto state = _impl->active;
+    if (!state || !state->rt || state->bridge.detached || !iframe || !iframe->iframe_doc) return false;
+    JSRuntime& rt = *state->rt;
+    DomBridge* b = &state->bridge;
     JSVal roots[3] = { JS_UNDEF, JS_UNDEF, JS_UNDEF }; // iframe_val, iwin, ev_val
     GcFrame gf{rt.gcTop, roots, 3};
     rt.gcTop = &gf;
@@ -10740,8 +12292,9 @@ bool JsEngine::dispatch_iframe_window_event(Node* iframe, std::string_view event
 }
 
 bool JsEngine::resolve_blob_url(std::string_view url, std::string& out_data) {
-    if (!_impl->rt || !ascii_istarts_with(url, "blob:")) return false;
-    JSRuntime& rt = *_impl->rt;
+    auto state = _impl->active;
+    if (!state || !state->rt || !ascii_istarts_with(url, "blob:")) return false;
+    JSRuntime& rt = *state->rt;
     ErrFrame ef;
     rt.pushErrFrame(ef);
     if (setjmp(ef.env) == 0) {
@@ -10767,8 +12320,10 @@ bool JsEngine::resolve_blob_url(std::string_view url, std::string& out_data) {
 
 bool JsEngine::dispatch_event(Node* target, std::string_view event_type, bool* out_default_prevented) {
     if (out_default_prevented) *out_default_prevented = false;
-    if (!_impl->rt || !_impl->bridge.doc) return false;
-    JSRuntime& rt = *_impl->rt;
+    auto state = _impl->active;
+    if (!state || !state->rt || !state->bridge.doc || state->bridge.detached) return false;
+    JSRuntime& rt = *state->rt;
+    DomBridge& br = state->bridge;
 
     bool bubbles = !(event_type == "load" || event_type == "error" || event_type == "readystatechange" ||
                      event_type == "focus" || event_type == "blur" || event_type == "scroll" ||
@@ -10791,7 +12346,7 @@ bool JsEngine::dispatch_event(Node* target, std::string_view event_type, bool* o
     rt.setObjProp(ev, rt.internProp("__stopImm"), JS_FALSE);
 
     uint32_t start_nid = target ? target->id : kDocNodeId;
-    bool handled = dispatch_event_internal(&_impl->bridge, start_nid, ev_root, bubbles);
+    bool handled = dispatch_event_internal(&br, start_nid, ev_root, bubbles);
     if (out_default_prevented) {
         *out_default_prevented = isTruthy(rt.getObjProp(ev, rt.internProp("defaultPrevented")));
     }
@@ -10800,11 +12355,13 @@ bool JsEngine::dispatch_event(Node* target, std::string_view event_type, bool* o
 }
 
 bool JsEngine::dispatch_mouse_event(Node* target, std::string_view event_type, const DomPointerEvent& info) {
-    if (!_impl->rt || !_impl->bridge.doc) return true;
-    JSRuntime& rt = *_impl->rt;
+    auto state = _impl->active;
+    if (!state || !state->rt || !state->bridge.doc || state->bridge.detached) return true;
+    JSRuntime& rt = *state->rt;
+    DomBridge& br = state->bridge;
     const bool bubbles = !(event_type == "mouseenter" || event_type == "mouseleave");
     const bool cancelable = !(event_type == "mouseenter" || event_type == "mouseleave");
-    JSObject* proto = _impl->bridge.mouse_event_proto ? _impl->bridge.mouse_event_proto
+    JSObject* proto = br.mouse_event_proto ? br.mouse_event_proto
                     : (rt.eventProto ? rt.eventProto : rt.objProto);
     JSObject* ev = rt.newObject(0, proto);
     JSVal ev_root = fromPtr(TAG_OBJ, ev);
@@ -10832,27 +12389,29 @@ bool JsEngine::dispatch_mouse_event(Node* target, std::string_view event_type, c
     rt.setObjProp(ev, rt.internProp("altKey"), info.alt ? JS_TRUE : JS_FALSE);
     rt.setObjProp(ev, rt.internProp("metaKey"), info.meta ? JS_TRUE : JS_FALSE);
     rt.setObjProp(ev, rt.internProp("relatedTarget"),
-                  info.related_target ? wrap_node(&_impl->bridge, info.related_target) : JS_NULL);
+                  info.related_target ? wrap_node(&br, info.related_target) : JS_NULL);
     rt.setObjProp(ev, rt.internProp("timeStamp"), fromNum(vmNowMs() - rt.startTimeMs));
     rt.setObjProp(ev, rt.internProp("__stopProp"), JS_FALSE);
     rt.setObjProp(ev, rt.internProp("__stopImm"), JS_FALSE);
 
     uint32_t start_nid = target ? target->id : kDocNodeId;
-    dispatch_event_internal(&_impl->bridge, start_nid, ev_root, bubbles);
+    dispatch_event_internal(&br, start_nid, ev_root, bubbles);
     bool allowed = !isTruthy(rt.getObjProp(ev, rt.internProp("defaultPrevented")));
     rt.gcTop = gf.prev;
     return allowed;
 }
 
 bool JsEngine::dispatch_pointer_event(Node* target, std::string_view event_type, const DomPointerEvent& info) {
-    if (!_impl->rt || !_impl->bridge.doc) return true;
-    JSRuntime& rt = *_impl->rt;
+    auto state = _impl->active;
+    if (!state || !state->rt || !state->bridge.doc || state->bridge.detached) return true;
+    JSRuntime& rt = *state->rt;
+    DomBridge& br = state->bridge;
     const bool bubbles = !(event_type == "pointerenter" || event_type == "pointerleave");
     const bool cancelable = !(event_type == "pointerenter" || event_type == "pointerleave" ||
                               event_type == "pointercancel" || event_type == "gotpointercapture" ||
                               event_type == "lostpointercapture");
-    JSObject* proto = _impl->bridge.pointer_event_proto ? _impl->bridge.pointer_event_proto
-                    : (_impl->bridge.mouse_event_proto ? _impl->bridge.mouse_event_proto
+    JSObject* proto = br.pointer_event_proto ? br.pointer_event_proto
+                    : (br.mouse_event_proto ? br.mouse_event_proto
                     : (rt.eventProto ? rt.eventProto : rt.objProto));
     JSObject* ev = rt.newObject(0, proto);
     JSVal ev_root = fromPtr(TAG_OBJ, ev);
@@ -10886,22 +12445,24 @@ bool JsEngine::dispatch_pointer_event(Node* target, std::string_view event_type,
     rt.setObjProp(ev, rt.internProp("altKey"), info.alt ? JS_TRUE : JS_FALSE);
     rt.setObjProp(ev, rt.internProp("metaKey"), info.meta ? JS_TRUE : JS_FALSE);
     rt.setObjProp(ev, rt.internProp("relatedTarget"),
-                  info.related_target ? wrap_node(&_impl->bridge, info.related_target) : JS_NULL);
+                  info.related_target ? wrap_node(&br, info.related_target) : JS_NULL);
     rt.setObjProp(ev, rt.internProp("timeStamp"), fromNum(vmNowMs() - rt.startTimeMs));
     rt.setObjProp(ev, rt.internProp("__stopProp"), JS_FALSE);
     rt.setObjProp(ev, rt.internProp("__stopImm"), JS_FALSE);
 
     uint32_t start_nid = target ? target->id : kDocNodeId;
-    dispatch_event_internal(&_impl->bridge, start_nid, ev_root, bubbles);
+    dispatch_event_internal(&br, start_nid, ev_root, bubbles);
     bool allowed = !isTruthy(rt.getObjProp(ev, rt.internProp("defaultPrevented")));
     rt.gcTop = gf.prev;
     return allowed;
 }
 
 bool JsEngine::dispatch_keyboard_event(Node* target, std::string_view event_type, const DomKeyboardEvent& info) {
-    if (!_impl->rt || !_impl->bridge.doc) return true;
-    JSRuntime& rt = *_impl->rt;
-    JSObject* proto = _impl->bridge.keyboard_event_proto ? _impl->bridge.keyboard_event_proto
+    auto state = _impl->active;
+    if (!state || !state->rt || !state->bridge.doc || state->bridge.detached) return true;
+    JSRuntime& rt = *state->rt;
+    DomBridge& br = state->bridge;
+    JSObject* proto = br.keyboard_event_proto ? br.keyboard_event_proto
                     : (rt.eventProto ? rt.eventProto : rt.objProto);
     JSObject* ev = rt.newObject(0, proto);
     JSVal ev_root = fromPtr(TAG_OBJ, ev);
@@ -10929,17 +12490,19 @@ bool JsEngine::dispatch_keyboard_event(Node* target, std::string_view event_type
     rt.setObjProp(ev, rt.internProp("__stopImm"), JS_FALSE);
 
     uint32_t start_nid = target ? target->id : kDocNodeId;
-    dispatch_event_internal(&_impl->bridge, start_nid, ev_root, true);
+    dispatch_event_internal(&br, start_nid, ev_root, true);
     bool allowed = !isTruthy(rt.getObjProp(ev, rt.internProp("defaultPrevented")));
     rt.gcTop = gf.prev;
     return allowed;
 }
 
 bool JsEngine::dispatch_focus_event(Node* target, std::string_view event_type, Node* related_target) {
-    if (!_impl->rt || !_impl->bridge.doc) return true;
-    JSRuntime& rt = *_impl->rt;
+    auto state = _impl->active;
+    if (!state || !state->rt || !state->bridge.doc || state->bridge.detached) return true;
+    JSRuntime& rt = *state->rt;
+    DomBridge& br = state->bridge;
     const bool bubbles = (event_type == "focusin" || event_type == "focusout");
-    JSObject* proto = _impl->bridge.focus_event_proto ? _impl->bridge.focus_event_proto
+    JSObject* proto = br.focus_event_proto ? br.focus_event_proto
                     : (rt.eventProto ? rt.eventProto : rt.objProto);
     JSObject* ev = rt.newObject(0, proto);
     JSVal ev_root = fromPtr(TAG_OBJ, ev);
@@ -10954,22 +12517,24 @@ bool JsEngine::dispatch_focus_event(Node* target, std::string_view event_type, N
     rt.setObjProp(ev, rt.internProp("currentTarget"), JS_NULL);
     rt.setObjProp(ev, rt.internProp("view"), rt.globalThisVal);
     rt.setObjProp(ev, rt.internProp("relatedTarget"),
-                  related_target ? wrap_node(&_impl->bridge, related_target) : JS_NULL);
+                  related_target ? wrap_node(&br, related_target) : JS_NULL);
     rt.setObjProp(ev, rt.internProp("timeStamp"), fromNum(vmNowMs() - rt.startTimeMs));
     rt.setObjProp(ev, rt.internProp("__stopProp"), JS_FALSE);
     rt.setObjProp(ev, rt.internProp("__stopImm"), JS_FALSE);
 
     uint32_t start_nid = target ? target->id : kDocNodeId;
-    dispatch_event_internal(&_impl->bridge, start_nid, ev_root, bubbles);
+    dispatch_event_internal(&br, start_nid, ev_root, bubbles);
     rt.gcTop = gf.prev;
     return true;
 }
 
 bool JsEngine::dispatch_input_event(Node* target, std::string_view event_type, const DomInputEvent& info) {
-    if (!_impl->rt || !_impl->bridge.doc) return true;
-    JSRuntime& rt = *_impl->rt;
+    auto state = _impl->active;
+    if (!state || !state->rt || !state->bridge.doc || state->bridge.detached) return true;
+    JSRuntime& rt = *state->rt;
+    DomBridge& br = state->bridge;
     const bool cancelable = (event_type == "beforeinput");
-    JSObject* proto = _impl->bridge.input_event_proto ? _impl->bridge.input_event_proto
+    JSObject* proto = br.input_event_proto ? br.input_event_proto
                     : (rt.eventProto ? rt.eventProto : rt.objProto);
     JSObject* ev = rt.newObject(0, proto);
     JSVal ev_root = fromPtr(TAG_OBJ, ev);
@@ -10989,15 +12554,17 @@ bool JsEngine::dispatch_input_event(Node* target, std::string_view event_type, c
     rt.setObjProp(ev, rt.internProp("__stopImm"), JS_FALSE);
 
     uint32_t start_nid = target ? target->id : kDocNodeId;
-    dispatch_event_internal(&_impl->bridge, start_nid, ev_root, true);
+    dispatch_event_internal(&br, start_nid, ev_root, true);
     bool allowed = !isTruthy(rt.getObjProp(ev, rt.internProp("defaultPrevented")));
     rt.gcTop = gf.prev;
     return allowed;
 }
 
 bool JsEngine::dispatch_submit_event(Node* form, Node* submitter) {
-    if (!_impl->rt || !_impl->bridge.doc || !form) return true;
-    JSRuntime& rt = *_impl->rt;
+    auto state = _impl->active;
+    if (!state || !state->rt || !state->bridge.doc || state->bridge.detached || !form) return true;
+    JSRuntime& rt = *state->rt;
+    DomBridge& br = state->bridge;
     JSObject* ev = rt.newObject(0, rt.eventProto ? rt.eventProto : rt.objProto);
     JSVal ev_root = fromPtr(TAG_OBJ, ev);
     GcFrame gf{rt.gcTop, &ev_root, 1};
@@ -11009,12 +12576,12 @@ bool JsEngine::dispatch_submit_event(Node* form, Node* submitter) {
     rt.setObjProp(ev, rt.internProp("defaultPrevented"), JS_FALSE);
     rt.setObjProp(ev, rt.internProp("target"), JS_NULL);
     rt.setObjProp(ev, rt.internProp("currentTarget"), JS_NULL);
-    rt.setObjProp(ev, rt.internProp("submitter"), submitter ? wrap_node(&_impl->bridge, submitter) : JS_NULL);
+    rt.setObjProp(ev, rt.internProp("submitter"), submitter ? wrap_node(&br, submitter) : JS_NULL);
     rt.setObjProp(ev, rt.internProp("timeStamp"), fromNum(vmNowMs() - rt.startTimeMs));
     rt.setObjProp(ev, rt.internProp("__stopProp"), JS_FALSE);
     rt.setObjProp(ev, rt.internProp("__stopImm"), JS_FALSE);
 
-    dispatch_event_internal(&_impl->bridge, form->id, ev_root, true);
+    dispatch_event_internal(&br, form->id, ev_root, true);
     bool allowed = !isTruthy(rt.getObjProp(ev, rt.internProp("defaultPrevented")));
     rt.gcTop = gf.prev;
     return allowed;
@@ -11022,12 +12589,14 @@ bool JsEngine::dispatch_submit_event(Node* form, Node* submitter) {
 
 bool JsEngine::dispatch_touch_event(Node* target, std::string_view event_type,
                                     float client_x, float client_y, int64_t touch_id) {
-    if (!_impl->rt || !_impl->bridge.doc) return false;
-    JSRuntime& rt = *_impl->rt;
+    auto state = _impl->active;
+    if (!state || !state->rt || !state->bridge.doc || state->bridge.detached) return false;
+    JSRuntime& rt = *state->rt;
+    DomBridge& br = state->bridge;
     JSVal roots[5] = { JS_NULL, JS_NULL, JS_NULL, JS_NULL, JS_NULL }; // target, pt, changed, active, ev
     GcFrame gf{rt.gcTop, roots, 5};
     rt.gcTop = &gf;
-    roots[0] = target ? wrap_node(&_impl->bridge, target) : fromPtr(TAG_OBJ, _impl->bridge.doc_obj);
+    roots[0] = target ? wrap_node(&br, target) : fromPtr(TAG_OBJ, br.doc_obj);
     JSObject* pt = rt.newObject(0, rt.objProto);
     roots[1] = fromPtr(TAG_OBJ, pt);
     rt.setObjProp(pt, rt.internProp("identifier"), fromNum(static_cast<double>(touch_id)));
@@ -11044,7 +12613,7 @@ bool JsEngine::dispatch_touch_event(Node* target, std::string_view event_type,
     JSArray* active = (event_type == "touchend" || event_type == "touchcancel") ? rt.newArray(0) : changed;
     roots[3] = fromPtr(TAG_ARR, active);
 
-    JSObject* proto = _impl->bridge.touch_event_proto ? _impl->bridge.touch_event_proto
+    JSObject* proto = br.touch_event_proto ? br.touch_event_proto
                     : (rt.eventProto ? rt.eventProto : rt.objProto);
     JSObject* ev = rt.newObject(0, proto);
     roots[4] = fromPtr(TAG_OBJ, ev);
@@ -11067,14 +12636,16 @@ bool JsEngine::dispatch_touch_event(Node* target, std::string_view event_type,
     rt.setObjProp(ev, rt.internProp("__stopImm"), JS_FALSE);
 
     uint32_t start_nid = target ? target->id : kDocNodeId;
-    bool handled = dispatch_event_internal(&_impl->bridge, start_nid, roots[4], true);
+    bool handled = dispatch_event_internal(&br, start_nid, roots[4], true);
     rt.gcTop = gf.prev;
     return handled;
 }
 
 bool JsEngine::dispatch_window_event(std::string_view event_type) {
-    if (!_impl->rt || !_impl->bridge.doc) return false;
-    JSRuntime& rt = *_impl->rt;
+    auto state = _impl->active;
+    if (!state || !state->rt || !state->bridge.doc || state->bridge.detached) return false;
+    JSRuntime& rt = *state->rt;
+    DomBridge& br = state->bridge;
     JSObject* ev = rt.newObject(0, rt.eventProto ? rt.eventProto : rt.objProto);
     JSVal ev_root = fromPtr(TAG_OBJ, ev);
     GcFrame gf{rt.gcTop, &ev_root, 1};
@@ -11089,14 +12660,16 @@ bool JsEngine::dispatch_window_event(std::string_view event_type) {
     rt.setObjProp(ev, rt.internProp("timeStamp"), fromNum(vmNowMs() - rt.startTimeMs));
     rt.setObjProp(ev, rt.internProp("__stopProp"), JS_FALSE);
     rt.setObjProp(ev, rt.internProp("__stopImm"), JS_FALSE);
-    bool handled = dispatch_event_internal(&_impl->bridge, kWinNodeId, ev_root, false);
+    bool handled = dispatch_event_internal(&br, kWinNodeId, ev_root, false);
     rt.gcTop = gf.prev;
     return handled;
 }
 
 void JsEngine::tick_timers(double advance_ms) {
-    if (!_impl->rt) return;
-    JSRuntime& rt = *_impl->rt;
+    auto state = _impl->active;
+    if (!state || !state->rt || state->bridge.detached) return;
+    JSRuntime& rt = *state->rt;
+    DomBridge& br = state->bridge;
     if (advance_ms > 0.0) {
         u32 gid = rt.internGlobal("__brwsr_raf_clock");
         double cur = toNumber(rt.globals[gid]);
@@ -11106,19 +12679,21 @@ void JsEngine::tick_timers(double advance_ms) {
     }
 
     // Poll active RFC 6455 WebSocket connections without blocking
-    if (!_impl->bridge.websockets.empty()) {
+    if (!br.websockets.empty()) {
         JSVal disp = rt.globals[rt.internGlobal("__brwsr_ws_dispatch")];
         std::vector<uint32_t> ids;
-        ids.reserve(_impl->bridge.websockets.size());
-        for (const auto& kv : _impl->bridge.websockets) ids.push_back(kv.first);
+        ids.reserve(br.websockets.size());
+        for (const auto& kv : br.websockets) ids.push_back(kv.first);
         for (uint32_t id : ids) {
-            auto it = _impl->bridge.websockets.find(id);
-            if (it == _impl->bridge.websockets.end() || !it->second) continue;
+            if (br.detached) break;
+            auto it = br.websockets.find(id);
+            if (it == br.websockets.end() || !it->second) continue;
             std::vector<WsEvent> evs;
             it->second->poll(evs);
             bool closed = (it->second->state() == WebSocketClient::State::Closed);
             if (isTag(disp, TAG_FUNC)) {
                 for (const auto& ev : evs) {
+                    if (br.detached) break;
                     ErrFrame ef;
                     rt.pushErrFrame(ef);
                     if (setjmp(ef.env) == 0) {
@@ -11145,19 +12720,22 @@ void JsEngine::tick_timers(double advance_ms) {
                         rt.errTop = ef.prev;
                     } else {
                         rt.errTop = ef.prev;
+                        report_uncaught_error(rt, rt.thrownVal);
                     }
                 }
             }
-            if (closed) _impl->bridge.websockets.erase(id);
+            if (closed) br.websockets.erase(id);
         }
     }
 
+    if (br.detached) return;
     drain_microtasks_safe(rt);
 
     // Fire any due timers (non-blocking, bounded per tick to prevent hangs)
     constexpr int kMaxTimersPerTick = 64;
     const double cutoff = vmNowMs() + std::max(0.0, advance_ms);
     for (int fired = 0; fired < kMaxTimersPerTick; ++fired) {
+        if (br.detached) break;
         size_t best = SIZE_MAX;
         for (size_t i = 0; i < rt.timers.size(); ++i) {
             if (rt.timers[i].cancelled || rt.cancelledTimers.count(rt.timers[i].id)) continue;
@@ -11186,6 +12764,7 @@ void JsEngine::tick_timers(double advance_ms) {
         rt.alsContext = prev_als;
         rt.gcTop = gf.prev;
 
+        if (br.detached) break;
         if (tm.isInterval && !tm.cancelled && !rt.cancelledTimers.count(tm.id)) {
             tm.seq = rt.nextTimerSeq++;
             tm.fireAtMs = std::max(vmNowMs(), cutoff) + std::max(1.0, tm.intervalMs);

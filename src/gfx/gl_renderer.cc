@@ -141,6 +141,116 @@ struct GlBatch {
         push_tri(mx, my, 0.0f, 0.0f, prev_x, prev_y, 0.0f, 0.0f, first_x, first_y, 0.0f, 0.0f, cr, cg, cb, ca);
     }
 
+    void push_rounded_textured_rect(Rect r, float radius, float u0, float v0, float u1, float v1,
+                                    uint8_t cr, uint8_t cg, uint8_t cb, uint8_t ca) {
+        if (r.empty() || ca == 0) return;
+        float rad = std::clamp(radius, 0.0f, std::min(r.w, r.h) * 0.5f);
+        if (rad < 0.75f) {
+            push_quad(r.x, r.y, r.x + r.w, r.y + r.h, u0, v0, u1, v1, cr, cg, cb, ca);
+            return;
+        }
+
+        constexpr int kSegs = 6;
+        struct Corner { float cx, cy, a0; };
+        Corner cs[4] = {
+            {r.x + r.w - rad, r.y + rad,       -kPi * 0.5f},
+            {r.x + r.w - rad, r.y + r.h - rad,  0.0f},
+            {r.x + rad,       r.y + r.h - rad,  kPi * 0.5f},
+            {r.x + rad,       r.y + rad,        kPi},
+        };
+
+        auto map_u = [&](float x) { return u0 + ((x - r.x) / r.w) * (u1 - u0); };
+        auto map_v = [&](float y) { return v0 + ((y - r.y) / r.h) * (v1 - v0); };
+        float mx = r.x + r.w * 0.5f, my = r.y + r.h * 0.5f;
+        float mu = (u0 + u1) * 0.5f, mv = (v0 + v1) * 0.5f;
+        float fx = 0.0f, fy = 0.0f, fu = 0.0f, fv = 0.0f;
+        float px = 0.0f, py = 0.0f, pu = 0.0f, pv = 0.0f;
+        bool has_prev = false;
+
+        for (int c = 0; c < 4; ++c) {
+            for (int s = 0; s <= kSegs; ++s) {
+                float a = cs[c].a0 + (kPi * 0.5f) * (static_cast<float>(s) / kSegs);
+                float x = cs[c].cx + std::cos(a) * rad;
+                float y = cs[c].cy + std::sin(a) * rad;
+                float u = map_u(x), v = map_v(y);
+                if (!has_prev) {
+                    fx = x; fy = y; fu = u; fv = v;
+                    has_prev = true;
+                } else {
+                    push_tri(mx, my, mu, mv, px, py, pu, pv, x, y, u, v, cr, cg, cb, ca);
+                }
+                px = x; py = y; pu = u; pv = v;
+            }
+        }
+        push_tri(mx, my, mu, mv, px, py, pu, pv, fx, fy, fu, fv, cr, cg, cb, ca);
+    }
+
+    void push_rounded_border_dashed(Rect r, float radius, float bw, bool dotted,
+                                    uint8_t cr, uint8_t cg, uint8_t cb, uint8_t ca) {
+        if (r.empty() || bw <= 0.0f || ca == 0) return;
+        set_tex(0);
+
+        float rad = std::clamp(radius, 0.0f, std::min(r.w, r.h) * 0.5f);
+        float irad = std::max(0.0f, rad - bw);
+        Rect ir{r.x + bw, r.y + bw, std::max(0.0f, r.w - 2.0f * bw), std::max(0.0f, r.h - 2.0f * bw)};
+
+        struct RingPt { float ox, oy, ix, iy; };
+        constexpr int kSegs = 6;
+        struct Corner { float ox, oy, ix, iy, a0; };
+        Corner cs[4] = {
+            {r.x + r.w - rad, r.y + rad,       ir.x + ir.w - irad, ir.y + irad,        -kPi * 0.5f},
+            {r.x + r.w - rad, r.y + r.h - rad, ir.x + ir.w - irad, ir.y + ir.h - irad,  0.0f},
+            {r.x + rad,       r.y + r.h - rad, ir.x + irad,        ir.y + ir.h - irad,  kPi * 0.5f},
+            {r.x + rad,       r.y + rad,       ir.x + irad,        ir.y + irad,         kPi},
+        };
+
+        std::vector<RingPt> ring;
+        ring.reserve(4 * (kSegs + 1) + 1);
+        for (int c = 0; c < 4; ++c) {
+            for (int s = 0; s <= kSegs; ++s) {
+                float a = cs[c].a0 + (kPi * 0.5f) * (static_cast<float>(s) / kSegs);
+                float ca_ = std::cos(a), sa_ = std::sin(a);
+                ring.push_back({cs[c].ox + ca_ * rad, cs[c].oy + sa_ * rad,
+                                cs[c].ix + ca_ * irad, cs[c].iy + sa_ * irad});
+            }
+        }
+        ring.push_back(ring.front());
+
+        const float seg_len = dotted ? std::max(1.5f, bw) : std::max(4.0f, bw * 3.0f);
+        const float period = dotted ? std::max(3.0f, bw * 2.5f) : std::max(7.0f, bw * 5.0f);
+        float dist = 0.0f;
+        for (size_t i = 0; i + 1 < ring.size(); ++i) {
+            const auto& p0 = ring[i];
+            const auto& p1 = ring[i + 1];
+            float mx0 = (p0.ox + p0.ix) * 0.5f, my0 = (p0.oy + p0.iy) * 0.5f;
+            float mx1 = (p1.ox + p1.ix) * 0.5f, my1 = (p1.oy + p1.iy) * 0.5f;
+            float slen = std::hypot(mx1 - mx0, my1 - my0);
+            if (slen < 1e-4f) continue;
+
+            float pos = 0.0f;
+            while (pos < slen - 1e-4f) {
+                float phase = std::fmod(dist, period);
+                bool on = (phase < seg_len);
+                float rem = on ? (seg_len - phase) : (period - phase);
+                float take = std::min(rem, slen - pos);
+                if (on && take > 1e-4f) {
+                    float t0 = pos / slen;
+                    float t1 = (pos + take) / slen;
+                    auto lerp_pt = [](const RingPt& a, const RingPt& b, float t) -> RingPt {
+                        return {a.ox + (b.ox - a.ox) * t, a.oy + (b.oy - a.oy) * t,
+                                a.ix + (b.ix - a.ix) * t, a.iy + (b.iy - a.iy) * t};
+                    };
+                    RingPt a = lerp_pt(p0, p1, t0);
+                    RingPt b = lerp_pt(p0, p1, t1);
+                    push_tri(a.ox, a.oy, 0.0f, 0.0f, a.ix, a.iy, 0.0f, 0.0f, b.ix, b.iy, 0.0f, 0.0f, cr, cg, cb, ca);
+                    push_tri(a.ox, a.oy, 0.0f, 0.0f, b.ix, b.iy, 0.0f, 0.0f, b.ox, b.oy, 0.0f, 0.0f, cr, cg, cb, ca);
+                }
+                pos += take;
+                dist += take;
+            }
+        }
+    }
+
     void push_rounded_border(Rect r, float radius, float bw, uint8_t cr, uint8_t cg, uint8_t cb, uint8_t ca) {
         if (r.empty() || bw <= 0.0f || ca == 0) return;
         set_tex(0);
@@ -190,12 +300,37 @@ struct GlBatch {
 
 struct GlRenderer::Impl {
     bool   ready = false;
+    GLint  stencil_bits = 0;
     GLuint atlas_tex = 0;
     std::vector<uint8_t> atlas_rgba;
     int    pen_x = 1, pen_y = 1, row_h = 0;
     bool   atlas_dirty = false;
     std::unordered_map<uint64_t, AtlasEntry> glyphs;
     GlBatch batch;
+
+    struct FilteredTexKey {
+        const Image* img = nullptr;
+        uint32_t params = 0;
+        bool operator==(const FilteredTexKey& o) const { return img == o.img && params == o.params; }
+    };
+    struct FilteredTexHash {
+        size_t operator()(const FilteredTexKey& k) const {
+            return std::hash<const void*>{}(k.img) ^ (static_cast<size_t>(k.params) * 2654435761u);
+        }
+    };
+    struct FilteredTexEntry {
+        GLuint tex = 0;
+        int w = 0;
+        int h = 0;
+    };
+    std::unordered_map<FilteredTexKey, FilteredTexEntry, FilteredTexHash> filtered_tex;
+
+    void clear_filtered_textures() {
+        for (auto& kv : filtered_tex) {
+            if (kv.second.tex != 0) glDeleteTextures(1, &kv.second.tex);
+        }
+        filtered_tex.clear();
+    }
 
     void reset_atlas() {
         atlas_rgba.assign(static_cast<size_t>(kAtlasSize) * kAtlasSize * 4, 0);
@@ -257,18 +392,47 @@ struct GlRenderer::Impl {
         atlas_dirty = false;
     }
 
-    std::unordered_map<const Image*, GLuint> inverted_tex;
+    GLuint ensure_image_tex(Image& img, bool invert = false,
+                            float grayscale = 0.0f, float brightness = 1.0f) {
+        const uint32_t gs_q = static_cast<uint32_t>(clamp_u8(grayscale * 255.0f));
+        const uint32_t br_q = static_cast<uint32_t>(std::clamp(static_cast<int>(std::round(brightness * 100.0f)), 0, 1000));
+        const bool has_filter = invert || gs_q > 0u || br_q != 100u;
+        if (has_filter) {
+            const uint32_t params = (invert ? 1u : 0u) | (gs_q << 1) | (br_q << 9);
+            FilteredTexKey key{&img, params};
+            auto it = filtered_tex.find(key);
+            if (it != filtered_tex.end() && it->second.w == img.width && it->second.h == img.height) {
+                return it->second.tex;
+            }
+            if (it != filtered_tex.end()) {
+                if (it->second.tex != 0) glDeleteTextures(1, &it->second.tex);
+                filtered_tex.erase(it);
+            }
+            if (filtered_tex.size() >= 256) clear_filtered_textures();
 
-    GLuint ensure_image_tex(Image& img, bool invert = false) {
-        if (invert) {
-            auto it = inverted_tex.find(&img);
-            if (it != inverted_tex.end()) return it->second;
-            std::vector<uint8_t> inv(img.rgba.size());
+            std::vector<uint8_t> tmp(img.rgba.size());
+            const float g = static_cast<float>(gs_q) / 255.0f;
+            const float br = static_cast<float>(br_q) * 0.01f;
             for (size_t i = 0; i + 3 < img.rgba.size(); i += 4) {
-                inv[i + 0] = static_cast<uint8_t>(255u - img.rgba[i + 0]);
-                inv[i + 1] = static_cast<uint8_t>(255u - img.rgba[i + 1]);
-                inv[i + 2] = static_cast<uint8_t>(255u - img.rgba[i + 2]);
-                inv[i + 3] = img.rgba[i + 3];
+                float rr = static_cast<float>(img.rgba[i + 0]);
+                float gg = static_cast<float>(img.rgba[i + 1]);
+                float bb = static_cast<float>(img.rgba[i + 2]);
+                if (invert) { rr = 255.0f - rr; gg = 255.0f - gg; bb = 255.0f - bb; }
+                if (gs_q > 0u) {
+                    float lum = 0.2126f * rr + 0.7152f * gg + 0.0722f * bb;
+                    rr += (lum - rr) * g;
+                    gg += (lum - gg) * g;
+                    bb += (lum - bb) * g;
+                }
+                if (br_q != 100u) {
+                    rr *= br;
+                    gg *= br;
+                    bb *= br;
+                }
+                tmp[i + 0] = clamp_u8(rr);
+                tmp[i + 1] = clamp_u8(gg);
+                tmp[i + 2] = clamp_u8(bb);
+                tmp[i + 3] = img.rgba[i + 3];
             }
             GLuint id = 0;
             glGenTextures(1, &id);
@@ -278,8 +442,8 @@ struct GlRenderer::Impl {
             glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP);
             glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP);
             glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, img.width, img.height, 0,
-                         GL_RGBA, GL_UNSIGNED_BYTE, inv.data());
-            inverted_tex[&img] = id;
+                         GL_RGBA, GL_UNSIGNED_BYTE, tmp.data());
+            filtered_tex[key] = {id, img.width, img.height};
             return id;
         }
         if (img.gl_tex_id != 0) return img.gl_tex_id;
@@ -324,6 +488,9 @@ struct GlRenderer::Impl {
         glDisableClientState(GL_TEXTURE_COORD_ARRAY);
         glDisable(GL_TEXTURE_2D);
         glDisable(GL_SCISSOR_TEST);
+        glDisable(GL_STENCIL_TEST);
+        glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+        glStencilMask(0xFF);
         batch.cur_tex = 0;
     }
 
@@ -366,7 +533,11 @@ struct GlRenderer::Impl {
         flush_atlas();
 
         std::vector<Rect> clips;
+        std::vector<bool> clip_is_rounded;
+        std::vector<std::pair<Rect, float>> rclip_shapes;
+        int stencil_depth = 0;
         clips.push_back(initial_clip);
+        clip_is_rounded.push_back(false);
         apply_scissor(clips.back(), vw, vh);
 
         for (const auto& cmd : cmds) {
@@ -380,10 +551,56 @@ struct GlRenderer::Impl {
                 float y1 = std::min(p.y + p.h, shifted.y + shifted.h);
                 clips.push_back({x0, y0, std::max(0.0f, x1 - x0), std::max(0.0f, y1 - y0)});
                 apply_scissor(clips.back(), vw, vh);
+                float rad = std::clamp(cmd.radius, 0.0f, std::min(shifted.w, shifted.h) * 0.5f);
+                if (stencil_bits > 0 && rad >= 0.75f && !clips.back().empty() && stencil_depth < 250) {
+                    if (stencil_depth == 0) {
+                        glEnable(GL_STENCIL_TEST);
+                        glStencilMask(0xFF);
+                        glClearStencil(0);
+                        glClear(GL_STENCIL_BUFFER_BIT);
+                    }
+                    glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
+                    glStencilMask(0xFF);
+                    glStencilFunc(GL_EQUAL, stencil_depth, 0xFF);
+                    glStencilOp(GL_KEEP, GL_KEEP, GL_INCR);
+                    batch.push_rounded_rect(shifted, rad, 255, 255, 255, 255);
+                    batch.flush();
+                    ++stencil_depth;
+                    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+                    glStencilMask(0x00);
+                    glStencilFunc(GL_EQUAL, stencil_depth, 0xFF);
+                    glStencilOp(GL_KEEP, GL_KEEP, GL_KEEP);
+                    clip_is_rounded.push_back(true);
+                    rclip_shapes.emplace_back(shifted, rad);
+                } else {
+                    clip_is_rounded.push_back(false);
+                }
                 break;
             }
             case DrawOp::PopClip:
                 if (clips.size() > 1) {
+                    if (clip_is_rounded.back()) {
+                        batch.flush();
+                        auto [rrect, rrad] = rclip_shapes.back();
+                        rclip_shapes.pop_back();
+                        --stencil_depth;
+                        if (stencil_depth == 0) {
+                            glDisable(GL_STENCIL_TEST);
+                            glStencilMask(0xFF);
+                        } else {
+                            glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
+                            glStencilMask(0xFF);
+                            glStencilFunc(GL_EQUAL, stencil_depth + 1, 0xFF);
+                            glStencilOp(GL_KEEP, GL_KEEP, GL_DECR);
+                            batch.push_rounded_rect(rrect, rrad, 255, 255, 255, 255);
+                            batch.flush();
+                            glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+                            glStencilMask(0x00);
+                            glStencilFunc(GL_EQUAL, stencil_depth, 0xFF);
+                            glStencilOp(GL_KEEP, GL_KEEP, GL_KEEP);
+                        }
+                    }
+                    clip_is_rounded.pop_back();
                     clips.pop_back();
                     apply_scissor(clips.back(), vw, vh);
                 }
@@ -415,35 +632,45 @@ struct GlRenderer::Impl {
             }
             case DrawOp::BorderRect: {
                 const Rect& clip = clips.back();
-                if (clip.empty()) break;
+                if (clip.empty() || cmd.border_style == BorderStyle::None) break;
                 Rect r{cmd.rect.x, cmd.rect.y + shift_y, cmd.rect.w, cmd.rect.h};
                 if (r.y + r.h <= clip.y || r.y >= clip.y + clip.h) break;
                 float bw = std::max({cmd.bt, cmd.br, cmd.bb, cmd.bl});
                 if (cmd.radius >= 0.75f && bw > 0.0f) {
-                    Color bc = !cmd.ct.transparent() ? cmd.ct : cmd.cl;
+                    Color bc = !cmd.ct.transparent() ? cmd.ct
+                             : (!cmd.cl.transparent() ? cmd.cl
+                             : (!cmd.cb.transparent() ? cmd.cb : cmd.cr));
                     uint8_t a = clamp_u8(static_cast<float>(bc.a) * cmd.opacity);
-                    batch.push_rounded_border(r, cmd.radius, bw, bc.r, bc.g, bc.b, a);
+                    if (cmd.border_style == BorderStyle::Solid) {
+                        batch.push_rounded_border(r, cmd.radius, bw, bc.r, bc.g, bc.b, a);
+                    } else {
+                        batch.push_rounded_border_dashed(r, cmd.radius, bw,
+                                                         cmd.border_style == BorderStyle::Dotted,
+                                                         bc.r, bc.g, bc.b, a);
+                    }
                 } else {
-                    if (cmd.bt > 0.0f) {
-                        uint8_t a = clamp_u8(static_cast<float>(cmd.ct.a) * cmd.opacity);
-                        batch.push_rounded_rect({r.x, r.y, r.w, cmd.bt}, 0.0f,
-                                                cmd.ct.r, cmd.ct.g, cmd.ct.b, a);
-                    }
-                    if (cmd.bb > 0.0f) {
-                        uint8_t a = clamp_u8(static_cast<float>(cmd.cb.a) * cmd.opacity);
-                        batch.push_rounded_rect({r.x, r.y + r.h - cmd.bb, r.w, cmd.bb}, 0.0f,
-                                                cmd.cb.r, cmd.cb.g, cmd.cb.b, a);
-                    }
-                    if (cmd.bl > 0.0f) {
-                        uint8_t a = clamp_u8(static_cast<float>(cmd.cl.a) * cmd.opacity);
-                        batch.push_rounded_rect({r.x, r.y, cmd.bl, r.h}, 0.0f,
-                                                cmd.cl.r, cmd.cl.g, cmd.cl.b, a);
-                    }
-                    if (cmd.br > 0.0f) {
-                        uint8_t a = clamp_u8(static_cast<float>(cmd.cr.a) * cmd.opacity);
-                        batch.push_rounded_rect({r.x + r.w - cmd.br, r.y, cmd.br, r.h}, 0.0f,
-                                                cmd.cr.r, cmd.cr.g, cmd.cr.b, a);
-                    }
+                    auto draw_edge = [&](Rect er, Color ec, bool horiz, float ebw) {
+                        if (ebw <= 0.0f || ec.transparent()) return;
+                        uint8_t a = clamp_u8(static_cast<float>(ec.a) * cmd.opacity);
+                        if (a == 0) return;
+                        if (cmd.border_style == BorderStyle::Solid) {
+                            batch.push_rounded_rect(er, 0.0f, ec.r, ec.g, ec.b, a);
+                            return;
+                        }
+                        const bool dotted = (cmd.border_style == BorderStyle::Dotted);
+                        const float seg = dotted ? std::max(1.5f, ebw) : std::max(4.0f, ebw * 3.0f);
+                        const float step = dotted ? std::max(3.0f, ebw * 2.5f) : std::max(7.0f, ebw * 5.0f);
+                        const float len = horiz ? er.w : er.h;
+                        for (float p = 0.0f; p < len; p += step) {
+                            float d = std::min(seg, len - p);
+                            Rect sr = horiz ? Rect{er.x + p, er.y, d, er.h} : Rect{er.x, er.y + p, er.w, d};
+                            batch.push_rounded_rect(sr, dotted ? ebw * 0.5f : 0.0f, ec.r, ec.g, ec.b, a);
+                        }
+                    };
+                    draw_edge({r.x, r.y, r.w, cmd.bt}, cmd.ct, true, cmd.bt);
+                    draw_edge({r.x, r.y + r.h - cmd.bb, r.w, cmd.bb}, cmd.cb, true, cmd.bb);
+                    draw_edge({r.x, r.y, cmd.bl, r.h}, cmd.cl, false, cmd.bl);
+                    draw_edge({r.x + r.w - cmd.br, r.y, cmd.br, r.h}, cmd.cr, false, cmd.br);
                 }
                 break;
             }
@@ -492,7 +719,8 @@ struct GlRenderer::Impl {
                 Rect r{cmd.rect.x, cmd.rect.y + shift_y, cmd.rect.w, cmd.rect.h};
                 if (r.y + r.h <= clip.y || r.y >= clip.y + clip.h) break;
                 if (!cmd.image || !cmd.image->valid()) break;
-                GLuint tex = ensure_image_tex(*cmd.image, cmd.filter_invert);
+                GLuint tex = ensure_image_tex(*cmd.image, cmd.filter_invert,
+                                              cmd.filter_grayscale, cmd.filter_brightness);
                 float u0 = 0.0f, v0 = 0.0f, u1 = 1.0f, v1 = 1.0f;
                 float src_ar = static_cast<float>(cmd.image->width) / static_cast<float>(std::max(1, cmd.image->height));
                 float dst_ar = r.w / std::max(0.001f, r.h);
@@ -515,12 +743,21 @@ struct GlRenderer::Impl {
                 }
                 uint8_t a = clamp_u8(255.0f * cmd.opacity);
                 batch.set_tex(tex);
-                batch.push_quad(r.x, r.y, r.x + r.w, r.y + r.h, u0, v0, u1, v1, 255, 255, 255, a);
+                if (cmd.radius >= 0.75f) {
+                    batch.push_rounded_textured_rect(r, cmd.radius, u0, v0, u1, v1, 255, 255, 255, a);
+                } else {
+                    batch.push_quad(r.x, r.y, r.x + r.w, r.y + r.h, u0, v0, u1, v1, 255, 255, 255, a);
+                }
                 break;
             }
             }
         }
         batch.flush();
+        if (stencil_depth > 0) {
+            glDisable(GL_STENCIL_TEST);
+            glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+            glStencilMask(0xFF);
+        }
     }
 };
 
@@ -538,6 +775,7 @@ GlRenderer::~GlRenderer() { shutdown(); }
 bool GlRenderer::init() {
 #ifdef BRWSR_HAS_GL
     if (_impl->ready) return true;
+    glGetIntegerv(GL_STENCIL_BITS, &_impl->stencil_bits);
     glGenTextures(1, &_impl->atlas_tex);
     glBindTexture(GL_TEXTURE_2D, _impl->atlas_tex);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
@@ -554,9 +792,12 @@ bool GlRenderer::init() {
 
 void GlRenderer::shutdown() {
 #ifdef BRWSR_HAS_GL
-    if (_impl->ready && _impl->atlas_tex) {
-        glDeleteTextures(1, &_impl->atlas_tex);
-        _impl->atlas_tex = 0;
+    if (_impl->ready) {
+        if (_impl->atlas_tex) {
+            glDeleteTextures(1, &_impl->atlas_tex);
+            _impl->atlas_tex = 0;
+        }
+        _impl->clear_filtered_textures();
     }
 #endif
     _impl->ready = false;

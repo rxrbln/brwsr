@@ -52,6 +52,11 @@ enum class WordBreak : uint8_t { Normal, BreakAll, BreakWord };
 enum class Direction : uint8_t { Ltr, Rtl };
 enum class VerticalAlign : uint8_t { Baseline, Top, Middle, Bottom, Sub, Super };
 enum class BorderStyle : uint8_t { Solid, Dashed, Dotted, None };
+enum class BlendMode : uint8_t {
+    Normal, Multiply, Screen, Overlay, Darken, Lighten,
+    ColorDodge, ColorBurn, HardLight, SoftLight, Difference, Exclusion,
+    Hue, Saturation, Color, Luminosity, PlusLighter
+};
 
 struct GridAreaRect {
     int row_start = 1; // 1-based
@@ -61,23 +66,29 @@ struct GridAreaRect {
 };
 
 struct Length {
-    enum class Unit : uint8_t { Auto, Px, Percent, Em, Rem, Vw, Vh, Fr, Calc, MaxContent };
+    enum class Unit : uint8_t { Auto, Px, Percent, Em, Rem, Vw, Vh, Fr, Calc, MaxContent, MinContent, FitContent };
     float value = 0.0f;
     float calc_pct = 0.0f; // for calc(pct% + px)
     Unit  unit = Unit::Auto;
 
     bool is_auto() const { return unit == Unit::Auto; }
-    bool is_intrinsic() const { return unit == Unit::MaxContent; }
+    bool is_intrinsic() const {
+        return unit == Unit::MaxContent || unit == Unit::MinContent || unit == Unit::FitContent;
+    }
     static Length px(float v) { return {v, 0.0f, Unit::Px}; }
     static Length pct(float v) { return {v, 0.0f, Unit::Percent}; }
     static Length auto_len() { return {0.0f, 0.0f, Unit::Auto}; }
     static Length max_content() { return {0.0f, 0.0f, Unit::MaxContent}; }
+    static Length min_content() { return {0.0f, 0.0f, Unit::MinContent}; }
+    static Length fit_content() { return {0.0f, 0.0f, Unit::FitContent}; }
     static Length calc(float pct_v, float px_v) { return {px_v, pct_v, Unit::Calc}; }
 
     float resolve(float ref_px, float font_px, float root_font_px, float vw, float vh) const {
         switch (unit) {
         case Unit::Auto:       return 0.0f;
-        case Unit::MaxContent: return 0.0f;
+        case Unit::MaxContent:
+        case Unit::MinContent:
+        case Unit::FitContent: return 0.0f;
         case Unit::Px:         return value;
         case Unit::Percent:    return ref_px * (value * 0.01f);
         case Unit::Em:         return value * font_px;
@@ -99,6 +110,7 @@ struct BoxShadow {
     float offset_x = 0, offset_y = 0, blur = 0, spread = 0;
     Color color = Color::clear();
     bool  present = false;
+    bool  inset = false;
 };
 
 struct CssGradient {
@@ -125,6 +137,8 @@ struct ComputedStyle {
     float     filter_opacity = 1.0f;
     float     filter_brightness = 1.0f;
     float     filter_grayscale = 0.0f;
+    float     backdrop_blur = 0.0f;    // backdrop-filter: blur(Npx)
+    BlendMode mix_blend_mode = BlendMode::Normal;
     bool      has_clearfix = false;    // ::after { clear: both }
     bool      list_marker = true;  // list-style-type != none
     int       z_index = 0;
@@ -156,6 +170,10 @@ struct ComputedStyle {
     float border_radius = 0.0f;
     bool  border_radius_pct = false;
     float border_spacing = 0.0f;
+    float outline_width = 0.0f;
+    Color outline_color = Color::clear();
+    BorderStyle outline_style = BorderStyle::None;
+    float outline_offset = 0.0f;
 
     Length translate_x = Length::px(0);
     Length translate_y = Length::px(0);
@@ -212,6 +230,7 @@ struct ComputedStyle {
     Length         flex_basis = Length::auto_len();
     float          row_gap = 0.0f;
     float          col_gap = 0.0f;
+    int            column_count = 0; // CSS multi-column: 0 = auto
 
     // Grid
     std::vector<Length> grid_cols;
@@ -234,6 +253,10 @@ struct ComputedStyle {
     bool        animation_alternate = false;
     std::string transition_property;
     float       transition_duration = 0.0f; // seconds
+
+    // CSS Counters (Lists & Counters L3)
+    std::vector<std::pair<std::string, int>> counter_reset;
+    std::vector<std::pair<std::string, int>> counter_increment;
 
     // Custom properties (inherited)
     std::unordered_map<std::string, std::string> custom_props;
