@@ -59,6 +59,7 @@ struct DrawCmd {
 
     // Image payload
     std::shared_ptr<Image> image;
+    ObjectFit object_fit = ObjectFit::Fill;
 };
 
 struct DisplayList {

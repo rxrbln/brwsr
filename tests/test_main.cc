@@ -383,6 +383,82 @@ void test_headless_browser_render() {
     CHECK(distinct > 0);
 }
 
+void test_modern_css_layout_quirks() {
+    // 1. Escaped quotes in Tailwind selectors must not swallow subsequent @media rules
+    std::string css = R"CSS(
+        .before\:content-\[\'\'\]::before { content: ''; }
+        @media (min-width: 768px) {
+            .md\:hidden { display: none; }
+            .md\:grid-flow-col { grid-auto-flow: column; grid-auto-columns: minmax(0, 1fr); }
+        }
+        :not(:defined) { visibility: hidden; }
+        .clearfix::after { content: ""; display: block; clear: both; }
+        .sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0, 0, 0, 0); }
+        .logo { text-indent: -9999px; }
+        .h-full { height: 100%; }
+    )CSS";
+    auto sheet = brwsr::parse_css(css, 1280.0f, 900.0f);
+    auto doc = brwsr::parse_html(R"HTML(
+        <html><body>
+            <div id="hid" class="md:hidden">skip</div>
+            <div id="wrap"><nav id="nv" class="h-full">nav</nav></div>
+            <custom-wrap id="cw"><div id="inner" style="height:30px">ok</div></custom-wrap>
+            <div id="cf" class="clearfix"><div style="float:left;width:100px;height:80px">fl</div></div>
+            <div id="after_cf" style="height:20px">after</div>
+            <div id="sr" class="sr-only">hidden label</div>
+            <div id="lg" class="logo">HiddenText</div>
+            <section id="gr" style="display:grid;width:300px" class="md:grid-flow-col">
+                <div style="height:20px">A</div>
+                <div style="height:20px">B</div>
+                <div style="height:20px">C</div>
+            </section>
+        </body></html>
+    )HTML");
+    auto styles = brwsr::compute_styles(*doc, {sheet}, 1280.0f, 900.0f);
+    // Standard elements are :defined (so <html> stays visible!)
+    CHECK(styles[doc->document_element()].visible == true);
+    // .md:hidden survived the escaped quote selector before it
+    CHECK(styles[doc->get_element_by_id("hid")].display == brwsr::Display::None);
+    // .clearfix::after detected
+    CHECK(styles[doc->get_element_by_id("cf")].has_clearfix == true);
+    // .sr-only detected via clip: rect(0,0,0,0)
+    CHECK(styles[doc->get_element_by_id("sr")].visually_hidden == true);
+
+    brwsr::FontEngine fonts;
+    brwsr::ImageCache imgs;
+    auto root = brwsr::compute_layout(*doc, styles, fonts, imgs, 1280.0f, 900.0f);
+    CHECK(root != nullptr);
+
+    std::function<const brwsr::LayoutBox*(const brwsr::LayoutBox*, std::string_view)> find_id =
+        [&](const brwsr::LayoutBox* b, std::string_view id) -> const brwsr::LayoutBox* {
+            if (!b) return nullptr;
+            if (b->node && b->node->is_element() && b->node->id_attr() == id) return b;
+            for (const auto& ch : b->children)
+                if (auto* r = find_id(ch.get(), id)) return r;
+            return nullptr;
+        };
+
+    // height: 100% inside auto-height parent must NOT inflate to viewport 900px!
+    const auto* nv = find_id(root.get(), "nv");
+    CHECK(nv != nullptr && nv->border_box.h < 100.0f);
+    // Custom element wrapping block child preserves block layout box
+    const auto* inner = find_id(root.get(), "inner");
+    CHECK(inner != nullptr && inner->border_box.h >= 29.0f);
+    // Clearfix contains 80px float so #after_cf starts at or below cf + 80
+    const auto* cf = find_id(root.get(), "cf");
+    const auto* after_cf = find_id(root.get(), "after_cf");
+    CHECK(cf != nullptr && cf->border_box.h >= 79.0f);
+    CHECK(after_cf != nullptr && after_cf->border_box.y >= cf->border_box.y + 79.0f);
+    // text-indent: -9999px suppresses text run on logo
+    const auto* lg = find_id(root.get(), "lg");
+    CHECK(lg != nullptr && lg->inline_runs.empty());
+    // grid-auto-flow: column places 3 items side by side at ~100px each
+    const auto* gr = find_id(root.get(), "gr");
+    CHECK(gr != nullptr && gr->children.size() == 3);
+    CHECK(gr->children[1]->border_box.x > gr->children[0]->border_box.x + 90.0f);
+    CHECK(gr->children[2]->border_box.x > gr->children[1]->border_box.x + 90.0f);
+}
+
 } // namespace
 
 int main() {
@@ -391,6 +467,7 @@ int main() {
     test_html_dom();
     test_css_cascade();
     test_layout_flex_grid();
+    test_modern_css_layout_quirks();
     test_png_decoder();
     test_aes_gcm_nist();
     test_jpeg_decoder();

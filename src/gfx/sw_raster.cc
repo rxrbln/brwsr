@@ -194,21 +194,60 @@ void draw_text(uint8_t* fb, int w, const IClip& clip, const DrawCmd& cmd, FontEn
 void draw_image(uint8_t* fb, int w, const IClip& clip, const DrawCmd& cmd) {
     if (!cmd.image || !cmd.image->valid() || cmd.rect.empty()) return;
     const Image& img = *cmd.image;
-    int x0 = std::max(clip.x0, static_cast<int>(std::floor(cmd.rect.x)));
-    int y0 = std::max(clip.y0, static_cast<int>(std::floor(cmd.rect.y)));
-    int x1 = std::min(clip.x1, static_cast<int>(std::ceil(cmd.rect.x + cmd.rect.w)));
-    int y1 = std::min(clip.y1, static_cast<int>(std::ceil(cmd.rect.y + cmd.rect.h)));
+    Rect dst_r = cmd.rect;
+    float u0 = 0.0f, v0 = 0.0f, u1 = 1.0f, v1 = 1.0f;
+    float src_ar = static_cast<float>(img.width) / static_cast<float>(std::max(1, img.height));
+    float dst_ar = dst_r.w / std::max(0.001f, dst_r.h);
+    if (cmd.object_fit == ObjectFit::Cover) {
+        if (src_ar > dst_ar) {
+            float keep = dst_ar / src_ar;
+            u0 = (1.0f - keep) * 0.5f;
+            u1 = 1.0f - u0;
+        } else {
+            float keep = src_ar / dst_ar;
+            v0 = (1.0f - keep) * 0.5f;
+            v1 = 1.0f - v0;
+        }
+    } else if (cmd.object_fit == ObjectFit::Contain) {
+        if (src_ar > dst_ar) {
+            float nh = dst_r.w / src_ar;
+            dst_r.y += (dst_r.h - nh) * 0.5f;
+            dst_r.h = nh;
+        } else {
+            float nw = dst_r.h * src_ar;
+            dst_r.x += (dst_r.w - nw) * 0.5f;
+            dst_r.w = nw;
+        }
+    }
+
+    int x0 = std::max(clip.x0, static_cast<int>(std::floor(dst_r.x)));
+    int y0 = std::max(clip.y0, static_cast<int>(std::floor(dst_r.y)));
+    int x1 = std::min(clip.x1, static_cast<int>(std::ceil(dst_r.x + dst_r.w)));
+    int y1 = std::min(clip.y1, static_cast<int>(std::ceil(dst_r.y + dst_r.h)));
     if (x0 >= x1 || y0 >= y1) return;
 
+    float rad = std::clamp(cmd.radius, 0.0f, std::min(dst_r.w, dst_r.h) * 0.5f);
+    float cx = dst_r.x + dst_r.w * 0.5f, cy = dst_r.y + dst_r.h * 0.5f;
+    float hx = dst_r.w * 0.5f, hy = dst_r.h * 0.5f;
+
     for (int y = y0; y < y1; ++y) {
-        float v = (static_cast<float>(y) + 0.5f - cmd.rect.y) / cmd.rect.h;
+        float tv = (static_cast<float>(y) + 0.5f - dst_r.y) / dst_r.h;
+        float v = v0 + tv * (v1 - v0);
         int sy = std::clamp(static_cast<int>(v * img.height), 0, img.height - 1);
+        float py = (static_cast<float>(y) + 0.5f) - cy;
         uint8_t* dst = fb + (static_cast<size_t>(y) * w + x0) * 4;
         for (int x = x0; x < x1; ++x, dst += 4) {
-            float u = (static_cast<float>(x) + 0.5f - cmd.rect.x) / cmd.rect.w;
+            float cov = 1.0f;
+            if (rad >= 0.5f) {
+                float d = sd_rounded_box((static_cast<float>(x) + 0.5f) - cx, py, hx, hy, rad);
+                if (d >= 0.5f) continue;
+                if (d > -0.5f) cov = 0.5f - d;
+            }
+            float tu = (static_cast<float>(x) + 0.5f - dst_r.x) / dst_r.w;
+            float u = u0 + tu * (u1 - u0);
             int sx = std::clamp(static_cast<int>(u * img.width), 0, img.width - 1);
             const uint8_t* s = img.rgba.data() + (static_cast<size_t>(sy) * img.width + sx) * 4;
-            blend_px(dst, s[0], s[1], s[2], clamp_u8(static_cast<float>(s[3]) * cmd.opacity));
+            blend_px(dst, s[0], s[1], s[2], clamp_u8(static_cast<float>(s[3]) * cmd.opacity * cov));
         }
     }
 }

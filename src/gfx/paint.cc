@@ -12,6 +12,7 @@ namespace {
 
 void paint_box(const LayoutBox& box, DisplayList& out, float offset_y, float inherited_opacity) {
     const auto& st = box.style;
+    if (st.visually_hidden) return;
     const float op = inherited_opacity * st.opacity;
     if (op <= 0.0f) return;
 
@@ -80,6 +81,7 @@ void paint_box(const LayoutBox& box, DisplayList& out, float offset_y, float inh
         cmd.op = DrawOp::Image;
         cmd.rect = cb;
         cmd.image = box.image;
+        cmd.object_fit = st.object_fit;
         cmd.opacity = op;
         cmd.radius = radius;
         out.cmds.push_back(std::move(cmd));
@@ -108,12 +110,15 @@ void paint_box(const LayoutBox& box, DisplayList& out, float offset_y, float inh
         out.cmds.push_back(std::move(cmd));
     }
 
-    // 7. Children sorted stably by z-index
+    // 7. Children sorted stably by z-index, with positioned boxes above non-positioned at z=0 (CSS 2.1 App. E)
     std::vector<const LayoutBox*> sorted;
     sorted.reserve(box.children.size());
     for (const auto& ch : box.children) sorted.push_back(ch.get());
     std::stable_sort(sorted.begin(), sorted.end(), [](const LayoutBox* a, const LayoutBox* b) {
-        return a->style.z_index < b->style.z_index;
+        if (a->style.z_index != b->style.z_index) return a->style.z_index < b->style.z_index;
+        bool pa = (a->style.position != Position::Static);
+        bool pb = (b->style.position != Position::Static);
+        return (!pa && pb);
     });
     for (const LayoutBox* ch : sorted) paint_box(*ch, out, offset_y, op);
 

@@ -43,6 +43,7 @@ enum class TextTransform : uint8_t { None, Uppercase, Lowercase, Capitalize };
 enum class WhiteSpace : uint8_t { Normal, NoWrap, Pre, PreWrap };
 enum class Overflow : uint8_t { Visible, Hidden, Scroll, Auto };
 enum class FontFamily : uint8_t { Sans, Serif, Mono };
+enum class ObjectFit : uint8_t { Fill, Cover, Contain };
 
 struct Length {
     enum class Unit : uint8_t { Auto, Px, Percent, Em, Rem, Vw, Vh, Fr, Calc };
@@ -89,9 +90,13 @@ struct ComputedStyle {
     ClearMode clear_mode = ClearMode::None;
     BoxSizing box_sizing = BoxSizing::ContentBox;
     Overflow  overflow = Overflow::Visible;
+    ObjectFit object_fit = ObjectFit::Fill;
     bool      visible = true;      // visibility: visible vs hidden
+    bool      visually_hidden = false; // clip: rect(0,0,0,0) / sr-only
+    bool      has_clearfix = false;    // ::after { clear: both }
     bool      list_marker = true;  // list-style-type != none
     int       z_index = 0;
+    float     aspect_ratio = 0.0f; // width / height, 0 = auto
 
     Length width = Length::auto_len();
     Length height = Length::auto_len();
@@ -118,6 +123,7 @@ struct ComputedStyle {
     Color       background = Color::clear();
     std::string background_image; // resolved URL from background-image: url(...)
     Color       color = Color::rgb(17, 24, 39);
+    Color       svg_fill = Color::clear(); // CSS `fill` for SVG (clear = use color/currentColor)
     float       opacity = 1.0f;
     BoxShadow   shadow;
 
@@ -129,6 +135,7 @@ struct ComputedStyle {
     float         line_height = 1.35f;
     TextAlign     text_align = TextAlign::Left;
     TextTransform text_transform = TextTransform::None;
+    Length        text_indent = Length::px(0);
     bool          underline = false;
     bool          line_through = false;
     WhiteSpace    white_space = WhiteSpace::Normal;
@@ -149,6 +156,8 @@ struct ComputedStyle {
     // Grid
     std::vector<Length> grid_cols;
     std::vector<Length> grid_rows;
+    bool   grid_auto_flow_col = false;
+    Length grid_auto_col = Length::auto_len();
     int grid_col_start = 0; // 1-based explicit start, 0 = auto
     int grid_col_span = 1;
     int grid_row_start = 0;

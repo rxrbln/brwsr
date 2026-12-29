@@ -15,6 +15,24 @@
 
 namespace {
 
+void dump_layout_rec(const brwsr::LayoutBox* b, int depth, int& limit) {
+    if (!b || limit <= 0) return;
+    --limit;
+    for (int i = 0; i < depth; ++i) std::printf("  ");
+    const char* tag = (b->node && b->node->is_element()) ? b->node->tag.c_str() : "#text";
+    std::string id = (b->node && b->node->is_element()) ? std::string(b->node->id_attr()) : "";
+    std::string cls = (b->node && b->node->is_element()) ? std::string(b->node->attr("class")) : "";
+    if (cls.size() > 40) cls.resize(40);
+    std::printf("<%s%s%s%s%s> [%.0f,%.0f %.0fx%.0f] disp=%d pos=%d fl=%d op=%.1f vis=%d bg=#%02x%02x%02x%02x runs=%zu ch=%zu\n",
+                tag, id.empty() ? "" : "#", id.c_str(), cls.empty() ? "" : ".", cls.c_str(),
+                b->border_box.x, b->border_box.y, b->border_box.w, b->border_box.h,
+                static_cast<int>(b->style.display), static_cast<int>(b->style.position),
+                static_cast<int>(b->style.float_mode), b->style.opacity, b->style.visible ? 1 : 0,
+                b->style.background.r, b->style.background.g, b->style.background.b, b->style.background.a,
+                b->inline_runs.size(), b->children.size());
+    for (const auto& ch : b->children) dump_layout_rec(ch.get(), depth + 1, limit);
+}
+
 bool parse_size(const char* s, int& w, int& h) {
     const char* x = std::strchr(s, 'x');
     if (!x) x = std::strchr(s, 'X');
@@ -32,9 +50,13 @@ int main(int argc, char** argv) {
     int width = 1280, height = 800;
     bool headless = false;
     bool force_sw = false;
+    bool dump_layout = false;
 
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--headless") == 0) {
+            headless = true;
+        } else if (std::strcmp(argv[i], "--dump-layout") == 0) {
+            dump_layout = true;
             headless = true;
         } else if (std::strcmp(argv[i], "--sw") == 0) {
             force_sw = true;
@@ -63,6 +85,10 @@ int main(int argc, char** argv) {
     if (headless) {
         brwsr::Browser browser(width, height, true);
         browser.navigate(url);
+        if (dump_layout) {
+            int limit = 160;
+            dump_layout_rec(browser.layout_root(), 0, limit);
+        }
         browser.render_software();
         const auto& sw = browser.software_renderer();
         if (!dump_png.empty()) {

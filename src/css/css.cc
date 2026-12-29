@@ -24,6 +24,11 @@ std::string strip_comments(std::string_view css) {
             else if (c == quote) quote = 0;
             continue;
         }
+        if (css[i] == '\\' && i + 1 < n) {
+            out.push_back(css[i++]);
+            out.push_back(css[i++]);
+            continue;
+        }
         if (css[i] == '"' || css[i] == '\'') {
             quote = css[i];
             out.push_back(css[i++]);
@@ -198,6 +203,10 @@ ComplexSelector parse_complex_selector(std::string_view raw) {
         while (pos < n && is_ascii_space(s[pos])) ++pos;
         if (pos < n) cs.combinators.push_back(comb);
     }
+    if (pos < n || cs.combinators.size() + 1 != cs.parts.size()) {
+        cs.parts.clear();
+        cs.combinators.clear();
+    }
     return cs;
 }
 
@@ -301,6 +310,7 @@ void parse_rules_into(std::string_view s, Stylesheet& sheet, uint32_t& order, fl
             while (i < n) {
                 char c = s[i];
                 if (q) { if (c == '\\' && i + 1 < n) ++i; else if (c == q) q = 0; }
+                else if (c == '\\' && i + 1 < n) ++i;
                 else if (c == '"' || c == '\'') q = c;
                 else if (c == '{' || c == ';') break;
                 ++i;
@@ -315,6 +325,7 @@ void parse_rules_into(std::string_view s, Stylesheet& sheet, uint32_t& order, fl
             while (i < n && bd > 0) {
                 char c = s[i++];
                 if (q) { if (c == '\\' && i < n) ++i; else if (c == q) q = 0; }
+                else if (c == '\\' && i < n) ++i;
                 else if (c == '"' || c == '\'') q = c;
                 else if (c == '{') ++bd;
                 else if (c == '}') --bd;
@@ -337,6 +348,7 @@ void parse_rules_into(std::string_view s, Stylesheet& sheet, uint32_t& order, fl
         while (i < n) {
             char c = s[i];
             if (q) { if (c == '\\' && i + 1 < n) ++i; else if (c == q) q = 0; }
+            else if (c == '\\' && i + 1 < n) ++i;
             else if (c == '"' || c == '\'') q = c;
             else if (c == '{' || c == '}') break;
             ++i;
@@ -350,6 +362,7 @@ void parse_rules_into(std::string_view s, Stylesheet& sheet, uint32_t& order, fl
         while (i < n && bd > 0) {
             char c = s[i++];
             if (q) { if (c == '\\' && i < n) ++i; else if (c == q) q = 0; }
+            else if (c == '\\' && i < n) ++i;
             else if (c == '"' || c == '\'') q = c;
             else if (c == '{') ++bd;
             else if (c == '}') --bd;
@@ -372,6 +385,7 @@ void parse_rules_into(std::string_view s, Stylesheet& sheet, uint32_t& order, fl
                 while (p < dn) {
                     char c = decl_text[p];
                     if (nq) { if (c == '\\' && p + 1 < dn) ++p; else if (c == nq) nq = 0; }
+                    else if (c == '\\' && p + 1 < dn) ++p;
                     else if (c == '"' || c == '\'') nq = c;
                     else if (c == '(') ++par;
                     else if (c == ')' && par > 0) --par;
@@ -383,10 +397,14 @@ void parse_rules_into(std::string_view s, Stylesheet& sheet, uint32_t& order, fl
                     ++p;
                     size_t nb_s = p;
                     int nbd = 1;
+                    char bq = 0;
                     while (p < dn && nbd > 0) {
-                        if (decl_text[p] == '{') ++nbd;
-                        else if (decl_text[p] == '}') --nbd;
-                        ++p;
+                        char c = decl_text[p++];
+                        if (bq) { if (c == '\\' && p < dn) ++p; else if (c == bq) bq = 0; }
+                        else if (c == '\\' && p < dn) ++p;
+                        else if (c == '"' || c == '\'') bq = c;
+                        else if (c == '{') ++nbd;
+                        else if (c == '}') --nbd;
                     }
                     std::string_view nbody = decl_text.substr(nb_s, (p > nb_s ? p - nb_s - 1 : 0));
                     if (!nsel.empty() && nsel[0] != '@') {
@@ -526,6 +544,22 @@ bool match_simple(const Node* node, const SimpleSelector& ss) {
             if (!node->has_attr("disabled")) return false;
         } else if (p == "enabled") {
             if (node->has_attr("disabled")) return false;
+        } else if (p == "defined") {
+            // Standard HTML elements (no hyphen in tag) are always :defined
+            if (node->tag.find('-') != std::string::npos) return false;
+        } else if (p == "scope") {
+            // Matches current element
+        } else if (p.rfind("dir(", 0) == 0 && p.back() == ')') {
+            std::string_view d = trim_view(std::string_view(p).substr(4, p.size() - 5));
+            bool is_rtl = false;
+            for (const Node* cur = node; cur; cur = cur->parent) {
+                if (cur->is_element() && cur->has_attr("dir")) {
+                    is_rtl = ascii_ieq(cur->attr("dir"), "rtl");
+                    break;
+                }
+            }
+            if (ascii_ieq(d, "rtl") && !is_rtl) return false;
+            if (ascii_ieq(d, "ltr") && is_rtl) return false;
         } else if (p.rfind("not(", 0) == 0 && p.back() == ')') {
             auto inner = parse_selector_list(std::string_view(p).substr(4, p.size() - 5));
             if (matches_selector_list(node, inner)) return false;
@@ -537,11 +571,20 @@ bool match_simple(const Node* node, const SimpleSelector& ss) {
             int idx = 1;
             for (const Node* sib = node->prev_element_sibling(); sib; sib = sib->prev_element_sibling()) ++idx;
             if (!eval_an_plus_b(std::string_view(p).substr(10, p.size() - 11), idx)) return false;
+        } else if (p.rfind("nth-last-child(", 0) == 0 && p.back() == ')') {
+            int idx = 1;
+            for (const Node* sib = node->next_element_sibling(); sib; sib = sib->next_element_sibling()) ++idx;
+            if (!eval_an_plus_b(std::string_view(p).substr(15, p.size() - 16), idx)) return false;
         } else if (p.rfind("nth-of-type(", 0) == 0 && p.back() == ')') {
             int idx = 1;
             for (const Node* sib = node->prev_element_sibling(); sib; sib = sib->prev_element_sibling())
                 if (sib->tag == node->tag) ++idx;
             if (!eval_an_plus_b(std::string_view(p).substr(12, p.size() - 13), idx)) return false;
+        } else if (p.rfind("nth-last-of-type(", 0) == 0 && p.back() == ')') {
+            int idx = 1;
+            for (const Node* sib = node->next_element_sibling(); sib; sib = sib->next_element_sibling())
+                if (sib->tag == node->tag) ++idx;
+            if (!eval_an_plus_b(std::string_view(p).substr(17, p.size() - 18), idx)) return false;
         } else {
             return false;
         }
@@ -645,7 +688,8 @@ std::vector<Declaration> parse_inline_style(std::string_view decls) {
                 if (c == '\\' && semi + 1 < n) ++semi;
                 else if (c == quote) quote = 0;
             } else {
-                if (c == '"' || c == '\'') quote = c;
+                if (c == '\\' && semi + 1 < n) ++semi;
+                else if (c == '"' || c == '\'') quote = c;
                 else if (c == '(') ++paren;
                 else if (c == ')' && paren > 0) --paren;
                 else if (c == ';' && paren == 0) break;

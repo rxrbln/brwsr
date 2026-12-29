@@ -351,12 +351,32 @@ void GlRenderer::render(const DisplayList& dl, FontEngine& fonts, int vw, int vh
             glEnable(GL_TEXTURE_2D);
             glBindTexture(GL_TEXTURE_2D, tex);
             glColor4ub(255, 255, 255, clamp_u8(255.0f * cmd.opacity));
-            const Rect& r = cmd.rect;
+            Rect r = cmd.rect;
+            float u0 = 0.0f, v0 = 0.0f, u1 = 1.0f, v1 = 1.0f;
+            float src_ar = static_cast<float>(cmd.image->width) / static_cast<float>(std::max(1, cmd.image->height));
+            float dst_ar = r.w / std::max(0.001f, r.h);
+            if (cmd.object_fit == ObjectFit::Cover) {
+                if (src_ar > dst_ar) {
+                    float keep = dst_ar / src_ar;
+                    u0 = (1.0f - keep) * 0.5f; u1 = 1.0f - u0;
+                } else {
+                    float keep = src_ar / dst_ar;
+                    v0 = (1.0f - keep) * 0.5f; v1 = 1.0f - v0;
+                }
+            } else if (cmd.object_fit == ObjectFit::Contain) {
+                if (src_ar > dst_ar) {
+                    float nh = r.w / src_ar;
+                    r.y += (r.h - nh) * 0.5f; r.h = nh;
+                } else {
+                    float nw = r.h * src_ar;
+                    r.x += (r.w - nw) * 0.5f; r.w = nw;
+                }
+            }
             glBegin(GL_QUADS);
-            glTexCoord2f(0, 0); glVertex2f(r.x, r.y);
-            glTexCoord2f(1, 0); glVertex2f(r.x + r.w, r.y);
-            glTexCoord2f(1, 1); glVertex2f(r.x + r.w, r.y + r.h);
-            glTexCoord2f(0, 1); glVertex2f(r.x, r.y + r.h);
+            glTexCoord2f(u0, v0); glVertex2f(r.x, r.y);
+            glTexCoord2f(u1, v0); glVertex2f(r.x + r.w, r.y);
+            glTexCoord2f(u1, v1); glVertex2f(r.x + r.w, r.y + r.h);
+            glTexCoord2f(u0, v1); glVertex2f(r.x, r.y + r.h);
             glEnd();
             break;
         }

@@ -137,12 +137,17 @@ void Browser::collect_resources(Node* root) {
     std::vector<SheetSlot> sheet_slots;
     std::vector<Url> css_urls;
     std::vector<std::pair<std::string, Url>> img_reqs;
+    std::vector<std::pair<Node*, Url>> fragment_reqs;
     std::unordered_set<std::string> seen_img_keys;
 
     std::function<void(Node*)> walk = [&](Node* node) {
         if (!node) return;
         if (node->is_element()) {
-            if (node->tag == "style") {
+            if (node->tag == "include-fragment" && node->has_attr("src") && fragment_reqs.size() < 4) {
+                Url fu = Url::resolve(_current_url, node->attr("src"));
+                if (fu.valid && fu.host == _current_url.host && !is_tracker_host(fu.host))
+                    fragment_reqs.emplace_back(node, fu);
+            } else if (node->tag == "style") {
                 if (!node->has_attr("media") || eval_media_query(node->attr("media"), vw, page_h))
                     sheet_slots.push_back({true, node->text_content()});
             } else if (node->tag == "link" && node->has_attr("href") && !node->has_attr("disabled")) {
@@ -159,10 +164,14 @@ void Browser::collect_resources(Node* root) {
             } else if (node->tag == "img" || node->tag == "a-img") {
                 std::string raw_src(node->attr("src"));
                 if (raw_src.empty()) raw_src = std::string(node->attr("data-src"));
-                if (!raw_src.empty() && seen_img_keys.insert(raw_src).second) {
+                // Skip gray SVG data-URI placeholder inside <a-img src="...">
+                bool skip_placeholder = (node->tag == "img" && ascii_istarts_with(raw_src, "data:image/svg+xml") &&
+                                         node->parent && node->parent->is_element() && node->parent->tag == "a-img" &&
+                                         node->parent->has_attr("src"));
+                if (!skip_placeholder && !raw_src.empty() && seen_img_keys.insert(raw_src).second) {
                     bool lazy = ascii_ieq(node->attr("loading"), "lazy");
                     // Always decode data: URLs; cap remote images to keep huge pages snappy
-                    if (ascii_istarts_with(raw_src, "data:") || (!lazy && img_reqs.size() < 48) || img_reqs.size() < 32) {
+                    if (ascii_istarts_with(raw_src, "data:") || (!lazy && img_reqs.size() < 64) || img_reqs.size() < 40) {
                         Url iu = Url::resolve(_current_url, raw_src);
                         if (iu.valid && !is_tracker_host(iu.host))
                             img_reqs.emplace_back(raw_src, iu);
@@ -197,6 +206,22 @@ void Browser::collect_resources(Node* root) {
             auto img = std::make_shared<Image>();
             if (decode_image(it->second.body.data(), it->second.body.size(), *img))
                 _images[kv.first] = std::move(img);
+        }
+    }
+
+    // 4. Resolve same-origin <include-fragment src="..."> HTML fragments (e.g., GitHub contributions)
+    if (!fragment_reqs.empty()) {
+        std::vector<Url> furls;
+        for (const auto& fr : fragment_reqs) furls.push_back(fr.second);
+        auto fres = _http.fetch_batch(furls, 4);
+        for (const auto& fr : fragment_reqs) {
+            auto it = fres.find(fr.second.str());
+            if (it == fres.end() || !it->second.ok() || it->second.body.empty()) continue;
+            auto fdoc = parse_html(it->second.body_text());
+            Node* fbody = fdoc ? fdoc->body() : nullptr;
+            if (!fbody || fbody->children.empty()) continue;
+            fr.first->children.clear();
+            for (auto& ch : fbody->children) fr.first->append_child(std::move(ch));
         }
     }
 }
