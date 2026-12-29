@@ -338,14 +338,34 @@ void draw_image(uint8_t* fb, int w, const IClip& clip, const DrawCmd& cmd, float
 }
 
 void render_cmds(const std::vector<DrawCmd>& cmds, FontEngine& fonts,
-                 uint8_t* fb, int w, int h, float shift_y, const IClip& initial_clip) {
+                 uint8_t* fb, int w, int h, float shift_y, const IClip& initial_clip,
+                 float scale = 1.0f, float shift_x = 0.0f) {
     if (cmds.empty() || w <= 0 || h <= 0) return;
+    const bool scaled = (std::fabs(scale - 1.0f) > 1e-4f || std::fabs(shift_x) > 1e-4f);
 
     std::vector<IClip> clips;
     clips.reserve(16);
     clips.push_back(initial_clip.intersect({0, 0, w, h}));
 
-    for (const auto& cmd : cmds) {
+    for (const auto& orig : cmds) {
+        DrawCmd scmd;
+        const DrawCmd* pcmd = &orig;
+        if (scaled && orig.op != DrawOp::PopClip) {
+            scmd = orig;
+            scmd.rect.x = orig.rect.x * scale + shift_x;
+            scmd.rect.y = orig.rect.y * scale;
+            scmd.rect.w = orig.rect.w * scale;
+            scmd.rect.h = orig.rect.h * scale;
+            scmd.radius = orig.radius * scale;
+            scmd.bt = orig.bt * scale;
+            scmd.br = orig.br * scale;
+            scmd.bb = orig.bb * scale;
+            scmd.bl = orig.bl * scale;
+            scmd.blur = orig.blur * scale;
+            scmd.font_size = std::max(4.0f, orig.font_size * scale);
+            pcmd = &scmd;
+        }
+        const DrawCmd& cmd = *pcmd;
         const IClip& c = clips.back();
         switch (cmd.op) {
         case DrawOp::PushClip: {
@@ -416,10 +436,12 @@ void SoftwareRenderer::resize(int width, int height) {
 }
 
 void SoftwareRenderer::render_band(const DisplayList& dl, FontEngine& fonts,
-                                   uint8_t* dst_rgba, int dst_w, int dst_h, float origin_y) {
+                                   uint8_t* dst_rgba, int dst_w, int dst_h, float origin_y,
+                                   float scale) {
     if (!dst_rgba || dst_w <= 0 || dst_h <= 0) return;
+    const float s = std::clamp(scale, 0.2f, 4.0f);
     clear_rows(dst_rgba, dst_w, 0, dst_h, dl.clear_color);
-    render_cmds(dl.cmds, fonts, dst_rgba, dst_w, dst_h, -origin_y, {0, 0, dst_w, dst_h});
+    render_cmds(dl.cmds, fonts, dst_rgba, dst_w, dst_h, -origin_y * s, {0, 0, dst_w, dst_h}, s, 0.0f);
 }
 
 void SoftwareRenderer::render(const DisplayList& dl, FontEngine& fonts) {
@@ -433,9 +455,23 @@ void SoftwareRenderer::render(const DisplayList& dl, FontEngine& fonts) {
 
 void SoftwareRenderer::render_tiled(TileCache& cache, const DisplayList& dl, FontEngine& fonts,
                                     float scroll_y, float chrome_y, int scroll_dir) {
+    ViewTransform vt;
+    vt.scroll_y = scroll_y;
+    vt.chrome_y = chrome_y;
+    vt.scroll_dir = scroll_dir;
+    vt.layout_w = static_cast<float>(_w);
+    render_tiled(cache, dl, fonts, vt);
+}
+
+void SoftwareRenderer::render_tiled(TileCache& cache, const DisplayList& dl, FontEngine& fonts,
+                                    const ViewTransform& vt) {
     if (_w <= 0 || _h <= 0) return;
 
-    const int page_y0 = std::clamp(static_cast<int>(std::round(chrome_y)), 0, _h);
+    const float zoom = std::clamp(vt.zoom, 0.2f, 6.0f);
+    const float tscale = std::clamp(vt.tile_scale, 0.2f, 4.0f);
+    const float layout_w = (vt.layout_w > 0.0f) ? vt.layout_w : static_cast<float>(_w);
+    const int tile_w = std::max(1, static_cast<int>(std::ceil(layout_w * tscale)));
+    const int page_y0 = std::clamp(static_cast<int>(std::round(vt.chrome_y)), 0, _h);
     const int page_h = _h - page_y0;
 
     if (page_y0 > 0) {
@@ -443,40 +479,87 @@ void SoftwareRenderer::render_tiled(TileCache& cache, const DisplayList& dl, Fon
     }
 
     if (page_h > 0) {
-        cache.prepare(dl, fonts, _w, scroll_y, static_cast<float>(page_h), scroll_dir, 1);
+        const float vis_css_h = static_cast<float>(page_h) / zoom;
+        const int overscan_budget = (std::fabs(zoom - tscale) > 0.01f) ? 0 : 1;
+        cache.prepare(dl, fonts, tile_w, vt.scroll_y, vis_css_h, vt.scroll_dir, overscan_budget, tscale);
 
-        const int iscroll = static_cast<int>(std::round(scroll_y));
-        const size_t row_bytes = static_cast<size_t>(_w) * 4;
-        int screen_y = page_y0;
+        const bool fast_1to1 = (tile_w == _w &&
+                                std::fabs(zoom - tscale) < 1e-3f &&
+                                std::fabs(vt.scroll_x) < 0.25f &&
+                                std::fabs(vt.overscroll_x) < 0.25f &&
+                                std::fabs(vt.overscroll_y) < 0.25f);
+        if (fast_1to1) {
+            const int iscroll = static_cast<int>(std::round(vt.scroll_y * tscale));
+            const size_t row_bytes = static_cast<size_t>(_w) * 4;
+            int screen_y = page_y0;
 
-        while (screen_y < _h) {
-            const int doc_y = iscroll + (screen_y - page_y0);
-            if (doc_y < 0) {
-                const int fill_rows = std::min(-doc_y, _h - screen_y);
-                clear_rows(_fb.data(), _w, screen_y, screen_y + fill_rows, dl.clear_color);
-                screen_y += fill_rows;
-                continue;
+            while (screen_y < _h) {
+                const int tile_doc_y = iscroll + (screen_y - page_y0);
+                if (tile_doc_y < 0) {
+                    const int fill_rows = std::min(-tile_doc_y, _h - screen_y);
+                    clear_rows(_fb.data(), _w, screen_y, screen_y + fill_rows, dl.clear_color);
+                    screen_y += fill_rows;
+                    continue;
+                }
+
+                const int tile_idx = tile_doc_y / TileCache::kTileHeight;
+                const int tile_row = tile_doc_y - tile_idx * TileCache::kTileHeight;
+                const SurfaceTile* tile = cache.find_tile(tile_idx, dl.generation, tile_w, tscale);
+
+                if (tile && tile->width == _w && tile_row < tile->height &&
+                    tile->rgba.size() >= static_cast<size_t>(tile->height) * row_bytes) {
+                    const int copy_rows = std::min(tile->height - tile_row, _h - screen_y);
+                    const uint8_t* src = tile->rgba.data() + static_cast<size_t>(tile_row) * row_bytes;
+                    uint8_t* dst = _fb.data() + static_cast<size_t>(screen_y) * row_bytes;
+                    std::memcpy(dst, src, static_cast<size_t>(copy_rows) * row_bytes);
+                    screen_y += copy_rows;
+                } else {
+                    const int fill_rows = std::min(TileCache::kTileHeight - tile_row, _h - screen_y);
+                    clear_rows(_fb.data(), _w, screen_y, screen_y + fill_rows, dl.clear_color);
+                    screen_y += fill_rows;
+                }
             }
+        } else {
+            // Fast 16.16 fixed-point scaled blit from cached tiles (zero re-rasterization during active pinch!)
+            const float step_t = tscale / zoom;
+            const int32_t step_fp = static_cast<int32_t>(std::round(step_t * 65536.0f));
+            const float base_tx = (vt.scroll_x - vt.overscroll_x / zoom) * tscale;
+            const int32_t base_tx_fp = static_cast<int32_t>(std::round(base_tx * 65536.0f));
+            const uint8_t cr = dl.clear_color.r, cg = dl.clear_color.g, cb = dl.clear_color.b;
+            const size_t tile_row_bytes = static_cast<size_t>(tile_w) * 4;
 
-            const int tile_idx = doc_y / TileCache::kTileHeight;
-            const int tile_row = doc_y - tile_idx * TileCache::kTileHeight;
-            const SurfaceTile* tile = cache.find_tile(tile_idx, dl.generation, _w);
-
-            if (tile && tile->width == _w && tile_row < tile->height &&
-                tile->rgba.size() >= static_cast<size_t>(tile->height) * row_bytes) {
-                const int copy_rows = std::min(tile->height - tile_row, _h - screen_y);
-                const uint8_t* src = tile->rgba.data() + static_cast<size_t>(tile_row) * row_bytes;
-                uint8_t* dst = _fb.data() + static_cast<size_t>(screen_y) * row_bytes;
-                std::memcpy(dst, src, static_cast<size_t>(copy_rows) * row_bytes);
-                screen_y += copy_rows;
-            } else {
-                const int fill_rows = std::min(TileCache::kTileHeight - tile_row, _h - screen_y);
-                clear_rows(_fb.data(), _w, screen_y, screen_y + fill_rows, dl.clear_color);
-                screen_y += fill_rows;
+            for (int sy = page_y0; sy < _h; ++sy) {
+                uint8_t* dst = _fb.data() + static_cast<size_t>(sy) * static_cast<size_t>(_w) * 4;
+                const float doc_y = vt.scroll_y + (static_cast<float>(sy - page_y0) - vt.overscroll_y) / zoom;
+                const int ty = static_cast<int>(std::floor(doc_y * tscale));
+                if (ty < 0) {
+                    clear_rows(_fb.data(), _w, sy, sy + 1, dl.clear_color);
+                    continue;
+                }
+                const int tile_idx = ty / TileCache::kTileHeight;
+                const int tile_row = ty - tile_idx * TileCache::kTileHeight;
+                const SurfaceTile* tile = cache.find_tile(tile_idx, dl.generation, tile_w, tscale);
+                if (!tile || tile->width != tile_w || tile_row < 0 || tile_row >= tile->height ||
+                    tile->rgba.size() < static_cast<size_t>(tile->height) * tile_row_bytes) {
+                    clear_rows(_fb.data(), _w, sy, sy + 1, dl.clear_color);
+                    continue;
+                }
+                const uint8_t* src_row = tile->rgba.data() + static_cast<size_t>(tile_row) * tile_row_bytes;
+                int32_t tx_fp = base_tx_fp;
+                for (int sx = 0; sx < _w; ++sx, tx_fp += step_fp, dst += 4) {
+                    const int tx = tx_fp >> 16;
+                    if (tx < 0 || tx >= tile_w) {
+                        dst[0] = cr; dst[1] = cg; dst[2] = cb; dst[3] = 255;
+                    } else {
+                        const uint8_t* sp = src_row + static_cast<size_t>(tx) * 4;
+                        dst[0] = sp[0]; dst[1] = sp[1]; dst[2] = sp[2]; dst[3] = 255;
+                    }
+                }
             }
         }
 
-        render_cmds(dl.fixed_cmds, fonts, _fb.data(), _w, _h, chrome_y, {0, page_y0, _w, _h});
+        render_cmds(dl.fixed_cmds, fonts, _fb.data(), _w, _h, vt.chrome_y + vt.overscroll_y,
+                    {0, page_y0, _w, _h}, zoom, -vt.scroll_x * zoom + vt.overscroll_x);
     }
 
     render_cmds(dl.chrome_cmds, fonts, _fb.data(), _w, _h, 0.0f, {0, 0, _w, _h});

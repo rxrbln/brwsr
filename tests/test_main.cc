@@ -830,6 +830,124 @@ void test_spa_js_and_layout_standards() {
     }
 }
 
+void test_mobile_tablet_touch_and_zoom() {
+    // 1. HTML5 <meta name="viewport"> parsing
+    auto vm1 = brwsr::parse_viewport_meta("width=device-width, initial-scale=1.0, maximum-scale=3, user-scalable=yes");
+    CHECK(vm1.present && vm1.width_device && std::fabs(vm1.initial_scale - 1.0f) < 0.01f &&
+          std::fabs(vm1.max_scale - 3.0f) < 0.01f && vm1.user_scalable);
+    auto vm2 = brwsr::parse_viewport_meta("width=640, minimum-scale=0.5, user-scalable=no");
+    CHECK(vm2.present && !vm2.width_device && std::fabs(vm2.width - 640.0f) < 0.1f && !vm2.user_scalable);
+
+    // 2. CSS Media Queries L4: pointer: coarse, hover: none, min-resolution (dppx/dpi/-webkit-device-pixel-ratio)
+    brwsr::MediaEnv desk{1280.0f, 800.0f, 1.0f, false};
+    brwsr::MediaEnv mob{390.0f, 844.0f, 2.0f, true};
+    CHECK(brwsr::eval_media_query("(pointer: fine) and (hover: hover)", desk));
+    CHECK(!brwsr::eval_media_query("(pointer: coarse)", desk));
+    CHECK(brwsr::eval_media_query("(pointer: coarse) and (hover: none)", mob));
+    CHECK(!brwsr::eval_media_query("(hover: hover)", mob));
+    CHECK(brwsr::eval_media_query("(min-resolution: 2dppx)", mob));
+    CHECK(brwsr::eval_media_query("(min-resolution: 192dpi)", mob));
+    CHECK(brwsr::eval_media_query("(-webkit-min-device-pixel-ratio: 2)", mob));
+    CHECK(!brwsr::eval_media_query("(min-resolution: 2dppx)", desk));
+    CHECK(brwsr::eval_media_query("(orientation: portrait)", mob));
+    CHECK(brwsr::eval_media_query("(orientation: landscape)", desk));
+
+    // 3. Mobile device profile: desktop fallback (980px layout viewport fit-to-width) vs responsive width=device-width
+    brwsr::Browser mb(390, 844, true, brwsr::DeviceProfile::Mobile);
+    mb.load_html("<!doctype html><html><body style='margin:0'><div style='height:2400px;background:#1e40af'>Desktop page</div></body></html>",
+                 brwsr::Url::parse("https://example.com/desktop"));
+    CHECK(std::fabs(mb.layout_width() - 980.0f) < 1.0f);
+    CHECK(std::fabs(mb.zoom_scale() - (390.0f / 980.0f)) < 0.02f);
+
+    mb.load_html(
+        "<!doctype html><html><head>"
+        "<meta name='viewport' content='width=device-width, initial-scale=1'>"
+        "<style>"
+        "body{margin:0;background:#ffffff;}"
+        "@media (pointer: coarse) and (min-resolution: 2dppx) { #card { background: #10b981; } }"
+        "#card{width:100%;height:3000px;}"
+        "</style></head><body><div id='card'>Mobile responsive</div>"
+        "<script>"
+        "window.__mobInfo = [window.devicePixelRatio, navigator.maxTouchPoints, window.visualViewport.scale, window.matchMedia('(pointer: coarse)').matches, 'ontouchstart' in window].join(',');"
+        "window.__touchLog = [];"
+        "document.getElementById('card').addEventListener('touchstart', e => window.__touchLog.push(e.type + ':' + e.touches.length));"
+        "</script></body></html>",
+        brwsr::Url::parse("https://example.com/mobile"));
+    CHECK(std::fabs(mb.layout_width() - 390.0f) < 1.0f);
+    CHECK(std::fabs(mb.zoom_scale() - 1.0f) < 0.01f);
+    mb.render_software();
+    // Verify mobile coarse+2dppx media query painted #10b981 (16,185,129)
+    const uint8_t* px = mb.software_renderer().pixels();
+    CHECK(px[0] == 0x10 && px[1] == 0xb9 && px[2] == 0x81);
+
+    // 4. Kinetic touch scroll fling + rubber-band overscroll bounce
+    brwsr::InputEvent td{};
+    td.type = brwsr::EventType::TouchDown; td.finger_id = 1; td.fx = 200; td.fy = 600; td.timestamp_ms = 100;
+    mb.handle_event(td);
+    brwsr::InputEvent tm{};
+    tm.type = brwsr::EventType::TouchMove; tm.finger_id = 1; tm.fx = 200; tm.fy = 440; tm.timestamp_ms = 120;
+    mb.handle_event(tm);
+    brwsr::InputEvent tm2{};
+    tm2.type = brwsr::EventType::TouchMove; tm2.finger_id = 1; tm2.fx = 200; tm2.fy = 320; tm2.timestamp_ms = 140;
+    mb.handle_event(tm2);
+    float y_before_release = mb.scroll_y();
+    CHECK(y_before_release > 200.0f);
+    brwsr::InputEvent tu{};
+    tu.type = brwsr::EventType::TouchUp; tu.finger_id = 1; tu.fx = 200; tu.fy = 320; tu.timestamp_ms = 150;
+    mb.handle_event(tu);
+    // Advance inertial fling frames
+    for (int f = 0; f < 30; ++f) mb.tick_frame(false, 1.0f / 60.0f);
+    CHECK(mb.scroll_y() > y_before_release + 150.0f);
+
+    // Rubber-band pull past top edge snaps back smoothly to 0
+    mb.set_scroll_y(0.0f);
+    td.fx = 200; td.fy = 200; td.timestamp_ms = 500; mb.handle_event(td);
+    tm.fx = 200; tm.fy = 340; tm.timestamp_ms = 530; mb.handle_event(tm);
+    CHECK(mb.overscroll_y() > 5.0f);
+    tu.fx = 200; tu.fy = 340; tu.timestamp_ms = 550; mb.handle_event(tu);
+    for (int f = 0; f < 40; ++f) mb.tick_frame(false, 1.0f / 60.0f);
+    CHECK(std::fabs(mb.overscroll_y()) < 1.0f);
+
+    // 5. Two-finger focal-point pinch-to-zoom (zero re-rasterization during active pinch, crisp settle on release)
+    mb.set_scroll_y(100.0f);
+    const uint64_t misses_before_pinch = mb.tile_cache().cache_misses();
+    brwsr::InputEvent p0d{}; p0d.type = brwsr::EventType::TouchDown; p0d.finger_id = 10; p0d.fx = 150; p0d.fy = 400; p0d.timestamp_ms = 1000;
+    brwsr::InputEvent p1d{}; p1d.type = brwsr::EventType::TouchDown; p1d.finger_id = 11; p1d.fx = 250; p1d.fy = 400; p1d.timestamp_ms = 1005;
+    mb.handle_event(p0d);
+    mb.handle_event(p1d);
+    // Spread fingers 2x apart centered around (200, 400) -> zoom = 2.0x
+    brwsr::InputEvent p0m{}; p0m.type = brwsr::EventType::TouchMove; p0m.finger_id = 10; p0m.fx = 100; p0m.fy = 400; p0m.timestamp_ms = 1030;
+    brwsr::InputEvent p1m{}; p1m.type = brwsr::EventType::TouchMove; p1m.finger_id = 11; p1m.fx = 300; p1m.fy = 400; p1m.timestamp_ms = 1030;
+    mb.handle_event(p0m);
+    mb.handle_event(p1m);
+    CHECK(mb.zoom_scale() > 1.8f && mb.zoom_scale() < 2.2f);
+    // Render during active pinch: must reuse cached tiles (zero tile misses!)
+    mb.render_software();
+    CHECK(mb.tile_cache().cache_misses() == misses_before_pinch);
+    // Release fingers -> settles tile_scale to zoomed scale for crisp re-rasterization
+    brwsr::InputEvent p0u{}; p0u.type = brwsr::EventType::TouchUp; p0u.finger_id = 10; p0u.fx = 100; p0u.fy = 400; p0u.timestamp_ms = 1060;
+    brwsr::InputEvent p1u{}; p1u.type = brwsr::EventType::TouchUp; p1u.finger_id = 11; p1u.fx = 300; p1u.fy = 400; p1u.timestamp_ms = 1060;
+    mb.handle_event(p0u);
+    mb.handle_event(p1u);
+    mb.render_software();
+    CHECK(std::fabs(mb.view_transform().tile_scale - mb.zoom_scale()) < 0.1f);
+
+    // 6. Double-tap zoom toggle back to 1.0x (and Tablet profile check)
+    brwsr::Browser tb(820, 1180, true, brwsr::DeviceProfile::Tablet);
+    tb.load_html("<!doctype html><html><head><meta name='viewport' content='width=device-width,initial-scale=1'></head><body style='margin:0'><div style='height:1600px'>Tablet</div></body></html>",
+                 brwsr::Url::parse("https://example.com/tablet"));
+    CHECK(tb.is_touch_device() && std::fabs(tb.dpr() - 2.0f) < 0.01f && std::fabs(tb.layout_width() - 820.0f) < 1.0f);
+    // Double-tap at (410, 500) -> smoothly animates to 2x zoom
+    brwsr::InputEvent tap1d{}; tap1d.type = brwsr::EventType::TouchDown; tap1d.finger_id = 20; tap1d.fx = 410; tap1d.fy = 500; tap1d.timestamp_ms = 2000;
+    brwsr::InputEvent tap1u{}; tap1u.type = brwsr::EventType::TouchUp;   tap1u.finger_id = 20; tap1u.fx = 410; tap1u.fy = 500; tap1u.timestamp_ms = 2040;
+    brwsr::InputEvent tap2d{}; tap2d.type = brwsr::EventType::TouchDown; tap2d.finger_id = 21; tap2d.fx = 412; tap2d.fy = 502; tap2d.timestamp_ms = 2180;
+    brwsr::InputEvent tap2u{}; tap2u.type = brwsr::EventType::TouchUp;   tap2u.finger_id = 21; tap2u.fx = 412; tap2u.fy = 502; tap2u.timestamp_ms = 2220;
+    tb.handle_event(tap1d); tb.handle_event(tap1u);
+    tb.handle_event(tap2d); tb.handle_event(tap2u);
+    for (int f = 0; f < 45; ++f) tb.tick_frame(false, 1.0f / 60.0f);
+    CHECK(std::fabs(tb.zoom_scale() - 2.0f) < 0.05f);
+}
+
 } // namespace
 
 int main() {
@@ -850,6 +968,7 @@ int main() {
     test_modern_web_standards();
     test_shadow_dom_esm_and_standards();
     test_spa_js_and_layout_standards();
+    test_mobile_tablet_touch_and_zoom();
 
     std::printf("brwsr tests: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

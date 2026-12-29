@@ -32,9 +32,157 @@ bool is_tracker_host(std::string_view host) {
 
 } // namespace
 
-Browser::Browser(int width, int height, bool headless)
-    : _w(width), _h(height), _headless(headless) {
-    _sw.resize(width, height);
+ViewportMeta parse_viewport_meta(std::string_view content) {
+    ViewportMeta vm;
+    if (trim_view(content).empty()) return vm;
+    vm.present = true;
+    size_t i = 0, n = content.size();
+    while (i < n) {
+        while (i < n && (is_ascii_space(content[i]) || content[i] == ',' || content[i] == ';')) ++i;
+        if (i >= n) break;
+        size_t ks = i;
+        while (i < n && content[i] != '=' && content[i] != ',' && content[i] != ';') ++i;
+        std::string key = ascii_lower(trim_view(content.substr(ks, i - ks)));
+        std::string val;
+        if (i < n && content[i] == '=') {
+            ++i;
+            size_t vs = i;
+            while (i < n && content[i] != ',' && content[i] != ';') ++i;
+            val = ascii_lower(trim_view(content.substr(vs, i - vs)));
+        }
+        if (key == "width") {
+            if (val == "device-width") {
+                vm.width_device = true;
+                vm.width = 0.0f;
+            } else {
+                float w = 0.0f;
+                if (parse_float(val, w) && w >= 100.0f) {
+                    vm.width_device = false;
+                    vm.width = std::clamp(w, 200.0f, 4096.0f);
+                }
+            }
+        } else if (key == "initial-scale") {
+            float sc = 0.0f;
+            if (parse_float(val, sc) && sc > 0.0f) vm.initial_scale = std::clamp(sc, 0.25f, 5.0f);
+        } else if (key == "minimum-scale") {
+            float sc = 0.0f;
+            if (parse_float(val, sc) && sc > 0.0f) vm.min_scale = std::clamp(sc, 0.1f, 5.0f);
+        } else if (key == "maximum-scale") {
+            float sc = 0.0f;
+            if (parse_float(val, sc) && sc > 0.0f) vm.max_scale = std::clamp(sc, 0.25f, 10.0f);
+        } else if (key == "user-scalable") {
+            if (val == "no" || val == "0" || val == "false") vm.user_scalable = false;
+            else if (val == "yes" || val == "1" || val == "true") vm.user_scalable = true;
+        }
+    }
+    if (vm.max_scale < vm.min_scale) vm.max_scale = vm.min_scale;
+    return vm;
+}
+
+Browser::Browser(int width, int height, bool headless, DeviceProfile profile)
+    : _w(std::max(1, width)), _h(std::max(1, height)), _headless(headless), _profile(profile) {
+    _dpr = (profile == DeviceProfile::Desktop) ? 1.0f : 2.0f;
+    _sw.resize(_w, _h);
+    apply_device_user_agent();
+    update_viewport_metrics();
+}
+
+void Browser::apply_device_user_agent() {
+    if (_profile == DeviceProfile::Mobile) {
+        _http.set_user_agent("Mozilla/5.0 (Linux; Android 14; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) brwsr/0.1 Mobile Safari/537.36");
+    } else if (_profile == DeviceProfile::Tablet) {
+        _http.set_user_agent("Mozilla/5.0 (Linux; Android 14; Tablet) AppleWebKit/537.36 (KHTML, like Gecko) brwsr/0.1 Safari/537.36");
+    } else {
+        _http.set_user_agent("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) brwsr/0.1 Safari/537.36");
+    }
+}
+
+void Browser::set_device_profile(DeviceProfile profile) {
+    _profile = profile;
+    _dpr = (profile == DeviceProfile::Desktop) ? 1.0f : 2.0f;
+    apply_device_user_agent();
+    update_viewport_metrics();
+    _dirty_chrome = true;
+    _dirty_present = true;
+    if (_doc) _doc->mark_dirty();
+}
+
+void Browser::set_dpr(float dpr) {
+    _dpr = std::clamp(dpr, 1.0f, 4.0f);
+    if (_doc) _doc->mark_dirty();
+}
+
+MediaEnv Browser::media_env() const {
+    return MediaEnv{_layout_w, _layout_h, _dpr, is_touch_device()};
+}
+
+void Browser::update_viewport_metrics() {
+    const float view_w = static_cast<float>(std::max(1, _w));
+    const float view_h = std::max(1.0f, static_cast<float>(_h) - chrome_height());
+    _zoom_min = _viewport_meta.min_scale;
+    _zoom_max = _viewport_meta.max_scale;
+    _user_scalable = _viewport_meta.user_scalable;
+
+    if (!is_touch_device()) {
+        _layout_w = view_w;
+        _layout_h = view_h;
+        _base_zoom = 1.0f;
+        _zoom_min = 0.25f;
+        _zoom_max = 5.0f;
+        _user_scalable = true;
+    } else if (_viewport_meta.present) {
+        if (_viewport_meta.width_device) {
+            _layout_w = view_w;
+        } else if (_viewport_meta.width > 0.0f) {
+            _layout_w = _viewport_meta.width;
+        } else if (_viewport_meta.initial_scale > 0.0f) {
+            _layout_w = std::max(200.0f, view_w / _viewport_meta.initial_scale);
+        } else {
+            _layout_w = 980.0f;
+        }
+        float fit_scale = view_w / std::max(1.0f, _layout_w);
+        _base_zoom = (_viewport_meta.initial_scale > 0.0f) ? _viewport_meta.initial_scale : fit_scale;
+        _zoom_min = std::min(_zoom_min, std::min(1.0f, fit_scale));
+        _zoom_max = std::max(_zoom_max, _base_zoom);
+        _layout_h = std::max(1.0f, view_h / std::max(0.1f, _base_zoom));
+    } else {
+        // Mobile/tablet fallback for desktop pages without <meta name="viewport">
+        _layout_w = std::max(view_w, 980.0f);
+        _base_zoom = view_w / _layout_w;
+        _zoom_min = std::min(0.25f, _base_zoom);
+        _zoom_max = 5.0f;
+        _layout_h = std::max(1.0f, view_h / std::max(0.1f, _base_zoom));
+    }
+    _zoom = std::clamp(_base_zoom, _zoom_min, _zoom_max);
+    _target_zoom = _zoom;
+    _tile_scale = std::clamp(_zoom, 0.25f, 3.0f);
+}
+
+void Browser::sync_js_visual_viewport() {
+    const float view_w = static_cast<float>(std::max(1, _w));
+    const float view_h = std::max(1.0f, static_cast<float>(_h) - chrome_height());
+    const float z = std::max(0.1f, _zoom);
+    _js.sync_visual_viewport(_scroll_x, _scroll_y, _scroll_x, _scroll_y, view_w / z, view_h / z, _zoom);
+}
+
+void Browser::screen_to_doc(float sx, float sy, float& doc_x, float& doc_y) const {
+    const float z = std::max(0.1f, _zoom);
+    doc_x = _scroll_x + (sx - _overscroll_x) / z;
+    doc_y = _scroll_y + (sy - chrome_height() - _overscroll_y) / z;
+}
+
+ViewTransform Browser::view_transform() const {
+    ViewTransform vt;
+    vt.scroll_x = _scroll_x;
+    vt.scroll_y = _scroll_y;
+    vt.zoom = _zoom;
+    vt.tile_scale = _tile_scale;
+    vt.layout_w = _layout_w;
+    vt.overscroll_x = _overscroll_x;
+    vt.overscroll_y = _overscroll_y;
+    vt.chrome_y = chrome_height();
+    vt.scroll_dir = _scroll_dir;
+    return vt;
 }
 
 std::string Browser::window_title() const {
@@ -101,10 +249,17 @@ bool Browser::navigate(std::string_view url_str, bool push_history) {
 bool Browser::load_html(std::string_view html, const Url& base_url) {
     _current_url = base_url;
     _url_input = base_url.str();
-    _scroll_y = 0.0f;
-    _target_scroll_y = 0.0f;
+    _scroll_x = _target_scroll_x = 0.0f;
+    _scroll_y = _target_scroll_y = 0.0f;
+    _vel_x = _vel_y = 0.0f;
+    _overscroll_x = _overscroll_y = 0.0f;
     _scroll_dir = 1;
+    _touches.clear();
+    _touch_dragging = false;
+    _pinch_active = false;
+    _zoom_animating = false;
     _hovered_node = nullptr;
+    _viewport_meta = ViewportMeta{};
     _author_sheets.clear();
     _loaded_sheet_keys.clear();
     _images.clear();
@@ -119,14 +274,20 @@ bool Browser::load_html(std::string_view html, const Url& base_url) {
     _doc = parse_html(html);
     if (!_doc) return false;
 
-    // Respect <base href="..."> if present
+    // Respect <base href="..."> and <meta name="viewport" content="..."> if present
     auto bases = _doc->get_elements_by_tag("base");
     if (!bases.empty() && bases[0]->has_attr("href")) {
         Url bu = Url::resolve(_current_url, bases[0]->attr("href"));
         if (bu.valid) _current_url = bu;
     }
+    for (Node* m : _doc->get_elements_by_tag("meta")) {
+        if (ascii_ieq(m->attr("name"), "viewport") && m->has_attr("content")) {
+            _viewport_meta = parse_viewport_meta(m->attr("content"));
+            break;
+        }
+    }
+    update_viewport_metrics();
 
-    const float page_h = _headless ? static_cast<float>(_h) : std::max(1.0f, static_cast<float>(_h) - kChromeHeight);
     collect_resources(_doc->root.get());
 
     _js.set_module_fetcher([this](std::string_view url_str, std::string& out_code) -> bool {
@@ -157,7 +318,11 @@ bool Browser::load_html(std::string_view html, const Url& base_url) {
         for (const auto& kv : res.headers) out_res.headers.emplace_back(kv.first, kv.second);
         return true;
     });
-    _js.attach(_doc.get(), _current_url.str(), _w, static_cast<int>(page_h));
+    _js.attach(_doc.get(), _current_url.str(),
+               static_cast<int>(std::round(_layout_w)),
+               static_cast<int>(std::round(_layout_h)),
+               _dpr, is_touch_device());
+    sync_js_visual_viewport();
     run_scripts(_doc->root.get());
     _js.dispatch_event(_doc->root.get(), "DOMContentLoaded");
     _js.tick_timers(50.0);
@@ -214,8 +379,7 @@ void Browser::collect_resources(Node* root) {
 
 void Browser::sync_stylesheets() {
     if (!_doc || !_doc->root) return;
-    const float vw = static_cast<float>(_w);
-    const float page_h = _headless ? static_cast<float>(_h) : std::max(1.0f, static_cast<float>(_h) - kChromeHeight);
+    const MediaEnv menv = media_env();
 
     struct SheetSlot { bool is_inline = false; std::string text_or_url; std::string key; };
     std::vector<SheetSlot> sheet_slots;
@@ -227,7 +391,7 @@ void Browser::sync_stylesheets() {
             // HTML5 §4.12.2 / §4.12.3: inert <template> and <noscript> (when scripting is active)
             if (node->tag == "noscript" || node->tag == "template") return;
             if (node->tag == "style") {
-                if (!node->has_attr("media") || eval_media_query(node->attr("media"), vw, page_h)) {
+                if (!node->has_attr("media") || eval_media_query(node->attr("media"), menv)) {
                     std::string txt = node->text_content();
                     std::string k = "inline:" + std::to_string(txt.size()) + ":" + txt.substr(0, std::min<size_t>(48, txt.size()));
                     sheet_slots.push_back({true, std::move(txt), std::move(k)});
@@ -236,7 +400,7 @@ void Browser::sync_stylesheets() {
                 std::string rel = ascii_lower(node->attr("rel"));
                 bool is_css = false;
                 for (auto tok : split_ws(rel)) if (tok == "stylesheet") is_css = true;
-                if (is_css && (!node->has_attr("media") || eval_media_query(node->attr("media"), vw, page_h))) {
+                if (is_css && (!node->has_attr("media") || eval_media_query(node->attr("media"), menv))) {
                     Url cu = Url::resolve(_current_url, node->attr("href"));
                     if (cu.valid && !is_tracker_host(cu.host)) {
                         std::string ustr = cu.str();
@@ -262,24 +426,25 @@ void Browser::sync_stylesheets() {
     auto css_res = _http.fetch_batch(css_urls, 8);
     for (const auto& slot : sheet_slots) {
         if (slot.is_inline) {
-            _author_sheets.push_back(parse_css(slot.text_or_url, vw, page_h));
+            _author_sheets.push_back(parse_css(slot.text_or_url, menv));
         } else {
             auto it = css_res.find(slot.text_or_url);
             if (it != css_res.end() && it->second.ok())
-                _author_sheets.push_back(parse_css(it->second.body_text(), vw, page_h));
+                _author_sheets.push_back(parse_css(it->second.body_text(), menv));
         }
     }
 }
 
 void Browser::collect_visible_images() {
     if (!_doc || !_doc->root) return;
-    const float vw = static_cast<float>(_w);
-    const float page_h = _headless ? static_cast<float>(_h) : std::max(1.0f, static_cast<float>(_h) - kChromeHeight);
+    const MediaEnv menv = media_env();
+    const float target_w = std::min(2400.0f, menv.vw * menv.dpr);
+    const float target_dpr = menv.dpr;
 
-    auto pick_srcset_url = [](std::string_view srcset) -> std::string {
-        // HTML5 §4.8.4.3.1: select highest-resolution candidate up to 2x or ~1600w
+    auto pick_srcset_url = [target_w, target_dpr](std::string_view srcset) -> std::string {
+        // HTML5 §4.8.4.3.1: select candidate density/width closest to devicePixelRatio & viewport width
         std::string best_url;
-        float best_score = -1.0f;
+        float best_score = -1e9f;
         size_t i = 0, n = srcset.size();
         while (i < n) {
             while (i < n && (is_ascii_space(srcset[i]) || srcset[i] == ',')) ++i;
@@ -302,10 +467,9 @@ void Browser::collect_visible_images() {
             if (!desc.empty()) {
                 float v = 0.0f;
                 if (desc.back() == 'w' && parse_float(desc.substr(0, desc.size() - 1), v)) {
-                    score = (v <= 1600.0f) ? v : (1600.0f - (v - 1600.0f) * 0.1f);
+                    score = (v <= target_w) ? v : (target_w - (v - target_w) * 0.15f);
                 } else if (desc.back() == 'x' && parse_float(desc.substr(0, desc.size() - 1), v)) {
-                    // HTML5 §4.8.4.3.1 for 1x DPR framebuffer: prefer closest density >= 1x (1x over 2x)
-                    score = (v >= 1.0f) ? (1000.0f - (v - 1.0f) * 100.0f) : (v * 900.0f);
+                    score = (v >= target_dpr) ? (1000.0f - (v - target_dpr) * 100.0f) : (v / target_dpr * 900.0f);
                 }
             }
             if (score > best_score) {
@@ -325,7 +489,7 @@ void Browser::collect_visible_images() {
         bool img_has_real_src = img->has_attr("src") && !ascii_istarts_with(img->attr("src"), "data:");
         for (const auto& ch : img->parent->children) {
             if (!ch->is_element() || ch->tag != "source") continue;
-            if (ch->has_attr("media") && !eval_media_query(ch->attr("media"), vw, page_h)) continue;
+            if (ch->has_attr("media") && !eval_media_query(ch->attr("media"), menv)) continue;
             std::string_view t = ch->attr("type");
             if (!t.empty() && t.find("avif") != std::string_view::npos) continue;
             std::string_view ss = ch->has_attr("srcset") ? ch->attr("srcset") : ch->attr("data-srcset");
@@ -514,16 +678,53 @@ void Browser::resize(int width, int height) {
     _w = std::max(1, width);
     _h = std::max(1, height);
     _sw.resize(_w, _h);
+    update_viewport_metrics();
+    _loaded_sheet_keys.clear();
     _dirty_chrome = true;
     _dirty_present = true;
     if (_doc) _doc->mark_dirty();
+    sync_js_visual_viewport();
+    _js.dispatch_window_event("resize");
 }
 
-void Browser::clamp_scroll() {
-    float view_h = _headless ? static_cast<float>(_h) : std::max(1.0f, static_cast<float>(_h) - kChromeHeight);
-    float max_scroll = std::max(0.0f, _content_h - view_h);
-    _scroll_y = std::clamp(_scroll_y, 0.0f, max_scroll);
-    _target_scroll_y = std::clamp(_target_scroll_y, 0.0f, max_scroll);
+void Browser::clamp_scroll(bool allow_overscroll) {
+    const float z = std::max(0.1f, _zoom);
+    const float vis_w = static_cast<float>(std::max(1, _w)) / z;
+    const float vis_h = std::max(1.0f, static_cast<float>(_h) - chrome_height()) / z;
+    const float max_x = std::max(0.0f, std::max(_layout_w, _content_w) - vis_w);
+    const float max_y = std::max(0.0f, _content_h - vis_h);
+
+    if (!allow_overscroll) {
+        _scroll_x = std::clamp(_scroll_x, 0.0f, max_x);
+        _target_scroll_x = std::clamp(_target_scroll_x, 0.0f, max_x);
+        _scroll_y = std::clamp(_scroll_y, 0.0f, max_y);
+        _target_scroll_y = std::clamp(_target_scroll_y, 0.0f, max_y);
+    } else {
+        auto clamp_axis = [&](float& pos, float& target, float max_v, float& over) {
+            if (pos < 0.0f) {
+                over = std::clamp(over - pos * z * 0.35f, -90.0f, 90.0f);
+                pos = 0.0f;
+            } else if (pos > max_v) {
+                over = std::clamp(over - (pos - max_v) * z * 0.35f, -90.0f, 90.0f);
+                pos = max_v;
+            }
+            target = std::clamp(pos, 0.0f, max_v);
+        };
+        clamp_axis(_scroll_x, _target_scroll_x, max_x, _overscroll_x);
+        clamp_axis(_scroll_y, _target_scroll_y, max_y, _overscroll_y);
+    }
+}
+
+void Browser::set_scroll_x(float x) {
+    float prev = _scroll_x;
+    _scroll_x = _target_scroll_x = x;
+    _vel_x = 0.0f;
+    _overscroll_x = 0.0f;
+    clamp_scroll();
+    if (_scroll_x != prev) {
+        _dirty_present = true;
+        sync_js_visual_viewport();
+    }
 }
 
 void Browser::set_scroll_y(float y) {
@@ -532,50 +733,204 @@ void Browser::set_scroll_y(float y) {
     else if (y < prev) _scroll_dir = -1;
     _scroll_y = y;
     _target_scroll_y = y;
+    _vel_y = 0.0f;
+    _overscroll_y = 0.0f;
     clamp_scroll();
-    if (_scroll_y != prev) _dirty_present = true;
+    if (_scroll_y != prev) {
+        _dirty_present = true;
+        sync_js_visual_viewport();
+    }
 }
 
 void Browser::scroll_by(float dy, bool smooth) {
+    scroll_by_2d(0.0f, dy, smooth);
+}
+
+void Browser::scroll_by_2d(float dx, float dy, bool smooth) {
     if (dy > 0.0f) _scroll_dir = 1;
     else if (dy < 0.0f) _scroll_dir = -1;
-    float prev_target = _target_scroll_y;
+    float prev_tx = _target_scroll_x, prev_ty = _target_scroll_y;
+    _target_scroll_x += dx;
     _target_scroll_y += dy;
-    if (!smooth) _scroll_y = _target_scroll_y;
+    if (!smooth) {
+        _scroll_x = _target_scroll_x;
+        _scroll_y = _target_scroll_y;
+    }
     clamp_scroll();
-    if (_target_scroll_y != prev_target || !smooth) _dirty_present = true;
+    if (_target_scroll_x != prev_tx || _target_scroll_y != prev_ty || !smooth) {
+        _dirty_present = true;
+        sync_js_visual_viewport();
+    }
+}
+
+void Browser::set_zoom(float scale, bool smooth) {
+    const float cx = static_cast<float>(_w) * 0.5f;
+    const float cy = chrome_height() + (static_cast<float>(_h) - chrome_height()) * 0.5f;
+    zoom_at(scale, cx, cy, smooth);
+}
+
+void Browser::zoom_at(float new_scale, float focal_screen_x, float focal_screen_y, bool smooth) {
+    if (!_user_scalable) return;
+    const float clamped = std::clamp(new_scale, _zoom_min, _zoom_max);
+    float doc_x = 0.0f, doc_y = 0.0f;
+    screen_to_doc(focal_screen_x, focal_screen_y, doc_x, doc_y);
+
+    if (smooth) {
+        _target_zoom = clamped;
+        _zoom_anchor_x = focal_screen_x;
+        _zoom_anchor_y = focal_screen_y;
+        _zoom_anchor_doc_x = doc_x;
+        _zoom_anchor_doc_y = doc_y;
+        _zoom_animating = (std::fabs(_target_zoom - _zoom) > 1e-3f);
+        _dirty_present = true;
+        return;
+    }
+
+    _zoom = clamped;
+    _target_zoom = clamped;
+    _zoom_animating = false;
+    _scroll_x = doc_x - (focal_screen_x - _overscroll_x) / _zoom;
+    _scroll_y = doc_y - (focal_screen_y - chrome_height() - _overscroll_y) / _zoom;
+    _target_scroll_x = _scroll_x;
+    _target_scroll_y = _scroll_y;
+    clamp_scroll();
+    if (!_pinch_active) {
+        float settled = std::clamp(_zoom, 0.25f, 3.0f);
+        if (std::fabs(settled - _tile_scale) > 0.08f) _tile_scale = settled;
+    }
+    _dirty_chrome = true;
+    _dirty_present = true;
+    sync_js_visual_viewport();
+}
+
+void Browser::reset_zoom(bool smooth) {
+    const float cx = static_cast<float>(_w) * 0.5f;
+    const float cy = chrome_height() + (static_cast<float>(_h) - chrome_height()) * 0.5f;
+    zoom_at(_base_zoom, cx, cy, smooth);
 }
 
 bool Browser::needs_redraw() const {
     if (_dirty_present || _dirty_chrome) return true;
     if (_doc && (_doc->dirty_style || _doc->dirty_layout || _doc->dirty_paint)) return true;
     if (std::fabs(_target_scroll_y - _scroll_y) >= 0.25f) return true;
+    if (std::fabs(_target_scroll_x - _scroll_x) >= 0.25f) return true;
+    if (std::hypot(_vel_x, _vel_y) >= 12.0f) return true;
+    if (std::fabs(_overscroll_x) >= 0.25f || std::fabs(_overscroll_y) >= 0.25f) return true;
+    if (_zoom_animating && std::fabs(_target_zoom - _zoom) >= 1e-3f) return true;
     return false;
 }
 
-bool Browser::tick_frame(bool allow_idle_prerender) {
+bool Browser::tick_frame(bool allow_idle_prerender, float dt_sec) {
     _js.tick_timers();
-    float diff = _target_scroll_y - _scroll_y;
-    if (std::fabs(diff) >= 0.25f) {
-        // Exponential ease-out toward target scroll for crisp 60-120fps momentum scrolling
-        float step = diff * 0.30f;
-        if (std::fabs(step) < 0.5f) step = (diff > 0.0f) ? 0.5f : -0.5f;
-        if (std::fabs(step) >= std::fabs(diff)) _scroll_y = _target_scroll_y;
-        else _scroll_y += step;
+    const float dt = std::clamp(dt_sec, 0.001f, 0.05f);
+    bool moved = false;
+
+    // 1. Smooth animated zoom (double-tap / keyboard zoom) anchored at focal point
+    if (_zoom_animating) {
+        float diff = _target_zoom - _zoom;
+        float k = 1.0f - std::exp(-dt * 16.0f);
+        if (std::fabs(diff) < 0.004f) {
+            _zoom = _target_zoom;
+            _zoom_animating = false;
+        } else {
+            _zoom += diff * k;
+        }
+        _scroll_x = _zoom_anchor_doc_x - _zoom_anchor_x / _zoom;
+        _scroll_y = _zoom_anchor_doc_y - (_zoom_anchor_y - chrome_height()) / _zoom;
+        _target_scroll_x = _scroll_x;
+        _target_scroll_y = _scroll_y;
+        clamp_scroll();
+        if (!_zoom_animating && !_pinch_active) {
+            float settled = std::clamp(_zoom, 0.25f, 3.0f);
+            if (std::fabs(settled - _tile_scale) > 0.06f) _tile_scale = settled;
+            _dirty_chrome = true;
+        }
+        moved = true;
+    }
+
+    // 2. Kinetic touch inertial fling physics (when no finger is currently touching)
+    if (_touches.empty() && std::hypot(_vel_x, _vel_y) >= 12.0f) {
+        const float z = std::max(0.1f, _zoom);
+        const float vis_w = static_cast<float>(std::max(1, _w)) / z;
+        const float vis_h = std::max(1.0f, static_cast<float>(_h) - chrome_height()) / z;
+        const float max_x = std::max(0.0f, std::max(_layout_w, _content_w) - vis_w);
+        const float max_y = std::max(0.0f, _content_h - vis_h);
+
+        _scroll_x += _vel_x * dt;
+        _scroll_y += _vel_y * dt;
+        if (_vel_y > 1.0f) _scroll_dir = 1;
+        else if (_vel_y < -1.0f) _scroll_dir = -1;
+
+        // Transfer boundary impact into bounded rubber-band overscroll bounce
+        if (_scroll_y < 0.0f) {
+            _overscroll_y = std::clamp(_overscroll_y - _scroll_y * z * 0.45f, -72.0f, 72.0f);
+            _scroll_y = 0.0f;
+            _vel_y *= 0.25f;
+        } else if (_scroll_y > max_y) {
+            _overscroll_y = std::clamp(_overscroll_y - (_scroll_y - max_y) * z * 0.45f, -72.0f, 72.0f);
+            _scroll_y = max_y;
+            _vel_y *= 0.25f;
+        }
+        if (_scroll_x < 0.0f) {
+            _overscroll_x = std::clamp(_overscroll_x - _scroll_x * z * 0.45f, -72.0f, 72.0f);
+            _scroll_x = 0.0f;
+            _vel_x *= 0.25f;
+        } else if (_scroll_x > max_x) {
+            _overscroll_x = std::clamp(_overscroll_x - (_scroll_x - max_x) * z * 0.45f, -72.0f, 72.0f);
+            _scroll_x = max_x;
+            _vel_x *= 0.25f;
+        }
+        _target_scroll_x = _scroll_x;
+        _target_scroll_y = _scroll_y;
+
+        // Exponential friction decay tuned for snappy mobile feel
+        const float friction = std::exp(-dt * 4.5f);
+        _vel_x *= friction;
+        _vel_y *= friction;
+        if (std::hypot(_vel_x, _vel_y) < 12.0f) _vel_x = _vel_y = 0.0f;
+        moved = true;
+    }
+
+    // 3. Smooth spring snap-back for rubber-band overscroll once released
+    if (_touches.empty() && (std::fabs(_overscroll_x) >= 0.25f || std::fabs(_overscroll_y) >= 0.25f)) {
+        const float spring = std::exp(-dt * 14.0f);
+        _overscroll_x *= spring;
+        _overscroll_y *= spring;
+        if (std::fabs(_overscroll_x) < 0.25f) _overscroll_x = 0.0f;
+        if (std::fabs(_overscroll_y) < 0.25f) _overscroll_y = 0.0f;
+        moved = true;
+    }
+
+    // 4. Desktop smooth wheel / keyboard scroll easing
+    auto ease_axis = [&](float& cur, float target) {
+        float diff = target - cur;
+        if (std::fabs(diff) >= 0.25f) {
+            float step = diff * 0.30f;
+            if (std::fabs(step) < 0.5f) step = (diff > 0.0f) ? 0.5f : -0.5f;
+            if (std::fabs(step) >= std::fabs(diff)) cur = target;
+            else cur += step;
+            moved = true;
+        } else if (cur != target) {
+            cur = target;
+            moved = true;
+        }
+    };
+    ease_axis(_scroll_x, _target_scroll_x);
+    ease_axis(_scroll_y, _target_scroll_y);
+
+    if (moved) {
         clamp_scroll();
         _dirty_present = true;
-    } else if (_scroll_y != _target_scroll_y) {
-        _scroll_y = _target_scroll_y;
-        _dirty_present = true;
+        sync_js_visual_viewport();
     }
 
     if (needs_redraw()) return true;
 
-    // While idle, pre-render 1 off-screen overscan tile per frame so future scrolling is instant
+    // 5. While idle, pre-render 1 off-screen overscan tile per frame at settled scale
     if (allow_idle_prerender && _doc && _dl.generation > 0) {
-        const float chrome_y = _headless ? 0.0f : kChromeHeight;
-        const float page_h = std::max(1.0f, static_cast<float>(_h) - chrome_y);
-        _tiles.prerender_one_overscan(_dl, _fonts, _w, _scroll_y, page_h, _scroll_dir);
+        const float page_h = std::max(1.0f, static_cast<float>(_h) - chrome_height());
+        const int tile_w = std::max(1, static_cast<int>(std::ceil(_layout_w * _tile_scale)));
+        _tiles.prerender_one_overscan(_dl, _fonts, tile_w, _scroll_y, page_h / std::max(0.1f, _zoom), _scroll_dir, _tile_scale);
     }
     return false;
 }
@@ -584,25 +939,25 @@ void Browser::update() {
     _js.tick_timers();
     if (!_doc) return;
 
-    const float chrome_y = _headless ? 0.0f : kChromeHeight;
-    const float page_h = std::max(1.0f, static_cast<float>(_h) - chrome_y);
+    const MediaEnv menv = media_env();
 
     if (_doc->dirty_style) {
         sync_stylesheets();
-        _styles = compute_styles(*_doc, _author_sheets, static_cast<float>(_w), page_h);
+        _styles = compute_styles(*_doc, _author_sheets, menv);
         collect_visible_images();
         _doc->dirty_style = false;
         _doc->dirty_layout = true;
     }
     if (_doc->dirty_layout) {
-        _layout = compute_layout(*_doc, _styles, _fonts, _images, static_cast<float>(_w), page_h);
-        _content_h = _layout ? _layout->border_box.h : page_h;
+        _layout = compute_layout(*_doc, _styles, _fonts, _images, _layout_w, _layout_h);
+        _content_w = _layout ? _layout->border_box.w : _layout_w;
+        _content_h = _layout ? _layout->border_box.h : _layout_h;
         clamp_scroll();
         _doc->dirty_layout = false;
         _doc->dirty_paint = true;
     }
     if (_doc->dirty_paint) {
-        // Build viewport-independent DisplayList ONCE per layout/style change (never on scroll!)
+        // Build viewport-independent DisplayList ONCE per layout/style change (never on scroll or pinch!)
         build_display_list(_layout.get(), _dl);
         _doc->dirty_paint = false;
         _dirty_present = true;
@@ -617,14 +972,16 @@ void Browser::update() {
 
 void Browser::paint_chrome(DisplayList& dl) {
     auto& dst = dl.chrome_cmds;
-    DisplayList::fill_rect_into(dst, {0, 0, static_cast<float>(_w), kChromeHeight}, Color::rgb(15, 23, 42));
-    DisplayList::fill_rect_into(dst, {0, kChromeHeight - 1.0f, static_cast<float>(_w), 1.0f}, Color::rgb(51, 65, 85));
+    const float ch = chrome_height();
+    const float pad_y = (ch - 28.0f) * 0.5f;
+    DisplayList::fill_rect_into(dst, {0, 0, static_cast<float>(_w), ch}, Color::rgb(15, 23, 42));
+    DisplayList::fill_rect_into(dst, {0, ch - 1.0f, static_cast<float>(_w), 1.0f}, Color::rgb(51, 65, 85));
 
     auto draw_btn = [&](float x, const char* label, bool enabled) {
-        DisplayList::fill_rect_into(dst, {x, 8, 28, 28}, Color::rgb(30, 41, 59), 6.0f);
+        DisplayList::fill_rect_into(dst, {x, pad_y, 28, 28}, Color::rgb(30, 41, 59), 6.0f);
         DrawCmd t;
         t.op = DrawOp::Text;
-        t.rect = {x + 8, 8, 20, 28};
+        t.rect = {x + 8, pad_y, 20, 28};
         t.text = label;
         t.color = enabled ? Color::rgb(226, 232, 240) : Color::rgb(100, 116, 139);
         t.font_size = 15.0f;
@@ -636,37 +993,56 @@ void Browser::paint_chrome(DisplayList& dl) {
     draw_btn(42, ">", _history_idx + 1 < static_cast<int>(_history.size()));
     draw_btn(76, "R", _current_url.valid);
 
+    const bool show_zoom = std::fabs(_zoom - _base_zoom) > 0.04f;
+    const float zoom_badge_w = show_zoom ? 52.0f : 0.0f;
     float bar_x = 114.0f;
-    float bar_w = std::max(80.0f, static_cast<float>(_w) - bar_x - 12.0f);
-    DisplayList::fill_rect_into(dst, {bar_x, 8, bar_w, 28}, Color::rgb(30, 41, 59), 6.0f);
+    float bar_w = std::max(80.0f, static_cast<float>(_w) - bar_x - 12.0f - (show_zoom ? (zoom_badge_w + 6.0f) : 0.0f));
+    DisplayList::fill_rect_into(dst, {bar_x, pad_y, bar_w, 28}, Color::rgb(30, 41, 59), 6.0f);
     if (_url_focused) {
         DrawCmd b;
         b.op = DrawOp::BorderRect;
-        b.rect = {bar_x, 8, bar_w, 28};
+        b.rect = {bar_x, pad_y, bar_w, 28};
         b.radius = 6.0f;
         b.bt = b.br = b.bb = b.bl = 1.5f;
         b.ct = b.cr = b.cb = b.cl = Color::rgb(56, 189, 248);
         dst.push_back(std::move(b));
     }
 
-    DisplayList::push_clip_into(dst, {bar_x + 8, 8, bar_w - 16, 28});
+    DisplayList::push_clip_into(dst, {bar_x + 8, pad_y, bar_w - 16, 28});
     DrawCmd ut;
     ut.op = DrawOp::Text;
-    ut.rect = {bar_x + 10, 8, bar_w - 20, 28};
+    ut.rect = {bar_x + 10, pad_y, bar_w - 20, 28};
     ut.text = _url_focused ? (_url_input + "|") : _url_input;
     ut.color = Color::rgb(241, 245, 249);
     ut.font_size = 13.0f;
     ut.font_family = FontFamily::Mono;
     dst.push_back(std::move(ut));
     DisplayList::pop_clip_into(dst);
+
+    if (show_zoom) {
+        float zx = bar_x + bar_w + 6.0f;
+        DisplayList::fill_rect_into(dst, {zx, pad_y, zoom_badge_w, 28}, Color::rgb(30, 41, 59), 6.0f);
+        char zbuf[16];
+        std::snprintf(zbuf, sizeof(zbuf), "%d%%", static_cast<int>(std::round(_zoom * 100.0f)));
+        DrawCmd zt;
+        zt.op = DrawOp::Text;
+        zt.rect = {zx + 6, pad_y + 2, zoom_badge_w - 12, 24};
+        zt.text = zbuf;
+        zt.color = Color::rgb(125, 211, 252);
+        zt.font_size = 12.0f;
+        zt.font_family = FontFamily::Mono;
+        dst.push_back(std::move(zt));
+    }
 }
 
 void Browser::update_hover(int mx, int my) {
     if (!_layout || !_doc) return;
-    float chrome_y = _headless ? 0.0f : kChromeHeight;
+    float ch = chrome_height();
     Node* hit = nullptr;
-    if (my >= chrome_y) {
-        hit = const_cast<Node*>(_layout->hit_test(static_cast<float>(mx), static_cast<float>(my) - chrome_y + _scroll_y));
+    if (static_cast<float>(my) >= ch) {
+        float dx = 0.0f, dy = 0.0f;
+        screen_to_doc(static_cast<float>(mx), static_cast<float>(my), dx, dy);
+        hit = const_cast<Node*>(_layout->hit_test(dx, dy));
     }
     if (hit == _hovered_node) return;
     for (Node* p = _hovered_node; p; p = p->parent) p->hovered = false;
@@ -676,16 +1052,22 @@ void Browser::update_hover(int mx, int my) {
 }
 
 void Browser::handle_click(int mx, int my) {
-    if (!_headless && my < kChromeHeight) {
+    const float ch = chrome_height();
+    if (!_headless && static_cast<float>(my) < ch) {
         if (mx >= 8 && mx < 36) { _url_focused = false; _dirty_chrome = true; go_back(); return; }
         if (mx >= 42 && mx < 70) { _url_focused = false; _dirty_chrome = true; go_forward(); return; }
         if (mx >= 76 && mx < 104) { _url_focused = false; _dirty_chrome = true; reload(); return; }
+        if (std::fabs(_zoom - _base_zoom) > 0.04f && mx >= _w - 64) {
+            reset_zoom(true);
+            return;
+        }
         if (mx >= 114) { _url_focused = true; _dirty_chrome = true; return; }
     }
     if (_url_focused) { _url_focused = false; _dirty_chrome = true; }
     if (!_layout || !_doc) return;
-    float chrome_y = _headless ? 0.0f : kChromeHeight;
-    Node* hit = const_cast<Node*>(_layout->hit_test(static_cast<float>(mx), static_cast<float>(my) - chrome_y + _scroll_y));
+    float dx = 0.0f, dy = 0.0f;
+    screen_to_doc(static_cast<float>(mx), static_cast<float>(my), dx, dy);
+    Node* hit = const_cast<Node*>(_layout->hit_test(dx, dy));
     if (!hit) return;
 
     _js.dispatch_event(hit, "click");
@@ -696,6 +1078,181 @@ void Browser::handle_click(int mx, int my) {
             if (next.valid) navigate(next.str(), true);
             return;
         }
+    }
+}
+
+void Browser::handle_touch_down(const InputEvent& ev) {
+    const uint64_t ts = ev.timestamp_ms ? ev.timestamp_ms : (_synthetic_ms += 16);
+    const float sx = (ev.fx != 0.0f || ev.fy != 0.0f) ? ev.fx : static_cast<float>(ev.x);
+    const float sy = (ev.fx != 0.0f || ev.fy != 0.0f) ? ev.fy : static_cast<float>(ev.y);
+
+    // Instant touch catch: arrest any active inertial fling or zoom animation immediately
+    _vel_x = _vel_y = 0.0f;
+    _zoom_animating = false;
+
+    auto it = std::find_if(_touches.begin(), _touches.end(), [&](const ActiveTouch& t) { return t.id == ev.finger_id; });
+    if (it == _touches.end()) {
+        _touches.push_back({ev.finger_id, sx, sy, sx, sy, sx, sy, ts, ts});
+    } else {
+        it->start_x = it->cur_x = it->prev_x = sx;
+        it->start_y = it->cur_y = it->prev_y = sy;
+        it->start_ms = it->last_ms = ts;
+    }
+
+    if (_touches.size() == 1) {
+        _touch_dragging = false;
+        _pinch_active = false;
+    } else if (_touches.size() >= 2) {
+        _pinch_active = true;
+        _touch_dragging = true;
+        const auto& a = _touches[0];
+        const auto& b = _touches[1];
+        _pinch_prev_dist = std::max(8.0f, std::hypot(b.cur_x - a.cur_x, b.cur_y - a.cur_y));
+        _pinch_prev_mid_x = (a.cur_x + b.cur_x) * 0.5f;
+        _pinch_prev_mid_y = (a.cur_y + b.cur_y) * 0.5f;
+    }
+
+    if (_layout && _doc && sy >= chrome_height()) {
+        float dx = 0.0f, dy = 0.0f;
+        screen_to_doc(sx, sy, dx, dy);
+        if (Node* hit = const_cast<Node*>(_layout->hit_test(dx, dy))) {
+            _js.dispatch_touch_event(hit, "touchstart", dx, dy, ev.finger_id);
+        }
+    }
+}
+
+void Browser::handle_touch_move(const InputEvent& ev) {
+    const uint64_t ts = ev.timestamp_ms ? ev.timestamp_ms : (_synthetic_ms += 16);
+    const float sx = (ev.fx != 0.0f || ev.fy != 0.0f) ? ev.fx : static_cast<float>(ev.x);
+    const float sy = (ev.fx != 0.0f || ev.fy != 0.0f) ? ev.fy : static_cast<float>(ev.y);
+
+    auto it = std::find_if(_touches.begin(), _touches.end(), [&](const ActiveTouch& t) { return t.id == ev.finger_id; });
+    if (it == _touches.end()) return;
+
+    const float dt = std::clamp(static_cast<float>(ts > it->last_ms ? (ts - it->last_ms) : 16) * 0.001f, 0.004f, 0.1f);
+    it->prev_x = it->cur_x;
+    it->prev_y = it->cur_y;
+    it->cur_x = sx;
+    it->cur_y = sy;
+    it->last_ms = ts;
+
+    if (_touches.size() >= 2) {
+        // Two-finger focal-point pinch-to-zoom + simultaneous two-finger pan
+        _pinch_active = true;
+        _touch_dragging = true;
+        const auto& a = _touches[0];
+        const auto& b = _touches[1];
+        const float dist = std::max(8.0f, std::hypot(b.cur_x - a.cur_x, b.cur_y - a.cur_y));
+        const float mid_x = (a.cur_x + b.cur_x) * 0.5f;
+        const float mid_y = (a.cur_y + b.cur_y) * 0.5f;
+        if (_pinch_prev_dist > 1.0f && _user_scalable) {
+            const float factor = dist / _pinch_prev_dist;
+            float doc_x = 0.0f, doc_y = 0.0f;
+            screen_to_doc(_pinch_prev_mid_x, _pinch_prev_mid_y, doc_x, doc_y);
+            _zoom = std::clamp(_zoom * factor, _zoom_min, _zoom_max);
+            _target_zoom = _zoom;
+            _scroll_x = doc_x - (mid_x - _overscroll_x) / _zoom;
+            _scroll_y = doc_y - (mid_y - chrome_height() - _overscroll_y) / _zoom;
+            _target_scroll_x = _scroll_x;
+            _target_scroll_y = _scroll_y;
+            clamp_scroll();
+            _dirty_chrome = true;
+            _dirty_present = true;
+            sync_js_visual_viewport();
+        }
+        _pinch_prev_dist = dist;
+        _pinch_prev_mid_x = mid_x;
+        _pinch_prev_mid_y = mid_y;
+        return;
+    }
+
+    // Single-finger 1:1 pan + velocity tracking + rubber-band overscroll
+    const float moved_dist = std::hypot(it->cur_x - it->start_x, it->cur_y - it->start_y);
+    if (!_touch_dragging && moved_dist >= 6.0f) {
+        _touch_dragging = true;
+    }
+    if (_touch_dragging) {
+        const float z = std::max(0.1f, _zoom);
+        const float d_css_x = (it->prev_x - it->cur_x) / z;
+        const float d_css_y = (it->prev_y - it->cur_y) / z;
+        if (d_css_y > 0.0f) _scroll_dir = 1;
+        else if (d_css_y < 0.0f) _scroll_dir = -1;
+
+        _scroll_x += d_css_x;
+        _scroll_y += d_css_y;
+        clamp_scroll(true);
+        _target_scroll_x = _scroll_x;
+        _target_scroll_y = _scroll_y;
+
+        // Exponentially smoothed velocity sample for crisp inertial fling on release
+        const float inst_vx = std::clamp(d_css_x / dt, -3500.0f, 3500.0f);
+        const float inst_vy = std::clamp(d_css_y / dt, -3500.0f, 3500.0f);
+        _vel_x = _vel_x * 0.45f + inst_vx * 0.55f;
+        _vel_y = _vel_y * 0.45f + inst_vy * 0.55f;
+        _dirty_present = true;
+        sync_js_visual_viewport();
+    }
+
+    if (_layout && _doc && sy >= chrome_height()) {
+        float dx = 0.0f, dy = 0.0f;
+        screen_to_doc(sx, sy, dx, dy);
+        if (Node* hit = const_cast<Node*>(_layout->hit_test(dx, dy))) {
+            _js.dispatch_touch_event(hit, "touchmove", dx, dy, ev.finger_id);
+        }
+    }
+}
+
+void Browser::handle_touch_up(const InputEvent& ev, bool cancelled) {
+    const uint64_t ts = ev.timestamp_ms ? ev.timestamp_ms : (_synthetic_ms += 16);
+    const float sx = (ev.fx != 0.0f || ev.fy != 0.0f) ? ev.fx : static_cast<float>(ev.x);
+    const float sy = (ev.fx != 0.0f || ev.fy != 0.0f) ? ev.fy : static_cast<float>(ev.y);
+
+    auto it = std::find_if(_touches.begin(), _touches.end(), [&](const ActiveTouch& t) { return t.id == ev.finger_id; });
+    const bool was_single_tap = (!cancelled && !_touch_dragging && !_pinch_active && _touches.size() == 1);
+    if (it != _touches.end()) _touches.erase(it);
+
+    if (_layout && _doc && sy >= chrome_height()) {
+        float dx = 0.0f, dy = 0.0f;
+        screen_to_doc(sx, sy, dx, dy);
+        if (Node* hit = const_cast<Node*>(_layout->hit_test(dx, dy))) {
+            _js.dispatch_touch_event(hit, cancelled ? "touchcancel" : "touchend", dx, dy, ev.finger_id);
+        }
+    }
+
+    if (_touches.size() < 2 && _pinch_active) {
+        _pinch_active = false;
+        _vel_x = _vel_y = 0.0f;
+        // Re-rasterize tiles crisply at settled zoom level once pinch finishes
+        float settled = std::clamp(_zoom, 0.25f, 3.0f);
+        if (std::fabs(settled - _tile_scale) > 0.06f) {
+            _tile_scale = settled;
+            _dirty_present = true;
+        }
+    }
+
+    if (_touches.empty()) {
+        if (was_single_tap) {
+            _vel_x = _vel_y = 0.0f;
+            const bool is_double_tap = (_last_tap_ms > 0 && ts >= _last_tap_ms &&
+                                        (ts - _last_tap_ms) <= 320 &&
+                                        std::hypot(sx - _last_tap_x, sy - _last_tap_y) <= 28.0f &&
+                                        sy >= chrome_height());
+            if (is_double_tap && _user_scalable) {
+                _last_tap_ms = 0;
+                float target = (std::fabs(_zoom - _base_zoom) < 0.15f)
+                    ? std::min(_zoom_max, _base_zoom * 2.0f)
+                    : _base_zoom;
+                zoom_at(target, sx, sy, true);
+            } else {
+                _last_tap_ms = ts;
+                _last_tap_x = sx;
+                _last_tap_y = sy;
+                handle_click(static_cast<int>(std::round(sx)), static_cast<int>(std::round(sy)));
+            }
+        } else if (cancelled) {
+            _vel_x = _vel_y = 0.0f;
+        }
+        _touch_dragging = false;
     }
 }
 
@@ -713,8 +1270,34 @@ bool Browser::handle_event(const InputEvent& ev) {
         if (ev.button == 0) handle_click(ev.x, ev.y);
         break;
     case EventType::MouseWheel:
-        // Smooth scrolling: never rebuilds DisplayList, just eases scroll_y over pre-rendered tiles!
-        scroll_by(-static_cast<float>(ev.wheel_y) * 96.0f, true);
+        if (ev.ctrl) {
+            float factor = (ev.wheel_y > 0) ? 1.15f : (1.0f / 1.15f);
+            float fx = (ev.fx > 0.0f || ev.fy > 0.0f) ? ev.fx : static_cast<float>(_w) * 0.5f;
+            float fy = (ev.fx > 0.0f || ev.fy > 0.0f) ? ev.fy : static_cast<float>(_h) * 0.5f;
+            zoom_at(_zoom * factor, fx, fy, false);
+        } else {
+            // Smooth scrolling: never rebuilds DisplayList, just eases scroll_y over pre-rendered tiles!
+            scroll_by(-static_cast<float>(ev.wheel_y) * (96.0f / std::max(0.25f, _zoom)), true);
+        }
+        break;
+    case EventType::TouchDown:
+        handle_touch_down(ev);
+        break;
+    case EventType::TouchMove:
+        handle_touch_move(ev);
+        break;
+    case EventType::TouchUp:
+        handle_touch_up(ev, false);
+        break;
+    case EventType::TouchCancel:
+        handle_touch_up(ev, true);
+        break;
+    case EventType::PinchZoom:
+        if (_user_scalable && ev.pinch_scale > 0.05f) {
+            float fx = (ev.fx > 0.0f || ev.fy > 0.0f) ? ev.fx : static_cast<float>(_w) * 0.5f;
+            float fy = (ev.fx > 0.0f || ev.fy > 0.0f) ? ev.fy : static_cast<float>(_h) * 0.5f;
+            zoom_at(_zoom * ev.pinch_scale, fx, fy, false);
+        }
         break;
     case EventType::TextInput:
         if (_url_focused) {
@@ -726,6 +1309,12 @@ bool Browser::handle_event(const InputEvent& ev) {
         if (ev.ctrl && ev.key == KeyCode::CharL) {
             _url_focused = true;
             _dirty_chrome = true;
+        } else if (ev.ctrl && ev.key == KeyCode::Plus) {
+            set_zoom(_zoom * 1.2f, true);
+        } else if (ev.ctrl && ev.key == KeyCode::Minus) {
+            set_zoom(_zoom / 1.2f, true);
+        } else if (ev.ctrl && ev.key == KeyCode::Zero) {
+            reset_zoom(true);
         } else if (ev.key == KeyCode::F5) {
             reload();
         } else if (ev.alt && ev.key == KeyCode::Left) {
@@ -746,10 +1335,13 @@ bool Browser::handle_event(const InputEvent& ev) {
                 _dirty_chrome = true;
             }
         } else {
-            if (ev.key == KeyCode::Down) scroll_by(72.0f, true);
-            else if (ev.key == KeyCode::Up) scroll_by(-72.0f, true);
-            else if (ev.key == KeyCode::PageDown) scroll_by(static_cast<float>(_h) * 0.85f, true);
-            else if (ev.key == KeyCode::PageUp) scroll_by(-static_cast<float>(_h) * 0.85f, true);
+            const float step = 72.0f / std::max(0.25f, _zoom);
+            if (ev.key == KeyCode::Down) scroll_by(step, true);
+            else if (ev.key == KeyCode::Up) scroll_by(-step, true);
+            else if (ev.key == KeyCode::Left) scroll_by_2d(-step, 0.0f, true);
+            else if (ev.key == KeyCode::Right) scroll_by_2d(step, 0.0f, true);
+            else if (ev.key == KeyCode::PageDown) scroll_by(static_cast<float>(_h) * 0.85f / std::max(0.25f, _zoom), true);
+            else if (ev.key == KeyCode::PageUp) scroll_by(-static_cast<float>(_h) * 0.85f / std::max(0.25f, _zoom), true);
             else if (ev.key == KeyCode::Home) { _scroll_dir = -1; _target_scroll_y = 0.0f; _dirty_present = true; }
             else if (ev.key == KeyCode::End) { _scroll_dir = 1; _target_scroll_y = _content_h; clamp_scroll(); _dirty_present = true; }
         }
@@ -762,15 +1354,13 @@ bool Browser::handle_event(const InputEvent& ev) {
 
 void Browser::render_software() {
     update();
-    const float chrome_y = _headless ? 0.0f : kChromeHeight;
-    _sw.render_tiled(_tiles, _dl, _fonts, _scroll_y, chrome_y, _scroll_dir);
+    _sw.render_tiled(_tiles, _dl, _fonts, view_transform());
     _dirty_present = false;
 }
 
 void Browser::render_gl(GlRenderer& gl) {
     update();
-    const float chrome_y = _headless ? 0.0f : kChromeHeight;
-    gl.render_tiled(_tiles, _dl, _fonts, _scroll_y, chrome_y, _scroll_dir, _w, _h);
+    gl.render_tiled(_tiles, _dl, _fonts, view_transform(), _w, _h);
     _dirty_present = false;
 }
 

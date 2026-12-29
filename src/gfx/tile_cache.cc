@@ -13,36 +13,43 @@ namespace brwsr {
 
 namespace {
 
-int total_doc_height(const DisplayList& dl) {
+int total_doc_height(const DisplayList& dl, float scale) {
+    float s = std::clamp(scale, 0.2f, 4.0f);
     if (dl.content_height <= 0.0f) return TileCache::kTileHeight;
-    return std::max(1, static_cast<int>(std::ceil(dl.content_height)));
+    return std::max(1, static_cast<int>(std::ceil(dl.content_height * s)));
 }
 
 } // namespace
 
-int TileCache::max_tile_index(const DisplayList& dl) const {
-    const int total_h = total_doc_height(dl);
+int TileCache::to_scale_key(float scale) {
+    return std::max(10, static_cast<int>(std::round(std::clamp(scale, 0.2f, 4.0f) * 100.0f)));
+}
+
+int TileCache::max_tile_index(const DisplayList& dl, float scale) const {
+    const int total_h = total_doc_height(dl, scale);
     return std::max(0, (total_h - 1) / kTileHeight);
 }
 
-int TileCache::tile_height_for(const DisplayList& dl, int tile_index) const {
-    const int total_h = total_doc_height(dl);
+int TileCache::tile_height_for(const DisplayList& dl, int tile_index, float scale) const {
+    const int total_h = total_doc_height(dl, scale);
     const int rem = total_h - tile_index * kTileHeight;
     return std::clamp(rem, 1, kTileHeight);
 }
 
-SurfaceTile* TileCache::find_tile(int tile_index, uint64_t generation, int width) {
+SurfaceTile* TileCache::find_tile(int tile_index, uint64_t generation, int tile_w, float scale) {
+    const int sk = to_scale_key(scale);
     for (auto& t : _tiles) {
-        if (t.index == tile_index && t.generation == generation && t.width == width) {
+        if (t.index == tile_index && t.generation == generation && t.width == tile_w && t.scale_key == sk) {
             return &t;
         }
     }
     return nullptr;
 }
 
-const SurfaceTile* TileCache::find_tile(int tile_index, uint64_t generation, int width) const {
+const SurfaceTile* TileCache::find_tile(int tile_index, uint64_t generation, int tile_w, float scale) const {
+    const int sk = to_scale_key(scale);
     for (const auto& t : _tiles) {
-        if (t.index == tile_index && t.generation == generation && t.width == width) {
+        if (t.index == tile_index && t.generation == generation && t.width == tile_w && t.scale_key == sk) {
             return &t;
         }
     }
@@ -66,8 +73,8 @@ void TileCache::clear() {
     _last_w = 0;
 }
 
-SurfaceTile& TileCache::ensure_tile(const DisplayList& dl, FontEngine& fonts, int width, int tile_index) {
-    if (SurfaceTile* existing = find_tile(tile_index, dl.generation, width)) {
+SurfaceTile& TileCache::ensure_tile(const DisplayList& dl, FontEngine& fonts, int tile_w, int tile_index, float scale) {
+    if (SurfaceTile* existing = find_tile(tile_index, dl.generation, tile_w, scale)) {
         existing->last_used = _frame_tick;
         ++_hits;
         return *existing;
@@ -95,49 +102,56 @@ SurfaceTile& TileCache::ensure_tile(const DisplayList& dl, FontEngine& fonts, in
         }
     }
 
-    const int th = tile_height_for(dl, tile_index);
+    const float s = std::clamp(scale, 0.2f, 4.0f);
+    const int th = tile_height_for(dl, tile_index, s);
     slot->index = tile_index;
-    slot->width = width;
+    slot->width = tile_w;
     slot->height = th;
+    slot->scale = s;
+    slot->scale_key = to_scale_key(s);
     slot->generation = dl.generation;
     slot->last_used = _frame_tick;
     slot->gl_dirty = true;
-    slot->rgba.resize(static_cast<size_t>(width) * static_cast<size_t>(th) * 4);
+    slot->rgba.resize(static_cast<size_t>(tile_w) * static_cast<size_t>(th) * 4);
 
-    SoftwareRenderer::render_band(dl, fonts, slot->rgba.data(), width, th,
-                                  static_cast<float>(tile_index * kTileHeight));
+    const float origin_y_css = static_cast<float>(tile_index * kTileHeight) / s;
+    SoftwareRenderer::render_band(dl, fonts, slot->rgba.data(), tile_w, th, origin_y_css, s);
     return *slot;
 }
 
-void TileCache::prepare(const DisplayList& dl, FontEngine& fonts, int width,
-                        float scroll_y, float view_h, int scroll_dir, int overscan_budget) {
-    if (width <= 0 || view_h <= 0.0f) return;
+void TileCache::prepare(const DisplayList& dl, FontEngine& fonts, int tile_w,
+                        float scroll_y, float view_h, int scroll_dir, int overscan_budget,
+                        float scale) {
+    if (tile_w <= 0 || view_h <= 0.0f) return;
+    const float s = std::clamp(scale, 0.2f, 4.0f);
+    const int sk = to_scale_key(s);
 
-    if (dl.generation != _last_gen || width != _last_w) {
+    if (dl.generation != _last_gen || tile_w != _last_w || sk != _last_scale_key) {
         clear();
         _last_gen = dl.generation;
-        _last_w = width;
+        _last_w = tile_w;
+        _last_scale_key = sk;
     }
 
     // Advance tick by 2 so visible tiles (_frame_tick) strictly outrank
     // same-frame overscan tiles (_frame_tick - 1) during LRU eviction.
     _frame_tick += 2;
 
-    const int max_tile = max_tile_index(dl);
-    const int y0 = std::max(0, static_cast<int>(std::floor(scroll_y)));
-    const int y1 = std::max(y0, static_cast<int>(std::ceil(scroll_y + std::max(1.0f, view_h))) - 1);
+    const int max_tile = max_tile_index(dl, s);
+    const int y0 = std::max(0, static_cast<int>(std::floor(scroll_y * s)));
+    const int y1 = std::max(y0, static_cast<int>(std::ceil((scroll_y + std::max(1.0f, view_h)) * s)) - 1);
     const int first_tile = std::clamp(y0 / kTileHeight, 0, max_tile);
     const int last_tile  = std::clamp(y1 / kTileHeight, first_tile, max_tile);
 
     // Protect all already-cached visible tiles from eviction before rasterizing missing ones.
     for (int idx = first_tile; idx <= last_tile; ++idx) {
-        if (SurfaceTile* t = find_tile(idx, dl.generation, width)) {
+        if (SurfaceTile* t = find_tile(idx, dl.generation, tile_w, s)) {
             t->last_used = _frame_tick;
         }
     }
 
     for (int idx = first_tile; idx <= last_tile; ++idx) {
-        ensure_tile(dl, fonts, width, idx);
+        ensure_tile(dl, fonts, tile_w, idx, s);
     }
 
     if (overscan_budget <= 0) return;
@@ -150,29 +164,33 @@ void TileCache::prepare(const DisplayList& dl, FontEngine& fonts, int width,
     for (int cand : candidates) {
         if (built >= overscan_budget) break;
         if (cand < 0 || cand > max_tile) continue;
-        if (SurfaceTile* existing = find_tile(cand, dl.generation, width)) {
+        if (SurfaceTile* existing = find_tile(cand, dl.generation, tile_w, s)) {
             existing->last_used = _frame_tick - 1;
             continue;
         }
-        SurfaceTile& t = ensure_tile(dl, fonts, width, cand);
+        SurfaceTile& t = ensure_tile(dl, fonts, tile_w, cand, s);
         t.last_used = _frame_tick - 1;
         ++built;
     }
 }
 
-bool TileCache::prerender_one_overscan(const DisplayList& dl, FontEngine& fonts, int width,
-                                       float scroll_y, float view_h, int scroll_dir) {
-    if (width <= 0 || view_h <= 0.0f) return false;
+bool TileCache::prerender_one_overscan(const DisplayList& dl, FontEngine& fonts, int tile_w,
+                                       float scroll_y, float view_h, int scroll_dir,
+                                       float scale) {
+    if (tile_w <= 0 || view_h <= 0.0f) return false;
+    const float s = std::clamp(scale, 0.2f, 4.0f);
+    const int sk = to_scale_key(s);
 
-    if (dl.generation != _last_gen || width != _last_w) {
+    if (dl.generation != _last_gen || tile_w != _last_w || sk != _last_scale_key) {
         clear();
         _last_gen = dl.generation;
-        _last_w = width;
+        _last_w = tile_w;
+        _last_scale_key = sk;
     }
 
-    const int max_tile = max_tile_index(dl);
-    const int y0 = std::max(0, static_cast<int>(std::floor(scroll_y)));
-    const int y1 = std::max(y0, static_cast<int>(std::ceil(scroll_y + std::max(1.0f, view_h))) - 1);
+    const int max_tile = max_tile_index(dl, s);
+    const int y0 = std::max(0, static_cast<int>(std::floor(scroll_y * s)));
+    const int y1 = std::max(y0, static_cast<int>(std::ceil((scroll_y + std::max(1.0f, view_h)) * s)) - 1);
     const int first_tile = std::clamp(y0 / kTileHeight, 0, max_tile);
     const int last_tile  = std::clamp(y1 / kTileHeight, first_tile, max_tile);
 
@@ -182,16 +200,16 @@ bool TileCache::prerender_one_overscan(const DisplayList& dl, FontEngine& fonts,
 
     for (int cand : candidates) {
         if (cand < 0 || cand > max_tile) continue;
-        if (find_tile(cand, dl.generation, width)) continue;
+        if (find_tile(cand, dl.generation, tile_w, s)) continue;
 
         _frame_tick += 2;
         for (int idx = first_tile; idx <= last_tile; ++idx) {
-            if (SurfaceTile* t = find_tile(idx, dl.generation, width)) {
+            if (SurfaceTile* t = find_tile(idx, dl.generation, tile_w, s)) {
                 t->last_used = _frame_tick;
             }
         }
 
-        SurfaceTile& t = ensure_tile(dl, fonts, width, cand);
+        SurfaceTile& t = ensure_tile(dl, fonts, tile_w, cand, s);
         t.last_used = _frame_tick - 1;
         return true;
     }

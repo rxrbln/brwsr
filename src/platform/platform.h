@@ -18,6 +18,11 @@ enum class EventType : uint8_t {
     MouseDown,
     MouseUp,
     MouseWheel,
+    TouchDown,
+    TouchMove,
+    TouchUp,
+    TouchCancel,
+    PinchZoom,
     KeyDown,
     TextInput,
 };
@@ -38,6 +43,9 @@ enum class KeyCode : uint16_t {
     End,
     F5,
     CharL,
+    Plus,
+    Minus,
+    Zero,
 };
 
 struct InputEvent {
@@ -45,6 +53,10 @@ struct InputEvent {
     int       x = 0, y = 0;
     int       button = 0;  // 0=left, 1=right, 2=middle
     int       wheel_y = 0;
+    int64_t   finger_id = 0;
+    float     fx = 0.0f, fy = 0.0f; // subpixel touch / pinch focal coordinates in window px
+    float     pinch_scale = 1.0f;   // relative zoom factor for PinchZoom
+    uint64_t  timestamp_ms = 0;
     KeyCode   key = KeyCode::Unknown;
     bool      ctrl = false;
     bool      alt = false;

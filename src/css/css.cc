@@ -231,7 +231,8 @@ ComplexSelector parse_complex_selector(std::string_view raw) {
     return cs;
 }
 
-bool eval_media_feature(std::string_view cond, float vw, float vh) {
+bool eval_media_feature(std::string_view cond, const MediaEnv& env) {
+    const float vw = env.vw, vh = env.vh;
     cond = trim_view(cond);
     if (cond.empty()) return true;
     while (cond.size() >= 2 && cond.front() == '(' && cond.back() == ')') {
@@ -256,11 +257,11 @@ bool eval_media_feature(std::string_view cond, float vw, float vh) {
         return std::string_view::npos;
     };
     if (size_t p = find_top_kw(cond, " or "); p != std::string_view::npos)
-        return eval_media_feature(cond.substr(0, p), vw, vh) || eval_media_feature(cond.substr(p + 4), vw, vh);
+        return eval_media_feature(cond.substr(0, p), env) || eval_media_feature(cond.substr(p + 4), env);
     if (size_t p = find_top_kw(cond, " and "); p != std::string_view::npos)
-        return eval_media_feature(cond.substr(0, p), vw, vh) && eval_media_feature(cond.substr(p + 5), vw, vh);
+        return eval_media_feature(cond.substr(0, p), env) && eval_media_feature(cond.substr(p + 5), env);
     if (cond.size() > 4 && cond.substr(0, 4) == "not ")
-        return !eval_media_feature(cond.substr(4), vw, vh);
+        return !eval_media_feature(cond.substr(4), env);
 
     auto parse_mq_px = [](std::string_view v, float& px) -> bool {
         v = trim_view(v);
@@ -278,6 +279,15 @@ bool eval_media_feature(std::string_view cond, float vw, float vh) {
         out = a / b;
         return true;
     };
+    auto parse_dppx = [](std::string_view v, float& out) -> bool {
+        v = trim_view(v);
+        float num = 0.0f;
+        if (!parse_float(v, num)) return false;
+        if (v.find("dpi") != std::string_view::npos) { out = num / 96.0f; return true; }
+        if (v.find("dpcm") != std::string_view::npos) { out = num / 37.7952756f; return true; }
+        out = num;
+        return true;
+    };
 
     size_t colon = cond.find(':');
     if (colon != std::string_view::npos) {
@@ -292,12 +302,33 @@ bool eval_media_feature(std::string_view cond, float vw, float vh) {
         if (feat == "height" || feat == "block-size") return !parse_mq_px(val, px) || std::fabs(vh - px) < 0.5f;
         if (feat == "min-aspect-ratio") { float r = 0; return !parse_ratio(val, r) || (vw / std::max(1.0f, vh)) >= r; }
         if (feat == "max-aspect-ratio") { float r = 0; return !parse_ratio(val, r) || (vw / std::max(1.0f, vh)) <= r; }
+        if (feat == "min-resolution" || feat == "-webkit-min-device-pixel-ratio") {
+            float dp = 1.0f;
+            return !parse_dppx(val, dp) || env.dpr + 1e-4f >= dp;
+        }
+        if (feat == "max-resolution" || feat == "-webkit-max-device-pixel-ratio") {
+            float dp = 1.0f;
+            return !parse_dppx(val, dp) || env.dpr - 1e-4f <= dp;
+        }
+        if (feat == "resolution" || feat == "-webkit-device-pixel-ratio") {
+            float dp = 1.0f;
+            return !parse_dppx(val, dp) || std::fabs(env.dpr - dp) < 0.05f;
+        }
         if (feat == "prefers-color-scheme") return val == "light";
         if (feat == "prefers-contrast") return val != "more" && val != "high" && val != "custom";
         if (feat == "forced-colors") return val != "active";
         if (feat == "prefers-reduced-motion") return val != "reduce";
-        if (feat == "hover" || feat == "any-hover") return val != "none";
-        if (feat == "pointer" || feat == "any-pointer") return val != "coarse" && val != "none";
+        if (feat == "hover" || feat == "any-hover") {
+            if (val == "none") return env.coarse_pointer;
+            if (val == "hover") return !env.coarse_pointer;
+            return !env.coarse_pointer;
+        }
+        if (feat == "pointer" || feat == "any-pointer") {
+            if (val == "coarse") return env.coarse_pointer;
+            if (val == "fine") return !env.coarse_pointer;
+            if (val == "none") return false;
+            return true;
+        }
         if (feat == "orientation") {
             bool landscape = vw >= vh;
             if (val == "portrait") return !landscape;
@@ -327,6 +358,10 @@ bool eval_media_feature(std::string_view cond, float vw, float vh) {
         auto resolve_dim = [&](std::string_view t, float& out) -> bool {
             if (t == "width" || t == "inline-size") { out = vw; return true; }
             if (t == "height" || t == "block-size") { out = vh; return true; }
+            if (t == "resolution") { out = env.dpr; return true; }
+            if (t.find("dppx") != std::string_view::npos || t.find("dpi") != std::string_view::npos ||
+                t.find("dpcm") != std::string_view::npos || (!t.empty() && t.back() == 'x'))
+                return parse_dppx(t, out);
             return parse_mq_px(t, out);
         };
         float a = 0.0f, b = 0.0f;
@@ -349,14 +384,15 @@ bool eval_media_feature(std::string_view cond, float vw, float vh) {
         if (f == "inverted-colors" || f == "monochrome" || f == "grid" ||
             f == "forced-colors" || f == "prefers-reduced-motion" || f == "prefers-contrast")
             return false;
-        if (f == "color" || f == "hover" || f == "any-hover" || f == "pointer" ||
-            f == "any-pointer" || f == "scripting" || f == "width" || f == "height")
+        if (f == "hover" || f == "any-hover") return !env.coarse_pointer;
+        if (f == "color" || f == "pointer" || f == "any-pointer" ||
+            f == "scripting" || f == "width" || f == "height")
             return true;
     }
     return true;
 }
 
-bool eval_media_clause(std::string_view clause, float vw, float vh) {
+bool eval_media_clause(std::string_view clause, const MediaEnv& env) {
     std::string low = ascii_lower(trim_view(clause));
     if (low.empty() || low == "all" || low == "screen") return true;
     bool negate = false;
@@ -384,7 +420,7 @@ bool eval_media_clause(std::string_view clause, float vw, float vh) {
         }
         std::string_view cond = trim_view(std::string_view(low).substr(pos + 1, end - pos - 2));
         pos = end;
-        if (!eval_media_feature(cond, vw, vh)) result = false;
+        if (!eval_media_feature(cond, env)) result = false;
     }
     return negate ? !result : result;
 }
@@ -456,15 +492,15 @@ bool eval_supports_condition(std::string_view cond) {
 }
 
 // CSS Containment L3: evaluate @container size queries against viewport dimensions
-bool eval_container_query(std::string_view query, float vw, float vh) {
+bool eval_container_query(std::string_view query, const MediaEnv& env) {
     std::string low = ascii_lower(trim_view(query));
     if (low.empty()) return true;
     size_t lp = low.find('(');
     if (lp == std::string::npos) return true;
     std::string_view prefix = trim_view(std::string_view(low).substr(0, lp));
     if (prefix.rfind("not", 0) == 0 && (prefix.size() == 3 || is_ascii_space(prefix[3])))
-        return eval_media_feature(low, vw, vh);
-    return eval_media_feature(std::string_view(low).substr(lp), vw, vh);
+        return eval_media_feature(low, env);
+    return eval_media_feature(std::string_view(low).substr(lp), env);
 }
 
 std::string expand_nested_selector(std::string_view parent_sel, std::string_view sub_sel) {
@@ -508,7 +544,7 @@ std::string expand_nested_selector(std::string_view parent_sel, std::string_view
 }
 
 void parse_style_block(std::string_view sel_text, std::string_view decl_text,
-                       Stylesheet& sheet, uint32_t& order, float vw, float vh, int depth) {
+                       Stylesheet& sheet, uint32_t& order, const MediaEnv& env, int depth) {
     if (depth > 8) return;
     std::string flat_decls;
     std::vector<std::pair<std::string, std::string>> nested_rules;
@@ -550,13 +586,13 @@ void parse_style_block(std::string_view sel_text, std::string_view decl_text,
                 if (!nsel.empty() && nsel[0] != '@') {
                     nested_rules.emplace_back(expand_nested_selector(sel_text, nsel), std::string(nbody));
                 } else if (ascii_istarts_with(nsel, "@media")) {
-                    if (eval_media_query(nsel.substr(6), vw, vh))
+                    if (eval_media_query(nsel.substr(6), env))
                         nested_rules.emplace_back(std::string(sel_text), std::string(nbody));
                 } else if (ascii_istarts_with(nsel, "@supports")) {
                     if (eval_supports_condition(nsel.substr(9)))
                         nested_rules.emplace_back(std::string(sel_text), std::string(nbody));
                 } else if (ascii_istarts_with(nsel, "@container")) {
-                    if (eval_container_query(nsel.substr(10), vw, vh))
+                    if (eval_container_query(nsel.substr(10), env))
                         nested_rules.emplace_back(std::string(sel_text), std::string(nbody));
                 }
             } else {
@@ -575,10 +611,10 @@ void parse_style_block(std::string_view sel_text, std::string_view decl_text,
         sheet.rules.push_back(std::move(rule));
 
     for (const auto& nr : nested_rules)
-        parse_style_block(nr.first, nr.second, sheet, order, vw, vh, depth + 1);
+        parse_style_block(nr.first, nr.second, sheet, order, env, depth + 1);
 }
 
-void parse_rules_into(std::string_view s, Stylesheet& sheet, uint32_t& order, float vw, float vh, int depth = 0) {
+void parse_rules_into(std::string_view s, Stylesheet& sheet, uint32_t& order, const MediaEnv& env, int depth = 0) {
     if (depth > 8) return;
     size_t i = 0, n = s.size();
     while (i < n) {
@@ -613,16 +649,16 @@ void parse_rules_into(std::string_view s, Stylesheet& sheet, uint32_t& order, fl
             }
             std::string_view body = s.substr(body_start, (i > body_start ? i - body_start - 1 : 0));
             if (ascii_istarts_with(prelude, "@media")) {
-                if (eval_media_query(prelude.substr(6), vw, vh))
-                    parse_rules_into(body, sheet, order, vw, vh, depth + 1);
+                if (eval_media_query(prelude.substr(6), env))
+                    parse_rules_into(body, sheet, order, env, depth + 1);
             } else if (ascii_istarts_with(prelude, "@layer")) {
-                parse_rules_into(body, sheet, order, vw, vh, depth + 1);
+                parse_rules_into(body, sheet, order, env, depth + 1);
             } else if (ascii_istarts_with(prelude, "@supports")) {
                 if (eval_supports_condition(prelude.substr(9)))
-                    parse_rules_into(body, sheet, order, vw, vh, depth + 1);
+                    parse_rules_into(body, sheet, order, env, depth + 1);
             } else if (ascii_istarts_with(prelude, "@container")) {
-                if (eval_container_query(prelude.substr(10), vw, vh))
-                    parse_rules_into(body, sheet, order, vw, vh, depth + 1);
+                if (eval_container_query(prelude.substr(10), env))
+                    parse_rules_into(body, sheet, order, env, depth + 1);
             }
             continue;
         }
@@ -652,7 +688,7 @@ void parse_rules_into(std::string_view s, Stylesheet& sheet, uint32_t& order, fl
             else if (c == '}') --bd;
         }
         std::string_view decl_text = s.substr(body_start, (i > body_start ? i - body_start - 1 : 0));
-        parse_style_block(sel_text, decl_text, sheet, order, vw, vh, depth);
+        parse_style_block(sel_text, decl_text, sheet, order, env, depth);
     }
 }
 
@@ -916,7 +952,7 @@ void qsa_rec(Node* n, const std::vector<ComplexSelector>& sels, std::vector<Node
 
 } // namespace
 
-bool eval_media_query(std::string_view mq, float vw, float vh) {
+bool eval_media_query(std::string_view mq, const MediaEnv& env) {
     if (trim_view(mq).empty()) return true;
     // Comma-separated OR list of media queries
     size_t i = 0, n = mq.size(), start = 0;
@@ -927,12 +963,16 @@ bool eval_media_query(std::string_view mq, float vw, float vh) {
             else if (mq[i] == ')' && paren > 0) --paren;
         }
         if (i == n || (mq[i] == ',' && paren == 0)) {
-            if (eval_media_clause(mq.substr(start, i - start), vw, vh)) return true;
+            if (eval_media_clause(mq.substr(start, i - start), env)) return true;
             start = i + 1;
         }
         ++i;
     }
     return false;
+}
+
+bool eval_media_query(std::string_view mq, float vw, float vh) {
+    return eval_media_query(mq, MediaEnv{vw, vh, 1.0f, false});
 }
 
 std::vector<ComplexSelector> parse_selector_list(std::string_view input) {
@@ -1004,12 +1044,16 @@ std::vector<Declaration> parse_inline_style(std::string_view decls) {
     return out;
 }
 
-Stylesheet parse_css(std::string_view css, float viewport_w, float viewport_h) {
+Stylesheet parse_css(std::string_view css, const MediaEnv& env) {
     Stylesheet sheet;
     std::string clean = strip_comments(css);
     uint32_t order = 0;
-    parse_rules_into(clean, sheet, order, viewport_w, viewport_h);
+    parse_rules_into(clean, sheet, order, env);
     return sheet;
+}
+
+Stylesheet parse_css(std::string_view css, float viewport_w, float viewport_h) {
+    return parse_css(css, MediaEnv{viewport_w, viewport_h, 1.0f, false});
 }
 
 bool matches_selector(const Node* node, const ComplexSelector& sel) {

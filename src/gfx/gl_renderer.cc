@@ -581,6 +581,16 @@ void GlRenderer::render(const DisplayList& dl, FontEngine& fonts, int vw, int vh
 void GlRenderer::render_tiled(TileCache& cache, const DisplayList& dl, FontEngine& fonts,
                               float scroll_y, float chrome_y, int scroll_dir,
                               int vw, int vh) {
+    ViewTransform vt;
+    vt.scroll_y = scroll_y;
+    vt.chrome_y = chrome_y;
+    vt.scroll_dir = scroll_dir;
+    vt.layout_w = static_cast<float>(vw);
+    render_tiled(cache, dl, fonts, vt, vw, vh);
+}
+
+void GlRenderer::render_tiled(TileCache& cache, const DisplayList& dl, FontEngine& fonts,
+                              const ViewTransform& vt, int vw, int vh) {
 #ifdef BRWSR_HAS_GL
     if (vw <= 0 || vh <= 0) return;
     if (!_impl->ready && !init()) return;
@@ -595,27 +605,39 @@ void GlRenderer::render_tiled(TileCache& cache, const DisplayList& dl, FontEngin
         }
     }
 
-    // 2. Prepare visible + overscan tiles
-    const float page_h = std::max(1.0f, static_cast<float>(vh) - chrome_y);
-    cache.prepare(dl, fonts, vw, scroll_y, page_h, scroll_dir, 1);
+    // 2. Prepare visible + overscan tiles at steady tile_scale (zero re-rasterization during active pinch!)
+    const float zoom = std::clamp(vt.zoom, 0.2f, 6.0f);
+    const float tscale = std::clamp(vt.tile_scale, 0.2f, 4.0f);
+    const float layout_w = (vt.layout_w > 0.0f) ? vt.layout_w : static_cast<float>(vw);
+    const int tile_w = std::max(1, static_cast<int>(std::ceil(layout_w * tscale)));
+    const float page_h = std::max(1.0f, static_cast<float>(vh) - vt.chrome_y);
+    const float vis_css_h = page_h / zoom;
+    const int overscan_budget = (std::fabs(zoom - tscale) > 0.01f) ? 0 : 1;
+    cache.prepare(dl, fonts, tile_w, vt.scroll_y, vis_css_h, vt.scroll_dir, overscan_budget, tscale);
 
     // 3. Frame setup (ortho, blend, clear)
     _impl->begin_frame(dl.clear_color, vw, vh);
 
-    // 4. Clip page area and composite visible tiles with sub-pixel floating-point Y
-    const Rect page_clip{0.0f, chrome_y, static_cast<float>(vw), page_h};
+    // 4. Clip page area and composite hardware-scaled tiles with sub-pixel precision
+    const Rect page_clip{0.0f, vt.chrome_y, static_cast<float>(vw), page_h};
     _impl->apply_scissor(page_clip, vw, vh);
 
-    const int first_tile = std::max(0, static_cast<int>(std::floor(scroll_y / static_cast<float>(TileCache::kTileHeight))));
-    const int last_tile = std::max(first_tile, static_cast<int>(std::floor((scroll_y + page_h) / static_cast<float>(TileCache::kTileHeight))));
+    const float css_y0 = vt.scroll_y - std::max(0.0f, vt.overscroll_y) / zoom;
+    const float css_y1 = vt.scroll_y + (page_h - std::min(0.0f, vt.overscroll_y)) / zoom;
+    const int first_tile = std::max(0, static_cast<int>(std::floor(css_y0 * tscale / static_cast<float>(TileCache::kTileHeight))));
+    const int last_tile = std::max(first_tile, static_cast<int>(std::floor(css_y1 * tscale / static_cast<float>(TileCache::kTileHeight))));
+    const float draw_scale = zoom / tscale;
+    const float tx0 = vt.overscroll_x - vt.scroll_x * zoom;
 
     for (int t = first_tile; t <= last_tile; ++t) {
-        SurfaceTile* tile = cache.find_tile(t, dl.generation, vw);
+        SurfaceTile* tile = cache.find_tile(t, dl.generation, tile_w, tscale);
         if (!tile || tile->rgba.empty() || tile->width <= 0 || tile->height <= 0) continue;
 
-        float ty = chrome_y + static_cast<float>(t * TileCache::kTileHeight) - scroll_y;
-        float th = static_cast<float>(tile->height);
-        if (ty + th <= chrome_y || ty >= chrome_y + page_h) continue;
+        float doc_y_css = static_cast<float>(t * TileCache::kTileHeight) / tscale;
+        float ty = vt.chrome_y + vt.overscroll_y + (doc_y_css - vt.scroll_y) * zoom;
+        float tw = static_cast<float>(tile->width) * draw_scale;
+        float th = static_cast<float>(tile->height) * draw_scale;
+        if (ty + th <= vt.chrome_y || ty >= vt.chrome_y + page_h) continue;
 
         if (tile->gl_tex_id == 0) {
             GLuint tid = 0;
@@ -646,14 +668,26 @@ void GlRenderer::render_tiled(TileCache& cache, const DisplayList& dl, FontEngin
         }
 
         _impl->batch.set_tex(static_cast<GLuint>(tile->gl_tex_id));
-        _impl->batch.push_quad(0.0f, ty, static_cast<float>(tile->width), ty + th,
+        _impl->batch.push_quad(tx0, ty, tx0 + tw, ty + th,
                                0.0f, 0.0f, 1.0f, 1.0f,
                                255, 255, 255, 255);
     }
     _impl->batch.flush();
 
-    // 5. Render position:fixed overlays shifted by +chrome_y clipped to page area
-    _impl->render_cmds(dl.fixed_cmds, fonts, chrome_y, page_clip, vw, vh);
+    // 5. Render position:fixed overlays scaled & shifted by visual viewport
+    if (std::fabs(zoom - 1.0f) > 1e-3f || std::fabs(vt.scroll_x) > 0.25f ||
+        std::fabs(vt.overscroll_x) > 0.25f || std::fabs(vt.overscroll_y) > 0.25f) {
+        glMatrixMode(GL_MODELVIEW);
+        glPushMatrix();
+        glTranslatef(vt.overscroll_x - vt.scroll_x * zoom, vt.chrome_y + vt.overscroll_y, 0.0f);
+        glScalef(zoom, zoom, 1.0f);
+        _impl->render_cmds(dl.fixed_cmds, fonts, 0.0f,
+                           {0.0f, 0.0f, layout_w, vis_css_h + 100.0f}, vw, vh);
+        _impl->batch.flush();
+        glPopMatrix();
+    } else {
+        _impl->render_cmds(dl.fixed_cmds, fonts, vt.chrome_y, page_clip, vw, vh);
+    }
 
     // 6. Render browser chrome shifted by 0 clipped to full viewport
     const Rect full_clip{0.0f, 0.0f, static_cast<float>(vw), static_cast<float>(vh)};
@@ -662,8 +696,7 @@ void GlRenderer::render_tiled(TileCache& cache, const DisplayList& dl, FontEngin
     _impl->end_frame();
 #else
     (void)cache; (void)dl; (void)fonts;
-    (void)scroll_y; (void)chrome_y; (void)scroll_dir;
-    (void)vw; (void)vh;
+    (void)vt; (void)vw; (void)vh;
 #endif
 }
 

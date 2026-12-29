@@ -12,10 +12,24 @@
 
 namespace brwsr {
 
+struct ViewTransform {
+    float scroll_x = 0.0f;      // visual viewport left in layout CSS px
+    float scroll_y = 0.0f;      // visual viewport top in layout CSS px
+    float zoom = 1.0f;          // current visual zoom scale (CSS px -> window px)
+    float tile_scale = 1.0f;    // rasterization scale of cached tiles (kept steady during active pinch!)
+    float layout_w = 0.0f;      // layout viewport width in CSS px (0 = window width)
+    float overscroll_x = 0.0f;  // rubber-band horizontal offset in window px
+    float overscroll_y = 0.0f;  // rubber-band vertical offset in window px
+    float chrome_y = 0.0f;      // browser toolbar height in window px
+    int   scroll_dir = 1;       // +1 down, -1 up
+};
+
 struct SurfaceTile {
-    int      index = -1;            // vertical tile index (doc_y = index * kTileHeight)
-    int      width = 0;
-    int      height = 0;            // <= kTileHeight
+    int      index = -1;            // vertical tile index (tile_y_px = index * kTileHeight)
+    int      width = 0;             // physical pixel width of this tile
+    int      height = 0;            // physical pixel height <= kTileHeight
+    int      scale_key = 100;       // round(tile_scale * 100)
+    float    scale = 1.0f;
     uint64_t generation = 0;        // DisplayList::generation this tile matches
     uint64_t last_used = 0;         // LRU frame counter
     std::vector<uint8_t> rgba;      // byte-order RGBA8 backing buffer (big-endian safe)
@@ -30,19 +44,19 @@ public:
     static constexpr int kTileHeight = 512;
     static constexpr int kMaxTiles = 12; // up to 6,144px pre-rendered vertically
 
-    // Prepare all visible tiles for [scroll_y, scroll_y + view_h] and optionally
-    // pre-render up to `overscan_budget` adjacent off-screen tiles biased toward `scroll_dir` (+1/-1).
-    void prepare(const DisplayList& dl, FontEngine& fonts, int width,
-                 float scroll_y, float view_h, int scroll_dir, int overscan_budget = 1);
+    // Prepare all visible tiles for [scroll_y, scroll_y + view_h] (in layout CSS px) at `scale`.
+    void prepare(const DisplayList& dl, FontEngine& fonts, int tile_w,
+                 float scroll_y, float view_h, int scroll_dir, int overscan_budget = 1,
+                 float scale = 1.0f);
 
     // Pre-render 1 missing overscan tile (within +-2 tiles of viewport) during idle frames.
-    // Returns true if a tile was rasterized.
-    bool prerender_one_overscan(const DisplayList& dl, FontEngine& fonts, int width,
-                                float scroll_y, float view_h, int scroll_dir);
+    bool prerender_one_overscan(const DisplayList& dl, FontEngine& fonts, int tile_w,
+                                float scroll_y, float view_h, int scroll_dir,
+                                float scale = 1.0f);
 
-    // Lookup an already-rasterized tile valid for `dl.generation` and `width`.
-    SurfaceTile* find_tile(int tile_index, uint64_t generation, int width);
-    const SurfaceTile* find_tile(int tile_index, uint64_t generation, int width) const;
+    // Lookup an already-rasterized tile valid for `dl.generation`, `tile_w`, and `scale`.
+    SurfaceTile* find_tile(int tile_index, uint64_t generation, int tile_w, float scale = 1.0f);
+    const SurfaceTile* find_tile(int tile_index, uint64_t generation, int tile_w, float scale = 1.0f) const;
 
     // Collect GL texture IDs freed by eviction/invalidation so GlRenderer can glDeleteTextures.
     void take_retired_gl_textures(std::vector<uint32_t>& out);
@@ -56,15 +70,17 @@ public:
     size_t   tile_count() const { return _tiles.size(); }
 
 private:
-    SurfaceTile& ensure_tile(const DisplayList& dl, FontEngine& fonts, int width, int tile_index);
-    int tile_height_for(const DisplayList& dl, int tile_index) const;
-    int max_tile_index(const DisplayList& dl) const;
+    static int to_scale_key(float scale);
+    SurfaceTile& ensure_tile(const DisplayList& dl, FontEngine& fonts, int tile_w, int tile_index, float scale);
+    int tile_height_for(const DisplayList& dl, int tile_index, float scale) const;
+    int max_tile_index(const DisplayList& dl, float scale) const;
 
     std::vector<SurfaceTile> _tiles;
     std::vector<uint32_t>    _retired_gl_textures;
     uint64_t _frame_tick = 0;
     uint64_t _last_gen = 0;
     int      _last_w = 0;
+    int      _last_scale_key = 100;
     uint64_t _hits = 0;
     uint64_t _misses = 0;
 };

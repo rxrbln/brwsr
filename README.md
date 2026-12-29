@@ -48,9 +48,12 @@ make USE_SDL2=0 USE_GL=0 USE_FREETYPE=0 USE_OPENSSL=0 USE_RIVR_JS=0
 ```sh
 build/brwsr                                    # Open built-in about:home interactive window
 build/brwsr https://example.com                # Browse a URL
+build/brwsr --mobile https://www.apple.com/    # Smartphone profile (390x844, DPR 2, coarse touch, mobile UA)
+build/brwsr --tablet https://www.apple.com/    # Tablet profile (820x1180, DPR 2, coarse touch, tablet UA)
 build/brwsr --sw about:home                    # Force software 2D rasterizer
 build/brwsr --headless --dump-png out.png https://slashdot.org/
 build/brwsr --width 1280 --height 900 --scroll-y 420 --dump-png out.png https://github.com/rxrbln
+build/brwsr --headless --mobile --zoom 2.0 --scroll-x 40 --scroll-y 80 --dump-png out.png https://www.apple.com/
 build/brwsr --width 1280 --height 900 --dump-layout https://github.com/rxrbln
 build/brwsr --headless --dump-ppm out.ppm      # Headless render to PPM image
 build/brwsr --size 1024x768 --dump-bmp out.bmp about:home

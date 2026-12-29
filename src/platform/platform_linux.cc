@@ -130,7 +130,38 @@ void PlatformWindow::poll_events(std::vector<InputEvent>& out) {
         case SDL_MOUSEWHEEL:
             ie.type = EventType::MouseWheel;
             ie.wheel_y = ev.wheel.y;
+            ie.ctrl = (SDL_GetModState() & KMOD_CTRL) != 0;
+            SDL_GetMouseState(&ie.x, &ie.y);
+            ie.fx = static_cast<float>(ie.x);
+            ie.fy = static_cast<float>(ie.y);
+            ie.timestamp_ms = ev.wheel.timestamp;
             out.push_back(ie);
+            break;
+        case SDL_FINGERDOWN:
+        case SDL_FINGERMOTION:
+        case SDL_FINGERUP:
+            ie.type = (ev.type == SDL_FINGERDOWN) ? EventType::TouchDown
+                    : (ev.type == SDL_FINGERMOTION) ? EventType::TouchMove
+                    : EventType::TouchUp;
+            ie.finger_id = static_cast<int64_t>(ev.tfinger.fingerId);
+            ie.fx = ev.tfinger.x * static_cast<float>(_impl->w);
+            ie.fy = ev.tfinger.y * static_cast<float>(_impl->h);
+            ie.x = static_cast<int>(ie.fx);
+            ie.y = static_cast<int>(ie.fy);
+            ie.timestamp_ms = ev.tfinger.timestamp;
+            out.push_back(ie);
+            break;
+        case SDL_MULTIGESTURE:
+            if (ev.mgesture.numFingers >= 2 && (ev.mgesture.dDist > 1e-4f || ev.mgesture.dDist < -1e-4f)) {
+                ie.type = EventType::PinchZoom;
+                ie.fx = ev.mgesture.x * static_cast<float>(_impl->w);
+                ie.fy = ev.mgesture.y * static_cast<float>(_impl->h);
+                ie.x = static_cast<int>(ie.fx);
+                ie.y = static_cast<int>(ie.fy);
+                ie.pinch_scale = 1.0f + ev.mgesture.dDist * 2.5f;
+                ie.timestamp_ms = ev.mgesture.timestamp;
+                out.push_back(ie);
+            }
             break;
         case SDL_TEXTINPUT:
             ie.type = EventType::TextInput;
@@ -156,6 +187,13 @@ void PlatformWindow::poll_events(std::vector<InputEvent>& out) {
             case SDLK_END:       ie.key = KeyCode::End; break;
             case SDLK_F5:        ie.key = KeyCode::F5; break;
             case SDLK_l:         ie.key = KeyCode::CharL; break;
+            case SDLK_PLUS:
+            case SDLK_EQUALS:
+            case SDLK_KP_PLUS:   ie.key = KeyCode::Plus; break;
+            case SDLK_MINUS:
+            case SDLK_KP_MINUS:  ie.key = KeyCode::Minus; break;
+            case SDLK_0:
+            case SDLK_KP_0:      ie.key = KeyCode::Zero; break;
             default: break;
             }
             out.push_back(ie);

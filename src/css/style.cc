@@ -1052,13 +1052,13 @@ struct MatchedDecl {
 
 using ShadowSheetCache = std::unordered_map<std::string, Stylesheet>;
 
-void collect_shadow_styles(const Node* host, ShadowSheetCache& cache, float vw, float vh,
+void collect_shadow_styles(const Node* host, ShadowSheetCache& cache, const MediaEnv& env,
                            std::vector<const Stylesheet*>& out_sheets) {
     if (!host) return;
     auto add_css = [&](const std::string& css) {
         if (css.empty()) return;
         auto it = cache.find(css);
-        if (it == cache.end()) it = cache.emplace(css, parse_css(css, vw, vh)).first;
+        if (it == cache.end()) it = cache.emplace(css, parse_css(css, env)).first;
         out_sheets.push_back(&it->second);
     };
     if (host->shadow_root) {
@@ -1071,9 +1071,10 @@ void collect_shadow_styles(const Node* host, ShadowSheetCache& cache, float vw, 
 
 void compute_rec(const Node* node, const ComputedStyle* parent, float root_font,
                  const std::vector<const Stylesheet*>& sheets, StyleMap& out,
-                 float vw, float vh, ShadowSheetCache& shadow_cache,
+                 const MediaEnv& env, ShadowSheetCache& shadow_cache,
                  const Node* shadow_host = nullptr,
                  const std::vector<const Stylesheet*>* parent_shadow_sheets = nullptr) {
+    const float vw = env.vw, vh = env.vh;
     ComputedStyle st;
     if (parent) {
         st.color = parent->color;
@@ -1094,7 +1095,7 @@ void compute_rec(const Node* node, const ComputedStyle* parent, float root_font,
 
     std::vector<const Stylesheet*> own_shadow_sheets;
     if (node->is_element() && (node->shadow_root || !node->shadow_css.empty())) {
-        collect_shadow_styles(node, shadow_cache, vw, vh, own_shadow_sheets);
+        collect_shadow_styles(node, shadow_cache, env, own_shadow_sheets);
     }
 
     if (node->is_element()) {
@@ -1282,12 +1283,12 @@ void compute_rec(const Node* node, const ComputedStyle* parent, float root_font,
         if (!sheets.empty()) scoped.push_back(sheets[0]); // UA stylesheet
         for (const Stylesheet* ss : own_shadow_sheets) scoped.push_back(ss);
         for (const auto& ch : node->shadow_root->children)
-            compute_rec(ch.get(), self_st, root_font, scoped, out, vw, vh, shadow_cache, node, nullptr);
+            compute_rec(ch.get(), self_st, root_font, scoped, out, env, shadow_cache, node, nullptr);
     }
 
     const std::vector<const Stylesheet*>* child_slotted = own_shadow_sheets.empty() ? nullptr : &own_shadow_sheets;
     for (const auto& ch : node->children)
-        compute_rec(ch.get(), self_st, root_font, sheets, out, vw, vh, shadow_cache, shadow_host, child_slotted);
+        compute_rec(ch.get(), self_st, root_font, sheets, out, env, shadow_cache, shadow_host, child_slotted);
 }
 
 } // namespace
@@ -1332,7 +1333,7 @@ const Stylesheet& default_ua_stylesheet() {
 }
 
 StyleMap compute_styles(const Document& doc, const std::vector<Stylesheet>& author_sheets,
-                        float viewport_w, float viewport_h) {
+                        const MediaEnv& env) {
     std::vector<const Stylesheet*> all;
     all.reserve(1 + author_sheets.size());
     all.push_back(&default_ua_stylesheet());
@@ -1340,8 +1341,13 @@ StyleMap compute_styles(const Document& doc, const std::vector<Stylesheet>& auth
 
     StyleMap out;
     ShadowSheetCache shadow_cache;
-    if (doc.root) compute_rec(doc.root.get(), nullptr, 16.0f, all, out, viewport_w, viewport_h, shadow_cache);
+    if (doc.root) compute_rec(doc.root.get(), nullptr, 16.0f, all, out, env, shadow_cache);
     return out;
+}
+
+StyleMap compute_styles(const Document& doc, const std::vector<Stylesheet>& author_sheets,
+                        float viewport_w, float viewport_h) {
+    return compute_styles(doc, author_sheets, MediaEnv{viewport_w, viewport_h, 1.0f, false});
 }
 
 } // namespace brwsr

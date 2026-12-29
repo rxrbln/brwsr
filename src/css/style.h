@@ -197,6 +197,8 @@ using StyleMap = std::unordered_map<const Node*, ComputedStyle>;
 
 const Stylesheet& default_ua_stylesheet();
 StyleMap compute_styles(const Document& doc, const std::vector<Stylesheet>& author_sheets,
+                        const MediaEnv& env);
+StyleMap compute_styles(const Document& doc, const std::vector<Stylesheet>& author_sheets,
                         float viewport_w, float viewport_h);
 
 } // namespace brwsr

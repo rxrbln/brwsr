@@ -51,6 +51,8 @@ struct DomBridge {
     std::string url;
     std::string current_module_url;
     int         vw = 1280, vh = 800;
+    float       dpr = 1.0f;
+    bool        coarse_pointer = false;
     int         dispatch_depth = 0;
     int         module_load_count = 0;
     int         http_fetch_count = 0;
@@ -2221,19 +2223,23 @@ constexpr const char* kWebApiPrelude = R"JS(
   };
 
   // --- navigator ---
-  const _ua = 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36 brwsr/1.0';
+  const _dpr = (typeof G.__brwsr_dpr === 'number' && G.__brwsr_dpr > 0) ? G.__brwsr_dpr : 1;
+  const _coarse = !!G.__brwsr_coarse;
+  const _ua = _coarse
+    ? 'Mozilla/5.0 (Linux; Android 14; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) brwsr/0.1 Mobile Safari/537.36'
+    : 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36 brwsr/1.0';
   G.navigator = {
     userAgent: _ua,
     appName: 'Netscape',
-    appVersion: '5.0 (X11; Linux x86_64)',
+    appVersion: _coarse ? '5.0 (Linux; Android 14; Mobile)' : '5.0 (X11; Linux x86_64)',
     vendor: '',
     language: 'en-US',
     languages: ['en-US', 'en'],
-    platform: 'Linux x86_64',
+    platform: _coarse ? 'Linux armv8l' : 'Linux x86_64',
     onLine: true,
     cookieEnabled: true,
     doNotTrack: null,
-    maxTouchPoints: 0,
+    maxTouchPoints: _coarse ? 5 : 0,
     webdriver: false,
     hardwareConcurrency: 4,
     deviceMemory: 8,
@@ -2243,10 +2249,16 @@ constexpr const char* kWebApiPrelude = R"JS(
     clipboard: { writeText() { return Promise.resolve(); }, readText() { return Promise.resolve(''); } },
     permissions: { query() { return Promise.resolve({ state: 'denied', addEventListener() {}, removeEventListener() {} }); } },
     mediaDevices: { enumerateDevices() { return Promise.resolve([]); } },
-    userAgentData: { brands: [], mobile: false, platform: 'Linux', getHighEntropyValues() { return Promise.resolve({}); } }
+    userAgentData: { brands: [], mobile: _coarse, platform: _coarse ? 'Android' : 'Linux', getHighEntropyValues() { return Promise.resolve({}); } }
   };
+  if (_coarse) {
+    G.ontouchstart = null;
+    G.ontouchmove = null;
+    G.ontouchend = null;
+    G.ontouchcancel = null;
+  }
 
-  // --- screen, viewport & matchMedia ---
+  // --- screen, viewport, visualViewport & matchMedia ---
   G.screen = {
     width: _vw, height: _vh,
     availWidth: _vw, availHeight: _vh,
@@ -2254,7 +2266,46 @@ constexpr const char* kWebApiPrelude = R"JS(
     colorDepth: 24, pixelDepth: 24,
     orientation: { type: _vw >= _vh ? 'landscape-primary' : 'portrait-primary', angle: 0, addEventListener() {}, removeEventListener() {} }
   };
-  G.devicePixelRatio = 1;
+  G.devicePixelRatio = _dpr;
+  class VisualViewport extends G.EventTarget {
+    constructor(w, h) {
+      super();
+      this.offsetLeft = 0; this.offsetTop = 0;
+      this.pageLeft = 0; this.pageTop = 0;
+      this.width = w; this.height = h;
+      this.scale = 1;
+      this.onresize = null; this.onscroll = null;
+    }
+  }
+  G.VisualViewport = VisualViewport;
+  G.visualViewport = new VisualViewport(_vw, _vh);
+  class Touch {
+    constructor(init) {
+      const o = init || {};
+      this.identifier = o.identifier || 0;
+      this.target = o.target || null;
+      this.clientX = o.clientX || 0; this.clientY = o.clientY || 0;
+      this.pageX = o.pageX !== undefined ? o.pageX : this.clientX;
+      this.pageY = o.pageY !== undefined ? o.pageY : this.clientY;
+      this.screenX = o.screenX !== undefined ? o.screenX : this.clientX;
+      this.screenY = o.screenY !== undefined ? o.screenY : this.clientY;
+      this.radiusX = o.radiusX || 12; this.radiusY = o.radiusY || 12;
+      this.rotationAngle = o.rotationAngle || 0; this.force = o.force || 1;
+    }
+  }
+  class TouchEvent extends UIEvent {
+    constructor(type, init) {
+      super(type, init);
+      const o = init || {};
+      this.touches = Array.isArray(o.touches) ? o.touches : [];
+      this.targetTouches = Array.isArray(o.targetTouches) ? o.targetTouches : [];
+      this.changedTouches = Array.isArray(o.changedTouches) ? o.changedTouches : [];
+      this.altKey = !!o.altKey; this.metaKey = !!o.metaKey;
+      this.ctrlKey = !!o.ctrlKey; this.shiftKey = !!o.shiftKey;
+    }
+  }
+  G.Touch = Touch;
+  G.TouchEvent = TouchEvent;
   G.scrollX = 0; G.scrollY = 0; G.pageXOffset = 0; G.pageYOffset = 0;
   G.screenX = 0; G.screenY = 0; G.screenLeft = 0; G.screenTop = 0;
   G.top = G; G.parent = G; G.frames = G; G.frameElement = null; G.opener = null; G.name = '';
@@ -4263,10 +4314,13 @@ void init_dom_bindings(DomBridge* b) {
     rt->globals[rt->internGlobal("__brwsr_url")] = fromPtr(TAG_STR, rt->newString(b->url));
     rt->globals[rt->internGlobal("__brwsr_vw")] = fromNum(static_cast<double>(b->vw));
     rt->globals[rt->internGlobal("__brwsr_vh")] = fromNum(static_cast<double>(b->vh));
+    rt->globals[rt->internGlobal("__brwsr_dpr")] = fromNum(static_cast<double>(b->dpr));
+    rt->globals[rt->internGlobal("__brwsr_coarse")] = b->coarse_pointer ? JS_TRUE : JS_FALSE;
     rt->globals[rt->internGlobal("__brwsr_match_media")] = make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
         auto* br = get_bridge(r);
         if (!br || argc == 0) return JS_FALSE;
-        return eval_media_query(r->toString(a[0]), static_cast<float>(br->vw), static_cast<float>(br->vh)) ? JS_TRUE : JS_FALSE;
+        MediaEnv env{static_cast<float>(br->vw), static_cast<float>(br->vh), br->dpr, br->coarse_pointer};
+        return eval_media_query(r->toString(a[0]), env) ? JS_TRUE : JS_FALSE;
     }, "__brwsr_match_media");
     rt->globals[rt->internGlobal("__brwsr_mark_defined")] = make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
         auto* br = get_bridge(r);
@@ -4490,7 +4544,8 @@ void JsEngine::set_http_fetcher(HttpFetcher fn) {
     _impl->bridge.http_fetcher = &_impl->http_fetcher;
 }
 
-void JsEngine::attach(Document* doc, const std::string& url, int vw, int vh) {
+void JsEngine::attach(Document* doc, const std::string& url, int vw, int vh,
+                      float dpr, bool coarse_pointer) {
     if (_impl->rt) bridge_map().erase(_impl->rt.get());
     _impl->bridge = DomBridge{};
     _impl->rt = std::make_unique<JSRuntime>();
@@ -4499,6 +4554,8 @@ void JsEngine::attach(Document* doc, const std::string& url, int vw, int vh) {
     _impl->bridge.url = url;
     _impl->bridge.vw = vw;
     _impl->bridge.vh = vh;
+    _impl->bridge.dpr = (dpr > 0.1f) ? dpr : 1.0f;
+    _impl->bridge.coarse_pointer = coarse_pointer;
     _impl->bridge.rt = _impl->rt.get();
     _impl->bridge.module_fetcher = &_impl->module_fetcher;
     _impl->bridge.http_fetcher = &_impl->http_fetcher;
@@ -4506,6 +4563,53 @@ void JsEngine::attach(Document* doc, const std::string& url, int vw, int vh) {
     _impl->rt->hostMarkData = &_impl->bridge;
     bridge_map()[_impl->rt.get()] = &_impl->bridge;
     init_dom_bindings(&_impl->bridge);
+}
+
+void JsEngine::sync_visual_viewport(float offset_x, float offset_y, float page_x, float page_y,
+                                    float width, float height, float scale) {
+    if (!_impl->rt) return;
+    JSRuntime& rt = *_impl->rt;
+    JSVal vv = rt.globals[rt.internGlobal("visualViewport")];
+    if (!isTag(vv, TAG_OBJ)) return;
+    JSObject* o = asPtr<JSObject>(vv);
+    double prev_s = toNumber(rt.getObjProp(o, rt.internProp("scale")));
+    double prev_w = toNumber(rt.getObjProp(o, rt.internProp("width")));
+    double prev_h = toNumber(rt.getObjProp(o, rt.internProp("height")));
+    double prev_px = toNumber(rt.getObjProp(o, rt.internProp("pageLeft")));
+    double prev_py = toNumber(rt.getObjProp(o, rt.internProp("pageTop")));
+    rt.setObjProp(o, rt.internProp("offsetLeft"), fromNum(offset_x));
+    rt.setObjProp(o, rt.internProp("offsetTop"), fromNum(offset_y));
+    rt.setObjProp(o, rt.internProp("pageLeft"), fromNum(page_x));
+    rt.setObjProp(o, rt.internProp("pageTop"), fromNum(page_y));
+    rt.setObjProp(o, rt.internProp("width"), fromNum(width));
+    rt.setObjProp(o, rt.internProp("height"), fromNum(height));
+    rt.setObjProp(o, rt.internProp("scale"), fromNum(scale));
+    rt.globals[rt.internGlobal("scrollX")] = fromNum(page_x);
+    rt.globals[rt.internGlobal("scrollY")] = fromNum(page_y);
+    rt.globals[rt.internGlobal("pageXOffset")] = fromNum(page_x);
+    rt.globals[rt.internGlobal("pageYOffset")] = fromNum(page_y);
+    auto fire_vv = [&](const char* type) {
+        JSVal fn = rt.getObjProp(o, rt.internProp("dispatchEvent"));
+        if (!isTag(fn, TAG_FUNC)) return;
+        JSObject* ev = rt.newObject(0, rt.eventProto ? rt.eventProto : rt.objProto);
+        rt.setObjProp(ev, rt.internProp("type"), fromPtr(TAG_STR, rt.newString(type)));
+        JSVal arg = fromPtr(TAG_OBJ, ev);
+        ErrFrame ef;
+        rt.pushErrFrame(ef);
+        if (setjmp(ef.env) == 0) {
+            rt.call(fn, vv, &arg, 1);
+            JSVal h = rt.getObjProp(o, rt.internProp(std::string("on") + type));
+            if (isTag(h, TAG_FUNC)) rt.call(h, vv, &arg, 1);
+            rt.drainMicrotasks();
+            rt.errTop = ef.prev;
+        } else {
+            rt.errTop = ef.prev;
+        }
+    };
+    if (std::fabs(prev_s - scale) > 1e-3 || std::fabs(prev_w - width) > 0.5 || std::fabs(prev_h - height) > 0.5)
+        fire_vv("resize");
+    if (std::fabs(prev_px - page_x) > 0.5 || std::fabs(prev_py - page_y) > 0.5)
+        fire_vv("scroll");
 }
 
 bool JsEngine::eval(std::string_view code, std::string* out_result, std::string* out_error) {
@@ -4616,6 +4720,47 @@ bool JsEngine::dispatch_event(Node* target, std::string_view event_type) {
     return dispatch_event_internal(&_impl->bridge, start_nid, fromPtr(TAG_OBJ, ev), bubbles);
 }
 
+bool JsEngine::dispatch_touch_event(Node* target, std::string_view event_type,
+                                    float client_x, float client_y, int64_t touch_id) {
+    if (!_impl->rt || !_impl->bridge.doc) return false;
+    JSRuntime& rt = *_impl->rt;
+    JSVal target_val = target ? wrap_node(&_impl->bridge, target) : fromPtr(TAG_OBJ, _impl->bridge.doc_obj);
+    JSObject* pt = rt.newObject(0, rt.objProto);
+    rt.setObjProp(pt, rt.internProp("identifier"), fromNum(static_cast<double>(touch_id)));
+    rt.setObjProp(pt, rt.internProp("target"), target_val);
+    rt.setObjProp(pt, rt.internProp("clientX"), fromNum(client_x));
+    rt.setObjProp(pt, rt.internProp("clientY"), fromNum(client_y));
+    rt.setObjProp(pt, rt.internProp("pageX"), fromNum(client_x));
+    rt.setObjProp(pt, rt.internProp("pageY"), fromNum(client_y));
+
+    JSArray* changed = rt.newArray(1);
+    changed->data[0] = fromPtr(TAG_OBJ, pt);
+    changed->flags |= ARR_HAS_HEAP;
+    JSArray* active = (event_type == "touchend" || event_type == "touchcancel") ? rt.newArray(0) : changed;
+
+    JSObject* ev = rt.newObject(0, rt.eventProto ? rt.eventProto : rt.objProto);
+    rt.setObjProp(ev, rt.internProp("type"), fromPtr(TAG_STR, rt.newString(event_type)));
+    rt.setObjProp(ev, rt.internProp("bubbles"), JS_TRUE);
+    rt.setObjProp(ev, rt.internProp("cancelable"), JS_TRUE);
+    rt.setObjProp(ev, rt.internProp("composed"), JS_TRUE);
+    rt.setObjProp(ev, rt.internProp("defaultPrevented"), JS_FALSE);
+    rt.setObjProp(ev, rt.internProp("target"), JS_NULL);
+    rt.setObjProp(ev, rt.internProp("currentTarget"), JS_NULL);
+    rt.setObjProp(ev, rt.internProp("touches"), fromPtr(TAG_ARR, active));
+    rt.setObjProp(ev, rt.internProp("targetTouches"), fromPtr(TAG_ARR, active));
+    rt.setObjProp(ev, rt.internProp("changedTouches"), fromPtr(TAG_ARR, changed));
+    rt.setObjProp(ev, rt.internProp("clientX"), fromNum(client_x));
+    rt.setObjProp(ev, rt.internProp("clientY"), fromNum(client_y));
+    rt.setObjProp(ev, rt.internProp("pointerId"), fromNum(static_cast<double>(touch_id)));
+    rt.setObjProp(ev, rt.internProp("pointerType"), fromPtr(TAG_STR, rt.newString("touch")));
+    rt.setObjProp(ev, rt.internProp("timeStamp"), fromNum(vmNowMs() - rt.startTimeMs));
+    rt.setObjProp(ev, rt.internProp("__stopProp"), JS_FALSE);
+    rt.setObjProp(ev, rt.internProp("__stopImm"), JS_FALSE);
+
+    uint32_t start_nid = target ? target->id : kDocNodeId;
+    return dispatch_event_internal(&_impl->bridge, start_nid, fromPtr(TAG_OBJ, ev), true);
+}
+
 bool JsEngine::dispatch_window_event(std::string_view event_type) {
     if (!_impl->rt || !_impl->bridge.doc) return false;
     JSRuntime& rt = *_impl->rt;
@@ -4695,11 +4840,13 @@ JsEngine::~JsEngine() = default;
 bool JsEngine::available() const { return false; }
 void JsEngine::set_module_fetcher(ModuleFetcher) {}
 void JsEngine::set_http_fetcher(HttpFetcher) {}
-void JsEngine::attach(Document*, const std::string&, int, int) {}
+void JsEngine::attach(Document*, const std::string&, int, int, float, bool) {}
+void JsEngine::sync_visual_viewport(float, float, float, float, float, float, float) {}
 bool JsEngine::eval(std::string_view, std::string*, std::string*) { return false; }
 bool JsEngine::eval_module(std::string_view, std::string_view, std::string*, std::string*) { return false; }
 void JsEngine::set_current_script(Node*) {}
 bool JsEngine::dispatch_event(Node*, std::string_view) { return false; }
+bool JsEngine::dispatch_touch_event(Node*, std::string_view, float, float, int64_t) { return false; }
 bool JsEngine::dispatch_window_event(std::string_view) { return false; }
 void JsEngine::tick_timers(double) {}
 

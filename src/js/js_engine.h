@@ -43,12 +43,16 @@ public:
 
     void set_module_fetcher(ModuleFetcher fn);
     void set_http_fetcher(HttpFetcher fn);
-    void attach(Document* doc, const std::string& url, int viewport_w, int viewport_h);
+    void attach(Document* doc, const std::string& url, int viewport_w, int viewport_h,
+                float dpr = 1.0f, bool coarse_pointer = false);
+    void sync_visual_viewport(float offset_x, float offset_y, float page_x, float page_y,
+                              float width, float height, float scale);
     bool eval(std::string_view code, std::string* out_result = nullptr, std::string* out_error = nullptr);
     bool eval_module(std::string_view code, std::string_view module_url,
                      std::string* out_result = nullptr, std::string* out_error = nullptr);
     void set_current_script(Node* script_node);
     bool dispatch_event(Node* target, std::string_view event_type);
+    bool dispatch_touch_event(Node* target, std::string_view event_type, float client_x, float client_y, int64_t touch_id);
     bool dispatch_window_event(std::string_view event_type);
     void tick_timers(double advance_ms = 0.0);
     bool available() const;

@@ -49,7 +49,11 @@ int main(int argc, char** argv) {
     std::string url = "about:home";
     std::string dump_png, dump_ppm, dump_bmp;
     int width = 1280, height = 800;
-    float scroll_y = 0.0f;
+    bool custom_size = false;
+    float scroll_x = 0.0f, scroll_y = 0.0f;
+    float dpr_override = 0.0f;
+    float zoom_override = 0.0f;
+    brwsr::DeviceProfile profile = brwsr::DeviceProfile::Desktop;
     bool headless = false;
     bool force_sw = false;
     bool dump_layout = false;
@@ -62,10 +66,24 @@ int main(int argc, char** argv) {
             headless = true;
         } else if (std::strcmp(argv[i], "--sw") == 0) {
             force_sw = true;
+        } else if (std::strcmp(argv[i], "--mobile") == 0) {
+            profile = brwsr::DeviceProfile::Mobile;
+            if (!custom_size) { width = 390; height = 844; }
+        } else if (std::strcmp(argv[i], "--tablet") == 0) {
+            profile = brwsr::DeviceProfile::Tablet;
+            if (!custom_size) { width = 820; height = 1180; }
+        } else if (std::strcmp(argv[i], "--dpr") == 0 && i + 1 < argc) {
+            dpr_override = static_cast<float>(std::atof(argv[++i]));
+        } else if (std::strcmp(argv[i], "--zoom") == 0 && i + 1 < argc) {
+            zoom_override = static_cast<float>(std::atof(argv[++i]));
         } else if (std::strcmp(argv[i], "--width") == 0 && i + 1 < argc) {
             width = std::clamp(std::atoi(argv[++i]), 64, 8192);
+            custom_size = true;
         } else if (std::strcmp(argv[i], "--height") == 0 && i + 1 < argc) {
             height = std::clamp(std::atoi(argv[++i]), 64, 8192);
+            custom_size = true;
+        } else if (std::strcmp(argv[i], "--scroll-x") == 0 && i + 1 < argc) {
+            scroll_x = static_cast<float>(std::atof(argv[++i]));
         } else if (std::strcmp(argv[i], "--scroll-y") == 0 && i + 1 < argc) {
             scroll_y = static_cast<float>(std::atof(argv[++i]));
         } else if (std::strcmp(argv[i], "--dump-png") == 0 && i + 1 < argc) {
@@ -82,8 +100,9 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "brwsr: invalid --size (expected WxH)\n");
                 return 1;
             }
+            custom_size = true;
         } else if (std::strcmp(argv[i], "-h") == 0 || std::strcmp(argv[i], "--help") == 0) {
-            std::printf("usage: brwsr [url] [--size WxH] [--width W] [--height H] [--scroll-y Y] [--sw] [--headless] [--dump-png FILE] [--dump-ppm FILE] [--dump-bmp FILE] [--dump-layout]\n");
+            std::printf("usage: brwsr [url] [--mobile|--tablet] [--dpr F] [--zoom F] [--size WxH] [--width W] [--height H] [--scroll-x X] [--scroll-y Y] [--sw] [--headless] [--dump-png FILE] [--dump-ppm FILE] [--dump-bmp FILE] [--dump-layout]\n");
             return 0;
         } else if (argv[i][0] != '-') {
             url = argv[i];
@@ -91,8 +110,11 @@ int main(int argc, char** argv) {
     }
 
     if (headless) {
-        brwsr::Browser browser(width, height, true);
+        brwsr::Browser browser(width, height, true, profile);
+        if (dpr_override > 0.0f) browser.set_dpr(dpr_override);
         browser.navigate(url);
+        if (zoom_override > 0.0f) browser.set_zoom(zoom_override, false);
+        if (scroll_x > 0.0f) browser.set_scroll_x(scroll_x);
         if (scroll_y > 0.0f) browser.set_scroll_y(scroll_y);
         if (dump_layout) {
             int limit = 160;
@@ -130,8 +152,10 @@ int main(int argc, char** argv) {
     brwsr::GlRenderer gl;
     const bool use_gl = !force_sw && win.has_gl() && gl.init();
 
-    brwsr::Browser browser(win.width(), win.height(), false);
+    brwsr::Browser browser(win.width(), win.height(), false, profile);
+    if (dpr_override > 0.0f) browser.set_dpr(dpr_override);
     browser.navigate(url);
+    if (zoom_override > 0.0f) browser.set_zoom(zoom_override, false);
     win.set_title(browser.window_title());
 
     std::vector<brwsr::InputEvent> events;

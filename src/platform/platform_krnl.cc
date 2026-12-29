@@ -77,6 +77,9 @@ void PlatformWindow::poll_events(std::vector<InputEvent>& out) {
             ie.alt = (ev.d & 4) != 0;
             switch (ev.a) {
             case 1:  ie.key = KeyCode::Escape; break;
+            case 11: ie.key = KeyCode::Zero; break;
+            case 12: case 74: ie.key = KeyCode::Minus; break;
+            case 13: case 78: ie.key = KeyCode::Plus; break;
             case 14: ie.key = KeyCode::Backspace; break;
             case 15: ie.key = KeyCode::Tab; break;
             case 28: ie.key = KeyCode::Return; break;
