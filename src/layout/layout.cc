@@ -1498,26 +1498,110 @@ struct LayoutCtx {
                 box->content_box.w = 12.0f;
                 box->content_box.h = 12.0f;
                 box->style.border_top = box->style.border_right = box->style.border_bottom = box->style.border_left = 1.0f;
-                box->style.border_top_color = box->style.border_right_color = box->style.border_bottom_color = box->style.border_left_color = Color::rgb(100, 116, 139);
+                Color bc = node->focused ? Color::rgb(37, 99, 235) : Color::rgb(100, 116, 139);
+                box->style.border_top_color = box->style.border_right_color = box->style.border_bottom_color = box->style.border_left_color = bc;
                 box->style.border_radius = ascii_ieq(type, "radio") ? 7.0f : 3.0f;
                 box->style.border_radius_pct = false;
-                box->style.background = node->has_attr("checked") ? Color::rgb(37, 99, 235) : Color::white();
-            } else {
-                std::string val(node->attr("value"));
-                if (val.empty()) val = std::string(node->attr("placeholder"));
+                box->style.background = node->is_checked() ? Color::rgb(37, 99, 235) : Color::white();
+            } else if (node->tag == "select") {
                 float lh = st.font_size * st.line_height;
-                if (!val.empty()) {
+                std::string label = node->selected_option_label();
+                if (!label.empty()) {
                     InlineRun r;
                     r.node = node;
-                    r.text = val;
-                    r.rect = {content_x, content_y, content_w, lh};
-                    r.color = node->has_attr("value") ? st.color : Color::rgb(148, 163, 184);
+                    r.text = std::move(label);
+                    r.rect = {content_x, content_y, std::max(10.0f, content_w - 16.0f), lh};
+                    r.color = st.color;
                     r.font_size = st.font_size;
                     r.font_family = st.font_family;
                     r.visible = st.visible;
                     box->inline_runs.push_back(std::move(r));
                 }
-                box->content_box.h = (node->tag == "textarea") ? (lh * 3.0f) : lh;
+                box->content_box.h = lh;
+            } else {
+                const bool is_btn = (node->tag == "input" &&
+                                     (ascii_ieq(type, "submit") || ascii_ieq(type, "button") || ascii_ieq(type, "reset")));
+                const bool is_pw = (node->tag == "input" && ascii_ieq(type, "password"));
+                std::string raw_val = node->get_control_value();
+                if (is_btn && raw_val.empty()) {
+                    if (ascii_ieq(type, "submit")) raw_val = "Submit";
+                    else if (ascii_ieq(type, "reset")) raw_val = "Reset";
+                }
+                const bool showing_placeholder = (!is_btn && raw_val.empty());
+                std::string disp_val = showing_placeholder ? std::string(node->attr("placeholder")) : raw_val;
+                if (is_pw && !showing_placeholder) {
+                    size_t cp = 0;
+                    for (unsigned char c : raw_val) if ((c & 0xC0) != 0x80) ++cp;
+                    disp_val.assign(cp, '*');
+                }
+                float lh = st.font_size * st.line_height;
+                Color text_col = showing_placeholder ? Color::rgb(148, 163, 184) : st.color;
+                if (node->tag == "textarea") {
+                    // Split multi-line textarea content on '\n'
+                    size_t start = 0;
+                    int line_idx = 0;
+                    size_t caret_byte = std::min(node->caret_pos, raw_val.size());
+                    float caret_x = content_x;
+                    float caret_y = content_y;
+                    while (true) {
+                        size_t nl = disp_val.find('\n', start);
+                        size_t end = (nl == std::string::npos) ? disp_val.size() : nl;
+                        std::string line = disp_val.substr(start, end - start);
+                        float ly = content_y + static_cast<float>(line_idx) * lh;
+                        if (!line.empty()) {
+                            InlineRun r;
+                            r.node = node;
+                            r.text = line;
+                            r.rect = {content_x, ly, content_w, lh};
+                            r.color = text_col;
+                            r.font_size = st.font_size;
+                            r.font_family = st.font_family;
+                            r.visible = st.visible;
+                            box->inline_runs.push_back(std::move(r));
+                        }
+                        if (!showing_placeholder && caret_byte >= start && caret_byte <= end) {
+                            std::string prefix = line.substr(0, caret_byte - start);
+                            caret_x = content_x + fonts.measure_text(prefix, st.font_family, st.font_size, st.font_weight, st.font_italic);
+                            caret_y = ly;
+                        }
+                        if (nl == std::string::npos) break;
+                        start = nl + 1;
+                        ++line_idx;
+                    }
+                    if (node->focused && !node->has_attr("disabled")) {
+                        box->has_caret = true;
+                        box->caret_rect = {caret_x, caret_y + 1.0f, 1.5f, std::max(10.0f, lh - 2.0f)};
+                    }
+                    box->content_box.h = std::max(lh * 3.0f, static_cast<float>(line_idx + 1) * lh);
+                } else {
+                    if (!disp_val.empty()) {
+                        InlineRun r;
+                        r.node = node;
+                        r.text = disp_val;
+                        r.rect = {content_x, content_y, content_w, lh};
+                        r.color = text_col;
+                        r.font_size = st.font_size;
+                        r.font_family = st.font_family;
+                        r.visible = st.visible;
+                        box->inline_runs.push_back(std::move(r));
+                    }
+                    if (!is_btn && node->focused && !node->has_attr("disabled")) {
+                        size_t caret_byte = std::min(node->caret_pos, raw_val.size());
+                        std::string prefix;
+                        if (is_pw) {
+                            size_t cp = 0;
+                            for (size_t i = 0; i < caret_byte; ++i)
+                                if ((static_cast<unsigned char>(raw_val[i]) & 0xC0) != 0x80) ++cp;
+                            prefix.assign(cp, '*');
+                        } else {
+                            prefix = raw_val.substr(0, caret_byte);
+                        }
+                        float cx = content_x + fonts.measure_text(prefix, st.font_family, st.font_size, st.font_weight, st.font_italic);
+                        box->has_caret = true;
+                        box->caret_rect = {cx, content_y + 1.0f, 1.5f, std::max(10.0f, lh - 2.0f)};
+                    }
+                    box->content_box.h = lh;
+                }
             }
         } else if (st.display == Display::Flex || st.display == Display::InlineFlex) {
             layout_flex(*box, content_x, content_y, content_w, child_ch, deferred_out_of_flow);
@@ -1771,6 +1855,15 @@ const Node* LayoutBox::hit_test(float px, float py) const {
         if (inline_runs[i].rect.contains(px, py)) return inline_runs[i].node;
     }
     if (border_box.contains(px, py)) return node;
+    return nullptr;
+}
+
+const LayoutBox* LayoutBox::find_box(const Node* target) const {
+    if (!target) return nullptr;
+    if (node == target) return this;
+    for (const auto& ch : children) {
+        if (const LayoutBox* found = ch->find_box(target)) return found;
+    }
     return nullptr;
 }
 

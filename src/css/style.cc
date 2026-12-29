@@ -1328,6 +1328,8 @@ const Stylesheet& default_ua_stylesheet() {
         img, svg, video { display: inline-block; }
         button { display: inline-block; padding: 4px 12px; background-color: #e2e8f0; color: #0f172a; border: 1px solid #94a3b8; border-radius: 6px; }
         input, select, textarea { display: inline-block; padding: 4px 8px; background-color: #ffffff; color: #0f172a; border: 1px solid #94a3b8; border-radius: 4px; }
+        input:focus, select:focus, textarea:focus, button:focus { border-color: #2563eb; }
+        input:disabled, select:disabled, textarea:disabled, button:disabled { opacity: 0.6; }
     )CSS");
     return kUa;
 }

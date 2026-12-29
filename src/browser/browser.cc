@@ -259,6 +259,13 @@ bool Browser::load_html(std::string_view html, const Url& base_url) {
     _pinch_active = false;
     _zoom_animating = false;
     _hovered_node = nullptr;
+    _active_node = nullptr;
+    _mousedown_node = nullptr;
+    _open_select = nullptr;
+    _open_select_hover = -1;
+    _focus_initial_value.clear();
+    _pointer_buttons = 0;
+    _click_detail = 0;
     _viewport_meta = ViewportMeta{};
     _author_sheets.clear();
     _loaded_sheet_keys.clear();
@@ -317,6 +324,12 @@ bool Browser::load_html(std::string_view html, const Url& base_url) {
         out_res.headers.clear();
         for (const auto& kv : res.headers) out_res.headers.emplace_back(kv.first, kv.second);
         return true;
+    });
+    _js.set_focus_handler([this](Node* target) {
+        focus_node(target);
+    });
+    _js.set_submit_handler([this](Node* form, Node* submitter) {
+        submit_form(form, submitter, false);
     });
     _js.attach(_doc.get(), _current_url.str(),
                static_cast<int>(std::round(_layout_w)),
@@ -965,6 +978,7 @@ void Browser::update() {
     if (_dirty_chrome) {
         _dl.chrome_cmds.clear();
         if (!_headless) paint_chrome(_dl);
+        paint_select_popup(_dl);
         _dirty_chrome = false;
         _dirty_present = true;
     }
@@ -1035,50 +1049,1044 @@ void Browser::paint_chrome(DisplayList& dl) {
     }
 }
 
-void Browser::update_hover(int mx, int my) {
+void Browser::paint_select_popup(DisplayList& dl) {
+    Rect pr;
+    std::vector<Node*> opts;
+    if (!select_popup_rect(pr, opts) || opts.empty()) return;
+    auto& dst = dl.chrome_cmds;
+    const float row_h = 26.0f;
+    DisplayList::fill_rect_into(dst, pr, Color::white(), 6.0f);
+    DrawCmd border;
+    border.op = DrawOp::BorderRect;
+    border.rect = pr;
+    border.radius = 6.0f;
+    border.bt = border.br = border.bb = border.bl = 1.0f;
+    border.ct = border.cr = border.cb = border.cl = Color::rgb(100, 116, 139);
+    dst.push_back(std::move(border));
+
+    DisplayList::push_clip_into(dst, {pr.x + 1.0f, pr.y + 1.0f, std::max(0.0f, pr.w - 2.0f), std::max(0.0f, pr.h - 2.0f)});
+    const int sel_idx = _open_select ? _open_select->selected_option_index() : -1;
+    const int max_vis = std::min(static_cast<int>(opts.size()), 8);
+    for (int i = 0; i < max_vis; ++i) {
+        float ry = pr.y + 2.0f + static_cast<float>(i) * row_h;
+        bool hl = (i == _open_select_hover) || (_open_select_hover < 0 && i == sel_idx);
+        if (hl) {
+            DisplayList::fill_rect_into(dst, {pr.x + 2.0f, ry, std::max(0.0f, pr.w - 4.0f), row_h},
+                                        Color::rgb(37, 99, 235), 4.0f);
+        }
+        std::string label = opts[static_cast<size_t>(i)]->text_content();
+        if (label.empty()) label = std::string(opts[static_cast<size_t>(i)]->attr("label"));
+        if (label.empty()) label = std::string(opts[static_cast<size_t>(i)]->attr("value"));
+        DrawCmd t;
+        t.op = DrawOp::Text;
+        t.rect = {pr.x + 8.0f, ry + 4.0f, std::max(0.0f, pr.w - 16.0f), row_h - 6.0f};
+        t.text = std::string(trim_view(label));
+        t.color = hl ? Color::white() : Color::rgb(15, 23, 42);
+        t.font_size = 13.0f;
+        dst.push_back(std::move(t));
+    }
+    DisplayList::pop_clip_into(dst);
+}
+
+namespace {
+
+bool is_text_editable_input(const Node* n) {
+    if (!n || !n->is_element()) return false;
+    if (n->tag == "textarea") return true;
+    if (n->tag != "input") return false;
+    std::string_view t = n->attr("type");
+    if (t.empty()) return true;
+    return ascii_ieq(t, "text") || ascii_ieq(t, "search") || ascii_ieq(t, "email") ||
+           ascii_ieq(t, "url") || ascii_ieq(t, "tel") || ascii_ieq(t, "number") ||
+           ascii_ieq(t, "password");
+}
+
+bool is_focusable_node(const Node* n) {
+    if (!n || !n->is_element()) return false;
+    if (n->has_attr("disabled") || n->has_attr("hidden")) return false;
+    if (n->tag == "input" && ascii_ieq(n->attr("type"), "hidden")) return false;
+    if (n->tag == "input" || n->tag == "textarea" || n->tag == "select" || n->tag == "button") return true;
+    if (n->tag == "a" && n->has_attr("href")) return true;
+    if (n->has_attr("tabindex")) return true;
+    if (n->has_attr("contenteditable") && !ascii_ieq(n->attr("contenteditable"), "false")) return true;
+    return false;
+}
+
+bool is_tab_focusable(const Node* n, const StyleMap& styles) {
+    if (!is_focusable_node(n)) return false;
+    auto it = styles.find(n);
+    if (it != styles.end() && (it->second.display == Display::None || !it->second.visible)) return false;
+    if (n->has_attr("tabindex")) {
+        float ti = 0.0f;
+        if (parse_float(n->attr("tabindex"), ti) && ti < 0.0f) return false;
+    }
+    return true;
+}
+
+Node* nearest_focusable(Node* n) {
+    for (Node* p = n; p; p = p->parent) {
+        if (is_focusable_node(p)) return p;
+    }
+    return nullptr;
+}
+
+Node* owning_form(Node* n) {
+    for (Node* p = n; p; p = p->parent) {
+        if (p->is_element() && p->tag == "form") return p;
+    }
+    return nullptr;
+}
+
+bool node_contains(const Node* anc, const Node* desc) {
+    for (const Node* p = desc; p; p = p->parent) {
+        if (p == anc) return true;
+    }
+    return false;
+}
+
+Node* common_ancestor(Node* a, Node* b) {
+    for (Node* p = a; p; p = p->parent) {
+        if (node_contains(p, b)) return p;
+    }
+    return nullptr;
+}
+
+std::string url_encode_component(std::string_view s) {
+    static const char kHex[] = "0123456789ABCDEF";
+    std::string out;
+    out.reserve(s.size() + 8);
+    for (unsigned char c : s) {
+        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+            c == '-' || c == '_' || c == '.' || c == '~') {
+            out.push_back(static_cast<char>(c));
+        } else if (c == ' ') {
+            out.push_back('+');
+        } else {
+            out.push_back('%');
+            out.push_back(kHex[(c >> 4) & 0xF]);
+            out.push_back(kHex[c & 0xF]);
+        }
+    }
+    return out;
+}
+
+size_t utf8_prev_char(const std::string& s, size_t pos) {
+    if (pos == 0) return 0;
+    size_t i = std::min(pos, s.size()) - 1;
+    while (i > 0 && (static_cast<unsigned char>(s[i]) & 0xC0) == 0x80) --i;
+    return i;
+}
+
+size_t utf8_next_char(const std::string& s, size_t pos) {
+    if (pos >= s.size()) return s.size();
+    size_t i = pos + 1;
+    while (i < s.size() && (static_cast<unsigned char>(s[i]) & 0xC0) == 0x80) ++i;
+    return i;
+}
+
+void collect_select_opts(Node* sel, std::vector<Node*>& out) {
+    if (!sel) return;
+    for (const auto& ch : sel->children) {
+        if (!ch->is_element()) continue;
+        if (ch->tag == "option") out.push_back(ch.get());
+        else if (ch->tag == "optgroup") collect_select_opts(ch.get(), out);
+    }
+}
+
+} // namespace
+
+bool Browser::select_popup_rect(Rect& out_rect, std::vector<Node*>& out_opts) const {
+    out_opts.clear();
+    if (!_open_select || !_layout) return false;
+    collect_select_opts(_open_select, out_opts);
+    if (out_opts.empty()) return false;
+    const LayoutBox* box = _layout->find_box(_open_select);
+    if (!box) return false;
+    const float sx = _overscroll_x + (box->border_box.x - _scroll_x) * _zoom;
+    const float sy = chrome_height() + _overscroll_y + (box->border_box.y + box->border_box.h - _scroll_y) * _zoom;
+    const float w = std::max(120.0f, box->border_box.w * _zoom);
+    const int vis_n = std::min(static_cast<int>(out_opts.size()), 8);
+    const float h = static_cast<float>(vis_n) * 26.0f + 4.0f;
+    float py = sy + 2.0f;
+    if (py + h > static_cast<float>(_h) && sy - box->border_box.h * _zoom - h - 2.0f >= chrome_height()) {
+        py = sy - box->border_box.h * _zoom - h - 2.0f;
+    }
+    float px = std::clamp(sx, 2.0f, std::max(2.0f, static_cast<float>(_w) - w - 2.0f));
+    out_rect = {px, py, std::min(w, static_cast<float>(_w) - 4.0f), h};
+    return true;
+}
+
+DomPointerEvent Browser::make_pointer_event(float sx, float sy, float dx, float dy, int button,
+                                            uint32_t buttons, int64_t pid, const char* ptype,
+                                            bool ctrl, bool shift, bool alt, bool meta,
+                                            int detail, Node* related) const {
+    DomPointerEvent pe;
+    pe.client_x = (sx - _overscroll_x) / std::max(0.1f, _zoom);
+    pe.client_y = (sy - chrome_height() - _overscroll_y) / std::max(0.1f, _zoom);
+    pe.page_x = dx;
+    pe.page_y = dy;
+    pe.button = button;
+    pe.buttons = buttons;
+    pe.pointer_id = pid;
+    pe.pointer_type = ptype ? ptype : "mouse";
+    pe.is_primary = true;
+    pe.ctrl = ctrl;
+    pe.shift = shift;
+    pe.alt = alt;
+    pe.meta = meta;
+    pe.detail = detail;
+    pe.related_target = related;
+    return pe;
+}
+
+DomKeyboardEvent Browser::make_keyboard_event(const InputEvent& ev) const {
+    DomKeyboardEvent ke;
+    ke.key = ev.key_name;
+    ke.code = ev.key_code;
+    ke.key_code = ev.dom_key_code;
+    ke.ctrl = ev.ctrl;
+    ke.shift = ev.shift;
+    ke.alt = ev.alt;
+    ke.meta = ev.meta;
+    ke.repeat = ev.repeat;
+    if (ke.key.empty()) {
+        switch (ev.key) {
+        case KeyCode::Backspace: ke.key = "Backspace"; ke.code = "Backspace"; ke.key_code = 8; break;
+        case KeyCode::Delete:    ke.key = "Delete";    ke.code = "Delete";    ke.key_code = 46; break;
+        case KeyCode::Return:    ke.key = "Enter";     ke.code = "Enter";     ke.key_code = 13; break;
+        case KeyCode::Escape:    ke.key = "Escape";    ke.code = "Escape";    ke.key_code = 27; break;
+        case KeyCode::Tab:       ke.key = "Tab";       ke.code = "Tab";       ke.key_code = 9; break;
+        case KeyCode::Space:     ke.key = " ";         ke.code = "Space";     ke.key_code = 32; break;
+        case KeyCode::Up:        ke.key = "ArrowUp";   ke.code = "ArrowUp";   ke.key_code = 38; break;
+        case KeyCode::Down:      ke.key = "ArrowDown"; ke.code = "ArrowDown"; ke.key_code = 40; break;
+        case KeyCode::Left:      ke.key = "ArrowLeft"; ke.code = "ArrowLeft"; ke.key_code = 37; break;
+        case KeyCode::Right:     ke.key = "ArrowRight";ke.code = "ArrowRight";ke.key_code = 39; break;
+        case KeyCode::PageUp:    ke.key = "PageUp";    ke.code = "PageUp";    ke.key_code = 33; break;
+        case KeyCode::PageDown:  ke.key = "PageDown";  ke.code = "PageDown";  ke.key_code = 34; break;
+        case KeyCode::Home:      ke.key = "Home";      ke.code = "Home";      ke.key_code = 36; break;
+        case KeyCode::End:       ke.key = "End";       ke.code = "End";       ke.key_code = 35; break;
+        case KeyCode::F5:        ke.key = "F5";        ke.code = "F5";        ke.key_code = 116; break;
+        case KeyCode::CharA:     ke.key = ev.shift ? "A" : "a"; ke.code = "KeyA"; ke.key_code = 65; break;
+        case KeyCode::CharC:     ke.key = ev.shift ? "C" : "c"; ke.code = "KeyC"; ke.key_code = 67; break;
+        case KeyCode::CharL:     ke.key = ev.shift ? "L" : "l"; ke.code = "KeyL"; ke.key_code = 76; break;
+        case KeyCode::CharV:     ke.key = ev.shift ? "V" : "v"; ke.code = "KeyV"; ke.key_code = 86; break;
+        case KeyCode::CharX:     ke.key = ev.shift ? "X" : "x"; ke.code = "KeyX"; ke.key_code = 88; break;
+        case KeyCode::Plus:      ke.key = "+"; ke.code = "Equal";  ke.key_code = 187; break;
+        case KeyCode::Minus:     ke.key = "-"; ke.code = "Minus";  ke.key_code = 189; break;
+        case KeyCode::Zero:      ke.key = "0"; ke.code = "Digit0"; ke.key_code = 48; break;
+        default: break;
+        }
+    }
+    return ke;
+}
+
+void Browser::focus_node(Node* target) {
+    if (!_doc) return;
+    if (target && !is_focusable_node(target)) target = nullptr;
+    Node* prev = _doc->focused_node;
+    if (prev == target) return;
+
+    if (prev && is_text_editable_input(prev)) {
+        if (prev->get_control_value() != _focus_initial_value) {
+            _js.dispatch_event(prev, "change");
+        }
+    }
+    if (_open_select && _open_select != target) {
+        _open_select = nullptr;
+        _open_select_hover = -1;
+        _dirty_chrome = true;
+    }
+
+    _doc->set_focused(target);
+    if (target) {
+        if (_url_focused) { _url_focused = false; _dirty_chrome = true; }
+        _focus_initial_value = is_text_editable_input(target) ? target->get_control_value() : std::string{};
+        target->caret_pos = _focus_initial_value.size();
+        _doc->dirty_layout = true;
+    } else {
+        _focus_initial_value.clear();
+    }
+
+    if (prev) {
+        _js.dispatch_focus_event(prev, "blur", target);
+        _js.dispatch_focus_event(prev, "focusout", target);
+    }
+    if (target) {
+        _js.dispatch_focus_event(target, "focus", prev);
+        _js.dispatch_focus_event(target, "focusin", prev);
+    }
+}
+
+void Browser::clear_active_state() {
+    if (!_active_node) return;
+    for (Node* p = _active_node; p; p = p->parent) p->active = false;
+    _active_node = nullptr;
+    if (_doc) _doc->dirty_style = true;
+}
+
+void Browser::set_active_state(Node* node) {
+    if (_active_node == node) return;
+    clear_active_state();
+    _active_node = node;
+    for (Node* p = _active_node; p; p = p->parent) p->active = true;
+    if (_doc && _active_node) _doc->dirty_style = true;
+}
+
+void Browser::position_caret_at(Node* node, float doc_x, float doc_y) {
+    if (!node || !_layout || !is_text_editable_input(node)) return;
+    const LayoutBox* box = _layout->find_box(node);
+    if (!box) return;
+    const std::string val = node->get_control_value();
+    const bool is_pw = (node->tag == "input" && ascii_ieq(node->attr("type"), "password"));
+    const auto& st = box->style;
+    const float lh = st.font_size * st.line_height;
+    const float rel_x = std::max(0.0f, doc_x - box->content_box.x);
+
+    size_t line_start = 0, line_end = val.size();
+    if (node->tag == "textarea") {
+        int target_line = std::max(0, static_cast<int>(std::floor((doc_y - box->content_box.y) / std::max(1.0f, lh))));
+        int cur_line = 0;
+        size_t pos = 0;
+        while (true) {
+            size_t nl = val.find('\n', pos);
+            size_t end = (nl == std::string::npos) ? val.size() : nl;
+            line_start = pos;
+            line_end = end;
+            if (cur_line >= target_line || nl == std::string::npos) break;
+            pos = nl + 1;
+            ++cur_line;
+        }
+    }
+
+    size_t best = line_start;
+    float best_dist = rel_x;
+    size_t cur = line_start;
+    size_t cp_count = 0;
+    while (cur < line_end) {
+        size_t next = utf8_next_char(val, cur);
+        ++cp_count;
+        std::string prefix = is_pw ? std::string(cp_count, '*') : val.substr(line_start, next - line_start);
+        float w = _fonts.measure_text(prefix, st.font_family, st.font_size, st.font_weight, st.font_italic);
+        float d = std::fabs(w - rel_x);
+        if (d <= best_dist) {
+            best_dist = d;
+            best = next;
+        }
+        cur = next;
+    }
+    node->caret_pos = best;
+    if (_doc) _doc->dirty_layout = true;
+}
+
+void Browser::update_hover(int mx, int my, const InputEvent* src_ev) {
+    _last_mouse_x = mx;
+    _last_mouse_y = my;
+    if (_open_select) {
+        Rect pr;
+        std::vector<Node*> opts;
+        if (select_popup_rect(pr, opts) && pr.contains(static_cast<float>(mx), static_cast<float>(my))) {
+            int idx = static_cast<int>((static_cast<float>(my) - pr.y - 2.0f) / 26.0f);
+            idx = std::clamp(idx, 0, static_cast<int>(opts.size()) - 1);
+            if (idx != _open_select_hover) {
+                _open_select_hover = idx;
+                _dirty_chrome = true;
+            }
+            return;
+        }
+    }
     if (!_layout || !_doc) return;
     float ch = chrome_height();
+    float dx = 0.0f, dy = 0.0f;
     Node* hit = nullptr;
     if (static_cast<float>(my) >= ch) {
-        float dx = 0.0f, dy = 0.0f;
         screen_to_doc(static_cast<float>(mx), static_cast<float>(my), dx, dy);
         hit = const_cast<Node*>(_layout->hit_test(dx, dy));
     }
-    if (hit == _hovered_node) return;
-    for (Node* p = _hovered_node; p; p = p->parent) p->hovered = false;
-    _hovered_node = hit;
-    for (Node* p = _hovered_node; p; p = p->parent) p->hovered = true;
-    _doc->dirty_style = true;
+
+    const bool ctrl = src_ev ? src_ev->ctrl : false;
+    const bool shift = src_ev ? src_ev->shift : false;
+    const bool alt = src_ev ? src_ev->alt : false;
+    const bool meta = src_ev ? src_ev->meta : false;
+    const uint32_t btns = src_ev ? src_ev->buttons_mask : _pointer_buttons;
+
+    if (hit != _hovered_node) {
+        Node* old = _hovered_node;
+        if (old) {
+            auto pe_out = make_pointer_event(static_cast<float>(mx), static_cast<float>(my), dx, dy,
+                                             0, btns, 1, "mouse", ctrl, shift, alt, meta, 0, hit);
+            _js.dispatch_pointer_event(old, "pointerout", pe_out);
+            _js.dispatch_mouse_event(old, "mouseout", pe_out);
+            for (Node* p = old; p; p = p->parent) {
+                if (hit && node_contains(p, hit)) break;
+                _js.dispatch_pointer_event(p, "pointerleave", pe_out);
+                _js.dispatch_mouse_event(p, "mouseleave", pe_out);
+            }
+        }
+        for (Node* p = _hovered_node; p; p = p->parent) p->hovered = false;
+        _hovered_node = hit;
+        for (Node* p = _hovered_node; p; p = p->parent) p->hovered = true;
+        _doc->dirty_style = true;
+
+        if (hit) {
+            auto pe_in = make_pointer_event(static_cast<float>(mx), static_cast<float>(my), dx, dy,
+                                            0, btns, 1, "mouse", ctrl, shift, alt, meta, 0, old);
+            _js.dispatch_pointer_event(hit, "pointerover", pe_in);
+            _js.dispatch_mouse_event(hit, "mouseover", pe_in);
+            std::vector<Node*> entered;
+            for (Node* p = hit; p; p = p->parent) {
+                if (old && node_contains(p, old)) break;
+                if (p->is_element()) entered.push_back(p);
+            }
+            for (size_t i = entered.size(); i-- > 0;) {
+                _js.dispatch_pointer_event(entered[i], "pointerenter", pe_in);
+                _js.dispatch_mouse_event(entered[i], "mouseenter", pe_in);
+            }
+        }
+    }
+
+    if (hit) {
+        auto pe_mv = make_pointer_event(static_cast<float>(mx), static_cast<float>(my), dx, dy,
+                                        0, btns, 1, "mouse", ctrl, shift, alt, meta, 0, nullptr);
+        _js.dispatch_pointer_event(hit, "pointermove", pe_mv);
+        _js.dispatch_mouse_event(hit, "mousemove", pe_mv);
+    }
 }
 
-void Browser::handle_click(int mx, int my) {
-    const float ch = chrome_height();
-    if (!_headless && static_cast<float>(my) < ch) {
-        if (mx >= 8 && mx < 36) { _url_focused = false; _dirty_chrome = true; go_back(); return; }
-        if (mx >= 42 && mx < 70) { _url_focused = false; _dirty_chrome = true; go_forward(); return; }
-        if (mx >= 76 && mx < 104) { _url_focused = false; _dirty_chrome = true; reload(); return; }
-        if (std::fabs(_zoom - _base_zoom) > 0.04f && mx >= _w - 64) {
-            reset_zoom(true);
+void Browser::handle_mouse_down(const InputEvent& ev) {
+    _last_mouse_x = ev.x;
+    _last_mouse_y = ev.y;
+    const uint32_t bit = (ev.button == 0) ? 1u : (ev.button == 1 ? 2u : 4u);
+    _pointer_buttons = ev.buttons_mask ? ev.buttons_mask : (_pointer_buttons | bit);
+
+    // 1. Check open <select> dropdown popup first
+    if (_open_select) {
+        Rect pr;
+        std::vector<Node*> opts;
+        if (select_popup_rect(pr, opts) && pr.contains(static_cast<float>(ev.x), static_cast<float>(ev.y))) {
+            int idx = std::clamp(static_cast<int>((static_cast<float>(ev.y) - pr.y - 2.0f) / 26.0f),
+                                 0, static_cast<int>(opts.size()) - 1);
+            Node* sel = _open_select;
+            int prev_idx = sel->selected_option_index();
+            _open_select = nullptr;
+            _open_select_hover = -1;
+            _dirty_chrome = true;
+            if (idx != prev_idx) {
+                sel->select_option_index(idx);
+                if (_doc) _doc->mark_dirty();
+                _js.dispatch_input_event(sel, "input", DomInputEvent{"", "insertReplacementText"});
+                _js.dispatch_event(sel, "change");
+            }
+            _mousedown_node = nullptr;
             return;
         }
-        if (mx >= 114) { _url_focused = true; _dirty_chrome = true; return; }
+        _open_select = nullptr;
+        _open_select_hover = -1;
+        _dirty_chrome = true;
+    }
+
+    // 2. Check browser chrome
+    const float ch = chrome_height();
+    if (!_headless && static_cast<float>(ev.y) < ch) {
+        if (ev.button == 0) {
+            focus_node(nullptr);
+            if (ev.x >= 8 && ev.x < 36) { _url_focused = false; _dirty_chrome = true; go_back(); return; }
+            if (ev.x >= 42 && ev.x < 70) { _url_focused = false; _dirty_chrome = true; go_forward(); return; }
+            if (ev.x >= 76 && ev.x < 104) { _url_focused = false; _dirty_chrome = true; reload(); return; }
+            if (std::fabs(_zoom - _base_zoom) > 0.04f && ev.x >= _w - 64) { reset_zoom(true); return; }
+            if (ev.x >= 114) { _url_focused = true; _dirty_chrome = true; return; }
+        }
+        return;
     }
     if (_url_focused) { _url_focused = false; _dirty_chrome = true; }
     if (!_layout || !_doc) return;
+
     float dx = 0.0f, dy = 0.0f;
-    screen_to_doc(static_cast<float>(mx), static_cast<float>(my), dx, dy);
+    screen_to_doc(static_cast<float>(ev.x), static_cast<float>(ev.y), dx, dy);
     Node* hit = const_cast<Node*>(_layout->hit_test(dx, dy));
-    if (!hit) return;
+    _mousedown_node = hit;
+    if (!hit) {
+        focus_node(nullptr);
+        return;
+    }
 
-    _js.dispatch_event(hit, "click");
+    const uint64_t ts = ev.timestamp_ms ? ev.timestamp_ms : (_synthetic_ms += 16);
+    if (ev.button == 0 && _last_click_ms > 0 && ts >= _last_click_ms && (ts - _last_click_ms) <= 400 &&
+        std::abs(ev.x - _last_click_x) <= 6 && std::abs(ev.y - _last_click_y) <= 6) {
+        ++_click_detail;
+    } else {
+        _click_detail = 1;
+    }
+    _last_click_ms = ts;
+    _last_click_x = ev.x;
+    _last_click_y = ev.y;
 
+    set_active_state(hit);
+
+    auto pe = make_pointer_event(static_cast<float>(ev.x), static_cast<float>(ev.y), dx, dy,
+                                 ev.button, _pointer_buttons, 1, "mouse",
+                                 ev.ctrl, ev.shift, ev.alt, ev.meta, _click_detail, nullptr);
+    bool pd_ok = _js.dispatch_pointer_event(hit, "pointerdown", pe);
+    bool md_ok = _js.dispatch_mouse_event(hit, "mousedown", pe);
+
+    if (ev.button == 0 && pd_ok && md_ok) {
+        Node* foc = nearest_focusable(hit);
+        focus_node(foc);
+        if (foc && is_text_editable_input(foc)) {
+            position_caret_at(foc, dx, dy);
+        }
+    }
+}
+
+void Browser::handle_mouse_up(const InputEvent& ev) {
+    _last_mouse_x = ev.x;
+    _last_mouse_y = ev.y;
+    const uint32_t bit = (ev.button == 0) ? 1u : (ev.button == 1 ? 2u : 4u);
+    _pointer_buttons = ev.buttons_mask ? ev.buttons_mask : (_pointer_buttons & ~bit);
+    clear_active_state();
+
+    if (!_layout || !_doc) { _mousedown_node = nullptr; return; }
+    float dx = 0.0f, dy = 0.0f;
+    Node* hit = nullptr;
+    if (static_cast<float>(ev.y) >= chrome_height()) {
+        screen_to_doc(static_cast<float>(ev.x), static_cast<float>(ev.y), dx, dy);
+        hit = const_cast<Node*>(_layout->hit_test(dx, dy));
+    }
+
+    if (hit) {
+        auto pe = make_pointer_event(static_cast<float>(ev.x), static_cast<float>(ev.y), dx, dy,
+                                     ev.button, _pointer_buttons, 1, "mouse",
+                                     ev.ctrl, ev.shift, ev.alt, ev.meta, _click_detail, nullptr);
+        _js.dispatch_pointer_event(hit, "pointerup", pe);
+        _js.dispatch_mouse_event(hit, "mouseup", pe);
+    }
+
+    Node* down_node = _mousedown_node;
+    _mousedown_node = nullptr;
+
+    if (ev.button == 0 && hit && down_node) {
+        Node* click_target = (hit == down_node) ? hit : common_ancestor(down_node, hit);
+        if (click_target) activate_element(click_target, ev, dx, dy);
+    } else if (ev.button == 1 && hit) {
+        auto pe = make_pointer_event(static_cast<float>(ev.x), static_cast<float>(ev.y), dx, dy,
+                                     2, _pointer_buttons, 1, "mouse",
+                                     ev.ctrl, ev.shift, ev.alt, ev.meta, 1, nullptr);
+        _js.dispatch_mouse_event(hit, "contextmenu", pe);
+    }
+}
+
+void Browser::handle_click(int mx, int my) {
+    InputEvent md{};
+    md.type = EventType::MouseDown; md.x = mx; md.y = my; md.button = 0; md.buttons_mask = 1;
+    handle_mouse_down(md);
+    InputEvent mu{};
+    mu.type = EventType::MouseUp; mu.x = mx; mu.y = my; mu.button = 0; mu.buttons_mask = 0;
+    handle_mouse_up(mu);
+}
+
+void Browser::activate_element(Node* hit, const InputEvent& ev, float dx, float dy) {
+    if (!hit || !_doc) return;
+    auto pe = make_pointer_event(static_cast<float>(ev.x), static_cast<float>(ev.y), dx, dy,
+                                 0, 0, 1, "mouse", ev.ctrl, ev.shift, ev.alt, ev.meta,
+                                 std::max(1, _click_detail), nullptr);
+    if (!_js.dispatch_mouse_event(hit, "click", pe)) return; // preventDefault() cancelled activation
+
+    if (_click_detail == 2) {
+        _js.dispatch_mouse_event(hit, "dblclick", pe);
+    }
+
+    // Walk ancestors for default HTML activation behavior
     for (Node* cur = hit; cur; cur = cur->parent) {
-        if (cur->is_element() && cur->tag == "a" && cur->has_attr("href")) {
+        if (!cur->is_element()) continue;
+
+        if (cur->tag == "label") {
+            Node* ctl = nullptr;
+            if (cur->has_attr("for")) {
+                ctl = _doc->get_element_by_id(cur->attr("for"));
+            } else {
+                std::function<Node*(Node*)> find_ctl = [&](Node* n) -> Node* {
+                    for (const auto& ch : n->children) {
+                        if (ch->is_element() && (ch->tag == "input" || ch->tag == "textarea" || ch->tag == "select" || ch->tag == "button"))
+                            return ch.get();
+                        if (Node* f = find_ctl(ch.get())) return f;
+                    }
+                    return nullptr;
+                };
+                ctl = find_ctl(cur);
+            }
+            if (ctl && ctl != hit && !ctl->has_attr("disabled")) {
+                focus_node(ctl);
+                if (ctl->tag == "input" && (ascii_ieq(ctl->attr("type"), "checkbox") || ascii_ieq(ctl->attr("type"), "radio"))) {
+                    activate_element(ctl, ev, dx, dy);
+                }
+            }
+            return;
+        }
+
+        if (cur->has_attr("disabled")) return;
+
+        if (cur->tag == "input") {
+            std::string_view type = cur->attr("type");
+            if (ascii_ieq(type, "checkbox")) {
+                cur->set_checked(!cur->is_checked());
+                _doc->mark_dirty();
+                _js.dispatch_input_event(cur, "input", DomInputEvent{"", ""});
+                _js.dispatch_event(cur, "change");
+                return;
+            }
+            if (ascii_ieq(type, "radio")) {
+                if (!cur->is_checked()) {
+                    std::string_view rname = cur->attr("name");
+                    Node* scope = owning_form(cur);
+                    if (!scope) scope = _doc->root.get();
+                    if (!rname.empty() && scope) {
+                        std::function<void(Node*)> uncheck = [&](Node* n) {
+                            if (!n) return;
+                            if (n->is_element() && n != cur && n->tag == "input" &&
+                                ascii_ieq(n->attr("type"), "radio") && n->attr("name") == rname) {
+                                n->set_checked(false);
+                            }
+                            for (const auto& ch : n->children) uncheck(ch.get());
+                        };
+                        uncheck(scope);
+                    }
+                    cur->set_checked(true);
+                    _doc->mark_dirty();
+                    _js.dispatch_input_event(cur, "input", DomInputEvent{"", ""});
+                    _js.dispatch_event(cur, "change");
+                }
+                return;
+            }
+            if (ascii_ieq(type, "submit")) {
+                if (Node* form = owning_form(cur)) submit_form(form, cur, true);
+                return;
+            }
+            if (ascii_ieq(type, "reset")) {
+                if (Node* form = owning_form(cur)) reset_form(form);
+                return;
+            }
+            return;
+        }
+
+        if (cur->tag == "select") {
+            _open_select = (_open_select == cur) ? nullptr : cur;
+            _open_select_hover = _open_select ? cur->selected_option_index() : -1;
+            _dirty_chrome = true;
+            return;
+        }
+
+        if (cur->tag == "button") {
+            std::string_view btype = cur->attr("type");
+            if (ascii_ieq(btype, "reset")) {
+                if (Node* form = owning_form(cur)) reset_form(form);
+            } else if (btype.empty() || ascii_ieq(btype, "submit")) {
+                if (Node* form = owning_form(cur)) submit_form(form, cur, true);
+            }
+            return;
+        }
+
+        if (cur->tag == "a" && cur->has_attr("href")) {
             Url next = Url::resolve(_current_url, cur->attr("href"));
             if (next.valid) navigate(next.str(), true);
             return;
         }
     }
+}
+
+void Browser::cycle_focus(bool backwards) {
+    if (!_doc || !_doc->root) return;
+    std::vector<Node*> focusables;
+    std::function<void(Node*)> walk = [&](Node* n) {
+        if (!n) return;
+        if (n->is_element()) {
+            auto sit = _styles.find(n);
+            if (sit != _styles.end() && sit->second.display == Display::None) return;
+            if (is_tab_focusable(n, _styles)) focusables.push_back(n);
+        }
+        for (const auto& ch : n->children) walk(ch.get());
+    };
+    walk(_doc->root.get());
+    if (focusables.empty()) return;
+
+    Node* cur = _doc->focused_node;
+    auto it = std::find(focusables.begin(), focusables.end(), cur);
+    size_t next_idx = 0;
+    if (it == focusables.end()) {
+        next_idx = backwards ? (focusables.size() - 1) : 0;
+    } else {
+        size_t pos = static_cast<size_t>(it - focusables.begin());
+        if (backwards) next_idx = (pos == 0) ? (focusables.size() - 1) : (pos - 1);
+        else next_idx = (pos + 1) % focusables.size();
+    }
+    focus_node(focusables[next_idx]);
+}
+
+void Browser::reset_form(Node* form) {
+    if (!form || !_doc) return;
+    bool dp = false;
+    _js.dispatch_event(form, "reset", &dp);
+    if (dp) return;
+    std::function<void(Node*)> walk = [&](Node* n) {
+        if (!n) return;
+        if (n->is_element() && (n->tag == "input" || n->tag == "textarea" || n->tag == "select")) {
+            n->reset_control();
+        }
+        for (const auto& ch : n->children) walk(ch.get());
+    };
+    walk(form);
+    if (_doc->focused_node && is_text_editable_input(_doc->focused_node)) {
+        _focus_initial_value = _doc->focused_node->get_control_value();
+    }
+    _doc->mark_dirty();
+}
+
+void Browser::submit_form(Node* form, Node* submitter, bool fire_event) {
+    if (!form || !_doc) return;
+    if (fire_event && !_js.dispatch_submit_event(form, submitter)) return;
+
+    // Collect enabled named form controls (HTML5 §4.10.21)
+    std::vector<std::pair<std::string, std::string>> pairs;
+    std::function<void(Node*)> walk = [&](Node* n) {
+        if (!n) return;
+        if (n->is_element() && !n->has_attr("disabled")) {
+            std::string_view name = n->attr("name");
+            if (!name.empty()) {
+                if (n->tag == "input") {
+                    std::string_view t = n->attr("type");
+                    if (ascii_ieq(t, "checkbox") || ascii_ieq(t, "radio")) {
+                        if (n->is_checked()) {
+                            std::string v = n->has_attr("value") ? std::string(n->attr("value")) : "on";
+                            pairs.emplace_back(std::string(name), std::move(v));
+                        }
+                    } else if (ascii_ieq(t, "submit") || ascii_ieq(t, "button") || ascii_ieq(t, "reset")) {
+                        if (n == submitter) {
+                            pairs.emplace_back(std::string(name), n->get_control_value());
+                        }
+                    } else if (!ascii_ieq(t, "file")) {
+                        pairs.emplace_back(std::string(name), n->get_control_value());
+                    }
+                } else if (n->tag == "textarea" || n->tag == "select") {
+                    pairs.emplace_back(std::string(name), n->get_control_value());
+                } else if (n->tag == "button" && n == submitter) {
+                    pairs.emplace_back(std::string(name), std::string(n->attr("value")));
+                }
+            }
+        }
+        for (const auto& ch : n->children) walk(ch.get());
+    };
+    walk(form);
+
+    std::string encoded;
+    for (size_t i = 0; i < pairs.size(); ++i) {
+        if (i > 0) encoded.push_back('&');
+        encoded += url_encode_component(pairs[i].first);
+        encoded.push_back('=');
+        encoded += url_encode_component(pairs[i].second);
+    }
+
+    std::string_view action_attr = form->attr("action");
+    Url action_url = action_attr.empty() ? _current_url : Url::resolve(_current_url, action_attr);
+    if (!action_url.valid) return;
+
+    std::string_view method = form->attr("method");
+    if (ascii_ieq(method, "post")) {
+        HttpRequest req;
+        req.url = action_url;
+        req.method = "POST";
+        req.body = encoded;
+        req.headers.emplace_back("Content-Type", "application/x-www-form-urlencoded");
+        HttpResponse res = _http.send(req, 6);
+        Url final_u = res.final_url.valid ? res.final_url : action_url;
+        if (_history_idx + 1 < static_cast<int>(_history.size()))
+            _history.resize(static_cast<size_t>(_history_idx + 1));
+        _history.push_back(final_u);
+        _history_idx = static_cast<int>(_history.size()) - 1;
+        load_html(res.body_text(), final_u);
+    } else {
+        action_url.query = encoded;
+        action_url.fragment.clear();
+        navigate(action_url.str(), true);
+    }
+}
+
+void Browser::handle_text_input(const InputEvent& ev) {
+    if (ev.text.empty()) return;
+    if (_url_focused) {
+        _url_input += ev.text;
+        _dirty_chrome = true;
+        return;
+    }
+    if (!_doc) return;
+    Node* foc = _doc->focused_node;
+    if (!foc || !is_text_editable_input(foc) || foc->has_attr("disabled") || foc->has_attr("readonly")) return;
+
+    DomInputEvent bi{ev.text, "insertText"};
+    if (!_js.dispatch_input_event(foc, "beforeinput", bi)) return;
+
+    std::string val = foc->get_control_value();
+    size_t pos = std::min(foc->caret_pos, val.size());
+    std::string ins = ev.text;
+    if (foc->has_attr("maxlength")) {
+        float ml = -1.0f;
+        if (parse_float(foc->attr("maxlength"), ml) && ml >= 0.0f) {
+            size_t max_len = static_cast<size_t>(ml);
+            if (val.size() >= max_len) return;
+            if (val.size() + ins.size() > max_len) ins.resize(max_len - val.size());
+        }
+    }
+    val.insert(pos, ins);
+    foc->caret_pos = pos + ins.size();
+    foc->set_control_value(val);
+    _doc->mark_dirty();
+    _js.dispatch_input_event(foc, "input", bi);
+}
+
+void Browser::handle_key_event(const InputEvent& ev, bool is_down) {
+    // Browser-level shortcuts always handled first on KeyDown
+    if (is_down) {
+        if (ev.ctrl && ev.key == KeyCode::CharL) {
+            _url_focused = true;
+            _dirty_chrome = true;
+            return;
+        }
+        if (ev.ctrl && ev.key == KeyCode::Plus) { set_zoom(_zoom * 1.2f, true); return; }
+        if (ev.ctrl && ev.key == KeyCode::Minus) { set_zoom(_zoom / 1.2f, true); return; }
+        if (ev.ctrl && ev.key == KeyCode::Zero) { reset_zoom(true); return; }
+        if (ev.key == KeyCode::F5) { reload(); return; }
+        if (ev.alt && ev.key == KeyCode::Left) { go_back(); return; }
+        if (ev.alt && ev.key == KeyCode::Right) { go_forward(); return; }
+
+        if (_url_focused) {
+            if (ev.ctrl && ev.key == KeyCode::CharC) {
+                PlatformWindow::set_clipboard_text(_url_input);
+            } else if (ev.ctrl && ev.key == KeyCode::CharV) {
+                _url_input += PlatformWindow::get_clipboard_text();
+                _dirty_chrome = true;
+            } else if (ev.ctrl && ev.key == KeyCode::CharA) {
+                _url_input.clear();
+                _dirty_chrome = true;
+            } else if (ev.key == KeyCode::Backspace && !_url_input.empty()) {
+                _url_input.resize(utf8_prev_char(_url_input, _url_input.size()));
+                _dirty_chrome = true;
+            } else if (ev.key == KeyCode::Return) {
+                _url_focused = false;
+                _dirty_chrome = true;
+                navigate(_url_input, true);
+            } else if (ev.key == KeyCode::Escape) {
+                _url_focused = false;
+                _url_input = _current_url.str();
+                _dirty_chrome = true;
+            }
+            return;
+        }
+    } else if (_url_focused) {
+        return;
+    }
+
+    if (!_doc) return;
+    Node* foc = _doc->focused_node;
+    Node* target = foc ? foc : _doc->body();
+    if (!target) target = _doc->document_element();
+
+    auto ke = make_keyboard_event(ev);
+    bool allowed = _js.dispatch_keyboard_event(target, is_down ? "keydown" : "keyup", ke);
+    if (!is_down || !allowed) return;
+
+    // 1. Open <select> dropdown keyboard navigation
+    if (_open_select) {
+        std::vector<Node*> opts;
+        collect_select_opts(_open_select, opts);
+        if (ev.key == KeyCode::Escape) {
+            _open_select = nullptr;
+            _open_select_hover = -1;
+            _dirty_chrome = true;
+            return;
+        }
+        if (ev.key == KeyCode::Down && !opts.empty()) {
+            _open_select_hover = std::min(static_cast<int>(opts.size()) - 1,
+                                          (_open_select_hover < 0 ? _open_select->selected_option_index() : _open_select_hover) + 1);
+            _dirty_chrome = true;
+            return;
+        }
+        if (ev.key == KeyCode::Up && !opts.empty()) {
+            _open_select_hover = std::max(0,
+                                          (_open_select_hover < 0 ? _open_select->selected_option_index() : _open_select_hover) - 1);
+            _dirty_chrome = true;
+            return;
+        }
+        if ((ev.key == KeyCode::Return || ev.key == KeyCode::Space) && !opts.empty()) {
+            Node* sel = _open_select;
+            int idx = (_open_select_hover >= 0) ? _open_select_hover : sel->selected_option_index();
+            int prev_idx = sel->selected_option_index();
+            _open_select = nullptr;
+            _open_select_hover = -1;
+            _dirty_chrome = true;
+            if (idx != prev_idx) {
+                sel->select_option_index(idx);
+                _doc->mark_dirty();
+                _js.dispatch_input_event(sel, "input", DomInputEvent{"", "insertReplacementText"});
+                _js.dispatch_event(sel, "change");
+            }
+            return;
+        }
+    }
+
+    // 2. Tab / Shift+Tab focus cycling
+    if (ev.key == KeyCode::Tab) {
+        cycle_focus(ev.shift);
+        return;
+    }
+
+    // 3. Focused form control keyboard handling
+    if (foc) {
+        if (is_text_editable_input(foc)) {
+            const bool editable = !foc->has_attr("disabled") && !foc->has_attr("readonly");
+            std::string val = foc->get_control_value();
+            size_t pos = std::min(foc->caret_pos, val.size());
+
+            if (ev.ctrl && ev.key == KeyCode::CharC) {
+                PlatformWindow::set_clipboard_text(val);
+                return;
+            }
+            if (ev.ctrl && ev.key == KeyCode::CharX && editable) {
+                PlatformWindow::set_clipboard_text(val);
+                if (_js.dispatch_input_event(foc, "beforeinput", DomInputEvent{"", "deleteByCut"})) {
+                    foc->caret_pos = 0;
+                    foc->set_control_value("");
+                    _doc->mark_dirty();
+                    _js.dispatch_input_event(foc, "input", DomInputEvent{"", "deleteByCut"});
+                }
+                return;
+            }
+            if (ev.ctrl && ev.key == KeyCode::CharV && editable) {
+                std::string clip = PlatformWindow::get_clipboard_text();
+                if (!clip.empty()) {
+                    InputEvent ti{};
+                    ti.type = EventType::TextInput;
+                    ti.text = std::move(clip);
+                    handle_text_input(ti);
+                }
+                return;
+            }
+            if (ev.key == KeyCode::Backspace && editable) {
+                if (pos > 0 && _js.dispatch_input_event(foc, "beforeinput", DomInputEvent{"", "deleteContentBackward"})) {
+                    size_t prev = utf8_prev_char(val, pos);
+                    val.erase(prev, pos - prev);
+                    foc->caret_pos = prev;
+                    foc->set_control_value(val);
+                    _doc->mark_dirty();
+                    _js.dispatch_input_event(foc, "input", DomInputEvent{"", "deleteContentBackward"});
+                }
+                return;
+            }
+            if (ev.key == KeyCode::Delete && editable) {
+                if (pos < val.size() && _js.dispatch_input_event(foc, "beforeinput", DomInputEvent{"", "deleteContentForward"})) {
+                    size_t next = utf8_next_char(val, pos);
+                    val.erase(pos, next - pos);
+                    foc->caret_pos = pos;
+                    foc->set_control_value(val);
+                    _doc->mark_dirty();
+                    _js.dispatch_input_event(foc, "input", DomInputEvent{"", "deleteContentForward"});
+                }
+                return;
+            }
+            if (ev.key == KeyCode::Left) {
+                foc->caret_pos = utf8_prev_char(val, pos);
+                _doc->dirty_layout = true;
+                return;
+            }
+            if (ev.key == KeyCode::Right) {
+                foc->caret_pos = utf8_next_char(val, pos);
+                _doc->dirty_layout = true;
+                return;
+            }
+            if (ev.key == KeyCode::Home) {
+                foc->caret_pos = 0;
+                _doc->dirty_layout = true;
+                return;
+            }
+            if (ev.key == KeyCode::End) {
+                foc->caret_pos = val.size();
+                _doc->dirty_layout = true;
+                return;
+            }
+            if (ev.key == KeyCode::Return) {
+                if (foc->tag == "textarea" && editable) {
+                    if (_js.dispatch_input_event(foc, "beforeinput", DomInputEvent{"\n", "insertLineBreak"})) {
+                        val.insert(pos, "\n");
+                        foc->caret_pos = pos + 1;
+                        foc->set_control_value(val);
+                        _doc->mark_dirty();
+                        _js.dispatch_input_event(foc, "input", DomInputEvent{"\n", "insertLineBreak"});
+                    }
+                } else if (foc->tag == "input") {
+                    if (val != _focus_initial_value) {
+                        _focus_initial_value = val;
+                        _js.dispatch_event(foc, "change");
+                    }
+                    if (Node* form = owning_form(foc)) submit_form(form, foc, true);
+                }
+                return;
+            }
+            if (ev.key == KeyCode::Escape) {
+                focus_node(nullptr);
+                return;
+            }
+            return;
+        }
+
+        if (foc->tag == "select") {
+            std::vector<Node*> opts;
+            collect_select_opts(foc, opts);
+            if ((ev.key == KeyCode::Down || ev.key == KeyCode::Up) && !opts.empty()) {
+                int cur = foc->selected_option_index();
+                int next = std::clamp(cur + (ev.key == KeyCode::Down ? 1 : -1), 0, static_cast<int>(opts.size()) - 1);
+                if (next != cur) {
+                    foc->select_option_index(next);
+                    _doc->mark_dirty();
+                    _js.dispatch_input_event(foc, "input", DomInputEvent{"", "insertReplacementText"});
+                    _js.dispatch_event(foc, "change");
+                }
+                return;
+            }
+            if (ev.key == KeyCode::Space || ev.key == KeyCode::Return) {
+                _open_select = foc;
+                _open_select_hover = foc->selected_option_index();
+                _dirty_chrome = true;
+                return;
+            }
+        }
+
+        if (foc->tag == "input" && (ascii_ieq(foc->attr("type"), "checkbox") || ascii_ieq(foc->attr("type"), "radio"))) {
+            if (ev.key == KeyCode::Space) {
+                activate_element(foc, ev, 0.0f, 0.0f);
+                return;
+            }
+        }
+
+        if (foc->tag == "button" || (foc->tag == "input" && (ascii_ieq(foc->attr("type"), "submit") || ascii_ieq(foc->attr("type"), "button") || ascii_ieq(foc->attr("type"), "reset")))) {
+            if (ev.key == KeyCode::Return || ev.key == KeyCode::Space) {
+                activate_element(foc, ev, 0.0f, 0.0f);
+                return;
+            }
+        }
+
+        if (foc->tag == "a" && foc->has_attr("href") && ev.key == KeyCode::Return) {
+            activate_element(foc, ev, 0.0f, 0.0f);
+            return;
+        }
+    }
+
+    // 4. Default page scrolling when no text field captured the key
+    const float step = 72.0f / std::max(0.25f, _zoom);
+    if (ev.key == KeyCode::Down) scroll_by(step, true);
+    else if (ev.key == KeyCode::Up) scroll_by(-step, true);
+    else if (ev.key == KeyCode::Left) scroll_by_2d(-step, 0.0f, true);
+    else if (ev.key == KeyCode::Right) scroll_by_2d(step, 0.0f, true);
+    else if (ev.key == KeyCode::PageDown) scroll_by(static_cast<float>(_h) * 0.85f / std::max(0.25f, _zoom), true);
+    else if (ev.key == KeyCode::PageUp) scroll_by(-static_cast<float>(_h) * 0.85f / std::max(0.25f, _zoom), true);
+    else if (ev.key == KeyCode::Space) scroll_by((ev.shift ? -1.0f : 1.0f) * static_cast<float>(_h) * 0.85f / std::max(0.25f, _zoom), true);
+    else if (ev.key == KeyCode::Home) { _scroll_dir = -1; _target_scroll_y = 0.0f; _dirty_present = true; }
+    else if (ev.key == KeyCode::End) { _scroll_dir = 1; _target_scroll_y = _content_h; clamp_scroll(); _dirty_present = true; }
 }
 
 void Browser::handle_touch_down(const InputEvent& ev) {
@@ -1116,6 +2124,9 @@ void Browser::handle_touch_down(const InputEvent& ev) {
         float dx = 0.0f, dy = 0.0f;
         screen_to_doc(sx, sy, dx, dy);
         if (Node* hit = const_cast<Node*>(_layout->hit_test(dx, dy))) {
+            auto pe = make_pointer_event(sx, sy, dx, dy, 0, 1, ev.finger_id, "touch",
+                                         ev.ctrl, ev.shift, ev.alt, ev.meta, 0, nullptr);
+            _js.dispatch_pointer_event(hit, "pointerdown", pe);
             _js.dispatch_touch_event(hit, "touchstart", dx, dy, ev.finger_id);
         }
     }
@@ -1197,6 +2208,9 @@ void Browser::handle_touch_move(const InputEvent& ev) {
         float dx = 0.0f, dy = 0.0f;
         screen_to_doc(sx, sy, dx, dy);
         if (Node* hit = const_cast<Node*>(_layout->hit_test(dx, dy))) {
+            auto pe = make_pointer_event(sx, sy, dx, dy, 0, 1, ev.finger_id, "touch",
+                                         ev.ctrl, ev.shift, ev.alt, ev.meta, 0, nullptr);
+            _js.dispatch_pointer_event(hit, "pointermove", pe);
             _js.dispatch_touch_event(hit, "touchmove", dx, dy, ev.finger_id);
         }
     }
@@ -1215,6 +2229,9 @@ void Browser::handle_touch_up(const InputEvent& ev, bool cancelled) {
         float dx = 0.0f, dy = 0.0f;
         screen_to_doc(sx, sy, dx, dy);
         if (Node* hit = const_cast<Node*>(_layout->hit_test(dx, dy))) {
+            auto pe = make_pointer_event(sx, sy, dx, dy, 0, 0, ev.finger_id, "touch",
+                                         ev.ctrl, ev.shift, ev.alt, ev.meta, 0, nullptr);
+            _js.dispatch_pointer_event(hit, cancelled ? "pointercancel" : "pointerup", pe);
             _js.dispatch_touch_event(hit, cancelled ? "touchcancel" : "touchend", dx, dy, ev.finger_id);
         }
     }
@@ -1264,10 +2281,13 @@ bool Browser::handle_event(const InputEvent& ev) {
         resize(ev.x, ev.y);
         break;
     case EventType::MouseMove:
-        update_hover(ev.x, ev.y);
+        update_hover(ev.x, ev.y, &ev);
         break;
     case EventType::MouseDown:
-        if (ev.button == 0) handle_click(ev.x, ev.y);
+        handle_mouse_down(ev);
+        break;
+    case EventType::MouseUp:
+        handle_mouse_up(ev);
         break;
     case EventType::MouseWheel:
         if (ev.ctrl) {
@@ -1276,8 +2296,9 @@ bool Browser::handle_event(const InputEvent& ev) {
             float fy = (ev.fx > 0.0f || ev.fy > 0.0f) ? ev.fy : static_cast<float>(_h) * 0.5f;
             zoom_at(_zoom * factor, fx, fy, false);
         } else {
-            // Smooth scrolling: never rebuilds DisplayList, just eases scroll_y over pre-rendered tiles!
-            scroll_by(-static_cast<float>(ev.wheel_y) * (96.0f / std::max(0.25f, _zoom)), true);
+            // Smooth scrolling: never rebuilds DisplayList, just eases scroll_x/y over pre-rendered tiles!
+            const float scale = 96.0f / std::max(0.25f, _zoom);
+            scroll_by_2d(static_cast<float>(ev.wheel_x) * scale, -static_cast<float>(ev.wheel_y) * scale, true);
         }
         break;
     case EventType::TouchDown:
@@ -1300,51 +2321,13 @@ bool Browser::handle_event(const InputEvent& ev) {
         }
         break;
     case EventType::TextInput:
-        if (_url_focused) {
-            _url_input += ev.text;
-            _dirty_chrome = true;
-        }
+        handle_text_input(ev);
         break;
     case EventType::KeyDown:
-        if (ev.ctrl && ev.key == KeyCode::CharL) {
-            _url_focused = true;
-            _dirty_chrome = true;
-        } else if (ev.ctrl && ev.key == KeyCode::Plus) {
-            set_zoom(_zoom * 1.2f, true);
-        } else if (ev.ctrl && ev.key == KeyCode::Minus) {
-            set_zoom(_zoom / 1.2f, true);
-        } else if (ev.ctrl && ev.key == KeyCode::Zero) {
-            reset_zoom(true);
-        } else if (ev.key == KeyCode::F5) {
-            reload();
-        } else if (ev.alt && ev.key == KeyCode::Left) {
-            go_back();
-        } else if (ev.alt && ev.key == KeyCode::Right) {
-            go_forward();
-        } else if (_url_focused) {
-            if (ev.key == KeyCode::Backspace && !_url_input.empty()) {
-                _url_input.pop_back();
-                _dirty_chrome = true;
-            } else if (ev.key == KeyCode::Return) {
-                _url_focused = false;
-                _dirty_chrome = true;
-                navigate(_url_input, true);
-            } else if (ev.key == KeyCode::Escape) {
-                _url_focused = false;
-                _url_input = _current_url.str();
-                _dirty_chrome = true;
-            }
-        } else {
-            const float step = 72.0f / std::max(0.25f, _zoom);
-            if (ev.key == KeyCode::Down) scroll_by(step, true);
-            else if (ev.key == KeyCode::Up) scroll_by(-step, true);
-            else if (ev.key == KeyCode::Left) scroll_by_2d(-step, 0.0f, true);
-            else if (ev.key == KeyCode::Right) scroll_by_2d(step, 0.0f, true);
-            else if (ev.key == KeyCode::PageDown) scroll_by(static_cast<float>(_h) * 0.85f / std::max(0.25f, _zoom), true);
-            else if (ev.key == KeyCode::PageUp) scroll_by(-static_cast<float>(_h) * 0.85f / std::max(0.25f, _zoom), true);
-            else if (ev.key == KeyCode::Home) { _scroll_dir = -1; _target_scroll_y = 0.0f; _dirty_present = true; }
-            else if (ev.key == KeyCode::End) { _scroll_dir = 1; _target_scroll_y = _content_h; clamp_scroll(); _dirty_present = true; }
-        }
+        handle_key_event(ev, true);
+        break;
+    case EventType::KeyUp:
+        handle_key_event(ev, false);
         break;
     default:
         break;

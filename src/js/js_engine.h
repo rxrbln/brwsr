@@ -30,10 +30,38 @@ struct JsHttpResponse {
     std::vector<std::pair<std::string, std::string>> headers;
 };
 
+struct DomPointerEvent {
+    float client_x = 0.0f, client_y = 0.0f;
+    float page_x = 0.0f, page_y = 0.0f;
+    int button = 0;
+    uint32_t buttons = 0;
+    int64_t pointer_id = 1;
+    std::string pointer_type = "mouse";
+    bool is_primary = true;
+    bool ctrl = false, shift = false, alt = false, meta = false;
+    int detail = 0;
+    Node* related_target = nullptr;
+};
+
+struct DomKeyboardEvent {
+    std::string key;
+    std::string code;
+    int key_code = 0;
+    bool ctrl = false, shift = false, alt = false, meta = false;
+    bool repeat = false;
+};
+
+struct DomInputEvent {
+    std::string data;
+    std::string input_type;
+};
+
 class JsEngine {
 public:
     using ModuleFetcher = std::function<bool(std::string_view url, std::string& out_code)>;
     using HttpFetcher = std::function<bool(const JsHttpRequest& req, JsHttpResponse& out_res)>;
+    using FocusHandler = std::function<void(Node* target)>;
+    using SubmitHandler = std::function<void(Node* form, Node* submitter)>;
 
     JsEngine();
     ~JsEngine();
@@ -43,6 +71,8 @@ public:
 
     void set_module_fetcher(ModuleFetcher fn);
     void set_http_fetcher(HttpFetcher fn);
+    void set_focus_handler(FocusHandler fn);
+    void set_submit_handler(SubmitHandler fn);
     void attach(Document* doc, const std::string& url, int viewport_w, int viewport_h,
                 float dpr = 1.0f, bool coarse_pointer = false);
     void sync_visual_viewport(float offset_x, float offset_y, float page_x, float page_y,
@@ -51,7 +81,13 @@ public:
     bool eval_module(std::string_view code, std::string_view module_url,
                      std::string* out_result = nullptr, std::string* out_error = nullptr);
     void set_current_script(Node* script_node);
-    bool dispatch_event(Node* target, std::string_view event_type);
+    bool dispatch_event(Node* target, std::string_view event_type, bool* out_default_prevented = nullptr);
+    bool dispatch_mouse_event(Node* target, std::string_view event_type, const DomPointerEvent& info);
+    bool dispatch_pointer_event(Node* target, std::string_view event_type, const DomPointerEvent& info);
+    bool dispatch_keyboard_event(Node* target, std::string_view event_type, const DomKeyboardEvent& info);
+    bool dispatch_focus_event(Node* target, std::string_view event_type, Node* related_target = nullptr);
+    bool dispatch_input_event(Node* target, std::string_view event_type, const DomInputEvent& info);
+    bool dispatch_submit_event(Node* form, Node* submitter = nullptr);
     bool dispatch_touch_event(Node* target, std::string_view event_type, float client_x, float client_y, int64_t touch_id);
     bool dispatch_window_event(std::string_view event_type);
     void tick_timers(double advance_ms = 0.0);

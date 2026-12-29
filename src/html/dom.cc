@@ -157,10 +157,132 @@ Node* Node::prev_element_sibling() const {
     return nullptr;
 }
 
+namespace {
+void collect_select_options(const Node* n, std::vector<Node*>& out) {
+    if (!n) return;
+    for (const auto& ch : n->children) {
+        if (!ch->is_element()) continue;
+        if (ch->tag == "option") out.push_back(ch.get());
+        else if (ch->tag == "optgroup") collect_select_options(ch.get(), out);
+    }
+}
+} // namespace
+
+Node* Node::selected_option() const {
+    if (!is_element() || tag != "select") return nullptr;
+    std::vector<Node*> opts;
+    collect_select_options(this, opts);
+    if (opts.empty()) return nullptr;
+    for (Node* o : opts) {
+        if (o->has_attr("selected")) return o;
+    }
+    return opts[0];
+}
+
+int Node::selected_option_index() const {
+    if (!is_element() || tag != "select") return -1;
+    std::vector<Node*> opts;
+    collect_select_options(this, opts);
+    if (opts.empty()) return -1;
+    for (size_t i = 0; i < opts.size(); ++i) {
+        if (opts[i]->has_attr("selected")) return static_cast<int>(i);
+    }
+    return 0;
+}
+
+void Node::select_option_index(int idx) {
+    if (!is_element() || tag != "select") return;
+    std::vector<Node*> opts;
+    collect_select_options(this, opts);
+    if (opts.empty()) return;
+    if (idx < 0) idx = 0;
+    if (idx >= static_cast<int>(opts.size())) idx = static_cast<int>(opts.size()) - 1;
+    for (size_t i = 0; i < opts.size(); ++i) {
+        if (static_cast<int>(i) == idx) opts[i]->set_attr("selected", "");
+        else opts[i]->remove_attr("selected");
+    }
+}
+
+std::string Node::selected_option_label() const {
+    Node* opt = selected_option();
+    if (!opt) return {};
+    std::string label = opt->text_content();
+    if (label.empty()) label = std::string(opt->attr("label"));
+    if (label.empty()) label = std::string(opt->attr("value"));
+    return std::string(trim_view(label));
+}
+
+std::string Node::get_control_value() const {
+    if (!is_element()) return {};
+    if (tag == "select") {
+        Node* opt = selected_option();
+        if (!opt) return {};
+        if (opt->has_attr("value")) return std::string(opt->attr("value"));
+        return std::string(trim_view(opt->text_content()));
+    }
+    if (value_dirty) return control_value;
+    if (tag == "textarea") return text_content();
+    return std::string(attr("value"));
+}
+
+void Node::set_control_value(std::string_view v) {
+    if (!is_element()) return;
+    if (tag == "select") {
+        std::vector<Node*> opts;
+        collect_select_options(this, opts);
+        for (size_t i = 0; i < opts.size(); ++i) {
+            std::string ov = opts[i]->has_attr("value")
+                ? std::string(opts[i]->attr("value"))
+                : std::string(trim_view(opts[i]->text_content()));
+            if (ov == v) {
+                select_option_index(static_cast<int>(i));
+                return;
+            }
+        }
+        return;
+    }
+    control_value.assign(v.data(), v.size());
+    value_dirty = true;
+    if (caret_pos > control_value.size()) caret_pos = control_value.size();
+}
+
+bool Node::is_checked() const {
+    if (checked_dirty) return control_checked;
+    return has_attr("checked");
+}
+
+void Node::set_checked(bool c) {
+    control_checked = c;
+    checked_dirty = true;
+}
+
+void Node::reset_control() {
+    value_dirty = false;
+    control_value.clear();
+    checked_dirty = false;
+    control_checked = false;
+    caret_pos = 0;
+}
+
 Document::Document() {
     root = std::make_unique<Node>();
     root->id = next_id++;
     root->type = NodeType::Document;
+}
+
+void Document::set_focused(Node* node) {
+    if (node == focused_node) return;
+    if (focused_node) {
+        focused_node->focused = false;
+        for (Node* p = focused_node; p; p = p->parent) p->focus_within = false;
+    }
+    focused_node = node;
+    if (focused_node) {
+        focused_node->focused = true;
+        for (Node* p = focused_node; p; p = p->parent) p->focus_within = true;
+    }
+    dirty_style = true;
+    dirty_paint = true;
 }
 
 void Document::define_custom_element(std::string_view tag) {

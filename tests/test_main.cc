@@ -948,6 +948,200 @@ void test_mobile_tablet_touch_and_zoom() {
     CHECK(std::fabs(tb.zoom_scale() - 2.0f) < 0.05f);
 }
 
+void test_interactive_forms_and_dom_events() {
+    brwsr::Browser b(800, 600, true);
+    b.load_html(
+        "<!doctype html><html><head><style>"
+        "body{margin:0;font-size:16px;}"
+        "#wrap{padding:10px;}"
+        "#wrap:focus-within{background:#fef3c7;}"
+        "#name{display:block;width:200px;height:28px;margin-bottom:8px;}"
+        "#notes{display:block;width:200px;height:60px;margin-bottom:8px;}"
+        "#lbl{display:inline-block;width:100px;height:24px;}"
+        "#cb,#r1,#r2{margin:4px;}"
+        "#lang{display:block;width:160px;height:28px;margin-top:8px;}"
+        "#sub,#rst,#dis{display:inline-block;width:80px;height:28px;margin-top:8px;}"
+        "#lnk{display:inline-block;width:80px;height:24px;}"
+        "</style></head><body>"
+        "<div id='wrap'>"
+        "<form id='f' action='about:submitted' method='get'>"
+        "  <input id='name' name='user' type='text' value=''>"
+        "  <textarea id='notes' name='bio'>init</textarea>"
+        "  <label id='lbl' for='cb'>Agree</label><input id='cb' name='ok' type='checkbox'>"
+        "  <input id='r1' name='tier' type='radio' value='free' checked>"
+        "  <input id='r2' name='tier' type='radio' value='pro'>"
+        "  <select id='lang' name='lang'><option value='en'>English</option><option value='de'>Deutsch</option><option value='fr'>French</option></select>"
+        "  <button id='dis' type='button' disabled>Off</button>"
+        "  <button id='sub' type='submit'>Send</button>"
+        "  <button id='rst' type='reset'>Reset</button>"
+        "</form>"
+        "<a id='lnk' href='about:blocked'>Link</a>"
+        "</div>"
+        "<script>"
+        "window.__log = [];"
+        "const wrap = document.getElementById('wrap');"
+        "const f = document.getElementById('f');"
+        "const nameEl = document.getElementById('name');"
+        "const notesEl = document.getElementById('notes');"
+        "const cbEl = document.getElementById('cb');"
+        "const r2El = document.getElementById('r2');"
+        "const langEl = document.getElementById('lang');"
+        "const lnk = document.getElementById('lnk');"
+        "wrap.addEventListener('click', e => window.__log.push('cap:' + e.eventPhase + ':' + (e instanceof MouseEvent)), true);"
+        "nameEl.addEventListener('pointerdown', e => window.__log.push('pd:' + e.pointerType + ':' + (e instanceof PointerEvent)));"
+        "nameEl.addEventListener('mousedown', e => window.__log.push('md:' + e.button));"
+        "nameEl.addEventListener('focus', e => window.__log.push('focus:' + (e instanceof FocusEvent) + ':' + (document.activeElement === nameEl)));"
+        "nameEl.addEventListener('click', e => window.__log.push('tgt:' + e.eventPhase));"
+        "wrap.addEventListener('click', e => window.__log.push('bub:' + e.eventPhase));"
+        "nameEl.addEventListener('keydown', e => { window.__log.push('kd:' + e.key + ':' + (e instanceof KeyboardEvent)); if (e.key === 'F5') e.preventDefault(); });"
+        "nameEl.addEventListener('beforeinput', e => { if (e.data === '!') e.preventDefault(); });"
+        "nameEl.addEventListener('input', e => window.__log.push('in:' + nameEl.value));"
+        "nameEl.addEventListener('change', () => window.__log.push('chg:' + nameEl.value));"
+        "cbEl.addEventListener('change', () => window.__log.push('cb:' + cbEl.checked));"
+        "r2El.addEventListener('change', () => window.__log.push('r2:' + r2El.checked));"
+        "langEl.addEventListener('change', () => window.__log.push('lang:' + langEl.value + ':' + langEl.selectedIndex));"
+        "lnk.addEventListener('click', e => { window.__log.push('lnk'); e.preventDefault(); });"
+        "f.addEventListener('submit', e => { window.__log.push('sub:' + (e.submitter ? e.submitter.id : 'none') + ':' + nameEl.value); e.preventDefault(); });"
+        "nameEl.addEventListener('pointerenter', () => window.__log.push('pe'));"
+        "nameEl.addEventListener('pointerleave', () => window.__log.push('pl'));"
+        "</script></body></html>",
+        brwsr::Url::parse("https://example.com/form"));
+
+    auto center_of = [&](const char* id) -> std::pair<int, int> {
+        const brwsr::Node* n = b.document()->get_element_by_id(id);
+        const brwsr::LayoutBox* box = (n && b.layout_root()) ? b.layout_root()->find_box(n) : nullptr;
+        if (!box) return {-1, -1};
+        return {static_cast<int>(box->border_box.x + box->border_box.w * 0.5f),
+                static_cast<int>(box->border_box.y + box->border_box.h * 0.5f)};
+    };
+    auto click_at = [&](int x, int y) {
+        brwsr::InputEvent d{}; d.type = brwsr::EventType::MouseDown; d.x = x; d.y = y; d.button = 0; d.buttons_mask = 1;
+        brwsr::InputEvent u{}; u.type = brwsr::EventType::MouseUp;   u.x = x; u.y = y; u.button = 0; u.buttons_mask = 0;
+        b.handle_event(d);
+        b.handle_event(u);
+    };
+    auto key_press = [&](brwsr::KeyCode kc, bool ctrl = false, bool shift = false) {
+        brwsr::InputEvent d{}; d.type = brwsr::EventType::KeyDown; d.key = kc; d.ctrl = ctrl; d.shift = shift;
+        brwsr::InputEvent u{}; u.type = brwsr::EventType::KeyUp;   u.key = kc; u.ctrl = ctrl; u.shift = shift;
+        b.handle_event(d);
+        b.handle_event(u);
+    };
+    auto type_str = [&](const char* s) {
+        brwsr::InputEvent ti{}; ti.type = brwsr::EventType::TextInput; ti.text = s;
+        b.handle_event(ti);
+    };
+
+    // 1. Pointer enter/leave + click focus + 3-phase capture/target/bubble
+    auto [nx, ny] = center_of("name");
+    CHECK(nx >= 0 && ny >= 0);
+    brwsr::InputEvent mv{}; mv.type = brwsr::EventType::MouseMove; mv.x = nx; mv.y = ny;
+    b.handle_event(mv);
+    click_at(nx, ny);
+    const brwsr::Node* name_node = b.document()->get_element_by_id("name");
+    const brwsr::Node* wrap_node = b.document()->get_element_by_id("wrap");
+    CHECK(b.focused_node() == name_node);
+    CHECK(name_node->focused && wrap_node->focus_within);
+
+    // 2. Typing, beforeinput preventDefault, caret editing (Left/Backspace/Delete), clipboard Ctrl+C/V
+    type_str("Hello");
+    CHECK(name_node->get_control_value() == "Hello");
+    type_str("!"); // blocked by JS beforeinput preventDefault when JS is enabled
+    if (b.js_engine().available()) {
+        CHECK(name_node->get_control_value() == "Hello");
+    }
+    key_press(brwsr::KeyCode::Left);
+    key_press(brwsr::KeyCode::Left);
+    key_press(brwsr::KeyCode::Backspace); // "Hel" -> "He" + "lo" = "Helo"
+    type_str("X");                        // "HeXlo"
+    key_press(brwsr::KeyCode::Delete);    // "HeXo"
+    if (b.js_engine().available()) {
+        CHECK(name_node->get_control_value() == "HeXo");
+    }
+    key_press(brwsr::KeyCode::CharC, true);
+
+    // 3. Tab focus cycling -> textarea (also triggers 'change' on blurred #name)
+    key_press(brwsr::KeyCode::Tab);
+    const brwsr::Node* notes_node = b.document()->get_element_by_id("notes");
+    CHECK(b.focused_node() == notes_node);
+    key_press(brwsr::KeyCode::Return);
+    key_press(brwsr::KeyCode::CharV, true);
+    if (b.js_engine().available()) {
+        CHECK(notes_node->get_control_value() == "init\nHeXo");
+    }
+
+    // 4. Label-for checkbox click + radio group exclusivity
+    auto [lx, ly] = center_of("lbl");
+    mv.x = lx; mv.y = ly; b.handle_event(mv); // triggers pointerleave on #name
+    click_at(lx, ly);
+    const brwsr::Node* cb_node = b.document()->get_element_by_id("cb");
+    CHECK(cb_node->is_checked());
+
+    const brwsr::Node* r1_node = b.document()->get_element_by_id("r1");
+    const brwsr::Node* r2_node = b.document()->get_element_by_id("r2");
+    CHECK(r1_node->is_checked() && !r2_node->is_checked());
+    auto [r2x, r2y] = center_of("r2");
+    click_at(r2x, r2y);
+    CHECK(!r1_node->is_checked() && r2_node->is_checked());
+
+    // 5. Interactive <select> dropdown popup + keyboard selection
+    auto [sx, sy] = center_of("lang");
+    click_at(sx, sy);
+    const brwsr::Node* lang_node = b.document()->get_element_by_id("lang");
+    CHECK(b.open_select_node() == lang_node);
+    b.render_software(); // ensures select popup paints cleanly
+    key_press(brwsr::KeyCode::Down);
+    key_press(brwsr::KeyCode::Return);
+    CHECK(b.open_select_node() == nullptr);
+    CHECK(lang_node->get_control_value() == "de");
+    CHECK(lang_node->selected_option_index() == 1);
+
+    // 6. Submit button fires cancelable submit event with submitter (when JS enabled);
+    //    reset button restores all form controls to defaults.
+    if (b.js_engine().available()) {
+        auto [bx, by] = center_of("sub");
+        click_at(bx, by);
+    }
+    auto [rx, ry] = center_of("rst");
+    click_at(rx, ry);
+    CHECK(name_node->get_control_value().empty());
+    CHECK(notes_node->get_control_value() == "init");
+    CHECK(!cb_node->is_checked());
+    CHECK(r1_node->is_checked() && !r2_node->is_checked());
+
+    // 7. Link click: JS preventDefault() blocks navigation; without JS it follows href
+    auto [ax, ay] = center_of("lnk");
+    click_at(ax, ay);
+    if (b.js_engine().available()) {
+        CHECK(b.current_url().str() == "https://example.com/form");
+    } else {
+        CHECK(b.current_url().str() == "about:blocked");
+    }
+
+    // 8. Verify full JS event sequence & JS focus()/blur()
+    if (b.js_engine().available()) {
+        std::string log;
+        CHECK(b.js_engine().eval("window.__log.join('|')", &log));
+        CHECK(log.find("pe") != std::string::npos);
+        CHECK(log.find("pd:mouse:true") != std::string::npos);
+        CHECK(log.find("md:0") != std::string::npos);
+        CHECK(log.find("focus:true:true") != std::string::npos);
+        CHECK(log.find("cap:1:true|tgt:2|bub:3") != std::string::npos);
+        CHECK(log.find("kd:ArrowLeft:true") != std::string::npos);
+        CHECK(log.find("chg:HeXo") != std::string::npos);
+        CHECK(log.find("pl") != std::string::npos);
+        CHECK(log.find("cb:true") != std::string::npos);
+        CHECK(log.find("r2:true") != std::string::npos);
+        CHECK(log.find("lang:de:1") != std::string::npos);
+        CHECK(log.find("sub:sub:HeXo") != std::string::npos);
+
+        // JS el.focus() / el.blur() sync with C++ Browser focus state
+        CHECK(b.js_engine().eval("document.getElementById('name').focus(); document.activeElement.id", &log));
+        CHECK(log == "name" && b.focused_node() == name_node);
+        CHECK(b.js_engine().eval("document.getElementById('name').blur(); document.activeElement.tagName", &log));
+        CHECK(log == "BODY" && b.focused_node() == nullptr);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -969,6 +1163,7 @@ int main() {
     test_shadow_dom_esm_and_standards();
     test_spa_js_and_layout_standards();
     test_mobile_tablet_touch_and_zoom();
+    test_interactive_forms_and_dom_events();
 
     std::printf("brwsr tests: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

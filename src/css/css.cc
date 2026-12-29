@@ -761,7 +761,8 @@ bool match_simple(const Node* node, const SimpleSelector& ss, PseudoElement expe
     for (const auto& p : ss.pseudos) {
         if (p == "hover") { if (!node->hovered) return false; }
         else if (p == "active") { if (!node->active) return false; }
-        else if (p == "focus" || p == "focus-visible" || p == "focus-within") { if (!node->focused) return false; }
+        else if (p == "focus" || p == "focus-visible") { if (!node->focused) return false; }
+        else if (p == "focus-within") { if (!node->focus_within) return false; }
         else if (p == "root") { if (node->tag != "html") return false; }
         else if (p == "first-child") { if (node->prev_element_sibling() != nullptr) return false; }
         else if (p == "last-child") { if (node->next_element_sibling() != nullptr) return false; }
@@ -782,7 +783,7 @@ bool match_simple(const Node* node, const SimpleSelector& ss, PseudoElement expe
         } else if (p == "visited") {
             return false;
         } else if (p == "checked") {
-            if (!node->has_attr("checked")) return false;
+            if (!(node->is_checked() || (node->tag == "option" && node->has_attr("selected")))) return false;
         } else if (p == "disabled") {
             if (!node->has_attr("disabled")) return false;
         } else if (p == "enabled") {

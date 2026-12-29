@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "gfx/paint.h"
+#include "core/str.h"
 
 #include <algorithm>
 #include <cmath>
@@ -143,8 +144,10 @@ void paint_box_self(const LayoutBox& box, std::vector<DrawCmd>& out, float op, b
         }
     }
 
-    // 4. Optional clipping
-    pushed_clip = (st.overflow == Overflow::Hidden || st.overflow == Overflow::Scroll || st.overflow == Overflow::Auto);
+    // 4. Optional clipping (also clip form input/textarea/select text to border box)
+    bool is_form_clip = (box.node && box.node->is_element() &&
+                         (box.node->tag == "input" || box.node->tag == "textarea" || box.node->tag == "select"));
+    pushed_clip = is_form_clip || (st.overflow == Overflow::Hidden || st.overflow == Overflow::Scroll || st.overflow == Overflow::Auto);
     if (pushed_clip) DisplayList::push_clip_into(out, bb);
 
     // 5. Image / inline SVG payload
@@ -158,6 +161,29 @@ void paint_box_self(const LayoutBox& box, std::vector<DrawCmd>& out, float op, b
         cmd.radius = radius;
         cmd.filter_invert = st.filter_invert;
         out.push_back(std::move(cmd));
+    }
+
+    // 5b. Native form control indicators (checked checkbox/radio, select chevron)
+    if (st.visible && box.node && box.node->is_element()) {
+        if (box.node->tag == "input" && box.node->is_checked()) {
+            std::string_view type = box.node->attr("type");
+            if (ascii_ieq(type, "radio")) {
+                float dot = std::max(4.0f, std::min(bb.w, bb.h) * 0.42f);
+                DisplayList::fill_rect_into(out, {bb.x + (bb.w - dot) * 0.5f, bb.y + (bb.h - dot) * 0.5f, dot, dot},
+                                            Color::white(), dot * 0.5f, op);
+            } else if (ascii_ieq(type, "checkbox")) {
+                float cx = bb.x + bb.w * 0.25f;
+                float cy = bb.y + bb.h * 0.25f;
+                DisplayList::fill_rect_into(out, {cx, cy + bb.h * 0.22f, bb.w * 0.22f, bb.h * 0.24f}, Color::white(), 1.0f, op);
+                DisplayList::fill_rect_into(out, {cx + bb.w * 0.18f, cy + bb.h * 0.04f, bb.w * 0.36f, bb.h * 0.42f}, Color::white(), 1.0f, op);
+            }
+        } else if (box.node->tag == "select" && bb.w > 20.0f) {
+            float sx = bb.x + bb.w - 14.0f;
+            float sy = bb.y + bb.h * 0.5f - 2.0f;
+            DisplayList::fill_rect_into(out, {sx, sy, 8.0f, 1.5f}, Color::rgb(71, 85, 105), 0.5f, op);
+            DisplayList::fill_rect_into(out, {sx + 1.5f, sy + 2.0f, 5.0f, 1.5f}, Color::rgb(71, 85, 105), 0.5f, op);
+            DisplayList::fill_rect_into(out, {sx + 3.0f, sy + 4.0f, 2.0f, 1.5f}, Color::rgb(71, 85, 105), 0.5f, op);
+        }
     }
 
     // 6. Inline text runs
@@ -180,6 +206,11 @@ void paint_box_self(const LayoutBox& box, std::vector<DrawCmd>& out, float op, b
         cmd.line_through = run.line_through;
         cmd.opacity = op;
         out.push_back(std::move(cmd));
+    }
+
+    // 7. Focused text input / textarea caret
+    if (st.visible && box.has_caret) {
+        DisplayList::fill_rect_into(out, box.caret_rect, st.color, 0.0f, op);
     }
 }
 

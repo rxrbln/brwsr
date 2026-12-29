@@ -24,15 +24,18 @@ enum class EventType : uint8_t {
     TouchCancel,
     PinchZoom,
     KeyDown,
+    KeyUp,
     TextInput,
 };
 
 enum class KeyCode : uint16_t {
     Unknown = 0,
     Backspace,
+    Delete,
     Return,
     Escape,
     Tab,
+    Space,
     Up,
     Down,
     Left,
@@ -42,7 +45,11 @@ enum class KeyCode : uint16_t {
     Home,
     End,
     F5,
+    CharA,
+    CharC,
     CharL,
+    CharV,
+    CharX,
     Plus,
     Minus,
     Zero,
@@ -51,7 +58,9 @@ enum class KeyCode : uint16_t {
 struct InputEvent {
     EventType type = EventType::Quit;
     int       x = 0, y = 0;
-    int       button = 0;  // 0=left, 1=right, 2=middle
+    int       button = 0;       // 0=left, 1=right, 2=middle
+    uint32_t  buttons_mask = 0; // W3C MouseEvent.buttons bitmask (1=left, 2=right, 4=middle)
+    int       wheel_x = 0;
     int       wheel_y = 0;
     int64_t   finger_id = 0;
     float     fx = 0.0f, fy = 0.0f; // subpixel touch / pinch focal coordinates in window px
@@ -59,7 +68,13 @@ struct InputEvent {
     uint64_t  timestamp_ms = 0;
     KeyCode   key = KeyCode::Unknown;
     bool      ctrl = false;
+    bool      shift = false;
     bool      alt = false;
+    bool      meta = false;
+    bool      repeat = false;
+    int       dom_key_code = 0; // legacy KeyboardEvent.keyCode / which
+    std::string key_name;       // W3C KeyboardEvent.key (e.g. "Enter", "a", "ArrowDown")
+    std::string key_code;       // W3C KeyboardEvent.code (e.g. "Enter", "KeyA", "ArrowDown")
     std::string text;
 };
 
@@ -83,6 +98,9 @@ public:
     void swap_gl();
     void present_rgba(const uint8_t* rgba, int w, int h);
     void sleep_ms(int ms);
+
+    static std::string get_clipboard_text();
+    static void set_clipboard_text(const std::string& text);
 
 private:
     struct Impl;

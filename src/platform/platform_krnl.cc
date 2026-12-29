@@ -4,6 +4,7 @@
 
 #include "platform/platform.h"
 
+#include <algorithm>
 #include "GL/gl.h"
 #include "abi/wm.h"
 #include "libc/unistd.h"
@@ -66,42 +67,68 @@ void PlatformWindow::poll_events(std::vector<InputEvent>& out) {
         case abi::WmEvType::kPointerBtn:
             ie.type = ev.b ? EventType::MouseDown : EventType::MouseUp;
             ie.button = ev.a;
+            ie.buttons_mask = ev.b ? (1u << std::min(ev.a, 2)) : 0u;
             ie.x = ev.c;
             ie.y = ev.d;
             out.push_back(ie);
             break;
-        case abi::WmEvType::kKey:
-            if (ev.b == 0) break; // key up
-            ie.type = EventType::KeyDown;
+        case abi::WmEvType::kKey: {
+            ie.type = ev.b ? EventType::KeyDown : EventType::KeyUp;
+            ie.shift = (ev.d & 1) != 0;
             ie.ctrl = (ev.d & 2) != 0;
             ie.alt = (ev.d & 4) != 0;
+            ie.meta = (ev.d & 8) != 0;
             switch (ev.a) {
-            case 1:  ie.key = KeyCode::Escape; break;
-            case 11: ie.key = KeyCode::Zero; break;
-            case 12: case 74: ie.key = KeyCode::Minus; break;
-            case 13: case 78: ie.key = KeyCode::Plus; break;
-            case 14: ie.key = KeyCode::Backspace; break;
-            case 15: ie.key = KeyCode::Tab; break;
-            case 28: ie.key = KeyCode::Return; break;
-            case 63: ie.key = KeyCode::F5; break;
-            case 71: ie.key = KeyCode::Home; break;
-            case 72: ie.key = KeyCode::Up; break;
-            case 73: ie.key = KeyCode::PageUp; break;
-            case 75: ie.key = KeyCode::Left; break;
-            case 77: ie.key = KeyCode::Right; break;
-            case 79: ie.key = KeyCode::End; break;
-            case 80: ie.key = KeyCode::Down; break;
-            case 81: ie.key = KeyCode::PageDown; break;
+            case 1:  ie.key = KeyCode::Escape;    ie.key_name = "Escape";     ie.key_code = "Escape";     ie.dom_key_code = 27; break;
+            case 11: ie.key = KeyCode::Zero;      ie.key_name = ie.shift ? ")" : "0"; ie.key_code = "Digit0"; ie.dom_key_code = 48; break;
+            case 12: case 74: ie.key = KeyCode::Minus; ie.key_name = ie.shift ? "_" : "-"; ie.key_code = "Minus"; ie.dom_key_code = 189; break;
+            case 13: case 78: ie.key = KeyCode::Plus;  ie.key_name = ie.shift ? "+" : "="; ie.key_code = "Equal"; ie.dom_key_code = 187; break;
+            case 14: ie.key = KeyCode::Backspace; ie.key_name = "Backspace";  ie.key_code = "Backspace";  ie.dom_key_code = 8; break;
+            case 15: ie.key = KeyCode::Tab;       ie.key_name = "Tab";        ie.key_code = "Tab";        ie.dom_key_code = 9; break;
+            case 28: ie.key = KeyCode::Return;    ie.key_name = "Enter";      ie.key_code = "Enter";      ie.dom_key_code = 13; break;
+            case 30: ie.key = KeyCode::CharA; break;
+            case 38: ie.key = KeyCode::CharL; break;
+            case 45: ie.key = KeyCode::CharX; break;
+            case 46: ie.key = KeyCode::CharC; break;
+            case 47: ie.key = KeyCode::CharV; break;
+            case 57: ie.key = KeyCode::Space;     ie.key_name = " ";          ie.key_code = "Space";      ie.dom_key_code = 32; break;
+            case 63: ie.key = KeyCode::F5;        ie.key_name = "F5";         ie.key_code = "F5";         ie.dom_key_code = 116; break;
+            case 71: ie.key = KeyCode::Home;      ie.key_name = "Home";       ie.key_code = "Home";       ie.dom_key_code = 36; break;
+            case 72: ie.key = KeyCode::Up;        ie.key_name = "ArrowUp";    ie.key_code = "ArrowUp";    ie.dom_key_code = 38; break;
+            case 73: ie.key = KeyCode::PageUp;    ie.key_name = "PageUp";     ie.key_code = "PageUp";     ie.dom_key_code = 33; break;
+            case 75: ie.key = KeyCode::Left;      ie.key_name = "ArrowLeft";  ie.key_code = "ArrowLeft";  ie.dom_key_code = 37; break;
+            case 77: ie.key = KeyCode::Right;     ie.key_name = "ArrowRight"; ie.key_code = "ArrowRight"; ie.dom_key_code = 39; break;
+            case 79: ie.key = KeyCode::End;       ie.key_name = "End";        ie.key_code = "End";        ie.dom_key_code = 35; break;
+            case 80: ie.key = KeyCode::Down;      ie.key_name = "ArrowDown";  ie.key_code = "ArrowDown";  ie.dom_key_code = 40; break;
+            case 81: ie.key = KeyCode::PageDown;  ie.key_name = "PageDown";   ie.key_code = "PageDown";   ie.dom_key_code = 34; break;
+            case 83: ie.key = KeyCode::Delete;    ie.key_name = "Delete";     ie.key_code = "Delete";     ie.dom_key_code = 46; break;
             default: break;
             }
+            if (ie.key_name.empty() && ev.c >= 32 && ev.c < 127) {
+                ie.key_name.assign(1, static_cast<char>(ev.c));
+                if (ev.c >= 'a' && ev.c <= 'z') {
+                    char up = static_cast<char>(ev.c - 'a' + 'A');
+                    ie.key_code = std::string("Key") + up;
+                    ie.dom_key_code = static_cast<int>(up);
+                } else if (ev.c >= 'A' && ev.c <= 'Z') {
+                    ie.key_code = std::string("Key") + static_cast<char>(ev.c);
+                    ie.dom_key_code = static_cast<int>(ev.c);
+                } else if (ev.c >= '0' && ev.c <= '9') {
+                    ie.key_code = std::string("Digit") + static_cast<char>(ev.c);
+                    ie.dom_key_code = static_cast<int>(ev.c);
+                } else {
+                    ie.dom_key_code = static_cast<int>(ev.c);
+                }
+            }
             out.push_back(ie);
-            if (ev.c >= 32 && ev.c < 127 && !ie.ctrl && !ie.alt) {
+            if (ev.b != 0 && ev.c >= 32 && ev.c < 127 && !ie.ctrl && !ie.alt && !ie.meta) {
                 InputEvent ti;
                 ti.type = EventType::TextInput;
                 ti.text.push_back(static_cast<char>(ev.c));
                 out.push_back(ti);
             }
             break;
+        }
         default:
             break;
         }
@@ -124,5 +151,12 @@ void PlatformWindow::present_rgba(const uint8_t* rgba, int w, int h) {
 void PlatformWindow::sleep_ms(int ms) {
     ::usleep(static_cast<useconds_t>(ms) * 1000u);
 }
+
+namespace {
+std::string g_krnl_clipboard;
+}
+
+std::string PlatformWindow::get_clipboard_text() { return g_krnl_clipboard; }
+void PlatformWindow::set_clipboard_text(const std::string& text) { g_krnl_clipboard = text; }
 
 } // namespace brwsr

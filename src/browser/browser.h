@@ -104,6 +104,10 @@ public:
     const TileCache& tile_cache() const { return _tiles; }
     const Document* document() const { return _doc.get(); }
     const LayoutBox* layout_root() const { return _layout.get(); }
+    Node* focused_node() const { return _doc ? _doc->focused_node : nullptr; }
+    Node* open_select_node() const { return _open_select; }
+    const Url& current_url() const { return _current_url; }
+    JsEngine& js_engine() { return _js; }
     std::string window_title() const;
 
 private:
@@ -125,9 +129,28 @@ private:
     void collect_visible_images();
     void run_scripts(Node* node);
     void paint_chrome(DisplayList& dl);
+    void paint_select_popup(DisplayList& dl);
     void clamp_scroll(bool allow_overscroll = false);
-    void update_hover(int mx, int my);
+    void focus_node(Node* target);
+    void clear_active_state();
+    void set_active_state(Node* node);
+    DomPointerEvent make_pointer_event(float sx, float sy, float dx, float dy, int button,
+                                       uint32_t buttons, int64_t pid, const char* ptype,
+                                       bool ctrl, bool shift, bool alt, bool meta,
+                                       int detail, Node* related) const;
+    DomKeyboardEvent make_keyboard_event(const InputEvent& ev) const;
+    void update_hover(int mx, int my, const InputEvent* src_ev = nullptr);
+    void handle_mouse_down(const InputEvent& ev);
+    void handle_mouse_up(const InputEvent& ev);
     void handle_click(int mx, int my);
+    void activate_element(Node* hit, const InputEvent& ev, float dx, float dy);
+    void handle_key_event(const InputEvent& ev, bool is_down);
+    void handle_text_input(const InputEvent& ev);
+    void cycle_focus(bool backwards);
+    void submit_form(Node* form, Node* submitter, bool fire_event);
+    void reset_form(Node* form);
+    void position_caret_at(Node* node, float doc_x, float doc_y);
+    bool select_popup_rect(Rect& out_rect, std::vector<Node*>& out_opts) const;
     void handle_touch_down(const InputEvent& ev);
     void handle_touch_move(const InputEvent& ev);
     void handle_touch_up(const InputEvent& ev, bool cancelled);
@@ -182,6 +205,16 @@ private:
     bool  _url_focused = false;
     std::string _url_input;
     Node* _hovered_node = nullptr;
+    Node* _active_node = nullptr;
+    Node* _mousedown_node = nullptr;
+    Node* _open_select = nullptr;
+    int   _open_select_hover = -1;
+    std::string _focus_initial_value;
+    uint32_t _pointer_buttons = 0;
+    int   _last_mouse_x = 0, _last_mouse_y = 0;
+    uint64_t _last_click_ms = 0;
+    int   _click_detail = 0;
+    int   _last_click_x = 0, _last_click_y = 0;
     std::string _status_text;
 
     // Multi-touch gesture state (pan, kinetic fling, pinch-to-zoom, double-tap)

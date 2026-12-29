@@ -48,8 +48,11 @@ struct LayoutBox {
     std::vector<std::unique_ptr<LayoutBox>> children;
     std::shared_ptr<Image> image;
     std::shared_ptr<Image> bg_image;
+    bool has_caret = false;
+    Rect caret_rect;
 
     const Node* hit_test(float px, float py) const;
+    const LayoutBox* find_box(const Node* target) const;
 };
 
 std::unique_ptr<LayoutBox> compute_layout(const Document& doc,

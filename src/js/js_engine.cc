@@ -44,6 +44,7 @@ struct EventListener {
     std::string type;
     JSVal       fn = JS_UNDEF;
     bool        once = false;
+    bool        capture = false;
 };
 
 struct DomBridge {
@@ -64,11 +65,19 @@ struct DomBridge {
     JSObject*   shadow_root_proto = nullptr;
     JSObject*   svg_elem_proto = nullptr;
     JSObject*   dom_token_list_proto = nullptr;
+    JSObject*   mouse_event_proto = nullptr;
+    JSObject*   pointer_event_proto = nullptr;
+    JSObject*   keyboard_event_proto = nullptr;
+    JSObject*   focus_event_proto = nullptr;
+    JSObject*   input_event_proto = nullptr;
+    JSObject*   touch_event_proto = nullptr;
     JSObject*   doc_obj = nullptr;
     JSObject*   module_cache = nullptr;
     std::unordered_map<std::string, JSObject*> tag_protos;
     JsEngine::ModuleFetcher* module_fetcher = nullptr;
     JsEngine::HttpFetcher*   http_fetcher = nullptr;
+    JsEngine::FocusHandler*  focus_handler = nullptr;
+    JsEngine::SubmitHandler* submit_handler = nullptr;
     std::unordered_map<uint32_t, JSObject*> node_wrappers;
     std::unordered_map<uint32_t, Node*>     node_ptrs;
     std::vector<EventListener> listeners;
@@ -923,22 +932,33 @@ void add_listener(DomBridge* br, JSRuntime* r, uint32_t nid, const JSVal* a, u32
     if (!isTag(a[1], TAG_FUNC) && !isTag(a[1], TAG_OBJ)) return;
     std::string type = r->toString(a[0]);
     bool once = false;
-    if (argc >= 3 && isTag(a[2], TAG_OBJ)) {
-        once = isTruthy(r->getProp(a[2], r->internProp("once")));
+    bool capture = false;
+    if (argc >= 3) {
+        if (isTag(a[2], TAG_OBJ)) {
+            once = isTruthy(r->getProp(a[2], r->internProp("once")));
+            capture = isTruthy(r->getProp(a[2], r->internProp("capture")));
+        } else {
+            capture = isTruthy(a[2]);
+        }
     }
     for (const auto& l : br->listeners) {
-        if (l.node_id == nid && l.type == type && l.fn == a[1]) return;
+        if (l.node_id == nid && l.type == type && l.fn == a[1] && l.capture == capture) return;
     }
     if (isTag(a[1], TAG_FUNC)) asPtr<JSClosure>(a[1])->flags |= GC_PIN;
     else if (isTag(a[1], TAG_OBJ)) asPtr<JSObject>(a[1])->flags |= GC_PIN;
-    br->listeners.push_back({nid, std::move(type), a[1], once});
+    br->listeners.push_back({nid, std::move(type), a[1], once, capture});
 }
 
 void remove_listener(DomBridge* br, JSRuntime* r, uint32_t nid, const JSVal* a, u32 argc) {
     if (!br || argc < 2) return;
     std::string type = r->toString(a[0]);
+    bool capture = false;
+    if (argc >= 3) {
+        if (isTag(a[2], TAG_OBJ)) capture = isTruthy(r->getProp(a[2], r->internProp("capture")));
+        else capture = isTruthy(a[2]);
+    }
     for (auto it = br->listeners.begin(); it != br->listeners.end(); ++it) {
-        if (it->node_id == nid && it->type == type && it->fn == a[1]) {
+        if (it->node_id == nid && it->type == type && it->fn == a[1] && it->capture == capture) {
             br->listeners.erase(it);
             return;
         }
@@ -990,44 +1010,44 @@ bool dispatch_event_internal(DomBridge* b, uint32_t start_nid, JSVal ev_val, boo
         rt->setObjProp(ev, rt->internProp("target"), target_val);
     }
 
-    // Build propagation path
+    // Build full ancestor propagation path: [target, parent, ..., document, window]
     std::vector<uint32_t> path;
     if (start_nid == kWinNodeId) {
         path.push_back(kWinNodeId);
     } else if (start_nid == kDocNodeId) {
         path.push_back(kDocNodeId);
-        if (bubbles) path.push_back(kWinNodeId);
+        path.push_back(kWinNodeId);
     } else {
         Node* start_node = find_node(b, start_nid);
         if (b->doc && start_node == b->doc->root.get()) {
             path.push_back(kDocNodeId);
-            if (bubbles) path.push_back(kWinNodeId);
+            path.push_back(kWinNodeId);
         } else {
             for (Node* cur = start_node; cur; cur = cur->parent) {
                 if (b->doc && cur == b->doc->root.get()) break;
                 path.push_back(cur->id);
-                if (!bubbles) break;
             }
-            if (bubbles) {
-                path.push_back(kDocNodeId);
-                path.push_back(kWinNodeId);
-            }
+            path.push_back(kDocNodeId);
+            path.push_back(kWinNodeId);
         }
     }
 
     bool handled = false;
     u32 pid_curr = rt->internProp("currentTarget");
+    u32 pid_phase = rt->internProp("eventPhase");
     u32 pid_stop_prop = rt->internProp("__stopProp");
     u32 pid_stop_imm = rt->internProp("__stopImm");
     u32 pid_idl = rt->internProp("on" + ev_type);
 
-    for (uint32_t nid : path) {
-        // Snapshot listeners for this node so mutations during dispatch are safe
+    auto invoke_at = [&](uint32_t nid, int phase) -> bool {
+        // phase: 1=capture, 2=target, 3=bubble
         std::vector<JSVal> fns;
         for (size_t i = 0; i < b->listeners.size();) {
-            if (b->listeners[i].node_id == nid && b->listeners[i].type == ev_type) {
-                fns.push_back(b->listeners[i].fn);
-                if (b->listeners[i].once) {
+            const auto& l = b->listeners[i];
+            bool match_phase = (phase == 2) || (phase == 1 && l.capture) || (phase == 3 && !l.capture);
+            if (l.node_id == nid && l.type == ev_type && match_phase) {
+                fns.push_back(l.fn);
+                if (l.once) {
                     b->listeners.erase(b->listeners.begin() + static_cast<ptrdiff_t>(i));
                     continue;
                 }
@@ -1040,23 +1060,24 @@ bool dispatch_event_internal(DomBridge* b, uint32_t start_nid, JSVal ev_val, boo
         else if (nid == kDocNodeId) this_val = fromPtr(TAG_OBJ, b->doc_obj);
         else this_val = wrap_node(b, find_node(b, nid));
 
-        // HTML5 §8.1.5: invoke IDL event handler property (e.g. script.onload, window.onload)
         JSVal idl_fn = JS_UNDEF;
-        if (isTag(this_val, TAG_OBJ)) {
-            JSVal v = rt->getProp(this_val, pid_idl);
-            if (isTag(v, TAG_FUNC)) idl_fn = v;
-        }
-        // HTML5 §8.1.5.1: also support inline content attribute handler (e.g. <link onload="...">)
         std::string attr_code;
-        if (!isTag(idl_fn, TAG_FUNC) && nid != kWinNodeId && nid != kDocNodeId) {
-            if (Node* n = find_node(b, nid); n && n->is_element()) {
-                std::string aname = "on" + ev_type;
-                if (n->has_attr(aname)) attr_code = std::string(n->attr(aname));
+        if (phase != 1) {
+            if (isTag(this_val, TAG_OBJ)) {
+                JSVal v = rt->getProp(this_val, pid_idl);
+                if (isTag(v, TAG_FUNC)) idl_fn = v;
+            }
+            if (!isTag(idl_fn, TAG_FUNC) && nid != kWinNodeId && nid != kDocNodeId) {
+                if (Node* n = find_node(b, nid); n && n->is_element()) {
+                    std::string aname = "on" + ev_type;
+                    if (n->has_attr(aname)) attr_code = std::string(n->attr(aname));
+                }
             }
         }
 
-        if (fns.empty() && !isTag(idl_fn, TAG_FUNC) && attr_code.empty()) continue;
+        if (fns.empty() && !isTag(idl_fn, TAG_FUNC) && attr_code.empty()) return true;
 
+        rt->setObjProp(ev, pid_phase, fromNum(static_cast<double>(phase)));
         rt->setObjProp(ev, pid_curr, this_val);
 
         if (isTag(idl_fn, TAG_FUNC)) {
@@ -1073,7 +1094,11 @@ bool dispatch_event_internal(DomBridge* b, uint32_t start_nid, JSVal ev_val, boo
                 JSClosure* cl = rt->newClosure(p);
                 JSVal hfn = rt->runFunc(cl, rt->globalThisVal, nullptr, 0);
                 if (isTag(hfn, TAG_FUNC)) {
-                    rt->call(hfn, this_val, &ev_val, 1);
+                    JSVal ret = rt->call(hfn, this_val, &ev_val, 1);
+                    if (ret == JS_FALSE) {
+                        if (isTruthy(rt->getObjProp(ev, rt->internProp("cancelable"))))
+                            rt->setObjProp(ev, rt->internProp("defaultPrevented"), JS_TRUE);
+                    }
                     handled = true;
                 }
                 rt->drainMicrotasks();
@@ -1088,10 +1113,27 @@ bool dispatch_event_internal(DomBridge* b, uint32_t start_nid, JSVal ev_val, boo
             invoke_listener_safe(rt, fn, this_val, ev_val, handled);
         }
 
-        if (isTruthy(rt->getObjProp(ev, pid_stop_prop)) || isTruthy(rt->getObjProp(ev, pid_stop_imm)))
-            break;
+        return !(isTruthy(rt->getObjProp(ev, pid_stop_prop)) || isTruthy(rt->getObjProp(ev, pid_stop_imm)));
+    };
+
+    // Phase 1: Capture (window -> document -> ancestors down to target's parent)
+    bool cont = true;
+    for (size_t i = path.size(); i-- > 1;) {
+        cont = invoke_at(path[i], 1);
+        if (!cont) break;
+    }
+    // Phase 2: Target
+    if (cont && !path.empty()) {
+        cont = invoke_at(path[0], 2);
+    }
+    // Phase 3: Bubble (parent -> ... -> document -> window)
+    if (cont && bubbles) {
+        for (size_t i = 1; i < path.size(); ++i) {
+            if (!invoke_at(path[i], 3)) break;
+        }
     }
 
+    rt->setObjProp(ev, pid_phase, fromNum(0.0));
     rt->setObjProp(ev, pid_curr, JS_NULL);
     return handled;
 }
@@ -1124,6 +1166,11 @@ constexpr const char* kWebApiPrelude = R"JS(
   // --- Event enhancements & subclasses ---
   if (G.Event && G.Event.prototype) {
     const ep = G.Event.prototype;
+    G.Event.NONE = ep.NONE = 0;
+    G.Event.CAPTURING_PHASE = ep.CAPTURING_PHASE = 1;
+    G.Event.AT_TARGET = ep.AT_TARGET = 2;
+    G.Event.BUBBLING_PHASE = ep.BUBBLING_PHASE = 3;
+    ep.preventDefault = function() { if (this.cancelable !== false) this.defaultPrevented = true; };
     ep.stopPropagation = function() { this.__stopProp = true; };
     ep.stopImmediatePropagation = function() { this.__stopProp = true; this.__stopImm = true; };
     if (!ep.initEvent) {
@@ -1301,7 +1348,12 @@ constexpr const char* kWebApiPrelude = R"JS(
   class HTMLInputElement extends HTMLElement {}
   class HTMLButtonElement extends HTMLElement {}
   class HTMLImageElement extends HTMLElement {}
-  class HTMLFormElement extends HTMLElement {}
+  class HTMLFormElement extends HTMLElement {
+    get elements() { return this.querySelectorAll('input,textarea,select,button'); }
+    submit() { if (typeof G.__brwsr_submit === 'function') G.__brwsr_submit(this, null, false); }
+    requestSubmit(submitter) { if (typeof G.__brwsr_submit === 'function') G.__brwsr_submit(this, submitter || null, true); }
+    reset() { if (typeof G.__brwsr_reset_form === 'function') G.__brwsr_reset_form(this); }
+  }
   class HTMLTemplateElement extends HTMLElement {}
   class HTMLStyleElement extends HTMLElement {}
   class HTMLLinkElement extends HTMLElement {}
@@ -1845,8 +1897,12 @@ constexpr const char* kWebApiPrelude = R"JS(
     configurable: true
   });
 
-  HTMLElement.prototype.focus = function() {};
-  HTMLElement.prototype.blur = function() {};
+  HTMLElement.prototype.focus = function() {
+    if (typeof G.__brwsr_focus === 'function') G.__brwsr_focus(this);
+  };
+  HTMLElement.prototype.blur = function() {
+    if (typeof G.__brwsr_blur === 'function') G.__brwsr_blur(this);
+  };
   HTMLElement.prototype.click = function() {
     this.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
   };
@@ -2939,7 +2995,13 @@ constexpr const char* kWebApiPrelude = R"JS(
       },
       configurable: true
     });
-    Object.defineProperty(doc, 'activeElement', { get() { return doc.body || doc.documentElement || null; }, configurable: true });
+    Object.defineProperty(doc, 'activeElement', {
+      get() {
+        const ae = (typeof G.__brwsr_active_element === 'function') ? G.__brwsr_active_element() : null;
+        return ae || doc.body || doc.documentElement || null;
+      },
+      configurable: true
+    });
     Object.defineProperty(doc, 'scripts', { get() { return doc.getElementsByTagName('script'); }, configurable: true });
     Object.defineProperty(doc, 'links', { get() { return doc.querySelectorAll('a[href]'); }, configurable: true });
     Object.defineProperty(doc, 'images', { get() { return doc.getElementsByTagName('img'); }, configurable: true });
@@ -3657,7 +3719,95 @@ void install_native_dom_prototypes(DomBridge* b, JSObject* node_proto, JSObject*
             return JS_UNDEF;                                                                           \
         })
 
-    DEF_STR_ATTR(html_proto, "value", "value");
+    def_acc(html_proto, "value",
+        [](JSRuntime* r, JSVal th, const JSVal*, u32) -> JSVal {
+            Node* n = unwrap_node(r, th);
+            if (!n) return fromPtr(TAG_STR, r->newString(""));
+            if (n->tag == "input" || n->tag == "textarea" || n->tag == "select")
+                return fromPtr(TAG_STR, r->newString(n->get_control_value()));
+            return fromPtr(TAG_STR, r->newString(n->attr("value")));
+        },
+        [](JSRuntime* r, JSVal th, const JSVal* a, u32 argc) -> JSVal {
+            if (Node* n = unwrap_node(r, th); n && argc > 0) {
+                std::string s = r->toString(a[0]);
+                if (n->tag == "input" || n->tag == "textarea" || n->tag == "select") {
+                    n->set_control_value(s);
+                } else {
+                    n->set_attr("value", s);
+                }
+                if (auto* br = get_bridge(r); br && br->doc) br->doc->mark_dirty();
+            }
+            return JS_UNDEF;
+        });
+
+    def_acc(html_proto, "defaultValue",
+        [](JSRuntime* r, JSVal th, const JSVal*, u32) -> JSVal {
+            Node* n = unwrap_node(r, th);
+            if (!n) return fromPtr(TAG_STR, r->newString(""));
+            if (n->tag == "textarea") return fromPtr(TAG_STR, r->newString(n->text_content()));
+            return fromPtr(TAG_STR, r->newString(n->attr("value")));
+        },
+        [](JSRuntime* r, JSVal th, const JSVal* a, u32 argc) -> JSVal {
+            if (Node* n = unwrap_node(r, th); n && argc > 0) {
+                std::string s = r->toString(a[0]);
+                if (n->tag == "textarea") n->set_text_content(s);
+                else n->set_attr("value", s);
+                if (auto* br = get_bridge(r); br && br->doc) br->doc->mark_dirty();
+            }
+            return JS_UNDEF;
+        });
+
+    def_acc(html_proto, "selectionStart",
+        [](JSRuntime* r, JSVal th, const JSVal*, u32) -> JSVal {
+            Node* n = unwrap_node(r, th);
+            return n ? fromNum(static_cast<double>(n->caret_pos)) : fromNum(0.0);
+        },
+        [](JSRuntime* r, JSVal th, const JSVal* a, u32 argc) -> JSVal {
+            if (Node* n = unwrap_node(r, th); n && argc > 0) {
+                size_t len = n->get_control_value().size();
+                double v = toNumber(a[0]);
+                n->caret_pos = (v <= 0.0) ? 0 : std::min(len, static_cast<size_t>(v));
+                if (auto* br = get_bridge(r); br && br->doc) br->doc->mark_dirty();
+            }
+            return JS_UNDEF;
+        });
+
+    def_acc(html_proto, "selectionEnd",
+        [](JSRuntime* r, JSVal th, const JSVal*, u32) -> JSVal {
+            Node* n = unwrap_node(r, th);
+            return n ? fromNum(static_cast<double>(n->caret_pos)) : fromNum(0.0);
+        },
+        [](JSRuntime* r, JSVal th, const JSVal* a, u32 argc) -> JSVal {
+            if (Node* n = unwrap_node(r, th); n && argc > 0) {
+                size_t len = n->get_control_value().size();
+                double v = toNumber(a[0]);
+                n->caret_pos = (v <= 0.0) ? 0 : std::min(len, static_cast<size_t>(v));
+                if (auto* br = get_bridge(r); br && br->doc) br->doc->mark_dirty();
+            }
+            return JS_UNDEF;
+        });
+
+    rt->setObjProp(html_proto, rt->internProp("setSelectionRange"), make_native_fn(rt, [](JSRuntime* r, JSVal th, const JSVal* a, u32 argc) -> JSVal {
+        if (Node* n = unwrap_node(r, th); n && argc > 0) {
+            size_t len = n->get_control_value().size();
+            double v = toNumber(a[0]);
+            n->caret_pos = (v <= 0.0) ? 0 : std::min(len, static_cast<size_t>(v));
+            if (auto* br = get_bridge(r); br && br->doc) br->doc->mark_dirty();
+        }
+        return JS_UNDEF;
+    }, "setSelectionRange"));
+
+    def_acc(html_proto, "form",
+        [](JSRuntime* r, JSVal th, const JSVal*, u32) -> JSVal {
+            auto* br = get_bridge(r);
+            Node* n = unwrap_node(r, th);
+            if (!br || !n) return JS_NULL;
+            for (Node* p = n->parent; p; p = p->parent) {
+                if (p->is_element() && p->tag == "form") return wrap_node(br, p);
+            }
+            return JS_NULL;
+        }, nullptr);
+
     DEF_STR_ATTR(html_proto, "href", "href");
     DEF_STR_ATTR(html_proto, "src", "src");
     DEF_STR_ATTR(html_proto, "type", "type");
@@ -3693,7 +3843,19 @@ void install_native_dom_prototypes(DomBridge* b, JSObject* node_proto, JSObject*
         })
 
     DEF_BOOL_ATTR(html_proto, "disabled", "disabled");
-    DEF_BOOL_ATTR(html_proto, "checked", "checked");
+    def_acc(html_proto, "checked",
+        [](JSRuntime* r, JSVal th, const JSVal*, u32) -> JSVal {
+            Node* n = unwrap_node(r, th);
+            return (n && n->is_checked()) ? JS_TRUE : JS_FALSE;
+        },
+        [](JSRuntime* r, JSVal th, const JSVal* a, u32 argc) -> JSVal {
+            if (Node* n = unwrap_node(r, th); n && argc > 0) {
+                n->set_checked(isTruthy(a[0]));
+                if (auto* br = get_bridge(r); br && br->doc) br->doc->mark_dirty();
+            }
+            return JS_UNDEF;
+        });
+    DEF_BOOL_ATTR(html_proto, "defaultChecked", "checked");
     DEF_BOOL_ATTR(html_proto, "hidden", "hidden");
     DEF_BOOL_ATTR(html_proto, "async", "async");
     DEF_BOOL_ATTR(html_proto, "defer", "defer");
@@ -4310,6 +4472,80 @@ void init_dom_bindings(DomBridge* b) {
         return dispatch_js_event(r, kWinNodeId, a, argc);
     }, "dispatchEvent");
 
+    rt->globals[rt->internGlobal("__brwsr_active_element")] = make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal*, u32) -> JSVal {
+        auto* br = get_bridge(r);
+        if (!br || !br->doc || !br->doc->focused_node) return JS_NULL;
+        return wrap_node(br, br->doc->focused_node);
+    }, "__brwsr_active_element");
+
+    rt->globals[rt->internGlobal("__brwsr_focus")] = make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        auto* br = get_bridge(r);
+        Node* target = (argc > 0) ? unwrap_node(r, a[0]) : nullptr;
+        if (!br || !br->doc || !target) return JS_UNDEF;
+        if (br->focus_handler && *br->focus_handler) {
+            (*br->focus_handler)(target);
+        } else {
+            br->doc->set_focused(target);
+        }
+        return JS_UNDEF;
+    }, "__brwsr_focus");
+
+    rt->globals[rt->internGlobal("__brwsr_blur")] = make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        auto* br = get_bridge(r);
+        Node* target = (argc > 0) ? unwrap_node(r, a[0]) : nullptr;
+        if (!br || !br->doc) return JS_UNDEF;
+        if (target && br->doc->focused_node != target) return JS_UNDEF;
+        if (br->focus_handler && *br->focus_handler) {
+            (*br->focus_handler)(nullptr);
+        } else {
+            br->doc->set_focused(nullptr);
+        }
+        return JS_UNDEF;
+    }, "__brwsr_blur");
+
+    rt->globals[rt->internGlobal("__brwsr_submit")] = make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        auto* br = get_bridge(r);
+        Node* form = (argc > 0) ? unwrap_node(r, a[0]) : nullptr;
+        Node* sub = (argc > 1) ? unwrap_node(r, a[1]) : nullptr;
+        bool fire_ev = (argc > 2) ? isTruthy(a[2]) : false;
+        if (!br || !form) return JS_UNDEF;
+        if (fire_ev) {
+            JSObject* ev = r->newObject(0, r->eventProto ? r->eventProto : r->objProto);
+            r->setObjProp(ev, r->internProp("type"), fromPtr(TAG_STR, r->newString("submit")));
+            r->setObjProp(ev, r->internProp("bubbles"), JS_TRUE);
+            r->setObjProp(ev, r->internProp("cancelable"), JS_TRUE);
+            r->setObjProp(ev, r->internProp("defaultPrevented"), JS_FALSE);
+            r->setObjProp(ev, r->internProp("submitter"), sub ? wrap_node(br, sub) : JS_NULL);
+            dispatch_event_internal(br, form->id, fromPtr(TAG_OBJ, ev), true);
+            if (isTruthy(r->getObjProp(ev, r->internProp("defaultPrevented")))) return JS_UNDEF;
+        }
+        if (br->submit_handler && *br->submit_handler) (*br->submit_handler)(form, sub);
+        return JS_UNDEF;
+    }, "__brwsr_submit");
+
+    rt->globals[rt->internGlobal("__brwsr_reset_form")] = make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        auto* br = get_bridge(r);
+        Node* form = (argc > 0) ? unwrap_node(r, a[0]) : nullptr;
+        if (!br || !br->doc || !form) return JS_UNDEF;
+        JSObject* ev = r->newObject(0, r->eventProto ? r->eventProto : r->objProto);
+        r->setObjProp(ev, r->internProp("type"), fromPtr(TAG_STR, r->newString("reset")));
+        r->setObjProp(ev, r->internProp("bubbles"), JS_TRUE);
+        r->setObjProp(ev, r->internProp("cancelable"), JS_TRUE);
+        r->setObjProp(ev, r->internProp("defaultPrevented"), JS_FALSE);
+        dispatch_event_internal(br, form->id, fromPtr(TAG_OBJ, ev), true);
+        if (isTruthy(r->getObjProp(ev, r->internProp("defaultPrevented")))) return JS_UNDEF;
+        std::function<void(Node*)> walk = [&](Node* n) {
+            if (!n) return;
+            if (n->is_element() && (n->tag == "input" || n->tag == "textarea" || n->tag == "select")) {
+                n->reset_control();
+            }
+            for (const auto& ch : n->children) walk(ch.get());
+        };
+        walk(form);
+        br->doc->mark_dirty();
+        return JS_UNDEF;
+    }, "__brwsr_reset_form");
+
     // Bootstrap inputs for the Web API prelude
     rt->globals[rt->internGlobal("__brwsr_url")] = fromPtr(TAG_STR, rt->newString(b->url));
     rt->globals[rt->internGlobal("__brwsr_vw")] = fromNum(static_cast<double>(b->vw));
@@ -4412,6 +4648,12 @@ void init_dom_bindings(DomBridge* b) {
     JSObject* el_proto = get_ctor_proto("Element");
     JSObject* html_proto = get_ctor_proto("HTMLElement");
     b->dom_token_list_proto = get_ctor_proto("DOMTokenList");
+    b->mouse_event_proto = get_ctor_proto("MouseEvent");
+    b->pointer_event_proto = get_ctor_proto("PointerEvent");
+    b->keyboard_event_proto = get_ctor_proto("KeyboardEvent");
+    b->focus_event_proto = get_ctor_proto("FocusEvent");
+    b->input_event_proto = get_ctor_proto("InputEvent");
+    b->touch_event_proto = get_ctor_proto("TouchEvent");
 
     if (!html_proto) {
         html_proto = rt->newObject(0, rt->objProto);
@@ -4496,6 +4738,8 @@ struct JsEngine::Impl {
     DomBridge bridge;
     JsEngine::ModuleFetcher module_fetcher;
     JsEngine::HttpFetcher   http_fetcher;
+    JsEngine::FocusHandler  focus_handler;
+    JsEngine::SubmitHandler submit_handler;
 
     ~Impl() {
         if (rt) {
@@ -4516,6 +4760,12 @@ void mark_dom_bridge_roots(JSRuntime* rt, void* userdata) {
     if (b->shadow_root_proto) rt->markObj(b->shadow_root_proto);
     if (b->svg_elem_proto) rt->markObj(b->svg_elem_proto);
     if (b->dom_token_list_proto) rt->markObj(b->dom_token_list_proto);
+    if (b->mouse_event_proto) rt->markObj(b->mouse_event_proto);
+    if (b->pointer_event_proto) rt->markObj(b->pointer_event_proto);
+    if (b->keyboard_event_proto) rt->markObj(b->keyboard_event_proto);
+    if (b->focus_event_proto) rt->markObj(b->focus_event_proto);
+    if (b->input_event_proto) rt->markObj(b->input_event_proto);
+    if (b->touch_event_proto) rt->markObj(b->touch_event_proto);
     for (const auto& kv : b->tag_protos) {
         if (kv.second) rt->markObj(kv.second);
     }
@@ -4544,6 +4794,16 @@ void JsEngine::set_http_fetcher(HttpFetcher fn) {
     _impl->bridge.http_fetcher = &_impl->http_fetcher;
 }
 
+void JsEngine::set_focus_handler(FocusHandler fn) {
+    _impl->focus_handler = std::move(fn);
+    _impl->bridge.focus_handler = &_impl->focus_handler;
+}
+
+void JsEngine::set_submit_handler(SubmitHandler fn) {
+    _impl->submit_handler = std::move(fn);
+    _impl->bridge.submit_handler = &_impl->submit_handler;
+}
+
 void JsEngine::attach(Document* doc, const std::string& url, int vw, int vh,
                       float dpr, bool coarse_pointer) {
     if (_impl->rt) bridge_map().erase(_impl->rt.get());
@@ -4559,6 +4819,8 @@ void JsEngine::attach(Document* doc, const std::string& url, int vw, int vh,
     _impl->bridge.rt = _impl->rt.get();
     _impl->bridge.module_fetcher = &_impl->module_fetcher;
     _impl->bridge.http_fetcher = &_impl->http_fetcher;
+    _impl->bridge.focus_handler = &_impl->focus_handler;
+    _impl->bridge.submit_handler = &_impl->submit_handler;
     _impl->rt->hostMarkRoots = mark_dom_bridge_roots;
     _impl->rt->hostMarkData = &_impl->bridge;
     bridge_map()[_impl->rt.get()] = &_impl->bridge;
@@ -4696,13 +4958,15 @@ void JsEngine::set_current_script(Node* script_node) {
     rt.setObjProp(_impl->bridge.doc_obj, rt.internProp("currentScript"), v);
 }
 
-bool JsEngine::dispatch_event(Node* target, std::string_view event_type) {
+bool JsEngine::dispatch_event(Node* target, std::string_view event_type, bool* out_default_prevented) {
+    if (out_default_prevented) *out_default_prevented = false;
     if (!_impl->rt || !_impl->bridge.doc) return false;
     JSRuntime& rt = *_impl->rt;
 
     bool bubbles = !(event_type == "load" || event_type == "error" || event_type == "readystatechange" ||
                      event_type == "focus" || event_type == "blur" || event_type == "scroll" ||
-                     event_type == "resize" || event_type == "mouseenter" || event_type == "mouseleave");
+                     event_type == "resize" || event_type == "mouseenter" || event_type == "mouseleave" ||
+                     event_type == "pointerenter" || event_type == "pointerleave");
 
     JSObject* ev = rt.newObject(0, rt.eventProto ? rt.eventProto : rt.objProto);
     rt.setObjProp(ev, rt.internProp("type"), fromPtr(TAG_STR, rt.newString(event_type)));
@@ -4717,7 +4981,232 @@ bool JsEngine::dispatch_event(Node* target, std::string_view event_type) {
     rt.setObjProp(ev, rt.internProp("__stopImm"), JS_FALSE);
 
     uint32_t start_nid = target ? target->id : kDocNodeId;
-    return dispatch_event_internal(&_impl->bridge, start_nid, fromPtr(TAG_OBJ, ev), bubbles);
+    bool handled = dispatch_event_internal(&_impl->bridge, start_nid, fromPtr(TAG_OBJ, ev), bubbles);
+    if (out_default_prevented) {
+        *out_default_prevented = isTruthy(rt.getObjProp(ev, rt.internProp("defaultPrevented")));
+    }
+    return handled;
+}
+
+bool JsEngine::dispatch_mouse_event(Node* target, std::string_view event_type, const DomPointerEvent& info) {
+    if (!_impl->rt || !_impl->bridge.doc) return true;
+    JSRuntime& rt = *_impl->rt;
+    const bool bubbles = !(event_type == "mouseenter" || event_type == "mouseleave");
+    const bool cancelable = !(event_type == "mouseenter" || event_type == "mouseleave");
+    JSObject* proto = _impl->bridge.mouse_event_proto ? _impl->bridge.mouse_event_proto
+                    : (rt.eventProto ? rt.eventProto : rt.objProto);
+    JSObject* ev = rt.newObject(0, proto);
+    JSVal ev_root = fromPtr(TAG_OBJ, ev);
+    GcFrame gf{rt.gcTop, &ev_root, 1};
+    rt.gcTop = &gf;
+    rt.setObjProp(ev, rt.internProp("type"), fromPtr(TAG_STR, rt.newString(event_type)));
+    rt.setObjProp(ev, rt.internProp("bubbles"), bubbles ? JS_TRUE : JS_FALSE);
+    rt.setObjProp(ev, rt.internProp("cancelable"), cancelable ? JS_TRUE : JS_FALSE);
+    rt.setObjProp(ev, rt.internProp("composed"), JS_TRUE);
+    rt.setObjProp(ev, rt.internProp("defaultPrevented"), JS_FALSE);
+    rt.setObjProp(ev, rt.internProp("target"), JS_NULL);
+    rt.setObjProp(ev, rt.internProp("currentTarget"), JS_NULL);
+    rt.setObjProp(ev, rt.internProp("view"), rt.globalThisVal);
+    rt.setObjProp(ev, rt.internProp("detail"), fromNum(static_cast<double>(info.detail)));
+    rt.setObjProp(ev, rt.internProp("clientX"), fromNum(info.client_x));
+    rt.setObjProp(ev, rt.internProp("clientY"), fromNum(info.client_y));
+    rt.setObjProp(ev, rt.internProp("pageX"), fromNum(info.page_x));
+    rt.setObjProp(ev, rt.internProp("pageY"), fromNum(info.page_y));
+    rt.setObjProp(ev, rt.internProp("screenX"), fromNum(info.client_x));
+    rt.setObjProp(ev, rt.internProp("screenY"), fromNum(info.client_y));
+    rt.setObjProp(ev, rt.internProp("button"), fromNum(static_cast<double>(info.button)));
+    rt.setObjProp(ev, rt.internProp("buttons"), fromNum(static_cast<double>(info.buttons)));
+    rt.setObjProp(ev, rt.internProp("ctrlKey"), info.ctrl ? JS_TRUE : JS_FALSE);
+    rt.setObjProp(ev, rt.internProp("shiftKey"), info.shift ? JS_TRUE : JS_FALSE);
+    rt.setObjProp(ev, rt.internProp("altKey"), info.alt ? JS_TRUE : JS_FALSE);
+    rt.setObjProp(ev, rt.internProp("metaKey"), info.meta ? JS_TRUE : JS_FALSE);
+    rt.setObjProp(ev, rt.internProp("relatedTarget"),
+                  info.related_target ? wrap_node(&_impl->bridge, info.related_target) : JS_NULL);
+    rt.setObjProp(ev, rt.internProp("timeStamp"), fromNum(vmNowMs() - rt.startTimeMs));
+    rt.setObjProp(ev, rt.internProp("__stopProp"), JS_FALSE);
+    rt.setObjProp(ev, rt.internProp("__stopImm"), JS_FALSE);
+
+    uint32_t start_nid = target ? target->id : kDocNodeId;
+    dispatch_event_internal(&_impl->bridge, start_nid, ev_root, bubbles);
+    bool allowed = !isTruthy(rt.getObjProp(ev, rt.internProp("defaultPrevented")));
+    rt.gcTop = gf.prev;
+    return allowed;
+}
+
+bool JsEngine::dispatch_pointer_event(Node* target, std::string_view event_type, const DomPointerEvent& info) {
+    if (!_impl->rt || !_impl->bridge.doc) return true;
+    JSRuntime& rt = *_impl->rt;
+    const bool bubbles = !(event_type == "pointerenter" || event_type == "pointerleave");
+    const bool cancelable = !(event_type == "pointerenter" || event_type == "pointerleave" ||
+                              event_type == "pointercancel" || event_type == "gotpointercapture" ||
+                              event_type == "lostpointercapture");
+    JSObject* proto = _impl->bridge.pointer_event_proto ? _impl->bridge.pointer_event_proto
+                    : (_impl->bridge.mouse_event_proto ? _impl->bridge.mouse_event_proto
+                    : (rt.eventProto ? rt.eventProto : rt.objProto));
+    JSObject* ev = rt.newObject(0, proto);
+    JSVal ev_root = fromPtr(TAG_OBJ, ev);
+    GcFrame gf{rt.gcTop, &ev_root, 1};
+    rt.gcTop = &gf;
+    rt.setObjProp(ev, rt.internProp("type"), fromPtr(TAG_STR, rt.newString(event_type)));
+    rt.setObjProp(ev, rt.internProp("bubbles"), bubbles ? JS_TRUE : JS_FALSE);
+    rt.setObjProp(ev, rt.internProp("cancelable"), cancelable ? JS_TRUE : JS_FALSE);
+    rt.setObjProp(ev, rt.internProp("composed"), JS_TRUE);
+    rt.setObjProp(ev, rt.internProp("defaultPrevented"), JS_FALSE);
+    rt.setObjProp(ev, rt.internProp("target"), JS_NULL);
+    rt.setObjProp(ev, rt.internProp("currentTarget"), JS_NULL);
+    rt.setObjProp(ev, rt.internProp("view"), rt.globalThisVal);
+    rt.setObjProp(ev, rt.internProp("detail"), fromNum(static_cast<double>(info.detail)));
+    rt.setObjProp(ev, rt.internProp("clientX"), fromNum(info.client_x));
+    rt.setObjProp(ev, rt.internProp("clientY"), fromNum(info.client_y));
+    rt.setObjProp(ev, rt.internProp("pageX"), fromNum(info.page_x));
+    rt.setObjProp(ev, rt.internProp("pageY"), fromNum(info.page_y));
+    rt.setObjProp(ev, rt.internProp("screenX"), fromNum(info.client_x));
+    rt.setObjProp(ev, rt.internProp("screenY"), fromNum(info.client_y));
+    rt.setObjProp(ev, rt.internProp("button"), fromNum(static_cast<double>(info.button)));
+    rt.setObjProp(ev, rt.internProp("buttons"), fromNum(static_cast<double>(info.buttons)));
+    rt.setObjProp(ev, rt.internProp("pointerId"), fromNum(static_cast<double>(info.pointer_id)));
+    rt.setObjProp(ev, rt.internProp("pointerType"), fromPtr(TAG_STR, rt.newString(info.pointer_type)));
+    rt.setObjProp(ev, rt.internProp("isPrimary"), info.is_primary ? JS_TRUE : JS_FALSE);
+    rt.setObjProp(ev, rt.internProp("width"), fromNum(1.0));
+    rt.setObjProp(ev, rt.internProp("height"), fromNum(1.0));
+    rt.setObjProp(ev, rt.internProp("pressure"), fromNum(info.buttons ? 0.5 : 0.0));
+    rt.setObjProp(ev, rt.internProp("ctrlKey"), info.ctrl ? JS_TRUE : JS_FALSE);
+    rt.setObjProp(ev, rt.internProp("shiftKey"), info.shift ? JS_TRUE : JS_FALSE);
+    rt.setObjProp(ev, rt.internProp("altKey"), info.alt ? JS_TRUE : JS_FALSE);
+    rt.setObjProp(ev, rt.internProp("metaKey"), info.meta ? JS_TRUE : JS_FALSE);
+    rt.setObjProp(ev, rt.internProp("relatedTarget"),
+                  info.related_target ? wrap_node(&_impl->bridge, info.related_target) : JS_NULL);
+    rt.setObjProp(ev, rt.internProp("timeStamp"), fromNum(vmNowMs() - rt.startTimeMs));
+    rt.setObjProp(ev, rt.internProp("__stopProp"), JS_FALSE);
+    rt.setObjProp(ev, rt.internProp("__stopImm"), JS_FALSE);
+
+    uint32_t start_nid = target ? target->id : kDocNodeId;
+    dispatch_event_internal(&_impl->bridge, start_nid, ev_root, bubbles);
+    bool allowed = !isTruthy(rt.getObjProp(ev, rt.internProp("defaultPrevented")));
+    rt.gcTop = gf.prev;
+    return allowed;
+}
+
+bool JsEngine::dispatch_keyboard_event(Node* target, std::string_view event_type, const DomKeyboardEvent& info) {
+    if (!_impl->rt || !_impl->bridge.doc) return true;
+    JSRuntime& rt = *_impl->rt;
+    JSObject* proto = _impl->bridge.keyboard_event_proto ? _impl->bridge.keyboard_event_proto
+                    : (rt.eventProto ? rt.eventProto : rt.objProto);
+    JSObject* ev = rt.newObject(0, proto);
+    JSVal ev_root = fromPtr(TAG_OBJ, ev);
+    GcFrame gf{rt.gcTop, &ev_root, 1};
+    rt.gcTop = &gf;
+    rt.setObjProp(ev, rt.internProp("type"), fromPtr(TAG_STR, rt.newString(event_type)));
+    rt.setObjProp(ev, rt.internProp("bubbles"), JS_TRUE);
+    rt.setObjProp(ev, rt.internProp("cancelable"), JS_TRUE);
+    rt.setObjProp(ev, rt.internProp("composed"), JS_TRUE);
+    rt.setObjProp(ev, rt.internProp("defaultPrevented"), JS_FALSE);
+    rt.setObjProp(ev, rt.internProp("target"), JS_NULL);
+    rt.setObjProp(ev, rt.internProp("currentTarget"), JS_NULL);
+    rt.setObjProp(ev, rt.internProp("view"), rt.globalThisVal);
+    rt.setObjProp(ev, rt.internProp("key"), fromPtr(TAG_STR, rt.newString(info.key)));
+    rt.setObjProp(ev, rt.internProp("code"), fromPtr(TAG_STR, rt.newString(info.code)));
+    rt.setObjProp(ev, rt.internProp("keyCode"), fromNum(static_cast<double>(info.key_code)));
+    rt.setObjProp(ev, rt.internProp("which"), fromNum(static_cast<double>(info.key_code)));
+    rt.setObjProp(ev, rt.internProp("ctrlKey"), info.ctrl ? JS_TRUE : JS_FALSE);
+    rt.setObjProp(ev, rt.internProp("shiftKey"), info.shift ? JS_TRUE : JS_FALSE);
+    rt.setObjProp(ev, rt.internProp("altKey"), info.alt ? JS_TRUE : JS_FALSE);
+    rt.setObjProp(ev, rt.internProp("metaKey"), info.meta ? JS_TRUE : JS_FALSE);
+    rt.setObjProp(ev, rt.internProp("repeat"), info.repeat ? JS_TRUE : JS_FALSE);
+    rt.setObjProp(ev, rt.internProp("timeStamp"), fromNum(vmNowMs() - rt.startTimeMs));
+    rt.setObjProp(ev, rt.internProp("__stopProp"), JS_FALSE);
+    rt.setObjProp(ev, rt.internProp("__stopImm"), JS_FALSE);
+
+    uint32_t start_nid = target ? target->id : kDocNodeId;
+    dispatch_event_internal(&_impl->bridge, start_nid, ev_root, true);
+    bool allowed = !isTruthy(rt.getObjProp(ev, rt.internProp("defaultPrevented")));
+    rt.gcTop = gf.prev;
+    return allowed;
+}
+
+bool JsEngine::dispatch_focus_event(Node* target, std::string_view event_type, Node* related_target) {
+    if (!_impl->rt || !_impl->bridge.doc) return true;
+    JSRuntime& rt = *_impl->rt;
+    const bool bubbles = (event_type == "focusin" || event_type == "focusout");
+    JSObject* proto = _impl->bridge.focus_event_proto ? _impl->bridge.focus_event_proto
+                    : (rt.eventProto ? rt.eventProto : rt.objProto);
+    JSObject* ev = rt.newObject(0, proto);
+    JSVal ev_root = fromPtr(TAG_OBJ, ev);
+    GcFrame gf{rt.gcTop, &ev_root, 1};
+    rt.gcTop = &gf;
+    rt.setObjProp(ev, rt.internProp("type"), fromPtr(TAG_STR, rt.newString(event_type)));
+    rt.setObjProp(ev, rt.internProp("bubbles"), bubbles ? JS_TRUE : JS_FALSE);
+    rt.setObjProp(ev, rt.internProp("cancelable"), JS_FALSE);
+    rt.setObjProp(ev, rt.internProp("composed"), JS_TRUE);
+    rt.setObjProp(ev, rt.internProp("defaultPrevented"), JS_FALSE);
+    rt.setObjProp(ev, rt.internProp("target"), JS_NULL);
+    rt.setObjProp(ev, rt.internProp("currentTarget"), JS_NULL);
+    rt.setObjProp(ev, rt.internProp("view"), rt.globalThisVal);
+    rt.setObjProp(ev, rt.internProp("relatedTarget"),
+                  related_target ? wrap_node(&_impl->bridge, related_target) : JS_NULL);
+    rt.setObjProp(ev, rt.internProp("timeStamp"), fromNum(vmNowMs() - rt.startTimeMs));
+    rt.setObjProp(ev, rt.internProp("__stopProp"), JS_FALSE);
+    rt.setObjProp(ev, rt.internProp("__stopImm"), JS_FALSE);
+
+    uint32_t start_nid = target ? target->id : kDocNodeId;
+    dispatch_event_internal(&_impl->bridge, start_nid, ev_root, bubbles);
+    rt.gcTop = gf.prev;
+    return true;
+}
+
+bool JsEngine::dispatch_input_event(Node* target, std::string_view event_type, const DomInputEvent& info) {
+    if (!_impl->rt || !_impl->bridge.doc) return true;
+    JSRuntime& rt = *_impl->rt;
+    const bool cancelable = (event_type == "beforeinput");
+    JSObject* proto = _impl->bridge.input_event_proto ? _impl->bridge.input_event_proto
+                    : (rt.eventProto ? rt.eventProto : rt.objProto);
+    JSObject* ev = rt.newObject(0, proto);
+    JSVal ev_root = fromPtr(TAG_OBJ, ev);
+    GcFrame gf{rt.gcTop, &ev_root, 1};
+    rt.gcTop = &gf;
+    rt.setObjProp(ev, rt.internProp("type"), fromPtr(TAG_STR, rt.newString(event_type)));
+    rt.setObjProp(ev, rt.internProp("bubbles"), JS_TRUE);
+    rt.setObjProp(ev, rt.internProp("cancelable"), cancelable ? JS_TRUE : JS_FALSE);
+    rt.setObjProp(ev, rt.internProp("composed"), JS_TRUE);
+    rt.setObjProp(ev, rt.internProp("defaultPrevented"), JS_FALSE);
+    rt.setObjProp(ev, rt.internProp("target"), JS_NULL);
+    rt.setObjProp(ev, rt.internProp("currentTarget"), JS_NULL);
+    rt.setObjProp(ev, rt.internProp("data"), info.data.empty() ? JS_NULL : fromPtr(TAG_STR, rt.newString(info.data)));
+    rt.setObjProp(ev, rt.internProp("inputType"), fromPtr(TAG_STR, rt.newString(info.input_type)));
+    rt.setObjProp(ev, rt.internProp("timeStamp"), fromNum(vmNowMs() - rt.startTimeMs));
+    rt.setObjProp(ev, rt.internProp("__stopProp"), JS_FALSE);
+    rt.setObjProp(ev, rt.internProp("__stopImm"), JS_FALSE);
+
+    uint32_t start_nid = target ? target->id : kDocNodeId;
+    dispatch_event_internal(&_impl->bridge, start_nid, ev_root, true);
+    bool allowed = !isTruthy(rt.getObjProp(ev, rt.internProp("defaultPrevented")));
+    rt.gcTop = gf.prev;
+    return allowed;
+}
+
+bool JsEngine::dispatch_submit_event(Node* form, Node* submitter) {
+    if (!_impl->rt || !_impl->bridge.doc || !form) return true;
+    JSRuntime& rt = *_impl->rt;
+    JSObject* ev = rt.newObject(0, rt.eventProto ? rt.eventProto : rt.objProto);
+    JSVal ev_root = fromPtr(TAG_OBJ, ev);
+    GcFrame gf{rt.gcTop, &ev_root, 1};
+    rt.gcTop = &gf;
+    rt.setObjProp(ev, rt.internProp("type"), fromPtr(TAG_STR, rt.newString("submit")));
+    rt.setObjProp(ev, rt.internProp("bubbles"), JS_TRUE);
+    rt.setObjProp(ev, rt.internProp("cancelable"), JS_TRUE);
+    rt.setObjProp(ev, rt.internProp("composed"), JS_FALSE);
+    rt.setObjProp(ev, rt.internProp("defaultPrevented"), JS_FALSE);
+    rt.setObjProp(ev, rt.internProp("target"), JS_NULL);
+    rt.setObjProp(ev, rt.internProp("currentTarget"), JS_NULL);
+    rt.setObjProp(ev, rt.internProp("submitter"), submitter ? wrap_node(&_impl->bridge, submitter) : JS_NULL);
+    rt.setObjProp(ev, rt.internProp("timeStamp"), fromNum(vmNowMs() - rt.startTimeMs));
+    rt.setObjProp(ev, rt.internProp("__stopProp"), JS_FALSE);
+    rt.setObjProp(ev, rt.internProp("__stopImm"), JS_FALSE);
+
+    dispatch_event_internal(&_impl->bridge, form->id, ev_root, true);
+    bool allowed = !isTruthy(rt.getObjProp(ev, rt.internProp("defaultPrevented")));
+    rt.gcTop = gf.prev;
+    return allowed;
 }
 
 bool JsEngine::dispatch_touch_event(Node* target, std::string_view event_type,
@@ -4738,7 +5227,9 @@ bool JsEngine::dispatch_touch_event(Node* target, std::string_view event_type,
     changed->flags |= ARR_HAS_HEAP;
     JSArray* active = (event_type == "touchend" || event_type == "touchcancel") ? rt.newArray(0) : changed;
 
-    JSObject* ev = rt.newObject(0, rt.eventProto ? rt.eventProto : rt.objProto);
+    JSObject* proto = _impl->bridge.touch_event_proto ? _impl->bridge.touch_event_proto
+                    : (rt.eventProto ? rt.eventProto : rt.objProto);
+    JSObject* ev = rt.newObject(0, proto);
     rt.setObjProp(ev, rt.internProp("type"), fromPtr(TAG_STR, rt.newString(event_type)));
     rt.setObjProp(ev, rt.internProp("bubbles"), JS_TRUE);
     rt.setObjProp(ev, rt.internProp("cancelable"), JS_TRUE);
@@ -4840,12 +5331,20 @@ JsEngine::~JsEngine() = default;
 bool JsEngine::available() const { return false; }
 void JsEngine::set_module_fetcher(ModuleFetcher) {}
 void JsEngine::set_http_fetcher(HttpFetcher) {}
+void JsEngine::set_focus_handler(FocusHandler) {}
+void JsEngine::set_submit_handler(SubmitHandler) {}
 void JsEngine::attach(Document*, const std::string&, int, int, float, bool) {}
 void JsEngine::sync_visual_viewport(float, float, float, float, float, float, float) {}
 bool JsEngine::eval(std::string_view, std::string*, std::string*) { return false; }
 bool JsEngine::eval_module(std::string_view, std::string_view, std::string*, std::string*) { return false; }
 void JsEngine::set_current_script(Node*) {}
-bool JsEngine::dispatch_event(Node*, std::string_view) { return false; }
+bool JsEngine::dispatch_event(Node*, std::string_view, bool* out_dp) { if (out_dp) *out_dp = false; return false; }
+bool JsEngine::dispatch_mouse_event(Node*, std::string_view, const DomPointerEvent&) { return true; }
+bool JsEngine::dispatch_pointer_event(Node*, std::string_view, const DomPointerEvent&) { return true; }
+bool JsEngine::dispatch_keyboard_event(Node*, std::string_view, const DomKeyboardEvent&) { return true; }
+bool JsEngine::dispatch_focus_event(Node*, std::string_view, Node*) { return true; }
+bool JsEngine::dispatch_input_event(Node*, std::string_view, const DomInputEvent&) { return true; }
+bool JsEngine::dispatch_submit_event(Node*, Node*) { return true; }
 bool JsEngine::dispatch_touch_event(Node*, std::string_view, float, float, int64_t) { return false; }
 bool JsEngine::dispatch_window_event(std::string_view) { return false; }
 void JsEngine::tick_timers(double) {}

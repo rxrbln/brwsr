@@ -36,7 +36,15 @@ struct Node {
     bool hovered = false;
     bool active = false;
     bool focused = false;
+    bool focus_within = false;
     bool custom_defined = false;
+
+    // Live HTML5 form control state (HTML5 §4.10 dirty value / checkedness flags)
+    bool value_dirty = false;
+    bool checked_dirty = false;
+    bool control_checked = false;
+    std::string control_value;
+    size_t caret_pos = 0;
 
     // Shadow DOM v1 & HTML <template> content (DOM Living Standard)
     Node* shadow_host = nullptr; // non-null on a ShadowRoot node (points to its host element)
@@ -69,6 +77,17 @@ struct Node {
     Node* first_element_child() const;
     Node* next_element_sibling() const;
     Node* prev_element_sibling() const;
+
+    // HTML5 form control helpers
+    std::string get_control_value() const;
+    void set_control_value(std::string_view v);
+    bool is_checked() const;
+    void set_checked(bool c);
+    void reset_control();
+    Node* selected_option() const;
+    int selected_option_index() const;
+    void select_option_index(int idx);
+    std::string selected_option_label() const;
 };
 
 struct Document {
@@ -78,9 +97,12 @@ struct Document {
     bool dirty_style = true;
     bool dirty_layout = true;
     bool dirty_paint = true;
+    Node* focused_node = nullptr;
     std::unordered_set<std::string> defined_custom_elements;
 
     Document();
+
+    void set_focused(Node* node);
 
     void define_custom_element(std::string_view tag);
 
