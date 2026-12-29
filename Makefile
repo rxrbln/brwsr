@@ -29,6 +29,7 @@ CORE_SRC := \
 	src/gfx/font.cc \
 	src/gfx/image.cc \
 	src/gfx/canvas.cc \
+	src/gfx/webgl.cc \
 	src/gfx/svg.cc \
 	src/gfx/paint.cc \
 	src/gfx/sw_raster.cc \

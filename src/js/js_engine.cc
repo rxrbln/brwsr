@@ -9,6 +9,7 @@
 #include "css/css.h"
 #include "gfx/canvas.h"
 #include "gfx/font.h"
+#include "gfx/webgl.h"
 #include "html/parser.h"
 #include "js/wasm.h"
 #include "net/webcrypto.h"
@@ -99,6 +100,7 @@ struct DomBridge {
     std::vector<EventListener> listeners;
     std::unordered_map<uint32_t, std::unique_ptr<Node>> detached_nodes;
     std::unordered_map<uint32_t, std::unique_ptr<Canvas2D>> canvases;
+    std::unordered_map<uint32_t, std::unique_ptr<WebGLContext>> webgl_contexts;
     std::unique_ptr<FontEngine> canvas_fonts;
     std::unordered_map<uint32_t, std::unique_ptr<WebSocketClient>> websockets;
     uint32_t next_ws_id = 1;
@@ -2099,11 +2101,103 @@ constexpr const char* kWebApiPrelude = R"JS(
   G.CanvasGradient = CanvasGradient;
   G.CanvasRenderingContext2D = CanvasRenderingContext2D;
 
+  // --- WebGL 1.0 Rendering Context ---
+  class WebGLRenderingContext {
+    constructor(canvas) {
+      this.canvas = canvas;
+      this.COLOR_BUFFER_BIT = 0x4000; this.DEPTH_BUFFER_BIT = 0x0100;
+      this.POINTS = 0; this.LINES = 1; this.LINE_STRIP = 3;
+      this.TRIANGLES = 4; this.TRIANGLE_STRIP = 5; this.TRIANGLE_FAN = 6;
+      this.ARRAY_BUFFER = 0x8892; this.ELEMENT_ARRAY_BUFFER = 0x8893;
+      this.STATIC_DRAW = 0x88E4; this.DYNAMIC_DRAW = 0x88E8; this.STREAM_DRAW = 0x88E0;
+      this.VERTEX_SHADER = 0x8B31; this.FRAGMENT_SHADER = 0x8B30;
+      this.COMPILE_STATUS = 0x8B81; this.LINK_STATUS = 0x8B82;
+      this.DEPTH_TEST = 0x0B71; this.BLEND = 0x0BE2; this.CULL_FACE = 0x0B44; this.SCISSOR_TEST = 0x0C11;
+      this.ZERO = 0; this.ONE = 1; this.SRC_ALPHA = 0x0302; this.ONE_MINUS_SRC_ALPHA = 0x0303;
+      this.LESS = 0x0201; this.LEQUAL = 0x0203;
+      this.BYTE = 0x1400; this.UNSIGNED_BYTE = 0x1401; this.SHORT = 0x1402;
+      this.UNSIGNED_SHORT = 0x1403; this.UNSIGNED_INT = 0x1405; this.FLOAT = 0x1406;
+      this.TEXTURE_2D = 0x0DE1; this.TEXTURE0 = 0x84C0; this.RGBA = 0x1908;
+      this.TEXTURE_MIN_FILTER = 0x2801; this.TEXTURE_MAG_FILTER = 0x2800;
+      this.NEAREST = 0x2600; this.LINEAR = 0x2601;
+      this._op('init');
+    }
+    get drawingBufferWidth() { return parseInt(this.canvas.getAttribute('width') || '300', 10) || 300; }
+    get drawingBufferHeight() { return parseInt(this.canvas.getAttribute('height') || '150', 10) || 150; }
+    _op(op, a, b, c, d, e, f) {
+      return (typeof G.__brwsr_webgl_op === 'function') ? G.__brwsr_webgl_op(this.canvas, op, a, b, c, d, e, f) : undefined;
+    }
+    viewport(x, y, w, h) { this._op('viewport', x | 0, y | 0, w | 0, h | 0); }
+    scissor(x, y, w, h) { this._op('scissor', x | 0, y | 0, w | 0, h | 0); }
+    clearColor(r, g, b, a) { this._op('clearColor', +r, +g, +b, +a); }
+    clearDepth(d) { this._op('clearDepth', +d); }
+    clear(mask) { this._op('clear', mask | 0); }
+    enable(cap) { this._op('enable', cap | 0); }
+    disable(cap) { this._op('disable', cap | 0); }
+    blendFunc(s, d) { this._op('blendFunc', s | 0, d | 0); }
+    depthFunc(f) { this._op('depthFunc', f | 0); }
+    createBuffer() { return { _glId: this._op('createBuffer') }; }
+    deleteBuffer(b) { if (b && b._glId) this._op('deleteBuffer', b._glId); }
+    bindBuffer(t, b) { this._op('bindBuffer', t | 0, b ? (b._glId | 0) : 0); }
+    bufferData(t, data) { this._op('bufferData', t | 0, data); }
+    createShader(t) { return { _glId: this._op('createShader', t | 0) }; }
+    shaderSource(s, src) { if (s && s._glId) this._op('shaderSource', s._glId, String(src || '')); }
+    compileShader(s) { if (s && s._glId) this._op('compileShader', s._glId); }
+    getShaderParameter(_s, _p) { return true; }
+    getShaderInfoLog() { return ''; }
+    deleteShader() {}
+    createProgram() { return { _glId: this._op('createProgram') }; }
+    attachShader(p, s) { if (p && s) this._op('attachShader', p._glId, s._glId); }
+    linkProgram(p) { if (p && p._glId) this._op('linkProgram', p._glId); }
+    getProgramParameter(_p, _k) { return true; }
+    getProgramInfoLog() { return ''; }
+    useProgram(p) { this._op('useProgram', p ? (p._glId | 0) : 0); }
+    getAttribLocation(p, name) { return p ? (this._op('getAttribLocation', p._glId, String(name)) | 0) : -1; }
+    getUniformLocation(p, name) {
+      const loc = p ? this._op('getUniformLocation', p._glId, String(name)) : -1;
+      return (loc >= 0) ? { _loc: loc } : null;
+    }
+    enableVertexAttribArray(l) { this._op('enableVertexAttribArray', l | 0); }
+    disableVertexAttribArray(l) { this._op('disableVertexAttribArray', l | 0); }
+    vertexAttribPointer(l, sz, t, norm, st, off) { this._op('vertexAttribPointer', l | 0, sz | 0, t | 0, !!norm, st | 0, off | 0); }
+    uniform1f(u, x) { if (u) this._op('uniformF', u._loc, 1, +x, 0, 0, 1); }
+    uniform2f(u, x, y) { if (u) this._op('uniformF', u._loc, 2, +x, +y, 0, 1); }
+    uniform3f(u, x, y, z) { if (u) this._op('uniformF', u._loc, 3, +x, +y, +z, 1); }
+    uniform4f(u, x, y, z, w) { if (u) this._op('uniformF', u._loc, 4, +x, +y, +z, +w); }
+    uniform1i(u, v) { if (u) this._op('uniformI', u._loc, v | 0); }
+    uniformMatrix4fv(u, tr, m) { if (u) this._op('uniformMat4', u._loc, !!tr, m); }
+    createTexture() { return { _glId: this._op('createTexture') }; }
+    bindTexture(t, tex) { this._op('bindTexture', t | 0, tex ? (tex._glId | 0) : 0); }
+    activeTexture() {}
+    texParameteri() {}
+    texImage2D(_t, _l, _ifmt, w, h, _b, _fmt, _ty, pixels) { this._op('texImage2D', w | 0, h | 0, pixels); }
+    drawArrays(m, f, c) { this._op('drawArrays', m | 0, f | 0, c | 0); }
+    drawElements(m, c, t, o) { this._op('drawElements', m | 0, c | 0, t | 0, o | 0); }
+    readPixels(x, y, w, h, _fmt, _ty, dst) {
+      const bytes = this._op('readPixels', x | 0, y | 0, w | 0, h | 0);
+      if (bytes && dst && dst.length) {
+        const u = new Uint8Array(bytes);
+        for (let i = 0; i < u.length && i < dst.length; i++) dst[i] = u[i];
+      }
+    }
+    getError() { return 0; }
+    getExtension() { return null; }
+    getParameter(p) { return p === 0x1F02 ? 'WebGL 1.0 (brwsr)' : 0; }
+  }
+  G.WebGLRenderingContext = WebGLRenderingContext;
+
   HTMLElement.prototype.getContext = function(type) {
     if (this.localName !== 'canvas') return null;
-    if (String(type || '').toLowerCase() !== '2d') return null;
-    if (!this.__brwsr_ctx2d) this.__brwsr_ctx2d = new CanvasRenderingContext2D(this);
-    return this.__brwsr_ctx2d;
+    const t = String(type || '').toLowerCase();
+    if (t === '2d') {
+      if (!this.__brwsr_ctx2d) this.__brwsr_ctx2d = new CanvasRenderingContext2D(this);
+      return this.__brwsr_ctx2d;
+    }
+    if (t === 'webgl' || t === 'experimental-webgl' || t === 'webgl2') {
+      if (!this.__brwsr_ctxgl) this.__brwsr_ctxgl = new WebGLRenderingContext(this);
+      return this.__brwsr_ctxgl;
+    }
+    return null;
   };
   HTMLElement.prototype.toDataURL = function() {
     if (this.localName === 'canvas' && typeof G.__brwsr_canvas_op === 'function') {
@@ -5979,6 +6073,97 @@ void init_dom_bindings(DomBridge* b) {
         }
         return JS_UNDEF;
     }, "__brwsr_canvas_op");
+
+    rt->globals[rt->internGlobal("__brwsr_webgl_op")] = make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        auto* br = get_bridge(r);
+        if (!br || argc < 2) return JS_UNDEF;
+        Node* n = unwrap_node(r, a[0]);
+        if (!n) return JS_UNDEF;
+        std::string op = r->toString(a[1]);
+
+        int cw = 300, ch = 150;
+        if (n->has_attr("width")) { int v = std::atoi(std::string(n->attr("width")).c_str()); if (v > 0) cw = std::clamp(v, 1, 4096); }
+        if (n->has_attr("height")) { int v = std::atoi(std::string(n->attr("height")).c_str()); if (v > 0) ch = std::clamp(v, 1, 4096); }
+
+        auto& ctx_ptr = br->webgl_contexts[n->id];
+        bool created = false;
+        if (!ctx_ptr) {
+            ctx_ptr = std::make_unique<WebGLContext>(cw, ch);
+            created = true;
+        } else if (ctx_ptr->width() != cw || ctx_ptr->height() != ch) {
+            ctx_ptr->resize(cw, ch);
+            created = true;
+        }
+        WebGLContext& gl = *ctx_ptr;
+        auto num = [&](u32 idx, float def = 0.0f) -> float {
+            return (idx < argc && a[idx] != JS_UNDEF && a[idx] != JS_NULL) ? static_cast<float>(toNumber(a[idx])) : def;
+        };
+        auto inum = [&](u32 idx, int def = 0) -> int {
+            return (idx < argc && a[idx] != JS_UNDEF && a[idx] != JS_NULL) ? static_cast<int>(toNumber(a[idx])) : def;
+        };
+
+        bool mutated = created;
+        if (op == "init") { mutated = true; }
+        else if (op == "viewport") gl.viewport(inum(2), inum(3), inum(4, cw), inum(5, ch));
+        else if (op == "scissor") gl.scissor(inum(2), inum(3), inum(4), inum(5));
+        else if (op == "clearColor") gl.clear_color(num(2), num(3), num(4), num(5, 1.0f));
+        else if (op == "clearDepth") gl.clear_depth(num(2, 1.0f));
+        else if (op == "clear") { gl.clear(static_cast<uint32_t>(inum(2))); mutated = true; }
+        else if (op == "enable") gl.enable(static_cast<uint32_t>(inum(2)));
+        else if (op == "disable") gl.disable(static_cast<uint32_t>(inum(2)));
+        else if (op == "blendFunc") gl.blend_func(static_cast<uint32_t>(inum(2)), static_cast<uint32_t>(inum(3)));
+        else if (op == "depthFunc") gl.depth_func(static_cast<uint32_t>(inum(2)));
+        else if (op == "createBuffer") return fromNum(static_cast<double>(gl.create_buffer()));
+        else if (op == "deleteBuffer") gl.delete_buffer(static_cast<uint32_t>(inum(2)));
+        else if (op == "bindBuffer") gl.bind_buffer(static_cast<uint32_t>(inum(2)), static_cast<uint32_t>(inum(3)));
+        else if (op == "bufferData" && argc >= 4) {
+            std::vector<uint8_t> bytes;
+            if (extract_bytes_val(r, a[3], bytes)) gl.buffer_data(static_cast<uint32_t>(inum(2)), bytes.data(), bytes.size());
+        } else if (op == "createShader") return fromNum(static_cast<double>(gl.create_shader(static_cast<uint32_t>(inum(2)))));
+        else if (op == "shaderSource" && argc >= 4) gl.shader_source(static_cast<uint32_t>(inum(2)), r->toString(a[3]));
+        else if (op == "compileShader") gl.compile_shader(static_cast<uint32_t>(inum(2)));
+        else if (op == "createProgram") return fromNum(static_cast<double>(gl.create_program()));
+        else if (op == "attachShader") gl.attach_shader(static_cast<uint32_t>(inum(2)), static_cast<uint32_t>(inum(3)));
+        else if (op == "linkProgram") gl.link_program(static_cast<uint32_t>(inum(2)));
+        else if (op == "useProgram") gl.use_program(static_cast<uint32_t>(inum(2)));
+        else if (op == "getAttribLocation" && argc >= 4) return fromNum(gl.get_attrib_location(static_cast<uint32_t>(inum(2)), r->toString(a[3])));
+        else if (op == "getUniformLocation" && argc >= 4) return fromNum(gl.get_uniform_location(static_cast<uint32_t>(inum(2)), r->toString(a[3])));
+        else if (op == "enableVertexAttribArray") gl.enable_vertex_attrib_array(inum(2));
+        else if (op == "disableVertexAttribArray") gl.disable_vertex_attrib_array(inum(2));
+        else if (op == "vertexAttribPointer") gl.vertex_attrib_pointer(inum(2), inum(3, 4), static_cast<uint32_t>(inum(4, 0x1406)), argc >= 6 && isTruthy(a[5]), inum(6), inum(7));
+        else if (op == "uniformF") gl.uniform_f(inum(2), inum(3, 4), num(4), num(5), num(6), num(7, 1.0f));
+        else if (op == "uniformI") gl.uniform_i(inum(2), inum(3));
+        else if (op == "uniformMat4" && argc >= 5) {
+            float m[16] = {1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1};
+            if (isTag(a[4], TAG_TYPED)) {
+                JSTypedArray* ta = asPtr<JSTypedArray>(a[4]);
+                if (ta && ta->data && ta->kind == TA_F32 && ta->len >= 16)
+                    std::memcpy(m, ta->data, 16 * sizeof(float));
+            } else if (isTag(a[4], TAG_ARR)) {
+                JSArray* arr = asPtr<JSArray>(a[4]);
+                for (u32 i = 0; i < 16 && i < arr->len; ++i) m[i] = static_cast<float>(toNumber(arr->data[i]));
+            }
+            gl.uniform_mat4(inum(2), m, isTruthy(a[3]));
+        } else if (op == "createTexture") return fromNum(static_cast<double>(gl.create_texture()));
+        else if (op == "bindTexture") gl.bind_texture(static_cast<uint32_t>(inum(2)), static_cast<uint32_t>(inum(3)));
+        else if (op == "texImage2D" && argc >= 5) {
+            std::vector<uint8_t> bytes;
+            extract_bytes_val(r, a[4], bytes);
+            gl.tex_image_2d(inum(2), inum(3), bytes.data(), bytes.size());
+        } else if (op == "drawArrays") { gl.draw_arrays(static_cast<uint32_t>(inum(2)), inum(3), inum(4)); mutated = true; }
+        else if (op == "drawElements") { gl.draw_elements(static_cast<uint32_t>(inum(2)), inum(3), static_cast<uint32_t>(inum(4)), inum(5)); mutated = true; }
+        else if (op == "readPixels") {
+            std::vector<uint8_t> px;
+            gl.read_pixels(inum(2), inum(3), inum(4), inum(5), px);
+            return make_array_buffer(r, px.data(), px.size());
+        }
+
+        if (mutated) {
+            n->media_image = gl.image();
+            if (br->doc) br->doc->mark_dirty();
+        }
+        return JS_UNDEF;
+    }, "__brwsr_webgl_op");
 
     struct JsByteExtractor {
         static bool extract(JSVal v, std::vector<uint8_t>& out) {

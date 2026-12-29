@@ -1647,6 +1647,53 @@ void test_webcrypto_storage_worker_and_wasm() {
     unsetenv("BRWSR_STORAGE_DIR");
 }
 
+void test_webgl_rendering_context() {
+    brwsr::Browser b(320, 240, true);
+    b.load_html(
+        "<!doctype html><html><body style='margin:0'>"
+        "<canvas id='glc' width='64' height='64'></canvas>"
+        "<script>"
+        "const c = document.getElementById('glc');"
+        "const gl = c.getContext('webgl');"
+        "gl.viewport(0, 0, 64, 64);"
+        "gl.clearColor(0.0, 0.0, 1.0, 1.0);"
+        "gl.clear(gl.COLOR_BUFFER_BIT);"
+        "const vs = gl.createShader(gl.VERTEX_SHADER);"
+        "gl.shaderSource(vs, 'attribute vec2 aPos; void main() { gl_Position = vec4(aPos, 0.0, 1.0); }');"
+        "gl.compileShader(vs);"
+        "const fs = gl.createShader(gl.FRAGMENT_SHADER);"
+        "gl.shaderSource(fs, 'uniform vec4 uColor; void main() { gl_FragColor = uColor; }');"
+        "gl.compileShader(fs);"
+        "const prog = gl.createProgram();"
+        "gl.attachShader(prog, vs); gl.attachShader(prog, fs); gl.linkProgram(prog); gl.useProgram(prog);"
+        "const buf = gl.createBuffer();"
+        "gl.bindBuffer(gl.ARRAY_BUFFER, buf);"
+        "gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-0.5,-0.5, 0.5,-0.5, 0.0,0.5]), gl.STATIC_DRAW);"
+        "const loc = gl.getAttribLocation(prog, 'aPos');"
+        "gl.enableVertexAttribArray(loc);"
+        "gl.vertexAttribPointer(loc, 2, gl.FLOAT, false, 0, 0);"
+        "gl.uniform4f(gl.getUniformLocation(prog, 'uColor'), 1.0, 0.0, 0.0, 1.0);"
+        "gl.drawArrays(gl.TRIANGLES, 0, 3);"
+        "const px = new Uint8Array(4);"
+        "gl.readPixels(32, 32, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, px);"
+        "window.__glCenter = Array.from(px).join(',');"
+        "gl.readPixels(2, 2, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, px);"
+        "window.__glCorner = Array.from(px).join(',');"
+        "</script></body></html>",
+        brwsr::Url::parse("https://example.com/webgl"));
+
+    if (b.js_engine().available()) {
+        std::string s;
+        // Center of triangle is pure red (255,0,0,255); corner is pure blue clearColor (0,0,255,255)
+        CHECK(b.js_engine().eval("window.__glCenter", &s) && s == "255,0,0,255");
+        CHECK(b.js_engine().eval("window.__glCorner", &s) && s == "0,0,255,255");
+        const brwsr::Node* cn = b.document()->get_element_by_id("glc");
+        CHECK(cn && cn->media_image && cn->media_image->valid() && cn->media_image->width == 64 && cn->media_image->height == 64);
+        const size_t center_off = (32u * 64u + 32u) * 4u;
+        CHECK(cn->media_image->rgba[center_off] == 255 && cn->media_image->rgba[center_off + 1] == 0 && cn->media_image->rgba[center_off + 2] == 0);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -1674,6 +1721,7 @@ int main() {
     test_observers_webfonts_and_iframes();
     test_websocket_sse_and_http2();
     test_webcrypto_storage_worker_and_wasm();
+    test_webgl_rendering_context();
 
     std::printf("brwsr tests: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
