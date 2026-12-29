@@ -16,7 +16,9 @@ USE_RIVR_JS  ?= 1
 CORE_SRC := \
 	src/core/url.cc \
 	src/net/tls.cc \
+	src/net/http2.cc \
 	src/net/http.cc \
+	src/net/websocket.cc \
 	src/html/dom.cc \
 	src/html/parser.cc \
 	src/css/css.cc \

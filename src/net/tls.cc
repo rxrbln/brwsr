@@ -387,12 +387,16 @@ struct TlsStream::Impl {
 TlsStream::TlsStream() : _impl(std::make_unique<Impl>()) {}
 TlsStream::~TlsStream() { close(); }
 
-bool TlsStream::connect(int sock_fd, const std::string& host, std::string& error) {
+bool TlsStream::connect(int sock_fd, const std::string& host, std::string& error, bool offer_h2) {
     _impl->fd = sock_fd;
 #ifdef BRWSR_HAS_OPENSSL
     _impl->ctx = SSL_CTX_new(TLS_client_method());
     if (!_impl->ctx) { error = "SSL_CTX_new failed"; return false; }
     SSL_CTX_set_default_verify_paths(_impl->ctx);
+    if (offer_h2) {
+        static constexpr unsigned char kAlpn[] = { 2, 'h', '2', 8, 'h', 't', 't', 'p', '/', '1', '.', '1' };
+        SSL_CTX_set_alpn_protos(_impl->ctx, kAlpn, sizeof(kAlpn));
+    }
     _impl->ssl = SSL_new(_impl->ctx);
     if (!_impl->ssl) { error = "SSL_new failed"; return false; }
     SSL_set_fd(_impl->ssl, sock_fd);
@@ -404,8 +408,21 @@ bool TlsStream::connect(int sock_fd, const std::string& host, std::string& error
     }
     return true;
 #else
+    (void)offer_h2;
     return _impl->native_handshake(host, error);
 #endif
+}
+
+std::string TlsStream::negotiated_alpn() const {
+#ifdef BRWSR_HAS_OPENSSL
+    if (_impl->ssl) {
+        const unsigned char* data = nullptr;
+        unsigned int len = 0;
+        SSL_get0_alpn_selected(_impl->ssl, &data, &len);
+        if (data && len > 0) return std::string(reinterpret_cast<const char*>(data), len);
+    }
+#endif
+    return {};
 }
 
 ssize_t TlsStream::read(uint8_t* buf, size_t len) {

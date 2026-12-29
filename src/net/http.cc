@@ -4,6 +4,7 @@
 
 #include "net/http.h"
 #include "core/str.h"
+#include "net/http2.h"
 #include "net/tls.h"
 
 #include "abi/endian.h"
@@ -409,12 +410,116 @@ HttpResponse HttpClient::fetch_http(const Url& url, int redirects_left, bool xhr
 
     const bool use_tls = (url.scheme == "https");
     TlsStream tls;
-    if (use_tls && !tls.connect(fd, url.host, r.error)) {
+    if (use_tls && !tls.connect(fd, url.host, r.error, true)) {
         ::close(fd);
         return r;
     }
 
     std::string meth = method.empty() ? std::string("GET") : std::string(method);
+    if (use_tls && tls.negotiated_alpn() == "h2") {
+        H2HeaderList h2hdrs;
+        h2hdrs.emplace_back(":method", meth);
+        h2hdrs.emplace_back(":scheme", "https");
+        h2hdrs.emplace_back(":authority", url.host);
+        h2hdrs.emplace_back(":path", url.request_target());
+        bool has_accept = false, has_ct = false, has_cookie = false, has_ua = false;
+        if (extra_headers) {
+            for (const auto& kv : *extra_headers) {
+                std::string lk = ascii_lower(kv.first);
+                if (lk == "host" || lk == "content-length" || lk == "connection" || lk == "accept-encoding" || lk == "transfer-encoding") continue;
+                if (lk == "accept") has_accept = true;
+                else if (lk == "content-type") has_ct = true;
+                else if (lk == "cookie") has_cookie = true;
+                else if (lk == "user-agent") has_ua = true;
+                h2hdrs.emplace_back(std::move(lk), kv.second);
+            }
+        }
+        if (!has_ua) h2hdrs.emplace_back("user-agent", _user_agent);
+        if (!has_accept) {
+            h2hdrs.emplace_back("accept", xhr
+                ? "application/json, text/plain, */*"
+                : "text/html,application/xhtml+xml,text/css,image/jxl,image/webp,image/png,image/jpeg,image/gif,image/svg+xml,*/*;q=0.8");
+        }
+        h2hdrs.emplace_back("accept-language", "en-US,en;q=0.9");
+        h2hdrs.emplace_back("accept-encoding", "gzip, deflate, zstd");
+        if (!has_cookie) {
+            std::string cookie_hdr;
+            {
+                std::lock_guard<std::mutex> lk(_cookie_mu);
+                auto cit = _cookies.find(ascii_lower(url.host));
+                if (cit != _cookies.end()) {
+                    for (const auto& kv : cit->second) {
+                        if (!cookie_hdr.empty()) cookie_hdr += "; ";
+                        cookie_hdr += kv.first + "=" + kv.second;
+                    }
+                }
+            }
+            if (!cookie_hdr.empty()) h2hdrs.emplace_back("cookie", std::move(cookie_hdr));
+        }
+        if (!req_body.empty() && !has_ct) h2hdrs.emplace_back("content-type", "text/plain;charset=UTF-8");
+
+        auto h2res = h2_perform_request(
+            h2hdrs,
+            reinterpret_cast<const uint8_t*>(req_body.data()), req_body.size(),
+            [&](uint8_t* dst, size_t n) -> ssize_t { return tls.read(dst, n); },
+            [&](const uint8_t* src, size_t n) -> bool {
+                size_t sent = 0;
+                while (sent < n) {
+                    ssize_t w = tls.write(src + sent, n - sent);
+                    if (w <= 0) return false;
+                    sent += static_cast<size_t>(w);
+                }
+                return true;
+            });
+        tls.close();
+        ::close(fd);
+        if (!h2res.error.empty()) { r.error = std::move(h2res.error); return r; }
+        r.status = h2res.status;
+        for (const auto& kv : h2res.headers) {
+            std::string key = ascii_lower(kv.first);
+            if (key == "set-cookie") {
+                std::string_view pair = trim_view(std::string_view(kv.second).substr(0, kv.second.find(';')));
+                size_t eq = pair.find('=');
+                if (eq != std::string_view::npos && eq > 0) {
+                    std::string ck = trim(pair.substr(0, eq));
+                    std::string cv = trim(pair.substr(eq + 1));
+                    std::lock_guard<std::mutex> lk(_cookie_mu);
+                    _cookies[ascii_lower(url.host)][std::move(ck)] = std::move(cv);
+                }
+            }
+            r.headers[key] = kv.second;
+        }
+        if ((r.status == 301 || r.status == 302 || r.status == 303 || r.status == 307 || r.status == 308) &&
+            redirects_left > 0) {
+            auto it = r.headers.find("location");
+            if (it != r.headers.end() && !it->second.empty()) {
+                Url next = Url::resolve(url, it->second);
+                if (next.valid) {
+                    bool keep_body = (r.status == 307 || r.status == 308);
+                    return fetch_uncached(next, redirects_left - 1, xhr,
+                                          keep_body ? meth : std::string_view("GET"),
+                                          extra_headers, keep_body ? req_body : std::string_view{});
+                }
+            }
+        }
+        auto ct = r.headers.find("content-type");
+        if (ct != r.headers.end()) r.content_type = ct->second;
+        std::vector<uint8_t> decoded = std::move(h2res.body);
+        auto ce = r.headers.find("content-encoding");
+        if (ce != r.headers.end()) {
+            std::string enc = ascii_lower(ce->second);
+            std::vector<uint8_t> uncomp;
+            if (enc.find("gzip") != std::string::npos && gunzip(decoded.data(), decoded.size(), uncomp)) {
+                decoded = std::move(uncomp);
+            } else if (enc.find("deflate") != std::string::npos && inflate_auto(decoded.data(), decoded.size(), uncomp)) {
+                decoded = std::move(uncomp);
+            } else if (enc.find("zstd") != std::string::npos && decode_zstd(decoded.data(), decoded.size(), uncomp)) {
+                decoded = std::move(uncomp);
+            }
+        }
+        r.body = std::move(decoded);
+        return r;
+    }
     bool has_accept = false, has_ct = false, has_cookie = false, has_ua = false;
     std::string custom_hdrs;
     if (extra_headers) {

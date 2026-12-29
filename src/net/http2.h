@@ -1,0 +1,96 @@
+// RFC 9113 HTTP/2 framing + RFC 7541 HPACK header compression (zero external dependencies)
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <deque>
+#include <functional>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+namespace brwsr {
+
+inline constexpr std::string_view kHttp2ClientPreface = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+
+enum class H2FrameType : uint8_t {
+    Data         = 0x0,
+    Headers      = 0x1,
+    Priority     = 0x2,
+    RstStream    = 0x3,
+    Settings     = 0x4,
+    PushPromise  = 0x5,
+    Ping         = 0x6,
+    GoAway       = 0x7,
+    WindowUpdate = 0x8,
+    Continuation = 0x9,
+};
+
+namespace h2_flags {
+inline constexpr uint8_t kAck        = 0x01;
+inline constexpr uint8_t kEndStream  = 0x01;
+inline constexpr uint8_t kEndHeaders = 0x04;
+inline constexpr uint8_t kPadded     = 0x08;
+inline constexpr uint8_t kPriority   = 0x20;
+} // namespace h2_flags
+
+struct H2Frame {
+    H2FrameType type = H2FrameType::Data;
+    uint8_t flags = 0;
+    uint32_t stream_id = 0;
+    std::vector<uint8_t> payload;
+};
+
+using H2HeaderList = std::vector<std::pair<std::string, std::string>>;
+
+// RFC 9113 9-byte big-endian frame header serialization & parsing
+std::vector<uint8_t> h2_encode_frame(const H2Frame& frame);
+bool h2_decode_frame(const uint8_t* data, size_t len, H2Frame& out, size_t& consumed);
+
+// RFC 7541 Appendix B Huffman decoding
+bool hpack_huffman_decode(const uint8_t* src, size_t len, std::string& out);
+
+// RFC 7541 HPACK encoder & decoder (static 61-entry table + dynamic table + Huffman)
+class HpackCodec {
+public:
+    explicit HpackCodec(size_t max_table_size = 4096) : _max_table_size(max_table_size) {}
+
+    void set_max_table_size(size_t sz);
+    void encode(const H2HeaderList& headers, std::vector<uint8_t>& out);
+    bool decode(const uint8_t* data, size_t len, H2HeaderList& out);
+
+private:
+    struct Entry {
+        std::string name;
+        std::string value;
+        size_t size() const { return name.size() + value.size() + 32; }
+    };
+
+    void insert_dynamic(std::string name, std::string value);
+    bool lookup_index(size_t idx, std::string& name, std::string& value) const;
+
+    std::deque<Entry> _dyn;
+    size_t _dyn_size = 0;
+    size_t _max_table_size = 4096;
+};
+
+// Perform a single HTTP/2 request/response exchange over any blocking read/write stream
+struct H2ExchangeResult {
+    int status = 0;
+    H2HeaderList headers;
+    std::vector<uint8_t> body;
+    std::string error;
+};
+
+using H2ReadFn  = std::function<ssize_t(uint8_t*, size_t)>;
+using H2WriteFn = std::function<bool(const uint8_t*, size_t)>;
+
+H2ExchangeResult h2_perform_request(const H2HeaderList& req_headers,
+                                    const uint8_t* req_body, size_t req_body_len,
+                                    const H2ReadFn& read_fn, const H2WriteFn& write_fn);
+
+} // namespace brwsr

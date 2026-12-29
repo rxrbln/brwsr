@@ -10,6 +10,7 @@
 #include "gfx/canvas.h"
 #include "gfx/font.h"
 #include "html/parser.h"
+#include "net/websocket.h"
 
 #ifdef BRWSR_HAS_RIVR_JS
 
@@ -93,6 +94,8 @@ struct DomBridge {
     std::unordered_map<uint32_t, std::unique_ptr<Node>> detached_nodes;
     std::unordered_map<uint32_t, std::unique_ptr<Canvas2D>> canvases;
     std::unique_ptr<FontEngine> canvas_fonts;
+    std::unordered_map<uint32_t, std::unique_ptr<WebSocketClient>> websockets;
+    uint32_t next_ws_id = 1;
 };
 
 void untrack_children(DomBridge* b, Node* n) {
@@ -2794,7 +2797,149 @@ constexpr const char* kWebApiPrelude = R"JS(
   G.PerformanceObserver = PerformanceObserver;
 
   // Materialize lazy Web platform globals onto window/globalThis so `window.MessageChannel` etc. exist
-  try { void MessageChannel; void MessagePort; void AbortController; void AbortSignal; void TextEncoder; void TextDecoder; void BroadcastChannel; void WebSocket; } catch (_) {}
+  try { void MessageChannel; void MessagePort; void AbortController; void AbortSignal; void TextEncoder; void TextDecoder; void BroadcastChannel; } catch (_) {}
+
+  // --- RFC 6455 WebSocket & WHATWG Server-Sent Events (EventSource) ---
+  const _wsRegistry = new Map();
+  G.__brwsr_ws_dispatch = function(id, kind, data, code, reason) {
+    const ws = _wsRegistry.get(id);
+    if (!ws) return;
+    if (kind === 'message') {
+      const ev = new G.Event('message');
+      ev.data = data;
+      ev.origin = ws.url;
+      ws.dispatchEvent(ev);
+      if (typeof ws.onmessage === 'function') ws.onmessage(ev);
+    } else if (kind === 'close') {
+      ws.readyState = 3;
+      _wsRegistry.delete(id);
+      const ev = new G.Event('close');
+      ev.code = code || 1000;
+      ev.reason = reason || '';
+      ev.wasClean = (ev.code === 1000);
+      ws.dispatchEvent(ev);
+      if (typeof ws.onclose === 'function') ws.onclose(ev);
+    } else if (kind === 'error') {
+      const ev = new G.Event('error');
+      ws.dispatchEvent(ev);
+      if (typeof ws.onerror === 'function') ws.onerror(ev);
+    }
+  };
+
+  class WebSocket extends G.EventTarget {
+    constructor(url, protocols) {
+      super();
+      this.url = String(url || '');
+      this.readyState = 0; // CONNECTING
+      this.bufferedAmount = 0;
+      this.extensions = '';
+      this.protocol = '';
+      this.binaryType = 'arraybuffer';
+      this.onopen = null; this.onmessage = null; this.onerror = null; this.onclose = null;
+      this._id = 0;
+      const prot = Array.isArray(protocols) ? protocols.join(', ') : (protocols ? String(protocols) : '');
+      const origin = (G.location && G.location.origin) ? G.location.origin : '';
+      if (typeof G.__brwsr_ws_open === 'function') {
+        const res = G.__brwsr_ws_open(this.url, origin, prot);
+        if (res && res.id > 0) {
+          this._id = res.id;
+          this.protocol = res.protocol || '';
+          _wsRegistry.set(this._id, this);
+          G.queueMicrotask(() => {
+            if (this.readyState === 0) {
+              this.readyState = 1; // OPEN
+              const ev = new G.Event('open');
+              this.dispatchEvent(ev);
+              if (typeof this.onopen === 'function') this.onopen(ev);
+            }
+          });
+          return;
+        }
+      }
+      G.queueMicrotask(() => {
+        this.readyState = 3; // CLOSED
+        const e1 = new G.Event('error');
+        this.dispatchEvent(e1);
+        if (typeof this.onerror === 'function') this.onerror(e1);
+        const e2 = new G.Event('close');
+        e2.code = 1006; e2.reason = ''; e2.wasClean = false;
+        this.dispatchEvent(e2);
+        if (typeof this.onclose === 'function') this.onclose(e2);
+      });
+    }
+    send(data) {
+      if (this.readyState !== 1 || !this._id) throw new Error('WebSocket is not open');
+      if (typeof G.__brwsr_ws_send === 'function') G.__brwsr_ws_send(this._id, data);
+    }
+    close(code, reason) {
+      if (this.readyState === 3) return;
+      this.readyState = 2;
+      if (this._id && typeof G.__brwsr_ws_close === 'function') {
+        G.__brwsr_ws_close(this._id, code !== undefined ? (code | 0) : 1000, reason ? String(reason) : '');
+      }
+      _wsRegistry.delete(this._id);
+      this.readyState = 3;
+      const ev = new G.Event('close');
+      ev.code = code !== undefined ? (code | 0) : 1000;
+      ev.reason = reason ? String(reason) : '';
+      ev.wasClean = true;
+      this.dispatchEvent(ev);
+      if (typeof this.onclose === 'function') this.onclose(ev);
+    }
+  }
+  WebSocket.CONNECTING = 0; WebSocket.OPEN = 1; WebSocket.CLOSING = 2; WebSocket.CLOSED = 3;
+  WebSocket.prototype.CONNECTING = 0; WebSocket.prototype.OPEN = 1; WebSocket.prototype.CLOSING = 2; WebSocket.prototype.CLOSED = 3;
+  G.WebSocket = WebSocket;
+
+  class EventSource extends G.EventTarget {
+    constructor(url, init) {
+      super();
+      let resolved = String(url || '');
+      try { resolved = new URL(resolved, G.location.href).href; } catch (_) {}
+      this.url = resolved;
+      this.withCredentials = !!(init && init.withCredentials);
+      this.readyState = 0; // CONNECTING
+      this.onopen = null; this.onmessage = null; this.onerror = null;
+      this._closed = false;
+      G.queueMicrotask(() => {
+        if (this._closed) return;
+        if (typeof G.__brwsr_fetch === 'function' && typeof G.__brwsr_parse_sse === 'function') {
+          const r = G.__brwsr_fetch('GET', this.url, [['Accept', 'text/event-stream']], '');
+          if (this._closed) return;
+          if (r && r.status >= 200 && r.status < 300) {
+            this.readyState = 1; // OPEN
+            const oev = new G.Event('open');
+            this.dispatchEvent(oev);
+            if (typeof this.onopen === 'function') this.onopen(oev);
+            const events = G.__brwsr_parse_sse(r.body || '');
+            if (Array.isArray(events)) {
+              for (const item of events) {
+                if (this._closed) break;
+                const ev = new G.Event(item.type || 'message');
+                ev.data = item.data || '';
+                ev.lastEventId = item.lastEventId || '';
+                ev.origin = this.url;
+                this.dispatchEvent(ev);
+                if (ev.type === 'message' && typeof this.onmessage === 'function') this.onmessage(ev);
+              }
+            }
+            return;
+          }
+        }
+        this.readyState = 2; // CLOSED
+        const eev = new G.Event('error');
+        this.dispatchEvent(eev);
+        if (typeof this.onerror === 'function') this.onerror(eev);
+      });
+    }
+    close() {
+      this._closed = true;
+      this.readyState = 2;
+    }
+  }
+  EventSource.CONNECTING = 0; EventSource.OPEN = 1; EventSource.CLOSED = 2;
+  EventSource.prototype.CONNECTING = 0; EventSource.prototype.OPEN = 1; EventSource.prototype.CLOSED = 2;
+  G.EventSource = EventSource;
 
   // --- Scheduling: rAF, rIC, queueMicrotask ---
   let _nextAnimId = 1;
@@ -5506,6 +5651,81 @@ void init_dom_bindings(DomBridge* b) {
         return root_val;
     }, "__brwsr_iframe_doc");
 
+    rt->globals[rt->internGlobal("__brwsr_ws_open")] = make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        auto* br = get_bridge(r);
+        if (!br || argc < 1) return JS_NULL;
+        Url u = Url::parse(r->toString(a[0]));
+        std::string origin = (argc >= 2) ? r->toString(a[1]) : std::string();
+        std::string prot = (argc >= 3) ? r->toString(a[2]) : std::string();
+        auto ws = std::make_unique<WebSocketClient>();
+        if (!ws->connect(u, origin, prot)) return JS_NULL;
+        uint32_t id = br->next_ws_id++;
+        std::string neg_prot = ws->protocol();
+        br->websockets[id] = std::move(ws);
+        JSObject* o = r->newObject(0, r->objProto);
+        r->setObjProp(o, r->internProp("id"), fromNum(static_cast<double>(id)));
+        r->setObjProp(o, r->internProp("protocol"), fromPtr(TAG_STR, r->newString(neg_prot)));
+        return fromPtr(TAG_OBJ, o);
+    }, "__brwsr_ws_open");
+
+    rt->globals[rt->internGlobal("__brwsr_ws_send")] = make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        auto* br = get_bridge(r);
+        if (!br || argc < 2) return JS_FALSE;
+        uint32_t id = static_cast<uint32_t>(toNumber(a[0]));
+        auto it = br->websockets.find(id);
+        if (it == br->websockets.end() || !it->second) return JS_FALSE;
+        if (isTag(a[1], TAG_TYPED)) {
+            JSTypedArray* ta = asPtr<JSTypedArray>(a[1]);
+            if (ta && ta->data) {
+                size_t n = static_cast<size_t>(ta->len) * taElemSize(ta->kind);
+                return it->second->send_binary(static_cast<const uint8_t*>(ta->data), n) ? JS_TRUE : JS_FALSE;
+            }
+        }
+        return it->second->send_text(r->toString(a[1])) ? JS_TRUE : JS_FALSE;
+    }, "__brwsr_ws_send");
+
+    rt->globals[rt->internGlobal("__brwsr_ws_close")] = make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        auto* br = get_bridge(r);
+        if (!br || argc < 1) return JS_UNDEF;
+        uint32_t id = static_cast<uint32_t>(toNumber(a[0]));
+        auto it = br->websockets.find(id);
+        if (it != br->websockets.end() && it->second) {
+            uint16_t code = (argc >= 2) ? static_cast<uint16_t>(toNumber(a[1])) : 1000u;
+            std::string reason = (argc >= 3) ? r->toString(a[2]) : std::string();
+            it->second->close(code, reason);
+            br->websockets.erase(it);
+        }
+        return JS_UNDEF;
+    }, "__brwsr_ws_close");
+
+    rt->globals[rt->internGlobal("__brwsr_parse_sse")] = make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        if (argc < 1) return fromPtr(TAG_ARR, r->newArray(0));
+        std::string body = r->toString(a[0]);
+        SseParser parser;
+        std::vector<SseEvent> evs;
+        parser.feed(body, evs);
+        parser.flush(evs);
+        JSArray* arr = r->newArray(static_cast<u32>(evs.size()));
+        JSVal arr_root = fromPtr(TAG_ARR, arr);
+        GcFrame gf{r->gcTop, &arr_root, 1};
+        r->gcTop = &gf;
+        for (size_t i = 0; i < evs.size(); ++i) {
+            JSObject* o = r->newObject(0, r->objProto);
+            JSVal oroot = fromPtr(TAG_OBJ, o);
+            GcFrame gf2{r->gcTop, &oroot, 1};
+            r->gcTop = &gf2;
+            r->setObjProp(o, r->internProp("type"), fromPtr(TAG_STR, r->newString(evs[i].event_type)));
+            r->setObjProp(o, r->internProp("data"), fromPtr(TAG_STR, r->newString(evs[i].data)));
+            r->setObjProp(o, r->internProp("lastEventId"), fromPtr(TAG_STR, r->newString(evs[i].last_event_id)));
+            arr->data[i] = oroot;
+            arr->flags |= ARR_HAS_HEAP;
+            r->gcTop = gf2.prev;
+        }
+        arr->len = static_cast<u32>(evs.size());
+        r->gcTop = gf.prev;
+        return arr_root;
+    }, "__brwsr_parse_sse");
+
     // Execute the Web API prelude safely
     ErrFrame ef;
     rt->pushErrFrame(ef);
@@ -6216,6 +6436,53 @@ bool JsEngine::dispatch_window_event(std::string_view event_type) {
 void JsEngine::tick_timers(double advance_ms) {
     if (!_impl->rt) return;
     JSRuntime& rt = *_impl->rt;
+
+    // Poll active RFC 6455 WebSocket connections without blocking
+    if (!_impl->bridge.websockets.empty()) {
+        JSVal disp = rt.globals[rt.internGlobal("__brwsr_ws_dispatch")];
+        std::vector<uint32_t> ids;
+        ids.reserve(_impl->bridge.websockets.size());
+        for (const auto& kv : _impl->bridge.websockets) ids.push_back(kv.first);
+        for (uint32_t id : ids) {
+            auto it = _impl->bridge.websockets.find(id);
+            if (it == _impl->bridge.websockets.end() || !it->second) continue;
+            std::vector<WsEvent> evs;
+            it->second->poll(evs);
+            bool closed = (it->second->state() == WebSocketClient::State::Closed);
+            if (isTag(disp, TAG_FUNC)) {
+                for (const auto& ev : evs) {
+                    ErrFrame ef;
+                    rt.pushErrFrame(ef);
+                    if (setjmp(ef.env) == 0) {
+                        JSVal args[5] = { fromNum(static_cast<double>(id)), JS_UNDEF, JS_UNDEF, fromNum(ev.close_code), JS_UNDEF };
+                        if (ev.type == WsEvent::Type::MessageText) {
+                            args[1] = fromPtr(TAG_STR, rt.newString("message"));
+                            args[2] = fromPtr(TAG_STR, rt.newString(ev.text));
+                        } else if (ev.type == WsEvent::Type::MessageBinary) {
+                            args[1] = fromPtr(TAG_STR, rt.newString("message"));
+                            JSTypedArray* ta = rt.newTypedArray(TA_U8, static_cast<u32>(ev.binary.size()));
+                            if (ta && ta->data && !ev.binary.empty())
+                                std::memcpy(ta->data, ev.binary.data(), ev.binary.size());
+                            args[2] = fromPtr(TAG_TYPED, ta);
+                        } else if (ev.type == WsEvent::Type::Close) {
+                            args[1] = fromPtr(TAG_STR, rt.newString("close"));
+                            args[4] = fromPtr(TAG_STR, rt.newString(ev.close_reason));
+                        } else if (ev.type == WsEvent::Type::Error) {
+                            args[1] = fromPtr(TAG_STR, rt.newString("error"));
+                        }
+                        GcFrame gf{rt.gcTop, args, 5};
+                        rt.gcTop = &gf;
+                        rt.runFunc(asPtr<JSClosure>(disp), rt.globalThisVal, args, 5);
+                        rt.gcTop = gf.prev;
+                        rt.errTop = ef.prev;
+                    } else {
+                        rt.errTop = ef.prev;
+                    }
+                }
+            }
+            if (closed) _impl->bridge.websockets.erase(id);
+        }
+    }
 
     drain_microtasks_safe(rt);
 

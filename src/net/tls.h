@@ -19,7 +19,8 @@ public:
     TlsStream(const TlsStream&) = delete;
     TlsStream& operator=(const TlsStream&) = delete;
 
-    bool connect(int sock_fd, const std::string& host, std::string& error);
+    bool connect(int sock_fd, const std::string& host, std::string& error, bool offer_h2 = false);
+    std::string negotiated_alpn() const;
     ssize_t read(uint8_t* buf, size_t len);
     ssize_t write(const uint8_t* buf, size_t len);
     void close();

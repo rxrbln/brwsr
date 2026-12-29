@@ -2,6 +2,8 @@
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
+#include "net/http2.h"
+#include "net/websocket.h"
 #include "browser/browser.h"
 #include "core/color.h"
 #include "core/url.h"
@@ -1385,6 +1387,108 @@ void test_observers_webfonts_and_iframes() {
     }
 }
 
+void test_websocket_sse_and_http2() {
+    // 1. RFC 6455 §1.3 Sec-WebSocket-Accept canonical test vector
+    CHECK(brwsr::ws_compute_accept_key("dGhlIHNhbXBsZSBub25jZQ==") == "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=");
+
+    // 2. RFC 6455 masked + fragmented + 16-bit extended frame round-trip
+    std::string big_msg(300, 'Z');
+    auto f1 = brwsr::ws_encode_frame(brwsr::WsOpcode::Text, reinterpret_cast<const uint8_t*>("Hel"), 3, true, 0x37FA213Du, false);
+    auto f2 = brwsr::ws_encode_frame(brwsr::WsOpcode::Continuation, reinterpret_cast<const uint8_t*>("lo!"), 3, true, 0x11223344u, true);
+    auto f3 = brwsr::ws_encode_frame(brwsr::WsOpcode::Binary, reinterpret_cast<const uint8_t*>(big_msg.data()), big_msg.size(), false, 0, true);
+    brwsr::WsFrameParser parser;
+    parser.feed(f1.data(), f1.size());
+    parser.feed(f2.data(), f2.size());
+    parser.feed(f3.data(), f3.size());
+    brwsr::WsFrame out;
+    CHECK(parser.next_frame(out) && out.opcode == brwsr::WsOpcode::Text &&
+          std::string(reinterpret_cast<const char*>(out.payload.data()), out.payload.size()) == "Hello!");
+    CHECK(parser.next_frame(out) && out.opcode == brwsr::WsOpcode::Binary && out.payload.size() == 300 && out.payload[299] == 'Z');
+    CHECK(!parser.protocol_error());
+
+    // 3. WHATWG Server-Sent Events (SSE) parser + JS EventSource
+    brwsr::SseParser sse;
+    std::vector<brwsr::SseEvent> sse_evs;
+    sse.feed(":comment\r\nevent: update\r\nid: 7\r\nretry: 2500\r\ndata: line1\r\ndata: line2\r\n\r\ndata: plain\n\n", sse_evs);
+    CHECK(sse_evs.size() == 2);
+    CHECK(sse_evs[0].event_type == "update" && sse_evs[0].data == "line1\nline2" && sse_evs[0].last_event_id == "7" && sse_evs[0].retry_ms == 2500);
+    CHECK(sse_evs[1].event_type == "message" && sse_evs[1].data == "plain" && sse_evs[1].last_event_id == "7");
+
+    brwsr::Browser b(320, 200, true);
+    b.load_html(
+        "<!doctype html><html><body><script>"
+        "window.__sse = [];"
+        "const es = new EventSource('data:text/event-stream,event:ping%0Aid:42%0Adata:hello%0Adata:world%0A%0A');"
+        "es.addEventListener('ping', e => window.__sse.push(e.type + ':' + e.lastEventId + ':' + e.data));"
+        "</script></body></html>",
+        brwsr::Url::parse("https://example.com/sse"));
+    if (b.js_engine().available()) {
+        std::string s;
+        CHECK(b.js_engine().eval("window.__sse.join('|')", &s) && s == "ping:42:hello\nworld");
+        CHECK(b.js_engine().eval("typeof WebSocket === 'function' && WebSocket.OPEN === 1", &s) && s == "true");
+    }
+
+    // 4. RFC 7541 HPACK static + dynamic table + Appendix C.4 Huffman vector ("www.example.com")
+    static constexpr uint8_t kHuffExample[] = {0xf1, 0xe3, 0xc2, 0xe5, 0xf2, 0x3a, 0x6b, 0xa0, 0xab, 0x90, 0xf4, 0xff};
+    std::string huff_out;
+    CHECK(brwsr::hpack_huffman_decode(kHuffExample, sizeof(kHuffExample), huff_out) && huff_out == "www.example.com");
+
+    brwsr::HpackCodec enc, dec;
+    brwsr::H2HeaderList hdrs1 = {
+        {":method", "GET"}, {":scheme", "https"}, {":path", "/api/v1"},
+        {"x-custom-token", "abc123"}
+    };
+    std::vector<uint8_t> wire;
+    enc.encode(hdrs1, wire);
+    brwsr::H2HeaderList decoded1;
+    CHECK(dec.decode(wire.data(), wire.size(), decoded1) && decoded1 == hdrs1);
+
+    // Second encode reuses dynamic table entry for x-custom-token -> strictly smaller!
+    std::vector<uint8_t> wire2;
+    enc.encode(hdrs1, wire2);
+    CHECK(wire2.size() < wire.size());
+    brwsr::H2HeaderList decoded2;
+    CHECK(dec.decode(wire2.data(), wire2.size(), decoded2) && decoded2 == hdrs1);
+
+    // 5. Full RFC 9113 HTTP/2 exchange over in-memory transport (SETTINGS + PING + HEADERS + DATA)
+    brwsr::HpackCodec srv_enc;
+    std::vector<uint8_t> srv_stream;
+    auto push_frame = [&](const brwsr::H2Frame& f) {
+        auto bytes = brwsr::h2_encode_frame(f);
+        srv_stream.insert(srv_stream.end(), bytes.begin(), bytes.end());
+    };
+    push_frame(brwsr::H2Frame{brwsr::H2FrameType::Settings, 0, 0, {}});
+    push_frame(brwsr::H2Frame{brwsr::H2FrameType::Ping, 0, 0, {1, 2, 3, 4, 5, 6, 7, 8}});
+    brwsr::H2Frame rh{brwsr::H2FrameType::Headers, brwsr::h2_flags::kEndHeaders, 1, {}};
+    srv_enc.encode({{":status", "200"}, {"content-type", "text/plain"}}, rh.payload);
+    push_frame(rh);
+    const char* body_txt = "HTTP/2 works!";
+    push_frame(brwsr::H2Frame{brwsr::H2FrameType::Data, brwsr::h2_flags::kEndStream, 1,
+                              std::vector<uint8_t>(body_txt, body_txt + std::strlen(body_txt))});
+
+    size_t rx_pos = 0;
+    std::vector<uint8_t> tx_bytes;
+    auto h2r = brwsr::h2_perform_request(
+        {{":method", "GET"}, {":scheme", "https"}, {":authority", "example.com"}, {":path", "/"}},
+        nullptr, 0,
+        [&](uint8_t* dst, size_t n) -> ssize_t {
+            if (rx_pos >= srv_stream.size()) return 0;
+            size_t take = std::min(n, srv_stream.size() - rx_pos);
+            std::memcpy(dst, srv_stream.data() + rx_pos, take);
+            rx_pos += take;
+            return static_cast<ssize_t>(take);
+        },
+        [&](const uint8_t* src, size_t n) -> bool {
+            tx_bytes.insert(tx_bytes.end(), src, src + n);
+            return true;
+        });
+    CHECK(h2r.error.empty() && h2r.status == 200);
+    CHECK(std::string(reinterpret_cast<const char*>(h2r.body.data()), h2r.body.size()) == "HTTP/2 works!");
+    // Verify client sent HTTP/2 connection preface!
+    CHECK(tx_bytes.size() >= brwsr::kHttp2ClientPreface.size() &&
+          std::memcmp(tx_bytes.data(), brwsr::kHttp2ClientPreface.data(), brwsr::kHttp2ClientPreface.size()) == 0);
+}
+
 } // namespace
 
 int main() {
@@ -1410,6 +1514,7 @@ int main() {
     test_canvas2d_svg_gradients_and_animations();
     test_media_playback_controls_webaudio_mse();
     test_observers_webfonts_and_iframes();
+    test_websocket_sse_and_http2();
 
     std::printf("brwsr tests: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
