@@ -1,0 +1,30 @@
+// Fast antialiased software 2D DisplayList rasterizer (RGBA8 framebuffer)
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
+#pragma once
+
+#include "gfx/display_list.h"
+#include "gfx/font.h"
+
+#include <cstdint>
+#include <vector>
+
+namespace brwsr {
+
+class SoftwareRenderer {
+public:
+    void resize(int width, int height);
+    void render(const DisplayList& dl, FontEngine& fonts);
+
+    int width() const { return _w; }
+    int height() const { return _h; }
+    const uint8_t* pixels() const { return _fb.data(); }
+    uint8_t* pixels() { return _fb.data(); }
+
+private:
+    int _w = 0, _h = 0;
+    std::vector<uint8_t> _fb; // RGBA8, _w * _h * 4
+};
+
+} // namespace brwsr

@@ -1,0 +1,133 @@
+# brwsr - minimal modern HTML/CSS/JS web browser for Linux and krnl
+# Copyright (C) 2026 René Rebe <rene@exactco.de>
+# SPDX-License-Identifier: GPL-2.0-only
+
+CXX      ?= g++
+OPT      ?= -O2
+BUILD    ?= build
+
+# Feature toggles for Linux host builds (set =0 for pure dependency-free builds)
+USE_SDL2     ?= 1
+USE_GL       ?= 1
+USE_FREETYPE ?= 0
+USE_OPENSSL  ?= 1
+USE_RIVR_JS  ?= 1
+
+CORE_SRC := \
+	src/core/url.cc \
+	src/net/tls.cc \
+	src/net/http.cc \
+	src/html/dom.cc \
+	src/html/parser.cc \
+	src/css/css.cc \
+	src/css/style.cc \
+	src/layout/layout.cc \
+	src/gfx/ttf.cc \
+	src/gfx/font.cc \
+	src/gfx/image.cc \
+	src/gfx/paint.cc \
+	src/gfx/sw_raster.cc \
+	src/gfx/gl_renderer.cc \
+	src/browser/browser.cc
+
+HOST_CXXFLAGS := $(OPT) -g -std=c++20 -Wall -Wextra -Werror \
+	-fno-exceptions -fno-rtti -fno-threadsafe-statics \
+	-Isrc -Ikrnl/include -Ikrnl/user -MMD -MP
+HOST_LDFLAGS := -lpthread -lm
+
+ifeq ($(USE_SDL2),1)
+	HOST_CXXFLAGS += -DBRWSR_HAS_SDL2
+	HOST_LDFLAGS  += -lSDL2
+endif
+ifeq ($(USE_GL),1)
+	HOST_CXXFLAGS += -DBRWSR_HAS_GL
+	HOST_LDFLAGS  += -lGL
+endif
+ifeq ($(USE_FREETYPE),1)
+	HOST_CXXFLAGS += -DBRWSR_HAS_FREETYPE -I/usr/include/freetype2
+	HOST_LDFLAGS  += -lfreetype
+endif
+ifeq ($(USE_OPENSSL),1)
+	HOST_CXXFLAGS += -DBRWSR_HAS_OPENSSL
+	HOST_LDFLAGS  += -lssl -lcrypto
+endif
+
+RIVR_LIB :=
+RIVR_JS_CXXFLAGS := $(OPT) -g -std=c++17 -fno-exceptions -fno-rtti -fno-threadsafe-statics \
+	-Isrc -Ikrnl/include -Ikrnl/user -Irivr -Irivr/comp -MMD -MP
+
+ifeq ($(USE_RIVR_JS),1)
+	HOST_MACHINE := $(shell $(CXX) -dumpmachine 2>/dev/null)
+	HOST_BACKEND := $(if $(filter x86_64% i386% i486% i586% i686%,$(HOST_MACHINE)),X86,$(if $(filter aarch64% arm64%,$(HOST_MACHINE)),ARM,$(if $(filter arm%,$(HOST_MACHINE)),ARM32,$(if $(filter riscv%,$(HOST_MACHINE)),RISCV,$(if $(filter powerpc% ppc%,$(HOST_MACHINE)),PPC,$(if $(filter mips%,$(HOST_MACHINE)),MIPS,$(if $(filter sparc%,$(HOST_MACHINE)),SPARC,$(if $(filter alpha%,$(HOST_MACHINE)),ALPHA,$(if $(filter ia64%,$(HOST_MACHINE)),IA64,$(if $(filter m68k%,$(HOST_MACHINE)),M68K,$(if $(filter hppa%,$(HOST_MACHINE)),HPPA,$(if $(filter sh4%,$(HOST_MACHINE)),SH,X86))))))))))))
+	RIVR_JS_CXXFLAGS += -DBRWSR_HAS_RIVR_JS -DRIVR_BACKEND_$(HOST_BACKEND)
+	RIVR_LIB := rivr/build/librivr-host.a
+	HOST_LDFLAGS += -ldl
+endif
+
+CORE_OBJ := $(CORE_SRC:%.cc=$(BUILD)/host/%.o)
+HOST_OBJ := $(CORE_OBJ) $(BUILD)/host/src/js/js_engine.o $(BUILD)/host/src/platform/platform_linux.o
+MAIN_OBJ := $(BUILD)/host/src/main.o
+TEST_OBJ := $(BUILD)/host/tests/test_main.o
+
+.PHONY: all test krnl clean
+
+all: $(BUILD)/brwsr
+
+rivr/build/librivr-host.a:
+	$(MAKE) -C rivr librivr-host
+
+$(BUILD)/host/src/js/js_engine.o: src/js/js_engine.cc $(RIVR_LIB)
+	@mkdir -p $(dir $@)
+	$(CXX) $(RIVR_JS_CXXFLAGS) -c -o $@ $<
+
+$(BUILD)/host/%.o: %.cc
+	@mkdir -p $(dir $@)
+	$(CXX) $(HOST_CXXFLAGS) -c -o $@ $<
+
+$(BUILD)/brwsr: $(HOST_OBJ) $(MAIN_OBJ) $(RIVR_LIB)
+	@mkdir -p $(dir $@)
+	$(CXX) -o $@ $(HOST_OBJ) $(MAIN_OBJ) $(RIVR_LIB) $(HOST_LDFLAGS)
+
+$(BUILD)/test_brwsr: $(HOST_OBJ) $(TEST_OBJ) $(RIVR_LIB)
+	@mkdir -p $(dir $@)
+	$(CXX) -o $@ $(HOST_OBJ) $(TEST_OBJ) $(RIVR_LIB) $(HOST_LDFLAGS)
+
+test: $(BUILD)/test_brwsr
+	$(BUILD)/test_brwsr
+
+# ---------------------------------------------------------------------------
+# Native krnl user-space build (freestanding C++20 over wm-srv, libGL, /net)
+# ---------------------------------------------------------------------------
+ARCH ?= x86_64
+KRNL_CXX ?= clang++
+KRNL_LD  ?= ld.lld
+KRNL_DIR := $(BUILD)/krnl/$(ARCH)
+KRNL_TRIPLE := $(if $(filter x86_64,$(ARCH)),x86_64-none-elf,$(ARCH)-none-elf)
+
+KRNL_CXXFLAGS := --target=$(KRNL_TRIPLE) -ffreestanding -fno-pic -fno-pie \
+	-ftls-model=local-exec -std=c++20 -O2 -Wall -Wextra -Werror \
+	-fno-exceptions -fno-rtti -fno-threadsafe-statics -fno-use-cxa-atexit \
+	-fno-c++-static-destructors -nostdinc++ -ffunction-sections -fdata-sections \
+	-DBRWSR_HAS_GL -DBRWSR_KRNL \
+	-Isrc -Ikrnl/include -Ikrnl/include/c++ -Ikrnl/include/libc -Ikrnl/user -MMD -MP
+
+KRNL_SRC := $(CORE_SRC) src/js/js_engine.cc src/platform/platform_krnl.cc src/main.cc
+KRNL_OBJ := $(KRNL_SRC:%.cc=$(KRNL_DIR)/%.o)
+
+$(KRNL_DIR)/%.o: %.cc
+	@mkdir -p $(dir $@)
+	$(KRNL_CXX) $(KRNL_CXXFLAGS) -c -o $@ $<
+
+krnl-libs:
+	$(MAKE) -C krnl ARCH=$(ARCH) build/$(ARCH)/libc.a build/$(ARCH)/libcxx.a build/$(ARCH)/libusr.a build/$(ARCH)/libgl.a
+
+krnl: krnl-libs $(KRNL_OBJ)
+	$(KRNL_LD) -T krnl/user/user64.ld -z max-page-size=4096 --gc-sections -nostdlib \
+		-o $(KRNL_DIR)/brwsr.elf $(KRNL_OBJ) \
+		krnl/build/$(ARCH)/libgl.a krnl/build/$(ARCH)/libcxx.a \
+		krnl/build/$(ARCH)/libc.a krnl/build/$(ARCH)/libusr.a
+
+clean:
+	rm -rf $(BUILD)
+
+-include $(HOST_OBJ:.o=.d) $(MAIN_OBJ:.o=.d) $(TEST_OBJ:.o=.d) $(KRNL_OBJ:.o=.d)

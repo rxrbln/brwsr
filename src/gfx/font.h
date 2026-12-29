@@ -1,0 +1,48 @@
+// Font engine and glyph rasterizer (FreeType on host + built-in bitmap fallback)
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
+#pragma once
+
+#include "css/style.h"
+
+#include <cstdint>
+#include <memory>
+#include <string_view>
+#include <vector>
+
+namespace brwsr {
+
+struct GlyphBitmap {
+    int width = 0;
+    int height = 0;
+    int bearing_x = 0;
+    int bearing_y = 0;
+    float advance = 0.0f;
+    std::vector<uint8_t> alpha; // width * height coverage bytes (0..255)
+};
+
+struct FontMetrics {
+    float ascent = 12.0f;
+    float descent = 4.0f;
+    float line_height = 18.0f;
+};
+
+class FontEngine {
+public:
+    FontEngine();
+    ~FontEngine();
+
+    FontEngine(const FontEngine&) = delete;
+    FontEngine& operator=(const FontEngine&) = delete;
+
+    FontMetrics metrics(FontFamily family, float size_px, int weight, bool italic);
+    const GlyphBitmap& glyph(uint32_t codepoint, FontFamily family, float size_px, int weight, bool italic);
+    float measure_text(std::string_view utf8_text, FontFamily family, float size_px, int weight, bool italic);
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> _impl;
+};
+
+} // namespace brwsr

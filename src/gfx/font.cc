@@ -1,0 +1,348 @@
+// Font engine with FreeType2 host backend and built-in dependency-free bitmap fallback
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
+#include "gfx/font.h"
+#include "gfx/ttf.h"
+#include "abi/utf8.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+#include <unordered_map>
+
+#ifdef BRWSR_HAS_FREETYPE
+#include <ft2build.h>
+#include FT_FREETYPE_H
+#endif
+
+namespace brwsr {
+
+namespace {
+
+// Compact 5x7 crisp pixel glyphs for ASCII 32..126 + bullet/replacement fallback (zero external deps)
+struct MiniGlyph { uint8_t rows[7]; };
+static constexpr MiniGlyph kFont5x7[96] = {
+    {{0x00,0x00,0x00,0x00,0x00,0x00,0x00}}, // ' '
+    {{0x04,0x04,0x04,0x04,0x04,0x00,0x04}}, // '!'
+    {{0x0A,0x0A,0x00,0x00,0x00,0x00,0x00}}, // '"'
+    {{0x0A,0x1F,0x0A,0x0A,0x1F,0x0A,0x00}}, // '#'
+    {{0x04,0x0F,0x14,0x0E,0x05,0x1E,0x04}}, // '$'
+    {{0x18,0x19,0x02,0x04,0x08,0x13,0x03}}, // '%'
+    {{0x0C,0x12,0x14,0x08,0x15,0x12,0x0D}}, // '&'
+    {{0x04,0x04,0x08,0x00,0x00,0x00,0x00}}, // '\''
+    {{0x02,0x04,0x08,0x08,0x08,0x04,0x02}}, // '('
+    {{0x08,0x04,0x02,0x02,0x02,0x04,0x08}}, // ')'
+    {{0x00,0x04,0x15,0x0E,0x15,0x04,0x00}}, // '*'
+    {{0x00,0x04,0x04,0x1F,0x04,0x04,0x00}}, // '+'
+    {{0x00,0x00,0x00,0x00,0x04,0x04,0x08}}, // ','
+    {{0x00,0x00,0x00,0x1F,0x00,0x00,0x00}}, // '-'
+    {{0x00,0x00,0x00,0x00,0x00,0x0C,0x0C}}, // '.'
+    {{0x01,0x02,0x02,0x04,0x08,0x08,0x10}}, // '/'
+    {{0x0E,0x11,0x13,0x15,0x19,0x11,0x0E}}, // '0'
+    {{0x04,0x0C,0x04,0x04,0x04,0x04,0x0E}}, // '1'
+    {{0x0E,0x11,0x01,0x06,0x08,0x10,0x1F}}, // '2'
+    {{0x1E,0x01,0x01,0x0E,0x01,0x01,0x1E}}, // '3'
+    {{0x02,0x06,0x0A,0x12,0x1F,0x02,0x02}}, // '4'
+    {{0x1F,0x10,0x1E,0x01,0x01,0x11,0x0E}}, // '5'
+    {{0x06,0x08,0x10,0x1E,0x11,0x11,0x0E}}, // '6'
+    {{0x1F,0x01,0x02,0x04,0x08,0x08,0x08}}, // '7'
+    {{0x0E,0x11,0x11,0x0E,0x11,0x11,0x0E}}, // '8'
+    {{0x0E,0x11,0x11,0x0F,0x01,0x02,0x0C}}, // '9'
+    {{0x00,0x0C,0x0C,0x00,0x0C,0x0C,0x00}}, // ':'
+    {{0x00,0x04,0x04,0x00,0x04,0x04,0x08}}, // ';'
+    {{0x02,0x04,0x08,0x10,0x08,0x04,0x02}}, // '<'
+    {{0x00,0x00,0x1F,0x00,0x1F,0x00,0x00}}, // '='
+    {{0x08,0x04,0x02,0x01,0x02,0x04,0x08}}, // '>'
+    {{0x0E,0x11,0x01,0x02,0x04,0x00,0x04}}, // '?'
+    {{0x0E,0x11,0x17,0x15,0x17,0x10,0x0E}}, // '@'
+    {{0x0E,0x11,0x11,0x1F,0x11,0x11,0x11}}, // 'A'
+    {{0x1E,0x11,0x11,0x1E,0x11,0x11,0x1E}}, // 'B'
+    {{0x0E,0x11,0x10,0x10,0x10,0x11,0x0E}}, // 'C'
+    {{0x1C,0x12,0x11,0x11,0x11,0x12,0x1C}}, // 'D'
+    {{0x1F,0x10,0x10,0x1E,0x10,0x10,0x1F}}, // 'E'
+    {{0x1F,0x10,0x10,0x1E,0x10,0x10,0x10}}, // 'F'
+    {{0x0E,0x11,0x10,0x17,0x11,0x11,0x0F}}, // 'G'
+    {{0x11,0x11,0x11,0x1F,0x11,0x11,0x11}}, // 'H'
+    {{0x0E,0x04,0x04,0x04,0x04,0x04,0x0E}}, // 'I'
+    {{0x07,0x02,0x02,0x02,0x02,0x12,0x0C}}, // 'J'
+    {{0x11,0x12,0x14,0x18,0x14,0x12,0x11}}, // 'K'
+    {{0x10,0x10,0x10,0x10,0x10,0x10,0x1F}}, // 'L'
+    {{0x11,0x1B,0x15,0x15,0x11,0x11,0x11}}, // 'M'
+    {{0x11,0x19,0x15,0x13,0x11,0x11,0x11}}, // 'N'
+    {{0x0E,0x11,0x11,0x11,0x11,0x11,0x0E}}, // 'O'
+    {{0x1E,0x11,0x11,0x1E,0x10,0x10,0x10}}, // 'P'
+    {{0x0E,0x11,0x11,0x11,0x15,0x12,0x0D}}, // 'Q'
+    {{0x1E,0x11,0x11,0x1E,0x14,0x12,0x11}}, // 'R'
+    {{0x0F,0x10,0x10,0x0E,0x01,0x01,0x1E}}, // 'S'
+    {{0x1F,0x04,0x04,0x04,0x04,0x04,0x04}}, // 'T'
+    {{0x11,0x11,0x11,0x11,0x11,0x11,0x0E}}, // 'U'
+    {{0x11,0x11,0x11,0x11,0x11,0x0A,0x04}}, // 'V'
+    {{0x11,0x11,0x11,0x15,0x15,0x1B,0x11}}, // 'W'
+    {{0x11,0x11,0x0A,0x04,0x0A,0x11,0x11}}, // 'X'
+    {{0x11,0x11,0x0A,0x04,0x04,0x04,0x04}}, // 'Y'
+    {{0x1F,0x01,0x02,0x04,0x08,0x10,0x1F}}, // 'Z'
+    {{0x0E,0x08,0x08,0x08,0x08,0x08,0x0E}}, // '['
+    {{0x10,0x08,0x08,0x04,0x02,0x02,0x01}}, // '\\'
+    {{0x0E,0x02,0x02,0x02,0x02,0x02,0x0E}}, // ']'
+    {{0x04,0x0A,0x11,0x00,0x00,0x00,0x00}}, // '^'
+    {{0x00,0x00,0x00,0x00,0x00,0x00,0x1F}}, // '_'
+    {{0x08,0x04,0x02,0x00,0x00,0x00,0x00}}, // '`'
+    {{0x00,0x00,0x0E,0x01,0x0F,0x11,0x0F}}, // 'a'
+    {{0x10,0x10,0x1E,0x11,0x11,0x11,0x1E}}, // 'b'
+    {{0x00,0x00,0x0E,0x10,0x10,0x11,0x0E}}, // 'c'
+    {{0x01,0x01,0x0F,0x11,0x11,0x11,0x0F}}, // 'd'
+    {{0x00,0x00,0x0E,0x11,0x1F,0x10,0x0E}}, // 'e'
+    {{0x06,0x08,0x1E,0x08,0x08,0x08,0x08}}, // 'f'
+    {{0x00,0x00,0x0F,0x11,0x0F,0x01,0x0E}}, // 'g'
+    {{0x10,0x10,0x1E,0x11,0x11,0x11,0x11}}, // 'h'
+    {{0x04,0x00,0x0C,0x04,0x04,0x04,0x0E}}, // 'i'
+    {{0x02,0x00,0x06,0x02,0x02,0x12,0x0C}}, // 'j'
+    {{0x10,0x10,0x12,0x14,0x18,0x14,0x12}}, // 'k'
+    {{0x0C,0x04,0x04,0x04,0x04,0x04,0x0E}}, // 'l'
+    {{0x00,0x00,0x1A,0x15,0x15,0x15,0x15}}, // 'm'
+    {{0x00,0x00,0x1E,0x11,0x11,0x11,0x11}}, // 'n'
+    {{0x00,0x00,0x0E,0x11,0x11,0x11,0x0E}}, // 'o'
+    {{0x00,0x00,0x1E,0x11,0x1E,0x10,0x10}}, // 'p'
+    {{0x00,0x00,0x0F,0x11,0x0F,0x01,0x01}}, // 'q'
+    {{0x00,0x00,0x16,0x19,0x10,0x10,0x10}}, // 'r'
+    {{0x00,0x00,0x0F,0x10,0x0E,0x01,0x1E}}, // 's'
+    {{0x08,0x08,0x1E,0x08,0x08,0x09,0x06}}, // 't'
+    {{0x00,0x00,0x11,0x11,0x11,0x13,0x0D}}, // 'u'
+    {{0x00,0x00,0x11,0x11,0x11,0x0A,0x04}}, // 'v'
+    {{0x00,0x00,0x11,0x11,0x15,0x15,0x0A}}, // 'w'
+    {{0x00,0x00,0x11,0x0A,0x04,0x0A,0x11}}, // 'x'
+    {{0x00,0x00,0x11,0x11,0x0F,0x01,0x0E}}, // 'y'
+    {{0x00,0x00,0x1F,0x02,0x04,0x08,0x1F}}, // 'z'
+    {{0x02,0x04,0x04,0x08,0x04,0x04,0x02}}, // '{'
+    {{0x04,0x04,0x04,0x04,0x04,0x04,0x04}}, // '|'
+    {{0x08,0x04,0x04,0x02,0x04,0x04,0x08}}, // '}'
+    {{0x00,0x00,0x08,0x15,0x02,0x00,0x00}}, // '~'
+    {{0x0E,0x1F,0x1F,0x1F,0x1F,0x0E,0x00}}, // bullet / fallback
+};
+
+uint64_t glyph_key(uint32_t cp, FontFamily fam, int px_int, bool bold, bool italic) {
+    return (static_cast<uint64_t>(cp) << 24) |
+           (static_cast<uint64_t>(static_cast<uint8_t>(fam)) << 18) |
+           (static_cast<uint64_t>(bold ? 1 : 0) << 17) |
+           (static_cast<uint64_t>(italic ? 1 : 0) << 16) |
+           static_cast<uint64_t>(px_int & 0xFFFF);
+}
+
+GlyphBitmap rasterize_fallback(uint32_t cp, float size_px, bool bold) {
+    GlyphBitmap g;
+    int px = std::clamp(static_cast<int>(std::round(size_px)), 8, 96);
+    float scale = static_cast<float>(px) / 9.0f;
+    int gw = std::max(1, static_cast<int>(std::ceil(5.0f * scale)) + (bold ? 1 : 0));
+    int gh = std::max(1, static_cast<int>(std::ceil(7.0f * scale)));
+    g.width = gw;
+    g.height = gh;
+    g.bearing_x = 1;
+    g.bearing_y = gh;
+    g.advance = std::round(6.0f * scale);
+
+    if (cp == ' ' || cp == 0x00A0) {
+        g.width = 0; g.height = 0;
+        return g;
+    }
+
+    int idx = 95;
+    if (cp >= 32 && cp <= 126) idx = static_cast<int>(cp - 32);
+    else if (cp == 0x2022) idx = 95; // bullet
+    else if (cp == 0x2014 || cp == 0x2013) idx = '-' - 32;
+    const auto& src = kFont5x7[idx];
+
+    g.alpha.assign(static_cast<size_t>(gw) * gh, 0);
+    for (int y = 0; y < gh; ++y) {
+        int sy = std::min(6, static_cast<int>(y / scale));
+        uint8_t row = src.rows[sy];
+        for (int x = 0; x < gw; ++x) {
+            int sx = std::min(4, static_cast<int>(x / scale));
+            bool on = (row & (1u << (4 - sx))) != 0;
+            if (!on && bold && x > 0) {
+                int sx2 = std::min(4, static_cast<int>((x - 1) / scale));
+                on = (row & (1u << (4 - sx2))) != 0;
+            }
+            if (on) g.alpha[static_cast<size_t>(y) * gw + x] = 255;
+        }
+    }
+    return g;
+}
+
+} // namespace
+
+struct FontEngine::Impl {
+#ifdef BRWSR_HAS_FREETYPE
+    FT_Library ft = nullptr;
+    FT_Face faces[3][4]{}; // [Sans, Serif, Mono][0=reg, 1=bold, 2=italic, 3=bold-italic]
+#endif
+    TtfFont ttf[3][4];
+    std::unordered_map<uint64_t, GlyphBitmap> cache;
+
+    Impl() {
+        static const char* kSansR[] = {"/usr/share/fonts/DejaVuSans.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", "/boot/fonts/DejaVuSans.ttf", nullptr};
+        static const char* kSansB[] = {"/usr/share/fonts/DejaVuSans-Bold.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", "/boot/fonts/DejaVuSans-Bold.ttf", nullptr};
+        static const char* kSansI[] = {"/usr/share/fonts/DejaVuSans-Oblique.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSans-Oblique.ttf", nullptr};
+        static const char* kSansBI[] = {"/usr/share/fonts/DejaVuSans-BoldOblique.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSans-BoldOblique.ttf", nullptr};
+        static const char* kSerR[] = {"/usr/share/fonts/DejaVuSerif.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSerif.ttf", nullptr};
+        static const char* kSerB[] = {"/usr/share/fonts/DejaVuSerif-Bold.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSerif-Bold.ttf", nullptr};
+        static const char* kSerI[] = {"/usr/share/fonts/DejaVuSerif-Italic.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSerif-Italic.ttf", nullptr};
+        static const char* kSerBI[] = {"/usr/share/fonts/DejaVuSerif-BoldItalic.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSerif-BoldItalic.ttf", nullptr};
+        static const char* kMonR[] = {"/usr/share/fonts/DejaVuSansMono.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf", nullptr};
+        static const char* kMonB[] = {"/usr/share/fonts/DejaVuSansMono-Bold.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSansMono-Bold.ttf", nullptr};
+        static const char* kMonI[] = {"/usr/share/fonts/DejaVuSansMono-Oblique.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSansMono-Oblique.ttf", nullptr};
+        static const char* kMonBI[] = {"/usr/share/fonts/DejaVuSansMono-BoldOblique.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSansMono-BoldOblique.ttf", nullptr};
+
+        auto load_ttf = [&](FontFamily fam, int style, const char* const* paths) {
+            for (int i = 0; paths[i]; ++i) {
+                if (ttf[static_cast<int>(fam)][style].load_file(paths[i])) return;
+            }
+        };
+        load_ttf(FontFamily::Sans, 0, kSansR);
+        load_ttf(FontFamily::Sans, 1, kSansB);
+        load_ttf(FontFamily::Sans, 2, kSansI);
+        load_ttf(FontFamily::Sans, 3, kSansBI);
+        load_ttf(FontFamily::Serif, 0, kSerR);
+        load_ttf(FontFamily::Serif, 1, kSerB);
+        load_ttf(FontFamily::Serif, 2, kSerI);
+        load_ttf(FontFamily::Serif, 3, kSerBI);
+        load_ttf(FontFamily::Mono, 0, kMonR);
+        load_ttf(FontFamily::Mono, 1, kMonB);
+        load_ttf(FontFamily::Mono, 2, kMonI);
+        load_ttf(FontFamily::Mono, 3, kMonBI);
+
+#ifdef BRWSR_HAS_FREETYPE
+        if (FT_Init_FreeType(&ft) == 0) {
+            auto load_ft = [&](FontFamily fam, int style, const char* const* paths) {
+                for (int i = 0; paths[i]; ++i) {
+                    if (FT_New_Face(ft, paths[i], 0, &faces[static_cast<int>(fam)][style]) == 0)
+                        return;
+                }
+            };
+            load_ft(FontFamily::Sans, 0, kSansR);
+            load_ft(FontFamily::Sans, 1, kSansB);
+            load_ft(FontFamily::Sans, 2, kSansI);
+            load_ft(FontFamily::Sans, 3, kSansBI);
+            load_ft(FontFamily::Serif, 0, kSerR);
+            load_ft(FontFamily::Serif, 1, kSerB);
+            load_ft(FontFamily::Serif, 2, kSerI);
+            load_ft(FontFamily::Serif, 3, kSerBI);
+            load_ft(FontFamily::Mono, 0, kMonR);
+            load_ft(FontFamily::Mono, 1, kMonB);
+            load_ft(FontFamily::Mono, 2, kMonI);
+            load_ft(FontFamily::Mono, 3, kMonBI);
+        }
+#endif
+    }
+
+    ~Impl() {
+#ifdef BRWSR_HAS_FREETYPE
+        for (int f = 0; f < 3; ++f)
+            for (int s = 0; s < 4; ++s)
+                if (faces[f][s]) FT_Done_Face(faces[f][s]);
+        if (ft) FT_Done_FreeType(ft);
+#endif
+    }
+
+    const TtfFont* pick_ttf(FontFamily fam, bool bold, bool italic) const {
+        int f = static_cast<int>(fam);
+        int s = (bold ? 1 : 0) | (italic ? 2 : 0);
+        if (ttf[f][s].loaded()) return &ttf[f][s];
+        if (ttf[f][0].loaded()) return &ttf[f][0];
+        if (ttf[0][0].loaded()) return &ttf[0][0];
+        return nullptr;
+    }
+
+#ifdef BRWSR_HAS_FREETYPE
+    FT_Face pick_face(FontFamily fam, bool bold, bool italic) const {
+        int f = static_cast<int>(fam);
+        int s = (bold ? 1 : 0) | (italic ? 2 : 0);
+        if (faces[f][s]) return faces[f][s];
+        if (faces[f][0]) return faces[f][0];
+        return faces[0][0];
+    }
+#endif
+};
+
+FontEngine::FontEngine() : _impl(std::make_unique<Impl>()) {}
+FontEngine::~FontEngine() = default;
+
+FontMetrics FontEngine::metrics(FontFamily fam, float size_px, int weight, bool italic) {
+    FontMetrics m;
+    m.ascent = size_px * 0.8f;
+    m.descent = size_px * 0.2f;
+    m.line_height = size_px * 1.3f;
+#ifdef BRWSR_HAS_FREETYPE
+    if (FT_Face face = _impl->pick_face(fam, weight >= 600, italic)) {
+        int px = std::clamp(static_cast<int>(std::round(size_px)), 6, 128);
+        FT_Set_Pixel_Sizes(face, 0, static_cast<FT_UInt>(px));
+        m.ascent = static_cast<float>(face->size->metrics.ascender) / 64.0f;
+        m.descent = -static_cast<float>(face->size->metrics.descender) / 64.0f;
+        m.line_height = static_cast<float>(face->size->metrics.height) / 64.0f;
+        return m;
+    }
+#endif
+    if (const TtfFont* tf = _impl->pick_ttf(fam, weight >= 600, italic)) {
+        float sc = tf->scale_for_pixel_height(size_px);
+        float gap = 0.0f;
+        tf->vmetrics(sc, m.ascent, m.descent, gap);
+        m.line_height = m.ascent + m.descent + gap;
+    }
+    return m;
+}
+
+const GlyphBitmap& FontEngine::glyph(uint32_t cp, FontFamily fam, float size_px, int weight, bool italic) {
+    const bool bold = weight >= 600;
+    const int px = std::clamp(static_cast<int>(std::round(size_px)), 6, 128);
+    const uint64_t key = glyph_key(cp, fam, px, bold, italic);
+    auto it = _impl->cache.find(key);
+    if (it != _impl->cache.end()) return it->second;
+
+    GlyphBitmap g;
+#ifdef BRWSR_HAS_FREETYPE
+    if (FT_Face face = _impl->pick_face(fam, bold, italic)) {
+        FT_Set_Pixel_Sizes(face, 0, static_cast<FT_UInt>(px));
+        if (FT_Load_Char(face, cp, FT_LOAD_RENDER) == 0) {
+            FT_GlyphSlot slot = face->glyph;
+            g.width = static_cast<int>(slot->bitmap.width);
+            g.height = static_cast<int>(slot->bitmap.rows);
+            g.bearing_x = slot->bitmap_left;
+            g.bearing_y = slot->bitmap_top;
+            g.advance = static_cast<float>(slot->advance.x) / 64.0f;
+            if (g.width > 0 && g.height > 0 && slot->bitmap.buffer) {
+                g.alpha.resize(static_cast<size_t>(g.width) * g.height);
+                for (int y = 0; y < g.height; ++y) {
+                    const uint8_t* src = slot->bitmap.buffer + y * slot->bitmap.pitch;
+                    std::memcpy(g.alpha.data() + static_cast<size_t>(y) * g.width, src, static_cast<size_t>(g.width));
+                }
+            }
+            return _impl->cache.emplace(key, std::move(g)).first->second;
+        }
+    }
+#endif
+    if (const TtfFont* tf = _impl->pick_ttf(fam, bold, italic)) {
+        TtfGlyph tg;
+        if (tf->rasterize(cp, static_cast<float>(px), tg)) {
+            g.width = tg.width;
+            g.height = tg.height;
+            g.bearing_x = tg.bearing_x;
+            g.bearing_y = tg.bearing_y;
+            g.advance = tg.advance;
+            g.alpha = std::move(tg.alpha);
+            return _impl->cache.emplace(key, std::move(g)).first->second;
+        }
+    }
+    g = rasterize_fallback(cp, size_px, bold);
+    return _impl->cache.emplace(key, std::move(g)).first->second;
+}
+
+float FontEngine::measure_text(std::string_view utf8_text, FontFamily fam, float size_px, int weight, bool italic) {
+    float w = 0.0f;
+    utf8::decode(utf8_text.data(), utf8_text.size(), [&](uint32_t cp) {
+        if (cp == utf8::kInvalid) cp = utf8::kReplacement;
+        w += glyph(cp, fam, size_px, weight, italic).advance;
+    });
+    return w;
+}
+
+} // namespace brwsr

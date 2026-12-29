@@ -1,0 +1,239 @@
+// WHATWG-compatible URL parser and relative resolver implementation
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
+#include "core/url.h"
+#include "core/str.h"
+
+#include <vector>
+
+namespace brwsr {
+
+namespace {
+
+std::string normalize_path(std::string_view raw) {
+    std::vector<std::string_view> segs;
+    bool trailing_slash = !raw.empty() && raw.back() == '/';
+    size_t i = 0, n = raw.size();
+    while (i < n) {
+        while (i < n && raw[i] == '/') ++i;
+        size_t start = i;
+        while (i < n && raw[i] != '/') ++i;
+        if (i == start) break;
+        std::string_view seg = raw.substr(start, i - start);
+        if (seg == ".") continue;
+        if (seg == "..") {
+            if (!segs.empty()) segs.pop_back();
+            continue;
+        }
+        segs.push_back(seg);
+    }
+    std::string out = "/";
+    for (size_t k = 0; k < segs.size(); ++k) {
+        if (k) out.push_back('/');
+        out.append(segs[k]);
+    }
+    if (trailing_slash && out.size() > 1) out.push_back('/');
+    return out;
+}
+
+uint16_t default_port(std::string_view scheme) {
+    if (scheme == "http") return 80;
+    if (scheme == "https") return 443;
+    return 0;
+}
+
+} // namespace
+
+uint16_t Url::effective_port() const {
+    return port ? port : default_port(scheme);
+}
+
+std::string Url::request_target() const {
+    std::string t = path.empty() ? "/" : path;
+    if (!query.empty()) {
+        t.push_back('?');
+        t.append(query);
+    }
+    return t;
+}
+
+std::string Url::origin() const {
+    if (scheme != "http" && scheme != "https") return "null";
+    std::string o = scheme + "://" + host;
+    if (port && port != default_port(scheme)) o += ":" + std::to_string(port);
+    return o;
+}
+
+std::string Url::str() const {
+    if (!valid) return {};
+    if (scheme == "about" || scheme == "data" || scheme == "javascript") {
+        std::string s = scheme + ":" + path;
+        if (!query.empty()) { s.push_back('?'); s.append(query); }
+        if (!fragment.empty()) { s.push_back('#'); s.append(fragment); }
+        return s;
+    }
+    std::string s = scheme + "://" + host;
+    if (port && port != default_port(scheme)) s += ":" + std::to_string(port);
+    s += path.empty() ? "/" : path;
+    if (!query.empty()) { s.push_back('?'); s.append(query); }
+    if (!fragment.empty()) { s.push_back('#'); s.append(fragment); }
+    return s;
+}
+
+std::string Url::percent_decode(std::string_view input) {
+    std::string out;
+    out.reserve(input.size());
+    for (size_t i = 0; i < input.size(); ++i) {
+        if (input[i] == '%' && i + 2 < input.size()) {
+            int hi = hex_val(input[i + 1]), lo = hex_val(input[i + 2]);
+            if (hi >= 0 && lo >= 0) {
+                out.push_back(static_cast<char>((hi << 4) | lo));
+                i += 2;
+                continue;
+            }
+        }
+        out.push_back(input[i]);
+    }
+    return out;
+}
+
+Url Url::parse(std::string_view input) {
+    Url u;
+    std::string_view s = trim_view(input);
+    if (s.empty()) return u;
+
+    // Bare local file path convenience
+    if (s[0] == '/') {
+        u.scheme = "file";
+        u.path = normalize_path(s);
+        u.valid = true;
+        return u;
+    }
+
+    size_t colon = s.find(':');
+    if (colon == std::string_view::npos || colon == 0 || !is_ascii_alpha(s[0])) return u;
+    for (size_t i = 1; i < colon; ++i) {
+        char c = s[i];
+        if (!is_ascii_alpha(c) && !is_ascii_digit(c) && c != '+' && c != '-' && c != '.') return u;
+    }
+    u.scheme = ascii_lower(s.substr(0, colon));
+    std::string_view rest = s.substr(colon + 1);
+
+    // Strip fragment first (except data: where # may be in raw content only after?)
+    if (u.scheme != "data") {
+        size_t hash = rest.find('#');
+        if (hash != std::string_view::npos) {
+            u.fragment = std::string(rest.substr(hash + 1));
+            rest = rest.substr(0, hash);
+        }
+    }
+
+    if (u.scheme == "about" || u.scheme == "data" || u.scheme == "javascript") {
+        u.path = std::string(rest);
+        u.valid = true;
+        return u;
+    }
+
+    if (rest.size() >= 2 && rest[0] == '/' && rest[1] == '/') {
+        rest.remove_prefix(2);
+        size_t slash = rest.find_first_of("/?");
+        std::string_view auth = (slash == std::string_view::npos) ? rest : rest.substr(0, slash);
+        rest = (slash == std::string_view::npos) ? std::string_view{} : rest.substr(slash);
+
+        // Strip optional userinfo@
+        size_t at = auth.rfind('@');
+        if (at != std::string_view::npos) auth = auth.substr(at + 1);
+
+        if (!auth.empty() && auth[0] == '[') {
+            size_t close = auth.find(']');
+            if (close == std::string_view::npos) return u;
+            u.host = ascii_lower(auth.substr(1, close - 1));
+            if (close + 1 < auth.size() && auth[close + 1] == ':') {
+                int p = 0;
+                if (!parse_int(auth.substr(close + 2), p) || p < 1 || p > 65535) return u;
+                u.port = static_cast<uint16_t>(p);
+            }
+        } else {
+            size_t pcolon = auth.rfind(':');
+            if (pcolon != std::string_view::npos) {
+                u.host = ascii_lower(auth.substr(0, pcolon));
+                int p = 0;
+                if (!parse_int(auth.substr(pcolon + 1), p) || p < 1 || p > 65535) return u;
+                u.port = static_cast<uint16_t>(p);
+            } else {
+                u.host = ascii_lower(auth);
+            }
+        }
+    }
+
+    size_t qmark = rest.find('?');
+    if (qmark != std::string_view::npos) {
+        u.query = std::string(rest.substr(qmark + 1));
+        rest = rest.substr(0, qmark);
+    }
+
+    if (u.scheme == "file") {
+        u.path = rest.empty() ? "/" : normalize_path(rest);
+        u.valid = true;
+        return u;
+    }
+
+    if (u.host.empty()) return u;
+    u.path = rest.empty() ? "/" : normalize_path(rest);
+    u.valid = true;
+    return u;
+}
+
+Url Url::resolve(const Url& base, std::string_view relative) {
+    std::string_view rel = trim_view(relative);
+    if (rel.empty()) return base;
+
+    Url parsed = parse(rel);
+    if (parsed.valid && rel.find(':') != std::string_view::npos && rel[0] != '/') return parsed;
+    if (!base.valid) return parsed;
+
+    // Protocol-relative //host/path
+    if (rel.size() >= 2 && rel[0] == '/' && rel[1] == '/') {
+        return parse(base.scheme + ":" + std::string(rel));
+    }
+
+    Url out = base;
+    out.fragment.clear();
+
+    if (rel[0] == '#') {
+        out.fragment = std::string(rel.substr(1));
+        return out;
+    }
+
+    size_t hash = rel.find('#');
+    if (hash != std::string_view::npos) {
+        out.fragment = std::string(rel.substr(hash + 1));
+        rel = rel.substr(0, hash);
+    }
+
+    if (rel.empty()) return out;
+
+    if (rel[0] == '?') {
+        out.query = std::string(rel.substr(1));
+        return out;
+    }
+
+    out.query.clear();
+    size_t q = rel.find('?');
+    if (q != std::string_view::npos) {
+        out.query = std::string(rel.substr(q + 1));
+        rel = rel.substr(0, q);
+    }
+
+    if (!rel.empty() && rel[0] == '/') {
+        out.path = normalize_path(rel);
+    } else {
+        size_t last_slash = base.path.rfind('/');
+        std::string dir = (last_slash == std::string::npos) ? "/" : base.path.substr(0, last_slash + 1);
+        out.path = normalize_path(dir + std::string(rel));
+    }
+    return out;
+}
+
+} // namespace brwsr

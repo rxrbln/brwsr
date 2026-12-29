@@ -1,0 +1,32 @@
+// GPU-accelerated OpenGL compositor/renderer (Linux OpenGL + krnl libGL)
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
+#pragma once
+
+#include "gfx/display_list.h"
+#include "gfx/font.h"
+
+#include <cstdint>
+#include <memory>
+
+namespace brwsr {
+
+class GlRenderer {
+public:
+    GlRenderer();
+    ~GlRenderer();
+
+    GlRenderer(const GlRenderer&) = delete;
+    GlRenderer& operator=(const GlRenderer&) = delete;
+
+    bool init();
+    void shutdown();
+    void render(const DisplayList& dl, FontEngine& fonts, int viewport_w, int viewport_h);
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> _impl;
+};
+
+} // namespace brwsr

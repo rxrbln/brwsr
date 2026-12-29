@@ -1,0 +1,6 @@
+[submodule "krnl"]
+	path = krnl
+	url = https://github.com/rxrbln/krnl.git
+[submodule "rivr"]
+	path = rivr
+	url = https://github.com/rxrbln/rivr.git

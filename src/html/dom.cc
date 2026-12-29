@@ -1,0 +1,250 @@
+// Compact live DOM tree implementation
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
+#include "html/dom.h"
+#include "core/str.h"
+
+namespace brwsr {
+
+std::string_view Node::attr(std::string_view name) const {
+    for (const auto& kv : attrs)
+        if (ascii_ieq(kv.first, name)) return kv.second;
+    return {};
+}
+
+bool Node::has_attr(std::string_view name) const {
+    for (const auto& kv : attrs)
+        if (ascii_ieq(kv.first, name)) return true;
+    return false;
+}
+
+void Node::set_attr(std::string_view name, std::string_view value) {
+    std::string key = ascii_lower(name);
+    for (auto& kv : attrs) {
+        if (kv.first == key) {
+            kv.second = std::string(value);
+            return;
+        }
+    }
+    attrs.emplace_back(std::move(key), std::string(value));
+}
+
+void Node::remove_attr(std::string_view name) {
+    for (auto it = attrs.begin(); it != attrs.end(); ++it) {
+        if (ascii_ieq(it->first, name)) {
+            attrs.erase(it);
+            return;
+        }
+    }
+}
+
+bool Node::has_class(std::string_view cls) const {
+    if (cls.empty()) return false;
+    auto list = split_ws(attr("class"));
+    for (auto tok : list)
+        if (tok == cls) return true;
+    return false;
+}
+
+void Node::add_class(std::string_view cls) {
+    if (cls.empty() || has_class(cls)) return;
+    std::string cur(attr("class"));
+    if (!cur.empty()) cur.push_back(' ');
+    cur.append(cls);
+    set_attr("class", cur);
+}
+
+void Node::remove_class(std::string_view cls) {
+    auto list = split_ws(attr("class"));
+    std::string out;
+    for (auto tok : list) {
+        if (tok == cls) continue;
+        if (!out.empty()) out.push_back(' ');
+        out.append(tok);
+    }
+    set_attr("class", out);
+}
+
+bool Node::toggle_class(std::string_view cls) {
+    if (has_class(cls)) {
+        remove_class(cls);
+        return false;
+    }
+    add_class(cls);
+    return true;
+}
+
+std::string Node::text_content() const {
+    if (type == NodeType::Text) return text;
+    std::string out;
+    for (const auto& ch : children) out += ch->text_content();
+    return out;
+}
+
+void Node::set_text_content(std::string_view s) {
+    if (type == NodeType::Text) {
+        text = std::string(s);
+        return;
+    }
+    children.clear();
+    if (!s.empty()) {
+        auto t = std::make_unique<Node>();
+        t->type = NodeType::Text;
+        t->text = std::string(s);
+        t->parent = this;
+        children.push_back(std::move(t));
+    }
+}
+
+Node* Node::append_child(std::unique_ptr<Node> child) {
+    if (!child) return nullptr;
+    child->parent = this;
+    Node* raw = child.get();
+    children.push_back(std::move(child));
+    return raw;
+}
+
+std::unique_ptr<Node> Node::remove_child(Node* child) {
+    for (auto it = children.begin(); it != children.end(); ++it) {
+        if (it->get() == child) {
+            auto owned = std::move(*it);
+            owned->parent = nullptr;
+            children.erase(it);
+            return owned;
+        }
+    }
+    return nullptr;
+}
+
+void Node::clear_children() {
+    children.clear();
+}
+
+Node* Node::first_element_child() const {
+    for (const auto& ch : children)
+        if (ch->is_element()) return ch.get();
+    return nullptr;
+}
+
+Node* Node::next_element_sibling() const {
+    if (!parent) return nullptr;
+    bool seen = false;
+    for (const auto& ch : parent->children) {
+        if (seen && ch->is_element()) return ch.get();
+        if (ch.get() == this) seen = true;
+    }
+    return nullptr;
+}
+
+Node* Node::prev_element_sibling() const {
+    if (!parent) return nullptr;
+    Node* prev = nullptr;
+    for (const auto& ch : parent->children) {
+        if (ch.get() == this) return prev;
+        if (ch->is_element()) prev = ch.get();
+    }
+    return nullptr;
+}
+
+Document::Document() {
+    root = std::make_unique<Node>();
+    root->id = next_id++;
+    root->type = NodeType::Document;
+}
+
+std::unique_ptr<Node> Document::create_element(std::string_view tag) {
+    auto n = std::make_unique<Node>();
+    n->id = next_id++;
+    n->type = NodeType::Element;
+    n->tag = ascii_lower(tag);
+    return n;
+}
+
+std::unique_ptr<Node> Document::create_text(std::string_view text) {
+    auto n = std::make_unique<Node>();
+    n->id = next_id++;
+    n->type = NodeType::Text;
+    n->text = std::string(text);
+    return n;
+}
+
+std::unique_ptr<Node> Document::create_comment(std::string_view text) {
+    auto n = std::make_unique<Node>();
+    n->id = next_id++;
+    n->type = NodeType::Comment;
+    n->text = std::string(text);
+    return n;
+}
+
+Node* Document::document_element() const {
+    for (const auto& ch : root->children)
+        if (ch->is_element() && ch->tag == "html") return ch.get();
+    return root->first_element_child();
+}
+
+Node* Document::head() const {
+    Node* html = document_element();
+    if (!html) return nullptr;
+    for (const auto& ch : html->children)
+        if (ch->is_element() && ch->tag == "head") return ch.get();
+    return nullptr;
+}
+
+Node* Document::body() const {
+    Node* html = document_element();
+    if (!html) return nullptr;
+    for (const auto& ch : html->children)
+        if (ch->is_element() && ch->tag == "body") return ch.get();
+    return html;
+}
+
+namespace {
+
+Node* find_id_rec(Node* n, std::string_view id) {
+    if (n->is_element() && n->id_attr() == id) return n;
+    for (const auto& ch : n->children)
+        if (Node* f = find_id_rec(ch.get(), id)) return f;
+    return nullptr;
+}
+
+Node* find_nid_rec(Node* n, uint32_t nid) {
+    if (n->id == nid) return n;
+    for (const auto& ch : n->children)
+        if (Node* f = find_nid_rec(ch.get(), nid)) return f;
+    return nullptr;
+}
+
+void find_tag_rec(Node* n, std::string_view tag, std::vector<Node*>& out) {
+    if (n->is_element() && (tag == "*" || n->tag == tag)) out.push_back(n);
+    for (const auto& ch : n->children) find_tag_rec(ch.get(), tag, out);
+}
+
+void find_cls_rec(Node* n, std::string_view cls, std::vector<Node*>& out) {
+    if (n->is_element() && n->has_class(cls)) out.push_back(n);
+    for (const auto& ch : n->children) find_cls_rec(ch.get(), cls, out);
+}
+
+} // namespace
+
+Node* Document::get_element_by_id(std::string_view id) const {
+    return root ? find_id_rec(root.get(), id) : nullptr;
+}
+
+Node* Document::find_by_node_id(uint32_t nid) const {
+    return root ? find_nid_rec(root.get(), nid) : nullptr;
+}
+
+std::vector<Node*> Document::get_elements_by_tag(std::string_view tag) const {
+    std::vector<Node*> out;
+    if (root) find_tag_rec(root.get(), ascii_lower(tag), out);
+    return out;
+}
+
+std::vector<Node*> Document::get_elements_by_class(std::string_view cls) const {
+    std::vector<Node*> out;
+    if (root) find_cls_rec(root.get(), cls, out);
+    return out;
+}
+
+} // namespace brwsr

@@ -1,0 +1,344 @@
+// HTML5 tokenizer and tree builder implementation
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
+#include "html/parser.h"
+#include "core/str.h"
+
+#include <vector>
+
+namespace brwsr {
+
+namespace {
+
+bool is_void_tag(std::string_view tag) {
+    static constexpr std::string_view kVoid[] = {
+        "area", "base", "br", "col", "embed", "hr", "img", "input",
+        "link", "meta", "param", "source", "track", "wbr",
+    };
+    for (auto v : kVoid)
+        if (tag == v) return true;
+    return false;
+}
+
+bool is_rawtext_tag(std::string_view tag) {
+    return tag == "script" || tag == "style" || tag == "textarea" || tag == "title" || tag == "xmp";
+}
+
+bool is_heading_tag(std::string_view tag) {
+    return tag.size() == 2 && tag[0] == 'h' && tag[1] >= '1' && tag[1] <= '6';
+}
+
+bool auto_closes_p(std::string_view tag) {
+    static constexpr std::string_view kBlock[] = {
+        "address", "article", "aside", "blockquote", "details", "div", "dl",
+        "fieldset", "figcaption", "figure", "footer", "form", "h1", "h2", "h3",
+        "h4", "h5", "h6", "header", "hr", "main", "menu", "nav", "ol", "p",
+        "pre", "section", "table", "ul",
+    };
+    for (auto b : kBlock)
+        if (tag == b) return true;
+    return false;
+}
+
+uint32_t lookup_named_entity(std::string_view name) {
+    struct Ent { const char* name; uint32_t cp; };
+    static constexpr Ent kEnt[] = {
+        {"amp", '&'}, {"lt", '<'}, {"gt", '>'}, {"quot", '"'}, {"apos", '\''},
+        {"nbsp", 0x00A0}, {"copy", 0x00A9}, {"reg", 0x00AE}, {"trade", 0x2122},
+        {"mdash", 0x2014}, {"ndash", 0x2013}, {"hellip", 0x2026}, {"bull", 0x2022},
+        {"middot", 0x00B7}, {"laquo", 0x00AB}, {"raquo", 0x00BB},
+        {"lsquo", 0x2018}, {"rsquo", 0x2019}, {"ldquo", 0x201C}, {"rdquo", 0x201D},
+        {"euro", 0x20AC}, {"pound", 0x00A3}, {"yen", 0x00A5}, {"cent", 0x00A2},
+        {"times", 0x00D7}, {"divide", 0x00F7}, {"plusmn", 0x00B1}, {"deg", 0x00B0},
+        {"larr", 0x2190}, {"uarr", 0x2191}, {"rarr", 0x2192}, {"darr", 0x2193},
+        {"check", 0x2713}, {"cross", 0x2717}, {"star", 0x2605},
+        {"auml", 0x00E4}, {"ouml", 0x00F6}, {"uuml", 0x00FC},
+        {"Auml", 0x00C4}, {"Ouml", 0x00D6}, {"Uuml", 0x00DC}, {"szlig", 0x00DF},
+    };
+    for (const auto& e : kEnt)
+        if (name == e.name) return e.cp;
+    return 0;
+}
+
+struct HtmlParser {
+    Document& doc;
+    std::string_view src;
+    size_t pos = 0;
+    std::vector<Node*> stack;
+
+    void parse_into(Node* container) {
+        stack.clear();
+        stack.push_back(container);
+
+        while (pos < src.size()) {
+            if (src[pos] == '<') {
+                if (pos + 4 <= src.size() && src.substr(pos, 4) == "<!--") {
+                    parse_comment();
+                } else if (pos + 2 <= src.size() && src[pos + 1] == '!') {
+                    skip_decl();
+                } else if (pos + 2 <= src.size() && src[pos + 1] == '?') {
+                    skip_pi();
+                } else if (pos + 2 <= src.size() && src[pos + 1] == '/') {
+                    parse_end_tag();
+                } else if (pos + 1 < src.size() && is_ascii_alpha(src[pos + 1])) {
+                    parse_start_tag();
+                } else {
+                    append_text("<");
+                    ++pos;
+                }
+            } else {
+                size_t start = pos;
+                while (pos < src.size() && src[pos] != '<') ++pos;
+                append_text(decode_html_entities(src.substr(start, pos - start)));
+            }
+        }
+    }
+
+    void append_text(std::string_view txt) {
+        if (txt.empty() || stack.empty()) return;
+        Node* cur = stack.back();
+        if (!cur->children.empty() && cur->children.back()->is_text()) {
+            cur->children.back()->text.append(txt);
+        } else {
+            cur->append_child(doc.create_text(txt));
+        }
+    }
+
+    void parse_comment() {
+        pos += 4;
+        size_t end = src.find("-->", pos);
+        if (end == std::string_view::npos) {
+            pos = src.size();
+            return;
+        }
+        pos = end + 3;
+    }
+
+    void skip_decl() {
+        size_t end = src.find('>', pos);
+        pos = (end == std::string_view::npos) ? src.size() : (end + 1);
+    }
+
+    void skip_pi() {
+        size_t end = src.find('>', pos);
+        pos = (end == std::string_view::npos) ? src.size() : (end + 1);
+    }
+
+    void skip_ws() {
+        while (pos < src.size() && is_ascii_space(src[pos])) ++pos;
+    }
+
+    void parse_start_tag() {
+        ++pos; // '<'
+        size_t name_start = pos;
+        while (pos < src.size() && !is_ascii_space(src[pos]) && src[pos] != '>' && src[pos] != '/') ++pos;
+        std::string tag = ascii_lower(src.substr(name_start, pos - name_start));
+
+        auto elem = doc.create_element(tag);
+        bool self_closing = false;
+
+        while (pos < src.size()) {
+            skip_ws();
+            if (pos >= src.size()) break;
+            if (src[pos] == '>') { ++pos; break; }
+            if (src[pos] == '/' && pos + 1 < src.size() && src[pos + 1] == '>') {
+                self_closing = true;
+                pos += 2;
+                break;
+            }
+            if (src[pos] == '/') { ++pos; continue; }
+
+            size_t ak_start = pos;
+            while (pos < src.size() && !is_ascii_space(src[pos]) && src[pos] != '=' && src[pos] != '>' && src[pos] != '/') ++pos;
+            std::string_view akey = src.substr(ak_start, pos - ak_start);
+            skip_ws();
+            std::string aval;
+            if (pos < src.size() && src[pos] == '=') {
+                ++pos;
+                skip_ws();
+                if (pos < src.size() && (src[pos] == '"' || src[pos] == '\'')) {
+                    char q = src[pos++];
+                    size_t vs = pos;
+                    while (pos < src.size() && src[pos] != q) ++pos;
+                    aval = decode_html_entities(src.substr(vs, pos - vs));
+                    if (pos < src.size()) ++pos;
+                } else {
+                    size_t vs = pos;
+                    while (pos < src.size() && !is_ascii_space(src[pos]) && src[pos] != '>') ++pos;
+                    aval = decode_html_entities(src.substr(vs, pos - vs));
+                }
+            }
+            if (!akey.empty()) elem->set_attr(akey, aval);
+        }
+
+        // Implicit closing rules per HTML5 tree construction
+        if (stack.size() > 1) {
+            std::string_view cur_tag = stack.back()->tag;
+            if (cur_tag == "p" && auto_closes_p(tag)) stack.pop_back();
+            else if (cur_tag == "li" && tag == "li") stack.pop_back();
+            else if ((cur_tag == "dt" || cur_tag == "dd") && (tag == "dt" || tag == "dd")) stack.pop_back();
+            else if ((cur_tag == "td" || cur_tag == "th") && (tag == "td" || tag == "th" || tag == "tr")) stack.pop_back();
+            else if (cur_tag == "tr" && tag == "tr") stack.pop_back();
+            else if (cur_tag == "option" && (tag == "option" || tag == "optgroup")) stack.pop_back();
+            else if (is_heading_tag(cur_tag) && is_heading_tag(tag)) stack.pop_back();
+        }
+
+        Node* inserted = stack.back()->append_child(std::move(elem));
+
+        if (!self_closing && !is_void_tag(tag)) {
+            if (is_rawtext_tag(tag)) {
+                read_rawtext(inserted, tag);
+            } else {
+                stack.push_back(inserted);
+            }
+        }
+    }
+
+    void read_rawtext(Node* elem, std::string_view tag) {
+        size_t start = pos;
+        std::string close_pat = "</" + std::string(tag);
+        while (pos < src.size()) {
+            if (src[pos] == '<' && pos + close_pat.size() < src.size() &&
+                ascii_ieq(src.substr(pos, close_pat.size()), close_pat)) {
+                size_t after = pos + close_pat.size();
+                if (after < src.size() && (src[after] == '>' || is_ascii_space(src[after]))) {
+                    std::string_view content = src.substr(start, pos - start);
+                    if (!content.empty()) {
+                        std::string txt = (tag == "title" || tag == "textarea")
+                            ? decode_html_entities(content)
+                            : std::string(content);
+                        elem->append_child(doc.create_text(txt));
+                        if (tag == "title") doc.title = trim(txt);
+                    }
+                    size_t gt = src.find('>', after);
+                    pos = (gt == std::string_view::npos) ? src.size() : (gt + 1);
+                    return;
+                }
+            }
+            ++pos;
+        }
+        if (pos > start) elem->append_child(doc.create_text(src.substr(start, pos - start)));
+    }
+
+    void parse_end_tag() {
+        pos += 2; // "</"
+        size_t ns = pos;
+        while (pos < src.size() && !is_ascii_space(src[pos]) && src[pos] != '>') ++pos;
+        std::string tag = ascii_lower(src.substr(ns, pos - ns));
+        size_t gt = src.find('>', pos);
+        pos = (gt == std::string_view::npos) ? src.size() : (gt + 1);
+
+        for (size_t i = stack.size(); i-- > 1;) {
+            if (stack[i]->tag == tag) {
+                stack.resize(i);
+                return;
+            }
+        }
+    }
+};
+
+void ensure_html_structure(Document& doc) {
+    // Wrap loose content in <html><body> if no <html> exists
+    Node* html = nullptr;
+    for (const auto& ch : doc.root->children) {
+        if (ch->is_element() && ch->tag == "html") {
+            html = ch.get();
+            break;
+        }
+    }
+    if (!html) {
+        auto h = doc.create_element("html");
+        auto b = doc.create_element("body");
+        for (auto& ch : doc.root->children) {
+            ch->parent = b.get();
+            b->children.push_back(std::move(ch));
+        }
+        doc.root->children.clear();
+        h->append_child(std::move(b));
+        doc.root->append_child(std::move(h));
+        return;
+    }
+
+    // Ensure <body> exists inside <html>
+    bool has_body = false;
+    for (const auto& ch : html->children)
+        if (ch->is_element() && ch->tag == "body") has_body = true;
+    if (!has_body) {
+        auto b = doc.create_element("body");
+        std::vector<std::unique_ptr<Node>> keep;
+        for (auto& ch : html->children) {
+            if (ch->is_element() && ch->tag == "head") {
+                keep.push_back(std::move(ch));
+            } else {
+                ch->parent = b.get();
+                b->children.push_back(std::move(ch));
+            }
+        }
+        html->children = std::move(keep);
+        html->append_child(std::move(b));
+    }
+}
+
+} // namespace
+
+std::string decode_html_entities(std::string_view input) {
+    std::string out;
+    out.reserve(input.size());
+    size_t i = 0, n = input.size();
+    while (i < n) {
+        if (input[i] != '&') {
+            out.push_back(input[i++]);
+            continue;
+        }
+        size_t semi = input.find(';', i + 1);
+        if (semi == std::string_view::npos || semi - i > 16) {
+            out.push_back(input[i++]);
+            continue;
+        }
+        std::string_view body = input.substr(i + 1, semi - i - 1);
+        uint32_t cp = 0;
+        if (!body.empty() && body[0] == '#') {
+            if (body.size() >= 2 && (body[1] == 'x' || body[1] == 'X')) {
+                for (size_t k = 2; k < body.size(); ++k) {
+                    int hv = hex_val(body[k]);
+                    if (hv < 0) { cp = 0; break; }
+                    cp = (cp << 4) | static_cast<uint32_t>(hv);
+                }
+            } else {
+                for (size_t k = 1; k < body.size(); ++k) {
+                    if (!is_ascii_digit(body[k])) { cp = 0; break; }
+                    cp = cp * 10 + static_cast<uint32_t>(body[k] - '0');
+                }
+            }
+        } else {
+            cp = lookup_named_entity(body);
+        }
+
+        if (cp != 0 && cp <= 0x10FFFFu) {
+            append_utf8(out, cp);
+            i = semi + 1;
+        } else {
+            out.push_back(input[i++]);
+        }
+    }
+    return out;
+}
+
+std::unique_ptr<Document> parse_html(std::string_view html) {
+    auto doc = std::make_unique<Document>();
+    HtmlParser parser{*doc, html, 0, {}};
+    parser.parse_into(doc->root.get());
+    ensure_html_structure(*doc);
+    return doc;
+}
+
+void parse_html_fragment(Document& doc, Node* container, std::string_view html) {
+    if (!container) return;
+    container->clear_children();
+    HtmlParser parser{doc, html, 0, {}};
+    parser.parse_into(container);
+    doc.mark_dirty();
+}
+
+} // namespace brwsr
