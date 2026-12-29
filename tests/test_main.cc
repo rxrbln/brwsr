@@ -5,6 +5,7 @@
 #include "js/wasm.h"
 #include "media/jit.h"
 #include "media/jit_dsp.h"
+#include "media/live_stream.h"
 #include "media/media.h"
 #include "media/player.h"
 #include "net/http2.h"
@@ -33,6 +34,11 @@
 #include <cstring>
 #include <string>
 #include <vector>
+#ifndef BRWSR_KRNL
+#include <sys/socket.h>
+#include <thread>
+#include <unistd.h>
+#endif
 
 namespace {
 
@@ -1831,6 +1837,135 @@ void test_rivr_media_jit_and_binary_streaming() {
     CHECK(vnode.media_image && vnode.media_image->valid() && vnode.media_image->width == 16 && vnode.media_image->rgba[0] >= 220);
 }
 
+void test_hit_test_live_stream_webrtc_and_benchmarks() {
+    // 1. CSS pointer-events: none, z-index stacking, and overflow clipping hit-testing
+    {
+        brwsr::Browser b(400, 300, true);
+        b.load_html(
+            "<!doctype html><html><body style='margin:0'>"
+            "<div id='under' style='position:absolute;left:10px;top:10px;width:100px;height:100px;z-index:1'></div>"
+            "<div id='overlay' style='position:absolute;left:10px;top:10px;width:100px;height:100px;z-index:5;pointer-events:none'></div>"
+            "<div id='top' style='position:absolute;left:150px;top:10px;width:80px;height:80px;z-index:10'></div>"
+            "<div id='low' style='position:absolute;left:150px;top:10px;width:80px;height:80px;z-index:2'></div>"
+            "<div id='clip' style='position:absolute;left:10px;top:140px;width:50px;height:50px;overflow:hidden'>"
+            "  <div id='clipped_child' style='width:200px;height:40px'></div>"
+            "</div>"
+            "</body></html>",
+            brwsr::Url::parse("https://example.com/hit"));
+        b.update();
+        CHECK(b.layout_root() != nullptr);
+        const brwsr::Node* h1 = b.layout_root()->hit_test(50.0f, 50.0f);
+        CHECK(h1 && h1->id_attr() == "under");
+        const brwsr::Node* h2 = b.layout_root()->hit_test(180.0f, 50.0f);
+        CHECK(h2 && h2->id_attr() == "top");
+        const brwsr::Node* h3 = b.layout_root()->hit_test(30.0f, 160.0f);
+        CHECK(h3 && h3->id_attr() == "clipped_child");
+        const brwsr::Node* h4 = b.layout_root()->hit_test(120.0f, 160.0f);
+        CHECK(!h4 || h4->id_attr() != "clipped_child");
+    }
+
+    // 2. Live scripted <iframe> (contentWindow, lazy about:blank, document.write, per-iframe performance, hashchange)
+    {
+        brwsr::Browser b(640, 480, true);
+        b.load_html(
+            "<!doctype html><html><body onload='window.__bodyLoad=1'>"
+            "<iframe id='f1' width='320' height='200' srcdoc=\"<!doctype html><html><body style='margin:0'>"
+            "<div id='box' style='width:120px;height:60px'></div>"
+            "<script>var base=40; function calc(x){ return base+x; } window.__val=calc(2); window.__pnow=performance.now();</script>"
+            "</body></html>\"></iframe>"
+            "<iframe id='blank'></iframe>"
+            "<script>"
+            "window.__hc=0; window.addEventListener('hashchange', ()=>{ window.__hc++; }); location.hash='#done';"
+            "const bl=document.getElementById('blank');"
+            "bl.contentDocument.open(); bl.contentDocument.write('<html><body><script>var k=7;<\\/script><script>window.__w=k*6;<\\/script></body></html>');"
+            "</script></body></html>",
+            brwsr::Url::parse("https://example.com/iframe"));
+        b.update();
+        if (b.js_engine().available()) {
+            std::string s;
+            CHECK(b.js_engine().eval("window.__bodyLoad", &s) && s == "1");
+            CHECK(b.js_engine().eval("window.__hc", &s) && s == "1");
+            CHECK(b.js_engine().eval("const f=document.getElementById('f1'); f.contentWindow.__val + '|' + f.contentWindow.calc(8) + '|' + f.contentDocument.getElementById('box').offsetWidth + '|' + (f.contentWindow.__pnow >= 0)", &s) &&
+                  s == "42|48|120|true");
+            CHECK(b.js_engine().eval("document.getElementById('blank').contentWindow.__w", &s) && s == "42");
+            // CSSOM getComputedStyle initial values + CompressionStream/DecompressionStream + ECMAScript rivr fixes
+            CHECK(b.js_engine().eval(
+                "(function(){"
+                "  'use strict';"
+                "  const cs = getComputedStyle(document.body);"
+                "  const csOk = (cs.paddingLeft === '0px' && cs['margin-top'] === '0px');"
+                "  const sliceOk = (Array.prototype.slice.call('ABC').join('-') === 'A-B-C');"
+                "  const boxOk = (typeof new String('XY') === 'object' && ('0' in new String('XY')));"
+                "  const rxOk = (/[\\s\\S]/.test('\\n') && /[\\s\\S]/.test('a'));"
+                "  const biOk = (Number(42n) === 42);"
+                "  function Ctor(){ if(!(this instanceof Ctor)) return new Ctor(); return {v:9}; }"
+                "  Ctor.VERSION = '2.0'; const ctorOk = (Ctor().v === 9);"
+                "  function Base(){} Object.defineProperty(Base,'prototype',{value:Base.prototype,writable:false});"
+                "  function Sub(){} Object.setPrototypeOf(Sub, Base); Sub.prototype = Object.create(Base.prototype);"
+                "  const extOk = (new Sub() instanceof Base);"
+                "  return [csOk, sliceOk, boxOk, rxOk, biOk, ctorOk, extOk].join(',');"
+                "})()", &s) && s == "true,true,true,true,true,true,true");
+        }
+    }
+
+    // 3. W3C MediaDevices, <video>.srcObject live capture, MediaRecorder binary fMP4/WebM Blobs, RTCPeerConnection SDP
+    {
+        brwsr::Browser b(320, 240, true);
+        b.load_html(
+            "<!doctype html><html><body><video id='v' width='160' height='120'></video><script>"
+            "window.__mr = {};"
+            "navigator.mediaDevices.enumerateDevices().then(d => { window.__mr.devs = d.length; });"
+            "navigator.mediaDevices.getUserMedia({video:true, audio:true}).then(s => {"
+            "  const v = document.getElementById('v'); v.srcObject = s;"
+            "  const rec = new MediaRecorder(s, {mimeType:'video/mp4'});"
+            "  rec.ondataavailable = e => { window.__mr.mp4Size = e.data.size; e.data.arrayBuffer().then(ab => { const u=new Uint8Array(ab); window.__mr.ftyp = String.fromCharCode(u[4],u[5],u[6],u[7]); }); };"
+            "  rec.start(); rec.stop();"
+            "});"
+            "const pc = new RTCPeerConnection();"
+            "pc.createOffer({offerToReceiveAudio:true, offerToReceiveVideo:true}).then(o => {"
+            "  window.__mr.offerOk = (o.sdp.indexOf('a=fingerprint:sha-256') >= 0 && o.sdp.indexOf('m=video') >= 0);"
+            "  return pc.setRemoteDescription(o).then(() => pc.createAnswer());"
+            "}).then(a => { window.__mr.answerOk = (a.sdp.indexOf('v=0') >= 0 && a.sdp.indexOf('a=fingerprint:sha-256') >= 0); });"
+            "</script></body></html>",
+            brwsr::Url::parse("https://example.com/rtc"));
+        b.tick_frame(false, 1.0f / 60.0f);
+        b.update();
+        if (b.js_engine().available()) {
+            std::string s;
+            CHECK(b.js_engine().eval("window.__mr.devs >= 2 && window.__mr.mp4Size > 100 && window.__mr.ftyp === 'ftyp' && window.__mr.offerOk && window.__mr.answerOk", &s) && s == "true");
+            const brwsr::Node* vn = b.document()->get_element_by_id("v");
+            CHECK(vn && vn->media_image && vn->media_image->valid());
+        }
+    }
+
+    // 4. End-to-end LiveBroadcaster (Capture -> H.264 + AAC -> RTMP 1.0 -> RtmpLoopbackServer)
+#ifndef BRWSR_KRNL
+    {
+        int sv[2] = {-1, -1};
+        if (::socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0) {
+            media::PosixTcpRtmpTransport client_tr(sv[0]);
+            media::PosixTcpRtmpTransport server_tr(sv[1]);
+            media::RtmpLoopbackServer srv;
+            std::thread srv_thr([&]() { srv.serve(server_tr); });
+
+            brwsr::LiveBroadcaster bc;
+            brwsr::LiveStreamConfig cfg;
+            cfg.url = "rtmp://127.0.0.1:1935/live/test_key";
+            cfg.width = 64;
+            cfg.height = 64;
+            cfg.fps = 30;
+            CHECK(bc.start(cfg, &client_tr));
+            for (int f = 0; f < 3; ++f) CHECK(bc.step_capture());
+            CHECK(bc.video_frames_sent() >= 3);
+            bc.stop();
+            client_tr.close();
+            srv_thr.join();
+            CHECK(srv.handshake_ok() && srv.stream_key() == "test_key" && !srv.avc_config().empty() && srv.frames().size() >= 3);
+        }
+    }
+#endif
+}
+
 } // namespace
 
 int main() {
@@ -1860,6 +1995,7 @@ int main() {
     test_webcrypto_storage_worker_and_wasm();
     test_webgl_rendering_context();
     test_rivr_media_jit_and_binary_streaming();
+    test_hit_test_live_stream_webrtc_and_benchmarks();
 
     std::printf("brwsr tests: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

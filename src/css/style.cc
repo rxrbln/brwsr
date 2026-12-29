@@ -452,6 +452,10 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, const std::strin
         else st.clear_mode = ClearMode::None;
     } else if (prop == "visibility") {
         st.visible = !ascii_ieq(val, "hidden") && !ascii_ieq(val, "collapse");
+    } else if (prop == "pointer-events") {
+        if (ascii_ieq(val, "none")) st.pointer_events_none = true;
+        else if (ascii_ieq(val, "inherit") && parent) st.pointer_events_none = parent->pointer_events_none;
+        else st.pointer_events_none = false;
     } else if (prop == "list-style" || prop == "list-style-type") {
         st.list_marker = ascii_lower(val).find("none") == std::string::npos;
     } else if (prop == "box-sizing") {
@@ -1275,6 +1279,7 @@ void compute_rec(const Node* node, const ComputedStyle* parent, float root_font,
         st.text_indent = parent->text_indent;
         st.white_space = parent->white_space;
         st.visible = parent->visible;
+        st.pointer_events_none = parent->pointer_events_none;
         st.list_marker = parent->list_marker;
         st.custom_props = parent->custom_props;
     }

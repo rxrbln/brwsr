@@ -1863,9 +1863,37 @@ struct LayoutCtx {
 } // namespace
 
 const Node* LayoutBox::hit_test(float px, float py) const {
-    for (size_t i = children.size(); i-- > 0;) {
-        if (const Node* hit = children[i]->hit_test(px, py)) return hit;
+    if (style.visually_hidden) return nullptr;
+    // Respect overflow clipping: descendants outside a clipped container cannot receive pointer hits.
+    if (style.overflow != Overflow::Visible && !border_box.contains(px, py)) return nullptr;
+
+    // Test children in reverse CSS stacking/paint order:
+    // highest z-index positioned boxes first, then non-positioned, then negative z-index,
+    // breaking ties by reverse DOM/child order (later painted on top).
+    auto layer_rank = [](const LayoutBox* b) -> int {
+        const bool pos = (b->style.position != Position::Static);
+        if (pos && !b->style.z_index_auto) {
+            return (b->style.z_index < 0) ? -1 : 2;
+        }
+        return pos ? 1 : 0;
+    };
+    std::vector<size_t> order(children.size());
+    for (size_t i = 0; i < children.size(); ++i) order[i] = i;
+    std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+        const LayoutBox* ba = children[a].get();
+        const LayoutBox* bb = children[b].get();
+        int ra = layer_rank(ba), rb = layer_rank(bb);
+        if (ra != rb) return ra > rb;
+        if (ra == 2 || ra == -1) {
+            if (ba->style.z_index != bb->style.z_index) return ba->style.z_index > bb->style.z_index;
+        }
+        return a > b;
+    });
+    for (size_t idx : order) {
+        if (const Node* hit = children[idx]->hit_test(px, py)) return hit;
     }
+
+    if (!style.visible || style.pointer_events_none) return nullptr;
     for (size_t i = inline_runs.size(); i-- > 0;) {
         if (inline_runs[i].rect.contains(px, py)) return inline_runs[i].node;
     }

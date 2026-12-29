@@ -265,6 +265,7 @@ bool Browser::load_html(std::string_view html, const Url& base_url) {
     _hovered_node = nullptr;
     _active_node = nullptr;
     _mousedown_node = nullptr;
+    _scrubbing_media = nullptr;
     _open_select = nullptr;
     _open_select_hover = -1;
     _focus_initial_value.clear();
@@ -274,6 +275,9 @@ bool Browser::load_html(std::string_view html, const Url& base_url) {
     _anim_time_sec = 0.0f;
     _has_active_animations = false;
     _media_players.clear();
+    _attached_streams.clear();
+    _media_session.close_all();
+    _iframes.clear();
     _audio.clear();
     _viewport_meta = ViewportMeta{};
     _author_sheets.clear();
@@ -419,14 +423,84 @@ bool Browser::load_html(std::string_view html, const Url& base_url) {
         if (_audio.is_open()) _audio.queue_f32(pcm, samples);
     });
     _js.set_layout_rect_query([this](Node* n, float& x, float& y, float& w, float& h) -> bool {
-        if (!_layout || !n) return false;
-        const LayoutBox* box = _layout->find_box(n);
-        if (!box) return false;
-        x = box->border_box.x - _scroll_x;
-        y = box->border_box.y - _scroll_y;
-        w = box->border_box.w;
-        h = box->border_box.h;
-        return true;
+        if (!n) return false;
+        if (_layout) {
+            if (const LayoutBox* box = _layout->find_box(n)) {
+                x = box->border_box.x - _scroll_x;
+                y = box->border_box.y - _scroll_y;
+                w = box->border_box.w;
+                h = box->border_box.h;
+                return true;
+            }
+        }
+        for (const auto& kv : _iframes) {
+            if (kv.second.layout) {
+                if (const LayoutBox* box = kv.second.layout->find_box(n)) {
+                    x = box->border_box.x;
+                    y = box->border_box.y;
+                    w = box->border_box.w;
+                    h = box->border_box.h;
+                    return true;
+                }
+            }
+        }
+        return false;
+    });
+    _js.set_enumerate_devices_handler([this]() -> std::string {
+        return _media_session.enumerate_devices_json();
+    });
+    _js.set_capture_open_handler([this](std::string_view stream_id, bool want_v, bool want_a, bool is_screen) -> bool {
+        media::ScreenCaptureSource::FrameCallback screen_cb;
+        if (is_screen) {
+            screen_cb = [this](media::FramebufferView& fb) -> bool {
+                if (_sw.width() <= 0 || _sw.height() <= 0 || !_sw.pixels()) return false;
+                fb.rgba = _sw.pixels();
+                fb.width = static_cast<uint32_t>(_sw.width());
+                fb.height = static_cast<uint32_t>(_sw.height());
+                fb.stride = fb.width * 4u;
+                return true;
+            };
+        }
+        return _media_session.open_stream(std::string(stream_id), want_v, want_a, is_screen, std::move(screen_cb));
+    });
+    _js.set_attach_stream_handler([this](Node* n, std::string_view stream_id) {
+        if (!n) return;
+        if (n->id == 0 && _doc) n->id = _doc->next_id++;
+        if (stream_id.empty()) {
+            _attached_streams.erase(n->id);
+            return;
+        }
+        _attached_streams[n->id] = std::string(stream_id);
+        MediaElementPlayer* mp = ensure_media_player(n);
+        if (mp) {
+            mp->ready_state = 4;
+            mp->network_state = 2;
+            mp->paused = false;
+            media::VideoFrame vf;
+            if (_media_session.capture_stream_video_frame(std::string(stream_id), vf) && vf.valid()) {
+                mp->video_width = vf.width;
+                mp->video_height = vf.height;
+                auto img = std::make_shared<Image>();
+                img->width = static_cast<int>(vf.width);
+                img->height = static_cast<int>(vf.height);
+                img->rgba = std::move(vf.rgba);
+                n->media_image = std::move(img);
+            }
+            mp->sync_node_ui(n);
+            if (_doc) { _doc->dirty_layout = true; _doc->dirty_paint = true; }
+            _js.dispatch_event(n, "loadedmetadata");
+            _js.dispatch_event(n, "canplay");
+            _js.dispatch_event(n, "playing");
+        }
+    });
+    _js.set_recorder_chunk_handler([this](std::string_view stream_id, std::string_view mime, std::vector<uint8_t>& out) -> bool {
+        return _media_session.record_chunk(std::string(stream_id), std::string(mime), out);
+    });
+    _js.set_rtc_offer_handler([this](bool has_a, bool has_v, bool has_d) -> std::string {
+        return _media_session.rtc_create_offer(has_a, has_v, has_d);
+    });
+    _js.set_rtc_answer_handler([this](std::string_view remote_sdp) -> std::string {
+        return _media_session.rtc_create_answer(std::string(remote_sdp));
     });
     _js.attach(_doc.get(), _current_url.str(),
                static_cast<int>(std::round(_layout_w)),
@@ -701,21 +775,29 @@ void Browser::run_scripts(Node* root) {
                         onload_links.push_back(node);
                 } else if (node->tag == "script") {
                     if (node->id == 0 && _doc) node->id = _doc->next_id++;
-                    if (_executed_scripts.insert(node->id).second) {
+                    if (_executed_scripts.insert(node->id).second && !node->has_attr("nomodule")) {
                         std::string_view type = node->attr("type");
                         bool is_mod = ascii_ieq(type, "module");
                         bool is_js = type.empty() || ascii_ieq(type, "text/javascript") ||
                                      ascii_ieq(type, "application/javascript") || is_mod;
                         if (is_js) {
                             if (node->has_attr("src")) {
-                                Url su = Url::resolve(_current_url, node->attr("src"));
-                                std::string ustr = su.str();
-                                if (su.valid && !is_tracker_host(su.host) && _total_ext_scripts < 256) {
-                                    // HTML5 §4.12.1.1 Module Map: deduplicate module script URLs
-                                    if (!is_mod || _seen_module_urls.insert(ustr).second) {
-                                        slots.push_back({node, false, is_mod, ustr, ustr});
-                                        ext_urls.push_back(su);
-                                        ++_total_ext_scripts;
+                                std::string_view raw_src = node->attr("src");
+                                if (ascii_istarts_with(raw_src, "blob:")) {
+                                    std::string bcode;
+                                    if (_js.resolve_blob_url(raw_src, bcode) && !trim_view(bcode).empty()) {
+                                        slots.push_back({node, true, is_mod, std::move(bcode), std::string(raw_src)});
+                                    }
+                                } else {
+                                    Url su = Url::resolve(_current_url, raw_src);
+                                    std::string ustr = su.str();
+                                    if (su.valid && !is_tracker_host(su.host) && _total_ext_scripts < 512) {
+                                        // HTML5 §4.12.1.1 Module Map: deduplicate module script URLs
+                                        if (!is_mod || _seen_module_urls.insert(ustr).second) {
+                                            slots.push_back({node, false, is_mod, ustr, ustr});
+                                            ext_urls.push_back(su);
+                                            ++_total_ext_scripts;
+                                        }
                                     }
                                 }
                             } else {
@@ -1040,6 +1122,12 @@ bool Browser::tick_frame(bool allow_idle_prerender, float dt_sec) {
     if (tick_media_players(dt)) {
         moved = true;
     }
+    _js.tick_timers(static_cast<double>(dt) * 1000.0);
+    if (_doc) {
+        load_iframes();
+        run_scripts(_doc->root.get());
+        render_dirty_iframes();
+    }
 
     if (moved) {
         clamp_scroll();
@@ -1061,6 +1149,8 @@ bool Browser::tick_frame(bool allow_idle_prerender, float dt_sec) {
 void Browser::update() {
     _js.tick_timers();
     if (!_doc) return;
+    load_iframes();
+    render_dirty_iframes();
 
     const MediaEnv menv = media_env();
 
@@ -1189,62 +1279,223 @@ void Browser::load_web_fonts() {
 
 void Browser::load_iframes() {
     if (!_doc || !_doc->root) return;
-    int loaded = 0;
+    struct PendingIframe {
+        Node* node = nullptr;
+        std::string key;
+        std::string sub_html;
+        Url sub_url;
+        int iw = 300;
+        int ih = 150;
+    };
+    std::vector<PendingIframe> pending;
     std::function<void(Node*)> walk = [&](Node* n) {
-        if (!n || loaded >= 4) return;
-        if (n->is_element() && n->tag == "iframe" && !n->iframe_doc) {
+        if (!n || pending.size() >= 16) return;
+        if (n->is_element() && n->tag == "iframe") {
+            if (n->id == 0) n->id = _doc->next_id++;
+            std::string key;
             std::string sub_html;
             Url sub_url = _current_url;
+            bool should_load = false;
             if (n->has_attr("srcdoc")) {
-                sub_html = std::string(n->attr("srcdoc"));
+                std::string sd(n->attr("srcdoc"));
+                key = "srcdoc:" + sd;
+                auto it = _iframes.find(n->id);
+                if (it == _iframes.end() || it->second.loaded_key != key) {
+                    sub_html = std::move(sd);
+                    should_load = true;
+                }
             } else if (n->has_attr("src")) {
-                Url u = Url::resolve(_current_url, n->attr("src"));
-                if (u.valid && u.scheme != "about") {
-                    sub_url = u;
-                    HttpResponse res = _http.fetch(u);
-                    if (res.ok() && !res.body.empty()) sub_html = res.body_text();
+                std::string raw_src(n->attr("src"));
+                if (!raw_src.empty()) {
+                    Url u = Url::resolve(_current_url, raw_src);
+                    if (u.valid) {
+                        key = "src:" + u.str();
+                        auto it = _iframes.find(n->id);
+                        if (it == _iframes.end() || it->second.loaded_key != key) {
+                            sub_url = u;
+                            if (u.scheme == "about") {
+                                sub_html = "<!doctype html><html><head></head><body></body></html>";
+                                should_load = true;
+                            } else {
+                                HttpResponse res = _http.fetch(u);
+                                if (res.ok() && !res.body.empty()) {
+                                    sub_url = res.final_url.valid ? res.final_url : u;
+                                    sub_html = res.body_text();
+                                    should_load = true;
+                                }
+                            }
+                        }
+                    }
                 }
             }
-            if (!sub_html.empty()) {
-                ++loaded;
+            if (should_load && !sub_html.empty()) {
                 int iw = 300, ih = 150;
                 float fw = 0, fh = 0;
                 if (n->has_attr("width") && parse_float(n->attr("width"), fw) && fw > 0) iw = std::clamp(static_cast<int>(fw), 16, 1280);
                 if (n->has_attr("height") && parse_float(n->attr("height"), fh) && fh > 0) ih = std::clamp(static_cast<int>(fh), 16, 1024);
-
-                auto sdoc = parse_html(sub_html);
-                if (sdoc) {
-                    // Assign globally unique node IDs in the host document's ID space
-                    // so iframe contentDocument nodes never collide in JsEngine node maps.
-                    std::function<void(Node*)> reindex = [&](Node* sn) {
-                        if (!sn) return;
-                        sn->id = _doc->next_id++;
-                        for (const auto& ch : sn->children) reindex(ch.get());
-                    };
-                    reindex(sdoc->root.get());
-                    sdoc->next_id = _doc->next_id;
-
-                    std::vector<Stylesheet> ssheets;
-                    MediaEnv menv{static_cast<float>(iw), static_cast<float>(ih), _dpr, is_touch_device()};
-                    for (Node* stn : sdoc->get_elements_by_tag("style")) {
-                        ssheets.push_back(parse_css(stn->text_content(), menv));
+                if (_layout) {
+                    if (const LayoutBox* ib = _layout->find_box(n)) {
+                        if (ib->border_box.w >= 32.0f) iw = std::clamp(static_cast<int>(ib->border_box.w), 16, 1280);
+                        if (ib->border_box.h >= 32.0f) ih = std::clamp(static_cast<int>(ib->border_box.h), 16, 1024);
                     }
-                    StyleMap smap = compute_styles(*sdoc, ssheets, menv);
+                }
+                pending.push_back(PendingIframe{n, std::move(key), std::move(sub_html), sub_url, iw, ih});
+            }
+        }
+        for (const auto& ch : n->children) walk(ch.get());
+    };
+    walk(_doc->root.get());
+
+    for (auto& item : pending) {
+        Node* n = item.node;
+        auto sdoc = parse_html(item.sub_html);
+        if (!sdoc) continue;
+
+        // Assign globally unique node IDs in the host document's ID space
+        // so iframe contentDocument nodes never collide in JsEngine node maps.
+        std::function<void(Node*)> reindex = [&](Node* sn) {
+            if (!sn) return;
+            sn->id = _doc->next_id++;
+            for (const auto& ch : sn->children) reindex(ch.get());
+        };
+        reindex(sdoc->root.get());
+        sdoc->next_id = _doc->next_id;
+
+        IframeState st;
+        st.loaded_key = std::move(item.key);
+        st.url = item.sub_url;
+        st.width = item.iw;
+        st.height = item.ih;
+
+        MediaEnv menv{static_cast<float>(item.iw), static_cast<float>(item.ih), _dpr, is_touch_device()};
+        for (Node* ln : sdoc->get_elements_by_tag("link")) {
+            std::string rel = ascii_lower(ln->attr("rel"));
+            if (rel.find("stylesheet") != std::string::npos && ln->has_attr("href")) {
+                Url cu = Url::resolve(st.url, ln->attr("href"));
+                if (cu.valid) {
+                    HttpResponse cres = _http.fetch(cu);
+                    if (cres.ok() && !cres.body.empty()) {
+                        st.sheets.push_back(parse_css(cres.body_text(), menv));
+                    }
+                }
+            }
+        }
+        for (Node* stn : sdoc->get_elements_by_tag("style")) {
+            st.sheets.push_back(parse_css(stn->text_content(), menv));
+        }
+
+        // Attach iframe_doc BEFORE executing scripts so contentDocument / contentWindow are live
+        n->iframe_doc = std::shared_ptr<Document>(std::move(sdoc));
+        st.doc_keepalive = n->iframe_doc;
+        auto& saved = (_iframes[n->id] = std::move(st));
+        {
+            StyleMap init_smap = compute_styles(*n->iframe_doc, saved.sheets, menv);
+            ImageCache init_imgs;
+            saved.layout = compute_layout(*n->iframe_doc, init_smap, _fonts, init_imgs,
+                                          static_cast<float>(saved.width), static_cast<float>(saved.height));
+        }
+        _js.eval_in_iframe(n, "if (document) document.readyState = 'interactive';", saved.url.str());
+
+        // Execute inline and external <script> tags inside this iframe's Window/Document realm
+        std::vector<Node*> scripts;
+        std::function<void(Node*)> collect_scripts = [&](Node* sn) {
+            if (!sn) return;
+            if (sn->is_element() && sn->tag == "script") scripts.push_back(sn);
+            for (const auto& ch : sn->children) collect_scripts(ch.get());
+        };
+        collect_scripts(n->iframe_doc->root.get());
+
+        for (Node* sc : scripts) {
+            if (sc->has_attr("nomodule")) continue;
+            if (saved.executed_scripts.count(sc->id)) continue;
+            saved.executed_scripts.insert(sc->id);
+            std::string type = ascii_lower(trim(sc->attr("type")));
+            const bool is_module = (type == "module");
+            if (!type.empty() && !is_module &&
+                type != "text/javascript" && type != "application/javascript" &&
+                type != "application/x-javascript" && type != "text/ecmascript") {
+                continue;
+            }
+            std::string code;
+            Url sc_url = saved.url;
+            if (sc->has_attr("src")) {
+                std::string_view raw_src = sc->attr("src");
+                if (ascii_istarts_with(raw_src, "blob:")) {
+                    if (!_js.resolve_blob_url(raw_src, code)) continue;
+                } else {
+                    Url su = Url::resolve(saved.url, raw_src);
+                    if (!su.valid) continue;
+                    HttpResponse sres = _http.fetch(su);
+                    if (!sres.ok() || sres.body.empty()) continue;
+                    sc_url = sres.final_url.valid ? sres.final_url : su;
+                    code = sres.body_text();
+                }
+            } else {
+                code = sc->text_content();
+            }
+            if (code.empty()) continue;
+            std::string err;
+            if (!_js.eval_in_iframe(n, code, sc_url.str(), &err) && !err.empty()) {
+                std::fprintf(stderr, "[js-iframe] %s: %s\n", sc_url.str().c_str(), err.c_str());
+            }
+        }
+
+        // Fire iframe DOMContentLoaded, contentWindow load, and <iframe> element load event
+        if (n->iframe_doc && n->iframe_doc->root) {
+            _js.dispatch_event(n->iframe_doc->root.get(), "DOMContentLoaded");
+        }
+        _js.eval_in_iframe(n, "if (document) document.readyState = 'complete';", saved.url.str());
+        _js.dispatch_iframe_window_event(n, "load");
+        _js.dispatch_event(n, "load");
+
+        // Mark dirty so render_dirty_iframes() rasterizes the post-script DOM snapshot
+        if (n->iframe_doc) n->iframe_doc->mark_dirty();
+        _doc->dirty_layout = true;
+        _doc->dirty_paint = true;
+    }
+    render_dirty_iframes();
+}
+
+void Browser::render_dirty_iframes() {
+    if (!_doc || !_doc->root || _iframes.empty()) return;
+    std::unordered_set<uint32_t> live_ids;
+    std::function<void(Node*)> walk = [&](Node* n) {
+        if (!n) return;
+        if (n->is_element() && n->tag == "iframe" && n->iframe_doc && n->iframe_doc->root) {
+            live_ids.insert(n->id);
+            auto it = _iframes.find(n->id);
+            if (it != _iframes.end()) {
+                it->second.doc_keepalive = n->iframe_doc;
+                Document* sdoc = n->iframe_doc.get();
+                if (!n->media_image || !it->second.layout || sdoc->dirty_style || sdoc->dirty_layout || sdoc->dirty_paint || _doc->dirty_paint) {
+                    int iw = it->second.width;
+                    int ih = it->second.height;
+                    if (_layout) {
+                        if (const LayoutBox* ib = _layout->find_box(n)) {
+                            if (ib->border_box.w >= 32.0f) iw = std::clamp(static_cast<int>(ib->border_box.w), 16, 1280);
+                            if (ib->border_box.h >= 32.0f) ih = std::clamp(static_cast<int>(ib->border_box.h), 16, 1024);
+                            it->second.width = iw;
+                            it->second.height = ih;
+                        }
+                    }
+                    MediaEnv menv{static_cast<float>(iw), static_cast<float>(ih), _dpr, is_touch_device()};
+                    StyleMap smap = compute_styles(*sdoc, it->second.sheets, menv);
                     ImageCache simgs;
                     auto slayout = compute_layout(*sdoc, smap, _fonts, simgs, static_cast<float>(iw), static_cast<float>(ih));
                     DisplayList sdl;
                     build_display_list(slayout.get(), sdl);
+                    it->second.layout = std::move(slayout);
                     SoftwareRenderer ssw;
                     ssw.resize(iw, ih);
                     ssw.render(sdl, _fonts);
-
                     auto img = std::make_shared<Image>();
                     img->width = iw;
                     img->height = ih;
                     img->rgba.assign(ssw.pixels(), ssw.pixels() + static_cast<size_t>(iw) * ih * 4);
                     n->media_image = std::move(img);
-                    n->iframe_doc = std::shared_ptr<Document>(std::move(sdoc));
-                    _doc->dirty_layout = true;
+                    sdoc->dirty_style = false;
+                    sdoc->dirty_layout = false;
+                    sdoc->dirty_paint = false;
                     _doc->dirty_paint = true;
                 }
             }
@@ -1252,6 +1503,10 @@ void Browser::load_iframes() {
         for (const auto& ch : n->children) walk(ch.get());
     };
     walk(_doc->root.get());
+    for (auto it = _iframes.begin(); it != _iframes.end();) {
+        if (!live_ids.count(it->first)) it = _iframes.erase(it);
+        else ++it;
+    }
 }
 
 MediaElementPlayer* Browser::ensure_media_player(Node* node) {
@@ -1321,7 +1576,7 @@ void Browser::collect_media_elements() {
 }
 
 bool Browser::tick_media_players(float dt_sec) {
-    if (!_doc || _media_players.empty()) return false;
+    if (!_doc || (_media_players.empty() && _attached_streams.empty())) return false;
     bool any_dirty = false;
     for (auto& kv : _media_players) {
         Node* n = _doc->find_by_node_id(kv.first);
@@ -1332,6 +1587,24 @@ bool Browser::tick_media_players(float dt_sec) {
         }
         if (timeupdate) _js.dispatch_event(n, "timeupdate");
         if (ended) _js.dispatch_event(n, "ended");
+    }
+    for (const auto& kv : _attached_streams) {
+        Node* n = _doc->find_by_node_id(kv.first);
+        if (!n) continue;
+        media::VideoFrame vf;
+        if (_media_session.capture_stream_video_frame(kv.second, vf) && vf.valid()) {
+            if (!n->media_image || n->media_image->width != static_cast<int>(vf.width) ||
+                n->media_image->height != static_cast<int>(vf.height)) {
+                auto img = std::make_shared<Image>();
+                img->width = static_cast<int>(vf.width);
+                img->height = static_cast<int>(vf.height);
+                img->rgba = std::move(vf.rgba);
+                n->media_image = std::move(img);
+            } else {
+                n->media_image->rgba = std::move(vf.rgba);
+            }
+            any_dirty = true;
+        }
     }
     if (any_dirty) {
         _doc->dirty_paint = true;
@@ -1487,6 +1760,7 @@ bool is_focusable_node(const Node* n) {
     if (n->has_attr("disabled") || n->has_attr("hidden")) return false;
     if (n->tag == "input" && ascii_ieq(n->attr("type"), "hidden")) return false;
     if (n->tag == "input" || n->tag == "textarea" || n->tag == "select" || n->tag == "button") return true;
+    if ((n->tag == "video" || n->tag == "audio") && n->has_attr("controls")) return true;
     if (n->tag == "a" && n->has_attr("href")) return true;
     if (n->has_attr("tabindex")) return true;
     if (n->has_attr("contenteditable") && !ascii_ieq(n->attr("contenteditable"), "false")) return true;
@@ -1831,6 +2105,22 @@ void Browser::update_hover(int mx, int my, const InputEvent* src_ev) {
         _js.dispatch_pointer_event(hit, "pointermove", pe_mv);
         _js.dispatch_mouse_event(hit, "mousemove", pe_mv);
     }
+
+    // Live <video>/<audio> seekbar drag-scrubbing while left mouse button is held
+    if (_scrubbing_media && (btns & 1u) && _layout) {
+        if (const LayoutBox* mb = _layout->find_box(_scrubbing_media)) {
+            if (MediaElementPlayer* mp = ensure_media_player(_scrubbing_media)) {
+                if (mp->duration > 0.0) {
+                    const Rect& bb = mb->border_box;
+                    float frac = std::clamp((dx - bb.x - 36.0f) / std::max(16.0f, bb.w - 72.0f), 0.0f, 1.0f);
+                    mp->seek(static_cast<double>(frac) * mp->duration, _scrubbing_media);
+                    _doc->dirty_paint = true;
+                    _dirty_present = true;
+                    _js.dispatch_event(_scrubbing_media, "timeupdate");
+                }
+            }
+        }
+    }
 }
 
 void Browser::handle_mouse_down(const InputEvent& ev) {
@@ -1915,6 +2205,28 @@ void Browser::handle_mouse_down(const InputEvent& ev) {
         if (foc && is_text_editable_input(foc)) {
             position_caret_at(foc, dx, dy);
         }
+        // Start seekbar drag-scrubbing if pressing directly on a media element's controls timeline
+        for (Node* cur = hit; cur; cur = cur->parent) {
+            if (cur->is_element() && (cur->tag == "video" || cur->tag == "audio") && cur->has_attr("controls")) {
+                if (const LayoutBox* mb = _layout->find_box(cur)) {
+                    const Rect& bb = mb->border_box;
+                    const float rel_x = dx - bb.x;
+                    const float bar_h = (cur->tag == "audio") ? bb.h : std::min(34.0f, bb.h);
+                    const float bar_y = bb.y + bb.h - bar_h;
+                    if (dy >= bar_y && dy <= bb.y + bb.h && rel_x >= 34.0f && rel_x <= bb.w - 34.0f) {
+                        if (MediaElementPlayer* mp = ensure_media_player(cur); mp && mp->duration > 0.0) {
+                            _scrubbing_media = cur;
+                            float frac = std::clamp((rel_x - 36.0f) / std::max(16.0f, bb.w - 72.0f), 0.0f, 1.0f);
+                            _js.dispatch_event(cur, "seeking");
+                            mp->seek(static_cast<double>(frac) * mp->duration, cur);
+                            _doc->dirty_paint = true;
+                            _dirty_present = true;
+                        }
+                    }
+                }
+                break;
+            }
+        }
     }
 }
 
@@ -1924,6 +2236,15 @@ void Browser::handle_mouse_up(const InputEvent& ev) {
     const uint32_t bit = (ev.button == 0) ? 1u : (ev.button == 1 ? 2u : 4u);
     _pointer_buttons = ev.buttons_mask ? ev.buttons_mask : (_pointer_buttons & ~bit);
     clear_active_state();
+
+    if (_scrubbing_media && ev.button == 0) {
+        Node* sm = _scrubbing_media;
+        _scrubbing_media = nullptr;
+        _mousedown_node = nullptr;
+        _js.dispatch_event(sm, "seeked");
+        _js.dispatch_event(sm, "timeupdate");
+        return;
+    }
 
     if (!_layout || !_doc) { _mousedown_node = nullptr; return; }
     float dx = 0.0f, dy = 0.0f;
@@ -2499,6 +2820,46 @@ void Browser::handle_key_event(const InputEvent& ev, bool is_down) {
         if (foc->tag == "a" && foc->has_attr("href") && ev.key == KeyCode::Return) {
             activate_element(foc, ev, 0.0f, 0.0f);
             return;
+        }
+
+        if ((foc->tag == "video" || foc->tag == "audio") && foc->has_attr("controls")) {
+            if (MediaElementPlayer* mp = ensure_media_player(foc)) {
+                if (ev.key == KeyCode::Space || ev.key == KeyCode::Return) {
+                    if (mp->paused) {
+                        if (mp->ready_state == 0) load_media_element(foc);
+                        if (!_headless && !_audio.is_open()) _audio.open(48000, 2);
+                        if (mp->play()) {
+                            mp->sync_node_ui(foc);
+                            _doc->dirty_paint = true;
+                            _js.dispatch_event(foc, "play");
+                            _js.dispatch_event(foc, "playing");
+                        }
+                    } else {
+                        mp->pause();
+                        mp->sync_node_ui(foc);
+                        _doc->dirty_paint = true;
+                        _js.dispatch_event(foc, "pause");
+                    }
+                    return;
+                }
+                if ((ev.key == KeyCode::Left || ev.key == KeyCode::Right) && mp->duration > 0.0) {
+                    double delta = (ev.key == KeyCode::Right) ? 5.0 : -5.0;
+                    double target_t = std::clamp(mp->current_time + delta, 0.0, mp->duration);
+                    _js.dispatch_event(foc, "seeking");
+                    mp->seek(target_t, foc);
+                    _doc->dirty_paint = true;
+                    _js.dispatch_event(foc, "seeked");
+                    _js.dispatch_event(foc, "timeupdate");
+                    return;
+                }
+                if (ev.key_name == "m" || ev.key_name == "M") {
+                    mp->muted = !mp->muted;
+                    mp->sync_node_ui(foc);
+                    _doc->dirty_paint = true;
+                    _js.dispatch_event(foc, "volumechange");
+                    return;
+                }
+            }
         }
     }
 

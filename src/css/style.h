@@ -106,6 +106,7 @@ struct ComputedStyle {
     Overflow  overflow = Overflow::Visible;
     ObjectFit object_fit = ObjectFit::Fill;
     bool      visible = true;      // visibility: visible vs hidden
+    bool      pointer_events_none = false; // pointer-events: none (inherited)
     bool      visually_hidden = false; // clip: rect(0,0,0,0) / sr-only
     bool      filter_invert = false;   // CSS filter: invert(1)
     float     filter_opacity = 1.0f;

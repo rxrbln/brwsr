@@ -16,6 +16,7 @@
 #include "html/dom.h"
 #include "js/js_engine.h"
 #include "layout/layout.h"
+#include "media/live_stream.h"
 #include "media/player.h"
 #include "net/http.h"
 #include "platform/platform.h"
@@ -109,6 +110,8 @@ public:
     Node* open_select_node() const { return _open_select; }
     const Url& current_url() const { return _current_url; }
     JsEngine& js_engine() { return _js; }
+    BrowserMediaSession& media_session() { return _media_session; }
+    void click_at(int mx, int my) { handle_click(mx, my); }
     std::string window_title() const;
 
 private:
@@ -129,6 +132,7 @@ private:
     void sync_stylesheets();
     void load_web_fonts();
     void load_iframes();
+    void render_dirty_iframes();
     void collect_visible_images();
     void run_scripts(Node* node);
     void paint_chrome(DisplayList& dl);
@@ -185,6 +189,19 @@ private:
     SoftwareRenderer _sw;
     TileCache  _tiles;
     std::unordered_map<uint32_t, std::unique_ptr<MediaElementPlayer>> _media_players;
+    BrowserMediaSession _media_session;
+    std::unordered_map<uint32_t, std::string> _attached_streams;
+    struct IframeState {
+        std::string loaded_key;
+        Url url;
+        int width = 300;
+        int height = 150;
+        std::vector<Stylesheet> sheets;
+        std::shared_ptr<Document> doc_keepalive;
+        std::unique_ptr<LayoutBox> layout;
+        std::unordered_set<uint32_t> executed_scripts;
+    };
+    std::unordered_map<uint32_t, IframeState> _iframes;
 
     Url _current_url;
     std::vector<Url> _history;
@@ -218,6 +235,7 @@ private:
     Node* _hovered_node = nullptr;
     Node* _active_node = nullptr;
     Node* _mousedown_node = nullptr;
+    Node* _scrubbing_media = nullptr;
     Node* _open_select = nullptr;
     int   _open_select_hover = -1;
     std::string _focus_initial_value;

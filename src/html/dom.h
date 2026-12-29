@@ -135,7 +135,7 @@ struct Document {
     std::vector<Node*> get_elements_by_class(std::string_view cls) const;
     Node* find_by_node_id(uint32_t nid) const;
 
-    void mark_dirty() { dirty_style = dirty_layout = dirty_paint = true; }
+    void mark_dirty();
 };
 
 } // namespace brwsr

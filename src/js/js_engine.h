@@ -67,6 +67,12 @@ public:
     using AudioDecodeHandler = std::function<bool(const uint8_t* data, size_t len, uint32_t& rate, uint32_t& channels, std::vector<float>& pcm)>;
     using AudioPushHandler = std::function<void(const float* pcm, size_t samples, uint32_t rate, uint32_t channels)>;
     using LayoutRectQuery = std::function<bool(Node* n, float& x, float& y, float& w, float& h)>;
+    using EnumerateDevicesHandler = std::function<std::string()>;
+    using CaptureOpenHandler = std::function<bool(std::string_view stream_id, bool want_video, bool want_audio, bool is_screen)>;
+    using AttachStreamHandler = std::function<void(Node* media_node, std::string_view stream_id)>;
+    using RecorderChunkHandler = std::function<bool(std::string_view stream_id, std::string_view mime_type, std::vector<uint8_t>& out_bytes)>;
+    using RtcOfferHandler = std::function<std::string(bool has_audio, bool has_video, bool has_datachannel)>;
+    using RtcAnswerHandler = std::function<std::string(std::string_view remote_sdp)>;
 
     JsEngine();
     ~JsEngine();
@@ -83,6 +89,12 @@ public:
     void set_audio_decode_handler(AudioDecodeHandler fn);
     void set_audio_push_handler(AudioPushHandler fn);
     void set_layout_rect_query(LayoutRectQuery fn);
+    void set_enumerate_devices_handler(EnumerateDevicesHandler fn);
+    void set_capture_open_handler(CaptureOpenHandler fn);
+    void set_attach_stream_handler(AttachStreamHandler fn);
+    void set_recorder_chunk_handler(RecorderChunkHandler fn);
+    void set_rtc_offer_handler(RtcOfferHandler fn);
+    void set_rtc_answer_handler(RtcAnswerHandler fn);
     void attach(Document* doc, const std::string& url, int viewport_w, int viewport_h,
                 float dpr = 1.0f, bool coarse_pointer = false);
     void sync_visual_viewport(float offset_x, float offset_y, float page_x, float page_y,
@@ -91,6 +103,10 @@ public:
     bool eval(std::string_view code, std::string* out_result = nullptr, std::string* out_error = nullptr);
     bool eval_module(std::string_view code, std::string_view module_url,
                      std::string* out_result = nullptr, std::string* out_error = nullptr);
+    bool eval_in_iframe(Node* iframe, std::string_view code, std::string_view base_url,
+                        std::string* out_error = nullptr);
+    bool dispatch_iframe_window_event(Node* iframe, std::string_view event_type);
+    bool resolve_blob_url(std::string_view url, std::string& out_data);
     void set_current_script(Node* script_node);
     bool dispatch_event(Node* target, std::string_view event_type, bool* out_default_prevented = nullptr);
     bool dispatch_mouse_event(Node* target, std::string_view event_type, const DomPointerEvent& info);

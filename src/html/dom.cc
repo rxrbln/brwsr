@@ -270,6 +270,11 @@ Document::Document() {
     root->type = NodeType::Document;
 }
 
+void Document::mark_dirty() {
+    dirty_style = dirty_layout = dirty_paint = true;
+    ++g_dom_gen;
+}
+
 void Document::set_focused(Node* node) {
     if (node == focused_node) return;
     if (focused_node) {
@@ -359,7 +364,11 @@ Node* find_id_rec(Node* n, std::string_view id) {
 }
 
 void index_nid_rec(Node* n, std::unordered_map<uint32_t, Node*>& out) {
+    if (!n) return;
     out[n->id] = n;
+    if (n->shadow_root) index_nid_rec(n->shadow_root.get(), out);
+    if (n->template_content) index_nid_rec(n->template_content.get(), out);
+    if (n->iframe_doc && n->iframe_doc->root) index_nid_rec(n->iframe_doc->root.get(), out);
     for (const auto& ch : n->children) index_nid_rec(ch.get(), out);
 }
 

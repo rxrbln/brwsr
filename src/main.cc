@@ -5,6 +5,7 @@
 #include "browser/browser.h"
 #include "gfx/gl_renderer.h"
 #include "gfx/image.h"
+#include "media/live_stream.h"
 #include "platform/platform.h"
 
 #include <algorithm>
@@ -12,6 +13,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -43,11 +45,24 @@ bool parse_size(const char* s, int& w, int& h) {
     return w >= 64 && h >= 64 && w <= 8192 && h <= 8192;
 }
 
+bool parse_point(const char* s, int& x, int& y) {
+    const char* c = std::strchr(s, ',');
+    if (!c) return false;
+    x = std::atoi(s);
+    y = std::atoi(c + 1);
+    return true;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
     std::string url = "about:home";
     std::string dump_png, dump_ppm, dump_bmp;
+    std::string pre_eval_code, eval_code;
+    std::string stream_rtmp_url;
+    int stream_frames = 0;
+    int tick_frames = 0;
+    std::vector<std::pair<int, int>> clicks;
     int width = 1280, height = 800;
     bool custom_size = false;
     float scroll_x = 0.0f, scroll_y = 0.0f;
@@ -86,6 +101,22 @@ int main(int argc, char** argv) {
             scroll_x = static_cast<float>(std::atof(argv[++i]));
         } else if (std::strcmp(argv[i], "--scroll-y") == 0 && i + 1 < argc) {
             scroll_y = static_cast<float>(std::atof(argv[++i]));
+        } else if (std::strcmp(argv[i], "--click") == 0 && i + 1 < argc) {
+            int cx = 0, cy = 0;
+            if (parse_point(argv[++i], cx, cy)) clicks.emplace_back(cx, cy);
+        } else if (std::strcmp(argv[i], "--tick-frames") == 0 && i + 1 < argc) {
+            tick_frames = std::max(0, std::atoi(argv[++i]));
+        } else if (std::strcmp(argv[i], "--pre-eval") == 0 && i + 1 < argc) {
+            pre_eval_code = argv[++i];
+            headless = true;
+        } else if (std::strcmp(argv[i], "--eval") == 0 && i + 1 < argc) {
+            eval_code = argv[++i];
+            headless = true;
+        } else if (std::strcmp(argv[i], "--stream-rtmp") == 0 && i + 1 < argc) {
+            stream_rtmp_url = argv[++i];
+        } else if (std::strcmp(argv[i], "--stream-frames") == 0 && i + 1 < argc) {
+            stream_frames = std::max(1, std::atoi(argv[++i]));
+            headless = true;
         } else if (std::strcmp(argv[i], "--dump-png") == 0 && i + 1 < argc) {
             dump_png = argv[++i];
             headless = true;
@@ -102,7 +133,7 @@ int main(int argc, char** argv) {
             }
             custom_size = true;
         } else if (std::strcmp(argv[i], "-h") == 0 || std::strcmp(argv[i], "--help") == 0) {
-            std::printf("usage: brwsr [url] [--mobile|--tablet] [--dpr F] [--zoom F] [--size WxH] [--width W] [--height H] [--scroll-x X] [--scroll-y Y] [--sw] [--headless] [--dump-png FILE] [--dump-ppm FILE] [--dump-bmp FILE] [--dump-layout]\n");
+            std::printf("usage: brwsr [url] [--mobile|--tablet] [--dpr F] [--zoom F] [--size WxH] [--width W] [--height H] [--scroll-x X] [--scroll-y Y] [--click X,Y] [--tick-frames N] [--eval JS] [--stream-rtmp rtmp(s)://...] [--stream-frames N] [--sw] [--headless] [--dump-png FILE] [--dump-ppm FILE] [--dump-bmp FILE] [--dump-layout]\n");
             return 0;
         } else if (argv[i][0] != '-') {
             url = argv[i];
@@ -116,12 +147,67 @@ int main(int argc, char** argv) {
         if (zoom_override > 0.0f) browser.set_zoom(zoom_override, false);
         if (scroll_x > 0.0f) browser.set_scroll_x(scroll_x);
         if (scroll_y > 0.0f) browser.set_scroll_y(scroll_y);
+        for (const auto& pt : clicks) {
+            browser.click_at(pt.first, pt.second);
+            browser.tick_frame(false, 1.0f / 60.0f);
+            browser.update();
+        }
+        if (!pre_eval_code.empty()) {
+            std::string res, err;
+            if (!browser.js_engine().eval(pre_eval_code, &res, &err) && !err.empty()) {
+                std::fprintf(stderr, "pre-eval error: %s\n", err.c_str());
+            }
+            browser.tick_frame(false, 1.0f / 60.0f);
+            browser.update();
+        }
+        for (int f = 0; f < tick_frames; ++f) {
+            browser.tick_frame(false, 1.0f / 60.0f);
+            browser.update();
+        }
+        if (!eval_code.empty()) {
+            std::string res, err;
+            if (browser.js_engine().eval(eval_code, &res, &err)) {
+                std::printf("%s\n", res.c_str());
+            } else {
+                std::fprintf(stderr, "eval error: %s\n", err.c_str());
+            }
+        }
         if (dump_layout) {
             int limit = 160;
             dump_layout_rec(browser.layout_root(), 0, limit);
         }
         browser.render_software();
         const auto& sw = browser.software_renderer();
+        if (!stream_rtmp_url.empty()) {
+            brwsr::LiveBroadcaster broadcaster;
+            broadcaster.set_screen_callback([&browser](media::FramebufferView& fb) -> bool {
+                browser.render_software();
+                const auto& r = browser.software_renderer();
+                if (r.width() <= 0 || r.height() <= 0 || !r.pixels()) return false;
+                fb.rgba = r.pixels();
+                fb.width = static_cast<uint32_t>(r.width());
+                fb.height = static_cast<uint32_t>(r.height());
+                fb.stride = fb.width * 4u;
+                return true;
+            });
+            brwsr::LiveStreamConfig cfg;
+            cfg.url = stream_rtmp_url;
+            cfg.width = static_cast<uint32_t>(std::max(64, (width & ~1)));
+            cfg.height = static_cast<uint32_t>(std::max(64, (height & ~1)));
+            cfg.fps = 30;
+            cfg.capture_screen = true;
+            if (!broadcaster.start(cfg)) {
+                std::fprintf(stderr, "brwsr: RTMP stream failed: %s\n", broadcaster.last_error().c_str());
+                return 1;
+            }
+            const int nframes = (stream_frames > 0) ? stream_frames : 30;
+            for (int f = 0; f < nframes; ++f) {
+                browser.tick_frame(false, 1.0f / 30.0f);
+                browser.update();
+                if (!broadcaster.step_capture()) break;
+            }
+            broadcaster.stop();
+        }
         if (!dump_png.empty()) {
             if (!brwsr::write_png(dump_png, sw.width(), sw.height(), sw.pixels())) {
                 std::fprintf(stderr, "brwsr: failed to write %s\n", dump_png.c_str());
@@ -158,6 +244,29 @@ int main(int argc, char** argv) {
     if (zoom_override > 0.0f) browser.set_zoom(zoom_override, false);
     win.set_title(browser.window_title());
 
+    brwsr::LiveBroadcaster live_broadcaster;
+    if (!stream_rtmp_url.empty()) {
+        live_broadcaster.set_screen_callback([&browser](media::FramebufferView& fb) -> bool {
+            browser.render_software();
+            const auto& r = browser.software_renderer();
+            if (r.width() <= 0 || r.height() <= 0 || !r.pixels()) return false;
+            fb.rgba = r.pixels();
+            fb.width = static_cast<uint32_t>(r.width());
+            fb.height = static_cast<uint32_t>(r.height());
+            fb.stride = fb.width * 4u;
+            return true;
+        });
+        brwsr::LiveStreamConfig cfg;
+        cfg.url = stream_rtmp_url;
+        cfg.width = static_cast<uint32_t>(std::max(64, (win.width() & ~1)));
+        cfg.height = static_cast<uint32_t>(std::max(64, (win.height() & ~1)));
+        cfg.fps = 30;
+        cfg.capture_screen = true;
+        if (!live_broadcaster.start(cfg)) {
+            std::fprintf(stderr, "brwsr: RTMP stream failed: %s\n", live_broadcaster.last_error().c_str());
+        }
+    }
+
     std::vector<brwsr::InputEvent> events;
     std::string last_title = browser.window_title();
     bool running = true;
@@ -187,9 +296,13 @@ int main(int argc, char** argv) {
                 win.present_rgba(sw.pixels(), sw.width(), sw.height());
             }
         }
+        if (live_broadcaster.is_live()) {
+            live_broadcaster.step_capture();
+        }
         win.sleep_ms(8);
     }
 
+    live_broadcaster.stop();
     gl.shutdown();
     win.destroy();
     return 0;
