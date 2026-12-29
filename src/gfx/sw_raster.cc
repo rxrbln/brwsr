@@ -21,17 +21,67 @@ struct IClip {
     bool empty() const { return x0 >= x1 || y0 >= y1; }
 };
 
+// Exact division by 255 without hardware divide (valid for all x in 0..65534).
+inline uint8_t div255(uint32_t x) {
+    return static_cast<uint8_t>((x + 1u + (x >> 8)) >> 8);
+}
+
+// Endian-safe byte-order RGBA8 opaque span fill (auto-vectorizes to SSE2/AVX2/NEON/AltiVec).
+inline void fill_span_opaque(uint8_t* dst, int count, uint8_t r, uint8_t g, uint8_t b, uint8_t a) {
+    if (count <= 0) return;
+    const uint8_t px[4] = {r, g, b, a};
+    uint32_t word;
+    std::memcpy(&word, px, 4);
+    int i = 0;
+    for (; i + 4 <= count; i += 4, dst += 16) {
+        std::memcpy(dst + 0,  &word, 4);
+        std::memcpy(dst + 4,  &word, 4);
+        std::memcpy(dst + 8,  &word, 4);
+        std::memcpy(dst + 12, &word, 4);
+    }
+    for (; i < count; ++i, dst += 4) {
+        std::memcpy(dst, &word, 4);
+    }
+}
+
+// Fast division-free solid-color span alpha blend (byte-order RGBA8, big-endian safe).
+inline void blend_span_solid(uint8_t* dst, int count, uint8_t sr, uint8_t sg, uint8_t sb, uint8_t sa) {
+    if (count <= 0 || sa == 0) return;
+    if (sa == 255) {
+        fill_span_opaque(dst, count, sr, sg, sb, 255);
+        return;
+    }
+    const uint32_t a = sa;
+    const uint32_t inv = 255u - a;
+    const uint32_t sr_a = static_cast<uint32_t>(sr) * a + 127u;
+    const uint32_t sg_a = static_cast<uint32_t>(sg) * a + 127u;
+    const uint32_t sb_a = static_cast<uint32_t>(sb) * a + 127u;
+    for (int i = 0; i < count; ++i, dst += 4) {
+        dst[0] = div255(sr_a + static_cast<uint32_t>(dst[0]) * inv);
+        dst[1] = div255(sg_a + static_cast<uint32_t>(dst[1]) * inv);
+        dst[2] = div255(sb_a + static_cast<uint32_t>(dst[2]) * inv);
+        dst[3] = 255;
+    }
+}
+
 inline void blend_px(uint8_t* dst, uint8_t sr, uint8_t sg, uint8_t sb, uint8_t sa) {
     if (sa == 0) return;
     if (sa == 255) {
         dst[0] = sr; dst[1] = sg; dst[2] = sb; dst[3] = 255;
         return;
     }
-    uint32_t a = sa, inv = 255u - a;
-    dst[0] = static_cast<uint8_t>((sr * a + dst[0] * inv + 127u) / 255u);
-    dst[1] = static_cast<uint8_t>((sg * a + dst[1] * inv + 127u) / 255u);
-    dst[2] = static_cast<uint8_t>((sb * a + dst[2] * inv + 127u) / 255u);
+    const uint32_t a = sa;
+    const uint32_t inv = 255u - a;
+    dst[0] = div255(static_cast<uint32_t>(sr) * a + static_cast<uint32_t>(dst[0]) * inv + 127u);
+    dst[1] = div255(static_cast<uint32_t>(sg) * a + static_cast<uint32_t>(dst[1]) * inv + 127u);
+    dst[2] = div255(static_cast<uint32_t>(sb) * a + static_cast<uint32_t>(dst[2]) * inv + 127u);
     dst[3] = 255;
+}
+
+inline void clear_rows(uint8_t* fb, int w, int y0, int y1, Color c) {
+    for (int y = y0; y < y1; ++y) {
+        fill_span_opaque(fb + static_cast<size_t>(y) * w * 4, w, c.r, c.g, c.b, 255);
+    }
 }
 
 // Signed distance to axis-aligned rounded box centered at origin with half-extents (hx, hy) and corner radius r
@@ -54,16 +104,14 @@ void draw_fill_rect(uint8_t* fb, int w, const IClip& clip, Rect r, Color c, floa
 
     float rad = std::clamp(radius, 0.0f, std::min(r.w, r.h) * 0.5f);
     if (rad < 0.5f) {
-        // Fast path for non-rounded rect
-        for (int y = y0; y < y1; ++y) {
-            uint8_t* row = fb + (static_cast<size_t>(y) * w + x0) * 4;
-            if (a == 255) {
-                for (int x = x0; x < x1; ++x, row += 4) {
-                    row[0] = c.r; row[1] = c.g; row[2] = c.b; row[3] = 255;
-                }
-            } else {
-                for (int x = x0; x < x1; ++x, row += 4)
-                    blend_px(row, c.r, c.g, c.b, a);
+        const int span = x1 - x0;
+        if (a == 255) {
+            for (int y = y0; y < y1; ++y) {
+                fill_span_opaque(fb + (static_cast<size_t>(y) * w + x0) * 4, span, c.r, c.g, c.b, 255);
+            }
+        } else {
+            for (int y = y0; y < y1; ++y) {
+                blend_span_solid(fb + (static_cast<size_t>(y) * w + x0) * 4, span, c.r, c.g, c.b, a);
             }
         }
         return;
@@ -87,9 +135,10 @@ void draw_fill_rect(uint8_t* fb, int w, const IClip& clip, Rect r, Color c, floa
     }
 }
 
-void draw_shadow_rect(uint8_t* fb, int w, const IClip& clip, const DrawCmd& cmd) {
+void draw_shadow_rect(uint8_t* fb, int w, const IClip& clip, const DrawCmd& cmd, float shift_y) {
     float blur = std::max(1.0f, cmd.blur);
     Rect r = cmd.rect;
+    r.y += shift_y;
     int pad = static_cast<int>(std::ceil(blur * 1.5f));
     int x0 = std::max(clip.x0, static_cast<int>(std::floor(r.x)) - pad);
     int y0 = std::max(clip.y0, static_cast<int>(std::floor(r.y)) - pad);
@@ -117,8 +166,9 @@ void draw_shadow_rect(uint8_t* fb, int w, const IClip& clip, const DrawCmd& cmd)
     }
 }
 
-void draw_border_rect(uint8_t* fb, int w, const IClip& clip, const DrawCmd& cmd) {
+void draw_border_rect(uint8_t* fb, int w, const IClip& clip, const DrawCmd& cmd, float shift_y) {
     Rect r = cmd.rect;
+    r.y += shift_y;
     float rad = std::clamp(cmd.radius, 0.0f, std::min(r.w, r.h) * 0.5f);
     if (rad < 0.5f) {
         if (cmd.bt > 0) draw_fill_rect(fb, w, clip, {r.x, r.y, r.w, cmd.bt}, cmd.ct, 0, cmd.opacity);
@@ -137,6 +187,8 @@ void draw_border_rect(uint8_t* fb, int w, const IClip& clip, const DrawCmd& cmd)
     int y0 = std::max(clip.y0, static_cast<int>(std::floor(r.y)));
     int x1 = std::min(clip.x1, static_cast<int>(std::ceil(r.x + r.w)));
     int y1 = std::min(clip.y1, static_cast<int>(std::ceil(r.y + r.h)));
+    if (x0 >= x1 || y0 >= y1) return;
+
     float cx = r.x + r.w * 0.5f, cy = r.y + r.h * 0.5f;
     float hx = r.w * 0.5f, hy = r.h * 0.5f;
     float ihx = std::max(0.0f, hx - bw), ihy = std::max(0.0f, hy - bw);
@@ -157,44 +209,63 @@ void draw_border_rect(uint8_t* fb, int w, const IClip& clip, const DrawCmd& cmd)
     }
 }
 
-void draw_text(uint8_t* fb, int w, const IClip& clip, const DrawCmd& cmd, FontEngine& fonts) {
+void draw_text(uint8_t* fb, int w, const IClip& clip, const DrawCmd& cmd, FontEngine& fonts, float shift_y) {
+    uint8_t text_a = clamp_u8(static_cast<float>(cmd.color.a) * cmd.opacity);
+    if (text_a == 0 || cmd.text.empty()) return;
+
+    Rect r = cmd.rect;
+    r.y += shift_y;
+
     FontMetrics fm = fonts.metrics(cmd.font_family, cmd.font_size, cmd.font_weight, cmd.font_italic);
-    float pen_x = cmd.rect.x;
-    float baseline = cmd.rect.y + (cmd.rect.h - (fm.ascent + fm.descent)) * 0.5f + fm.ascent;
-    float op = cmd.opacity * (static_cast<float>(cmd.color.a) / 255.0f);
-    if (op <= 0.0f) return;
+    float pen_x = r.x;
+    float baseline = r.y + (r.h - (fm.ascent + fm.descent)) * 0.5f + fm.ascent;
+    const int baseline_i = static_cast<int>(std::round(baseline));
 
     utf8::decode(cmd.text.data(), cmd.text.size(), [&](uint32_t cp) {
         if (cp == utf8::kInvalid) cp = utf8::kReplacement;
         const GlyphBitmap& g = fonts.glyph(cp, cmd.font_family, cmd.font_size, cmd.font_weight, cmd.font_italic);
-        int gx = static_cast<int>(std::round(pen_x)) + g.bearing_x;
-        int gy = static_cast<int>(std::round(baseline)) - g.bearing_y;
+        const int gx = static_cast<int>(std::round(pen_x)) + g.bearing_x;
+        const int gy = baseline_i - g.bearing_y;
 
-        for (int row = 0; row < g.height; ++row) {
-            int dy = gy + row;
-            if (dy < clip.y0 || dy >= clip.y1) continue;
-            for (int col = 0; col < g.width; ++col) {
-                int dx = gx + col;
-                if (dx < clip.x0 || dx >= clip.x1) continue;
-                uint8_t cov = g.alpha[static_cast<size_t>(row) * g.width + col];
-                if (!cov) continue;
-                uint8_t sa = clamp_u8(static_cast<float>(cov) * op);
-                blend_px(fb + (static_cast<size_t>(dy) * w + dx) * 4, cmd.color.r, cmd.color.g, cmd.color.b, sa);
+        if (g.width > 0 && g.height > 0 && !g.alpha.empty()) {
+            const int row0 = std::max(0, clip.y0 - gy);
+            const int row1 = std::min(g.height, clip.y1 - gy);
+            const int col0 = std::max(0, clip.x0 - gx);
+            const int col1 = std::min(g.width, clip.x1 - gx);
+            for (int row = row0; row < row1; ++row) {
+                const uint8_t* src = g.alpha.data() + static_cast<size_t>(row) * g.width + col0;
+                uint8_t* dst = fb + (static_cast<size_t>(gy + row) * w + (gx + col0)) * 4;
+                if (text_a == 255) {
+                    for (int col = col0; col < col1; ++col, ++src, dst += 4) {
+                        uint8_t cov = *src;
+                        if (cov) blend_px(dst, cmd.color.r, cmd.color.g, cmd.color.b, cov);
+                    }
+                } else {
+                    for (int col = col0; col < col1; ++col, ++src, dst += 4) {
+                        uint8_t cov = *src;
+                        if (cov) {
+                            uint8_t sa = div255(static_cast<uint32_t>(cov) * text_a + 127u);
+                            if (sa) blend_px(dst, cmd.color.r, cmd.color.g, cmd.color.b, sa);
+                        }
+                    }
+                }
             }
         }
         pen_x += g.advance;
     });
 
     if (cmd.underline)
-        draw_fill_rect(fb, w, clip, {cmd.rect.x, baseline + 2.0f, pen_x - cmd.rect.x, 1.0f}, cmd.color, 0, cmd.opacity);
+        draw_fill_rect(fb, w, clip, {r.x, baseline + 2.0f, pen_x - r.x, 1.0f}, cmd.color, 0, cmd.opacity);
     if (cmd.line_through)
-        draw_fill_rect(fb, w, clip, {cmd.rect.x, baseline - fm.ascent * 0.35f, pen_x - cmd.rect.x, 1.0f}, cmd.color, 0, cmd.opacity);
+        draw_fill_rect(fb, w, clip, {r.x, baseline - fm.ascent * 0.35f, pen_x - r.x, 1.0f}, cmd.color, 0, cmd.opacity);
 }
 
-void draw_image(uint8_t* fb, int w, const IClip& clip, const DrawCmd& cmd) {
+void draw_image(uint8_t* fb, int w, const IClip& clip, const DrawCmd& cmd, float shift_y) {
     if (!cmd.image || !cmd.image->valid() || cmd.rect.empty()) return;
     const Image& img = *cmd.image;
     Rect dst_r = cmd.rect;
+    dst_r.y += shift_y;
+
     float u0 = 0.0f, v0 = 0.0f, u1 = 1.0f, v1 = 1.0f;
     float src_ar = static_cast<float>(img.width) / static_cast<float>(std::max(1, img.height));
     float dst_ar = dst_r.w / std::max(0.001f, dst_r.h);
@@ -229,6 +300,8 @@ void draw_image(uint8_t* fb, int w, const IClip& clip, const DrawCmd& cmd) {
     float rad = std::clamp(cmd.radius, 0.0f, std::min(dst_r.w, dst_r.h) * 0.5f);
     float cx = dst_r.x + dst_r.w * 0.5f, cy = dst_r.y + dst_r.h * 0.5f;
     float hx = dst_r.w * 0.5f, hy = dst_r.h * 0.5f;
+    const uint8_t op_u8 = clamp_u8(cmd.opacity * 255.0f);
+    if (op_u8 == 0) return;
 
     for (int y = y0; y < y1; ++y) {
         float tv = (static_cast<float>(y) + 0.5f - dst_r.y) / dst_r.h;
@@ -236,6 +309,7 @@ void draw_image(uint8_t* fb, int w, const IClip& clip, const DrawCmd& cmd) {
         int sy = std::clamp(static_cast<int>(v * img.height), 0, img.height - 1);
         float py = (static_cast<float>(y) + 0.5f) - cy;
         uint8_t* dst = fb + (static_cast<size_t>(y) * w + x0) * 4;
+        const uint8_t* img_row = img.rgba.data() + static_cast<size_t>(sy) * img.width * 4;
         for (int x = x0; x < x1; ++x, dst += 4) {
             float cov = 1.0f;
             if (rad >= 0.5f) {
@@ -246,8 +320,86 @@ void draw_image(uint8_t* fb, int w, const IClip& clip, const DrawCmd& cmd) {
             float tu = (static_cast<float>(x) + 0.5f - dst_r.x) / dst_r.w;
             float u = u0 + tu * (u1 - u0);
             int sx = std::clamp(static_cast<int>(u * img.width), 0, img.width - 1);
-            const uint8_t* s = img.rgba.data() + (static_cast<size_t>(sy) * img.width + sx) * 4;
-            blend_px(dst, s[0], s[1], s[2], clamp_u8(static_cast<float>(s[3]) * cmd.opacity * cov));
+            const uint8_t* s = img_row + static_cast<size_t>(sx) * 4;
+            uint8_t sa;
+            if (rad >= 0.5f && cov < 1.0f) {
+                sa = clamp_u8(static_cast<float>(s[3]) * cmd.opacity * cov);
+            } else if (op_u8 == 255) {
+                sa = s[3];
+            } else {
+                sa = div255(static_cast<uint32_t>(s[3]) * op_u8 + 127u);
+            }
+            blend_px(dst, s[0], s[1], s[2], sa);
+        }
+    }
+}
+
+void render_cmds(const std::vector<DrawCmd>& cmds, FontEngine& fonts,
+                 uint8_t* fb, int w, int h, float shift_y, const IClip& initial_clip) {
+    if (cmds.empty() || w <= 0 || h <= 0) return;
+
+    std::vector<IClip> clips;
+    clips.reserve(16);
+    clips.push_back(initial_clip.intersect({0, 0, w, h}));
+
+    for (const auto& cmd : cmds) {
+        const IClip& c = clips.back();
+        switch (cmd.op) {
+        case DrawOp::PushClip: {
+            IClip nc{static_cast<int>(std::floor(cmd.rect.x)),
+                     static_cast<int>(std::floor(cmd.rect.y + shift_y)),
+                     static_cast<int>(std::ceil(cmd.rect.x + cmd.rect.w)),
+                     static_cast<int>(std::ceil(cmd.rect.y + shift_y + cmd.rect.h))};
+            clips.push_back(c.intersect(nc));
+            break;
+        }
+        case DrawOp::PopClip:
+            if (clips.size() > 1) clips.pop_back();
+            break;
+        case DrawOp::ShadowRect: {
+            if (c.empty()) break;
+            float blur = std::max(1.0f, cmd.blur);
+            float pad = std::ceil(blur * 1.5f);
+            float y0 = cmd.rect.y + shift_y - pad;
+            float y1 = cmd.rect.y + shift_y + cmd.rect.h + pad;
+            if (y1 <= static_cast<float>(c.y0) || y0 >= static_cast<float>(c.y1)) break;
+            draw_shadow_rect(fb, w, c, cmd, shift_y);
+            break;
+        }
+        case DrawOp::FillRect: {
+            if (c.empty()) break;
+            float y0 = cmd.rect.y + shift_y;
+            float y1 = y0 + cmd.rect.h;
+            if (y1 <= static_cast<float>(c.y0) || y0 >= static_cast<float>(c.y1)) break;
+            Rect r{cmd.rect.x, y0, cmd.rect.w, cmd.rect.h};
+            draw_fill_rect(fb, w, c, r, cmd.color, cmd.radius, cmd.opacity);
+            break;
+        }
+        case DrawOp::BorderRect: {
+            if (c.empty()) break;
+            float y0 = cmd.rect.y + shift_y;
+            float y1 = y0 + cmd.rect.h;
+            if (y1 <= static_cast<float>(c.y0) || y0 >= static_cast<float>(c.y1)) break;
+            draw_border_rect(fb, w, c, cmd, shift_y);
+            break;
+        }
+        case DrawOp::Text: {
+            if (c.empty()) break;
+            float pad = std::max(8.0f, cmd.font_size * 0.75f);
+            float y0 = cmd.rect.y + shift_y - pad;
+            float y1 = cmd.rect.y + shift_y + cmd.rect.h + pad;
+            if (y1 <= static_cast<float>(c.y0) || y0 >= static_cast<float>(c.y1)) break;
+            draw_text(fb, w, c, cmd, fonts, shift_y);
+            break;
+        }
+        case DrawOp::Image: {
+            if (c.empty()) break;
+            float y0 = cmd.rect.y + shift_y;
+            float y1 = y0 + cmd.rect.h;
+            if (y1 <= static_cast<float>(c.y0) || y0 >= static_cast<float>(c.y1)) break;
+            draw_image(fb, w, c, cmd, shift_y);
+            break;
+        }
         }
     }
 }
@@ -260,51 +412,71 @@ void SoftwareRenderer::resize(int width, int height) {
     _fb.assign(static_cast<size_t>(_w) * _h * 4, 255);
 }
 
+void SoftwareRenderer::render_band(const DisplayList& dl, FontEngine& fonts,
+                                   uint8_t* dst_rgba, int dst_w, int dst_h, float origin_y) {
+    if (!dst_rgba || dst_w <= 0 || dst_h <= 0) return;
+    clear_rows(dst_rgba, dst_w, 0, dst_h, dl.clear_color);
+    render_cmds(dl.cmds, fonts, dst_rgba, dst_w, dst_h, -origin_y, {0, 0, dst_w, dst_h});
+}
+
 void SoftwareRenderer::render(const DisplayList& dl, FontEngine& fonts) {
     if (_w <= 0 || _h <= 0) return;
+    clear_rows(_fb.data(), _w, 0, _h, dl.clear_color);
+    const IClip full{0, 0, _w, _h};
+    render_cmds(dl.cmds, fonts, _fb.data(), _w, _h, 0.0f, full);
+    render_cmds(dl.fixed_cmds, fonts, _fb.data(), _w, _h, 0.0f, full);
+    render_cmds(dl.chrome_cmds, fonts, _fb.data(), _w, _h, 0.0f, full);
+}
 
-    // Clear framebuffer
-    for (size_t i = 0, n = static_cast<size_t>(_w) * _h; i < n; ++i) {
-        _fb[i * 4 + 0] = dl.clear_color.r;
-        _fb[i * 4 + 1] = dl.clear_color.g;
-        _fb[i * 4 + 2] = dl.clear_color.b;
-        _fb[i * 4 + 3] = 255;
+void SoftwareRenderer::render_tiled(TileCache& cache, const DisplayList& dl, FontEngine& fonts,
+                                    float scroll_y, float chrome_y, int scroll_dir) {
+    if (_w <= 0 || _h <= 0) return;
+
+    const int page_y0 = std::clamp(static_cast<int>(std::round(chrome_y)), 0, _h);
+    const int page_h = _h - page_y0;
+
+    if (page_y0 > 0) {
+        clear_rows(_fb.data(), _w, 0, page_y0, dl.clear_color);
     }
 
-    std::vector<IClip> clips;
-    clips.push_back({0, 0, _w, _h});
+    if (page_h > 0) {
+        cache.prepare(dl, fonts, _w, scroll_y, static_cast<float>(page_h), scroll_dir, 1);
 
-    for (const auto& cmd : dl.cmds) {
-        const IClip& c = clips.back();
-        switch (cmd.op) {
-        case DrawOp::PushClip: {
-            IClip nc{static_cast<int>(std::floor(cmd.rect.x)),
-                     static_cast<int>(std::floor(cmd.rect.y)),
-                     static_cast<int>(std::ceil(cmd.rect.x + cmd.rect.w)),
-                     static_cast<int>(std::ceil(cmd.rect.y + cmd.rect.h))};
-            clips.push_back(c.intersect(nc));
-            break;
+        const int iscroll = static_cast<int>(std::round(scroll_y));
+        const size_t row_bytes = static_cast<size_t>(_w) * 4;
+        int screen_y = page_y0;
+
+        while (screen_y < _h) {
+            const int doc_y = iscroll + (screen_y - page_y0);
+            if (doc_y < 0) {
+                const int fill_rows = std::min(-doc_y, _h - screen_y);
+                clear_rows(_fb.data(), _w, screen_y, screen_y + fill_rows, dl.clear_color);
+                screen_y += fill_rows;
+                continue;
+            }
+
+            const int tile_idx = doc_y / TileCache::kTileHeight;
+            const int tile_row = doc_y - tile_idx * TileCache::kTileHeight;
+            const SurfaceTile* tile = cache.find_tile(tile_idx, dl.generation, _w);
+
+            if (tile && tile->width == _w && tile_row < tile->height &&
+                tile->rgba.size() >= static_cast<size_t>(tile->height) * row_bytes) {
+                const int copy_rows = std::min(tile->height - tile_row, _h - screen_y);
+                const uint8_t* src = tile->rgba.data() + static_cast<size_t>(tile_row) * row_bytes;
+                uint8_t* dst = _fb.data() + static_cast<size_t>(screen_y) * row_bytes;
+                std::memcpy(dst, src, static_cast<size_t>(copy_rows) * row_bytes);
+                screen_y += copy_rows;
+            } else {
+                const int fill_rows = std::min(TileCache::kTileHeight - tile_row, _h - screen_y);
+                clear_rows(_fb.data(), _w, screen_y, screen_y + fill_rows, dl.clear_color);
+                screen_y += fill_rows;
+            }
         }
-        case DrawOp::PopClip:
-            if (clips.size() > 1) clips.pop_back();
-            break;
-        case DrawOp::ShadowRect:
-            if (!c.empty()) draw_shadow_rect(_fb.data(), _w, c, cmd);
-            break;
-        case DrawOp::FillRect:
-            if (!c.empty()) draw_fill_rect(_fb.data(), _w, c, cmd.rect, cmd.color, cmd.radius, cmd.opacity);
-            break;
-        case DrawOp::BorderRect:
-            if (!c.empty()) draw_border_rect(_fb.data(), _w, c, cmd);
-            break;
-        case DrawOp::Text:
-            if (!c.empty()) draw_text(_fb.data(), _w, c, cmd, fonts);
-            break;
-        case DrawOp::Image:
-            if (!c.empty()) draw_image(_fb.data(), _w, c, cmd);
-            break;
-        }
+
+        render_cmds(dl.fixed_cmds, fonts, _fb.data(), _w, _h, chrome_y, {0, page_y0, _w, _h});
     }
+
+    render_cmds(dl.chrome_cmds, fonts, _fb.data(), _w, _h, 0.0f, {0, 0, _w, _h});
 }
 
 } // namespace brwsr

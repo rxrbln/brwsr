@@ -8,6 +8,7 @@
 #include "html/parser.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <unordered_set>
 
@@ -101,9 +102,14 @@ bool Browser::load_html(std::string_view html, const Url& base_url) {
     _current_url = base_url;
     _url_input = base_url.str();
     _scroll_y = 0.0f;
+    _target_scroll_y = 0.0f;
+    _scroll_dir = 1;
     _hovered_node = nullptr;
     _author_sheets.clear();
     _images.clear();
+    _tiles.clear();
+    _dirty_chrome = true;
+    _dirty_present = true;
 
     _doc = parse_html(html);
     if (!_doc) return false;
@@ -300,6 +306,8 @@ void Browser::resize(int width, int height) {
     _w = std::max(1, width);
     _h = std::max(1, height);
     _sw.resize(_w, _h);
+    _dirty_chrome = true;
+    _dirty_present = true;
     if (_doc) _doc->mark_dirty();
 }
 
@@ -307,6 +315,61 @@ void Browser::clamp_scroll() {
     float view_h = _headless ? static_cast<float>(_h) : std::max(1.0f, static_cast<float>(_h) - kChromeHeight);
     float max_scroll = std::max(0.0f, _content_h - view_h);
     _scroll_y = std::clamp(_scroll_y, 0.0f, max_scroll);
+    _target_scroll_y = std::clamp(_target_scroll_y, 0.0f, max_scroll);
+}
+
+void Browser::set_scroll_y(float y) {
+    float prev = _scroll_y;
+    if (y > prev) _scroll_dir = 1;
+    else if (y < prev) _scroll_dir = -1;
+    _scroll_y = y;
+    _target_scroll_y = y;
+    clamp_scroll();
+    if (_scroll_y != prev) _dirty_present = true;
+}
+
+void Browser::scroll_by(float dy, bool smooth) {
+    if (dy > 0.0f) _scroll_dir = 1;
+    else if (dy < 0.0f) _scroll_dir = -1;
+    float prev_target = _target_scroll_y;
+    _target_scroll_y += dy;
+    if (!smooth) _scroll_y = _target_scroll_y;
+    clamp_scroll();
+    if (_target_scroll_y != prev_target || !smooth) _dirty_present = true;
+}
+
+bool Browser::needs_redraw() const {
+    if (_dirty_present || _dirty_chrome) return true;
+    if (_doc && (_doc->dirty_style || _doc->dirty_layout || _doc->dirty_paint)) return true;
+    if (std::fabs(_target_scroll_y - _scroll_y) >= 0.25f) return true;
+    return false;
+}
+
+bool Browser::tick_frame(bool allow_idle_prerender) {
+    _js.tick_timers();
+    float diff = _target_scroll_y - _scroll_y;
+    if (std::fabs(diff) >= 0.25f) {
+        // Exponential ease-out toward target scroll for crisp 60-120fps momentum scrolling
+        float step = diff * 0.30f;
+        if (std::fabs(step) < 0.5f) step = (diff > 0.0f) ? 0.5f : -0.5f;
+        if (std::fabs(step) >= std::fabs(diff)) _scroll_y = _target_scroll_y;
+        else _scroll_y += step;
+        clamp_scroll();
+        _dirty_present = true;
+    } else if (_scroll_y != _target_scroll_y) {
+        _scroll_y = _target_scroll_y;
+        _dirty_present = true;
+    }
+
+    if (needs_redraw()) return true;
+
+    // While idle, pre-render 1 off-screen overscan tile per frame so future scrolling is instant
+    if (allow_idle_prerender && _doc && _dl.generation > 0) {
+        const float chrome_y = _headless ? 0.0f : kChromeHeight;
+        const float page_h = std::max(1.0f, static_cast<float>(_h) - chrome_y);
+        _tiles.prerender_one_overscan(_dl, _fonts, _w, _scroll_y, page_h, _scroll_dir);
+    }
+    return false;
 }
 
 void Browser::update() {
@@ -352,23 +415,26 @@ void Browser::update() {
         _doc->dirty_paint = true;
     }
     if (_doc->dirty_paint) {
-        _dl.clear();
-        if (!_headless) _dl.push_clip({0, chrome_y, static_cast<float>(_w), page_h});
-        build_display_list(_layout.get(), _dl, _scroll_y, chrome_y);
-        if (!_headless) {
-            _dl.pop_clip();
-            paint_chrome(_dl);
-        }
+        // Build viewport-independent DisplayList ONCE per layout/style change (never on scroll!)
+        build_display_list(_layout.get(), _dl);
         _doc->dirty_paint = false;
+        _dirty_present = true;
+    }
+    if (_dirty_chrome) {
+        _dl.chrome_cmds.clear();
+        if (!_headless) paint_chrome(_dl);
+        _dirty_chrome = false;
+        _dirty_present = true;
     }
 }
 
 void Browser::paint_chrome(DisplayList& dl) {
-    dl.fill_rect({0, 0, static_cast<float>(_w), kChromeHeight}, Color::rgb(15, 23, 42));
-    dl.fill_rect({0, kChromeHeight - 1.0f, static_cast<float>(_w), 1.0f}, Color::rgb(51, 65, 85));
+    auto& dst = dl.chrome_cmds;
+    DisplayList::fill_rect_into(dst, {0, 0, static_cast<float>(_w), kChromeHeight}, Color::rgb(15, 23, 42));
+    DisplayList::fill_rect_into(dst, {0, kChromeHeight - 1.0f, static_cast<float>(_w), 1.0f}, Color::rgb(51, 65, 85));
 
     auto draw_btn = [&](float x, const char* label, bool enabled) {
-        dl.fill_rect({x, 8, 28, 28}, Color::rgb(30, 41, 59), 6.0f);
+        DisplayList::fill_rect_into(dst, {x, 8, 28, 28}, Color::rgb(30, 41, 59), 6.0f);
         DrawCmd t;
         t.op = DrawOp::Text;
         t.rect = {x + 8, 8, 20, 28};
@@ -376,7 +442,7 @@ void Browser::paint_chrome(DisplayList& dl) {
         t.color = enabled ? Color::rgb(226, 232, 240) : Color::rgb(100, 116, 139);
         t.font_size = 15.0f;
         t.font_weight = 700;
-        dl.cmds.push_back(std::move(t));
+        dst.push_back(std::move(t));
     };
 
     draw_btn(8, "<", _history_idx > 0);
@@ -385,7 +451,7 @@ void Browser::paint_chrome(DisplayList& dl) {
 
     float bar_x = 114.0f;
     float bar_w = std::max(80.0f, static_cast<float>(_w) - bar_x - 12.0f);
-    dl.fill_rect({bar_x, 8, bar_w, 28}, Color::rgb(30, 41, 59), 6.0f);
+    DisplayList::fill_rect_into(dst, {bar_x, 8, bar_w, 28}, Color::rgb(30, 41, 59), 6.0f);
     if (_url_focused) {
         DrawCmd b;
         b.op = DrawOp::BorderRect;
@@ -393,10 +459,10 @@ void Browser::paint_chrome(DisplayList& dl) {
         b.radius = 6.0f;
         b.bt = b.br = b.bb = b.bl = 1.5f;
         b.ct = b.cr = b.cb = b.cl = Color::rgb(56, 189, 248);
-        dl.cmds.push_back(std::move(b));
+        dst.push_back(std::move(b));
     }
 
-    dl.push_clip({bar_x + 8, 8, bar_w - 16, 28});
+    DisplayList::push_clip_into(dst, {bar_x + 8, 8, bar_w - 16, 28});
     DrawCmd ut;
     ut.op = DrawOp::Text;
     ut.rect = {bar_x + 10, 8, bar_w - 20, 28};
@@ -404,8 +470,8 @@ void Browser::paint_chrome(DisplayList& dl) {
     ut.color = Color::rgb(241, 245, 249);
     ut.font_size = 13.0f;
     ut.font_family = FontFamily::Mono;
-    dl.cmds.push_back(std::move(ut));
-    dl.pop_clip();
+    dst.push_back(std::move(ut));
+    DisplayList::pop_clip_into(dst);
 }
 
 void Browser::update_hover(int mx, int my) {
@@ -424,12 +490,12 @@ void Browser::update_hover(int mx, int my) {
 
 void Browser::handle_click(int mx, int my) {
     if (!_headless && my < kChromeHeight) {
-        if (mx >= 8 && mx < 36) { _url_focused = false; go_back(); return; }
-        if (mx >= 42 && mx < 70) { _url_focused = false; go_forward(); return; }
-        if (mx >= 76 && mx < 104) { _url_focused = false; reload(); return; }
-        if (mx >= 114) { _url_focused = true; if (_doc) _doc->dirty_paint = true; return; }
+        if (mx >= 8 && mx < 36) { _url_focused = false; _dirty_chrome = true; go_back(); return; }
+        if (mx >= 42 && mx < 70) { _url_focused = false; _dirty_chrome = true; go_forward(); return; }
+        if (mx >= 76 && mx < 104) { _url_focused = false; _dirty_chrome = true; reload(); return; }
+        if (mx >= 114) { _url_focused = true; _dirty_chrome = true; return; }
     }
-    _url_focused = false;
+    if (_url_focused) { _url_focused = false; _dirty_chrome = true; }
     if (!_layout || !_doc) return;
     float chrome_y = _headless ? 0.0f : kChromeHeight;
     Node* hit = const_cast<Node*>(_layout->hit_test(static_cast<float>(mx), static_cast<float>(my) - chrome_y + _scroll_y));
@@ -460,20 +526,19 @@ bool Browser::handle_event(const InputEvent& ev) {
         if (ev.button == 0) handle_click(ev.x, ev.y);
         break;
     case EventType::MouseWheel:
-        _scroll_y -= static_cast<float>(ev.wheel_y) * 48.0f;
-        clamp_scroll();
-        if (_doc) _doc->dirty_paint = true;
+        // Smooth scrolling: never rebuilds DisplayList, just eases scroll_y over pre-rendered tiles!
+        scroll_by(-static_cast<float>(ev.wheel_y) * 96.0f, true);
         break;
     case EventType::TextInput:
         if (_url_focused) {
             _url_input += ev.text;
-            if (_doc) _doc->dirty_paint = true;
+            _dirty_chrome = true;
         }
         break;
     case EventType::KeyDown:
         if (ev.ctrl && ev.key == KeyCode::CharL) {
             _url_focused = true;
-            if (_doc) _doc->dirty_paint = true;
+            _dirty_chrome = true;
         } else if (ev.key == KeyCode::F5) {
             reload();
         } else if (ev.alt && ev.key == KeyCode::Left) {
@@ -483,22 +548,23 @@ bool Browser::handle_event(const InputEvent& ev) {
         } else if (_url_focused) {
             if (ev.key == KeyCode::Backspace && !_url_input.empty()) {
                 _url_input.pop_back();
-                if (_doc) _doc->dirty_paint = true;
+                _dirty_chrome = true;
             } else if (ev.key == KeyCode::Return) {
                 _url_focused = false;
+                _dirty_chrome = true;
                 navigate(_url_input, true);
             } else if (ev.key == KeyCode::Escape) {
                 _url_focused = false;
                 _url_input = _current_url.str();
-                if (_doc) _doc->dirty_paint = true;
+                _dirty_chrome = true;
             }
         } else {
-            if (ev.key == KeyCode::Down) { _scroll_y += 40.0f; clamp_scroll(); if (_doc) _doc->dirty_paint = true; }
-            else if (ev.key == KeyCode::Up) { _scroll_y -= 40.0f; clamp_scroll(); if (_doc) _doc->dirty_paint = true; }
-            else if (ev.key == KeyCode::PageDown) { _scroll_y += static_cast<float>(_h) * 0.8f; clamp_scroll(); if (_doc) _doc->dirty_paint = true; }
-            else if (ev.key == KeyCode::PageUp) { _scroll_y -= static_cast<float>(_h) * 0.8f; clamp_scroll(); if (_doc) _doc->dirty_paint = true; }
-            else if (ev.key == KeyCode::Home) { _scroll_y = 0.0f; if (_doc) _doc->dirty_paint = true; }
-            else if (ev.key == KeyCode::End) { _scroll_y = _content_h; clamp_scroll(); if (_doc) _doc->dirty_paint = true; }
+            if (ev.key == KeyCode::Down) scroll_by(72.0f, true);
+            else if (ev.key == KeyCode::Up) scroll_by(-72.0f, true);
+            else if (ev.key == KeyCode::PageDown) scroll_by(static_cast<float>(_h) * 0.85f, true);
+            else if (ev.key == KeyCode::PageUp) scroll_by(-static_cast<float>(_h) * 0.85f, true);
+            else if (ev.key == KeyCode::Home) { _scroll_dir = -1; _target_scroll_y = 0.0f; _dirty_present = true; }
+            else if (ev.key == KeyCode::End) { _scroll_dir = 1; _target_scroll_y = _content_h; clamp_scroll(); _dirty_present = true; }
         }
         break;
     default:
@@ -509,12 +575,16 @@ bool Browser::handle_event(const InputEvent& ev) {
 
 void Browser::render_software() {
     update();
-    _sw.render(_dl, _fonts);
+    const float chrome_y = _headless ? 0.0f : kChromeHeight;
+    _sw.render_tiled(_tiles, _dl, _fonts, _scroll_y, chrome_y, _scroll_dir);
+    _dirty_present = false;
 }
 
 void Browser::render_gl(GlRenderer& gl) {
     update();
-    gl.render(_dl, _fonts, _w, _h);
+    const float chrome_y = _headless ? 0.0f : kChromeHeight;
+    gl.render_tiled(_tiles, _dl, _fonts, _scroll_y, chrome_y, _scroll_dir, _w, _h);
+    _dirty_present = false;
 }
 
 } // namespace brwsr

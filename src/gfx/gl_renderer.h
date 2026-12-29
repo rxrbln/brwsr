@@ -6,6 +6,7 @@
 
 #include "gfx/display_list.h"
 #include "gfx/font.h"
+#include "gfx/tile_cache.h"
 
 #include <cstdint>
 #include <memory>
@@ -23,6 +24,9 @@ public:
     bool init();
     void shutdown();
     void render(const DisplayList& dl, FontEngine& fonts, int viewport_w, int viewport_h);
+    void render_tiled(TileCache& cache, const DisplayList& dl, FontEngine& fonts,
+                      float scroll_y, float chrome_y, int scroll_dir,
+                      int viewport_w, int viewport_h);
 
 private:
     struct Impl;

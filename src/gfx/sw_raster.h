@@ -6,6 +6,7 @@
 
 #include "gfx/display_list.h"
 #include "gfx/font.h"
+#include "gfx/tile_cache.h"
 
 #include <cstdint>
 #include <vector>
@@ -16,6 +17,10 @@ class SoftwareRenderer {
 public:
     void resize(int width, int height);
     void render(const DisplayList& dl, FontEngine& fonts);
+    void render_tiled(TileCache& cache, const DisplayList& dl, FontEngine& fonts,
+                      float scroll_y, float chrome_y, int scroll_dir = 1);
+    static void render_band(const DisplayList& dl, FontEngine& fonts,
+                            uint8_t* dst_rgba, int dst_w, int dst_h, float origin_y);
 
     int width() const { return _w; }
     int height() const { return _h; }

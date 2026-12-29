@@ -486,6 +486,81 @@ void test_modern_css_layout_quirks() {
     CHECK(st4[d4->get_element_by_id("app")].visible == true);
 }
 
+void test_tiled_scroll_and_blending() {
+    // Tall multi-tile document (> 3500px) with a fixed header and colored bands per 512px tile
+    std::string html =
+        "<html><head><style>"
+        "body{margin:0;background:#ffffff;}"
+        ".hdr{position:fixed;top:0;left:0;width:100%;height:40px;background:#ef4444;}"
+        ".b0{height:600px;background:#1e3a8a;color:#ffffff;padding:60px 20px;}"
+        ".b1{height:600px;background:#065f46;color:#ffffff;padding:20px;}"
+        ".b2{height:600px;background:#7c2d12;color:#ffffff;padding:20px;}"
+        ".b3{height:2400px;background:#312e81;color:#ffffff;padding:20px;}"
+        "</style></head><body>"
+        "<div class='hdr'>Fixed Header</div>"
+        "<div class='b0'>Band 0</div>"
+        "<div class='b1'>Band 1</div>"
+        "<div class='b2'>Band 2</div>"
+        "<div class='b3'>Band 3</div>"
+        "</body></html>";
+
+    brwsr::Browser b(320, 400, true);
+    CHECK(b.load_html(html, brwsr::Url::parse("about:scroll-test")));
+    const uint64_t gen0 = b.display_list().generation;
+    CHECK(gen0 > 0);
+    CHECK(!b.display_list().fixed_cmds.empty());
+
+    // 1. Initial tiled render at scroll_y = 0 must match direct SoftwareRenderer::render pixel-for-pixel
+    b.render_software();
+    brwsr::SoftwareRenderer direct;
+    direct.resize(320, 400);
+    brwsr::FontEngine fe;
+    direct.render(b.display_list(), fe);
+    const uint8_t* tp = b.software_renderer().pixels();
+    const uint8_t* dp = direct.pixels();
+    CHECK(std::memcmp(tp, dp, 320u * 400u * 4u) == 0);
+    // Fixed red header at (250, 10) (clear of text on the left)
+    CHECK(tp[(10 * 320 + 250) * 4 + 0] == 0xef && tp[(10 * 320 + 250) * 4 + 1] == 0x44 && tp[(10 * 320 + 250) * 4 + 2] == 0x44);
+    // Band 0 navy blue at (250, 200)
+    CHECK(tp[(200 * 320 + 250) * 4 + 0] == 0x1e && tp[(200 * 320 + 250) * 4 + 1] == 0x3a && tp[(200 * 320 + 250) * 4 + 2] == 0x8a);
+
+    // Overscan pre-rendered at least 1 off-screen tile beyond the visible 400px viewport (tile 0 visible -> tile 1 overscanned)
+    CHECK(b.tile_cache().tile_count() >= 2);
+    const uint64_t misses_after_first = b.tile_cache().cache_misses();
+
+    // 2. Scroll by 200px within already pre-rendered tiles [0, 1024): ZERO DisplayList rebuilds & cache hits!
+    b.set_scroll_y(200.0f);
+    b.render_software();
+    CHECK(b.display_list().generation == gen0); // DisplayList NOT rebuilt on scroll!
+    CHECK(b.tile_cache().cache_hits() > 0);
+
+    // 3. Scroll down to y=700 (into Band 1 green #065f46): fixed red header STILL pinned at y=10, Band 1 green at y=200!
+    b.set_scroll_y(700.0f);
+    b.render_software();
+    CHECK(b.display_list().generation == gen0);
+    tp = b.software_renderer().pixels();
+    CHECK(tp[(10 * 320 + 250) * 4 + 0] == 0xef && tp[(10 * 320 + 250) * 4 + 1] == 0x44 && tp[(10 * 320 + 250) * 4 + 2] == 0x44);
+    CHECK(tp[(200 * 320 + 250) * 4 + 0] == 0x06 && tp[(200 * 320 + 250) * 4 + 1] == 0x5f && tp[(200 * 320 + 250) * 4 + 2] == 0x46);
+
+    // 4. Smooth scroll easing converges cleanly over tick_frame()
+    b.scroll_by(240.0f, true);
+    CHECK(b.target_scroll_y() == 940.0f);
+    CHECK(b.scroll_y() == 700.0f);
+    CHECK(b.needs_redraw());
+    int ticks = 0;
+    while (b.tick_frame(false) && ticks < 120) {
+        b.render_software();
+        ++ticks;
+    }
+    CHECK(ticks > 1 && ticks < 120);
+    CHECK(b.scroll_y() == 940.0f);
+    CHECK(misses_after_first >= 2);
+
+    // 5. Idle overscan pre-rendering works cleanly and respects kMaxTiles cap
+    for (int i = 0; i < 6; ++i) b.tick_frame(true);
+    CHECK(b.tile_cache().tile_count() <= brwsr::TileCache::kMaxTiles);
+}
+
 } // namespace
 
 int main() {
@@ -502,6 +577,7 @@ int main() {
     test_ttf_font();
     test_js_dom_integration();
     test_headless_browser_render();
+    test_tiled_scroll_and_blending();
 
     std::printf("brwsr tests: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

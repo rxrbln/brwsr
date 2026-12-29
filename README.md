@@ -20,7 +20,7 @@ Licensed under the GNU General Public License, version 2.
 - `src/html/`: HTML5 tokenizer, entity decoder, tree builder, `<include-fragment>` resolution, and live mutable DOM tree.
 - `src/css/`: CSS3/4 parser (Tailwind backslash escapes, CSS Nesting, `@layer`, `@supports`, `@container`, `@media` Level 4 range & `prefers-color-scheme`), selector engine (`:is`, `:where`, `:not`, `:defined`, `:dir`, `:nth-*`), specificity cascade, `calc()`/`min()`/`max()`/`clamp()`, logical properties, `::after` clearfix, custom properties (`var(--*)`), and HTML5 UA stylesheet.
 - `src/layout/`: Block, Inline + word-wrapping + `text-indent`, Floats + `clear` + BFC containment, Flexbox, CSS Grid (`grid-auto-flow: column`, spans, `repeat(auto-fit/fill)`), Tables (`border-spacing`, `colspan`, explicit cell widths), `aspect-ratio`, `object-fit`, `transform: translate()`, relative/absolute/fixed positioning, inline `<svg>`, and hit testing.
-- `src/gfx/`: Flat `DisplayList`, CSS 2.1 Appendix E Painter, Font engine (backed by `krnl/user/common/ttf_font.h` + built-in scalable bitmap fallback), native SVG vector rasterizer (`src/gfx/svg.{h,cc}`), image codec facade (`krnl/user/common/image_{png,jpeg,jxl,gif,webp}.h` + BMP/PPM/SVG), antialiased software 2D rasterizer (CPU-JIT ready via `rivr`), and GPU OpenGL renderer.
+- `src/gfx/`: Viewport-independent layered `DisplayList` (scrollable document + `position: fixed` + chrome), overscanned LRU vertical `TileCache` (512px bands, directional pre-rendering), CSS 2.1 Appendix E Painter, Font engine (backed by `krnl/user/common/ttf_font.h` + built-in scalable bitmap fallback), native SVG vector rasterizer (`src/gfx/svg.{h,cc}`), image codec facade (`krnl/user/common/image_{png,jpeg,jxl,gif,webp}.h` + BMP/PPM/SVG), fast division-free SIMD-friendly software 2D rasterizer, and batched OpenGL 1.1/1.3 vertex-array GPU compositor.
 - `src/js/`: Embedded `rivr` ES6+ SSA JIT with live DOM & Web Platform bindings (`document`, `window`, `EventTarget`/`Node`/`Element`/`HTMLElement`, `customElements`, `localStorage`/`sessionStorage`, `navigator`, `location`, `history`, `screen`, `matchMedia`, `performance`/`PerformanceObserver`, `requestAnimationFrame`, `URL`/`URLSearchParams`, `querySelector*`, `style`, `classList`, `dataset`, `innerHTML`, `addEventListener`).
 - `src/platform/`: Thin OS window/event abstraction (`platform_linux.cc` for SDL2/GL, `platform_krnl.cc` for `krnl` `wm-srv`/`libGL`).
 - `src/browser/`: Interactive browser chrome (address bar, history, scroll, hover, link & JS event dispatch).
@@ -48,6 +48,7 @@ build/brwsr                                    # Open built-in about:home intera
 build/brwsr https://example.com                # Browse a URL
 build/brwsr --sw about:home                    # Force software 2D rasterizer
 build/brwsr --headless --dump-png out.png https://slashdot.org/
+build/brwsr --width 1280 --height 900 --scroll-y 420 --dump-png out.png https://github.com/rxrbln
 build/brwsr --width 1280 --height 900 --dump-layout https://github.com/rxrbln
 build/brwsr --headless --dump-ppm out.ppm      # Headless render to PPM image
 build/brwsr --size 1024x768 --dump-bmp out.bmp about:home

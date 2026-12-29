@@ -12,6 +12,7 @@
 #include "gfx/gl_renderer.h"
 #include "gfx/image.h"
 #include "gfx/sw_raster.h"
+#include "gfx/tile_cache.h"
 #include "html/dom.h"
 #include "js/js_engine.h"
 #include "layout/layout.h"
@@ -40,11 +41,22 @@ public:
     bool handle_event(const InputEvent& ev);
     void update();
 
+    // Advances smooth scroll easing, JS timers, and optional idle overscan tile pre-rendering.
+    // Returns true if a frame redraw/present is needed.
+    bool tick_frame(bool allow_idle_prerender = true);
+    bool needs_redraw() const;
+
+    void set_scroll_y(float y);
+    void scroll_by(float dy, bool smooth = true);
+    float scroll_y() const { return _scroll_y; }
+    float target_scroll_y() const { return _target_scroll_y; }
+
     void render_software();
     void render_gl(GlRenderer& gl);
 
     const DisplayList& display_list() const { return _dl; }
     const SoftwareRenderer& software_renderer() const { return _sw; }
+    const TileCache& tile_cache() const { return _tiles; }
     const Document* document() const { return _doc.get(); }
     const LayoutBox* layout_root() const { return _layout.get(); }
     std::string window_title() const;
@@ -64,6 +76,7 @@ private:
     FontEngine _fonts;
     JsEngine   _js;
     SoftwareRenderer _sw;
+    TileCache  _tiles;
 
     Url _current_url;
     std::vector<Url> _history;
@@ -77,7 +90,11 @@ private:
     DisplayList _dl;
 
     float _scroll_y = 0.0f;
+    float _target_scroll_y = 0.0f;
+    int   _scroll_dir = 1; // +1 down, -1 up (biases overscan pre-rendering)
     float _content_h = 0.0f;
+    bool  _dirty_chrome = true;
+    bool  _dirty_present = true;
     bool  _url_focused = false;
     std::string _url_input;
     Node* _hovered_node = nullptr;

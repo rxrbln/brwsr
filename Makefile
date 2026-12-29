@@ -27,6 +27,7 @@ CORE_SRC := \
 	src/gfx/svg.cc \
 	src/gfx/paint.cc \
 	src/gfx/sw_raster.cc \
+	src/gfx/tile_cache.cc \
 	src/gfx/gl_renderer.cc \
 	src/browser/browser.cc
 

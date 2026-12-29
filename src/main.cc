@@ -7,6 +7,7 @@
 #include "gfx/image.h"
 #include "platform/platform.h"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -48,6 +49,7 @@ int main(int argc, char** argv) {
     std::string url = "about:home";
     std::string dump_png, dump_ppm, dump_bmp;
     int width = 1280, height = 800;
+    float scroll_y = 0.0f;
     bool headless = false;
     bool force_sw = false;
     bool dump_layout = false;
@@ -60,6 +62,12 @@ int main(int argc, char** argv) {
             headless = true;
         } else if (std::strcmp(argv[i], "--sw") == 0) {
             force_sw = true;
+        } else if (std::strcmp(argv[i], "--width") == 0 && i + 1 < argc) {
+            width = std::clamp(std::atoi(argv[++i]), 64, 8192);
+        } else if (std::strcmp(argv[i], "--height") == 0 && i + 1 < argc) {
+            height = std::clamp(std::atoi(argv[++i]), 64, 8192);
+        } else if (std::strcmp(argv[i], "--scroll-y") == 0 && i + 1 < argc) {
+            scroll_y = static_cast<float>(std::atof(argv[++i]));
         } else if (std::strcmp(argv[i], "--dump-png") == 0 && i + 1 < argc) {
             dump_png = argv[++i];
             headless = true;
@@ -75,7 +83,7 @@ int main(int argc, char** argv) {
                 return 1;
             }
         } else if (std::strcmp(argv[i], "-h") == 0 || std::strcmp(argv[i], "--help") == 0) {
-            std::printf("usage: brwsr [url] [--size WxH] [--sw] [--headless] [--dump-png FILE] [--dump-ppm FILE] [--dump-bmp FILE]\n");
+            std::printf("usage: brwsr [url] [--size WxH] [--width W] [--height H] [--scroll-y Y] [--sw] [--headless] [--dump-png FILE] [--dump-ppm FILE] [--dump-bmp FILE] [--dump-layout]\n");
             return 0;
         } else if (argv[i][0] != '-') {
             url = argv[i];
@@ -85,6 +93,7 @@ int main(int argc, char** argv) {
     if (headless) {
         brwsr::Browser browser(width, height, true);
         browser.navigate(url);
+        if (scroll_y > 0.0f) browser.set_scroll_y(scroll_y);
         if (dump_layout) {
             int limit = 160;
             dump_layout_rec(browser.layout_root(), 0, limit);
@@ -126,6 +135,7 @@ int main(int argc, char** argv) {
     win.set_title(browser.window_title());
 
     std::vector<brwsr::InputEvent> events;
+    std::string last_title = browser.window_title();
     bool running = true;
     while (running) {
         events.clear();
@@ -138,16 +148,22 @@ int main(int argc, char** argv) {
         }
         if (!running) break;
 
-        win.set_title(browser.window_title());
-        if (use_gl) {
-            browser.render_gl(gl);
-            win.swap_gl();
-        } else {
-            browser.render_software();
-            const auto& sw = browser.software_renderer();
-            win.present_rgba(sw.pixels(), sw.width(), sw.height());
+        if (browser.tick_frame(true)) {
+            std::string cur_title = browser.window_title();
+            if (cur_title != last_title) {
+                win.set_title(cur_title);
+                last_title = std::move(cur_title);
+            }
+            if (use_gl) {
+                browser.render_gl(gl);
+                win.swap_gl();
+            } else {
+                browser.render_software();
+                const auto& sw = browser.software_renderer();
+                win.present_rgba(sw.pixels(), sw.width(), sw.height());
+            }
         }
-        win.sleep_ms(16);
+        win.sleep_ms(8);
     }
 
     gl.shutdown();

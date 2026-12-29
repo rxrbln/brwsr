@@ -1,4 +1,4 @@
-// LayoutBox tree to DisplayList painter implementation
+// LayoutBox tree to viewport-independent layered DisplayList painter
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
@@ -10,17 +10,21 @@ namespace brwsr {
 
 namespace {
 
-void paint_box(const LayoutBox& box, DisplayList& out, float offset_y, float inherited_opacity) {
+void paint_box(const LayoutBox& box, std::vector<DrawCmd>& target, std::vector<DrawCmd>& fixed_out,
+               float inherited_opacity, bool in_fixed_layer) {
     const auto& st = box.style;
     if (st.visually_hidden) return;
     const float op = inherited_opacity * st.opacity;
     if (op <= 0.0f) return;
 
-    const float oy = (st.position == Position::Fixed) ? 0.0f : offset_y;
+    // Position: fixed subtrees route into the viewport-anchored fixed layer so scrolling
+    // never invalidates or shifts them out of place.
+    const bool enter_fixed = (!in_fixed_layer && st.position == Position::Fixed);
+    std::vector<DrawCmd>& out = enter_fixed ? fixed_out : target;
+    const bool now_fixed = in_fixed_layer || enter_fixed;
+
     Rect bb = box.border_box;
-    bb.y += oy;
     Rect cb = box.content_box;
-    cb.y += oy;
 
     float radius = st.border_radius_pct
         ? (std::min(bb.w, bb.h) * (st.border_radius * 0.01f))
@@ -39,12 +43,12 @@ void paint_box(const LayoutBox& box, DisplayList& out, float offset_y, float inh
             cmd.radius = radius;
             cmd.blur = st.shadow.blur;
             cmd.opacity = op;
-            out.cmds.push_back(std::move(cmd));
+            out.push_back(std::move(cmd));
         }
 
         // 2. Background color & background-image
         if (!st.background.transparent()) {
-            out.fill_rect(bb, st.background, radius, op);
+            DisplayList::fill_rect_into(out, bb, st.background, radius, op);
         }
         if (box.bg_image && box.bg_image->valid()) {
             DrawCmd cmd;
@@ -53,7 +57,7 @@ void paint_box(const LayoutBox& box, DisplayList& out, float offset_y, float inh
             cmd.image = box.bg_image;
             cmd.opacity = op;
             cmd.radius = radius;
-            out.cmds.push_back(std::move(cmd));
+            out.push_back(std::move(cmd));
         }
 
         // 3. Borders
@@ -67,13 +71,13 @@ void paint_box(const LayoutBox& box, DisplayList& out, float offset_y, float inh
             cmd.bb = st.border_bottom; cmd.bl = st.border_left;
             cmd.ct = st.border_top_color; cmd.cr = st.border_right_color;
             cmd.cb = st.border_bottom_color; cmd.cl = st.border_left_color;
-            out.cmds.push_back(std::move(cmd));
+            out.push_back(std::move(cmd));
         }
     }
 
     // 4. Optional clipping
     const bool clip = (st.overflow == Overflow::Hidden || st.overflow == Overflow::Scroll || st.overflow == Overflow::Auto);
-    if (clip) out.push_clip(bb);
+    if (clip) DisplayList::push_clip_into(out, bb);
 
     // 5. Image / inline SVG payload
     if (st.visible && box.image && box.image->valid()) {
@@ -84,16 +88,15 @@ void paint_box(const LayoutBox& box, DisplayList& out, float offset_y, float inh
         cmd.object_fit = st.object_fit;
         cmd.opacity = op;
         cmd.radius = radius;
-        out.cmds.push_back(std::move(cmd));
+        out.push_back(std::move(cmd));
     }
 
     // 6. Inline text runs
     for (const auto& run : box.inline_runs) {
         if (!run.visible) continue;
         Rect rr = run.rect;
-        rr.y += oy;
         if (!run.background.transparent()) {
-            out.fill_rect(rr, run.background, run.border_radius, op);
+            DisplayList::fill_rect_into(out, rr, run.background, run.border_radius, op);
         }
         DrawCmd cmd;
         cmd.op = DrawOp::Text;
@@ -107,7 +110,7 @@ void paint_box(const LayoutBox& box, DisplayList& out, float offset_y, float inh
         cmd.underline = run.underline;
         cmd.line_through = run.line_through;
         cmd.opacity = op;
-        out.cmds.push_back(std::move(cmd));
+        out.push_back(std::move(cmd));
     }
 
     // 7. Children sorted stably by z-index, with positioned boxes above non-positioned at z=0 (CSS 2.1 App. E)
@@ -120,15 +123,22 @@ void paint_box(const LayoutBox& box, DisplayList& out, float offset_y, float inh
         bool pb = (b->style.position != Position::Static);
         return (!pa && pb);
     });
-    for (const LayoutBox* ch : sorted) paint_box(*ch, out, offset_y, op);
+    for (const LayoutBox* ch : sorted) paint_box(*ch, out, fixed_out, op, now_fixed);
 
-    if (clip) out.pop_clip();
+    if (clip) DisplayList::pop_clip_into(out);
 }
 
 } // namespace
 
-void build_display_list(const LayoutBox* root, DisplayList& out, float scroll_y, float chrome_y) {
-    if (!root) return;
+void build_display_list(const LayoutBox* root, DisplayList& out) {
+    out.cmds.clear();
+    out.fixed_cmds.clear();
+    ++out.generation;
+    if (!root) {
+        out.content_height = 0.0f;
+        return;
+    }
+
     Color clear = root->style.background;
     if (clear.transparent()) {
         for (const auto& ch : root->children) {
@@ -140,8 +150,9 @@ void build_display_list(const LayoutBox* root, DisplayList& out, float scroll_y,
     }
     if (clear.transparent()) clear = Color::white();
     out.clear_color = clear;
+    out.content_height = root->border_box.h;
 
-    paint_box(*root, out, chrome_y - scroll_y, 1.0f);
+    paint_box(*root, out.cmds, out.fixed_cmds, 1.0f, false);
 }
 
 } // namespace brwsr

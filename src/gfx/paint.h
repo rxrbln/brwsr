@@ -1,4 +1,4 @@
-// LayoutBox tree to DisplayList painter
+// LayoutBox tree to viewport-independent layered DisplayList painter
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
@@ -9,6 +9,8 @@
 
 namespace brwsr {
 
-void build_display_list(const LayoutBox* root, DisplayList& out, float scroll_y, float chrome_y);
+// Builds document-space scrollable commands (`out.cmds`) and viewport-space
+// fixed overlays (`out.fixed_cmds`) once per layout/style change (independent of scroll).
+void build_display_list(const LayoutBox* root, DisplayList& out);
 
 } // namespace brwsr

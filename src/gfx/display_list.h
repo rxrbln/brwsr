@@ -64,10 +64,24 @@ struct DrawCmd {
 
 struct DisplayList {
     Color clear_color = Color::white();
-    std::vector<DrawCmd> cmds;
+    uint64_t generation = 0;       // bumped whenever document content changes (not on scroll)
+    float content_height = 0.0f;   // total scrollable document height in px
+    std::vector<DrawCmd> cmds;       // scrollable document commands (document-space Y)
+    std::vector<DrawCmd> fixed_cmds; // position:fixed overlay commands (viewport-space Y)
+    std::vector<DrawCmd> chrome_cmds; // browser UI chrome commands (window-space Y)
 
-    void clear() { cmds.clear(); }
+    void clear() {
+        cmds.clear();
+        fixed_cmds.clear();
+        chrome_cmds.clear();
+    }
     void fill_rect(Rect r, Color c, float radius = 0.0f, float opacity = 1.0f) {
+        fill_rect_into(cmds, r, c, radius, opacity);
+    }
+    void push_clip(Rect r) { push_clip_into(cmds, r); }
+    void pop_clip() { pop_clip_into(cmds); }
+
+    static void fill_rect_into(std::vector<DrawCmd>& dst, Rect r, Color c, float radius = 0.0f, float opacity = 1.0f) {
         if (c.transparent() || r.empty() || opacity <= 0.0f) return;
         DrawCmd cmd;
         cmd.op = DrawOp::FillRect;
@@ -75,18 +89,18 @@ struct DisplayList {
         cmd.color = c;
         cmd.radius = radius;
         cmd.opacity = opacity;
-        cmds.push_back(std::move(cmd));
+        dst.push_back(std::move(cmd));
     }
-    void push_clip(Rect r) {
+    static void push_clip_into(std::vector<DrawCmd>& dst, Rect r) {
         DrawCmd cmd;
         cmd.op = DrawOp::PushClip;
         cmd.rect = r;
-        cmds.push_back(std::move(cmd));
+        dst.push_back(std::move(cmd));
     }
-    void pop_clip() {
+    static void pop_clip_into(std::vector<DrawCmd>& dst) {
         DrawCmd cmd;
         cmd.op = DrawOp::PopClip;
-        cmds.push_back(std::move(cmd));
+        dst.push_back(std::move(cmd));
     }
 };
 
