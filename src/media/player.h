@@ -21,7 +21,7 @@ public:
     ~MediaElementPlayer();
 
     bool load_bytes(const uint8_t* data, size_t len, Node* target_node);
-    bool append_bytes(const uint8_t* data, size_t len, Node* target_node);
+    bool append_bytes(const uint8_t* data, size_t len, Node* target_node, std::string_view mime_hint = {});
     void clear();
 
     bool play();
@@ -53,6 +53,7 @@ public:
 
 private:
     bool decode_loaded(Node* target_node);
+    bool decode_track_buffer(const std::vector<uint8_t>& buf, bool want_audio, bool want_video);
     void present_video_frame(double time_sec, Node* target_node);
 
     struct DecodedVideo {
@@ -62,6 +63,8 @@ private:
     };
 
     std::vector<uint8_t>      _raw;
+    std::vector<uint8_t>      _audio_raw; // separate MSE audio SourceBuffer stream
+    std::vector<uint8_t>      _video_raw; // separate MSE video SourceBuffer stream
     std::vector<float>        _audio_pcm; // resampled 48kHz stereo interleaved float32
     uint32_t                  _audio_rate = 48000;
     uint32_t                  _audio_ch = 2;

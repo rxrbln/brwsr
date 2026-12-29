@@ -17,6 +17,8 @@ MediaElementPlayer::~MediaElementPlayer() = default;
 
 void MediaElementPlayer::clear() {
     _raw.clear();
+    _audio_raw.clear();
+    _video_raw.clear();
     _audio_pcm.clear();
     _audio_cursor_frame = 0;
     _video_frames.clear();
@@ -38,9 +40,17 @@ bool MediaElementPlayer::load_bytes(const uint8_t* data, size_t len, Node* targe
     return decode_loaded(target_node);
 }
 
-bool MediaElementPlayer::append_bytes(const uint8_t* data, size_t len, Node* target_node) {
+bool MediaElementPlayer::append_bytes(const uint8_t* data, size_t len, Node* target_node, std::string_view mime_hint) {
     if (!data || len == 0) return false;
-    _raw.insert(_raw.end(), data, data + len);
+    bool is_audio_mime = (mime_hint.find("audio/") != std::string_view::npos);
+    bool is_video_mime = (mime_hint.find("video/") != std::string_view::npos);
+    if (is_audio_mime && !is_video_mime) {
+        _audio_raw.insert(_audio_raw.end(), data, data + len);
+    } else if (is_video_mime && !is_audio_mime) {
+        _video_raw.insert(_video_raw.end(), data, data + len);
+    } else {
+        _raw.insert(_raw.end(), data, data + len);
+    }
     double saved_t = current_time;
     bool ok = decode_loaded(target_node);
     if (ok) {
@@ -50,25 +60,23 @@ bool MediaElementPlayer::append_bytes(const uint8_t* data, size_t len, Node* tar
     return ok;
 }
 
-bool MediaElementPlayer::decode_loaded(Node* target_node) {
+bool MediaElementPlayer::decode_track_buffer(const std::vector<uint8_t>& buf, bool want_audio, bool want_video) {
+    if (buf.empty()) return false;
     media::MediaPipeline pipe;
-    if (!pipe.open(_raw.data(), _raw.size())) {
-        network_state = 3; // NETWORK_NO_SOURCE
-        return false;
+    if (!pipe.open(buf.data(), buf.size())) return false;
+
+    double d = static_cast<double>(pipe.duration_us()) * 1e-6;
+    if (d > duration) duration = d;
+
+    if (want_video) {
+        if (const auto* vs = pipe.video_stream()) {
+            video_width = vs->width;
+            video_height = vs->height;
+        }
     }
 
-    _audio_pcm.clear();
-    _video_frames.clear();
-    _last_video_idx = -1;
-    duration = static_cast<double>(pipe.duration_us()) * 1e-6;
-
-    if (const auto* vs = pipe.video_stream()) {
-        video_width = vs->width;
-        video_height = vs->height;
-    }
-
-    // Decode all audio frames resampled to 48kHz stereo for unified output & Web Audio compatibility
-    if (pipe.has_audio_decoder()) {
+    bool decoded_any = false;
+    if (want_audio && pipe.has_audio_decoder()) {
         media::AudioFrame af;
         if (pipe.decode_all_audio(af, 48000, 2, 1.0f) && af.valid()) {
             _audio_rate = af.sample_rate;
@@ -76,11 +84,11 @@ bool MediaElementPlayer::decode_loaded(Node* target_node) {
             _audio_pcm = std::move(af.samples);
             double adur = static_cast<double>(af.frames) / static_cast<double>(_audio_rate);
             if (adur > duration) duration = adur;
+            decoded_any = true;
         }
     }
 
-    // Decode video frames (capped at 600 frames to keep memory bounded for embedded/mobile devices)
-    if (pipe.has_video_decoder()) {
+    if (want_video && pipe.has_video_decoder()) {
         pipe.seek_us(0);
         media::VideoFrame vf;
         bool got_v = false;
@@ -96,7 +104,26 @@ bool MediaElementPlayer::decode_loaded(Node* target_node) {
             double end_t = dv.pts_sec + std::max(0.033, static_cast<double>(vf.duration_us) * 1e-6);
             if (end_t > duration) duration = end_t;
             _video_frames.push_back(std::move(dv));
+            decoded_any = true;
         }
+    }
+    return decoded_any || pipe.is_open();
+}
+
+bool MediaElementPlayer::decode_loaded(Node* target_node) {
+    _audio_pcm.clear();
+    _video_frames.clear();
+    _last_video_idx = -1;
+    duration = 0.0;
+
+    bool ok = false;
+    if (!_raw.empty()) ok |= decode_track_buffer(_raw, true, true);
+    if (!_audio_raw.empty()) ok |= decode_track_buffer(_audio_raw, true, false);
+    if (!_video_raw.empty()) ok |= decode_track_buffer(_video_raw, false, true);
+
+    if (!ok) {
+        network_state = 3; // NETWORK_NO_SOURCE
+        return false;
     }
 
     ready_state = 4;   // HAVE_ENOUGH_DATA

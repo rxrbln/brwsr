@@ -62,7 +62,7 @@ endif
 
 RIVR_LIB :=
 RIVR_JS_CXXFLAGS := $(OPT) -g -std=c++17 -fno-exceptions -fno-rtti -fno-threadsafe-statics \
-	-Isrc -Ikrnl/include -Ikrnl/user -Irivr -Irivr/comp -MMD -MP
+	-Isrc -Ikrnl/include -Ikrnl/user -Ikrnl/lib -Irivr -Irivr/comp -MMD -MP
 
 ifeq ($(USE_RIVR_JS),1)
 	HOST_MACHINE := $(shell $(CXX) -dumpmachine 2>/dev/null)
@@ -73,7 +73,7 @@ ifeq ($(USE_RIVR_JS),1)
 endif
 
 CORE_OBJ := $(CORE_SRC:%.cc=$(BUILD)/host/%.o)
-HOST_OBJ := $(CORE_OBJ) $(BUILD)/host/src/js/js_engine.o $(BUILD)/host/src/platform/platform_linux.o
+HOST_OBJ := $(CORE_OBJ) $(BUILD)/host/src/js/js_engine.o $(BUILD)/host/src/media/jit_dsp.o $(BUILD)/host/src/platform/platform_linux.o
 MAIN_OBJ := $(BUILD)/host/src/main.o
 TEST_OBJ := $(BUILD)/host/tests/test_main.o
 
@@ -85,6 +85,10 @@ rivr/build/librivr-host.a:
 	$(MAKE) -C rivr librivr-host
 
 $(BUILD)/host/src/js/js_engine.o: src/js/js_engine.cc $(RIVR_LIB)
+	@mkdir -p $(dir $@)
+	$(CXX) $(RIVR_JS_CXXFLAGS) -c -o $@ $<
+
+$(BUILD)/host/src/media/jit_dsp.o: src/media/jit_dsp.cc $(RIVR_LIB)
 	@mkdir -p $(dir $@)
 	$(CXX) $(RIVR_JS_CXXFLAGS) -c -o $@ $<
 
@@ -119,7 +123,7 @@ KRNL_CXXFLAGS := --target=$(KRNL_TRIPLE) -ffreestanding -fno-pic -fno-pie \
 	-DBRWSR_HAS_GL -DBRWSR_KRNL \
 	-Isrc -Ikrnl/include -Ikrnl/include/c++ -Ikrnl/include/libc -Ikrnl/user -Ikrnl/lib -MMD -MP
 
-KRNL_SRC := $(CORE_SRC) src/js/js_engine.cc src/platform/platform_krnl.cc src/main.cc
+KRNL_SRC := $(CORE_SRC) src/js/js_engine.cc src/media/jit_dsp.cc src/platform/platform_krnl.cc src/main.cc
 KRNL_OBJ := $(KRNL_SRC:%.cc=$(KRNL_DIR)/%.o)
 
 $(KRNL_DIR)/%.o: %.cc

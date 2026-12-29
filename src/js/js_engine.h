@@ -63,7 +63,7 @@ public:
     using FocusHandler = std::function<void(Node* target)>;
     using SubmitHandler = std::function<void(Node* form, Node* submitter)>;
     using MediaOpHandler = std::function<std::string(Node* media_node, std::string_view op, std::string_view arg)>;
-    using MediaAppendHandler = std::function<bool(Node* media_node, const uint8_t* data, size_t len)>;
+    using MediaAppendHandler = std::function<bool(Node* media_node, const uint8_t* data, size_t len, std::string_view mime_type)>;
     using AudioDecodeHandler = std::function<bool(const uint8_t* data, size_t len, uint32_t& rate, uint32_t& channels, std::vector<float>& pcm)>;
     using AudioPushHandler = std::function<void(const float* pcm, size_t samples, uint32_t rate, uint32_t channels)>;
     using LayoutRectQuery = std::function<bool(Node* n, float& x, float& y, float& w, float& h)>;

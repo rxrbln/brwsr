@@ -6,6 +6,7 @@
 #include "core/str.h"
 #include "gfx/paint.h"
 #include "html/parser.h"
+#include "media/jit_dsp.h"
 #include "media/media.h"
 
 #include <algorithm>
@@ -82,6 +83,7 @@ ViewportMeta parse_viewport_meta(std::string_view content) {
 
 Browser::Browser(int width, int height, bool headless, DeviceProfile profile)
     : _w(std::max(1, width)), _h(std::max(1, height)), _headless(headless), _profile(profile) {
+    init_rivr_media_jit();
     _dpr = (profile == DeviceProfile::Desktop) ? 1.0f : 2.0f;
     _sw.resize(_w, _h);
     apply_device_user_agent();
@@ -386,11 +388,11 @@ bool Browser::load_html(std::string_view html, const Url& base_url) {
         if (op == "getVideoHeight") return std::to_string(mp->video_height);
         return {};
     });
-    _js.set_media_append_handler([this](Node* n, const uint8_t* data, size_t len) -> bool {
+    _js.set_media_append_handler([this](Node* n, const uint8_t* data, size_t len, std::string_view mime_type) -> bool {
         MediaElementPlayer* mp = ensure_media_player(n);
         if (!mp) return false;
         bool was_empty = (mp->ready_state == 0);
-        bool ok = mp->append_bytes(data, len, n);
+        bool ok = mp->append_bytes(data, len, n, mime_type);
         if (ok && _doc) {
             _doc->dirty_layout = true;
             _doc->dirty_paint = true;

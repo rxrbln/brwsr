@@ -3023,7 +3023,7 @@ constexpr const char* kWebApiPrelude = R"JS(
       this.updating = true;
       this.dispatchEvent(new G.Event('updatestart'));
       if (this._ms._mediaEl && typeof G.__brwsr_media_append === 'function') {
-        G.__brwsr_media_append(this._ms._mediaEl, data);
+        G.__brwsr_media_append(this._ms._mediaEl, data, this.mimeType);
       } else {
         this._pending.push(data);
       }
@@ -3048,7 +3048,7 @@ constexpr const char* kWebApiPrelude = R"JS(
       this.readyState = 'open';
       for (const sb of this.sourceBuffers) {
         for (const chunk of sb._pending) {
-          if (typeof G.__brwsr_media_append === 'function') G.__brwsr_media_append(el, chunk);
+          if (typeof G.__brwsr_media_append === 'function') G.__brwsr_media_append(el, chunk, sb.mimeType);
         }
         sb._pending.length = 0;
       }
@@ -3071,7 +3071,10 @@ constexpr const char* kWebApiPrelude = R"JS(
   }
   MediaSource.isTypeSupported = function(mime) {
     const m = String(mime || '').toLowerCase();
-    return m.includes('mp4') || m.includes('webm') || m.includes('wav') || m.includes('flac') || m.includes('ogg') || m.includes('mjpeg');
+    return m.includes('mp4') || m.includes('webm') || m.includes('wav') || m.includes('flac') ||
+           m.includes('ogg') || m.includes('mjpeg') || m.includes('avc1') || m.includes('h264') ||
+           m.includes('vp8') || m.includes('vp9') || m.includes('vp09') || m.includes('av01') ||
+           m.includes('mp4a') || m.includes('aac') || m.includes('opus');
   };
   G.MediaSource = MediaSource;
   G.SourceBuffer = SourceBuffer;
@@ -3902,10 +3905,34 @@ constexpr const char* kWebApiPrelude = R"JS(
     }
     clone() { return new Request(this.url, this); }
   }
+  class ReadableStream {
+    constructor(bytes) {
+      this._u8 = (bytes instanceof Uint8Array) ? bytes : new Uint8Array(bytes || 0);
+      this.locked = false;
+    }
+    getReader() {
+      this.locked = true;
+      let done = false;
+      const chunk = this._u8;
+      return {
+        read() {
+          if (done) return Promise.resolve({ value: undefined, done: true });
+          done = true;
+          return Promise.resolve(chunk.length > 0 ? { value: chunk, done: false } : { value: undefined, done: true });
+        },
+        releaseLock() {},
+        cancel() { done = true; return Promise.resolve(); }
+      };
+    }
+  }
+  G.ReadableStream = ReadableStream;
+
   class Response {
     constructor(body, init) {
       const o = init || {};
+      this._ab = (o._ab) ? o._ab : ((body instanceof Uint8Array) ? G.__brwsr_crypto_copy_ab(body) : null);
       this._body = body !== undefined && body !== null ? String(body) : '';
+      if (!this._ab) this._ab = G.__brwsr_crypto_copy_ab(this._body);
       this.status = o.status !== undefined ? o.status : 200;
       this.statusText = o.statusText !== undefined ? String(o.statusText) : 'OK';
       this.ok = this.status >= 200 && this.status < 300;
@@ -3914,6 +3941,7 @@ constexpr const char* kWebApiPrelude = R"JS(
       this.redirected = false;
       this.type = 'basic';
       this.bodyUsed = false;
+      this.body = new ReadableStream(this._ab ? new Uint8Array(this._ab) : new Uint8Array(0));
     }
     text() { this.bodyUsed = true; return Promise.resolve(this._body); }
     json() {
@@ -3921,10 +3949,23 @@ constexpr const char* kWebApiPrelude = R"JS(
       try { return Promise.resolve(this._body ? JSON.parse(this._body) : {}); }
       catch (_) { return Promise.resolve({}); }
     }
-    arrayBuffer() { this.bodyUsed = true; return Promise.resolve(new ArrayBuffer(0)); }
-    bytes() { this.bodyUsed = true; return Promise.resolve(new Uint8Array(0)); }
-    blob() { this.bodyUsed = true; return Promise.resolve(new Blob([this._body])); }
-    clone() { return new Response(this._body, { status: this.status, statusText: this.statusText, headers: this.headers, url: this.url }); }
+    arrayBuffer() {
+      this.bodyUsed = true;
+      return Promise.resolve(this._ab ? G.__brwsr_crypto_copy_ab(this._ab) : new ArrayBuffer(0));
+    }
+    bytes() {
+      this.bodyUsed = true;
+      return Promise.resolve(this._ab ? new Uint8Array(G.__brwsr_crypto_copy_ab(this._ab)) : new Uint8Array(0));
+    }
+    blob() {
+      this.bodyUsed = true;
+      const b = new Blob([this._body], { type: this.headers.get('content-type') || '' });
+      if (this._ab) { b._ab = G.__brwsr_crypto_copy_ab(this._ab); b.size = new Uint8Array(b._ab).length; }
+      return Promise.resolve(b);
+    }
+    clone() {
+      return new Response(this._body, { status: this.status, statusText: this.statusText, headers: this.headers, url: this.url, _ab: this._ab });
+    }
   }
   Response.json = function(data, init) {
     const o = Object.assign({}, init);
@@ -3976,7 +4017,8 @@ constexpr const char* kWebApiPrelude = R"JS(
           status: r.status,
           statusText: r.statusText,
           headers: r.headers,
-          url: r.url || url
+          url: r.url || url,
+          _ab: r.bodyBuffer || null
         }));
       }
     }
@@ -4030,6 +4072,12 @@ constexpr const char* kWebApiPrelude = R"JS(
         this.responseText = r.body || '';
         if (this.responseType === 'json') {
           try { this.response = JSON.parse(this.responseText); } catch (_) { this.response = null; }
+        } else if (this.responseType === 'arraybuffer') {
+          this.response = r.bodyBuffer || new ArrayBuffer(0);
+        } else if (this.responseType === 'blob') {
+          const b = new Blob([this.responseText]);
+          if (r.bodyBuffer) { b._ab = r.bodyBuffer; b.size = new Uint8Array(r.bodyBuffer).length; }
+          this.response = b;
         } else {
           this.response = this.responseText;
         }
@@ -6204,8 +6252,9 @@ void init_dom_bindings(DomBridge* b) {
         Node* n = unwrap_node(r, a[0]);
         if (!n) return JS_FALSE;
         std::vector<uint8_t> bytes;
-        if (!JsByteExtractor::extract(a[1], bytes) || bytes.empty()) return JS_FALSE;
-        return (*br->media_append_handler)(n, bytes.data(), bytes.size()) ? JS_TRUE : JS_FALSE;
+        if (!extract_bytes_val(r, a[1], bytes) || bytes.empty()) return JS_FALSE;
+        std::string mime = (argc >= 3 && a[2] != JS_UNDEF && a[2] != JS_NULL) ? r->toString(a[2]) : std::string{};
+        return (*br->media_append_handler)(n, bytes.data(), bytes.size(), mime) ? JS_TRUE : JS_FALSE;
     }, "__brwsr_media_append");
 
     rt->globals[rt->internGlobal("__brwsr_audio_decode")] = make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
@@ -6307,6 +6356,8 @@ void init_dom_bindings(DomBridge* b) {
         r->setObjProp(obj, r->internProp("statusText"), fromPtr(TAG_STR, r->newString(res.status_text)));
         r->setObjProp(obj, r->internProp("url"), fromPtr(TAG_STR, r->newString(res.final_url)));
         r->setObjProp(obj, r->internProp("body"), fromPtr(TAG_STR, r->newString(res.body)));
+        r->setObjProp(obj, r->internProp("bodyBuffer"),
+                      make_array_buffer(r, reinterpret_cast<const uint8_t*>(res.body.data()), res.body.size()));
         r->setObjProp(obj, r->internProp("headers"), roots[1]);
         r->gcTop = gf.prev;
         return roots[0];

@@ -3,6 +3,8 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "js/wasm.h"
+#include "media/jit.h"
+#include "media/jit_dsp.h"
 #include "net/http2.h"
 #include "net/webcrypto.h"
 #include "net/websocket.h"
@@ -1694,6 +1696,86 @@ void test_webgl_rendering_context() {
     }
 }
 
+void test_rivr_media_jit_and_binary_streaming() {
+    // 1. Verify rivr SSA/SIMD JIT media DSP kernels match scalar reference bit-for-bit
+    bool jit_ok = brwsr::init_rivr_media_jit();
+#ifdef BRWSR_HAS_RIVR_JS
+    CHECK(jit_ok && brwsr::rivr_media_jit_active());
+#else
+    (void)jit_ok;
+#endif
+    const auto& ops = media::dsp_ops();
+
+    // YUV420p -> RGBA8 BT.601 & BT.709 bit-exact check
+    uint8_t yrow[32], urow[16], vrow[16];
+    for (int i = 0; i < 32; ++i) yrow[i] = static_cast<uint8_t>(16 + i * 7);
+    for (int i = 0; i < 16; ++i) { urow[i] = static_cast<uint8_t>(64 + i * 8); vrow[i] = static_cast<uint8_t>(200 - i * 6); }
+    for (int cs = 0; cs <= 1; ++cs) {
+        uint8_t got[32 * 4]{}, ref[32 * 4]{};
+        ops.yuv420p_to_rgba_row(yrow, urow, vrow, got, 32, cs);
+        media::detail::scalar_yuv420p_to_rgba_row(yrow, urow, vrow, ref, 32, cs);
+        CHECK(std::memcmp(got, ref, sizeof(got)) == 0);
+    }
+
+    // Bilinear motion-compensation row bit-exact check
+    uint8_t s0[33], s1[33], mc_got[32]{}, mc_ref[32]{};
+    for (int i = 0; i < 33; ++i) { s0[i] = static_cast<uint8_t>(i * 7); s1[i] = static_cast<uint8_t>(255 - i * 5); }
+    ops.mc_bilinear_row(mc_got, s0, s1, 32, 5, 11);
+    media::detail::scalar_mc_bilinear_row(mc_ref, s0, s1, 32, 5, 11);
+    CHECK(std::memcmp(mc_got, mc_ref, sizeof(mc_got)) == 0);
+
+    // 4x4 integer IDCT + saturate-add bit-exact check
+    uint8_t blk_got[16], blk_ref[16];
+    int16_t coeff[16] = {320, -48, 24, -12, 64, 32, -16, 8, -32, 16, 4, -4, 12, -8, 2, -2};
+    for (int i = 0; i < 16; ++i) blk_got[i] = blk_ref[i] = static_cast<uint8_t>(100 + i * 3);
+    ops.idct4x4_add(blk_got, 4, coeff);
+    media::detail::scalar_idct4x4_add(blk_ref, 4, coeff);
+    CHECK(std::memcmp(blk_got, blk_ref, sizeof(blk_got)) == 0);
+
+    // MDCT window overlap-add float32 check
+    float cur[16], prev[16], win[32], oa_got[16]{}, oa_ref[16]{};
+    for (int i = 0; i < 16; ++i) { cur[i] = i * 0.25f - 1.5f; prev[i] = 1.0f - i * 0.1f; win[i] = (i + 0.5f) / 16.0f; win[16 + i] = 1.0f - win[i]; }
+    ops.window_overlap_add(oa_got, cur, prev, win, 16);
+    media::detail::scalar_window_overlap_add(oa_ref, cur, prev, win, 16);
+    bool oa_match = true;
+    for (int i = 0; i < 16; ++i) if (std::fabs(oa_got[i] - oa_ref[i]) > 1e-5f) oa_match = false;
+    CHECK(oa_match);
+
+    // 2. Binary streaming fetch().arrayBuffer(), ReadableStream reader, XHR arraybuffer, and dual-track MSE
+    brwsr::Browser b(320, 240, true);
+    b.load_html(
+        "<!doctype html><html><body>"
+        "<video id='mv' width='64' height='64'></video>"
+        "<script>"
+        "// Base64 of raw bytes [0x00, 0x01, 0x7f, 0x80, 0xfe, 0xff] = 'AAF/gP7/'\n"
+        "fetch('data:application/octet-stream;base64,AAF/gP7/').then(r => r.arrayBuffer()).then(ab => {"
+        "  window.__fetchAb = Array.from(new Uint8Array(ab)).join(',');"
+        "});"
+        "fetch('data:application/octet-stream;base64,AAF/gP7/').then(r => r.body.getReader().read()).then(c => {"
+        "  window.__stream = c.done + ':' + Array.from(c.value).join(',');"
+        "});"
+        "const x = new XMLHttpRequest();"
+        "x.open('GET', 'data:application/octet-stream;base64,AAF/gP7/', false);"
+        "x.responseType = 'arraybuffer';"
+        "x.send();"
+        "window.__xhrAb = Array.from(new Uint8Array(x.response)).join(',');"
+        "window.__mseCodecs = [MediaSource.isTypeSupported('video/mp4; codecs=\"avc1.42E01E\"'),"
+        "  MediaSource.isTypeSupported('video/webm; codecs=\"vp09.00.10.08\"'),"
+        "  MediaSource.isTypeSupported('video/mp4; codecs=\"av01.0.04M.08\"'),"
+        "  MediaSource.isTypeSupported('audio/mp4; codecs=\"mp4a.40.2\"'),"
+        "  MediaSource.isTypeSupported('audio/webm; codecs=\"opus\"')].join(',');"
+        "</script></body></html>",
+        brwsr::Url::parse("https://example.com/stream"));
+
+    if (b.js_engine().available()) {
+        std::string s;
+        CHECK(b.js_engine().eval("window.__fetchAb", &s) && s == "0,1,127,128,254,255");
+        CHECK(b.js_engine().eval("window.__stream", &s) && s == "false:0,1,127,128,254,255");
+        CHECK(b.js_engine().eval("window.__xhrAb", &s) && s == "0,1,127,128,254,255");
+        CHECK(b.js_engine().eval("window.__mseCodecs", &s) && s == "true,true,true,true,true");
+    }
+}
+
 } // namespace
 
 int main() {
@@ -1722,6 +1804,7 @@ int main() {
     test_websocket_sse_and_http2();
     test_webcrypto_storage_worker_and_wasm();
     test_webgl_rendering_context();
+    test_rivr_media_jit_and_binary_streaming();
 
     std::printf("brwsr tests: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
