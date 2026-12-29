@@ -16,7 +16,7 @@ namespace brwsr {
 struct Color {
     uint8_t r = 0, g = 0, b = 0, a = 0;
 
-    constexpr bool operator==(const Color& o) const = default;
+    constexpr bool operator==(const Color& o) const { return r == o.r && g == o.g && b == o.b && a == o.a; }
     constexpr bool transparent() const { return a == 0; }
     constexpr uint32_t to_rgba32() const {
         return (static_cast<uint32_t>(r) << 24) |

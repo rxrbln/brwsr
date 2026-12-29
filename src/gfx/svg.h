@@ -5,6 +5,7 @@
 #pragma once
 
 #include "core/color.h"
+#include "gfx/font.h"
 #include "gfx/image.h"
 #include "html/dom.h"
 
@@ -13,9 +14,11 @@
 namespace brwsr {
 
 // Rasterizes an inline <svg> DOM subtree into an RGBA8 Image at target pixel size.
-bool rasterize_svg_node(const Node* svg_node, int target_w, int target_h, Color current_color, Image& out);
+bool rasterize_svg_node(const Node* svg_node, int target_w, int target_h, Color current_color,
+                        Image& out, FontEngine* fonts = nullptr);
 
 // Parses and rasterizes a standalone SVG document (e.g. <img src="...svg"> or data:image/svg+xml).
-bool decode_svg(std::string_view svg_xml, int target_w, int target_h, Color current_color, Image& out);
+bool decode_svg(std::string_view svg_xml, int target_w, int target_h, Color current_color,
+                Image& out, FontEngine* fonts = nullptr);
 
 } // namespace brwsr

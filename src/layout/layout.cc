@@ -178,7 +178,12 @@ struct LayoutCtx {
                 if (auto p = try_key(node->parent->attr("src"))) return p;
             }
         }
+        if (node->tag == "canvas") {
+            if (node->media_image && node->media_image->valid()) return node->media_image;
+            return nullptr;
+        }
         if (node->tag == "video") {
+            if (node->media_image && node->media_image->valid()) return node->media_image;
             if (auto p = try_key(node->attr("poster"))) return p;
             return nullptr;
         }
@@ -510,7 +515,7 @@ struct LayoutCtx {
             }
             return std::clamp(w, 0.0f, max_w);
         }
-        if (node->is_element() && (node->tag == "img" || node->tag == "video")) {
+        if (node->is_element() && (node->tag == "img" || node->tag == "video" || node->tag == "canvas")) {
             float iw = 0.0f, ih = 0.0f;
             if (auto img = find_img_for(node)) {
                 iw = static_cast<float>(img->width);
@@ -518,7 +523,7 @@ struct LayoutCtx {
             } else {
                 if (node->has_attr("width")) parse_float(node->attr("width"), iw);
                 if (node->has_attr("height")) parse_float(node->attr("height"), ih);
-                if (node->tag == "video" && iw <= 0.0f && ih <= 0.0f) { iw = 300.0f; ih = 150.0f; }
+                if ((node->tag == "video" || node->tag == "canvas") && iw <= 0.0f && ih <= 0.0f) { iw = 300.0f; ih = 150.0f; }
             }
             if (has_definite_h(st.height, -1.0f) && iw > 0.0f && ih > 0.0f) {
                 float rh = len(st.height, 0.0f, st.font_size);
@@ -661,7 +666,7 @@ struct LayoutCtx {
                 w += sw + npad + nmar;
                 return;
             }
-            if (n->tag == "img" || n->tag == "video") {
+            if (n->tag == "img" || n->tag == "video" || n->tag == "canvas") {
                 float iw = 0.0f, ih = 0.0f;
                 if (auto img = find_img_for(n)) {
                     iw = static_cast<float>(img->width);
@@ -669,7 +674,7 @@ struct LayoutCtx {
                 } else {
                     if (n->has_attr("width")) parse_float(n->attr("width"), iw);
                     if (n->has_attr("height")) parse_float(n->attr("height"), ih);
-                    if (n->tag == "video" && iw <= 0.0f && ih <= 0.0f) { iw = 300.0f; ih = 150.0f; }
+                    if ((n->tag == "video" || n->tag == "canvas") && iw <= 0.0f && ih <= 0.0f) { iw = 300.0f; ih = 150.0f; }
                 }
                 if (has_definite_h(nst.height, -1.0f) && iw > 0.0f && ih > 0.0f)
                     iw = len(nst.height, 0.0f, nst.font_size) * (iw / ih);
@@ -1043,7 +1048,7 @@ struct LayoutCtx {
                 item_w += col_w[pl.col + c];
             }
             const auto& cst = style_of(pl.node);
-            bool is_rep = pl.node->is_element() && (pl.node->tag == "img" || pl.node->tag == "video" || pl.node->tag == "svg");
+            bool is_rep = pl.node->is_element() && (pl.node->tag == "img" || pl.node->tag == "video" || pl.node->tag == "canvas" || pl.node->tag == "svg");
             bool shrink_x = (st.justify_items != AlignItems::Stretch && cst.width.is_auto()) ||
                             (cst.width.is_auto() && is_rep);
             pl.box = shrink_x
@@ -1348,7 +1353,7 @@ struct LayoutCtx {
         const float vert_pb = box->pad_t + box->pad_b + st.border_top + st.border_bottom;
         const bool has_forced_w = (forced_border_w >= 0.0f);
 
-        const bool is_replaced = node->is_element() && (node->tag == "img" || node->tag == "video" || node->tag == "svg");
+        const bool is_replaced = node->is_element() && (node->tag == "img" || node->tag == "video" || node->tag == "canvas" || node->tag == "svg");
         if (has_forced_w) {
             border_w = forced_width_clamp(forced_border_w, st, containing_w);
         } else if (st.width.is_intrinsic()) {
@@ -1368,7 +1373,7 @@ struct LayoutCtx {
             } else {
                 if (node->has_attr("width")) parse_float(node->attr("width"), iw);
                 if (node->has_attr("height")) parse_float(node->attr("height"), ih);
-                if (node->tag == "video" && iw <= 0.0f && ih <= 0.0f) { iw = 300.0f; ih = 150.0f; }
+                if ((node->tag == "video" || node->tag == "canvas") && iw <= 0.0f && ih <= 0.0f) { iw = 300.0f; ih = 150.0f; }
             }
             if (has_definite_h(st.height, containing_h) && iw > 0.0f && ih > 0.0f) {
                 float rh = len(st.height, std::max(0.0f, containing_h), st.font_size);
@@ -1443,10 +1448,10 @@ struct LayoutCtx {
             if (rw >= 1.0f && rh >= 1.0f) {
                 auto svg_img = std::make_shared<Image>();
                 Color svg_col = st.svg_fill.transparent() ? st.color : st.svg_fill;
-                if (rasterize_svg_node(node, static_cast<int>(std::round(rw)), static_cast<int>(std::round(rh)), svg_col, *svg_img))
+                if (rasterize_svg_node(node, static_cast<int>(std::round(rw)), static_cast<int>(std::round(rh)), svg_col, *svg_img, &fonts))
                     box->image = std::move(svg_img);
             }
-        } else if (node->is_element() && (node->tag == "img" || node->tag == "video")) {
+        } else if (node->is_element() && (node->tag == "img" || node->tag == "video" || node->tag == "canvas")) {
             bool def_h = has_definite_h(st.height, containing_h);
             if (auto img = find_img_for(node)) {
                 box->image = std::move(img);
@@ -1484,8 +1489,8 @@ struct LayoutCtx {
                 else if (node->has_attr("height") && parse_float(node->attr("height"), ah)) {
                     if (node->has_attr("width") && parse_float(node->attr("width"), aw) && aw > 0.0f && content_w > 0.0f)
                         ah = content_w * (ah / aw);
-                } else if (node->tag == "video") {
-                    // CSS 2.1 §10.3.2 / §10.6.2 default 300x150 intrinsic box for <video> without poster/metadata
+                } else if (node->tag == "video" || node->tag == "canvas") {
+                    // CSS 2.1 §10.3.2 / §10.6.2 default 300x150 intrinsic box for <video>/<canvas>
                     ah = (content_w > 0.0f) ? (content_w * (150.0f / 300.0f)) : 150.0f;
                 }
                 box->content_box.h = ah;
@@ -1829,6 +1834,16 @@ struct LayoutCtx {
             float tx = len(st.translate_x, box.border_box.w, st.font_size);
             float ty = len(st.translate_y, box.border_box.h, st.font_size);
             offset_tree(box, tx, ty);
+        }
+        if (std::fabs(st.scale_x - 1.0f) > 1e-3f || std::fabs(st.scale_y - 1.0f) > 1e-3f) {
+            float sx = std::max(0.0f, st.scale_x);
+            float sy = std::max(0.0f, st.scale_y);
+            float cx = box.border_box.x + box.border_box.w * 0.5f;
+            float cy = box.border_box.y + box.border_box.h * 0.5f;
+            float nw = box.border_box.w * sx, nh = box.border_box.h * sy;
+            box.border_box = {cx - nw * 0.5f, cy - nh * 0.5f, nw, nh};
+            float cw = box.content_box.w * sx, ch = box.content_box.h * sy;
+            box.content_box = {cx - cw * 0.5f, cy - ch * 0.5f, cw, ch};
         }
         for (auto& ch : box.children) apply_transforms(*ch);
     }

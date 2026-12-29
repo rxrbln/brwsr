@@ -16,6 +16,8 @@
 
 namespace brwsr {
 
+struct Image;
+
 enum class NodeType : uint8_t {
     Document,
     Element,
@@ -51,6 +53,9 @@ struct Node {
     std::unique_ptr<Node> shadow_root;
     std::unique_ptr<Node> template_content;
     std::vector<std::string> shadow_css; // CSS text from shadowRoot.adoptedStyleSheets
+
+    // Live pixel backing shared by <canvas> (2D/WebGL) and <video> decoded frames
+    std::shared_ptr<Image> media_image;
 
     bool is_element() const { return type == NodeType::Element; }
     bool is_text() const { return type == NodeType::Text; }

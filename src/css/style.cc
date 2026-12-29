@@ -498,15 +498,28 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, const std::strin
             st.visually_hidden = true;
     } else if (prop == "filter") {
         std::string low = ascii_lower(val);
-        if (low == "none") st.filter_invert = false;
-        else if (low.find("invert(") != std::string::npos) {
-            size_t p = low.find("invert(") + 7;
-            float iv = 1.0f;
-            if (parse_float(std::string_view(low).substr(p), iv)) {
-                st.filter_invert = (low.find('%', p) != std::string::npos) ? (iv >= 50.0f) : (iv >= 0.5f);
-            } else {
-                st.filter_invert = true;
-            }
+        if (low == "none") {
+            st.filter_invert = false;
+            st.filter_opacity = 1.0f;
+            st.filter_brightness = 1.0f;
+            st.filter_grayscale = 0.0f;
+        } else {
+            auto parse_fn_val = [&](const char* fn, float& out) -> bool {
+                size_t pos = low.find(fn);
+                if (pos == std::string::npos) return false;
+                pos += std::string_view(fn).size();
+                float v = 0.0f;
+                if (!parse_float(std::string_view(low).substr(pos), v)) return false;
+                size_t close = low.find(')', pos);
+                bool pct = (close != std::string::npos && low.find('%', pos) < close);
+                out = pct ? (v * 0.01f) : v;
+                return true;
+            };
+            float fv = 0.0f;
+            if (parse_fn_val("invert(", fv)) st.filter_invert = (fv >= 0.5f);
+            if (parse_fn_val("opacity(", fv)) st.filter_opacity = std::clamp(fv, 0.0f, 1.0f);
+            if (parse_fn_val("brightness(", fv)) st.filter_brightness = std::max(0.0f, fv);
+            if (parse_fn_val("grayscale(", fv)) st.filter_grayscale = std::clamp(fv, 0.0f, 1.0f);
         }
     } else if (prop == "z-index") {
         if (ascii_ieq(val, "auto")) {
@@ -685,6 +698,8 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, const std::strin
         if (ascii_ieq(val, "none")) {
             st.translate_x = Length::px(0);
             st.translate_y = Length::px(0);
+            st.scale_x = st.scale_y = 1.0f;
+            st.rotate_deg = 0.0f;
         } else {
             for (auto tok : split_css_tokens(val)) {
                 if (ascii_istarts_with(tok, "translateX(") && tok.back() == ')') {
@@ -700,14 +715,112 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, const std::strin
                         parse_length(inner.substr(0, comma), st.translate_x, fp, root_font, vw, vh);
                         parse_length(inner.substr(comma + 1), st.translate_y, fp, root_font, vw, vh);
                     }
+                } else if (ascii_istarts_with(tok, "scaleX(") && tok.back() == ')') {
+                    float s = 1.0f;
+                    if (parse_float(tok.substr(7, tok.size() - 8), s)) st.scale_x = s;
+                } else if (ascii_istarts_with(tok, "scaleY(") && tok.back() == ')') {
+                    float s = 1.0f;
+                    if (parse_float(tok.substr(7, tok.size() - 8), s)) st.scale_y = s;
+                } else if (ascii_istarts_with(tok, "scale(") && tok.back() == ')') {
+                    std::string_view inner = tok.substr(6, tok.size() - 7);
+                    size_t comma = inner.find(',');
+                    float sx = 1.0f, sy = 1.0f;
+                    if (comma == std::string_view::npos) {
+                        if (parse_float(inner, sx)) st.scale_x = st.scale_y = sx;
+                    } else {
+                        if (parse_float(inner.substr(0, comma), sx)) st.scale_x = sx;
+                        if (parse_float(inner.substr(comma + 1), sy)) st.scale_y = sy;
+                    }
+                } else if (ascii_istarts_with(tok, "rotate(") && tok.back() == ')') {
+                    std::string_view inner = trim_view(tok.substr(7, tok.size() - 8));
+                    float deg = 0.0f;
+                    if (parse_float(inner, deg)) {
+                        if (inner.find("rad") != std::string_view::npos) deg *= 57.2957795f;
+                        else if (inner.find("turn") != std::string_view::npos) deg *= 360.0f;
+                        st.rotate_deg = deg;
+                    }
                 }
             }
         }
     } else if (prop == "background-image") {
-        if (ascii_ieq(val, "none")) st.background_image.clear();
-        else {
+        auto try_parse_grad = [&](std::string_view s, CssGradient& out) -> bool {
+            std::string low = ascii_lower(s);
+            size_t lp = low.find("linear-gradient(");
+            size_t rp = low.find("radial-gradient(");
+            bool is_rad = (rp != std::string::npos && (lp == std::string::npos || rp < lp));
+            size_t start = is_rad ? rp : lp;
+            if (start == std::string::npos) return false;
+            size_t open = start + 15;
+            int d = 0; size_t end = open;
+            for (; end < s.size(); ++end) {
+                if (s[end] == '(') ++d;
+                else if (s[end] == ')') { if (--d == 0) break; }
+            }
+            if (end >= s.size() || end <= open + 1) return false;
+            std::string_view body = s.substr(open + 1, end - open - 1);
+            // Split top-level comma args
+            std::vector<std::string_view> args;
+            size_t a0 = 0; int pd = 0;
+            for (size_t i = 0; i <= body.size(); ++i) {
+                if (i < body.size()) {
+                    if (body[i] == '(') ++pd;
+                    else if (body[i] == ')') --pd;
+                }
+                if (i == body.size() || (body[i] == ',' && pd == 0)) {
+                    args.push_back(trim_view(body.substr(a0, i - a0)));
+                    a0 = i + 1;
+                }
+            }
+            if (args.size() < 2) return false;
+            CssGradient g;
+            g.type = is_rad ? CssGradient::Type::Radial : CssGradient::Type::Linear;
+            size_t stop_start = 0;
+            if (!is_rad) {
+                std::string a0l = ascii_lower(args[0]);
+                if (a0l == "to right") { g.angle_deg = 90.0f; stop_start = 1; }
+                else if (a0l == "to left") { g.angle_deg = 270.0f; stop_start = 1; }
+                else if (a0l == "to top") { g.angle_deg = 0.0f; stop_start = 1; }
+                else if (a0l == "to bottom") { g.angle_deg = 180.0f; stop_start = 1; }
+                else if (a0l == "to bottom right") { g.angle_deg = 135.0f; stop_start = 1; }
+                else if (a0l == "to top right") { g.angle_deg = 45.0f; stop_start = 1; }
+                else if (a0l.find("deg") != std::string::npos) {
+                    float deg = 180.0f;
+                    if (parse_float(a0l, deg)) { g.angle_deg = deg; stop_start = 1; }
+                }
+            } else {
+                std::string a0l = ascii_lower(args[0]);
+                Color dummy;
+                if (!parse_color_or_current(args[0], st.color, dummy) &&
+                    (a0l.find("circle") != std::string::npos || a0l.find("ellipse") != std::string::npos || a0l.find("at ") != std::string::npos))
+                    stop_start = 1;
+            }
+            size_t nstops = (args.size() > stop_start) ? (args.size() - stop_start) : 0;
+            if (nstops < 2) return false;
+            for (size_t i = stop_start; i < args.size(); ++i) {
+                auto stoks = split_css_tokens(args[i]);
+                if (stoks.empty()) continue;
+                Color sc;
+                if (!parse_color_or_current(stoks[0], st.color, sc)) continue;
+                float pos = static_cast<float>(i - stop_start) / static_cast<float>(nstops - 1);
+                if (stoks.size() >= 2 && stoks[1].back() == '%') {
+                    float pct = 0.0f;
+                    if (parse_float(stoks[1].substr(0, stoks[1].size() - 1), pct))
+                        pos = std::clamp(pct * 0.01f, 0.0f, 1.0f);
+                }
+                g.stops.emplace_back(pos, sc);
+            }
+            if (g.stops.size() < 2) return false;
+            out = std::move(g);
+            return true;
+        };
+        if (ascii_ieq(val, "none")) {
+            st.background_image.clear();
+            st.bg_gradient = CssGradient{};
+        } else if (try_parse_grad(val, st.bg_gradient)) {
+            st.background_image.clear();
+        } else {
             std::string u = extract_css_url(val);
-            if (!u.empty()) st.background_image = std::move(u);
+            if (!u.empty()) { st.background_image = std::move(u); st.bg_gradient = CssGradient{}; }
         }
     } else if (prop == "background-repeat") {
         if (ascii_ieq(val, "no-repeat")) st.bg_repeat = BgRepeat::NoRepeat;
@@ -760,6 +873,7 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, const std::strin
     } else if (prop == "background") {
         st.background = Color::clear();
         st.background_image.clear();
+        st.bg_gradient = CssGradient{};
         st.bg_size = BgSize::Auto;
         st.bg_size_w = Length::auto_len();
         st.bg_size_h = Length::auto_len();
@@ -770,6 +884,9 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, const std::strin
         if (parse_color_or_current(val, st.color, c)) {
             st.background = c;
         } else {
+            if (ascii_lower(val).find("gradient(") != std::string::npos) {
+                apply_decl(st, parent, "background-image", val, parent_font, root_font, vw, vh);
+            }
             std::string u = extract_css_url(val);
             if (!u.empty()) st.background_image = std::move(u);
             int pos_idx = 0;
@@ -823,6 +940,75 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, const std::strin
         Color c;
         if (ascii_ieq(val, "currentColor")) st.svg_fill = Color::clear();
         else if (parse_css_color(val, c)) st.svg_fill = c;
+    } else if (prop == "animation-name") {
+        st.animation_name = ascii_ieq(val, "none") ? std::string{} : std::string(trim_view(val));
+    } else if (prop == "animation-duration" || prop == "animation-delay" || prop == "transition-duration") {
+        float t = 0.0f;
+        std::string low = ascii_lower(trim_view(val));
+        if (parse_float(low, t)) {
+            if (low.find("ms") != std::string::npos) t *= 0.001f;
+            if (prop == "animation-duration") st.animation_duration = std::max(0.0f, t);
+            else if (prop == "animation-delay") st.animation_delay = t;
+            else st.transition_duration = std::max(0.0f, t);
+        }
+    } else if (prop == "animation-iteration-count") {
+        if (ascii_ieq(val, "infinite")) st.animation_infinite = true;
+        else {
+            float c = 1.0f;
+            if (parse_float(val, c)) { st.animation_iterations = std::max(0.0f, c); st.animation_infinite = false; }
+        }
+    } else if (prop == "animation-direction") {
+        std::string low = ascii_lower(val);
+        st.animation_alternate = (low.find("alternate") != std::string::npos);
+    } else if (prop == "animation") {
+        if (ascii_ieq(val, "none")) {
+            st.animation_name.clear();
+            st.animation_duration = 0.0f;
+        } else {
+            int time_seen = 0;
+            for (auto tok : split_css_tokens(val)) {
+                std::string low = ascii_lower(tok);
+                if (low == "infinite") { st.animation_infinite = true; continue; }
+                if (low == "alternate" || low == "alternate-reverse") { st.animation_alternate = true; continue; }
+                if (low == "linear" || low == "ease" || low == "ease-in" || low == "ease-out" ||
+                    low == "ease-in-out" || low == "normal" || low == "reverse" || low == "forwards" ||
+                    low == "backwards" || low == "both" || low == "running" || low == "paused" ||
+                    ascii_istarts_with(low, "cubic-bezier(") || ascii_istarts_with(low, "steps("))
+                    continue;
+                float num = 0.0f;
+                if ((low.size() >= 2 && low.back() == 's') && parse_float(low, num)) {
+                    float secs = (low.size() >= 3 && low[low.size() - 2] == 'm') ? (num * 0.001f) : num;
+                    if (time_seen == 0) st.animation_duration = std::max(0.0f, secs);
+                    else st.animation_delay = secs;
+                    ++time_seen;
+                } else if (parse_float(low, num) && low[0] >= '0' && low[0] <= '9') {
+                    st.animation_iterations = std::max(0.0f, num);
+                    st.animation_infinite = false;
+                } else if (st.animation_name.empty()) {
+                    st.animation_name = std::string(tok);
+                }
+            }
+        }
+    } else if (prop == "transition-property") {
+        st.transition_property = ascii_lower(trim_view(val));
+    } else if (prop == "transition") {
+        if (ascii_ieq(val, "none")) {
+            st.transition_duration = 0.0f;
+            st.transition_property.clear();
+        } else {
+            for (auto tok : split_css_tokens(val)) {
+                std::string low = ascii_lower(tok);
+                float num = 0.0f;
+                if ((low.size() >= 2 && low.back() == 's') && parse_float(low, num)) {
+                    if (st.transition_duration == 0.0f) {
+                        st.transition_duration = std::max(0.0f, (low.size() >= 3 && low[low.size() - 2] == 'm') ? (num * 0.001f) : num);
+                    }
+                } else if (st.transition_property.empty() && low != "ease" && low != "linear" &&
+                           low != "ease-in" && low != "ease-out" && low != "ease-in-out") {
+                    st.transition_property = low;
+                }
+            }
+        }
     } else if (prop == "opacity") {
         float o = 1.0f;
         if (parse_float(val, o)) st.opacity = std::clamp(o, 0.0f, 1.0f);
@@ -1325,7 +1511,7 @@ const Stylesheet& default_ua_stylesheet() {
         tr { display: table-row; }
         td, th { display: table-cell; padding: 6px 10px; }
         th { font-weight: 700; }
-        img, svg, video { display: inline-block; }
+        img, svg, video, canvas { display: inline-block; }
         button { display: inline-block; padding: 4px 12px; background-color: #e2e8f0; color: #0f172a; border: 1px solid #94a3b8; border-radius: 6px; }
         input, select, textarea { display: inline-block; padding: 4px 8px; background-color: #ffffff; color: #0f172a; border: 1px solid #94a3b8; border-radius: 4px; }
         input:focus, select:focus, textarea:focus, button:focus { border-color: #2563eb; }

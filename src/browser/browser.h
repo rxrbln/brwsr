@@ -130,6 +130,7 @@ private:
     void run_scripts(Node* node);
     void paint_chrome(DisplayList& dl);
     void paint_select_popup(DisplayList& dl);
+    bool tick_css_animations(float dt_sec);
     void clamp_scroll(bool allow_overscroll = false);
     void focus_node(Node* target);
     void clear_active_state();
@@ -226,6 +227,8 @@ private:
     uint64_t _last_tap_ms = 0;
     float    _last_tap_x = 0.0f, _last_tap_y = 0.0f;
     uint64_t _synthetic_ms = 0;
+    float    _anim_time_sec = 0.0f;
+    bool     _has_active_animations = false;
 };
 
 } // namespace brwsr

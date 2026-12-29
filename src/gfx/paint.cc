@@ -35,6 +35,8 @@ bool establishes_stacking_context(const LayoutBox& box, bool is_root, bool paren
 
 void paint_box_self(const LayoutBox& box, std::vector<DrawCmd>& out, float op, bool& pushed_clip) {
     const auto& st = box.style;
+    op *= st.filter_opacity;
+    if (op <= 0.001f) return;
     Rect bb = box.border_box;
     Rect cb = box.content_box;
 
@@ -58,9 +60,62 @@ void paint_box_self(const LayoutBox& box, std::vector<DrawCmd>& out, float op, b
             out.push_back(std::move(cmd));
         }
 
-        // 2. Background color & background-image (CSS Backgrounds & Borders L3: size/repeat/position)
+        // 2. Background color, CSS gradients, & background-image (CSS Backgrounds & Borders L3)
         if (!st.background.transparent()) {
             DisplayList::fill_rect_into(out, bb, st.background, radius, op);
+        }
+        if (st.bg_gradient.type != CssGradient::Type::None && st.bg_gradient.stops.size() >= 2 && !bb.empty()) {
+            auto gimg = std::make_shared<Image>();
+            const int gw = 64, gh = 64;
+            gimg->width = gw;
+            gimg->height = gh;
+            gimg->rgba.resize(static_cast<size_t>(gw) * gh * 4);
+            const float rad = (st.bg_gradient.angle_deg - 90.0f) * 0.0174532925f;
+            const float dx = std::cos(rad), dy = std::sin(rad);
+            const auto& stops = st.bg_gradient.stops;
+            auto sample_stop = [&](float t) -> Color {
+                t = std::clamp(t, 0.0f, 1.0f);
+                if (t <= stops.front().first) return stops.front().second;
+                if (t >= stops.back().first) return stops.back().second;
+                for (size_t i = 0; i + 1 < stops.size(); ++i) {
+                    if (t >= stops[i].first && t <= stops[i + 1].first) {
+                        float span = std::max(1e-5f, stops[i + 1].first - stops[i].first);
+                        float f = (t - stops[i].first) / span;
+                        auto lerp8 = [f](uint8_t a, uint8_t b) {
+                            return static_cast<uint8_t>(std::clamp(static_cast<int>(std::round(a + (b - a) * f)), 0, 255));
+                        };
+                        return {lerp8(stops[i].second.r, stops[i + 1].second.r),
+                                lerp8(stops[i].second.g, stops[i + 1].second.g),
+                                lerp8(stops[i].second.b, stops[i + 1].second.b),
+                                lerp8(stops[i].second.a, stops[i + 1].second.a)};
+                    }
+                }
+                return stops.back().second;
+            };
+            for (int y = 0; y < gh; ++y) {
+                float ny = (static_cast<float>(y) + 0.5f) / static_cast<float>(gh) - 0.5f;
+                for (int x = 0; x < gw; ++x) {
+                    float nx = (static_cast<float>(x) + 0.5f) / static_cast<float>(gw) - 0.5f;
+                    float t = (st.bg_gradient.type == CssGradient::Type::Radial)
+                            ? (std::hypot(nx, ny) * 2.0f)
+                            : ((nx * dx + ny * dy) + 0.5f);
+                    Color c = sample_stop(t);
+                    size_t idx = (static_cast<size_t>(y) * gw + static_cast<size_t>(x)) * 4;
+                    gimg->rgba[idx + 0] = c.r;
+                    gimg->rgba[idx + 1] = c.g;
+                    gimg->rgba[idx + 2] = c.b;
+                    gimg->rgba[idx + 3] = c.a;
+                }
+            }
+            DrawCmd cmd;
+            cmd.op = DrawOp::Image;
+            cmd.rect = bb;
+            cmd.image = std::move(gimg);
+            cmd.object_fit = ObjectFit::Fill;
+            cmd.opacity = op;
+            cmd.radius = radius;
+            cmd.filter_invert = st.filter_invert;
+            out.push_back(std::move(cmd));
         }
         if (box.bg_image && box.bg_image->valid() && !bb.empty()) {
             if (st.bg_size == BgSize::Cover || st.bg_size == BgSize::Contain) {

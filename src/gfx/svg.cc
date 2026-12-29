@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "gfx/svg.h"
+#include "abi/utf8.h"
 #include "core/str.h"
 #include "css/css.h"
 #include "html/parser.h"
@@ -67,6 +68,7 @@ struct SvgStyle {
 struct SvgContext {
     const Node* svg_root = nullptr;
     const Node* doc_root = nullptr;
+    FontEngine* fonts = nullptr;
     std::vector<Stylesheet> sheets;
     std::unordered_map<std::string, const Node*> id_map;
 
@@ -795,6 +797,40 @@ void render_svg_rec(const Node* n, const Mat2D& xf, SvgStyle st, SvgContext& ctx
 
     Mat2D m = n->has_attr("transform") ? xf.mul(parse_transform(n->attr("transform"))) : xf;
 
+    // SVG <clipPath> masking: render element + subtree into a temporary buffer masked by clipPath alpha
+    if (!is_ref_root && n->has_attr("clip-path")) {
+        std::string_view rid = extract_ref_id(n->attr("clip-path"));
+        if (const Node* cp = ctx.find_by_id(rid); cp && cp->tag == "clippath") {
+            std::vector<uint8_t> layer(static_cast<size_t>(w) * h * 4u, 0);
+            std::vector<uint8_t> mask(static_cast<size_t>(w) * h * 4u, 0);
+            SvgStyle mst;
+            mst.fill = Color::white();
+            mst.has_fill = true;
+            mst.has_stroke = false;
+            mst.opacity = 1.0f;
+            mst.fill_opacity = 1.0f;
+            render_svg_rec(cp, m, mst, ctx, mask.data(), w, h, use_depth + 1, true);
+            render_svg_rec(n, xf, st, ctx, layer.data(), w, h, use_depth + 1, true);
+            for (size_t i = 0, np = static_cast<size_t>(w) * h; i < np; ++i) {
+                uint32_t ma = mask[i * 4 + 3];
+                if (ma == 0) continue;
+                uint32_t sa = (static_cast<uint32_t>(layer[i * 4 + 3]) * ma + 127u) / 255u;
+                if (sa == 0) continue;
+                uint8_t* dst = rgba + i * 4;
+                uint32_t da = dst[3];
+                uint32_t inv_sa = 255u - sa;
+                uint32_t oa = sa + (da * inv_sa + 127u) / 255u;
+                if (oa == 0) continue;
+                for (int c = 0; c < 3; ++c) {
+                    uint32_t pm = layer[i * 4 + c] * sa + (dst[c] * da * inv_sa + 127u) / 255u;
+                    dst[c] = static_cast<uint8_t>(std::min<uint32_t>(255u, (pm + oa / 2u) / oa));
+                }
+                dst[3] = static_cast<uint8_t>(std::min<uint32_t>(255u, oa));
+            }
+            return;
+        }
+    }
+
     auto attr_f = [&](std::string_view k, float def = 0.0f) {
         float v = def;
         if (n->has_attr(k)) parse_float(n->attr(k), v);
@@ -903,6 +939,59 @@ void render_svg_rec(const Node* n, const Mat2D& xf, SvgStyle st, SvgContext& ctx
             sp.closed = false;
             sp.pts = {{attr_f("x1"), attr_f("y1")}, {attr_f("x2"), attr_f("y2")}};
             polys.push_back(std::move(sp));
+        } else if (n->tag == "text" && ctx.fonts && st.has_fill) {
+            std::string txt = std::string(trim_view(n->text_content()));
+            if (!txt.empty()) {
+                float tx = attr_f("x", 0.0f) + attr_f("dx", 0.0f);
+                float ty = attr_f("y", 0.0f) + attr_f("dy", 0.0f);
+                float fsz = 16.0f;
+                if (n->has_attr("font-size")) parse_svg_px_length(n->attr("font-size"), fsz);
+                fsz = std::clamp(fsz * std::max(0.25f, scale), 5.0f, 256.0f);
+                int fw = 400;
+                if (n->has_attr("font-weight")) {
+                    std::string_view fws = n->attr("font-weight");
+                    if (ascii_ieq(fws, "bold") || fws == "700" || fws == "800" || fws == "900") fw = 700;
+                }
+                auto pos = m.apply(tx, ty);
+                float tw = ctx.fonts->measure_text(txt, FontFamily::Sans, fsz, fw, false);
+                std::string_view anchor = n->attr("text-anchor");
+                float pen_x = pos.first;
+                if (ascii_ieq(anchor, "middle")) pen_x -= tw * 0.5f;
+                else if (ascii_ieq(anchor, "end")) pen_x -= tw;
+                float pen_y = pos.second;
+                float eff_op = std::clamp(st.opacity * st.fill_opacity, 0.0f, 1.0f);
+                utf8::decode(txt.data(), txt.size(), [&](uint32_t cp) {
+                    if (cp == utf8::kInvalid) cp = utf8::kReplacement;
+                    const GlyphBitmap& g = ctx.fonts->glyph(cp, FontFamily::Sans, fsz, fw, false);
+                    int gx = static_cast<int>(std::round(pen_x)) + g.bearing_x;
+                    int gy = static_cast<int>(std::round(pen_y)) - g.bearing_y;
+                    for (int row = 0; row < g.height; ++row) {
+                        int py = gy + row;
+                        if (py < 0 || py >= h) continue;
+                        for (int col = 0; col < g.width; ++col) {
+                            int px = gx + col;
+                            if (px < 0 || px >= w) continue;
+                            uint8_t ga = g.alpha[static_cast<size_t>(row) * g.width + static_cast<size_t>(col)];
+                            if (ga == 0) continue;
+                            uint32_t sa = static_cast<uint32_t>(std::round(
+                                (static_cast<float>(st.fill.a) * static_cast<float>(ga) * eff_op) / 255.0f));
+                            if (sa == 0) continue;
+                            uint8_t* dst = rgba + (static_cast<size_t>(py) * w + static_cast<size_t>(px)) * 4;
+                            uint32_t da = dst[3], inv_sa = 255u - sa;
+                            uint32_t oa = sa + (da * inv_sa + 127u) / 255u;
+                            if (oa == 0) continue;
+                            uint8_t sc[3] = {st.fill.r, st.fill.g, st.fill.b};
+                            for (int c = 0; c < 3; ++c) {
+                                uint32_t pm = sc[c] * sa + (dst[c] * da * inv_sa + 127u) / 255u;
+                                dst[c] = static_cast<uint8_t>(std::min<uint32_t>(255u, (pm + oa / 2u) / oa));
+                            }
+                            dst[3] = static_cast<uint8_t>(std::min<uint32_t>(255u, oa));
+                        }
+                    }
+                    pen_x += g.advance;
+                });
+            }
+            return;
         }
 
         if (!polys.empty()) {
@@ -924,7 +1013,8 @@ void render_svg_rec(const Node* n, const Mat2D& xf, SvgStyle st, SvgContext& ctx
 
 } // namespace
 
-bool rasterize_svg_node(const Node* svg_node, int target_w, int target_h, Color current_color, Image& out) {
+bool rasterize_svg_node(const Node* svg_node, int target_w, int target_h, Color current_color,
+                        Image& out, FontEngine* fonts) {
     if (!svg_node || !svg_node->is_element()) return false;
 
     float vbx = 0, vby = 0, vbw = 0, vbh = 0;
@@ -991,6 +1081,7 @@ bool rasterize_svg_node(const Node* svg_node, int target_w, int target_h, Color 
 
     SvgContext ctx;
     ctx.svg_root = svg_node;
+    ctx.fonts = fonts;
     const Node* dr = svg_node;
     while (dr->parent) dr = dr->parent;
     ctx.doc_root = dr;
@@ -1005,12 +1096,13 @@ bool rasterize_svg_node(const Node* svg_node, int target_w, int target_h, Color 
     return true;
 }
 
-bool decode_svg(std::string_view svg_xml, int target_w, int target_h, Color current_color, Image& out) {
+bool decode_svg(std::string_view svg_xml, int target_w, int target_h, Color current_color,
+                Image& out, FontEngine* fonts) {
     auto doc = parse_html(svg_xml);
     if (!doc) return false;
     auto svgs = doc->get_elements_by_tag("svg");
     if (svgs.empty()) return false;
-    return rasterize_svg_node(svgs[0], target_w, target_h, current_color, out);
+    return rasterize_svg_node(svgs[0], target_w, target_h, current_color, out, fonts);
 }
 
 } // namespace brwsr

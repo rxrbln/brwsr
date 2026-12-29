@@ -76,8 +76,27 @@ struct StyleRule {
     uint32_t order = 0;
 };
 
+struct KeyframeStop {
+    float offset = 0.0f; // 0.0 .. 1.0
+    std::vector<Declaration> declarations;
+};
+
+struct KeyframesRule {
+    std::string name;
+    std::vector<KeyframeStop> stops;
+};
+
+struct FontFaceRule {
+    std::string family;
+    std::string src_url;
+    int         weight = 400;
+    bool        italic = false;
+};
+
 struct Stylesheet {
     std::vector<StyleRule> rules;
+    std::vector<KeyframesRule> keyframes;
+    std::vector<FontFaceRule> font_faces;
 };
 
 struct MediaEnv {

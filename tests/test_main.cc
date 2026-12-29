@@ -1142,6 +1142,64 @@ void test_interactive_forms_and_dom_events() {
     }
 }
 
+void test_canvas2d_svg_gradients_and_animations() {
+    brwsr::Browser b(400, 300, true);
+    b.load_html(
+        "<!doctype html><html><head><style>"
+        "@keyframes fadeMove { from { opacity: 0.2; transform: translateX(0px); } to { opacity: 1.0; transform: translateX(40px); } }"
+        "body{margin:0;background:#ffffff;}"
+        "#grad{width:100px;height:40px;background:linear-gradient(to right, #ff0000, #0000ff);}"
+        "#anim{width:40px;height:40px;background:#10b981;animation:fadeMove 1s linear;}"
+        "</style></head><body>"
+        "<div id='grad'></div>"
+        "<canvas id='c' width='64' height='64'></canvas>"
+        "<svg id='s' width='64' height='32' viewBox='0 0 64 32'>"
+        "  <defs><clipPath id='cp'><rect x='0' y='0' width='32' height='32'/></clipPath></defs>"
+        "  <rect x='0' y='0' width='64' height='32' fill='#ef4444' clip-path='url(#cp)'/>"
+        "  <text x='4' y='20' font-size='14' fill='#000000'>Hi</text>"
+        "</svg>"
+        "<div id='anim'></div>"
+        "<script>"
+        "const c = document.getElementById('c');"
+        "const ctx = c.getContext('2d');"
+        "ctx.fillStyle = '#22c55e';"
+        "ctx.fillRect(0, 0, 64, 64);"
+        "ctx.fillStyle = '#1d4ed8';"
+        "ctx.beginPath(); ctx.arc(32, 32, 16, 0, Math.PI * 2); ctx.fill();"
+        "const px = ctx.getImageData(4, 4, 1, 1).data;"
+        "const cx = ctx.getImageData(32, 32, 1, 1).data;"
+        "window.__canvasRes = [px[0], px[1], px[2], cx[0], cx[1], cx[2], c.toDataURL().startsWith('data:image/png;base64,')].join(',');"
+        "const bb = document.getElementById('s').getBBox();"
+        "window.__svgBox = [bb.width, bb.height].join(',');"
+        "</script></body></html>",
+        brwsr::Url::parse("https://example.com/gfx"));
+
+    b.render_software();
+    // Verify linear-gradient painted red on left edge and blue on right edge
+    const uint8_t* fb = b.software_renderer().pixels();
+    CHECK(fb[(20 * 400 + 4) * 4 + 0] > 200 && fb[(20 * 400 + 4) * 4 + 2] < 50);
+    CHECK(fb[(20 * 400 + 95) * 4 + 2] > 200 && fb[(20 * 400 + 95) * 4 + 0] < 50);
+
+    // Verify CSS @keyframes animation advances smoothly across tick_frame
+    const brwsr::Node* anim = b.document()->get_element_by_id("anim");
+    const brwsr::LayoutBox* ab0 = b.layout_root()->find_box(anim);
+    CHECK(ab0 != nullptr);
+    float x0 = ab0->border_box.x;
+    for (int f = 0; f < 30; ++f) b.tick_frame(false, 1.0f / 60.0f);
+    b.update();
+    const brwsr::LayoutBox* ab1 = b.layout_root()->find_box(anim);
+    CHECK(ab1 != nullptr && ab1->border_box.x > x0 + 15.0f && ab1->border_box.x < x0 + 25.0f);
+
+    // Verify pixel-backed Canvas 2D + PNG toDataURL + SVG getBBox
+    if (b.js_engine().available()) {
+        std::string res;
+        CHECK(b.js_engine().eval("window.__canvasRes", &res));
+        CHECK(res == "34,197,94,29,78,216,true");
+        CHECK(b.js_engine().eval("window.__svgBox", &res));
+        CHECK(res == "64,32");
+    }
+}
+
 } // namespace
 
 int main() {
@@ -1164,6 +1222,7 @@ int main() {
     test_spa_js_and_layout_standards();
     test_mobile_tablet_touch_and_zoom();
     test_interactive_forms_and_dom_events();
+    test_canvas2d_svg_gradients_and_animations();
 
     std::printf("brwsr tests: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

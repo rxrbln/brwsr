@@ -659,6 +659,87 @@ void parse_rules_into(std::string_view s, Stylesheet& sheet, uint32_t& order, co
             } else if (ascii_istarts_with(prelude, "@container")) {
                 if (eval_container_query(prelude.substr(10), env))
                     parse_rules_into(body, sheet, order, env, depth + 1);
+            } else if (ascii_istarts_with(prelude, "@keyframes") || ascii_istarts_with(prelude, "@-webkit-keyframes")) {
+                size_t klen = ascii_istarts_with(prelude, "@keyframes") ? 10 : 18;
+                std::string kname(trim_view(prelude.substr(klen)));
+                if (kname.size() >= 2 && (kname.front() == '"' || kname.front() == '\''))
+                    kname = kname.substr(1, kname.size() - 2);
+                if (!kname.empty()) {
+                    KeyframesRule kr;
+                    kr.name = std::move(kname);
+                    size_t kp = 0, kn = body.size();
+                    while (kp < kn) {
+                        while (kp < kn && is_ascii_space(body[kp])) ++kp;
+                        size_t ks = kp;
+                        while (kp < kn && body[kp] != '{') ++kp;
+                        if (kp >= kn) break;
+                        std::string_view sel = trim_view(body.substr(ks, kp - ks));
+                        ++kp;
+                        size_t kb = kp;
+                        int kbd = 1;
+                        while (kp < kn && kbd > 0) {
+                            if (body[kp] == '{') ++kbd;
+                            else if (body[kp] == '}') --kbd;
+                            ++kp;
+                        }
+                        std::string_view kdecl = body.substr(kb, (kp > kb ? kp - kb - 1 : 0));
+                        auto decls = parse_inline_style(kdecl);
+                        size_t sp = 0;
+                        while (sp < sel.size()) {
+                            size_t comma = sel.find(',', sp);
+                            std::string_view part = trim_view(sel.substr(sp, comma == std::string_view::npos ? std::string_view::npos : comma - sp));
+                            float off = -1.0f;
+                            if (ascii_ieq(part, "from")) off = 0.0f;
+                            else if (ascii_ieq(part, "to")) off = 1.0f;
+                            else if (!part.empty() && part.back() == '%') {
+                                float pct = 0.0f;
+                                if (parse_float(part.substr(0, part.size() - 1), pct))
+                                    off = std::clamp(pct * 0.01f, 0.0f, 1.0f);
+                            }
+                            if (off >= 0.0f) kr.stops.push_back({off, decls});
+                            if (comma == std::string_view::npos) break;
+                            sp = comma + 1;
+                        }
+                    }
+                    std::sort(kr.stops.begin(), kr.stops.end(),
+                              [](const KeyframeStop& a, const KeyframeStop& b) { return a.offset < b.offset; });
+                    if (!kr.stops.empty()) sheet.keyframes.push_back(std::move(kr));
+                }
+            } else if (ascii_istarts_with(prelude, "@font-face")) {
+                FontFaceRule ff;
+                for (const auto& d : parse_inline_style(body)) {
+                    if (d.property == "font-family") {
+                        std::string_view fv = trim_view(d.value);
+                        if (fv.size() >= 2 && (fv.front() == '"' || fv.front() == '\''))
+                            fv = fv.substr(1, fv.size() - 2);
+                        ff.family = ascii_lower(fv);
+                    } else if (d.property == "font-weight") {
+                        int w = 400;
+                        if (ascii_ieq(d.value, "bold")) w = 700;
+                        else if (parse_int(d.value, w)) {}
+                        ff.weight = w;
+                    } else if (d.property == "font-style") {
+                        ff.italic = ascii_ieq(d.value, "italic") || ascii_ieq(d.value, "oblique");
+                    } else if (d.property == "src") {
+                        size_t u = d.value.find("url(");
+                        while (u != std::string::npos) {
+                            size_t c = d.value.find(')', u + 4);
+                            if (c == std::string::npos) break;
+                            std::string_view raw = trim_view(std::string_view(d.value).substr(u + 4, c - u - 4));
+                            if (raw.size() >= 2 && (raw.front() == '"' || raw.front() == '\''))
+                                raw = raw.substr(1, raw.size() - 2);
+                            std::string low = ascii_lower(raw);
+                            // Prefer TTF/OTF/WOFF1 over WOFF2 when multiple sources are listed
+                            bool preferred = (low.find(".ttf") != std::string::npos ||
+                                              low.find(".otf") != std::string::npos ||
+                                              (low.find(".woff") != std::string::npos && low.find(".woff2") == std::string::npos));
+                            if (ff.src_url.empty() || preferred) ff.src_url = std::string(raw);
+                            if (preferred) break;
+                            u = d.value.find("url(", c + 1);
+                        }
+                    }
+                }
+                if (!ff.family.empty() && !ff.src_url.empty()) sheet.font_faces.push_back(std::move(ff));
             }
             continue;
         }

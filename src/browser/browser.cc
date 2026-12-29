@@ -266,6 +266,9 @@ bool Browser::load_html(std::string_view html, const Url& base_url) {
     _focus_initial_value.clear();
     _pointer_buttons = 0;
     _click_detail = 0;
+    _last_tap_ms = 0;
+    _anim_time_sec = 0.0f;
+    _has_active_animations = false;
     _viewport_meta = ViewportMeta{};
     _author_sheets.clear();
     _loaded_sheet_keys.clear();
@@ -931,6 +934,11 @@ bool Browser::tick_frame(bool allow_idle_prerender, float dt_sec) {
     ease_axis(_scroll_x, _target_scroll_x);
     ease_axis(_scroll_y, _target_scroll_y);
 
+    // 4b. Tick CSS @keyframes animations
+    if (tick_css_animations(dt)) {
+        moved = true;
+    }
+
     if (moved) {
         clamp_scroll();
         _dirty_present = true;
@@ -958,6 +966,13 @@ void Browser::update() {
         sync_stylesheets();
         _styles = compute_styles(*_doc, _author_sheets, menv);
         collect_visible_images();
+        _has_active_animations = false;
+        for (const auto& kv : _styles) {
+            if (!kv.second.animation_name.empty() && kv.second.animation_duration > 0.0f) {
+                _has_active_animations = true;
+                break;
+            }
+        }
         _doc->dirty_style = false;
         _doc->dirty_layout = true;
     }
@@ -1047,6 +1062,96 @@ void Browser::paint_chrome(DisplayList& dl) {
         zt.font_family = FontFamily::Mono;
         dst.push_back(std::move(zt));
     }
+}
+
+bool Browser::tick_css_animations(float dt_sec) {
+    if (!_doc || !_has_active_animations) return false;
+    _anim_time_sec += dt_sec;
+    auto find_kf = [&](const std::string& name) -> const KeyframesRule* {
+        for (auto it = _author_sheets.rbegin(); it != _author_sheets.rend(); ++it) {
+            for (const auto& kr : it->keyframes) {
+                if (kr.name == name) return &kr;
+            }
+        }
+        return nullptr;
+    };
+
+    bool any_changed = false;
+    for (auto& kv : _styles) {
+        ComputedStyle& st = kv.second;
+        if (st.animation_name.empty() || st.animation_duration <= 0.0f) continue;
+        const KeyframesRule* kr = find_kf(st.animation_name);
+        if (!kr || kr->stops.empty()) continue;
+
+        float elapsed = _anim_time_sec - st.animation_delay;
+        if (elapsed < 0.0f) continue;
+        float cyc = elapsed / st.animation_duration;
+        if (!st.animation_infinite && cyc > st.animation_iterations) cyc = st.animation_iterations;
+        int iter_idx = static_cast<int>(std::floor(cyc));
+        float prog = cyc - std::floor(cyc);
+        if (!st.animation_infinite && cyc >= st.animation_iterations) prog = 1.0f;
+        if (st.animation_alternate && (iter_idx & 1)) prog = 1.0f - prog;
+
+        // Locate surrounding keyframe stops [s0, s1]
+        const KeyframeStop* s0 = &kr->stops.front();
+        const KeyframeStop* s1 = &kr->stops.back();
+        for (size_t i = 0; i + 1 < kr->stops.size(); ++i) {
+            if (prog >= kr->stops[i].offset && prog <= kr->stops[i + 1].offset) {
+                s0 = &kr->stops[i];
+                s1 = &kr->stops[i + 1];
+                break;
+            }
+        }
+        float span = s1->offset - s0->offset;
+        float t = (span > 1e-5f) ? std::clamp((prog - s0->offset) / span, 0.0f, 1.0f) : 1.0f;
+
+        auto eval_stop = [&](const KeyframeStop* s, float& op, Color& bg, float& tx, float& ty, float& sx, float& sy,
+                             bool& has_op, bool& has_bg, bool& has_tf) {
+            for (const auto& d : s->declarations) {
+                if (d.property == "opacity") {
+                    float v = 1.0f;
+                    if (parse_float(d.value, v)) { op = std::clamp(v, 0.0f, 1.0f); has_op = true; }
+                } else if (d.property == "background-color" || d.property == "background") {
+                    Color c;
+                    if (parse_css_color(d.value, c)) { bg = c; has_bg = true; }
+                } else if (d.property == "transform") {
+                    has_tf = true;
+                    for (auto tok : split_ws(d.value)) {
+                        if (ascii_istarts_with(tok, "translateX(") && tok.back() == ')') parse_float(tok.substr(11, tok.size() - 12), tx);
+                        else if (ascii_istarts_with(tok, "translateY(") && tok.back() == ')') parse_float(tok.substr(11, tok.size() - 12), ty);
+                        else if (ascii_istarts_with(tok, "scale(") && tok.back() == ')') {
+                            float sc = 1.0f;
+                            if (parse_float(tok.substr(6, tok.size() - 7), sc)) sx = sy = sc;
+                        }
+                    }
+                }
+            }
+        };
+
+        float op0 = st.opacity, op1 = st.opacity, tx0 = 0, ty0 = 0, tx1 = 0, ty1 = 0, sx0 = 1, sy0 = 1, sx1 = 1, sy1 = 1;
+        Color bg0 = st.background, bg1 = st.background;
+        bool hop0 = false, hop1 = false, hbg0 = false, hbg1 = false, htf0 = false, htf1 = false;
+        eval_stop(s0, op0, bg0, tx0, ty0, sx0, sy0, hop0, hbg0, htf0);
+        eval_stop(s1, op1, bg1, tx1, ty1, sx1, sy1, hop1, hbg1, htf1);
+        if (hop0 || hop1) { st.opacity = op0 + (op1 - op0) * t; any_changed = true; }
+        if (hbg0 || hbg1) {
+            auto l8 = [t](uint8_t a, uint8_t b) { return static_cast<uint8_t>(std::clamp(static_cast<int>(std::round(a + (b - a) * t)), 0, 255)); };
+            st.background = {l8(bg0.r, bg1.r), l8(bg0.g, bg1.g), l8(bg0.b, bg1.b), l8(bg0.a, bg1.a)};
+            any_changed = true;
+        }
+        if (htf0 || htf1) {
+            st.translate_x = Length::px(tx0 + (tx1 - tx0) * t);
+            st.translate_y = Length::px(ty0 + (ty1 - ty0) * t);
+            st.scale_x = sx0 + (sx1 - sx0) * t;
+            st.scale_y = sy0 + (sy1 - sy0) * t;
+            any_changed = true;
+        }
+    }
+    if (any_changed) {
+        _doc->dirty_layout = true;
+        _doc->dirty_paint = true;
+    }
+    return any_changed;
 }
 
 void Browser::paint_select_popup(DisplayList& dl) {

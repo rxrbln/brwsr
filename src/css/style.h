@@ -90,6 +90,13 @@ struct BoxShadow {
     bool  present = false;
 };
 
+struct CssGradient {
+    enum class Type : uint8_t { None, Linear, Radial };
+    Type  type = Type::None;
+    float angle_deg = 180.0f; // CSS default: top-to-bottom (180deg)
+    std::vector<std::pair<float, Color>> stops;
+};
+
 struct ComputedStyle {
     Display   display = Display::Inline;
     Position  position = Position::Static;
@@ -101,6 +108,9 @@ struct ComputedStyle {
     bool      visible = true;      // visibility: visible vs hidden
     bool      visually_hidden = false; // clip: rect(0,0,0,0) / sr-only
     bool      filter_invert = false;   // CSS filter: invert(1)
+    float     filter_opacity = 1.0f;
+    float     filter_brightness = 1.0f;
+    float     filter_grayscale = 0.0f;
     bool      has_clearfix = false;    // ::after { clear: both }
     bool      list_marker = true;  // list-style-type != none
     int       z_index = 0;
@@ -134,9 +144,13 @@ struct ComputedStyle {
 
     Length translate_x = Length::px(0);
     Length translate_y = Length::px(0);
+    float  scale_x = 1.0f;
+    float  scale_y = 1.0f;
+    float  rotate_deg = 0.0f;
 
     Color       background = Color::clear();
     std::string background_image; // resolved URL from background-image: url(...)
+    CssGradient bg_gradient;      // linear-gradient(...) / radial-gradient(...)
     BgSize      bg_size = BgSize::Auto;
     Length      bg_size_w = Length::auto_len();
     Length      bg_size_h = Length::auto_len();
@@ -184,6 +198,16 @@ struct ComputedStyle {
     int grid_col_span = 1;
     int grid_row_start = 0;
     int grid_row_span = 1;
+
+    // CSS Animations & Transitions
+    std::string animation_name;
+    float       animation_duration = 0.0f; // seconds
+    float       animation_delay = 0.0f;
+    float       animation_iterations = 1.0f;
+    bool        animation_infinite = false;
+    bool        animation_alternate = false;
+    std::string transition_property;
+    float       transition_duration = 0.0f; // seconds
 
     // Custom properties (inherited)
     std::unordered_map<std::string, std::string> custom_props;

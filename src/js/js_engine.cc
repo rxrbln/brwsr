@@ -3,9 +3,12 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "js/js_engine.h"
+#include "core/color.h"
 #include "core/str.h"
 #include "core/url.h"
 #include "css/css.h"
+#include "gfx/canvas.h"
+#include "gfx/font.h"
 #include "html/parser.h"
 
 #ifdef BRWSR_HAS_RIVR_JS
@@ -82,6 +85,8 @@ struct DomBridge {
     std::unordered_map<uint32_t, Node*>     node_ptrs;
     std::vector<EventListener> listeners;
     std::unordered_map<uint32_t, std::unique_ptr<Node>> detached_nodes;
+    std::unordered_map<uint32_t, std::unique_ptr<Canvas2D>> canvases;
+    std::unique_ptr<FontEngine> canvas_fonts;
 };
 
 void untrack_children(DomBridge* b, Node* n) {
@@ -1390,7 +1395,25 @@ constexpr const char* kWebApiPrelude = R"JS(
   class HTMLMediaElement extends HTMLElement {}
   class HTMLVideoElement extends HTMLMediaElement {}
   class HTMLAudioElement extends HTMLMediaElement {}
-  class SVGElement extends Element {}
+  class SVGElement extends Element {
+    getBBox() {
+      const f = (k) => { const v = parseFloat(this.getAttribute(k)); return isFinite(v) ? v : 0; };
+      if (this.localName === 'circle') {
+        const cx = f('cx'), cy = f('cy'), r = f('r');
+        return { x: cx - r, y: cy - r, width: r * 2, height: r * 2 };
+      }
+      if (this.localName === 'ellipse') {
+        const cx = f('cx'), cy = f('cy'), rx = f('rx'), ry = f('ry');
+        return { x: cx - rx, y: cy - ry, width: rx * 2, height: ry * 2 };
+      }
+      const vb = this.getAttribute('viewBox');
+      if (vb) {
+        const p = vb.trim().split(/[\s,]+/).map(Number);
+        if (p.length >= 4 && p.every(isFinite)) return { x: p[0], y: p[1], width: p[2], height: p[3] };
+      }
+      return { x: f('x'), y: f('y'), width: f('width'), height: f('height') };
+    }
+  }
   class SVGSVGElement extends SVGElement {}
   class CharacterData extends Node {}
   class Attr extends Node {}
@@ -1794,63 +1817,95 @@ constexpr const char* kWebApiPrelude = R"JS(
   }
   Object.defineProperty(HTMLElement.prototype, 'offsetParent', { value: null, writable: true, configurable: true });
 
-  // --- HTMLCanvasElement & CanvasRenderingContext2D ---
+  // --- HTMLCanvasElement & CanvasRenderingContext2D (real pixel-backed native 2D canvas) ---
+  class CanvasGradient {
+    constructor(type, x0, y0, r0, x1, y1, r1) {
+      this.__grad = type; this.x0 = +x0 || 0; this.y0 = +y0 || 0; this.r0 = +r0 || 0;
+      this.x1 = +x1 || 0; this.y1 = +y1 || 0; this.r1 = +r1 || 0;
+      this.stops = [];
+    }
+    addColorStop(offset, color) { this.stops.push([+offset || 0, String(color || '#000')]); }
+  }
   class CanvasRenderingContext2D {
     constructor(canvas) {
       this.canvas = canvas;
-      this.fillStyle = '#000000';
-      this.strokeStyle = '#000000';
-      this.globalAlpha = 1;
+      this._fillStyle = '#000000';
+      this._strokeStyle = '#000000';
+      this._globalAlpha = 1;
+      this._lineWidth = 1;
+      this._font = '10px sans-serif';
+      this._textAlign = 'start';
+      this._textBaseline = 'alphabetic';
       this.globalCompositeOperation = 'source-over';
-      this.font = '10px sans-serif';
-      this.lineWidth = 1;
       this.lineCap = 'butt';
       this.lineJoin = 'miter';
       this.miterLimit = 10;
-      this.textAlign = 'start';
-      this.textBaseline = 'alphabetic';
       this.shadowBlur = 0;
       this.shadowColor = 'rgba(0, 0, 0, 0)';
       this.shadowOffsetX = 0;
       this.shadowOffsetY = 0;
       this.imageSmoothingEnabled = true;
+      this._op('init');
     }
-    fillRect() {}
-    clearRect() {}
-    strokeRect() {}
-    beginPath() {}
-    moveTo() {}
-    lineTo() {}
-    closePath() {}
-    arc() {}
-    arcTo() {}
-    bezierCurveTo() {}
-    quadraticCurveTo() {}
-    ellipse() {}
-    rect() {}
-    roundRect() {}
-    fill() {}
-    stroke() {}
-    save() {}
-    restore() {}
-    translate() {}
-    scale() {}
-    rotate() {}
-    transform() {}
-    setTransform() {}
-    resetTransform() {}
-    getTransform() { return { a: 1, b: 0, c: 0, d: 1, e: 0, f: 0 }; }
+    _op(name, a, b, c, d, e, f, g, h) {
+      return typeof G.__brwsr_canvas_op === 'function' ? G.__brwsr_canvas_op(this.canvas, name, a, b, c, d, e, f, g, h) : undefined;
+    }
+    get fillStyle() { return this._fillStyle; }
+    set fillStyle(v) { this._fillStyle = v; this._op('fillStyle', v); }
+    get strokeStyle() { return this._strokeStyle; }
+    set strokeStyle(v) { this._strokeStyle = v; this._op('strokeStyle', v); }
+    get globalAlpha() { return this._globalAlpha; }
+    set globalAlpha(v) { this._globalAlpha = +v; this._op('globalAlpha', +v); }
+    get lineWidth() { return this._lineWidth; }
+    set lineWidth(v) { this._lineWidth = +v; this._op('lineWidth', +v); }
+    get font() { return this._font; }
+    set font(v) { this._font = String(v); this._op('font', this._font); }
+    get textAlign() { return this._textAlign; }
+    set textAlign(v) { this._textAlign = String(v); this._op('textAlign', this._textAlign); }
+    get textBaseline() { return this._textBaseline; }
+    set textBaseline(v) { this._textBaseline = String(v); this._op('textBaseline', this._textBaseline); }
+    fillRect(x, y, w, h) { this._op('fillRect', +x || 0, +y || 0, +w || 0, +h || 0); }
+    clearRect(x, y, w, h) { this._op('clearRect', +x || 0, +y || 0, +w || 0, +h || 0); }
+    strokeRect(x, y, w, h) { this._op('strokeRect', +x || 0, +y || 0, +w || 0, +h || 0); }
+    beginPath() { this._op('beginPath'); }
+    moveTo(x, y) { this._op('moveTo', +x || 0, +y || 0); }
+    lineTo(x, y) { this._op('lineTo', +x || 0, +y || 0); }
+    closePath() { this._op('closePath'); }
+    arc(x, y, r, sa, ea, ccw) { this._op('arc', +x || 0, +y || 0, +r || 0, +sa || 0, +ea || 0, !!ccw); }
+    arcTo(x1, y1, x2, y2) { this._op('lineTo', +x1 || 0, +y1 || 0); this._op('lineTo', +x2 || 0, +y2 || 0); }
+    bezierCurveTo(cp1x, cp1y, cp2x, cp2y, x, y) { this._op('bezierCurveTo', +cp1x || 0, +cp1y || 0, +cp2x || 0, +cp2y || 0, +x || 0, +y || 0); }
+    quadraticCurveTo(cpx, cpy, x, y) { this._op('quadraticCurveTo', +cpx || 0, +cpy || 0, +x || 0, +y || 0); }
+    ellipse(x, y, rx, ry, rot, sa, ea, ccw) { this._op('ellipse', +x || 0, +y || 0, +rx || 0, +ry || 0, +rot || 0, +sa || 0, +ea || 0, !!ccw); }
+    rect(x, y, w, h) { this._op('rect', +x || 0, +y || 0, +w || 0, +h || 0); }
+    roundRect(x, y, w, h, r) { const rv = Array.isArray(r) ? (+r[0] || 0) : (+r || 0); this._op('roundRect', +x || 0, +y || 0, +w || 0, +h || 0, rv); }
+    fill(rule) { this._op('fill', rule === 'evenodd'); }
+    stroke() { this._op('stroke'); }
+    save() { this._op('save'); }
+    restore() { this._op('restore'); }
+    translate(x, y) { this._op('translate', +x || 0, +y || 0); }
+    scale(x, y) { this._op('scale', +x || 0, +y || 0); }
+    rotate(a) { this._op('rotate', +a || 0); }
+    transform(a, b, c, d, e, f) { this._op('transform', +a || 0, +b || 0, +c || 0, +d || 0, +e || 0, +f || 0); }
+    setTransform(a, b, c, d, e, f) { this._op('setTransform', +a || 0, +b || 0, +c || 0, +d || 0, +e || 0, +f || 0); }
+    resetTransform() { this._op('resetTransform'); }
+    getTransform() { return this._op('getTransform') || { a: 1, b: 0, c: 0, d: 1, e: 0, f: 0 }; }
     clip() {}
     setLineDash() {}
     getLineDash() { return []; }
     isPointInPath() { return false; }
     measureText(s) {
       const str = String(s === undefined ? '' : s);
-      return { width: str.length * 8, actualBoundingBoxAscent: 8, actualBoundingBoxDescent: 2 };
+      const w = this._op('measureText', str);
+      return { width: typeof w === 'number' ? w : str.length * 8, actualBoundingBoxAscent: 8, actualBoundingBoxDescent: 2 };
     }
-    fillText() {}
-    strokeText() {}
-    drawImage() {}
+    fillText(s, x, y) { this._op('fillText', String(s === undefined ? '' : s), +x || 0, +y || 0); }
+    strokeText(s, x, y) { this._op('fillText', String(s === undefined ? '' : s), +x || 0, +y || 0); }
+    drawImage(src, a, b, c, d, e, f, g, h) {
+      if (!src) return;
+      if (arguments.length === 3) this._op('drawImage', src, 0, 0, src.width || 0, src.height || 0, +a || 0, +b || 0, src.width || 0, src.height || 0);
+      else if (arguments.length === 5) this._op('drawImage', src, 0, 0, src.width || 0, src.height || 0, +a || 0, +b || 0, +c || 0, +d || 0);
+      else if (arguments.length >= 9) this._op('drawImage', src, +a || 0, +b || 0, +c || 0, +d || 0, +e || 0, +f || 0, +g || 0, +h || 0);
+    }
     createImageData(w, h) {
       let iw, ih;
       if (w && typeof w === 'object' && typeof w.width === 'number') {
@@ -1860,15 +1915,22 @@ constexpr const char* kWebApiPrelude = R"JS(
       }
       return { width: iw, height: ih, data: new Uint8ClampedArray(iw * ih * 4) };
     }
-    getImageData(_x, _y, w, h) {
+    getImageData(x, y, w, h) {
       const iw = Math.max(0, w | 0), ih = Math.max(0, h | 0);
-      return { width: iw, height: ih, data: new Uint8ClampedArray(iw * ih * 4) };
+      const arr = this._op('getImageData', x | 0, y | 0, iw, ih);
+      const data = new Uint8ClampedArray(iw * ih * 4);
+      if (arr && arr.length) { for (let i = 0; i < data.length && i < arr.length; i++) data[i] = arr[i]; }
+      return { width: iw, height: ih, data };
     }
-    putImageData() {}
-    createLinearGradient() { return { addColorStop() {} }; }
-    createRadialGradient() { return { addColorStop() {} }; }
+    putImageData(imgData, dx, dy) {
+      if (!imgData || !imgData.data) return;
+      this._op('putImageData', imgData.data, imgData.width | 0, imgData.height | 0, dx | 0, dy | 0);
+    }
+    createLinearGradient(x0, y0, x1, y1) { return new CanvasGradient('linear', x0, y0, 0, x1, y1, 0); }
+    createRadialGradient(x0, y0, r0, x1, y1, r1) { return new CanvasGradient('radial', x0, y0, r0, x1, y1, r1); }
     createPattern() { return {}; }
   }
+  G.CanvasGradient = CanvasGradient;
   G.CanvasRenderingContext2D = CanvasRenderingContext2D;
 
   HTMLElement.prototype.getContext = function(type) {
@@ -1877,7 +1939,13 @@ constexpr const char* kWebApiPrelude = R"JS(
     if (!this.__brwsr_ctx2d) this.__brwsr_ctx2d = new CanvasRenderingContext2D(this);
     return this.__brwsr_ctx2d;
   };
-  HTMLElement.prototype.toDataURL = function() { return 'data:image/png;base64,'; };
+  HTMLElement.prototype.toDataURL = function() {
+    if (this.localName === 'canvas' && typeof G.__brwsr_canvas_op === 'function') {
+      const u = G.__brwsr_canvas_op(this, 'toDataURL');
+      if (typeof u === 'string') return u;
+    }
+    return 'data:image/png;base64,';
+  };
   Object.defineProperty(HTMLElement.prototype, 'width', {
     get() {
       const a = this.getAttribute('width');
@@ -4545,6 +4613,153 @@ void init_dom_bindings(DomBridge* b) {
         br->doc->mark_dirty();
         return JS_UNDEF;
     }, "__brwsr_reset_form");
+
+    rt->globals[rt->internGlobal("__brwsr_canvas_op")] = make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        auto* br = get_bridge(r);
+        if (!br || !br->doc || argc < 2) return JS_UNDEF;
+        Node* n = unwrap_node(r, a[0]);
+        if (!n) return JS_UNDEF;
+        std::string op = r->toString(a[1]);
+        int cw = 300, ch = 150;
+        if (n->has_attr("width")) { float fw = 0; if (parse_float(n->attr("width"), fw) && fw > 0) cw = static_cast<int>(fw); }
+        if (n->has_attr("height")) { float fh = 0; if (parse_float(n->attr("height"), fh) && fh > 0) ch = static_cast<int>(fh); }
+        auto& slot = br->canvases[n->id];
+        bool created = false;
+        if (!slot) {
+            slot = std::make_unique<Canvas2D>(n->media_image, cw, ch);
+            n->media_image = slot->image();
+            created = true;
+        } else if (slot->width() != cw || slot->height() != ch) {
+            slot->resize(cw, ch);
+            n->media_image = slot->image();
+            created = true;
+        }
+        Canvas2D& c = *slot;
+        auto num = [&](u32 idx, float def = 0.0f) -> float {
+            return (idx < argc) ? static_cast<float>(toNumber(a[idx])) : def;
+        };
+        auto parse_style = [&](JSVal v, bool is_fill) {
+            if (isTag(v, TAG_OBJ)) {
+                JSVal gt = r->getProp(v, r->internProp("__grad"));
+                if (isTag(gt, TAG_STR)) {
+                    std::string kind = r->toString(gt);
+                    CanvasGradientSpec g;
+                    g.type = (kind == "radial") ? CanvasGradientSpec::Type::Radial : CanvasGradientSpec::Type::Linear;
+                    g.x0 = static_cast<float>(toNumber(r->getProp(v, r->internProp("x0"))));
+                    g.y0 = static_cast<float>(toNumber(r->getProp(v, r->internProp("y0"))));
+                    g.r0 = static_cast<float>(toNumber(r->getProp(v, r->internProp("r0"))));
+                    g.x1 = static_cast<float>(toNumber(r->getProp(v, r->internProp("x1"))));
+                    g.y1 = static_cast<float>(toNumber(r->getProp(v, r->internProp("y1"))));
+                    g.r1 = static_cast<float>(toNumber(r->getProp(v, r->internProp("r1"))));
+                    JSVal sv = r->getProp(v, r->internProp("stops"));
+                    if (isTag(sv, TAG_ARR)) {
+                        JSArray* arr = asPtr<JSArray>(sv);
+                        for (u32 i = 0; i < arr->len; ++i) {
+                            if (!isTag(arr->data[i], TAG_ARR)) continue;
+                            JSArray* stp = asPtr<JSArray>(arr->data[i]);
+                            if (stp->len >= 2) {
+                                Color col;
+                                if (parse_css_color(r->toString(stp->data[1]), col))
+                                    g.stops.emplace_back(static_cast<float>(toNumber(stp->data[0])), col);
+                            }
+                        }
+                    }
+                    std::sort(g.stops.begin(), g.stops.end(),
+                              [](const auto& x, const auto& y) { return x.first < y.first; });
+                    if (is_fill) c.set_fill_gradient(g); else c.set_stroke_gradient(g);
+                    return;
+                }
+            }
+            Color col;
+            if (parse_css_color(r->toString(v), col)) {
+                if (is_fill) c.set_fill_color(col); else c.set_stroke_color(col);
+            }
+        };
+
+        bool mutated = created;
+        if (op == "fillStyle" && argc >= 3) parse_style(a[2], true);
+        else if (op == "strokeStyle" && argc >= 3) parse_style(a[2], false);
+        else if (op == "globalAlpha") c.set_global_alpha(num(2, 1.0f));
+        else if (op == "lineWidth") c.set_line_width(num(2, 1.0f));
+        else if (op == "font" && argc >= 3) c.set_font(r->toString(a[2]));
+        else if (op == "textAlign" && argc >= 3) c.set_text_align(r->toString(a[2]));
+        else if (op == "textBaseline" && argc >= 3) c.set_text_baseline(r->toString(a[2]));
+        else if (op == "fillRect") { c.fill_rect(num(2), num(3), num(4), num(5)); mutated = true; }
+        else if (op == "strokeRect") { c.stroke_rect(num(2), num(3), num(4), num(5)); mutated = true; }
+        else if (op == "clearRect") { c.clear_rect(num(2), num(3), num(4), num(5)); mutated = true; }
+        else if (op == "beginPath") c.begin_path();
+        else if (op == "closePath") c.close_path();
+        else if (op == "moveTo") c.move_to(num(2), num(3));
+        else if (op == "lineTo") c.line_to(num(2), num(3));
+        else if (op == "quadraticCurveTo") c.quadratic_curve_to(num(2), num(3), num(4), num(5));
+        else if (op == "bezierCurveTo") c.bezier_curve_to(num(2), num(3), num(4), num(5), num(6), num(7));
+        else if (op == "arc") c.arc(num(2), num(3), num(4), num(5), num(6), argc >= 8 && isTruthy(a[7]));
+        else if (op == "ellipse") c.ellipse(num(2), num(3), num(4), num(5), num(6), num(7), num(8), argc >= 10 && isTruthy(a[9]));
+        else if (op == "rect") c.rect(num(2), num(3), num(4), num(5));
+        else if (op == "roundRect") c.round_rect(num(2), num(3), num(4), num(5), num(6));
+        else if (op == "fill") { c.fill(argc >= 3 && isTruthy(a[2])); mutated = true; }
+        else if (op == "stroke") { c.stroke(); mutated = true; }
+        else if (op == "save") c.save();
+        else if (op == "restore") c.restore();
+        else if (op == "translate") c.translate(num(2), num(3));
+        else if (op == "scale") c.scale(num(2, 1.0f), num(3, 1.0f));
+        else if (op == "rotate") c.rotate(num(2));
+        else if (op == "transform") c.transform(num(2, 1.0f), num(3), num(4), num(5, 1.0f), num(6), num(7));
+        else if (op == "setTransform") c.set_transform(num(2, 1.0f), num(3), num(4), num(5, 1.0f), num(6), num(7));
+        else if (op == "resetTransform") c.reset_transform();
+        else if (op == "getTransform") {
+            auto m = c.current_transform();
+            JSObject* o = r->newObject(0, r->objProto);
+            r->setObjProp(o, r->internProp("a"), fromNum(m.a));
+            r->setObjProp(o, r->internProp("b"), fromNum(m.b));
+            r->setObjProp(o, r->internProp("c"), fromNum(m.c));
+            r->setObjProp(o, r->internProp("d"), fromNum(m.d));
+            r->setObjProp(o, r->internProp("e"), fromNum(m.e));
+            r->setObjProp(o, r->internProp("f"), fromNum(m.f));
+            return fromPtr(TAG_OBJ, o);
+        } else if (op == "measureText" && argc >= 3) {
+            if (!br->canvas_fonts) br->canvas_fonts = std::make_unique<FontEngine>();
+            return fromNum(c.measure_text(r->toString(a[2]), *br->canvas_fonts));
+        } else if (op == "fillText" && argc >= 5) {
+            if (!br->canvas_fonts) br->canvas_fonts = std::make_unique<FontEngine>();
+            c.fill_text(r->toString(a[2]), num(3), num(4), *br->canvas_fonts);
+            mutated = true;
+        } else if (op == "drawImage" && argc >= 11) {
+            Node* src_node = unwrap_node(r, a[2]);
+            if (src_node && src_node->media_image && src_node->media_image->valid()) {
+                c.draw_image(*src_node->media_image, num(3), num(4), num(5), num(6), num(7), num(8), num(9), num(10));
+                mutated = true;
+            }
+        } else if (op == "getImageData" && argc >= 6) {
+            std::vector<uint8_t> buf;
+            c.get_image_data(static_cast<int>(num(2)), static_cast<int>(num(3)),
+                             static_cast<int>(num(4)), static_cast<int>(num(5)), buf);
+            JSArray* arr = r->newArray(static_cast<u32>(buf.size()));
+            arr->len = static_cast<u32>(buf.size());
+            for (size_t i = 0; i < buf.size(); ++i) arr->data[i] = fromNum(buf[i]);
+            return fromPtr(TAG_ARR, arr);
+        } else if (op == "putImageData" && argc >= 7) {
+            int pw = static_cast<int>(num(3)), ph = static_cast<int>(num(4));
+            int dx = static_cast<int>(num(5)), dy = static_cast<int>(num(6));
+            if (pw > 0 && ph > 0 && isTag(a[2], TAG_OBJ)) {
+                size_t need = static_cast<size_t>(pw) * ph * 4;
+                std::vector<uint8_t> buf(need, 0);
+                for (size_t i = 0; i < need; ++i) {
+                    JSVal bv = r->getProp(a[2], r->internProp(std::to_string(i)));
+                    if (bv != JS_UNDEF) buf[i] = static_cast<uint8_t>(std::clamp(static_cast<int>(toNumber(bv)), 0, 255));
+                }
+                c.put_image_data(buf.data(), pw, ph, dx, dy);
+                mutated = true;
+            }
+        } else if (op == "toDataURL") {
+            return fromPtr(TAG_STR, r->newString(c.to_data_url_png()));
+        }
+        if (mutated) {
+            br->doc->dirty_paint = true;
+            if (created) br->doc->dirty_layout = true;
+        }
+        return JS_UNDEF;
+    }, "__brwsr_canvas_op");
 
     // Bootstrap inputs for the Web API prelude
     rt->globals[rt->internGlobal("__brwsr_url")] = fromPtr(TAG_STR, rt->newString(b->url));
