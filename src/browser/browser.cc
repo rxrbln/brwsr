@@ -6,6 +6,7 @@
 #include "core/str.h"
 #include "gfx/paint.h"
 #include "html/parser.h"
+#include "media/media.h"
 
 #include <algorithm>
 #include <cmath>
@@ -269,6 +270,8 @@ bool Browser::load_html(std::string_view html, const Url& base_url) {
     _last_tap_ms = 0;
     _anim_time_sec = 0.0f;
     _has_active_animations = false;
+    _media_players.clear();
+    _audio.clear();
     _viewport_meta = ViewportMeta{};
     _author_sheets.clear();
     _loaded_sheet_keys.clear();
@@ -334,11 +337,89 @@ bool Browser::load_html(std::string_view html, const Url& base_url) {
     _js.set_submit_handler([this](Node* form, Node* submitter) {
         submit_form(form, submitter, false);
     });
+    _js.set_media_op_handler([this](Node* n, std::string_view op, std::string_view arg) -> std::string {
+        if (!n) return {};
+        MediaElementPlayer* mp = ensure_media_player(n);
+        if (!mp) return {};
+        if (op == "load") { load_media_element(n, arg); return "1"; }
+        if (op == "play") {
+            if (mp->ready_state == 0) load_media_element(n);
+            if (!_headless && !_audio.is_open()) _audio.open(48000, 2);
+            bool ok = mp->play();
+            mp->sync_node_ui(n);
+            if (_doc) _doc->dirty_paint = true;
+            return ok ? "1" : "0";
+        }
+        if (op == "pause") {
+            mp->pause();
+            mp->sync_node_ui(n);
+            if (_doc) _doc->dirty_paint = true;
+            return "1";
+        }
+        if (op == "setCurrentTime") {
+            float t = 0.0f;
+            if (parse_float(arg, t)) {
+                _js.dispatch_event(n, "seeking");
+                mp->seek(static_cast<double>(t), n);
+                if (_doc) _doc->dirty_paint = true;
+                _js.dispatch_event(n, "seeked");
+            }
+            return "1";
+        }
+        if (op == "setMuted") { mp->muted = (arg == "1"); mp->sync_node_ui(n); if (_doc) _doc->dirty_paint = true; return "1"; }
+        if (op == "setVolume") { float v = 1.0f; if (parse_float(arg, v)) mp->volume = std::clamp(v, 0.0f, 1.0f); return "1"; }
+        if (op == "setPlaybackRate") { float v = 1.0f; if (parse_float(arg, v)) mp->playback_rate = std::clamp(v, 0.25f, 4.0f); return "1"; }
+        if (op == "setLoop") { mp->loop = (arg == "1"); return "1"; }
+        if (op == "currentSrc") return mp->current_src;
+        if (op == "getCurrentTime") return std::to_string(mp->current_time);
+        if (op == "getDuration") return std::to_string(mp->duration);
+        if (op == "getPaused") return mp->paused ? "1" : "0";
+        if (op == "getEnded") return mp->ended ? "1" : "0";
+        if (op == "getMuted") return mp->muted ? "1" : "0";
+        if (op == "getVolume") return std::to_string(mp->volume);
+        if (op == "getPlaybackRate") return std::to_string(mp->playback_rate);
+        if (op == "getReadyState") return std::to_string(mp->ready_state);
+        if (op == "getNetworkState") return std::to_string(mp->network_state);
+        if (op == "getVideoWidth") return std::to_string(mp->video_width);
+        if (op == "getVideoHeight") return std::to_string(mp->video_height);
+        return {};
+    });
+    _js.set_media_append_handler([this](Node* n, const uint8_t* data, size_t len) -> bool {
+        MediaElementPlayer* mp = ensure_media_player(n);
+        if (!mp) return false;
+        bool was_empty = (mp->ready_state == 0);
+        bool ok = mp->append_bytes(data, len, n);
+        if (ok && _doc) {
+            _doc->dirty_layout = true;
+            _doc->dirty_paint = true;
+            if (was_empty) {
+                _js.dispatch_event(n, "loadedmetadata");
+                _js.dispatch_event(n, "canplay");
+            }
+        }
+        return ok;
+    });
+    _js.set_audio_decode_handler([](const uint8_t* data, size_t len, uint32_t& rate, uint32_t& ch, std::vector<float>& pcm) -> bool {
+        media::MediaPipeline pipe;
+        if (!pipe.open(data, len)) return false;
+        media::AudioFrame af;
+        if (!pipe.decode_all_audio(af) || !af.valid()) return false;
+        rate = af.sample_rate;
+        ch = af.channels;
+        pcm = std::move(af.samples);
+        return true;
+    });
+    _js.set_audio_push_handler([this](const float* pcm, size_t samples, uint32_t rate, uint32_t ch) {
+        if (_headless || !pcm || samples == 0) return;
+        if (!_audio.is_open()) _audio.open(rate, ch);
+        if (_audio.is_open()) _audio.queue_f32(pcm, samples);
+    });
     _js.attach(_doc.get(), _current_url.str(),
                static_cast<int>(std::round(_layout_w)),
                static_cast<int>(std::round(_layout_h)),
                _dpr, is_touch_device());
     sync_js_visual_viewport();
+    collect_media_elements();
     run_scripts(_doc->root.get());
     _js.dispatch_event(_doc->root.get(), "DOMContentLoaded");
     _js.tick_timers(50.0);
@@ -352,6 +433,7 @@ bool Browser::load_html(std::string_view html, const Url& base_url) {
 
     _doc->mark_dirty();
     update();
+    collect_media_elements();
     return true;
 }
 
@@ -934,8 +1016,11 @@ bool Browser::tick_frame(bool allow_idle_prerender, float dt_sec) {
     ease_axis(_scroll_x, _target_scroll_x);
     ease_axis(_scroll_y, _target_scroll_y);
 
-    // 4b. Tick CSS @keyframes animations
+    // 4b. Tick CSS @keyframes animations & active <audio>/<video> players
     if (tick_css_animations(dt)) {
+        moved = true;
+    }
+    if (tick_media_players(dt)) {
         moved = true;
     }
 
@@ -1062,6 +1147,92 @@ void Browser::paint_chrome(DisplayList& dl) {
         zt.font_family = FontFamily::Mono;
         dst.push_back(std::move(zt));
     }
+}
+
+MediaElementPlayer* Browser::ensure_media_player(Node* node) {
+    if (!node || !node->is_element() || (node->tag != "audio" && node->tag != "video")) return nullptr;
+    if (node->id == 0 && _doc) node->id = _doc->next_id++;
+    auto& slot = _media_players[node->id];
+    if (!slot) {
+        slot = std::make_unique<MediaElementPlayer>();
+        slot->muted = node->has_attr("muted");
+        slot->loop = node->has_attr("loop");
+    }
+    return slot.get();
+}
+
+void Browser::load_media_element(Node* node, std::string_view override_src) {
+    MediaElementPlayer* mp = ensure_media_player(node);
+    if (!mp) return;
+    std::string raw(override_src);
+    if (raw.empty()) raw = std::string(node->attr("src"));
+    if (raw.empty()) {
+        for (const auto& ch : node->children) {
+            if (ch->is_element() && ch->tag == "source" && ch->has_attr("src")) {
+                raw = std::string(ch->attr("src"));
+                break;
+            }
+        }
+    }
+    if (raw.empty() || ascii_istarts_with(raw, "blob:")) return;
+    Url u = Url::resolve(_current_url, raw);
+    if (!u.valid) return;
+    if (mp->ready_state > 0 && mp->current_src == u.str()) return;
+    mp->current_src = u.str();
+    HttpResponse res = _http.fetch(u);
+    if (!res.ok() || res.body.empty()) {
+        mp->network_state = 3;
+        return;
+    }
+    if (mp->load_bytes(res.body.data(), res.body.size(), node)) {
+        if (node->has_attr("autoplay")) {
+            if (!_headless && !_audio.is_open()) _audio.open(48000, 2);
+            mp->play();
+        }
+        mp->sync_node_ui(node);
+        if (_doc) { _doc->dirty_layout = true; _doc->dirty_paint = true; }
+        _js.dispatch_event(node, "loadedmetadata");
+        _js.dispatch_event(node, "canplay");
+        if (!mp->paused) {
+            _js.dispatch_event(node, "play");
+            _js.dispatch_event(node, "playing");
+        }
+    }
+}
+
+void Browser::collect_media_elements() {
+    if (!_doc || !_doc->root) return;
+    std::function<void(Node*)> walk = [&](Node* n) {
+        if (!n) return;
+        if (n->is_element() && (n->tag == "audio" || n->tag == "video")) {
+            if (n->has_attr("controls")) n->media_ui.has_controls = true;
+            if (n->has_attr("src") || !n->children.empty()) {
+                load_media_element(n);
+            }
+        }
+        for (const auto& ch : n->children) walk(ch.get());
+    };
+    walk(_doc->root.get());
+}
+
+bool Browser::tick_media_players(float dt_sec) {
+    if (!_doc || _media_players.empty()) return false;
+    bool any_dirty = false;
+    for (auto& kv : _media_players) {
+        Node* n = _doc->find_by_node_id(kv.first);
+        if (!n || !kv.second) continue;
+        bool timeupdate = false, ended = false;
+        if (kv.second->tick(static_cast<double>(dt_sec), _headless ? nullptr : &_audio, n, timeupdate, ended)) {
+            any_dirty = true;
+        }
+        if (timeupdate) _js.dispatch_event(n, "timeupdate");
+        if (ended) _js.dispatch_event(n, "ended");
+    }
+    if (any_dirty) {
+        _doc->dirty_paint = true;
+        _dirty_present = true;
+    }
+    return any_dirty;
 }
 
 bool Browser::tick_css_animations(float dt_sec) {
@@ -1785,6 +1956,51 @@ void Browser::activate_element(Node* hit, const InputEvent& ev, float dx, float 
                 if (Node* form = owning_form(cur)) reset_form(form);
             } else if (btype.empty() || ascii_ieq(btype, "submit")) {
                 if (Node* form = owning_form(cur)) submit_form(form, cur, true);
+            }
+            return;
+        }
+
+        if (cur->tag == "audio" || cur->tag == "video") {
+            if (cur->has_attr("controls") && _layout) {
+                if (const LayoutBox* mb = _layout->find_box(cur)) {
+                    MediaElementPlayer* mp = ensure_media_player(cur);
+                    if (mp) {
+                        const Rect& bb = mb->border_box;
+                        const float rel_x = dx - bb.x;
+                        const float bar_h = (cur->tag == "audio") ? bb.h : std::min(34.0f, bb.h);
+                        const float bar_y = bb.y + bb.h - bar_h;
+                        const bool in_bar = (dy >= bar_y && dy <= bb.y + bb.h);
+                        if (in_bar && rel_x >= bb.w - 30.0f) {
+                            mp->muted = !mp->muted;
+                            mp->sync_node_ui(cur);
+                            _doc->dirty_paint = true;
+                            _js.dispatch_event(cur, "volumechange");
+                        } else if (in_bar && rel_x >= 34.0f && rel_x <= bb.w - 34.0f && mp->duration > 0.0) {
+                            float frac = std::clamp((rel_x - 36.0f) / std::max(16.0f, bb.w - 72.0f), 0.0f, 1.0f);
+                            _js.dispatch_event(cur, "seeking");
+                            mp->seek(static_cast<double>(frac) * mp->duration, cur);
+                            _doc->dirty_paint = true;
+                            _js.dispatch_event(cur, "seeked");
+                            _js.dispatch_event(cur, "timeupdate");
+                        } else {
+                            if (mp->paused) {
+                                if (mp->ready_state == 0) load_media_element(cur);
+                                if (!_headless && !_audio.is_open()) _audio.open(48000, 2);
+                                if (mp->play()) {
+                                    mp->sync_node_ui(cur);
+                                    _doc->dirty_paint = true;
+                                    _js.dispatch_event(cur, "play");
+                                    _js.dispatch_event(cur, "playing");
+                                }
+                            } else {
+                                mp->pause();
+                                mp->sync_node_ui(cur);
+                                _doc->dirty_paint = true;
+                                _js.dispatch_event(cur, "pause");
+                            }
+                        }
+                    }
+                }
             }
             return;
         }

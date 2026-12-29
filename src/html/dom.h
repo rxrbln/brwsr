@@ -57,6 +57,16 @@ struct Node {
     // Live pixel backing shared by <canvas> (2D/WebGL) and <video> decoded frames
     std::shared_ptr<Image> media_image;
 
+    // Built-in <audio controls> / <video controls> UI state
+    struct MediaUiState {
+        bool  has_controls = false;
+        bool  playing = false;
+        bool  muted = false;
+        float progress = 0.0f;
+        float current_sec = 0.0f;
+        float duration_sec = 0.0f;
+    } media_ui;
+
     bool is_element() const { return type == NodeType::Element; }
     bool is_text() const { return type == NodeType::Text; }
     bool is_document() const { return type == NodeType::Document; }

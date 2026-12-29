@@ -267,6 +267,52 @@ void paint_box_self(const LayoutBox& box, std::vector<DrawCmd>& out, float op, b
     if (st.visible && box.has_caret) {
         DisplayList::fill_rect_into(out, box.caret_rect, st.color, 0.0f, op);
     }
+
+    // 8. Built-in <video controls> / <audio controls> overlay bar
+    if (st.visible && box.node && box.node->is_element() &&
+        (box.node->tag == "video" || box.node->tag == "audio") &&
+        box.node->has_attr("controls") && bb.w >= 80.0f && bb.h >= 24.0f) {
+        const auto& mui = box.node->media_ui;
+        const float bar_h = (box.node->tag == "audio") ? bb.h : std::min(34.0f, bb.h);
+        const float bar_y = bb.y + bb.h - bar_h;
+        DisplayList::fill_rect_into(out, {bb.x, bar_y, bb.w, bar_h}, Color::rgba(15, 23, 42, 215),
+                                    (box.node->tag == "audio") ? radius : 0.0f, op);
+
+        // Play / Pause button
+        const float btn_y = bar_y + (bar_h - 16.0f) * 0.5f;
+        if (mui.playing) {
+            DisplayList::fill_rect_into(out, {bb.x + 12.0f, btn_y + 2.0f, 3.5f, 12.0f}, Color::white(), 0.5f, op);
+            DisplayList::fill_rect_into(out, {bb.x + 18.5f, btn_y + 2.0f, 3.5f, 12.0f}, Color::white(), 0.5f, op);
+        } else {
+            DrawCmd pl;
+            pl.op = DrawOp::Text;
+            pl.rect = {bb.x + 11.0f, btn_y - 1.0f, 18.0f, 18.0f};
+            pl.text = ">";
+            pl.color = Color::white();
+            pl.font_size = 14.0f;
+            pl.font_weight = 700;
+            pl.opacity = op;
+            out.push_back(std::move(pl));
+        }
+
+        // Mute / Unmute icon on right
+        const float mute_x = bb.x + bb.w - 26.0f;
+        DisplayList::fill_rect_into(out, {mute_x, btn_y + 4.0f, 6.0f, 8.0f},
+                                    mui.muted ? Color::rgb(248, 113, 113) : Color::rgb(226, 232, 240), 1.0f, op);
+        DisplayList::fill_rect_into(out, {mute_x + 7.0f, btn_y + 2.0f, 4.0f, 12.0f},
+                                    mui.muted ? Color::rgb(248, 113, 113) : Color::rgb(226, 232, 240), 1.0f, op);
+
+        // Timeline scrub bar
+        const float track_x = bb.x + 36.0f;
+        const float track_w = std::max(16.0f, bb.w - 72.0f);
+        const float track_y = bar_y + bar_h * 0.5f - 2.5f;
+        DisplayList::fill_rect_into(out, {track_x, track_y, track_w, 5.0f}, Color::rgb(71, 85, 105), 2.5f, op);
+        const float fill_w = track_w * std::clamp(mui.progress, 0.0f, 1.0f);
+        if (fill_w > 0.5f) {
+            DisplayList::fill_rect_into(out, {track_x, track_y, fill_w, 5.0f}, Color::rgb(56, 189, 248), 2.5f, op);
+        }
+        DisplayList::fill_rect_into(out, {track_x + fill_w - 4.0f, track_y - 2.5f, 8.0f, 10.0f}, Color::white(), 4.0f, op);
+    }
 }
 
 struct ScLayer {

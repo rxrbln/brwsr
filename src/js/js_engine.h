@@ -62,6 +62,10 @@ public:
     using HttpFetcher = std::function<bool(const JsHttpRequest& req, JsHttpResponse& out_res)>;
     using FocusHandler = std::function<void(Node* target)>;
     using SubmitHandler = std::function<void(Node* form, Node* submitter)>;
+    using MediaOpHandler = std::function<std::string(Node* media_node, std::string_view op, std::string_view arg)>;
+    using MediaAppendHandler = std::function<bool(Node* media_node, const uint8_t* data, size_t len)>;
+    using AudioDecodeHandler = std::function<bool(const uint8_t* data, size_t len, uint32_t& rate, uint32_t& channels, std::vector<float>& pcm)>;
+    using AudioPushHandler = std::function<void(const float* pcm, size_t samples, uint32_t rate, uint32_t channels)>;
 
     JsEngine();
     ~JsEngine();
@@ -73,6 +77,10 @@ public:
     void set_http_fetcher(HttpFetcher fn);
     void set_focus_handler(FocusHandler fn);
     void set_submit_handler(SubmitHandler fn);
+    void set_media_op_handler(MediaOpHandler fn);
+    void set_media_append_handler(MediaAppendHandler fn);
+    void set_audio_decode_handler(AudioDecodeHandler fn);
+    void set_audio_push_handler(AudioPushHandler fn);
     void attach(Document* doc, const std::string& url, int viewport_w, int viewport_h,
                 float dpr = 1.0f, bool coarse_pointer = false);
     void sync_visual_viewport(float offset_x, float offset_y, float page_x, float page_y,

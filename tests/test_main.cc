@@ -1200,6 +1200,97 @@ void test_canvas2d_svg_gradients_and_animations() {
     }
 }
 
+void test_media_playback_controls_webaudio_mse() {
+    // Build a 100ms 16-bit mono 8000Hz WAV (800 samples) and base64-encode it into a data: URL
+    const uint32_t sr = 8000, nframes = 800;
+    std::vector<uint8_t> wav;
+    auto p32 = [&](uint32_t x) { uint8_t b[4]; abi::wr_le32(b, x); wav.insert(wav.end(), b, b + 4); };
+    auto p16 = [&](uint16_t x) { uint8_t b[2]; abi::wr_le16(b, x); wav.insert(wav.end(), b, b + 2); };
+    auto pstr = [&](const char* s) { wav.insert(wav.end(), reinterpret_cast<const uint8_t*>(s), reinterpret_cast<const uint8_t*>(s) + std::strlen(s)); };
+    pstr("RIFF"); p32(36 + nframes * 2); pstr("WAVE");
+    pstr("fmt "); p32(16); p16(1); p16(1); p32(sr); p32(sr * 2); p16(2); p16(16);
+    pstr("data"); p32(nframes * 2);
+    for (uint32_t i = 0; i < nframes; ++i) p16(static_cast<uint16_t>(static_cast<int16_t>((i & 16) ? 12000 : -12000)));
+
+    static const char kB64[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    std::string b64;
+    for (size_t i = 0; i < wav.size(); i += 3) {
+        uint32_t v = static_cast<uint32_t>(wav[i]) << 16;
+        if (i + 1 < wav.size()) v |= static_cast<uint32_t>(wav[i + 1]) << 8;
+        if (i + 2 < wav.size()) v |= static_cast<uint32_t>(wav[i + 2]);
+        b64.push_back(kB64[(v >> 18) & 63]);
+        b64.push_back(kB64[(v >> 12) & 63]);
+        b64.push_back((i + 1 < wav.size()) ? kB64[(v >> 6) & 63] : '=');
+        b64.push_back((i + 2 < wav.size()) ? kB64[v & 63] : '=');
+    }
+
+    std::string html =
+        "<!doctype html><html><body style='margin:0'>"
+        "<audio id='aud' controls src='data:audio/wav;base64," + b64 + "'></audio>"
+        "<video id='vid' controls width='160' height='120'></video>"
+        "<script>"
+        "window.__ev = [];"
+        "const a = document.getElementById('aud');"
+        "a.addEventListener('play', () => window.__ev.push('play'));"
+        "a.addEventListener('pause', () => window.__ev.push('pause'));"
+        "a.addEventListener('ended', () => window.__ev.push('ended'));"
+        "a.addEventListener('volumechange', () => window.__ev.push('vol:' + a.muted));"
+        "window.__canPlay = [a.canPlayType('audio/wav'), a.canPlayType('audio/flac'), MediaSource.isTypeSupported('video/mp4')].join(',');"
+        "window.__meta = [a.readyState, Math.round(a.duration * 1000), a.paused].join(',');"
+        // Web Audio API decodeAudioData + OscillatorNode
+        "const ctx = new AudioContext();"
+        "const osc = ctx.createOscillator(); osc.frequency.value = 440; osc.connect(ctx.destination); osc.start(); osc.stop();"
+        "const raw = new Uint8Array([" + std::to_string(wav[0]);
+    for (size_t i = 1; i < wav.size(); ++i) html += "," + std::to_string(wav[i]);
+    html +=
+        "]);"
+        "ctx.decodeAudioData(raw).then(ab => { window.__wa = ab.sampleRate + ',' + ab.length; });"
+        // MSE appendBuffer feeding WAV into <video> element
+        "const ms = new MediaSource();"
+        "const v = document.getElementById('vid');"
+        "v.src = URL.createObjectURL(ms);"
+        "const sb = ms.addSourceBuffer('audio/wav');"
+        "sb.appendBuffer(raw);"
+        "window.__mse = v.readyState + ',' + Math.round(v.duration * 1000);"
+        "</script></body></html>";
+
+    brwsr::Browser b(400, 300, true);
+    b.load_html(html, brwsr::Url::parse("https://example.com/media"));
+    b.render_software(); // paints built-in <audio controls> & <video controls> bars cleanly
+
+    const brwsr::Node* aud = b.document()->get_element_by_id("aud");
+    const brwsr::LayoutBox* ab = b.layout_root()->find_box(aud);
+    CHECK(ab != nullptr && ab->border_box.w >= 290.0f && ab->border_box.h >= 30.0f);
+
+    // Click built-in Play button on <audio controls> (left side of control bar)
+    auto click_at = [&](int x, int y) {
+        brwsr::InputEvent d{}; d.type = brwsr::EventType::MouseDown; d.x = x; d.y = y; d.button = 0; d.buttons_mask = 1;
+        brwsr::InputEvent u{}; u.type = brwsr::EventType::MouseUp;   u.x = x; u.y = y; u.button = 0; u.buttons_mask = 0;
+        b.handle_event(d); b.handle_event(u);
+    };
+    int cy = static_cast<int>(ab->border_box.y + ab->border_box.h * 0.5f);
+    click_at(static_cast<int>(ab->border_box.x + 16), cy);
+    CHECK(aud->media_ui.playing);
+
+    // Click built-in Mute button (right side of control bar)
+    click_at(static_cast<int>(ab->border_box.x + ab->border_box.w - 14), cy);
+    CHECK(aud->media_ui.muted);
+
+    // Advance 120ms across tick_frame -> finishes 100ms audio clip and triggers 'ended'
+    for (int f = 0; f < 8; ++f) b.tick_frame(false, 1.0f / 60.0f);
+    CHECK(!aud->media_ui.playing && aud->media_ui.progress >= 0.99f);
+
+    if (b.js_engine().available()) {
+        std::string s;
+        CHECK(b.js_engine().eval("window.__canPlay", &s) && s == "probably,probably,true");
+        CHECK(b.js_engine().eval("window.__meta", &s) && s == "4,100,true");
+        CHECK(b.js_engine().eval("window.__wa", &s) && s == "8000,800");
+        CHECK(b.js_engine().eval("window.__mse", &s) && s == "4,100");
+        CHECK(b.js_engine().eval("window.__ev.join('|')", &s));
+        CHECK(s.find("play") != std::string::npos && s.find("vol:true") != std::string::npos && s.find("ended") != std::string::npos);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -1223,6 +1314,7 @@ int main() {
     test_mobile_tablet_touch_and_zoom();
     test_interactive_forms_and_dom_events();
     test_canvas2d_svg_gradients_and_animations();
+    test_media_playback_controls_webaudio_mse();
 
     std::printf("brwsr tests: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

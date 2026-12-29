@@ -16,6 +16,7 @@
 #include "html/dom.h"
 #include "js/js_engine.h"
 #include "layout/layout.h"
+#include "media/player.h"
 #include "net/http.h"
 #include "platform/platform.h"
 
@@ -131,6 +132,10 @@ private:
     void paint_chrome(DisplayList& dl);
     void paint_select_popup(DisplayList& dl);
     bool tick_css_animations(float dt_sec);
+    bool tick_media_players(float dt_sec);
+    MediaElementPlayer* ensure_media_player(Node* node);
+    void load_media_element(Node* node, std::string_view override_src = {});
+    void collect_media_elements();
     void clamp_scroll(bool allow_overscroll = false);
     void focus_node(Node* target);
     void clear_active_state();
@@ -174,8 +179,10 @@ private:
     HttpClient _http;
     FontEngine _fonts;
     JsEngine   _js;
+    PlatformAudio _audio;
     SoftwareRenderer _sw;
     TileCache  _tiles;
+    std::unordered_map<uint32_t, std::unique_ptr<MediaElementPlayer>> _media_players;
 
     Url _current_url;
     std::vector<Url> _history;

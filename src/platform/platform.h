@@ -107,4 +107,28 @@ private:
     std::unique_ptr<Impl> _impl;
 };
 
+class PlatformAudio {
+public:
+    PlatformAudio();
+    ~PlatformAudio();
+
+    PlatformAudio(const PlatformAudio&) = delete;
+    PlatformAudio& operator=(const PlatformAudio&) = delete;
+
+    bool open(uint32_t sample_rate = 48000, uint32_t channels = 2);
+    void close();
+    bool is_open() const;
+    uint32_t sample_rate() const;
+    uint32_t channels() const;
+
+    void queue_s16(const int16_t* interleaved, size_t sample_count);
+    void queue_f32(const float* interleaved, size_t sample_count);
+    size_t queued_bytes() const;
+    void clear();
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> _impl;
+};
+
 } // namespace brwsr

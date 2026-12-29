@@ -30,6 +30,7 @@ CORE_SRC := \
 	src/gfx/sw_raster.cc \
 	src/gfx/tile_cache.cc \
 	src/gfx/gl_renderer.cc \
+	src/media/player.cc \
 	src/browser/browser.cc
 
 HOST_CXXFLAGS := $(OPT) -g -std=c++20 -Wall -Wextra -Werror \
