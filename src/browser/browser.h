@@ -21,6 +21,7 @@
 
 #include <memory>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 namespace brwsr {
@@ -91,6 +92,11 @@ private:
     ImageCache _images;
     std::unique_ptr<LayoutBox> _layout;
     DisplayList _dl;
+
+    std::unordered_set<uint32_t>    _executed_scripts;
+    std::unordered_set<std::string> _seen_module_urls;
+    std::unordered_set<uint32_t>    _fired_links;
+    size_t                          _total_ext_scripts = 0;
 
     float _scroll_y = 0.0f;
     float _target_scroll_y = 0.0f;

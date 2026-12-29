@@ -747,6 +747,89 @@ void test_shadow_dom_esm_and_standards() {
     }
 }
 
+void test_spa_js_and_layout_standards() {
+    // 1. CSS 2.1 §10.1 absolute containing blocks + flex percentage max-width + <video> 300x150 default box
+    auto doc = brwsr::parse_html(
+        "<html><body style='margin:0'>"
+        "<div style='display:flex;width:1000px'>"
+        "  <div id='col' style='flex:0 0 20%;max-width:20%'>col</div>"
+        "</div>"
+        "<div style='position:absolute;top:0;right:0;bottom:0;left:0'>"
+        "  <div id='inner' style='position:absolute;top:0;right:0;bottom:0;left:0'></div>"
+        "</div>"
+        "<video id='vid' style='width:600px;height:auto'></video>"
+        "</body></html>");
+    auto sm = brwsr::compute_styles(*doc, {}, 1280.0f, 900.0f);
+    brwsr::FontEngine fe;
+    brwsr::ImageCache ic;
+    auto lay = brwsr::compute_layout(*doc, sm, fe, ic, 1280.0f, 900.0f);
+    std::function<const brwsr::LayoutBox*(const brwsr::LayoutBox*, std::string_view)> find_id =
+        [&](const brwsr::LayoutBox* b, std::string_view id) -> const brwsr::LayoutBox* {
+            if (!b) return nullptr;
+            if (b->node && b->node->id_attr() == id) return b;
+            for (const auto& ch : b->children)
+                if (auto* r = find_id(ch.get(), id)) return r;
+            return nullptr;
+        };
+    const auto* col = find_id(lay.get(), "col");
+    const auto* inner = find_id(lay.get(), "inner");
+    const auto* vid = find_id(lay.get(), "vid");
+    CHECK(col != nullptr && col->border_box.w > 199.0f && col->border_box.w < 201.0f);
+    CHECK(inner != nullptr && inner->border_box.w == 1280.0f && inner->border_box.h == 900.0f);
+    CHECK(vid != nullptr && vid->border_box.w == 600.0f && vid->border_box.h == 300.0f);
+
+    // 2. ES2015+, DOM interfaces, Fetch/XHR/FormData, and currentScript
+    brwsr::JsEngine js;
+    if (js.available()) {
+        auto jdoc = brwsr::parse_html(
+            "<html><body>"
+            "<script id='s1'></script>"
+            "<select id='sel'><option value='a'>A</option><option value='b' selected>B</option></select>"
+            "</body></html>");
+        js.attach(jdoc.get(), "https://example.com/", 1280, 900);
+        std::string last_body, last_ct;
+        js.set_http_fetcher([&](const brwsr::JsHttpRequest& req, brwsr::JsHttpResponse& out) -> bool {
+            last_body = req.body;
+            for (const auto& h : req.headers)
+                if (brwsr::ascii_ieq(h.first, "content-type")) last_ct = h.second;
+            out.status = 200;
+            out.status_text = "OK";
+            out.final_url = req.url;
+            out.body = "{\"ok\":true}";
+            out.headers.emplace_back("content-type", "application/json");
+            return true;
+        });
+        auto* sc = jdoc->get_element_by_id("s1");
+        js.set_current_script(sc);
+        std::string res;
+        CHECK(js.eval(
+            "(function(){"
+            "  var curOk = (document.currentScript && document.currentScript.id === 's1' && document.currentScript instanceof HTMLScriptElement);"
+            "  var reDesc = Object.getOwnPropertyDescriptor(/abc/, 'lastIndex');"
+            "  var reOk = !!(reDesc && reDesc.value === 0 && reDesc.writable === true && reDesc.configurable === false);"
+            "  var hoistOk = (function(){ const c = 7; var e = {}; e.fn = function c() { return 9; }; return c + e.fn(); })() === 16;"
+            "  var intlOk = Intl.NumberFormat.supportedLocalesOf(['en-US']).length === 1;"
+            "  var mapSum = 0; new Map([['a', 2], ['b', 3]]).forEach(function(v){ mapSum += v; });"
+            "  var setSum = 0; new Set([4, 5]).forEach(function(v){ setSum += v; });"
+            "  var iterEq = (Map.prototype[Symbol.iterator] === Map.prototype.entries && Set.prototype[Symbol.iterator] === Set.prototype.values && Set.prototype.keys === Set.prototype.values);"
+            "  var forOfVar = (function(){ var m = new Map([['k', 42]]); var out = 0; var f = function(){ out = s[1]; }; for (var s of m) f(); return out; })() === 42;"
+            "  var deepOk = (function rec(n){ return n <= 0 ? 1 : rec(n - 1); })(600) === 1;"
+            "  var sel = document.getElementById('sel');"
+            "  var selOk = (sel instanceof HTMLSelectElement && sel.options.length === 2 && sel.selectedIndex === 1);"
+            "  var frag = document.createDocumentFragment(); var p = document.createElement('p'); p.id='fp'; frag.appendChild(p);"
+            "  var fragOk = (frag instanceof DocumentFragment && frag.querySelector('#fp') === p);"
+            "  var fd = new FormData(); fd.append('q', 'hello');"
+            "  var xhr = new XMLHttpRequest(); xhr.open('POST', '/api', false); xhr.send(fd);"
+            "  var xhrOk = (xhr.status === 200 && JSON.parse(xhr.responseText).ok === true);"
+            "  return [curOk, reOk, hoistOk, intlOk, mapSum === 5, setSum === 9, iterEq, forOfVar, deepOk, selOk, fragOk, xhrOk].join(',');"
+            "})();", &res));
+        js.set_current_script(nullptr);
+        CHECK(res == "true,true,true,true,true,true,true,true,true,true,true,true");
+        CHECK(last_ct.find("multipart/form-data") != std::string::npos);
+        CHECK(last_body.find("name=\"q\"") != std::string::npos && last_body.find("hello") != std::string::npos);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -766,6 +849,7 @@ int main() {
     test_tiled_scroll_and_blending();
     test_modern_web_standards();
     test_shadow_dom_esm_and_standards();
+    test_spa_js_and_layout_standards();
 
     std::printf("brwsr tests: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

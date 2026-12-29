@@ -196,6 +196,7 @@ void paint_stacking_context(const LayoutBox& box, std::vector<DrawCmd>& target,
                             bool in_fixed_layer, bool is_root);
 
 void collect_sc_layers(const LayoutBox& parent, float inherited_opacity, bool in_fixed_layer,
+                       bool parent_is_root_sc,
                        std::vector<ScLayer>& neg_sc, std::vector<ScLayer>& zero_pos,
                        std::vector<ScLayer>& pos_sc, std::vector<ScLayer>& fixed_sc) {
     std::vector<const LayoutBox*> ordered;
@@ -212,7 +213,7 @@ void collect_sc_layers(const LayoutBox& parent, float inherited_opacity, bool in
         const float op = inherited_opacity * cst.opacity;
         if (op <= 0.0f) continue;
 
-        if (!in_fixed_layer && cst.position == Position::Fixed) {
+        if (!in_fixed_layer && parent_is_root_sc && cst.position == Position::Fixed) {
             fixed_sc.push_back({ch, inherited_opacity, cst.z_index, ch->dom_order, true});
             continue;
         }
@@ -228,7 +229,7 @@ void collect_sc_layers(const LayoutBox& parent, float inherited_opacity, bool in
             zero_pos.push_back({ch, inherited_opacity, 0, ch->dom_order, false});
         }
         // Non-stacking-context boxes propagate positioned / z-indexed descendants to enclosing stacking context
-        collect_sc_layers(*ch, op, in_fixed_layer, neg_sc, zero_pos, pos_sc, fixed_sc);
+        collect_sc_layers(*ch, op, in_fixed_layer, parent_is_root_sc, neg_sc, zero_pos, pos_sc, fixed_sc);
     }
 }
 
@@ -262,7 +263,7 @@ void paint_stacking_context(const LayoutBox& box, std::vector<DrawCmd>& target,
     const float op = inherited_opacity * st.opacity;
     if (op <= 0.0f) return;
 
-    const bool enter_fixed = (!in_fixed_layer && st.position == Position::Fixed);
+    const bool enter_fixed = (!in_fixed_layer && is_root && st.position == Position::Fixed);
     std::vector<DrawCmd>& out = enter_fixed ? fixed_out : target;
     const bool now_fixed = in_fixed_layer || enter_fixed;
 
@@ -270,7 +271,7 @@ void paint_stacking_context(const LayoutBox& box, std::vector<DrawCmd>& target,
     paint_box_self(box, out, op, clip);
 
     std::vector<ScLayer> neg_sc, zero_pos, pos_sc, fixed_sc;
-    collect_sc_layers(box, op, now_fixed, neg_sc, zero_pos, pos_sc, fixed_sc);
+    collect_sc_layers(box, op, now_fixed, is_root, neg_sc, zero_pos, pos_sc, fixed_sc);
 
     auto by_z_and_order = [](const ScLayer& a, const ScLayer& b) {
         if (a.z_index != b.z_index) return a.z_index < b.z_index;

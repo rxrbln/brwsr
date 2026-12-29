@@ -224,11 +224,29 @@ HttpResponse HttpClient::fetch(const Url& url, int max_redirects, bool xhr) {
     return r;
 }
 
-HttpResponse HttpClient::fetch_uncached(const Url& url, int max_redirects, bool xhr) {
+HttpResponse HttpClient::send(const HttpRequest& req, int max_redirects) {
+    if (!req.url.valid) {
+        HttpResponse r;
+        r.error = "Invalid URL";
+        return r;
+    }
+    std::string meth = req.method.empty() ? std::string("GET") : req.method;
+    for (char& c : meth) if (c >= 'a' && c <= 'z') c = static_cast<char>(c - ('a' - 'A'));
+    if (meth == "GET" && req.headers.empty() && req.body.empty()) {
+        return fetch(req.url, max_redirects, req.xhr);
+    }
+    return fetch_uncached(req.url, max_redirects, req.xhr, meth, &req.headers, req.body);
+}
+
+HttpResponse HttpClient::fetch_uncached(const Url& url, int max_redirects, bool xhr,
+                                        std::string_view method,
+                                        const std::vector<std::pair<std::string, std::string>>* extra_headers,
+                                        std::string_view req_body) {
     if (url.scheme == "about") return fetch_about(url);
     if (url.scheme == "data") return fetch_data(url);
     if (url.scheme == "file") return fetch_file(url);
-    if (url.scheme == "http" || url.scheme == "https") return fetch_http(url, max_redirects, xhr);
+    if (url.scheme == "http" || url.scheme == "https")
+        return fetch_http(url, max_redirects, xhr, method, extra_headers, req_body);
 
     HttpResponse r;
     r.final_url = url;
@@ -379,7 +397,10 @@ HttpResponse HttpClient::fetch_file(const Url& url) {
     return r;
 }
 
-HttpResponse HttpClient::fetch_http(const Url& url, int redirects_left, bool xhr) {
+HttpResponse HttpClient::fetch_http(const Url& url, int redirects_left, bool xhr,
+                                    std::string_view method,
+                                    const std::vector<std::pair<std::string, std::string>>* extra_headers,
+                                    std::string_view req_body) {
     HttpResponse r;
     r.final_url = url;
 
@@ -393,12 +414,31 @@ HttpResponse HttpClient::fetch_http(const Url& url, int redirects_left, bool xhr
         return r;
     }
 
-    std::string req = "GET " + url.request_target() + " HTTP/1.1\r\n"
-                      "Host: " + url.host + "\r\n"
-                      "User-Agent: Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) brwsr/0.1 Safari/537.36\r\n"
-                      "Accept: text/html,application/xhtml+xml,text/css,image/jxl,image/webp,image/png,image/jpeg,image/gif,image/svg+xml,*/*;q=0.8\r\n"
-                      "Accept-Language: en-US,en;q=0.9\r\n"
-                      "Accept-Encoding: gzip, deflate, zstd\r\n";
+    std::string meth = method.empty() ? std::string("GET") : std::string(method);
+    bool has_accept = false, has_ct = false, has_cookie = false, has_ua = false;
+    std::string custom_hdrs;
+    if (extra_headers) {
+        for (const auto& kv : *extra_headers) {
+            std::string lk = ascii_lower(kv.first);
+            if (lk == "host" || lk == "content-length" || lk == "connection" || lk == "accept-encoding") continue;
+            if (lk == "accept") has_accept = true;
+            else if (lk == "content-type") has_ct = true;
+            else if (lk == "cookie") has_cookie = true;
+            else if (lk == "user-agent") has_ua = true;
+            custom_hdrs += kv.first + ": " + kv.second + "\r\n";
+        }
+    }
+
+    std::string req = meth + " " + url.request_target() + " HTTP/1.1\r\n"
+                      "Host: " + url.host + "\r\n";
+    if (!has_ua) req += "User-Agent: " + _user_agent + "\r\n";
+    if (!has_accept) {
+        req += xhr
+            ? "Accept: application/json, text/plain, */*\r\n"
+            : "Accept: text/html,application/xhtml+xml,text/css,image/jxl,image/webp,image/png,image/jpeg,image/gif,image/svg+xml,*/*;q=0.8\r\n";
+    }
+    req += "Accept-Language: en-US,en;q=0.9\r\n"
+           "Accept-Encoding: gzip, deflate, zstd\r\n";
     if (xhr) {
         req += "X-Requested-With: XMLHttpRequest\r\n"
                "Sec-Fetch-Dest: empty\r\n"
@@ -410,7 +450,27 @@ HttpResponse HttpClient::fetch_http(const Url& url, int redirects_left, bool xhr
                "Sec-Fetch-Site: none\r\n"
                "Upgrade-Insecure-Requests: 1\r\n";
     }
+    if (!has_cookie) {
+        std::string cookie_hdr;
+        {
+            std::lock_guard<std::mutex> lk(_cookie_mu);
+            auto cit = _cookies.find(ascii_lower(url.host));
+            if (cit != _cookies.end()) {
+                for (const auto& kv : cit->second) {
+                    if (!cookie_hdr.empty()) cookie_hdr += "; ";
+                    cookie_hdr += kv.first + "=" + kv.second;
+                }
+            }
+        }
+        if (!cookie_hdr.empty()) req += "Cookie: " + cookie_hdr + "\r\n";
+    }
+    req += custom_hdrs;
+    if (!req_body.empty() || meth == "POST" || meth == "PUT") {
+        if (!has_ct) req += "Content-Type: text/plain;charset=UTF-8\r\n";
+        req += "Content-Length: " + std::to_string(req_body.size()) + "\r\n";
+    }
     req += "Connection: close\r\n\r\n";
+    if (!req_body.empty()) req.append(req_body.data(), req_body.size());
 
     size_t sent = 0;
     while (sent < req.size()) {
@@ -473,6 +533,16 @@ HttpResponse HttpClient::fetch_http(const Url& url, int redirects_left, bool xhr
         if (colon != std::string_view::npos) {
             std::string key = ascii_lower(trim_view(line.substr(0, colon)));
             std::string val = trim(line.substr(colon + 1));
+            if (key == "set-cookie") {
+                std::string_view pair = trim_view(std::string_view(val).substr(0, val.find(';')));
+                size_t eq = pair.find('=');
+                if (eq != std::string_view::npos && eq > 0) {
+                    std::string ck = trim(pair.substr(0, eq));
+                    std::string cv = trim(pair.substr(eq + 1));
+                    std::lock_guard<std::mutex> lk(_cookie_mu);
+                    _cookies[ascii_lower(url.host)][std::move(ck)] = std::move(cv);
+                }
+            }
             r.headers[key] = val;
         }
     }
@@ -482,7 +552,12 @@ HttpResponse HttpClient::fetch_http(const Url& url, int redirects_left, bool xhr
         auto it = r.headers.find("location");
         if (it != r.headers.end() && !it->second.empty()) {
             Url next = Url::resolve(url, it->second);
-            if (next.valid) return fetch_uncached(next, redirects_left - 1, xhr);
+            if (next.valid) {
+                bool keep_body = (r.status == 307 || r.status == 308);
+                return fetch_uncached(next, redirects_left - 1, xhr,
+                                      keep_body ? meth : std::string_view("GET"),
+                                      extra_headers, keep_body ? req_body : std::string_view{});
+            }
         }
     }
 

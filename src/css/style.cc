@@ -1223,7 +1223,7 @@ void compute_rec(const Node* node, const ComputedStyle* parent, float root_font,
         if (node->tag == "html") root_font = st.font_size;
 
         // Presentational HTML width/height attributes have lowest author priority (overridden by CSS `height: auto`)
-        if (node->tag == "img" || node->tag == "svg") {
+        if (node->tag == "img" || node->tag == "svg" || node->tag == "video") {
             if (node->has_attr("width")) parse_length(node->attr("width"), st.width, st.font_size, root_font, vw, vh);
             if (node->has_attr("height")) parse_length(node->attr("height"), st.height, st.font_size, root_font, vw, vh);
         }
@@ -1324,7 +1324,7 @@ const Stylesheet& default_ua_stylesheet() {
         tr { display: table-row; }
         td, th { display: table-cell; padding: 6px 10px; }
         th { font-weight: 700; }
-        img, svg { display: inline-block; }
+        img, svg, video { display: inline-block; }
         button { display: inline-block; padding: 4px 12px; background-color: #e2e8f0; color: #0f172a; border: 1px solid #94a3b8; border-radius: 6px; }
         input, select, textarea { display: inline-block; padding: 4px 8px; background-color: #ffffff; color: #0f172a; border: 1px solid #94a3b8; border-radius: 4px; }
     )CSS");
