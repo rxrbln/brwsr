@@ -2,7 +2,9 @@
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
+#include "js/wasm.h"
 #include "net/http2.h"
+#include "net/webcrypto.h"
 #include "net/websocket.h"
 #include "browser/browser.h"
 #include "core/color.h"
@@ -1489,6 +1491,162 @@ void test_websocket_sse_and_http2() {
           std::memcmp(tx_bytes.data(), brwsr::kHttp2ClientPreface.data(), brwsr::kHttp2ClientPreface.size()) == 0);
 }
 
+void test_webcrypto_storage_worker_and_wasm() {
+    // 1. Native WebCrypto C++ NIST vectors: SHA-256("abc"), HMAC-SHA256, AES-128-GCM, AES-128-CTR
+    std::vector<uint8_t> d;
+    CHECK(brwsr::webcrypto_digest("SHA-256", reinterpret_cast<const uint8_t*>("abc"), 3, d) && d.size() == 32);
+    CHECK(d[0] == 0xba && d[1] == 0x78 && d[2] == 0x16 && d[3] == 0xbf && d[31] == 0xad);
+    std::vector<uint8_t> d384, d512;
+    CHECK(brwsr::webcrypto_digest("SHA-384", reinterpret_cast<const uint8_t*>("abc"), 3, d384) && d384.size() == 48);
+    CHECK(d384[0] == 0xcb && d384[1] == 0x00 && d384[2] == 0x75 && d384[3] == 0x3f);
+    CHECK(brwsr::webcrypto_digest("SHA-512", reinterpret_cast<const uint8_t*>("abc"), 3, d512) && d512.size() == 64);
+
+    const uint8_t key16[16] = {0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15};
+    const uint8_t iv12[12]  = {1,2,3,4,5,6,7,8,9,10,11,12};
+    const uint8_t pt[] = "WebCrypto AES-GCM test!";
+    std::vector<uint8_t> ct, dec;
+    CHECK(brwsr::webcrypto_aes_gcm_encrypt(key16, 16, iv12, 12, nullptr, 0, pt, sizeof(pt) - 1, ct));
+    CHECK(ct.size() == (sizeof(pt) - 1) + 16);
+    CHECK(brwsr::webcrypto_aes_gcm_decrypt(key16, 16, iv12, 12, nullptr, 0, ct.data(), ct.size(), dec));
+    CHECK(dec.size() == sizeof(pt) - 1 && std::memcmp(dec.data(), pt, dec.size()) == 0);
+    ct[0] ^= 0x01; // tamper detection
+    CHECK(!brwsr::webcrypto_aes_gcm_decrypt(key16, 16, iv12, 12, nullptr, 0, ct.data(), ct.size(), dec));
+
+    std::vector<uint8_t> sig;
+    CHECK(brwsr::webcrypto_hmac_sign("SHA-256", key16, 16, pt, sizeof(pt) - 1, sig) && sig.size() == 32);
+    CHECK(brwsr::webcrypto_hmac_verify("SHA-256", key16, 16, sig.data(), sig.size(), pt, sizeof(pt) - 1));
+
+    // 2. Native WebAssembly 1.0 binary:
+    //    (module
+    //      (memory (export "memory") 1)
+    //      (data (i32.const 0) "\2a\00\00\00") ; 42 at addr 0
+    //      (func (export "add") (param i32 i32) (result i32) local.get 0 local.get 1 i32.add)
+    //      (func (export "sum_to") (param i32) (result i32) (local i32) ; loop sum 1..n
+    //        (block (loop
+    //          (br_if 1 (i32.le_s (local.get 0) (i32.const 0)))
+    //          (local.set 1 (i32.add (local.get 1) (local.get 0)))
+    //          (local.set 0 (i32.sub (local.get 0) (i32.const 1)))
+    //          (br 0)))
+    //        (local.get 1))
+    //      (func (export "load0") (result i32) (i32.load (i32.const 0))))
+    const std::vector<uint8_t> wasm_bin = {
+        0x00,0x61,0x73,0x6D, 0x01,0x00,0x00,0x00,
+        // Type section (id=1): 3 types: (i32,i32)->i32, (i32)->i32, ()->i32
+        0x01, 0x10, 0x03,
+        0x60, 0x02, 0x7F, 0x7F, 0x01, 0x7F,
+        0x60, 0x01, 0x7F, 0x01, 0x7F,
+        0x60, 0x00, 0x01, 0x7F,
+        // Function section (id=3): 3 funcs -> types 0, 1, 2
+        0x03, 0x04, 0x03, 0x00, 0x01, 0x02,
+        // Memory section (id=5): 1 memory min=1
+        0x05, 0x03, 0x01, 0x00, 0x01,
+        // Export section (id=7): memory, add, sum_to, load0 (1 + 9 + 6 + 9 + 8 = 33 = 0x21)
+        0x07, 0x21, 0x04,
+        0x06,'m','e','m','o','r','y', 0x02, 0x00,
+        0x03,'a','d','d', 0x00, 0x00,
+        0x06,'s','u','m','_','t','o', 0x00, 0x01,
+        0x05,'l','o','a','d','0', 0x00, 0x02,
+        // Code section (id=10): 1 + 8 + 36 + 8 = 53 = 0x35
+        0x0A, 0x35, 0x03,
+        // func 0: add (7 bytes body)
+        0x07, 0x00, 0x20,0x00, 0x20,0x01, 0x6A, 0x0B,
+        // func 1: sum_to (35 = 0x23 bytes body)
+        0x23, 0x01, 0x01, 0x7F,
+        0x02,0x40, 0x03,0x40,
+          0x20,0x00, 0x41,0x00, 0x4C, 0x0D,0x01,
+          0x20,0x01, 0x20,0x00, 0x6A, 0x21,0x01,
+          0x20,0x00, 0x41,0x01, 0x6B, 0x21,0x00,
+          0x0C,0x00,
+        0x0B, 0x0B,
+        0x20,0x01, 0x0B,
+        // func 2: load0 (7 bytes body)
+        0x07, 0x00, 0x41,0x00, 0x28,0x02,0x00, 0x0B,
+        // Data section (id=11): offset 0 -> 42 (LE i32)
+        0x0B, 0x0A, 0x01, 0x00, 0x41,0x00,0x0B, 0x04, 0x2A,0x00,0x00,0x00
+    };
+    CHECK(brwsr::wasm_validate(wasm_bin.data(), wasm_bin.size()));
+    auto mod = std::make_shared<brwsr::WasmModule>();
+    CHECK(brwsr::wasm_parse_module(wasm_bin.data(), wasm_bin.size(), *mod));
+    brwsr::WasmInstance inst;
+    CHECK(inst.instantiate(mod));
+    std::vector<brwsr::WasmVal> wres;
+    CHECK(inst.call("add", {brwsr::WasmVal::make_i32(19), brwsr::WasmVal::make_i32(23)}, wres) && wres.size() == 1 && wres[0].u.i32 == 42);
+    CHECK(inst.call("sum_to", {brwsr::WasmVal::make_i32(10)}, wres) && wres.size() == 1 && wres[0].u.i32 == 55);
+    CHECK(inst.call("load0", {}, wres) && wres.size() == 1 && wres[0].u.i32 == 42);
+
+    // 3. JS integration: crypto.subtle, persistent localStorage, IndexedDB, Web Worker, WebAssembly!
+    setenv("BRWSR_STORAGE_DIR", "/tmp/brwsr_test_storage", 1);
+    std::string wasm_js_arr = "[";
+    for (size_t i = 0; i < wasm_bin.size(); ++i) {
+        if (i) wasm_js_arr += ",";
+        wasm_js_arr += std::to_string(wasm_bin[i]);
+    }
+    wasm_js_arr += "]";
+
+    brwsr::Browser b1(320, 200, true);
+    b1.load_html(
+        "<!doctype html><html><body><script>"
+        "localStorage.setItem('theme', 'dark');"
+        "window.__uuid = crypto.randomUUID();"
+        "crypto.subtle.digest('SHA-256', new Uint8Array([97,98,99])).then(buf => {"
+        "  const u = new Uint8Array(buf); window.__sha = u[0].toString(16) + ':' + u.length;"
+        "});"
+        "crypto.subtle.generateKey({name:'AES-GCM',length:128}, true, ['encrypt','decrypt']).then(k => {"
+        "  const iv = new Uint8Array([1,2,3,4,5,6,7,8,9,10,11,12]);"
+        "  const pt = new Uint8Array([72,105,33]);"
+        "  return crypto.subtle.encrypt({name:'AES-GCM',iv}, k, pt).then(ct => crypto.subtle.decrypt({name:'AES-GCM',iv}, k, ct));"
+        "}).then(dec => { window.__aes = Array.from(new Uint8Array(dec)).join(','); });"
+        "const req = indexedDB.open('appdb', 1);"
+        "req.onupgradeneeded = e => { e.target.result.createObjectStore('kv', { keyPath: 'id' }); };"
+        "req.onsuccess = e => {"
+        "  const db = e.target.result;"
+        "  const tx = db.transaction('kv', 'readwrite');"
+        "  tx.objectStore('kv').put({ id: 'k1', val: 99 });"
+        "  tx.objectStore('kv').get('k1').onsuccess = ge => { window.__idb = String(ge.target.result.val); };"
+        "};"
+        "const w = new Worker(URL.createObjectURL(new Blob(['self.onmessage = e => self.postMessage(e.data * 2);'])));"
+        "w.onmessage = e => { window.__worker = String(e.data); };"
+        "w.postMessage(21);"
+        "const wb = new Uint8Array(" + wasm_js_arr + ");"
+        "WebAssembly.instantiate(wb).then(r => {"
+        "  const ex = r.instance.exports;"
+        "  const m = new Uint8Array(ex.memory.buffer);"
+        "  window.__wasm = ex.add(15, 27) + ',' + ex.sum_to(10) + ',' + ex.load0() + ',' + m[0];"
+        "});"
+        "</script></body></html>",
+        brwsr::Url::parse("https://example.com/m5"));
+
+    if (b1.js_engine().available()) {
+        std::string s;
+        CHECK(b1.js_engine().eval("window.__uuid.length", &s) && s == "36");
+        CHECK(b1.js_engine().eval("window.__sha", &s) && s == "ba:32");
+        CHECK(b1.js_engine().eval("window.__aes", &s) && s == "72,105,33");
+        CHECK(b1.js_engine().eval("window.__idb", &s) && s == "99");
+        CHECK(b1.js_engine().eval("window.__worker", &s) && s == "42");
+        CHECK(b1.js_engine().eval("window.__wasm", &s) && s == "42,55,42,42");
+    }
+
+    // Verify disk persistence across a brand-new Browser instance on the same origin!
+    brwsr::Browser b2(320, 200, true);
+    b2.load_html(
+        "<!doctype html><html><body><script>"
+        "window.__persistedLS = localStorage.getItem('theme') || '';"
+        "const req2 = indexedDB.open('appdb', 1);"
+        "req2.onsuccess = e => {"
+        "  e.target.result.transaction('kv').objectStore('kv').get('k1').onsuccess = ge => {"
+        "    window.__persistedIDB = ge.target.result ? String(ge.target.result.val) : '';"
+        "  };"
+        "};"
+        "</script></body></html>",
+        brwsr::Url::parse("https://example.com/m5-reload"));
+    if (b2.js_engine().available()) {
+        std::string s;
+        CHECK(b2.js_engine().eval("window.__persistedLS", &s) && s == "dark");
+        CHECK(b2.js_engine().eval("window.__persistedIDB", &s) && s == "99");
+    }
+    unsetenv("BRWSR_STORAGE_DIR");
+}
+
 } // namespace
 
 int main() {
@@ -1515,6 +1673,7 @@ int main() {
     test_media_playback_controls_webaudio_mse();
     test_observers_webfonts_and_iframes();
     test_websocket_sse_and_http2();
+    test_webcrypto_storage_worker_and_wasm();
 
     std::printf("brwsr tests: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

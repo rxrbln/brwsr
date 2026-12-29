@@ -10,7 +10,13 @@
 #include "gfx/canvas.h"
 #include "gfx/font.h"
 #include "html/parser.h"
+#include "js/wasm.h"
+#include "net/webcrypto.h"
 #include "net/websocket.h"
+
+#include <cstdio>
+#include <cstdlib>
+#include <sys/stat.h>
 
 #ifdef BRWSR_HAS_RIVR_JS
 
@@ -96,7 +102,77 @@ struct DomBridge {
     std::unique_ptr<FontEngine> canvas_fonts;
     std::unordered_map<uint32_t, std::unique_ptr<WebSocketClient>> websockets;
     uint32_t next_ws_id = 1;
+    struct WorkerState {
+        std::unique_ptr<JSRuntime> rt;
+        std::vector<std::string> outbox;
+        bool terminated = false;
+    };
+    std::unordered_map<uint32_t, std::unique_ptr<WorkerState>> workers;
+    uint32_t next_worker_id = 1;
+    std::unordered_map<uint32_t, std::shared_ptr<WasmModule>> wasm_modules;
+    std::unordered_map<uint32_t, std::shared_ptr<WasmInstance>> wasm_instances;
+    std::unordered_map<uint32_t, std::shared_ptr<WasmMemory>> wasm_memories;
+    uint32_t next_wasm_id = 1;
 };
+
+static std::unordered_map<JSRuntime*, DomBridge::WorkerState*>& worker_rt_map() {
+    static std::unordered_map<JSRuntime*, DomBridge::WorkerState*> m;
+    return m;
+}
+
+static bool extract_bytes_val(JSRuntime* r, JSVal v, std::vector<uint8_t>& out) {
+    out.clear();
+    if (isTag(v, TAG_TYPED)) {
+        JSTypedArray* ta = asPtr<JSTypedArray>(v);
+        if (!ta || !ta->data) return false;
+        size_t n = static_cast<size_t>(ta->len) * taElemSize(ta->kind);
+        const uint8_t* p = static_cast<const uint8_t*>(ta->data);
+        out.assign(p, p + n);
+        return true;
+    }
+    if (isTag(v, TAG_OBJ)) {
+        JSObject* o = asPtr<JSObject>(v);
+        if (auto* ab = asNative<JSArrayBuffer, NK_ARRAYBUFFER>(o)) {
+            if (ab->data && ab->byteLen) out.assign(ab->data, ab->data + ab->byteLen);
+            return true;
+        }
+    }
+    if (isTag(v, TAG_ARR)) {
+        JSArray* arr = asPtr<JSArray>(v);
+        out.resize(arr->len);
+        for (u32 i = 0; i < arr->len; ++i)
+            out[i] = static_cast<uint8_t>(std::clamp(static_cast<int>(toNumber(arr->data[i])), 0, 255));
+        return true;
+    }
+    if (isTag(v, TAG_STR)) {
+        std::string s = r->toString(v);
+        out.assign(s.begin(), s.end());
+        return true;
+    }
+    return false;
+}
+
+static JSVal make_array_buffer(JSRuntime* r, const uint8_t* data, size_t len) {
+    JSObject* ab = r->newArrayBuffer(static_cast<u32>(len));
+    if (auto* nat = asNative<JSArrayBuffer, NK_ARRAYBUFFER>(ab); nat && nat->data && data && len > 0) {
+        std::memcpy(nat->data, data, len);
+    }
+    return fromPtr(TAG_OBJ, ab);
+}
+
+static std::string storage_file_for_origin(const std::string& url, const char* kind) {
+    const char* dir = std::getenv("BRWSR_STORAGE_DIR");
+    if (!dir || !*dir) return {};
+    ::mkdir(dir, 0755);
+    Url u = Url::parse(url);
+    std::string origin = u.valid ? (u.scheme + "://" + u.host + ":" + std::to_string(u.effective_port())) : "null";
+    std::vector<uint8_t> h;
+    webcrypto_digest("SHA-256", reinterpret_cast<const uint8_t*>(origin.data()), origin.size(), h);
+    char hex[17]{};
+    for (int i = 0; i < 8 && i < static_cast<int>(h.size()); ++i)
+        std::snprintf(hex + i * 2, 3, "%02x", h[i]);
+    return std::string(dir) + "/" + kind + "_" + hex + ".dat";
+}
 
 void untrack_children(DomBridge* b, Node* n) {
     if (!b || !n) return;
@@ -2315,15 +2391,27 @@ constexpr const char* kWebApiPrelude = R"JS(
   G.CustomElementRegistry = CustomElementRegistry;
   G.customElements = new CustomElementRegistry();
 
-  // --- Storage (localStorage / sessionStorage) ---
+  // --- Storage (persistent localStorage / sessionStorage) ---
   class Storage {}
-  function createStorage() {
+  function createStorage(persistent) {
     const store = new Map();
+    if (persistent && typeof G.__brwsr_storage_load === 'function') {
+      const pairs = G.__brwsr_storage_load();
+      if (Array.isArray(pairs)) {
+        for (const p of pairs) if (Array.isArray(p) && p.length >= 2) store.set(String(p[0]), String(p[1]));
+      }
+    }
+    function persist() {
+      if (!persistent || typeof G.__brwsr_storage_save !== 'function') return;
+      const arr = [];
+      for (const [k, v] of store.entries()) arr.push([k, v]);
+      G.__brwsr_storage_save(arr);
+    }
     const api = Object.create(Storage.prototype);
     api.getItem = function(k) { const s = String(k); return store.has(s) ? store.get(s) : null; };
-    api.setItem = function(k, v) { store.set(String(k), String(v)); };
-    api.removeItem = function(k) { store.delete(String(k)); };
-    api.clear = function() { store.clear(); };
+    api.setItem = function(k, v) { store.set(String(k), String(v)); persist(); };
+    api.removeItem = function(k) { store.delete(String(k)); persist(); };
+    api.clear = function() { store.clear(); persist(); };
     api.key = function(i) {
       const idx = i | 0;
       if (idx < 0 || idx >= store.size) return null;
@@ -2342,10 +2430,11 @@ constexpr const char* kWebApiPrelude = R"JS(
       set(t, p, v) {
         if (typeof p === 'symbol' || builtins.has(p)) { t[p] = v; return true; }
         store.set(String(p), String(v));
+        persist();
         return true;
       },
       deleteProperty(t, p) {
-        if (typeof p !== 'symbol' && !builtins.has(p)) store.delete(String(p));
+        if (typeof p !== 'symbol' && !builtins.has(p)) { store.delete(String(p)); persist(); }
         return true;
       },
       has(t, p) {
@@ -2362,8 +2451,466 @@ constexpr const char* kWebApiPrelude = R"JS(
     });
   }
   G.Storage = Storage;
-  G.localStorage = createStorage();
-  G.sessionStorage = createStorage();
+  G.localStorage = createStorage(true);
+  G.sessionStorage = createStorage(false);
+
+  // --- IndexedDB (W3C IndexedDB 2.0) ---
+  const _idbDbs = new Map();
+  if (typeof G.__brwsr_idb_load === 'function') {
+    const raw = G.__brwsr_idb_load();
+    if (raw) {
+      try {
+        const parsed = JSON.parse(raw);
+        for (const [name, db] of Object.entries(parsed)) _idbDbs.set(name, db);
+      } catch (_) {}
+    }
+  }
+  function _idbPersist() {
+    if (typeof G.__brwsr_idb_save !== 'function') return;
+    const obj = {};
+    for (const [k, v] of _idbDbs.entries()) obj[k] = v;
+    try { G.__brwsr_idb_save(JSON.stringify(obj)); } catch (_) {}
+  }
+  class IDBRequest extends G.EventTarget {
+    constructor() {
+      super();
+      this.result = undefined; this.error = null;
+      this.readyState = 'pending';
+      this.onsuccess = null; this.onerror = null;
+    }
+    _resolve(val) {
+      this.result = val; this.readyState = 'done';
+      const ev = new G.Event('success');
+      ev.target = this;
+      this.dispatchEvent(ev);
+      if (typeof this.onsuccess === 'function') this.onsuccess(ev);
+    }
+    _reject(err) {
+      this.error = err; this.readyState = 'done';
+      const ev = new G.Event('error');
+      ev.target = this;
+      this.dispatchEvent(ev);
+      if (typeof this.onerror === 'function') this.onerror(ev);
+    }
+  }
+  class IDBOpenDBRequest extends IDBRequest {
+    constructor() { super(); this.onupgradeneeded = null; this.onblocked = null; }
+  }
+  class IDBObjectStore {
+    constructor(name, rec) {
+      this.name = name;
+      this._rec = rec;
+      this.keyPath = rec.keyPath || null;
+      this.autoIncrement = !!rec.autoIncrement;
+    }
+    _extractKey(val, explicitKey) {
+      if (explicitKey !== undefined) return explicitKey;
+      if (this.keyPath && val && typeof val === 'object' && this.keyPath in val) return val[this.keyPath];
+      if (this.autoIncrement) {
+        const k = this._rec.nextKey++;
+        if (this.keyPath && val && typeof val === 'object') val[this.keyPath] = k;
+        return k;
+      }
+      return String(this._rec.nextKey++);
+    }
+    put(val, key) {
+      const req = new IDBRequest();
+      const k = this._extractKey(val, key);
+      const ks = JSON.stringify(k);
+      this._rec.items[ks] = { key: k, value: val };
+      _idbPersist();
+      G.queueMicrotask(() => req._resolve(k));
+      return req;
+    }
+    add(val, key) {
+      const req = new IDBRequest();
+      const k = this._extractKey(val, key);
+      const ks = JSON.stringify(k);
+      if (ks in this._rec.items) {
+        G.queueMicrotask(() => req._reject(new Error('ConstraintError: Key already exists')));
+      } else {
+        this._rec.items[ks] = { key: k, value: val };
+        _idbPersist();
+        G.queueMicrotask(() => req._resolve(k));
+      }
+      return req;
+    }
+    get(key) {
+      const req = new IDBRequest();
+      const entry = this._rec.items[JSON.stringify(key)];
+      G.queueMicrotask(() => req._resolve(entry ? entry.value : undefined));
+      return req;
+    }
+    getAll() {
+      const req = new IDBRequest();
+      const out = Object.values(this._rec.items).map(e => e.value);
+      G.queueMicrotask(() => req._resolve(out));
+      return req;
+    }
+    getAllKeys() {
+      const req = new IDBRequest();
+      const out = Object.values(this._rec.items).map(e => e.key);
+      G.queueMicrotask(() => req._resolve(out));
+      return req;
+    }
+    delete(key) {
+      const req = new IDBRequest();
+      delete this._rec.items[JSON.stringify(key)];
+      _idbPersist();
+      G.queueMicrotask(() => req._resolve(undefined));
+      return req;
+    }
+    clear() {
+      const req = new IDBRequest();
+      this._rec.items = {};
+      _idbPersist();
+      G.queueMicrotask(() => req._resolve(undefined));
+      return req;
+    }
+    count() {
+      const req = new IDBRequest();
+      const n = Object.keys(this._rec.items).length;
+      G.queueMicrotask(() => req._resolve(n));
+      return req;
+    }
+    openCursor() {
+      const req = new IDBRequest();
+      const entries = Object.values(this._rec.items);
+      let idx = 0;
+      function emit() {
+        if (idx >= entries.length) { req._resolve(null); return; }
+        const cur = entries[idx];
+        req._resolve({
+          key: cur.key, primaryKey: cur.key, value: cur.value,
+          continue() { idx++; G.queueMicrotask(emit); }
+        });
+      }
+      G.queueMicrotask(emit);
+      return req;
+    }
+  }
+  class IDBTransaction extends G.EventTarget {
+    constructor(db, stores, mode) {
+      super();
+      this.db = db;
+      this.mode = mode || 'readonly';
+      this.objectStoreNames = Array.isArray(stores) ? stores : [stores];
+      this.oncomplete = null; this.onerror = null; this.onabort = null;
+      G.queueMicrotask(() => {
+        const ev = new G.Event('complete');
+        this.dispatchEvent(ev);
+        if (typeof this.oncomplete === 'function') this.oncomplete(ev);
+      });
+    }
+    objectStore(name) {
+      const rec = this.db._meta.stores[String(name)];
+      if (!rec) throw new Error('NotFoundError: Object store not found: ' + name);
+      return new IDBObjectStore(String(name), rec);
+    }
+    abort() {}
+  }
+  class IDBDatabase extends G.EventTarget {
+    constructor(name, meta) {
+      super();
+      this.name = name;
+      this._meta = meta;
+      this.version = meta.version;
+    }
+    get objectStoreNames() {
+      const names = Object.keys(this._meta.stores);
+      names.contains = (n) => names.indexOf(String(n)) >= 0;
+      return names;
+    }
+    createObjectStore(name, opts) {
+      const s = String(name);
+      const rec = { keyPath: (opts && opts.keyPath) || null, autoIncrement: !!(opts && opts.autoIncrement), nextKey: 1, items: {} };
+      this._meta.stores[s] = rec;
+      _idbPersist();
+      return new IDBObjectStore(s, rec);
+    }
+    deleteObjectStore(name) { delete this._meta.stores[String(name)]; _idbPersist(); }
+    transaction(stores, mode) { return new IDBTransaction(this, stores, mode); }
+    close() {}
+  }
+  G.IDBRequest = IDBRequest;
+  G.IDBOpenDBRequest = IDBOpenDBRequest;
+  G.IDBObjectStore = IDBObjectStore;
+  G.IDBTransaction = IDBTransaction;
+  G.IDBDatabase = IDBDatabase;
+  G.indexedDB = {
+    open(name, version) {
+      const req = new IDBOpenDBRequest();
+      const dbName = String(name || 'default');
+      const targetVer = (version !== undefined) ? Math.max(1, Number(version) | 0) : 1;
+      G.queueMicrotask(() => {
+        let meta = _idbDbs.get(dbName);
+        const oldVer = meta ? meta.version : 0;
+        const needUpgrade = !meta || targetVer > oldVer;
+        if (!meta) {
+          meta = { version: targetVer, stores: {} };
+          _idbDbs.set(dbName, meta);
+        } else if (targetVer > oldVer) {
+          meta.version = targetVer;
+        }
+        const db = new IDBDatabase(dbName, meta);
+        req.result = db;
+        if (needUpgrade) {
+          const uev = new G.Event('upgradeneeded');
+          uev.oldVersion = oldVer; uev.newVersion = targetVer; uev.target = req;
+          req.dispatchEvent(uev);
+          if (typeof req.onupgradeneeded === 'function') req.onupgradeneeded(uev);
+          _idbPersist();
+        }
+        req._resolve(db);
+      });
+      return req;
+    },
+    deleteDatabase(name) {
+      const req = new IDBRequest();
+      _idbDbs.delete(String(name || 'default'));
+      _idbPersist();
+      G.queueMicrotask(() => req._resolve(undefined));
+      return req;
+    }
+  };
+
+  // --- W3C Web Cryptography API (crypto.getRandomValues / randomUUID / crypto.subtle) ---
+  class CryptoKey {
+    constructor(type, extractable, algorithm, usages, rawBytes) {
+      this.type = type;
+      this.extractable = !!extractable;
+      this.algorithm = algorithm;
+      this.usages = Array.isArray(usages) ? usages.slice() : [];
+      this._raw = rawBytes;
+    }
+  }
+  function _algName(alg) { return (typeof alg === 'string') ? alg : String((alg && alg.name) || ''); }
+  const _subtle = {
+    digest(alg, data) {
+      const res = G.__brwsr_crypto_digest(_algName(alg), data);
+      return res ? Promise.resolve(res) : Promise.reject(new Error('Unsupported digest algorithm'));
+    },
+    generateKey(alg, extractable, usages) {
+      const name = _algName(alg).toUpperCase();
+      let byteLen = 32;
+      if (name === 'AES-GCM' || name === 'AES-CTR') {
+        byteLen = ((alg && alg.length) === 128) ? 16 : 32;
+      } else if (name === 'HMAC') {
+        const h = _algName(alg && alg.hash).toUpperCase();
+        byteLen = (alg && alg.length) ? ((alg.length + 7) >> 3) : (h === 'SHA-512' ? 64 : 32);
+      }
+      const raw = new Uint8Array(byteLen);
+      G.__brwsr_crypto_random(raw);
+      return Promise.resolve(new CryptoKey('secret', extractable, typeof alg === 'string' ? { name: alg } : Object.assign({}, alg), usages, raw));
+    },
+    importKey(fmt, keyData, alg, extractable, usages) {
+      if (fmt !== 'raw') return Promise.reject(new Error('Unsupported key format: ' + fmt));
+      const raw = (keyData instanceof Uint8Array) ? new Uint8Array(keyData) : new Uint8Array(keyData);
+      const aobj = (typeof alg === 'string') ? { name: alg } : Object.assign({}, alg);
+      return Promise.resolve(new CryptoKey('secret', extractable, aobj, usages, raw));
+    },
+    exportKey(fmt, key) {
+      if (fmt !== 'raw' || !(key instanceof CryptoKey) || !key.extractable)
+        return Promise.reject(new Error('Key not extractable'));
+      const out = G.__brwsr_crypto_copy_ab(key._raw);
+      return Promise.resolve(out);
+    },
+    encrypt(alg, key, data) {
+      if (!(key instanceof CryptoKey)) return Promise.reject(new Error('Invalid CryptoKey'));
+      const name = _algName(alg).toUpperCase();
+      if (name === 'AES-GCM') {
+        const res = G.__brwsr_crypto_aes_gcm(true, key._raw, alg.iv, alg.additionalData || null, data);
+        return res ? Promise.resolve(res) : Promise.reject(new Error('AES-GCM encrypt failed'));
+      }
+      if (name === 'AES-CTR') {
+        const res = G.__brwsr_crypto_aes_ctr(key._raw, alg.counter, alg.length || 64, data);
+        return res ? Promise.resolve(res) : Promise.reject(new Error('AES-CTR encrypt failed'));
+      }
+      return Promise.reject(new Error('Unsupported encrypt algorithm: ' + name));
+    },
+    decrypt(alg, key, data) {
+      if (!(key instanceof CryptoKey)) return Promise.reject(new Error('Invalid CryptoKey'));
+      const name = _algName(alg).toUpperCase();
+      if (name === 'AES-GCM') {
+        const res = G.__brwsr_crypto_aes_gcm(false, key._raw, alg.iv, alg.additionalData || null, data);
+        return res ? Promise.resolve(res) : Promise.reject(new Error('AES-GCM decrypt/auth failed'));
+      }
+      if (name === 'AES-CTR') {
+        const res = G.__brwsr_crypto_aes_ctr(key._raw, alg.counter, alg.length || 64, data);
+        return res ? Promise.resolve(res) : Promise.reject(new Error('AES-CTR decrypt failed'));
+      }
+      return Promise.reject(new Error('Unsupported decrypt algorithm: ' + name));
+    },
+    sign(alg, key, data) {
+      if (!(key instanceof CryptoKey)) return Promise.reject(new Error('Invalid CryptoKey'));
+      const hash = _algName((key.algorithm && key.algorithm.hash) || (alg && alg.hash) || 'SHA-256');
+      const res = G.__brwsr_crypto_hmac_sign(hash, key._raw, data);
+      return res ? Promise.resolve(res) : Promise.reject(new Error('HMAC sign failed'));
+    },
+    verify(alg, key, sig, data) {
+      if (!(key instanceof CryptoKey)) return Promise.reject(new Error('Invalid CryptoKey'));
+      const hash = _algName((key.algorithm && key.algorithm.hash) || (alg && alg.hash) || 'SHA-256');
+      return Promise.resolve(!!G.__brwsr_crypto_hmac_verify(hash, key._raw, sig, data));
+    },
+    deriveBits(alg, baseKey, lengthBits) {
+      if (!(baseKey instanceof CryptoKey)) return Promise.reject(new Error('Invalid CryptoKey'));
+      const hash = _algName((alg && alg.hash) || 'SHA-256');
+      const res = G.__brwsr_crypto_pbkdf2(hash, baseKey._raw, alg.salt, alg.iterations || 1000, (lengthBits | 0) >> 3);
+      return res ? Promise.resolve(res) : Promise.reject(new Error('PBKDF2 failed'));
+    }
+  };
+  G.CryptoKey = CryptoKey;
+  G.crypto = {
+    getRandomValues(arr) { G.__brwsr_crypto_random(arr); return arr; },
+    randomUUID() { return G.__brwsr_crypto_uuid(); },
+    subtle: _subtle
+  };
+
+  // --- Dedicated Web Worker (isolated child JSRuntime) ---
+  G.__brwsr_blob_urls = new Map();
+  class Worker extends G.EventTarget {
+    constructor(url) {
+      super();
+      this.onmessage = null;
+      this.onerror = null;
+      this._id = 0;
+      const u = String(url || '');
+      let src = '';
+      if (G.__brwsr_blob_urls.has(u)) {
+        src = G.__brwsr_blob_urls.get(u);
+      } else if (typeof G.__brwsr_fetch === 'function') {
+        let resolved = u;
+        try { resolved = new URL(u, G.location.href).href; } catch (_) {}
+        const r = G.__brwsr_fetch('GET', resolved, [], '');
+        if (r && r.status >= 200 && r.status < 300) src = r.body || '';
+      }
+      if (src && typeof G.__brwsr_worker_create === 'function') {
+        const res = G.__brwsr_worker_create(src);
+        if (res && res.id > 0) {
+          this._id = res.id;
+          if (Array.isArray(res.messages) && res.messages.length > 0) {
+            const msgs = res.messages;
+            G.queueMicrotask(() => this._deliver(msgs));
+          }
+          return;
+        }
+      }
+      G.queueMicrotask(() => {
+        const ev = new G.Event('error');
+        this.dispatchEvent(ev);
+        if (typeof this.onerror === 'function') this.onerror(ev);
+      });
+    }
+    _deliver(msgs) {
+      for (const raw of msgs) {
+        if (!this._id) break;
+        let data = raw;
+        try { data = JSON.parse(raw); } catch (_) {}
+        const ev = new G.Event('message');
+        ev.data = data;
+        this.dispatchEvent(ev);
+        if (typeof this.onmessage === 'function') this.onmessage(ev);
+      }
+    }
+    postMessage(msg) {
+      if (!this._id || typeof G.__brwsr_worker_post !== 'function') return;
+      const payload = JSON.stringify(msg === undefined ? null : msg);
+      const out = G.__brwsr_worker_post(this._id, payload);
+      if (Array.isArray(out) && out.length > 0) {
+        G.queueMicrotask(() => this._deliver(out));
+      }
+    }
+    terminate() {
+      if (this._id && typeof G.__brwsr_worker_terminate === 'function') {
+        G.__brwsr_worker_terminate(this._id);
+      }
+      this._id = 0;
+    }
+  }
+  G.Worker = Worker;
+
+  // --- Native WebAssembly 1.0 API ---
+  class WasmMemoryObj {
+    constructor(descOrId, isInternal) {
+      if (isInternal) {
+        this._id = descOrId;
+      } else {
+        const init = (descOrId && descOrId.initial) | 0;
+        const max = (descOrId && descOrId.maximum !== undefined) ? (descOrId.maximum | 0) : 256;
+        this._id = G.__brwsr_wasm_mem_new(init, max);
+      }
+    }
+    get buffer() { return G.__brwsr_wasm_mem_buffer(this._id); }
+    grow(delta) { return G.__brwsr_wasm_mem_grow(this._id, delta | 0); }
+  }
+  class WasmTableObj {
+    constructor(desc) {
+      this._elems = new Array((desc && desc.initial) | 0).fill(null);
+      this.length = this._elems.length;
+    }
+    get(i) { return this._elems[i | 0] || null; }
+    set(i, v) { this._elems[i | 0] = v; }
+    grow(d) { const old = this._elems.length; for (let i = 0; i < (d | 0); i++) this._elems.push(null); this.length = this._elems.length; return old; }
+  }
+  class WasmModuleObj {
+    constructor(bytes) {
+      const info = G.__brwsr_wasm_compile(bytes);
+      if (!info || !info.id) throw new Error('WebAssembly.CompileError');
+      this._id = info.id;
+      this._exports = info.exports || [];
+    }
+  }
+  class WasmInstanceObj {
+    constructor(mod, imports) {
+      if (!(mod instanceof WasmModuleObj)) throw new Error('Expected WebAssembly.Module');
+      const info = G.__brwsr_wasm_instantiate(mod._id, imports || null);
+      if (!info || !info.id) throw new Error('WebAssembly.LinkError');
+      this._id = info.id;
+      const exp = {};
+      for (const e of (info.exports || [])) {
+        if (e.kind === 0) {
+          const fname = e.name;
+          const iid = this._id;
+          exp[fname] = function() {
+            const args = [];
+            for (let i = 0; i < arguments.length; i++) args.push(arguments[i]);
+            return G.__brwsr_wasm_call(iid, fname, args);
+          };
+        } else if (e.kind === 2 && info.memId) {
+          exp[e.name] = new WasmMemoryObj(info.memId, true);
+        } else if (e.kind === 3) {
+          exp[e.name] = { value: e.value };
+        }
+      }
+      this.exports = exp;
+    }
+  }
+  G.WebAssembly = {
+    Module: WasmModuleObj,
+    Instance: WasmInstanceObj,
+    Memory: WasmMemoryObj,
+    Table: WasmTableObj,
+    CompileError: Error,
+    LinkError: Error,
+    RuntimeError: Error,
+    validate(bytes) { return !!G.__brwsr_wasm_validate(bytes); },
+    compile(bytes) {
+      try { return Promise.resolve(new WasmModuleObj(bytes)); }
+      catch (e) { return Promise.reject(e); }
+    },
+    instantiate(src, imports) {
+      try {
+        if (src instanceof WasmModuleObj) {
+          return Promise.resolve(new WasmInstanceObj(src, imports));
+        }
+        const m = new WasmModuleObj(src);
+        const inst = new WasmInstanceObj(m, imports);
+        return Promise.resolve({ module: m, instance: inst });
+      } catch (e) {
+        return Promise.reject(e);
+      }
+    }
+  };
 
   // --- MediaSource Extensions (MSE) & Web Audio API (AudioContext) ---
   G.__brwsr_media_sources = new Map();
@@ -2555,9 +3102,14 @@ constexpr const char* kWebApiPrelude = R"JS(
     G.URL.createObjectURL = function(obj) {
       const u = 'blob:null/' + Math.random().toString(36).slice(2);
       if (obj instanceof MediaSource) G.__brwsr_media_sources.set(u, obj);
+      else if (obj && typeof obj._text === 'string') G.__brwsr_blob_urls.set(u, obj._text);
       return u;
     };
-    G.URL.revokeObjectURL = function(u) { G.__brwsr_media_sources.delete(String(u || '')); };
+    G.URL.revokeObjectURL = function(u) {
+      const s = String(u || '');
+      G.__brwsr_media_sources.delete(s);
+      G.__brwsr_blob_urls.delete(s);
+    };
   }
 
   // --- location & history ---
@@ -5726,6 +6278,513 @@ void init_dom_bindings(DomBridge* b) {
         return arr_root;
     }, "__brwsr_parse_sse");
 
+    // --- Origin-keyed persistent localStorage & IndexedDB backing store ---
+    rt->globals[rt->internGlobal("__brwsr_storage_load")] = make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal*, u32) -> JSVal {
+        auto* br = get_bridge(r);
+        if (!br) return fromPtr(TAG_ARR, r->newArray(0));
+        std::string path = storage_file_for_origin(br->url, "ls");
+        if (path.empty()) return fromPtr(TAG_ARR, r->newArray(0));
+        FILE* fp = std::fopen(path.c_str(), "rb");
+        if (!fp) return fromPtr(TAG_ARR, r->newArray(0));
+        std::vector<std::pair<std::string, std::string>> pairs;
+        uint32_t count = 0;
+        if (std::fread(&count, 4, 1, fp) == 1 && count <= 4096) {
+            for (uint32_t i = 0; i < count; ++i) {
+                uint32_t kl = 0, vl = 0;
+                if (std::fread(&kl, 4, 1, fp) != 1 || std::fread(&vl, 4, 1, fp) != 1) break;
+                if (kl > (1u << 20) || vl > (4u << 20)) break;
+                std::string k(kl, '\0'), v(vl, '\0');
+                if (kl && std::fread(&k[0], 1, kl, fp) != kl) break;
+                if (vl && std::fread(&v[0], 1, vl, fp) != vl) break;
+                pairs.emplace_back(std::move(k), std::move(v));
+            }
+        }
+        std::fclose(fp);
+        JSArray* arr = r->newArray(static_cast<u32>(pairs.size()));
+        JSVal root = fromPtr(TAG_ARR, arr);
+        GcFrame gf{r->gcTop, &root, 1};
+        r->gcTop = &gf;
+        for (size_t i = 0; i < pairs.size(); ++i) {
+            JSArray* p = r->newArray(2);
+            JSVal pr = fromPtr(TAG_ARR, p);
+            GcFrame gf2{r->gcTop, &pr, 1};
+            r->gcTop = &gf2;
+            p->data[0] = fromPtr(TAG_STR, r->newString(pairs[i].first));
+            p->data[1] = fromPtr(TAG_STR, r->newString(pairs[i].second));
+            p->len = 2;
+            p->flags |= ARR_HAS_HEAP;
+            arr->data[i] = pr;
+            arr->flags |= ARR_HAS_HEAP;
+            r->gcTop = gf2.prev;
+        }
+        arr->len = static_cast<u32>(pairs.size());
+        r->gcTop = gf.prev;
+        return root;
+    }, "__brwsr_storage_load");
+
+    rt->globals[rt->internGlobal("__brwsr_storage_save")] = make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        auto* br = get_bridge(r);
+        if (!br || argc < 1 || !isTag(a[0], TAG_ARR)) return JS_UNDEF;
+        std::string path = storage_file_for_origin(br->url, "ls");
+        if (path.empty()) return JS_UNDEF;
+        FILE* fp = std::fopen(path.c_str(), "wb");
+        if (!fp) return JS_UNDEF;
+        JSArray* arr = asPtr<JSArray>(a[0]);
+        uint32_t count = arr->len;
+        std::fwrite(&count, 4, 1, fp);
+        for (u32 i = 0; i < arr->len; ++i) {
+            if (!isTag(arr->data[i], TAG_ARR)) continue;
+            JSArray* p = asPtr<JSArray>(arr->data[i]);
+            if (p->len < 2) continue;
+            std::string k = r->toString(p->data[0]);
+            std::string v = r->toString(p->data[1]);
+            uint32_t kl = static_cast<uint32_t>(k.size());
+            uint32_t vl = static_cast<uint32_t>(v.size());
+            std::fwrite(&kl, 4, 1, fp);
+            std::fwrite(&vl, 4, 1, fp);
+            if (kl) std::fwrite(k.data(), 1, kl, fp);
+            if (vl) std::fwrite(v.data(), 1, vl, fp);
+        }
+        std::fclose(fp);
+        return JS_UNDEF;
+    }, "__brwsr_storage_save");
+
+    rt->globals[rt->internGlobal("__brwsr_idb_load")] = make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal*, u32) -> JSVal {
+        auto* br = get_bridge(r);
+        if (!br) return JS_NULL;
+        std::string path = storage_file_for_origin(br->url, "idb");
+        if (path.empty()) return JS_NULL;
+        FILE* fp = std::fopen(path.c_str(), "rb");
+        if (!fp) return JS_NULL;
+        std::fseek(fp, 0, SEEK_END);
+        long sz = std::ftell(fp);
+        std::fseek(fp, 0, SEEK_SET);
+        std::string content;
+        if (sz > 0 && sz < (8 << 20)) {
+            content.resize(static_cast<size_t>(sz));
+            if (std::fread(&content[0], 1, content.size(), fp) != content.size()) content.clear();
+        }
+        std::fclose(fp);
+        return content.empty() ? JS_NULL : fromPtr(TAG_STR, r->newString(content));
+    }, "__brwsr_idb_load");
+
+    rt->globals[rt->internGlobal("__brwsr_idb_save")] = make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        auto* br = get_bridge(r);
+        if (!br || argc < 1) return JS_UNDEF;
+        std::string path = storage_file_for_origin(br->url, "idb");
+        if (path.empty()) return JS_UNDEF;
+        std::string content = r->toString(a[0]);
+        if (FILE* fp = std::fopen(path.c_str(), "wb")) {
+            if (!content.empty()) std::fwrite(content.data(), 1, content.size(), fp);
+            std::fclose(fp);
+        }
+        return JS_UNDEF;
+    }, "__brwsr_idb_save");
+
+    // --- W3C Web Cryptography native hooks ---
+    rt->globals[rt->internGlobal("__brwsr_crypto_random")] = make_native_fn(rt, [](JSRuntime*, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        if (argc >= 1 && isTag(a[0], TAG_TYPED)) {
+            JSTypedArray* ta = asPtr<JSTypedArray>(a[0]);
+            if (ta && ta->data) {
+                webcrypto_random(static_cast<uint8_t*>(ta->data), static_cast<size_t>(ta->len) * taElemSize(ta->kind));
+            }
+        }
+        return JS_UNDEF;
+    }, "__brwsr_crypto_random");
+
+    rt->globals[rt->internGlobal("__brwsr_crypto_uuid")] = make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal*, u32) -> JSVal {
+        return fromPtr(TAG_STR, r->newString(webcrypto_random_uuid()));
+    }, "__brwsr_crypto_uuid");
+
+    rt->globals[rt->internGlobal("__brwsr_crypto_copy_ab")] = make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        std::vector<uint8_t> bytes;
+        if (argc < 1 || !extract_bytes_val(r, a[0], bytes)) return JS_NULL;
+        return make_array_buffer(r, bytes.data(), bytes.size());
+    }, "__brwsr_crypto_copy_ab");
+
+    rt->globals[rt->internGlobal("__brwsr_crypto_digest")] = make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        if (argc < 2) return JS_NULL;
+        std::string alg = r->toString(a[0]);
+        std::vector<uint8_t> in, out;
+        if (!extract_bytes_val(r, a[1], in)) return JS_NULL;
+        if (!webcrypto_digest(alg, in.data(), in.size(), out)) return JS_NULL;
+        return make_array_buffer(r, out.data(), out.size());
+    }, "__brwsr_crypto_digest");
+
+    rt->globals[rt->internGlobal("__brwsr_crypto_aes_gcm")] = make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        if (argc < 5) return JS_NULL;
+        bool enc = isTruthy(a[0]);
+        std::vector<uint8_t> key, iv, aad, data, out;
+        if (!extract_bytes_val(r, a[1], key) || !extract_bytes_val(r, a[2], iv) || !extract_bytes_val(r, a[4], data))
+            return JS_NULL;
+        if (a[3] != JS_NULL && a[3] != JS_UNDEF) extract_bytes_val(r, a[3], aad);
+        bool ok = enc
+            ? webcrypto_aes_gcm_encrypt(key.data(), key.size(), iv.data(), iv.size(), aad.data(), aad.size(), data.data(), data.size(), out)
+            : webcrypto_aes_gcm_decrypt(key.data(), key.size(), iv.data(), iv.size(), aad.data(), aad.size(), data.data(), data.size(), out);
+        return ok ? make_array_buffer(r, out.data(), out.size()) : JS_NULL;
+    }, "__brwsr_crypto_aes_gcm");
+
+    rt->globals[rt->internGlobal("__brwsr_crypto_aes_ctr")] = make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        if (argc < 4) return JS_NULL;
+        std::vector<uint8_t> key, ctr, data, out;
+        if (!extract_bytes_val(r, a[0], key) || !extract_bytes_val(r, a[1], ctr) || ctr.size() != 16 || !extract_bytes_val(r, a[3], data))
+            return JS_NULL;
+        size_t bits = static_cast<size_t>(std::clamp(static_cast<int>(toNumber(a[2])), 1, 128));
+        if (!webcrypto_aes_ctr_crypt(key.data(), key.size(), ctr.data(), bits, data.data(), data.size(), out))
+            return JS_NULL;
+        return make_array_buffer(r, out.data(), out.size());
+    }, "__brwsr_crypto_aes_ctr");
+
+    rt->globals[rt->internGlobal("__brwsr_crypto_hmac_sign")] = make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        if (argc < 3) return JS_NULL;
+        std::string hash = r->toString(a[0]);
+        std::vector<uint8_t> key, data, out;
+        if (!extract_bytes_val(r, a[1], key) || !extract_bytes_val(r, a[2], data)) return JS_NULL;
+        if (!webcrypto_hmac_sign(hash, key.data(), key.size(), data.data(), data.size(), out)) return JS_NULL;
+        return make_array_buffer(r, out.data(), out.size());
+    }, "__brwsr_crypto_hmac_sign");
+
+    rt->globals[rt->internGlobal("__brwsr_crypto_hmac_verify")] = make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        if (argc < 4) return JS_FALSE;
+        std::string hash = r->toString(a[0]);
+        std::vector<uint8_t> key, sig, data;
+        if (!extract_bytes_val(r, a[1], key) || !extract_bytes_val(r, a[2], sig) || !extract_bytes_val(r, a[3], data))
+            return JS_FALSE;
+        return webcrypto_hmac_verify(hash, key.data(), key.size(), sig.data(), sig.size(), data.data(), data.size())
+            ? JS_TRUE : JS_FALSE;
+    }, "__brwsr_crypto_hmac_verify");
+
+    rt->globals[rt->internGlobal("__brwsr_crypto_pbkdf2")] = make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        if (argc < 5) return JS_NULL;
+        std::string hash = r->toString(a[0]);
+        std::vector<uint8_t> pass, salt, out;
+        if (!extract_bytes_val(r, a[1], pass) || !extract_bytes_val(r, a[2], salt)) return JS_NULL;
+        uint32_t iters = static_cast<uint32_t>(std::max(1.0, toNumber(a[3])));
+        size_t out_len = static_cast<size_t>(std::clamp(static_cast<int>(toNumber(a[4])), 1, 4096));
+        if (!webcrypto_pbkdf2(hash, pass.data(), pass.size(), salt.data(), salt.size(), iters, out_len, out))
+            return JS_NULL;
+        return make_array_buffer(r, out.data(), out.size());
+    }, "__brwsr_crypto_pbkdf2");
+
+    // --- Dedicated Web Worker native hooks (isolated child JSRuntime) ---
+    rt->globals[rt->internGlobal("__brwsr_worker_create")] = make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        auto* br = get_bridge(r);
+        if (!br || argc < 1) return JS_NULL;
+        std::string code = r->toString(a[0]);
+        auto ws = std::make_unique<DomBridge::WorkerState>();
+        ws->rt = std::make_unique<JSRuntime>();
+        ws->rt->jitEnabled = true;
+        JSRuntime* wrt = ws->rt.get();
+        worker_rt_map()[wrt] = ws.get();
+
+        wrt->globals[wrt->internGlobal("self")] = wrt->globalThisVal;
+        wrt->globals[wrt->internGlobal("__w_post")] = make_native_fn(wrt, [](JSRuntime* wr, JSVal, const JSVal* wa, u32 wac) -> JSVal {
+            auto it = worker_rt_map().find(wr);
+            if (it != worker_rt_map().end() && it->second && wac >= 1)
+                it->second->outbox.push_back(wr->toString(wa[0]));
+            return JS_UNDEF;
+        }, "__w_post");
+
+        std::string prelude =
+            "globalThis.self = globalThis;\n"
+            "globalThis.postMessage = function(v){ __w_post(JSON.stringify(v === undefined ? null : v)); };\n"
+            "globalThis.onmessage = null;\n"
+            "globalThis.close = function(){};\n"
+            "globalThis.__w_deliver = function(raw){\n"
+            "  var d = raw; try { d = JSON.parse(raw); } catch(_){}\n"
+            "  if (typeof globalThis.onmessage === 'function') globalThis.onmessage({ data: d });\n"
+            "};\n";
+        std::string full_src = prelude + code;
+        ErrFrame ef;
+        wrt->pushErrFrame(ef);
+        bool ok = false;
+        if (setjmp(ef.env) == 0) {
+            Parser parser(full_src, wrt);
+            Ast* prog = parser.parseProgram();
+            Compiler comp(*wrt);
+            JSProto* p = comp.compileProgram(prog, false);
+            JSClosure* cl = wrt->newClosure(p);
+            wrt->runFunc(cl, wrt->globalThisVal, nullptr, 0);
+            wrt->drainMicrotasks();
+            wrt->errTop = ef.prev;
+            ok = true;
+        } else {
+            wrt->errTop = ef.prev;
+        }
+        if (!ok) {
+            worker_rt_map().erase(wrt);
+            return JS_NULL;
+        }
+
+        uint32_t id = br->next_worker_id++;
+        std::vector<std::string> msgs = std::move(ws->outbox);
+        ws->outbox.clear();
+        br->workers[id] = std::move(ws);
+
+        JSObject* o = r->newObject(0, r->objProto);
+        JSArray* arr = r->newArray(static_cast<u32>(msgs.size()));
+        JSVal roots[2] = { fromPtr(TAG_OBJ, o), fromPtr(TAG_ARR, arr) };
+        GcFrame gf{r->gcTop, roots, 2};
+        r->gcTop = &gf;
+        for (size_t i = 0; i < msgs.size(); ++i) {
+            arr->data[i] = fromPtr(TAG_STR, r->newString(msgs[i]));
+            arr->flags |= ARR_HAS_HEAP;
+        }
+        arr->len = static_cast<u32>(msgs.size());
+        r->setObjProp(o, r->internProp("id"), fromNum(static_cast<double>(id)));
+        r->setObjProp(o, r->internProp("messages"), roots[1]);
+        r->gcTop = gf.prev;
+        return roots[0];
+    }, "__brwsr_worker_create");
+
+    rt->globals[rt->internGlobal("__brwsr_worker_post")] = make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        auto* br = get_bridge(r);
+        if (!br || argc < 2) return fromPtr(TAG_ARR, r->newArray(0));
+        uint32_t id = static_cast<uint32_t>(toNumber(a[0]));
+        auto it = br->workers.find(id);
+        if (it == br->workers.end() || !it->second || !it->second->rt || it->second->terminated)
+            return fromPtr(TAG_ARR, r->newArray(0));
+        auto* ws = it->second.get();
+        JSRuntime* wrt = ws->rt.get();
+        std::string payload = r->toString(a[1]);
+        JSVal fn = wrt->globals[wrt->internGlobal("__w_deliver")];
+        if (isTag(fn, TAG_FUNC)) {
+            ErrFrame ef;
+            wrt->pushErrFrame(ef);
+            if (setjmp(ef.env) == 0) {
+                JSVal arg = fromPtr(TAG_STR, wrt->newString(payload));
+                GcFrame gf{wrt->gcTop, &arg, 1};
+                wrt->gcTop = &gf;
+                wrt->runFunc(asPtr<JSClosure>(fn), wrt->globalThisVal, &arg, 1);
+                wrt->drainMicrotasks();
+                wrt->gcTop = gf.prev;
+                wrt->errTop = ef.prev;
+            } else {
+                wrt->errTop = ef.prev;
+            }
+        }
+        std::vector<std::string> msgs = std::move(ws->outbox);
+        ws->outbox.clear();
+        JSArray* arr = r->newArray(static_cast<u32>(msgs.size()));
+        JSVal root = fromPtr(TAG_ARR, arr);
+        GcFrame gf{r->gcTop, &root, 1};
+        r->gcTop = &gf;
+        for (size_t i = 0; i < msgs.size(); ++i) {
+            arr->data[i] = fromPtr(TAG_STR, r->newString(msgs[i]));
+            arr->flags |= ARR_HAS_HEAP;
+        }
+        arr->len = static_cast<u32>(msgs.size());
+        r->gcTop = gf.prev;
+        return root;
+    }, "__brwsr_worker_post");
+
+    rt->globals[rt->internGlobal("__brwsr_worker_terminate")] = make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        auto* br = get_bridge(r);
+        if (!br || argc < 1) return JS_UNDEF;
+        uint32_t id = static_cast<uint32_t>(toNumber(a[0]));
+        auto it = br->workers.find(id);
+        if (it != br->workers.end()) {
+            if (it->second && it->second->rt) worker_rt_map().erase(it->second->rt.get());
+            br->workers.erase(it);
+        }
+        return JS_UNDEF;
+    }, "__brwsr_worker_terminate");
+
+    // --- Native WebAssembly 1.0 hooks ---
+    rt->globals[rt->internGlobal("__brwsr_wasm_validate")] = make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        std::vector<uint8_t> bytes;
+        if (argc < 1 || !extract_bytes_val(r, a[0], bytes)) return JS_FALSE;
+        return wasm_validate(bytes.data(), bytes.size()) ? JS_TRUE : JS_FALSE;
+    }, "__brwsr_wasm_validate");
+
+    rt->globals[rt->internGlobal("__brwsr_wasm_compile")] = make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        auto* br = get_bridge(r);
+        std::vector<uint8_t> bytes;
+        if (!br || argc < 1 || !extract_bytes_val(r, a[0], bytes)) return JS_NULL;
+        auto mod = std::make_shared<WasmModule>();
+        if (!wasm_parse_module(bytes.data(), bytes.size(), *mod)) return JS_NULL;
+        uint32_t id = br->next_wasm_id++;
+        br->wasm_modules[id] = mod;
+        JSObject* o = r->newObject(0, r->objProto);
+        JSArray* exps = r->newArray(static_cast<u32>(mod->exports.size()));
+        JSVal roots[2] = { fromPtr(TAG_OBJ, o), fromPtr(TAG_ARR, exps) };
+        GcFrame gf{r->gcTop, roots, 2};
+        r->gcTop = &gf;
+        for (size_t i = 0; i < mod->exports.size(); ++i) {
+            JSObject* eo = r->newObject(0, r->objProto);
+            JSVal er = fromPtr(TAG_OBJ, eo);
+            GcFrame gf2{r->gcTop, &er, 1};
+            r->gcTop = &gf2;
+            r->setObjProp(eo, r->internProp("name"), fromPtr(TAG_STR, r->newString(mod->exports[i].name)));
+            r->setObjProp(eo, r->internProp("kind"), fromNum(mod->exports[i].kind));
+            r->setObjProp(eo, r->internProp("index"), fromNum(mod->exports[i].index));
+            exps->data[i] = er;
+            exps->flags |= ARR_HAS_HEAP;
+            r->gcTop = gf2.prev;
+        }
+        exps->len = static_cast<u32>(mod->exports.size());
+        r->setObjProp(o, r->internProp("id"), fromNum(static_cast<double>(id)));
+        r->setObjProp(o, r->internProp("exports"), roots[1]);
+        r->gcTop = gf.prev;
+        return roots[0];
+    }, "__brwsr_wasm_compile");
+
+    rt->globals[rt->internGlobal("__brwsr_wasm_instantiate")] = make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        auto* br = get_bridge(r);
+        if (!br || argc < 1) return JS_NULL;
+        uint32_t mod_id = static_cast<uint32_t>(toNumber(a[0]));
+        auto mit = br->wasm_modules.find(mod_id);
+        if (mit == br->wasm_modules.end() || !mit->second) return JS_NULL;
+        auto mod = mit->second;
+
+        std::unordered_map<std::string, WasmHostFunc> host_imports;
+        std::shared_ptr<WasmMemory> ext_mem;
+        if (argc >= 2 && isTag(a[1], TAG_OBJ)) {
+            for (const auto& imp : mod->imports) {
+                JSVal mobj = r->getProp(a[1], r->internProp(imp.module));
+                if (!isTag(mobj, TAG_OBJ)) continue;
+                JSVal fval = r->getProp(mobj, r->internProp(imp.name));
+                if (imp.kind == 0 && isTag(fval, TAG_FUNC)) {
+                    JSClosure* cl = asPtr<JSClosure>(fval);
+                    cl->flags |= GC_PIN;
+                    const WasmFuncType ft = (imp.type_idx < mod->types.size()) ? mod->types[imp.type_idx] : WasmFuncType{};
+                    host_imports[imp.module + "." + imp.name] = [r, cl, ft](const std::vector<WasmVal>& wargs, std::vector<WasmVal>& wres) -> bool {
+                        std::vector<JSVal> jargs;
+                        jargs.reserve(wargs.size());
+                        for (const auto& wv : wargs) {
+                            if (wv.type == WasmValType::I32) jargs.push_back(fromNum(wv.u.i32));
+                            else if (wv.type == WasmValType::I64) jargs.push_back(fromNum(static_cast<double>(wv.u.i64)));
+                            else if (wv.type == WasmValType::F32) jargs.push_back(fromNum(wv.u.f32));
+                            else jargs.push_back(fromNum(wv.u.f64));
+                        }
+                        JSVal ret = r->runFunc(cl, r->globalThisVal, jargs.empty() ? nullptr : jargs.data(), static_cast<u32>(jargs.size()));
+                        wres.clear();
+                        if (!ft.results.empty()) {
+                            double d = toNumber(ret);
+                            if (ft.results[0] == WasmValType::I32) wres.push_back(WasmVal::make_i32(static_cast<int32_t>(d)));
+                            else if (ft.results[0] == WasmValType::I64) wres.push_back(WasmVal::make_i64(static_cast<int64_t>(d)));
+                            else if (ft.results[0] == WasmValType::F32) wres.push_back(WasmVal::make_f32(static_cast<float>(d)));
+                            else wres.push_back(WasmVal::make_f64(d));
+                        }
+                        return true;
+                    };
+                } else if (imp.kind == 2 && isTag(fval, TAG_OBJ)) {
+                    JSVal mid = r->getProp(fval, r->internProp("_id"));
+                    if (isNum(mid)) {
+                        auto memit = br->wasm_memories.find(static_cast<uint32_t>(asNum(mid)));
+                        if (memit != br->wasm_memories.end()) ext_mem = memit->second;
+                    }
+                }
+            }
+        }
+
+        auto inst = std::make_shared<WasmInstance>();
+        if (!inst->instantiate(mod, host_imports, ext_mem)) return JS_NULL;
+        uint32_t inst_id = br->next_wasm_id++;
+        br->wasm_instances[inst_id] = inst;
+        uint32_t mem_id = 0;
+        if (inst->memory()) {
+            mem_id = br->next_wasm_id++;
+            br->wasm_memories[mem_id] = inst->memory();
+        }
+
+        JSObject* o = r->newObject(0, r->objProto);
+        JSArray* exps = r->newArray(static_cast<u32>(mod->exports.size()));
+        JSVal roots[2] = { fromPtr(TAG_OBJ, o), fromPtr(TAG_ARR, exps) };
+        GcFrame gf{r->gcTop, roots, 2};
+        r->gcTop = &gf;
+        for (size_t i = 0; i < mod->exports.size(); ++i) {
+            const auto& ex = mod->exports[i];
+            JSObject* eo = r->newObject(0, r->objProto);
+            JSVal er = fromPtr(TAG_OBJ, eo);
+            GcFrame gf2{r->gcTop, &er, 1};
+            r->gcTop = &gf2;
+            r->setObjProp(eo, r->internProp("name"), fromPtr(TAG_STR, r->newString(ex.name)));
+            r->setObjProp(eo, r->internProp("kind"), fromNum(ex.kind));
+            if (ex.kind == 3 && ex.index < inst->globals().size()) {
+                const auto& gv = inst->globals()[ex.index];
+                double d = (gv.type == WasmValType::I32) ? gv.u.i32 : (gv.type == WasmValType::F32 ? gv.u.f32 : gv.u.f64);
+                r->setObjProp(eo, r->internProp("value"), fromNum(d));
+            }
+            exps->data[i] = er;
+            exps->flags |= ARR_HAS_HEAP;
+            r->gcTop = gf2.prev;
+        }
+        exps->len = static_cast<u32>(mod->exports.size());
+        r->setObjProp(o, r->internProp("id"), fromNum(static_cast<double>(inst_id)));
+        r->setObjProp(o, r->internProp("memId"), fromNum(static_cast<double>(mem_id)));
+        r->setObjProp(o, r->internProp("exports"), roots[1]);
+        r->gcTop = gf.prev;
+        return roots[0];
+    }, "__brwsr_wasm_instantiate");
+
+    rt->globals[rt->internGlobal("__brwsr_wasm_call")] = make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        auto* br = get_bridge(r);
+        if (!br || argc < 2) return JS_UNDEF;
+        uint32_t inst_id = static_cast<uint32_t>(toNumber(a[0]));
+        auto it = br->wasm_instances.find(inst_id);
+        if (it == br->wasm_instances.end() || !it->second) return JS_UNDEF;
+        std::string fname = r->toString(a[1]);
+        const WasmModule* mod = it->second->module();
+        const WasmFuncType* ft = nullptr;
+        uint32_t imp_funcs = 0;
+        for (const auto& imp : mod->imports) if (imp.kind == 0) ++imp_funcs;
+        for (const auto& ex : mod->exports) {
+            if (ex.kind == 0 && ex.name == fname) {
+                if (ex.index >= imp_funcs && (ex.index - imp_funcs) < mod->funcs.size())
+                    ft = &mod->types[mod->funcs[ex.index - imp_funcs].type_idx];
+                break;
+            }
+        }
+        std::vector<WasmVal> wargs;
+        if (argc >= 3 && isTag(a[2], TAG_ARR)) {
+            JSArray* arr = asPtr<JSArray>(a[2]);
+            for (u32 i = 0; i < arr->len; ++i) {
+                double d = toNumber(arr->data[i]);
+                WasmValType vt = (ft && i < ft->params.size()) ? ft->params[i] : WasmValType::I32;
+                if (vt == WasmValType::I32) wargs.push_back(WasmVal::make_i32(static_cast<int32_t>(d)));
+                else if (vt == WasmValType::I64) wargs.push_back(WasmVal::make_i64(static_cast<int64_t>(d)));
+                else if (vt == WasmValType::F32) wargs.push_back(WasmVal::make_f32(static_cast<float>(d)));
+                else wargs.push_back(WasmVal::make_f64(d));
+            }
+        }
+        std::vector<WasmVal> wres;
+        if (!it->second->call(fname, wargs, wres) || wres.empty()) return JS_UNDEF;
+        const WasmVal& rv = wres[0];
+        if (rv.type == WasmValType::I32) return fromNum(rv.u.i32);
+        if (rv.type == WasmValType::I64) return fromNum(static_cast<double>(rv.u.i64));
+        if (rv.type == WasmValType::F32) return fromNum(rv.u.f32);
+        return fromNum(rv.u.f64);
+    }, "__brwsr_wasm_call");
+
+    rt->globals[rt->internGlobal("__brwsr_wasm_mem_new")] = make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        auto* br = get_bridge(r);
+        if (!br) return fromNum(0);
+        uint32_t init = (argc >= 1) ? static_cast<uint32_t>(std::max(0.0, toNumber(a[0]))) : 1u;
+        uint32_t maxp = (argc >= 2) ? static_cast<uint32_t>(std::max(double(init), toNumber(a[1]))) : 256u;
+        uint32_t id = br->next_wasm_id++;
+        br->wasm_memories[id] = std::make_shared<WasmMemory>(init, maxp);
+        return fromNum(static_cast<double>(id));
+    }, "__brwsr_wasm_mem_new");
+
+    rt->globals[rt->internGlobal("__brwsr_wasm_mem_buffer")] = make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        auto* br = get_bridge(r);
+        if (!br || argc < 1) return make_array_buffer(r, nullptr, 0);
+        uint32_t id = static_cast<uint32_t>(toNumber(a[0]));
+        auto it = br->wasm_memories.find(id);
+        if (it == br->wasm_memories.end() || !it->second) return make_array_buffer(r, nullptr, 0);
+        return make_array_buffer(r, it->second->data.data(), it->second->data.size());
+    }, "__brwsr_wasm_mem_buffer");
+
+    rt->globals[rt->internGlobal("__brwsr_wasm_mem_grow")] = make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        auto* br = get_bridge(r);
+        if (!br || argc < 2) return fromNum(-1);
+        uint32_t id = static_cast<uint32_t>(toNumber(a[0]));
+        auto it = br->wasm_memories.find(id);
+        if (it == br->wasm_memories.end() || !it->second) return fromNum(-1);
+        return fromNum(it->second->grow(static_cast<uint32_t>(std::max(0.0, toNumber(a[1])))));
+    }, "__brwsr_wasm_mem_grow");
+
     // Execute the Web API prelude safely
     ErrFrame ef;
     rt->pushErrFrame(ef);
@@ -5859,6 +6918,10 @@ struct JsEngine::Impl {
     JsEngine::LayoutRectQuery  layout_rect_query;
 
     ~Impl() {
+        for (auto& kv : bridge.workers) {
+            if (kv.second && kv.second->rt) worker_rt_map().erase(kv.second->rt.get());
+        }
+        bridge.workers.clear();
         if (rt) {
             rt->hostMarkRoots = nullptr;
             rt->hostMarkData = nullptr;

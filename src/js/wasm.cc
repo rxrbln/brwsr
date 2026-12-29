@@ -1,0 +1,936 @@
+// Native WebAssembly 1.0 binary parser & stack-machine interpreter (zero external deps, big-endian safe)
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
+#include "js/wasm.h"
+
+#include "abi/endian.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+
+namespace brwsr {
+
+namespace {
+
+struct BinReader {
+    const uint8_t* data = nullptr;
+    size_t len = 0;
+    size_t pos = 0;
+
+    bool eof() const { return pos >= len; }
+    size_t rem() const { return (pos <= len) ? (len - pos) : 0; }
+
+    bool rd_u8(uint8_t& out) {
+        if (pos >= len) return false;
+        out = data[pos++];
+        return true;
+    }
+
+    bool rd_bytes(uint8_t* dst, size_t n) {
+        if (rem() < n) return false;
+        if (n) std::memcpy(dst, data + pos, n);
+        pos += n;
+        return true;
+    }
+
+    bool rd_u32_leb(uint32_t& out) {
+        uint32_t res = 0;
+        unsigned shift = 0;
+        for (int i = 0; i < 5; ++i) {
+            uint8_t b = 0;
+            if (!rd_u8(b)) return false;
+            res |= static_cast<uint32_t>(b & 0x7Fu) << shift;
+            if ((b & 0x80u) == 0) {
+                out = res;
+                return true;
+            }
+            shift += 7;
+        }
+        return false;
+    }
+
+    bool rd_i32_leb(int32_t& out) {
+        uint32_t res = 0;
+        unsigned shift = 0;
+        uint8_t b = 0;
+        for (int i = 0; i < 5; ++i) {
+            if (!rd_u8(b)) return false;
+            res |= static_cast<uint32_t>(b & 0x7Fu) << shift;
+            shift += 7;
+            if ((b & 0x80u) == 0) {
+                if (shift < 32 && (b & 0x40u)) res |= (~0u << shift);
+                out = static_cast<int32_t>(res);
+                return true;
+            }
+        }
+        return false;
+    }
+
+    bool rd_i64_leb(int64_t& out) {
+        uint64_t res = 0;
+        unsigned shift = 0;
+        uint8_t b = 0;
+        for (int i = 0; i < 10; ++i) {
+            if (!rd_u8(b)) return false;
+            res |= static_cast<uint64_t>(b & 0x7Fu) << shift;
+            shift += 7;
+            if ((b & 0x80u) == 0) {
+                if (shift < 64 && (b & 0x40u)) res |= (~0ULL << shift);
+                out = static_cast<int64_t>(res);
+                return true;
+            }
+        }
+        return false;
+    }
+
+    bool rd_f32(float& out) {
+        uint8_t b[4];
+        if (!rd_bytes(b, 4)) return false;
+        uint32_t bits = abi::rd_le32(b);
+        std::memcpy(&out, &bits, 4);
+        return true;
+    }
+
+    bool rd_f64(double& out) {
+        uint8_t b[8];
+        if (!rd_bytes(b, 8)) return false;
+        uint64_t bits = abi::rd_le64(b);
+        std::memcpy(&out, &bits, 8);
+        return true;
+    }
+
+    bool rd_str(std::string& out) {
+        uint32_t n = 0;
+        if (!rd_u32_leb(n) || rem() < n) return false;
+        out.assign(reinterpret_cast<const char*>(data + pos), n);
+        pos += n;
+        return true;
+    }
+
+    bool rd_valtype(WasmValType& out) {
+        uint8_t b = 0;
+        if (!rd_u8(b)) return false;
+        if (b != 0x7F && b != 0x7E && b != 0x7D && b != 0x7C) return false;
+        out = static_cast<WasmValType>(b);
+        return true;
+    }
+
+    bool rd_limits(uint32_t& init, uint32_t& max_v) {
+        uint8_t flags = 0;
+        if (!rd_u8(flags)) return false;
+        if (!rd_u32_leb(init)) return false;
+        if (flags & 1u) {
+            if (!rd_u32_leb(max_v)) return false;
+        } else {
+            max_v = std::max<uint32_t>(init, 256u);
+        }
+        return true;
+    }
+
+    bool rd_const_expr(WasmVal& out) {
+        uint8_t op = 0;
+        if (!rd_u8(op)) return false;
+        if (op == 0x41) {
+            int32_t v = 0;
+            if (!rd_i32_leb(v)) return false;
+            out = WasmVal::make_i32(v);
+        } else if (op == 0x42) {
+            int64_t v = 0;
+            if (!rd_i64_leb(v)) return false;
+            out = WasmVal::make_i64(v);
+        } else if (op == 0x43) {
+            float v = 0;
+            if (!rd_f32(v)) return false;
+            out = WasmVal::make_f32(v);
+        } else if (op == 0x44) {
+            double v = 0;
+            if (!rd_f64(v)) return false;
+            out = WasmVal::make_f64(v);
+        } else {
+            return false;
+        }
+        uint8_t end_op = 0;
+        return rd_u8(end_op) && end_op == 0x0B;
+    }
+};
+
+// Skip past one instruction's immediate operands (for finding matching else/end)
+bool skip_immediates(BinReader& r, uint8_t op) {
+    uint32_t u = 0;
+    int32_t i32 = 0;
+    int64_t i64 = 0;
+    float f32 = 0;
+    double f64 = 0;
+    uint8_t b = 0;
+    switch (op) {
+        case 0x02: case 0x03: case 0x04: return r.rd_u8(b); // blocktype
+        case 0x0C: case 0x0D: case 0x10: return r.rd_u32_leb(u); // br, br_if, call
+        case 0x0E: { // br_table
+            uint32_t cnt = 0;
+            if (!r.rd_u32_leb(cnt)) return false;
+            for (uint32_t k = 0; k <= cnt; ++k) if (!r.rd_u32_leb(u)) return false;
+            return true;
+        }
+        case 0x11: return r.rd_u32_leb(u) && r.rd_u8(b); // call_indirect
+        case 0x20: case 0x21: case 0x22: case 0x23: case 0x24: return r.rd_u32_leb(u);
+        case 0x3F: case 0x40: return r.rd_u8(b); // memory.size / memory.grow
+        case 0x41: return r.rd_i32_leb(i32);
+        case 0x42: return r.rd_i64_leb(i64);
+        case 0x43: return r.rd_f32(f32);
+        case 0x44: return r.rd_f64(f64);
+        default:
+            if (op >= 0x28 && op <= 0x3E) return r.rd_u32_leb(u) && r.rd_u32_leb(u); // memarg
+            return true;
+    }
+}
+
+// Find matching else (if requested) or end offset for a structured control block starting at `start_pos`.
+bool find_block_targets(const std::vector<uint8_t>& code, size_t start_pos,
+                        size_t& out_else, size_t& out_end) {
+    BinReader r{code.data(), code.size(), start_pos};
+    out_else = SIZE_MAX;
+    out_end = SIZE_MAX;
+    int depth = 0;
+    while (!r.eof()) {
+        uint8_t op = 0;
+        if (!r.rd_u8(op)) return false;
+        if (op == 0x02 || op == 0x03 || op == 0x04) {
+            ++depth;
+            if (!skip_immediates(r, op)) return false;
+        } else if (op == 0x05) {
+            if (depth == 0 && out_else == SIZE_MAX) out_else = r.pos;
+        } else if (op == 0x0B) {
+            if (depth == 0) {
+                out_end = r.pos;
+                return true;
+            }
+            --depth;
+        } else {
+            if (!skip_immediates(r, op)) return false;
+        }
+    }
+    return false;
+}
+
+uint32_t clz32(uint32_t x) { return x ? static_cast<uint32_t>(__builtin_clz(x)) : 32u; }
+uint32_t ctz32(uint32_t x) { return x ? static_cast<uint32_t>(__builtin_ctz(x)) : 32u; }
+uint32_t popcnt32(uint32_t x) { return static_cast<uint32_t>(__builtin_popcount(x)); }
+uint64_t clz64(uint64_t x) { return x ? static_cast<uint64_t>(__builtin_clzll(x)) : 64u; }
+uint64_t ctz64(uint64_t x) { return x ? static_cast<uint64_t>(__builtin_ctzll(x)) : 64u; }
+uint64_t popcnt64(uint64_t x) { return static_cast<uint64_t>(__builtin_popcountll(x)); }
+
+} // namespace
+
+int32_t WasmMemory::grow(uint32_t delta) {
+    uint32_t cur = pages();
+    if (delta > max_pages || cur + delta > max_pages || cur + delta > 1024u) return -1;
+    data.resize(static_cast<size_t>(cur + delta) * kPageSize, 0);
+    return static_cast<int32_t>(cur);
+}
+
+bool wasm_parse_module(const uint8_t* data, size_t len, WasmModule& out, std::string* out_error) {
+    auto fail = [&](const char* msg) {
+        if (out_error) *out_error = msg;
+        return false;
+    };
+    if (!data || len < 8) return fail("Wasm binary too short");
+    if (data[0] != 0x00 || data[1] != 0x61 || data[2] != 0x73 || data[3] != 0x6D)
+        return fail("Invalid Wasm magic");
+    if (abi::rd_le32(data + 4) != 1u) return fail("Unsupported Wasm version");
+
+    out = WasmModule{};
+    BinReader r{data, len, 8};
+    uint8_t prev_sec = 0;
+
+    while (!r.eof()) {
+        uint8_t sec_id = 0;
+        uint32_t sec_len = 0;
+        if (!r.rd_u8(sec_id) || !r.rd_u32_leb(sec_len) || r.rem() < sec_len)
+            return fail("Malformed Wasm section header");
+        BinReader sr{r.data + r.pos, sec_len, 0};
+        r.pos += sec_len;
+
+        if (sec_id == 0) continue; // Custom section
+        if (sec_id <= prev_sec && sec_id != 12) return fail("Out-of-order Wasm section");
+        prev_sec = sec_id;
+
+        switch (sec_id) {
+            case 1: { // Type section
+                uint32_t count = 0;
+                if (!sr.rd_u32_leb(count)) return fail("Bad type count");
+                out.types.resize(count);
+                for (uint32_t i = 0; i < count; ++i) {
+                    uint8_t form = 0;
+                    if (!sr.rd_u8(form) || form != 0x60) return fail("Invalid func type tag");
+                    uint32_t np = 0, nr = 0;
+                    if (!sr.rd_u32_leb(np)) return fail("Bad param count");
+                    out.types[i].params.resize(np);
+                    for (uint32_t j = 0; j < np; ++j)
+                        if (!sr.rd_valtype(out.types[i].params[j])) return fail("Bad param type");
+                    if (!sr.rd_u32_leb(nr)) return fail("Bad result count");
+                    out.types[i].results.resize(nr);
+                    for (uint32_t j = 0; j < nr; ++j)
+                        if (!sr.rd_valtype(out.types[i].results[j])) return fail("Bad result type");
+                }
+                break;
+            }
+            case 2: { // Import section
+                uint32_t count = 0;
+                if (!sr.rd_u32_leb(count)) return fail("Bad import count");
+                for (uint32_t i = 0; i < count; ++i) {
+                    WasmImport imp;
+                    if (!sr.rd_str(imp.module) || !sr.rd_str(imp.name) || !sr.rd_u8(imp.kind))
+                        return fail("Bad import entry");
+                    if (imp.kind == 0) {
+                        if (!sr.rd_u32_leb(imp.type_idx)) return fail("Bad import func type");
+                    } else if (imp.kind == 1) {
+                        uint8_t et = 0;
+                        uint32_t mn = 0, mx = 0;
+                        if (!sr.rd_u8(et) || !sr.rd_limits(mn, mx)) return fail("Bad import table");
+                    } else if (imp.kind == 2) {
+                        uint32_t mn = 0, mx = 0;
+                        if (!sr.rd_limits(mn, mx)) return fail("Bad import mem");
+                        out.has_memory = true;
+                        out.mem_initial_pages = mn;
+                        out.mem_max_pages = mx;
+                    } else if (imp.kind == 3) {
+                        WasmValType vt;
+                        uint8_t mut = 0;
+                        if (!sr.rd_valtype(vt) || !sr.rd_u8(mut)) return fail("Bad import global");
+                    } else {
+                        return fail("Unknown import kind");
+                    }
+                    out.imports.push_back(std::move(imp));
+                }
+                break;
+            }
+            case 3: { // Function section
+                uint32_t count = 0;
+                if (!sr.rd_u32_leb(count)) return fail("Bad func section count");
+                out.func_type_indices.resize(count);
+                for (uint32_t i = 0; i < count; ++i) {
+                    if (!sr.rd_u32_leb(out.func_type_indices[i]) ||
+                        out.func_type_indices[i] >= out.types.size())
+                        return fail("Invalid func type index");
+                }
+                break;
+            }
+            case 4: { // Table section
+                uint32_t count = 0;
+                if (!sr.rd_u32_leb(count)) return fail("Bad table count");
+                for (uint32_t i = 0; i < count; ++i) {
+                    uint8_t elem_type = 0;
+                    uint32_t mn = 0, mx = 0;
+                    if (!sr.rd_u8(elem_type) || !sr.rd_limits(mn, mx)) return fail("Bad table entry");
+                    if (i == 0) out.table_initial = mn;
+                }
+                break;
+            }
+            case 5: { // Memory section
+                uint32_t count = 0;
+                if (!sr.rd_u32_leb(count)) return fail("Bad memory count");
+                for (uint32_t i = 0; i < count; ++i) {
+                    uint32_t mn = 0, mx = 0;
+                    if (!sr.rd_limits(mn, mx)) return fail("Bad memory limits");
+                    if (i == 0) {
+                        out.has_memory = true;
+                        out.mem_initial_pages = mn;
+                        out.mem_max_pages = mx;
+                    }
+                }
+                break;
+            }
+            case 6: { // Global section
+                uint32_t count = 0;
+                if (!sr.rd_u32_leb(count)) return fail("Bad global count");
+                for (uint32_t i = 0; i < count; ++i) {
+                    WasmGlobalDef g;
+                    uint8_t mut = 0;
+                    if (!sr.rd_valtype(g.type) || !sr.rd_u8(mut) || !sr.rd_const_expr(g.init))
+                        return fail("Bad global def");
+                    g.mut = (mut != 0);
+                    out.globals.push_back(g);
+                }
+                break;
+            }
+            case 7: { // Export section
+                uint32_t count = 0;
+                if (!sr.rd_u32_leb(count)) return fail("Bad export count");
+                for (uint32_t i = 0; i < count; ++i) {
+                    WasmExport ex;
+                    if (!sr.rd_str(ex.name) || !sr.rd_u8(ex.kind) || !sr.rd_u32_leb(ex.index))
+                        return fail("Bad export entry");
+                    out.exports.push_back(std::move(ex));
+                }
+                break;
+            }
+            case 8: { // Start section
+                uint32_t idx = 0;
+                if (!sr.rd_u32_leb(idx)) return fail("Bad start section");
+                out.start_func = static_cast<int32_t>(idx);
+                break;
+            }
+            case 9: { // Element section
+                uint32_t count = 0;
+                if (!sr.rd_u32_leb(count)) return fail("Bad element count");
+                for (uint32_t i = 0; i < count; ++i) {
+                    uint32_t tbl = 0, nf = 0;
+                    WasmVal off;
+                    if (!sr.rd_u32_leb(tbl) || !sr.rd_const_expr(off) || !sr.rd_u32_leb(nf))
+                        return fail("Bad element segment");
+                    WasmElemSeg seg;
+                    seg.offset = static_cast<uint32_t>(off.u.i32);
+                    seg.func_indices.resize(nf);
+                    for (uint32_t j = 0; j < nf; ++j)
+                        if (!sr.rd_u32_leb(seg.func_indices[j])) return fail("Bad elem func index");
+                    out.elem_segs.push_back(std::move(seg));
+                }
+                break;
+            }
+            case 10: { // Code section
+                uint32_t count = 0;
+                if (!sr.rd_u32_leb(count) || count != out.func_type_indices.size())
+                    return fail("Code count mismatch");
+                out.funcs.resize(count);
+                for (uint32_t i = 0; i < count; ++i) {
+                    uint32_t body_sz = 0;
+                    if (!sr.rd_u32_leb(body_sz) || sr.rem() < body_sz) return fail("Bad code body size");
+                    BinReader br{sr.data + sr.pos, body_sz, 0};
+                    sr.pos += body_sz;
+                    WasmFuncBody& fb = out.funcs[i];
+                    fb.type_idx = out.func_type_indices[i];
+                    uint32_t ng = 0;
+                    if (!br.rd_u32_leb(ng)) return fail("Bad local decl count");
+                    for (uint32_t g = 0; g < ng; ++g) {
+                        uint32_t n = 0;
+                        WasmValType vt;
+                        if (!br.rd_u32_leb(n) || !br.rd_valtype(vt) || n > 65536u)
+                            return fail("Bad local decl");
+                        for (uint32_t k = 0; k < n; ++k) fb.locals.push_back(vt);
+                    }
+                    fb.code.assign(br.data + br.pos, br.data + br.len);
+                }
+                break;
+            }
+            case 11: { // Data section
+                uint32_t count = 0;
+                if (!sr.rd_u32_leb(count)) return fail("Bad data segment count");
+                for (uint32_t i = 0; i < count; ++i) {
+                    uint32_t mem_idx = 0, blen = 0;
+                    WasmVal off;
+                    if (!sr.rd_u32_leb(mem_idx) || !sr.rd_const_expr(off) || !sr.rd_u32_leb(blen) ||
+                        sr.rem() < blen)
+                        return fail("Bad data segment");
+                    WasmDataSeg seg;
+                    seg.offset = static_cast<uint32_t>(off.u.i32);
+                    seg.bytes.assign(sr.data + sr.pos, sr.data + sr.pos + blen);
+                    sr.pos += blen;
+                    out.data_segs.push_back(std::move(seg));
+                }
+                break;
+            }
+            default:
+                break;
+        }
+    }
+    return true;
+}
+
+bool wasm_validate(const uint8_t* data, size_t len) {
+    WasmModule tmp;
+    return wasm_parse_module(data, len, tmp, nullptr);
+}
+
+bool WasmInstance::instantiate(std::shared_ptr<WasmModule> mod,
+                               const std::unordered_map<std::string, WasmHostFunc>& host_imports,
+                               std::shared_ptr<WasmMemory> external_mem,
+                               std::string* out_error) {
+    if (!mod) return false;
+    _mod = std::move(mod);
+    _imported_funcs.clear();
+    _imported_func_types.clear();
+
+    for (const auto& imp : _mod->imports) {
+        if (imp.kind == 0) {
+            std::string key = imp.module + "." + imp.name;
+            auto it = host_imports.find(key);
+            if (it == host_imports.end()) {
+                if (out_error) *out_error = "Missing Wasm import: " + key;
+                return false;
+            }
+            _imported_funcs.push_back(it->second);
+            _imported_func_types.push_back(imp.type_idx);
+        }
+    }
+
+    if (external_mem) {
+        _mem = std::move(external_mem);
+    } else if (_mod->has_memory) {
+        _mem = std::make_shared<WasmMemory>(_mod->mem_initial_pages, _mod->mem_max_pages);
+    } else {
+        _mem = std::make_shared<WasmMemory>(0, 256);
+    }
+
+    for (const auto& seg : _mod->data_segs) {
+        if (static_cast<size_t>(seg.offset) + seg.bytes.size() > _mem->data.size()) {
+            if (out_error) *out_error = "Wasm data segment out of bounds";
+            return false;
+        }
+        if (!seg.bytes.empty())
+            std::memcpy(_mem->data.data() + seg.offset, seg.bytes.data(), seg.bytes.size());
+    }
+
+    _globals.clear();
+    for (const auto& g : _mod->globals) _globals.push_back(g.init);
+
+    _table.assign(_mod->table_initial, UINT32_MAX);
+    for (const auto& seg : _mod->elem_segs) {
+        if (seg.offset + seg.func_indices.size() > _table.size())
+            _table.resize(seg.offset + seg.func_indices.size(), UINT32_MAX);
+        for (size_t i = 0; i < seg.func_indices.size(); ++i)
+            _table[seg.offset + i] = seg.func_indices[i];
+    }
+
+    if (_mod->start_func >= 0) {
+        std::vector<WasmVal> res;
+        std::string err;
+        if (!exec_func(static_cast<uint32_t>(_mod->start_func), {}, res, 0, err)) {
+            if (out_error) *out_error = err;
+            return false;
+        }
+    }
+    return true;
+}
+
+bool WasmInstance::call(const std::string& export_name,
+                        const std::vector<WasmVal>& args,
+                        std::vector<WasmVal>& results,
+                        std::string* out_error) {
+    if (!_mod) return false;
+    for (const auto& ex : _mod->exports) {
+        if (ex.kind == 0 && ex.name == export_name) {
+            return call_func_index(ex.index, args, results, out_error);
+        }
+    }
+    if (out_error) *out_error = "Export not found: " + export_name;
+    return false;
+}
+
+bool WasmInstance::call_func_index(uint32_t func_idx,
+                                   const std::vector<WasmVal>& args,
+                                   std::vector<WasmVal>& results,
+                                   std::string* out_error) {
+    std::string err;
+    bool ok = exec_func(func_idx, args, results, 0, err);
+    if (!ok && out_error) *out_error = err;
+    return ok;
+}
+
+bool WasmInstance::exec_func(uint32_t func_idx, const std::vector<WasmVal>& args,
+                             std::vector<WasmVal>& results, int depth, std::string& err) {
+    if (depth > 128) { err = "Wasm call stack overflow"; return false; }
+
+    if (func_idx < _imported_funcs.size()) {
+        return _imported_funcs[func_idx](args, results);
+    }
+    const size_t local_idx = func_idx - _imported_funcs.size();
+    if (local_idx >= _mod->funcs.size()) { err = "Invalid Wasm function index"; return false; }
+
+    const WasmFuncBody& fb = _mod->funcs[local_idx];
+    const WasmFuncType& ft = _mod->types[fb.type_idx];
+
+    std::vector<WasmVal> locals;
+    locals.reserve(ft.params.size() + fb.locals.size());
+    for (size_t i = 0; i < ft.params.size(); ++i) {
+        if (i < args.size()) locals.push_back(args[i]);
+        else { WasmVal z; z.type = ft.params[i]; locals.push_back(z); }
+    }
+    for (WasmValType vt : fb.locals) {
+        WasmVal z; z.type = vt; locals.push_back(z);
+    }
+
+    struct Label {
+        bool is_loop = false;
+        size_t start_pc = 0;
+        size_t end_pc = 0;
+        size_t stack_height = 0;
+        size_t arity = 0;
+    };
+
+    std::vector<WasmVal> stack;
+    stack.reserve(64);
+    std::vector<Label> labels;
+    labels.push_back(Label{false, 0, fb.code.size(), 0, ft.results.size()});
+
+    BinReader r{fb.code.data(), fb.code.size(), 0};
+    auto pop = [&]() -> WasmVal {
+        WasmVal v = stack.back();
+        stack.pop_back();
+        return v;
+    };
+    auto branch_to = [&](uint32_t rel_depth) -> bool {
+        if (rel_depth >= labels.size()) { err = "Invalid branch depth"; return false; }
+        const size_t target_idx = labels.size() - 1 - rel_depth;
+        const Label lbl = labels[target_idx];
+        const size_t keep = lbl.is_loop ? 0 : lbl.arity;
+        std::vector<WasmVal> vals;
+        if (keep > 0) {
+            if (stack.size() < keep) { err = "Stack underflow on branch"; return false; }
+            vals.assign(stack.end() - static_cast<ptrdiff_t>(keep), stack.end());
+        }
+        stack.resize(lbl.stack_height);
+        for (const auto& v : vals) stack.push_back(v);
+        if (lbl.is_loop) {
+            labels.resize(target_idx + 1);
+            r.pos = lbl.start_pc;
+        } else {
+            labels.resize(target_idx);
+            r.pos = lbl.end_pc;
+        }
+        return true;
+    };
+
+    auto check_mem = [&](uint32_t offset, uint32_t addr, size_t width, size_t& ea) -> bool {
+        uint64_t a = static_cast<uint64_t>(addr) + static_cast<uint64_t>(offset);
+        if (!_mem || a + width > _mem->data.size()) {
+            err = "Wasm memory access out of bounds";
+            return false;
+        }
+        ea = static_cast<size_t>(a);
+        return true;
+    };
+
+    size_t step_budget = 2000000;
+    while (!r.eof()) {
+        if (--step_budget == 0) { err = "Wasm execution step limit exceeded"; return false; }
+        uint8_t op = 0;
+        if (!r.rd_u8(op)) break;
+
+        switch (op) {
+            case 0x00: err = "Wasm unreachable trap"; return false;
+            case 0x01: break; // nop
+            case 0x02: case 0x03: case 0x04: { // block / loop / if
+                uint8_t bt = 0;
+                if (!r.rd_u8(bt)) { err = "Truncated blocktype"; return false; }
+                size_t arity = (bt == 0x40) ? 0 : 1;
+                size_t else_pc = SIZE_MAX, end_pc = SIZE_MAX;
+                if (!find_block_targets(fb.code, r.pos, else_pc, end_pc)) {
+                    err = "Unmatched control block";
+                    return false;
+                }
+                if (op == 0x04) { // if
+                    if (stack.empty()) { err = "Stack underflow on if"; return false; }
+                    int32_t cond = pop().u.i32;
+                    if (cond != 0) {
+                        labels.push_back(Label{false, r.pos, end_pc, stack.size(), arity});
+                    } else if (else_pc != SIZE_MAX) {
+                        labels.push_back(Label{false, else_pc, end_pc, stack.size(), arity});
+                        r.pos = else_pc;
+                    } else {
+                        r.pos = end_pc;
+                    }
+                } else {
+                    labels.push_back(Label{op == 0x03, r.pos, end_pc, stack.size(), arity});
+                }
+                break;
+            }
+            case 0x05: { // else (reached at end of true branch -> jump to end)
+                if (labels.empty()) { err = "Unexpected else"; return false; }
+                r.pos = labels.back().end_pc;
+                labels.pop_back();
+                break;
+            }
+            case 0x0B: { // end
+                if (labels.empty()) break;
+                labels.pop_back();
+                if (labels.empty()) {
+                    r.pos = fb.code.size();
+                }
+                break;
+            }
+            case 0x0C: { // br
+                uint32_t d = 0;
+                if (!r.rd_u32_leb(d) || !branch_to(d)) return false;
+                break;
+            }
+            case 0x0D: { // br_if
+                uint32_t d = 0;
+                if (!r.rd_u32_leb(d) || stack.empty()) { err = "Bad br_if"; return false; }
+                if (pop().u.i32 != 0) {
+                    if (!branch_to(d)) return false;
+                }
+                break;
+            }
+            case 0x0E: { // br_table
+                uint32_t cnt = 0;
+                if (!r.rd_u32_leb(cnt)) return false;
+                std::vector<uint32_t> tbl(cnt + 1);
+                for (uint32_t i = 0; i <= cnt; ++i) if (!r.rd_u32_leb(tbl[i])) return false;
+                if (stack.empty()) return false;
+                uint32_t idx = static_cast<uint32_t>(pop().u.i32);
+                uint32_t target = (idx < cnt) ? tbl[idx] : tbl[cnt];
+                if (!branch_to(target)) return false;
+                break;
+            }
+            case 0x0F: { // return
+                r.pos = fb.code.size();
+                labels.clear();
+                break;
+            }
+            case 0x10: { // call
+                uint32_t fidx = 0;
+                if (!r.rd_u32_leb(fidx)) return false;
+                uint32_t tidx = (fidx < _imported_func_types.size())
+                                    ? _imported_func_types[fidx]
+                                    : _mod->funcs[fidx - _imported_funcs.size()].type_idx;
+                const WasmFuncType& cft = _mod->types[tidx];
+                if (stack.size() < cft.params.size()) { err = "Stack underflow on call"; return false; }
+                std::vector<WasmVal> cargs(cft.params.size());
+                for (size_t i = cft.params.size(); i-- > 0;) cargs[i] = pop();
+                std::vector<WasmVal> cres;
+                if (!exec_func(fidx, cargs, cres, depth + 1, err)) return false;
+                for (const auto& v : cres) stack.push_back(v);
+                break;
+            }
+            case 0x11: { // call_indirect
+                uint32_t tidx = 0;
+                uint8_t tbl = 0;
+                if (!r.rd_u32_leb(tidx) || !r.rd_u8(tbl) || stack.empty()) return false;
+                uint32_t eidx = static_cast<uint32_t>(pop().u.i32);
+                if (eidx >= _table.size() || _table[eidx] == UINT32_MAX) {
+                    err = "Undefined Wasm indirect table entry";
+                    return false;
+                }
+                uint32_t fidx = _table[eidx];
+                const WasmFuncType& cft = _mod->types[tidx];
+                if (stack.size() < cft.params.size()) return false;
+                std::vector<WasmVal> cargs(cft.params.size());
+                for (size_t i = cft.params.size(); i-- > 0;) cargs[i] = pop();
+                std::vector<WasmVal> cres;
+                if (!exec_func(fidx, cargs, cres, depth + 1, err)) return false;
+                for (const auto& v : cres) stack.push_back(v);
+                break;
+            }
+            case 0x1A: if (stack.empty()) return false; stack.pop_back(); break; // drop
+            case 0x1B: { // select
+                if (stack.size() < 3) return false;
+                int32_t c = pop().u.i32;
+                WasmVal v2 = pop(), v1 = pop();
+                stack.push_back(c ? v1 : v2);
+                break;
+            }
+            case 0x20: { uint32_t i = 0; if (!r.rd_u32_leb(i) || i >= locals.size()) return false; stack.push_back(locals[i]); break; }
+            case 0x21: { uint32_t i = 0; if (!r.rd_u32_leb(i) || i >= locals.size() || stack.empty()) return false; locals[i] = pop(); break; }
+            case 0x22: { uint32_t i = 0; if (!r.rd_u32_leb(i) || i >= locals.size() || stack.empty()) return false; locals[i] = stack.back(); break; }
+            case 0x23: { uint32_t i = 0; if (!r.rd_u32_leb(i) || i >= _globals.size()) return false; stack.push_back(_globals[i]); break; }
+            case 0x24: { uint32_t i = 0; if (!r.rd_u32_leb(i) || i >= _globals.size() || stack.empty()) return false; _globals[i] = pop(); break; }
+
+            // Memory loads & stores (explicit little-endian via abi::rd_le* / wr_le* for big-endian safety)
+            case 0x28: case 0x29: case 0x2A: case 0x2B:
+            case 0x2C: case 0x2D: case 0x2E: case 0x2F:
+            case 0x30: case 0x31: case 0x32: case 0x33: case 0x34: case 0x35: {
+                uint32_t align = 0, off = 0;
+                if (!r.rd_u32_leb(align) || !r.rd_u32_leb(off) || stack.empty()) return false;
+                uint32_t base = static_cast<uint32_t>(pop().u.i32);
+                size_t ea = 0;
+                const uint8_t* m = _mem ? _mem->data.data() : nullptr;
+                if (op == 0x28) { if (!check_mem(off, base, 4, ea)) return false; stack.push_back(WasmVal::make_i32(static_cast<int32_t>(abi::rd_le32(m + ea)))); }
+                else if (op == 0x29) { if (!check_mem(off, base, 8, ea)) return false; stack.push_back(WasmVal::make_i64(static_cast<int64_t>(abi::rd_le64(m + ea)))); }
+                else if (op == 0x2A) { if (!check_mem(off, base, 4, ea)) return false; uint32_t u = abi::rd_le32(m + ea); float f; std::memcpy(&f, &u, 4); stack.push_back(WasmVal::make_f32(f)); }
+                else if (op == 0x2B) { if (!check_mem(off, base, 8, ea)) return false; uint64_t u = abi::rd_le64(m + ea); double d; std::memcpy(&d, &u, 8); stack.push_back(WasmVal::make_f64(d)); }
+                else if (op == 0x2C) { if (!check_mem(off, base, 1, ea)) return false; stack.push_back(WasmVal::make_i32(static_cast<int8_t>(m[ea]))); }
+                else if (op == 0x2D) { if (!check_mem(off, base, 1, ea)) return false; stack.push_back(WasmVal::make_i32(m[ea])); }
+                else if (op == 0x2E) { if (!check_mem(off, base, 2, ea)) return false; stack.push_back(WasmVal::make_i32(static_cast<int16_t>(abi::rd_le16(m + ea)))); }
+                else if (op == 0x2F) { if (!check_mem(off, base, 2, ea)) return false; stack.push_back(WasmVal::make_i32(abi::rd_le16(m + ea))); }
+                else if (op == 0x30) { if (!check_mem(off, base, 1, ea)) return false; stack.push_back(WasmVal::make_i64(static_cast<int8_t>(m[ea]))); }
+                else if (op == 0x31) { if (!check_mem(off, base, 1, ea)) return false; stack.push_back(WasmVal::make_i64(m[ea])); }
+                else if (op == 0x32) { if (!check_mem(off, base, 2, ea)) return false; stack.push_back(WasmVal::make_i64(static_cast<int16_t>(abi::rd_le16(m + ea)))); }
+                else if (op == 0x33) { if (!check_mem(off, base, 2, ea)) return false; stack.push_back(WasmVal::make_i64(abi::rd_le16(m + ea))); }
+                else if (op == 0x34) { if (!check_mem(off, base, 4, ea)) return false; stack.push_back(WasmVal::make_i64(static_cast<int32_t>(abi::rd_le32(m + ea)))); }
+                else if (op == 0x35) { if (!check_mem(off, base, 4, ea)) return false; stack.push_back(WasmVal::make_i64(abi::rd_le32(m + ea))); }
+                break;
+            }
+            case 0x36: case 0x37: case 0x38: case 0x39:
+            case 0x3A: case 0x3B: case 0x3C: case 0x3D: case 0x3E: {
+                uint32_t align = 0, off = 0;
+                if (!r.rd_u32_leb(align) || !r.rd_u32_leb(off) || stack.size() < 2) return false;
+                WasmVal v = pop();
+                uint32_t base = static_cast<uint32_t>(pop().u.i32);
+                size_t ea = 0;
+                uint8_t* m = _mem ? _mem->data.data() : nullptr;
+                if (op == 0x36) { if (!check_mem(off, base, 4, ea)) return false; abi::wr_le32(m + ea, static_cast<uint32_t>(v.u.i32)); }
+                else if (op == 0x37) { if (!check_mem(off, base, 8, ea)) return false; abi::wr_le64(m + ea, static_cast<uint64_t>(v.u.i64)); }
+                else if (op == 0x38) { if (!check_mem(off, base, 4, ea)) return false; uint32_t u; std::memcpy(&u, &v.u.f32, 4); abi::wr_le32(m + ea, u); }
+                else if (op == 0x39) { if (!check_mem(off, base, 8, ea)) return false; uint64_t u; std::memcpy(&u, &v.u.f64, 8); abi::wr_le64(m + ea, u); }
+                else if (op == 0x3A) { if (!check_mem(off, base, 1, ea)) return false; m[ea] = static_cast<uint8_t>(v.u.i32); }
+                else if (op == 0x3B) { if (!check_mem(off, base, 2, ea)) return false; abi::wr_le16(m + ea, static_cast<uint16_t>(v.u.i32)); }
+                else if (op == 0x3C) { if (!check_mem(off, base, 1, ea)) return false; m[ea] = static_cast<uint8_t>(v.u.i64); }
+                else if (op == 0x3D) { if (!check_mem(off, base, 2, ea)) return false; abi::wr_le16(m + ea, static_cast<uint16_t>(v.u.i64)); }
+                else if (op == 0x3E) { if (!check_mem(off, base, 4, ea)) return false; abi::wr_le32(m + ea, static_cast<uint32_t>(v.u.i64)); }
+                break;
+            }
+            case 0x3F: { uint8_t z = 0; if (!r.rd_u8(z)) return false; stack.push_back(WasmVal::make_i32(_mem ? static_cast<int32_t>(_mem->pages()) : 0)); break; }
+            case 0x40: { uint8_t z = 0; if (!r.rd_u8(z) || stack.empty()) return false; int32_t d = pop().u.i32; stack.push_back(WasmVal::make_i32(_mem ? _mem->grow(static_cast<uint32_t>(d)) : -1)); break; }
+
+            // Constants
+            case 0x41: { int32_t v = 0; if (!r.rd_i32_leb(v)) return false; stack.push_back(WasmVal::make_i32(v)); break; }
+            case 0x42: { int64_t v = 0; if (!r.rd_i64_leb(v)) return false; stack.push_back(WasmVal::make_i64(v)); break; }
+            case 0x43: { float v = 0; if (!r.rd_f32(v)) return false; stack.push_back(WasmVal::make_f32(v)); break; }
+            case 0x44: { double v = 0; if (!r.rd_f64(v)) return false; stack.push_back(WasmVal::make_f64(v)); break; }
+
+            // i32 comparisons
+            case 0x45: { int32_t a = pop().u.i32; stack.push_back(WasmVal::make_i32(a == 0 ? 1 : 0)); break; }
+            case 0x46: { int32_t b = pop().u.i32, a = pop().u.i32; stack.push_back(WasmVal::make_i32(a == b)); break; }
+            case 0x47: { int32_t b = pop().u.i32, a = pop().u.i32; stack.push_back(WasmVal::make_i32(a != b)); break; }
+            case 0x48: { int32_t b = pop().u.i32, a = pop().u.i32; stack.push_back(WasmVal::make_i32(a < b)); break; }
+            case 0x49: { uint32_t b = pop().u.i32, a = pop().u.i32; stack.push_back(WasmVal::make_i32(a < b)); break; }
+            case 0x4A: { int32_t b = pop().u.i32, a = pop().u.i32; stack.push_back(WasmVal::make_i32(a > b)); break; }
+            case 0x4B: { uint32_t b = pop().u.i32, a = pop().u.i32; stack.push_back(WasmVal::make_i32(a > b)); break; }
+            case 0x4C: { int32_t b = pop().u.i32, a = pop().u.i32; stack.push_back(WasmVal::make_i32(a <= b)); break; }
+            case 0x4D: { uint32_t b = pop().u.i32, a = pop().u.i32; stack.push_back(WasmVal::make_i32(a <= b)); break; }
+            case 0x4E: { int32_t b = pop().u.i32, a = pop().u.i32; stack.push_back(WasmVal::make_i32(a >= b)); break; }
+            case 0x4F: { uint32_t b = pop().u.i32, a = pop().u.i32; stack.push_back(WasmVal::make_i32(a >= b)); break; }
+
+            // i64 comparisons
+            case 0x50: { int64_t a = pop().u.i64; stack.push_back(WasmVal::make_i32(a == 0 ? 1 : 0)); break; }
+            case 0x51: { int64_t b = pop().u.i64, a = pop().u.i64; stack.push_back(WasmVal::make_i32(a == b)); break; }
+            case 0x52: { int64_t b = pop().u.i64, a = pop().u.i64; stack.push_back(WasmVal::make_i32(a != b)); break; }
+            case 0x53: { int64_t b = pop().u.i64, a = pop().u.i64; stack.push_back(WasmVal::make_i32(a < b)); break; }
+            case 0x54: { uint64_t b = pop().u.i64, a = pop().u.i64; stack.push_back(WasmVal::make_i32(a < b)); break; }
+            case 0x55: { int64_t b = pop().u.i64, a = pop().u.i64; stack.push_back(WasmVal::make_i32(a > b)); break; }
+            case 0x56: { uint64_t b = pop().u.i64, a = pop().u.i64; stack.push_back(WasmVal::make_i32(a > b)); break; }
+            case 0x57: { int64_t b = pop().u.i64, a = pop().u.i64; stack.push_back(WasmVal::make_i32(a <= b)); break; }
+            case 0x58: { uint64_t b = pop().u.i64, a = pop().u.i64; stack.push_back(WasmVal::make_i32(a <= b)); break; }
+            case 0x59: { int64_t b = pop().u.i64, a = pop().u.i64; stack.push_back(WasmVal::make_i32(a >= b)); break; }
+            case 0x5A: { uint64_t b = pop().u.i64, a = pop().u.i64; stack.push_back(WasmVal::make_i32(a >= b)); break; }
+
+            // f32 / f64 comparisons
+            case 0x5B: { float b = pop().u.f32, a = pop().u.f32; stack.push_back(WasmVal::make_i32(a == b)); break; }
+            case 0x5C: { float b = pop().u.f32, a = pop().u.f32; stack.push_back(WasmVal::make_i32(a != b)); break; }
+            case 0x5D: { float b = pop().u.f32, a = pop().u.f32; stack.push_back(WasmVal::make_i32(a < b)); break; }
+            case 0x5E: { float b = pop().u.f32, a = pop().u.f32; stack.push_back(WasmVal::make_i32(a > b)); break; }
+            case 0x5F: { float b = pop().u.f32, a = pop().u.f32; stack.push_back(WasmVal::make_i32(a <= b)); break; }
+            case 0x60: { float b = pop().u.f32, a = pop().u.f32; stack.push_back(WasmVal::make_i32(a >= b)); break; }
+            case 0x61: { double b = pop().u.f64, a = pop().u.f64; stack.push_back(WasmVal::make_i32(a == b)); break; }
+            case 0x62: { double b = pop().u.f64, a = pop().u.f64; stack.push_back(WasmVal::make_i32(a != b)); break; }
+            case 0x63: { double b = pop().u.f64, a = pop().u.f64; stack.push_back(WasmVal::make_i32(a < b)); break; }
+            case 0x64: { double b = pop().u.f64, a = pop().u.f64; stack.push_back(WasmVal::make_i32(a > b)); break; }
+            case 0x65: { double b = pop().u.f64, a = pop().u.f64; stack.push_back(WasmVal::make_i32(a <= b)); break; }
+            case 0x66: { double b = pop().u.f64, a = pop().u.f64; stack.push_back(WasmVal::make_i32(a >= b)); break; }
+
+            // i32 ALU
+            case 0x67: stack.push_back(WasmVal::make_i32(static_cast<int32_t>(clz32(static_cast<uint32_t>(pop().u.i32))))); break;
+            case 0x68: stack.push_back(WasmVal::make_i32(static_cast<int32_t>(ctz32(static_cast<uint32_t>(pop().u.i32))))); break;
+            case 0x69: stack.push_back(WasmVal::make_i32(static_cast<int32_t>(popcnt32(static_cast<uint32_t>(pop().u.i32))))); break;
+            case 0x6A: { uint32_t b = pop().u.i32, a = pop().u.i32; stack.push_back(WasmVal::make_i32(static_cast<int32_t>(a + b))); break; }
+            case 0x6B: { uint32_t b = pop().u.i32, a = pop().u.i32; stack.push_back(WasmVal::make_i32(static_cast<int32_t>(a - b))); break; }
+            case 0x6C: { uint32_t b = pop().u.i32, a = pop().u.i32; stack.push_back(WasmVal::make_i32(static_cast<int32_t>(a * b))); break; }
+            case 0x6D: { int32_t b = pop().u.i32, a = pop().u.i32; if (b == 0 || (a == INT32_MIN && b == -1)) { err = "i32.div_s trap"; return false; } stack.push_back(WasmVal::make_i32(a / b)); break; }
+            case 0x6E: { uint32_t b = pop().u.i32, a = pop().u.i32; if (b == 0) { err = "i32.div_u trap"; return false; } stack.push_back(WasmVal::make_i32(static_cast<int32_t>(a / b))); break; }
+            case 0x6F: { int32_t b = pop().u.i32, a = pop().u.i32; if (b == 0) { err = "i32.rem_s trap"; return false; } stack.push_back(WasmVal::make_i32((a == INT32_MIN && b == -1) ? 0 : (a % b))); break; }
+            case 0x70: { uint32_t b = pop().u.i32, a = pop().u.i32; if (b == 0) { err = "i32.rem_u trap"; return false; } stack.push_back(WasmVal::make_i32(static_cast<int32_t>(a % b))); break; }
+            case 0x71: { uint32_t b = pop().u.i32, a = pop().u.i32; stack.push_back(WasmVal::make_i32(static_cast<int32_t>(a & b))); break; }
+            case 0x72: { uint32_t b = pop().u.i32, a = pop().u.i32; stack.push_back(WasmVal::make_i32(static_cast<int32_t>(a | b))); break; }
+            case 0x73: { uint32_t b = pop().u.i32, a = pop().u.i32; stack.push_back(WasmVal::make_i32(static_cast<int32_t>(a ^ b))); break; }
+            case 0x74: { uint32_t b = pop().u.i32 & 31u, a = pop().u.i32; stack.push_back(WasmVal::make_i32(static_cast<int32_t>(a << b))); break; }
+            case 0x75: { uint32_t b = pop().u.i32 & 31u; int32_t a = pop().u.i32; stack.push_back(WasmVal::make_i32(a >> b)); break; }
+            case 0x76: { uint32_t b = pop().u.i32 & 31u, a = pop().u.i32; stack.push_back(WasmVal::make_i32(static_cast<int32_t>(a >> b))); break; }
+            case 0x77: { uint32_t b = pop().u.i32 & 31u, a = pop().u.i32; stack.push_back(WasmVal::make_i32(static_cast<int32_t>(b ? ((a << b) | (a >> (32 - b))) : a))); break; }
+            case 0x78: { uint32_t b = pop().u.i32 & 31u, a = pop().u.i32; stack.push_back(WasmVal::make_i32(static_cast<int32_t>(b ? ((a >> b) | (a << (32 - b))) : a))); break; }
+
+            // i64 ALU
+            case 0x79: stack.push_back(WasmVal::make_i64(static_cast<int64_t>(clz64(static_cast<uint64_t>(pop().u.i64))))); break;
+            case 0x7A: stack.push_back(WasmVal::make_i64(static_cast<int64_t>(ctz64(static_cast<uint64_t>(pop().u.i64))))); break;
+            case 0x7B: stack.push_back(WasmVal::make_i64(static_cast<int64_t>(popcnt64(static_cast<uint64_t>(pop().u.i64))))); break;
+            case 0x7C: { uint64_t b = pop().u.i64, a = pop().u.i64; stack.push_back(WasmVal::make_i64(static_cast<int64_t>(a + b))); break; }
+            case 0x7D: { uint64_t b = pop().u.i64, a = pop().u.i64; stack.push_back(WasmVal::make_i64(static_cast<int64_t>(a - b))); break; }
+            case 0x7E: { uint64_t b = pop().u.i64, a = pop().u.i64; stack.push_back(WasmVal::make_i64(static_cast<int64_t>(a * b))); break; }
+            case 0x7F: { int64_t b = pop().u.i64, a = pop().u.i64; if (b == 0 || (a == INT64_MIN && b == -1)) { err = "i64.div_s trap"; return false; } stack.push_back(WasmVal::make_i64(a / b)); break; }
+            case 0x80: { uint64_t b = pop().u.i64, a = pop().u.i64; if (b == 0) { err = "i64.div_u trap"; return false; } stack.push_back(WasmVal::make_i64(static_cast<int64_t>(a / b))); break; }
+            case 0x81: { int64_t b = pop().u.i64, a = pop().u.i64; if (b == 0) { err = "i64.rem_s trap"; return false; } stack.push_back(WasmVal::make_i64((a == INT64_MIN && b == -1) ? 0 : (a % b))); break; }
+            case 0x82: { uint64_t b = pop().u.i64, a = pop().u.i64; if (b == 0) { err = "i64.rem_u trap"; return false; } stack.push_back(WasmVal::make_i64(static_cast<int64_t>(a % b))); break; }
+            case 0x83: { uint64_t b = pop().u.i64, a = pop().u.i64; stack.push_back(WasmVal::make_i64(static_cast<int64_t>(a & b))); break; }
+            case 0x84: { uint64_t b = pop().u.i64, a = pop().u.i64; stack.push_back(WasmVal::make_i64(static_cast<int64_t>(a | b))); break; }
+            case 0x85: { uint64_t b = pop().u.i64, a = pop().u.i64; stack.push_back(WasmVal::make_i64(static_cast<int64_t>(a ^ b))); break; }
+            case 0x86: { uint64_t b = pop().u.i64 & 63u, a = pop().u.i64; stack.push_back(WasmVal::make_i64(static_cast<int64_t>(a << b))); break; }
+            case 0x87: { uint64_t b = pop().u.i64 & 63u; int64_t a = pop().u.i64; stack.push_back(WasmVal::make_i64(a >> b)); break; }
+            case 0x88: { uint64_t b = pop().u.i64 & 63u, a = pop().u.i64; stack.push_back(WasmVal::make_i64(static_cast<int64_t>(a >> b))); break; }
+            case 0x89: { uint64_t b = pop().u.i64 & 63u, a = pop().u.i64; stack.push_back(WasmVal::make_i64(static_cast<int64_t>(b ? ((a << b) | (a >> (64 - b))) : a))); break; }
+            case 0x8A: { uint64_t b = pop().u.i64 & 63u, a = pop().u.i64; stack.push_back(WasmVal::make_i64(static_cast<int64_t>(b ? ((a >> b) | (a << (64 - b))) : a))); break; }
+
+            // f32 ALU
+            case 0x8B: stack.push_back(WasmVal::make_f32(std::fabs(pop().u.f32))); break;
+            case 0x8C: stack.push_back(WasmVal::make_f32(-pop().u.f32)); break;
+            case 0x8D: stack.push_back(WasmVal::make_f32(std::ceil(pop().u.f32))); break;
+            case 0x8E: stack.push_back(WasmVal::make_f32(std::floor(pop().u.f32))); break;
+            case 0x8F: stack.push_back(WasmVal::make_f32(std::trunc(pop().u.f32))); break;
+            case 0x90: stack.push_back(WasmVal::make_f32(std::nearbyint(pop().u.f32))); break;
+            case 0x91: stack.push_back(WasmVal::make_f32(std::sqrt(pop().u.f32))); break;
+            case 0x92: { float b = pop().u.f32, a = pop().u.f32; stack.push_back(WasmVal::make_f32(a + b)); break; }
+            case 0x93: { float b = pop().u.f32, a = pop().u.f32; stack.push_back(WasmVal::make_f32(a - b)); break; }
+            case 0x94: { float b = pop().u.f32, a = pop().u.f32; stack.push_back(WasmVal::make_f32(a * b)); break; }
+            case 0x95: { float b = pop().u.f32, a = pop().u.f32; stack.push_back(WasmVal::make_f32(a / b)); break; }
+            case 0x96: { float b = pop().u.f32, a = pop().u.f32; stack.push_back(WasmVal::make_f32(std::fmin(a, b))); break; }
+            case 0x97: { float b = pop().u.f32, a = pop().u.f32; stack.push_back(WasmVal::make_f32(std::fmax(a, b))); break; }
+            case 0x98: { float b = pop().u.f32, a = pop().u.f32; stack.push_back(WasmVal::make_f32(std::copysign(a, b))); break; }
+
+            // f64 ALU
+            case 0x99: stack.push_back(WasmVal::make_f64(std::fabs(pop().u.f64))); break;
+            case 0x9A: stack.push_back(WasmVal::make_f64(-pop().u.f64)); break;
+            case 0x9B: stack.push_back(WasmVal::make_f64(std::ceil(pop().u.f64))); break;
+            case 0x9C: stack.push_back(WasmVal::make_f64(std::floor(pop().u.f64))); break;
+            case 0x9D: stack.push_back(WasmVal::make_f64(std::trunc(pop().u.f64))); break;
+            case 0x9E: stack.push_back(WasmVal::make_f64(std::nearbyint(pop().u.f64))); break;
+            case 0x9F: stack.push_back(WasmVal::make_f64(std::sqrt(pop().u.f64))); break;
+            case 0xA0: { double b = pop().u.f64, a = pop().u.f64; stack.push_back(WasmVal::make_f64(a + b)); break; }
+            case 0xA1: { double b = pop().u.f64, a = pop().u.f64; stack.push_back(WasmVal::make_f64(a - b)); break; }
+            case 0xA2: { double b = pop().u.f64, a = pop().u.f64; stack.push_back(WasmVal::make_f64(a * b)); break; }
+            case 0xA3: { double b = pop().u.f64, a = pop().u.f64; stack.push_back(WasmVal::make_f64(a / b)); break; }
+            case 0xA4: { double b = pop().u.f64, a = pop().u.f64; stack.push_back(WasmVal::make_f64(std::fmin(a, b))); break; }
+            case 0xA5: { double b = pop().u.f64, a = pop().u.f64; stack.push_back(WasmVal::make_f64(std::fmax(a, b))); break; }
+            case 0xA6: { double b = pop().u.f64, a = pop().u.f64; stack.push_back(WasmVal::make_f64(std::copysign(a, b))); break; }
+
+            // Conversions & reinterprets
+            case 0xA7: stack.push_back(WasmVal::make_i32(static_cast<int32_t>(pop().u.i64))); break;
+            case 0xA8: stack.push_back(WasmVal::make_i32(static_cast<int32_t>(pop().u.f32))); break;
+            case 0xA9: stack.push_back(WasmVal::make_i32(static_cast<int32_t>(static_cast<uint32_t>(pop().u.f32)))); break;
+            case 0xAA: stack.push_back(WasmVal::make_i32(static_cast<int32_t>(pop().u.f64))); break;
+            case 0xAB: stack.push_back(WasmVal::make_i32(static_cast<int32_t>(static_cast<uint32_t>(pop().u.f64)))); break;
+            case 0xAC: stack.push_back(WasmVal::make_i64(static_cast<int64_t>(pop().u.i32))); break;
+            case 0xAD: stack.push_back(WasmVal::make_i64(static_cast<int64_t>(static_cast<uint32_t>(pop().u.i32)))); break;
+            case 0xAE: stack.push_back(WasmVal::make_i64(static_cast<int64_t>(pop().u.f32))); break;
+            case 0xAF: stack.push_back(WasmVal::make_i64(static_cast<int64_t>(static_cast<uint64_t>(pop().u.f32)))); break;
+            case 0xB0: stack.push_back(WasmVal::make_i64(static_cast<int64_t>(pop().u.f64))); break;
+            case 0xB1: stack.push_back(WasmVal::make_i64(static_cast<int64_t>(static_cast<uint64_t>(pop().u.f64)))); break;
+            case 0xB2: stack.push_back(WasmVal::make_f32(static_cast<float>(pop().u.i32))); break;
+            case 0xB3: stack.push_back(WasmVal::make_f32(static_cast<float>(static_cast<uint32_t>(pop().u.i32)))); break;
+            case 0xB4: stack.push_back(WasmVal::make_f32(static_cast<float>(pop().u.i64))); break;
+            case 0xB5: stack.push_back(WasmVal::make_f32(static_cast<float>(static_cast<uint64_t>(pop().u.i64)))); break;
+            case 0xB6: stack.push_back(WasmVal::make_f32(static_cast<float>(pop().u.f64))); break;
+            case 0xB7: stack.push_back(WasmVal::make_f64(static_cast<double>(pop().u.i32))); break;
+            case 0xB8: stack.push_back(WasmVal::make_f64(static_cast<double>(static_cast<uint32_t>(pop().u.i32)))); break;
+            case 0xB9: stack.push_back(WasmVal::make_f64(static_cast<double>(pop().u.i64))); break;
+            case 0xBA: stack.push_back(WasmVal::make_f64(static_cast<double>(static_cast<uint64_t>(pop().u.i64)))); break;
+            case 0xBB: stack.push_back(WasmVal::make_f64(static_cast<double>(pop().u.f32))); break;
+            case 0xBC: { float f = pop().u.f32; int32_t i; std::memcpy(&i, &f, 4); stack.push_back(WasmVal::make_i32(i)); break; }
+            case 0xBD: { double d = pop().u.f64; int64_t i; std::memcpy(&i, &d, 8); stack.push_back(WasmVal::make_i64(i)); break; }
+            case 0xBE: { int32_t i = pop().u.i32; float f; std::memcpy(&f, &i, 4); stack.push_back(WasmVal::make_f32(f)); break; }
+            case 0xBF: { int64_t i = pop().u.i64; double d; std::memcpy(&d, &i, 8); stack.push_back(WasmVal::make_f64(d)); break; }
+            default:
+                err = "Unsupported Wasm opcode";
+                return false;
+        }
+    }
+
+    results.clear();
+    if (ft.results.size() > stack.size()) {
+        err = "Missing Wasm return values";
+        return false;
+    }
+    results.assign(stack.end() - static_cast<ptrdiff_t>(ft.results.size()), stack.end());
+    return true;
+}
+
+} // namespace brwsr

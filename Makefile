@@ -19,6 +19,8 @@ CORE_SRC := \
 	src/net/http2.cc \
 	src/net/http.cc \
 	src/net/websocket.cc \
+	src/net/webcrypto.cc \
+	src/js/wasm.cc \
 	src/html/dom.cc \
 	src/html/parser.cc \
 	src/css/css.cc \
