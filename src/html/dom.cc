@@ -163,11 +163,29 @@ Document::Document() {
     root->type = NodeType::Document;
 }
 
+void Document::define_custom_element(std::string_view tag) {
+    std::string low = ascii_lower(tag);
+    if (low.empty()) return;
+    if (!defined_custom_elements.insert(low).second) return;
+    bool changed = false;
+    std::function<void(Node*)> walk = [&](Node* n) {
+        if (!n) return;
+        if (n->is_element() && n->tag == low && !n->custom_defined) {
+            n->custom_defined = true;
+            changed = true;
+        }
+        for (const auto& ch : n->children) walk(ch.get());
+    };
+    walk(root.get());
+    if (changed) mark_dirty();
+}
+
 std::unique_ptr<Node> Document::create_element(std::string_view tag) {
     auto n = std::make_unique<Node>();
     n->id = next_id++;
     n->type = NodeType::Element;
     n->tag = ascii_lower(tag);
+    if (defined_custom_elements.count(n->tag)) n->custom_defined = true;
     return n;
 }
 

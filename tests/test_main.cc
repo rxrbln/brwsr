@@ -645,6 +645,108 @@ void test_modern_web_standards() {
     }
 }
 
+void test_shadow_dom_esm_and_standards() {
+    // 1. HTML5 comment & bogus comment (`<?...>` Lit markers) preservation
+    auto cdoc = brwsr::parse_html("<div><!--hi--><?lit$1$?><span>x</span></div>");
+    auto* div = cdoc->get_elements_by_tag("div")[0];
+    CHECK(div->children.size() == 3);
+    CHECK(div->children[0]->type == brwsr::NodeType::Comment && div->children[0]->text == "hi");
+    CHECK(div->children[1]->type == brwsr::NodeType::Comment && div->children[1]->text == "?lit$1$?");
+
+    // 2. CSS Cascade L3 cross-stylesheet order, box-sizing: inherit, MQ4 boolean features
+    auto s1 = brwsr::parse_css("p { color: #ff0000; } p { color: #00ff00; }");
+    auto s2 = brwsr::parse_css("p { color: #0000ff; }");
+    auto mdoc = brwsr::parse_html("<html><body style='box-sizing:border-box'><p style='box-sizing:inherit'>hi</p></body></html>");
+    std::vector<brwsr::Stylesheet> sheets;
+    sheets.push_back(std::move(s1));
+    sheets.push_back(std::move(s2));
+    auto sm = brwsr::compute_styles(*mdoc, sheets, 1280.0f, 800.0f);
+    auto* p = mdoc->get_elements_by_tag("p")[0];
+    CHECK(sm[p].color.b == 0xff && sm[p].color.r == 0x00);
+    CHECK(sm[p].box_sizing == brwsr::BoxSizing::BorderBox);
+    CHECK(!brwsr::eval_media_query("(inverted-colors)", 1280, 800));
+    CHECK(brwsr::eval_media_query("(color)", 1280, 800));
+
+    // 3. Block-level replaced <img> intrinsic sizing (CSS 2.1 §10.3.4)
+    auto idoc = brwsr::parse_html("<html><body><div style='width:800px'><img width='200' height='50' style='display:block;margin:0 auto'></div></body></html>");
+    auto ism = brwsr::compute_styles(*idoc, {}, 1280.0f, 800.0f);
+    brwsr::FontEngine fe;
+    brwsr::ImageCache ic;
+    auto ilay = brwsr::compute_layout(*idoc, ism, fe, ic, 1280.0f, 800.0f);
+    CHECK(ilay != nullptr);
+    auto* img_n = idoc->get_elements_by_tag("img")[0];
+    const brwsr::LayoutBox* img_box = nullptr;
+    std::function<void(const brwsr::LayoutBox*)> find_box = [&](const brwsr::LayoutBox* b) {
+        if (!b) return;
+        if (b->node == img_n) { img_box = b; return; }
+        for (const auto& ch : b->children) find_box(ch.get());
+    };
+    find_box(ilay.get());
+    CHECK(img_box != nullptr && std::fabs(img_box->border_box.w - 200.0f) < 1.0f && std::fabs(img_box->border_box.h - 50.0f) < 1.0f);
+
+    // 4. Shadow DOM v1, Custom Elements v1 upgrade, <slot>, ES Modules, Reflect.set, RegExp @@split, GC roots
+    brwsr::JsEngine js;
+    if (js.available()) {
+        auto sdoc = brwsr::parse_html(
+            "<html><head><style>my-card:not(:defined){display:none}</style></head>"
+            "<body><my-card label='ok'><span slot='title'>Hello</span></my-card><svg><path d='M0 0'/></svg></body></html>");
+        js.attach(sdoc.get(), "https://example.com/", 1280, 800);
+        js.set_module_fetcher([](std::string_view url, std::string& out) -> bool {
+            if (url == "https://example.com/dep.js") {
+                out = "export const val = 41;";
+                return true;
+            }
+            return false;
+        });
+
+        // Hoisted function referencing named ES import
+        std::string mres;
+        CHECK(js.eval_module("import { val } from './dep.js'; globalThis.__esmRes = get(); function get() { return val + 1; }",
+                             "https://example.com/main.js", &mres));
+
+        std::string res;
+        CHECK(js.eval(
+            "(function(){"
+            "  var noNode = (typeof require === 'undefined' && typeof module === 'undefined' && typeof exports === 'undefined');"
+            "  var m = Object.defineProperty({}, 'a', { configurable: true });"
+            "  var rset = Reflect.set(Object.getPrototypeOf(m), 'a', 1, m);"
+            "  var noPollute = !('a' in Object.prototype);"
+            "  var spOk = (''.split(/.?/).length === 0 && 'test'.split(/(?:)/, -1).length === 4 && '.'.split(/()()/).length === 1);"
+            "  var sh = { cache: 1, set: 2, get: 3, access: 4 };"
+            "  var shOk = (sh.cache === 1 && sh.set === 2 && sh.get === 3 && sh.access === 4 && Object.keys(sh).length === 4);"
+            "  var subDoc = document.implementation.createHTMLDocument('t');"
+            "  var implOk = !!(subDoc && subDoc.body && subDoc.head);"
+            "  var svgTag = document.querySelector('svg').tagName === 'svg';"
+            "  var upgraded = '';"
+            "  class MyCard extends HTMLElement {"
+            "    static observedAttributes = ['label'];"
+            "    constructor() { super(); this.attachShadow({mode:'open'}); }"
+            "    attributeChangedCallback(n, o, v) { upgraded += n + '=' + v; }"
+            "    connectedCallback() {"
+            "      var t = document.createElement('template');"
+            "      t.innerHTML = '<style>:host{display:block;color:#112233}</style><div class=\"wrap\"><slot name=\"title\"></slot></div>';"
+            "      this.shadowRoot.appendChild(document.importNode(t.content, true));"
+            "    }"
+            "  }"
+            "  customElements.define('my-card', MyCard);"
+            "  var card = document.querySelector('my-card');"
+            "  var sl = card.shadowRoot.querySelector('slot');"
+            "  var slotted = sl ? sl.assignedElements().length : 0;"
+            "  return [globalThis.__esmRes, noNode, rset === false, noPollute, spOk, shOk, implOk, svgTag, upgraded, slotted].join(',');"
+            "})();", &res));
+        CHECK(res == "42,true,true,true,true,true,true,true,label=ok,1");
+
+        // Verify :defined CSS + Shadow DOM :host styling & <slot> layout
+        auto ssm = brwsr::compute_styles(*sdoc, {}, 1280.0f, 800.0f);
+        auto* card_n = sdoc->get_elements_by_tag("my-card")[0];
+        CHECK(card_n->custom_defined);
+        CHECK(ssm[card_n].display == brwsr::Display::Block);
+        CHECK(ssm[card_n].color.r == 0x11 && ssm[card_n].color.g == 0x22 && ssm[card_n].color.b == 0x33);
+        auto slay = brwsr::compute_layout(*sdoc, ssm, fe, ic, 1280.0f, 800.0f);
+        CHECK(slay != nullptr && slay->border_box.h > 0.0f);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -663,6 +765,7 @@ int main() {
     test_headless_browser_render();
     test_tiled_scroll_and_blending();
     test_modern_web_standards();
+    test_shadow_dom_esm_and_standards();
 
     std::printf("brwsr tests: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

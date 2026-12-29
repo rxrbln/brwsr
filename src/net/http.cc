@@ -399,7 +399,17 @@ HttpResponse HttpClient::fetch_http(const Url& url, int redirects_left, bool xhr
                       "Accept: text/html,application/xhtml+xml,text/css,image/jxl,image/webp,image/png,image/jpeg,image/gif,image/svg+xml,*/*;q=0.8\r\n"
                       "Accept-Language: en-US,en;q=0.9\r\n"
                       "Accept-Encoding: gzip, deflate, zstd\r\n";
-    if (xhr) req += "X-Requested-With: XMLHttpRequest\r\n";
+    if (xhr) {
+        req += "X-Requested-With: XMLHttpRequest\r\n"
+               "Sec-Fetch-Dest: empty\r\n"
+               "Sec-Fetch-Mode: cors\r\n"
+               "Sec-Fetch-Site: same-origin\r\n";
+    } else {
+        req += "Sec-Fetch-Dest: document\r\n"
+               "Sec-Fetch-Mode: navigate\r\n"
+               "Sec-Fetch-Site: none\r\n"
+               "Upgrade-Insecure-Requests: 1\r\n";
+    }
     req += "Connection: close\r\n\r\n";
 
     size_t sent = 0;

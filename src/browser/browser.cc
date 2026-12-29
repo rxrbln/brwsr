@@ -125,6 +125,14 @@ bool Browser::load_html(std::string_view html, const Url& base_url) {
     const float page_h = _headless ? static_cast<float>(_h) : std::max(1.0f, static_cast<float>(_h) - kChromeHeight);
     collect_resources(_doc->root.get());
 
+    _js.set_module_fetcher([this](std::string_view url_str, std::string& out_code) -> bool {
+        Url u = Url::parse(url_str);
+        if (!u.valid || is_tracker_host(u.host)) return false;
+        HttpResponse res = _http.fetch(u);
+        if (!res.ok() || res.body.empty() || res.body.size() >= (2u << 20)) return false;
+        out_code = res.body_text();
+        return true;
+    });
     _js.attach(_doc.get(), _current_url.str(), _w, static_cast<int>(page_h));
     run_scripts(_doc->root.get());
     _js.dispatch_event(_doc->root.get(), "DOMContentLoaded");
@@ -206,6 +214,7 @@ void Browser::sync_stylesheets() {
                 }
             }
         }
+        if (node->shadow_root) walk(node->shadow_root.get());
         for (const auto& ch : node->children) walk(ch.get());
     };
     walk(_doc->root.get());
@@ -263,7 +272,8 @@ void Browser::collect_visible_images() {
                 if (desc.back() == 'w' && parse_float(desc.substr(0, desc.size() - 1), v)) {
                     score = (v <= 1600.0f) ? v : (1600.0f - (v - 1600.0f) * 0.1f);
                 } else if (desc.back() == 'x' && parse_float(desc.substr(0, desc.size() - 1), v)) {
-                    score = (v <= 2.0f) ? (v * 1000.0f) : (2000.0f - v * 1000.0f * 0.1f);
+                    // HTML5 §4.8.4.3.1 for 1x DPR framebuffer: prefer closest density >= 1x (1x over 2x)
+                    score = (v >= 1.0f) ? (1000.0f - (v - 1.0f) * 100.0f) : (v * 900.0f);
                 }
             }
             if (score > best_score) {
@@ -338,6 +348,7 @@ void Browser::collect_visible_images() {
                 queue_img(std::string(node->attr("poster")), true);
             }
         }
+        if (node->shadow_root) walk(node->shadow_root.get());
         for (const auto& ch : node->children) walk(ch.get());
     };
     walk(_doc->root.get());
@@ -361,9 +372,10 @@ void Browser::run_scripts(Node* root) {
     if (!root || !_js.available()) return;
 
     // Collect inline and same-origin non-tracker scripts (skip giant third-party bundles on headless fast path)
-    struct ScriptSlot { bool is_inline = false; std::string code_or_url; };
+    struct ScriptSlot { bool is_inline = false; bool is_module = false; std::string code_or_url; std::string url; };
     std::vector<ScriptSlot> slots;
     std::vector<Url> ext_urls;
+    std::unordered_set<std::string> seen_module_urls;
     std::vector<Node*> onload_links;
 
     std::function<void(Node*)> walk = [&](Node* node) {
@@ -375,18 +387,23 @@ void Browser::run_scripts(Node* root) {
                 if (rel.find("stylesheet") != std::string::npos) onload_links.push_back(node);
             } else if (node->tag == "script") {
                 std::string_view type = node->attr("type");
+                bool is_mod = ascii_ieq(type, "module");
                 bool is_js = type.empty() || ascii_ieq(type, "text/javascript") ||
-                             ascii_ieq(type, "application/javascript") || ascii_ieq(type, "module");
+                             ascii_ieq(type, "application/javascript") || is_mod;
                 if (is_js) {
                     if (node->has_attr("src")) {
                         Url su = Url::resolve(_current_url, node->attr("src"));
-                        if (su.valid && !is_tracker_host(su.host) && ext_urls.size() < 24) {
-                            slots.push_back({false, su.str()});
-                            ext_urls.push_back(su);
+                        std::string ustr = su.str();
+                        if (su.valid && !is_tracker_host(su.host) && ext_urls.size() < 96) {
+                            // HTML5 §4.12.1.1 Module Map: deduplicate module script URLs
+                            if (!is_mod || seen_module_urls.insert(ustr).second) {
+                                slots.push_back({false, is_mod, ustr, ustr});
+                                ext_urls.push_back(su);
+                            }
                         }
                     } else {
                         std::string code = node->text_content();
-                        if (!trim_view(code).empty()) slots.push_back({true, std::move(code)});
+                        if (!trim_view(code).empty()) slots.push_back({true, is_mod, std::move(code), _current_url.str()});
                     }
                 }
             }
@@ -410,7 +427,10 @@ void Browser::run_scripts(Node* root) {
         }
         if (code.empty()) continue;
         std::string err;
-        if (!_js.eval(code, nullptr, &err) && !err.empty()) {
+        bool ok = slot.is_module
+            ? _js.eval_module(code, slot.url, nullptr, &err)
+            : _js.eval(code, nullptr, &err);
+        if (!ok && !err.empty()) {
             std::fprintf(stderr, "[js] %s\n", err.c_str());
         }
     }

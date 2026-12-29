@@ -93,10 +93,64 @@ struct LayoutCtx {
         return st.position == Position::Absolute || st.position == Position::Fixed;
     }
 
-    // Collect children flattening `display: contents` wrappers
+    static bool has_renderable_shadow(const Node* n) {
+        if (!n || !n->shadow_root) return false;
+        for (const auto& ch : n->shadow_root->children) {
+            if (ch->is_element() && ch->tag != "style" && ch->tag != "script" && ch->tag != "template")
+                return true;
+            if (ch->is_text() && !trim_view(ch->text).empty()) return true;
+        }
+        return false;
+    }
+
+    static const Node* enclosing_shadow_host(const Node* n) {
+        for (const Node* p = n; p; p = p->parent)
+            if (p->shadow_host) return p->shadow_host;
+        return nullptr;
+    }
+
+    void expand_slot(const Node* slot_node, std::vector<const Node*>& out, int depth = 0) const {
+        if (!slot_node || depth > 8) return;
+        const Node* host = enclosing_shadow_host(slot_node);
+        if (!host) {
+            collect_flow_children(slot_node, out);
+            return;
+        }
+        std::string_view sname = slot_node->attr("name");
+        bool matched_any = false;
+        for (const auto& lc : host->children) {
+            if (lc->type == NodeType::Comment) continue;
+            if (lc->is_element()) {
+                if (lc->attr("slot") != sname) continue;
+                matched_any = true;
+                if (lc->tag == "slot") {
+                    expand_slot(lc.get(), out, depth + 1);
+                    continue;
+                }
+                const auto& lst = style_of(lc.get());
+                if (lst.display == Display::None) continue;
+                if (lst.display == Display::Contents) {
+                    collect_flow_children(lc.get(), out);
+                    continue;
+                }
+                out.push_back(lc.get());
+            } else if (lc->is_text() && sname.empty()) {
+                if (!trim_view(lc->text).empty()) matched_any = true;
+                out.push_back(lc.get());
+            }
+        }
+        if (!matched_any) collect_flow_children(slot_node, out);
+    }
+
+    // Collect children flattening `display: contents` wrappers and Shadow DOM `<slot>` distribution
     void collect_flow_children(const Node* parent, std::vector<const Node*>& out) const {
-        for (const auto& ch : parent->children) {
+        const auto& children = has_renderable_shadow(parent) ? parent->shadow_root->children : parent->children;
+        for (const auto& ch : children) {
             if (ch->type == NodeType::Comment) continue;
+            if (ch->is_element() && ch->tag == "slot") {
+                expand_slot(ch.get(), out, 0);
+                continue;
+            }
             if (ch->is_element()) {
                 const auto& cst = style_of(ch.get());
                 if (cst.display == Display::None) continue;
@@ -147,14 +201,16 @@ struct LayoutCtx {
         const auto& st = style_of(node);
         if (st.display != Display::Inline) return false;
         if (st.overflow != Overflow::Visible && !st.height.is_auto()) return true;
-        for (const auto& ch : node->children) {
+        std::vector<const Node*> chs;
+        collect_flow_children(node, chs);
+        for (const Node* ch : chs) {
             if (!ch->is_element()) continue;
-            const auto& cst = style_of(ch.get());
+            const auto& cst = style_of(ch);
             if (cst.display == Display::None) continue;
             if (is_block_level(cst.display) || is_out_of_flow(cst) || cst.float_mode != FloatMode::None)
                 return true;
             if (cst.display == Display::Contents || cst.display == Display::Inline) {
-                if (inline_has_block_descendant(ch.get(), depth + 1)) return true;
+                if (inline_has_block_descendant(ch, depth + 1)) return true;
             }
         }
         return false;
@@ -203,7 +259,7 @@ struct LayoutCtx {
         float pad_x = 0, pad_y = 0;
     };
 
-    void collect_inline_pieces(const Node* node, std::vector<InlinePiece>& out, float avail_w) {
+    void collect_inline_pieces(const Node* node, std::vector<InlinePiece>& out, float avail_w, float containing_h) {
         if (!node) return;
         const auto& st = style_of(node);
         if (st.display == Display::None) return;
@@ -238,7 +294,7 @@ struct LayoutCtx {
             st.display == Display::InlineGrid ||
             node->tag == "img" || node->tag == "svg" || node->tag == "video" ||
             node->tag == "button" || node->tag == "input" || node->tag == "select" || node->tag == "textarea") {
-            auto ib = layout_element(node, avail_w, -1.0f, 0.0f, 0.0f, true);
+            auto ib = layout_element(node, avail_w, containing_h, 0.0f, 0.0f, true);
             if (ib) {
                 InlinePiece p;
                 p.node = node;
@@ -252,8 +308,10 @@ struct LayoutCtx {
 
         bool styled_inline = (!st.background.transparent() || !st.padding.left.is_auto());
         size_t before = out.size();
-        for (const auto& ch : node->children)
-            collect_inline_pieces(ch.get(), out, avail_w);
+        std::vector<const Node*> chs;
+        collect_flow_children(node, chs);
+        for (const Node* ch : chs)
+            collect_inline_pieces(ch, out, avail_w, containing_h);
         if (styled_inline) {
             float px = len(st.padding.left, avail_w, st.font_size);
             float py = len(st.padding.top, avail_w, st.font_size);
@@ -267,9 +325,9 @@ struct LayoutCtx {
     }
 
     float layout_inline_group(LayoutBox& parent, const std::vector<const Node*>& nodes,
-                              float start_x, float start_y, float avail_w) {
+                              float start_x, float start_y, float avail_w, float containing_h = -1.0f) {
         std::vector<InlinePiece> pieces;
-        for (const Node* n : nodes) collect_inline_pieces(n, pieces, avail_w);
+        for (const Node* n : nodes) collect_inline_pieces(n, pieces, avail_w, containing_h);
         if (pieces.empty()) return 0.0f;
 
         // Ignore whitespace-only inline groups between block elements
@@ -441,16 +499,30 @@ struct LayoutCtx {
         float pad = std::max(0.0f, len(st.padding.left, max_w, st.font_size)) +
                     std::max(0.0f, len(st.padding.right, max_w, st.font_size)) +
                     st.border_left + st.border_right;
-        if (!st.width.is_auto()) {
+        if (!st.width.is_auto() && !st.width.is_intrinsic()) {
             float w = len(st.width, max_w, st.font_size);
             if (st.box_sizing == BoxSizing::ContentBox) w += pad;
+            if (!st.min_width.is_auto()) {
+                float mw = len(st.min_width, max_w, st.font_size);
+                if (st.box_sizing == BoxSizing::ContentBox) mw += pad;
+                w = std::max(w, mw);
+            }
             return std::clamp(w, 0.0f, max_w);
         }
         if (node->is_element() && (node->tag == "img" || node->tag == "video")) {
-            if (auto img = find_img_for(node)) return std::min(max_w, static_cast<float>(img->width) + pad);
-            float aw = 0;
-            if (node->has_attr("width") && parse_float(node->attr("width"), aw) && aw > 0) return std::min(max_w, aw + pad);
-            return 0.0f;
+            float iw = 0.0f, ih = 0.0f;
+            if (auto img = find_img_for(node)) {
+                iw = static_cast<float>(img->width);
+                ih = static_cast<float>(img->height);
+            } else {
+                if (node->has_attr("width")) parse_float(node->attr("width"), iw);
+                if (node->has_attr("height")) parse_float(node->attr("height"), ih);
+            }
+            if (has_definite_h(st.height, -1.0f) && iw > 0.0f && ih > 0.0f) {
+                float rh = len(st.height, 0.0f, st.font_size);
+                iw = rh * (iw / ih);
+            }
+            return iw > 0.0f ? std::min(max_w, iw + pad) : 0.0f;
         }
         if (node->is_element() && node->tag == "svg") {
             float sw = 0, sh = 0;
@@ -543,11 +615,29 @@ struct LayoutCtx {
             float npad = std::max(0.0f, len(nst.padding.left, max_w, nst.font_size)) +
                          std::max(0.0f, len(nst.padding.right, max_w, nst.font_size)) +
                          nst.border_left + nst.border_right;
-            if (!nst.width.is_auto() && nst.width.unit != Length::Unit::Percent && nst.width.unit != Length::Unit::Calc) {
+            if (!nst.width.is_auto() && nst.width.unit != Length::Unit::Percent && nst.width.unit != Length::Unit::Calc && !nst.width.is_intrinsic()) {
                 float nw = len(nst.width, max_w, nst.font_size);
                 if (nst.box_sizing == BoxSizing::ContentBox) nw += npad;
+                if (!nst.min_width.is_auto() && nst.min_width.unit != Length::Unit::Percent) {
+                    float mw = len(nst.min_width, max_w, nst.font_size);
+                    if (nst.box_sizing == BoxSizing::ContentBox) mw += npad;
+                    nw = std::max(nw, mw);
+                }
                 w += nw + nmar;
                 return;
+            }
+            if (!nst.min_width.is_auto() && nst.min_width.unit != Length::Unit::Percent && nst.min_width.unit != Length::Unit::Calc) {
+                float mw = len(nst.min_width, max_w, nst.font_size);
+                if (nst.box_sizing == BoxSizing::ContentBox) mw += npad;
+                if (mw > 0.0f) {
+                    float before_w = w;
+                    w += npad + nmar;
+                    std::vector<const Node*> chs;
+                    collect_flow_children(n, chs);
+                    for (const Node* ch : chs) measure_rec(ch);
+                    w = std::max(w, before_w + mw + nmar);
+                    return;
+                }
             }
             if (n->tag == "svg") {
                 float sw = 0, sh = 0;
@@ -567,9 +657,13 @@ struct LayoutCtx {
             }
             w += npad + nmar;
             if (nst.display == Display::InlineBlock || nst.display == Display::InlineFlex) w += 4.0f;
-            for (const auto& ch : n->children) measure_rec(ch.get());
+            std::vector<const Node*> chs;
+            collect_flow_children(n, chs);
+            for (const Node* ch : chs) measure_rec(ch);
         };
-        for (const auto& ch : node->children) measure_rec(ch.get());
+        std::vector<const Node*> root_chs;
+        collect_flow_children(node, root_chs);
+        for (const Node* ch : root_chs) measure_rec(ch);
         return std::min(max_w, w + pad + 4.0f);
     }
 
@@ -918,7 +1012,9 @@ struct LayoutCtx {
                 item_w += col_w[pl.col + c];
             }
             const auto& cst = style_of(pl.node);
-            bool shrink_x = (st.justify_items != AlignItems::Stretch && cst.width.is_auto());
+            bool is_rep = pl.node->is_element() && (pl.node->tag == "img" || pl.node->tag == "video" || pl.node->tag == "svg");
+            bool shrink_x = (st.justify_items != AlignItems::Stretch && cst.width.is_auto()) ||
+                            (cst.width.is_auto() && is_rep);
             pl.box = shrink_x
                 ? layout_element(pl.node, item_w, content_h, 0.0f, 0.0f, true)
                 : layout_element_fixed_w(pl.node, item_w, content_h, 0.0f, 0.0f);
@@ -1219,6 +1315,7 @@ struct LayoutCtx {
         const float horiz_pb = box->pad_l + box->pad_r + st.border_left + st.border_right;
         const float vert_pb = box->pad_t + box->pad_b + st.border_top + st.border_bottom;
 
+        const bool is_replaced = node->is_element() && (node->tag == "img" || node->tag == "video" || node->tag == "svg");
         if (force_border_w) {
             border_w = forced_width_clamp(containing_w, st, containing_w);
         } else if (st.width.is_intrinsic()) {
@@ -1226,6 +1323,26 @@ struct LayoutCtx {
         } else if (!st.width.is_auto()) {
             float w = len(st.width, containing_w, st.font_size);
             border_w = (st.box_sizing == BoxSizing::BorderBox) ? w : (w + horiz_pb);
+        } else if (is_replaced) {
+            // CSS 2.1 §10.3.4: block/replaced elements with `width: auto` use intrinsic width
+            // (or height * aspect ratio when height is definite), never stretching to containing_w.
+            float iw = 0.0f, ih = 0.0f;
+            if (node->tag == "svg") {
+                get_svg_intrinsic(node, iw, ih);
+            } else if (auto img = find_img_for(node)) {
+                iw = static_cast<float>(img->width);
+                ih = static_cast<float>(img->height);
+            } else {
+                if (node->has_attr("width")) parse_float(node->attr("width"), iw);
+                if (node->has_attr("height")) parse_float(node->attr("height"), ih);
+            }
+            if (has_definite_h(st.height, containing_h) && iw > 0.0f && ih > 0.0f) {
+                float rh = len(st.height, std::max(0.0f, containing_h), st.font_size);
+                if (st.box_sizing == BoxSizing::BorderBox) rh = std::max(0.0f, rh - vert_pb);
+                iw = rh * (iw / ih);
+            }
+            border_w = (iw > 0.0f) ? (iw + horiz_pb)
+                                   : (shrink_to_fit ? 0.0f : std::max(0.0f, containing_w - box->mar_l - box->mar_r));
         } else if (shrink_to_fit) {
             border_w = compute_intrinsic_width(node, std::max(0.0f, containing_w - box->mar_l - box->mar_r));
         } else {
@@ -1391,7 +1508,7 @@ struct LayoutCtx {
                 float lx = content_x, rx = content_x + content_w;
                 active_bounds(cur_y, lx, rx);
                 float avail = std::max(1.0f, rx - lx);
-                cur_y += layout_inline_group(*box, inline_batch, lx, cur_y, avail);
+                cur_y += layout_inline_group(*box, inline_batch, lx, cur_y, avail, child_ch);
                 inline_batch.clear();
             };
 
@@ -1610,6 +1727,9 @@ std::unique_ptr<LayoutBox> compute_layout(const Document& doc,
         if (!n) return;
         ctx.dom_order[n] = next_ord;
         next_ord += 2;
+        if (n->shadow_root) {
+            for (const auto& ch : n->shadow_root->children) assign_order(ch.get());
+        }
         for (const auto& ch : n->children) assign_order(ch.get());
     };
     assign_order(root_elem);

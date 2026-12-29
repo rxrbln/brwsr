@@ -10,6 +10,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -31,10 +32,17 @@ struct Node {
     Node* parent = nullptr;
     std::vector<std::unique_ptr<Node>> children;
 
-    // Interactive state flags
+    // Interactive & custom-element state flags
     bool hovered = false;
     bool active = false;
     bool focused = false;
+    bool custom_defined = false;
+
+    // Shadow DOM v1 & HTML <template> content (DOM Living Standard)
+    Node* shadow_host = nullptr; // non-null on a ShadowRoot node (points to its host element)
+    std::unique_ptr<Node> shadow_root;
+    std::unique_ptr<Node> template_content;
+    std::vector<std::string> shadow_css; // CSS text from shadowRoot.adoptedStyleSheets
 
     bool is_element() const { return type == NodeType::Element; }
     bool is_text() const { return type == NodeType::Text; }
@@ -70,8 +78,11 @@ struct Document {
     bool dirty_style = true;
     bool dirty_layout = true;
     bool dirty_paint = true;
+    std::unordered_set<std::string> defined_custom_elements;
 
     Document();
+
+    void define_custom_element(std::string_view tag);
 
     std::unique_ptr<Node> create_element(std::string_view tag);
     std::unique_ptr<Node> create_text(std::string_view text);

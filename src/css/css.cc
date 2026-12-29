@@ -167,6 +167,9 @@ bool parse_simple_selector(std::string_view s, size_t& pos, SimpleSelector& out)
                 out.pseudo_element = PseudoElement::Before;
             } else if (pname == "after") {
                 out.pseudo_element = PseudoElement::After;
+            } else if (pname.rfind("slotted(", 0) == 0 && pname.back() == ')') {
+                out.pseudo_element = PseudoElement::Slotted;
+                out.pseudos.push_back(std::move(pname));
             } else if (dbl || pname == "placeholder" || pname == "selection" ||
                        pname == "first-line" || pname == "first-letter" || pname == "marker") {
                 out.pseudo_element = PseudoElement::Other;
@@ -340,6 +343,16 @@ bool eval_media_feature(std::string_view cond, float vw, float vh) {
     if (toks.size() == 5 && toks[1].is_op && toks[3].is_op)
         return eval_cmp(toks[0].text, toks[1].text, toks[2].text) &&
                eval_cmp(toks[2].text, toks[3].text, toks[4].text);
+    // Media Queries L4 boolean context: (color), (hover), (inverted-colors), (monochrome), (grid)
+    if (toks.size() == 1 && !toks[0].is_op) {
+        std::string_view f = toks[0].text;
+        if (f == "inverted-colors" || f == "monochrome" || f == "grid" ||
+            f == "forced-colors" || f == "prefers-reduced-motion" || f == "prefers-contrast")
+            return false;
+        if (f == "color" || f == "hover" || f == "any-hover" || f == "pointer" ||
+            f == "any-pointer" || f == "scripting" || f == "width" || f == "height")
+            return true;
+    }
     return true;
 }
 
@@ -667,7 +680,8 @@ bool eval_an_plus_b(std::string_view expr, int idx) {
     return (diff % a == 0) && (diff / a >= 0);
 }
 
-bool match_simple(const Node* node, const SimpleSelector& ss, PseudoElement expected_pe = PseudoElement::None) {
+bool match_simple(const Node* node, const SimpleSelector& ss, PseudoElement expected_pe = PseudoElement::None,
+                  const Node* shadow_host = nullptr) {
     if (!node || !node->is_element()) return false;
     if (ss.pseudo_element != expected_pe) return false;
     if (!ss.tag.empty() && ss.tag != "*" && node->tag != ss.tag) return false;
@@ -738,10 +752,21 @@ bool match_simple(const Node* node, const SimpleSelector& ss, PseudoElement expe
         } else if (p == "enabled") {
             if (node->has_attr("disabled")) return false;
         } else if (p == "defined") {
-            // Standard HTML elements (no hyphen in tag) are always :defined
-            if (node->tag.find('-') != std::string::npos) return false;
+            // Standard HTML elements (no hyphen in tag) are always :defined;
+            // custom elements (containing '-') match :defined once registered via customElements.define().
+            if (node->tag.find('-') != std::string::npos && !node->custom_defined) return false;
         } else if (p == "scope") {
             // Matches current element
+        } else if (p == "host") {
+            if (!shadow_host || node != shadow_host) return false;
+        } else if (p.rfind("host(", 0) == 0 && p.back() == ')') {
+            if (!shadow_host || node != shadow_host) return false;
+            auto inner = parse_selector_list(std::string_view(p).substr(5, p.size() - 6));
+            if (!matches_selector_list(node, inner)) return false;
+        } else if (p.rfind("slotted(", 0) == 0 && p.back() == ')') {
+            if (expected_pe != PseudoElement::Slotted) return false;
+            auto inner = parse_selector_list(std::string_view(p).substr(8, p.size() - 9));
+            if (!matches_selector_list(node, inner)) return false;
         } else if (p.rfind("dir(", 0) == 0 && p.back() == ')') {
             std::string_view d = trim_view(std::string_view(p).substr(4, p.size() - 5));
             bool is_rtl = false;
@@ -844,23 +869,32 @@ bool match_simple(const Node* node, const SimpleSelector& ss, PseudoElement expe
     return true;
 }
 
-bool match_from(const Node* node, const ComplexSelector& sel, size_t idx, PseudoElement expected_pe = PseudoElement::None) {
-    if (!match_simple(node, sel.parts[idx], expected_pe)) return false;
+bool match_from(const Node* node, const ComplexSelector& sel, size_t idx,
+                PseudoElement expected_pe = PseudoElement::None, const Node* shadow_host = nullptr) {
+    if (!match_simple(node, sel.parts[idx], expected_pe, shadow_host)) return false;
     if (idx == 0) return true;
+
+    auto shadow_parent = [](const Node* n) -> const Node* {
+        const Node* p = n ? n->parent : nullptr;
+        if (p && p->shadow_host) return p->shadow_host;
+        return p;
+    };
 
     Combinator comb = sel.combinators[idx - 1];
     switch (comb) {
-    case Combinator::Child:
-        return node->parent && match_from(node->parent, sel, idx - 1, PseudoElement::None);
+    case Combinator::Child: {
+        const Node* p = shadow_parent(node);
+        return p && match_from(p, sel, idx - 1, PseudoElement::None, shadow_host);
+    }
     case Combinator::Descendant:
-        for (const Node* p = node->parent; p; p = p->parent)
-            if (match_from(p, sel, idx - 1, PseudoElement::None)) return true;
+        for (const Node* p = shadow_parent(node); p; p = shadow_parent(p))
+            if (match_from(p, sel, idx - 1, PseudoElement::None, shadow_host)) return true;
         return false;
     case Combinator::Adjacent:
-        return node->prev_element_sibling() && match_from(node->prev_element_sibling(), sel, idx - 1, PseudoElement::None);
+        return node->prev_element_sibling() && match_from(node->prev_element_sibling(), sel, idx - 1, PseudoElement::None, shadow_host);
     case Combinator::Sibling:
         for (const Node* s = node->prev_element_sibling(); s; s = s->prev_element_sibling())
-            if (match_from(s, sel, idx - 1, PseudoElement::None)) return true;
+            if (match_from(s, sel, idx - 1, PseudoElement::None, shadow_host)) return true;
         return false;
     case Combinator::None:
         return false;
@@ -986,6 +1020,11 @@ bool matches_selector(const Node* node, const ComplexSelector& sel) {
 bool matches_selector_pseudo(const Node* node, const ComplexSelector& sel, PseudoElement pe) {
     if (sel.parts.empty()) return false;
     return match_from(node, sel, sel.parts.size() - 1, pe);
+}
+
+bool matches_selector_in_shadow(const Node* node, const ComplexSelector& sel, const Node* shadow_host, PseudoElement pe) {
+    if (sel.parts.empty()) return false;
+    return match_from(node, sel, sel.parts.size() - 1, pe, shadow_host);
 }
 
 bool matches_selector_list(const Node* node, const std::vector<ComplexSelector>& sels) {

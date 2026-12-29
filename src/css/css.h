@@ -37,6 +37,7 @@ enum class PseudoElement : uint8_t {
     None,
     Before,
     After,
+    Slotted,
     Other,
 };
 
@@ -86,6 +87,8 @@ std::vector<ComplexSelector> parse_selector_list(std::string_view input);
 
 bool matches_selector(const Node* node, const ComplexSelector& sel);
 bool matches_selector_pseudo(const Node* node, const ComplexSelector& sel, PseudoElement pe);
+bool matches_selector_in_shadow(const Node* node, const ComplexSelector& sel, const Node* shadow_host,
+                                PseudoElement pe = PseudoElement::None);
 bool matches_selector_list(const Node* node, const std::vector<ComplexSelector>& sels);
 Node* query_selector(Node* root, std::string_view selector);
 std::vector<Node*> query_selector_all(Node* root, std::string_view selector);

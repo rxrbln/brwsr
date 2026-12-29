@@ -456,7 +456,8 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, const std::strin
         st.list_marker = ascii_lower(val).find("none") == std::string::npos;
     } else if (prop == "box-sizing") {
         if (ascii_ieq(val, "border-box")) st.box_sizing = BoxSizing::BorderBox;
-        else if (ascii_ieq(val, "content-box")) st.box_sizing = BoxSizing::ContentBox;
+        else if (ascii_ieq(val, "content-box") || ascii_ieq(val, "initial")) st.box_sizing = BoxSizing::ContentBox;
+        else if (ascii_ieq(val, "inherit") && parent) st.box_sizing = parent->box_sizing;
     } else if (prop == "overflow" || prop == "overflow-x" || prop == "overflow-y") {
         auto toks = split_css_tokens(val);
         if (!toks.empty()) {
@@ -1045,12 +1046,34 @@ struct MatchedDecl {
     const Declaration* decl;
     uint8_t origin; // 0=UA, 1=author, 2=inline
     uint32_t specificity;
+    uint32_t sheet_idx;
     uint32_t order;
 };
 
+using ShadowSheetCache = std::unordered_map<std::string, Stylesheet>;
+
+void collect_shadow_styles(const Node* host, ShadowSheetCache& cache, float vw, float vh,
+                           std::vector<const Stylesheet*>& out_sheets) {
+    if (!host) return;
+    auto add_css = [&](const std::string& css) {
+        if (css.empty()) return;
+        auto it = cache.find(css);
+        if (it == cache.end()) it = cache.emplace(css, parse_css(css, vw, vh)).first;
+        out_sheets.push_back(&it->second);
+    };
+    if (host->shadow_root) {
+        for (const auto& ch : host->shadow_root->children) {
+            if (ch->is_element() && ch->tag == "style") add_css(ch->text_content());
+        }
+    }
+    for (const auto& css : host->shadow_css) add_css(css);
+}
+
 void compute_rec(const Node* node, const ComputedStyle* parent, float root_font,
                  const std::vector<const Stylesheet*>& sheets, StyleMap& out,
-                 float vw, float vh) {
+                 float vw, float vh, ShadowSheetCache& shadow_cache,
+                 const Node* shadow_host = nullptr,
+                 const std::vector<const Stylesheet*>* parent_shadow_sheets = nullptr) {
     ComputedStyle st;
     if (parent) {
         st.color = parent->color;
@@ -1069,10 +1092,63 @@ void compute_rec(const Node* node, const ComputedStyle* parent, float root_font,
         st.custom_props = parent->custom_props;
     }
 
+    std::vector<const Stylesheet*> own_shadow_sheets;
+    if (node->is_element() && (node->shadow_root || !node->shadow_css.empty())) {
+        collect_shadow_styles(node, shadow_cache, vw, vh, own_shadow_sheets);
+    }
+
     if (node->is_element()) {
         std::vector<MatchedDecl> matched;
         std::vector<MatchedDecl> matched_before;
         std::vector<MatchedDecl> matched_after;
+
+        // CSS Scoping L1 §3.1: `:host` / `:host(...)` rules inside the element's own shadow tree
+        // apply at author origin with lower cascade precedence than outer document author rules.
+        for (const Stylesheet* ssheet : own_shadow_sheets) {
+            for (const auto& rule : ssheet->rules) {
+                bool hit = false;
+                uint32_t best_spec = 0;
+                for (const auto& sel : rule.selectors) {
+                    if (sel.parts.empty() || sel.parts.back().pseudo_element != PseudoElement::None) continue;
+                    if (matches_selector_in_shadow(node, sel, node, PseudoElement::None)) {
+                        // Only rules targeting :host apply to the shadow host itself
+                        bool has_host = false;
+                        for (const auto& p : sel.parts.back().pseudos)
+                            if (p == "host" || p.rfind("host(", 0) == 0) { has_host = true; break; }
+                        if (has_host) {
+                            hit = true;
+                            best_spec = std::max(best_spec, sel.specificity.packed());
+                        }
+                    }
+                }
+                if (hit) {
+                    for (const auto& d : rule.declarations)
+                        matched.push_back({&d, 1, best_spec, 0u, rule.order});
+                }
+            }
+        }
+
+        // CSS Scoping L1 §3.2: `::slotted(...)` rules from the parent shadow host's shadow stylesheets
+        if (parent_shadow_sheets) {
+            for (const Stylesheet* ssheet : *parent_shadow_sheets) {
+                for (const auto& rule : ssheet->rules) {
+                    bool hit = false;
+                    uint32_t best_spec = 0;
+                    for (const auto& sel : rule.selectors) {
+                        if (sel.parts.empty() || sel.parts.back().pseudo_element != PseudoElement::Slotted) continue;
+                        if (matches_selector_in_shadow(node, sel, node->parent, PseudoElement::Slotted)) {
+                            hit = true;
+                            best_spec = std::max(best_spec, sel.specificity.packed());
+                        }
+                    }
+                    if (hit) {
+                        for (const auto& d : rule.declarations)
+                            matched.push_back({&d, 1, best_spec, 0u, rule.order});
+                    }
+                }
+            }
+        }
+
         for (size_t s_idx = 0; s_idx < sheets.size(); ++s_idx) {
             uint8_t origin = (s_idx == 0) ? 0 : 1;
             const auto& sheet = *sheets[s_idx];
@@ -1083,34 +1159,38 @@ void compute_rec(const Node* node, const ComputedStyle* parent, float root_font,
                     if (sel.parts.empty()) continue;
                     PseudoElement pe = sel.parts.back().pseudo_element;
                     if (pe == PseudoElement::None) {
-                        if (matches_selector(node, sel)) {
+                        if (shadow_host ? matches_selector_in_shadow(node, sel, shadow_host, PseudoElement::None)
+                                        : matches_selector(node, sel)) {
                             hit = true;
                             best_spec = std::max(best_spec, sel.specificity.packed());
                         }
                     } else if (pe == PseudoElement::Before) {
-                        if (matches_selector_pseudo(node, sel, PseudoElement::Before)) {
+                        if (shadow_host ? matches_selector_in_shadow(node, sel, shadow_host, PseudoElement::Before)
+                                        : matches_selector_pseudo(node, sel, PseudoElement::Before)) {
                             hit_b = true;
                             best_b = std::max(best_b, sel.specificity.packed());
                         }
                     } else if (pe == PseudoElement::After) {
-                        if (matches_selector_pseudo(node, sel, PseudoElement::After)) {
+                        if (shadow_host ? matches_selector_in_shadow(node, sel, shadow_host, PseudoElement::After)
+                                        : matches_selector_pseudo(node, sel, PseudoElement::After)) {
                             hit_a = true;
                             best_a = std::max(best_a, sel.specificity.packed());
                         }
                     }
                 }
+                uint32_t eff_sheet = static_cast<uint32_t>(s_idx + 1);
                 if (hit) {
                     for (const auto& d : rule.declarations)
-                        matched.push_back({&d, origin, best_spec, rule.order});
+                        matched.push_back({&d, origin, best_spec, eff_sheet, rule.order});
                 }
                 if (hit_b) {
                     for (const auto& d : rule.declarations)
-                        matched_before.push_back({&d, origin, best_b, rule.order});
+                        matched_before.push_back({&d, origin, best_b, eff_sheet, rule.order});
                 }
                 if (hit_a) {
                     for (const auto& d : rule.declarations) {
                         if (d.property == "clear" && !ascii_ieq(d.value, "none")) st.has_clearfix = true;
-                        matched_after.push_back({&d, origin, best_a, rule.order});
+                        matched_after.push_back({&d, origin, best_a, eff_sheet, rule.order});
                     }
                 }
             }
@@ -1120,7 +1200,7 @@ void compute_rec(const Node* node, const ComputedStyle* parent, float root_font,
         if (node->has_attr("style")) {
             inline_decls = parse_inline_style(node->attr("style"));
             for (const auto& d : inline_decls)
-                matched.push_back({&d, 2, 0xFFFFFFFFu, 0xFFFFFFFFu});
+                matched.push_back({&d, 2, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu});
         }
 
         auto sort_decls = [](std::vector<MatchedDecl>& v) {
@@ -1128,6 +1208,7 @@ void compute_rec(const Node* node, const ComputedStyle* parent, float root_font,
                 if (a.decl->important != b.decl->important) return !a.decl->important && b.decl->important;
                 if (a.origin != b.origin) return a.origin < b.origin;
                 if (a.specificity != b.specificity) return a.specificity < b.specificity;
+                if (a.sheet_idx != b.sheet_idx) return a.sheet_idx < b.sheet_idx;
                 return a.order < b.order;
             });
         };
@@ -1194,8 +1275,19 @@ void compute_rec(const Node* node, const ComputedStyle* parent, float root_font,
     auto [it, _] = out.emplace(node, std::move(st));
     const ComputedStyle* self_st = &it->second;
     if (self_st->display == Display::None) return; // skip subtree styling for display:none
+
+    if (node->shadow_root) {
+        std::vector<const Stylesheet*> scoped;
+        scoped.reserve(1 + own_shadow_sheets.size());
+        if (!sheets.empty()) scoped.push_back(sheets[0]); // UA stylesheet
+        for (const Stylesheet* ss : own_shadow_sheets) scoped.push_back(ss);
+        for (const auto& ch : node->shadow_root->children)
+            compute_rec(ch.get(), self_st, root_font, scoped, out, vw, vh, shadow_cache, node, nullptr);
+    }
+
+    const std::vector<const Stylesheet*>* child_slotted = own_shadow_sheets.empty() ? nullptr : &own_shadow_sheets;
     for (const auto& ch : node->children)
-        compute_rec(ch.get(), self_st, root_font, sheets, out, vw, vh);
+        compute_rec(ch.get(), self_st, root_font, sheets, out, vw, vh, shadow_cache, shadow_host, child_slotted);
 }
 
 } // namespace
@@ -1247,7 +1339,8 @@ StyleMap compute_styles(const Document& doc, const std::vector<Stylesheet>& auth
     for (const auto& s : author_sheets) all.push_back(&s);
 
     StyleMap out;
-    if (doc.root) compute_rec(doc.root.get(), nullptr, 16.0f, all, out, viewport_w, viewport_h);
+    ShadowSheetCache shadow_cache;
+    if (doc.root) compute_rec(doc.root.get(), nullptr, 16.0f, all, out, viewport_w, viewport_h, shadow_cache);
     return out;
 }
 

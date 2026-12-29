@@ -108,11 +108,11 @@ struct HtmlParser {
     void parse_comment() {
         pos += 4;
         size_t end = src.find("-->", pos);
-        if (end == std::string_view::npos) {
-            pos = src.size();
-            return;
+        size_t cend = (end == std::string_view::npos) ? src.size() : end;
+        if (!stack.empty()) {
+            stack.back()->append_child(doc.create_comment(src.substr(pos, cend - pos)));
         }
-        pos = end + 3;
+        pos = (end == std::string_view::npos) ? src.size() : (end + 3);
     }
 
     void skip_decl() {
@@ -121,7 +121,14 @@ struct HtmlParser {
     }
 
     void skip_pi() {
+        // HTML5 §13.2.5.42 Bogus comment state: `<?...>` emits a Comment node with data `?...`
+        ++pos; // '<'
+        size_t start = pos;
         size_t end = src.find('>', pos);
+        size_t cend = (end == std::string_view::npos) ? src.size() : end;
+        if (!stack.empty()) {
+            stack.back()->append_child(doc.create_comment(src.substr(start, cend - start)));
+        }
         pos = (end == std::string_view::npos) ? src.size() : (end + 1);
     }
 
