@@ -63,6 +63,8 @@ public:
 
 private:
     void collect_resources(Node* node);
+    void sync_stylesheets();
+    void collect_visible_images();
     void run_scripts(Node* node);
     void paint_chrome(DisplayList& dl);
     void clamp_scroll();
@@ -84,6 +86,7 @@ private:
 
     std::unique_ptr<Document> _doc;
     std::vector<Stylesheet> _author_sheets;
+    std::vector<std::string> _loaded_sheet_keys;
     StyleMap _styles;
     ImageCache _images;
     std::unique_ptr<LayoutBox> _layout;

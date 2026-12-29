@@ -33,13 +33,20 @@ struct AttrMatcher {
     bool case_insensitive = false;
 };
 
+enum class PseudoElement : uint8_t {
+    None,
+    Before,
+    After,
+    Other,
+};
+
 struct SimpleSelector {
     std::string tag; // empty or "*" matches any
     std::string id;
     std::vector<std::string> classes;
     std::vector<AttrMatcher> attrs;
     std::vector<std::string> pseudos;
-    bool has_pseudo_element = false; // ::before, ::after, etc.
+    PseudoElement pseudo_element = PseudoElement::None;
 };
 
 enum class Combinator : uint8_t {
@@ -78,6 +85,7 @@ std::vector<Declaration> parse_inline_style(std::string_view decls);
 std::vector<ComplexSelector> parse_selector_list(std::string_view input);
 
 bool matches_selector(const Node* node, const ComplexSelector& sel);
+bool matches_selector_pseudo(const Node* node, const ComplexSelector& sel, PseudoElement pe);
 bool matches_selector_list(const Node* node, const std::vector<ComplexSelector>& sels);
 Node* query_selector(Node* root, std::string_view selector);
 std::vector<Node*> query_selector_all(Node* root, std::string_view selector);

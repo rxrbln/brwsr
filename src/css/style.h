@@ -9,6 +9,7 @@
 #include "html/dom.h"
 
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -24,6 +25,7 @@ enum class Display : uint8_t {
     Flex,
     InlineFlex,
     Grid,
+    InlineGrid,
     Table,
     TableRow,
     TableCell,
@@ -44,30 +46,35 @@ enum class WhiteSpace : uint8_t { Normal, NoWrap, Pre, PreWrap };
 enum class Overflow : uint8_t { Visible, Hidden, Scroll, Auto };
 enum class FontFamily : uint8_t { Sans, Serif, Mono };
 enum class ObjectFit : uint8_t { Fill, Cover, Contain };
+enum class BgSize : uint8_t { Auto, Cover, Contain, Explicit };
+enum class BgRepeat : uint8_t { Repeat, NoRepeat, RepeatX, RepeatY };
 
 struct Length {
-    enum class Unit : uint8_t { Auto, Px, Percent, Em, Rem, Vw, Vh, Fr, Calc };
+    enum class Unit : uint8_t { Auto, Px, Percent, Em, Rem, Vw, Vh, Fr, Calc, MaxContent };
     float value = 0.0f;
     float calc_pct = 0.0f; // for calc(pct% + px)
     Unit  unit = Unit::Auto;
 
     bool is_auto() const { return unit == Unit::Auto; }
+    bool is_intrinsic() const { return unit == Unit::MaxContent; }
     static Length px(float v) { return {v, 0.0f, Unit::Px}; }
     static Length pct(float v) { return {v, 0.0f, Unit::Percent}; }
     static Length auto_len() { return {0.0f, 0.0f, Unit::Auto}; }
+    static Length max_content() { return {0.0f, 0.0f, Unit::MaxContent}; }
     static Length calc(float pct_v, float px_v) { return {px_v, pct_v, Unit::Calc}; }
 
     float resolve(float ref_px, float font_px, float root_font_px, float vw, float vh) const {
         switch (unit) {
-        case Unit::Auto:    return 0.0f;
-        case Unit::Px:      return value;
-        case Unit::Percent: return ref_px * (value * 0.01f);
-        case Unit::Em:      return value * font_px;
-        case Unit::Rem:     return value * root_font_px;
-        case Unit::Vw:      return vw * (value * 0.01f);
-        case Unit::Vh:      return vh * (value * 0.01f);
-        case Unit::Fr:      return value;
-        case Unit::Calc:    return ref_px * (calc_pct * 0.01f) + value;
+        case Unit::Auto:       return 0.0f;
+        case Unit::MaxContent: return 0.0f;
+        case Unit::Px:         return value;
+        case Unit::Percent:    return ref_px * (value * 0.01f);
+        case Unit::Em:         return value * font_px;
+        case Unit::Rem:        return value * root_font_px;
+        case Unit::Vw:         return vw * (value * 0.01f);
+        case Unit::Vh:         return vh * (value * 0.01f);
+        case Unit::Fr:         return value;
+        case Unit::Calc:       return ref_px * (calc_pct * 0.01f) + value;
         }
         return 0.0f;
     }
@@ -93,10 +100,14 @@ struct ComputedStyle {
     ObjectFit object_fit = ObjectFit::Fill;
     bool      visible = true;      // visibility: visible vs hidden
     bool      visually_hidden = false; // clip: rect(0,0,0,0) / sr-only
+    bool      filter_invert = false;   // CSS filter: invert(1)
     bool      has_clearfix = false;    // ::after { clear: both }
     bool      list_marker = true;  // list-style-type != none
     int       z_index = 0;
+    bool      z_index_auto = true;
     float     aspect_ratio = 0.0f; // width / height, 0 = auto
+    bool      has_content = false;
+    std::string content;
 
     Length width = Length::auto_len();
     Length height = Length::auto_len();
@@ -126,6 +137,12 @@ struct ComputedStyle {
 
     Color       background = Color::clear();
     std::string background_image; // resolved URL from background-image: url(...)
+    BgSize      bg_size = BgSize::Auto;
+    Length      bg_size_w = Length::auto_len();
+    Length      bg_size_h = Length::auto_len();
+    BgRepeat    bg_repeat = BgRepeat::Repeat;
+    Length      bg_pos_x = Length::pct(0.0f);
+    Length      bg_pos_y = Length::pct(0.0f);
     Color       color = Color::rgb(17, 24, 39);
     Color       svg_fill = Color::clear(); // CSS `fill` for SVG (clear = use color/currentColor)
     float       opacity = 1.0f;
@@ -148,6 +165,7 @@ struct ComputedStyle {
     FlexDir        flex_dir = FlexDir::Row;
     FlexWrap       flex_wrap = FlexWrap::NoWrap;
     JustifyContent justify_content = JustifyContent::FlexStart;
+    AlignItems     justify_items = AlignItems::Stretch;
     AlignItems     align_items = AlignItems::Stretch;
     AlignItems     align_self = AlignItems::Auto;
     int            order = 0;
@@ -169,6 +187,10 @@ struct ComputedStyle {
 
     // Custom properties (inherited)
     std::unordered_map<std::string, std::string> custom_props;
+
+    // Generated pseudo-element styles (::before / ::after when content is set)
+    std::shared_ptr<ComputedStyle> before_style;
+    std::shared_ptr<ComputedStyle> after_style;
 };
 
 using StyleMap = std::unordered_map<const Node*, ComputedStyle>;

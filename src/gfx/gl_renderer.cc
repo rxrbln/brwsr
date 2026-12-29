@@ -257,7 +257,31 @@ struct GlRenderer::Impl {
         atlas_dirty = false;
     }
 
-    GLuint ensure_image_tex(Image& img) {
+    std::unordered_map<const Image*, GLuint> inverted_tex;
+
+    GLuint ensure_image_tex(Image& img, bool invert = false) {
+        if (invert) {
+            auto it = inverted_tex.find(&img);
+            if (it != inverted_tex.end()) return it->second;
+            std::vector<uint8_t> inv(img.rgba.size());
+            for (size_t i = 0; i + 3 < img.rgba.size(); i += 4) {
+                inv[i + 0] = static_cast<uint8_t>(255u - img.rgba[i + 0]);
+                inv[i + 1] = static_cast<uint8_t>(255u - img.rgba[i + 1]);
+                inv[i + 2] = static_cast<uint8_t>(255u - img.rgba[i + 2]);
+                inv[i + 3] = img.rgba[i + 3];
+            }
+            GLuint id = 0;
+            glGenTextures(1, &id);
+            glBindTexture(GL_TEXTURE_2D, id);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP);
+            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, img.width, img.height, 0,
+                         GL_RGBA, GL_UNSIGNED_BYTE, inv.data());
+            inverted_tex[&img] = id;
+            return id;
+        }
         if (img.gl_tex_id != 0) return img.gl_tex_id;
         GLuint id = 0;
         glGenTextures(1, &id);
@@ -468,7 +492,7 @@ struct GlRenderer::Impl {
                 Rect r{cmd.rect.x, cmd.rect.y + shift_y, cmd.rect.w, cmd.rect.h};
                 if (r.y + r.h <= clip.y || r.y >= clip.y + clip.h) break;
                 if (!cmd.image || !cmd.image->valid()) break;
-                GLuint tex = ensure_image_tex(*cmd.image);
+                GLuint tex = ensure_image_tex(*cmd.image, cmd.filter_invert);
                 float u0 = 0.0f, v0 = 0.0f, u1 = 1.0f, v1 = 1.0f;
                 float src_ar = static_cast<float>(cmd.image->width) / static_cast<float>(std::max(1, cmd.image->height));
                 float dst_ar = r.w / std::max(0.001f, r.h);

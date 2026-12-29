@@ -329,7 +329,10 @@ void draw_image(uint8_t* fb, int w, const IClip& clip, const DrawCmd& cmd, float
             } else {
                 sa = div255(static_cast<uint32_t>(s[3]) * op_u8 + 127u);
             }
-            blend_px(dst, s[0], s[1], s[2], sa);
+            if (cmd.filter_invert)
+                blend_px(dst, static_cast<uint8_t>(255u - s[0]), static_cast<uint8_t>(255u - s[1]), static_cast<uint8_t>(255u - s[2]), sa);
+            else
+                blend_px(dst, s[0], s[1], s[2], sa);
         }
     }
 }

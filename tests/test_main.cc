@@ -561,6 +561,90 @@ void test_tiled_scroll_and_blending() {
     CHECK(b.tile_cache().tile_count() <= brwsr::TileCache::kMaxTiles);
 }
 
+void test_modern_web_standards() {
+    // 1. CSS @supports, @container, MQ4 range, recursive CSS Nesting, :lang(), :has(), ::before aspect-ratio spacer
+    auto doc = brwsr::parse_html(
+        "<html lang='en-US'><body>"
+        "<div id='card' class='box'><span class='badge'>Hi</span></div>"
+        "<div id='thumb'></div>"
+        "</body></html>");
+    auto sheet = brwsr::parse_css(
+        "@supports (display: grid) { .box { padding: 10px; } }"
+        "@supports (display: subgrid) { .box { padding: 99px; } }"
+        "@container (min-width: 600px) { .box { margin-top: 12px; } }"
+        "@container (max-width: 500px) { .box { margin-top: 99px; } }"
+        "@media (600px <= width <= 1600px) { .box { width: 200px; } }"
+        ".box { &:has(> .badge):lang(en) { background: #10b981; } }"
+        "#thumb { width: 160px; } #thumb::before { content: ''; display: block; width: 100%; padding-top: 56.25%; background: #e5e7eb; }",
+        1280.0f, 800.0f);
+    auto styles = brwsr::compute_styles(*doc, {sheet}, 1280.0f, 800.0f);
+    auto* card = doc->get_element_by_id("card");
+    auto* thumb = doc->get_element_by_id("thumb");
+    CHECK(card && thumb);
+    CHECK(styles[card].padding.top.value == 10.0f);
+    CHECK(styles[card].margin.top.value == 12.0f);
+    CHECK(styles[card].width.value == 200.0f);
+    CHECK(styles[card].background == brwsr::Color::rgb(0x10, 0xb9, 0x81));
+    CHECK(styles[thumb].before_style && styles[thumb].before_style->has_content);
+
+    brwsr::FontEngine fe;
+    brwsr::ImageCache ic;
+    auto layout = brwsr::compute_layout(*doc, styles, fe, ic, 1280.0f, 800.0f);
+    CHECK(layout != nullptr);
+    const brwsr::LayoutBox* thumb_box = nullptr;
+    std::function<void(const brwsr::LayoutBox*)> find_thumb = [&](const brwsr::LayoutBox* b) {
+        if (!b) return;
+        if (b->node == thumb) { thumb_box = b; return; }
+        for (const auto& c : b->children) find_thumb(c.get());
+    };
+    find_thumb(layout.get());
+    CHECK(thumb_box && std::fabs(thumb_box->border_box.h - 90.0f) < 1.0f); // 160 * 56.25% = 90px
+
+    // 2. CSS 2.1 Appendix E stacking order + post-layout transform: translate(-50%) + <noscript> inertness
+    brwsr::Browser b(200, 200, true);
+    CHECK(b.load_html(
+        "<html><head><style>"
+        "body{margin:0;}"
+        "#bg{position:absolute;top:0;left:0;right:0;min-height:100%;background:#ffffff;}"
+        "#fg{position:relative;z-index:0;height:80px;background:#ef4444;}"
+        "#center{position:absolute;top:100px;left:50%;width:40px;height:40px;transform:translate(-50%);background:#2563eb;}"
+        "</style><noscript><style>#fg{display:none!important;}</style></noscript></head>"
+        "<body><div id='bg'></div><div id='fg'></div><div id='center'></div></body></html>",
+        brwsr::Url::parse("about:standards-test")));
+    b.render_software();
+    const uint8_t* px = b.software_renderer().pixels();
+    // #fg (DOM #2, z:0) must paint ABOVE #bg (DOM #1, position:absolute, white) & ignore <noscript>
+    CHECK(px[(40 * 200 + 100) * 4 + 0] == 0xef && px[(40 * 200 + 100) * 4 + 1] == 0x44);
+    // #center (left:50% = 100, translate(-50%) = -20 -> x in [80, 120)): blue at x=90, white at x=125
+    CHECK(px[(120 * 200 + 90) * 4 + 2] == 0xeb);
+    CHECK(px[(120 * 200 + 125) * 4 + 0] == 0xff && px[(120 * 200 + 125) * 4 + 2] == 0xff);
+
+    // 3. JS Web Standards (when rivr JS is enabled)
+    brwsr::JsEngine js;
+    if (js.available()) {
+        auto jdoc = brwsr::parse_html(
+            "<html><head><link id='ss' rel='stylesheet' media='print' href='about:blank'></head>"
+            "<body><div id='host'><span>A</span></div><canvas id='c' width='64' height='32'></canvas></body></html>");
+        js.attach(jdoc.get(), "https://example.com/", 1280, 800);
+        std::string res;
+        CHECK(js.eval(
+            "(function(){"
+            "  var origRE = globalThis.RegExp;"
+            "  delete globalThis.RegExp;"
+            "  Object.defineProperty(globalThis, 'RegExp', { value: origRE, writable: true, configurable: true });"
+            "  var reOk = new RegExp('^ok$').test('ok');"
+            "  var tw = document.createTreeWalker(document.getElementById('host'), NodeFilter.SHOW_ELEMENT);"
+            "  var twTag = tw.nextNode() ? tw.currentNode.tagName : '';"
+            "  var l = document.getElementById('ss'); var hasSheet = !!l.sheet; l.media = 'all';"
+            "  var sr = document.getElementById('host').attachShadow({mode:'open'});"
+            "  var ctx = document.getElementById('c').getContext('2d');"
+            "  var cssOk = CSS.supports('display', 'grid') && !CSS.supports('display', 'subgrid');"
+            "  return [reOk, twTag, hasSheet, l.media, !!sr, !!ctx && ctx.measureText('ab').width > 0, cssOk].join(',');"
+            "})();", &res));
+        CHECK(res == "true,SPAN,true,all,true,true,true");
+    }
+}
+
 } // namespace
 
 int main() {
@@ -578,6 +662,7 @@ int main() {
     test_js_dom_integration();
     test_headless_browser_render();
     test_tiled_scroll_and_blending();
+    test_modern_web_standards();
 
     std::printf("brwsr tests: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

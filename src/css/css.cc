@@ -6,6 +6,8 @@
 #include "core/str.h"
 
 #include <algorithm>
+#include <cmath>
+#include <functional>
 
 namespace brwsr {
 
@@ -161,11 +163,16 @@ bool parse_simple_selector(std::string_view s, size_t& pos, SimpleSelector& out)
                 }
                 pname.append(s.substr(open, pos - open));
             }
-            if (dbl || pname == "before" || pname == "after" || pname == "placeholder" ||
-                pname == "selection" || pname == "first-line" || pname == "first-letter" || pname == "marker") {
-                out.has_pseudo_element = true;
+            if (pname == "before") {
+                out.pseudo_element = PseudoElement::Before;
+            } else if (pname == "after") {
+                out.pseudo_element = PseudoElement::After;
+            } else if (dbl || pname == "placeholder" || pname == "selection" ||
+                       pname == "first-line" || pname == "first-letter" || pname == "marker") {
+                out.pseudo_element = PseudoElement::Other;
+            } else {
+                out.pseudos.push_back(std::move(pname));
             }
-            out.pseudos.push_back(std::move(pname));
             any = true;
         } else {
             break;
@@ -221,6 +228,121 @@ ComplexSelector parse_complex_selector(std::string_view raw) {
     return cs;
 }
 
+bool eval_media_feature(std::string_view cond, float vw, float vh) {
+    cond = trim_view(cond);
+    if (cond.empty()) return true;
+    while (cond.size() >= 2 && cond.front() == '(' && cond.back() == ')') {
+        int d = 0;
+        bool wraps = true;
+        for (size_t i = 0; i < cond.size(); ++i) {
+            if (cond[i] == '(') ++d;
+            else if (cond[i] == ')') --d;
+            if (d == 0 && i + 1 < cond.size()) { wraps = false; break; }
+        }
+        if (!wraps) break;
+        cond = trim_view(cond.substr(1, cond.size() - 2));
+    }
+
+    auto find_top_kw = [](std::string_view s, std::string_view kw) -> size_t {
+        int d = 0;
+        for (size_t i = 0; i + kw.size() <= s.size(); ++i) {
+            if (s[i] == '(') ++d;
+            else if (s[i] == ')' && d > 0) --d;
+            if (d == 0 && s.substr(i, kw.size()) == kw) return i;
+        }
+        return std::string_view::npos;
+    };
+    if (size_t p = find_top_kw(cond, " or "); p != std::string_view::npos)
+        return eval_media_feature(cond.substr(0, p), vw, vh) || eval_media_feature(cond.substr(p + 4), vw, vh);
+    if (size_t p = find_top_kw(cond, " and "); p != std::string_view::npos)
+        return eval_media_feature(cond.substr(0, p), vw, vh) && eval_media_feature(cond.substr(p + 5), vw, vh);
+    if (cond.size() > 4 && cond.substr(0, 4) == "not ")
+        return !eval_media_feature(cond.substr(4), vw, vh);
+
+    auto parse_mq_px = [](std::string_view v, float& px) -> bool {
+        v = trim_view(v);
+        if (!parse_float(v, px)) return false;
+        if (v.find("rem") != std::string_view::npos || v.find("em") != std::string_view::npos) px *= 16.0f;
+        return true;
+    };
+    auto parse_ratio = [](std::string_view v, float& out) -> bool {
+        v = trim_view(v);
+        size_t sl = v.find('/');
+        if (sl == std::string_view::npos) return parse_float(v, out) && out > 0.0f;
+        float a = 0.0f, b = 0.0f;
+        if (!parse_float(trim_view(v.substr(0, sl)), a) || !parse_float(trim_view(v.substr(sl + 1)), b) || b <= 0.0f)
+            return false;
+        out = a / b;
+        return true;
+    };
+
+    size_t colon = cond.find(':');
+    if (colon != std::string_view::npos) {
+        std::string_view feat = trim_view(cond.substr(0, colon));
+        std::string_view val = trim_view(cond.substr(colon + 1));
+        float px = 0.0f;
+        if (feat == "min-width" || feat == "min-inline-size") return !parse_mq_px(val, px) || vw >= px;
+        if (feat == "max-width" || feat == "max-inline-size") return !parse_mq_px(val, px) || vw <= px;
+        if (feat == "width" || feat == "inline-size") return !parse_mq_px(val, px) || std::fabs(vw - px) < 0.5f;
+        if (feat == "min-height" || feat == "min-block-size") return !parse_mq_px(val, px) || vh >= px;
+        if (feat == "max-height" || feat == "max-block-size") return !parse_mq_px(val, px) || vh <= px;
+        if (feat == "height" || feat == "block-size") return !parse_mq_px(val, px) || std::fabs(vh - px) < 0.5f;
+        if (feat == "min-aspect-ratio") { float r = 0; return !parse_ratio(val, r) || (vw / std::max(1.0f, vh)) >= r; }
+        if (feat == "max-aspect-ratio") { float r = 0; return !parse_ratio(val, r) || (vw / std::max(1.0f, vh)) <= r; }
+        if (feat == "prefers-color-scheme") return val == "light";
+        if (feat == "prefers-contrast") return val != "more" && val != "high" && val != "custom";
+        if (feat == "forced-colors") return val != "active";
+        if (feat == "prefers-reduced-motion") return val != "reduce";
+        if (feat == "hover" || feat == "any-hover") return val != "none";
+        if (feat == "pointer" || feat == "any-pointer") return val != "coarse" && val != "none";
+        if (feat == "orientation") {
+            bool landscape = vw >= vh;
+            if (val == "portrait") return !landscape;
+            if (val == "landscape") return landscape;
+        }
+        return true;
+    }
+
+    // Media Queries Level 4 range syntax: (width >= 768px), (768px <= width), (600px <= width < 1024px)
+    struct Tok { std::string_view text; bool is_op; };
+    std::vector<Tok> toks;
+    size_t i = 0, n = cond.size();
+    while (i < n) {
+        while (i < n && is_ascii_space(cond[i])) ++i;
+        if (i >= n) break;
+        if (cond[i] == '<' || cond[i] == '>' || cond[i] == '=') {
+            size_t s = i++;
+            if (i < n && cond[i] == '=') ++i;
+            toks.push_back({cond.substr(s, i - s), true});
+        } else {
+            size_t s = i;
+            while (i < n && !is_ascii_space(cond[i]) && cond[i] != '<' && cond[i] != '>' && cond[i] != '=') ++i;
+            toks.push_back({cond.substr(s, i - s), false});
+        }
+    }
+    auto eval_cmp = [&](std::string_view lhs, std::string_view op, std::string_view rhs) -> bool {
+        auto resolve_dim = [&](std::string_view t, float& out) -> bool {
+            if (t == "width" || t == "inline-size") { out = vw; return true; }
+            if (t == "height" || t == "block-size") { out = vh; return true; }
+            return parse_mq_px(t, out);
+        };
+        float a = 0.0f, b = 0.0f;
+        if (!resolve_dim(lhs, a) || !resolve_dim(rhs, b)) return true;
+        if (op == "<=") return a <= b;
+        if (op == ">=") return a >= b;
+        if (op == "<")  return a < b;
+        if (op == ">")  return a > b;
+        if (op == "=")  return std::fabs(a - b) < 0.5f;
+        return true;
+    };
+    if (toks.size() == 3 && toks[1].is_op)
+        return eval_cmp(toks[0].text, toks[1].text, toks[2].text);
+    if (toks.size() == 5 && toks[1].is_op && toks[3].is_op)
+        return eval_cmp(toks[0].text, toks[1].text, toks[2].text) &&
+               eval_cmp(toks[2].text, toks[3].text, toks[4].text);
+    return true;
+}
+
 bool eval_media_clause(std::string_view clause, float vw, float vh) {
     std::string low = ascii_lower(trim_view(clause));
     if (low.empty() || low == "all" || low == "screen") return true;
@@ -238,12 +360,6 @@ bool eval_media_clause(std::string_view clause, float vw, float vh) {
         if (mtype == "print" || mtype == "speech") result = false;
     }
 
-    auto parse_mq_px = [](std::string_view v, float& px) -> bool {
-        if (!parse_float(v, px)) return false;
-        if (v.find("rem") != std::string_view::npos || v.find("em") != std::string_view::npos) px *= 16.0f;
-        return true;
-    };
-
     size_t pos = 0;
     while (result && (pos = low.find('(', pos)) != std::string::npos) {
         int depth = 1;
@@ -255,57 +371,198 @@ bool eval_media_clause(std::string_view clause, float vw, float vh) {
         }
         std::string_view cond = trim_view(std::string_view(low).substr(pos + 1, end - pos - 2));
         pos = end;
+        if (!eval_media_feature(cond, vw, vh)) result = false;
+    }
+    return negate ? !result : result;
+}
 
-        size_t colon = cond.find(':');
-        if (colon != std::string_view::npos) {
-            std::string_view feat = trim_view(cond.substr(0, colon));
-            std::string_view val = trim_view(cond.substr(colon + 1));
-            float px = 0.0f;
-            if (feat == "min-width") { if (parse_mq_px(val, px) && vw < px) result = false; }
-            else if (feat == "max-width") { if (parse_mq_px(val, px) && vw > px) result = false; }
-            else if (feat == "min-height") { if (parse_mq_px(val, px) && vh < px) result = false; }
-            else if (feat == "max-height") { if (parse_mq_px(val, px) && vh > px) result = false; }
-            else if (feat == "prefers-color-scheme") { if (val != "light") result = false; }
-            else if (feat == "prefers-contrast") { if (val == "more" || val == "high" || val == "custom") result = false; }
-            else if (feat == "forced-colors") { if (val == "active") result = false; }
-            else if (feat == "prefers-reduced-motion") { if (val == "reduce") result = false; }
-            else if (feat == "hover") { if (val == "none") result = false; }
-            else if (feat == "pointer") { if (val == "coarse" || val == "none") result = false; }
-            else if (feat == "orientation") {
-                bool landscape = vw >= vh;
-                if (val == "portrait" && landscape) result = false;
-                if (val == "landscape" && !landscape) result = false;
+// CSS Conditional Rules L3: evaluate @supports accurately against supported features
+bool eval_supports_condition(std::string_view cond) {
+    std::string low = ascii_lower(trim_view(cond));
+    if (low.empty()) return false;
+    while (low.size() >= 2 && low.front() == '(' && low.back() == ')') {
+        int d = 0;
+        bool wraps = true;
+        for (size_t i = 0; i < low.size(); ++i) {
+            if (low[i] == '(') ++d;
+            else if (low[i] == ')') --d;
+            if (d == 0 && i + 1 < low.size()) { wraps = false; break; }
+        }
+        if (!wraps) break;
+        low = trim(std::string_view(low).substr(1, low.size() - 2));
+    }
+
+    auto find_top_kw = [](std::string_view s, std::string_view kw) -> size_t {
+        int d = 0;
+        for (size_t i = 0; i + kw.size() <= s.size(); ++i) {
+            if (s[i] == '(') ++d;
+            else if (s[i] == ')' && d > 0) --d;
+            if (d == 0 && s.substr(i, kw.size()) == kw) return i;
+        }
+        return std::string_view::npos;
+    };
+    if (size_t p = find_top_kw(low, " or "); p != std::string_view::npos)
+        return eval_supports_condition(std::string_view(low).substr(0, p)) ||
+               eval_supports_condition(std::string_view(low).substr(p + 4));
+    if (size_t p = find_top_kw(low, " and "); p != std::string_view::npos)
+        return eval_supports_condition(std::string_view(low).substr(0, p)) &&
+               eval_supports_condition(std::string_view(low).substr(p + 5));
+    if (low.rfind("not ", 0) == 0)
+        return !eval_supports_condition(std::string_view(low).substr(4));
+    if (low.rfind("selector(", 0) == 0 && low.back() == ')') {
+        auto sels = parse_selector_list(std::string_view(low).substr(9, low.size() - 10));
+        return !sels.empty();
+    }
+
+    size_t colon = low.find(':');
+    if (colon == std::string_view::npos) return false;
+    std::string_view prop = trim_view(std::string_view(low).substr(0, colon));
+    std::string_view val = trim_view(std::string_view(low).substr(colon + 1));
+    if (prop.empty() || val.empty()) return false;
+    if (prop.size() >= 2 && prop[0] == '-' && prop[1] == '-') return true;
+    if (prop.rfind("-webkit-", 0) == 0 || prop.rfind("-moz-", 0) == 0 || prop.rfind("-ms-", 0) == 0)
+        return false;
+    if (prop == "display") {
+        if (val == "subgrid" || val == "masonry" || val == "ruby") return false;
+        return val == "block" || val == "inline" || val == "inline-block" || val == "flex" ||
+               val == "inline-flex" || val == "grid" || val == "inline-grid" || val == "table" ||
+               val == "table-row" || val == "table-cell" || val == "list-item" || val == "contents" ||
+               val == "none" || val == "flow-root";
+    }
+    if (prop == "position")
+        return val == "static" || val == "relative" || val == "absolute" || val == "fixed" || val == "sticky";
+    if (prop == "backdrop-filter" || prop == "animation-timeline" || prop == "anchor-name" ||
+        prop == "position-anchor" || prop == "container-type" || prop == "container-name" ||
+        prop == "overflow-clip-margin" || prop == "text-wrap" || prop == "field-sizing")
+        return false;
+    if (val.find("color-mix(") != std::string_view::npos || val.find("oklch(") != std::string_view::npos ||
+        val.find("light-dark(") != std::string_view::npos || val.find("subgrid") != std::string_view::npos ||
+        val.find("anchor(") != std::string_view::npos)
+        return false;
+    return true;
+}
+
+// CSS Containment L3: evaluate @container size queries against viewport dimensions
+bool eval_container_query(std::string_view query, float vw, float vh) {
+    std::string low = ascii_lower(trim_view(query));
+    if (low.empty()) return true;
+    size_t lp = low.find('(');
+    if (lp == std::string::npos) return true;
+    std::string_view prefix = trim_view(std::string_view(low).substr(0, lp));
+    if (prefix.rfind("not", 0) == 0 && (prefix.size() == 3 || is_ascii_space(prefix[3])))
+        return eval_media_feature(low, vw, vh);
+    return eval_media_feature(std::string_view(low).substr(lp), vw, vh);
+}
+
+std::string expand_nested_selector(std::string_view parent_sel, std::string_view sub_sel) {
+    auto split_top = [](std::string_view s) {
+        std::vector<std::string_view> parts;
+        size_t start = 0;
+        int par = 0, brk = 0;
+        for (size_t i = 0; i <= s.size(); ++i) {
+            if (i < s.size()) {
+                char c = s[i];
+                if (c == '(') ++par; else if (c == ')' && par > 0) --par;
+                else if (c == '[') ++brk; else if (c == ']' && brk > 0) --brk;
             }
-        } else {
-            // Media Queries Level 4 range syntax: (width >= 768px), (width < 640px)
-            auto check_range = [&](std::string_view op, float& out_v) -> size_t {
-                size_t p = cond.find(op);
-                if (p == std::string_view::npos) return std::string_view::npos;
-                if (!parse_mq_px(trim_view(cond.substr(p + op.size())), out_v)) return std::string_view::npos;
-                return p;
-            };
-            float v = 0;
-            size_t p = std::string_view::npos;
-            if ((p = check_range(">=", v)) != std::string_view::npos) {
-                std::string_view lhs = trim_view(cond.substr(0, p));
-                if (lhs == "width" && vw < v) result = false;
-                else if (lhs == "height" && vh < v) result = false;
-            } else if ((p = check_range("<=", v)) != std::string_view::npos) {
-                std::string_view lhs = trim_view(cond.substr(0, p));
-                if (lhs == "width" && vw > v) result = false;
-                else if (lhs == "height" && vh > v) result = false;
-            } else if ((p = check_range(">", v)) != std::string_view::npos) {
-                std::string_view lhs = trim_view(cond.substr(0, p));
-                if (lhs == "width" && vw <= v) result = false;
-                else if (lhs == "height" && vh <= v) result = false;
-            } else if ((p = check_range("<", v)) != std::string_view::npos) {
-                std::string_view lhs = trim_view(cond.substr(0, p));
-                if (lhs == "width" && vw >= v) result = false;
-                else if (lhs == "height" && vh >= v) result = false;
+            if (i == s.size() || (s[i] == ',' && par == 0 && brk == 0)) {
+                std::string_view p = trim_view(s.substr(start, i - start));
+                if (!p.empty()) parts.push_back(p);
+                start = i + 1;
+            }
+        }
+        return parts;
+    };
+    auto parents = split_top(parent_sel);
+    auto subs = split_top(sub_sel);
+    std::string out;
+    for (auto p : parents) {
+        for (auto s : subs) {
+            if (!out.empty()) out += ", ";
+            if (s.find('&') != std::string_view::npos) {
+                for (char c : s) {
+                    if (c == '&') out.append(p);
+                    else out.push_back(c);
+                }
+            } else {
+                out.append(p);
+                out.push_back(' ');
+                out.append(s);
             }
         }
     }
-    return negate ? !result : result;
+    return out;
+}
+
+void parse_style_block(std::string_view sel_text, std::string_view decl_text,
+                       Stylesheet& sheet, uint32_t& order, float vw, float vh, int depth) {
+    if (depth > 8) return;
+    std::string flat_decls;
+    std::vector<std::pair<std::string, std::string>> nested_rules;
+    if (decl_text.find('{') == std::string_view::npos) {
+        flat_decls = std::string(decl_text);
+    } else {
+        size_t p = 0, dn = decl_text.size();
+        while (p < dn) {
+            while (p < dn && (is_ascii_space(decl_text[p]) || decl_text[p] == ';')) ++p;
+            if (p >= dn) break;
+            size_t seg_s = p;
+            int par = 0;
+            char nq = 0;
+            while (p < dn) {
+                char c = decl_text[p];
+                if (nq) { if (c == '\\' && p + 1 < dn) ++p; else if (c == nq) nq = 0; }
+                else if (c == '\\' && p + 1 < dn) ++p;
+                else if (c == '"' || c == '\'') nq = c;
+                else if (c == '(') ++par;
+                else if (c == ')' && par > 0) --par;
+                else if (par == 0 && (c == ';' || c == '{')) break;
+                ++p;
+            }
+            if (p < dn && decl_text[p] == '{') {
+                std::string_view nsel = trim_view(decl_text.substr(seg_s, p - seg_s));
+                ++p;
+                size_t nb_s = p;
+                int nbd = 1;
+                char bq = 0;
+                while (p < dn && nbd > 0) {
+                    char c = decl_text[p++];
+                    if (bq) { if (c == '\\' && p < dn) ++p; else if (c == bq) bq = 0; }
+                    else if (c == '\\' && p < dn) ++p;
+                    else if (c == '"' || c == '\'') bq = c;
+                    else if (c == '{') ++nbd;
+                    else if (c == '}') --nbd;
+                }
+                std::string_view nbody = decl_text.substr(nb_s, (p > nb_s ? p - nb_s - 1 : 0));
+                if (!nsel.empty() && nsel[0] != '@') {
+                    nested_rules.emplace_back(expand_nested_selector(sel_text, nsel), std::string(nbody));
+                } else if (ascii_istarts_with(nsel, "@media")) {
+                    if (eval_media_query(nsel.substr(6), vw, vh))
+                        nested_rules.emplace_back(std::string(sel_text), std::string(nbody));
+                } else if (ascii_istarts_with(nsel, "@supports")) {
+                    if (eval_supports_condition(nsel.substr(9)))
+                        nested_rules.emplace_back(std::string(sel_text), std::string(nbody));
+                } else if (ascii_istarts_with(nsel, "@container")) {
+                    if (eval_container_query(nsel.substr(10), vw, vh))
+                        nested_rules.emplace_back(std::string(sel_text), std::string(nbody));
+                }
+            } else {
+                flat_decls.append(decl_text.substr(seg_s, p - seg_s));
+                flat_decls.push_back(';');
+                if (p < dn) ++p;
+            }
+        }
+    }
+
+    StyleRule rule;
+    rule.selectors = parse_selector_list(sel_text);
+    rule.declarations = parse_inline_style(flat_decls);
+    rule.order = order++;
+    if (!rule.selectors.empty() && !rule.declarations.empty())
+        sheet.rules.push_back(std::move(rule));
+
+    for (const auto& nr : nested_rules)
+        parse_style_block(nr.first, nr.second, sheet, order, vw, vh, depth + 1);
 }
 
 void parse_rules_into(std::string_view s, Stylesheet& sheet, uint32_t& order, float vw, float vh, int depth = 0) {
@@ -345,11 +602,14 @@ void parse_rules_into(std::string_view s, Stylesheet& sheet, uint32_t& order, fl
             if (ascii_istarts_with(prelude, "@media")) {
                 if (eval_media_query(prelude.substr(6), vw, vh))
                     parse_rules_into(body, sheet, order, vw, vh, depth + 1);
-            } else if (ascii_istarts_with(prelude, "@layer") ||
-                       ascii_istarts_with(prelude, "@supports") ||
-                       ascii_istarts_with(prelude, "@container")) {
-                // Unwrap modern @layer / @supports / @container blocks
+            } else if (ascii_istarts_with(prelude, "@layer")) {
                 parse_rules_into(body, sheet, order, vw, vh, depth + 1);
+            } else if (ascii_istarts_with(prelude, "@supports")) {
+                if (eval_supports_condition(prelude.substr(9)))
+                    parse_rules_into(body, sheet, order, vw, vh, depth + 1);
+            } else if (ascii_istarts_with(prelude, "@container")) {
+                if (eval_container_query(prelude.substr(10), vw, vh))
+                    parse_rules_into(body, sheet, order, vw, vh, depth + 1);
             }
             continue;
         }
@@ -372,92 +632,14 @@ void parse_rules_into(std::string_view s, Stylesheet& sheet, uint32_t& order, fl
         q = 0;
         while (i < n && bd > 0) {
             char c = s[i++];
-            if (q) { if (c == '\\' && i < n) ++i; else if (c == q) q = 0; }
+            if (q) { if (c == '\\' && i + 1 < n) ++i; else if (c == q) q = 0; }
             else if (c == '\\' && i < n) ++i;
             else if (c == '"' || c == '\'') q = c;
             else if (c == '{') ++bd;
             else if (c == '}') --bd;
         }
         std::string_view decl_text = s.substr(body_start, (i > body_start ? i - body_start - 1 : 0));
-
-        // Filter out nested sub-blocks inside declarations cleanly (basic CSS Nesting support)
-        std::string flat_decls;
-        std::vector<std::pair<std::string, std::string>> nested_rules;
-        if (decl_text.find('{') == std::string_view::npos) {
-            flat_decls = std::string(decl_text);
-        } else {
-            size_t p = 0, dn = decl_text.size();
-            while (p < dn) {
-                while (p < dn && (is_ascii_space(decl_text[p]) || decl_text[p] == ';')) ++p;
-                if (p >= dn) break;
-                size_t seg_s = p;
-                int par = 0;
-                char nq = 0;
-                while (p < dn) {
-                    char c = decl_text[p];
-                    if (nq) { if (c == '\\' && p + 1 < dn) ++p; else if (c == nq) nq = 0; }
-                    else if (c == '\\' && p + 1 < dn) ++p;
-                    else if (c == '"' || c == '\'') nq = c;
-                    else if (c == '(') ++par;
-                    else if (c == ')' && par > 0) --par;
-                    else if (par == 0 && (c == ';' || c == '{')) break;
-                    ++p;
-                }
-                if (p < dn && decl_text[p] == '{') {
-                    std::string_view nsel = trim_view(decl_text.substr(seg_s, p - seg_s));
-                    ++p;
-                    size_t nb_s = p;
-                    int nbd = 1;
-                    char bq = 0;
-                    while (p < dn && nbd > 0) {
-                        char c = decl_text[p++];
-                        if (bq) { if (c == '\\' && p < dn) ++p; else if (c == bq) bq = 0; }
-                        else if (c == '\\' && p < dn) ++p;
-                        else if (c == '"' || c == '\'') bq = c;
-                        else if (c == '{') ++nbd;
-                        else if (c == '}') --nbd;
-                    }
-                    std::string_view nbody = decl_text.substr(nb_s, (p > nb_s ? p - nb_s - 1 : 0));
-                    if (!nsel.empty() && nsel[0] != '@') {
-                        std::string parent_s = trim(sel_text);
-                        std::string sub(nsel);
-                        if (sub.find('&') != std::string::npos) {
-                            std::string rep;
-                            for (char ch : sub) {
-                                if (ch == '&') rep += parent_s;
-                                else rep.push_back(ch);
-                            }
-                            nested_rules.emplace_back(std::move(rep), std::string(nbody));
-                        } else {
-                            nested_rules.emplace_back(parent_s + " " + sub, std::string(nbody));
-                        }
-                    } else if (ascii_istarts_with(nsel, "@media") && eval_media_query(nsel.substr(6), vw, vh)) {
-                        flat_decls.append(nbody);
-                        flat_decls.push_back(';');
-                    }
-                } else {
-                    flat_decls.append(decl_text.substr(seg_s, p - seg_s));
-                    flat_decls.push_back(';');
-                    if (p < dn) ++p;
-                }
-            }
-        }
-
-        StyleRule rule;
-        rule.selectors = parse_selector_list(sel_text);
-        rule.declarations = parse_inline_style(flat_decls);
-        rule.order = order++;
-        if (!rule.selectors.empty() && !rule.declarations.empty())
-            sheet.rules.push_back(std::move(rule));
-
-        for (const auto& nr : nested_rules) {
-            StyleRule nrule;
-            nrule.selectors = parse_selector_list(nr.first);
-            nrule.declarations = parse_inline_style(nr.second);
-            nrule.order = order++;
-            if (!nrule.selectors.empty() && !nrule.declarations.empty())
-                sheet.rules.push_back(std::move(nrule));
-        }
+        parse_style_block(sel_text, decl_text, sheet, order, vw, vh, depth);
     }
 }
 
@@ -485,9 +667,9 @@ bool eval_an_plus_b(std::string_view expr, int idx) {
     return (diff % a == 0) && (diff / a >= 0);
 }
 
-bool match_simple(const Node* node, const SimpleSelector& ss) {
+bool match_simple(const Node* node, const SimpleSelector& ss, PseudoElement expected_pe = PseudoElement::None) {
     if (!node || !node->is_element()) return false;
-    if (ss.has_pseudo_element) return false;
+    if (ss.pseudo_element != expected_pe) return false;
     if (!ss.tag.empty() && ss.tag != "*" && node->tag != ss.tag) return false;
     if (!ss.id.empty() && node->id_attr() != ss.id) return false;
     for (const auto& cls : ss.classes)
@@ -571,6 +753,65 @@ bool match_simple(const Node* node, const SimpleSelector& ss) {
             }
             if (ascii_ieq(d, "rtl") && !is_rtl) return false;
             if (ascii_ieq(d, "ltr") && is_rtl) return false;
+        } else if (p.rfind("lang(", 0) == 0 && p.back() == ')') {
+            std::string target = ascii_lower(trim_view(std::string_view(p).substr(5, p.size() - 6)));
+            if (!target.empty() && (target.front() == '"' || target.front() == '\'')) target = target.substr(1, target.size() - 2);
+            std::string doc_lang;
+            for (const Node* cur = node; cur; cur = cur->parent) {
+                if (cur->is_element() && cur->has_attr("lang")) {
+                    doc_lang = ascii_lower(trim_view(cur->attr("lang")));
+                    break;
+                }
+            }
+            if (doc_lang.empty()) doc_lang = "en";
+            bool ok = (doc_lang == target) ||
+                      (doc_lang.size() > target.size() && doc_lang.compare(0, target.size(), target) == 0 && doc_lang[target.size()] == '-');
+            if (!ok) return false;
+        } else if (p.rfind("has(", 0) == 0 && p.back() == ')') {
+            std::string_view raw = trim_view(std::string_view(p).substr(4, p.size() - 5));
+            bool found = false;
+            size_t seg_s = 0;
+            int par = 0, brk = 0;
+            for (size_t i = 0; i <= raw.size() && !found; ++i) {
+                if (i < raw.size()) {
+                    char c = raw[i];
+                    if (c == '(') ++par; else if (c == ')' && par > 0) --par;
+                    else if (c == '[') ++brk; else if (c == ']' && brk > 0) --brk;
+                }
+                if (i == raw.size() || (raw[i] == ',' && par == 0 && brk == 0)) {
+                    std::string_view rel = trim_view(raw.substr(seg_s, i - seg_s));
+                    seg_s = i + 1;
+                    if (rel.empty()) continue;
+                    char lead = rel[0];
+                    if (lead == '>') {
+                        auto inner = parse_selector_list(trim_view(rel.substr(1)));
+                        for (const auto& ch : node->children)
+                            if (ch->is_element() && matches_selector_list(ch.get(), inner)) { found = true; break; }
+                    } else if (lead == '+') {
+                        auto inner = parse_selector_list(trim_view(rel.substr(1)));
+                        if (const Node* sib = node->next_element_sibling())
+                            if (matches_selector_list(sib, inner)) found = true;
+                    } else if (lead == '~') {
+                        auto inner = parse_selector_list(trim_view(rel.substr(1)));
+                        for (const Node* sib = node->next_element_sibling(); sib; sib = sib->next_element_sibling())
+                            if (matches_selector_list(sib, inner)) { found = true; break; }
+                    } else {
+                        auto inner = parse_selector_list(rel);
+                        int visited = 0;
+                        std::function<bool(const Node*)> search_desc = [&](const Node* cur) -> bool {
+                            for (const auto& ch : cur->children) {
+                                if (!ch->is_element()) continue;
+                                if (++visited > 256) return false;
+                                if (matches_selector_list(ch.get(), inner)) return true;
+                                if (search_desc(ch.get())) return true;
+                            }
+                            return false;
+                        };
+                        found = search_desc(node);
+                    }
+                }
+            }
+            if (!found) return false;
         } else if (p.rfind("not(", 0) == 0 && p.back() == ')') {
             auto inner = parse_selector_list(std::string_view(p).substr(4, p.size() - 5));
             if (matches_selector_list(node, inner)) return false;
@@ -603,23 +844,23 @@ bool match_simple(const Node* node, const SimpleSelector& ss) {
     return true;
 }
 
-bool match_from(const Node* node, const ComplexSelector& sel, size_t idx) {
-    if (!match_simple(node, sel.parts[idx])) return false;
+bool match_from(const Node* node, const ComplexSelector& sel, size_t idx, PseudoElement expected_pe = PseudoElement::None) {
+    if (!match_simple(node, sel.parts[idx], expected_pe)) return false;
     if (idx == 0) return true;
 
     Combinator comb = sel.combinators[idx - 1];
     switch (comb) {
     case Combinator::Child:
-        return node->parent && match_from(node->parent, sel, idx - 1);
+        return node->parent && match_from(node->parent, sel, idx - 1, PseudoElement::None);
     case Combinator::Descendant:
         for (const Node* p = node->parent; p; p = p->parent)
-            if (match_from(p, sel, idx - 1)) return true;
+            if (match_from(p, sel, idx - 1, PseudoElement::None)) return true;
         return false;
     case Combinator::Adjacent:
-        return node->prev_element_sibling() && match_from(node->prev_element_sibling(), sel, idx - 1);
+        return node->prev_element_sibling() && match_from(node->prev_element_sibling(), sel, idx - 1, PseudoElement::None);
     case Combinator::Sibling:
         for (const Node* s = node->prev_element_sibling(); s; s = s->prev_element_sibling())
-            if (match_from(s, sel, idx - 1)) return true;
+            if (match_from(s, sel, idx - 1, PseudoElement::None)) return true;
         return false;
     case Combinator::None:
         return false;
@@ -739,7 +980,12 @@ Stylesheet parse_css(std::string_view css, float viewport_w, float viewport_h) {
 
 bool matches_selector(const Node* node, const ComplexSelector& sel) {
     if (sel.parts.empty()) return false;
-    return match_from(node, sel, sel.parts.size() - 1);
+    return match_from(node, sel, sel.parts.size() - 1, PseudoElement::None);
+}
+
+bool matches_selector_pseudo(const Node* node, const ComplexSelector& sel, PseudoElement pe) {
+    if (sel.parts.empty()) return false;
+    return match_from(node, sel, sel.parts.size() - 1, pe);
 }
 
 bool matches_selector_list(const Node* node, const std::vector<ComplexSelector>& sels) {

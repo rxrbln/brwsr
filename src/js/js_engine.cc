@@ -987,12 +987,42 @@ constexpr const char* kWebApiPrelude = R"JS(
   const nodeConsts = {
     ELEMENT_NODE: 1, ATTRIBUTE_NODE: 2, TEXT_NODE: 3, CDATA_SECTION_NODE: 4,
     PROCESSING_INSTRUCTION_NODE: 7, COMMENT_NODE: 8, DOCUMENT_NODE: 9,
-    DOCUMENT_TYPE_NODE: 10, DOCUMENT_FRAGMENT_NODE: 11
+    DOCUMENT_TYPE_NODE: 10, DOCUMENT_FRAGMENT_NODE: 11,
+    DOCUMENT_POSITION_DISCONNECTED: 1, DOCUMENT_POSITION_PRECEDING: 2,
+    DOCUMENT_POSITION_FOLLOWING: 4, DOCUMENT_POSITION_CONTAINS: 8,
+    DOCUMENT_POSITION_CONTAINED_BY: 16, DOCUMENT_POSITION_IMPLEMENTATION_SPECIFIC: 32
   };
   for (const k of Object.keys(nodeConsts)) {
     Node[k] = nodeConsts[k];
     Node.prototype[k] = nodeConsts[k];
   }
+  Node.prototype.compareDocumentPosition = function(other) {
+    if (this === other) return 0;
+    if (!other || typeof other !== 'object') return 33; // DISCONNECTED | IMPLEMENTATION_SPECIFIC
+    const aPath = [];
+    for (let n = this; n; n = n.parentNode) aPath.push(n);
+    const bPath = [];
+    for (let n = other; n; n = n.parentNode) bPath.push(n);
+    aPath.reverse();
+    bPath.reverse();
+    if (aPath[0] !== bPath[0]) {
+      return 33 | (((this.__brwsr_nid || 0) < (other.__brwsr_nid || 0)) ? 4 : 2);
+    }
+    let i = 0;
+    const minLen = Math.min(aPath.length, bPath.length);
+    while (i < minLen && aPath[i] === bPath[i]) i++;
+    if (i === aPath.length) return 20; // CONTAINED_BY | FOLLOWING
+    if (i === bPath.length) return 10; // CONTAINS | PRECEDING
+    const parent = aPath[i - 1];
+    const ch = parent && parent.childNodes;
+    if (ch) {
+      for (let j = 0; j < ch.length; j++) {
+        if (ch[j] === aPath[i]) return 4; // FOLLOWING
+        if (ch[j] === bPath[i]) return 2; // PRECEDING
+      }
+    }
+    return 33;
+  };
 
   class Element extends Node {}
   class HTMLElement extends Element {}
@@ -1026,6 +1056,7 @@ constexpr const char* kWebApiPrelude = R"JS(
   class Text extends CharacterData {}
   class Comment extends CharacterData {}
   class DocumentFragment extends Node {}
+  class ShadowRoot extends DocumentFragment {}
   class Document extends Node {}
   class HTMLDocument extends Document {}
   class Window extends G.EventTarget {}
@@ -1046,7 +1077,12 @@ constexpr const char* kWebApiPrelude = R"JS(
   }
   class DOMRect extends DOMRectReadOnly {}
 
-  if (_elemProto) Object.setPrototypeOf(_elemProto, HTMLElement.prototype);
+  // Wire prototype chain: HTMLElement.prototype -> Element.prototype -> _elemProto (native DOM) -> Node.prototype
+  // so custom element subclasses (class X extends HTMLElement) retain all native DOM accessors and methods.
+  if (_elemProto) {
+    Object.setPrototypeOf(_elemProto, Node.prototype);
+    Object.setPrototypeOf(Element.prototype, _elemProto);
+  }
   if (G.document) Object.setPrototypeOf(G.document, HTMLDocument.prototype);
 
   function toNode(x) {
@@ -1096,32 +1132,247 @@ constexpr const char* kWebApiPrelude = R"JS(
   Element.prototype.webkitMatchesSelector = function(sel) { return this.matches(sel); };
   Element.prototype.msMatchesSelector = function(sel) { return this.matches(sel); };
   Element.prototype.getBoundingClientRect = function() {
-    return new DOMRect(0, 0, 0, 0);
+    return new DOMRect(0, 0, this.offsetWidth || 0, this.offsetHeight || 0);
   };
-  Element.prototype.getClientRects = function() { return []; };
+  Element.prototype.getClientRects = function() { return [this.getBoundingClientRect()]; };
   Element.prototype.scroll = function() {};
   Element.prototype.scrollTo = function() {};
   Element.prototype.scrollBy = function() {};
   Element.prototype.scrollIntoView = function() {};
+  Element.prototype.getAttributeNode = function(name) {
+    const k = String(name || '');
+    if (!this.hasAttribute(k)) return null;
+    const el = this;
+    return {
+      nodeType: 2,
+      name: k,
+      localName: k.toLowerCase(),
+      nodeName: k,
+      ownerElement: el,
+      specified: true,
+      get value() { const v = el.getAttribute(k); return v === null ? '' : v; },
+      set value(v) { el.setAttribute(k, String(v)); }
+    };
+  };
+  Element.prototype.setAttributeNode = function(attr) {
+    if (!attr || typeof attr !== 'object' || !attr.name) return null;
+    const old = this.getAttributeNode(attr.name);
+    this.setAttribute(attr.name, attr.value !== undefined ? String(attr.value) : '');
+    return old;
+  };
+
+  // --- Shadow DOM v1 ---
+  Object.defineProperty(Element.prototype, 'shadowRoot', {
+    get() {
+      const sr = this.__brwsr_shadowRoot;
+      return (sr && sr.mode === 'open') ? sr : null;
+    },
+    configurable: true
+  });
   Element.prototype.attachShadow = function(init) {
+    if (this.__brwsr_shadowRoot) return this.__brwsr_shadowRoot;
     const sr = G.document.createDocumentFragment();
     sr.host = this;
-    sr.mode = (init && init.mode) || 'open';
-    if (sr.mode === 'open') this.shadowRoot = sr;
+    sr.mode = (init && init.mode === 'closed') ? 'closed' : 'open';
+    sr.delegatesFocus = !!(init && init.delegatesFocus);
+    sr.adoptedStyleSheets = [];
+    sr.activeElement = null;
+    sr.getElementById = function(id) {
+      return sr.querySelector('[id="' + String(id).replace(/"/g, '\\"') + '"]');
+    };
+    this.__brwsr_shadowRoot = sr;
     return sr;
   };
+
+  // --- CSSOM <link> / <style> sheet getter ---
+  Object.defineProperty(Element.prototype, 'sheet', {
+    get() {
+      const tag = this.localName;
+      const isStyle = tag === 'style';
+      const isStylesheetLink = tag === 'link' &&
+        String(this.rel || '').toLowerCase().split(/\s+/).indexOf('stylesheet') !== -1;
+      if (!isStyle && !isStylesheetLink) return null;
+      if (this.__brwsr_sheet) return this.__brwsr_sheet;
+      const el = this;
+      const rules = [];
+      const mediaObj = {
+        get mediaText() { return el.media || ''; },
+        set mediaText(v) { el.media = String(v || ''); },
+        appendMedium() {},
+        deleteMedium() {},
+        toString() { return el.media || ''; }
+      };
+      const sheetObj = {
+        cssRules: rules,
+        rules: rules,
+        disabled: false,
+        ownerNode: el,
+        type: 'text/css',
+        get href() { return isStylesheetLink ? (el.getAttribute('href') || null) : null; },
+        get title() { return el.getAttribute('title') || null; },
+        media: mediaObj,
+        insertRule(rule, index) {
+          const i = (index === undefined) ? 0 : Math.max(0, Math.min(index | 0, rules.length));
+          rules.splice(i, 0, { cssText: String(rule || '') });
+          return i;
+        },
+        deleteRule(index) {
+          const i = index | 0;
+          if (i >= 0 && i < rules.length) rules.splice(i, 1);
+        }
+      };
+      this.__brwsr_sheet = sheetObj;
+      return sheetObj;
+    },
+    configurable: true
+  });
+
+  // --- Layout geometry getters ---
+  function _elemWidth(el) {
+    const t = el && el.localName;
+    if (t === 'html' || t === 'body') return G.innerWidth || _vw;
+    if (t === 'canvas') {
+      const a = el.getAttribute('width');
+      if (a !== null && a !== '') { const n = Number(a); return isFinite(n) && n >= 0 ? (n | 0) : 300; }
+      return 300;
+    }
+    return 0;
+  }
+  function _elemHeight(el) {
+    const t = el && el.localName;
+    if (t === 'html' || t === 'body') return G.innerHeight || _vh;
+    if (t === 'canvas') {
+      const a = el.getAttribute('height');
+      if (a !== null && a !== '') { const n = Number(a); return isFinite(n) && n >= 0 ? (n | 0) : 150; }
+      return 150;
+    }
+    return 0;
+  }
+  for (const wProp of ['clientWidth', 'offsetWidth', 'scrollWidth']) {
+    Object.defineProperty(Element.prototype, wProp, {
+      get() { return _elemWidth(this); },
+      configurable: true
+    });
+  }
+  for (const hProp of ['clientHeight', 'offsetHeight', 'scrollHeight']) {
+    Object.defineProperty(Element.prototype, hProp, {
+      get() { return _elemHeight(this); },
+      configurable: true
+    });
+  }
+  for (const m of ['offsetTop', 'offsetLeft', 'clientTop', 'clientLeft', 'scrollTop', 'scrollLeft']) {
+    Object.defineProperty(Element.prototype, m, { value: 0, writable: true, configurable: true });
+  }
+  Object.defineProperty(HTMLElement.prototype, 'offsetParent', { value: null, writable: true, configurable: true });
+
+  // --- HTMLCanvasElement & CanvasRenderingContext2D ---
+  class CanvasRenderingContext2D {
+    constructor(canvas) {
+      this.canvas = canvas;
+      this.fillStyle = '#000000';
+      this.strokeStyle = '#000000';
+      this.globalAlpha = 1;
+      this.globalCompositeOperation = 'source-over';
+      this.font = '10px sans-serif';
+      this.lineWidth = 1;
+      this.lineCap = 'butt';
+      this.lineJoin = 'miter';
+      this.miterLimit = 10;
+      this.textAlign = 'start';
+      this.textBaseline = 'alphabetic';
+      this.shadowBlur = 0;
+      this.shadowColor = 'rgba(0, 0, 0, 0)';
+      this.shadowOffsetX = 0;
+      this.shadowOffsetY = 0;
+      this.imageSmoothingEnabled = true;
+    }
+    fillRect() {}
+    clearRect() {}
+    strokeRect() {}
+    beginPath() {}
+    moveTo() {}
+    lineTo() {}
+    closePath() {}
+    arc() {}
+    arcTo() {}
+    bezierCurveTo() {}
+    quadraticCurveTo() {}
+    ellipse() {}
+    rect() {}
+    roundRect() {}
+    fill() {}
+    stroke() {}
+    save() {}
+    restore() {}
+    translate() {}
+    scale() {}
+    rotate() {}
+    transform() {}
+    setTransform() {}
+    resetTransform() {}
+    getTransform() { return { a: 1, b: 0, c: 0, d: 1, e: 0, f: 0 }; }
+    clip() {}
+    setLineDash() {}
+    getLineDash() { return []; }
+    isPointInPath() { return false; }
+    measureText(s) {
+      const str = String(s === undefined ? '' : s);
+      return { width: str.length * 8, actualBoundingBoxAscent: 8, actualBoundingBoxDescent: 2 };
+    }
+    fillText() {}
+    strokeText() {}
+    drawImage() {}
+    createImageData(w, h) {
+      let iw, ih;
+      if (w && typeof w === 'object' && typeof w.width === 'number') {
+        iw = w.width | 0; ih = w.height | 0;
+      } else {
+        iw = Math.max(0, w | 0); ih = Math.max(0, h | 0);
+      }
+      return { width: iw, height: ih, data: new Uint8ClampedArray(iw * ih * 4) };
+    }
+    getImageData(_x, _y, w, h) {
+      const iw = Math.max(0, w | 0), ih = Math.max(0, h | 0);
+      return { width: iw, height: ih, data: new Uint8ClampedArray(iw * ih * 4) };
+    }
+    putImageData() {}
+    createLinearGradient() { return { addColorStop() {} }; }
+    createRadialGradient() { return { addColorStop() {} }; }
+    createPattern() { return {}; }
+  }
+  G.CanvasRenderingContext2D = CanvasRenderingContext2D;
+
+  HTMLElement.prototype.getContext = function(type) {
+    if (this.localName !== 'canvas') return null;
+    if (String(type || '').toLowerCase() !== '2d') return null;
+    if (!this.__brwsr_ctx2d) this.__brwsr_ctx2d = new CanvasRenderingContext2D(this);
+    return this.__brwsr_ctx2d;
+  };
+  HTMLElement.prototype.toDataURL = function() { return 'data:image/png;base64,'; };
+  Object.defineProperty(HTMLElement.prototype, 'width', {
+    get() {
+      const a = this.getAttribute('width');
+      if (a !== null && a !== '') { const n = Number(a); return isFinite(n) && n >= 0 ? (n | 0) : 0; }
+      return this.localName === 'canvas' ? 300 : 0;
+    },
+    set(v) { this.setAttribute('width', String(Math.max(0, v | 0))); },
+    configurable: true
+  });
+  Object.defineProperty(HTMLElement.prototype, 'height', {
+    get() {
+      const a = this.getAttribute('height');
+      if (a !== null && a !== '') { const n = Number(a); return isFinite(n) && n >= 0 ? (n | 0) : 0; }
+      return this.localName === 'canvas' ? 150 : 0;
+    },
+    set(v) { this.setAttribute('height', String(Math.max(0, v | 0))); },
+    configurable: true
+  });
+
   HTMLElement.prototype.focus = function() {};
   HTMLElement.prototype.blur = function() {};
   HTMLElement.prototype.click = function() {
     this.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
   };
-
-  for (const m of ['offsetWidth','offsetHeight','offsetTop','offsetLeft','clientWidth','clientHeight','clientTop','clientLeft','scrollWidth','scrollHeight']) {
-    Object.defineProperty(HTMLElement.prototype, m, { value: 0, writable: true, configurable: true });
-  }
-  Object.defineProperty(HTMLElement.prototype, 'offsetParent', { value: null, writable: true, configurable: true });
-  Object.defineProperty(Element.prototype, 'scrollTop', { value: 0, writable: true, configurable: true });
-  Object.defineProperty(Element.prototype, 'scrollLeft', { value: 0, writable: true, configurable: true });
 
   G.Node = Node; G.Element = Element; G.HTMLElement = HTMLElement;
   G.HTMLScriptElement = HTMLScriptElement; G.HTMLDivElement = HTMLDivElement;
@@ -1138,18 +1389,187 @@ constexpr const char* kWebApiPrelude = R"JS(
   G.HTMLAudioElement = HTMLAudioElement; G.SVGElement = SVGElement;
   G.SVGSVGElement = SVGSVGElement; G.CharacterData = CharacterData;
   G.Text = Text; G.Comment = Comment; G.DocumentFragment = DocumentFragment;
+  G.ShadowRoot = ShadowRoot;
   G.Document = Document; G.HTMLDocument = HTMLDocument; G.Window = Window;
   G.NodeList = NodeList; G.HTMLCollection = HTMLCollection;
   G.DOMTokenList = DOMTokenList; G.CSSStyleDeclaration = CSSStyleDeclaration;
   G.DOMRectReadOnly = DOMRectReadOnly; G.DOMRect = DOMRect;
 
+  // --- NodeFilter & TreeWalker ---
+  const NodeFilter = {
+    SHOW_ALL: 0xFFFFFFFF,
+    SHOW_ELEMENT: 1,
+    SHOW_ATTRIBUTE: 2,
+    SHOW_TEXT: 4,
+    SHOW_CDATA_SECTION: 8,
+    SHOW_ENTITY_REFERENCE: 16,
+    SHOW_ENTITY: 32,
+    SHOW_PROCESSING_INSTRUCTION: 64,
+    SHOW_COMMENT: 128,
+    SHOW_DOCUMENT: 256,
+    SHOW_DOCUMENT_TYPE: 512,
+    SHOW_DOCUMENT_FRAGMENT: 1024,
+    SHOW_NOTATION: 2048,
+    FILTER_ACCEPT: 1,
+    FILTER_REJECT: 2,
+    FILTER_SKIP: 3
+  };
+  G.NodeFilter = NodeFilter;
+
+  class TreeWalker {
+    constructor(root, whatToShow, filter) {
+      if (!root || typeof root !== 'object') throw new TypeError('TreeWalker root must be a Node');
+      this.root = root;
+      this.whatToShow = (whatToShow === undefined) ? 0xFFFFFFFF : (whatToShow >>> 0);
+      this.filter = filter || null;
+      this.currentNode = root;
+    }
+    _accept(node) {
+      const bit = 1 << ((node.nodeType || 1) - 1);
+      if ((this.whatToShow & bit) === 0) return NodeFilter.FILTER_SKIP;
+      if (!this.filter) return NodeFilter.FILTER_ACCEPT;
+      if (typeof this.filter === 'function') return this.filter(node);
+      if (typeof this.filter.acceptNode === 'function') return this.filter.acceptNode(node);
+      return NodeFilter.FILTER_ACCEPT;
+    }
+    parentNode() {
+      let node = this.currentNode;
+      while (node && node !== this.root) {
+        node = node.parentNode;
+        if (node && this._accept(node) === NodeFilter.FILTER_ACCEPT) {
+          this.currentNode = node;
+          return node;
+        }
+      }
+      return null;
+    }
+    _traverseChildren(first) {
+      let node = first ? this.currentNode.firstChild : this.currentNode.lastChild;
+      while (node) {
+        const res = this._accept(node);
+        if (res === NodeFilter.FILTER_ACCEPT) {
+          this.currentNode = node;
+          return node;
+        }
+        if (res === NodeFilter.FILTER_SKIP) {
+          const child = first ? node.firstChild : node.lastChild;
+          if (child) { node = child; continue; }
+        }
+        while (node) {
+          const sib = first ? node.nextSibling : node.previousSibling;
+          if (sib) { node = sib; break; }
+          const parent = node.parentNode;
+          if (!parent || parent === this.root || parent === this.currentNode) return null;
+          node = parent;
+        }
+      }
+      return null;
+    }
+    firstChild() { return this._traverseChildren(true); }
+    lastChild() { return this._traverseChildren(false); }
+    _traverseSiblings(next) {
+      let node = this.currentNode;
+      if (node === this.root) return null;
+      while (true) {
+        let sib = next ? node.nextSibling : node.previousSibling;
+        while (sib) {
+          node = sib;
+          const res = this._accept(node);
+          if (res === NodeFilter.FILTER_ACCEPT) {
+            this.currentNode = node;
+            return node;
+          }
+          sib = next ? node.firstChild : node.lastChild;
+          if (res === NodeFilter.FILTER_REJECT || !sib) {
+            sib = next ? node.nextSibling : node.previousSibling;
+          }
+        }
+        node = node.parentNode;
+        if (!node || node === this.root) return null;
+        if (this._accept(node) === NodeFilter.FILTER_ACCEPT) return null;
+      }
+    }
+    nextSibling() { return this._traverseSiblings(true); }
+    previousSibling() { return this._traverseSiblings(false); }
+    nextNode() {
+      let node = this.currentNode;
+      let res = NodeFilter.FILTER_ACCEPT;
+      while (true) {
+        while (res !== NodeFilter.FILTER_REJECT && node.firstChild) {
+          node = node.firstChild;
+          res = this._accept(node);
+          if (res === NodeFilter.FILTER_ACCEPT) {
+            this.currentNode = node;
+            return node;
+          }
+        }
+        let tmp = node, next = null;
+        while (tmp) {
+          if (tmp === this.root) return null;
+          if (tmp.nextSibling) { next = tmp.nextSibling; break; }
+          tmp = tmp.parentNode;
+        }
+        if (!next) return null;
+        node = next;
+        res = this._accept(node);
+        if (res === NodeFilter.FILTER_ACCEPT) {
+          this.currentNode = node;
+          return node;
+        }
+      }
+    }
+    previousNode() {
+      let node = this.currentNode;
+      while (node !== this.root) {
+        let sib = node.previousSibling;
+        while (sib) {
+          node = sib;
+          let res = this._accept(node);
+          while (res !== NodeFilter.FILTER_REJECT && node.lastChild) {
+            node = node.lastChild;
+            res = this._accept(node);
+          }
+          if (res === NodeFilter.FILTER_ACCEPT) {
+            this.currentNode = node;
+            return node;
+          }
+          sib = node.previousSibling;
+        }
+        if (node === this.root || !node.parentNode) return null;
+        node = node.parentNode;
+        if (this._accept(node) === NodeFilter.FILTER_ACCEPT) {
+          this.currentNode = node;
+          return node;
+        }
+      }
+      return null;
+    }
+  }
+  G.TreeWalker = TreeWalker;
+
   // --- customElements ---
   const _ceDefs = new Map();
   const _ceWaiters = new Map();
+  function _upgradeCustomElement(el, ctor) {
+    if (!el || !ctor || el.__brwsr_ce_upgraded) return;
+    el.__brwsr_ce_upgraded = true;
+    try {
+      if (ctor.prototype && typeof ctor.prototype === 'object') {
+        Object.setPrototypeOf(el, ctor.prototype);
+      }
+      if (typeof el.connectedCallback === 'function' && el.isConnected) {
+        el.connectedCallback();
+      }
+    } catch (_) {}
+  }
   class CustomElementRegistry {
     define(name, ctor) {
       const k = String(name).toLowerCase();
       _ceDefs.set(k, ctor);
+      if (G.document) {
+        const existing = G.document.getElementsByTagName(k);
+        for (let i = 0; i < existing.length; i++) _upgradeCustomElement(existing[i], ctor);
+      }
       const ws = _ceWaiters.get(k);
       if (ws) {
         _ceWaiters.delete(k);
@@ -1161,7 +1581,18 @@ constexpr const char* kWebApiPrelude = R"JS(
       for (const [k, v] of _ceDefs.entries()) if (v === ctor) return k;
       return null;
     }
-    upgrade() {}
+    upgrade(root) {
+      if (!root || typeof root !== 'object') return;
+      if (root.localName && _ceDefs.has(root.localName)) {
+        _upgradeCustomElement(root, _ceDefs.get(root.localName));
+      }
+      if (typeof root.getElementsByTagName === 'function') {
+        for (const [k, ctor] of _ceDefs.entries()) {
+          const matches = root.getElementsByTagName(k);
+          for (let i = 0; i < matches.length; i++) _upgradeCustomElement(matches[i], ctor);
+        }
+      }
+    }
     whenDefined(name) {
       const k = String(name).toLowerCase();
       if (_ceDefs.has(k)) return Promise.resolve(_ceDefs.get(k));
@@ -1639,9 +2070,113 @@ constexpr const char* kWebApiPrelude = R"JS(
     if (value !== undefined) o.setAttribute('value', String(value));
     return o;
   };
+  const _cssSupportedProps = new Set([
+    'align-content','align-items','align-self','all','animation','aspect-ratio',
+    'background','background-color','background-image','background-position','background-position-x',
+    'background-position-y','background-repeat','background-size','block-size',
+    'border','border-block','border-block-end','border-block-start','border-bottom','border-bottom-color',
+    'border-bottom-left-radius','border-bottom-right-radius','border-bottom-style','border-bottom-width',
+    'border-collapse','border-color','border-inline','border-inline-end','border-inline-start',
+    'border-left','border-left-color','border-left-style','border-left-width','border-radius',
+    'border-right','border-right-color','border-right-style','border-right-width','border-spacing',
+    'border-style','border-top','border-top-color','border-top-left-radius','border-top-right-radius',
+    'border-top-style','border-top-width','border-width','bottom','box-shadow','box-sizing',
+    'clear','clip','clip-path','color','column-gap','content','cursor','display','fill','filter',
+    'flex','flex-basis','flex-direction','flex-flow','flex-grow','flex-shrink','flex-wrap','float',
+    'font','font-family','font-size','font-style','font-variant','font-weight','gap',
+    'grid','grid-area','grid-auto-columns','grid-auto-flow','grid-auto-rows','grid-column',
+    'grid-column-end','grid-column-gap','grid-column-start','grid-gap','grid-row','grid-row-end',
+    'grid-row-gap','grid-row-start','grid-template','grid-template-areas','grid-template-columns',
+    'grid-template-rows','height','inline-size','inset','inset-block','inset-block-end','inset-block-start',
+    'inset-inline','inset-inline-end','inset-inline-start','justify-content','justify-items','justify-self',
+    'left','letter-spacing','line-height','list-style','list-style-position','list-style-type',
+    'margin','margin-block','margin-block-end','margin-block-start','margin-bottom','margin-inline',
+    'margin-inline-end','margin-inline-start','margin-left','margin-right','margin-top',
+    'max-block-size','max-height','max-inline-size','max-width','min-block-size','min-height',
+    'min-inline-size','min-width','object-fit','object-position','opacity','order','outline',
+    'outline-color','outline-offset','outline-style','outline-width','overflow','overflow-wrap',
+    'overflow-x','overflow-y','padding','padding-block','padding-block-end','padding-block-start',
+    'padding-bottom','padding-inline','padding-inline-end','padding-inline-start','padding-left',
+    'padding-right','padding-top','place-content','place-items','place-self','pointer-events','position',
+    'right','row-gap','stroke','stroke-width','table-layout','text-align','text-decoration',
+    'text-decoration-color','text-decoration-line','text-decoration-style','text-indent','text-overflow',
+    'text-shadow','text-transform','top','transform','transform-origin','transition','user-select',
+    'vertical-align','visibility','white-space','width','word-break','word-spacing','word-wrap','z-index'
+  ]);
+  const _cssDisplayVals = new Set([
+    'block','inline','inline-block','flex','inline-flex','grid','inline-grid',
+    'table','inline-table','table-row','table-cell','table-row-group','table-header-group',
+    'table-footer-group','table-column','table-column-group','table-caption','list-item',
+    'flow-root','contents','none','inherit','initial','unset','revert'
+  ]);
+  const _cssPosVals = new Set(['static','relative','absolute','fixed','sticky','inherit','initial','unset','revert']);
+  function _cssSupportsPair(prop, val) {
+    const p = String(prop || '').trim().toLowerCase();
+    const v = String(val || '').trim();
+    if (!p || !v) return false;
+    if (p.startsWith('--')) return true;
+    if (!_cssSupportedProps.has(p)) return false;
+    const vl = v.toLowerCase();
+    if (p === 'display') return _cssDisplayVals.has(vl);
+    if (p === 'position') return _cssPosVals.has(vl);
+    return true;
+  }
+  function _cssSupportsCond(cond) {
+    let s = String(cond || '').trim();
+    while (s.startsWith('(') && s.endsWith(')')) {
+      let d = 0, wraps = true;
+      for (let i = 0; i < s.length - 1; i++) {
+        if (s[i] === '(') d++;
+        else if (s[i] === ')') { d--; if (d === 0) { wraps = false; break; } }
+      }
+      if (!wraps) break;
+      s = s.slice(1, -1).trim();
+    }
+    if (/^not\s+/i.test(s)) return !_cssSupportsCond(s.slice(4));
+    let d = 0;
+    for (let i = 0; i < s.length; i++) {
+      if (s[i] === '(') d++;
+      else if (s[i] === ')') d--;
+      else if (d === 0) {
+        if (/^\s+or\s+/i.test(s.slice(i))) {
+          const m = s.slice(i).match(/^\s+or\s+/i);
+          return _cssSupportsCond(s.slice(0, i)) || _cssSupportsCond(s.slice(i + m[0].length));
+        }
+        if (/^\s+and\s+/i.test(s.slice(i))) {
+          const m = s.slice(i).match(/^\s+and\s+/i);
+          return _cssSupportsCond(s.slice(0, i)) && _cssSupportsCond(s.slice(i + m[0].length));
+        }
+      }
+    }
+    const colon = s.indexOf(':');
+    if (colon <= 0) return false;
+    return _cssSupportsPair(s.slice(0, colon), s.slice(colon + 1));
+  }
   G.CSS = {
-    supports() { return false; },
-    escape(s) { return String(s); }
+    supports(a, b) {
+      if (arguments.length >= 2) return _cssSupportsPair(a, b);
+      return _cssSupportsCond(a);
+    },
+    escape(value) {
+      const s = String(value);
+      let out = '';
+      for (let i = 0; i < s.length; i++) {
+        const c = s.charCodeAt(i);
+        if (c === 0) { out += '\uFFFD'; continue; }
+        if ((c >= 1 && c <= 0x1F) || c === 0x7F || (i === 0 && c >= 0x30 && c <= 0x39) ||
+            (i === 1 && c >= 0x30 && c <= 0x39 && s.charCodeAt(0) === 0x2D)) {
+          out += '\\' + c.toString(16) + ' ';
+        } else if (i === 0 && s.length === 1 && c === 0x2D) {
+          out += '\\-';
+        } else if (c >= 0x80 || c === 0x2D || c === 0x5F || (c >= 0x30 && c <= 0x39) ||
+                   (c >= 0x41 && c <= 0x5A) || (c >= 0x61 && c <= 0x7A)) {
+          out += s[i];
+        } else {
+          out += '\\' + s[i];
+        }
+      }
+      return out;
+    }
   };
 
   // --- Document properties & methods ---
@@ -1650,6 +2185,7 @@ constexpr const char* kWebApiPrelude = R"JS(
     const _cookies = new Map();
     doc.nodeType = 9;
     doc.nodeName = '#document';
+    doc.parentNode = null;
     doc.readyState = 'interactive';
     doc.visibilityState = 'visible';
     doc.hidden = false;
@@ -1661,8 +2197,37 @@ constexpr const char* kWebApiPrelude = R"JS(
     doc.contentType = 'text/html';
     doc.defaultView = G;
     doc.currentScript = null;
-    doc.styleSheets = [];
-    doc.fonts = { ready: Promise.resolve(), status: 'loaded', check() { return true; }, addEventListener() {}, removeEventListener() {} };
+    Object.defineProperty(doc, 'firstChild', { get() { return doc.documentElement || null; }, configurable: true });
+    Object.defineProperty(doc, 'lastChild', { get() { return doc.documentElement || null; }, configurable: true });
+    Object.defineProperty(doc, 'childNodes', { get() { return doc.documentElement ? [doc.documentElement] : []; }, configurable: true });
+    Object.defineProperty(doc, 'children', { get() { return doc.documentElement ? [doc.documentElement] : []; }, configurable: true });
+    Object.defineProperty(doc, 'styleSheets', {
+      get() {
+        const out = [];
+        const nodes = doc.querySelectorAll('style, link');
+        for (let i = 0; i < nodes.length; i++) {
+          const s = nodes[i].sheet;
+          if (s) out.push(s);
+        }
+        return out;
+      },
+      configurable: true
+    });
+    const _fonts = {
+      status: 'loaded',
+      size: 0,
+      load() { return Promise.resolve([]); },
+      check() { return true; },
+      add() { return _fonts; },
+      delete() { return false; },
+      clear() {},
+      forEach() {},
+      addEventListener() {},
+      removeEventListener() {},
+      [Symbol.iterator]() { return [][Symbol.iterator](); }
+    };
+    _fonts.ready = Promise.resolve(_fonts);
+    doc.fonts = _fonts;
     doc.location = locationObj;
     Object.defineProperty(doc, 'URL', { get() { return locationObj.href; }, configurable: true });
     Object.defineProperty(doc, 'documentURI', { get() { return locationObj.href; }, configurable: true });
@@ -1696,15 +2261,188 @@ constexpr const char* kWebApiPrelude = R"JS(
     doc.open = function() { return doc; };
     doc.close = function() {};
     doc.createEvent = function() { return new G.Event(''); };
+    doc.createTreeWalker = function(root, whatToShow, filter) {
+      return new TreeWalker(root, whatToShow, filter);
+    };
     doc.getElementsByName = function(name) { return doc.querySelectorAll('[name="' + String(name).replace(/"/g, '\\"') + '"]'); };
+
+    const _origCreateElement = doc.createElement;
+    if (typeof _origCreateElement === 'function') {
+      doc.createElement = function(tag) {
+        const el = _origCreateElement.call(this, tag);
+        if (el) {
+          const ctor = _ceDefs.get(String(tag || '').toLowerCase());
+          if (ctor && ctor.prototype && typeof ctor.prototype === 'object') {
+            try { Object.setPrototypeOf(el, ctor.prototype); } catch (_) {}
+          }
+        }
+        return el;
+      };
+    }
   }
 })(globalThis);
 )JS";
 
+bool has_target_accessor(JSRuntime* rt, JSObject* tObj, u32 pid) {
+    return tObj && (tObj->flags & OBJ_HAS_ACC) &&
+           rt->accessors.count(tObj) && rt->accessors[tObj].count(pid);
+}
+
+bool desc_has_prop(JSRuntime* rt, JSVal descVal, const char* k) {
+    u32 kp = rt->internProp(k);
+    return rt->evalBin(B_IN, fromPtr(TAG_STR, rt->propStrs[kp]), descVal) == JS_TRUE;
+}
+
+// Coordinated globalThis/window Proxy traps so Object.defineProperty(globalThis, ...)
+// (e.g. core-js polyfills doing `delete globalThis.RegExp; Object.defineProperty(globalThis, 'RegExp', ...)`)
+// keeps rt->globals[] in sync instead of stranding the global at JS_TDZ.
+JSVal brwsr_global_get(JSRuntime* rt, JSVal th, const JSVal* a, u32 n) {
+    if (n >= 2 && !isSym(a[1]) && isTag(a[0], TAG_OBJ)) {
+        JSObject* tObj = asPtr<JSObject>(a[0]);
+        u32 pid = rt->internProp(rt->toString(a[1]));
+        if (has_target_accessor(rt, tObj, pid))
+            return rt->getObjProp(tObj, pid, nullptr, n > 2 ? a[2] : rt->globalThisVal);
+    }
+    return natGlobalGet(rt, th, a, n);
+}
+
+JSVal brwsr_global_set(JSRuntime* rt, JSVal th, const JSVal* a, u32 n) {
+    if (n >= 3 && !isSym(a[1]) && isTag(a[0], TAG_OBJ)) {
+        JSObject* tObj = asPtr<JSObject>(a[0]);
+        std::string k = rt->toString(a[1]);
+        u32 pid = rt->internProp(k);
+        if (has_target_accessor(rt, tObj, pid))
+            return rt->setObjPropBool(tObj, pid, a[2]) ? JS_TRUE : JS_FALSE;
+        if (rt->objHasOwn(tObj, pid)) {
+            if (!rt->setObjPropBool(tObj, pid, a[2])) return JS_FALSE;
+            u32 gid = rt->internGlobal(k);
+            rt->globals[gid] = a[2];
+            rt->globalConst[gid] = 2;
+            return JS_TRUE;
+        }
+    }
+    return natGlobalSet(rt, th, a, n);
+}
+
+JSVal brwsr_global_has(JSRuntime* rt, JSVal th, const JSVal* a, u32 n) {
+    if (n >= 2 && !isSym(a[1]) && isTag(a[0], TAG_OBJ)) {
+        JSObject* tObj = asPtr<JSObject>(a[0]);
+        u32 pid = rt->internProp(rt->toString(a[1]));
+        if (has_target_accessor(rt, tObj, pid)) return JS_TRUE;
+    }
+    return natGlobalHas(rt, th, a, n);
+}
+
+JSVal brwsr_global_del(JSRuntime* rt, JSVal th, const JSVal* a, u32 n) {
+    if (n >= 2 && !isSym(a[1]) && isTag(a[0], TAG_OBJ)) {
+        JSObject* tObj = asPtr<JSObject>(a[0]);
+        std::string k = rt->toString(a[1]);
+        auto it = rt->globalIds.find(k);
+        if (it != rt->globalIds.end() && it->second < rt->globalNonConfig.size() && rt->globalNonConfig[it->second])
+            return JS_FALSE;
+        u32 pid = rt->internProp(k);
+        if (has_target_accessor(rt, tObj, pid) || rt->objHasOwn(tObj, pid)) {
+            if (rt->delProp(a[0], pid, false) == JS_FALSE) return JS_FALSE;
+        }
+    }
+    return natGlobalDel(rt, th, a, n);
+}
+
+JSVal brwsr_global_get_own_prop_desc(JSRuntime* rt, JSVal th, const JSVal* a, u32 n) {
+    if (n >= 2 && !isSym(a[1]) && isTag(a[0], TAG_OBJ)) {
+        JSObject* tObj = asPtr<JSObject>(a[0]);
+        u32 pid = rt->internProp(rt->toString(a[1]));
+        if (has_target_accessor(rt, tObj, pid)) {
+            JSVal na[2] = {a[0], a[1]};
+            return natObjectGetOwnPropDesc(rt, JS_UNDEF, na, 2);
+        }
+    }
+    return natGlobalGetOwnPropDesc(rt, th, a, n);
+}
+
+JSVal brwsr_global_define_prop(JSRuntime* rt, JSVal, const JSVal* a, u32 n) {
+    if (n < 3) return JS_FALSE;
+    if (isSym(a[1])) return definePropertyCore(rt, a[0], a[1], a[2], false) ? JS_TRUE : JS_FALSE;
+
+    std::string k = rt->toString(a[1]);
+    u32 pid = rt->internProp(k);
+    JSObject* tObj = isTag(a[0], TAG_OBJ) ? asPtr<JSObject>(a[0]) : nullptr;
+
+    // Reconcile gtTarget with rt->globals[] before applying descriptor updates
+    if (tObj) {
+        auto it = rt->globalIds.find(k);
+        u32 existing_gid = UINT32_MAX;
+        if (it != rt->globalIds.end()) existing_gid = it->second;
+        else if (rt->lazyGlobalsReady) existing_gid = rt->internGlobal(k);
+
+        bool has_global = (existing_gid != UINT32_MAX && rt->globals[existing_gid] != JS_TDZ);
+        if (!has_global && rt->objHasOwn(tObj, pid) && !has_target_accessor(rt, tObj, pid)) {
+            // Clear stale own data slot left by unqualified `delete`
+            rt->delProp(a[0], pid, false);
+        } else if (has_global && !rt->objHasOwn(tObj, pid) && !has_target_accessor(rt, tObj, pid)) {
+            // Seed gtTarget with existing global attributes so partial descriptors preserve them
+            bool is_imm = (k == "undefined" || k == "NaN" || k == "Infinity");
+            bool non_cfg = existing_gid < rt->globalNonConfig.size() && rt->globalNonConfig[existing_gid] != 0;
+            bool wr = !is_imm && !(existing_gid < rt->globalIsConst.size() && rt->globalIsConst[existing_gid]);
+            bool en = existing_gid >= rt->builtinGlobalCount;
+            rt->setObjProp(tObj, pid, rt->globals[existing_gid]);
+            tObj->flags |= OBJ_HAS_META;
+            rt->propMeta[tObj][pid] = PropMeta{wr, en, !non_cfg && !is_imm};
+        }
+    }
+
+    if (!definePropertyCore(rt, a[0], a[1], a[2], false)) return JS_FALSE;
+
+    u32 gid = rt->internGlobal(k);
+    bool is_acc = isObjectLike(a[2]) && (desc_has_prop(rt, a[2], "get") || desc_has_prop(rt, a[2], "set"));
+    if (is_acc) {
+        bool was_init = rt->globals[gid] != JS_TDZ;
+        rt->globals[gid] = JS_TDZ;
+        rt->globalConst[gid] = 2;
+        if (was_init && !rt->anyGlobalDeleted) {
+            rt->anyGlobalDeleted = true;
+            rt->invalidateAllJit();
+        }
+    } else {
+        rt->globals[gid] = tObj ? rt->getObjProp(tObj, pid) : JS_UNDEF;
+        rt->globalConst[gid] = 2;
+        bool wr = true, cfg = true;
+        if (tObj && (tObj->flags & OBJ_HAS_META)) {
+            auto mit = rt->propMeta.find(tObj);
+            if (mit != rt->propMeta.end()) {
+                auto pit = mit->second.find(pid);
+                if (pit != mit->second.end()) {
+                    wr = pit->second.writable;
+                    cfg = pit->second.configurable;
+                }
+            }
+        }
+        if (gid < rt->globalIsConst.size()) rt->globalIsConst[gid] = wr ? 0 : 1;
+        if (gid < rt->globalNonConfig.size()) rt->globalNonConfig[gid] = cfg ? 0 : 1;
+    }
+    return JS_TRUE;
+}
+
+void install_global_proxy_traps(JSRuntime* rt) {
+    if (!isTag(rt->globalThisVal, TAG_OBJ)) return;
+    JSObject* gtProxy = asPtr<JSObject>(rt->globalThisVal);
+    if (!(gtProxy->flags & OBJ_PROXY)) return;
+    auto* pr = rt->requireProxy(gtProxy);
+    if (!isTag(pr->handler, TAG_OBJ)) return;
+    JSObject* h = asPtr<JSObject>(pr->handler);
+    rt->setObjProp(h, rt->internProp("get"), make_native_fn(rt, brwsr_global_get, "get"));
+    rt->setObjProp(h, rt->internProp("set"), make_native_fn(rt, brwsr_global_set, "set"));
+    rt->setObjProp(h, rt->internProp("has"), make_native_fn(rt, brwsr_global_has, "has"));
+    rt->setObjProp(h, rt->internProp("deleteProperty"), make_native_fn(rt, brwsr_global_del, "deleteProperty"));
+    rt->setObjProp(h, rt->internProp("getOwnPropertyDescriptor"), make_native_fn(rt, brwsr_global_get_own_prop_desc, "getOwnPropertyDescriptor"));
+    rt->setObjProp(h, rt->internProp("defineProperty"), make_native_fn(rt, brwsr_global_define_prop, "defineProperty"));
+}
+
 void init_dom_bindings(DomBridge* b) {
     JSRuntime* rt = b->rt;
+    install_global_proxy_traps(rt);
 
-    // Element.prototype (base prototype for wrapped DOM nodes)
+    // Native DOM prototype (wired beneath Element.prototype by kWebApiPrelude)
     b->elem_proto = rt->newObject(0, rt->objProto);
     b->elem_proto->flags |= GC_PIN;
 
@@ -1943,6 +2681,7 @@ void init_dom_bindings(DomBridge* b) {
     DEF_STR_ATTR("slot", "slot");
     DEF_STR_ATTR("dir", "dir");
     DEF_STR_ATTR("lang", "lang");
+    DEF_STR_ATTR("media", "media");
 #undef DEF_STR_ATTR
 
 #define DEF_BOOL_ATTR(PROP, ATTR)                                                                      \
@@ -2538,7 +3277,7 @@ void init_dom_bindings(DomBridge* b) {
     rt->pushErrFrame(ef);
     if (setjmp(ef.env) == 0) {
         std::string src(kWebApiPrelude);
-        Parser parser(src);
+        Parser parser(src, rt);
         Ast* prog = parser.parseProgram();
         Compiler comp(*rt);
         JSProto* p = comp.compileProgram(prog, false);
@@ -2548,6 +3287,17 @@ void init_dom_bindings(DomBridge* b) {
         rt->errTop = ef.prev;
     } else {
         rt->errTop = ef.prev;
+    }
+
+    // Use HTMLElement.prototype (which now inherits Element.prototype -> native DOM proto -> Node.prototype)
+    // as the prototype for wrapped DOM nodes so custom elements & DOM inheritance work seamlessly.
+    JSVal html_el_ctor = rt->globals[rt->internGlobal("HTMLElement")];
+    if (isTag(html_el_ctor, TAG_FUNC)) {
+        JSVal html_proto = rt->getProp(html_el_ctor, rt->propPrototype);
+        if (isTag(html_proto, TAG_OBJ)) {
+            b->elem_proto = asPtr<JSObject>(html_proto);
+            b->elem_proto->flags |= GC_PIN;
+        }
     }
 }
 
@@ -2610,7 +3360,7 @@ bool JsEngine::eval(std::string_view code, std::string* out_result, std::string*
     rt.pushErrFrame(ef);
     if (setjmp(ef.env) == 0) {
         std::string src(code);
-        Parser parser(src);
+        Parser parser(src, &rt);
         Ast* prog = parser.parseProgram();
         Compiler comp(rt);
         JSProto* p = comp.compileProgram(prog, out_result != nullptr);

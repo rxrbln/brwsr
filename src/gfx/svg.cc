@@ -929,6 +929,15 @@ bool rasterize_svg_node(const Node* svg_node, int target_w, int target_h, Color 
 
     float vbx = 0, vby = 0, vbw = 0, vbh = 0;
     bool has_vb = svg_node->has_attr("viewbox") && parse_viewbox(svg_node->attr("viewbox"), vbx, vby, vbw, vbh);
+    if (!has_vb) {
+        for (const auto& ch : svg_node->children) {
+            if (ch->is_element() && ch->tag == "g" && ch->has_attr("viewbox") &&
+                parse_viewbox(ch->attr("viewbox"), vbx, vby, vbw, vbh)) {
+                has_vb = true;
+                break;
+            }
+        }
+    }
 
     float attr_w = 0, attr_h = 0;
     bool has_aw = svg_node->has_attr("width") && parse_svg_px_length(svg_node->attr("width"), attr_w);

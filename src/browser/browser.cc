@@ -106,6 +106,7 @@ bool Browser::load_html(std::string_view html, const Url& base_url) {
     _scroll_dir = 1;
     _hovered_node = nullptr;
     _author_sheets.clear();
+    _loaded_sheet_keys.clear();
     _images.clear();
     _tiles.clear();
     _dirty_chrome = true;
@@ -135,87 +136,26 @@ bool Browser::load_html(std::string_view html, const Url& base_url) {
 
 void Browser::collect_resources(Node* root) {
     if (!root) return;
-    const float vw = static_cast<float>(_w);
-    const float page_h = _headless ? static_cast<float>(_h) : std::max(1.0f, static_cast<float>(_h) - kChromeHeight);
+    // Resolve stylesheets & same-origin <include-fragment> elements before scripts run;
+    // visible <img>/<video poster>/background-image assets are fetched after styles are computed
+    // so display:none subtrees (e.g. mega-menus) never starve visible page media.
+    sync_stylesheets();
 
-    // 1. Walk DOM in source order to preserve stylesheet cascade order and collect image URLs
-    struct SheetSlot { bool is_inline = false; std::string text_or_url; };
-    std::vector<SheetSlot> sheet_slots;
-    std::vector<Url> css_urls;
-    std::vector<std::pair<std::string, Url>> img_reqs;
     std::vector<std::pair<Node*, Url>> fragment_reqs;
-    std::unordered_set<std::string> seen_img_keys;
-
     std::function<void(Node*)> walk = [&](Node* node) {
         if (!node) return;
         if (node->is_element()) {
+            if (node->tag == "noscript" || node->tag == "template") return;
             if (node->tag == "include-fragment" && node->has_attr("src") && fragment_reqs.size() < 4) {
                 Url fu = Url::resolve(_current_url, node->attr("src"));
                 if (fu.valid && fu.host == _current_url.host && !is_tracker_host(fu.host))
                     fragment_reqs.emplace_back(node, fu);
-            } else if (node->tag == "style") {
-                if (!node->has_attr("media") || eval_media_query(node->attr("media"), vw, page_h))
-                    sheet_slots.push_back({true, node->text_content()});
-            } else if (node->tag == "link" && node->has_attr("href") && !node->has_attr("disabled")) {
-                std::string rel = ascii_lower(node->attr("rel"));
-                bool is_css = false;
-                for (auto tok : split_ws(rel)) if (tok == "stylesheet") is_css = true;
-                if (is_css && (!node->has_attr("media") || eval_media_query(node->attr("media"), vw, page_h))) {
-                    Url cu = Url::resolve(_current_url, node->attr("href"));
-                    if (cu.valid && !is_tracker_host(cu.host)) {
-                        sheet_slots.push_back({false, cu.str()});
-                        css_urls.push_back(cu);
-                    }
-                }
-            } else if (node->tag == "img" || node->tag == "a-img") {
-                std::string raw_src(node->attr("src"));
-                if (raw_src.empty()) raw_src = std::string(node->attr("data-src"));
-                // Skip gray SVG data-URI placeholder inside <a-img src="...">
-                bool skip_placeholder = (node->tag == "img" && ascii_istarts_with(raw_src, "data:image/svg+xml") &&
-                                         node->parent && node->parent->is_element() && node->parent->tag == "a-img" &&
-                                         node->parent->has_attr("src"));
-                if (!skip_placeholder && !raw_src.empty() && seen_img_keys.insert(raw_src).second) {
-                    bool lazy = ascii_ieq(node->attr("loading"), "lazy");
-                    // Always decode data: URLs; cap remote images to keep huge pages snappy
-                    if (ascii_istarts_with(raw_src, "data:") || (!lazy && img_reqs.size() < 64) || img_reqs.size() < 40) {
-                        Url iu = Url::resolve(_current_url, raw_src);
-                        if (iu.valid && !is_tracker_host(iu.host))
-                            img_reqs.emplace_back(raw_src, iu);
-                    }
-                }
             }
         }
         for (const auto& ch : node->children) walk(ch.get());
     };
     walk(root);
 
-    // 2. Parallel-fetch stylesheets & parse in exact document order
-    auto css_res = _http.fetch_batch(css_urls, 8);
-    for (const auto& slot : sheet_slots) {
-        if (slot.is_inline) {
-            _author_sheets.push_back(parse_css(slot.text_or_url, vw, page_h));
-        } else {
-            auto it = css_res.find(slot.text_or_url);
-            if (it != css_res.end() && it->second.ok())
-                _author_sheets.push_back(parse_css(it->second.body_text(), vw, page_h));
-        }
-    }
-
-    // 3. Parallel-fetch images & decode
-    std::vector<Url> img_urls;
-    img_urls.reserve(img_reqs.size());
-    for (const auto& kv : img_reqs) img_urls.push_back(kv.second);
-    auto img_res = _http.fetch_batch(img_urls, 8);
-    for (const auto& kv : img_reqs) {
-        auto it = img_res.find(kv.second.str());
-        if (it != img_res.end() && it->second.ok() && !it->second.body.empty()) {
-            auto img = std::make_shared<Image>();
-            if (decode_image(it->second.body.data(), it->second.body.size(), *img))
-                _images[kv.first] = std::move(img);
-        }
-    }
-
-    // 4. Resolve same-origin <include-fragment src="..."> HTML fragments (e.g., GitHub contributions)
     if (!fragment_reqs.empty()) {
         std::vector<Url> furls;
         for (const auto& fr : fragment_reqs) furls.push_back(fr.second);
@@ -232,6 +172,191 @@ void Browser::collect_resources(Node* root) {
     }
 }
 
+void Browser::sync_stylesheets() {
+    if (!_doc || !_doc->root) return;
+    const float vw = static_cast<float>(_w);
+    const float page_h = _headless ? static_cast<float>(_h) : std::max(1.0f, static_cast<float>(_h) - kChromeHeight);
+
+    struct SheetSlot { bool is_inline = false; std::string text_or_url; std::string key; };
+    std::vector<SheetSlot> sheet_slots;
+    std::vector<Url> css_urls;
+
+    std::function<void(Node*)> walk = [&](Node* node) {
+        if (!node) return;
+        if (node->is_element()) {
+            // HTML5 §4.12.2 / §4.12.3: inert <template> and <noscript> (when scripting is active)
+            if (node->tag == "noscript" || node->tag == "template") return;
+            if (node->tag == "style") {
+                if (!node->has_attr("media") || eval_media_query(node->attr("media"), vw, page_h)) {
+                    std::string txt = node->text_content();
+                    std::string k = "inline:" + std::to_string(txt.size()) + ":" + txt.substr(0, std::min<size_t>(48, txt.size()));
+                    sheet_slots.push_back({true, std::move(txt), std::move(k)});
+                }
+            } else if (node->tag == "link" && node->has_attr("href") && !node->has_attr("disabled")) {
+                std::string rel = ascii_lower(node->attr("rel"));
+                bool is_css = false;
+                for (auto tok : split_ws(rel)) if (tok == "stylesheet") is_css = true;
+                if (is_css && (!node->has_attr("media") || eval_media_query(node->attr("media"), vw, page_h))) {
+                    Url cu = Url::resolve(_current_url, node->attr("href"));
+                    if (cu.valid && !is_tracker_host(cu.host)) {
+                        std::string ustr = cu.str();
+                        sheet_slots.push_back({false, ustr, "link:" + ustr});
+                        css_urls.push_back(cu);
+                    }
+                }
+            }
+        }
+        for (const auto& ch : node->children) walk(ch.get());
+    };
+    walk(_doc->root.get());
+
+    // Skip reparsing if the active stylesheet sequence is unchanged
+    std::vector<std::string> new_keys;
+    new_keys.reserve(sheet_slots.size());
+    for (const auto& s : sheet_slots) new_keys.push_back(s.key);
+    if (new_keys == _loaded_sheet_keys && !_author_sheets.empty()) return;
+    _loaded_sheet_keys = std::move(new_keys);
+
+    _author_sheets.clear();
+    auto css_res = _http.fetch_batch(css_urls, 8);
+    for (const auto& slot : sheet_slots) {
+        if (slot.is_inline) {
+            _author_sheets.push_back(parse_css(slot.text_or_url, vw, page_h));
+        } else {
+            auto it = css_res.find(slot.text_or_url);
+            if (it != css_res.end() && it->second.ok())
+                _author_sheets.push_back(parse_css(it->second.body_text(), vw, page_h));
+        }
+    }
+}
+
+void Browser::collect_visible_images() {
+    if (!_doc || !_doc->root) return;
+    const float vw = static_cast<float>(_w);
+    const float page_h = _headless ? static_cast<float>(_h) : std::max(1.0f, static_cast<float>(_h) - kChromeHeight);
+
+    auto pick_srcset_url = [](std::string_view srcset) -> std::string {
+        // HTML5 §4.8.4.3.1: select highest-resolution candidate up to 2x or ~1600w
+        std::string best_url;
+        float best_score = -1.0f;
+        size_t i = 0, n = srcset.size();
+        while (i < n) {
+            while (i < n && (is_ascii_space(srcset[i]) || srcset[i] == ',')) ++i;
+            if (i >= n) break;
+            size_t ustart = i;
+            if (ascii_istarts_with(srcset.substr(i), "data:")) {
+                while (i < n && !is_ascii_space(srcset[i])) ++i;
+            } else {
+                while (i < n && !is_ascii_space(srcset[i]) && srcset[i] != ',') ++i;
+            }
+            std::string_view cand = srcset.substr(ustart, i - ustart);
+            while (i < n && is_ascii_space(srcset[i])) ++i;
+            size_t dstart = i;
+            while (i < n && srcset[i] != ',') ++i;
+            std::string_view desc = trim_view(srcset.substr(dstart, i - dstart));
+            if (i < n && srcset[i] == ',') ++i;
+            if (cand.empty()) continue;
+
+            float score = 1000.0f;
+            if (!desc.empty()) {
+                float v = 0.0f;
+                if (desc.back() == 'w' && parse_float(desc.substr(0, desc.size() - 1), v)) {
+                    score = (v <= 1600.0f) ? v : (1600.0f - (v - 1600.0f) * 0.1f);
+                } else if (desc.back() == 'x' && parse_float(desc.substr(0, desc.size() - 1), v)) {
+                    score = (v <= 2.0f) ? (v * 1000.0f) : (2000.0f - v * 1000.0f * 0.1f);
+                }
+            }
+            if (score > best_score) {
+                best_score = score;
+                best_url = std::string(cand);
+            }
+        }
+        return best_url;
+    };
+
+    auto is_tiny_gif_placeholder = [](std::string_view u) -> bool {
+        return ascii_istarts_with(u, "data:image/gif;base64,") && u.size() < 96;
+    };
+
+    auto pick_picture_src = [&](Node* img) -> std::string {
+        if (!img->parent || !img->parent->is_element() || img->parent->tag != "picture") return {};
+        bool img_has_real_src = img->has_attr("src") && !ascii_istarts_with(img->attr("src"), "data:");
+        for (const auto& ch : img->parent->children) {
+            if (!ch->is_element() || ch->tag != "source") continue;
+            if (ch->has_attr("media") && !eval_media_query(ch->attr("media"), vw, page_h)) continue;
+            std::string_view t = ch->attr("type");
+            if (!t.empty() && t.find("avif") != std::string_view::npos) continue;
+            std::string_view ss = ch->has_attr("srcset") ? ch->attr("srcset") : ch->attr("data-srcset");
+            if (!ss.empty()) {
+                std::string u = pick_srcset_url(ss);
+                if (u.empty()) continue;
+                // Do not let a lazy 1x1 GIF placeholder <source> shadow a real <img src>
+                if (img_has_real_src && is_tiny_gif_placeholder(u)) continue;
+                return u;
+            }
+        }
+        return {};
+    };
+
+    std::vector<std::pair<std::string, Url>> img_reqs;
+    std::unordered_set<std::string> seen_keys;
+    auto queue_img = [&](const std::string& raw, bool eager) {
+        if (raw.empty() || _images.find(raw) != _images.end()) return;
+        if (!seen_keys.insert(raw).second) return;
+        if (!ascii_istarts_with(raw, "data:") && img_reqs.size() >= (eager ? 96u : 64u)) return;
+        Url iu = Url::resolve(_current_url, raw);
+        if (iu.valid && !is_tracker_host(iu.host))
+            img_reqs.emplace_back(raw, iu);
+    };
+
+    std::function<void(Node*)> walk = [&](Node* node) {
+        if (!node) return;
+        if (node->is_element()) {
+            if (node->tag == "noscript" || node->tag == "template") return;
+            auto sit = _styles.find(node);
+            if (sit != _styles.end()) {
+                if (sit->second.display == Display::None) return;
+                if (!sit->second.background_image.empty())
+                    queue_img(sit->second.background_image, true);
+            }
+            if (node->tag == "img" || node->tag == "a-img") {
+                std::string raw_src;
+                if (node->tag == "img") raw_src = pick_picture_src(node);
+                if (raw_src.empty() && node->has_attr("srcset")) raw_src = pick_srcset_url(node->attr("srcset"));
+                if (raw_src.empty()) raw_src = std::string(node->attr("src"));
+                if (raw_src.empty()) raw_src = std::string(node->attr("data-src"));
+                if (node->tag == "img" && !raw_src.empty() && raw_src != node->attr("src"))
+                    node->set_attr("data-resolved-src", raw_src);
+                bool skip_placeholder = (node->tag == "img" && ascii_istarts_with(raw_src, "data:image/svg+xml") &&
+                                         node->parent && node->parent->is_element() && node->parent->tag == "a-img" &&
+                                         node->parent->has_attr("src"));
+                if (!skip_placeholder) {
+                    bool lazy = ascii_ieq(node->attr("loading"), "lazy");
+                    queue_img(raw_src, !lazy);
+                }
+            } else if (node->tag == "video" && node->has_attr("poster")) {
+                queue_img(std::string(node->attr("poster")), true);
+            }
+        }
+        for (const auto& ch : node->children) walk(ch.get());
+    };
+    walk(_doc->root.get());
+
+    if (img_reqs.empty()) return;
+    std::vector<Url> img_urls;
+    img_urls.reserve(img_reqs.size());
+    for (const auto& kv : img_reqs) img_urls.push_back(kv.second);
+    auto img_res = _http.fetch_batch(img_urls, 8);
+    for (const auto& kv : img_reqs) {
+        auto it = img_res.find(kv.second.str());
+        if (it != img_res.end() && it->second.ok() && !it->second.body.empty()) {
+            auto img = std::make_shared<Image>();
+            if (decode_image(it->second.body.data(), it->second.body.size(), *img))
+                _images[kv.first] = std::move(img);
+        }
+    }
+}
+
 void Browser::run_scripts(Node* root) {
     if (!root || !_js.available()) return;
 
@@ -239,29 +364,39 @@ void Browser::run_scripts(Node* root) {
     struct ScriptSlot { bool is_inline = false; std::string code_or_url; };
     std::vector<ScriptSlot> slots;
     std::vector<Url> ext_urls;
+    std::vector<Node*> onload_links;
 
     std::function<void(Node*)> walk = [&](Node* node) {
         if (!node) return;
-        if (node->is_element() && node->tag == "script") {
-            std::string_view type = node->attr("type");
-            bool is_js = type.empty() || ascii_ieq(type, "text/javascript") ||
-                         ascii_ieq(type, "application/javascript") || ascii_ieq(type, "module");
-            if (is_js) {
-                if (node->has_attr("src")) {
-                    Url su = Url::resolve(_current_url, node->attr("src"));
-                    if (su.valid && !is_tracker_host(su.host) && ext_urls.size() < 12) {
-                        slots.push_back({false, su.str()});
-                        ext_urls.push_back(su);
+        if (node->is_element()) {
+            if (node->tag == "noscript" || node->tag == "template") return;
+            if (node->tag == "link" && node->has_attr("onload") && node->has_attr("href")) {
+                std::string rel = ascii_lower(node->attr("rel"));
+                if (rel.find("stylesheet") != std::string::npos) onload_links.push_back(node);
+            } else if (node->tag == "script") {
+                std::string_view type = node->attr("type");
+                bool is_js = type.empty() || ascii_ieq(type, "text/javascript") ||
+                             ascii_ieq(type, "application/javascript") || ascii_ieq(type, "module");
+                if (is_js) {
+                    if (node->has_attr("src")) {
+                        Url su = Url::resolve(_current_url, node->attr("src"));
+                        if (su.valid && !is_tracker_host(su.host) && ext_urls.size() < 24) {
+                            slots.push_back({false, su.str()});
+                            ext_urls.push_back(su);
+                        }
+                    } else {
+                        std::string code = node->text_content();
+                        if (!trim_view(code).empty()) slots.push_back({true, std::move(code)});
                     }
-                } else {
-                    std::string code = node->text_content();
-                    if (!trim_view(code).empty()) slots.push_back({true, std::move(code)});
                 }
             }
         }
         for (const auto& ch : node->children) walk(ch.get());
     };
     walk(root);
+
+    // Fire <link rel="stylesheet" onload="..."> handlers (e.g. async print->all stylesheet swaps)
+    for (Node* lnk : onload_links) _js.dispatch_event(lnk, "load");
 
     auto fetched = _http.fetch_batch(ext_urls, 6);
     for (const auto& slot : slots) {
@@ -270,7 +405,7 @@ void Browser::run_scripts(Node* root) {
             code = slot.code_or_url;
         } else {
             auto it = fetched.find(slot.code_or_url);
-            if (it != fetched.end() && it->second.ok() && it->second.body.size() < (512u << 10))
+            if (it != fetched.end() && it->second.ok() && it->second.body.size() < (2u << 20))
                 code = it->second.body_text();
         }
         if (code.empty()) continue;
@@ -380,30 +515,9 @@ void Browser::update() {
     const float page_h = std::max(1.0f, static_cast<float>(_h) - chrome_y);
 
     if (_doc->dirty_style) {
+        sync_stylesheets();
         _styles = compute_styles(*_doc, _author_sheets, static_cast<float>(_w), page_h);
-        // Batch-load any CSS background-image URLs discovered during style resolution
-        std::vector<std::pair<std::string, Url>> bg_reqs;
-        std::unordered_set<std::string> seen;
-        for (const auto& kv : _styles) {
-            const std::string& raw = kv.second.background_image;
-            if (!raw.empty() && _images.find(raw) == _images.end() && seen.insert(raw).second && bg_reqs.size() < 24) {
-                Url u = Url::resolve(_current_url, raw);
-                if (u.valid && !is_tracker_host(u.host)) bg_reqs.emplace_back(raw, u);
-            }
-        }
-        if (!bg_reqs.empty()) {
-            std::vector<Url> urls;
-            for (const auto& r : bg_reqs) urls.push_back(r.second);
-            auto res = _http.fetch_batch(urls, 6);
-            for (const auto& r : bg_reqs) {
-                auto it = res.find(r.second.str());
-                if (it != res.end() && it->second.ok() && !it->second.body.empty()) {
-                    auto img = std::make_shared<Image>();
-                    if (decode_image(it->second.body.data(), it->second.body.size(), *img))
-                        _images[r.first] = std::move(img);
-                }
-            }
-        }
+        collect_visible_images();
         _doc->dirty_style = false;
         _doc->dirty_layout = true;
     }

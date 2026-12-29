@@ -5,24 +5,35 @@
 #include "gfx/paint.h"
 
 #include <algorithm>
+#include <cmath>
 
 namespace brwsr {
 
 namespace {
 
-void paint_box(const LayoutBox& box, std::vector<DrawCmd>& target, std::vector<DrawCmd>& fixed_out,
-               float inherited_opacity, bool in_fixed_layer) {
+bool is_flex_or_grid_container(const LayoutBox& box) {
+    Display d = box.style.display;
+    return d == Display::Flex || d == Display::InlineFlex ||
+           d == Display::Grid || d == Display::InlineGrid;
+}
+
+bool establishes_stacking_context(const LayoutBox& box, bool is_root, bool parent_flex_or_grid = false) {
+    if (is_root) return true;
     const auto& st = box.style;
-    if (st.visually_hidden) return;
-    const float op = inherited_opacity * st.opacity;
-    if (op <= 0.0f) return;
+    if (st.position == Position::Fixed) return true;
+    // CSS 2.1 §9.9 + CSS Flexbox L1 §5.4 + CSS Grid L1 §5.4:
+    // Positioned boxes OR flex/grid items with non-auto z-index establish stacking contexts.
+    if (!st.z_index_auto && (st.position != Position::Static || parent_flex_or_grid)) return true;
+    if (st.opacity < 1.0f || st.filter_invert) return true;
+    if (st.overflow == Overflow::Hidden || st.overflow == Overflow::Scroll || st.overflow == Overflow::Auto) return true;
+    if (st.translate_x.value != 0.0f || st.translate_x.calc_pct != 0.0f ||
+        st.translate_y.value != 0.0f || st.translate_y.calc_pct != 0.0f)
+        return true;
+    return false;
+}
 
-    // Position: fixed subtrees route into the viewport-anchored fixed layer so scrolling
-    // never invalidates or shifts them out of place.
-    const bool enter_fixed = (!in_fixed_layer && st.position == Position::Fixed);
-    std::vector<DrawCmd>& out = enter_fixed ? fixed_out : target;
-    const bool now_fixed = in_fixed_layer || enter_fixed;
-
+void paint_box_self(const LayoutBox& box, std::vector<DrawCmd>& out, float op, bool& pushed_clip) {
+    const auto& st = box.style;
     Rect bb = box.border_box;
     Rect cb = box.content_box;
 
@@ -46,18 +57,75 @@ void paint_box(const LayoutBox& box, std::vector<DrawCmd>& target, std::vector<D
             out.push_back(std::move(cmd));
         }
 
-        // 2. Background color & background-image
+        // 2. Background color & background-image (CSS Backgrounds & Borders L3: size/repeat/position)
         if (!st.background.transparent()) {
             DisplayList::fill_rect_into(out, bb, st.background, radius, op);
         }
-        if (box.bg_image && box.bg_image->valid()) {
-            DrawCmd cmd;
-            cmd.op = DrawOp::Image;
-            cmd.rect = bb;
-            cmd.image = box.bg_image;
-            cmd.opacity = op;
-            cmd.radius = radius;
-            out.push_back(std::move(cmd));
+        if (box.bg_image && box.bg_image->valid() && !bb.empty()) {
+            if (st.bg_size == BgSize::Cover || st.bg_size == BgSize::Contain) {
+                DrawCmd cmd;
+                cmd.op = DrawOp::Image;
+                cmd.rect = bb;
+                cmd.image = box.bg_image;
+                cmd.object_fit = (st.bg_size == BgSize::Cover) ? ObjectFit::Cover : ObjectFit::Contain;
+                cmd.opacity = op;
+                cmd.radius = radius;
+                cmd.filter_invert = st.filter_invert;
+                out.push_back(std::move(cmd));
+            } else {
+                float iw = static_cast<float>(box.bg_image->width);
+                float ih = static_cast<float>(box.bg_image->height);
+                if (st.bg_size == BgSize::Explicit) {
+                    bool has_w = !st.bg_size_w.is_auto();
+                    bool has_h = !st.bg_size_h.is_auto();
+                    float rw = has_w ? st.bg_size_w.resolve(bb.w, st.font_size, 16.0f, bb.w, bb.h) : 0.0f;
+                    float rh = has_h ? st.bg_size_h.resolve(bb.h, st.font_size, 16.0f, bb.w, bb.h) : 0.0f;
+                    if (has_w && has_h) { iw = rw; ih = rh; }
+                    else if (has_w && iw > 0.0f) { ih = rw * (ih / iw); iw = rw; }
+                    else if (has_h && ih > 0.0f) { iw = rh * (iw / ih); ih = rh; }
+                }
+                if (iw >= 1.0f && ih >= 1.0f) {
+                    auto resolve_pos = [&](const Length& l, float box_d, float img_d) -> float {
+                        if (l.unit == Length::Unit::Percent) return (box_d - img_d) * (l.value * 0.01f);
+                        return l.resolve(box_d, st.font_size, 16.0f, bb.w, bb.h);
+                    };
+                    float px = resolve_pos(st.bg_pos_x, bb.w, iw);
+                    float py = resolve_pos(st.bg_pos_y, bb.h, ih);
+
+                    DisplayList::push_clip_into(out, bb);
+                    if (st.bg_repeat == BgRepeat::NoRepeat) {
+                        DrawCmd cmd;
+                        cmd.op = DrawOp::Image;
+                        cmd.rect = {bb.x + px, bb.y + py, iw, ih};
+                        cmd.image = box.bg_image;
+                        cmd.opacity = op;
+                        cmd.radius = radius;
+                        cmd.filter_invert = st.filter_invert;
+                        out.push_back(std::move(cmd));
+                    } else {
+                        bool rx = (st.bg_repeat == BgRepeat::Repeat || st.bg_repeat == BgRepeat::RepeatX);
+                        bool ry = (st.bg_repeat == BgRepeat::Repeat || st.bg_repeat == BgRepeat::RepeatY);
+                        float sx = rx ? (px - std::ceil(px / iw) * iw) : px;
+                        float sy = ry ? (py - std::ceil(py / ih) * ih) : py;
+                        int count = 0;
+                        for (float y = sy; y < bb.h && count < 64; y += ih) {
+                            for (float x = sx; x < bb.w && count < 64; x += iw) {
+                                DrawCmd cmd;
+                                cmd.op = DrawOp::Image;
+                                cmd.rect = {bb.x + x, bb.y + y, iw, ih};
+                                cmd.image = box.bg_image;
+                                cmd.opacity = op;
+                                cmd.filter_invert = st.filter_invert;
+                                out.push_back(std::move(cmd));
+                                ++count;
+                                if (!rx) break;
+                            }
+                            if (!ry) break;
+                        }
+                    }
+                    DisplayList::pop_clip_into(out);
+                }
+            }
         }
 
         // 3. Borders
@@ -76,8 +144,8 @@ void paint_box(const LayoutBox& box, std::vector<DrawCmd>& target, std::vector<D
     }
 
     // 4. Optional clipping
-    const bool clip = (st.overflow == Overflow::Hidden || st.overflow == Overflow::Scroll || st.overflow == Overflow::Auto);
-    if (clip) DisplayList::push_clip_into(out, bb);
+    pushed_clip = (st.overflow == Overflow::Hidden || st.overflow == Overflow::Scroll || st.overflow == Overflow::Auto);
+    if (pushed_clip) DisplayList::push_clip_into(out, bb);
 
     // 5. Image / inline SVG payload
     if (st.visible && box.image && box.image->valid()) {
@@ -88,6 +156,7 @@ void paint_box(const LayoutBox& box, std::vector<DrawCmd>& target, std::vector<D
         cmd.object_fit = st.object_fit;
         cmd.opacity = op;
         cmd.radius = radius;
+        cmd.filter_invert = st.filter_invert;
         out.push_back(std::move(cmd));
     }
 
@@ -112,20 +181,136 @@ void paint_box(const LayoutBox& box, std::vector<DrawCmd>& target, std::vector<D
         cmd.opacity = op;
         out.push_back(std::move(cmd));
     }
+}
 
-    // 7. Children sorted stably by z-index, with positioned boxes above non-positioned at z=0 (CSS 2.1 App. E)
-    std::vector<const LayoutBox*> sorted;
-    sorted.reserve(box.children.size());
-    for (const auto& ch : box.children) sorted.push_back(ch.get());
-    std::stable_sort(sorted.begin(), sorted.end(), [](const LayoutBox* a, const LayoutBox* b) {
-        if (a->style.z_index != b->style.z_index) return a->style.z_index < b->style.z_index;
-        bool pa = (a->style.position != Position::Static);
-        bool pb = (b->style.position != Position::Static);
-        return (!pa && pb);
+struct ScLayer {
+    const LayoutBox* box = nullptr;
+    float opacity = 1.0f;
+    int   z_index = 0;
+    uint32_t dom_order = 0;
+    bool  is_sc = false;
+};
+
+void paint_stacking_context(const LayoutBox& box, std::vector<DrawCmd>& target,
+                            std::vector<DrawCmd>& fixed_out, float inherited_opacity,
+                            bool in_fixed_layer, bool is_root);
+
+void collect_sc_layers(const LayoutBox& parent, float inherited_opacity, bool in_fixed_layer,
+                       std::vector<ScLayer>& neg_sc, std::vector<ScLayer>& zero_pos,
+                       std::vector<ScLayer>& pos_sc, std::vector<ScLayer>& fixed_sc) {
+    std::vector<const LayoutBox*> ordered;
+    ordered.reserve(parent.children.size());
+    for (const auto& ch : parent.children) ordered.push_back(ch.get());
+    std::stable_sort(ordered.begin(), ordered.end(), [](const LayoutBox* a, const LayoutBox* b) {
+        return a->dom_order < b->dom_order;
     });
-    for (const LayoutBox* ch : sorted) paint_box(*ch, out, fixed_out, op, now_fixed);
+
+    const bool pfg = is_flex_or_grid_container(parent);
+    for (const LayoutBox* ch : ordered) {
+        const auto& cst = ch->style;
+        if (cst.visually_hidden) continue;
+        const float op = inherited_opacity * cst.opacity;
+        if (op <= 0.0f) continue;
+
+        if (!in_fixed_layer && cst.position == Position::Fixed) {
+            fixed_sc.push_back({ch, inherited_opacity, cst.z_index, ch->dom_order, true});
+            continue;
+        }
+        if (establishes_stacking_context(*ch, false, pfg)) {
+            int z = cst.z_index_auto ? 0 : cst.z_index;
+            ScLayer item{ch, inherited_opacity, z, ch->dom_order, true};
+            if (z < 0) neg_sc.push_back(item);
+            else if (z > 0) pos_sc.push_back(item);
+            else zero_pos.push_back(item);
+            continue;
+        }
+        if (cst.position != Position::Static) {
+            zero_pos.push_back({ch, inherited_opacity, 0, ch->dom_order, false});
+        }
+        // Non-stacking-context boxes propagate positioned / z-indexed descendants to enclosing stacking context
+        collect_sc_layers(*ch, op, in_fixed_layer, neg_sc, zero_pos, pos_sc, fixed_sc);
+    }
+}
+
+void paint_normal_flow_children(const LayoutBox& parent, std::vector<DrawCmd>& out, float inherited_opacity) {
+    std::vector<const LayoutBox*> ordered;
+    ordered.reserve(parent.children.size());
+    for (const auto& ch : parent.children) ordered.push_back(ch.get());
+    std::stable_sort(ordered.begin(), ordered.end(), [](const LayoutBox* a, const LayoutBox* b) {
+        return a->dom_order < b->dom_order;
+    });
+
+    const bool pfg = is_flex_or_grid_container(parent);
+    for (const LayoutBox* ch : ordered) {
+        const auto& cst = ch->style;
+        if (cst.visually_hidden) continue;
+        const float op = inherited_opacity * cst.opacity;
+        if (op <= 0.0f) continue;
+        if (cst.position != Position::Static || establishes_stacking_context(*ch, false, pfg)) continue;
+        bool clip = false;
+        paint_box_self(*ch, out, op, clip);
+        paint_normal_flow_children(*ch, out, op);
+        if (clip) DisplayList::pop_clip_into(out);
+    }
+}
+
+void paint_stacking_context(const LayoutBox& box, std::vector<DrawCmd>& target,
+                            std::vector<DrawCmd>& fixed_out, float inherited_opacity,
+                            bool in_fixed_layer, bool is_root) {
+    const auto& st = box.style;
+    if (st.visually_hidden) return;
+    const float op = inherited_opacity * st.opacity;
+    if (op <= 0.0f) return;
+
+    const bool enter_fixed = (!in_fixed_layer && st.position == Position::Fixed);
+    std::vector<DrawCmd>& out = enter_fixed ? fixed_out : target;
+    const bool now_fixed = in_fixed_layer || enter_fixed;
+
+    bool clip = false;
+    paint_box_self(box, out, op, clip);
+
+    std::vector<ScLayer> neg_sc, zero_pos, pos_sc, fixed_sc;
+    collect_sc_layers(box, op, now_fixed, neg_sc, zero_pos, pos_sc, fixed_sc);
+
+    auto by_z_and_order = [](const ScLayer& a, const ScLayer& b) {
+        if (a.z_index != b.z_index) return a.z_index < b.z_index;
+        return a.dom_order < b.dom_order;
+    };
+    std::stable_sort(neg_sc.begin(), neg_sc.end(), by_z_and_order);
+    std::stable_sort(zero_pos.begin(), zero_pos.end(), [](const ScLayer& a, const ScLayer& b) {
+        return a.dom_order < b.dom_order;
+    });
+    std::stable_sort(pos_sc.begin(), pos_sc.end(), by_z_and_order);
+    std::stable_sort(fixed_sc.begin(), fixed_sc.end(), by_z_and_order);
+
+    // CSS 2.1 Appendix E painting order:
+    // (1) Negative z-index stacking contexts
+    for (const auto& sc : neg_sc)
+        paint_stacking_context(*sc.box, out, fixed_out, sc.opacity, now_fixed, false);
+    // (2) Non-positioned normal flow descendants in DOM order
+    paint_normal_flow_children(box, out, op);
+    // (3) Positioned z-index: auto / 0 boxes and z-index: 0 stacking contexts in DOM order
+    for (const auto& item : zero_pos) {
+        if (item.is_sc) {
+            paint_stacking_context(*item.box, out, fixed_out, item.opacity, now_fixed, false);
+        } else {
+            const float iop = item.opacity * item.box->style.opacity;
+            bool iclip = false;
+            paint_box_self(*item.box, out, iop, iclip);
+            paint_normal_flow_children(*item.box, out, iop);
+            if (iclip) DisplayList::pop_clip_into(out);
+        }
+    }
+    // (4) Positive z-index stacking contexts
+    for (const auto& sc : pos_sc)
+        paint_stacking_context(*sc.box, out, fixed_out, sc.opacity, now_fixed, false);
 
     if (clip) DisplayList::pop_clip_into(out);
+
+    // Viewport-anchored fixed layers route into fixed_out (outside scrollable clip)
+    for (const auto& fsc : fixed_sc)
+        paint_stacking_context(*fsc.box, fixed_out, fixed_out, fsc.opacity, true, false);
+    (void)is_root;
 }
 
 } // namespace
@@ -152,7 +337,7 @@ void build_display_list(const LayoutBox* root, DisplayList& out) {
     out.clear_color = clear;
     out.content_height = root->border_box.h;
 
-    paint_box(*root, out.cmds, out.fixed_cmds, 1.0f, false);
+    paint_stacking_context(*root, out.cmds, out.fixed_cmds, 1.0f, false, true);
 }
 
 } // namespace brwsr

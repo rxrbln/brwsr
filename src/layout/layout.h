@@ -37,6 +37,7 @@ struct InlineRun {
 struct LayoutBox {
     const Node*   node = nullptr;
     ComputedStyle style;
+    uint32_t      dom_order = 0;
 
     Rect border_box;
     Rect content_box;
