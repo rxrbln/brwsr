@@ -33,7 +33,7 @@ CORE_SRC := \
 
 HOST_CXXFLAGS := $(OPT) -g -std=c++20 -Wall -Wextra -Werror \
 	-fno-exceptions -fno-rtti -fno-threadsafe-statics \
-	-Isrc -Ikrnl/include -Ikrnl/user -MMD -MP
+	-Isrc -Ikrnl/include -Ikrnl/user -Ikrnl/lib -MMD -MP
 HOST_LDFLAGS := -lpthread -lm
 
 ifeq ($(USE_SDL2),1)
@@ -110,7 +110,7 @@ KRNL_CXXFLAGS := --target=$(KRNL_TRIPLE) -ffreestanding -fno-pic -fno-pie \
 	-fno-exceptions -fno-rtti -fno-threadsafe-statics -fno-use-cxa-atexit \
 	-fno-c++-static-destructors -nostdinc++ -ffunction-sections -fdata-sections \
 	-DBRWSR_HAS_GL -DBRWSR_KRNL \
-	-Isrc -Ikrnl/include -Ikrnl/include/c++ -Ikrnl/include/libc -Ikrnl/user -MMD -MP
+	-Isrc -Ikrnl/include -Ikrnl/include/c++ -Ikrnl/include/libc -Ikrnl/user -Ikrnl/lib -MMD -MP
 
 KRNL_SRC := $(CORE_SRC) src/js/js_engine.cc src/platform/platform_krnl.cc src/main.cc
 KRNL_OBJ := $(KRNL_SRC:%.cc=$(KRNL_DIR)/%.o)
