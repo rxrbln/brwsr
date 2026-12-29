@@ -182,12 +182,23 @@ ComplexSelector parse_complex_selector(std::string_view raw) {
         SimpleSelector ss;
         if (!parse_simple_selector(s, pos, ss)) break;
         if (!ss.id.empty()) ++cs.specificity.a;
-        uint16_t pseudo_b = 0;
+        uint16_t pseudo_a = 0, pseudo_b = 0, pseudo_c = 0;
         for (const auto& p : ss.pseudos) {
             if (p.rfind("where(", 0) == 0) continue; // :where() has zero specificity
+            if ((p.rfind("not(", 0) == 0 || p.rfind("is(", 0) == 0) && p.back() == ')') {
+                size_t open = p.find('(');
+                auto inner = parse_selector_list(std::string_view(p).substr(open + 1, p.size() - open - 2));
+                Specificity best{};
+                for (const auto& isel : inner)
+                    if (isel.specificity.packed() > best.packed()) best = isel.specificity;
+                pseudo_a += best.a; pseudo_b += best.b; pseudo_c += best.c;
+                continue;
+            }
             ++pseudo_b;
         }
+        cs.specificity.a += pseudo_a;
         cs.specificity.b += static_cast<uint16_t>(ss.classes.size() + ss.attrs.size() + pseudo_b);
+        cs.specificity.c += pseudo_c;
         if (!ss.tag.empty() && ss.tag != "*") ++cs.specificity.c;
         cs.parts.push_back(std::move(ss));
 

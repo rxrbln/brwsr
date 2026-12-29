@@ -119,6 +119,10 @@ struct ComputedStyle {
     Color border_left_color = Color::clear();
     float border_radius = 0.0f;
     bool  border_radius_pct = false;
+    float border_spacing = 0.0f;
+
+    Length translate_x = Length::px(0);
+    Length translate_y = Length::px(0);
 
     Color       background = Color::clear();
     std::string background_image; // resolved URL from background-image: url(...)

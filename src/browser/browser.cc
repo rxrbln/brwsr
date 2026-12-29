@@ -213,7 +213,7 @@ void Browser::collect_resources(Node* root) {
     if (!fragment_reqs.empty()) {
         std::vector<Url> furls;
         for (const auto& fr : fragment_reqs) furls.push_back(fr.second);
-        auto fres = _http.fetch_batch(furls, 4);
+        auto fres = _http.fetch_batch(furls, 4, true);
         for (const auto& fr : fragment_reqs) {
             auto it = fres.find(fr.second.str());
             if (it == fres.end() || !it->second.ok() || it->second.body.empty()) continue;

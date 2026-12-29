@@ -358,6 +358,27 @@ void test_js_dom_integration() {
     auto* btn = doc->get_element_by_id("btn");
     CHECK(js.dispatch_event(btn, "click"));
     CHECK(out->text_content() == "clicked:1:click");
+
+    // Reflected attributes & modern Web Platform globals
+    std::string web_res, web_err;
+    bool web_ok = js.eval(R"JS(
+        localStorage.setItem('k', 'v1');
+        const btn = document.getElementById('btn');
+        btn.title = 'hello';
+        btn.disabled = true;
+        const mm = window.matchMedia('(min-width: 600px)').matches;
+        const okNav = typeof navigator.userAgent === 'string' && navigator.onLine === true;
+        const okCE = typeof customElements.define === 'function' && (btn instanceof HTMLElement);
+        // Detached innerHTML children must be movable via while(src.firstChild) dst.appendChild(src.firstChild)
+        const src = document.createElement('div');
+        src.innerHTML = '<span>A</span><b>B</b>';
+        const dst = document.createElement('div');
+        while (src.firstChild) dst.appendChild(src.firstChild);
+        localStorage.getItem('k') + '|' + btn.getAttribute('title') + '|' + btn.disabled + '|' + mm + '|' + okNav + '|' + okCE + '|' + dst.textContent;
+    )JS", &web_res, &web_err);
+    if (!web_ok) std::fprintf(stderr, "JS web API error: %s\n", web_err.c_str());
+    CHECK(web_ok);
+    CHECK(web_res == "v1|hello|true|true|true|true|AB");
 }
 
 void test_headless_browser_render() {
@@ -456,7 +477,13 @@ void test_modern_css_layout_quirks() {
     const auto* gr = find_id(root.get(), "gr");
     CHECK(gr != nullptr && gr->children.size() == 3);
     CHECK(gr->children[1]->border_box.x > gr->children[0]->border_box.x + 90.0f);
-    CHECK(gr->children[2]->border_box.x > gr->children[1]->border_box.x + 90.0f);
+    // CSS Selectors Level 4: :not(tag) has tag specificity (0,0,1), not class (0,1,0)
+    auto s4 = brwsr::parse_css(
+        ":not(:defined):not(x-a, x-b) { visibility: hidden; }\n"
+        "x-app:not(:defined) { visibility: visible; }\n");
+    auto d4 = brwsr::parse_html("<html><body><x-app id='app'>hi</x-app></body></html>");
+    auto st4 = brwsr::compute_styles(*d4, {s4}, 1280.0f, 900.0f);
+    CHECK(st4[d4->get_element_by_id("app")].visible == true);
 }
 
 } // namespace

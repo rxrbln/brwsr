@@ -205,30 +205,30 @@ int connect_tcp(const std::string& host, uint16_t port, std::string& error, int 
 } // namespace
 
 HttpResponse HttpClient::fetch(std::string_view url_str, int max_redirects) {
-    return fetch(Url::parse(url_str), max_redirects);
+    return fetch(Url::parse(url_str), max_redirects, false);
 }
 
-HttpResponse HttpClient::fetch(const Url& url, int max_redirects) {
+HttpResponse HttpClient::fetch(const Url& url, int max_redirects, bool xhr) {
     if (!url.valid) {
         HttpResponse r;
         r.error = "Invalid URL";
         return r;
     }
-    std::string key = url.str();
+    std::string key = xhr ? ("xhr:" + url.str()) : url.str();
     auto it = _cache.find(key);
     if (it != _cache.end()) return it->second;
 
-    HttpResponse r = fetch_uncached(url, max_redirects);
+    HttpResponse r = fetch_uncached(url, max_redirects, xhr);
     if (r.ok() && url.scheme != "about" && r.body.size() < (8u << 20))
         _cache[key] = r;
     return r;
 }
 
-HttpResponse HttpClient::fetch_uncached(const Url& url, int max_redirects) {
+HttpResponse HttpClient::fetch_uncached(const Url& url, int max_redirects, bool xhr) {
     if (url.scheme == "about") return fetch_about(url);
     if (url.scheme == "data") return fetch_data(url);
     if (url.scheme == "file") return fetch_file(url);
-    if (url.scheme == "http" || url.scheme == "https") return fetch_http(url, max_redirects);
+    if (url.scheme == "http" || url.scheme == "https") return fetch_http(url, max_redirects, xhr);
 
     HttpResponse r;
     r.final_url = url;
@@ -236,14 +236,15 @@ HttpResponse HttpClient::fetch_uncached(const Url& url, int max_redirects) {
     return r;
 }
 
-std::unordered_map<std::string, HttpResponse> HttpClient::fetch_batch(const std::vector<Url>& urls, int max_concurrency) {
+std::unordered_map<std::string, HttpResponse> HttpClient::fetch_batch(const std::vector<Url>& urls, int max_concurrency, bool xhr) {
     std::unordered_map<std::string, HttpResponse> out;
     std::vector<Url> todo;
     for (const auto& u : urls) {
         if (!u.valid) continue;
         std::string key = u.str();
+        std::string ckey = xhr ? ("xhr:" + key) : key;
         if (out.find(key) != out.end()) continue;
-        auto cit = _cache.find(key);
+        auto cit = _cache.find(ckey);
         if (cit != _cache.end()) {
             out[key] = cit->second;
             continue;
@@ -262,10 +263,11 @@ std::unordered_map<std::string, HttpResponse> HttpClient::fetch_batch(const std:
             for (;;) {
                 size_t i = next_idx.fetch_add(1);
                 if (i >= todo.size()) break;
-                HttpResponse r = fetch_uncached(todo[i], 6);
+                HttpResponse r = fetch_uncached(todo[i], 6, xhr);
                 std::string key = todo[i].str();
+                std::string ckey = xhr ? ("xhr:" + key) : key;
                 std::lock_guard<std::mutex> lk(mu);
-                if (r.ok() && r.body.size() < (8u << 20)) _cache[key] = r;
+                if (r.ok() && r.body.size() < (8u << 20)) _cache[ckey] = r;
                 out[key] = std::move(r);
             }
         };
@@ -279,9 +281,10 @@ std::unordered_map<std::string, HttpResponse> HttpClient::fetch_batch(const std:
     (void)max_concurrency;
 #endif
     for (const auto& u : todo) {
-        HttpResponse r = fetch_uncached(u, 6);
+        HttpResponse r = fetch_uncached(u, 6, xhr);
         std::string key = u.str();
-        if (r.ok() && r.body.size() < (8u << 20)) _cache[key] = r;
+        std::string ckey = xhr ? ("xhr:" + key) : key;
+        if (r.ok() && r.body.size() < (8u << 20)) _cache[ckey] = r;
         out[key] = std::move(r);
     }
     return out;
@@ -376,7 +379,7 @@ HttpResponse HttpClient::fetch_file(const Url& url) {
     return r;
 }
 
-HttpResponse HttpClient::fetch_http(const Url& url, int redirects_left) {
+HttpResponse HttpClient::fetch_http(const Url& url, int redirects_left, bool xhr) {
     HttpResponse r;
     r.final_url = url;
 
@@ -395,8 +398,9 @@ HttpResponse HttpClient::fetch_http(const Url& url, int redirects_left) {
                       "User-Agent: Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) brwsr/0.1 Safari/537.36\r\n"
                       "Accept: text/html,application/xhtml+xml,text/css,image/jxl,image/webp,image/png,image/jpeg,image/gif,image/svg+xml,*/*;q=0.8\r\n"
                       "Accept-Language: en-US,en;q=0.9\r\n"
-                      "Accept-Encoding: gzip, deflate, zstd\r\n"
-                      "Connection: close\r\n\r\n";
+                      "Accept-Encoding: gzip, deflate, zstd\r\n";
+    if (xhr) req += "X-Requested-With: XMLHttpRequest\r\n";
+    req += "Connection: close\r\n\r\n";
 
     size_t sent = 0;
     while (sent < req.size()) {
@@ -468,7 +472,7 @@ HttpResponse HttpClient::fetch_http(const Url& url, int redirects_left) {
         auto it = r.headers.find("location");
         if (it != r.headers.end() && !it->second.empty()) {
             Url next = Url::resolve(url, it->second);
-            if (next.valid) return fetch_uncached(next, redirects_left - 1);
+            if (next.valid) return fetch_uncached(next, redirects_left - 1, xhr);
         }
     }
 

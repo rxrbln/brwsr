@@ -842,36 +842,96 @@ struct LayoutCtx {
         find_rows(box.node);
         if (rows.empty()) { box.content_box.h = 0.0f; return; }
 
+        const float sp = std::max(0.0f, box.style.border_spacing);
+        auto cell_span = [](const Node* c) -> size_t {
+            int s = 1;
+            if (c->has_attr("colspan")) parse_int(c->attr("colspan"), s);
+            return static_cast<size_t>(std::clamp(s, 1, 64));
+        };
+
         size_t max_cols = 1;
         for (const Node* r : rows) {
             size_t c = 0;
             for (const auto& ch : r->children)
-                if (ch->is_element() && (ch->tag == "td" || ch->tag == "th" || style_of(ch.get()).display == Display::TableCell)) ++c;
+                if (ch->is_element() && (ch->tag == "td" || ch->tag == "th" || style_of(ch.get()).display == Display::TableCell))
+                    c += cell_span(ch.get());
             max_cols = std::max(max_cols, c);
         }
-        float col_w = content_w / static_cast<float>(max_cols);
-        float cur_y = content_y;
+
+        // Compute per-column widths respecting explicit cell widths (e.g., GitHub ContributionCalendar 10px cells)
+        std::vector<float> col_w(max_cols, 0.0f);
+        bool any_explicit = false;
         for (const Node* r : rows) {
-            std::vector<std::unique_ptr<LayoutBox>> cells;
-            float row_h = 0.0f;
+            size_t col = 0;
+            for (const auto& ch : r->children) {
+                if (!ch->is_element()) continue;
+                const auto& cst = style_of(ch.get());
+                if (ch->tag != "td" && ch->tag != "th" && cst.display != Display::TableCell) continue;
+                size_t span = cell_span(ch.get());
+                if (span == 1 && col < max_cols && !cst.width.is_auto() && cst.width.unit != Length::Unit::Percent) {
+                    float cw = len(cst.width, content_w, cst.font_size);
+                    if (cst.box_sizing == BoxSizing::ContentBox)
+                        cw += len(cst.padding.left, content_w, cst.font_size) + len(cst.padding.right, content_w, cst.font_size) + cst.border_left + cst.border_right;
+                    col_w[col] = std::max(col_w[col], cw);
+                    any_explicit = true;
+                }
+                col += span;
+            }
+        }
+
+        float total_sp = sp * static_cast<float>(max_cols + 1);
+        float avail_cols_w = std::max(1.0f, content_w - total_sp);
+        if (any_explicit) {
+            float used = 0.0f;
+            size_t unset = 0;
+            for (float w : col_w) { if (w > 0.0f) used += w; else ++unset; }
+            float fill_w = unset > 0 ? std::max(10.0f, std::min(60.0f, (avail_cols_w - used) / static_cast<float>(unset))) : 0.0f;
+            for (float& w : col_w) if (w <= 0.0f) w = fill_w;
+            float sum = 0.0f;
+            for (float w : col_w) sum += w;
+            if (sum > avail_cols_w && sum > 0.0f) {
+                float scale = avail_cols_w / sum;
+                for (float& w : col_w) w *= scale;
+            }
+        } else {
+            float eq = avail_cols_w / static_cast<float>(max_cols);
+            for (float& w : col_w) w = eq;
+        }
+
+        std::vector<float> col_x(max_cols, content_x + sp);
+        for (size_t c = 1; c < max_cols; ++c) col_x[c] = col_x[c - 1] + col_w[c - 1] + sp;
+
+        float cur_y = content_y + sp;
+        for (const Node* r : rows) {
+            const auto& rst = style_of(r);
+            float explicit_rh = has_definite_h(rst.height, -1.0f) ? len(rst.height, 0.0f, rst.font_size) : 0.0f;
+            struct PlacedCell { std::unique_ptr<LayoutBox> box; size_t col; };
+            std::vector<PlacedCell> cells;
+            float row_h = explicit_rh;
+            size_t col = 0;
             for (const auto& ch : r->children) {
                 if (!ch->is_element()) continue;
                 if (ch->tag != "td" && ch->tag != "th" && style_of(ch.get()).display != Display::TableCell) continue;
-                auto cell = layout_element_fixed_w(ch.get(), col_w, -1.0f, 0.0f, 0.0f);
-                if (cell) row_h = std::max(row_h, cell->border_box.h);
-                cells.push_back(std::move(cell));
-            }
-            float cur_x = content_x;
-            for (auto& cell : cells) {
-                if (cell) {
-                    float dh = row_h - cell->border_box.h;
-                    if (dh > 0.0f) { cell->border_box.h += dh; cell->content_box.h += dh; }
-                    offset_tree(*cell, cur_x - cell->border_box.x, cur_y - cell->border_box.y);
-                    box.children.push_back(std::move(cell));
+                size_t span = cell_span(ch.get());
+                float cw = 0.0f;
+                for (size_t k = 0; k < span && col + k < max_cols; ++k) {
+                    if (k > 0) cw += sp;
+                    cw += col_w[col + k];
                 }
-                cur_x += col_w;
+                auto cell = layout_element_fixed_w(ch.get(), cw, explicit_rh > 0.0f ? explicit_rh : -1.0f, 0.0f, 0.0f);
+                if (cell) row_h = std::max(row_h, cell->border_box.h);
+                cells.push_back({std::move(cell), col});
+                col += span;
             }
-            cur_y += row_h;
+            for (auto& pc : cells) {
+                if (pc.box && pc.col < max_cols) {
+                    float dh = row_h - pc.box->border_box.h;
+                    if (dh > 0.0f) { pc.box->border_box.h += dh; pc.box->content_box.h += dh; }
+                    offset_tree(*pc.box, col_x[pc.col] - pc.box->border_box.x, cur_y - pc.box->border_box.y);
+                    box.children.push_back(std::move(pc.box));
+                }
+            }
+            cur_y += row_h + sp;
         }
         box.content_box.h = cur_y - content_y;
     }
@@ -1209,6 +1269,13 @@ struct LayoutCtx {
             if (!st.top.is_auto()) dy = len(st.top, vh, st.font_size);
             else if (!st.bottom.is_auto()) dy = -len(st.bottom, vh, st.font_size);
             offset_tree(*box, dx, dy);
+        }
+        // Apply CSS transform translate(x, y) relative to own border box size
+        if (st.translate_x.value != 0.0f || st.translate_x.calc_pct != 0.0f ||
+            st.translate_y.value != 0.0f || st.translate_y.calc_pct != 0.0f) {
+            float tx = len(st.translate_x, box->border_box.w, st.font_size);
+            float ty = len(st.translate_y, box->border_box.h, st.font_size);
+            offset_tree(*box, tx, ty);
         }
 
         return box;

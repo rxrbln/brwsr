@@ -5,7 +5,13 @@
 #include "html/dom.h"
 #include "core/str.h"
 
+#include <unordered_map>
+
 namespace brwsr {
+
+namespace {
+uint64_t g_dom_gen = 1;
+}
 
 std::string_view Node::attr(std::string_view name) const {
     for (const auto& kv : attrs)
@@ -87,6 +93,7 @@ void Node::set_text_content(std::string_view s) {
         text = std::string(s);
         return;
     }
+    ++g_dom_gen;
     children.clear();
     if (!s.empty()) {
         auto t = std::make_unique<Node>();
@@ -99,6 +106,7 @@ void Node::set_text_content(std::string_view s) {
 
 Node* Node::append_child(std::unique_ptr<Node> child) {
     if (!child) return nullptr;
+    ++g_dom_gen;
     child->parent = this;
     Node* raw = child.get();
     children.push_back(std::move(child));
@@ -108,6 +116,7 @@ Node* Node::append_child(std::unique_ptr<Node> child) {
 std::unique_ptr<Node> Node::remove_child(Node* child) {
     for (auto it = children.begin(); it != children.end(); ++it) {
         if (it->get() == child) {
+            ++g_dom_gen;
             auto owned = std::move(*it);
             owned->parent = nullptr;
             children.erase(it);
@@ -118,6 +127,7 @@ std::unique_ptr<Node> Node::remove_child(Node* child) {
 }
 
 void Node::clear_children() {
+    ++g_dom_gen;
     children.clear();
 }
 
@@ -208,11 +218,9 @@ Node* find_id_rec(Node* n, std::string_view id) {
     return nullptr;
 }
 
-Node* find_nid_rec(Node* n, uint32_t nid) {
-    if (n->id == nid) return n;
-    for (const auto& ch : n->children)
-        if (Node* f = find_nid_rec(ch.get(), nid)) return f;
-    return nullptr;
+void index_nid_rec(Node* n, std::unordered_map<uint32_t, Node*>& out) {
+    out[n->id] = n;
+    for (const auto& ch : n->children) index_nid_rec(ch.get(), out);
 }
 
 void find_tag_rec(Node* n, std::string_view tag, std::vector<Node*>& out) {
@@ -232,7 +240,24 @@ Node* Document::get_element_by_id(std::string_view id) const {
 }
 
 Node* Document::find_by_node_id(uint32_t nid) const {
-    return root ? find_nid_rec(root.get(), nid) : nullptr;
+    if (!root) return nullptr;
+    static const Document* cached_doc = nullptr;
+    static const Node* cached_root = nullptr;
+    static uint32_t cached_next_id = 0;
+    static uint64_t cached_gen = 0;
+    static std::unordered_map<uint32_t, Node*> cache;
+
+    if (cached_doc != this || cached_root != root.get() ||
+        cached_next_id != next_id || cached_gen != g_dom_gen) {
+        cache.clear();
+        index_nid_rec(root.get(), cache);
+        cached_doc = this;
+        cached_root = root.get();
+        cached_next_id = next_id;
+        cached_gen = g_dom_gen;
+    }
+    auto it = cache.find(nid);
+    return (it != cache.end()) ? it->second : nullptr;
 }
 
 std::vector<Node*> Document::get_elements_by_tag(std::string_view tag) const {

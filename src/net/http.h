@@ -29,20 +29,20 @@ struct HttpResponse {
 
 class HttpClient {
 public:
-    HttpResponse fetch(const Url& url, int max_redirects = 8);
+    HttpResponse fetch(const Url& url, int max_redirects = 8, bool xhr = false);
     HttpResponse fetch(std::string_view url_str, int max_redirects = 8);
 
     // Parallel batch fetch for subresources (deduplicated + cached).
-    std::unordered_map<std::string, HttpResponse> fetch_batch(const std::vector<Url>& urls, int max_concurrency = 8);
+    std::unordered_map<std::string, HttpResponse> fetch_batch(const std::vector<Url>& urls, int max_concurrency = 8, bool xhr = false);
 
     void clear_cache() { _cache.clear(); }
 
 private:
-    HttpResponse fetch_uncached(const Url& url, int max_redirects);
+    HttpResponse fetch_uncached(const Url& url, int max_redirects, bool xhr);
     HttpResponse fetch_file(const Url& url);
     HttpResponse fetch_data(const Url& url);
     HttpResponse fetch_about(const Url& url);
-    HttpResponse fetch_http(const Url& url, int redirects_left);
+    HttpResponse fetch_http(const Url& url, int redirects_left, bool xhr);
 
     std::unordered_map<std::string, HttpResponse> _cache;
     std::unordered_map<std::string, std::string>  _cookies; // host -> "k=v; k2=v2"

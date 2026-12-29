@@ -600,6 +600,31 @@ void apply_decl(ComputedStyle& st, const std::string& prop, std::string_view raw
                 st.border_radius_pct = false;
             }
         }
+    } else if (prop == "border-spacing") {
+        auto t = split_css_tokens(val);
+        if (!t.empty()) st.border_spacing = parse_px_val(t[0], fp, root_font, vw, vh, 0.0f);
+    } else if (prop == "transform") {
+        if (ascii_ieq(val, "none")) {
+            st.translate_x = Length::px(0);
+            st.translate_y = Length::px(0);
+        } else {
+            for (auto tok : split_css_tokens(val)) {
+                if (ascii_istarts_with(tok, "translateX(") && tok.back() == ')') {
+                    parse_length(tok.substr(11, tok.size() - 12), st.translate_x, fp, root_font, vw, vh);
+                } else if (ascii_istarts_with(tok, "translateY(") && tok.back() == ')') {
+                    parse_length(tok.substr(11, tok.size() - 12), st.translate_y, fp, root_font, vw, vh);
+                } else if (ascii_istarts_with(tok, "translate(") && tok.back() == ')') {
+                    std::string_view inner = tok.substr(10, tok.size() - 11);
+                    size_t comma = inner.find(',');
+                    if (comma == std::string_view::npos) {
+                        parse_length(inner, st.translate_x, fp, root_font, vw, vh);
+                    } else {
+                        parse_length(inner.substr(0, comma), st.translate_x, fp, root_font, vw, vh);
+                        parse_length(inner.substr(comma + 1), st.translate_y, fp, root_font, vw, vh);
+                    }
+                }
+            }
+        }
     } else if (prop == "background-image") {
         if (ascii_ieq(val, "none")) st.background_image.clear();
         else {
