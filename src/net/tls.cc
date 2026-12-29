@@ -6,6 +6,7 @@
 
 #include "abi/endian.h"
 #include "crypto/aead.h"
+#include "crypto/gcm.h"
 #include "crypto/hmac.h"
 #include "crypto/sha256.h"
 #include "crypto/x25519.h"
@@ -126,8 +127,9 @@ struct TlsStream::Impl {
     SSL_CTX* ctx = nullptr;
     SSL*     ssl = nullptr;
 #endif
-    // Native krnl-crypto TLS 1.3 state (TLS_CHACHA20_POLY1305_SHA256)
+    // Native krnl-crypto TLS 1.3 state (TLS_AES_128_GCM_SHA256 + TLS_CHACHA20_POLY1305_SHA256)
     bool     native_ready = false;
+    uint16_t cipher_suite = 0x1301;
     uint8_t  c_key[32]{}, c_iv[12]{};
     uint8_t  s_key[32]{}, s_iv[12]{};
     uint64_t c_seq = 0, s_seq = 0;
@@ -149,7 +151,12 @@ struct TlsStream::Impl {
         uint8_t nonce[12];
         make_nonce(nonce, c_iv, c_seq++);
         std::vector<uint8_t> ct(ct_len);
-        crypto::aead_seal(ct.data(), c_key, nonce, hdr, 5, inner.data(), inner.size());
+        if (cipher_suite == 0x1301) {
+            crypto::AesGcm gcm(c_key, 16);
+            gcm.seal(ct.data(), ct.data() + inner.size(), nonce, hdr, 5, inner.data(), inner.size());
+        } else {
+            crypto::aead_seal(ct.data(), c_key, nonce, hdr, 5, inner.data(), inner.size());
+        }
         return write_all(fd, hdr, 5) && write_all(fd, ct.data(), ct.size());
     }
 
@@ -170,7 +177,14 @@ struct TlsStream::Impl {
         uint8_t nonce[12];
         make_nonce(nonce, s_iv, s_seq++);
         std::vector<uint8_t> plain(rec_len - crypto::kAeadTag);
-        if (!crypto::aead_open(plain.data(), s_key, nonce, hdr, 5, raw.data(), rec_len)) return false;
+        bool ok = false;
+        if (cipher_suite == 0x1301) {
+            crypto::AesGcm gcm(s_key, 16);
+            ok = gcm.open(plain.data(), raw.data() + plain.size(), nonce, hdr, 5, raw.data(), plain.size());
+        } else {
+            ok = crypto::aead_open(plain.data(), s_key, nonce, hdr, 5, raw.data(), rec_len);
+        }
+        if (!ok) return false;
         while (!plain.empty() && plain.back() == 0) plain.pop_back();
         if (plain.empty()) return false;
         out_type = plain.back();
@@ -222,7 +236,8 @@ struct TlsStream::Impl {
         ch.insert(ch.end(), rnd, rnd + 32);
         ch.push_back(32);
         ch.insert(ch.end(), sid, sid + 32);
-        push_u16(ch, 2);
+        push_u16(ch, 4);
+        push_u16(ch, 0x1301); // TLS_AES_128_GCM_SHA256
         push_u16(ch, 0x1303); // TLS_CHACHA20_POLY1305_SHA256
         ch.push_back(1); ch.push_back(0); // compression null
         push_u16(ch, static_cast<uint16_t>(exts.size()));
@@ -252,6 +267,13 @@ struct TlsStream::Impl {
         size_t p = 4 + 2 + 32;
         if (p >= sh.size()) return false;
         size_t sid_len = sh[p++];
+        if (p + sid_len + 3 > sh.size()) return false;
+        cipher_suite = abi::rd_be16(sh.data() + p + sid_len);
+        if (cipher_suite != 0x1301 && cipher_suite != 0x1303) {
+            error = "TLS server selected unsupported cipher suite";
+            return false;
+        }
+        const size_t key_len = (cipher_suite == 0x1301) ? 16u : 32u;
         p += sid_len + 2 + 1; // sid + cipher + comp
         if (p + 2 > sh.size()) return false;
         size_t ext_len = abi::rd_be16(sh.data() + p);
@@ -295,9 +317,9 @@ struct TlsStream::Impl {
         uint8_t c_hs[32]{}, s_hs[32]{};
         derive_secret(c_hs, hs_secret, "c hs traffic", sh_hash);
         derive_secret(s_hs, hs_secret, "s hs traffic", sh_hash);
-        hkdf_expand_label(c_key, 32, c_hs, "key", nullptr, 0);
+        hkdf_expand_label(c_key, key_len, c_hs, "key", nullptr, 0);
         hkdf_expand_label(c_iv, 12, c_hs, "iv", nullptr, 0);
-        hkdf_expand_label(s_key, 32, s_hs, "key", nullptr, 0);
+        hkdf_expand_label(s_key, key_len, s_hs, "key", nullptr, 0);
         hkdf_expand_label(s_iv, 12, s_hs, "iv", nullptr, 0);
         c_seq = s_seq = 0;
 
@@ -352,9 +374,9 @@ struct TlsStream::Impl {
         hkdf_extract(master, d2, 32, zero32, 32);
         derive_secret(c_ap, master, "c ap traffic", sf_hash);
         derive_secret(s_ap, master, "s ap traffic", sf_hash);
-        hkdf_expand_label(c_key, 32, c_ap, "key", nullptr, 0);
+        hkdf_expand_label(c_key, key_len, c_ap, "key", nullptr, 0);
         hkdf_expand_label(c_iv, 12, c_ap, "iv", nullptr, 0);
-        hkdf_expand_label(s_key, 32, s_ap, "key", nullptr, 0);
+        hkdf_expand_label(s_key, key_len, s_ap, "key", nullptr, 0);
         hkdf_expand_label(s_iv, 12, s_ap, "iv", nullptr, 0);
         c_seq = s_seq = 0;
         native_ready = true;

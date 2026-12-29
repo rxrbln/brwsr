@@ -1,4 +1,4 @@
-// CSS3 stylesheet parser, selector engine, and specificity matcher
+// CSS3/4 stylesheet parser, selector engine, and media query evaluator
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
@@ -26,10 +26,11 @@ struct Specificity {
 };
 
 struct AttrMatcher {
-    enum class Op : uint8_t { Exists, Equals, Includes, Prefix, Suffix, Substring };
+    enum class Op : uint8_t { Exists, Equals, Includes, Prefix, Suffix, Substring, DashMatch };
     std::string name;
     std::string value;
-    Op op = Op::Exists;
+    Op   op = Op::Exists;
+    bool case_insensitive = false;
 };
 
 struct SimpleSelector {
@@ -38,6 +39,7 @@ struct SimpleSelector {
     std::vector<std::string> classes;
     std::vector<AttrMatcher> attrs;
     std::vector<std::string> pseudos;
+    bool has_pseudo_element = false; // ::before, ::after, etc.
 };
 
 enum class Combinator : uint8_t {
@@ -49,7 +51,6 @@ enum class Combinator : uint8_t {
 };
 
 struct ComplexSelector {
-    // Parts stored left-to-right; combinators[i] sits between parts[i] and parts[i+1]
     std::vector<SimpleSelector> parts;
     std::vector<Combinator> combinators;
     Specificity specificity;
@@ -71,6 +72,7 @@ struct Stylesheet {
     std::vector<StyleRule> rules;
 };
 
+bool eval_media_query(std::string_view mq, float viewport_w, float viewport_h);
 Stylesheet parse_css(std::string_view css, float viewport_w = 1280.0f, float viewport_h = 800.0f);
 std::vector<Declaration> parse_inline_style(std::string_view decls);
 std::vector<ComplexSelector> parse_selector_list(std::string_view input);

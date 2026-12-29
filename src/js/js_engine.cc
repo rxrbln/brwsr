@@ -17,9 +17,8 @@
 #pragma GCC diagnostic ignored "-Wshadow"
 #endif
 
-#define main brwsr_rivr_jsjit_standalone_main
+#define RIVR_JS_EMBED
 #include "examples/vm/jsjit.cc"
-#undef main
 
 #if defined(__GNUC__) || defined(__clang__)
 #pragma GCC diagnostic pop

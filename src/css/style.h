@@ -1,4 +1,4 @@
-// Computed CSS style representation, cascade, and inheritance
+// Computed CSS3/4 style representation, cascade, logical properties & inheritance
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
@@ -17,6 +17,7 @@ namespace brwsr {
 
 enum class Display : uint8_t {
     None,
+    Contents,
     Block,
     Inline,
     InlineBlock,
@@ -29,26 +30,31 @@ enum class Display : uint8_t {
     ListItem,
 };
 
-enum class Position : uint8_t { Static, Relative, Absolute, Fixed };
+enum class Position : uint8_t { Static, Relative, Absolute, Fixed, Sticky };
+enum class FloatMode : uint8_t { None, Left, Right };
+enum class ClearMode : uint8_t { None, Left, Right, Both };
 enum class BoxSizing : uint8_t { ContentBox, BorderBox };
 enum class FlexDir : uint8_t { Row, RowReverse, Column, ColumnReverse };
 enum class FlexWrap : uint8_t { NoWrap, Wrap };
 enum class JustifyContent : uint8_t { FlexStart, FlexEnd, Center, SpaceBetween, SpaceAround, SpaceEvenly };
-enum class AlignItems : uint8_t { Stretch, FlexStart, FlexEnd, Center };
+enum class AlignItems : uint8_t { Stretch, FlexStart, FlexEnd, Center, Auto };
 enum class TextAlign : uint8_t { Left, Center, Right };
+enum class TextTransform : uint8_t { None, Uppercase, Lowercase, Capitalize };
 enum class WhiteSpace : uint8_t { Normal, NoWrap, Pre, PreWrap };
 enum class Overflow : uint8_t { Visible, Hidden, Scroll, Auto };
 enum class FontFamily : uint8_t { Sans, Serif, Mono };
 
 struct Length {
-    enum class Unit : uint8_t { Auto, Px, Percent, Em, Rem, Vw, Vh, Fr };
+    enum class Unit : uint8_t { Auto, Px, Percent, Em, Rem, Vw, Vh, Fr, Calc };
     float value = 0.0f;
+    float calc_pct = 0.0f; // for calc(pct% + px)
     Unit  unit = Unit::Auto;
 
     bool is_auto() const { return unit == Unit::Auto; }
-    static Length px(float v) { return {v, Unit::Px}; }
-    static Length pct(float v) { return {v, Unit::Percent}; }
-    static Length auto_len() { return {0.0f, Unit::Auto}; }
+    static Length px(float v) { return {v, 0.0f, Unit::Px}; }
+    static Length pct(float v) { return {v, 0.0f, Unit::Percent}; }
+    static Length auto_len() { return {0.0f, 0.0f, Unit::Auto}; }
+    static Length calc(float pct_v, float px_v) { return {px_v, pct_v, Unit::Calc}; }
 
     float resolve(float ref_px, float font_px, float root_font_px, float vw, float vh) const {
         switch (unit) {
@@ -60,6 +66,7 @@ struct Length {
         case Unit::Vw:      return vw * (value * 0.01f);
         case Unit::Vh:      return vh * (value * 0.01f);
         case Unit::Fr:      return value;
+        case Unit::Calc:    return ref_px * (calc_pct * 0.01f) + value;
         }
         return 0.0f;
     }
@@ -78,8 +85,12 @@ struct BoxShadow {
 struct ComputedStyle {
     Display   display = Display::Inline;
     Position  position = Position::Static;
+    FloatMode float_mode = FloatMode::None;
+    ClearMode clear_mode = ClearMode::None;
     BoxSizing box_sizing = BoxSizing::ContentBox;
     Overflow  overflow = Overflow::Visible;
+    bool      visible = true;      // visibility: visible vs hidden
+    bool      list_marker = true;  // list-style-type != none
     int       z_index = 0;
 
     Length width = Length::auto_len();
@@ -102,28 +113,33 @@ struct ComputedStyle {
     Color border_bottom_color = Color::clear();
     Color border_left_color = Color::clear();
     float border_radius = 0.0f;
+    bool  border_radius_pct = false;
 
-    Color background = Color::clear();
-    Color color = Color::rgb(17, 24, 39);
-    float opacity = 1.0f;
-    BoxShadow shadow;
+    Color       background = Color::clear();
+    std::string background_image; // resolved URL from background-image: url(...)
+    Color       color = Color::rgb(17, 24, 39);
+    float       opacity = 1.0f;
+    BoxShadow   shadow;
 
     // Typography (inherited)
-    float      font_size = 16.0f;
-    int        font_weight = 400;
-    bool       font_italic = false;
-    FontFamily font_family = FontFamily::Sans;
-    float      line_height = 1.35f; // multiplier
-    TextAlign  text_align = TextAlign::Left;
-    bool       underline = false;
-    bool       line_through = false;
-    WhiteSpace white_space = WhiteSpace::Normal;
+    float         font_size = 16.0f;
+    int           font_weight = 400;
+    bool          font_italic = false;
+    FontFamily    font_family = FontFamily::Sans;
+    float         line_height = 1.35f;
+    TextAlign     text_align = TextAlign::Left;
+    TextTransform text_transform = TextTransform::None;
+    bool          underline = false;
+    bool          line_through = false;
+    WhiteSpace    white_space = WhiteSpace::Normal;
 
     // Flexbox
     FlexDir        flex_dir = FlexDir::Row;
     FlexWrap       flex_wrap = FlexWrap::NoWrap;
     JustifyContent justify_content = JustifyContent::FlexStart;
     AlignItems     align_items = AlignItems::Stretch;
+    AlignItems     align_self = AlignItems::Auto;
+    int            order = 0;
     float          flex_grow = 0.0f;
     float          flex_shrink = 1.0f;
     Length         flex_basis = Length::auto_len();
@@ -133,6 +149,10 @@ struct ComputedStyle {
     // Grid
     std::vector<Length> grid_cols;
     std::vector<Length> grid_rows;
+    int grid_col_start = 0; // 1-based explicit start, 0 = auto
+    int grid_col_span = 1;
+    int grid_row_start = 0;
+    int grid_row_span = 1;
 
     // Custom properties (inherited)
     std::unordered_map<std::string, std::string> custom_props;

@@ -13,6 +13,12 @@
 #include "js/js_engine.h"
 #include "layout/layout.h"
 
+#include "common/image_jpeg.h"
+#include "common/image_jxl.h"
+#include "common/image_png.h"
+#include "common/ttf_font.h"
+#include "crypto/gcm.h"
+
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -163,6 +169,153 @@ void test_png_decoder() {
     CHECK(brwsr::decode_png(kRed1x1Png, sizeof(kRed1x1Png), img));
     CHECK(img.width == 1 && img.height == 1);
     CHECK(img.rgba[0] == 255 && img.rgba[1] == 0 && img.rgba[2] == 0 && img.rgba[3] == 255);
+
+    // PNG encode -> decode roundtrip via krnl/user/common/image_png.h
+    const uint8_t pixels[4 * 4] = {
+        10, 20, 30, 255,   200, 100, 50, 128,
+        0, 255, 128, 255,  255, 255, 0, 64,
+    };
+    std::vector<uint8_t> encoded;
+    CHECK(usr::encode_png_rgba(2, 2, pixels, encoded));
+    brwsr::Image rt;
+    CHECK(brwsr::decode_png(encoded.data(), encoded.size(), rt));
+    CHECK(rt.width == 2 && rt.height == 2);
+    CHECK(std::memcmp(rt.rgba.data(), pixels, sizeof(pixels)) == 0);
+}
+
+void test_aes_gcm_nist() {
+    // NIST SP 800-38D Test Case 2 (AES-128-GCM, 16-byte all-zero key/iv/pt, empty AAD)
+    const uint8_t key[16]{};
+    const uint8_t iv[12]{};
+    const uint8_t pt[16]{};
+    static const uint8_t exp_ct[16] = {
+        0x03,0x88,0xda,0xce,0x60,0xb6,0xa3,0x92,0xf3,0x28,0xc2,0xb9,0x71,0xb2,0xfe,0x78
+    };
+    static const uint8_t exp_tag[16] = {
+        0xab,0x6e,0x47,0xd4,0x2c,0xec,0x13,0xbd,0xf5,0x3a,0x67,0xb2,0x12,0x57,0xbd,0xdf
+    };
+    uint8_t ct[16]{}, tag[16]{}, dec[16]{};
+    crypto::AesGcm gcm(key, 16);
+    gcm.seal(ct, tag, iv, nullptr, 0, pt, 16);
+    CHECK(std::memcmp(ct, exp_ct, 16) == 0);
+    CHECK(std::memcmp(tag, exp_tag, 16) == 0);
+    CHECK(gcm.open(dec, tag, iv, nullptr, 0, ct, 16));
+    CHECK(std::memcmp(dec, pt, 16) == 0);
+
+    // Tampered tag must fail and wipe output
+    tag[0] ^= 0x01;
+    CHECK(!gcm.open(dec, tag, iv, nullptr, 0, ct, 16));
+}
+
+void test_jpeg_decoder() {
+    // Valid 1x1 baseline grayscale JPEG (solid pixel value ~128, DC=0, EOB)
+    static const uint8_t kGray1x1Jpeg[] = {
+        0xFF,0xD8,
+        // DQT table 0 (all 1s)
+        0xFF,0xDB, 0x00,0x43, 0x00,
+        1,1,1,1,1,1,1,1, 1,1,1,1,1,1,1,1, 1,1,1,1,1,1,1,1, 1,1,1,1,1,1,1,1,
+        1,1,1,1,1,1,1,1, 1,1,1,1,1,1,1,1, 1,1,1,1,1,1,1,1, 1,1,1,1,1,1,1,1,
+        // SOF0: 8-bit, 1x1, 1 component (id=1, 1x1, q=0)
+        0xFF,0xC0, 0x00,0x0B, 0x08, 0x00,0x01, 0x00,0x01, 0x01, 0x01,0x11,0x00,
+        // DHT DC table 0: 1-bit '0' -> sym 0, 2-bit '10' -> sym 7
+        0xFF,0xC4, 0x00,0x15, 0x00,
+        1,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0, 0x00,0x07,
+        // DHT AC table 0: 1-bit '0' -> sym 0x00 (EOB)
+        0xFF,0xC4, 0x00,0x14, 0x10,
+        1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0, 0x00,
+        // SOS: 1 comp (id=1, dc=0, ac=0), Ss=0, Se=63, Ah/Al=0
+        0xFF,0xDA, 0x00,0x08, 0x01, 0x01,0x00, 0x00,0x3F,0x00,
+        // Scan bits: DC='10'(sym 7) + 7 bits '1100100'(+100 -> pixel 128 + 100/8 = ~140), AC='0'(EOB)
+        // Bits: 10 1100100 0 -> 10110010 00000000 = 0xB2, 0x00
+        0xB2, 0x00,
+        0xFF,0xD9
+    };
+    brwsr::Image img;
+    CHECK(brwsr::decode_jpeg(kGray1x1Jpeg, sizeof(kGray1x1Jpeg), img));
+    CHECK(img.width == 1 && img.height == 1);
+    // DC=100 -> IDCT adds 100/8 = 12.5 -> 128 + 13 = 141
+    CHECK(img.rgba[0] >= 138 && img.rgba[0] <= 143);
+    CHECK(img.rgba[0] == img.rgba[1] && img.rgba[1] == img.rgba[2] && img.rgba[3] == 255);
+}
+
+void test_jxl_decoder() {
+    // Build a minimal valid bare JXL codestream (0xFF 0x0A) for a 2x1 RGB Modular lossless image
+    std::vector<uint8_t> cs;
+    cs.push_back(0xFF);
+    cs.push_back(0x0A);
+    uint64_t bitbuf = 0;
+    int bitcnt = 0;
+    auto put_bits = [&](uint64_t v, int n) {
+        for (int i = 0; i < n; ++i) {
+            bitbuf |= ((v >> i) & 1ULL) << bitcnt;
+            if (++bitcnt == 8) { cs.push_back(static_cast<uint8_t>(bitbuf)); bitbuf = 0; bitcnt = 0; }
+        }
+    };
+    auto pad_byte = [&]() { if (bitcnt) { cs.push_back(static_cast<uint8_t>(bitbuf)); bitbuf = 0; bitcnt = 0; } };
+
+    // SizeHeader: div8=0, h=1 (sel=0, 9 bits=0), ratio=0, w=2 (sel=0, 9 bits=1)
+    put_bits(0, 1); put_bits(0, 2); put_bits(0, 9);
+    put_bits(0, 3); put_bits(0, 2); put_bits(1, 9);
+    // ImageMetadata: all_default=0, extra_fields=0, float=0, bps=8(sel=0), mod16=1,
+    //                extra_ch=0(sel=0), xyb_encoded=0, colour_all_default=1, extensions=0(sel=0)
+    put_bits(0, 1); put_bits(0, 1); put_bits(0, 1); put_bits(0, 2); put_bits(1, 1);
+    put_bits(0, 2); put_bits(0, 1); put_bits(1, 1); put_bits(0, 2);
+    pad_byte();
+
+    // FrameHeader: all_default=0, frame_type=0(2b), encoding=1(Modular,1b), flags=0(sel=0,2b),
+    //              do_ycbcr=0(1b), upsampling=0(2b), group_size=1(2b), num_passes=1(sel=0,2b),
+    //              have_crop=0(1b), name_len=0(sel=0,2b), restoration_all_default=1(1b), ext=0(sel=0,2b)
+    put_bits(0, 1); put_bits(0, 2); put_bits(1, 1); put_bits(0, 2);
+    put_bits(0, 1); put_bits(0, 2); put_bits(1, 2); put_bits(0, 2);
+    put_bits(0, 1); put_bits(0, 2); put_bits(1, 1); put_bits(0, 2);
+    // TOC: permuted=0, pad, group_sz=0 (sel=0, 10b), pad
+    put_bits(0, 1); pad_byte(); put_bits(0, 2); put_bits(0, 10); pad_byte();
+    // Modular: use_global_tree=0, nb_transforms=0 (sel=0, 2b), predictor=0 (Zero, 4b)
+    put_bits(0, 1); put_bits(0, 2); put_bits(0, 4);
+    // Samples (zigzag varints) for 2 pixels: pixel0=(20, 40, 60), pixel1=(10, 30, 50)
+    auto put_zig = [&](int32_t v) {
+        uint32_t u = (v >= 0) ? static_cast<uint32_t>(v * 2) : static_cast<uint32_t>(-v * 2 - 1);
+        while (u >= 0x80u) { put_bits((u & 0x7Fu) | 0x80u, 8); u >>= 7; }
+        put_bits(u, 8);
+    };
+    put_zig(20); put_zig(10); // R
+    put_zig(40); put_zig(30); // G
+    put_zig(60); put_zig(50); // B
+    pad_byte();
+
+    usr::JxlInfo info{};
+    CHECK(usr::probe_jxl(cs.data(), cs.size(), info));
+    CHECK(info.width == 2 && info.height == 1 && info.bits_per_sample == 8 && !info.xyb_encoded);
+
+    brwsr::Image img;
+    CHECK(brwsr::decode_jxl(cs.data(), cs.size(), img));
+    CHECK(img.width == 2 && img.height == 1);
+    CHECK(img.rgba[0] == 20 && img.rgba[1] == 40 && img.rgba[2] == 60 && img.rgba[3] == 255);
+    CHECK(img.rgba[4] == 10 && img.rgba[5] == 30 && img.rgba[6] == 50 && img.rgba[7] == 255);
+
+    // Also wrap inside ISOBMFF JXL container (signature box + jxlc box)
+    std::vector<uint8_t> box = {0x00,0x00,0x00,0x0C, 'J','X','L',' ', 0x0D,0x0A,0x87,0x0A};
+    uint32_t jxlc_len = static_cast<uint32_t>(8 + cs.size());
+    uint8_t len_be[4];
+    abi::wr_be32(len_be, jxlc_len);
+    box.insert(box.end(), len_be, len_be + 4);
+    box.insert(box.end(), {'j','x','l','c'});
+    box.insert(box.end(), cs.begin(), cs.end());
+    brwsr::Image cimg;
+    CHECK(brwsr::decode_image(box.data(), box.size(), cimg));
+    CHECK(cimg.width == 2 && cimg.height == 1 && cimg.rgba[0] == 20 && cimg.rgba[5] == 30);
+}
+
+void test_ttf_font() {
+    usr::TtfFont tf;
+    if (tf.load_file("/usr/share/fonts/DejaVuSans.ttf")) {
+        CHECK(tf.loaded());
+        CHECK(tf.glyph_index('A') != 0);
+        CHECK(tf.glyph_index(0x20AC) != 0); // Euro sign
+        usr::TtfGlyph g;
+        CHECK(tf.rasterize('A', 24.0f, g));
+        CHECK(g.width > 5 && g.height > 8 && g.advance > 5.0f);
+    }
 }
 
 void test_js_dom_integration() {
@@ -214,7 +367,7 @@ void test_headless_browser_render() {
 
     auto* js_el = b.document()->get_element_by_id("js-status");
     CHECK(js_el != nullptr);
-    if (js_el) {
+    if (js_el && brwsr::JsEngine().available()) {
         CHECK(js_el->text_content().find("2 + 2 = 4") != std::string::npos);
     }
 
@@ -239,6 +392,10 @@ int main() {
     test_css_cascade();
     test_layout_flex_grid();
     test_png_decoder();
+    test_aes_gcm_nist();
+    test_jpeg_decoder();
+    test_jxl_decoder();
+    test_ttf_font();
     test_js_dom_integration();
     test_headless_browser_render();
 

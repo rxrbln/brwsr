@@ -21,57 +21,73 @@ void paint_box(const LayoutBox& box, DisplayList& out, float offset_y, float inh
     Rect cb = box.content_box;
     cb.y += oy;
 
-    // 1. Box shadow
-    if (st.shadow.present && !st.shadow.color.transparent()) {
-        DrawCmd cmd;
-        cmd.op = DrawOp::ShadowRect;
-        cmd.rect = {bb.x + st.shadow.offset_x - st.shadow.spread,
-                    bb.y + st.shadow.offset_y - st.shadow.spread,
-                    bb.w + st.shadow.spread * 2.0f,
-                    bb.h + st.shadow.spread * 2.0f};
-        cmd.color = st.shadow.color;
-        cmd.radius = st.border_radius;
-        cmd.blur = st.shadow.blur;
-        cmd.opacity = op;
-        out.cmds.push_back(std::move(cmd));
-    }
+    float radius = st.border_radius_pct
+        ? (std::min(bb.w, bb.h) * (st.border_radius * 0.01f))
+        : st.border_radius;
 
-    // 2. Background
-    if (!st.background.transparent()) {
-        out.fill_rect(bb, st.background, st.border_radius, op);
-    }
+    if (st.visible) {
+        // 1. Box shadow
+        if (st.shadow.present && !st.shadow.color.transparent()) {
+            DrawCmd cmd;
+            cmd.op = DrawOp::ShadowRect;
+            cmd.rect = {bb.x + st.shadow.offset_x - st.shadow.spread,
+                        bb.y + st.shadow.offset_y - st.shadow.spread,
+                        bb.w + st.shadow.spread * 2.0f,
+                        bb.h + st.shadow.spread * 2.0f};
+            cmd.color = st.shadow.color;
+            cmd.radius = radius;
+            cmd.blur = st.shadow.blur;
+            cmd.opacity = op;
+            out.cmds.push_back(std::move(cmd));
+        }
 
-    // 3. Borders
-    if (st.border_top > 0 || st.border_right > 0 || st.border_bottom > 0 || st.border_left > 0) {
-        DrawCmd cmd;
-        cmd.op = DrawOp::BorderRect;
-        cmd.rect = bb;
-        cmd.radius = st.border_radius;
-        cmd.opacity = op;
-        cmd.bt = st.border_top; cmd.br = st.border_right;
-        cmd.bb = st.border_bottom; cmd.bl = st.border_left;
-        cmd.ct = st.border_top_color; cmd.cr = st.border_right_color;
-        cmd.cb = st.border_bottom_color; cmd.cl = st.border_left_color;
-        out.cmds.push_back(std::move(cmd));
+        // 2. Background color & background-image
+        if (!st.background.transparent()) {
+            out.fill_rect(bb, st.background, radius, op);
+        }
+        if (box.bg_image && box.bg_image->valid()) {
+            DrawCmd cmd;
+            cmd.op = DrawOp::Image;
+            cmd.rect = bb;
+            cmd.image = box.bg_image;
+            cmd.opacity = op;
+            cmd.radius = radius;
+            out.cmds.push_back(std::move(cmd));
+        }
+
+        // 3. Borders
+        if (st.border_top > 0 || st.border_right > 0 || st.border_bottom > 0 || st.border_left > 0) {
+            DrawCmd cmd;
+            cmd.op = DrawOp::BorderRect;
+            cmd.rect = bb;
+            cmd.radius = radius;
+            cmd.opacity = op;
+            cmd.bt = st.border_top; cmd.br = st.border_right;
+            cmd.bb = st.border_bottom; cmd.bl = st.border_left;
+            cmd.ct = st.border_top_color; cmd.cr = st.border_right_color;
+            cmd.cb = st.border_bottom_color; cmd.cl = st.border_left_color;
+            out.cmds.push_back(std::move(cmd));
+        }
     }
 
     // 4. Optional clipping
     const bool clip = (st.overflow == Overflow::Hidden || st.overflow == Overflow::Scroll || st.overflow == Overflow::Auto);
     if (clip) out.push_clip(bb);
 
-    // 5. Image payload
-    if (box.image && box.image->valid()) {
+    // 5. Image / inline SVG payload
+    if (st.visible && box.image && box.image->valid()) {
         DrawCmd cmd;
         cmd.op = DrawOp::Image;
         cmd.rect = cb;
         cmd.image = box.image;
         cmd.opacity = op;
-        cmd.radius = st.border_radius;
+        cmd.radius = radius;
         out.cmds.push_back(std::move(cmd));
     }
 
     // 6. Inline text runs
     for (const auto& run : box.inline_runs) {
+        if (!run.visible) continue;
         Rect rr = run.rect;
         rr.y += oy;
         if (!run.background.transparent()) {
@@ -108,7 +124,6 @@ void paint_box(const LayoutBox& box, DisplayList& out, float offset_y, float inh
 
 void build_display_list(const LayoutBox* root, DisplayList& out, float scroll_y, float chrome_y) {
     if (!root) return;
-    // Pick canvas clear color from <body> or <html>
     Color clear = root->style.background;
     if (clear.transparent()) {
         for (const auto& ch : root->children) {

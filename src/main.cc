@@ -28,7 +28,7 @@ bool parse_size(const char* s, int& w, int& h) {
 
 int main(int argc, char** argv) {
     std::string url = "about:home";
-    std::string dump_ppm, dump_bmp;
+    std::string dump_png, dump_ppm, dump_bmp;
     int width = 1280, height = 800;
     bool headless = false;
     bool force_sw = false;
@@ -38,6 +38,9 @@ int main(int argc, char** argv) {
             headless = true;
         } else if (std::strcmp(argv[i], "--sw") == 0) {
             force_sw = true;
+        } else if (std::strcmp(argv[i], "--dump-png") == 0 && i + 1 < argc) {
+            dump_png = argv[++i];
+            headless = true;
         } else if (std::strcmp(argv[i], "--dump-ppm") == 0 && i + 1 < argc) {
             dump_ppm = argv[++i];
             headless = true;
@@ -50,7 +53,7 @@ int main(int argc, char** argv) {
                 return 1;
             }
         } else if (std::strcmp(argv[i], "-h") == 0 || std::strcmp(argv[i], "--help") == 0) {
-            std::printf("usage: brwsr [url] [--size WxH] [--sw] [--headless] [--dump-ppm FILE] [--dump-bmp FILE]\n");
+            std::printf("usage: brwsr [url] [--size WxH] [--sw] [--headless] [--dump-png FILE] [--dump-ppm FILE] [--dump-bmp FILE]\n");
             return 0;
         } else if (argv[i][0] != '-') {
             url = argv[i];
@@ -62,6 +65,12 @@ int main(int argc, char** argv) {
         browser.navigate(url);
         browser.render_software();
         const auto& sw = browser.software_renderer();
+        if (!dump_png.empty()) {
+            if (!brwsr::write_png(dump_png, sw.width(), sw.height(), sw.pixels())) {
+                std::fprintf(stderr, "brwsr: failed to write %s\n", dump_png.c_str());
+                return 1;
+            }
+        }
         if (!dump_ppm.empty()) {
             if (!brwsr::write_ppm(dump_ppm, sw.width(), sw.height(), sw.pixels())) {
                 std::fprintf(stderr, "brwsr: failed to write %s\n", dump_ppm.c_str());

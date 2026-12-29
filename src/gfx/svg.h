@@ -1,0 +1,21 @@
+// Dependency-free SVG vector rasterizer (inline <svg> and image/svg+xml)
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
+#pragma once
+
+#include "core/color.h"
+#include "gfx/image.h"
+#include "html/dom.h"
+
+#include <string_view>
+
+namespace brwsr {
+
+// Rasterizes an inline <svg> DOM subtree into an RGBA8 Image at target pixel size.
+bool rasterize_svg_node(const Node* svg_node, int target_w, int target_h, Color current_color, Image& out);
+
+// Parses and rasterizes a standalone SVG document (e.g. <img src="...svg"> or data:image/svg+xml).
+bool decode_svg(std::string_view svg_xml, int target_w, int target_h, Color current_color, Image& out);
+
+} // namespace brwsr

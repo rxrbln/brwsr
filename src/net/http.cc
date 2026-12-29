@@ -1,4 +1,4 @@
-// HTTP/1.1, file://, data:, and about: resource loader with krnl decompressors
+// HTTP/1.1, file://, data:, and about: resource loader with krnl decompressors & parallel batching
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
@@ -11,9 +11,18 @@
 
 #include <cstdio>
 #include <cstring>
+#include <fcntl.h>
 #include <netdb.h>
+#include <poll.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <unistd.h>
+
+#ifndef BRWSR_KRNL
+#include <atomic>
+#include <mutex>
+#include <thread>
+#endif
 
 namespace brwsr {
 
@@ -48,18 +57,18 @@ bool gunzip(const uint8_t* src, size_t len, std::vector<uint8_t>& out) {
     if (len < 18 || src[0] != 0x1F || src[1] != 0x8B || src[2] != 8) return false;
     uint8_t flg = src[3];
     size_t pos = 10;
-    if (flg & 0x04) { // FEXTRA
+    if (flg & 0x04) {
         if (pos + 2 > len) return false;
         pos += 2 + abi::rd_le16(src + pos);
     }
-    if (flg & 0x08) { while (pos < len && src[pos] != 0) ++pos; ++pos; } // FNAME
-    if (flg & 0x10) { while (pos < len && src[pos] != 0) ++pos; ++pos; } // FCOMMENT
-    if (flg & 0x02) pos += 2; // FHCRC
+    if (flg & 0x08) { while (pos < len && src[pos] != 0) ++pos; ++pos; }
+    if (flg & 0x10) { while (pos < len && src[pos] != 0) ++pos; ++pos; }
+    if (flg & 0x02) pos += 2;
     if (pos + 8 > len) return false;
 
     uint32_t isize = abi::rd_le32(src + len - 4);
     size_t cap = isize > 0 && isize < (64u << 20) ? isize : (len * 4 + 4096);
-    for (int attempt = 0; attempt < 4; ++attempt) {
+    for (int attempt = 0; attempt < 5; ++attempt) {
         out.resize(cap);
         size_t actual = 0;
         if (usr::inflate_raw(src + pos, len - pos - 8, out.data(), out.size(), &actual)) {
@@ -74,7 +83,7 @@ bool gunzip(const uint8_t* src, size_t len, std::vector<uint8_t>& out) {
 
 bool inflate_auto(const uint8_t* src, size_t len, std::vector<uint8_t>& out) {
     size_t cap = len * 4 + 4096;
-    for (int attempt = 0; attempt < 4; ++attempt) {
+    for (int attempt = 0; attempt < 5; ++attempt) {
         out.resize(cap);
         size_t actual = 0;
         if (usr::inflate_zlib(src, len, out.data(), out.size(), &actual) ||
@@ -90,7 +99,7 @@ bool inflate_auto(const uint8_t* src, size_t len, std::vector<uint8_t>& out) {
 
 bool decode_zstd(const uint8_t* src, size_t len, std::vector<uint8_t>& out) {
     size_t cap = len * 4 + 4096;
-    for (int attempt = 0; attempt < 4; ++attempt) {
+    for (int attempt = 0; attempt < 5; ++attempt) {
         out.resize(cap);
         size_t actual = 0;
         if (usr::decompress_zstd(src, len, out.data(), out.size(), &actual)) {
@@ -131,8 +140,13 @@ std::string guess_mime(std::string_view path) {
     };
     if (ends(".html") || ends(".htm")) return "text/html; charset=utf-8";
     if (ends(".css")) return "text/css; charset=utf-8";
-    if (ends(".js")) return "application/javascript; charset=utf-8";
+    if (ends(".js") || ends(".mjs")) return "application/javascript; charset=utf-8";
     if (ends(".png")) return "image/png";
+    if (ends(".jpg") || ends(".jpeg")) return "image/jpeg";
+    if (ends(".jxl")) return "image/jxl";
+    if (ends(".webp")) return "image/webp";
+    if (ends(".gif")) return "image/gif";
+    if (ends(".ico")) return "image/x-icon";
     if (ends(".bmp")) return "image/bmp";
     if (ends(".ppm")) return "image/x-portable-pixmap";
     if (ends(".svg")) return "image/svg+xml";
@@ -140,7 +154,7 @@ std::string guess_mime(std::string_view path) {
     return "text/plain; charset=utf-8";
 }
 
-int connect_tcp(const std::string& host, uint16_t port, std::string& error) {
+int connect_tcp(const std::string& host, uint16_t port, std::string& error, int timeout_ms = 5000) {
     struct addrinfo hints{}, *res = nullptr;
     hints.ai_family = AF_UNSPEC;
     hints.ai_socktype = SOCK_STREAM;
@@ -154,7 +168,32 @@ int connect_tcp(const std::string& host, uint16_t port, std::string& error) {
     for (struct addrinfo* p = res; p; p = p->ai_next) {
         fd = ::socket(p->ai_family, p->ai_socktype, p->ai_protocol);
         if (fd < 0) continue;
+
+        struct timeval tv{};
+        tv.tv_sec = timeout_ms / 1000;
+        tv.tv_usec = (timeout_ms % 1000) * 1000;
+        ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+        ::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+
+#ifndef BRWSR_KRNL
+        int flags = ::fcntl(fd, F_GETFL, 0);
+        if (flags >= 0) ::fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+        int cr = ::connect(fd, p->ai_addr, p->ai_addrlen);
+        bool connected = (cr == 0);
+        if (!connected && errno == EINPROGRESS) {
+            struct pollfd pfd{fd, POLLOUT, 0};
+            if (::poll(&pfd, 1, timeout_ms) > 0 && (pfd.revents & POLLOUT)) {
+                int so_err = 0;
+                socklen_t sl = sizeof(so_err);
+                if (::getsockopt(fd, SOL_SOCKET, SO_ERROR, &so_err, &sl) == 0 && so_err == 0)
+                    connected = true;
+            }
+        }
+        if (flags >= 0) ::fcntl(fd, F_SETFL, flags);
+        if (connected) break;
+#else
         if (::connect(fd, p->ai_addr, p->ai_addrlen) == 0) break;
+#endif
         ::close(fd);
         fd = -1;
     }
@@ -166,8 +205,7 @@ int connect_tcp(const std::string& host, uint16_t port, std::string& error) {
 } // namespace
 
 HttpResponse HttpClient::fetch(std::string_view url_str, int max_redirects) {
-    Url u = Url::parse(url_str);
-    return fetch(u, max_redirects);
+    return fetch(Url::parse(url_str), max_redirects);
 }
 
 HttpResponse HttpClient::fetch(const Url& url, int max_redirects) {
@@ -176,6 +214,17 @@ HttpResponse HttpClient::fetch(const Url& url, int max_redirects) {
         r.error = "Invalid URL";
         return r;
     }
+    std::string key = url.str();
+    auto it = _cache.find(key);
+    if (it != _cache.end()) return it->second;
+
+    HttpResponse r = fetch_uncached(url, max_redirects);
+    if (r.ok() && url.scheme != "about" && r.body.size() < (8u << 20))
+        _cache[key] = r;
+    return r;
+}
+
+HttpResponse HttpClient::fetch_uncached(const Url& url, int max_redirects) {
     if (url.scheme == "about") return fetch_about(url);
     if (url.scheme == "data") return fetch_data(url);
     if (url.scheme == "file") return fetch_file(url);
@@ -185,6 +234,57 @@ HttpResponse HttpClient::fetch(const Url& url, int max_redirects) {
     r.final_url = url;
     r.error = "Unsupported URL scheme: " + url.scheme;
     return r;
+}
+
+std::unordered_map<std::string, HttpResponse> HttpClient::fetch_batch(const std::vector<Url>& urls, int max_concurrency) {
+    std::unordered_map<std::string, HttpResponse> out;
+    std::vector<Url> todo;
+    for (const auto& u : urls) {
+        if (!u.valid) continue;
+        std::string key = u.str();
+        if (out.find(key) != out.end()) continue;
+        auto cit = _cache.find(key);
+        if (cit != _cache.end()) {
+            out[key] = cit->second;
+            continue;
+        }
+        out.emplace(key, HttpResponse{});
+        todo.push_back(u);
+    }
+    if (todo.empty()) return out;
+
+#ifndef BRWSR_KRNL
+    int nthreads = std::min(std::max(1, max_concurrency), static_cast<int>(todo.size()));
+    if (nthreads > 1) {
+        std::atomic<size_t> next_idx{0};
+        std::mutex mu;
+        auto worker = [&]() {
+            for (;;) {
+                size_t i = next_idx.fetch_add(1);
+                if (i >= todo.size()) break;
+                HttpResponse r = fetch_uncached(todo[i], 6);
+                std::string key = todo[i].str();
+                std::lock_guard<std::mutex> lk(mu);
+                if (r.ok() && r.body.size() < (8u << 20)) _cache[key] = r;
+                out[key] = std::move(r);
+            }
+        };
+        std::vector<std::thread> pool;
+        pool.reserve(static_cast<size_t>(nthreads));
+        for (int t = 0; t < nthreads; ++t) pool.emplace_back(worker);
+        for (auto& th : pool) th.join();
+        return out;
+    }
+#else
+    (void)max_concurrency;
+#endif
+    for (const auto& u : todo) {
+        HttpResponse r = fetch_uncached(u, 6);
+        std::string key = u.str();
+        if (r.ok() && r.body.size() < (8u << 20)) _cache[key] = r;
+        out[key] = std::move(r);
+    }
+    return out;
 }
 
 HttpResponse HttpClient::fetch_about(const Url& url) {
@@ -280,7 +380,7 @@ HttpResponse HttpClient::fetch_http(const Url& url, int redirects_left) {
     HttpResponse r;
     r.final_url = url;
 
-    int fd = connect_tcp(url.host, url.effective_port(), r.error);
+    int fd = connect_tcp(url.host, url.effective_port(), r.error, 5000);
     if (fd < 0) return r;
 
     const bool use_tls = (url.scheme == "https");
@@ -292,8 +392,9 @@ HttpResponse HttpClient::fetch_http(const Url& url, int redirects_left) {
 
     std::string req = "GET " + url.request_target() + " HTTP/1.1\r\n"
                       "Host: " + url.host + "\r\n"
-                      "User-Agent: brwsr/0.1 (krnl; Linux)\r\n"
-                      "Accept: text/html,application/xhtml+xml,text/css,image/png,image/svg+xml,*/*;q=0.8\r\n"
+                      "User-Agent: Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) brwsr/0.1 Safari/537.36\r\n"
+                      "Accept: text/html,application/xhtml+xml,text/css,image/jxl,image/webp,image/png,image/jpeg,image/gif,image/svg+xml,*/*;q=0.8\r\n"
+                      "Accept-Language: en-US,en;q=0.9\r\n"
                       "Accept-Encoding: gzip, deflate, zstd\r\n"
                       "Connection: close\r\n\r\n";
 
@@ -312,17 +413,16 @@ HttpResponse HttpClient::fetch_http(const Url& url, int redirects_left) {
     }
 
     std::vector<uint8_t> raw;
-    uint8_t buf[8192];
+    uint8_t buf[16384];
     for (;;) {
         ssize_t n = use_tls ? tls.read(buf, sizeof(buf)) : ::recv(fd, buf, sizeof(buf), 0);
         if (n <= 0) break;
         raw.insert(raw.end(), buf, buf + n);
-        if (raw.size() > (32u << 20)) break;
+        if (raw.size() > (24u << 20)) break;
     }
     if (use_tls) tls.close();
     ::close(fd);
 
-    // Split headers & body at \r\n\r\n
     size_t hdr_end = std::string::npos;
     for (size_t i = 0; i + 3 < raw.size(); ++i) {
         if (raw[i] == '\r' && raw[i + 1] == '\n' && raw[i + 2] == '\r' && raw[i + 3] == '\n') {
@@ -368,7 +468,7 @@ HttpResponse HttpClient::fetch_http(const Url& url, int redirects_left) {
         auto it = r.headers.find("location");
         if (it != r.headers.end() && !it->second.empty()) {
             Url next = Url::resolve(url, it->second);
-            if (next.valid) return fetch(next, redirects_left - 1);
+            if (next.valid) return fetch_uncached(next, redirects_left - 1);
         }
     }
 

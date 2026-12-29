@@ -3,8 +3,8 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "gfx/font.h"
-#include "gfx/ttf.h"
 #include "abi/utf8.h"
+#include "common/ttf_font.h"
 
 #include <algorithm>
 #include <cmath>
@@ -176,7 +176,7 @@ struct FontEngine::Impl {
     FT_Library ft = nullptr;
     FT_Face faces[3][4]{}; // [Sans, Serif, Mono][0=reg, 1=bold, 2=italic, 3=bold-italic]
 #endif
-    TtfFont ttf[3][4];
+    usr::TtfFont ttf[3][4];
     std::unordered_map<uint64_t, GlyphBitmap> cache;
 
     Impl() {
@@ -244,7 +244,7 @@ struct FontEngine::Impl {
 #endif
     }
 
-    const TtfFont* pick_ttf(FontFamily fam, bool bold, bool italic) const {
+    const usr::TtfFont* pick_ttf(FontFamily fam, bool bold, bool italic) const {
         int f = static_cast<int>(fam);
         int s = (bold ? 1 : 0) | (italic ? 2 : 0);
         if (ttf[f][s].loaded()) return &ttf[f][s];
@@ -282,7 +282,7 @@ FontMetrics FontEngine::metrics(FontFamily fam, float size_px, int weight, bool 
         return m;
     }
 #endif
-    if (const TtfFont* tf = _impl->pick_ttf(fam, weight >= 600, italic)) {
+    if (const usr::TtfFont* tf = _impl->pick_ttf(fam, weight >= 600, italic)) {
         float sc = tf->scale_for_pixel_height(size_px);
         float gap = 0.0f;
         tf->vmetrics(sc, m.ascent, m.descent, gap);
@@ -320,8 +320,8 @@ const GlyphBitmap& FontEngine::glyph(uint32_t cp, FontFamily fam, float size_px,
         }
     }
 #endif
-    if (const TtfFont* tf = _impl->pick_ttf(fam, bold, italic)) {
-        TtfGlyph tg;
+    if (const usr::TtfFont* tf = _impl->pick_ttf(fam, bold, italic)) {
+        usr::TtfGlyph tg;
         if (tf->rasterize(cp, static_cast<float>(px), tg)) {
             g.width = tg.width;
             g.height = tg.height;

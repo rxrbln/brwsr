@@ -1,4 +1,4 @@
-// HTTP/1.1, file://, data:, and about: resource loader
+// HTTP/1.1, file://, data:, and about: resource loader with cache, timeouts & parallel fetch
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
@@ -32,11 +32,20 @@ public:
     HttpResponse fetch(const Url& url, int max_redirects = 8);
     HttpResponse fetch(std::string_view url_str, int max_redirects = 8);
 
+    // Parallel batch fetch for subresources (deduplicated + cached).
+    std::unordered_map<std::string, HttpResponse> fetch_batch(const std::vector<Url>& urls, int max_concurrency = 8);
+
+    void clear_cache() { _cache.clear(); }
+
 private:
+    HttpResponse fetch_uncached(const Url& url, int max_redirects);
     HttpResponse fetch_file(const Url& url);
     HttpResponse fetch_data(const Url& url);
     HttpResponse fetch_about(const Url& url);
     HttpResponse fetch_http(const Url& url, int redirects_left);
+
+    std::unordered_map<std::string, HttpResponse> _cache;
+    std::unordered_map<std::string, std::string>  _cookies; // host -> "k=v; k2=v2"
 };
 
 } // namespace brwsr

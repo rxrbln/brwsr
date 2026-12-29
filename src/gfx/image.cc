@@ -1,135 +1,58 @@
-// Dependency-free PNG (krnl decompress), BMP, and PPM image decoder & writer
+// Image codec facade delegating PNG, JPEG, and JPEG XL to krnl/user/common/
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "gfx/image.h"
+#include "gfx/svg.h"
 
 #include "abi/endian.h"
-#include "common/decompress.h"
+#include "common/image_gif.h"
+#include "common/image_jpeg.h"
+#include "common/image_jxl.h"
+#include "common/image_png.h"
+#include "common/image_webp.h"
 
-#include <cmath>
 #include <cstdio>
-#include <cstdlib>
 #include <cstring>
 
 namespace brwsr {
 
 namespace {
 
-uint8_t paeth(uint8_t a, uint8_t b, uint8_t c) {
-    int p = static_cast<int>(a) + b - c;
-    int pa = std::abs(p - a), pb = std::abs(p - b), pc = std::abs(p - c);
-    if (pa <= pb && pa <= pc) return a;
-    return (pb <= pc) ? b : c;
+bool convert_rgba(const usr::ImageRgba& src, Image& out) {
+    if (!src.valid()) return false;
+    out.width = src.width;
+    out.height = src.height;
+    out.rgba = src.rgba;
+    out.gl_tex_id = 0;
+    return true;
 }
 
 } // namespace
 
 bool decode_png(const uint8_t* data, size_t len, Image& out) {
-    static constexpr uint8_t kSig[8] = {137, 80, 78, 71, 13, 10, 26, 10};
-    if (len < 33 || std::memcmp(data, kSig, 8) != 0) return false;
+    usr::ImageRgba tmp;
+    return usr::decode_png(data, len, tmp) && convert_rgba(tmp, out);
+}
 
-    uint32_t w = 0, h = 0;
-    uint8_t depth = 0, ctype = 0, interlace = 0;
-    std::vector<uint8_t> idat, plte, trns;
+bool decode_jpeg(const uint8_t* data, size_t len, Image& out) {
+    usr::ImageRgba tmp;
+    return usr::decode_jpeg(data, len, tmp) && convert_rgba(tmp, out);
+}
 
-    size_t pos = 8;
-    while (pos + 12 <= len) {
-        uint32_t clen = abi::rd_be32(data + pos);
-        const uint8_t* type = data + pos + 4;
-        pos += 8;
-        if (pos + clen + 4 > len) break;
-        const uint8_t* payload = data + pos;
+bool decode_jxl(const uint8_t* data, size_t len, Image& out) {
+    usr::ImageRgba tmp;
+    return usr::decode_jxl(data, len, tmp) && convert_rgba(tmp, out);
+}
 
-        if (std::memcmp(type, "IHDR", 4) == 0 && clen >= 13) {
-            w = abi::rd_be32(payload);
-            h = abi::rd_be32(payload + 4);
-            depth = payload[8];
-            ctype = payload[9];
-            interlace = payload[12];
-        } else if (std::memcmp(type, "PLTE", 4) == 0) {
-            plte.assign(payload, payload + clen);
-        } else if (std::memcmp(type, "tRNS", 4) == 0) {
-            trns.assign(payload, payload + clen);
-        } else if (std::memcmp(type, "IDAT", 4) == 0) {
-            idat.insert(idat.end(), payload, payload + clen);
-        } else if (std::memcmp(type, "IEND", 4) == 0) {
-            break;
-        }
-        pos += clen + 4;
-    }
+bool decode_gif(const uint8_t* data, size_t len, Image& out) {
+    usr::ImageRgba tmp;
+    return usr::decode_gif(data, len, tmp) && convert_rgba(tmp, out);
+}
 
-    if (w == 0 || h == 0 || w > 8192 || h > 8192 || interlace != 0 || idat.empty()) return false;
-    if (depth != 8) return false;
-
-    int spp = 0;
-    if (ctype == 0) spp = 1;      // Grayscale
-    else if (ctype == 2) spp = 3; // RGB
-    else if (ctype == 3) spp = 1; // Indexed
-    else if (ctype == 4) spp = 2; // Gray+Alpha
-    else if (ctype == 6) spp = 4; // RGBA
-    else return false;
-
-    const size_t stride = static_cast<size_t>(w) * spp;
-    const size_t raw_size = (stride + 1) * h;
-    std::vector<uint8_t> raw(raw_size);
-    size_t actual = 0;
-    if (!usr::inflate_zlib(idat.data(), idat.size(), raw.data(), raw.size(), &actual) || actual < raw_size)
-        return false;
-
-    // Unfilter PNG scanlines in-place into recon
-    std::vector<uint8_t> recon(stride * h);
-    for (uint32_t y = 0; y < h; ++y) {
-        uint8_t f = raw[y * (stride + 1)];
-        const uint8_t* src = raw.data() + y * (stride + 1) + 1;
-        uint8_t* dst = recon.data() + y * stride;
-        const uint8_t* prev = (y > 0) ? (recon.data() + (y - 1) * stride) : nullptr;
-
-        for (size_t x = 0; x < stride; ++x) {
-            uint8_t a = (x >= static_cast<size_t>(spp)) ? dst[x - spp] : 0;
-            uint8_t b = prev ? prev[x] : 0;
-            uint8_t c = (prev && x >= static_cast<size_t>(spp)) ? prev[x - spp] : 0;
-            uint8_t v = src[x];
-            switch (f) {
-            case 0: dst[x] = v; break;
-            case 1: dst[x] = static_cast<uint8_t>(v + a); break;
-            case 2: dst[x] = static_cast<uint8_t>(v + b); break;
-            case 3: dst[x] = static_cast<uint8_t>(v + ((static_cast<int>(a) + b) >> 1)); break;
-            case 4: dst[x] = static_cast<uint8_t>(v + paeth(a, b, c)); break;
-            default: return false;
-            }
-        }
-    }
-
-    out.width = static_cast<int>(w);
-    out.height = static_cast<int>(h);
-    out.rgba.resize(static_cast<size_t>(w) * h * 4);
-    for (uint32_t y = 0; y < h; ++y) {
-        const uint8_t* s = recon.data() + y * stride;
-        uint8_t* d = out.rgba.data() + static_cast<size_t>(y) * w * 4;
-        for (uint32_t x = 0; x < w; ++x) {
-            if (ctype == 6) {
-                d[0] = s[0]; d[1] = s[1]; d[2] = s[2]; d[3] = s[3];
-            } else if (ctype == 2) {
-                d[0] = s[0]; d[1] = s[1]; d[2] = s[2]; d[3] = 255;
-            } else if (ctype == 0) {
-                d[0] = d[1] = d[2] = s[0]; d[3] = 255;
-            } else if (ctype == 4) {
-                d[0] = d[1] = d[2] = s[0]; d[3] = s[1];
-            } else if (ctype == 3) {
-                size_t idx = static_cast<size_t>(s[0]) * 3;
-                if (idx + 2 < plte.size()) {
-                    d[0] = plte[idx]; d[1] = plte[idx + 1]; d[2] = plte[idx + 2];
-                } else {
-                    d[0] = d[1] = d[2] = 0;
-                }
-                d[3] = (s[0] < trns.size()) ? trns[s[0]] : 255;
-            }
-            s += spp;
-            d += 4;
-        }
-    }
-    return true;
+bool decode_webp(const uint8_t* data, size_t len, Image& out) {
+    usr::ImageRgba tmp;
+    return usr::decode_webp(data, len, tmp) && convert_rgba(tmp, out);
 }
 
 bool decode_bmp(const uint8_t* data, size_t len, Image& out) {
@@ -142,7 +65,7 @@ bool decode_bmp(const uint8_t* data, size_t len, Image& out) {
     if (w <= 0 || h_raw == 0 || (bpp != 24 && bpp != 32) || comp != 0) return false;
     bool top_down = h_raw < 0;
     int32_t h = top_down ? -h_raw : h_raw;
-    if (w > 8192 || h > 8192) return false;
+    if (w > 16384 || h > 16384) return false;
     size_t row_bytes = ((static_cast<size_t>(w) * (bpp / 8) + 3) & ~size_t{3});
     if (off + row_bytes * static_cast<size_t>(h) > len) return false;
 
@@ -178,7 +101,7 @@ bool decode_ppm(const uint8_t* data, size_t len, Image& out) {
     };
     int w = next_int(), h = next_int(), maxv = next_int();
     if (w <= 0 || h <= 0 || maxv != 255 || p >= len) return false;
-    ++p; // single whitespace byte
+    ++p;
     if (p + static_cast<size_t>(w) * h * 3 > len) return false;
     out.width = w;
     out.height = h;
@@ -193,14 +116,38 @@ bool decode_ppm(const uint8_t* data, size_t len, Image& out) {
 }
 
 bool decode_image(const uint8_t* data, size_t len, Image& out) {
-    if (!data || len < 8) return false;
-    if (data[0] == 137 && data[1] == 'P' && data[2] == 'N' && data[3] == 'G')
+    if (!data || len < 4) return false;
+    if (len >= 8 && data[0] == 137 && data[1] == 'P' && data[2] == 'N' && data[3] == 'G')
         return decode_png(data, len, out);
+    if (data[0] == 0xFF && data[1] == 0xD8)
+        return decode_jpeg(data, len, out);
+    if (len >= 12 && std::memcmp(data, "RIFF", 4) == 0 && std::memcmp(data + 8, "WEBP", 4) == 0)
+        return decode_webp(data, len, out);
+    if (len >= 6 && (std::memcmp(data, "GIF87a", 6) == 0 || std::memcmp(data, "GIF89a", 6) == 0))
+        return decode_gif(data, len, out);
+    if ((data[0] == 0xFF && data[1] == 0x0A) ||
+        (len >= 12 && data[0] == 0 && data[1] == 0 && data[2] == 0 && data[3] == 0x0C &&
+         data[4] == 'J' && data[5] == 'X' && data[6] == 'L' && data[7] == ' '))
+        return decode_jxl(data, len, out);
     if (data[0] == 'B' && data[1] == 'M')
         return decode_bmp(data, len, out);
     if (data[0] == 'P' && data[1] == '6')
         return decode_ppm(data, len, out);
+    // Standalone SVG text (e.g. image/svg+xml)
+    std::string_view sv(reinterpret_cast<const char*>(data), len);
+    if (sv.find("<svg") != std::string_view::npos || sv.find("<SVG") != std::string_view::npos)
+        return decode_svg(sv, 0, 0, Color::rgb(17, 24, 39), out);
     return false;
+}
+
+bool write_png(const std::string& path, int w, int h, const uint8_t* rgba) {
+    std::vector<uint8_t> png;
+    if (!usr::encode_png_rgba(w, h, rgba, png)) return false;
+    FILE* fp = std::fopen(path.c_str(), "wb");
+    if (!fp) return false;
+    bool ok = std::fwrite(png.data(), 1, png.size(), fp) == png.size();
+    std::fclose(fp);
+    return ok;
 }
 
 bool write_ppm(const std::string& path, int w, int h, const uint8_t* rgba) {

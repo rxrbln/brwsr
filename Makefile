@@ -22,9 +22,9 @@ CORE_SRC := \
 	src/css/css.cc \
 	src/css/style.cc \
 	src/layout/layout.cc \
-	src/gfx/ttf.cc \
 	src/gfx/font.cc \
 	src/gfx/image.cc \
+	src/gfx/svg.cc \
 	src/gfx/paint.cc \
 	src/gfx/sw_raster.cc \
 	src/gfx/gl_renderer.cc \

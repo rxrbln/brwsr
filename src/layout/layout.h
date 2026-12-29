@@ -1,4 +1,4 @@
-// CSS Layout engine: Block, Inline, Flexbox, Grid, Tables, and Positioning
+// CSS Layout engine: Block, Inline, Floats, Flexbox, Grid, Tables, SVG, and Positioning
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
@@ -31,13 +31,13 @@ struct InlineRun {
     FontFamily  font_family = FontFamily::Sans;
     bool        underline = false;
     bool        line_through = false;
+    bool        visible = true;
 };
 
 struct LayoutBox {
     const Node*   node = nullptr;
     ComputedStyle style;
 
-    // Border box coordinates in document space
     Rect border_box;
     Rect content_box;
     float pad_t = 0, pad_r = 0, pad_b = 0, pad_l = 0;
@@ -46,6 +46,7 @@ struct LayoutBox {
     std::vector<InlineRun> inline_runs;
     std::vector<std::unique_ptr<LayoutBox>> children;
     std::shared_ptr<Image> image;
+    std::shared_ptr<Image> bg_image;
 
     const Node* hit_test(float px, float py) const;
 };

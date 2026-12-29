@@ -1,4 +1,4 @@
-// CSS cascade, inheritance, custom properties, and UA stylesheet
+// CSS3/4 cascade, inheritance, calc(), logical properties, floats, and UA stylesheet
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
@@ -6,15 +6,97 @@
 #include "core/str.h"
 
 #include <algorithm>
+#include <cmath>
 
 namespace brwsr {
 
 namespace {
 
-bool parse_length(std::string_view raw, Length& out) {
+bool parse_length(std::string_view raw, Length& out, float font_px = 16.0f, float root_px = 16.0f, float vw = 1280.0f, float vh = 800.0f);
+
+// Evaluates simple calc(a + b - c * d / e) producing (pct_coeff, px_val)
+struct CalcVal { float pct = 0.0f, px = 0.0f; bool ok = false; };
+
+CalcVal eval_calc_expr(std::string_view expr, float font_px, float root_px, float vw, float vh) {
+    size_t i = 0, n = expr.size();
+    auto skip = [&]() { while (i < n && is_ascii_space(expr[i])) ++i; };
+
+    std::function<CalcVal()> parse_add;
+    auto parse_atom = [&]() -> CalcVal {
+        skip();
+        if (i >= n) return {};
+        if (expr[i] == '(') {
+            ++i;
+            CalcVal v = parse_add();
+            skip();
+            if (i < n && expr[i] == ')') ++i;
+            return v;
+        }
+        if (ascii_istarts_with(expr.substr(i), "calc(")) {
+            i += 4;
+            return parse_add();
+        }
+        size_t start = i;
+        if (expr[i] == '+' || expr[i] == '-') ++i;
+        while (i < n && (is_ascii_digit(expr[i]) || expr[i] == '.')) ++i;
+        size_t ustart = i;
+        while (i < n && (is_ascii_alpha(expr[i]) || expr[i] == '%')) ++i;
+        if (i == start) return {};
+        float v = 0.0f;
+        if (!parse_float(expr.substr(start, ustart - start), v)) return {};
+        std::string_view u = expr.substr(ustart, i - ustart);
+        if (u == "%") return {v, 0.0f, true};
+        if (ascii_ieq(u, "em")) return {0.0f, v * font_px, true};
+        if (ascii_ieq(u, "rem")) return {0.0f, v * root_px, true};
+        if (ascii_ieq(u, "vw")) return {0.0f, vw * v * 0.01f, true};
+        if (ascii_ieq(u, "vh")) return {0.0f, vh * v * 0.01f, true};
+        return {0.0f, v, true};
+    };
+
+    auto parse_mul = [&]() -> CalcVal {
+        CalcVal lhs = parse_atom();
+        if (!lhs.ok) return lhs;
+        for (;;) {
+            skip();
+            if (i >= n || (expr[i] != '*' && expr[i] != '/')) break;
+            char op = expr[i++];
+            CalcVal rhs = parse_atom();
+            if (!rhs.ok) return {};
+            if (op == '*') {
+                float s = (rhs.pct == 0.0f) ? rhs.px : lhs.px;
+                if (rhs.pct == 0.0f) { lhs.pct *= s; lhs.px *= s; }
+                else { lhs.pct = rhs.pct * lhs.px; lhs.px = rhs.px * lhs.px; }
+            } else {
+                if (std::fabs(rhs.px) < 1e-6f) return {};
+                lhs.pct /= rhs.px;
+                lhs.px /= rhs.px;
+            }
+        }
+        return lhs;
+    };
+
+    parse_add = [&]() -> CalcVal {
+        CalcVal lhs = parse_mul();
+        if (!lhs.ok) return lhs;
+        for (;;) {
+            skip();
+            if (i >= n || (expr[i] != '+' && expr[i] != '-')) break;
+            char op = expr[i++];
+            CalcVal rhs = parse_mul();
+            if (!rhs.ok) return {};
+            if (op == '+') { lhs.pct += rhs.pct; lhs.px += rhs.px; }
+            else { lhs.pct -= rhs.pct; lhs.px -= rhs.px; }
+        }
+        return lhs;
+    };
+
+    return parse_add();
+}
+
+bool parse_length(std::string_view raw, Length& out, float font_px, float root_px, float vw, float vh) {
     std::string_view s = trim_view(raw);
     if (s.empty()) return false;
-    if (ascii_ieq(s, "auto") || ascii_ieq(s, "none")) {
+    if (ascii_ieq(s, "auto") || ascii_ieq(s, "none") || ascii_ieq(s, "initial") || ascii_ieq(s, "fit-content")) {
         out = Length::auto_len();
         return true;
     }
@@ -22,37 +104,92 @@ bool parse_length(std::string_view raw, Length& out) {
         out = Length::px(0.0f);
         return true;
     }
+    if (ascii_istarts_with(s, "calc(") && s.back() == ')') {
+        CalcVal cv = eval_calc_expr(s.substr(5, s.size() - 6), font_px, root_px, vw, vh);
+        if (!cv.ok) return false;
+        out = (cv.pct == 0.0f) ? Length::px(cv.px) : Length::calc(cv.pct, cv.px);
+        return true;
+    }
+    if ((ascii_istarts_with(s, "min(") || ascii_istarts_with(s, "max(") || ascii_istarts_with(s, "clamp(")) && s.back() == ')') {
+        size_t open = s.find('(');
+        std::string_view fn = s.substr(0, open);
+        std::string_view inner = s.substr(open + 1, s.size() - open - 2);
+        std::vector<float> vals;
+        size_t p = 0, st = 0;
+        int d = 0;
+        while (p <= inner.size()) {
+            if (p < inner.size()) { if (inner[p] == '(') ++d; else if (inner[p] == ')' && d > 0) --d; }
+            if (p == inner.size() || (inner[p] == ',' && d == 0)) {
+                Length arg;
+                if (parse_length(inner.substr(st, p - st), arg, font_px, root_px, vw, vh) && !arg.is_auto())
+                    vals.push_back(arg.resolve(vw, font_px, root_px, vw, vh));
+                st = p + 1;
+            }
+            ++p;
+        }
+        if (vals.empty()) return false;
+        float res = vals[0];
+        if (ascii_ieq(fn, "min")) { for (float v : vals) res = std::min(res, v); }
+        else if (ascii_ieq(fn, "max")) { for (float v : vals) res = std::max(res, v); }
+        else if (vals.size() >= 3) { res = std::clamp(vals[1], vals[0], vals[2]); }
+        out = Length::px(res);
+        return true;
+    }
+
     float v = 0.0f;
     if (!parse_float(s, v)) return false;
 
     size_t u = 0;
     while (u < s.size() && (is_ascii_digit(s[u]) || s[u] == '.' || s[u] == '-' || s[u] == '+')) ++u;
     std::string_view unit = trim_view(s.substr(u));
-    if (unit.empty() || ascii_ieq(unit, "px")) out = {v, Length::Unit::Px};
-    else if (unit == "%") out = {v, Length::Unit::Percent};
-    else if (ascii_ieq(unit, "em")) out = {v, Length::Unit::Em};
-    else if (ascii_ieq(unit, "rem")) out = {v, Length::Unit::Rem};
-    else if (ascii_ieq(unit, "vw")) out = {v, Length::Unit::Vw};
-    else if (ascii_ieq(unit, "vh")) out = {v, Length::Unit::Vh};
-    else if (ascii_ieq(unit, "fr")) out = {v, Length::Unit::Fr};
-    else if (ascii_ieq(unit, "pt")) out = {v * (96.0f / 72.0f), Length::Unit::Px};
+    if (unit.empty() || ascii_ieq(unit, "px")) out = {v, 0, Length::Unit::Px};
+    else if (unit == "%") out = {v, 0, Length::Unit::Percent};
+    else if (ascii_ieq(unit, "em")) out = {v, 0, Length::Unit::Em};
+    else if (ascii_ieq(unit, "rem")) out = {v, 0, Length::Unit::Rem};
+    else if (ascii_ieq(unit, "vw") || ascii_ieq(unit, "dvw") || ascii_ieq(unit, "svw")) out = {v, 0, Length::Unit::Vw};
+    else if (ascii_ieq(unit, "vh") || ascii_ieq(unit, "dvh") || ascii_ieq(unit, "svh")) out = {v, 0, Length::Unit::Vh};
+    else if (ascii_ieq(unit, "fr")) out = {v, 0, Length::Unit::Fr};
+    else if (ascii_ieq(unit, "pt")) out = {v * (96.0f / 72.0f), 0, Length::Unit::Px};
+    else if (ascii_ieq(unit, "ch")) out = {v * font_px * 0.55f, 0, Length::Unit::Px};
+    else if (ascii_ieq(unit, "ex")) out = {v * font_px * 0.5f, 0, Length::Unit::Px};
     else return false;
     return true;
 }
 
+std::vector<std::string_view> split_css_tokens(std::string_view val) {
+    std::vector<std::string_view> out;
+    size_t i = 0, n = val.size();
+    while (i < n) {
+        while (i < n && is_ascii_space(val[i])) ++i;
+        if (i >= n) break;
+        size_t start = i;
+        int p = 0;
+        char q = 0;
+        while (i < n && (!is_ascii_space(val[i]) || p > 0 || q)) {
+            char c = val[i++];
+            if (q) { if (c == '\\' && i < n) ++i; else if (c == q) q = 0; }
+            else if (c == '"' || c == '\'') q = c;
+            else if (c == '(') ++p;
+            else if (c == ')' && p > 0) --p;
+        }
+        out.push_back(val.substr(start, i - start));
+    }
+    return out;
+}
+
 float parse_px_val(std::string_view raw, float font_px, float root_px, float vw, float vh, float fallback = 0.0f) {
     Length l;
-    if (!parse_length(raw, l) || l.is_auto()) return fallback;
+    if (!parse_length(raw, l, font_px, root_px, vw, vh) || l.is_auto()) return fallback;
     return l.resolve(0.0f, font_px, root_px, vw, vh);
 }
 
-void parse_edges(std::string_view val, Edges& e) {
-    auto toks = split_ws(val);
+void parse_edges(std::string_view val, Edges& e, float font_px, float root_px, float vw, float vh) {
+    auto toks = split_css_tokens(val);
     Length v[4];
     int cnt = 0;
     for (auto t : toks) {
         if (cnt >= 4) break;
-        if (parse_length(t, v[cnt])) ++cnt;
+        if (parse_length(t, v[cnt], font_px, root_px, vw, vh)) ++cnt;
     }
     if (cnt == 1) e.top = e.right = e.bottom = e.left = v[0];
     else if (cnt == 2) { e.top = e.bottom = v[0]; e.right = e.left = v[1]; }
@@ -60,34 +197,48 @@ void parse_edges(std::string_view val, Edges& e) {
     else if (cnt == 4) { e.top = v[0]; e.right = v[1]; e.bottom = v[2]; e.left = v[3]; }
 }
 
+bool parse_color_or_current(std::string_view tok, Color current_color, Color& out) {
+    if (ascii_ieq(trim_view(tok), "currentColor")) { out = current_color; return true; }
+    return parse_css_color(tok, out);
+}
+
 void parse_border_side(std::string_view val, float& w, Color& c, float font_px, float root_px, float vw, float vh, Color current_color) {
-    auto toks = split_ws(val);
-    bool none = false;
-    bool got_w = false, got_c = false;
+    auto toks = split_css_tokens(val);
+    bool none = false, got_w = false, got_c = false;
     for (auto t : toks) {
-        if (ascii_ieq(t, "none") || ascii_ieq(t, "hidden")) { none = true; continue; }
-        if (ascii_ieq(t, "solid") || ascii_ieq(t, "dashed") || ascii_ieq(t, "dotted") || ascii_ieq(t, "double")) continue;
+        if (ascii_ieq(t, "none") || ascii_ieq(t, "hidden") || t == "0") { none = true; continue; }
+        if (ascii_ieq(t, "solid") || ascii_ieq(t, "dashed") || ascii_ieq(t, "dotted") || ascii_ieq(t, "double") || ascii_ieq(t, "inset") || ascii_ieq(t, "outset")) continue;
         if (ascii_ieq(t, "thin")) { w = 1.0f; got_w = true; continue; }
         if (ascii_ieq(t, "medium")) { w = 3.0f; got_w = true; continue; }
         if (ascii_ieq(t, "thick")) { w = 5.0f; got_w = true; continue; }
         Length l;
-        if (!got_w && parse_length(t, l) && !l.is_auto()) {
+        if (!got_w && parse_length(t, l, font_px, root_px, vw, vh) && !l.is_auto()) {
             w = l.resolve(0.0f, font_px, root_px, vw, vh);
             got_w = true;
             continue;
         }
         Color col;
-        if (parse_css_color(t, col)) {
-            c = col;
-            got_c = true;
-        }
+        if (parse_color_or_current(t, current_color, col)) { c = col; got_c = true; }
     }
     if (none) { w = 0.0f; return; }
     if (!got_w && !toks.empty()) w = 1.0f;
     if (!got_c) c = current_color;
 }
 
-std::vector<Length> parse_grid_tracks(std::string_view raw) {
+std::string extract_css_url(std::string_view val) {
+    size_t p = val.find("url(");
+    if (p == std::string_view::npos) p = val.find("URL(");
+    if (p == std::string_view::npos) return {};
+    size_t s = p + 4;
+    size_t e = val.find(')', s);
+    if (e == std::string_view::npos) return {};
+    std::string_view u = trim_view(val.substr(s, e - s));
+    if (u.size() >= 2 && ((u.front() == '"' && u.back() == '"') || (u.front() == '\'' && u.back() == '\'')))
+        u = u.substr(1, u.size() - 2);
+    return std::string(u);
+}
+
+std::vector<Length> parse_grid_tracks(std::string_view raw, float font_px, float root_px, float vw, float vh) {
     std::vector<Length> tracks;
     size_t i = 0, n = raw.size();
     while (i < n) {
@@ -95,19 +246,38 @@ std::vector<Length> parse_grid_tracks(std::string_view raw) {
         if (i >= n) break;
         if (ascii_istarts_with(raw.substr(i), "repeat(")) {
             size_t open = i + 7;
-            size_t close = raw.find(')', open);
-            if (close == std::string_view::npos) break;
-            std::string_view inner = raw.substr(open, close - open);
+            int d = 1;
+            size_t close = open;
+            while (close < n && d > 0) {
+                if (raw[close] == '(') ++d;
+                else if (raw[close] == ')') --d;
+                ++close;
+            }
+            std::string_view inner = raw.substr(open, close - open - 1);
             size_t comma = inner.find(',');
             if (comma != std::string_view::npos) {
+                std::string_view cnt_s = trim_view(inner.substr(0, comma));
+                std::string_view body = trim_view(inner.substr(comma + 1));
                 int count = 0;
-                if (parse_int(inner.substr(0, comma), count) && count > 0 && count <= 64) {
-                    auto sub = parse_grid_tracks(inner.substr(comma + 1));
+                if (ascii_ieq(cnt_s, "auto-fit") || ascii_ieq(cnt_s, "auto-fill")) {
+                    // Estimate responsive column count from minmax(min, ...) or fixed track width
+                    float min_w = 240.0f;
+                    if (ascii_istarts_with(body, "minmax(")) {
+                        size_t c2 = body.find(',');
+                        if (c2 != std::string_view::npos)
+                            min_w = std::max(80.0f, parse_px_val(body.substr(7, c2 - 7), font_px, root_px, vw, vh, 240.0f));
+                    }
+                    count = std::clamp(static_cast<int>(vw / min_w), 1, 12);
+                } else {
+                    parse_int(cnt_s, count);
+                }
+                if (count > 0 && count <= 64) {
+                    auto sub = parse_grid_tracks(body, font_px, root_px, vw, vh);
                     for (int k = 0; k < count; ++k)
                         for (auto t : sub) tracks.push_back(t);
                 }
             }
-            i = close + 1;
+            i = close;
             continue;
         }
         size_t start = i;
@@ -118,15 +288,47 @@ std::vector<Length> parse_grid_tracks(std::string_view raw) {
             ++i;
         }
         std::string_view tok = raw.substr(start, i - start);
+        if (tok == "[" || (!tok.empty() && tok[0] == '[')) continue; // skip named grid lines [main-start]
         if (ascii_istarts_with(tok, "minmax(") && tok.back() == ')') {
             size_t comma = tok.find(',');
             if (comma != std::string_view::npos)
                 tok = trim_view(tok.substr(comma + 1, tok.size() - comma - 2));
         }
         Length l;
-        if (parse_length(tok, l)) tracks.push_back(l);
+        if (parse_length(tok, l, font_px, root_px, vw, vh)) tracks.push_back(l);
     }
     return tracks;
+}
+
+void parse_grid_line(std::string_view val, int& start, int& span) {
+    start = 0; span = 1;
+    size_t slash = val.find('/');
+    auto parse_part = [](std::string_view s, int& num, bool& is_span) {
+        s = trim_view(s);
+        is_span = false;
+        if (ascii_istarts_with(s, "span ")) {
+            is_span = true;
+            parse_int(s.substr(5), num);
+        } else {
+            parse_int(s, num);
+        }
+    };
+    if (slash == std::string_view::npos) {
+        int n = 0; bool sp = false;
+        parse_part(val, n, sp);
+        if (sp && n > 0) span = n;
+        else if (n > 0) start = n;
+    } else {
+        int a = 0, b = 0; bool sa = false, sb = false;
+        parse_part(val.substr(0, slash), a, sa);
+        parse_part(val.substr(slash + 1), b, sb);
+        if (sa && a > 0) span = a;
+        else if (a > 0) {
+            start = a;
+            if (sb && b > 0) span = b;
+            else if (b > a) span = b - a;
+        }
+    }
 }
 
 std::string resolve_vars(std::string_view val, const std::unordered_map<std::string, std::string>& props, int depth = 0) {
@@ -148,11 +350,18 @@ std::string resolve_vars(std::string_view val, const std::unordered_map<std::str
             ++p;
         }
         std::string_view inner = val.substr(pos + 4, (p > pos + 4 ? p - pos - 5 : 0));
-        size_t comma = inner.find(',');
+        // Find top-level comma (respecting nested parens inside fallback)
+        size_t comma = std::string_view::npos;
+        int cd = 0;
+        for (size_t k = 0; k < inner.size(); ++k) {
+            if (inner[k] == '(') ++cd;
+            else if (inner[k] == ')' && cd > 0) --cd;
+            else if (inner[k] == ',' && cd == 0) { comma = k; break; }
+        }
         std::string name = trim(comma == std::string_view::npos ? inner : inner.substr(0, comma));
         std::string_view fallback = (comma == std::string_view::npos) ? std::string_view{} : trim_view(inner.substr(comma + 1));
         auto it = props.find(name);
-        if (it != props.end()) out += resolve_vars(it->second, props, depth + 1);
+        if (it != props.end() && !trim_view(it->second).empty()) out += resolve_vars(it->second, props, depth + 1);
         else out += resolve_vars(fallback, props, depth + 1);
         i = p;
     }
@@ -170,14 +379,17 @@ void apply_decl(ComputedStyle& st, const std::string& prop, std::string_view raw
     std::string_view val = trim_view(resolved);
     if (val.empty()) return;
 
+    const float fp = st.font_size;
+
     if (prop == "display") {
         if (ascii_ieq(val, "none")) st.display = Display::None;
-        else if (ascii_ieq(val, "block")) st.display = Display::Block;
+        else if (ascii_ieq(val, "contents")) st.display = Display::Contents;
+        else if (ascii_ieq(val, "block") || ascii_ieq(val, "flow-root")) st.display = Display::Block;
         else if (ascii_ieq(val, "inline")) st.display = Display::Inline;
         else if (ascii_ieq(val, "inline-block")) st.display = Display::InlineBlock;
         else if (ascii_ieq(val, "flex")) st.display = Display::Flex;
         else if (ascii_ieq(val, "inline-flex")) st.display = Display::InlineFlex;
-        else if (ascii_ieq(val, "grid")) st.display = Display::Grid;
+        else if (ascii_ieq(val, "grid") || ascii_ieq(val, "inline-grid")) st.display = Display::Grid;
         else if (ascii_ieq(val, "table")) st.display = Display::Table;
         else if (ascii_ieq(val, "table-row")) st.display = Display::TableRow;
         else if (ascii_ieq(val, "table-cell")) st.display = Display::TableCell;
@@ -187,85 +399,150 @@ void apply_decl(ComputedStyle& st, const std::string& prop, std::string_view raw
         else if (ascii_ieq(val, "relative")) st.position = Position::Relative;
         else if (ascii_ieq(val, "absolute")) st.position = Position::Absolute;
         else if (ascii_ieq(val, "fixed")) st.position = Position::Fixed;
+        else if (ascii_ieq(val, "sticky")) st.position = Position::Sticky;
+    } else if (prop == "float") {
+        if (ascii_ieq(val, "left") || ascii_ieq(val, "inline-start")) st.float_mode = FloatMode::Left;
+        else if (ascii_ieq(val, "right") || ascii_ieq(val, "inline-end")) st.float_mode = FloatMode::Right;
+        else st.float_mode = FloatMode::None;
+    } else if (prop == "clear") {
+        if (ascii_ieq(val, "left")) st.clear_mode = ClearMode::Left;
+        else if (ascii_ieq(val, "right")) st.clear_mode = ClearMode::Right;
+        else if (ascii_ieq(val, "both")) st.clear_mode = ClearMode::Both;
+        else st.clear_mode = ClearMode::None;
+    } else if (prop == "visibility") {
+        st.visible = !ascii_ieq(val, "hidden") && !ascii_ieq(val, "collapse");
+    } else if (prop == "list-style" || prop == "list-style-type") {
+        st.list_marker = ascii_lower(val).find("none") == std::string::npos;
     } else if (prop == "box-sizing") {
         if (ascii_ieq(val, "border-box")) st.box_sizing = BoxSizing::BorderBox;
         else if (ascii_ieq(val, "content-box")) st.box_sizing = BoxSizing::ContentBox;
     } else if (prop == "overflow" || prop == "overflow-x" || prop == "overflow-y") {
-        if (ascii_ieq(val, "hidden")) st.overflow = Overflow::Hidden;
+        if (ascii_ieq(val, "hidden") || ascii_ieq(val, "clip")) st.overflow = Overflow::Hidden;
         else if (ascii_ieq(val, "scroll")) st.overflow = Overflow::Scroll;
         else if (ascii_ieq(val, "auto")) st.overflow = Overflow::Auto;
         else if (ascii_ieq(val, "visible")) st.overflow = Overflow::Visible;
     } else if (prop == "z-index") {
         parse_int(val, st.z_index);
-    } else if (prop == "width") {
-        parse_length(val, st.width);
-    } else if (prop == "height") {
-        parse_length(val, st.height);
-    } else if (prop == "min-width") {
-        parse_length(val, st.min_width);
-    } else if (prop == "max-width") {
-        parse_length(val, st.max_width);
-    } else if (prop == "min-height") {
-        parse_length(val, st.min_height);
-    } else if (prop == "max-height") {
-        parse_length(val, st.max_height);
+    } else if (prop == "width" || prop == "inline-size") {
+        parse_length(val, st.width, fp, root_font, vw, vh);
+    } else if (prop == "height" || prop == "block-size") {
+        parse_length(val, st.height, fp, root_font, vw, vh);
+    } else if (prop == "min-width" || prop == "min-inline-size") {
+        parse_length(val, st.min_width, fp, root_font, vw, vh);
+    } else if (prop == "max-width" || prop == "max-inline-size") {
+        parse_length(val, st.max_width, fp, root_font, vw, vh);
+    } else if (prop == "min-height" || prop == "min-block-size") {
+        parse_length(val, st.min_height, fp, root_font, vw, vh);
+    } else if (prop == "max-height" || prop == "max-block-size") {
+        parse_length(val, st.max_height, fp, root_font, vw, vh);
     } else if (prop == "top") {
-        parse_length(val, st.top);
+        parse_length(val, st.top, fp, root_font, vw, vh);
     } else if (prop == "right") {
-        parse_length(val, st.right);
+        parse_length(val, st.right, fp, root_font, vw, vh);
     } else if (prop == "bottom") {
-        parse_length(val, st.bottom);
+        parse_length(val, st.bottom, fp, root_font, vw, vh);
     } else if (prop == "left") {
-        parse_length(val, st.left);
+        parse_length(val, st.left, fp, root_font, vw, vh);
+    } else if (prop == "inset") {
+        Edges e; parse_edges(val, e, fp, root_font, vw, vh);
+        st.top = e.top; st.right = e.right; st.bottom = e.bottom; st.left = e.left;
     } else if (prop == "margin") {
-        parse_edges(val, st.margin);
-    } else if (prop == "margin-top") {
-        parse_length(val, st.margin.top);
-    } else if (prop == "margin-right") {
-        parse_length(val, st.margin.right);
-    } else if (prop == "margin-bottom") {
-        parse_length(val, st.margin.bottom);
-    } else if (prop == "margin-left") {
-        parse_length(val, st.margin.left);
+        parse_edges(val, st.margin, fp, root_font, vw, vh);
+    } else if (prop == "margin-top" || prop == "margin-block-start") {
+        parse_length(val, st.margin.top, fp, root_font, vw, vh);
+    } else if (prop == "margin-right" || prop == "margin-inline-end") {
+        parse_length(val, st.margin.right, fp, root_font, vw, vh);
+    } else if (prop == "margin-bottom" || prop == "margin-block-end") {
+        parse_length(val, st.margin.bottom, fp, root_font, vw, vh);
+    } else if (prop == "margin-left" || prop == "margin-inline-start") {
+        parse_length(val, st.margin.left, fp, root_font, vw, vh);
+    } else if (prop == "margin-inline") {
+        auto t = split_css_tokens(val);
+        if (!t.empty()) {
+            parse_length(t[0], st.margin.left, fp, root_font, vw, vh);
+            if (t.size() >= 2) parse_length(t[1], st.margin.right, fp, root_font, vw, vh);
+            else st.margin.right = st.margin.left;
+        }
+    } else if (prop == "margin-block") {
+        auto t = split_css_tokens(val);
+        if (!t.empty()) {
+            parse_length(t[0], st.margin.top, fp, root_font, vw, vh);
+            if (t.size() >= 2) parse_length(t[1], st.margin.bottom, fp, root_font, vw, vh);
+            else st.margin.bottom = st.margin.top;
+        }
     } else if (prop == "padding") {
-        parse_edges(val, st.padding);
-    } else if (prop == "padding-top") {
-        parse_length(val, st.padding.top);
-    } else if (prop == "padding-right") {
-        parse_length(val, st.padding.right);
-    } else if (prop == "padding-bottom") {
-        parse_length(val, st.padding.bottom);
-    } else if (prop == "padding-left") {
-        parse_length(val, st.padding.left);
+        parse_edges(val, st.padding, fp, root_font, vw, vh);
+    } else if (prop == "padding-top" || prop == "padding-block-start") {
+        parse_length(val, st.padding.top, fp, root_font, vw, vh);
+    } else if (prop == "padding-right" || prop == "padding-inline-end") {
+        parse_length(val, st.padding.right, fp, root_font, vw, vh);
+    } else if (prop == "padding-bottom" || prop == "padding-block-end") {
+        parse_length(val, st.padding.bottom, fp, root_font, vw, vh);
+    } else if (prop == "padding-left" || prop == "padding-inline-start") {
+        parse_length(val, st.padding.left, fp, root_font, vw, vh);
+    } else if (prop == "padding-inline") {
+        auto t = split_css_tokens(val);
+        if (!t.empty()) {
+            parse_length(t[0], st.padding.left, fp, root_font, vw, vh);
+            if (t.size() >= 2) parse_length(t[1], st.padding.right, fp, root_font, vw, vh);
+            else st.padding.right = st.padding.left;
+        }
+    } else if (prop == "padding-block") {
+        auto t = split_css_tokens(val);
+        if (!t.empty()) {
+            parse_length(t[0], st.padding.top, fp, root_font, vw, vh);
+            if (t.size() >= 2) parse_length(t[1], st.padding.bottom, fp, root_font, vw, vh);
+            else st.padding.bottom = st.padding.top;
+        }
     } else if (prop == "border") {
         float w = 0; Color c = st.color;
-        parse_border_side(val, w, c, st.font_size, root_font, vw, vh, st.color);
+        parse_border_side(val, w, c, fp, root_font, vw, vh, st.color);
         st.border_top = st.border_right = st.border_bottom = st.border_left = w;
         st.border_top_color = st.border_right_color = st.border_bottom_color = st.border_left_color = c;
-    } else if (prop == "border-top") {
-        parse_border_side(val, st.border_top, st.border_top_color, st.font_size, root_font, vw, vh, st.color);
-    } else if (prop == "border-right") {
-        parse_border_side(val, st.border_right, st.border_right_color, st.font_size, root_font, vw, vh, st.color);
-    } else if (prop == "border-bottom") {
-        parse_border_side(val, st.border_bottom, st.border_bottom_color, st.font_size, root_font, vw, vh, st.color);
-    } else if (prop == "border-left") {
-        parse_border_side(val, st.border_left, st.border_left_color, st.font_size, root_font, vw, vh, st.color);
+    } else if (prop == "border-top" || prop == "border-block-start") {
+        parse_border_side(val, st.border_top, st.border_top_color, fp, root_font, vw, vh, st.color);
+    } else if (prop == "border-right" || prop == "border-inline-end") {
+        parse_border_side(val, st.border_right, st.border_right_color, fp, root_font, vw, vh, st.color);
+    } else if (prop == "border-bottom" || prop == "border-block-end") {
+        parse_border_side(val, st.border_bottom, st.border_bottom_color, fp, root_font, vw, vh, st.color);
+    } else if (prop == "border-left" || prop == "border-inline-start") {
+        parse_border_side(val, st.border_left, st.border_left_color, fp, root_font, vw, vh, st.color);
     } else if (prop == "border-color") {
         Color c;
-        if (parse_css_color(val, c))
+        if (parse_color_or_current(val, st.color, c))
             st.border_top_color = st.border_right_color = st.border_bottom_color = st.border_left_color = c;
     } else if (prop == "border-width") {
-        float w = parse_px_val(val, st.font_size, root_font, vw, vh, 1.0f);
+        float w = parse_px_val(val, fp, root_font, vw, vh, 1.0f);
         st.border_top = st.border_right = st.border_bottom = st.border_left = w;
-    } else if (prop == "border-radius") {
-        st.border_radius = parse_px_val(val, st.font_size, root_font, vw, vh, 0.0f);
+    } else if (prop == "border-radius" || prop == "border-top-left-radius") {
+        auto t = split_css_tokens(val);
+        if (!t.empty()) {
+            if (t[0].back() == '%') {
+                float pct = 0;
+                if (parse_float(t[0], pct)) { st.border_radius = pct; st.border_radius_pct = true; }
+            } else {
+                st.border_radius = parse_px_val(t[0], fp, root_font, vw, vh, 0.0f);
+                st.border_radius_pct = false;
+            }
+        }
+    } else if (prop == "background-image") {
+        if (ascii_ieq(val, "none")) st.background_image.clear();
+        else {
+            std::string u = extract_css_url(val);
+            if (!u.empty()) st.background_image = std::move(u);
+        }
     } else if (prop == "background" || prop == "background-color") {
         Color c;
-        if (parse_css_color(val, c)) {
+        if (parse_color_or_current(val, st.color, c)) {
             st.background = c;
+            if (prop == "background") st.background_image.clear();
         } else {
-            for (auto t : split_ws(val)) {
-                if (parse_css_color(t, c)) { st.background = c; break; }
+            if (prop == "background") {
+                std::string u = extract_css_url(val);
+                if (!u.empty()) st.background_image = std::move(u);
+            }
+            for (auto t : split_css_tokens(val)) {
+                if (parse_color_or_current(t, st.color, c)) { st.background = c; break; }
             }
         }
     } else if (prop == "color") {
@@ -281,61 +558,62 @@ void apply_decl(ComputedStyle& st, const std::string& prop, std::string_view raw
             BoxShadow bs;
             float nums[4]{};
             int ncnt = 0;
-            // Split respecting parentheses for rgba(...)
-            size_t i = 0, n = val.size();
-            while (i < n) {
-                while (i < n && is_ascii_space(val[i])) ++i;
-                if (i >= n) break;
-                size_t start = i;
-                int p = 0;
-                while (i < n && (!is_ascii_space(val[i]) || p > 0)) {
-                    if (val[i] == '(') ++p;
-                    else if (val[i] == ')' && p > 0) --p;
-                    ++i;
-                }
-                std::string_view tok = val.substr(start, i - start);
+            for (auto tok : split_css_tokens(val)) {
+                if (ascii_ieq(tok, "inset")) continue;
                 Color c;
                 Length l;
-                if (parse_css_color(tok, c)) bs.color = c;
-                else if (ncnt < 4 && parse_length(tok, l) && !l.is_auto())
-                    nums[ncnt++] = l.resolve(0.0f, st.font_size, root_font, vw, vh);
+                if (parse_color_or_current(tok, st.color, c)) bs.color = c;
+                else if (ncnt < 4 && parse_length(tok, l, fp, root_font, vw, vh) && !l.is_auto())
+                    nums[ncnt++] = l.resolve(0.0f, fp, root_font, vw, vh);
             }
             if (ncnt >= 2) {
                 bs.offset_x = nums[0]; bs.offset_y = nums[1];
                 bs.blur = (ncnt >= 3) ? nums[2] : 0.0f;
                 bs.spread = (ncnt >= 4) ? nums[3] : 0.0f;
-                if (bs.color.transparent()) bs.color = Color::rgba(0, 0, 0, 64);
+                if (bs.color.transparent()) bs.color = Color::rgba(0, 0, 0, 48);
                 bs.present = true;
                 st.shadow = bs;
             }
         }
+    } else if (prop == "font") {
+        for (auto t : split_css_tokens(val)) {
+            if (ascii_ieq(t, "bold")) st.font_weight = 700;
+            else if (ascii_ieq(t, "italic")) st.font_italic = true;
+            else {
+                size_t sl = t.find('/');
+                std::string_view sz_part = (sl == std::string_view::npos) ? t : t.substr(0, sl);
+                Length l;
+                if (parse_length(sz_part, l, parent_font, root_font, vw, vh) && !l.is_auto()) {
+                    float px = l.resolve(parent_font, parent_font, root_font, vw, vh);
+                    if (px >= 6.0f && px <= 128.0f) st.font_size = px;
+                }
+            }
+        }
     } else if (prop == "font-size") {
-        if (ascii_ieq(val, "small")) st.font_size = 13.0f;
+        if (ascii_ieq(val, "x-small")) st.font_size = 11.0f;
+        else if (ascii_ieq(val, "small")) st.font_size = 13.0f;
         else if (ascii_ieq(val, "medium")) st.font_size = 16.0f;
         else if (ascii_ieq(val, "large")) st.font_size = 18.0f;
         else if (ascii_ieq(val, "x-large")) st.font_size = 24.0f;
         else if (ascii_ieq(val, "xx-large")) st.font_size = 32.0f;
         else {
             Length l;
-            if (parse_length(val, l) && !l.is_auto()) {
+            if (parse_length(val, l, parent_font, root_font, vw, vh) && !l.is_auto()) {
                 float px = l.resolve(parent_font, parent_font, root_font, vw, vh);
-                if (px > 1.0f) st.font_size = px;
+                if (px >= 1.0f && px <= 200.0f) st.font_size = px;
             }
         }
     } else if (prop == "font-weight") {
         if (ascii_ieq(val, "bold") || ascii_ieq(val, "bolder")) st.font_weight = 700;
-        else if (ascii_ieq(val, "normal")) st.font_weight = 400;
-        else {
-            int w = 400;
-            if (parse_int(val, w)) st.font_weight = w;
-        }
+        else if (ascii_ieq(val, "normal") || ascii_ieq(val, "lighter")) st.font_weight = 400;
+        else { int w = 400; if (parse_int(val, w)) st.font_weight = w; }
     } else if (prop == "font-style") {
         st.font_italic = ascii_ieq(val, "italic") || ascii_ieq(val, "oblique");
     } else if (prop == "font-family") {
         std::string low = ascii_lower(val);
         if (low.find("mono") != std::string::npos || low.find("courier") != std::string::npos || low.find("consolas") != std::string::npos)
             st.font_family = FontFamily::Mono;
-        else if (low.find("sans") != std::string::npos || low.find("arial") != std::string::npos || low.find("helvetica") != std::string::npos || low.find("system-ui") != std::string::npos)
+        else if (low.find("sans") != std::string::npos || low.find("arial") != std::string::npos || low.find("helvetica") != std::string::npos || low.find("system-ui") != std::string::npos || low.find("segoe") != std::string::npos)
             st.font_family = FontFamily::Sans;
         else if (low.find("serif") != std::string::npos || low.find("georgia") != std::string::npos || low.find("times") != std::string::npos)
             st.font_family = FontFamily::Serif;
@@ -343,17 +621,25 @@ void apply_decl(ComputedStyle& st, const std::string& prop, std::string_view raw
         if (ascii_ieq(val, "normal")) {
             st.line_height = 1.35f;
         } else {
-            float v = 0.0f;
-            if (parse_float(val, v) && v > 0.0f) {
-                if (val.find("px") != std::string_view::npos) st.line_height = v / std::max(1.0f, st.font_size);
-                else if (val.find('%') != std::string_view::npos) st.line_height = v * 0.01f;
-                else st.line_height = v;
+            Length l;
+            if (parse_length(val, l, fp, root_font, vw, vh) && !l.is_auto()) {
+                if (l.unit == Length::Unit::Px && val.find("px") == std::string_view::npos && val.find("pt") == std::string_view::npos) {
+                    if (l.value > 0.1f && l.value < 10.0f) st.line_height = l.value;
+                } else {
+                    float px = l.resolve(fp, fp, root_font, vw, vh);
+                    if (px > 1.0f) st.line_height = std::clamp(px / std::max(1.0f, fp), 0.8f, 6.0f);
+                }
             }
         }
     } else if (prop == "text-align") {
         if (ascii_ieq(val, "center")) st.text_align = TextAlign::Center;
-        else if (ascii_ieq(val, "right")) st.text_align = TextAlign::Right;
+        else if (ascii_ieq(val, "right") || ascii_ieq(val, "end")) st.text_align = TextAlign::Right;
         else st.text_align = TextAlign::Left;
+    } else if (prop == "text-transform") {
+        if (ascii_ieq(val, "uppercase")) st.text_transform = TextTransform::Uppercase;
+        else if (ascii_ieq(val, "lowercase")) st.text_transform = TextTransform::Lowercase;
+        else if (ascii_ieq(val, "capitalize")) st.text_transform = TextTransform::Capitalize;
+        else st.text_transform = TextTransform::None;
     } else if (prop == "text-decoration" || prop == "text-decoration-line") {
         std::string low = ascii_lower(val);
         st.underline = low.find("underline") != std::string::npos;
@@ -377,13 +663,21 @@ void apply_decl(ComputedStyle& st, const std::string& prop, std::string_view raw
         else if (ascii_ieq(val, "space-around")) st.justify_content = JustifyContent::SpaceAround;
         else if (ascii_ieq(val, "space-evenly")) st.justify_content = JustifyContent::SpaceEvenly;
         else st.justify_content = JustifyContent::FlexStart;
-    } else if (prop == "align-items") {
+    } else if (prop == "align-items" || prop == "place-items") {
         if (ascii_ieq(val, "center")) st.align_items = AlignItems::Center;
         else if (ascii_ieq(val, "flex-start") || ascii_ieq(val, "start")) st.align_items = AlignItems::FlexStart;
         else if (ascii_ieq(val, "flex-end") || ascii_ieq(val, "end")) st.align_items = AlignItems::FlexEnd;
         else st.align_items = AlignItems::Stretch;
+    } else if (prop == "align-self") {
+        if (ascii_ieq(val, "center")) st.align_self = AlignItems::Center;
+        else if (ascii_ieq(val, "flex-start") || ascii_ieq(val, "start")) st.align_self = AlignItems::FlexStart;
+        else if (ascii_ieq(val, "flex-end") || ascii_ieq(val, "end")) st.align_self = AlignItems::FlexEnd;
+        else if (ascii_ieq(val, "stretch")) st.align_self = AlignItems::Stretch;
+        else st.align_self = AlignItems::Auto;
+    } else if (prop == "order") {
+        parse_int(val, st.order);
     } else if (prop == "flex") {
-        auto toks = split_ws(val);
+        auto toks = split_css_tokens(val);
         if (toks.size() == 1) {
             if (ascii_ieq(toks[0], "none")) { st.flex_grow = 0; st.flex_shrink = 0; st.flex_basis = Length::auto_len(); }
             else if (ascii_ieq(toks[0], "auto")) { st.flex_grow = 1; st.flex_shrink = 1; st.flex_basis = Length::auto_len(); }
@@ -394,28 +688,32 @@ void apply_decl(ComputedStyle& st, const std::string& prop, std::string_view raw
         } else if (toks.size() >= 2) {
             parse_float(toks[0], st.flex_grow);
             parse_float(toks[1], st.flex_shrink);
-            if (toks.size() >= 3) parse_length(toks[2], st.flex_basis);
+            if (toks.size() >= 3) parse_length(toks[2], st.flex_basis, fp, root_font, vw, vh);
         }
     } else if (prop == "flex-grow") {
         parse_float(val, st.flex_grow);
     } else if (prop == "flex-shrink") {
         parse_float(val, st.flex_shrink);
     } else if (prop == "flex-basis") {
-        parse_length(val, st.flex_basis);
+        parse_length(val, st.flex_basis, fp, root_font, vw, vh);
     } else if (prop == "gap" || prop == "grid-gap") {
-        auto toks = split_ws(val);
+        auto toks = split_css_tokens(val);
         if (!toks.empty()) {
-            st.row_gap = parse_px_val(toks[0], st.font_size, root_font, vw, vh, 0.0f);
-            st.col_gap = (toks.size() >= 2) ? parse_px_val(toks[1], st.font_size, root_font, vw, vh, st.row_gap) : st.row_gap;
+            st.row_gap = parse_px_val(toks[0], fp, root_font, vw, vh, 0.0f);
+            st.col_gap = (toks.size() >= 2) ? parse_px_val(toks[1], fp, root_font, vw, vh, st.row_gap) : st.row_gap;
         }
-    } else if (prop == "row-gap") {
-        st.row_gap = parse_px_val(val, st.font_size, root_font, vw, vh, 0.0f);
-    } else if (prop == "column-gap") {
-        st.col_gap = parse_px_val(val, st.font_size, root_font, vw, vh, 0.0f);
+    } else if (prop == "row-gap" || prop == "grid-row-gap") {
+        st.row_gap = parse_px_val(val, fp, root_font, vw, vh, 0.0f);
+    } else if (prop == "column-gap" || prop == "grid-column-gap") {
+        st.col_gap = parse_px_val(val, fp, root_font, vw, vh, 0.0f);
     } else if (prop == "grid-template-columns") {
-        st.grid_cols = parse_grid_tracks(val);
+        st.grid_cols = parse_grid_tracks(val, fp, root_font, vw, vh);
     } else if (prop == "grid-template-rows") {
-        st.grid_rows = parse_grid_tracks(val);
+        st.grid_rows = parse_grid_tracks(val, fp, root_font, vw, vh);
+    } else if (prop == "grid-column") {
+        parse_grid_line(val, st.grid_col_start, st.grid_col_span);
+    } else if (prop == "grid-row") {
+        parse_grid_line(val, st.grid_row_start, st.grid_row_span);
     }
 }
 
@@ -431,7 +729,6 @@ void compute_rec(const Node* node, const ComputedStyle* parent, float root_font,
                  float vw, float vh) {
     ComputedStyle st;
     if (parent) {
-        // Inherited properties
         st.color = parent->color;
         st.font_size = parent->font_size;
         st.font_weight = parent->font_weight;
@@ -439,7 +736,10 @@ void compute_rec(const Node* node, const ComputedStyle* parent, float root_font,
         st.font_family = parent->font_family;
         st.line_height = parent->line_height;
         st.text_align = parent->text_align;
+        st.text_transform = parent->text_transform;
         st.white_space = parent->white_space;
+        st.visible = parent->visible;
+        st.list_marker = parent->list_marker;
         st.custom_props = parent->custom_props;
     }
 
@@ -479,14 +779,12 @@ void compute_rec(const Node* node, const ComputedStyle* parent, float root_font,
         });
 
         float pfont = parent ? parent->font_size : 16.0f;
-        // First pass: custom properties and font-size so em/var() resolve accurately
         for (const auto& m : matched) {
             if ((m.decl->property.size() >= 2 && m.decl->property[0] == '-' && m.decl->property[1] == '-') ||
                 m.decl->property == "font-size")
                 apply_decl(st, m.decl->property, m.decl->value, pfont, root_font, vw, vh);
         }
         if (node->tag == "html") root_font = st.font_size;
-        // Second pass: remaining properties
         for (const auto& m : matched) {
             if (m.decl->property == "font-size" ||
                 (m.decl->property.size() >= 2 && m.decl->property[0] == '-' && m.decl->property[1] == '-'))
@@ -494,10 +792,9 @@ void compute_rec(const Node* node, const ComputedStyle* parent, float root_font,
             apply_decl(st, m.decl->property, m.decl->value, pfont, root_font, vw, vh);
         }
 
-        // Presentational HTML attributes (width/height on img, bgcolor)
-        if (node->tag == "img") {
-            if (st.width.is_auto() && node->has_attr("width")) parse_length(node->attr("width"), st.width);
-            if (st.height.is_auto() && node->has_attr("height")) parse_length(node->attr("height"), st.height);
+        if (node->tag == "img" || node->tag == "svg") {
+            if (st.width.is_auto() && node->has_attr("width")) parse_length(node->attr("width"), st.width, st.font_size, root_font, vw, vh);
+            if (st.height.is_auto() && node->has_attr("height")) parse_length(node->attr("height"), st.height, st.font_size, root_font, vw, vh);
         }
     } else if (node->is_document()) {
         st.display = Display::Block;
@@ -505,6 +802,7 @@ void compute_rec(const Node* node, const ComputedStyle* parent, float root_font,
 
     auto [it, _] = out.emplace(node, std::move(st));
     const ComputedStyle* self_st = &it->second;
+    if (self_st->display == Display::None) return; // skip subtree styling for display:none
     for (const auto& ch : node->children)
         compute_rec(ch.get(), self_st, root_font, sheets, out, vw, vh);
 }
@@ -513,34 +811,38 @@ void compute_rec(const Node* node, const ComputedStyle* parent, float root_font,
 
 const Stylesheet& default_ua_stylesheet() {
     static const Stylesheet kUa = parse_css(R"CSS(
-        head, title, meta, link, style, script, noscript, template { display: none; }
+        head, title, meta, link, style, script, noscript, template, param, source { display: none !important; }
+        [hidden] { display: none !important; }
+        dialog:not([open]) { display: none !important; }
+        details:not([open]) > :not(summary) { display: none; }
+        input[type="hidden"] { display: none !important; }
         html, body, div, p, section, article, aside, header, footer, main, nav, figure, figcaption,
-        blockquote, pre, hr, form, fieldset, dl, dt, dd, address { display: block; }
+        blockquote, pre, hr, form, fieldset, dl, dt, dd, address, details, summary, hgroup { display: block; }
         html { color: #111827; font-size: 16px; }
         body { margin: 8px; }
-        h1 { display: block; font-size: 32px; font-weight: 700; margin: 20px 0 12px 0; }
-        h2 { display: block; font-size: 24px; font-weight: 700; margin: 18px 0 10px 0; }
-        h3 { display: block; font-size: 19px; font-weight: 700; margin: 16px 0 8px 0; }
-        h4 { display: block; font-size: 16px; font-weight: 700; margin: 14px 0 6px 0; }
-        h5 { display: block; font-size: 14px; font-weight: 700; margin: 12px 0 4px 0; }
-        h6 { display: block; font-size: 12px; font-weight: 700; margin: 10px 0 4px 0; }
+        h1 { display: block; font-size: 32px; font-weight: 700; margin: 16px 0 10px 0; }
+        h2 { display: block; font-size: 24px; font-weight: 700; margin: 14px 0 8px 0; }
+        h3 { display: block; font-size: 19px; font-weight: 700; margin: 12px 0 6px 0; }
+        h4 { display: block; font-size: 16px; font-weight: 700; margin: 10px 0 6px 0; }
+        h5 { display: block; font-size: 14px; font-weight: 700; margin: 8px 0 4px 0; }
+        h6 { display: block; font-size: 12px; font-weight: 700; margin: 8px 0 4px 0; }
         p { margin: 10px 0; }
         ul, ol { display: block; margin: 10px 0; padding-left: 28px; }
         li { display: list-item; margin: 4px 0; }
         a { color: #2563eb; text-decoration: underline; }
         strong, b { font-weight: 700; }
         em, i { font-style: italic; }
-        code, kbd, samp, tt { font-family: monospace; font-size: 14px; background-color: #f1f5f9; padding: 1px 4px; border-radius: 4px; }
+        code, kbd, samp, tt { font-family: monospace; font-size: 14px; }
         pre { font-family: monospace; white-space: pre; margin: 12px 0; padding: 12px; background-color: #f1f5f9; border-radius: 6px; }
         blockquote { margin: 12px 24px; padding-left: 12px; border-left: 3px solid #cbd5e1; color: #475569; }
         hr { height: 1px; background-color: #cbd5e1; margin: 16px 0; }
         table { display: table; border-collapse: collapse; margin: 10px 0; }
         tr { display: table-row; }
-        td, th { display: table-cell; padding: 6px 10px; border: 1px solid #cbd5e1; }
-        th { font-weight: 700; background-color: #f8fafc; }
-        img { display: inline-block; }
-        button { display: inline-block; padding: 6px 14px; background-color: #e2e8f0; color: #0f172a; border: 1px solid #94a3b8; border-radius: 6px; }
-        input { display: inline-block; padding: 6px 10px; background-color: #ffffff; color: #0f172a; border: 1px solid #94a3b8; border-radius: 4px; min-width: 140px; }
+        td, th { display: table-cell; padding: 6px 10px; }
+        th { font-weight: 700; }
+        img, svg { display: inline-block; }
+        button { display: inline-block; padding: 4px 12px; background-color: #e2e8f0; color: #0f172a; border: 1px solid #94a3b8; border-radius: 6px; }
+        input, select, textarea { display: inline-block; padding: 4px 8px; background-color: #ffffff; color: #0f172a; border: 1px solid #94a3b8; border-radius: 4px; }
     )CSS");
     return kUa;
 }
