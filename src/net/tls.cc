@@ -126,6 +126,7 @@ struct TlsStream::Impl {
 #ifdef BRWSR_HAS_OPENSSL
     SSL_CTX* ctx = nullptr;
     SSL*     ssl = nullptr;
+    bool     io_error = false;
 #endif
     // Native krnl-crypto TLS 1.3 state (TLS_AES_128_GCM_SHA256 + TLS_CHACHA20_POLY1305_SHA256)
     bool     native_ready = false;
@@ -402,6 +403,7 @@ bool TlsStream::connect(int sock_fd, const std::string& host, std::string& error
     SSL_set_fd(_impl->ssl, sock_fd);
     SSL_set_tlsext_host_name(_impl->ssl, host.c_str());
     if (SSL_connect(_impl->ssl) != 1) {
+        _impl->io_error = true;
         error = "TLS handshake failed";
         close();
         return false;
@@ -429,6 +431,7 @@ ssize_t TlsStream::read(uint8_t* buf, size_t len) {
 #ifdef BRWSR_HAS_OPENSSL
     if (!_impl->ssl) return -1;
     int r = SSL_read(_impl->ssl, buf, static_cast<int>(len));
+    if (r < 0) _impl->io_error = true;
     return r < 0 ? -1 : r;
 #else
     if (!_impl->native_ready) return -1;
@@ -466,6 +469,7 @@ ssize_t TlsStream::write(const uint8_t* buf, size_t len) {
 #ifdef BRWSR_HAS_OPENSSL
     if (!_impl->ssl) return -1;
     int w = SSL_write(_impl->ssl, buf, static_cast<int>(len));
+    if (w < 0) _impl->io_error = true;
     return w < 0 ? -1 : w;
 #else
     if (!_impl->native_ready) return -1;
@@ -482,7 +486,7 @@ ssize_t TlsStream::write(const uint8_t* buf, size_t len) {
 void TlsStream::close() {
 #ifdef BRWSR_HAS_OPENSSL
     if (_impl->ssl) {
-        SSL_shutdown(_impl->ssl);
+        if (!_impl->io_error) SSL_shutdown(_impl->ssl);
         SSL_free(_impl->ssl);
         _impl->ssl = nullptr;
     }
@@ -490,6 +494,7 @@ void TlsStream::close() {
         SSL_CTX_free(_impl->ctx);
         _impl->ctx = nullptr;
     }
+    _impl->io_error = false;
 #endif
     _impl->native_ready = false;
     _impl->fd = -1;

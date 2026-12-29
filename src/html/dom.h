@@ -116,6 +116,8 @@ struct Document {
     bool dirty_paint = true;
     Node* focused_node = nullptr;
     std::unordered_set<std::string> defined_custom_elements;
+    std::vector<std::string> adopted_css; // CSS text from document.adoptedStyleSheets
+    std::string url_hash;                 // URL fragment (without leading '#') for :target
 
     Document();
 

@@ -73,6 +73,7 @@ public:
     using RecorderChunkHandler = std::function<bool(std::string_view stream_id, std::string_view mime_type, std::vector<uint8_t>& out_bytes)>;
     using RtcOfferHandler = std::function<std::string(bool has_audio, bool has_video, bool has_datachannel)>;
     using RtcAnswerHandler = std::function<std::string(std::string_view remote_sdp)>;
+    using ImageLoaderHandler = std::function<bool(Node* img_node, std::string_view url, int& out_w, int& out_h)>;
 
     JsEngine();
     ~JsEngine();
@@ -95,6 +96,7 @@ public:
     void set_recorder_chunk_handler(RecorderChunkHandler fn);
     void set_rtc_offer_handler(RtcOfferHandler fn);
     void set_rtc_answer_handler(RtcAnswerHandler fn);
+    void set_image_loader_handler(ImageLoaderHandler fn);
     void attach(Document* doc, const std::string& url, int viewport_w, int viewport_h,
                 float dpr = 1.0f, bool coarse_pointer = false);
     void sync_visual_viewport(float offset_x, float offset_y, float page_x, float page_y,

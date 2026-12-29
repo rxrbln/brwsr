@@ -21,7 +21,7 @@ bool is_flex_or_grid_container(const LayoutBox& box) {
 bool establishes_stacking_context(const LayoutBox& box, bool is_root, bool parent_flex_or_grid = false) {
     if (is_root) return true;
     const auto& st = box.style;
-    if (st.position == Position::Fixed) return true;
+    if (st.position == Position::Fixed || box.is_sticky) return true;
     // CSS 2.1 §9.9 + CSS Flexbox L1 §5.4 + CSS Grid L1 §5.4:
     // Positioned boxes OR flex/grid items with non-auto z-index establish stacking contexts.
     if (!st.z_index_auto && (st.position != Position::Static || parent_flex_or_grid)) return true;
@@ -115,6 +115,8 @@ void paint_box_self(const LayoutBox& box, std::vector<DrawCmd>& out, float op, b
             cmd.opacity = op;
             cmd.radius = radius;
             cmd.filter_invert = st.filter_invert;
+            cmd.filter_brightness = st.filter_brightness;
+            cmd.filter_grayscale = st.filter_grayscale;
             out.push_back(std::move(cmd));
         }
         if (box.bg_image && box.bg_image->valid() && !bb.empty()) {
@@ -127,6 +129,8 @@ void paint_box_self(const LayoutBox& box, std::vector<DrawCmd>& out, float op, b
                 cmd.opacity = op;
                 cmd.radius = radius;
                 cmd.filter_invert = st.filter_invert;
+                cmd.filter_brightness = st.filter_brightness;
+                cmd.filter_grayscale = st.filter_grayscale;
                 out.push_back(std::move(cmd));
             } else {
                 float iw = static_cast<float>(box.bg_image->width);
@@ -148,7 +152,7 @@ void paint_box_self(const LayoutBox& box, std::vector<DrawCmd>& out, float op, b
                     float px = resolve_pos(st.bg_pos_x, bb.w, iw);
                     float py = resolve_pos(st.bg_pos_y, bb.h, ih);
 
-                    DisplayList::push_clip_into(out, bb);
+                    DisplayList::push_clip_into(out, bb, radius);
                     if (st.bg_repeat == BgRepeat::NoRepeat) {
                         DrawCmd cmd;
                         cmd.op = DrawOp::Image;
@@ -157,6 +161,8 @@ void paint_box_self(const LayoutBox& box, std::vector<DrawCmd>& out, float op, b
                         cmd.opacity = op;
                         cmd.radius = radius;
                         cmd.filter_invert = st.filter_invert;
+                        cmd.filter_brightness = st.filter_brightness;
+                        cmd.filter_grayscale = st.filter_grayscale;
                         out.push_back(std::move(cmd));
                     } else {
                         bool rx = (st.bg_repeat == BgRepeat::Repeat || st.bg_repeat == BgRepeat::RepeatX);
@@ -172,6 +178,8 @@ void paint_box_self(const LayoutBox& box, std::vector<DrawCmd>& out, float op, b
                                 cmd.image = box.bg_image;
                                 cmd.opacity = op;
                                 cmd.filter_invert = st.filter_invert;
+                                cmd.filter_brightness = st.filter_brightness;
+                                cmd.filter_grayscale = st.filter_grayscale;
                                 out.push_back(std::move(cmd));
                                 ++count;
                                 if (!rx) break;
@@ -195,15 +203,16 @@ void paint_box_self(const LayoutBox& box, std::vector<DrawCmd>& out, float op, b
             cmd.bb = st.border_bottom; cmd.bl = st.border_left;
             cmd.ct = st.border_top_color; cmd.cr = st.border_right_color;
             cmd.cb = st.border_bottom_color; cmd.cl = st.border_left_color;
+            cmd.border_style = st.border_style;
             out.push_back(std::move(cmd));
         }
     }
 
-    // 4. Optional clipping (also clip form input/textarea/select text to border box)
+    // 4. Optional clipping (also clip form input/textarea/select text to border box; preserve border-radius)
     bool is_form_clip = (box.node && box.node->is_element() &&
                          (box.node->tag == "input" || box.node->tag == "textarea" || box.node->tag == "select"));
     pushed_clip = is_form_clip || (st.overflow == Overflow::Hidden || st.overflow == Overflow::Scroll || st.overflow == Overflow::Auto);
-    if (pushed_clip) DisplayList::push_clip_into(out, bb);
+    if (pushed_clip) DisplayList::push_clip_into(out, bb, radius);
 
     // 5. Image / inline SVG payload
     if (st.visible && box.image && box.image->valid()) {
@@ -215,6 +224,8 @@ void paint_box_self(const LayoutBox& box, std::vector<DrawCmd>& out, float op, b
         cmd.opacity = op;
         cmd.radius = radius;
         cmd.filter_invert = st.filter_invert;
+        cmd.filter_brightness = st.filter_brightness;
+        cmd.filter_grayscale = st.filter_grayscale;
         out.push_back(std::move(cmd));
     }
 
@@ -257,6 +268,7 @@ void paint_box_self(const LayoutBox& box, std::vector<DrawCmd>& out, float op, b
         cmd.font_weight = run.font_weight;
         cmd.font_italic = run.font_italic;
         cmd.font_family = run.font_family;
+        cmd.letter_spacing = run.letter_spacing;
         cmd.underline = run.underline;
         cmd.line_through = run.line_through;
         cmd.opacity = op;
@@ -324,13 +336,16 @@ struct ScLayer {
 };
 
 void paint_stacking_context(const LayoutBox& box, std::vector<DrawCmd>& target,
+                            std::vector<StickyLayer>& sticky_out,
                             std::vector<DrawCmd>& fixed_out, float inherited_opacity,
-                            bool in_fixed_layer, bool is_root);
+                            bool in_fixed_layer, bool in_sticky_layer, bool is_root,
+                            bool has_clip = false, Rect clip_rect = {});
 
 void collect_sc_layers(const LayoutBox& parent, float inherited_opacity, bool in_fixed_layer,
-                       bool parent_is_root_sc,
+                       bool in_sticky_layer, bool parent_is_root_sc,
                        std::vector<ScLayer>& neg_sc, std::vector<ScLayer>& zero_pos,
-                       std::vector<ScLayer>& pos_sc, std::vector<ScLayer>& fixed_sc) {
+                       std::vector<ScLayer>& pos_sc, std::vector<ScLayer>& sticky_sc,
+                       std::vector<ScLayer>& fixed_sc) {
     std::vector<const LayoutBox*> ordered;
     ordered.reserve(parent.children.size());
     for (const auto& ch : parent.children) ordered.push_back(ch.get());
@@ -349,6 +364,10 @@ void collect_sc_layers(const LayoutBox& parent, float inherited_opacity, bool in
             fixed_sc.push_back({ch, inherited_opacity, cst.z_index, ch->dom_order, true});
             continue;
         }
+        if (!in_fixed_layer && !in_sticky_layer && ch->is_sticky) {
+            sticky_sc.push_back({ch, inherited_opacity, cst.z_index_auto ? 0 : cst.z_index, ch->dom_order, true});
+            continue;
+        }
         if (establishes_stacking_context(*ch, false, pfg)) {
             int z = cst.z_index_auto ? 0 : cst.z_index;
             ScLayer item{ch, inherited_opacity, z, ch->dom_order, true};
@@ -361,7 +380,8 @@ void collect_sc_layers(const LayoutBox& parent, float inherited_opacity, bool in
             zero_pos.push_back({ch, inherited_opacity, 0, ch->dom_order, false});
         }
         // Non-stacking-context boxes propagate positioned / z-indexed descendants to enclosing stacking context
-        collect_sc_layers(*ch, op, in_fixed_layer, parent_is_root_sc, neg_sc, zero_pos, pos_sc, fixed_sc);
+        collect_sc_layers(*ch, op, in_fixed_layer, in_sticky_layer, parent_is_root_sc,
+                          neg_sc, zero_pos, pos_sc, sticky_sc, fixed_sc);
     }
 }
 
@@ -388,8 +408,10 @@ void paint_normal_flow_children(const LayoutBox& parent, std::vector<DrawCmd>& o
 }
 
 void paint_stacking_context(const LayoutBox& box, std::vector<DrawCmd>& target,
+                            std::vector<StickyLayer>& sticky_out,
                             std::vector<DrawCmd>& fixed_out, float inherited_opacity,
-                            bool in_fixed_layer, bool is_root) {
+                            bool in_fixed_layer, bool in_sticky_layer, bool is_root,
+                            bool has_clip, Rect clip_rect) {
     const auto& st = box.style;
     if (st.visually_hidden) return;
     const float op = inherited_opacity * st.opacity;
@@ -402,8 +424,24 @@ void paint_stacking_context(const LayoutBox& box, std::vector<DrawCmd>& target,
     bool clip = false;
     paint_box_self(box, out, op, clip);
 
-    std::vector<ScLayer> neg_sc, zero_pos, pos_sc, fixed_sc;
-    collect_sc_layers(box, op, now_fixed, is_root, neg_sc, zero_pos, pos_sc, fixed_sc);
+    bool child_has_clip = has_clip;
+    Rect child_clip = clip_rect;
+    if (clip) {
+        if (!child_has_clip) {
+            child_has_clip = true;
+            child_clip = box.border_box;
+        } else {
+            float x0 = std::max(child_clip.x, box.border_box.x);
+            float y0 = std::max(child_clip.y, box.border_box.y);
+            float x1 = std::min(child_clip.x + child_clip.w, box.border_box.x + box.border_box.w);
+            float y1 = std::min(child_clip.y + child_clip.h, box.border_box.y + box.border_box.h);
+            child_clip = {x0, y0, std::max(0.0f, x1 - x0), std::max(0.0f, y1 - y0)};
+        }
+    }
+
+    std::vector<ScLayer> neg_sc, zero_pos, pos_sc, sticky_sc, fixed_sc;
+    collect_sc_layers(box, op, now_fixed, in_sticky_layer, is_root,
+                      neg_sc, zero_pos, pos_sc, sticky_sc, fixed_sc);
 
     auto by_z_and_order = [](const ScLayer& a, const ScLayer& b) {
         if (a.z_index != b.z_index) return a.z_index < b.z_index;
@@ -414,18 +452,19 @@ void paint_stacking_context(const LayoutBox& box, std::vector<DrawCmd>& target,
         return a.dom_order < b.dom_order;
     });
     std::stable_sort(pos_sc.begin(), pos_sc.end(), by_z_and_order);
+    std::stable_sort(sticky_sc.begin(), sticky_sc.end(), by_z_and_order);
     std::stable_sort(fixed_sc.begin(), fixed_sc.end(), by_z_and_order);
 
     // CSS 2.1 Appendix E painting order:
     // (1) Negative z-index stacking contexts
     for (const auto& sc : neg_sc)
-        paint_stacking_context(*sc.box, out, fixed_out, sc.opacity, now_fixed, false);
+        paint_stacking_context(*sc.box, out, sticky_out, fixed_out, sc.opacity, now_fixed, in_sticky_layer, false, child_has_clip, child_clip);
     // (2) Non-positioned normal flow descendants in DOM order
     paint_normal_flow_children(box, out, op);
     // (3) Positioned z-index: auto / 0 boxes and z-index: 0 stacking contexts in DOM order
     for (const auto& item : zero_pos) {
         if (item.is_sc) {
-            paint_stacking_context(*item.box, out, fixed_out, item.opacity, now_fixed, false);
+            paint_stacking_context(*item.box, out, sticky_out, fixed_out, item.opacity, now_fixed, in_sticky_layer, false, child_has_clip, child_clip);
         } else {
             const float iop = item.opacity * item.box->style.opacity;
             bool iclip = false;
@@ -436,13 +475,27 @@ void paint_stacking_context(const LayoutBox& box, std::vector<DrawCmd>& target,
     }
     // (4) Positive z-index stacking contexts
     for (const auto& sc : pos_sc)
-        paint_stacking_context(*sc.box, out, fixed_out, sc.opacity, now_fixed, false);
+        paint_stacking_context(*sc.box, out, sticky_out, fixed_out, sc.opacity, now_fixed, in_sticky_layer, false, child_has_clip, child_clip);
 
     if (clip) DisplayList::pop_clip_into(out);
 
+    // Sticky layers route into sticky_out (composited & clamped against scroll_y without tile invalidation)
+    for (const auto& ssc : sticky_sc) {
+        if (child_has_clip && child_clip.empty()) continue;
+        StickyLayer sl;
+        sl.orig_y = ssc.box->border_box.y;
+        sl.sticky_top = ssc.box->sticky_top;
+        sl.min_y = ssc.box->sticky_min_y;
+        sl.max_y = ssc.box->sticky_max_y;
+        sl.has_clip = child_has_clip;
+        sl.clip_rect = child_clip;
+        paint_stacking_context(*ssc.box, sl.cmds, sticky_out, fixed_out, ssc.opacity, false, true, false, child_has_clip, child_clip);
+        if (!sl.cmds.empty()) sticky_out.push_back(std::move(sl));
+    }
+
     // Viewport-anchored fixed layers route into fixed_out (outside scrollable clip)
     for (const auto& fsc : fixed_sc)
-        paint_stacking_context(*fsc.box, fixed_out, fixed_out, fsc.opacity, true, false);
+        paint_stacking_context(*fsc.box, fixed_out, sticky_out, fixed_out, fsc.opacity, true, in_sticky_layer, false, false, {});
     (void)is_root;
 }
 
@@ -450,6 +503,7 @@ void paint_stacking_context(const LayoutBox& box, std::vector<DrawCmd>& target,
 
 void build_display_list(const LayoutBox* root, DisplayList& out) {
     out.cmds.clear();
+    out.sticky_layers.clear();
     out.fixed_cmds.clear();
     ++out.generation;
     if (!root) {
@@ -470,7 +524,7 @@ void build_display_list(const LayoutBox* root, DisplayList& out) {
     out.clear_color = clear;
     out.content_height = root->border_box.h;
 
-    paint_stacking_context(*root, out.cmds, out.fixed_cmds, 1.0f, false, true);
+    paint_stacking_context(*root, out.cmds, out.sticky_layers, out.fixed_cmds, 1.0f, false, false, true);
 }
 
 } // namespace brwsr

@@ -253,8 +253,13 @@ bool wasm_parse_module(const uint8_t* data, size_t len, WasmModule& out, std::st
         r.pos += sec_len;
 
         if (sec_id == 0) continue; // Custom section
-        if (sec_id <= prev_sec && sec_id != 12) return fail("Out-of-order Wasm section");
-        prev_sec = sec_id;
+        // Wasm 2.0 spec §5.5.2: DataCount section (id=12) appears between Element (9) and Code (10)
+        if (sec_id == 12) {
+            if (prev_sec >= 10) return fail("Out-of-order Wasm section");
+        } else {
+            if (sec_id <= prev_sec) return fail("Out-of-order Wasm section");
+            prev_sec = sec_id;
+        }
 
         switch (sec_id) {
             case 1: { // Type section
@@ -414,14 +419,26 @@ bool wasm_parse_module(const uint8_t* data, size_t len, WasmModule& out, std::st
                 }
                 break;
             }
-            case 11: { // Data section
+            case 11: { // Data section (Wasm 1.0 active + Wasm 2.0 passive/multi-memory segments)
                 uint32_t count = 0;
                 if (!sr.rd_u32_leb(count)) return fail("Bad data segment count");
                 for (uint32_t i = 0; i < count; ++i) {
-                    uint32_t mem_idx = 0, blen = 0;
+                    uint32_t flags = 0, blen = 0;
+                    if (!sr.rd_u32_leb(flags)) return fail("Bad data segment flags");
+                    if (flags == 1u) {
+                        // Passive segment: no offset expression (loaded via memory.init)
+                        if (!sr.rd_u32_leb(blen) || sr.rem() < blen) return fail("Bad passive data segment");
+                        sr.pos += blen;
+                        continue;
+                    }
+                    if (flags == 2u) {
+                        uint32_t mem_idx = 0;
+                        if (!sr.rd_u32_leb(mem_idx)) return fail("Bad data memidx");
+                    } else if (flags != 0u) {
+                        return fail("Unsupported data segment flags");
+                    }
                     WasmVal off;
-                    if (!sr.rd_u32_leb(mem_idx) || !sr.rd_const_expr(off) || !sr.rd_u32_leb(blen) ||
-                        sr.rem() < blen)
+                    if (!sr.rd_const_expr(off) || !sr.rd_u32_leb(blen) || sr.rem() < blen)
                         return fail("Bad data segment");
                     WasmDataSeg seg;
                     seg.offset = static_cast<uint32_t>(off.u.i32);

@@ -42,12 +42,23 @@ enum class JustifyContent : uint8_t { FlexStart, FlexEnd, Center, SpaceBetween, 
 enum class AlignItems : uint8_t { Stretch, FlexStart, FlexEnd, Center, Auto };
 enum class TextAlign : uint8_t { Left, Center, Right };
 enum class TextTransform : uint8_t { None, Uppercase, Lowercase, Capitalize };
-enum class WhiteSpace : uint8_t { Normal, NoWrap, Pre, PreWrap };
+enum class WhiteSpace : uint8_t { Normal, NoWrap, Pre, PreWrap, PreLine };
 enum class Overflow : uint8_t { Visible, Hidden, Scroll, Auto };
 enum class FontFamily : uint8_t { Sans, Serif, Mono };
 enum class ObjectFit : uint8_t { Fill, Cover, Contain };
 enum class BgSize : uint8_t { Auto, Cover, Contain, Explicit };
 enum class BgRepeat : uint8_t { Repeat, NoRepeat, RepeatX, RepeatY };
+enum class WordBreak : uint8_t { Normal, BreakAll, BreakWord };
+enum class Direction : uint8_t { Ltr, Rtl };
+enum class VerticalAlign : uint8_t { Baseline, Top, Middle, Bottom, Sub, Super };
+enum class BorderStyle : uint8_t { Solid, Dashed, Dotted, None };
+
+struct GridAreaRect {
+    int row_start = 1; // 1-based
+    int row_span = 1;
+    int col_start = 1; // 1-based
+    int col_span = 1;
+};
 
 struct Length {
     enum class Unit : uint8_t { Auto, Px, Percent, Em, Rem, Vw, Vh, Fr, Calc, MaxContent };
@@ -104,6 +115,8 @@ struct ComputedStyle {
     ClearMode clear_mode = ClearMode::None;
     BoxSizing box_sizing = BoxSizing::ContentBox;
     Overflow  overflow = Overflow::Visible;
+    Overflow  overflow_x = Overflow::Visible;
+    Overflow  overflow_y = Overflow::Visible;
     ObjectFit object_fit = ObjectFit::Fill;
     bool      visible = true;      // visibility: visible vs hidden
     bool      pointer_events_none = false; // pointer-events: none (inherited)
@@ -139,6 +152,7 @@ struct ComputedStyle {
     Color border_right_color = Color::clear();
     Color border_bottom_color = Color::clear();
     Color border_left_color = Color::clear();
+    BorderStyle border_style = BorderStyle::Solid;
     float border_radius = 0.0f;
     bool  border_radius_pct = false;
     float border_spacing = 0.0f;
@@ -170,19 +184,28 @@ struct ComputedStyle {
     FontFamily    font_family = FontFamily::Sans;
     float         line_height = 1.35f;
     TextAlign     text_align = TextAlign::Left;
+    bool          text_align_set = false;
     TextTransform text_transform = TextTransform::None;
     Length        text_indent = Length::px(0);
     bool          underline = false;
     bool          line_through = false;
     WhiteSpace    white_space = WhiteSpace::Normal;
+    bool          text_ellipsis = false;
+    int           line_clamp = 0;
+    float         letter_spacing = 0.0f;
+    WordBreak     word_break = WordBreak::Normal;
+    Direction     direction = Direction::Ltr;
+    VerticalAlign vertical_align = VerticalAlign::Baseline;
 
-    // Flexbox
+    // Flexbox & Grid alignment
     FlexDir        flex_dir = FlexDir::Row;
     FlexWrap       flex_wrap = FlexWrap::NoWrap;
     JustifyContent justify_content = JustifyContent::FlexStart;
+    JustifyContent align_content = JustifyContent::FlexStart;
     AlignItems     justify_items = AlignItems::Stretch;
     AlignItems     align_items = AlignItems::Stretch;
     AlignItems     align_self = AlignItems::Auto;
+    AlignItems     justify_self = AlignItems::Auto;
     int            order = 0;
     float          flex_grow = 0.0f;
     float          flex_shrink = 1.0f;
@@ -193,6 +216,8 @@ struct ComputedStyle {
     // Grid
     std::vector<Length> grid_cols;
     std::vector<Length> grid_rows;
+    std::unordered_map<std::string, GridAreaRect> grid_areas;
+    std::string grid_area_name;
     bool   grid_auto_flow_col = false;
     Length grid_auto_col = Length::auto_len();
     int grid_col_start = 0; // 1-based explicit start, 0 = auto

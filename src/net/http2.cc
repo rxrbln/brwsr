@@ -7,6 +7,7 @@
 #include "abi/endian.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cstring>
 
 namespace brwsr {
@@ -433,6 +434,19 @@ H2ExchangeResult h2_perform_request(const H2HeaderList& req_headers,
         res.error = "Failed to send HTTP/2 SETTINGS";
         return res;
     }
+    // Expand connection-level receive window to match stream initial window (1 MiB)
+    {
+        H2Frame cwu;
+        cwu.type = H2FrameType::WindowUpdate;
+        cwu.stream_id = 0;
+        cwu.payload.resize(4);
+        abi::wr_be32(cwu.payload.data(), 1048576u - 65535u);
+        auto cwuf = h2_encode_frame(cwu);
+        if (!write_fn(cwuf.data(), cwuf.size())) {
+            res.error = "Failed to send HTTP/2 WINDOW_UPDATE";
+            return res;
+        }
+    }
 
     // 2. Encode and send HEADERS on stream 1 (+ optional DATA)
     HpackCodec enc, dec;
@@ -464,13 +478,19 @@ H2ExchangeResult h2_perform_request(const H2HeaderList& req_headers,
         }
     }
 
-    // 3. Receive frames until stream 1 END_STREAM (or RST_STREAM / GOAWAY)
+    // 3. Receive frames until stream 1 END_STREAM (or RST_STREAM / GOAWAY / deadline / size cap)
+    constexpr size_t kMaxH2BodyBytes = 24u << 20;
+    const auto h2_deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(12000);
     std::vector<uint8_t> hdr_block;
     bool stream_ended = false;
     uint32_t pending_window_conn = 0;
     uint32_t pending_window_stream = 0;
 
     while (!stream_ended) {
+        if (std::chrono::steady_clock::now() >= h2_deadline) {
+            if (res.status == 0) res.error = "HTTP/2 request timed out";
+            break;
+        }
         uint8_t fh[9];
         if (!read_exact_fn(read_fn, fh, 9)) {
             if (res.status == 0) res.error = "Unexpected EOF in HTTP/2 stream";
@@ -551,6 +571,13 @@ H2ExchangeResult h2_perform_request(const H2HeaderList& req_headers,
                 }
                 if (start < end) {
                     size_t n = end - start;
+                    if (res.body.size() + n > kMaxH2BodyBytes) {
+                        size_t take = kMaxH2BodyBytes - res.body.size();
+                        if (take > 0)
+                            res.body.insert(res.body.end(), f.payload.begin() + static_cast<ptrdiff_t>(start),
+                                            f.payload.begin() + static_cast<ptrdiff_t>(start + take));
+                        break;
+                    }
                     res.body.insert(res.body.end(), f.payload.begin() + static_cast<ptrdiff_t>(start),
                                     f.payload.begin() + static_cast<ptrdiff_t>(end));
                     pending_window_conn += static_cast<uint32_t>(n);

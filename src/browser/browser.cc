@@ -13,6 +13,10 @@
 #include <cmath>
 #include <cstdio>
 #include <unordered_set>
+#ifndef BRWSR_KRNL
+#include <atomic>
+#include <thread>
+#endif
 
 namespace brwsr {
 
@@ -294,6 +298,7 @@ bool Browser::load_html(std::string_view html, const Url& base_url) {
 
     _doc = parse_html(html);
     if (!_doc) return false;
+    _doc->url_hash = _current_url.fragment;
 
     // Respect <base href="..."> and <meta name="viewport" content="..."> if present
     auto bases = _doc->get_elements_by_tag("base");
@@ -502,6 +507,41 @@ bool Browser::load_html(std::string_view html, const Url& base_url) {
     _js.set_rtc_answer_handler([this](std::string_view remote_sdp) -> std::string {
         return _media_session.rtc_create_answer(std::string(remote_sdp));
     });
+    _js.set_image_loader_handler([this](Node* img_node, std::string_view raw_url, int& out_w, int& out_h) -> bool {
+        out_w = 0; out_h = 0;
+        if (raw_url.empty()) return false;
+        std::string key(raw_url);
+        auto it = _images.find(key);
+        if (it != _images.end() && it->second && it->second->valid()) {
+            if (img_node) img_node->media_image = it->second;
+            out_w = it->second->width;
+            out_h = it->second->height;
+            return true;
+        }
+        Url u = Url::resolve(_current_url, raw_url);
+        if (!u.valid || is_tracker_host(u.host)) return false;
+        std::string ukey = u.str();
+        auto it2 = _images.find(ukey);
+        if (it2 != _images.end() && it2->second && it2->second->valid()) {
+            _images[key] = it2->second;
+            if (img_node) img_node->media_image = it2->second;
+            out_w = it2->second->width;
+            out_h = it2->second->height;
+            return true;
+        }
+        if (_images.size() >= 192) return false;
+        HttpResponse res = _http.fetch(u);
+        if (!res.ok() || res.body.empty()) return false;
+        auto img = std::make_shared<Image>();
+        if (!decode_image(res.body.data(), res.body.size(), *img) || !img->valid()) return false;
+        out_w = img->width;
+        out_h = img->height;
+        if (img_node) img_node->media_image = img;
+        _images[key] = img;
+        _images[ukey] = std::move(img);
+        if (_doc) { _doc->dirty_layout = true; _doc->dirty_paint = true; }
+        return true;
+    });
     _js.attach(_doc.get(), _current_url.str(),
                static_cast<int>(std::round(_layout_w)),
                static_cast<int>(std::round(_layout_h)),
@@ -556,11 +596,23 @@ void Browser::collect_resources(Node* root) {
         for (const auto& fr : fragment_reqs) {
             auto it = fres.find(fr.second.str());
             if (it == fres.end() || !it->second.ok() || it->second.body.empty()) continue;
-            auto fdoc = parse_html(it->second.body_text());
+            std::string body_txt = it->second.body_text();
+            std::string_view head_trim = trim_view(body_txt);
+            // Defensive guard: never splice a full HTML document (e.g. redirect/fallback page) inside a fragment host
+            if (ascii_istarts_with(head_trim, "<!doctype") || ascii_istarts_with(head_trim, "<html")) continue;
+            auto fdoc = parse_html(body_txt);
             Node* fbody = fdoc ? fdoc->body() : nullptr;
             if (!fbody || fbody->children.empty()) continue;
+            std::function<void(Node*)> reindex = [&](Node* sn) {
+                if (!sn) return;
+                sn->id = _doc->next_id++;
+                for (const auto& c : sn->children) reindex(c.get());
+            };
             fr.first->children.clear();
-            for (auto& ch : fbody->children) fr.first->append_child(std::move(ch));
+            for (auto& ch : fbody->children) {
+                reindex(ch.get());
+                fr.first->append_child(std::move(ch));
+            }
         }
     }
 }
@@ -568,6 +620,15 @@ void Browser::collect_resources(Node* root) {
 void Browser::sync_stylesheets() {
     if (!_doc || !_doc->root) return;
     const MediaEnv menv = media_env();
+
+    auto fnv1a_key = [](const char* prefix, std::string_view s) -> std::string {
+        uint64_t h = 14695981039346656037ULL;
+        for (unsigned char c : s) {
+            h ^= static_cast<uint64_t>(c);
+            h *= 1099511628211ULL;
+        }
+        return std::string(prefix) + std::to_string(s.size()) + ":" + std::to_string(h);
+    };
 
     struct SheetSlot { bool is_inline = false; std::string text_or_url; std::string key; };
     std::vector<SheetSlot> sheet_slots;
@@ -578,10 +639,10 @@ void Browser::sync_stylesheets() {
         if (node->is_element()) {
             // HTML5 §4.12.2 / §4.12.3: inert <template> and <noscript> (when scripting is active)
             if (node->tag == "noscript" || node->tag == "template") return;
-            if (node->tag == "style") {
+            if (node->tag == "style" && !node->has_attr("disabled")) {
                 if (!node->has_attr("media") || eval_media_query(node->attr("media"), menv)) {
                     std::string txt = node->text_content();
-                    std::string k = "inline:" + std::to_string(txt.size()) + ":" + txt.substr(0, std::min<size_t>(48, txt.size()));
+                    std::string k = fnv1a_key("inline:", txt);
                     sheet_slots.push_back({true, std::move(txt), std::move(k)});
                 }
             } else if (node->tag == "link" && node->has_attr("href") && !node->has_attr("disabled")) {
@@ -603,11 +664,18 @@ void Browser::sync_stylesheets() {
     };
     walk(_doc->root.get());
 
+    // W3C CSSOM: document.adoptedStyleSheets apply after document stylesheets in cascade order
+    for (const auto& acss : _doc->adopted_css) {
+        if (!acss.empty()) {
+            sheet_slots.push_back({true, acss, fnv1a_key("adopted:", acss)});
+        }
+    }
+
     // Skip reparsing if the active stylesheet sequence is unchanged
     std::vector<std::string> new_keys;
     new_keys.reserve(sheet_slots.size());
     for (const auto& s : sheet_slots) new_keys.push_back(s.key);
-    if (new_keys == _loaded_sheet_keys && !_author_sheets.empty()) return;
+    if (new_keys == _loaded_sheet_keys && (!_author_sheets.empty() || sheet_slots.empty())) return;
     _loaded_sheet_keys = std::move(new_keys);
 
     _author_sheets.clear();
@@ -742,14 +810,62 @@ void Browser::collect_visible_images() {
     img_urls.reserve(img_reqs.size());
     for (const auto& kv : img_reqs) img_urls.push_back(kv.second);
     auto img_res = _http.fetch_batch(img_urls, 8);
-    for (const auto& kv : img_reqs) {
-        auto it = img_res.find(kv.second.str());
-        if (it != img_res.end() && it->second.ok() && !it->second.body.empty()) {
-            auto img = std::make_shared<Image>();
-            if (decode_image(it->second.body.data(), it->second.body.size(), *img))
-                _images[kv.first] = std::move(img);
+    std::vector<std::shared_ptr<Image>> decoded(img_reqs.size());
+#ifndef BRWSR_KRNL
+    const int nthreads = std::min<int>(8, static_cast<int>(img_reqs.size()));
+    if (nthreads > 1) {
+        std::atomic<size_t> next_idx{0};
+        auto worker = [&]() {
+            for (;;) {
+                size_t i = next_idx.fetch_add(1);
+                if (i >= img_reqs.size()) break;
+                auto it = img_res.find(img_reqs[i].second.str());
+                if (it != img_res.end() && it->second.ok() && !it->second.body.empty()) {
+                    auto img = std::make_shared<Image>();
+                    if (decode_image(it->second.body.data(), it->second.body.size(), *img))
+                        decoded[i] = std::move(img);
+                }
+            }
+        };
+        std::vector<std::thread> pool;
+        pool.reserve(static_cast<size_t>(nthreads));
+        for (int t = 0; t < nthreads; ++t) pool.emplace_back(worker);
+        for (auto& th : pool) th.join();
+    } else
+#endif
+    {
+        for (size_t i = 0; i < img_reqs.size(); ++i) {
+            auto it = img_res.find(img_reqs[i].second.str());
+            if (it != img_res.end() && it->second.ok() && !it->second.body.empty()) {
+                auto img = std::make_shared<Image>();
+                if (decode_image(it->second.body.data(), it->second.body.size(), *img))
+                    decoded[i] = std::move(img);
+            }
         }
     }
+    for (size_t i = 0; i < img_reqs.size(); ++i) {
+        if (decoded[i]) _images[img_reqs[i].first] = std::move(decoded[i]);
+    }
+    // Sync decoded images onto <img> nodes so CanvasRenderingContext2D.drawImage(img, ...) works
+    std::function<void(Node*)> attach_imgs = [&](Node* node) {
+        if (!node) return;
+        if (node->is_element() && node->tag == "img" && !node->media_image) {
+            auto try_attach = [&](std::string_view k) -> bool {
+                if (k.empty()) return false;
+                auto it = _images.find(std::string(k));
+                if (it != _images.end() && it->second && it->second->valid()) {
+                    node->media_image = it->second;
+                    return true;
+                }
+                return false;
+            };
+            if (!try_attach(node->attr("data-resolved-src")) && !try_attach(node->attr("src")))
+                try_attach(node->attr("data-src"));
+        }
+        if (node->shadow_root) attach_imgs(node->shadow_root.get());
+        for (const auto& ch : node->children) attach_imgs(ch.get());
+    };
+    attach_imgs(_doc->root.get());
 }
 
 void Browser::run_scripts(Node* root) {
@@ -1261,18 +1377,33 @@ void Browser::paint_chrome(DisplayList& dl) {
 }
 
 void Browser::load_web_fonts() {
+    struct FontReq {
+        std::string family;
+        int weight = 400;
+        bool italic = false;
+        Url url;
+    };
+    std::vector<FontReq> reqs;
+    std::vector<Url> urls;
     for (const auto& sheet : _author_sheets) {
         for (const auto& ff : sheet.font_faces) {
+            if (_loaded_font_urls.size() >= 8) break;
             if (ff.src_url.empty()) continue;
             Url fu = Url::resolve(_current_url, ff.src_url);
-            if (!fu.valid) continue;
+            if (!fu.valid || is_tracker_host(fu.host)) continue;
             std::string key = fu.str();
             if (!_loaded_font_urls.insert(key).second) continue;
-            if (_loaded_font_urls.size() > 8) break;
-            HttpResponse res = _http.fetch(fu);
-            if (res.ok() && !res.body.empty() && res.body.size() < (4u << 20)) {
-                _fonts.load_font_memory(ff.family, res.body.data(), res.body.size(), ff.weight, ff.italic);
-            }
+            urls.push_back(fu);
+            reqs.push_back({ff.family, ff.weight, ff.italic, std::move(fu)});
+        }
+        if (_loaded_font_urls.size() >= 8) break;
+    }
+    if (reqs.empty()) return;
+    auto fetched = _http.fetch_batch(urls, 8);
+    for (const auto& rq : reqs) {
+        auto it = fetched.find(rq.url.str());
+        if (it != fetched.end() && it->second.ok() && !it->second.body.empty() && it->second.body.size() < (4u << 20)) {
+            _fonts.load_font_memory(rq.family, it->second.body.data(), it->second.body.size(), rq.weight, rq.italic);
         }
     }
 }
@@ -1284,18 +1415,21 @@ void Browser::load_iframes() {
         std::string key;
         std::string sub_html;
         Url sub_url;
+        bool need_fetch = false;
         int iw = 300;
         int ih = 150;
     };
     std::vector<PendingIframe> pending;
+    std::vector<Url> remote_iframe_urls;
     std::function<void(Node*)> walk = [&](Node* n) {
-        if (!n || pending.size() >= 16) return;
+        if (!n || pending.size() >= 12) return;
         if (n->is_element() && n->tag == "iframe") {
             if (n->id == 0) n->id = _doc->next_id++;
             std::string key;
             std::string sub_html;
             Url sub_url = _current_url;
             bool should_load = false;
+            bool need_fetch = false;
             if (n->has_attr("srcdoc")) {
                 std::string sd(n->attr("srcdoc"));
                 key = "srcdoc:" + sd;
@@ -1308,7 +1442,7 @@ void Browser::load_iframes() {
                 std::string raw_src(n->attr("src"));
                 if (!raw_src.empty()) {
                     Url u = Url::resolve(_current_url, raw_src);
-                    if (u.valid) {
+                    if (u.valid && !is_tracker_host(u.host)) {
                         key = "src:" + u.str();
                         auto it = _iframes.find(n->id);
                         if (it == _iframes.end() || it->second.loaded_key != key) {
@@ -1317,18 +1451,15 @@ void Browser::load_iframes() {
                                 sub_html = "<!doctype html><html><head></head><body></body></html>";
                                 should_load = true;
                             } else {
-                                HttpResponse res = _http.fetch(u);
-                                if (res.ok() && !res.body.empty()) {
-                                    sub_url = res.final_url.valid ? res.final_url : u;
-                                    sub_html = res.body_text();
-                                    should_load = true;
-                                }
+                                remote_iframe_urls.push_back(u);
+                                need_fetch = true;
+                                should_load = true;
                             }
                         }
                     }
                 }
             }
-            if (should_load && !sub_html.empty()) {
+            if (should_load) {
                 int iw = 300, ih = 150;
                 float fw = 0, fh = 0;
                 if (n->has_attr("width") && parse_float(n->attr("width"), fw) && fw > 0) iw = std::clamp(static_cast<int>(fw), 16, 1280);
@@ -1339,17 +1470,29 @@ void Browser::load_iframes() {
                         if (ib->border_box.h >= 32.0f) ih = std::clamp(static_cast<int>(ib->border_box.h), 16, 1024);
                     }
                 }
-                pending.push_back(PendingIframe{n, std::move(key), std::move(sub_html), sub_url, iw, ih});
+                pending.push_back(PendingIframe{n, std::move(key), std::move(sub_html), sub_url, need_fetch, iw, ih});
             }
         }
         for (const auto& ch : n->children) walk(ch.get());
     };
     walk(_doc->root.get());
 
+    auto fetched_iframes = remote_iframe_urls.empty()
+        ? std::unordered_map<std::string, HttpResponse>{}
+        : _http.fetch_batch(remote_iframe_urls, 6);
+
     for (auto& item : pending) {
+        if (item.need_fetch) {
+            auto it = fetched_iframes.find(item.sub_url.str());
+            if (it == fetched_iframes.end() || !it->second.ok() || it->second.body.empty()) continue;
+            if (it->second.final_url.valid) item.sub_url = it->second.final_url;
+            item.sub_html = it->second.body_text();
+        }
+        if (item.sub_html.empty()) continue;
         Node* n = item.node;
         auto sdoc = parse_html(item.sub_html);
         if (!sdoc) continue;
+        sdoc->url_hash = item.sub_url.fragment;
 
         // Assign globally unique node IDs in the host document's ID space
         // so iframe contentDocument nodes never collide in JsEngine node maps.
@@ -1368,20 +1511,24 @@ void Browser::load_iframes() {
         st.height = item.ih;
 
         MediaEnv menv{static_cast<float>(item.iw), static_cast<float>(item.ih), _dpr, is_touch_device()};
+        std::vector<Url> css_urls;
         for (Node* ln : sdoc->get_elements_by_tag("link")) {
             std::string rel = ascii_lower(ln->attr("rel"));
-            if (rel.find("stylesheet") != std::string::npos && ln->has_attr("href")) {
+            if (rel.find("stylesheet") != std::string::npos && ln->has_attr("href") && !ln->has_attr("disabled")) {
                 Url cu = Url::resolve(st.url, ln->attr("href"));
-                if (cu.valid) {
-                    HttpResponse cres = _http.fetch(cu);
-                    if (cres.ok() && !cres.body.empty()) {
-                        st.sheets.push_back(parse_css(cres.body_text(), menv));
-                    }
-                }
+                if (cu.valid && !is_tracker_host(cu.host) && css_urls.size() < 12) css_urls.push_back(cu);
+            }
+        }
+        auto css_res = css_urls.empty() ? std::unordered_map<std::string, HttpResponse>{} : _http.fetch_batch(css_urls, 6);
+        for (const auto& cu : css_urls) {
+            auto it = css_res.find(cu.str());
+            if (it != css_res.end() && it->second.ok() && !it->second.body.empty()) {
+                st.sheets.push_back(parse_css(it->second.body_text(), menv));
             }
         }
         for (Node* stn : sdoc->get_elements_by_tag("style")) {
-            st.sheets.push_back(parse_css(stn->text_content(), menv));
+            if (!stn->has_attr("disabled"))
+                st.sheets.push_back(parse_css(stn->text_content(), menv));
         }
 
         // Attach iframe_doc BEFORE executing scripts so contentDocument / contentWindow are live
@@ -1405,6 +1552,17 @@ void Browser::load_iframes() {
         };
         collect_scripts(n->iframe_doc->root.get());
 
+        // Batch-fetch all non-tracker external scripts in parallel
+        std::vector<Url> sc_urls;
+        for (Node* sc : scripts) {
+            if (sc->has_attr("nomodule") || !sc->has_attr("src")) continue;
+            std::string_view raw_src = sc->attr("src");
+            if (ascii_istarts_with(raw_src, "blob:")) continue;
+            Url su = Url::resolve(saved.url, raw_src);
+            if (su.valid && !is_tracker_host(su.host) && sc_urls.size() < 16) sc_urls.push_back(su);
+        }
+        auto sc_res = sc_urls.empty() ? std::unordered_map<std::string, HttpResponse>{} : _http.fetch_batch(sc_urls, 6);
+
         for (Node* sc : scripts) {
             if (sc->has_attr("nomodule")) continue;
             if (saved.executed_scripts.count(sc->id)) continue;
@@ -1424,11 +1582,11 @@ void Browser::load_iframes() {
                     if (!_js.resolve_blob_url(raw_src, code)) continue;
                 } else {
                     Url su = Url::resolve(saved.url, raw_src);
-                    if (!su.valid) continue;
-                    HttpResponse sres = _http.fetch(su);
-                    if (!sres.ok() || sres.body.empty()) continue;
-                    sc_url = sres.final_url.valid ? sres.final_url : su;
-                    code = sres.body_text();
+                    if (!su.valid || is_tracker_host(su.host)) continue;
+                    auto it = sc_res.find(su.str());
+                    if (it == sc_res.end() || !it->second.ok() || it->second.body.empty()) continue;
+                    sc_url = it->second.final_url.valid ? it->second.final_url : su;
+                    code = it->second.body_text();
                 }
             } else {
                 code = sc->text_content();

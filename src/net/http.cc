@@ -10,6 +10,7 @@
 #include "abi/endian.h"
 #include "common/decompress.h"
 
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <fcntl.h>
@@ -155,6 +156,46 @@ std::string guess_mime(std::string_view path) {
     return "text/plain; charset=utf-8";
 }
 
+bool is_chunked_complete(const uint8_t* src, size_t len) {
+    size_t pos = 0;
+    while (pos < len) {
+        size_t line_end = pos;
+        while (line_end + 1 < len && !(src[line_end] == '\r' && src[line_end + 1] == '\n')) ++line_end;
+        if (line_end + 1 >= len) return false;
+        size_t chunk_sz = 0;
+        bool any = false;
+        for (size_t i = pos; i < line_end && src[i] != ';'; ++i) {
+            int hv = hex_val(static_cast<char>(src[i]));
+            if (hv >= 0) { chunk_sz = (chunk_sz << 4) | static_cast<size_t>(hv); any = true; }
+        }
+        if (!any) return false;
+        pos = line_end + 2;
+        if (chunk_sz == 0) {
+            if (pos + 2 <= len && src[pos] == '\r' && src[pos + 1] == '\n') return true;
+            for (size_t i = pos; i + 3 < len; ++i) {
+                if (src[i] == '\r' && src[i + 1] == '\n' && src[i + 2] == '\r' && src[i + 3] == '\n')
+                    return true;
+            }
+            return false;
+        }
+        if (chunk_sz > len - pos) return false;
+        pos += chunk_sz;
+        if (pos + 2 > len) return false;
+        pos += 2;
+    }
+    return false;
+}
+
+void set_sock_timeout_ms(int fd, int ms) {
+    if (fd < 0) return;
+    int clamped = ms < 1 ? 1 : ms;
+    struct timeval tv{};
+    tv.tv_sec = clamped / 1000;
+    tv.tv_usec = (clamped % 1000) * 1000;
+    ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    ::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+}
+
 int connect_tcp(const std::string& host, uint16_t port, std::string& error, int timeout_ms = 5000) {
     struct addrinfo hints{}, *res = nullptr;
     hints.ai_family = AF_UNSPEC;
@@ -165,16 +206,18 @@ int connect_tcp(const std::string& host, uint16_t port, std::string& error, int 
         error = "DNS resolution failed for " + host;
         return -1;
     }
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
     int fd = -1;
     for (struct addrinfo* p = res; p; p = p->ai_next) {
+        auto rem_ms = static_cast<int>(std::chrono::duration_cast<std::chrono::milliseconds>(
+            deadline - std::chrono::steady_clock::now()).count());
+        if (rem_ms <= 0) break;
+        int attempt_ms = p->ai_next ? std::min(rem_ms, 2000) : rem_ms;
+
         fd = ::socket(p->ai_family, p->ai_socktype, p->ai_protocol);
         if (fd < 0) continue;
 
-        struct timeval tv{};
-        tv.tv_sec = timeout_ms / 1000;
-        tv.tv_usec = (timeout_ms % 1000) * 1000;
-        ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-        ::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+        set_sock_timeout_ms(fd, timeout_ms);
 
 #ifndef BRWSR_KRNL
         int flags = ::fcntl(fd, F_GETFL, 0);
@@ -183,7 +226,7 @@ int connect_tcp(const std::string& host, uint16_t port, std::string& error, int 
         bool connected = (cr == 0);
         if (!connected && errno == EINPROGRESS) {
             struct pollfd pfd{fd, POLLOUT, 0};
-            if (::poll(&pfd, 1, timeout_ms) > 0 && (pfd.revents & POLLOUT)) {
+            if (::poll(&pfd, 1, attempt_ms) > 0 && (pfd.revents & POLLOUT)) {
                 int so_err = 0;
                 socklen_t sl = sizeof(so_err);
                 if (::getsockopt(fd, SOL_SOCKET, SO_ERROR, &so_err, &sl) == 0 && so_err == 0)
@@ -405,14 +448,25 @@ HttpResponse HttpClient::fetch_http(const Url& url, int redirects_left, bool xhr
     HttpResponse r;
     r.final_url = url;
 
+    const auto req_deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(12000);
+    auto remaining_ms = [&]() -> int {
+        return static_cast<int>(std::chrono::duration_cast<std::chrono::milliseconds>(
+            req_deadline - std::chrono::steady_clock::now()).count());
+    };
+
     int fd = connect_tcp(url.host, url.effective_port(), r.error, 5000);
     if (fd < 0) return r;
 
     const bool use_tls = (url.scheme == "https");
     TlsStream tls;
-    if (use_tls && !tls.connect(fd, url.host, r.error, true)) {
-        ::close(fd);
-        return r;
+    if (use_tls) {
+        int rem = remaining_ms();
+        if (rem <= 0) { r.error = "HTTP request timed out"; ::close(fd); return r; }
+        set_sock_timeout_ms(fd, std::min(rem, 5000));
+        if (!tls.connect(fd, url.host, r.error, true)) {
+            ::close(fd);
+            return r;
+        }
     }
 
     std::string meth = method.empty() ? std::string("GET") : std::string(method);
@@ -422,7 +476,7 @@ HttpResponse HttpClient::fetch_http(const Url& url, int redirects_left, bool xhr
         h2hdrs.emplace_back(":scheme", "https");
         h2hdrs.emplace_back(":authority", url.host);
         h2hdrs.emplace_back(":path", url.request_target());
-        bool has_accept = false, has_ct = false, has_cookie = false, has_ua = false;
+        bool has_accept = false, has_ct = false, has_cookie = false, has_ua = false, has_xrw = false;
         if (extra_headers) {
             for (const auto& kv : *extra_headers) {
                 std::string lk = ascii_lower(kv.first);
@@ -431,6 +485,7 @@ HttpResponse HttpClient::fetch_http(const Url& url, int redirects_left, bool xhr
                 else if (lk == "content-type") has_ct = true;
                 else if (lk == "cookie") has_cookie = true;
                 else if (lk == "user-agent") has_ua = true;
+                else if (lk == "x-requested-with") has_xrw = true;
                 h2hdrs.emplace_back(std::move(lk), kv.second);
             }
         }
@@ -442,6 +497,17 @@ HttpResponse HttpClient::fetch_http(const Url& url, int redirects_left, bool xhr
         }
         h2hdrs.emplace_back("accept-language", "en-US,en;q=0.9");
         h2hdrs.emplace_back("accept-encoding", "gzip, deflate, zstd");
+        if (xhr) {
+            if (!has_xrw) h2hdrs.emplace_back("x-requested-with", "XMLHttpRequest");
+            h2hdrs.emplace_back("sec-fetch-dest", "empty");
+            h2hdrs.emplace_back("sec-fetch-mode", "cors");
+            h2hdrs.emplace_back("sec-fetch-site", "same-origin");
+        } else {
+            h2hdrs.emplace_back("sec-fetch-dest", "document");
+            h2hdrs.emplace_back("sec-fetch-mode", "navigate");
+            h2hdrs.emplace_back("sec-fetch-site", "none");
+            h2hdrs.emplace_back("upgrade-insecure-requests", "1");
+        }
         if (!has_cookie) {
             std::string cookie_hdr;
             {
@@ -461,10 +527,18 @@ HttpResponse HttpClient::fetch_http(const Url& url, int redirects_left, bool xhr
         auto h2res = h2_perform_request(
             h2hdrs,
             reinterpret_cast<const uint8_t*>(req_body.data()), req_body.size(),
-            [&](uint8_t* dst, size_t n) -> ssize_t { return tls.read(dst, n); },
+            [&](uint8_t* dst, size_t n) -> ssize_t {
+                int rem = remaining_ms();
+                if (rem <= 0) return -1;
+                if (rem < 5000) set_sock_timeout_ms(fd, rem);
+                return tls.read(dst, n);
+            },
             [&](const uint8_t* src, size_t n) -> bool {
                 size_t sent = 0;
                 while (sent < n) {
+                    int rem = remaining_ms();
+                    if (rem <= 0) return false;
+                    if (rem < 5000) set_sock_timeout_ms(fd, rem);
                     ssize_t w = tls.write(src + sent, n - sent);
                     if (w <= 0) return false;
                     sent += static_cast<size_t>(w);
@@ -593,22 +667,84 @@ HttpResponse HttpClient::fetch_http(const Url& url, int redirects_left, bool xhr
 
     std::vector<uint8_t> raw;
     uint8_t buf[16384];
+    size_t hdr_end = std::string::npos;
+    bool hdrs_inspected = false;
+    bool bodyless_resp = false;
+    bool is_chunked_resp = false;
+    bool has_content_len = false;
+    size_t expected_content_len = 0;
+    size_t hdr_scan_from = 0;
+
     for (;;) {
+        int rem = remaining_ms();
+        if (rem <= 0) break;
+        if (rem < 5000) set_sock_timeout_ms(fd, rem);
         ssize_t n = use_tls ? tls.read(buf, sizeof(buf)) : ::recv(fd, buf, sizeof(buf), 0);
         if (n <= 0) break;
         raw.insert(raw.end(), buf, buf + n);
         if (raw.size() > (24u << 20)) break;
+
+        if (hdr_end == std::string::npos && raw.size() >= 4) {
+            size_t start = hdr_scan_from > 3 ? (hdr_scan_from - 3) : 0;
+            for (size_t i = start; i + 3 < raw.size(); ++i) {
+                if (raw[i] == '\r' && raw[i + 1] == '\n' && raw[i + 2] == '\r' && raw[i + 3] == '\n') {
+                    hdr_end = i;
+                    break;
+                }
+            }
+            hdr_scan_from = raw.size();
+        }
+        if (hdr_end != std::string::npos && !hdrs_inspected) {
+            hdrs_inspected = true;
+            std::string_view ht(reinterpret_cast<const char*>(raw.data()), hdr_end);
+            int st_code = 0;
+            size_t ls = 0;
+            bool fl = true;
+            while (ls < ht.size()) {
+                size_t eol = ht.find("\r\n", ls);
+                if (eol == std::string_view::npos) eol = ht.size();
+                std::string_view ln = ht.substr(ls, eol - ls);
+                ls = (eol + 2 <= ht.size()) ? (eol + 2) : ht.size();
+                if (fl) {
+                    fl = false;
+                    size_t sp1 = ln.find(' ');
+                    if (sp1 != std::string_view::npos) {
+                        size_t sp2 = ln.find(' ', sp1 + 1);
+                        parse_int(sp2 == std::string_view::npos ? ln.substr(sp1 + 1) : ln.substr(sp1 + 1, sp2 - sp1 - 1), st_code);
+                    }
+                    continue;
+                }
+                size_t col = ln.find(':');
+                if (col == std::string_view::npos) continue;
+                std::string k = ascii_lower(trim_view(ln.substr(0, col)));
+                std::string_view v = trim_view(ln.substr(col + 1));
+                if (k == "transfer-encoding" && ascii_lower(v).find("chunked") != std::string::npos) {
+                    is_chunked_resp = true;
+                } else if (k == "content-length") {
+                    int cl_int = -1;
+                    if (parse_int(v, cl_int) && cl_int >= 0) {
+                        has_content_len = true;
+                        expected_content_len = static_cast<size_t>(cl_int);
+                    }
+                }
+            }
+            // RFC 9112 §6.3: HEAD, 1xx, 204, and 304 responses never carry a message body
+            if (ascii_ieq(meth, "HEAD") || (st_code >= 100 && st_code < 200) || st_code == 204 || st_code == 304)
+                bodyless_resp = true;
+        }
+        if (hdrs_inspected) {
+            const size_t body_got = raw.size() - (hdr_end + 4);
+            if (bodyless_resp) break;
+            if (is_chunked_resp) {
+                if (is_chunked_complete(raw.data() + hdr_end + 4, body_got)) break;
+            } else if (has_content_len && body_got >= expected_content_len) {
+                break;
+            }
+        }
     }
     if (use_tls) tls.close();
     ::close(fd);
 
-    size_t hdr_end = std::string::npos;
-    for (size_t i = 0; i + 3 < raw.size(); ++i) {
-        if (raw[i] == '\r' && raw[i + 1] == '\n' && raw[i + 2] == '\r' && raw[i + 3] == '\n') {
-            hdr_end = i;
-            break;
-        }
-    }
     if (hdr_end == std::string::npos) {
         r.error = "Malformed HTTP response";
         return r;

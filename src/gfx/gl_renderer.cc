@@ -473,7 +473,7 @@ struct GlRenderer::Impl {
                                         e.u0, e.v0, e.u1, e.v1,
                                         cmd.color.r, cmd.color.g, cmd.color.b, a);
                     }
-                    pen_x += e.adv;
+                    pen_x += e.adv + cmd.letter_spacing;
                 });
 
                 if (cmd.underline) {
@@ -570,6 +570,19 @@ void GlRenderer::render(const DisplayList& dl, FontEngine& fonts, int vw, int vh
     _impl->begin_frame(dl.clear_color, vw, vh);
     const Rect full_clip{0.0f, 0.0f, static_cast<float>(vw), static_cast<float>(vh)};
     _impl->render_cmds(dl.cmds, fonts, 0.0f, full_clip, vw, vh);
+    for (const auto& sl : dl.sticky_layers) {
+        Rect sclip = full_clip;
+        if (sl.has_clip) {
+            float x0 = std::max(sclip.x, sl.clip_rect.x);
+            float y0 = std::max(sclip.y, sl.clip_rect.y);
+            float x1 = std::min(sclip.x + sclip.w, sl.clip_rect.x + sl.clip_rect.w);
+            float y1 = std::min(sclip.y + sclip.h, sl.clip_rect.y + sl.clip_rect.h);
+            sclip = {x0, y0, std::max(0.0f, x1 - x0), std::max(0.0f, y1 - y0)};
+            if (sclip.empty()) continue;
+        }
+        float clamped_y = std::clamp(sl.sticky_top, sl.min_y, sl.max_y);
+        _impl->render_cmds(sl.cmds, fonts, clamped_y - sl.orig_y, sclip, vw, vh);
+    }
     _impl->render_cmds(dl.fixed_cmds, fonts, 0.0f, full_clip, vw, vh);
     _impl->render_cmds(dl.chrome_cmds, fonts, 0.0f, full_clip, vw, vh);
     _impl->end_frame();
@@ -674,18 +687,38 @@ void GlRenderer::render_tiled(TileCache& cache, const DisplayList& dl, FontEngin
     }
     _impl->batch.flush();
 
-    // 5. Render position:fixed overlays scaled & shifted by visual viewport
+    // 5. Render position:sticky and position:fixed overlays scaled & shifted by visual viewport
     if (std::fabs(zoom - 1.0f) > 1e-3f || std::fabs(vt.scroll_x) > 0.25f ||
         std::fabs(vt.overscroll_x) > 0.25f || std::fabs(vt.overscroll_y) > 0.25f) {
         glMatrixMode(GL_MODELVIEW);
         glPushMatrix();
         glTranslatef(vt.overscroll_x - vt.scroll_x * zoom, vt.chrome_y + vt.overscroll_y, 0.0f);
         glScalef(zoom, zoom, 1.0f);
+        for (const auto& sl : dl.sticky_layers) {
+            float clamped_y = std::clamp(vt.scroll_y + sl.sticky_top, sl.min_y, sl.max_y);
+            _impl->render_cmds(sl.cmds, fonts, clamped_y - sl.orig_y - vt.scroll_y,
+                               {0.0f, 0.0f, layout_w, vis_css_h + 100.0f}, vw, vh);
+        }
         _impl->render_cmds(dl.fixed_cmds, fonts, 0.0f,
                            {0.0f, 0.0f, layout_w, vis_css_h + 100.0f}, vw, vh);
         _impl->batch.flush();
         glPopMatrix();
     } else {
+        for (const auto& sl : dl.sticky_layers) {
+            Rect sclip = page_clip;
+            if (sl.has_clip) {
+                float sx0 = sl.clip_rect.x;
+                float sy0 = vt.chrome_y + sl.clip_rect.y - vt.scroll_y;
+                float x0 = std::max(sclip.x, sx0);
+                float y0 = std::max(sclip.y, sy0);
+                float x1 = std::min(sclip.x + sclip.w, sx0 + sl.clip_rect.w);
+                float y1 = std::min(sclip.y + sclip.h, sy0 + sl.clip_rect.h);
+                sclip = {x0, y0, std::max(0.0f, x1 - x0), std::max(0.0f, y1 - y0)};
+                if (sclip.empty()) continue;
+            }
+            float clamped_y = std::clamp(vt.scroll_y + sl.sticky_top, sl.min_y, sl.max_y);
+            _impl->render_cmds(sl.cmds, fonts, vt.chrome_y + clamped_y - sl.orig_y - vt.scroll_y, sclip, vw, vh);
+        }
         _impl->render_cmds(dl.fixed_cmds, fonts, vt.chrome_y, page_clip, vw, vh);
     }
 

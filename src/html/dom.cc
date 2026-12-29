@@ -301,6 +301,8 @@ void Document::define_custom_element(std::string_view tag) {
             n->custom_defined = true;
             changed = true;
         }
+        if (n->shadow_root) walk(n->shadow_root.get());
+        if (n->template_content) walk(n->template_content.get());
         for (const auto& ch : n->children) walk(ch.get());
     };
     walk(root.get());

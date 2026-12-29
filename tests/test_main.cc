@@ -18,6 +18,7 @@
 #include "css/style.h"
 #include "gfx/font.h"
 #include "gfx/image.h"
+#include "gfx/paint.h"
 #include "html/parser.h"
 #include "js/js_engine.h"
 #include "layout/layout.h"
@@ -1966,6 +1967,350 @@ void test_hit_test_live_stream_webrtc_and_benchmarks() {
 #endif
 }
 
+void test_cssom_grid_typography_clip_and_sticky() {
+    using namespace brwsr;
+    // 1. Named grid-template-areas + grid-area + justify-self + multi-row span
+    {
+        auto doc = parse_html(R"HTML(
+            <!doctype html><html><head><style>
+              body { margin: 0; }
+              #g {
+                display: grid;
+                width: 400px;
+                grid-template-columns: 100px 300px;
+                grid-template-areas:
+                  "hdr hdr"
+                  "nav main"
+                  "nav ftr";
+              }
+              #hdr { grid-area: hdr; height: 40px; }
+              #nav { grid-area: nav; }
+              #main { grid-area: main; height: 60px; }
+              #ftr { grid-area: ftr; height: 30px; width: 100px; justify-self: end; }
+            </style></head><body>
+              <div id="g"><div id="hdr">H</div><div id="nav">N</div><div id="main">M</div><div id="ftr">F</div></div>
+            </body></html>
+        )HTML");
+        Stylesheet ss = parse_css(doc->get_elements_by_tag("style")[0]->text_content(), 800, 600);
+        auto smap = compute_styles(*doc, {ss}, 800, 600);
+        FontEngine fonts;
+        ImageCache imgs;
+        auto layout = compute_layout(*doc, smap, fonts, imgs, 800, 600);
+        const LayoutBox* hdr = layout->find_box(doc->get_element_by_id("hdr"));
+        const LayoutBox* nav = layout->find_box(doc->get_element_by_id("nav"));
+        const LayoutBox* main = layout->find_box(doc->get_element_by_id("main"));
+        const LayoutBox* ftr = layout->find_box(doc->get_element_by_id("ftr"));
+        CHECK(hdr && std::fabs(hdr->border_box.w - 400.0f) < 1.0f && std::fabs(hdr->border_box.y) < 1.0f);
+        CHECK(nav && std::fabs(nav->border_box.x) < 1.0f && std::fabs(nav->border_box.y - 40.0f) < 1.0f &&
+              std::fabs(nav->border_box.h - 90.0f) < 1.0f); // spans main (60) + ftr (30)
+        CHECK(main && std::fabs(main->border_box.x - 100.0f) < 1.0f && std::fabs(main->border_box.y - 40.0f) < 1.0f);
+        CHECK(ftr && std::fabs(ftr->border_box.x - 300.0f) < 1.0f && std::fabs(ftr->border_box.y - 100.0f) < 1.0f);
+    }
+
+    // 2. CSS4 selectors: :only-of-type, :placeholder-shown, :required, :optional, :read-only, :read-write, :target
+    {
+        auto doc = parse_html(R"HTML(
+            <!doctype html><html><head><style>
+              p:only-of-type { color: #112233; }
+              input:placeholder-shown { background-color: #ffeedd; }
+              input:required { border-top-width: 3px; }
+              input:read-only { opacity: 0.5; }
+              section:target { background-color: #224466; }
+            </style></head><body>
+              <div><span>a</span><p id="only">Solo</p><span>b</span></div>
+              <input id="inp1" placeholder="Type..." required>
+              <input id="inp2" placeholder="ReadOnly" readonly value="x">
+              <section id="sec1">Target</section>
+            </body></html>
+        )HTML");
+        doc->url_hash = "sec1";
+        Stylesheet ss = parse_css(doc->get_elements_by_tag("style")[0]->text_content(), 800, 600);
+        auto smap = compute_styles(*doc, {ss}, 800, 600);
+        const auto& sp = smap.at(doc->get_element_by_id("only"));
+        const auto& s1 = smap.at(doc->get_element_by_id("inp1"));
+        const auto& s2 = smap.at(doc->get_element_by_id("inp2"));
+        const auto& stgt = smap.at(doc->get_element_by_id("sec1"));
+        CHECK(sp.color.r == 0x11 && sp.color.g == 0x22 && sp.color.b == 0x33);
+        CHECK(s1.background.r == 0xff && s1.background.g == 0xee && s1.border_top == 3.0f);
+        CHECK(s2.background.g == 0xff && s2.background.b == 0xff && s2.opacity < 0.6f); // value="x" -> not placeholder-shown (stays white); readonly -> 0.5
+        CHECK(stgt.background.r == 0x22 && stgt.background.g == 0x44 && stgt.background.b == 0x66);
+    }
+
+    // 3. Typography: text-overflow: ellipsis, -webkit-line-clamp, word-break: break-all, letter-spacing, RTL BiDi, vertical-align
+    {
+        auto doc = parse_html(R"HTML(
+            <!doctype html><html><head><style>
+              body { margin: 0; font-size: 16px; }
+              #ell { width: 80px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+              #clamp { width: 120px; -webkit-line-clamp: 2; }
+              #brk { width: 60px; word-break: break-all; }
+              #ls { letter-spacing: 6px; }
+              #rtl { width: 300px; direction: rtl; }
+              #va { line-height: 40px; }
+              #sup { vertical-align: super; }
+              #sub { vertical-align: sub; }
+            </style></head><body>
+              <div id="ell">SuperLongUnbrokenHeadlineThatMustTruncate</div>
+              <div id="clamp">One two three four five six seven eight nine ten eleven twelve thirteen fourteen</div>
+              <div id="brk">ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789</div>
+              <div id="ls">ABCD</div>
+              <div id="rtl">Hello</div>
+              <div id="va">Base<span id="sup">up</span><span id="sub">dn</span></div>
+            </body></html>
+        )HTML");
+        Stylesheet ss = parse_css(doc->get_elements_by_tag("style")[0]->text_content(), 800, 600);
+        auto smap = compute_styles(*doc, {ss}, 800, 600);
+        FontEngine fonts;
+        ImageCache imgs;
+        auto layout = compute_layout(*doc, smap, fonts, imgs, 800, 600);
+        const LayoutBox* ell = layout->find_box(doc->get_element_by_id("ell"));
+        const LayoutBox* clamp = layout->find_box(doc->get_element_by_id("clamp"));
+        const LayoutBox* brk = layout->find_box(doc->get_element_by_id("brk"));
+        const LayoutBox* ls = layout->find_box(doc->get_element_by_id("ls"));
+        const LayoutBox* rtl = layout->find_box(doc->get_element_by_id("rtl"));
+        const LayoutBox* va = layout->find_box(doc->get_element_by_id("va"));
+        CHECK(ell && ell->inline_runs.size() == 1 && ell->inline_runs[0].text.find("\xE2\x80\xA6") != std::string::npos);
+        CHECK(clamp && clamp->inline_runs.size() == 2 && clamp->inline_runs.back().text.find("\xE2\x80\xA6") != std::string::npos);
+        CHECK(brk && brk->inline_runs.size() >= 3);
+        CHECK(ls && ls->inline_runs.size() == 1 && ls->inline_runs[0].letter_spacing == 6.0f &&
+              ls->inline_runs[0].rect.w > fonts.measure_text("ABCD", FontFamily::Sans, 16.0f, 400, false) + 15.0f);
+        CHECK(rtl && rtl->inline_runs.size() == 1 && rtl->inline_runs[0].rect.x > 200.0f); // right-aligned by direction:rtl
+        CHECK(va && va->inline_runs.size() == 3 && va->inline_runs[1].rect.y < va->inline_runs[0].rect.y &&
+              va->inline_runs[2].rect.y > va->inline_runs[0].rect.y);
+    }
+
+    // 4. Rounded-rect clipping (overflow: hidden + border-radius: 50%) masks child corners in software rasterizer
+    {
+        auto doc = parse_html(R"HTML(
+            <!doctype html><html><head><style>
+              html, body { margin: 0; background: #ffffff; }
+              #clip { width: 100px; height: 100px; overflow: hidden; border-radius: 50%; }
+              #child { width: 100px; height: 100px; background: #ff0000; }
+            </style></head><body>
+              <div id="clip"><div id="child"></div></div>
+            </body></html>
+        )HTML");
+        Stylesheet ss = parse_css(doc->get_elements_by_tag("style")[0]->text_content(), 120, 120);
+        auto smap = compute_styles(*doc, {ss}, 120, 120);
+        FontEngine fonts;
+        ImageCache imgs;
+        auto layout = compute_layout(*doc, smap, fonts, imgs, 120, 120);
+        DisplayList dl;
+        build_display_list(layout.get(), dl);
+        SoftwareRenderer sw;
+        sw.resize(120, 120);
+        sw.render(dl, fonts);
+        const uint8_t* px = sw.pixels();
+        // Corner pixel (2, 2) must be clipped to white background; center pixel (50, 50) must be red
+        size_t c_idx = (2u * 120u + 2u) * 4u;
+        size_t m_idx = (50u * 120u + 50u) * 4u;
+        CHECK(px[c_idx + 0] > 240 && px[c_idx + 1] > 240 && px[c_idx + 2] > 240);
+        CHECK(px[m_idx + 0] > 240 && px[m_idx + 1] < 20 && px[m_idx + 2] < 20);
+    }
+
+    // 5. position: sticky clamps vertically to viewport top on scroll and stays inside containing block
+    {
+        auto doc = parse_html(R"HTML(
+            <!doctype html><html><head><style>
+              html, body { margin: 0; background: #ffffff; }
+              #wrap { height: 500px; background: #eeeeee; }
+              #pad { height: 100px; }
+              #bar { position: sticky; top: 10px; height: 40px; background: #0000ff; }
+            </style></head><body>
+              <div id="wrap"><div id="pad"></div><div id="bar"></div></div>
+            </body></html>
+        )HTML");
+        Stylesheet ss = parse_css(doc->get_elements_by_tag("style")[0]->text_content(), 200, 200);
+        auto smap = compute_styles(*doc, {ss}, 200, 200);
+        FontEngine fonts;
+        ImageCache imgs;
+        auto layout = compute_layout(*doc, smap, fonts, imgs, 200, 200);
+        const LayoutBox* bar = layout->find_box(doc->get_element_by_id("bar"));
+        CHECK(bar && bar->is_sticky && std::fabs(bar->sticky_top - 10.0f) < 0.5f &&
+              std::fabs(bar->sticky_min_y - 100.0f) < 0.5f && std::fabs(bar->sticky_max_y - 460.0f) < 0.5f);
+        DisplayList dl;
+        build_display_list(layout.get(), dl);
+        CHECK(dl.sticky_layers.size() == 1);
+        SoftwareRenderer sw;
+        TileCache tiles;
+        sw.resize(200, 200);
+        // At scroll_y = 200, bar should be stuck at y = 10..50 on screen (blue at y=25)
+        sw.render_tiled(tiles, dl, fonts, 200.0f, 0.0f, 1);
+        const uint8_t* px = sw.pixels();
+        size_t stuck_idx = (25u * 200u + 50u) * 4u;
+        CHECK(px[stuck_idx + 2] > 240 && px[stuck_idx + 0] < 20);
+    }
+
+#ifdef BRWSR_HAS_RIVR_JS
+    // 6. Live CSSOM <style>.sheet.insertRule/deleteRule, document.adoptedStyleSheets, and GC-safe dispatchEvent
+    {
+        Browser b(240, 120, true);
+        b.load_html(R"HTML(
+            <!doctype html><html><head>
+              <style id="s"></style>
+            </head><body>
+              <div id="a" style="width:40px;height:40px;">A</div>
+              <div id="b" style="width:40px;height:40px;">B</div>
+              <script>
+                const st = document.getElementById('s');
+                st.sheet.insertRule('#a { background-color: #00ff00; }', 0);
+                const adopted = new CSSStyleSheet();
+                document.adoptedStyleSheets = [adopted];
+                adopted.replaceSync('#b { background-color: #0000ff; }');
+
+                // Stress GC during event dispatch (verifies GcFrame rooting in dispatch_event_internal)
+                let hits = 0;
+                const el = document.getElementById('a');
+                el.addEventListener('custom_gc', function(e) {
+                  let junk = [];
+                  for (let i = 0; i < 4000; i++) junk.push({ idx: i, s: 'alloc_' + i });
+                  if (e && e.type === 'custom_gc') hits++;
+                });
+                el.dispatchEvent(new Event('custom_gc'));
+                el.setAttribute('data-hits', String(hits));
+              </script>
+            </body></html>
+        )HTML", Url::parse("https://example.test/"));
+        b.update();
+        const LayoutBox* ba = b.layout() ? b.layout()->find_box(b.document()->get_element_by_id("a")) : nullptr;
+        const LayoutBox* bb = b.layout() ? b.layout()->find_box(b.document()->get_element_by_id("b")) : nullptr;
+        CHECK(ba && ba->style.background.g == 255 && ba->style.background.r == 0);
+        CHECK(bb && bb->style.background.b == 255 && bb->style.background.r == 0);
+        CHECK(b.document()->get_element_by_id("a")->attr("data-hits") == "1");
+    }
+#endif
+    // ECMA-262 §23.1.3.30 generic Array.prototype.splice on Proxy-wrapped arrays & array-likes,
+    // and WHATWG DOM §4.5: non-Window "load" events must NOT propagate to Window in capture phase.
+    {
+        Browser b(320, 200, true);
+        if (b.js_engine().available()) {
+            b.load_html(R"HTML(
+                <!doctype html><html><body>
+                  <div id="out"></div>
+                  <script>
+                    // 1. Proxy-wrapped array splice drain + insert
+                    const backing = [{v:1},{v:2},{v:3}];
+                    const pq = new Proxy(backing, {});
+                    const drained = [];
+                    while (pq.length > 0 && drained.length < 10) {
+                      drained.push(pq.splice(0, 1)[0].v);
+                    }
+                    const rep = new Proxy(['a','b','c','d'], {});
+                    const rem = rep.splice(1, 2, 'X', 'Y', 'Z');
+                    const like = { 0: 'p', 1: 'q', 2: 'r', length: 3 };
+                    const lrem = Array.prototype.splice.call(like, 1, 1, 'Q');
+
+                    // 2. Non-Window "load" event must not trigger window capture listener
+                    let winLoadHits = 0;
+                    window.addEventListener('load', function() { winLoadHits++; }, true);
+                    const el = document.getElementById('out');
+                    el.dispatchEvent(new Event('load'));
+                    document.dispatchEvent(new Event('load'));
+                    const beforeWinLoad = winLoadHits;
+                    window.dispatchEvent(new Event('load'));
+
+                    el.setAttribute('data-res',
+                      drained.join(',') + '|' + backing.length + '|' +
+                      rem.join(',') + '|' + rep.join(',') + '|' +
+                      lrem.join(',') + '|' + like[0] + like[1] + like[2] + ':' + like.length + '|' +
+                      beforeWinLoad + '|' + winLoadHits);
+                  </script>
+                </body></html>
+            )HTML", Url::parse("https://example.test/"));
+            CHECK(b.document()->get_element_by_id("out")->attr("data-res") ==
+                  "1,2,3|0|b,c|a,X,Y,Z,d|q|pQr:3|0|1");
+        }
+    }
+
+    // 8. SVG viewBox-only sizing, HTML5 duplicate <html>/<body> merging, and single-line flex definite cross-size
+    {
+        auto doc = parse_html(R"HTML(
+            <!doctype html><html><html lang="en" class="root-cls"><head><style>
+              body { margin: 0; }
+              #wrap { width: 20px; }
+              #flex { display: flex; height: 200px; align-items: center; }
+              #box { width: 40px; height: 40px; }
+            </style></head><body class="b1"><body id="b2">
+              <div id="wrap"><svg id="ic" viewBox="0 260 1792 1260"><rect width="1792" height="1260"/></svg></div>
+              <div id="flex"><div id="box"></div></div>
+            </body></html>
+        )HTML");
+        CHECK(doc->document_element() && doc->document_element()->attr("lang") == "en" &&
+              doc->document_element()->has_class("root-cls"));
+        CHECK(doc->head() != nullptr && doc->body() != nullptr &&
+              doc->body()->has_class("b1") && doc->body()->id_attr() == "b2");
+        Stylesheet ss = parse_css(doc->get_elements_by_tag("style")[0]->text_content(), 400, 400);
+        auto smap = compute_styles(*doc, {ss}, 400, 400);
+        FontEngine fonts;
+        ImageCache imgs;
+        auto layout = compute_layout(*doc, smap, fonts, imgs, 400, 400);
+        const LayoutBox* ic = layout->find_box(doc->get_element_by_id("ic"));
+        const LayoutBox* fx = layout->find_box(doc->get_element_by_id("flex"));
+        const LayoutBox* bx = layout->find_box(doc->get_element_by_id("box"));
+        CHECK(ic && std::fabs(ic->border_box.w - 20.0f) < 1.0f && ic->border_box.h < 20.0f);
+        CHECK(fx && bx && std::fabs((bx->border_box.y - fx->border_box.y) - 80.0f) < 1.0f);
+    }
+
+#ifdef BRWSR_HAS_RIVR_JS
+    // 9. Custom Elements v1 full lifecycle, HTMLFormControlsCollection.namedItem, hasChildNodes, slotchange, WebIDL fn options, B_ADD
+    {
+        Browser b(320, 200, true);
+        b.load_html(R"HTML(
+            <!doctype html><html><body>
+              <form id="f"><input id="sol" name="solution" value="42"><button name="go">Go</button></form>
+              <div id="host"></div>
+              <div id="out"></div>
+              <script>
+                const log = [];
+                class MyWidget extends HTMLElement {
+                  static get observedAttributes() { return ['data-x']; }
+                  constructor() { super(); log.push('ctor'); }
+                  connectedCallback() { log.push('conn'); }
+                  disconnectedCallback() { log.push('disc'); }
+                  attributeChangedCallback(n, o, v) { log.push('attr:' + n + '=' + v); }
+                }
+                customElements.define('my-widget', MyWidget);
+                const w1 = document.createElement('my-widget');
+                w1.setAttribute('data-x', '7');
+                document.body.appendChild(w1);
+                const w2 = w1.cloneNode(true);
+                const w3 = new MyWidget();
+                document.body.appendChild(w3);
+                document.body.removeChild(w1);
+
+                const f = document.getElementById('f');
+                const sol = f.elements.namedItem('solution');
+                const hasC = f.hasChildNodes();
+
+                // Shadow DOM slotchange + WebIDL function-as-options in addEventListener
+                const host = document.getElementById('host');
+                const sr = host.attachShadow({ mode: 'open' });
+                sr.innerHTML = '<div><slot></slot></div>';
+                let slotChanged = 0;
+                const slot = sr.querySelector('slot');
+                const fnOpt = function() { slotChanged++; };
+                slot.addEventListener('slotchange', { handleEvent: fnOpt }, fnOpt);
+                host.appendChild(document.createElement('span'));
+
+                // ECMA-262 B_ADD ToPrimitive on Arrays
+                const badd = ([+!+[]] + [+[]] - []) + '|' + ([1] + [0]) + '|' + ([] + []);
+
+                Promise.resolve().then(() => Promise.resolve()).then(() => {
+                  document.getElementById('out').setAttribute('data-res',
+                    (w1 instanceof MyWidget) + '|' + (w2 instanceof MyWidget) + '|' + (w3 instanceof MyWidget) + '|' +
+                    (sol && sol.value) + '|' + hasC + '|' + (slotChanged > 0) + '|' + badd + '|' +
+                    (log.indexOf('conn') !== -1 && log.indexOf('disc') !== -1 && log.indexOf('attr:data-x=7') !== -1));
+                });
+              </script>
+            </body></html>
+        )HTML", Url::parse("https://example.test/"));
+        b.tick_frame(false, 0.02f);
+        CHECK(b.document()->get_element_by_id("out")->attr("data-res") ==
+              "true|true|true|42|true|true|10|10||true");
+    }
+#endif
+}
+
 } // namespace
 
 int main() {
@@ -1996,6 +2341,7 @@ int main() {
     test_webgl_rendering_context();
     test_rivr_media_jit_and_binary_streaming();
     test_hit_test_live_stream_webrtc_and_benchmarks();
+    test_cssom_grid_typography_clip_and_sticky();
 
     std::printf("brwsr tests: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

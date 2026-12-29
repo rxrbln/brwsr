@@ -29,6 +29,7 @@ struct InlineRun {
     int         font_weight = 400;
     bool        font_italic = false;
     FontFamily  font_family = FontFamily::Sans;
+    float       letter_spacing = 0.0f;
     bool        underline = false;
     bool        line_through = false;
     bool        visible = true;
@@ -43,6 +44,11 @@ struct LayoutBox {
     Rect content_box;
     float pad_t = 0, pad_r = 0, pad_b = 0, pad_l = 0;
     float mar_t = 0, mar_r = 0, mar_b = 0, mar_l = 0;
+
+    bool  is_sticky = false;
+    float sticky_top = 0.0f;
+    float sticky_min_y = 0.0f;
+    float sticky_max_y = 0.0f;
 
     std::vector<InlineRun> inline_runs;
     std::vector<std::unique_ptr<LayoutBox>> children;

@@ -179,6 +179,8 @@ struct FontEngine::Impl {
     FT_Face faces[3][4]{}; // [Sans, Serif, Mono][0=reg, 1=bold, 2=italic, 3=bold-italic]
 #endif
     usr::TtfFont ttf[3][4];
+    usr::TtfFont web_ttf[3][4];
+    std::vector<usr::TtfFont> icon_fonts;
     size_t web_font_count = 0;
     std::unordered_map<uint64_t, GlyphBitmap> cache;
 
@@ -247,9 +249,19 @@ struct FontEngine::Impl {
 #endif
     }
 
-    const usr::TtfFont* pick_ttf(FontFamily fam, bool bold, bool italic) const {
+    const usr::TtfFont* pick_ttf(FontFamily fam, bool bold, bool italic, uint32_t cp = 0) const {
         int f = static_cast<int>(fam);
         int s = (bold ? 1 : 0) | (italic ? 2 : 0);
+        // CSS Fonts L3 §5.2: prefer matching loaded @font-face text font when it has the glyph
+        if (web_ttf[f][s].loaded() && (cp == 0 || web_ttf[f][s].glyph_index(cp) != 0)) return &web_ttf[f][s];
+        if (web_ttf[f][0].loaded() && (cp == 0 || web_ttf[f][0].glyph_index(cp) != 0)) return &web_ttf[f][0];
+        // Private Use Area icon codepoints (e.g. FontAwesome / icon fonts)
+        if (cp >= 0xE000u) {
+            for (const auto& ic : icon_fonts) {
+                if (ic.loaded() && ic.glyph_index(cp) != 0) return &ic;
+            }
+        }
+        // System fallback font (never overwritten by @font-face icon fonts)
         if (ttf[f][s].loaded()) return &ttf[f][s];
         if (ttf[f][0].loaded()) return &ttf[f][0];
         if (ttf[0][0].loaded()) return &ttf[0][0];
@@ -323,7 +335,7 @@ const GlyphBitmap& FontEngine::glyph(uint32_t cp, FontFamily fam, float size_px,
         }
     }
 #endif
-    if (const usr::TtfFont* tf = _impl->pick_ttf(fam, bold, italic)) {
+    if (const usr::TtfFont* tf = _impl->pick_ttf(fam, bold, italic, cp)) {
         usr::TtfGlyph tg;
         if (tf->rasterize(cp, static_cast<float>(px), tg)) {
             g.width = tg.width;
@@ -431,7 +443,14 @@ bool FontEngine::load_font_memory(std::string_view family_name, const uint8_t* d
 
     usr::TtfFont candidate;
     if (!candidate.load_memory(std::move(sfnt))) return false;
-    _impl->ttf[fam][style] = std::move(candidate);
+    // Distinguish text web fonts (contain basic Latin letters) from symbol/icon fonts (PUA-only)
+    // so an @font-face icon font never eclipses regular text rendering.
+    bool has_latin = (candidate.glyph_index('A') != 0 && candidate.glyph_index('e') != 0);
+    if (has_latin) {
+        _impl->web_ttf[fam][style] = std::move(candidate);
+    } else if (_impl->icon_fonts.size() < 16) {
+        _impl->icon_fonts.push_back(std::move(candidate));
+    }
     ++_impl->web_font_count;
     _impl->cache.clear();
     return true;

@@ -179,6 +179,19 @@ struct HtmlParser {
             if (!akey.empty()) elem->set_attr(akey, aval);
         }
 
+        // HTML5 §13.2.6.4.3 / §13.2.6.4.7: duplicate <html> or <body> start tags merge
+        // missing attributes onto the already-open element rather than nesting a second one.
+        if (tag == "html" || tag == "body") {
+            for (Node* open : stack) {
+                if (open->is_element() && open->tag == tag) {
+                    for (const auto& kv : elem->attrs) {
+                        if (!open->has_attr(kv.first)) open->set_attr(kv.first, kv.second);
+                    }
+                    return;
+                }
+            }
+        }
+
         // Implicit closing rules per HTML5 tree construction
         if (stack.size() > 1) {
             std::string_view cur_tag = stack.back()->tag;

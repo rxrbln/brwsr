@@ -41,9 +41,10 @@ struct DrawCmd {
     float  radius = 0.0f;
     float  opacity = 1.0f;
 
-    // Border widths & side colors
-    float  bt = 0, br = 0, bb = 0, bl = 0;
-    Color  ct, cr, cb, cl;
+    // Border widths, side colors, and style
+    float       bt = 0, br = 0, bb = 0, bl = 0;
+    Color       ct, cr, cb, cl;
+    BorderStyle border_style = BorderStyle::Solid;
 
     // Shadow params
     float  blur = 0.0f;
@@ -54,6 +55,7 @@ struct DrawCmd {
     int         font_weight = 400;
     bool        font_italic = false;
     FontFamily  font_family = FontFamily::Sans;
+    float       letter_spacing = 0.0f;
     bool        underline = false;
     bool        line_through = false;
 
@@ -61,6 +63,18 @@ struct DrawCmd {
     std::shared_ptr<Image> image;
     ObjectFit object_fit = ObjectFit::Fill;
     bool      filter_invert = false;
+    float     filter_brightness = 1.0f;
+    float     filter_grayscale = 0.0f;
+};
+
+struct StickyLayer {
+    float orig_y = 0.0f;     // normal-flow border_box.y in document space
+    float sticky_top = 0.0f; // resolved CSS `top` offset from viewport top
+    float min_y = 0.0f;      // minimum document Y
+    float max_y = 0.0f;      // maximum document Y within containing block
+    bool  has_clip = false;  // true if enclosed by an ancestor overflow clip
+    Rect  clip_rect;         // enclosing overflow clip in document coordinates
+    std::vector<DrawCmd> cmds;
 };
 
 struct DisplayList {
@@ -68,18 +82,20 @@ struct DisplayList {
     uint64_t generation = 0;       // bumped whenever document content changes (not on scroll)
     float content_height = 0.0f;   // total scrollable document height in px
     std::vector<DrawCmd> cmds;       // scrollable document commands (document-space Y)
+    std::vector<StickyLayer> sticky_layers; // position:sticky layers clamped at composite time
     std::vector<DrawCmd> fixed_cmds; // position:fixed overlay commands (viewport-space Y)
     std::vector<DrawCmd> chrome_cmds; // browser UI chrome commands (window-space Y)
 
     void clear() {
         cmds.clear();
+        sticky_layers.clear();
         fixed_cmds.clear();
         chrome_cmds.clear();
     }
     void fill_rect(Rect r, Color c, float radius = 0.0f, float opacity = 1.0f) {
         fill_rect_into(cmds, r, c, radius, opacity);
     }
-    void push_clip(Rect r) { push_clip_into(cmds, r); }
+    void push_clip(Rect r, float radius = 0.0f) { push_clip_into(cmds, r, radius); }
     void pop_clip() { pop_clip_into(cmds); }
 
     static void fill_rect_into(std::vector<DrawCmd>& dst, Rect r, Color c, float radius = 0.0f, float opacity = 1.0f) {
@@ -92,10 +108,11 @@ struct DisplayList {
         cmd.opacity = opacity;
         dst.push_back(std::move(cmd));
     }
-    static void push_clip_into(std::vector<DrawCmd>& dst, Rect r) {
+    static void push_clip_into(std::vector<DrawCmd>& dst, Rect r, float radius = 0.0f) {
         DrawCmd cmd;
         cmd.op = DrawOp::PushClip;
         cmd.rect = r;
+        cmd.radius = radius;
         dst.push_back(std::move(cmd));
     }
     static void pop_clip_into(std::vector<DrawCmd>& dst) {
