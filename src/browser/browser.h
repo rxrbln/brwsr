@@ -127,6 +127,8 @@ private:
     void screen_to_doc(float sx, float sy, float& doc_x, float& doc_y) const;
     void collect_resources(Node* node);
     void sync_stylesheets();
+    void load_web_fonts();
+    void load_iframes();
     void collect_visible_images();
     void run_scripts(Node* node);
     void paint_chrome(DisplayList& dl);
@@ -198,6 +200,7 @@ private:
 
     std::unordered_set<uint32_t>    _executed_scripts;
     std::unordered_set<std::string> _seen_module_urls;
+    std::unordered_set<std::string> _loaded_font_urls;
     std::unordered_set<uint32_t>    _fired_links;
     size_t                          _total_ext_scripts = 0;
 

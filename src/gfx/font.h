@@ -39,6 +39,9 @@ public:
     FontMetrics metrics(FontFamily family, float size_px, int weight, bool italic);
     const GlyphBitmap& glyph(uint32_t codepoint, FontFamily family, float size_px, int weight, bool italic);
     float measure_text(std::string_view utf8_text, FontFamily family, float size_px, int weight, bool italic);
+    bool load_font_memory(std::string_view family_name, const uint8_t* data, size_t len,
+                          int weight = 400, bool italic = false);
+    size_t loaded_web_font_count() const;
 
 private:
     struct Impl;

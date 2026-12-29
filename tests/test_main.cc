@@ -1291,6 +1291,100 @@ void test_media_playback_controls_webaudio_mse() {
     }
 }
 
+void test_observers_webfonts_and_iframes() {
+    brwsr::Browser b(400, 300, true);
+    b.load_html(
+        "<!doctype html><html><body style='margin:0'>"
+        "<div id='box' style='width:120px;height:60px;background:#3b82f6'>Box</div>"
+        "<iframe id='fr' width='100' height='50' srcdoc=\"<!doctype html><html><body style='margin:0;background:#10b981'><p id='inner'>Inside</p></body></html>\"></iframe>"
+        "<div style='height:400px'></div>"
+        "<div id='below' style='width:80px;height:40px;background:#f59e0b'>Below</div>"
+        "<script>"
+        "window.__mo = []; window.__ro = []; window.__io = [];"
+        "const box = document.getElementById('box');"
+        "const below = document.getElementById('below');"
+        "const mo = new MutationObserver(recs => { for (const r of recs) window.__mo.push(r.type + ':' + (r.attributeName || '')); });"
+        "mo.observe(box, { attributes: true, childList: true });"
+        "box.setAttribute('data-k', '1');"
+        "box.appendChild(document.createElement('span'));"
+        "const ro = new ResizeObserver(es => { for (const e of es) window.__ro.push(Math.round(e.contentRect.width) + 'x' + Math.round(e.contentRect.height)); });"
+        "ro.observe(box);"
+        "const io = new IntersectionObserver(es => { for (const e of es) window.__io.push(e.target.id + ':' + e.isIntersecting); });"
+        "io.observe(below);"
+        "const fr = document.getElementById('fr');"
+        "window.__ifText = (fr.contentDocument && fr.contentDocument.getElementById('inner')) ? fr.contentDocument.getElementById('inner').textContent : '';"
+        "</script></body></html>",
+        brwsr::Url::parse("https://example.com/obs"));
+
+    // Check rendered iframe pixels (#10b981 = 16,185,129)
+    const brwsr::Node* fr = b.document()->get_element_by_id("fr");
+    CHECK(fr && fr->media_image && fr->media_image->valid() && fr->media_image->width == 100 && fr->media_image->height == 50);
+    CHECK(fr->media_image->rgba[0] == 0x10 && fr->media_image->rgba[1] == 0xb9 && fr->media_image->rgba[2] == 0x81);
+
+    // Scroll down to bring #below into view -> IntersectionObserver fires true
+    b.set_scroll_y(350.0f);
+    b.tick_frame(false, 1.0f / 60.0f);
+
+    if (b.js_engine().available()) {
+        std::string s;
+        CHECK(b.js_engine().eval("window.__ifText", &s) && s == "Inside");
+        CHECK(b.js_engine().eval("window.__mo.join('|')", &s) && s == "attributes:data-k|childList:");
+        CHECK(b.js_engine().eval("window.__ro.join('|')", &s) && s.find("120x60") != std::string::npos);
+        CHECK(b.js_engine().eval("window.__io.join('|')", &s));
+        CHECK(s.find("below:false") != std::string::npos && s.find("below:true") != std::string::npos);
+        // Resize #box via JS and re-layout -> ResizeObserver fires new size!
+        CHECK(b.js_engine().eval("document.getElementById('box').style.width = '200px'; ''"));
+        b.update();
+        CHECK(b.js_engine().eval("window.__ro.join('|')", &s) && s.find("200x60") != std::string::npos);
+        // Real getBoundingClientRect()
+        CHECK(b.js_engine().eval("Math.round(document.getElementById('box').getBoundingClientRect().width)", &s) && s == "200");
+    }
+
+    // Test native WOFF 1.0 big-endian container unpacking into FontEngine
+    // Wrap a real system TTF (if present) into a valid WOFF 1.0 header + uncompressed table directory
+    brwsr::FontEngine fe;
+    std::vector<uint8_t> ttf;
+    if (FILE* fp = std::fopen("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", "rb")) {
+        std::fseek(fp, 0, SEEK_END);
+        long sz = std::ftell(fp);
+        std::fseek(fp, 0, SEEK_SET);
+        if (sz > 12 && sz < (2 << 20)) {
+            ttf.resize(static_cast<size_t>(sz));
+            if (std::fread(ttf.data(), 1, ttf.size(), fp) != ttf.size()) ttf.clear();
+        }
+        std::fclose(fp);
+    }
+    if (ttf.size() > 28) {
+        auto rd16 = [&](size_t o) -> uint16_t { return static_cast<uint16_t>((ttf[o] << 8) | ttf[o + 1]); };
+        auto rd32 = [&](size_t o) -> uint32_t { return (uint32_t(ttf[o]) << 24) | (uint32_t(ttf[o + 1]) << 16) | (uint32_t(ttf[o + 2]) << 8) | ttf[o + 3]; };
+        auto wr16 = [](std::vector<uint8_t>& v, size_t o, uint16_t x) { v[o] = uint8_t(x >> 8); v[o + 1] = uint8_t(x); };
+        auto wr32 = [](std::vector<uint8_t>& v, size_t o, uint32_t x) { v[o] = uint8_t(x >> 24); v[o + 1] = uint8_t(x >> 16); v[o + 2] = uint8_t(x >> 8); v[o + 3] = uint8_t(x); };
+        uint16_t num_tables = rd16(4);
+        std::vector<uint8_t> woff(44 + size_t(num_tables) * 20, 0);
+        wr32(woff, 0, 0x774F4646u); // 'wOFF'
+        wr32(woff, 4, rd32(0));     // flavor
+        wr16(woff, 12, num_tables);
+        wr32(woff, 16, static_cast<uint32_t>(ttf.size()));
+        for (uint16_t i = 0; i < num_tables; ++i) {
+            size_t tdir = 12 + size_t(i) * 16;
+            size_t wdir = 44 + size_t(i) * 20;
+            uint32_t tag = rd32(tdir), csum = rd32(tdir + 4), toff = rd32(tdir + 8), tlen = rd32(tdir + 12);
+            uint32_t woff_off = static_cast<uint32_t>(woff.size());
+            if (size_t(toff) + tlen <= ttf.size())
+                woff.insert(woff.end(), ttf.begin() + toff, ttf.begin() + toff + tlen);
+            while (woff.size() & 3u) woff.push_back(0);
+            wr32(woff, wdir, tag);
+            wr32(woff, wdir + 4, woff_off);
+            wr32(woff, wdir + 8, tlen);   // compLength == origLength (uncompressed WOFF1 table)
+            wr32(woff, wdir + 12, tlen);
+            wr32(woff, wdir + 16, csum);
+        }
+        wr32(woff, 8, static_cast<uint32_t>(woff.size()));
+        CHECK(fe.load_font_memory("TestWoffFont", woff.data(), woff.size(), 400, false));
+        CHECK(fe.loaded_web_font_count() == 1);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -1315,6 +1409,7 @@ int main() {
     test_interactive_forms_and_dom_events();
     test_canvas2d_svg_gradients_and_animations();
     test_media_playback_controls_webaudio_mse();
+    test_observers_webfonts_and_iframes();
 
     std::printf("brwsr tests: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

@@ -3,7 +3,9 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "gfx/font.h"
+#include "abi/endian.h"
 #include "abi/utf8.h"
+#include "common/decompress.h"
 #include "common/ttf_font.h"
 
 #include <algorithm>
@@ -177,6 +179,7 @@ struct FontEngine::Impl {
     FT_Face faces[3][4]{}; // [Sans, Serif, Mono][0=reg, 1=bold, 2=italic, 3=bold-italic]
 #endif
     usr::TtfFont ttf[3][4];
+    size_t web_font_count = 0;
     std::unordered_map<uint64_t, GlyphBitmap> cache;
 
     Impl() {
@@ -343,6 +346,99 @@ float FontEngine::measure_text(std::string_view utf8_text, FontFamily fam, float
         w += glyph(cp, fam, size_px, weight, italic).advance;
     });
     return w;
+}
+
+namespace {
+
+// Unpacks WOFF 1.0 ("wOFF", RFC/W3C WOFF File Format 1.0) into a standard SFNT/TTF byte buffer.
+bool unpack_woff1(const uint8_t* data, size_t len, std::vector<uint8_t>& out_sfnt) {
+    if (!data || len < 44 || std::memcmp(data, "wOFF", 4) != 0) return false;
+    uint32_t flavor = abi::rd_be32(data + 4);
+    uint16_t num_tables = abi::rd_be16(data + 12);
+    if (num_tables == 0 || num_tables > 256) return false;
+    if (44u + static_cast<size_t>(num_tables) * 20u > len) return false;
+
+    uint16_t search_range = 1, entry_selector = 0;
+    while (static_cast<uint32_t>(search_range) * 2u <= num_tables) {
+        search_range = static_cast<uint16_t>(search_range * 2u);
+        ++entry_selector;
+    }
+    search_range = static_cast<uint16_t>(search_range * 16u);
+    uint16_t range_shift = static_cast<uint16_t>(num_tables * 16u - search_range);
+
+    size_t hdr_sz = 12u + static_cast<size_t>(num_tables) * 16u;
+    out_sfnt.assign(hdr_sz, 0);
+    abi::wr_be32(out_sfnt.data() + 0, flavor);
+    abi::wr_be16(out_sfnt.data() + 4, num_tables);
+    abi::wr_be16(out_sfnt.data() + 6, search_range);
+    abi::wr_be16(out_sfnt.data() + 8, entry_selector);
+    abi::wr_be16(out_sfnt.data() + 10, range_shift);
+
+    for (uint16_t i = 0; i < num_tables; ++i) {
+        const uint8_t* ent = data + 44u + static_cast<size_t>(i) * 20u;
+        uint32_t tag = abi::rd_be32(ent + 0);
+        uint32_t off = abi::rd_be32(ent + 4);
+        uint32_t comp_len = abi::rd_be32(ent + 8);
+        uint32_t orig_len = abi::rd_be32(ent + 12);
+        uint32_t orig_csum = abi::rd_be32(ent + 16);
+        if (static_cast<size_t>(off) + comp_len > len || orig_len > (16u << 20)) return false;
+
+        std::vector<uint8_t> table_bytes;
+        if (comp_len < orig_len) {
+            table_bytes.resize(orig_len);
+            size_t actual = 0;
+            if (!usr::inflate_zlib(data + off, comp_len, table_bytes.data(), table_bytes.size(), &actual) ||
+                actual != orig_len)
+                return false;
+        } else if (comp_len == orig_len) {
+            table_bytes.assign(data + off, data + off + orig_len);
+        } else {
+            return false;
+        }
+
+        uint32_t dst_off = static_cast<uint32_t>(out_sfnt.size());
+        out_sfnt.insert(out_sfnt.end(), table_bytes.begin(), table_bytes.end());
+        while (out_sfnt.size() & 3u) out_sfnt.push_back(0);
+
+        uint8_t* sf_ent = out_sfnt.data() + 12u + static_cast<size_t>(i) * 16u;
+        abi::wr_be32(sf_ent + 0, tag);
+        abi::wr_be32(sf_ent + 4, orig_csum);
+        abi::wr_be32(sf_ent + 8, dst_off);
+        abi::wr_be32(sf_ent + 12, orig_len);
+    }
+    return true;
+}
+
+} // namespace
+
+bool FontEngine::load_font_memory(std::string_view family_name, const uint8_t* data, size_t len,
+                                  int weight, bool italic) {
+    if (!data || len < 16) return false;
+    std::vector<uint8_t> sfnt;
+    if (std::memcmp(data, "wOFF", 4) == 0) {
+        if (!unpack_woff1(data, len, sfnt)) return false;
+    } else {
+        sfnt.assign(data, data + len);
+    }
+
+    int fam = 0; // Sans default
+    std::string low;
+    low.reserve(family_name.size());
+    for (char c : family_name) low.push_back((c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c);
+    if (low.find("mono") != std::string::npos || low.find("code") != std::string::npos) fam = 2;
+    else if (low.find("serif") != std::string::npos && low.find("sans") == std::string::npos) fam = 1;
+    int style = (weight >= 600 ? 1 : 0) | (italic ? 2 : 0);
+
+    usr::TtfFont candidate;
+    if (!candidate.load_memory(std::move(sfnt))) return false;
+    _impl->ttf[fam][style] = std::move(candidate);
+    ++_impl->web_font_count;
+    _impl->cache.clear();
+    return true;
+}
+
+size_t FontEngine::loaded_web_font_count() const {
+    return _impl->web_font_count;
 }
 
 } // namespace brwsr

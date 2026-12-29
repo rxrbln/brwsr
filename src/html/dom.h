@@ -17,6 +17,7 @@
 namespace brwsr {
 
 struct Image;
+struct Document;
 
 enum class NodeType : uint8_t {
     Document,
@@ -54,8 +55,9 @@ struct Node {
     std::unique_ptr<Node> template_content;
     std::vector<std::string> shadow_css; // CSS text from shadowRoot.adoptedStyleSheets
 
-    // Live pixel backing shared by <canvas> (2D/WebGL) and <video> decoded frames
+    // Live pixel backing shared by <canvas> (2D/WebGL), <video> frames, and <iframe> snapshots
     std::shared_ptr<Image> media_image;
+    std::shared_ptr<Document> iframe_doc;
 
     // Built-in <audio controls> / <video controls> UI state
     struct MediaUiState {

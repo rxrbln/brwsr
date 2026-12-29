@@ -66,6 +66,7 @@ public:
     using MediaAppendHandler = std::function<bool(Node* media_node, const uint8_t* data, size_t len)>;
     using AudioDecodeHandler = std::function<bool(const uint8_t* data, size_t len, uint32_t& rate, uint32_t& channels, std::vector<float>& pcm)>;
     using AudioPushHandler = std::function<void(const float* pcm, size_t samples, uint32_t rate, uint32_t channels)>;
+    using LayoutRectQuery = std::function<bool(Node* n, float& x, float& y, float& w, float& h)>;
 
     JsEngine();
     ~JsEngine();
@@ -81,10 +82,12 @@ public:
     void set_media_append_handler(MediaAppendHandler fn);
     void set_audio_decode_handler(AudioDecodeHandler fn);
     void set_audio_push_handler(AudioPushHandler fn);
+    void set_layout_rect_query(LayoutRectQuery fn);
     void attach(Document* doc, const std::string& url, int viewport_w, int viewport_h,
                 float dpr = 1.0f, bool coarse_pointer = false);
     void sync_visual_viewport(float offset_x, float offset_y, float page_x, float page_y,
                               float width, float height, float scale);
+    void notify_layout_and_scroll(float scroll_x, float scroll_y, float view_w, float view_h);
     bool eval(std::string_view code, std::string* out_result = nullptr, std::string* out_error = nullptr);
     bool eval_module(std::string_view code, std::string_view module_url,
                      std::string* out_result = nullptr, std::string* out_error = nullptr);

@@ -1511,7 +1511,8 @@ const Stylesheet& default_ua_stylesheet() {
         tr { display: table-row; }
         td, th { display: table-cell; padding: 6px 10px; }
         th { font-weight: 700; }
-        img, svg, video, canvas { display: inline-block; }
+        img, svg, video, canvas, iframe { display: inline-block; }
+        iframe { border: 1px solid #cbd5e1; }
         audio[controls] { display: inline-block; width: 300px; height: 36px; background-color: #0f172a; border-radius: 6px; }
         button { display: inline-block; padding: 4px 12px; background-color: #e2e8f0; color: #0f172a; border: 1px solid #94a3b8; border-radius: 6px; }
         input, select, textarea { display: inline-block; padding: 4px 8px; background-color: #ffffff; color: #0f172a; border: 1px solid #94a3b8; border-radius: 4px; }

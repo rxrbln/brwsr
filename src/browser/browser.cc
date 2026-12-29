@@ -164,6 +164,7 @@ void Browser::sync_js_visual_viewport() {
     const float view_h = std::max(1.0f, static_cast<float>(_h) - chrome_height());
     const float z = std::max(0.1f, _zoom);
     _js.sync_visual_viewport(_scroll_x, _scroll_y, _scroll_x, _scroll_y, view_w / z, view_h / z, _zoom);
+    if (_layout) _js.notify_layout_and_scroll(_scroll_x, _scroll_y, view_w / z, view_h / z);
 }
 
 void Browser::screen_to_doc(float sx, float sy, float& doc_x, float& doc_y) const {
@@ -279,6 +280,7 @@ bool Browser::load_html(std::string_view html, const Url& base_url) {
     _tiles.clear();
     _executed_scripts.clear();
     _seen_module_urls.clear();
+    _loaded_font_urls.clear();
     _fired_links.clear();
     _total_ext_scripts = 0;
     _dirty_chrome = true;
@@ -414,11 +416,22 @@ bool Browser::load_html(std::string_view html, const Url& base_url) {
         if (!_audio.is_open()) _audio.open(rate, ch);
         if (_audio.is_open()) _audio.queue_f32(pcm, samples);
     });
+    _js.set_layout_rect_query([this](Node* n, float& x, float& y, float& w, float& h) -> bool {
+        if (!_layout || !n) return false;
+        const LayoutBox* box = _layout->find_box(n);
+        if (!box) return false;
+        x = box->border_box.x - _scroll_x;
+        y = box->border_box.y - _scroll_y;
+        w = box->border_box.w;
+        h = box->border_box.h;
+        return true;
+    });
     _js.attach(_doc.get(), _current_url.str(),
                static_cast<int>(std::round(_layout_w)),
                static_cast<int>(std::round(_layout_h)),
                _dpr, is_touch_device());
     sync_js_visual_viewport();
+    load_iframes();
     collect_media_elements();
     run_scripts(_doc->root.get());
     _js.dispatch_event(_doc->root.get(), "DOMContentLoaded");
@@ -433,6 +446,7 @@ bool Browser::load_html(std::string_view html, const Url& base_url) {
 
     _doc->mark_dirty();
     update();
+    load_iframes();
     collect_media_elements();
     return true;
 }
@@ -1049,6 +1063,7 @@ void Browser::update() {
 
     if (_doc->dirty_style) {
         sync_stylesheets();
+        load_web_fonts();
         _styles = compute_styles(*_doc, _author_sheets, menv);
         collect_visible_images();
         _has_active_animations = false;
@@ -1068,6 +1083,9 @@ void Browser::update() {
         clamp_scroll();
         _doc->dirty_layout = false;
         _doc->dirty_paint = true;
+        _js.notify_layout_and_scroll(_scroll_x, _scroll_y,
+                                     static_cast<float>(_w) / std::max(0.1f, _zoom),
+                                     std::max(1.0f, static_cast<float>(_h) - chrome_height()) / std::max(0.1f, _zoom));
     }
     if (_doc->dirty_paint) {
         // Build viewport-independent DisplayList ONCE per layout/style change (never on scroll or pinch!)
@@ -1147,6 +1165,90 @@ void Browser::paint_chrome(DisplayList& dl) {
         zt.font_family = FontFamily::Mono;
         dst.push_back(std::move(zt));
     }
+}
+
+void Browser::load_web_fonts() {
+    for (const auto& sheet : _author_sheets) {
+        for (const auto& ff : sheet.font_faces) {
+            if (ff.src_url.empty()) continue;
+            Url fu = Url::resolve(_current_url, ff.src_url);
+            if (!fu.valid) continue;
+            std::string key = fu.str();
+            if (!_loaded_font_urls.insert(key).second) continue;
+            if (_loaded_font_urls.size() > 8) break;
+            HttpResponse res = _http.fetch(fu);
+            if (res.ok() && !res.body.empty() && res.body.size() < (4u << 20)) {
+                _fonts.load_font_memory(ff.family, res.body.data(), res.body.size(), ff.weight, ff.italic);
+            }
+        }
+    }
+}
+
+void Browser::load_iframes() {
+    if (!_doc || !_doc->root) return;
+    int loaded = 0;
+    std::function<void(Node*)> walk = [&](Node* n) {
+        if (!n || loaded >= 4) return;
+        if (n->is_element() && n->tag == "iframe" && !n->iframe_doc) {
+            std::string sub_html;
+            Url sub_url = _current_url;
+            if (n->has_attr("srcdoc")) {
+                sub_html = std::string(n->attr("srcdoc"));
+            } else if (n->has_attr("src")) {
+                Url u = Url::resolve(_current_url, n->attr("src"));
+                if (u.valid && u.scheme != "about") {
+                    sub_url = u;
+                    HttpResponse res = _http.fetch(u);
+                    if (res.ok() && !res.body.empty()) sub_html = res.body_text();
+                }
+            }
+            if (!sub_html.empty()) {
+                ++loaded;
+                int iw = 300, ih = 150;
+                float fw = 0, fh = 0;
+                if (n->has_attr("width") && parse_float(n->attr("width"), fw) && fw > 0) iw = std::clamp(static_cast<int>(fw), 16, 1280);
+                if (n->has_attr("height") && parse_float(n->attr("height"), fh) && fh > 0) ih = std::clamp(static_cast<int>(fh), 16, 1024);
+
+                auto sdoc = parse_html(sub_html);
+                if (sdoc) {
+                    // Assign globally unique node IDs in the host document's ID space
+                    // so iframe contentDocument nodes never collide in JsEngine node maps.
+                    std::function<void(Node*)> reindex = [&](Node* sn) {
+                        if (!sn) return;
+                        sn->id = _doc->next_id++;
+                        for (const auto& ch : sn->children) reindex(ch.get());
+                    };
+                    reindex(sdoc->root.get());
+                    sdoc->next_id = _doc->next_id;
+
+                    std::vector<Stylesheet> ssheets;
+                    MediaEnv menv{static_cast<float>(iw), static_cast<float>(ih), _dpr, is_touch_device()};
+                    for (Node* stn : sdoc->get_elements_by_tag("style")) {
+                        ssheets.push_back(parse_css(stn->text_content(), menv));
+                    }
+                    StyleMap smap = compute_styles(*sdoc, ssheets, menv);
+                    ImageCache simgs;
+                    auto slayout = compute_layout(*sdoc, smap, _fonts, simgs, static_cast<float>(iw), static_cast<float>(ih));
+                    DisplayList sdl;
+                    build_display_list(slayout.get(), sdl);
+                    SoftwareRenderer ssw;
+                    ssw.resize(iw, ih);
+                    ssw.render(sdl, _fonts);
+
+                    auto img = std::make_shared<Image>();
+                    img->width = iw;
+                    img->height = ih;
+                    img->rgba.assign(ssw.pixels(), ssw.pixels() + static_cast<size_t>(iw) * ih * 4);
+                    n->media_image = std::move(img);
+                    n->iframe_doc = std::shared_ptr<Document>(std::move(sdoc));
+                    _doc->dirty_layout = true;
+                    _doc->dirty_paint = true;
+                }
+            }
+        }
+        for (const auto& ch : n->children) walk(ch.get());
+    };
+    walk(_doc->root.get());
 }
 
 MediaElementPlayer* Browser::ensure_media_player(Node* node) {
