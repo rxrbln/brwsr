@@ -740,7 +740,7 @@ void Browser::run_scripts(Node* root) {
                 code = slot.code_or_url;
             } else {
                 auto it = fetched.find(slot.code_or_url);
-                if (it != fetched.end() && it->second.ok() && it->second.body.size() < (4u << 20))
+                if (it != fetched.end() && it->second.ok() && it->second.body.size() < (16u << 20))
                     code = it->second.body_text();
             }
             if (code.empty()) continue;
@@ -752,7 +752,8 @@ void Browser::run_scripts(Node* root) {
                 : _js.eval(code, nullptr, &err);
             _js.set_current_script(nullptr);
             if (!ok && !err.empty()) {
-                std::fprintf(stderr, "[js] %s\n", err.c_str());
+                const char* src_lbl = slot.is_inline ? "<inline>" : slot.url.c_str();
+                std::fprintf(stderr, "[js] %s: %s\n", src_lbl, err.c_str());
             }
             if (!slot.is_inline && slot.node) _js.dispatch_event(slot.node, "load");
         }

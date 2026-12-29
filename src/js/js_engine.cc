@@ -661,8 +661,7 @@ JSVal make_dataset_proxy(DomBridge* b, uint32_t nid) {
         if (!n) return fromPtr(TAG_ARR, arr);
         for (const auto& kv : n->attrs) {
             if (kv.first.rfind("data-", 0) == 0) {
-                r->arrEnsure(arr, arr->len + 1);
-                arr->data[arr->len++] = fromPtr(TAG_STR, r->newString(kebab_to_camel(std::string_view(kv.first).substr(5))));
+                r->arrAppend(arr, fromPtr(TAG_STR, r->newString(kebab_to_camel(std::string_view(kv.first).substr(5)))));
             }
         }
         return fromPtr(TAG_ARR, arr);
@@ -837,7 +836,7 @@ JSVal make_classlist_obj(DomBridge* b, uint32_t nid) {
                 auto toks = split_ws(nd->attr("class"));
                 r->arrEnsure(arr, static_cast<u32>(toks.size()));
                 for (size_t i = 0; i < toks.size(); ++i)
-                    arr->data[arr->len++] = fromPtr(TAG_STR, r->newString(toks[i]));
+                    r->arrAppend(arr, fromPtr(TAG_STR, r->newString(toks[i])));
             }
         }
         JSVal av = fromPtr(TAG_ARR, arr);
@@ -876,7 +875,7 @@ JSVal make_classlist_obj(DomBridge* b, uint32_t nid) {
                     JSArray* pair = r->newArray(2);
                     pair->data[0] = fromNum(static_cast<double>(i));
                     pair->data[1] = fromPtr(TAG_STR, r->newString(toks[i]));
-                    arr->data[arr->len++] = fromPtr(TAG_ARR, pair);
+                    r->arrAppend(arr, fromPtr(TAG_ARR, pair));
                 }
             }
         }
@@ -938,7 +937,7 @@ JSVal make_classlist_obj(DomBridge* b, uint32_t nid) {
             auto toks = split_ws(nd->attr("class"));
             r->arrEnsure(arr, static_cast<u32>(toks.size()));
             for (size_t i = 0; i < toks.size(); ++i)
-                arr->data[arr->len++] = fromPtr(TAG_STR, r->newString(std::to_string(i)));
+                r->arrAppend(arr, fromPtr(TAG_STR, r->newString(std::to_string(i))));
         }
         return fromPtr(TAG_ARR, arr);
     }, "ownKeys"));
@@ -1510,9 +1509,16 @@ constexpr const char* kWebApiPrelude = R"JS(
       if (!m) return '';
       if (m.includes('audio/wav') || m.includes('audio/wave') || m.includes('audio/x-wav') ||
           m.includes('audio/flac') || m.includes('audio/x-flac')) return 'probably';
+      const hasCodec = m.includes('codecs=');
       if (m.includes('video/mp4') || m.includes('audio/mp4') || m.includes('video/webm') ||
           m.includes('audio/webm') || m.includes('audio/ogg') || m.includes('video/ogg') ||
-          m.includes('video/x-mjpeg') || m.includes('multipart/x-mixed-replace')) return 'maybe';
+          m.includes('video/x-mjpeg') || m.includes('multipart/x-mixed-replace')) {
+        if (hasCodec && (m.includes('avc1') || m.includes('h264') || m.includes('vp8') ||
+                         m.includes('vp9') || m.includes('vp09') || m.includes('av01') ||
+                         m.includes('mp4a') || m.includes('aac') || m.includes('opus') || m.includes('flac')))
+          return 'probably';
+        return 'maybe';
+      }
       return '';
     }
     get src() { return this.getAttribute('src') || ''; }
@@ -1532,12 +1538,21 @@ constexpr const char* kWebApiPrelude = R"JS(
     get duration() { const d = parseFloat(this._mop('getDuration')); return isFinite(d) && d > 0 ? d : NaN; }
     get paused() { return this._mop('getPaused') !== '0'; }
     get ended() { return this._mop('getEnded') === '1'; }
+    get seeking() { return false; }
     get muted() { return this._mop('getMuted') === '1'; }
     set muted(v) { this._mop('setMuted', v ? '1' : '0'); this.dispatchEvent(new G.Event('volumechange')); }
+    get defaultMuted() { return this.hasAttribute('muted'); }
+    set defaultMuted(v) { if (v) this.setAttribute('muted', ''); else this.removeAttribute('muted'); }
     get volume() { const v = parseFloat(this._mop('getVolume')); return isFinite(v) ? v : 1; }
     set volume(v) { this._mop('setVolume', Math.max(0, Math.min(1, +v))); this.dispatchEvent(new G.Event('volumechange')); }
     get playbackRate() { const v = parseFloat(this._mop('getPlaybackRate')); return isFinite(v) ? v : 1; }
     set playbackRate(v) { this._mop('setPlaybackRate', +v || 1); }
+    get defaultPlaybackRate() { return this._defPlaybackRate !== undefined ? this._defPlaybackRate : 1; }
+    set defaultPlaybackRate(v) { this._defPlaybackRate = +v || 1; }
+    get preload() { return this.getAttribute('preload') || 'auto'; }
+    set preload(v) { this.setAttribute('preload', String(v || '')); }
+    get crossOrigin() { return this.getAttribute('crossorigin'); }
+    set crossOrigin(v) { if (v === null || v === undefined) this.removeAttribute('crossorigin'); else this.setAttribute('crossorigin', String(v)); }
     get loop() { return this.hasAttribute('loop'); }
     set loop(v) { if (v) this.setAttribute('loop', ''); else this.removeAttribute('loop'); this._mop('setLoop', v ? '1' : '0'); }
     get autoplay() { return this.hasAttribute('autoplay'); }
@@ -1546,17 +1561,58 @@ constexpr const char* kWebApiPrelude = R"JS(
     set controls(v) { if (v) this.setAttribute('controls', ''); else this.removeAttribute('controls'); }
     get readyState() { return parseInt(this._mop('getReadyState'), 10) || 0; }
     get networkState() { return parseInt(this._mop('getNetworkState'), 10) || 0; }
+    get error() { return null; }
     get buffered() {
       const d = this.duration;
       const has = isFinite(d) && d > 0;
       return { length: has ? 1 : 0, start: () => 0, end: () => (has ? d : 0) };
     }
+    get seekable() { return this.buffered; }
+    get played() {
+      const t = this.currentTime;
+      const has = isFinite(t) && t > 0;
+      return { length: has ? 1 : 0, start: () => 0, end: () => (has ? t : 0) };
+    }
+    get textTracks() {
+      if (!this._textTracks) {
+        const list = new G.EventTarget();
+        list.length = 0;
+        list[Symbol.iterator] = function*() {};
+        this._textTracks = list;
+      }
+      return this._textTracks;
+    }
+    addTextTrack(kind, label, language) {
+      const tr = new G.EventTarget();
+      tr.kind = String(kind || 'subtitles');
+      tr.label = String(label || '');
+      tr.language = String(language || '');
+      tr.mode = 'hidden';
+      tr.cues = [];
+      tr.activeCues = [];
+      tr.addCue = function(c) { this.cues.push(c); };
+      tr.removeCue = function(c) { const i = this.cues.indexOf(c); if (i >= 0) this.cues.splice(i, 1); };
+      const tt = this.textTracks;
+      tt[tt.length++] = tr;
+      return tr;
+    }
+    setMediaKeys() { return Promise.resolve(); }
   }
   HTMLMediaElement.HAVE_NOTHING = 0; HTMLMediaElement.HAVE_METADATA = 1;
   HTMLMediaElement.HAVE_CURRENT_DATA = 2; HTMLMediaElement.HAVE_FUTURE_DATA = 3; HTMLMediaElement.HAVE_ENOUGH_DATA = 4;
+  HTMLMediaElement.NETWORK_EMPTY = 0; HTMLMediaElement.NETWORK_IDLE = 1;
+  HTMLMediaElement.NETWORK_LOADING = 2; HTMLMediaElement.NETWORK_NO_SOURCE = 3;
   class HTMLVideoElement extends HTMLMediaElement {
     get videoWidth() { return parseInt(this._mop('getVideoWidth'), 10) || 0; }
     get videoHeight() { return parseInt(this._mop('getVideoHeight'), 10) || 0; }
+    get playsInline() { return this.hasAttribute('playsinline'); }
+    set playsInline(v) { if (v) this.setAttribute('playsinline', ''); else this.removeAttribute('playsinline'); }
+    getVideoPlaybackQuality() {
+      return {
+        creationTime: (G.performance && G.performance.now) ? G.performance.now() : 0,
+        totalVideoFrames: 0, droppedVideoFrames: 0, corruptedVideoFrames: 0
+      };
+    }
   }
   class HTMLAudioElement extends HTMLMediaElement {}
   class SVGElement extends Element {
@@ -1582,7 +1638,10 @@ constexpr const char* kWebApiPrelude = R"JS(
   class CharacterData extends Node {}
   class Attr extends Node {}
   class Text extends CharacterData {}
+  class CDATASection extends Text {}
+  class ProcessingInstruction extends CharacterData {}
   class Comment extends CharacterData {}
+  class DocumentType extends Node {}
   class DocumentFragment extends Node {}
   class ShadowRoot extends DocumentFragment {}
   class Document extends Node {}
@@ -1749,6 +1808,21 @@ constexpr const char* kWebApiPrelude = R"JS(
   Element.prototype.scrollTo = function() {};
   Element.prototype.scrollBy = function() {};
   Element.prototype.scrollIntoView = function() {};
+  Element.prototype.setAttributeNS = function(_ns, name, value) {
+    const k = String(name || '');
+    const ci = k.indexOf(':');
+    this.setAttribute(ci >= 0 ? k.slice(ci + 1) : k, value !== undefined ? String(value) : '');
+  };
+  Element.prototype.getAttributeNS = function(_ns, localName) {
+    const k = String(localName || '');
+    return this.getAttribute(k);
+  };
+  Element.prototype.removeAttributeNS = function(_ns, localName) {
+    this.removeAttribute(String(localName || ''));
+  };
+  Element.prototype.hasAttributeNS = function(_ns, localName) {
+    return this.hasAttribute(String(localName || ''));
+  };
   Element.prototype.getAttributeNode = function(name) {
     const k = String(name || '');
     if (!this.hasAttribute(k)) return null;
@@ -2249,7 +2323,8 @@ constexpr const char* kWebApiPrelude = R"JS(
   G.HTMLMediaElement = HTMLMediaElement; G.HTMLVideoElement = HTMLVideoElement;
   G.HTMLAudioElement = HTMLAudioElement; G.SVGElement = SVGElement;
   G.SVGSVGElement = SVGSVGElement; G.CharacterData = CharacterData; G.Attr = Attr;
-  G.Text = Text; G.Comment = Comment; G.DocumentFragment = DocumentFragment;
+  G.Text = Text; G.CDATASection = CDATASection; G.ProcessingInstruction = ProcessingInstruction;
+  G.Comment = Comment; G.DocumentType = DocumentType; G.DocumentFragment = DocumentFragment;
   G.ShadowRoot = ShadowRoot;
   G.Document = Document; G.HTMLDocument = HTMLDocument; G.Window = Window;
   G.History = History; G.Location = Location; G.Navigator = Navigator;
@@ -3016,11 +3091,20 @@ constexpr const char* kWebApiPrelude = R"JS(
       this.updating = false;
       this.mode = 'segments';
       this.timestampOffset = 0;
+      this.appendWindowStart = 0;
+      this.appendWindowEnd = Infinity;
       this._pending = [];
+      this._appendedBytes = 0;
+    }
+    get buffered() {
+      const el = this._ms && this._ms._mediaEl;
+      if (el && this._appendedBytes > 0) return el.buffered;
+      return { length: 0, start: () => 0, end: () => 0 };
     }
     appendBuffer(data) {
       if (!data) return;
       this.updating = true;
+      this._appendedBytes += (data.byteLength || data.length || 0);
       this.dispatchEvent(new G.Event('updatestart'));
       if (this._ms._mediaEl && typeof G.__brwsr_media_append === 'function') {
         G.__brwsr_media_append(this._ms._mediaEl, data, this.mimeType);
@@ -3031,6 +3115,7 @@ constexpr const char* kWebApiPrelude = R"JS(
       this.dispatchEvent(new G.Event('update'));
       this.dispatchEvent(new G.Event('updateend'));
     }
+    changeType(mime) { this.mimeType = String(mime || ''); }
     abort() {}
     remove() {}
   }
@@ -4375,7 +4460,31 @@ constexpr const char* kWebApiPrelude = R"JS(
     doc.writeln = function() {};
     doc.open = function() { return doc; };
     doc.close = function() {};
-    doc.createEvent = function() { return new G.Event(''); };
+    if (G.Event && G.Event.prototype && !G.Event.prototype.initEvent) {
+      G.Event.prototype.initEvent = function(type, bubbles, cancelable) {
+        this.type = String(type || '');
+        this.bubbles = !!bubbles;
+        this.cancelable = !!cancelable;
+      };
+    }
+    if (G.CustomEvent && G.CustomEvent.prototype && !G.CustomEvent.prototype.initCustomEvent) {
+      G.CustomEvent.prototype.initCustomEvent = function(type, bubbles, cancelable, detail) {
+        this.type = String(type || '');
+        this.bubbles = !!bubbles;
+        this.cancelable = !!cancelable;
+        this.detail = detail !== undefined ? detail : null;
+      };
+    }
+    doc.createEvent = function(iface) {
+      const k = String(iface || '').toLowerCase();
+      if (k === 'customevent' && typeof G.CustomEvent === 'function') return new G.CustomEvent('');
+      if ((k === 'mouseevent' || k === 'mouseevents') && typeof G.MouseEvent === 'function') return new G.MouseEvent('');
+      if ((k === 'uievent' || k === 'uievents') && typeof G.UIEvent === 'function') return new G.UIEvent('');
+      if ((k === 'keyboardevent' || k === 'keyevents') && typeof G.KeyboardEvent === 'function') return new G.KeyboardEvent('');
+      const ev = new G.Event('');
+      ev.initCustomEvent = function(t, b, c, d) { this.type = String(t || ''); this.bubbles = !!b; this.cancelable = !!c; this.detail = d !== undefined ? d : null; };
+      return ev;
+    };
     doc.createTreeWalker = function(root, whatToShow, filter) {
       return new TreeWalker(root, whatToShow, filter);
     };
@@ -4460,7 +4569,7 @@ JSVal brwsr_global_has(JSRuntime* rt, JSVal th, const JSVal* a, u32 n) {
         u32 pid = rt->internProp(k);
         if (has_target_accessor(rt, tObj, pid)) return JS_TRUE;
         if (natGlobalHas(rt, th, a, n) == JS_TRUE) return JS_TRUE;
-        for (JSObject* p = rt->objProto; p; p = p->proto) {
+        for (JSObject* p = tObj->proto; p; p = p->proto) {
             if (rt->objHasOwn(p, pid) || has_target_accessor(rt, p, pid)) return JS_TRUE;
         }
         return JS_FALSE;
@@ -4570,10 +4679,9 @@ JSVal brwsr_global_define_prop(JSRuntime* rt, JSVal, const JSVal* a, u32 n) {
     // descriptor (e.g. { enumerable: false }) to an existing accessor never invokes its getter.
     bool now_acc = has_target_accessor(rt, tObj, pid);
     if (now_acc) {
-        bool was_init = rt->globals[gid] != JS_TDZ;
         rt->globals[gid] = JS_TDZ;
         rt->globalConst[gid] = 2;
-        if (was_init && !rt->anyGlobalDeleted) {
+        if (!rt->anyGlobalDeleted) {
             rt->anyGlobalDeleted = true;
             rt->invalidateAllJit();
         }
@@ -4610,8 +4718,7 @@ JSVal brwsr_global_own_keys(JSRuntime* rt, JSVal, const JSVal* a, u32 n) {
         if (rt->globals[kv.second] == JS_TDZ) continue;
         u32 pid = rt->internProp(kv.first);
         if (seen.insert(pid).second) {
-            rt->arrEnsure(out, out->len + 1);
-            out->data[out->len++] = fromPtr(TAG_STR, rt->newString(kv.first));
+            rt->arrAppend(out, fromPtr(TAG_STR, rt->newString(kv.first)));
         }
     }
     if (n >= 1 && isTag(a[0], TAG_OBJ)) {
@@ -4621,8 +4728,7 @@ JSVal brwsr_global_own_keys(JSRuntime* rt, JSVal, const JSVal* a, u32 n) {
             if (ait != rt->accessors.end()) {
                 for (const auto& kv : ait->second) {
                     if (!rt->propIsSym[kv.first] && seen.insert(kv.first).second) {
-                        rt->arrEnsure(out, out->len + 1);
-                        out->data[out->len++] = fromPtr(TAG_STR, rt->propStrs[kv.first]);
+                        rt->arrAppend(out, fromPtr(TAG_STR, rt->propStrs[kv.first]));
                     }
                 }
             }
@@ -4630,8 +4736,7 @@ JSVal brwsr_global_own_keys(JSRuntime* rt, JSVal, const JSVal* a, u32 n) {
         auto own = rt->objOwnKeys(tObj);
         for (u32 pid : own) {
             if (rt->propIsSym[pid] == 1 && seen.insert(pid).second) {
-                rt->arrEnsure(out, out->len + 1);
-                out->data[out->len++] = fromSym(rt->propSymId[pid]);
+                rt->arrAppend(out, fromSym(rt->propSymId[pid]));
             }
         }
         if (tObj->flags & OBJ_HAS_ACC) {
@@ -4639,8 +4744,7 @@ JSVal brwsr_global_own_keys(JSRuntime* rt, JSVal, const JSVal* a, u32 n) {
             if (ait != rt->accessors.end()) {
                 for (const auto& kv : ait->second) {
                     if (rt->propIsSym[kv.first] == 1 && seen.insert(kv.first).second) {
-                        rt->arrEnsure(out, out->len + 1);
-                        out->data[out->len++] = fromSym(rt->propSymId[kv.first]);
+                        rt->arrAppend(out, fromSym(rt->propSymId[kv.first]));
                     }
                 }
             }
@@ -5889,18 +5993,6 @@ void init_dom_bindings(DomBridge* b) {
     rt->globals[rt->internGlobal("outerWidth")] = fromNum(static_cast<double>(b->vw));
     rt->globals[rt->internGlobal("outerHeight")] = fromNum(static_cast<double>(b->vh));
 
-    rt->globals[rt->internGlobal("addEventListener")] = make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
-        add_listener(get_bridge(r), r, kWinNodeId, a, argc);
-        return JS_UNDEF;
-    }, "addEventListener");
-    rt->globals[rt->internGlobal("removeEventListener")] = make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
-        remove_listener(get_bridge(r), r, kWinNodeId, a, argc);
-        return JS_UNDEF;
-    }, "removeEventListener");
-    rt->globals[rt->internGlobal("dispatchEvent")] = make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
-        return dispatch_js_event(r, kWinNodeId, a, argc);
-    }, "dispatchEvent");
-
     rt->globals[rt->internGlobal("__brwsr_active_element")] = make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal*, u32) -> JSVal {
         auto* br = get_bridge(r);
         if (!br || !br->doc || !br->doc->focused_node) return JS_NULL;
@@ -7050,6 +7142,66 @@ void init_dom_bindings(DomBridge* b) {
         }
         return nullptr;
     };
+
+    // Attach Window.prototype (which inherits from EventTarget.prototype) as globalThis's
+    // prototype per HTML Standard §7.2, and route EventTarget.prototype listener methods
+    // for Window / Document / DOM Nodes cleanly through DomBridge while preserving native
+    // EventTarget behavior for non-DOM EventTarget instances.
+    if (JSObject* win_proto = get_ctor_proto("Window")) {
+        if (JSObject* gt = rt->globalTargetObj()) {
+            gt->proto = win_proto;
+        }
+    }
+    if (JSObject* et_proto = get_ctor_proto("EventTarget")) {
+        rt->setObjProp(et_proto, rt->internProp("addEventListener"), make_native_fn(rt, [](JSRuntime* r, JSVal th, const JSVal* a, u32 argc) -> JSVal {
+            if (auto* br = get_bridge(r)) {
+                if (th == r->globalThisVal || isNullish(th)) {
+                    add_listener(br, r, kWinNodeId, a, argc);
+                    return JS_UNDEF;
+                }
+                if (isTag(th, TAG_OBJ) && asPtr<JSObject>(th) == br->doc_obj) {
+                    add_listener(br, r, kDocNodeId, a, argc);
+                    return JS_UNDEF;
+                }
+                if (Node* nd = unwrap_node(r, th)) {
+                    add_listener(br, r, reinterpret_cast<uintptr_t>(nd), a, argc);
+                    return JS_UNDEF;
+                }
+            }
+            return natEtAddListener(r, th, a, argc);
+        }, "addEventListener"));
+        rt->setObjProp(et_proto, rt->internProp("removeEventListener"), make_native_fn(rt, [](JSRuntime* r, JSVal th, const JSVal* a, u32 argc) -> JSVal {
+            if (auto* br = get_bridge(r)) {
+                if (th == r->globalThisVal || isNullish(th)) {
+                    remove_listener(br, r, kWinNodeId, a, argc);
+                    return JS_UNDEF;
+                }
+                if (isTag(th, TAG_OBJ) && asPtr<JSObject>(th) == br->doc_obj) {
+                    remove_listener(br, r, kDocNodeId, a, argc);
+                    return JS_UNDEF;
+                }
+                if (Node* nd = unwrap_node(r, th)) {
+                    remove_listener(br, r, reinterpret_cast<uintptr_t>(nd), a, argc);
+                    return JS_UNDEF;
+                }
+            }
+            return natEtRemoveListener(r, th, a, argc);
+        }, "removeEventListener"));
+        rt->setObjProp(et_proto, rt->internProp("dispatchEvent"), make_native_fn(rt, [](JSRuntime* r, JSVal th, const JSVal* a, u32 argc) -> JSVal {
+            if (auto* br = get_bridge(r)) {
+                if (th == r->globalThisVal || isNullish(th)) {
+                    return dispatch_js_event(r, kWinNodeId, a, argc);
+                }
+                if (isTag(th, TAG_OBJ) && asPtr<JSObject>(th) == br->doc_obj) {
+                    return dispatch_js_event(r, kDocNodeId, a, argc);
+                }
+                if (Node* nd = unwrap_node(r, th)) {
+                    return dispatch_js_event(r, reinterpret_cast<uintptr_t>(nd), a, argc);
+                }
+            }
+            return natEtDispatchEvent(r, th, a, argc);
+        }, "dispatchEvent"));
+    }
 
     JSObject* node_proto = get_ctor_proto("Node");
     JSObject* el_proto = get_ctor_proto("Element");
