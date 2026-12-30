@@ -25,6 +25,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <deque>
+#include <optional>
 #ifndef BRWSR_KRNL
 #include <mutex>
 #endif
@@ -762,7 +763,8 @@ bool insert_node_before(DomBridge* b, Node* parent, Node* child, Node* ref) {
         return true;
     }
 
-    if (child == ref) return true;
+    if (ref && ref->parent != parent) return false;
+    if (child == ref || (child->parent == parent && child->next_sibling == ref)) return true;
     auto owned = detach_node(b, child);
     if (!owned) return false;
 
@@ -1144,6 +1146,172 @@ bool is_paint_only_style_prop(std::string_view prop, std::string_view val) {
            prop == "stroke";
 }
 
+JSVal wrap_node_list(DomBridge* b, const std::vector<Node*>& nodes);
+
+void queue_mutation_record(DomBridge* br, const char* type, Node* target, std::string_view attr,
+                           const std::optional<std::string>& old_value,
+                           JSVal added = JS_NULL, JSVal removed = JS_NULL, JSVal prev = JS_NULL, JSVal next = JS_NULL) {
+    JSRuntime* r = br->rt;
+    JSVal fn = get_mo_callback(r, br);
+    if (!isTag(fn, TAG_FUNC)) return;
+    JSVal args[8] = { JS_NULL, JS_NULL, JS_NULL, JS_NULL, added, removed, prev, next };
+    GcFrame gf{r->gcTop, args, 8};
+    r->gcTop = &gf;
+    args[0] = fromPtr(TAG_STR, r->newString(type));
+    args[1] = wrap_node(br, target);
+    if (!attr.empty()) args[2] = fromPtr(TAG_STR, r->newString(ascii_lower(attr)));
+    if (old_value) args[3] = fromPtr(TAG_STR, r->newString(*old_value));
+    r->runFunc(asPtr<JSClosure>(fn), r->globalThisVal, args, 8);
+    r->gcTop = gf.prev;
+}
+
+// True if a script can see attribute changes of n (MutationObserver or attributeChangedCallback)
+bool attributes_observed(const DomBridge* br, const Node* n) {
+    return mo_matches_mutation(br, n, 1) || (br->has_custom_elements && n->tag.find('-') != std::string::npos);
+}
+
+void notify_attribute_changed(DomBridge* br, Node* n, std::string_view name,
+                              const std::optional<std::string>& old_v, const std::optional<std::string>& new_v) {
+    if (mo_matches_mutation(br, n, 1)) queue_mutation_record(br, "attributes", n, name, old_v);
+    notify_ce_attr_changed(br, br->rt, wrap_node(br, n), n, name, old_v.has_value(), old_v.value_or(std::string{}),
+                           new_v.has_value(), new_v.value_or(std::string{}));
+}
+
+void resize_webgl_canvas(DomBridge* br, Node* n) {
+    auto wit = br->webgl_contexts.find(n->id);
+    if (wit == br->webgl_contexts.end() || !wit->second) return;
+    auto dim = [&](const char* name, int def) {
+        int v = std::atoi(std::string(n->attr(name)).c_str());
+        return v > 0 ? std::clamp(v, 1, 4096) : def;
+    };
+    const int cw = dim("width", 300), ch = dim("height", 150);
+    if (wit->second->width() == cw && wit->second->height() == ch) return;
+    wit->second->resize(cw, ch);
+    n->media_image = wit->second->image();
+    br->dirty_webgl_nodes.erase(n->id);
+}
+
+// Every script-visible attribute write goes through here; no value removes the attribute.
+// Writing the present value queues a record, but causes no style or layout work.
+void change_attribute(DomBridge* br, Node* n, std::string_view name, std::optional<std::string_view> value,
+                      bool affects_style = true, bool affects_layout = true) {
+    const std::string* cur = n->find_attr(name);
+    if (ascii_ieq(name, "nonce") && (cur || value)) br->crypto_nonces[n->id] = std::string(value.value_or(""));
+    if (!cur && !value) return;
+    const bool changed = !cur || !value || *cur != *value;
+    const bool observed = attributes_observed(br, n);
+    std::optional<std::string> old_v, new_v;
+    if (observed && cur) old_v = *cur;
+    if (observed && value) new_v.emplace(*value);
+    // Assigning the same URL again starts a new load
+    const bool reload = ascii_ieq(name, "src") || ascii_ieq(name, "srcdoc") || ascii_ieq(name, "srcset");
+    if (changed || reload) {
+        if (value) n->set_attr(name, *value);
+        else n->remove_attr(name);
+        if (n->tag == "canvas" && (ascii_ieq(name, "width") || ascii_ieq(name, "height"))) resize_webgl_canvas(br, n);
+        mark_dom_mutated(br->doc, n, affects_style, affects_layout);
+    }
+    if (observed) notify_attribute_changed(br, n, name, old_v, new_v);
+    notify_attr_slot_change(br, br->rt, n, name, changed);
+}
+
+void change_character_data(DomBridge* br, Node* n, std::string text) {
+    std::string old = std::move(n->text);
+    n->text = std::move(text);
+    if (n->text != old) mark_dom_mutated(br->doc, n, old.empty() != n->text.empty(), true);
+    if (mo_matches_mutation(br, n, 4)) queue_mutation_record(br, "characterData", n, {}, old);
+}
+
+std::vector<Node*> child_ptrs(const Node* n) {
+    std::vector<Node*> out;
+    out.reserve(n->children.size());
+    for (const auto& ch : n->children) out.push_back(ch.get());
+    return out;
+}
+
+// One childList record. Create it and set the removed nodes before the tree changes: their wrappers keep them alive.
+class ChildListRecord {
+public:
+    ChildListRecord(DomBridge* br, Node* target) : _br(br), _target(target), _on(mo_matches_mutation(br, target, 2)) {
+        if (!_on) return;
+        _gf = GcFrame{br->rt->gcTop, _v, 5};
+        br->rt->gcTop = &_gf;
+        _v[4] = wrap_node(br, target);
+    }
+    ~ChildListRecord() { if (_on) _br->rt->gcTop = _gf.prev; }
+    ChildListRecord(const ChildListRecord&) = delete;
+    ChildListRecord& operator=(const ChildListRecord&) = delete;
+
+    bool active() const { return _on; }
+    void removed(const std::vector<Node*>& nodes) {
+        if (!_on || nodes.empty()) return;
+        _v[1] = wrap_node_list(_br, nodes);
+        siblings(nodes.front()->prev_sibling, nodes.back()->next_sibling);
+        _any = true;
+    }
+    // Call after the insertion
+    void added(const std::vector<Node*>& nodes) {
+        if (!_on || nodes.empty()) return;
+        _v[0] = wrap_node_list(_br, nodes);
+        siblings(nodes.front()->prev_sibling, nodes.back()->next_sibling);
+        _any = true;
+    }
+    void queue() {
+        if (!_on || !_any) return;
+        if (_v[0] == JS_NULL) _v[0] = wrap_node_list(_br, {});
+        if (_v[1] == JS_NULL) _v[1] = wrap_node_list(_br, {});
+        queue_mutation_record(_br, "childList", _target, {}, std::nullopt, _v[0], _v[1], _v[2], _v[3]);
+    }
+
+private:
+    void siblings(Node* prev, Node* next) {
+        _v[2] = wrap_node(_br, prev);
+        _v[3] = wrap_node(_br, next);
+    }
+    DomBridge* _br;
+    Node*      _target;
+    bool       _on;
+    bool       _any = false;
+    JSVal      _v[5] = { JS_NULL, JS_NULL, JS_NULL, JS_NULL, JS_NULL }; // added, removed, prev, next, target
+    GcFrame    _gf{};
+};
+
+// Moves n from its parent to detached_nodes
+bool detach_to_bridge(DomBridge* br, Node* n) {
+    Node* parent = n->parent;
+    auto owned = parent ? parent->remove_child(n) : nullptr;
+    if (!owned) return false;
+    br->detached_nodes[owned->id] = std::move(owned);
+    mark_dom_mutated(br->doc, parent, true, true);
+    return true;
+}
+
+bool remove_node_notify(DomBridge* br, Node* n) {
+    ChildListRecord rec(br, n->parent);
+    rec.removed({n});
+    if (!detach_to_bridge(br, n)) return false;
+    rec.queue();
+    return true;
+}
+
+// insert_node_before plus the records of the old and the new parent; `replaced` is removed in the same step.
+bool insert_node_notify(DomBridge* br, Node* parent, Node* child, Node* ref, Node* replaced = nullptr) {
+    const bool frag = is_fragment(child);
+    if (!frag && !replaced && child->parent == parent && (child == ref || child->next_sibling == ref)) return true;
+    ChildListRecord to(br, parent);
+    ChildListRecord from(br, frag ? child : child->parent);
+    std::vector<Node*> nodes;
+    if (to.active() || from.active()) nodes = frag ? child_ptrs(child) : std::vector<Node*>{child};
+    from.removed(nodes);
+    if (replaced) to.removed({replaced});
+    if (!insert_node_before(br, parent, child, ref)) return false;
+    if (replaced) detach_to_bridge(br, replaced);
+    to.added(nodes);
+    from.queue();
+    to.queue();
+    return true;
+}
+
 void mark_inline_style_dirty(DomBridge* b, Node* n, std::string_view prop,
                              std::string_view new_val, std::string_view old_val) {
     if (!b || !b->doc) return;
@@ -1156,6 +1324,29 @@ void mark_inline_style_dirty(DomBridge* b, Node* n, std::string_view prop,
     } else {
         mark_dom_mutated(b->doc, nullptr, true, true);
     }
+}
+
+std::vector<std::string> arg_strings(JSRuntime* r, const JSVal* a, u32 argc) {
+    std::vector<std::string> out;
+    out.reserve(argc);
+    for (u32 i = 0; i < argc; ++i) out.push_back(r->toString(a[i]));
+    return out;
+}
+
+// DOMTokenList: edit(ordered token set), then the update steps
+template <typename Edit>
+void update_class_list(DomBridge* br, Node* n, Edit&& edit) {
+    std::vector<std::string_view> toks;
+    for (std::string_view t : split_ws(n->attr("class")))
+        if (std::find(toks.begin(), toks.end(), t) == toks.end()) toks.push_back(t);
+    edit(toks);
+    if (toks.empty() && !n->has_attr("class")) return;
+    std::string joined;
+    for (std::string_view t : toks) {
+        if (!joined.empty()) joined.push_back(' ');
+        joined.append(t);
+    }
+    change_attribute(br, n, "class", joined);
 }
 
 bool inline_prop_matches(std::string_view raw_prop, std::string_view norm_prop, bool is_custom) {
@@ -1216,6 +1407,14 @@ void set_inline_style_prop(DomBridge* b, Node* n, const std::string& prop_in, co
     std::string prop = is_custom ? prop_in : ascii_lower(prop_in);
     std::string_view val = trim_view(val_in);
     std::string_view style = n->attr("style");
+    auto commit = [&](const std::string& rebuilt, std::string_view old_val) {
+        const bool observed = attributes_observed(b, n);
+        std::optional<std::string> old_style;
+        if (observed && n->has_attr("style")) old_style.emplace(n->attr("style"));
+        n->set_attr("style", rebuilt);
+        mark_inline_style_dirty(b, n, prop, val, old_val);
+        if (observed) notify_attribute_changed(b, n, "style", old_style, rebuilt);
+    };
 
     if (style.empty()) {
         if (val.empty()) return;
@@ -1225,8 +1424,7 @@ void set_inline_style_prop(DomBridge* b, Node* n, const std::string& prop_in, co
         rebuilt.push_back(':');
         rebuilt += val;
         rebuilt.push_back(';');
-        n->set_attr("style", rebuilt);
-        mark_inline_style_dirty(b, n, prop, val, {});
+        commit(rebuilt, {});
         return;
     }
 
@@ -1286,8 +1484,7 @@ void set_inline_style_prop(DomBridge* b, Node* n, const std::string& prop_in, co
             rebuilt.push_back(';');
             rebuilt.append(style.substr(match_end));
         }
-        n->set_attr("style", rebuilt);
-        mark_inline_style_dirty(b, n, prop, val, old_val);
+        commit(rebuilt, old_val);
         return;
     }
 
@@ -1301,8 +1498,7 @@ void set_inline_style_prop(DomBridge* b, Node* n, const std::string& prop_in, co
         rebuilt.push_back(':');
         rebuilt += val;
         rebuilt.push_back(';');
-        n->set_attr("style", rebuilt);
-        mark_inline_style_dirty(b, n, prop, val, {});
+        commit(rebuilt, {});
         return;
     }
 
@@ -1335,8 +1531,7 @@ void set_inline_style_prop(DomBridge* b, Node* n, const std::string& prop_in, co
         rebuilt += val;
         rebuilt.push_back(';');
     }
-    n->set_attr("style", rebuilt);
-    mark_inline_style_dirty(b, n, prop, val, old_val);
+    commit(rebuilt, old_val);
 }
 
 JSVal nat_style_set(JSRuntime* rt, JSVal, const JSVal* a, u32 argc) {
@@ -1352,8 +1547,7 @@ JSVal nat_style_set(JSRuntime* rt, JSVal, const JSVal* a, u32 argc) {
     std::string val = (a[2] == JS_NULL || a[2] == JS_UNDEF) ? std::string{} : rt->toString(a[2]);
     if (key == "cssText") {
         if (n->attr("style") == val) return JS_TRUE;
-        n->set_attr("style", val);
-        mark_dom_mutated(b->doc, n, true, true);
+        change_attribute(b, n, "style", val);
         return JS_TRUE;
     }
     std::string prop = (key.rfind("--", 0) == 0) ? key : camel_to_kebab(key);
@@ -1583,11 +1777,7 @@ void init_shared_dom_proxy_handlers(DomBridge* b) {
         Node* n = find_node(br, static_cast<uint32_t>(asNum(nid_v)));
         if (n) {
             std::string attr = "data-" + camel_to_kebab(r->toString(a[1]));
-            std::string val = r->toString(a[2]);
-            if (!n->has_attr(attr) || n->attr(attr) != val) {
-                n->set_attr(attr, val);
-                mark_dom_mutated(br->doc, n, true, true);
-            }
+            change_attribute(br, n, attr, r->toString(a[2]));
         }
         return JS_TRUE;
     }, "set"));
@@ -1600,10 +1790,7 @@ void init_shared_dom_proxy_handlers(DomBridge* b) {
         Node* n = find_node(br, static_cast<uint32_t>(asNum(nid_v)));
         if (n) {
             std::string attr = "data-" + camel_to_kebab(r->toString(a[1]));
-            if (n->has_attr(attr)) {
-                n->remove_attr(attr);
-                mark_dom_mutated(br->doc, n, true, true);
-            }
+            change_attribute(br, n, attr, std::nullopt);
         }
         return JS_TRUE;
     }, "deleteProperty"));
@@ -1675,13 +1862,7 @@ void init_shared_dom_proxy_handlers(DomBridge* b) {
         JSVal nid_v = r->getProp(th, br->pid_nid);
         if (!isNum(nid_v)) return JS_UNDEF;
         Node* nd = find_node(br, static_cast<uint32_t>(asNum(nid_v)));
-        if (nd) {
-            std::string val = r->toString(a[0]);
-            if (nd->attr("class") != val) {
-                nd->set_attr("class", val);
-                mark_dom_mutated(br->doc, nd, true, true);
-            }
-        }
+        if (nd) change_attribute(br, nd, "class", r->toString(a[0]));
         return JS_UNDEF;
     }, "value"), true);
     rt->setObjProp(clp, rt->internProp("add"), make_native_fn(rt, [](JSRuntime* r, JSVal th, const JSVal* a, u32 n) -> JSVal {
@@ -1691,8 +1872,11 @@ void init_shared_dom_proxy_handlers(DomBridge* b) {
         if (!isNum(nid_v)) return JS_UNDEF;
         Node* nd = find_node(br, static_cast<uint32_t>(asNum(nid_v)));
         if (nd) {
-            for (u32 i = 0; i < n; ++i) nd->add_class(r->toString(a[i]));
-            mark_dom_mutated(br->doc, nd, true, true);
+            const auto names = arg_strings(r, a, n);
+            update_class_list(br, nd, [&](std::vector<std::string_view>& toks) {
+                for (const auto& s : names)
+                    if (!s.empty() && std::find(toks.begin(), toks.end(), s) == toks.end()) toks.push_back(s);
+            });
         }
         return JS_UNDEF;
     }, "add"));
@@ -1703,8 +1887,10 @@ void init_shared_dom_proxy_handlers(DomBridge* b) {
         if (!isNum(nid_v)) return JS_UNDEF;
         Node* nd = find_node(br, static_cast<uint32_t>(asNum(nid_v)));
         if (nd) {
-            for (u32 i = 0; i < n; ++i) nd->remove_class(r->toString(a[i]));
-            mark_dom_mutated(br->doc, nd, true, true);
+            const auto names = arg_strings(r, a, n);
+            update_class_list(br, nd, [&](std::vector<std::string_view>& toks) {
+                for (const auto& s : names) toks.erase(std::remove(toks.begin(), toks.end(), s), toks.end());
+            });
         }
         return JS_UNDEF;
     }, "remove"));
@@ -1715,16 +1901,15 @@ void init_shared_dom_proxy_handlers(DomBridge* b) {
         if (!isNum(nid_v)) return JS_FALSE;
         Node* nd = find_node(br, static_cast<uint32_t>(asNum(nid_v)));
         if (!nd) return JS_FALSE;
-        std::string cls = r->toString(a[0]);
-        bool on = false;
-        if (n >= 2 && a[1] != JS_UNDEF) {
-            on = isTruthy(a[1]);
-            if (on) nd->add_class(cls);
-            else nd->remove_class(cls);
-        } else {
-            on = nd->toggle_class(cls);
+        const std::string cls = r->toString(a[0]);
+        const bool had = nd->has_class(cls);
+        const bool on = (n >= 2 && a[1] != JS_UNDEF) ? isTruthy(a[1]) : !had;
+        if (on != had && !cls.empty()) {
+            update_class_list(br, nd, [&](std::vector<std::string_view>& toks) {
+                if (on) toks.push_back(cls);
+                else toks.erase(std::remove(toks.begin(), toks.end(), cls), toks.end());
+            });
         }
-        mark_dom_mutated(br->doc, nd, true, true);
         return on ? JS_TRUE : JS_FALSE;
     }, "toggle"));
     rt->setObjProp(clp, rt->internProp("contains"), make_native_fn(rt, [](JSRuntime* r, JSVal th, const JSVal* a, u32 n) -> JSVal {
@@ -1742,11 +1927,17 @@ void init_shared_dom_proxy_handlers(DomBridge* b) {
         if (!isNum(nid_v)) return JS_FALSE;
         Node* nd = find_node(br, static_cast<uint32_t>(asNum(nid_v)));
         if (!nd) return JS_FALSE;
-        std::string old_c = r->toString(a[0]);
+        const std::string old_c = r->toString(a[0]);
+        const std::string new_c = r->toString(a[1]);
         if (!nd->has_class(old_c)) return JS_FALSE;
-        nd->remove_class(old_c);
-        nd->add_class(r->toString(a[1]));
-        mark_dom_mutated(br->doc, nd, true, true);
+        update_class_list(br, nd, [&](std::vector<std::string_view>& toks) {
+            auto oit = std::find(toks.begin(), toks.end(), old_c);
+            auto nit = std::find(toks.begin(), toks.end(), new_c);
+            if (nit == toks.end()) { *oit = new_c; return; }
+            if (nit == oit) return;
+            *std::min(oit, nit) = new_c;
+            toks.erase(std::max(oit, nit));
+        });
         return JS_TRUE;
     }, "replace"));
     rt->setObjProp(clp, rt->internProp("supports"), make_native_fn(rt, [](JSRuntime*, JSVal, const JSVal*, u32) -> JSVal {
@@ -4277,30 +4468,50 @@ constexpr const char* kWebApiPrelude = R"JS(
     return G.document.createTextNode(String(x));
   }
 
+  // Converts nodes and strings to one node, so that a call is one insertion and one record
+  function nodesToNode(args) {
+    if (args.length === 1) return toNode(args[0]);
+    const frag = G.document.createDocumentFragment();
+    for (let i = 0; i < args.length; i++) frag.appendChild(toNode(args[i]));
+    return frag;
+  }
+  function viableSibling(node, args, dir) {
+    let s = node[dir];
+    while (s && Array.prototype.indexOf.call(args, s) >= 0) s = s[dir];
+    return s;
+  }
   Element.prototype.before = function() {
-    if (!this.parentNode) return;
-    for (let i = 0; i < arguments.length; i++) this.parentNode.insertBefore(toNode(arguments[i]), this);
+    const parent = this.parentNode;
+    if (!parent || !arguments.length) return;
+    const prev = viableSibling(this, arguments, 'previousSibling');
+    const node = nodesToNode(arguments);
+    parent.insertBefore(node, prev ? prev.nextSibling : parent.firstChild);
   };
   Element.prototype.after = function() {
-    if (!this.parentNode) return;
-    const ref = this.nextSibling;
-    for (let i = 0; i < arguments.length; i++) this.parentNode.insertBefore(toNode(arguments[i]), ref);
+    const parent = this.parentNode;
+    if (!parent || !arguments.length) return;
+    const next = viableSibling(this, arguments, 'nextSibling');
+    parent.insertBefore(nodesToNode(arguments), next);
   };
   Element.prototype.replaceWith = function() {
-    if (!this.parentNode) return;
-    for (let i = 0; i < arguments.length; i++) this.parentNode.insertBefore(toNode(arguments[i]), this);
-    this.remove();
+    const parent = this.parentNode;
+    if (!parent) return;
+    if (!arguments.length) { parent.removeChild(this); return; }
+    const next = viableSibling(this, arguments, 'nextSibling');
+    const node = nodesToNode(arguments);
+    if (this.parentNode === parent) parent.replaceChild(node, this);
+    else parent.insertBefore(node, next);
   };
   Element.prototype.append = function() {
-    for (let i = 0; i < arguments.length; i++) this.appendChild(toNode(arguments[i]));
+    if (arguments.length) this.appendChild(nodesToNode(arguments));
   };
   Element.prototype.prepend = function() {
-    const ref = this.firstChild;
-    for (let i = 0; i < arguments.length; i++) this.insertBefore(toNode(arguments[i]), ref);
+    if (arguments.length) this.insertBefore(nodesToNode(arguments), this.firstChild);
   };
   Element.prototype.replaceChildren = function() {
+    const node = arguments.length ? nodesToNode(arguments) : null;
     while (this.firstChild) this.removeChild(this.firstChild);
-    for (let i = 0; i < arguments.length; i++) this.appendChild(toNode(arguments[i]));
+    if (node) this.appendChild(node);
   };
   // W3C DOM ChildNode mixin on CharacterData (Text, Comment)
   CharacterData.prototype.before = Element.prototype.before;
@@ -8327,34 +8538,35 @@ R"JS(
     return false;
   }
 
-  G.__brwsr_on_mutation = function(type, target, attrName, oldValue, addedNode, removedNode) {
+  G.__brwsr_on_mutation = function(type, target, attrName, oldValue, addedNodes, removedNodes, previousSibling, nextSibling) {
     if (_mutationObservers.size === 0 || !target) return;
     let queued = false;
     for (const obs of _mutationObservers) {
-      let matched = null;
+      let matched = false, wantOld = false;
       for (const reg of obs._targets) {
-        if (reg.target === target || (reg.subtree && _nodeContains(reg.target, target))) {
-          if (type === 'attributes' && reg.attributes) {
-            if (!reg.attributeFilter || reg.attributeFilter.indexOf(attrName) >= 0) { matched = reg; break; }
-          } else if (type === 'childList' && reg.childList) {
-            matched = reg; break;
-          } else if (type === 'characterData' && reg.characterData) {
-            matched = reg; break;
-          }
+        if (reg.target !== target && !(reg.subtree && _nodeContains(reg.target, target))) continue;
+        if (type === 'attributes') {
+          if (!reg.attributes || (reg.attributeFilter && reg.attributeFilter.indexOf(attrName) < 0)) continue;
+          if (reg.attributeOldValue) wantOld = true;
+        } else if (type === 'childList') {
+          if (!reg.childList) continue;
+        } else {
+          if (!reg.characterData) continue;
+          if (reg.characterDataOldValue) wantOld = true;
         }
+        matched = true;
       }
       if (!matched) continue;
       obs._records.push({
         type: type,
         target: target,
-        addedNodes: Array.isArray(addedNode) ? addedNode : (addedNode ? [addedNode] : []),
-        removedNodes: Array.isArray(removedNode) ? removedNode : (removedNode ? [removedNode] : []),
-        previousSibling: null,
-        nextSibling: null,
+        addedNodes: addedNodes || G.__brwsr_empty_node_list(),
+        removedNodes: removedNodes || G.__brwsr_empty_node_list(),
+        previousSibling: previousSibling,
+        nextSibling: nextSibling,
         attributeName: type === 'attributes' ? attrName : null,
         attributeNamespace: null,
-        oldValue: (type === 'attributes' && matched.attributeOldValue) ? oldValue
-                : (type === 'characterData' && matched.characterDataOldValue) ? oldValue : null
+        oldValue: wantOld ? oldValue : null
       });
       queued = true;
     }
@@ -8623,7 +8835,7 @@ R"JS(
       const attr = !!o.attributes || !!o.attributeOldValue || !!o.attributeFilter;
       const ch = !!o.childList;
       const cd = !!o.characterData || !!o.characterDataOldValue;
-      this._targets.push({
+      const reg = {
         target: target,
         attributes: attr,
         childList: ch,
@@ -8631,8 +8843,11 @@ R"JS(
         characterDataOldValue: !!o.characterDataOldValue,
         subtree: !!o.subtree,
         attributeOldValue: !!o.attributeOldValue,
-        attributeFilter: Array.isArray(o.attributeFilter) ? o.attributeFilter : null
-      });
+        attributeFilter: o.attributeFilter ? Array.from(o.attributeFilter, String) : null
+      };
+      // Observing a target again replaces its options
+      const at = this._targets.findIndex(t => t.target === target);
+      if (at >= 0) this._targets[at] = reg; else this._targets.push(reg);
       _mutationObservers.add(this);
       _syncMoFilter();
     }
@@ -14819,6 +15034,25 @@ static std::string resolve_doc_url(DomBridge* br, std::string_view raw) {
     return resolved.valid ? resolved.str() : std::string(raw);
 }
 
+void replace_children_with_text(DomBridge* br, Node* n, const std::string& text) {
+    if (text.empty() && n->children.empty()) return;
+    JSRuntime* r = br->rt;
+    ChildListRecord rec(br, n);
+    rec.removed(child_ptrs(n));
+    Node* enc_sr = find_enclosing_shadow_root(n);
+    const bool had_slot = enc_sr && subtree_has_slot(n);
+    std::vector<Node*> old_ce;
+    detach_and_collect_ce_children(br, n, old_ce);
+    untrack_children(br, n);
+    n->set_text_content(text);
+    mark_dom_mutated(br->doc, n, true, true);
+    rec.added(child_ptrs(n));
+    rec.queue();
+    notify_ce_disconnect_list(br, r, old_ce);
+    if (n->shadow_root) notify_slot_change(br, r, n->shadow_root.get());
+    if (had_slot) notify_slot_change(br, r, enc_sr);
+}
+
 void install_native_dom_prototypes(DomBridge* b, JSObject* node_proto, JSObject* el_proto, JSObject* html_proto) {
     JSRuntime* rt = b->rt;
     auto def_acc = [&](JSObject* obj, const char* name, JSNativeFn get_fn, JSNativeFn set_fn) {
@@ -14895,25 +15129,7 @@ void install_native_dom_prototypes(DomBridge* b, JSObject* node_proto, JSObject*
     auto set_node_val = [](JSRuntime* r, JSVal th, const JSVal* a, u32 argc) -> JSVal {
         Node* n = unwrap_node(r, th);
         if (n && argc > 0 && (n->type == NodeType::Text || n->type == NodeType::Comment)) {
-            std::string old_txt = n->text;
-            n->text = (a[0] == JS_NULL) ? std::string{} : r->toString(a[0]);
-            if (auto* br = get_bridge(r)) {
-                mark_dom_mutated(br->doc, n, old_txt.empty() != n->text.empty(), true);
-                if (mo_matches_mutation(br, n, 4)) {
-                    JSVal fn = get_mo_callback(r, br);
-                    if (isTag(fn, TAG_FUNC)) {
-                        JSVal args[6] = {
-                            fromPtr(TAG_STR, r->newString("characterData")),
-                            th, JS_NULL,
-                            fromPtr(TAG_STR, r->newString(old_txt)),
-                            JS_NULL, JS_NULL
-                        };
-                        GcFrame gf{r->gcTop, args, 6}; r->gcTop = &gf;
-                        r->runFunc(asPtr<JSClosure>(fn), r->globalThisVal, args, 6);
-                        r->gcTop = gf.prev;
-                    }
-                }
-            }
+            change_character_data(get_bridge(r), n, (a[0] == JS_NULL) ? std::string{} : r->toString(a[0]));
         }
         return JS_UNDEF;
     };
@@ -14936,11 +15152,7 @@ void install_native_dom_prototypes(DomBridge* b, JSObject* node_proto, JSObject*
         },
         [](JSRuntime* r, JSVal th, const JSVal* a, u32 argc) -> JSVal {
             if (Node* n = unwrap_node(r, th); n && argc > 0) {
-                std::string val = r->toString(a[0]);
-                if (n->attr("style") != val) {
-                    n->set_attr("style", val);
-                    if (auto* br = get_bridge(r)) mark_dom_mutated(br->doc, n, true, true);
-                }
+                change_attribute(get_bridge(r), n, "style", r->toString(a[0]));
             }
             return JS_UNDEF;
         });
@@ -14999,14 +15211,7 @@ void install_native_dom_prototypes(DomBridge* b, JSObject* node_proto, JSObject*
         },
         [](JSRuntime* r, JSVal th, const JSVal* a, u32 argc) -> JSVal {
             if (Node* n = unwrap_node(r, th); n && argc > 0) {
-                bool had = n->has_attr("id");
-                std::string old_v = had ? std::string(n->attr("id")) : std::string();
-                std::string new_v = r->toString(a[0]);
-                n->set_attr("id", new_v);
-                if (auto* br = get_bridge(r)) {
-                    mark_dom_mutated(br->doc, n, true, true);
-                    notify_ce_attr_changed(br, r, th, n, "id", had, old_v, true, new_v);
-                }
+                change_attribute(get_bridge(r), n, "id", r->toString(a[0]));
             }
             return JS_UNDEF;
         });
@@ -15018,14 +15223,7 @@ void install_native_dom_prototypes(DomBridge* b, JSObject* node_proto, JSObject*
         },
         [](JSRuntime* r, JSVal th, const JSVal* a, u32 argc) -> JSVal {
             if (Node* n = unwrap_node(r, th); n && argc > 0) {
-                bool had = n->has_attr("class");
-                std::string old_v = had ? std::string(n->attr("class")) : std::string();
-                std::string new_v = r->toString(a[0]);
-                n->set_attr("class", new_v);
-                if (auto* br = get_bridge(r)) {
-                    mark_dom_mutated(br->doc, n, true, true);
-                    notify_ce_attr_changed(br, r, th, n, "class", had, old_v, true, new_v);
-                }
+                change_attribute(get_bridge(r), n, "class", r->toString(a[0]));
             }
             return JS_UNDEF;
         });
@@ -15037,39 +15235,11 @@ void install_native_dom_prototypes(DomBridge* b, JSObject* node_proto, JSObject*
         },
         [](JSRuntime* r, JSVal th, const JSVal* a, u32 argc) -> JSVal {
             if (Node* n = unwrap_node(r, th); n && argc > 0) {
-                auto* br = get_bridge(r);
-                if (n->type == NodeType::Text || n->type == NodeType::Comment) {
-                    std::string old_txt = n->text;
-                    n->text = (a[0] == JS_NULL) ? std::string{} : r->toString(a[0]);
-                    if (br) {
-                        mark_dom_mutated(br->doc, n, old_txt.empty() != n->text.empty(), true);
-                        if (mo_matches_mutation(br, n, 4)) {
-                            JSVal fn = get_mo_callback(r, br);
-                            if (isTag(fn, TAG_FUNC)) {
-                                JSVal args[6] = {
-                                    fromPtr(TAG_STR, r->newString("characterData")),
-                                    th, JS_NULL,
-                                    fromPtr(TAG_STR, r->newString(old_txt)),
-                                    JS_NULL, JS_NULL
-                                };
-                                GcFrame gf{r->gcTop, args, 6}; r->gcTop = &gf;
-                                r->runFunc(asPtr<JSClosure>(fn), r->globalThisVal, args, 6);
-                                r->gcTop = gf.prev;
-                            }
-                        }
-                    }
-                    return JS_UNDEF;
-                }
-                Node* enc_sr = find_enclosing_shadow_root(n);
-                bool had_slot = enc_sr && subtree_has_slot(n);
-                std::vector<Node*> old_ce;
-                detach_and_collect_ce_children(br, n, old_ce);
-                untrack_children(br, n);
-                n->set_text_content(a[0] == JS_NULL ? std::string{} : r->toString(a[0]));
-                if (br) mark_dom_mutated(br->doc, n, true, true);
-                notify_ce_disconnect_list(br, r, old_ce);
-                if (n->shadow_root) notify_slot_change(br, r, n->shadow_root.get());
-                if (had_slot) notify_slot_change(br, r, enc_sr);
+                std::string text = (a[0] == JS_NULL) ? std::string{} : r->toString(a[0]);
+                if (n->type == NodeType::Text || n->type == NodeType::Comment)
+                    change_character_data(get_bridge(r), n, std::move(text));
+                else
+                    replace_children_with_text(get_bridge(r), n, text);
             }
             return JS_UNDEF;
         });
@@ -15081,39 +15251,11 @@ void install_native_dom_prototypes(DomBridge* b, JSObject* node_proto, JSObject*
         },
         [](JSRuntime* r, JSVal th, const JSVal* a, u32 argc) -> JSVal {
             if (Node* n = unwrap_node(r, th); n && argc > 0) {
-                auto* br = get_bridge(r);
-                if (n->type == NodeType::Text || n->type == NodeType::Comment) {
-                    std::string old_txt = n->text;
-                    n->text = (a[0] == JS_NULL) ? std::string{} : r->toString(a[0]);
-                    if (br) {
-                        mark_dom_mutated(br->doc, n, old_txt.empty() != n->text.empty(), true);
-                        if (mo_matches_mutation(br, n, 4)) {
-                            JSVal fn = get_mo_callback(r, br);
-                            if (isTag(fn, TAG_FUNC)) {
-                                JSVal args[6] = {
-                                    fromPtr(TAG_STR, r->newString("characterData")),
-                                    th, JS_NULL,
-                                    fromPtr(TAG_STR, r->newString(old_txt)),
-                                    JS_NULL, JS_NULL
-                                };
-                                GcFrame gf{r->gcTop, args, 6}; r->gcTop = &gf;
-                                r->runFunc(asPtr<JSClosure>(fn), r->globalThisVal, args, 6);
-                                r->gcTop = gf.prev;
-                            }
-                        }
-                    }
-                    return JS_UNDEF;
-                }
-                Node* enc_sr = find_enclosing_shadow_root(n);
-                bool had_slot = enc_sr && subtree_has_slot(n);
-                std::vector<Node*> old_ce;
-                detach_and_collect_ce_children(br, n, old_ce);
-                untrack_children(br, n);
-                n->set_text_content(a[0] == JS_NULL ? std::string{} : r->toString(a[0]));
-                if (br) mark_dom_mutated(br->doc, n, true, true);
-                notify_ce_disconnect_list(br, r, old_ce);
-                if (n->shadow_root) notify_slot_change(br, r, n->shadow_root.get());
-                if (had_slot) notify_slot_change(br, r, enc_sr);
+                std::string text = (a[0] == JS_NULL) ? std::string{} : r->toString(a[0]);
+                if (n->type == NodeType::Text || n->type == NodeType::Comment)
+                    change_character_data(get_bridge(r), n, std::move(text));
+                else
+                    replace_children_with_text(get_bridge(r), n, text);
             }
             return JS_UNDEF;
         });
@@ -15133,13 +15275,19 @@ void install_native_dom_prototypes(DomBridge* b, JSObject* node_proto, JSObject*
                     if (!n->template_content) n->template_content = br->doc->create_element("#document-fragment");
                     n = n->template_content.get();
                 }
+                const std::string html = r->toString(a[0]);
+                if (html.empty() && n->children.empty()) return JS_UNDEF;
+                ChildListRecord rec(br, n);
+                rec.removed(child_ptrs(n));
                 Node* enc_sr = is_template ? nullptr : find_enclosing_shadow_root(n);
                 bool had_slot = enc_sr && subtree_has_slot(n);
                 bool was_connected = !is_template && is_connected_node(br->doc->root.get(), n);
                 std::vector<Node*> old_ce;
                 if (was_connected) detach_and_collect_ce_children(br, n, old_ce);
                 untrack_children(br, n);
-                parse_html_fragment(*br->doc, n, r->toString(a[0]));
+                parse_html_fragment(*br->doc, n, html);
+                rec.added(child_ptrs(n));
+                rec.queue();
                 notify_ce_disconnect_list(br, r, old_ce);
                 if (!is_template && br->has_custom_elements) {
                     std::vector<Node*> new_ce;
@@ -15175,14 +15323,7 @@ void install_native_dom_prototypes(DomBridge* b, JSObject* node_proto, JSObject*
         [](JSRuntime* r, JSVal th, const JSVal* a, u32 argc) -> JSVal {
             Node* n = unwrap_node(r, th);
             if (!n || !n->is_element() || n->tag == "template" || argc == 0) return JS_UNDEF;
-            bool had = n->has_attr("content");
-            std::string old_v = had ? std::string(n->attr("content")) : std::string();
-            std::string new_v = r->toString(a[0]);
-            n->set_attr("content", new_v);
-            if (auto* br = get_bridge(r)) {
-                mark_dom_mutated(br->doc, n, false, false);
-                notify_ce_attr_changed(br, r, th, n, "content", had, old_v, true, new_v);
-            }
+            change_attribute(get_bridge(r), n, "content", r->toString(a[0]), false, false);
             return JS_UNDEF;
         });
 
@@ -15214,12 +15355,13 @@ void install_native_dom_prototypes(DomBridge* b, JSObject* node_proto, JSObject*
                     if (subtree_has_custom_tag(ch.get(), br->doc)) new_ce.push_back(ch.get());
                 }
             }
+            ChildListRecord rec(br, parent);
+            rec.removed({n});
+            const std::vector<Node*> added = child_ptrs(tmp.get());
             parent->insert_children_before(pos, tmp->children.take_all());
-            if (auto owned = parent->remove_child(n)) {
-                uint32_t nid = owned->id;
-                br->detached_nodes[nid] = std::move(owned);
-            }
-            mark_dom_mutated(br->doc, parent, true, true);
+            detach_to_bridge(br, n);
+            rec.added(added);
+            rec.queue();
             if (old_has_ce) notify_ce_disconnect(br, r, wrap_node(br, n));
             notify_ce_upgrade_list(br, r, new_ce, was_connected);
             if (parent->shadow_root) notify_slot_change(br, r, parent->shadow_root.get());
@@ -15235,17 +15377,8 @@ void install_native_dom_prototypes(DomBridge* b, JSObject* node_proto, JSObject*
             return fromPtr(TAG_STR, n ? r->newString(n->attr(ATTR)) : r->emptyStr);                    \
         },                                                                                             \
         [](JSRuntime* r, JSVal th, const JSVal* a, u32 argc) -> JSVal {                                \
-            if (Node* n = unwrap_node(r, th); n && argc > 0) {                                         \
-                bool had = n->has_attr(ATTR);                                                          \
-                std::string old_v = had ? std::string(n->attr(ATTR)) : std::string();                  \
-                std::string new_v = r->toString(a[0]);                                                 \
-                n->set_attr(ATTR, new_v);                                                              \
-                if (auto* br = get_bridge(r)) {                                                        \
-                    mark_dom_mutated(br->doc, n, true, true);                                          \
-                    notify_ce_attr_changed(br, r, th, n, ATTR, had, old_v, true, new_v);               \
-                    notify_attr_slot_change(br, r, n, ATTR, !had || old_v != new_v);                   \
-                }                                                                                      \
-            }                                                                                          \
+            if (Node* n = unwrap_node(r, th); n && argc > 0)                                           \
+                change_attribute(get_bridge(r), n, ATTR, r->toString(a[0]));                           \
             return JS_UNDEF;                                                                           \
         })
 
@@ -15260,12 +15393,14 @@ void install_native_dom_prototypes(DomBridge* b, JSObject* node_proto, JSObject*
         [](JSRuntime* r, JSVal th, const JSVal* a, u32 argc) -> JSVal {
             if (Node* n = unwrap_node(r, th); n && argc > 0) {
                 std::string s = r->toString(a[0]);
+                auto* br = get_bridge(r);
                 if (n->tag == "input" || n->tag == "textarea" || n->tag == "select") {
+                    const bool same = n->tag != "select" && n->get_control_value() == s;
                     n->set_control_value(s);
+                    if (!same) mark_dom_mutated(br->doc, n, true, true);
                 } else {
-                    n->set_attr("value", s);
+                    change_attribute(br, n, "value", s);
                 }
-                if (auto* br = get_bridge(r)) mark_dom_mutated(br->doc, n, true, true);
             }
             return JS_UNDEF;
         });
@@ -15280,9 +15415,8 @@ void install_native_dom_prototypes(DomBridge* b, JSObject* node_proto, JSObject*
         [](JSRuntime* r, JSVal th, const JSVal* a, u32 argc) -> JSVal {
             if (Node* n = unwrap_node(r, th); n && argc > 0) {
                 std::string s = r->toString(a[0]);
-                if (n->tag == "textarea") n->set_text_content(s);
-                else n->set_attr("value", s);
-                if (auto* br = get_bridge(r)) mark_dom_mutated(br->doc, n, true, true);
+                if (n->tag == "textarea") replace_children_with_text(get_bridge(r), n, s);
+                else change_attribute(get_bridge(r), n, "value", s);
             }
             return JS_UNDEF;
         });
@@ -15348,17 +15482,8 @@ void install_native_dom_prototypes(DomBridge* b, JSObject* node_proto, JSObject*
             return fromPtr(TAG_STR, r->newString(resolve_doc_url(get_bridge(r), raw)));                \
         },                                                                                             \
         [](JSRuntime* r, JSVal th, const JSVal* a, u32 argc) -> JSVal {                                \
-            if (Node* n = unwrap_node(r, th); n && argc > 0) {                                         \
-                bool had = n->has_attr(ATTR);                                                          \
-                std::string old_v = had ? std::string(n->attr(ATTR)) : std::string();                  \
-                std::string new_v = r->toString(a[0]);                                                 \
-                n->set_attr(ATTR, new_v);                                                              \
-                if (auto* br = get_bridge(r)) {                                                        \
-                    mark_dom_mutated(br->doc, n, true, true);                                          \
-                    notify_ce_attr_changed(br, r, th, n, ATTR, had, old_v, true, new_v);               \
-                    notify_attr_slot_change(br, r, n, ATTR, !had || old_v != new_v);                   \
-                }                                                                                      \
-            }                                                                                          \
+            if (Node* n = unwrap_node(r, th); n && argc > 0)                                           \
+                change_attribute(get_bridge(r), n, ATTR, r->toString(a[0]));                           \
             return JS_UNDEF;                                                                           \
         })
 
@@ -15409,17 +15534,9 @@ void install_native_dom_prototypes(DomBridge* b, JSObject* node_proto, JSObject*
             return (n && n->has_attr(ATTR)) ? JS_TRUE : JS_FALSE;                                      \
         },                                                                                             \
         [](JSRuntime* r, JSVal th, const JSVal* a, u32 argc) -> JSVal {                                \
-            if (Node* n = unwrap_node(r, th); n && argc > 0) {                                         \
-                bool had = n->has_attr(ATTR);                                                          \
-                std::string old_v = had ? std::string(n->attr(ATTR)) : std::string();                  \
-                bool want = isTruthy(a[0]);                                                            \
-                if (want) n->set_attr(ATTR, "");                                                       \
-                else n->remove_attr(ATTR);                                                             \
-                if (auto* br = get_bridge(r)) {                                                        \
-                    mark_dom_mutated(br->doc, n, true, true);                                          \
-                    notify_ce_attr_changed(br, r, th, n, ATTR, had, old_v, want, "");                  \
-                }                                                                                      \
-            }                                                                                          \
+            if (Node* n = unwrap_node(r, th); n && argc > 0)                                           \
+                change_attribute(get_bridge(r), n, ATTR,                                               \
+                                 isTruthy(a[0]) ? std::optional<std::string_view>("") : std::nullopt); \
             return JS_UNDEF;                                                                           \
         })
 
@@ -15431,8 +15548,9 @@ void install_native_dom_prototypes(DomBridge* b, JSObject* node_proto, JSObject*
         },
         [](JSRuntime* r, JSVal th, const JSVal* a, u32 argc) -> JSVal {
             if (Node* n = unwrap_node(r, th); n && argc > 0) {
+                const bool before = n->is_checked();
                 n->set_checked(isTruthy(a[0]));
-                if (auto* br = get_bridge(r)) mark_dom_mutated(br->doc, n, true, true);
+                if (n->is_checked() != before) mark_dom_mutated(get_bridge(r)->doc, n, true, true);
             }
             return JS_UNDEF;
         });
@@ -15456,8 +15574,7 @@ void install_native_dom_prototypes(DomBridge* b, JSObject* node_proto, JSObject*
         },
         [](JSRuntime* r, JSVal th, const JSVal* a, u32 argc) -> JSVal {
             if (Node* n = unwrap_node(r, th); n && argc > 0) {
-                n->set_attr("tabindex", std::to_string(static_cast<int>(toNumber(a[0]))));
-                if (auto* br = get_bridge(r)) mark_dom_mutated(br->doc, n, true, false);
+                change_attribute(get_bridge(r), n, "tabindex", std::to_string(static_cast<int>(toNumber(a[0]))), true, false);
             }
             return JS_UNDEF;
         });
@@ -15618,43 +15735,7 @@ void install_native_dom_prototypes(DomBridge* b, JSObject* node_proto, JSObject*
         if (n && argc >= 2) {
             std::string k = r->toString(a[0]);
             std::string new_v = r->toString(a[1]);
-            bool had = n->has_attr(k);
-            std::string old_v = had ? std::string(n->attr(k)) : std::string();
-            n->set_attr(k, new_v);
-            if (auto* br = get_bridge(r)) {
-                if (ascii_ieq(k, "nonce")) br->crypto_nonces[n->id] = new_v;
-                if (n->is_element() && n->tag == "canvas" && (k == "width" || k == "height")) {
-                    auto wit = br->webgl_contexts.find(n->id);
-                    if (wit != br->webgl_contexts.end() && wit->second) {
-                        int cw = 300, ch = 150;
-                        if (n->has_attr("width")) { int v = std::atoi(std::string(n->attr("width")).c_str()); if (v > 0) cw = std::clamp(v, 1, 4096); }
-                        if (n->has_attr("height")) { int v = std::atoi(std::string(n->attr("height")).c_str()); if (v > 0) ch = std::clamp(v, 1, 4096); }
-                        if (wit->second->width() != cw || wit->second->height() != ch) {
-                            wit->second->resize(cw, ch);
-                            n->media_image = wit->second->image();
-                            br->dirty_webgl_nodes.erase(n->id);
-                        }
-                    }
-                }
-                mark_dom_mutated(br->doc, n, true, true);
-                if (mo_matches_mutation(br, n, 1)) {
-                    JSVal fn = get_mo_callback(r, br);
-                    if (isTag(fn, TAG_FUNC)) {
-                        JSVal args[6] = {
-                            fromPtr(TAG_STR, r->newString("attributes")),
-                            th,
-                            fromPtr(TAG_STR, r->newString(k)),
-                            had ? fromPtr(TAG_STR, r->newString(old_v)) : JS_NULL,
-                            JS_NULL, JS_NULL
-                        };
-                        GcFrame gf{r->gcTop, args, 6}; r->gcTop = &gf;
-                        r->runFunc(asPtr<JSClosure>(fn), r->globalThisVal, args, 6);
-                        r->gcTop = gf.prev;
-                    }
-                }
-                notify_ce_attr_changed(br, r, th, n, k, had, old_v, true, new_v);
-                notify_attr_slot_change(br, r, n, k, !had || old_v != new_v);
-            }
+            change_attribute(get_bridge(r), n, k, new_v);
         }
         return JS_UNDEF;
     }, "setAttribute"));
@@ -15662,33 +15743,7 @@ void install_native_dom_prototypes(DomBridge* b, JSObject* node_proto, JSObject*
     rt->setObjProp(el_proto, rt->internProp("removeAttribute"), make_native_fn(rt, [](JSRuntime* r, JSVal th, const JSVal* a, u32 argc) -> JSVal {
         Node* n = unwrap_node(r, th);
         if (n && argc >= 1) {
-            std::string k = r->toString(a[0]);
-            bool had = n->has_attr(k);
-            std::string old_v = had ? std::string(n->attr(k)) : std::string();
-            n->remove_attr(k);
-            if (auto* br = get_bridge(r)) {
-                if (ascii_ieq(k, "nonce")) br->crypto_nonces[n->id].clear();
-                mark_dom_mutated(br->doc, n, true, true);
-                if (had && mo_matches_mutation(br, n, 1)) {
-                    JSVal fn = get_mo_callback(r, br);
-                    if (isTag(fn, TAG_FUNC)) {
-                        JSVal args[6] = {
-                            fromPtr(TAG_STR, r->newString("attributes")),
-                            th,
-                            fromPtr(TAG_STR, r->newString(k)),
-                            fromPtr(TAG_STR, r->newString(old_v)),
-                            JS_NULL, JS_NULL
-                        };
-                        GcFrame gf{r->gcTop, args, 6}; r->gcTop = &gf;
-                        r->runFunc(asPtr<JSClosure>(fn), r->globalThisVal, args, 6);
-                        r->gcTop = gf.prev;
-                    }
-                }
-                if (had) {
-                    notify_ce_attr_changed(br, r, th, n, k, true, old_v, false, "");
-                    notify_attr_slot_change(br, r, n, k, true);
-                }
-            }
+            change_attribute(get_bridge(r), n, r->toString(a[0]), std::nullopt);
         }
         return JS_UNDEF;
     }, "removeAttribute"));
@@ -15709,21 +15764,9 @@ void install_native_dom_prototypes(DomBridge* b, JSObject* node_proto, JSObject*
         if (!n || argc == 0) return JS_FALSE;
         std::string k = r->toString(a[0]);
         bool present = n->has_attr(k);
-        std::string old_v = present ? std::string(n->attr(k)) : std::string();
         bool want = (argc >= 2 && a[1] != JS_UNDEF) ? isTruthy(a[1]) : !present;
-        if (want) { if (!present) n->set_attr(k, ""); }
-        else { if (present) n->remove_attr(k); }
-        if (auto* br = get_bridge(r)) {
-            if (ascii_ieq(k, "nonce") && (want != present)) br->crypto_nonces[n->id].clear();
-            mark_dom_mutated(br->doc, n, true, true);
-            if (want && !present) {
-                notify_ce_attr_changed(br, r, th, n, k, false, "", true, "");
-                notify_attr_slot_change(br, r, n, k, true);
-            } else if (!want && present) {
-                notify_ce_attr_changed(br, r, th, n, k, true, old_v, false, "");
-                notify_attr_slot_change(br, r, n, k, true);
-            }
-        }
+        if (want != present)
+            change_attribute(get_bridge(r), n, k, want ? std::optional<std::string_view>("") : std::nullopt);
         return want ? JS_TRUE : JS_FALSE;
     }, "toggleAttribute"));
 
@@ -15761,37 +15804,10 @@ void install_native_dom_prototypes(DomBridge* b, JSObject* node_proto, JSObject*
                 inserted_ce.push_back(child);
             }
         }
-        const bool mo_match = mo_matches_mutation(br, parent, 2);
-        std::vector<Node*> mo_frag_children;
-        if (was_frag && mo_match) {
-            mo_frag_children.reserve(child->children.size());
-            for (const auto& ch : child->children) mo_frag_children.push_back(ch.get());
-        }
-        bool ok = insert_node_before(br, parent, child, nullptr);
+        bool ok = insert_node_notify(br, parent, child, nullptr);
         JSVal ret = a[0];
         GcFrame gf_ret{r->gcTop, &ret, 1};
         r->gcTop = &gf_ret;
-        if (ok && mo_match && (!was_frag || !mo_frag_children.empty())) {
-            JSVal fn = get_mo_callback(r, br);
-            if (isTag(fn, TAG_FUNC)) {
-                JSVal added_arg = ret;
-                if (was_frag) {
-                    JSArray* arr = r->newArray(static_cast<u32>(mo_frag_children.size()));
-                    JSVal aroot = fromPtr(TAG_ARR, arr);
-                    GcFrame gfa{r->gcTop, &aroot, 1}; r->gcTop = &gfa;
-                    for (size_t i = 0; i < mo_frag_children.size(); ++i)
-                        arr->data[i] = wrap_node(br, mo_frag_children[i]);
-                    arr->len = static_cast<u32>(mo_frag_children.size());
-                    arr->flags |= ARR_HAS_HEAP;
-                    r->gcTop = gfa.prev;
-                    added_arg = aroot;
-                }
-                JSVal args[6] = { fromPtr(TAG_STR, r->newString("childList")), th, JS_NULL, JS_NULL, added_arg, JS_NULL };
-                GcFrame gf{r->gcTop, args, 6}; r->gcTop = &gf;
-                r->runFunc(asPtr<JSClosure>(fn), r->globalThisVal, args, 6);
-                r->gcTop = gf.prev;
-            }
-        }
         if (ok) {
             if (old_parent && old_parent != parent && old_parent->shadow_root)
                 notify_slot_change(br, r, old_parent->shadow_root.get());
@@ -15836,37 +15852,10 @@ void install_native_dom_prototypes(DomBridge* b, JSObject* node_proto, JSObject*
                 inserted_ce.push_back(child);
             }
         }
-        const bool mo_match = (child != ref) && mo_matches_mutation(br, parent, 2);
-        std::vector<Node*> mo_frag_children;
-        if (was_frag && mo_match) {
-            mo_frag_children.reserve(child->children.size());
-            for (const auto& ch : child->children) mo_frag_children.push_back(ch.get());
-        }
-        bool ok = insert_node_before(br, parent, child, ref);
+        bool ok = insert_node_notify(br, parent, child, ref);
         JSVal ret = a[0];
         GcFrame gf_ret{r->gcTop, &ret, 1};
         r->gcTop = &gf_ret;
-        if (ok && mo_match && (!was_frag || !mo_frag_children.empty())) {
-            JSVal fn = get_mo_callback(r, br);
-            if (isTag(fn, TAG_FUNC)) {
-                JSVal added_arg = ret;
-                if (was_frag) {
-                    JSArray* arr = r->newArray(static_cast<u32>(mo_frag_children.size()));
-                    JSVal aroot = fromPtr(TAG_ARR, arr);
-                    GcFrame gfa{r->gcTop, &aroot, 1}; r->gcTop = &gfa;
-                    for (size_t i = 0; i < mo_frag_children.size(); ++i)
-                        arr->data[i] = wrap_node(br, mo_frag_children[i]);
-                    arr->len = static_cast<u32>(mo_frag_children.size());
-                    arr->flags |= ARR_HAS_HEAP;
-                    r->gcTop = gfa.prev;
-                    added_arg = aroot;
-                }
-                JSVal args[6] = { fromPtr(TAG_STR, r->newString("childList")), th, JS_NULL, JS_NULL, added_arg, JS_NULL };
-                GcFrame gf{r->gcTop, args, 6}; r->gcTop = &gf;
-                r->runFunc(asPtr<JSClosure>(fn), r->globalThisVal, args, 6);
-                r->gcTop = gf.prev;
-            }
-        }
         if (ok && child != ref) {
             if (old_parent && old_parent != parent && old_parent->shadow_root)
                 notify_slot_change(br, r, old_parent->shadow_root.get());
@@ -15896,22 +15885,10 @@ void install_native_dom_prototypes(DomBridge* b, JSObject* node_proto, JSObject*
             bool was_connected_ce = br->has_custom_elements && br->doc &&
                                     is_connected_node(br->doc->root.get(), child) &&
                                     subtree_has_custom_tag(child, br->doc);
-            if (auto owned = parent->remove_child(child)) {
-                uint32_t cid = owned->id;
-                br->detached_nodes[cid] = std::move(owned);
-                mark_dom_mutated(br->doc, parent, true, true);
+            if (child->parent == parent && remove_node_notify(br, child)) {
                 JSVal ret = a[0];
                 GcFrame gf_ret{r->gcTop, &ret, 1};
                 r->gcTop = &gf_ret;
-                if (mo_matches_mutation(br, parent, 2)) {
-                    JSVal fn = get_mo_callback(r, br);
-                    if (isTag(fn, TAG_FUNC)) {
-                        JSVal args[6] = { fromPtr(TAG_STR, r->newString("childList")), th, JS_NULL, JS_NULL, JS_NULL, ret };
-                        GcFrame gf{r->gcTop, args, 6}; r->gcTop = &gf;
-                        r->runFunc(asPtr<JSClosure>(fn), r->globalThisVal, args, 6);
-                        r->gcTop = gf.prev;
-                    }
-                }
                 if (parent->shadow_root) notify_slot_change(br, r, parent->shadow_root.get());
                 if (removed_slot) notify_slot_change(br, r, enc_sr);
                 if (was_connected_ce) notify_ce_disconnect(br, r, ret);
@@ -15949,12 +15926,7 @@ void install_native_dom_prototypes(DomBridge* b, JSObject* node_proto, JSObject*
                 inserted_ce.push_back(nw);
             }
         }
-        if (!insert_node_before(br, parent, nw, old)) return JS_NULL;
-        if (auto owned = parent->remove_child(old)) {
-            uint32_t oid = owned->id;
-            br->detached_nodes[oid] = std::move(owned);
-            mark_dom_mutated(br->doc, parent, true, true);
-        }
+        if (!insert_node_notify(br, parent, nw, old, old)) return JS_NULL;
         JSVal roots[2] = { a[1], a[0] };
         GcFrame gf_ret{r->gcTop, roots, 2};
         r->gcTop = &gf_ret;
@@ -15986,10 +15958,7 @@ void install_native_dom_prototypes(DomBridge* b, JSObject* node_proto, JSObject*
             bool was_connected_ce = br->has_custom_elements && br->doc &&
                                     is_connected_node(br->doc->root.get(), n) &&
                                     subtree_has_custom_tag(n, br->doc);
-            if (auto owned = old_parent->remove_child(n)) {
-                uint32_t nid = owned->id;
-                br->detached_nodes[nid] = std::move(owned);
-                mark_dom_mutated(br->doc, old_parent, true, true);
+            if (remove_node_notify(br, n)) {
                 if (old_parent->shadow_root) notify_slot_change(br, r, old_parent->shadow_root.get());
                 if (removed_slot) notify_slot_change(br, r, enc_sr);
                 if (was_connected_ce) notify_ce_disconnect(br, r, th);
@@ -18093,6 +18062,11 @@ void init_dom_bindings(DomBridge* b) {
         auto* br = get_bridge(r);
         return (br && argc > 0) ? compile_inline_handler(br, r->toString(a[0])) : JS_NULL;
     }, "__brwsr_inline_handler");
+
+    rt->globals[rt->internGlobal("__brwsr_empty_node_list")] = make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal*, u32) -> JSVal {
+        auto* br = get_bridge(r);
+        return br ? wrap_node_list(br, {}) : JS_NULL;
+    }, "__brwsr_empty_node_list");
 
     rt->globals[rt->internGlobal("__brwsr_set_mo_active")] = make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
         if (auto* br = get_bridge(r)) {

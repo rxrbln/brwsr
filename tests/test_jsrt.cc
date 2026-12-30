@@ -104,8 +104,74 @@ void test_event_dispatch() {
                    "const first = run(1); return run(200) < first * 100; })()", "true"));
 }
 
+void test_dom_writes() {
+    Page p("<html><body><div id=a class='x y' title=t><p id=p>one<b id=b>two</b>three</p></div><input id=i value=v>"
+           "<iframe id=f></iframe></body></html>");
+    // log(fn) runs fn and returns the records of one observer on #a as text
+    CHECK(p.expect("var $ = i => document.getElementById(i), a = $('a'), pp = $('p'), b = $('b');"
+                   "var nm = n => n === null ? '-' : n.nodeType === 3 ? JSON.stringify(n.data) : n.id || n.nodeName;"
+                   "var show = r => r.type === 'childList'"
+                   "  ? nm(r.target) + '+[' + Array.from(r.addedNodes, nm) + ']-[' + Array.from(r.removedNodes, nm) + ']<' + nm(r.previousSibling) + '>' + nm(r.nextSibling)"
+                   "  : r.type === 'attributes' ? nm(r.target) + '.' + r.attributeName + ':' + r.oldValue : nm(r.target) + '~' + r.oldValue;"
+                   "var mo = new MutationObserver(() => {});"
+                   "mo.observe(a, { attributes: true, attributeOldValue: true, childList: true, characterData: true, characterDataOldValue: true, subtree: true });"
+                   "var log = fn => { mo.takeRecords(); fn(); return mo.takeRecords().map(show).join(' '); }; 1", "1"));
+
+    // Every attribute setter reports the attribute and its old value
+    CHECK(p.expect("log(() => { a.className = 'z'; a.title = 'u'; a.hidden = true; a.hidden = false; a.classList.add('k'); a.classList.toggle('z');"
+                   "a.classList.replace('k', 'm'); a.classList.remove('m'); })",
+                   "a.class:x y a.title:t a.hidden:null a.hidden: a.class:z a.class:z k a.class:k a.class:m"));
+    CHECK(p.expect("log(() => { a.dataset.fooBar = 1; delete a.dataset.fooBar; delete a.dataset.nope; a.style.color = 'red'; a.style.cssText = 'top:0';"
+                   "a.toggleAttribute('open'); a.toggleAttribute('open'); a.tabIndex = 3; b.id = 'b2'; b.id = 'b'; a.lang = 'en'; })",
+                   "a.data-foo-bar:null a.data-foo-bar:1 a.style:null a.style:color:red; a.open:null a.open: a.tabindex:null b.id:b b.id:b2 a.lang:null"));
+    // Writes without an effect: no record for absent or unchanged tokens, a record with the same value for assignments
+    CHECK(p.expect("log(() => { a.removeAttribute('nope'); a.hidden = false; a.classList.toggle('q', false); a.className = ''; })", "a.class:"));
+    CHECK(p.expect("a.className = ' x  y x '; a.classList.add('y', 'w'); a.className", "x y w"));
+    CHECK(p.expect("a.className = 'a b c'; a.classList.replace('c', 'a'); a.className", "a b"));
+
+    // Child list changes carry nodes and siblings
+    CHECK(p.expect("log(() => pp.appendChild(document.createElement('i')))", "p+[I]-[]<\"three\">-"));
+    CHECK(p.expect("log(() => pp.insertBefore(document.createElement('u'), b))", "p+[U]-[]<\"one\">b"));
+    CHECK(p.expect("log(() => pp.replaceChild(document.createElement('s'), pp.childNodes[1]))", "p+[S]-[U]<\"one\">b"));
+    CHECK(p.expect("log(() => pp.childNodes[1].remove())", "p+[]-[S]<\"one\">b"));
+    CHECK(p.expect("log(() => a.appendChild(b))", "p+[]-[b]<\"one\">\"three\" a+[b]-[]<p>-"));
+    CHECK(p.expect("log(() => { a.appendChild(b); a.insertBefore(pp, b); })", ""));
+    CHECK(p.expect("log(() => { pp.textContent = 'new'; pp.firstChild.data = 'v2'; pp.firstChild.nodeValue = 'v3'; })",
+                   "p+[\"v3\"]-[\"one\",\"three\",I]<->- \"v3\"~new \"v3\"~v2"));
+    CHECK(p.expect("log(() => { pp.innerHTML = '<i id=n1></i>t'; pp.innerHTML = ''; pp.innerHTML = ''; pp.textContent = ''; })",
+                   "p+[n1,\"t\"]-[\"v3\"]<->- p+[]-[n1,\"t\"]<->-"));
+    CHECK(p.expect("log(() => { b.outerHTML = '<q id=q1></q><q id=q2></q>'; })", "a+[q1,q2]-[b]<p>-"));
+    CHECK(p.expect("log(() => { $('q1').after('s', document.createElement('hr')); $('q2').replaceWith('e'); })",
+                   "a+[\"s\",HR]-[]<q1>q2 a+[\"e\"]-[q2]<HR>-"));
+    CHECK(p.expect("(() => { const f = document.createDocumentFragment(); f.append('1', '2'); return log(() => pp.appendChild(f)); })()",
+                   "p+[\"1\",\"2\"]-[]<->-"));
+
+    // One record per observer, with the options of every matching registration
+    CHECK(p.expect("(() => { const m = new MutationObserver(() => {}); m.observe(a, { attributes: true, subtree: true });"
+                   "m.observe(pp, { attributeFilter: ['class'], attributeOldValue: true }); pp.className = 'one'; pp.className = 'two'; pp.title = 'x';"
+                   "const r = m.takeRecords().map(show).join(' '); m.observe(a, { childList: true }); a.title = 'zz'; return r + '|' + m.takeRecords().length; })()",
+                   "p.class:null p.class:one p.title:null|0"));
+
+    // Writes which change nothing leave style and layout clean, writes which do still mark them
+    p.eval("mo.disconnect(); a.setAttribute('class', 'on'); a.hidden = false; a.style.color = 'red'; $('i').value = 'typed'; 1");
+    auto dirty_after = [&](const char* code) {
+        p.doc->dirty_style = p.doc->dirty_layout = p.doc->dirty_paint = p.doc->has_subtree_dirty_style = false;
+        p.eval(code);
+        return p.doc->dirty_style || p.doc->dirty_layout || p.doc->dirty_paint || p.doc->has_subtree_dirty_style;
+    };
+    for (const char* code : { "a.className = 'on'", "a.classList.add('on')", "a.classList.remove('off')", "a.classList.toggle('on', true)",
+                              "a.hidden = false", "a.setAttribute('class', 'on')", "a.removeAttribute('nope')", "a.style.color = 'red'",
+                              "a.toggleAttribute('nope', false)", "a.title = a.title", "$('i').value = 'typed'", "$('i').checked = false",
+                              "a.appendChild(a.lastChild)" })
+        if (dirty_after(code)) CHECK(!code); else CHECK(code);
+    for (const char* code : { "a.className = 'off'", "a.classList.add('on')", "a.hidden = true", "a.removeAttribute('hidden')", "a.style.color = 'blue'",
+                              "$('i').value = 'more'", "$('i').checked = true", "a.appendChild(a.firstChild)", "$('f').src = $('f').src" })
+        if (dirty_after(code)) CHECK(code); else CHECK(!code);
+}
+
 } // namespace
 
 void run_jsrt_tests() {
     test_event_dispatch();
+    test_dom_writes();
 }
