@@ -2446,7 +2446,7 @@ std::vector<Declaration> parse_inline_style(std::string_view decls, bool drop_un
                 val = trim_view(val.substr(0, val.size() - 10));
             }
         }
-        if (!val.empty()) {
+        if (!val.empty() || pid == PropId::Custom) { // `--x:;` declares an empty value
             out.push_back({std::string(prop_sv), std::string(val), imp, pid});
         }
     }

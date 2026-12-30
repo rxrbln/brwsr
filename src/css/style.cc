@@ -499,13 +499,49 @@ std::string extract_css_url(std::string_view val) {
     return unescape_css_string(trim_view(val.substr(s, e - s)));
 }
 
-std::vector<GridTrack> parse_grid_tracks(std::string_view raw, float font_px, float root_px, float vw, float vh) {
-    std::vector<GridTrack> tracks;
+bool parse_strict_int(std::string_view s, int& out) {
+    s = trim_view(s);
+    if (s.empty()) return false;
+    char stack_buf[64];
+    char* end = nullptr;
+    long v = 0;
+    if (s.size() < sizeof(stack_buf)) {
+        std::memcpy(stack_buf, s.data(), s.size());
+        stack_buf[s.size()] = '\0';
+        v = std::strtol(stack_buf, &end, 10);
+        if (end == stack_buf || *end != '\0') return false;
+    } else {
+        std::string tmp(s);
+        v = std::strtol(tmp.c_str(), &end, 10);
+        if (end == tmp.c_str() || *end != '\0') return false;
+    }
+    out = static_cast<int>(v);
+    return true;
+}
+
+// Memory that expanding var() and repeat() may add during one restyle, beyond the size of the CSS itself.
+struct ExpansionBudget {
+    size_t bytes = 64u << 20;
+    bool take(size_t n) {
+        if (n > bytes) return false;
+        bytes -= n;
+        return true;
+    }
+};
+
+// Tracks per declaration that repeat() may produce; the count is clamped (CSS Grid L1 §7.2.3.4).
+constexpr size_t kMaxRepeatTracks = 10000;
+
+// Returns false when the list is invalid, e.g. for a repeat() inside of repeat().
+bool parse_grid_tracks(std::string_view raw, float font_px, float root_px, float vw, float vh,
+                       ExpansionBudget* budget, std::vector<GridTrack>& tracks, bool in_repeat = false) {
+    tracks.clear();
     size_t i = 0, n = raw.size();
     while (i < n) {
         while (i < n && is_ascii_space(raw[i])) ++i;
         if (i >= n) break;
         if (ascii_istarts_with(raw.substr(i), "repeat(")) {
+            if (in_repeat) return false;
             size_t open = i + 7;
             int d = 1;
             size_t close = open;
@@ -529,13 +565,17 @@ std::vector<GridTrack> parse_grid_tracks(std::string_view raw, float font_px, fl
                             min_w = std::max(80.0f, parse_px_val(body.substr(7, c2 - 7), font_px, root_px, vw, vh, 240.0f));
                     }
                     count = std::clamp(static_cast<int>(vw / min_w), 1, 12);
-                } else {
-                    parse_int(cnt_s, count);
+                } else if (!parse_strict_int(cnt_s, count) || count < 1) {
+                    return false;
                 }
-                if (count > 0 && count <= 64) {
-                    auto sub = parse_grid_tracks(body, font_px, root_px, vw, vh);
-                    for (int k = 0; k < count; ++k)
-                        for (auto t : sub) tracks.push_back(t);
+                std::vector<GridTrack> sub;
+                if (!parse_grid_tracks(body, font_px, root_px, vw, vh, budget, sub, true)) return false;
+                if (!sub.empty()) {
+                    const size_t room = tracks.size() < kMaxRepeatTracks ? kMaxRepeatTracks - tracks.size() : 0;
+                    const size_t reps = std::min(static_cast<size_t>(count), std::max<size_t>(1, room / sub.size()));
+                    if (budget && !budget->take((reps - 1) * sub.size() * sizeof(GridTrack))) return false;
+                    tracks.reserve(tracks.size() + reps * sub.size());
+                    for (size_t k = 0; k < reps; ++k) tracks.insert(tracks.end(), sub.begin(), sub.end());
                 }
             }
             i = close;
@@ -576,26 +616,6 @@ std::vector<GridTrack> parse_grid_tracks(std::string_view raw, float font_px, fl
         Length l;
         if (parse_length(tok, l, font_px, root_px, vw, vh)) tracks.push_back(GridTrack::single(l));
     }
-    return tracks;
-}
-
-bool parse_strict_int(std::string_view s, int& out) {
-    s = trim_view(s);
-    if (s.empty()) return false;
-    char stack_buf[64];
-    char* end = nullptr;
-    long v = 0;
-    if (s.size() < sizeof(stack_buf)) {
-        std::memcpy(stack_buf, s.data(), s.size());
-        stack_buf[s.size()] = '\0';
-        v = std::strtol(stack_buf, &end, 10);
-        if (end == stack_buf || *end != '\0') return false;
-    } else {
-        std::string tmp(s);
-        v = std::strtol(tmp.c_str(), &end, 10);
-        if (end == tmp.c_str() || *end != '\0') return false;
-    }
-    out = static_cast<int>(v);
     return true;
 }
 
@@ -642,52 +662,85 @@ void parse_grid_pair(std::string_view val, GridLine& start, GridLine& end) {
     }
 }
 
-std::string resolve_vars(std::string_view val, const std::shared_ptr<const CustomPropMap>& props, int depth = 0) {
-    if (depth > 16 || val.find("var(") == std::string_view::npos) return std::string(val);
-    std::string out;
-    size_t i = 0, n = val.size();
-    while (i < n) {
-        size_t pos = val.find("var(", i);
-        if (pos == std::string_view::npos) {
-            out.append(val.substr(i));
-            break;
-        }
-        out.append(val.substr(i, pos - i));
-        size_t p = pos + 4;
-        int d = 1;
-        while (p < n && d > 0) {
-            if (val[p] == '(') ++d;
-            else if (val[p] == ')') --d;
-            ++p;
-        }
-        std::string_view inner = val.substr(pos + 4, (p > pos + 4 ? p - pos - 5 : 0));
-        // Find top-level comma (respecting nested parens inside fallback)
-        size_t comma = std::string_view::npos;
-        int cd = 0;
-        for (size_t k = 0; k < inner.size(); ++k) {
-            if (inner[k] == '(') ++cd;
-            else if (inner[k] == ')' && cd > 0) --cd;
-            else if (inner[k] == ',' && cd == 0) { comma = k; break; }
-        }
-        std::string_view name = trim_view(comma == std::string_view::npos ? inner : inner.substr(0, comma));
-        std::string_view fallback = (comma == std::string_view::npos) ? std::string_view{} : trim_view(inner.substr(comma + 1));
-        if (props) {
-            if (const std::string* pv = props->lookup(name); pv && !trim_view(*pv).empty()) {
-                out += resolve_vars(*pv, props, depth + 1);
-                i = p;
-                continue;
-            }
-        }
-        out += resolve_vars(fallback, props, depth + 1);
-        i = p;
-    }
-    return out;
+// CSS Variables L1: one var() function inside a declaration value.
+struct VarRef {
+    size_t begin = 0, end = 0; // span of the whole function
+    std::string_view name, fallback;
+    bool has_fallback = false;
+};
+
+bool is_css_ident_char(char c) {
+    return is_ascii_alpha(c) || is_ascii_digit(c) || c == '-' || c == '_' || static_cast<unsigned char>(c) >= 0x80;
 }
 
-std::string_view resolve_vars_view(std::string_view val, const std::shared_ptr<const CustomPropMap>& props, std::string& storage) {
-    if (val.find("var(") == std::string_view::npos) return val;
-    storage = resolve_vars(val, props, 0);
-    return storage;
+// End of the block whose '(' precedes `pos` (index of its ')', or size); reports the first top-level comma.
+size_t find_block_end(std::string_view s, size_t pos, size_t* comma) {
+    int d = 1;
+    char q = 0;
+    for (; pos < s.size(); ++pos) {
+        const char c = s[pos];
+        if (c == '\\') { ++pos; continue; }
+        if (q) { if (c == q) q = 0; }
+        else if (c == '"' || c == '\'') q = c;
+        else if (c == '(') ++d;
+        else if (c == ')') { if (--d == 0) return pos; }
+        else if (c == ',' && d == 1 && comma && *comma == std::string_view::npos) *comma = pos;
+    }
+    return s.size();
+}
+
+// Position after the '(' of the next `var(` outside of strings at or after `pos`, or npos.
+size_t find_var_open(std::string_view s, size_t pos) {
+    if (s.find('(', pos) == std::string_view::npos) return std::string_view::npos;
+    char q = 0;
+    for (size_t i = pos; i < s.size(); ++i) {
+        const char c = s[i];
+        if (c == '\\') { ++i; continue; }
+        if (q) { if (c == q) q = 0; continue; }
+        if (c == '"' || c == '\'') q = c;
+        else if (c == '(' && i >= pos + 3 && ascii_ieq(s.substr(i - 3, 3), "var") &&
+                 (i == 3 || !is_css_ident_char(s[i - 4])))
+            return i + 1;
+    }
+    return std::string_view::npos;
+}
+
+bool contains_var(std::string_view s) { return find_var_open(s, 0) != std::string_view::npos; }
+
+bool next_var_ref(std::string_view s, size_t pos, VarRef& out) {
+    const size_t open = find_var_open(s, pos);
+    if (open == std::string_view::npos) return false;
+    size_t comma = std::string_view::npos;
+    const size_t close = find_block_end(s, open, &comma);
+    out.begin = open - 4;
+    out.end = std::min(close + 1, s.size());
+    out.has_fallback = comma != std::string_view::npos;
+    out.name = trim_view(s.substr(open, (out.has_fallback ? comma : close) - open));
+    out.fallback = out.has_fallback ? trim_view(s.substr(comma + 1, close - comma - 1)) : std::string_view{};
+    return true;
+}
+
+// Largest value that substitution may produce, as in other engines; larger ones are invalid.
+constexpr size_t kMaxSubstitutedBytes = 2u << 20;
+// Nesting budget for var() inside of var() fallbacks.
+constexpr int kMaxVarFallbackDepth = 64;
+
+// Appends `val` with every var() replaced. Custom properties are stored fully resolved, so only fallbacks
+// recurse. Returns false when the declaration is invalid at computed-value time.
+bool substitute_vars(std::string_view val, const CustomPropMap* props, std::string& out, int depth = 0) {
+    if (depth > kMaxVarFallbackDepth) return false;
+    size_t i = 0;
+    VarRef ref;
+    while (next_var_ref(val, i, ref)) {
+        out.append(val.substr(i, ref.begin - i));
+        const std::string* pv = props ? props->lookup(ref.name) : nullptr;
+        if (pv) out += *pv;
+        else if (!ref.has_fallback || !substitute_vars(ref.fallback, props, out, depth + 1)) return false;
+        if (out.size() > kMaxSubstitutedBytes) return false;
+        i = ref.end;
+    }
+    out.append(val.substr(i));
+    return out.size() <= kMaxSubstitutedBytes;
 }
 
 std::shared_ptr<CustomPropMap> make_child_custom_layer(const std::shared_ptr<const CustomPropMap>& base) {
@@ -1025,70 +1078,240 @@ bool validate_property_syntax(std::string_view syntax, std::string_view val, Col
     return false;
 }
 
-void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std::string_view prop_sv, std::string_view raw_val,
-                float parent_font, float root_font, float vw, float vh, std::string* out_content_expr = nullptr,
-                const RegisteredPropMap* reg_props = nullptr) {
-    if (pid == PropId::Unknown || pid == PropId::SvgStyle) return;
-    if (pid == PropId::Custom) {
-        // Resolve self-referencing custom properties (e.g. `--x: var(--x, 10px)`) against inherited value.
-        // Match whole custom-ident token only so `--neutral-66: hsl(var(--neutral-66-hsl)/1)` is NOT
-        // mistaken for a self-reference!
-        bool self_ref = false;
-        auto is_ident_ch = [](char c) -> bool {
-            unsigned char u = static_cast<unsigned char>(c);
-            return (u >= 'a' && u <= 'z') || (u >= 'A' && u <= 'Z') ||
-                   (u >= '0' && u <= '9') || u == '-' || u == '_' || u >= 0x80;
-        };
-        size_t pos = 0;
-        while ((pos = raw_val.find(prop_sv, pos)) != std::string_view::npos) {
-            size_t end = pos + prop_sv.size();
-            bool left_ok = (pos == 0 || !is_ident_ch(raw_val[pos - 1]));
-            bool right_ok = (end == raw_val.size() || !is_ident_ch(raw_val[end]));
-            if (left_ok && right_ok) { self_ref = true; break; }
-            pos = end;
-        }
-        if (reg_props && !reg_props->empty()) {
-            auto rit = reg_props->find(prop_sv);
-            if (rit != reg_props->end()) {
-                const PropertyRule& pr = rit->second;
-                std::string_view tv = trim_view(raw_val);
-                if (ascii_ieq(tv, "initial") || (ascii_ieq(tv, "unset") && !pr.inherits)) {
-                    if (!pr.initial_value.empty()) set_custom_prop(st, prop_sv, pr.initial_value);
-                    else erase_custom_prop(st, prop_sv);
-                    return;
-                }
-                if (ascii_ieq(tv, "inherit") || (ascii_ieq(tv, "unset") && pr.inherits)) {
-                    if (parent && parent->custom_props) {
-                        if (const std::string* pv = parent->custom_props->lookup(prop_sv)) {
-                            set_custom_prop(st, prop_sv, *pv);
-                            return;
-                        }
-                    }
-                    if (!pr.initial_value.empty()) set_custom_prop(st, prop_sv, pr.initial_value);
-                    else erase_custom_prop(st, prop_sv);
-                    return;
-                }
-                std::string cand_buf;
-                std::string_view candidate = (self_ref && parent)
-                    ? resolve_vars_view(raw_val, parent->custom_props, cand_buf)
-                    : resolve_vars_view(raw_val, st.custom_props, cand_buf);
-                if (validate_property_syntax(pr.syntax, candidate, st.color, st.font_size, root_font, vw, vh)) {
-                    set_custom_prop(st, prop_sv, candidate);
-                }
-                return;
-            }
-        }
-        if (self_ref && parent) {
-            std::string res_buf;
-            set_custom_prop(st, prop_sv, resolve_vars_view(raw_val, parent->custom_props, res_buf));
-        } else {
-            set_custom_prop(st, prop_sv, raw_val);
-        }
-        return;
+// Sets one property to its `unset` value: inherited properties take the parent's value, others the initial one.
+// Properties that share a field with others (corner radii, per-side border styles, ...) keep it unchanged.
+void unset_property(ComputedStyle& st, const ComputedStyle* parent, PropId pid) {
+    static const ComputedStyle initial;
+    const ComputedStyle& inh = parent ? *parent : initial;
+    const bool vertical = st.writing_mode != WritingMode::HorizontalTb;
+    auto reset = [&](auto... f) { ((st.*f = initial.*f), ...); };
+    auto inherit = [&](auto... f) { ((st.*f = inh.*f), ...); };
+    using S = ComputedStyle;
+
+    switch (pid) {
+    case PropId::Display: reset(&S::display); break;
+    case PropId::Position: reset(&S::position); break;
+    case PropId::Float: reset(&S::float_mode); break;
+    case PropId::Clear: reset(&S::clear_mode); break;
+    case PropId::Visibility: inherit(&S::visible); break;
+    case PropId::PointerEvents: inherit(&S::pointer_events_none); break;
+    case PropId::ListStyle:
+    case PropId::ListStyleType: inherit(&S::list_marker); break;
+    case PropId::BoxSizing: reset(&S::box_sizing); break;
+    case PropId::Overflow: reset(&S::overflow, &S::overflow_x, &S::overflow_y); break;
+    case PropId::OverflowX: reset(&S::overflow_x); break;
+    case PropId::OverflowY: reset(&S::overflow_y); break;
+    case PropId::ObjectFit: reset(&S::object_fit); break;
+    case PropId::AspectRatio: reset(&S::aspect_ratio); break;
+    case PropId::Clip: reset(&S::visually_hidden); break;
+    case PropId::ClipPath: reset(&S::clip_path); break;
+    case PropId::Filter:
+        reset(&S::filter_invert, &S::filter_opacity, &S::filter_brightness, &S::filter_grayscale);
+        break;
+    case PropId::BackdropFilter:
+    case PropId::WebkitBackdropFilter: reset(&S::backdrop_blur); break;
+    case PropId::MixBlendMode: reset(&S::mix_blend_mode); break;
+    case PropId::ZIndex: reset(&S::z_index, &S::z_index_auto); break;
+    case PropId::CounterReset: reset(&S::counter_reset); break;
+    case PropId::CounterIncrement: reset(&S::counter_increment); break;
+    case PropId::Content: reset(&S::has_content, &S::content); break;
+    case PropId::Width: reset(&S::width); break;
+    case PropId::Height: reset(&S::height); break;
+    case PropId::InlineSize: reset(vertical ? &S::height : &S::width); break;
+    case PropId::BlockSize: reset(vertical ? &S::width : &S::height); break;
+    case PropId::MinWidth: reset(&S::min_width); break;
+    case PropId::MaxWidth: reset(&S::max_width); break;
+    case PropId::MinHeight: reset(&S::min_height); break;
+    case PropId::MaxHeight: reset(&S::max_height); break;
+    case PropId::MinInlineSize: reset(vertical ? &S::min_height : &S::min_width); break;
+    case PropId::MaxInlineSize: reset(vertical ? &S::max_height : &S::max_width); break;
+    case PropId::MinBlockSize: reset(vertical ? &S::min_width : &S::min_height); break;
+    case PropId::MaxBlockSize: reset(vertical ? &S::max_width : &S::max_height); break;
+    case PropId::Top:
+    case PropId::InsetBlockStart: reset(&S::top); break;
+    case PropId::Right:
+    case PropId::InsetInlineEnd: reset(&S::right); break;
+    case PropId::Bottom:
+    case PropId::InsetBlockEnd: reset(&S::bottom); break;
+    case PropId::Left:
+    case PropId::InsetInlineStart: reset(&S::left); break;
+    case PropId::Inset: reset(&S::top, &S::right, &S::bottom, &S::left); break;
+    case PropId::InsetInline: reset(&S::left, &S::right); break;
+    case PropId::InsetBlock: reset(&S::top, &S::bottom); break;
+    case PropId::Margin: reset(&S::margin); break;
+    case PropId::MarginTop:
+    case PropId::MarginBlockStart: st.margin.top = initial.margin.top; break;
+    case PropId::MarginRight:
+    case PropId::MarginInlineEnd: st.margin.right = initial.margin.right; break;
+    case PropId::MarginBottom:
+    case PropId::MarginBlockEnd: st.margin.bottom = initial.margin.bottom; break;
+    case PropId::MarginLeft:
+    case PropId::MarginInlineStart: st.margin.left = initial.margin.left; break;
+    case PropId::MarginInline: st.margin.left = st.margin.right = initial.margin.left; break;
+    case PropId::MarginBlock: st.margin.top = st.margin.bottom = initial.margin.top; break;
+    case PropId::Padding: reset(&S::padding); break;
+    case PropId::PaddingTop:
+    case PropId::PaddingBlockStart: st.padding.top = initial.padding.top; break;
+    case PropId::PaddingRight:
+    case PropId::PaddingInlineEnd: st.padding.right = initial.padding.right; break;
+    case PropId::PaddingBottom:
+    case PropId::PaddingBlockEnd: st.padding.bottom = initial.padding.bottom; break;
+    case PropId::PaddingLeft:
+    case PropId::PaddingInlineStart: st.padding.left = initial.padding.left; break;
+    case PropId::PaddingInline: st.padding.left = st.padding.right = initial.padding.left; break;
+    case PropId::PaddingBlock: st.padding.top = st.padding.bottom = initial.padding.top; break;
+    case PropId::Border:
+        reset(&S::border_top, &S::border_right, &S::border_bottom, &S::border_left, &S::border_style,
+              &S::border_top_color, &S::border_right_color, &S::border_bottom_color, &S::border_left_color);
+        break;
+    case PropId::BorderTop:
+    case PropId::BorderBlockStart: reset(&S::border_top, &S::border_top_color); break;
+    case PropId::BorderRight:
+    case PropId::BorderInlineEnd: reset(&S::border_right, &S::border_right_color); break;
+    case PropId::BorderBottom:
+    case PropId::BorderBlockEnd: reset(&S::border_bottom, &S::border_bottom_color); break;
+    case PropId::BorderLeft:
+    case PropId::BorderInlineStart: reset(&S::border_left, &S::border_left_color); break;
+    case PropId::BorderBlock:
+        reset(&S::border_top, &S::border_top_color, &S::border_bottom, &S::border_bottom_color);
+        break;
+    case PropId::BorderInline:
+        reset(&S::border_left, &S::border_left_color, &S::border_right, &S::border_right_color);
+        break;
+    case PropId::BorderColor:
+        st.border_top_color = st.border_right_color = st.border_bottom_color = st.border_left_color = st.color;
+        break;
+    case PropId::BorderTopColor: st.border_top_color = st.color; break;
+    case PropId::BorderRightColor: st.border_right_color = st.color; break;
+    case PropId::BorderBottomColor: st.border_bottom_color = st.color; break;
+    case PropId::BorderLeftColor: st.border_left_color = st.color; break;
+    case PropId::BorderWidth: reset(&S::border_top, &S::border_right, &S::border_bottom, &S::border_left); break;
+    case PropId::BorderTopWidth: reset(&S::border_top); break;
+    case PropId::BorderRightWidth: reset(&S::border_right); break;
+    case PropId::BorderBottomWidth: reset(&S::border_bottom); break;
+    case PropId::BorderLeftWidth: reset(&S::border_left); break;
+    case PropId::BorderRadius: reset(&S::border_radius, &S::border_radius_pct); break;
+    case PropId::BorderSpacing: inherit(&S::border_spacing); break;
+    case PropId::Outline: reset(&S::outline_width, &S::outline_style, &S::outline_color); break;
+    case PropId::OutlineWidth: reset(&S::outline_width); break;
+    case PropId::OutlineStyle: reset(&S::outline_style); break;
+    case PropId::OutlineColor: st.outline_color = st.color; break;
+    case PropId::OutlineOffset: reset(&S::outline_offset); break;
+    case PropId::Transform:
+        reset(&S::transforms, &S::translate_x, &S::translate_y, &S::scale_x, &S::scale_y, &S::rotate_deg);
+        break;
+    case PropId::TransformOrigin: reset(&S::transform_origin_x, &S::transform_origin_y); break;
+    case PropId::BackgroundImage: reset(&S::background_image, &S::bg_gradient); break;
+    case PropId::BackgroundClip:
+    case PropId::WebkitBackgroundClip: reset(&S::bg_clip_text); break;
+    case PropId::BackgroundRepeat: reset(&S::bg_repeat); break;
+    case PropId::BackgroundSize: reset(&S::bg_size, &S::bg_size_w, &S::bg_size_h); break;
+    case PropId::BackgroundPosition: reset(&S::bg_pos_x, &S::bg_pos_y); break;
+    case PropId::BackgroundPositionX: reset(&S::bg_pos_x); break;
+    case PropId::BackgroundPositionY: reset(&S::bg_pos_y); break;
+    case PropId::Background:
+        reset(&S::background, &S::background_image, &S::bg_gradient, &S::bg_size, &S::bg_size_w, &S::bg_size_h,
+              &S::bg_repeat, &S::bg_pos_x, &S::bg_pos_y);
+        break;
+    case PropId::BackgroundColor: reset(&S::background); break;
+    case PropId::Color: inherit(&S::color); break;
+    case PropId::Fill: inherit(&S::svg_fill); break;
+    case PropId::AnimationName: reset(&S::animation_name); break;
+    case PropId::AnimationDuration: reset(&S::animation_duration); break;
+    case PropId::AnimationDelay: reset(&S::animation_delay); break;
+    case PropId::AnimationIterationCount: reset(&S::animation_infinite, &S::animation_iterations); break;
+    case PropId::AnimationDirection: reset(&S::animation_alternate); break;
+    case PropId::Animation:
+        reset(&S::animation_name, &S::animation_duration, &S::animation_delay, &S::animation_infinite,
+              &S::animation_iterations, &S::animation_alternate);
+        break;
+    case PropId::TransitionProperty: reset(&S::transition_property); break;
+    case PropId::TransitionDuration: reset(&S::transition_duration); break;
+    case PropId::Transition: reset(&S::transition_property, &S::transition_duration); break;
+    case PropId::Opacity: reset(&S::opacity); break;
+    case PropId::BoxShadow: reset(&S::shadow); break;
+    case PropId::Font:
+        inherit(&S::font_weight, &S::font_italic, &S::font_size, &S::line_height, &S::font_family, &S::font_families);
+        break;
+    case PropId::FontSize: inherit(&S::font_size); break;
+    case PropId::FontWeight: inherit(&S::font_weight); break;
+    case PropId::FontStyle: inherit(&S::font_italic); break;
+    case PropId::FontFamily: inherit(&S::font_family, &S::font_families); break;
+    case PropId::LineHeight: inherit(&S::line_height); break;
+    case PropId::TextAlign: inherit(&S::text_align, &S::text_align_set); break;
+    case PropId::Direction: inherit(&S::direction); break;
+    case PropId::WritingMode: inherit(&S::writing_mode); break;
+    case PropId::TextOverflow: reset(&S::text_ellipsis); break;
+    case PropId::WebkitLineClamp:
+    case PropId::LineClamp: reset(&S::line_clamp); break;
+    case PropId::LetterSpacing: inherit(&S::letter_spacing); break;
+    case PropId::WordBreak: inherit(&S::word_break); break;
+    case PropId::VerticalAlign: reset(&S::vertical_align); break;
+    case PropId::TextTransform: inherit(&S::text_transform); break;
+    case PropId::TextIndent: inherit(&S::text_indent); break;
+    case PropId::TextDecoration:
+    case PropId::TextDecorationLine: reset(&S::underline, &S::line_through); break;
+    case PropId::WhiteSpace: inherit(&S::white_space); break;
+    case PropId::FlexDirection: reset(&S::flex_dir); break;
+    case PropId::FlexWrap: reset(&S::flex_wrap); break;
+    case PropId::FlexFlow: reset(&S::flex_dir, &S::flex_wrap); break;
+    case PropId::JustifyContent: reset(&S::justify_content); break;
+    case PropId::AlignContent: reset(&S::align_content); break;
+    case PropId::PlaceContent: reset(&S::justify_content, &S::align_content); break;
+    case PropId::AlignItems: reset(&S::align_items); break;
+    case PropId::JustifyItems: reset(&S::justify_items); break;
+    case PropId::PlaceItems: reset(&S::align_items, &S::justify_items); break;
+    case PropId::AlignSelf: reset(&S::align_self); break;
+    case PropId::JustifySelf: reset(&S::justify_self); break;
+    case PropId::PlaceSelf: reset(&S::align_self, &S::justify_self); break;
+    case PropId::Order: reset(&S::order); break;
+    case PropId::Flex: reset(&S::flex_grow, &S::flex_shrink, &S::flex_basis); break;
+    case PropId::FlexGrow: reset(&S::flex_grow); break;
+    case PropId::FlexShrink: reset(&S::flex_shrink); break;
+    case PropId::FlexBasis: reset(&S::flex_basis); break;
+    case PropId::Gap:
+    case PropId::GridGap: reset(&S::row_gap, &S::col_gap, &S::row_gap_explicit, &S::col_gap_explicit); break;
+    case PropId::RowGap:
+    case PropId::GridRowGap: reset(&S::row_gap, &S::row_gap_explicit); break;
+    case PropId::ColumnGap:
+    case PropId::GridColumnGap: reset(&S::col_gap, &S::col_gap_explicit); break;
+    case PropId::ColumnCount:
+    case PropId::Columns: reset(&S::column_count); break;
+    case PropId::GridTemplateColumns: reset(&S::grid_cols, &S::grid_subgrid_cols); break;
+    case PropId::GridTemplateRows: reset(&S::grid_rows, &S::grid_subgrid_rows); break;
+    case PropId::GridTemplateAreas: reset(&S::grid_areas); break;
+    case PropId::GridAutoFlow: reset(&S::grid_auto_flow_col); break;
+    case PropId::GridAutoColumns: reset(&S::grid_auto_col); break;
+    case PropId::GridColumn: reset(&S::grid_col_start, &S::grid_col_end); break;
+    case PropId::GridColumnStart: reset(&S::grid_col_start); break;
+    case PropId::GridColumnEnd: reset(&S::grid_col_end); break;
+    case PropId::GridRow: reset(&S::grid_row_start, &S::grid_row_end); break;
+    case PropId::GridRowStart: reset(&S::grid_row_start); break;
+    case PropId::GridRowEnd: reset(&S::grid_row_end); break;
+    case PropId::GridArea:
+        reset(&S::grid_area_name, &S::grid_row_start, &S::grid_row_end, &S::grid_col_start, &S::grid_col_end);
+        break;
+    default: break;
     }
+}
+
+// Applies every declaration but custom properties, which resolve_custom_props() handles beforehand.
+void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std::string_view raw_val,
+                float parent_font, float root_font, float vw, float vh, std::string* out_content_expr = nullptr,
+                ExpansionBudget* budget = nullptr) {
+    if (pid == PropId::Unknown || pid == PropId::SvgStyle || pid == PropId::Custom) return;
 
     std::string resolved_buf;
-    std::string_view val = trim_view(resolve_vars_view(raw_val, st.custom_props, resolved_buf));
+    std::string_view val = trim_view(raw_val);
+    if (contains_var(raw_val)) {
+        // A value that turns out to be invalid now computes to `unset`; earlier declarations already lost.
+        unset_property(st, parent, pid);
+        if (pid == PropId::Content && out_content_expr) out_content_expr->clear();
+        if (!substitute_vars(raw_val, st.custom_props.get(), resolved_buf)) return;
+        // Ordinary values are parsed into small fields; only large ones may be kept as strings
+        if (resolved_buf.size() > 4096 && budget && !budget->take(resolved_buf.size())) return;
+        val = trim_view(resolved_buf);
+    }
     if (val.empty()) return;
 
     const float fp = st.font_size;
@@ -2461,7 +2684,7 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
             st.background = c;
         } else {
             if (ascii_icontains(val, "gradient(")) {
-                apply_decl(st, parent, PropId::BackgroundImage, "background-image", val, parent_font, root_font, vw, vh);
+                apply_decl(st, parent, PropId::BackgroundImage, val, parent_font, root_font, vw, vh);
             }
             std::string u = extract_css_url(val);
             if (!u.empty()) st.background_image = std::move(u);
@@ -3043,8 +3266,11 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
             st.grid_subgrid_cols = true;
             st.grid_cols.clear();
         } else {
-            st.grid_subgrid_cols = false;
-            st.grid_cols = parse_grid_tracks(val, fp, root_font, vw, vh);
+            std::vector<GridTrack> tracks;
+            if (parse_grid_tracks(val, fp, root_font, vw, vh, budget, tracks)) {
+                st.grid_subgrid_cols = false;
+                st.grid_cols = std::move(tracks);
+            }
         }
         break;
     }
@@ -3054,8 +3280,11 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
             st.grid_subgrid_rows = true;
             st.grid_rows.clear();
         } else {
-            st.grid_subgrid_rows = false;
-            st.grid_rows = parse_grid_tracks(val, fp, root_font, vw, vh);
+            std::vector<GridTrack> tracks;
+            if (parse_grid_tracks(val, fp, root_font, vw, vh, budget, tracks)) {
+                st.grid_subgrid_rows = false;
+                st.grid_rows = std::move(tracks);
+            }
         }
         break;
     }
@@ -3099,8 +3328,8 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
         st.grid_auto_flow_col = ascii_icontains(val, "column");
         break;
     case PropId::GridAutoColumns: {
-        auto tracks = parse_grid_tracks(val, fp, root_font, vw, vh);
-        if (!tracks.empty()) st.grid_auto_col = tracks[0];
+        std::vector<GridTrack> tracks;
+        if (parse_grid_tracks(val, fp, root_font, vw, vh, budget, tracks) && !tracks.empty()) st.grid_auto_col = tracks[0];
         break;
     }
     case PropId::GridColumn:
@@ -3186,6 +3415,127 @@ struct MatchedDecl {
     uint32_t order;
     uint32_t decl_idx;   // monotonic insertion index for allocation-free std::sort tiebreaking
 };
+
+// Computes the custom properties of one element from its declarations in cascade order (CSS Variables L1 §2.2-2.3).
+// Values are stored with every var() substituted, so descendants inherit what the declaring element saw.
+// Properties in a dependency cycle and failed substitutions are invalid at computed-value time.
+void resolve_custom_props(ComputedStyle& st, const ComputedStyle* parent, const std::vector<MatchedDecl>& decls,
+                          const RegisteredPropMap& reg_props, float root_font, float vw, float vh,
+                          ExpansionBudget& budget) {
+    struct Winner {
+        std::string_view name, value;
+        uint32_t index = 0, low = 0; // Tarjan visit order; index 0 = not visited
+        bool on_stack = false, self_edge = false, has_var = false;
+    };
+    std::vector<Winner> props;
+    std::unordered_map<std::string_view, uint32_t> by_name;
+    bool any_var = false;
+    for (const bool ua_pass : {true, false}) {
+        for (const auto& m : decls) {
+            if (m.decl->prop_id != PropId::Custom || (!m.decl->important && m.origin == 0) != ua_pass) continue;
+            auto [it, fresh] = by_name.try_emplace(m.decl->property, static_cast<uint32_t>(props.size()));
+            if (fresh) props.emplace_back();
+            props[it->second].name = m.decl->property;
+            props[it->second].value = trim_view(m.decl->value);
+        }
+    }
+    if (props.empty()) return;
+    for (auto& w : props) any_var |= (w.has_var = contains_var(w.value));
+
+    auto store = [&](const Winner& w, std::string_view value) {
+        const std::string* cur = st.custom_props ? st.custom_props->lookup(w.name) : nullptr;
+        if (cur && *cur == value) return true; // shared with the parent
+        if (value.size() > w.value.size() && !budget.take(value.size() - w.value.size())) return false;
+        set_custom_prop(st, w.name, value);
+        return true;
+    };
+    auto resolve = [&](const Winner& w, bool cyclic) {
+        const PropertyRule* reg = nullptr;
+        if (auto it = reg_props.find(w.name); it != reg_props.end()) reg = &it->second;
+        auto set_initial = [&] {
+            if (reg && !reg->initial_value.empty()) set_custom_prop(st, w.name, reg->initial_value);
+            else erase_custom_prop(st, w.name);
+        };
+        if (ascii_ieq(w.value, "initial")) return set_initial();
+        if (ascii_ieq(w.value, "unset") || ascii_ieq(w.value, "revert") || ascii_ieq(w.value, "revert-layer")) return;
+        if (ascii_ieq(w.value, "inherit")) {
+            if (!reg || reg->inherits) return;
+            const std::string* pv = parent && parent->custom_props ? parent->custom_props->lookup(w.name) : nullptr;
+            if (pv) set_custom_prop(st, w.name, *pv);
+            else set_initial();
+            return;
+        }
+        std::string buf;
+        std::string_view value = w.value;
+        bool ok = !cyclic;
+        if (ok && w.has_var) {
+            ok = substitute_vars(w.value, st.custom_props.get(), buf);
+            value = trim_view(buf);
+        }
+        if (ok && reg) ok = validate_property_syntax(reg->syntax, value, st.color, st.font_size, root_font, vw, vh);
+        if (ok) ok = store(w, value);
+        // Invalid values compute to `unset` when registered with a syntax, else to the guaranteed-invalid value
+        if (!ok && (!reg || trim_view(reg->syntax) == "*")) set_initial();
+    };
+
+    if (!any_var) {
+        for (const auto& w : props) resolve(w, false);
+        return;
+    }
+
+    // Dependency edges in compressed rows; references to anything not declared here read the inherited value.
+    std::vector<uint32_t> edges, row(props.size() + 1, 0);
+    for (uint32_t v = 0; v < props.size(); ++v) {
+        Winner& w = props[v];
+        size_t pos = w.has_var ? 0 : std::string_view::npos;
+        while (pos != std::string_view::npos && (pos = find_var_open(w.value, pos)) != std::string_view::npos) {
+            const size_t end = std::min(w.value.find_first_of(",)", pos), w.value.size());
+            if (auto it = by_name.find(trim_view(w.value.substr(pos, end - pos))); it != by_name.end()) {
+                edges.push_back(it->second);
+                w.self_edge |= it->second == v;
+            }
+        }
+        row[v + 1] = static_cast<uint32_t>(edges.size());
+    }
+
+    // Tarjan emits each strongly connected component after everything it depends on.
+    std::vector<uint32_t> scc_stack;
+    std::vector<std::pair<uint32_t, uint32_t>> calls; // node, next edge
+    uint32_t counter = 0;
+    auto enter = [&](uint32_t v) {
+        props[v].index = props[v].low = ++counter;
+        props[v].on_stack = true;
+        scc_stack.push_back(v);
+        calls.emplace_back(v, row[v]);
+    };
+    for (uint32_t start = 0; start < props.size(); ++start) {
+        if (props[start].index != 0) continue;
+        enter(start);
+        while (!calls.empty()) {
+            const uint32_t v = calls.back().first;
+            if (calls.back().second < row[v + 1]) {
+                const uint32_t to = edges[calls.back().second++];
+                if (props[to].index == 0) enter(to);
+                else if (props[to].on_stack) props[v].low = std::min(props[v].low, props[to].index);
+                continue;
+            }
+            calls.pop_back();
+            if (!calls.empty()) {
+                Winner& up = props[calls.back().first];
+                up.low = std::min(up.low, props[v].low);
+            }
+            if (props[v].low != props[v].index) continue;
+            const bool cyclic = scc_stack.back() != v || props[v].self_edge;
+            uint32_t member;
+            do {
+                member = scc_stack.back();
+                scc_stack.pop_back();
+                props[member].on_stack = false;
+                resolve(props[member], cyclic);
+            } while (member != v);
+        }
+    }
+}
 
 using ShadowSheetCache = std::unordered_map<std::string, Stylesheet>;
 using HostSheetsMap = std::unordered_map<const Node*, std::vector<const Stylesheet*>>;
@@ -3581,6 +3931,7 @@ struct StyleWalker {
     HostSheetsMap host_sheets;
     CounterEnv counters;
     std::vector<WalkFrame> stack;
+    ExpansionBudget budget;
 
     // Styles `root` and all its descendants.
     void run(const Node* root, const ComputedStyle* parent, float root_font, const TreeRules& rules,
@@ -3837,15 +4188,13 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
         sort_decls(matched);
 
         float pfont = parent ? parent->font_size : 16.0f;
-        const RegisteredPropMap* rp_ptr = reg_props.empty() ? nullptr : &reg_props;
-        auto is_pass1 = [](PropId pid) {
-            return pid == PropId::Custom || pid == PropId::FontSize || pid == PropId::WritingMode;
-        };
-        // Pass 1: custom properties, font-size, & writing-mode (UA -> HTML5 §15 <font size> hint -> author/inline)
+        resolve_custom_props(st, parent, matched, reg_props, root_font, vw, vh, budget);
+        auto is_pass1 = [](PropId pid) { return pid == PropId::FontSize || pid == PropId::WritingMode; };
+        // Pass 1: font-size & writing-mode (UA -> HTML5 §15 <font size> hint -> author/inline)
         for (const auto& m : matched) {
             if (m.decl->important || m.origin != 0) continue;
             if (is_pass1(m.decl->prop_id))
-                apply_decl(st, parent, m.decl->prop_id, m.decl->property, m.decl->value, pfont, root_font, vw, vh, nullptr, rp_ptr);
+                apply_decl(st, parent, m.decl->prop_id, m.decl->value, pfont, root_font, vw, vh, nullptr, &budget);
         }
         if (node->tag == "font" && node->has_attr("size")) {
             static constexpr float kFontSizes[7] = {10.0f, 13.0f, 16.0f, 18.0f, 24.0f, 32.0f, 48.0f};
@@ -3860,7 +4209,7 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
         for (const auto& m : matched) {
             if (!m.decl->important && m.origin == 0) continue;
             if (is_pass1(m.decl->prop_id))
-                apply_decl(st, parent, m.decl->prop_id, m.decl->property, m.decl->value, pfont, root_font, vw, vh, nullptr, rp_ptr);
+                apply_decl(st, parent, m.decl->prop_id, m.decl->value, pfont, root_font, vw, vh, nullptr, &budget);
         }
         if (node->tag == "html") root_font = st.font_size;
 
@@ -3869,7 +4218,7 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
         for (const auto& m : matched) {
             if (m.decl->important || m.origin != 0) continue;
             if (is_pass1(m.decl->prop_id)) continue;
-            apply_decl(st, parent, m.decl->prop_id, m.decl->property, m.decl->value, pfont, root_font, vw, vh, &content_expr, rp_ptr);
+            apply_decl(st, parent, m.decl->prop_id, m.decl->value, pfont, root_font, vw, vh, &content_expr, &budget);
         }
 
         // Pass 2b: HTML5 §15 Rendering — Presentational Hints (specificity 0, start of author origin)
@@ -3951,7 +4300,7 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
                 if (node->has_attr("bottommargin")) parse_html_dim(node->attr("bottommargin"), st.margin.bottom);
             } else if (tag == "font") {
                 if (node->has_attr("color")) { Color c; if (parse_html_color(node->attr("color"), c)) st.color = c; }
-                if (node->has_attr("face")) apply_decl(st, parent, PropId::FontFamily, "font-family", node->attr("face"), pfont, root_font, vw, vh);
+                if (node->has_attr("face")) apply_decl(st, parent, PropId::FontFamily, node->attr("face"), pfont, root_font, vw, vh);
             } else if (tag == "table") {
                 if (node->has_attr("cellspacing")) {
                     float cs = 0.0f;
@@ -4017,7 +4366,7 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
         for (const auto& m : matched) {
             if (!m.decl->important && m.origin == 0) continue;
             if (is_pass1(m.decl->prop_id)) continue;
-            apply_decl(st, parent, m.decl->prop_id, m.decl->property, m.decl->value, pfont, root_font, vw, vh, &content_expr, rp_ptr);
+            apply_decl(st, parent, m.decl->prop_id, m.decl->value, pfont, root_font, vw, vh, &content_expr, &budget);
         }
         // CSS Overflow L3 §3.1: computed values of overflow-x/overflow-y.
         auto finalize_overflow = [](ComputedStyle& s) {
@@ -4060,14 +4409,15 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
                 ps->writing_mode = st.writing_mode;
                 ps->visible = st.visible;
                 ps->custom_props = inherit_custom_props(&st, root_custom_props);
+                resolve_custom_props(*ps, &st, pdecls, reg_props, root_font, vw, vh, budget);
                 for (const auto& m : pdecls) {
                     if (is_pass1(m.decl->prop_id))
-                        apply_decl(*ps, &st, m.decl->prop_id, m.decl->property, m.decl->value, st.font_size, root_font, vw, vh, nullptr, rp_ptr);
+                        apply_decl(*ps, &st, m.decl->prop_id, m.decl->value, st.font_size, root_font, vw, vh, nullptr, &budget);
                 }
                 std::string pcontent_expr;
                 for (const auto& m : pdecls) {
                     if (is_pass1(m.decl->prop_id)) continue;
-                    apply_decl(*ps, &st, m.decl->prop_id, m.decl->property, m.decl->value, st.font_size, root_font, vw, vh, &pcontent_expr, rp_ptr);
+                    apply_decl(*ps, &st, m.decl->prop_id, m.decl->value, st.font_size, root_font, vw, vh, &pcontent_expr, &budget);
                 }
                 finalize_overflow(*ps);
                 if (ps->display == Display::None) return nullptr;
@@ -4454,7 +4804,7 @@ StyleMap compute_styles(const Document& doc, const std::vector<Stylesheet>& auth
     out.reserve(doc.node_id_limit() / 2u + 8u);
     if (doc.root) {
         StyleWalker walker{compiled->reg_props, compiled->default_root_custom_props, out, env, doc.url_hash,
-                           {}, {}, {}, {}, {}, {}};
+                           {}, {}, {}, {}, {}, {}, {}};
         walker.run(doc.root.get(), nullptr, 16.0f, {&all, &compiled->ranks, &compiled->rule_index, nullptr}, 0ull, nullptr);
     }
     return out;
@@ -4544,7 +4894,7 @@ bool compute_styles_subtree_impl(const Document& doc, const Node* subtree_root,
     ScopedHasMemo has_memo;
 
     StyleWalker walker{compiled->reg_props, compiled->default_root_custom_props, styles, env, doc.url_hash,
-                       {}, {}, {}, {}, {}, {}};
+                       {}, {}, {}, {}, {}, {}, {}};
 
     if (enclosing_shadow_host) {
         std::vector<const Stylesheet*> own_shadow;

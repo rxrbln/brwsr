@@ -183,6 +183,95 @@ void test_deep_dom() {
     unnest(chain);
 }
 
+void test_custom_properties() {
+    Styled p(":root { --w: 100px; --b: var(--w); --empty:; --fs: 11px } .r { --w: 300px }"
+             "#own { --w: 7px; --b: var(--w) }" // resolves in dependency order, not in source order
+             "#x, #own, #r { width: var(--b) } #r { height: var(--w) }"
+             "#fs { font-size: var(--fs); height: 2em }"
+             "#late { width: var(--l1); --l1: var(--l2); --l2: var(--l3); --l3: 9px }"
+             "#esc { width: var(--none, var(--none2, 5px)); height: VAR( --w ) }"
+             "#emp { width: var(--empty, 5px); content: 'var(--w)' }"
+             "#init { --w: initial; width: var(--w, 3px) }",
+             "<div class=r id=r><div id=x></div></div><div id=own></div><div id=fs style='--fs: 40px'></div>"
+             "<div id=late></div><div id=esc></div><div id=emp></div><div id=init></div>");
+    CHECK(p["x"].width.value == 100.0f);
+    CHECK(p["r"].width.value == 100.0f && p["r"].height.value == 300.0f);
+    CHECK(p["own"].width.value == 7.0f);
+    CHECK(p["fs"].font_size == 40.0f && p["fs"].height.resolve(0.0f, p["fs"].font_size, 16.0f, 1280.0f, 800.0f) == 80.0f);
+    CHECK(p["late"].width.value == 9.0f);
+    CHECK(p["esc"].width.value == 5.0f && p["esc"].height.value == 100.0f);
+    CHECK(p["emp"].width.is_auto());
+    CHECK(p["init"].width.value == 3.0f);
+
+    // Cycles and missing references are invalid at computed-value time: the property computes to `unset`
+    Styled c("#p { --a: 1px; color: red; --k: 4px } b { color: blue; color: var(--a) }"
+             "#c { --a: var(--b, 2px); --b: var(--a, 2px); --s: var(--s, 2px); --k: var(--a, 6px); --dead: var(--a) }"
+             "#c1, #c2, #c3, #c4 { width: 50px } #c1 { width: var(--a) } #c2 { width: var(--s) }"
+             "#c3 { width: var(--k) } #c4 { width: var(--dead, 8px) }",
+             "<div id=p><div id=c><b id=b>x</b><i id=c1>x</i><i id=c2>x</i><i id=c3>x</i><i id=c4>x</i></div></div>");
+    CHECK(c.red("b"));
+    CHECK(c["c1"].width.is_auto());
+    CHECK(c["c2"].width.is_auto());
+    CHECK(c["c3"].width.value == 6.0f);
+    CHECK(c["c4"].width.value == 8.0f);
+}
+
+void test_expansion_budget() {
+    const auto t0 = std::chrono::steady_clock::now();
+    // 10^9 characters when expanded; the first steps stay usable
+    std::string css = ":root { --a0: xxxxxxxxxx;";
+    for (int i = 1; i < 10; ++i)
+        css += "--a" + std::to_string(i) + ":" + repeat("var(--a" + std::to_string(i - 1) + ")", 10) + ";";
+    Styled v(css + "} p { color: red; width: 5px } #q { color: blue; color: var(--a9); width: var(--a9, 6px) }",
+             "<p id=p>x</p><p id=q>x</p>");
+    const CustomPropMap* props = v["q"].custom_props.get();
+    CHECK(props && props->lookup("--a3") && props->lookup("--a3")->size() == 10000);
+    CHECK(props && !props->lookup("--a9"));
+    CHECK(v["q"].width.value == 6.0f);
+
+    // A long dependency chain and a long cycle need no call stack
+    std::string chain = "p {", cycle = "i {";
+    const int n = 20000;
+    for (int i = 0; i < n; ++i) {
+        const std::string at = std::to_string(i), next = std::to_string(i + 1);
+        chain += "--c" + at + ":var(--c" + next + ");";
+        cycle += "--c" + at + ":var(--c" + std::to_string((i + 1) % n) + ");";
+    }
+    Styled l(chain + "--c" + std::to_string(n) + ":4px; width: var(--c0) }" + cycle + "width: var(--c0, 5px) }",
+             "<p id=p>x</p><i id=i>x</i>");
+    CHECK(l["p"].width.value == 4.0f);
+    CHECK(l["i"].width.value == 5.0f);
+    Styled f("p { width: " + repeat("var(--no,", 100000) + "1px" + repeat(")", 100000) + " }", "<p id=p>x</p>");
+    CHECK(f["p"].width.is_auto());
+
+    // Doubling values on every level of the tree: the restyle budget stops it
+    std::string levels, body;
+    for (int i = 0; i < 40; ++i) {
+        levels += "#e" + std::to_string(i) + "{--v:" + std::string(100000, 'x') + std::to_string(i) + ";--g:var(--v)" +
+                  repeat(" var(--v)", 15) + "}";
+        body += "<div id=e" + std::to_string(i) + ">";
+    }
+    Styled b(levels, body);
+    size_t kept = 0;
+    for (int i = 0; i < 40; ++i) {
+        const std::string* g = b[("e" + std::to_string(i)).c_str()].custom_props->lookup("--g");
+        kept += g ? g->size() : 0;
+    }
+    CHECK(kept > (32u << 20) && kept < (80u << 20));
+    CHECK(ms_since(t0) < 10000.0);
+}
+
+void test_grid_repeat() {
+    Styled g("#a { grid-template-columns: repeat(100, 1px 2px) } #b { grid-template-columns: 5px repeat(1000000, 1px) }"
+             "#c { grid-template-columns: 7px; grid-template-columns: repeat(2, repeat(2, 1px)) }"
+             "#d { grid-template-columns: 7px 8px; grid-template-columns: repeat(0, 1px) }",
+             "<div id=a></div><div id=b></div><div id=c></div><div id=d></div>");
+    CHECK(g["a"].grid_cols.size() == 200 && g["a"].grid_cols[199].max_len.value == 2.0f);
+    CHECK(g["b"].grid_cols.size() == 10000);
+    CHECK(g["c"].grid_cols.size() == 1);
+    CHECK(g["d"].grid_cols.size() == 2);
+}
+
 } // namespace
 
 void run_css_tests() {
@@ -192,4 +281,7 @@ void run_css_tests() {
     test_nesting_selector();
     test_nesting_in_shadow_host();
     test_deep_dom();
+    test_custom_properties();
+    test_expansion_budget();
+    test_grid_repeat();
 }
