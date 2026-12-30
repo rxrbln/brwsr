@@ -22,6 +22,7 @@ struct HttpResponse;
 
 // Verify data against an HTML integrity attribute (space-separated sha256-/sha384-/sha512-<base64> tokens).
 // Follows W3C SRI strongest-algorithm priority and constant-time digest comparison.
+// Without any usable token there is nothing to check, so the load is allowed (SRI 3.3.4).
 bool verify_sri(std::string_view integrity_attr, const uint8_t* data, size_t len);
 
 // Compute an SRI token ("sha256-<base64>", "sha384-<base64>", or "sha512-<base64>").
@@ -31,20 +32,25 @@ std::string compute_sri_hash(std::string_view alg, const uint8_t* data, size_t l
 // W3C Content-Security-Policy (CSP Level 3)
 // ---------------------------------------------------------------------------
 
+// Holds every policy delivered for a document; a load must satisfy all of them.
 class CspPolicy {
 public:
+    // `header` may be a comma-separated list, as produced by combining repeated header fields.
     static CspPolicy parse(std::string_view header);
+    void append(std::string_view header);
 
     // Evaluate whether a directive allows loading/executing resource_url from page_origin.
     // - For inline checks, pass resource_url as "" or "'unsafe-inline'" (with optional nonce_or_hash).
     // - For eval checks, pass resource_url as "'unsafe-eval'".
     // - For URL checks, pass full or relative URL (with optional nonce_or_hash for script/style nonces).
+    // - Pass parser_inserted=false for scripts created by script; 'strict-dynamic' trusts only those.
     bool allows(std::string_view directive,
                 std::string_view resource_url,
                 std::string_view page_origin,
-                std::string_view nonce_or_hash = {}) const;
+                std::string_view nonce_or_hash = {},
+                bool parser_inserted = true) const;
 
-    bool empty() const { return _directives.empty() && !_upgrade_insecure_requests; }
+    bool empty() const { return _policies.empty() && !_upgrade_insecure_requests; }
     bool has_directive(std::string_view directive) const;
     bool upgrade_insecure_requests() const { return _upgrade_insecure_requests; }
 
@@ -77,11 +83,18 @@ private:
         bool has_unsafe_inline = false;
         bool has_unsafe_eval = false;
         bool has_nonce_or_hash = false;
+        bool has_strict_dynamic = false;
     };
 
-    const ParsedDirective* resolve_directive(std::string_view directive) const;
+    using DirectiveMap = std::unordered_map<std::string, ParsedDirective>;
 
-    std::unordered_map<std::string, ParsedDirective> _directives;
+    void append_one(std::string_view policy);
+    static const ParsedDirective* resolve_directive(const DirectiveMap& policy, std::string_view directive);
+    static bool policy_allows(const DirectiveMap& policy, std::string_view directive,
+                              std::string_view resource_url, std::string_view page_origin,
+                              std::string_view nonce_or_hash, bool parser_inserted);
+
+    std::vector<DirectiveMap> _policies;
     bool _upgrade_insecure_requests = false;
 };
 

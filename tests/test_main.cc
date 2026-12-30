@@ -3468,8 +3468,9 @@ void test_agent4_net_security_quic() {
 
         const uint8_t tampered[] = {'a', 'b', 'd'};
         CHECK(!brwsr::verify_sri(expected_256, tampered, sizeof(tampered)));
-        CHECK(!brwsr::verify_sri("unknown-xyz", abc, sizeof(abc)));
-        CHECK(!brwsr::verify_sri("", abc, sizeof(abc)));
+        // SRI 3.3.4: metadata without a supported algorithm does not block the load
+        CHECK(brwsr::verify_sri("unknown-xyz", abc, sizeof(abc)));
+        CHECK(brwsr::verify_sri("", abc, sizeof(abc)));
     }
 
     // 4. W3C Content-Security-Policy (CSP Level 3)

@@ -5,6 +5,7 @@
 #include "test_dir.h"
 #include "net/http.h"
 #include "net/public_suffix.h"
+#include "net/security.h"
 
 #include <arpa/inet.h>
 #include <atomic>
@@ -231,6 +232,37 @@ void test_cookie_limits() {
     l.set_cookies_path({});
 }
 
+void test_csp_and_sri() {
+    const std::string page = "https://site.example";
+    // Every policy counts, whether combined in one field or delivered separately
+    auto two = CspPolicy::parse("script-src 'self' https://cdn.example, script-src https://cdn.example");
+    CHECK(two.allows("script-src", "https://cdn.example/a.js", page));
+    CHECK(!two.allows("script-src", "https://site.example/a.js", page));
+    two.append("default-src 'none'");
+    CHECK(two.allows("script-src", "https://cdn.example/a.js", page) == false);
+    CHECK(two.has_directive("default-src") && !two.empty());
+
+    auto sd = CspPolicy::parse("script-src 'self' https: 'unsafe-inline' 'nonce-n1' 'strict-dynamic'; img-src 'self'");
+    CHECK(sd.allows("script-src", "https://site.example/a.js", page, "n1"));
+    CHECK(!sd.allows("script-src", "https://site.example/a.js", page));
+    CHECK(!sd.allows("script-src-elem", "https://any.example/a.js", page));
+    CHECK(sd.allows("script-src-elem", "https://any.example/a.js", page, {}, false));
+    CHECK(!sd.allows("script-src", "", page));
+    CHECK(sd.allows("img-src", "https://site.example/a.png", page));
+    CHECK(!CspPolicy::parse("script-src 'unsafe-inline' 'strict-dynamic'").allows("script-src", "", page));
+
+    auto wk = CspPolicy::parse("default-src 'none'; script-src https://w.example");
+    CHECK(wk.allows("worker-src", "https://w.example/w.js", page));
+    CHECK(!wk.allows("worker-src", "https://site.example/w.js", page));
+    CHECK(!wk.allows("frame-src", "https://w.example/", page));
+    CHECK(!CspPolicy::parse("child-src 'none'; script-src https://w.example")
+               .allows("worker-src", "https://w.example/w.js", page));
+
+    const uint8_t abc[] = {'a', 'b', 'c'};
+    CHECK(verify_sri("md5-kAFQmDzST7DWlj99KOF/cg==", abc, 3) && verify_sri("  ", abc, 3) && verify_sri("junk", abc, 3));
+    CHECK(!verify_sri("junk sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=", abc, 3));
+}
+
 volatile std::sig_atomic_t g_sigpipes = 0;
 
 void test_no_sigpipe() {
@@ -255,6 +287,7 @@ void run_net_tests() {
     test_cookie_domains();
     test_cookie_limits();
     test_no_sigpipe();
+    test_csp_and_sri();
     std::printf("net tests: %d passed, %d failed\n", g_net_pass, g_net_fail);
     std::fflush(stdout);
 }

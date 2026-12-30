@@ -130,7 +130,7 @@ std::string compute_sri_hash(std::string_view alg, const uint8_t* data, size_t l
 
 bool verify_sri(std::string_view integrity_attr, const uint8_t* data, size_t len) {
     auto tokens = split_ws(integrity_attr);
-    if (tokens.empty()) return false;
+    if (tokens.empty()) return true;
 
     struct ParsedToken {
         std::string alg;
@@ -164,7 +164,7 @@ bool verify_sri(std::string_view integrity_attr, const uint8_t* data, size_t len
         parsed.push_back(std::move(pt));
     }
 
-    if (parsed.empty() || max_priority == 0) return false;
+    if (parsed.empty()) return true;
 
     const char* strongest_alg = (max_priority == 3) ? "sha512" : (max_priority == 2 ? "sha384" : "sha256");
     std::vector<uint8_t> actual;
@@ -186,6 +186,20 @@ bool verify_sri(std::string_view integrity_attr, const uint8_t* data, size_t len
 
 CspPolicy CspPolicy::parse(std::string_view header) {
     CspPolicy pol;
+    pol.append(header);
+    return pol;
+}
+
+void CspPolicy::append(std::string_view header) {
+    while (!header.empty()) {
+        const size_t comma = header.find(',');
+        append_one(header.substr(0, comma));
+        header = comma == std::string_view::npos ? std::string_view{} : header.substr(comma + 1);
+    }
+}
+
+void CspPolicy::append_one(std::string_view header) {
+    DirectiveMap directives;
     size_t pos = 0;
     while (pos < header.size()) {
         size_t semi = header.find(';', pos);
@@ -198,11 +212,11 @@ CspPolicy CspPolicy::parse(std::string_view header) {
         if (toks.empty()) continue;
         std::string name = ascii_lower(toks[0]);
         if (name == "upgrade-insecure-requests") {
-            pol._upgrade_insecure_requests = true;
+            _upgrade_insecure_requests = true;
             continue;
         }
         // CSP3 §2.2.1: ignore duplicate directive names within a single policy
-        if (pol._directives.find(name) != pol._directives.end()) continue;
+        if (directives.find(name) != directives.end()) continue;
 
         ParsedDirective dir;
         dir.sources.reserve(toks.size() > 1 ? toks.size() - 1 : 0);
@@ -223,6 +237,8 @@ CspPolicy CspPolicy::parse(std::string_view header) {
                 } else if (ascii_ieq(inner, "unsafe-eval")) {
                     ps.kind = ParsedSource::Kind::UnsafeEval;
                     dir.has_unsafe_eval = true;
+                } else if (ascii_ieq(inner, "strict-dynamic")) {
+                    dir.has_strict_dynamic = true;
                 } else if (ascii_istarts_with(inner, "nonce-")) {
                     ps.kind = ParsedSource::Kind::Nonce;
                     std::string_view nval = inner.substr(6);
@@ -326,34 +342,39 @@ CspPolicy CspPolicy::parse(std::string_view header) {
             }
             dir.sources.push_back(std::move(ps));
         }
-        pol._directives.emplace(std::move(name), std::move(dir));
+        directives.emplace(std::move(name), std::move(dir));
     }
-    return pol;
+    if (!directives.empty()) _policies.push_back(std::move(directives));
 }
 
 bool CspPolicy::has_directive(std::string_view directive) const {
-    return _directives.find(ascii_lower(directive)) != _directives.end();
+    const std::string ldir = ascii_lower(directive);
+    return std::any_of(_policies.begin(), _policies.end(),
+                       [&](const DirectiveMap& p) { return p.find(ldir) != p.end(); });
 }
 
-const CspPolicy::ParsedDirective* CspPolicy::resolve_directive(std::string_view directive) const {
+const CspPolicy::ParsedDirective* CspPolicy::resolve_directive(const DirectiveMap& directives,
+                                                               std::string_view directive) {
     std::string ldir = ascii_lower(directive);
-    auto it = _directives.find(ldir);
-    if (it != _directives.end()) return &it->second;
+    auto it = directives.find(ldir);
+    if (it != directives.end()) return &it->second;
 
     if (ldir == "script-src-elem" || ldir == "script-src-attr") {
-        auto s = _directives.find("script-src");
-        if (s != _directives.end()) return &s->second;
+        auto s = directives.find("script-src");
+        if (s != directives.end()) return &s->second;
     } else if (ldir == "style-src-elem" || ldir == "style-src-attr") {
-        auto s = _directives.find("style-src");
-        if (s != _directives.end()) return &s->second;
+        auto s = directives.find("style-src");
+        if (s != directives.end()) return &s->second;
     } else if (ldir == "frame-src" || ldir == "worker-src") {
-        auto c = _directives.find("child-src");
-        if (c != _directives.end()) return &c->second;
+        auto c = directives.find("child-src");
+        if (c != directives.end()) return &c->second;
+        auto s = directives.find("script-src");
+        if (ldir == "worker-src" && s != directives.end()) return &s->second;
     }
 
     if (is_fetch_directive(ldir)) {
-        auto def = _directives.find("default-src");
-        if (def != _directives.end()) return &def->second;
+        auto def = directives.find("default-src");
+        if (def != directives.end()) return &def->second;
     }
     return nullptr;
 }
@@ -361,9 +382,20 @@ const CspPolicy::ParsedDirective* CspPolicy::resolve_directive(std::string_view 
 bool CspPolicy::allows(std::string_view directive,
                        std::string_view resource_url,
                        std::string_view page_origin,
-                       std::string_view nonce_or_hash) const {
-    const ParsedDirective* dir = resolve_directive(directive);
+                       std::string_view nonce_or_hash,
+                       bool parser_inserted) const {
+    return std::all_of(_policies.begin(), _policies.end(), [&](const DirectiveMap& p) {
+        return policy_allows(p, directive, resource_url, page_origin, nonce_or_hash, parser_inserted);
+    });
+}
+
+bool CspPolicy::policy_allows(const DirectiveMap& policy, std::string_view directive,
+                              std::string_view resource_url, std::string_view page_origin,
+                              std::string_view nonce_or_hash, bool parser_inserted) {
+    const ParsedDirective* dir = resolve_directive(policy, directive);
     if (!dir) return true; // No applicable directive => allowed
+    const bool strict_dynamic = dir->has_strict_dynamic &&
+                                (ascii_istarts_with(directive, "script-src") || ascii_ieq(directive, "worker-src"));
     if (dir->sources.empty()) return false;
 
     auto matches_nonce_or_hash = [&]() -> bool {
@@ -406,13 +438,16 @@ bool CspPolicy::allows(std::string_view directive,
     if (rurl.empty() || ascii_ieq(rurl, "'unsafe-inline'") || ascii_ieq(rurl, "inline")) {
         if (matches_nonce_or_hash()) return true;
         // CSP3 §6.6.1.2: 'unsafe-inline' is ignored if any nonce or hash source is present
-        return dir->has_unsafe_inline && !dir->has_nonce_or_hash;
+        return dir->has_unsafe_inline && !dir->has_nonce_or_hash && !strict_dynamic;
     }
 
     // 3. Matching nonce/hash also allows external script/style elements (CSP3)
     if (!nonce_or_hash.empty() && matches_nonce_or_hash()) {
         return true;
     }
+
+    // CSP3 §6.7.1.1: 'strict-dynamic' replaces every host, scheme and 'self' source
+    if (strict_dynamic) return !parser_inserted;
 
     Url page_url = Url::parse(page_origin);
     Url res_url = page_url.valid ? Url::resolve(page_url, rurl) : Url::parse(rurl);
