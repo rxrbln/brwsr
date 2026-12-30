@@ -389,6 +389,42 @@ bool CspPolicy::allows(std::string_view directive,
     });
 }
 
+bool CspPolicy::allows_inline(std::string_view directive,
+                              std::string_view page_origin,
+                              std::string_view nonce,
+                              std::string_view inline_content) const {
+    if (_policies.empty()) return true;
+    if (allows(directive, "", page_origin, nonce, true)) return true;
+
+    // Check if any applicable policy has a hash source so we compute digests lazily only when needed.
+    bool need_sha256 = false, need_sha384 = false, need_sha512 = false;
+    for (const auto& p : _policies) {
+        const ParsedDirective* dir = resolve_directive(p, directive);
+        if (!dir || !dir->has_nonce_or_hash) continue;
+        for (const auto& src : dir->sources) {
+            if (src.kind != ParsedSource::Kind::Hash) continue;
+            if (src.scheme == "sha256") need_sha256 = true;
+            else if (src.scheme == "sha384") need_sha384 = true;
+            else if (src.scheme == "sha512") need_sha512 = true;
+        }
+    }
+    if (!need_sha256 && !need_sha384 && !need_sha512) return false;
+
+    const auto* bytes = reinterpret_cast<const uint8_t*>(inline_content.data());
+    const std::string h256 = need_sha256 ? compute_sri_hash("sha256", bytes, inline_content.size()) : std::string{};
+    const std::string h384 = need_sha384 ? compute_sri_hash("sha384", bytes, inline_content.size()) : std::string{};
+    const std::string h512 = need_sha512 ? compute_sri_hash("sha512", bytes, inline_content.size()) : std::string{};
+
+    for (const auto& p : _policies) {
+        bool ok = policy_allows(p, directive, "", page_origin, nonce, true);
+        if (!ok && !h256.empty()) ok = policy_allows(p, directive, "", page_origin, h256, true);
+        if (!ok && !h384.empty()) ok = policy_allows(p, directive, "", page_origin, h384, true);
+        if (!ok && !h512.empty()) ok = policy_allows(p, directive, "", page_origin, h512, true);
+        if (!ok) return false;
+    }
+    return true;
+}
+
 bool CspPolicy::policy_allows(const DirectiveMap& policy, std::string_view directive,
                               std::string_view resource_url, std::string_view page_origin,
                               std::string_view nonce_or_hash, bool parser_inserted) {
@@ -526,6 +562,254 @@ bool CspPolicy::policy_allows(const DirectiveMap& policy, std::string_view direc
         }
     }
     return false;
+}
+
+// ---------------------------------------------------------------------------
+// Fetch Standard Forbidden Headers & Private Network Access (PNA / SSRF)
+// ---------------------------------------------------------------------------
+
+bool is_fetch_forbidden_header(std::string_view name) {
+    const std::string l = ascii_lower(trim_view(name));
+    if (l.empty()) return true;
+    if (ascii_istarts_with(l, "proxy-") || ascii_istarts_with(l, "sec-")) return true;
+    static constexpr std::string_view kForbidden[] = {
+        "accept-charset",
+        "accept-encoding",
+        "access-control-request-headers",
+        "access-control-request-method",
+        "connection",
+        "content-length",
+        "cookie",
+        "cookie2",
+        "date",
+        "dnt",
+        "expect",
+        "host",
+        "keep-alive",
+        "origin",
+        "referer",
+        "set-cookie",
+        "te",
+        "trailer",
+        "transfer-encoding",
+        "upgrade",
+        "via",
+    };
+    for (std::string_view f : kForbidden) {
+        if (l == f) return true;
+    }
+    return false;
+}
+
+namespace {
+
+bool parse_ipv4_octets(std::string_view s, uint8_t out[4]) {
+    if (s.empty() || s.size() > 15) return false;
+    size_t pos = 0;
+    for (int part = 0; part < 4; ++part) {
+        if (pos >= s.size()) return false;
+        size_t dot = (part < 3) ? s.find('.', pos) : s.size();
+        if (part < 3 && dot == std::string_view::npos) return false;
+        std::string_view seg = s.substr(pos, dot - pos);
+        if (seg.empty() || seg.size() > 3) return false;
+        if (seg.size() > 1 && seg[0] == '0') return false;
+        uint32_t v = 0;
+        for (char c : seg) {
+            if (c < '0' || c > '9') return false;
+            v = v * 10u + static_cast<uint32_t>(c - '0');
+        }
+        if (v > 255u) return false;
+        out[part] = static_cast<uint8_t>(v);
+        pos = (part < 3) ? (dot + 1) : s.size();
+    }
+    return pos == s.size();
+}
+
+IpAddressSpace classify_ipv4_octets(const uint8_t ip[4]) {
+    const uint8_t a = ip[0], b = ip[1];
+    if (a == 127u || (a == 0u && b == 0u && ip[2] == 0u && ip[3] == 0u)) return IpAddressSpace::Local;
+    if (a == 0u) return IpAddressSpace::Local; // 0.0.0.0/8 "this network"
+    if (a == 10u) return IpAddressSpace::Private; // 10.0.0.0/8
+    if (a == 172u && (b >= 16u && b <= 31u)) return IpAddressSpace::Private; // 172.16.0.0/12
+    if (a == 192u && b == 168u) return IpAddressSpace::Private; // 192.168.0.0/16
+    if (a == 169u && b == 254u) return IpAddressSpace::Private; // 169.254.0.0/16 link-local / metadata
+    if (a == 100u && (b >= 64u && b <= 127u)) return IpAddressSpace::Private; // 100.64.0.0/10 CGNAT
+    return IpAddressSpace::Public;
+}
+
+bool parse_ipv6_bytes(std::string_view s, uint8_t out[16]) {
+    // Strip optional zone ID (e.g. fe80::1%eth0)
+    size_t pct = s.find('%');
+    if (pct != std::string_view::npos) s = s.substr(0, pct);
+    if (s.empty() || s.size() > 45) return false;
+    std::memset(out, 0, 16);
+
+    uint16_t head[8]{};
+    uint16_t tail[8]{};
+    size_t head_n = 0, tail_n = 0;
+    bool seen_dc = false;
+
+    size_t pos = 0;
+    if (s.size() >= 2 && s[0] == ':' && s[1] == ':') {
+        seen_dc = true;
+        pos = 2;
+        if (pos == s.size()) return true; // "::"
+    }
+
+    while (pos < s.size()) {
+        // Check for embedded IPv4 suffix (e.g. ::ffff:127.0.0.1)
+        std::string_view rem = s.substr(pos);
+        if (rem.find(':') == std::string_view::npos && rem.find('.') != std::string_view::npos) {
+            uint8_t v4[4]{};
+            if (!parse_ipv4_octets(rem, v4)) return false;
+            const uint16_t hi = static_cast<uint16_t>((static_cast<uint16_t>(v4[0]) << 8) | v4[1]);
+            const uint16_t lo = static_cast<uint16_t>((static_cast<uint16_t>(v4[2]) << 8) | v4[3]);
+            if (seen_dc) {
+                if (tail_n + 2 > 8) return false;
+                tail[tail_n++] = hi;
+                tail[tail_n++] = lo;
+            } else {
+                if (head_n + 2 > 8) return false;
+                head[head_n++] = hi;
+                head[head_n++] = lo;
+            }
+            pos = s.size();
+            break;
+        }
+
+        size_t colon = s.find(':', pos);
+        std::string_view grp = (colon == std::string_view::npos) ? s.substr(pos) : s.substr(pos, colon - pos);
+        if (grp.empty() || grp.size() > 4) return false;
+        uint16_t val = 0;
+        for (char c : grp) {
+            int hv = -1;
+            if (c >= '0' && c <= '9') hv = c - '0';
+            else if (c >= 'a' && c <= 'f') hv = c - 'a' + 10;
+            else if (c >= 'A' && c <= 'F') hv = c - 'A' + 10;
+            if (hv < 0) return false;
+            val = static_cast<uint16_t>((val << 4) | static_cast<uint16_t>(hv));
+        }
+        if (seen_dc) {
+            if (tail_n >= 8) return false;
+            tail[tail_n++] = val;
+        } else {
+            if (head_n >= 8) return false;
+            head[head_n++] = val;
+        }
+
+        if (colon == std::string_view::npos) {
+            pos = s.size();
+            break;
+        }
+        if (colon + 1 < s.size() && s[colon + 1] == ':') {
+            if (seen_dc) return false; // only one "::" allowed
+            seen_dc = true;
+            pos = colon + 2;
+        } else {
+            pos = colon + 1;
+            if (pos == s.size()) return false; // trailing single ':'
+        }
+    }
+
+    if (seen_dc) {
+        if (head_n + tail_n >= 8) return false;
+    } else {
+        if (head_n != 8) return false;
+    }
+
+    uint16_t words[8]{};
+    for (size_t i = 0; i < head_n; ++i) words[i] = head[i];
+    for (size_t i = 0; i < tail_n; ++i) words[8 - tail_n + i] = tail[i];
+    for (size_t i = 0; i < 8; ++i) {
+        out[i * 2] = static_cast<uint8_t>(words[i] >> 8);
+        out[i * 2 + 1] = static_cast<uint8_t>(words[i] & 0xFFu);
+    }
+    return true;
+}
+
+} // namespace
+
+IpAddressSpace classify_host_address_space(std::string_view host) {
+    std::string_view h = trim_view(host);
+    if (h.size() >= 2 && h.front() == '[' && h.back() == ']') {
+        h = h.substr(1, h.size() - 2);
+    }
+    while (!h.empty() && h.back() == '.') h.remove_suffix(1);
+    if (h.empty()) return IpAddressSpace::Public;
+
+    std::string lh = ascii_lower(h);
+    if (lh == "localhost" || (lh.size() > 10 && lh.ends_with(".localhost"))) {
+        return IpAddressSpace::Local;
+    }
+    // Check IPv4 dotted-decimal literal
+    uint8_t v4[4]{};
+    if (parse_ipv4_octets(lh, v4)) {
+        return classify_ipv4_octets(v4);
+    }
+    // Check IPv6 literal (including IPv4-mapped ::ffff:a.b.c.d / ::ffff:7f00:1)
+    uint8_t v6[16]{};
+    if (lh.find(':') != std::string::npos && parse_ipv6_bytes(lh, v6)) {
+        bool all_zero_15 = true;
+        for (int i = 0; i < 15; ++i) if (v6[i] != 0) { all_zero_15 = false; break; }
+        if (all_zero_15 && (v6[15] == 0u || v6[15] == 1u)) return IpAddressSpace::Local; // :: or ::1
+        // IPv4-mapped IPv6 ::ffff:0:0/96
+        bool is_v4_mapped = true;
+        for (int i = 0; i < 10; ++i) if (v6[i] != 0) { is_v4_mapped = false; break; }
+        if (is_v4_mapped && v6[10] == 0xFFu && v6[11] == 0xFFu) {
+            return classify_ipv4_octets(v6 + 12);
+        }
+        // RFC 4193 Unique Local Address fc00::/7
+        if ((v6[0] & 0xFEu) == 0xFCu) return IpAddressSpace::Private;
+        // RFC 4291 Link-Local fe80::/10
+        if (v6[0] == 0xFEu && (v6[1] & 0xC0u) == 0x80u) return IpAddressSpace::Private;
+        return IpAddressSpace::Public;
+    }
+    // Reject obscure decimal/octal/hex integer IPv4 literals (e.g. http://2130706433/ or http://0x7f000001/)
+    if (lh.find('.') == std::string::npos) {
+        uint64_t num = 0;
+        bool is_int_ip = false;
+        if (lh.size() > 2 && lh[0] == '0' && lh[1] == 'x') {
+            is_int_ip = true;
+            for (size_t i = 2; i < lh.size(); ++i) {
+                char c = lh[i];
+                int hv = (c >= '0' && c <= '9') ? (c - '0') : ((c >= 'a' && c <= 'f') ? (c - 'a' + 10) : -1);
+                if (hv < 0 || num > 0xFFFFFFFFULL) { is_int_ip = false; break; }
+                num = (num << 4) | static_cast<uint64_t>(hv);
+            }
+        } else if (!lh.empty() && lh[0] >= '0' && lh[0] <= '9') {
+            is_int_ip = true;
+            for (char c : lh) {
+                if (c < '0' || c > '9' || num > 0xFFFFFFFFULL) { is_int_ip = false; break; }
+                num = num * 10u + static_cast<uint64_t>(c - '0');
+            }
+        }
+        if (is_int_ip && num <= 0xFFFFFFFFULL) {
+            uint8_t ip[4] = {
+                static_cast<uint8_t>((num >> 24) & 0xFFu),
+                static_cast<uint8_t>((num >> 16) & 0xFFu),
+                static_cast<uint8_t>((num >> 8) & 0xFFu),
+                static_cast<uint8_t>(num & 0xFFu),
+            };
+            return classify_ipv4_octets(ip);
+        }
+    }
+    return IpAddressSpace::Public;
+}
+
+bool is_pna_allowed(const Url& initiator, const Url& target) {
+    if (!target.valid) return false;
+    const bool target_net = (target.scheme == "http" || target.scheme == "https" ||
+                             target.scheme == "ws"   || target.scheme == "wss");
+    if (!target_net) return true;
+    const bool init_net = (initiator.scheme == "http" || initiator.scheme == "https" ||
+                           initiator.scheme == "ws"   || initiator.scheme == "wss");
+    if (!init_net) return true;
+
+    const IpAddressSpace init_space = classify_host_address_space(initiator.host);
+    const IpAddressSpace tgt_space  = classify_host_address_space(target.host);
+    if (init_space == IpAddressSpace::Public && tgt_space != IpAddressSpace::Public) return false;
+    if (init_space == IpAddressSpace::Private && tgt_space == IpAddressSpace::Local) return false;
+    return true;
 }
 
 // ---------------------------------------------------------------------------

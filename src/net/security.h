@@ -15,6 +15,7 @@
 namespace brwsr {
 
 struct HttpResponse;
+struct Url;
 
 // ---------------------------------------------------------------------------
 // W3C Subresource Integrity (SRI)
@@ -50,7 +51,15 @@ public:
                 std::string_view nonce_or_hash = {},
                 bool parser_inserted = true) const;
 
+    // Evaluate whether an inline <script>/<style> is allowed via 'unsafe-inline',
+    // a matching nonce attribute, or a matching 'sha256-'/'sha384-'/'sha512-' content hash.
+    bool allows_inline(std::string_view directive,
+                       std::string_view page_origin,
+                       std::string_view nonce,
+                       std::string_view inline_content) const;
+
     bool empty() const { return _policies.empty() && !_upgrade_insecure_requests; }
+    bool active() const { return !_policies.empty(); }
     bool has_directive(std::string_view directive) const;
     bool upgrade_insecure_requests() const { return _upgrade_insecure_requests; }
 
@@ -99,8 +108,36 @@ private:
 };
 
 // ---------------------------------------------------------------------------
-// Fetch Standard CORS Evaluation Helpers
+// Fetch Standard CORS, Forbidden Headers & Private Network Access (PNA / SSRF)
 // ---------------------------------------------------------------------------
+
+enum class FetchMode : uint8_t {
+    Cors = 0,
+    NoCors = 1,
+    SameOrigin = 2,
+};
+
+enum class FetchCredentials : uint8_t {
+    Omit = 0,
+    SameOrigin = 1,
+    Include = 2,
+};
+
+enum class IpAddressSpace : uint8_t {
+    Local = 0,   // loopback (127.0.0.0/8, ::1, 0.0.0.0, ::, localhost, *.localhost)
+    Private = 1, // RFC1918, link-local (169.254.0.0/16, fe80::/10), ULA (fc00::/7), CGNAT
+    Public = 2,  // routable public IP or non-local hostname
+};
+
+// Fetch Standard §2.2.2 forbidden request-header names (Cookie, Host, Origin, Referer, Proxy-*, Sec-*, etc.).
+bool is_fetch_forbidden_header(std::string_view name);
+
+// Classify a host (IPv4, IPv6, IPv4-mapped IPv6, or hostname) into Local / Private / Public space.
+IpAddressSpace classify_host_address_space(std::string_view host);
+
+// Private Network Access (PNA) / SSRF guard: blocks public-origin pages from fetching/connecting
+// to loopback or private/link-local addresses while preserving loopback-to-loopback dev workflows.
+bool is_pna_allowed(const Url& initiator, const Url& target);
 
 bool cors_is_simple_method(std::string_view method);
 bool cors_is_simple_header(std::string_view name, std::string_view value);
@@ -150,5 +187,26 @@ private:
 
     mutable std::unordered_map<std::string, int64_t> _entries;
 };
+
+// ---------------------------------------------------------------------------
+// Native TLS X.509 Certificate Verification & Fail-Closed CSPRNG (implemented in tls.cc)
+// ---------------------------------------------------------------------------
+
+// Fill `n` bytes from OS/krnl CSPRNG; returns false (fails closed) if entropy is unavailable.
+bool tls_fill_csprng(uint8_t* out, size_t n);
+
+// Register additional trusted root CA certificates (DER or PEM) for krnl builds & unit tests.
+bool tls_add_trusted_root_ca_der(const uint8_t* der, size_t len);
+size_t tls_add_trusted_root_ca_pem(std::string_view pem);
+void tls_clear_extra_root_cas();
+
+// Verify a DER-encoded X.509 certificate chain (leaf first) against hostname/SAN (RFC 6125),
+// validity timestamps, BasicConstraints/KeyUsage, and RSA/ECDSA-P256 signatures up to a trusted root CA.
+// If `now_epoch == 0`, uses current wall-clock time. If `custom_roots != nullptr`, verifies against those roots only.
+bool verify_x509_chain(const std::vector<std::vector<uint8_t>>& cert_chain_der,
+                       std::string_view hostname,
+                       int64_t now_epoch,
+                       std::string& error,
+                       const std::vector<std::vector<uint8_t>>* custom_roots = nullptr);
 
 } // namespace brwsr

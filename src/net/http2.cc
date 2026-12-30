@@ -530,7 +530,20 @@ void HpackCodec::encode(const H2HeaderList& headers, std::vector<uint8_t>& out) 
 }
 
 bool HpackCodec::decode(const uint8_t* data, size_t len, H2HeaderList& out) {
+    static constexpr size_t kMaxDecodedHeaders = 256u;
+    static constexpr size_t kMaxDecodedHeaderBytes = 256u * 1024u;
     size_t pos = 0;
+    size_t decoded_bytes = 0;
+    auto push_field = [&](std::string&& n, std::string&& v) -> bool {
+        if (out.size() >= kMaxDecodedHeaders) return false;
+        const size_t nlen = n.size();
+        const size_t vlen = v.size();
+        if (nlen > kMaxDecodedHeaderBytes || vlen > kMaxDecodedHeaderBytes - nlen) return false;
+        if (nlen + vlen > kMaxDecodedHeaderBytes - decoded_bytes) return false;
+        decoded_bytes += nlen + vlen;
+        out.emplace_back(std::move(n), std::move(v));
+        return true;
+    };
     while (pos < len) {
         const uint8_t b = data[pos];
         if ((b & 0x80u) != 0) {
@@ -538,7 +551,7 @@ bool HpackCodec::decode(const uint8_t* data, size_t len, H2HeaderList& out) {
             if (!decode_int(data, len, pos, 7, idx)) return false;
             std::string n, v;
             if (!lookup_index(idx, n, v)) return false;
-            out.emplace_back(std::move(n), std::move(v));
+            if (!push_field(std::move(n), std::move(v))) return false;
         } else if ((b & 0x40u) != 0) {
             uint32_t idx = 0;
             if (!decode_int(data, len, pos, 6, idx)) return false;
@@ -551,7 +564,7 @@ bool HpackCodec::decode(const uint8_t* data, size_t len, H2HeaderList& out) {
             }
             if (!decode_string(data, len, pos, v)) return false;
             insert_dynamic(n, v);
-            out.emplace_back(std::move(n), std::move(v));
+            if (!push_field(std::move(n), std::move(v))) return false;
         } else if ((b & 0x20u) != 0) {
             uint32_t newsz = 0;
             if (!decode_int(data, len, pos, 5, newsz)) return false;
@@ -568,7 +581,7 @@ bool HpackCodec::decode(const uint8_t* data, size_t len, H2HeaderList& out) {
                 if (!decode_string(data, len, pos, n)) return false;
             }
             if (!decode_string(data, len, pos, v)) return false;
-            out.emplace_back(std::move(n), std::move(v));
+            if (!push_field(std::move(n), std::move(v))) return false;
         }
     }
     return true;
@@ -619,9 +632,14 @@ H2ExchangeResult h2_perform_request(const H2HeaderList& req_headers,
 
     int64_t last_activity_ms = h2_monotonic_ms();
     std::vector<uint8_t> hdr_block;
+    bool in_hdr_block = false;
+    size_t cont_frames = 0;
     bool stream_ended = false;
     uint32_t pending_window_conn = 0;
     uint32_t pending_window_stream = 0;
+    static constexpr size_t kMaxH2HdrBlockBytes = 256u * 1024u;
+    static constexpr size_t kMaxH2ContFrames = 32u;
+    static constexpr size_t kMaxH2BodyBytes = 256u * 1024u * 1024u;
 
     auto flush_pending_body = [&]() -> bool {
         if (!req_body || body_sent >= req_body_len) return true;
@@ -670,6 +688,10 @@ H2ExchangeResult h2_perform_request(const H2HeaderList& req_headers,
             break;
         }
 
+        if (in_hdr_block && (f.type != H2FrameType::Continuation || f.stream_id != 1u)) {
+            res.error = "HTTP/2 protocol error: unexpected frame during CONTINUATION";
+            break;
+        }
         if (f.type == H2FrameType::Settings) {
             if ((f.flags & h2_flags::kAck) == 0) {
                 for (size_t off = 0; off + 6 <= f.payload.size(); off += 6) {
@@ -718,28 +740,45 @@ H2ExchangeResult h2_perform_request(const H2HeaderList& req_headers,
                     }
                     if (pad <= end - start) end -= pad;
                     else end = start;
+                    hdr_block.clear();
+                    cont_frames = 0;
+                    in_hdr_block = true;
+                } else {
+                    if (!in_hdr_block || ++cont_frames > kMaxH2ContFrames) {
+                        res.error = "HTTP/2 CONTINUATION frame limit exceeded";
+                        break;
+                    }
                 }
                 if (start < end) {
+                    const size_t frag = end - start;
+                    if (frag > kMaxH2HdrBlockBytes - hdr_block.size()) {
+                        res.error = "HTTP/2 header block too large";
+                        break;
+                    }
                     hdr_block.insert(hdr_block.end(), f.payload.begin() + static_cast<ptrdiff_t>(start),
                                      f.payload.begin() + static_cast<ptrdiff_t>(end));
                 }
                 if (f.flags & h2_flags::kEndHeaders) {
+                    in_hdr_block = false;
+                    cont_frames = 0;
                     H2HeaderList decoded;
-                    if (dec.decode(hdr_block.data(), hdr_block.size(), decoded)) {
-                        if (res.status >= 100 && res.status < 200) {
-                            res.status = 0;
-                            res.headers.clear();
-                        }
-                        for (auto& kv : decoded) {
-                            if (kv.first == ":status") {
-                                res.status = std::atoi(kv.second.c_str());
-                            } else {
-                                if (kv.first == "content-length") {
-                                    const size_t hint = parse_cl_reserve_hint(kv.second);
-                                    if (hint > res.body.capacity()) res.body.reserve(hint);
-                                }
-                                res.headers.push_back(std::move(kv));
+                    if (!dec.decode(hdr_block.data(), hdr_block.size(), decoded)) {
+                        res.error = "HTTP/2 HPACK decode error";
+                        break;
+                    }
+                    if (res.status >= 100 && res.status < 200) {
+                        res.status = 0;
+                        res.headers.clear();
+                    }
+                    for (auto& kv : decoded) {
+                        if (kv.first == ":status") {
+                            res.status = std::atoi(kv.second.c_str());
+                        } else {
+                            if (kv.first == "content-length") {
+                                const size_t hint = parse_cl_reserve_hint(kv.second);
+                                if (hint > res.body.capacity()) res.body.reserve(hint);
                             }
+                            res.headers.push_back(std::move(kv));
                         }
                     }
                     hdr_block.clear();
@@ -754,6 +793,11 @@ H2ExchangeResult h2_perform_request(const H2HeaderList& req_headers,
                     else end = start;
                 }
                 if (start < end) {
+                    const size_t chunk_len = end - start;
+                    if (chunk_len > kMaxH2BodyBytes - res.body.size()) {
+                        res.error = "HTTP/2 response body too large";
+                        break;
+                    }
                     res.body.insert(res.body.end(), f.payload.begin() + static_cast<ptrdiff_t>(start),
                                     f.payload.begin() + static_cast<ptrdiff_t>(end));
                 }
@@ -859,7 +903,11 @@ struct H2Session::Impl {
     size_t rx_off = 0;
 
     // CONTINUATION header block reassembly (RFC 9113 §6.10)
+    static constexpr size_t kMaxContHeaderBytes = 256u * 1024u;
+    static constexpr size_t kMaxContFrames = 32u;
+    static constexpr size_t kMaxBufferedBodyBytes = 256u * 1024u * 1024u;
     uint32_t cont_stream_id = 0;
+    size_t cont_frame_count = 0;
     bool cont_end_stream = false;
     std::vector<uint8_t> cont_hdr_block;
 
@@ -1022,6 +1070,11 @@ struct H2Session::Impl {
             rx_off += 9u + plen;
             last_active_ms.store(h2_monotonic_ms(), std::memory_order_relaxed);
 
+            // RFC 9113 §6.10: while expecting CONTINUATION, no other frame type or stream ID is allowed.
+            if (cont_stream_id != 0 && (ftype != H2FrameType::Continuation || sid != cont_stream_id)) {
+                return false;
+            }
+
             if (ftype == H2FrameType::Settings) {
                 if ((fflags & h2_flags::kAck) == 0) {
                     for (size_t off = 0; off + 6 <= plen; off += 6) {
@@ -1109,12 +1162,16 @@ struct H2Session::Impl {
                     if (pad <= end - start) end -= pad;
                     else end = start;
                     cont_stream_id = sid;
+                    cont_frame_count = 0;
                     cont_end_stream = (fflags & h2_flags::kEndStream) != 0;
                     cont_hdr_block.clear();
                 } else {
-                    if (sid != cont_stream_id) return false;
+                    if (cont_stream_id == 0 || sid != cont_stream_id) return false;
+                    if (++cont_frame_count > kMaxContFrames) return false;
                 }
                 if (start < end) {
+                    const size_t frag = end - start;
+                    if (frag > kMaxContHeaderBytes - cont_hdr_block.size()) return false;
                     cont_hdr_block.insert(cont_hdr_block.end(), pl + start, pl + end);
                 }
                 if (fflags & h2_flags::kEndHeaders) {
@@ -1124,6 +1181,7 @@ struct H2Session::Impl {
                         return false;
                     }
                     cont_hdr_block.clear();
+                    cont_frame_count = 0;
                     auto it = active_streams.find(cont_stream_id);
                     if (it != active_streams.end()) {
                         auto st = it->second;
@@ -1198,6 +1256,7 @@ struct H2Session::Impl {
                         active_streams.erase(it);
                         active_count.store(active_streams.size(), std::memory_order_release);
                     }
+                    bool body_overflow = false;
                     {
                         std::lock_guard<std::mutex> slk(st->mu);
                         if (st->streaming) {
@@ -1208,13 +1267,27 @@ struct H2Session::Impl {
                                 st->rx_chunks.push_back(std::move(ch));
                             }
                         } else if (start < end) {
-                            st->body.insert(st->body.end(), pl + start, pl + end);
+                            const size_t chunk_len = end - start;
+                            if (chunk_len > kMaxBufferedBodyBytes - st->body.size()) {
+                                body_overflow = true;
+                                st->body.clear();
+                                st->error = "HTTP/2 response body too large";
+                                st->ended = true;
+                                st->ended_atomic.store(true, std::memory_order_release);
+                            } else {
+                                st->body.insert(st->body.end(), pl + start, pl + end);
+                            }
                         }
                         st->last_activity_ms = h2_monotonic_ms();
-                        if (end_stream) {
+                        if (end_stream && !body_overflow) {
                             st->ended = true;
                             st->ended_atomic.store(true, std::memory_order_release);
                         }
+                    }
+                    if (body_overflow && !end_stream) {
+                        queue_rst_stream(sid, 0x08u); // CANCEL
+                        active_streams.erase(sid);
+                        active_count.store(active_streams.size(), std::memory_order_release);
                     }
                     st->cv.notify_all();
                 }

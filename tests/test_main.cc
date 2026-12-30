@@ -44,6 +44,8 @@
 #include "common/image_png.h"
 #include "common/ttf_font.h"
 #include "crypto/gcm.h"
+#include "crypto/p256.h"
+#include "crypto/sha256.h"
 
 #include <cmath>
 #include <cstdio>
@@ -8298,6 +8300,692 @@ void test_phase1_js_sop_dom_wasm_security() {
     }
 }
 
+void test_phase1_net_cors_csp_tls_security() {
+    using namespace brwsr;
+
+    // -----------------------------------------------------------------------
+    // 1. C-3: PNA / SSRF address-space classification & policy checks
+    // -----------------------------------------------------------------------
+    {
+        CHECK(classify_host_address_space("localhost") == IpAddressSpace::Local);
+        CHECK(classify_host_address_space("app.localhost") == IpAddressSpace::Local);
+        CHECK(classify_host_address_space("127.0.0.1") == IpAddressSpace::Local);
+        CHECK(classify_host_address_space("127.42.1.9") == IpAddressSpace::Local);
+        CHECK(classify_host_address_space("0.0.0.0") == IpAddressSpace::Local);
+        CHECK(classify_host_address_space("::1") == IpAddressSpace::Local);
+        CHECK(classify_host_address_space("[::1]") == IpAddressSpace::Local);
+        CHECK(classify_host_address_space("::ffff:127.0.0.1") == IpAddressSpace::Local);
+        CHECK(classify_host_address_space("::ffff:7f00:1") == IpAddressSpace::Local);
+        CHECK(classify_host_address_space("2130706433") == IpAddressSpace::Local); // decimal 127.0.0.1
+
+        CHECK(classify_host_address_space("10.0.0.1") == IpAddressSpace::Private);
+        CHECK(classify_host_address_space("172.16.0.1") == IpAddressSpace::Private);
+        CHECK(classify_host_address_space("172.31.255.254") == IpAddressSpace::Private);
+        CHECK(classify_host_address_space("192.168.1.10") == IpAddressSpace::Private);
+        CHECK(classify_host_address_space("169.254.169.254") == IpAddressSpace::Private);
+        CHECK(classify_host_address_space("fc00::1") == IpAddressSpace::Private);
+        CHECK(classify_host_address_space("fd12:3456::1") == IpAddressSpace::Private);
+        CHECK(classify_host_address_space("fe80::1") == IpAddressSpace::Private);
+        CHECK(classify_host_address_space("::ffff:169.254.169.254") == IpAddressSpace::Private);
+
+        CHECK(classify_host_address_space("example.com") == IpAddressSpace::Public);
+        CHECK(classify_host_address_space("8.8.8.8") == IpAddressSpace::Public);
+        CHECK(classify_host_address_space("172.32.0.1") == IpAddressSpace::Public);
+
+        const Url pub_page = Url::parse("https://public.example/app");
+        CHECK(!is_pna_allowed(pub_page, Url::parse("http://127.0.0.1:8080/secret")));
+        CHECK(!is_pna_allowed(pub_page, Url::parse("http://localhost:3000/api")));
+        CHECK(!is_pna_allowed(pub_page, Url::parse("http://sub.localhost/api")));
+        CHECK(!is_pna_allowed(pub_page, Url::parse("http://169.254.169.254/latest/meta-data/")));
+        CHECK(!is_pna_allowed(pub_page, Url::parse("http://10.0.0.1/internal")));
+        CHECK(!is_pna_allowed(pub_page, Url::parse("http://192.168.1.1/router")));
+        CHECK(!is_pna_allowed(pub_page, Url::parse("http://[::1]:8080/")));
+        CHECK(!is_pna_allowed(pub_page, Url::parse("http://[::ffff:127.0.0.1]/")));
+        CHECK(is_pna_allowed(pub_page, Url::parse("https://api.other.example/data")));
+
+        // Loopback-to-loopback remains allowed for local dev servers & tests
+        const Url lo_page = Url::parse("http://127.0.0.1:8000/");
+        CHECK(is_pna_allowed(lo_page, Url::parse("http://127.0.0.1:8001/api")));
+        CHECK(is_pna_allowed(lo_page, Url::parse("http://localhost:9000/api")));
+
+        // Fetch forbidden headers check
+        CHECK(is_fetch_forbidden_header("Cookie"));
+        CHECK(is_fetch_forbidden_header("Host"));
+        CHECK(is_fetch_forbidden_header("Origin"));
+        CHECK(is_fetch_forbidden_header("Referer"));
+        CHECK(is_fetch_forbidden_header("Proxy-Authorization"));
+        CHECK(is_fetch_forbidden_header("Sec-Fetch-Mode"));
+        CHECK(is_fetch_forbidden_header("Content-Length"));
+        CHECK(is_fetch_forbidden_header("Transfer-Encoding"));
+        CHECK(!is_fetch_forbidden_header("X-Custom-Header"));
+        CHECK(!is_fetch_forbidden_header("Accept"));
+    }
+
+    // -----------------------------------------------------------------------
+    // 2. C-3 & M-1: JS Cookie API (HttpOnly protection) & PSL Supercookie Guard
+    // -----------------------------------------------------------------------
+    {
+        HttpClient hc;
+        const Url https_u = Url::parse("https://app.example.com/path/page");
+        const Url http_u  = Url::parse("http://app.example.com/path/page");
+
+        hc.store_set_cookie(https_u, "sid=secret123; HttpOnly; Path=/");
+        hc.store_set_cookie(https_u, "theme=dark; Path=/");
+        hc.store_set_cookie(https_u, "sec_tok=xyz; Secure; Path=/");
+
+        // cookie_header_for_js hides HttpOnly cookies and enforces Secure
+        const std::string js_https = hc.cookie_header_for_js(https_u);
+        CHECK(js_https.find("sid=") == std::string::npos);
+        CHECK(js_https.find("theme=dark") != std::string::npos);
+        CHECK(js_https.find("sec_tok=xyz") != std::string::npos);
+
+        const std::string js_http = hc.cookie_header_for_js(http_u);
+        CHECK(js_http.find("sid=") == std::string::npos);
+        CHECK(js_http.find("sec_tok=") == std::string::npos);
+        CHECK(js_http.find("theme=dark") != std::string::npos);
+
+        // set_cookie_from_js cannot create HttpOnly cookies or overwrite/delete existing HttpOnly ones
+        hc.set_cookie_from_js(https_u, "sid=pwned; Path=/");
+        hc.set_cookie_from_js(https_u, "sid=; Path=/; Max-Age=0");
+        hc.set_cookie_from_js(https_u, "js_ho=1; HttpOnly; Path=/");
+        hc.set_cookie_from_js(https_u, "pref=light; Path=/");
+
+        const std::string http_hdr = hc.build_cookie_header(https_u, false, true, true);
+        CHECK(http_hdr.find("sid=secret123") != std::string::npos);
+        CHECK(http_hdr.find("sid=pwned") == std::string::npos);
+        CHECK(http_hdr.find("js_ho=") == std::string::npos);
+        CHECK(http_hdr.find("pref=light") != std::string::npos);
+
+        // M-1: PSL supercookie guard rejects bare TLDs & multi-label public suffixes
+        const std::pair<const char*, const char*> psl_cases[] = {
+            {"https://app.example.com/", "bad=1; Domain=.com; Path=/"},
+            {"https://shop.co.uk/",      "bad=1; Domain=.co.uk; Path=/"},
+            {"https://site.org.uk/",     "bad=1; Domain=org.uk; Path=/"},
+            {"https://user.github.io/",  "bad=1; Domain=.github.io; Path=/"},
+            {"https://a.herokuapp.com/", "bad=1; Domain=herokuapp.com; Path=/"},
+            {"https://a.netlify.app/",   "bad=1; Domain=netlify.app; Path=/"},
+            {"https://a.vercel.app/",    "bad=1; Domain=vercel.app; Path=/"},
+            {"https://a.pages.dev/",     "bad=1; Domain=pages.dev; Path=/"},
+            {"https://a.cloudfront.net/","bad=1; Domain=cloudfront.net; Path=/"},
+            {"https://a.blogspot.com/",  "bad=1; Domain=blogspot.com; Path=/"},
+        };
+        for (const auto& tc : psl_cases) {
+            const Url u = Url::parse(tc.first);
+            hc.store_set_cookie(u, tc.second);
+            hc.set_cookie_from_js(u, tc.second);
+            CHECK(hc.build_cookie_header(u, false, true, true).find("bad=1") == std::string::npos);
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // 3. C-3 & H-4: Live loopback CORS, forbidden headers, PNA, JS file:// nav & CSP
+    // -----------------------------------------------------------------------
+#ifndef BRWSR_KRNL
+    {
+        auto start_loopback = [](int& out_fd, uint16_t& out_port) -> bool {
+            out_fd = ::socket(AF_INET, SOCK_STREAM, 0);
+            if (out_fd < 0) return false;
+            int one = 1;
+            ::setsockopt(out_fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+            sockaddr_in addr{};
+            addr.sin_family = AF_INET;
+            addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+            addr.sin_port = 0;
+            if (::bind(out_fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0 ||
+                ::listen(out_fd, 16) != 0) {
+                ::close(out_fd);
+                out_fd = -1;
+                return false;
+            }
+            socklen_t alen = sizeof(addr);
+            ::getsockname(out_fd, reinterpret_cast<sockaddr*>(&addr), &alen);
+            out_port = ntohs(addr.sin_port);
+            return true;
+        };
+
+        int srv = -1;
+        uint16_t port = 0;
+        if (start_loopback(srv, port)) {
+            std::atomic<bool> stop{false};
+            std::atomic<int> secret_hits{0};
+            std::atomic<int> img_hits{0};
+            std::atomic<bool> saw_forged_cookie{false};
+            std::atomic<bool> saw_forged_referer{false};
+            std::atomic<bool> saw_forged_sec{false};
+            std::atomic<bool> saw_samesite_strict{false};
+            std::atomic<bool> saw_x_custom{false};
+
+            std::thread srv_thread([&]() {
+                while (!stop.load()) {
+                    fd_set rfds;
+                    FD_ZERO(&rfds);
+                    FD_SET(srv, &rfds);
+                    timeval tv{0, 50000};
+                    if (::select(srv + 1, &rfds, nullptr, nullptr, &tv) <= 0) continue;
+                    int cfd = ::accept(srv, nullptr, nullptr);
+                    if (cfd < 0) continue;
+                    timeval rtv{2, 0};
+                    ::setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &rtv, sizeof(rtv));
+                    std::string req;
+                    char buf[2048];
+                    while (req.find("\r\n\r\n") == std::string::npos && req.size() < 16384) {
+                        ssize_t r = ::recv(cfd, buf, sizeof(buf), 0);
+                        if (r <= 0) break;
+                        req.append(buf, static_cast<size_t>(r));
+                    }
+                    std::string req_lo = ascii_lower(req);
+                    if (req_lo.find("cookie: forged=1") != std::string::npos) saw_forged_cookie.store(true);
+                    if (req_lo.find("referer: https://evil") != std::string::npos) saw_forged_referer.store(true);
+                    if (req_lo.find("sec-evil:") != std::string::npos) saw_forged_sec.store(true);
+                    if (req_lo.find("ss_strict=1") != std::string::npos) saw_samesite_strict.store(true);
+                    if (req_lo.find("x-custom: ok") != std::string::npos) saw_x_custom.store(true);
+
+                    std::string resp;
+                    if (req.find("OPTIONS ") == 0) {
+                        resp = "HTTP/1.1 204 No Content\r\n"
+                               "Access-Control-Allow-Origin: *\r\n"
+                               "Access-Control-Allow-Methods: GET, POST, PUT\r\n"
+                               "Access-Control-Allow-Headers: X-Custom\r\n"
+                               "Connection: close\r\n\r\n";
+                    } else if (req.find("GET /cors-ok ") == 0) {
+                        resp = "HTTP/1.1 200 OK\r\n"
+                               "Content-Type: text/plain\r\n"
+                               "Access-Control-Allow-Origin: *\r\n"
+                               "Content-Length: 7\r\nConnection: close\r\n\r\ncors-ok";
+                    } else if (req.find("GET /cors-deny ") == 0) {
+                        resp = "HTTP/1.1 200 OK\r\n"
+                               "Content-Type: text/plain\r\n"
+                               "Content-Length: 6\r\nConnection: close\r\n\r\nsecret";
+                    } else if (req.find("GET /secret ") == 0) {
+                        secret_hits.fetch_add(1);
+                        resp = "HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\nsecret";
+                    } else if (req.find("GET /img.png ") == 0) {
+                        img_hits.fetch_add(1);
+                        resp = "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    } else if (req.find("GET /csp-page ") == 0) {
+                        const std::string body =
+                            "<!doctype html><html><head></head><body>"
+                            "<script>window.__badInline = 1;</script>"
+                            "<script nonce=\"wrong\">window.__badNonce = 1;</script>"
+                            "<script nonce=\"n0nceOK\">window.__goodNonce = 42;</script>"
+                            "</body></html>";
+                        resp = "HTTP/1.1 200 OK\r\n"
+                               "Content-Type: text/html\r\n"
+                               "Content-Security-Policy: default-src 'self'; script-src 'nonce-n0nceOK'; img-src 'none'; connect-src 'none'\r\n"
+                               "Content-Length: " + std::to_string(body.size()) + "\r\nConnection: close\r\n\r\n" + body;
+                    } else {
+                        resp = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    }
+                    size_t off = 0;
+                    while (off < resp.size()) {
+                        ssize_t w = ::send(cfd, resp.data() + off, resp.size() - off, 0);
+                        if (w <= 0) break;
+                        off += static_cast<size_t>(w);
+                    }
+                    ::close(cfd);
+                }
+            });
+
+            const std::string base = "http://127.0.0.1:" + std::to_string(port);
+
+            // 3a. HttpClient::send_cors with FetchMode, FetchCredentials, forbidden header stripping, SameSite & PNA
+            {
+                HttpClient hc;
+                hc.store_set_cookie(Url::parse(base + "/"), "ss_strict=1; Path=/; SameSite=Strict");
+
+                // Public origin -> loopback is blocked by PNA (server never touched!)
+                HttpRequest pna_req;
+                pna_req.url = Url::parse(base + "/secret");
+                auto pna_res = hc.send_cors(pna_req, "https://public.example", FetchMode::Cors, FetchCredentials::SameOrigin);
+                CHECK(!pna_res.ok() && pna_res.error.find("Private Network") != std::string::npos);
+                CHECK(secret_hits.load() == 0);
+
+                // Cross-origin loopback -> loopback: forbidden headers stripped, CORS enforced
+                const std::string other_lo = "http://127.0.0.1:" + std::to_string(port == 65535 ? 65534 : port + 1);
+                HttpRequest ok_req;
+                ok_req.url = Url::parse(base + "/cors-ok");
+                ok_req.headers.emplace_back("Cookie", "forged=1");
+                ok_req.headers.emplace_back("Referer", "https://evil.example/");
+                ok_req.headers.emplace_back("Sec-Evil", "1");
+                ok_req.headers.emplace_back("X-Custom", "ok");
+                auto r_ok = hc.send_cors(ok_req, other_lo, FetchMode::Cors, FetchCredentials::SameOrigin);
+                CHECK(r_ok.ok() && r_ok.body_text() == "cors-ok");
+                CHECK(!saw_forged_cookie.load() && !saw_forged_referer.load() && !saw_forged_sec.load());
+                CHECK(saw_x_custom.load());
+
+                // Cross-origin without ACAO blocked
+                HttpRequest deny_req;
+                deny_req.url = Url::parse(base + "/cors-deny");
+                auto r_deny = hc.send_cors(deny_req, other_lo, FetchMode::Cors, FetchCredentials::SameOrigin);
+                CHECK(!r_deny.ok() && !r_deny.error.empty());
+
+                // FetchMode::SameOrigin rejects cross-origin
+                auto r_so = hc.send_cors(ok_req, other_lo, FetchMode::SameOrigin, FetchCredentials::SameOrigin);
+                CHECK(!r_so.ok());
+
+                // FetchMode::NoCors returns opaque response (status=0, empty body)
+                HttpRequest nocors_req;
+                nocors_req.url = Url::parse(base + "/cors-deny");
+                auto r_nc = hc.send_cors(nocors_req, other_lo, FetchMode::NoCors, FetchCredentials::Omit);
+                CHECK(r_nc.error.empty() && r_nc.status == 0 && r_nc.body.empty());
+
+                // Cross-site (localhost -> 127.0.0.1) with Include still enforces SameSite=Strict (not sent!)
+                HttpRequest ss_req;
+                ss_req.url = Url::parse(base + "/cors-ok");
+                (void)hc.send_cors(ss_req, "http://localhost:9999", FetchMode::Cors, FetchCredentials::Include);
+                CHECK(!saw_samesite_strict.load());
+            }
+
+            // 3b. Browser JS fetch PNA block + JS navigation to file:// block + CSP header & meta enforcement
+            {
+                Browser b(800, 600, true);
+                if (b.js_engine().available()) {
+                    // Public page attempting fetch to 127.0.0.1 and location.href = 'file:///etc/passwd'
+                    const std::string pub_html =
+                        "<!doctype html><html><body><script>"
+                        "window.__pnaErr = 0;"
+                        "fetch('" + base + "/secret').then(() => { window.__pnaErr = -1; }).catch(() => { window.__pnaErr = 1; });"
+                        "location.href = 'file:///etc/passwd';"
+                        "</script></body></html>";
+                    CHECK(b.load_html(pub_html, Url::parse("https://public.example/")));
+                    CHECK(!b.has_pending_navigation()); // file:// navigation blocked!
+                    CHECK(secret_hits.load() == 0);     // PNA blocked fetch before touching loopback!
+                    std::string out;
+                    CHECK(b.js_engine().eval("String(window.__pnaErr)", &out) && out == "1");
+
+                    // HTTP Content-Security-Policy header enforcement via Browser::navigate
+                    CHECK(b.navigate(base + "/csp-page"));
+                    CHECK(b.csp_policy().active());
+                    CHECK(b.js_engine().eval("String(typeof window.__badInline)", &out) && out == "undefined");
+                    CHECK(b.js_engine().eval("String(typeof window.__badNonce)", &out) && out == "undefined");
+                    CHECK(b.js_engine().eval("String(window.__goodNonce)", &out) && out == "42");
+
+                    // CSP connect-src 'none' blocks JS fetch even to same-origin
+                    b.js_engine().eval("window.__cspFetch = 0; fetch('" + base + "/secret').then(()=>{window.__cspFetch=-1;}).catch(()=>{window.__cspFetch=1;});");
+                    b.js_engine().tick_timers(10.0);
+                    CHECK(secret_hits.load() == 0);
+                    CHECK(b.js_engine().eval("String(window.__cspFetch)", &out) && out == "1");
+
+                    // <meta http-equiv="Content-Security-Policy"> blocks inline scripts & images, allows SHA-256 hash
+                    const std::string hashed_code = "window.__hashedOk = 77;";
+                    const std::string hash_tok = compute_sri_hash(
+                        "sha256", reinterpret_cast<const uint8_t*>(hashed_code.data()), hashed_code.size());
+                    const std::string meta_html =
+                        "<!doctype html><html><head>"
+                        "<meta http-equiv=\"Content-Security-Policy\" content=\"script-src '" + hash_tok + "'; img-src 'none'\">"
+                        "</head><body>"
+                        "<img src=\"" + base + "/img.png\">"
+                        "<script>window.__blockedMeta = 1;</script>"
+                        "<script>" + hashed_code + "</script>"
+                        "</body></html>";
+                    CHECK(b.load_html(meta_html, Url::parse(base + "/meta")));
+                    CHECK(b.csp_policy().active());
+                    CHECK(img_hits.load() == 0);
+                    CHECK(b.js_engine().eval("String(typeof window.__blockedMeta)", &out) && out == "undefined");
+                    CHECK(b.js_engine().eval("String(window.__hashedOk)", &out) && out == "77");
+
+                    // Page with NO CSP allows inline scripts normally
+                    CHECK(b.load_html("<!doctype html><html><body><script>window.__noCsp = 9;</script></body></html>",
+                                      Url::parse(base + "/nocsp")));
+                    CHECK(!b.csp_policy().active());
+                    CHECK(b.js_engine().eval("String(window.__noCsp)", &out) && out == "9");
+                }
+            }
+
+            stop.store(true);
+            srv_thread.join();
+            ::close(srv);
+        }
+    }
+#endif
+
+    // -----------------------------------------------------------------------
+    // 4. C-4: Native X.509 DER Chain Verification (ECDSA-P256) & Fail-Closed CSPRNG
+    // -----------------------------------------------------------------------
+    {
+        // 4a. CSPRNG returns non-zero distinct entropy
+        uint8_t r1[32]{}, r2[32]{};
+        CHECK(tls_fill_csprng(r1, sizeof(r1)));
+        CHECK(tls_fill_csprng(r2, sizeof(r2)));
+        uint8_t or1 = 0, diff12 = 0;
+        for (size_t i = 0; i < 32; ++i) { or1 |= r1[i]; diff12 |= static_cast<uint8_t>(r1[i] ^ r2[i]); }
+        CHECK(or1 != 0 && diff12 != 0);
+
+        // 4b. Minimal pure-C++ DER builder + deterministic ECDSA-P256 signer (zero OpenSSL dependency!)
+        auto der_wrap = [](uint8_t tag, const std::vector<uint8_t>& body) -> std::vector<uint8_t> {
+            std::vector<uint8_t> out;
+            out.push_back(tag);
+            const size_t n = body.size();
+            if (n < 128u) {
+                out.push_back(static_cast<uint8_t>(n));
+            } else if (n <= 0xFFu) {
+                out.push_back(0x81u);
+                out.push_back(static_cast<uint8_t>(n));
+            } else {
+                out.push_back(0x82u);
+                out.push_back(static_cast<uint8_t>((n >> 8) & 0xFFu));
+                out.push_back(static_cast<uint8_t>(n & 0xFFu));
+            }
+            out.insert(out.end(), body.begin(), body.end());
+            return out;
+        };
+        auto der_int = [&](const uint8_t* be, size_t len) -> std::vector<uint8_t> {
+            size_t off = 0;
+            while (off + 1u < len && be[off] == 0u) ++off;
+            std::vector<uint8_t> v;
+            if ((be[off] & 0x80u) != 0u) v.push_back(0x00u);
+            v.insert(v.end(), be + off, be + len);
+            return der_wrap(0x02u, v);
+        };
+        auto der_bitstr = [&](const std::vector<uint8_t>& bits) -> std::vector<uint8_t> {
+            std::vector<uint8_t> v;
+            v.push_back(0x00u);
+            v.insert(v.end(), bits.begin(), bits.end());
+            return der_wrap(0x03u, v);
+        };
+        auto der_oid = [&](std::initializer_list<uint8_t> oid) -> std::vector<uint8_t> {
+            return der_wrap(0x06u, std::vector<uint8_t>(oid));
+        };
+        auto append_vec = [](std::vector<uint8_t>& dst, const std::vector<uint8_t>& src) {
+            dst.insert(dst.end(), src.begin(), src.end());
+        };
+
+        // Scalar arithmetic mod P-256 order n for deterministic ECDSA-P256 test signing
+        auto ecdsa_p256_sign = [&](const uint8_t priv[32], const uint8_t nonce_k[32],
+                                   const uint8_t* msg, size_t msg_len) -> std::vector<uint8_t> {
+            using namespace crypto::p256_detail;
+            uint32_t d[8]{}, k[8]{}, z[8]{};
+            uint8_t digest[32]{};
+            crypto::Sha256().update(msg, msg_len).final(digest);
+            for (int i = 0; i < 8; ++i) {
+                d[7 - i] = abi::rd_be32(priv + i * 4);
+                k[7 - i] = abi::rd_be32(nonce_k + i * 4);
+                z[7 - i] = abi::rd_be32(digest + i * 4);
+            }
+            if (fe_cmp(z, kN) >= 0) (void)u256_sub(z, z, kN);
+
+            // R = k * G -> r = R.x mod n
+            uint8_t rpub[65]{};
+            crypto::p256_public(rpub, nonce_k);
+            uint32_t r[8]{};
+            for (int i = 0; i < 8; ++i) r[7 - i] = abi::rd_be32(rpub + 1 + i * 4);
+            if (fe_cmp(r, kN) >= 0) (void)u256_sub(r, r, kN);
+
+            auto mod_n_add = [](uint32_t out[8], const uint32_t a[8], const uint32_t b[8]) {
+                uint32_t c = u256_add(out, a, b);
+                if (c != 0u || fe_cmp(out, kN) >= 0) (void)u256_sub(out, out, kN);
+            };
+            auto mod_n_mul = [&](uint32_t out[8], const uint32_t a[8], const uint32_t b[8]) {
+                uint32_t acc[8]{};
+                for (int bit = 255; bit >= 0; --bit) {
+                    mod_n_add(acc, acc, acc);
+                    if ((a[bit >> 5] >> (bit & 31)) & 1u) mod_n_add(acc, acc, b);
+                }
+                std::memcpy(out, acc, sizeof(acc));
+            };
+            // k_inv = k^(n-2) mod n
+            static constexpr uint32_t kNm2[8] = {
+                0xFC63254Fu, 0xF3B9CAC2u, 0xA7179E84u, 0xBCE6FAADu,
+                0xFFFFFFFFu, 0xFFFFFFFFu, 0x00000000u, 0xFFFFFFFFu,
+            };
+            uint32_t kinv[8]{};
+            kinv[0] = 1u;
+            for (int bit = 255; bit >= 0; --bit) {
+                mod_n_mul(kinv, kinv, kinv);
+                if ((kNm2[bit >> 5] >> (bit & 31)) & 1u) mod_n_mul(kinv, kinv, k);
+            }
+            uint32_t rd[8]{}, sum[8]{}, s[8]{};
+            mod_n_mul(rd, r, d);
+            mod_n_add(sum, z, rd);
+            mod_n_mul(s, kinv, sum);
+
+            uint8_t r_be[32]{}, s_be[32]{};
+            for (int i = 0; i < 8; ++i) {
+                abi::wr_be32(r_be + i * 4, r[7 - i]);
+                abi::wr_be32(s_be + i * 4, s[7 - i]);
+            }
+            std::vector<uint8_t> seq;
+            append_vec(seq, der_int(r_be, 32));
+            append_vec(seq, der_int(s_be, 32));
+            return der_wrap(0x30u, seq);
+        };
+
+        auto make_name = [&](const std::string& cn) -> std::vector<uint8_t> {
+            std::vector<uint8_t> atv;
+            append_vec(atv, der_oid({0x55, 0x04, 0x03}));
+            append_vec(atv, der_wrap(0x0Cu, std::vector<uint8_t>(cn.begin(), cn.end())));
+            return der_wrap(0x30u, der_wrap(0x31u, der_wrap(0x30u, atv)));
+        };
+
+        auto make_p256_cert = [&](uint8_t serial_byte,
+                                  const std::string& issuer_cn,
+                                  const std::string& subject_cn,
+                                  const std::string& not_before_utc,
+                                  const std::string& not_after_utc,
+                                  const uint8_t subj_pub[65],
+                                  bool is_ca,
+                                  const std::vector<std::string>& san_dns,
+                                  const std::vector<std::vector<uint8_t>>& san_ips,
+                                  const uint8_t signer_priv[32],
+                                  const uint8_t signer_k[32]) -> std::vector<uint8_t> {
+            const auto sig_alg = der_wrap(0x30u, der_oid({0x2a,0x86,0x48,0xce,0x3d,0x04,0x03,0x02}));
+            std::vector<uint8_t> tbs;
+            const uint8_t v3 = 2;
+            append_vec(tbs, der_wrap(0xA0u, der_int(&v3, 1)));
+            append_vec(tbs, der_int(&serial_byte, 1));
+            append_vec(tbs, sig_alg);
+            append_vec(tbs, make_name(issuer_cn));
+            std::vector<uint8_t> validity;
+            append_vec(validity, der_wrap(0x17u, std::vector<uint8_t>(not_before_utc.begin(), not_before_utc.end())));
+            append_vec(validity, der_wrap(0x17u, std::vector<uint8_t>(not_after_utc.begin(), not_after_utc.end())));
+            append_vec(tbs, der_wrap(0x30u, validity));
+            append_vec(tbs, make_name(subject_cn));
+
+            // SubjectPublicKeyInfo: id-ecPublicKey + secp256r1
+            std::vector<uint8_t> spki_alg_body;
+            append_vec(spki_alg_body, der_oid({0x2a,0x86,0x48,0xce,0x3d,0x02,0x01}));
+            append_vec(spki_alg_body, der_oid({0x2a,0x86,0x48,0xce,0x3d,0x03,0x01,0x07}));
+            std::vector<uint8_t> spki_body;
+            append_vec(spki_body, der_wrap(0x30u, spki_alg_body));
+            append_vec(spki_body, der_bitstr(std::vector<uint8_t>(subj_pub, subj_pub + 65)));
+            append_vec(tbs, der_wrap(0x30u, spki_body));
+
+            // Extensions [3]
+            std::vector<uint8_t> exts;
+            if (is_ca) {
+                std::vector<uint8_t> bc_ext;
+                append_vec(bc_ext, der_oid({0x55, 0x1d, 0x13}));
+                append_vec(bc_ext, der_wrap(0x04u, der_wrap(0x30u, der_wrap(0x01u, {0xFFu}))));
+                append_vec(exts, der_wrap(0x30u, bc_ext));
+                std::vector<uint8_t> ku_ext;
+                append_vec(ku_ext, der_oid({0x55, 0x1d, 0x0f}));
+                append_vec(ku_ext, der_wrap(0x04u, der_wrap(0x03u, {0x02u, 0x04u}))); // keyCertSign bit 5
+                append_vec(exts, der_wrap(0x30u, ku_ext));
+            }
+            if (!san_dns.empty() || !san_ips.empty()) {
+                std::vector<uint8_t> gns;
+                for (const auto& d : san_dns) {
+                    append_vec(gns, der_wrap(0x82u, std::vector<uint8_t>(d.begin(), d.end())));
+                }
+                for (const auto& ip : san_ips) {
+                    append_vec(gns, der_wrap(0x87u, ip));
+                }
+                std::vector<uint8_t> san_ext;
+                append_vec(san_ext, der_oid({0x55, 0x1d, 0x11}));
+                append_vec(san_ext, der_wrap(0x04u, der_wrap(0x30u, gns)));
+                append_vec(exts, der_wrap(0x30u, san_ext));
+            }
+            if (!exts.empty()) {
+                append_vec(tbs, der_wrap(0xA3u, der_wrap(0x30u, exts)));
+            }
+
+            const auto tbs_der = der_wrap(0x30u, tbs);
+            const auto sig = ecdsa_p256_sign(signer_priv, signer_k, tbs_der.data(), tbs_der.size());
+            std::vector<uint8_t> cert;
+            append_vec(cert, tbs_der);
+            append_vec(cert, sig_alg);
+            append_vec(cert, der_bitstr(sig));
+            return der_wrap(0x30u, cert);
+        };
+
+        uint8_t ca_priv[32]{}, leaf_priv[32]{}, rogue_priv[32]{}, k1[32]{}, k2[32]{}, k3[32]{};
+        ca_priv[31] = 0x11u; leaf_priv[31] = 0x22u; rogue_priv[31] = 0x33u;
+        k1[31] = 0x41u; k2[31] = 0x52u; k3[31] = 0x63u;
+        uint8_t ca_pub[65]{}, leaf_pub[65]{}, rogue_pub[65]{};
+        CHECK(crypto::p256_public(ca_pub, ca_priv));
+        CHECK(crypto::p256_public(leaf_pub, leaf_priv));
+        CHECK(crypto::p256_public(rogue_pub, rogue_priv));
+
+        const auto root_der = make_p256_cert(1, "Test Root CA", "Test Root CA",
+                                             "200101000000Z", "350101000000Z",
+                                             ca_pub, true, {}, {}, ca_priv, k1);
+        const auto leaf_der = make_p256_cert(2, "Test Root CA", "unused.invalid",
+                                             "200101000000Z", "350101000000Z",
+                                             leaf_pub, false,
+                                             {"app.example.com", "*.wild.example.com", "*.com"},
+                                             {{127, 0, 0, 1}},
+                                             ca_priv, k2);
+        const auto expired_der = make_p256_cert(3, "Test Root CA", "app.example.com",
+                                                "150101000000Z", "190101000000Z",
+                                                leaf_pub, false, {"app.example.com"}, {},
+                                                ca_priv, k3);
+        const auto rogue_root_der = make_p256_cert(4, "Rogue CA", "Rogue CA",
+                                                   "200101000000Z", "350101000000Z",
+                                                   rogue_pub, true, {}, {}, rogue_priv, k1);
+
+        const int64_t fixed_now = 1767225600LL; // 2026-01-01T00:00:00Z
+        const std::vector<std::vector<uint8_t>> roots = {root_der};
+        const std::vector<std::vector<uint8_t>> wrong_roots = {rogue_root_der};
+        std::string err;
+
+        // Valid chain + exact SAN, single-label wildcard SAN, and IP SAN
+        CHECK(verify_x509_chain({leaf_der}, "app.example.com", fixed_now, err, &roots));
+        CHECK(verify_x509_chain({leaf_der}, "sub.wild.example.com", fixed_now, err, &roots));
+        CHECK(verify_x509_chain({leaf_der}, "127.0.0.1", fixed_now, err, &roots));
+
+        // Rejects multi-label wildcard, bare apex, bare-TLD wildcard (*.com), wrong host, and CN when SAN present
+        CHECK(!verify_x509_chain({leaf_der}, "a.b.wild.example.com", fixed_now, err, &roots));
+        CHECK(!verify_x509_chain({leaf_der}, "wild.example.com", fixed_now, err, &roots));
+        CHECK(!verify_x509_chain({leaf_der}, "evil.com", fixed_now, err, &roots));
+        CHECK(!verify_x509_chain({leaf_der}, "unused.invalid", fixed_now, err, &roots));
+        CHECK(!verify_x509_chain({leaf_der}, "other.example.com", fixed_now, err, &roots));
+
+        // Rejects expired cert
+        CHECK(!verify_x509_chain({expired_der}, "app.example.com", fixed_now, err, &roots));
+
+        // Rejects untrusted root
+        CHECK(!verify_x509_chain({leaf_der}, "app.example.com", fixed_now, err, &wrong_roots));
+
+        // Rejects tampered signature (flip 1 bit in last byte)
+        auto tampered_der = leaf_der;
+        tampered_der.back() ^= 0x01u;
+        CHECK(!verify_x509_chain({tampered_der}, "app.example.com", fixed_now, err, &roots));
+
+        // Global extra root CA registration API
+        CHECK(tls_add_trusted_root_ca_der(root_der.data(), root_der.size()));
+        CHECK(verify_x509_chain({leaf_der}, "app.example.com", fixed_now, err, nullptr));
+        tls_clear_extra_root_cas();
+    }
+
+    // -----------------------------------------------------------------------
+    // 5. H-6 / M-4 / M-5: HTTP/2 header injection & CONTINUATION/HPACK bombs,
+    //    WebSocket oversized plen & mixed-content, fetch_file non-regular guard
+    // -----------------------------------------------------------------------
+    {
+        // 5a. HTTP/2 to_h2_headers strips pseudo-header injection, CTL/CRLF, and connection headers
+        HttpHeaderList raw_hdrs = {
+            {":path", "/admin"},
+            {":authority", "evil.example"},
+            {"X-Bad\r\nInject", "1"},
+            {"X-BadVal", "ok\r\nX-Injected: yes"},
+            {"Connection", "keep-alive"},
+            {"Transfer-Encoding", "chunked"},
+            {"X-Good", "allowed-value"},
+        };
+        const auto h2h = HttpClient::to_h2_headers(raw_hdrs, Url::parse("https://example.com/ok"), "GET", true, HttpPriority::Normal);
+        int pseudo_path_cnt = 0;
+        bool saw_good = false, saw_bad = false;
+        for (const auto& kv : h2h) {
+            if (kv.first == ":path") {
+                ++pseudo_path_cnt;
+                if (kv.second == "/admin") saw_bad = true;
+            }
+            if (kv.first == ":authority" && kv.second == "evil.example") saw_bad = true;
+            if (kv.first == "connection" || kv.first == "transfer-encoding" || kv.first == "x-badval") saw_bad = true;
+            if (kv.first == "x-good" && kv.second == "allowed-value") saw_good = true;
+        }
+        CHECK(pseudo_path_cnt == 1 && saw_good && !saw_bad);
+
+        // 5b. HPACK decode rejects >256 headers
+        HpackCodec enc, dec;
+        H2HeaderList many;
+        for (int i = 0; i < 300; ++i) many.emplace_back("x-h" + std::to_string(i), "v");
+        std::vector<uint8_t> hpack_blob;
+        enc.encode(many, hpack_blob);
+        H2HeaderList dec_out;
+        CHECK(!dec.decode(hpack_blob.data(), hpack_blob.size(), dec_out));
+
+        // 5c. HTTP/2 CONTINUATION bomb (>32 CONTINUATION frames) rejected
+        std::vector<uint8_t> bomb_stream;
+        auto push_h2_frame = [&](H2FrameType t, uint8_t fl, uint32_t sid, const uint8_t* pl, size_t plen) {
+            H2Frame f;
+            f.type = t; f.flags = fl; f.stream_id = sid;
+            if (pl && plen) f.payload.assign(pl, pl + plen);
+            auto encf = h2_encode_frame(f);
+            bomb_stream.insert(bomb_stream.end(), encf.begin(), encf.end());
+        };
+        const uint8_t dummy_h = 0x88u; // :status 200
+        push_h2_frame(H2FrameType::Headers, 0, 1u, &dummy_h, 1u);
+        for (int i = 0; i < 40; ++i) {
+            push_h2_frame(H2FrameType::Continuation, (i == 39) ? h2_flags::kEndHeaders : 0, 1u, &dummy_h, 1u);
+        }
+        size_t rx_pos = 0;
+        H2HeaderList req_h = {{":method", "GET"}, {":scheme", "https"}, {":authority", "example.com"}, {":path", "/"}};
+        auto h2_res = h2_perform_request(
+            req_h, nullptr, 0,
+            [&](uint8_t* dst, size_t n) -> ssize_t {
+                if (rx_pos >= bomb_stream.size()) return 0;
+                size_t take = std::min(n, bomb_stream.size() - rx_pos);
+                std::memcpy(dst, bomb_stream.data() + rx_pos, take);
+                rx_pos += take;
+                return static_cast<ssize_t>(take);
+            },
+            [](const uint8_t*, size_t) -> bool { return true; });
+        CHECK(!h2_res.error.empty());
+
+        // 5d. WebSocket parser rejects oversized plen (>64 MiB and 32-bit wrap values)
+        {
+            WsFrameParser p1;
+            const uint8_t big_frame[10] = {0x82u, 127u, 0x00, 0x00, 0x00, 0x00, 0x05, 0x00, 0x00, 0x00}; // 80 MiB
+            p1.feed(big_frame, sizeof(big_frame));
+            WsFrame out;
+            CHECK(!p1.next_frame(out) && p1.protocol_error());
+
+            WsFrameParser p2;
+            const uint8_t wrap_frame[10] = {0x82u, 127u, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00}; // 4 GiB (wraps 32-bit!)
+            p2.feed(wrap_frame, sizeof(wrap_frame));
+            CHECK(!p2.next_frame(out) && p2.protocol_error());
+        }
+
+        // 5e. WebSocket blocks mixed-content ws:// from https:// and PNA public -> private
+        {
+            WebSocketClient ws;
+            CHECK(!ws.connect(Url::parse("ws://example.com/socket"), "https://example.com"));
+            CHECK(!ws.connect(Url::parse("ws://169.254.169.254/ws"), "https://public.example"));
+            CHECK(!ws.connect(Url::parse("wss://127.0.0.1:443/ws"), "https://public.example"));
+        }
+
+        // 5f. fetch_file refuses non-regular files (/dev/zero cannot hang/OOM)
+#ifndef BRWSR_KRNL
+        {
+            HttpClient hc;
+            auto f_res = hc.fetch(Url::parse("file:///dev/zero"));
+            CHECK(!f_res.ok() && !f_res.error.empty());
+        }
+#endif
+    }
+}
+
 } // namespace
 
 void record_test_result(bool ok, const char* file, int line, const char* expr) {
@@ -8373,6 +9061,7 @@ int main() {
     test_wave2_speedometer_reddit_spa_js();
     test_wave2_browser_loader_redirects();
     test_phase1_js_sop_dom_wasm_security();
+    test_phase1_net_cors_csp_tls_security();
 
     std::printf("brwsr tests: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

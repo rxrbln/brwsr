@@ -14,10 +14,14 @@
 #include "crypto/sha512.h"
 #include "crypto/wipe.h"
 
+#include <cerrno>
 #include <cstdio>
 #include <cstring>
 #include <fcntl.h>
 #include <unistd.h>
+#ifndef BRWSR_KRNL
+#include <sys/random.h>
+#endif
 
 namespace brwsr {
 
@@ -79,28 +83,48 @@ void inc_ctr_bits(uint8_t ctr[16], size_t bits) {
 
 } // namespace
 
+namespace {
+
+bool fill_os_csprng(uint8_t* dst, size_t len) {
+    if (!dst || len == 0) return true;
+    size_t got = 0;
+#ifndef BRWSR_KRNL
+    while (got < len) {
+        ssize_t r = ::getrandom(dst + got, len - got, 0);
+        if (r > 0) {
+            got += static_cast<size_t>(r);
+            continue;
+        }
+        if (r < 0 && errno == EINTR) continue;
+        if (r < 0 && errno == ENOSYS) break; // fallback to /dev/urandom below
+        return false;
+    }
+    if (got == len) return true;
+#endif
+    int fd = ::open("/dev/urandom", O_RDONLY);
+    if (fd < 0) return false;
+    while (got < len) {
+        ssize_t r = ::read(fd, dst + got, len - got);
+        if (r > 0) {
+            got += static_cast<size_t>(r);
+            continue;
+        }
+        if (r < 0 && errno == EINTR) continue;
+        break;
+    }
+    ::close(fd);
+    return got == len;
+}
+
+} // namespace
+
 void webcrypto_random(uint8_t* dst, size_t len) {
     if (!dst || len == 0) return;
-    int fd = ::open("/dev/urandom", O_RDONLY);
-    if (fd >= 0) {
-        size_t got = 0;
-        while (got < len) {
-            ssize_t r = ::read(fd, dst + got, len - got);
-            if (r <= 0) break;
-            got += static_cast<size_t>(r);
-        }
-        ::close(fd);
-        if (got == len) return;
+    if (!fill_os_csprng(dst, len)) {
+        // Fail closed: never emit deterministic fallback PRNG bytes.
+        crypto::wipe(dst, len);
+        __builtin_trap();
     }
-    static uint64_t seed = 0x243F6A8885A308D3ULL;
-    uint64_t s = seed ^ reinterpret_cast<uintptr_t>(dst) ^ (len * 0x9E3779B97F4A7C15ULL);
-    for (size_t i = 0; i < len; ++i) {
-        s ^= s >> 12;
-        s ^= s << 25;
-        s ^= s >> 27;
-        dst[i] = static_cast<uint8_t>((s * 0x2545F4914F6CDD1DULL) >> 56);
-    }
-    seed = s;
 }
 
 std::string webcrypto_random_uuid() {

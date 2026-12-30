@@ -7,6 +7,7 @@
 #include "abi/endian.h"
 #include "core/str.h"
 #include "crypto/sha1.h"
+#include "net/security.h"
 
 #include <algorithm>
 #include <cerrno>
@@ -17,7 +18,11 @@
 #include <poll.h>
 #include <sys/socket.h>
 #include <sys/time.h>
+#include <time.h>
 #include <unistd.h>
+#ifndef BRWSR_KRNL
+#include <sys/random.h>
+#endif
 
 namespace brwsr {
 
@@ -39,29 +44,45 @@ std::string base64_encode(const uint8_t* data, size_t len) {
     return out;
 }
 
-uint32_t next_mask_u32(uint32_t& state) {
-    uint32_t x = state ? state : 0x9E3779B9u;
-    x ^= x << 13;
-    x ^= x >> 17;
-    x ^= x << 5;
-    state = x;
-    return x;
+constexpr uint64_t kMaxWsFrameBytes = 64ULL * 1024ULL * 1024ULL;
+constexpr uint64_t kMaxWsMessageBytes = 64ULL * 1024ULL * 1024ULL;
+constexpr int64_t  kWsHandshakeDeadlineMs = 15000;
+
+int64_t ws_monotonic_ms() {
+    struct timespec ts{};
+    ::clock_gettime(CLOCK_MONOTONIC, &ts);
+    return static_cast<int64_t>(ts.tv_sec) * 1000 + static_cast<int64_t>(ts.tv_nsec / 1000000);
 }
 
-void fill_ws_random(uint8_t* out, size_t n) {
-    int fd = ::open("/dev/urandom", O_RDONLY);
-    if (fd >= 0) {
-        size_t got = 0;
-        while (got < n) {
-            ssize_t r = ::read(fd, out + got, n - got);
-            if (r <= 0) break;
+bool fill_ws_random(uint8_t* out, size_t n) {
+    if (!out || n == 0) return true;
+    size_t got = 0;
+#ifndef BRWSR_KRNL
+    while (got < n) {
+        ssize_t r = ::getrandom(out + got, n - got, 0);
+        if (r > 0) {
             got += static_cast<size_t>(r);
+            continue;
         }
-        ::close(fd);
-        if (got == n) return;
+        if (r < 0 && errno == EINTR) continue;
+        if (r < 0 && errno == ENOSYS) break;
+        return false;
     }
-    uint32_t s = 0xA511E9B3u ^ static_cast<uint32_t>(reinterpret_cast<uintptr_t>(out));
-    for (size_t i = 0; i < n; ++i) out[i] = static_cast<uint8_t>(next_mask_u32(s) & 0xFFu);
+    if (got == n) return true;
+#endif
+    int fd = ::open("/dev/urandom", O_RDONLY);
+    if (fd < 0) return false;
+    while (got < n) {
+        ssize_t r = ::read(fd, out + got, n - got);
+        if (r > 0) {
+            got += static_cast<size_t>(r);
+            continue;
+        }
+        if (r < 0 && errno == EINTR) continue;
+        break;
+    }
+    ::close(fd);
+    return got == n;
 }
 
 int connect_tcp_timeout(const std::string& host, uint16_t port, int timeout_sec) {
@@ -186,22 +207,28 @@ bool WsFrameParser::next_frame(WsFrame& out) {
             std::memcpy(mk, p + hdr, 4);
             hdr += 4;
         }
-        if (avail < hdr + plen) return false;
+        // Reject oversized frames before length math so 32-bit platforms cannot wrap hdr + plen.
+        if (plen > kMaxWsFrameBytes || plen > static_cast<uint64_t>(SIZE_MAX) - static_cast<uint64_t>(hdr)) {
+            _error = true;
+            return false;
+        }
+        const size_t payload_len = static_cast<size_t>(plen);
+        if (avail < hdr || avail - hdr < payload_len) return false;
 
-        std::vector<uint8_t> payload(static_cast<size_t>(plen));
-        if (plen > 0) {
+        std::vector<uint8_t> payload(payload_len);
+        if (payload_len > 0) {
             const uint8_t* src = p + hdr;
             if (masked) {
-                for (size_t i = 0; i < plen; ++i) payload[i] = src[i] ^ mk[i & 3u];
+                for (size_t i = 0; i < payload_len; ++i) payload[i] = src[i] ^ mk[i & 3u];
             } else {
-                std::memcpy(payload.data(), src, static_cast<size_t>(plen));
+                std::memcpy(payload.data(), src, payload_len);
             }
         }
-        _pos += hdr + static_cast<size_t>(plen);
+        _pos += hdr + payload_len;
 
         const bool is_control = (static_cast<uint8_t>(op) & 0x08u) != 0;
         if (is_control) {
-            if (!fin || plen > 125) {
+            if (!fin || payload_len > 125) {
                 _error = true;
                 return false;
             }
@@ -214,6 +241,12 @@ bool WsFrameParser::next_frame(WsFrame& out) {
         if (op == WsOpcode::Continuation) {
             if (!_in_frag) {
                 _error = true;
+                return false;
+            }
+            const size_t max_msg = static_cast<size_t>(std::min<uint64_t>(kMaxWsMessageBytes, SIZE_MAX));
+            if (payload.size() > max_msg - _frag_payload.size()) {
+                _error = true;
+                _frag_payload.clear();
                 return false;
             }
             _frag_payload.insert(_frag_payload.end(), payload.begin(), payload.end());
@@ -233,6 +266,10 @@ bool WsFrameParser::next_frame(WsFrame& out) {
             return false;
         }
         if (!fin) {
+            if (static_cast<uint64_t>(payload.size()) > kMaxWsMessageBytes) {
+                _error = true;
+                return false;
+            }
             _in_frag = true;
             _frag_op = op;
             _frag_payload = std::move(payload);
@@ -309,10 +346,27 @@ bool WebSocketClient::connect(const Url& url, const std::string& origin, const s
     };
     if (has_ctl(origin) || has_ctl(protocols) || has_ctl(url.host) || has_ctl(url.path) || has_ctl(url.query))
         return false;
+
+    // Mixed Content & Private Network Access (PNA): block insecure ws:// from https:// origins
+    // (except loopback) and block public origins from connecting to loopback/private addresses.
+    if (!origin.empty()) {
+        const Url orig_u = Url::parse(origin);
+        if (orig_u.valid) {
+            if (ascii_ieq(orig_u.scheme, "https") && url.scheme == "ws" &&
+                classify_host_address_space(url.host) != IpAddressSpace::Local) {
+                return false;
+            }
+            if (!is_pna_allowed(orig_u, url)) {
+                return false;
+            }
+        }
+    }
+
     _url = url.str();
     _use_tls = (url.scheme == "wss");
     _state = State::Connecting;
 
+    const int64_t handshake_deadline_ms = ws_monotonic_ms() + kWsHandshakeDeadlineMs;
     const uint16_t port = url.port ? url.port : (_use_tls ? 443 : 80);
     _fd = connect_tcp_timeout(url.host, port, 5);
     if (_fd < 0) {
@@ -321,16 +375,24 @@ bool WebSocketClient::connect(const Url& url, const std::string& origin, const s
     }
 
     if (_use_tls) {
+        const int64_t rem_tls = handshake_deadline_ms - ws_monotonic_ms();
+        if (rem_tls <= 0) {
+            close_socket();
+            return false;
+        }
         _tls = std::make_unique<TlsStream>();
         std::string err;
-        if (!_tls->connect(_fd, url.host, err)) {
+        if (!_tls->connect(_fd, url.host, err, false, port, CancelToken{}, static_cast<int>(rem_tls))) {
             close_socket();
             return false;
         }
     }
 
     uint8_t nonce[16]{};
-    fill_ws_random(nonce, sizeof(nonce));
+    if (!fill_ws_random(nonce, sizeof(nonce))) {
+        close_socket();
+        return false;
+    }
     const std::string ws_key = base64_encode(nonce, sizeof(nonce));
     const std::string expected_accept = ws_compute_accept_key(ws_key);
 
@@ -360,12 +422,28 @@ bool WebSocketClient::connect(const Url& url, const std::string& origin, const s
         return false;
     }
 
-    // Read HTTP 101 Switching Protocols response headers
+    // Read HTTP 101 Switching Protocols response headers with total wall-clock handshake deadline
     std::string hdr_buf;
     size_t hdr_end = std::string::npos;
     uint8_t tmp[1024];
     while (hdr_buf.size() < 16384) {
+        const int64_t rem_ms = handshake_deadline_ms - ws_monotonic_ms();
+        if (rem_ms <= 0) {
+            close_socket();
+            return false;
+        }
+        if (!_use_tls || !_tls || _tls->pending() == 0) {
+            struct pollfd pfd{_fd, POLLIN, 0};
+            int pr = ::poll(&pfd, 1, static_cast<int>(std::min<int64_t>(rem_ms, 1000)));
+            if (pr == 0) continue;
+            if (pr < 0) {
+                if (errno == EINTR) continue;
+                close_socket();
+                return false;
+            }
+        }
         ssize_t r = _use_tls ? _tls->read(tmp, sizeof(tmp)) : ::recv(_fd, tmp, sizeof(tmp), 0);
+        if (r < 0 && errno == EINTR) continue;
         if (r <= 0) {
             close_socket();
             return false;
@@ -421,7 +499,7 @@ bool WebSocketClient::connect(const Url& url, const std::string& origin, const s
 bool WebSocketClient::send_text(std::string_view msg) {
     if (_state != State::Open) return false;
     uint32_t mask = 0;
-    fill_ws_random(reinterpret_cast<uint8_t*>(&mask), sizeof(mask));
+    if (!fill_ws_random(reinterpret_cast<uint8_t*>(&mask), sizeof(mask))) return false;
     auto frame = ws_encode_frame(WsOpcode::Text, reinterpret_cast<const uint8_t*>(msg.data()),
                                  msg.size(), true, mask, true);
     return write_raw(frame.data(), frame.size());
@@ -430,7 +508,7 @@ bool WebSocketClient::send_text(std::string_view msg) {
 bool WebSocketClient::send_binary(const uint8_t* data, size_t len) {
     if (_state != State::Open) return false;
     uint32_t mask = 0;
-    fill_ws_random(reinterpret_cast<uint8_t*>(&mask), sizeof(mask));
+    if (!fill_ws_random(reinterpret_cast<uint8_t*>(&mask), sizeof(mask))) return false;
     auto frame = ws_encode_frame(WsOpcode::Binary, data, len, true, mask, true);
     return write_raw(frame.data(), frame.size());
 }
@@ -443,10 +521,11 @@ void WebSocketClient::close(uint16_t code, std::string_view reason) {
         abi::wr_be16(payload.data(), code);
         if (payload.size() > 2) std::memcpy(payload.data() + 2, reason.data(), payload.size() - 2);
         uint32_t mask = 0;
-        fill_ws_random(reinterpret_cast<uint8_t*>(&mask), sizeof(mask));
-        auto frame = ws_encode_frame(WsOpcode::Close, payload.data(), payload.size(),
-                                     true, mask, true);
-        write_raw(frame.data(), frame.size());
+        if (fill_ws_random(reinterpret_cast<uint8_t*>(&mask), sizeof(mask))) {
+            auto frame = ws_encode_frame(WsOpcode::Close, payload.data(), payload.size(),
+                                         true, mask, true);
+            write_raw(frame.data(), frame.size());
+        }
     }
     close_socket();
 }
@@ -483,9 +562,13 @@ void WebSocketClient::poll(std::vector<WsEvent>& out_events) {
             ev.binary = std::move(f.payload);
             out_events.push_back(std::move(ev));
         } else if (f.opcode == WsOpcode::Ping) {
-            auto pong = ws_encode_frame(WsOpcode::Pong, f.payload.data(), f.payload.size(),
-                                        true, next_mask_u32(_mask_rng), true);
-            write_raw(pong.data(), pong.size());
+            uint32_t pong_mask = 0;
+            if (fill_ws_random(reinterpret_cast<uint8_t*>(&pong_mask), sizeof(pong_mask))) {
+                _mask_rng = pong_mask;
+                auto pong = ws_encode_frame(WsOpcode::Pong, f.payload.data(), f.payload.size(),
+                                            true, pong_mask, true);
+                write_raw(pong.data(), pong.size());
+            }
         } else if (f.opcode == WsOpcode::Close) {
             WsEvent ev;
             ev.type = WsEvent::Type::Close;

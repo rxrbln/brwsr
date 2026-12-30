@@ -27,6 +27,7 @@
 #include <netdb.h>
 #include <poll.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/time.h>
 #include <time.h>
 #include <unistd.h>
@@ -40,7 +41,6 @@
 #include <mutex>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
-#include <sys/stat.h>
 #include <thread>
 #endif
 
@@ -1160,7 +1160,7 @@ inline constexpr size_t kMaxCookiesPerSite  = 180;
 inline constexpr size_t kKeepCookiesPerSite = 150;
 inline constexpr size_t kMaxCookiesTotal    = 3300;
 inline constexpr size_t kKeepCookiesTotal   = 3000;
-inline constexpr size_t kMaxCookieRowBytes  = 4u * (kMaxCookieBytes + kMaxCookieAttrBytes);
+[[maybe_unused]] inline constexpr size_t kMaxCookieRowBytes  = 4u * (kMaxCookieBytes + kMaxCookieAttrBytes);
 
 inline constexpr const char* kAcceptEncodingHeader = "zstd, br, gzip, deflate";
 
@@ -4026,23 +4026,116 @@ HttpResponse HttpClient::send(const HttpRequest& req, int max_redirects, CancelT
 
 HttpResponse HttpClient::send_cors(const HttpRequest& req, std::string_view page_origin,
                                    bool credentials, int max_redirects, CancelToken cancel) {
+    return send_cors(req, page_origin, FetchMode::Cors,
+                     credentials ? FetchCredentials::Include : FetchCredentials::SameOrigin,
+                     max_redirects, cancel, false);
+}
+
+HttpResponse HttpClient::send_cors(const HttpRequest& req, std::string_view page_origin,
+                                   FetchMode mode, FetchCredentials credentials,
+                                   int max_redirects, CancelToken cancel, bool enforce_pna) {
     if (!req.url.valid) {
         HttpResponse r;
         r.error = "Invalid URL";
         return r;
     }
     const CancelToken eff_cancel = effective_cancel(cancel);
-    std::string target_origin = req.url.origin();
-    std::string_view orig = trim_view(page_origin);
-    if (!orig.empty() && ascii_ieq(target_origin, orig)) {
-        return send(req, max_redirects, eff_cancel);
+    const std::string_view orig = trim_view(page_origin);
+    const Url orig_url = orig.empty() ? Url{} : Url::parse(orig);
+
+    // Fetch Standard §4.5: data: URLs are allowed without CORS preflight; file: is blocked from non-file origins.
+    if (req.url.scheme == "data") {
+        return fetch_data(req.url);
+    }
+    if (req.url.scheme == "file") {
+        if (!orig_url.valid || orig_url.scheme != "file") {
+            HttpResponse blocked;
+            blocked.final_url = req.url;
+            blocked.error = "Blocked cross-scheme file:// fetch";
+            return blocked;
+        }
+        return fetch_file(req.url);
+    }
+
+    // Private Network Access (PNA) / SSRF protection
+    if (enforce_pna && orig_url.valid && !is_pna_allowed(orig_url, req.url)) {
+        HttpResponse blocked;
+        blocked.final_url = req.url;
+        blocked.error = "Blocked by Private Network Access policy";
+        return blocked;
     }
 
     std::string meth = req.method.empty() ? std::string("GET") : req.method;
     for (char& c : meth) if (c >= 'a' && c <= 'z') c = static_cast<char>(c - ('a' - 'A'));
+    if (!is_valid_http_token(meth)) {
+        HttpResponse blocked;
+        blocked.final_url = req.url;
+        blocked.error = "Invalid HTTP method";
+        return blocked;
+    }
+
+    // Fetch Standard §2.2.2: strip forbidden request-header names and invalid/CTL headers.
+    std::vector<std::pair<std::string, std::string>> safe_hdrs;
+    safe_hdrs.reserve(req.headers.size());
+    for (const auto& kv : req.headers) {
+        std::string_view kn = trim_view(kv.first);
+        if (!is_valid_http_token(kn) || has_ctl_chars(kv.second)) continue;
+        if (is_fetch_forbidden_header(kn)) continue;
+        safe_hdrs.emplace_back(std::string(kn), kv.second);
+    }
+
+    const std::string target_origin = req.url.origin();
+    const bool is_same_origin = !orig.empty() && ascii_ieq(target_origin, orig);
+    const bool is_same_site = orig_url.valid ? urls_same_site(orig_url, req.url) : false;
+
+    const bool send_cookies = (credentials == FetchCredentials::Include) ||
+                              (credentials == FetchCredentials::SameOrigin && is_same_origin);
+
+    if (is_same_origin) {
+        if (meth == "GET" && safe_hdrs.empty() && req.body.empty() &&
+            req.priority == HttpPriority::Normal && send_cookies) {
+            return fetch(req.url, max_redirects, req.xhr, eff_cancel);
+        }
+        return fetch_uncached(req.url, max_redirects, req.xhr, meth, &safe_hdrs, req.body,
+                              send_cookies, true, eff_cancel, req.priority);
+    }
+
+    // Cross-origin request handling
+    if (mode == FetchMode::SameOrigin) {
+        HttpResponse blocked;
+        blocked.final_url = req.url;
+        blocked.error = "CORS blocked: request mode is same-origin";
+        return blocked;
+    }
+
+    if (mode == FetchMode::NoCors) {
+        if (!cors_is_simple_method(meth)) {
+            HttpResponse blocked;
+            blocked.final_url = req.url;
+            blocked.error = "CORS blocked: non-simple method in no-cors mode";
+            return blocked;
+        }
+        std::vector<std::pair<std::string, std::string>> simple_hdrs;
+        for (const auto& kv : safe_hdrs) {
+            if (cors_is_simple_header(kv.first, kv.second)) simple_hdrs.push_back(kv);
+        }
+        if (meth == "POST" && !orig.empty()) {
+            simple_hdrs.emplace_back("Origin", std::string(orig));
+        }
+        HttpResponse raw = fetch_uncached(req.url, max_redirects, true, meth, &simple_hdrs, req.body,
+                                          send_cookies, is_same_site, eff_cancel, req.priority);
+        if (!raw.error.empty()) return raw;
+        // Fetch Standard §4.6: opaque filtered response hides status, headers, and body from JS.
+        HttpResponse opaque;
+        opaque.status = 0;
+        opaque.final_url = req.url;
+        return opaque;
+    }
+
+    const bool cors_creds = (credentials == FetchCredentials::Include);
 
     std::vector<std::string> non_simple_hdrs;
-    for (const auto& kv : req.headers) {
+    for (const auto& kv : safe_hdrs) {
         if (!cors_is_simple_header(kv.first, kv.second)) {
             std::string lh = ascii_lower(trim_view(kv.first));
             if (std::find(non_simple_hdrs.begin(), non_simple_hdrs.end(), lh) == non_simple_hdrs.end()) {
@@ -4053,7 +4146,7 @@ HttpResponse HttpClient::send_cors(const HttpRequest& req, std::string_view page
     std::sort(non_simple_hdrs.begin(), non_simple_hdrs.end());
 
     // Fetch Standard: OPTIONS preflight for non-simple cross-origin requests, with Max-Age cache
-    if (!cors_is_simple_request(meth, req.headers)) {
+    if (!cors_is_simple_request(meth, safe_hdrs)) {
         const std::string req_url_s = req.url.str();
         const int64_t now_ep = current_epoch_sec();
         bool preflight_cached = false;
@@ -4061,7 +4154,7 @@ HttpResponse HttpClient::send_cors(const HttpRequest& req, std::string_view page
 #ifndef BRWSR_KRNL
             std::lock_guard<std::mutex> lk(_cors_mu);
 #endif
-            preflight_cached = _cors_preflight_cache.lookup(orig, req_url_s, meth, non_simple_hdrs, credentials, now_ep);
+            preflight_cached = _cors_preflight_cache.lookup(orig, req_url_s, meth, non_simple_hdrs, cors_creds, now_ep);
         }
 
         if (!preflight_cached) {
@@ -4077,7 +4170,7 @@ HttpResponse HttpClient::send_cors(const HttpRequest& req, std::string_view page
                 pre_hdrs.emplace_back("Access-Control-Request-Headers", std::move(joined));
             }
             HttpResponse pre_res = fetch_uncached(req.url, 0, true, "OPTIONS", &pre_hdrs, {}, false, false, eff_cancel);
-            if (!cors_check_preflight(pre_res, orig, meth, non_simple_hdrs, credentials)) {
+            if (!cors_check_preflight(pre_res, orig, meth, non_simple_hdrs, cors_creds)) {
                 HttpResponse blocked;
                 blocked.final_url = req.url;
                 blocked.error = "CORS preflight rejected";
@@ -4088,26 +4181,26 @@ HttpResponse HttpClient::send_cors(const HttpRequest& req, std::string_view page
 #ifndef BRWSR_KRNL
                 std::lock_guard<std::mutex> lk(_cors_mu);
 #endif
-                _cors_preflight_cache.store(orig, req_url_s, meth, non_simple_hdrs, credentials,
+                _cors_preflight_cache.store(orig, req_url_s, meth, non_simple_hdrs, cors_creds,
                                             max_age, current_epoch_sec());
             }
         }
     }
 
-    std::vector<std::pair<std::string, std::string>> actual_hdrs = req.headers;
-    bool has_origin = false;
-    for (const auto& kv : actual_hdrs) {
-        if (ascii_ieq(kv.first, "origin")) { has_origin = true; break; }
-    }
-    if (!has_origin && !orig.empty()) {
+    std::vector<std::pair<std::string, std::string>> actual_hdrs = std::move(safe_hdrs);
+    if (!orig.empty()) {
         actual_hdrs.emplace_back("Origin", std::string(orig));
     }
 
-    Url orig_url = Url::parse(orig);
-    const bool same_site = urls_same_site(orig_url, req.url);
     HttpResponse res = fetch_uncached(req.url, max_redirects, true, meth, &actual_hdrs, req.body,
-                                      credentials, same_site, eff_cancel);
-    if (!cors_check_response(res, orig, credentials)) {
+                                      send_cookies, is_same_site, eff_cancel, req.priority);
+    if (enforce_pna && orig_url.valid && res.final_url.valid && !is_pna_allowed(orig_url, res.final_url)) {
+        HttpResponse blocked;
+        blocked.final_url = res.final_url;
+        blocked.error = "Blocked by Private Network Access policy";
+        return blocked;
+    }
+    if (!cors_check_response(res, orig, cors_creds)) {
         HttpResponse blocked;
         blocked.final_url = res.final_url.valid ? res.final_url : req.url;
         blocked.error = "CORS blocked: Access-Control-Allow-Origin check failed";
@@ -4134,6 +4227,12 @@ HttpResponse HttpClient::follow_redirect(const Url& from_url, int status, std::s
         HttpResponse blocked;
         blocked.final_url = from_url;
         blocked.error = "Blocked cross-scheme redirect";
+        return blocked;
+    }
+    if (!is_pna_allowed(from_url, next)) {
+        HttpResponse blocked;
+        blocked.final_url = from_url;
+        blocked.error = "Blocked redirect to private network";
         return blocked;
     }
 
@@ -4695,13 +4794,32 @@ HttpResponse HttpClient::fetch_file(const Url& url) {
         r.error = "Cannot open file: " + fpath;
         return r;
     }
-    std::fseek(fp, 0, SEEK_END);
-    long sz = std::ftell(fp);
-    std::fseek(fp, 0, SEEK_SET);
+    struct stat st{};
+    const int fd = ::fileno(fp);
+    if (fd < 0 || ::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+        std::fclose(fp);
+        r.status = 403;
+        r.error = "Refusing to read non-regular file: " + fpath;
+        return r;
+    }
+    static constexpr uint64_t kMaxFileReadBytes = 256ULL * 1024ULL * 1024ULL;
+    if (st.st_size < 0 || static_cast<uint64_t>(st.st_size) > kMaxFileReadBytes ||
+        static_cast<uint64_t>(st.st_size) > static_cast<uint64_t>(SIZE_MAX)) {
+        std::fclose(fp);
+        r.status = 413;
+        r.error = "File exceeds maximum allowed size: " + fpath;
+        return r;
+    }
+    const size_t sz = static_cast<size_t>(st.st_size);
     if (sz > 0) {
-        r.body.resize(static_cast<size_t>(sz));
-        size_t got = std::fread(r.body.data(), 1, r.body.size(), fp);
-        r.body.resize(got);
+        r.body.resize(sz);
+        size_t total = 0;
+        while (total < sz) {
+            size_t got = std::fread(r.body.data() + total, 1, sz - total, fp);
+            if (got == 0) break;
+            total += got;
+        }
+        r.body.resize(total);
     }
     std::fclose(fp);
     r.status = 200;
@@ -4714,6 +4832,14 @@ HttpResponse HttpClient::fetch_file(const Url& url) {
 // ---------------------------------------------------------------------------
 
 void HttpClient::store_set_cookie(const Url& url, std::string_view set_cookie_header) {
+    store_set_cookie_impl(url, set_cookie_header, false);
+}
+
+void HttpClient::set_cookie_from_js(const Url& url, std::string_view set_cookie_str) {
+    store_set_cookie_impl(url, set_cookie_str, true);
+}
+
+void HttpClient::store_set_cookie_impl(const Url& url, std::string_view set_cookie_header, bool from_js) {
     size_t semi = set_cookie_header.find(';');
     std::string_view pair = trim_view(semi == std::string_view::npos ? set_cookie_header
                                                                       : set_cookie_header.substr(0, semi));
@@ -4802,6 +4928,7 @@ void HttpClient::store_set_cookie(const Url& url, std::string_view set_cookie_he
         }
     }
 
+    if (from_js && c.http_only) return;
     if (c.secure && !req_secure) return;
     if (c.same_site == CookieSameSite::None && !c.secure) return;
     if (ascii_istarts_with(c.name, "__secure-")) {
@@ -4837,6 +4964,7 @@ void HttpClient::store_set_cookie(const Url& url, std::string_view set_cookie_he
     auto& bucket = _cookies_by_domain[domain];
     for (auto it = bucket.begin(); it != bucket.end(); ++it) {
         if (it->name == c.name && it->path == c.path) {
+            if (from_js && it->http_only) return;
             if (it->secure && !req_secure) return;
             if (expired) {
                 bucket.erase(it);
@@ -4877,9 +5005,19 @@ size_t HttpClient::adjust_cookie_count_locked(const std::string& domain, ptrdiff
 // Evicts below the limit, so a full jar is not scanned again for every new cookie.
 void HttpClient::evict_cookies_locked(const std::string& site, size_t keep) {
     const int64_t now = current_epoch_sec();
-    using Rank = std::tuple<bool, bool, uint64_t>; // {live, secure, last_access}
+    struct Rank {
+        bool live = false;
+        bool secure = false;
+        uint64_t last_access = 0;
+        bool operator<(const Rank& o) const {
+            if (live != o.live) return live < o.live;
+            if (secure != o.secure) return secure < o.secure;
+            return last_access < o.last_access;
+        }
+        bool operator<=(const Rank& o) const { return !(o < *this); }
+    };
     auto rank = [now](const StoredCookie& c) {
-        return Rank(!c.persistent || c.expires_epoch > now, c.secure, c.last_access);
+        return Rank{!c.persistent || c.expires_epoch > now, c.secure, c.last_access};
     };
     std::vector<std::string> domains;
     std::vector<Rank> order;
@@ -4908,6 +5046,45 @@ void HttpClient::evict_cookies_locked(const std::string& site, size_t keep) {
 void HttpClient::enforce_cookie_limits_locked(const std::string& domain, size_t site_count) {
     if (site_count > kMaxCookiesPerSite) evict_cookies_locked(cookie_site(domain), kKeepCookiesPerSite);
     if (_cookie_total > kMaxCookiesTotal) evict_cookies_locked({}, kKeepCookiesTotal);
+}
+
+std::string HttpClient::cookie_header_for_js(const Url& url) const {
+    std::string req_host = ascii_lower(url.host);
+    std::string_view req_path = url.path.empty() ? std::string_view("/") : std::string_view(url.path);
+    const bool is_secure = (url.scheme == "https" || url.scheme == "wss");
+    const int64_t now = current_epoch_sec();
+
+    std::string cookie_hdr;
+#ifndef BRWSR_KRNL
+    std::lock_guard<std::mutex> lk(_cookie_mu);
+#endif
+    if (_cookies_by_domain.empty() || req_host.empty()) return cookie_hdr;
+
+    std::string suffix = req_host;
+    bool exact_host = true;
+    for (;;) {
+        auto bit = _cookies_by_domain.find(suffix);
+        if (bit != _cookies_by_domain.end()) {
+            for (const auto& c : bit->second) {
+                if (c.persistent && c.expires_epoch <= now) continue;
+                if (c.host_only && !exact_host) continue;
+                if (c.http_only) continue;
+                if (c.secure && !is_secure) continue;
+                bool path_ok = (req_path == c.path) ||
+                               (req_path.size() > c.path.size() &&
+                                req_path.substr(0, c.path.size()) == c.path &&
+                                (c.path.back() == '/' || req_path[c.path.size()] == '/'));
+                if (!path_ok) continue;
+                if (!cookie_hdr.empty()) cookie_hdr += "; ";
+                cookie_hdr += c.name + "=" + c.value;
+            }
+        }
+        size_t dot = suffix.find('.');
+        if (dot == std::string::npos || dot + 1 >= suffix.size()) break;
+        suffix.erase(0, dot + 1);
+        exact_host = false;
+    }
+    return cookie_hdr;
 }
 
 std::string HttpClient::build_cookie_header(const Url& url, bool for_js,
@@ -5208,8 +5385,16 @@ HttpHeaderList HttpClient::to_h2_headers(HttpHeaderList headers, const Url& url,
     out.emplace_back(":path", url.request_target());
     bool has_priority = false;
     for (auto& kv : headers) {
+        if (kv.first.empty() || kv.first[0] == ':') continue; // reject pseudo-header injection
+        if (!is_valid_http_token(kv.first) || has_ctl_chars(kv.second)) continue;
         std::string name = ascii_lower(kv.first);
-        if (name == "content-length") continue; // DATA frames delimit the body
+        // RFC 9113 §8.2.2: strip connection-specific headers, host, and content-length
+        if (name == "content-length" || name == "host" || name == "connection" ||
+            name == "keep-alive" || name == "proxy-connection" ||
+            name == "transfer-encoding" || name == "upgrade") {
+            continue;
+        }
+        if (name == "te" && !ascii_ieq(trim_view(kv.second), "trailers")) continue;
         has_priority = has_priority || name == "priority";
         out.emplace_back(std::move(name), std::move(kv.second));
     }

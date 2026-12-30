@@ -159,6 +159,10 @@ public:
     HttpResponse send_cors(const HttpRequest& req, std::string_view page_origin,
                            bool credentials = false, int max_redirects = 8,
                            CancelToken cancel = {});
+    HttpResponse send_cors(const HttpRequest& req, std::string_view page_origin,
+                           FetchMode mode, FetchCredentials credentials,
+                           int max_redirects = 8, CancelToken cancel = {},
+                           bool enforce_pna = true);
 
     // Parallel batch fetch for subresources (deduplicated + cached + persistent ThreadPool).
     std::unordered_map<std::string, HttpResponse> fetch_batch(const std::vector<Url>& urls,
@@ -219,6 +223,8 @@ public:
 
     // RFC 6265bis Cookie Jar with domain-suffix index, __Secure-/__Host-, SameSite, and debounced persistence.
     void store_set_cookie(const Url& url, std::string_view set_cookie_header);
+    void set_cookie_from_js(const Url& url, std::string_view set_cookie_str);
+    std::string cookie_header_for_js(const Url& url) const;
     std::string build_cookie_header(const Url& url, bool for_js = false,
                                     bool is_same_site = true, bool is_top_level_nav = true);
     void set_cookies_path(std::string path);
@@ -296,6 +302,7 @@ private:
     };
 
     CancelToken effective_cancel(const CancelToken& per_call) const;
+    void store_set_cookie_impl(const Url& url, std::string_view set_cookie_header, bool from_js);
     size_t adjust_cookie_count_locked(const std::string& domain, ptrdiff_t delta);
     void evict_cookies_locked(const std::string& site, size_t keep);
     void enforce_cookie_limits_locked(const std::string& domain, size_t site_count);

@@ -14,15 +14,16 @@
 #include "net/http2.h"
 
 #include <algorithm>
+#include <cerrno>
 #include <cstring>
 #include <fcntl.h>
 #include <time.h>
 #include <unistd.h>
 
 #ifndef BRWSR_KRNL
-#include <cerrno>
 #include <netdb.h>
 #include <poll.h>
+#include <sys/random.h>
 #include <sys/socket.h>
 #endif
 
@@ -139,31 +140,41 @@ constexpr uint8_t kQuicV1InitialSalt[20] = {
     0x9a, 0xe6, 0xa4, 0xc8, 0x0c, 0xad, 0xcc, 0xbb, 0x7f, 0x0a,
 };
 
-int64_t quic_monotonic_ms() {
+[[maybe_unused]] int64_t quic_monotonic_ms() {
     struct timespec ts{};
     ::clock_gettime(CLOCK_MONOTONIC, &ts);
     return static_cast<int64_t>(ts.tv_sec) * 1000 + static_cast<int64_t>(ts.tv_nsec / 1000000);
 }
 
-void quic_fill_random(uint8_t* out, size_t n) {
-    int fd = ::open("/dev/urandom", O_RDONLY);
-    if (fd >= 0) {
-        size_t got = 0;
-        while (got < n) {
-            ssize_t r = ::read(fd, out + got, n - got);
-            if (r <= 0) break;
+bool quic_fill_random(uint8_t* out, size_t n) {
+    if (!out || n == 0) return true;
+    size_t got = 0;
+#ifndef BRWSR_KRNL
+    while (got < n) {
+        ssize_t r = ::getrandom(out + got, n - got, 0);
+        if (r > 0) {
             got += static_cast<size_t>(r);
+            continue;
         }
-        ::close(fd);
-        if (got == n) return;
+        if (r < 0 && errno == EINTR) continue;
+        if (r < 0 && errno == ENOSYS) break;
+        return false;
     }
-    uint64_t s = 0x517cc1b727220a95ULL ^ reinterpret_cast<uintptr_t>(out) ^ static_cast<uint64_t>(quic_monotonic_ms());
-    for (size_t i = 0; i < n; ++i) {
-        s ^= s >> 12;
-        s ^= s << 25;
-        s ^= s >> 27;
-        out[i] = static_cast<uint8_t>((s * 0x2545F4914F6CDD1DULL) >> 56);
+    if (got == n) return true;
+#endif
+    int fd = ::open("/dev/urandom", O_RDONLY);
+    if (fd < 0) return false;
+    while (got < n) {
+        ssize_t r = ::read(fd, out + got, n - got);
+        if (r > 0) {
+            got += static_cast<size_t>(r);
+            continue;
+        }
+        if (r < 0 && errno == EINTR) continue;
+        break;
     }
+    ::close(fd);
+    return got == n;
 }
 
 void quic_hkdf_expand_label(uint8_t* out, size_t out_len, const uint8_t secret[32], const char* label) {
@@ -739,8 +750,7 @@ bool QuicTransport::build_initial_packet(std::string_view sni_host,
     if (dcid.empty() || dcid.size() > 20 || scid.size() > 20) return false;
 
     uint8_t priv[32]{}, pub[32]{}, rnd[32]{};
-    quic_fill_random(priv, 32);
-    quic_fill_random(rnd, 32);
+    if (!quic_fill_random(priv, 32) || !quic_fill_random(rnd, 32)) return false;
     if (!crypto::x25519_public(pub, priv)) return false;
     if (out_client_priv) std::memcpy(out_client_priv, priv, 32);
 
@@ -922,8 +932,11 @@ bool QuicTransport::connect_udp(const std::string& host, uint16_t port, std::str
     _fd = s;
     _dcid.resize(8);
     _scid.resize(8);
-    quic_fill_random(_dcid.data(), _dcid.size());
-    quic_fill_random(_scid.data(), _scid.size());
+    if (!quic_fill_random(_dcid.data(), _dcid.size()) || !quic_fill_random(_scid.data(), _scid.size())) {
+        error = "QUIC CSPRNG unavailable";
+        close();
+        return false;
+    }
     _next_pn = 0;
 
     std::vector<uint8_t> init_dgram;

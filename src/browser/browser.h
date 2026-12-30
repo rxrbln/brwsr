@@ -150,7 +150,8 @@ public:
     MediaEnv media_env() const;
 
     bool navigate(std::string_view url_str, bool push_history = true);
-    bool load_html(std::string_view html, const Url& base_url);
+    bool load_html(std::string_view html, const Url& base_url, std::string_view csp_header = {});
+    const CspPolicy& csp_policy() const { return _csp; }
     void go_back();
     void go_forward();
     void reload();
@@ -432,6 +433,7 @@ private:
 
     Url _current_url;
     Url _base_url;
+    CspPolicy _csp;
     std::vector<Url> _history;
     int _history_idx = -1;
 

@@ -5,6 +5,7 @@
 #include "net/tls.h"
 
 #include "abi/endian.h"
+#include "core/str.h"
 #include "crypto/aead.h"
 #include "crypto/gcm.h"
 #include "crypto/hmac.h"
@@ -15,10 +16,13 @@
 #include "crypto/sha256.h"
 #include "crypto/sha512.h"
 #include "crypto/x25519.h"
+#include "net/public_suffix.h"
+#include "net/security.h"
 
 #include <algorithm>
 #include <arpa/inet.h>
 #include <cerrno>
+#include <cstdio>
 #include <cstring>
 #include <fcntl.h>
 #include <poll.h>
@@ -27,10 +31,14 @@
 #include <unistd.h>
 #include <vector>
 
+#ifndef BRWSR_KRNL
+#include <mutex>
+#include <sys/random.h>
+#endif
+
 #ifdef BRWSR_HAS_OPENSSL
 #include <deque>
 #include <list>
-#include <mutex>
 #include <unordered_map>
 #include <openssl/err.h>
 #include <openssl/ssl.h>
@@ -109,25 +117,1179 @@ bool write_all_cancelable(int fd, const uint8_t* src, size_t n, const CancelToke
     return true;
 }
 
-void fill_random(uint8_t* out, size_t n) {
-    int fd = ::open("/dev/urandom", O_RDONLY);
-    if (fd >= 0) {
-        size_t got = 0;
-        while (got < n) {
-            ssize_t r = ::read(fd, out + got, n - got);
-            if (r <= 0) break;
+bool fill_random(uint8_t* out, size_t n) {
+    if (!out || n == 0) return true;
+    size_t got = 0;
+#ifndef BRWSR_KRNL
+    while (got < n) {
+        ssize_t r = ::getrandom(out + got, n - got, 0);
+        if (r > 0) {
             got += static_cast<size_t>(r);
+            continue;
         }
-        ::close(fd);
-        if (got == n) return;
+        if (r < 0 && errno == EINTR) continue;
+        if (r < 0 && errno == ENOSYS) break; // fallback to /dev/urandom on older kernels
+        return false;
     }
-    uint64_t s = 0x9E3779B97F4A7C15ULL ^ reinterpret_cast<uintptr_t>(out);
+    if (got == n) return true;
+#endif
+    int fd = ::open("/dev/urandom", O_RDONLY);
+    if (fd < 0) return false;
+    while (got < n) {
+        ssize_t r = ::read(fd, out + got, n - got);
+        if (r > 0) {
+            got += static_cast<size_t>(r);
+            continue;
+        }
+        if (r < 0 && errno == EINTR) continue;
+        break;
+    }
+    ::close(fd);
+    return got == n;
+}
+
+// ---------------------------------------------------------------------------
+// Native X.509 DER Parser, BigInt RSA / ECDSA-P256 Verifier & RFC 6125 Host Check
+// ---------------------------------------------------------------------------
+
+enum class HashAlg : uint8_t {
+    None = 0,
+    Sha256,
+    Sha384,
+    Sha512,
+};
+
+size_t hash_digest_len(HashAlg alg) {
+    switch (alg) {
+    case HashAlg::Sha256: return 32u;
+    case HashAlg::Sha384: return 48u;
+    case HashAlg::Sha512: return 64u;
+    default: return 0u;
+    }
+}
+
+bool compute_hash(HashAlg alg, const uint8_t* data, size_t len, uint8_t out[64]) {
+    const uint8_t empty = 0;
+    const void* ptr = (len > 0 && data) ? static_cast<const void*>(data) : static_cast<const void*>(&empty);
+    if (alg == HashAlg::Sha256) {
+        crypto::Sha256().update(ptr, len).final(out);
+        return true;
+    }
+    if (alg == HashAlg::Sha384) {
+        crypto::Sha384().update(ptr, len).final(out);
+        return true;
+    }
+    if (alg == HashAlg::Sha512) {
+        crypto::Sha512().update(ptr, len).final(out);
+        return true;
+    }
+    return false;
+}
+
+// Big-endian unsigned integer comparison & CIOS Montgomery modular exponentiation (up to 4096-bit).
+constexpr size_t kMaxBigLimbs = 128u; // 128 * 32 = 4096 bits
+
+int limbs_cmp(const uint32_t* a, const uint32_t* b, size_t n) {
+    for (size_t i = n; i > 0; --i) {
+        if (a[i - 1] < b[i - 1]) return -1;
+        if (a[i - 1] > b[i - 1]) return 1;
+    }
+    return 0;
+}
+
+uint32_t limbs_sub(uint32_t* r, const uint32_t* a, const uint32_t* b, size_t n) {
+    uint64_t borrow = 0;
     for (size_t i = 0; i < n; ++i) {
-        s ^= s >> 12;
-        s ^= s << 25;
-        s ^= s >> 27;
-        out[i] = static_cast<uint8_t>((s * 0x2545F4914F6CDD1DULL) >> 56);
+        uint64_t av = a[i];
+        uint64_t bv = static_cast<uint64_t>(b[i]) + borrow;
+        if (av >= bv) {
+            r[i] = static_cast<uint32_t>(av - bv);
+            borrow = 0;
+        } else {
+            r[i] = static_cast<uint32_t>((1ULL << 32) + av - bv);
+            borrow = 1;
+        }
     }
+    return static_cast<uint32_t>(borrow);
+}
+
+void limbs_from_be(uint32_t* out, size_t nlimbs, const uint8_t* be, size_t be_len) {
+    std::memset(out, 0, nlimbs * sizeof(uint32_t));
+    for (size_t i = 0; i < be_len; ++i) {
+        const size_t rev = be_len - 1u - i;
+        const size_t limb = rev / 4u;
+        const size_t shift = (rev % 4u) * 8u;
+        if (limb < nlimbs) {
+            out[limb] |= static_cast<uint32_t>(be[i]) << shift;
+        }
+    }
+}
+
+void limbs_to_be(uint8_t* out, size_t out_len, const uint32_t* a, size_t nlimbs) {
+    std::memset(out, 0, out_len);
+    for (size_t i = 0; i < out_len; ++i) {
+        const size_t rev = out_len - 1u - i;
+        const size_t limb = rev / 4u;
+        const size_t shift = (rev % 4u) * 8u;
+        out[i] = (limb < nlimbs) ? static_cast<uint8_t>((a[limb] >> shift) & 0xFFu) : 0u;
+    }
+}
+
+uint32_t mont_n0_inv(uint32_t n0) {
+    uint32_t inv = 1u;
+    for (int i = 0; i < 5; ++i) inv *= (2u - n0 * inv);
+    return 0u - inv;
+}
+
+void mont_mul(uint32_t* r, const uint32_t* a, const uint32_t* b,
+              const uint32_t* mod, uint32_t n0_inv, size_t n) {
+    uint32_t t[kMaxBigLimbs + 2]{};
+    for (size_t i = 0; i < n; ++i) {
+        uint64_t carry = 0;
+        const uint64_t ai = a[i];
+        for (size_t j = 0; j < n; ++j) {
+            carry += static_cast<uint64_t>(t[j]) + ai * b[j];
+            t[j] = static_cast<uint32_t>(carry);
+            carry >>= 32;
+        }
+        carry += t[n];
+        t[n] = static_cast<uint32_t>(carry);
+        t[n + 1] = static_cast<uint32_t>(carry >> 32);
+
+        const uint32_t m = t[0] * n0_inv;
+        carry = static_cast<uint64_t>(t[0]) + static_cast<uint64_t>(m) * mod[0];
+        carry >>= 32;
+        for (size_t j = 1; j < n; ++j) {
+            carry += static_cast<uint64_t>(t[j]) + static_cast<uint64_t>(m) * mod[j];
+            t[j - 1] = static_cast<uint32_t>(carry);
+            carry >>= 32;
+        }
+        carry += t[n];
+        t[n - 1] = static_cast<uint32_t>(carry);
+        t[n] = t[n + 1] + static_cast<uint32_t>(carry >> 32);
+    }
+    if (t[n] != 0u || limbs_cmp(t, mod, n) >= 0) {
+        limbs_sub(t, t, mod, n);
+    }
+    std::memcpy(r, t, n * sizeof(uint32_t));
+}
+
+void mont_compute_r2(uint32_t* r2, const uint32_t* mod, size_t n) {
+    std::memset(r2, 0, n * sizeof(uint32_t));
+    r2[0] = 1u;
+    const size_t total_bits = n * 64u;
+    for (size_t step = 0; step < total_bits; ++step) {
+        uint64_t carry = 0;
+        for (size_t i = 0; i < n; ++i) {
+            carry += static_cast<uint64_t>(r2[i]) << 1;
+            r2[i] = static_cast<uint32_t>(carry);
+            carry >>= 32;
+        }
+        if (carry != 0u || limbs_cmp(r2, mod, n) >= 0) {
+            limbs_sub(r2, r2, mod, n);
+        }
+    }
+}
+
+bool rsa_mod_exp(const uint8_t* base_be, size_t base_len,
+                 const uint8_t* exp_be, size_t exp_len,
+                 const uint8_t* mod_be, size_t mod_len,
+                 std::vector<uint8_t>& out_be) {
+    if (!base_be || !exp_be || !mod_be || mod_len == 0 || mod_len > 512u || exp_len == 0) return false;
+    if ((mod_be[mod_len - 1] & 1u) == 0u) return false; // modulus must be odd
+    if (base_len > mod_len) {
+        // Reject leading non-zero bytes exceeding modulus width
+        for (size_t i = 0; i < base_len - mod_len; ++i) {
+            if (base_be[i] != 0u) return false;
+        }
+        base_be += (base_len - mod_len);
+        base_len = mod_len;
+    }
+
+    const size_t n = (mod_len + 3u) / 4u;
+    if (n == 0 || n > kMaxBigLimbs) return false;
+
+    uint32_t mod[kMaxBigLimbs]{};
+    uint32_t base[kMaxBigLimbs]{};
+    limbs_from_be(mod, n, mod_be, mod_len);
+    limbs_from_be(base, n, base_be, base_len);
+    if (limbs_cmp(base, mod, n) >= 0) return false; // RFC 8017: signature integer must be < n
+
+    const uint32_t n0_inv = mont_n0_inv(mod[0]);
+    uint32_t r2[kMaxBigLimbs]{};
+    mont_compute_r2(r2, mod, n);
+
+    uint32_t one[kMaxBigLimbs]{};
+    one[0] = 1u;
+
+    uint32_t base_m[kMaxBigLimbs]{};
+    uint32_t acc_m[kMaxBigLimbs]{};
+    mont_mul(base_m, base, r2, mod, n0_inv, n);
+    mont_mul(acc_m, one, r2, mod, n0_inv, n);
+
+    bool started = false;
+    for (size_t byte_i = 0; byte_i < exp_len; ++byte_i) {
+        const uint8_t eb = exp_be[byte_i];
+        for (int bit = 7; bit >= 0; --bit) {
+            const bool bset = ((eb >> bit) & 1u) != 0u;
+            if (!started) {
+                if (!bset) continue;
+                started = true;
+                std::memcpy(acc_m, base_m, n * sizeof(uint32_t));
+                continue;
+            }
+            mont_mul(acc_m, acc_m, acc_m, mod, n0_inv, n);
+            if (bset) mont_mul(acc_m, acc_m, base_m, mod, n0_inv, n);
+        }
+    }
+    if (!started) return false;
+
+    uint32_t res[kMaxBigLimbs]{};
+    mont_mul(res, acc_m, one, mod, n0_inv, n);
+    out_be.resize(mod_len);
+    limbs_to_be(out_be.data(), mod_len, res, n);
+    return true;
+}
+
+bool rsa_pkcs1_verify(const std::vector<uint8_t>& n_be, const std::vector<uint8_t>& e_be,
+                      HashAlg alg, const uint8_t* msg, size_t msg_len,
+                      const uint8_t* sig, size_t sig_len) {
+    if (n_be.size() < 128u || sig_len != n_be.size()) return false;
+    uint8_t digest[64]{};
+    const size_t hlen = hash_digest_len(alg);
+    if (hlen == 0 || !compute_hash(alg, msg, msg_len, digest)) return false;
+
+    std::vector<uint8_t> em;
+    if (!rsa_mod_exp(sig, sig_len, e_be.data(), e_be.size(), n_be.data(), n_be.size(), em)) return false;
+
+    static constexpr uint8_t kPrefixSha256[19] = {
+        0x30, 0x31, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01,
+        0x65, 0x03, 0x04, 0x02, 0x01, 0x05, 0x00, 0x04, 0x20,
+    };
+    static constexpr uint8_t kPrefixSha384[19] = {
+        0x30, 0x41, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01,
+        0x65, 0x03, 0x04, 0x02, 0x02, 0x05, 0x00, 0x04, 0x30,
+    };
+    static constexpr uint8_t kPrefixSha512[19] = {
+        0x30, 0x51, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01,
+        0x65, 0x03, 0x04, 0x02, 0x03, 0x05, 0x00, 0x04, 0x40,
+    };
+    const uint8_t* pfx = (alg == HashAlg::Sha256) ? kPrefixSha256
+                       : (alg == HashAlg::Sha384) ? kPrefixSha384 : kPrefixSha512;
+    const size_t t_len = 19u + hlen;
+    if (em.size() < t_len + 11u) return false;
+
+    // RFC 8017 §9.2: 0x00 || 0x01 || PS (>=8 bytes of 0xFF) || 0x00 || DigestInfo
+    uint8_t diff = static_cast<uint8_t>(em[0] ^ 0x00u) | static_cast<uint8_t>(em[1] ^ 0x01u);
+    const size_t ps_end = em.size() - t_len - 1u;
+    for (size_t i = 2u; i < ps_end; ++i) diff |= static_cast<uint8_t>(em[i] ^ 0xFFu);
+    diff |= em[ps_end];
+    for (size_t i = 0; i < 19u; ++i) diff |= static_cast<uint8_t>(em[ps_end + 1u + i] ^ pfx[i]);
+    for (size_t i = 0; i < hlen; ++i) diff |= static_cast<uint8_t>(em[ps_end + 20u + i] ^ digest[i]);
+    return diff == 0u;
+}
+
+bool mgf1(HashAlg alg, const uint8_t* seed, size_t seed_len, uint8_t* mask, size_t mask_len) {
+    const size_t hlen = hash_digest_len(alg);
+    if (hlen == 0) return false;
+    std::vector<uint8_t> buf(seed_len + 4u);
+    if (seed_len) std::memcpy(buf.data(), seed, seed_len);
+    uint8_t h[64]{};
+    size_t pos = 0;
+    for (uint32_t ctr = 0; pos < mask_len; ++ctr) {
+        abi::wr_be32(buf.data() + seed_len, ctr);
+        if (!compute_hash(alg, buf.data(), buf.size(), h)) return false;
+        const size_t take = std::min(hlen, mask_len - pos);
+        std::memcpy(mask + pos, h, take);
+        pos += take;
+    }
+    return true;
+}
+
+bool rsa_pss_verify(const std::vector<uint8_t>& n_be, const std::vector<uint8_t>& e_be,
+                    HashAlg alg, size_t salt_len, const uint8_t* msg, size_t msg_len,
+                    const uint8_t* sig, size_t sig_len) {
+    if (n_be.size() < 128u || sig_len != n_be.size()) return false;
+    const size_t hlen = hash_digest_len(alg);
+    if (hlen == 0) return false;
+
+    uint8_t m_hash[64]{};
+    if (!compute_hash(alg, msg, msg_len, m_hash)) return false;
+
+    // Determine exact modulus bit length (n_be has no leading zero byte).
+    size_t top_bits = 0;
+    uint8_t msb = n_be[0];
+    while (msb > 0) { ++top_bits; msb >>= 1; }
+    const size_t mod_bits = (n_be.size() - 1u) * 8u + top_bits;
+    if (mod_bits < 1024u) return false;
+    const size_t em_bits = mod_bits - 1u;
+    const size_t em_len = (em_bits + 7u) / 8u;
+    if (em_len < hlen + salt_len + 2u) return false;
+
+    std::vector<uint8_t> em_full;
+    if (!rsa_mod_exp(sig, sig_len, e_be.data(), e_be.size(), n_be.data(), n_be.size(), em_full)) return false;
+    size_t off = 0;
+    if (em_len < em_full.size()) {
+        for (size_t i = 0; i < em_full.size() - em_len; ++i) {
+            if (em_full[i] != 0u) return false;
+        }
+        off = em_full.size() - em_len;
+    }
+    const uint8_t* em = em_full.data() + off;
+    if (em[em_len - 1u] != 0xBCu) return false;
+
+    const size_t unused_bits = 8u * em_len - em_bits;
+    const uint8_t top_mask = unused_bits ? static_cast<uint8_t>(0xFFu << (8u - unused_bits)) : 0u;
+    if ((em[0] & top_mask) != 0u) return false;
+
+    const size_t db_len = em_len - hlen - 1u;
+    const uint8_t* h_ptr = em + db_len;
+    std::vector<uint8_t> db(db_len);
+    if (!mgf1(alg, h_ptr, hlen, db.data(), db_len)) return false;
+    for (size_t i = 0; i < db_len; ++i) db[i] ^= em[i];
+    db[0] &= static_cast<uint8_t>(~top_mask);
+
+    const size_t sep_idx = db_len - salt_len - 1u;
+    for (size_t i = 0; i < sep_idx; ++i) {
+        if (db[i] != 0x00u) return false;
+    }
+    if (db[sep_idx] != 0x01u) return false;
+
+    std::vector<uint8_t> m_prime(8u + hlen + salt_len, 0u);
+    std::memcpy(m_prime.data() + 8u, m_hash, hlen);
+    if (salt_len > 0) std::memcpy(m_prime.data() + 8u + hlen, db.data() + sep_idx + 1u, salt_len);
+
+    uint8_t h_prime[64]{};
+    if (!compute_hash(alg, m_prime.data(), m_prime.size(), h_prime)) return false;
+    uint8_t diff = 0;
+    for (size_t i = 0; i < hlen; ++i) diff |= static_cast<uint8_t>(h_prime[i] ^ h_ptr[i]);
+    return diff == 0u;
+}
+
+// Strict ASN.1 DER reader (rejects indefinite lengths, non-minimal lengths, and overflows).
+struct DerSlice {
+    const uint8_t* p = nullptr;
+    const uint8_t* end = nullptr;
+    bool empty() const { return p >= end; }
+    size_t rem() const { return (p < end) ? static_cast<size_t>(end - p) : 0u; }
+};
+
+bool der_read_tlv(DerSlice& s, uint8_t& tag, DerSlice& val, DerSlice* whole = nullptr) {
+    if (s.rem() < 2u) return false;
+    const uint8_t* start = s.p;
+    tag = *s.p++;
+    if ((tag & 0x1Fu) == 0x1Fu) return false; // high-tag-number form unused in X.509
+    uint8_t lb = *s.p++;
+    size_t len = 0;
+    if ((lb & 0x80u) == 0u) {
+        len = lb;
+    } else {
+        const size_t nbytes = lb & 0x7Fu;
+        if (nbytes == 0 || nbytes > 4u || s.rem() < nbytes) return false;
+        if (s.p[0] == 0u) return false; // DER requires minimal length encoding
+        for (size_t i = 0; i < nbytes; ++i) len = (len << 8) | *s.p++;
+        if (len < 128u) return false; // DER requires short form for < 128
+    }
+    if (len > s.rem()) return false;
+    val.p = s.p;
+    val.end = s.p + len;
+    s.p += len;
+    if (whole) {
+        whole->p = start;
+        whole->end = s.p;
+    }
+    return true;
+}
+
+bool der_read_unsigned_int(DerSlice& s, std::vector<uint8_t>& out_be) {
+    uint8_t tag = 0;
+    DerSlice v;
+    if (!der_read_tlv(s, tag, v) || tag != 0x02u || v.empty()) return false;
+    if ((v.p[0] & 0x80u) != 0u) return false; // negative integer
+    // DER canonical check: leading 0x00 only allowed when next byte has MSB set
+    if (v.rem() > 1u && v.p[0] == 0x00u) {
+        if ((v.p[1] & 0x80u) == 0u) return false;
+        ++v.p;
+    }
+    out_be.assign(v.p, v.end);
+    return !out_be.empty();
+}
+
+#ifdef BRWSR_HAS_P256
+bool ecdsa_p256_verify(const uint8_t pub65[crypto::kP256Pub], HashAlg alg,
+                       const uint8_t* msg, size_t msg_len,
+                       const uint8_t* sig_der, size_t sig_der_len) {
+    using namespace crypto::p256_detail;
+    if (!pub65 || pub65[0] != 0x04u || !sig_der || sig_der_len < 8u) return false;
+    if (alg != HashAlg::Sha256 && alg != HashAlg::Sha384 && alg != HashAlg::Sha512) return false;
+
+    DerSlice s{sig_der, sig_der + sig_der_len};
+    uint8_t tag = 0;
+    DerSlice seq;
+    if (!der_read_tlv(s, tag, seq) || tag != 0x30u || !s.empty()) return false;
+    std::vector<uint8_t> r_be, s_be;
+    if (!der_read_unsigned_int(seq, r_be) || !der_read_unsigned_int(seq, s_be) || !seq.empty()) return false;
+    if (r_be.size() > 32u || s_be.size() > 32u) return false;
+
+    uint32_t r[8]{}, sv[8]{};
+    limbs_from_be(r, 8, r_be.data(), r_be.size());
+    limbs_from_be(sv, 8, s_be.data(), s_be.size());
+
+    auto is_zero_8 = [](const uint32_t a[8]) {
+        uint32_t d = 0;
+        for (int i = 0; i < 8; ++i) d |= a[i];
+        return d == 0u;
+    };
+    if (is_zero_8(r) || fe_cmp(r, kN) >= 0) return false;
+    if (is_zero_8(sv) || fe_cmp(sv, kN) >= 0) return false;
+
+    Jac q{};
+    fe_from_be(q.x, pub65 + 1);
+    fe_from_be(q.y, pub65 + 33);
+    q.z.v[0] = 1u;
+    if (!on_curve(q.x, q.y)) return false;
+
+    uint8_t digest[64]{};
+    if (!compute_hash(alg, msg, msg_len, digest)) return false;
+    // FIPS 186-4: leftmost 256 bits of hash, reduced mod n
+    uint32_t z[8]{};
+    limbs_from_be(z, 8, digest, 32u);
+    if (fe_cmp(z, kN) >= 0) (void)u256_sub(z, z, kN);
+
+    // Modular arithmetic mod kN using our CIOS Montgomery multiplier (kN[0] is odd!)
+    const uint32_t n0_inv = mont_n0_inv(kN[0]);
+    uint32_t r2[8]{};
+    mont_compute_r2(r2, kN, 8);
+    uint32_t one[8]{};
+    one[0] = 1u;
+
+    // s_inv = s^(n-2) mod n
+    static constexpr uint32_t kNm2[8] = {
+        0xFC63254Fu, 0xF3B9CAC2u, 0xA7179E84u, 0xBCE6FAADu,
+        0xFFFFFFFFu, 0xFFFFFFFFu, 0x00000000u, 0xFFFFFFFFu,
+    };
+    uint32_t s_m[8]{}, inv_m[8]{};
+    mont_mul(s_m, sv, r2, kN, n0_inv, 8);
+    mont_mul(inv_m, one, r2, kN, n0_inv, 8);
+    for (int i = 255; i >= 0; --i) {
+        mont_mul(inv_m, inv_m, inv_m, kN, n0_inv, 8);
+        if ((kNm2[i >> 5] >> (i & 31)) & 1u) {
+            mont_mul(inv_m, inv_m, s_m, kN, n0_inv, 8);
+        }
+    }
+    uint32_t s_inv[8]{};
+    mont_mul(s_inv, inv_m, one, kN, n0_inv, 8);
+
+    // u1 = z * s_inv mod n, u2 = r * s_inv mod n
+    uint32_t z_m[8]{}, r_m[8]{}, u1_m[8]{}, u2_m[8]{}, u1[8]{}, u2[8]{};
+    mont_mul(z_m, z, r2, kN, n0_inv, 8);
+    mont_mul(r_m, r, r2, kN, n0_inv, 8);
+    mont_mul(u1_m, z_m, inv_m, kN, n0_inv, 8);
+    mont_mul(u2_m, r_m, inv_m, kN, n0_inv, 8);
+    mont_mul(u1, u1_m, one, kN, n0_inv, 8);
+    mont_mul(u2, u2_m, one, kN, n0_inv, 8);
+
+    Jac g{};
+    for (int i = 0; i < 8; ++i) {
+        g.x.v[i] = kGx[i];
+        g.y.v[i] = kGy[i];
+    }
+    g.z.v[0] = 1u;
+
+    const Jac p1 = jac_mul(g, u1);
+    const Jac p2 = jac_mul(q, u2);
+    const Jac pt = jac_add(p1, p2);
+    if (fe_is_zero(pt.z)) return false;
+
+    const Fe zi = fe_inv(pt.z);
+    const Fe ax = fe_mul(pt.x, fe_sqr(zi));
+    uint32_t x1[8]{};
+    std::memcpy(x1, ax.v, sizeof(x1));
+    if (fe_cmp(x1, kN) >= 0) (void)u256_sub(x1, x1, kN);
+    return fe_cmp(x1, r) == 0;
+}
+#endif
+
+// Convert Gregorian civil date (UTC) to Unix epoch seconds (Howard Hinnant algorithm).
+int64_t civil_to_epoch(int year, unsigned month, unsigned day, unsigned hour, unsigned min, unsigned sec) {
+    if (month < 1u || month > 12u || day < 1u || day > 31u || hour > 23u || min > 59u || sec > 60u) {
+        return INT64_MIN;
+    }
+    int y = year - (month <= 2u ? 1 : 0);
+    const int era = (y >= 0 ? y : y - 399) / 400;
+    const unsigned yoe = static_cast<unsigned>(y - era * 400);
+    const unsigned doy = (153u * (month + (month > 2u ? static_cast<unsigned>(-3) : 9u)) + 2u) / 5u + day - 1u;
+    const unsigned doe = yoe * 365u + yoe / 4u - yoe / 100u + doy;
+    const int64_t days = static_cast<int64_t>(era) * 146097 + static_cast<int64_t>(doe) - 719468;
+    return days * 86400 + static_cast<int64_t>(hour) * 3600 + static_cast<int64_t>(min) * 60 + static_cast<int64_t>(sec);
+}
+
+bool der_read_x509_time(DerSlice& s, int64_t& out_epoch) {
+    uint8_t tag = 0;
+    DerSlice v;
+    if (!der_read_tlv(s, tag, v)) return false;
+    auto dec2 = [](const uint8_t* p, unsigned& out) -> bool {
+        if (p[0] < '0' || p[0] > '9' || p[1] < '0' || p[1] > '9') return false;
+        out = static_cast<unsigned>((p[0] - '0') * 10 + (p[1] - '0'));
+        return true;
+    };
+    unsigned yr = 0, mo = 0, dy = 0, hr = 0, mn = 0, sc = 0;
+    int full_year = 0;
+    if (tag == 0x17u) {
+        // UTCTime: YYMMDDHHMMSSZ (13 bytes)
+        if (v.rem() != 13u || v.p[12] != 'Z') return false;
+        if (!dec2(v.p, yr) || !dec2(v.p + 2, mo) || !dec2(v.p + 4, dy) ||
+            !dec2(v.p + 6, hr) || !dec2(v.p + 8, mn) || !dec2(v.p + 10, sc)) return false;
+        full_year = (yr >= 50u) ? (1900 + static_cast<int>(yr)) : (2000 + static_cast<int>(yr));
+    } else if (tag == 0x18u) {
+        // GeneralizedTime: YYYYMMDDHHMMSSZ (15 bytes)
+        if (v.rem() != 15u || v.p[14] != 'Z') return false;
+        unsigned cen = 0;
+        if (!dec2(v.p, cen) || !dec2(v.p + 2, yr) || !dec2(v.p + 4, mo) || !dec2(v.p + 6, dy) ||
+            !dec2(v.p + 8, hr) || !dec2(v.p + 10, mn) || !dec2(v.p + 12, sc)) return false;
+        full_year = static_cast<int>(cen * 100u + yr);
+    } else {
+        return false;
+    }
+    const int64_t ep = civil_to_epoch(full_year, mo, dy, hr, mn, sc);
+    if (ep == INT64_MIN) return false;
+    out_epoch = ep;
+    return true;
+}
+
+bool oid_eq(const DerSlice& oid, const uint8_t* expected, size_t expected_len) {
+    return oid.rem() == expected_len && std::memcmp(oid.p, expected, expected_len) == 0;
+}
+
+enum class CertSigKind : uint8_t {
+    Unknown = 0,
+    RsaPkcs1Sha256,
+    RsaPkcs1Sha384,
+    RsaPkcs1Sha512,
+    RsaPss,
+    EcdsaSha256,
+    EcdsaSha384,
+};
+
+struct CertSigAlg {
+    CertSigKind kind = CertSigKind::Unknown;
+    HashAlg pss_hash = HashAlg::Sha256;
+    size_t pss_salt_len = 32u;
+};
+
+bool parse_alg_identifier(DerSlice& s, CertSigAlg& out) {
+    out = CertSigAlg{};
+    uint8_t tag = 0;
+    DerSlice seq, oid;
+    if (!der_read_tlv(s, tag, seq) || tag != 0x30u) return false;
+    if (!der_read_tlv(seq, tag, oid) || tag != 0x06u) return false;
+
+    static constexpr uint8_t kOidRsaSha256[]   = {0x2a,0x86,0x48,0x86,0xf7,0x0d,0x01,0x01,0x0b};
+    static constexpr uint8_t kOidRsaSha384[]   = {0x2a,0x86,0x48,0x86,0xf7,0x0d,0x01,0x01,0x0c};
+    static constexpr uint8_t kOidRsaSha512[]   = {0x2a,0x86,0x48,0x86,0xf7,0x0d,0x01,0x01,0x0d};
+    static constexpr uint8_t kOidRsaPss[]      = {0x2a,0x86,0x48,0x86,0xf7,0x0d,0x01,0x01,0x0a};
+    static constexpr uint8_t kOidEcdsaSha256[] = {0x2a,0x86,0x48,0xce,0x3d,0x04,0x03,0x02};
+    static constexpr uint8_t kOidEcdsaSha384[] = {0x2a,0x86,0x48,0xce,0x3d,0x04,0x03,0x03};
+    static constexpr uint8_t kOidSha256[]      = {0x60,0x86,0x48,0x01,0x65,0x03,0x04,0x02,0x01};
+    static constexpr uint8_t kOidSha384[]      = {0x60,0x86,0x48,0x01,0x65,0x03,0x04,0x02,0x02};
+    static constexpr uint8_t kOidSha512[]      = {0x60,0x86,0x48,0x01,0x65,0x03,0x04,0x02,0x03};
+
+    if (oid_eq(oid, kOidRsaSha256, sizeof(kOidRsaSha256))) {
+        out.kind = CertSigKind::RsaPkcs1Sha256;
+    } else if (oid_eq(oid, kOidRsaSha384, sizeof(kOidRsaSha384))) {
+        out.kind = CertSigKind::RsaPkcs1Sha384;
+    } else if (oid_eq(oid, kOidRsaSha512, sizeof(kOidRsaSha512))) {
+        out.kind = CertSigKind::RsaPkcs1Sha512;
+    } else if (oid_eq(oid, kOidEcdsaSha256, sizeof(kOidEcdsaSha256))) {
+        out.kind = CertSigKind::EcdsaSha256;
+    } else if (oid_eq(oid, kOidEcdsaSha384, sizeof(kOidEcdsaSha384))) {
+        out.kind = CertSigKind::EcdsaSha384;
+    } else if (oid_eq(oid, kOidRsaPss, sizeof(kOidRsaPss))) {
+        out.kind = CertSigKind::RsaPss;
+        out.pss_hash = HashAlg::Sha256;
+        out.pss_salt_len = 20u;
+        if (!seq.empty()) {
+            DerSlice pss_seq;
+            if (der_read_tlv(seq, tag, pss_seq) && tag == 0x30u) {
+                while (!pss_seq.empty()) {
+                    uint8_t ptag = 0;
+                    DerSlice pv;
+                    if (!der_read_tlv(pss_seq, ptag, pv)) return false;
+                    if (ptag == 0xA0u) {
+                        DerSlice hseq, hoid;
+                        if (der_read_tlv(pv, tag, hseq) && tag == 0x30u &&
+                            der_read_tlv(hseq, tag, hoid) && tag == 0x06u) {
+                            if (oid_eq(hoid, kOidSha256, sizeof(kOidSha256))) {
+                                out.pss_hash = HashAlg::Sha256;
+                                out.pss_salt_len = 32u;
+                            } else if (oid_eq(hoid, kOidSha384, sizeof(kOidSha384))) {
+                                out.pss_hash = HashAlg::Sha384;
+                                out.pss_salt_len = 48u;
+                            } else if (oid_eq(hoid, kOidSha512, sizeof(kOidSha512))) {
+                                out.pss_hash = HashAlg::Sha512;
+                                out.pss_salt_len = 64u;
+                            } else {
+                                out.kind = CertSigKind::Unknown;
+                            }
+                        }
+                    } else if (ptag == 0xA2u) {
+                        std::vector<uint8_t> sl;
+                        if (der_read_unsigned_int(pv, sl) && sl.size() <= 2u) {
+                            size_t val = 0;
+                            for (uint8_t b : sl) val = (val << 8) | b;
+                            out.pss_salt_len = val;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return true;
+}
+
+struct ParsedX509 {
+    enum class KeyType : uint8_t { Unknown = 0, Rsa, EcP256 };
+
+    std::vector<uint8_t> raw_der;
+    std::vector<uint8_t> tbs_der;
+    std::vector<uint8_t> issuer_der;
+    std::vector<uint8_t> subject_der;
+    std::vector<uint8_t> sig_value;
+    CertSigAlg sig_alg;
+
+    int version = 1; // 1, 2, or 3
+    int64_t not_before = 0;
+    int64_t not_after = 0;
+
+    KeyType key_type = KeyType::Unknown;
+    std::vector<uint8_t> rsa_n;
+    std::vector<uint8_t> rsa_e;
+    uint8_t ec_p256_pub[65]{};
+
+    std::string subject_cn;
+    bool has_san = false;
+    std::vector<std::string> san_dns;
+    std::vector<std::vector<uint8_t>> san_ips;
+
+    bool has_basic_constraints = false;
+    bool is_ca = false;
+    int32_t path_len_constraint = -1;
+
+    bool has_key_usage = false;
+    bool ku_key_cert_sign = false;
+    bool ku_digital_signature = false;
+};
+
+void extract_cn_from_name(DerSlice name_seq, std::string& out_cn) {
+    static constexpr uint8_t kOidCn[] = {0x55, 0x04, 0x03}; // 2.5.4.3
+    while (!name_seq.empty()) {
+        uint8_t tag = 0;
+        DerSlice rdn_set;
+        if (!der_read_tlv(name_seq, tag, rdn_set) || tag != 0x31u) return;
+        while (!rdn_set.empty()) {
+            DerSlice atv;
+            if (!der_read_tlv(rdn_set, tag, atv) || tag != 0x30u) return;
+            DerSlice oid, val;
+            uint8_t otag = 0, vtag = 0;
+            if (!der_read_tlv(atv, otag, oid) || otag != 0x06u) continue;
+            if (!der_read_tlv(atv, vtag, val)) continue;
+            if (oid_eq(oid, kOidCn, sizeof(kOidCn))) {
+                out_cn.assign(reinterpret_cast<const char*>(val.p), val.rem());
+            }
+        }
+    }
+}
+
+bool parse_x509_der(const uint8_t* der, size_t len, ParsedX509& out) {
+    out = ParsedX509{};
+    if (!der || len < 64u || len > 65536u) return false;
+    out.raw_der.assign(der, der + len);
+
+    DerSlice top{der, der + len};
+    uint8_t tag = 0;
+    DerSlice cert_seq;
+    if (!der_read_tlv(top, tag, cert_seq) || tag != 0x30u || !top.empty()) return false;
+
+    DerSlice tbs_val, tbs_whole;
+    if (!der_read_tlv(cert_seq, tag, tbs_val, &tbs_whole) || tag != 0x30u) return false;
+    out.tbs_der.assign(tbs_whole.p, tbs_whole.end);
+
+    CertSigAlg outer_sig_alg;
+    if (!parse_alg_identifier(cert_seq, outer_sig_alg)) return false;
+
+    DerSlice sig_bs;
+    if (!der_read_tlv(cert_seq, tag, sig_bs) || tag != 0x03u || sig_bs.empty() || sig_bs.p[0] != 0u) return false;
+    out.sig_value.assign(sig_bs.p + 1, sig_bs.end);
+    if (!cert_seq.empty()) return false;
+    out.sig_alg = outer_sig_alg;
+
+    // TBSCertificate
+    DerSlice tbs = tbs_val;
+    if (!tbs.empty() && tbs.p[0] == 0xA0u) {
+        DerSlice ver_wrap;
+        if (!der_read_tlv(tbs, tag, ver_wrap)) return false;
+        std::vector<uint8_t> vb;
+        if (!der_read_unsigned_int(ver_wrap, vb) || vb.size() != 1u || vb[0] > 2u || !ver_wrap.empty()) return false;
+        out.version = static_cast<int>(vb[0]) + 1;
+    }
+    // serialNumber (allow any valid INTEGER)
+    DerSlice serial;
+    if (!der_read_tlv(tbs, tag, serial) || tag != 0x02u || serial.empty()) return false;
+
+    // inner signature AlgorithmIdentifier (must match outer signatureAlgorithm)
+    CertSigAlg inner_sig_alg;
+    if (!parse_alg_identifier(tbs, inner_sig_alg)) return false;
+    if (inner_sig_alg.kind != outer_sig_alg.kind) return false;
+
+    // issuer Name
+    DerSlice iss_val, iss_whole;
+    if (!der_read_tlv(tbs, tag, iss_val, &iss_whole) || tag != 0x30u) return false;
+    out.issuer_der.assign(iss_whole.p, iss_whole.end);
+
+    // validity SEQUENCE { notBefore, notAfter }
+    DerSlice val_seq;
+    if (!der_read_tlv(tbs, tag, val_seq) || tag != 0x30u) return false;
+    if (!der_read_x509_time(val_seq, out.not_before) ||
+        !der_read_x509_time(val_seq, out.not_after) || !val_seq.empty()) return false;
+
+    // subject Name
+    DerSlice sub_val, sub_whole;
+    if (!der_read_tlv(tbs, tag, sub_val, &sub_whole) || tag != 0x30u) return false;
+    out.subject_der.assign(sub_whole.p, sub_whole.end);
+    extract_cn_from_name(sub_val, out.subject_cn);
+
+    // subjectPublicKeyInfo
+    DerSlice spki_seq, spki_alg, spki_oid, spki_bits;
+    if (!der_read_tlv(tbs, tag, spki_seq) || tag != 0x30u) return false;
+    if (!der_read_tlv(spki_seq, tag, spki_alg) || tag != 0x30u) return false;
+    if (!der_read_tlv(spki_alg, tag, spki_oid) || tag != 0x06u) return false;
+    if (!der_read_tlv(spki_seq, tag, spki_bits) || tag != 0x03u || spki_bits.empty() || spki_bits.p[0] != 0u) return false;
+    DerSlice pk_bytes{spki_bits.p + 1, spki_bits.end};
+
+    static constexpr uint8_t kOidRsaEnc[]   = {0x2a,0x86,0x48,0x86,0xf7,0x0d,0x01,0x01,0x01};
+    static constexpr uint8_t kOidEcPubKey[] = {0x2a,0x86,0x48,0xce,0x3d,0x02,0x01};
+    static constexpr uint8_t kOidSecp256r1[] = {0x2a,0x86,0x48,0xce,0x3d,0x03,0x01,0x07};
+
+    if (oid_eq(spki_oid, kOidRsaEnc, sizeof(kOidRsaEnc))) {
+        DerSlice rsa_seq;
+        if (der_read_tlv(pk_bytes, tag, rsa_seq) && tag == 0x30u && pk_bytes.empty()) {
+            std::vector<uint8_t> n_be, e_be;
+            if (der_read_unsigned_int(rsa_seq, n_be) && der_read_unsigned_int(rsa_seq, e_be) && rsa_seq.empty()) {
+                if (n_be.size() >= 128u && n_be.size() <= 512u && (n_be.back() & 1u) != 0u &&
+                    !e_be.empty() && e_be.size() <= 8u && (e_be.back() & 1u) != 0u) {
+                    out.key_type = ParsedX509::KeyType::Rsa;
+                    out.rsa_n = std::move(n_be);
+                    out.rsa_e = std::move(e_be);
+                }
+            }
+        }
+    } else if (oid_eq(spki_oid, kOidEcPubKey, sizeof(kOidEcPubKey))) {
+        DerSlice curve_oid;
+        if (!spki_alg.empty() && der_read_tlv(spki_alg, tag, curve_oid) && tag == 0x06u &&
+            oid_eq(curve_oid, kOidSecp256r1, sizeof(kOidSecp256r1)) &&
+            pk_bytes.rem() == 65u && pk_bytes.p[0] == 0x04u) {
+            out.key_type = ParsedX509::KeyType::EcP256;
+            std::memcpy(out.ec_p256_pub, pk_bytes.p, 65u);
+        }
+    }
+
+    // Optional fields: issuerUniqueID [1], subjectUniqueID [2], extensions [3]
+    while (!tbs.empty()) {
+        uint8_t ftag = 0;
+        DerSlice fv;
+        if (!der_read_tlv(tbs, ftag, fv)) return false;
+        if (ftag == 0xA3u) {
+            DerSlice ext_list;
+            if (!der_read_tlv(fv, tag, ext_list) || tag != 0x30u || !fv.empty()) return false;
+            static constexpr uint8_t kOidBasicConstraints[] = {0x55, 0x1d, 0x13}; // 2.5.29.19
+            static constexpr uint8_t kOidKeyUsage[]         = {0x55, 0x1d, 0x0f}; // 2.5.29.15
+            static constexpr uint8_t kOidSan[]              = {0x55, 0x1d, 0x11}; // 2.5.29.17
+
+            while (!ext_list.empty()) {
+                DerSlice ext_seq, eoid, eval;
+                if (!der_read_tlv(ext_list, tag, ext_seq) || tag != 0x30u) return false;
+                if (!der_read_tlv(ext_seq, tag, eoid) || tag != 0x06u) return false;
+                // Optional critical BOOLEAN
+                if (!ext_seq.empty() && ext_seq.p[0] == 0x01u) {
+                    DerSlice crit;
+                    if (!der_read_tlv(ext_seq, tag, crit)) return false;
+                }
+                if (!der_read_tlv(ext_seq, tag, eval) || tag != 0x04u || !ext_seq.empty()) return false;
+
+                if (oid_eq(eoid, kOidBasicConstraints, sizeof(kOidBasicConstraints))) {
+                    out.has_basic_constraints = true;
+                    DerSlice bc_seq;
+                    if (der_read_tlv(eval, tag, bc_seq) && tag == 0x30u) {
+                        if (!bc_seq.empty() && bc_seq.p[0] == 0x01u) {
+                            DerSlice bval;
+                            if (der_read_tlv(bc_seq, tag, bval) && bval.rem() == 1u) {
+                                out.is_ca = (bval.p[0] != 0x00u);
+                            }
+                        }
+                        if (!bc_seq.empty() && bc_seq.p[0] == 0x02u) {
+                            std::vector<uint8_t> pl;
+                            if (der_read_unsigned_int(bc_seq, pl) && pl.size() <= 2u) {
+                                int32_t v = 0;
+                                for (uint8_t b : pl) v = (v << 8) | b;
+                                out.path_len_constraint = v;
+                            }
+                        }
+                    }
+                } else if (oid_eq(eoid, kOidKeyUsage, sizeof(kOidKeyUsage))) {
+                    out.has_key_usage = true;
+                    DerSlice ku_bs;
+                    if (der_read_tlv(eval, tag, ku_bs) && tag == 0x03u && ku_bs.rem() >= 2u) {
+                        const uint8_t bits0 = ku_bs.p[1];
+                        out.ku_digital_signature = (bits0 & 0x80u) != 0u; // bit 0
+                        out.ku_key_cert_sign     = (bits0 & 0x04u) != 0u; // bit 5
+                    }
+                } else if (oid_eq(eoid, kOidSan, sizeof(kOidSan))) {
+                    out.has_san = true;
+                    DerSlice san_seq;
+                    if (der_read_tlv(eval, tag, san_seq) && tag == 0x30u) {
+                        while (!san_seq.empty()) {
+                            uint8_t gtag = 0;
+                            DerSlice gval;
+                            if (!der_read_tlv(san_seq, gtag, gval)) break;
+                            if (gtag == 0x82u) { // [2] dNSName
+                                out.san_dns.emplace_back(reinterpret_cast<const char*>(gval.p), gval.rem());
+                            } else if (gtag == 0x87u && (gval.rem() == 4u || gval.rem() == 16u)) { // [7] iPAddress
+                                out.san_ips.emplace_back(gval.p, gval.end);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return true;
+}
+
+bool verify_pub_signature(const ParsedX509& signer, const CertSigAlg& alg,
+                          const uint8_t* msg, size_t msg_len,
+                          const uint8_t* sig, size_t sig_len) {
+    switch (alg.kind) {
+    case CertSigKind::RsaPkcs1Sha256:
+        return signer.key_type == ParsedX509::KeyType::Rsa &&
+               rsa_pkcs1_verify(signer.rsa_n, signer.rsa_e, HashAlg::Sha256, msg, msg_len, sig, sig_len);
+    case CertSigKind::RsaPkcs1Sha384:
+        return signer.key_type == ParsedX509::KeyType::Rsa &&
+               rsa_pkcs1_verify(signer.rsa_n, signer.rsa_e, HashAlg::Sha384, msg, msg_len, sig, sig_len);
+    case CertSigKind::RsaPkcs1Sha512:
+        return signer.key_type == ParsedX509::KeyType::Rsa &&
+               rsa_pkcs1_verify(signer.rsa_n, signer.rsa_e, HashAlg::Sha512, msg, msg_len, sig, sig_len);
+    case CertSigKind::RsaPss:
+        return signer.key_type == ParsedX509::KeyType::Rsa &&
+               rsa_pss_verify(signer.rsa_n, signer.rsa_e, alg.pss_hash, alg.pss_salt_len, msg, msg_len, sig, sig_len);
+    case CertSigKind::EcdsaSha256:
+#ifdef BRWSR_HAS_P256
+        return signer.key_type == ParsedX509::KeyType::EcP256 &&
+               ecdsa_p256_verify(signer.ec_p256_pub, HashAlg::Sha256, msg, msg_len, sig, sig_len);
+#else
+        return false;
+#endif
+    case CertSigKind::EcdsaSha384:
+#ifdef BRWSR_HAS_P256
+        return signer.key_type == ParsedX509::KeyType::EcP256 &&
+               ecdsa_p256_verify(signer.ec_p256_pub, HashAlg::Sha384, msg, msg_len, sig, sig_len);
+#else
+        return false;
+#endif
+    default:
+        return false;
+    }
+}
+
+bool verify_tls_sig_scheme(const ParsedX509& leaf, uint16_t sig_scheme,
+                           const uint8_t* msg, size_t msg_len,
+                           const uint8_t* sig, size_t sig_len) {
+    CertSigAlg alg;
+    switch (sig_scheme) {
+    case 0x0401u: alg.kind = CertSigKind::RsaPkcs1Sha256; break;
+    case 0x0501u: alg.kind = CertSigKind::RsaPkcs1Sha384; break;
+    case 0x0601u: alg.kind = CertSigKind::RsaPkcs1Sha512; break;
+    case 0x0804u: alg.kind = CertSigKind::RsaPss; alg.pss_hash = HashAlg::Sha256; alg.pss_salt_len = 32u; break;
+    case 0x0805u: alg.kind = CertSigKind::RsaPss; alg.pss_hash = HashAlg::Sha384; alg.pss_salt_len = 48u; break;
+    case 0x0806u: alg.kind = CertSigKind::RsaPss; alg.pss_hash = HashAlg::Sha512; alg.pss_salt_len = 64u; break;
+    case 0x0403u: alg.kind = CertSigKind::EcdsaSha256; break;
+    case 0x0503u: alg.kind = CertSigKind::EcdsaSha384; break;
+    default: return false;
+    }
+    return verify_pub_signature(leaf, alg, msg, msg_len, sig, sig_len);
+}
+
+// RFC 6125 hostname / wildcard & IP SAN matching.
+bool dns_pattern_matches(std::string_view pattern, std::string_view host) {
+    if (pattern.empty() || host.empty()) return false;
+    if (pattern.find('\0') != std::string_view::npos) return false;
+    if (pattern.back() == '.') pattern.remove_suffix(1);
+    if (host.back() == '.') host.remove_suffix(1);
+    if (pattern.empty() || host.empty()) return false;
+
+    const std::string p = ascii_lower(pattern);
+    const std::string h = ascii_lower(host);
+    if (p == h) return true;
+
+    // Single-label leftmost wildcard only: "*.example.com"
+    if (p.size() > 2u && p[0] == '*' && p[1] == '.') {
+        std::string_view suffix(p.data() + 2, p.size() - 2);
+        // Reject additional wildcards, bare TLDs ("*.com"), or public suffixes ("*.co.uk")
+        if (suffix.find('*') != std::string_view::npos) return false;
+        if (suffix.find('.') == std::string_view::npos) return false;
+        if (is_public_suffix(suffix)) return false;
+        // Host must have exactly one non-empty label before "." + suffix
+        const size_t dot = h.find('.');
+        if (dot == std::string::npos || dot == 0) return false;
+        return std::string_view(h.data() + dot + 1, h.size() - dot - 1) == suffix;
+    }
+    return false;
+}
+
+bool x509_matches_hostname(const ParsedX509& leaf, std::string_view hostname) {
+    std::string_view h = trim_view(hostname);
+    if (h.empty()) return false;
+    if (h.size() >= 2u && h.front() == '[' && h.back() == ']') h = h.substr(1, h.size() - 2);
+
+    // IP literal must match SAN iPAddress (never DNS wildcard or CN)
+    struct in_addr v4{};
+    struct in6_addr v6{};
+    const std::string hstr(h);
+    if (::inet_pton(AF_INET, hstr.c_str(), &v4) == 1) {
+        for (const auto& ip : leaf.san_ips) {
+            if (ip.size() == 4u && std::memcmp(ip.data(), &v4, 4u) == 0) return true;
+        }
+        return false;
+    }
+    if (::inet_pton(AF_INET6, hstr.c_str(), &v6) == 1) {
+        for (const auto& ip : leaf.san_ips) {
+            if (ip.size() == 16u && std::memcmp(ip.data(), &v6, 16u) == 0) return true;
+        }
+        return false;
+    }
+
+    // RFC 6125 §6.4.4: if any dNSName SAN is present, ignore Subject CN
+    if (!leaf.san_dns.empty()) {
+        for (const auto& dns : leaf.san_dns) {
+            if (dns_pattern_matches(dns, h)) return true;
+        }
+        return false;
+    }
+    if (!leaf.subject_cn.empty()) {
+        return dns_pattern_matches(leaf.subject_cn, h);
+    }
+    return false;
+}
+
+bool decode_pem_base64(std::string_view b64, std::vector<uint8_t>& out) {
+    out.clear();
+    uint32_t acc = 0;
+    int bits = 0;
+    for (char c : b64) {
+        if (c == '\r' || c == '\n' || c == ' ' || c == '\t') continue;
+        if (c == '=') break;
+        int v = -1;
+        if (c >= 'A' && c <= 'Z') v = c - 'A';
+        else if (c >= 'a' && c <= 'z') v = c - 'a' + 26;
+        else if (c >= '0' && c <= '9') v = c - '0' + 52;
+        else if (c == '+') v = 62;
+        else if (c == '/') v = 63;
+        else return false;
+        acc = (acc << 6) | static_cast<uint32_t>(v);
+        bits += 6;
+        if (bits >= 8) {
+            bits -= 8;
+            out.push_back(static_cast<uint8_t>((acc >> bits) & 0xFFu));
+        }
+    }
+    return !out.empty();
+}
+
+struct RootCaStore {
+#ifndef BRWSR_KRNL
+    std::mutex mu;
+#endif
+    bool system_loaded = false;
+    std::vector<ParsedX509> system_roots;
+    std::vector<ParsedX509> extra_roots;
+
+    void parse_pem_into(std::string_view pem, std::vector<ParsedX509>& dst) {
+        static constexpr std::string_view kBegin = "-----BEGIN CERTIFICATE-----";
+        static constexpr std::string_view kEnd   = "-----END CERTIFICATE-----";
+        size_t pos = 0;
+        while (pos < pem.size()) {
+            size_t b = pem.find(kBegin, pos);
+            if (b == std::string_view::npos) break;
+            b += kBegin.size();
+            size_t e = pem.find(kEnd, b);
+            if (e == std::string_view::npos) break;
+            pos = e + kEnd.size();
+            std::vector<uint8_t> der;
+            if (decode_pem_base64(pem.substr(b, e - b), der)) {
+                ParsedX509 cert;
+                if (parse_x509_der(der.data(), der.size(), cert)) {
+                    dst.push_back(std::move(cert));
+                }
+            }
+        }
+    }
+
+    void ensure_system_loaded_locked() {
+        if (system_loaded) return;
+        system_loaded = true;
+#ifndef BRWSR_KRNL
+        static constexpr const char* kPaths[] = {
+            "/etc/ssl/certs/ca-certificates.crt",
+            "/etc/pki/tls/certs/ca-bundle.crt",
+            "/etc/ssl/ca-bundle.pem",
+            "/etc/ssl/cert.pem",
+        };
+        for (const char* path : kPaths) {
+            FILE* fp = std::fopen(path, "rb");
+            if (!fp) continue;
+            std::string pem;
+            char buf[16384];
+            for (size_t n; (n = std::fread(buf, 1, sizeof(buf), fp)) > 0;) pem.append(buf, n);
+            std::fclose(fp);
+            parse_pem_into(pem, system_roots);
+            if (!system_roots.empty()) break;
+        }
+#endif
+    }
+};
+
+RootCaStore g_root_ca_store;
+
+bool verify_x509_chain_impl(const std::vector<std::vector<uint8_t>>& cert_chain_der,
+                            std::string_view hostname,
+                            int64_t now_epoch,
+                            std::string& error,
+                            const std::vector<std::vector<uint8_t>>* custom_roots,
+                            ParsedX509* out_leaf) {
+    if (cert_chain_der.empty() || cert_chain_der.size() > 10u) {
+        error = "TLS invalid certificate chain length";
+        return false;
+    }
+    const int64_t now = (now_epoch != 0) ? now_epoch : static_cast<int64_t>(::time(nullptr));
+
+    std::vector<ParsedX509> chain(cert_chain_der.size());
+    for (size_t i = 0; i < cert_chain_der.size(); ++i) {
+        if (!parse_x509_der(cert_chain_der[i].data(), cert_chain_der[i].size(), chain[i])) {
+            error = "TLS malformed X.509 certificate";
+            return false;
+        }
+        if (now < chain[i].not_before) {
+            error = "TLS certificate not yet valid";
+            return false;
+        }
+        if (now > chain[i].not_after) {
+            error = "TLS certificate expired";
+            return false;
+        }
+    }
+
+    if (!x509_matches_hostname(chain[0], hostname)) {
+        error = "TLS certificate hostname mismatch";
+        return false;
+    }
+
+    // Build root candidate list (custom_roots if provided, else extra_roots + system_roots)
+    std::vector<ParsedX509> custom_parsed;
+    if (custom_roots) {
+        custom_parsed.reserve(custom_roots->size());
+        for (const auto& rder : *custom_roots) {
+            ParsedX509 rc;
+            if (parse_x509_der(rder.data(), rder.size(), rc)) custom_parsed.push_back(std::move(rc));
+        }
+    }
+
+    auto root_is_valid_ca = [now](const ParsedX509& root) -> bool {
+        if (now < root.not_before || now > root.not_after) return false;
+        if (root.has_basic_constraints && !root.is_ca) return false;
+        if (root.has_key_usage && !root.ku_key_cert_sign) return false;
+        return true;
+    };
+
+    auto signed_by_any_root = [&](const ParsedX509& cert, size_t intermediates_below) -> bool {
+        auto check_list = [&](const std::vector<ParsedX509>& roots) -> bool {
+            for (const auto& root : roots) {
+                if (cert.issuer_der != root.subject_der) continue;
+                if (!root_is_valid_ca(root)) continue;
+                if (root.path_len_constraint >= 0 &&
+                    static_cast<int32_t>(intermediates_below) > root.path_len_constraint) continue;
+                if (verify_pub_signature(root, cert.sig_alg,
+                                         cert.tbs_der.data(), cert.tbs_der.size(),
+                                         cert.sig_value.data(), cert.sig_value.size())) {
+                    return true;
+                }
+            }
+            return false;
+        };
+        if (custom_roots) return check_list(custom_parsed);
+#ifndef BRWSR_KRNL
+        std::lock_guard<std::mutex> lk(g_root_ca_store.mu);
+#endif
+        g_root_ca_store.ensure_system_loaded_locked();
+        return check_list(g_root_ca_store.extra_roots) || check_list(g_root_ca_store.system_roots);
+    };
+
+    auto exact_pinned_root = [&](const ParsedX509& cert) -> bool {
+        auto check_list = [&](const std::vector<ParsedX509>& roots) -> bool {
+            for (const auto& root : roots) {
+                if (cert.raw_der == root.raw_der) return true;
+            }
+            return false;
+        };
+        if (custom_roots) return check_list(custom_parsed);
+#ifndef BRWSR_KRNL
+        std::lock_guard<std::mutex> lk(g_root_ca_store.mu);
+#endif
+        g_root_ca_store.ensure_system_loaded_locked();
+        return check_list(g_root_ca_store.extra_roots) || check_list(g_root_ca_store.system_roots);
+    };
+
+    // Walk chain from leaf (0) upward until a trusted root signs chain[i] (or leaf is a pinned trusted cert).
+    for (size_t i = 0; i < chain.size(); ++i) {
+        if (i == 0 && exact_pinned_root(chain[0]) &&
+            verify_pub_signature(chain[0], chain[0].sig_alg,
+                                 chain[0].tbs_der.data(), chain[0].tbs_der.size(),
+                                 chain[0].sig_value.data(), chain[0].sig_value.size())) {
+            if (out_leaf) *out_leaf = std::move(chain[0]);
+            return true;
+        }
+        if (signed_by_any_root(chain[i], i)) {
+            if (out_leaf) *out_leaf = std::move(chain[0]);
+            return true;
+        }
+        if (i + 1u < chain.size()) {
+            const ParsedX509& issuer = chain[i + 1u];
+            if (chain[i].issuer_der != issuer.subject_der) {
+                error = "TLS certificate chain issuer mismatch";
+                return false;
+            }
+            if (!issuer.is_ca) {
+                error = "TLS intermediate certificate is not a CA";
+                return false;
+            }
+            if (issuer.has_key_usage && !issuer.ku_key_cert_sign) {
+                error = "TLS intermediate certificate lacks keyCertSign";
+                return false;
+            }
+            if (issuer.path_len_constraint >= 0 &&
+                static_cast<int32_t>(i) > issuer.path_len_constraint) {
+                error = "TLS certificate chain pathLenConstraint exceeded";
+                return false;
+            }
+            if (!verify_pub_signature(issuer, chain[i].sig_alg,
+                                      chain[i].tbs_der.data(), chain[i].tbs_der.size(),
+                                      chain[i].sig_value.data(), chain[i].sig_value.size())) {
+                error = "TLS certificate chain signature verification failed";
+                return false;
+            }
+        }
+    }
+
+    error = "TLS certificate chain untrusted (no matching root CA)";
+    return false;
 }
 
 template <class H>
@@ -595,7 +1757,7 @@ struct TlsStream::Impl {
     }
 
     template <class H>
-    bool finish_tls13(const uint8_t shared[32], H& transcript, std::vector<uint8_t>& hs_buf,
+    bool finish_tls13(const std::string& host, const uint8_t shared[32], H& transcript, std::vector<uint8_t>& hs_buf,
                       const CancelToken& cancel, int64_t deadline_ms, std::string& error) {
         constexpr size_t HL = H::kHash;
         const size_t key_len = suite_key_len(cipher_suite);
@@ -622,6 +1784,9 @@ struct TlsStream::Impl {
         is_tls12 = false;
         refresh_key_schedules();
 
+        bool got_cert = false;
+        bool got_cert_verify = false;
+        ParsedX509 leaf_cert;
         bool got_finished = false;
         while (!got_finished) {
             std::vector<uint8_t> msg;
@@ -642,8 +1807,68 @@ struct TlsStream::Impl {
                     if (et == 0x0010) parse_alpn_extension(ee + ep, el);
                     ep += el;
                 }
+            } else if (mt == 11) {
+                // RFC 8446 §4.4.2: TLS 1.3 Certificate
+                const uint8_t* cp = msg.data() + 4;
+                if (ml < 4u) { error = "TLS malformed Certificate"; return false; }
+                const size_t ctx_len = cp[0];
+                if (1u + ctx_len + 3u > ml) { error = "TLS malformed Certificate"; return false; }
+                size_t pos = 1u + ctx_len;
+                const size_t list_len = (static_cast<size_t>(cp[pos]) << 16) |
+                                        (static_cast<size_t>(cp[pos + 1]) << 8) | cp[pos + 2];
+                pos += 3u;
+                if (pos + list_len > ml) { error = "TLS truncated Certificate list"; return false; }
+                const size_t list_end = pos + list_len;
+                std::vector<std::vector<uint8_t>> chain_der;
+                while (pos + 3u <= list_end) {
+                    const size_t clen = (static_cast<size_t>(cp[pos]) << 16) |
+                                        (static_cast<size_t>(cp[pos + 1]) << 8) | cp[pos + 2];
+                    pos += 3u;
+                    if (pos + clen + 2u > list_end) { error = "TLS truncated Certificate entry"; return false; }
+                    chain_der.emplace_back(cp + pos, cp + pos + clen);
+                    pos += clen;
+                    const size_t ext_len = abi::rd_be16(cp + pos);
+                    pos += 2u;
+                    if (pos + ext_len > list_end) { error = "TLS truncated Certificate extensions"; return false; }
+                    pos += ext_len;
+                }
+                if (!verify_x509_chain_impl(chain_der, host, 0, error, nullptr, &leaf_cert)) {
+                    return false;
+                }
+                got_cert = true;
+            } else if (mt == 15) {
+                // RFC 8446 §4.4.3: TLS 1.3 CertificateVerify
+                if (!got_cert || ml < 4u) {
+                    error = "TLS unexpected or malformed CertificateVerify";
+                    return false;
+                }
+                const uint8_t* cv = msg.data() + 4;
+                const uint16_t sig_scheme = abi::rd_be16(cv);
+                const size_t sig_len = abi::rd_be16(cv + 2);
+                if (4u + sig_len != ml) {
+                    error = "TLS truncated CertificateVerify signature";
+                    return false;
+                }
+                uint8_t thash[HL]{};
+                H t_cv = transcript;
+                t_cv.final(thash);
+                static constexpr char kCtxLabel[] = "TLS 1.3, server CertificateVerify";
+                uint8_t signed_buf[64u + 33u + 1u + HL];
+                std::memset(signed_buf, 0x20, 64u);
+                std::memcpy(signed_buf + 64u, kCtxLabel, 33u);
+                signed_buf[64u + 33u] = 0x00u;
+                std::memcpy(signed_buf + 64u + 34u, thash, HL);
+                if (!verify_tls_sig_scheme(leaf_cert, sig_scheme, signed_buf, sizeof(signed_buf), cv + 4, sig_len)) {
+                    error = "TLS CertificateVerify signature verification failed";
+                    return false;
+                }
+                got_cert_verify = true;
             }
             if (mt == 20) {
+                if (!got_cert || !got_cert_verify) {
+                    error = "TLS server omitted Certificate or CertificateVerify";
+                    return false;
+                }
                 if (ml != HL) { error = "TLS malformed Finished"; return false; }
                 uint8_t pre_hash[HL]{}, s_fin_key[HL]{}, expected_fin[HL]{};
                 H t_pre = transcript;
@@ -696,9 +1921,12 @@ struct TlsStream::Impl {
         negotiated_alpn_proto.clear();
         is_tls12 = false;
         const int64_t deadline_ms = (timeout_ms > 0) ? (tls_monotonic_ms() + timeout_ms) : 0;
-        // Batch all 128 bytes of entropy into a single /dev/urandom open/read/close.
+        // Batch all 128 bytes of entropy from OS CSPRNG (fail closed if unavailable).
         uint8_t rnd_pool[128];
-        fill_random(rnd_pool, sizeof(rnd_pool));
+        if (!fill_random(rnd_pool, sizeof(rnd_pool))) {
+            error = "TLS CSPRNG entropy unavailable";
+            return false;
+        }
         const uint8_t* x25519_priv = rnd_pool;
 #ifdef BRWSR_HAS_P256
         const uint8_t* p256_priv   = rnd_pool + 32;
@@ -750,9 +1978,9 @@ struct TlsStream::Impl {
         push_u16(exts, 0x000b); push_u16(exts, 2); exts.push_back(1); exts.push_back(0);
         // extended_master_secret (RFC 7627)
         push_u16(exts, 0x0017); push_u16(exts, 0);
-        // signature_algorithms
+        // signature_algorithms (only algorithms verified natively: ECDSA-P256, RSA-PSS, RSA-PKCS#1)
         static constexpr uint16_t kSigAlgs[] = {
-            0x0403, 0x0503, 0x0804, 0x0805, 0x0806, 0x0807, 0x0401, 0x0501, 0x0601
+            0x0403, 0x0804, 0x0805, 0x0806, 0x0401, 0x0501, 0x0601
         };
         push_u16(exts, 0x000d);
         push_u16(exts, static_cast<uint16_t>(sizeof(kSigAlgs) + 2));
@@ -892,9 +2120,9 @@ struct TlsStream::Impl {
                 return false;
             }
             if (is_sha384_suite(cipher_suite)) {
-                return finish_tls13<crypto::Sha384>(shared, transcript384, hs_buf, cancel, deadline_ms, error);
+                return finish_tls13<crypto::Sha384>(host, shared, transcript384, hs_buf, cancel, deadline_ms, error);
             }
-            return finish_tls13<crypto::Sha256>(shared, transcript256, hs_buf, cancel, deadline_ms, error);
+            return finish_tls13<crypto::Sha256>(host, shared, transcript256, hs_buf, cancel, deadline_ms, error);
         }
 
         // Branch 2: TLS 1.2 ECDHE (RFC 5246 + RFC 4492 + RFC 5288 / RFC 7905)
@@ -904,7 +2132,8 @@ struct TlsStream::Impl {
         }
         const bool use_sha384 = is_sha384_suite(cipher_suite);
 
-        bool got_ske = false, got_cert_req = false, got_shd = false;
+        bool got_cert = false, got_ske = false, got_cert_req = false, got_shd = false;
+        ParsedX509 leaf_cert;
         uint8_t pms[32]{};
         std::vector<uint8_t> cke_pub;
         while (!got_shd) {
@@ -914,14 +2143,53 @@ struct TlsStream::Impl {
             transcript384.update(msg.data(), msg.size());
             const uint8_t mt = msg[0];
             const size_t ml = msg.size() - 4;
-            if (mt == 12) {
-                // ServerKeyExchange (ECDHE named_curve)
-                if (ml < 5) { error = "TLS malformed ServerKeyExchange"; return false; }
+            if (mt == 11) {
+                // RFC 5246 §7.4.2: TLS 1.2 Certificate
+                const uint8_t* cp = msg.data() + 4;
+                if (ml < 3u) { error = "TLS malformed Certificate"; return false; }
+                const size_t list_len = (static_cast<size_t>(cp[0]) << 16) |
+                                        (static_cast<size_t>(cp[1]) << 8) | cp[2];
+                if (3u + list_len > ml) { error = "TLS truncated Certificate list"; return false; }
+                size_t pos = 3u;
+                const size_t list_end = 3u + list_len;
+                std::vector<std::vector<uint8_t>> chain_der;
+                while (pos + 3u <= list_end) {
+                    const size_t clen = (static_cast<size_t>(cp[pos]) << 16) |
+                                        (static_cast<size_t>(cp[pos + 1]) << 8) | cp[pos + 2];
+                    pos += 3u;
+                    if (pos + clen > list_end) { error = "TLS truncated Certificate entry"; return false; }
+                    chain_der.emplace_back(cp + pos, cp + pos + clen);
+                    pos += clen;
+                }
+                if (!verify_x509_chain_impl(chain_der, host, 0, error, nullptr, &leaf_cert)) {
+                    return false;
+                }
+                got_cert = true;
+            } else if (mt == 12) {
+                // ServerKeyExchange (ECDHE named_curve) + signature verification (RFC 5246 §7.4.3)
+                if (!got_cert) { error = "TLS ServerKeyExchange without Certificate"; return false; }
+                if (ml < 5u) { error = "TLS malformed ServerKeyExchange"; return false; }
                 const uint8_t* b = msg.data() + 4;
                 if (b[0] != 3) { error = "TLS unsupported EC curve type"; return false; }
                 const uint16_t curve = abi::rd_be16(b + 1);
                 const size_t plen = b[3];
-                if (4 + plen > ml) { error = "TLS truncated ServerKeyExchange"; return false; }
+                const size_t params_len = 4u + plen;
+                if (params_len + 4u > ml) { error = "TLS truncated ServerKeyExchange signature"; return false; }
+                const uint16_t sig_scheme = abi::rd_be16(b + params_len);
+                const size_t sig_len = abi::rd_be16(b + params_len + 2u);
+                if (params_len + 4u + sig_len > ml) { error = "TLS truncated ServerKeyExchange signature"; return false; }
+
+                std::vector<uint8_t> signed_params(64u + params_len);
+                std::memcpy(signed_params.data(), client_rnd, 32u);
+                std::memcpy(signed_params.data() + 32u, server_rnd, 32u);
+                std::memcpy(signed_params.data() + 64u, b, params_len);
+                if (!verify_tls_sig_scheme(leaf_cert, sig_scheme,
+                                           signed_params.data(), signed_params.size(),
+                                           b + params_len + 4u, sig_len)) {
+                    error = "TLS ServerKeyExchange signature verification failed";
+                    return false;
+                }
+
                 if (curve == 0x001d && plen == 32) {
                     if (!crypto::x25519(pms, x25519_priv, b + 4)) {
                         error = "TLS x25519 shared secret failed";
@@ -948,8 +2216,8 @@ struct TlsStream::Impl {
                 got_shd = true;
             }
         }
-        if (!got_ske) {
-            error = "TLS missing ServerKeyExchange";
+        if (!got_cert || !got_ske) {
+            error = "TLS missing Certificate or ServerKeyExchange";
             return false;
         }
 
@@ -1682,6 +2950,44 @@ void TlsStream::close() {
     _impl->negotiated_alpn_proto.clear();
     _impl->is_nonblock = false;
     _impl->fd = -1;
+}
+
+bool tls_fill_csprng(uint8_t* out, size_t n) {
+    return fill_random(out, n);
+}
+
+bool tls_add_trusted_root_ca_der(const uint8_t* der, size_t len) {
+    ParsedX509 cert;
+    if (!parse_x509_der(der, len, cert)) return false;
+#ifndef BRWSR_KRNL
+    std::lock_guard<std::mutex> lk(g_root_ca_store.mu);
+#endif
+    g_root_ca_store.extra_roots.push_back(std::move(cert));
+    return true;
+}
+
+size_t tls_add_trusted_root_ca_pem(std::string_view pem) {
+#ifndef BRWSR_KRNL
+    std::lock_guard<std::mutex> lk(g_root_ca_store.mu);
+#endif
+    const size_t before = g_root_ca_store.extra_roots.size();
+    g_root_ca_store.parse_pem_into(pem, g_root_ca_store.extra_roots);
+    return g_root_ca_store.extra_roots.size() - before;
+}
+
+void tls_clear_extra_root_cas() {
+#ifndef BRWSR_KRNL
+    std::lock_guard<std::mutex> lk(g_root_ca_store.mu);
+#endif
+    g_root_ca_store.extra_roots.clear();
+}
+
+bool verify_x509_chain(const std::vector<std::vector<uint8_t>>& cert_chain_der,
+                       std::string_view hostname,
+                       int64_t now_epoch,
+                       std::string& error,
+                       const std::vector<std::vector<uint8_t>>* custom_roots) {
+    return verify_x509_chain_impl(cert_chain_der, hostname, now_epoch, error, custom_roots, nullptr);
 }
 
 } // namespace brwsr
