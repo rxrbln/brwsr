@@ -119,6 +119,9 @@ bool matches_selector(const Node* node, const ComplexSelector& sel, std::string_
 bool matches_selector_pseudo(const Node* node, const ComplexSelector& sel, PseudoElement pe, std::string_view doc_hash = {});
 bool matches_selector_in_shadow(const Node* node, const ComplexSelector& sel, const Node* shadow_host,
                                 PseudoElement pe = PseudoElement::None, std::string_view doc_hash = {});
+bool matches_slotted_selector(const Node* slotted_node, const Node* slot_node,
+                              const ComplexSelector& sel, const Node* shadow_host,
+                              std::string_view doc_hash = {});
 bool matches_selector_list(const Node* node, const std::vector<ComplexSelector>& sels, std::string_view doc_hash = {});
 Node* query_selector(Node* root, std::string_view selector);
 std::vector<Node*> query_selector_all(Node* root, std::string_view selector);

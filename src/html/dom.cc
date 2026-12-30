@@ -13,6 +13,10 @@ namespace {
 uint64_t g_dom_gen = 1;
 }
 
+Node::~Node() {
+    if (owner_doc && id != 0) owner_doc->unregister_node(this);
+}
+
 std::string_view Node::attr(std::string_view name) const {
     for (const auto& kv : attrs)
         if (ascii_ieq(kv.first, name)) return kv.second;
@@ -268,11 +272,33 @@ Document::Document() {
     root = std::make_unique<Node>();
     root->id = next_id++;
     root->type = NodeType::Document;
+    register_node(root.get());
+}
+
+Document::~Document() {
+    root.reset();
+    for (auto& kv : _nid_map) {
+        if (kv.second && kv.second->owner_doc == this) kv.second->owner_doc = nullptr;
+    }
+    _nid_map.clear();
+}
+
+void Document::register_node(Node* n) const {
+    if (!n || n->id == 0) return;
+    if (n->owner_doc && n->owner_doc != this) n->owner_doc->unregister_node(n);
+    n->owner_doc = const_cast<Document*>(this);
+    _nid_map[n->id] = n;
+    if (n->iframe_doc || (n->is_element() && n->tag == "iframe")) _has_iframes = true;
+}
+
+void Document::unregister_node(Node* n) const {
+    if (!n || n->id == 0) return;
+    auto it = _nid_map.find(n->id);
+    if (it != _nid_map.end() && it->second == n) _nid_map.erase(it);
 }
 
 void Document::mark_dirty() {
     dirty_style = dirty_layout = dirty_paint = true;
-    ++g_dom_gen;
 }
 
 void Document::set_focused(Node* node) {
@@ -315,6 +341,7 @@ std::unique_ptr<Node> Document::create_element(std::string_view tag) {
     n->type = NodeType::Element;
     n->tag = ascii_lower(tag);
     if (defined_custom_elements.count(n->tag)) n->custom_defined = true;
+    register_node(n.get());
     return n;
 }
 
@@ -323,6 +350,7 @@ std::unique_ptr<Node> Document::create_text(std::string_view text) {
     n->id = next_id++;
     n->type = NodeType::Text;
     n->text = std::string(text);
+    register_node(n.get());
     return n;
 }
 
@@ -331,6 +359,7 @@ std::unique_ptr<Node> Document::create_comment(std::string_view text) {
     n->id = next_id++;
     n->type = NodeType::Comment;
     n->text = std::string(text);
+    register_node(n.get());
     return n;
 }
 
@@ -365,13 +394,26 @@ Node* find_id_rec(Node* n, std::string_view id) {
     return nullptr;
 }
 
-void index_nid_rec(Node* n, std::unordered_map<uint32_t, Node*>& out) {
+void index_nid_rec(Node* n, const Document* doc) {
     if (!n) return;
-    out[n->id] = n;
-    if (n->shadow_root) index_nid_rec(n->shadow_root.get(), out);
-    if (n->template_content) index_nid_rec(n->template_content.get(), out);
-    if (n->iframe_doc && n->iframe_doc->root) index_nid_rec(n->iframe_doc->root.get(), out);
-    for (const auto& ch : n->children) index_nid_rec(ch.get(), out);
+    if (n->id != 0) doc->register_node(n);
+    if (n->shadow_root) index_nid_rec(n->shadow_root.get(), doc);
+    if (n->template_content) index_nid_rec(n->template_content.get(), doc);
+    for (const auto& ch : n->children) index_nid_rec(ch.get(), doc);
+}
+
+Node* find_in_iframes_rec(Node* n, uint32_t nid) {
+    if (!n) return nullptr;
+    if (n->iframe_doc) {
+        if (Node* hit = n->iframe_doc->find_by_node_id(nid)) return hit;
+    }
+    if (n->shadow_root) {
+        if (Node* hit = find_in_iframes_rec(n->shadow_root.get(), nid)) return hit;
+    }
+    for (const auto& ch : n->children) {
+        if (Node* hit = find_in_iframes_rec(ch.get(), nid)) return hit;
+    }
+    return nullptr;
 }
 
 void find_tag_rec(Node* n, std::string_view tag, std::vector<Node*>& out) {
@@ -391,24 +433,18 @@ Node* Document::get_element_by_id(std::string_view id) const {
 }
 
 Node* Document::find_by_node_id(uint32_t nid) const {
-    if (!root) return nullptr;
-    static const Document* cached_doc = nullptr;
-    static const Node* cached_root = nullptr;
-    static uint32_t cached_next_id = 0;
-    static uint64_t cached_gen = 0;
-    static std::unordered_map<uint32_t, Node*> cache;
+    if (!root || nid == 0) return nullptr;
+    auto it = _nid_map.find(nid);
+    if (it != _nid_map.end() && it->second && it->second->id == nid) return it->second;
 
-    if (cached_doc != this || cached_root != root.get() ||
-        cached_next_id != next_id || cached_gen != g_dom_gen) {
-        cache.clear();
-        index_nid_rec(root.get(), cache);
-        cached_doc = this;
-        cached_root = root.get();
-        cached_next_id = next_id;
-        cached_gen = g_dom_gen;
+    if (_nid_map_gen != g_dom_gen || _nid_map_next_id != next_id) {
+        index_nid_rec(root.get(), this);
+        _nid_map_gen = g_dom_gen;
+        _nid_map_next_id = next_id;
+        it = _nid_map.find(nid);
+        if (it != _nid_map.end() && it->second && it->second->id == nid) return it->second;
     }
-    auto it = cache.find(nid);
-    return (it != cache.end()) ? it->second : nullptr;
+    return _has_iframes ? find_in_iframes_rec(root.get(), nid) : nullptr;
 }
 
 std::vector<Node*> Document::get_elements_by_tag(std::string_view tag) const {

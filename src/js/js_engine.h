@@ -102,7 +102,8 @@ public:
     void sync_visual_viewport(float offset_x, float offset_y, float page_x, float page_y,
                               float width, float height, float scale);
     void notify_layout_and_scroll(float scroll_x, float scroll_y, float view_w, float view_h);
-    bool eval(std::string_view code, std::string* out_result = nullptr, std::string* out_error = nullptr);
+    bool eval(std::string_view code, std::string* out_result = nullptr, std::string* out_error = nullptr,
+              std::string_view script_url = {});
     bool eval_module(std::string_view code, std::string_view module_url,
                      std::string* out_result = nullptr, std::string* out_error = nullptr);
     bool eval_in_iframe(Node* iframe, std::string_view code, std::string_view base_url,

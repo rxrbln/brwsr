@@ -33,6 +33,7 @@ struct Node {
     std::string text;      // data for Text / Comment
     std::vector<std::pair<std::string, std::string>> attrs;
     Node* parent = nullptr;
+    Document* owner_doc = nullptr;
     std::vector<std::unique_ptr<Node>> children;
 
     // Interactive & custom-element state flags
@@ -58,6 +59,8 @@ struct Node {
     // Live pixel backing shared by <canvas> (2D/WebGL), <video> frames, and <iframe> snapshots
     std::shared_ptr<Image> media_image;
     std::shared_ptr<Document> iframe_doc;
+    // HTML5 §4.8.4.3.1: density descriptor (e.g. 2.0 for 2x srcset candidate) for intrinsic sizing
+    float img_density = 1.0f;
 
     // Built-in <audio controls> / <video controls> UI state
     struct MediaUiState {
@@ -72,6 +75,8 @@ struct Node {
     bool is_element() const { return type == NodeType::Element; }
     bool is_text() const { return type == NodeType::Text; }
     bool is_document() const { return type == NodeType::Document; }
+
+    ~Node();
 
     std::string_view attr(std::string_view name) const;
     bool has_attr(std::string_view name) const;
@@ -108,6 +113,12 @@ struct Node {
 };
 
 struct Document {
+    // O(1) node-id index declared before `root` so `root` tears down first
+    mutable std::unordered_map<uint32_t, Node*> _nid_map;
+    mutable uint64_t _nid_map_gen = 0;
+    mutable uint32_t _nid_map_next_id = 0;
+    mutable bool _has_iframes = false;
+
     std::unique_ptr<Node> root;
     uint32_t next_id = 1;
     std::string title;
@@ -120,6 +131,10 @@ struct Document {
     std::string url_hash;                 // URL fragment (without leading '#') for :target
 
     Document();
+    ~Document();
+
+    void register_node(Node* n) const;
+    void unregister_node(Node* n) const;
 
     void set_focused(Node* node);
 

@@ -182,11 +182,31 @@ struct LayoutCtx {
         return nullptr;
     }
 
+    void collect_dom_children(const Node* parent, std::vector<const Node*>& out) const {
+        for (const auto& ch : parent->children) {
+            if (ch->type == NodeType::Comment) continue;
+            if (ch->is_element()) {
+                const auto& cst = style_of(ch.get());
+                if (cst.display == Display::None) continue;
+                if (ch->tag == "slot" && cst.display == Display::Contents) {
+                    expand_slot(ch.get(), out, 0);
+                    continue;
+                }
+                if (cst.display == Display::Contents) {
+                    collect_flow_children(ch.get(), out);
+                    continue;
+                }
+            }
+            out.push_back(ch.get());
+        }
+    }
+
     void expand_slot(const Node* slot_node, std::vector<const Node*>& out, int depth = 0) const {
         if (!slot_node || depth > 8) return;
+        if (style_of(slot_node).display == Display::None) return;
         const Node* host = enclosing_shadow_host(slot_node);
         if (!host) {
-            collect_flow_children(slot_node, out);
+            collect_dom_children(slot_node, out);
             return;
         }
         std::string_view sname = slot_node->attr("name");
@@ -196,12 +216,12 @@ struct LayoutCtx {
             if (lc->is_element()) {
                 if (lc->attr("slot") != sname) continue;
                 matched_any = true;
-                if (lc->tag == "slot") {
+                const auto& lst = style_of(lc.get());
+                if (lst.display == Display::None) continue;
+                if (lc->tag == "slot" && lst.display == Display::Contents) {
                     expand_slot(lc.get(), out, depth + 1);
                     continue;
                 }
-                const auto& lst = style_of(lc.get());
-                if (lst.display == Display::None) continue;
                 if (lst.display == Display::Contents) {
                     collect_flow_children(lc.get(), out);
                     continue;
@@ -212,21 +232,25 @@ struct LayoutCtx {
                 out.push_back(lc.get());
             }
         }
-        if (!matched_any) collect_flow_children(slot_node, out);
+        if (!matched_any) collect_dom_children(slot_node, out);
     }
 
     // Collect children flattening `display: contents` wrappers and Shadow DOM `<slot>` distribution
     void collect_flow_children(const Node* parent, std::vector<const Node*>& out) const {
+        if (parent->is_element() && parent->tag == "slot") {
+            expand_slot(parent, out, 0);
+            return;
+        }
         const auto& children = has_renderable_shadow(parent) ? parent->shadow_root->children : parent->children;
         for (const auto& ch : children) {
             if (ch->type == NodeType::Comment) continue;
-            if (ch->is_element() && ch->tag == "slot") {
-                expand_slot(ch.get(), out, 0);
-                continue;
-            }
             if (ch->is_element()) {
                 const auto& cst = style_of(ch.get());
                 if (cst.display == Display::None) continue;
+                if (ch->tag == "slot" && cst.display == Display::Contents) {
+                    expand_slot(ch.get(), out, 0);
+                    continue;
+                }
                 if (cst.display == Display::Contents) {
                     collect_flow_children(ch.get(), out);
                     continue;
@@ -836,8 +860,9 @@ struct LayoutCtx {
         if (node->is_element() && (node->tag == "img" || node->tag == "video" || node->tag == "canvas" || node->tag == "iframe")) {
             float iw = 0.0f, ih = 0.0f;
             if (auto img = find_img_for(node)) {
-                iw = static_cast<float>(img->width);
-                ih = static_cast<float>(img->height);
+                const float density = (node->tag == "img") ? std::max(1.0f, node->img_density) : 1.0f;
+                iw = static_cast<float>(img->width) / density;
+                ih = static_cast<float>(img->height) / density;
             } else {
                 if (node->has_attr("width")) parse_float(node->attr("width"), iw);
                 if (node->has_attr("height")) parse_float(node->attr("height"), ih);
@@ -1253,6 +1278,9 @@ struct LayoutCtx {
             tb->style.overflow = Overflow::Visible;
             tb->style.translate_x = Length::px(0);
             tb->style.translate_y = Length::px(0);
+            tb->style.scale_x = tb->style.scale_y = 1.0f;
+            tb->style.rotate_deg = 0.0f;
+            tb->style.transforms.clear();
             tb->style.background = Color::clear();
             tb->style.background_image.clear();
             tb->style.shadow = {};
@@ -2274,8 +2302,9 @@ struct LayoutCtx {
             if (node->tag == "svg") {
                 get_svg_intrinsic(node, iw, ih, &svg_ratio_only);
             } else if (auto img = find_img_for(node)) {
-                iw = static_cast<float>(img->width);
-                ih = static_cast<float>(img->height);
+                const float density = (node->tag == "img") ? std::max(1.0f, node->img_density) : 1.0f;
+                iw = static_cast<float>(img->width) / density;
+                ih = static_cast<float>(img->height) / density;
             } else {
                 if (node->has_attr("width")) parse_float(node->attr("width"), iw);
                 if (node->has_attr("height")) parse_float(node->attr("height"), ih);
@@ -2372,8 +2401,9 @@ struct LayoutCtx {
             bool def_h = has_definite_h(st.height, containing_h);
             if (auto img = find_img_for(node)) {
                 box->image = std::move(img);
-                float ih = static_cast<float>(box->image->height);
-                float iw = static_cast<float>(box->image->width);
+                const float density = (node->tag == "img") ? std::max(1.0f, node->img_density) : 1.0f;
+                float ih = static_cast<float>(box->image->height) / density;
+                float iw = static_cast<float>(box->image->width) / density;
                 if (def_h) {
                     float rh = len(st.height, std::max(0.0f, containing_h), st.font_size);
                     if (st.box_sizing == BoxSizing::BorderBox) rh = std::max(0.0f, rh - vert_pb);
@@ -2807,25 +2837,15 @@ struct LayoutCtx {
         return box;
     }
 
-    // CSS Transforms L1: apply translate(x, y) after all parent positioning is finalized
-    // so absolute/fixed/flex/grid offset_tree() never clobbers transform offsets.
+    // CSS Transforms L1: apply pure translations in layout after all parent positioning is finalized;
+    // non-translation 2D affine transforms (rotate/scale/skew/matrix) are emitted via PushTransform in paint.
     void apply_transforms(LayoutBox& box) const {
         const auto& st = box.style;
-        if (st.translate_x.value != 0.0f || st.translate_x.calc_pct != 0.0f ||
-            st.translate_y.value != 0.0f || st.translate_y.calc_pct != 0.0f) {
-            float tx = len(st.translate_x, box.border_box.w, st.font_size);
-            float ty = len(st.translate_y, box.border_box.h, st.font_size);
-            offset_tree(box, tx, ty);
-        }
-        if (std::fabs(st.scale_x - 1.0f) > 1e-3f || std::fabs(st.scale_y - 1.0f) > 1e-3f) {
-            float sx = std::max(0.0f, st.scale_x);
-            float sy = std::max(0.0f, st.scale_y);
-            float cx = box.border_box.x + box.border_box.w * 0.5f;
-            float cy = box.border_box.y + box.border_box.h * 0.5f;
-            float nw = box.border_box.w * sx, nh = box.border_box.h * sy;
-            box.border_box = {cx - nw * 0.5f, cy - nh * 0.5f, nw, nh};
-            float cw = box.content_box.w * sx, ch = box.content_box.h * sy;
-            box.content_box = {cx - cw * 0.5f, cy - ch * 0.5f, cw, ch};
+        float m[6];
+        if (st.compute_transform_matrix(box.border_box.x, box.border_box.y,
+                                        box.border_box.w, box.border_box.h, m) &&
+            ComputedStyle::is_pure_translation(m)) {
+            offset_tree(box, m[4], m[5]);
         }
         for (auto& ch : box.children) apply_transforms(*ch);
     }
@@ -2860,6 +2880,17 @@ struct LayoutCtx {
 
 const Node* LayoutBox::hit_test(float px, float py) const {
     if (style.visually_hidden) return nullptr;
+    float m[6];
+    if (style.compute_transform_matrix(border_box.x, border_box.y, border_box.w, border_box.h, m) &&
+        !ComputedStyle::is_pure_translation(m)) {
+        float det = m[0] * m[3] - m[1] * m[2];
+        if (std::fabs(det) < 1e-6f) return nullptr;
+        float inv_det = 1.0f / det;
+        float dx = px - m[4];
+        float dy = py - m[5];
+        px = ( m[3] * dx - m[2] * dy) * inv_det;
+        py = (-m[1] * dx + m[0] * dy) * inv_det;
+    }
     // Respect overflow clipping: descendants outside a clipped container cannot receive pointer hits.
     if (style.overflow != Overflow::Visible && !border_box.contains(px, py)) return nullptr;
 

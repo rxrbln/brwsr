@@ -281,6 +281,7 @@ bool hpack_huffman_decode(const uint8_t* src, size_t len, std::string& out) {
 }
 
 void HpackCodec::set_max_table_size(size_t sz) {
+    if (sz != _max_table_size) _pending_size_update = true;
     _max_table_size = sz;
     while (_dyn_size > _max_table_size && !_dyn.empty()) {
         _dyn_size -= _dyn.back().size();
@@ -318,6 +319,11 @@ bool HpackCodec::lookup_index(size_t idx, std::string& name, std::string& value)
 }
 
 void HpackCodec::encode(const H2HeaderList& headers, std::vector<uint8_t>& out) {
+    if (_pending_size_update) {
+        // RFC 7541 §6.3: Dynamic Table Size Update
+        encode_int(static_cast<uint32_t>(_max_table_size), 5, 0x20u, out);
+        _pending_size_update = false;
+    }
     for (const auto& kv : headers) {
         size_t full_idx = 0;
         size_t name_idx = 0;
@@ -345,6 +351,15 @@ void HpackCodec::encode(const H2HeaderList& headers, std::vector<uint8_t>& out) 
         if (full_idx > 0) {
             // Indexed Header Field Representation (RFC 7541 §6.1)
             encode_int(static_cast<uint32_t>(full_idx), 7, 0x80u, out);
+        } else if (_max_table_size == 0) {
+            // Literal Header Field without Indexing (RFC 7541 §6.2.2)
+            if (name_idx > 0) {
+                encode_int(static_cast<uint32_t>(name_idx), 4, 0x00u, out);
+            } else {
+                out.push_back(0x00u);
+                encode_string(kv.first, out);
+            }
+            encode_string(kv.second, out);
         } else {
             // Literal Header Field with Incremental Indexing (RFC 7541 §6.2.1)
             if (name_idx > 0) {

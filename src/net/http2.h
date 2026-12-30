@@ -76,6 +76,7 @@ private:
     std::deque<Entry> _dyn;
     size_t _dyn_size = 0;
     size_t _max_table_size = 4096;
+    bool _pending_size_update = false;
 };
 
 // Perform a single HTTP/2 request/response exchange over any blocking read/write stream

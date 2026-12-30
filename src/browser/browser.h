@@ -129,13 +129,15 @@ private:
     void sync_js_visual_viewport();
     void screen_to_doc(float sx, float sy, float& doc_x, float& doc_y) const;
     void collect_resources(Node* node);
-    void sync_stylesheets();
+    bool sync_stylesheets();
     void load_web_fonts();
     void load_iframes();
     void render_dirty_iframes();
     void collect_visible_images();
     bool drain_async_fetches();
     void run_scripts(Node* node);
+    int64_t initial_load_elapsed_ms() const;
+    int64_t initial_load_remaining_ms() const;
     void paint_chrome(DisplayList& dl);
     void paint_select_popup(DisplayList& dl);
     bool tick_css_animations(float dt_sec);
@@ -221,9 +223,12 @@ private:
     std::unordered_set<std::string> _loaded_font_urls;
     std::unordered_set<uint32_t>    _fired_links;
     std::unordered_set<std::string> _attempted_image_keys;
+    std::unordered_set<std::string> _failed_image_urls;
     std::unordered_set<std::string> _failed_iframe_keys;
     std::unordered_map<uint64_t, std::string> _pending_async_images;
     bool                            _initial_load_done = false;
+    int64_t                         _load_start_ms = 0;
+    int64_t                         _iframe_load_ms = 0;
     size_t                          _total_ext_scripts = 0;
 
     float _scroll_x = 0.0f, _target_scroll_x = 0.0f;

@@ -9,6 +9,7 @@
 #include "css/css.h"
 #include "gfx/canvas.h"
 #include "gfx/font.h"
+#include "gfx/image.h"
 #include "gfx/webgl.h"
 #include "html/parser.h"
 #include "js/wasm.h"
@@ -22,6 +23,8 @@
 #include <sys/stat.h>
 
 #ifdef BRWSR_HAS_RIVR_JS
+
+#include "common/image_png.h"
 
 // Embed rivr's ES6+ SSA JIT directly without duplicating its 45KLOC source.
 #if defined(__GNUC__) || defined(__clang__)
@@ -121,6 +124,7 @@ struct DomBridge {
     std::unordered_map<uint32_t, std::unique_ptr<Node>> detached_nodes;
     std::unordered_map<uint32_t, std::unique_ptr<Canvas2D>> canvases;
     std::unordered_map<uint32_t, std::unique_ptr<WebGLContext>> webgl_contexts;
+    std::unordered_set<uint32_t> dirty_webgl_nodes;
     std::unique_ptr<FontEngine> canvas_fonts;
     std::unordered_map<uint32_t, std::unique_ptr<WebSocketClient>> websockets;
     uint32_t next_ws_id = 1;
@@ -135,6 +139,16 @@ struct DomBridge {
     std::unordered_map<uint32_t, std::shared_ptr<WasmInstance>> wasm_instances;
     std::unordered_map<uint32_t, std::shared_ptr<WasmMemory>> wasm_memories;
     uint32_t next_wasm_id = 1;
+    struct ImportMap {
+        std::unordered_map<std::string, std::string> imports;
+        struct Scope {
+            std::string prefix;
+            std::unordered_map<std::string, std::string> imports;
+        };
+        std::vector<Scope> scopes;
+        std::unordered_set<uint32_t> parsed_script_ids;
+    };
+    ImportMap import_map;
 };
 
 static std::unordered_map<JSRuntime*, DomBridge::WorkerState*>& worker_rt_map() {
@@ -180,6 +194,54 @@ static JSVal make_array_buffer(JSRuntime* r, const uint8_t* data, size_t len) {
         std::memcpy(nat->data, data, len);
     }
     return fromPtr(TAG_OBJ, ab);
+}
+
+static void sync_webgl_node(DomBridge* br, Node* n) {
+    if (!br || !n) return;
+    auto it = br->webgl_contexts.find(n->id);
+    if (it != br->webgl_contexts.end() && it->second) {
+        n->media_image = it->second->image();
+        br->dirty_webgl_nodes.erase(n->id);
+    }
+}
+
+static void sync_dirty_webgl(DomBridge* br) {
+    if (!br || br->dirty_webgl_nodes.empty()) return;
+    for (uint32_t nid : br->dirty_webgl_nodes) {
+        auto it = br->webgl_contexts.find(nid);
+        if (it == br->webgl_contexts.end() || !it->second) continue;
+        const auto& img = it->second->image();
+        auto nit = br->node_ptrs.find(nid);
+        if (nit != br->node_ptrs.end() && nit->second) {
+            nit->second->media_image = img;
+        } else {
+            auto dit = br->detached_nodes.find(nid);
+            if (dit != br->detached_nodes.end() && dit->second) {
+                dit->second->media_image = img;
+            }
+        }
+    }
+    br->dirty_webgl_nodes.clear();
+}
+
+static std::string webgl_encode_png_data_url(const Image* img) {
+    if (!img || !img->valid()) return "data:image/png;base64,";
+    std::vector<uint8_t> png;
+    if (!usr::encode_png_rgba(img->width, img->height, img->rgba.data(), png))
+        return "data:image/png;base64,";
+    static const char kTab[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    std::string out = "data:image/png;base64,";
+    out.reserve(out.size() + ((png.size() + 2) / 3) * 4);
+    for (size_t i = 0; i < png.size(); i += 3) {
+        uint32_t v = static_cast<uint32_t>(png[i]) << 16;
+        if (i + 1 < png.size()) v |= static_cast<uint32_t>(png[i + 1]) << 8;
+        if (i + 2 < png.size()) v |= static_cast<uint32_t>(png[i + 2]);
+        out.push_back(kTab[(v >> 18) & 63]);
+        out.push_back(kTab[(v >> 12) & 63]);
+        out.push_back((i + 1 < png.size()) ? kTab[(v >> 6) & 63] : '=');
+        out.push_back((i + 2 < png.size()) ? kTab[v & 63] : '=');
+    }
+    return out;
 }
 
 static std::string storage_file_for_origin(const std::string& url, const char* kind) {
@@ -1255,7 +1317,7 @@ JSVal wrap_node_list(DomBridge* b, const std::vector<Node*>& nodes) {
     if (b->node_list_proto) {
         arr->flags |= ARR_CUSTOM_PROTO;
         ArraySlabPool::markDirty(arr);
-        rt->exoticProtos[arr] = b->node_list_proto;
+        rt->exoticProtos[arr] = fromPtr(TAG_OBJ, b->node_list_proto);
         rt->markProtoChain(b->node_list_proto);
     }
     for (size_t i = 0; i < nodes.size(); ++i)
@@ -1273,7 +1335,7 @@ JSVal wrap_html_collection(DomBridge* b, const std::vector<Node*>& nodes) {
     if (b->html_collection_proto) {
         arr->flags |= ARR_CUSTOM_PROTO;
         ArraySlabPool::markDirty(arr);
-        rt->exoticProtos[arr] = b->html_collection_proto;
+        rt->exoticProtos[arr] = fromPtr(TAG_OBJ, b->html_collection_proto);
         rt->markProtoChain(b->html_collection_proto);
     }
     for (size_t i = 0; i < nodes.size(); ++i)
@@ -1308,6 +1370,7 @@ JSVal wrap_node(DomBridge* b, Node* n) {
     if (b->doc && n == b->doc->root.get() && b->doc_obj)
         return fromPtr(TAG_OBJ, b->doc_obj);
     if (n->id == 0 && b->doc) n->id = b->doc->next_id++;
+    if (n->id != 0 && b->doc && !n->owner_doc) b->doc->register_node(n);
     b->node_ptrs[n->id] = n;
     if (n->type == NodeType::Document) {
         auto dit = b->iframe_doc_wrappers.find(n->id);
@@ -1578,7 +1641,10 @@ bool dispatch_event_internal(DomBridge* b, uint32_t start_nid, JSVal ev_val, boo
     // Build full ancestor propagation path: [target, parent, ..., document, window]
     // WHATWG DOM Standard §4.5: Document's "get the parent" algorithm returns null when
     // event.type is "load", so subresource/document "load" events must NOT propagate to Window.
+    // Shadow trees: composed events cross shadow_host into light DOM; non-composed events
+    // (such as slotchange) stop at the enclosing ShadowRoot.
     const bool include_win = (ev_type != "load");
+    const bool composed = isTruthy(rt->getObjProp(ev, rt->internProp("composed")));
     std::vector<uint32_t> path;
     if (start_nid == kWinNodeId) {
         path.push_back(kWinNodeId);
@@ -1591,12 +1657,27 @@ bool dispatch_event_internal(DomBridge* b, uint32_t start_nid, JSVal ev_val, boo
             path.push_back(kDocNodeId);
             if (include_win) path.push_back(kWinNodeId);
         } else {
-            for (Node* cur = start_node; cur; cur = cur->parent) {
+            bool stopped_at_shadow = false;
+            for (Node* cur = start_node; cur; ) {
                 if (b->doc && cur == b->doc->root.get()) break;
                 path.push_back(cur->id);
+                if (cur->parent) {
+                    cur = cur->parent;
+                } else if (cur->shadow_host) {
+                    if (composed) {
+                        cur = cur->shadow_host;
+                    } else {
+                        stopped_at_shadow = true;
+                        break;
+                    }
+                } else {
+                    break;
+                }
             }
-            path.push_back(kDocNodeId);
-            if (include_win) path.push_back(kWinNodeId);
+            if (!stopped_at_shadow) {
+                path.push_back(kDocNodeId);
+                if (include_win) path.push_back(kWinNodeId);
+            }
         }
     }
 
@@ -1673,6 +1754,21 @@ bool dispatch_event_internal(DomBridge* b, uint32_t start_nid, JSVal ev_val, boo
                 std::string wrapped = "(function(event){\n" + attr_code + "\n})";
                 Parser parser(wrapped, rt);
                 Ast* prog = parser.parseProgram();
+                for (size_t pi = 0, pn = parser.pool.size(); pi < pn; ++pi) {
+                    Ast& nd = parser.pool[pi];
+                    if (nd.kind == AstKind::DynImport) {
+                        Ast* callee = parser.mk(AstKind::Ident);
+                        callee->str = "__rv_dyn_import";
+                        Ast* spec = nd.a;
+                        nd.kind = AstKind::Call;
+                        nd.a = callee;
+                        nd.b = nullptr;
+                        nd.flag = false;
+                        nd.flag2 = false;
+                        nd.list.clear();
+                        if (spec) nd.list.push_back(spec);
+                    }
+                }
                 Compiler comp(*rt);
                 JSProto* p = comp.compileProgram(prog, true);
                 JSClosure* cl = rt->newClosure(p);
@@ -1723,6 +1819,7 @@ bool dispatch_event_internal(DomBridge* b, uint32_t start_nid, JSVal ev_val, boo
     rt->setObjProp(ev, pid_phase, fromNum(0.0));
     rt->setObjProp(ev, pid_curr, JS_NULL);
     pop_gf();
+    if (b->dispatch_depth == 1) sync_dirty_webgl(b);
     return handled;
 }
 
@@ -2448,6 +2545,7 @@ constexpr const char* kWebApiPrelude = R"JS(
       }
       return false;
     },
+    writable: true,
     configurable: true
   });
   class DOMStringMap {}
@@ -2459,6 +2557,7 @@ constexpr const char* kWebApiPrelude = R"JS(
       }
       return false;
     },
+    writable: true,
     configurable: true
   });
   class NamedNodeMap {}
@@ -2677,7 +2776,7 @@ constexpr const char* kWebApiPrelude = R"JS(
       try {
         const slots = sr.querySelectorAll('slot');
         for (let i = 0; i < slots.length; i++) {
-          slots[i].dispatchEvent(new G.Event('slotchange', { bubbles: true }));
+          slots[i].dispatchEvent(new G.Event('slotchange', { bubbles: true, composed: false }));
         }
       } catch (_) {}
     });
@@ -2685,12 +2784,12 @@ constexpr const char* kWebApiPrelude = R"JS(
   if (typeof _registerSlotHookNative === 'function') {
     _registerSlotHookNative(_scheduleSlotChange);
   }
-  Element.prototype.assignedNodes = function(opts) {
-    if (this.localName !== 'slot') return [];
-    const sr = _getShadowRoot(this);
+  function _slotAssignedNodes(slotEl, opts) {
+    if (!slotEl || slotEl.localName !== 'slot') return [];
+    const sr = _getShadowRoot(slotEl);
     const host = sr && sr.host;
     if (!host) return [];
-    const sname = this.getAttribute('name') || '';
+    const sname = slotEl.getAttribute('name') || '';
     const flatten = !!(opts && opts.flatten);
     const out = [];
     const ch = host.childNodes;
@@ -2711,19 +2810,21 @@ constexpr const char* kWebApiPrelude = R"JS(
       }
     }
     if (out.length === 0 && flatten) {
-      const fb = this.childNodes;
+      const fb = slotEl.childNodes;
       for (let i = 0; i < fb.length; i++) out.push(fb[i]);
     }
     return out;
-  };
-  Element.prototype.assignedElements = function(opts) {
-    const nodes = this.assignedNodes(opts);
+  }
+  function _slotAssignedElements(slotEl, opts) {
+    const nodes = _slotAssignedNodes(slotEl, opts);
     const out = [];
     for (let i = 0; i < nodes.length; i++) {
       if (nodes[i] && nodes[i].nodeType === 1) out.push(nodes[i]);
     }
     return out;
-  };
+  }
+  Element.prototype.assignedNodes = function(opts) { return _slotAssignedNodes(this, opts); };
+  Element.prototype.assignedElements = function(opts) { return _slotAssignedElements(this, opts); };
   Object.defineProperty(Element.prototype, 'slot', {
     get() { return this.getAttribute('slot') || ''; },
     set(v) { this.setAttribute('slot', String(v)); },
@@ -2743,7 +2844,12 @@ constexpr const char* kWebApiPrelude = R"JS(
     },
     configurable: true
   });
-  class HTMLSlotElement extends HTMLElement {}
+  class HTMLSlotElement extends HTMLElement {
+    get name() { return this.getAttribute('name') || ''; }
+    set name(v) { this.setAttribute('name', String(v)); }
+    assignedNodes(opts) { return _slotAssignedNodes(this, opts); }
+    assignedElements(opts) { return _slotAssignedElements(this, opts); }
+  }
   G.HTMLSlotElement = HTMLSlotElement;
 
   Object.defineProperty(Element.prototype, 'shadowRoot', {
@@ -2758,7 +2864,7 @@ constexpr const char* kWebApiPrelude = R"JS(
     const sr = (typeof G.__brwsr_attach_shadow === 'function')
       ? G.__brwsr_attach_shadow(this)
       : G.document.createDocumentFragment();
-    sr.host = this;
+    if (!sr.host) sr.host = this;
     sr.mode = (init && init.mode === 'closed') ? 'closed' : 'open';
     sr.delegatesFocus = !!(init && init.delegatesFocus);
     let _adopted = [];
@@ -2784,6 +2890,7 @@ constexpr const char* kWebApiPrelude = R"JS(
             _syncShadowCss();
             return r;
           },
+          writable: true,
           configurable: true
         });
       }
@@ -3014,9 +3121,12 @@ constexpr const char* kWebApiPrelude = R"JS(
     strokeText(s, x, y) { this._op('fillText', String(s === undefined ? '' : s), +x || 0, +y || 0); }
     drawImage(src, a, b, c, d, e, f, g, h) {
       if (!src) return;
-      if (arguments.length === 3) this._op('drawImage', src, 0, 0, src.width || 0, src.height || 0, +a || 0, +b || 0, src.width || 0, src.height || 0);
-      else if (arguments.length === 5) this._op('drawImage', src, 0, 0, src.width || 0, src.height || 0, +a || 0, +b || 0, +c || 0, +d || 0);
-      else if (arguments.length >= 9) this._op('drawImage', src, +a || 0, +b || 0, +c || 0, +d || 0, +e || 0, +f || 0, +g || 0, +h || 0);
+      const target = (src && src.__brwsr_node) ? src.__brwsr_node : src;
+      const sw = src.naturalWidth || src.width || 0;
+      const sh = src.naturalHeight || src.height || 0;
+      if (arguments.length === 3) this._op('drawImage', target, 0, 0, sw, sh, +a || 0, +b || 0, sw, sh);
+      else if (arguments.length === 5) this._op('drawImage', target, 0, 0, sw, sh, +a || 0, +b || 0, +c || 0, +d || 0);
+      else if (arguments.length >= 9) this._op('drawImage', target, +a || 0, +b || 0, +c || 0, +d || 0, +e || 0, +f || 0, +g || 0, +h || 0);
     }
     createImageData(w, h) {
       let iw, ih;
@@ -3080,19 +3190,136 @@ constexpr const char* kWebApiPrelude = R"JS(
     this.quadraticCurveTo(rx, ry, rx + rad, ry);
     this.closePath();
   };
+  class ImageBitmap {
+    constructor(node, w, h) {
+      this.__brwsr_node = node || null;
+      this.width = Math.max(0, w | 0);
+      this.height = Math.max(0, h | 0);
+    }
+    close() {
+      this.__brwsr_node = null;
+      this.width = 0;
+      this.height = 0;
+    }
+  }
+  G.ImageBitmap = ImageBitmap;
+  G.createImageBitmap = function(source, sx, sy, sw, sh) {
+    if (!source) return Promise.reject(new G.DOMException('Invalid image source', 'InvalidStateError'));
+    const hasCrop = arguments.length >= 5;
+    let payload = source;
+    if (source instanceof ImageBitmap) payload = source.__brwsr_node;
+    else if (source instanceof OffscreenCanvas) payload = source.__brwsr_node;
+    else if (typeof G.Blob === 'function' && source instanceof G.Blob) payload = source._u8;
+    if (!payload || typeof G.__brwsr_create_image_bitmap !== 'function') {
+      return Promise.reject(new G.DOMException('Unable to create ImageBitmap', 'InvalidStateError'));
+    }
+    const res = hasCrop
+      ? G.__brwsr_create_image_bitmap(payload, true, sx | 0, sy | 0, sw | 0, sh | 0)
+      : G.__brwsr_create_image_bitmap(payload, false, 0, 0, 0, 0);
+    if (!Array.isArray(res) || !res[0]) {
+      return Promise.reject(new G.DOMException('Unable to decode ImageBitmap', 'InvalidStateError'));
+    }
+    return Promise.resolve(new ImageBitmap(res[0], res[1] | 0, res[2] | 0));
+  };
+  class ImageData {
+    constructor(a, b, c) {
+      let data, w, h;
+      if (a && typeof a === 'object' && typeof a.length === 'number') {
+        data = (a instanceof Uint8ClampedArray) ? a : new Uint8ClampedArray(a);
+        w = b | 0;
+        if (w <= 0) throw new RangeError('Invalid ImageData width');
+        h = (c !== undefined && typeof c === 'number') ? (c | 0) : ((data.length / (w * 4)) | 0);
+        if (h <= 0 || data.length !== w * h * 4) throw new RangeError('Invalid ImageData dimensions');
+      } else {
+        w = a | 0;
+        h = b | 0;
+        if (w <= 0 || h <= 0) throw new RangeError('Invalid ImageData dimensions');
+        data = new Uint8ClampedArray(w * h * 4);
+      }
+      this.width = w;
+      this.height = h;
+      this.data = data;
+      this.colorSpace = 'srgb';
+    }
+  }
+  G.ImageData = ImageData;
+
   class OffscreenCanvasRenderingContext2D extends CanvasRenderingContext2D {}
   class OffscreenCanvas extends G.EventTarget {
-    constructor(w, h) { super(); this.width = Math.max(0, w | 0); this.height = Math.max(0, h | 0); }
-    getContext(type) {
-      if (type === '2d') return new OffscreenCanvasRenderingContext2D(this);
-      if (type === 'webgl' || type === 'experimental-webgl' || type === 'webgl2') return new WebGLRenderingContext(this);
+    constructor(w, h) {
+      super();
+      const cw = Math.max(0, w | 0), ch = Math.max(0, h | 0);
+      this.__brwsr_node = (G.document && typeof G.document.createElement === 'function')
+        ? G.document.createElement('canvas') : null;
+      if (this.__brwsr_node) {
+        this.__brwsr_node.setAttribute('width', String(cw));
+        this.__brwsr_node.setAttribute('height', String(ch));
+      }
+      this._w = cw;
+      this._h = ch;
+    }
+    get width() { return this._w; }
+    set width(v) {
+      this._w = Math.max(0, v | 0);
+      if (this.__brwsr_node) this.__brwsr_node.setAttribute('width', String(this._w));
+    }
+    get height() { return this._h; }
+    set height(v) {
+      this._h = Math.max(0, v | 0);
+      if (this.__brwsr_node) this.__brwsr_node.setAttribute('height', String(this._h));
+    }
+    getContext(type, attrs) {
+      const target = this.__brwsr_node || this;
+      const t = String(type || '').toLowerCase();
+      if (t === '2d') {
+        if (this.__brwsr_ctx_type && this.__brwsr_ctx_type !== '2d') return null;
+        if (!this.__brwsr_ctx2d) {
+          this.__brwsr_ctx2d = new OffscreenCanvasRenderingContext2D(target);
+          this.__brwsr_ctx_type = '2d';
+        }
+        return this.__brwsr_ctx2d;
+      }
+      if (t === 'webgl2') {
+        if (this.__brwsr_ctx_type && this.__brwsr_ctx_type !== 'webgl2') return null;
+        if (this.__brwsr_ctxgl) return this.__brwsr_ctxgl;
+        if (typeof G.__brwsr_webgl_op !== 'function' || !G.__brwsr_webgl_op(target, 'init', true)) return null;
+        this.__brwsr_ctxgl = new WebGL2RenderingContext(this, attrs, target);
+        this.__brwsr_ctx_type = 'webgl2';
+        return this.__brwsr_ctxgl;
+      }
+      if (t === 'webgl' || t === 'experimental-webgl') {
+        if (this.__brwsr_ctx_type && this.__brwsr_ctx_type !== 'webgl') return null;
+        if (this.__brwsr_ctxgl) return this.__brwsr_ctxgl;
+        if (typeof G.__brwsr_webgl_op !== 'function' || !G.__brwsr_webgl_op(target, 'init', false)) return null;
+        this.__brwsr_ctxgl = new WebGLRenderingContext(this, attrs, target);
+        this.__brwsr_ctx_type = 'webgl';
+        return this.__brwsr_ctxgl;
+      }
       return null;
     }
     convertToBlob() { return Promise.resolve(new G.Blob([], { type: 'image/png' })); }
-    transferToImageBitmap() { return { width: this.width, height: this.height, close() {} }; }
+    transferToImageBitmap() {
+      if (this.__brwsr_node && typeof G.__brwsr_create_image_bitmap === 'function') {
+        const res = G.__brwsr_create_image_bitmap(this.__brwsr_node, false, 0, 0, 0, 0);
+        if (Array.isArray(res) && res[0]) return new ImageBitmap(res[0], res[1] | 0, res[2] | 0);
+      }
+      return new ImageBitmap(this.__brwsr_node, this.width, this.height);
+    }
   }
   G.OffscreenCanvas = OffscreenCanvas;
   G.OffscreenCanvasRenderingContext2D = OffscreenCanvasRenderingContext2D;
+  HTMLElement.prototype.transferControlToOffscreen = function() {
+    if (this.localName !== 'canvas') throw new G.DOMException('Not a canvas', 'InvalidStateError');
+    if (this.__brwsr_transferred) throw new G.DOMException('Already transferred', 'InvalidStateError');
+    this.__brwsr_transferred = true;
+    const w = parseInt(this.getAttribute('width') || '300', 10) || 300;
+    const h = parseInt(this.getAttribute('height') || '150', 10) || 150;
+    const oc = Object.create(OffscreenCanvas.prototype);
+    oc.__brwsr_node = this;
+    oc._w = w;
+    oc._h = h;
+    return oc;
+  };
 
   // --- W3C Web Animations API Level 1 ---
   class KeyframeEffect {
@@ -3148,145 +3375,1004 @@ constexpr const char* kWebApiPrelude = R"JS(
   Element.prototype.getAnimations = function() { return []; };
   Document.prototype.getAnimations = function() { return []; };
 
-  // --- WebGL 1.0 Rendering Context ---
+  // --- WebGL 1.0 & WebGL 2.0 Rendering Contexts ---
+  class WebGLBuffer { constructor(id) { this._id = id | 0; } }
+  class WebGLShader { constructor(id) { this._id = id | 0; } }
+  class WebGLProgram { constructor(id) { this._id = id | 0; } }
+  class WebGLTexture { constructor(id) { this._id = id | 0; } }
+  class WebGLFramebuffer { constructor(id) { this._id = id | 0; } }
+  class WebGLRenderbuffer { constructor(id) { this._id = id | 0; } }
+  class WebGLVertexArrayObject { constructor(id) { this._id = id | 0; } }
+  class WebGLSampler { constructor(id) { this._id = id | 0; } }
+  class WebGLSync { constructor(id) { this._id = id | 0; } }
+  class WebGLQuery { constructor(id) { this._id = id | 0; } }
+  class WebGLUniformLocation { constructor(loc, prog) { this._loc = loc | 0; this._prog = prog | 0; } }
+  class WebGLActiveInfo {
+    constructor(name, size, type) {
+      this.name = String(name || '');
+      this.size = size | 0;
+      this.type = type >>> 0;
+    }
+  }
+  class WebGLShaderPrecisionFormat {
+    constructor(rmin, rmax, prec) {
+      this.rangeMin = rmin | 0;
+      this.rangeMax = rmax | 0;
+      this.precision = prec | 0;
+    }
+  }
+  class WebGLContextEvent extends G.Event {
+    constructor(type, init) {
+      super(type, init);
+      this.statusMessage = (init && init.statusMessage !== undefined) ? String(init.statusMessage) : '';
+    }
+  }
+
   class WebGLRenderingContext {
-    constructor(canvas) {
+    constructor(canvas, attrs, backingNode) {
       this.canvas = canvas;
-      this.COLOR_BUFFER_BIT = 0x4000; this.DEPTH_BUFFER_BIT = 0x0100;
-      this.POINTS = 0; this.LINES = 1; this.LINE_STRIP = 3;
-      this.TRIANGLES = 4; this.TRIANGLE_STRIP = 5; this.TRIANGLE_FAN = 6;
-      this.ARRAY_BUFFER = 0x8892; this.ELEMENT_ARRAY_BUFFER = 0x8893;
-      this.STATIC_DRAW = 0x88E4; this.DYNAMIC_DRAW = 0x88E8; this.STREAM_DRAW = 0x88E0;
-      this.VERTEX_SHADER = 0x8B31; this.FRAGMENT_SHADER = 0x8B30;
-      this.COMPILE_STATUS = 0x8B81; this.LINK_STATUS = 0x8B82;
-      this.DEPTH_TEST = 0x0B71; this.BLEND = 0x0BE2; this.CULL_FACE = 0x0B44; this.SCISSOR_TEST = 0x0C11;
-      this.ZERO = 0; this.ONE = 1; this.SRC_ALPHA = 0x0302; this.ONE_MINUS_SRC_ALPHA = 0x0303;
-      this.LESS = 0x0201; this.LEQUAL = 0x0203;
-      this.BYTE = 0x1400; this.UNSIGNED_BYTE = 0x1401; this.SHORT = 0x1402;
-      this.UNSIGNED_SHORT = 0x1403; this.UNSIGNED_INT = 0x1405; this.FLOAT = 0x1406;
-      this.TEXTURE_2D = 0x0DE1; this.TEXTURE0 = 0x84C0; this.RGBA = 0x1908;
-      this.TEXTURE_MIN_FILTER = 0x2801; this.TEXTURE_MAG_FILTER = 0x2800;
-      this.NEAREST = 0x2600; this.LINEAR = 0x2601;
-      this.VENDOR = 0x1F00; this.RENDERER = 0x1F01; this.VERSION = 0x1F02;
-      this.SHADING_LANGUAGE_VERSION = 0x8B8C;
-      this.MAX_TEXTURE_SIZE = 0x0D33; this.MAX_VIEWPORT_DIMS = 0x0D3A;
-      this.MAX_RENDERBUFFER_SIZE = 0x84E8;
-      this.MAX_VERTEX_ATTRIBS = 0x8869; this.MAX_TEXTURE_IMAGE_UNITS = 0x8872;
-      this.MAX_VERTEX_TEXTURE_IMAGE_UNITS = 0x8B4C;
-      this.MAX_COMBINED_TEXTURE_IMAGE_UNITS = 0x8B4D;
-      this.MAX_VERTEX_UNIFORM_VECTORS = 0x8DFB;
-      this.MAX_VARYING_VECTORS = 0x8DFC;
-      this.MAX_FRAGMENT_UNIFORM_VECTORS = 0x8DFD;
-      this.LOW_FLOAT = 0x8DF0; this.MEDIUM_FLOAT = 0x8DF1; this.HIGH_FLOAT = 0x8DF2;
-      this.LOW_INT = 0x8DF3; this.MEDIUM_INT = 0x8DF4; this.HIGH_INT = 0x8DF5;
-      this._op('init');
+      this._node = backingNode || canvas;
+      const a = attrs || {};
+      this._attrs = {
+        alpha: a.alpha !== undefined ? !!a.alpha : true,
+        antialias: a.antialias !== undefined ? !!a.antialias : true,
+        depth: a.depth !== undefined ? !!a.depth : true,
+        stencil: a.stencil !== undefined ? !!a.stencil : false,
+        premultipliedAlpha: a.premultipliedAlpha !== undefined ? !!a.premultipliedAlpha : true,
+        preserveDrawingBuffer: a.preserveDrawingBuffer !== undefined ? !!a.preserveDrawingBuffer : false,
+        failIfMajorPerformanceCaveat: false,
+        powerPreference: (typeof a.powerPreference === 'string') ? a.powerPreference : 'default',
+        desynchronized: false
+      };
+      this._buffers = new Map();
+      this._shaders = new Map();
+      this._shaderSrc = new Map();
+      this._programs = new Map();
+      this._progShaders = new Map();
+      this._textures = new Map();
+      this._framebuffers = new Map();
+      this._renderbuffers = new Map();
+      this._vaos = new Map();
+      this._samplers = new Map();
+      this._queries = new Map();
+      this._syncs = new Map();
+      this._extensions = Object.create(null);
+      this._activeUnit = 0;
+      this._boundTex2D = new Map();
+      this._boundTexCube = new Map();
+      this._boundTex3D = new Map();
+      this._boundTex2DArray = new Map();
+      this._boundRbo = null;
+      this._boundSamplers = new Map();
+      this._boundBufs = new Map();
+      this._supportedExtCache = null;
     }
-    get drawingBufferWidth() { return parseInt(this.canvas.getAttribute('width') || '300', 10) || 300; }
-    get drawingBufferHeight() { return parseInt(this.canvas.getAttribute('height') || '150', 10) || 150; }
-    _op(op, a, b, c, d, e, f) {
-      return (typeof G.__brwsr_webgl_op === 'function') ? G.__brwsr_webgl_op(this.canvas, op, a, b, c, d, e, f) : undefined;
+    get drawingBufferWidth() {
+      const w = this._op('drawingBufferWidth');
+      return (typeof w === 'number' && w > 0) ? (w | 0) : (parseInt(this.canvas.getAttribute('width') || '300', 10) || 300);
     }
+    get drawingBufferHeight() {
+      const h = this._op('drawingBufferHeight');
+      return (typeof h === 'number' && h > 0) ? (h | 0) : (parseInt(this.canvas.getAttribute('height') || '150', 10) || 150);
+    }
+    getContextAttributes() { return Object.assign({}, this._attrs); }
+    isContextLost() { return false; }
+    _op(op, a, b, c, d, e, f, g, h, i, j, k, l) {
+      return (typeof G.__brwsr_webgl_op === 'function')
+        ? G.__brwsr_webgl_op(this._node, op, a, b, c, d, e, f, g, h, i, j, k, l)
+        : undefined;
+    }
+
+    // Viewport, scissor, clear & state
     viewport(x, y, w, h) { this._op('viewport', x | 0, y | 0, w | 0, h | 0); }
     scissor(x, y, w, h) { this._op('scissor', x | 0, y | 0, w | 0, h | 0); }
     clearColor(r, g, b, a) { this._op('clearColor', +r, +g, +b, +a); }
     clearDepth(d) { this._op('clearDepth', +d); }
-    clear(mask) { this._op('clear', mask | 0); }
-    enable(cap) { this._op('enable', cap | 0); }
-    disable(cap) { this._op('disable', cap | 0); }
-    blendFunc(s, d) { this._op('blendFunc', s | 0, d | 0); }
-    depthFunc(f) { this._op('depthFunc', f | 0); }
-    createBuffer() { return { _glId: this._op('createBuffer') }; }
-    deleteBuffer(b) { if (b && b._glId) this._op('deleteBuffer', b._glId); }
-    bindBuffer(t, b) { this._op('bindBuffer', t | 0, b ? (b._glId | 0) : 0); }
-    bufferData(t, data) { this._op('bufferData', t | 0, data); }
-    createShader(t) { return { _glId: this._op('createShader', t | 0) }; }
-    shaderSource(s, src) { if (s && s._glId) this._op('shaderSource', s._glId, String(src || '')); }
-    compileShader(s) { if (s && s._glId) this._op('compileShader', s._glId); }
-    getShaderParameter(_s, _p) { return true; }
-    getShaderInfoLog() { return ''; }
-    deleteShader() {}
-    createProgram() { return { _glId: this._op('createProgram') }; }
-    attachShader(p, s) { if (p && s) this._op('attachShader', p._glId, s._glId); }
-    linkProgram(p) { if (p && p._glId) this._op('linkProgram', p._glId); }
-    getProgramParameter(_p, _k) { return true; }
-    getProgramInfoLog() { return ''; }
-    useProgram(p) { this._op('useProgram', p ? (p._glId | 0) : 0); }
-    getAttribLocation(p, name) { return p ? (this._op('getAttribLocation', p._glId, String(name)) | 0) : -1; }
-    getUniformLocation(p, name) {
-      const loc = p ? this._op('getUniformLocation', p._glId, String(name)) : -1;
-      return (loc >= 0) ? { _loc: loc } : null;
+    clearStencil(s) { this._op('clearStencil', s | 0); }
+    clear(mask) { this._op('clear', mask >>> 0); }
+    enable(cap) { this._op('enable', cap >>> 0); }
+    disable(cap) { this._op('disable', cap >>> 0); }
+    isEnabled(cap) { return !!this._op('isEnabled', cap >>> 0); }
+    blendFunc(s, d) { this._op('blendFunc', s >>> 0, d >>> 0); }
+    blendFuncSeparate(sr, dr, sa, da) { this._op('blendFuncSeparate', sr >>> 0, dr >>> 0, sa >>> 0, da >>> 0); }
+    blendEquation(mode) { this._op('blendEquation', mode >>> 0); }
+    blendEquationSeparate(mr, ma) { this._op('blendEquationSeparate', mr >>> 0, ma >>> 0); }
+    blendColor(r, g, b, a) { this._op('blendColor', +r, +g, +b, +a); }
+    depthFunc(f) { this._op('depthFunc', f >>> 0); }
+    depthMask(flag) { this._op('depthMask', !!flag); }
+    depthRange(znear, zfar) { this._op('depthRange', +znear, +zfar); }
+    colorMask(r, g, b, a) { this._op('colorMask', !!r, !!g, !!b, !!a); }
+    cullFace(mode) { this._op('cullFace', mode >>> 0); }
+    frontFace(mode) { this._op('frontFace', mode >>> 0); }
+    lineWidth(w) { this._op('lineWidth', +w); }
+    polygonOffset(factor, units) { this._op('polygonOffset', +factor, +units); }
+    stencilFunc(func, ref, mask) { this._op('stencilFunc', func >>> 0, ref | 0, mask >>> 0); }
+    stencilFuncSeparate(face, func, ref, mask) { this._op('stencilFuncSeparate', face >>> 0, func >>> 0, ref | 0, mask >>> 0); }
+    stencilOp(fail, zfail, zpass) { this._op('stencilOp', fail >>> 0, zfail >>> 0, zpass >>> 0); }
+    stencilOpSeparate(face, fail, zfail, zpass) { this._op('stencilOpSeparate', face >>> 0, fail >>> 0, zfail >>> 0, zpass >>> 0); }
+    stencilMask(mask) { this._op('stencilMask', mask >>> 0); }
+    stencilMaskSeparate(face, mask) { this._op('stencilMaskSeparate', face >>> 0, mask >>> 0); }
+    sampleCoverage(value, invert) { this._op('sampleCoverage', +value, !!invert); }
+    hint(target, mode) { this._op('hint', target >>> 0, mode >>> 0); }
+    flush() { this._op('flush'); }
+    finish() { this._op('finish'); }
+    getError() { return (this._op('getError') >>> 0); }
+
+    // Buffers
+    createBuffer() {
+      const id = this._op('createBuffer') >>> 0;
+      if (!id) return null;
+      const obj = new WebGLBuffer(id);
+      this._buffers.set(id, obj);
+      return obj;
     }
-    enableVertexAttribArray(l) { this._op('enableVertexAttribArray', l | 0); }
-    disableVertexAttribArray(l) { this._op('disableVertexAttribArray', l | 0); }
-    vertexAttribPointer(l, sz, t, norm, st, off) { this._op('vertexAttribPointer', l | 0, sz | 0, t | 0, !!norm, st | 0, off | 0); }
+    deleteBuffer(b) {
+      if (b && b._id) {
+        this._buffers.delete(b._id);
+        this._op('deleteBuffer', b._id);
+      }
+    }
+    isBuffer(b) { return !!(b instanceof WebGLBuffer && this._buffers.has(b._id)); }
+    bindBuffer(target, b) {
+      const t = target >>> 0;
+      this._boundBufs.set(t, b || null);
+      this._op('bindBuffer', t, b ? b._id : 0);
+    }
+    bufferData(target, dataOrSize, usage, srcOffset, length) {
+      this._op('bufferData', target >>> 0, dataOrSize, usage >>> 0, srcOffset !== undefined ? (srcOffset >>> 0) : 0, length !== undefined ? (length >>> 0) : 0);
+    }
+    bufferSubData(target, dstByteOffset, srcData, srcOffset, length) {
+      this._op('bufferSubData', target >>> 0, +dstByteOffset || 0, srcData, srcOffset !== undefined ? (srcOffset >>> 0) : 0, length !== undefined ? (length >>> 0) : 0);
+    }
+    getBufferParameter(_target, _pname) { return 0; }
+
+    // Shaders & Programs
+    createShader(type) {
+      const id = this._op('createShader', type >>> 0) >>> 0;
+      if (!id) return null;
+      const obj = new WebGLShader(id);
+      this._shaders.set(id, obj);
+      return obj;
+    }
+    deleteShader(s) {
+      if (s && s._id) {
+        this._shaders.delete(s._id);
+        this._shaderSrc.delete(s._id);
+        this._op('deleteShader', s._id);
+      }
+    }
+    isShader(s) { return !!(s instanceof WebGLShader && this._shaders.has(s._id)); }
+    shaderSource(s, src) {
+      if (s && s._id) {
+        const str = String(src || '');
+        this._shaderSrc.set(s._id, str);
+        this._op('shaderSource', s._id, str);
+      }
+    }
+    getShaderSource(s) { return (s && s._id && this._shaderSrc.has(s._id)) ? this._shaderSrc.get(s._id) : null; }
+    compileShader(s) { if (s && s._id) this._op('compileShader', s._id); }
+    getShaderParameter(s, pname) {
+      if (!s || !s._id) return null;
+      const p = pname >>> 0;
+      const v = this._op('getShaderParameter', s._id, p);
+      if (p === 0x8B80 || p === 0x8B81) return !!v;
+      return v | 0;
+    }
+    getShaderInfoLog(s) {
+      if (!s || !s._id) return null;
+      const log = this._op('getShaderInfoLog', s._id);
+      return typeof log === 'string' ? log : '';
+    }
+    getShaderPrecisionFormat(shaderType, precisionType) {
+      const res = this._op('getShaderPrecisionFormat', shaderType >>> 0, precisionType >>> 0);
+      if (Array.isArray(res) && res.length >= 3) return new WebGLShaderPrecisionFormat(res[0], res[1], res[2]);
+      return new WebGLShaderPrecisionFormat(127, 127, 23);
+    }
+
+    createProgram() {
+      const id = this._op('createProgram') >>> 0;
+      if (!id) return null;
+      const obj = new WebGLProgram(id);
+      this._programs.set(id, obj);
+      this._progShaders.set(id, new Set());
+      return obj;
+    }
+    deleteProgram(p) {
+      if (p && p._id) {
+        this._programs.delete(p._id);
+        this._progShaders.delete(p._id);
+        this._op('deleteProgram', p._id);
+      }
+    }
+    isProgram(p) { return !!(p instanceof WebGLProgram && this._programs.has(p._id)); }
+    attachShader(p, s) {
+      if (p && p._id && s && s._id) {
+        const set = this._progShaders.get(p._id);
+        if (set) set.add(s);
+        this._op('attachShader', p._id, s._id);
+      }
+    }
+    detachShader(p, s) {
+      if (p && p._id && s && s._id) {
+        const set = this._progShaders.get(p._id);
+        if (set) set.delete(s);
+        this._op('detachShader', p._id, s._id);
+      }
+    }
+    getAttachedShaders(p) {
+      if (!p || !p._id) return null;
+      const set = this._progShaders.get(p._id);
+      return set ? Array.from(set) : [];
+    }
+    linkProgram(p) { if (p && p._id) this._op('linkProgram', p._id); }
+    validateProgram(p) { if (p && p._id) this._op('validateProgram', p._id); }
+    useProgram(p) { this._op('useProgram', p ? p._id : 0); }
+    getProgramParameter(p, pname) {
+      if (!p || !p._id) return null;
+      const k = pname >>> 0;
+      const v = this._op('getProgramParameter', p._id, k);
+      if (k === 0x8B80 || k === 0x8B82 || k === 0x8B83) return !!v;
+      return v | 0;
+    }
+    getProgramInfoLog(p) {
+      if (!p || !p._id) return null;
+      const log = this._op('getProgramInfoLog', p._id);
+      return typeof log === 'string' ? log : '';
+    }
+    bindAttribLocation(p, index, name) {
+      if (p && p._id) this._op('bindAttribLocation', p._id, index >>> 0, String(name));
+    }
+    getAttribLocation(p, name) {
+      return (p && p._id) ? (this._op('getAttribLocation', p._id, String(name)) | 0) : -1;
+    }
+    getUniformLocation(p, name) {
+      if (!p || !p._id) return null;
+      const loc = this._op('getUniformLocation', p._id, String(name));
+      return (typeof loc === 'number' && loc >= 0) ? new WebGLUniformLocation(loc, p._id) : null;
+    }
+    getActiveAttrib(p, index) {
+      if (!p || !p._id) return null;
+      const res = this._op('getActiveAttrib', p._id, index >>> 0);
+      return (Array.isArray(res) && res.length >= 3) ? new WebGLActiveInfo(res[0], res[1], res[2]) : null;
+    }
+    getActiveUniform(p, index) {
+      if (!p || !p._id) return null;
+      const res = this._op('getActiveUniform', p._id, index >>> 0);
+      return (Array.isArray(res) && res.length >= 3) ? new WebGLActiveInfo(res[0], res[1], res[2]) : null;
+    }
+    getUniform(_p, _loc) { return 0; }
+
+    // Vertex attributes
+    enableVertexAttribArray(loc) { this._op('enableVertexAttribArray', loc | 0); }
+    disableVertexAttribArray(loc) { this._op('disableVertexAttribArray', loc | 0); }
+    vertexAttribPointer(loc, sz, type, norm, stride, off) {
+      this._op('vertexAttribPointer', loc | 0, sz | 0, type >>> 0, !!norm, stride | 0, off | 0);
+    }
+    vertexAttrib1f(loc, x) { this._op('vertexAttribF', loc | 0, 1, +x, 0, 0, 1); }
+    vertexAttrib2f(loc, x, y) { this._op('vertexAttribF', loc | 0, 2, +x, +y, 0, 1); }
+    vertexAttrib3f(loc, x, y, z) { this._op('vertexAttribF', loc | 0, 3, +x, +y, +z, 1); }
+    vertexAttrib4f(loc, x, y, z, w) { this._op('vertexAttribF', loc | 0, 4, +x, +y, +z, +w); }
+    vertexAttrib1fv(loc, v) { if (v && v.length >= 1) this._op('vertexAttribF', loc | 0, 1, +v[0], 0, 0, 1); }
+    vertexAttrib2fv(loc, v) { if (v && v.length >= 2) this._op('vertexAttribF', loc | 0, 2, +v[0], +v[1], 0, 1); }
+    vertexAttrib3fv(loc, v) { if (v && v.length >= 3) this._op('vertexAttribF', loc | 0, 3, +v[0], +v[1], +v[2], 1); }
+    vertexAttrib4fv(loc, v) { if (v && v.length >= 4) this._op('vertexAttribF', loc | 0, 4, +v[0], +v[1], +v[2], +v[3]); }
+    getVertexAttrib(_index, _pname) { return 0; }
+    getVertexAttribOffset(_index, _pname) { return 0; }
+
+    // Uniforms (WebGL 1.0 + WebGL 2.0 optional srcOffset/srcLength)
     uniform1f(u, x) { if (u) this._op('uniformF', u._loc, 1, +x, 0, 0, 1); }
     uniform2f(u, x, y) { if (u) this._op('uniformF', u._loc, 2, +x, +y, 0, 1); }
     uniform3f(u, x, y, z) { if (u) this._op('uniformF', u._loc, 3, +x, +y, +z, 1); }
     uniform4f(u, x, y, z, w) { if (u) this._op('uniformF', u._loc, 4, +x, +y, +z, +w); }
-    uniform1i(u, v) { if (u) this._op('uniformI', u._loc, v | 0); }
-    uniformMatrix4fv(u, tr, m) { if (u) this._op('uniformMat4', u._loc, !!tr, m); }
-    createTexture() { return { _glId: this._op('createTexture') }; }
-    bindTexture(t, tex) { this._op('bindTexture', t | 0, tex ? (tex._glId | 0) : 0); }
-    activeTexture() {}
-    texParameteri() {}
-    texImage2D(_t, _l, _ifmt, w, h, _b, _fmt, _ty, pixels) { this._op('texImage2D', w | 0, h | 0, pixels); }
-    drawArrays(m, f, c) { this._op('drawArrays', m | 0, f | 0, c | 0); }
-    drawElements(m, c, t, o) { this._op('drawElements', m | 0, c | 0, t | 0, o | 0); }
-    readPixels(x, y, w, h, _fmt, _ty, dst) {
-      const bytes = this._op('readPixels', x | 0, y | 0, w | 0, h | 0);
-      if (bytes && dst && dst.length) {
-        const u = new Uint8Array(bytes);
-        for (let i = 0; i < u.length && i < dst.length; i++) dst[i] = u[i];
+    uniform1i(u, x) { if (u) this._op('uniformI', u._loc, 1, x | 0, 0, 0, 0); }
+    uniform2i(u, x, y) { if (u) this._op('uniformI', u._loc, 2, x | 0, y | 0, 0, 0); }
+    uniform3i(u, x, y, z) { if (u) this._op('uniformI', u._loc, 3, x | 0, y | 0, z | 0, 0); }
+    uniform4i(u, x, y, z, w) { if (u) this._op('uniformI', u._loc, 4, x | 0, y | 0, z | 0, w | 0); }
+    uniform1fv(u, v, so, sl) { if (u) this._op('uniformFv', u._loc, 1, v, so !== undefined ? (so >>> 0) : 0, sl !== undefined ? (sl >>> 0) : 0); }
+    uniform2fv(u, v, so, sl) { if (u) this._op('uniformFv', u._loc, 2, v, so !== undefined ? (so >>> 0) : 0, sl !== undefined ? (sl >>> 0) : 0); }
+    uniform3fv(u, v, so, sl) { if (u) this._op('uniformFv', u._loc, 3, v, so !== undefined ? (so >>> 0) : 0, sl !== undefined ? (sl >>> 0) : 0); }
+    uniform4fv(u, v, so, sl) { if (u) this._op('uniformFv', u._loc, 4, v, so !== undefined ? (so >>> 0) : 0, sl !== undefined ? (sl >>> 0) : 0); }
+    uniform1iv(u, v, so, sl) { if (u) this._op('uniformIv', u._loc, 1, v, so !== undefined ? (so >>> 0) : 0, sl !== undefined ? (sl >>> 0) : 0); }
+    uniform2iv(u, v, so, sl) { if (u) this._op('uniformIv', u._loc, 2, v, so !== undefined ? (so >>> 0) : 0, sl !== undefined ? (sl >>> 0) : 0); }
+    uniform3iv(u, v, so, sl) { if (u) this._op('uniformIv', u._loc, 3, v, so !== undefined ? (so >>> 0) : 0, sl !== undefined ? (sl >>> 0) : 0); }
+    uniform4iv(u, v, so, sl) { if (u) this._op('uniformIv', u._loc, 4, v, so !== undefined ? (so >>> 0) : 0, sl !== undefined ? (sl >>> 0) : 0); }
+    uniformMatrix2fv(u, tr, m, so, sl) { if (u) this._op('uniformMat', u._loc, 2, 2, !!tr, m, so !== undefined ? (so >>> 0) : 0, sl !== undefined ? (sl >>> 0) : 0); }
+    uniformMatrix3fv(u, tr, m, so, sl) { if (u) this._op('uniformMat', u._loc, 3, 3, !!tr, m, so !== undefined ? (so >>> 0) : 0, sl !== undefined ? (sl >>> 0) : 0); }
+    uniformMatrix4fv(u, tr, m, so, sl) { if (u) this._op('uniformMat', u._loc, 4, 4, !!tr, m, so !== undefined ? (so >>> 0) : 0, sl !== undefined ? (sl >>> 0) : 0); }
+
+    // Textures & PixelStore
+    createTexture() {
+      const id = this._op('createTexture') >>> 0;
+      if (!id) return null;
+      const obj = new WebGLTexture(id);
+      this._textures.set(id, obj);
+      return obj;
+    }
+    deleteTexture(tex) {
+      if (tex && tex._id) {
+        this._textures.delete(tex._id);
+        this._op('deleteTexture', tex._id);
       }
     }
-    getError() { return 0; }
-    getExtension() { return null; }
-    getShaderPrecisionFormat() { return { rangeMin: 127, rangeMax: 127, precision: 23 }; }
-    getParameter(p) {
+    isTexture(tex) { return !!(tex instanceof WebGLTexture && this._textures.has(tex._id)); }
+    activeTexture(unit) {
+      const u = unit >>> 0;
+      this._activeUnit = (u >= 0x84C0) ? (u - 0x84C0) : 0;
+      this._op('activeTexture', u);
+    }
+    bindTexture(target, tex) {
+      const t = target >>> 0;
+      const obj = tex || null;
+      if (t === 0x0DE1) this._boundTex2D.set(this._activeUnit, obj);
+      else if (t === 0x8513) this._boundTexCube.set(this._activeUnit, obj);
+      else if (t === 0x806F) this._boundTex3D.set(this._activeUnit, obj);
+      else if (t === 0x8C1A) this._boundTex2DArray.set(this._activeUnit, obj);
+      this._op('bindTexture', t, tex ? tex._id : 0);
+    }
+    pixelStorei(pname, param) {
+      this._op('pixelStorei', pname >>> 0, (typeof param === 'boolean') ? (param ? 1 : 0) : (param | 0));
+    }
+    texImage2D(target, level, internalformat, a, b, c, d, e, f, g) {
+      if (arguments.length === 6) {
+        const src = (c && c.__brwsr_node) ? c.__brwsr_node : c;
+        this._op('texImage2DDom', target >>> 0, level | 0, internalformat >>> 0, a >>> 0, b >>> 0, src);
+      } else {
+        const src = (f && f.__brwsr_node) ? f.__brwsr_node : f;
+        this._op('texImage2D', target >>> 0, level | 0, internalformat >>> 0, a | 0, b | 0, c | 0, d >>> 0, e >>> 0, src, g !== undefined ? (g >>> 0) : 0);
+      }
+    }
+    texSubImage2D(target, level, xoff, yoff, a, b, c, d, e, f) {
+      if (arguments.length === 7) {
+        const src = (c && c.__brwsr_node) ? c.__brwsr_node : c;
+        this._op('texSubImage2DDom', target >>> 0, level | 0, xoff | 0, yoff | 0, a >>> 0, b >>> 0, src);
+      } else {
+        const src = (e && e.__brwsr_node) ? e.__brwsr_node : e;
+        this._op('texSubImage2D', target >>> 0, level | 0, xoff | 0, yoff | 0, a | 0, b | 0, c >>> 0, d >>> 0, src, f !== undefined ? (f >>> 0) : 0);
+      }
+    }
+    compressedTexImage2D(target, level, internalformat, w, h, border, data, srcOffset, srcLen) {
+      this._op('compressedTexImage2D', target >>> 0, level | 0, internalformat >>> 0, w | 0, h | 0, border | 0, data, srcOffset !== undefined ? (srcOffset >>> 0) : 0, srcLen !== undefined ? (srcLen >>> 0) : 0);
+    }
+    compressedTexSubImage2D(_t, _l, _x, _y, _w, _h, _fmt, _data, _so, _sl) {}
+    copyTexImage2D(target, level, internalformat, x, y, w, h, border) {
+      this._op('copyTexImage2D', target >>> 0, level | 0, internalformat >>> 0, x | 0, y | 0, w | 0, h | 0, border | 0);
+    }
+    copyTexSubImage2D(target, level, xoff, yoff, x, y, w, h) {
+      this._op('copyTexSubImage2D', target >>> 0, level | 0, xoff | 0, yoff | 0, x | 0, y | 0, w | 0, h | 0);
+    }
+    texParameteri(target, pname, param) { this._op('texParameteri', target >>> 0, pname >>> 0, param | 0); }
+    texParameterf(target, pname, param) { this._op('texParameterf', target >>> 0, pname >>> 0, +param); }
+    getTexParameter(_target, _pname) { return 0; }
+    generateMipmap(target) { this._op('generateMipmap', target >>> 0); }
+
+    // Framebuffers & Renderbuffers
+    createFramebuffer() {
+      const id = this._op('createFramebuffer') >>> 0;
+      if (!id) return null;
+      const obj = new WebGLFramebuffer(id);
+      this._framebuffers.set(id, obj);
+      return obj;
+    }
+    deleteFramebuffer(fb) {
+      if (fb && fb._id) {
+        this._framebuffers.delete(fb._id);
+        this._op('deleteFramebuffer', fb._id);
+      }
+    }
+    isFramebuffer(fb) { return !!(fb instanceof WebGLFramebuffer && this._framebuffers.has(fb._id)); }
+    bindFramebuffer(target, fb) { this._op('bindFramebuffer', target >>> 0, fb ? fb._id : 0); }
+    framebufferTexture2D(target, attachment, textarget, tex, level) {
+      this._op('framebufferTexture2D', target >>> 0, attachment >>> 0, textarget >>> 0, tex ? tex._id : 0, level | 0);
+    }
+    framebufferRenderbuffer(target, attachment, rbtarget, rb) {
+      this._op('framebufferRenderbuffer', target >>> 0, attachment >>> 0, rbtarget >>> 0, rb ? rb._id : 0);
+    }
+    checkFramebufferStatus(target) { return (this._op('checkFramebufferStatus', target >>> 0) >>> 0); }
+    getFramebufferAttachmentParameter(_t, _a, _p) { return 0; }
+
+    createRenderbuffer() {
+      const id = this._op('createRenderbuffer') >>> 0;
+      if (!id) return null;
+      const obj = new WebGLRenderbuffer(id);
+      this._renderbuffers.set(id, obj);
+      return obj;
+    }
+    deleteRenderbuffer(rb) {
+      if (rb && rb._id) {
+        this._renderbuffers.delete(rb._id);
+        this._op('deleteRenderbuffer', rb._id);
+      }
+    }
+    isRenderbuffer(rb) { return !!(rb instanceof WebGLRenderbuffer && this._renderbuffers.has(rb._id)); }
+    bindRenderbuffer(target, rb) {
+      this._boundRbo = rb || null;
+      this._op('bindRenderbuffer', target >>> 0, rb ? rb._id : 0);
+    }
+    renderbufferStorage(target, internalformat, w, h) {
+      this._op('renderbufferStorage', target >>> 0, internalformat >>> 0, w | 0, h | 0);
+    }
+    getRenderbufferParameter(_target, _pname) { return 0; }
+
+    // Drawing & Readback
+    drawArrays(mode, first, count) { this._op('drawArrays', mode >>> 0, first | 0, count | 0); }
+    drawElements(mode, count, type, offset) { this._op('drawElements', mode >>> 0, count | 0, type >>> 0, offset | 0); }
+    readPixels(x, y, w, h, format, type, dstDataOrOffset, dstOffset) {
+      this._op('readPixels', x | 0, y | 0, w | 0, h | 0, format >>> 0, type >>> 0, dstDataOrOffset, dstOffset !== undefined ? (dstOffset >>> 0) : 0);
+    }
+
+    // Internal helpers shared by WebGL 2.0 and WebGL 1.0 extensions
+    _createVAO() {
+      const id = this._op('createVertexArray') >>> 0;
+      if (!id) return null;
+      const obj = new WebGLVertexArrayObject(id);
+      this._vaos.set(id, obj);
+      return obj;
+    }
+    _deleteVAO(v) {
+      if (v && v._id) {
+        this._vaos.delete(v._id);
+        this._op('deleteVertexArray', v._id);
+      }
+    }
+    _isVAO(v) { return !!(v instanceof WebGLVertexArrayObject && this._vaos.has(v._id)); }
+    _bindVAO(v) { this._op('bindVertexArray', v ? v._id : 0); }
+    _drawBuffers(bufs) { this._op('drawBuffers', bufs); }
+
+    // Extensions & Parameter Queries
+    getSupportedExtensions() {
+      const exts = this._op('getSupportedExtensions');
+      return Array.isArray(exts) ? exts.slice() : [];
+    }
+    getExtension(name) {
+      const key = String(name || '').toLowerCase();
+      if (!key) return null;
+      if (key in this._extensions) return this._extensions[key];
+      if (!this._supportedExtCache) {
+        this._supportedExtCache = new Set(this.getSupportedExtensions().map(s => String(s).toLowerCase()));
+      }
+      const normKey = (key === 'webkit_ext_texture_filter_anisotropic' || key === 'moz_ext_texture_filter_anisotropic')
+        ? 'ext_texture_filter_anisotropic' : key;
+      if (!this._supportedExtCache.has(normKey)) return null;
+      let ext = null;
+      if (normKey === 'oes_vertex_array_object') {
+        ext = {
+          VERTEX_ARRAY_BINDING_OES: 0x85B5,
+          createVertexArrayOES: () => this._createVAO(),
+          deleteVertexArrayOES: (v) => this._deleteVAO(v),
+          isVertexArrayOES: (v) => this._isVAO(v),
+          bindVertexArrayOES: (v) => this._bindVAO(v)
+        };
+      } else if (normKey === 'angle_instanced_arrays') {
+        ext = {
+          VERTEX_ATTRIB_ARRAY_DIVISOR_ANGLE: 0x88FE,
+          drawArraysInstancedANGLE: (m, f, c, p) => this._op('drawArraysInstanced', m >>> 0, f | 0, c | 0, p | 0),
+          drawElementsInstancedANGLE: (m, c, t, o, p) => this._op('drawElementsInstanced', m >>> 0, c | 0, t >>> 0, o | 0, p | 0),
+          vertexAttribDivisorANGLE: (i, d) => this._op('vertexAttribDivisor', i | 0, d >>> 0)
+        };
+      } else if (normKey === 'webgl_draw_buffers') {
+        ext = {
+          MAX_COLOR_ATTACHMENTS_WEBGL: 0x8CDF,
+          MAX_DRAW_BUFFERS_WEBGL: 0x8824,
+          drawBuffersWEBGL: (bufs) => this._drawBuffers(bufs)
+        };
+        for (let i = 0; i < 16; ++i) {
+          ext['COLOR_ATTACHMENT' + i + '_WEBGL'] = 0x8CE0 + i;
+          ext['DRAW_BUFFER' + i + '_WEBGL'] = 0x8825 + i;
+        }
+      } else if (normKey === 'webgl_debug_renderer_info') {
+        ext = { UNMASKED_VENDOR_WEBGL: 0x9245, UNMASKED_RENDERER_WEBGL: 0x9246 };
+      } else if (normKey === 'ext_texture_filter_anisotropic') {
+        ext = { TEXTURE_MAX_ANISOTROPY_EXT: 0x84FE, MAX_TEXTURE_MAX_ANISOTROPY_EXT: 0x84FF };
+      } else if (normKey === 'oes_texture_half_float') {
+        ext = { HALF_FLOAT_OES: 0x8D61 };
+      } else if (normKey === 'ext_blend_minmax') {
+        ext = { MIN_EXT: 0x8007, MAX_EXT: 0x8008 };
+      } else if (normKey === 'webgl_depth_texture') {
+        ext = { UNSIGNED_INT_24_8_WEBGL: 0x84FA };
+      } else if (normKey === 'ext_color_buffer_half_float') {
+        ext = { RGBA16F_EXT: 0x881A, RGB16F_EXT: 0x881B, FRAMEBUFFER_ATTACHMENT_COMPONENT_TYPE_EXT: 0x8211, UNSIGNED_NORMALIZED_EXT: 0x8C17 };
+      } else if (normKey === 'webgl_color_buffer_float') {
+        ext = { RGBA32F_EXT: 0x8814, RGB32F_EXT: 0x8815, FRAMEBUFFER_ATTACHMENT_COMPONENT_TYPE_EXT: 0x8211, UNSIGNED_NORMALIZED_EXT: 0x8C17 };
+      } else if (normKey === 'webgl_lose_context') {
+        ext = { loseContext: () => {}, restoreContext: () => {} };
+      } else {
+        ext = {};
+      }
+      this._extensions[key] = ext;
+      return ext;
+    }
+    getParameter(pname) {
+      const p = pname >>> 0;
       switch (p) {
-        case 0x1F02: return 'WebGL 1.0 (brwsr)';
-        case 0x1F00: return 'brwsr';
-        case 0x1F01: return 'brwsr WebGL';
-        case 0x8B8C: return 'WebGL GLSL ES 1.00';
-        case 0x0D33: return 4096;
-        case 0x84E8: return 4096;
-        case 0x0D3A: return new Int32Array([4096, 4096]);
-        case 0x8B4C: return 16;
-        case 0x8872: return 16;
-        case 0x8B4D: return 32;
-        case 0x8869: return 16;
-        case 0x8DFC: return 16;
-        case 0x8DFB: return 256;
-        case 0x8DFD: return 256;
-        default: return 0;
+        case 0x8B8D: { const id = this._op('getParameter', p) >>> 0; return this._programs.get(id) || null; }
+        case 0x8CA6: { const id = this._op('getParameter', p) >>> 0; return this._framebuffers.get(id) || null; }
+        case 0x8CAA: { const id = this._op('getParameter', p) >>> 0; return this._framebuffers.get(id) || null; }
+        case 0x8CA7: return this._boundRbo;
+        case 0x8894: { const id = this._op('getParameter', p) >>> 0; return this._buffers.get(id) || null; }
+        case 0x8895: { const id = this._op('getParameter', p) >>> 0; return this._buffers.get(id) || null; }
+        case 0x85B5: { const id = this._op('getParameter', p) >>> 0; return this._vaos.get(id) || null; }
+        case 0x8069: return this._boundTex2D.get(this._activeUnit) || null;
+        case 0x8514: return this._boundTexCube.get(this._activeUnit) || null;
+        case 0x806A: return this._boundTex3D.get(this._activeUnit) || null;
+        case 0x8C1D: return this._boundTex2DArray.get(this._activeUnit) || null;
+        case 0x8919: return this._boundSamplers.get(this._activeUnit) || null;
+        case 0x88ED: return this._boundBufs.get(0x88EB) || null;
+        case 0x88EF: return this._boundBufs.get(0x88EC) || null;
+        case 0x8A28: return this._boundBufs.get(0x8A11) || null;
+        case 0x8F36: return this._boundBufs.get(0x8F36) || null;
+        case 0x8F37: return this._boundBufs.get(0x8F37) || null;
+        case 0x86A3: return new Uint32Array(0);
+        default: return this._op('getParameter', p);
       }
     }
   }
+
+  class WebGL2RenderingContext extends WebGLRenderingContext {
+    constructor(canvas, attrs, backingNode) {
+      super(canvas, attrs, backingNode);
+    }
+    // Buffers & VAOs
+    copyBufferSubData(readTarget, writeTarget, readOffset, writeOffset, size) {
+      this._op('copyBufferSubData', readTarget >>> 0, writeTarget >>> 0, +readOffset || 0, +writeOffset || 0, +size || 0);
+    }
+    bindBufferBase(target, index, buffer) {
+      this._op('bindBufferBase', target >>> 0, index >>> 0, buffer ? buffer._id : 0);
+    }
+    bindBufferRange(target, index, buffer, offset, size) {
+      this._op('bindBufferRange', target >>> 0, index >>> 0, buffer ? buffer._id : 0, +offset || 0, +size || 0);
+    }
+    createVertexArray() { return this._createVAO(); }
+    deleteVertexArray(v) { this._deleteVAO(v); }
+    isVertexArray(v) { return this._isVAO(v); }
+    bindVertexArray(v) { this._bindVAO(v); }
+    vertexAttribIPointer(loc, size, type, stride, offset) {
+      this._op('vertexAttribIPointer', loc | 0, size | 0, type >>> 0, stride | 0, offset | 0);
+    }
+    vertexAttribDivisor(loc, divisor) {
+      this._op('vertexAttribDivisor', loc | 0, divisor >>> 0);
+    }
+    vertexAttribI4i(_l, _x, _y, _z, _w) {}
+    vertexAttribI4ui(_l, _x, _y, _z, _w) {}
+    vertexAttribI4iv(_l, _v) {}
+    vertexAttribI4uiv(_l, _v) {}
+
+    // Uniforms & Uniform Buffers
+    uniform1ui(u, x) { if (u) this._op('uniformUi', u._loc, 1, x >>> 0, 0, 0, 0); }
+    uniform2ui(u, x, y) { if (u) this._op('uniformUi', u._loc, 2, x >>> 0, y >>> 0, 0, 0); }
+    uniform3ui(u, x, y, z) { if (u) this._op('uniformUi', u._loc, 3, x >>> 0, y >>> 0, z >>> 0, 0); }
+    uniform4ui(u, x, y, z, w) { if (u) this._op('uniformUi', u._loc, 4, x >>> 0, y >>> 0, z >>> 0, w >>> 0); }
+    uniform1uiv(u, v, so, sl) { if (u) this._op('uniformUiv', u._loc, 1, v, so !== undefined ? (so >>> 0) : 0, sl !== undefined ? (sl >>> 0) : 0); }
+    uniform2uiv(u, v, so, sl) { if (u) this._op('uniformUiv', u._loc, 2, v, so !== undefined ? (so >>> 0) : 0, sl !== undefined ? (sl >>> 0) : 0); }
+    uniform3uiv(u, v, so, sl) { if (u) this._op('uniformUiv', u._loc, 3, v, so !== undefined ? (so >>> 0) : 0, sl !== undefined ? (sl >>> 0) : 0); }
+    uniform4uiv(u, v, so, sl) { if (u) this._op('uniformUiv', u._loc, 4, v, so !== undefined ? (so >>> 0) : 0, sl !== undefined ? (sl >>> 0) : 0); }
+    uniformMatrix2x3fv(u, tr, m, so, sl) { if (u) this._op('uniformMat', u._loc, 2, 3, !!tr, m, so !== undefined ? (so >>> 0) : 0, sl !== undefined ? (sl >>> 0) : 0); }
+    uniformMatrix3x2fv(u, tr, m, so, sl) { if (u) this._op('uniformMat', u._loc, 3, 2, !!tr, m, so !== undefined ? (so >>> 0) : 0, sl !== undefined ? (sl >>> 0) : 0); }
+    uniformMatrix2x4fv(u, tr, m, so, sl) { if (u) this._op('uniformMat', u._loc, 2, 4, !!tr, m, so !== undefined ? (so >>> 0) : 0, sl !== undefined ? (sl >>> 0) : 0); }
+    uniformMatrix4x2fv(u, tr, m, so, sl) { if (u) this._op('uniformMat', u._loc, 4, 2, !!tr, m, so !== undefined ? (so >>> 0) : 0, sl !== undefined ? (sl >>> 0) : 0); }
+    uniformMatrix3x4fv(u, tr, m, so, sl) { if (u) this._op('uniformMat', u._loc, 3, 4, !!tr, m, so !== undefined ? (so >>> 0) : 0, sl !== undefined ? (sl >>> 0) : 0); }
+    uniformMatrix4x3fv(u, tr, m, so, sl) { if (u) this._op('uniformMat', u._loc, 4, 3, !!tr, m, so !== undefined ? (so >>> 0) : 0, sl !== undefined ? (sl >>> 0) : 0); }
+    getUniformBlockIndex(p, name) {
+      return (p && p._id) ? (this._op('getUniformBlockIndex', p._id, String(name)) >>> 0) : 0xFFFFFFFF;
+    }
+    uniformBlockBinding(p, blockIndex, bindingPoint) {
+      if (p && p._id) this._op('uniformBlockBinding', p._id, blockIndex >>> 0, bindingPoint >>> 0);
+    }
+    getActiveUniformBlockParameter(p, blockIndex, pname) {
+      if (!p || !p._id) return null;
+      const k = pname >>> 0;
+      if (k === 0x8A43) return new Uint32Array(0);
+      const v = this._op('getActiveUniformBlockParameter', p._id, blockIndex >>> 0, k);
+      if (k === 0x8A44 || k === 0x8A46) return !!v;
+      return v | 0;
+    }
+    getActiveUniformBlockName(p, _blockIndex) { return (p && p._id) ? '' : null; }
+    getUniformIndices(p, names) {
+      if (!p || !p._id || !Array.isArray(names)) return null;
+      return names.map(() => 0xFFFFFFFF);
+    }
+    getActiveUniforms(p, indices, _pname) {
+      if (!p || !p._id || !indices) return null;
+      return Array.from(indices, () => 0);
+    }
+    getFragDataLocation(_p, _name) { return -1; }
+
+    // 3D & Immutable Textures, Samplers
+    texStorage2D(target, levels, internalformat, w, h) {
+      this._op('texStorage2D', target >>> 0, levels | 0, internalformat >>> 0, w | 0, h | 0);
+    }
+    texStorage3D(target, levels, internalformat, w, h, depth) {
+      this._op('texStorage3D', target >>> 0, levels | 0, internalformat >>> 0, w | 0, h | 0, depth | 0);
+    }
+    texImage3D(target, level, internalformat, w, h, depth, border, format, type, src, srcOffset) {
+      const s = (src && src.__brwsr_node) ? src.__brwsr_node : src;
+      this._op('texImage3D', target >>> 0, level | 0, internalformat >>> 0, w | 0, h | 0, depth | 0, border | 0, format >>> 0, type >>> 0, s, srcOffset !== undefined ? (srcOffset >>> 0) : 0);
+    }
+    texSubImage3D(target, level, xoff, yoff, zoff, w, h, depth, format, type, src, srcOffset) {
+      const s = (src && src.__brwsr_node) ? src.__brwsr_node : src;
+      this._op('texSubImage3D', target >>> 0, level | 0, xoff | 0, yoff | 0, zoff | 0, w | 0, h | 0, depth | 0, format >>> 0, type >>> 0, s, srcOffset !== undefined ? (srcOffset >>> 0) : 0);
+    }
+    copyTexSubImage3D(_t, _l, _xo, _yo, _zo, _x, _y, _w, _h) {}
+    compressedTexImage3D(_t, _l, _if, _w, _h, _d, _b, _data) {}
+    compressedTexSubImage3D(_t, _l, _xo, _yo, _zo, _w, _h, _d, _f, _data) {}
+    createSampler() {
+      const id = this._op('createSampler') >>> 0;
+      if (!id) return null;
+      const obj = new WebGLSampler(id);
+      this._samplers.set(id, obj);
+      return obj;
+    }
+    deleteSampler(s) {
+      if (s && s._id) {
+        this._samplers.delete(s._id);
+        this._op('deleteSampler', s._id);
+      }
+    }
+    isSampler(s) { return !!(s instanceof WebGLSampler && this._samplers.has(s._id)); }
+    bindSampler(unit, s) {
+      const u = unit >>> 0;
+      this._boundSamplers.set(u, s || null);
+      this._op('bindSampler', u, s ? s._id : 0);
+    }
+    samplerParameteri(s, pname, param) { if (s && s._id) this._op('samplerParameteri', s._id, pname >>> 0, param | 0); }
+    samplerParameterf(s, pname, param) { if (s && s._id) this._op('samplerParameterf', s._id, pname >>> 0, +param); }
+    getSamplerParameter(_s, _pname) { return 0; }
+
+    // Framebuffers, Renderbuffers & ClearBuffer
+    framebufferTextureLayer(target, attachment, tex, level, layer) {
+      this._op('framebufferTextureLayer', target >>> 0, attachment >>> 0, tex ? tex._id : 0, level | 0, layer | 0);
+    }
+    blitFramebuffer(sx0, sy0, sx1, sy1, dx0, dy0, dx1, dy1, mask, filter) {
+      this._op('blitFramebuffer', sx0 | 0, sy0 | 0, sx1 | 0, sy1 | 0, dx0 | 0, dy0 | 0, dx1 | 0, dy1 | 0, mask >>> 0, filter >>> 0);
+    }
+    drawBuffers(bufs) { this._drawBuffers(bufs); }
+    readBuffer(mode) { this._op('readBuffer', mode >>> 0); }
+    invalidateFramebuffer(target, attachments) { this._op('invalidateFramebuffer', target >>> 0, attachments); }
+    invalidateSubFramebuffer(target, attachments, _x, _y, _w, _h) { this._op('invalidateFramebuffer', target >>> 0, attachments); }
+    renderbufferStorageMultisample(target, samples, internalformat, w, h) {
+      this._op('renderbufferStorageMultisample', target >>> 0, samples | 0, internalformat >>> 0, w | 0, h | 0);
+    }
+    clearBufferfv(buffer, drawbuffer, values, srcOffset) {
+      this._op('clearBufferfv', buffer >>> 0, drawbuffer | 0, values, srcOffset !== undefined ? (srcOffset >>> 0) : 0);
+    }
+    clearBufferiv(buffer, drawbuffer, values, srcOffset) {
+      this._op('clearBufferiv', buffer >>> 0, drawbuffer | 0, values, srcOffset !== undefined ? (srcOffset >>> 0) : 0);
+    }
+    clearBufferuiv(buffer, drawbuffer, values, srcOffset) {
+      this._op('clearBufferuiv', buffer >>> 0, drawbuffer | 0, values, srcOffset !== undefined ? (srcOffset >>> 0) : 0);
+    }
+    clearBufferfi(buffer, drawbuffer, depth, stencil) {
+      this._op('clearBufferfi', buffer >>> 0, drawbuffer | 0, +depth, stencil | 0);
+    }
+
+    // Instanced & Range Drawing
+    drawArraysInstanced(mode, first, count, instanceCount) {
+      this._op('drawArraysInstanced', mode >>> 0, first | 0, count | 0, instanceCount | 0);
+    }
+    drawElementsInstanced(mode, count, type, offset, instanceCount) {
+      this._op('drawElementsInstanced', mode >>> 0, count | 0, type >>> 0, offset | 0, instanceCount | 0);
+    }
+    drawRangeElements(mode, start, end, count, type, offset) {
+      this._op('drawRangeElements', mode >>> 0, start >>> 0, end >>> 0, count | 0, type >>> 0, offset | 0);
+    }
+
+    // Queries & Fence Sync
+    createQuery() {
+      const id = this._op('createQuery') >>> 0;
+      if (!id) return null;
+      const obj = new WebGLQuery(id);
+      this._queries.set(id, obj);
+      return obj;
+    }
+    deleteQuery(q) {
+      if (q && q._id) {
+        this._queries.delete(q._id);
+        this._op('deleteQuery', q._id);
+      }
+    }
+    isQuery(q) { return !!(q instanceof WebGLQuery && this._queries.has(q._id)); }
+    beginQuery(target, q) { if (q && q._id) this._op('beginQuery', target >>> 0, q._id); }
+    endQuery(target) { this._op('endQuery', target >>> 0); }
+    getQuery(_target, _pname) { return null; }
+    getQueryParameter(q, pname) {
+      if (!q || !q._id) return null;
+      const p = pname >>> 0;
+      const v = this._op('getQueryParameter', q._id, p);
+      if (p === 0x8867) return !!v;
+      return v >>> 0;
+    }
+
+    fenceSync(condition, flags) {
+      const id = this._op('fenceSync', condition >>> 0, flags >>> 0) >>> 0;
+      if (!id) return null;
+      const obj = new WebGLSync(id);
+      this._syncs.set(id, obj);
+      return obj;
+    }
+    deleteSync(s) {
+      if (s && s._id) {
+        this._syncs.delete(s._id);
+        this._op('deleteSync', s._id);
+      }
+    }
+    isSync(s) { return !!(s instanceof WebGLSync && this._syncs.has(s._id)); }
+    clientWaitSync(s, flags, timeout) {
+      if (!s || !s._id) return 0x911D;
+      return this._op('clientWaitSync', s._id, flags >>> 0, +timeout || 0) >>> 0;
+    }
+    waitSync(_s, _flags, _timeout) { this._op('flush'); }
+    getSyncParameter(s, pname) {
+      if (!s || !s._id) return null;
+      return this._op('getSyncParameter', s._id, pname >>> 0) >>> 0;
+    }
+
+    // Misc WebGL 2.0 queries & TransformFeedback stubs
+    getIndexedParameter(_target, _index) { return null; }
+    getInternalformatParameter(_target, _ifmt, pname) {
+      if ((pname >>> 0) === 0x80A9) return new Int32Array([4, 2, 1]);
+      return null;
+    }
+    createTransformFeedback() { return { _id: 0 }; }
+    deleteTransformFeedback(_tf) {}
+    isTransformFeedback(_tf) { return false; }
+    bindTransformFeedback(_t, _tf) {}
+    beginTransformFeedback(_m) {}
+    endTransformFeedback() {}
+    pauseTransformFeedback() {}
+    resumeTransformFeedback() {}
+    transformFeedbackVaryings(_p, _v, _m) {}
+    getTransformFeedbackVarying(_p, _i) { return null; }
+  }
+
   const _glConsts = {
-    VENDOR: 0x1F00, RENDERER: 0x1F01, VERSION: 0x1F02, SHADING_LANGUAGE_VERSION: 0x8B8C,
-    MAX_TEXTURE_SIZE: 0x0D33, MAX_VIEWPORT_DIMS: 0x0D3A, MAX_RENDERBUFFER_SIZE: 0x84E8,
-    MAX_VERTEX_ATTRIBS: 0x8869, MAX_TEXTURE_IMAGE_UNITS: 0x8872,
-    MAX_VERTEX_TEXTURE_IMAGE_UNITS: 0x8B4C, MAX_COMBINED_TEXTURE_IMAGE_UNITS: 0x8B4D,
-    MAX_VERTEX_UNIFORM_VECTORS: 0x8DFB, MAX_VARYING_VECTORS: 0x8DFC,
-    MAX_FRAGMENT_UNIFORM_VECTORS: 0x8DFD,
+    // ClearBufferMask
+    DEPTH_BUFFER_BIT: 0x0100, STENCIL_BUFFER_BIT: 0x0400, COLOR_BUFFER_BIT: 0x4000,
+    // Primitive modes
+    POINTS: 0x0000, LINES: 0x0001, LINE_LOOP: 0x0002, LINE_STRIP: 0x0003,
+    TRIANGLES: 0x0004, TRIANGLE_STRIP: 0x0005, TRIANGLE_FAN: 0x0006,
+    // Blend factors & equations
+    ZERO: 0, ONE: 1,
+    SRC_COLOR: 0x0300, ONE_MINUS_SRC_COLOR: 0x0301, SRC_ALPHA: 0x0302, ONE_MINUS_SRC_ALPHA: 0x0303,
+    DST_ALPHA: 0x0304, ONE_MINUS_DST_ALPHA: 0x0305, DST_COLOR: 0x0306, ONE_MINUS_DST_COLOR: 0x0307,
+    SRC_ALPHA_SATURATE: 0x0308,
+    CONSTANT_COLOR: 0x8001, ONE_MINUS_CONSTANT_COLOR: 0x8002,
+    CONSTANT_ALPHA: 0x8003, ONE_MINUS_CONSTANT_ALPHA: 0x8004,
+    BLEND_COLOR: 0x8005, FUNC_ADD: 0x8006, MIN: 0x8007, MAX: 0x8008,
+    BLEND_EQUATION: 0x8009, BLEND_EQUATION_RGB: 0x8009, FUNC_SUBTRACT: 0x800A, FUNC_REVERSE_SUBTRACT: 0x800B,
+    BLEND_DST_RGB: 0x80C8, BLEND_SRC_RGB: 0x80C9, BLEND_DST_ALPHA: 0x80CA, BLEND_SRC_ALPHA: 0x80CB,
+    BLEND_EQUATION_ALPHA: 0x883D,
+    // Buffers & usage
+    ARRAY_BUFFER: 0x8892, ELEMENT_ARRAY_BUFFER: 0x8893,
+    ARRAY_BUFFER_BINDING: 0x8894, ELEMENT_ARRAY_BUFFER_BINDING: 0x8895,
+    STREAM_DRAW: 0x88E0, STREAM_READ: 0x88E1, STREAM_COPY: 0x88E2,
+    STATIC_DRAW: 0x88E4, STATIC_READ: 0x88E5, STATIC_COPY: 0x88E6,
+    DYNAMIC_DRAW: 0x88E8, DYNAMIC_READ: 0x88E9, DYNAMIC_COPY: 0x88EA,
+    PIXEL_PACK_BUFFER: 0x88EB, PIXEL_UNPACK_BUFFER: 0x88EC,
+    PIXEL_PACK_BUFFER_BINDING: 0x88ED, PIXEL_UNPACK_BUFFER_BINDING: 0x88EF,
+    UNIFORM_BUFFER: 0x8A11, UNIFORM_BUFFER_BINDING: 0x8A28,
+    UNIFORM_BUFFER_START: 0x8A29, UNIFORM_BUFFER_SIZE: 0x8A2A,
+    COPY_READ_BUFFER: 0x8F36, COPY_WRITE_BUFFER: 0x8F37,
+    COPY_READ_BUFFER_BINDING: 0x8F36, COPY_WRITE_BUFFER_BINDING: 0x8F37,
+    TRANSFORM_FEEDBACK_BUFFER: 0x8C8E, TRANSFORM_FEEDBACK_BUFFER_BINDING: 0x8C8F,
+    BUFFER_SIZE: 0x8764, BUFFER_USAGE: 0x8765, CURRENT_VERTEX_ATTRIB: 0x8626,
+    // Cull, front face, enable caps
+    FRONT: 0x0404, BACK: 0x0405, FRONT_AND_BACK: 0x0408, CW: 0x0900, CCW: 0x0901,
+    CULL_FACE: 0x0B44, CULL_FACE_MODE: 0x0B45, FRONT_FACE: 0x0B46,
+    DEPTH_RANGE: 0x0B70, DEPTH_TEST: 0x0B71, DEPTH_WRITEMASK: 0x0B72, DEPTH_CLEAR_VALUE: 0x0B73, DEPTH_FUNC: 0x0B74,
+    STENCIL_TEST: 0x0B90, STENCIL_CLEAR_VALUE: 0x0B91, STENCIL_FUNC: 0x0B92, STENCIL_VALUE_MASK: 0x0B93,
+    STENCIL_FAIL: 0x0B94, STENCIL_PASS_DEPTH_FAIL: 0x0B95, STENCIL_PASS_DEPTH_PASS: 0x0B96,
+    STENCIL_REF: 0x0B97, STENCIL_WRITEMASK: 0x0B98,
+    STENCIL_BACK_FUNC: 0x8800, STENCIL_BACK_FAIL: 0x8801, STENCIL_BACK_PASS_DEPTH_FAIL: 0x8802,
+    STENCIL_BACK_PASS_DEPTH_PASS: 0x8803, STENCIL_BACK_REF: 0x8CA3, STENCIL_BACK_VALUE_MASK: 0x8CA4,
+    STENCIL_BACK_WRITEMASK: 0x8CA5,
+    VIEWPORT: 0x0BA2, DITHER: 0x0BD0, BLEND: 0x0BE2, READ_BUFFER: 0x0C02,
+    SCISSOR_BOX: 0x0C10, SCISSOR_TEST: 0x0C11, COLOR_CLEAR_VALUE: 0x0C22, COLOR_WRITEMASK: 0x0C23,
+    POLYGON_OFFSET_UNITS: 0x2A00, POLYGON_OFFSET_FILL: 0x8037, POLYGON_OFFSET_FACTOR: 0x8038,
+    SAMPLE_ALPHA_TO_COVERAGE: 0x809E, SAMPLE_COVERAGE: 0x80A0, SAMPLE_BUFFERS: 0x80A8, SAMPLES: 0x80A9,
+    SAMPLE_COVERAGE_VALUE: 0x80AA, SAMPLE_COVERAGE_INVERT: 0x80AB, RASTERIZER_DISCARD: 0x8C89,
+    LINE_WIDTH: 0x0B21, ALIASED_POINT_SIZE_RANGE: 0x846D, ALIASED_LINE_WIDTH_RANGE: 0x846E,
+    // Depth/stencil funcs & ops
+    NEVER: 0x0200, LESS: 0x0201, EQUAL: 0x0202, LEQUAL: 0x0203,
+    GREATER: 0x0204, NOTEQUAL: 0x0205, GEQUAL: 0x0206, ALWAYS: 0x0207,
+    KEEP: 0x1E00, REPLACE: 0x1E01, INCR: 0x1E02, DECR: 0x1E03, INVERT: 0x150A,
+    INCR_WRAP: 0x8507, DECR_WRAP: 0x8508,
+    // Errors & hints
+    NO_ERROR: 0, INVALID_ENUM: 0x0500, INVALID_VALUE: 0x0501, INVALID_OPERATION: 0x0502,
+    OUT_OF_MEMORY: 0x0505, INVALID_FRAMEBUFFER_OPERATION: 0x0506, CONTEXT_LOST_WEBGL: 0x9242,
+    DONT_CARE: 0x1100, FASTEST: 0x1101, NICEST: 0x1102,
+    GENERATE_MIPMAP_HINT: 0x8192, FRAGMENT_SHADER_DERIVATIVE_HINT: 0x8B8B,
+    // Data types & pixel types
+    BYTE: 0x1400, UNSIGNED_BYTE: 0x1401, SHORT: 0x1402, UNSIGNED_SHORT: 0x1403,
+    INT: 0x1404, UNSIGNED_INT: 0x1405, FLOAT: 0x1406, HALF_FLOAT: 0x140B,
+    UNSIGNED_SHORT_4_4_4_4: 0x8033, UNSIGNED_SHORT_5_5_5_1: 0x8034, UNSIGNED_SHORT_5_6_5: 0x8363,
+    UNSIGNED_INT_2_10_10_10_REV: 0x8368, UNSIGNED_INT_24_8: 0x84FA,
+    UNSIGNED_INT_10F_11F_11F_REV: 0x8C3B, UNSIGNED_INT_5_9_9_9_REV: 0x8C3E,
+    FLOAT_32_UNSIGNED_INT_24_8_REV: 0x8DAD, INT_2_10_10_10_REV: 0x8D9F,
+    // Pixel formats & internalformats
+    COLOR: 0x1800, DEPTH: 0x1801, STENCIL: 0x1802,
+    DEPTH_COMPONENT: 0x1902, RED: 0x1903, ALPHA: 0x1906, RGB: 0x1907, RGBA: 0x1908,
+    LUMINANCE: 0x1909, LUMINANCE_ALPHA: 0x190A,
+    RG: 0x8227, RG_INTEGER: 0x8228, R8: 0x8229, RG8: 0x822B,
+    R16F: 0x822D, R32F: 0x822E, RG16F: 0x822F, RG32F: 0x8230,
+    R8I: 0x8231, R8UI: 0x8232, R16I: 0x8233, R16UI: 0x8234, R32I: 0x8235, R32UI: 0x8236,
+    RG8I: 0x8237, RG8UI: 0x8238, RG16I: 0x8239, RG16UI: 0x823A, RG32I: 0x823B, RG32UI: 0x823C,
+    RGB8: 0x8051, RGBA4: 0x8056, RGB5_A1: 0x8057, RGBA8: 0x8058, RGB10_A2: 0x8059, RGB565: 0x8D62,
+    DEPTH_COMPONENT16: 0x81A5, DEPTH_COMPONENT24: 0x81A6, DEPTH_COMPONENT32F: 0x8CAC,
+    DEPTH_STENCIL: 0x84F9, DEPTH24_STENCIL8: 0x88F0, DEPTH32F_STENCIL8: 0x8CAD, STENCIL_INDEX8: 0x8D48,
+    RGBA32F: 0x8814, RGB32F: 0x8815, RGBA16F: 0x881A, RGB16F: 0x881B,
+    R11F_G11F_B10F: 0x8C3A, RGB9_E5: 0x8C3D, SRGB: 0x8C40, SRGB8: 0x8C41, SRGB8_ALPHA8: 0x8C43,
+    RGBA32UI: 0x8D70, RGB32UI: 0x8D71, RGBA16UI: 0x8D76, RGB16UI: 0x8D77, RGBA8UI: 0x8D7C, RGB8UI: 0x8D7D,
+    RGBA32I: 0x8D82, RGB32I: 0x8D83, RGBA16I: 0x8D88, RGB16I: 0x8D89, RGBA8I: 0x8D8E, RGB8I: 0x8D8F,
+    RED_INTEGER: 0x8D94, RGB_INTEGER: 0x8D98, RGBA_INTEGER: 0x8D99, RGB10_A2UI: 0x906F,
+    R8_SNORM: 0x8F94, RG8_SNORM: 0x8F95, RGB8_SNORM: 0x8F96, RGBA8_SNORM: 0x8F97,
+    // Pixel store
+    UNPACK_ROW_LENGTH: 0x0CF2, UNPACK_SKIP_ROWS: 0x0CF3, UNPACK_SKIP_PIXELS: 0x0CF4, UNPACK_ALIGNMENT: 0x0CF5,
+    PACK_ROW_LENGTH: 0x0D02, PACK_SKIP_ROWS: 0x0D03, PACK_SKIP_PIXELS: 0x0D04, PACK_ALIGNMENT: 0x0D05,
+    UNPACK_SKIP_IMAGES: 0x806D, UNPACK_IMAGE_HEIGHT: 0x806E,
+    UNPACK_FLIP_Y_WEBGL: 0x9240, UNPACK_PREMULTIPLY_ALPHA_WEBGL: 0x9241,
+    UNPACK_COLORSPACE_CONVERSION_WEBGL: 0x9243, BROWSER_DEFAULT_WEBGL: 0x9244,
+    // Textures & samplers
+    TEXTURE_2D: 0x0DE1, TEXTURE: 0x1702, TEXTURE_3D: 0x806F, TEXTURE_2D_ARRAY: 0x8C1A,
+    TEXTURE_CUBE_MAP: 0x8513, TEXTURE_BINDING_2D: 0x8069, TEXTURE_BINDING_3D: 0x806A,
+    TEXTURE_BINDING_CUBE_MAP: 0x8514, TEXTURE_BINDING_2D_ARRAY: 0x8C1D,
+    TEXTURE_CUBE_MAP_POSITIVE_X: 0x8515, TEXTURE_CUBE_MAP_NEGATIVE_X: 0x8516,
+    TEXTURE_CUBE_MAP_POSITIVE_Y: 0x8517, TEXTURE_CUBE_MAP_NEGATIVE_Y: 0x8518,
+    TEXTURE_CUBE_MAP_POSITIVE_Z: 0x8519, TEXTURE_CUBE_MAP_NEGATIVE_Z: 0x851A,
+    ACTIVE_TEXTURE: 0x84E0, SAMPLER_BINDING: 0x8919,
+    NEAREST: 0x2600, LINEAR: 0x2601,
+    NEAREST_MIPMAP_NEAREST: 0x2700, LINEAR_MIPMAP_NEAREST: 0x2701,
+    NEAREST_MIPMAP_LINEAR: 0x2702, LINEAR_MIPMAP_LINEAR: 0x2703,
+    TEXTURE_MAG_FILTER: 0x2800, TEXTURE_MIN_FILTER: 0x2801,
+    TEXTURE_WRAP_S: 0x2802, TEXTURE_WRAP_T: 0x2803, TEXTURE_WRAP_R: 0x8072,
+    REPEAT: 0x2901, CLAMP_TO_EDGE: 0x812F, MIRRORED_REPEAT: 0x8370,
+    TEXTURE_MIN_LOD: 0x813A, TEXTURE_MAX_LOD: 0x813B, TEXTURE_BASE_LEVEL: 0x813C, TEXTURE_MAX_LEVEL: 0x813D,
+    TEXTURE_COMPARE_MODE: 0x884C, TEXTURE_COMPARE_FUNC: 0x884D, COMPARE_REF_TO_TEXTURE: 0x884E,
+    TEXTURE_IMMUTABLE_FORMAT: 0x912F, TEXTURE_IMMUTABLE_LEVELS: 0x82DF,
+    COMPRESSED_TEXTURE_FORMATS: 0x86A3, NUM_COMPRESSED_TEXTURE_FORMATS: 0x86A2,
+    // Shaders, programs & uniform types
+    FRAGMENT_SHADER: 0x8B30, VERTEX_SHADER: 0x8B31, SHADER_TYPE: 0x8B4F,
+    DELETE_STATUS: 0x8B80, COMPILE_STATUS: 0x8B81, LINK_STATUS: 0x8B82, VALIDATE_STATUS: 0x8B83,
+    ATTACHED_SHADERS: 0x8B85, ACTIVE_UNIFORMS: 0x8B86, ACTIVE_ATTRIBUTES: 0x8B89,
+    CURRENT_PROGRAM: 0x8B8D, SHADING_LANGUAGE_VERSION: 0x8B8C,
     LOW_FLOAT: 0x8DF0, MEDIUM_FLOAT: 0x8DF1, HIGH_FLOAT: 0x8DF2,
-    LOW_INT: 0x8DF3, MEDIUM_INT: 0x8DF4, HIGH_INT: 0x8DF5
+    LOW_INT: 0x8DF3, MEDIUM_INT: 0x8DF4, HIGH_INT: 0x8DF5,
+    FLOAT_VEC2: 0x8B50, FLOAT_VEC3: 0x8B51, FLOAT_VEC4: 0x8B52,
+    INT_VEC2: 0x8B53, INT_VEC3: 0x8B54, INT_VEC4: 0x8B55,
+    BOOL: 0x8B56, BOOL_VEC2: 0x8B57, BOOL_VEC3: 0x8B58, BOOL_VEC4: 0x8B59,
+    FLOAT_MAT2: 0x8B5A, FLOAT_MAT3: 0x8B5B, FLOAT_MAT4: 0x8B5C,
+    SAMPLER_2D: 0x8B5E, SAMPLER_3D: 0x8B5F, SAMPLER_CUBE: 0x8B60, SAMPLER_2D_SHADOW: 0x8B62,
+    FLOAT_MAT2x3: 0x8B65, FLOAT_MAT2x4: 0x8B66, FLOAT_MAT3x2: 0x8B67,
+    FLOAT_MAT3x4: 0x8B68, FLOAT_MAT4x2: 0x8B69, FLOAT_MAT4x3: 0x8B6A,
+    SAMPLER_2D_ARRAY: 0x8DC1, SAMPLER_2D_ARRAY_SHADOW: 0x8DC4, SAMPLER_CUBE_SHADOW: 0x8DC5,
+    UNSIGNED_INT_VEC2: 0x8DC6, UNSIGNED_INT_VEC3: 0x8DC7, UNSIGNED_INT_VEC4: 0x8DC8,
+    INT_SAMPLER_2D: 0x8DCA, INT_SAMPLER_3D: 0x8DCB, INT_SAMPLER_CUBE: 0x8DCC, INT_SAMPLER_2D_ARRAY: 0x8DCF,
+    UNSIGNED_INT_SAMPLER_2D: 0x8DD2, UNSIGNED_INT_SAMPLER_3D: 0x8DD3,
+    UNSIGNED_INT_SAMPLER_CUBE: 0x8DD4, UNSIGNED_INT_SAMPLER_2D_ARRAY: 0x8DD7,
+    // Vertex arrays
+    VERTEX_ARRAY_BINDING: 0x85B5,
+    VERTEX_ATTRIB_ARRAY_ENABLED: 0x8622, VERTEX_ATTRIB_ARRAY_SIZE: 0x8623,
+    VERTEX_ATTRIB_ARRAY_STRIDE: 0x8624, VERTEX_ATTRIB_ARRAY_TYPE: 0x8625,
+    VERTEX_ATTRIB_ARRAY_POINTER: 0x8645, VERTEX_ATTRIB_ARRAY_NORMALIZED: 0x886A,
+    VERTEX_ATTRIB_ARRAY_BUFFER_BINDING: 0x889F, VERTEX_ATTRIB_ARRAY_INTEGER: 0x88FD,
+    VERTEX_ATTRIB_ARRAY_DIVISOR: 0x88FE,
+    // Framebuffers & renderbuffers
+    NONE: 0, FRAMEBUFFER: 0x8D40, RENDERBUFFER: 0x8D41,
+    READ_FRAMEBUFFER: 0x8CA8, DRAW_FRAMEBUFFER: 0x8CA9,
+    FRAMEBUFFER_BINDING: 0x8CA6, DRAW_FRAMEBUFFER_BINDING: 0x8CA6,
+    RENDERBUFFER_BINDING: 0x8CA7, READ_FRAMEBUFFER_BINDING: 0x8CAA,
+    RENDERBUFFER_SAMPLES: 0x8CAB, RENDERBUFFER_WIDTH: 0x8D42, RENDERBUFFER_HEIGHT: 0x8D43,
+    RENDERBUFFER_INTERNAL_FORMAT: 0x8D44,
+    RENDERBUFFER_RED_SIZE: 0x8D50, RENDERBUFFER_GREEN_SIZE: 0x8D51, RENDERBUFFER_BLUE_SIZE: 0x8D52,
+    RENDERBUFFER_ALPHA_SIZE: 0x8D53, RENDERBUFFER_DEPTH_SIZE: 0x8D54, RENDERBUFFER_STENCIL_SIZE: 0x8D55,
+    FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE: 0x8CD0, FRAMEBUFFER_ATTACHMENT_OBJECT_NAME: 0x8CD1,
+    FRAMEBUFFER_ATTACHMENT_TEXTURE_LEVEL: 0x8CD2, FRAMEBUFFER_ATTACHMENT_TEXTURE_CUBE_MAP_FACE: 0x8CD3,
+    FRAMEBUFFER_ATTACHMENT_TEXTURE_LAYER: 0x8CD4,
+    FRAMEBUFFER_ATTACHMENT_COLOR_ENCODING: 0x8210, FRAMEBUFFER_ATTACHMENT_COMPONENT_TYPE: 0x8211,
+    FRAMEBUFFER_ATTACHMENT_RED_SIZE: 0x8212, FRAMEBUFFER_ATTACHMENT_GREEN_SIZE: 0x8213,
+    FRAMEBUFFER_ATTACHMENT_BLUE_SIZE: 0x8214, FRAMEBUFFER_ATTACHMENT_ALPHA_SIZE: 0x8215,
+    FRAMEBUFFER_ATTACHMENT_DEPTH_SIZE: 0x8216, FRAMEBUFFER_ATTACHMENT_STENCIL_SIZE: 0x8217,
+    FRAMEBUFFER_DEFAULT: 0x8218, UNSIGNED_NORMALIZED: 0x8C17, SIGNED_NORMALIZED: 0x8F9C,
+    DEPTH_ATTACHMENT: 0x8D00, STENCIL_ATTACHMENT: 0x8D20, DEPTH_STENCIL_ATTACHMENT: 0x821A,
+    FRAMEBUFFER_COMPLETE: 0x8CD5, FRAMEBUFFER_INCOMPLETE_ATTACHMENT: 0x8CD6,
+    FRAMEBUFFER_INCOMPLETE_MISSING_ATTACHMENT: 0x8CD7, FRAMEBUFFER_INCOMPLETE_DIMENSIONS: 0x8CD9,
+    FRAMEBUFFER_UNSUPPORTED: 0x8CDD, FRAMEBUFFER_INCOMPLETE_MULTISAMPLE: 0x8D56,
+    // Limits & info strings
+    VENDOR: 0x1F00, RENDERER: 0x1F01, VERSION: 0x1F02,
+    SUBPIXEL_BITS: 0x0D50, RED_BITS: 0x0D52, GREEN_BITS: 0x0D53, BLUE_BITS: 0x0D54,
+    ALPHA_BITS: 0x0D55, DEPTH_BITS: 0x0D56, STENCIL_BITS: 0x0D57,
+    MAX_TEXTURE_SIZE: 0x0D33, MAX_VIEWPORT_DIMS: 0x0D3A, MAX_3D_TEXTURE_SIZE: 0x8073,
+    MAX_ELEMENTS_VERTICES: 0x80E8, MAX_ELEMENTS_INDICES: 0x80E9, MAX_RENDERBUFFER_SIZE: 0x84E8,
+    MAX_TEXTURE_LOD_BIAS: 0x84FD, MAX_CUBE_MAP_TEXTURE_SIZE: 0x851C, MAX_DRAW_BUFFERS: 0x8824,
+    MAX_VERTEX_ATTRIBS: 0x8869, MAX_TEXTURE_IMAGE_UNITS: 0x8872, MAX_ARRAY_TEXTURE_LAYERS: 0x88FF,
+    MIN_PROGRAM_TEXEL_OFFSET: 0x8904, MAX_PROGRAM_TEXEL_OFFSET: 0x8905,
+    MAX_VERTEX_UNIFORM_BLOCKS: 0x8A2B, MAX_FRAGMENT_UNIFORM_BLOCKS: 0x8A2D,
+    MAX_COMBINED_UNIFORM_BLOCKS: 0x8A2E, MAX_UNIFORM_BUFFER_BINDINGS: 0x8A2F,
+    MAX_UNIFORM_BLOCK_SIZE: 0x8A30, MAX_COMBINED_VERTEX_UNIFORM_COMPONENTS: 0x8A31,
+    MAX_COMBINED_FRAGMENT_UNIFORM_COMPONENTS: 0x8A33, UNIFORM_BUFFER_OFFSET_ALIGNMENT: 0x8A34,
+    MAX_FRAGMENT_UNIFORM_COMPONENTS: 0x8B49, MAX_VERTEX_UNIFORM_COMPONENTS: 0x8B4A,
+    MAX_VARYING_COMPONENTS: 0x8B4B, MAX_VERTEX_TEXTURE_IMAGE_UNITS: 0x8B4C,
+    MAX_COMBINED_TEXTURE_IMAGE_UNITS: 0x8B4D, MAX_COLOR_ATTACHMENTS: 0x8CDF,
+    MAX_SAMPLES: 0x8D57, MAX_ELEMENT_INDEX: 0x8D6B,
+    MAX_VERTEX_UNIFORM_VECTORS: 0x8DFB, MAX_VARYING_VECTORS: 0x8DFC, MAX_FRAGMENT_UNIFORM_VECTORS: 0x8DFD,
+    MAX_VERTEX_OUTPUT_COMPONENTS: 0x9122, MAX_FRAGMENT_INPUT_COMPONENTS: 0x9125,
+    MAX_SERVER_WAIT_TIMEOUT: 0x9111, MAX_CLIENT_WAIT_TIMEOUT_WEBGL: 0x9247,
+    IMPLEMENTATION_COLOR_READ_TYPE: 0x8B9A, IMPLEMENTATION_COLOR_READ_FORMAT: 0x8B9B,
+    // Uniform blocks
+    ACTIVE_UNIFORM_BLOCKS: 0x8A36, UNIFORM_TYPE: 0x8A37, UNIFORM_SIZE: 0x8A38,
+    UNIFORM_BLOCK_INDEX: 0x8A3A, UNIFORM_OFFSET: 0x8A3B, UNIFORM_ARRAY_STRIDE: 0x8A3C,
+    UNIFORM_MATRIX_STRIDE: 0x8A3D, UNIFORM_IS_ROW_MAJOR: 0x8A3E, UNIFORM_BLOCK_BINDING: 0x8A3F,
+    UNIFORM_BLOCK_DATA_SIZE: 0x8A40, UNIFORM_BLOCK_ACTIVE_UNIFORMS: 0x8A42,
+    UNIFORM_BLOCK_ACTIVE_UNIFORM_INDICES: 0x8A43,
+    UNIFORM_BLOCK_REFERENCED_BY_VERTEX_SHADER: 0x8A44,
+    UNIFORM_BLOCK_REFERENCED_BY_FRAGMENT_SHADER: 0x8A46,
+    INVALID_INDEX: 0xFFFFFFFF,
+    // Transform feedback
+    TRANSFORM_FEEDBACK_BUFFER_MODE: 0x8C7F, MAX_TRANSFORM_FEEDBACK_SEPARATE_COMPONENTS: 0x8C80,
+    TRANSFORM_FEEDBACK_VARYINGS: 0x8C83, TRANSFORM_FEEDBACK_BUFFER_START: 0x8C84,
+    TRANSFORM_FEEDBACK_BUFFER_SIZE: 0x8C85, TRANSFORM_FEEDBACK_PRIMITIVES_WRITTEN: 0x8C88,
+    MAX_TRANSFORM_FEEDBACK_INTERLEAVED_COMPONENTS: 0x8C8A, MAX_TRANSFORM_FEEDBACK_SEPARATE_ATTRIBS: 0x8C8B,
+    INTERLEAVED_ATTRIBS: 0x8C8C, SEPARATE_ATTRIBS: 0x8C8D,
+    // Sync & Queries
+    OBJECT_TYPE: 0x9112, SYNC_CONDITION: 0x9113, SYNC_STATUS: 0x9114, SYNC_FLAGS: 0x9115,
+    SYNC_FENCE: 0x9116, SYNC_GPU_COMMANDS_COMPLETE: 0x9117, UNSIGNALED: 0x9118, SIGNALED: 0x9119,
+    ALREADY_SIGNALED: 0x911A, TIMEOUT_EXPIRED: 0x911B, CONDITION_SATISFIED: 0x911C, WAIT_FAILED: 0x911D,
+    SYNC_FLUSH_COMMANDS_BIT: 0x00000001,
+    CURRENT_QUERY: 0x8865, QUERY_RESULT: 0x8866, QUERY_RESULT_AVAILABLE: 0x8867,
+    ANY_SAMPLES_PASSED: 0x8C2F, ANY_SAMPLES_PASSED_CONSERVATIVE: 0x8D6A
   };
+  for (let i = 0; i < 32; ++i) _glConsts['TEXTURE' + i] = 0x84C0 + i;
+  for (let i = 0; i < 16; ++i) {
+    _glConsts['COLOR_ATTACHMENT' + i] = 0x8CE0 + i;
+    _glConsts['DRAW_BUFFER' + i] = 0x8825 + i;
+  }
   for (const k of Object.keys(_glConsts)) {
-    WebGLRenderingContext[k] = _glConsts[k];
-    WebGLRenderingContext.prototype[k] = _glConsts[k];
+    const v = _glConsts[k];
+    WebGLRenderingContext[k] = v;
+    WebGLRenderingContext.prototype[k] = v;
+    WebGL2RenderingContext[k] = v;
+    WebGL2RenderingContext.prototype[k] = v;
   }
   G.WebGLRenderingContext = WebGLRenderingContext;
+  G.WebGL2RenderingContext = WebGL2RenderingContext;
+  G.WebGLBuffer = WebGLBuffer;
+  G.WebGLShader = WebGLShader;
+  G.WebGLProgram = WebGLProgram;
+  G.WebGLTexture = WebGLTexture;
+  G.WebGLFramebuffer = WebGLFramebuffer;
+  G.WebGLRenderbuffer = WebGLRenderbuffer;
+  G.WebGLVertexArrayObject = WebGLVertexArrayObject;
+  G.WebGLSampler = WebGLSampler;
+  G.WebGLSync = WebGLSync;
+  G.WebGLQuery = WebGLQuery;
+  G.WebGLUniformLocation = WebGLUniformLocation;
+  G.WebGLActiveInfo = WebGLActiveInfo;
+  G.WebGLShaderPrecisionFormat = WebGLShaderPrecisionFormat;
+  G.WebGLContextEvent = WebGLContextEvent;
 
-  HTMLElement.prototype.getContext = function(type) {
+  HTMLElement.prototype.getContext = function(type, attrs) {
     if (this.localName !== 'canvas') return null;
     const t = String(type || '').toLowerCase();
     if (t === '2d') {
-      if (!this.__brwsr_ctx2d) this.__brwsr_ctx2d = new CanvasRenderingContext2D(this);
+      if (this.__brwsr_ctx_type && this.__brwsr_ctx_type !== '2d') return null;
+      if (!this.__brwsr_ctx2d) {
+        this.__brwsr_ctx2d = new CanvasRenderingContext2D(this);
+        this.__brwsr_ctx_type = '2d';
+      }
       return this.__brwsr_ctx2d;
     }
-    if (t === 'webgl' || t === 'experimental-webgl' || t === 'webgl2') {
-      if (!this.__brwsr_ctxgl) this.__brwsr_ctxgl = new WebGLRenderingContext(this);
+    if (t === 'webgl2') {
+      if (this.__brwsr_ctx_type && this.__brwsr_ctx_type !== 'webgl2') return null;
+      if (this.__brwsr_ctxgl) return this.__brwsr_ctxgl;
+      if (typeof G.__brwsr_webgl_op !== 'function' || !G.__brwsr_webgl_op(this, 'init', true)) return null;
+      this.__brwsr_ctxgl = new WebGL2RenderingContext(this, attrs, this);
+      this.__brwsr_ctx_type = 'webgl2';
+      return this.__brwsr_ctxgl;
+    }
+    if (t === 'webgl' || t === 'experimental-webgl') {
+      if (this.__brwsr_ctx_type && this.__brwsr_ctx_type !== 'webgl') return null;
+      if (this.__brwsr_ctxgl) return this.__brwsr_ctxgl;
+      if (typeof G.__brwsr_webgl_op !== 'function' || !G.__brwsr_webgl_op(this, 'init', false)) return null;
+      this.__brwsr_ctxgl = new WebGLRenderingContext(this, attrs, this);
+      this.__brwsr_ctx_type = 'webgl';
       return this.__brwsr_ctxgl;
     }
     return null;
@@ -3302,6 +4388,7 @@ constexpr const char* kWebApiPrelude = R"JS(
     get() {
       const a = this.getAttribute('width');
       if (a !== null && a !== '') { const n = Number(a); return isFinite(n) && n >= 0 ? (n | 0) : 0; }
+      if (this.localName === 'img') return this.naturalWidth || 0;
       return this.localName === 'canvas' ? 300 : 0;
     },
     set(v) { this.setAttribute('width', String(Math.max(0, v | 0))); },
@@ -3311,6 +4398,7 @@ constexpr const char* kWebApiPrelude = R"JS(
     get() {
       const a = this.getAttribute('height');
       if (a !== null && a !== '') { const n = Number(a); return isFinite(n) && n >= 0 ? (n | 0) : 0; }
+      if (this.localName === 'img') return this.naturalHeight || 0;
       return this.localName === 'canvas' ? 150 : 0;
     },
     set(v) { this.setAttribute('height', String(Math.max(0, v | 0))); },
@@ -4240,7 +5328,7 @@ constexpr const char* kWebApiPrelude = R"JS(
       for (const k of store.keys()) { if (n++ === idx) return k; }
       return null;
     };
-    Object.defineProperty(api, 'length', { get() { return store.size; }, enumerable: true });
+    Object.defineProperty(api, 'length', { get() { return store.size; }, enumerable: true, configurable: true });
     const builtins = new Set(['getItem','setItem','removeItem','clear','key','length']);
     return new Proxy(api, {
       get(t, p) {
@@ -4252,6 +5340,17 @@ constexpr const char* kWebApiPrelude = R"JS(
         if (typeof p === 'symbol' || builtins.has(p)) { t[p] = v; return true; }
         store.set(String(p), String(v));
         persist();
+        return true;
+      },
+      defineProperty(t, p, desc) {
+        if (typeof p === 'symbol' || builtins.has(p)) {
+          Object.defineProperty(t, p, desc);
+          return true;
+        }
+        if (desc && 'value' in desc) {
+          store.set(String(p), String(desc.value));
+          persist();
+        }
         return true;
       },
       deleteProperty(t, p) {
@@ -4764,7 +5863,7 @@ constexpr const char* kWebApiPrelude = R"JS(
   G.IDBCursorWithValue = IDBCursorWithValue;
   G.IDBTransaction = IDBTransaction;
   G.IDBDatabase = IDBDatabase;
-  G.indexedDB = {
+  class IDBFactory {
     open(name, version) {
       const req = new IDBOpenDBRequest();
       const dbName = String(name || 'default');
@@ -4796,21 +5895,23 @@ constexpr const char* kWebApiPrelude = R"JS(
         req._resolve(db);
       });
       return req;
-    },
+    }
     deleteDatabase(name) {
       const req = new IDBOpenDBRequest();
       _idbDbs.delete(String(name || 'default'));
       _idbPersist();
       G.queueMicrotask(() => req._resolve(undefined));
       return req;
-    },
+    }
     databases() {
       const list = [];
       for (const [name, meta] of _idbDbs.entries()) list.push({ name, version: meta.version });
       return Promise.resolve(list);
-    },
+    }
     cmp(a, b) { return _idbCmp(a, b); }
-  };
+  }
+  G.IDBFactory = IDBFactory;
+  G.indexedDB = new IDBFactory();
 
   // --- W3C Web Cryptography API (crypto.getRandomValues / randomUUID / crypto.subtle) ---
   class CryptoKey {
@@ -5048,6 +6149,18 @@ constexpr const char* kWebApiPrelude = R"JS(
       } catch (e) {
         return Promise.reject(e);
       }
+    },
+    compileStreaming(source) {
+      return Promise.resolve(source).then(r => {
+        if (!r || typeof r.arrayBuffer !== 'function') throw new TypeError('Invalid Response');
+        return r.arrayBuffer();
+      }).then(b => this.compile(b));
+    },
+    instantiateStreaming(source, imports) {
+      return Promise.resolve(source).then(r => {
+        if (!r || typeof r.arrayBuffer !== 'function') throw new TypeError('Invalid Response');
+        return r.arrayBuffer();
+      }).then(b => this.instantiate(b, imports));
     }
   };
 
@@ -5679,13 +6792,71 @@ constexpr const char* kWebApiPrelude = R"JS(
   G.location = locationObj;
   G.origin = locationObj.origin;
 
+  G.postMessage = function(message, targetOrigin, transfer) {
+    let originArg = '*';
+    let ports = [];
+    if (targetOrigin && typeof targetOrigin === 'object') {
+      originArg = targetOrigin.targetOrigin !== undefined ? String(targetOrigin.targetOrigin) : '/';
+      if (Array.isArray(targetOrigin.transfer)) ports = targetOrigin.transfer.slice();
+    } else {
+      if (targetOrigin !== undefined) originArg = String(targetOrigin);
+      if (Array.isArray(transfer)) ports = transfer.slice();
+    }
+    if (originArg !== '*' && originArg !== '/' && originArg !== _loc.origin) return;
+    let cloned = message;
+    try { if (typeof G.structuredClone === 'function') cloned = G.structuredClone(message); } catch (_) {}
+    const targetWin = (this && typeof this.dispatchEvent === 'function') ? this : G;
+    Promise.resolve().then(() => {
+      try {
+        const ev = new G.MessageEvent('message', { data: cloned, origin: _loc.origin, source: G, ports });
+        targetWin.dispatchEvent(ev);
+      } catch (_) {}
+    });
+  };
+  if (G.Window && G.Window.prototype) {
+    G.Window.prototype.postMessage = G.postMessage;
+  }
+
   let _histLen = 1;
   let _histState = null;
-  G.history = {
-    get length() { return _histLen; },
-    get state() { return _histState; },
-    scrollRestoration: 'auto',
-    pushState(state, _unused, url) {
+  function _makeHistory(getLen, getState, doPush, doReplace) {
+    const h = Object.create(History.prototype);
+    Object.defineProperty(h, 'length', { get: getLen, enumerable: true, configurable: true });
+    Object.defineProperty(h, 'state', { get: getState, enumerable: true, configurable: true });
+    Object.defineProperty(h, 'scrollRestoration', { value: 'auto', writable: true, enumerable: true, configurable: true });
+    Object.defineProperty(h, 'pushState', { value: doPush, writable: true, enumerable: true, configurable: true });
+    Object.defineProperty(h, 'replaceState', { value: doReplace, writable: true, enumerable: true, configurable: true });
+    Object.defineProperty(h, 'back', { value: function() {}, writable: true, enumerable: true, configurable: true });
+    Object.defineProperty(h, 'forward', { value: function() {}, writable: true, enumerable: true, configurable: true });
+    Object.defineProperty(h, 'go', { value: function() {}, writable: true, enumerable: true, configurable: true });
+    return h;
+  }
+  History.prototype.pushState = function(state, _unused, url) {
+    if (this === G.history) {
+      _histState = state === undefined ? null : state;
+      _histLen++;
+      if (url !== undefined && url !== null && url !== '') {
+        _loc = parseUrlParts(String(url), _loc.href);
+        if (typeof G.__brwsr_set_url_hash === 'function') G.__brwsr_set_url_hash(_loc.hash);
+      }
+    }
+  };
+  History.prototype.replaceState = function(state, _unused, url) {
+    if (this === G.history) {
+      _histState = state === undefined ? null : state;
+      if (url !== undefined && url !== null && url !== '') {
+        _loc = parseUrlParts(String(url), _loc.href);
+        if (typeof G.__brwsr_set_url_hash === 'function') G.__brwsr_set_url_hash(_loc.hash);
+      }
+    }
+  };
+  History.prototype.back = function() {};
+  History.prototype.forward = function() {};
+  History.prototype.go = function() {};
+  G.history = _makeHistory(
+    () => _histLen,
+    () => _histState,
+    function pushState(state, _unused, url) {
       _histState = state === undefined ? null : state;
       _histLen++;
       if (url !== undefined && url !== null && url !== '') {
@@ -5693,17 +6864,14 @@ constexpr const char* kWebApiPrelude = R"JS(
         if (typeof G.__brwsr_set_url_hash === 'function') G.__brwsr_set_url_hash(_loc.hash);
       }
     },
-    replaceState(state, _unused, url) {
+    function replaceState(state, _unused, url) {
       _histState = state === undefined ? null : state;
       if (url !== undefined && url !== null && url !== '') {
         _loc = parseUrlParts(String(url), _loc.href);
         if (typeof G.__brwsr_set_url_hash === 'function') G.__brwsr_set_url_hash(_loc.hash);
       }
-    },
-    back() {},
-    forward() {},
-    go() {}
-  };
+    }
+  );
 
   // --- navigator ---
   const _dpr = (typeof G.__brwsr_dpr === 'number' && G.__brwsr_dpr > 0) ? G.__brwsr_dpr : 1;
@@ -5777,14 +6945,12 @@ constexpr const char* kWebApiPrelude = R"JS(
       toString() { return iloc.href; }
     };
     let iHistLen = 1, iHistState = null;
-    const iHist = {
-      get length() { return iHistLen; },
-      get state() { return iHistState; },
-      scrollRestoration: 'auto',
-      pushState(st, _u, url) { iHistState = st === undefined ? null : st; iHistLen++; if (url) iloc = parseUrlParts(String(url), iloc.href); },
-      replaceState(st, _u, url) { iHistState = st === undefined ? null : st; if (url) iloc = parseUrlParts(String(url), iloc.href); },
-      back() {}, forward() {}, go() {}
-    };
+    const iHist = _makeHistory(
+      () => iHistLen,
+      () => iHistState,
+      function pushState(st, _u, url) { iHistState = st === undefined ? null : st; iHistLen++; if (url) iloc = parseUrlParts(String(url), iloc.href); },
+      function replaceState(st, _u, url) { iHistState = st === undefined ? null : st; if (url) iloc = parseUrlParts(String(url), iloc.href); }
+    );
     const iListeners = new Map();
     const _iPerfNowBase = () => Math.max((G.performance && G.performance.now) ? G.performance.now() : 0, Number(G.__brwsr_raf_clock) || 0);
     const _iOrigin = _iPerfNowBase();
@@ -5866,9 +7032,21 @@ constexpr const char* kWebApiPrelude = R"JS(
         }
         return !ev.defaultPrevented;
       },
-      postMessage(data, _origin) {
+      postMessage(data, targetOrigin, transfer) {
+        let originArg = '*';
+        let ports = [];
+        if (targetOrigin && typeof targetOrigin === 'object') {
+          originArg = targetOrigin.targetOrigin !== undefined ? String(targetOrigin.targetOrigin) : '/';
+          if (Array.isArray(targetOrigin.transfer)) ports = targetOrigin.transfer.slice();
+        } else {
+          if (targetOrigin !== undefined) originArg = String(targetOrigin);
+          if (Array.isArray(transfer)) ports = transfer.slice();
+        }
+        if (originArg !== '*' && originArg !== '/' && iloc.origin && iloc.origin !== 'null' && originArg !== iloc.origin) return;
+        let cloned = data;
+        try { if (typeof G.structuredClone === 'function') cloned = G.structuredClone(data); } catch (_) {}
         Promise.resolve().then(() => {
-          const ev = new G.MessageEvent('message', { data, origin: _loc.origin, source: G });
+          const ev = new G.MessageEvent('message', { data: cloned, origin: _loc.origin, source: G, ports });
           iwinProxy.dispatchEvent(ev);
         });
       }
@@ -6095,6 +7273,9 @@ constexpr const char* kWebApiPrelude = R"JS(
     loadEventStart: _navStart, loadEventEnd: _navStart
   };
   _perf.navigation = { type: 0, redirectCount: 0 };
+  class Performance extends G.EventTarget {}
+  G.Performance = Performance;
+  Object.setPrototypeOf(_perf, Performance.prototype);
   G.performance = _perf;
 
   class PerformanceObserver {
@@ -7583,8 +8764,11 @@ constexpr const char* kWebApiPrelude = R"JS(
         } else if (this.responseType === 'arraybuffer') {
           this.response = r.bodyBuffer || new ArrayBuffer(0);
         } else if (this.responseType === 'blob') {
-          const b = new Blob([this.responseText]);
-          if (r.bodyBuffer) { b._ab = r.bodyBuffer; b.size = new Uint8Array(r.bodyBuffer).length; }
+          const ctype = this._respHeaders ? (this._respHeaders.get('content-type') || '') : '';
+          const b = r.bodyBuffer
+            ? new Blob([new Uint8Array(r.bodyBuffer)], { type: ctype })
+            : new Blob([this.responseText], { type: ctype });
+          if (r.bodyBuffer) b._ab = r.bodyBuffer;
           this.response = b;
         } else {
           this.response = this.responseText;
@@ -7825,6 +9009,7 @@ constexpr const char* kWebApiPrelude = R"JS(
             _syncDocAdopted();
             return r;
           },
+          writable: true,
           configurable: true
         });
       }
@@ -8154,12 +9339,24 @@ JSVal brwsr_global_define_prop(JSRuntime* rt, JSVal, const JSVal* a, u32 n) {
     if (!ok) return JS_FALSE;
 
     u32 gid = rt->internGlobal(k);
+    bool wr = true, cfg = true;
+    if (tObj && (tObj->flags & OBJ_HAS_META)) {
+        auto mit = rt->propMeta.find(tObj);
+        if (mit != rt->propMeta.end()) {
+            auto pit = mit->second.find(pid);
+            if (pit != mit->second.end()) {
+                wr = pit->second.writable;
+                cfg = pit->second.configurable;
+            }
+        }
+    }
     // Check actual post-define state on tObj (not just descriptor keys) so applying a generic
     // descriptor (e.g. { enumerable: false }) to an existing accessor never invokes its getter.
     bool now_acc = has_target_accessor(rt, tObj, pid);
     if (now_acc) {
         rt->globals[gid] = JS_TDZ;
         rt->globalConst[gid] = 2;
+        if (gid < rt->globalNonConfig.size()) rt->globalNonConfig[gid] = cfg ? 0 : 1;
         if (!rt->anyGlobalDeleted) {
             rt->anyGlobalDeleted = true;
             rt->invalidateAllJit();
@@ -8169,17 +9366,6 @@ JSVal brwsr_global_define_prop(JSRuntime* rt, JSVal, const JSVal* a, u32 n) {
         if (tObj) rt->objGetOwn(tObj, pid, cur_val);
         rt->globals[gid] = cur_val;
         rt->globalConst[gid] = 2;
-        bool wr = true, cfg = true;
-        if (tObj && (tObj->flags & OBJ_HAS_META)) {
-            auto mit = rt->propMeta.find(tObj);
-            if (mit != rt->propMeta.end()) {
-                auto pit = mit->second.find(pid);
-                if (pit != mit->second.end()) {
-                    wr = pit->second.writable;
-                    cfg = pit->second.configurable;
-                }
-            }
-        }
         if (gid < rt->globalIsConst.size()) rt->globalIsConst[gid] = wr ? 0 : 1;
         if (gid < rt->globalNonConfig.size()) rt->globalNonConfig[gid] = cfg ? 0 : 1;
     }
@@ -8249,7 +9435,26 @@ void install_global_proxy_traps(JSRuntime* rt) {
     rt->setObjProp(h, rt->internProp("ownKeys"), make_native_fn(rt, brwsr_global_own_keys, "ownKeys"));
 }
 
-// --- Standards-Conformant HTTP ES Module Loader ---
+// --- Standards-Conformant HTTP ES Module Loader + HTML5 Import Maps (§8.1.6.5) ---
+
+void rewrite_dyn_imports(Parser& parser) {
+    size_t n = parser.pool.size();
+    for (size_t i = 0; i < n; ++i) {
+        Ast& node = parser.pool[i];
+        if (node.kind == AstKind::DynImport) {
+            Ast* callee = parser.mk(AstKind::Ident);
+            callee->str = "__rv_dyn_import";
+            Ast* spec = node.a;
+            node.kind = AstKind::Call;
+            node.a = callee;
+            node.b = nullptr;
+            node.flag = false;
+            node.flag2 = false;
+            node.list.clear();
+            if (spec) node.list.push_back(spec);
+        }
+    }
+}
 
 bool is_valid_esm_specifier(std::string_view spec) {
     if (spec.empty()) return false;
@@ -8265,6 +9470,298 @@ std::string url_dir_part(std::string_view u) {
     return (sl == std::string_view::npos) ? std::string(base) : std::string(base.substr(0, sl + 1));
 }
 
+struct ImportMapJsonParser {
+    std::string_view s;
+    size_t pos = 0;
+
+    void skip_ws() {
+        while (pos < s.size() && (s[pos] == ' ' || s[pos] == '\t' || s[pos] == '\r' || s[pos] == '\n')) ++pos;
+    }
+    bool consume(char c) {
+        skip_ws();
+        if (pos < s.size() && s[pos] == c) { ++pos; return true; }
+        return false;
+    }
+    static void append_utf8(std::string& out, uint32_t cp) {
+        if (cp < 0x80) {
+            out.push_back(static_cast<char>(cp));
+        } else if (cp < 0x800) {
+            out.push_back(static_cast<char>(0xC0 | (cp >> 6)));
+            out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+        } else if (cp < 0x10000) {
+            out.push_back(static_cast<char>(0xE0 | (cp >> 12)));
+            out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+            out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+        } else if (cp <= 0x10FFFF) {
+            out.push_back(static_cast<char>(0xF0 | (cp >> 18)));
+            out.push_back(static_cast<char>(0x80 | ((cp >> 12) & 0x3F)));
+            out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+            out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+        }
+    }
+    bool parse_hex4(uint32_t& out) {
+        if (pos + 4 > s.size()) return false;
+        uint32_t v = 0;
+        for (int i = 0; i < 4; ++i) {
+            char c = s[pos++];
+            v <<= 4;
+            if (c >= '0' && c <= '9') v |= static_cast<uint32_t>(c - '0');
+            else if (c >= 'a' && c <= 'f') v |= static_cast<uint32_t>(c - 'a' + 10);
+            else if (c >= 'A' && c <= 'F') v |= static_cast<uint32_t>(c - 'A' + 10);
+            else return false;
+        }
+        out = v;
+        return true;
+    }
+    bool parse_string(std::string& out) {
+        skip_ws();
+        if (pos >= s.size() || s[pos] != '"') return false;
+        ++pos;
+        out.clear();
+        while (pos < s.size()) {
+            char c = s[pos++];
+            if (c == '"') return true;
+            if (c == '\\') {
+                if (pos >= s.size()) return false;
+                char e = s[pos++];
+                switch (e) {
+                case '"': case '\\': case '/': out.push_back(e); break;
+                case 'b': out.push_back('\b'); break;
+                case 'f': out.push_back('\f'); break;
+                case 'n': out.push_back('\n'); break;
+                case 'r': out.push_back('\r'); break;
+                case 't': out.push_back('\t'); break;
+                case 'u': {
+                    uint32_t cp = 0;
+                    if (!parse_hex4(cp)) return false;
+                    if (cp >= 0xD800 && cp <= 0xDBFF && pos + 6 <= s.size() && s[pos] == '\\' && s[pos + 1] == 'u') {
+                        pos += 2;
+                        uint32_t lo = 0;
+                        if (parse_hex4(lo) && lo >= 0xDC00 && lo <= 0xDFFF) {
+                            cp = 0x10000 + (((cp - 0xD800) << 10) | (lo - 0xDC00));
+                        }
+                    }
+                    append_utf8(out, cp);
+                    break;
+                }
+                default: return false;
+                }
+            } else {
+                out.push_back(c);
+            }
+        }
+        return false;
+    }
+    bool skip_value(int depth = 0) {
+        if (depth > 32) return false;
+        skip_ws();
+        if (pos >= s.size()) return false;
+        char c = s[pos];
+        if (c == '"') { std::string tmp; return parse_string(tmp); }
+        if (c == '{') {
+            ++pos;
+            if (consume('}')) return true;
+            while (pos < s.size()) {
+                std::string k;
+                if (!parse_string(k) || !consume(':') || !skip_value(depth + 1)) return false;
+                if (consume('}')) return true;
+                if (!consume(',')) return false;
+            }
+            return false;
+        }
+        if (c == '[') {
+            ++pos;
+            if (consume(']')) return true;
+            while (pos < s.size()) {
+                if (!skip_value(depth + 1)) return false;
+                if (consume(']')) return true;
+                if (!consume(',')) return false;
+            }
+            return false;
+        }
+        if (s.compare(pos, 4, "true") == 0) { pos += 4; return true; }
+        if (s.compare(pos, 5, "false") == 0) { pos += 5; return true; }
+        if (s.compare(pos, 4, "null") == 0) { pos += 4; return true; }
+        if (c == '-' || (c >= '0' && c <= '9')) {
+            if (s[pos] == '-') ++pos;
+            while (pos < s.size() && ((s[pos] >= '0' && s[pos] <= '9') || s[pos] == '.' ||
+                                      s[pos] == 'e' || s[pos] == 'E' || s[pos] == '+' || s[pos] == '-')) ++pos;
+            return true;
+        }
+        return false;
+    }
+    bool parse_specifier_map(const Url& doc_base, std::unordered_map<std::string, std::string>& dst) {
+        if (!consume('{')) return false;
+        if (consume('}')) return true;
+        while (pos < s.size()) {
+            std::string k;
+            if (!parse_string(k) || !consume(':')) return false;
+            skip_ws();
+            if (pos < s.size() && s[pos] == '"') {
+                std::string v;
+                if (!parse_string(v)) return false;
+                if (!k.empty()) {
+                    std::string norm_k = k;
+                    if (is_valid_esm_specifier(k)) {
+                        Url ku = Url::resolve(doc_base, k);
+                        if (ku.valid) norm_k = ku.str();
+                    }
+                    Url vu = Url::resolve(doc_base, v);
+                    if (vu.valid) {
+                        std::string vs = vu.str();
+                        if (norm_k.back() != '/' || (!vs.empty() && vs.back() == '/')) {
+                            dst[std::move(norm_k)] = std::move(vs);
+                        }
+                    }
+                }
+            } else {
+                if (!skip_value(1)) return false;
+            }
+            if (consume('}')) return true;
+            if (!consume(',')) return false;
+        }
+        return false;
+    }
+};
+
+void parse_import_map_into(DomBridge* b, std::string_view json_text) {
+    if (!b || json_text.empty()) return;
+    Url doc_base = Url::parse(b->url);
+    ImportMapJsonParser p{json_text, 0};
+    if (!p.consume('{')) return;
+    if (p.consume('}')) return;
+    while (p.pos < p.s.size()) {
+        std::string key;
+        if (!p.parse_string(key) || !p.consume(':')) return;
+        if (key == "imports") {
+            if (!p.parse_specifier_map(doc_base, b->import_map.imports)) return;
+        } else if (key == "scopes") {
+            if (!p.consume('{')) return;
+            if (!p.consume('}')) {
+                while (p.pos < p.s.size()) {
+                    std::string scope_key;
+                    if (!p.parse_string(scope_key) || !p.consume(':')) return;
+                    Url su = Url::resolve(doc_base, scope_key);
+                    std::unordered_map<std::string, std::string> smap;
+                    if (!p.parse_specifier_map(doc_base, smap)) return;
+                    if (su.valid && !smap.empty()) {
+                        std::string pref = su.str();
+                        bool merged = false;
+                        for (auto& sc : b->import_map.scopes) {
+                            if (sc.prefix == pref) {
+                                for (auto& kv : smap) sc.imports[kv.first] = std::move(kv.second);
+                                merged = true;
+                                break;
+                            }
+                        }
+                        if (!merged) {
+                            b->import_map.scopes.push_back({std::move(pref), std::move(smap)});
+                        }
+                    }
+                    if (p.consume('}')) break;
+                    if (!p.consume(',')) return;
+                }
+            }
+        } else {
+            if (!p.skip_value(1)) return;
+        }
+        if (p.consume('}')) break;
+        if (!p.consume(',')) return;
+    }
+}
+
+void refresh_import_maps(DomBridge* b) {
+    if (!b || !b->doc || !b->doc->root) return;
+    std::function<void(Node*)> walk = [&](Node* n) {
+        if (!n) return;
+        if (n->is_element() && n->tag == "script") {
+            std::string t = ascii_lower(trim(n->attr("type")));
+            if (t == "importmap") {
+                if (n->id == 0) n->id = b->doc->next_id++;
+                if (b->import_map.parsed_script_ids.insert(n->id).second) {
+                    parse_import_map_into(b, n->text_content());
+                }
+            }
+        }
+        for (const auto& ch : n->children) walk(ch.get());
+    };
+    walk(b->doc->root.get());
+}
+
+bool match_import_map_entry(const std::unordered_map<std::string, std::string>& map,
+                            std::string_view norm_spec, std::string& out_url) {
+    auto exact = map.find(std::string(norm_spec));
+    if (exact != map.end() && !exact->second.empty()) {
+        out_url = exact->second;
+        return true;
+    }
+    const std::string* best_key = nullptr;
+    const std::string* best_val = nullptr;
+    for (const auto& kv : map) {
+        const std::string& k = kv.first;
+        if (k.empty() || k.back() != '/' || kv.second.empty() || kv.second.back() != '/') continue;
+        if (norm_spec.size() >= k.size() && norm_spec.compare(0, k.size(), k) == 0) {
+            if (!best_key || k.size() > best_key->size()) {
+                best_key = &k;
+                best_val = &kv.second;
+            }
+        }
+    }
+    if (best_key && best_val) {
+        std::string_view after = norm_spec.substr(best_key->size());
+        Url res = Url::resolve(Url::parse(*best_val), after);
+        if (res.valid) {
+            std::string rs = res.str();
+            if (rs.size() >= best_val->size() && rs.compare(0, best_val->size(), *best_val) == 0) {
+                out_url = std::move(rs);
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+bool resolve_esm_specifier(DomBridge* b, std::string_view spec, std::string_view base_url, std::string& out_url) {
+    if (!b || spec.empty()) return false;
+    refresh_import_maps(b);
+    Url base = Url::parse(base_url.empty() ? std::string_view(b->url) : base_url);
+    Url as_url;
+    if (is_valid_esm_specifier(spec)) {
+        as_url = Url::resolve(base, spec);
+    }
+    std::string norm_spec = as_url.valid ? as_url.str() : std::string(spec);
+    std::string base_str = base.valid ? base.str() : std::string(base_url);
+
+    // Check matching scopes longest prefix first (HTML5 §8.1.6.5)
+    if (!b->import_map.scopes.empty()) {
+        std::vector<const DomBridge::ImportMap::Scope*> matching;
+        for (const auto& sc : b->import_map.scopes) {
+            if (base_str == sc.prefix ||
+                (!sc.prefix.empty() && sc.prefix.back() == '/' &&
+                 base_str.size() >= sc.prefix.size() && base_str.compare(0, sc.prefix.size(), sc.prefix) == 0)) {
+                matching.push_back(&sc);
+            }
+        }
+        std::sort(matching.begin(), matching.end(), [](const auto* a, const auto* c) {
+            return a->prefix.size() > c->prefix.size();
+        });
+        for (const auto* sc : matching) {
+            if (match_import_map_entry(sc->imports, norm_spec, out_url)) return true;
+        }
+    }
+
+    // Check top-level imports
+    if (!b->import_map.imports.empty()) {
+        if (match_import_map_entry(b->import_map.imports, norm_spec, out_url)) return true;
+    }
+
+    if (as_url.valid) {
+        out_url = as_url.str();
+        return true;
+    }
+    return false;
+}
+
 JSVal make_import_meta_obj(JSRuntime* rt, const std::string& resolved_url) {
     JSObject* meta = rt->newObject(0, rt->objProto);
     JSVal meta_v = fromPtr(TAG_OBJ, meta);
@@ -8275,6 +9772,11 @@ JSVal make_import_meta_obj(JSRuntime* rt, const std::string& resolved_url) {
         std::string base_str = r->toString(r->curNativeCl->upvals[0]->val);
         if (argc == 0) return fromPtr(TAG_STR, r->newString(base_str));
         std::string sp = r->toString(a[0]);
+        if (auto* br = get_bridge(r)) {
+            std::string mapped;
+            if (resolve_esm_specifier(br, sp, base_str, mapped))
+                return fromPtr(TAG_STR, r->newString(mapped));
+        }
         Url resolved = Url::resolve(Url::parse(base_str), sp);
         return fromPtr(TAG_STR, r->newString(resolved.valid ? resolved.str() : sp));
     }, 1);
@@ -8284,6 +9786,9 @@ JSVal make_import_meta_obj(JSRuntime* rt, const std::string& resolved_url) {
     return meta_v;
 }
 
+JSVal brwsr_esm_import_with_base(JSRuntime* rt, const std::string& base_override, std::string_view spec, JSVal* out_eval_ret);
+JSVal brwsr_dyn_import_with_base(JSRuntime* rt, const std::string& base_override, JSVal spec_val);
+
 [[gnu::noinline]] JSVal eval_wrapped_module(DomBridge* b, const std::string& src, const std::string& resolved_url,
                                             bool cache_in_map, JSVal* out_eval_ret) {
     JSRuntime* rt = b->rt;
@@ -8291,8 +9796,8 @@ JSVal make_import_meta_obj(JSRuntime* rt, const std::string& resolved_url) {
     JSObject* mod_obj = rt->newObject(0, rt->objProto);
     JSVal exp_v = fromPtr(TAG_OBJ, exp_obj);
     JSVal mod_v = fromPtr(TAG_OBJ, mod_obj);
-    JSVal roots[4] = {exp_v, mod_v, JS_UNDEF, JS_UNDEF};
-    GcFrame gf{rt->gcTop, roots, 4};
+    JSVal roots[6] = {exp_v, mod_v, JS_UNDEF, JS_UNDEF, JS_UNDEF, JS_UNDEF};
+    GcFrame gf{rt->gcTop, roots, 6};
     rt->gcTop = &gf;
 
     rt->setObjProp(exp_obj, rt->propEsModule, JS_TRUE);
@@ -8305,8 +9810,29 @@ JSVal make_import_meta_obj(JSRuntime* rt, const std::string& resolved_url) {
 
     roots[2] = make_import_meta_obj(rt, resolved_url);
 
+    // Per-module static & dynamic import closures capturing resolved_url so deferred
+    // dynamic import('./chunk.js') inside timers/callbacks/async functions always resolves
+    // relative to this module's exact URL (HTML5 §8.1.6.5).
+    JSClosure* mod_esm_cl = rt->newClosure(nullptr, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        if (argc == 0) r->throwTypeError("import requires a module specifier");
+        std::string cap_url = r->toString(r->curNativeCl->upvals[0]->val);
+        std::string sp = r->toString(a[0]);
+        return brwsr_esm_import_with_base(r, cap_url, sp, nullptr);
+    }, 1);
+    mod_esm_cl->upvals[0] = rt->newUpval(fromPtr(TAG_STR, rt->newString(resolved_url)));
+    roots[4] = fromPtr(TAG_FUNC, mod_esm_cl);
+
+    JSClosure* mod_dyn_cl = rt->newClosure(nullptr, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        std::string cap_url = r->toString(r->curNativeCl->upvals[0]->val);
+        return brwsr_dyn_import_with_base(r, cap_url, argc > 0 ? a[0] : JS_UNDEF);
+    }, 1);
+    mod_dyn_cl->upvals[0] = rt->newUpval(fromPtr(TAG_STR, rt->newString(resolved_url)));
+    roots[5] = fromPtr(TAG_FUNC, mod_dyn_cl);
+
     std::string prev_url = b->current_module_url;
+    std::string prev_parse_file = rt->currentParseFile;
     b->current_module_url = resolved_url;
+    rt->currentParseFile = resolved_url;
 
     ErrFrame ef;
     rt->pushErrFrame(ef);
@@ -8318,27 +9844,31 @@ JSVal make_import_meta_obj(JSRuntime* rt, const std::string& resolved_url) {
             is_tla = Compiler::hasTopLevelAwait(probe_prog);
         }
         std::string wrapped = (is_tla
-            ? "(async function(exports, require, module, __filename, __dirname, __import_meta) {\n"
-            : "(function(exports, require, module, __filename, __dirname, __import_meta) {\n") +
+            ? "(async function(exports, require, module, __filename, __dirname, __import_meta, __rv_esm_import, __rv_dyn_import) {\n"
+            : "(function(exports, require, module, __filename, __dirname, __import_meta, __rv_esm_import, __rv_dyn_import) {\n") +
             src + "\n})";
         Parser parser(wrapped, rt);
         Ast* prog = parser.parseProgram();
+        rewrite_dyn_imports(parser);
         Compiler comp(*rt);
         JSProto* p = comp.compileProgram(prog, true);
+        rt->currentParseFile = prev_parse_file;
         JSClosure* cl = rt->newClosure(p);
         JSVal fn = rt->runFunc(cl, rt->globalThisVal, nullptr, 0);
         roots[3] = fn;
 
         std::string mod_dir = url_dir_part(resolved_url);
-        JSVal args[6] = {
+        JSVal args[8] = {
             roots[0],
             rt->requireVal,
             roots[1],
             fromPtr(TAG_STR, rt->newString(resolved_url)),
             fromPtr(TAG_STR, rt->newString(mod_dir)),
             roots[2],
+            roots[4],
+            roots[5],
         };
-        JSVal eval_ret = rt->call(fn, roots[0], args, 6);
+        JSVal eval_ret = rt->call(fn, roots[0], args, 8);
         rt->errTop = ef.prev;
         b->current_module_url = prev_url;
         if (out_eval_ret) *out_eval_ret = eval_ret;
@@ -8348,41 +9878,203 @@ JSVal make_import_meta_obj(JSRuntime* rt, const std::string& resolved_url) {
     } else {
         rt->errTop = ef.prev;
         b->current_module_url = prev_url;
+        rt->currentParseFile = prev_parse_file;
+        roots[3] = rt->thrownVal;
+        if (cache_in_map && b->module_cache && isTag(roots[1], TAG_OBJ)) {
+            JSObject* mobj = asPtr<JSObject>(roots[1]);
+            rt->setObjProp(mobj, rt->internProp("__rv_failed"), JS_TRUE);
+            rt->setObjProp(mobj, rt->internProp("__rv_eval_error"), roots[3]);
+        }
+        JSVal err = roots[3];
         rt->gcTop = gf.prev;
-        rt->throwVal(rt->thrownVal);
+        rt->throwVal(err);
     }
 }
 
-JSVal brwsr_esm_import(JSRuntime* rt, JSVal, const JSVal* a, u32 argc) {
-    if (argc == 0) rt->throwTypeError("import requires a module specifier");
+JSVal brwsr_esm_import_with_base(JSRuntime* rt, const std::string& base_override, std::string_view spec, JSVal* out_eval_ret) {
     DomBridge* b = get_bridge(rt);
-    std::string spec = rt->toString(a[0]);
-    if (!b || !b->module_cache || !is_valid_esm_specifier(spec)) {
-        rt->throwVal(rt->newErrorObj("Error", "Cannot find module '" + spec + "'"));
+    std::string base_url = !base_override.empty() ? base_override
+        : (!b ? std::string{} : (b->current_module_url.empty() ? b->url : b->current_module_url));
+    std::string resolved_url;
+    if (!b || !b->module_cache || !resolve_esm_specifier(b, spec, base_url, resolved_url)) {
+        rt->throwVal(rt->newErrorObj("Error", "Cannot find module '" + std::string(spec) + "'"));
     }
-
-    Url base = Url::parse(b->current_module_url.empty() ? b->url : b->current_module_url);
-    Url resolved = Url::resolve(base, spec);
-    if (!resolved.valid) {
-        rt->throwVal(rt->newErrorObj("Error", "Cannot find module '" + spec + "'"));
-    }
-    std::string resolved_url = resolved.str();
 
     u32 cache_pid = rt->internProp(resolved_url);
     JSVal cached = rt->getObjProp(b->module_cache, cache_pid);
     if (isTag(cached, TAG_OBJ)) {
-        return rt->getObjProp(asPtr<JSObject>(cached), rt->internProp("exports"));
+        JSObject* cobj = asPtr<JSObject>(cached);
+        if (rt->getObjProp(cobj, rt->internProp("__rv_failed")) == JS_TRUE) {
+            rt->throwVal(rt->getObjProp(cobj, rt->internProp("__rv_eval_error")));
+        }
+        if (out_eval_ret) *out_eval_ret = JS_UNDEF;
+        return rt->getObjProp(cobj, rt->internProp("exports"));
     }
 
     std::string src;
     if (b->module_load_count >= kMaxLoadedModules ||
         !b->module_fetcher || !(*b->module_fetcher) ||
         !(*b->module_fetcher)(resolved_url, src)) {
-        rt->throwVal(rt->newErrorObj("Error", "Cannot find module '" + spec + "'"));
+        rt->throwVal(rt->newErrorObj("Error", "Cannot find module '" + std::string(spec) + "'"));
     }
     ++b->module_load_count;
 
-    return eval_wrapped_module(b, src, resolved_url, true, nullptr);
+    return eval_wrapped_module(b, src, resolved_url, true, out_eval_ret);
+}
+
+JSVal wrap_module_namespace(JSRuntime* rt, JSVal m) {
+    if (isTag(m, TAG_OBJ)) {
+        JSObject* mo = asPtr<JSObject>(m);
+        if (rt->getObjProp(mo, rt->propEsModule) == JS_TRUE) {
+            if (!rt->objHasOwn(mo, rt->propSymToStringTag))
+                rt->setObjProp(mo, rt->propSymToStringTag, fromPtr(TAG_STR, rt->newString("Module", true)));
+            return m;
+        }
+        if (!rt->objHasOwn(mo, rt->propDefault)) {
+            JSObject* ns = rt->newObject(0, nullptr);
+            JSVal nsv = fromPtr(TAG_OBJ, ns);
+            JSVal r2[2] = {m, nsv};
+            GcFrame gf{rt->gcTop, r2, 2};
+            rt->gcTop = &gf;
+            for (u32 pid : rt->objOwnKeys(mo)) {
+                JSVal mv = JS_UNDEF;
+                if (rt->propIsSym[pid] != 2 && rt->isPropEnumerable(mo, pid) && rt->objGetOwn(mo, pid, mv))
+                    rt->setObjProp(ns, pid, mv);
+            }
+            rt->setObjProp(ns, rt->propDefault, m);
+            rt->setObjProp(ns, rt->propSymToStringTag, fromPtr(TAG_STR, rt->newString("Module", true)));
+            rt->gcTop = gf.prev;
+            return nsv;
+        }
+    }
+    return m;
+}
+
+JSVal brwsr_dyn_import_with_base(JSRuntime* rt, const std::string& base_override, JSVal spec_val) {
+    JSObject* p = rt->newPromise();
+    JSVal roots[3] = {fromPtr(TAG_OBJ, p), spec_val, JS_UNDEF};
+    GcFrame gf{rt->gcTop, roots, 3};
+    rt->gcTop = &gf;
+    ErrFrame ef;
+    rt->pushErrFrame(ef);
+    if (setjmp(ef.env) == 0) {
+        std::string spec = rt->toString(roots[1]);
+        JSVal eval_ret = JS_UNDEF;
+        JSVal exp = brwsr_esm_import_with_base(rt, base_override, spec, &eval_ret);
+        roots[2] = exp;
+        rt->errTop = ef.prev;
+        if (isTag(eval_ret, TAG_OBJ) && asNative<JSPromise, NK_PROMISE>(asPtr<JSObject>(eval_ret))) {
+            JSClosure* fin_cl = rt->newClosure(nullptr, [](JSRuntime* r, JSVal, const JSVal*, u32) -> JSVal {
+                return wrap_module_namespace(r, r->curNativeCl->upvals[0]->val);
+            }, 1);
+            fin_cl->upvals[0] = rt->newUpval(roots[2]);
+            JSVal chained = rt->promiseThen(asPtr<JSObject>(eval_ret), fromPtr(TAG_FUNC, fin_cl), JS_UNDEF);
+            rt->resolvePromise(p, chained);
+        } else {
+            rt->resolvePromise(p, wrap_module_namespace(rt, roots[2]));
+        }
+    } else {
+        rt->errTop = ef.prev;
+        rt->rejectPromise(p, rt->thrownVal);
+    }
+    rt->gcTop = gf.prev;
+    return roots[0];
+}
+
+JSVal brwsr_esm_import(JSRuntime* rt, JSVal, const JSVal* a, u32 argc) {
+    if (argc == 0) rt->throwTypeError("import requires a module specifier");
+    std::string spec = rt->toString(a[0]);
+    return brwsr_esm_import_with_base(rt, std::string{}, spec, nullptr);
+}
+
+JSVal brwsr_dyn_import(JSRuntime* rt, JSVal, const JSVal* a, u32 argc) {
+    return brwsr_dyn_import_with_base(rt, std::string{}, argc > 0 ? a[0] : JS_UNDEF);
+}
+
+static std::string collect_inner_text(const Node* root) {
+    if (!root) return {};
+    if (root->is_text()) return root->text;
+    auto is_non_rendered_tag = [](std::string_view tag) -> bool {
+        return tag == "script" || tag == "style" || tag == "noscript" || tag == "template" ||
+               tag == "head" || tag == "title" || tag == "meta" || tag == "link" || tag == "base" ||
+               tag == "iframe" || tag == "noembed" || tag == "noframes";
+    };
+    auto is_block_tag = [](std::string_view tag) -> bool {
+        return tag == "div" || tag == "p" || tag == "li" || tag == "tr" || tag == "blockquote" ||
+               tag == "pre" || tag == "section" || tag == "article" || tag == "header" || tag == "footer" ||
+               tag == "nav" || tag == "main" || tag == "aside" || tag == "hr" || tag == "dt" || tag == "dd" ||
+               tag == "figcaption" || tag == "address" || tag == "table" || tag == "ul" || tag == "ol" ||
+               tag == "dl" || tag == "form" || tag == "fieldset" ||
+               (tag.size() == 2 && tag[0] == 'h' && tag[1] >= '1' && tag[1] <= '6');
+    };
+    auto has_display_none = [](const Node* el) -> bool {
+        if (!el->has_attr("style")) return false;
+        std::string dv = get_inline_style_prop(el, "display");
+        if (dv.empty()) return false;
+        size_t b = 0, e = dv.size();
+        while (b < e && (dv[b] == ' ' || dv[b] == '\t' || dv[b] == '\r' || dv[b] == '\n')) ++b;
+        while (e > b && (dv[e - 1] == ' ' || dv[e - 1] == '\t' || dv[e - 1] == '\r' || dv[e - 1] == '\n')) --e;
+        std::string low;
+        low.reserve(e - b);
+        for (size_t i = b; i < e; ++i) {
+            char c = dv[i];
+            if (c >= 'A' && c <= 'Z') c = static_cast<char>(c + ('a' - 'A'));
+            low.push_back(c);
+        }
+        if (low == "none") return true;
+        if (low.size() > 4 && low.compare(0, 4, "none") == 0 &&
+            (low[4] == ' ' || low[4] == '\t' || low[4] == '!')) return true;
+        return false;
+    };
+    std::string out;
+    auto push_break = [&]() {
+        while (!out.empty() && out.back() == ' ') out.pop_back();
+        if (!out.empty() && out.back() != '\n') out.push_back('\n');
+    };
+    auto walk = [&](auto&& self, const Node* node, bool in_pre) -> void {
+        for (const auto& ch_ptr : node->children) {
+            const Node* ch = ch_ptr.get();
+            if (!ch) continue;
+            if (ch->is_text()) {
+                if (in_pre) {
+                    out.append(ch->text);
+                } else {
+                    for (char c : ch->text) {
+                        bool ws = (c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f');
+                        if (ws) {
+                            if (!out.empty() && out.back() != ' ' && out.back() != '\n')
+                                out.push_back(' ');
+                        } else {
+                            out.push_back(c);
+                        }
+                    }
+                }
+                continue;
+            }
+            if (!ch->is_element()) continue;
+            if (is_non_rendered_tag(ch->tag) || ch->has_attr("hidden") || has_display_none(ch))
+                continue;
+            if (ch->tag == "br") {
+                while (!out.empty() && out.back() == ' ') out.pop_back();
+                out.push_back('\n');
+                continue;
+            }
+            bool blk = is_block_tag(ch->tag);
+            if (blk) push_break();
+            size_t before = out.size();
+            self(self, ch, in_pre || ch->tag == "pre");
+            if (blk && out.size() > before) push_break();
+        }
+    };
+    bool root_pre = (root->is_element() && root->tag == "pre");
+    walk(walk, root, root_pre);
+    if (!root_pre) {
+        while (!out.empty() && (out.back() == ' ' || out.back() == '\n')) out.pop_back();
+        size_t start = 0;
+        while (start < out.size() && (out[start] == ' ' || out[start] == '\n')) ++start;
+        if (start > 0) out.erase(0, start);
+    }
+    return out;
 }
 
 void install_native_dom_prototypes(DomBridge* b, JSObject* node_proto, JSObject* el_proto, JSObject* html_proto) {
@@ -8585,7 +10277,7 @@ void install_native_dom_prototypes(DomBridge* b, JSObject* node_proto, JSObject*
     def_acc(html_proto, "innerText",
         [](JSRuntime* r, JSVal th, const JSVal*, u32) -> JSVal {
             Node* n = unwrap_node(r, th);
-            return fromPtr(TAG_STR, n ? r->newString(n->text_content()) : r->emptyStr);
+            return fromPtr(TAG_STR, n ? r->newString(collect_inner_text(n)) : r->emptyStr);
         },
         [](JSRuntime* r, JSVal th, const JSVal* a, u32 argc) -> JSVal {
             if (Node* n = unwrap_node(r, th); n && argc > 0) {
@@ -8645,17 +10337,34 @@ void install_native_dom_prototypes(DomBridge* b, JSObject* node_proto, JSObject*
         [](JSRuntime* r, JSVal th, const JSVal*, u32) -> JSVal {
             auto* br = get_bridge(r);
             Node* n = unwrap_node(r, th);
-            if (!br || !br->doc || !n || !n->is_element() || n->tag != "template") return JS_UNDEF;
-            if (!n->template_content) {
-                n->template_content = br->doc->create_element("#document-fragment");
-                for (auto& ch : n->children) {
-                    ch->parent = n->template_content.get();
-                    n->template_content->children.push_back(std::move(ch));
+            if (!br || !br->doc || !n || !n->is_element()) return JS_UNDEF;
+            if (n->tag == "template") {
+                if (!n->template_content) {
+                    n->template_content = br->doc->create_element("#document-fragment");
+                    for (auto& ch : n->children) {
+                        ch->parent = n->template_content.get();
+                        n->template_content->children.push_back(std::move(ch));
+                    }
+                    n->children.clear();
                 }
-                n->children.clear();
+                return wrap_node(br, n->template_content.get());
             }
-            return wrap_node(br, n->template_content.get());
-        }, nullptr);
+            // HTML §4.2.5: HTMLMetaElement.content reflects the "content" attribute
+            return fromPtr(TAG_STR, r->newString(n->attr("content")));
+        },
+        [](JSRuntime* r, JSVal th, const JSVal* a, u32 argc) -> JSVal {
+            Node* n = unwrap_node(r, th);
+            if (!n || !n->is_element() || n->tag == "template" || argc == 0) return JS_UNDEF;
+            bool had = n->has_attr("content");
+            std::string old_v = had ? std::string(n->attr("content")) : std::string();
+            std::string new_v = r->toString(a[0]);
+            n->set_attr("content", new_v);
+            if (auto* br = get_bridge(r)) {
+                if (br->doc) br->doc->mark_dirty();
+                notify_ce_attr_changed(br, r, th, n, "content", had, old_v, true, new_v);
+            }
+            return JS_UNDEF;
+        });
 
     def_acc(el_proto, "outerHTML",
         [](JSRuntime* r, JSVal th, const JSVal*, u32) -> JSVal {
@@ -9062,6 +10771,19 @@ void install_native_dom_prototypes(DomBridge* b, JSObject* node_proto, JSObject*
             std::string old_v = had ? std::string(n->attr(k)) : std::string();
             n->set_attr(k, new_v);
             if (auto* br = get_bridge(r)) {
+                if (n->is_element() && n->tag == "canvas" && (k == "width" || k == "height")) {
+                    auto wit = br->webgl_contexts.find(n->id);
+                    if (wit != br->webgl_contexts.end() && wit->second) {
+                        int cw = 300, ch = 150;
+                        if (n->has_attr("width")) { int v = std::atoi(std::string(n->attr("width")).c_str()); if (v > 0) cw = std::clamp(v, 1, 4096); }
+                        if (n->has_attr("height")) { int v = std::atoi(std::string(n->attr("height")).c_str()); if (v > 0) ch = std::clamp(v, 1, 4096); }
+                        if (wit->second->width() != cw || wit->second->height() != ch) {
+                            wit->second->resize(cw, ch);
+                            n->media_image = wit->second->image();
+                            br->dirty_webgl_nodes.erase(n->id);
+                        }
+                    }
+                }
                 if (br->doc) br->doc->mark_dirty();
                 if (br->has_mutation_observers) {
                     JSVal fn = r->globals[r->internGlobal("__brwsr_on_mutation")];
@@ -9172,6 +10894,8 @@ void install_native_dom_prototypes(DomBridge* b, JSObject* node_proto, JSObject*
         Node* old_enc_sr = old_parent ? find_enclosing_shadow_root(old_parent) : nullptr;
         Node* new_enc_sr = find_enclosing_shadow_root(parent);
         bool child_has_slot = (old_enc_sr || new_enc_sr) && subtree_has_slot(child);
+        bool old_slot_parent = old_enc_sr && old_parent && is_real_element(old_parent) && old_parent->tag == "slot";
+        bool new_slot_parent = new_enc_sr && is_real_element(parent) && parent->tag == "slot";
         bool was_connected = track_ce && !was_frag && is_connected_node(br->doc->root.get(), child);
         std::vector<Node*> inserted_ce;
         if (track_ce) {
@@ -9201,10 +10925,10 @@ void install_native_dom_prototypes(DomBridge* b, JSObject* node_proto, JSObject*
                 notify_slot_change(br, r, old_parent->shadow_root.get());
             if (parent->shadow_root)
                 notify_slot_change(br, r, parent->shadow_root.get());
-            if (child_has_slot) {
-                if (old_enc_sr && old_enc_sr != new_enc_sr) notify_slot_change(br, r, old_enc_sr);
-                if (new_enc_sr) notify_slot_change(br, r, new_enc_sr);
-            }
+            if ((child_has_slot || old_slot_parent) && old_enc_sr && old_enc_sr != new_enc_sr)
+                notify_slot_change(br, r, old_enc_sr);
+            if ((child_has_slot || new_slot_parent) && new_enc_sr)
+                notify_slot_change(br, r, new_enc_sr);
             if (track_ce && !inserted_ce.empty()) {
                 bool now_connected = is_connected_node(br->doc->root.get(), parent);
                 if (was_connected) notify_ce_disconnect(br, r, ret);
@@ -9227,6 +10951,8 @@ void install_native_dom_prototypes(DomBridge* b, JSObject* node_proto, JSObject*
         Node* old_enc_sr = old_parent ? find_enclosing_shadow_root(old_parent) : nullptr;
         Node* new_enc_sr = find_enclosing_shadow_root(parent);
         bool child_has_slot = (old_enc_sr || new_enc_sr) && subtree_has_slot(child);
+        bool old_slot_parent = old_enc_sr && old_parent && is_real_element(old_parent) && old_parent->tag == "slot";
+        bool new_slot_parent = new_enc_sr && is_real_element(parent) && parent->tag == "slot";
         bool was_connected = track_ce && !was_frag && is_connected_node(br->doc->root.get(), child);
         std::vector<Node*> inserted_ce;
         if (track_ce) {
@@ -9256,10 +10982,10 @@ void install_native_dom_prototypes(DomBridge* b, JSObject* node_proto, JSObject*
                 notify_slot_change(br, r, old_parent->shadow_root.get());
             if (parent->shadow_root)
                 notify_slot_change(br, r, parent->shadow_root.get());
-            if (child_has_slot) {
-                if (old_enc_sr && old_enc_sr != new_enc_sr) notify_slot_change(br, r, old_enc_sr);
-                if (new_enc_sr) notify_slot_change(br, r, new_enc_sr);
-            }
+            if ((child_has_slot || old_slot_parent) && old_enc_sr && old_enc_sr != new_enc_sr)
+                notify_slot_change(br, r, old_enc_sr);
+            if ((child_has_slot || new_slot_parent) && new_enc_sr)
+                notify_slot_change(br, r, new_enc_sr);
             if (track_ce && !inserted_ce.empty()) {
                 bool now_connected = is_connected_node(br->doc->root.get(), parent);
                 if (was_connected) notify_ce_disconnect(br, r, ret);
@@ -9276,7 +11002,7 @@ void install_native_dom_prototypes(DomBridge* b, JSObject* node_proto, JSObject*
         Node* child = (argc > 0) ? unwrap_node(r, a[0]) : nullptr;
         if (br && parent && child) {
             Node* enc_sr = find_enclosing_shadow_root(parent);
-            bool removed_slot = enc_sr && subtree_has_slot(child);
+            bool removed_slot = enc_sr && (subtree_has_slot(child) || (is_real_element(parent) && parent->tag == "slot"));
             bool was_connected_ce = br->has_custom_elements && br->doc &&
                                     is_connected_node(br->doc->root.get(), child) &&
                                     subtree_has_custom_tag(child);
@@ -9319,7 +11045,8 @@ void install_native_dom_prototypes(DomBridge* b, JSObject* node_proto, JSObject*
         Node* old_nw_sr = old_nw_parent ? find_enclosing_shadow_root(old_nw_parent) : nullptr;
         Node* enc_sr = find_enclosing_shadow_root(parent);
         bool nw_has_slot = (old_nw_sr || enc_sr) && subtree_has_slot(nw);
-        bool old_has_slot = enc_sr && subtree_has_slot(old);
+        bool old_nw_slot_parent = old_nw_sr && old_nw_parent && is_real_element(old_nw_parent) && old_nw_parent->tag == "slot";
+        bool old_has_slot = enc_sr && (subtree_has_slot(old) || (is_real_element(parent) && parent->tag == "slot"));
         bool old_was_connected_ce = track_ce && is_connected_node(br->doc->root.get(), old) && subtree_has_custom_tag(old);
         bool nw_was_connected = track_ce && !was_frag && is_connected_node(br->doc->root.get(), nw);
         std::vector<Node*> inserted_ce;
@@ -9345,7 +11072,7 @@ void install_native_dom_prototypes(DomBridge* b, JSObject* node_proto, JSObject*
             notify_slot_change(br, r, old_nw_parent->shadow_root.get());
         if (parent->shadow_root)
             notify_slot_change(br, r, parent->shadow_root.get());
-        if (nw_has_slot && old_nw_sr && old_nw_sr != enc_sr)
+        if ((nw_has_slot || old_nw_slot_parent) && old_nw_sr && old_nw_sr != enc_sr)
             notify_slot_change(br, r, old_nw_sr);
         if (enc_sr && (nw_has_slot || old_has_slot))
             notify_slot_change(br, r, enc_sr);
@@ -9365,7 +11092,7 @@ void install_native_dom_prototypes(DomBridge* b, JSObject* node_proto, JSObject*
         if (br && n && n->parent) {
             Node* old_parent = n->parent;
             Node* enc_sr = find_enclosing_shadow_root(old_parent);
-            bool removed_slot = enc_sr && subtree_has_slot(n);
+            bool removed_slot = enc_sr && (subtree_has_slot(n) || (is_real_element(old_parent) && old_parent->tag == "slot"));
             bool was_connected_ce = br->has_custom_elements && br->doc &&
                                     is_connected_node(br->doc->root.get(), n) &&
                                     subtree_has_custom_tag(n);
@@ -9514,6 +11241,7 @@ void init_dom_bindings(DomBridge* b) {
     b->module_cache = rt->newObject(0, rt->objProto);
     b->module_cache->flags |= GC_PIN;
     rt->globals[rt->internGlobal("__rv_esm_import")] = make_native_fn(rt, brwsr_esm_import, "__rv_esm_import");
+    rt->globals[rt->internGlobal("__rv_dyn_import")] = make_native_fn(rt, brwsr_dyn_import, "__rv_dyn_import");
     rt->globals[rt->internGlobal("__brwsr_attach_shadow")] = make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
         auto* br = get_bridge(r);
         Node* host = (argc > 0) ? unwrap_node(r, a[0]) : nullptr;
@@ -9811,6 +11539,13 @@ void init_dom_bindings(DomBridge* b) {
         Node* n = unwrap_node(r, a[0]);
         if (!n) return JS_UNDEF;
         std::string op = r->toString(a[1]);
+        if (op == "toDataURL") {
+            auto wit = br->webgl_contexts.find(n->id);
+            if (wit != br->webgl_contexts.end() && wit->second) {
+                sync_webgl_node(br, n);
+                return fromPtr(TAG_STR, r->newString(webgl_encode_png_data_url(n->media_image.get())));
+            }
+        }
         int cw = 300, ch = 150;
         if (n->has_attr("width")) { float fw = 0; if (parse_float(n->attr("width"), fw) && fw > 0) cw = static_cast<int>(fw); }
         if (n->has_attr("height")) { float fh = 0; if (parse_float(n->attr("height"), fh) && fh > 0) ch = static_cast<int>(fh); }
@@ -9917,6 +11652,11 @@ void init_dom_bindings(DomBridge* b) {
             mutated = true;
         } else if (op == "drawImage" && argc >= 11) {
             Node* src_node = unwrap_node(r, a[2]);
+            if (!src_node && isTag(a[2], TAG_OBJ)) {
+                JSVal inner = r->getProp(a[2], r->internProp("__brwsr_node"));
+                src_node = unwrap_node(r, inner);
+            }
+            if (src_node) sync_webgl_node(br, src_node);
             if (src_node && src_node->media_image && src_node->media_image->valid()) {
                 c.draw_image(*src_node->media_image, num(3), num(4), num(5), num(6), num(7), num(8), num(9), num(10));
                 mutated = true;
@@ -9963,82 +11703,948 @@ void init_dom_bindings(DomBridge* b) {
         if (n->has_attr("width")) { int v = std::atoi(std::string(n->attr("width")).c_str()); if (v > 0) cw = std::clamp(v, 1, 4096); }
         if (n->has_attr("height")) { int v = std::atoi(std::string(n->attr("height")).c_str()); if (v > 0) ch = std::clamp(v, 1, 4096); }
 
+        if (op == "init") {
+            bool want_webgl2 = (argc >= 3 && isTruthy(a[2]));
+            auto& ctx_ptr = br->webgl_contexts[n->id];
+            if (!ctx_ptr) {
+                ctx_ptr = std::make_unique<WebGLContext>(cw, ch, want_webgl2);
+                if (want_webgl2 && !ctx_ptr->is_webgl2()) {
+                    br->webgl_contexts.erase(n->id);
+                    return JS_FALSE;
+                }
+                n->media_image = ctx_ptr->image();
+                if (br->doc) {
+                    br->doc->dirty_paint = true;
+                    br->doc->dirty_layout = true;
+                }
+            } else {
+                if (want_webgl2 && !ctx_ptr->is_webgl2()) return JS_FALSE;
+                if (ctx_ptr->width() != cw || ctx_ptr->height() != ch) {
+                    ctx_ptr->resize(cw, ch);
+                    n->media_image = ctx_ptr->image();
+                    br->dirty_webgl_nodes.erase(n->id);
+                    if (br->doc) br->doc->dirty_paint = true;
+                }
+            }
+            return JS_TRUE;
+        }
+
         auto& ctx_ptr = br->webgl_contexts[n->id];
-        bool created = false;
+        bool resized = false;
         if (!ctx_ptr) {
-            ctx_ptr = std::make_unique<WebGLContext>(cw, ch);
-            created = true;
+            ctx_ptr = std::make_unique<WebGLContext>(cw, ch, false);
+            n->media_image = ctx_ptr->image();
+            resized = true;
         } else if (ctx_ptr->width() != cw || ctx_ptr->height() != ch) {
             ctx_ptr->resize(cw, ch);
-            created = true;
+            n->media_image = ctx_ptr->image();
+            br->dirty_webgl_nodes.erase(n->id);
+            resized = true;
         }
+        if (resized && br->doc) br->doc->dirty_paint = true;
         WebGLContext& gl = *ctx_ptr;
+
+        auto has_arg = [&](u32 idx) -> bool {
+            return idx < argc && a[idx] != JS_UNDEF && a[idx] != JS_NULL;
+        };
         auto num = [&](u32 idx, float def = 0.0f) -> float {
-            return (idx < argc && a[idx] != JS_UNDEF && a[idx] != JS_NULL) ? static_cast<float>(toNumber(a[idx])) : def;
+            return has_arg(idx) ? static_cast<float>(toNumber(a[idx])) : def;
         };
         auto inum = [&](u32 idx, int def = 0) -> int {
-            return (idx < argc && a[idx] != JS_UNDEF && a[idx] != JS_NULL) ? static_cast<int>(toNumber(a[idx])) : def;
+            return has_arg(idx) ? static_cast<int>(toNumber(a[idx])) : def;
+        };
+        auto i64num = [&](u32 idx, int64_t def = 0) -> int64_t {
+            return has_arg(idx) ? static_cast<int64_t>(toNumber(a[idx])) : def;
+        };
+        auto unum = [&](u32 idx, uint32_t def = 0) -> uint32_t {
+            if (!has_arg(idx)) return def;
+            double d = toNumber(a[idx]);
+            if (!std::isfinite(d)) return def;
+            if (d < 0.0) return static_cast<uint32_t>(static_cast<int64_t>(d));
+            return static_cast<uint32_t>(d);
+        };
+        auto id_arg = [&](u32 idx) -> uint32_t {
+            if (!has_arg(idx)) return 0;
+            JSVal v = a[idx];
+            if (isNum(v)) {
+                double d = asNum(v);
+                return (std::isfinite(d) && d > 0.0) ? static_cast<uint32_t>(d) : 0u;
+            }
+            if (isTag(v, TAG_OBJ)) {
+                JSVal iv = r->getProp(v, r->internProp("_id"));
+                if (iv == JS_UNDEF) iv = r->getProp(v, r->internProp("_glId"));
+                if (isNum(iv)) {
+                    double d = asNum(iv);
+                    return (std::isfinite(d) && d > 0.0) ? static_cast<uint32_t>(d) : 0u;
+                }
+            }
+            return 0u;
+        };
+        auto loc_arg = [&](u32 idx) -> int {
+            if (!has_arg(idx)) return -1;
+            JSVal v = a[idx];
+            if (isNum(v)) return static_cast<int>(asNum(v));
+            if (isTag(v, TAG_OBJ)) {
+                JSVal lv = r->getProp(v, r->internProp("_loc"));
+                if (isNum(lv)) return static_cast<int>(asNum(lv));
+            }
+            return -1;
+        };
+        auto ta_valid_len = [](const JSTypedArray* ta) -> u32 {
+            if (!ta || !ta->data) return 0;
+            if (ta->bufferObj) {
+                auto* ab = asNative<JSArrayBuffer, NK_ARRAYBUFFER>(ta->bufferObj);
+                if (!ab || ab->detached || !ab->data || ta->byteOffset > ab->byteLen) return 0;
+                u32 esz = taElemSize(ta->kind);
+                u32 avail = static_cast<u32>((ab->byteLen - ta->byteOffset) / esz);
+                return std::min(ta->len, avail);
+            }
+            return ta->len;
+        };
+        auto ta_read_double = [](const JSTypedArray* ta, u32 idx) -> double {
+            const uint8_t* p = static_cast<const uint8_t*>(ta->data) + static_cast<size_t>(idx) * taElemSize(ta->kind);
+            switch (ta->kind) {
+            case TA_F32: { float v; std::memcpy(&v, p, 4); return static_cast<double>(v); }
+            case TA_F64: { double v; std::memcpy(&v, p, 8); return v; }
+            case TA_I32: { int32_t v; std::memcpy(&v, p, 4); return static_cast<double>(v); }
+            case TA_U32: { uint32_t v; std::memcpy(&v, p, 4); return static_cast<double>(v); }
+            case TA_I16: { int16_t v; std::memcpy(&v, p, 2); return static_cast<double>(v); }
+            case TA_U16: { uint16_t v; std::memcpy(&v, p, 2); return static_cast<double>(v); }
+            case TA_I8:  { int8_t v; std::memcpy(&v, p, 1); return static_cast<double>(v); }
+            case TA_U8:
+            case TA_U8C: return static_cast<double>(p[0]);
+            case TA_I64: { int64_t v; std::memcpy(&v, p, 8); return static_cast<double>(v); }
+            case TA_U64: { uint64_t v; std::memcpy(&v, p, 8); return static_cast<double>(v); }
+            default:     return 0.0;
+            }
+        };
+        auto view_bytes = [&](JSVal v, const uint8_t*& ptr, size_t& byte_len, size_t& elem_size) -> bool {
+            ptr = nullptr; byte_len = 0; elem_size = 1;
+            if (isTag(v, TAG_TYPED)) {
+                JSTypedArray* ta = asPtr<JSTypedArray>(v);
+                u32 len = ta_valid_len(ta);
+                if (!ta || !ta->data) return false;
+                elem_size = taElemSize(ta->kind);
+                ptr = static_cast<const uint8_t*>(ta->data);
+                byte_len = static_cast<size_t>(len) * elem_size;
+                return true;
+            }
+            if (isTag(v, TAG_OBJ)) {
+                JSObject* o = asPtr<JSObject>(v);
+                if (auto* dv = asNative<JSDataView, NK_DATAVIEW>(o)) {
+                    if (!dv->bufferObj) return false;
+                    auto* ab = asNative<JSArrayBuffer, NK_ARRAYBUFFER>(dv->bufferObj);
+                    if (!ab || ab->detached || !ab->data || dv->byteOffset > ab->byteLen) return false;
+                    size_t avail = static_cast<size_t>(ab->byteLen - dv->byteOffset);
+                    ptr = ab->data + dv->byteOffset;
+                    byte_len = std::min(static_cast<size_t>(dv->byteLen), avail);
+                    elem_size = 1;
+                    return true;
+                }
+                if (auto* ab = asNative<JSArrayBuffer, NK_ARRAYBUFFER>(o)) {
+                    if (ab->detached) return false;
+                    ptr = ab->data;
+                    byte_len = ab->byteLen;
+                    elem_size = 1;
+                    return true;
+                }
+            }
+            return false;
+        };
+        auto mut_view_bytes = [&](JSVal v, uint8_t*& ptr, size_t& byte_len, size_t& elem_size) -> bool {
+            ptr = nullptr; byte_len = 0; elem_size = 1;
+            if (isTag(v, TAG_TYPED)) {
+                JSTypedArray* ta = asPtr<JSTypedArray>(v);
+                u32 len = ta_valid_len(ta);
+                if (!ta || !ta->data) return false;
+                elem_size = taElemSize(ta->kind);
+                ptr = static_cast<uint8_t*>(ta->data);
+                byte_len = static_cast<size_t>(len) * elem_size;
+                return true;
+            }
+            if (isTag(v, TAG_OBJ)) {
+                JSObject* o = asPtr<JSObject>(v);
+                if (auto* dv = asNative<JSDataView, NK_DATAVIEW>(o)) {
+                    if (!dv->bufferObj) return false;
+                    auto* ab = asNative<JSArrayBuffer, NK_ARRAYBUFFER>(dv->bufferObj);
+                    if (!ab || ab->detached || !ab->data || dv->byteOffset > ab->byteLen) return false;
+                    size_t avail = static_cast<size_t>(ab->byteLen - dv->byteOffset);
+                    ptr = ab->data + dv->byteOffset;
+                    byte_len = std::min(static_cast<size_t>(dv->byteLen), avail);
+                    elem_size = 1;
+                    return true;
+                }
+                if (auto* ab = asNative<JSArrayBuffer, NK_ARRAYBUFFER>(o)) {
+                    if (ab->detached) return false;
+                    ptr = ab->data;
+                    byte_len = ab->byteLen;
+                    elem_size = 1;
+                    return true;
+                }
+            }
+            return false;
+        };
+        auto slice_bytes = [](const uint8_t*& ptr, size_t& byte_len, size_t elem_size, size_t src_off, size_t src_len) -> bool {
+            size_t off_b = src_off * elem_size;
+            if (off_b > byte_len) return false;
+            ptr += off_b;
+            byte_len -= off_b;
+            if (src_len > 0) {
+                size_t req_b = src_len * elem_size;
+                if (req_b < byte_len) byte_len = req_b;
+            }
+            return true;
+        };
+        auto extract_floats = [&](JSVal v, size_t src_off, size_t src_len,
+                                  const float*& out_ptr, size_t& out_count, std::vector<float>& scratch) -> bool {
+            out_ptr = nullptr; out_count = 0;
+            if (isTag(v, TAG_TYPED)) {
+                JSTypedArray* ta = asPtr<JSTypedArray>(v);
+                u32 total = ta_valid_len(ta);
+                if (src_off >= total) return false;
+                size_t count = total - src_off;
+                if (src_len > 0 && src_len < count) count = src_len;
+                if (ta->kind == TA_F32) {
+                    out_ptr = static_cast<const float*>(ta->data) + src_off;
+                    out_count = count;
+                    return true;
+                }
+                scratch.resize(count);
+                for (size_t i = 0; i < count; ++i)
+                    scratch[i] = static_cast<float>(ta_read_double(ta, static_cast<u32>(src_off + i)));
+                out_ptr = scratch.data();
+                out_count = count;
+                return true;
+            }
+            if (isTag(v, TAG_ARR)) {
+                JSArray* arr = asPtr<JSArray>(v);
+                if (src_off >= arr->len) return false;
+                size_t count = arr->len - src_off;
+                if (src_len > 0 && src_len < count) count = src_len;
+                scratch.resize(count);
+                for (size_t i = 0; i < count; ++i)
+                    scratch[i] = static_cast<float>(toNumber(arr->data[src_off + i]));
+                out_ptr = scratch.data();
+                out_count = count;
+                return true;
+            }
+            return false;
+        };
+        auto extract_ints = [&](JSVal v, size_t src_off, size_t src_len,
+                                const int32_t*& out_ptr, size_t& out_count, std::vector<int32_t>& scratch) -> bool {
+            out_ptr = nullptr; out_count = 0;
+            if (isTag(v, TAG_TYPED)) {
+                JSTypedArray* ta = asPtr<JSTypedArray>(v);
+                u32 total = ta_valid_len(ta);
+                if (src_off >= total) return false;
+                size_t count = total - src_off;
+                if (src_len > 0 && src_len < count) count = src_len;
+                if (ta->kind == TA_I32) {
+                    out_ptr = static_cast<const int32_t*>(ta->data) + src_off;
+                    out_count = count;
+                    return true;
+                }
+                scratch.resize(count);
+                for (size_t i = 0; i < count; ++i)
+                    scratch[i] = static_cast<int32_t>(ta_read_double(ta, static_cast<u32>(src_off + i)));
+                out_ptr = scratch.data();
+                out_count = count;
+                return true;
+            }
+            if (isTag(v, TAG_ARR)) {
+                JSArray* arr = asPtr<JSArray>(v);
+                if (src_off >= arr->len) return false;
+                size_t count = arr->len - src_off;
+                if (src_len > 0 && src_len < count) count = src_len;
+                scratch.resize(count);
+                for (size_t i = 0; i < count; ++i)
+                    scratch[i] = static_cast<int32_t>(toNumber(arr->data[src_off + i]));
+                out_ptr = scratch.data();
+                out_count = count;
+                return true;
+            }
+            return false;
+        };
+        auto extract_uints = [&](JSVal v, size_t src_off, size_t src_len,
+                                 const uint32_t*& out_ptr, size_t& out_count, std::vector<uint32_t>& scratch) -> bool {
+            out_ptr = nullptr; out_count = 0;
+            if (isTag(v, TAG_TYPED)) {
+                JSTypedArray* ta = asPtr<JSTypedArray>(v);
+                u32 total = ta_valid_len(ta);
+                if (src_off >= total) return false;
+                size_t count = total - src_off;
+                if (src_len > 0 && src_len < count) count = src_len;
+                if (ta->kind == TA_U32) {
+                    out_ptr = static_cast<const uint32_t*>(ta->data) + src_off;
+                    out_count = count;
+                    return true;
+                }
+                scratch.resize(count);
+                for (size_t i = 0; i < count; ++i) {
+                    double d = ta_read_double(ta, static_cast<u32>(src_off + i));
+                    scratch[i] = (d < 0.0) ? static_cast<uint32_t>(static_cast<int64_t>(d)) : static_cast<uint32_t>(d);
+                }
+                out_ptr = scratch.data();
+                out_count = count;
+                return true;
+            }
+            if (isTag(v, TAG_ARR)) {
+                JSArray* arr = asPtr<JSArray>(v);
+                if (src_off >= arr->len) return false;
+                size_t count = arr->len - src_off;
+                if (src_len > 0 && src_len < count) count = src_len;
+                scratch.resize(count);
+                for (size_t i = 0; i < count; ++i) {
+                    double d = toNumber(arr->data[src_off + i]);
+                    scratch[i] = (d < 0.0) ? static_cast<uint32_t>(static_cast<int64_t>(d)) : static_cast<uint32_t>(d);
+                }
+                out_ptr = scratch.data();
+                out_count = count;
+                return true;
+            }
+            return false;
+        };
+        auto extract_dom_rgba = [&](JSVal src, int& out_w, int& out_h,
+                                    const uint8_t*& out_rgba, std::vector<uint8_t>& scratch) -> bool {
+            out_w = 0; out_h = 0; out_rgba = nullptr;
+            Node* sn = unwrap_node(r, src);
+            if (!sn && isTag(src, TAG_OBJ)) {
+                JSVal inner = r->getProp(src, r->internProp("__brwsr_node"));
+                sn = unwrap_node(r, inner);
+            }
+            if (sn) {
+                sync_webgl_node(br, sn);
+                if (sn->media_image && sn->media_image->valid()) {
+                    out_w = sn->media_image->width;
+                    out_h = sn->media_image->height;
+                    out_rgba = sn->media_image->rgba.data();
+                    return true;
+                }
+                if (sn->is_element() && sn->tag == "canvas") {
+                    int sw = 300, sh = 150;
+                    if (sn->has_attr("width")) { int v = std::atoi(std::string(sn->attr("width")).c_str()); if (v > 0) sw = std::clamp(v, 1, 4096); }
+                    if (sn->has_attr("height")) { int v = std::atoi(std::string(sn->attr("height")).c_str()); if (v > 0) sh = std::clamp(v, 1, 4096); }
+                    scratch.assign(static_cast<size_t>(sw) * static_cast<size_t>(sh) * 4u, 0);
+                    out_w = sw; out_h = sh; out_rgba = scratch.data();
+                    return true;
+                }
+                return false;
+            }
+            if (isTag(src, TAG_OBJ)) {
+                JSVal dv = r->getProp(src, r->internProp("data"));
+                JSVal wv = r->getProp(src, r->internProp("width"));
+                JSVal hv = r->getProp(src, r->internProp("height"));
+                int iw = isNum(wv) ? static_cast<int>(asNum(wv)) : 0;
+                int ih = isNum(hv) ? static_cast<int>(asNum(hv)) : 0;
+                if (iw > 0 && ih > 0 && iw <= 16384 && ih <= 16384) {
+                    size_t need = static_cast<size_t>(iw) * static_cast<size_t>(ih) * 4u;
+                    const uint8_t* p = nullptr;
+                    size_t blen = 0, esz = 1;
+                    if (view_bytes(dv, p, blen, esz) && p && blen >= need) {
+                        out_w = iw; out_h = ih; out_rgba = p;
+                        return true;
+                    }
+                    if (extract_bytes_val(r, dv, scratch) && scratch.size() >= need) {
+                        out_w = iw; out_h = ih; out_rgba = scratch.data();
+                        return true;
+                    }
+                }
+            }
+            return false;
+        };
+        auto convert_rgba_fmt = [](int w, int h, const uint8_t* rgba, uint32_t format,
+                                   std::vector<uint8_t>& conv, const uint8_t*& out_ptr, size_t& out_len) {
+            const size_t px_count = static_cast<size_t>(w) * static_cast<size_t>(h);
+            if (format == 0x1907u) { // RGB
+                conv.resize(px_count * 3u);
+                for (size_t i = 0; i < px_count; ++i) {
+                    conv[i * 3u + 0] = rgba[i * 4u + 0];
+                    conv[i * 3u + 1] = rgba[i * 4u + 1];
+                    conv[i * 3u + 2] = rgba[i * 4u + 2];
+                }
+                out_ptr = conv.data(); out_len = conv.size();
+            } else if (format == 0x1906u) { // ALPHA
+                conv.resize(px_count);
+                for (size_t i = 0; i < px_count; ++i) conv[i] = rgba[i * 4u + 3];
+                out_ptr = conv.data(); out_len = conv.size();
+            } else if (format == 0x1903u || format == 0x1909u) { // RED / LUMINANCE
+                conv.resize(px_count);
+                for (size_t i = 0; i < px_count; ++i) conv[i] = rgba[i * 4u + 0];
+                out_ptr = conv.data(); out_len = conv.size();
+            } else if (format == 0x8227u) { // RG
+                conv.resize(px_count * 2u);
+                for (size_t i = 0; i < px_count; ++i) {
+                    conv[i * 2u + 0] = rgba[i * 4u + 0];
+                    conv[i * 2u + 1] = rgba[i * 4u + 1];
+                }
+                out_ptr = conv.data(); out_len = conv.size();
+            } else if (format == 0x190Au) { // LUMINANCE_ALPHA
+                conv.resize(px_count * 2u);
+                for (size_t i = 0; i < px_count; ++i) {
+                    conv[i * 2u + 0] = rgba[i * 4u + 0];
+                    conv[i * 2u + 1] = rgba[i * 4u + 3];
+                }
+                out_ptr = conv.data(); out_len = conv.size();
+            } else {
+                out_ptr = rgba; out_len = px_count * 4u;
+            }
         };
 
-        bool mutated = created;
-        if (op == "init") { mutated = true; }
-        else if (op == "viewport") gl.viewport(inum(2), inum(3), inum(4, cw), inum(5, ch));
+        bool drew = false;
+
+        // Context info & queries
+        if (op == "drawingBufferWidth") return fromNum(static_cast<double>(gl.width()));
+        if (op == "drawingBufferHeight") return fromNum(static_cast<double>(gl.height()));
+        if (op == "getError") return fromNum(static_cast<double>(gl.get_error()));
+        if (op == "isEnabled") return gl.is_enabled(unum(2)) ? JS_TRUE : JS_FALSE;
+        if (op == "getSupportedExtensions") {
+            auto exts = gl.get_supported_extensions();
+            JSArray* arr = r->newArray(static_cast<u32>(exts.size()));
+            JSVal root = fromPtr(TAG_ARR, arr);
+            GcFrame gf{r->gcTop, &root, 1};
+            r->gcTop = &gf;
+            arr->len = static_cast<u32>(exts.size());
+            arr->flags |= ARR_HAS_HEAP;
+            for (size_t i = 0; i < exts.size(); ++i)
+                arr->data[i] = fromPtr(TAG_STR, r->newString(exts[i]));
+            r->gcTop = gf.prev;
+            return root;
+        }
+        if (op == "getParameter") {
+            uint32_t pname = unum(2);
+            switch (pname) {
+            case 0x1F00u: case 0x1F01u: case 0x1F02u: case 0x8B8Cu:
+            case 0x9245u: case 0x9246u:
+                return fromPtr(TAG_STR, r->newString(gl.get_string_param(pname)));
+            case 0x0BE2u: case 0x0B44u: case 0x0B71u: case 0x0BD0u:
+            case 0x8037u: case 0x809Eu: case 0x80A0u: case 0x0C11u:
+            case 0x0B90u: case 0x8C89u:
+                return gl.is_enabled(pname) ? JS_TRUE : JS_FALSE;
+            case 0x0B72u: case 0x80ABu: case 0x9240u: case 0x9241u: {
+                int out[4] = {}; int cnt = 0;
+                bool ok = gl.get_int_param(pname, out, cnt);
+                return (ok ? (out[0] != 0) : (pname == 0x0B72u)) ? JS_TRUE : JS_FALSE;
+            }
+            case 0x0C23u: { // COLOR_WRITEMASK -> [bool, bool, bool, bool]
+                int out[4] = {1, 1, 1, 1}; int cnt = 4;
+                gl.get_int_param(pname, out, cnt);
+                JSArray* arr = r->newArray(4);
+                arr->len = 4;
+                for (int i = 0; i < 4; ++i) arr->data[i] = out[i] ? JS_TRUE : JS_FALSE;
+                return fromPtr(TAG_ARR, arr);
+            }
+            case 0x0BA2u: case 0x0C10u: case 0x0D3Au: { // Int32Array
+                int out[4] = {}; int cnt = (pname == 0x0D3Au) ? 2 : 4;
+                gl.get_int_param(pname, out, cnt);
+                if (cnt <= 0) cnt = (pname == 0x0D3Au) ? 2 : 4;
+                JSTypedArray* ta = r->newTypedArray(TA_I32, static_cast<u32>(cnt));
+                if (ta && ta->data) {
+                    int32_t tmp[4];
+                    for (int i = 0; i < cnt && i < 4; ++i) tmp[i] = static_cast<int32_t>(out[i]);
+                    std::memcpy(ta->data, tmp, static_cast<size_t>(cnt) * sizeof(int32_t));
+                }
+                return fromPtr(TAG_TYPED, ta);
+            }
+            case 0x0C22u: case 0x8005u: case 0x0B70u: case 0x846Eu: case 0x846Du: { // Float32Array
+                float out[4] = {}; int cnt = (pname == 0x0C22u || pname == 0x8005u) ? 4 : 2;
+                gl.get_float_param(pname, out, cnt);
+                if (cnt <= 0) cnt = (pname == 0x0C22u || pname == 0x8005u) ? 4 : 2;
+                JSTypedArray* ta = r->newTypedArray(TA_F32, static_cast<u32>(cnt));
+                if (ta && ta->data) std::memcpy(ta->data, out, static_cast<size_t>(cnt) * sizeof(float));
+                return fromPtr(TAG_TYPED, ta);
+            }
+            case 0x0B73u: case 0x0B21u: case 0x8038u: case 0x2A00u:
+            case 0x80AAu: case 0x84FFu: case 0x84FDu: { // Float scalar
+                float out[4] = {}; int cnt = 1;
+                if (gl.get_float_param(pname, out, cnt)) return fromNum(static_cast<double>(out[0]));
+                if (pname == 0x0B73u || pname == 0x0B21u || pname == 0x80AAu || pname == 0x84FFu) return fromNum(1.0);
+                return fromNum(0.0);
+            }
+            default: {
+                int out[4] = {}; int cnt = 1;
+                if (gl.get_int_param(pname, out, cnt)) {
+                    if (pname == 0x0B98u || pname == 0x8CA5u || pname == 0x0B93u || pname == 0x8CA4u)
+                        return fromNum(static_cast<double>(static_cast<uint32_t>(out[0])));
+                    return fromNum(static_cast<double>(out[0]));
+                }
+                switch (pname) {
+                case 0x8A30u: return fromNum(16384.0); // MAX_UNIFORM_BLOCK_SIZE
+                case 0x8A34u: return fromNum(256.0);   // UNIFORM_BUFFER_OFFSET_ALIGNMENT
+                case 0x80E8u: case 0x80E9u: return fromNum(65536.0); // MAX_ELEMENTS_VERTICES / INDICES
+                case 0x8D57u: return fromNum(4.0);     // MAX_SAMPLES
+                case 0x0B98u: case 0x8CA5u: case 0x0B93u: case 0x8CA4u: return fromNum(4294967295.0);
+                case 0x8B9Au: return fromNum(static_cast<double>(0x1401u)); // IMPLEMENTATION_COLOR_READ_TYPE = UNSIGNED_BYTE
+                case 0x8B9Bu: return fromNum(static_cast<double>(0x1908u)); // IMPLEMENTATION_COLOR_READ_FORMAT = RGBA
+                default: return fromNum(0.0);
+                }
+            }
+            }
+        }
+
+        // Viewport, scissor, clear & state
+        if (op == "viewport") gl.viewport(inum(2), inum(3), inum(4, cw), inum(5, ch));
         else if (op == "scissor") gl.scissor(inum(2), inum(3), inum(4), inum(5));
         else if (op == "clearColor") gl.clear_color(num(2), num(3), num(4), num(5, 1.0f));
         else if (op == "clearDepth") gl.clear_depth(num(2, 1.0f));
-        else if (op == "clear") { gl.clear(static_cast<uint32_t>(inum(2))); mutated = true; }
-        else if (op == "enable") gl.enable(static_cast<uint32_t>(inum(2)));
-        else if (op == "disable") gl.disable(static_cast<uint32_t>(inum(2)));
-        else if (op == "blendFunc") gl.blend_func(static_cast<uint32_t>(inum(2)), static_cast<uint32_t>(inum(3)));
-        else if (op == "depthFunc") gl.depth_func(static_cast<uint32_t>(inum(2)));
-        else if (op == "createBuffer") return fromNum(static_cast<double>(gl.create_buffer()));
-        else if (op == "deleteBuffer") gl.delete_buffer(static_cast<uint32_t>(inum(2)));
-        else if (op == "bindBuffer") gl.bind_buffer(static_cast<uint32_t>(inum(2)), static_cast<uint32_t>(inum(3)));
-        else if (op == "bufferData" && argc >= 4) {
-            std::vector<uint8_t> bytes;
-            if (extract_bytes_val(r, a[3], bytes)) gl.buffer_data(static_cast<uint32_t>(inum(2)), bytes.data(), bytes.size());
-        } else if (op == "createShader") return fromNum(static_cast<double>(gl.create_shader(static_cast<uint32_t>(inum(2)))));
-        else if (op == "shaderSource" && argc >= 4) gl.shader_source(static_cast<uint32_t>(inum(2)), r->toString(a[3]));
-        else if (op == "compileShader") gl.compile_shader(static_cast<uint32_t>(inum(2)));
-        else if (op == "createProgram") return fromNum(static_cast<double>(gl.create_program()));
-        else if (op == "attachShader") gl.attach_shader(static_cast<uint32_t>(inum(2)), static_cast<uint32_t>(inum(3)));
-        else if (op == "linkProgram") gl.link_program(static_cast<uint32_t>(inum(2)));
-        else if (op == "useProgram") gl.use_program(static_cast<uint32_t>(inum(2)));
-        else if (op == "getAttribLocation" && argc >= 4) return fromNum(gl.get_attrib_location(static_cast<uint32_t>(inum(2)), r->toString(a[3])));
-        else if (op == "getUniformLocation" && argc >= 4) return fromNum(gl.get_uniform_location(static_cast<uint32_t>(inum(2)), r->toString(a[3])));
-        else if (op == "enableVertexAttribArray") gl.enable_vertex_attrib_array(inum(2));
-        else if (op == "disableVertexAttribArray") gl.disable_vertex_attrib_array(inum(2));
-        else if (op == "vertexAttribPointer") gl.vertex_attrib_pointer(inum(2), inum(3, 4), static_cast<uint32_t>(inum(4, 0x1406)), argc >= 6 && isTruthy(a[5]), inum(6), inum(7));
-        else if (op == "uniformF") gl.uniform_f(inum(2), inum(3, 4), num(4), num(5), num(6), num(7, 1.0f));
-        else if (op == "uniformI") gl.uniform_i(inum(2), inum(3));
-        else if (op == "uniformMat4" && argc >= 5) {
-            float m[16] = {1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1};
-            if (isTag(a[4], TAG_TYPED)) {
-                JSTypedArray* ta = asPtr<JSTypedArray>(a[4]);
-                if (ta && ta->data && ta->kind == TA_F32 && ta->len >= 16)
-                    std::memcpy(m, ta->data, 16 * sizeof(float));
-            } else if (isTag(a[4], TAG_ARR)) {
-                JSArray* arr = asPtr<JSArray>(a[4]);
-                for (u32 i = 0; i < 16 && i < arr->len; ++i) m[i] = static_cast<float>(toNumber(arr->data[i]));
+        else if (op == "clearStencil") gl.clear_stencil(inum(2));
+        else if (op == "clear") { gl.clear(unum(2)); drew = true; }
+        else if (op == "clearBufferfv") {
+            const float* ptr = nullptr; size_t cnt = 0; std::vector<float> tmp;
+            if (extract_floats(a[4], unum(5), 0, ptr, cnt, tmp) && cnt > 0) {
+                float vals[4] = {0, 0, 0, 0};
+                for (size_t i = 0; i < 4 && i < cnt; ++i) vals[i] = ptr[i];
+                gl.clear_buffer_fv(unum(2), inum(3), vals);
+                drew = true;
             }
-            gl.uniform_mat4(inum(2), m, isTruthy(a[3]));
-        } else if (op == "createTexture") return fromNum(static_cast<double>(gl.create_texture()));
-        else if (op == "bindTexture") gl.bind_texture(static_cast<uint32_t>(inum(2)), static_cast<uint32_t>(inum(3)));
-        else if (op == "texImage2D" && argc >= 5) {
-            std::vector<uint8_t> bytes;
-            extract_bytes_val(r, a[4], bytes);
-            gl.tex_image_2d(inum(2), inum(3), bytes.data(), bytes.size());
-        } else if (op == "drawArrays") { gl.draw_arrays(static_cast<uint32_t>(inum(2)), inum(3), inum(4)); mutated = true; }
-        else if (op == "drawElements") { gl.draw_elements(static_cast<uint32_t>(inum(2)), inum(3), static_cast<uint32_t>(inum(4)), inum(5)); mutated = true; }
-        else if (op == "readPixels") {
-            std::vector<uint8_t> px;
-            gl.read_pixels(inum(2), inum(3), inum(4), inum(5), px);
-            return make_array_buffer(r, px.data(), px.size());
+        } else if (op == "clearBufferiv") {
+            const int32_t* ptr = nullptr; size_t cnt = 0; std::vector<int32_t> tmp;
+            if (extract_ints(a[4], unum(5), 0, ptr, cnt, tmp) && cnt > 0) {
+                int32_t vals[4] = {0, 0, 0, 0};
+                for (size_t i = 0; i < 4 && i < cnt; ++i) vals[i] = ptr[i];
+                gl.clear_buffer_iv(unum(2), inum(3), vals);
+                drew = true;
+            }
+        } else if (op == "clearBufferuiv") {
+            const uint32_t* ptr = nullptr; size_t cnt = 0; std::vector<uint32_t> tmp;
+            if (extract_uints(a[4], unum(5), 0, ptr, cnt, tmp) && cnt > 0) {
+                uint32_t vals[4] = {0, 0, 0, 0};
+                for (size_t i = 0; i < 4 && i < cnt; ++i) vals[i] = ptr[i];
+                gl.clear_buffer_uiv(unum(2), inum(3), vals);
+                drew = true;
+            }
+        } else if (op == "clearBufferfi") {
+            gl.clear_buffer_fi(unum(2), inum(3), num(4), inum(5));
+            drew = true;
+        }
+        else if (op == "enable") gl.enable(unum(2));
+        else if (op == "disable") gl.disable(unum(2));
+        else if (op == "blendFunc") gl.blend_func(unum(2), unum(3));
+        else if (op == "blendFuncSeparate") gl.blend_func_separate(unum(2), unum(3), unum(4), unum(5));
+        else if (op == "blendEquation") gl.blend_equation(unum(2));
+        else if (op == "blendEquationSeparate") gl.blend_equation_separate(unum(2), unum(3));
+        else if (op == "blendColor") gl.blend_color(num(2), num(3), num(4), num(5));
+        else if (op == "depthFunc") gl.depth_func(unum(2));
+        else if (op == "depthMask") gl.depth_mask(has_arg(2) && isTruthy(a[2]));
+        else if (op == "depthRange") gl.depth_range(num(2, 0.0f), num(3, 1.0f));
+        else if (op == "colorMask") gl.color_mask(isTruthy(a[2]), isTruthy(a[3]), isTruthy(a[4]), isTruthy(a[5]));
+        else if (op == "cullFace") gl.cull_face(unum(2));
+        else if (op == "frontFace") gl.front_face(unum(2));
+        else if (op == "lineWidth") gl.line_width(num(2, 1.0f));
+        else if (op == "polygonOffset") gl.polygon_offset(num(2), num(3));
+        else if (op == "stencilFunc") gl.stencil_func(unum(2), inum(3), unum(4));
+        else if (op == "stencilFuncSeparate") gl.stencil_func_separate(unum(2), unum(3), inum(4), unum(5));
+        else if (op == "stencilOp") gl.stencil_op(unum(2), unum(3), unum(4));
+        else if (op == "stencilOpSeparate") gl.stencil_op_separate(unum(2), unum(3), unum(4), unum(5));
+        else if (op == "stencilMask") gl.stencil_mask(unum(2));
+        else if (op == "stencilMaskSeparate") gl.stencil_mask_separate(unum(2), unum(3));
+        else if (op == "sampleCoverage") gl.sample_coverage(num(2, 1.0f), has_arg(3) && isTruthy(a[3]));
+        else if (op == "hint") gl.hint(unum(2), unum(3));
+        else if (op == "flush") gl.flush();
+        else if (op == "finish") gl.finish();
+
+        // Buffers & VAOs
+        else if (op == "createBuffer") return fromNum(static_cast<double>(gl.create_buffer()));
+        else if (op == "deleteBuffer") gl.delete_buffer(id_arg(2));
+        else if (op == "bindBuffer") gl.bind_buffer(unum(2), id_arg(3));
+        else if (op == "bufferData") {
+            uint32_t target = unum(2);
+            uint32_t usage = unum(4, 0x88E4u);
+            if (!has_arg(3)) {
+                gl.buffer_data(target, nullptr, 0, usage);
+            } else if (isNum(a[3])) {
+                int64_t sz = i64num(3, 0);
+                if (sz >= 0) gl.buffer_data(target, nullptr, static_cast<size_t>(sz), usage);
+            } else {
+                const uint8_t* ptr = nullptr; size_t blen = 0, esz = 1;
+                if (view_bytes(a[3], ptr, blen, esz)) {
+                    if (slice_bytes(ptr, blen, esz, unum(5), unum(6)))
+                        gl.buffer_data(target, ptr, blen, usage);
+                } else {
+                    std::vector<uint8_t> bytes;
+                    if (extract_bytes_val(r, a[3], bytes))
+                        gl.buffer_data(target, bytes.data(), bytes.size(), usage);
+                }
+            }
+        } else if (op == "bufferSubData") {
+            uint32_t target = unum(2);
+            int64_t dst_off = i64num(3, 0);
+            const uint8_t* ptr = nullptr; size_t blen = 0, esz = 1;
+            if (has_arg(4) && view_bytes(a[4], ptr, blen, esz)) {
+                if (slice_bytes(ptr, blen, esz, unum(5), unum(6)))
+                    gl.buffer_sub_data(target, dst_off, ptr, blen);
+            } else if (has_arg(4)) {
+                std::vector<uint8_t> bytes;
+                if (extract_bytes_val(r, a[4], bytes))
+                    gl.buffer_sub_data(target, dst_off, bytes.data(), bytes.size());
+            }
+        } else if (op == "bindBufferBase") gl.bind_buffer_base(unum(2), unum(3), id_arg(4));
+        else if (op == "bindBufferRange") gl.bind_buffer_range(unum(2), unum(3), id_arg(4), i64num(5), i64num(6));
+        else if (op == "copyBufferSubData") gl.copy_buffer_sub_data(unum(2), unum(3), i64num(4), i64num(5), i64num(6));
+        else if (op == "createVertexArray") return fromNum(static_cast<double>(gl.create_vertex_array()));
+        else if (op == "deleteVertexArray") gl.delete_vertex_array(id_arg(2));
+        else if (op == "bindVertexArray") gl.bind_vertex_array(id_arg(2));
+
+        // Shaders & Programs
+        else if (op == "createShader") return fromNum(static_cast<double>(gl.create_shader(unum(2))));
+        else if (op == "deleteShader") gl.delete_shader(id_arg(2));
+        else if (op == "shaderSource" && has_arg(3)) gl.shader_source(id_arg(2), r->toString(a[3]));
+        else if (op == "compileShader") gl.compile_shader(id_arg(2));
+        else if (op == "getShaderParameter") return fromNum(static_cast<double>(gl.get_shader_param(id_arg(2), unum(3))));
+        else if (op == "getShaderInfoLog") return fromPtr(TAG_STR, r->newString(gl.get_shader_info_log(id_arg(2))));
+        else if (op == "getShaderPrecisionFormat") {
+            auto fmt = gl.get_shader_precision_format(unum(2), unum(3));
+            JSArray* arr = r->newArray(3);
+            arr->len = 3;
+            arr->data[0] = fromNum(static_cast<double>(fmt.range_min));
+            arr->data[1] = fromNum(static_cast<double>(fmt.range_max));
+            arr->data[2] = fromNum(static_cast<double>(fmt.precision));
+            return fromPtr(TAG_ARR, arr);
+        }
+        else if (op == "createProgram") return fromNum(static_cast<double>(gl.create_program()));
+        else if (op == "deleteProgram") gl.delete_program(id_arg(2));
+        else if (op == "attachShader") gl.attach_shader(id_arg(2), id_arg(3));
+        else if (op == "detachShader") gl.detach_shader(id_arg(2), id_arg(3));
+        else if (op == "linkProgram") gl.link_program(id_arg(2));
+        else if (op == "validateProgram") gl.validate_program(id_arg(2));
+        else if (op == "useProgram") gl.use_program(id_arg(2));
+        else if (op == "getProgramParameter") return fromNum(static_cast<double>(gl.get_program_param(id_arg(2), unum(3))));
+        else if (op == "getProgramInfoLog") return fromPtr(TAG_STR, r->newString(gl.get_program_info_log(id_arg(2))));
+        else if (op == "bindAttribLocation" && has_arg(4)) gl.bind_attrib_location(id_arg(2), unum(3), r->toString(a[4]));
+        else if (op == "getAttribLocation" && has_arg(3)) return fromNum(static_cast<double>(gl.get_attrib_location(id_arg(2), r->toString(a[3]))));
+        else if (op == "getUniformLocation" && has_arg(3)) return fromNum(static_cast<double>(gl.get_uniform_location(id_arg(2), r->toString(a[3]))));
+        else if (op == "getActiveAttrib") {
+            WebGLActiveInfo info;
+            if (!gl.get_active_attrib(id_arg(2), unum(3), info)) return JS_NULL;
+            JSArray* arr = r->newArray(3);
+            JSVal root = fromPtr(TAG_ARR, arr);
+            GcFrame gf{r->gcTop, &root, 1};
+            r->gcTop = &gf;
+            arr->len = 3;
+            arr->flags |= ARR_HAS_HEAP;
+            arr->data[0] = fromPtr(TAG_STR, r->newString(info.name));
+            arr->data[1] = fromNum(static_cast<double>(info.size));
+            arr->data[2] = fromNum(static_cast<double>(info.type));
+            r->gcTop = gf.prev;
+            return root;
+        } else if (op == "getActiveUniform") {
+            WebGLActiveInfo info;
+            if (!gl.get_active_uniform(id_arg(2), unum(3), info)) return JS_NULL;
+            JSArray* arr = r->newArray(3);
+            JSVal root = fromPtr(TAG_ARR, arr);
+            GcFrame gf{r->gcTop, &root, 1};
+            r->gcTop = &gf;
+            arr->len = 3;
+            arr->flags |= ARR_HAS_HEAP;
+            arr->data[0] = fromPtr(TAG_STR, r->newString(info.name));
+            arr->data[1] = fromNum(static_cast<double>(info.size));
+            arr->data[2] = fromNum(static_cast<double>(info.type));
+            r->gcTop = gf.prev;
+            return root;
+        } else if (op == "getUniformBlockIndex" && has_arg(3)) {
+            return fromNum(static_cast<double>(gl.get_uniform_block_index(id_arg(2), r->toString(a[3]))));
+        } else if (op == "uniformBlockBinding") {
+            gl.uniform_block_binding(id_arg(2), unum(3), unum(4));
+        } else if (op == "getActiveUniformBlockParameter") {
+            return fromNum(static_cast<double>(gl.get_active_uniform_block_param(id_arg(2), unum(3), unum(4))));
         }
 
-        if (mutated) {
-            n->media_image = gl.image();
-            if (br->doc) br->doc->mark_dirty();
+        // Vertex attributes
+        else if (op == "enableVertexAttribArray") gl.enable_vertex_attrib_array(inum(2));
+        else if (op == "disableVertexAttribArray") gl.disable_vertex_attrib_array(inum(2));
+        else if (op == "vertexAttribPointer") {
+            gl.vertex_attrib_pointer(inum(2), inum(3, 4), unum(4, 0x1406u), has_arg(5) && isTruthy(a[5]), inum(6), inum(7));
+        } else if (op == "vertexAttribIPointer") {
+            gl.vertex_attrib_i_pointer(inum(2), inum(3, 4), unum(4, 0x1404u), inum(5), inum(6));
+        } else if (op == "vertexAttribDivisor") {
+            gl.vertex_attrib_divisor(inum(2), unum(3));
+        } else if (op == "vertexAttribF") {
+            gl.vertex_attrib_f(inum(2), inum(3, 4), num(4), num(5), num(6), num(7, 1.0f));
+        }
+
+        // Uniforms
+        else if (op == "uniformF") {
+            gl.uniform_f(loc_arg(2), inum(3, 4), num(4), num(5), num(6), num(7, 1.0f));
+        } else if (op == "uniformI") {
+            gl.uniform_i(loc_arg(2), inum(3, 1), inum(4), inum(5), inum(6), inum(7));
+        } else if (op == "uniformUi") {
+            uint32_t vals[4] = {unum(4), unum(5), unum(6), unum(7)};
+            int comps = std::clamp(inum(3, 1), 1, 4);
+            gl.uniform_uiv(loc_arg(2), comps, vals, 1);
+        } else if (op == "uniformFv") {
+            int comps = std::clamp(inum(3, 1), 1, 4);
+            const float* ptr = nullptr; size_t cnt = 0; std::vector<float> tmp;
+            if (has_arg(4) && extract_floats(a[4], unum(5), unum(6), ptr, cnt, tmp) && cnt >= static_cast<size_t>(comps))
+                gl.uniform_fv(loc_arg(2), comps, ptr, cnt / static_cast<size_t>(comps));
+        } else if (op == "uniformIv") {
+            int comps = std::clamp(inum(3, 1), 1, 4);
+            const int32_t* ptr = nullptr; size_t cnt = 0; std::vector<int32_t> tmp;
+            if (has_arg(4) && extract_ints(a[4], unum(5), unum(6), ptr, cnt, tmp) && cnt >= static_cast<size_t>(comps))
+                gl.uniform_iv(loc_arg(2), comps, ptr, cnt / static_cast<size_t>(comps));
+        } else if (op == "uniformUiv") {
+            int comps = std::clamp(inum(3, 1), 1, 4);
+            const uint32_t* ptr = nullptr; size_t cnt = 0; std::vector<uint32_t> tmp;
+            if (has_arg(4) && extract_uints(a[4], unum(5), unum(6), ptr, cnt, tmp) && cnt >= static_cast<size_t>(comps))
+                gl.uniform_uiv(loc_arg(2), comps, ptr, cnt / static_cast<size_t>(comps));
+        } else if (op == "uniformMat") {
+            int cols = std::clamp(inum(3, 4), 2, 4);
+            int rows = std::clamp(inum(4, 4), 2, 4);
+            bool transpose = has_arg(5) && isTruthy(a[5]);
+            const float* ptr = nullptr; size_t cnt = 0; std::vector<float> tmp;
+            size_t elems_per_mat = static_cast<size_t>(cols) * static_cast<size_t>(rows);
+            if (has_arg(6) && extract_floats(a[6], unum(7), unum(8), ptr, cnt, tmp) && cnt >= elems_per_mat)
+                gl.uniform_mat(loc_arg(2), cols, rows, ptr, cnt / elems_per_mat, transpose);
+        }
+
+        // Textures, Samplers & PixelStore
+        else if (op == "createTexture") return fromNum(static_cast<double>(gl.create_texture()));
+        else if (op == "deleteTexture") gl.delete_texture(id_arg(2));
+        else if (op == "bindTexture") gl.bind_texture(unum(2), id_arg(3));
+        else if (op == "activeTexture") gl.active_texture(unum(2));
+        else if (op == "pixelStorei") gl.pixel_store_i(unum(2), inum(3));
+        else if (op == "texImage2DDom") {
+            uint32_t target = unum(2), ifmt = unum(4), fmt = unum(5), ty = unum(6);
+            int level = inum(3);
+            int sw = 0, sh = 0;
+            const uint8_t* rgba = nullptr;
+            std::vector<uint8_t> scratch, conv;
+            if (has_arg(7) && extract_dom_rgba(a[7], sw, sh, rgba, scratch) && sw > 0 && sh > 0 && rgba) {
+                const uint8_t* out_p = nullptr; size_t out_len = 0;
+                convert_rgba_fmt(sw, sh, rgba, fmt, conv, out_p, out_len);
+                gl.tex_image_2d_full(target, level, ifmt, sw, sh, 0, fmt, ty, out_p, out_len);
+            }
+        } else if (op == "texImage2D") {
+            uint32_t target = unum(2), ifmt = unum(4), fmt = unum(8), ty = unum(9);
+            int level = inum(3), w = inum(5), h = inum(6), border = inum(7);
+            if (!has_arg(10)) {
+                gl.tex_image_2d_full(target, level, ifmt, w, h, border, fmt, ty, nullptr, 0);
+            } else if (isNum(a[10])) {
+                uintptr_t off = static_cast<uintptr_t>(std::max<int64_t>(0, i64num(10)));
+                gl.tex_image_2d_full(target, level, ifmt, w, h, border, fmt, ty, reinterpret_cast<const uint8_t*>(off), 0);
+            } else {
+                const uint8_t* ptr = nullptr; size_t blen = 0, esz = 1;
+                if (view_bytes(a[10], ptr, blen, esz)) {
+                    if (slice_bytes(ptr, blen, esz, unum(11), 0))
+                        gl.tex_image_2d_full(target, level, ifmt, w, h, border, fmt, ty, ptr, blen);
+                } else {
+                    int sw = 0, sh = 0;
+                    const uint8_t* rgba = nullptr;
+                    std::vector<uint8_t> scratch, conv;
+                    if (extract_dom_rgba(a[10], sw, sh, rgba, scratch) && sw > 0 && sh > 0 && rgba) {
+                        const uint8_t* out_p = nullptr; size_t out_len = 0;
+                        convert_rgba_fmt(sw, sh, rgba, fmt, conv, out_p, out_len);
+                        gl.tex_image_2d_full(target, level, ifmt, w > 0 ? std::min(w, sw) : sw, h > 0 ? std::min(h, sh) : sh, border, fmt, ty, out_p, out_len);
+                    } else {
+                        std::vector<uint8_t> bytes;
+                        if (extract_bytes_val(r, a[10], bytes))
+                            gl.tex_image_2d_full(target, level, ifmt, w, h, border, fmt, ty, bytes.data(), bytes.size());
+                    }
+                }
+            }
+        } else if (op == "texSubImage2DDom") {
+            uint32_t target = unum(2), fmt = unum(6), ty = unum(7);
+            int level = inum(3), xoff = inum(4), yoff = inum(5);
+            int sw = 0, sh = 0;
+            const uint8_t* rgba = nullptr;
+            std::vector<uint8_t> scratch, conv;
+            if (has_arg(8) && extract_dom_rgba(a[8], sw, sh, rgba, scratch) && sw > 0 && sh > 0 && rgba) {
+                const uint8_t* out_p = nullptr; size_t out_len = 0;
+                convert_rgba_fmt(sw, sh, rgba, fmt, conv, out_p, out_len);
+                gl.tex_sub_image_2d(target, level, xoff, yoff, sw, sh, fmt, ty, out_p, out_len);
+            }
+        } else if (op == "texSubImage2D") {
+            uint32_t target = unum(2), fmt = unum(8), ty = unum(9);
+            int level = inum(3), xoff = inum(4), yoff = inum(5), w = inum(6), h = inum(7);
+            if (has_arg(10)) {
+                if (isNum(a[10])) {
+                    uintptr_t off = static_cast<uintptr_t>(std::max<int64_t>(0, i64num(10)));
+                    gl.tex_sub_image_2d(target, level, xoff, yoff, w, h, fmt, ty, reinterpret_cast<const uint8_t*>(off), 0);
+                } else {
+                    const uint8_t* ptr = nullptr; size_t blen = 0, esz = 1;
+                    if (view_bytes(a[10], ptr, blen, esz)) {
+                        if (slice_bytes(ptr, blen, esz, unum(11), 0))
+                            gl.tex_sub_image_2d(target, level, xoff, yoff, w, h, fmt, ty, ptr, blen);
+                    } else {
+                        int sw = 0, sh = 0;
+                        const uint8_t* rgba = nullptr;
+                        std::vector<uint8_t> scratch, conv;
+                        if (extract_dom_rgba(a[10], sw, sh, rgba, scratch) && sw > 0 && sh > 0 && rgba) {
+                            const uint8_t* out_p = nullptr; size_t out_len = 0;
+                            convert_rgba_fmt(sw, sh, rgba, fmt, conv, out_p, out_len);
+                            gl.tex_sub_image_2d(target, level, xoff, yoff, w > 0 ? std::min(w, sw) : sw, h > 0 ? std::min(h, sh) : sh, fmt, ty, out_p, out_len);
+                        } else {
+                            std::vector<uint8_t> bytes;
+                            if (extract_bytes_val(r, a[10], bytes))
+                                gl.tex_sub_image_2d(target, level, xoff, yoff, w, h, fmt, ty, bytes.data(), bytes.size());
+                        }
+                    }
+                }
+            }
+        } else if (op == "texStorage2D") {
+            gl.tex_storage_2d(unum(2), inum(3), unum(4), inum(5), inum(6));
+        } else if (op == "texStorage3D") {
+            gl.tex_storage_3d(unum(2), inum(3), unum(4), inum(5), inum(6), inum(7));
+        } else if (op == "texImage3D") {
+            uint32_t target = unum(2), ifmt = unum(4), fmt = unum(9), ty = unum(10);
+            int level = inum(3), w = inum(5), h = inum(6), depth = inum(7), border = inum(8);
+            if (!has_arg(11)) {
+                gl.tex_image_3d(target, level, ifmt, w, h, depth, border, fmt, ty, nullptr, 0);
+            } else if (isNum(a[11])) {
+                uintptr_t off = static_cast<uintptr_t>(std::max<int64_t>(0, i64num(11)));
+                gl.tex_image_3d(target, level, ifmt, w, h, depth, border, fmt, ty, reinterpret_cast<const uint8_t*>(off), 0);
+            } else {
+                const uint8_t* ptr = nullptr; size_t blen = 0, esz = 1;
+                if (view_bytes(a[11], ptr, blen, esz)) {
+                    if (slice_bytes(ptr, blen, esz, unum(12), 0))
+                        gl.tex_image_3d(target, level, ifmt, w, h, depth, border, fmt, ty, ptr, blen);
+                } else {
+                    int sw = 0, sh = 0;
+                    const uint8_t* rgba = nullptr;
+                    std::vector<uint8_t> scratch, conv;
+                    if (extract_dom_rgba(a[11], sw, sh, rgba, scratch) && sw > 0 && sh > 0 && rgba) {
+                        const uint8_t* out_p = nullptr; size_t out_len = 0;
+                        convert_rgba_fmt(sw, sh, rgba, fmt, conv, out_p, out_len);
+                        gl.tex_image_3d(target, level, ifmt, w, h, depth, border, fmt, ty, out_p, out_len);
+                    }
+                }
+            }
+        } else if (op == "texSubImage3D") {
+            uint32_t target = unum(2), fmt = unum(10), ty = unum(11);
+            int level = inum(3), xoff = inum(4), yoff = inum(5), zoff = inum(6);
+            int w = inum(7), h = inum(8), depth = inum(9);
+            if (has_arg(12)) {
+                if (isNum(a[12])) {
+                    uintptr_t off = static_cast<uintptr_t>(std::max<int64_t>(0, i64num(12)));
+                    gl.tex_sub_image_3d(target, level, xoff, yoff, zoff, w, h, depth, fmt, ty, reinterpret_cast<const uint8_t*>(off), 0);
+                } else {
+                    const uint8_t* ptr = nullptr; size_t blen = 0, esz = 1;
+                    if (view_bytes(a[12], ptr, blen, esz)) {
+                        if (slice_bytes(ptr, blen, esz, unum(13), 0))
+                            gl.tex_sub_image_3d(target, level, xoff, yoff, zoff, w, h, depth, fmt, ty, ptr, blen);
+                    } else {
+                        int sw = 0, sh = 0;
+                        const uint8_t* rgba = nullptr;
+                        std::vector<uint8_t> scratch, conv;
+                        if (extract_dom_rgba(a[12], sw, sh, rgba, scratch) && sw > 0 && sh > 0 && rgba) {
+                            const uint8_t* out_p = nullptr; size_t out_len = 0;
+                            convert_rgba_fmt(sw, sh, rgba, fmt, conv, out_p, out_len);
+                            gl.tex_sub_image_3d(target, level, xoff, yoff, zoff, w, h, depth, fmt, ty, out_p, out_len);
+                        }
+                    }
+                }
+            }
+        } else if (op == "compressedTexImage2D") {
+            const uint8_t* ptr = nullptr; size_t blen = 0, esz = 1;
+            if (has_arg(8) && view_bytes(a[8], ptr, blen, esz)) {
+                if (slice_bytes(ptr, blen, esz, unum(9), unum(10)))
+                    gl.compressed_tex_image_2d(unum(2), inum(3), unum(4), inum(5), inum(6), inum(7), ptr, blen);
+            }
+        } else if (op == "copyTexImage2D") {
+            gl.copy_tex_image_2d(unum(2), inum(3), unum(4), inum(5), inum(6), inum(7), inum(8), inum(9));
+        } else if (op == "copyTexSubImage2D") {
+            gl.copy_tex_sub_image_2d(unum(2), inum(3), inum(4), inum(5), inum(6), inum(7), inum(8), inum(9));
+        } else if (op == "texParameteri") {
+            gl.tex_parameter_i(unum(2), unum(3), inum(4));
+        } else if (op == "texParameterf") {
+            gl.tex_parameter_f(unum(2), unum(3), num(4));
+        } else if (op == "generateMipmap") {
+            gl.generate_mipmap(unum(2));
+        } else if (op == "createSampler") {
+            return fromNum(static_cast<double>(gl.create_sampler()));
+        } else if (op == "deleteSampler") {
+            gl.delete_sampler(id_arg(2));
+        } else if (op == "bindSampler") {
+            gl.bind_sampler(unum(2), id_arg(3));
+        } else if (op == "samplerParameteri") {
+            gl.sampler_parameter_i(id_arg(2), unum(3), inum(4));
+        } else if (op == "samplerParameterf") {
+            gl.sampler_parameter_f(id_arg(2), unum(3), num(4));
+        }
+
+        // Framebuffers & Renderbuffers
+        else if (op == "createFramebuffer") return fromNum(static_cast<double>(gl.create_framebuffer()));
+        else if (op == "deleteFramebuffer") gl.delete_framebuffer(id_arg(2));
+        else if (op == "bindFramebuffer") gl.bind_framebuffer(unum(2), id_arg(3));
+        else if (op == "framebufferTexture2D") gl.framebuffer_texture_2d(unum(2), unum(3), unum(4), id_arg(5), inum(6));
+        else if (op == "framebufferTextureLayer") gl.framebuffer_texture_layer(unum(2), unum(3), id_arg(4), inum(5), inum(6));
+        else if (op == "framebufferRenderbuffer") gl.framebuffer_renderbuffer(unum(2), unum(3), unum(4), id_arg(5));
+        else if (op == "checkFramebufferStatus") return fromNum(static_cast<double>(gl.check_framebuffer_status(unum(2))));
+        else if (op == "blitFramebuffer") {
+            gl.blit_framebuffer(inum(2), inum(3), inum(4), inum(5), inum(6), inum(7), inum(8), inum(9), unum(10), unum(11));
+            drew = true;
+        } else if (op == "drawBuffers") {
+            const uint32_t* ptr = nullptr; size_t cnt = 0; std::vector<uint32_t> tmp;
+            if (has_arg(2) && extract_uints(a[2], 0, 0, ptr, cnt, tmp) && cnt > 0)
+                gl.draw_buffers(ptr, cnt);
+        } else if (op == "readBuffer") {
+            gl.read_buffer(unum(2));
+        } else if (op == "invalidateFramebuffer") {
+            const uint32_t* ptr = nullptr; size_t cnt = 0; std::vector<uint32_t> tmp;
+            if (has_arg(3) && extract_uints(a[3], 0, 0, ptr, cnt, tmp) && cnt > 0)
+                gl.invalidate_framebuffer(unum(2), ptr, cnt);
+        } else if (op == "createRenderbuffer") {
+            return fromNum(static_cast<double>(gl.create_renderbuffer()));
+        } else if (op == "deleteRenderbuffer") {
+            gl.delete_renderbuffer(id_arg(2));
+        } else if (op == "bindRenderbuffer") {
+            gl.bind_renderbuffer(unum(2), id_arg(3));
+        } else if (op == "renderbufferStorage") {
+            gl.renderbuffer_storage(unum(2), unum(3), inum(4), inum(5));
+        } else if (op == "renderbufferStorageMultisample") {
+            gl.renderbuffer_storage_multisample(unum(2), inum(3), unum(4), inum(5), inum(6));
+        }
+
+        // Drawing & ReadPixels
+        else if (op == "drawArrays") {
+            gl.draw_arrays(unum(2), inum(3), inum(4));
+            drew = true;
+        } else if (op == "drawElements") {
+            gl.draw_elements(unum(2), inum(3), unum(4), inum(5));
+            drew = true;
+        } else if (op == "drawArraysInstanced") {
+            gl.draw_arrays_instanced(unum(2), inum(3), inum(4), inum(5));
+            drew = true;
+        } else if (op == "drawElementsInstanced") {
+            gl.draw_elements_instanced(unum(2), inum(3), unum(4), inum(5), inum(6));
+            drew = true;
+        } else if (op == "drawRangeElements") {
+            gl.draw_range_elements(unum(2), unum(3), unum(4), inum(5), unum(6), inum(7));
+            drew = true;
+        } else if (op == "readPixels") {
+            int x = inum(2), y = inum(3), w = inum(4), h = inum(5);
+            uint32_t fmt = unum(6, 0x1908u), ty = unum(7, 0x1401u);
+            if (has_arg(8)) {
+                if (isNum(a[8])) {
+                    uintptr_t off = static_cast<uintptr_t>(std::max<int64_t>(0, i64num(8)));
+                    gl.read_pixels_full(x, y, w, h, fmt, ty, reinterpret_cast<uint8_t*>(off), 0);
+                } else {
+                    uint8_t* ptr = nullptr; size_t blen = 0, esz = 1;
+                    if (mut_view_bytes(a[8], ptr, blen, esz) && ptr) {
+                        size_t dst_off_b = static_cast<size_t>(unum(9)) * esz;
+                        if (dst_off_b < blen)
+                            gl.read_pixels_full(x, y, w, h, fmt, ty, ptr + dst_off_b, blen - dst_off_b);
+                    }
+                }
+            }
+        }
+
+        // Queries & Fence Sync
+        else if (op == "createQuery") return fromNum(static_cast<double>(gl.create_query()));
+        else if (op == "deleteQuery") gl.delete_query(id_arg(2));
+        else if (op == "beginQuery") gl.begin_query(unum(2), id_arg(3));
+        else if (op == "endQuery") gl.end_query(unum(2));
+        else if (op == "getQueryParameter") return fromNum(static_cast<double>(gl.get_query_param(id_arg(2), unum(3))));
+        else if (op == "fenceSync") return fromNum(static_cast<double>(gl.fence_sync(unum(2), unum(3))));
+        else if (op == "deleteSync") gl.delete_sync(id_arg(2));
+        else if (op == "clientWaitSync") {
+            uint64_t timeout = has_arg(4) ? static_cast<uint64_t>(std::max(0.0, toNumber(a[4]))) : 0ull;
+            return fromNum(static_cast<double>(gl.client_wait_sync(id_arg(2), unum(3), timeout)));
+        } else if (op == "getSyncParameter") {
+            return fromNum(static_cast<double>(gl.get_sync_param(id_arg(2), unum(3))));
+        }
+
+        if (drew) {
+            br->dirty_webgl_nodes.insert(n->id);
+            if (br->doc) br->doc->dirty_paint = true;
         }
         return JS_UNDEF;
     }, "__brwsr_webgl_op");
@@ -10182,9 +12788,52 @@ void init_dom_bindings(DomBridge* b) {
     rt->globals[rt->internGlobal("__brwsr_load_img")] = make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
         auto* br = get_bridge(r);
         Node* n = (argc > 0) ? unwrap_node(r, a[0]) : nullptr;
-        if (!br || !br->image_loader || !(*br->image_loader) || !n || argc < 2) return JS_NULL;
+        if (!br || !n || argc < 2) return JS_NULL;
+        std::string url = r->toString(a[1]);
         int w = 0, h = 0;
-        bool ok = (*br->image_loader)(n, r->toString(a[1]), w, h);
+        bool ok = false;
+        if (ascii_istarts_with(url, "blob:")) {
+            std::vector<uint8_t> bytes;
+            bool got_bytes = false;
+            JSVal roots[3] = {JS_UNDEF, JS_UNDEF, fromPtr(TAG_STR, r->newString(url))};
+            GcFrame gf{r->gcTop, roots, 3};
+            r->gcTop = &gf;
+            roots[0] = r->globals[r->internGlobal("__brwsr_blob_objs")];
+            if (isTag(roots[0], TAG_OBJ)) {
+                roots[1] = r->getProp(roots[0], r->internProp("get"));
+                if (isTag(roots[1], TAG_FUNC)) {
+                    JSVal bobj = r->call(roots[1], roots[0], &roots[2], 1);
+                    if (isTag(bobj, TAG_OBJ)) {
+                        JSVal u8 = r->getProp(bobj, r->internProp("_u8"));
+                        got_bytes = extract_bytes_val(r, u8, bytes) && !bytes.empty();
+                    }
+                }
+            }
+            if (!got_bytes) {
+                roots[0] = r->globals[r->internGlobal("__brwsr_blob_urls")];
+                if (isTag(roots[0], TAG_OBJ)) {
+                    roots[1] = r->getProp(roots[0], r->internProp("get"));
+                    if (isTag(roots[1], TAG_FUNC)) {
+                        JSVal sval = r->call(roots[1], roots[0], &roots[2], 1);
+                        got_bytes = extract_bytes_val(r, sval, bytes) && !bytes.empty();
+                    }
+                }
+            }
+            r->gcTop = gf.prev;
+            if (got_bytes) {
+                auto img = std::make_shared<Image>();
+                if (decode_image(bytes.data(), bytes.size(), *img) && img->valid()) {
+                    w = img->width;
+                    h = img->height;
+                    n->media_image = std::move(img);
+                    ok = true;
+                }
+            }
+        } else if (br->image_loader && *br->image_loader) {
+            ok = (*br->image_loader)(n, url, w, h);
+        } else {
+            return JS_NULL;
+        }
         if (ok && br->doc) br->doc->mark_dirty();
         JSArray* arr = r->newArray(3);
         arr->data[0] = ok ? JS_TRUE : JS_FALSE;
@@ -10192,6 +12841,96 @@ void init_dom_bindings(DomBridge* b) {
         arr->data[2] = fromNum(static_cast<double>(h));
         return fromPtr(TAG_ARR, arr);
     }, "__brwsr_load_img");
+    rt->globals[rt->internGlobal("__brwsr_create_image_bitmap")] = make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        auto* br = get_bridge(r);
+        if (!br || !br->doc || argc < 1) return JS_NULL;
+        std::shared_ptr<Image> src_img;
+        if (Node* sn = unwrap_node(r, a[0])) {
+            sync_webgl_node(br, sn);
+            if (sn->media_image && sn->media_image->valid()) {
+                src_img = sn->media_image;
+            } else if (sn->is_element() && sn->tag == "canvas") {
+                int cw = 300, ch = 150;
+                if (sn->has_attr("width")) { int v = std::atoi(std::string(sn->attr("width")).c_str()); if (v > 0) cw = v; }
+                if (sn->has_attr("height")) { int v = std::atoi(std::string(sn->attr("height")).c_str()); if (v > 0) ch = v; }
+                auto img = std::make_shared<Image>();
+                img->width = cw;
+                img->height = ch;
+                img->rgba.assign(static_cast<size_t>(cw) * static_cast<size_t>(ch) * 4, 0);
+                src_img = std::move(img);
+            }
+        } else if (isTag(a[0], TAG_TYPED)) {
+            std::vector<uint8_t> bytes;
+            if (extract_bytes_val(r, a[0], bytes) && !bytes.empty()) {
+                auto img = std::make_shared<Image>();
+                if (decode_image(bytes.data(), bytes.size(), *img) && img->valid()) {
+                    src_img = std::move(img);
+                }
+            }
+        } else if (isTag(a[0], TAG_OBJ)) {
+            JSVal dv = r->getProp(a[0], r->internProp("data"));
+            JSVal wv = r->getProp(a[0], r->internProp("width"));
+            JSVal hv = r->getProp(a[0], r->internProp("height"));
+            int iw = isNum(wv) ? static_cast<int>(asNum(wv)) : 0;
+            int ih = isNum(hv) ? static_cast<int>(asNum(hv)) : 0;
+            if (iw > 0 && ih > 0 && iw <= 16384 && ih <= 16384) {
+                std::vector<uint8_t> px;
+                size_t need = static_cast<size_t>(iw) * static_cast<size_t>(ih) * 4;
+                if (extract_bytes_val(r, dv, px) && px.size() >= need) {
+                    auto img = std::make_shared<Image>();
+                    img->width = iw;
+                    img->height = ih;
+                    img->rgba.assign(px.begin(), px.begin() + static_cast<ptrdiff_t>(need));
+                    src_img = std::move(img);
+                }
+            }
+        }
+        if (!src_img || !src_img->valid()) return JS_NULL;
+
+        bool has_crop = (argc >= 6 && isTruthy(a[1]));
+        std::shared_ptr<Image> dst_img;
+        if (!has_crop) {
+            dst_img = std::make_shared<Image>(*src_img);
+        } else {
+            int sx = static_cast<int>(toNumber(a[2]));
+            int sy = static_cast<int>(toNumber(a[3]));
+            int sw = static_cast<int>(toNumber(a[4]));
+            int sh = static_cast<int>(toNumber(a[5]));
+            if (sw == 0 || sh == 0) return JS_NULL;
+            if (sw < 0) { sx += sw; sw = -sw; }
+            if (sh < 0) { sy += sh; sh = -sh; }
+            if (sw > 16384 || sh > 16384) return JS_NULL;
+            dst_img = std::make_shared<Image>();
+            dst_img->width = sw;
+            dst_img->height = sh;
+            dst_img->rgba.assign(static_cast<size_t>(sw) * static_cast<size_t>(sh) * 4, 0);
+            for (int y = 0; y < sh; ++y) {
+                int src_y = sy + y;
+                if (src_y < 0 || src_y >= src_img->height) continue;
+                int x0 = std::max(0, -sx);
+                int x1 = std::min(sw, src_img->width - sx);
+                if (x0 >= x1) continue;
+                const uint8_t* sp = src_img->rgba.data() + (static_cast<size_t>(src_y) * src_img->width + static_cast<size_t>(sx + x0)) * 4;
+                uint8_t* dp = dst_img->rgba.data() + (static_cast<size_t>(y) * sw + static_cast<size_t>(x0)) * 4;
+                std::memcpy(dp, sp, static_cast<size_t>(x1 - x0) * 4);
+            }
+        }
+        auto backing = br->doc->create_element("img");
+        Node* raw = backing.get();
+        raw->media_image = dst_img;
+        uint32_t nid = raw->id;
+        br->detached_nodes[nid] = std::move(backing);
+        JSVal nv = wrap_node(br, raw);
+        GcFrame gf{r->gcTop, &nv, 1};
+        r->gcTop = &gf;
+        JSArray* arr = r->newArray(3);
+        arr->data[0] = nv;
+        arr->data[1] = fromNum(static_cast<double>(dst_img->width));
+        arr->data[2] = fromNum(static_cast<double>(dst_img->height));
+        arr->flags |= ARR_HAS_HEAP;
+        r->gcTop = gf.prev;
+        return fromPtr(TAG_ARR, arr);
+    }, "__brwsr_create_image_bitmap");
     rt->globals[rt->internGlobal("__brwsr_img_dims")] = make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
         Node* n = (argc > 0) ? unwrap_node(r, a[0]) : nullptr;
         if (!n || !n->media_image || !n->media_image->valid()) return JS_NULL;
@@ -10203,7 +12942,7 @@ void init_dom_bindings(DomBridge* b) {
     rt->globals[rt->internGlobal("__brwsr_fetch")] = make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
         auto* br = get_bridge(r);
         if (!br || !br->http_fetcher || !(*br->http_fetcher) || argc < 2) return JS_NULL;
-        if (br->http_fetch_count >= 32) return JS_NULL;
+        if (br->http_fetch_count >= 256) return JS_NULL;
         JsHttpRequest req;
         req.method = r->toString(a[0]);
         req.url = r->toString(a[1]);
@@ -10726,6 +13465,7 @@ void init_dom_bindings(DomBridge* b) {
                 r->gcTop = &gf2;
                 Parser parser(wrapped, r);
                 Ast* prog = parser.parseProgram();
+                rewrite_dyn_imports(parser);
                 Compiler comp(*r);
                 JSProto* p = comp.compileProgram(prog, true);
                 JSClosure* outer = r->newClosure(p);
@@ -11025,11 +13765,26 @@ void init_dom_bindings(DomBridge* b) {
             return JS_UNDEF;
         }, "__w_post");
 
+        wrt->globals[wrt->internGlobal("__w_has_webgl2")] = make_native_fn(wrt, [](JSRuntime*, JSVal, const JSVal*, u32) -> JSVal {
+            WebGLContext probe(1, 1, true);
+            return probe.is_webgl2() ? JS_TRUE : JS_FALSE;
+        }, "__w_has_webgl2");
+
         std::string prelude =
             "globalThis.self = globalThis;\n"
             "globalThis.postMessage = function(v){ __w_post(JSON.stringify(v === undefined ? null : v)); };\n"
             "globalThis.onmessage = null;\n"
             "globalThis.close = function(){};\n"
+            "globalThis.OffscreenCanvas = class OffscreenCanvas {\n"
+            "  constructor(w, h) { this.width = Math.max(0, w | 0); this.height = Math.max(0, h | 0); }\n"
+            "  getContext(type) {\n"
+            "    var t = String(type || '').toLowerCase();\n"
+            "    if (t === 'webgl2') return __w_has_webgl2() ? { canvas: this, VERSION: 0x1F02, getParameter: function(){ return 'WebGL 2.0'; } } : null;\n"
+            "    if (t === 'webgl' || t === 'experimental-webgl') return { canvas: this, VERSION: 0x1F02, getParameter: function(){ return 'WebGL 1.0'; } };\n"
+            "    if (t === '2d') return { canvas: this };\n"
+            "    return null;\n"
+            "  }\n"
+            "};\n"
             "globalThis.__w_deliver = function(raw){\n"
             "  var d = raw; try { d = JSON.parse(raw); } catch(_){}\n"
             "  if (typeof globalThis.onmessage === 'function') globalThis.onmessage({ data: d });\n"
@@ -11675,7 +14430,15 @@ void init_dom_bindings(DomBridge* b) {
                                "lastElementChild", "childElementCount"}) {
             copy_prop(b->fragment_proto, el_proto, nm);
         }
-        if (b->shadow_root_proto) copy_prop(b->shadow_root_proto, el_proto, "innerHTML");
+        if (b->shadow_root_proto) {
+            copy_prop(b->shadow_root_proto, el_proto, "innerHTML");
+            rt->defineAccessor(b->shadow_root_proto, rt->internProp("host"),
+                make_native_fn(rt, [](JSRuntime* r, JSVal th, const JSVal*, u32) -> JSVal {
+                    auto* br = get_bridge(r);
+                    Node* sr = unwrap_node(r, th);
+                    return (br && sr && sr->shadow_host) ? wrap_node(br, sr->shadow_host) : JS_NULL;
+                }, "host"), false);
+        }
     }
     static const std::pair<const char*, const char*> kTagCtors[] = {
         {"script", "HTMLScriptElement"}, {"div", "HTMLDivElement"}, {"span", "HTMLSpanElement"},
@@ -12000,26 +14763,55 @@ void JsEngine::sync_visual_viewport(float offset_x, float offset_y, float page_x
         fire_vv("scroll");
 }
 
-bool JsEngine::eval(std::string_view code, std::string* out_result, std::string* out_error) {
+namespace {
+struct ScopedExecDeadline {
+    JSRuntime& rt;
+    double prev_deadline;
+    bool prev_timed_out;
+    ScopedExecDeadline(JSRuntime& r, double budget_ms)
+        : rt(r), prev_deadline(r.execDeadlineMs), prev_timed_out(r.execTimedOut) {
+        double target = vmNowMs() + budget_ms;
+        if (prev_deadline <= 0.0 || target < prev_deadline) {
+            rt.execDeadlineMs = target;
+        }
+        rt.execTimedOut = false;
+    }
+    ~ScopedExecDeadline() {
+        rt.execDeadlineMs = prev_deadline;
+        rt.execTimedOut = prev_timed_out;
+    }
+};
+} // namespace
+
+bool JsEngine::eval(std::string_view code, std::string* out_result, std::string* out_error,
+                    std::string_view script_url) {
     auto state = _impl->active;
     if (!state || !state->rt || state->bridge.detached) return false;
     JSRuntime& rt = *state->rt;
+    ScopedExecDeadline deadline_guard(rt, 6000.0);
+    std::string prev_parse_file = rt.currentParseFile;
+    if (!script_url.empty()) rt.currentParseFile.assign(script_url.data(), script_url.size());
     ErrFrame ef;
     rt.pushErrFrame(ef);
     if (setjmp(ef.env) == 0) {
         std::string src(code);
         Parser parser(src, &rt);
         Ast* prog = parser.parseProgram();
+        rewrite_dyn_imports(parser);
         Compiler comp(rt);
         JSProto* p = comp.compileProgram(prog, out_result != nullptr);
         JSClosure* cl = rt.newClosure(p);
         JSVal res = rt.runFunc(cl, rt.globalThisVal, nullptr, 0);
         if (!state->bridge.detached) rt.drainMicrotasks();
         rt.errTop = ef.prev;
+        rt.currentParseFile = std::move(prev_parse_file);
+        sync_dirty_webgl(&state->bridge);
         if (out_result) *out_result = rt.toString(res);
         return true;
     } else {
         rt.errTop = ef.prev;
+        rt.currentParseFile = std::move(prev_parse_file);
+        sync_dirty_webgl(&state->bridge);
         if (out_error) {
             ErrFrame ef2;
             rt.pushErrFrame(ef2);
@@ -12060,11 +14852,28 @@ bool JsEngine::eval_module(std::string_view code, std::string_view module_url,
     if (should_cache) {
         JSVal cached = rt.getObjProp(b->module_cache, rt.internProp(resolved_url));
         if (isTag(cached, TAG_OBJ)) {
+            JSObject* cobj = asPtr<JSObject>(cached);
+            if (rt.getObjProp(cobj, rt.internProp("__rv_failed")) == JS_TRUE) {
+                if (out_error) {
+                    JSVal ev = rt.getObjProp(cobj, rt.internProp("__rv_eval_error"));
+                    ErrFrame ef2;
+                    rt.pushErrFrame(ef2);
+                    if (setjmp(ef2.env) == 0) {
+                        *out_error = rt.toString(ev);
+                        rt.errTop = ef2.prev;
+                    } else {
+                        rt.errTop = ef2.prev;
+                        *out_error = "JavaScript error";
+                    }
+                }
+                return false;
+            }
             if (out_result) *out_result = "undefined";
             return true;
         }
     }
 
+    ScopedExecDeadline deadline_guard(rt, 6000.0);
     ErrFrame ef;
     rt.pushErrFrame(ef);
     if (setjmp(ef.env) == 0) {
@@ -12073,10 +14882,12 @@ bool JsEngine::eval_module(std::string_view code, std::string_view module_url,
         eval_wrapped_module(b, src, resolved_url, should_cache, &eval_ret);
         rt.drainMicrotasks();
         rt.errTop = ef.prev;
+        sync_dirty_webgl(b);
         if (out_result) *out_result = rt.toString(eval_ret);
         return true;
     } else {
         rt.errTop = ef.prev;
+        sync_dirty_webgl(b);
         if (out_error) {
             ErrFrame ef2;
             rt.pushErrFrame(ef2);
@@ -12120,6 +14931,7 @@ bool JsEngine::eval_in_iframe(Node* iframe, std::string_view code, std::string_v
     JSRuntime& rt = *state->rt;
     DomBridge* b = &state->bridge;
 
+    ScopedExecDeadline deadline_guard(rt, 3000.0);
     ErrFrame ef;
     rt.pushErrFrame(ef);
     if (setjmp(ef.env) == 0) {
@@ -12216,6 +15028,7 @@ bool JsEngine::eval_in_iframe(Node* iframe, std::string_view code, std::string_v
         rt.gcTop = &gf;
         Parser parser(wrapped, &rt);
         Ast* prog = parser.parseProgram();
+        rewrite_dyn_imports(parser);
         Compiler comp(rt);
         JSProto* p = comp.compileProgram(prog, true);
         JSClosure* outer = rt.newClosure(p);
@@ -12298,6 +15111,23 @@ bool JsEngine::resolve_blob_url(std::string_view url, std::string& out_data) {
     ErrFrame ef;
     rt.pushErrFrame(ef);
     if (setjmp(ef.env) == 0) {
+        JSVal bm = rt.globals[rt.internGlobal("__brwsr_blob_objs")];
+        if (isTag(bm, TAG_OBJ)) {
+            JSVal get_fn = rt.getProp(bm, rt.internProp("get"));
+            if (isTag(get_fn, TAG_FUNC)) {
+                JSVal key = fromPtr(TAG_STR, rt.newString(url));
+                JSVal bobj = rt.call(get_fn, bm, &key, 1);
+                if (isTag(bobj, TAG_OBJ)) {
+                    JSVal u8 = rt.getProp(bobj, rt.internProp("_u8"));
+                    std::vector<uint8_t> bytes;
+                    if (extract_bytes_val(&rt, u8, bytes)) {
+                        out_data.assign(reinterpret_cast<const char*>(bytes.data()), bytes.size());
+                        rt.errTop = ef.prev;
+                        return true;
+                    }
+                }
+            }
+        }
         JSVal m = rt.globals[rt.internGlobal("__brwsr_blob_urls")];
         if (isTag(m, TAG_OBJ)) {
             JSVal get_fn = rt.getProp(m, rt.internProp("get"));
@@ -12732,10 +15562,11 @@ void JsEngine::tick_timers(double advance_ms) {
     drain_microtasks_safe(rt);
 
     // Fire any due timers (non-blocking, bounded per tick to prevent hangs)
+    ScopedExecDeadline deadline_guard(rt, 3000.0);
     constexpr int kMaxTimersPerTick = 64;
     const double cutoff = vmNowMs() + std::max(0.0, advance_ms);
     for (int fired = 0; fired < kMaxTimersPerTick; ++fired) {
-        if (br.detached) break;
+        if (br.detached || rt.execTimedOut || (rt.execDeadlineMs > 0.0 && vmNowMs() >= rt.execDeadlineMs)) break;
         size_t best = SIZE_MAX;
         for (size_t i = 0; i < rt.timers.size(); ++i) {
             if (rt.timers[i].cancelled || rt.cancelledTimers.count(rt.timers[i].id)) continue;
@@ -12774,6 +15605,7 @@ void JsEngine::tick_timers(double advance_ms) {
         }
         drain_microtasks_safe(rt);
     }
+    sync_dirty_webgl(&br);
 }
 
 } // namespace brwsr
@@ -12806,7 +15638,7 @@ void JsEngine::set_image_loader_handler(ImageLoaderHandler) {}
 void JsEngine::notify_layout_and_scroll(float, float, float, float) {}
 void JsEngine::attach(Document*, const std::string&, int, int, float, bool) {}
 void JsEngine::sync_visual_viewport(float, float, float, float, float, float, float) {}
-bool JsEngine::eval(std::string_view, std::string*, std::string*) { return false; }
+bool JsEngine::eval(std::string_view, std::string*, std::string*, std::string_view) { return false; }
 bool JsEngine::eval_module(std::string_view, std::string_view, std::string*, std::string*) { return false; }
 bool JsEngine::eval_in_iframe(Node*, std::string_view, std::string_view, std::string*) { return false; }
 bool JsEngine::dispatch_iframe_window_event(Node*, std::string_view) { return false; }

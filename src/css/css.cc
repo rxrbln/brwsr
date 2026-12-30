@@ -204,6 +204,24 @@ ComplexSelector parse_complex_selector(std::string_view raw) {
                 pseudo_a += best.a; pseudo_b += best.b; pseudo_c += best.c;
                 continue;
             }
+            if (p.rfind("slotted(", 0) == 0 && p.back() == ')') {
+                // CSS Scoping L1 §3.2: ::slotted(S) has specificity of pseudo-element (0,0,1) + S
+                auto inner = parse_selector_list(std::string_view(p).substr(8, p.size() - 9));
+                Specificity best{};
+                for (const auto& isel : inner)
+                    if (isel.specificity.packed() > best.packed()) best = isel.specificity;
+                pseudo_a += best.a; pseudo_b += best.b; pseudo_c += static_cast<uint16_t>(best.c + 1);
+                continue;
+            }
+            if (p.rfind("host(", 0) == 0 && p.back() == ')') {
+                // CSS Scoping L1 §3.1: :host(S) has specificity of pseudo-class (0,1,0) + S
+                auto inner = parse_selector_list(std::string_view(p).substr(5, p.size() - 6));
+                Specificity best{};
+                for (const auto& isel : inner)
+                    if (isel.specificity.packed() > best.packed()) best = isel.specificity;
+                pseudo_a += best.a; pseudo_b += static_cast<uint16_t>(best.b + 1); pseudo_c += best.c;
+                continue;
+            }
             ++pseudo_b;
         }
         cs.specificity.a += pseudo_a;
@@ -869,9 +887,17 @@ bool eval_an_plus_b(std::string_view expr, int idx) {
 }
 
 bool match_simple(const Node* node, const SimpleSelector& ss, PseudoElement expected_pe = PseudoElement::None,
-                  const Node* shadow_host = nullptr, std::string_view doc_hash = {}) {
+                  const Node* shadow_host = nullptr, std::string_view doc_hash = {},
+                  const Node* slotted_node = nullptr) {
     if (!node || !node->is_element()) return false;
     if (ss.pseudo_element != expected_pe) return false;
+    // CSS Scoping L1 §3.1: inside a shadow tree, the shadow host is featureless and only matches :host / :host(...)
+    if (shadow_host && node == shadow_host) {
+        bool has_host = false;
+        for (const auto& p : ss.pseudos)
+            if (p == "host" || p.rfind("host(", 0) == 0) { has_host = true; break; }
+        if (!has_host) return false;
+    }
     if (!ss.tag.empty() && ss.tag != "*" && node->tag != ss.tag) return false;
     if (!ss.id.empty() && node->id_attr() != ss.id) return false;
     for (const auto& cls : ss.classes)
@@ -982,8 +1008,9 @@ bool match_simple(const Node* node, const SimpleSelector& ss, PseudoElement expe
             if (!matches_selector_list(node, inner)) return false;
         } else if (p.rfind("slotted(", 0) == 0 && p.back() == ')') {
             if (expected_pe != PseudoElement::Slotted) return false;
+            const Node* target = slotted_node ? slotted_node : node;
             auto inner = parse_selector_list(std::string_view(p).substr(8, p.size() - 9));
-            if (!matches_selector_list(node, inner)) return false;
+            if (!matches_selector_list(target, inner, doc_hash)) return false;
         } else if (p.rfind("dir(", 0) == 0 && p.back() == ')') {
             std::string_view d = trim_view(std::string_view(p).substr(4, p.size() - 5));
             bool is_rtl = false;
@@ -1088,12 +1115,14 @@ bool match_simple(const Node* node, const SimpleSelector& ss, PseudoElement expe
 
 bool match_from(const Node* node, const ComplexSelector& sel, size_t idx,
                 PseudoElement expected_pe = PseudoElement::None, const Node* shadow_host = nullptr,
-                std::string_view doc_hash = {}) {
-    if (!match_simple(node, sel.parts[idx], expected_pe, shadow_host, doc_hash)) return false;
+                std::string_view doc_hash = {}, const Node* slotted_node = nullptr) {
+    if (!match_simple(node, sel.parts[idx], expected_pe, shadow_host, doc_hash, slotted_node)) return false;
     if (idx == 0) return true;
 
-    auto shadow_parent = [](const Node* n) -> const Node* {
-        const Node* p = n ? n->parent : nullptr;
+    auto shadow_parent = [shadow_host](const Node* n) -> const Node* {
+        if (!n) return nullptr;
+        if (shadow_host && n == shadow_host) return nullptr;
+        const Node* p = n->parent;
         if (p && p->shadow_host) return p->shadow_host;
         return p;
     };
@@ -1253,6 +1282,14 @@ bool matches_selector_in_shadow(const Node* node, const ComplexSelector& sel, co
                                 PseudoElement pe, std::string_view doc_hash) {
     if (sel.parts.empty()) return false;
     return match_from(node, sel, sel.parts.size() - 1, pe, shadow_host, doc_hash);
+}
+
+bool matches_slotted_selector(const Node* slotted_node, const Node* slot_node,
+                              const ComplexSelector& sel, const Node* shadow_host,
+                              std::string_view doc_hash) {
+    if (!slotted_node || !slotted_node->is_element() || !slot_node || sel.parts.empty()) return false;
+    if (sel.parts.back().pseudo_element != PseudoElement::Slotted) return false;
+    return match_from(slot_node, sel, sel.parts.size() - 1, PseudoElement::Slotted, shadow_host, doc_hash, slotted_node);
 }
 
 bool matches_selector_list(const Node* node, const std::vector<ComplexSelector>& sels, std::string_view doc_hash) {

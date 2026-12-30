@@ -6,6 +6,7 @@
 #include "abi/utf8.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstring>
 
@@ -60,7 +61,7 @@ inline void blend_span_solid(uint8_t* dst, int count, uint8_t sr, uint8_t sg, ui
         dst[0] = div255(sr_a + static_cast<uint32_t>(dst[0]) * inv);
         dst[1] = div255(sg_a + static_cast<uint32_t>(dst[1]) * inv);
         dst[2] = div255(sb_a + static_cast<uint32_t>(dst[2]) * inv);
-        dst[3] = 255;
+        dst[3] = static_cast<uint8_t>(a + div255(static_cast<uint32_t>(dst[3]) * inv + 127u));
     }
 }
 
@@ -75,7 +76,25 @@ inline void blend_px(uint8_t* dst, uint8_t sr, uint8_t sg, uint8_t sb, uint8_t s
     dst[0] = div255(static_cast<uint32_t>(sr) * a + static_cast<uint32_t>(dst[0]) * inv + 127u);
     dst[1] = div255(static_cast<uint32_t>(sg) * a + static_cast<uint32_t>(dst[1]) * inv + 127u);
     dst[2] = div255(static_cast<uint32_t>(sb) * a + static_cast<uint32_t>(dst[2]) * inv + 127u);
-    dst[3] = 255;
+    dst[3] = static_cast<uint8_t>(a + div255(static_cast<uint32_t>(dst[3]) * inv + 127u));
+}
+
+// Composite a premultiplied RGBA8 source pixel over a premultiplied/opaque RGBA8 destination pixel.
+inline void blend_premul_px(uint8_t* dst, uint8_t pr, uint8_t pg, uint8_t pb, uint8_t pa) {
+    if (pa == 0) return;
+    if (pa == 255) {
+        dst[0] = pr; dst[1] = pg; dst[2] = pb; dst[3] = 255;
+        return;
+    }
+    const uint32_t inv = 255u - static_cast<uint32_t>(pa);
+    const uint32_t r = static_cast<uint32_t>(pr) + div255(static_cast<uint32_t>(dst[0]) * inv + 127u);
+    const uint32_t g = static_cast<uint32_t>(pg) + div255(static_cast<uint32_t>(dst[1]) * inv + 127u);
+    const uint32_t b = static_cast<uint32_t>(pb) + div255(static_cast<uint32_t>(dst[2]) * inv + 127u);
+    const uint32_t a = static_cast<uint32_t>(pa) + div255(static_cast<uint32_t>(dst[3]) * inv + 127u);
+    dst[0] = static_cast<uint8_t>(r > 255u ? 255u : r);
+    dst[1] = static_cast<uint8_t>(g > 255u ? 255u : g);
+    dst[2] = static_cast<uint8_t>(b > 255u ? 255u : b);
+    dst[3] = static_cast<uint8_t>(a > 255u ? 255u : a);
 }
 
 inline void clear_rows(uint8_t* fb, int w, int y0, int y1, Color c) {
@@ -520,7 +539,7 @@ void draw_image(uint8_t* fb, int w, const IClip& clip, const std::vector<RClip>&
 
 void render_cmds(const std::vector<DrawCmd>& cmds, FontEngine& fonts,
                  uint8_t* fb, int w, int h, float shift_y, const IClip& initial_clip,
-                 float scale = 1.0f, float shift_x = 0.0f) {
+                 float scale = 1.0f, float shift_x = 0.0f, int transform_depth = 0) {
     if (cmds.empty() || w <= 0 || h <= 0) return;
     const bool scaled = (std::fabs(scale - 1.0f) > 1e-4f || std::fabs(shift_x) > 1e-4f);
 
@@ -531,7 +550,202 @@ void render_cmds(const std::vector<DrawCmd>& cmds, FontEngine& fonts,
     clips.push_back(initial_clip.intersect({0, 0, w, h}));
     clip_has_rc.push_back(false);
 
-    for (const auto& orig : cmds) {
+    for (size_t idx = 0; idx < cmds.size(); ++idx) {
+        const auto& orig = cmds[idx];
+        const IClip& c = clips.back();
+
+        if (orig.op == DrawOp::PushTransform) {
+            size_t end_idx = idx + 1;
+            int nested = 1;
+            while (end_idx < cmds.size() && nested > 0) {
+                if (cmds[end_idx].op == DrawOp::PushTransform) ++nested;
+                else if (cmds[end_idx].op == DrawOp::PopTransform) --nested;
+                if (nested > 0) ++end_idx;
+            }
+            if (c.empty() || transform_depth >= 8) {
+                idx = end_idx;
+                continue;
+            }
+            const float* m = orig.transform;
+            bool finite = true;
+            for (int k = 0; k < 6; ++k) if (!std::isfinite(m[k])) finite = false;
+            const float det = m[0] * m[3] - m[1] * m[2];
+            if (!finite || std::fabs(det) < 1e-6f) {
+                idx = end_idx;
+                continue;
+            }
+
+            // Compute exact pre-transform document-space bounding box of subtree
+            float min_x = 0.0f, min_y = 0.0f, max_x = 0.0f, max_y = 0.0f;
+            bool has_bounds = false;
+            auto expand_pt = [&](float px, float py) {
+                if (!has_bounds) { min_x = max_x = px; min_y = max_y = py; has_bounds = true; }
+                else {
+                    min_x = std::min(min_x, px); min_y = std::min(min_y, py);
+                    max_x = std::max(max_x, px); max_y = std::max(max_y, py);
+                }
+            };
+            auto expand_rect = [&](const Rect& r, const std::array<float, 6>& cm) {
+                if (r.w <= 0.0f && r.h <= 0.0f) return;
+                const float xs[2] = {r.x, r.x + r.w};
+                const float ys[2] = {r.y, r.y + r.h};
+                for (int ix = 0; ix < 2; ++ix)
+                    for (int iy = 0; iy < 2; ++iy)
+                        expand_pt(cm[0] * xs[ix] + cm[2] * ys[iy] + cm[4],
+                                  cm[1] * xs[ix] + cm[3] * ys[iy] + cm[5]);
+            };
+
+            std::vector<std::array<float, 6>> local_stack;
+            local_stack.push_back({1.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f});
+            if (!orig.rect.empty()) expand_rect(orig.rect, local_stack.back());
+            for (size_t k = idx + 1; k < end_idx; ++k) {
+                const auto& sc = cmds[k];
+                if (sc.op == DrawOp::PushTransform) {
+                    std::array<float, 6> nxt;
+                    ComputedStyle::mul_affine(local_stack.back().data(), sc.transform, nxt.data());
+                    local_stack.push_back(nxt);
+                } else if (sc.op == DrawOp::PopTransform) {
+                    if (local_stack.size() > 1) local_stack.pop_back();
+                } else if (sc.op == DrawOp::ShadowRect) {
+                    float pad = std::ceil(std::max(1.0f, sc.blur) * 1.5f);
+                    expand_rect({sc.rect.x - pad, sc.rect.y - pad, sc.rect.w + pad * 2.0f, sc.rect.h + pad * 2.0f}, local_stack.back());
+                } else if (sc.op == DrawOp::Text) {
+                    float py = std::max(8.0f, sc.font_size * 0.75f);
+                    float px = std::max(4.0f, sc.font_size * 0.5f);
+                    expand_rect({sc.rect.x - px, sc.rect.y - py, sc.rect.w + px * 2.0f, sc.rect.h + py * 2.0f}, local_stack.back());
+                } else if (sc.op == DrawOp::FillRect || sc.op == DrawOp::BorderRect || sc.op == DrawOp::Image) {
+                    expand_rect(sc.rect, local_stack.back());
+                }
+            }
+            if (!has_bounds) {
+                idx = end_idx;
+                continue;
+            }
+
+            min_x -= 2.0f; min_y -= 2.0f;
+            max_x += 2.0f; max_y += 2.0f;
+
+            // Compute post-transform destination AABB in framebuffer coordinates and early-cull
+            float dmin_x = 0.0f, dmin_y = 0.0f, dmax_x = 0.0f, dmax_y = 0.0f;
+            {
+                const float xs[2] = {min_x, max_x};
+                const float ys[2] = {min_y, max_y};
+                bool first = true;
+                for (int ix = 0; ix < 2; ++ix) {
+                    for (int iy = 0; iy < 2; ++iy) {
+                        float tx = (m[0] * xs[ix] + m[2] * ys[iy] + m[4]) * scale + shift_x;
+                        float ty = (m[1] * xs[ix] + m[3] * ys[iy] + m[5]) * scale + shift_y;
+                        if (first) { dmin_x = dmax_x = tx; dmin_y = dmax_y = ty; first = false; }
+                        else {
+                            dmin_x = std::min(dmin_x, tx); dmin_y = std::min(dmin_y, ty);
+                            dmax_x = std::max(dmax_x, tx); dmax_y = std::max(dmax_y, ty);
+                        }
+                    }
+                }
+            }
+            const int dst_x0 = std::max(c.x0, static_cast<int>(std::floor(dmin_x)));
+            const int dst_y0 = std::max(c.y0, static_cast<int>(std::floor(dmin_y)));
+            const int dst_x1 = std::min(c.x1, static_cast<int>(std::ceil(dmax_x)));
+            const int dst_y1 = std::min(c.y1, static_cast<int>(std::ceil(dmax_y)));
+            if (dst_x0 >= dst_x1 || dst_y0 >= dst_y1) {
+                idx = end_idx;
+                continue;
+            }
+
+            // Rasterize pre-transform subtree into clamped premultiplied RGBA8 offscreen surface
+            float raw_w = (max_x - min_x) * scale;
+            float raw_h = (max_y - min_y) * scale;
+            float s_eff = scale;
+            constexpr float kMaxOffDim = 2048.0f;
+            if (raw_w > kMaxOffDim || raw_h > kMaxOffDim) {
+                float shrink = std::min(kMaxOffDim / std::max(1.0f, raw_w),
+                                        kMaxOffDim / std::max(1.0f, raw_h));
+                s_eff = std::max(0.05f, scale * shrink);
+            }
+            const int off_x0 = static_cast<int>(std::floor(min_x * s_eff));
+            const int off_y0 = static_cast<int>(std::floor(min_y * s_eff));
+            const int off_x1 = static_cast<int>(std::ceil(max_x * s_eff));
+            const int off_y1 = static_cast<int>(std::ceil(max_y * s_eff));
+            const int off_w = std::clamp(off_x1 - off_x0, 1, 2048);
+            const int off_h = std::clamp(off_y1 - off_y0, 1, 2048);
+
+            std::vector<uint8_t> off_buf(static_cast<size_t>(off_w) * static_cast<size_t>(off_h) * 4, 0);
+            std::vector<DrawCmd> sub_cmds(cmds.begin() + static_cast<ptrdiff_t>(idx + 1),
+                                          cmds.begin() + static_cast<ptrdiff_t>(end_idx));
+            render_cmds(sub_cmds, fonts, off_buf.data(), off_w, off_h,
+                        -static_cast<float>(off_y0), {0, 0, off_w, off_h},
+                        s_eff, -static_cast<float>(off_x0), transform_depth + 1);
+
+            // Inverse-affine 16.16 fixed-point bilinear composite into destination surface
+            const double inv_det = 1.0 / static_cast<double>(det);
+            const double ia  =  static_cast<double>(m[3]) * inv_det;
+            const double ib  = -static_cast<double>(m[1]) * inv_det;
+            const double ic  = -static_cast<double>(m[2]) * inv_det;
+            const double id  =  static_cast<double>(m[0]) * inv_det;
+            const double itx = -(ia * m[4] + ic * m[5]);
+            const double ity = -(ib * m[4] + id * m[5]);
+            const double ratio = static_cast<double>(s_eff) / static_cast<double>(scale);
+            const int64_t du_dx_fp = static_cast<int64_t>(std::llround(ia * ratio * 65536.0));
+            const int64_t dv_dx_fp = static_cast<int64_t>(std::llround(ib * ratio * 65536.0));
+            const bool has_rclip = !rclips.empty();
+            static constexpr uint8_t kZeroPx[4] = {0, 0, 0, 0};
+
+            for (int y = dst_y0; y < dst_y1; ++y) {
+                const double x_doc_p = (static_cast<double>(dst_x0) + 0.5 - static_cast<double>(shift_x)) / static_cast<double>(scale);
+                const double y_doc_p = (static_cast<double>(y) + 0.5 - static_cast<double>(shift_y)) / static_cast<double>(scale);
+                const double u_start = (ia * x_doc_p + ic * y_doc_p + itx) * static_cast<double>(s_eff) - static_cast<double>(off_x0) - 0.5;
+                const double v_start = (ib * x_doc_p + id * y_doc_p + ity) * static_cast<double>(s_eff) - static_cast<double>(off_y0) - 0.5;
+                int64_t u_fp = static_cast<int64_t>(std::llround(u_start * 65536.0));
+                int64_t v_fp = static_cast<int64_t>(std::llround(v_start * 65536.0));
+                uint8_t* dst = fb + (static_cast<size_t>(y) * w + dst_x0) * 4;
+
+                for (int x = dst_x0; x < dst_x1; ++x, dst += 4, u_fp += du_dx_fp, v_fp += dv_dx_fp) {
+                    const int u0 = static_cast<int>(u_fp >> 16);
+                    const int v0 = static_cast<int>(v_fp >> 16);
+                    if (u0 < -1 || u0 >= off_w || v0 < -1 || v0 >= off_h) continue;
+                    const int u1 = u0 + 1;
+                    const int v1 = v0 + 1;
+                    const uint32_t wx1 = static_cast<uint32_t>(((u_fp & 0xFFFF) + 128) >> 8);
+                    const uint32_t wx0 = 256u - wx1;
+                    const uint32_t wy1 = static_cast<uint32_t>(((v_fp & 0xFFFF) + 128) >> 8);
+                    const uint32_t wy0 = 256u - wy1;
+                    const uint32_t w00 = wx0 * wy0;
+                    const uint32_t w10 = wx1 * wy0;
+                    const uint32_t w01 = wx0 * wy1;
+                    const uint32_t w11 = wx1 * wy1;
+                    auto sample = [&](int sx, int sy) -> const uint8_t* {
+                        if (sx < 0 || sx >= off_w || sy < 0 || sy >= off_h) return kZeroPx;
+                        return off_buf.data() + (static_cast<size_t>(sy) * off_w + static_cast<size_t>(sx)) * 4;
+                    };
+                    const uint8_t* p00 = sample(u0, v0);
+                    const uint8_t* p10 = sample(u1, v0);
+                    const uint8_t* p01 = sample(u0, v1);
+                    const uint8_t* p11 = sample(u1, v1);
+                    uint8_t pa = static_cast<uint8_t>((p00[3] * w00 + p10[3] * w10 + p01[3] * w01 + p11[3] * w11 + 32768u) >> 16);
+                    if (pa == 0) continue;
+                    uint8_t pr = static_cast<uint8_t>((p00[0] * w00 + p10[0] * w10 + p01[0] * w01 + p11[0] * w11 + 32768u) >> 16);
+                    uint8_t pg = static_cast<uint8_t>((p00[1] * w00 + p10[1] * w10 + p01[1] * w01 + p11[1] * w11 + 32768u) >> 16);
+                    uint8_t pb = static_cast<uint8_t>((p00[2] * w00 + p10[2] * w10 + p01[2] * w01 + p11[2] * w11 + 32768u) >> 16);
+                    if (has_rclip) {
+                        float cov = rclip_cov(x, y, rclips);
+                        if (cov <= 0.0f) continue;
+                        if (cov < 0.999f) {
+                            uint32_t c8 = clamp_u8(cov * 255.0f);
+                            pr = div255(static_cast<uint32_t>(pr) * c8 + 127u);
+                            pg = div255(static_cast<uint32_t>(pg) * c8 + 127u);
+                            pb = div255(static_cast<uint32_t>(pb) * c8 + 127u);
+                            pa = div255(static_cast<uint32_t>(pa) * c8 + 127u);
+                            if (pa == 0) continue;
+                        }
+                    }
+                    blend_premul_px(dst, pr, pg, pb, pa);
+                }
+            }
+            idx = end_idx;
+            continue;
+        }
+        if (orig.op == DrawOp::PopTransform) continue;
+
         DrawCmd scmd;
         const DrawCmd* pcmd = &orig;
         if (scaled && orig.op != DrawOp::PopClip) {
@@ -551,8 +765,10 @@ void render_cmds(const std::vector<DrawCmd>& cmds, FontEngine& fonts,
             pcmd = &scmd;
         }
         const DrawCmd& cmd = *pcmd;
-        const IClip& c = clips.back();
         switch (cmd.op) {
+        case DrawOp::PushTransform:
+        case DrawOp::PopTransform:
+            break;
         case DrawOp::PushClip: {
             IClip nc{static_cast<int>(std::floor(cmd.rect.x)),
                      static_cast<int>(std::floor(cmd.rect.y + shift_y)),

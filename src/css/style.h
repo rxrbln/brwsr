@@ -8,6 +8,7 @@
 #include "css/css.h"
 #include "html/dom.h"
 
+#include <cmath>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -120,6 +121,20 @@ struct CssGradient {
     std::vector<std::pair<float, Color>> stops;
 };
 
+struct TransformOp {
+    enum class Kind : uint8_t {
+        Translate,
+        Scale,
+        Rotate, // v[0] = radians
+        Skew,   // v[0] = ax radians, v[1] = ay radians
+        Matrix, // v[0..5] = [a, b, c, d, tx, ty]
+    };
+    Kind   kind = Kind::Translate;
+    Length tx = Length::px(0);
+    Length ty = Length::px(0);
+    float  v[6] = {1.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f};
+};
+
 struct ComputedStyle {
     Display   display = Display::Inline;
     Position  position = Position::Static;
@@ -180,6 +195,106 @@ struct ComputedStyle {
     float  scale_x = 1.0f;
     float  scale_y = 1.0f;
     float  rotate_deg = 0.0f;
+    std::vector<TransformOp> transforms;
+    Length transform_origin_x = Length::pct(50.0f);
+    Length transform_origin_y = Length::pct(50.0f);
+
+    static void mul_affine(const float a[6], const float b[6], float out[6]) {
+        float r[6];
+        r[0] = a[0] * b[0] + a[2] * b[1];
+        r[1] = a[1] * b[0] + a[3] * b[1];
+        r[2] = a[0] * b[2] + a[2] * b[3];
+        r[3] = a[1] * b[2] + a[3] * b[3];
+        r[4] = a[0] * b[4] + a[2] * b[5] + a[4];
+        r[5] = a[1] * b[4] + a[3] * b[5] + a[5];
+        for (int i = 0; i < 6; ++i) out[i] = r[i];
+    }
+
+    bool has_legacy_transform() const {
+        return translate_x.value != 0.0f || translate_x.calc_pct != 0.0f ||
+               translate_y.value != 0.0f || translate_y.calc_pct != 0.0f ||
+               std::fabs(scale_x - 1.0f) > 1e-4f || std::fabs(scale_y - 1.0f) > 1e-4f ||
+               std::fabs(rotate_deg) > 1e-3f;
+    }
+
+    bool has_any_transform() const {
+        return !transforms.empty() || has_legacy_transform();
+    }
+
+    static bool is_pure_translation(const float m[6]) {
+        return std::fabs(m[0] - 1.0f) <= 1e-4f && std::fabs(m[1]) <= 1e-4f &&
+               std::fabs(m[2]) <= 1e-4f && std::fabs(m[3] - 1.0f) <= 1e-4f;
+    }
+
+    // CSS Transforms L1: compute 2x3 page-space affine matrix [a, b, c, d, tx, ty]
+    // around (bx + origin_x, by + origin_y). Returns true if non-identity.
+    bool compute_transform_matrix(float bx, float by, float bw, float bh, float out_m[6]) const {
+        out_m[0] = 1.0f; out_m[1] = 0.0f;
+        out_m[2] = 0.0f; out_m[3] = 1.0f;
+        out_m[4] = 0.0f; out_m[5] = 0.0f;
+        if (!has_any_transform()) return false;
+
+        float t[6] = {1.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f};
+        if (has_legacy_transform()) {
+            float dx = translate_x.resolve(bw, font_size, 16.0f, bw, bh);
+            float dy = translate_y.resolve(bh, font_size, 16.0f, bw, bh);
+            if (dx != 0.0f || dy != 0.0f) {
+                float tr[6] = {1.0f, 0.0f, 0.0f, 1.0f, dx, dy};
+                mul_affine(t, tr, t);
+            }
+            if (std::fabs(rotate_deg) > 1e-4f) {
+                float rad = rotate_deg * 0.017453292519943295f;
+                float c = std::cos(rad), s = std::sin(rad);
+                float rm[6] = {c, s, -s, c, 0.0f, 0.0f};
+                mul_affine(t, rm, t);
+            }
+            if (std::fabs(scale_x - 1.0f) > 1e-4f || std::fabs(scale_y - 1.0f) > 1e-4f) {
+                float sm[6] = {scale_x, 0.0f, 0.0f, scale_y, 0.0f, 0.0f};
+                mul_affine(t, sm, t);
+            }
+        } else {
+            for (const auto& op : transforms) {
+                float step[6] = {1.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f};
+                switch (op.kind) {
+                case TransformOp::Kind::Translate:
+                    step[4] = op.tx.resolve(bw, font_size, 16.0f, bw, bh);
+                    step[5] = op.ty.resolve(bh, font_size, 16.0f, bw, bh);
+                    break;
+                case TransformOp::Kind::Scale:
+                    step[0] = op.v[0];
+                    step[3] = op.v[1];
+                    break;
+                case TransformOp::Kind::Rotate: {
+                    float c = std::cos(op.v[0]), s = std::sin(op.v[0]);
+                    step[0] = c; step[1] = s; step[2] = -s; step[3] = c;
+                    break;
+                }
+                case TransformOp::Kind::Skew:
+                    step[1] = std::tan(op.v[1]);
+                    step[2] = std::tan(op.v[0]);
+                    break;
+                case TransformOp::Kind::Matrix:
+                    for (int k = 0; k < 6; ++k) step[k] = op.v[k];
+                    break;
+                }
+                mul_affine(t, step, t);
+            }
+        }
+
+        float ox = transform_origin_x.resolve(bw, font_size, 16.0f, bw, bh);
+        float oy = transform_origin_y.resolve(bh, font_size, 16.0f, bw, bh);
+        float px = bx + ox;
+        float py = by + oy;
+        float pre[6]  = {1.0f, 0.0f, 0.0f, 1.0f,  px,  py};
+        float post[6] = {1.0f, 0.0f, 0.0f, 1.0f, -px, -py};
+        float tmp[6];
+        mul_affine(pre, t, tmp);
+        mul_affine(tmp, post, out_m);
+
+        return std::fabs(out_m[0] - 1.0f) > 1e-4f || std::fabs(out_m[1]) > 1e-4f ||
+               std::fabs(out_m[2]) > 1e-4f || std::fabs(out_m[3] - 1.0f) > 1e-4f ||
+               std::fabs(out_m[4]) > 1e-3f || std::fabs(out_m[5]) > 1e-3f;
+    }
 
     Color       background = Color::clear();
     std::string background_image; // resolved URL from background-image: url(...)

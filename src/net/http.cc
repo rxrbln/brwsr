@@ -12,7 +12,9 @@
 #include "common/decompress.h"
 
 #include <algorithm>
+#include <cerrno>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
 #include <netdb.h>
@@ -21,6 +23,7 @@
 #include <sys/time.h>
 #include <time.h>
 #include <unistd.h>
+#include <unordered_set>
 
 #ifndef BRWSR_KRNL
 #include <atomic>
@@ -223,6 +226,278 @@ int64_t monotonic_ms() {
     return static_cast<int64_t>(ts.tv_sec) * 1000 + static_cast<int64_t>(ts.tv_nsec / 1000000);
 }
 
+#ifndef BRWSR_KRNL
+thread_local int64_t g_active_request_deadline_ms = 0;
+#else
+int64_t g_active_request_deadline_ms = 0;
+#endif
+
+struct ScopedRequestDeadline {
+    int64_t prev = 0;
+    explicit ScopedRequestDeadline(int64_t deadline_ms) {
+        prev = g_active_request_deadline_ms;
+        if (g_active_request_deadline_ms == 0 || (deadline_ms > 0 && deadline_ms < g_active_request_deadline_ms)) {
+            g_active_request_deadline_ms = deadline_ms;
+        }
+    }
+    ~ScopedRequestDeadline() {
+        g_active_request_deadline_ms = prev;
+    }
+};
+
+struct H2ConnState {
+    uint32_t next_stream_id = 1;
+    uint32_t pending_window_conn = 0;
+    bool preface_sent = false;
+    HpackCodec enc;
+    HpackCodec dec;
+};
+
+bool read_exact_h2(const H2ReadFn& read_fn, uint8_t* dst, size_t n) {
+    size_t got = 0;
+    while (got < n) {
+        ssize_t r = read_fn(dst + got, n - got);
+        if (r <= 0) return false;
+        got += static_cast<size_t>(r);
+    }
+    return true;
+}
+
+H2ExchangeResult h2_perform_stream(H2ConnState& conn,
+                                   const H2HeaderList& req_headers,
+                                   const uint8_t* req_body, size_t req_body_len,
+                                   const H2ReadFn& read_fn, const H2WriteFn& write_fn,
+                                   bool& out_can_reuse) {
+    out_can_reuse = false;
+    H2ExchangeResult res;
+    if (!read_fn || !write_fn) {
+        res.error = "Invalid HTTP/2 transport";
+        return res;
+    }
+
+    // 1. Send client connection preface + initial SETTINGS + connection WINDOW_UPDATE once per connection
+    if (!conn.preface_sent) {
+        if (!write_fn(reinterpret_cast<const uint8_t*>(kHttp2ClientPreface.data()), kHttp2ClientPreface.size())) {
+            res.error = "Failed to send HTTP/2 preface";
+            return res;
+        }
+        H2Frame cli_settings;
+        cli_settings.type = H2FrameType::Settings;
+        cli_settings.payload.resize(12);
+        abi::wr_be16(cli_settings.payload.data() + 0, 0x0002u);
+        abi::wr_be32(cli_settings.payload.data() + 2, 0u);
+        abi::wr_be16(cli_settings.payload.data() + 6, 0x0004u);
+        abi::wr_be32(cli_settings.payload.data() + 8, 1048576u);
+        auto sf = h2_encode_frame(cli_settings);
+        if (!write_fn(sf.data(), sf.size())) {
+            res.error = "Failed to send HTTP/2 SETTINGS";
+            return res;
+        }
+        H2Frame cwu;
+        cwu.type = H2FrameType::WindowUpdate;
+        cwu.stream_id = 0;
+        cwu.payload.resize(4);
+        abi::wr_be32(cwu.payload.data(), 1048576u - 65535u);
+        auto cwuf = h2_encode_frame(cwu);
+        if (!write_fn(cwuf.data(), cwuf.size())) {
+            res.error = "Failed to send HTTP/2 WINDOW_UPDATE";
+            return res;
+        }
+        conn.preface_sent = true;
+    }
+
+    // 2. Encode and send HEADERS on next odd client stream ID (+ optional DATA)
+    const uint32_t sid = conn.next_stream_id;
+    conn.next_stream_id += 2;
+
+    H2Frame hdr_frame;
+    hdr_frame.type = H2FrameType::Headers;
+    hdr_frame.stream_id = sid;
+    hdr_frame.flags = h2_flags::kEndHeaders | (req_body_len == 0 ? h2_flags::kEndStream : 0);
+    conn.enc.encode(req_headers, hdr_frame.payload);
+    auto hf = h2_encode_frame(hdr_frame);
+    if (!write_fn(hf.data(), hf.size())) {
+        res.error = "Failed to send HTTP/2 HEADERS";
+        return res;
+    }
+    if (req_body && req_body_len > 0) {
+        size_t off = 0;
+        while (off < req_body_len) {
+            size_t chunk = std::min<size_t>(req_body_len - off, 16384u);
+            H2Frame df;
+            df.type = H2FrameType::Data;
+            df.stream_id = sid;
+            df.flags = (off + chunk == req_body_len) ? h2_flags::kEndStream : 0;
+            df.payload.assign(req_body + off, req_body + off + chunk);
+            auto enc_df = h2_encode_frame(df);
+            if (!write_fn(enc_df.data(), enc_df.size())) {
+                res.error = "Failed to send HTTP/2 DATA";
+                return res;
+            }
+            off += chunk;
+        }
+    }
+
+    // 3. Receive frames until stream `sid` END_STREAM (or error / GOAWAY / size cap)
+    constexpr size_t kMaxH2BodyBytes = 24u << 20;
+    std::vector<uint8_t> hdr_block;
+    bool stream_ended = false;
+    bool saw_goaway = false;
+    bool truncated = false;
+    uint32_t pending_window_stream = 0;
+
+    while (!stream_ended) {
+        uint8_t fh[9];
+        if (!read_exact_h2(read_fn, fh, 9)) {
+            if (res.status == 0) res.error = "Unexpected EOF in HTTP/2 stream";
+            break;
+        }
+        const uint32_t plen = (static_cast<uint32_t>(fh[0]) << 16) |
+                              (static_cast<uint32_t>(fh[1]) << 8) |
+                              static_cast<uint32_t>(fh[2]);
+        if (plen > (16u << 20)) {
+            res.error = "HTTP/2 frame too large";
+            break;
+        }
+        H2Frame f;
+        f.type = static_cast<H2FrameType>(fh[3]);
+        f.flags = fh[4];
+        f.stream_id = abi::rd_be32(fh + 5) & 0x7FFFFFFFu;
+        f.payload.resize(plen);
+        if (plen > 0 && !read_exact_h2(read_fn, f.payload.data(), plen)) {
+            res.error = "Truncated HTTP/2 frame payload";
+            break;
+        }
+
+        if (f.type == H2FrameType::Settings) {
+            if ((f.flags & h2_flags::kAck) == 0) {
+                for (size_t off = 0; off + 6 <= f.payload.size(); off += 6) {
+                    uint16_t set_id = abi::rd_be16(f.payload.data() + off);
+                    uint32_t sval = abi::rd_be32(f.payload.data() + off + 2);
+                    if (set_id == 0x0001u) conn.enc.set_max_table_size(std::min<size_t>(sval, 65536u));
+                }
+                H2Frame ack;
+                ack.type = H2FrameType::Settings;
+                ack.flags = h2_flags::kAck;
+                auto af = h2_encode_frame(ack);
+                if (!write_fn(af.data(), af.size())) { saw_goaway = true; break; }
+            }
+        } else if (f.type == H2FrameType::Ping) {
+            if ((f.flags & h2_flags::kAck) == 0 && f.payload.size() == 8) {
+                H2Frame pong = f;
+                pong.flags = h2_flags::kAck;
+                auto pf = h2_encode_frame(pong);
+                if (!write_fn(pf.data(), pf.size())) { saw_goaway = true; break; }
+            }
+        } else if (f.type == H2FrameType::GoAway) {
+            saw_goaway = true;
+            if (res.status == 0) res.error = "HTTP/2 GOAWAY";
+            break;
+        } else if (f.stream_id == sid) {
+            if (f.type == H2FrameType::RstStream) {
+                res.error = "HTTP/2 RST_STREAM";
+                break;
+            } else if (f.type == H2FrameType::Headers || f.type == H2FrameType::Continuation) {
+                size_t start = 0;
+                size_t end = f.payload.size();
+                if (f.type == H2FrameType::Headers) {
+                    uint8_t pad = 0;
+                    if (f.flags & h2_flags::kPadded) {
+                        if (start < end) pad = f.payload[start++];
+                    }
+                    if (f.flags & h2_flags::kPriority) {
+                        start = (start + 5 <= end) ? (start + 5) : end;
+                    }
+                    if (pad <= end - start) end -= pad;
+                    else end = start;
+                }
+                if (start < end) {
+                    hdr_block.insert(hdr_block.end(),
+                                     f.payload.begin() + static_cast<ptrdiff_t>(start),
+                                     f.payload.begin() + static_cast<ptrdiff_t>(end));
+                }
+                if (f.flags & h2_flags::kEndHeaders) {
+                    H2HeaderList decoded;
+                    if (!conn.dec.decode(hdr_block.data(), hdr_block.size(), decoded)) {
+                        res.error = "HPACK decode failed";
+                        break;
+                    }
+                    if (res.status >= 100 && res.status < 200) {
+                        res.status = 0;
+                        res.headers.clear();
+                    }
+                    for (auto& kv : decoded) {
+                        if (kv.first == ":status") {
+                            res.status = std::atoi(kv.second.c_str());
+                        } else {
+                            res.headers.push_back(std::move(kv));
+                        }
+                    }
+                    hdr_block.clear();
+                }
+                if (f.flags & h2_flags::kEndStream) stream_ended = true;
+            } else if (f.type == H2FrameType::Data) {
+                size_t start = 0;
+                size_t end = f.payload.size();
+                if (f.flags & h2_flags::kPadded) {
+                    uint8_t pad = (start < end) ? f.payload[start++] : 0;
+                    if (pad <= end - start) end -= pad;
+                    else end = start;
+                }
+                if (start < end) {
+                    size_t n = end - start;
+                    if (res.body.size() + n > kMaxH2BodyBytes) {
+                        size_t take = kMaxH2BodyBytes - res.body.size();
+                        if (take > 0) {
+                            res.body.insert(res.body.end(),
+                                            f.payload.begin() + static_cast<ptrdiff_t>(start),
+                                            f.payload.begin() + static_cast<ptrdiff_t>(start + take));
+                        }
+                        truncated = true;
+                        break;
+                    }
+                    res.body.insert(res.body.end(),
+                                    f.payload.begin() + static_cast<ptrdiff_t>(start),
+                                    f.payload.begin() + static_cast<ptrdiff_t>(end));
+                }
+                // RFC 9113 §6.9: flow control counts full DATA frame payload (including padding)
+                if (plen > 0) {
+                    conn.pending_window_conn += plen;
+                    pending_window_stream += plen;
+                    if (conn.pending_window_conn >= 65536u) {
+                        H2Frame wu;
+                        wu.type = H2FrameType::WindowUpdate;
+                        wu.stream_id = 0;
+                        wu.payload.resize(4);
+                        abi::wr_be32(wu.payload.data(), conn.pending_window_conn);
+                        auto w0 = h2_encode_frame(wu);
+                        if (!write_fn(w0.data(), w0.size())) { saw_goaway = true; break; }
+                        conn.pending_window_conn = 0;
+                    }
+                    if (pending_window_stream >= 65536u && (f.flags & h2_flags::kEndStream) == 0) {
+                        H2Frame wu;
+                        wu.type = H2FrameType::WindowUpdate;
+                        wu.stream_id = sid;
+                        wu.payload.resize(4);
+                        abi::wr_be32(wu.payload.data(), pending_window_stream);
+                        auto w1 = h2_encode_frame(wu);
+                        if (!write_fn(w1.data(), w1.size())) { saw_goaway = true; break; }
+                        pending_window_stream = 0;
+                    }
+                }
+                if (f.flags & h2_flags::kEndStream) stream_ended = true;
+            }
+        } else if (f.type == H2FrameType::Headers || f.type == H2FrameType::Continuation || f.type == H2FrameType::PushPromise) {
+            // Unexpected header block on another stream could desync HPACK state; do not reuse
+            saw_goaway = true;
+        }
+    }
+
+    out_can_reuse = stream_ended && res.error.empty() && !saw_goaway && !truncated &&
+                    hdr_block.empty() && conn.next_stream_id < 199u;
+    return res;
+}
+
 void set_sock_timeout_ms(int fd, int ms) {
     if (fd < 0) return;
 #if defined(SO_RCVTIMEO) && defined(SO_SNDTIMEO)
@@ -313,20 +588,30 @@ struct HttpClient::ConnPool {
         std::string origin_key;
         int fd = -1;
         std::unique_ptr<TlsStream> tls;
+        std::unique_ptr<H2ConnState> h2;
         int64_t last_used_ms = 0;
     };
 
-    static constexpr size_t kMaxTotal = 16;
-    static constexpr size_t kMaxPerOrigin = 4;
+    static constexpr size_t kMaxTotal = 24;
+    static constexpr size_t kMaxPerOrigin = 8;
     static constexpr int64_t kIdleTtlMs = 25000;
+    static constexpr int64_t kFailTtlMs = 15000;
 
     std::vector<Entry> conns;
+    std::unordered_map<std::string, int64_t> failed_origins;
+    std::unordered_set<std::string> known_good_origins;
 #ifndef BRWSR_KRNL
     std::mutex mu;
 #endif
 
+    static bool is_local_host(std::string_view host) {
+        return ascii_ieq(host, "localhost") || host == "127.0.0.1" || host == "::1" || host == "0.0.0.0";
+    }
+
     static void close_entry(Entry& e) {
+        if (e.fd >= 0) set_sock_timeout_ms(e.fd, 100);
         if (e.tls) { e.tls->close(); e.tls.reset(); }
+        e.h2.reset();
         if (e.fd >= 0) { ::close(e.fd); e.fd = -1; }
     }
 
@@ -335,7 +620,48 @@ struct HttpClient::ConnPool {
         conns.clear();
     }
 
-    bool acquire(const std::string& origin, int& out_fd, std::unique_ptr<TlsStream>& out_tls) {
+    bool is_recently_failed(const std::string& origin) {
+#ifndef BRWSR_KRNL
+        std::lock_guard<std::mutex> lk(mu);
+#endif
+        auto it = failed_origins.find(origin);
+        if (it == failed_origins.end()) return false;
+        if (monotonic_ms() >= it->second) {
+            failed_origins.erase(it);
+            return false;
+        }
+        return true;
+    }
+
+    void mark_succeeded(const std::string& origin) {
+#ifndef BRWSR_KRNL
+        std::lock_guard<std::mutex> lk(mu);
+#endif
+        failed_origins.erase(origin);
+        if (known_good_origins.size() > 512) known_good_origins.clear();
+        known_good_origins.insert(origin);
+    }
+
+    void mark_failed(const std::string& origin, std::string_view host) {
+        if (is_local_host(host)) return;
+#ifndef BRWSR_KRNL
+        std::lock_guard<std::mutex> lk(mu);
+#endif
+        if (known_good_origins.count(origin)) return;
+        if (failed_origins.size() > 256) failed_origins.clear();
+        failed_origins[origin] = monotonic_ms() + kFailTtlMs;
+    }
+
+    void clear_failed() {
+#ifndef BRWSR_KRNL
+        std::lock_guard<std::mutex> lk(mu);
+#endif
+        failed_origins.clear();
+        known_good_origins.clear();
+    }
+
+    bool acquire(const std::string& origin, int& out_fd, std::unique_ptr<TlsStream>& out_tls,
+                 std::unique_ptr<H2ConnState>& out_h2) {
 #ifndef BRWSR_KRNL
         std::lock_guard<std::mutex> lk(mu);
 #endif
@@ -357,21 +683,35 @@ struct HttpClient::ConnPool {
 #ifndef BRWSR_KRNL
             struct pollfd pfd{e.fd, POLLIN | POLLERR | POLLHUP, 0};
             int pr = ::poll(&pfd, 1, 0);
-            if (pr != 0) {
-                // Socket has unexpected readable data, EOF (FIN), or error; discard
+            if (pr < 0 || (pfd.revents & (POLLERR | POLLHUP | POLLNVAL))) {
                 close_entry(e);
                 continue;
+            }
+            if (pr > 0 && (pfd.revents & POLLIN)) {
+                if (!e.h2) {
+                    // HTTP/1.1 keep-alive socket has unexpected readable data or EOF (FIN); discard
+                    close_entry(e);
+                    continue;
+                }
+                uint8_t peek_b = 0;
+                ssize_t pk = ::recv(e.fd, &peek_b, 1, MSG_PEEK | MSG_DONTWAIT);
+                if (pk <= 0) {
+                    close_entry(e);
+                    continue;
+                }
             }
 #endif
             out_fd = e.fd;
             out_tls = std::move(e.tls);
+            out_h2 = std::move(e.h2);
             e.fd = -1;
             return true;
         }
         return false;
     }
 
-    void release(const std::string& origin, int fd, std::unique_ptr<TlsStream> tls) {
+    void release(const std::string& origin, int fd, std::unique_ptr<TlsStream> tls,
+                 std::unique_ptr<H2ConnState> h2 = nullptr) {
         if (fd < 0) {
             if (tls) tls->close();
             return;
@@ -400,6 +740,7 @@ struct HttpClient::ConnPool {
         e.origin_key = origin;
         e.fd = fd;
         e.tls = std::move(tls);
+        e.h2 = std::move(h2);
         e.last_used_ms = monotonic_ms();
         conns.push_back(std::move(e));
     }
@@ -428,6 +769,7 @@ void HttpClient::clear_cache() {
     std::lock_guard<std::mutex> lk(_cache_mu);
 #endif
     _cache.clear();
+    if (_pool) _pool->clear_failed();
 }
 
 #ifndef BRWSR_KRNL
@@ -651,6 +993,7 @@ std::unordered_map<std::string, HttpResponse> HttpClient::fetch_batch(const std:
     }
     if (todo.empty()) return out;
 
+    const int64_t batch_deadline_ms = monotonic_ms() + 8000;
 #ifndef BRWSR_KRNL
     int nthreads = std::min(std::max(1, max_concurrency), static_cast<int>(todo.size()));
     if (nthreads > 1) {
@@ -658,8 +1001,11 @@ std::unordered_map<std::string, HttpResponse> HttpClient::fetch_batch(const std:
         std::mutex out_mu;
         auto worker = [&]() {
             for (;;) {
+                const int64_t now = monotonic_ms();
+                if (now >= batch_deadline_ms) break;
                 size_t i = next_idx.fetch_add(1);
                 if (i >= todo.size()) break;
+                ScopedRequestDeadline dg(std::min(now + 7000, batch_deadline_ms));
                 HttpResponse r = fetch_uncached(todo[i], 6, xhr);
                 std::string key = todo[i].str();
                 std::string ckey = xhr ? ("xhr:" + key) : key;
@@ -681,6 +1027,9 @@ std::unordered_map<std::string, HttpResponse> HttpClient::fetch_batch(const std:
     (void)max_concurrency;
 #endif
     for (const auto& u : todo) {
+        const int64_t now = monotonic_ms();
+        if (now >= batch_deadline_ms) break;
+        ScopedRequestDeadline dg(std::min(now + 7000, batch_deadline_ms));
         HttpResponse r = fetch_uncached(u, 6, xhr);
         std::string key = u.str();
         std::string ckey = xhr ? ("xhr:" + key) : key;
@@ -791,9 +1140,19 @@ HttpResponse HttpClient::fetch_http(const Url& url, int redirects_left, bool xhr
     HttpResponse r;
     r.final_url = url;
 
-    const int64_t req_deadline_ms = monotonic_ms() + 12000;
+    ScopedRequestDeadline req_guard(monotonic_ms() + 9000);
+    const int64_t req_deadline_ms = g_active_request_deadline_ms;
     auto remaining_ms = [&]() -> int {
         return static_cast<int>(req_deadline_ms - monotonic_ms());
+    };
+    int last_sock_to = -1;
+    auto sync_sock_timeout = [&](int sock_fd, int cap_ms) {
+        int rem = remaining_ms();
+        int want = std::max(1, std::min(rem, cap_ms));
+        if (last_sock_to < 0 || want < last_sock_to - 200 || want > last_sock_to + 500) {
+            set_sock_timeout_ms(sock_fd, want);
+            last_sock_to = want;
+        }
     };
 
     const bool use_tls = (url.scheme == "https");
@@ -809,34 +1168,63 @@ HttpResponse HttpClient::fetch_http(const Url& url, int redirects_left, bool xhr
 
     int fd = -1;
     std::unique_ptr<TlsStream> tls;
+    std::unique_ptr<H2ConnState> h2;
     bool reused_conn = false;
 
-    auto open_fresh = [&]() -> bool {
+    auto close_conn = [&]() {
+        if (fd >= 0) set_sock_timeout_ms(fd, 100);
         if (tls) { tls->close(); tls.reset(); }
+        h2.reset();
         if (fd >= 0) { ::close(fd); fd = -1; }
+        last_sock_to = -1;
+    };
+
+    auto open_fresh = [&](bool allow_h2 = true) -> bool {
+        close_conn();
         reused_conn = false;
         r.error.clear();
-        fd = connect_tcp(url.host, port, r.error, 5000);
-        if (fd < 0) return false;
+        if (_pool && _pool->is_recently_failed(origin_key)) {
+            r.error = "Origin recently unreachable: " + origin_key;
+            return false;
+        }
+        int rem = remaining_ms();
+        if (rem <= 0) { r.error = "HTTP request timed out"; return false; }
+        const int conn_to = std::min(rem, 5000);
+        fd = connect_tcp(url.host, port, r.error, conn_to);
+        if (fd < 0) {
+            if (_pool && (conn_to >= 2000 || r.error.find("DNS") != std::string::npos))
+                _pool->mark_failed(origin_key, url.host);
+            return false;
+        }
         if (use_tls) {
-            int rem = remaining_ms();
-            if (rem <= 0) { r.error = "HTTP request timed out"; ::close(fd); fd = -1; return false; }
-            set_sock_timeout_ms(fd, std::min(rem, 5000));
+            rem = remaining_ms();
+            if (rem <= 0) { r.error = "HTTP request timed out"; close_conn(); return false; }
+            const int tls_to = std::min(rem, 4500);
+            set_sock_timeout_ms(fd, tls_to);
+            last_sock_to = tls_to;
             tls = std::make_unique<TlsStream>();
-            if (!tls->connect(fd, url.host, r.error, true)) {
-                tls.reset();
-                ::close(fd);
-                fd = -1;
+            if (!tls->connect(fd, url.host, r.error, allow_h2)) {
+                if (_pool && tls_to >= 2000) _pool->mark_failed(origin_key, url.host);
+                close_conn();
                 return false;
             }
+            if (tls->negotiated_alpn() == "h2") {
+                h2 = std::make_unique<H2ConnState>();
+            }
         }
+        if (_pool) _pool->mark_succeeded(origin_key);
         return true;
     };
 
-    if (_pool && _pool->acquire(origin_key, fd, tls)) {
+    if (_pool && _pool->acquire(origin_key, fd, tls, h2)) {
         reused_conn = true;
         int rem = remaining_ms();
-        if (rem > 0) set_sock_timeout_ms(fd, std::min(rem, 5000));
+        if (rem <= 0) {
+            close_conn();
+            r.error = "HTTP request timed out";
+            return r;
+        }
+        sync_sock_timeout(fd, 5000);
     } else if (!open_fresh()) {
         return r;
     }
@@ -897,67 +1285,85 @@ HttpResponse HttpClient::fetch_http(const Url& url, int redirects_left, bool xhr
         }
         if (!req_body.empty() && !has_ct) h2hdrs.emplace_back("content-type", "text/plain;charset=UTF-8");
 
-        auto h2res = h2_perform_request(
-            h2hdrs,
-            reinterpret_cast<const uint8_t*>(req_body.data()), req_body.size(),
-            [&](uint8_t* dst, size_t n) -> ssize_t {
-                int rem = remaining_ms();
-                if (rem <= 0) return -1;
-                if (rem < 5000) set_sock_timeout_ms(fd, rem);
-                return tls->read(dst, n);
-            },
-            [&](const uint8_t* src, size_t n) -> bool {
-                size_t sent = 0;
-                while (sent < n) {
-                    int rem = remaining_ms();
-                    if (rem <= 0) return false;
-                    if (rem < 5000) set_sock_timeout_ms(fd, rem);
-                    ssize_t w = tls->write(src + sent, n - sent);
-                    if (w <= 0) return false;
-                    sent += static_cast<size_t>(w);
-                }
-                return true;
-            });
-        tls->close();
-        tls.reset();
-        ::close(fd);
-        if (!h2res.error.empty()) { r.error = std::move(h2res.error); return r; }
-        r.status = h2res.status;
-        for (const auto& kv : h2res.headers) {
-            std::string key = ascii_lower(kv.first);
-            if (key == "set-cookie") {
-                std::string_view pair = trim_view(std::string_view(kv.second).substr(0, kv.second.find(';')));
-                size_t eq = pair.find('=');
-                if (eq != std::string_view::npos && eq > 0) {
-                    std::string ck = trim(pair.substr(0, eq));
-                    std::string cv = trim(pair.substr(eq + 1));
+        H2ExchangeResult h2res;
+        bool can_reuse_h2 = false;
+        bool completed_as_h2 = false;
+        for (int attempt = 0; attempt < 2; ++attempt) {
+            if (!h2) h2 = std::make_unique<H2ConnState>();
+            can_reuse_h2 = false;
+            h2res = h2_perform_stream(
+                *h2, h2hdrs,
+                reinterpret_cast<const uint8_t*>(req_body.data()), req_body.size(),
+                [&](uint8_t* dst, size_t n) -> ssize_t {
+                    if (remaining_ms() <= 0) return -1;
+                    sync_sock_timeout(fd, 5000);
+                    return tls->read(dst, n);
+                },
+                [&](const uint8_t* src, size_t n) -> bool {
+                    size_t sent = 0;
+                    while (sent < n) {
+                        if (remaining_ms() <= 0) return false;
+                        sync_sock_timeout(fd, 4500);
+                        ssize_t w = tls->write(src + sent, n - sent);
+                        if (w <= 0) return false;
+                        sent += static_cast<size_t>(w);
+                    }
+                    return true;
+                },
+                can_reuse_h2);
+            if (!h2res.error.empty() && h2res.status == 0 && reused_conn && idempotent && attempt == 0 && open_fresh()) {
+                if (use_tls && tls && tls->negotiated_alpn() == "h2") continue;
+                // Fresh connection fell back to HTTP/1.1; proceed to HTTP/1.1 path below
+                break;
+            }
+            completed_as_h2 = true;
+            break;
+        }
+        if (completed_as_h2) {
+            if (can_reuse_h2 && _pool) {
+                _pool->release(origin_key, fd, std::move(tls), std::move(h2));
+                fd = -1;
+            } else {
+                close_conn();
+            }
+            if (!h2res.error.empty()) { r.error = std::move(h2res.error); return r; }
+            r.status = h2res.status;
+            for (const auto& kv : h2res.headers) {
+                std::string key = ascii_lower(kv.first);
+                if (key == "set-cookie") {
+                    std::string_view pair = trim_view(std::string_view(kv.second).substr(0, kv.second.find(';')));
+                    size_t eq = pair.find('=');
+                    if (eq != std::string_view::npos && eq > 0) {
+                        std::string ck = trim(pair.substr(0, eq));
+                        std::string cv = trim(pair.substr(eq + 1));
 #ifndef BRWSR_KRNL
-                    std::lock_guard<std::mutex> lk(_cookie_mu);
+                        std::lock_guard<std::mutex> lk(_cookie_mu);
 #endif
-                    _cookies[ascii_lower(url.host)][std::move(ck)] = std::move(cv);
+                        _cookies[ascii_lower(url.host)][std::move(ck)] = std::move(cv);
+                    }
+                }
+                r.headers[key] = kv.second;
+            }
+            if ((r.status == 301 || r.status == 302 || r.status == 303 || r.status == 307 || r.status == 308) &&
+                redirects_left > 0) {
+                auto it = r.headers.find("location");
+                if (it != r.headers.end() && !it->second.empty()) {
+                    Url next = Url::resolve(url, it->second);
+                    if (next.valid) {
+                        return follow_redirect(url, r.status, it->second, redirects_left, xhr, meth, extra_headers, req_body);
+                    }
                 }
             }
-            r.headers[key] = kv.second;
-        }
-        if ((r.status == 301 || r.status == 302 || r.status == 303 || r.status == 307 || r.status == 308) &&
-            redirects_left > 0) {
-            auto it = r.headers.find("location");
-            if (it != r.headers.end() && !it->second.empty()) {
-                Url next = Url::resolve(url, it->second);
-                if (next.valid) {
-                    return follow_redirect(url, r.status, it->second, redirects_left, xhr, meth, extra_headers, req_body);
-                }
+            auto ct = r.headers.find("content-type");
+            if (ct != r.headers.end()) r.content_type = ct->second;
+            std::vector<uint8_t> decoded = std::move(h2res.body);
+            auto ce = r.headers.find("content-encoding");
+            if (ce != r.headers.end()) {
+                decompress_body(ce->second, decoded);
             }
+            r.body = std::move(decoded);
+            return r;
         }
-        auto ct = r.headers.find("content-type");
-        if (ct != r.headers.end()) r.content_type = ct->second;
-        std::vector<uint8_t> decoded = std::move(h2res.body);
-        auto ce = r.headers.find("content-encoding");
-        if (ce != r.headers.end()) {
-            decompress_body(ce->second, decoded);
-        }
-        r.body = std::move(decoded);
-        return r;
     }
 
     bool has_accept = false, has_ct = false, has_cookie = false, has_ua = false;
@@ -1033,6 +1439,8 @@ HttpResponse HttpClient::fetch_http(const Url& url, int redirects_left, bool xhr
         size_t sent = 0;
         bool send_ok = true;
         while (sent < req.size()) {
+            if (remaining_ms() <= 0) { send_ok = false; break; }
+            sync_sock_timeout(fd, 4500);
             ssize_t w = (use_tls && tls)
                 ? tls->write(reinterpret_cast<const uint8_t*>(req.data() + sent), req.size() - sent)
                 : ::send(fd, req.data() + sent, req.size() - sent, 0);
@@ -1043,10 +1451,9 @@ HttpResponse HttpClient::fetch_http(const Url& url, int redirects_left, bool xhr
             sent += static_cast<size_t>(w);
         }
         if (!send_ok) {
-            if (reused_conn && idempotent && attempt == 0 && open_fresh()) continue;
-            r.error = "HTTP send failed";
-            if (tls) { tls->close(); tls.reset(); }
-            if (fd >= 0) ::close(fd);
+            if (reused_conn && idempotent && attempt == 0 && open_fresh(false)) continue;
+            r.error = (remaining_ms() <= 0) ? "HTTP request timed out" : "HTTP send failed";
+            close_conn();
             return r;
         }
 
@@ -1063,9 +1470,8 @@ HttpResponse HttpClient::fetch_http(const Url& url, int redirects_left, bool xhr
         size_t hdr_scan_from = 0;
 
         for (;;) {
-            int rem = remaining_ms();
-            if (rem <= 0) { saw_eof = true; break; }
-            if (rem < 5000) set_sock_timeout_ms(fd, rem);
+            if (remaining_ms() <= 0) { saw_eof = true; break; }
+            sync_sock_timeout(fd, 5000);
             ssize_t n = (use_tls && tls) ? tls->read(buf, sizeof(buf)) : ::recv(fd, buf, sizeof(buf), 0);
             if (n <= 0) { saw_eof = true; break; }
             raw.insert(raw.end(), buf, buf + n);
@@ -1133,7 +1539,7 @@ HttpResponse HttpClient::fetch_http(const Url& url, int redirects_left, bool xhr
         }
 
         // Transparently retry once if a pooled keep-alive socket closed cleanly before any response bytes
-        if (raw.empty() && reused_conn && idempotent && attempt == 0 && open_fresh()) {
+        if (raw.empty() && reused_conn && idempotent && attempt == 0 && open_fresh(false)) {
             continue;
         }
         break;
@@ -1147,12 +1553,11 @@ HttpResponse HttpClient::fetch_http(const Url& url, int redirects_left, bool xhr
         _pool->release(origin_key, fd, std::move(tls));
         fd = -1;
     } else {
-        if (tls) { tls->close(); tls.reset(); }
-        if (fd >= 0) { ::close(fd); fd = -1; }
+        close_conn();
     }
 
     if (hdr_end == std::string::npos) {
-        r.error = "Malformed HTTP response";
+        r.error = (remaining_ms() <= 0) ? "HTTP request timed out" : "Malformed HTTP response";
         return r;
     }
 

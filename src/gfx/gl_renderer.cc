@@ -6,6 +6,7 @@
 #include "abi/utf8.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstring>
 #include <unordered_map>
@@ -47,6 +48,27 @@ struct GlVert {
 struct GlBatch {
     std::vector<GlVert> verts;
     GLuint cur_tex = 0;
+    bool   has_xform = false;
+    float  xform[6] = {1.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f};
+
+    void set_transform(const float m[6]) {
+        for (int i = 0; i < 6; ++i) xform[i] = m[i];
+        has_xform = true;
+    }
+
+    void clear_transform() {
+        xform[0] = 1.0f; xform[1] = 0.0f;
+        xform[2] = 0.0f; xform[3] = 1.0f;
+        xform[4] = 0.0f; xform[5] = 0.0f;
+        has_xform = false;
+    }
+
+    void map_pt(float& x, float& y) const {
+        if (!has_xform) return;
+        float nx = xform[0] * x + xform[2] * y + xform[4];
+        float ny = xform[1] * x + xform[3] * y + xform[5];
+        x = nx; y = ny;
+    }
 
     void set_tex(GLuint tex) {
         if (cur_tex != tex) {
@@ -81,6 +103,11 @@ struct GlBatch {
                   float x1, float y1, float u1, float v1,
                   float x2, float y2, float u2, float v2,
                   uint8_t r, uint8_t g, uint8_t b, uint8_t a) {
+        if (has_xform) {
+            map_pt(x0, y0);
+            map_pt(x1, y1);
+            map_pt(x2, y2);
+        }
         verts.push_back({x0, y0, u0, v0, r, g, b, a});
         verts.push_back({x1, y1, u1, v1, r, g, b, a});
         verts.push_back({x2, y2, u2, v2, r, g, b, a});
@@ -89,12 +116,25 @@ struct GlBatch {
     void push_quad(float x0, float y0, float x1, float y1,
                    float u0, float v0, float u1, float v1,
                    uint8_t r, uint8_t g, uint8_t b, uint8_t a) {
-        verts.push_back({x0, y0, u0, v0, r, g, b, a});
-        verts.push_back({x1, y0, u1, v0, r, g, b, a});
-        verts.push_back({x1, y1, u1, v1, r, g, b, a});
-        verts.push_back({x0, y0, u0, v0, r, g, b, a});
-        verts.push_back({x1, y1, u1, v1, r, g, b, a});
-        verts.push_back({x0, y1, u0, v1, r, g, b, a});
+        if (!has_xform) {
+            verts.push_back({x0, y0, u0, v0, r, g, b, a});
+            verts.push_back({x1, y0, u1, v0, r, g, b, a});
+            verts.push_back({x1, y1, u1, v1, r, g, b, a});
+            verts.push_back({x0, y0, u0, v0, r, g, b, a});
+            verts.push_back({x1, y1, u1, v1, r, g, b, a});
+            verts.push_back({x0, y1, u0, v1, r, g, b, a});
+            return;
+        }
+        float ax0 = x0, ay0 = y0; map_pt(ax0, ay0);
+        float ax1 = x1, ay1 = y0; map_pt(ax1, ay1);
+        float ax2 = x1, ay2 = y1; map_pt(ax2, ay2);
+        float ax3 = x0, ay3 = y1; map_pt(ax3, ay3);
+        verts.push_back({ax0, ay0, u0, v0, r, g, b, a});
+        verts.push_back({ax1, ay1, u1, v0, r, g, b, a});
+        verts.push_back({ax2, ay2, u1, v1, r, g, b, a});
+        verts.push_back({ax0, ay0, u0, v0, r, g, b, a});
+        verts.push_back({ax2, ay2, u1, v1, r, g, b, a});
+        verts.push_back({ax3, ay3, u0, v1, r, g, b, a});
     }
 
     void push_rounded_rect(Rect r, float radius, uint8_t cr, uint8_t cg, uint8_t cb, uint8_t ca) {
@@ -520,11 +560,16 @@ struct GlRenderer::Impl {
         // Pre-populate glyph atlas ONLY for visible Text commands intersecting initial_clip +- 48px
         const float pre_y0 = initial_clip.y - 48.0f;
         const float pre_y1 = initial_clip.y + initial_clip.h + 48.0f;
+        int pre_xform = 0;
         for (const auto& cmd : cmds) {
+            if (cmd.op == DrawOp::PushTransform) { ++pre_xform; continue; }
+            if (cmd.op == DrawOp::PopTransform) { if (pre_xform > 0) --pre_xform; continue; }
             if (cmd.op != DrawOp::Text) continue;
-            float cy0 = cmd.rect.y + shift_y;
-            float cy1 = cy0 + cmd.rect.h;
-            if (cy1 < pre_y0 || cy0 > pre_y1) continue;
+            if (pre_xform == 0) {
+                float cy0 = cmd.rect.y + shift_y;
+                float cy1 = cy0 + cmd.rect.h;
+                if (cy1 < pre_y0 || cy0 > pre_y1) continue;
+            }
             utf8::decode(cmd.text.data(), cmd.text.size(), [&](uint32_t cp) {
                 if (cp == utf8::kInvalid) cp = utf8::kReplacement;
                 get_glyph(fonts, cp, cmd.font_family, cmd.font_size, cmd.font_weight, cmd.font_italic);
@@ -535,20 +580,78 @@ struct GlRenderer::Impl {
         std::vector<Rect> clips;
         std::vector<bool> clip_is_rounded;
         std::vector<std::pair<Rect, float>> rclip_shapes;
+        std::vector<std::array<float, 6>> doc_xforms;
         int stencil_depth = 0;
         clips.push_back(initial_clip);
         clip_is_rounded.push_back(false);
+        batch.clear_transform();
         apply_scissor(clips.back(), vw, vh);
+
+        auto sync_xform = [&]() {
+            if (doc_xforms.empty()) {
+                batch.clear_transform();
+                return;
+            }
+            const auto& m = doc_xforms.back();
+            // Convert document-space affine m to shifted-space (y_in = y_doc + shift_y)
+            float m_gl[6] = {
+                m[0], m[1], m[2], m[3],
+                m[4] - m[2] * shift_y,
+                m[5] + shift_y - m[3] * shift_y
+            };
+            batch.set_transform(m_gl);
+        };
+
+        auto transform_aabb = [&](const Rect& r) -> Rect {
+            if (!batch.has_xform) return r;
+            float xs[2] = {r.x, r.x + r.w};
+            float ys[2] = {r.y, r.y + r.h};
+            float min_x = 0, min_y = 0, max_x = 0, max_y = 0;
+            bool first = true;
+            for (int ix = 0; ix < 2; ++ix) {
+                for (int iy = 0; iy < 2; ++iy) {
+                    float px = xs[ix], py = ys[iy];
+                    batch.map_pt(px, py);
+                    if (first) { min_x = max_x = px; min_y = max_y = py; first = false; }
+                    else {
+                        min_x = std::min(min_x, px); min_y = std::min(min_y, py);
+                        max_x = std::max(max_x, px); max_y = std::max(max_y, py);
+                    }
+                }
+            }
+            return {min_x, min_y, std::max(0.0f, max_x - min_x), std::max(0.0f, max_y - min_y)};
+        };
+
+        auto rect_visible_y = [&](const Rect& r, const Rect& clip, float pad = 0.0f) -> bool {
+            Rect bb = transform_aabb({r.x - pad, r.y - pad, r.w + pad * 2.0f, r.h + pad * 2.0f});
+            return !(bb.y + bb.h <= clip.y || bb.y >= clip.y + clip.h);
+        };
 
         for (const auto& cmd : cmds) {
             switch (cmd.op) {
+            case DrawOp::PushTransform: {
+                std::array<float, 6> next;
+                if (doc_xforms.empty()) {
+                    for (int k = 0; k < 6; ++k) next[k] = cmd.transform[k];
+                } else {
+                    ComputedStyle::mul_affine(doc_xforms.back().data(), cmd.transform, next.data());
+                }
+                doc_xforms.push_back(next);
+                sync_xform();
+                break;
+            }
+            case DrawOp::PopTransform:
+                if (!doc_xforms.empty()) doc_xforms.pop_back();
+                sync_xform();
+                break;
             case DrawOp::PushClip: {
                 Rect shifted{cmd.rect.x, cmd.rect.y + shift_y, cmd.rect.w, cmd.rect.h};
+                Rect sc_rect = transform_aabb(shifted);
                 const Rect& p = clips.back();
-                float x0 = std::max(p.x, shifted.x);
-                float y0 = std::max(p.y, shifted.y);
-                float x1 = std::min(p.x + p.w, shifted.x + shifted.w);
-                float y1 = std::min(p.y + p.h, shifted.y + shifted.h);
+                float x0 = std::max(p.x, sc_rect.x);
+                float y0 = std::max(p.y, sc_rect.y);
+                float x1 = std::min(p.x + p.w, sc_rect.x + sc_rect.w);
+                float y1 = std::min(p.y + p.h, sc_rect.y + sc_rect.h);
                 clips.push_back({x0, y0, std::max(0.0f, x1 - x0), std::max(0.0f, y1 - y0)});
                 apply_scissor(clips.back(), vw, vh);
                 float rad = std::clamp(cmd.radius, 0.0f, std::min(shifted.w, shifted.h) * 0.5f);
@@ -610,7 +713,7 @@ struct GlRenderer::Impl {
                 if (clip.empty()) break;
                 Rect r{cmd.rect.x, cmd.rect.y + shift_y, cmd.rect.w, cmd.rect.h};
                 float blur = std::max(2.0f, cmd.blur);
-                if (r.y + r.h + blur <= clip.y || r.y - blur >= clip.y + clip.h) break;
+                if (!rect_visible_y(r, clip, blur)) break;
                 for (int step = 3; step >= 1; --step) {
                     float grow = blur * (static_cast<float>(step) / 3.0f);
                     Rect sr{r.x - grow, r.y - grow, r.w + grow * 2.0f, r.h + grow * 2.0f};
@@ -625,7 +728,7 @@ struct GlRenderer::Impl {
                 const Rect& clip = clips.back();
                 if (clip.empty()) break;
                 Rect r{cmd.rect.x, cmd.rect.y + shift_y, cmd.rect.w, cmd.rect.h};
-                if (r.y + r.h <= clip.y || r.y >= clip.y + clip.h) break;
+                if (!rect_visible_y(r, clip)) break;
                 uint8_t a = clamp_u8(static_cast<float>(cmd.color.a) * cmd.opacity);
                 batch.push_rounded_rect(r, cmd.radius, cmd.color.r, cmd.color.g, cmd.color.b, a);
                 break;
@@ -634,7 +737,7 @@ struct GlRenderer::Impl {
                 const Rect& clip = clips.back();
                 if (clip.empty() || cmd.border_style == BorderStyle::None) break;
                 Rect r{cmd.rect.x, cmd.rect.y + shift_y, cmd.rect.w, cmd.rect.h};
-                if (r.y + r.h <= clip.y || r.y >= clip.y + clip.h) break;
+                if (!rect_visible_y(r, clip)) break;
                 float bw = std::max({cmd.bt, cmd.br, cmd.bb, cmd.bl});
                 if (cmd.radius >= 0.75f && bw > 0.0f) {
                     Color bc = !cmd.ct.transparent() ? cmd.ct
@@ -678,7 +781,7 @@ struct GlRenderer::Impl {
                 const Rect& clip = clips.back();
                 if (clip.empty()) break;
                 Rect r{cmd.rect.x, cmd.rect.y + shift_y, cmd.rect.w, cmd.rect.h};
-                if (r.y + r.h + 4.0f <= clip.y || r.y - 4.0f >= clip.y + clip.h) break;
+                if (!rect_visible_y(r, clip, 4.0f)) break;
                 FontMetrics fm = fonts.metrics(cmd.font_family, cmd.font_size, cmd.font_weight, cmd.font_italic);
                 float pen_x = r.x;
                 float baseline = r.y + (r.h - (fm.ascent + fm.descent)) * 0.5f + fm.ascent;
@@ -717,7 +820,7 @@ struct GlRenderer::Impl {
                 const Rect& clip = clips.back();
                 if (clip.empty()) break;
                 Rect r{cmd.rect.x, cmd.rect.y + shift_y, cmd.rect.w, cmd.rect.h};
-                if (r.y + r.h <= clip.y || r.y >= clip.y + clip.h) break;
+                if (!rect_visible_y(r, clip)) break;
                 if (!cmd.image || !cmd.image->valid()) break;
                 GLuint tex = ensure_image_tex(*cmd.image, cmd.filter_invert,
                                               cmd.filter_grayscale, cmd.filter_brightness);
@@ -753,6 +856,7 @@ struct GlRenderer::Impl {
             }
         }
         batch.flush();
+        batch.clear_transform();
         if (stencil_depth > 0) {
             glDisable(GL_STENCIL_TEST);
             glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);

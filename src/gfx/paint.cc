@@ -27,9 +27,7 @@ bool establishes_stacking_context(const LayoutBox& box, bool is_root, bool paren
     if (!st.z_index_auto && (st.position != Position::Static || parent_flex_or_grid)) return true;
     if (st.opacity < 1.0f || st.filter_invert) return true;
     if (st.overflow == Overflow::Hidden || st.overflow == Overflow::Scroll || st.overflow == Overflow::Auto) return true;
-    if (st.translate_x.value != 0.0f || st.translate_x.calc_pct != 0.0f ||
-        st.translate_y.value != 0.0f || st.translate_y.calc_pct != 0.0f)
-        return true;
+    if (st.has_any_transform()) return true;
     return false;
 }
 
@@ -437,6 +435,15 @@ void paint_stacking_context(const LayoutBox& box, std::vector<DrawCmd>& target,
     std::vector<DrawCmd>& out = enter_fixed ? fixed_out : target;
     const bool now_fixed = in_fixed_layer || enter_fixed;
 
+    float xform_m[6];
+    const bool pushed_transform =
+        st.compute_transform_matrix(box.border_box.x, box.border_box.y,
+                                    box.border_box.w, box.border_box.h, xform_m) &&
+        !ComputedStyle::is_pure_translation(xform_m);
+    if (pushed_transform) {
+        DisplayList::push_transform_into(out, xform_m, box.border_box);
+    }
+
     bool clip = false;
     paint_box_self(box, out, op, clip);
 
@@ -494,6 +501,7 @@ void paint_stacking_context(const LayoutBox& box, std::vector<DrawCmd>& target,
         paint_stacking_context(*sc.box, out, sticky_out, fixed_out, sc.opacity, now_fixed, in_sticky_layer, false, child_has_clip, child_clip);
 
     if (clip) DisplayList::pop_clip_into(out);
+    if (pushed_transform) DisplayList::pop_transform_into(out);
 
     // Sticky layers route into sticky_out (composited & clamped against scroll_y without tile invalidation)
     for (const auto& ssc : sticky_sc) {

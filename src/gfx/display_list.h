@@ -32,6 +32,8 @@ enum class DrawOp : uint8_t {
     Image,
     PushClip,
     PopClip,
+    PushTransform,
+    PopTransform,
 };
 
 struct DrawCmd {
@@ -65,6 +67,10 @@ struct DrawCmd {
     bool      filter_invert = false;
     float     filter_brightness = 1.0f;
     float     filter_grayscale = 0.0f;
+
+    // 2D affine transform [a, b, c, d, tx, ty] for PushTransform:
+    // maps (x, y) -> (a*x + c*y + tx, b*x + d*y + ty) in document coordinates.
+    float     transform[6] = {1.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f};
 };
 
 struct StickyLayer {
@@ -118,6 +124,18 @@ struct DisplayList {
     static void pop_clip_into(std::vector<DrawCmd>& dst) {
         DrawCmd cmd;
         cmd.op = DrawOp::PopClip;
+        dst.push_back(std::move(cmd));
+    }
+    static void push_transform_into(std::vector<DrawCmd>& dst, const float m[6], Rect bounds = {}) {
+        DrawCmd cmd;
+        cmd.op = DrawOp::PushTransform;
+        cmd.rect = bounds;
+        for (int i = 0; i < 6; ++i) cmd.transform[i] = m[i];
+        dst.push_back(std::move(cmd));
+    }
+    static void pop_transform_into(std::vector<DrawCmd>& dst) {
+        DrawCmd cmd;
+        cmd.op = DrawOp::PopTransform;
         dst.push_back(std::move(cmd));
     }
 };

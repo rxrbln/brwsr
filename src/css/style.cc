@@ -14,7 +14,8 @@ namespace {
 
 bool parse_length(std::string_view raw, Length& out, float font_px = 16.0f, float root_px = 16.0f, float vw = 1280.0f, float vh = 800.0f);
 
-// Evaluates simple calc(a + b - c * d / e) producing (pct_coeff, px_val)
+// Evaluates CSS Values 4 calc() expressions (including nested calc(), parens, min/max/clamp)
+// producing a linear combination (pct_coeff% + px_val px).
 struct CalcVal { float pct = 0.0f, px = 0.0f; bool ok = false; };
 
 CalcVal eval_calc_expr(std::string_view expr, float font_px, float root_px, float vw, float vh) {
@@ -22,34 +23,111 @@ CalcVal eval_calc_expr(std::string_view expr, float font_px, float root_px, floa
     auto skip = [&]() { while (i < n && is_ascii_space(expr[i])) ++i; };
 
     std::function<CalcVal()> parse_add;
-    auto parse_atom = [&]() -> CalcVal {
+    std::function<CalcVal()> parse_atom;
+
+    auto eval_math_fn = [&](std::string_view fn) -> CalcVal {
+        std::vector<CalcVal> args;
+        for (;;) {
+            CalcVal a = parse_add();
+            if (!a.ok) return {};
+            args.push_back(a);
+            skip();
+            if (i < n && expr[i] == ',') { ++i; continue; }
+            if (i < n && expr[i] == ')') { ++i; break; }
+            return {};
+        }
+        if (args.empty()) return {};
+        auto approx = [&](const CalcVal& c) { return vw * (c.pct * 0.01f) + c.px; };
+        if (ascii_ieq(fn, "min")) {
+            CalcVal best = args[0];
+            for (size_t k = 1; k < args.size(); ++k)
+                if (approx(args[k]) < approx(best)) best = args[k];
+            return best;
+        }
+        if (ascii_ieq(fn, "max")) {
+            CalcVal best = args[0];
+            for (size_t k = 1; k < args.size(); ++k)
+                if (approx(args[k]) > approx(best)) best = args[k];
+            return best;
+        }
+        if (ascii_ieq(fn, "clamp") && args.size() >= 3) {
+            float lo = approx(args[0]), mid = approx(args[1]), hi = approx(args[2]);
+            if (mid < lo) return args[0];
+            if (mid > hi) return args[2];
+            return args[1];
+        }
+        return args[0];
+    };
+
+    parse_atom = [&]() -> CalcVal {
         skip();
         if (i >= n) return {};
         if (expr[i] == '(') {
             ++i;
             CalcVal v = parse_add();
             skip();
-            if (i < n && expr[i] == ')') ++i;
+            if (i >= n || expr[i] != ')') return {};
+            ++i;
             return v;
         }
         if (ascii_istarts_with(expr.substr(i), "calc(")) {
-            i += 4;
-            return parse_add();
+            i += 5;
+            CalcVal v = parse_add();
+            skip();
+            if (i >= n || expr[i] != ')') return {};
+            ++i;
+            return v;
         }
+        if (ascii_istarts_with(expr.substr(i), "min(")) { i += 4; return eval_math_fn("min"); }
+        if (ascii_istarts_with(expr.substr(i), "max(")) { i += 4; return eval_math_fn("max"); }
+        if (ascii_istarts_with(expr.substr(i), "clamp(")) { i += 6; return eval_math_fn("clamp"); }
+
+        if (expr[i] == '+' || expr[i] == '-') {
+            size_t j = i + 1;
+            while (j < n && is_ascii_space(expr[j])) ++j;
+            if (j < n && (expr[j] == '(' || expr[j] == '+' || expr[j] == '-' ||
+                          ascii_istarts_with(expr.substr(j), "calc(") ||
+                          ascii_istarts_with(expr.substr(j), "min(") ||
+                          ascii_istarts_with(expr.substr(j), "max(") ||
+                          ascii_istarts_with(expr.substr(j), "clamp("))) {
+                bool neg = (expr[i] == '-');
+                ++i;
+                CalcVal v = parse_atom();
+                if (!v.ok) return {};
+                if (neg) { v.pct = -v.pct; v.px = -v.px; }
+                return v;
+            }
+        }
+
         size_t start = i;
         if (expr[i] == '+' || expr[i] == '-') ++i;
         while (i < n && (is_ascii_digit(expr[i]) || expr[i] == '.')) ++i;
+        if (i > start && i < n && (expr[i] == 'e' || expr[i] == 'E')) {
+            size_t epos = i + 1;
+            if (epos < n && (expr[epos] == '+' || expr[epos] == '-')) ++epos;
+            if (epos < n && is_ascii_digit(expr[epos])) {
+                i = epos;
+                while (i < n && is_ascii_digit(expr[i])) ++i;
+            }
+        }
         size_t ustart = i;
         while (i < n && (is_ascii_alpha(expr[i]) || expr[i] == '%')) ++i;
-        if (i == start) return {};
+        if (ustart == start) return {};
         float v = 0.0f;
         if (!parse_float(expr.substr(start, ustart - start), v)) return {};
         std::string_view u = expr.substr(ustart, i - ustart);
         if (u == "%") return {v, 0.0f, true};
         if (ascii_ieq(u, "em")) return {0.0f, v * font_px, true};
         if (ascii_ieq(u, "rem")) return {0.0f, v * root_px, true};
-        if (ascii_ieq(u, "vw")) return {0.0f, vw * v * 0.01f, true};
-        if (ascii_ieq(u, "vh")) return {0.0f, vh * v * 0.01f, true};
+        if (ascii_ieq(u, "vw") || ascii_ieq(u, "dvw") || ascii_ieq(u, "svw") || ascii_ieq(u, "lvw"))
+            return {0.0f, vw * v * 0.01f, true};
+        if (ascii_ieq(u, "vh") || ascii_ieq(u, "dvh") || ascii_ieq(u, "svh") || ascii_ieq(u, "lvh"))
+            return {0.0f, vh * v * 0.01f, true};
+        if (ascii_ieq(u, "vmin")) return {0.0f, std::min(vw, vh) * v * 0.01f, true};
+        if (ascii_ieq(u, "vmax")) return {0.0f, std::max(vw, vh) * v * 0.01f, true};
+        if (ascii_ieq(u, "pt")) return {0.0f, v * (96.0f / 72.0f), true};
+        if (ascii_ieq(u, "ch")) return {0.0f, v * font_px * 0.55f, true};
+        if (ascii_ieq(u, "ex")) return {0.0f, v * font_px * 0.5f, true};
         return {0.0f, v, true};
     };
 
@@ -63,11 +141,17 @@ CalcVal eval_calc_expr(std::string_view expr, float font_px, float root_px, floa
             CalcVal rhs = parse_atom();
             if (!rhs.ok) return {};
             if (op == '*') {
-                float s = (rhs.pct == 0.0f) ? rhs.px : lhs.px;
-                if (rhs.pct == 0.0f) { lhs.pct *= s; lhs.px *= s; }
-                else { lhs.pct = rhs.pct * lhs.px; lhs.px = rhs.px * lhs.px; }
+                if (rhs.pct == 0.0f) {
+                    lhs.pct *= rhs.px;
+                    lhs.px *= rhs.px;
+                } else if (lhs.pct == 0.0f) {
+                    lhs.pct = rhs.pct * lhs.px;
+                    lhs.px = rhs.px * lhs.px;
+                } else {
+                    return {};
+                }
             } else {
-                if (std::fabs(rhs.px) < 1e-6f) return {};
+                if (rhs.pct != 0.0f || std::fabs(rhs.px) < 1e-6f) return {};
                 lhs.pct /= rhs.px;
                 lhs.px /= rhs.px;
             }
@@ -90,7 +174,23 @@ CalcVal eval_calc_expr(std::string_view expr, float font_px, float root_px, floa
         return lhs;
     };
 
-    return parse_add();
+    CalcVal res = parse_add();
+    skip();
+    if (!res.ok || i < n) return {};
+    return res;
+}
+
+bool has_matching_outer_paren(std::string_view s, size_t open_pos) {
+    if (open_pos >= s.size() || s[open_pos] != '(' || s.back() != ')') return false;
+    int d = 0;
+    for (size_t i = open_pos; i < s.size(); ++i) {
+        if (s[i] == '(') ++d;
+        else if (s[i] == ')') {
+            --d;
+            if (d == 0) return i + 1 == s.size();
+        }
+    }
+    return false;
 }
 
 bool parse_length(std::string_view raw, Length& out, float font_px, float root_px, float vw, float vh) {
@@ -116,10 +216,10 @@ bool parse_length(std::string_view raw, Length& out, float font_px, float root_p
         out = Length::px(0.0f);
         return true;
     }
-    if (ascii_istarts_with(s, "calc(") && s.back() == ')') {
+    if (ascii_istarts_with(s, "calc(") && has_matching_outer_paren(s, 4)) {
         CalcVal cv = eval_calc_expr(s.substr(5, s.size() - 6), font_px, root_px, vw, vh);
         if (!cv.ok) return false;
-        out = (cv.pct == 0.0f) ? Length::px(cv.px) : Length::calc(cv.pct, cv.px);
+        out = (std::fabs(cv.pct) < 1e-6f) ? Length::px(cv.px) : Length::calc(cv.pct, cv.px);
         return true;
     }
     if ((ascii_istarts_with(s, "min(") || ascii_istarts_with(s, "max(") || ascii_istarts_with(s, "clamp(")) && s.back() == ')') {
@@ -383,7 +483,7 @@ void parse_grid_line(std::string_view val, int& start, int& span) {
 }
 
 std::string resolve_vars(std::string_view val, const std::unordered_map<std::string, std::string>& props, int depth = 0) {
-    if (depth > 8 || val.find("var(") == std::string_view::npos) return std::string(val);
+    if (depth > 16 || val.find("var(") == std::string_view::npos) return std::string(val);
     std::string out;
     size_t i = 0, n = val.size();
     while (i < n) {
@@ -605,7 +705,12 @@ void restore_counters(CounterEnv& env, const std::vector<CounterSave>& saves) {
 void apply_decl(ComputedStyle& st, const ComputedStyle* parent, const std::string& prop, std::string_view raw_val,
                 float parent_font, float root_font, float vw, float vh, std::string* out_content_expr = nullptr) {
     if (prop.size() >= 2 && prop[0] == '-' && prop[1] == '-') {
-        st.custom_props[prop] = std::string(raw_val);
+        // Resolve self-referencing custom properties (e.g. `--x: var(--x, 10px)`) against inherited value
+        if (raw_val.find(prop) != std::string_view::npos && parent) {
+            st.custom_props[prop] = resolve_vars(raw_val, parent->custom_props);
+        } else {
+            st.custom_props[prop] = std::string(raw_val);
+        }
         return;
     }
 
@@ -1011,50 +1116,226 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, const std::strin
     } else if (prop == "outline-offset") {
         st.outline_offset = parse_px_val(val, fp, root_font, vw, vh, 0.0f);
     } else if (prop == "transform") {
-        if (ascii_ieq(val, "none")) {
-            st.translate_x = Length::px(0);
-            st.translate_y = Length::px(0);
-            st.scale_x = st.scale_y = 1.0f;
-            st.rotate_deg = 0.0f;
-        } else {
-            for (auto tok : split_css_tokens(val)) {
-                if (ascii_istarts_with(tok, "translateX(") && tok.back() == ')') {
-                    parse_length(tok.substr(11, tok.size() - 12), st.translate_x, fp, root_font, vw, vh);
-                } else if (ascii_istarts_with(tok, "translateY(") && tok.back() == ')') {
-                    parse_length(tok.substr(11, tok.size() - 12), st.translate_y, fp, root_font, vw, vh);
-                } else if (ascii_istarts_with(tok, "translate(") && tok.back() == ')') {
-                    std::string_view inner = tok.substr(10, tok.size() - 11);
-                    size_t comma = inner.find(',');
-                    if (comma == std::string_view::npos) {
-                        parse_length(inner, st.translate_x, fp, root_font, vw, vh);
-                    } else {
-                        parse_length(inner.substr(0, comma), st.translate_x, fp, root_font, vw, vh);
-                        parse_length(inner.substr(comma + 1), st.translate_y, fp, root_font, vw, vh);
+        st.transforms.clear();
+        st.translate_x = Length::px(0);
+        st.translate_y = Length::px(0);
+        st.scale_x = st.scale_y = 1.0f;
+        st.rotate_deg = 0.0f;
+        if (!ascii_ieq(val, "none")) {
+            auto resolve_non_pct = [&](Length l) -> Length {
+                if (l.unit == Length::Unit::Em || l.unit == Length::Unit::Rem ||
+                    l.unit == Length::Unit::Vw || l.unit == Length::Unit::Vh)
+                    return Length::px(l.resolve(0.0f, fp, root_font, vw, vh));
+                return l;
+            };
+            auto split_args = [](std::string_view inner) -> std::vector<std::string_view> {
+                std::vector<std::string_view> args;
+                size_t a0 = 0;
+                int d = 0;
+                for (size_t k = 0; k <= inner.size(); ++k) {
+                    if (k < inner.size()) {
+                        if (inner[k] == '(') ++d;
+                        else if (inner[k] == ')' && d > 0) --d;
                     }
-                } else if (ascii_istarts_with(tok, "scaleX(") && tok.back() == ')') {
-                    float s = 1.0f;
-                    if (parse_float(tok.substr(7, tok.size() - 8), s)) st.scale_x = s;
-                } else if (ascii_istarts_with(tok, "scaleY(") && tok.back() == ')') {
-                    float s = 1.0f;
-                    if (parse_float(tok.substr(7, tok.size() - 8), s)) st.scale_y = s;
-                } else if (ascii_istarts_with(tok, "scale(") && tok.back() == ')') {
-                    std::string_view inner = tok.substr(6, tok.size() - 7);
-                    size_t comma = inner.find(',');
+                    if (k == inner.size() || (inner[k] == ',' && d == 0)) {
+                        args.push_back(trim_view(inner.substr(a0, k - a0)));
+                        a0 = k + 1;
+                    }
+                }
+                return args;
+            };
+            auto parse_angle_rad = [](std::string_view s, float& out_rad) -> bool {
+                s = trim_view(s);
+                float v = 0.0f;
+                if (!parse_float(s, v)) return false;
+                size_t u = 0;
+                while (u < s.size() && (is_ascii_digit(s[u]) || s[u] == '.' || s[u] == '-' || s[u] == '+' || s[u] == 'e' || s[u] == 'E')) ++u;
+                std::string_view unit = trim_view(s.substr(u));
+                constexpr float kDegToRad = 0.017453292519943295f;
+                if (ascii_ieq(unit, "deg")) { out_rad = v * kDegToRad; return true; }
+                if (ascii_ieq(unit, "rad")) { out_rad = v; return true; }
+                if (ascii_ieq(unit, "grad")) { out_rad = v * (kDegToRad * 0.9f); return true; }
+                if (ascii_ieq(unit, "turn")) { out_rad = v * (kDegToRad * 360.0f); return true; }
+                if (unit.empty() && v == 0.0f) { out_rad = 0.0f; return true; }
+                return false;
+            };
+            auto parse_scale_num = [](std::string_view s, float& out_s) -> bool {
+                s = trim_view(s);
+                if (s.empty()) return false;
+                bool pct = (s.back() == '%');
+                float v = 0.0f;
+                if (!parse_float(pct ? s.substr(0, s.size() - 1) : s, v)) return false;
+                out_s = pct ? (v * 0.01f) : v;
+                return true;
+            };
+
+            size_t pos = 0, n = val.size();
+            while (pos < n) {
+                while (pos < n && is_ascii_space(val[pos])) ++pos;
+                if (pos >= n) break;
+                size_t fn_start = pos;
+                while (pos < n && (is_ascii_alpha(val[pos]) || is_ascii_digit(val[pos]) || val[pos] == '-')) ++pos;
+                if (pos >= n || val[pos] != '(') break;
+                std::string fn = ascii_lower(val.substr(fn_start, pos - fn_start));
+                size_t open = ++pos;
+                int depth = 1;
+                while (pos < n && depth > 0) {
+                    if (val[pos] == '(') ++depth;
+                    else if (val[pos] == ')') --depth;
+                    ++pos;
+                }
+                if (depth != 0) break;
+                std::string_view inner = val.substr(open, pos - open - 1);
+                auto args = split_args(inner);
+                if (args.empty()) continue;
+
+                if (fn == "translate" || fn == "translate3d") {
+                    TransformOp op;
+                    op.kind = TransformOp::Kind::Translate;
+                    Length lx, ly;
+                    if (parse_length(args[0], lx, fp, root_font, vw, vh) && !lx.is_auto())
+                        op.tx = resolve_non_pct(lx);
+                    if (args.size() >= 2 && parse_length(args[1], ly, fp, root_font, vw, vh) && !ly.is_auto())
+                        op.ty = resolve_non_pct(ly);
+                    st.transforms.push_back(op);
+                } else if (fn == "translatex") {
+                    Length lx;
+                    if (parse_length(args[0], lx, fp, root_font, vw, vh) && !lx.is_auto()) {
+                        TransformOp op;
+                        op.kind = TransformOp::Kind::Translate;
+                        op.tx = resolve_non_pct(lx);
+                        st.transforms.push_back(op);
+                    }
+                } else if (fn == "translatey") {
+                    Length ly;
+                    if (parse_length(args[0], ly, fp, root_font, vw, vh) && !ly.is_auto()) {
+                        TransformOp op;
+                        op.kind = TransformOp::Kind::Translate;
+                        op.ty = resolve_non_pct(ly);
+                        st.transforms.push_back(op);
+                    }
+                } else if (fn == "scale" || fn == "scale3d") {
                     float sx = 1.0f, sy = 1.0f;
-                    if (comma == std::string_view::npos) {
-                        if (parse_float(inner, sx)) st.scale_x = st.scale_y = sx;
-                    } else {
-                        if (parse_float(inner.substr(0, comma), sx)) st.scale_x = sx;
-                        if (parse_float(inner.substr(comma + 1), sy)) st.scale_y = sy;
+                    if (parse_scale_num(args[0], sx)) {
+                        sy = sx;
+                        if (args.size() >= 2) parse_scale_num(args[1], sy);
+                        TransformOp op;
+                        op.kind = TransformOp::Kind::Scale;
+                        op.v[0] = sx; op.v[1] = sy;
+                        st.transforms.push_back(op);
                     }
-                } else if (ascii_istarts_with(tok, "rotate(") && tok.back() == ')') {
-                    std::string_view inner = trim_view(tok.substr(7, tok.size() - 8));
-                    float deg = 0.0f;
-                    if (parse_float(inner, deg)) {
-                        if (inner.find("rad") != std::string_view::npos) deg *= 57.2957795f;
-                        else if (inner.find("turn") != std::string_view::npos) deg *= 360.0f;
-                        st.rotate_deg = deg;
+                } else if (fn == "scalex") {
+                    float sx = 1.0f;
+                    if (parse_scale_num(args[0], sx)) {
+                        TransformOp op;
+                        op.kind = TransformOp::Kind::Scale;
+                        op.v[0] = sx; op.v[1] = 1.0f;
+                        st.transforms.push_back(op);
                     }
+                } else if (fn == "scaley") {
+                    float sy = 1.0f;
+                    if (parse_scale_num(args[0], sy)) {
+                        TransformOp op;
+                        op.kind = TransformOp::Kind::Scale;
+                        op.v[0] = 1.0f; op.v[1] = sy;
+                        st.transforms.push_back(op);
+                    }
+                } else if (fn == "rotate" || fn == "rotatez") {
+                    float rad = 0.0f;
+                    if (parse_angle_rad(args[0], rad)) {
+                        TransformOp op;
+                        op.kind = TransformOp::Kind::Rotate;
+                        op.v[0] = rad;
+                        st.transforms.push_back(op);
+                    }
+                } else if (fn == "skew") {
+                    float ax = 0.0f, ay = 0.0f;
+                    if (parse_angle_rad(args[0], ax)) {
+                        if (args.size() >= 2) parse_angle_rad(args[1], ay);
+                        TransformOp op;
+                        op.kind = TransformOp::Kind::Skew;
+                        op.v[0] = ax; op.v[1] = ay;
+                        st.transforms.push_back(op);
+                    }
+                } else if (fn == "skewx") {
+                    float ax = 0.0f;
+                    if (parse_angle_rad(args[0], ax)) {
+                        TransformOp op;
+                        op.kind = TransformOp::Kind::Skew;
+                        op.v[0] = ax; op.v[1] = 0.0f;
+                        st.transforms.push_back(op);
+                    }
+                } else if (fn == "skewy") {
+                    float ay = 0.0f;
+                    if (parse_angle_rad(args[0], ay)) {
+                        TransformOp op;
+                        op.kind = TransformOp::Kind::Skew;
+                        op.v[0] = 0.0f; op.v[1] = ay;
+                        st.transforms.push_back(op);
+                    }
+                } else if (fn == "matrix" && args.size() >= 6) {
+                    TransformOp op;
+                    op.kind = TransformOp::Kind::Matrix;
+                    bool ok = true;
+                    for (int k = 0; k < 6; ++k) ok = ok && parse_float(args[k], op.v[k]);
+                    if (ok) st.transforms.push_back(op);
+                } else if (fn == "matrix3d" && args.size() >= 16) {
+                    float m16[16];
+                    bool ok = true;
+                    for (int k = 0; k < 16; ++k) ok = ok && parse_float(args[k], m16[k]);
+                    if (ok) {
+                        TransformOp op;
+                        op.kind = TransformOp::Kind::Matrix;
+                        op.v[0] = m16[0]; op.v[1] = m16[1];
+                        op.v[2] = m16[4]; op.v[3] = m16[5];
+                        op.v[4] = m16[12]; op.v[5] = m16[13];
+                        st.transforms.push_back(op);
+                    }
+                }
+            }
+        }
+    } else if (prop == "transform-origin") {
+        auto toks = split_css_tokens(val);
+        auto resolve_non_pct = [&](Length l) -> Length {
+            if (l.unit == Length::Unit::Em || l.unit == Length::Unit::Rem ||
+                l.unit == Length::Unit::Vw || l.unit == Length::Unit::Vh)
+                return Length::px(l.resolve(0.0f, fp, root_font, vw, vh));
+            return l;
+        };
+        auto parse_origin_tok = [&](std::string_view t, Length& out, int& axis) -> bool {
+            axis = 0; // 0 = either, 1 = X-only, 2 = Y-only
+            if (ascii_ieq(t, "left"))   { out = Length::pct(0.0f);   axis = 1; return true; }
+            if (ascii_ieq(t, "right"))  { out = Length::pct(100.0f); axis = 1; return true; }
+            if (ascii_ieq(t, "top"))    { out = Length::pct(0.0f);   axis = 2; return true; }
+            if (ascii_ieq(t, "bottom")) { out = Length::pct(100.0f); axis = 2; return true; }
+            if (ascii_ieq(t, "center")) { out = Length::pct(50.0f);  axis = 0; return true; }
+            Length l;
+            if (parse_length(t, l, fp, root_font, vw, vh) && !l.is_auto()) {
+                out = resolve_non_pct(l);
+                return true;
+            }
+            return false;
+        };
+        if (toks.size() == 1) {
+            Length l; int ax = 0;
+            if (parse_origin_tok(toks[0], l, ax)) {
+                if (ax == 2) {
+                    st.transform_origin_x = Length::pct(50.0f);
+                    st.transform_origin_y = l;
+                } else {
+                    st.transform_origin_x = l;
+                    st.transform_origin_y = Length::pct(50.0f);
+                }
+            }
+        } else if (toks.size() >= 2) {
+            Length l0, l1; int ax0 = 0, ax1 = 0;
+            if (parse_origin_tok(toks[0], l0, ax0) && parse_origin_tok(toks[1], l1, ax1)) {
+                if (ax0 == 2 || ax1 == 1) {
+                    st.transform_origin_x = l1;
+                    st.transform_origin_y = l0;
+                } else {
+                    st.transform_origin_x = l0;
+                    st.transform_origin_y = l1;
                 }
             }
         }
@@ -1710,7 +1991,32 @@ struct MatchedDecl {
 };
 
 using ShadowSheetCache = std::unordered_map<std::string, Stylesheet>;
+using HostSheetsMap = std::unordered_map<const Node*, std::vector<const Stylesheet*>>;
 using SheetLayerRanks = std::vector<std::vector<uint32_t>>;
+
+struct SlotProjection {
+    const Node* slot_node = nullptr;
+    const Node* shadow_host = nullptr;
+};
+
+const Node* find_slot_in_tree(const Node* root, std::string_view slot_name) {
+    if (!root) return nullptr;
+    for (const auto& ch : root->children) {
+        if (!ch->is_element()) continue;
+        if (ch->tag == "slot" && ch->attr("name") == slot_name) return ch.get();
+        if (const Node* found = find_slot_in_tree(ch.get(), slot_name)) return found;
+    }
+    return nullptr;
+}
+
+const Node* find_assigned_slot(const Node* host, const Node* light_child) {
+    if (!host || !host->shadow_root || !light_child) return nullptr;
+    std::string_view req;
+    if (light_child->is_element()) req = light_child->attr("slot");
+    else if (light_child->is_text()) req = {};
+    else return nullptr;
+    return find_slot_in_tree(host->shadow_root.get(), req);
+}
 
 std::string disambiguate_anon_layer(const std::string& name, size_t sheet_idx) {
     if (name.find("#anon") == std::string::npos) return name;
@@ -1781,11 +2087,14 @@ void collect_shadow_styles(const Node* host, ShadowSheetCache& cache, const Medi
         if (it == cache.end()) it = cache.emplace(css, parse_css(css, env)).first;
         out_sheets.push_back(&it->second);
     };
-    if (host->shadow_root) {
-        for (const auto& ch : host->shadow_root->children) {
-            if (ch->is_element() && ch->tag == "style") add_css(ch->text_content());
+    std::function<void(const Node*)> walk_styles = [&](const Node* n) {
+        for (const auto& ch : n->children) {
+            if (!ch->is_element()) continue;
+            if (ch->tag == "style") add_css(ch->text_content());
+            else if (ch->tag != "template") walk_styles(ch.get());
         }
-    }
+    };
+    if (host->shadow_root) walk_styles(host->shadow_root.get());
     for (const auto& css : host->shadow_css) add_css(css);
 }
 
@@ -1793,10 +2102,11 @@ void compute_rec(const Node* node, const ComputedStyle* parent, float root_font,
                  const std::vector<const Stylesheet*>& sheets,
                  const SheetLayerRanks& sheet_ranks, StyleMap& out,
                  const MediaEnv& env, ShadowSheetCache& shadow_cache,
+                 HostSheetsMap& host_sheets,
                  CounterEnv& counters, std::vector<CounterSave>& parent_saves,
                  std::string_view doc_hash = {},
                  const Node* shadow_host = nullptr,
-                 const std::vector<const Stylesheet*>* parent_shadow_sheets = nullptr) {
+                 const std::vector<SlotProjection>* slotted_chain = nullptr) {
     const float vw = env.vw, vh = env.vh;
     ComputedStyle st;
     if (parent) {
@@ -1833,6 +2143,7 @@ void compute_rec(const Node* node, const ComputedStyle* parent, float root_font,
     std::vector<const Stylesheet*> own_shadow_sheets;
     if (node->is_element() && (node->shadow_root || !node->shadow_css.empty())) {
         collect_shadow_styles(node, shadow_cache, env, own_shadow_sheets);
+        if (!own_shadow_sheets.empty()) host_sheets[node] = own_shadow_sheets;
     }
 
     if (node->is_element()) {
@@ -1866,22 +2177,28 @@ void compute_rec(const Node* node, const ComputedStyle* parent, float root_font,
             }
         }
 
-        // CSS Scoping L1 §3.2: `::slotted(...)` rules from the parent shadow host's shadow stylesheets
-        if (parent_shadow_sheets) {
-            for (const Stylesheet* ssheet : *parent_shadow_sheets) {
-                for (const auto& rule : ssheet->rules) {
-                    bool hit = false;
-                    uint32_t best_spec = 0;
-                    for (const auto& sel : rule.selectors) {
-                        if (sel.parts.empty() || sel.parts.back().pseudo_element != PseudoElement::Slotted) continue;
-                        if (matches_selector_in_shadow(node, sel, node->parent, PseudoElement::Slotted)) {
-                            hit = true;
-                            best_spec = std::max(best_spec, sel.specificity.packed());
+        // CSS Scoping L1 §3.2: `::slotted(...)` rules from ALL shadow trees whose <slot> this node
+        // passes through (including multi-level nested slot forwarding), innermost to outermost.
+        if (slotted_chain && !slotted_chain->empty()) {
+            for (size_t si = slotted_chain->size(); si > 0; --si) {
+                const auto& sp = (*slotted_chain)[si - 1];
+                auto hs_it = host_sheets.find(sp.shadow_host);
+                if (hs_it == host_sheets.end()) continue;
+                for (const Stylesheet* ssheet : hs_it->second) {
+                    for (const auto& rule : ssheet->rules) {
+                        bool hit = false;
+                        uint32_t best_spec = 0;
+                        for (const auto& sel : rule.selectors) {
+                            if (sel.parts.empty() || sel.parts.back().pseudo_element != PseudoElement::Slotted) continue;
+                            if (matches_slotted_selector(node, sp.slot_node, sel, sp.shadow_host, doc_hash)) {
+                                hit = true;
+                                best_spec = std::max(best_spec, sel.specificity.packed());
+                            }
                         }
-                    }
-                    if (hit) {
-                        for (const auto& d : rule.declarations)
-                            matched.push_back({&d, 1, UINT32_MAX, best_spec, 0u, rule.order});
+                        if (hit) {
+                            for (const auto& d : rule.declarations)
+                                matched.push_back({&d, 1, UINT32_MAX, best_spec, 0u, rule.order});
+                        }
                     }
                 }
             }
@@ -2041,14 +2358,42 @@ void compute_rec(const Node* node, const ComputedStyle* parent, float root_font,
         SheetLayerRanks scoped_ranks = build_layer_ranks(scoped, 1);
         std::vector<CounterSave> shadow_saves;
         for (const auto& ch : node->shadow_root->children)
-            compute_rec(ch.get(), self_st, root_font, scoped, scoped_ranks, out, env, shadow_cache, counters, shadow_saves, doc_hash, node, nullptr);
+            compute_rec(ch.get(), self_st, root_font, scoped, scoped_ranks, out, env, shadow_cache, host_sheets, counters, shadow_saves, doc_hash, node, nullptr);
         restore_counters(counters, shadow_saves);
     }
 
-    const std::vector<const Stylesheet*>* child_slotted = own_shadow_sheets.empty() ? nullptr : &own_shadow_sheets;
     std::vector<CounterSave> child_saves;
-    for (const auto& ch : node->children)
-        compute_rec(ch.get(), self_st, root_font, sheets, sheet_ranks, out, env, shadow_cache, counters, child_saves, doc_hash, shadow_host, child_slotted);
+    for (const auto& ch : node->children) {
+        std::vector<SlotProjection> slot_chain;
+        const ComputedStyle* child_parent_st = self_st;
+        if (node->shadow_root) {
+            // WHATWG DOM §4.2.2.3: follow multi-level <slot> forwarding chain across nested shadow roots
+            const Node* cur_host = node;
+            const Node* cur_child = ch.get();
+            for (int depth = 0; depth < 16; ++depth) {
+                const Node* slot = find_assigned_slot(cur_host, cur_child);
+                if (!slot) break;
+                slot_chain.push_back({slot, cur_host});
+                const Node* sp = slot->parent;
+                if (sp && sp->is_element() && sp->shadow_root) {
+                    cur_host = sp;
+                    cur_child = slot;
+                } else {
+                    break;
+                }
+            }
+            // CSS Scoping L1: slotted nodes inherit styles & custom properties from their flat-tree parent (<slot>)
+            for (const auto& sp : slot_chain) {
+                auto sit = out.find(sp.slot_node);
+                if (sit != out.end()) {
+                    child_parent_st = &sit->second;
+                    break;
+                }
+            }
+        }
+        compute_rec(ch.get(), child_parent_st, root_font, sheets, sheet_ranks, out, env, shadow_cache, host_sheets, counters, child_saves, doc_hash, shadow_host,
+                    slot_chain.empty() ? nullptr : &slot_chain);
+    }
     restore_counters(counters, child_saves);
 }
 
@@ -2057,7 +2402,7 @@ void compute_rec(const Node* node, const ComputedStyle* parent, float root_font,
 const Stylesheet& default_ua_stylesheet() {
     static const Stylesheet kUa = parse_css(R"CSS(
         head, title, meta, link, style, script, noscript, template, param, source { display: none !important; }
-        picture { display: contents; }
+        picture, slot { display: contents; }
         [hidden] { display: none !important; }
         dialog:not([open]) { display: none !important; }
         details:not([open]) > :not(summary) { display: none; }
@@ -2107,9 +2452,10 @@ StyleMap compute_styles(const Document& doc, const std::vector<Stylesheet>& auth
 
     StyleMap out;
     ShadowSheetCache shadow_cache;
+    HostSheetsMap host_sheets;
     CounterEnv counters;
     std::vector<CounterSave> root_saves;
-    if (doc.root) compute_rec(doc.root.get(), nullptr, 16.0f, all, ranks, out, env, shadow_cache, counters, root_saves, doc.url_hash);
+    if (doc.root) compute_rec(doc.root.get(), nullptr, 16.0f, all, ranks, out, env, shadow_cache, host_sheets, counters, root_saves, doc.url_hash);
     return out;
 }
 
