@@ -47,6 +47,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
 #include <cstring>
 #include <string>
 #include <vector>
@@ -64,6 +65,17 @@ extern int g_gfx_pass, g_gfx_fail;
 namespace {
 
 int g_pass = 0, g_fail = 0;
+
+// Private to this process and removed afterwards, so runs neither share files nor see stale results.
+struct TestDir {
+    std::string path;
+    explicit TestDir(const char* name)
+        : path("/tmp/brwsr_" + std::string(name) + "_" + std::to_string(static_cast<long>(::getpid()))) { clear(); }
+    ~TestDir() { clear(); }
+    TestDir(const TestDir&) = delete;
+    TestDir& operator=(const TestDir&) = delete;
+    void clear() { std::error_code ec; std::filesystem::remove_all(path, ec); }
+};
 
 #define CHECK(cond) do { \
     if (cond) { ++g_pass; } \
@@ -1649,7 +1661,8 @@ void test_webcrypto_storage_worker_and_wasm() {
     CHECK(inst.call("load0", {}, wres) && wres.size() == 1 && wres[0].u.i32 == 42);
 
     // 3. JS integration: crypto.subtle, persistent localStorage, IndexedDB, Web Worker, WebAssembly!
-    setenv("BRWSR_STORAGE_DIR", "/tmp/brwsr_test_storage", 1);
+    const TestDir storage_dir("test_storage");
+    setenv("BRWSR_STORAGE_DIR", storage_dir.path.c_str(), 1);
     std::string wasm_js_arr = "[";
     for (size_t i = 0; i < wasm_bin.size(); ++i) {
         if (i) wasm_js_arr += ",";
@@ -3987,7 +4000,8 @@ void test_agent5_browser_ux_transitions() {
 
     // 5. Bookmarks, Persistent History (TSV) & URL Autocomplete
     {
-        std::string tmp_cfg = "/tmp/brwsr_agent5_cfg_test";
+        const TestDir cfg_dir("agent5_cfg_test");
+        const std::string& tmp_cfg = cfg_dir.path;
         {
             brwsr::Browser b(800, 600, true);
             b.set_config_dir(tmp_cfg);
@@ -4016,8 +4030,6 @@ void test_agent5_browser_ux_transitions() {
             auto sugg = b2.autocomplete_suggestions("rust", 5);
             CHECK(!sugg.empty() && sugg[0].url == "https://docs.rust-lang.org/std/");
         }
-        std::remove((tmp_cfg + "/bookmarks.tsv").c_str());
-        std::remove((tmp_cfg + "/history.tsv").c_str());
 #endif
     }
 
@@ -4071,9 +4083,9 @@ void test_agent5_browser_ux_transitions() {
 
     // 7. Download Manager (<a download>), Keyboard Accessibility (tabindex order + focus ring) & Zoom Shortcuts
     {
+        const TestDir dl_dir("agent5_dl_test");
         brwsr::Browser b(800, 600, true);
-        std::string tmp_dl = "/tmp/brwsr_agent5_dl_test";
-        b.set_download_dir(tmp_dl);
+        b.set_download_dir(dl_dir.path);
         b.load_html(
             "<!doctype html><html><body style='margin:0'>"
             "<a id='dl' href='data:text/plain,HelloDownload123' download='report.txt' "
