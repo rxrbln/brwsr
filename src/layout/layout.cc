@@ -1889,7 +1889,23 @@ struct LayoutCtx {
                             mh += fi.laid->pad_t + fi.laid->pad_b + fi.laid->style.border_top + fi.laid->style.border_bottom;
                         dh = std::min(dh, mh - fi.laid->border_box.h);
                     }
-                    if (dh > 0.0f) { fi.laid->border_box.h += dh; fi.laid->content_box.h += dh; }
+                    if (dh > 0.5f && !fi.node->is_text() && fi.laid->style.position != Position::Static &&
+                        !fi.laid->children.empty()) {
+                        std::vector<PendingOof> discard_abs, discard_fix;
+                        auto* saved_a = cur_pending_abs;
+                        auto* saved_f = cur_pending_fixed;
+                        cur_pending_abs = &discard_abs;
+                        cur_pending_fixed = &discard_fix;
+                        auto relaid = layout_element_impl(fi.node, content_w, content_h, 0.0f, 0.0f, false,
+                                                          std::max(0.0f, target_w[i]), nullptr,
+                                                          fi.laid->border_box.h + dh);
+                        cur_pending_abs = saved_a;
+                        cur_pending_fixed = saved_f;
+                        if (relaid) fi.laid = std::move(relaid);
+                    } else if (dh > 0.0f) {
+                        fi.laid->border_box.h += dh;
+                        fi.laid->content_box.h += dh;
+                    }
                 }
                 float ix = x + ml;
                 offset_tree(*fi.laid, ix - fi.laid->border_box.x, iy - fi.laid->border_box.y);
@@ -3497,9 +3513,11 @@ struct LayoutCtx {
                 box->content_box.h = cur_y - content_y;
                 if (out_float_bottom) *out_float_bottom = std::max(*out_float_bottom, max_float_y);
             }
-            if (st.aspect_ratio > 0.0f && content_w > 0.0f && !has_definite_h(st.height, containing_h)) {
-                box->content_box.h = std::max(box->content_box.h, content_w / st.aspect_ratio);
-            }
+        }
+
+        // CSS Box Sizing L4 §6: aspect-ratio applies to all formatting contexts (Block, Flex, Grid, Table)
+        if (st.aspect_ratio > 0.0f && content_w > 0.0f && !has_definite_h(st.height, containing_h)) {
+            box->content_box.h = std::max(box->content_box.h, content_w / st.aspect_ratio);
         }
 
         if (forced_border_h >= 0.0f) {
