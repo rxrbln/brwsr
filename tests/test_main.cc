@@ -7937,7 +7937,13 @@ void test_wave2_browser_loader_redirects() {
 
 } // namespace
 
+void run_net_tests();
+extern int g_net_pass, g_net_fail;
+
 int main() {
+    run_net_tests();
+    g_pass += g_net_pass;
+    g_fail += g_net_fail;
     test_url();
     test_color();
     test_html_dom();

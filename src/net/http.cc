@@ -8,6 +8,7 @@
 #include "core/thread_pool.h"
 #include "net/brotli.h"
 #include "net/http2.h"
+#include "net/public_suffix.h"
 #include "net/security.h"
 #include "net/tls.h"
 
@@ -1134,15 +1135,6 @@ CacheAnalysis analyze_cache_headers(const HttpResponse& r, int64_t now) {
     return ca;
 }
 
-std::string registrable_site(std::string_view host) {
-    std::string h = ascii_lower(host);
-    size_t last_dot = h.rfind('.');
-    if (last_dot == std::string::npos || last_dot == 0) return h;
-    size_t prev_dot = h.rfind('.', last_dot - 1);
-    if (prev_dot == std::string::npos) return h;
-    return h.substr(prev_dot + 1);
-}
-
 // Returns true when a cached or in-flight response stored under the opposite xhr flag
 // (e.g. <link rel="modulepreload"> / <script> vs fetch()) can be safely reused without
 // violating Vary or HTML-vs-JSON Accept content negotiation.
@@ -2021,7 +2013,8 @@ bool urls_same_site(const Url& a, const Url& b) {
     if (!a.valid || !b.valid) return false;
     if (!ascii_ieq(a.scheme, b.scheme)) return false;
     if (ascii_ieq(a.host, b.host)) return true;
-    return registrable_site(a.host) == registrable_site(b.host);
+    const std::string site = registrable_domain(a.host);
+    return !site.empty() && site == registrable_domain(b.host);
 }
 
 // ---------------------------------------------------------------------------
@@ -4631,15 +4624,17 @@ void HttpClient::store_set_cookie(const Url& url, std::string_view set_cookie_he
             if (aval.front() == '.') aval.remove_prefix(1);
             std::string d = ascii_lower(aval);
             if (!d.empty()) {
-                size_t dot = d.find('.');
-                if (dot == std::string::npos || dot == 0 || dot + 1 >= d.size()) return;
-                bool ok = (req_host == d) ||
-                          (req_host.size() > d.size() &&
-                           req_host[req_host.size() - d.size() - 1] == '.' &&
-                           req_host.compare(req_host.size() - d.size(), d.size(), d) == 0);
-                if (!ok) return;
-                c.domain = std::move(d);
-                c.host_only = false;
+                c.domain = req_host;
+                c.host_only = true;
+                if (host_is_ip_literal(req_host) || is_public_suffix(d)) {
+                    // RFC 6265bis 5.7: an IP or public suffix only ever names the host itself
+                    if (d != req_host) return;
+                } else {
+                    if (d != req_host && !(req_host.size() > d.size() && req_host.ends_with(d) &&
+                                           req_host[req_host.size() - d.size() - 1] == '.')) return;
+                    c.domain = std::move(d);
+                    c.host_only = false;
+                }
             }
         } else if (ascii_ieq(aname, "path") && !aval.empty() && aval.front() == '/') {
             has_path_attr = true;
@@ -4895,6 +4890,7 @@ bool HttpClient::load_cookies(const std::string& path) {
         c.name = unescape_cookie_field(cols[7]);
         c.value = unescape_cookie_field(cols[8]);
         if (c.name.empty() || c.domain.empty() || c.path.empty()) continue;
+        if (!c.host_only && (host_is_ip_literal(c.domain) || is_public_suffix(c.domain))) continue;
         loaded.push_back(std::move(c));
     }
 

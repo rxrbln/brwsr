@@ -21,6 +21,7 @@ CORE_SRC := \
 	src/net/tls.cc \
 	src/net/http2.cc \
 	src/net/quic.cc \
+	src/net/public_suffix.cc \
 	src/net/security.cc \
 	src/net/http.cc \
 	src/net/websocket.cc \
@@ -82,7 +83,7 @@ endif
 CORE_OBJ := $(CORE_SRC:%.cc=$(BUILD)/host/%.o)
 HOST_OBJ := $(CORE_OBJ) $(BUILD)/host/src/browser/async_host.o $(BUILD)/host/src/js/js_engine.o $(BUILD)/host/src/media/jit_dsp.o $(BUILD)/host/src/platform/platform_linux.o
 MAIN_OBJ := $(BUILD)/host/src/main.o
-TEST_OBJ := $(BUILD)/host/tests/test_main.o
+TEST_OBJ := $(BUILD)/host/tests/test_main.o $(BUILD)/host/tests/test_net.o
 
 .PHONY: all test krnl clean
 
@@ -101,6 +102,8 @@ $(BUILD)/host/src/js/js_engine.o: src/js/js_engine.cc $(RIVR_LIB)
 $(BUILD)/host/src/media/jit_dsp.o: src/media/jit_dsp.cc $(RIVR_LIB)
 	@mkdir -p $(dir $@)
 	$(CXX) $(RIVR_JS_CXXFLAGS) -c -o $@ $<
+
+$(BUILD)/host/src/net/public_suffix.o: src/net/public_suffix_list.dat
 
 $(BUILD)/host/%.o: %.cc
 	@mkdir -p $(dir $@)
@@ -137,6 +140,8 @@ KRNL_CXXFLAGS := --target=$(KRNL_TRIPLE) -ffreestanding -fno-pic -fno-pie \
 
 KRNL_SRC := $(CORE_SRC) src/js/js_engine.cc src/media/jit_dsp.cc src/platform/platform_krnl.cc src/main.cc
 KRNL_OBJ := $(KRNL_SRC:%.cc=$(KRNL_DIR)/%.o)
+
+$(KRNL_DIR)/src/net/public_suffix.o: src/net/public_suffix_list.dat
 
 $(KRNL_DIR)/%.o: %.cc
 	@mkdir -p $(dir $@)
