@@ -76,8 +76,23 @@ void prewarm_glyphs_for_range(const DisplayList& dl, FontEngine& fonts,
                               float min_y0_css, float max_y1_css, float scale) {
     int xform_depth = 0;
     int culled_clip_depth = 0;
-    std::unordered_set<uint32_t> seen_metrics;
-    std::unordered_set<uint64_t> seen_glyphs;
+    std::unordered_set<uint64_t> seen_metrics;
+    struct SeenGlyphKey {
+        uint64_t fkey;
+        uint32_t cp;
+        uint16_t px;
+        bool operator==(const SeenGlyphKey& o) const noexcept {
+            return cp == o.cp && px == o.px && fkey == o.fkey;
+        }
+    };
+    struct SeenGlyphHash {
+        size_t operator()(const SeenGlyphKey& k) const noexcept {
+            uint64_t h = k.fkey ^ (static_cast<uint64_t>(k.cp) << 16) ^ k.px;
+            h ^= h >> 33; h *= 0xFF51AFD7ED558CCDULL; h ^= h >> 33;
+            return static_cast<size_t>(h);
+        }
+    };
+    std::unordered_set<SeenGlyphKey, SeenGlyphHash> seen_glyphs;
     std::vector<PrewarmGlyphReq> uniq_reqs;
     uniq_reqs.reserve(128);
 
@@ -110,20 +125,17 @@ void prewarm_glyphs_for_range(const DisplayList& dl, FontEngine& fonts,
             if (cmd.rect.y + cmd.rect.h + pad < min_y0_css || cmd.rect.y - pad > max_y1_css) continue;
         }
         const float fsz = std::max(4.0f, cmd.font_size * scale);
-        const bool bold = cmd.font_weight >= 600;
         const int px = std::clamp(static_cast<int>(std::round(fsz)), 6, 128);
-        const uint32_t mkey = (static_cast<uint32_t>(static_cast<uint8_t>(cmd.font_family)) << 18) |
-                              (static_cast<uint32_t>(bold ? 1u : 0u) << 17) |
-                              (static_cast<uint32_t>(cmd.font_italic ? 1u : 0u) << 16) |
-                              static_cast<uint32_t>(px & 0xFFFF);
+        const uint64_t fkey = fonts.font_cache_key(cmd.font_family, cmd.font_weight, cmd.font_italic,
+                                                   cmd.font_families.get());
+        const uint64_t mkey = fkey ^ (static_cast<uint64_t>(px) * 0x9E3779B97F4A7C15ULL);
         if (seen_metrics.insert(mkey).second) {
-            (void)fonts.metrics(cmd.font_family, fsz, cmd.font_weight, cmd.font_italic);
+            (void)fonts.metrics(cmd.font_family, fsz, cmd.font_weight, cmd.font_italic, cmd.font_families.get());
         }
         utf8::decode(cmd.text.data(), cmd.text.size(), [&](uint32_t cp) {
             if (cp == utf8::kInvalid) cp = utf8::kReplacement;
-            const uint64_t gkey = (static_cast<uint64_t>(cp) << 24) | static_cast<uint64_t>(mkey);
-            if (seen_glyphs.insert(gkey).second) {
-                uniq_reqs.push_back({cp, cmd.font_family, fsz, cmd.font_weight, cmd.font_italic});
+            if (seen_glyphs.insert({fkey, cp, static_cast<uint16_t>(px)}).second) {
+                uniq_reqs.push_back({cp, cmd.font_family, fsz, cmd.font_weight, cmd.font_italic, cmd.font_families});
             }
         });
     }
@@ -318,12 +330,14 @@ uint64_t TileCache::compute_band_hash(const DisplayList& dl, int tile_index, int
                            (cmd.underline ? 2u : 0u) |
                            (cmd.line_through ? 4u : 0u) |
                            (static_cast<uint32_t>(cmd.font_family) << 3));
+            fnv_mix_u32(h, cmd.font_families ? cmd.font_families->hash : 0u);
             fnv_mix_float(h, cmd.letter_spacing);
             fnv_mix_u64(h, cmd.text.size());
             if (!cmd.text.empty()) fnv_mix_bytes(h, cmd.text.data(), cmd.text.size());
             break;
         case DrawOp::Image:
-            fnv_mix_u32(h, static_cast<uint32_t>(cmd.object_fit) | (cmd.filter_invert ? 0x100u : 0u));
+            fnv_mix_u32(h, static_cast<uint32_t>(cmd.object_fit));
+            fnv_mix_float(h, cmd.filter_invert);
             fnv_mix_float(h, cmd.filter_brightness);
             fnv_mix_float(h, cmd.filter_grayscale);
             if (cmd.image) {

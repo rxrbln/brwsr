@@ -1807,6 +1807,7 @@ bool rasterize_svg_node(const Node* svg_node, int target_w, int target_h, Color 
 
     out.width = w;
     out.height = h;
+    out.svg_ratio_only = (has_vb && !has_aw && !has_ah);
     out.rgba.assign(static_cast<size_t>(w) * h * 4u, 0);
 
     float sx = static_cast<float>(w) / vbw;

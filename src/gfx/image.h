@@ -50,6 +50,7 @@ struct Image {
     double   anim_elapsed_ms = 0.0;
     std::atomic<uint64_t> anim_version{0}; // incremented whenever active frame or canvas content changes
     uint64_t gl_tex_version = 0;    // tracks GPU texture sync for glTexSubImage2D
+    bool     svg_ratio_only = false; // true when decoded from SVG with viewBox only (no intrinsic width/height attrs)
     std::shared_ptr<const DeferredSvgSpec> deferred_svg; // optional lazy on-demand SVG rasterization spec
 
     Image() = default;
@@ -77,6 +78,7 @@ struct Image {
           anim_elapsed_ms(o.anim_elapsed_ms),
           anim_version(o.anim_version.load(std::memory_order_acquire)),
           gl_tex_version(0),
+          svg_ratio_only(o.svg_ratio_only),
           deferred_svg(o.deferred_svg) {}
 
     Image& operator=(const Image& o) {
@@ -99,6 +101,7 @@ struct Image {
         anim_elapsed_ms = o.anim_elapsed_ms;
         anim_version.store(o.anim_version.load(std::memory_order_acquire), std::memory_order_relaxed);
         gl_tex_version = 0;
+        svg_ratio_only = o.svg_ratio_only;
         deferred_svg = o.deferred_svg;
         return *this;
     }
@@ -119,6 +122,7 @@ struct Image {
           anim_elapsed_ms(o.anim_elapsed_ms),
           anim_version(o.anim_version.load(std::memory_order_relaxed)),
           gl_tex_version(o.gl_tex_version),
+          svg_ratio_only(o.svg_ratio_only),
           deferred_svg(std::move(o.deferred_svg)) {
         o.gl_tex_id = 0;
         o.external_gl_tex_id = 0;
@@ -151,6 +155,7 @@ struct Image {
         anim_elapsed_ms = o.anim_elapsed_ms;
         anim_version.store(o.anim_version.load(std::memory_order_relaxed), std::memory_order_relaxed);
         gl_tex_version = o.gl_tex_version;
+        svg_ratio_only = o.svg_ratio_only;
         deferred_svg = std::move(o.deferred_svg);
         o.gl_tex_id = 0;
         o.external_gl_tex_id = 0;

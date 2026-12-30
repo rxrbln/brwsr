@@ -30,6 +30,7 @@ struct InlineRun {
     int         font_weight = 400;
     bool        font_italic = false;
     FontFamily  font_family = FontFamily::Sans;
+    std::shared_ptr<const FontFamilyList> font_families;
     float       letter_spacing = 0.0f;
     bool        underline = false;
     bool        line_through = false;

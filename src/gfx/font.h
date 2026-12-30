@@ -64,6 +64,7 @@ struct PrewarmGlyphReq {
     float      size_px = 16.0f;
     int        weight = 400;
     bool       italic = false;
+    std::shared_ptr<const FontFamilyList> families;
 };
 
 class FontEngine {
@@ -74,22 +75,37 @@ public:
     FontEngine(const FontEngine&) = delete;
     FontEngine& operator=(const FontEngine&) = delete;
 
-    FontMetrics metrics(FontFamily family, float size_px, int weight, bool italic);
-    const GlyphBitmap& glyph(uint32_t codepoint, FontFamily family, float size_px, int weight, bool italic);
+    FontMetrics metrics(FontFamily family, float size_px, int weight, bool italic,
+                        const FontFamilyList* families = nullptr);
+    const GlyphBitmap& glyph(uint32_t codepoint, FontFamily family, float size_px, int weight, bool italic,
+                             const FontFamilyList* families = nullptr);
     std::shared_ptr<const GlyphBitmap> glyph_shared(uint32_t codepoint, FontFamily family,
-                                                    float size_px, int weight, bool italic);
-    float kerning(uint32_t left_cp, uint32_t right_cp, FontFamily family, float size_px, int weight, bool italic);
-    float measure_text(std::string_view utf8_text, FontFamily family, float size_px, int weight, bool italic);
+                                                    float size_px, int weight, bool italic,
+                                                    const FontFamilyList* families = nullptr);
+    float kerning(uint32_t left_cp, uint32_t right_cp, FontFamily family, float size_px, int weight, bool italic,
+                  const FontFamilyList* families = nullptr);
+    float measure_text(std::string_view utf8_text, FontFamily family, float size_px, int weight, bool italic,
+                       const FontFamilyList* families = nullptr);
     std::vector<ShapedGlyph> layout_text(std::string_view utf8_text, FontFamily family, float size_px,
-                                         int weight, bool italic, TextDirection base_dir = TextDirection::Auto);
+                                         int weight, bool italic, TextDirection base_dir = TextDirection::Auto,
+                                         const FontFamilyList* families = nullptr);
     void fill_ascii_snapshot(FontFamily family, float size_px, int weight, bool italic,
-                             AsciiMetricsSnapshot& out);
+                             AsciiMetricsSnapshot& out,
+                             const FontFamilyList* families = nullptr);
     void prewarm_glyphs(const std::vector<PrewarmGlyphReq>& reqs);
     std::shared_ptr<void> prepare_font_memory(const std::string& family, bool bold, bool italic,
+                                              const uint8_t* data, size_t len) const;
+    std::shared_ptr<void> prepare_font_memory(const std::string& family, int weight, bool italic,
                                               const uint8_t* data, size_t len) const;
     bool commit_prepared_font(std::shared_ptr<void> prepared);
     bool load_font_memory(std::string_view family_name, const uint8_t* data, size_t len,
                           int weight = 400, bool italic = false);
+    bool register_web_font(std::string_view family_name, int weight, bool italic,
+                           const uint8_t* data, size_t len);
+    bool has_web_font(std::string_view family_name) const;
+    uint64_t font_cache_key(FontFamily family, int weight, bool italic,
+                            const FontFamilyList* families = nullptr) const;
+    uint64_t web_font_generation() const;
     size_t loaded_web_font_count() const;
     size_t glyph_cache_size() const;
 

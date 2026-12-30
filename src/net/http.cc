@@ -3937,8 +3937,11 @@ HttpResponse HttpClient::follow_redirect(const Url& from_url, int status, std::s
                                          bool is_same_site,
                                          const CancelToken& cancel,
                                          HttpPriority priority) {
-    Url next = Url::resolve(from_url, location);
+    Url next = Url::resolve(from_url, trim_view(location));
     if (!next.valid) return HttpResponse{};
+    if (next.fragment.empty() && !from_url.fragment.empty()) {
+        next.fragment = from_url.fragment;
+    }
     if ((from_url.scheme == "http" || from_url.scheme == "https") &&
         next.scheme != "http" && next.scheme != "https") {
         HttpResponse blocked;
@@ -4988,13 +4991,16 @@ HttpResponse HttpClient::fetch_http(const Url& url, int redirects_left, bool xhr
         h2hdrs.emplace_back(":scheme", "https");
         h2hdrs.emplace_back(":authority", authority);
         h2hdrs.emplace_back(":path", url.request_target());
-        bool has_accept = false, has_ct = false, has_cookie = false, has_ua = false, has_xrw = false, has_prio = false;
+        bool has_accept = false, has_accept_lang = false, has_ct = false, has_cookie = false, has_ua = false, has_xrw = false, has_prio = false;
         if (extra_headers) {
             for (const auto& kv : *extra_headers) {
                 std::string lk = ascii_lower(kv.first);
                 if (lk == "host" || lk == "content-length" || lk == "connection" ||
-                    lk == "accept-encoding" || lk == "transfer-encoding") continue;
+                    lk == "accept-encoding" || lk == "transfer-encoding" ||
+                    lk == "keep-alive" || lk == "proxy-connection" || lk == "upgrade" ||
+                    lk == "te" || ascii_istarts_with(lk, "proxy-")) continue;
                 if (lk == "accept") has_accept = true;
+                else if (lk == "accept-language") has_accept_lang = true;
                 else if (lk == "content-type") has_ct = true;
                 else if (lk == "cookie") has_cookie = true;
                 else if (lk == "user-agent") has_ua = true;
@@ -5009,7 +5015,7 @@ HttpResponse HttpClient::fetch_http(const Url& url, int redirects_left, bool xhr
                 ? "application/json, text/plain, */*"
                 : "text/html,application/xhtml+xml,text/css,image/avif,image/webp,image/jxl,image/png,image/jpeg,image/gif,image/svg+xml,*/*;q=0.8");
         }
-        h2hdrs.emplace_back("accept-language", "en-US,en;q=0.9");
+        if (!has_accept_lang) h2hdrs.emplace_back("accept-language", "en-US,en;q=0.9");
         h2hdrs.emplace_back("accept-encoding", kAcceptEncodingHeader);
         if (!has_prio) {
             h2hdrs.emplace_back("priority", resolve_h2_priority_header(url, xhr, priority));
@@ -5290,7 +5296,7 @@ HttpResponse HttpClient::fetch_http(const Url& url, int redirects_left, bool xhr
     }
 #endif
 
-    bool has_accept = false, has_ct = false, has_cookie = false, has_ua = false;
+    bool has_accept = false, has_accept_lang = false, has_ct = false, has_cookie = false, has_ua = false;
     std::string custom_hdrs;
     if (extra_headers) {
         for (const auto& kv : *extra_headers) {
@@ -5300,6 +5306,7 @@ HttpResponse HttpClient::fetch_http(const Url& url, int redirects_left, bool xhr
                 lk == "transfer-encoding" || lk == "upgrade" || lk == "te" ||
                 ascii_istarts_with(lk, "proxy-")) continue;
             if (lk == "accept") has_accept = true;
+            else if (lk == "accept-language") has_accept_lang = true;
             else if (lk == "content-type") has_ct = true;
             else if (lk == "cookie") has_cookie = true;
             else if (lk == "user-agent") has_ua = true;
@@ -5315,7 +5322,8 @@ HttpResponse HttpClient::fetch_http(const Url& url, int redirects_left, bool xhr
             ? "Accept: application/json, text/plain, */*\r\n"
             : "Accept: text/html,application/xhtml+xml,text/css,image/avif,image/webp,image/jxl,image/png,image/jpeg,image/gif,image/svg+xml,*/*;q=0.8\r\n";
     }
-    req += std::string("Accept-Language: en-US,en;q=0.9\r\nAccept-Encoding: ") + kAcceptEncodingHeader + "\r\n";
+    if (!has_accept_lang) req += "Accept-Language: en-US,en;q=0.9\r\n";
+    req += std::string("Accept-Encoding: ") + kAcceptEncodingHeader + "\r\n";
     if (xhr) {
         req += "X-Requested-With: XMLHttpRequest\r\n"
                "Sec-Fetch-Dest: empty\r\n"

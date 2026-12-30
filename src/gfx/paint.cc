@@ -35,7 +35,7 @@ bool establishes_stacking_context(const LayoutBox& box, bool is_root, bool paren
     // Note: overflow: hidden/scroll/auto does NOT establish a stacking context (CSS 2.1 §9.9.1).
     if (st.opacity < 1.0f || st.isolate || st.mix_blend_mode != BlendMode::Normal ||
         st.backdrop_blur > 0.0f || st.clip_path.kind != ClipPath::Kind::None ||
-        st.filter_invert || st.filter_opacity < 1.0f ||
+        st.filter_invert > 0.001f || st.filter_opacity < 1.0f ||
         st.filter_grayscale > 0.0f || std::fabs(st.filter_brightness - 1.0f) > 0.01f)
         return true;
     if (st.has_any_transform()) return true;
@@ -539,7 +539,7 @@ void paint_box_self(const LayoutBox& box, std::vector<DrawCmd>& out, float op, b
             DisplayList::fill_rect_into(out, bb, st.background, radius, op);
         }
         if (!st.bg_clip_text && st.bg_gradient.type != CssGradient::Type::None && st.bg_gradient.stops.size() >= 2 && !bb.empty()) {
-            const bool has_filter = st.filter_invert || st.filter_grayscale > 0.001f ||
+            const bool has_filter = st.filter_invert > 0.001f || st.filter_grayscale > 0.001f ||
                                     std::fabs(st.filter_brightness - 1.0f) > 0.01f;
             if (!has_filter && st.bg_gradient.stops.size() <= static_cast<size_t>(kMaxGpuGradientStops)) {
                 DrawCmd cmd;
@@ -752,6 +752,7 @@ void paint_box_self(const LayoutBox& box, std::vector<DrawCmd>& out, float op, b
         cmd.font_weight = run.font_weight;
         cmd.font_italic = run.font_italic;
         cmd.font_family = run.font_family;
+        cmd.font_families = run.font_families;
         cmd.letter_spacing = run.letter_spacing;
         cmd.underline = run.underline;
         cmd.line_through = run.line_through;
@@ -998,7 +999,7 @@ void paint_stacking_context(const LayoutBox& box, std::vector<DrawCmd>& target,
         }
     }
     const bool is_fixed_cb = st.has_any_transform() || st.backdrop_blur > 0.0f ||
-                             st.filter_invert || st.filter_opacity < 1.0f ||
+                             st.filter_invert > 0.001f || st.filter_opacity < 1.0f ||
                              st.filter_grayscale > 0.0f || std::fabs(st.filter_brightness - 1.0f) > 0.01f ||
                              st.isolate;
 

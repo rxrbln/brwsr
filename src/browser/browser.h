@@ -282,6 +282,7 @@ public:
     Node* focused_node() const { return _doc ? _doc->focused_node : nullptr; }
     Node* open_select_node() const { return _open_select; }
     const Url& current_url() const { return _current_url; }
+    const Url& base_url() const { return _base_url.valid ? _base_url : _current_url; }
     JsEngine& js_engine() { return _js; }
     BrowserMediaSession& media_session() { return _media_session; }
     void click_at(int mx, int my) { handle_click(mx, my); }
@@ -308,6 +309,8 @@ private:
     void load_web_fonts();
     void load_iframes(bool allow_remote = true);
     void render_dirty_iframes();
+    size_t run_iframe_scripts(uint32_t iframe_nid, int64_t deadline_ms, bool allow_remote);
+    void flush_iframe_layout_if_dirty(Node* target_node);
     void collect_visible_images();
     bool drain_async_fetches();
     void run_scripts(Node* node);
@@ -375,9 +378,11 @@ private:
     void handle_touch_up(const InputEvent& ev, bool cancelled);
 
     int  _w = 1280, _h = 800;
-    bool _headless = false;
+    bool  _headless = false;
+    bool  _destroying = false;
     bool _in_layout_query = false;
     int64_t _last_layout_flush_ms = 0;
+    int64_t _last_layout_flush_dur_ms = 0;
     DeviceProfile _profile = DeviceProfile::Desktop;
     float _dpr = 1.0f;
     ViewportMeta _viewport_meta;
@@ -403,20 +408,27 @@ private:
     std::unordered_map<uint32_t, std::string> _attached_streams;
     struct IframeState {
         std::string loaded_key;
+        uint32_t loaded_nav_gen = 0;
         Url url;
+        Url base_url;
         int width = 300;
         int height = 150;
         std::vector<Stylesheet> sheets;
+        std::vector<std::string> loaded_sheet_keys;
+        bool sheets_synced = false;
         std::shared_ptr<Document> doc_keepalive;
+        StyleMap styles;
         std::unique_ptr<LayoutBox> layout;
         StyleRuleCache rule_cache;
         ImageCache images;
         SoftwareRenderer sw;
         std::unordered_set<uint32_t> executed_scripts;
     };
+    bool sync_iframe_stylesheets(Node* iframe_node, IframeState& st, int64_t deadline_ms);
     std::unordered_map<uint32_t, IframeState> _iframes;
 
     Url _current_url;
+    Url _base_url;
     std::vector<Url> _history;
     int _history_idx = -1;
 
@@ -446,7 +458,6 @@ private:
     size_t _cross_nav_img_bytes = 0;
     bool _has_deferred_lazy_images = false;
     float _last_lazy_check_scroll_y = 0.0f;
-    int64_t _last_console_sync_ms = 0;
     std::unique_ptr<LayoutBox> _layout;
     std::shared_ptr<DisplayList> _page_dl = std::make_shared<DisplayList>();
     uint64_t _dl_gen = 0;
@@ -622,6 +633,7 @@ private:
         bool push_history = true;
     };
     PendingNavigation _pending_nav;
+    int _pending_nav_depth = 0;
     ProgressCallback _on_progress;
     BeginNavigationCallback _on_begin_navigation;
     CancelCheck      _is_cancelled;

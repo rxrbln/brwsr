@@ -112,6 +112,7 @@ struct DrawCmd {
     int         font_weight = 400;
     bool        font_italic = false;
     FontFamily  font_family = FontFamily::Sans;
+    std::shared_ptr<const FontFamilyList> font_families;
     float       letter_spacing = 0.0f;
     bool        underline = false;
     bool        line_through = false;
@@ -119,7 +120,7 @@ struct DrawCmd {
     // Image payload
     std::shared_ptr<Image> image;
     ObjectFit object_fit = ObjectFit::Fill;
-    bool      filter_invert = false;
+    float     filter_invert = 0.0f;
     float     filter_brightness = 1.0f;
     float     filter_grayscale = 0.0f;
 

@@ -2364,6 +2364,14 @@ std::vector<Declaration> parse_inline_style(std::string_view decls, bool drop_un
 Stylesheet parse_css(std::string_view css, const MediaEnv& env) {
     Stylesheet sheet;
     sheet.sheet_id = g_next_sheet_id.fetch_add(1, std::memory_order_relaxed);
+    if (!css.empty()) {
+        uint64_t h = 14695981039346656037ULL;
+        for (unsigned char c : css) {
+            h ^= c;
+            h *= 1099511628211ULL;
+        }
+        sheet.source_hash = h ? h : 1ULL;
+    }
     uint32_t order = 0;
     uint32_t anon_layer_id = 0;
     std::vector<ScopeCondition> scopes;

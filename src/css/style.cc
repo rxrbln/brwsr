@@ -1372,7 +1372,7 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
     case PropId::Filter: {
         std::string low = ascii_lower(val);
         if (low == "none") {
-            st.filter_invert = false;
+            st.filter_invert = 0.0f;
             st.filter_opacity = 1.0f;
             st.filter_brightness = 1.0f;
             st.filter_grayscale = 0.0f;
@@ -1389,7 +1389,7 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
                 return true;
             };
             float fv = 0.0f;
-            if (parse_fn_val("invert(", fv)) st.filter_invert = (fv >= 0.5f);
+            if (parse_fn_val("invert(", fv)) st.filter_invert = std::clamp(fv, 0.0f, 1.0f);
             if (parse_fn_val("opacity(", fv)) st.filter_opacity = std::clamp(fv, 0.0f, 1.0f);
             if (parse_fn_val("brightness(", fv)) st.filter_brightness = std::max(0.0f, fv);
             if (parse_fn_val("grayscale(", fv)) st.filter_grayscale = std::clamp(fv, 0.0f, 1.0f);
@@ -2640,17 +2640,90 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
         break;
     }
     case PropId::Font: {
-        for (auto t : split_css_tokens(val)) {
-            if (ascii_ieq(t, "bold")) st.font_weight = 700;
-            else if (ascii_ieq(t, "italic")) st.font_italic = true;
-            else {
+        // CSS Fonts shorthand: [style] [variant] [weight] size[/line-height] family-list
+        // Split top-level whitespace tokens until we consume the font-size token; the remainder is font-family.
+        size_t pos = 0;
+        const size_t n = val.size();
+        bool found_size = false;
+        int parsed_weight = 400;
+        bool parsed_italic = false;
+        float parsed_size = 0.0f;
+        float parsed_lh = -1.0f;
+        size_t family_pos = n;
+
+        while (pos < n) {
+            while (pos < n && (val[pos] == ' ' || val[pos] == '\t' || val[pos] == '\n' || val[pos] == '\r')) ++pos;
+            if (pos >= n) break;
+            size_t start = pos;
+            char q = 0;
+            while (pos < n) {
+                char c = val[pos];
+                if (q) {
+                    if (c == '\\' && pos + 1 < n) { pos += 2; continue; }
+                    if (c == q) q = 0;
+                } else {
+                    if (c == '"' || c == '\'') q = c;
+                    else if (c == ' ' || c == '\t' || c == '\n' || c == '\r') break;
+                }
+                ++pos;
+            }
+            std::string_view t = val.substr(start, pos - start);
+            if (!found_size) {
+                if (ascii_ieq(t, "bold") || ascii_ieq(t, "bolder")) { parsed_weight = 700; continue; }
+                if (ascii_ieq(t, "normal") || ascii_ieq(t, "lighter")) { continue; }
+                if (ascii_ieq(t, "italic") || ascii_ieq(t, "oblique")) { parsed_italic = true; continue; }
+                if (ascii_ieq(t, "small-caps")) { continue; }
+                int w = 0;
+                if (t.size() == 3 && t[0] >= '1' && t[0] <= '9' && t[1] == '0' && t[2] == '0' && parse_int(t, w)) {
+                    parsed_weight = w;
+                    continue;
+                }
                 size_t sl = t.find('/');
                 std::string_view sz_part = (sl == std::string_view::npos) ? t : t.substr(0, sl);
                 Length l;
                 if (parse_length(sz_part, l, parent_font, root_font, vw, vh) && !l.is_auto()) {
                     float px = l.resolve(parent_font, parent_font, root_font, vw, vh);
-                    if (px >= 6.0f && px <= 128.0f) st.font_size = px;
+                    if (px >= 1.0f && px <= 200.0f) {
+                        parsed_size = px;
+                        found_size = true;
+                        if (sl != std::string_view::npos) {
+                            std::string_view lh_part = t.substr(sl + 1);
+                            if (ascii_ieq(lh_part, "normal")) {
+                                parsed_lh = 1.35f;
+                            } else {
+                                Length ll;
+                                if (parse_length(lh_part, ll, px, root_font, vw, vh) && !ll.is_auto()) {
+                                    if (ll.unit == Length::Unit::Px && lh_part.find("px") == std::string_view::npos && lh_part.find("pt") == std::string_view::npos) {
+                                        if (ll.value > 0.1f && ll.value < 10.0f) parsed_lh = ll.value;
+                                    } else {
+                                        float lpx = ll.resolve(px, px, root_font, vw, vh);
+                                        if (lpx > 1.0f) parsed_lh = std::clamp(lpx / std::max(1.0f, px), 0.8f, 6.0f);
+                                    }
+                                }
+                            }
+                        }
+                        family_pos = pos;
+                        break;
+                    }
                 }
+            }
+        }
+        if (found_size) {
+            st.font_weight = parsed_weight;
+            st.font_italic = parsed_italic;
+            st.font_size = parsed_size;
+            st.line_height = (parsed_lh > 0.0f) ? parsed_lh : 1.35f;
+            if (family_pos < n) {
+                std::string_view fam_sv = trim_view(val.substr(family_pos));
+                if (!fam_sv.empty()) {
+                    parse_css_font_family(fam_sv, st.font_family, st.font_families);
+                }
+            }
+        } else {
+            // Fallback for partial shorthand without size
+            for (auto t : split_css_tokens(val)) {
+                if (ascii_ieq(t, "bold")) st.font_weight = 700;
+                else if (ascii_ieq(t, "italic")) st.font_italic = true;
             }
         }
         break;
@@ -2680,12 +2753,7 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
         st.font_italic = ascii_ieq(val, "italic") || ascii_ieq(val, "oblique");
         break;
     case PropId::FontFamily: {
-        if (ascii_icontains(val, "mono") || ascii_icontains(val, "courier") || ascii_icontains(val, "consolas"))
-            st.font_family = FontFamily::Mono;
-        else if (ascii_icontains(val, "sans") || ascii_icontains(val, "arial") || ascii_icontains(val, "helvetica") || ascii_icontains(val, "system-ui") || ascii_icontains(val, "segoe"))
-            st.font_family = FontFamily::Sans;
-        else if (ascii_icontains(val, "serif") || ascii_icontains(val, "georgia") || ascii_icontains(val, "times"))
-            st.font_family = FontFamily::Serif;
+        parse_css_font_family(val, st.font_family, st.font_families);
         break;
     }
     case PropId::LineHeight: {
@@ -3482,6 +3550,7 @@ void compute_rec(const Node* node, const ComputedStyle* parent, float root_font,
         st.font_weight = parent->font_weight;
         st.font_italic = parent->font_italic;
         st.font_family = parent->font_family;
+        st.font_families = parent->font_families;
         st.line_height = parent->line_height;
         st.text_align = parent->text_align;
         st.text_align_set = parent->text_align_set;
@@ -3921,6 +3990,7 @@ void compute_rec(const Node* node, const ComputedStyle* parent, float root_font,
                 ps->font_weight = st.font_weight;
                 ps->font_italic = st.font_italic;
                 ps->font_family = st.font_family;
+                ps->font_families = st.font_families;
                 ps->line_height = st.line_height;
                 ps->text_align = st.text_align;
                 ps->text_transform = st.text_transform;
@@ -4244,12 +4314,111 @@ const Stylesheet& default_ua_stylesheet() {
     return kUa;
 }
 
+// CSS Scoping L1 §3: Shadow DOM <style> blocks MUST remain scoped to their own shadow tree
+// and must never leak into the outer document cascade even if a caller's author_sheets list
+// collected <style> elements across shadow roots.
+static uint64_t fnv1a_css_source(std::string_view css) {
+    if (css.empty()) return 0;
+    uint64_t h = 14695981039346656037ULL;
+    for (unsigned char c : css) {
+        h ^= c;
+        h *= 1099511628211ULL;
+    }
+    return h ? h : 1ULL;
+}
+
+// Zero-allocation hash of a <style> element's text_content() without building a temporary std::string.
+static uint64_t fnv1a_node_text(const Node* root) {
+    uint64_t h = 14695981039346656037ULL;
+    bool any = false;
+    std::vector<const Node*> stack;
+    stack.reserve(8);
+    for (size_t i = root->children.size(); i > 0; --i) {
+        stack.push_back(root->children[i - 1].get());
+    }
+    while (!stack.empty()) {
+        const Node* cur = stack.back();
+        stack.pop_back();
+        if (!cur) continue;
+        if (cur->type == NodeType::Text) {
+            if (!cur->text.empty()) {
+                any = true;
+                for (unsigned char c : cur->text) {
+                    h ^= c;
+                    h *= 1099511628211ULL;
+                }
+            }
+        } else {
+            for (size_t i = cur->children.size(); i > 0; --i) {
+                stack.push_back(cur->children[i - 1].get());
+            }
+        }
+    }
+    return any ? (h ? h : 1ULL) : 0ULL;
+}
+
+static void build_light_doc_sheets(const Document& doc,
+                                   const std::vector<Stylesheet>& author_sheets,
+                                   std::vector<const Stylesheet*>& out) {
+    out.clear();
+    out.reserve(1 + author_sheets.size());
+    out.push_back(&default_ua_stylesheet());
+    if (author_sheets.empty() || !doc.root) return;
+
+    // Fast path: collect candidate hashes from author_sheets first; if none have a source_hash, skip DOM walk.
+    std::unordered_set<uint64_t> author_hashes;
+    author_hashes.reserve(author_sheets.size());
+    for (const auto& s : author_sheets) {
+        if (s.source_hash != 0) author_hashes.insert(s.source_hash);
+    }
+    if (author_hashes.empty()) {
+        for (const auto& s : author_sheets) out.push_back(&s);
+        return;
+    }
+
+    std::unordered_set<uint64_t> shadow_hashes;
+    std::unordered_set<uint64_t> light_hashes;
+    // Iterative traversal to avoid std::function recursion overhead across large DOMs.
+    std::vector<std::pair<const Node*, bool>> stack;
+    stack.reserve(256);
+    stack.emplace_back(doc.root.get(), false);
+    while (!stack.empty()) {
+        const auto [n, in_shadow] = stack.back();
+        stack.pop_back();
+        if (!n) continue;
+        if (n->is_element() && n->tag == "style" && !n->has_attr("disabled")) {
+            uint64_t h = fnv1a_node_text(n);
+            if (h != 0 && author_hashes.find(h) != author_hashes.end()) {
+                if (in_shadow) shadow_hashes.insert(h);
+                else light_hashes.insert(h);
+            }
+        }
+        if (n->shadow_root) stack.emplace_back(n->shadow_root.get(), true);
+        for (const auto& ch : n->children) stack.emplace_back(ch.get(), in_shadow);
+    }
+
+    if (shadow_hashes.empty()) {
+        for (const auto& s : author_sheets) out.push_back(&s);
+        return;
+    }
+    for (const auto& acss : doc.adopted_css) {
+        uint64_t h = fnv1a_css_source(acss);
+        if (h != 0) light_hashes.insert(h);
+    }
+    for (const auto& s : author_sheets) {
+        if (s.source_hash != 0 &&
+            shadow_hashes.find(s.source_hash) != shadow_hashes.end() &&
+            light_hashes.find(s.source_hash) == light_hashes.end()) {
+            continue;
+        }
+        out.push_back(&s);
+    }
+}
+
 StyleMap compute_styles(const Document& doc, const std::vector<Stylesheet>& author_sheets,
                         const MediaEnv& env, StyleRuleCache* cache) {
     std::vector<const Stylesheet*> all;
-    all.reserve(1 + author_sheets.size());
-    all.push_back(&default_ua_stylesheet());
-    for (const auto& s : author_sheets) all.push_back(&s);
+    build_light_doc_sheets(doc, author_sheets, all);
 
     auto compiled = get_or_build_compiled(all, cache);
     ScopedHasMemo has_memo;
@@ -4286,7 +4455,9 @@ namespace {
 bool compute_styles_subtree_impl(const Document& doc, const Node* subtree_root,
                                  const std::vector<Stylesheet>& author_sheets,
                                  const MediaEnv& env, StyleMap& styles,
-                                 StyleRuleCache* cache) {
+                                 StyleRuleCache* cache,
+                                 const std::vector<const Stylesheet*>* prebuilt_all = nullptr,
+                                 const std::shared_ptr<const CompiledRuleSet>* prebuilt_compiled = nullptr) {
     if (!doc.root) return false;
     if (subtree_root && !subtree_root->is_element() && !subtree_root->is_document()) {
         if (subtree_root->dirty_style_subtree) const_cast<Node*>(subtree_root)->dirty_style_subtree = false;
@@ -4335,11 +4506,20 @@ bool compute_styles_subtree_impl(const Document& doc, const Node* subtree_root,
         }
     }
 
-    std::vector<const Stylesheet*> all;
-    all.reserve(1 + author_sheets.size());
-    all.push_back(&default_ua_stylesheet());
-    for (const auto& s : author_sheets) all.push_back(&s);
-    auto compiled = get_or_build_compiled(all, cache);
+    std::vector<const Stylesheet*> local_all;
+    const std::vector<const Stylesheet*>* all_ptr = prebuilt_all;
+    if (!all_ptr) {
+        build_light_doc_sheets(doc, author_sheets, local_all);
+        all_ptr = &local_all;
+    }
+    const auto& all = *all_ptr;
+    std::shared_ptr<const CompiledRuleSet> local_compiled;
+    const CompiledRuleSet* compiled_ptr = prebuilt_compiled ? prebuilt_compiled->get() : nullptr;
+    if (!compiled_ptr) {
+        local_compiled = get_or_build_compiled(all, cache);
+        compiled_ptr = local_compiled.get();
+    }
+    const CompiledRuleSet* compiled = compiled_ptr;
     ScopedHasMemo has_memo;
 
     StyleScratch scratch;
@@ -4421,8 +4601,14 @@ void update_styles(Document& doc, const std::vector<Stylesheet>& author_sheets,
 
     std::vector<Node*> dirty_roots;
     collect_dirty_subtrees(doc.root.get(), dirty_roots);
+    std::vector<const Stylesheet*> all;
+    std::shared_ptr<const CompiledRuleSet> compiled;
+    if (!dirty_roots.empty()) {
+        build_light_doc_sheets(doc, author_sheets, all);
+        compiled = get_or_build_compiled(all, cache);
+    }
     for (Node* r : dirty_roots) {
-        if (compute_styles_subtree_impl(doc, r, author_sheets, env, styles, cache)) {
+        if (compute_styles_subtree_impl(doc, r, author_sheets, env, styles, cache, &all, &compiled)) {
             clear_dirty_subtree_flags(doc.root.get());
             doc.has_subtree_dirty_style = false;
             if (out_dirty_roots) {
@@ -4531,6 +4717,105 @@ void CustomPropMap::erase_local(std::string_view key) {
         large->emplace(std::move(k), std::move(ent));
     } else {
         local.push_back({{std::string(key), {}}, true});
+    }
+}
+
+void parse_css_font_family(std::string_view val, FontFamily& out_generic,
+                           std::shared_ptr<const FontFamilyList>& out_stack) {
+    // Split on top-level commas respecting quotes
+    std::vector<std::string> names;
+    bool has_explicit_generic = false;
+    bool has_hint_generic = false;
+    FontFamily explicit_generic = FontFamily::Sans;
+    FontFamily hint_generic = FontFamily::Sans;
+
+    size_t i = 0;
+    const size_t n = val.size();
+    while (i <= n) {
+        size_t start = i;
+        char q = 0;
+        while (i < n) {
+            char c = val[i];
+            if (q) {
+                if (c == '\\' && i + 1 < n) { i += 2; continue; }
+                if (c == q) q = 0;
+            } else {
+                if (c == '"' || c == '\'') q = c;
+                else if (c == ',') break;
+            }
+            ++i;
+        }
+        std::string_view item = val.substr(start, i - start);
+        if (i < n && val[i] == ',') ++i;
+        else i = n + 1;
+
+        std::string_view trimmed = trim_view(item);
+        if (trimmed.empty()) continue;
+        const bool was_quoted = (trimmed.size() >= 2 &&
+                                 ((trimmed.front() == '"' && trimmed.back() == '"') ||
+                                  (trimmed.front() == '\'' && trimmed.back() == '\'')));
+        std::string norm = normalize_font_family_name(trimmed);
+        if (norm.empty()) continue;
+
+        bool is_generic_kw = false;
+        if (!was_quoted) {
+            if (norm == "sans-serif" || norm == "system-ui" || norm == "-apple-system" ||
+                norm == "blinkmacsystemfont" || norm == "ui-sans-serif" ||
+                norm == "cursive" || norm == "fantasy" || norm == "emoji" || norm == "math") {
+                is_generic_kw = true;
+                if (!has_explicit_generic) {
+                    explicit_generic = FontFamily::Sans;
+                    has_explicit_generic = true;
+                }
+            } else if (norm == "serif" || norm == "ui-serif") {
+                is_generic_kw = true;
+                if (!has_explicit_generic) {
+                    explicit_generic = FontFamily::Serif;
+                    has_explicit_generic = true;
+                }
+            } else if (norm == "monospace" || norm == "ui-monospace") {
+                is_generic_kw = true;
+                if (!has_explicit_generic) {
+                    explicit_generic = FontFamily::Mono;
+                    has_explicit_generic = true;
+                }
+            }
+        }
+
+        if (!is_generic_kw) {
+            if (!has_hint_generic) {
+                if (norm.find("mono") != std::string::npos || norm.find("courier") != std::string::npos ||
+                    norm.find("consolas") != std::string::npos || norm == "menlo" || norm == "monaco") {
+                    hint_generic = FontFamily::Mono;
+                    has_hint_generic = true;
+                } else if (norm.find("sans") != std::string::npos || norm.find("arial") != std::string::npos ||
+                           norm.find("helvetica") != std::string::npos || norm.find("segoe") != std::string::npos ||
+                           norm == "verdana" || norm == "tahoma" || norm == "roboto" || norm == "inter") {
+                    hint_generic = FontFamily::Sans;
+                    has_hint_generic = true;
+                } else if (norm.find("serif") != std::string::npos || norm.find("georgia") != std::string::npos ||
+                           norm.find("times") != std::string::npos || norm.find("garamond") != std::string::npos ||
+                           norm == "palatino" || norm == "cambria") {
+                    hint_generic = FontFamily::Serif;
+                    has_hint_generic = true;
+                }
+            }
+            // Deduplicate while preserving priority order
+            bool dup = false;
+            for (const auto& existing : names) {
+                if (existing == norm) { dup = true; break; }
+            }
+            if (!dup) names.push_back(std::move(norm));
+        }
+    }
+
+    if (has_explicit_generic) out_generic = explicit_generic;
+    else if (has_hint_generic) out_generic = hint_generic;
+
+    if (names.empty()) {
+        out_stack.reset();
+    } else {
+        out_stack = make_font_family_list(std::move(names));
     }
 }
 

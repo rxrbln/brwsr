@@ -91,6 +91,7 @@ struct Node {
     // Live pixel backing shared by <canvas> (2D/WebGL), <video> frames, and <iframe> snapshots
     std::shared_ptr<Image> media_image;
     std::shared_ptr<Document> iframe_doc;
+    uint32_t iframe_nav_gen = 0;
 
     // Built-in <audio controls> / <video controls> UI state
     struct MediaUiState {

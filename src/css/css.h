@@ -432,6 +432,7 @@ struct Stylesheet {
     std::vector<PropertyRule> properties;
     std::vector<std::string> layer_order; // ordered cascade layers (earliest = lowest normal priority)
     uint64_t sheet_id = 0;
+    uint64_t source_hash = 0; // FNV-1a hash of original CSS source text
 };
 
 struct MediaEnv {

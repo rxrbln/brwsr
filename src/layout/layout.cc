@@ -391,25 +391,37 @@ struct LayoutCtx {
     mutable std::unordered_map<ColNatHKey, float, ColNatHKeyHash> col_nat_h_cache;
     mutable std::unordered_map<const Node*, bool> inline_blk_cache;
 
-    // 8-entry per-LayoutCtx MRU cache mapping (family, px_i, bold, italic) -> ASCII advance/kern snapshot.
+    // 8-entry per-LayoutCtx MRU cache mapping (family, families, px_i, weight, italic) -> ASCII advance/kern snapshot.
     // Eliminates 10,000+ FontEngine shared_mutex acquisitions per layout pass.
     struct FontMruEntry {
-        uint32_t key = 0xFFFFFFFFu;
+        uint64_t key = 0xFFFFFFFFFFFFFFFFULL;
+        const FontFamilyList* families = nullptr;
         AsciiMetricsSnapshot snap;
     };
     mutable std::array<FontMruEntry, 8> font_mru{};
     mutable uint8_t font_mru_count = 0;
 
-    const AsciiMetricsSnapshot& get_font_snap(FontFamily fam, float size_px, int weight, bool italic) const {
-        const bool bold = weight >= 600;
+    const AsciiMetricsSnapshot& get_font_snap(FontFamily fam, float size_px, int weight, bool italic,
+                                              const FontFamilyList* families = nullptr) const {
+        const uint32_t fhash = families ? families->hash : 0u;
+        const uint32_t w = (fhash == 0u)
+            ? static_cast<uint32_t>(weight >= 600 ? 700 : 400)
+            : static_cast<uint32_t>(std::clamp(weight, 100, 900));
         const int px = std::clamp(static_cast<int>(std::round(size_px)), 6, 128);
-        const uint32_t key = (static_cast<uint32_t>(static_cast<uint8_t>(fam)) << 18) |
-                             (static_cast<uint32_t>(bold ? 1u : 0u) << 17) |
-                             (static_cast<uint32_t>(italic ? 1u : 0u) << 16) |
-                             static_cast<uint32_t>(px & 0xFFFF);
-        if (font_mru_count > 0 && font_mru[0].key == key) return font_mru[0].snap;
+        const uint64_t key = (static_cast<uint64_t>(fhash) << 32) |
+                             (static_cast<uint64_t>(static_cast<uint8_t>(fam)) << 20) |
+                             (static_cast<uint64_t>(w) << 9) |
+                             (static_cast<uint64_t>(italic ? 1u : 0u) << 8) |
+                             static_cast<uint64_t>(px & 0xFF);
+        auto same_stack = [](const FontFamilyList* a, const FontFamilyList* b) -> bool {
+            if (a == b) return true;
+            if (!a || !b) return false;
+            return *a == *b;
+        };
+        if (font_mru_count > 0 && font_mru[0].key == key && same_stack(font_mru[0].families, families))
+            return font_mru[0].snap;
         for (uint8_t i = 1; i < font_mru_count; ++i) {
-            if (font_mru[i].key == key) {
+            if (font_mru[i].key == key && same_stack(font_mru[i].families, families)) {
                 std::swap(font_mru[0], font_mru[i]);
                 return font_mru[0].snap;
             }
@@ -419,16 +431,18 @@ struct LayoutCtx {
             font_mru[i] = std::move(font_mru[i - 1]);
         }
         font_mru[0].key = key;
-        fonts.fill_ascii_snapshot(fam, size_px, weight, italic, font_mru[0].snap);
+        font_mru[0].families = families;
+        fonts.fill_ascii_snapshot(fam, size_px, weight, italic, font_mru[0].snap, families);
         return font_mru[0].snap;
     }
 
-    float measure_text_fast(std::string_view text, FontFamily fam, float size_px, int weight, bool italic) const {
+    float measure_text_fast(std::string_view text, FontFamily fam, float size_px, int weight, bool italic,
+                            const FontFamilyList* families = nullptr) const {
         const size_t n = text.size();
         if (n == 0) return 0.0f;
-        const AsciiMetricsSnapshot& snap = get_font_snap(fam, size_px, weight, italic);
+        const AsciiMetricsSnapshot& snap = get_font_snap(fam, size_px, weight, italic, families);
         if (snap.has_kern && !snap.fast_kern) {
-            return fonts.measure_text(text, fam, size_px, weight, italic);
+            return fonts.measure_text(text, fam, size_px, weight, italic, families);
         }
         float w = 0.0f;
         uint8_t prev = 0;
@@ -436,7 +450,7 @@ struct LayoutCtx {
         for (size_t i = 0; i < n; ++i) {
             const uint8_t b = static_cast<uint8_t>(text[i]);
             if (b >= 0x80u) {
-                return fonts.measure_text(text, fam, size_px, weight, italic);
+                return fonts.measure_text(text, fam, size_px, weight, italic, families);
             }
             if (ktbl && i > 0 && prev >= 32u && b >= 32u) {
                 int16_t k = ktbl[static_cast<size_t>(prev - 32u) * 96u + static_cast<size_t>(b - 32u)];
@@ -862,7 +876,7 @@ struct LayoutCtx {
     }
 
     float measure_text_spaced(std::string_view text, const ComputedStyle& st) const {
-        float w = measure_text_fast(text, st.font_family, st.font_size, st.font_weight, st.font_italic);
+        float w = measure_text_fast(text, st.font_family, st.font_size, st.font_weight, st.font_italic, st.font_families.get());
         if (st.letter_spacing != 0.0f) {
             size_t ncp = utf8_codepoint_count(text);
             if (ncp > 1) w = std::max(0.0f, w + st.letter_spacing * static_cast<float>(ncp - 1));
@@ -950,7 +964,10 @@ struct LayoutCtx {
             const auto& prev = lines.back().items.back();
             return prev.run.node == piece.node && prev.run.color == st.color &&
                    prev.run.font_size == st.font_size && prev.run.font_weight == st.font_weight &&
-                   prev.run.font_family == st.font_family && prev.run.background == st.background &&
+                   prev.run.font_italic == st.font_italic &&
+                   prev.run.font_family == st.font_family &&
+                   font_family_lists_equal(prev.run.font_families, st.font_families) &&
+                   prev.run.background == st.background &&
                    prev.run.letter_spacing == st.letter_spacing && prev.valign == st.vertical_align &&
                    prev.run.visible == st.visible && prev.run.pad_x == piece.pad_x &&
                    prev.run.pad_y == piece.pad_y && prev.run.opacity == piece.opacity;
@@ -988,6 +1005,7 @@ struct LayoutCtx {
             it.run.font_weight = st.font_weight;
             it.run.font_italic = st.font_italic;
             it.run.font_family = st.font_family;
+            it.run.font_families = st.font_families;
             it.run.letter_spacing = st.letter_spacing;
             it.run.underline = st.underline;
             it.run.line_through = st.line_through;
@@ -1018,7 +1036,7 @@ struct LayoutCtx {
 
             const ComputedStyle& st = *piece.style;
             const float lh = st.font_size * st.line_height;
-            const float space_w = get_font_snap(st.font_family, st.font_size, st.font_weight, st.font_italic).space_w;
+            const float space_w = get_font_snap(st.font_family, st.font_size, st.font_weight, st.font_italic, st.font_families.get()).space_w;
             const bool preserve_nl = (st.white_space == WhiteSpace::Pre || st.white_space == WhiteSpace::PreWrap || st.white_space == WhiteSpace::PreLine);
             const bool preserve_sp = (st.white_space == WhiteSpace::Pre || st.white_space == WhiteSpace::PreWrap);
             const bool allow_wrap = (st.white_space != WhiteSpace::NoWrap && st.white_space != WhiteSpace::Pre);
@@ -1123,7 +1141,8 @@ struct LayoutCtx {
             while (line.size() > 1) {
                 if (!line.back().is_box) {
                     float ell_w = fonts.measure_text(ell, line.back().run.font_family, line.back().run.font_size,
-                                                     line.back().run.font_weight, line.back().run.font_italic);
+                                                     line.back().run.font_weight, line.back().run.font_italic,
+                                                     line.back().run.font_families.get());
                     if (total_w - line.back().w + ell_w <= bl.avail) break;
                 }
                 total_w -= line.back().w;
@@ -1133,11 +1152,13 @@ struct LayoutCtx {
                 auto& last = line.back();
                 float prefix_w = total_w - last.w;
                 float ell_w = fonts.measure_text(ell, last.run.font_family, last.run.font_size,
-                                                 last.run.font_weight, last.run.font_italic);
+                                                 last.run.font_weight, last.run.font_italic,
+                                                 last.run.font_families.get());
                 float budget = std::max(0.0f, bl.avail - prefix_w - last.run.pad_x * 2.0f - ell_w);
                 auto measure_run_sv = [&](std::string_view sv) -> float {
                     float cw = fonts.measure_text(sv, last.run.font_family, last.run.font_size,
-                                                  last.run.font_weight, last.run.font_italic);
+                                                  last.run.font_weight, last.run.font_italic,
+                                                  last.run.font_families.get());
                     if (last.run.letter_spacing != 0.0f) {
                         size_t ncp = utf8_codepoint_count(sv);
                         if (ncp > 1) cw += last.run.letter_spacing * static_cast<float>(ncp - 1);
@@ -1457,10 +1478,14 @@ struct LayoutCtx {
         }
         if (node->is_element() && (node->tag == "img" || node->tag == "video" || node->tag == "canvas" || node->tag == "iframe")) {
             float iw = 0.0f, ih = 0.0f;
+            bool img_ratio_only = false;
             if (auto img = find_img_for(node)) {
                 const float density = (node->tag == "img") ? std::max(1.0f, node->img_density) : 1.0f;
                 iw = static_cast<float>(img->width) / density;
                 ih = static_cast<float>(img->height) / density;
+                if (node->tag == "img" && img->svg_ratio_only && !node->has_attr("width") && !node->has_attr("height")) {
+                    img_ratio_only = true;
+                }
             } else {
                 if (node->has_attr("width")) parse_float(node->attr("width"), iw);
                 if (node->has_attr("height")) parse_float(node->attr("height"), ih);
@@ -1469,6 +1494,9 @@ struct LayoutCtx {
             if (has_definite_h(st.height, -1.0f) && iw > 0.0f && ih > 0.0f) {
                 float rh = len(st.height, 0.0f, st.font_size);
                 iw = rh * (iw / ih);
+            } else if (img_ratio_only) {
+                indep = false;
+                iw = std::min(iw, std::min(max_w, 300.0f));
             }
             return iw > 0.0f ? clamp_intrinsic_w(st, iw + pad, pad, max_w, unconstrained)
                              : clamp_intrinsic_w(st, pad, pad, max_w, unconstrained);
@@ -1924,7 +1952,7 @@ struct LayoutCtx {
             tb->style.z_index = 0;
             tb->style.z_index_auto = true;
             tb->style.opacity = 1.0f;
-            tb->style.filter_invert = false;
+            tb->style.filter_invert = 0.0f;
             tb->style.overflow = Overflow::Visible;
             tb->style.overflow_x = Overflow::Visible;
             tb->style.overflow_y = Overflow::Visible;
@@ -2623,6 +2651,12 @@ struct LayoutCtx {
                 return mw;
             };
 
+            bool has_explicit_fr = false;
+            for (size_t c = 0; c < ncols; ++c) {
+                GridTrack track = (c < st.grid_cols.size()) ? st.grid_cols[c]
+                                : (st.grid_auto_flow_col ? st.grid_auto_col : GridTrack::single(Length::auto_len()));
+                if (track.max_len.unit == Length::Unit::Fr) { has_explicit_fr = true; break; }
+            }
             float fixed_sum = 0.0f, intr_sum = 0.0f;
             for (size_t c = 0; c < ncols; ++c) {
                 GridTrack track = (c < st.grid_cols.size()) ? st.grid_cols[c]
@@ -2658,7 +2692,17 @@ struct LayoutCtx {
                     is_intr_col[c] = true;
                     intr_sum += col_w[c];
                 } else if (track.is_auto()) {
-                    col_fr[c] = 1.0f;
+                    // CSS Grid L1 §11.5: size auto tracks to their content when paired with explicit
+                    // fr tracks or in implicit grid-auto-flow: column grids; otherwise distribute
+                    // available container width flexibly so large content never overflows sibling tracks.
+                    if (has_explicit_fr || (st.grid_auto_flow_col && st.grid_cols.empty())) {
+                        float iw = measure_col_items(c, false);
+                        col_w[c] = iw;
+                        is_intr_col[c] = true;
+                        intr_sum += iw;
+                    } else {
+                        col_fr[c] = 1.0f;
+                    }
                 } else if (track.max_len.unit == Length::Unit::Fr) {
                     col_fr[c] = std::max(0.01f, track.max_len.value);
                 } else {
@@ -3490,7 +3534,7 @@ struct LayoutCtx {
         } else if (is_block_level(pst.display) || (is_out_of_flow(pst) && !pst.left.is_auto() && !pst.right.is_auto())) {
             bw = std::max(0.0f, containing_w - pb->mar_l - pb->mar_r);
         } else if (!pst.content.empty()) {
-            bw = measure_text_fast(pst.content, pst.font_family, pst.font_size, pst.font_weight, pst.font_italic) + hpb;
+            bw = measure_text_fast(pst.content, pst.font_family, pst.font_size, pst.font_weight, pst.font_italic, pst.font_families.get()) + hpb;
         } else {
             bw = hpb;
         }
@@ -3512,6 +3556,7 @@ struct LayoutCtx {
             run.font_weight = pst.font_weight;
             run.font_italic = pst.font_italic;
             run.font_family = pst.font_family;
+            run.font_families = pst.font_families;
             run.visible = pst.visible;
             pb->inline_runs.push_back(std::move(run));
             ch = lh;
@@ -3585,6 +3630,9 @@ struct LayoutCtx {
                 const float density = (node->tag == "img") ? std::max(1.0f, node->img_density) : 1.0f;
                 iw = static_cast<float>(img->width) / density;
                 ih = static_cast<float>(img->height) / density;
+                if (node->tag == "img" && img->svg_ratio_only && !node->has_attr("width") && !node->has_attr("height")) {
+                    svg_ratio_only = true;
+                }
             } else {
                 if (node->has_attr("width")) parse_float(node->attr("width"), iw);
                 if (node->has_attr("height")) parse_float(node->attr("height"), ih);
@@ -3746,6 +3794,7 @@ struct LayoutCtx {
                     r.color = st.color;
                     r.font_size = st.font_size;
                     r.font_family = st.font_family;
+                    r.font_families = st.font_families;
                     r.visible = st.visible;
                     box->inline_runs.push_back(std::move(r));
                 }
@@ -3788,12 +3837,13 @@ struct LayoutCtx {
                             r.color = text_col;
                             r.font_size = st.font_size;
                             r.font_family = st.font_family;
+                            r.font_families = st.font_families;
                             r.visible = st.visible;
                             box->inline_runs.push_back(std::move(r));
                         }
                         if (!showing_placeholder && caret_byte >= start && caret_byte <= end) {
                             std::string prefix = line.substr(0, caret_byte - start);
-                            caret_x = content_x + fonts.measure_text(prefix, st.font_family, st.font_size, st.font_weight, st.font_italic);
+                            caret_x = content_x + fonts.measure_text(prefix, st.font_family, st.font_size, st.font_weight, st.font_italic, st.font_families.get());
                             caret_y = ly;
                         }
                         if (nl == std::string::npos) break;
@@ -3814,6 +3864,7 @@ struct LayoutCtx {
                         r.color = text_col;
                         r.font_size = st.font_size;
                         r.font_family = st.font_family;
+                        r.font_families = st.font_families;
                         r.visible = st.visible;
                         box->inline_runs.push_back(std::move(r));
                     }
@@ -3828,7 +3879,7 @@ struct LayoutCtx {
                         } else {
                             prefix = raw_val.substr(0, caret_byte);
                         }
-                        float cx = content_x + fonts.measure_text(prefix, st.font_family, st.font_size, st.font_weight, st.font_italic);
+                        float cx = content_x + fonts.measure_text(prefix, st.font_family, st.font_size, st.font_weight, st.font_italic, st.font_families.get());
                         box->has_caret = true;
                         box->caret_rect = {cx, content_y + 1.0f, 1.5f, std::max(10.0f, lh - 2.0f)};
                     }
@@ -3880,6 +3931,7 @@ struct LayoutCtx {
                     r.font_weight = tst.font_weight;
                     r.font_italic = tst.font_italic;
                     r.font_family = tst.font_family;
+                    r.font_families = tst.font_families;
                     r.underline = tst.underline;
                     r.line_through = tst.line_through;
                     r.visible = tst.visible;
@@ -4016,6 +4068,7 @@ struct LayoutCtx {
                 bullet.color = st.color;
                 bullet.font_size = st.font_size;
                 bullet.font_family = st.font_family;
+                bullet.font_families = st.font_families;
                 bullet.visible = st.visible;
                 box->inline_runs.push_back(std::move(bullet));
             }

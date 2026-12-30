@@ -35,13 +35,24 @@ struct AtlasEntry {
     float u0 = 0, v0 = 0, u1 = 0, v1 = 0;
 };
 
-uint64_t atlas_key(uint32_t cp, FontFamily fam, int px, bool bold, bool italic) {
-    return (static_cast<uint64_t>(cp) << 24) |
-           (static_cast<uint64_t>(static_cast<uint8_t>(fam)) << 18) |
-           (static_cast<uint64_t>(bold ? 1 : 0) << 17) |
-           (static_cast<uint64_t>(italic ? 1 : 0) << 16) |
-           static_cast<uint64_t>(px & 0xFFFF);
-}
+struct AtlasGlyphKey {
+    uint64_t font_key = 0;
+    uint32_t cp = 0;
+    uint16_t px = 0;
+    bool operator==(const AtlasGlyphKey& o) const noexcept {
+        return cp == o.cp && px == o.px && font_key == o.font_key;
+    }
+};
+
+struct AtlasGlyphKeyHash {
+    size_t operator()(const AtlasGlyphKey& k) const noexcept {
+        uint64_t h = k.font_key ^ (static_cast<uint64_t>(k.cp) << 16) ^ k.px;
+        h ^= h >> 33;
+        h *= 0xFF51AFD7ED558CCDULL;
+        h ^= h >> 33;
+        return static_cast<size_t>(h);
+    }
+};
 
 struct GlVert {
     float   x, y, u, v;
@@ -415,12 +426,6 @@ struct GlBatch {
     }
 };
 
-inline uint64_t image_tex_sync_key(const Image& img) {
-    const uint32_t cv = img.content_version.load(std::memory_order_acquire);
-    const uint64_t av = img.anim_version.load(std::memory_order_acquire);
-    return (static_cast<uint64_t>(cv) << 32) ^ av;
-}
-
 void emit_rounded_rect_tris(std::vector<float>& out, Rect r, float radius) {
     if (r.empty()) return;
     float rad = std::clamp(radius, 0.0f, std::min(r.w, r.h) * 0.5f);
@@ -602,7 +607,7 @@ struct GlRenderer::Impl {
     int    atlas_dirty_y0 = kAtlasSize;
     int    atlas_dirty_y1 = 0;
     uint64_t frame_tick = 0;
-    std::unordered_map<uint64_t, AtlasEntry> glyphs;
+    std::unordered_map<AtlasGlyphKey, AtlasEntry, AtlasGlyphKeyHash> glyphs;
     GlBatch batch;
     GlGpuAccel gpu_accel;
     std::vector<GpuGlyphQuad> glyph_quad_scratch;
@@ -756,14 +761,14 @@ struct GlRenderer::Impl {
         atlas_dirty_y1 = kAtlasSize;
     }
 
-    const AtlasEntry& get_glyph(FontEngine& fonts, uint32_t cp, FontFamily fam, float sz, int weight, bool italic) {
-        bool bold = weight >= 600;
+    const AtlasEntry& get_glyph(FontEngine& fonts, uint32_t cp, FontFamily fam, float sz, int weight, bool italic,
+                                const FontFamilyList* families = nullptr) {
         int px = std::clamp(static_cast<int>(std::round(sz)), 6, 128);
-        uint64_t key = atlas_key(cp, fam, px, bold, italic);
+        AtlasGlyphKey key{fonts.font_cache_key(fam, weight, italic, families), cp, static_cast<uint16_t>(px)};
         auto it = glyphs.find(key);
         if (it != glyphs.end()) return it->second;
 
-        const GlyphBitmap& g = fonts.glyph(cp, fam, sz, weight, italic);
+        const GlyphBitmap& g = fonts.glyph(cp, fam, sz, weight, italic, families);
         AtlasEntry e;
         e.w = g.width; e.h = g.height;
         e.bx = g.bearing_x; e.by = g.bearing_y;
@@ -937,7 +942,7 @@ struct GlRenderer::Impl {
         return id;
     }
 
-    GLuint ensure_image_tex(Image& img, bool invert = false,
+    GLuint ensure_image_tex(Image& img, float invert = 0.0f,
                             float grayscale = 0.0f, float brightness = 1.0f) {
         const uint32_t img_cv = img.content_version.load(std::memory_order_acquire);
         const uint64_t img_av = img.anim_version.load(std::memory_order_acquire);
@@ -945,11 +950,12 @@ struct GlRenderer::Impl {
         const size_t need_bytes = static_cast<size_t>(img.width) * static_cast<size_t>(img.height) * 4u;
         if (px.size() < need_bytes) return 0;
 
+        const uint32_t inv_q = static_cast<uint32_t>(clamp_u8(invert * 255.0f));
         const uint32_t gs_q = static_cast<uint32_t>(clamp_u8(grayscale * 255.0f));
         const uint32_t br_q = static_cast<uint32_t>(std::clamp(static_cast<int>(std::round(brightness * 100.0f)), 0, 1000));
-        const bool has_filter = invert || gs_q > 0u || br_q != 100u;
+        const bool has_filter = inv_q > 0u || gs_q > 0u || br_q != 100u;
         if (has_filter) {
-            const uint32_t params = (invert ? 1u : 0u) | (gs_q << 1) | (br_q << 9);
+            const uint32_t params = inv_q | (gs_q << 8) | (br_q << 16);
             FilteredTexKey key{img.image_id, img.width, img.height, params};
             auto it = filtered_tex.find(key);
             if (it != filtered_tex.end() && it->second.w == img.width && it->second.h == img.height &&
@@ -977,13 +983,18 @@ struct GlRenderer::Impl {
             }
 
             std::vector<uint8_t> tmp(need_bytes);
+            const float inv = static_cast<float>(inv_q) / 255.0f;
             const float g = static_cast<float>(gs_q) / 255.0f;
             const float br = static_cast<float>(br_q) * 0.01f;
             for (size_t i = 0; i + 3 < need_bytes; i += 4) {
                 float rr = static_cast<float>(px[i + 0]);
                 float gg = static_cast<float>(px[i + 1]);
                 float bb = static_cast<float>(px[i + 2]);
-                if (invert) { rr = 255.0f - rr; gg = 255.0f - gg; bb = 255.0f - bb; }
+                if (inv_q > 0u) {
+                    rr += (255.0f - 2.0f * rr) * inv;
+                    gg += (255.0f - 2.0f * gg) * inv;
+                    bb += (255.0f - 2.0f * bb) * inv;
+                }
                 if (gs_q > 0u) {
                     float lum = 0.2126f * rr + 0.7152f * gg + 0.0722f * bb;
                     rr += (lum - rr) * g;
@@ -1138,7 +1149,8 @@ struct GlRenderer::Impl {
             }
             utf8::decode(cmd.text.data(), cmd.text.size(), [&](uint32_t cp) {
                 if (cp == utf8::kInvalid) cp = utf8::kReplacement;
-                get_glyph(fonts, cp, cmd.font_family, cmd.font_size, cmd.font_weight, cmd.font_italic);
+                get_glyph(fonts, cp, cmd.font_family, cmd.font_size, cmd.font_weight, cmd.font_italic,
+                          cmd.font_families.get());
             });
         }
         flush_atlas();
@@ -1490,7 +1502,8 @@ struct GlRenderer::Impl {
                 if (clip.empty()) break;
                 Rect r{cmd.rect.x, cmd.rect.y + shift_y, cmd.rect.w, cmd.rect.h};
                 if (!rect_visible_y(r, clip, 4.0f)) break;
-                FontMetrics fm = fonts.metrics(cmd.font_family, cmd.font_size, cmd.font_weight, cmd.font_italic);
+                FontMetrics fm = fonts.metrics(cmd.font_family, cmd.font_size, cmd.font_weight, cmd.font_italic,
+                                               cmd.font_families.get());
                 float pen_x = r.x;
                 float baseline = r.y + (r.h - (fm.ascent + fm.descent)) * 0.5f + fm.ascent;
 
@@ -1499,7 +1512,8 @@ struct GlRenderer::Impl {
                     utf8::decode(cmd.text.data(), cmd.text.size(), [&](uint32_t cp) {
                         if (cp == utf8::kInvalid) cp = utf8::kReplacement;
                         const AtlasEntry& e = get_glyph(fonts, cp, cmd.font_family, cmd.font_size,
-                                                        cmd.font_weight, cmd.font_italic);
+                                                        cmd.font_weight, cmd.font_italic,
+                                                        cmd.font_families.get());
                         if (atlas_dirty) {
                             if (!glyph_quad_scratch.empty()) {
                                 gpu_accel.draw_glyph_quads(atlas_tex, glyph_quad_scratch.data(),
@@ -1537,7 +1551,8 @@ struct GlRenderer::Impl {
                 utf8::decode(cmd.text.data(), cmd.text.size(), [&](uint32_t cp) {
                     if (cp == utf8::kInvalid) cp = utf8::kReplacement;
                     const AtlasEntry& e = get_glyph(fonts, cp, cmd.font_family, cmd.font_size,
-                                                    cmd.font_weight, cmd.font_italic);
+                                                    cmd.font_weight, cmd.font_italic,
+                                                    cmd.font_families.get());
                     if (atlas_dirty) {
                         batch.flush();
                         flush_atlas();
@@ -1593,11 +1608,11 @@ struct GlRenderer::Impl {
                         r.x += (r.w - nw) * 0.5f; r.w = nw;
                     }
                 }
-                const bool has_css_filter = (cmd.filter_invert ||
+                const bool has_css_filter = (cmd.filter_invert > 0.005f ||
                                              cmd.filter_grayscale > 0.005f ||
                                              std::fabs(cmd.filter_brightness - 1.0f) > 0.005f);
                 if (use_gpu) {
-                    GLuint base_tex = ensure_image_tex(*cmd.image, false, 0.0f, 1.0f);
+                    GLuint base_tex = ensure_image_tex(*cmd.image, 0.0f, 0.0f, 1.0f);
                     if (!has_css_filter && cmd.radius < 0.75f) {
                         gpu_accel.draw_textured_quad(base_tex, r, u0, v0, u1, v1, Color::white(), cmd.opacity);
                     } else {
@@ -1607,7 +1622,7 @@ struct GlRenderer::Impl {
                         qp.u0 = u0; qp.v0 = v0; qp.u1 = u1; qp.v1 = v1;
                         qp.opacity = cmd.opacity;
                         qp.radii = CornerRadii::uniform(cmd.radius);
-                        qp.filter.invert = cmd.filter_invert ? 1.0f : 0.0f;
+                        qp.filter.invert = cmd.filter_invert;
                         qp.filter.grayscale = cmd.filter_grayscale;
                         qp.filter.brightness = cmd.filter_brightness;
                         gpu_accel.draw_gpu_texture_quad(qp);

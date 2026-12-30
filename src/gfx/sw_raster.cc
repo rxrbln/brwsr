@@ -777,7 +777,8 @@ void draw_text(uint8_t* fb, int w, const IClip& clip, const std::vector<RClip>& 
     uint8_t text_a = clamp_u8(static_cast<float>(cmd.color.a) * cmd.opacity);
     if (text_a == 0 || cmd.text.empty()) return;
 
-    FontMetrics fm = fonts.metrics(cmd.font_family, font_size, cmd.font_weight, cmd.font_italic);
+    FontMetrics fm = fonts.metrics(cmd.font_family, font_size, cmd.font_weight, cmd.font_italic,
+                                   cmd.font_families.get());
     float pen_x = r.x;
     float baseline = r.y + (r.h - (fm.ascent + fm.descent)) * 0.5f + fm.ascent;
     const int baseline_i = static_cast<int>(std::round(baseline));
@@ -786,7 +787,8 @@ void draw_text(uint8_t* fb, int w, const IClip& clip, const std::vector<RClip>& 
 
     utf8::decode(cmd.text.data(), cmd.text.size(), [&](uint32_t cp) {
         if (cp == utf8::kInvalid) cp = utf8::kReplacement;
-        const GlyphBitmap& g = fonts.glyph(cp, cmd.font_family, font_size, cmd.font_weight, cmd.font_italic);
+        const GlyphBitmap& g = fonts.glyph(cp, cmd.font_family, font_size, cmd.font_weight, cmd.font_italic,
+                                           cmd.font_families.get());
         const int gx = static_cast<int>(std::round(pen_x)) + g.bearing_x;
         const int gy = baseline_i - g.bearing_y;
 
@@ -839,7 +841,12 @@ inline void blend_img_px(uint8_t* dst, uint8_t sr, uint8_t sg, uint8_t sb, uint8
     float rr = static_cast<float>(sr);
     float gg = static_cast<float>(sg);
     float bb = static_cast<float>(sb);
-    if (cmd.filter_invert) { rr = 255.0f - rr; gg = 255.0f - gg; bb = 255.0f - bb; }
+    if (cmd.filter_invert > 0.001f) {
+        const float inv = cmd.filter_invert;
+        rr += (255.0f - 2.0f * rr) * inv;
+        gg += (255.0f - 2.0f * gg) * inv;
+        bb += (255.0f - 2.0f * bb) * inv;
+    }
     if (cmd.filter_grayscale > 0.001f) {
         float lum = 0.2126f * rr + 0.7152f * gg + 0.0722f * bb;
         float g = cmd.filter_grayscale;
@@ -898,7 +905,7 @@ void draw_image(uint8_t* fb, int w, const IClip& clip, const std::vector<RClip>&
     if (op_u8 == 0) return;
     const bool has_rclip = !rclips.empty();
     const bool has_round = (rad >= 0.5f);
-    const bool has_filter = cmd.filter_invert || cmd.filter_grayscale > 0.001f ||
+    const bool has_filter = cmd.filter_invert > 0.001f || cmd.filter_grayscale > 0.001f ||
                             std::fabs(cmd.filter_brightness - 1.0f) > 0.01f;
 
     const float src_span_x = (u1 - u0) * static_cast<float>(img.width);

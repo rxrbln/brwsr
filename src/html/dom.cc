@@ -111,9 +111,17 @@ void Node::set_attr(std::string_view name, std::string_view value) {
         }
     }
     const bool is_id = (key == "id");
+    const bool is_iframe_src = is_element() && tag == "iframe" && (key == "src" || key == "srcdoc");
+    if (is_iframe_src) {
+        ++iframe_nav_gen;
+        if (owner_doc) {
+            owner_doc->_has_iframes = true;
+            if (connected) owner_doc->resources_dirty = true;
+        }
+    }
     if (owner_doc && connected) {
         if (is_stylesheet_node(this)) owner_doc->stylesheets_dirty = true;
-        if (key == "src" || key == "srcset" || key == "poster" ||
+        if (key == "src" || key == "srcdoc" || key == "srcset" || key == "poster" ||
             (key == "style" && (value.find("url(") != std::string_view::npos ||
                                 value.find("URL(") != std::string_view::npos))) {
             owner_doc->resources_dirty = true;
@@ -140,7 +148,7 @@ void Node::remove_attr(std::string_view name) {
     const bool is_id = ascii_ieq(name, "id");
     if (owner_doc && connected) {
         if (is_stylesheet_node(this)) owner_doc->stylesheets_dirty = true;
-        if (ascii_ieq(name, "src") || ascii_ieq(name, "srcset") || ascii_ieq(name, "poster"))
+        if (ascii_ieq(name, "src") || ascii_ieq(name, "srcdoc") || ascii_ieq(name, "srcset") || ascii_ieq(name, "poster"))
             owner_doc->resources_dirty = true;
     }
     for (auto it = attrs.begin(); it != attrs.end(); ++it) {

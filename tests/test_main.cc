@@ -5089,26 +5089,27 @@ void test_agent1_woff2_avif_typo() {
         brwsr::FontEngine fe;
         CHECK(fe.load_font_memory("TestWoff2Sans", woff2.data(), woff2.size(), 400, false));
         CHECK(fe.loaded_web_font_count() == 1);
-        const auto& gA = fe.glyph('A', brwsr::FontFamily::Sans, 32.0f, 400, false);
-        const auto& gB = fe.glyph('B', brwsr::FontFamily::Sans, 32.0f, 400, false);
-        const auto& gV = fe.glyph('V', brwsr::FontFamily::Sans, 32.0f, 400, false);
-        const auto& ge = fe.glyph('e', brwsr::FontFamily::Sans, 32.0f, 400, false);
+        auto woff2_stack = brwsr::make_font_family_list({"testwoff2sans"});
+        const auto& gA = fe.glyph('A', brwsr::FontFamily::Sans, 32.0f, 400, false, woff2_stack.get());
+        const auto& gB = fe.glyph('B', brwsr::FontFamily::Sans, 32.0f, 400, false, woff2_stack.get());
+        const auto& gV = fe.glyph('V', brwsr::FontFamily::Sans, 32.0f, 400, false, woff2_stack.get());
+        const auto& ge = fe.glyph('e', brwsr::FontFamily::Sans, 32.0f, 400, false, woff2_stack.get());
         CHECK(gA.width > 0 && gA.height > 0);
         CHECK(gB.width > gA.width && gB.height > 0); // Composite glyph 'B' combines 'A' + 'V' shifted by +100
 
         // OpenType format-0 kerning checks
-        float k_av = fe.kerning('A', 'V', brwsr::FontFamily::Sans, 32.0f, 400, false);
-        float k_ae = fe.kerning('A', 'e', brwsr::FontFamily::Sans, 32.0f, 400, false);
-        float k_va = fe.kerning('V', 'A', brwsr::FontFamily::Sans, 32.0f, 400, false);
+        float k_av = fe.kerning('A', 'V', brwsr::FontFamily::Sans, 32.0f, 400, false, woff2_stack.get());
+        float k_ae = fe.kerning('A', 'e', brwsr::FontFamily::Sans, 32.0f, 400, false, woff2_stack.get());
+        float k_va = fe.kerning('V', 'A', brwsr::FontFamily::Sans, 32.0f, 400, false, woff2_stack.get());
         CHECK(k_av < -3.0f && std::fabs(k_av - (-120.0f * 32.0f / 1000.0f)) < 0.05f);
         CHECK(k_ae > 1.0f && std::fabs(k_ae - (40.0f * 32.0f / 1000.0f)) < 0.05f);
         CHECK(k_va == 0.0f);
 
-        float w_av = fe.measure_text("AV", brwsr::FontFamily::Sans, 32.0f, 400, false);
-        float w_ae = fe.measure_text("Ae", brwsr::FontFamily::Sans, 32.0f, 400, false);
+        float w_av = fe.measure_text("AV", brwsr::FontFamily::Sans, 32.0f, 400, false, woff2_stack.get());
+        float w_ae = fe.measure_text("Ae", brwsr::FontFamily::Sans, 32.0f, 400, false, woff2_stack.get());
         CHECK(std::fabs(w_av - (gA.advance + gV.advance + k_av)) < 0.05f);
         CHECK(std::fabs(w_ae - (gA.advance + ge.advance + k_ae)) < 0.05f);
-        auto laid = fe.layout_text("AVe", brwsr::FontFamily::Sans, 32.0f, 400, false);
+        auto laid = fe.layout_text("AVe", brwsr::FontFamily::Sans, 32.0f, 400, false, brwsr::TextDirection::Auto, woff2_stack.get());
         CHECK(laid.size() == 3);
         CHECK(std::fabs(laid[1].x - (gA.advance + k_av)) < 0.05f);
 
@@ -7285,6 +7286,655 @@ void test_top201_crashes_and_speedometer_regressions() {
     }
 }
 
+void test_wave2_webfonts_and_layout() {
+    // Minimal valid big-endian TTF builder supporting custom glyph advances for selected ASCII codepoints.
+    auto build_mini_ttf = [](uint16_t adv_a, uint16_t adv_z, bool has_a, bool has_z) -> std::vector<uint8_t> {
+        auto wr16 = [](std::vector<uint8_t>& b, size_t off, uint16_t v) { abi::wr_be16(b.data() + off, v); };
+        auto wr32 = [](std::vector<uint8_t>& b, size_t off, uint32_t v) { abi::wr_be32(b.data() + off, v); };
+        // Build 3 glyphs: gid 0 (.notdef), gid 1 ('A' if has_a), gid 2 ('Z' if has_z)
+        // Always include 'e' (gid 3) so has_latin can be tested when has_a is true.
+        const uint16_t nglyphs = 4;
+        std::vector<uint8_t> t_head(54, 0);
+        wr32(t_head, 0, 0x00010000u);
+        wr32(t_head, 12, 0x5F0F3CF5u); // magicNumber
+        wr16(t_head, 18, 1000);        // unitsPerEm
+        wr16(t_head, 36, 0); wr16(t_head, 38, 0); wr16(t_head, 40, 1000); wr16(t_head, 42, 800);
+        wr16(t_head, 50, 1);           // indexToLocFormat = long (32-bit offsets)
+
+        std::vector<uint8_t> t_maxp(6, 0);
+        wr32(t_maxp, 0, 0x00010000u);
+        wr16(t_maxp, 4, nglyphs);
+
+        std::vector<uint8_t> t_hhea(36, 0);
+        wr32(t_hhea, 0, 0x00010000u);
+        wr16(t_hhea, 4, 800);          // ascender
+        wr16(t_hhea, 6, static_cast<uint16_t>(static_cast<int16_t>(-200))); // descender
+        wr16(t_hhea, 34, nglyphs);     // numberOfHMetrics
+
+        std::vector<uint8_t> t_hmtx(nglyphs * 4, 0);
+        wr16(t_hmtx, 0 * 4, 500);
+        wr16(t_hmtx, 1 * 4, adv_a);
+        wr16(t_hmtx, 2 * 4, adv_z);
+        wr16(t_hmtx, 3 * 4, 500);
+
+        // Simple 1-contour triangle glyph (empty outline for .notdef, valid box for gids 1..3)
+        auto make_box_glyf = [](int16_t x1, int16_t y1) -> std::vector<uint8_t> {
+            std::vector<uint8_t> g(28, 0);
+            abi::wr_be16(g.data() + 0, 1); // numberOfContours = 1
+            abi::wr_be16(g.data() + 2, 0); // xMin
+            abi::wr_be16(g.data() + 4, 0); // yMin
+            abi::wr_be16(g.data() + 6, static_cast<uint16_t>(x1));
+            abi::wr_be16(g.data() + 8, static_cast<uint16_t>(y1));
+            abi::wr_be16(g.data() + 10, 3); // endPtsOfContours[0] = 3 (4 pts)
+            abi::wr_be16(g.data() + 12, 0); // instructionLength = 0
+            // 4 points: (0,0), (x1,0), (x1,y1), (0,y1) with short-vec flags
+            // flags: on-curve(1) | x-short(2) | y-short(4) | x-pos(16) | y-pos(32)
+            // Point 0: dx=0 (same=16), dy=0 (same=32) -> flag = 1|16|32 = 49
+            // Point 1: dx=+100 (short+pos = 2|16), dy=0 (same=32) -> flag = 1|2|16|32 = 51
+            // Point 2: dx=0 (same=16), dy=+100 (short+pos = 4|32) -> flag = 1|4|16|32 = 53
+            // Point 3: dx=-100 (short = 2), dy=0 (same=32) -> flag = 1|2|32 = 35
+            g[14] = 49; g[15] = 51; g[16] = 53; g[17] = 35;
+            g[18] = 100; g[19] = 100; // x deltas for pt1 (+100) and pt3 (-100)
+            g[20] = 100;              // y delta for pt2 (+100)
+            return g;
+        };
+        std::vector<uint8_t> box_g = make_box_glyf(100, 100);
+        std::vector<uint8_t> t_glyf;
+        std::vector<uint8_t> t_loca((nglyphs + 1) * 4, 0);
+        wr32(t_loca, 0, 0);
+        for (uint16_t gi = 1; gi <= nglyphs; ++gi) {
+            wr32(t_loca, gi * 4, static_cast<uint32_t>(t_glyf.size()));
+            if (gi < nglyphs) t_glyf.insert(t_glyf.end(), box_g.begin(), box_g.end());
+        }
+        wr32(t_loca, nglyphs * 4, static_cast<uint32_t>(t_glyf.size()));
+
+        // Format-4 cmap mapping requested codepoints
+        std::vector<std::pair<uint16_t, uint16_t>> mappings;
+        if (has_a) mappings.push_back({'A', 1});
+        if (has_z) mappings.push_back({'Z', 2});
+        if (has_a) mappings.push_back({'e', 3});
+        mappings.push_back({0xFFFFu, 0});
+        const uint16_t seg_count = static_cast<uint16_t>(mappings.size());
+        const uint16_t seg_count_x2 = static_cast<uint16_t>(seg_count * 2u);
+        std::vector<uint8_t> sub(16 + seg_count * 8, 0);
+        wr16(sub, 0, 4);
+        wr16(sub, 2, static_cast<uint16_t>(sub.size()));
+        wr16(sub, 6, seg_count_x2);
+        size_t p_end = 14;
+        size_t p_start = p_end + seg_count_x2 + 2;
+        size_t p_delta = p_start + seg_count_x2;
+        size_t p_ro = p_delta + seg_count_x2;
+        for (uint16_t i = 0; i < seg_count; ++i) {
+            uint16_t cp = mappings[i].first;
+            uint16_t gid = mappings[i].second;
+            wr16(sub, p_end + i * 2, cp);
+            wr16(sub, p_start + i * 2, cp);
+            int16_t delta = (cp == 0xFFFFu) ? 1 : static_cast<int16_t>(gid - cp);
+            wr16(sub, p_delta + i * 2, static_cast<uint16_t>(delta));
+            wr16(sub, p_ro + i * 2, 0);
+        }
+        std::vector<uint8_t> t_cmap(12 + sub.size(), 0);
+        wr16(t_cmap, 0, 0); wr16(t_cmap, 2, 1);
+        wr16(t_cmap, 4, 3); wr16(t_cmap, 6, 1); wr32(t_cmap, 8, 12);
+        std::memcpy(t_cmap.data() + 12, sub.data(), sub.size());
+
+        struct Tbl { const char* tag; std::vector<uint8_t> data; };
+        std::vector<Tbl> tbls = {
+            {"cmap", std::move(t_cmap)},
+            {"glyf", std::move(t_glyf)},
+            {"head", std::move(t_head)},
+            {"hhea", std::move(t_hhea)},
+            {"hmtx", std::move(t_hmtx)},
+            {"loca", std::move(t_loca)},
+            {"maxp", std::move(t_maxp)},
+        };
+        const uint16_t nt = static_cast<uint16_t>(tbls.size());
+        std::vector<uint8_t> sfnt(12 + nt * 16, 0);
+        wr32(sfnt, 0, 0x00010000u);
+        wr16(sfnt, 4, nt);
+        for (uint16_t i = 0; i < nt; ++i) {
+            uint32_t off = static_cast<uint32_t>(sfnt.size());
+            sfnt.insert(sfnt.end(), tbls[i].data.begin(), tbls[i].data.end());
+            while (sfnt.size() & 3u) sfnt.push_back(0);
+            size_t rec = 12 + size_t(i) * 16;
+            std::memcpy(sfnt.data() + rec, tbls[i].tag, 4);
+            wr32(sfnt, rec + 8, off);
+            wr32(sfnt, rec + 12, static_cast<uint32_t>(tbls[i].data.size()));
+        }
+        return sfnt;
+    };
+
+    // 1. Per-family @font-face isolation + case-insensitive lookup + multi-family fallback stack
+    {
+        auto ttf_feather = build_mini_ttf(1200, 0, true, false);  // 'A' = 1200 FUnits, NO 'Z'
+        auto ttf_second  = build_mini_ttf(300, 950, true, true);  // 'A' = 300 FUnits, 'Z' = 950 FUnits
+
+        brwsr::FontEngine fe;
+        const float generic_a_before = fe.measure_text("A", brwsr::FontFamily::Sans, 32.0f, 400, false);
+
+        CHECK(fe.register_web_font("Feather", 400, false, ttf_feather.data(), ttf_feather.size()));
+        CHECK(fe.register_web_font("CustomFallback", 400, false, ttf_second.data(), ttf_second.size()));
+        CHECK(fe.has_web_font("feather"));
+        CHECK(fe.has_web_font("  'FEATHER'  "));
+        CHECK(!fe.has_web_font("UnregisteredFont"));
+
+        // Generic sans-serif MUST remain completely untouched when decorative/icon families load!
+        const float generic_a_after = fe.measure_text("A", brwsr::FontFamily::Sans, 32.0f, 400, false);
+        CHECK(std::fabs(generic_a_after - generic_a_before) < 0.01f);
+
+        // Multi-family stack: "Feather", "CustomFallback", sans-serif
+        brwsr::FontFamily gen = brwsr::FontFamily::Serif;
+        std::shared_ptr<const brwsr::FontFamilyList> stack;
+        brwsr::parse_css_font_family("\"Feather\", 'CustomFallback', sans-serif", gen, stack);
+        CHECK(gen == brwsr::FontFamily::Sans);
+        CHECK(stack && stack->names.size() == 2 && stack->names[0] == "feather" && stack->names[1] == "customfallback");
+
+        // 'A' comes from Feather (1200 FUnits -> 38.4px at 32px)
+        const float feather_a = fe.measure_text("A", gen, 32.0f, 400, false, stack.get());
+        CHECK(feather_a > 36.0f && feather_a < 41.0f);
+        // 'Z' is missing in Feather, falls back to CustomFallback (950 FUnits -> 30.4px at 32px)
+        const float fallback_z = fe.measure_text("Z", gen, 32.0f, 400, false, stack.get());
+        CHECK(fallback_z > 28.0f && fallback_z < 33.0f);
+        // 'M' is missing in both web fonts, falls back cleanly to generic sans-serif
+        const float generic_m = fe.measure_text("M", brwsr::FontFamily::Sans, 32.0f, 400, false);
+        const float stack_m = fe.measure_text("M", gen, 32.0f, 400, false, stack.get());
+        CHECK(std::fabs(stack_m - generic_m) < 0.01f);
+
+        // End-to-end CSS + Layout verification: Feather element vs generic sans-serif element
+        auto doc = brwsr::parse_html(R"HTML(
+            <div id="a" style="font-family: 'Feather', sans-serif; font-size: 32px;">A</div>
+            <div id="b" style="font-family: sans-serif; font-size: 32px;">A</div>
+        )HTML");
+        auto styles = brwsr::compute_styles(*doc, {}, 800, 600);
+        brwsr::ImageCache imgs;
+        auto root = brwsr::compute_layout(*doc, styles, fe, imgs, 800, 600);
+        const auto* ba = root->find_box(doc->get_element_by_id("a"));
+        const auto* bb = root->find_box(doc->get_element_by_id("b"));
+        CHECK(ba && !ba->inline_runs.empty() && bb && !bb->inline_runs.empty());
+        if (ba && !ba->inline_runs.empty() && bb && !bb->inline_runs.empty()) {
+            CHECK(ba->inline_runs[0].rect.w > 36.0f);
+            CHECK(std::fabs(bb->inline_runs[0].rect.w - generic_a_before) < 0.5f);
+        }
+
+        // Explicitly targeting "sans-serif" via @font-face DOES override generic FontFamily::Sans
+        CHECK(fe.register_web_font("sans-serif", 400, false, ttf_second.data(), ttf_second.size()));
+        const float overridden_sans_a = fe.measure_text("A", brwsr::FontFamily::Sans, 32.0f, 400, false);
+        CHECK(overridden_sans_a > 8.5f && overridden_sans_a < 11.0f); // 300 FUnits -> 9.6px at 32px
+    }
+
+    // 2. Shadow DOM <style> isolation (Reddit #expand-user-drawer-button & Rotten Tomatoes <a>/.container)
+    {
+        auto doc = brwsr::parse_html(R"HTML(
+            <div id="outer" class="container">
+                <a id="lnk" href="/">Home</a>
+                <button id="drawer" class="icon">...</button>
+                <x-widget id="host"></x-widget>
+            </div>
+        )HTML");
+        brwsr::Node* host = doc->get_element_by_id("host");
+        CHECK(host != nullptr);
+        const std::string shadow_css_str =
+            ".icon { position: absolute; left: 50%; top: 50%; } "
+            ".container { width: 500px; max-width: 500px; } "
+            "a { display: block; position: absolute; width: 100%; }";
+        if (host) {
+            auto sr = std::make_unique<brwsr::Node>();
+            sr->type = brwsr::NodeType::Document;
+            sr->shadow_host = host;
+            auto st_el = std::make_unique<brwsr::Node>();
+            st_el->type = brwsr::NodeType::Element;
+            st_el->tag = "style";
+            st_el->parent = sr.get();
+            auto st_txt = std::make_unique<brwsr::Node>();
+            st_txt->type = brwsr::NodeType::Text;
+            st_txt->text = shadow_css_str;
+            st_txt->parent = st_el.get();
+            st_el->children.push_back(std::move(st_txt));
+            sr->children.push_back(std::move(st_el));
+
+            auto inner = std::make_unique<brwsr::Node>();
+            inner->type = brwsr::NodeType::Element;
+            inner->tag = "span";
+            inner->set_attr("id", "shadow_icon");
+            inner->set_attr("class", "icon");
+            inner->parent = sr.get();
+            sr->children.push_back(std::move(inner));
+            host->shadow_root = std::move(sr);
+        }
+
+        // Simulate caller passing both light stylesheet and accidentally-collected shadow <style>
+        std::vector<brwsr::Stylesheet> sheets;
+        sheets.push_back(brwsr::parse_css(".container { width: 1100px; }", 1280, 800));
+        sheets.push_back(brwsr::parse_css(shadow_css_str, 1280, 800));
+        auto styles = brwsr::compute_styles(*doc, sheets, 1280, 800);
+
+        const auto* outer = doc->get_element_by_id("outer");
+        const auto* lnk = doc->get_element_by_id("lnk");
+        const auto* drawer = doc->get_element_by_id("drawer");
+        CHECK(outer && styles[outer].width.value == 1100.0f);
+        CHECK(lnk && styles[lnk].display == brwsr::Display::Inline && styles[lnk].position == brwsr::Position::Static);
+        CHECK(drawer && styles[drawer].position == brwsr::Position::Static);
+        // Shadow element inside host->shadow_root MUST still receive its own shadow styles
+        const brwsr::Node* shadow_icon = (host && host->shadow_root && host->shadow_root->children.size() > 1)
+                                             ? host->shadow_root->children[1].get() : nullptr;
+        CHECK(shadow_icon && styles[shadow_icon].position == brwsr::Position::Absolute);
+    }
+
+    // 3. ViewBox-only <img src="...svg"> default sizing (Archive.org media-icon regression)
+    {
+        brwsr::Image vb_only, explicit_wh;
+        CHECK(brwsr::decode_svg("<svg viewBox='0 0 300 300'><rect width='300' height='300' fill='black'/></svg>",
+                                0, 0, brwsr::Color::black(), vb_only));
+        CHECK(vb_only.svg_ratio_only);
+        CHECK(brwsr::decode_svg("<svg width='64' height='64' viewBox='0 0 300 300'><rect width='300' height='300'/></svg>",
+                                0, 0, brwsr::Color::black(), explicit_wh));
+        CHECK(!explicit_wh.svg_ratio_only);
+
+        auto doc = brwsr::parse_html("<div style='width:41px'><img id='ic' src='icon.svg'></div>");
+        auto styles = brwsr::compute_styles(*doc, {}, 800, 600);
+        brwsr::FontEngine fe;
+        brwsr::ImageCache imgs;
+        imgs["icon.svg"] = std::make_shared<brwsr::Image>(vb_only);
+        auto root = brwsr::compute_layout(*doc, styles, fe, imgs, 800, 600);
+        const auto* bic = root->find_box(doc->get_element_by_id("ic"));
+        CHECK(bic && std::fabs(bic->border_box.w - 41.0f) < 1.0f && std::fabs(bic->border_box.h - 41.0f) < 1.0f);
+    }
+
+    // 4. CSS Grid auto column intrinsic sizing (t-online nav bar + auto 1fr + non-overflowing auto auto)
+    {
+        auto doc = brwsr::parse_html(R"HTML(
+            <div id="nav" style="display:grid; grid-auto-flow:column; gap:16px; width:900px;">
+                <div id="n1" style="white-space:nowrap;">Hi</div>
+                <div id="n2" style="white-space:nowrap;">Wirtschaft &amp; Finanzen</div>
+                <div id="n3" style="white-space:nowrap;">Sport</div>
+            </div>
+            <div id="g2" style="display:grid; grid-template-columns:auto 1fr; width:400px;">
+                <div id="a1" style="width:80px; height:20px;"></div>
+                <div id="a2" style="height:20px;"></div>
+            </div>
+        )HTML");
+        auto styles = brwsr::compute_styles(*doc, {}, 1000, 800);
+        brwsr::FontEngine fe;
+        brwsr::ImageCache imgs;
+        auto root = brwsr::compute_layout(*doc, styles, fe, imgs, 1000, 800);
+        const auto* bn1 = root->find_box(doc->get_element_by_id("n1"));
+        const auto* bn2 = root->find_box(doc->get_element_by_id("n2"));
+        const auto* bn3 = root->find_box(doc->get_element_by_id("n3"));
+        CHECK(bn1 && bn2 && bn3);
+        if (bn1 && bn2 && bn3) {
+            CHECK(bn2->border_box.w > bn1->border_box.w + 40.0f);
+            CHECK(bn3->border_box.x >= bn2->border_box.x + bn2->border_box.w + 15.0f);
+        }
+        const auto* ba1 = root->find_box(doc->get_element_by_id("a1"));
+        const auto* ba2 = root->find_box(doc->get_element_by_id("a2"));
+        CHECK(ba1 && ba2);
+        if (ba1 && ba2) {
+            CHECK(std::fabs(ba1->border_box.w - 80.0f) < 1.0f);
+            CHECK(std::fabs(ba2->border_box.w - 320.0f) < 1.0f);
+        }
+    }
+
+    // 5. Fractional CSS filter: invert(50%)
+    {
+        auto doc = brwsr::parse_html("<img id='im' src='b.png' style='width:4px;height:4px;filter:invert(50%)'>");
+        auto styles = brwsr::compute_styles(*doc, {}, 100, 100);
+        const auto* im = doc->get_element_by_id("im");
+        CHECK(im && std::fabs(styles[im].filter_invert - 0.5f) < 0.01f);
+        auto img = std::make_shared<brwsr::Image>();
+        img->width = 4; img->height = 4;
+        img->rgba.assign(4 * 4 * 4, 0);
+        for (size_t i = 0; i < 16; ++i) img->rgba[i * 4 + 3] = 255; // solid black
+        brwsr::DisplayList dl;
+        brwsr::DrawCmd cmd;
+        cmd.op = brwsr::DrawOp::Image;
+        cmd.rect = {0, 0, 4, 4};
+        cmd.image = img;
+        cmd.filter_invert = 0.5f;
+        dl.cmds.push_back(cmd);
+        brwsr::FontEngine fe;
+        std::vector<uint8_t> fb(4 * 4 * 4, 0);
+        brwsr::SoftwareRenderer::render_band(dl, fe, fb.data(), 4, 4, 0.0f, 1.0f);
+        // Black inverted 50% => ~128 gray (not 0 and not 255!)
+        CHECK(fb[0] >= 120 && fb[0] <= 136 && fb[1] >= 120 && fb[1] <= 136);
+    }
+}
+
+// ============================================================================
+// Wave-2 Speedometer 3, Reddit & Top-201 SPA JS Regressions
+// ============================================================================
+void test_wave2_speedometer_reddit_spa_js() {
+    using namespace brwsr;
+    {
+        Browser b(800, 600, true);
+        const char* html = R"HTML(<!doctype html><html><head>
+            <link id="csslink" rel="stylesheet" href="https://example.com/app.css">
+        </head><body>
+            <div id="alertManager" style="width:320px;height:120px;">hello</div>
+            <div id="autoBox">auto width box</div>
+            <svg id="sv"><rect id="rc" class="c1"></rect></svg>
+        </body></html>)HTML";
+        CHECK(b.load_html(html, Url::parse("https://example.com/")));
+        if (b.js_engine().available()) {
+            b.js_engine().set_module_fetcher([](std::string_view url, std::string& out) -> bool {
+                if (url == "https://example.com/app.css") {
+                    out = ".a { color: red; } @media (min-width: 1px) { .b { display: block; } }";
+                    return true;
+                }
+                return false;
+            });
+            b.update();
+            std::string res;
+            CHECK(b.js_engine().eval(
+                "(function(){"
+                "  var efp = document.elementFromPoint(20, 20);"
+                "  var efpOk = (typeof document.elementFromPoint === 'function') && (typeof document.elementsFromPoint === 'function') && (efp !== null);"
+                "  var lnk = document.getElementById('csslink');"
+                "  var cssRulesOk = !!(lnk.sheet && lnk.sheet.cssRules && lnk.sheet.cssRules.length === 2);"
+                "  var rc = document.getElementById('rc');"
+                "  var svgOk = (typeof SVGAnimatedString === 'function') && (rc instanceof SVGElement) && (rc.className instanceof SVGAnimatedString) && (rc.className.baseVal === 'c1');"
+                "  var urlA = new URL('a://');"
+                "  var urlOk = (urlA.href === 'a://') && (urlA.protocol === 'a:') && (urlA.host === '') && URL.canParse('a://') && (URL.parse('a://').href === 'a://');"
+                "  var ioeOk = ('IntersectionObserverEntry' in window) && ('intersectionRatio' in IntersectionObserverEntry.prototype) && ('contentRect' in ResizeObserverEntry.prototype) && ('addedNodes' in MutationRecord.prototype);"
+                "  var winNamedOk = (typeof alertManager === 'object') && (alertManager === document.getElementById('alertManager')) && (window.alertManager === alertManager);"
+                "  var flatOk = (function(){ return Array.prototype.flat.call(arguments).join(','); })('x', ['y', 'z']) === 'x,y,z';"
+                "  var flatMapOk = (function(){ return Array.prototype.flatMap.call(arguments, function(v){ return [v, v + '!']; }).join(','); })('a', 'b') === 'a,a!,b,b!';"
+                "  var host = document.createElement('div'); host.innerHTML = '<span>keep</span>';"
+                "  var saved = host.firstChild; host.textContent = '';"
+                "  var frag = document.createDocumentFragment(); var appRes = frag.appendChild(saved);"
+                "  var detachOk = (appRes === saved) && (frag.firstChild === saved) && (saved.textContent === 'keep');"
+                "  var autoW = parseFloat(getComputedStyle(document.getElementById('autoBox')).width);"
+                "  var widthOk = isFinite(autoW) && autoW > 0;"
+                "  var locksOk = !!(navigator.locks && typeof navigator.locks.request === 'function' && typeof navigator.locks.query === 'function');"
+                "  return [efpOk, cssRulesOk, svgOk, urlOk, ioeOk, winNamedOk, flatOk, flatMapOk, detachOk, widthOk, locksOk].join('|');"
+                "})()", &res));
+            CHECK(res == "true|true|true|true|true|true|true|true|true|true|true");
+
+            CHECK(b.js_engine().eval(
+                "(function(){"
+                "  window.__lockOut = '';"
+                "  navigator.locks.request('res-1', function(lock){ window.__lockOut = lock.name + ':' + lock.mode; });"
+                "})()"));
+            b.tick_frame(false, 1.0f / 60.0f);
+            CHECK(b.js_engine().eval("window.__lockOut", &res) && res == "res-1:exclusive");
+        }
+    }
+
+    {
+        Browser b(800, 600, true);
+        const char* html = R"HTML(<!doctype html><html><body>
+            <iframe id="f2" srcdoc="<!doctype html><html><body><x-widget id='w'></x-widget></body></html>"></iframe>
+        </body></html>)HTML";
+        CHECK(b.load_html(html, Url::parse("https://example.com/")));
+        if (b.js_engine().available()) {
+            Node* f2 = b.document()->get_element_by_id("f2");
+            CHECK(f2 != nullptr && f2->iframe_doc != nullptr);
+            if (f2 && f2->iframe_doc) {
+                std::string err, res;
+                CHECK(b.js_engine().eval_in_iframe(
+                    f2,
+                    "class XWidget extends HTMLElement {"
+                    "  connectedCallback() { this.attachShadow({mode:'open'}).innerHTML = '<b class=\"ok\">' + this.isConnected + '</b>'; }"
+                    "}"
+                    "customElements.define('x-widget', XWidget);",
+                    "https://example.com/sub/index.html", &err) && err.empty());
+                CHECK(b.js_engine().eval(
+                    "document.getElementById('f2').contentDocument.getElementById('w').shadowRoot.querySelector('.ok').textContent",
+                    &res) && res == "true");
+
+                CHECK(b.js_engine().eval_in_iframe(
+                    f2,
+                    "let rafCount = 0;"
+                    "function mockAPIs() { RemoteAPI.tag = 'mocked'; requestAnimationFrame = function(cb){ rafCount++; cb(1); }; }",
+                    "https://example.com/sub/index.html", &err) && err.empty());
+                CHECK(b.js_engine().eval_in_iframe(
+                    f2,
+                    "const top = 42; class Base {} const Sub = class extends Base {};"
+                    "const RemoteAPI = { tag: 'init' };"
+                    "mockAPIs();"
+                    "requestAnimationFrame(function(){});"
+                    "window.__perfRes = top + '|' + RemoteAPI.tag + '|' + (new Sub() instanceof Base) + '|' + window.rafCount;",
+                    "https://example.com/sub/index.html", &err) && err.empty());
+                CHECK(b.js_engine().eval("document.getElementById('f2').contentWindow.__perfRes", &res) &&
+                      res == "42|mocked|true|1");
+
+                CHECK(b.js_engine().eval(
+                    "(function(){"
+                    "  var f = document.getElementById('f2');"
+                    "  f.__tag = 'alive';"
+                    "  for (var i = 0; i < 4000; i++) { var o = { a: i, b: [i, i + 1] }; }"
+                    "  return (document.getElementById('f2') === f) + '|' + document.getElementById('f2').__tag;"
+                    "})()", &res) && res == "true|alive");
+            }
+        }
+    }
+}
+
+void test_wave2_browser_loader_redirects() {
+    using namespace brwsr;
+    {
+        Browser b(800, 600, true);
+        const char* html = R"HTML(<!doctype html><html><head><title>Initial</title></head><body>
+            <script>window.location.href = "data:text/html,<title>RedirectedOK</title><p id='msg'>done</p>";</script>
+            <script>window.__abandoned_ran = true;</script>
+        </body></html>)HTML";
+        CHECK(b.load_html(html, Url::parse("https://example.test/start")));
+        if (b.js_engine().available()) {
+            CHECK(b.document() && b.document()->title == "RedirectedOK");
+            std::string res;
+            CHECK(b.js_engine().eval("String(window.__abandoned_ran) + '|' + (document.getElementById('msg') ? document.getElementById('msg').textContent : '')", &res));
+            CHECK(res == "undefined|done");
+        }
+    }
+
+    {
+        Browser b(800, 600, true);
+        const char* html = R"HTML(<!doctype html><html><head>
+            <base target="_blank">
+            <base href="https://cdn.example.test/assets/">
+            <noscript><meta http-equiv="refresh" content="0; url=https://example.test/nojs"></noscript>
+            <title>BaseOK</title>
+        </head><body><a id="lnk" href="app.js">go</a></body></html>)HTML";
+        CHECK(b.load_html(html, Url::parse("https://app.example.test/page")));
+        CHECK(b.current_url().str() == "https://app.example.test/page");
+        CHECK(b.base_url().str() == "https://cdn.example.test/assets/");
+        CHECK(b.document() && b.document()->title == "BaseOK");
+        if (b.js_engine().available()) {
+            std::string res;
+            CHECK(b.js_engine().eval("location.href + '|' + document.baseURI", &res));
+            CHECK(res == "https://app.example.test/page|https://cdn.example.test/assets/");
+        }
+    }
+
+    {
+        Browser b(800, 600, false);
+        const char* host_html = R"HTML(<!doctype html><html><body><div id="host"></div></body></html>)HTML";
+        CHECK(b.load_html(host_html, Url::parse("https://example.test/")));
+        if (b.js_engine().available()) {
+            std::string res;
+            CHECK(b.js_engine().eval(
+                "(function(){"
+                "  window.__loads = [];"
+                "  var f = document.createElement('iframe');"
+                "  f.style.width = '400px'; f.style.height = '300px';"
+                "  document.body.appendChild(f);"
+                "  f.onload = function(){ window.__loads.push(f.contentDocument ? f.contentDocument.title : 'null'); };"
+                "  f.src = 'data:text/html,<!doctype html><html><head><title>Suite1</title></head><body style=\"margin:0\"><div id=\"box\" style=\"height:40px\">A</div></body></html>';"
+                "  window.__f = f;"
+                "  return 'armed';"
+                "})()", &res) && res == "armed");
+            CHECK(b.needs_redraw());
+            b.tick_frame(false, 1.0f / 60.0f);
+            b.update();
+
+            CHECK(b.js_engine().eval("window.__loads.join(',')", &res));
+            CHECK(res == "Suite1");
+
+            CHECK(b.js_engine().eval(
+                "(function(){"
+                "  var d = window.__f.contentDocument;"
+                "  var h0 = d.body.getBoundingClientRect().height;"
+                "  var st = d.createElement('style');"
+                "  st.textContent = '#extra { height: 120px; display: block; color: rgb(255, 0, 0); }';"
+                "  d.head.appendChild(st);"
+                "  var el = d.createElement('div'); el.id = 'extra'; el.textContent = 'B';"
+                "  d.body.appendChild(el);"
+                "  var h1 = d.body.getBoundingClientRect().height;"
+                "  var col = window.__f.contentWindow.getComputedStyle(el).color;"
+                "  var sc = d.createElement('script');"
+                "  sc.textContent = 'window.__dynIframeScript = 77;';"
+                "  d.body.appendChild(sc);"
+                "  return (h0 >= 39 && h0 <= 41) + '|' + (h1 >= 159 && h1 <= 161) + '|' + col;"
+                "})()", &res));
+            CHECK(res == "true|true|rgb(255, 0, 0)");
+
+            b.tick_frame(false, 1.0f / 60.0f);
+            CHECK(b.js_engine().eval("String(window.__f.contentWindow.__dynIframeScript)", &res));
+            CHECK(res == "77");
+
+            CHECK(b.js_engine().eval("window.__f.src = window.__f.src; 'ok'", &res));
+            b.tick_frame(false, 1.0f / 60.0f);
+            CHECK(b.js_engine().eval("window.__loads.join(',')", &res));
+            CHECK(res == "Suite1,Suite1");
+
+            CHECK(b.js_engine().eval(
+                "window.__f.src = 'data:text/html,<title>Suite2</title><body>S2</body>'; 'ok'", &res));
+            b.tick_frame(false, 1.0f / 60.0f);
+            CHECK(b.js_engine().eval("window.__loads.join(',')", &res));
+            CHECK(res == "Suite1,Suite1,Suite2");
+        }
+    }
+
+#ifndef BRWSR_KRNL
+    {
+        int sfd = ::socket(AF_INET, SOCK_STREAM, 0);
+        CHECK(sfd >= 0);
+        int opt = 1;
+        ::setsockopt(sfd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        addr.sin_port = 0;
+        CHECK(::bind(sfd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0);
+        socklen_t alen = sizeof(addr);
+        CHECK(::getsockname(sfd, reinterpret_cast<sockaddr*>(&addr), &alen) == 0);
+        const uint16_t port = ntohs(addr.sin_port);
+        CHECK(::listen(sfd, 16) == 0);
+
+        std::atomic<bool> stop_srv{false};
+        std::atomic<int> reload_hits{0};
+        std::atomic<int> loop_hits{0};
+        std::thread srv([&]() {
+            while (!stop_srv.load(std::memory_order_acquire)) {
+                fd_set rfds;
+                FD_ZERO(&rfds);
+                FD_SET(sfd, &rfds);
+                timeval tv{0, 50000};
+                int sr = ::select(sfd + 1, &rfds, nullptr, nullptr, &tv);
+                if (sr <= 0) continue;
+                int cfd = ::accept(sfd, nullptr, nullptr);
+                if (cfd < 0) continue;
+                char buf[2048];
+                ssize_t n = ::recv(cfd, buf, sizeof(buf) - 1, 0);
+                if (n > 0) {
+                    buf[n] = '\0';
+                    std::string req(buf, static_cast<size_t>(n));
+                    std::string resp;
+                    if (req.find("GET /reload-once ") == 0) {
+                        int hit = ++reload_hits;
+                        std::string body = (hit == 1)
+                            ? "<!doctype html><html><head><title>First</title></head><body><script>window.location.reload();</script></body></html>"
+                            : "<!doctype html><html><head><title>ReloadedOK</title></head><body><p>Second</p></body></html>";
+                        resp = "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nCache-Control: no-store\r\nContent-Length: " +
+                               std::to_string(body.size()) + "\r\nConnection: close\r\n\r\n" + body;
+                    } else if (req.find("GET /loop ") == 0) {
+                        int hit = ++loop_hits;
+                        std::string body = "<!doctype html><html><head><title>Loop" + std::to_string(hit) +
+                                           "</title></head><body><script>window.location.reload();</script></body></html>";
+                        resp = "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nCache-Control: no-store\r\nContent-Length: " +
+                               std::to_string(body.size()) + "\r\nConnection: close\r\n\r\n" + body;
+                    } else if (req.find("GET /replace-src ") == 0) {
+                        std::string body = "<!doctype html><html><head><title>Src</title></head><body><script>location.replace('/replace-dst');</script></body></html>";
+                        resp = "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: " +
+                               std::to_string(body.size()) + "\r\nConnection: close\r\n\r\n" + body;
+                    } else if (req.find("GET /replace-dst ") == 0) {
+                        std::string body = "<!doctype html><html><head><title>ReplacedOK</title></head><body>ok</body></html>";
+                        resp = "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: " +
+                               std::to_string(body.size()) + "\r\nConnection: close\r\n\r\n" + body;
+                    } else if (req.find("GET /meta-src ") == 0) {
+                        std::string body = "<!doctype html><html><head><meta http-equiv=\"refresh\" content=\"0; url=/meta-dst\"><title>MetaSrc</title></head><body>wait</body></html>";
+                        resp = "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: " +
+                               std::to_string(body.size()) + "\r\nConnection: close\r\n\r\n" + body;
+                    } else if (req.find("GET /meta-dst ") == 0) {
+                        std::string body = "<!doctype html><html><head><title>MetaDestOK</title></head><body>ok</body></html>";
+                        resp = "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: " +
+                               std::to_string(body.size()) + "\r\nConnection: close\r\n\r\n" + body;
+                    } else if (req.find("GET /frag-src ") == 0) {
+                        resp = "HTTP/1.1 302 Found\r\nLocation:  /frag-dst  \r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    } else if (req.find("GET /frag-dst ") == 0) {
+                        std::string body = "<!doctype html><html><head><title>FragOK</title></head><body>ok</body></html>";
+                        resp = "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: " +
+                               std::to_string(body.size()) + "\r\nConnection: close\r\n\r\n" + body;
+                    } else {
+                        resp = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    }
+                    size_t sent = 0;
+                    while (sent < resp.size()) {
+                        ssize_t w = ::send(cfd, resp.data() + sent, resp.size() - sent, 0);
+                        if (w <= 0) break;
+                        sent += static_cast<size_t>(w);
+                    }
+                }
+                ::close(cfd);
+            }
+        });
+
+        const std::string base = "http://127.0.0.1:" + std::to_string(port);
+        {
+            Browser b(800, 600, true);
+            CHECK(b.navigate(base + "/reload-once"));
+            if (b.js_engine().available()) {
+                CHECK(b.document() && b.document()->title == "ReloadedOK");
+                CHECK(reload_hits.load() == 2);
+            }
+        }
+        {
+            Browser b(800, 600, true);
+            CHECK(b.navigate(base + "/loop"));
+            if (b.js_engine().available()) {
+                CHECK(loop_hits.load() == 4);
+                CHECK(!b.has_pending_navigation());
+            }
+        }
+        {
+            Browser b(800, 600, true);
+            CHECK(b.navigate(base + "/replace-src"));
+            if (b.js_engine().available()) {
+                CHECK(b.document() && b.document()->title == "ReplacedOK");
+                CHECK(b.current_url().path == "/replace-dst");
+                CHECK(!b.can_go_back());
+            }
+        }
+        {
+            Browser b(800, 600, true);
+            CHECK(b.navigate(base + "/meta-src"));
+            CHECK(b.document() && b.document()->title == "MetaDestOK");
+            CHECK(b.current_url().path == "/meta-dst");
+        }
+        {
+            HttpClient http;
+            HttpResponse r = http.fetch(base + "/frag-src#section2");
+            CHECK(r.ok());
+            CHECK(r.final_url.path == "/frag-dst");
+            CHECK(r.final_url.fragment == "section2");
+        }
+
+        stop_srv.store(true, std::memory_order_release);
+        srv.join();
+        ::close(sfd);
+    }
+#endif
+}
+
 } // namespace
 
 int main() {
@@ -7335,6 +7985,9 @@ int main() {
     test_top201_web_api_and_spa_fixes();
     test_timeout_and_network_loader_regressions();
     test_top201_crashes_and_speedometer_regressions();
+    test_wave2_webfonts_and_layout();
+    test_wave2_speedometer_reddit_spa_js();
+    test_wave2_browser_loader_redirects();
 
     std::printf("brwsr tests: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

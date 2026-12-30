@@ -46,6 +46,84 @@ enum class TextTransform : uint8_t { None, Uppercase, Lowercase, Capitalize };
 enum class WhiteSpace : uint8_t { Normal, NoWrap, Pre, PreWrap, PreLine };
 enum class Overflow : uint8_t { Visible, Hidden, Clip, Scroll, Auto };
 enum class FontFamily : uint8_t { Sans, Serif, Mono };
+
+// Normalized CSS font-family fallback stack (copy-on-write shared across styles, runs, and draw cmds).
+struct FontFamilyList {
+    std::vector<std::string> names; // lowercased, unquoted family names in CSS priority order
+    uint32_t hash = 0;              // non-zero FNV-1a hash of `names`
+
+    bool empty() const noexcept { return names.empty(); }
+    bool operator==(const FontFamilyList& o) const noexcept {
+        return hash == o.hash && names == o.names;
+    }
+    bool operator!=(const FontFamilyList& o) const noexcept { return !(*this == o); }
+};
+
+inline std::string normalize_font_family_name(std::string_view raw) {
+    auto is_ws = [](char c) {
+        return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f';
+    };
+    size_t a = 0, b = raw.size();
+    while (a < b && is_ws(raw[a])) ++a;
+    while (b > a && is_ws(raw[b - 1])) --b;
+    if (b - a >= 2 && ((raw[a] == '"' && raw[b - 1] == '"') ||
+                       (raw[a] == '\'' && raw[b - 1] == '\''))) {
+        ++a; --b;
+        while (a < b && is_ws(raw[a])) ++a;
+        while (b > a && is_ws(raw[b - 1])) --b;
+    }
+    std::string out;
+    out.reserve(b - a);
+    bool prev_ws = false;
+    for (size_t i = a; i < b; ++i) {
+        char c = raw[i];
+        if (c == '\\' && i + 1 < b && (raw[i + 1] == '"' || raw[i + 1] == '\'' || raw[i + 1] == '\\')) {
+            c = raw[++i];
+        }
+        if (is_ws(c)) {
+            if (!prev_ws && !out.empty()) out.push_back(' ');
+            prev_ws = true;
+        } else {
+            if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+            out.push_back(c);
+            prev_ws = false;
+        }
+    }
+    return out;
+}
+
+inline uint32_t hash_font_family_list(const std::vector<std::string>& names) {
+    if (names.empty()) return 0;
+    uint32_t h = 2166136261u;
+    for (const auto& s : names) {
+        for (unsigned char c : s) {
+            h ^= c;
+            h *= 16777619u;
+        }
+        h ^= 0xFFu;
+        h *= 16777619u;
+    }
+    return h ? h : 1u;
+}
+
+inline std::shared_ptr<const FontFamilyList> make_font_family_list(std::vector<std::string> names) {
+    if (names.empty()) return nullptr;
+    auto lst = std::make_shared<FontFamilyList>();
+    lst->hash = hash_font_family_list(names);
+    lst->names = std::move(names);
+    return lst;
+}
+
+inline bool font_family_lists_equal(const std::shared_ptr<const FontFamilyList>& a,
+                                    const std::shared_ptr<const FontFamilyList>& b) noexcept {
+    if (a.get() == b.get()) return true;
+    if (!a || !b) return false;
+    return *a == *b;
+}
+
+// Parse a CSS font-family declaration value into (generic fallback, normalized named stack).
+void parse_css_font_family(std::string_view val, FontFamily& out_generic,
+                           std::shared_ptr<const FontFamilyList>& out_stack);
 enum class ObjectFit : uint8_t { Fill, Cover, Contain };
 enum class BgSize : uint8_t { Auto, Cover, Contain, Explicit };
 enum class BgRepeat : uint8_t { Repeat, NoRepeat, RepeatX, RepeatY };
@@ -236,7 +314,7 @@ struct ComputedStyle {
     bool      pointer_events_none = false; // pointer-events: none (inherited)
     bool      visually_hidden = false; // clip: rect(0,0,0,0) / sr-only
     ClipPath  clip_path;               // geometric clip-path: inset/circle/ellipse/polygon
-    bool      filter_invert = false;   // CSS filter: invert(1)
+    float     filter_invert = 0.0f;    // CSS filter: invert(0..1)
     float     filter_opacity = 1.0f;
     float     filter_brightness = 1.0f;
     float     filter_grayscale = 0.0f;
@@ -405,6 +483,7 @@ struct ComputedStyle {
     int           font_weight = 400;
     bool          font_italic = false;
     FontFamily    font_family = FontFamily::Sans;
+    std::shared_ptr<const FontFamilyList> font_families;
     float         line_height = 1.35f;
     TextAlign     text_align = TextAlign::Left;
     bool          text_align_set = false;
