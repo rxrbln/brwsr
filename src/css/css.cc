@@ -8,10 +8,27 @@
 #include <algorithm>
 #include <cmath>
 #include <functional>
+#include <memory>
+#include <unordered_map>
+#ifndef BRWSR_KRNL
+#include <mutex>
+#endif
 
 namespace brwsr {
 
 namespace {
+
+using SelectorListPtr = std::shared_ptr<const std::vector<ComplexSelector>>;
+using SelectorCacheMap = std::unordered_map<std::string, SelectorListPtr>;
+
+#ifndef BRWSR_KRNL
+std::mutex g_selector_cache_mu;
+#endif
+SelectorCacheMap* g_selector_cache = nullptr;
+constexpr size_t kMaxSelectorCacheEntries = 1024;
+constexpr size_t kMaxCachedSelectorLen = 2048;
+
+SelectorListPtr parse_selector_list_cached(std::string_view input);
 
 std::string strip_comments(std::string_view css) {
     std::string out;
@@ -197,28 +214,31 @@ ComplexSelector parse_complex_selector(std::string_view raw) {
             if (p.rfind("where(", 0) == 0) continue; // :where() has zero specificity
             if ((p.rfind("not(", 0) == 0 || p.rfind("is(", 0) == 0) && p.back() == ')') {
                 size_t open = p.find('(');
-                auto inner = parse_selector_list(std::string_view(p).substr(open + 1, p.size() - open - 2));
-                Specificity best{};
-                for (const auto& isel : inner)
-                    if (isel.specificity.packed() > best.packed()) best = isel.specificity;
-                pseudo_a += best.a; pseudo_b += best.b; pseudo_c += best.c;
+                if (auto inner = parse_selector_list_cached(std::string_view(p).substr(open + 1, p.size() - open - 2))) {
+                    Specificity best{};
+                    for (const auto& isel : *inner)
+                        if (isel.specificity.packed() > best.packed()) best = isel.specificity;
+                    pseudo_a += best.a; pseudo_b += best.b; pseudo_c += best.c;
+                }
                 continue;
             }
             if (p.rfind("slotted(", 0) == 0 && p.back() == ')') {
                 // CSS Scoping L1 §3.2: ::slotted(S) has specificity of pseudo-element (0,0,1) + S
-                auto inner = parse_selector_list(std::string_view(p).substr(8, p.size() - 9));
                 Specificity best{};
-                for (const auto& isel : inner)
-                    if (isel.specificity.packed() > best.packed()) best = isel.specificity;
+                if (auto inner = parse_selector_list_cached(std::string_view(p).substr(8, p.size() - 9))) {
+                    for (const auto& isel : *inner)
+                        if (isel.specificity.packed() > best.packed()) best = isel.specificity;
+                }
                 pseudo_a += best.a; pseudo_b += best.b; pseudo_c += static_cast<uint16_t>(best.c + 1);
                 continue;
             }
             if (p.rfind("host(", 0) == 0 && p.back() == ')') {
                 // CSS Scoping L1 §3.1: :host(S) has specificity of pseudo-class (0,1,0) + S
-                auto inner = parse_selector_list(std::string_view(p).substr(5, p.size() - 6));
                 Specificity best{};
-                for (const auto& isel : inner)
-                    if (isel.specificity.packed() > best.packed()) best = isel.specificity;
+                if (auto inner = parse_selector_list_cached(std::string_view(p).substr(5, p.size() - 6))) {
+                    for (const auto& isel : *inner)
+                        if (isel.specificity.packed() > best.packed()) best = isel.specificity;
+                }
                 pseudo_a += best.a; pseudo_b += static_cast<uint16_t>(best.b + 1); pseudo_c += best.c;
                 continue;
             }
@@ -477,8 +497,8 @@ bool eval_supports_condition(std::string_view cond) {
     if (low.rfind("not ", 0) == 0)
         return !eval_supports_condition(std::string_view(low).substr(4));
     if (low.rfind("selector(", 0) == 0 && low.back() == ')') {
-        auto sels = parse_selector_list(std::string_view(low).substr(9, low.size() - 10));
-        return !sels.empty();
+        auto sels = parse_selector_list_cached(std::string_view(low).substr(9, low.size() - 10));
+        return sels && !sels->empty();
     }
 
     size_t colon = low.find(':');
@@ -1004,13 +1024,13 @@ bool match_simple(const Node* node, const SimpleSelector& ss, PseudoElement expe
             if (!shadow_host || node != shadow_host) return false;
         } else if (p.rfind("host(", 0) == 0 && p.back() == ')') {
             if (!shadow_host || node != shadow_host) return false;
-            auto inner = parse_selector_list(std::string_view(p).substr(5, p.size() - 6));
-            if (!matches_selector_list(node, inner)) return false;
+            auto inner = parse_selector_list_cached(std::string_view(p).substr(5, p.size() - 6));
+            if (!inner || !matches_selector_list(node, *inner)) return false;
         } else if (p.rfind("slotted(", 0) == 0 && p.back() == ')') {
             if (expected_pe != PseudoElement::Slotted) return false;
             const Node* target = slotted_node ? slotted_node : node;
-            auto inner = parse_selector_list(std::string_view(p).substr(8, p.size() - 9));
-            if (!matches_selector_list(target, inner, doc_hash)) return false;
+            auto inner = parse_selector_list_cached(std::string_view(p).substr(8, p.size() - 9));
+            if (!inner || !matches_selector_list(target, *inner, doc_hash)) return false;
         } else if (p.rfind("dir(", 0) == 0 && p.back() == ')') {
             std::string_view d = trim_view(std::string_view(p).substr(4, p.size() - 5));
             bool is_rtl = false;
@@ -1053,41 +1073,49 @@ bool match_simple(const Node* node, const SimpleSelector& ss, PseudoElement expe
                     if (rel.empty()) continue;
                     char lead = rel[0];
                     if (lead == '>') {
-                        auto inner = parse_selector_list(trim_view(rel.substr(1)));
-                        for (const auto& ch : node->children)
-                            if (ch->is_element() && matches_selector_list(ch.get(), inner)) { found = true; break; }
+                        auto inner = parse_selector_list_cached(trim_view(rel.substr(1)));
+                        if (inner && !inner->empty()) {
+                            for (const auto& ch : node->children)
+                                if (ch->is_element() && matches_selector_list(ch.get(), *inner)) { found = true; break; }
+                        }
                     } else if (lead == '+') {
-                        auto inner = parse_selector_list(trim_view(rel.substr(1)));
-                        if (const Node* sib = node->next_element_sibling())
-                            if (matches_selector_list(sib, inner)) found = true;
+                        auto inner = parse_selector_list_cached(trim_view(rel.substr(1)));
+                        if (inner && !inner->empty()) {
+                            if (const Node* sib = node->next_element_sibling())
+                                if (matches_selector_list(sib, *inner)) found = true;
+                        }
                     } else if (lead == '~') {
-                        auto inner = parse_selector_list(trim_view(rel.substr(1)));
-                        for (const Node* sib = node->next_element_sibling(); sib; sib = sib->next_element_sibling())
-                            if (matches_selector_list(sib, inner)) { found = true; break; }
+                        auto inner = parse_selector_list_cached(trim_view(rel.substr(1)));
+                        if (inner && !inner->empty()) {
+                            for (const Node* sib = node->next_element_sibling(); sib; sib = sib->next_element_sibling())
+                                if (matches_selector_list(sib, *inner)) { found = true; break; }
+                        }
                     } else {
-                        auto inner = parse_selector_list(rel);
-                        int visited = 0;
-                        std::function<bool(const Node*)> search_desc = [&](const Node* cur) -> bool {
-                            for (const auto& ch : cur->children) {
-                                if (!ch->is_element()) continue;
-                                if (++visited > 256) return false;
-                                if (matches_selector_list(ch.get(), inner)) return true;
-                                if (search_desc(ch.get())) return true;
-                            }
-                            return false;
-                        };
-                        found = search_desc(node);
+                        auto inner = parse_selector_list_cached(rel);
+                        if (inner && !inner->empty()) {
+                            int visited = 0;
+                            std::function<bool(const Node*)> search_desc = [&](const Node* cur) -> bool {
+                                for (const auto& ch : cur->children) {
+                                    if (!ch->is_element()) continue;
+                                    if (++visited > 256) return false;
+                                    if (matches_selector_list(ch.get(), *inner)) return true;
+                                    if (search_desc(ch.get())) return true;
+                                }
+                                return false;
+                            };
+                            found = search_desc(node);
+                        }
                     }
                 }
             }
             if (!found) return false;
         } else if (p.rfind("not(", 0) == 0 && p.back() == ')') {
-            auto inner = parse_selector_list(std::string_view(p).substr(4, p.size() - 5));
-            if (matches_selector_list(node, inner, doc_hash)) return false;
+            auto inner = parse_selector_list_cached(std::string_view(p).substr(4, p.size() - 5));
+            if (inner && matches_selector_list(node, *inner, doc_hash)) return false;
         } else if ((p.rfind("is(", 0) == 0 || p.rfind("where(", 0) == 0) && p.back() == ')') {
             size_t open = p.find('(');
-            auto inner = parse_selector_list(std::string_view(p).substr(open + 1, p.size() - open - 2));
-            if (!matches_selector_list(node, inner, doc_hash)) return false;
+            auto inner = parse_selector_list_cached(std::string_view(p).substr(open + 1, p.size() - open - 2));
+            if (!inner || !matches_selector_list(node, *inner, doc_hash)) return false;
         } else if (p.rfind("nth-child(", 0) == 0 && p.back() == ')') {
             int idx = 1;
             for (const Node* sib = node->prev_element_sibling(); sib; sib = sib->prev_element_sibling()) ++idx;
@@ -1149,16 +1177,176 @@ bool match_from(const Node* node, const ComplexSelector& sel, size_t idx,
     return false;
 }
 
-void qsa_rec(Node* n, const std::vector<ComplexSelector>& sels, std::vector<Node*>& out, bool first_only) {
-    if (!n) return;
-    if (n->is_element() && matches_selector_list(n, sels)) {
-        out.push_back(n);
-        if (first_only) return;
+std::vector<ComplexSelector> parse_selector_list_uncached(std::string_view input) {
+    std::vector<ComplexSelector> out;
+    size_t i = 0, n = input.size(), start = 0;
+    int paren = 0, brack = 0;
+    char q = 0;
+    while (i <= n) {
+        if (i < n) {
+            char c = input[i];
+            if (q) { if (c == '\\' && i + 1 < n) ++i; else if (c == q) q = 0; }
+            else if (c == '"' || c == '\'') q = c;
+            else if (c == '\\' && i + 1 < n) ++i;
+            else if (c == '(') ++paren;
+            else if (c == ')' && paren > 0) --paren;
+            else if (c == '[') ++brack;
+            else if (c == ']' && brack > 0) --brack;
+        }
+        if (i == n || (input[i] == ',' && paren == 0 && brack == 0 && !q)) {
+            auto cs = parse_complex_selector(input.substr(start, i - start));
+            if (!cs.parts.empty()) out.push_back(std::move(cs));
+            start = i + 1;
+        }
+        ++i;
     }
+    return out;
+}
+
+SelectorListPtr parse_selector_list_cached(std::string_view input) {
+    std::string_view trimmed = trim_view(input);
+    if (trimmed.empty()) return {};
+    if (trimmed.size() > kMaxCachedSelectorLen) {
+        return std::make_shared<const std::vector<ComplexSelector>>(
+            parse_selector_list_uncached(trimmed));
+    }
+    std::string key(trimmed);
+    {
+#ifndef BRWSR_KRNL
+        std::lock_guard<std::mutex> lock(g_selector_cache_mu);
+#endif
+        if (g_selector_cache) {
+            auto it = g_selector_cache->find(key);
+            if (it != g_selector_cache->end()) return it->second;
+        }
+    }
+    // Parse outside the lock so nested :is()/:not()/:where()/:has() calls cannot deadlock.
+    auto parsed = std::make_shared<const std::vector<ComplexSelector>>(
+        parse_selector_list_uncached(trimmed));
+    {
+#ifndef BRWSR_KRNL
+        std::lock_guard<std::mutex> lock(g_selector_cache_mu);
+#endif
+        if (!g_selector_cache) {
+            g_selector_cache = new SelectorCacheMap();
+            g_selector_cache->reserve(256);
+        } else if (g_selector_cache->size() >= kMaxSelectorCacheEntries) {
+            g_selector_cache->clear();
+        }
+        auto res = g_selector_cache->emplace(std::move(key), parsed);
+        return res.first->second;
+    }
+}
+
+bool is_plain_ident(std::string_view s) {
+    if (s.empty()) return false;
+    for (char c : s) {
+        if (!(is_ascii_alpha(c) || is_ascii_digit(c) || c == '-' || c == '_' ||
+              static_cast<uint8_t>(c) >= 0x80u)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool is_plain_ascii_tag(std::string_view s) {
+    if (s.empty()) return false;
+    char c0 = s[0];
+    if (!(is_ascii_alpha(c0) || c0 == '_' || c0 == '-')) return false;
+    for (size_t i = 1; i < s.size(); ++i) {
+        char c = s[i];
+        if (!(is_ascii_alpha(c) || is_ascii_digit(c) || c == '-' || c == '_')) return false;
+    }
+    return true;
+}
+
+std::string_view lower_into_buf(std::string_view s, char (&buf)[64], std::string& heap) {
+    bool has_upper = false;
+    for (char c : s) {
+        if (c >= 'A' && c <= 'Z') { has_upper = true; break; }
+    }
+    if (!has_upper) return s;
+    if (s.size() <= sizeof(buf)) {
+        for (size_t i = 0; i < s.size(); ++i) buf[i] = ascii_lower_char(s[i]);
+        return std::string_view(buf, s.size());
+    }
+    heap = ascii_lower(s);
+    return heap;
+}
+
+Node* qs_id_rec(Node* n, std::string_view id) {
+    if (!n) return nullptr;
+    if (n->is_element() && n->id_attr() == id) return n;
     for (const auto& ch : n->children) {
-        qsa_rec(ch.get(), sels, out, first_only);
-        if (first_only && !out.empty()) return;
+        if (Node* hit = qs_id_rec(ch.get(), id)) return hit;
     }
+    return nullptr;
+}
+
+void qsa_id_rec(Node* n, std::string_view id, std::vector<Node*>& out) {
+    if (!n) return;
+    if (n->is_element() && n->id_attr() == id) out.push_back(n);
+    for (const auto& ch : n->children) qsa_id_rec(ch.get(), id, out);
+}
+
+Node* qs_class_rec(Node* n, std::string_view cls) {
+    if (!n) return nullptr;
+    if (n->is_element() && n->has_class(cls)) return n;
+    for (const auto& ch : n->children) {
+        if (Node* hit = qs_class_rec(ch.get(), cls)) return hit;
+    }
+    return nullptr;
+}
+
+void qsa_class_rec(Node* n, std::string_view cls, std::vector<Node*>& out) {
+    if (!n) return;
+    if (n->is_element() && n->has_class(cls)) out.push_back(n);
+    for (const auto& ch : n->children) qsa_class_rec(ch.get(), cls, out);
+}
+
+Node* qs_tag_rec(Node* n, std::string_view tag) {
+    if (!n) return nullptr;
+    if (n->is_element() && n->tag == tag) return n;
+    for (const auto& ch : n->children) {
+        if (Node* hit = qs_tag_rec(ch.get(), tag)) return hit;
+    }
+    return nullptr;
+}
+
+void qsa_tag_rec(Node* n, std::string_view tag, std::vector<Node*>& out) {
+    if (!n) return;
+    if (n->is_element() && n->tag == tag) out.push_back(n);
+    for (const auto& ch : n->children) qsa_tag_rec(ch.get(), tag, out);
+}
+
+Node* qs_attr_rec(Node* n, std::string_view attr) {
+    if (!n) return nullptr;
+    if (n->is_element() && n->has_attr(attr)) return n;
+    for (const auto& ch : n->children) {
+        if (Node* hit = qs_attr_rec(ch.get(), attr)) return hit;
+    }
+    return nullptr;
+}
+
+void qsa_attr_rec(Node* n, std::string_view attr, std::vector<Node*>& out) {
+    if (!n) return;
+    if (n->is_element() && n->has_attr(attr)) out.push_back(n);
+    for (const auto& ch : n->children) qsa_attr_rec(ch.get(), attr, out);
+}
+
+Node* qs_rec(Node* n, const std::vector<ComplexSelector>& sels) {
+    if (!n) return nullptr;
+    if (n->is_element() && matches_selector_list(n, sels)) return n;
+    for (const auto& ch : n->children) {
+        if (Node* hit = qs_rec(ch.get(), sels)) return hit;
+    }
+    return nullptr;
+}
+
+void qsa_rec(Node* n, const std::vector<ComplexSelector>& sels, std::vector<Node*>& out) {
+    if (!n) return;
+    if (n->is_element() && matches_selector_list(n, sels)) out.push_back(n);
+    for (const auto& ch : n->children) qsa_rec(ch.get(), sels, out);
 }
 
 } // namespace
@@ -1187,29 +1375,8 @@ bool eval_media_query(std::string_view mq, float vw, float vh) {
 }
 
 std::vector<ComplexSelector> parse_selector_list(std::string_view input) {
-    std::vector<ComplexSelector> out;
-    size_t i = 0, n = input.size(), start = 0;
-    int paren = 0, brack = 0;
-    char q = 0;
-    while (i <= n) {
-        if (i < n) {
-            char c = input[i];
-            if (q) { if (c == '\\' && i + 1 < n) ++i; else if (c == q) q = 0; }
-            else if (c == '"' || c == '\'') q = c;
-            else if (c == '\\' && i + 1 < n) ++i;
-            else if (c == '(') ++paren;
-            else if (c == ')' && paren > 0) --paren;
-            else if (c == '[') ++brack;
-            else if (c == ']' && brack > 0) --brack;
-        }
-        if (i == n || (input[i] == ',' && paren == 0 && brack == 0 && !q)) {
-            auto cs = parse_complex_selector(input.substr(start, i - start));
-            if (!cs.parts.empty()) out.push_back(std::move(cs));
-            start = i + 1;
-        }
-        ++i;
-    }
-    return out;
+    auto sels = parse_selector_list_cached(input);
+    return sels ? *sels : std::vector<ComplexSelector>{};
 }
 
 std::vector<Declaration> parse_inline_style(std::string_view decls) {
@@ -1299,17 +1466,63 @@ bool matches_selector_list(const Node* node, const std::vector<ComplexSelector>&
 }
 
 Node* query_selector(Node* root, std::string_view selector) {
-    auto sels = parse_selector_list(selector);
-    if (sels.empty()) return nullptr;
-    std::vector<Node*> out;
-    qsa_rec(root, sels, out, true);
-    return out.empty() ? nullptr : out[0];
+    if (!root) return nullptr;
+    std::string_view s = trim_view(selector);
+    if (s.empty()) return nullptr;
+    if (s[0] == '#' && is_plain_ident(s.substr(1))) {
+        return qs_id_rec(root, s.substr(1));
+    }
+    if (s[0] == '.' && is_plain_ident(s.substr(1))) {
+        return qs_class_rec(root, s.substr(1));
+    }
+    if (is_plain_ascii_tag(s)) {
+        char buf[64];
+        std::string heap;
+        return qs_tag_rec(root, lower_into_buf(s, buf, heap));
+    }
+    if (s.size() >= 3 && s.front() == '[' && s.back() == ']') {
+        std::string_view inner = trim_view(s.substr(1, s.size() - 2));
+        if (is_plain_ident(inner)) {
+            char buf[64];
+            std::string heap;
+            return qs_attr_rec(root, lower_into_buf(inner, buf, heap));
+        }
+    }
+    auto sels = parse_selector_list_cached(s);
+    if (!sels || sels->empty()) return nullptr;
+    return qs_rec(root, *sels);
 }
 
 std::vector<Node*> query_selector_all(Node* root, std::string_view selector) {
-    auto sels = parse_selector_list(selector);
     std::vector<Node*> out;
-    if (!sels.empty()) qsa_rec(root, sels, out, false);
+    if (!root) return out;
+    std::string_view s = trim_view(selector);
+    if (s.empty()) return out;
+    if (s[0] == '#' && is_plain_ident(s.substr(1))) {
+        qsa_id_rec(root, s.substr(1), out);
+        return out;
+    }
+    if (s[0] == '.' && is_plain_ident(s.substr(1))) {
+        qsa_class_rec(root, s.substr(1), out);
+        return out;
+    }
+    if (is_plain_ascii_tag(s)) {
+        char buf[64];
+        std::string heap;
+        qsa_tag_rec(root, lower_into_buf(s, buf, heap), out);
+        return out;
+    }
+    if (s.size() >= 3 && s.front() == '[' && s.back() == ']') {
+        std::string_view inner = trim_view(s.substr(1, s.size() - 2));
+        if (is_plain_ident(inner)) {
+            char buf[64];
+            std::string heap;
+            qsa_attr_rec(root, lower_into_buf(inner, buf, heap), out);
+            return out;
+        }
+    }
+    auto sels = parse_selector_list_cached(s);
+    if (sels && !sels->empty()) qsa_rec(root, *sels, out);
     return out;
 }
 

@@ -400,17 +400,20 @@ bool Browser::load_html(std::string_view html, const Url& base_url) {
     });
     _js.set_http_fetcher([this](const JsHttpRequest& req, JsHttpResponse& out_res) -> bool {
         if (!_initial_load_done && initial_load_elapsed_ms() >= kInitialLoadTotalBudgetMs) return false;
-        Url u = Url::resolve(_current_url, req.url);
+        Url u = Url::resolve(_current_url, trim_view(req.url));
         if (!u.valid || is_tracker_host(u.host)) return false;
         HttpRequest hreq;
         hreq.url = u;
         hreq.method = req.method;
-        hreq.headers = req.headers;
+        hreq.headers.reserve(req.headers.size());
+        for (const auto& kv : req.headers) {
+            if (!trim_view(kv.first).empty()) hreq.headers.push_back(kv);
+        }
         hreq.body = req.body;
         hreq.xhr = true;
         HttpResponse res = _http.send(hreq, 6);
         if (!res.error.empty() && res.status == 0) return false;
-        if (res.body.size() >= (4u << 20)) return false;
+        if (res.body.size() >= (16u << 20)) return false;
         out_res.status = res.status;
         out_res.status_text = (res.status >= 200 && res.status < 300) ? "OK" : "";
         out_res.final_url = res.final_url.valid ? res.final_url.str() : u.str();
@@ -1197,8 +1200,11 @@ void Browser::run_scripts(Node* root) {
 
     struct ScriptSlot {
         Node* node = nullptr;
+        uint32_t node_id = 0;
         bool is_inline = false;
         bool is_module = false;
+        uint8_t phase = 0; // HTML5 §4.12.1.1: 0=classic, 1=defer/module, 2=async
+        bool blocked = false;
         std::string code_or_url;
         std::string url;
     };
@@ -1225,26 +1231,47 @@ void Browser::run_scripts(Node* root) {
                     if (is_loadable_link && _fired_links.insert(node->id).second)
                         onload_links.push_back(node);
                 } else if (node->tag == "script") {
-                    if (node->id == 0 && _doc) node->id = _doc->next_id++;
+                    if (node->id == 0 && _doc) {
+                        node->id = _doc->next_id++;
+                        _doc->register_node(node);
+                    }
                     if (_executed_scripts.find(node->id) == _executed_scripts.end()) {
                         std::string_view type = node->attr("type");
-                        bool is_mod = ascii_ieq(trim_view(type), "module");
-                        bool is_js = is_mod || is_js_mime_type(type);
+                        const bool is_mod = ascii_ieq(trim_view(type), "module");
+                        const bool is_js = is_mod || is_js_mime_type(type);
+                        const bool has_src = node->has_attr("src");
+                        const bool has_async = node->has_attr("async");
+                        const bool has_defer = node->has_attr("defer");
+                        // HTML5 §4.12.1.1: classic scripts without defer/async run first;
+                        // external defer & non-async module scripts run in document order next;
+                        // async scripts (external classic or module) run after.
+                        const uint8_t phase = is_mod
+                            ? (has_async ? 2u : 1u)
+                            : ((has_src && has_async) ? 2u : ((has_src && has_defer) ? 1u : 0u));
                         if (node->has_attr("nomodule") || !is_js) {
                             _executed_scripts.insert(node->id);
-                        } else if (node->has_attr("src")) {
+                        } else if (has_src) {
                             std::string_view raw_src = trim_view(node->attr("src"));
                             if (raw_src.empty()) {
                                 _executed_scripts.insert(node->id);
                             } else if (ascii_istarts_with(raw_src, "blob:")) {
                                 _executed_scripts.insert(node->id);
                                 std::string bcode;
-                                if (_js.resolve_blob_url(raw_src, bcode) && !trim_view(bcode).empty()) {
-                                    slots.push_back({node, true, is_mod, std::move(bcode), std::string(raw_src)});
+                                if (_js.resolve_blob_url(raw_src, bcode)) {
+                                    if (!trim_view(bcode).empty()) {
+                                        slots.push_back({node, node->id, true, is_mod, phase, false, std::move(bcode), std::string(raw_src)});
+                                    }
+                                } else {
+                                    slots.push_back({node, node->id, false, is_mod, phase, true, {}, std::string(raw_src)});
                                 }
                             } else {
                                 Url su = Url::resolve(_current_url, raw_src);
-                                if (!su.valid || is_tracker_host(su.host) || _total_ext_scripts >= kMaxTotalExtScripts) {
+                                if (!su.valid || is_tracker_host(su.host)) {
+                                    _executed_scripts.insert(node->id);
+                                    // HTML5 §4.12.1.1: blocked / invalid external scripts fire an "error" event
+                                    // (e.g. anti-flicker overlays attach onerror to unhide the document).
+                                    slots.push_back({node, node->id, false, is_mod, phase, true, {}, {}});
+                                } else if (_total_ext_scripts >= kMaxTotalExtScripts) {
                                     _executed_scripts.insert(node->id);
                                 } else if (ext_urls.size() >= kMaxExtPerRound) {
                                     // Stop walking immediately and leave this & subsequent scripts
@@ -1256,7 +1283,7 @@ void Browser::run_scripts(Node* root) {
                                     std::string ustr = su.str();
                                     // HTML5 §4.12.1.1 Module Map: deduplicate module script URLs
                                     if (!is_mod || _seen_module_urls.insert(ustr).second) {
-                                        slots.push_back({node, false, is_mod, ustr, ustr});
+                                        slots.push_back({node, node->id, false, is_mod, phase, false, ustr, ustr});
                                         ext_urls.push_back(su);
                                         ++_total_ext_scripts;
                                     }
@@ -1266,7 +1293,7 @@ void Browser::run_scripts(Node* root) {
                             _executed_scripts.insert(node->id);
                             std::string code = node->text_content();
                             if (!trim_view(code).empty()) {
-                                slots.push_back({node, true, is_mod, std::move(code), _current_url.str()});
+                                slots.push_back({node, node->id, true, is_mod, phase, false, std::move(code), _current_url.str()});
                             }
                         }
                     }
@@ -1288,6 +1315,12 @@ void Browser::run_scripts(Node* root) {
             return RoundResult{onload_links.size(), false};
         }
 
+        // Preserve document order within each HTML5 §4.12.1.1 execution phase while
+        // still fetching all discovered external scripts in parallel.
+        std::stable_sort(slots.begin(), slots.end(), [](const ScriptSlot& a, const ScriptSlot& b) {
+            return a.phase < b.phase;
+        });
+
         auto fetched = ext_urls.empty()
             ? std::unordered_map<std::string, HttpResponse>{}
             : _http.fetch_batch(ext_urls, 8);
@@ -1295,6 +1328,14 @@ void Browser::run_scripts(Node* root) {
         for (const auto& slot : slots) {
             if (!_initial_load_done && initial_load_elapsed_ms() >= kInitialLoadScriptBudgetMs) {
                 break;
+            }
+            Node* cur_node = (_doc && slot.node_id != 0) ? _doc->find_by_node_id(slot.node_id) : slot.node;
+            if (slot.blocked) {
+                if (cur_node) {
+                    ++ran;
+                    _js.dispatch_event(cur_node, "error");
+                }
+                continue;
             }
             std::string code;
             bool fetch_failed = false;
@@ -1309,16 +1350,19 @@ void Browser::run_scripts(Node* root) {
                 }
             }
             if (fetch_failed) {
-                if (slot.node) _js.dispatch_event(slot.node, "error");
+                if (cur_node) {
+                    ++ran;
+                    _js.dispatch_event(cur_node, "error");
+                }
                 continue;
             }
             if (code.empty()) {
-                if (!slot.is_inline && slot.node) _js.dispatch_event(slot.node, "load");
+                if (!slot.is_inline && cur_node) _js.dispatch_event(cur_node, "load");
                 continue;
             }
             ++ran;
             std::string err;
-            _js.set_current_script(slot.is_module ? nullptr : slot.node);
+            _js.set_current_script(slot.is_module ? nullptr : cur_node);
             bool ok = slot.is_module
                 ? _js.eval_module(code, slot.url, nullptr, &err)
                 : _js.eval(code, nullptr, &err, slot.is_inline ? std::string_view("<inline>") : std::string_view(slot.url));
@@ -1327,7 +1371,7 @@ void Browser::run_scripts(Node* root) {
                 const char* src_lbl = slot.is_inline ? "<inline>" : slot.url.c_str();
                 std::fprintf(stderr, "[js] %s: %s\n", src_lbl, err.c_str());
             }
-            if (!slot.is_inline && slot.node) _js.dispatch_event(slot.node, "load");
+            if (!slot.is_inline && cur_node) _js.dispatch_event(cur_node, "load");
         }
         return RoundResult{ran + onload_links.size(), hit_batch_limit};
     };
@@ -2007,6 +2051,21 @@ void Browser::load_iframes() {
             for (const auto& ch : sn->children) collect_scripts(ch.get());
         };
         collect_scripts(n->iframe_doc->root.get());
+
+        // HTML5 §4.12.1.1: classic scripts first, then defer/module, then async
+        auto iframe_script_phase = [](const Node* sc) -> uint8_t {
+            const bool is_mod = ascii_ieq(trim_view(sc->attr("type")), "module");
+            const bool has_src = sc->has_attr("src");
+            const bool has_async = sc->has_attr("async");
+            const bool has_defer = sc->has_attr("defer");
+            if (is_mod) return has_async ? 2u : 1u;
+            if (has_src && has_async) return 2u;
+            if (has_src && has_defer) return 1u;
+            return 0u;
+        };
+        std::stable_sort(scripts.begin(), scripts.end(), [&](const Node* a, const Node* b) {
+            return iframe_script_phase(a) < iframe_script_phase(b);
+        });
 
         // Batch-fetch all non-tracker external scripts in parallel
         std::vector<Url> sc_urls;

@@ -13,6 +13,10 @@
 #include <string>
 #include <vector>
 
+namespace media {
+class MediaPipeline;
+}
+
 namespace brwsr {
 
 class MediaElementPlayer {
@@ -53,7 +57,11 @@ public:
 
 private:
     bool decode_loaded(Node* target_node);
-    bool decode_track_buffer(const std::vector<uint8_t>& buf, bool want_audio, bool want_video);
+    bool decode_track_buffer(const std::vector<uint8_t>& buf, bool want_audio, bool want_video,
+                             size_t max_video_frames, int64_t max_video_ms, bool keep_video_pipe);
+    bool probe_metadata(const std::vector<uint8_t>& buf, bool want_video);
+    void decode_more_video_if_needed(double target_time, size_t max_new_frames, int64_t max_ms);
+    void decode_pending_audio_if_needed();
     void present_video_frame(double time_sec, Node* target_node);
 
     struct DecodedVideo {
@@ -72,6 +80,13 @@ private:
     std::vector<DecodedVideo> _video_frames;
     int                       _last_video_idx = -1;
     double                    _timeupdate_accum = 0.0;
+
+    std::unique_ptr<media::MediaPipeline> _video_pipe;
+    const uint8_t*            _video_pipe_data = nullptr;
+    size_t                    _video_pipe_size = 0;
+    bool                      _video_eof = false;
+    bool                      _video_buf_dirty = false;
+    bool                      _audio_dirty = false;
 };
 
 } // namespace brwsr

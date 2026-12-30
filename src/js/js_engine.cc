@@ -53,7 +53,9 @@ namespace {
 constexpr uint32_t kDocNodeId = 0;
 constexpr uint32_t kWinNodeId = UINT32_MAX;
 constexpr int kMaxDispatchDepth = 16;
-constexpr int kMaxLoadedModules = 512;
+constexpr int kMaxLoadedModules = 1024;
+constexpr int kMaxHttpFetches = 1024;
+constexpr int kMaxHttpFetchAttempts = 2048;
 
 struct EventListener {
     uint32_t    node_id = 0;
@@ -75,6 +77,12 @@ struct DomBridge {
     int         dispatch_depth = 0;
     int         module_load_count = 0;
     int         http_fetch_count = 0;
+    int         http_fetch_attempts = 0;
+    struct FetchFailState {
+        int    count = 0;
+        double last_ms = 0.0;
+    };
+    std::unordered_map<std::string, FetchFailState> fetch_failures;
     JSRuntime*  rt = nullptr;
     JSObject*   elem_proto = nullptr;
     JSObject*   text_proto = nullptr;
@@ -1601,7 +1609,9 @@ void invoke_listener_safe(JSRuntime* rt, JSVal listener, JSVal this_val, JSVal e
             }
         }
         DomBridge* br = get_bridge(rt);
-        if (!br || !br->detached) rt->drainMicrotasks();
+        // HTML Standard §8.1.4.2: perform a microtask checkpoint only when the JS execution
+        // context stack is empty (never re-entrantly during synchronous el.dispatchEvent()).
+        if (rt->callDepth == 0 && (!br || !br->detached)) rt->drainMicrotasks();
         rt->errTop = ef.prev;
     } else {
         rt->errTop = ef.prev;
@@ -1686,7 +1696,26 @@ bool dispatch_event_internal(DomBridge* b, uint32_t start_nid, JSVal ev_val, boo
     u32 pid_phase = rt->internProp("eventPhase");
     u32 pid_stop_prop = rt->internProp("__stopProp");
     u32 pid_stop_imm = rt->internProp("__stopImm");
+    u32 pid_cpath = rt->internProp("__composedPath");
     u32 pid_idl = rt->internProp("on" + ev_type);
+
+    // Build Event.prototype.composedPath() snapshot for the duration of dispatch (DOM §2.2)
+    JSArray* cpath_arr = rt->newArray(static_cast<u32>(path.size()));
+    JSVal cpath_val = fromPtr(TAG_ARR, cpath_arr);
+    GcFrame gf_cpath{rt->gcTop, &cpath_val, 1};
+    rt->gcTop = &gf_cpath;
+    for (size_t i = 0; i < path.size(); ++i) {
+        uint32_t pnid = path[i];
+        JSVal pv = JS_NULL;
+        if (pnid == kWinNodeId) pv = rt->globalThisVal;
+        else if (pnid == kDocNodeId) pv = fromPtr(TAG_OBJ, b->doc_obj);
+        else pv = wrap_node(b, find_node(b, pnid));
+        cpath_arr->data[i] = pv;
+        cpath_arr->flags |= ARR_HAS_HEAP;
+    }
+    cpath_arr->len = static_cast<u32>(path.size());
+    rt->setObjProp(ev, pid_cpath, cpath_val);
+    rt->gcTop = gf_cpath.prev;
 
     auto invoke_at = [&](uint32_t nid, int phase) -> bool {
         // phase: 1=capture, 2=target, 3=bubble
@@ -1781,7 +1810,7 @@ bool dispatch_event_internal(DomBridge* b, uint32_t start_nid, JSVal ev_val, boo
                     }
                     handled = true;
                 }
-                rt->drainMicrotasks();
+                if (rt->callDepth == 0 && !b->detached) rt->drainMicrotasks();
                 rt->errTop = ef.prev;
             } else {
                 rt->errTop = ef.prev;
@@ -1818,6 +1847,7 @@ bool dispatch_event_internal(DomBridge* b, uint32_t start_nid, JSVal ev_val, boo
 
     rt->setObjProp(ev, pid_phase, fromNum(0.0));
     rt->setObjProp(ev, pid_curr, JS_NULL);
+    rt->setObjProp(ev, pid_cpath, JS_NULL);
     pop_gf();
     if (b->dispatch_depth == 1) sync_dirty_webgl(b);
     return handled;
@@ -1866,6 +1896,9 @@ constexpr const char* kWebApiPrelude = R"JS(
     ep.preventDefault = function() { if (this.cancelable !== false) this.defaultPrevented = true; };
     ep.stopPropagation = function() { this.__stopProp = true; };
     ep.stopImmediatePropagation = function() { this.__stopProp = true; this.__stopImm = true; };
+    ep.composedPath = function() {
+      return Array.isArray(this.__composedPath) ? this.__composedPath.slice() : [];
+    };
     if (!ep.initEvent) {
       ep.initEvent = function(type, bubbles, cancelable) {
         this.type = String(type || '');
@@ -2130,15 +2163,57 @@ constexpr const char* kWebApiPrelude = R"JS(
       }
     }
   }
-  class HTMLScriptElement extends HTMLElement {}
-  HTMLScriptElement.supports = function() { return false; };
+  class HTMLScriptElement extends HTMLElement {
+    get text() { return this.textContent || ''; }
+    set text(v) { this.textContent = (v === null || v === undefined) ? '' : String(v); }
+    get noModule() { return this.hasAttribute('nomodule'); }
+    set noModule(v) { if (v) this.setAttribute('nomodule', ''); else this.removeAttribute('nomodule'); }
+    get crossOrigin() { return this.getAttribute('crossorigin'); }
+    set crossOrigin(v) { if (v === null || v === undefined) this.removeAttribute('crossorigin'); else this.setAttribute('crossorigin', String(v)); }
+    get integrity() { return this.getAttribute('integrity') || ''; }
+    set integrity(v) { this.setAttribute('integrity', String(v || '')); }
+    get referrerPolicy() { return this.getAttribute('referrerpolicy') || ''; }
+    set referrerPolicy(v) { this.setAttribute('referrerpolicy', String(v || '')); }
+  }
+  HTMLScriptElement.supports = function(type) {
+    const t = String(type || '').toLowerCase();
+    return t === 'classic' || t === 'module' || t === 'importmap';
+  };
   class HTMLDivElement extends HTMLElement {}
   class HTMLSpanElement extends HTMLElement {}
-  class HTMLAnchorElement extends HTMLElement {}
+  class HTMLAnchorElement extends HTMLElement {
+    _urlObj() {
+      const h = this.href;
+      if (!h) return null;
+      try { return new G.URL(h, (G.document && G.document.baseURI) || G.location.href); } catch (_) { return null; }
+    }
+    get origin() { const u = this._urlObj(); return u ? u.origin : ''; }
+    get protocol() { const u = this._urlObj(); return u ? u.protocol : ':'; }
+    set protocol(v) { const u = this._urlObj(); if (u) { u.protocol = String(v); this.href = u.href; } }
+    get host() { const u = this._urlObj(); return u ? u.host : ''; }
+    set host(v) { const u = this._urlObj(); if (u) { u.host = String(v); this.href = u.href; } }
+    get hostname() { const u = this._urlObj(); return u ? u.hostname : ''; }
+    set hostname(v) { const u = this._urlObj(); if (u) { u.hostname = String(v); this.href = u.href; } }
+    get port() { const u = this._urlObj(); return u ? u.port : ''; }
+    set port(v) { const u = this._urlObj(); if (u) { u.port = String(v); this.href = u.href; } }
+    get pathname() { const u = this._urlObj(); return u ? u.pathname : ''; }
+    set pathname(v) { const u = this._urlObj(); if (u) { u.pathname = String(v); this.href = u.href; } }
+    get search() { const u = this._urlObj(); return u ? u.search : ''; }
+    set search(v) { const u = this._urlObj(); if (u) { u.search = String(v); this.href = u.href; } }
+    get hash() { const u = this._urlObj(); return u ? u.hash : ''; }
+    set hash(v) { const u = this._urlObj(); if (u) { u.hash = String(v); this.href = u.href; } }
+    get username() { const u = this._urlObj(); return u ? (u.username || '') : ''; }
+    get password() { const u = this._urlObj(); return u ? (u.password || '') : ''; }
+    toString() { return this.href || ''; }
+  }
   class HTMLInputElement extends HTMLElement {}
   class HTMLButtonElement extends HTMLElement {}
   class HTMLImageElement extends HTMLElement {
-    get src() { return this.getAttribute('src') || ''; }
+    get src() {
+      const raw = this.getAttribute('src');
+      if (!raw) return '';
+      try { return new G.URL(raw, (G.document && G.document.baseURI) || G.location.href).href; } catch (_) { return raw; }
+    }
     set src(v) {
       const s = (v === null || v === undefined) ? '' : String(v);
       this.setAttribute('src', s);
@@ -2761,25 +2836,78 @@ constexpr const char* kWebApiPrelude = R"JS(
   };
 
   // --- Shadow DOM v1 ---
-  // --- Shadow DOM v1 <slot> API (HTML Living Standard §4.12.4) ---
+  // --- Shadow DOM v1 <slot> API (WHATWG DOM §4.2.2.3 & HTML §4.12.4) ---
   function _getShadowRoot(node) {
     let cur = node;
     while (cur && cur.parentNode) cur = cur.parentNode;
     return (cur && cur.host) ? cur : null;
   }
-  const _pendingSlotRoots = new Set();
+  const _slotPrevAssigned = new WeakMap();
+  const _srPrevSlots = new WeakMap();
+  const _signalSlots = new Set();
+  let _slotChangeScheduled = false;
+  function _sameNodeList(a, b) {
+    if (a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
+    return true;
+  }
+  function _flushSlotChanges() {
+    _slotChangeScheduled = false;
+    while (_signalSlots.size > 0) {
+      const batch = Array.from(_signalSlots);
+      _signalSlots.clear();
+      for (let i = 0; i < batch.length; i++) {
+        try {
+          batch[i].dispatchEvent(new G.Event('slotchange', { bubbles: true, composed: false }));
+        } catch (_) {}
+      }
+    }
+  }
+  function _enqueueSlotSignal(slot) {
+    if (!slot) return;
+    _signalSlots.add(slot);
+    if (!_slotChangeScheduled) {
+      _slotChangeScheduled = true;
+      const qm = typeof G.queueMicrotask === 'function' ? G.queueMicrotask : (cb => Promise.resolve().then(cb));
+      qm(_flushSlotChanges);
+    }
+  }
   function _scheduleSlotChange(sr) {
-    if (!sr || !sr.host || _pendingSlotRoots.has(sr)) return;
-    _pendingSlotRoots.add(sr);
-    Promise.resolve().then(() => {
-      _pendingSlotRoots.delete(sr);
-      try {
-        const slots = sr.querySelectorAll('slot');
-        for (let i = 0; i < slots.length; i++) {
-          slots[i].dispatchEvent(new G.Event('slotchange', { bubbles: true, composed: false }));
+    if (!sr || !sr.host) return;
+    const slots = sr.querySelectorAll('slot');
+    const currSet = new Set();
+    for (let i = 0; i < slots.length; i++) currSet.add(slots[i]);
+    const prevSlots = _srPrevSlots.get(sr);
+    if (prevSlots) {
+      for (const oldSlot of prevSlots) {
+        if (!currSet.has(oldSlot)) {
+          const prev = _slotPrevAssigned.get(oldSlot);
+          if (prev && prev.length > 0) {
+            _slotPrevAssigned.set(oldSlot, []);
+            _enqueueSlotSignal(oldSlot);
+          }
         }
-      } catch (_) {}
-    });
+      }
+    }
+    _srPrevSlots.set(sr, currSet);
+    const seenNames = new Set();
+    for (let i = 0; i < slots.length; i++) {
+      const slot = slots[i];
+      const sname = slot.getAttribute('name') || '';
+      const isFirst = !seenNames.has(sname);
+      seenNames.add(sname);
+      const curr = isFirst ? _slotAssignedNodes(slot, null) : [];
+      const prev = _slotPrevAssigned.get(slot) || [];
+      if (!_sameNodeList(prev, curr)) {
+        _slotPrevAssigned.set(slot, curr);
+        _enqueueSlotSignal(slot);
+        // Propagate to nested shadow trees if this slot is itself slotted into an inner host
+        const sp = slot.parentNode;
+        if (sp && sp.__brwsr_shadowRoot && sp.__brwsr_shadowRoot !== sr) {
+          _scheduleSlotChange(sp.__brwsr_shadowRoot);
+        }
+      }
+    }
   }
   if (typeof _registerSlotHookNative === 'function') {
     _registerSlotHookNative(_scheduleSlotChange);
@@ -2791,22 +2919,30 @@ constexpr const char* kWebApiPrelude = R"JS(
     if (!host) return [];
     const sname = slotEl.getAttribute('name') || '';
     const flatten = !!(opts && opts.flatten);
+    // WHATWG DOM §4.2.2.3: only the first <slot> in tree order with a given name receives light-DOM slottables
+    const allSlots = sr.querySelectorAll('slot');
+    let firstForName = null;
+    for (let i = 0; i < allSlots.length; i++) {
+      if ((allSlots[i].getAttribute('name') || '') === sname) { firstForName = allSlots[i]; break; }
+    }
     const out = [];
-    const ch = host.childNodes;
-    for (let i = 0; i < ch.length; i++) {
-      const c = ch[i];
-      if (!c) continue;
-      if (c.nodeType === 1) {
-        if ((c.getAttribute('slot') || '') === sname) {
-          if (flatten && c.localName === 'slot') {
-            const sub = c.assignedNodes(opts);
-            for (let j = 0; j < sub.length; j++) out.push(sub[j]);
-          } else {
-            out.push(c);
+    if (firstForName === slotEl) {
+      const ch = host.childNodes;
+      for (let i = 0; i < ch.length; i++) {
+        const c = ch[i];
+        if (!c) continue;
+        if (c.nodeType === 1) {
+          if ((c.getAttribute('slot') || '') === sname) {
+            if (flatten && c.localName === 'slot') {
+              const sub = c.assignedNodes(opts);
+              for (let j = 0; j < sub.length; j++) out.push(sub[j]);
+            } else {
+              out.push(c);
+            }
           }
+        } else if (c.nodeType === 3 && sname === '') {
+          out.push(c);
         }
-      } else if (c.nodeType === 3 && sname === '') {
-        out.push(c);
       }
     }
     if (out.length === 0 && flatten) {
@@ -2830,18 +2966,23 @@ constexpr const char* kWebApiPrelude = R"JS(
     set(v) { this.setAttribute('slot', String(v)); },
     configurable: true
   });
+  function _findAssignedSlot(node) {
+    const p = node && node.parentNode;
+    const sr = p && p.__brwsr_shadowRoot;
+    if (!sr || sr.mode !== 'open') return null;
+    const sname = (node.nodeType === 1) ? (node.getAttribute('slot') || '') : '';
+    const slots = sr.querySelectorAll('slot');
+    for (let i = 0; i < slots.length; i++) {
+      if ((slots[i].getAttribute('name') || '') === sname) return slots[i];
+    }
+    return null;
+  }
   Object.defineProperty(Element.prototype, 'assignedSlot', {
-    get() {
-      const p = this.parentNode;
-      const sr = p && p.__brwsr_shadowRoot;
-      if (!sr) return null;
-      const sname = this.getAttribute('slot') || '';
-      const slots = sr.querySelectorAll('slot');
-      for (let i = 0; i < slots.length; i++) {
-        if ((slots[i].getAttribute('name') || '') === sname) return slots[i];
-      }
-      return null;
-    },
+    get() { return _findAssignedSlot(this); },
+    configurable: true
+  });
+  Object.defineProperty(Text.prototype, 'assignedSlot', {
+    get() { return _findAssignedSlot(this); },
     configurable: true
   });
   class HTMLSlotElement extends HTMLElement {
@@ -2910,18 +3051,6 @@ constexpr const char* kWebApiPrelude = R"JS(
     sr.activeElement = null;
     sr.getElementById = function(id) {
       return sr.querySelector('[id="' + String(id).replace(/"/g, '\\"') + '"]');
-    };
-    const origAppend = Node.prototype.appendChild;
-    const origInsert = Node.prototype.insertBefore;
-    sr.appendChild = function(ch) {
-      const r = origAppend.call(this, ch);
-      _scheduleSlotChange(sr);
-      return r;
-    };
-    sr.insertBefore = function(ch, ref) {
-      const r = origInsert.call(this, ch, ref);
-      _scheduleSlotChange(sr);
-      return r;
     };
     this.__brwsr_shadowRoot = sr;
     return sr;
@@ -3059,6 +3188,8 @@ constexpr const char* kWebApiPrelude = R"JS(
       this.lineCap = 'butt';
       this.lineJoin = 'miter';
       this.miterLimit = 10;
+      this.lineDashOffset = 0;
+      this._lineDash = [];
       this.shadowBlur = 0;
       this.shadowColor = 'rgba(0, 0, 0, 0)';
       this.shadowOffsetX = 0;
@@ -3097,25 +3228,80 @@ constexpr const char* kWebApiPrelude = R"JS(
     ellipse(x, y, rx, ry, rot, sa, ea, ccw) { this._op('ellipse', +x || 0, +y || 0, +rx || 0, +ry || 0, +rot || 0, +sa || 0, +ea || 0, !!ccw); }
     rect(x, y, w, h) { this._op('rect', +x || 0, +y || 0, +w || 0, +h || 0); }
     roundRect(x, y, w, h, r) { const rv = Array.isArray(r) ? (+r[0] || 0) : (+r || 0); this._op('roundRect', +x || 0, +y || 0, +w || 0, +h || 0, rv); }
-    fill(rule) { this._op('fill', rule === 'evenodd'); }
-    stroke() { this._op('stroke'); }
+    _replayPath(p) {
+      if (!p || !Array.isArray(p._ops)) return;
+      this.beginPath();
+      for (let i = 0; i < p._ops.length; i++) {
+        const op = p._ops[i];
+        const fn = op && this[op[0]];
+        if (typeof fn === 'function') fn.apply(this, op.slice(1));
+      }
+    }
+    fill(a, b) {
+      if (a instanceof Path2D) {
+        this._replayPath(a);
+        this._op('fill', b === 'evenodd');
+      } else {
+        this._op('fill', a === 'evenodd');
+      }
+    }
+    stroke(p) {
+      if (p instanceof Path2D) this._replayPath(p);
+      this._op('stroke');
+    }
     save() { this._op('save'); }
     restore() { this._op('restore'); }
     translate(x, y) { this._op('translate', +x || 0, +y || 0); }
     scale(x, y) { this._op('scale', +x || 0, +y || 0); }
     rotate(a) { this._op('rotate', +a || 0); }
     transform(a, b, c, d, e, f) { this._op('transform', +a || 0, +b || 0, +c || 0, +d || 0, +e || 0, +f || 0); }
-    setTransform(a, b, c, d, e, f) { this._op('setTransform', +a || 0, +b || 0, +c || 0, +d || 0, +e || 0, +f || 0); }
+    setTransform(a, b, c, d, e, f) {
+      if (a && typeof a === 'object') {
+        const ma = a.a !== undefined ? +a.a : (a.m11 !== undefined ? +a.m11 : 1);
+        const mb = a.b !== undefined ? +a.b : (a.m12 !== undefined ? +a.m12 : 0);
+        const mc = a.c !== undefined ? +a.c : (a.m21 !== undefined ? +a.m21 : 0);
+        const md = a.d !== undefined ? +a.d : (a.m22 !== undefined ? +a.m22 : 1);
+        const me = a.e !== undefined ? +a.e : (a.m41 !== undefined ? +a.m41 : 0);
+        const mf = a.f !== undefined ? +a.f : (a.m42 !== undefined ? +a.m42 : 0);
+        this._op('setTransform', ma, mb, mc, md, me, mf);
+      } else {
+        this._op('setTransform', +a || 0, +b || 0, +c || 0, +d || 0, +e || 0, +f || 0);
+      }
+    }
     resetTransform() { this._op('resetTransform'); }
-    getTransform() { return this._op('getTransform') || { a: 1, b: 0, c: 0, d: 1, e: 0, f: 0 }; }
+    getTransform() {
+      const m = this._op('getTransform') || { a: 1, b: 0, c: 0, d: 1, e: 0, f: 0 };
+      return new DOMMatrix([m.a, m.b, m.c, m.d, m.e, m.f]);
+    }
+    getContextAttributes() { return { alpha: true, colorSpace: 'srgb', desynchronized: false, willReadFrequently: false }; }
     clip() {}
-    setLineDash() {}
-    getLineDash() { return []; }
+    setLineDash(segs) {
+      if (!segs || typeof segs[Symbol.iterator] !== 'function') return;
+      const out = [];
+      for (const v of segs) {
+        const n = Number(v);
+        if (!isFinite(n) || n < 0) return;
+        out.push(n);
+      }
+      this._lineDash = (out.length % 2 === 1) ? out.concat(out) : out;
+    }
+    getLineDash() { return this._lineDash ? this._lineDash.slice() : []; }
     isPointInPath() { return false; }
     measureText(s) {
       const str = String(s === undefined ? '' : s);
       const w = this._op('measureText', str);
-      return { width: typeof w === 'number' ? w : str.length * 8, actualBoundingBoxAscent: 8, actualBoundingBoxDescent: 2 };
+      const width = typeof w === 'number' ? w : str.length * 8;
+      return {
+        width,
+        actualBoundingBoxLeft: 0,
+        actualBoundingBoxRight: width,
+        actualBoundingBoxAscent: 8,
+        actualBoundingBoxDescent: 2,
+        fontBoundingBoxAscent: 10,
+        fontBoundingBoxDescent: 3,
+        emHeightAscent: 10,
+        emHeightDescent: 3
+      };
     }
     fillText(s, x, y) { this._op('fillText', String(s === undefined ? '' : s), +x || 0, +y || 0); }
     strokeText(s, x, y) { this._op('fillText', String(s === undefined ? '' : s), +x || 0, +y || 0); }
@@ -3135,14 +3321,19 @@ constexpr const char* kWebApiPrelude = R"JS(
       } else {
         iw = Math.max(0, w | 0); ih = Math.max(0, h | 0);
       }
-      return { width: iw, height: ih, data: new Uint8ClampedArray(iw * ih * 4) };
+      return (iw > 0 && ih > 0) ? new ImageData(iw, ih) : { width: iw, height: ih, data: new Uint8ClampedArray(0), colorSpace: 'srgb' };
     }
     getImageData(x, y, w, h) {
       const iw = Math.max(0, w | 0), ih = Math.max(0, h | 0);
-      const arr = this._op('getImageData', x | 0, y | 0, iw, ih);
-      const data = new Uint8ClampedArray(iw * ih * 4);
-      if (arr && arr.length) { for (let i = 0; i < data.length && i < arr.length; i++) data[i] = arr[i]; }
-      return { width: iw, height: ih, data };
+      const raw = this._op('getImageData', x | 0, y | 0, iw, ih);
+      let data;
+      if (raw instanceof Uint8ClampedArray && raw.length === iw * ih * 4) {
+        data = raw;
+      } else {
+        data = new Uint8ClampedArray(iw * ih * 4);
+        if (raw && raw.length) { for (let i = 0; i < data.length && i < raw.length; i++) data[i] = raw[i]; }
+      }
+      return (iw > 0 && ih > 0) ? new ImageData(data, iw, ih) : { width: iw, height: ih, data, colorSpace: 'srgb' };
     }
     putImageData(imgData, dx, dy) {
       if (!imgData || !imgData.data) return;
@@ -4484,9 +4675,38 @@ constexpr const char* kWebApiPrelude = R"JS(
       }
     }
     get isIdentity() { return this.a === 1 && this.b === 0 && this.c === 0 && this.d === 1 && this.e === 0 && this.f === 0; }
-    translate(tx, ty) { const m = new DOMMatrix([this.a, this.b, this.c, this.d, this.e + (+tx||0), this.f + (+ty||0)]); return m; }
-    scale(sx, sy) { const s1 = sx !== undefined ? +sx : 1, s2 = sy !== undefined ? +sy : s1; return new DOMMatrix([this.a*s1, this.b*s1, this.c*s2, this.d*s2, this.e, this.f]); }
-    inverse() { return new DOMMatrix([this.a, this.b, this.c, this.d, -this.e, -this.f]); }
+    translate(tx, ty) {
+      const x = +tx || 0, y = +ty || 0;
+      return new DOMMatrix([this.a, this.b, this.c, this.d, this.a * x + this.c * y + this.e, this.b * x + this.d * y + this.f]);
+    }
+    scale(sx, sy) {
+      const s1 = sx !== undefined ? +sx : 1, s2 = sy !== undefined ? +sy : s1;
+      return new DOMMatrix([this.a * s1, this.b * s1, this.c * s2, this.d * s2, this.e, this.f]);
+    }
+    rotate(deg) {
+      const rad = (+deg || 0) * Math.PI / 180;
+      const cs = Math.cos(rad), sn = Math.sin(rad);
+      return this.multiply({ a: cs, b: sn, c: -sn, d: cs, e: 0, f: 0 });
+    }
+    multiply(other) {
+      const o = other || {};
+      const oa = o.a !== undefined ? +o.a : 1, ob = +o.b || 0;
+      const oc = +o.c || 0, od = o.d !== undefined ? +o.d : 1;
+      const oe = +o.e || 0, of_ = +o.f || 0;
+      return new DOMMatrix([
+        this.a * oa + this.c * ob, this.b * oa + this.d * ob,
+        this.a * oc + this.c * od, this.b * oc + this.d * od,
+        this.a * oe + this.c * of_ + this.e, this.b * oe + this.d * of_ + this.f
+      ]);
+    }
+    inverse() {
+      const det = this.a * this.d - this.b * this.c;
+      if (!det || !isFinite(det)) return new DOMMatrix([NaN, NaN, NaN, NaN, NaN, NaN]);
+      return new DOMMatrix([
+        this.d / det, -this.b / det, -this.c / det, this.a / det,
+        (this.c * this.f - this.d * this.e) / det, (this.b * this.e - this.a * this.f) / det
+      ]);
+    }
     transformPoint(pt) { const p = pt || {}; const x = +p.x||0, y = +p.y||0; return new DOMPoint(this.a*x + this.c*y + this.e, this.b*x + this.d*y + this.f, +p.z||0, p.w !== undefined ? +p.w : 1); }
     toFloat32Array() { return new Float32Array([this.m11,this.m12,this.m13,this.m14,this.m21,this.m22,this.m23,this.m24,this.m31,this.m32,this.m33,this.m34,this.m41,this.m42,this.m43,this.m44]); }
     toFloat64Array() { return new Float64Array([this.m11,this.m12,this.m13,this.m14,this.m21,this.m22,this.m23,this.m24,this.m31,this.m32,this.m33,this.m34,this.m41,this.m42,this.m43,this.m44]); }
@@ -6054,7 +6274,8 @@ constexpr const char* kWebApiPrelude = R"JS(
     }
     postMessage(msg) {
       if (!this._id || typeof G.__brwsr_worker_post !== 'function') return;
-      const payload = JSON.stringify(msg === undefined ? null : msg);
+      let payload = 'null';
+      try { payload = JSON.stringify(msg === undefined ? null : msg); } catch (_) {}
       const out = G.__brwsr_worker_post(this._id, payload);
       if (Array.isArray(out) && out.length > 0) {
         G.queueMicrotask(() => this._deliver(out));
@@ -6721,7 +6942,8 @@ constexpr const char* kWebApiPrelude = R"JS(
   // --- URL helpers ---
   if (G.URL) {
     G.URL.createObjectURL = function(obj) {
-      const u = 'blob:null/' + Math.random().toString(36).slice(2);
+      const orig = (G.location && G.location.origin && G.location.origin !== 'null') ? G.location.origin : 'null';
+      const u = 'blob:' + orig + '/' + Math.random().toString(36).slice(2) + '-' + Date.now().toString(36);
       if (obj instanceof MediaSource) G.__brwsr_media_sources.set(u, obj);
       else if (obj instanceof Blob) {
         G.__brwsr_blob_objs.set(u, obj);
@@ -7834,7 +8056,8 @@ constexpr const char* kWebApiPrelude = R"JS(
           target: target,
           contentRect: rect,
           borderBoxSize: [{ inlineSize: w, blockSize: h }],
-          contentBoxSize: [{ inlineSize: w, blockSize: h }]
+          contentBoxSize: [{ inlineSize: w, blockSize: h }],
+          devicePixelContentBoxSize: [{ inlineSize: Math.round(w * _dpr), blockSize: Math.round(h * _dpr) }]
         });
       }
     }
@@ -8679,7 +8902,41 @@ constexpr const char* kWebApiPrelude = R"JS(
       return body.toString();
     }
     if (body instanceof Blob) return body._text || '';
+    if (body instanceof ArrayBuffer) return _bytesToUtf8(new Uint8Array(body));
+    if (ArrayBuffer.isView(body)) return _bytesToUtf8(new Uint8Array(body.buffer, body.byteOffset, body.byteLength));
     return String(body);
+  }
+
+  function _decodeDataUrl(url) {
+    const comma = url.indexOf(',');
+    if (comma < 5) return null;
+    const meta = url.slice(5, comma);
+    const dataPart = url.slice(comma + 1);
+    const isB64 = /;base64$/i.test(meta);
+    const mime = (isB64 ? meta.slice(0, -7) : meta).trim() || 'text/plain;charset=US-ASCII';
+    let u8;
+    if (isB64) {
+      try {
+        const bin = G.atob(dataPart.replace(/\s+/g, ''));
+        u8 = new Uint8Array(bin.length);
+        for (let i = 0; i < bin.length; i++) u8[i] = bin.charCodeAt(i) & 0xFF;
+      } catch (_) {
+        return null;
+      }
+    } else {
+      let decoded = dataPart;
+      try { decoded = decodeURIComponent(dataPart); } catch (_) {}
+      u8 = _utf8ToBytes(decoded);
+    }
+    const ab = (typeof G.__brwsr_crypto_copy_ab === 'function') ? G.__brwsr_crypto_copy_ab(u8) : u8.buffer;
+    return {
+      status: 200,
+      statusText: 'OK',
+      url: url,
+      headers: [['content-type', mime]],
+      body: _bytesToUtf8(u8),
+      bodyBuffer: ab
+    };
   }
 
   G.fetch = function(input, init) {
@@ -8695,7 +8952,17 @@ constexpr const char* kWebApiPrelude = R"JS(
     if (G.__brwsr_blob_urls && G.__brwsr_blob_urls.has(url)) {
       return Promise.resolve(new Response(G.__brwsr_blob_urls.get(url), { status: 200, statusText: 'OK', url }));
     }
-    try { url = new URL(url, G.location.href).href; } catch (_) {}
+    if (/^data:/i.test(url)) {
+      const d = _decodeDataUrl(url);
+      if (d) {
+        return Promise.resolve(new Response(d.body, {
+          status: 200, statusText: 'OK', headers: d.headers, url: d.url, _ab: d.bodyBuffer
+        }));
+      }
+      return Promise.reject(new TypeError('Failed to fetch'));
+    }
+    const baseHref = (G.document && G.document.baseURI) || G.location.href;
+    try { url = new URL(url, baseHref).href; } catch (_) {}
     if (typeof G.__brwsr_fetch === 'function') {
       const hdrs = [];
       req.headers.forEach((v, k) => hdrs.push([k, v]));
@@ -8710,6 +8977,7 @@ constexpr const char* kWebApiPrelude = R"JS(
           _ab: r.bodyBuffer || null
         }));
       }
+      return Promise.reject(new TypeError('Failed to fetch'));
     }
     return Promise.resolve(new Response('', { status: 200, statusText: 'OK', url }));
   };
@@ -8721,44 +8989,77 @@ constexpr const char* kWebApiPrelude = R"JS(
       this.responseText = ''; this.response = ''; this.responseType = '';
       this.responseURL = '';
       this.withCredentials = false; this.timeout = 0;
-      this.onreadystatechange = null; this.onload = null; this.onloadend = null; this.onerror = null;
-      this._method = 'GET'; this._url = ''; this._async = true;
+      this.upload = new G.EventTarget();
+      this.onreadystatechange = null; this.onload = null; this.onloadend = null;
+      this.onloadstart = null; this.onprogress = null; this.onerror = null;
+      this.onabort = null; this.ontimeout = null;
+      this._method = 'GET'; this._url = ''; this._async = true; this._aborted = false;
       this._reqHeaders = []; this._respHeaders = new Headers();
+    }
+    _fire(type, isProgress, loaded, total) {
+      const ev = isProgress
+        ? new ProgressEvent(type, { lengthComputable: total > 0, loaded: loaded || 0, total: total || 0 })
+        : new G.Event(type);
+      this.dispatchEvent(ev);
+      const h = this['on' + type];
+      if (typeof h === 'function') h.call(this, ev);
     }
     open(method, url, asyncFlag) {
       this._method = String(method || 'GET').toUpperCase();
       this._url = String(url || '');
       this._async = (asyncFlag === undefined) ? true : Boolean(asyncFlag);
+      this._aborted = false;
       this._reqHeaders = [];
       this._respHeaders = new Headers();
+      this.status = 0; this.statusText = '';
+      this.responseText = ''; this.response = ''; this.responseURL = '';
       this.readyState = 1;
-      if (typeof this.onreadystatechange === 'function') this.onreadystatechange();
+      this._fire('readystatechange', false, 0, 0);
     }
     setRequestHeader(k, v) { this._reqHeaders.push([String(k), String(v)]); }
     send(body) {
       let url = this._url;
-      try { url = new URL(url, G.location.href).href; } catch (_) {}
+      const baseHref = (G.document && G.document.baseURI) || G.location.href;
+      if (!/^(?:blob|data):/i.test(url)) {
+        try { url = new URL(url, baseHref).href; } catch (_) {}
+      }
       const hdrs = this._reqHeaders.slice();
       const bodyStr = _serializeBody(body, hdrs);
       const exec = () => {
-        if (typeof G.__brwsr_fetch !== 'function') return;
-        const r = G.__brwsr_fetch(this._method, url, hdrs, bodyStr);
+        if (this._aborted) return;
+        let r = null;
+        if (G.__brwsr_blob_objs && G.__brwsr_blob_objs.has(url)) {
+          const b = G.__brwsr_blob_objs.get(url);
+          const ab = (typeof G.__brwsr_crypto_copy_ab === 'function') ? G.__brwsr_crypto_copy_ab(b._u8) : b._ab;
+          r = { status: 200, statusText: 'OK', url, headers: [['content-type', b.type || 'application/octet-stream']], body: b._text || _bytesToUtf8(b._u8), bodyBuffer: ab };
+        } else if (G.__brwsr_blob_urls && G.__brwsr_blob_urls.has(url)) {
+          const txt = G.__brwsr_blob_urls.get(url);
+          r = { status: 200, statusText: 'OK', url, headers: [], body: txt, bodyBuffer: (typeof G.__brwsr_crypto_copy_ab === 'function') ? G.__brwsr_crypto_copy_ab(txt) : null };
+        } else if (/^data:/i.test(url)) {
+          r = _decodeDataUrl(url);
+        } else if (typeof G.__brwsr_fetch === 'function') {
+          r = G.__brwsr_fetch(this._method, url, hdrs, bodyStr);
+        } else {
+          return;
+        }
+        if (this._aborted) return;
         if (!r || r.status === 0) {
           this.readyState = 4;
           this.status = 0;
-          this.dispatchEvent(new G.Event('readystatechange'));
-          if (typeof this.onreadystatechange === 'function') this.onreadystatechange();
-          this.dispatchEvent(new G.Event('error'));
-          if (typeof this.onerror === 'function') this.onerror();
-          this.dispatchEvent(new G.Event('loadend'));
-          if (typeof this.onloadend === 'function') this.onloadend();
+          this._fire('readystatechange', false, 0, 0);
+          this._fire('error', true, 0, 0);
+          this._fire('loadend', true, 0, 0);
           return;
         }
         this.status = r.status;
         this.statusText = r.statusText || '';
         this.responseURL = r.url || url;
         this._respHeaders = new Headers(r.headers);
+        this.readyState = 2;
+        this._fire('readystatechange', false, 0, 0);
+        if (this._aborted) return;
         this.responseText = r.body || '';
+        const byteLen = (r.bodyBuffer && r.bodyBuffer.byteLength) ? r.bodyBuffer.byteLength : this.responseText.length;
         if (this.responseType === 'json') {
           try { this.response = JSON.parse(this.responseText); } catch (_) { this.response = null; }
         } else if (this.responseType === 'arraybuffer') {
@@ -8770,21 +9071,23 @@ constexpr const char* kWebApiPrelude = R"JS(
             : new Blob([this.responseText], { type: ctype });
           if (r.bodyBuffer) b._ab = r.bodyBuffer;
           this.response = b;
+        } else if (this.responseType === 'document') {
+          this.response = new G.DOMParser().parseFromString(this.responseText, 'text/html');
         } else {
           this.response = this.responseText;
         }
+        this.readyState = 3;
+        this._fire('readystatechange', false, byteLen, byteLen);
+        if (this._aborted) return;
         this.readyState = 4;
-        this.dispatchEvent(new G.Event('readystatechange'));
-        if (typeof this.onreadystatechange === 'function') this.onreadystatechange();
-        this.dispatchEvent(new G.Event('load'));
-        if (typeof this.onload === 'function') this.onload();
-        this.dispatchEvent(new G.Event('loadend'));
-        if (typeof this.onloadend === 'function') this.onloadend();
+        this._fire('readystatechange', false, byteLen, byteLen);
+        this._fire('load', true, byteLen, byteLen);
+        this._fire('loadend', true, byteLen, byteLen);
       };
       if (this._async) Promise.resolve().then(exec);
       else exec();
     }
-    abort() { this.readyState = 0; }
+    abort() { this._aborted = true; this.readyState = 0; }
     getResponseHeader(k) { return this._respHeaders.get(k); }
     getAllResponseHeaders() {
       let out = '';
@@ -8793,8 +9096,11 @@ constexpr const char* kWebApiPrelude = R"JS(
     }
     overrideMimeType() {}
   }
-  XMLHttpRequest.UNSENT = 0; XMLHttpRequest.OPENED = 1;
-  XMLHttpRequest.HEADERS_RECEIVED = 2; XMLHttpRequest.LOADING = 3; XMLHttpRequest.DONE = 4;
+  XMLHttpRequest.UNSENT = XMLHttpRequest.prototype.UNSENT = 0;
+  XMLHttpRequest.OPENED = XMLHttpRequest.prototype.OPENED = 1;
+  XMLHttpRequest.HEADERS_RECEIVED = XMLHttpRequest.prototype.HEADERS_RECEIVED = 2;
+  XMLHttpRequest.LOADING = XMLHttpRequest.prototype.LOADING = 3;
+  XMLHttpRequest.DONE = XMLHttpRequest.prototype.DONE = 4;
   G.XMLHttpRequest = XMLHttpRequest;
 
   function _makeSubDocument(title) {
@@ -9060,25 +9366,70 @@ constexpr const char* kWebApiPrelude = R"JS(
       },
       configurable: true
     });
-    const _fonts = {
-      status: 'loaded',
-      size: 0,
-      load() { return Promise.resolve([]); },
-      check() { return true; },
-      add() { return _fonts; },
-      delete() { return false; },
-      clear() {},
-      forEach() {},
-      addEventListener() {},
-      removeEventListener() {},
-      [Symbol.iterator]() { return [][Symbol.iterator](); }
-    };
-    _fonts.ready = Promise.resolve(_fonts);
-    doc.fonts = _fonts;
+    class FontFace {
+      constructor(family, source, descriptors) {
+        const d = descriptors || {};
+        this.family = String(family || '');
+        this._source = source;
+        this.style = d.style || 'normal';
+        this.weight = d.weight || 'normal';
+        this.stretch = d.stretch || 'normal';
+        this.unicodeRange = d.unicodeRange || 'U+0-10FFFF';
+        this.variant = d.variant || 'normal';
+        this.featureSettings = d.featureSettings || 'normal';
+        this.display = d.display || 'auto';
+        this.status = 'unloaded';
+        this.loaded = Promise.resolve(this);
+      }
+      load() {
+        this.status = 'loaded';
+        return Promise.resolve(this);
+      }
+    }
+    G.FontFace = FontFace;
+    class FontFaceSet extends G.EventTarget {
+      constructor() {
+        super();
+        this._set = new Set();
+        this.status = 'loaded';
+        this.onloading = null;
+        this.onloadingdone = null;
+        this.onloadingerror = null;
+        this.ready = Promise.resolve(this);
+      }
+      get size() { return this._set.size; }
+      add(f) { this._set.add(f); return this; }
+      delete(f) { return this._set.delete(f); }
+      clear() { this._set.clear(); }
+      has(f) { return this._set.has(f); }
+      forEach(cb, thisArg) { this._set.forEach((v, k) => cb.call(thisArg, v, k, this)); }
+      entries() { return this._set.entries(); }
+      keys() { return this._set.keys(); }
+      values() { return this._set.values(); }
+      [Symbol.iterator]() { return this._set[Symbol.iterator](); }
+      load() { return Promise.resolve(Array.from(this._set)); }
+      check() { return true; }
+    }
+    G.FontFaceSet = FontFaceSet;
+    doc.fonts = new FontFaceSet();
     doc.location = locationObj;
     Object.defineProperty(doc, 'URL', { get() { return locationObj.href; }, configurable: true });
     Object.defineProperty(doc, 'documentURI', { get() { return locationObj.href; }, configurable: true });
-    Object.defineProperty(doc, 'baseURI', { get() { return locationObj.href; }, configurable: true });
+    Object.defineProperty(doc, 'baseURI', {
+      get() {
+        try {
+          const baseEl = doc.querySelector && doc.querySelector('base[href]');
+          const bh = baseEl && baseEl.getAttribute('href');
+          if (bh) return new G.URL(bh, locationObj.href).href;
+        } catch (_) {}
+        return locationObj.href;
+      },
+      configurable: true
+    });
+    Object.defineProperty(Node.prototype, 'baseURI', {
+      get() { return (doc && doc.baseURI) || locationObj.href; },
+      configurable: true
+    });
     Object.defineProperty(doc, 'domain', { get() { return locationObj.hostname; }, set() {}, configurable: true });
     Object.defineProperty(doc, 'cookie', {
       get() {
@@ -10077,6 +10428,38 @@ static std::string collect_inner_text(const Node* root) {
     return out;
 }
 
+static std::string resolve_doc_url(DomBridge* br, std::string_view raw) {
+    if (raw.empty()) return {};
+    // Preserve non-hierarchical / opaque schemes (blob:, data:, javascript:, mailto:, tel:, about:) verbatim
+    size_t colon = raw.find(':');
+    if (colon != std::string_view::npos && colon > 0) {
+        bool valid_scheme = (raw[0] >= 'a' && raw[0] <= 'z') || (raw[0] >= 'A' && raw[0] <= 'Z');
+        for (size_t i = 1; valid_scheme && i < colon; ++i) {
+            char c = raw[i];
+            valid_scheme = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                           (c >= '0' && c <= '9') || c == '+' || c == '-' || c == '.';
+        }
+        if (valid_scheme) {
+            Url parsed = Url::parse(raw);
+            return parsed.valid ? parsed.str() : std::string(raw);
+        }
+    }
+    if (!br) return std::string(raw);
+    Url base = Url::parse(br->url);
+    if (br->doc && br->doc->root) {
+        if (Node* base_el = query_selector(br->doc->root.get(), "base[href]")) {
+            std::string_view bh = base_el->attr("href");
+            if (!bh.empty()) {
+                Url bu = Url::resolve(base, bh);
+                if (bu.valid) base = std::move(bu);
+            }
+        }
+    }
+    if (!base.valid) return std::string(raw);
+    Url resolved = Url::resolve(base, raw);
+    return resolved.valid ? resolved.str() : std::string(raw);
+}
+
 void install_native_dom_prototypes(DomBridge* b, JSObject* node_proto, JSObject* el_proto, JSObject* html_proto) {
     JSRuntime* rt = b->rt;
     auto def_acc = [&](JSObject* obj, const char* name, JSNativeFn get_fn, JSNativeFn set_fn) {
@@ -10525,8 +10908,32 @@ void install_native_dom_prototypes(DomBridge* b, JSObject* node_proto, JSObject*
             return JS_NULL;
         }, nullptr);
 
-    DEF_STR_ATTR(html_proto, "href", "href");
-    DEF_STR_ATTR(html_proto, "src", "src");
+#define DEF_URL_ATTR(OBJ, PROP, ATTR)                                                                  \
+    def_acc(OBJ, PROP,                                                                                 \
+        [](JSRuntime* r, JSVal th, const JSVal*, u32) -> JSVal {                                       \
+            Node* n = unwrap_node(r, th);                                                              \
+            if (!n || !n->has_attr(ATTR)) return fromPtr(TAG_STR, r->emptyStr);                        \
+            std::string_view raw = n->attr(ATTR);                                                      \
+            if (raw.empty()) return fromPtr(TAG_STR, r->emptyStr);                                     \
+            return fromPtr(TAG_STR, r->newString(resolve_doc_url(get_bridge(r), raw)));                \
+        },                                                                                             \
+        [](JSRuntime* r, JSVal th, const JSVal* a, u32 argc) -> JSVal {                                \
+            if (Node* n = unwrap_node(r, th); n && argc > 0) {                                         \
+                bool had = n->has_attr(ATTR);                                                          \
+                std::string old_v = had ? std::string(n->attr(ATTR)) : std::string();                  \
+                std::string new_v = r->toString(a[0]);                                                 \
+                n->set_attr(ATTR, new_v);                                                              \
+                if (auto* br = get_bridge(r)) {                                                        \
+                    if (br->doc) br->doc->mark_dirty();                                                \
+                    notify_ce_attr_changed(br, r, th, n, ATTR, had, old_v, true, new_v);               \
+                    notify_attr_slot_change(br, r, n, ATTR, !had || old_v != new_v);                   \
+                }                                                                                      \
+            }                                                                                          \
+            return JS_UNDEF;                                                                           \
+        })
+
+    DEF_URL_ATTR(html_proto, "href", "href");
+    DEF_URL_ATTR(html_proto, "src", "src");
     DEF_STR_ATTR(html_proto, "type", "type");
     DEF_STR_ATTR(html_proto, "name", "name");
     DEF_STR_ATTR(html_proto, "title", "title");
@@ -10534,7 +10941,7 @@ void install_native_dom_prototypes(DomBridge* b, JSObject* node_proto, JSObject*
     DEF_STR_ATTR(html_proto, "target", "target");
     DEF_STR_ATTR(html_proto, "alt", "alt");
     DEF_STR_ATTR(html_proto, "placeholder", "placeholder");
-    DEF_STR_ATTR(html_proto, "action", "action");
+    DEF_URL_ATTR(html_proto, "action", "action");
     DEF_STR_ATTR(html_proto, "method", "method");
     DEF_STR_ATTR(html_proto, "nonce", "nonce");
     DEF_STR_ATTR(html_proto, "role", "role");
@@ -10542,6 +10949,7 @@ void install_native_dom_prototypes(DomBridge* b, JSObject* node_proto, JSObject*
     DEF_STR_ATTR(html_proto, "dir", "dir");
     DEF_STR_ATTR(html_proto, "lang", "lang");
     DEF_STR_ATTR(html_proto, "media", "media");
+#undef DEF_URL_ATTR
 #undef DEF_STR_ATTR
 
 #define DEF_BOOL_ATTR(OBJ, PROP, ATTR)                                                                 \
@@ -11134,12 +11542,20 @@ void install_native_dom_prototypes(DomBridge* b, JSObject* node_proto, JSObject*
         return (n && other && is_ancestor(n, other)) ? JS_TRUE : JS_FALSE;
     }, "contains"));
 
-    rt->setObjProp(node_proto, rt->internProp("getRootNode"), make_native_fn(rt, [](JSRuntime* r, JSVal th, const JSVal*, u32) -> JSVal {
+    rt->setObjProp(node_proto, rt->internProp("getRootNode"), make_native_fn(rt, [](JSRuntime* r, JSVal th, const JSVal* a, u32 argc) -> JSVal {
         auto* br = get_bridge(r);
         Node* n = unwrap_node(r, th);
         if (!br || !n) return JS_NULL;
+        bool composed = false;
+        if (argc > 0 && isTag(a[0], TAG_OBJ)) {
+            composed = isTruthy(r->getProp(a[0], r->internProp("composed")));
+        }
         Node* cur = n;
-        while (cur->parent) cur = cur->parent;
+        while (true) {
+            if (cur->parent) cur = cur->parent;
+            else if (composed && cur->shadow_host) cur = cur->shadow_host;
+            else break;
+        }
         return wrap_node(br, cur);
     }, "getRootNode"));
 
@@ -11665,22 +12081,28 @@ void init_dom_bindings(DomBridge* b) {
             std::vector<uint8_t> buf;
             c.get_image_data(static_cast<int>(num(2)), static_cast<int>(num(3)),
                              static_cast<int>(num(4)), static_cast<int>(num(5)), buf);
-            JSArray* arr = r->newArray(static_cast<u32>(buf.size()));
-            arr->len = static_cast<u32>(buf.size());
-            for (size_t i = 0; i < buf.size(); ++i) arr->data[i] = fromNum(buf[i]);
-            return fromPtr(TAG_ARR, arr);
+            JSTypedArray* ta = r->newTypedArray(TA_U8C, static_cast<u32>(buf.size()));
+            if (ta && ta->data && !buf.empty())
+                std::memcpy(ta->data, buf.data(), buf.size());
+            return fromPtr(TAG_TYPED, ta);
         } else if (op == "putImageData" && argc >= 7) {
             int pw = static_cast<int>(num(3)), ph = static_cast<int>(num(4));
             int dx = static_cast<int>(num(5)), dy = static_cast<int>(num(6));
-            if (pw > 0 && ph > 0 && isTag(a[2], TAG_OBJ)) {
-                size_t need = static_cast<size_t>(pw) * ph * 4;
-                std::vector<uint8_t> buf(need, 0);
-                for (size_t i = 0; i < need; ++i) {
-                    JSVal bv = r->getProp(a[2], r->internProp(std::to_string(i)));
-                    if (bv != JS_UNDEF) buf[i] = static_cast<uint8_t>(std::clamp(static_cast<int>(toNumber(bv)), 0, 255));
+            if (pw > 0 && ph > 0) {
+                size_t need = static_cast<size_t>(pw) * static_cast<size_t>(ph) * 4;
+                std::vector<uint8_t> buf;
+                if (extract_bytes_val(r, a[2], buf) && buf.size() >= need) {
+                    c.put_image_data(buf.data(), pw, ph, dx, dy);
+                    mutated = true;
+                } else if (isTag(a[2], TAG_OBJ)) {
+                    buf.assign(need, 0);
+                    for (size_t i = 0; i < need; ++i) {
+                        JSVal bv = r->getProp(a[2], r->internProp(std::to_string(i)));
+                        if (bv != JS_UNDEF) buf[i] = static_cast<uint8_t>(std::clamp(static_cast<int>(toNumber(bv)), 0, 255));
+                    }
+                    c.put_image_data(buf.data(), pw, ph, dx, dy);
+                    mutated = true;
                 }
-                c.put_image_data(buf.data(), pw, ph, dx, dy);
-                mutated = true;
             }
         } else if (op == "toDataURL") {
             return fromPtr(TAG_STR, r->newString(c.to_data_url_png()));
@@ -12942,10 +13364,20 @@ void init_dom_bindings(DomBridge* b) {
     rt->globals[rt->internGlobal("__brwsr_fetch")] = make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
         auto* br = get_bridge(r);
         if (!br || !br->http_fetcher || !(*br->http_fetcher) || argc < 2) return JS_NULL;
-        if (br->http_fetch_count >= 256) return JS_NULL;
+        if (br->http_fetch_count >= kMaxHttpFetches || br->http_fetch_attempts >= kMaxHttpFetchAttempts) return JS_NULL;
         JsHttpRequest req;
         req.method = r->toString(a[0]);
         req.url = r->toString(a[1]);
+        std::string fail_key = req.method + " " + req.url;
+        double now_ms = vmNowMs();
+        if (auto fit = br->fetch_failures.find(fail_key); fit != br->fetch_failures.end()) {
+            if (fit->second.count >= 4 && (now_ms - fit->second.last_ms) < 5000.0) {
+                return JS_NULL;
+            }
+            if ((now_ms - fit->second.last_ms) >= 5000.0) {
+                fit->second.count = 0;
+            }
+        }
         if (argc >= 3 && isTag(a[2], TAG_ARR)) {
             JSArray* ha = asPtr<JSArray>(a[2]);
             for (u32 i = 0; i < ha->len; ++i) {
@@ -12958,9 +13390,16 @@ void init_dom_bindings(DomBridge* b) {
             }
         }
         if (argc >= 4 && a[3] != JS_UNDEF && a[3] != JS_NULL) req.body = r->toString(a[3]);
-        ++br->http_fetch_count;
+        ++br->http_fetch_attempts;
         JsHttpResponse res;
-        if (!(*br->http_fetcher)(req, res)) return JS_NULL;
+        if (!(*br->http_fetcher)(req, res)) {
+            auto& fs = br->fetch_failures[fail_key];
+            ++fs.count;
+            fs.last_ms = now_ms;
+            return JS_NULL;
+        }
+        br->fetch_failures.erase(fail_key);
+        ++br->http_fetch_count;
         JSObject* obj = r->newObject(0, r->objProto);
         JSArray* hdrs = r->newArray(static_cast<u32>(res.headers.size()));
         JSVal roots[2] = {fromPtr(TAG_OBJ, obj), fromPtr(TAG_ARR, hdrs)};
@@ -13473,7 +13912,7 @@ void init_dom_bindings(DomBridge* b) {
                 if (isTag(fn_val, TAG_FUNC)) {
                     r->call(fn_val, iwin, arg_vals.data(), static_cast<u32>(arg_vals.size()));
                 }
-                r->drainMicrotasks();
+                if (r->callDepth == 0) r->drainMicrotasks();
                 r->gcTop = gf2.prev;
                 r->errTop = ef.prev;
             } else {
@@ -13772,9 +14211,34 @@ void init_dom_bindings(DomBridge* b) {
 
         std::string prelude =
             "globalThis.self = globalThis;\n"
-            "globalThis.postMessage = function(v){ __w_post(JSON.stringify(v === undefined ? null : v)); };\n"
+            "globalThis.postMessage = function(v){ try { __w_post(JSON.stringify(v === undefined ? null : v)); } catch(_) { __w_post('null'); } };\n"
             "globalThis.onmessage = null;\n"
+            "globalThis.onerror = null;\n"
             "globalThis.close = function(){};\n"
+            "globalThis.importScripts = function(){};\n"
+            "globalThis._w_listeners = Object.create(null);\n"
+            "globalThis.addEventListener = function(t, fn) {\n"
+            "  if (typeof fn !== 'function' && (!fn || typeof fn.handleEvent !== 'function')) return;\n"
+            "  var k = String(t); if (!globalThis._w_listeners[k]) globalThis._w_listeners[k] = [];\n"
+            "  if (globalThis._w_listeners[k].indexOf(fn) < 0) globalThis._w_listeners[k].push(fn);\n"
+            "};\n"
+            "globalThis.removeEventListener = function(t, fn) {\n"
+            "  var arr = globalThis._w_listeners[String(t)];\n"
+            "  if (!arr) return; var i = arr.indexOf(fn); if (i >= 0) arr.splice(i, 1);\n"
+            "};\n"
+            "globalThis.dispatchEvent = function(ev) {\n"
+            "  if (!ev || !ev.type) return true;\n"
+            "  var arr = (globalThis._w_listeners[String(ev.type)] || []).slice();\n"
+            "  for (var i = 0; i < arr.length; i++) {\n"
+            "    var fn = arr[i];\n"
+            "    if (typeof fn === 'function') fn.call(globalThis, ev);\n"
+            "    else if (fn && typeof fn.handleEvent === 'function') fn.handleEvent(ev);\n"
+            "  }\n"
+            "  return !ev.defaultPrevented;\n"
+            "};\n"
+            "globalThis.navigator = { userAgent: 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36', language: 'en-US', languages: ['en-US', 'en'], onLine: true, hardwareConcurrency: 4 };\n"
+            "globalThis.location = { href: 'about:blank', origin: 'null', protocol: 'about:', host: '', hostname: '', port: '', pathname: 'blank', search: '', hash: '' };\n"
+            "if (!globalThis.performance) globalThis.performance = { timeOrigin: Date.now(), now: function(){ return Date.now() - this.timeOrigin; } };\n"
             "globalThis.OffscreenCanvas = class OffscreenCanvas {\n"
             "  constructor(w, h) { this.width = Math.max(0, w | 0); this.height = Math.max(0, h | 0); }\n"
             "  getContext(type) {\n"
@@ -13787,7 +14251,9 @@ void init_dom_bindings(DomBridge* b) {
             "};\n"
             "globalThis.__w_deliver = function(raw){\n"
             "  var d = raw; try { d = JSON.parse(raw); } catch(_){}\n"
-            "  if (typeof globalThis.onmessage === 'function') globalThis.onmessage({ data: d });\n"
+            "  var ev = { type: 'message', data: d, target: globalThis, currentTarget: globalThis };\n"
+            "  globalThis.dispatchEvent(ev);\n"
+            "  if (typeof globalThis.onmessage === 'function') globalThis.onmessage(ev);\n"
             "};\n";
         std::string full_src = prelude + code;
         ErrFrame ef;
