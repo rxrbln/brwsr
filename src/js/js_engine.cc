@@ -933,8 +933,34 @@ std::unique_ptr<Node> detach_node(DomBridge* b, Node* child) {
     return nullptr;
 }
 
+bool holds_template_content(const Node* n, const Node* content) {
+    std::vector<const Node*> work{n};
+    while (!work.empty()) {
+        const Node* cur = work.back();
+        work.pop_back();
+        if (cur == content) return true;
+        if (cur->shadow_root) work.push_back(cur->shadow_root.get());
+        if (cur->template_content) work.push_back(cur->template_content.get());
+        for (const auto& ch : cur->children) work.push_back(ch.get());
+    }
+    return false;
+}
+
+// DOM "host-including inclusive ancestor": continues from a shadow root or template content at its host
+bool is_host_including_ancestor(const DomBridge* b, const Node* anc, const Node* node) {
+    const Node* cur = node;
+    for (;;) {
+        if (cur == anc) return true;
+        const Node* up = cur->parent ? cur->parent : cur->shadow_host;
+        if (!up) break;
+        cur = up;
+    }
+    // Template content has no link to its host; other fragments are in detached_nodes
+    return is_fragment(cur) && !b->detached_nodes.count(cur->id) && holds_template_content(anc, cur);
+}
+
 bool insert_node_before(DomBridge* b, Node* parent, Node* child, Node* ref) {
-    if (!b || !parent || !child || is_ancestor(child, parent)) return false;
+    if (!b || !parent || !child || is_host_including_ancestor(b, child, parent)) return false;
 
     if (is_fragment(child)) {
         size_t pos = parent->children.size();
@@ -1474,7 +1500,7 @@ bool detach_to_bridge(DomBridge* br, Node* n) {
 
 // DOM "ensure pre-insertion validity"; throws, so call it before anything with a destructor is alive
 void check_insertion(JSRuntime* r, const Node* parent, const Node* child, const Node* ref) {
-    if (is_ancestor(child, parent))
+    if (is_host_including_ancestor(get_bridge(r), child, parent))
         r->throwVal(makeDomError(r, "HierarchyRequestError", "The new child node contains the parent"));
     if (ref && ref->parent != parent)
         r->throwVal(makeDomError(r, "NotFoundError", "The reference node is not a child of this node"));

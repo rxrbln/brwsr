@@ -216,6 +216,25 @@ void test_insertion_errors() {
     CHECK(p.expect("[() => a.insertBefore(d, b), () => a.insertBefore(d, d), () => a.replaceChild(b, d), () => a.replaceChild(b, b), () => a.removeChild(b), () => a.insertBefore(b, null)].map(name).join()",
                    "none,none,none,none,none,none"));
     CHECK(p.expect("a.innerHTML", "<b id=\"b\"></b>"));
+
+    // The host of a shadow tree and the template around its content count as ancestors, for all ways to insert
+    Page q("<html><body><div id=o><div id=h></div></div><template id=t><p><template id=u><i></i></template></p></template></body></html>");
+    q.eval("var $ = s => document.getElementById(s), o = $('o'), h = $('h'), t = $('t'), sr = h.attachShadow({ mode: 'open' }); sr.innerHTML = '<b></b><s></s>';"
+           "var b = sr.firstChild, inner = t.content.querySelector('template'), i = inner.content.firstChild, frag = document.createDocumentFragment();"
+           "var name = f => { try { f(); return 'none'; } catch (e) { return e.name; } }; var html = document.body.innerHTML;"
+           "var all = x => [() => sr.appendChild(x), () => sr.insertBefore(x, b), () => sr.replaceChild(x, b), () => b.appendChild(x), () => b.append(x), () => b.prepend(x),"
+           "  () => b.before(x), () => b.after(x), () => b.replaceWith(x), () => sr.append(x), () => sr.prepend(x), () => b.insertAdjacentElement('beforebegin', x),"
+           "  () => b.insertAdjacentElement('afterbegin', x), () => b.insertAdjacentElement('beforeend', x), () => b.insertAdjacentElement('afterend', x)].map(name);");
+    CHECK(q.expect("[...new Set(all(h).concat(all(o)))].join()", "HierarchyRequestError"));
+    CHECK(q.expect("name(() => b.replaceChildren(h)) + name(() => b.replaceChildren(o))", "HierarchyRequestErrorHierarchyRequestError"));
+    CHECK(q.expect("[() => t.content.appendChild(t), () => i.append(t), () => inner.content.append(inner), () => inner.content.append(inner.parentNode)].map(name).join()",
+                   "HierarchyRequestError,HierarchyRequestError,HierarchyRequestError,HierarchyRequestError"));
+    CHECK(q.expect("document.body.innerHTML === html && h.isConnected && t.isConnected && sr.innerHTML", "<b></b><s></s>"));
+    CHECK(q.expect("t.cloneNode(true).content.firstChild.localName", "p"));
+    // Neighbours of the host, fragments and other templates stay allowed
+    CHECK(q.expect("var x = document.createElement('u'), t2 = document.createElement('template');"
+                   "[() => sr.append(x), () => o.append(x), () => frag.append(x), () => sr.append(frag), () => t2.content.append(t), () => i.append(h), () => document.body.append(o)].map(name).join()",
+                   "none,none,none,none,none,none,none"));
 }
 
 void test_timers_and_frames() {
