@@ -6125,6 +6125,113 @@ void test_agent9_animated_images() {
     }
 }
 
+void test_rivr_wasm_jit_and_regressions() {
+    // 1. WHATWG URL path space percent-encoding + CSS escaped selector commas, cqw/lh, background-clip:text, &ensp;, html{height:100%} scroll
+    {
+        auto u = brwsr::Url::resolve(brwsr::Url::parse("https://reticulatingsplin.es/"), "audio/14 Echoes in the Code.webm");
+        CHECK(u.valid && u.path == "/audio/14%20Echoes%20in%20the%20Code.webm");
+
+        brwsr::Browser b(800, 600, true);
+        b.load_html(
+            "<!doctype html><html><head><style>"
+            "html { height: 100%; overflow-x: hidden; }"
+            ".\\[--av\\:clamp\\(48px\\,25cqw\\,136px\\)\\] { --av: clamp(48px, 25cqw, 136px); }"
+            ".sz { width: var(--av); height: var(--av); }"
+            ".grad { background-image: linear-gradient(90deg, #00d2ff, #3a7bd5); -webkit-background-clip: text; color: transparent; }"
+            "</style></head><body>"
+            "<div class='[--av:clamp(48px,25cqw,136px)]'><div id='av' class='sz'></div></div>"
+            "<h1 id='hd' class='grad'>Hello&ensp;World</h1>"
+            "<div style='height:2500px'></div>"
+            "</body></html>",
+            brwsr::Url::parse("https://example.com/reg"));
+        b.update();
+        const brwsr::Node* av = b.document()->get_element_by_id("av");
+        const brwsr::LayoutBox* bav = b.layout_root() ? b.layout_root()->find_box(av) : nullptr;
+        CHECK(bav != nullptr && std::fabs(bav->border_box.w - 136.0f) < 1.0f && std::fabs(bav->border_box.h - 136.0f) < 1.0f);
+        const brwsr::Node* hd = b.document()->get_element_by_id("hd");
+        CHECK(hd != nullptr && hd->text_content().find("\xE2\x80\x82") != std::string::npos);
+        CHECK(b.content_height() >= 2500.0f);
+        b.set_scroll_y(1200.0f);
+        CHECK(b.scroll_y() >= 1199.0f);
+    }
+
+    // 2. rivr Wasm 2.0 + 128-bit SIMD SSA JIT integration in JS (live zero-copy Memory, i64 BigInt, multi-value, SIMD)
+    {
+        brwsr::Browser b(320, 200, true);
+        b.load_html("<!doctype html><html><body></body></html>", brwsr::Url::parse("https://example.com/wasm2"));
+        b.update();
+        if (b.js_engine().available()) {
+            std::string res, err;
+            bool ok = b.js_engine().eval(R"JS(
+                (function() {
+                    const wasm = new Uint8Array([
+                        0x00,0x61,0x73,0x6D, 0x01,0x00,0x00,0x00,
+                        // Type section (4 types): 1 + 6 + 7 + 4 + 5 = 23 = 0x17
+                        0x01, 0x17, 0x04,
+                          0x60, 0x02, 0x7E, 0x7E, 0x01, 0x7E,       // 0: (i64,i64)->i64
+                          0x60, 0x02, 0x7F, 0x7F, 0x02, 0x7F, 0x7F, // 1: (i32,i32)->(i32,i32)
+                          0x60, 0x00, 0x01, 0x7F,                   // 2: ()->i32
+                          0x60, 0x01, 0x7F, 0x01, 0x7F,             // 3: (i32)->i32
+                        // Import section: env.mem (memory min=1): 1 + 4 + 4 + 3 = 12 = 0x0C
+                        0x02, 0x0C, 0x01, 0x03,101,110,118, 0x03,109,101,109, 0x02, 0x00, 0x01,
+                        // Function section
+                        0x03, 0x05, 0x04, 0x00, 0x01, 0x02, 0x03,
+                        // Export section
+                        0x07, 0x1E, 0x04,
+                          0x05,97,100,100,54,52, 0x00, 0x00,
+                          0x04,115,119,97,112,   0x00, 0x01,
+                          0x04,115,105,109,100,  0x00, 0x02,
+                          0x04,98,117,109,112,   0x00, 0x03,
+                        // Code section: 1 + (1+7) + (1+6) + (1+44) + (1+20) = 82 = 0x52
+                        0x0A, 0x52, 0x04,
+                          // func 0: add64 (7 bytes)
+                          0x07, 0x00, 0x20,0x00, 0x20,0x01, 0x7C, 0x0B,
+                          // func 1: swap (6 bytes)
+                          0x06, 0x00, 0x20,0x01, 0x20,0x00, 0x0B,
+                          // func 2: simd (44 = 0x2C bytes)
+                          0x2C, 0x00,
+                            0xFD,0x0C, 1,0,0,0, 2,0,0,0, 3,0,0,0, 4,0,0,0,
+                            0xFD,0x0C, 10,0,0,0, 20,0,0,0, 30,0,0,0, 40,0,0,0,
+                            0xFD,0xAE,0x01,
+                            0xFD,0x1B, 0x02,
+                            0x0B,
+                          // func 3: bump (20 = 0x14 bytes)
+                          0x14, 0x00,
+                            0x20,0x00, 0x20,0x00, 0x28,0x02,0x00, 0x41,0x07, 0x6A, 0x36,0x02,0x00,
+                            0x20,0x00, 0x28,0x02,0x00, 0x0B
+                    ]);
+                    const valid = WebAssembly.validate(wasm);
+                    const mod = new WebAssembly.Module(wasm);
+                    const exps = WebAssembly.Module.exports(mod).map(e => e.name).join(',');
+                    const mem = new WebAssembly.Memory({ initial: 1, maximum: 4 });
+                    const view1 = new Int32Array(mem.buffer);
+                    view1[0] = 100;
+                    const inst = new WebAssembly.Instance(mod, { env: { mem } });
+                    const sum64 = inst.exports.add64(1000000000000n, 234n);
+                    const sw = inst.exports.swap(9, 42);
+                    const simdRes = inst.exports.simd();
+                    const bumped = inst.exports.bump(0);
+                    const memAfter = view1[0];
+                    const oldBuf = mem.buffer;
+                    const prevPages = mem.grow(1);
+                    const detached = (oldBuf.byteLength === 0);
+                    const newLen = mem.buffer.byteLength;
+                    const g = new WebAssembly.Global({ value: 'i32', mutable: true }, 5);
+                    g.value = 12;
+                    return [
+                        valid, exps, String(sum64), sw[0] + ':' + sw[1],
+                        simdRes, bumped, memAfter, prevPages, detached, newLen, g.value,
+                        typeof WebAssembly.CompileError === 'function'
+                    ].join('|');
+                })();
+            )JS", &res, &err);
+            if (!ok) std::fprintf(stderr, "Wasm 2.0 JIT test error: %s\n", err.c_str());
+            CHECK(ok);
+            CHECK(res == "true|add64,swap,simd,bump|1000000000234|42:9|33|107|107|1|true|131072|12|true");
+        }
+    }
+}
+
 } // namespace
 
 int main() {
@@ -6169,6 +6276,7 @@ int main() {
     test_agent2_modern_css_layout();
     test_agent5_browser_ux_transitions();
     test_agent9_animated_images();
+    test_rivr_wasm_jit_and_regressions();
 
     std::printf("brwsr tests: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

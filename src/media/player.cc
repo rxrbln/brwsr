@@ -309,6 +309,9 @@ void MediaElementPlayer::decode_more_video_if_needed(double target_time, size_t 
 
 bool MediaElementPlayer::decode_loaded(Node* target_node) {
     _audio_pcm.clear();
+    _audio_cursor_frame = 0;
+    current_time = 0.0;
+    ended = false;
     _video_frames.clear();
     _video_pipe.reset();
     _video_pipe_data = nullptr;

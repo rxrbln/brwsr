@@ -677,7 +677,7 @@ bool Browser::load_html(std::string_view html, const Url& base_url) {
         if (!mp) return {};
         if (op == "load") { load_media_element(n, arg); return "1"; }
         if (op == "play") {
-            if (mp->ready_state == 0) load_media_element(n);
+            load_media_element(n);
             if (!_headless && !_audio.is_open()) _audio.open(48000, 2);
             bool ok = mp->play();
             mp->sync_node_ui(n);
@@ -3434,6 +3434,11 @@ void Browser::load_media_element(Node* node, std::string_view override_src) {
     if ((mp->ready_state > 0 || (mp->network_state == 3 && override_src.empty())) && mp->current_src == u.str()) return;
     if (!_initial_load_done && (u.scheme == "http" || u.scheme == "https") &&
         initial_load_elapsed_ms() >= kInitialLoadTotalBudgetMs) return;
+    if (!mp->current_src.empty() && mp->current_src != u.str()) {
+        mp->ready_state = 0;
+        mp->current_time = 0.0;
+        if (!_headless) _audio.clear();
+    }
     mp->current_src = u.str();
     HttpResponse res = _http.fetch(u);
     if (!res.ok() || res.body.empty()) {

@@ -70,8 +70,8 @@ RIVR_JS_CXXFLAGS := $(OPT) -g -std=c++17 -fno-exceptions -fno-rtti -fno-threadsa
 ifeq ($(USE_RIVR_JS),1)
 	HOST_MACHINE := $(shell $(CXX) -dumpmachine 2>/dev/null)
 	HOST_BACKEND := $(if $(filter x86_64% i386% i486% i586% i686%,$(HOST_MACHINE)),X86,$(if $(filter aarch64% arm64%,$(HOST_MACHINE)),ARM,$(if $(filter arm%,$(HOST_MACHINE)),ARM32,$(if $(filter riscv%,$(HOST_MACHINE)),RISCV,$(if $(filter powerpc% ppc%,$(HOST_MACHINE)),PPC,$(if $(filter mips%,$(HOST_MACHINE)),MIPS,$(if $(filter sparc%,$(HOST_MACHINE)),SPARC,$(if $(filter alpha%,$(HOST_MACHINE)),ALPHA,$(if $(filter ia64%,$(HOST_MACHINE)),IA64,$(if $(filter m68k%,$(HOST_MACHINE)),M68K,$(if $(filter hppa%,$(HOST_MACHINE)),HPPA,$(if $(filter sh4%,$(HOST_MACHINE)),SH,X86))))))))))))
-	RIVR_JS_CXXFLAGS += -DBRWSR_HAS_RIVR_JS -DRIVR_BACKEND_$(HOST_BACKEND)
-	RIVR_LIB := rivr/build/librivr-host.a
+	RIVR_JS_CXXFLAGS += -DBRWSR_HAS_RIVR_JS -DRIVR_JS_WASM -Irivr/examples/vm -DRIVR_BACKEND_$(HOST_BACKEND)
+	RIVR_LIB := rivr/build/libwasmjit.a rivr/build/librivr-host.a
 	HOST_LDFLAGS += -ldl
 endif
 
@@ -86,6 +86,9 @@ all: $(BUILD)/brwsr
 
 rivr/build/librivr-host.a:
 	$(MAKE) -C rivr librivr-host
+
+rivr/build/libwasmjit.a: rivr/build/librivr-host.a
+	$(MAKE) -C rivr libwasmjit
 
 $(BUILD)/host/src/js/js_engine.o: src/js/js_engine.cc $(RIVR_LIB)
 	@mkdir -p $(dir $@)

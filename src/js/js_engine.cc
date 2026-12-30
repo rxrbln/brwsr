@@ -7596,7 +7596,9 @@ constexpr const char* kWebApiPrelude = R"JS(
   }
   G.Worker = Worker;
 
-  // --- Native WebAssembly 1.0 API ---
+  // --- WebAssembly API (uses rivr native Wasm 2.0 + SIMD + Threads SSA JIT when RIVR_JS_WASM is enabled;
+  //     falls back to built-in interpreter shim only if G.WebAssembly is not already provided) ---
+  if (typeof G.WebAssembly === 'undefined') {
   class WasmMemoryObj {
     constructor(descOrId, isInternal) {
       if (isInternal) {
@@ -7690,6 +7692,7 @@ constexpr const char* kWebApiPrelude = R"JS(
       }).then(b => this.instantiate(b, imports));
     }
   };
+  }
 
   // --- MediaSource Extensions (MSE) & Web Audio API (AudioContext) ---
   G.__brwsr_media_sources = new Map();
@@ -16776,7 +16779,8 @@ void init_dom_bindings(DomBridge* b) {
         return JS_UNDEF;
     }, "__brwsr_worker_terminate");
 
-    // --- Native WebAssembly 1.0 hooks ---
+#ifndef RIVR_JS_WASM
+    // --- Fallback WebAssembly 1.0 interpreter hooks (superseded by rivr Wasm 2.0 JIT when RIVR_JS_WASM is enabled) ---
     rt->globals[rt->internGlobal("__brwsr_wasm_validate")] = make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
         std::vector<uint8_t> bytes;
         if (argc < 1 || !extract_bytes_val(r, a[0], bytes)) return JS_FALSE;
@@ -16970,6 +16974,7 @@ void init_dom_bindings(DomBridge* b) {
         if (it == br->wasm_memories.end() || !it->second) return fromNum(-1);
         return fromNum(it->second->grow(static_cast<uint32_t>(std::max(0.0, toNumber(a[1])))));
     }, "__brwsr_wasm_mem_grow");
+#endif
 
     // W3C Compression Streams API native inflate (deflate / deflate-raw / gzip)
     rt->globals[rt->internGlobal("__brwsr_inflate")] = make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {

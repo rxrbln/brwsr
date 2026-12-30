@@ -98,6 +98,24 @@ std::string Url::percent_decode(std::string_view input) {
     return out;
 }
 
+std::string encode_url_path(std::string_view path) {
+    static constexpr char kHex[] = "0123456789ABCDEF";
+    std::string out;
+    out.reserve(path.size());
+    for (char ch : path) {
+        unsigned char c = static_cast<unsigned char>(ch);
+        if (c <= 0x20 || c >= 0x7F || ch == '"' || ch == '<' || ch == '>' ||
+            ch == '`' || ch == '{' || ch == '}') {
+            out.push_back('%');
+            out.push_back(kHex[c >> 4]);
+            out.push_back(kHex[c & 0x0F]);
+        } else {
+            out.push_back(ch);
+        }
+    }
+    return out;
+}
+
 Url Url::parse(std::string_view input) {
     Url u;
     std::string_view s = trim_view(input);
@@ -186,7 +204,7 @@ Url Url::parse(std::string_view input) {
     }
 
     if (u.host.empty()) return u;
-    u.path = rest.empty() ? "/" : normalize_path(rest);
+    u.path = rest.empty() ? "/" : encode_url_path(normalize_path(rest));
     u.valid = true;
     return u;
 }
@@ -232,13 +250,15 @@ Url Url::resolve(const Url& base, std::string_view relative) {
         rel = rel.substr(0, q);
     }
 
+    std::string raw_path;
     if (!rel.empty() && rel[0] == '/') {
-        out.path = normalize_path(rel);
+        raw_path = normalize_path(rel);
     } else {
         size_t last_slash = base.path.rfind('/');
         std::string dir = (last_slash == std::string::npos) ? "/" : base.path.substr(0, last_slash + 1);
-        out.path = normalize_path(dir + std::string(rel));
+        raw_path = normalize_path(dir + std::string(rel));
     }
+    out.path = (out.scheme == "file") ? std::move(raw_path) : encode_url_path(raw_path);
     return out;
 }
 
