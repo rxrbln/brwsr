@@ -79,6 +79,7 @@ struct EventListener {
 struct FrameCallback {
     uint32_t id = 0;
     JSVal    fn = JS_UNDEF;
+    JSVal    als = JS_UNDEF; // rt->alsContext of the request, as timers have it
 };
 using ListenerList = std::vector<std::shared_ptr<EventListener>>;
 
@@ -19221,7 +19222,7 @@ void init_dom_bindings(DomBridge* b) {
         auto* br = get_bridge(r);
         if (!br || argc == 0 || !isTag(a[0], TAG_FUNC)) return fromNum(0.0);
         const uint32_t id = br->next_frame_id++;
-        br->frame_callbacks.push_back({id, a[0]});
+        br->frame_callbacks.push_back({id, a[0], r->alsContext});
         return fromNum(static_cast<double>(id));
     }, "__brwsr_request_frame");
     rt->globals[rt->internGlobal("__brwsr_cancel_frame")] = make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
@@ -21212,8 +21213,12 @@ void mark_dom_bridge_roots(JSRuntime* rt, void* userdata) {
         for (const auto& l : kv.second) rt->markVal(l->fn);
     }
     for (JSVal v : b->deferred_errors) rt->markVal(v);
-    for (const auto& c : b->frame_callbacks) rt->markVal(c.fn);
-    for (const auto& c : b->frame_running) rt->markVal(c.fn);
+    for (const auto* list : {&b->frame_callbacks, &b->frame_running}) {
+        for (const auto& c : *list) {
+            rt->markVal(c.fn);
+            rt->markVal(c.als);
+        }
+    }
 }
 
 void sweep_dom_bridge_weak_refs(JSRuntime* rt, void* userdata) {
@@ -22505,12 +22510,14 @@ void run_frame_callbacks(JSRuntime& rt, DomBridge& br) {
     const double ts = now - rt.startTimeMs;
     br.frame_running.swap(br.frame_callbacks);
     for (size_t i = 0; i < br.frame_running.size() && !br.detached; ++i) {
-        JSVal v[2] = { br.frame_running[i].fn, fromNum(ts) };
+        JSVal v[3] = { br.frame_running[i].fn, fromNum(ts), rt.alsContext };
         if (!isTag(v[0], TAG_FUNC)) continue; // cancelled by an earlier callback
-        GcFrame gf{rt.gcTop, v, 2};
+        GcFrame gf{rt.gcTop, v, 3};
         rt.gcTop = &gf;
         ScopedExecDeadline guard(rt, 60000.0);
+        rt.alsContext = br.frame_running[i].als;
         call_timer_safe(rt, v[0], &v[1], 1);
+        rt.alsContext = v[2];
         if (!br.detached && (!rt.microtasks.empty() || !rt.nextTicks.empty())) drain_microtasks_safe(rt);
         rt.gcTop = gf.prev;
     }
