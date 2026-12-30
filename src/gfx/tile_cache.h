@@ -42,7 +42,7 @@ struct SurfaceTile {
 class TileCache {
 public:
     static constexpr int kTileHeight = 512;
-    static constexpr int kMaxTiles = 12; // up to 6,144px pre-rendered vertically
+    static constexpr size_t kMinTiles = 16; // dynamically scaled to >= 3x visible tiles for tall/HiDPI viewports
 
     // Prepare all visible tiles for [scroll_y, scroll_y + view_h] (in layout CSS px) at `scale`.
     void prepare(const DisplayList& dl, FontEngine& fonts, int tile_w,
@@ -68,6 +68,7 @@ public:
     uint64_t cache_hits() const { return _hits; }
     uint64_t cache_misses() const { return _misses; }
     size_t   tile_count() const { return _tiles.size(); }
+    size_t   max_tiles() const { return _max_tiles; }
 
 private:
     static int to_scale_key(float scale);
@@ -77,6 +78,7 @@ private:
 
     std::vector<SurfaceTile> _tiles;
     std::vector<uint32_t>    _retired_gl_textures;
+    size_t   _max_tiles = kMinTiles;
     uint64_t _frame_tick = 0;
     uint64_t _last_gen = 0;
     int      _last_w = 0;

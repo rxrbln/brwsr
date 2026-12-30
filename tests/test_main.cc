@@ -579,9 +579,9 @@ void test_tiled_scroll_and_blending() {
     CHECK(b.scroll_y() == 940.0f);
     CHECK(misses_after_first >= 2);
 
-    // 5. Idle overscan pre-rendering works cleanly and respects kMaxTiles cap
+    // 5. Idle overscan pre-rendering works cleanly and respects dynamic max_tiles cap
     for (int i = 0; i < 6; ++i) b.tick_frame(true);
-    CHECK(b.tile_cache().tile_count() <= brwsr::TileCache::kMaxTiles);
+    CHECK(b.tile_cache().tile_count() <= b.tile_cache().max_tiles());
 }
 
 void test_modern_web_standards() {
@@ -3242,6 +3242,58 @@ void test_deferred_nav_cookies_and_vstack() {
         const brwsr::LayoutBox* bf1 = br.layout_root() ? br.layout_root()->find_box(f1) : nullptr;
         const brwsr::LayoutBox* bf2 = br.layout_root() ? br.layout_root()->find_box(f2) : nullptr;
         CHECK(bf1 != nullptr && bf2 != nullptr && bf1->border_box.h >= 95.0f && bf2->border_box.h >= 95.0f);
+    }
+
+    // 8. Wave 20: stack parse_float/parse_int, dynamic TileCache scaling, Wasm precomputed jump table, Document::_has_iframes
+    {
+        float fv = 0.0f;
+        int iv = 0;
+        CHECK(brwsr::parse_float("  -12.5px ", fv) && std::fabs(fv - (-12.5f)) < 1e-4f);
+        CHECK(brwsr::parse_int("  429 ", iv) && iv == 429);
+        std::string long_num = "1." + std::string(80, '5');
+        CHECK(brwsr::parse_float(long_num, fv) && std::fabs(fv - 1.5555556f) < 1e-4f);
+
+        // Dynamic TileCache capacity scales with viewport height (no 12-tile static cap on tall displays)
+        brwsr::DisplayList tall_dl;
+        tall_dl.generation = 1;
+        tall_dl.content_height = 20000.0f;
+        brwsr::FontEngine fe;
+        brwsr::TileCache tc;
+        tc.prepare(tall_dl, fe, 64, 0.0f, 4096.0f, 1, 0, 1.0f);
+        CHECK(tc.max_tiles() >= 24);
+
+        // Document::_has_iframes tracks iframe presence cleanly
+        auto no_if = brwsr::parse_html("<!doctype html><html><body><div>plain</div></body></html>");
+        CHECK(!no_if->_has_iframes);
+        auto with_if = brwsr::parse_html("<!doctype html><html><body><iframe srcdoc='<p>x</p>'></iframe></body></html>");
+        CHECK(with_if->_has_iframes);
+
+        // Wasm loop + if/else executes via precomputed block_targets jump table: sum(1..n)
+        const uint8_t loop_wasm[] = {
+            0x00,0x61,0x73,0x6D, 0x01,0x00,0x00,0x00,
+            0x01,0x06,0x01,0x60,0x01,0x7F,0x01,0x7F, // (i32) -> i32
+            0x03,0x02,0x01,0x00,
+            0x07,0x07,0x01,0x03,'s','u','m',0x00,0x00,
+            0x0A,0x26,0x01,0x24,0x01,0x01,0x7F,      // 1 local i32 (acc = local 1)
+            0x02,0x40,                               // block
+              0x03,0x40,                             //   loop
+                0x20,0x00, 0x45, 0x04,0x40, 0x0C,0x02, 0x0B, // if (n==0) br 2 (exit block)
+                0x20,0x01, 0x20,0x00, 0x6A, 0x21,0x01,       // acc += n
+                0x20,0x00, 0x41,0x01, 0x6B, 0x21,0x00,       // n -= 1
+                0x0C,0x00,                           //     br 0 (loop)
+              0x0B,                                  //   end loop
+            0x0B,                                    // end block
+            0x20,0x01, 0x0B                          // return acc
+        };
+        auto lmod = std::make_shared<brwsr::WasmModule>();
+        std::string werr;
+        CHECK(brwsr::wasm_parse_module(loop_wasm, sizeof(loop_wasm), *lmod, &werr));
+        CHECK(lmod->funcs.size() == 1 && lmod->funcs[0].block_targets.size() == 3);
+        brwsr::WasmInstance linst;
+        CHECK(linst.instantiate(lmod, {}, nullptr, &werr));
+        std::vector<brwsr::WasmVal> out_vals;
+        CHECK(linst.call("sum", {brwsr::WasmVal::make_i32(10)}, out_vals, &werr) &&
+              out_vals.size() == 1 && out_vals[0].u.i32 == 55);
     }
 }
 

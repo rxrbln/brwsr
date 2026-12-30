@@ -83,7 +83,7 @@ SurfaceTile& TileCache::ensure_tile(const DisplayList& dl, FontEngine& fonts, in
     ++_misses;
 
     SurfaceTile* slot = nullptr;
-    if (static_cast<int>(_tiles.size()) < kMaxTiles) {
+    if (_tiles.size() < _max_tiles) {
         _tiles.emplace_back();
         slot = &_tiles.back();
     } else {
@@ -142,6 +142,8 @@ void TileCache::prepare(const DisplayList& dl, FontEngine& fonts, int tile_w,
     const int y1 = std::max(y0, static_cast<int>(std::ceil((scroll_y + std::max(1.0f, view_h)) * s)) - 1);
     const int first_tile = std::clamp(y0 / kTileHeight, 0, max_tile);
     const int last_tile  = std::clamp(y1 / kTileHeight, first_tile, max_tile);
+    const size_t visible_tiles = static_cast<size_t>(last_tile - first_tile + 1);
+    _max_tiles = std::max<size_t>(kMinTiles, visible_tiles * 3);
 
     // Protect all already-cached visible tiles from eviction before rasterizing missing ones.
     for (int idx = first_tile; idx <= last_tile; ++idx) {
@@ -193,6 +195,8 @@ bool TileCache::prerender_one_overscan(const DisplayList& dl, FontEngine& fonts,
     const int y1 = std::max(y0, static_cast<int>(std::ceil((scroll_y + std::max(1.0f, view_h)) * s)) - 1);
     const int first_tile = std::clamp(y0 / kTileHeight, 0, max_tile);
     const int last_tile  = std::clamp(y1 / kTileHeight, first_tile, max_tile);
+    const size_t visible_tiles = static_cast<size_t>(last_tile - first_tile + 1);
+    _max_tiles = std::max<size_t>(kMinTiles, visible_tiles * 3);
 
     const std::array<int, 4> candidates = (scroll_dir >= 0)
         ? std::array<int, 4>{last_tile + 1, last_tile + 2, first_tile - 1, first_tile - 2}

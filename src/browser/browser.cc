@@ -2245,7 +2245,7 @@ bool Browser::tick_frame(bool allow_idle_prerender, float dt_sec) {
     if (tick_media_players(dt)) {
         moved = true;
     }
-    _js.tick_timers(static_cast<double>(dt) * 1000.0);
+    _js.tick_timers(static_cast<double>(dt) * 1000.0, _headless ? 0 : 16);
     if (has_pending_navigation()) {
         flush_pending_navigation();
         return true;
@@ -2432,7 +2432,7 @@ void Browser::load_web_fonts() {
 }
 
 void Browser::load_iframes(bool allow_remote) {
-    if (!_doc || !_doc->root) return;
+    if (!_doc || !_doc->root || (!_doc->_has_iframes && _iframes.empty())) return;
     const int64_t fn_start = mono_ms();
     int64_t iframe_budget_ms = _headless ? 6000 : 1500;
     if (!_initial_load_done) {

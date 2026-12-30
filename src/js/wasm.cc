@@ -186,32 +186,32 @@ bool skip_immediates(BinReader& r, uint8_t op) {
     }
 }
 
-// Find matching else (if requested) or end offset for a structured control block starting at `start_pos`.
-bool find_block_targets(const std::vector<uint8_t>& code, size_t start_pos,
-                        size_t& out_else, size_t& out_end) {
-    BinReader r{code.data(), code.size(), start_pos};
-    out_else = SIZE_MAX;
-    out_end = SIZE_MAX;
-    int depth = 0;
+// Precompute matching else/end offsets for every structured control block in a single O(N) pass.
+void build_block_targets(WasmFuncBody& fb) {
+    fb.block_targets.clear();
+    struct PendingBlock { uint32_t start_pc; uint32_t else_pc; };
+    std::vector<PendingBlock> stack;
+    BinReader r{fb.code.data(), fb.code.size(), 0};
     while (!r.eof()) {
         uint8_t op = 0;
-        if (!r.rd_u8(op)) return false;
+        if (!r.rd_u8(op)) break;
         if (op == 0x02 || op == 0x03 || op == 0x04) {
-            ++depth;
-            if (!skip_immediates(r, op)) return false;
+            if (!skip_immediates(r, op)) break;
+            stack.push_back({static_cast<uint32_t>(r.pos), UINT32_MAX});
         } else if (op == 0x05) {
-            if (depth == 0 && out_else == SIZE_MAX) out_else = r.pos;
-        } else if (op == 0x0B) {
-            if (depth == 0) {
-                out_end = r.pos;
-                return true;
+            if (!stack.empty() && stack.back().else_pc == UINT32_MAX) {
+                stack.back().else_pc = static_cast<uint32_t>(r.pos);
             }
-            --depth;
+        } else if (op == 0x0B) {
+            if (!stack.empty()) {
+                const PendingBlock blk = stack.back();
+                stack.pop_back();
+                fb.block_targets[blk.start_pc] = WasmBlockTarget{blk.else_pc, static_cast<uint32_t>(r.pos)};
+            }
         } else {
-            if (!skip_immediates(r, op)) return false;
+            if (!skip_immediates(r, op)) break;
         }
     }
-    return false;
 }
 
 uint32_t clz32(uint32_t x) { return x ? static_cast<uint32_t>(__builtin_clz(x)) : 32u; }
@@ -416,6 +416,7 @@ bool wasm_parse_module(const uint8_t* data, size_t len, WasmModule& out, std::st
                         for (uint32_t k = 0; k < n; ++k) fb.locals.push_back(vt);
                     }
                     fb.code.assign(br.data + br.pos, br.data + br.len);
+                    build_block_targets(fb);
                 }
                 break;
             }
@@ -640,11 +641,13 @@ bool WasmInstance::exec_func(uint32_t func_idx, const std::vector<WasmVal>& args
                 uint8_t bt = 0;
                 if (!r.rd_u8(bt)) { err = "Truncated blocktype"; return false; }
                 size_t arity = (bt == 0x40) ? 0 : 1;
-                size_t else_pc = SIZE_MAX, end_pc = SIZE_MAX;
-                if (!find_block_targets(fb.code, r.pos, else_pc, end_pc)) {
+                auto bit = fb.block_targets.find(static_cast<uint32_t>(r.pos));
+                if (bit == fb.block_targets.end()) {
                     err = "Unmatched control block";
                     return false;
                 }
+                const size_t else_pc = (bit->second.else_pc == UINT32_MAX) ? SIZE_MAX : static_cast<size_t>(bit->second.else_pc);
+                const size_t end_pc  = static_cast<size_t>(bit->second.end_pc);
                 if (op == 0x04) { // if
                     if (stack.empty()) { err = "Stack underflow on if"; return false; }
                     int32_t cond = pop().u.i32;

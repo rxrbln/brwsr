@@ -118,7 +118,7 @@ private:
 #endif
 
     std::string _user_agent = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) brwsr/0.1 Safari/537.36";
-    std::unordered_map<std::string, HttpResponse> _cache;
+    std::unordered_map<std::string, std::shared_ptr<const HttpResponse>> _cache;
     std::vector<StoredCookie> _cookies;
     std::unique_ptr<ConnPool> _pool;
 

@@ -10,6 +10,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -111,10 +112,19 @@ inline void append_utf8(std::string& out, uint32_t cp) {
 inline bool parse_float(std::string_view s, float& out) {
     s = trim_view(s);
     if (s.empty()) return false;
-    std::string tmp(s);
+    char stack_buf[64];
     char* end = nullptr;
-    float v = std::strtof(tmp.c_str(), &end);
-    if (end == tmp.c_str()) return false;
+    float v = 0.0f;
+    if (s.size() < sizeof(stack_buf)) {
+        std::memcpy(stack_buf, s.data(), s.size());
+        stack_buf[s.size()] = '\0';
+        v = std::strtof(stack_buf, &end);
+        if (end == stack_buf) return false;
+    } else {
+        std::string tmp(s);
+        v = std::strtof(tmp.c_str(), &end);
+        if (end == tmp.c_str()) return false;
+    }
     out = v;
     return true;
 }
@@ -122,10 +132,19 @@ inline bool parse_float(std::string_view s, float& out) {
 inline bool parse_int(std::string_view s, int& out) {
     s = trim_view(s);
     if (s.empty()) return false;
-    std::string tmp(s);
+    char stack_buf[64];
     char* end = nullptr;
-    long v = std::strtol(tmp.c_str(), &end, 10);
-    if (end == tmp.c_str()) return false;
+    long v = 0;
+    if (s.size() < sizeof(stack_buf)) {
+        std::memcpy(stack_buf, s.data(), s.size());
+        stack_buf[s.size()] = '\0';
+        v = std::strtol(stack_buf, &end, 10);
+        if (end == stack_buf) return false;
+    } else {
+        std::string tmp(s);
+        v = std::strtol(tmp.c_str(), &end, 10);
+        if (end == tmp.c_str()) return false;
+    }
     out = static_cast<int>(v);
     return true;
 }

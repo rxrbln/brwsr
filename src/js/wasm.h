@@ -61,10 +61,16 @@ struct WasmGlobalDef {
     WasmVal init;
 };
 
+struct WasmBlockTarget {
+    uint32_t else_pc = UINT32_MAX;
+    uint32_t end_pc = UINT32_MAX;
+};
+
 struct WasmFuncBody {
     uint32_t type_idx = 0;
     std::vector<WasmValType> locals;
     std::vector<uint8_t> code;
+    std::unordered_map<uint32_t, WasmBlockTarget> block_targets;
 };
 
 struct WasmDataSeg {

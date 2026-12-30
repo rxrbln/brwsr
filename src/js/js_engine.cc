@@ -16968,7 +16968,7 @@ bool JsEngine::dispatch_window_event(std::string_view event_type) {
     return handled;
 }
 
-void JsEngine::tick_timers(double advance_ms) {
+void JsEngine::tick_timers(double advance_ms, int64_t budget_ms) {
     auto state = _impl->active;
     if (!state || !state->rt || state->bridge.detached) return;
     JSRuntime& rt = *state->rt;
@@ -17033,7 +17033,8 @@ void JsEngine::tick_timers(double advance_ms) {
 
     if (br.detached) return;
     {
-        ScopedExecDeadline micro_guard(rt, 5000.0);
+        const double micro_budget = (budget_ms > 0) ? std::max(8.0, static_cast<double>(budget_ms) * 2.0) : 5000.0;
+        ScopedExecDeadline micro_guard(rt, micro_budget);
         drain_microtasks_safe(rt);
     }
 
@@ -17042,7 +17043,7 @@ void JsEngine::tick_timers(double advance_ms) {
     // can never abort a subsequent callback mid-render with a spurious timeout).
     constexpr int kMaxTimersPerTick = 128;
     const double tick_start_ms = vmNowMs();
-    const double loop_deadline = tick_start_ms + 8000.0;
+    const double loop_deadline = tick_start_ms + ((budget_ms > 0) ? static_cast<double>(budget_ms) : 8000.0);
     const double cutoff = tick_start_ms + std::max(0.0, advance_ms);
     for (int fired = 0; fired < kMaxTimersPerTick; ++fired) {
         const double now_ms = vmNowMs();
@@ -17142,7 +17143,7 @@ bool JsEngine::dispatch_input_event(Node*, std::string_view, const DomInputEvent
 bool JsEngine::dispatch_submit_event(Node*, Node*) { return true; }
 bool JsEngine::dispatch_touch_event(Node*, std::string_view, float, float, int64_t) { return false; }
 bool JsEngine::dispatch_window_event(std::string_view) { return false; }
-void JsEngine::tick_timers(double) {}
+void JsEngine::tick_timers(double, int64_t) {}
 
 } // namespace brwsr
 

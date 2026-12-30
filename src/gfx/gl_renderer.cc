@@ -345,6 +345,9 @@ struct GlRenderer::Impl {
     std::vector<uint8_t> atlas_rgba;
     int    pen_x = 1, pen_y = 1, row_h = 0;
     bool   atlas_dirty = false;
+    bool   atlas_allocated = false;
+    int    atlas_dirty_y0 = kAtlasSize;
+    int    atlas_dirty_y1 = 0;
     std::unordered_map<uint64_t, AtlasEntry> glyphs;
     GlBatch batch;
 
@@ -377,6 +380,8 @@ struct GlRenderer::Impl {
         pen_x = 1; pen_y = 1; row_h = 0;
         glyphs.clear();
         atlas_dirty = true;
+        atlas_dirty_y0 = 0;
+        atlas_dirty_y1 = kAtlasSize;
     }
 
     const AtlasEntry& get_glyph(FontEngine& fonts, uint32_t cp, FontFamily fam, float sz, int weight, bool italic) {
@@ -417,6 +422,8 @@ struct GlRenderer::Impl {
             e.v0 = static_cast<float>(pen_y) / kAtlasSize;
             e.u1 = static_cast<float>(pen_x + g.width) / kAtlasSize;
             e.v1 = static_cast<float>(pen_y + g.height) / kAtlasSize;
+            atlas_dirty_y0 = std::min(atlas_dirty_y0, pen_y);
+            atlas_dirty_y1 = std::max(atlas_dirty_y1, pen_y + g.height);
             pen_x += g.width + 1;
             row_h = std::max(row_h, g.height);
             atlas_dirty = true;
@@ -427,9 +434,20 @@ struct GlRenderer::Impl {
     void flush_atlas() {
         if (!atlas_dirty) return;
         glBindTexture(GL_TEXTURE_2D, atlas_tex);
-        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, kAtlasSize, kAtlasSize, 0,
-                     GL_RGBA, GL_UNSIGNED_BYTE, atlas_rgba.data());
+        if (!atlas_allocated) {
+            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, kAtlasSize, kAtlasSize, 0,
+                         GL_RGBA, GL_UNSIGNED_BYTE, atlas_rgba.data());
+            atlas_allocated = true;
+        } else if (atlas_dirty_y1 > atlas_dirty_y0) {
+            const int y0 = std::clamp(atlas_dirty_y0, 0, kAtlasSize - 1);
+            const int y1 = std::clamp(atlas_dirty_y1, y0 + 1, kAtlasSize);
+            glTexSubImage2D(GL_TEXTURE_2D, 0, 0, y0, kAtlasSize, y1 - y0,
+                            GL_RGBA, GL_UNSIGNED_BYTE,
+                            atlas_rgba.data() + static_cast<size_t>(y0) * kAtlasSize * 4);
+        }
         atlas_dirty = false;
+        atlas_dirty_y0 = kAtlasSize;
+        atlas_dirty_y1 = 0;
     }
 
     GLuint ensure_image_tex(Image& img, bool invert = false,
@@ -901,6 +919,7 @@ void GlRenderer::shutdown() {
             glDeleteTextures(1, &_impl->atlas_tex);
             _impl->atlas_tex = 0;
         }
+        _impl->atlas_allocated = false;
         _impl->clear_filtered_textures();
     }
 #endif

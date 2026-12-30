@@ -7,6 +7,10 @@
 
 #include <algorithm>
 #include <cmath>
+#include <unordered_map>
+#ifndef BRWSR_KRNL
+#include <mutex>
+#endif
 
 namespace brwsr {
 
@@ -130,6 +134,97 @@ void sort_children_for_paint(const LayoutBox& parent, std::vector<const LayoutBo
     }
 }
 
+template <typename Fn>
+void for_each_paint_child(const LayoutBox& parent, Fn&& fn) {
+    if (!parent.children_need_sort) {
+        for (const auto& ch : parent.children) fn(ch.get());
+        return;
+    }
+    std::vector<const LayoutBox*> ordered;
+    sort_children_for_paint(parent, ordered);
+    for (const LayoutBox* ch : ordered) fn(ch);
+}
+
+#ifndef BRWSR_KRNL
+std::mutex g_grad_cache_mu;
+#endif
+std::unordered_map<std::string, std::shared_ptr<Image>> g_grad_cache;
+
+std::shared_ptr<Image> rasterize_gradient_cached(const CssGradient& grad) {
+    std::string key;
+    key.reserve(16 + grad.stops.size() * 8);
+    key.push_back(static_cast<char>(grad.type));
+    const int32_t ang_q = static_cast<int32_t>(std::round(grad.angle_deg * 10.0f));
+    key.append(reinterpret_cast<const char*>(&ang_q), sizeof(ang_q));
+    for (const auto& stp : grad.stops) {
+        const int32_t pq = static_cast<int32_t>(std::round(stp.first * 1000.0f));
+        key.append(reinterpret_cast<const char*>(&pq), sizeof(pq));
+        key.push_back(static_cast<char>(stp.second.r));
+        key.push_back(static_cast<char>(stp.second.g));
+        key.push_back(static_cast<char>(stp.second.b));
+        key.push_back(static_cast<char>(stp.second.a));
+    }
+    {
+#ifndef BRWSR_KRNL
+        std::lock_guard<std::mutex> lk(g_grad_cache_mu);
+#endif
+        if (auto it = g_grad_cache.find(key); it != g_grad_cache.end()) {
+            return it->second;
+        }
+    }
+
+    auto gimg = std::make_shared<Image>();
+    const int gw = 64, gh = 64;
+    gimg->width = gw;
+    gimg->height = gh;
+    gimg->rgba.resize(static_cast<size_t>(gw) * gh * 4);
+    const float rad = (grad.angle_deg - 90.0f) * 0.0174532925f;
+    const float dx = std::cos(rad), dy = std::sin(rad);
+    const auto& stops = grad.stops;
+    auto sample_stop = [&](float t) -> Color {
+        t = std::clamp(t, 0.0f, 1.0f);
+        if (t <= stops.front().first) return stops.front().second;
+        if (t >= stops.back().first) return stops.back().second;
+        for (size_t i = 0; i + 1 < stops.size(); ++i) {
+            if (t >= stops[i].first && t <= stops[i + 1].first) {
+                float span = std::max(1e-5f, stops[i + 1].first - stops[i].first);
+                float f = (t - stops[i].first) / span;
+                auto lerp8 = [f](uint8_t a, uint8_t b) {
+                    return static_cast<uint8_t>(std::clamp(static_cast<int>(std::round(a + (b - a) * f)), 0, 255));
+                };
+                return {lerp8(stops[i].second.r, stops[i + 1].second.r),
+                        lerp8(stops[i].second.g, stops[i + 1].second.g),
+                        lerp8(stops[i].second.b, stops[i + 1].second.b),
+                        lerp8(stops[i].second.a, stops[i + 1].second.a)};
+            }
+        }
+        return stops.back().second;
+    };
+    for (int y = 0; y < gh; ++y) {
+        float ny = (static_cast<float>(y) + 0.5f) / static_cast<float>(gh) - 0.5f;
+        for (int x = 0; x < gw; ++x) {
+            float nx = (static_cast<float>(x) + 0.5f) / static_cast<float>(gw) - 0.5f;
+            float t = (grad.type == CssGradient::Type::Radial)
+                    ? (std::hypot(nx, ny) * 2.0f)
+                    : ((nx * dx + ny * dy) + 0.5f);
+            Color c = sample_stop(t);
+            size_t idx = (static_cast<size_t>(y) * gw + static_cast<size_t>(x)) * 4;
+            gimg->rgba[idx + 0] = c.r;
+            gimg->rgba[idx + 1] = c.g;
+            gimg->rgba[idx + 2] = c.b;
+            gimg->rgba[idx + 3] = c.a;
+        }
+    }
+    {
+#ifndef BRWSR_KRNL
+        std::lock_guard<std::mutex> lk(g_grad_cache_mu);
+#endif
+        if (g_grad_cache.size() >= 256) g_grad_cache.clear();
+        g_grad_cache.emplace(std::move(key), gimg);
+    }
+    return gimg;
+}
+
 void intersect_clip_rect(bool& has_clip, Rect& clip_rect, const Rect& r) {
     if (!has_clip) {
         has_clip = true;
@@ -178,52 +273,10 @@ void paint_box_self(const LayoutBox& box, std::vector<DrawCmd>& out, float op, b
             DisplayList::fill_rect_into(out, bb, st.background, radius, op);
         }
         if (st.bg_gradient.type != CssGradient::Type::None && st.bg_gradient.stops.size() >= 2 && !bb.empty()) {
-            auto gimg = std::make_shared<Image>();
-            const int gw = 64, gh = 64;
-            gimg->width = gw;
-            gimg->height = gh;
-            gimg->rgba.resize(static_cast<size_t>(gw) * gh * 4);
-            const float rad = (st.bg_gradient.angle_deg - 90.0f) * 0.0174532925f;
-            const float dx = std::cos(rad), dy = std::sin(rad);
-            const auto& stops = st.bg_gradient.stops;
-            auto sample_stop = [&](float t) -> Color {
-                t = std::clamp(t, 0.0f, 1.0f);
-                if (t <= stops.front().first) return stops.front().second;
-                if (t >= stops.back().first) return stops.back().second;
-                for (size_t i = 0; i + 1 < stops.size(); ++i) {
-                    if (t >= stops[i].first && t <= stops[i + 1].first) {
-                        float span = std::max(1e-5f, stops[i + 1].first - stops[i].first);
-                        float f = (t - stops[i].first) / span;
-                        auto lerp8 = [f](uint8_t a, uint8_t b) {
-                            return static_cast<uint8_t>(std::clamp(static_cast<int>(std::round(a + (b - a) * f)), 0, 255));
-                        };
-                        return {lerp8(stops[i].second.r, stops[i + 1].second.r),
-                                lerp8(stops[i].second.g, stops[i + 1].second.g),
-                                lerp8(stops[i].second.b, stops[i + 1].second.b),
-                                lerp8(stops[i].second.a, stops[i + 1].second.a)};
-                    }
-                }
-                return stops.back().second;
-            };
-            for (int y = 0; y < gh; ++y) {
-                float ny = (static_cast<float>(y) + 0.5f) / static_cast<float>(gh) - 0.5f;
-                for (int x = 0; x < gw; ++x) {
-                    float nx = (static_cast<float>(x) + 0.5f) / static_cast<float>(gw) - 0.5f;
-                    float t = (st.bg_gradient.type == CssGradient::Type::Radial)
-                            ? (std::hypot(nx, ny) * 2.0f)
-                            : ((nx * dx + ny * dy) + 0.5f);
-                    Color c = sample_stop(t);
-                    size_t idx = (static_cast<size_t>(y) * gw + static_cast<size_t>(x)) * 4;
-                    gimg->rgba[idx + 0] = c.r;
-                    gimg->rgba[idx + 1] = c.g;
-                    gimg->rgba[idx + 2] = c.b;
-                    gimg->rgba[idx + 3] = c.a;
-                }
-            }
             DrawCmd cmd;
             cmd.op = DrawOp::Image;
             cmd.rect = bb;
-            cmd.image = std::move(gimg);
+            cmd.image = rasterize_gradient_cached(st.bg_gradient);
             cmd.object_fit = ObjectFit::Fill;
             cmd.opacity = op;
             cmd.radius = radius;
@@ -466,15 +519,12 @@ void collect_sc_layers(const LayoutBox& parent, float inherited_opacity, bool in
                        std::vector<ScLayer>& neg_sc, std::vector<ScLayer>& zero_pos,
                        std::vector<ScLayer>& pos_sc, std::vector<ScLayer>& sticky_sc,
                        std::vector<ScLayer>& fixed_sc) {
-    std::vector<const LayoutBox*> ordered;
-    sort_children_for_paint(parent, ordered);
-
     const bool pfg = is_flex_or_grid_container(parent);
-    for (const LayoutBox* ch : ordered) {
+    for_each_paint_child(parent, [&](const LayoutBox* ch) {
         const auto& cst = ch->style;
-        if (cst.visually_hidden) continue;
+        if (cst.visually_hidden) return;
         const float op = inherited_opacity * cst.opacity;
-        if (op <= 0.0f) continue;
+        if (op <= 0.0f) return;
 
         const uint32_t seq = visit_seq++;
         if (!in_fixed_layer && parent_is_root_sc && cst.position == Position::Fixed) {
@@ -484,12 +534,12 @@ void collect_sc_layers(const LayoutBox& parent, float inherited_opacity, bool in
             } else {
                 fixed_sc.push_back({ch, inherited_opacity, z, seq, true, {}});
             }
-            continue;
+            return;
         }
         if (!in_fixed_layer && !in_sticky_layer && ch->is_sticky) {
             sticky_sc.push_back({ch, inherited_opacity, cst.z_index_auto ? 0 : cst.z_index, seq, true,
                                  filter_clips_for(Position::Sticky, active_clips)});
-            continue;
+            return;
         }
         if (establishes_stacking_context(*ch, false, pfg)) {
             int z = cst.z_index_auto ? 0 : cst.z_index;
@@ -497,7 +547,7 @@ void collect_sc_layers(const LayoutBox& parent, float inherited_opacity, bool in
             if (z < 0) neg_sc.push_back(std::move(item));
             else if (z > 0) pos_sc.push_back(std::move(item));
             else zero_pos.push_back(std::move(item));
-            continue;
+            return;
         }
         if (cst.position != Position::Static) {
             zero_pos.push_back({ch, inherited_opacity, 0, seq, false, filter_clips_for(cst.position, active_clips)});
@@ -520,25 +570,22 @@ void collect_sc_layers(const LayoutBox& parent, float inherited_opacity, bool in
             collect_sc_layers(*ch, op, in_fixed_layer, in_sticky_layer, parent_is_root_sc,
                               active_clips, visit_seq, neg_sc, zero_pos, pos_sc, sticky_sc, fixed_sc);
         }
-    }
+    });
 }
 
 void paint_normal_flow_children(const LayoutBox& parent, std::vector<DrawCmd>& out, float inherited_opacity) {
-    std::vector<const LayoutBox*> ordered;
-    sort_children_for_paint(parent, ordered);
-
     const bool pfg = is_flex_or_grid_container(parent);
-    for (const LayoutBox* ch : ordered) {
+    for_each_paint_child(parent, [&](const LayoutBox* ch) {
         const auto& cst = ch->style;
-        if (cst.visually_hidden) continue;
+        if (cst.visually_hidden) return;
         const float op = inherited_opacity * cst.opacity;
-        if (op <= 0.0f) continue;
-        if (cst.position != Position::Static || establishes_stacking_context(*ch, false, pfg)) continue;
+        if (op <= 0.0f) return;
+        if (cst.position != Position::Static || establishes_stacking_context(*ch, false, pfg)) return;
         bool clip = false;
         paint_box_self(*ch, out, op, clip);
         paint_normal_flow_children(*ch, out, op);
         if (clip) DisplayList::pop_clip_into(out);
-    }
+    });
 }
 
 void paint_stacking_context(const LayoutBox& box, std::vector<DrawCmd>& target,

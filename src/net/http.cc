@@ -909,13 +909,15 @@ HttpResponse HttpClient::fetch(const Url& url, int max_redirects, bool xhr) {
         return r;
     }
     std::string key = xhr ? ("xhr:" + url.str()) : url.str();
+    std::shared_ptr<const HttpResponse> hit;
     {
 #ifndef BRWSR_KRNL
         std::lock_guard<std::mutex> lk(_cache_mu);
 #endif
         auto it = _cache.find(key);
-        if (it != _cache.end()) return it->second;
+        if (it != _cache.end()) hit = it->second;
     }
+    if (hit) return *hit;
 
     HttpResponse r = fetch_uncached(url, max_redirects, xhr);
     bool cacheable = r.ok() && url.scheme != "about" && r.body.size() < (8u << 20);
@@ -928,11 +930,12 @@ HttpResponse HttpClient::fetch(const Url& url, int max_redirects, bool xhr) {
         }
     }
     if (cacheable) {
+        auto sp = std::make_shared<HttpResponse>(r);
 #ifndef BRWSR_KRNL
         std::lock_guard<std::mutex> lk(_cache_mu);
 #endif
         if (_cache.size() >= 256) _cache.clear();
-        _cache[key] = r;
+        _cache[key] = std::move(sp);
     }
     return r;
 }
@@ -1022,6 +1025,7 @@ HttpResponse HttpClient::fetch_uncached(const Url& url, int max_redirects, bool 
 
 std::unordered_map<std::string, HttpResponse> HttpClient::fetch_batch(const std::vector<Url>& urls, int max_concurrency, bool xhr) {
     std::unordered_map<std::string, HttpResponse> out;
+    std::vector<std::pair<std::string, std::shared_ptr<const HttpResponse>>> hits;
     std::vector<Url> todo;
     {
 #ifndef BRWSR_KRNL
@@ -1034,12 +1038,16 @@ std::unordered_map<std::string, HttpResponse> HttpClient::fetch_batch(const std:
             if (out.find(key) != out.end()) continue;
             auto cit = _cache.find(ckey);
             if (cit != _cache.end()) {
-                out[key] = cit->second;
+                out.emplace(key, HttpResponse{});
+                hits.emplace_back(std::move(key), cit->second);
                 continue;
             }
             out.emplace(key, HttpResponse{});
             todo.push_back(u);
         }
+    }
+    for (auto& h : hits) {
+        if (h.second) out[h.first] = *h.second;
     }
     if (todo.empty()) return out;
 
@@ -1060,8 +1068,10 @@ std::unordered_map<std::string, HttpResponse> HttpClient::fetch_batch(const std:
                 std::string key = todo[i].str();
                 std::string ckey = xhr ? ("xhr:" + key) : key;
                 if (r.ok() && r.body.size() < (8u << 20)) {
+                    auto sp = std::make_shared<HttpResponse>(r);
                     std::lock_guard<std::mutex> clk(_cache_mu);
-                    _cache[ckey] = r;
+                    if (_cache.size() >= 256) _cache.clear();
+                    _cache[ckey] = std::move(sp);
                 }
                 std::lock_guard<std::mutex> lk(out_mu);
                 out[key] = std::move(r);
@@ -1084,10 +1094,12 @@ std::unordered_map<std::string, HttpResponse> HttpClient::fetch_batch(const std:
         std::string key = u.str();
         std::string ckey = xhr ? ("xhr:" + key) : key;
         if (r.ok() && r.body.size() < (8u << 20)) {
+            auto sp = std::make_shared<HttpResponse>(r);
 #ifndef BRWSR_KRNL
             std::lock_guard<std::mutex> clk(_cache_mu);
 #endif
-            _cache[ckey] = r;
+            if (_cache.size() >= 256) _cache.clear();
+            _cache[ckey] = std::move(sp);
         }
         out[key] = std::move(r);
     }
