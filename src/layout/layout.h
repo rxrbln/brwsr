@@ -25,6 +25,7 @@ struct InlineRun {
     float       border_radius = 0.0f;
     float       pad_x = 0.0f;
     float       pad_y = 0.0f;
+    float       opacity = 1.0f;
     float       font_size = 16.0f;
     int         font_weight = 400;
     bool        font_italic = false;

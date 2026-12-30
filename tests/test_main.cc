@@ -2893,6 +2893,111 @@ void test_wave12_standards() {
 #endif
 }
 
+void test_wave13_legacy_and_layout_standards() {
+    // 1. CSS MQ3 legacy device-width / device-height media features
+    CHECK(!brwsr::eval_media_query("only screen and (max-device-width: 480px)", 1280.0f, 800.0f));
+    CHECK(brwsr::eval_media_query("only screen and (max-device-width: 480px)", 390.0f, 844.0f));
+    CHECK(brwsr::eval_media_query("(min-device-width: 1024px) and (max-device-height: 900px)", 1280.0f, 800.0f));
+
+    // 2. CSS Flexbox L1 §5.3 flex-flow shorthand + §9.8 definite stretched cross-size
+    {
+        brwsr::Browser b(1000, 600, true);
+        b.load_html(R"HTML(
+            <!doctype html><html><head><style>
+              body { margin: 0; }
+              .carousel { width: 800px; height: 400px; }
+              .slides { width: 100%; height: 100%; display: flex; }
+              .slide { width: 100%; display: flex; flex-flow: row nowrap; }
+              .imgbox { flex: 0 1 50%; position: relative; height: 100%; }
+              .absfill { position: absolute; width: 100%; height: 100%; }
+              .colbox { flex: 0 1 50%; display: flex; flex-flow: column; }
+              .c1, .c2 { height: 40px; }
+              .nav { width: 120px; display: flex; flex-flow: row wrap; }
+              .nav > div { width: 70px; height: 20px; }
+            </style></head><body>
+              <div class="carousel"><div class="slides"><div class="slide">
+                <div class="imgbox" id="ib"><div class="absfill" id="af"></div></div>
+                <div class="colbox"><div class="c1" id="c1"></div><div class="c2" id="c2"></div></div>
+              </div></div></div>
+              <div class="nav"><div id="n1"></div><div id="n2"></div></div>
+            </body></html>
+        )HTML", brwsr::Url::parse("https://example.test/w13flex"));
+        b.render_software();
+        const auto* root = b.layout_root();
+        auto* doc = b.document();
+        const auto* ib = root->find_box(brwsr::query_selector(doc->root.get(), "#ib"));
+        const auto* af = root->find_box(brwsr::query_selector(doc->root.get(), "#af"));
+        const auto* c1 = root->find_box(brwsr::query_selector(doc->root.get(), "#c1"));
+        const auto* c2 = root->find_box(brwsr::query_selector(doc->root.get(), "#c2"));
+        const auto* n1 = root->find_box(brwsr::query_selector(doc->root.get(), "#n1"));
+        const auto* n2 = root->find_box(brwsr::query_selector(doc->root.get(), "#n2"));
+        CHECK(ib && ib->border_box.h >= 399.0f);
+        CHECK(af && af->border_box.h >= 399.0f);
+        CHECK(c1 && c2 && c2->border_box.y >= c1->border_box.y + 39.0f);
+        CHECK(n1 && n2 && n2->border_box.y >= n1->border_box.y + 19.0f);
+    }
+
+    // 3. CSS 2.1 §17.2.1 anonymous table rows/cells, §17.5.2.2 auto column sizing, vertical-align: bottom
+    //    + CSS 2.1 §10.3.5 horizontal float shrink-to-fit + §9.5 BFC float sharing + HTML5 §15 hints
+    {
+        brwsr::Browser b(1000, 600, true);
+        b.load_html(R"HTML(
+            <!doctype html><html><head><style>
+              body { margin: 0; }
+              #menu { width: 800px; display: table; }
+              #menu > div { display: table-cell; vertical-align: bottom; }
+              #logo { float: left; width: 120px; height: 70px; }
+              #fnav { float: left; }
+              #fnav ul { margin: 0; padding: 0; list-style: none; }
+              #fnav li { float: left; width: 80px; height: 30px; }
+              #col { width: 400px; float: left; }
+              #ic { width: 60px; height: 60px; }
+              #ov { opacity: 0.5; background: #000; color: #fff; padding-left: 8px; padding-right: 8px; }
+            </style></head><body bgcolor="fefefe">
+              <div id="menu">
+                <a href="#"><div id="logo"></div></a>
+                <div id="mcell"><span id="mlink">Nav</span></div>
+              </div>
+              <div id="fnav"><ul><li id="li1">A</li><li id="li2">B</li><li id="li3">C</li></ul></div>
+              <div id="col">
+                <img id="ic" align="left" width="60px" height="60px">
+                <p id="fp">First line beside float wraps around icon cleanly</p>
+              </div>
+              <p id="op"><span id="ov">hello world test</span></p>
+              <center id="ctr"><font id="fnt" color="ff0000" size="5">Big</font></center>
+              <table id="htbl" width="100%" cellpadding="4" cellspacing="2">
+                <tr><td id="td1" width="140px">L</td><td id="td2" align="right">R</td></tr>
+              </table>
+            </body></html>
+        )HTML", brwsr::Url::parse("https://example.test/w13legacy"));
+        b.render_software();
+        const auto* root = b.layout_root();
+        auto* doc = b.document();
+        const auto* menu = root->find_box(brwsr::query_selector(doc->root.get(), "#menu"));
+        const auto* mcell = root->find_box(brwsr::query_selector(doc->root.get(), "#mcell"));
+        const auto* li1 = root->find_box(brwsr::query_selector(doc->root.get(), "#li1"));
+        const auto* li2 = root->find_box(brwsr::query_selector(doc->root.get(), "#li2"));
+        const auto* li3 = root->find_box(brwsr::query_selector(doc->root.get(), "#li3"));
+        const auto* fp = root->find_box(brwsr::query_selector(doc->root.get(), "#fp"));
+        const auto* op = root->find_box(brwsr::query_selector(doc->root.get(), "#op"));
+        const auto* ctr = root->find_box(brwsr::query_selector(doc->root.get(), "#ctr"));
+        const auto* fnt = root->find_box(brwsr::query_selector(doc->root.get(), "#fnt"));
+        const auto* td1 = root->find_box(brwsr::query_selector(doc->root.get(), "#td1"));
+        const auto* td2 = root->find_box(brwsr::query_selector(doc->root.get(), "#td2"));
+        CHECK(menu && menu->border_box.h >= 69.0f);
+        CHECK(mcell && !mcell->inline_runs.empty() && mcell->inline_runs[0].rect.y > menu->border_box.y + 30.0f);
+        CHECK(li1 && li2 && li3 && std::fabs(li1->border_box.y - li2->border_box.y) < 1.0f &&
+              li3->border_box.x >= li2->border_box.x + 79.0f);
+        CHECK(fp && !fp->inline_runs.empty() && fp->inline_runs[0].rect.x >= 59.0f);
+        CHECK(op && op->inline_runs.size() == 1 && std::fabs(op->inline_runs[0].opacity - 0.5f) < 0.02f);
+        CHECK(ctr && ctr->style.text_align == brwsr::TextAlign::Center);
+        CHECK(fnt == nullptr || fnt->style.color.r == 255); // inline <font> is merged into inline_runs
+        CHECK(ctr && !ctr->inline_runs.empty() && ctr->inline_runs[0].color.r == 255 && ctr->inline_runs[0].font_size == 24.0f);
+        CHECK(td1 && td2 && td1->border_box.w >= 139.0f && td2->border_box.w >= 800.0f);
+        CHECK(td2 && td2->style.text_align == brwsr::TextAlign::Right);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -2928,6 +3033,7 @@ int main() {
     test_webgl2_glsl_transforms_shadow_and_es_compliance();
     test_wave9_to_11_standards();
     test_wave12_standards();
+    test_wave13_legacy_and_layout_standards();
 
     std::printf("brwsr tests: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

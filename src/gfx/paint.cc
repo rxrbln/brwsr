@@ -371,10 +371,11 @@ void paint_box_self(const LayoutBox& box, std::vector<DrawCmd>& out, float op, b
 
     // 6. Inline text runs
     for (const auto& run : box.inline_runs) {
-        if (!run.visible) continue;
+        if (!run.visible || run.opacity <= 0.0f) continue;
+        const float rop = op * run.opacity;
         Rect rr = run.rect;
         if (!run.background.transparent()) {
-            DisplayList::fill_rect_into(out, rr, run.background, run.border_radius, op);
+            DisplayList::fill_rect_into(out, rr, run.background, run.border_radius, rop);
         }
         DrawCmd cmd;
         cmd.op = DrawOp::Text;
@@ -388,7 +389,7 @@ void paint_box_self(const LayoutBox& box, std::vector<DrawCmd>& out, float op, b
         cmd.letter_spacing = run.letter_spacing;
         cmd.underline = run.underline;
         cmd.line_through = run.line_through;
-        cmd.opacity = op;
+        cmd.opacity = rop;
         out.push_back(std::move(cmd));
     }
 

@@ -1833,7 +1833,19 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, const std::strin
         else if (ascii_ieq(val, "column-reverse")) st.flex_dir = FlexDir::ColumnReverse;
         else st.flex_dir = FlexDir::Row;
     } else if (prop == "flex-wrap") {
-        st.flex_wrap = ascii_ieq(val, "wrap") ? FlexWrap::Wrap : FlexWrap::NoWrap;
+        st.flex_wrap = (ascii_ieq(val, "wrap") || ascii_ieq(val, "wrap-reverse")) ? FlexWrap::Wrap : FlexWrap::NoWrap;
+    } else if (prop == "flex-flow") {
+        // CSS Flexbox L1 §5.3: flex-flow shorthand resets both direction and wrap before applying tokens
+        st.flex_dir = FlexDir::Row;
+        st.flex_wrap = FlexWrap::NoWrap;
+        for (std::string_view t : split_css_tokens(val)) {
+            if (ascii_ieq(t, "row")) st.flex_dir = FlexDir::Row;
+            else if (ascii_ieq(t, "column")) st.flex_dir = FlexDir::Column;
+            else if (ascii_ieq(t, "row-reverse")) st.flex_dir = FlexDir::RowReverse;
+            else if (ascii_ieq(t, "column-reverse")) st.flex_dir = FlexDir::ColumnReverse;
+            else if (ascii_ieq(t, "wrap") || ascii_ieq(t, "wrap-reverse")) st.flex_wrap = FlexWrap::Wrap;
+            else if (ascii_ieq(t, "nowrap")) st.flex_wrap = FlexWrap::NoWrap;
+        }
     } else if (prop == "justify-content" || prop == "align-content" || prop == "place-content") {
         auto parse_jc = [](std::string_view t) {
             if (ascii_ieq(t, "center")) return JustifyContent::Center;
@@ -2488,21 +2500,185 @@ void compute_rec(const Node* node, const ComputedStyle* parent, float root_font,
         sort_decls(matched);
 
         float pfont = parent ? parent->font_size : 16.0f;
+        // Pass 1: custom properties & font-size (UA -> HTML5 §15 <font size> hint -> author/inline)
         for (const auto& m : matched) {
+            if (m.decl->important || m.origin != 0) continue;
+            if ((m.decl->property.size() >= 2 && m.decl->property[0] == '-' && m.decl->property[1] == '-') ||
+                m.decl->property == "font-size")
+                apply_decl(st, parent, m.decl->property, m.decl->value, pfont, root_font, vw, vh);
+        }
+        if (node->tag == "font" && node->has_attr("size")) {
+            static constexpr float kFontSizes[7] = {10.0f, 13.0f, 16.0f, 18.0f, 24.0f, 32.0f, 48.0f};
+            std::string_view sv = trim_view(node->attr("size"));
+            int v = 0;
+            if (!sv.empty() && (sv[0] == '+' || sv[0] == '-')) {
+                if (parse_int(sv, v)) st.font_size = kFontSizes[std::clamp(3 + v, 1, 7) - 1];
+            } else if (parse_int(sv, v)) {
+                st.font_size = kFontSizes[std::clamp(v, 1, 7) - 1];
+            }
+        }
+        for (const auto& m : matched) {
+            if (!m.decl->important && m.origin == 0) continue;
             if ((m.decl->property.size() >= 2 && m.decl->property[0] == '-' && m.decl->property[1] == '-') ||
                 m.decl->property == "font-size")
                 apply_decl(st, parent, m.decl->property, m.decl->value, pfont, root_font, vw, vh);
         }
         if (node->tag == "html") root_font = st.font_size;
 
-        // Presentational HTML width/height attributes have lowest author priority (overridden by CSS `height: auto`)
-        if (node->tag == "img" || node->tag == "svg" || node->tag == "video") {
-            if (node->has_attr("width")) parse_length(node->attr("width"), st.width, st.font_size, root_font, vw, vh);
-            if (node->has_attr("height")) parse_length(node->attr("height"), st.height, st.font_size, root_font, vw, vh);
-        }
-
+        // Pass 2a: non-important UA declarations (origin == 0)
         std::string content_expr;
         for (const auto& m : matched) {
+            if (m.decl->important || m.origin != 0) continue;
+            if (m.decl->property == "font-size" ||
+                (m.decl->property.size() >= 2 && m.decl->property[0] == '-' && m.decl->property[1] == '-'))
+                continue;
+            apply_decl(st, parent, m.decl->property, m.decl->value, pfont, root_font, vw, vh, &content_expr);
+        }
+
+        // Pass 2b: HTML5 §15 Rendering — Presentational Hints (specificity 0, start of author origin)
+        {
+            const std::string& tag = node->tag;
+            auto parse_html_dim = [&](std::string_view raw, Length& out) {
+                raw = trim_view(raw);
+                if (raw.empty()) return;
+                parse_length(raw, out, st.font_size, root_font, vw, vh);
+            };
+            if (tag == "img" || tag == "svg" || tag == "video" || tag == "canvas" ||
+                tag == "iframe" || tag == "object" || tag == "embed" ||
+                tag == "table" || tag == "td" || tag == "th" || tag == "tr" || tag == "hr") {
+                if (node->has_attr("width")) parse_html_dim(node->attr("width"), st.width);
+                if (node->has_attr("height")) parse_html_dim(node->attr("height"), st.height);
+            }
+            if (node->has_attr("align")) {
+                std::string_view al = trim_view(node->attr("align"));
+                if (tag == "img" || tag == "table" || tag == "iframe" || tag == "object" || tag == "embed" ||
+                    (tag == "input" && ascii_ieq(node->attr("type"), "image"))) {
+                    if (ascii_ieq(al, "left")) st.float_mode = FloatMode::Left;
+                    else if (ascii_ieq(al, "right")) st.float_mode = FloatMode::Right;
+                    else if (tag == "table" && ascii_ieq(al, "center")) {
+                        st.margin.left = Length::auto_len();
+                        st.margin.right = Length::auto_len();
+                    }
+                } else if (tag == "div" || tag == "p" || tag == "h1" || tag == "h2" || tag == "h3" ||
+                           tag == "h4" || tag == "h5" || tag == "h6" || tag == "td" || tag == "th" ||
+                           tag == "tr" || tag == "thead" || tag == "tbody" || tag == "tfoot" ||
+                           tag == "caption" || tag == "hr") {
+                    if (ascii_ieq(al, "left")) { st.text_align = TextAlign::Left; st.text_align_set = true; }
+                    else if (ascii_ieq(al, "center") || ascii_ieq(al, "middle")) { st.text_align = TextAlign::Center; st.text_align_set = true; }
+                    else if (ascii_ieq(al, "right")) { st.text_align = TextAlign::Right; st.text_align_set = true; }
+                }
+            }
+            if ((tag == "td" || tag == "th" || tag == "tr" || tag == "thead" || tag == "tbody" || tag == "tfoot") &&
+                node->has_attr("valign")) {
+                std::string_view va = trim_view(node->attr("valign"));
+                if (ascii_ieq(va, "top")) st.vertical_align = VerticalAlign::Top;
+                else if (ascii_ieq(va, "middle")) st.vertical_align = VerticalAlign::Middle;
+                else if (ascii_ieq(va, "bottom")) st.vertical_align = VerticalAlign::Bottom;
+                else if (ascii_ieq(va, "baseline")) st.vertical_align = VerticalAlign::Baseline;
+            }
+            auto parse_html_color = [&](std::string_view raw, Color& out) -> bool {
+                raw = trim_view(raw);
+                if (raw.empty()) return false;
+                if (parse_color_or_current(raw, st.color, out)) return true;
+                // HTML5 §2.4.6 legacy hex color without leading '#' (e.g. bgcolor="FFFFFF")
+                if ((raw.size() == 6 || raw.size() == 3) && raw[0] != '#') {
+                    std::string prefixed;
+                    prefixed.reserve(raw.size() + 1);
+                    prefixed.push_back('#');
+                    prefixed.append(raw);
+                    return parse_color_or_current(prefixed, st.color, out);
+                }
+                return false;
+            };
+            auto set_all_border_colors = [&](Color c) {
+                st.border_top_color = st.border_right_color = st.border_bottom_color = st.border_left_color = c;
+            };
+            if ((tag == "body" || tag == "table" || tag == "tr" || tag == "td" || tag == "th" ||
+                 tag == "thead" || tag == "tbody" || tag == "tfoot") && node->has_attr("bgcolor")) {
+                Color c;
+                if (parse_html_color(node->attr("bgcolor"), c)) st.background = c;
+            }
+            if (tag == "body") {
+                if (node->has_attr("text")) { Color c; if (parse_html_color(node->attr("text"), c)) st.color = c; }
+                if (node->has_attr("marginwidth")) {
+                    parse_html_dim(node->attr("marginwidth"), st.margin.left);
+                    st.margin.right = st.margin.left;
+                }
+                if (node->has_attr("marginheight")) {
+                    parse_html_dim(node->attr("marginheight"), st.margin.top);
+                    st.margin.bottom = st.margin.top;
+                }
+                if (node->has_attr("leftmargin")) parse_html_dim(node->attr("leftmargin"), st.margin.left);
+                if (node->has_attr("rightmargin")) parse_html_dim(node->attr("rightmargin"), st.margin.right);
+                if (node->has_attr("topmargin")) parse_html_dim(node->attr("topmargin"), st.margin.top);
+                if (node->has_attr("bottommargin")) parse_html_dim(node->attr("bottommargin"), st.margin.bottom);
+            } else if (tag == "font") {
+                if (node->has_attr("color")) { Color c; if (parse_html_color(node->attr("color"), c)) st.color = c; }
+                if (node->has_attr("face")) apply_decl(st, parent, "font-family", node->attr("face"), pfont, root_font, vw, vh);
+            } else if (tag == "table") {
+                if (node->has_attr("cellspacing")) {
+                    float cs = 0.0f;
+                    if (parse_float(node->attr("cellspacing"), cs) && cs >= 0.0f) st.border_spacing = cs;
+                }
+                if (node->has_attr("border")) {
+                    float bw = 0.0f;
+                    std::string_view bv = trim_view(node->attr("border"));
+                    if (bv.empty() || (parse_float(bv, bw) && bw > 0.0f)) {
+                        float w = (bw > 0.0f) ? bw : 1.0f;
+                        st.border_top = st.border_right = st.border_bottom = st.border_left = w;
+                        set_all_border_colors(Color::rgb(148, 163, 184));
+                    }
+                }
+            } else if (tag == "td" || tag == "th") {
+                if (node->has_attr("nowrap")) st.white_space = WhiteSpace::NoWrap;
+                // Inherit HTML4 cellpadding & border from enclosing <table>
+                const Node* tbl = node->parent;
+                for (int up = 0; tbl && up < 3 && tbl->tag != "table"; ++up) tbl = tbl->parent;
+                if (tbl && tbl->tag == "table") {
+                    if (tbl->has_attr("cellpadding")) {
+                        Length cp;
+                        if (parse_length(tbl->attr("cellpadding"), cp, st.font_size, root_font, vw, vh))
+                            st.padding.top = st.padding.right = st.padding.bottom = st.padding.left = cp;
+                    }
+                    if (tbl->has_attr("border")) {
+                        float bw = 0.0f;
+                        std::string_view bv = trim_view(tbl->attr("border"));
+                        if (bv.empty() || (parse_float(bv, bw) && bw > 0.0f)) {
+                            st.border_top = st.border_right = st.border_bottom = st.border_left = 1.0f;
+                            set_all_border_colors(Color::rgb(148, 163, 184));
+                        }
+                    }
+                }
+            } else if (tag == "img") {
+                if (node->has_attr("hspace")) {
+                    parse_html_dim(node->attr("hspace"), st.margin.left);
+                    st.margin.right = st.margin.left;
+                }
+                if (node->has_attr("vspace")) {
+                    parse_html_dim(node->attr("vspace"), st.margin.top);
+                    st.margin.bottom = st.margin.top;
+                }
+                if (node->has_attr("border")) {
+                    float bw = 0.0f;
+                    if (parse_float(node->attr("border"), bw) && bw >= 0.0f) {
+                        st.border_top = st.border_right = st.border_bottom = st.border_left = bw;
+                        if (bw > 0.0f) set_all_border_colors(st.color);
+                    }
+                }
+            } else if (tag == "hr") {
+                if (node->has_attr("size")) parse_html_dim(node->attr("size"), st.height);
+                if (node->has_attr("color")) { Color c; if (parse_html_color(node->attr("color"), c)) st.background = c; }
+            } else if (tag == "br" && node->has_attr("clear")) {
+                std::string_view cl = trim_view(node->attr("clear"));
+                if (ascii_ieq(cl, "left")) st.clear_mode = ClearMode::Left;
+                else if (ascii_ieq(cl, "right")) st.clear_mode = ClearMode::Right;
+                else if (ascii_ieq(cl, "all") || ascii_ieq(cl, "both")) st.clear_mode = ClearMode::Both;
+            }
+        }
+
+        // Pass 2c: author, inline, and !important declarations
+        for (const auto& m : matched) {
+            if (!m.decl->important && m.origin == 0) continue;
             if (m.decl->property == "font-size" ||
                 (m.decl->property.size() >= 2 && m.decl->property[0] == '-' && m.decl->property[1] == '-'))
                 continue;
@@ -2642,7 +2818,8 @@ const Stylesheet& default_ua_stylesheet() {
         details:not([open]) > :not(summary) { display: none; }
         input[type="hidden"] { display: none !important; }
         html, body, div, p, section, article, aside, header, footer, main, nav, figure, figcaption,
-        blockquote, pre, hr, form, fieldset, dl, dt, dd, address, details, summary, hgroup { display: block; }
+        blockquote, pre, hr, form, fieldset, dl, dt, dd, address, details, summary, hgroup, center { display: block; }
+        center { text-align: center; }
         html { color: #111827; font-size: 16px; }
         body { margin: 8px; }
         h1 { display: block; font-size: 32px; font-weight: 700; margin: 16px 0 10px 0; }
@@ -2657,13 +2834,20 @@ const Stylesheet& default_ua_stylesheet() {
         a { color: #2563eb; text-decoration: underline; }
         strong, b { font-weight: 700; }
         em, i { font-style: italic; }
+        s, strike, del { text-decoration: line-through; }
+        u, ins { text-decoration: underline; }
+        big { font-size: 1.2em; }
+        small { font-size: 0.833em; }
+        sub { font-size: 0.833em; vertical-align: sub; }
+        sup { font-size: 0.833em; vertical-align: super; }
+        nobr { white-space: nowrap; }
         code, kbd, samp, tt { font-family: monospace; font-size: 14px; }
         pre { font-family: monospace; white-space: pre; margin: 12px 0; padding: 12px; background-color: #f1f5f9; border-radius: 6px; }
         blockquote { margin: 12px 24px; padding-left: 12px; border-left: 3px solid #cbd5e1; color: #475569; }
         hr { height: 1px; background-color: #cbd5e1; margin: 16px 0; }
         table { display: table; border-collapse: collapse; margin: 10px 0; }
         tr { display: table-row; }
-        td, th { display: table-cell; padding: 6px 10px; }
+        td, th { display: table-cell; padding: 6px 10px; vertical-align: middle; }
         th { font-weight: 700; }
         img, svg, video, canvas, iframe { display: inline-block; }
         iframe { border: 1px solid #cbd5e1; }

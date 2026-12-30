@@ -332,14 +332,15 @@ bool eval_media_feature(std::string_view cond, const MediaEnv& env) {
         std::string_view feat = trim_view(cond.substr(0, colon));
         std::string_view val = trim_view(cond.substr(colon + 1));
         float px = 0.0f;
-        if (feat == "min-width" || feat == "min-inline-size") return !parse_mq_px(val, px) || vw >= px;
-        if (feat == "max-width" || feat == "max-inline-size") return !parse_mq_px(val, px) || vw <= px;
-        if (feat == "width" || feat == "inline-size") return !parse_mq_px(val, px) || std::fabs(vw - px) < 0.5f;
-        if (feat == "min-height" || feat == "min-block-size") return !parse_mq_px(val, px) || vh >= px;
-        if (feat == "max-height" || feat == "max-block-size") return !parse_mq_px(val, px) || vh <= px;
-        if (feat == "height" || feat == "block-size") return !parse_mq_px(val, px) || std::fabs(vh - px) < 0.5f;
-        if (feat == "min-aspect-ratio") { float r = 0; return !parse_ratio(val, r) || (vw / std::max(1.0f, vh)) >= r; }
-        if (feat == "max-aspect-ratio") { float r = 0; return !parse_ratio(val, r) || (vw / std::max(1.0f, vh)) <= r; }
+        if (feat == "min-width" || feat == "min-inline-size" || feat == "min-device-width") return !parse_mq_px(val, px) || vw >= px;
+        if (feat == "max-width" || feat == "max-inline-size" || feat == "max-device-width") return !parse_mq_px(val, px) || vw <= px;
+        if (feat == "width" || feat == "inline-size" || feat == "device-width") return !parse_mq_px(val, px) || std::fabs(vw - px) < 0.5f;
+        if (feat == "min-height" || feat == "min-block-size" || feat == "min-device-height") return !parse_mq_px(val, px) || vh >= px;
+        if (feat == "max-height" || feat == "max-block-size" || feat == "max-device-height") return !parse_mq_px(val, px) || vh <= px;
+        if (feat == "height" || feat == "block-size" || feat == "device-height") return !parse_mq_px(val, px) || std::fabs(vh - px) < 0.5f;
+        if (feat == "min-aspect-ratio" || feat == "min-device-aspect-ratio") { float r = 0; return !parse_ratio(val, r) || (vw / std::max(1.0f, vh)) >= r; }
+        if (feat == "max-aspect-ratio" || feat == "max-device-aspect-ratio") { float r = 0; return !parse_ratio(val, r) || (vw / std::max(1.0f, vh)) <= r; }
+        if (feat == "aspect-ratio" || feat == "device-aspect-ratio") { float r = 0; return !parse_ratio(val, r) || std::fabs((vw / std::max(1.0f, vh)) - r) < 0.02f; }
         if (feat == "min-resolution" || feat == "-webkit-min-device-pixel-ratio") {
             float dp = 1.0f;
             return !parse_dppx(val, dp) || env.dpr + 1e-4f >= dp;
@@ -394,8 +395,8 @@ bool eval_media_feature(std::string_view cond, const MediaEnv& env) {
     }
     auto eval_cmp = [&](std::string_view lhs, std::string_view op, std::string_view rhs) -> bool {
         auto resolve_dim = [&](std::string_view t, float& out) -> bool {
-            if (t == "width" || t == "inline-size") { out = vw; return true; }
-            if (t == "height" || t == "block-size") { out = vh; return true; }
+            if (t == "width" || t == "inline-size" || t == "device-width") { out = vw; return true; }
+            if (t == "height" || t == "block-size" || t == "device-height") { out = vh; return true; }
             if (t == "resolution") { out = env.dpr; return true; }
             if (t.find("dppx") != std::string_view::npos || t.find("dpi") != std::string_view::npos ||
                 t.find("dpcm") != std::string_view::npos || (!t.empty() && t.back() == 'x'))
