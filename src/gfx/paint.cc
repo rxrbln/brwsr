@@ -43,23 +43,62 @@ struct ClipEntry {
 
 bool box_clip_rect(const LayoutBox& box, Rect& out_pb, float& out_radius) {
     const auto& st = box.style;
-    bool is_form_clip = (box.node && box.node->is_element() &&
-                         (box.node->tag == "input" || box.node->tag == "textarea" || box.node->tag == "select"));
-    bool has_overflow_clip = (st.overflow != Overflow::Visible ||
-                              st.overflow_x != Overflow::Visible ||
-                              st.overflow_y != Overflow::Visible);
-    if (!is_form_clip && !has_overflow_clip) return false;
-    Rect bb = box.border_box;
-    float radius = st.border_radius_pct
-        ? (std::min(bb.w, bb.h) * (st.border_radius * 0.01f))
-        : st.border_radius;
-    out_pb = {bb.x + st.border_left,
-              bb.y + st.border_top,
-              std::max(0.0f, bb.w - st.border_left - st.border_right),
-              std::max(0.0f, bb.h - st.border_top - st.border_bottom)};
-    float min_bw = std::min({st.border_top, st.border_right, st.border_bottom, st.border_left});
-    out_radius = std::max(0.0f, radius - min_bw);
+    const bool is_form_clip = (box.node && box.node->is_element() &&
+                               (box.node->tag == "input" || box.node->tag == "textarea" || box.node->tag == "select"));
+    // CSS Overflow L3 §3.1: `overflow-x: clip` with `overflow-y: visible` (and vice versa)
+    // clips ONLY the clipped axis, leaving the visible axis unclipped. Scroll-container values
+    // (`hidden`/`scroll`/`auto`) already compute the opposite axis to `auto`/`hidden` in style.cc.
+    const bool fallback_both = (st.overflow_x == Overflow::Visible && st.overflow_y == Overflow::Visible &&
+                                st.overflow != Overflow::Visible);
+    const bool clip_x = is_form_clip || fallback_both || (st.overflow_x != Overflow::Visible);
+    const bool clip_y = is_form_clip || fallback_both || (st.overflow_y != Overflow::Visible);
+    if (!clip_x && !clip_y) return false;
+
+    const Rect bb = box.border_box;
+    constexpr float kUnclippedMin = -1e6f;
+    constexpr float kUnclippedSpan = 2e6f;
+    out_pb = {
+        clip_x ? (bb.x + st.border_left) : kUnclippedMin,
+        clip_y ? (bb.y + st.border_top) : kUnclippedMin,
+        clip_x ? std::max(0.0f, bb.w - st.border_left - st.border_right) : kUnclippedSpan,
+        clip_y ? std::max(0.0f, bb.h - st.border_top - st.border_bottom) : kUnclippedSpan
+    };
+    if (clip_x && clip_y) {
+        float radius = st.border_radius_pct
+            ? (std::min(bb.w, bb.h) * (st.border_radius * 0.01f))
+            : st.border_radius;
+        float min_bw = std::min({st.border_top, st.border_right, st.border_bottom, st.border_left});
+        out_radius = std::max(0.0f, radius - min_bw);
+    } else {
+        out_radius = 0.0f;
+    }
     return true;
+}
+
+void accumulate_subtree_bounds(const LayoutBox& box, bool stop_at_positioned,
+                               float& x0, float& y0, float& x1, float& y1) {
+    const Rect& r = box.border_box;
+    if (r.w > 0.0f && r.h > 0.0f) {
+        x0 = std::min(x0, r.x);
+        y0 = std::min(y0, r.y);
+        x1 = std::max(x1, r.x + r.w);
+        y1 = std::max(y1, r.y + r.h);
+    }
+    const bool pfg = is_flex_or_grid_container(box);
+    for (const auto& ch : box.children) {
+        const auto& cst = ch->style;
+        if (cst.visually_hidden || cst.opacity <= 0.0f) continue;
+        if (stop_at_positioned && (cst.position != Position::Static || establishes_stacking_context(*ch, false, pfg)))
+            continue;
+        accumulate_subtree_bounds(*ch, stop_at_positioned, x0, y0, x1, y1);
+    }
+}
+
+Rect compute_subtree_bounds(const LayoutBox& box, bool stop_at_positioned) {
+    float x0 = 1e9f, y0 = 1e9f, x1 = -1e9f, y1 = -1e9f;
+    accumulate_subtree_bounds(box, stop_at_positioned, x0, y0, x1, y1);
+    if (x1 <= x0 || y1 <= y0) return {0.0f, 0.0f, 0.0f, 0.0f};
+    return {x0, y0, x1 - x0, y1 - y0};
 }
 
 std::vector<ClipEntry> filter_clips_for(Position pos, const std::vector<ClipEntry>& active) {
@@ -529,15 +568,20 @@ void paint_stacking_context(const LayoutBox& box, std::vector<DrawCmd>& target,
 
     bool child_has_clip = has_clip;
     Rect child_clip = clip_rect;
+    Rect self_clip_pb{};
+    float self_clip_rad = 0.0f;
     if (clip) {
-        Rect pb{};
-        float dummy_rad = 0.0f;
-        if (box_clip_rect(box, pb, dummy_rad)) {
-            intersect_clip_rect(child_has_clip, child_clip, pb);
+        if (box_clip_rect(box, self_clip_pb, self_clip_rad)) {
+            intersect_clip_rect(child_has_clip, child_clip, self_clip_pb);
         } else {
+            self_clip_pb = box.border_box;
             intersect_clip_rect(child_has_clip, child_clip, box.border_box);
         }
     }
+    const bool is_fixed_cb = st.has_any_transform() || st.backdrop_blur > 0.0f ||
+                             st.filter_invert || st.filter_opacity < 1.0f ||
+                             st.filter_grayscale > 0.0f || std::fabs(st.filter_brightness - 1.0f) > 0.01f ||
+                             st.isolate;
 
     std::vector<ScLayer> neg_sc, zero_pos, pos_sc, sticky_sc, fixed_sc;
     std::vector<ClipEntry> root_clips;
@@ -546,29 +590,74 @@ void paint_stacking_context(const LayoutBox& box, std::vector<DrawCmd>& target,
                       root_clips, visit_seq, neg_sc, zero_pos, pos_sc, sticky_sc, fixed_sc);
 
     // CSS 2.1 Appendix E: if a root-level position:fixed layer is overlapped by a non-fixed
-    // stacking context with strictly higher z-index, paint it in its true z-order slot rather
-    // than hoisting it into fixed_out above higher-z-index content.
-    if (!fixed_sc.empty() && !pos_sc.empty()) {
+    // layer that paints after it (higher z-index, or equal z-index with later paint order),
+    // paint it in its true z-order slot rather than hoisting it into fixed_out above that content.
+    // Use subtree visual bounds so 0-height containers wrapping out-of-flow modals are handled accurately.
+    if (!fixed_sc.empty() && (!pos_sc.empty() || !zero_pos.empty())) {
         auto rects_overlap = [](const Rect& a, const Rect& b) {
-            return a.x < b.x + b.w && a.x + a.w > b.x && a.y < b.y + b.h && a.y + a.h > b.y;
+            return a.w > 0.0f && a.h > 0.0f && b.w > 0.0f && b.h > 0.0f &&
+                   a.x < b.x + b.w && a.x + a.w > b.x &&
+                   a.y < b.y + b.h && a.y + a.h > b.y;
         };
-        std::vector<ScLayer> kept_fixed;
-        kept_fixed.reserve(fixed_sc.size());
-        for (auto& fsc : fixed_sc) {
-            bool covered_by_higher = false;
-            const Rect& fr = fsc.box->border_box;
-            for (const auto& psc : pos_sc) {
-                if (psc.z_index > fsc.z_index && rects_overlap(fr, psc.box->border_box)) {
-                    covered_by_higher = true;
-                    break;
+        std::vector<Rect> fixed_bounds(fixed_sc.size());
+        for (size_t i = 0; i < fixed_sc.size(); ++i)
+            fixed_bounds[i] = compute_subtree_bounds(*fixed_sc[i].box, false);
+
+        std::vector<Rect> pos_bounds;
+        pos_bounds.reserve(pos_sc.size());
+        for (const auto& psc : pos_sc)
+            pos_bounds.push_back(compute_subtree_bounds(*psc.box, !psc.is_sc));
+
+        std::vector<Rect> zero_bounds;
+        zero_bounds.reserve(zero_pos.size());
+        for (const auto& zsc : zero_pos)
+            zero_bounds.push_back(compute_subtree_bounds(*zsc.box, !zsc.is_sc));
+
+        std::vector<bool> demoted(fixed_sc.size(), false);
+        bool changed = true;
+        while (changed) {
+            changed = false;
+            for (size_t i = 0; i < fixed_sc.size(); ++i) {
+                if (demoted[i]) continue;
+                const auto& fsc = fixed_sc[i];
+                const Rect& fr = fixed_bounds[i];
+                if (fr.empty()) continue;
+                bool covered = false;
+                for (size_t j = 0; j < pos_sc.size(); ++j) {
+                    const auto& psc = pos_sc[j];
+                    if ((psc.z_index > fsc.z_index ||
+                         (psc.z_index == fsc.z_index && psc.paint_order > fsc.paint_order)) &&
+                        rects_overlap(fr, pos_bounds[j])) {
+                        covered = true;
+                        break;
+                    }
+                }
+                if (!covered && fsc.z_index == 0) {
+                    for (size_t j = 0; j < zero_pos.size(); ++j) {
+                        const auto& zsc = zero_pos[j];
+                        if (zsc.paint_order > fsc.paint_order && rects_overlap(fr, zero_bounds[j])) {
+                            covered = true;
+                            break;
+                        }
+                    }
+                }
+                if (covered) {
+                    demoted[i] = true;
+                    changed = true;
+                    if (fsc.z_index == 0) {
+                        zero_pos.push_back(fsc);
+                        zero_bounds.push_back(fr);
+                    } else {
+                        pos_sc.push_back(fsc);
+                        pos_bounds.push_back(fr);
+                    }
                 }
             }
-            if (covered_by_higher) {
-                if (fsc.z_index == 0) zero_pos.push_back(std::move(fsc));
-                else pos_sc.push_back(std::move(fsc));
-            } else {
-                kept_fixed.push_back(std::move(fsc));
-            }
+        }
+        std::vector<ScLayer> kept_fixed;
+        kept_fixed.reserve(fixed_sc.size());
+        for (size_t i = 0; i < fixed_sc.size(); ++i) {
+            if (!demoted[i]) kept_fixed.push_back(std::move(fixed_sc[i]));
         }
         fixed_sc = std::move(kept_fixed);
     }
@@ -586,8 +675,18 @@ void paint_stacking_context(const LayoutBox& box, std::vector<DrawCmd>& target,
     std::stable_sort(fixed_sc.begin(), fixed_sc.end(), by_z_and_order);
 
     auto paint_sc_item = [&](const ScLayer& sc) {
-        bool eff_has_clip = child_has_clip;
-        Rect eff_clip = child_clip;
+        // CSS 2.1 §11.1.1 / CSS Transforms L1: overflow clips only apply to descendants whose
+        // containing block chain passes through `box`. Do not clip `position: fixed` descendants
+        // (unless `box` establishes a fixed-pos CB) or `position: absolute` descendants of a static box.
+        const Position sc_pos = sc.box->style.position;
+        const bool bypass_self_clip = clip && !is_fixed_cb &&
+            (sc_pos == Position::Fixed || (sc_pos == Position::Absolute && st.position == Position::Static));
+        if (bypass_self_clip) DisplayList::pop_clip_into(out);
+
+        bool eff_has_clip = (sc_pos == Position::Fixed && !is_fixed_cb) ? false
+                          : (bypass_self_clip ? has_clip : child_has_clip);
+        Rect eff_clip = (sc_pos == Position::Fixed && !is_fixed_cb) ? Rect{}
+                      : (bypass_self_clip ? clip_rect : child_clip);
         for (const auto& ce : sc.clips) {
             DisplayList::push_clip_into(out, ce.rect, ce.radius);
             intersect_clip_rect(eff_has_clip, eff_clip, ce.rect);
@@ -602,6 +701,7 @@ void paint_stacking_context(const LayoutBox& box, std::vector<DrawCmd>& target,
             if (iclip) DisplayList::pop_clip_into(out);
         }
         for (size_t i = 0; i < sc.clips.size(); ++i) DisplayList::pop_clip_into(out);
+        if (bypass_self_clip) DisplayList::push_clip_into(out, self_clip_pb, self_clip_rad);
     };
 
     // CSS 2.1 Appendix E painting order:

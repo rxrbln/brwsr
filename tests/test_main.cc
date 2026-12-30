@@ -2686,6 +2686,132 @@ void test_webgl2_glsl_transforms_shadow_and_es_compliance() {
 #endif
 }
 
+void test_wave9_to_11_standards() {
+    // 1. HTML5 §13.2.6.4.9 implicit <tbody> inside <table><tr><td>
+    {
+        auto doc = brwsr::parse_html("<table><tr><td>A</td><td>B</td></tr></table>");
+        auto* tbl = brwsr::query_selector(doc->root.get(), "table");
+        CHECK(tbl != nullptr);
+        CHECK(tbl && tbl->children.size() == 1 && tbl->children[0]->tag == "tbody");
+        auto* tbody = tbl ? tbl->children[0].get() : nullptr;
+        CHECK(tbody && tbody->children.size() == 1 && tbody->children[0]->tag == "tr");
+        auto* tr = tbody ? tbody->children[0].get() : nullptr;
+        CHECK(tr && tr->children.size() == 2 && tr->children[0]->tag == "td");
+    }
+
+    // 2. CSS Grid negative line numbers (-1), Flexbox flex-shrink: 0 intrinsic width,
+    //    position: absolute bottom against positioned ancestor, overflow-x: clip
+    {
+        brwsr::Browser b(400, 300, true);
+        b.load_html(R"HTML(
+            <!doctype html><html><head><style>
+              body { margin: 0; }
+              #grid { display: grid; grid-template-columns: 100px 100px 100px; width: 300px; }
+              #full { grid-area: 1 / 1 / 1 / -1; height: 20px; }
+              #flx { display: flex; width: 100px; }
+              #noshrink { flex-shrink: 0; width: 180px; height: 20px; }
+              #rel { position: relative; width: 200px; height: 120px; overflow-x: clip; }
+              #abs { position: absolute; left: 10px; bottom: 15px; width: 40px; height: 25px; background: rgb(0, 200, 0); }
+            </style></head><body>
+              <div id="grid"><div id="full"></div></div>
+              <div id="flx"><div id="noshrink"></div></div>
+              <div id="rel"><div id="abs"></div></div>
+            </body></html>
+        )HTML", brwsr::Url::parse("https://example.test/wave11"));
+        b.render_software();
+        auto* full = b.layout_root()->find_box(b.document()->get_element_by_id("full"));
+        auto* noshrink = b.layout_root()->find_box(b.document()->get_element_by_id("noshrink"));
+        auto* rel = b.layout_root()->find_box(b.document()->get_element_by_id("rel"));
+        auto* abs = b.layout_root()->find_box(b.document()->get_element_by_id("abs"));
+        CHECK(full && full->border_box.w >= 299.0f);
+        CHECK(noshrink && noshrink->border_box.w >= 179.0f);
+        CHECK(rel && abs && std::fabs((abs->border_box.y + abs->border_box.h) - (rel->border_box.y + 120.0f - 15.0f)) < 1.5f);
+    }
+
+    // 3. Out-of-flow DOM painting order
+    {
+        brwsr::Browser b(100, 100, true);
+        b.load_html(R"HTML(
+            <!doctype html><html><head><style>
+              body { margin: 0; }
+              #first { position: fixed; left: 0; top: 0; width: 50px; height: 50px; background: rgb(255, 0, 0); }
+              #second { position: fixed; left: 0; top: 0; width: 50px; height: 50px; background: rgb(0, 255, 0); }
+            </style></head><body>
+              <div><div id="first"></div></div>
+              <div id="second"></div>
+            </body></html>
+        )HTML", brwsr::Url::parse("https://example.test/oof"));
+        b.render_software();
+        const uint8_t* px = b.software_renderer().pixels();
+        size_t off = (25 * 100 + 25) * 4;
+        CHECK(px[off + 1] == 255 && px[off + 0] == 0);
+    }
+
+#ifdef BRWSR_HAS_RIVR_JS
+    // 4. Wave 10-11 JS/DOM/Canvas2D standards
+    {
+        brwsr::Browser b(120, 120, true);
+        b.load_html(R"HTML(
+            <!doctype html><html><body>
+              <canvas id="src" width="16" height="16"></canvas>
+              <canvas id="dst" width="32" height="32"></canvas>
+              <input id="fi" type="file" />
+              <div id="a" class="x"><span>hi</span></div>
+              <div id="b" class="x"><span>hi</span></div>
+              <script id="sc" nonce="abc123">
+                (function() {
+                  // Object.assign invoking own enumerable getters
+                  const getterObj = {};
+                  Object.defineProperty(getterObj, 'g', { enumerable: true, get() { return 42; } });
+                  const assigned = Object.assign({}, getterObj);
+                  const assignOk = (assigned.g === 42);
+
+                  // RFC 8259 JSON.parse control char / leading zero rejection + toJSON on function
+                  let badCtrl = false;
+                  try { JSON.parse('"\u0001"'); } catch (e) { badCtrl = true; }
+                  let badLead = false;
+                  try { JSON.parse('01'); } catch (e) { badLead = true; }
+                  const fn = function() {};
+                  fn.toJSON = function() { return 'fn-json'; };
+                  const fnJsonOk = (JSON.stringify({ f: fn }) === '{"f":"fn-json"}');
+                  const boxedOk = (JSON.stringify(new Number(7)) === '7' && JSON.stringify(new Boolean(false)) === 'false');
+
+                  // DOM isEqualNode / isSameNode / nonce / FileList / XHR.overrideMimeType
+                  const a = document.getElementById('a');
+                  const bEl = document.getElementById('b');
+                  const domOk = a.isEqualNode(bEl) && !a.isSameNode(bEl) && a.isSameNode(a);
+                  const nonceOk = (document.getElementById('sc').nonce === 'abc123');
+                  const flOk = (typeof FileList === 'function') && (document.getElementById('fi').files instanceof FileList);
+                  const xhrOk = (typeof XMLHttpRequest.prototype.overrideMimeType === 'function');
+
+                  // Canvas2D 9-arg drawImage + 90-degree rotated drawImage
+                  const s = document.getElementById('src');
+                  const sctx = s.getContext('2d');
+                  sctx.fillStyle = 'rgb(200, 100, 50)';
+                  sctx.fillRect(0, 0, 16, 16);
+                  const d = document.getElementById('dst');
+                  const dctx = d.getContext('2d');
+                  dctx.save();
+                  dctx.translate(16, 16);
+                  dctx.rotate(Math.PI / 2);
+                  dctx.drawImage(s, 0, 0, 16, 16, -8, -8, 16, 16);
+                  dctx.restore();
+                  const px = dctx.getImageData(16, 16, 1, 1).data;
+                  const rotOk = (px[0] > 180 && px[1] > 80 && px[2] > 30 && px[3] === 255);
+
+                  document.body.setAttribute('data-w11',
+                    [assignOk, badCtrl, badLead, fnJsonOk, boxedOk, domOk, nonceOk, flOk, xhrOk, rotOk].join(','));
+                })();
+              </script>
+            </body></html>
+        )HTML", brwsr::Url::parse("https://example.test/w11js"));
+        b.tick_frame(false, 0.02f);
+        auto* body = brwsr::query_selector(b.document()->root.get(), "body");
+        CHECK(body && body->attr("data-w11") == "true,true,true,true,true,true,true,true,true,true");
+    }
+#endif
+}
+
 } // namespace
 
 int main() {
@@ -2719,6 +2845,7 @@ int main() {
     test_cssom_grid_typography_clip_and_sticky();
     test_api_gaps_brotli_color4_layer_layout_svg_streams_idb();
     test_webgl2_glsl_transforms_shadow_and_es_compliance();
+    test_wave9_to_11_standards();
 
     std::printf("brwsr tests: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

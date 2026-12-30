@@ -467,23 +467,133 @@ void Canvas2D::fill_text(std::string_view text, float x, float y, FontEngine& fo
 void Canvas2D::draw_image(const Image& src, float sx, float sy, float sw, float sh,
                           float dx, float dy, float dw, float dh) {
     if (!_img || !src.valid() || sw <= 0 || sh <= 0 || dw <= 0 || dh <= 0) return;
-    auto p0 = _state.xf.apply(dx, dy);
-    auto p1 = _state.xf.apply(dx + dw, dy + dh);
-    int x0 = std::max(0, static_cast<int>(std::floor(std::min(p0.first, p1.first))));
-    int y0 = std::max(0, static_cast<int>(std::floor(std::min(p0.second, p1.second))));
-    int x1 = std::min(_img->width, static_cast<int>(std::ceil(std::max(p0.first, p1.first))));
-    int y1 = std::min(_img->height, static_cast<int>(std::ceil(std::max(p0.second, p1.second))));
-    float out_w = std::max(1.0f, std::fabs(p1.first - p0.first));
-    float out_h = std::max(1.0f, std::fabs(p1.second - p0.second));
-    float ox = std::min(p0.first, p1.first);
-    float oy = std::min(p0.second, p1.second);
+
+    const CanvasMat2D& xf = _state.xf;
+    if (std::fabs(xf.b) < 1e-6f && std::fabs(xf.c) < 1e-6f) {
+        // Fast axis-aligned path (pure translate/scale, including negative scale flips)
+        auto p0 = xf.apply(dx, dy);
+        auto p1 = xf.apply(dx + dw, dy + dh);
+        float span_x = p1.first - p0.first;
+        float span_y = p1.second - p0.second;
+        if (!std::isfinite(p0.first) || !std::isfinite(p0.second) ||
+            !std::isfinite(p1.first) || !std::isfinite(p1.second) ||
+            std::fabs(span_x) < 1e-6f || std::fabs(span_y) < 1e-6f) return;
+
+        float min_x = std::min(p0.first, p1.first);
+        float max_x = std::max(p0.first, p1.first);
+        float min_y = std::min(p0.second, p1.second);
+        float max_y = std::max(p0.second, p1.second);
+        int x0 = static_cast<int>(std::floor(std::clamp(min_x, 0.0f, static_cast<float>(_img->width))));
+        int y0 = static_cast<int>(std::floor(std::clamp(min_y, 0.0f, static_cast<float>(_img->height))));
+        int x1 = static_cast<int>(std::ceil(std::clamp(max_x, 0.0f, static_cast<float>(_img->width))));
+        int y1 = static_cast<int>(std::ceil(std::clamp(max_y, 0.0f, static_cast<float>(_img->height))));
+        if (x0 >= x1 || y0 >= y1) return;
+
+        float inv_span_x = 1.0f / span_x;
+        float inv_span_y = 1.0f / span_y;
+        for (int py = y0; py < y1; ++py) {
+            float v = (static_cast<float>(py) + 0.5f - p0.second) * inv_span_y;
+            if (v < 0.0f || v >= 1.0f) continue;
+            int isy = std::clamp(static_cast<int>(std::floor(sy + v * sh)), 0, src.height - 1);
+            const uint8_t* src_row = src.rgba.data() + static_cast<size_t>(isy) * src.width * 4;
+            for (int px = x0; px < x1; ++px) {
+                float u = (static_cast<float>(px) + 0.5f - p0.first) * inv_span_x;
+                if (u < 0.0f || u >= 1.0f) continue;
+                int isx = std::clamp(static_cast<int>(std::floor(sx + u * sw)), 0, src.width - 1);
+                const uint8_t* sp = src_row + static_cast<size_t>(isx) * 4;
+                if (sp[3] != 0) blend_px(px, py, {sp[0], sp[1], sp[2], sp[3]}, 255);
+            }
+        }
+        mark_mutated();
+        return;
+    }
+
+    // General 2D affine transform path (rotation / skew) with premultiplied bilinear filtering
+    float det = xf.a * xf.d - xf.b * xf.c;
+    if (!std::isfinite(det) || std::fabs(det) < 1e-9f) return;
+
+    auto c00 = xf.apply(dx, dy);
+    auto c10 = xf.apply(dx + dw, dy);
+    auto c01 = xf.apply(dx, dy + dh);
+    auto c11 = xf.apply(dx + dw, dy + dh);
+
+    float min_x = std::min(std::min(c00.first, c10.first), std::min(c01.first, c11.first));
+    float max_x = std::max(std::max(c00.first, c10.first), std::max(c01.first, c11.first));
+    float min_y = std::min(std::min(c00.second, c10.second), std::min(c01.second, c11.second));
+    float max_y = std::max(std::max(c00.second, c10.second), std::max(c01.second, c11.second));
+    if (!std::isfinite(min_x) || !std::isfinite(max_x) ||
+        !std::isfinite(min_y) || !std::isfinite(max_y)) return;
+
+    int x0 = static_cast<int>(std::floor(std::clamp(min_x, 0.0f, static_cast<float>(_img->width))));
+    int y0 = static_cast<int>(std::floor(std::clamp(min_y, 0.0f, static_cast<float>(_img->height))));
+    int x1 = static_cast<int>(std::ceil(std::clamp(max_x, 0.0f, static_cast<float>(_img->width))));
+    int y1 = static_cast<int>(std::ceil(std::clamp(max_y, 0.0f, static_cast<float>(_img->height))));
+    if (x0 >= x1 || y0 >= y1) return;
+
+    float inv_det = 1.0f / det;
+    float inv_a =  xf.d * inv_det;
+    float inv_c = -xf.c * inv_det;
+    float inv_b = -xf.b * inv_det;
+    float inv_d =  xf.a * inv_det;
+    float inv_dw = 1.0f / dw;
+    float inv_dh = 1.0f / dh;
+
+    int min_sx = std::clamp(static_cast<int>(std::floor(sx)), 0, src.width - 1);
+    int min_sy = std::clamp(static_cast<int>(std::floor(sy)), 0, src.height - 1);
+    int max_sx = std::clamp(static_cast<int>(std::ceil(sx + sw)) - 1, min_sx, src.width - 1);
+    int max_sy = std::clamp(static_cast<int>(std::ceil(sy + sh)) - 1, min_sy, src.height - 1);
+    float f_min_sx = static_cast<float>(min_sx);
+    float f_min_sy = static_cast<float>(min_sy);
+    float f_max_sx = static_cast<float>(max_sx);
+    float f_max_sy = static_cast<float>(max_sy);
+
+    auto to_u8 = [](float val) -> uint8_t {
+        return static_cast<uint8_t>(std::clamp(static_cast<int>(std::round(val)), 0, 255));
+    };
 
     for (int py = y0; py < y1; ++py) {
-        int isy = std::clamp(static_cast<int>(sy + (static_cast<float>(py) - oy) * sh / out_h), 0, src.height - 1);
+        float ry = static_cast<float>(py) + 0.5f - xf.f;
+        float row_lx = inv_c * ry;
+        float row_ly = inv_d * ry;
         for (int px = x0; px < x1; ++px) {
-            int isx = std::clamp(static_cast<int>(sx + (static_cast<float>(px) - ox) * sw / out_w), 0, src.width - 1);
-            const uint8_t* sp = src.rgba.data() + (static_cast<size_t>(isy) * src.width + static_cast<size_t>(isx)) * 4;
-            blend_px(px, py, {sp[0], sp[1], sp[2], sp[3]}, 255);
+            float rx = static_cast<float>(px) + 0.5f - xf.e;
+            float lx = inv_a * rx + row_lx;
+            float ly = inv_b * rx + row_ly;
+            if (lx < dx || lx >= dx + dw || ly < dy || ly >= dy + dh) continue;
+
+            float fsx = std::clamp(sx + (lx - dx) * inv_dw * sw - 0.5f, f_min_sx, f_max_sx);
+            float fsy = std::clamp(sy + (ly - dy) * inv_dh * sh - 0.5f, f_min_sy, f_max_sy);
+            int ix0 = static_cast<int>(std::floor(fsx));
+            int iy0 = static_cast<int>(std::floor(fsy));
+            int ix1 = std::min(ix0 + 1, max_sx);
+            int iy1 = std::min(iy0 + 1, max_sy);
+            float fx = fsx - static_cast<float>(ix0);
+            float fy = fsy - static_cast<float>(iy0);
+            float w00 = (1.0f - fx) * (1.0f - fy);
+            float w10 = fx * (1.0f - fy);
+            float w01 = (1.0f - fx) * fy;
+            float w11 = fx * fy;
+
+            const uint8_t* p00 = src.rgba.data() + (static_cast<size_t>(iy0) * src.width + static_cast<size_t>(ix0)) * 4;
+            const uint8_t* p10 = src.rgba.data() + (static_cast<size_t>(iy0) * src.width + static_cast<size_t>(ix1)) * 4;
+            const uint8_t* p01 = src.rgba.data() + (static_cast<size_t>(iy1) * src.width + static_cast<size_t>(ix0)) * 4;
+            const uint8_t* p11 = src.rgba.data() + (static_cast<size_t>(iy1) * src.width + static_cast<size_t>(ix1)) * 4;
+
+            float a00 = p00[3] * w00;
+            float a10 = p10[3] * w10;
+            float a01 = p01[3] * w01;
+            float a11 = p11[3] * w11;
+            float a_sum = a00 + a10 + a01 + a11;
+            if (a_sum <= 0.5f) continue;
+
+            float inv_a_sum = 1.0f / a_sum;
+            Color col{
+                to_u8((p00[0] * a00 + p10[0] * a10 + p01[0] * a01 + p11[0] * a11) * inv_a_sum),
+                to_u8((p00[1] * a00 + p10[1] * a10 + p01[1] * a01 + p11[1] * a11) * inv_a_sum),
+                to_u8((p00[2] * a00 + p10[2] * a10 + p01[2] * a01 + p11[2] * a11) * inv_a_sum),
+                to_u8(a_sum)
+            };
+            blend_px(px, py, col, 255);
         }
     }
     mark_mutated();

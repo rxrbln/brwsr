@@ -787,20 +787,29 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, const std::strin
         else if (ascii_ieq(val, "inherit") && parent) st.box_sizing = parent->box_sizing;
     } else if (prop == "overflow" || prop == "overflow-x" || prop == "overflow-y") {
         auto parse_ov = [](std::string_view ov, Overflow& dst) {
-            if (ascii_ieq(ov, "hidden") || ascii_ieq(ov, "clip")) dst = Overflow::Hidden;
+            if (ascii_ieq(ov, "hidden")) dst = Overflow::Hidden;
+            else if (ascii_ieq(ov, "clip")) dst = Overflow::Clip;
             else if (ascii_ieq(ov, "scroll")) dst = Overflow::Scroll;
             else if (ascii_ieq(ov, "auto")) dst = Overflow::Auto;
-            else if (ascii_ieq(ov, "visible")) dst = Overflow::Visible;
+            else if (ascii_ieq(ov, "visible") || ascii_ieq(ov, "initial") || ascii_ieq(ov, "unset"))
+                dst = Overflow::Visible;
         };
         auto toks = split_css_tokens(val);
         if (!toks.empty()) {
             if (prop == "overflow-x") {
-                parse_ov(toks[0], st.overflow_x);
+                if (ascii_ieq(toks[0], "inherit") && parent) st.overflow_x = parent->overflow_x;
+                else parse_ov(toks[0], st.overflow_x);
             } else if (prop == "overflow-y") {
-                parse_ov(toks[0], st.overflow_y);
+                if (ascii_ieq(toks[0], "inherit") && parent) st.overflow_y = parent->overflow_y;
+                else parse_ov(toks[0], st.overflow_y);
             } else {
-                parse_ov(toks[0], st.overflow_x);
-                parse_ov(toks.size() >= 2 ? toks[1] : toks[0], st.overflow_y);
+                if (ascii_ieq(toks[0], "inherit") && parent) {
+                    st.overflow_x = parent->overflow_x;
+                    st.overflow_y = parent->overflow_y;
+                } else {
+                    parse_ov(toks[0], st.overflow_x);
+                    parse_ov(toks.size() >= 2 ? toks[1] : toks[0], st.overflow_y);
+                }
             }
             st.overflow = (st.overflow_x != Overflow::Visible) ? st.overflow_x : st.overflow_y;
         }
@@ -2499,6 +2508,23 @@ void compute_rec(const Node* node, const ComputedStyle* parent, float root_font,
                 continue;
             apply_decl(st, parent, m.decl->property, m.decl->value, pfont, root_font, vw, vh, &content_expr);
         }
+        // CSS Overflow L3 §3.1: computed values of overflow-x/overflow-y.
+        // If either axis is neither `visible` nor `clip` (i.e. a scroll container: hidden/scroll/auto),
+        // the other axis computes `visible` -> `auto` and `clip` -> `hidden`.
+        // `clip` combined with `visible` preserves single-axis clipping without forcing the other axis.
+        auto finalize_overflow = [](ComputedStyle& s) {
+            auto is_scroll_val = [](Overflow ov) {
+                return ov == Overflow::Hidden || ov == Overflow::Scroll || ov == Overflow::Auto;
+            };
+            if (is_scroll_val(s.overflow_x) || is_scroll_val(s.overflow_y)) {
+                if (s.overflow_x == Overflow::Visible) s.overflow_x = Overflow::Auto;
+                else if (s.overflow_x == Overflow::Clip) s.overflow_x = Overflow::Hidden;
+                if (s.overflow_y == Overflow::Visible) s.overflow_y = Overflow::Auto;
+                else if (s.overflow_y == Overflow::Clip) s.overflow_y = Overflow::Hidden;
+            }
+            s.overflow = (s.overflow_x != Overflow::Visible) ? s.overflow_x : s.overflow_y;
+        };
+        finalize_overflow(st);
         if (st.display != Display::None) {
             apply_counters(st, counters, parent_saves);
             if (!content_expr.empty())
@@ -2532,6 +2558,7 @@ void compute_rec(const Node* node, const ComputedStyle* parent, float root_font,
                     continue;
                 apply_decl(*ps, &st, m.decl->property, m.decl->value, st.font_size, root_font, vw, vh, &pcontent_expr);
             }
+            finalize_overflow(*ps);
             if (ps->display == Display::None) return nullptr;
             std::vector<CounterSave> pseudo_saves;
             apply_counters(*ps, counters, pseudo_saves);

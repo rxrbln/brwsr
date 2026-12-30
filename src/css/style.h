@@ -44,7 +44,7 @@ enum class AlignItems : uint8_t { Stretch, FlexStart, FlexEnd, Center, Auto };
 enum class TextAlign : uint8_t { Left, Center, Right };
 enum class TextTransform : uint8_t { None, Uppercase, Lowercase, Capitalize };
 enum class WhiteSpace : uint8_t { Normal, NoWrap, Pre, PreWrap, PreLine };
-enum class Overflow : uint8_t { Visible, Hidden, Scroll, Auto };
+enum class Overflow : uint8_t { Visible, Hidden, Clip, Scroll, Auto };
 enum class FontFamily : uint8_t { Sans, Serif, Mono };
 enum class ObjectFit : uint8_t { Fill, Cover, Contain };
 enum class BgSize : uint8_t { Auto, Cover, Contain, Explicit };

@@ -393,12 +393,34 @@ bool is_connected_node(const Node* doc_root, const Node* node) {
     return false;
 }
 
-bool subtree_has_custom_tag(const Node* n) {
+bool subtree_has_custom_tag(const Node* n, const Document* doc = nullptr) {
     if (!n) return false;
-    if (is_real_element(n) && n->tag.find('-') != std::string::npos) return true;
-    if (n->shadow_root && subtree_has_custom_tag(n->shadow_root.get())) return true;
+    if (doc && doc->defined_custom_elements.empty()) return false;
+    auto matches = [&](const Node* node) -> bool {
+        if (!is_real_element(node) || node->tag.find('-') == std::string::npos) return false;
+        return !doc || doc->defined_custom_elements.count(node->tag) != 0;
+    };
+    if (matches(n)) return true;
+    if (!n->shadow_root && n->children.empty()) return false;
+    std::vector<const Node*> stack;
+    if (n->shadow_root) stack.push_back(n->shadow_root.get());
     for (const auto& ch : n->children) {
-        if (subtree_has_custom_tag(ch.get())) return true;
+        const Node* c = ch.get();
+        if (c && (c->type == NodeType::Element || !c->children.empty() || c->shadow_root)) {
+            stack.push_back(c);
+        }
+    }
+    while (!stack.empty()) {
+        const Node* cur = stack.back();
+        stack.pop_back();
+        if (matches(cur)) return true;
+        if (cur->shadow_root) stack.push_back(cur->shadow_root.get());
+        for (const auto& ch : cur->children) {
+            const Node* c = ch.get();
+            if (c && (c->type == NodeType::Element || !c->children.empty() || c->shadow_root)) {
+                stack.push_back(c);
+            }
+        }
     }
     return false;
 }
@@ -453,7 +475,7 @@ void detach_and_collect_ce_children(DomBridge* br, Node* n, std::vector<Node*>& 
     if (!br || !br->doc || !n || !br->has_custom_elements) return;
     if (!is_connected_node(br->doc->root.get(), n)) return;
     for (auto it = n->children.begin(); it != n->children.end(); ) {
-        if (subtree_has_custom_tag(it->get())) {
+        if (subtree_has_custom_tag(it->get(), br->doc)) {
             auto owned = std::move(*it);
             it = n->children.erase(it);
             owned->parent = nullptr;
@@ -1999,6 +2021,7 @@ constexpr const char* kWebApiPrelude = R"JS(
   const _markDefinedNative = G.__brwsr_mark_defined;
   const _markNodeDefinedNative = G.__brwsr_mark_node_defined;
   const _registerCeHooksNative = G.__brwsr_register_ce_hooks;
+  const _collectCeNodesNative = G.__brwsr_collect_ce_nodes;
   const _registerSlotHookNative = G.__brwsr_register_slot_hook;
   const _rawCreateElement = (G.document && typeof G.document.createElement === 'function') ? G.document.createElement : null;
   const _rawCreateElementNS = (G.document && typeof G.document.createElementNS === 'function') ? G.document.createElementNS : null;
@@ -2331,7 +2354,15 @@ constexpr const char* kWebApiPrelude = R"JS(
     get password() { const u = this._urlObj(); return u ? (u.password || '') : ''; }
     toString() { return this.href || ''; }
   }
-  class HTMLInputElement extends HTMLElement {}
+  class HTMLInputElement extends HTMLElement {
+    get files() {
+      if (!this._files) this._files = new G.FileList();
+      return this._files;
+    }
+    set files(v) {
+      if (v instanceof G.FileList) this._files = v;
+    }
+  }
   class HTMLButtonElement extends HTMLElement {}
   class HTMLImageElement extends HTMLElement {
     get src() {
@@ -3322,8 +3353,8 @@ constexpr const char* kWebApiPrelude = R"JS(
       this.imageSmoothingEnabled = true;
       this._op('init');
     }
-    _op(name, a, b, c, d, e, f, g, h) {
-      return typeof G.__brwsr_canvas_op === 'function' ? G.__brwsr_canvas_op(this.canvas, name, a, b, c, d, e, f, g, h) : undefined;
+    _op(name, a, b, c, d, e, f, g, h, i) {
+      return typeof G.__brwsr_canvas_op === 'function' ? G.__brwsr_canvas_op(this.canvas, name, a, b, c, d, e, f, g, h, i) : undefined;
     }
     get fillStyle() { return this._fillStyle; }
     set fillStyle(v) { this._fillStyle = v; this._op('fillStyle', v); }
@@ -3433,10 +3464,8 @@ constexpr const char* kWebApiPrelude = R"JS(
     drawImage(src, a, b, c, d, e, f, g, h) {
       if (!src) return;
       const target = (src && src.__brwsr_node) ? src.__brwsr_node : src;
-      const sw = src.naturalWidth || src.width || 0;
-      const sh = src.naturalHeight || src.height || 0;
-      if (arguments.length === 3) this._op('drawImage', target, 0, 0, sw, sh, +a || 0, +b || 0, sw, sh);
-      else if (arguments.length === 5) this._op('drawImage', target, 0, 0, sw, sh, +a || 0, +b || 0, +c || 0, +d || 0);
+      if (arguments.length === 3) this._op('drawImage', target, undefined, undefined, undefined, undefined, +a || 0, +b || 0, undefined, undefined);
+      else if (arguments.length === 5) this._op('drawImage', target, undefined, undefined, undefined, undefined, +a || 0, +b || 0, +c || 0, +d || 0);
       else if (arguments.length >= 9) this._op('drawImage', target, +a || 0, +b || 0, +c || 0, +d || 0, +e || 0, +f || 0, +g || 0, +h || 0);
     }
     createImageData(w, h) {
@@ -5522,6 +5551,30 @@ constexpr const char* kWebApiPrelude = R"JS(
   }
   function _upgradeSubtree(node, callConnected, onlyTag) {
     if (!node || typeof node !== 'object') return;
+    if (_ceDefs.size === 0) return;
+    const fixedCtor = onlyTag ? _ceDefs.get(onlyTag) : null;
+    if (onlyTag && !fixedCtor) return;
+    if (typeof _collectCeNodesNative === 'function') {
+      const nodes = _collectCeNodesNative(node, onlyTag || '');
+      if (Array.isArray(nodes)) {
+        for (let i = 0; i < nodes.length; i++) {
+          const el = nodes[i];
+          if (!el) continue;
+          const ctor = fixedCtor || _ceDefs.get(el.localName);
+          if (!ctor) continue;
+          if (!el.__brwsr_ce_upgraded) {
+            _upgradeCustomElement(el, ctor);
+          }
+          if (callConnected && el.isConnected && !el.__brwsr_ce_connected) {
+            el.__brwsr_ce_connected = true;
+            if (typeof el.connectedCallback === 'function') {
+              try { el.connectedCallback(); } catch (_) {}
+            }
+          }
+        }
+        return;
+      }
+    }
     if (node.nodeType === 1) {
       const tag = node.localName;
       if (tag && tag.indexOf('-') >= 0 && (!onlyTag || tag === onlyTag)) {
@@ -5554,6 +5607,22 @@ constexpr const char* kWebApiPrelude = R"JS(
   }
   function _disconnectSubtree(node) {
     if (!node || typeof node !== 'object') return;
+    if (_ceDefs.size === 0) return;
+    if (typeof _collectCeNodesNative === 'function') {
+      const nodes = _collectCeNodesNative(node, '');
+      if (Array.isArray(nodes)) {
+        for (let i = 0; i < nodes.length; i++) {
+          const el = nodes[i];
+          if (el && el.__brwsr_ce_connected) {
+            el.__brwsr_ce_connected = false;
+            if (typeof el.disconnectedCallback === 'function') {
+              try { el.disconnectedCallback(); } catch (_) {}
+            }
+          }
+        }
+        return;
+      }
+    }
     if (node.nodeType === 1) {
       if (node.__brwsr_ce_connected) {
         node.__brwsr_ce_connected = false;
@@ -8452,6 +8521,39 @@ constexpr const char* kWebApiPrelude = R"JS(
       this.lastModified = (opts && opts.lastModified) || Date.now();
     }
   }
+  class FileList {
+    constructor(items) {
+      let n = 0;
+      if (items && typeof items[Symbol.iterator] === 'function') {
+        for (const f of items) this[n++] = f;
+      } else if (items && typeof items.length === 'number') {
+        const len = items.length >>> 0;
+        for (let i = 0; i < len; i++) this[n++] = items[i];
+      }
+      Object.defineProperty(this, '_length', { value: n, writable: false, enumerable: false, configurable: true });
+    }
+    get length() { return this._length || 0; }
+    item(index) {
+      const i = Number(index) >>> 0;
+      return (i < this.length && this[i] !== undefined) ? this[i] : null;
+    }
+    [Symbol.iterator]() {
+      let i = 0;
+      const self = this;
+      const it = {
+        next() {
+          return i < self.length ? { value: self[i++], done: false } : { value: undefined, done: true };
+        }
+      };
+      it[Symbol.iterator] = function() { return it; };
+      return it;
+    }
+  }
+  if (typeof Symbol !== 'undefined' && Symbol.toStringTag) {
+    Object.defineProperty(FileList.prototype, Symbol.toStringTag, {
+      value: 'FileList', writable: false, enumerable: false, configurable: true
+    });
+  }
   class FormData {
     constructor() { this._e = []; }
     append(k, v) { this._e.push([String(k), String(v)]); }
@@ -9092,6 +9194,7 @@ constexpr const char* kWebApiPrelude = R"JS(
   G.Response = Response;
   G.Blob = Blob;
   G.File = File;
+  G.FileList = FileList;
   G.FormData = FormData;
   function _serializeBody(body, hdrs) {
     if (body === null || body === undefined) return '';
@@ -10939,7 +11042,7 @@ void install_native_dom_prototypes(DomBridge* b, JSObject* node_proto, JSObject*
                 if (!is_template && br->has_custom_elements) {
                     std::vector<Node*> new_ce;
                     for (const auto& ch : n->children) {
-                        if (subtree_has_custom_tag(ch.get())) new_ce.push_back(ch.get());
+                        if (subtree_has_custom_tag(ch.get(), br->doc)) new_ce.push_back(ch.get());
                     }
                     notify_ce_upgrade_list(br, r, new_ce, was_connected);
                 }
@@ -10998,7 +11101,7 @@ void install_native_dom_prototypes(DomBridge* b, JSObject* node_proto, JSObject*
             Node* enc_sr = find_enclosing_shadow_root(parent);
             bool slot_touched = enc_sr && subtree_has_slot(n);
             bool was_connected = is_connected_node(br->doc->root.get(), n);
-            bool old_has_ce = br->has_custom_elements && was_connected && subtree_has_custom_tag(n);
+            bool old_has_ce = br->has_custom_elements && was_connected && subtree_has_custom_tag(n, br->doc);
             auto tmp = br->doc->create_element("#document-fragment");
             parse_html_fragment(*br->doc, tmp.get(), r->toString(a[0]));
             if (enc_sr && !slot_touched && subtree_has_slot(tmp.get())) slot_touched = true;
@@ -11011,7 +11114,7 @@ void install_native_dom_prototypes(DomBridge* b, JSObject* node_proto, JSObject*
             std::vector<Node*> new_ce;
             if (br->has_custom_elements) {
                 for (const auto& ch : tmp->children) {
-                    if (subtree_has_custom_tag(ch.get())) new_ce.push_back(ch.get());
+                    if (subtree_has_custom_tag(ch.get(), br->doc)) new_ce.push_back(ch.get());
                 }
             }
             for (auto& ch : tmp->children) {
@@ -11565,9 +11668,9 @@ void install_native_dom_prototypes(DomBridge* b, JSObject* node_proto, JSObject*
         if (track_ce) {
             if (was_frag) {
                 for (const auto& ch : child->children) {
-                    if (subtree_has_custom_tag(ch.get())) inserted_ce.push_back(ch.get());
+                    if (subtree_has_custom_tag(ch.get(), br->doc)) inserted_ce.push_back(ch.get());
                 }
-            } else if (subtree_has_custom_tag(child)) {
+            } else if (subtree_has_custom_tag(child, br->doc)) {
                 inserted_ce.push_back(child);
             }
         }
@@ -11639,9 +11742,9 @@ void install_native_dom_prototypes(DomBridge* b, JSObject* node_proto, JSObject*
         if (track_ce) {
             if (was_frag) {
                 for (const auto& ch : child->children) {
-                    if (subtree_has_custom_tag(ch.get())) inserted_ce.push_back(ch.get());
+                    if (subtree_has_custom_tag(ch.get(), br->doc)) inserted_ce.push_back(ch.get());
                 }
-            } else if (subtree_has_custom_tag(child)) {
+            } else if (subtree_has_custom_tag(child, br->doc)) {
                 inserted_ce.push_back(child);
             }
         }
@@ -11703,7 +11806,7 @@ void install_native_dom_prototypes(DomBridge* b, JSObject* node_proto, JSObject*
             bool removed_slot = enc_sr && (subtree_has_slot(child) || (is_real_element(parent) && parent->tag == "slot"));
             bool was_connected_ce = br->has_custom_elements && br->doc &&
                                     is_connected_node(br->doc->root.get(), child) &&
-                                    subtree_has_custom_tag(child);
+                                    subtree_has_custom_tag(child, br->doc);
             if (auto owned = parent->remove_child(child)) {
                 uint32_t cid = owned->id;
                 br->detached_nodes[cid] = std::move(owned);
@@ -11745,15 +11848,15 @@ void install_native_dom_prototypes(DomBridge* b, JSObject* node_proto, JSObject*
         bool nw_has_slot = (old_nw_sr || enc_sr) && subtree_has_slot(nw);
         bool old_nw_slot_parent = old_nw_sr && old_nw_parent && is_real_element(old_nw_parent) && old_nw_parent->tag == "slot";
         bool old_has_slot = enc_sr && (subtree_has_slot(old) || (is_real_element(parent) && parent->tag == "slot"));
-        bool old_was_connected_ce = track_ce && is_connected_node(br->doc->root.get(), old) && subtree_has_custom_tag(old);
+        bool old_was_connected_ce = track_ce && is_connected_node(br->doc->root.get(), old) && subtree_has_custom_tag(old, br->doc);
         bool nw_was_connected = track_ce && !was_frag && is_connected_node(br->doc->root.get(), nw);
         std::vector<Node*> inserted_ce;
         if (track_ce) {
             if (was_frag) {
                 for (const auto& ch : nw->children) {
-                    if (subtree_has_custom_tag(ch.get())) inserted_ce.push_back(ch.get());
+                    if (subtree_has_custom_tag(ch.get(), br->doc)) inserted_ce.push_back(ch.get());
                 }
-            } else if (subtree_has_custom_tag(nw)) {
+            } else if (subtree_has_custom_tag(nw, br->doc)) {
                 inserted_ce.push_back(nw);
             }
         }
@@ -11793,7 +11896,7 @@ void install_native_dom_prototypes(DomBridge* b, JSObject* node_proto, JSObject*
             bool removed_slot = enc_sr && (subtree_has_slot(n) || (is_real_element(old_parent) && old_parent->tag == "slot"));
             bool was_connected_ce = br->has_custom_elements && br->doc &&
                                     is_connected_node(br->doc->root.get(), n) &&
-                                    subtree_has_custom_tag(n);
+                                    subtree_has_custom_tag(n, br->doc);
             if (auto owned = old_parent->remove_child(n)) {
                 uint32_t nid = owned->id;
                 br->detached_nodes[nid] = std::move(owned);
@@ -11817,7 +11920,7 @@ void install_native_dom_prototypes(DomBridge* b, JSObject* node_proto, JSObject*
         uint32_t nid = raw->id;
         br->detached_nodes[nid] = std::move(copy);
         JSVal res = wrap_node(br, raw);
-        if (br->has_custom_elements && !(n->is_element() && n->tag == "template") && subtree_has_custom_tag(raw)) {
+        if (br->has_custom_elements && !(n->is_element() && n->tag == "template") && subtree_has_custom_tag(raw, br->doc)) {
             GcFrame gf{r->gcTop, &res, 1};
             r->gcTop = &gf;
             notify_ce_upgrade(br, r, res, false);
@@ -12290,7 +12393,7 @@ void init_dom_bindings(DomBridge* b) {
         }
         Canvas2D& c = *slot;
         auto num = [&](u32 idx, float def = 0.0f) -> float {
-            return (idx < argc) ? static_cast<float>(toNumber(a[idx])) : def;
+            return (idx < argc && a[idx] != JS_UNDEF) ? static_cast<float>(toNumber(a[idx])) : def;
         };
         auto parse_style = [&](JSVal v, bool is_fill) {
             if (isTag(v, TAG_OBJ)) {
@@ -12385,8 +12488,33 @@ void init_dom_bindings(DomBridge* b) {
                 src_node = unwrap_node(r, inner);
             }
             if (src_node) sync_webgl_node(br, src_node);
+            if (src_node && (!src_node->media_image || !src_node->media_image->valid()) &&
+                src_node->is_element() && src_node->tag == "img" &&
+                br->image_loader && *br->image_loader) {
+                std::string_view raw_src = src_node->attr("src");
+                if (raw_src.empty()) raw_src = src_node->attr("data-resolved-src");
+                if (!raw_src.empty()) {
+                    int iw = 0, ih = 0;
+                    (*br->image_loader)(src_node, raw_src, iw, ih);
+                }
+            }
             if (src_node && src_node->media_image && src_node->media_image->valid()) {
-                c.draw_image(*src_node->media_image, num(3), num(4), num(5), num(6), num(7), num(8), num(9), num(10));
+                const float iw = static_cast<float>(src_node->media_image->width);
+                const float ih = static_cast<float>(src_node->media_image->height);
+                const float sx = (a[3] == JS_UNDEF) ? 0.0f : num(3);
+                const float sy = (a[4] == JS_UNDEF) ? 0.0f : num(4);
+                const float sw = (a[5] == JS_UNDEF) ? iw   : num(5);
+                const float sh = (a[6] == JS_UNDEF) ? ih   : num(6);
+                const float dx = num(7);
+                const float dy = num(8);
+                const float dw = (a[9] == JS_UNDEF)  ? iw   : num(9);
+                const float dh = (a[10] == JS_UNDEF) ? ih   : num(10);
+                if (src_node->media_image.get() == c.image().get()) {
+                    Image copy = *src_node->media_image;
+                    c.draw_image(copy, sx, sy, sw, sh, dx, dy, dw, dh);
+                } else {
+                    c.draw_image(*src_node->media_image, sx, sy, sw, sh, dx, dy, dw, dh);
+                }
                 mutated = true;
             }
         } else if (op == "getImageData" && argc >= 6) {
@@ -13481,18 +13609,6 @@ void init_dom_bindings(DomBridge* b) {
             br->has_custom_elements = true;
             std::string low = ascii_lower(r->toString(a[0]));
             br->doc->define_custom_element(low);
-            bool changed = false;
-            std::function<void(Node*)> walk = [&](Node* n) {
-                if (!n) return;
-                if (n->is_element() && n->tag == low && !n->custom_defined) {
-                    n->custom_defined = true;
-                    changed = true;
-                }
-                if (n->shadow_root) walk(n->shadow_root.get());
-                for (const auto& ch : n->children) walk(ch.get());
-            };
-            walk(br->doc->root.get());
-            if (changed) br->doc->mark_dirty();
         }
         return JS_UNDEF;
     }, "__brwsr_mark_defined");
@@ -13514,6 +13630,48 @@ void init_dom_bindings(DomBridge* b) {
         }
         return JS_UNDEF;
     }, "__brwsr_register_ce_hooks");
+    rt->globals[rt->internGlobal("__brwsr_collect_ce_nodes")] = make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        auto* br = get_bridge(r);
+        if (!br || br->detached || !br->doc || argc < 1) return JS_NULL;
+        Node* root = unwrap_node(r, a[0]);
+        if (!root) return JS_NULL;
+        std::string only_tag;
+        if (argc >= 2 && a[1] != JS_UNDEF && a[1] != JS_NULL) {
+            only_tag = ascii_lower(r->toString(a[1]));
+        }
+        std::vector<Node*> found;
+        std::vector<Node*> stack;
+        stack.push_back(root);
+        while (!stack.empty()) {
+            Node* cur = stack.back();
+            stack.pop_back();
+            if (is_real_element(cur)) {
+                if (!only_tag.empty()) {
+                    if (cur->tag == only_tag) found.push_back(cur);
+                } else {
+                    if (cur->tag.find('-') != std::string::npos) found.push_back(cur);
+                }
+            }
+            for (size_t i = cur->children.size(); i > 0; --i) {
+                Node* c = cur->children[i - 1].get();
+                if (c && (c->type == NodeType::Element || !c->children.empty() || c->shadow_root)) {
+                    stack.push_back(c);
+                }
+            }
+            if (cur->shadow_root) stack.push_back(cur->shadow_root.get());
+        }
+        if (found.empty()) return fromPtr(TAG_ARR, r->newArray(0));
+        JSArray* arr = r->newArray(static_cast<u32>(found.size()));
+        JSVal arr_val = fromPtr(TAG_ARR, arr);
+        GcFrame gf{r->gcTop, &arr_val, 1};
+        r->gcTop = &gf;
+        arr->flags |= ARR_HAS_HEAP;
+        for (size_t i = 0; i < found.size(); ++i) {
+            arr->data[i] = wrap_node(br, found[i]);
+        }
+        r->gcTop = gf.prev;
+        return arr_val;
+    }, "__brwsr_collect_ce_nodes");
     rt->globals[rt->internGlobal("__brwsr_register_slot_hook")] = make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
         auto* br = get_bridge(r);
         if (br && argc >= 1) br->slot_change_fn = a[0];

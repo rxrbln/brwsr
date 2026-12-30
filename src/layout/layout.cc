@@ -107,6 +107,13 @@ struct FloatRect {
     FloatMode side;
 };
 
+struct PendingOof {
+    LayoutBox*           parent_box = nullptr;
+    const Node*          node = nullptr;
+    const ComputedStyle* pseudo_style = nullptr;
+    uint32_t             pseudo_ord = 0;
+};
+
 struct LayoutCtx {
     const StyleMap&   styles;
     FontEngine&       fonts;
@@ -114,12 +121,27 @@ struct LayoutCtx {
     float             vw = 1280.0f;
     float             vh = 800.0f;
     float             root_font = 16.0f;
-    Rect              cur_abs_cb{0.0f, 0.0f, 1280.0f, 800.0f};
     std::unordered_map<const Node*, uint32_t> dom_order;
+    std::unordered_map<const Node*, uint32_t> dom_order_end;
+    std::vector<PendingOof>* cur_pending_abs = nullptr;
+    std::vector<PendingOof>* cur_pending_fixed = nullptr;
 
     uint32_t order_of(const Node* n) const {
         auto it = dom_order.find(n);
         return (it != dom_order.end()) ? it->second : 0u;
+    }
+
+    uint32_t end_order_of(const Node* n) const {
+        auto it = dom_order_end.find(n);
+        return (it != dom_order_end.end()) ? it->second : (order_of(n) + 1u);
+    }
+
+    static bool is_scroll_overflow(Overflow ov) {
+        return ov == Overflow::Hidden || ov == Overflow::Scroll || ov == Overflow::Auto;
+    }
+
+    static bool has_scroll_overflow(const ComputedStyle& st) {
+        return is_scroll_overflow(st.overflow_x) || is_scroll_overflow(st.overflow_y);
     }
 
     const ComputedStyle& style_of(const Node* n) const {
@@ -678,7 +700,7 @@ struct LayoutCtx {
         }
 
         const bool clip_ellipsis = parent.style.text_ellipsis &&
-            (parent.style.overflow_x != Overflow::Visible || parent.style.overflow != Overflow::Visible);
+            (parent.style.overflow_x != Overflow::Visible);
         const bool is_rtl = (parent.style.direction == Direction::Rtl);
 
         float y = start_y;
@@ -1332,6 +1354,8 @@ struct LayoutCtx {
             tb->style.opacity = 1.0f;
             tb->style.filter_invert = false;
             tb->style.overflow = Overflow::Visible;
+            tb->style.overflow_x = Overflow::Visible;
+            tb->style.overflow_y = Overflow::Visible;
             tb->style.translate_x = Length::px(0);
             tb->style.translate_y = Length::px(0);
             tb->style.scale_x = tb->style.scale_y = 1.0f;
@@ -1364,6 +1388,8 @@ struct LayoutCtx {
                 bool  has_def_basis = false;
                 AlignItems align = AlignItems::Stretch;
                 std::unique_ptr<LayoutBox> laid;
+                std::vector<PendingOof> pending_abs;
+                std::vector<PendingOof> pending_fixed;
             };
             std::vector<ColItem> citems;
             citems.reserve(items.size());
@@ -1417,8 +1443,14 @@ struct LayoutCtx {
                         // CSS Flexbox L1 §4.5 / §9.2: in an auto-height column container, `flex: 1`
                         // (`flex-basis: 0`) must not collapse visible content to 0px height.
                         if (content_h <= 0.0f && ci.grow > 0.0f && ci.raw_basis <= vpb + 0.5f &&
-                            cst.overflow == Overflow::Visible && cst.height.is_auto()) {
+                            !is_scroll_overflow(cst.overflow_y) && cst.height.is_auto()) {
+                            auto* saved_abs = cur_pending_abs;
+                            auto* saved_fix = cur_pending_fixed;
+                            cur_pending_abs = &ci.pending_abs;
+                            cur_pending_fixed = &ci.pending_fixed;
                             ci.laid = layout_element(n, content_w, content_h, 0.0f, 0.0f, ci.shrink_x);
+                            cur_pending_abs = saved_abs;
+                            cur_pending_fixed = saved_fix;
                             float nat_h = ci.laid ? ci.laid->border_box.h : 0.0f;
                             ci.raw_basis = std::max(ci.raw_basis, nat_h);
                             ci.min_h = std::max(ci.min_h, nat_h);
@@ -1426,10 +1458,16 @@ struct LayoutCtx {
                             ci.has_def_basis = false;
                         }
                     } else {
+                        auto* saved_abs = cur_pending_abs;
+                        auto* saved_fix = cur_pending_fixed;
+                        cur_pending_abs = &ci.pending_abs;
+                        cur_pending_fixed = &ci.pending_fixed;
                         ci.laid = layout_element(n, content_w, content_h, 0.0f, 0.0f, ci.shrink_x);
+                        cur_pending_abs = saved_abs;
+                        cur_pending_fixed = saved_fix;
                         ci.raw_basis = ci.laid ? ci.laid->border_box.h : 0.0f;
                         // CSS Flexbox L1 §4.5: automatic minimum size prevents crushing auto-sized visible content
-                        if (cst.overflow == Overflow::Visible && cst.height.is_auto() && cst.flex_basis.is_auto()) {
+                        if (!is_scroll_overflow(cst.overflow_y) && cst.height.is_auto() && cst.flex_basis.is_auto()) {
                             ci.min_h = std::max(ci.min_h, ci.raw_basis);
                             if (ci.max_h < ci.min_h) ci.max_h = ci.min_h;
                         }
@@ -1455,10 +1493,24 @@ struct LayoutCtx {
                 bool needs_forced = (content_h > 0.0f || ci.has_def_basis) &&
                                     (!ci.laid || std::fabs(target_h[i] - ci.laid->border_box.h) > 0.5f);
                 if (needs_forced) {
+                    ci.pending_abs.clear();
+                    ci.pending_fixed.clear();
+                    auto* saved_abs = cur_pending_abs;
+                    auto* saved_fix = cur_pending_fixed;
+                    cur_pending_abs = &ci.pending_abs;
+                    cur_pending_fixed = &ci.pending_fixed;
                     ci.laid = layout_element_impl(ci.node, content_w, content_h, 0.0f, 0.0f,
                                                   ci.shrink_x, -1.0f, nullptr, std::max(0.0f, target_h[i]));
+                    cur_pending_abs = saved_abs;
+                    cur_pending_fixed = saved_fix;
                 } else if (!ci.laid) {
+                    auto* saved_abs = cur_pending_abs;
+                    auto* saved_fix = cur_pending_fixed;
+                    cur_pending_abs = &ci.pending_abs;
+                    cur_pending_fixed = &ci.pending_fixed;
                     ci.laid = layout_element(ci.node, content_w, content_h, 0.0f, 0.0f, ci.shrink_x);
+                    cur_pending_abs = saved_abs;
+                    cur_pending_fixed = saved_fix;
                 }
             }
 
@@ -1509,6 +1561,10 @@ struct LayoutCtx {
                 offset_tree(*ci.laid, ix - ci.laid->border_box.x, iy - ci.laid->border_box.y);
                 y += mt + ci.laid->border_box.h + mb;
                 if (i + 1 < citems.size()) y += st.row_gap + extra_gap;
+                if (cur_pending_abs && !ci.pending_abs.empty())
+                    cur_pending_abs->insert(cur_pending_abs->end(), ci.pending_abs.begin(), ci.pending_abs.end());
+                if (cur_pending_fixed && !ci.pending_fixed.empty())
+                    cur_pending_fixed->insert(cur_pending_fixed->end(), ci.pending_fixed.begin(), ci.pending_fixed.end());
                 box.children.push_back(std::move(ci.laid));
             }
             box.content_box.h = std::max(used_h, y - content_y);
@@ -2168,87 +2224,136 @@ struct LayoutCtx {
         box.content_box.h = cur_y - content_y;
     }
 
-    void layout_out_of_flow(LayoutBox& box, const std::vector<const Node*>& out_of_flow) {
-        const float vert_pb = box.pad_t + box.pad_b + box.style.border_top + box.style.border_bottom;
-        const bool box_is_cb = (box.style.position != Position::Static);
-        const bool is_flex_parent = (box.style.display == Display::Flex || box.style.display == Display::InlineFlex);
-        const Rect abs_cb = box_is_cb
-            ? Rect{box.border_box.x, box.border_box.y, box.border_box.w, std::max(box.content_box.h + vert_pb, 1.0f)}
-            : cur_abs_cb;
-        for (const Node* oof : out_of_flow) {
-            const auto& ost = style_of(oof);
-            const bool is_fixed = (ost.position == Position::Fixed);
-            float ref_x = is_fixed ? 0.0f : abs_cb.x;
-            float ref_y = is_fixed ? 0.0f : abs_cb.y;
-            float ref_w = is_fixed ? vw : abs_cb.w;
-            float ref_h = is_fixed ? vh : std::max(abs_cb.h, 1.0f);
-            bool has_lr = !ost.left.is_auto() && !ost.right.is_auto() && ost.width.is_auto();
-            bool has_tb = !ost.top.is_auto() && !ost.bottom.is_auto() && ost.height.is_auto();
-            float target_w = ref_w;
-            if (has_lr) target_w = std::max(0.0f, ref_w - len(ost.left, ref_w, ost.font_size) - len(ost.right, ref_w, ost.font_size));
-            float target_h = ref_h;
-            if (has_tb) target_h = std::max(0.0f, ref_h - len(ost.top, ref_h, ost.font_size) - len(ost.bottom, ref_h, ost.font_size));
-            auto ob = layout_element_impl(oof, ref_w, has_tb ? target_h : ref_h,
-                                          ref_x, ref_y, !has_lr && ost.width.is_auto(),
-                                          has_lr ? target_w : -1.0f, nullptr,
-                                          has_tb ? target_h : -1.0f);
-            if (!ob) continue;
-            float nx = ob->border_box.x, ny = ob->border_box.y;
+    // CSS 2.1 §10.1 & §10.6.4: resolve deferred out-of-flow boxes against their true finalized
+    // containing block (nearest positioned ancestor's padding box for `absolute`, viewport for `fixed`),
+    // attaching each box to its DOM parent in exact document tree order.
+    void resolve_pending_oof(std::vector<PendingOof>& items, const Rect& cb_rect, bool is_fixed_pass) {
+        std::vector<LayoutBox*> touched;
+        for (size_t idx = 0; idx < items.size(); ++idx) {
+            const PendingOof item = items[idx]; // copy by value: layout may append to `items`
+            if (!item.parent_box) continue;
+            const float ref_x = is_fixed_pass ? 0.0f : cb_rect.x;
+            const float ref_y = is_fixed_pass ? 0.0f : cb_rect.y;
+            const float ref_w = is_fixed_pass ? vw : std::max(cb_rect.w, 0.0f);
+            const float ref_h = is_fixed_pass ? vh : std::max(cb_rect.h, 0.0f);
 
-            // CSS Flexbox L1 §4.1: Static position of an absolutely-positioned child of a flex container
-            // respects justify-content (main axis) and align-items / align-self (cross axis) when insets are auto.
-            const bool auto_x = ost.left.is_auto() && ost.right.is_auto();
-            const bool auto_y = ost.top.is_auto() && ost.bottom.is_auto();
-            if (!is_fixed && is_flex_parent && (auto_x || auto_y)) {
-                const bool is_row = (box.style.flex_dir == FlexDir::Row || box.style.flex_dir == FlexDir::RowReverse);
-                const bool reversed = (box.style.flex_dir == FlexDir::RowReverse || box.style.flex_dir == FlexDir::ColumnReverse);
-                const float ow = ob->border_box.w + ob->mar_l + ob->mar_r;
-                const float oh = ob->border_box.h + ob->mar_t + ob->mar_b;
-                const float main_avail = is_row ? box.content_box.w : box.content_box.h;
-                const float cross_avail = is_row ? box.content_box.h : box.content_box.w;
-                const float main_size = is_row ? ow : oh;
-                const float cross_size = is_row ? oh : ow;
-
-                JustifyContent jc = box.style.justify_content;
-                if (reversed) {
-                    if (jc == JustifyContent::FlexStart || jc == JustifyContent::SpaceBetween) jc = JustifyContent::FlexEnd;
-                    else if (jc == JustifyContent::FlexEnd) jc = JustifyContent::FlexStart;
+            std::unique_ptr<LayoutBox> ob;
+            if (item.pseudo_style) {
+                const ComputedStyle& pst = *item.pseudo_style;
+                float tw = ref_w;
+                if (!pst.left.is_auto() && !pst.right.is_auto() && pst.width.is_auto())
+                    tw = std::max(0.0f, ref_w - len(pst.left, ref_w, pst.font_size) - len(pst.right, ref_w, pst.font_size));
+                ob = layout_pseudo_box(item.parent_box->node, pst, tw, ref_h, ref_x, ref_y, item.pseudo_ord);
+                if (!ob) continue;
+                if (!pst.top.is_auto() && !pst.bottom.is_auto() && pst.height.is_auto()) {
+                    float th = std::max(0.0f, ref_h - len(pst.top, ref_h, pst.font_size) - len(pst.bottom, ref_h, pst.font_size));
+                    float vpb = ob->pad_t + ob->pad_b + pst.border_top + pst.border_bottom;
+                    ob->border_box.h = th;
+                    ob->content_box.h = std::max(0.0f, th - vpb);
                 }
-                float main_off = 0.0f;
-                if (jc == JustifyContent::Center || jc == JustifyContent::SpaceAround || jc == JustifyContent::SpaceEvenly)
-                    main_off = (main_avail - main_size) * 0.5f;
-                else if (jc == JustifyContent::FlexEnd)
-                    main_off = main_avail - main_size;
+                float nx = ob->border_box.x, ny = ob->border_box.y;
+                if (!pst.left.is_auto() && !pst.right.is_auto() && pst.margin.left.is_auto() && pst.margin.right.is_auto()) {
+                    float lpx = len(pst.left, ref_w, pst.font_size);
+                    float rpx = len(pst.right, ref_w, pst.font_size);
+                    nx = ref_x + lpx + std::max(0.0f, (ref_w - lpx - rpx - ob->border_box.w) * 0.5f);
+                } else if (!pst.left.is_auto()) {
+                    nx = ref_x + len(pst.left, ref_w, pst.font_size) + ob->mar_l;
+                } else if (!pst.right.is_auto()) {
+                    nx = ref_x + ref_w - len(pst.right, ref_w, pst.font_size) - ob->border_box.w - ob->mar_r;
+                }
+                if (!pst.top.is_auto() && !pst.bottom.is_auto() && pst.margin.top.is_auto() && pst.margin.bottom.is_auto()) {
+                    float tpx = len(pst.top, ref_h, pst.font_size);
+                    float bpx = len(pst.bottom, ref_h, pst.font_size);
+                    ny = ref_y + tpx + std::max(0.0f, (ref_h - tpx - bpx - ob->border_box.h) * 0.5f);
+                } else if (!pst.top.is_auto()) {
+                    ny = ref_y + len(pst.top, ref_h, pst.font_size) + ob->mar_t;
+                } else if (!pst.bottom.is_auto()) {
+                    ny = ref_y + ref_h - len(pst.bottom, ref_h, pst.font_size) - ob->border_box.h - ob->mar_b;
+                }
+                offset_tree(*ob, nx - ob->border_box.x, ny - ob->border_box.y);
+            } else {
+                const auto& ost = style_of(item.node);
+                bool has_lr = !ost.left.is_auto() && !ost.right.is_auto() && ost.width.is_auto();
+                bool has_tb = !ost.top.is_auto() && !ost.bottom.is_auto() && ost.height.is_auto();
+                float target_w = ref_w;
+                if (has_lr) target_w = std::max(0.0f, ref_w - len(ost.left, ref_w, ost.font_size) - len(ost.right, ref_w, ost.font_size));
+                float target_h = ref_h;
+                if (has_tb) target_h = std::max(0.0f, ref_h - len(ost.top, ref_h, ost.font_size) - len(ost.bottom, ref_h, ost.font_size));
+                ob = layout_element_impl(item.node, ref_w, has_tb ? target_h : ref_h,
+                                         ref_x, ref_y, !has_lr && ost.width.is_auto(),
+                                         has_lr ? target_w : -1.0f, nullptr,
+                                         has_tb ? target_h : -1.0f);
+                if (!ob) continue;
+                float nx = ob->border_box.x, ny = ob->border_box.y;
 
-                AlignItems al = (ost.align_self != AlignItems::Auto) ? ost.align_self : box.style.align_items;
-                float cross_off = 0.0f;
-                if (al == AlignItems::Center) cross_off = (cross_avail - cross_size) * 0.5f;
-                else if (al == AlignItems::FlexEnd) cross_off = cross_avail - cross_size;
+                // CSS Flexbox L1 §4.1: Static position of an absolutely-positioned child of a flex container
+                // respects justify-content (main axis) and align-items / align-self (cross axis) when insets are auto.
+                const LayoutBox& pbox = *item.parent_box;
+                const bool is_flex_parent = (pbox.style.display == Display::Flex || pbox.style.display == Display::InlineFlex);
+                const bool auto_x = ost.left.is_auto() && ost.right.is_auto();
+                const bool auto_y = ost.top.is_auto() && ost.bottom.is_auto();
+                if (!is_fixed_pass && is_flex_parent && (auto_x || auto_y)) {
+                    const bool is_row = (pbox.style.flex_dir == FlexDir::Row || pbox.style.flex_dir == FlexDir::RowReverse);
+                    const bool reversed = (pbox.style.flex_dir == FlexDir::RowReverse || pbox.style.flex_dir == FlexDir::ColumnReverse);
+                    const float ow = ob->border_box.w + ob->mar_l + ob->mar_r;
+                    const float oh = ob->border_box.h + ob->mar_t + ob->mar_b;
+                    const float main_avail = is_row ? pbox.content_box.w : pbox.content_box.h;
+                    const float cross_avail = is_row ? pbox.content_box.h : pbox.content_box.w;
+                    const float main_size = is_row ? ow : oh;
+                    const float cross_size = is_row ? oh : ow;
 
-                if (auto_x) nx = box.content_box.x + (is_row ? main_off : cross_off) + ob->mar_l;
-                if (auto_y) ny = box.content_box.y + (is_row ? cross_off : main_off) + ob->mar_t;
+                    JustifyContent jc = pbox.style.justify_content;
+                    if (reversed) {
+                        if (jc == JustifyContent::FlexStart || jc == JustifyContent::SpaceBetween) jc = JustifyContent::FlexEnd;
+                        else if (jc == JustifyContent::FlexEnd) jc = JustifyContent::FlexStart;
+                    }
+                    float main_off = 0.0f;
+                    if (jc == JustifyContent::Center || jc == JustifyContent::SpaceAround || jc == JustifyContent::SpaceEvenly)
+                        main_off = (main_avail - main_size) * 0.5f;
+                    else if (jc == JustifyContent::FlexEnd)
+                        main_off = main_avail - main_size;
+
+                    AlignItems al = (ost.align_self != AlignItems::Auto) ? ost.align_self : pbox.style.align_items;
+                    float cross_off = 0.0f;
+                    if (al == AlignItems::Center) cross_off = (cross_avail - cross_size) * 0.5f;
+                    else if (al == AlignItems::FlexEnd) cross_off = cross_avail - cross_size;
+
+                    if (auto_x) nx = pbox.content_box.x + (is_row ? main_off : cross_off) + ob->mar_l;
+                    if (auto_y) ny = pbox.content_box.y + (is_row ? cross_off : main_off) + ob->mar_t;
+                }
+
+                if (!ost.left.is_auto() && !ost.right.is_auto() && ost.margin.left.is_auto() && ost.margin.right.is_auto()) {
+                    float lpx = len(ost.left, ref_w, ost.font_size);
+                    float rpx = len(ost.right, ref_w, ost.font_size);
+                    nx = ref_x + lpx + std::max(0.0f, (ref_w - lpx - rpx - ob->border_box.w) * 0.5f);
+                } else if (!ost.left.is_auto()) {
+                    nx = ref_x + len(ost.left, ref_w, ost.font_size) + ob->mar_l;
+                } else if (!ost.right.is_auto()) {
+                    nx = ref_x + ref_w - len(ost.right, ref_w, ost.font_size) - ob->border_box.w - ob->mar_r;
+                }
+                if (!ost.top.is_auto() && !ost.bottom.is_auto() && ost.margin.top.is_auto() && ost.margin.bottom.is_auto()) {
+                    float tpx = len(ost.top, ref_h, ost.font_size);
+                    float bpx = len(ost.bottom, ref_h, ost.font_size);
+                    ny = ref_y + tpx + std::max(0.0f, (ref_h - tpx - bpx - ob->border_box.h) * 0.5f);
+                } else if (!ost.top.is_auto()) {
+                    ny = ref_y + len(ost.top, ref_h, ost.font_size) + ob->mar_t;
+                } else if (!ost.bottom.is_auto()) {
+                    ny = ref_y + ref_h - len(ost.bottom, ref_h, ost.font_size) - ob->border_box.h - ob->mar_b;
+                }
+                offset_tree(*ob, nx - ob->border_box.x, ny - ob->border_box.y);
             }
 
-            if (!ost.left.is_auto() && !ost.right.is_auto() && ost.margin.left.is_auto() && ost.margin.right.is_auto()) {
-                float lpx = len(ost.left, ref_w, ost.font_size);
-                float rpx = len(ost.right, ref_w, ost.font_size);
-                nx = ref_x + lpx + std::max(0.0f, (ref_w - lpx - rpx - ob->border_box.w) * 0.5f);
-            } else if (!ost.left.is_auto()) {
-                nx = ref_x + len(ost.left, ref_w, ost.font_size) + ob->mar_l;
-            } else if (!ost.right.is_auto()) {
-                nx = ref_x + ref_w - len(ost.right, ref_w, ost.font_size) - ob->border_box.w - ob->mar_r;
+            item.parent_box->children.push_back(std::move(ob));
+            if (std::find(touched.begin(), touched.end(), item.parent_box) == touched.end())
+                touched.push_back(item.parent_box);
+        }
+        for (LayoutBox* p : touched) {
+            if (p->children.size() > 1) {
+                std::stable_sort(p->children.begin(), p->children.end(),
+                                 [](const std::unique_ptr<LayoutBox>& a, const std::unique_ptr<LayoutBox>& b) {
+                                     return a->dom_order < b->dom_order;
+                                 });
             }
-            if (!ost.top.is_auto() && !ost.bottom.is_auto() && ost.margin.top.is_auto() && ost.margin.bottom.is_auto()) {
-                float tpx = len(ost.top, ref_h, ost.font_size);
-                float bpx = len(ost.bottom, ref_h, ost.font_size);
-                ny = ref_y + tpx + std::max(0.0f, (ref_h - tpx - bpx - ob->border_box.h) * 0.5f);
-            } else if (!ost.top.is_auto()) {
-                ny = ref_y + len(ost.top, ref_h, ost.font_size) + ob->mar_t;
-            } else if (!ost.bottom.is_auto()) {
-                ny = ref_y + ref_h - len(ost.bottom, ref_h, ost.font_size) - ob->border_box.h - ob->mar_b;
-            }
-            offset_tree(*ob, nx - ob->border_box.x, ny - ob->border_box.y);
-            box.children.push_back(std::move(ob));
         }
     }
 
@@ -2280,7 +2385,7 @@ struct LayoutCtx {
         if (!pst.width.is_auto() && !pst.width.is_intrinsic()) {
             float w = len(pst.width, containing_w, pst.font_size);
             bw = (pst.box_sizing == BoxSizing::BorderBox) ? w : (w + hpb);
-        } else if (is_block_level(pst.display)) {
+        } else if (is_block_level(pst.display) || (is_out_of_flow(pst) && !pst.left.is_auto() && !pst.right.is_auto())) {
             bw = std::max(0.0f, containing_w - pb->mar_l - pb->mar_r);
         } else if (!pst.content.empty()) {
             bw = fonts.measure_text(pst.content, pst.font_family, pst.font_size, pst.font_weight, pst.font_italic) + hpb;
@@ -2442,12 +2547,11 @@ struct LayoutCtx {
 
         // CSS 2.1 §10.1: any positioned element establishes the absolute containing block for
         // all positioned descendants (including grandchildren nested inside static children).
-        Rect saved_abs_cb = cur_abs_cb;
-        if (st.position != Position::Static) {
-            float cb_h = (forced_border_h >= 0.0f) ? forced_border_h
-                       : ((child_ch >= 0.0f) ? (child_ch + vert_pb) : cur_abs_cb.h);
-            cur_abs_cb = {bx, by, border_w, cb_h};
-        }
+        // Defer their layout until THIS containing block's final dimensions are known.
+        const bool is_abs_cb = (st.position != Position::Static);
+        std::vector<PendingOof> local_pending_abs;
+        std::vector<PendingOof>* saved_pending_abs = cur_pending_abs;
+        if (is_abs_cb) cur_pending_abs = &local_pending_abs;
 
         std::vector<const Node*> deferred_out_of_flow;
         if (node->is_element() && node->tag == "svg") {
@@ -2766,8 +2870,8 @@ struct LayoutCtx {
                         float lx = content_x, rx = content_x + content_w;
                         active_bounds(cur_y + pending_mar(), lx, rx);
                         bool has_active_float = (lx > content_x || rx < content_x + content_w);
-                        float bw_avail = (has_active_float && cst.overflow != Overflow::Visible) ? std::max(40.0f, rx - lx) : content_w;
-                        float bx_start = (has_active_float && cst.overflow != Overflow::Visible) ? lx : content_x;
+                        float bw_avail = (has_active_float && has_scroll_overflow(cst)) ? std::max(40.0f, rx - lx) : content_w;
+                        float bx_start = (has_active_float && has_scroll_overflow(cst)) ? lx : content_x;
                         float child_fbot = cur_y;
                         auto cbox = layout_element_impl(ch, bw_avail, child_ch, bx_start, cur_y, false, -1.0f, &child_fbot);
                         if (cbox) {
@@ -2805,7 +2909,7 @@ struct LayoutCtx {
             flush_inlines();
 
             if (st.after_style && !is_out_of_flow(*st.after_style) && is_block_level(st.after_style->display)) {
-                if (auto pb = layout_pseudo_box(node, *st.after_style, content_w, child_ch, content_x, cur_y, box->dom_order + 1u)) {
+                if (auto pb = layout_pseudo_box(node, *st.after_style, content_w, child_ch, content_x, cur_y, end_order_of(node))) {
                     float coll_pos = has_prev_mar ? std::max(prev_pos_mar, std::max(0.0f, pb->mar_t)) : std::max(0.0f, pb->mar_t);
                     float coll_neg = has_prev_mar ? std::min(prev_neg_mar, std::min(0.0f, pb->mar_t)) : std::min(0.0f, pb->mar_t);
                     float collapsed_gap = coll_pos + coll_neg;
@@ -2823,7 +2927,7 @@ struct LayoutCtx {
             // Contain floats in BFC roots / clearfix containers, otherwise propagate float extent to parent
             float max_float_y = std::max(cur_y, protruding_float_y);
             for (const auto& fl : floats) max_float_y = std::max(max_float_y, fl.y + fl.h);
-            bool establishes_bfc = st.has_clearfix || st.overflow != Overflow::Visible ||
+            bool establishes_bfc = st.has_clearfix || has_scroll_overflow(st) ||
                                    st.float_mode != FloatMode::None || st.display == Display::InlineBlock ||
                                    node->tag == "body" || node->tag == "html" || node->tag == "header" ||
                                    node->tag == "nav" || node->tag == "ul" || node->tag == "footer";
@@ -2858,42 +2962,41 @@ struct LayoutCtx {
 
         box->border_box.h = box->content_box.h + vert_pb;
 
-        // Lay out absolute/fixed children AFTER own height/min-height/max-height are finalized (CSS 2.1 §10.1)
-        if (!deferred_out_of_flow.empty()) {
-            if (st.position != Position::Static) cur_abs_cb = box->border_box;
-            layout_out_of_flow(*box, deferred_out_of_flow);
-        }
-        cur_abs_cb = saved_abs_cb;
-
-        // Out-of-flow ::before / ::after pseudo-elements
-        auto place_oof_pseudo = [&](const std::shared_ptr<ComputedStyle>& pst, uint32_t ord) {
-            if (!pst || !is_out_of_flow(*pst) || !pst->has_content) return;
-            const bool is_fixed = (pst->position == Position::Fixed);
-            float ref_x = is_fixed ? 0.0f : box->border_box.x;
-            float ref_y = is_fixed ? 0.0f : box->border_box.y;
-            float ref_w = is_fixed ? vw : box->border_box.w;
-            float ref_h = is_fixed ? vh : std::max(box->border_box.h, 1.0f);
-            float tw = ref_w;
-            if (!pst->left.is_auto() && !pst->right.is_auto() && pst->width.is_auto())
-                tw = std::max(0.0f, ref_w - len(pst->left, ref_w, pst->font_size) - len(pst->right, ref_w, pst->font_size));
-            auto pb = layout_pseudo_box(node, *pst, tw, ref_h, ref_x, ref_y, ord);
-            if (!pb) return;
-            if (!pst->top.is_auto() && !pst->bottom.is_auto() && pst->height.is_auto()) {
-                float th = std::max(0.0f, ref_h - len(pst->top, ref_h, pst->font_size) - len(pst->bottom, ref_h, pst->font_size));
-                float vpb = pb->pad_t + pb->pad_b + pst->border_top + pst->border_bottom;
-                pb->border_box.h = th;
-                pb->content_box.h = std::max(0.0f, th - vpb);
+        // Enqueue direct out-of-flow children and ::before/::after pseudo-elements into their
+        // true containing block's pending list (this box if positioned, else nearest positioned ancestor).
+        for (const Node* oof : deferred_out_of_flow) {
+            const auto& ost = style_of(oof);
+            PendingOof entry{box.get(), oof, nullptr, 0u};
+            if (ost.position == Position::Fixed) {
+                if (cur_pending_fixed) cur_pending_fixed->push_back(entry);
+            } else {
+                if (cur_pending_abs) cur_pending_abs->push_back(entry);
             }
-            float nx = pb->border_box.x, ny = pb->border_box.y;
-            if (!pst->left.is_auto()) nx = ref_x + len(pst->left, ref_w, pst->font_size) + pb->mar_l;
-            else if (!pst->right.is_auto()) nx = ref_x + ref_w - len(pst->right, ref_w, pst->font_size) - pb->border_box.w - pb->mar_r;
-            if (!pst->top.is_auto()) ny = ref_y + len(pst->top, ref_h, pst->font_size) + pb->mar_t;
-            else if (!pst->bottom.is_auto()) ny = ref_y + ref_h - len(pst->bottom, ref_h, pst->font_size) - pb->border_box.h - pb->mar_b;
-            offset_tree(*pb, nx - pb->border_box.x, ny - pb->border_box.y);
-            box->children.push_back(std::move(pb));
+        }
+        auto enqueue_oof_pseudo = [&](const std::shared_ptr<ComputedStyle>& pst, uint32_t ord) {
+            if (!pst || !is_out_of_flow(*pst) || !pst->has_content) return;
+            PendingOof entry{box.get(), nullptr, pst.get(), ord};
+            if (pst->position == Position::Fixed) {
+                if (cur_pending_fixed) cur_pending_fixed->push_back(entry);
+            } else {
+                if (cur_pending_abs) cur_pending_abs->push_back(entry);
+            }
         };
-        place_oof_pseudo(st.before_style, box->dom_order);
-        place_oof_pseudo(st.after_style, box->dom_order + 1u);
+        enqueue_oof_pseudo(st.before_style, box->dom_order);
+        enqueue_oof_pseudo(st.after_style, end_order_of(node));
+
+        cur_pending_abs = saved_pending_abs;
+        // Resolve all `position: absolute` descendants whose containing block is THIS box now that
+        // our final padding box (after height/min-height/max-height) is complete (CSS 2.1 §10.1).
+        if (is_abs_cb && !local_pending_abs.empty()) {
+            const Rect abs_cb{
+                box->border_box.x + st.border_left,
+                box->border_box.y + st.border_top,
+                std::max(0.0f, box->border_box.w - st.border_left - st.border_right),
+                std::max(0.0f, box->border_box.h - st.border_top - st.border_bottom)
+            };
+            resolve_pending_oof(local_pending_abs, abs_cb, false);
+        }
 
         if (st.position == Position::Relative) {
             float dx = 0.0f, dy = 0.0f;
@@ -2961,12 +3064,18 @@ const Node* LayoutBox::hit_test(float px, float py) const {
         px = ( m[3] * dx - m[2] * dy) * inv_det;
         py = (-m[1] * dx + m[0] * dy) * inv_det;
     }
-    // Respect overflow clipping: descendants outside a clipped container cannot receive pointer hits.
-    if (style.overflow != Overflow::Visible && !border_box.contains(px, py)) return nullptr;
+    // Respect per-axis overflow clipping (CSS Overflow L3 §3.1): descendants outside a clipped
+    // axis cannot receive pointer hits, while an unclipped axis (e.g. overflow-x: clip; overflow-y: visible) stays open.
+    const bool fallback_both = (style.overflow_x == Overflow::Visible && style.overflow_y == Overflow::Visible &&
+                                style.overflow != Overflow::Visible);
+    const bool clip_x = fallback_both || (style.overflow_x != Overflow::Visible);
+    const bool clip_y = fallback_both || (style.overflow_y != Overflow::Visible);
+    if (clip_x && (px < border_box.x || px > border_box.x + border_box.w)) return nullptr;
+    if (clip_y && (py < border_box.y || py > border_box.y + border_box.h)) return nullptr;
 
     // Test children in reverse CSS stacking/paint order:
     // highest z-index positioned boxes first, then non-positioned, then negative z-index,
-    // breaking ties by reverse DOM/child order (later painted on top).
+    // breaking ties by reverse order-modified document order (later painted on top).
     auto layer_rank = [](const LayoutBox* b) -> int {
         const bool pos = (b->style.position != Position::Static);
         if (pos && !b->style.z_index_auto) {
@@ -2974,6 +3083,8 @@ const Node* LayoutBox::hit_test(float px, float py) const {
         }
         return pos ? 1 : 0;
     };
+    const bool pfg = (style.display == Display::Flex || style.display == Display::InlineFlex ||
+                      style.display == Display::Grid || style.display == Display::InlineGrid);
     std::vector<size_t> order(children.size());
     for (size_t i = 0; i < children.size(); ++i) order[i] = i;
     std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) {
@@ -2984,6 +3095,12 @@ const Node* LayoutBox::hit_test(float px, float py) const {
         if (ra == 2 || ra == -1) {
             if (ba->style.z_index != bb->style.z_index) return ba->style.z_index > bb->style.z_index;
         }
+        if (pfg) {
+            int oa = (ba->style.position == Position::Absolute || ba->style.position == Position::Fixed) ? 0 : ba->style.order;
+            int ob = (bb->style.position == Position::Absolute || bb->style.position == Position::Fixed) ? 0 : bb->style.order;
+            if (oa != ob) return oa > ob;
+        }
+        if (ba->dom_order != bb->dom_order) return ba->dom_order > bb->dom_order;
         return a > b;
     });
     for (size_t idx : order) {
@@ -3013,19 +3130,21 @@ std::unique_ptr<LayoutBox> compute_layout(const Document& doc,
                                           const ImageCache& images,
                                           float viewport_w,
                                           float viewport_h) {
-    LayoutCtx ctx{styles, fonts, images, viewport_w, viewport_h, 16.0f, Rect{0.0f, 0.0f, viewport_w, viewport_h}, {}};
+    std::vector<PendingOof> root_pending_abs;
+    std::vector<PendingOof> root_pending_fixed;
+    LayoutCtx ctx{styles, fonts, images, viewport_w, viewport_h, 16.0f, {}, {}, &root_pending_abs, &root_pending_fixed};
     Node* root_elem = doc.document_element();
     if (!root_elem) return nullptr;
 
     uint32_t next_ord = 1;
     std::function<void(const Node*)> assign_order = [&](const Node* n) {
         if (!n) return;
-        ctx.dom_order[n] = next_ord;
-        next_ord += 2;
+        ctx.dom_order[n] = next_ord++;
         if (n->shadow_root) {
             for (const auto& ch : n->shadow_root->children) assign_order(ch.get());
         }
         for (const auto& ch : n->children) assign_order(ch.get());
+        ctx.dom_order_end[n] = next_ord++;
     };
     assign_order(root_elem);
 
@@ -3036,6 +3155,9 @@ std::unique_ptr<LayoutBox> compute_layout(const Document& doc,
             root_box->border_box.h = viewport_h;
             root_box->content_box.h = std::max(root_box->content_box.h, viewport_h);
         }
+        const Rect icb{0.0f, 0.0f, viewport_w, viewport_h};
+        if (!root_pending_abs.empty()) ctx.resolve_pending_oof(root_pending_abs, icb, false);
+        if (!root_pending_fixed.empty()) ctx.resolve_pending_oof(root_pending_fixed, icb, true);
         ctx.apply_transforms(*root_box);
         ctx.compute_sticky_bounds(*root_box, nullptr);
     }
