@@ -740,18 +740,67 @@ struct LayoutCtx {
         return y - start_y;
     }
 
-    float clamp_intrinsic_w(const ComputedStyle& st, float w, float pad, float max_w) const {
+    float clamp_intrinsic_w(const ComputedStyle& st, float w, float pad, float max_w, bool unconstrained = false) const {
         if (!st.max_width.is_auto() && !st.max_width.is_intrinsic()) {
-            float mw = len(st.max_width, max_w, st.font_size);
-            if (st.box_sizing == BoxSizing::ContentBox) mw += pad;
-            w = std::min(w, mw);
+            if (!unconstrained || (st.max_width.unit != Length::Unit::Percent && st.max_width.unit != Length::Unit::Calc)) {
+                float mw = len(st.max_width, max_w, st.font_size);
+                if (st.box_sizing == BoxSizing::ContentBox) mw += pad;
+                w = std::min(w, mw);
+            }
         }
         if (!st.min_width.is_auto() && !st.min_width.is_intrinsic()) {
-            float mw = len(st.min_width, max_w, st.font_size);
-            if (st.box_sizing == BoxSizing::ContentBox) mw += pad;
-            w = std::max(w, mw);
+            if (!unconstrained || (st.min_width.unit != Length::Unit::Percent && st.min_width.unit != Length::Unit::Calc)) {
+                float mw = len(st.min_width, max_w, st.font_size);
+                if (st.box_sizing == BoxSizing::ContentBox) mw += pad;
+                w = std::max(w, mw);
+            }
         }
-        return std::clamp(w, 0.0f, std::max(0.0f, max_w));
+        return unconstrained ? std::max(0.0f, w) : std::clamp(w, 0.0f, std::max(0.0f, max_w));
+    }
+
+    // CSS Grid L1 §8.3: resolve start/end grid lines (including negative lines and `span N`)
+    static void resolve_grid_axis(const GridLine& gs, const GridLine& ge, int explicit_tracks,
+                                  int& out_start, int& out_span) {
+        auto resolve_line = [explicit_tracks](int line) -> int {
+            if (line > 0) return line;
+            return std::max(1, explicit_tracks + 2 + line);
+        };
+        out_start = 0;
+        out_span = 1;
+        if (gs.is_line() && ge.is_line()) {
+            int s = resolve_line(gs.line);
+            int e = resolve_line(ge.line);
+            if (e < s) std::swap(s, e);
+            out_start = s;
+            out_span = std::max(1, e - s);
+        } else if (gs.is_line() && ge.is_span()) {
+            out_start = resolve_line(gs.line);
+            out_span = std::max(1, ge.span);
+        } else if (gs.is_line()) {
+            out_start = resolve_line(gs.line);
+            out_span = 1;
+        } else if (gs.is_span() && ge.is_line()) {
+            int e = resolve_line(ge.line);
+            int sp = std::max(1, gs.span);
+            int s = e - sp;
+            if (s < 1) {
+                out_start = 1;
+                out_span = std::max(1, e - 1);
+            } else {
+                out_start = s;
+                out_span = sp;
+            }
+        } else if (ge.is_line()) {
+            int e = resolve_line(ge.line);
+            out_start = std::max(1, e - 1);
+            out_span = 1;
+        } else if (gs.is_span()) {
+            out_start = 0;
+            out_span = std::max(1, gs.span);
+        } else if (ge.is_span()) {
+            out_start = 0;
+            out_span = std::max(1, ge.span);
+        }
     }
 
     float compute_min_content_width(const Node* node, float max_w, int depth = 0) {
@@ -844,7 +893,7 @@ struct LayoutCtx {
         return clamp_intrinsic_w(st, best + pad, pad, max_w);
     }
 
-    float compute_intrinsic_width(const Node* node, float max_w, int depth = 0) {
+    float compute_intrinsic_width(const Node* node, float max_w, int depth = 0, bool unconstrained = false) {
         if (!node || depth > 32) return 0.0f;
         max_w = std::max(0.0f, max_w);
         const auto& st = style_of(node);
@@ -853,9 +902,11 @@ struct LayoutCtx {
                     std::max(0.0f, len(st.padding.right, max_w, st.font_size)) +
                     st.border_left + st.border_right;
         if (!st.width.is_auto() && !st.width.is_intrinsic()) {
-            float w = len(st.width, max_w, st.font_size);
-            if (st.box_sizing == BoxSizing::ContentBox) w += pad;
-            return clamp_intrinsic_w(st, w, pad, max_w);
+            if (!unconstrained || (st.width.unit != Length::Unit::Percent && st.width.unit != Length::Unit::Calc)) {
+                float w = len(st.width, max_w, st.font_size);
+                if (st.box_sizing == BoxSizing::ContentBox) w += pad;
+                return clamp_intrinsic_w(st, w, pad, max_w, unconstrained);
+            }
         }
         if (node->is_element() && (node->tag == "img" || node->tag == "video" || node->tag == "canvas" || node->tag == "iframe")) {
             float iw = 0.0f, ih = 0.0f;
@@ -872,7 +923,8 @@ struct LayoutCtx {
                 float rh = len(st.height, 0.0f, st.font_size);
                 iw = rh * (iw / ih);
             }
-            return iw > 0.0f ? clamp_intrinsic_w(st, iw + pad, pad, max_w) : clamp_intrinsic_w(st, pad, pad, max_w);
+            return iw > 0.0f ? clamp_intrinsic_w(st, iw + pad, pad, max_w, unconstrained)
+                             : clamp_intrinsic_w(st, pad, pad, max_w, unconstrained);
         }
         if (node->is_element() && node->tag == "svg") {
             float sw = 0, sh = 0;
@@ -885,17 +937,17 @@ struct LayoutCtx {
                 // CSS Images L3 §5.3: viewBox-only SVG has aspect ratio only, no intrinsic px size
                 sw = std::min(sw, std::min(max_w, 300.0f));
             }
-            return clamp_intrinsic_w(st, sw + pad, pad, max_w);
+            return clamp_intrinsic_w(st, sw + pad, pad, max_w, unconstrained);
         }
         if (node->is_element() && (node->tag == "input" || node->tag == "select")) {
             std::string_view type = node->attr("type");
             if (node->tag == "input" && (ascii_ieq(type, "radio") || ascii_ieq(type, "checkbox")))
-                return clamp_intrinsic_w(st, 14.0f, 0.0f, max_w);
+                return clamp_intrinsic_w(st, 14.0f, 0.0f, max_w, unconstrained);
             if (node->tag == "input" && (ascii_ieq(type, "submit") || ascii_ieq(type, "button") || ascii_ieq(type, "reset"))) {
                 std::string_view label = node->has_attr("value") ? node->attr("value") : std::string_view("Submit");
-                return clamp_intrinsic_w(st, measure_text_spaced(label, st) + pad + 8.0f, pad, max_w);
+                return clamp_intrinsic_w(st, measure_text_spaced(label, st) + pad + 8.0f, pad, max_w, unconstrained);
             }
-            return clamp_intrinsic_w(st, 140.0f, pad, max_w);
+            return clamp_intrinsic_w(st, 140.0f, pad, max_w, unconstrained);
         }
 
         const float inner_max = std::max(0.0f, max_w - pad);
@@ -919,7 +971,8 @@ struct LayoutCtx {
                     if (kst.display == Display::None || kst.visually_hidden) continue;
                     float kmar = (kst.margin.left.is_auto() ? 0.0f : std::max(0.0f, len(kst.margin.left, inner_max, kst.font_size))) +
                                  (kst.margin.right.is_auto() ? 0.0f : std::max(0.0f, len(kst.margin.right, inner_max, kst.font_size)));
-                    float kiw = compute_intrinsic_width(k, inner_max, depth + 1);
+                    bool child_unc = unconstrained || (is_row && kst.flex_shrink <= 0.0f);
+                    float kiw = compute_intrinsic_width(k, inner_max, depth + 1, child_unc);
                     if (is_row && !kst.flex_basis.is_auto() && !kst.flex_basis.is_intrinsic() &&
                         kst.flex_basis.unit != Length::Unit::Percent && kst.flex_basis.unit != Length::Unit::Calc) {
                         float khpb = std::max(0.0f, len(kst.padding.left, inner_max, kst.font_size)) +
@@ -927,7 +980,7 @@ struct LayoutCtx {
                                      kst.border_left + kst.border_right;
                         float fb = len(kst.flex_basis, inner_max, kst.font_size);
                         if (kst.box_sizing == BoxSizing::ContentBox) fb += khpb;
-                        fb = clamp_intrinsic_w(kst, fb, khpb, inner_max);
+                        fb = clamp_intrinsic_w(kst, fb, khpb, inner_max, child_unc);
                         kiw = (kst.flex_grow > 0.0f) ? std::max(kiw, fb) : fb;
                     }
                     kw = kiw + kmar;
@@ -941,7 +994,7 @@ struct LayoutCtx {
                 }
                 ++cnt;
             }
-            return clamp_intrinsic_w(st, pad + content_sum, pad, max_w);
+            return clamp_intrinsic_w(st, pad + content_sum, pad, max_w, unconstrained);
         }
 
         // For grid / inline-grid containers, estimate shrink-to-fit width from column tracks & children
@@ -963,20 +1016,23 @@ struct LayoutCtx {
             for (size_t idx = 0; idx < elems.size(); ++idx) {
                 const auto& kst = style_of(elems[idx]);
                 size_t c = idx % ncols;
-                size_t span = static_cast<size_t>(std::max(1, kst.grid_col_span));
+                size_t span = 1;
                 if (!kst.grid_area_name.empty()) {
                     auto ait = st.grid_areas.find(kst.grid_area_name);
                     if (ait != st.grid_areas.end()) {
                         c = std::min(static_cast<size_t>(std::max(1, ait->second.col_start) - 1), ncols - 1);
                         span = static_cast<size_t>(std::max(1, ait->second.col_span));
                     }
-                } else if (kst.grid_col_start > 0) {
-                    c = std::min(static_cast<size_t>(kst.grid_col_start - 1), ncols - 1);
+                } else {
+                    int cs = 0, csp = 1;
+                    resolve_grid_axis(kst.grid_col_start, kst.grid_col_end, static_cast<int>(ncols), cs, csp);
+                    span = static_cast<size_t>(std::max(1, csp));
+                    if (cs > 0) c = std::min(static_cast<size_t>(cs - 1), ncols - 1);
                 }
                 if (span > 1) continue;
                 float kmar = (kst.margin.left.is_auto() ? 0.0f : std::max(0.0f, len(kst.margin.left, inner_max, kst.font_size))) +
                              (kst.margin.right.is_auto() ? 0.0f : std::max(0.0f, len(kst.margin.right, inner_max, kst.font_size)));
-                float kw = compute_intrinsic_width(elems[idx], inner_max, depth + 1) + kmar;
+                float kw = compute_intrinsic_width(elems[idx], inner_max, depth + 1, unconstrained) + kmar;
                 cw[c] = std::max(cw[c], kw);
             }
             float sum = pad + ((ncols > 1) ? st.col_gap * static_cast<float>(ncols - 1) : 0.0f);
@@ -989,7 +1045,7 @@ struct LayoutCtx {
                 else
                     sum += cw[c];
             }
-            return clamp_intrinsic_w(st, sum, pad, max_w);
+            return clamp_intrinsic_w(st, sum, pad, max_w, unconstrained);
         }
 
         // For tables, sum per-column max intrinsic widths + border-spacing
@@ -1018,7 +1074,7 @@ struct LayoutCtx {
                     span = std::clamp(span, 1, 64);
                     if (col + static_cast<size_t>(span) > col_w.size()) col_w.resize(col + static_cast<size_t>(span), 0.0f);
                     if (span == 1) {
-                        col_w[col] = std::max(col_w[col], compute_intrinsic_width(ch.get(), inner_max, depth + 1));
+                        col_w[col] = std::max(col_w[col], compute_intrinsic_width(ch.get(), inner_max, depth + 1, unconstrained));
                     }
                     col += static_cast<size_t>(span);
                 }
@@ -1026,7 +1082,7 @@ struct LayoutCtx {
             float sp = std::max(0.0f, st.border_spacing);
             float sum = pad + sp * static_cast<float>(col_w.size() + 1);
             for (float w : col_w) sum += w;
-            return clamp_intrinsic_w(st, sum, pad, max_w);
+            return clamp_intrinsic_w(st, sum, pad, max_w, unconstrained);
         }
 
         // General block / inline-block / table-cell / inline intrinsic max-content width:
@@ -1091,9 +1147,9 @@ struct LayoutCtx {
                     nst.width.unit != Length::Unit::Calc && !nst.width.is_intrinsic()) {
                     cw = len(nst.width, avail_c, nst.font_size);
                     if (nst.box_sizing == BoxSizing::ContentBox) cw += npad;
-                    cw = clamp_intrinsic_w(nst, cw, npad, avail_c);
+                    cw = clamp_intrinsic_w(nst, cw, npad, avail_c, unconstrained);
                 } else {
-                    cw = compute_intrinsic_width(n, avail_c, d + 1);
+                    cw = compute_intrinsic_width(n, avail_c, d + 1, unconstrained);
                 }
                 max_line_w = std::max(max_line_w, cw + nmar);
                 return;
@@ -1103,7 +1159,7 @@ struct LayoutCtx {
                 nst.display == Display::InlineGrid || n->tag == "img" || n->tag == "svg" ||
                 n->tag == "video" || n->tag == "canvas" || n->tag == "iframe" ||
                 n->tag == "input" || n->tag == "select" || n->tag == "textarea" || n->tag == "button") {
-                float cw = compute_intrinsic_width(n, inner_max, d + 1);
+                float cw = compute_intrinsic_width(n, inner_max, d + 1, unconstrained);
                 cur_line_w += cw + nmar;
                 return;
             }
@@ -1118,7 +1174,7 @@ struct LayoutCtx {
         for (const Node* ch : root_chs) measure_rec(ch, depth + 1);
         flush_line();
         float total = max_line_w + pad + (has_text ? 2.0f : 0.0f);
-        return clamp_intrinsic_w(st, total, pad, max_w);
+        return clamp_intrinsic_w(st, total, pad, max_w, unconstrained);
     }
 
     // CSS Flexbox L1 §9.7: Resolve flexible lengths along main axis (shared by row & column flex)
@@ -1498,18 +1554,23 @@ struct LayoutCtx {
                 }
                 if (fi.max_w < fi.min_w) fi.max_w = fi.min_w;
 
+                const bool unc_basis = (cst.flex_shrink <= 0.0f) ||
+                                       (cst.flex_basis.unit == Length::Unit::MaxContent) ||
+                                       (cst.flex_basis.is_auto() && cst.width.unit == Length::Unit::MaxContent);
                 if (!cst.flex_basis.is_auto() && !cst.flex_basis.is_intrinsic()) {
                     fi.basis = len(cst.flex_basis, content_w, cst.font_size);
                     if (cst.box_sizing == BoxSizing::ContentBox) fi.basis += hpb;
                 } else if (cst.flex_basis.unit == Length::Unit::MinContent) {
                     fi.basis = compute_min_content_width(n, content_w);
+                } else if (cst.flex_basis.unit == Length::Unit::MaxContent) {
+                    fi.basis = compute_intrinsic_width(n, content_w, 0, true);
                 } else if (!cst.width.is_auto() && !cst.width.is_intrinsic()) {
                     fi.basis = len(cst.width, content_w, cst.font_size);
                     if (cst.box_sizing == BoxSizing::ContentBox) fi.basis += hpb;
                 } else if (cst.width.unit == Length::Unit::MinContent) {
                     fi.basis = compute_min_content_width(n, content_w);
                 } else {
-                    fi.basis = compute_intrinsic_width(n, content_w);
+                    fi.basis = compute_intrinsic_width(n, content_w, 0, unc_basis);
                 }
                 fi.basis = std::max(0.0f, fi.basis);
                 fi.hypo = std::clamp(fi.basis, fi.min_w, fi.max_w);
@@ -1638,15 +1699,22 @@ struct LayoutCtx {
         }
 
         size_t area_cols = 0;
+        size_t area_rows = 0;
         for (const auto& kv : st.grid_areas) {
             area_cols = std::max(area_cols, static_cast<size_t>(kv.second.col_start + kv.second.col_span - 1));
+            area_rows = std::max(area_rows, static_cast<size_t>(kv.second.row_start + kv.second.row_span - 1));
         }
+        size_t base_explicit_cols = std::max(st.grid_cols.size(), area_cols);
         size_t explicit_col_max = 0;
         for (const Node* n : items) {
             const auto& cst = style_of(n);
-            if (cst.grid_col_start > 0 && cst.grid_col_start <= 24) {
+            int cs = 0, csp = 1;
+            resolve_grid_axis(cst.grid_col_start, cst.grid_col_end, static_cast<int>(base_explicit_cols), cs, csp);
+            if (cs > 0 && cs <= 24) {
                 explicit_col_max = std::max(explicit_col_max,
-                    static_cast<size_t>(cst.grid_col_start + std::max(1, cst.grid_col_span) - 1));
+                    static_cast<size_t>(cs + std::max(1, csp) - 1));
+            } else if (cs == 0 && csp > 1 && base_explicit_cols == 0 && csp <= 24) {
+                explicit_col_max = std::max(explicit_col_max, static_cast<size_t>(csp));
             }
         }
         size_t ncols = !st.grid_cols.empty()
@@ -1654,6 +1722,8 @@ struct LayoutCtx {
             : (area_cols > 0 ? std::max(area_cols, explicit_col_max)
                              : (explicit_col_max > 0 ? explicit_col_max
                                                      : (st.grid_auto_flow_col ? std::clamp(items.size(), size_t{1}, size_t{12}) : 1)));
+        int exp_cols = static_cast<int>(base_explicit_cols > 0 ? base_explicit_cols : ncols);
+        int exp_rows = static_cast<int>(std::max(st.grid_rows.size(), area_rows));
 
         // CSS Grid L1 §8.5 occupancy-aware placement
         struct Placed { const Node* node; size_t col, span, row, row_span; std::unique_ptr<LayoutBox> box; };
@@ -1682,10 +1752,7 @@ struct LayoutCtx {
         std::vector<ItemSpec> specs(items.size());
         for (size_t idx = 0; idx < items.size(); ++idx) {
             const auto& cst = style_of(items[idx]);
-            int r_start = cst.grid_row_start;
-            int r_span = std::max(1, cst.grid_row_span);
-            int c_start = cst.grid_col_start;
-            int c_span = std::max(1, cst.grid_col_span);
+            int r_start = 0, r_span = 1, c_start = 0, c_span = 1;
             if (!cst.grid_area_name.empty()) {
                 auto ait = st.grid_areas.find(cst.grid_area_name);
                 if (ait != st.grid_areas.end()) {
@@ -1694,8 +1761,11 @@ struct LayoutCtx {
                     c_start = ait->second.col_start;
                     c_span = std::max(1, ait->second.col_span);
                 }
+            } else {
+                resolve_grid_axis(cst.grid_row_start, cst.grid_row_end, exp_rows, r_start, r_span);
+                resolve_grid_axis(cst.grid_col_start, cst.grid_col_end, exp_cols, c_start, c_span);
             }
-            specs[idx] = {r_start, r_span, c_start, c_span};
+            specs[idx] = {r_start, std::max(1, r_span), c_start, std::max(1, c_span)};
         }
 
         size_t max_row = 0;
@@ -2289,7 +2359,7 @@ struct LayoutCtx {
             float avail_w = std::max(0.0f, containing_w - box->mar_l - box->mar_r);
             border_w = (st.width.unit == Length::Unit::MinContent)
                 ? compute_min_content_width(node, avail_w)
-                : compute_intrinsic_width(node, avail_w);
+                : compute_intrinsic_width(node, avail_w, 0, st.width.unit == Length::Unit::MaxContent);
         } else if (!st.width.is_auto()) {
             float w = len(st.width, containing_w, st.font_size);
             border_w = (st.box_sizing == BoxSizing::BorderBox) ? w : (w + horiz_pb);
@@ -2331,7 +2401,7 @@ struct LayoutCtx {
                 float mw = st.max_width.is_intrinsic()
                     ? ((st.max_width.unit == Length::Unit::MinContent)
                         ? compute_min_content_width(node, containing_w)
-                        : compute_intrinsic_width(node, containing_w))
+                        : compute_intrinsic_width(node, containing_w, 0, st.max_width.unit == Length::Unit::MaxContent))
                     : (len(st.max_width, containing_w, st.font_size) +
                        (st.box_sizing == BoxSizing::ContentBox ? horiz_pb : 0.0f));
                 border_w = std::min(border_w, mw);
@@ -2340,7 +2410,7 @@ struct LayoutCtx {
                 float mw = st.min_width.is_intrinsic()
                     ? ((st.min_width.unit == Length::Unit::MinContent)
                         ? compute_min_content_width(node, containing_w)
-                        : compute_intrinsic_width(node, containing_w))
+                        : compute_intrinsic_width(node, containing_w, 0, st.min_width.unit == Length::Unit::MaxContent))
                     : (len(st.min_width, containing_w, st.font_size) +
                        (st.box_sizing == BoxSizing::ContentBox ? horiz_pb : 0.0f));
                 border_w = std::max(border_w, mw);

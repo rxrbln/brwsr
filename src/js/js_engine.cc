@@ -111,6 +111,7 @@ struct DomBridge {
     JsEngine::AudioDecodeHandler* audio_decode_handler = nullptr;
     JsEngine::AudioPushHandler* audio_push_handler = nullptr;
     JsEngine::LayoutRectQuery*  layout_rect_query = nullptr;
+    JsEngine::ComputedStyleQuery* computed_style_query = nullptr;
     JsEngine::EnumerateDevicesHandler* enumerate_devices_handler = nullptr;
     JsEngine::CaptureOpenHandler*      capture_open_handler = nullptr;
     JsEngine::AttachStreamHandler*     attach_stream_handler = nullptr;
@@ -130,6 +131,7 @@ struct DomBridge {
     std::unordered_map<uint32_t, Node*>     node_ptrs;
     std::vector<EventListener> listeners;
     std::unordered_map<uint32_t, std::unique_ptr<Node>> detached_nodes;
+    std::unordered_map<uint32_t, std::string> crypto_nonces;
     std::unordered_map<uint32_t, std::unique_ptr<Canvas2D>> canvases;
     std::unordered_map<uint32_t, std::unique_ptr<WebGLContext>> webgl_contexts;
     std::unordered_set<uint32_t> dirty_webgl_nodes;
@@ -592,7 +594,7 @@ bool insert_node_before(DomBridge* b, Node* parent, Node* child, Node* ref) {
     return false;
 }
 
-std::unique_ptr<Node> clone_node_rec(Document* doc, const Node* src, bool deep) {
+std::unique_ptr<Node> clone_node_rec(DomBridge* br, Document* doc, const Node* src, bool deep) {
     if (!doc || !src) return nullptr;
     auto copy = std::make_unique<Node>();
     copy->id = doc->next_id++;
@@ -600,18 +602,141 @@ std::unique_ptr<Node> clone_node_rec(Document* doc, const Node* src, bool deep) 
     copy->tag = src->tag;
     copy->text = src->text;
     copy->attrs = src->attrs;
+    if (br) {
+        auto nit = br->crypto_nonces.find(src->id);
+        if (nit != br->crypto_nonces.end()) {
+            br->crypto_nonces[copy->id] = nit->second;
+        }
+    }
     if (copy->is_element() && doc->defined_custom_elements.count(copy->tag))
         copy->custom_defined = true;
     if (deep) {
         if (src->is_element() && src->tag == "template" && src->template_content) {
-            copy->template_content = clone_node_rec(doc, src->template_content.get(), true);
+            copy->template_content = clone_node_rec(br, doc, src->template_content.get(), true);
         }
         for (const auto& ch : src->children) {
-            auto ch_copy = clone_node_rec(doc, ch.get(), true);
+            auto ch_copy = clone_node_rec(br, doc, ch.get(), true);
             if (ch_copy) copy->append_child(std::move(ch_copy));
         }
     }
     return copy;
+}
+
+bool nodes_equal_rec(const Node* a, const Node* b) {
+    if (a == b) return true;
+    if (!a || !b) return false;
+    if (a->type != b->type) return false;
+    const bool a_frag = is_fragment(a);
+    const bool b_frag = is_fragment(b);
+    if (a_frag != b_frag) return false;
+    if (!a_frag) {
+        switch (a->type) {
+        case NodeType::Element:
+            if (a->tag != b->tag) return false;
+            if (a->attrs.size() != b->attrs.size()) return false;
+            for (const auto& kv : a->attrs) {
+                if (!b->has_attr(kv.first) || b->attr(kv.first) != kv.second)
+                    return false;
+            }
+            break;
+        case NodeType::Text:
+        case NodeType::Comment:
+            if (a->text != b->text) return false;
+            break;
+        case NodeType::Document:
+            break;
+        }
+    }
+    if (a->children.size() != b->children.size()) return false;
+    for (size_t i = 0; i < a->children.size(); ++i) {
+        if (!nodes_equal_rec(a->children[i].get(), b->children[i].get()))
+            return false;
+    }
+    return true;
+}
+
+bool nodes_equal_js(JSRuntime* r, JSVal a, JSVal b, int depth) {
+    if (a == b) return true;
+    if (depth > 128 || !isTag(a, TAG_OBJ) || !isTag(b, TAG_OBJ)) return false;
+    if (Node* na = unwrap_node(r, a)) {
+        if (Node* nb = unwrap_node(r, b)) return nodes_equal_rec(na, nb);
+    }
+    JSVal ab_roots[2] = {a, b};
+    GcFrame gf_ab{r->gcTop, ab_roots, 2};
+    r->gcTop = &gf_ab;
+    auto finish = [&](bool res) {
+        r->gcTop = gf_ab.prev;
+        return res;
+    };
+    JSVal nt_a_v = r->getProp(ab_roots[0], r->internProp("nodeType"));
+    JSVal nt_b_v = r->getProp(ab_roots[1], r->internProp("nodeType"));
+    if (!isNum(nt_a_v) || !isNum(nt_b_v)) return finish(false);
+    int nt = static_cast<int>(toNumber(nt_a_v));
+    if (nt != static_cast<int>(toNumber(nt_b_v)) || nt < 1 || nt > 11) return finish(false);
+    auto str_prop = [&](JSVal obj, const char* name) -> std::string {
+        JSVal v = r->getProp(obj, r->internProp(name));
+        return (v == JS_NULL || v == JS_UNDEF) ? std::string() : r->toString(v);
+    };
+    if (nt == 10) { // DocumentType
+        if (str_prop(ab_roots[0], "name") != str_prop(ab_roots[1], "name") ||
+            str_prop(ab_roots[0], "publicId") != str_prop(ab_roots[1], "publicId") ||
+            str_prop(ab_roots[0], "systemId") != str_prop(ab_roots[1], "systemId"))
+            return finish(false);
+    } else if (nt == 3 || nt == 4 || nt == 8) { // Text, CDATASection, Comment
+        if (str_prop(ab_roots[0], "nodeValue") != str_prop(ab_roots[1], "nodeValue")) return finish(false);
+    } else if (nt == 7) { // ProcessingInstruction
+        if (str_prop(ab_roots[0], "target") != str_prop(ab_roots[1], "target") ||
+            str_prop(ab_roots[0], "data") != str_prop(ab_roots[1], "data"))
+            return finish(false);
+    } else if (nt == 1) { // Element
+        std::string la = str_prop(ab_roots[0], "localName");
+        std::string lb = str_prop(ab_roots[1], "localName");
+        if (la.empty()) la = ascii_lower(str_prop(ab_roots[0], "tagName"));
+        if (lb.empty()) lb = ascii_lower(str_prop(ab_roots[1], "tagName"));
+        if (la != lb) return finish(false);
+        JSVal attr_roots[2] = {
+            r->getProp(ab_roots[0], r->internProp("attributes")),
+            r->getProp(ab_roots[1], r->internProp("attributes"))
+        };
+        GcFrame gf_attr{r->gcTop, attr_roots, 2};
+        r->gcTop = &gf_attr;
+        u32 alen = isTag(attr_roots[0], TAG_ARR) ? asPtr<JSArray>(attr_roots[0])->len : 0;
+        u32 blen = isTag(attr_roots[1], TAG_ARR) ? asPtr<JSArray>(attr_roots[1])->len : 0;
+        bool attrs_ok = (alen == blen);
+        for (u32 i = 0; attrs_ok && i < alen; ++i) {
+            JSVal item_a = r->arrGetAt(asPtr<JSArray>(attr_roots[0]), i);
+            std::string an = str_prop(item_a, "name");
+            std::string av = str_prop(item_a, "value");
+            bool matched = false;
+            for (u32 j = 0; j < blen; ++j) {
+                JSVal item_b = r->arrGetAt(asPtr<JSArray>(attr_roots[1]), j);
+                if (str_prop(item_b, "name") == an && str_prop(item_b, "value") == av) {
+                    matched = true;
+                    break;
+                }
+            }
+            if (!matched) attrs_ok = false;
+        }
+        r->gcTop = gf_attr.prev;
+        if (!attrs_ok) return finish(false);
+    }
+    JSVal roots[2] = {
+        r->getProp(ab_roots[0], r->internProp("childNodes")),
+        r->getProp(ab_roots[1], r->internProp("childNodes"))
+    };
+    GcFrame gf{r->gcTop, roots, 2};
+    r->gcTop = &gf;
+    u32 clen_a = isTag(roots[0], TAG_ARR) ? asPtr<JSArray>(roots[0])->len : 0;
+    u32 clen_b = isTag(roots[1], TAG_ARR) ? asPtr<JSArray>(roots[1])->len : 0;
+    bool ok = (clen_a == clen_b);
+    for (u32 i = 0; ok && i < clen_a; ++i) {
+        if (!nodes_equal_js(r, r->arrGetAt(asPtr<JSArray>(roots[0]), i), r->arrGetAt(asPtr<JSArray>(roots[1]), i), depth + 1)) {
+            ok = false;
+            break;
+        }
+    }
+    r->gcTop = gf.prev;
+    return finish(ok);
 }
 
 bool is_void_tag(std::string_view tag) {
@@ -7407,15 +7532,22 @@ constexpr const char* kWebApiPrelude = R"JS(
   function _camelToKebab(k) {
     return String(k).replace(/[A-Z]/g, m => '-' + m.toLowerCase());
   }
-  G.getComputedStyle = function(el) {
+  G.getComputedStyle = function(el, pseudo) {
     const st = (el && el.style) ? el.style : null;
+    const ps = (pseudo !== undefined && pseudo !== null) ? String(pseudo) : '';
     const readProp = (rawName) => {
-      const k = _camelToKebab(rawName);
-      if (st) {
+      const name = String(rawName || '');
+      let k = name.startsWith('--') ? name : _camelToKebab(name);
+      if (k === 'css-float') k = 'float';
+      if (el && typeof G.__brwsr_computed_style === 'function') {
+        const cv = G.__brwsr_computed_style(el, k, ps);
+        if (cv !== undefined && cv !== null && cv !== '') return String(cv);
+      }
+      if (!ps && st) {
         const v = st.getPropertyValue ? st.getPropertyValue(k) : st[rawName];
         if (v !== undefined && v !== null && v !== '') return String(v);
       }
-      if ((k === 'width' || k === 'height') && el && typeof G.__brwsr_layout_rect === 'function') {
+      if (!ps && (k === 'width' || k === 'height') && el && typeof G.__brwsr_layout_rect === 'function') {
         const r = G.__brwsr_layout_rect(el);
         if (r) return Math.round(k === 'width' ? r[2] : r[3]) + 'px';
       }
@@ -7927,10 +8059,14 @@ constexpr const char* kWebApiPrelude = R"JS(
     const h = _animHandles.get(id);
     if (h !== undefined) { _animHandles.delete(id); G.clearTimeout(h); }
   };
-  G.requestIdleCallback = function(cb) {
+  G.requestIdleCallback = function(cb, _opts) {
     if (typeof cb !== 'function') return 0;
     const id = _nextAnimId++;
-    const h = G.setTimeout(() => { _animHandles.delete(id); cb({ didTimeout: false, timeRemaining() { return 50; } }); }, 1);
+    const h = G.setTimeout(() => {
+      _animHandles.delete(id);
+      const start = _perf.now();
+      cb({ didTimeout: false, timeRemaining() { return Math.max(0, 50 - (_perf.now() - start)); } });
+    }, 1);
     _animHandles.set(id, h);
     return id;
   };
@@ -7987,8 +8123,8 @@ constexpr const char* kWebApiPrelude = R"JS(
       obs._records.push({
         type: type,
         target: target,
-        addedNodes: addedNode ? [addedNode] : [],
-        removedNodes: removedNode ? [removedNode] : [],
+        addedNodes: Array.isArray(addedNode) ? addedNode : (addedNode ? [addedNode] : []),
+        removedNodes: Array.isArray(removedNode) ? removedNode : (removedNode ? [removedNode] : []),
         previousSibling: null,
         nextSibling: null,
         attributeName: type === 'attributes' ? attrName : null,
@@ -8003,34 +8139,105 @@ constexpr const char* kWebApiPrelude = R"JS(
     }
   };
 
-  function _evalIntersection(obs, vw, vh) {
-    const rootRect = obs.root ? obs.root.getBoundingClientRect() : new DOMRect(0, 0, vw, vh);
+  function _parseRootMargin(str, rw, rh) {
+    const parts = String(str || '0px').trim().split(/\s+/).filter(Boolean);
+    if (parts.length === 0) return [0, 0, 0, 0];
+    const raw = parts.length === 1 ? [parts[0], parts[0], parts[0], parts[0]]
+              : parts.length === 2 ? [parts[0], parts[1], parts[0], parts[1]]
+              : parts.length === 3 ? [parts[0], parts[1], parts[2], parts[1]]
+              : [parts[0], parts[1], parts[2], parts[3]];
+    const toPx = (s, ref) => {
+      if (s.endsWith('%')) {
+        const v = parseFloat(s);
+        return isFinite(v) ? (ref * v * 0.01) : 0;
+      }
+      const v = parseFloat(s);
+      return isFinite(v) ? v : 0;
+    };
+    return [toPx(raw[0], rh), toPx(raw[1], rw), toPx(raw[2], rh), toPx(raw[3], rw)];
+  }
+
+  function _composedContains(ancestor, node) {
+    let cur = node;
+    while (cur) {
+      if (cur === ancestor) return true;
+      cur = cur.parentNode || cur.host || null;
+    }
+    return false;
+  }
+
+  function _evalIntersection(obs, vw, vh, fromLayout) {
+    if (typeof G.__brwsr_layout_rect !== 'function') return;
+    let baseRect;
+    const hasElemRoot = !!(obs.root && obs.root !== G.document);
+    if (hasElemRoot) {
+      const rawRoot = G.__brwsr_layout_rect(obs.root);
+      if (!rawRoot) return;
+      baseRect = new DOMRect(rawRoot[0], rawRoot[1], rawRoot[2], rawRoot[3]);
+    } else {
+      baseRect = new DOMRect(0, 0, vw, vh);
+    }
+    const m = _parseRootMargin(obs.rootMargin, baseRect.width, baseRect.height);
+    const rl = baseRect.left - m[3];
+    const rt = baseRect.top - m[0];
+    const rr = baseRect.right + m[1];
+    const rb = baseRect.bottom + m[2];
+    const rootRect = new DOMRect(rl, rt, Math.max(0, rr - rl), Math.max(0, rb - rt));
+    const rootValid = (rr >= rl && rb >= rt);
     const entries = [];
-    for (const [target, state] of obs._targets) {
-      if (typeof G.__brwsr_layout_rect !== 'function') continue;
+    for (const [target, state] of Array.from(obs._targets.entries())) {
       const raw = G.__brwsr_layout_rect(target);
-      if (!raw) continue;
+      if (!raw) {
+        if (!fromLayout) continue;
+        if (!state.had || state.isIntersecting) {
+          state.had = true;
+          state.isIntersecting = false;
+          state.ratio = 0;
+          state.thresholdIndex = 0;
+          entries.push({
+            target: target,
+            isIntersecting: false,
+            intersectionRatio: 0,
+            boundingClientRect: new DOMRect(0, 0, 0, 0),
+            rootBounds: rootRect,
+            intersectionRect: new DOMRect(0, 0, 0, 0),
+            time: G.performance ? G.performance.now() : 0
+          });
+        }
+        continue;
+      }
       const br = new DOMRect(raw[0], raw[1], raw[2], raw[3]);
-      const ix0 = Math.max(br.left, rootRect.left);
-      const iy0 = Math.max(br.top, rootRect.top);
-      const ix1 = Math.min(br.right, rootRect.right);
-      const iy1 = Math.min(br.bottom, rootRect.bottom);
+      const inRoot = !hasElemRoot || _composedContains(obs.root, target);
+      const ix0 = Math.max(br.left, rl);
+      const iy0 = Math.max(br.top, rt);
+      const ix1 = Math.min(br.right, rr);
+      const iy1 = Math.min(br.bottom, rb);
       const iw = Math.max(0, ix1 - ix0);
       const ih = Math.max(0, iy1 - iy0);
-      const isInt = (ix1 >= ix0 && iy1 >= iy0) && (iw > 0 || ih > 0 || (br.width === 0 && br.height === 0 && br.left >= rootRect.left && br.left <= rootRect.right && br.top >= rootRect.top && br.top <= rootRect.bottom));
+      const isInt = inRoot && rootValid && (ix1 >= ix0 && iy1 >= iy0) &&
+        (iw > 0 || ih > 0 || (br.width === 0 && br.height === 0 && br.left >= rl && br.left <= rr && br.top >= rt && br.top <= rb));
       const area = br.width * br.height;
-      const ratio = area > 0 ? Math.min(1, Math.max(0, (iw * ih) / area)) : (isInt ? 1 : 0);
-      if (!state.had || state.isIntersecting !== isInt || Math.abs(state.ratio - ratio) >= 0.01) {
+      const ratio = !isInt ? 0 : (area > 0 ? Math.min(1, Math.max(0, (iw * ih) / area)) : 1);
+      let tIdx = 0;
+      if (isInt) {
+        const ths = obs.thresholds || [0];
+        for (let i = 0; i < ths.length; i++) {
+          if (ths[i] === 0 ? true : ratio >= ths[i]) tIdx = i + 1;
+        }
+      }
+      const prevTIdx = (state.thresholdIndex !== undefined) ? state.thresholdIndex : -1;
+      if (!state.had || state.isIntersecting !== isInt || prevTIdx !== tIdx || Math.abs(state.ratio - ratio) >= 0.01) {
         state.had = true;
         state.isIntersecting = isInt;
         state.ratio = ratio;
+        state.thresholdIndex = tIdx;
         entries.push({
           target: target,
           isIntersecting: isInt,
           intersectionRatio: ratio,
           boundingClientRect: br,
           rootBounds: rootRect,
-          intersectionRect: new DOMRect(ix0, iy0, iw, ih),
+          intersectionRect: isInt ? new DOMRect(ix0, iy0, iw, ih) : new DOMRect(0, 0, 0, 0),
           time: G.performance ? G.performance.now() : 0
         });
       }
@@ -8042,7 +8249,7 @@ constexpr const char* kWebApiPrelude = R"JS(
 
   function _evalResize(obs) {
     const entries = [];
-    for (const [target, state] of obs._targets) {
+    for (const [target, state] of Array.from(obs._targets.entries())) {
       if (typeof G.__brwsr_layout_rect !== 'function') continue;
       const raw = G.__brwsr_layout_rect(target);
       if (!raw) continue;
@@ -8067,8 +8274,8 @@ constexpr const char* kWebApiPrelude = R"JS(
   }
 
   G.__brwsr_check_observers = function(_sx, _sy, vw, vh) {
-    for (const obs of _resizeObservers) _evalResize(obs);
-    for (const obs of _intersectionObservers) _evalIntersection(obs, vw || G.innerWidth || 0, vh || G.innerHeight || 0);
+    for (const obs of Array.from(_resizeObservers)) _evalResize(obs);
+    for (const obs of Array.from(_intersectionObservers)) _evalIntersection(obs, vw || G.innerWidth || 0, vh || G.innerHeight || 0, true);
   };
 
   class IntersectionObserver {
@@ -8076,14 +8283,18 @@ constexpr const char* kWebApiPrelude = R"JS(
       this._cb = cb;
       this._targets = new Map();
       this.root = (opts && opts.root) || null;
-      this.rootMargin = (opts && opts.rootMargin) || '0px';
-      this.thresholds = (opts && opts.threshold !== undefined) ? (Array.isArray(opts.threshold) ? opts.threshold : [opts.threshold]) : [0];
+      this.rootMargin = (opts && opts.rootMargin) ? String(opts.rootMargin) : '0px 0px 0px 0px';
+      const rawTh = (opts && opts.threshold !== undefined)
+        ? (Array.isArray(opts.threshold) ? opts.threshold.slice() : [opts.threshold])
+        : [0];
+      rawTh.sort((a, b) => a - b);
+      this.thresholds = rawTh.length > 0 ? rawTh : [0];
     }
     observe(target) {
       if (!target) return;
-      this._targets.set(target, { had: false, isIntersecting: false, ratio: -1 });
+      this._targets.set(target, { had: false, isIntersecting: false, ratio: -1, thresholdIndex: -1 });
       _intersectionObservers.add(this);
-      G.queueMicrotask(() => _evalIntersection(this, G.innerWidth || 0, G.innerHeight || 0));
+      G.queueMicrotask(() => _evalIntersection(this, G.innerWidth || 0, G.innerHeight || 0, false));
     }
     unobserve(target) {
       this._targets.delete(target);
@@ -8995,6 +9206,7 @@ constexpr const char* kWebApiPrelude = R"JS(
       this.onabort = null; this.ontimeout = null;
       this._method = 'GET'; this._url = ''; this._async = true; this._aborted = false;
       this._reqHeaders = []; this._respHeaders = new Headers();
+      this._overrideMimeType = '';
     }
     _fire(type, isProgress, loaded, total) {
       const ev = isProgress
@@ -9058,21 +9270,31 @@ constexpr const char* kWebApiPrelude = R"JS(
         this.readyState = 2;
         this._fire('readystatechange', false, 0, 0);
         if (this._aborted) return;
-        this.responseText = r.body || '';
+        const effectiveMime = this._overrideMimeType || (this._respHeaders ? (this._respHeaders.get('content-type') || '') : '');
+        const csMatch = /;\s*charset\s*=\s*(?:"([^"]*)"|'([^']*)'|([^;\s]*))/i.exec(effectiveMime);
+        const charset = csMatch ? (csMatch[1] || csMatch[2] || csMatch[3] || '').trim().toLowerCase() : '';
+        let decodedText = r.body || '';
+        if (r.bodyBuffer && (this.responseType === '' || this.responseType === 'text' || this.responseType === 'document') &&
+            (charset === 'x-user-defined' || charset === 'iso-8859-1' || charset === 'latin1' || charset === 'windows-1252' || charset === 'iso_8859-1' || charset === 'l1') &&
+            typeof G.__brwsr_decode_bytes === 'function') {
+          const dec = G.__brwsr_decode_bytes(r.bodyBuffer, charset);
+          if (typeof dec === 'string') decodedText = dec;
+        }
+        this.responseText = decodedText;
         const byteLen = (r.bodyBuffer && r.bodyBuffer.byteLength) ? r.bodyBuffer.byteLength : this.responseText.length;
         if (this.responseType === 'json') {
           try { this.response = JSON.parse(this.responseText); } catch (_) { this.response = null; }
         } else if (this.responseType === 'arraybuffer') {
           this.response = r.bodyBuffer || new ArrayBuffer(0);
         } else if (this.responseType === 'blob') {
-          const ctype = this._respHeaders ? (this._respHeaders.get('content-type') || '') : '';
+          const ctype = effectiveMime;
           const b = r.bodyBuffer
             ? new Blob([new Uint8Array(r.bodyBuffer)], { type: ctype })
             : new Blob([this.responseText], { type: ctype });
           if (r.bodyBuffer) b._ab = r.bodyBuffer;
           this.response = b;
         } else if (this.responseType === 'document') {
-          this.response = new G.DOMParser().parseFromString(this.responseText, 'text/html');
+          this.response = new G.DOMParser().parseFromString(this.responseText, effectiveMime || 'text/html');
         } else {
           this.response = this.responseText;
         }
@@ -9094,7 +9316,12 @@ constexpr const char* kWebApiPrelude = R"JS(
       this._respHeaders.forEach((v, k) => { out += k + ': ' + v + '\r\n'; });
       return out;
     }
-    overrideMimeType() {}
+    overrideMimeType(mime) {
+      if (this.readyState === 3 || this.readyState === 4) {
+        throw new G.DOMException('Cannot call overrideMimeType() in LOADING or DONE state', 'InvalidStateError');
+      }
+      this._overrideMimeType = String(mime || '');
+    }
   }
   XMLHttpRequest.UNSENT = XMLHttpRequest.prototype.UNSENT = 0;
   XMLHttpRequest.OPENED = XMLHttpRequest.prototype.OPENED = 1;
@@ -9141,7 +9368,13 @@ constexpr const char* kWebApiPrelude = R"JS(
       return d;
     }
     createDocumentType(name, pub, sys) {
-      return { nodeType: 10, name: String(name || ''), publicId: String(pub || ''), systemId: String(sys || '') };
+      const dt = Object.create(DocumentType.prototype);
+      dt.nodeType = 10;
+      dt.nodeName = String(name || '');
+      dt.name = String(name || '');
+      dt.publicId = String(pub || '');
+      dt.systemId = String(sys || '');
+      return dt;
     }
     hasFeature() { return true; }
   }
@@ -10943,7 +11176,27 @@ void install_native_dom_prototypes(DomBridge* b, JSObject* node_proto, JSObject*
     DEF_STR_ATTR(html_proto, "placeholder", "placeholder");
     DEF_URL_ATTR(html_proto, "action", "action");
     DEF_STR_ATTR(html_proto, "method", "method");
-    DEF_STR_ATTR(html_proto, "nonce", "nonce");
+    // HTML §3.2.6.8 Cryptographic nonces: [[CryptographicNonce]] internal slot.
+    // Setting the IDL `nonce` property updates ONLY [[CryptographicNonce]] (never the content attribute),
+    // while setAttribute/removeAttribute("nonce", ...) syncs [[CryptographicNonce]].
+    def_acc(html_proto, "nonce",
+        [](JSRuntime* r, JSVal th, const JSVal*, u32) -> JSVal {
+            Node* n = unwrap_node(r, th);
+            if (!n) return fromPtr(TAG_STR, r->emptyStr);
+            if (auto* br = get_bridge(r)) {
+                auto it = br->crypto_nonces.find(n->id);
+                if (it != br->crypto_nonces.end())
+                    return fromPtr(TAG_STR, r->newString(it->second));
+            }
+            return fromPtr(TAG_STR, n->has_attr("nonce") ? r->newString(n->attr("nonce")) : r->emptyStr);
+        },
+        [](JSRuntime* r, JSVal th, const JSVal* a, u32 argc) -> JSVal {
+            Node* n = unwrap_node(r, th);
+            if (auto* br = get_bridge(r); br && n && argc > 0) {
+                br->crypto_nonces[n->id] = r->toString(a[0]);
+            }
+            return JS_UNDEF;
+        });
     DEF_STR_ATTR(html_proto, "role", "role");
     DEF_STR_ATTR(el_proto, "slot", "slot");
     DEF_STR_ATTR(html_proto, "dir", "dir");
@@ -11179,6 +11432,7 @@ void install_native_dom_prototypes(DomBridge* b, JSObject* node_proto, JSObject*
             std::string old_v = had ? std::string(n->attr(k)) : std::string();
             n->set_attr(k, new_v);
             if (auto* br = get_bridge(r)) {
+                if (ascii_ieq(k, "nonce")) br->crypto_nonces[n->id] = new_v;
                 if (n->is_element() && n->tag == "canvas" && (k == "width" || k == "height")) {
                     auto wit = br->webgl_contexts.find(n->id);
                     if (wit != br->webgl_contexts.end() && wit->second) {
@@ -11223,6 +11477,7 @@ void install_native_dom_prototypes(DomBridge* b, JSObject* node_proto, JSObject*
             std::string old_v = had ? std::string(n->attr(k)) : std::string();
             n->remove_attr(k);
             if (auto* br = get_bridge(r)) {
+                if (ascii_ieq(k, "nonce")) br->crypto_nonces[n->id].clear();
                 if (br->doc) br->doc->mark_dirty();
                 if (had && br->has_mutation_observers) {
                     JSVal fn = r->globals[r->internGlobal("__brwsr_on_mutation")];
@@ -11269,6 +11524,7 @@ void install_native_dom_prototypes(DomBridge* b, JSObject* node_proto, JSObject*
         if (want) { if (!present) n->set_attr(k, ""); }
         else { if (present) n->remove_attr(k); }
         if (auto* br = get_bridge(r)) {
+            if (ascii_ieq(k, "nonce") && (want != present)) br->crypto_nonces[n->id].clear();
             if (br->doc) br->doc->mark_dirty();
             if (want && !present) {
                 notify_ce_attr_changed(br, r, th, n, k, false, "", true, "");
@@ -11315,14 +11571,31 @@ void install_native_dom_prototypes(DomBridge* b, JSObject* node_proto, JSObject*
                 inserted_ce.push_back(child);
             }
         }
+        std::vector<Node*> mo_frag_children;
+        if (was_frag && br->has_mutation_observers) {
+            mo_frag_children.reserve(child->children.size());
+            for (const auto& ch : child->children) mo_frag_children.push_back(ch.get());
+        }
         bool ok = insert_node_before(br, parent, child, nullptr);
         JSVal ret = a[0];
         GcFrame gf_ret{r->gcTop, &ret, 1};
         r->gcTop = &gf_ret;
-        if (br->has_mutation_observers) {
+        if (ok && br->has_mutation_observers && (!was_frag || !mo_frag_children.empty())) {
             JSVal fn = r->globals[r->internGlobal("__brwsr_on_mutation")];
             if (isTag(fn, TAG_FUNC)) {
-                JSVal args[6] = { fromPtr(TAG_STR, r->newString("childList")), th, JS_NULL, JS_NULL, ret, JS_NULL };
+                JSVal added_arg = ret;
+                if (was_frag) {
+                    JSArray* arr = r->newArray(static_cast<u32>(mo_frag_children.size()));
+                    JSVal aroot = fromPtr(TAG_ARR, arr);
+                    GcFrame gfa{r->gcTop, &aroot, 1}; r->gcTop = &gfa;
+                    for (size_t i = 0; i < mo_frag_children.size(); ++i)
+                        arr->data[i] = wrap_node(br, mo_frag_children[i]);
+                    arr->len = static_cast<u32>(mo_frag_children.size());
+                    arr->flags |= ARR_HAS_HEAP;
+                    r->gcTop = gfa.prev;
+                    added_arg = aroot;
+                }
+                JSVal args[6] = { fromPtr(TAG_STR, r->newString("childList")), th, JS_NULL, JS_NULL, added_arg, JS_NULL };
                 GcFrame gf{r->gcTop, args, 6}; r->gcTop = &gf;
                 r->runFunc(asPtr<JSClosure>(fn), r->globalThisVal, args, 6);
                 r->gcTop = gf.prev;
@@ -11372,14 +11645,31 @@ void install_native_dom_prototypes(DomBridge* b, JSObject* node_proto, JSObject*
                 inserted_ce.push_back(child);
             }
         }
+        std::vector<Node*> mo_frag_children;
+        if (was_frag && br->has_mutation_observers) {
+            mo_frag_children.reserve(child->children.size());
+            for (const auto& ch : child->children) mo_frag_children.push_back(ch.get());
+        }
         bool ok = insert_node_before(br, parent, child, ref);
         JSVal ret = a[0];
         GcFrame gf_ret{r->gcTop, &ret, 1};
         r->gcTop = &gf_ret;
-        if (br->has_mutation_observers) {
+        if (ok && child != ref && br->has_mutation_observers && (!was_frag || !mo_frag_children.empty())) {
             JSVal fn = r->globals[r->internGlobal("__brwsr_on_mutation")];
             if (isTag(fn, TAG_FUNC)) {
-                JSVal args[6] = { fromPtr(TAG_STR, r->newString("childList")), th, JS_NULL, JS_NULL, ret, JS_NULL };
+                JSVal added_arg = ret;
+                if (was_frag) {
+                    JSArray* arr = r->newArray(static_cast<u32>(mo_frag_children.size()));
+                    JSVal aroot = fromPtr(TAG_ARR, arr);
+                    GcFrame gfa{r->gcTop, &aroot, 1}; r->gcTop = &gfa;
+                    for (size_t i = 0; i < mo_frag_children.size(); ++i)
+                        arr->data[i] = wrap_node(br, mo_frag_children[i]);
+                    arr->len = static_cast<u32>(mo_frag_children.size());
+                    arr->flags |= ARR_HAS_HEAP;
+                    r->gcTop = gfa.prev;
+                    added_arg = aroot;
+                }
+                JSVal args[6] = { fromPtr(TAG_STR, r->newString("childList")), th, JS_NULL, JS_NULL, added_arg, JS_NULL };
                 GcFrame gf{r->gcTop, args, 6}; r->gcTop = &gf;
                 r->runFunc(asPtr<JSClosure>(fn), r->globalThisVal, args, 6);
                 r->gcTop = gf.prev;
@@ -11521,7 +11811,7 @@ void install_native_dom_prototypes(DomBridge* b, JSObject* node_proto, JSObject*
         Node* n = unwrap_node(r, th);
         if (!br || !br->doc || !n) return JS_NULL;
         bool deep = (argc > 0) && isTruthy(a[0]);
-        auto copy = clone_node_rec(br->doc, n, deep);
+        auto copy = clone_node_rec(br, br->doc, n, deep);
         if (!copy) return JS_NULL;
         Node* raw = copy.get();
         uint32_t nid = raw->id;
@@ -11541,6 +11831,23 @@ void install_native_dom_prototypes(DomBridge* b, JSObject* node_proto, JSObject*
         Node* other = (argc > 0) ? unwrap_node(r, a[0]) : nullptr;
         return (n && other && is_ancestor(n, other)) ? JS_TRUE : JS_FALSE;
     }, "contains"));
+
+    rt->setObjProp(node_proto, rt->internProp("isSameNode"), make_native_fn(rt, [](JSRuntime* r, JSVal th, const JSVal* a, u32 argc) -> JSVal {
+        if (argc == 0 || a[0] == JS_NULL || a[0] == JS_UNDEF) return JS_FALSE;
+        if (th == a[0]) return JS_TRUE;
+        Node* na = unwrap_node(r, th);
+        Node* nb = unwrap_node(r, a[0]);
+        return (na && na == nb) ? JS_TRUE : JS_FALSE;
+    }, "isSameNode"));
+
+    rt->setObjProp(node_proto, rt->internProp("isEqualNode"), make_native_fn(rt, [](JSRuntime* r, JSVal th, const JSVal* a, u32 argc) -> JSVal {
+        if (argc == 0 || a[0] == JS_NULL || a[0] == JS_UNDEF || !isTag(a[0], TAG_OBJ)) return JS_FALSE;
+        if (th == a[0]) return JS_TRUE;
+        Node* na = unwrap_node(r, th);
+        Node* nb = unwrap_node(r, a[0]);
+        if (na && nb) return nodes_equal_rec(na, nb) ? JS_TRUE : JS_FALSE;
+        return nodes_equal_js(r, th, a[0], 0) ? JS_TRUE : JS_FALSE;
+    }, "isEqualNode"));
 
     rt->setObjProp(node_proto, rt->internProp("getRootNode"), make_native_fn(rt, [](JSRuntime* r, JSVal th, const JSVal* a, u32 argc) -> JSVal {
         auto* br = get_bridge(r);
@@ -13461,6 +13768,73 @@ void init_dom_bindings(DomBridge* b) {
         return fromPtr(TAG_ARR, arr);
     }, "__brwsr_layout_rect");
 
+    rt->globals[rt->internGlobal("__brwsr_computed_style")] = make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        auto* br = get_bridge(r);
+        if (!br || !br->computed_style_query || !(*br->computed_style_query) || argc < 2) return JS_NULL;
+        Node* n = unwrap_node(r, a[0]);
+        if (!n) return JS_NULL;
+        std::string prop = r->toString(a[1]);
+        std::string pseudo = (argc >= 3 && a[2] != JS_NULL && a[2] != JS_UNDEF) ? r->toString(a[2]) : std::string();
+        std::string val;
+        const double t0 = vmNowMs();
+        const bool ok = (*br->computed_style_query)(n, prop, pseudo, val);
+        const double dt = vmNowMs() - t0;
+        if (r->execDeadlineMs > 0.0 && dt > 5.0) r->execDeadlineMs += dt;
+        if (!ok) return JS_NULL;
+        return fromPtr(TAG_STR, r->newString(val));
+    }, "__brwsr_computed_style");
+
+    rt->globals[rt->internGlobal("__brwsr_decode_bytes")] = make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        if (argc < 2) return fromPtr(TAG_STR, r->emptyStr);
+        const uint8_t* data = nullptr;
+        size_t len = 0;
+        if (isTag(a[0], TAG_OBJ)) {
+            if (auto* ab = asNative<JSArrayBuffer, NK_ARRAYBUFFER>(asPtr<JSObject>(a[0]))) {
+                data = ab->data;
+                len = ab->byteLen;
+            }
+        } else if (isTag(a[0], TAG_TYPED)) {
+            if (auto* ta = asPtr<JSTypedArray>(a[0]); ta && ta->data) {
+                data = static_cast<const uint8_t*>(ta->data);
+                len = static_cast<size_t>(ta->len) * taElemSize(ta->kind);
+            }
+        }
+        if (!data || len == 0) return fromPtr(TAG_STR, r->emptyStr);
+        std::string enc = ascii_lower(r->toString(a[1]));
+        std::string out;
+        if (enc == "x-user-defined") {
+            // WHATWG Encoding §14.2: b < 0x80 -> U+0000..U+007F; b >= 0x80 -> U+F780..U+F7FF
+            out.reserve(len + (len >> 1));
+            for (size_t i = 0; i < len; ++i) {
+                uint8_t b = data[i];
+                if (b < 0x80u) {
+                    out.push_back(static_cast<char>(b));
+                } else {
+                    uint32_t cp = 0xF700u + static_cast<uint32_t>(b);
+                    out.push_back(static_cast<char>(0xE0u | ((cp >> 12) & 0x0Fu)));
+                    out.push_back(static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu)));
+                    out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+                }
+            }
+            return fromPtr(TAG_STR, r->newString(out));
+        }
+        if (enc == "iso-8859-1" || enc == "latin1" || enc == "windows-1252" || enc == "iso_8859-1" || enc == "l1") {
+            // 1:1 byte-to-codepoint decoding: 0x00..0xFF -> U+0000..U+00FF
+            out.reserve(len + (len >> 1));
+            for (size_t i = 0; i < len; ++i) {
+                uint8_t b = data[i];
+                if (b < 0x80u) {
+                    out.push_back(static_cast<char>(b));
+                } else {
+                    out.push_back(static_cast<char>(0xC0u | (b >> 6)));
+                    out.push_back(static_cast<char>(0x80u | (b & 0x3Fu)));
+                }
+            }
+            return fromPtr(TAG_STR, r->newString(out));
+        }
+        return JS_NULL;
+    }, "__brwsr_decode_bytes");
+
     rt->globals[rt->internGlobal("__brwsr_iframe_doc")] = make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
         auto* br = get_bridge(r);
         if (!br || !br->doc || argc < 1) return JS_NULL;
@@ -14906,6 +15280,9 @@ void init_dom_bindings(DomBridge* b) {
                                "lastElementChild", "childElementCount"}) {
             copy_prop(b->fragment_proto, el_proto, nm);
         }
+        if (b->svg_elem_proto) {
+            copy_prop(b->svg_elem_proto, html_proto, "nonce");
+        }
         if (b->shadow_root_proto) {
             copy_prop(b->shadow_root_proto, el_proto, "innerHTML");
             rt->defineAccessor(b->shadow_root_proto, rt->internProp("host"),
@@ -14991,6 +15368,7 @@ struct JsEngine::Impl {
     JsEngine::AudioDecodeHandler audio_decode_handler;
     JsEngine::AudioPushHandler audio_push_handler;
     JsEngine::LayoutRectQuery  layout_rect_query;
+    JsEngine::ComputedStyleQuery computed_style_query;
     JsEngine::EnumerateDevicesHandler enumerate_devices_handler;
     JsEngine::CaptureOpenHandler      capture_open_handler;
     JsEngine::AttachStreamHandler     attach_stream_handler;
@@ -15079,6 +15457,11 @@ void JsEngine::set_media_op_handler(MediaOpHandler fn) {
 void JsEngine::set_layout_rect_query(LayoutRectQuery fn) {
     _impl->layout_rect_query = std::move(fn);
     if (_impl->active) _impl->active->bridge.layout_rect_query = &_impl->layout_rect_query;
+}
+
+void JsEngine::set_computed_style_query(ComputedStyleQuery fn) {
+    _impl->computed_style_query = std::move(fn);
+    if (_impl->active) _impl->active->bridge.computed_style_query = &_impl->computed_style_query;
 }
 
 void JsEngine::set_enumerate_devices_handler(EnumerateDevicesHandler fn) {
@@ -15197,6 +15580,7 @@ void JsEngine::attach(Document* doc, const std::string& url, int vw, int vh,
     st->bridge.audio_decode_handler = &_impl->audio_decode_handler;
     st->bridge.audio_push_handler = &_impl->audio_push_handler;
     st->bridge.layout_rect_query = &_impl->layout_rect_query;
+    st->bridge.computed_style_query = &_impl->computed_style_query;
     st->bridge.enumerate_devices_handler = &_impl->enumerate_devices_handler;
     st->bridge.capture_open_handler = &_impl->capture_open_handler;
     st->bridge.attach_stream_handler = &_impl->attach_stream_handler;
@@ -16109,6 +16493,7 @@ void JsEngine::set_media_append_handler(MediaAppendHandler) {}
 void JsEngine::set_audio_decode_handler(AudioDecodeHandler) {}
 void JsEngine::set_audio_push_handler(AudioPushHandler) {}
 void JsEngine::set_layout_rect_query(LayoutRectQuery) {}
+void JsEngine::set_computed_style_query(ComputedStyleQuery) {}
 void JsEngine::set_enumerate_devices_handler(EnumerateDevicesHandler) {}
 void JsEngine::set_capture_open_handler(CaptureOpenHandler) {}
 void JsEngine::set_attach_stream_handler(AttachStreamHandler) {}

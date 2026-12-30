@@ -67,6 +67,7 @@ public:
     using AudioDecodeHandler = std::function<bool(const uint8_t* data, size_t len, uint32_t& rate, uint32_t& channels, std::vector<float>& pcm)>;
     using AudioPushHandler = std::function<void(const float* pcm, size_t samples, uint32_t rate, uint32_t channels)>;
     using LayoutRectQuery = std::function<bool(Node* n, float& x, float& y, float& w, float& h)>;
+    using ComputedStyleQuery = std::function<bool(Node* n, std::string_view prop, std::string_view pseudo, std::string& out_value)>;
     using EnumerateDevicesHandler = std::function<std::string()>;
     using CaptureOpenHandler = std::function<bool(std::string_view stream_id, bool want_video, bool want_audio, bool is_screen)>;
     using AttachStreamHandler = std::function<void(Node* media_node, std::string_view stream_id)>;
@@ -90,6 +91,7 @@ public:
     void set_audio_decode_handler(AudioDecodeHandler fn);
     void set_audio_push_handler(AudioPushHandler fn);
     void set_layout_rect_query(LayoutRectQuery fn);
+    void set_computed_style_query(ComputedStyleQuery fn);
     void set_enumerate_devices_handler(EnumerateDevicesHandler fn);
     void set_capture_open_handler(CaptureOpenHandler fn);
     void set_attach_stream_handler(AttachStreamHandler fn);

@@ -29,6 +29,14 @@ bool is_heading_tag(std::string_view tag) {
     return tag.size() == 2 && tag[0] == 'h' && tag[1] >= '1' && tag[1] <= '6';
 }
 
+bool is_table_section_tag(std::string_view tag) {
+    return tag == "thead" || tag == "tbody" || tag == "tfoot";
+}
+
+bool is_table_scope_barrier(std::string_view tag) {
+    return tag == "template" || tag == "svg" || tag == "math";
+}
+
 bool auto_closes_p(std::string_view tag) {
     static constexpr std::string_view kBlock[] = {
         "address", "article", "aside", "blockquote", "details", "div", "dl",
@@ -192,14 +200,58 @@ struct HtmlParser {
             }
         }
 
-        // Implicit closing rules per HTML5 tree construction
-        if (stack.size() > 1) {
+        // HTML5 §13.2.6.4.9-15: table tree construction (implicit closing + implicit <tbody>/<tr>/<colgroup>)
+        auto find_in_table_scope = [&](auto pred) -> size_t {
+            for (size_t i = stack.size(); i-- > 0;) {
+                if (!stack[i]->is_element()) break;
+                std::string_view t = stack[i]->tag;
+                if (pred(t)) return i;
+                if (t == "table" || is_table_scope_barrier(t)) break;
+            }
+            return std::string_view::npos;
+        };
+        auto push_implicit = [&](std::string_view itag) {
+            Node* imp = stack.back()->append_child(doc.create_element(itag));
+            stack.push_back(imp);
+        };
+
+        if (tag == "caption" || tag == "colgroup" || is_table_section_tag(tag)) {
+            size_t ti = find_in_table_scope([](std::string_view t) { return t == "table"; });
+            if (ti != std::string_view::npos && stack.size() > ti + 1) stack.resize(ti + 1);
+        } else if (tag == "col") {
+            size_t ci = find_in_table_scope([](std::string_view t) { return t == "colgroup" || t == "table"; });
+            if (ci != std::string_view::npos) {
+                if (stack.size() > ci + 1) stack.resize(ci + 1);
+                if (stack.back()->is_element() && stack.back()->tag == "table") push_implicit("colgroup");
+            }
+        } else if (tag == "tr") {
+            size_t si = find_in_table_scope([](std::string_view t) {
+                return is_table_section_tag(t) || t == "table";
+            });
+            if (si != std::string_view::npos) {
+                if (stack.size() > si + 1) stack.resize(si + 1);
+                if (stack.back()->is_element() && stack.back()->tag == "table") push_implicit("tbody");
+            } else if (stack.size() > 1 && (stack.back()->tag == "td" || stack.back()->tag == "th" || stack.back()->tag == "tr")) {
+                stack.pop_back();
+                if (stack.size() > 1 && stack.back()->tag == "tr") stack.pop_back();
+            }
+        } else if (tag == "td" || tag == "th") {
+            size_t ri = find_in_table_scope([](std::string_view t) {
+                return t == "tr" || is_table_section_tag(t) || t == "table";
+            });
+            if (ri != std::string_view::npos) {
+                if (stack.size() > ri + 1) stack.resize(ri + 1);
+                if (stack.back()->is_element() && stack.back()->tag == "table") push_implicit("tbody");
+                if (stack.back()->is_element() && is_table_section_tag(stack.back()->tag)) push_implicit("tr");
+            } else if (stack.size() > 1 && (stack.back()->tag == "td" || stack.back()->tag == "th")) {
+                stack.pop_back();
+            }
+        } else if (stack.size() > 1) {
+            // Implicit closing rules per HTML5 tree construction
             std::string_view cur_tag = stack.back()->tag;
             if (cur_tag == "p" && auto_closes_p(tag)) stack.pop_back();
             else if (cur_tag == "li" && tag == "li") stack.pop_back();
             else if ((cur_tag == "dt" || cur_tag == "dd") && (tag == "dt" || tag == "dd")) stack.pop_back();
-            else if ((cur_tag == "td" || cur_tag == "th") && (tag == "td" || tag == "th" || tag == "tr")) stack.pop_back();
-            else if (cur_tag == "tr" && tag == "tr") stack.pop_back();
             else if (cur_tag == "option" && (tag == "option" || tag == "optgroup")) stack.pop_back();
             else if (is_heading_tag(cur_tag) && is_heading_tag(tag)) stack.pop_back();
         }

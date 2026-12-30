@@ -451,34 +451,57 @@ std::vector<Length> parse_grid_tracks(std::string_view raw, float font_px, float
     return tracks;
 }
 
-void parse_grid_line(std::string_view val, int& start, int& span) {
-    start = 0; span = 1;
-    size_t slash = val.find('/');
-    auto parse_part = [](std::string_view s, int& num, bool& is_span) {
-        s = trim_view(s);
-        is_span = false;
-        if (ascii_istarts_with(s, "span ")) {
-            is_span = true;
-            parse_int(s.substr(5), num);
+bool parse_strict_int(std::string_view s, int& out) {
+    s = trim_view(s);
+    if (s.empty()) return false;
+    std::string tmp(s);
+    char* end = nullptr;
+    long v = std::strtol(tmp.c_str(), &end, 10);
+    if (end == tmp.c_str() || *end != '\0') return false;
+    out = static_cast<int>(v);
+    return true;
+}
+
+bool parse_single_grid_line(std::string_view raw, GridLine& out) {
+    out = {};
+    auto toks = split_ws(raw);
+    if (toks.empty()) return false;
+    if (toks.size() == 1 && ascii_ieq(toks[0], "auto")) return true;
+    bool has_span = false;
+    int num = 0;
+    bool has_num = false;
+    for (auto t : toks) {
+        if (ascii_ieq(t, "span")) {
+            has_span = true;
         } else {
-            parse_int(s, num);
+            int n = 0;
+            if (!has_num && parse_strict_int(t, n)) {
+                num = n;
+                has_num = true;
+            }
         }
-    };
+    }
+    if (has_span) {
+        if (has_num && num <= 0) return false;
+        out.span = has_num ? num : 1;
+        return true;
+    }
+    if (has_num && num != 0) {
+        out.line = num;
+        return true;
+    }
+    return false;
+}
+
+void parse_grid_pair(std::string_view val, GridLine& start, GridLine& end) {
+    start = {};
+    end = {};
+    size_t slash = val.find('/');
     if (slash == std::string_view::npos) {
-        int n = 0; bool sp = false;
-        parse_part(val, n, sp);
-        if (sp && n > 0) span = n;
-        else if (n > 0) start = n;
+        parse_single_grid_line(val, start);
     } else {
-        int a = 0, b = 0; bool sa = false, sb = false;
-        parse_part(val.substr(0, slash), a, sa);
-        parse_part(val.substr(slash + 1), b, sb);
-        if (sa && a > 0) span = a;
-        else if (a > 0) {
-            start = a;
-            if (sb && b > 0) span = b;
-            else if (b > a) span = b - a;
-        }
+        parse_single_grid_line(val.substr(0, slash), start);
+        parse_single_grid_line(val.substr(slash + 1), end);
     }
 }
 
@@ -868,10 +891,42 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, const std::strin
         else if (ascii_ieq(val, "color")) st.mix_blend_mode = BlendMode::Color;
         else if (ascii_ieq(val, "luminosity")) st.mix_blend_mode = BlendMode::Luminosity;
         else if (ascii_ieq(val, "plus-lighter")) st.mix_blend_mode = BlendMode::PlusLighter;
+    } else if (prop == "isolation") {
+        if (ascii_ieq(val, "isolate")) st.isolate = true;
+        else if (ascii_ieq(val, "auto")) st.isolate = false;
+    } else if (prop == "contain") {
+        if (ascii_ieq(val, "none")) {
+            st.isolate = false;
+        } else {
+            for (auto tok : split_css_tokens(val)) {
+                if (ascii_ieq(tok, "layout") || ascii_ieq(tok, "paint") ||
+                    ascii_ieq(tok, "strict") || ascii_ieq(tok, "content")) {
+                    st.isolate = true;
+                }
+            }
+        }
+    } else if (prop == "will-change") {
+        if (!ascii_ieq(val, "auto")) {
+            std::string low = ascii_lower(val);
+            if (low.find("opacity") != std::string::npos || low.find("transform") != std::string::npos ||
+                low.find("filter") != std::string::npos || low.find("z-index") != std::string::npos ||
+                low.find("isolation") != std::string::npos) {
+                st.isolate = true;
+            }
+        }
     } else if (prop == "z-index") {
-        if (ascii_ieq(val, "auto")) {
+        if (ascii_ieq(val, "auto") || ascii_ieq(val, "initial")) {
             st.z_index = 0;
             st.z_index_auto = true;
+        } else if (ascii_ieq(val, "inherit") && parent) {
+            st.z_index = parent->z_index;
+            st.z_index_auto = parent->z_index_auto;
+        } else if (ascii_istarts_with(val, "calc(") && has_matching_outer_paren(val, 4)) {
+            CalcVal cv = eval_calc_expr(val.substr(5, val.size() - 6), fp, root_font, vw, vh);
+            if (cv.ok) {
+                st.z_index = static_cast<int>(std::lround(cv.px));
+                st.z_index_auto = false;
+            }
         } else if (parse_int(val, st.z_index)) {
             st.z_index_auto = false;
         }
@@ -1933,33 +1988,37 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, const std::strin
         auto tracks = parse_grid_tracks(val, fp, root_font, vw, vh);
         if (!tracks.empty()) st.grid_auto_col = tracks[0];
     } else if (prop == "grid-column") {
-        parse_grid_line(val, st.grid_col_start, st.grid_col_span);
+        parse_grid_pair(val, st.grid_col_start, st.grid_col_end);
         st.grid_area_name.clear();
     } else if (prop == "grid-column-start") {
-        int n = 0;
-        if (ascii_istarts_with(val, "span")) { if (parse_int(trim_view(val.substr(4)), n) && n > 0) st.grid_col_span = n; }
-        else if (parse_int(val, n) && n > 0) st.grid_col_start = n;
-        st.grid_area_name.clear();
+        GridLine gl;
+        if (parse_single_grid_line(val, gl)) {
+            st.grid_col_start = gl;
+            st.grid_area_name.clear();
+        }
     } else if (prop == "grid-column-end") {
-        int n = 0;
-        if (ascii_istarts_with(val, "span")) { if (parse_int(trim_view(val.substr(4)), n) && n > 0) st.grid_col_span = n; }
-        else if (parse_int(val, n) && n > 0 && st.grid_col_start > 0 && n > st.grid_col_start) st.grid_col_span = n - st.grid_col_start;
-        st.grid_area_name.clear();
+        GridLine gl;
+        if (parse_single_grid_line(val, gl)) {
+            st.grid_col_end = gl;
+            st.grid_area_name.clear();
+        }
     } else if (prop == "grid-row") {
-        parse_grid_line(val, st.grid_row_start, st.grid_row_span);
+        parse_grid_pair(val, st.grid_row_start, st.grid_row_end);
         st.grid_area_name.clear();
     } else if (prop == "grid-row-start") {
-        int n = 0;
-        if (ascii_istarts_with(val, "span")) { if (parse_int(trim_view(val.substr(4)), n) && n > 0) st.grid_row_span = n; }
-        else if (parse_int(val, n) && n > 0) st.grid_row_start = n;
-        st.grid_area_name.clear();
+        GridLine gl;
+        if (parse_single_grid_line(val, gl)) {
+            st.grid_row_start = gl;
+            st.grid_area_name.clear();
+        }
     } else if (prop == "grid-row-end") {
-        int n = 0;
-        if (ascii_istarts_with(val, "span")) { if (parse_int(trim_view(val.substr(4)), n) && n > 0) st.grid_row_span = n; }
-        else if (parse_int(val, n) && n > 0 && st.grid_row_start > 0 && n > st.grid_row_start) st.grid_row_span = n - st.grid_row_start;
-        st.grid_area_name.clear();
+        GridLine gl;
+        if (parse_single_grid_line(val, gl)) {
+            st.grid_row_end = gl;
+            st.grid_area_name.clear();
+        }
     } else if (prop == "grid-area") {
-        // grid-area: <named-area> OR row-start / col-start [/ row-end / col-end]
+        // CSS Grid L1 §8.4: grid-area: <named-area> OR row-start [/ col-start [/ row-end [/ col-end]]]
         std::vector<std::string_view> parts;
         size_t s = 0;
         while (s <= val.size()) {
@@ -1968,15 +2027,19 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, const std::strin
             parts.push_back(trim_view(val.substr(s, sl - s)));
             s = sl + 1;
         }
-        int first_num = 0;
-        if (parts.size() == 1 && !parts[0].empty() && !ascii_ieq(parts[0], "auto") && !parse_int(parts[0], first_num)) {
+        GridLine gl0;
+        if (parts.size() == 1 && !parts[0].empty() && !parse_single_grid_line(parts[0], gl0)) {
             st.grid_area_name = std::string(parts[0]);
+            st.grid_row_start = st.grid_row_end = {};
+            st.grid_col_start = st.grid_col_end = {};
         } else {
             st.grid_area_name.clear();
-            if (parts.size() >= 1) { int n = 0; if (parse_int(parts[0], n) && n > 0) st.grid_row_start = n; }
-            if (parts.size() >= 2) { int n = 0; if (parse_int(parts[1], n) && n > 0) st.grid_col_start = n; }
-            if (parts.size() >= 3) { int n = 0; if (parse_int(parts[2], n) && n > st.grid_row_start && st.grid_row_start > 0) st.grid_row_span = n - st.grid_row_start; }
-            if (parts.size() >= 4) { int n = 0; if (parse_int(parts[3], n) && n > st.grid_col_start && st.grid_col_start > 0) st.grid_col_span = n - st.grid_col_start; }
+            st.grid_row_start = st.grid_row_end = {};
+            st.grid_col_start = st.grid_col_end = {};
+            if (parts.size() >= 1) parse_single_grid_line(parts[0], st.grid_row_start);
+            if (parts.size() >= 2) parse_single_grid_line(parts[1], st.grid_col_start);
+            if (parts.size() >= 3) parse_single_grid_line(parts[2], st.grid_row_end);
+            if (parts.size() >= 4) parse_single_grid_line(parts[3], st.grid_col_end);
         }
     }
 }

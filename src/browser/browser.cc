@@ -529,6 +529,374 @@ bool Browser::load_html(std::string_view html, const Url& base_url) {
         }
         return false;
     });
+    _js.set_computed_style_query([this](Node* n, std::string_view prop, std::string_view pseudo, std::string& out) -> bool {
+        if (!n || !_doc) return false;
+        if (_doc->dirty_style || _styles.empty()) {
+            sync_stylesheets();
+            _styles = compute_styles(*_doc, _author_sheets, media_env());
+            _has_active_animations = false;
+            for (const auto& kv : _styles) {
+                if (!kv.second.animation_name.empty() && kv.second.animation_duration > 0.0f) {
+                    _has_active_animations = true;
+                    break;
+                }
+            }
+            _doc->dirty_style = false;
+            _doc->dirty_layout = true;
+            _doc->dirty_paint = true;
+        }
+        const ComputedStyle* base_st = nullptr;
+        const LayoutBox* box = _layout ? _layout->find_box(n) : nullptr;
+        if (auto it = _styles.find(n); it != _styles.end()) {
+            base_st = &it->second;
+        } else {
+            for (const auto& kv : _iframes) {
+                if (kv.second.layout) {
+                    if (const LayoutBox* ibox = kv.second.layout->find_box(n)) {
+                        box = ibox;
+                        base_st = &ibox->style;
+                        break;
+                    }
+                }
+            }
+        }
+        if (!base_st) return false;
+
+        const ComputedStyle* st_ptr = base_st;
+        if (!pseudo.empty()) {
+            if (ascii_ieq(pseudo, "::before") || ascii_ieq(pseudo, ":before")) {
+                if (!base_st->before_style) {
+                    if (prop == "content") { out = "none"; return true; }
+                    return false;
+                }
+                st_ptr = base_st->before_style.get();
+                box = nullptr;
+            } else if (ascii_ieq(pseudo, "::after") || ascii_ieq(pseudo, ":after")) {
+                if (!base_st->after_style) {
+                    if (prop == "content") { out = "none"; return true; }
+                    return false;
+                }
+                st_ptr = base_st->after_style.get();
+                box = nullptr;
+            } else {
+                return false;
+            }
+        }
+        const ComputedStyle& st = *st_ptr;
+
+        // CSS Custom Properties (--*)
+        if (prop.size() >= 2 && prop[0] == '-' && prop[1] == '-') {
+            auto cit = st.custom_props.find(std::string(prop));
+            if (cit != st.custom_props.end()) {
+                out = cit->second;
+                return true;
+            }
+            return false;
+        }
+
+        float root_font_px = 16.0f;
+        if (const Node* de = _doc->document_element()) {
+            if (auto rit = _styles.find(de); rit != _styles.end()) root_font_px = rit->second.font_size;
+        }
+        const float vw = _layout_w > 0.0f ? _layout_w : static_cast<float>(_w);
+        const float vh = _layout_h > 0.0f ? _layout_h : static_cast<float>(_h);
+
+        auto fmt_num = [](float v) -> std::string {
+            if (!std::isfinite(v) || std::fabs(v) < 1e-4f) return "0";
+            float r = std::round(v);
+            if (std::fabs(v - r) < 1e-3f) return std::to_string(static_cast<long long>(r));
+            char buf[32];
+            std::snprintf(buf, sizeof(buf), "%.4f", static_cast<double>(v));
+            std::string s(buf);
+            while (s.size() > 1 && s.back() == '0') s.pop_back();
+            if (!s.empty() && s.back() == '.') s.pop_back();
+            return s;
+        };
+        auto fmt_px = [&](float v) -> std::string { return fmt_num(v) + "px"; };
+        auto fmt_color = [](Color c) -> std::string {
+            if (c.a == 255) {
+                return "rgb(" + std::to_string(c.r) + ", " + std::to_string(c.g) + ", " + std::to_string(c.b) + ")";
+            }
+            if (c.a == 0) {
+                return "rgba(" + std::to_string(c.r) + ", " + std::to_string(c.g) + ", " + std::to_string(c.b) + ", 0)";
+            }
+            char buf[32];
+            std::snprintf(buf, sizeof(buf), "%.3f", static_cast<double>(c.a) / 255.0);
+            std::string as(buf);
+            while (as.size() > 1 && as.back() == '0') as.pop_back();
+            if (!as.empty() && as.back() == '.') as.pop_back();
+            return "rgba(" + std::to_string(c.r) + ", " + std::to_string(c.g) + ", " + std::to_string(c.b) + ", " + as + ")";
+        };
+        auto overflow_str = [](Overflow ov) -> const char* {
+            switch (ov) {
+            case Overflow::Hidden: return "hidden";
+            case Overflow::Scroll: return "scroll";
+            case Overflow::Auto:   return "auto";
+            case Overflow::Visible:
+            default:               return "visible";
+            }
+        };
+
+        if (prop == "display") {
+            switch (st.display) {
+            case Display::None:        out = "none"; break;
+            case Display::Contents:    out = "contents"; break;
+            case Display::Block:       out = "block"; break;
+            case Display::Inline:      out = "inline"; break;
+            case Display::InlineBlock: out = "inline-block"; break;
+            case Display::Flex:        out = "flex"; break;
+            case Display::InlineFlex:  out = "inline-flex"; break;
+            case Display::Grid:        out = "grid"; break;
+            case Display::InlineGrid:  out = "inline-grid"; break;
+            case Display::Table:       out = "table"; break;
+            case Display::TableRow:    out = "table-row"; break;
+            case Display::TableCell:   out = "table-cell"; break;
+            case Display::ListItem:    out = "list-item"; break;
+            }
+            return true;
+        }
+        if (prop == "visibility") { out = st.visible ? "visible" : "hidden"; return true; }
+        if (prop == "opacity") { out = fmt_num(st.opacity); return true; }
+        if (prop == "position") {
+            switch (st.position) {
+            case Position::Static:   out = "static"; break;
+            case Position::Relative: out = "relative"; break;
+            case Position::Absolute: out = "absolute"; break;
+            case Position::Fixed:    out = "fixed"; break;
+            case Position::Sticky:   out = "sticky"; break;
+            }
+            return true;
+        }
+        if (prop == "z-index") { out = st.z_index_auto ? "auto" : std::to_string(st.z_index); return true; }
+        if (prop == "color") { out = fmt_color(st.color); return true; }
+        if (prop == "background-color") { out = fmt_color(st.background); return true; }
+        if (prop == "font-size") { out = fmt_px(st.font_size); return true; }
+        if (prop == "font-weight") { out = std::to_string(st.font_weight); return true; }
+        if (prop == "font-style") { out = st.font_italic ? "italic" : "normal"; return true; }
+        if (prop == "font-family") {
+            switch (st.font_family) {
+            case FontFamily::Serif: out = "serif"; break;
+            case FontFamily::Mono:  out = "monospace"; break;
+            case FontFamily::Sans:
+            default:                out = "sans-serif"; break;
+            }
+            return true;
+        }
+        if (prop == "line-height") { out = fmt_px(st.font_size * st.line_height); return true; }
+        if (prop == "overflow") {
+            const char* ox = overflow_str(st.overflow_x);
+            const char* oy = overflow_str(st.overflow_y);
+            out = (st.overflow_x == st.overflow_y) ? std::string(ox) : (std::string(ox) + " " + oy);
+            return true;
+        }
+        if (prop == "overflow-x") { out = overflow_str(st.overflow_x); return true; }
+        if (prop == "overflow-y") { out = overflow_str(st.overflow_y); return true; }
+        if (prop == "pointer-events") { out = st.pointer_events_none ? "none" : "auto"; return true; }
+        if (prop == "box-sizing") { out = (st.box_sizing == BoxSizing::BorderBox) ? "border-box" : "content-box"; return true; }
+        if (prop == "flex-direction") {
+            switch (st.flex_dir) {
+            case FlexDir::Row:           out = "row"; break;
+            case FlexDir::RowReverse:    out = "row-reverse"; break;
+            case FlexDir::Column:        out = "column"; break;
+            case FlexDir::ColumnReverse: out = "column-reverse"; break;
+            }
+            return true;
+        }
+        if (prop == "flex-wrap") { out = (st.flex_wrap == FlexWrap::Wrap) ? "wrap" : "nowrap"; return true; }
+        if (prop == "justify-content") {
+            switch (st.justify_content) {
+            case JustifyContent::FlexStart:    out = "flex-start"; break;
+            case JustifyContent::FlexEnd:      out = "flex-end"; break;
+            case JustifyContent::Center:       out = "center"; break;
+            case JustifyContent::SpaceBetween: out = "space-between"; break;
+            case JustifyContent::SpaceAround:  out = "space-around"; break;
+            case JustifyContent::SpaceEvenly:  out = "space-evenly"; break;
+            }
+            return true;
+        }
+        if (prop == "align-items") {
+            switch (st.align_items) {
+            case AlignItems::Stretch:   out = "stretch"; break;
+            case AlignItems::FlexStart: out = "flex-start"; break;
+            case AlignItems::FlexEnd:   out = "flex-end"; break;
+            case AlignItems::Center:    out = "center"; break;
+            case AlignItems::Auto:      out = "normal"; break;
+            }
+            return true;
+        }
+        if (prop == "text-align") {
+            switch (st.text_align) {
+            case TextAlign::Center: out = "center"; break;
+            case TextAlign::Right:  out = "right"; break;
+            case TextAlign::Left:
+            default:                out = "left"; break;
+            }
+            return true;
+        }
+        if (prop == "white-space") {
+            switch (st.white_space) {
+            case WhiteSpace::NoWrap:  out = "nowrap"; break;
+            case WhiteSpace::Pre:     out = "pre"; break;
+            case WhiteSpace::PreWrap: out = "pre-wrap"; break;
+            case WhiteSpace::PreLine: out = "pre-line"; break;
+            case WhiteSpace::Normal:
+            default:                  out = "normal"; break;
+            }
+            return true;
+        }
+        if (prop == "direction") { out = (st.direction == Direction::Rtl) ? "rtl" : "ltr"; return true; }
+        if (prop == "float") {
+            switch (st.float_mode) {
+            case FloatMode::Left:  out = "left"; break;
+            case FloatMode::Right: out = "right"; break;
+            case FloatMode::None:
+            default:               out = "none"; break;
+            }
+            return true;
+        }
+        if (prop == "width") {
+            if (box) {
+                float wv = (st.box_sizing == BoxSizing::BorderBox) ? box->border_box.w : box->content_box.w;
+                out = fmt_px(wv);
+            } else if (!st.width.is_auto() && !st.width.is_intrinsic()) {
+                out = fmt_px(st.width.resolve(vw, st.font_size, root_font_px, vw, vh));
+            } else {
+                out = "auto";
+            }
+            return true;
+        }
+        if (prop == "height") {
+            if (box) {
+                float hv = (st.box_sizing == BoxSizing::BorderBox) ? box->border_box.h : box->content_box.h;
+                out = fmt_px(hv);
+            } else if (!st.height.is_auto() && !st.height.is_intrinsic()) {
+                out = fmt_px(st.height.resolve(vh, st.font_size, root_font_px, vw, vh));
+            } else {
+                out = "auto";
+            }
+            return true;
+        }
+        if (prop == "min-width") {
+            out = st.min_width.is_auto() ? "auto" : fmt_px(st.min_width.resolve(vw, st.font_size, root_font_px, vw, vh));
+            return true;
+        }
+        if (prop == "max-width") {
+            out = st.max_width.is_auto() ? "none" : fmt_px(st.max_width.resolve(vw, st.font_size, root_font_px, vw, vh));
+            return true;
+        }
+        if (prop == "min-height") {
+            out = st.min_height.is_auto() ? "auto" : fmt_px(st.min_height.resolve(vh, st.font_size, root_font_px, vw, vh));
+            return true;
+        }
+        if (prop == "max-height") {
+            out = st.max_height.is_auto() ? "none" : fmt_px(st.max_height.resolve(vh, st.font_size, root_font_px, vw, vh));
+            return true;
+        }
+        if (prop == "top") {
+            out = st.top.is_auto() ? "auto" : fmt_px(st.top.resolve(vh, st.font_size, root_font_px, vw, vh));
+            return true;
+        }
+        if (prop == "right") {
+            out = st.right.is_auto() ? "auto" : fmt_px(st.right.resolve(vw, st.font_size, root_font_px, vw, vh));
+            return true;
+        }
+        if (prop == "bottom") {
+            out = st.bottom.is_auto() ? "auto" : fmt_px(st.bottom.resolve(vh, st.font_size, root_font_px, vw, vh));
+            return true;
+        }
+        if (prop == "left") {
+            out = st.left.is_auto() ? "auto" : fmt_px(st.left.resolve(vw, st.font_size, root_font_px, vw, vh));
+            return true;
+        }
+        if (prop == "margin-top")    { out = fmt_px(box ? box->mar_t : st.margin.top.resolve(vw, st.font_size, root_font_px, vw, vh)); return true; }
+        if (prop == "margin-right")  { out = fmt_px(box ? box->mar_r : st.margin.right.resolve(vw, st.font_size, root_font_px, vw, vh)); return true; }
+        if (prop == "margin-bottom") { out = fmt_px(box ? box->mar_b : st.margin.bottom.resolve(vw, st.font_size, root_font_px, vw, vh)); return true; }
+        if (prop == "margin-left")   { out = fmt_px(box ? box->mar_l : st.margin.left.resolve(vw, st.font_size, root_font_px, vw, vh)); return true; }
+        if (prop == "padding-top")    { out = fmt_px(box ? box->pad_t : st.padding.top.resolve(vw, st.font_size, root_font_px, vw, vh)); return true; }
+        if (prop == "padding-right")  { out = fmt_px(box ? box->pad_r : st.padding.right.resolve(vw, st.font_size, root_font_px, vw, vh)); return true; }
+        if (prop == "padding-bottom") { out = fmt_px(box ? box->pad_b : st.padding.bottom.resolve(vw, st.font_size, root_font_px, vw, vh)); return true; }
+        if (prop == "padding-left")   { out = fmt_px(box ? box->pad_l : st.padding.left.resolve(vw, st.font_size, root_font_px, vw, vh)); return true; }
+        if (prop == "border-top-width")    { out = fmt_px(st.border_top); return true; }
+        if (prop == "border-right-width")  { out = fmt_px(st.border_right); return true; }
+        if (prop == "border-bottom-width") { out = fmt_px(st.border_bottom); return true; }
+        if (prop == "border-left-width")   { out = fmt_px(st.border_left); return true; }
+        if (prop == "border-top-color")    { out = fmt_color(st.border_top_color); return true; }
+        if (prop == "border-right-color")  { out = fmt_color(st.border_right_color); return true; }
+        if (prop == "border-bottom-color") { out = fmt_color(st.border_bottom_color); return true; }
+        if (prop == "border-left-color")   { out = fmt_color(st.border_left_color); return true; }
+        if (prop == "border-radius") {
+            out = st.border_radius_pct ? (fmt_num(st.border_radius) + "%") : fmt_px(st.border_radius);
+            return true;
+        }
+        if (prop == "row-gap") { out = fmt_px(st.row_gap); return true; }
+        if (prop == "column-gap") { out = fmt_px(st.col_gap); return true; }
+        if (prop == "gap") {
+            out = (std::fabs(st.row_gap - st.col_gap) < 1e-3f) ? fmt_px(st.row_gap) : (fmt_px(st.row_gap) + " " + fmt_px(st.col_gap));
+            return true;
+        }
+        if (prop == "order") { out = std::to_string(st.order); return true; }
+        if (prop == "flex-grow") { out = fmt_num(st.flex_grow); return true; }
+        if (prop == "flex-shrink") { out = fmt_num(st.flex_shrink); return true; }
+        if (prop == "content") { out = st.has_content ? ("\"" + st.content + "\"") : "none"; return true; }
+        if (prop == "transform") {
+            if (!st.has_any_transform()) {
+                out = "none";
+                return true;
+            }
+            const float bw = box ? box->border_box.w : vw;
+            const float bh = box ? box->border_box.h : vh;
+            float t[6] = {1.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f};
+            if (st.has_legacy_transform()) {
+                float dx = st.translate_x.resolve(bw, st.font_size, root_font_px, vw, vh);
+                float dy = st.translate_y.resolve(bh, st.font_size, root_font_px, vw, vh);
+                if (dx != 0.0f || dy != 0.0f) {
+                    float tr[6] = {1.0f, 0.0f, 0.0f, 1.0f, dx, dy};
+                    ComputedStyle::mul_affine(t, tr, t);
+                }
+                if (std::fabs(st.rotate_deg) > 1e-4f) {
+                    float rad = st.rotate_deg * 0.017453292519943295f;
+                    float c = std::cos(rad), s = std::sin(rad);
+                    float rm[6] = {c, s, -s, c, 0.0f, 0.0f};
+                    ComputedStyle::mul_affine(t, rm, t);
+                }
+                if (std::fabs(st.scale_x - 1.0f) > 1e-4f || std::fabs(st.scale_y - 1.0f) > 1e-4f) {
+                    float sm[6] = {st.scale_x, 0.0f, 0.0f, st.scale_y, 0.0f, 0.0f};
+                    ComputedStyle::mul_affine(t, sm, t);
+                }
+            } else {
+                for (const auto& op : st.transforms) {
+                    float step[6] = {1.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f};
+                    switch (op.kind) {
+                    case TransformOp::Kind::Translate:
+                        step[4] = op.tx.resolve(bw, st.font_size, root_font_px, vw, vh);
+                        step[5] = op.ty.resolve(bh, st.font_size, root_font_px, vw, vh);
+                        break;
+                    case TransformOp::Kind::Scale:
+                        step[0] = op.v[0];
+                        step[3] = op.v[1];
+                        break;
+                    case TransformOp::Kind::Rotate: {
+                        float c = std::cos(op.v[0]), s = std::sin(op.v[0]);
+                        step[0] = c; step[1] = s; step[2] = -s; step[3] = c;
+                        break;
+                    }
+                    case TransformOp::Kind::Skew:
+                        step[1] = std::tan(op.v[1]);
+                        step[2] = std::tan(op.v[0]);
+                        break;
+                    case TransformOp::Kind::Matrix:
+                        for (int k = 0; k < 6; ++k) step[k] = op.v[k];
+                        break;
+                    }
+                    ComputedStyle::mul_affine(t, step, t);
+                }
+            }
+            out = "matrix(" + fmt_num(t[0]) + ", " + fmt_num(t[1]) + ", " + fmt_num(t[2]) + ", " +
+                  fmt_num(t[3]) + ", " + fmt_num(t[4]) + ", " + fmt_num(t[5]) + ")";
+            return true;
+        }
+        return false;
+    });
     _js.set_enumerate_devices_handler([this]() -> std::string {
         return _media_session.enumerate_devices_json();
     });
@@ -1712,9 +2080,7 @@ void Browser::update() {
 
     if (_doc->dirty_style) {
         sync_stylesheets();
-        load_web_fonts();
         _styles = compute_styles(*_doc, _author_sheets, menv);
-        collect_visible_images();
         _has_active_animations = false;
         for (const auto& kv : _styles) {
             if (!kv.second.animation_name.empty() && kv.second.animation_duration > 0.0f) {
@@ -1726,6 +2092,8 @@ void Browser::update() {
         _doc->dirty_layout = true;
     }
     if (_doc->dirty_layout) {
+        load_web_fonts();
+        collect_visible_images();
         _layout = compute_layout(*_doc, _styles, _fonts, _images, _layout_w, _layout_h);
         _content_w = _layout ? _layout->border_box.w : _layout_w;
         _content_h = _layout ? _layout->border_box.h : _layout_h;

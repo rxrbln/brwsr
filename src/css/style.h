@@ -66,6 +66,14 @@ struct GridAreaRect {
     int col_span = 1;
 };
 
+struct GridLine {
+    int line = 0; // >0: 1-based from start, <0: from explicit end (-1 = last), 0 = auto/span
+    int span = 0; // >0: explicit `span N`
+    bool is_auto() const { return line == 0 && span == 0; }
+    bool is_line() const { return line != 0; }
+    bool is_span() const { return span > 0; }
+};
+
 struct Length {
     enum class Unit : uint8_t { Auto, Px, Percent, Em, Rem, Vw, Vh, Fr, Calc, MaxContent, MinContent, FitContent };
     float value = 0.0f;
@@ -154,6 +162,7 @@ struct ComputedStyle {
     float     filter_grayscale = 0.0f;
     float     backdrop_blur = 0.0f;    // backdrop-filter: blur(Npx)
     BlendMode mix_blend_mode = BlendMode::Normal;
+    bool      isolate = false;         // isolation: isolate / contain: layout|paint / will-change
     bool      has_clearfix = false;    // ::after { clear: both }
     bool      list_marker = true;  // list-style-type != none
     int       z_index = 0;
@@ -352,12 +361,12 @@ struct ComputedStyle {
     std::vector<Length> grid_rows;
     std::unordered_map<std::string, GridAreaRect> grid_areas;
     std::string grid_area_name;
-    bool   grid_auto_flow_col = false;
-    Length grid_auto_col = Length::auto_len();
-    int grid_col_start = 0; // 1-based explicit start, 0 = auto
-    int grid_col_span = 1;
-    int grid_row_start = 0;
-    int grid_row_span = 1;
+    bool     grid_auto_flow_col = false;
+    Length   grid_auto_col = Length::auto_len();
+    GridLine grid_col_start;
+    GridLine grid_col_end;
+    GridLine grid_row_start;
+    GridLine grid_row_end;
 
     // CSS Animations & Transitions
     std::string animation_name;

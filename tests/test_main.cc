@@ -1897,7 +1897,7 @@ void test_hit_test_live_stream_webrtc_and_benchmarks() {
                 "(function(){"
                 "  'use strict';"
                 "  const cs = getComputedStyle(document.body);"
-                "  const csOk = (cs.paddingLeft === '0px' && cs['margin-top'] === '0px');"
+                "  const csOk = (cs.paddingLeft === '0px' && cs['margin-top'] === '8px');"
                 "  const sliceOk = (Array.prototype.slice.call('ABC').join('-') === 'A-B-C');"
                 "  const boxOk = (typeof new String('XY') === 'object' && ('0' in new String('XY')));"
                 "  const rxOk = (/[\\s\\S]/.test('\\n') && /[\\s\\S]/.test('a'));"
