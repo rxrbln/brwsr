@@ -5243,6 +5243,9 @@ void test_agent1_woff2_avif_typo() {
             seq.align();
 
             BitW frm;
+            frm.put(0, 1);  // disable_cdf_update=0
+            frm.put(0, 1);  // allow_screen_content_tools=0
+            frm.put(0, 1);  // render_and_frame_size_different=0
             frm.put(1, 1);  // uniform_tile_spacing=1
             frm.put(32, 8); // base_q=32
             frm.put(0, 1);  // dq_ydc=0
@@ -5413,6 +5416,104 @@ void test_agent1_woff2_avif_typo() {
         // Truncated/corrupt AVIF fails cleanly
         brwsr::Image bad_img;
         CHECK(!brwsr::decode_image(avif_opaque.data(), 20, bad_img));
+
+        // 2x1 'grid' derived AVIF + 'colr' nclx + 'irot' 90 deg CCW (32x16 -> 16x32)
+        {
+            std::vector<uint8_t> ftyp_b;
+            ftyp_b.insert(ftyp_b.end(), {'a','v','i','f', 0,0,0,0, 'm','i','f','1','m','i','a','f'});
+            auto ftyp = make_box("ftyp", ftyp_b);
+
+            std::vector<uint8_t> pitm_b; push_be16(pitm_b, 1);
+            auto pitm = make_fullbox("pitm", 0, 0, pitm_b);
+
+            std::vector<uint8_t> iinf_b;
+            push_be16(iinf_b, 3);
+            {
+                std::vector<uint8_t> e; push_be16(e, 1); push_be16(e, 0);
+                e.insert(e.end(), {'g','r','i','d', 0});
+                auto b = make_fullbox("infe", 2, 0, e);
+                iinf_b.insert(iinf_b.end(), b.begin(), b.end());
+            }
+            for (uint16_t tid = 2; tid <= 3; ++tid) {
+                std::vector<uint8_t> e; push_be16(e, tid); push_be16(e, 0);
+                e.insert(e.end(), {'a','v','0','1', 0});
+                auto b = make_fullbox("infe", 2, 0, e);
+                iinf_b.insert(iinf_b.end(), b.begin(), b.end());
+            }
+            auto iinf = make_fullbox("iinf", 0, 0, iinf_b);
+
+            std::vector<uint8_t> dimg_b;
+            push_be16(dimg_b, 1); push_be16(dimg_b, 2); push_be16(dimg_b, 2); push_be16(dimg_b, 3);
+            auto dimg = make_box("dimg", dimg_b);
+            auto iref = make_fullbox("iref", 0, 0, dimg);
+
+            // ipco: 1=ispe(32x16), 2=colr(nclx BT.601 full), 3=irot(1 => 90 deg CCW)
+            std::vector<uint8_t> ispe_b; push_be32(ispe_b, 32); push_be32(ispe_b, 16);
+            auto ispe = make_fullbox("ispe", 0, 0, ispe_b);
+            std::vector<uint8_t> colr_b = {'n','c','l','x', 0,1, 0,13, 0,6, 0x80};
+            auto colr = make_box("colr", colr_b);
+            std::vector<uint8_t> irot_b = {1};
+            auto irot = make_box("irot", irot_b);
+
+            std::vector<uint8_t> ipco_b;
+            ipco_b.insert(ipco_b.end(), ispe.begin(), ispe.end());
+            ipco_b.insert(ipco_b.end(), colr.begin(), colr.end());
+            ipco_b.insert(ipco_b.end(), irot.begin(), irot.end());
+            auto ipco = make_box("ipco", ipco_b);
+
+            std::vector<uint8_t> ipma_b;
+            push_be32(ipma_b, 1);
+            push_be16(ipma_b, 1); ipma_b.push_back(3); ipma_b.push_back(1); ipma_b.push_back(2); ipma_b.push_back(3);
+            auto ipma = make_fullbox("ipma", 0, 0, ipma_b);
+
+            std::vector<uint8_t> iprp_b;
+            iprp_b.insert(iprp_b.end(), ipco.begin(), ipco.end());
+            iprp_b.insert(iprp_b.end(), ipma.begin(), ipma.end());
+            auto iprp = make_box("iprp", iprp_b);
+
+            // Grid payload: ver=0, flags=0 (16-bit), rows-1=0, cols-1=1, w=32, h=16
+            std::vector<uint8_t> grid_pay = {0, 0, 0, 1, 0, 32, 0, 16};
+            auto idat = make_box("idat", grid_pay);
+
+            auto assemble_grid = [&](uint32_t off2, uint32_t off3) {
+                std::vector<uint8_t> iloc_b;
+                iloc_b.push_back(0x44); iloc_b.push_back(0x00);
+                push_be16(iloc_b, 3);
+                // Item 1 (grid in idat: construction_method=1)
+                push_be16(iloc_b, 1); push_be16(iloc_b, 1); push_be16(iloc_b, 0); push_be16(iloc_b, 1);
+                push_be32(iloc_b, 0); push_be32(iloc_b, static_cast<uint32_t>(grid_pay.size()));
+                // Item 2 & 3 (av01 in mdat: construction_method=0)
+                push_be16(iloc_b, 2); push_be16(iloc_b, 0); push_be16(iloc_b, 0); push_be16(iloc_b, 1);
+                push_be32(iloc_b, off2); push_be32(iloc_b, static_cast<uint32_t>(color_av1.size()));
+                push_be16(iloc_b, 3); push_be16(iloc_b, 0); push_be16(iloc_b, 0); push_be16(iloc_b, 1);
+                push_be32(iloc_b, off3); push_be32(iloc_b, static_cast<uint32_t>(color_av1.size()));
+                auto iloc = make_fullbox("iloc", 1, 0, iloc_b);
+
+                std::vector<uint8_t> meta_b;
+                meta_b.insert(meta_b.end(), pitm.begin(), pitm.end());
+                meta_b.insert(meta_b.end(), iinf.begin(), iinf.end());
+                meta_b.insert(meta_b.end(), iref.begin(), iref.end());
+                meta_b.insert(meta_b.end(), iprp.begin(), iprp.end());
+                meta_b.insert(meta_b.end(), idat.begin(), idat.end());
+                meta_b.insert(meta_b.end(), iloc.begin(), iloc.end());
+                auto meta = make_fullbox("meta", 0, 0, meta_b);
+
+                std::vector<uint8_t> mdat_b = color_av1;
+                mdat_b.insert(mdat_b.end(), color_av1.begin(), color_av1.end());
+                auto mdat = make_box("mdat", mdat_b);
+
+                std::vector<uint8_t> file;
+                file.insert(file.end(), ftyp.begin(), ftyp.end());
+                file.insert(file.end(), meta.begin(), meta.end());
+                file.insert(file.end(), mdat.begin(), mdat.end());
+                return std::pair<std::vector<uint8_t>, uint32_t>{file, static_cast<uint32_t>(ftyp.size() + meta.size() + 8u)};
+            };
+            uint32_t moff = assemble_grid(0, 0).second;
+            auto avif_grid = assemble_grid(moff, moff + static_cast<uint32_t>(color_av1.size())).first;
+            brwsr::Image gimg;
+            CHECK(brwsr::decode_image(avif_grid.data(), avif_grid.size(), gimg));
+            CHECK(gimg.valid() && gimg.width == 16 && gimg.height == 32);
+        }
     }
 }
 

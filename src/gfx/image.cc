@@ -85,13 +85,28 @@ bool decode_avif_internal(const uint8_t* data, size_t len, Image& out) {
         uint32_t height = 0;
         uint8_t  pixi_channels = 0;
         bool     is_alpha_aux = false;
+        bool     has_colr = false;
+        uint8_t  colr_cp = 2, colr_tc = 2, colr_mc = 2;
+        bool     colr_full_range = false;
+        bool     has_irot = false;
+        uint8_t  irot_angle = 0; // 0..3 (angle * 90 deg CCW)
+        bool     has_imir = false;
+        uint8_t  imir_axis = 0;  // 0 = vertical flip (top-to-bottom), 1 = horizontal flip (left-to-right)
         std::vector<uint8_t> av1c;
+    };
+    struct TransformOp {
+        bool is_rot = true; // true = irot, false = imir
+        uint8_t param = 0;
     };
     struct ItemProps {
         uint32_t width = 0;
         uint32_t height = 0;
         uint8_t  pixi_channels = 0;
         bool     is_alpha_aux = false;
+        bool     has_colr = false;
+        uint8_t  colr_cp = 2, colr_tc = 2, colr_mc = 2;
+        bool     colr_full_range = false;
+        std::vector<TransformOp> transforms;
         std::vector<uint8_t> av1c;
     };
     struct ItemRef {
@@ -284,6 +299,19 @@ bool decode_avif_internal(const uint8_t* data, size_t len, Image& out) {
                             pe_ent.pixi_channels = data[pb.payload_off + 4u];
                         } else if (pb.type == fourcc('a','v','1','C') && pb.payload_len >= 4u) {
                             pe_ent.av1c.assign(data + pb.payload_off, data + pb.next_off);
+                        } else if (pb.type == fourcc('c','o','l','r') && pb.payload_len >= 11u &&
+                                   abi::rd_be32(data + pb.payload_off) == fourcc('n','c','l','x')) {
+                            pe_ent.has_colr = true;
+                            pe_ent.colr_cp = static_cast<uint8_t>(abi::rd_be16(data + pb.payload_off + 4u) & 0xFFu);
+                            pe_ent.colr_tc = static_cast<uint8_t>(abi::rd_be16(data + pb.payload_off + 6u) & 0xFFu);
+                            pe_ent.colr_mc = static_cast<uint8_t>(abi::rd_be16(data + pb.payload_off + 8u) & 0xFFu);
+                            pe_ent.colr_full_range = (data[pb.payload_off + 10u] & 0x80u) != 0;
+                        } else if (pb.type == fourcc('i','r','o','t') && pb.payload_len >= 1u) {
+                            pe_ent.has_irot = true;
+                            pe_ent.irot_angle = static_cast<uint8_t>(data[pb.payload_off] & 3u);
+                        } else if (pb.type == fourcc('i','m','i','r') && pb.payload_len >= 1u) {
+                            pe_ent.has_imir = true;
+                            pe_ent.imir_axis = static_cast<uint8_t>(data[pb.payload_off] & 1u);
                         } else if (pb.type == fourcc('a','u','x','C') && pb.payload_len > 4u) {
                             const char* s = reinterpret_cast<const char*>(data + pb.payload_off + 4u);
                             size_t slen = 0;
@@ -334,6 +362,15 @@ bool decode_avif_internal(const uint8_t* data, size_t len, Image& out) {
                                 }
                                 if (src_p.pixi_channels > 0) dst_p.pixi_channels = src_p.pixi_channels;
                                 if (src_p.is_alpha_aux) dst_p.is_alpha_aux = true;
+                                if (src_p.has_colr) {
+                                    dst_p.has_colr = true;
+                                    dst_p.colr_cp = src_p.colr_cp;
+                                    dst_p.colr_tc = src_p.colr_tc;
+                                    dst_p.colr_mc = src_p.colr_mc;
+                                    dst_p.colr_full_range = src_p.colr_full_range;
+                                }
+                                if (src_p.has_irot) dst_p.transforms.push_back({true, src_p.irot_angle});
+                                if (src_p.has_imir) dst_p.transforms.push_back({false, src_p.imir_axis});
                                 if (!src_p.av1c.empty()) dst_p.av1c = src_p.av1c;
                             }
                         }
@@ -345,10 +382,10 @@ bool decode_avif_internal(const uint8_t* data, size_t len, Image& out) {
         pos = box.next_off;
     }
 
-    // Fallback to first 'av01' item if pitm was omitted
+    // Fallback to first 'av01' or 'grid' item if pitm was omitted
     if (!has_primary) {
         for (const auto& kv : item_types) {
-            if (kv.second == fourcc('a','v','0','1')) {
+            if (kv.second == fourcc('a','v','0','1') || kv.second == fourcc('g','r','i','d')) {
                 primary_id = kv.first;
                 has_primary = true;
                 break;
@@ -357,7 +394,11 @@ bool decode_avif_internal(const uint8_t* data, size_t len, Image& out) {
     }
     if (!has_primary) return false;
     auto tit = item_types.find(primary_id);
-    if (tit != item_types.end() && tit->second != fourcc('a','v','0','1')) return false;
+    if (tit != item_types.end() &&
+        tit->second != fourcc('a','v','0','1') &&
+        tit->second != fourcc('g','r','i','d')) {
+        return false;
+    }
 
     auto extract_item = [&](uint32_t iid, std::vector<uint8_t>& bytes) -> bool {
         bytes.clear();
@@ -381,19 +422,29 @@ bool decode_avif_internal(const uint8_t* data, size_t len, Image& out) {
         return !bytes.empty();
     };
 
-    auto decode_av1_item = [&](uint32_t iid, media::VideoFrame& vf) -> bool {
+    auto decode_av1_item = [&](uint32_t iid, media::VideoFrame& vf, const ItemProps* inherit_colr) -> bool {
         std::vector<uint8_t> payload;
         if (!extract_item(iid, payload)) return false;
         media::StreamInfo st;
         st.type = media::MediaType::Video;
         st.codec = media::CodecId::Av1;
+        media::Av1VideoDecoder dec;
         auto pit = item_props.find(iid);
         if (pit != item_props.end()) {
             st.width = pit->second.width;
             st.height = pit->second.height;
             st.extradata = pit->second.av1c;
+            if (pit->second.has_colr) {
+                dec.set_container_color_config(pit->second.colr_cp, pit->second.colr_tc,
+                                               pit->second.colr_mc, pit->second.colr_full_range);
+            } else if (inherit_colr && inherit_colr->has_colr) {
+                dec.set_container_color_config(inherit_colr->colr_cp, inherit_colr->colr_tc,
+                                               inherit_colr->colr_mc, inherit_colr->colr_full_range);
+            }
+        } else if (inherit_colr && inherit_colr->has_colr) {
+            dec.set_container_color_config(inherit_colr->colr_cp, inherit_colr->colr_tc,
+                                           inherit_colr->colr_mc, inherit_colr->colr_full_range);
         }
-        media::Av1VideoDecoder dec;
         if (!dec.open(st)) return false;
         media::Packet pkt;
         pkt.keyframe = true;
@@ -401,8 +452,68 @@ bool decode_avif_internal(const uint8_t* data, size_t len, Image& out) {
         return dec.decode(pkt, vf) && vf.valid();
     };
 
+    // Decode either a single 'av01' item or an ISO/IEC 23008-12 'grid' derived image
+    auto decode_item_frame = [&](uint32_t iid, media::VideoFrame& vf) -> bool {
+        auto it = item_types.find(iid);
+        const bool is_grid = (it != item_types.end() && it->second == fourcc('g','r','i','d'));
+        if (!is_grid) return decode_av1_item(iid, vf, nullptr);
+
+        std::vector<uint8_t> gpay;
+        if (!extract_item(iid, gpay) || gpay.size() < 8u || gpay[0] != 0u) return false;
+        const bool field32 = (gpay[1] & 1u) != 0u;
+        const uint32_t rows = static_cast<uint32_t>(gpay[2]) + 1u;
+        const uint32_t cols = static_cast<uint32_t>(gpay[3]) + 1u;
+        uint32_t gw = 0, gh = 0;
+        if (field32) {
+            if (gpay.size() < 12u) return false;
+            gw = abi::rd_be32(gpay.data() + 4u);
+            gh = abi::rd_be32(gpay.data() + 8u);
+        } else {
+            gw = abi::rd_be16(gpay.data() + 4u);
+            gh = abi::rd_be16(gpay.data() + 6u);
+        }
+        if (gw == 0 || gh == 0 || gw > 16384u || gh > 16384u) return false;
+
+        std::vector<uint32_t> tile_ids;
+        for (const auto& ir : item_refs) {
+            if (ir.type == fourcc('d','i','m','g') && ir.from_id == iid) {
+                tile_ids.insert(tile_ids.end(), ir.to_ids.begin(), ir.to_ids.end());
+            }
+        }
+        if (tile_ids.size() != static_cast<size_t>(rows) * cols) return false;
+
+        const ItemProps* gprops = nullptr;
+        auto gpit = item_props.find(iid);
+        if (gpit != item_props.end()) gprops = &gpit->second;
+
+        vf.width = gw;
+        vf.height = gh;
+        vf.format = media::PixelFormat::Rgba8;
+        vf.rgba.assign(static_cast<size_t>(gw) * gh * 4u, 0);
+
+        uint32_t tile_w = 0, tile_h = 0;
+        for (uint32_t r = 0; r < rows; ++r) {
+            for (uint32_t c = 0; c < cols; ++c) {
+                media::VideoFrame tvf;
+                if (!decode_av1_item(tile_ids[static_cast<size_t>(r) * cols + c], tvf, gprops)) return false;
+                if (tile_w == 0) { tile_w = tvf.width; tile_h = tvf.height; }
+                const uint32_t dst_x0 = c * tile_w;
+                const uint32_t dst_y0 = r * tile_h;
+                if (dst_x0 >= gw || dst_y0 >= gh) continue;
+                const uint32_t copy_w = std::min(tvf.width, gw - dst_x0);
+                const uint32_t copy_h = std::min(tvf.height, gh - dst_y0);
+                for (uint32_t y = 0; y < copy_h; ++y) {
+                    std::memcpy(vf.rgba.data() + (static_cast<size_t>(dst_y0 + y) * gw + dst_x0) * 4u,
+                                tvf.rgba.data() + static_cast<size_t>(y) * tvf.width * 4u,
+                                static_cast<size_t>(copy_w) * 4u);
+                }
+            }
+        }
+        return vf.valid();
+    };
+
     media::VideoFrame color_vf;
-    if (!decode_av1_item(primary_id, color_vf)) return false;
+    if (!decode_item_frame(primary_id, color_vf)) return false;
 
     uint32_t out_w = color_vf.width;
     uint32_t out_h = color_vf.height;
@@ -447,7 +558,7 @@ bool decode_avif_internal(const uint8_t* data, size_t len, Image& out) {
 
     if (has_alpha) {
         media::VideoFrame alpha_vf;
-        if (decode_av1_item(alpha_id, alpha_vf)) {
+        if (decode_item_frame(alpha_id, alpha_vf)) {
             bool premul = false;
             for (const auto& ir : item_refs) {
                 if (ir.type == fourcc('p','r','e','m') && ir.from_id == primary_id) {
@@ -470,6 +581,45 @@ bool decode_avif_internal(const uint8_t* data, size_t len, Image& out) {
                         dst[x * 4u + 2u] = static_cast<uint8_t>(std::min<uint32_t>(255u, (static_cast<uint32_t>(dst[x * 4u + 2u]) * 255u + a / 2u) / a));
                     }
                 }
+            }
+        }
+    }
+
+    // Apply transformative properties (irot, imir) in ipma order
+    if (ppit != item_props.end() && !ppit->second.transforms.empty()) {
+        for (const auto& op : ppit->second.transforms) {
+            const uint32_t cur_w = static_cast<uint32_t>(out.width);
+            const uint32_t cur_h = static_cast<uint32_t>(out.height);
+            if (op.is_rot) {
+                const uint8_t ang = op.param & 3u;
+                if (ang == 0u) continue;
+                const uint32_t nw = (ang & 1u) ? cur_h : cur_w;
+                const uint32_t nh = (ang & 1u) ? cur_w : cur_h;
+                std::vector<uint8_t> rot(static_cast<size_t>(nw) * nh * 4u);
+                for (uint32_t y = 0; y < cur_h; ++y) {
+                    for (uint32_t x = 0; x < cur_w; ++x) {
+                        uint32_t dx = x, dy = y;
+                        if (ang == 1u) { dx = y; dy = cur_w - 1u - x; }          // 90 deg CCW
+                        else if (ang == 2u) { dx = cur_w - 1u - x; dy = cur_h - 1u - y; } // 180 deg
+                        else { dx = cur_h - 1u - y; dy = x; }                    // 270 deg CCW
+                        std::memcpy(rot.data() + (static_cast<size_t>(dy) * nw + dx) * 4u,
+                                    out.rgba.data() + (static_cast<size_t>(y) * cur_w + x) * 4u, 4u);
+                    }
+                }
+                out.width = static_cast<int>(nw);
+                out.height = static_cast<int>(nh);
+                out.rgba = std::move(rot);
+            } else {
+                std::vector<uint8_t> mir(out.rgba.size());
+                for (uint32_t y = 0; y < cur_h; ++y) {
+                    for (uint32_t x = 0; x < cur_w; ++x) {
+                        const uint32_t dx = (op.param == 1u) ? (cur_w - 1u - x) : x;
+                        const uint32_t dy = (op.param == 0u) ? (cur_h - 1u - y) : y;
+                        std::memcpy(mir.data() + (static_cast<size_t>(dy) * cur_w + dx) * 4u,
+                                    out.rgba.data() + (static_cast<size_t>(y) * cur_w + x) * 4u, 4u);
+                    }
+                }
+                out.rgba = std::move(mir);
             }
         }
     }
