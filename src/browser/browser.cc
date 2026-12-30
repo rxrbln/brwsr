@@ -668,10 +668,12 @@ bool Browser::load_html(std::string_view html, const Url& base_url) {
     _js.dispatch_window_event("load");
 
     // Pump timers, async fetches, dynamic scripts, and stylesheets so SPAs hydrate
-    // cards/lists/images before the first layout & image collection pass.
-    for (int settle = 0; settle < 3; ++settle) {
+    // cards/lists/images and standard anti-flicker timers (typically 1000ms) settle
+    // before the first layout & image collection pass.
+    static constexpr double kSettleSteps[] = { 100.0, 200.0, 1050.0 };
+    for (double step_ms : kSettleSteps) {
         if (initial_load_elapsed_ms() >= kInitialLoadScriptBudgetMs) break;
-        _js.tick_timers(100.0);
+        _js.tick_timers(step_ms);
         drain_async_fetches();
         run_scripts(_doc->root.get());
         if (sync_stylesheets()) _doc->mark_dirty();
@@ -1242,12 +1244,12 @@ void Browser::run_scripts(Node* root) {
                         const bool has_src = node->has_attr("src");
                         const bool has_async = node->has_attr("async");
                         const bool has_defer = node->has_attr("defer");
-                        // HTML5 §4.12.1.1: classic scripts without defer/async run first;
-                        // external defer & non-async module scripts run in document order next;
-                        // async scripts (external classic or module) run after.
+                        // HTML5 §4.12.1.1: classic scripts (and already-fetched async scripts)
+                        // run in document order; external defer (without async) and non-async
+                        // module scripts run in document order after classic scripts.
                         const uint8_t phase = is_mod
-                            ? (has_async ? 2u : 1u)
-                            : ((has_src && has_async) ? 2u : ((has_src && has_defer) ? 1u : 0u));
+                            ? (has_async ? 0u : 1u)
+                            : ((has_src && has_defer && !has_async) ? 1u : 0u);
                         if (node->has_attr("nomodule") || !is_js) {
                             _executed_scripts.insert(node->id);
                         } else if (has_src) {

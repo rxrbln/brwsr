@@ -51,9 +51,16 @@ void Node::remove_attr(std::string_view name) {
 
 bool Node::has_class(std::string_view cls) const {
     if (cls.empty()) return false;
-    auto list = split_ws(attr("class"));
-    for (auto tok : list)
-        if (tok == cls) return true;
+    const std::string_view ca = attr("class");
+    const size_t n = ca.size();
+    const size_t clen = cls.size();
+    size_t i = 0;
+    while (i < n) {
+        while (i < n && is_ascii_space(ca[i])) ++i;
+        size_t start = i;
+        while (i < n && !is_ascii_space(ca[i])) ++i;
+        if (i - start == clen && ca.substr(start, clen) == cls) return true;
+    }
     return false;
 }
 

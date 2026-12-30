@@ -18,6 +18,7 @@
 #include "css/css.h"
 #include "css/style.h"
 #include "gfx/font.h"
+#include "gfx/glsl_translate.h"
 #include "gfx/image.h"
 #include "gfx/paint.h"
 #include "gfx/svg.h"
@@ -2519,6 +2520,172 @@ void test_api_gaps_brotli_color4_layer_layout_svg_streams_idb() {
 #endif
 }
 
+void test_webgl2_glsl_transforms_shadow_and_es_compliance() {
+    // 1. GLSL ES 1.00 & 3.00 -> Desktop GLSL 330 core translation
+    {
+        std::string v100 = brwsr::glsl_es_to_desktop_330(
+            "precision mediump float;\nattribute vec2 aPos;\nvarying vec2 vUv;\n"
+            "void main() { vUv = aPos; gl_Position = vec4(aPos, 0.0, 1.0); }", true);
+        CHECK(v100.find("#version 330 core") != std::string::npos);
+        CHECK(v100.find("in vec2 aPos;") != std::string::npos);
+        CHECK(v100.find("out vec2 vUv;") != std::string::npos);
+
+        std::string f100 = brwsr::glsl_es_to_desktop_330(
+            "precision highp float;\nvarying vec2 vUv;\nuniform sampler2D uTex;\n"
+            "void main() { gl_FragColor = texture2D(uTex, vUv); }", false);
+        CHECK(f100.find("#version 330 core") != std::string::npos);
+        CHECK(f100.find("in vec2 vUv;") != std::string::npos);
+        CHECK(f100.find("texture(uTex, vUv)") != std::string::npos);
+        CHECK(f100.find("_brwsr_fragColor") != std::string::npos);
+
+        std::string f300 = brwsr::glsl_es_to_desktop_330(
+            "#version 300 es\nprecision highp float;\nin vec2 vUv;\nout vec4 oCol;\n"
+            "void main() { oCol = vec4(vUv, 0.0, 1.0); }", false);
+        CHECK(f300.find("#version 330 core") != std::string::npos);
+        CHECK(f300.find("out vec4 oCol;") != std::string::npos);
+    }
+
+    // 2. Zero-alloc Node::has_class, fast query_selector paths, and CSS RuleIndex cascade
+    {
+        auto doc = brwsr::parse_html(
+            "<!doctype html><html><body>"
+            "<div id='hero' class='card  featured\tactive' data-role='main'>"
+            "<span class='badge'>ok</span>"
+            "</div></body></html>");
+        brwsr::Node* hero = brwsr::query_selector(doc->root.get(), "#hero");
+        CHECK(hero != nullptr && hero->tag == "div");
+        CHECK(hero->has_class("card") && hero->has_class("featured") && hero->has_class("active"));
+        CHECK(!hero->has_class("car") && !hero->has_class("featured active") && !hero->has_class(""));
+        CHECK(brwsr::query_selector(doc->root.get(), ".featured") == hero);
+        CHECK(brwsr::query_selector(doc->root.get(), "[data-role]") == hero);
+        auto badges = brwsr::query_selector_all(doc->root.get(), "span");
+        CHECK(badges.size() == 1 && badges[0]->has_class("badge"));
+
+        std::vector<brwsr::Stylesheet> sheets;
+        sheets.push_back(brwsr::parse_css(
+            "div { color: rgb(1, 2, 3); }\n"
+            ".featured { color: rgb(10, 20, 30); }\n"
+            "#hero { color: rgb(40, 50, 60); }\n"));
+        auto styles = brwsr::compute_styles(*doc, sheets, 800, 600);
+        CHECK(styles[hero].color.r == 40 && styles[hero].color.g == 50 && styles[hero].color.b == 60);
+    }
+
+    // 3. CSS 2D affine transform (rotate) software rasterization
+    {
+        brwsr::Browser b(120, 120, true);
+        b.load_html(
+            "<!doctype html><html><body style='margin:0;background:#ffffff;'>"
+            "<div style='position:absolute;left:40px;top:40px;width:40px;height:40px;"
+            "background:#ff0000;transform:rotate(45deg);'></div></body></html>",
+            brwsr::Url::parse("https://example.test/transform"));
+        b.render_software();
+        const auto& sw = b.software_renderer();
+        // Center (60,60) is red; rotated diamond extends to (60, 34) which is outside unrotated box [40..80]
+        const uint8_t* px = sw.pixels();
+        auto r_at = [&](int x, int y) { return px[(y * 120 + x) * 4 + 0]; };
+        auto g_at = [&](int x, int y) { return px[(y * 120 + x) * 4 + 1]; };
+        CHECK(r_at(60, 60) > 200 && g_at(60, 60) < 30);
+        CHECK(r_at(60, 36) > 200 && g_at(60, 36) < 30);
+    }
+
+#ifdef BRWSR_HAS_RIVR_JS
+    // 4. WebGL 2.0 context + VAO + Canvas2D putImageData(Uint8ClampedArray) + Shadow DOM slotchange timing
+    //    + ECMAScript standards (CreateMethodProperty, lazy fn prototype, Unicode Pattern_Syntax,
+    //      try/finally block scope, arrow template literal lookahead, resolved URL IDL)
+    {
+        brwsr::Browser b(400, 300, true);
+        b.load_html(R"HTML(
+            <!doctype html><html><body>
+              <canvas id="gl2c" width="32" height="32"></canvas>
+              <canvas id="c2d" width="8" height="8"></canvas>
+              <a id="lnk" href="sub/page.html">x</a>
+              <div id="host"><span slot="media">ok</span></div>
+              <div id="res"></div>
+              <script>
+                (function() {
+                  // WebGL 2.0
+                  const c = document.getElementById('gl2c');
+                  const gl = c.getContext('webgl2');
+                  let gl2Ok = false;
+                  if (gl) {
+                    const vao = gl.createVertexArray();
+                    gl.bindVertexArray(vao);
+                    gl.clearColor(0, 1, 0, 1);
+                    gl.clear(gl.COLOR_BUFFER_BIT);
+                    const px = new Uint8Array(4);
+                    gl.readPixels(8, 8, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, px);
+                    gl2Ok = (px[0] === 0 && px[1] === 255 && px[2] === 0 && px[3] === 255);
+                  }
+
+                  // Canvas2D putImageData with Uint8ClampedArray
+                  const c2 = document.getElementById('c2d').getContext('2d');
+                  const id = c2.createImageData(4, 4);
+                  id.data[0] = 12; id.data[1] = 34; id.data[2] = 56; id.data[3] = 255;
+                  c2.putImageData(id, 0, 0);
+                  const rd = c2.getImageData(0, 0, 1, 1);
+                  const c2dOk = (rd.data[0] === 12 && rd.data[1] === 34 && rd.data[2] === 56 && rd.data[3] === 255);
+
+                  // Resolved URL IDL getter
+                  const hrefOk = (document.getElementById('lnk').href === 'https://example.test/dir/sub/page.html');
+
+                  // ECMA-262 CreateMethodProperty + Intl.DateTimeFormat subclass + getOwnPropertyDescriptors
+                  class SubDTF extends Intl.DateTimeFormat {
+                    format(d) { return 'F:' + super.format(d); }
+                  }
+                  const dtfOk = new SubDTF('en').format(new Date(0)).startsWith('F:');
+                  function ShellCtor() {}
+                  const descs = Object.getOwnPropertyDescriptors(Intl.DateTimeFormat);
+                  descs.prototype.value = { tag: 7 };
+                  Object.defineProperties(ShellCtor, descs);
+                  const shellOk = (ShellCtor.prototype.tag === 7);
+
+                  // Babel lazy function prototype defineProperty + instanceof
+                  function BabelCls() { if (!(this instanceof BabelCls)) throw new Error('bad'); }
+                  Object.defineProperty(BabelCls, 'prototype', { writable: false });
+                  const babelOk = (new BabelCls() instanceof BabelCls);
+
+                  // Unicode Pattern_Syntax & Pattern_White_Space
+                  const uniOk = /\p{Pattern_Syntax}/u.test('{') && !/\p{Pattern_Syntax}/u.test('a') && /\p{Pattern_White_Space}/u.test(' ');
+
+                  // try/finally lexical block scope isolation
+                  let tfOk = false;
+                  (function() {
+                    var s = { f() { tfOk = true; } };
+                    try { const s = false; return s; } finally { s.f(); }
+                  })();
+
+                  // Arrow function parameter default with template literal interpolation
+                  const arrowFn = (e, t = { msg: `hi ${e.name}` }) => t.msg;
+                  const arrowOk = (arrowFn({ name: 'world' }) === 'hi world');
+
+                  // Shadow DOM slotchange microtask checkpoint (not drained inside insertBefore!)
+                  const host = document.getElementById('host');
+                  const sr = host.attachShadow({ mode: 'open' });
+                  const tpl = document.createElement('template');
+                  tpl.innerHTML = '<slot name="media"></slot>';
+                  const frag = tpl.content.cloneNode(true);
+                  const slotEl = frag.querySelector('slot');
+                  sr.insertBefore(frag, null);
+                  let slotFired = 0;
+                  slotEl.addEventListener('slotchange', () => {
+                    slotFired = slotEl.assignedNodes().length;
+                    document.getElementById('res').setAttribute('data-slot', String(slotFired));
+                  });
+
+                  document.getElementById('res').setAttribute('data-ok',
+                    [gl2Ok, c2dOk, hrefOk, dtfOk, shellOk, babelOk, uniOk, tfOk, arrowOk].join(','));
+                })();
+              </script>
+            </body></html>
+        )HTML", brwsr::Url::parse("https://example.test/dir/index.html"));
+        b.tick_frame(false, 0.02f);
+        auto* res = b.document()->get_element_by_id("res");
+        CHECK(res && res->attr("data-ok") == "true,true,true,true,true,true,true,true,true");
+        CHECK(res && res->attr("data-slot") == "1");
+    }
+#endif
+}
+
 } // namespace
 
 int main() {
@@ -2551,6 +2718,7 @@ int main() {
     test_hit_test_live_stream_webrtc_and_benchmarks();
     test_cssom_grid_typography_clip_and_sticky();
     test_api_gaps_brotli_color4_layer_layout_svg_streams_idb();
+    test_webgl2_glsl_transforms_shadow_and_es_compliance();
 
     std::printf("brwsr tests: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

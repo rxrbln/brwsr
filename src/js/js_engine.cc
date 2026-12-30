@@ -11590,16 +11590,17 @@ void install_native_dom_prototypes(DomBridge* b, JSObject* node_proto, JSObject*
     }, "querySelector"));
 
     rt->setObjProp(el_proto, rt->internProp("querySelectorAll"), make_native_fn(rt, [](JSRuntime* r, JSVal th, const JSVal* a, u32 argc) -> JSVal {
+        if (r->execDeadlineMs > 0.0 && vmNowMs() >= r->execDeadlineMs) {
+            r->execTimedOut = true;
+            r->throwRangeError("Script execution timed out");
+        }
         auto* br = get_bridge(r);
         Node* n = unwrap_node(r, th);
         if (!br || !n || argc == 0) return wrap_node_list(br, {});
         std::string sel = r->toString(a[0]);
-        std::vector<Node*> out;
-        for (const auto& ch : n->children) {
-            auto sub = query_selector_all(ch.get(), sel);
-            out.insert(out.end(), sub.begin(), sub.end());
-        }
-        return wrap_node_list(br, out);
+        auto all = query_selector_all(n, sel);
+        if (!all.empty() && all.front() == n) all.erase(all.begin());
+        return wrap_node_list(br, all);
     }, "querySelectorAll"));
 
     rt->setObjProp(el_proto, rt->internProp("getElementsByTagName"), make_native_fn(rt, [](JSRuntime* r, JSVal th, const JSVal* a, u32 argc) -> JSVal {
@@ -11763,6 +11764,10 @@ void init_dom_bindings(DomBridge* b) {
     }, "querySelector"));
 
     rt->setObjProp(b->doc_obj, rt->internProp("querySelectorAll"), make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        if (r->execDeadlineMs > 0.0 && vmNowMs() >= r->execDeadlineMs) {
+            r->execTimedOut = true;
+            r->throwRangeError("Script execution timed out");
+        }
         auto* br = get_bridge(r);
         if (!br || !br->doc || argc == 0) return wrap_node_list(br, {});
         return wrap_node_list(br, query_selector_all(br->doc->root.get(), r->toString(a[0])));
@@ -13392,7 +13397,12 @@ void init_dom_bindings(DomBridge* b) {
         if (argc >= 4 && a[3] != JS_UNDEF && a[3] != JS_NULL) req.body = r->toString(a[3]);
         ++br->http_fetch_attempts;
         JsHttpResponse res;
-        if (!(*br->http_fetcher)(req, res)) {
+        // Network I/O wait time must not count against the JS CPU execution deadline.
+        const double t_io0 = vmNowMs();
+        const bool fetched_ok = (*br->http_fetcher)(req, res);
+        const double io_ms = vmNowMs() - t_io0;
+        if (r->execDeadlineMs > 0.0 && io_ms > 0.0) r->execDeadlineMs += io_ms;
+        if (!fetched_ok) {
             auto& fs = br->fetch_failures[fail_key];
             ++fs.count;
             fs.last_ms = now_ms;
@@ -15106,10 +15116,31 @@ void JsEngine::set_image_loader_handler(ImageLoaderHandler fn) {
     if (_impl->active) _impl->active->bridge.image_loader = &_impl->image_loader;
 }
 
+namespace {
+struct ScopedExecDeadline {
+    JSRuntime& rt;
+    double prev_deadline;
+    bool prev_timed_out;
+    ScopedExecDeadline(JSRuntime& r, double budget_ms)
+        : rt(r), prev_deadline(r.execDeadlineMs), prev_timed_out(r.execTimedOut) {
+        double target = vmNowMs() + budget_ms;
+        if (prev_deadline <= 0.0 || target < prev_deadline) {
+            rt.execDeadlineMs = target;
+        }
+        rt.execTimedOut = false;
+    }
+    ~ScopedExecDeadline() {
+        rt.execDeadlineMs = prev_deadline;
+        rt.execTimedOut = prev_timed_out;
+    }
+};
+} // namespace
+
 void JsEngine::notify_layout_and_scroll(float scroll_x, float scroll_y, float vw, float vh) {
     auto state = _impl->active;
     if (!state || !state->rt || state->bridge.detached) return;
     JSRuntime& rt = *state->rt;
+    ScopedExecDeadline deadline_guard(rt, 3000.0);
     JSVal fn = rt.globals[rt.internGlobal("__brwsr_check_observers")];
     if (!isTag(fn, TAG_FUNC)) return;
     ErrFrame ef;
@@ -15228,26 +15259,6 @@ void JsEngine::sync_visual_viewport(float offset_x, float offset_y, float page_x
     if (std::fabs(prev_px - page_x) > 0.5 || std::fabs(prev_py - page_y) > 0.5)
         fire_vv("scroll");
 }
-
-namespace {
-struct ScopedExecDeadline {
-    JSRuntime& rt;
-    double prev_deadline;
-    bool prev_timed_out;
-    ScopedExecDeadline(JSRuntime& r, double budget_ms)
-        : rt(r), prev_deadline(r.execDeadlineMs), prev_timed_out(r.execTimedOut) {
-        double target = vmNowMs() + budget_ms;
-        if (prev_deadline <= 0.0 || target < prev_deadline) {
-            rt.execDeadlineMs = target;
-        }
-        rt.execTimedOut = false;
-    }
-    ~ScopedExecDeadline() {
-        rt.execDeadlineMs = prev_deadline;
-        rt.execTimedOut = prev_timed_out;
-    }
-};
-} // namespace
 
 bool JsEngine::eval(std::string_view code, std::string* out_result, std::string* out_error,
                     std::string_view script_url) {
@@ -15541,6 +15552,7 @@ bool JsEngine::dispatch_iframe_window_event(Node* iframe, std::string_view event
     if (!state || !state->rt || state->bridge.detached || !iframe || !iframe->iframe_doc) return false;
     JSRuntime& rt = *state->rt;
     DomBridge* b = &state->bridge;
+    ScopedExecDeadline deadline_guard(rt, 2000.0);
     JSVal roots[3] = { JS_UNDEF, JS_UNDEF, JS_UNDEF }; // iframe_val, iwin, ev_val
     GcFrame gf{rt.gcTop, roots, 3};
     rt.gcTop = &gf;
@@ -15620,6 +15632,7 @@ bool JsEngine::dispatch_event(Node* target, std::string_view event_type, bool* o
     if (!state || !state->rt || !state->bridge.doc || state->bridge.detached) return false;
     JSRuntime& rt = *state->rt;
     DomBridge& br = state->bridge;
+    ScopedExecDeadline deadline_guard(rt, 3000.0);
 
     bool bubbles = !(event_type == "load" || event_type == "error" || event_type == "readystatechange" ||
                      event_type == "focus" || event_type == "blur" || event_type == "scroll" ||
@@ -15861,6 +15874,7 @@ bool JsEngine::dispatch_submit_event(Node* form, Node* submitter) {
     if (!state || !state->rt || !state->bridge.doc || state->bridge.detached || !form) return true;
     JSRuntime& rt = *state->rt;
     DomBridge& br = state->bridge;
+    ScopedExecDeadline deadline_guard(rt, 3000.0);
     JSObject* ev = rt.newObject(0, rt.eventProto ? rt.eventProto : rt.objProto);
     JSVal ev_root = fromPtr(TAG_OBJ, ev);
     GcFrame gf{rt.gcTop, &ev_root, 1};
@@ -15942,6 +15956,7 @@ bool JsEngine::dispatch_window_event(std::string_view event_type) {
     if (!state || !state->rt || !state->bridge.doc || state->bridge.detached) return false;
     JSRuntime& rt = *state->rt;
     DomBridge& br = state->bridge;
+    ScopedExecDeadline deadline_guard(rt, 3000.0);
     JSObject* ev = rt.newObject(0, rt.eventProto ? rt.eventProto : rt.objProto);
     JSVal ev_root = fromPtr(TAG_OBJ, ev);
     GcFrame gf{rt.gcTop, &ev_root, 1};
@@ -16028,7 +16043,7 @@ void JsEngine::tick_timers(double advance_ms) {
     drain_microtasks_safe(rt);
 
     // Fire any due timers (non-blocking, bounded per tick to prevent hangs)
-    ScopedExecDeadline deadline_guard(rt, 3000.0);
+    ScopedExecDeadline deadline_guard(rt, 4000.0);
     constexpr int kMaxTimersPerTick = 64;
     const double cutoff = vmNowMs() + std::max(0.0, advance_ms);
     for (int fired = 0; fired < kMaxTimersPerTick; ++fired) {
