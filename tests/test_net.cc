@@ -5,13 +5,16 @@
 #include "test_dir.h"
 #include "browser/browser.h"
 #include "net/http.h"
+#include "net/http2.h"
 #include "net/public_suffix.h"
 #include "net/security.h"
 
+#include <algorithm>
 #include <arpa/inet.h>
 #include <atomic>
 #include <csignal>
 #include <cstdio>
+#include <cstdlib>
 #include <functional>
 #include <mutex>
 #include <netinet/in.h>
@@ -21,6 +24,13 @@
 #include <thread>
 #include <unistd.h>
 #include <vector>
+
+#ifdef BRWSR_HAS_OPENSSL
+#include <openssl/evp.h>
+#include <openssl/pem.h>
+#include <openssl/ssl.h>
+#include <openssl/x509v3.h>
+#endif
 
 int g_net_pass = 0, g_net_fail = 0;
 
@@ -414,6 +424,315 @@ void test_sloppy_compression() {
     for (const char* bad : {"/gzCut", "/zBadSum", "/zCut"}) CHECK(!c.fetch(srv.url(bad)).ok());
 }
 
+#ifdef BRWSR_HAS_OPENSSL
+// Self-signed certificate for localhost, created at run time and valid for one day.
+struct TestCert {
+    EVP_PKEY* key = EVP_EC_gen("P-256");
+    X509* cert = X509_new();
+
+    TestCert() {
+        X509_set_version(cert, X509_VERSION_3);
+        ASN1_INTEGER_set(X509_get_serialNumber(cert), 1);
+        X509_gmtime_adj(X509_getm_notBefore(cert), -3600);
+        X509_gmtime_adj(X509_getm_notAfter(cert), 86400);
+        X509_set_pubkey(cert, key);
+        X509_NAME* name = X509_NAME_new();
+        X509_NAME_add_entry_by_txt(name, "CN", MBSTRING_ASC, reinterpret_cast<const unsigned char*>("brwsr test"), -1, -1, 0);
+        X509_set_subject_name(cert, name);
+        X509_set_issuer_name(cert, name);
+        X509_NAME_free(name);
+        add_extension(NID_basic_constraints, "critical,CA:TRUE");
+        add_extension(NID_subject_alt_name, "DNS:localhost");
+        X509_sign(cert, key, EVP_sha256());
+    }
+    ~TestCert() {
+        X509_free(cert);
+        EVP_PKEY_free(key);
+    }
+    TestCert(const TestCert&) = delete;
+    TestCert& operator=(const TestCert&) = delete;
+
+    void add_extension(int nid, const char* value) {
+        X509V3_CTX ctx;
+        X509V3_set_ctx_nodb(&ctx);
+        X509V3_set_ctx(&ctx, cert, cert, nullptr, nullptr, 0);
+        X509_EXTENSION* ext = X509V3_EXT_conf_nid(nullptr, &ctx, nid, value);
+        X509_add_ext(cert, ext, -1);
+        X509_EXTENSION_free(ext);
+    }
+    bool write_pem(const std::string& path) const {
+        FILE* fp = std::fopen(path.c_str(), "wb");
+        const bool ok = fp && PEM_write_X509(fp, cert) == 1;
+        if (fp) std::fclose(fp);
+        return ok;
+    }
+};
+
+std::string h2_frame(H2FrameType type, uint8_t flags, uint32_t stream, const std::string& payload) {
+    std::string f;
+    for (int shift : {16, 8, 0}) f.push_back(static_cast<char>(payload.size() >> shift));
+    f.push_back(static_cast<char>(type));
+    f.push_back(static_cast<char>(flags));
+    for (int shift : {24, 16, 8, 0}) f.push_back(static_cast<char>(stream >> shift));
+    return f + payload;
+}
+
+// HEADERS with every field as an HPACK literal without indexing, independent of the browser's encoder
+std::string h2_head(uint32_t stream, const HttpHeaderList& fields, bool end = false) {
+    std::string block;
+    auto put = [&](const std::string& s) {
+        block.push_back(static_cast<char>(s.size())); // < 127, no Huffman coding
+        block += s;
+    };
+    for (const auto& kv : fields) {
+        block.push_back('\0');
+        put(kv.first);
+        put(kv.second);
+    }
+    return h2_frame(H2FrameType::Headers, static_cast<uint8_t>(h2_flags::kEndHeaders | (end ? h2_flags::kEndStream : 0)),
+                    stream, block);
+}
+
+std::string h2_data(uint32_t stream, const std::string& body, bool end = true) {
+    return h2_frame(H2FrameType::Data, end ? h2_flags::kEndStream : 0, stream, body);
+}
+
+// HTTP/2 over TLS on localhost: `handler` maps the request fields to the frames of the response.
+class H2TestServer {
+public:
+    using Handler = std::function<std::string(const HttpHeaderList& request, uint32_t stream)>;
+
+    H2TestServer(const TestCert& cert, Handler handler) : _handler(std::move(handler)) {
+        _ctx = SSL_CTX_new(TLS_server_method());
+        SSL_CTX_use_certificate(_ctx, cert.cert);
+        SSL_CTX_use_PrivateKey(_ctx, cert.key);
+        SSL_CTX_set_alpn_select_cb(_ctx, [](SSL*, const unsigned char** out, unsigned char* out_len,
+                                            const unsigned char* in, unsigned int in_len, void*) {
+            for (unsigned int i = 0; i + 2 < in_len; i += in[i] + 1u) {
+                if (in[i] != 2 || in[i + 1] != 'h' || in[i + 2] != '2') continue;
+                *out = in + i + 1;
+                *out_len = 2;
+                return SSL_TLSEXT_ERR_OK;
+            }
+            return SSL_TLSEXT_ERR_ALERT_FATAL;
+        }, nullptr);
+        _fd = ::socket(AF_INET, SOCK_STREAM, 0);
+        sockaddr_in a{};
+        a.sin_family = AF_INET;
+        a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        socklen_t len = sizeof(a);
+        ::bind(_fd, reinterpret_cast<sockaddr*>(&a), sizeof(a));
+        ::listen(_fd, 32);
+        ::getsockname(_fd, reinterpret_cast<sockaddr*>(&a), &len);
+        _port = ntohs(a.sin_port);
+        _thread = std::thread([this]() { run(); });
+    }
+    ~H2TestServer() {
+        _stop = true;
+        _thread.join();
+        for (auto& t : _conns) t.join();
+        ::close(_fd);
+        SSL_CTX_free(_ctx);
+    }
+
+    Url url(const std::string& path) const { return Url::parse("https://localhost:" + std::to_string(_port) + path); }
+    int connections() const { return _handshakes; }
+    size_t requests(const std::string& path) {
+        std::lock_guard<std::mutex> lk(_mu);
+        return static_cast<size_t>(std::count(_paths.begin(), _paths.end(), path));
+    }
+
+private:
+    void run() {
+        while (!_stop) {
+            pollfd p{_fd, POLLIN, 0};
+            if (::poll(&p, 1, 20) <= 0) continue;
+            const int c = ::accept(_fd, nullptr, nullptr);
+            if (c < 0) continue;
+            _conns.emplace_back([this, c]() {
+                timeval tv{0, 20000};
+                ::setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+                SSL* ssl = SSL_new(_ctx);
+                SSL_set_fd(ssl, c);
+                if (accept_tls(ssl)) {
+                    ++_handshakes;
+                    serve(ssl);
+                }
+                SSL_free(ssl);
+                ::close(c);
+            });
+        }
+    }
+    bool retry(SSL* ssl, int ret) const {
+        const int err = SSL_get_error(ssl, ret);
+        return !_stop && (err == SSL_ERROR_WANT_READ || err == SSL_ERROR_WANT_WRITE);
+    }
+    bool accept_tls(SSL* ssl) const {
+        for (;;) {
+            const int ret = SSL_accept(ssl);
+            if (ret == 1 || !retry(ssl, ret)) return ret == 1;
+        }
+    }
+    bool read_exact(SSL* ssl, std::string& out, size_t n) const {
+        out.assign(n, '\0');
+        for (size_t got = 0; got < n;) {
+            const int ret = SSL_read(ssl, out.data() + got, static_cast<int>(n - got));
+            if (ret > 0) got += static_cast<size_t>(ret);
+            else if (!retry(ssl, ret)) return false;
+        }
+        return true;
+    }
+    void serve(SSL* ssl) {
+        HpackCodec dec;
+        std::string in, reply = h2_frame(H2FrameType::Settings, 0, 0, "");
+        if (!read_exact(ssl, in, 24)) return; // connection preface
+        for (;;) {
+            if (!reply.empty() && SSL_write(ssl, reply.data(), static_cast<int>(reply.size())) <= 0) return;
+            reply.clear();
+            if (!read_exact(ssl, in, 9)) return;
+            auto u8 = [&](size_t i) { return static_cast<uint32_t>(static_cast<uint8_t>(in[i])); };
+            const size_t len = u8(0) << 16 | u8(1) << 8 | u8(2);
+            const auto type = static_cast<H2FrameType>(u8(3));
+            const uint32_t flags = u8(4), stream = u8(5) << 24 | u8(6) << 16 | u8(7) << 8 | u8(8);
+            if (len > 0 && !read_exact(ssl, in, len)) return;
+            if (type == H2FrameType::Settings && !(flags & h2_flags::kAck)) {
+                reply = h2_frame(H2FrameType::Settings, h2_flags::kAck, 0, "");
+            } else if (type == H2FrameType::Headers) {
+                HttpHeaderList fields;
+                const size_t skip = flags & h2_flags::kPriority ? 5 : 0;
+                if (!dec.decode(reinterpret_cast<const uint8_t*>(in.data()) + skip, len - skip, fields)) return;
+                {
+                    std::lock_guard<std::mutex> lk(_mu);
+                    for (const auto& kv : fields)
+                        if (kv.first == ":path") _paths.push_back(kv.second);
+                }
+                reply = _handler(fields, stream);
+            }
+        }
+    }
+
+    Handler _handler;
+    SSL_CTX* _ctx = nullptr;
+    int _fd = -1;
+    uint16_t _port = 0;
+    std::atomic<bool> _stop{false};
+    std::atomic<int> _handshakes{0};
+    std::thread _thread;
+    std::vector<std::thread> _conns;
+    std::mutex _mu;
+    std::vector<std::string> _paths;
+};
+
+std::string h2_test_reply(const HttpHeaderList& req, uint32_t id) {
+    auto field = [&](const char* name) {
+        for (const auto& kv : req)
+            if (kv.first == name) return kv.second;
+        return std::string();
+    };
+    const std::string path = field(":path");
+    const std::pair<std::string, std::string> ok{":status", "200"}, type{"content-type", "text/plain"},
+        cc{"cache-control", "max-age=600"};
+    if (path == "/ok") return h2_head(id, {ok, type, cc, {"content-length", "8"}}) + h2_data(id, "complete");
+    if (path == "/ok2") return h2_head(id, {ok, type, cc}) + h2_data(id, "comp", false) + h2_data(id, "lete");
+    if (path == "/short") return h2_head(id, {ok, type, cc, {"content-length", "100"}}) + h2_data(id, "partial");
+    if (path == "/long") return h2_head(id, {ok, type, cc, {"content-length", "2"}}) + h2_data(id, "too much");
+    if (path == "/hints")
+        return h2_head(id, {{":status", "103"}, {"link", "</a.css>"}, {"set-cookie", "early=1"}}) +
+               h2_head(id, {ok, type, {"x-final", "1"}}) + h2_data(id, "final");
+    if (path == "/interimOnly") return h2_head(id, {{":status", "103"}}, true);
+    if (path == "/reset")
+        return h2_head(id, {ok, type, cc}) + h2_data(id, "partial", false) +
+               h2_frame(H2FrameType::RstStream, 0, id, std::string("\0\0\0\2", 4));
+    if (path == "/multi")
+        return h2_head(id, {ok, {"vary", "Origin"}, {"vary", "Accept"}, {"etag", "\"1\""}, {"etag", "\"2\""},
+                            {"set-cookie", "c1=1"}, {"set-cookie", "c2=2"}}) + h2_data(id, "m");
+    if (path == "/twoLocations")
+        return h2_head(id, {{":status", "302"}, {"location", "/ok"}, {"location", "/ok2"}}, true);
+    if (path == "/redirect") return h2_head(id, {{":status", "302"}, {"location", "/ok"}}, true);
+    if (path == "/etag") {
+        if (field("if-none-match") == "\"v1\"")
+            return h2_head(id, {{":status", "304"}, {"etag", "\"v1\""}, {"x-seen", "again"}}, true);
+        return h2_head(id, {ok, type, {"cache-control", "no-cache"}, {"etag", "\"v1\""}}) + h2_data(id, "body v1");
+    }
+    if (path == "/gz") return h2_head(id, {ok, type, {"content-encoding", "gzip"}}) + h2_data(id, kGzipText);
+    if (path == "/gzCut")
+        return h2_head(id, {ok, type, cc, {"content-encoding", "gzip"}}) + h2_data(id, kGzipText.substr(0, 28));
+    return h2_head(id, {{":status", "404"}}, true);
+}
+
+void test_http2_responses() {
+    const TestDir dir("net_h2");
+    const TestCert cert, stranger;
+    CHECK(cert.write_pem(dir.path + "/ca.pem"));
+    // OpenSSL's own setting for the default trust store; certificate checks stay as in the browser
+    ::setenv("SSL_CERT_FILE", (dir.path + "/ca.pem").c_str(), 1);
+    auto prev = std::signal(SIGPIPE, SIG_IGN); // the server side writes through OpenSSL
+    {
+        H2TestServer srv(cert, h2_test_reply), untrusted(stranger, h2_test_reply);
+        HttpClient c;
+        CHECK(c.fetch(srv.url("/ok")).body_text() == "complete");
+        CHECK(!c.fetch(untrusted.url("/ok")).ok() && untrusted.requests("/ok") == 0);
+
+        const std::vector<const char*> good = {"/ok", "/ok2", "/hints", "/multi", "/redirect", "/etag", "/gz"};
+        const std::vector<const char*> bad = {"/short", "/long", "/interimOnly", "/reset", "/twoLocations", "/gzCut"};
+        for (const char* path : good) {
+            const HttpResponse r = c.fetch(srv.url(path));
+            if (!r.ok()) std::fprintf(stderr, "  %s: %d %s\n", path, r.status, r.error.c_str());
+            CHECK(r.ok());
+        }
+        for (const char* path : bad) {
+            const HttpResponse r = c.fetch(srv.url(path));
+            if (r.error.empty()) std::fprintf(stderr, "  %s: no error, status %d\n", path, r.status);
+            CHECK(!r.error.empty());
+        }
+        CHECK(srv.connections() == 1); // one multiplexed session, so this was HTTP/2
+
+        HttpResponse r = c.fetch(srv.url("/hints"));
+        CHECK(r.status == 200 && r.body_text() == "final" && r.headers.count("x-final") && !r.headers.count("link"));
+        r = c.fetch(srv.url("/multi"));
+        CHECK(r.headers["vary"] == "Origin, Accept" && r.headers["etag"] == "\"1\"" && r.set_cookies.size() == 2);
+        CHECK(c.cookie_count() == 2 && !r.headers.count("set-cookie"));
+        CHECK(c.fetch(srv.url("/gz")).body_text() == "compressed text, compressed text, compressed text\n");
+
+        // Batch: 304 gives the stored body, incomplete responses fail and were never cached
+        std::vector<Url> urls;
+        for (const char* path : good) urls.push_back(srv.url(path));
+        for (const char* path : bad) urls.push_back(srv.url(path));
+        const size_t ok_before = srv.requests("/ok"), etag_before = srv.requests("/etag");
+        auto batch = c.fetch_batch_shared(urls);
+        for (const char* path : good) CHECK(batch[srv.url(path).str()] && batch[srv.url(path).str()]->ok());
+        for (const char* path : bad) {
+            CHECK(batch[srv.url(path).str()] && !batch[srv.url(path).str()]->ok());
+            CHECK(srv.requests(path) >= 2);
+        }
+        CHECK(srv.requests("/ok") == ok_before && srv.requests("/etag") == etag_before + 1);
+        auto etag = batch[srv.url("/etag").str()];
+        CHECK(etag && etag->status == 200 && etag->body_text() == "body v1" && etag->headers.count("x-seen"));
+        CHECK(batch[srv.url("/redirect").str()]->body_text() == "complete");
+
+        auto stream = [&](const char* path, std::string& body) {
+            return c.fetch_stream(srv.url(path), {}, [&](const uint8_t* p, size_t n) {
+                body.append(reinterpret_cast<const char*>(p), n);
+                return true;
+            });
+        };
+        for (const char* path : {"/ok", "/ok2", "/hints", "/redirect"}) {
+            std::string body;
+            CHECK(stream(path, body).ok() && body == (std::string(path) == "/hints" ? "final" : "complete"));
+        }
+        for (const char* path : {"/short", "/long", "/interimOnly", "/reset", "/twoLocations"}) {
+            std::string body;
+            const HttpStreamResult sr = stream(path, body);
+            if (sr.error.empty()) std::fprintf(stderr, "  stream %s: no error, status %d\n", path, sr.status);
+            CHECK(!sr.error.empty() && !sr.ok());
+        }
+        CHECK(srv.connections() == 1);
+    }
+    std::signal(SIGPIPE, prev);
+    ::unsetenv("SSL_CERT_FILE");
+}
+#endif
+
 void test_request_headers() {
     TestServer srv([](const std::string&) { return http_ok("x"); });
     HttpClient c;
@@ -498,6 +817,9 @@ void run_net_tests() {
     test_no_sigpipe();
     test_response_framing();
     test_sloppy_compression();
+#ifdef BRWSR_HAS_OPENSSL
+    test_http2_responses();
+#endif
     test_request_headers();
     test_csp_and_sri();
     std::printf("net tests: %d passed, %d failed\n", g_net_pass, g_net_fail);

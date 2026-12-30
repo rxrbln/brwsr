@@ -5282,6 +5282,7 @@ static bool h2_length_matches(const HttpHeaderList& fields, int status, std::str
 
 HttpResponse HttpClient::finish_h2_response(const Url& url, std::string_view method, H2ExchangeResult& x,
                                             bool store_cookies) {
+    if (x.error.empty() && x.status < 200) x.error = "Malformed HTTP response"; // ended after an interim response
     if (!x.error.empty()) {
         HttpResponse r;
         r.final_url = url;
@@ -5903,6 +5904,7 @@ HttpStreamResult HttpClient::fetch_stream_http(const Url& url, int redirects_lef
             if (sr.aborted || !sr.error.empty()) return sr;
             sr.aborted = h2res.aborted;
             sr.error = std::move(h2res.error);
+            if (sr.error.empty() && sr.status < 200) sr.error = "Malformed HTTP response";
             if (sr.error.empty() && !h2_length_matches(h2res.headers, sr.status, meth, sr.bytes_received))
                 sr.error = "Truncated HTTP response";
             return sr;
