@@ -2,6 +2,7 @@
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
+#include "test_dir.h"
 #include "net/http.h"
 #include "net/public_suffix.h"
 
@@ -9,7 +10,6 @@
 #include <atomic>
 #include <csignal>
 #include <cstdio>
-#include <filesystem>
 #include <functional>
 #include <mutex>
 #include <netinet/in.h>
@@ -30,21 +30,6 @@ using namespace brwsr;
     if (cond) { ++g_net_pass; } \
     else { ++g_net_fail; std::fprintf(stderr, "FAIL [%s:%d]: %s\n", __FILE__, __LINE__, #cond); } \
 } while (0)
-
-// Directory private to this process, so parallel suites never share files; removed on scope exit.
-struct TestDir {
-    std::string path;
-    explicit TestDir(const char* name)
-        : path("objs/brwsr_" + std::string(name) + "_" + std::to_string(static_cast<long>(::getpid()))) {
-        clear();
-        std::error_code ec;
-        std::filesystem::create_directories(path, ec);
-    }
-    ~TestDir() { clear(); }
-    TestDir(const TestDir&) = delete;
-    TestDir& operator=(const TestDir&) = delete;
-    void clear() { std::error_code ec; std::filesystem::remove_all(path, ec); }
-};
 
 // Loopback HTTP server on an ephemeral port: `handler` maps one raw request to the raw response bytes.
 class TestServer {

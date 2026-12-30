@@ -2,6 +2,7 @@
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
+#include "test_dir.h"
 #include "js/wasm.h"
 #include "media/jit.h"
 #include "media/jit_dsp.h"
@@ -47,7 +48,6 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
-#include <filesystem>
 #include <cstring>
 #include <string>
 #include <vector>
@@ -65,17 +65,6 @@ extern int g_gfx_pass, g_gfx_fail;
 namespace {
 
 int g_pass = 0, g_fail = 0;
-
-// Private to this process and removed afterwards, so runs neither share files nor see stale results.
-struct TestDir {
-    std::string path;
-    explicit TestDir(const char* name)
-        : path("/tmp/brwsr_" + std::string(name) + "_" + std::to_string(static_cast<long>(::getpid()))) { clear(); }
-    ~TestDir() { clear(); }
-    TestDir(const TestDir&) = delete;
-    TestDir& operator=(const TestDir&) = delete;
-    void clear() { std::error_code ec; std::filesystem::remove_all(path, ec); }
-};
 
 #define CHECK(cond) do { \
     if (cond) { ++g_pass; } \
@@ -3442,7 +3431,8 @@ void test_agent4_net_security_quic() {
 
 #ifndef BRWSR_KRNL
         // Cookie jar disk persistence round-trip
-        std::string cpath = "/tmp/brwsr_agent4_cookies_" + std::to_string(static_cast<long>(::getpid())) + ".tsv";
+        const TestDir cookie_dir("agent4_cookies");
+        const std::string cpath = cookie_dir.path + "/cookies.tsv";
         CHECK(http.save_cookies(cpath));
         brwsr::HttpClient http2;
         CHECK(http2.load_cookies(cpath));
@@ -3454,7 +3444,6 @@ void test_agent4_net_security_quic() {
         CHECK(loaded_hdr.find("sess_only=") == std::string::npos); // non-persistent session cookie excluded
         CHECK(http2.build_cookie_header(https_root, true, true, true).find("secret_ho=") == std::string::npos);
         CHECK(http2.build_cookie_header(https_root, false, false, false).find("ss_strict=") == std::string::npos);
-        ::unlink(cpath.c_str());
 #endif
     }
 
@@ -3788,7 +3777,8 @@ void test_agent4_net_security_quic() {
                     }
                 });
 
-                std::string cache_dir = "/tmp/brwsr_agent4_cache_" + std::to_string(static_cast<long>(::getpid()));
+                const TestDir http_cache("agent4_cache");
+                const std::string& cache_dir = http_cache.path;
                 std::string base = "http://127.0.0.1:" + std::to_string(port);
 
                 // Client 1 fetches /cached -> persists to disk, discovers Alt-Svc, advertises image/avif
@@ -3849,9 +3839,6 @@ void test_agent4_net_security_quic() {
 
                 stop_srv.store(true);
                 srv_thread.join();
-                // Clean up temporary cache directory
-                std::string rm_cmd = "rm -rf " + cache_dir;
-                (void)std::system(rm_cmd.c_str());
             }
             ::close(srv);
         }
