@@ -1490,8 +1490,31 @@ bool Browser::load_html(std::string_view html, const Url& base_url) {
         if (prop == "border-right-color")  { out = fmt_color(st.border_right_color); return true; }
         if (prop == "border-bottom-color") { out = fmt_color(st.border_bottom_color); return true; }
         if (prop == "border-left-color")   { out = fmt_color(st.border_left_color); return true; }
+        auto fmt_corner_rad = [&](float v, bool pct) {
+            return pct ? (fmt_num(v) + "%") : fmt_px(v);
+        };
+        if (prop == "border-top-left-radius")     { out = fmt_corner_rad(st.border_radius_tl, st.border_radius_tl_pct); return true; }
+        if (prop == "border-top-right-radius")    { out = fmt_corner_rad(st.border_radius_tr, st.border_radius_tr_pct); return true; }
+        if (prop == "border-bottom-right-radius") { out = fmt_corner_rad(st.border_radius_br, st.border_radius_br_pct); return true; }
+        if (prop == "border-bottom-left-radius")  { out = fmt_corner_rad(st.border_radius_bl, st.border_radius_bl_pct); return true; }
         if (prop == "border-radius") {
-            out = st.border_radius_pct ? (fmt_num(st.border_radius) + "%") : fmt_px(st.border_radius);
+            auto eq_c = [](float a, bool ap, float b, bool bp) { return ap == bp && std::fabs(a - b) < 1e-3f; };
+            std::string tl = fmt_corner_rad(st.border_radius_tl, st.border_radius_tl_pct);
+            std::string tr = fmt_corner_rad(st.border_radius_tr, st.border_radius_tr_pct);
+            std::string br = fmt_corner_rad(st.border_radius_br, st.border_radius_br_pct);
+            std::string bl = fmt_corner_rad(st.border_radius_bl, st.border_radius_bl_pct);
+            if (eq_c(st.border_radius_tl, st.border_radius_tl_pct, st.border_radius_tr, st.border_radius_tr_pct) &&
+                eq_c(st.border_radius_tl, st.border_radius_tl_pct, st.border_radius_br, st.border_radius_br_pct) &&
+                eq_c(st.border_radius_tl, st.border_radius_tl_pct, st.border_radius_bl, st.border_radius_bl_pct)) {
+                out = tl;
+            } else if (eq_c(st.border_radius_tl, st.border_radius_tl_pct, st.border_radius_br, st.border_radius_br_pct) &&
+                       eq_c(st.border_radius_tr, st.border_radius_tr_pct, st.border_radius_bl, st.border_radius_bl_pct)) {
+                out = tl + " " + tr;
+            } else if (eq_c(st.border_radius_tr, st.border_radius_tr_pct, st.border_radius_bl, st.border_radius_bl_pct)) {
+                out = tl + " " + tr + " " + br;
+            } else {
+                out = tl + " " + tr + " " + br + " " + bl;
+            }
             return true;
         }
         if (prop == "row-gap") { out = fmt_px(st.row_gap); return true; }
@@ -4033,7 +4056,13 @@ void Browser::update() {
                     DrawCmd ring;
                     ring.op = DrawOp::BorderRect;
                     ring.rect = fr;
-                    ring.radius = std::max(3.0f, fbox->style.border_radius + 2.0f);
+                    CornerRadii fr_r = fbox->style.resolve_border_radii(fbox->border_box.w, fbox->border_box.h);
+                    ring.radii = {
+                        std::max(3.0f, fr_r.tl + 2.0f),
+                        std::max(3.0f, fr_r.tr + 2.0f),
+                        std::max(3.0f, fr_r.br + 2.0f),
+                        std::max(3.0f, fr_r.bl + 2.0f),
+                    };
                     ring.bt = ring.br = ring.bb = ring.bl = 2.0f;
                     ring.ct = ring.cr = ring.cb = ring.cl = Color::rgb(37, 99, 235);
                     next_dl->cmds.push_back(std::move(ring));

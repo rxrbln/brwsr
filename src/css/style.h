@@ -48,6 +48,28 @@ enum class WhiteSpace : uint8_t { Normal, NoWrap, Pre, PreWrap, PreLine };
 enum class Overflow : uint8_t { Visible, Hidden, Clip, Scroll, Auto };
 enum class FontFamily : uint8_t { Sans, Serif, Mono };
 
+// Independent 4-corner radii in CSS pixel order: top-left, top-right, bottom-right, bottom-left.
+struct CornerRadii {
+    float tl = 0.0f;
+    float tr = 0.0f;
+    float br = 0.0f;
+    float bl = 0.0f;
+
+    static constexpr CornerRadii zero() { return {0.0f, 0.0f, 0.0f, 0.0f}; }
+    static constexpr CornerRadii uniform(float r) { return {r, r, r, r}; }
+    constexpr bool any() const { return tl > 0.0f || tr > 0.0f || br > 0.0f || bl > 0.0f; }
+    constexpr float max_radius() const {
+        float m = tl > tr ? tl : tr;
+        if (br > m) m = br;
+        if (bl > m) m = bl;
+        return m;
+    }
+    constexpr bool is_uniform(float eps = 1e-3f) const {
+        auto eq = [eps](float a, float b) { return (a >= b ? a - b : b - a) <= eps; };
+        return eq(tl, tr) && eq(tl, br) && eq(tl, bl);
+    }
+};
+
 // Normalized CSS font-family fallback stack (copy-on-write shared across styles, runs, and draw cmds).
 struct FontFamilyList {
     std::vector<std::string> names; // lowercased, unquoted family names in CSS priority order
@@ -349,7 +371,56 @@ struct ComputedStyle {
     BorderStyle border_style = BorderStyle::Solid;
     float border_radius = 0.0f;
     bool  border_radius_pct = false;
+    float border_radius_tl = 0.0f;
+    float border_radius_tr = 0.0f;
+    float border_radius_br = 0.0f;
+    float border_radius_bl = 0.0f;
+    bool  border_radius_tl_pct = false;
+    bool  border_radius_tr_pct = false;
+    bool  border_radius_br_pct = false;
+    bool  border_radius_bl_pct = false;
     float border_spacing = 0.0f;
+
+    void set_border_radius_uniform(float v, bool pct = false) {
+        border_radius = border_radius_tl = border_radius_tr = border_radius_br = border_radius_bl = v;
+        border_radius_pct = border_radius_tl_pct = border_radius_tr_pct = border_radius_br_pct = border_radius_bl_pct = pct;
+    }
+
+    void sync_border_radius_scalar() {
+        border_radius = border_radius_tl;
+        border_radius_pct = border_radius_tl_pct;
+    }
+
+    // CSS Backgrounds & Borders L3 §5.1 / §5.5: resolve per-corner radii and clamp proportionally.
+    CornerRadii resolve_border_radii(float w, float h) const {
+        const float ref = (w < h ? w : h) * 0.01f;
+        auto res = [&](float v, bool pct) -> float {
+            float r = pct ? (ref * v) : v;
+            return r > 0.0f ? r : 0.0f;
+        };
+        CornerRadii r{
+            res(border_radius_tl, border_radius_tl_pct),
+            res(border_radius_tr, border_radius_tr_pct),
+            res(border_radius_br, border_radius_br_pct),
+            res(border_radius_bl, border_radius_bl_pct),
+        };
+        if (!r.any()) return CornerRadii::zero();
+        float f = 1.0f;
+        auto limit = [&](float sum, float len) {
+            if (sum > len && sum > 0.0f) {
+                float s = len > 0.0f ? (len / sum) : 0.0f;
+                if (s < f) f = s;
+            }
+        };
+        limit(r.tl + r.tr, w);
+        limit(r.bl + r.br, w);
+        limit(r.tl + r.bl, h);
+        limit(r.tr + r.br, h);
+        if (f < 1.0f) {
+            r.tl *= f; r.tr *= f; r.br *= f; r.bl *= f;
+        }
+        return r;
+    }
     float outline_width = 0.0f;
     Color outline_color = Color::clear();
     BorderStyle outline_style = BorderStyle::None;

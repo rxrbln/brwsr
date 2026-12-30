@@ -1265,7 +1265,27 @@ void unset_property(ComputedStyle& st, const ComputedStyle* parent, PropId pid) 
     case PropId::BorderRightWidth: reset(&S::border_right); break;
     case PropId::BorderBottomWidth: reset(&S::border_bottom); break;
     case PropId::BorderLeftWidth: reset(&S::border_left); break;
-    case PropId::BorderRadius: reset(&S::border_radius, &S::border_radius_pct); break;
+    case PropId::BorderRadius:
+        reset(&S::border_radius, &S::border_radius_pct,
+              &S::border_radius_tl, &S::border_radius_tr, &S::border_radius_br, &S::border_radius_bl,
+              &S::border_radius_tl_pct, &S::border_radius_tr_pct, &S::border_radius_br_pct, &S::border_radius_bl_pct);
+        break;
+    case PropId::BorderTopLeftRadius:
+        reset(&S::border_radius_tl, &S::border_radius_tl_pct);
+        st.sync_border_radius_scalar();
+        break;
+    case PropId::BorderTopRightRadius:
+        reset(&S::border_radius_tr, &S::border_radius_tr_pct);
+        st.sync_border_radius_scalar();
+        break;
+    case PropId::BorderBottomRightRadius:
+        reset(&S::border_radius_br, &S::border_radius_br_pct);
+        st.sync_border_radius_scalar();
+        break;
+    case PropId::BorderBottomLeftRadius:
+        reset(&S::border_radius_bl, &S::border_radius_bl_pct);
+        st.sync_border_radius_scalar();
+        break;
     case PropId::BorderSpacing: inherit(&S::border_spacing); break;
     case PropId::Outline: reset(&S::outline_width, &S::outline_style, &S::outline_color); break;
     case PropId::OutlineWidth: reset(&S::outline_width); break;
@@ -2086,17 +2106,102 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
     case PropId::BorderTopRightRadius:
     case PropId::BorderBottomLeftRadius:
     case PropId::BorderBottomRightRadius: {
-        auto t = split_css_tokens(val);
-        if (!t.empty()) {
-            if (t[0].back() == '%') {
-                float pct = 0;
-                if (parse_float(t[0], pct)) { st.border_radius = pct; st.border_radius_pct = true; }
+        if (ascii_ieq(val, "initial") || ascii_ieq(val, "unset")) {
+            unset_property(st, parent, pid);
+            break;
+        }
+        if (ascii_ieq(val, "inherit")) {
+            if (!parent) {
+                unset_property(st, parent, pid);
+            } else if (pid == PropId::BorderRadius) {
+                st.border_radius_tl = parent->border_radius_tl; st.border_radius_tl_pct = parent->border_radius_tl_pct;
+                st.border_radius_tr = parent->border_radius_tr; st.border_radius_tr_pct = parent->border_radius_tr_pct;
+                st.border_radius_br = parent->border_radius_br; st.border_radius_br_pct = parent->border_radius_br_pct;
+                st.border_radius_bl = parent->border_radius_bl; st.border_radius_bl_pct = parent->border_radius_bl_pct;
+                st.sync_border_radius_scalar();
+            } else if (pid == PropId::BorderTopLeftRadius) {
+                st.border_radius_tl = parent->border_radius_tl; st.border_radius_tl_pct = parent->border_radius_tl_pct;
+                st.sync_border_radius_scalar();
+            } else if (pid == PropId::BorderTopRightRadius) {
+                st.border_radius_tr = parent->border_radius_tr; st.border_radius_tr_pct = parent->border_radius_tr_pct;
+            } else if (pid == PropId::BorderBottomRightRadius) {
+                st.border_radius_br = parent->border_radius_br; st.border_radius_br_pct = parent->border_radius_br_pct;
+            } else if (pid == PropId::BorderBottomLeftRadius) {
+                st.border_radius_bl = parent->border_radius_bl; st.border_radius_bl_pct = parent->border_radius_bl_pct;
+            }
+            break;
+        }
+        auto parse_rad_tok = [&](std::string_view tok, float& out_v, bool& out_pct) -> bool {
+            Length l;
+            if (!parse_length(tok, l, fp, root_font, vw, vh) || l.is_auto()) return false;
+            if (l.unit == Length::Unit::Percent) {
+                if (l.value < 0.0f) return false;
+                out_v = l.value;
+                out_pct = true;
+                return true;
+            }
+            float px = l.resolve(0.0f, fp, root_font, vw, vh);
+            if (px < 0.0f) return false;
+            out_v = px;
+            out_pct = false;
+            return true;
+        };
+        if (pid == PropId::BorderRadius) {
+            // Strip optional "/ vertical-radii" part outside parentheses (e.g. calc(10px / 2)).
+            std::string_view horiz = val;
+            int depth = 0;
+            for (size_t i = 0; i < val.size(); ++i) {
+                if (val[i] == '(') ++depth;
+                else if (val[i] == ')' && depth > 0) --depth;
+                else if (val[i] == '/' && depth == 0) { horiz = val.substr(0, i); break; }
+            }
+            auto t = split_css_tokens(horiz);
+            if (t.empty() || t.size() > 4) break;
+            float v[4] = {};
+            bool  p[4] = {};
+            bool  ok = true;
+            for (size_t i = 0; i < t.size(); ++i) {
+                if (!parse_rad_tok(t[i], v[i], p[i])) { ok = false; break; }
+            }
+            if (!ok) break;
+            if (t.size() == 1) {
+                st.border_radius_tl = st.border_radius_tr = st.border_radius_br = st.border_radius_bl = v[0];
+                st.border_radius_tl_pct = st.border_radius_tr_pct = st.border_radius_br_pct = st.border_radius_bl_pct = p[0];
+            } else if (t.size() == 2) {
+                st.border_radius_tl = st.border_radius_br = v[0];
+                st.border_radius_tl_pct = st.border_radius_br_pct = p[0];
+                st.border_radius_tr = st.border_radius_bl = v[1];
+                st.border_radius_tr_pct = st.border_radius_bl_pct = p[1];
+            } else if (t.size() == 3) {
+                st.border_radius_tl = v[0]; st.border_radius_tl_pct = p[0];
+                st.border_radius_tr = st.border_radius_bl = v[1];
+                st.border_radius_tr_pct = st.border_radius_bl_pct = p[1];
+                st.border_radius_br = v[2]; st.border_radius_br_pct = p[2];
             } else {
-                float r = parse_px_val(t[0], fp, root_font, vw, vh, 0.0f);
-                if (pid == PropId::BorderRadius || r > st.border_radius) {
-                    st.border_radius = r;
-                    st.border_radius_pct = false;
-                }
+                st.border_radius_tl = v[0]; st.border_radius_tl_pct = p[0];
+                st.border_radius_tr = v[1]; st.border_radius_tr_pct = p[1];
+                st.border_radius_br = v[2]; st.border_radius_br_pct = p[2];
+                st.border_radius_bl = v[3]; st.border_radius_bl_pct = p[3];
+            }
+            st.sync_border_radius_scalar();
+        } else {
+            auto t = split_css_tokens(val);
+            if (t.empty() || t.size() > 2) break;
+            float rv = 0.0f; bool rpct = false;
+            if (!parse_rad_tok(t[0], rv, rpct)) break;
+            if (t.size() == 2) {
+                float vv = 0.0f; bool vpct = false;
+                if (!parse_rad_tok(t[1], vv, vpct)) break;
+            }
+            if (pid == PropId::BorderTopLeftRadius) {
+                st.border_radius_tl = rv; st.border_radius_tl_pct = rpct;
+                st.sync_border_radius_scalar();
+            } else if (pid == PropId::BorderTopRightRadius) {
+                st.border_radius_tr = rv; st.border_radius_tr_pct = rpct;
+            } else if (pid == PropId::BorderBottomRightRadius) {
+                st.border_radius_br = rv; st.border_radius_br_pct = rpct;
+            } else if (pid == PropId::BorderBottomLeftRadius) {
+                st.border_radius_bl = rv; st.border_radius_bl_pct = rpct;
             }
         }
         break;
@@ -3487,7 +3592,7 @@ void resolve_custom_props(ComputedStyle& st, const ComputedStyle* parent, const 
     for (const bool ua_pass : {true, false}) {
         for (const auto& m : decls) {
             if (m.decl->prop_id != PropId::Custom || (!m.decl->important && m.origin == 0) != ua_pass) continue;
-            auto [it, fresh] = by_name.try_emplace(m.decl->property, static_cast<uint32_t>(props.size()));
+            auto [it, fresh] = by_name.emplace(m.decl->property, static_cast<uint32_t>(props.size()));
             if (fresh) props.emplace_back();
             props[it->second].name = m.decl->property;
             props[it->second].value = trim_view(m.decl->value);

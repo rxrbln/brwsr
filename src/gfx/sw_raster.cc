@@ -95,7 +95,8 @@ inline void clear_rows(uint8_t* fb, int w, int y0, int y1, Color c) {
 
 struct RClip {
     ClipShape shape = ClipShape::Rect;
-    float cx = 0.0f, cy = 0.0f, hx = 0.0f, hy = 0.0f, rad = 0.0f;
+    float cx = 0.0f, cy = 0.0f, hx = 0.0f, hy = 0.0f;
+    CornerRadii radii{};
     std::shared_ptr<const ClipGeo> geo; // pixel-space polygon vertices for Polygon
 };
 
@@ -162,21 +163,31 @@ private:
         case ClipShape::Rect:
         case ClipShape::Circle: {
             const bool circle = c.shape == ClipShape::Circle;
-            const float hx = c.hx, hy = circle ? c.hx : c.hy, rad = circle ? c.hx : c.rad;
+            const float hx = c.hx, hy = circle ? c.hx : c.hy;
+            const CornerRadii cr = circle ? CornerRadii::uniform(c.hx) : c.radii;
             const float ay = std::fabs(py);
             if (ay >= hy + 0.5f) return false;
-            const float dy = ay - (hy - rad); // > 0 in the rows of the corners
-            const float flat = hx - rad;
-            float out = hx + 0.5f, in = hx - 0.5f;
-            if (dy > 0.0f) {
-                const float ro = rad + 0.5f, ri = rad - 0.5f;
-                out = flat + std::sqrt(std::max(0.0f, ro * ro - dy * dy));
-                in = ri > dy ? flat + std::sqrt(ri * ri - dy * dy) : -1.0f;
-            }
-            const bool none = in <= 0.0f || ay > hy - 0.5f;
-            return merge(lo(c.cx - out), hi(c.cx + out),
-                         none ? 0 : hi(c.cx - in), none ? 0 : lo(c.cx + in), [&](int x) {
-                return 0.5f - sd_rounded_box(static_cast<float>(x) + 0.5f - c.cx, py, hx, hy, rad);
+            const float lim = std::min(hx, hy);
+            const float rl = std::min(py > 0.0f ? cr.bl : cr.tl, lim);
+            const float rr = std::min(py > 0.0f ? cr.br : cr.tr, lim);
+            auto side_ext = [&](float rad, float& out_e, float& in_e) {
+                const float dy = ay - (hy - rad); // > 0 in the rows of this corner
+                const float flat = hx - rad;
+                out_e = hx + 0.5f;
+                in_e = hx - 0.5f;
+                if (dy > 0.0f) {
+                    const float ro = rad + 0.5f, ri = rad - 0.5f;
+                    out_e = flat + std::sqrt(std::max(0.0f, ro * ro - dy * dy));
+                    in_e = ri > dy ? flat + std::sqrt(ri * ri - dy * dy) : -1.0f;
+                }
+            };
+            float out_l = 0.0f, in_l = 0.0f, out_r = 0.0f, in_r = 0.0f;
+            side_ext(rl, out_l, in_l);
+            side_ext(rr, out_r, in_r);
+            const bool none = ay > hy - 0.5f || in_l < 0.0f || in_r < 0.0f;
+            return merge(lo(c.cx - out_l), hi(c.cx + out_r),
+                         none ? 0 : hi(c.cx - in_l), none ? 0 : lo(c.cx + in_r), [&](int x) {
+                return 0.5f - sd_rounded_box(static_cast<float>(x) + 0.5f - c.cx, py, hx, hy, cr);
             });
         }
         case ClipShape::Ellipse: {
@@ -246,8 +257,8 @@ private:
     int _poly_x0 = 0, _poly_x1 = 0;
 };
 
-RClip rounded_shape(const Rect& r, float rad) {
-    return {ClipShape::Rect, r.x + r.w * 0.5f, r.y + r.h * 0.5f, r.w * 0.5f, r.h * 0.5f, rad, nullptr};
+RClip rounded_shape(const Rect& r, CornerRadii radii) {
+    return {ClipShape::Rect, r.x + r.w * 0.5f, r.y + r.h * 0.5f, r.w * 0.5f, r.h * 0.5f, radii, nullptr};
 }
 
 // A pixel buffer with its clip stack. The colours are premultiplied, or opaque in the base surface.
@@ -303,7 +314,7 @@ void premul_row(uint8_t* row, const RowClipper& rc, const uint8_t* src, uint32_t
 }
 
 // CSS `backdrop-filter: blur()`: replaces the shape by a blurred copy of what is below it.
-void draw_backdrop_blur(Surface& sf, Rect r, float radius, float sigma, float opacity) {
+void draw_backdrop_blur(Surface& sf, Rect r, CornerRadii radii, float sigma, float opacity) {
     const uint32_t op = clamp_u8(std::clamp(opacity, 0.0f, 1.0f) * 255.0f);
     if (r.empty() || !(sigma >= 0.25f) || op == 0) return;
     const IClip area = sf.clip().intersect(pixel_bounds(r));
@@ -319,9 +330,9 @@ void draw_backdrop_blur(Surface& sf, Rect r, float radius, float sigma, float op
                     sf.px_row(src.y0 + y) + static_cast<size_t>(src.x0) * 4u, static_cast<size_t>(bw) * 4u);
     gaussian_blur(buf.data(), bw, bh, 4, sigma, sigma, true);
 
-    const float rad = std::clamp(radius, 0.0f, std::min(r.w, r.h) * 0.5f);
-    const RClip shape = rounded_shape(r, rad);
-    RowClipper rc(area, sf.rclips, rad >= 0.5f ? &shape : nullptr);
+    const CornerRadii cr = fit_radii(radii, r.w, r.h);
+    const RClip shape = rounded_shape(r, cr);
+    RowClipper rc(area, sf.rclips, cr.max_radius() >= 0.5f ? &shape : nullptr);
     for (int y = area.y0; y < area.y1; ++y) {
         if (!rc.row(y)) continue;
         uint8_t* d = sf.px_row(y) + static_cast<size_t>(rc.x0) * 4u;
@@ -333,19 +344,19 @@ void draw_backdrop_blur(Surface& sf, Rect r, float radius, float sigma, float op
     }
 }
 
-void draw_fill_rect(Surface& sf, Rect r, Color c, float radius, float opacity) {
+void draw_fill_rect(Surface& sf, Rect r, Color c, CornerRadii radii, float opacity) {
     const uint8_t a = clamp_u8(static_cast<float>(c.a) * opacity);
     if (a == 0 || r.empty()) return;
     const IClip area = sf.clip().intersect(pixel_bounds(r));
     if (area.empty()) return;
-    const float rad = std::clamp(radius, 0.0f, std::min(r.w, r.h) * 0.5f);
-    const RClip shape = rounded_shape(r, rad);
-    RowClipper rc(area, sf.rclips, rad >= 0.5f ? &shape : nullptr);
+    const CornerRadii cr = fit_radii(radii, r.w, r.h);
+    const RClip shape = rounded_shape(r, cr);
+    RowClipper rc(area, sf.rclips, cr.max_radius() >= 0.5f ? &shape : nullptr);
     for (int y = area.y0; y < area.y1; ++y)
         if (rc.row(y)) solid_row(sf.px_row(y), rc, c, a);
 }
 
-void draw_shadow_rect(Surface& sf, const DrawCmd& cmd, Rect r, float radius, float blur) {
+void draw_shadow_rect(Surface& sf, const DrawCmd& cmd, Rect r, CornerRadii radii, float blur) {
     const float sigma = std::max(0.0f, blur) * 0.5f;
     const float ext = shadow_extent(blur);
     const IClip area = sf.clip().intersect(pixel_bounds({r.x - ext, r.y - ext, r.w + ext * 2.0f, r.h + ext * 2.0f}));
@@ -354,8 +365,8 @@ void draw_shadow_rect(Surface& sf, const DrawCmd& cmd, Rect r, float radius, flo
 
     const float cx = r.x + r.w * 0.5f, cy = r.y + r.h * 0.5f;
     const float hx = r.w * 0.5f, hy = r.h * 0.5f;
-    const float rad = std::clamp(radius, 0.0f, std::min(hx, hy));
-    const float reach = rad + 3.0f * sigma + 1.0f; // beyond this from an edge the coverage is constant
+    const CornerRadii cr = fit_radii(radii, r.w, r.h);
+    const float reach = cr.max_radius() + 3.0f * sigma + 1.0f; // beyond this from an edge the coverage is constant
     auto to_px = [](float v) { return static_cast<int>(std::clamp(v, -1e9f, 1e9f)); };
     const int flat0 = std::clamp(to_px(std::ceil(r.x + reach)), area.x0, area.x1);
     const int flat1 = std::clamp(to_px(std::floor(r.x + r.w - reach)), flat0, area.x1);
@@ -372,7 +383,7 @@ void draw_shadow_rect(Surface& sf, const DrawCmd& cmd, Rect r, float radius, flo
             auto eval = [&](int from, int to) {
                 for (int x = from; x < to; ++x)
                     line[static_cast<size_t>(x - area.x0)] =
-                        clamp_u8(base_a * shadow_coverage(static_cast<float>(x) + 0.5f - cx, py, hx, hy, rad, sigma));
+                        clamp_u8(base_a * shadow_coverage(static_cast<float>(x) + 0.5f - cx, py, hx, hy, cr, sigma));
             };
             eval(area.x0, flat0);
             if (flat1 > flat0) {
@@ -397,7 +408,7 @@ void draw_shadow_rect(Surface& sf, const DrawCmd& cmd, Rect r, float radius, flo
     }
 }
 
-void draw_gradient(Surface& sf, const DrawCmd& cmd, Rect r, float radius) {
+void draw_gradient(Surface& sf, const DrawCmd& cmd, Rect r, CornerRadii radii) {
     if (!cmd.gradient || cmd.gradient->stop_count <= 0 || r.empty()) return;
     const uint32_t op = clamp_u8(std::clamp(cmd.opacity, 0.0f, 1.0f) * 255.0f);
     const IClip area = sf.clip().intersect(pixel_bounds(r));
@@ -420,9 +431,9 @@ void draw_gradient(Surface& sf, const DrawCmd& cmd, Rect r, float radius) {
     const float inv_rx = 1.0f / std::max(gp.x1, 1e-4f), inv_ry = 1.0f / std::max(gp.y1, 1e-4f);
     constexpr float kInvTwoPi = 0.15915494309189535f;
 
-    const float rad = std::clamp(radius, 0.0f, std::min(r.w, r.h) * 0.5f);
-    const RClip shape = rounded_shape(r, rad);
-    RowClipper rc(area, sf.rclips, rad >= 0.5f ? &shape : nullptr);
+    const CornerRadii cr = fit_radii(radii, r.w, r.h);
+    const RClip shape = rounded_shape(r, cr);
+    RowClipper rc(area, sf.rclips, cr.max_radius() >= 0.5f ? &shape : nullptr);
     std::vector<uint8_t> line(static_cast<size_t>(area.x1 - area.x0) * 4u);
     // A gradient without vertical change has the same colours in every row.
     const bool same_rows = gp.kind == GpuGradientKind::Linear && std::fabs(ldy) < 1e-6f;
@@ -462,17 +473,21 @@ void draw_gradient(Surface& sf, const DrawCmd& cmd, Rect r, float radius) {
     }
 }
 
-void draw_border_ring(Surface& sf, const DrawCmd& cmd, Rect r, float rad, float bt, float br, float bb, float bl) {
+void draw_border_ring(Surface& sf, const DrawCmd& cmd, Rect r, CornerRadii radii, float bt, float br, float bb, float bl) {
     const IClip area = sf.clip().intersect(pixel_bounds(r));
     if (area.empty()) return;
     const float hx = r.w * 0.5f, hy = r.h * 0.5f, cx = r.x + hx, cy = r.y + hy;
-    const BorderInner in = border_inner(r, CornerRadii::uniform(rad), bt, br, bb, bl);
+    const BorderInner in = border_inner(r, radii, bt, br, bb, bl);
     auto to_px = [](float v) { return static_cast<int>(std::clamp(v, -1e9f, 1e9f)); };
     // Between these columns only the top and bottom sides are visible, in one colour per row.
-    const int flat0 = std::clamp(to_px(std::ceil(r.x + std::max(rad, bl) + 1.0f)), area.x0, area.x1);
-    const int flat1 = std::clamp(to_px(std::floor(r.x + r.w - std::max(rad, br) - 1.0f)), flat0, area.x1);
-    const int flat_y0 = to_px(std::ceil(r.y + std::max(rad, bt) + 1.0f));
-    const int flat_y1 = to_px(std::floor(r.y + r.h - std::max(rad, bb) - 1.0f));
+    const float max_l = std::max({radii.tl, radii.bl, bl});
+    const float max_r = std::max({radii.tr, radii.br, br});
+    const float max_t = std::max({radii.tl, radii.tr, bt});
+    const float max_b = std::max({radii.bl, radii.br, bb});
+    const int flat0 = std::clamp(to_px(std::ceil(r.x + max_l + 1.0f)), area.x0, area.x1);
+    const int flat1 = std::clamp(to_px(std::floor(r.x + r.w - max_r - 1.0f)), flat0, area.x1);
+    const int flat_y0 = to_px(std::ceil(r.y + max_t + 1.0f));
+    const int flat_y1 = to_px(std::floor(r.y + r.h - max_b - 1.0f));
 
     RowClipper rc(area, sf.rclips);
     for (int y = area.y0; y < area.y1; ++y) {
@@ -481,7 +496,7 @@ void draw_border_ring(Surface& sf, const DrawCmd& cmd, Rect r, float rad, float 
         const float py = static_cast<float>(y) + 0.5f - cy;
         auto color_at = [&](int x) -> Color {
             const float px = static_cast<float>(x) + 0.5f - cx;
-            float cov = std::clamp(0.5f - sd_rounded_box(px, py, hx, hy, rad), 0.0f, 1.0f);
+            float cov = std::clamp(0.5f - sd_rounded_box(px, py, hx, hy, radii), 0.0f, 1.0f);
             if (cov > 0.0f && in.hx > 0.0f && in.hy > 0.0f)
                 cov -= std::clamp(0.5f - sd_rounded_box(px - in.ox, py - in.oy, in.hx, in.hy, in.radii), 0.0f, 1.0f);
             if (cov <= 0.0f) return Color::clear();
@@ -513,33 +528,33 @@ void draw_border_ring(Surface& sf, const DrawCmd& cmd, Rect r, float rad, float 
     }
 }
 
-void draw_border_rect(Surface& sf, const DrawCmd& cmd, Rect r, float radius) {
+void draw_border_rect(Surface& sf, const DrawCmd& cmd, Rect r, CornerRadii radii) {
     if (cmd.border_style == BorderStyle::None || r.empty() || cmd.opacity <= 0.0f) return;
     const float bt = snap_width(cmd.bt * sf.scale), br = snap_width(cmd.br * sf.scale);
     const float bb = snap_width(cmd.bb * sf.scale), bl = snap_width(cmd.bl * sf.scale);
     const bool visible = (bt > 0.0f && !cmd.ct.transparent()) || (br > 0.0f && !cmd.cr.transparent()) ||
                          (bb > 0.0f && !cmd.cb.transparent()) || (bl > 0.0f && !cmd.cl.transparent());
     if (!visible) return;
-    const float rad = std::clamp(radius, 0.0f, std::min(r.w, r.h) * 0.5f);
+    const CornerRadii cr = fit_radii(radii, r.w, r.h);
     if (cmd.border_style == BorderStyle::Solid) {
-        if (border_needs_ring(cmd, rad)) {
-            draw_border_ring(sf, cmd, r, rad, bt, br, bb, bl);
+        if (border_needs_ring(cmd, cr)) {
+            draw_border_ring(sf, cmd, r, cr, bt, br, bb, bl);
             return;
         }
         const float mid = std::max(0.0f, r.h - bt - bb);
-        draw_fill_rect(sf, {r.x, r.y, r.w, bt}, cmd.ct, 0.0f, cmd.opacity);
-        draw_fill_rect(sf, {r.x, r.y + r.h - bb, r.w, bb}, cmd.cb, 0.0f, cmd.opacity);
-        draw_fill_rect(sf, {r.x, r.y + bt, bl, mid}, cmd.cl, 0.0f, cmd.opacity);
-        draw_fill_rect(sf, {r.x + r.w - br, r.y + bt, br, mid}, cmd.cr, 0.0f, cmd.opacity);
+        draw_fill_rect(sf, {r.x, r.y, r.w, bt}, cmd.ct, CornerRadii::zero(), cmd.opacity);
+        draw_fill_rect(sf, {r.x, r.y + r.h - bb, r.w, bb}, cmd.cb, CornerRadii::zero(), cmd.opacity);
+        draw_fill_rect(sf, {r.x, r.y + bt, bl, mid}, cmd.cl, CornerRadii::zero(), cmd.opacity);
+        draw_fill_rect(sf, {r.x + r.w - br, r.y + bt, br, mid}, cmd.cr, CornerRadii::zero(), cmd.opacity);
         return;
     }
 
     const bool dotted = cmd.border_style == BorderStyle::Dotted;
     const bool uniform = bt > 0.0f && std::fabs(bt - br) < 0.25f && std::fabs(bt - bb) < 0.25f &&
                          std::fabs(bt - bl) < 0.25f && cmd.ct == cmd.cr && cmd.ct == cmd.cb && cmd.ct == cmd.cl;
-    if (rad >= 0.5f && uniform) {
+    if (cr.max_radius() >= 0.5f && uniform) {
         const uint8_t a = clamp_u8(static_cast<float>(cmd.ct.a) * cmd.opacity);
-        for (const auto& dash : rounded_border_dashes(r, rad, bt, dotted)) {
+        for (const auto& dash : rounded_border_dashes(r, cr, bt, dotted)) {
             auto geo = std::make_shared<ClipGeo>();
             float x0 = 1e9f, y0 = 1e9f, x1 = -1e9f, y1 = -1e9f;
             auto add = [&](float x, float y) {
@@ -560,7 +575,7 @@ void draw_border_rect(Surface& sf, const DrawCmd& cmd, Rect r, float radius) {
         }
         return;
     }
-    if (rad >= 0.5f) sf.rclips.push_back(rounded_shape(r, rad));
+    if (cr.max_radius() >= 0.5f) sf.rclips.push_back(rounded_shape(r, cr));
     const IClip& clip = sf.clip();
     auto draw_edge = [&](Rect er, Color ec, bool horiz, float bw) {
         if (bw <= 0.0f || ec.transparent()) return;
@@ -577,14 +592,14 @@ void draw_border_rect(Surface& sf, const DrawCmd& cmd, Rect r, float radius) {
             if (p + step <= p) break;
             const float d = std::min(seg, len - p);
             const Rect dr = horiz ? Rect{er.x + p, er.y, d, er.h} : Rect{er.x, er.y + p, er.w, d};
-            draw_fill_rect(sf, dr, ec, dotted ? bw * 0.5f : 0.0f, cmd.opacity);
+            draw_fill_rect(sf, dr, ec, dotted ? CornerRadii::uniform(bw * 0.5f) : CornerRadii::zero(), cmd.opacity);
         }
     };
     draw_edge({r.x, r.y, r.w, bt}, cmd.ct, true, bt);
     draw_edge({r.x, r.y + r.h - bb, r.w, bb}, cmd.cb, true, bb);
     draw_edge({r.x, r.y, bl, r.h}, cmd.cl, false, bl);
     draw_edge({r.x + r.w - br, r.y, br, r.h}, cmd.cr, false, br);
-    if (rad >= 0.5f) sf.rclips.pop_back();
+    if (cr.max_radius() >= 0.5f) sf.rclips.pop_back();
 }
 
 void draw_text(Surface& sf, const DrawCmd& cmd, FontEngine& fonts, Rect r, float font_size) {
@@ -642,9 +657,9 @@ void draw_text(Surface& sf, const DrawCmd& cmd, FontEngine& fonts, Rect r, float
     const float span_w = std::max(0.0f, pen_x - r.x - (glyphs_drawn > 0 ? letter_spacing : 0.0f));
     const float line_h = std::max(1.0f, std::round(sf.scale));
     if (cmd.underline)
-        draw_fill_rect(sf, {r.x, std::round(baseline + 2.0f * sf.scale), span_w, line_h}, cmd.color, 0, cmd.opacity);
+        draw_fill_rect(sf, {r.x, std::round(baseline + 2.0f * sf.scale), span_w, line_h}, cmd.color, CornerRadii::zero(), cmd.opacity);
     if (cmd.line_through)
-        draw_fill_rect(sf, {r.x, std::round(baseline - fm.ascent * 0.35f), span_w, line_h}, cmd.color, 0, cmd.opacity);
+        draw_fill_rect(sf, {r.x, std::round(baseline - fm.ascent * 0.35f), span_w, line_h}, cmd.color, CornerRadii::zero(), cmd.opacity);
 }
 
 // Applies the per-image colour filters to premultiplied pixels.
@@ -662,7 +677,7 @@ void filter_image_row(const DrawCmd& cmd, uint8_t* px, int n) {
     }
 }
 
-void draw_image(Surface& sf, const DrawCmd& cmd, Rect dst, float radius) {
+void draw_image(Surface& sf, const DrawCmd& cmd, Rect dst, CornerRadii radii) {
     if (!cmd.image || !cmd.image->valid() || dst.empty()) return;
     const Image& img = *cmd.image;
     const uint32_t op = clamp_u8(std::clamp(cmd.opacity, 0.0f, 1.0f) * 255.0f);
@@ -681,9 +696,9 @@ void draw_image(Surface& sf, const DrawCmd& cmd, Rect dst, float radius) {
     const bool filtered = cmd.filter_invert > 0.001f || cmd.filter_grayscale > 0.001f ||
                           std::fabs(cmd.filter_brightness - 1.0f) > 0.01f;
 
-    const float rad = std::clamp(radius, 0.0f, std::min(pl.area.w, pl.area.h) * 0.5f);
-    const RClip shape = rounded_shape(pl.area, rad);
-    RowClipper rc(area, sf.rclips, rad >= 0.5f ? &shape : nullptr);
+    const CornerRadii cr = fit_radii(radii, pl.area.w, pl.area.h);
+    const RClip shape = rounded_shape(pl.area, cr);
+    RowClipper rc(area, sf.rclips, cr.max_radius() >= 0.5f ? &shape : nullptr);
     std::vector<uint8_t> line(static_cast<size_t>(area.x1 - area.x0) * 4u);
     for (int y = area.y0; y < area.y1; ++y) {
         if (!rc.row(y)) continue;
@@ -957,8 +972,10 @@ private:
     void push_clip(const DrawCmd& cmd) {
         Surface& sf = top();
         const Rect sr = sf.map(cmd.rect);
-        const float rad = std::clamp(cmd.radius * sf.scale, 0.0f, std::min(sr.w, sr.h) * 0.5f);
-        const bool round = cmd.clip_geo || (rad >= 0.5f && !sr.empty());
+        CornerRadii cr = cmd.effective_radii();
+        cr = {cr.tl * sf.scale, cr.tr * sf.scale, cr.br * sf.scale, cr.bl * sf.scale};
+        cr = fit_radii(cr, sr.w, sr.h);
+        const bool round = cmd.clip_geo || (cr.max_radius() >= 0.5f && !sr.empty());
         const Rect box = cmd.clip_geo ? sr : snap_rect(sr);
         const IClip next = sf.clip().intersect(pixel_bounds(box));
         if (next.empty() || box.empty()) {
@@ -969,7 +986,7 @@ private:
         sf.clip_has_rc.push_back(round);
         if (!round) return;
         if (!cmd.clip_geo) {
-            sf.rclips.push_back(rounded_shape(box, rad));
+            sf.rclips.push_back(rounded_shape(box, cr));
             return;
         }
         RClip rc;
@@ -1005,22 +1022,23 @@ private:
         if (cmd.op == DrawOp::ShadowRect) pad = shadow_extent(cmd.blur * sf.scale) + 1.0f;
         else if (cmd.op == DrawOp::Text) pad = std::max(8.0f, cmd.font_size * sf.scale * 0.75f);
         if (r.y + r.h + pad <= static_cast<float>(c.y0) || r.y - pad >= static_cast<float>(c.y1)) return;
-        const float rad = cmd.radius * sf.scale;
+        CornerRadii cr = cmd.effective_radii();
+        cr = {cr.tl * sf.scale, cr.tr * sf.scale, cr.br * sf.scale, cr.bl * sf.scale};
         switch (cmd.op) {
         case DrawOp::FillRect:
-            draw_fill_rect(sf, snap_rect(r), cmd.color, rad, cmd.opacity);
+            draw_fill_rect(sf, snap_rect(r), cmd.color, cr, cmd.opacity);
             break;
         case DrawOp::BorderRect:
-            draw_border_rect(sf, cmd, snap_rect(r), rad);
+            draw_border_rect(sf, cmd, snap_rect(r), cr);
             break;
         case DrawOp::ShadowRect:
-            draw_shadow_rect(sf, cmd, cmd.blur * sf.scale < 1.0f ? snap_rect(r) : r, rad, cmd.blur * sf.scale);
+            draw_shadow_rect(sf, cmd, cmd.blur * sf.scale < 1.0f ? snap_rect(r) : r, cr, cmd.blur * sf.scale);
             break;
         case DrawOp::BackdropBlur:
-            draw_backdrop_blur(sf, snap_rect(r), rad, cmd.blur * sf.scale * 0.5f, cmd.opacity);
+            draw_backdrop_blur(sf, snap_rect(r), cr, cmd.blur * sf.scale * 0.5f, cmd.opacity);
             break;
         case DrawOp::Gradient:
-            draw_gradient(sf, cmd, snap_rect(r), rad);
+            draw_gradient(sf, cmd, snap_rect(r), cr);
             break;
         case DrawOp::Text:
             draw_text(sf, cmd, _fonts, r, std::max(1.0f, cmd.font_size * sf.scale));
@@ -1028,7 +1046,7 @@ private:
         case DrawOp::Image:
             if (cmd.image && !cmd.image->valid() && cmd.image->deferred_svg)
                 materialize_deferred_svg(*cmd.image, &_fonts);
-            draw_image(sf, cmd, r, rad);
+            draw_image(sf, cmd, r, cr);
             break;
         case DrawOp::PushClip:
         case DrawOp::PopClip:

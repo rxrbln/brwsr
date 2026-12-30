@@ -211,7 +211,11 @@ uint64_t hash_draw_cmd(uint64_t h, const DrawCmd& cmd) {
     fnv_mix_u32(h, static_cast<uint32_t>(cmd.op) + 0x300u);
     fnv_mix_rect(h, cmd.rect);
     fnv_mix_color(h, cmd.color);
-    fnv_mix_float(h, cmd.radius);
+    const CornerRadii cr = cmd.effective_radii();
+    fnv_mix_float(h, cr.tl);
+    fnv_mix_float(h, cr.tr);
+    fnv_mix_float(h, cr.br);
+    fnv_mix_float(h, cr.bl);
     fnv_mix_float(h, cmd.opacity);
 
     switch (cmd.op) {

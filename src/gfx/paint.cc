@@ -43,12 +43,12 @@ bool establishes_stacking_context(const LayoutBox& box, bool is_root, bool paren
 }
 
 struct ClipEntry {
-    Rect  rect;
-    float radius = 0.0f;
-    bool  applies_to_abs = false;
+    Rect        rect;
+    CornerRadii radii{};
+    bool        applies_to_abs = false;
 };
 
-bool box_clip_rect(const LayoutBox& box, Rect& out_pb, float& out_radius) {
+bool box_clip_rect(const LayoutBox& box, Rect& out_pb, CornerRadii& out_radii) {
     const auto& st = box.style;
     const bool is_form_clip = (box.node && box.node->is_element() &&
                                (box.node->tag == "input" || box.node->tag == "textarea" || box.node->tag == "select"));
@@ -75,13 +75,15 @@ bool box_clip_rect(const LayoutBox& box, Rect& out_pb, float& out_radius) {
         clip_y ? std::max(0.0f, bb.h - st.border_top - st.border_bottom) : kUnclippedSpan
     };
     if (clip_x && clip_y) {
-        float radius = st.border_radius_pct
-            ? (std::min(bb.w, bb.h) * (st.border_radius * 0.01f))
-            : st.border_radius;
-        float min_bw = std::min({st.border_top, st.border_right, st.border_bottom, st.border_left});
-        out_radius = std::max(0.0f, radius - min_bw);
+        const CornerRadii outer = st.resolve_border_radii(bb.w, bb.h);
+        out_radii = {
+            std::max(0.0f, outer.tl - std::max(st.border_top, st.border_left)),
+            std::max(0.0f, outer.tr - std::max(st.border_top, st.border_right)),
+            std::max(0.0f, outer.br - std::max(st.border_bottom, st.border_right)),
+            std::max(0.0f, outer.bl - std::max(st.border_bottom, st.border_left)),
+        };
     } else {
-        out_radius = 0.0f;
+        out_radii = CornerRadii::zero();
     }
     return true;
 }
@@ -310,10 +312,10 @@ std::shared_ptr<Image> rasterize_gradient_cached(const CssGradient& grad, float 
 
 std::shared_ptr<GpuGradientParams> build_gpu_gradient_params(const CssGradient& grad,
                                                              float box_w, float box_h,
-                                                             float radius, float opacity) {
+                                                             CornerRadii radii, float opacity) {
     auto gp = std::make_shared<GpuGradientParams>();
     gp->repeating = grad.repeating;
-    gp->radii = CornerRadii::uniform(radius);
+    gp->radii = radii;
     gp->opacity = opacity;
 
     const float rad = (grad.angle_deg - 90.0f) * 0.017453292519943295f;
@@ -499,9 +501,7 @@ void paint_box_self(const LayoutBox& box, std::vector<DrawCmd>& out, float op, b
     Rect bb = box.border_box;
     Rect cb = box.content_box;
 
-    float radius = st.border_radius_pct
-        ? (std::min(bb.w, bb.h) * (st.border_radius * 0.01f))
-        : st.border_radius;
+    const CornerRadii radii = st.resolve_border_radii(bb.w, bb.h);
 
     if (st.visible) {
         // 1. Box shadow
@@ -511,11 +511,12 @@ void paint_box_self(const LayoutBox& box, std::vector<DrawCmd>& out, float op, b
                     bb.w + st.shadow.spread * 2.0f,
                     bb.h + st.shadow.spread * 2.0f};
             if (!sr.empty()) {
+                auto sh_r = [&](float r) { return (r > 0.0f) ? std::max(0.0f, r + st.shadow.spread) : 0.0f; };
                 DrawCmd cmd;
                 cmd.op = DrawOp::ShadowRect;
                 cmd.rect = sr;
                 cmd.color = st.shadow.color;
-                cmd.radius = (radius > 0.0f) ? std::max(0.0f, radius + st.shadow.spread) : 0.0f;
+                cmd.radii = {sh_r(radii.tl), sh_r(radii.tr), sh_r(radii.br), sh_r(radii.bl)};
                 cmd.blur = st.shadow.blur;
                 cmd.opacity = op;
                 out.push_back(std::move(cmd));
@@ -524,16 +525,16 @@ void paint_box_self(const LayoutBox& box, std::vector<DrawCmd>& out, float op, b
 
         // 2. Background color, CSS gradients, & background-image (CSS Backgrounds & Borders L3)
         if (!st.bg_clip_text && !st.background.transparent()) {
-            DisplayList::fill_rect_into(out, bb, st.background, radius, op);
+            DisplayList::fill_rect_into(out, bb, st.background, radii, op);
         }
         if (!st.bg_clip_text && st.bg_gradient.type != CssGradient::Type::None && st.bg_gradient.stops.size() >= 2 && !bb.empty()) {
             if (st.bg_gradient.stops.size() <= static_cast<size_t>(kMaxGpuGradientStops)) {
                 DrawCmd cmd;
                 cmd.op = DrawOp::Gradient;
                 cmd.rect = bb;
-                cmd.radius = radius;
+                cmd.radii = radii;
                 cmd.opacity = op;
-                cmd.gradient = build_gpu_gradient_params(st.bg_gradient, bb.w, bb.h, radius, op);
+                cmd.gradient = build_gpu_gradient_params(st.bg_gradient, bb.w, bb.h, radii, op);
                 out.push_back(std::move(cmd));
             } else {
                 DrawCmd cmd;
@@ -542,7 +543,7 @@ void paint_box_self(const LayoutBox& box, std::vector<DrawCmd>& out, float op, b
                 cmd.image = rasterize_gradient_cached(st.bg_gradient, bb.w, bb.h);
                 cmd.object_fit = ObjectFit::Fill;
                 cmd.opacity = op;
-                cmd.radius = radius;
+                cmd.radii = radii;
                 out.push_back(std::move(cmd));
             }
         }
@@ -554,7 +555,7 @@ void paint_box_self(const LayoutBox& box, std::vector<DrawCmd>& out, float op, b
                 cmd.image = box.bg_image;
                 cmd.object_fit = (st.bg_size == BgSize::Cover) ? ObjectFit::Cover : ObjectFit::Contain;
                 cmd.opacity = op;
-                cmd.radius = radius;
+                cmd.radii = radii;
                 out.push_back(std::move(cmd));
             } else {
                 float iw = static_cast<float>(box.bg_image->width);
@@ -576,7 +577,7 @@ void paint_box_self(const LayoutBox& box, std::vector<DrawCmd>& out, float op, b
                     float px = resolve_pos(st.bg_pos_x, bb.w, iw);
                     float py = resolve_pos(st.bg_pos_y, bb.h, ih);
 
-                    DisplayList::push_clip_into(out, bb, radius);
+                    DisplayList::push_clip_into(out, bb, radii);
                     if (st.bg_repeat == BgRepeat::NoRepeat) {
                         DrawCmd cmd;
                         cmd.op = DrawOp::Image;
@@ -610,7 +611,7 @@ void paint_box_self(const LayoutBox& box, std::vector<DrawCmd>& out, float op, b
             DrawCmd cmd;
             cmd.op = DrawOp::BorderRect;
             cmd.rect = bb;
-            cmd.radius = radius;
+            cmd.radii = radii;
             cmd.opacity = op;
             cmd.bt = st.border_top; cmd.br = st.border_right;
             cmd.bb = st.border_bottom; cmd.bl = st.border_left;
@@ -623,10 +624,10 @@ void paint_box_self(const LayoutBox& box, std::vector<DrawCmd>& out, float op, b
 
     // 4. Optional clipping (clip to padding box so children never overwrite borders; preserve inner border-radius)
     Rect pb{};
-    float clip_radius = 0.0f;
-    pushed_clip = box_clip_rect(box, pb, clip_radius);
+    CornerRadii clip_radii{};
+    pushed_clip = box_clip_rect(box, pb, clip_radii);
     if (pushed_clip) {
-        DisplayList::push_clip_into(out, pb, clip_radius);
+        DisplayList::push_clip_into(out, pb, clip_radii);
     }
 
     // 5. Image / inline SVG payload (including deferred below-the-fold SVGs)
@@ -637,9 +638,12 @@ void paint_box_self(const LayoutBox& box, std::vector<DrawCmd>& out, float op, b
         cmd.image = box.image;
         cmd.object_fit = st.object_fit;
         cmd.opacity = op;
-        cmd.radius = st.border_radius_pct
-            ? (std::min(cb.w, cb.h) * (st.border_radius * 0.01f))
-            : std::max(0.0f, radius - std::max({st.border_top, st.border_right, st.border_bottom, st.border_left}));
+        cmd.radii = {
+            std::max(0.0f, radii.tl - std::max(st.border_top, st.border_left)),
+            std::max(0.0f, radii.tr - std::max(st.border_top, st.border_right)),
+            std::max(0.0f, radii.br - std::max(st.border_bottom, st.border_right)),
+            std::max(0.0f, radii.bl - std::max(st.border_bottom, st.border_left)),
+        };
         out.push_back(std::move(cmd));
     }
 
@@ -700,7 +704,7 @@ void paint_box_self(const LayoutBox& box, std::vector<DrawCmd>& out, float op, b
         const float rop = op * run.opacity;
         Rect rr = run.rect;
         if (!run.background.transparent()) {
-            DisplayList::fill_rect_into(out, rr, run.background, run.border_radius, rop);
+            DisplayList::fill_rect_into(out, rr, run.background, run.border_radii, rop);
         }
         DrawCmd cmd;
         cmd.op = DrawOp::Text;
@@ -739,7 +743,7 @@ void paint_box_self(const LayoutBox& box, std::vector<DrawCmd>& out, float op, b
         const float bar_h = (box.node->tag == "audio") ? bb.h : std::min(34.0f, bb.h);
         const float bar_y = bb.y + bb.h - bar_h;
         DisplayList::fill_rect_into(out, {bb.x, bar_y, bb.w, bar_h}, Color::rgba(15, 23, 42, 215),
-                                    (box.node->tag == "audio") ? radius : 0.0f, op);
+                                    (box.node->tag == "audio") ? radii : CornerRadii::zero(), op);
 
         // Play / Pause button
         const float btn_y = bar_y + (bar_h - 16.0f) * 0.5f;
@@ -899,8 +903,8 @@ void collect_sc_layers(const LayoutBox& parent, float inherited_opacity, bool in
 
         // Propagate active overflow clips in-place (zero per-node vector copies)
         Rect cpb{};
-        float crad = 0.0f;
-        const bool ch_clips = box_clip_rect(*ch, cpb, crad);
+        CornerRadii cradii{};
+        const bool ch_clips = box_clip_rect(*ch, cpb, cradii);
         const bool ch_pos = (cst.position != Position::Static);
         const size_t prev_clip_count = active_clips.size();
         uint64_t cleared_abs_mask = 0;
@@ -914,7 +918,7 @@ void collect_sc_layers(const LayoutBox& parent, float inherited_opacity, bool in
                 }
             }
         }
-        if (ch_clips) active_clips.push_back({cpb, crad, ch_pos});
+        if (ch_clips) active_clips.push_back({cpb, cradii, ch_pos});
 
         collect_sc_layers(*ch, op, in_fixed_layer, in_sticky_layer, parent_is_root_sc,
                           active_clips, visit_seq, neg_sc, zero_pos, pos_sc, sticky_sc, fixed_sc);
@@ -981,7 +985,7 @@ void paint_stacking_context(const LayoutBox& box, std::vector<DrawCmd>& target,
         DrawCmd cmd;
         cmd.op = DrawOp::BackdropBlur;
         cmd.rect = bb;
-        cmd.radius = st.border_radius_pct ? std::min(bb.w, bb.h) * (st.border_radius * 0.01f) : st.border_radius;
+        cmd.radii = st.resolve_border_radii(bb.w, bb.h);
         cmd.blur = st.backdrop_blur;
         cmd.opacity = op * st.opacity;
         out.push_back(std::move(cmd));
@@ -1006,9 +1010,9 @@ void paint_stacking_context(const LayoutBox& box, std::vector<DrawCmd>& target,
     bool child_has_clip = has_clip;
     Rect child_clip = clip_rect;
     Rect self_clip_pb{};
-    float self_clip_rad = 0.0f;
+    CornerRadii self_clip_radii{};
     if (clip) {
-        if (box_clip_rect(box, self_clip_pb, self_clip_rad)) {
+        if (box_clip_rect(box, self_clip_pb, self_clip_radii)) {
             intersect_clip_rect(child_has_clip, child_clip, self_clip_pb);
         } else {
             self_clip_pb = box.border_box;
@@ -1166,7 +1170,7 @@ void paint_stacking_context(const LayoutBox& box, std::vector<DrawCmd>& target,
         Rect eff_clip = (sc_pos == Position::Fixed && !is_fixed_cb) ? Rect{}
                       : (bypass_self_clip ? clip_rect : child_clip);
         for (const auto& ce : sc.clips) {
-            DisplayList::push_clip_into(out, ce.rect, ce.radius);
+            DisplayList::push_clip_into(out, ce.rect, ce.radii);
             intersect_clip_rect(eff_has_clip, eff_clip, ce.rect);
         }
         if (sc.is_sc) {
@@ -1180,7 +1184,7 @@ void paint_stacking_context(const LayoutBox& box, std::vector<DrawCmd>& target,
             if (iclip) DisplayList::pop_clip_into(out);
         }
         for (size_t i = 0; i < sc.clips.size(); ++i) DisplayList::pop_clip_into(out);
-        if (bypass_self_clip) DisplayList::push_clip_into(out, self_clip_pb, self_clip_rad);
+        if (bypass_self_clip) DisplayList::push_clip_into(out, self_clip_pb, self_clip_radii);
     };
 
     // CSS 2.1 Appendix E painting order:

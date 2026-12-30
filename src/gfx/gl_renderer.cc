@@ -242,23 +242,23 @@ struct GlBatch {
         }
     }
 
-    void push_rounded_rect(Rect r, float radius, uint8_t cr, uint8_t cg, uint8_t cb, uint8_t ca) {
+    void push_rounded_rect(Rect r, CornerRadii radii, uint8_t cr, uint8_t cg, uint8_t cb, uint8_t ca) {
         if (r.empty() || ca == 0) return;
         set_tex(0);
 
-        float rad = std::clamp(radius, 0.0f, std::min(r.w, r.h) * 0.5f);
-        if (rad < 0.75f) {
+        const CornerRadii rads = fit_radii(radii, r.w, r.h);
+        if (rads.max_radius() < 0.75f) {
             push_quad(r.x, r.y, r.x + r.w, r.y + r.h, 0.0f, 0.0f, 0.0f, 0.0f, cr, cg, cb, ca);
             return;
         }
 
         constexpr int kSegs = 6;
-        struct Corner { float cx, cy, a0; };
+        struct Corner { float cx, cy, rad, a0; };
         Corner cs[4] = {
-            {r.x + r.w - rad, r.y + rad,       -kPi * 0.5f},
-            {r.x + r.w - rad, r.y + r.h - rad,  0.0f},
-            {r.x + rad,       r.y + r.h - rad,  kPi * 0.5f},
-            {r.x + rad,       r.y + rad,        kPi},
+            {r.x + r.w - rads.tr, r.y + rads.tr,       rads.tr, -kPi * 0.5f},
+            {r.x + r.w - rads.br, r.y + r.h - rads.br, rads.br,  0.0f},
+            {r.x + rads.bl,       r.y + r.h - rads.bl, rads.bl,  kPi * 0.5f},
+            {r.x + rads.tl,       r.y + rads.tl,       rads.tl,  kPi},
         };
 
         float mx = r.x + r.w * 0.5f;
@@ -267,41 +267,51 @@ struct GlBatch {
         float prev_x = 0.0f, prev_y = 0.0f;
         bool has_prev = false;
 
+        auto emit_pt = [&](float px, float py) {
+            if (!has_prev) {
+                first_x = px;
+                first_y = py;
+                has_prev = true;
+            } else {
+                push_tri(mx, my, 0.0f, 0.0f, prev_x, prev_y, 0.0f, 0.0f, px, py, 0.0f, 0.0f, cr, cg, cb, ca);
+            }
+            prev_x = px;
+            prev_y = py;
+        };
+
         for (int c = 0; c < 4; ++c) {
+            if (cs[c].rad < 0.5f) {
+                emit_pt(cs[c].cx, cs[c].cy);
+                continue;
+            }
             for (int s = 0; s <= kSegs; ++s) {
                 float a = cs[c].a0 + (kPi * 0.5f) * (static_cast<float>(s) / kSegs);
-                float px = cs[c].cx + std::cos(a) * rad;
-                float py = cs[c].cy + std::sin(a) * rad;
-                if (!has_prev) {
-                    first_x = px;
-                    first_y = py;
-                    has_prev = true;
-                } else {
-                    push_tri(mx, my, 0.0f, 0.0f, prev_x, prev_y, 0.0f, 0.0f, px, py, 0.0f, 0.0f, cr, cg, cb, ca);
-                }
-                prev_x = px;
-                prev_y = py;
+                emit_pt(cs[c].cx + std::cos(a) * cs[c].rad, cs[c].cy + std::sin(a) * cs[c].rad);
             }
         }
         push_tri(mx, my, 0.0f, 0.0f, prev_x, prev_y, 0.0f, 0.0f, first_x, first_y, 0.0f, 0.0f, cr, cg, cb, ca);
     }
 
-    void push_rounded_textured_rect(Rect r, float radius, float u0, float v0, float u1, float v1,
+    void push_rounded_rect(Rect r, float radius, uint8_t cr, uint8_t cg, uint8_t cb, uint8_t ca) {
+        push_rounded_rect(r, CornerRadii::uniform(radius), cr, cg, cb, ca);
+    }
+
+    void push_rounded_textured_rect(Rect r, CornerRadii radii, float u0, float v0, float u1, float v1,
                                     uint8_t cr, uint8_t cg, uint8_t cb, uint8_t ca) {
         if (r.empty() || ca == 0) return;
-        float rad = std::clamp(radius, 0.0f, std::min(r.w, r.h) * 0.5f);
-        if (rad < 0.75f) {
+        const CornerRadii rads = fit_radii(radii, r.w, r.h);
+        if (rads.max_radius() < 0.75f) {
             push_quad(r.x, r.y, r.x + r.w, r.y + r.h, u0, v0, u1, v1, cr, cg, cb, ca);
             return;
         }
 
         constexpr int kSegs = 6;
-        struct Corner { float cx, cy, a0; };
+        struct Corner { float cx, cy, rad, a0; };
         Corner cs[4] = {
-            {r.x + r.w - rad, r.y + rad,       -kPi * 0.5f},
-            {r.x + r.w - rad, r.y + r.h - rad,  0.0f},
-            {r.x + rad,       r.y + r.h - rad,  kPi * 0.5f},
-            {r.x + rad,       r.y + rad,        kPi},
+            {r.x + r.w - rads.tr, r.y + rads.tr,       rads.tr, -kPi * 0.5f},
+            {r.x + r.w - rads.br, r.y + r.h - rads.br, rads.br,  0.0f},
+            {r.x + rads.bl,       r.y + r.h - rads.bl, rads.bl,  kPi * 0.5f},
+            {r.x + rads.tl,       r.y + rads.tl,       rads.tl,  kPi},
         };
 
         auto map_u = [&](float x) { return u0 + ((x - r.x) / r.w) * (u1 - u0); };
@@ -312,51 +322,63 @@ struct GlBatch {
         float px = 0.0f, py = 0.0f, pu = 0.0f, pv = 0.0f;
         bool has_prev = false;
 
+        auto emit_pt = [&](float x, float y) {
+            float u = map_u(x), v = map_v(y);
+            if (!has_prev) {
+                fx = x; fy = y; fu = u; fv = v;
+                has_prev = true;
+            } else {
+                push_tri(mx, my, mu, mv, px, py, pu, pv, x, y, u, v, cr, cg, cb, ca);
+            }
+            px = x; py = y; pu = u; pv = v;
+        };
+
         for (int c = 0; c < 4; ++c) {
+            if (cs[c].rad < 0.5f) {
+                emit_pt(cs[c].cx, cs[c].cy);
+                continue;
+            }
             for (int s = 0; s <= kSegs; ++s) {
                 float a = cs[c].a0 + (kPi * 0.5f) * (static_cast<float>(s) / kSegs);
-                float x = cs[c].cx + std::cos(a) * rad;
-                float y = cs[c].cy + std::sin(a) * rad;
-                float u = map_u(x), v = map_v(y);
-                if (!has_prev) {
-                    fx = x; fy = y; fu = u; fv = v;
-                    has_prev = true;
-                } else {
-                    push_tri(mx, my, mu, mv, px, py, pu, pv, x, y, u, v, cr, cg, cb, ca);
-                }
-                px = x; py = y; pu = u; pv = v;
+                emit_pt(cs[c].cx + std::cos(a) * cs[c].rad, cs[c].cy + std::sin(a) * cs[c].rad);
             }
         }
         push_tri(mx, my, mu, mv, px, py, pu, pv, fx, fy, fu, fv, cr, cg, cb, ca);
     }
 
-    void push_rounded_border_dashed(Rect r, float radius, float bw, bool dotted,
+    void push_rounded_border_dashed(Rect r, CornerRadii radii, float bw, bool dotted,
                                     uint8_t cr, uint8_t cg, uint8_t cb, uint8_t ca) {
         if (r.empty() || bw <= 0.0f || ca == 0) return;
         set_tex(0);
 
-        float rad = std::clamp(radius, 0.0f, std::min(r.w, r.h) * 0.5f);
-        float irad = std::max(0.0f, rad - bw);
+        const CornerRadii rads = fit_radii(radii, r.w, r.h);
         Rect ir{r.x + bw, r.y + bw, std::max(0.0f, r.w - 2.0f * bw), std::max(0.0f, r.h - 2.0f * bw)};
+        const CornerRadii irads = fit_radii({std::max(0.0f, rads.tl - bw), std::max(0.0f, rads.tr - bw),
+                                             std::max(0.0f, rads.br - bw), std::max(0.0f, rads.bl - bw)},
+                                            ir.w, ir.h);
 
         struct RingPt { float ox, oy, ix, iy; };
         constexpr int kSegs = 6;
-        struct Corner { float ox, oy, ix, iy, a0; };
+        struct Corner { float ox, oy, ix, iy, rad, irad, a0; };
         Corner cs[4] = {
-            {r.x + r.w - rad, r.y + rad,       ir.x + ir.w - irad, ir.y + irad,        -kPi * 0.5f},
-            {r.x + r.w - rad, r.y + r.h - rad, ir.x + ir.w - irad, ir.y + ir.h - irad,  0.0f},
-            {r.x + rad,       r.y + r.h - rad, ir.x + irad,        ir.y + ir.h - irad,  kPi * 0.5f},
-            {r.x + rad,       r.y + rad,       ir.x + irad,        ir.y + irad,         kPi},
+            {r.x + r.w - rads.tr, r.y + rads.tr,       ir.x + ir.w - irads.tr, ir.y + irads.tr,       rads.tr, irads.tr, -kPi * 0.5f},
+            {r.x + r.w - rads.br, r.y + r.h - rads.br, ir.x + ir.w - irads.br, ir.y + ir.h - irads.br, rads.br, irads.br, 0.0f},
+            {r.x + rads.bl,       r.y + r.h - rads.bl, ir.x + irads.bl,        ir.y + ir.h - irads.bl, rads.bl, irads.bl, kPi * 0.5f},
+            {r.x + rads.tl,       r.y + rads.tl,       ir.x + irads.tl,        ir.y + irads.tl,        rads.tl, irads.tl, kPi},
         };
 
         std::array<RingPt, 4 * (kSegs + 1) + 1> ring;
         size_t ring_len = 0;
         for (int c = 0; c < 4; ++c) {
+            if (cs[c].rad < 0.5f) {
+                ring[ring_len++] = {cs[c].ox, cs[c].oy, cs[c].ix, cs[c].iy};
+                continue;
+            }
             for (int s = 0; s <= kSegs; ++s) {
                 float a = cs[c].a0 + (kPi * 0.5f) * (static_cast<float>(s) / kSegs);
                 float ca_ = std::cos(a), sa_ = std::sin(a);
-                ring[ring_len++] = {cs[c].ox + ca_ * rad, cs[c].oy + sa_ * rad,
-                                    cs[c].ix + ca_ * irad, cs[c].iy + sa_ * irad};
+                ring[ring_len++] = {cs[c].ox + ca_ * cs[c].rad, cs[c].oy + sa_ * cs[c].rad,
+                                    cs[c].ix + ca_ * cs[c].irad, cs[c].iy + sa_ * cs[c].irad};
             }
         }
         ring[ring_len++] = ring[0];
@@ -396,21 +418,23 @@ struct GlBatch {
         }
     }
 
-    void push_rounded_border(Rect r, float radius, float bw, uint8_t cr, uint8_t cg, uint8_t cb, uint8_t ca) {
+    void push_rounded_border(Rect r, CornerRadii radii, float bw, uint8_t cr, uint8_t cg, uint8_t cb, uint8_t ca) {
         if (r.empty() || bw <= 0.0f || ca == 0) return;
         set_tex(0);
 
-        float rad = std::clamp(radius, 0.0f, std::min(r.w, r.h) * 0.5f);
-        float irad = std::max(0.0f, rad - bw);
+        const CornerRadii rads = fit_radii(radii, r.w, r.h);
         Rect ir{r.x + bw, r.y + bw, std::max(0.0f, r.w - 2.0f * bw), std::max(0.0f, r.h - 2.0f * bw)};
+        const CornerRadii irads = fit_radii({std::max(0.0f, rads.tl - bw), std::max(0.0f, rads.tr - bw),
+                                             std::max(0.0f, rads.br - bw), std::max(0.0f, rads.bl - bw)},
+                                            ir.w, ir.h);
 
         constexpr int kSegs = 6;
-        struct Corner { float ox, oy, ix, iy, a0; };
+        struct Corner { float ox, oy, ix, iy, rad, irad, a0; };
         Corner cs[4] = {
-            {r.x + r.w - rad, r.y + rad,       ir.x + ir.w - irad, ir.y + irad,        -kPi * 0.5f},
-            {r.x + r.w - rad, r.y + r.h - rad, ir.x + ir.w - irad, ir.y + ir.h - irad,  0.0f},
-            {r.x + rad,       r.y + r.h - rad, ir.x + irad,        ir.y + ir.h - irad,  kPi * 0.5f},
-            {r.x + rad,       r.y + rad,       ir.x + irad,        ir.y + irad,         kPi},
+            {r.x + r.w - rads.tr, r.y + rads.tr,       ir.x + ir.w - irads.tr, ir.y + irads.tr,       rads.tr, irads.tr, -kPi * 0.5f},
+            {r.x + r.w - rads.br, r.y + r.h - rads.br, ir.x + ir.w - irads.br, ir.y + ir.h - irads.br, rads.br, irads.br, 0.0f},
+            {r.x + rads.bl,       r.y + r.h - rads.bl, ir.x + irads.bl,        ir.y + ir.h - irads.bl, rads.bl, irads.bl, kPi * 0.5f},
+            {r.x + rads.tl,       r.y + rads.tl,       ir.x + irads.tl,        ir.y + irads.tl,        rads.tl, irads.tl, kPi},
         };
 
         float f_ox = 0.0f, f_oy = 0.0f, f_ix = 0.0f, f_iy = 0.0f;
@@ -429,50 +453,59 @@ struct GlBatch {
         };
 
         for (int c = 0; c < 4; ++c) {
+            if (cs[c].rad < 0.5f) {
+                emit_seg(cs[c].ox, cs[c].oy, cs[c].ix, cs[c].iy);
+                continue;
+            }
             for (int s = 0; s <= kSegs; ++s) {
                 float a = cs[c].a0 + (kPi * 0.5f) * (static_cast<float>(s) / kSegs);
                 float ca_ = std::cos(a);
                 float sa_ = std::sin(a);
-                emit_seg(cs[c].ox + ca_ * rad, cs[c].oy + sa_ * rad,
-                         cs[c].ix + ca_ * irad, cs[c].iy + sa_ * irad);
+                emit_seg(cs[c].ox + ca_ * cs[c].rad, cs[c].oy + sa_ * cs[c].rad,
+                         cs[c].ix + ca_ * cs[c].irad, cs[c].iy + sa_ * cs[c].irad);
             }
         }
         emit_seg(f_ox, f_oy, f_ix, f_iy);
     }
 };
 
-void emit_rounded_rect_tris(std::vector<float>& out, Rect r, float radius) {
+void emit_rounded_rect_tris(std::vector<float>& out, Rect r, CornerRadii radii) {
     if (r.empty()) return;
-    float rad = std::clamp(radius, 0.0f, std::min(r.w, r.h) * 0.5f);
-    if (rad < 0.75f) {
+    const CornerRadii rads = fit_radii(radii, r.w, r.h);
+    if (rads.max_radius() < 0.75f) {
         const float x0 = r.x, y0 = r.y, x1 = r.x + r.w, y1 = r.y + r.h;
         const float q[12] = {x0, y0, x1, y0, x1, y1, x0, y0, x1, y1, x0, y1};
         out.insert(out.end(), q, q + 12);
         return;
     }
     constexpr int kSegs = 6;
-    struct Corner { float cx, cy, a0; };
+    struct Corner { float cx, cy, rad, a0; };
     Corner cs[4] = {
-        {r.x + r.w - rad, r.y + rad,       -kPi * 0.5f},
-        {r.x + r.w - rad, r.y + r.h - rad,  0.0f},
-        {r.x + rad,       r.y + r.h - rad,  kPi * 0.5f},
-        {r.x + rad,       r.y + rad,        kPi},
+        {r.x + r.w - rads.tr, r.y + rads.tr,       rads.tr, -kPi * 0.5f},
+        {r.x + r.w - rads.br, r.y + r.h - rads.br, rads.br,  0.0f},
+        {r.x + rads.bl,       r.y + r.h - rads.bl, rads.bl,  kPi * 0.5f},
+        {r.x + rads.tl,       r.y + rads.tl,       rads.tl,  kPi},
     };
     const float mx = r.x + r.w * 0.5f, my = r.y + r.h * 0.5f;
     float fx = 0.0f, fy = 0.0f, px = 0.0f, py = 0.0f;
     bool has_prev = false;
+    auto emit_pt = [&](float x, float y) {
+        if (!has_prev) {
+            fx = x; fy = y; has_prev = true;
+        } else {
+            const float tri[6] = {mx, my, px, py, x, y};
+            out.insert(out.end(), tri, tri + 6);
+        }
+        px = x; py = y;
+    };
     for (int c = 0; c < 4; ++c) {
+        if (cs[c].rad < 0.5f) {
+            emit_pt(cs[c].cx, cs[c].cy);
+            continue;
+        }
         for (int s = 0; s <= kSegs; ++s) {
             float a = cs[c].a0 + (kPi * 0.5f) * (static_cast<float>(s) / kSegs);
-            float x = cs[c].cx + std::cos(a) * rad;
-            float y = cs[c].cy + std::sin(a) * rad;
-            if (!has_prev) {
-                fx = x; fy = y; has_prev = true;
-            } else {
-                const float tri[6] = {mx, my, px, py, x, y};
-                out.insert(out.end(), tri, tri + 6);
-            }
-            px = x; py = y;
+            emit_pt(cs[c].cx + std::cos(a) * cs[c].rad, cs[c].cy + std::sin(a) * cs[c].rad);
         }
     }
     const float tri[6] = {mx, my, px, py, fx, fy};
@@ -508,28 +541,34 @@ void emit_clip_geo_tris(std::vector<float>& out, const ClipGeo& geo, float shift
     }
 }
 
-void emit_rounded_border_dashed_tris(std::vector<float>& out, Rect r, float radius, float bw, bool dotted) {
+void emit_rounded_border_dashed_tris(std::vector<float>& out, Rect r, CornerRadii radii, float bw, bool dotted) {
     if (r.empty() || bw <= 0.0f) return;
-    float rad = std::clamp(radius, 0.0f, std::min(r.w, r.h) * 0.5f);
-    float irad = std::max(0.0f, rad - bw);
+    const CornerRadii rads = fit_radii(radii, r.w, r.h);
     Rect ir{r.x + bw, r.y + bw, std::max(0.0f, r.w - 2.0f * bw), std::max(0.0f, r.h - 2.0f * bw)};
+    const CornerRadii irads = fit_radii({std::max(0.0f, rads.tl - bw), std::max(0.0f, rads.tr - bw),
+                                         std::max(0.0f, rads.br - bw), std::max(0.0f, rads.bl - bw)},
+                                        ir.w, ir.h);
     struct RingPt { float ox, oy, ix, iy; };
     constexpr int kSegs = 6;
-    struct Corner { float ox, oy, ix, iy, a0; };
+    struct Corner { float ox, oy, ix, iy, rad, irad, a0; };
     Corner cs[4] = {
-        {r.x + r.w - rad, r.y + rad,       ir.x + ir.w - irad, ir.y + irad,        -kPi * 0.5f},
-        {r.x + r.w - rad, r.y + r.h - rad, ir.x + ir.w - irad, ir.y + ir.h - irad,  0.0f},
-        {r.x + rad,       r.y + r.h - rad, ir.x + irad,        ir.y + ir.h - irad,  kPi * 0.5f},
-        {r.x + rad,       r.y + rad,       ir.x + irad,        ir.y + irad,         kPi},
+        {r.x + r.w - rads.tr, r.y + rads.tr,       ir.x + ir.w - irads.tr, ir.y + irads.tr,       rads.tr, irads.tr, -kPi * 0.5f},
+        {r.x + r.w - rads.br, r.y + r.h - rads.br, ir.x + ir.w - irads.br, ir.y + ir.h - irads.br, rads.br, irads.br, 0.0f},
+        {r.x + rads.bl,       r.y + r.h - rads.bl, ir.x + irads.bl,        ir.y + ir.h - irads.bl, rads.bl, irads.bl, kPi * 0.5f},
+        {r.x + rads.tl,       r.y + rads.tl,       ir.x + irads.tl,        ir.y + irads.tl,        rads.tl, irads.tl, kPi},
     };
     std::array<RingPt, 4 * (kSegs + 1) + 1> ring;
     size_t ring_len = 0;
     for (int c = 0; c < 4; ++c) {
+        if (cs[c].rad < 0.5f) {
+            ring[ring_len++] = {cs[c].ox, cs[c].oy, cs[c].ix, cs[c].iy};
+            continue;
+        }
         for (int s = 0; s <= kSegs; ++s) {
             float a = cs[c].a0 + (kPi * 0.5f) * (static_cast<float>(s) / kSegs);
             float ca_ = std::cos(a), sa_ = std::sin(a);
-            ring[ring_len++] = {cs[c].ox + ca_ * rad, cs[c].oy + sa_ * rad,
-                                cs[c].ix + ca_ * irad, cs[c].iy + sa_ * irad};
+            ring[ring_len++] = {cs[c].ox + ca_ * cs[c].rad, cs[c].oy + sa_ * cs[c].rad,
+                                cs[c].ix + ca_ * cs[c].irad, cs[c].iy + sa_ * cs[c].irad};
         }
     }
     ring[ring_len++] = ring[0];
@@ -1272,7 +1311,7 @@ struct GlRenderer::Impl {
 
         struct StencilShape {
             Rect rect;
-            float radius = 0.0f;
+            CornerRadii radii{};
             std::shared_ptr<const ClipGeo> geo;
             float shift_y = 0.0f;
         };
@@ -1349,7 +1388,7 @@ struct GlRenderer::Impl {
             return !(bb.y + bb.h <= clip.y || bb.y >= clip.y + clip.h);
         };
 
-        auto draw_stencil_mask = [&](const Rect& sr, float rad, const std::shared_ptr<const ClipGeo>& geo, float sy) {
+        auto draw_stencil_mask = [&](const Rect& sr, CornerRadii radii, const std::shared_ptr<const ClipGeo>& geo, float sy) {
             const std::vector<std::pair<float, float>>* pre_tris =
                 (geo && geo->shape == ClipShape::Polygon && geo->poly.size() >= 3)
                     ? &get_polygon_tris(*geo)
@@ -1357,14 +1396,14 @@ struct GlRenderer::Impl {
             if (use_gpu) {
                 tri_scratch.clear();
                 if (geo) emit_clip_geo_tris(tri_scratch, *geo, sy, pre_tris);
-                else emit_rounded_rect_tris(tri_scratch, sr, rad);
+                else emit_rounded_rect_tris(tri_scratch, sr, radii);
                 if (tri_scratch.size() >= 6) {
                     gpu_accel.draw_solid_triangles(tri_scratch.data(), tri_scratch.size() / 2, Color::white(), 1.0f);
                 }
                 gpu_accel.flush();
             } else {
                 if (geo) batch.push_clip_geo(*geo, sy, pre_tris);
-                else batch.push_rounded_rect(sr, rad, 255, 255, 255, 255);
+                else batch.push_rounded_rect(sr, radii, 255, 255, 255, 255);
                 batch.flush();
             }
         };
@@ -1444,9 +1483,9 @@ struct GlRenderer::Impl {
                 float y1 = std::min(p.y + p.h, sc_rect.y + sc_rect.h);
                 clips.push_back({x0, y0, std::max(0.0f, x1 - x0), std::max(0.0f, y1 - y0)});
                 apply_scissor(clips.back(), vw, vh);
-                float rad = std::clamp(cmd.radius, 0.0f, std::min(shifted.w, shifted.h) * 0.5f);
+                const CornerRadii cr = fit_radii(cmd.effective_radii(), shifted.w, shifted.h);
                 const bool use_stencil = (stencil_bits > 0 && !clips.back().empty() && stencil_depth < 250 &&
-                                          (cmd.clip_geo != nullptr || rad >= 0.75f));
+                                          (cmd.clip_geo != nullptr || cr.max_radius() >= 0.75f));
                 if (use_stencil) {
                     if (use_gpu) gpu_accel.flush();
                     else batch.flush();
@@ -1460,14 +1499,14 @@ struct GlRenderer::Impl {
                     glStencilMask(0xFF);
                     glStencilFunc(GL_EQUAL, stencil_depth, 0xFF);
                     glStencilOp(GL_KEEP, GL_KEEP, GL_INCR);
-                    draw_stencil_mask(shifted, rad, cmd.clip_geo, shift_y);
+                    draw_stencil_mask(shifted, cr, cmd.clip_geo, shift_y);
                     ++stencil_depth;
                     glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
                     glStencilMask(0x00);
                     glStencilFunc(GL_EQUAL, stencil_depth, 0xFF);
                     glStencilOp(GL_KEEP, GL_KEEP, GL_KEEP);
                     clip_is_rounded.push_back(true);
-                    rclip_shapes.push_back({shifted, rad, cmd.clip_geo, shift_y});
+                    rclip_shapes.push_back({shifted, cr, cmd.clip_geo, shift_y});
                 } else {
                     clip_is_rounded.push_back(false);
                 }
@@ -1489,7 +1528,7 @@ struct GlRenderer::Impl {
                             glStencilMask(0xFF);
                             glStencilFunc(GL_EQUAL, stencil_depth + 1, 0xFF);
                             glStencilOp(GL_KEEP, GL_KEEP, GL_DECR);
-                            draw_stencil_mask(ss.rect, ss.radius, ss.geo, ss.shift_y);
+                            draw_stencil_mask(ss.rect, ss.radii, ss.geo, ss.shift_y);
                             glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
                             glStencilMask(0x00);
                             glStencilFunc(GL_EQUAL, stencil_depth, 0xFF);
@@ -1508,7 +1547,7 @@ struct GlRenderer::Impl {
                 if (!rect_visible_y(r, clip)) break;
                 if (use_gpu) {
                     Rect screen_r = has_eff_xform ? transform_aabb(r) : r;
-                    gpu_accel.draw_backdrop_blur(screen_r, cmd.blur, CornerRadii::uniform(cmd.radius), cmd.opacity);
+                    gpu_accel.draw_backdrop_blur(screen_r, cmd.blur, cmd.effective_radii(), cmd.opacity);
                 }
                 break;
             }
@@ -1519,9 +1558,10 @@ struct GlRenderer::Impl {
                 float blur = std::max(2.0f, cmd.blur);
                 if (!rect_visible_y(r, clip, blur) ||
                     !shadow_visible(r.w, r.h, blur, static_cast<float>(cmd.color.a) * cmd.opacity)) break;
+                const CornerRadii cr = cmd.effective_radii();
                 if (use_gpu) {
                     gpu_accel.draw_sdf_shadow(r, cmd.color, blur, 0.0f,
-                                              CornerRadii::uniform(cmd.radius), false, cmd.opacity);
+                                              cr, false, cmd.opacity);
                     break;
                 }
                 for (int step = 3; step >= 1; --step) {
@@ -1529,7 +1569,9 @@ struct GlRenderer::Impl {
                     Rect sr{r.x - grow, r.y - grow, r.w + grow * 2.0f, r.h + grow * 2.0f};
                     uint8_t a = clamp_u8(static_cast<float>(cmd.color.a) * cmd.opacity *
                                          (0.28f / static_cast<float>(step)));
-                    batch.push_rounded_rect(sr, cmd.radius + grow * 0.5f,
+                    CornerRadii gr{cr.tl + grow * 0.5f, cr.tr + grow * 0.5f,
+                                   cr.br + grow * 0.5f, cr.bl + grow * 0.5f};
+                    batch.push_rounded_rect(sr, gr,
                                             cmd.color.r, cmd.color.g, cmd.color.b, a);
                 }
                 break;
@@ -1539,16 +1581,17 @@ struct GlRenderer::Impl {
                 if (clip.empty()) break;
                 Rect r{cmd.rect.x, cmd.rect.y + shift_y, cmd.rect.w, cmd.rect.h};
                 if (!rect_visible_y(r, clip)) break;
+                const CornerRadii cr = cmd.effective_radii();
                 if (use_gpu) {
-                    if (cmd.radius >= 0.75f) {
-                        gpu_accel.draw_sdf_rect(r, cmd.color, cmd.radius, cmd.opacity);
+                    if (cr.max_radius() >= 0.75f) {
+                        gpu_accel.draw_sdf_rect(r, cmd.color, cr, cmd.opacity);
                     } else {
                         gpu_accel.draw_solid_quad(r, cmd.color, cmd.opacity);
                     }
                     break;
                 }
                 uint8_t a = clamp_u8(static_cast<float>(cmd.color.a) * cmd.opacity);
-                batch.push_rounded_rect(r, cmd.radius, cmd.color.r, cmd.color.g, cmd.color.b, a);
+                batch.push_rounded_rect(r, cr, cmd.color.r, cmd.color.g, cmd.color.b, a);
                 break;
             }
             case DrawOp::Gradient: {
@@ -1556,9 +1599,10 @@ struct GlRenderer::Impl {
                 if (clip.empty() || !cmd.gradient || cmd.gradient->stop_count <= 0) break;
                 Rect r{cmd.rect.x, cmd.rect.y + shift_y, cmd.rect.w, cmd.rect.h};
                 if (!rect_visible_y(r, clip)) break;
+                const CornerRadii cr = cmd.effective_radii();
                 if (use_gpu) {
                     GpuGradientParams gp = *cmd.gradient;
-                    gp.radii = CornerRadii::uniform(cmd.radius);
+                    gp.radii = cr;
                     gp.opacity = cmd.opacity;
                     gpu_accel.draw_gradient(r, gp);
                     break;
@@ -1566,8 +1610,8 @@ struct GlRenderer::Impl {
                 GLuint gtex = ensure_fallback_gradient_tex(*cmd.gradient, r.w, r.h);
                 uint8_t a = clamp_u8(255.0f * cmd.opacity);
                 batch.set_tex(gtex);
-                if (cmd.radius >= 0.75f) {
-                    batch.push_rounded_textured_rect(r, cmd.radius, 0.0f, 0.0f, 1.0f, 1.0f, 255, 255, 255, a);
+                if (cr.max_radius() >= 0.75f) {
+                    batch.push_rounded_textured_rect(r, cr, 0.0f, 0.0f, 1.0f, 1.0f, 255, 255, 255, a);
                 } else {
                     batch.push_quad(r.x, r.y, r.x + r.w, r.y + r.h, 0.0f, 0.0f, 1.0f, 1.0f, 255, 255, 255, a);
                 }
@@ -1592,11 +1636,12 @@ struct GlRenderer::Impl {
                                        std::fabs(cmd.bt - cmd.bl) < 0.25f;
                 float bw = std::max({vis_t ? cmd.bt : 0.0f, vis_r ? cmd.br : 0.0f,
                                      vis_b ? cmd.bb : 0.0f, vis_l ? cmd.bl : 0.0f});
-                if (cmd.radius >= 0.75f && bw > 0.0f && (use_gpu || uniform_4)) {
+                const CornerRadii cr = cmd.effective_radii();
+                if (cr.max_radius() >= 0.75f && bw > 0.0f && (use_gpu || uniform_4)) {
                     if (use_gpu && cmd.border_style == BorderStyle::Solid) {
                         gpu_accel.draw_sdf_border(r, cmd.bt, cmd.br, cmd.bb, cmd.bl,
                                                   cmd.ct, cmd.cr, cmd.cb, cmd.cl,
-                                                  CornerRadii::uniform(cmd.radius), cmd.opacity);
+                                                  cr, cmd.opacity);
                         break;
                     }
                     if (uniform_4) {
@@ -1604,15 +1649,15 @@ struct GlRenderer::Impl {
                         uint8_t a = clamp_u8(static_cast<float>(bc.a) * cmd.opacity);
                         if (use_gpu) {
                             tri_scratch.clear();
-                            emit_rounded_border_dashed_tris(tri_scratch, r, cmd.radius, bw,
+                            emit_rounded_border_dashed_tris(tri_scratch, r, cr, bw,
                                                             cmd.border_style == BorderStyle::Dotted);
                             if (tri_scratch.size() >= 6) {
                                 gpu_accel.draw_solid_triangles(tri_scratch.data(), tri_scratch.size() / 2, bc, cmd.opacity);
                             }
                         } else if (cmd.border_style == BorderStyle::Solid) {
-                            batch.push_rounded_border(r, cmd.radius, bw, bc.r, bc.g, bc.b, a);
+                            batch.push_rounded_border(r, cr, bw, bc.r, bc.g, bc.b, a);
                         } else {
-                            batch.push_rounded_border_dashed(r, cmd.radius, bw,
+                            batch.push_rounded_border_dashed(r, cr, bw,
                                                              cmd.border_style == BorderStyle::Dotted,
                                                              bc.r, bc.g, bc.b, a);
                         }
@@ -1768,6 +1813,7 @@ struct GlRenderer::Impl {
                 const bool has_css_filter = (cmd.filter_invert > 0.005f ||
                                              cmd.filter_grayscale > 0.005f ||
                                              std::fabs(cmd.filter_brightness - 1.0f) > 0.005f);
+                const CornerRadii cr = cmd.effective_radii();
                 if (use_gpu) {
                     GLuint base_tex = ensure_image_tex(*cmd.image, 0.0f, 0.0f, 1.0f);
                     if (special) {
@@ -1776,7 +1822,7 @@ struct GlRenderer::Impl {
                                            cmd.repeat_x, cmd.repeat_y);
                         if (mip) cmd.image->gl_mip_version = want;
                     }
-                    if (!has_css_filter && cmd.radius < 0.75f) {
+                    if (!has_css_filter && cr.max_radius() < 0.75f) {
                         gpu_accel.draw_textured_quad(base_tex, r, u0, v0, u1, v1, Color::white(), cmd.opacity);
                     } else {
                         GpuTextureQuadParams qp;
@@ -1785,7 +1831,7 @@ struct GlRenderer::Impl {
                         qp.u0 = u0; qp.v0 = v0; qp.u1 = u1; qp.v1 = v1;
                         qp.opacity = cmd.opacity;
                         qp.premultiplied = true;
-                        qp.radii = CornerRadii::uniform(cmd.radius);
+                        qp.radii = cr;
                         qp.filter.invert = cmd.filter_invert;
                         qp.filter.grayscale = cmd.filter_grayscale;
                         qp.filter.brightness = cmd.filter_brightness;
@@ -1799,8 +1845,8 @@ struct GlRenderer::Impl {
                 if (special) set_image_sampling(tex, false, false, cmd.repeat_x, cmd.repeat_y);
                 uint8_t a = clamp_u8(255.0f * cmd.opacity);
                 batch.set_tex(tex);
-                if (cmd.radius >= 0.75f) {
-                    batch.push_rounded_textured_rect(r, cmd.radius, u0, v0, u1, v1, 255, 255, 255, a);
+                if (cr.max_radius() >= 0.75f) {
+                    batch.push_rounded_textured_rect(r, cr, u0, v0, u1, v1, 255, 255, 255, a);
                 } else {
                     batch.push_quad(r.x, r.y, r.x + r.w, r.y + r.h, u0, v0, u1, v1, 255, 255, 255, a);
                 }

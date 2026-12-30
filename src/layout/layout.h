@@ -22,7 +22,7 @@ struct InlineRun {
     Rect        rect;
     Color       color;
     Color       background;
-    float       border_radius = 0.0f;
+    CornerRadii border_radii{};
     float       pad_x = 0.0f;
     float       pad_y = 0.0f;
     float       opacity = 1.0f;

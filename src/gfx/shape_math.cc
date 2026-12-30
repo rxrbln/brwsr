@@ -69,8 +69,8 @@ BorderInner border_inner(const Rect& r, const CornerRadii& outer, float bt, floa
     return in;
 }
 
-bool border_needs_ring(const DrawCmd& cmd, float radius) {
-    if (radius >= 0.5f) return true;
+bool border_needs_ring(const DrawCmd& cmd, const CornerRadii& radii) {
+    if (radii.max_radius() >= 0.5f) return true;
     const Color* first = nullptr;
     const std::pair<float, const Color*> sides[4] = {{cmd.bt, &cmd.ct}, {cmd.br, &cmd.cr}, {cmd.bb, &cmd.cb}, {cmd.bl, &cmd.cl}};
     int visible = 0;
@@ -106,27 +106,35 @@ Color border_color_at(const DrawCmd& cmd, float px, float py, float hx, float hy
             clamp_u8((m.c->b * am + o.c->b * ao) / sum), clamp_u8(sum)};
 }
 
-std::vector<std::vector<RingPoint>> rounded_border_dashes(const Rect& r, float radius, float width, bool dotted) {
+std::vector<std::vector<RingPoint>> rounded_border_dashes(const Rect& r, const CornerRadii& radii, float width, bool dotted) {
     std::vector<std::vector<RingPoint>> dashes;
     if (r.empty() || width <= 0.0f) return dashes;
     constexpr float kHalfPi = 1.57079632679489661923f;
-    const float rad = std::clamp(radius, 0.0f, std::min(r.w, r.h) * 0.5f);
-    const float irad = std::max(0.0f, rad - width);
+    const CornerRadii cr = fit_radii(radii, r.w, r.h);
     const Rect in{r.x + width, r.y + width, std::max(0.0f, r.w - 2.0f * width), std::max(0.0f, r.h - 2.0f * width)};
-    const int segs = std::clamp(static_cast<int>(std::ceil(std::sqrt(rad) * 2.0f)), 4, 64);
+    const CornerRadii icr = fit_radii({std::max(0.0f, cr.tl - width), std::max(0.0f, cr.tr - width),
+                                       std::max(0.0f, cr.br - width), std::max(0.0f, cr.bl - width)},
+                                      in.w, in.h);
+    const float rads[4] = {cr.tr, cr.br, cr.bl, cr.tl};
+    const float irads[4] = {icr.tr, icr.br, icr.bl, icr.tl};
     const float corner[4][4] = {
-        {r.x + r.w - rad, r.y + rad,       in.x + in.w - irad, in.y + irad},
-        {r.x + r.w - rad, r.y + r.h - rad, in.x + in.w - irad, in.y + in.h - irad},
-        {r.x + rad,       r.y + r.h - rad, in.x + irad,        in.y + in.h - irad},
-        {r.x + rad,       r.y + rad,       in.x + irad,        in.y + irad},
+        {r.x + r.w - rads[0], r.y + rads[0],       in.x + in.w - irads[0], in.y + irads[0]},
+        {r.x + r.w - rads[1], r.y + r.h - rads[1], in.x + in.w - irads[1], in.y + in.h - irads[1]},
+        {r.x + rads[2],       r.y + r.h - rads[2], in.x + irads[2],        in.y + in.h - irads[2]},
+        {r.x + rads[3],       r.y + rads[3],       in.x + irads[3],        in.y + irads[3]},
     };
     std::vector<RingPoint> ring;
     for (int c = 0; c < 4; ++c) {
+        if (rads[c] < 0.5f) {
+            ring.push_back({corner[c][0], corner[c][1], corner[c][2], corner[c][3]});
+            continue;
+        }
+        const int segs = std::clamp(static_cast<int>(std::ceil(std::sqrt(rads[c]) * 2.0f)), 4, 64);
         for (int s = 0; s <= segs; ++s) {
             const float a = kHalfPi * (static_cast<float>(c - 1) + static_cast<float>(s) / static_cast<float>(segs));
             const float ca = std::cos(a), sa = std::sin(a);
-            ring.push_back({corner[c][0] + ca * rad, corner[c][1] + sa * rad,
-                            corner[c][2] + ca * irad, corner[c][3] + sa * irad});
+            ring.push_back({corner[c][0] + ca * rads[c], corner[c][1] + sa * rads[c],
+                            corner[c][2] + ca * irads[c], corner[c][3] + sa * irads[c]});
         }
     }
     ring.push_back(ring.front());
@@ -178,11 +186,11 @@ bool shadow_visible(float w, float h, float blur, float alpha255) {
     return alpha255 * std::min(1.0f, w * norm) * std::min(1.0f, h * norm) >= 0.5f;
 }
 
-float shadow_coverage(float px, float py, float hx, float hy, float rad, float sigma) {
+float shadow_coverage(float px, float py, float hx, float hy, const CornerRadii& radii, float sigma) {
     if (hx <= 0.0f || hy <= 0.0f) return 0.0f;
-    if (sigma < 0.5f) return std::clamp(0.5f - sd_rounded_box(px, py, hx, hy, rad), 0.0f, 1.0f);
+    if (sigma < 0.5f) return std::clamp(0.5f - sd_rounded_box(px, py, hx, hy, radii), 0.0f, 1.0f);
     const float inv = 0.70710678f / sigma;
-    if (rad < 0.5f) {
+    if (radii.max_radius() < 0.5f) {
         return 0.25f * (erf_approx((hx - px) * inv) + erf_approx((hx + px) * inv)) *
                        (erf_approx((hy - py) * inv) + erf_approx((hy + py) * inv));
     }
@@ -191,14 +199,23 @@ float shadow_coverage(float px, float py, float hx, float hy, float rad, float s
     const float lo = std::clamp(py - 3.0f * sigma, -hy, hy), hi = std::clamp(py + 3.0f * sigma, -hy, hy);
     const float step = (hi - lo) / kRows;
     if (step <= 1e-4f) return 0.0f;
+    const float lim = std::min(hx, hy);
+    const float rtl = std::min(radii.tl, lim), rtr = std::min(radii.tr, lim);
+    const float rbr = std::min(radii.br, lim), rbl = std::min(radii.bl, lim);
     float acc = 0.0f;
     float below = erf_approx((lo - py) * inv);
     for (int k = 0; k < kRows; ++k) {
         const float y0 = lo + step * static_cast<float>(k);
         const float above = erf_approx((y0 + step - py) * inv);
-        const float cy = std::max(0.0f, std::fabs(y0 + step * 0.5f) - (hy - rad));
-        const float ext = hx - rad + std::sqrt(std::max(0.0f, rad * rad - cy * cy));
-        acc += (above - below) * (erf_approx((ext - px) * inv) + erf_approx((ext + px) * inv));
+        const float ym = y0 + step * 0.5f;
+        const float rl = (ym > 0.0f) ? rbl : rtl;
+        const float rr = (ym > 0.0f) ? rbr : rtr;
+        const float aym = std::fabs(ym);
+        const float cyl = std::max(0.0f, aym - (hy - rl));
+        const float cyr = std::max(0.0f, aym - (hy - rr));
+        const float ext_l = hx - rl + std::sqrt(std::max(0.0f, rl * rl - cyl * cyl));
+        const float ext_r = hx - rr + std::sqrt(std::max(0.0f, rr * rr - cyr * cyr));
+        acc += (above - below) * (erf_approx((ext_r - px) * inv) + erf_approx((ext_l + px) * inv));
         below = above;
     }
     return std::clamp(acc * 0.25f, 0.0f, 1.0f);

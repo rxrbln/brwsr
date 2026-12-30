@@ -995,7 +995,7 @@ struct LayoutCtx {
             it.run.rect = {0, 0, full_w, full_h};
             it.run.color = st.color;
             it.run.background = st.background;
-            it.run.border_radius = st.border_radius;
+            it.run.border_radii = st.resolve_border_radii(full_w, full_h);
             it.run.pad_x = piece.pad_x;
             it.run.pad_y = piece.pad_y;
             it.run.opacity = piece.opacity;
@@ -3777,8 +3777,7 @@ struct LayoutCtx {
                 box->style.border_top = box->style.border_right = box->style.border_bottom = box->style.border_left = 1.0f;
                 Color bc = node->focused ? Color::rgb(37, 99, 235) : Color::rgb(100, 116, 139);
                 box->style.border_top_color = box->style.border_right_color = box->style.border_bottom_color = box->style.border_left_color = bc;
-                box->style.border_radius = ascii_ieq(type, "radio") ? 7.0f : 3.0f;
-                box->style.border_radius_pct = false;
+                box->style.set_border_radius_uniform(ascii_ieq(type, "radio") ? 7.0f : 3.0f, false);
                 box->style.background = node->is_checked() ? Color::rgb(37, 99, 235) : Color::white();
             } else if (node->tag == "input" && ascii_ieq(type, "range")) {
                 // HTML5 §4.10.5.1.13 Range state: track + thumb painted in paint.cc; no text runs

@@ -49,7 +49,10 @@ struct BorderInner {
 BorderInner border_inner(const Rect& r, const CornerRadii& outer, float bt, float br, float bb, float bl);
 
 // True if a solid border has to be drawn as a ring: round corners, or sides that meet in a miter.
-bool border_needs_ring(const DrawCmd& cmd, float radius);
+bool border_needs_ring(const DrawCmd& cmd, const CornerRadii& radii);
+inline bool border_needs_ring(const DrawCmd& cmd, float radius) {
+    return border_needs_ring(cmd, CornerRadii::uniform(radius));
+}
 
 // Border colour at (px, py) from the box centre: straight colour, alpha without coverage.
 // Sides meet along the line where their distances relative to their widths are equal.
@@ -58,12 +61,18 @@ Color border_color_at(const DrawCmd& cmd, float px, float py, float hx, float hy
 
 // Outline of the dashes of a rounded border: outer and inner edge points of every dash.
 struct RingPoint { float ox, oy, ix, iy; };
-std::vector<std::vector<RingPoint>> rounded_border_dashes(const Rect& r, float radius, float width, bool dotted);
+std::vector<std::vector<RingPoint>> rounded_border_dashes(const Rect& r, const CornerRadii& radii, float width, bool dotted);
+inline std::vector<std::vector<RingPoint>> rounded_border_dashes(const Rect& r, float radius, float width, bool dotted) {
+    return rounded_border_dashes(r, CornerRadii::uniform(radius), width, dotted);
+}
 
 float erf_approx(float x);
 
 // Blurred coverage of a rounded box (half size hx, hy) at (px, py) from its centre.
-float shadow_coverage(float px, float py, float hx, float hy, float rad, float sigma);
+float shadow_coverage(float px, float py, float hx, float hy, const CornerRadii& radii, float sigma);
+inline float shadow_coverage(float px, float py, float hx, float hy, float rad, float sigma) {
+    return shadow_coverage(px, py, hx, hy, CornerRadii::uniform(rad), sigma);
+}
 
 // Width of the soft edge outside the box; CSS uses half the blur radius as sigma.
 inline float shadow_extent(float blur) { return std::ceil(std::clamp(blur, 0.0f, 1e8f) * 1.5f) + 1.0f; }

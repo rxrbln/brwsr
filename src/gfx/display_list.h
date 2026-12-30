@@ -40,18 +40,6 @@ enum class DrawOp : uint8_t {
     PopLayer,
 };
 
-// Independent 4-corner radii in CSS pixel order: top-left, top-right, bottom-right, bottom-left.
-struct CornerRadii {
-    float tl = 0.0f;
-    float tr = 0.0f;
-    float br = 0.0f;
-    float bl = 0.0f;
-
-    static constexpr CornerRadii zero() { return {0.0f, 0.0f, 0.0f, 0.0f}; }
-    static constexpr CornerRadii uniform(float r) { return {r, r, r, r}; }
-    constexpr bool any() const { return tl > 0.0f || tr > 0.0f || br > 0.0f || bl > 0.0f; }
-};
-
 static constexpr int kMaxGpuGradientStops = 16;
 
 struct GpuGradientStop {
@@ -105,7 +93,12 @@ struct DrawCmd {
     Rect   rect;
     Color  color;
     float  radius = 0.0f;
+    CornerRadii radii{};
     float  opacity = 1.0f;
+
+    CornerRadii effective_radii() const {
+        return radii.any() ? radii : CornerRadii::uniform(radius);
+    }
 
     // Border widths, side colors, and style
     float       bt = 0, br = 0, bb = 0, bl = 0;
@@ -192,11 +185,28 @@ struct DisplayList {
         cmd.opacity = opacity;
         dst.push_back(std::move(cmd));
     }
+    static void fill_rect_into(std::vector<DrawCmd>& dst, Rect r, Color c, CornerRadii radii, float opacity = 1.0f) {
+        if (c.transparent() || r.empty() || opacity <= 0.0f) return;
+        DrawCmd cmd;
+        cmd.op = DrawOp::FillRect;
+        cmd.rect = r;
+        cmd.color = c;
+        cmd.radii = radii;
+        cmd.opacity = opacity;
+        dst.push_back(std::move(cmd));
+    }
     static void push_clip_into(std::vector<DrawCmd>& dst, Rect r, float radius = 0.0f) {
         DrawCmd cmd;
         cmd.op = DrawOp::PushClip;
         cmd.rect = r;
         cmd.radius = radius;
+        dst.push_back(std::move(cmd));
+    }
+    static void push_clip_into(std::vector<DrawCmd>& dst, Rect r, CornerRadii radii) {
+        DrawCmd cmd;
+        cmd.op = DrawOp::PushClip;
+        cmd.rect = r;
+        cmd.radii = radii;
         dst.push_back(std::move(cmd));
     }
     static void push_clip_geo_into(std::vector<DrawCmd>& dst, Rect bounds, std::shared_ptr<const ClipGeo> geo) {

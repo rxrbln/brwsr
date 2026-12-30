@@ -3,11 +3,14 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "browser/browser.h"
+#include "css/css.h"
+#include "css/style.h"
 #include "gfx/blur.h"
 #include "gfx/canvas.h"
 #include "gfx/gl_renderer.h"
 #include "gfx/image.h"
 #include "gfx/sw_raster.h"
+#include "html/parser.h"
 
 #include <algorithm>
 #include <array>
@@ -747,6 +750,109 @@ void test_put_image_data_bounds() {
     CHECK(p.out() == "0,0,10,20,255,255");
 }
 
+void test_per_corner_border_radius_css() {
+    auto doc = parse_html(R"HTML(<!DOCTYPE html><html><head></head><body>
+        <div id="a"></div><div id="b"></div><div id="c"></div><div id="d"></div>
+        <div id="e"></div><div id="f"></div><div id="g"></div><div id="h"></div>
+        <div id="i"></div><div id="p"><div id="k"></div></div>
+    </body></html>)HTML");
+    auto sheet = parse_css(R"CSS(
+        #a { border-radius: 10px; }
+        #b { border-radius: 10px 4px; }
+        #c { border-radius: 10px 6px 2px; }
+        #d { border-radius: 10px 10px 0 0; }
+        #e { border-radius: 12px 0 6px 0 / 12px 0 6px 0; }
+        #f { border-top-left-radius: 10px; }
+        #g { border-radius: 10px; border-bottom-left-radius: 0; border-bottom-right-radius: 0; }
+        #h { border-top-right-radius: 8px 4px; }
+        #i { border-radius: 10px; border-top-right-radius: initial; }
+        #p { border-radius: 12px 4px 0 8px; }
+        #k { border-radius: inherit; }
+    )CSS", 800.0f, 600.0f);
+    auto styles = compute_styles(*doc, {sheet}, 800.0f, 600.0f);
+    auto check_r = [&](const char* id, float tl, float tr, float br, float bl) {
+        const Node* n = doc->get_element_by_id(id);
+        CHECK(n != nullptr);
+        if (!n) return;
+        const auto& st = styles[n];
+        CHECK(std::fabs(st.border_radius_tl - tl) < 1e-3f);
+        CHECK(std::fabs(st.border_radius_tr - tr) < 1e-3f);
+        CHECK(std::fabs(st.border_radius_br - br) < 1e-3f);
+        CHECK(std::fabs(st.border_radius_bl - bl) < 1e-3f);
+    };
+    check_r("a", 10, 10, 10, 10);
+    check_r("b", 10, 4, 10, 4);
+    check_r("c", 10, 6, 2, 6);
+    check_r("d", 10, 10, 0, 0);
+    check_r("e", 12, 0, 6, 0);
+    check_r("f", 10, 0, 0, 0);
+    check_r("g", 10, 10, 0, 0);
+    check_r("h", 0, 8, 0, 0);
+    check_r("i", 10, 0, 10, 10);
+    check_r("k", 12, 4, 0, 8);
+}
+
+void test_per_corner_border_radius_pixels() {
+    // Top-left & top-right rounded, bottom-left & bottom-right crisp square.
+    Page p(R"HTML(
+        <div style="width:100px;height:40px;background:#006666;border-radius:12px 12px 0 0"></div>
+        <div style="margin-top:10px;width:100px;height:40px;background:#006666;border-top-left-radius:12px"></div>
+        <div style="margin-top:10px;width:100px;height:40px;overflow:hidden;border-radius:12px 12px 0 0">
+            <div style="width:100px;height:40px;background:#cc0000"></div>
+        </div>
+    )HTML", 200, 200);
+    // Box 1: y in [0, 40), border-radius: 12px 12px 0 0
+    CHECK(p.is(0, 0, 255, 255, 255));
+    CHECK(p.is(99, 0, 255, 255, 255));
+    CHECK(p.is(0, 39, 0, 102, 102));
+    CHECK(p.is(99, 39, 0, 102, 102));
+    CHECK(p.is(50, 20, 0, 102, 102));
+    // Box 2: y in [50, 90), border-top-left-radius: 12px (Slashdot .nav-wrap case)
+    CHECK(p.is(0, 50, 255, 255, 255));
+    CHECK(p.is(99, 50, 0, 102, 102));
+    CHECK(p.is(0, 89, 0, 102, 102));
+    CHECK(p.is(99, 89, 0, 102, 102));
+    // Box 3: y in [100, 140), overflow:hidden with per-corner rounded clip
+    CHECK(p.is(0, 100, 255, 255, 255));
+    CHECK(p.is(99, 100, 255, 255, 255));
+    CHECK(p.is(0, 139, 204, 0, 0));
+    CHECK(p.is(99, 139, 204, 0, 0));
+}
+
+void test_gl_per_corner_radii(Both& t) {
+    DisplayList dl;
+    DisplayList::fill_rect_into(dl.cmds, {10, 10, 100, 50}, Color::rgb(0, 102, 102), CornerRadii{16, 16, 0, 0});
+    DrawCmd b;
+    b.op = DrawOp::BorderRect;
+    b.rect = {130, 10, 100, 50};
+    b.radii = {16, 0, 16, 0};
+    b.bt = b.br = b.bb = b.bl = 4.0f;
+    b.ct = b.cr = b.cb = b.cl = Color::rgb(200, 40, 40);
+    dl.cmds.push_back(b);
+    DisplayList::push_clip_into(dl.cmds, {10, 80, 100, 50}, CornerRadii{16, 0, 0, 0});
+    DisplayList::fill_rect_into(dl.cmds, {10, 80, 100, 50}, Color::rgb(40, 80, 200), 0.0f);
+    DisplayList::pop_clip_into(dl.cmds);
+    t.draw(dl);
+    // FillRect: TL & TR rounded (background white), BL & BR opaque teal
+    CHECK(t.is(10, 10, 255, 255, 255));
+    CHECK(t.is(109, 10, 255, 255, 255));
+    CHECK(t.is(10, 59, 0, 102, 102));
+    CHECK(t.is(109, 59, 0, 102, 102));
+    // BorderRect: TL & BR rounded (outer corners white), TR & BL square (red)
+    CHECK(t.is(130, 10, 255, 255, 255));
+    CHECK(t.is(229, 10, 200, 40, 40));
+    CHECK(t.is(229, 59, 255, 255, 255));
+    CHECK(t.is(130, 59, 200, 40, 40));
+    // PushClip: only TL rounded (GL uses binary stencil vs SW AA on the arc edge)
+    CHECK(t.is(10, 80, 255, 255, 255));
+    CHECK(t.is(12, 82, 255, 255, 255));
+    CHECK(t.is(26, 96, 40, 80, 200));
+    CHECK(t.is(109, 80, 40, 80, 200));
+    CHECK(t.is(10, 129, 40, 80, 200));
+    CHECK(t.is(109, 129, 40, 80, 200));
+    CHECK(t.same(0, 0, 240, 75, 26)); // linear AA (SW) vs smoothstep AA (GL SDF) on curved edges
+}
+
 } // namespace
 
 void run_gfx_tests() {
@@ -755,10 +861,13 @@ void run_gfx_tests() {
         test_gl_gradients(t);
         test_gl_huge_blur(t);
         test_gl_layers(t);
+        test_gl_per_corner_radii(t);
     });
     test_gradient_page();
     test_transforms();
     test_rounded_clip();
+    test_per_corner_border_radius_css();
+    test_per_corner_border_radius_pixels();
     test_huge_blur();
     test_layers();
     test_huge_filters();
