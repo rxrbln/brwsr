@@ -230,7 +230,7 @@ struct DomBridge {
     std::unordered_map<uint32_t, Node*>     iframe_root_to_el;
     std::unordered_map<uint32_t, Node*>     node_ptrs;
     std::unordered_map<uint32_t, ListenerList> listeners_by_node;
-    std::unordered_map<std::string, JSProto*> inline_protos; // compiled on<type> attributes by source, owned by rt
+    std::unordered_map<std::string, JSProto*> inline_protos; // compiled on<type> attributes by source; rt never frees a proto
     uint64_t next_listener_seq = 1;
     std::vector<FrameCallback> frame_callbacks; // requestAnimationFrame, for the next frame
     std::vector<FrameCallback> frame_running;   // callbacks of the frame which runs right now
@@ -2580,6 +2580,25 @@ JSProto* compile_inline_handler(DomBridge* b, const std::string& code) {
     return p;
 }
 
+// A script which read el.on<type> may keep the function: its wrapper then lives as long as one with expandos.
+bool inline_handler_was_read(JSRuntime* rt, const DomBridge* b, JSObject* wrapper) {
+    JSVal table = rt->getObjProp(wrapper, b->pid_inline);
+    return isTag(table, TAG_OBJ) && rt->getObjProp(asPtr<JSObject>(table), b->pid_inline) == JS_TRUE;
+}
+
+void set_inline_handler_read(JSRuntime* rt, const DomBridge* b, JSObject* wrapper, bool read) {
+    JSVal table = rt->getObjProp(wrapper, b->pid_inline);
+    if (isTag(table, TAG_OBJ)) rt->setObjProp(asPtr<JSObject>(table), b->pid_inline, read ? JS_TRUE : JS_FALSE);
+}
+
+// el.on<type> as the engine looks it up, which is no read by a script
+JSVal get_idl_handler(DomBridge* b, JSObject* wrapper, u32 pid_idl) {
+    const bool was_read = inline_handler_was_read(b->rt, b, wrapper);
+    JSVal v = b->rt->getProp(fromPtr(TAG_OBJ, wrapper), pid_idl);
+    if (!was_read) set_inline_handler_read(b->rt, b, wrapper, false);
+    return v;
+}
+
 // The function of an on<type> content attribute: one per element and attribute until the source changes.
 JSVal inline_handler(DomBridge* b, Node* n, const std::string& attr, const std::string& code) {
     JSRuntime* rt = b->rt;
@@ -2754,7 +2773,7 @@ bool dispatch_event_internal_impl(DomBridge* b, uint32_t start_nid, JSVal ev_val
                 }
             } else {
                 if (auto wit = b->node_wrappers.find(pnid); wit != b->node_wrappers.end() && wit->second &&
-                    isTag(rt->getProp(fromPtr(TAG_OBJ, wit->second), pid_idl), TAG_FUNC)) {
+                    isTag(get_idl_handler(b, wit->second, pid_idl), TAG_FUNC)) {
                     has_any_listener = true; break;
                 }
                 if (Node* nd = find_node(b, pnid); nd && nd->is_element() && nd->has_attr(on_attr_name)) {
@@ -2845,7 +2864,7 @@ bool dispatch_event_internal_impl(DomBridge* b, uint32_t start_nid, JSVal ev_val
         Node* attr_node = nullptr;
         if (!capture) {
             if (isTag(this_val, TAG_OBJ)) {
-                JSVal v = rt->getProp(this_val, pid_idl);
+                JSVal v = get_idl_handler(b, asPtr<JSObject>(this_val), pid_idl);
                 if (isTag(v, TAG_FUNC)) idl_fn = v;
                 else if (v == JS_NULL && nid != kWinNodeId) idl_fn = JS_NULL; // attribute handler was cleared
             }
@@ -18094,7 +18113,10 @@ void init_dom_bindings(DomBridge* b) {
     rt->globals[rt->internGlobal("__brwsr_inline_handler")] = make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
         auto* br = get_bridge(r);
         Node* n = (br && argc > 2) ? unwrap_node(r, a[0]) : nullptr;
-        return n ? inline_handler(br, n, r->toString(a[1]), r->toString(a[2])) : JS_NULL;
+        if (!n) return JS_NULL;
+        JSVal fn = inline_handler(br, n, r->toString(a[1]), r->toString(a[2]));
+        set_inline_handler_read(r, br, asPtr<JSObject>(a[0]), true);
+        return fn;
     }, "__brwsr_inline_handler");
 
     rt->globals[rt->internGlobal("__brwsr_request_frame")] = make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
@@ -20304,7 +20326,7 @@ void mark_dom_bridge_roots(JSRuntime* rt, void* userdata) {
         // otherwise treat node_wrappers as weak so unreachable detached subtrees are GC-reclaimed.
         auto lit = b->listeners_by_node.find(nid);
         bool has_listeners = (lit != b->listeners_by_node.end() && !lit->second.empty());
-        if (has_listeners || wrapper_has_js_expandos(rt, b, obj)) {
+        if (has_listeners || wrapper_has_js_expandos(rt, b, obj) || inline_handler_was_read(rt, b, obj)) {
             rt->markObj(obj);
         }
     }
@@ -21200,7 +21222,7 @@ bool has_mouse_or_pointer_listener(DomBridge& br, JSRuntime& rt, Node* target, s
         if (!br.node_wrappers.empty()) {
             if (auto wit = br.node_wrappers.find(cur->id);
                 wit != br.node_wrappers.end() && wit->second &&
-                isTag(rt.getProp(fromPtr(TAG_OBJ, wit->second), pid_idl), TAG_FUNC)) {
+                isTag(get_idl_handler(&br, wit->second, pid_idl), TAG_FUNC)) {
                 return true;
             }
         }

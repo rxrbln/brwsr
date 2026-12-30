@@ -181,6 +181,28 @@ void test_dom_writes() {
 }
 
 
+void test_inline_handler_gc() {
+    Page p("<html><body><div id=a onclick='window.n = 1'><b id=b></b></div><div id=c onclick='window.n = 2'></div>"
+           "<div id=d onclick='window.n = 3'></div></body></html>");
+    // True once the collector has dropped an object made after the call
+    auto collect = [&] {
+        p.eval("probe = new WeakRef({}); 0");
+        for (int i = 0; i < 400; ++i)
+            if (p.eval("for (let i = 0; i < 20000; i++) junk = [{ i }, [i]]; junk = null; probe.deref() === undefined") == "true") return true;
+        return false;
+    };
+    p.eval("var probe, junk, dead, fa, fc, b, $ = s => document.getElementById(s); 0");
+    p.eval("fa = $('a').onclick; fa.tag = 7; fc = $('c').onclick; fc.tag = 8; b = $('b'); 0");
+    p.eval("$('a').remove(); 0"); // from now on only its child is referenced
+    p.eval("dead = new WeakRef($('d')); $('d').dispatchEvent(new Event('click')); $('d').remove(); 0");
+    CHECK(collect());
+    CHECK(collect());
+    CHECK(p.expect("[b.parentNode.onclick === fa, b.parentNode.onclick.tag, $('c').onclick === fc, $('c').onclick.tag].join()", "true,7,true,8"));
+    CHECK(p.expect("b.parentNode.dispatchEvent(new Event('click')); n", "1"));
+    // A handler which only ran does not keep a removed element
+    CHECK(p.expect("dead.deref() === undefined", "true"));
+}
+
 void test_insertion_errors() {
     Page p("<html><body><div id=a><b id=b></b></div><div id=c><i id=i></i></div></body></html>");
     p.eval("var $ = s => document.getElementById(s), a = $('a'), b = $('b'), c = $('c'), i = $('i'), d = document.createElement('u');"
@@ -265,6 +287,7 @@ void test_timers_and_frames() {
 void run_jsrt_tests() {
     test_event_dispatch();
     test_dom_writes();
+    test_inline_handler_gc();
     test_insertion_errors();
     test_timers_and_frames();
 }
