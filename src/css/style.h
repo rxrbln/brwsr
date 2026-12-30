@@ -51,6 +51,7 @@ enum class BgSize : uint8_t { Auto, Cover, Contain, Explicit };
 enum class BgRepeat : uint8_t { Repeat, NoRepeat, RepeatX, RepeatY };
 enum class WordBreak : uint8_t { Normal, BreakAll, BreakWord };
 enum class Direction : uint8_t { Ltr, Rtl };
+enum class WritingMode : uint8_t { HorizontalTb, VerticalRl, VerticalLr };
 enum class VerticalAlign : uint8_t { Baseline, Top, Middle, Bottom, Sub, Super };
 enum class BorderStyle : uint8_t { Solid, Dashed, Dotted, None };
 enum class BlendMode : uint8_t {
@@ -123,10 +124,32 @@ struct BoxShadow {
 };
 
 struct CssGradient {
-    enum class Type : uint8_t { None, Linear, Radial };
+    enum class Type : uint8_t { None, Linear, Radial, Conic };
     Type  type = Type::None;
-    float angle_deg = 180.0f; // CSS default: top-to-bottom (180deg)
+    bool  repeating = false;
+    bool  has_px_stops = false;
+    float angle_deg = 180.0f; // Linear: direction (180deg); Conic: from <angle> (0deg)
+    float center_x = 0.5f;    // Radial/Conic `at <x> <y>` normalized 0..1
+    float center_y = 0.5f;
     std::vector<std::pair<float, Color>> stops;
+    std::vector<uint8_t> stop_is_px; // parallel to stops: 1 if pos is px, 0 if normalized 0..1
+};
+
+struct ClipPath {
+    enum class Kind : uint8_t { None, Inset, Circle, Ellipse, Polygon };
+    Kind   kind = Kind::None;
+    Length inset_t = Length::px(0);
+    Length inset_r = Length::px(0);
+    Length inset_b = Length::px(0);
+    Length inset_l = Length::px(0);
+    Length inset_radius = Length::px(0);
+    Length rx = Length::auto_len();
+    Length ry = Length::auto_len();
+    Length cx = Length::pct(50.0f);
+    Length cy = Length::pct(50.0f);
+    bool   farthest_side = false;
+    bool   even_odd = false;
+    std::vector<std::pair<Length, Length>> points;
 };
 
 struct TransformOp {
@@ -158,6 +181,7 @@ struct ComputedStyle {
     bool      visible = true;      // visibility: visible vs hidden
     bool      pointer_events_none = false; // pointer-events: none (inherited)
     bool      visually_hidden = false; // clip: rect(0,0,0,0) / sr-only
+    ClipPath  clip_path;               // geometric clip-path: inset/circle/ellipse/polygon
     bool      filter_invert = false;   // CSS filter: invert(1)
     float     filter_opacity = 1.0f;
     float     filter_brightness = 1.0f;
@@ -339,6 +363,7 @@ struct ComputedStyle {
     float         letter_spacing = 0.0f;
     WordBreak     word_break = WordBreak::Normal;
     Direction     direction = Direction::Ltr;
+    WritingMode   writing_mode = WritingMode::HorizontalTb;
     VerticalAlign vertical_align = VerticalAlign::Baseline;
 
     // Flexbox & Grid alignment
@@ -356,11 +381,15 @@ struct ComputedStyle {
     Length         flex_basis = Length::auto_len();
     float          row_gap = 0.0f;
     float          col_gap = 0.0f;
+    bool           row_gap_explicit = false;
+    bool           col_gap_explicit = false;
     int            column_count = 0; // CSS multi-column: 0 = auto
 
     // Grid
     std::vector<Length> grid_cols;
     std::vector<Length> grid_rows;
+    bool     grid_subgrid_cols = false;
+    bool     grid_subgrid_rows = false;
     std::unordered_map<std::string, GridAreaRect> grid_areas;
     std::string grid_area_name;
     bool     grid_auto_flow_col = false;

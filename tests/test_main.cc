@@ -5001,6 +5001,317 @@ void test_agent1_woff2_avif_typo() {
     }
 }
 
+void test_agent2_modern_css_layout() {
+    // 1. @property (CSS Properties & Values API L1): initial-value, inherits true/false, syntax validation
+    {
+        auto doc = brwsr::parse_html(
+            "<!doctype html><html><body>"
+            "<div id='p'>"
+            "  <div id='c1'></div>"
+            "  <div id='c2'></div>"
+            "</div>"
+            "<div id='sib'></div>"
+            "</body></html>");
+        auto sheet = brwsr::parse_css(R"CSS(
+            @property --accent {
+                syntax: "<color>";
+                inherits: true;
+                initial-value: #112233;
+            }
+            @property --pad {
+                syntax: "<length>";
+                inherits: false;
+                initial-value: 12px;
+            }
+            #p { --accent: #ff0000; --pad: 40px; padding-top: var(--pad); color: var(--accent); }
+            #c1 { padding-top: var(--pad); color: var(--accent); }
+            #c2 { --pad: 24px; --accent: not-a-color; padding-top: var(--pad); color: var(--accent); }
+            #sib { padding-top: var(--pad); color: var(--accent); }
+        )CSS");
+        CHECK(sheet.properties.size() == 2);
+        auto styles = brwsr::compute_styles(*doc, {sheet}, 800, 600);
+        const brwsr::Node* p = doc->get_element_by_id("p");
+        const brwsr::Node* c1 = doc->get_element_by_id("c1");
+        const brwsr::Node* c2 = doc->get_element_by_id("c2");
+        const brwsr::Node* sib = doc->get_element_by_id("sib");
+        // #p gets explicit overrides
+        CHECK(styles[p].color.r == 255 && styles[p].color.g == 0 && styles[p].color.b == 0);
+        CHECK(std::fabs(styles[p].padding.top.value - 40.0f) < 0.1f);
+        // #c1 inherits --accent (inherits:true -> red), resets --pad (inherits:false -> initial-value 12px)
+        CHECK(styles[c1].color.r == 255 && styles[c1].color.g == 0 && styles[c1].color.b == 0);
+        CHECK(std::fabs(styles[c1].padding.top.value - 12.0f) < 0.1f);
+        // #c2 overrides --pad to 24px, invalid --accent fails <color> syntax validation and keeps inherited red
+        CHECK(std::fabs(styles[c2].padding.top.value - 24.0f) < 0.1f);
+        CHECK(styles[c2].color.r == 255 && styles[c2].color.g == 0 && styles[c2].color.b == 0);
+        // #sib gets registered initial-values (#112233, 12px)
+        CHECK(styles[sib].color.r == 0x11 && styles[sib].color.g == 0x22 && styles[sib].color.b == 0x33);
+        CHECK(std::fabs(styles[sib].padding.top.value - 12.0f) < 0.1f);
+    }
+
+    // 2. @scope (<root>) [to (<limit>)]: root matching, :scope, leading combinator, limit exclusion, proximity
+    {
+        auto doc = brwsr::parse_html(
+            "<!doctype html><html><body>"
+            "<p id='outside'>out</p>"
+            "<div id='card1' class='card'>"
+            "  <p id='in1' class='direct'>in</p>"
+            "  <div id='hole' class='nested'>"
+            "    <p id='excluded'>hole</p>"
+            "    <div id='card2' class='card'>"
+            "      <p id='reentered'>re</p>"
+            "    </div>"
+            "  </div>"
+            "</div>"
+            "<div class='outer'><div class='inner'><span id='prox'>x</span></div></div>"
+            "</body></html>");
+        auto sheet = brwsr::parse_css(R"CSS(
+            p { color: #000000; }
+            @scope (.card) to (.nested) {
+                :scope { border-top: 2px solid #2563eb; }
+                p { color: #16a34a; }
+                > .direct { padding-left: 14px; }
+            }
+            @scope (.inner) { span { color: #dc2626; } }
+            @scope (.outer) { span { color: #2563eb; } }
+        )CSS");
+        auto styles = brwsr::compute_styles(*doc, {sheet}, 800, 600);
+        const brwsr::Node* outside = doc->get_element_by_id("outside");
+        const brwsr::Node* card1 = doc->get_element_by_id("card1");
+        const brwsr::Node* in1 = doc->get_element_by_id("in1");
+        const brwsr::Node* excluded = doc->get_element_by_id("excluded");
+        const brwsr::Node* reentered = doc->get_element_by_id("reentered");
+        const brwsr::Node* prox = doc->get_element_by_id("prox");
+        CHECK(styles[outside].color.r == 0 && styles[outside].color.g == 0);
+        CHECK(std::fabs(styles[card1].border_top - 2.0f) < 0.1f);
+        CHECK(styles[in1].color.g == 0xa3 && std::fabs(styles[in1].padding.left.value - 14.0f) < 0.1f);
+        CHECK(styles[excluded].color.r == 0 && styles[excluded].color.g == 0); // excluded by to (.nested)
+        CHECK(styles[reentered].color.g == 0xa3); // re-entered via inner .card
+        // Closer scope (.inner, 1 hop) wins over farther scope (.outer, 2 hops) despite appearing earlier
+        CHECK(styles[prox].color.r == 0xdc && styles[prox].color.g == 0x26);
+    }
+
+    // 3. CSS Grid subgrid (columns + 2-pass row alignment + @supports)
+    {
+        auto doc = brwsr::parse_html(
+            "<!doctype html><html><body style='margin:0'>"
+            "<div id='sup'></div>"
+            "<div id='g1' style='display:grid;grid-template-columns:80px 140px 60px;column-gap:10px;width:300px'>"
+            "  <div style='height:20px'>L</div>"
+            "  <div id='subc' style='grid-column:2 / span 2;display:grid;grid-template-columns:subgrid'>"
+            "    <div id='sc1' style='height:20px'>A</div>"
+            "    <div id='sc2' style='height:20px'>B</div>"
+            "  </div>"
+            "</div>"
+            "<div id='g2' style='display:grid;grid-template-columns:100px 100px;row-gap:10px;column-gap:10px;width:210px'>"
+            "  <div id='cardA' style='grid-row:1 / span 2;display:grid;grid-template-rows:subgrid'>"
+            "    <div id='a1' style='height:60px'>Tall</div>"
+            "    <div id='a2' style='height:25px'>FootA</div>"
+            "  </div>"
+            "  <div id='cardB' style='grid-row:1 / span 2;display:grid;grid-template-rows:subgrid'>"
+            "    <div id='b1' style='height:20px'>Short</div>"
+            "    <div id='b2' style='height:25px'>FootB</div>"
+            "  </div>"
+            "</div>"
+            "</body></html>");
+        auto sheet = brwsr::parse_css(R"CSS(
+            @supports (grid-template-columns: subgrid) { #sup { padding-left: 7px; } }
+            @supports (display: subgrid) { #sup { padding-left: 99px; } }
+            @supports (backdrop-filter: blur(8px)) { #sup { padding-right: 9px; } }
+        )CSS");
+        auto styles = brwsr::compute_styles(*doc, {sheet}, 800, 600);
+        const brwsr::Node* sup = doc->get_element_by_id("sup");
+        CHECK(std::fabs(styles[sup].padding.left.value - 7.0f) < 0.1f);
+        CHECK(std::fabs(styles[sup].padding.right.value - 9.0f) < 0.1f);
+
+        brwsr::FontEngine fe;
+        brwsr::ImageCache ic;
+        auto root = brwsr::compute_layout(*doc, styles, fe, ic, 800, 600);
+        CHECK(root != nullptr);
+        const auto* b_g1 = root->find_box(doc->get_element_by_id("g1"));
+        const auto* b_sc1 = root->find_box(doc->get_element_by_id("sc1"));
+        const auto* b_sc2 = root->find_box(doc->get_element_by_id("sc2"));
+        CHECK(b_g1 && b_sc1 && b_sc2);
+        // sc1 aligns with parent col 2 (x = 80+10 = 90, w = 140), sc2 with col 3 (x = 90+140+10 = 240, w = 60)
+        CHECK(std::fabs((b_sc1->border_box.x - b_g1->content_box.x) - 90.0f) < 1.0f);
+        CHECK(std::fabs(b_sc1->border_box.w - 140.0f) < 1.0f);
+        CHECK(std::fabs((b_sc2->border_box.x - b_g1->content_box.x) - 240.0f) < 1.0f);
+        CHECK(std::fabs(b_sc2->border_box.w - 60.0f) < 1.0f);
+
+        const auto* b_a2 = root->find_box(doc->get_element_by_id("a2"));
+        const auto* b_b2 = root->find_box(doc->get_element_by_id("b2"));
+        const auto* b_g2 = root->find_box(doc->get_element_by_id("g2"));
+        CHECK(b_a2 && b_b2 && b_g2);
+        // Both cards' second sub-row align at y = g2.y + 60 + 10
+        CHECK(std::fabs(b_a2->border_box.y - b_b2->border_box.y) < 1.0f);
+        CHECK(std::fabs((b_b2->border_box.y - b_g2->content_box.y) - 70.0f) < 1.0f);
+    }
+
+    // 4. Visual effects: conic-gradient, repeating-linear/radial-gradient, geometric clip-path, backdrop-filter blur
+    {
+        auto doc = brwsr::parse_html(
+            "<!doctype html><html><body style='margin:0;background:#ffffff'>"
+            "<div id='conic' style='position:absolute;left:0;top:0;width:100px;height:100px;"
+            "  background:conic-gradient(from 0deg, #ff0000 0deg 90deg, #00ff00 90deg 180deg, #0000ff 180deg 270deg, #ffff00 270deg 360deg)'></div>"
+            "<div id='rlin' style='position:absolute;left:110px;top:0;width:160px;height:40px;"
+            "  background:repeating-linear-gradient(to right, #ff0000 0% 25%, #0000ff 25% 50%)'></div>"
+            "<div id='rrad' style='position:absolute;left:110px;top:50px;width:100px;height:100px;"
+            "  background:repeating-radial-gradient(circle, #ff0000 0% 25%, #00ff00 25% 50%)'></div>"
+            "<div id='c_circ' style='position:absolute;left:0;top:120px;width:100px;height:100px;background:#ff0000;clip-path:circle(40px at 50px 50px)'></div>"
+            "<div id='c_ell' style='position:absolute;left:110px;top:160px;width:100px;height:100px;background:#ff0000;clip-path:ellipse(45px 25px at 50px 50px)'></div>"
+            "<div id='c_poly' style='position:absolute;left:220px;top:160px;width:100px;height:100px;background:#ff0000;clip-path:polygon(50% 0%, 100% 100%, 0% 100%)'></div>"
+            "<div id='c_ins' style='position:absolute;left:330px;top:160px;width:100px;height:100px;background:#ff0000;clip-path:inset(20px round 6px)'></div>"
+            "<div id='sr' style='clip-path:inset(50%)'>hidden</div>"
+            // Backdrop blur test: red left half (x=0..100), blue right half (x=100..200), glass overlay at x=60..140, y=300..360
+            "<div style='position:absolute;left:0;top:280px;width:100px;height:100px;background:#ff0000'></div>"
+            "<div style='position:absolute;left:100px;top:280px;width:100px;height:100px;background:#0000ff'></div>"
+            "<div id='glass' style='position:absolute;left:60px;top:300px;width:80px;height:60px;backdrop-filter:blur(8px);background:rgba(255,255,255,0.15)'></div>"
+            "</body></html>");
+        auto styles = brwsr::compute_styles(*doc, {}, 460, 400);
+        CHECK(styles[doc->get_element_by_id("sr")].visually_hidden);
+        CHECK(!styles[doc->get_element_by_id("c_ins")].visually_hidden);
+        CHECK(styles[doc->get_element_by_id("c_circ")].clip_path.kind == brwsr::ClipPath::Kind::Circle);
+        CHECK(styles[doc->get_element_by_id("c_poly")].clip_path.kind == brwsr::ClipPath::Kind::Polygon);
+
+        brwsr::FontEngine fe;
+        brwsr::ImageCache ic;
+        auto root = brwsr::compute_layout(*doc, styles, fe, ic, 460, 400);
+        brwsr::DisplayList dl;
+        brwsr::build_display_list(root.get(), dl);
+        brwsr::SoftwareRenderer sw;
+        sw.resize(460, 400);
+        sw.render(dl, fe);
+        const uint8_t* fb = sw.pixels();
+        auto px = [&](int x, int y) { return fb + (static_cast<size_t>(y) * 460 + static_cast<size_t>(x)) * 4; };
+
+        // Conic quadrants: TR=red, BR=green, BL=blue, TL=yellow
+        CHECK(px(75, 25)[0] > 200 && px(75, 25)[1] < 40 && px(75, 25)[2] < 40);
+        CHECK(px(75, 75)[1] > 200 && px(75, 75)[0] < 40 && px(75, 75)[2] < 40);
+        CHECK(px(25, 75)[2] > 200 && px(25, 75)[0] < 40 && px(25, 75)[1] < 40);
+        CHECK(px(25, 25)[0] > 200 && px(25, 25)[1] > 200 && px(25, 25)[2] < 40);
+
+        // Repeating linear stripes: x=110 + {18, 58, 98, 138} -> R, B, R, B
+        CHECK(px(128, 20)[0] > 200 && px(128, 20)[2] < 40);
+        CHECK(px(168, 20)[2] > 200 && px(168, 20)[0] < 40);
+        CHECK(px(208, 20)[0] > 200 && px(208, 20)[2] < 40);
+        CHECK(px(248, 20)[2] > 200 && px(248, 20)[0] < 40);
+
+        // Repeating radial rings: center=(160,100) red, r=18 green, r=31 red
+        CHECK(px(160, 100)[0] > 200 && px(160, 100)[1] < 40);
+        CHECK(px(178, 100)[1] > 200 && px(178, 100)[0] < 40);
+        CHECK(px(191, 100)[0] > 200 && px(191, 100)[1] < 40);
+
+        // clip-path circle: center (50, 170) red, corner (5, 125) white; hit-test matches geometry
+        CHECK(px(50, 170)[0] > 220 && px(50, 170)[1] < 20);
+        CHECK(px(5, 125)[0] > 240 && px(5, 125)[1] > 240 && px(5, 125)[2] > 240);
+        CHECK(root->hit_test(50, 170) == doc->get_element_by_id("c_circ"));
+        CHECK(root->hit_test(5, 125) != doc->get_element_by_id("c_circ"));
+
+        // clip-path ellipse: (160, 210) & (195, 210) red, (160, 170) white
+        CHECK(px(160, 210)[0] > 220 && px(160, 210)[1] < 20);
+        CHECK(px(195, 210)[0] > 220 && px(195, 210)[1] < 20);
+        CHECK(px(160, 170)[0] > 240 && px(160, 170)[1] > 240 && px(160, 170)[2] > 240);
+
+        // clip-path polygon triangle: bottom-center (270, 240) red, top-left (225, 170) white
+        CHECK(px(270, 240)[0] > 220 && px(270, 240)[1] < 20);
+        CHECK(px(225, 170)[0] > 240 && px(225, 170)[1] > 240 && px(225, 170)[2] > 240);
+
+        // clip-path inset(20px round 6px): center (380, 210) red, margin (335, 210) white
+        CHECK(px(380, 210)[0] > 220 && px(380, 210)[1] < 20);
+        CHECK(px(335, 210)[0] > 240 && px(335, 210)[1] > 240 && px(335, 210)[2] > 240);
+
+        // backdrop-filter blur: seam outside glass at y=285 stays sharp, seam inside glass at y=330 is blurred (both R & B mixed)
+        CHECK(px(99, 285)[0] > 240 && px(99, 285)[2] < 10);
+        CHECK(px(101, 285)[2] > 240 && px(101, 285)[0] < 10);
+        CHECK(px(99, 330)[0] > 80 && px(99, 330)[2] > 80);
+        CHECK(px(101, 330)[0] > 80 && px(101, 330)[2] > 80);
+    }
+
+    // 5. Scrollable sub-containers (overflow: auto|scroll): scroll_w/h, child translation, hit-test, scrollbars
+    {
+        auto doc = brwsr::parse_html(
+            "<!doctype html><html><body style='margin:0;background:#ffffff'>"
+            "<div id='sc' style='width:120px;height:100px;overflow:auto'>"
+            "  <div id='it0' style='height:100px;background:#ff0000'></div>"
+            "  <div id='it1' style='height:100px;background:#00ff00'></div>"
+            "  <div id='it2' style='height:100px;background:#0000ff'></div>"
+            "</div>"
+            "</body></html>");
+        auto styles = brwsr::compute_styles(*doc, {}, 200, 200);
+        brwsr::FontEngine fe;
+        brwsr::ImageCache ic;
+        brwsr::Node* sc = doc->get_element_by_id("sc");
+        CHECK(sc != nullptr);
+
+        // Unscrolled: scroll_h=300, #it0 visible & hit-testable
+        auto root0 = brwsr::compute_layout(*doc, styles, fe, ic, 200, 200);
+        const auto* bsc0 = root0->find_box(sc);
+        CHECK(bsc0 != nullptr && std::fabs(bsc0->scroll_h - 300.0f) < 1.0f);
+        CHECK(root0->hit_test(40, 40) == doc->get_element_by_id("it0"));
+
+        // Scrolled to 120px: #it1 (green) visible at top & hit-testable, scrollbar rendered on right edge
+        sc->scroll_top = 120.0f;
+        auto root1 = brwsr::compute_layout(*doc, styles, fe, ic, 200, 200);
+        const auto* bsc1 = root1->find_box(sc);
+        CHECK(bsc1 != nullptr && std::fabs(bsc1->scroll_top - 120.0f) < 0.1f);
+        CHECK(root1->hit_test(40, 40) == doc->get_element_by_id("it1"));
+        brwsr::DisplayList dl1;
+        brwsr::build_display_list(root1.get(), dl1);
+        brwsr::SoftwareRenderer sw1;
+        sw1.resize(200, 200);
+        sw1.render(dl1, fe);
+        const uint8_t* p_mid = sw1.pixels() + (static_cast<size_t>(40) * 200 + 40) * 4;
+        CHECK(p_mid[1] > 200 && p_mid[0] < 20 && p_mid[2] < 20); // green #it1
+        // Scrollbar thumb around right edge (x=115, y=50) darkens pure green
+        const uint8_t* p_bar = sw1.pixels() + (static_cast<size_t>(50) * 200 + 115) * 4;
+        CHECK(p_bar[1] < 220);
+
+        // Over-scroll clamped to 200px: #it2 (blue) visible & hit-testable
+        sc->scroll_top = 9999.0f;
+        auto root2 = brwsr::compute_layout(*doc, styles, fe, ic, 200, 200);
+        const auto* bsc2 = root2->find_box(sc);
+        CHECK(bsc2 != nullptr && std::fabs(bsc2->scroll_top - 200.0f) < 0.1f);
+        CHECK(root2->hit_test(40, 40) == doc->get_element_by_id("it2"));
+    }
+
+    // 6. CSS writing-mode (vertical-rl / vertical-lr): inheritance, logical sizing, horizontal block progression, vertical text runs
+    {
+        auto doc = brwsr::parse_html(
+            "<!doctype html><html><body style='margin:0'>"
+            "<div id='vrl' style='writing-mode:vertical-rl;width:200px;height:100px'>"
+            "  <div id='va' style='width:40px;height:60px'>A</div>"
+            "  <div id='vb' style='width:40px;height:60px'>B</div>"
+            "</div>"
+            "<div id='vlr' style='writing-mode:vertical-lr;width:200px;height:100px'>"
+            "  <div id='vc' style='width:40px;height:60px'>C</div>"
+            "  <div id='vd' style='width:40px;height:60px'>D</div>"
+            "</div>"
+            "<div id='vlog' style='writing-mode:vertical-rl;inline-size:90px;block-size:50px'>XY</div>"
+            "</body></html>");
+        auto styles = brwsr::compute_styles(*doc, {}, 400, 400);
+        CHECK(styles[doc->get_element_by_id("va")].writing_mode == brwsr::WritingMode::VerticalRl);
+        CHECK(styles[doc->get_element_by_id("vc")].writing_mode == brwsr::WritingMode::VerticalLr);
+
+        brwsr::FontEngine fe;
+        brwsr::ImageCache ic;
+        auto root = brwsr::compute_layout(*doc, styles, fe, ic, 400, 400);
+        const auto* b_va = root->find_box(doc->get_element_by_id("va"));
+        const auto* b_vb = root->find_box(doc->get_element_by_id("vb"));
+        const auto* b_vc = root->find_box(doc->get_element_by_id("vc"));
+        const auto* b_vd = root->find_box(doc->get_element_by_id("vd"));
+        const auto* b_vlog = root->find_box(doc->get_element_by_id("vlog"));
+        CHECK(b_va && b_vb && b_vc && b_vd && b_vlog);
+        // vertical-rl places first block child to the RIGHT of second
+        CHECK(b_va->border_box.x > b_vb->border_box.x + 30.0f);
+        // vertical-lr places first block child to the LEFT of second
+        CHECK(b_vc->border_box.x + 30.0f < b_vd->border_box.x);
+        // Logical inline-size/block-size swapped in vertical writing mode
+        CHECK(std::fabs(b_vlog->border_box.w - 50.0f) < 1.0f);
+        CHECK(std::fabs(b_vlog->border_box.h - 90.0f) < 1.0f);
+        // Vertical text runs stack top-to-bottom
+        CHECK(b_vlog->inline_runs.size() == 2 && b_vlog->inline_runs[0].rect.y < b_vlog->inline_runs[1].rect.y);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -5042,6 +5353,7 @@ int main() {
     test_agent4_net_security_quic();
     test_agent3_web_platform_apis();
     test_agent1_woff2_avif_typo();
+    test_agent2_modern_css_layout();
 
     std::printf("brwsr tests: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

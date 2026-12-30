@@ -75,11 +75,24 @@ struct Declaration {
     bool important = false;
 };
 
+struct ScopeCondition {
+    std::vector<ComplexSelector> root;  // @scope (<root>)
+    std::vector<ComplexSelector> limit; // optional to (<limit>)
+};
+
 struct StyleRule {
     std::vector<ComplexSelector> selectors;
     std::vector<Declaration> declarations;
     uint32_t order = 0;
     std::string layer; // cascade layer name (empty = unlayered)
+    std::vector<ScopeCondition> scopes; // enclosing @scope blocks (outermost to innermost)
+};
+
+struct PropertyRule {
+    std::string name;          // custom property name (e.g. "--accent")
+    std::string syntax;        // e.g. "<color>", "<length>", "*"
+    bool        inherits = true;
+    std::string initial_value; // empty if omitted (valid only for syntax: "*")
 };
 
 struct KeyframeStop {
@@ -103,6 +116,7 @@ struct Stylesheet {
     std::vector<StyleRule> rules;
     std::vector<KeyframesRule> keyframes;
     std::vector<FontFaceRule> font_faces;
+    std::vector<PropertyRule> properties;
     std::vector<std::string> layer_order; // ordered cascade layers (earliest = lowest normal priority)
 };
 
@@ -124,6 +138,12 @@ bool matches_selector(const Node* node, const ComplexSelector& sel, std::string_
 bool matches_selector_pseudo(const Node* node, const ComplexSelector& sel, PseudoElement pe, std::string_view doc_hash = {});
 bool matches_selector_in_shadow(const Node* node, const ComplexSelector& sel, const Node* shadow_host,
                                 PseudoElement pe = PseudoElement::None, std::string_view doc_hash = {});
+bool matches_rule_scopes(const Node* node, const std::vector<ScopeCondition>& scopes,
+                         const Node*& out_scope_root, uint32_t& out_proximity,
+                         std::string_view doc_hash = {});
+bool matches_selector_scoped(const Node* node, const ComplexSelector& sel, const Node* scope_root,
+                             const Node* shadow_host = nullptr, PseudoElement pe = PseudoElement::None,
+                             std::string_view doc_hash = {});
 bool matches_slotted_selector(const Node* slotted_node, const Node* slot_node,
                               const ComplexSelector& sel, const Node* shadow_host,
                               std::string_view doc_hash = {});

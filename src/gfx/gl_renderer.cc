@@ -137,6 +137,70 @@ struct GlBatch {
         verts.push_back({ax3, ay3, u0, v1, r, g, b, a});
     }
 
+    void push_clip_geo(const ClipGeo& geo, float shift_y) {
+        set_tex(0);
+        if (geo.shape == ClipShape::Circle || geo.shape == ClipShape::Ellipse) {
+            if (geo.rx <= 0.0f || geo.ry <= 0.0f) return;
+            constexpr int kSegs = 32;
+            const float cx = geo.cx, cy = geo.cy + shift_y;
+            float px = cx + geo.rx, py = cy;
+            for (int s = 1; s <= kSegs; ++s) {
+                float a = (2.0f * kPi) * (static_cast<float>(s) / kSegs);
+                float nx = cx + std::cos(a) * geo.rx;
+                float ny = cy + std::sin(a) * geo.ry;
+                push_tri(cx, cy, 0.0f, 0.0f, px, py, 0.0f, 0.0f, nx, ny, 0.0f, 0.0f, 255, 255, 255, 255);
+                px = nx; py = ny;
+            }
+        } else if (geo.shape == ClipShape::Polygon && geo.poly.size() >= 3) {
+            // Simple ear-clipping triangulation (handles convex and concave simple polygons)
+            std::vector<std::pair<float, float>> pts;
+            pts.reserve(geo.poly.size());
+            for (const auto& pt : geo.poly) pts.emplace_back(pt.first, pt.second + shift_y);
+            float area2 = 0.0f;
+            for (size_t i = 0; i < pts.size(); ++i) {
+                const auto& a = pts[i];
+                const auto& b = pts[(i + 1) % pts.size()];
+                area2 += a.first * b.second - b.first * a.second;
+            }
+            if (area2 < 0.0f) std::reverse(pts.begin(), pts.end());
+            auto cross2 = [](std::pair<float, float> a, std::pair<float, float> b, std::pair<float, float> c) {
+                return (b.first - a.first) * (c.second - a.second) - (b.second - a.second) * (c.first - a.first);
+            };
+            auto pt_in_tri = [&](std::pair<float, float> p, std::pair<float, float> a, std::pair<float, float> b, std::pair<float, float> c) {
+                return cross2(a, b, p) >= 0.0f && cross2(b, c, p) >= 0.0f && cross2(c, a, p) >= 0.0f;
+            };
+            int guard = static_cast<int>(pts.size() * pts.size()) + 4;
+            while (pts.size() > 3 && guard-- > 0) {
+                bool clipped = false;
+                for (size_t i = 0; i < pts.size(); ++i) {
+                    const auto& a = pts[(i + pts.size() - 1) % pts.size()];
+                    const auto& b = pts[i];
+                    const auto& c = pts[(i + 1) % pts.size()];
+                    if (cross2(a, b, c) <= 1e-4f) continue;
+                    bool any_in = false;
+                    for (size_t j = 0; j < pts.size(); ++j) {
+                        if (j == i || j == (i + pts.size() - 1) % pts.size() || j == (i + 1) % pts.size()) continue;
+                        if (pt_in_tri(pts[j], a, b, c)) { any_in = true; break; }
+                    }
+                    if (!any_in) {
+                        push_tri(a.first, a.second, 0.0f, 0.0f, b.first, b.second, 0.0f, 0.0f, c.first, c.second, 0.0f, 0.0f, 255, 255, 255, 255);
+                        pts.erase(pts.begin() + static_cast<ptrdiff_t>(i));
+                        clipped = true;
+                        break;
+                    }
+                }
+                if (!clipped) break;
+            }
+            if (pts.size() >= 3) {
+                for (size_t i = 1; i + 1 < pts.size(); ++i) {
+                    push_tri(pts[0].first, pts[0].second, 0.0f, 0.0f,
+                             pts[i].first, pts[i].second, 0.0f, 0.0f,
+                             pts[i + 1].first, pts[i + 1].second, 0.0f, 0.0f, 255, 255, 255, 255);
+                }
+            }
+        }
+    }
+
     void push_rounded_rect(Rect r, float radius, uint8_t cr, uint8_t cg, uint8_t cb, uint8_t ca) {
         if (r.empty() || ca == 0) return;
         set_tex(0);
@@ -595,9 +659,15 @@ struct GlRenderer::Impl {
         }
         flush_atlas();
 
+        struct StencilShape {
+            Rect rect;
+            float radius = 0.0f;
+            std::shared_ptr<const ClipGeo> geo;
+            float shift_y = 0.0f;
+        };
         std::vector<Rect> clips;
         std::vector<bool> clip_is_rounded;
-        std::vector<std::pair<Rect, float>> rclip_shapes;
+        std::vector<StencilShape> rclip_shapes;
         std::vector<std::array<float, 6>> doc_xforms;
         int stencil_depth = 0;
         clips.push_back(initial_clip);
@@ -673,7 +743,9 @@ struct GlRenderer::Impl {
                 clips.push_back({x0, y0, std::max(0.0f, x1 - x0), std::max(0.0f, y1 - y0)});
                 apply_scissor(clips.back(), vw, vh);
                 float rad = std::clamp(cmd.radius, 0.0f, std::min(shifted.w, shifted.h) * 0.5f);
-                if (stencil_bits > 0 && rad >= 0.75f && !clips.back().empty() && stencil_depth < 250) {
+                const bool use_stencil = (stencil_bits > 0 && !clips.back().empty() && stencil_depth < 250 &&
+                                          (cmd.clip_geo != nullptr || rad >= 0.75f));
+                if (use_stencil) {
                     if (stencil_depth == 0) {
                         glEnable(GL_STENCIL_TEST);
                         glStencilMask(0xFF);
@@ -684,7 +756,8 @@ struct GlRenderer::Impl {
                     glStencilMask(0xFF);
                     glStencilFunc(GL_EQUAL, stencil_depth, 0xFF);
                     glStencilOp(GL_KEEP, GL_KEEP, GL_INCR);
-                    batch.push_rounded_rect(shifted, rad, 255, 255, 255, 255);
+                    if (cmd.clip_geo) batch.push_clip_geo(*cmd.clip_geo, shift_y);
+                    else batch.push_rounded_rect(shifted, rad, 255, 255, 255, 255);
                     batch.flush();
                     ++stencil_depth;
                     glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
@@ -692,7 +765,7 @@ struct GlRenderer::Impl {
                     glStencilFunc(GL_EQUAL, stencil_depth, 0xFF);
                     glStencilOp(GL_KEEP, GL_KEEP, GL_KEEP);
                     clip_is_rounded.push_back(true);
-                    rclip_shapes.emplace_back(shifted, rad);
+                    rclip_shapes.push_back({shifted, rad, cmd.clip_geo, shift_y});
                 } else {
                     clip_is_rounded.push_back(false);
                 }
@@ -702,7 +775,7 @@ struct GlRenderer::Impl {
                 if (clips.size() > 1) {
                     if (clip_is_rounded.back()) {
                         batch.flush();
-                        auto [rrect, rrad] = rclip_shapes.back();
+                        StencilShape ss = std::move(rclip_shapes.back());
                         rclip_shapes.pop_back();
                         --stencil_depth;
                         if (stencil_depth == 0) {
@@ -713,7 +786,8 @@ struct GlRenderer::Impl {
                             glStencilMask(0xFF);
                             glStencilFunc(GL_EQUAL, stencil_depth + 1, 0xFF);
                             glStencilOp(GL_KEEP, GL_KEEP, GL_DECR);
-                            batch.push_rounded_rect(rrect, rrad, 255, 255, 255, 255);
+                            if (ss.geo) batch.push_clip_geo(*ss.geo, ss.shift_y);
+                            else batch.push_rounded_rect(ss.rect, ss.radius, 255, 255, 255, 255);
                             batch.flush();
                             glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
                             glStencilMask(0x00);
@@ -725,6 +799,8 @@ struct GlRenderer::Impl {
                     clips.pop_back();
                     apply_scissor(clips.back(), vw, vh);
                 }
+                break;
+            case DrawOp::BackdropBlur:
                 break;
             case DrawOp::ShadowRect: {
                 const Rect& clip = clips.back();

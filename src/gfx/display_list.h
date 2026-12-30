@@ -28,12 +28,27 @@ enum class DrawOp : uint8_t {
     FillRect,
     BorderRect,
     ShadowRect,
+    BackdropBlur,
     Text,
     Image,
     PushClip,
     PopClip,
     PushTransform,
     PopTransform,
+};
+
+enum class ClipShape : uint8_t {
+    Rect,
+    Circle,
+    Ellipse,
+    Polygon,
+};
+
+struct ClipGeo {
+    ClipShape shape = ClipShape::Rect;
+    float cx = 0.0f, cy = 0.0f, rx = 0.0f, ry = 0.0f;
+    std::vector<std::pair<float, float>> poly;
+    bool even_odd = false;
 };
 
 struct DrawCmd {
@@ -67,6 +82,9 @@ struct DrawCmd {
     bool      filter_invert = false;
     float     filter_brightness = 1.0f;
     float     filter_grayscale = 0.0f;
+
+    // Optional geometric clip shape for PushClip (circle, ellipse, polygon)
+    std::shared_ptr<const ClipGeo> clip_geo;
 
     // 2D affine transform [a, b, c, d, tx, ty] for PushTransform:
     // maps (x, y) -> (a*x + c*y + tx, b*x + d*y + ty) in document coordinates.
@@ -119,6 +137,13 @@ struct DisplayList {
         cmd.op = DrawOp::PushClip;
         cmd.rect = r;
         cmd.radius = radius;
+        dst.push_back(std::move(cmd));
+    }
+    static void push_clip_geo_into(std::vector<DrawCmd>& dst, Rect bounds, std::shared_ptr<const ClipGeo> geo) {
+        DrawCmd cmd;
+        cmd.op = DrawOp::PushClip;
+        cmd.rect = bounds;
+        cmd.clip_geo = std::move(geo);
         dst.push_back(std::move(cmd));
     }
     static void pop_clip_into(std::vector<DrawCmd>& dst) {

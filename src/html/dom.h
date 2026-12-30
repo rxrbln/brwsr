@@ -45,6 +45,10 @@ struct Node {
     bool focus_within = false;
     bool custom_defined = false;
 
+    // Sub-container scroll offset (overflow: auto | scroll)
+    float scroll_left = 0.0f;
+    float scroll_top = 0.0f;
+
     // Live HTML5 form control state (HTML5 §4.10 dirty value / checkedness flags)
     bool value_dirty = false;
     bool checked_dirty = false;

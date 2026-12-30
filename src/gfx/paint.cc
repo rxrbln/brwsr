@@ -32,7 +32,8 @@ bool establishes_stacking_context(const LayoutBox& box, bool is_root, bool paren
     // CSS Color 3 / Filter Effects L1-2 / Compositing L1 / Containment L2 / Transforms L1:
     // Note: overflow: hidden/scroll/auto does NOT establish a stacking context (CSS 2.1 §9.9.1).
     if (st.opacity < 1.0f || st.isolate || st.mix_blend_mode != BlendMode::Normal ||
-        st.backdrop_blur > 0.0f || st.filter_invert || st.filter_opacity < 1.0f ||
+        st.backdrop_blur > 0.0f || st.clip_path.kind != ClipPath::Kind::None ||
+        st.filter_invert || st.filter_opacity < 1.0f ||
         st.filter_grayscale > 0.0f || std::fabs(st.filter_brightness - 1.0f) > 0.01f)
         return true;
     if (st.has_any_transform()) return true;
@@ -150,15 +151,36 @@ std::mutex g_grad_cache_mu;
 #endif
 std::unordered_map<std::string, std::shared_ptr<Image>> g_grad_cache;
 
-std::shared_ptr<Image> rasterize_gradient_cached(const CssGradient& grad) {
+std::shared_ptr<Image> rasterize_gradient_cached(const CssGradient& grad, float box_w, float box_h) {
+    const float rad = (grad.angle_deg - 90.0f) * 0.017453292519943295f;
+    const float ldx = std::cos(rad), ldy = std::sin(rad);
+    float px_ref = 100.0f;
+    if (grad.has_px_stops) {
+        if (grad.type == CssGradient::Type::Linear)
+            px_ref = std::max(1.0f, std::fabs(box_w * ldx) + std::fabs(box_h * ldy));
+        else
+            px_ref = std::max(1.0f, std::max(box_w, box_h) * 0.5f);
+    }
+
     std::string key;
-    key.reserve(16 + grad.stops.size() * 8);
+    key.reserve(32 + grad.stops.size() * 9);
     key.push_back(static_cast<char>(grad.type));
-    const int32_t ang_q = static_cast<int32_t>(std::round(grad.angle_deg * 10.0f));
-    key.append(reinterpret_cast<const char*>(&ang_q), sizeof(ang_q));
-    for (const auto& stp : grad.stops) {
-        const int32_t pq = static_cast<int32_t>(std::round(stp.first * 1000.0f));
-        key.append(reinterpret_cast<const char*>(&pq), sizeof(pq));
+    key.push_back(grad.repeating ? 1 : 0);
+    key.push_back(grad.has_px_stops ? 1 : 0);
+    auto append_i32 = [&](int32_t v) {
+        key.push_back(static_cast<char>(v & 0xFF));
+        key.push_back(static_cast<char>((v >> 8) & 0xFF));
+        key.push_back(static_cast<char>((v >> 16) & 0xFF));
+        key.push_back(static_cast<char>((v >> 24) & 0xFF));
+    };
+    append_i32(static_cast<int32_t>(std::round(grad.angle_deg * 10.0f)));
+    append_i32(static_cast<int32_t>(std::round(grad.center_x * 1000.0f)));
+    append_i32(static_cast<int32_t>(std::round(grad.center_y * 1000.0f)));
+    if (grad.has_px_stops) append_i32(static_cast<int32_t>(std::round(px_ref)));
+    for (size_t i = 0; i < grad.stops.size(); ++i) {
+        const auto& stp = grad.stops[i];
+        append_i32(static_cast<int32_t>(std::round(stp.first * 1000.0f)));
+        key.push_back((i < grad.stop_is_px.size() && grad.stop_is_px[i]) ? 1 : 0);
         key.push_back(static_cast<char>(stp.second.r));
         key.push_back(static_cast<char>(stp.second.g));
         key.push_back(static_cast<char>(stp.second.b));
@@ -173,21 +195,36 @@ std::shared_ptr<Image> rasterize_gradient_cached(const CssGradient& grad) {
         }
     }
 
+    // Normalize stops to [0..1] fraction (resolving px stops when present)
+    std::vector<std::pair<float, Color>> stops;
+    stops.reserve(grad.stops.size());
+    for (size_t i = 0; i < grad.stops.size(); ++i) {
+        float p = grad.stops[i].first;
+        if (i < grad.stop_is_px.size() && grad.stop_is_px[i]) p /= px_ref;
+        stops.emplace_back(p, grad.stops[i].second);
+    }
+
     auto gimg = std::make_shared<Image>();
-    const int gw = 64, gh = 64;
+    const int gw = (grad.type == CssGradient::Type::Conic || grad.repeating) ? 128 : 64;
+    const int gh = gw;
     gimg->width = gw;
     gimg->height = gh;
     gimg->rgba.resize(static_cast<size_t>(gw) * gh * 4);
-    const float rad = (grad.angle_deg - 90.0f) * 0.0174532925f;
-    const float dx = std::cos(rad), dy = std::sin(rad);
-    const auto& stops = grad.stops;
+    const float s0 = stops.front().first;
+    const float s1 = stops.back().first;
+    const float period = s1 - s0;
+
     auto sample_stop = [&](float t) -> Color {
-        t = std::clamp(t, 0.0f, 1.0f);
+        if (grad.repeating && period > 1e-4f) {
+            t = s0 + std::fmod(t - s0, period);
+            if (t < s0) t += period;
+        }
         if (t <= stops.front().first) return stops.front().second;
         if (t >= stops.back().first) return stops.back().second;
         for (size_t i = 0; i + 1 < stops.size(); ++i) {
             if (t >= stops[i].first && t <= stops[i + 1].first) {
-                float span = std::max(1e-5f, stops[i + 1].first - stops[i].first);
+                float span = stops[i + 1].first - stops[i].first;
+                if (span < 1e-5f) return stops[i + 1].second;
                 float f = (t - stops[i].first) / span;
                 auto lerp8 = [f](uint8_t a, uint8_t b) {
                     return static_cast<uint8_t>(std::clamp(static_cast<int>(std::round(a + (b - a) * f)), 0, 255));
@@ -200,13 +237,25 @@ std::shared_ptr<Image> rasterize_gradient_cached(const CssGradient& grad) {
         }
         return stops.back().second;
     };
+
+    constexpr float kRadToDeg = 180.0f / 3.14159265358979323846f;
     for (int y = 0; y < gh; ++y) {
-        float ny = (static_cast<float>(y) + 0.5f) / static_cast<float>(gh) - 0.5f;
+        float v = (static_cast<float>(y) + 0.5f) / static_cast<float>(gh);
+        float ny = v - 0.5f;
         for (int x = 0; x < gw; ++x) {
-            float nx = (static_cast<float>(x) + 0.5f) / static_cast<float>(gw) - 0.5f;
-            float t = (grad.type == CssGradient::Type::Radial)
-                    ? (std::hypot(nx, ny) * 2.0f)
-                    : ((nx * dx + ny * dy) + 0.5f);
+            float u = (static_cast<float>(x) + 0.5f) / static_cast<float>(gw);
+            float nx = u - 0.5f;
+            float t = 0.0f;
+            if (grad.type == CssGradient::Type::Radial) {
+                t = std::hypot(u - grad.center_x, v - grad.center_y) * 2.0f;
+            } else if (grad.type == CssGradient::Type::Conic) {
+                float ang = std::atan2(u - grad.center_x, -(v - grad.center_y)) * kRadToDeg;
+                float rel = std::fmod(ang - grad.angle_deg, 360.0f);
+                if (rel < 0.0f) rel += 360.0f;
+                t = rel / 360.0f;
+            } else {
+                t = (nx * ldx + ny * ldy) + 0.5f;
+            }
             Color c = sample_stop(t);
             size_t idx = (static_cast<size_t>(y) * gw + static_cast<size_t>(x)) * 4;
             gimg->rgba[idx + 0] = c.r;
@@ -223,6 +272,129 @@ std::shared_ptr<Image> rasterize_gradient_cached(const CssGradient& grad) {
         g_grad_cache.emplace(std::move(key), gimg);
     }
     return gimg;
+}
+
+bool push_clip_path_if_any(const LayoutBox& box, std::vector<DrawCmd>& out) {
+    const auto& st = box.style;
+    const auto& cp = st.clip_path;
+    if (cp.kind == ClipPath::Kind::None) return false;
+    const Rect bb = box.border_box;
+    if (bb.empty()) return false;
+    auto res_x = [&](const Length& l) { return l.resolve(bb.w, st.font_size, 16.0f, bb.w, bb.h); };
+    auto res_y = [&](const Length& l) { return l.resolve(bb.h, st.font_size, 16.0f, bb.w, bb.h); };
+
+    if (cp.kind == ClipPath::Kind::Inset) {
+        float t = std::max(0.0f, res_y(cp.inset_t));
+        float r = std::max(0.0f, res_x(cp.inset_r));
+        float b = std::max(0.0f, res_y(cp.inset_b));
+        float l = std::max(0.0f, res_x(cp.inset_l));
+        Rect ir{bb.x + l, bb.y + t, std::max(0.0f, bb.w - l - r), std::max(0.0f, bb.h - t - b)};
+        float rad = std::max(0.0f, cp.inset_radius.resolve(std::min(ir.w, ir.h), st.font_size, 16.0f, bb.w, bb.h));
+        DisplayList::push_clip_into(out, ir, rad);
+        return true;
+    }
+    if (cp.kind == ClipPath::Kind::Circle) {
+        float cx = bb.x + res_x(cp.cx);
+        float cy = bb.y + res_y(cp.cy);
+        float rad = 0.0f;
+        if (cp.rx.is_auto()) {
+            float dx = cp.farthest_side ? std::max(cx - bb.x, bb.x + bb.w - cx) : std::min(cx - bb.x, bb.x + bb.w - cx);
+            float dy = cp.farthest_side ? std::max(cy - bb.y, bb.y + bb.h - cy) : std::min(cy - bb.y, bb.y + bb.h - cy);
+            rad = cp.farthest_side ? std::max(dx, dy) : std::min(dx, dy);
+        } else {
+            float diag = std::hypot(bb.w, bb.h) / std::sqrt(2.0f);
+            rad = std::max(0.0f, cp.rx.resolve(diag, st.font_size, 16.0f, bb.w, bb.h));
+        }
+        auto geo = std::make_shared<ClipGeo>();
+        geo->shape = ClipShape::Circle;
+        geo->cx = cx; geo->cy = cy; geo->rx = rad; geo->ry = rad;
+        DisplayList::push_clip_geo_into(out, {cx - rad, cy - rad, rad * 2.0f, rad * 2.0f}, std::move(geo));
+        return true;
+    }
+    if (cp.kind == ClipPath::Kind::Ellipse) {
+        float cx = bb.x + res_x(cp.cx);
+        float cy = bb.y + res_y(cp.cy);
+        float rx = cp.rx.is_auto()
+            ? (cp.farthest_side ? std::max(cx - bb.x, bb.x + bb.w - cx) : std::min(cx - bb.x, bb.x + bb.w - cx))
+            : std::max(0.0f, res_x(cp.rx));
+        float ry = cp.ry.is_auto()
+            ? (cp.farthest_side ? std::max(cy - bb.y, bb.y + bb.h - cy) : std::min(cy - bb.y, bb.y + bb.h - cy))
+            : std::max(0.0f, res_y(cp.ry));
+        auto geo = std::make_shared<ClipGeo>();
+        geo->shape = ClipShape::Ellipse;
+        geo->cx = cx; geo->cy = cy; geo->rx = rx; geo->ry = ry;
+        DisplayList::push_clip_geo_into(out, {cx - rx, cy - ry, rx * 2.0f, ry * 2.0f}, std::move(geo));
+        return true;
+    }
+    if (cp.kind == ClipPath::Kind::Polygon && cp.points.size() >= 3) {
+        auto geo = std::make_shared<ClipGeo>();
+        geo->shape = ClipShape::Polygon;
+        geo->even_odd = cp.even_odd;
+        geo->poly.reserve(cp.points.size());
+        float x0 = 1e9f, y0 = 1e9f, x1 = -1e9f, y1 = -1e9f;
+        for (const auto& pt : cp.points) {
+            float px = bb.x + res_x(pt.first);
+            float py = bb.y + res_y(pt.second);
+            geo->poly.emplace_back(px, py);
+            x0 = std::min(x0, px); y0 = std::min(y0, py);
+            x1 = std::max(x1, px); y1 = std::max(y1, py);
+        }
+        DisplayList::push_clip_geo_into(out, {x0, y0, std::max(0.0f, x1 - x0), std::max(0.0f, y1 - y0)}, std::move(geo));
+        return true;
+    }
+    return false;
+}
+
+void paint_box_scrollbars(const LayoutBox& box, std::vector<DrawCmd>& out, float op) {
+    const auto& st = box.style;
+    if (!st.visible || op <= 0.001f) return;
+    if (!box.node || !box.node->is_element()) return;
+    const std::string& tag = box.node->tag;
+    if (tag == "html" || tag == "body" || tag == "input" || tag == "select") return;
+    const Rect bb = box.border_box;
+    const float pb_x = bb.x + st.border_left;
+    const float pb_y = bb.y + st.border_top;
+    const float client_w = std::max(0.0f, bb.w - st.border_left - st.border_right);
+    const float client_h = std::max(0.0f, bb.h - st.border_top - st.border_bottom);
+    if (client_w < 20.0f || client_h < 20.0f) return;
+
+    const bool ov_v = (box.scroll_h > client_h + 0.5f);
+    const bool ov_h = (box.scroll_w > client_w + 0.5f);
+    const bool show_v = (st.overflow_y == Overflow::Scroll) || (st.overflow_y == Overflow::Auto && ov_v);
+    const bool show_h = (st.overflow_x == Overflow::Scroll) || (st.overflow_x == Overflow::Auto && ov_h);
+    if (!show_v && !show_h) return;
+
+    constexpr float kBar = 6.0f;
+    constexpr float kPad = 2.0f;
+    const Color track_col = Color::rgba(15, 23, 42, 24);
+    const Color thumb_col = Color::rgba(71, 85, 105, 136);
+
+    if (show_v) {
+        const float track_h = std::max(8.0f, client_h - kPad * 2.0f - (show_h ? (kBar + kPad) : 0.0f));
+        const float tx = pb_x + client_w - kBar - kPad;
+        const float ty = pb_y + kPad;
+        DisplayList::fill_rect_into(out, {tx, ty, kBar, track_h}, track_col, kBar * 0.5f, op);
+        if (ov_v && box.scroll_h > 0.0f) {
+            const float thumb_h = std::clamp(track_h * (client_h / box.scroll_h), std::min(16.0f, track_h), track_h);
+            const float max_sy = std::max(1.0f, box.scroll_h - client_h);
+            const float frac = std::clamp(box.scroll_top / max_sy, 0.0f, 1.0f);
+            const float thumb_y = ty + (track_h - thumb_h) * frac;
+            DisplayList::fill_rect_into(out, {tx, thumb_y, kBar, thumb_h}, thumb_col, kBar * 0.5f, op);
+        }
+    }
+    if (show_h) {
+        const float track_w = std::max(8.0f, client_w - kPad * 2.0f - (show_v ? (kBar + kPad) : 0.0f));
+        const float tx = pb_x + kPad;
+        const float ty = pb_y + client_h - kBar - kPad;
+        DisplayList::fill_rect_into(out, {tx, ty, track_w, kBar}, track_col, kBar * 0.5f, op);
+        if (ov_h && box.scroll_w > 0.0f) {
+            const float thumb_w = std::clamp(track_w * (client_w / box.scroll_w), std::min(16.0f, track_w), track_w);
+            const float max_sx = std::max(1.0f, box.scroll_w - client_w);
+            const float frac = std::clamp(box.scroll_left / max_sx, 0.0f, 1.0f);
+            const float thumb_x = tx + (track_w - thumb_w) * frac;
+            DisplayList::fill_rect_into(out, {thumb_x, ty, thumb_w, kBar}, thumb_col, kBar * 0.5f, op);
+        }
+    }
 }
 
 void intersect_clip_rect(bool& has_clip, Rect& clip_rect, const Rect& r) {
@@ -268,6 +440,17 @@ void paint_box_self(const LayoutBox& box, std::vector<DrawCmd>& out, float op, b
             }
         }
 
+        // 1b. Backdrop filter blur (CSS Filter Effects L2): blur framebuffer inside rounded box BEFORE compositing background
+        if (st.backdrop_blur > 0.5f && !bb.empty()) {
+            DrawCmd bcmd;
+            bcmd.op = DrawOp::BackdropBlur;
+            bcmd.rect = bb;
+            bcmd.radius = radius;
+            bcmd.blur = st.backdrop_blur;
+            bcmd.opacity = op;
+            out.push_back(std::move(bcmd));
+        }
+
         // 2. Background color, CSS gradients, & background-image (CSS Backgrounds & Borders L3)
         if (!st.background.transparent()) {
             DisplayList::fill_rect_into(out, bb, st.background, radius, op);
@@ -276,7 +459,7 @@ void paint_box_self(const LayoutBox& box, std::vector<DrawCmd>& out, float op, b
             DrawCmd cmd;
             cmd.op = DrawOp::Image;
             cmd.rect = bb;
-            cmd.image = rasterize_gradient_cached(st.bg_gradient);
+            cmd.image = rasterize_gradient_cached(st.bg_gradient, bb.w, bb.h);
             cmd.object_fit = ObjectFit::Fill;
             cmd.opacity = op;
             cmd.radius = radius;
@@ -584,6 +767,7 @@ void paint_normal_flow_children(const LayoutBox& parent, std::vector<DrawCmd>& o
         bool clip = false;
         paint_box_self(*ch, out, op, clip);
         paint_normal_flow_children(*ch, out, op);
+        paint_box_scrollbars(*ch, out, op);
         if (clip) DisplayList::pop_clip_into(out);
     });
 }
@@ -610,6 +794,8 @@ void paint_stacking_context(const LayoutBox& box, std::vector<DrawCmd>& target,
     if (pushed_transform) {
         DisplayList::push_transform_into(out, xform_m, box.border_box);
     }
+
+    const bool pushed_clip_path = push_clip_path_if_any(box, out);
 
     bool clip = false;
     paint_box_self(box, out, op, clip);
@@ -746,6 +932,7 @@ void paint_stacking_context(const LayoutBox& box, std::vector<DrawCmd>& target,
             bool iclip = false;
             paint_box_self(*sc.box, out, iop, iclip);
             paint_normal_flow_children(*sc.box, out, iop);
+            paint_box_scrollbars(*sc.box, out, iop);
             if (iclip) DisplayList::pop_clip_into(out);
         }
         for (size_t i = 0; i < sc.clips.size(); ++i) DisplayList::pop_clip_into(out);
@@ -762,7 +949,9 @@ void paint_stacking_context(const LayoutBox& box, std::vector<DrawCmd>& target,
     // (4) Positive z-index stacking contexts
     for (const auto& sc : pos_sc) paint_sc_item(sc);
 
+    paint_box_scrollbars(box, out, op);
     if (clip) DisplayList::pop_clip_into(out);
+    if (pushed_clip_path) DisplayList::pop_clip_into(out);
     if (pushed_transform) DisplayList::pop_transform_into(out);
 
     // Sticky layers route into sticky_out (composited & clamped against scroll_y without tile invalidation)

@@ -51,6 +51,12 @@ struct LayoutBox {
     float sticky_min_y = 0.0f;
     float sticky_max_y = 0.0f;
 
+    // Scrollable sub-container overflow content extents & clamped scroll offset
+    float scroll_w = 0.0f;
+    float scroll_h = 0.0f;
+    float scroll_left = 0.0f;
+    float scroll_top = 0.0f;
+
     std::vector<InlineRun> inline_runs;
     std::vector<std::unique_ptr<LayoutBox>> children;
     std::shared_ptr<Image> image;
