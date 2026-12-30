@@ -506,7 +506,8 @@ void parse_border_side(std::string_view val, float& w, Color& c, float font_px, 
         if (t == "0") { w = 0.0f; got_w = true; continue; }
         if (ascii_ieq(t, "dashed")) { if (out_style) *out_style = BorderStyle::Dashed; continue; }
         if (ascii_ieq(t, "dotted")) { if (out_style) *out_style = BorderStyle::Dotted; continue; }
-        if (ascii_ieq(t, "solid") || ascii_ieq(t, "double") || ascii_ieq(t, "inset") || ascii_ieq(t, "outset")) {
+        if (ascii_ieq(t, "solid") || ascii_ieq(t, "double") || ascii_ieq(t, "inset") || ascii_ieq(t, "outset") ||
+            ascii_ieq(t, "groove") || ascii_ieq(t, "ridge")) {
             if (out_style) *out_style = BorderStyle::Solid;
             continue;
         }
@@ -515,7 +516,7 @@ void parse_border_side(std::string_view val, float& w, Color& c, float font_px, 
         if (ascii_ieq(t, "thick")) { w = 5.0f; got_w = true; continue; }
         Length l;
         if (!got_w && parse_length(t, l, font_px, root_px, vw, vh) && !l.is_auto()) {
-            w = l.resolve(0.0f, font_px, root_px, vw, vh);
+            w = std::max(0.0f, l.resolve(0.0f, font_px, root_px, vw, vh));
             got_w = true;
             continue;
         }
@@ -2059,9 +2060,31 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
         break;
     }
     case PropId::BorderColor: {
-        Color c;
-        if (parse_color_or_current(val, st.color, c))
-            st.border_top_color = st.border_right_color = st.border_bottom_color = st.border_left_color = c;
+        auto toks = split_css_tokens(val);
+        if (!toks.empty() && toks.size() <= 4) {
+            Color cols[4];
+            bool ok = true;
+            for (size_t i = 0; i < toks.size(); ++i) {
+                if (!parse_color_or_current(toks[i], st.color, cols[i])) { ok = false; break; }
+            }
+            if (ok) {
+                if (toks.size() == 1) {
+                    st.border_top_color = st.border_right_color = st.border_bottom_color = st.border_left_color = cols[0];
+                } else if (toks.size() == 2) {
+                    st.border_top_color = st.border_bottom_color = cols[0];
+                    st.border_right_color = st.border_left_color = cols[1];
+                } else if (toks.size() == 3) {
+                    st.border_top_color = cols[0];
+                    st.border_right_color = st.border_left_color = cols[1];
+                    st.border_bottom_color = cols[2];
+                } else {
+                    st.border_top_color = cols[0];
+                    st.border_right_color = cols[1];
+                    st.border_bottom_color = cols[2];
+                    st.border_left_color = cols[3];
+                }
+            }
+        }
         break;
     }
     case PropId::BorderTopColor: {
@@ -2081,26 +2104,72 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
         break;
     }
     case PropId::BorderWidth: {
-        float w = parse_px_val(val, fp, root_font, vw, vh, 1.0f);
-        st.border_top = st.border_right = st.border_bottom = st.border_left = w;
+        auto parse_bw = [&](std::string_view tok, float& out) -> bool {
+            if (ascii_ieq(tok, "thin")) { out = 1.0f; return true; }
+            if (ascii_ieq(tok, "medium")) { out = 3.0f; return true; }
+            if (ascii_ieq(tok, "thick")) { out = 5.0f; return true; }
+            Length l;
+            if (parse_length(tok, l, fp, root_font, vw, vh) && !l.is_auto()) {
+                out = std::max(0.0f, l.resolve(0.0f, fp, root_font, vw, vh));
+                return true;
+            }
+            return false;
+        };
+        auto toks = split_css_tokens(val);
+        if (!toks.empty() && toks.size() <= 4) {
+            float ws[4]{};
+            bool ok = true;
+            for (size_t i = 0; i < toks.size(); ++i) {
+                if (!parse_bw(toks[i], ws[i])) { ok = false; break; }
+            }
+            if (ok) {
+                if (toks.size() == 1) {
+                    st.border_top = st.border_right = st.border_bottom = st.border_left = ws[0];
+                } else if (toks.size() == 2) {
+                    st.border_top = st.border_bottom = ws[0];
+                    st.border_right = st.border_left = ws[1];
+                } else if (toks.size() == 3) {
+                    st.border_top = ws[0];
+                    st.border_right = st.border_left = ws[1];
+                    st.border_bottom = ws[2];
+                } else {
+                    st.border_top = ws[0];
+                    st.border_right = ws[1];
+                    st.border_bottom = ws[2];
+                    st.border_left = ws[3];
+                }
+                if (st.border_top > 0 && st.border_top_color.transparent()) st.border_top_color = st.color;
+                if (st.border_right > 0 && st.border_right_color.transparent()) st.border_right_color = st.color;
+                if (st.border_bottom > 0 && st.border_bottom_color.transparent()) st.border_bottom_color = st.color;
+                if (st.border_left > 0 && st.border_left_color.transparent()) st.border_left_color = st.color;
+            }
+        }
         break;
     }
     case PropId::BorderTopWidth:
-        st.border_top = parse_px_val(val, fp, root_font, vw, vh, 0.0f);
-        if (st.border_top > 0 && st.border_top_color.transparent()) st.border_top_color = st.color;
-        break;
     case PropId::BorderRightWidth:
-        st.border_right = parse_px_val(val, fp, root_font, vw, vh, 0.0f);
-        if (st.border_right > 0 && st.border_right_color.transparent()) st.border_right_color = st.color;
-        break;
     case PropId::BorderBottomWidth:
-        st.border_bottom = parse_px_val(val, fp, root_font, vw, vh, 0.0f);
-        if (st.border_bottom > 0 && st.border_bottom_color.transparent()) st.border_bottom_color = st.color;
+    case PropId::BorderLeftWidth: {
+        float bw = 0.0f;
+        if (ascii_ieq(val, "thin")) bw = 1.0f;
+        else if (ascii_ieq(val, "medium")) bw = 3.0f;
+        else if (ascii_ieq(val, "thick")) bw = 5.0f;
+        else bw = std::max(0.0f, parse_px_val(val, fp, root_font, vw, vh, 0.0f));
+        if (pid == PropId::BorderTopWidth) {
+            st.border_top = bw;
+            if (st.border_top > 0 && st.border_top_color.transparent()) st.border_top_color = st.color;
+        } else if (pid == PropId::BorderRightWidth) {
+            st.border_right = bw;
+            if (st.border_right > 0 && st.border_right_color.transparent()) st.border_right_color = st.color;
+        } else if (pid == PropId::BorderBottomWidth) {
+            st.border_bottom = bw;
+            if (st.border_bottom > 0 && st.border_bottom_color.transparent()) st.border_bottom_color = st.color;
+        } else {
+            st.border_left = bw;
+            if (st.border_left > 0 && st.border_left_color.transparent()) st.border_left_color = st.color;
+        }
         break;
-    case PropId::BorderLeftWidth:
-        st.border_left = parse_px_val(val, fp, root_font, vw, vh, 0.0f);
-        if (st.border_left > 0 && st.border_left_color.transparent()) st.border_left_color = st.color;
-        break;
+    }
     case PropId::BorderRadius:
     case PropId::BorderTopLeftRadius:
     case PropId::BorderTopRightRadius:

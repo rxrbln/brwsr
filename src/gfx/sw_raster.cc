@@ -358,16 +358,64 @@ void draw_fill_rect(Surface& sf, Rect r, Color c, CornerRadii radii, float opaci
 
 void draw_shadow_rect(Surface& sf, const DrawCmd& cmd, Rect r, CornerRadii radii, float blur) {
     const float sigma = std::max(0.0f, blur) * 0.5f;
+    const float base_a = static_cast<float>(cmd.color.a) * cmd.opacity;
+    auto to_px = [](float v) { return static_cast<int>(std::clamp(v, -1e9f, 1e9f)); };
+
+    if (cmd.shadow_inset) {
+        const IClip area = sf.clip().intersect(pixel_bounds(r));
+        if (area.empty() || base_a < 0.5f || r.empty()) return;
+        const CornerRadii cr = fit_radii(radii, r.w, r.h);
+        const float spread = cmd.shadow_spread * sf.scale;
+        const float hole_w = std::max(0.0f, r.w - spread * 2.0f);
+        const float hole_h = std::max(0.0f, r.h - spread * 2.0f);
+        const float hole_hx = hole_w * 0.5f, hole_hy = hole_h * 0.5f;
+        const float hole_cx = r.x + r.w * 0.5f + cmd.shadow_dx * sf.scale;
+        const float hole_cy = r.y + r.h * 0.5f + cmd.shadow_dy * sf.scale;
+        auto shrink_r = [&](float rad) { return (rad > 0.0f) ? std::max(0.0f, rad - spread) : 0.0f; };
+        const CornerRadii hole_cr = fit_radii({shrink_r(cr.tl), shrink_r(cr.tr), shrink_r(cr.br), shrink_r(cr.bl)},
+                                              hole_w, hole_h);
+
+        const RClip shape = rounded_shape(r, cr);
+        RowClipper rc(area, sf.rclips, cr.max_radius() >= 0.5f ? &shape : nullptr);
+
+        const float reach = hole_cr.max_radius() + 3.0f * sigma + 1.0f;
+        const int clear_x0 = std::clamp(to_px(std::ceil(hole_cx - hole_hx + reach)), area.x0, area.x1);
+        const int clear_x1 = std::clamp(to_px(std::floor(hole_cx + hole_hx - reach)), clear_x0, area.x1);
+        const int clear_y0 = to_px(std::ceil(hole_cy - hole_hy + reach));
+        const int clear_y1 = to_px(std::floor(hole_cy + hole_hy - reach));
+        const bool has_hole = (hole_hx > 0.0f && hole_hy > 0.0f);
+
+        for (int y = area.y0; y < area.y1; ++y) {
+            if (!rc.row(y)) continue;
+            const bool y_clear = has_hole && y >= clear_y0 && y < clear_y1;
+            const float py = static_cast<float>(y) + 0.5f - hole_cy;
+            uint8_t* d = sf.px_row(y);
+            for (int x = rc.x0; x < rc.x1; ++x) {
+                if (y_clear && x >= clear_x0 && x < clear_x1) {
+                    x = std::min(rc.x1, clear_x1) - 1;
+                    continue;
+                }
+                const float hole_cov = has_hole
+                    ? shadow_coverage(static_cast<float>(x) + 0.5f - hole_cx, py, hole_hx, hole_hy, hole_cr, sigma)
+                    : 0.0f;
+                const uint8_t a = clamp_u8(base_a * (1.0f - hole_cov));
+                if (a > 0) {
+                    blend_px(d + static_cast<size_t>(x) * 4u, cmd.color.r, cmd.color.g, cmd.color.b,
+                             div255_round(a * rc.cov(x)));
+                }
+            }
+        }
+        return;
+    }
+
     const float ext = shadow_extent(blur);
     const IClip area = sf.clip().intersect(pixel_bounds({r.x - ext, r.y - ext, r.w + ext * 2.0f, r.h + ext * 2.0f}));
-    const float base_a = static_cast<float>(cmd.color.a) * cmd.opacity;
     if (area.empty() || !shadow_visible(r.w, r.h, blur, base_a)) return;
 
     const float cx = r.x + r.w * 0.5f, cy = r.y + r.h * 0.5f;
     const float hx = r.w * 0.5f, hy = r.h * 0.5f;
     const CornerRadii cr = fit_radii(radii, r.w, r.h);
     const float reach = cr.max_radius() + 3.0f * sigma + 1.0f; // beyond this from an edge the coverage is constant
-    auto to_px = [](float v) { return static_cast<int>(std::clamp(v, -1e9f, 1e9f)); };
     const int flat0 = std::clamp(to_px(std::ceil(r.x + reach)), area.x0, area.x1);
     const int flat1 = std::clamp(to_px(std::floor(r.x + r.w - reach)), flat0, area.x1);
     const int flat_y0 = to_px(std::ceil(r.y + reach)), flat_y1 = to_px(std::floor(r.y + r.h - reach));
@@ -1019,7 +1067,7 @@ private:
         const IClip& c = sf.clip();
         const Rect r = sf.map(cmd.rect);
         float pad = 1.0f;
-        if (cmd.op == DrawOp::ShadowRect) pad = shadow_extent(cmd.blur * sf.scale) + 1.0f;
+        if (cmd.op == DrawOp::ShadowRect) pad = cmd.shadow_inset ? 1.0f : (shadow_extent(cmd.blur * sf.scale) + 1.0f);
         else if (cmd.op == DrawOp::Text) pad = std::max(8.0f, cmd.font_size * sf.scale * 0.75f);
         if (r.y + r.h + pad <= static_cast<float>(c.y0) || r.y - pad >= static_cast<float>(c.y1)) return;
         CornerRadii cr = cmd.effective_radii();
@@ -1032,7 +1080,8 @@ private:
             draw_border_rect(sf, cmd, snap_rect(r), cr);
             break;
         case DrawOp::ShadowRect:
-            draw_shadow_rect(sf, cmd, cmd.blur * sf.scale < 1.0f ? snap_rect(r) : r, cr, cmd.blur * sf.scale);
+            draw_shadow_rect(sf, cmd, (cmd.shadow_inset || cmd.blur * sf.scale < 1.0f) ? snap_rect(r) : r,
+                             cr, cmd.blur * sf.scale);
             break;
         case DrawOp::BackdropBlur:
             draw_backdrop_blur(sf, snap_rect(r), cr, cmd.blur * sf.scale * 0.5f, cmd.opacity);

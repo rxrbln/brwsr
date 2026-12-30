@@ -231,6 +231,12 @@ uint64_t hash_draw_cmd(uint64_t h, const DrawCmd& cmd) {
         fnv_mix_u32(h, static_cast<uint32_t>(cmd.border_style));
         break;
     case DrawOp::ShadowRect:
+        fnv_mix_float(h, cmd.blur);
+        fnv_mix_float(h, cmd.shadow_dx);
+        fnv_mix_float(h, cmd.shadow_dy);
+        fnv_mix_float(h, cmd.shadow_spread);
+        fnv_mix_u32(h, cmd.shadow_inset ? 1u : 0u);
+        break;
     case DrawOp::BackdropBlur:
         fnv_mix_float(h, cmd.blur);
         break;
@@ -387,7 +393,7 @@ uint64_t TileCache::compute_band_hash(const DisplayList& dl, int tile_index, int
         if (xform_depth == 0) {
             float pad = 2.0f;
             if (cmd.op == DrawOp::ShadowRect) {
-                pad = shadow_extent(cmd.blur) + 2.0f;
+                pad = cmd.shadow_inset ? 2.0f : (shadow_extent(cmd.blur) + 2.0f);
             } else if (cmd.op == DrawOp::Text) {
                 pad = std::max(8.0f, cmd.font_size * 0.75f) + 4.0f;
             } else if (cmd.op == DrawOp::BackdropBlur) {

@@ -46,6 +46,7 @@ Rect cmd_ink_bounds(const DrawCmd& cmd) {
     case DrawOp::BackdropBlur:
         return cmd.rect.empty() ? Rect{} : grown(1.0f, 1.0f);
     case DrawOp::ShadowRect: {
+        if (cmd.shadow_inset) return cmd.rect.empty() ? Rect{} : grown(1.0f, 1.0f);
         const float pad = shadow_extent(cmd.blur) + 1.0f;
         return grown(pad, pad);
     }

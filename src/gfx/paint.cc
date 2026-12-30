@@ -504,8 +504,8 @@ void paint_box_self(const LayoutBox& box, std::vector<DrawCmd>& out, float op, b
     const CornerRadii radii = st.resolve_border_radii(bb.w, bb.h);
 
     if (st.visible) {
-        // 1. Box shadow
-        if (st.shadow.present && !st.shadow.color.transparent()) {
+        // 1. Outset box shadow (below background)
+        if (st.shadow.present && !st.shadow.inset && !st.shadow.color.transparent()) {
             Rect sr{bb.x + st.shadow.offset_x - st.shadow.spread,
                     bb.y + st.shadow.offset_y - st.shadow.spread,
                     bb.w + st.shadow.spread * 2.0f,
@@ -603,6 +603,33 @@ void paint_box_self(const LayoutBox& box, std::vector<DrawCmd>& out, float op, b
                     }
                     DisplayList::pop_clip_into(out);
                 }
+            }
+        }
+
+        // 2b. Inset box shadow (CSS Backgrounds & Borders L3 §7.1: inside padding box, above background, below borders)
+        if (st.shadow.present && st.shadow.inset && !st.shadow.color.transparent()) {
+            Rect pb_sh{bb.x + st.border_left,
+                       bb.y + st.border_top,
+                       std::max(0.0f, bb.w - st.border_left - st.border_right),
+                       std::max(0.0f, bb.h - st.border_top - st.border_bottom)};
+            if (!pb_sh.empty()) {
+                DrawCmd cmd;
+                cmd.op = DrawOp::ShadowRect;
+                cmd.rect = pb_sh;
+                cmd.color = st.shadow.color;
+                cmd.radii = {
+                    (radii.tl > 0.0f) ? std::max(0.0f, radii.tl - std::max(st.border_top, st.border_left)) : 0.0f,
+                    (radii.tr > 0.0f) ? std::max(0.0f, radii.tr - std::max(st.border_top, st.border_right)) : 0.0f,
+                    (radii.br > 0.0f) ? std::max(0.0f, radii.br - std::max(st.border_bottom, st.border_right)) : 0.0f,
+                    (radii.bl > 0.0f) ? std::max(0.0f, radii.bl - std::max(st.border_bottom, st.border_left)) : 0.0f,
+                };
+                cmd.blur = st.shadow.blur;
+                cmd.shadow_dx = st.shadow.offset_x;
+                cmd.shadow_dy = st.shadow.offset_y;
+                cmd.shadow_spread = st.shadow.spread;
+                cmd.shadow_inset = true;
+                cmd.opacity = op;
+                out.push_back(std::move(cmd));
             }
         }
 

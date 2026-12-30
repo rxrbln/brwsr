@@ -8300,6 +8300,148 @@ void test_phase1_js_sop_dom_wasm_security() {
     }
 }
 
+void test_kernel_org_css_layout_paint_regressions() {
+    using namespace brwsr;
+    FontEngine fonts;
+    ImageCache images;
+
+    // 1. Inset box-shadow paints strictly inside padding box (zero bleed outside border box)
+    {
+        const std::string html = R"HTML(<!DOCTYPE html><html><head><style>
+            body { margin: 0; background: #ffffff; }
+            #card { position: absolute; left: 40px; top: 40px; width: 120px; height: 60px;
+                    background: #FFD133; box-shadow: -4px -6px 8px #B39223 inset; }
+        </style></head><body><div id="card"></div></body></html>)HTML";
+        auto doc = parse_html(html);
+        std::vector<Stylesheet> sheets;
+        if (Node* st = query_selector(doc->root.get(), "style"))
+            sheets.push_back(parse_css(st->text_content(), 300.0f, 200.0f));
+        StyleMap styles = compute_styles(*doc, sheets, 300.0f, 200.0f);
+        auto layout = compute_layout(*doc, styles, fonts, images, 300.0f, 200.0f);
+        DisplayList dl;
+        build_display_list(layout.get(), dl);
+        bool saw_inset_cmd = false;
+        for (const auto& c : dl.cmds) {
+            if (c.op == DrawOp::ShadowRect && c.shadow_inset) saw_inset_cmd = true;
+        }
+        CHECK(saw_inset_cmd);
+
+        SoftwareRenderer sw;
+        sw.resize(300, 200);
+        sw.render(dl, fonts);
+        auto px_rgb = [&](int x, int y, uint8_t& r, uint8_t& g, uint8_t& b) {
+            const uint8_t* p = sw.pixels() + (static_cast<size_t>(y) * 300u + static_cast<size_t>(x)) * 4u;
+            r = p[0]; g = p[1]; b = p[2];
+        };
+        uint8_t r = 0, g = 0, b = 0;
+        // Pixels outside border box [40..160, 40..100] must stay pure white
+        px_rgb(35, 70, r, g, b); CHECK(r == 255 && g == 255 && b == 255);
+        px_rgb(165, 70, r, g, b); CHECK(r == 255 && g == 255 && b == 255);
+        px_rgb(100, 35, r, g, b); CHECK(r == 255 && g == 255 && b == 255);
+        px_rgb(100, 105, r, g, b); CHECK(r == 255 && g == 255 && b == 255);
+        // Bottom-right inner edge darkened toward #B39223; top-left interior stays bright #FFD133
+        px_rgb(158, 98, r, g, b);
+        CHECK(r < 240 && g < 195);
+        px_rgb(55, 55, r, g, b);
+        CHECK(r >= 250 && g >= 204 && b >= 45);
+    }
+
+    // 2. Non-breaking adjacent inline runs (`[<a>tarball</a>]`) stay on 1 line and measure unbroken width
+    {
+        const std::string html = R"HTML(<!DOCTYPE html><html><head><style>
+            body { margin: 0; font-size: 16px; }
+            table { width: 600px; }
+            #wrapbox { width: 105px; }
+        </style></head><body>
+            <table><tr>
+                <td>mainline:</td>
+                <td id="c1">[<a href="#">tarball</a>] </td>
+                <td id="c2">[<a href="#">inc. patch</a>] </td>
+            </tr></table>
+            <div id="wrapbox">hello [<a href="#">tarball</a>]</div>
+        </body></html>)HTML";
+        auto doc = parse_html(html);
+        std::vector<Stylesheet> sheets;
+        if (Node* st = query_selector(doc->root.get(), "style"))
+            sheets.push_back(parse_css(st->text_content(), 800.0f, 400.0f));
+        StyleMap styles = compute_styles(*doc, sheets, 800.0f, 400.0f);
+        auto layout = compute_layout(*doc, styles, fonts, images, 800.0f, 400.0f);
+
+        const LayoutBox* c1 = layout->find_box(doc->get_element_by_id("c1"));
+        CHECK(c1 != nullptr && c1->inline_runs.size() >= 3);
+        if (c1 && c1->inline_runs.size() >= 3) {
+            const float y0 = c1->inline_runs[0].rect.y;
+            float sum_w = 0.0f;
+            for (const auto& ir : c1->inline_runs) {
+                CHECK(std::fabs(ir.rect.y - y0) < 0.5f);
+                sum_w += ir.rect.w;
+            }
+            CHECK(c1->content_box.w + 0.5f >= sum_w);
+        }
+
+        const LayoutBox* wb = layout->find_box(doc->get_element_by_id("wrapbox"));
+        CHECK(wb != nullptr && wb->inline_runs.size() >= 3);
+        if (wb && wb->inline_runs.size() >= 3) {
+            // Find `[`, `tarball`, `]` runs and verify they all share one line (not split across lines)
+            float bracket_y = -1.0f, word_y = -1.0f, close_y = -1.0f;
+            for (const auto& ir : wb->inline_runs) {
+                if (ir.text.find('[') != std::string::npos) bracket_y = ir.rect.y;
+                if (ir.text.find("tarball") != std::string::npos) word_y = ir.rect.y;
+                if (ir.text.find(']') != std::string::npos) close_y = ir.rect.y;
+            }
+            CHECK(bracket_y >= 0.0f && word_y >= 0.0f && close_y >= 0.0f);
+            CHECK(std::fabs(bracket_y - word_y) < 0.5f);
+            CHECK(std::fabs(word_y - close_y) < 0.5f);
+        }
+    }
+
+    // 3. Table <tr> background painting (`tr:nth-child(2n+1) { background-color: #f7f6f1; }`)
+    {
+        const std::string html = R"HTML(<!DOCTYPE html><html><head><style>
+            body { margin: 0; background: #ffffff; }
+            table { width: 200px; border-spacing: 0; }
+            tr { height: 24px; }
+            tr:nth-child(2n+1) { background-color: #f7f6f1; }
+        </style></head><body>
+            <table><tbody>
+                <tr id="r1"><td>R1</td></tr>
+                <tr id="r2"><td>R2</td></tr>
+                <tr id="r3"><td>R3</td></tr>
+            </tbody></table>
+        </body></html>)HTML";
+        auto doc = parse_html(html);
+        std::vector<Stylesheet> sheets;
+        if (Node* st = query_selector(doc->root.get(), "style"))
+            sheets.push_back(parse_css(st->text_content(), 300.0f, 200.0f));
+        StyleMap styles = compute_styles(*doc, sheets, 300.0f, 200.0f);
+        auto layout = compute_layout(*doc, styles, fonts, images, 300.0f, 200.0f);
+        const LayoutBox* r1 = layout->find_box(doc->get_element_by_id("r1"));
+        const LayoutBox* r2 = layout->find_box(doc->get_element_by_id("r2"));
+        const LayoutBox* r3 = layout->find_box(doc->get_element_by_id("r3"));
+        CHECK(r1 != nullptr && r2 != nullptr && r3 != nullptr);
+
+        DisplayList dl;
+        build_display_list(layout.get(), dl);
+        SoftwareRenderer sw;
+        sw.resize(300, 200);
+        sw.render(dl, fonts);
+        auto px_rgb = [&](int x, int y, uint8_t& r, uint8_t& g, uint8_t& b) {
+            const uint8_t* p = sw.pixels() + (static_cast<size_t>(y) * 300u + static_cast<size_t>(x)) * 4u;
+            r = p[0]; g = p[1]; b = p[2];
+        };
+        if (r1 && r2 && r3) {
+            uint8_t r = 0, g = 0, b = 0;
+            // Sample far right of each row (away from text "R1"/"R2"/"R3")
+            px_rgb(150, static_cast<int>(r1->border_box.y + 12.0f), r, g, b);
+            CHECK(r == 0xf7 && g == 0xf6 && b == 0xf1);
+            px_rgb(150, static_cast<int>(r2->border_box.y + 12.0f), r, g, b);
+            CHECK(r == 0xff && g == 0xff && b == 0xff);
+            px_rgb(150, static_cast<int>(r3->border_box.y + 12.0f), r, g, b);
+            CHECK(r == 0xf7 && g == 0xf6 && b == 0xf1);
+        }
+    }
+}
+
 void test_phase1_net_cors_csp_tls_security() {
     using namespace brwsr;
 
@@ -9062,6 +9204,7 @@ int main() {
     test_wave2_browser_loader_redirects();
     test_phase1_js_sop_dom_wasm_security();
     test_phase1_net_cors_csp_tls_security();
+    test_kernel_org_css_layout_paint_regressions();
 
     std::printf("brwsr tests: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

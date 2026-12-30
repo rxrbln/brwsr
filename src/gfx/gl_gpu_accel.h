@@ -143,7 +143,8 @@ public:
     bool draw_sdf_border(Rect r, float width, Color color,
                          CornerRadii radii, float opacity = 1.0f);
     bool draw_sdf_shadow(Rect box, Color color, float blur_radius, float spread,
-                         CornerRadii radii, bool inset = false, float opacity = 1.0f);
+                         CornerRadii radii, bool inset = false, float opacity = 1.0f,
+                         float offset_x = 0.0f, float offset_y = 0.0f);
 
     // 4. GPU Analytical Gradients (up to 16 stops, repeating, optional SDF rounded clip)
     bool draw_gradient(Rect r, const GpuGradientParams& params);

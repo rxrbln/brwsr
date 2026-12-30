@@ -107,6 +107,10 @@ struct DrawCmd {
 
     // Shadow params
     float  blur = 0.0f;
+    float  shadow_dx = 0.0f;
+    float  shadow_dy = 0.0f;
+    float  shadow_spread = 0.0f;
+    bool   shadow_inset = false;
 
     // Text params
     std::string text;

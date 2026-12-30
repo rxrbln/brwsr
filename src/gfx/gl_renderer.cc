@@ -1555,6 +1555,35 @@ struct GlRenderer::Impl {
                 const Rect& clip = clips.back();
                 if (clip.empty()) break;
                 Rect r{cmd.rect.x, cmd.rect.y + shift_y, cmd.rect.w, cmd.rect.h};
+                if (cmd.shadow_inset) {
+                    if (r.empty() || !rect_visible_y(r, clip) ||
+                        static_cast<float>(cmd.color.a) * cmd.opacity < 0.5f) break;
+                    if (use_gpu) {
+                        gpu_accel.draw_sdf_shadow(r, cmd.color, std::max(0.0f, cmd.blur), cmd.shadow_spread,
+                                                  cmd.effective_radii(), true, cmd.opacity,
+                                                  cmd.shadow_dx, cmd.shadow_dy);
+                        break;
+                    }
+                    // Legacy non-GPU GL fallback: stepped inner shadow bands clipped inside `r`
+                    const float blur = std::max(1.0f, cmd.blur);
+                    const float band_t = std::max(0.0f, cmd.shadow_spread + cmd.shadow_dy + blur * 0.5f);
+                    const float band_b = std::max(0.0f, cmd.shadow_spread - cmd.shadow_dy + blur * 0.5f);
+                    const float band_l = std::max(0.0f, cmd.shadow_spread + cmd.shadow_dx + blur * 0.5f);
+                    const float band_r = std::max(0.0f, cmd.shadow_spread - cmd.shadow_dx + blur * 0.5f);
+                    for (int step = 3; step >= 1; --step) {
+                        const float f = static_cast<float>(step) / 3.0f;
+                        const uint8_t a = clamp_u8(static_cast<float>(cmd.color.a) * cmd.opacity * (0.28f / static_cast<float>(step)));
+                        const float bt = std::min(r.h, band_t * f);
+                        const float bb = std::min(r.h, band_b * f);
+                        const float bl = std::min(r.w, band_l * f);
+                        const float br = std::min(r.w, band_r * f);
+                        if (bt > 0.25f) batch.push_rounded_rect({r.x, r.y, r.w, bt}, 0.0f, cmd.color.r, cmd.color.g, cmd.color.b, a);
+                        if (bb > 0.25f) batch.push_rounded_rect({r.x, r.y + r.h - bb, r.w, bb}, 0.0f, cmd.color.r, cmd.color.g, cmd.color.b, a);
+                        if (bl > 0.25f) batch.push_rounded_rect({r.x, r.y, bl, r.h}, 0.0f, cmd.color.r, cmd.color.g, cmd.color.b, a);
+                        if (br > 0.25f) batch.push_rounded_rect({r.x + r.w - br, r.y, br, r.h}, 0.0f, cmd.color.r, cmd.color.g, cmd.color.b, a);
+                    }
+                    break;
+                }
                 float blur = std::max(2.0f, cmd.blur);
                 if (!rect_visible_y(r, clip, blur) ||
                     !shadow_visible(r.w, r.h, blur, static_cast<float>(cmd.color.a) * cmd.opacity)) break;

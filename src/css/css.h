@@ -461,6 +461,8 @@ struct Stylesheet {
     std::vector<FontFaceRule> font_faces;
     std::vector<PropertyRule> properties;
     std::vector<std::string> layer_order; // ordered cascade layers (earliest = lowest normal priority)
+    std::vector<std::string> imports;     // resolved @import URLs (matching active media query)
+    std::string base_url;                 // base URL of this stylesheet for relative url() resolution
     uint64_t sheet_id = 0;
     uint64_t source_hash = 0; // FNV-1a hash of original CSS source text
 };
@@ -474,8 +476,9 @@ struct MediaEnv {
 
 bool eval_media_query(std::string_view mq, const MediaEnv& env);
 bool eval_media_query(std::string_view mq, float viewport_w, float viewport_h);
-Stylesheet parse_css(std::string_view css, const MediaEnv& env);
-Stylesheet parse_css(std::string_view css, float viewport_w = 1280.0f, float viewport_h = 800.0f);
+Stylesheet parse_css(std::string_view css, const MediaEnv& env, std::string_view base_url = {});
+Stylesheet parse_css(std::string_view css, float viewport_w = 1280.0f, float viewport_h = 800.0f,
+                     std::string_view base_url = {});
 std::vector<Declaration> parse_inline_style(std::string_view decls);
 std::vector<Declaration> parse_inline_style(std::string_view decls, bool drop_unknown);
 std::vector<ComplexSelector> parse_selector_list(std::string_view input);

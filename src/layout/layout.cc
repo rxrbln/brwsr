@@ -1012,23 +1012,42 @@ struct LayoutCtx {
             lines.back().items.push_back(std::move(it));
         };
 
-        for (auto& piece : pieces) {
+        struct InlineTok {
+            enum class Kind : uint8_t { Br, Box, Text };
+            Kind kind = Kind::Text;
+            size_t piece_idx = 0;
+            std::string_view word;
+            float tw = 0.0f;
+            float lh = 0.0f;
+            float space_w = 0.0f;
+            bool is_single_sp = false;
+            bool preserve_sp = false;
+            bool allow_wrap = true;
+            bool glued_to_prev = false; // true when no soft wrap opportunity precedes this token
+        };
+        std::vector<InlineTok> toks;
+        toks.reserve(pieces.size() * 2);
+        bool prev_text_open = false;
+        bool prev_ends_soft_break = true;
+
+        for (size_t pi = 0; pi < pieces.size(); ++pi) {
+            const auto& piece = pieces[pi];
             if (piece.is_br) {
-                flush_line(true);
+                InlineTok t;
+                t.kind = InlineTok::Kind::Br;
+                t.piece_idx = pi;
+                toks.push_back(t);
+                prev_text_open = false;
+                prev_ends_soft_break = true;
                 continue;
             }
             if (piece.is_box && piece.box) {
-                float bw = piece.box->border_box.w + piece.box->mar_l + piece.box->mar_r;
-                float bh = piece.box->border_box.h + piece.box->mar_t + piece.box->mar_b;
-                if (cur_x > 0.0f && cur_x + bw > lines.back().avail) flush_line();
-                LineItem it;
-                it.is_box = true;
-                it.valign = piece.style ? piece.style->vertical_align : VerticalAlign::Baseline;
-                it.w = bw;
-                it.h = bh;
-                it.box = std::move(piece.box);
-                cur_x += bw;
-                lines.back().items.push_back(std::move(it));
+                InlineTok t;
+                t.kind = InlineTok::Kind::Box;
+                t.piece_idx = pi;
+                toks.push_back(t);
+                prev_text_open = false;
+                prev_ends_soft_break = true;
                 continue;
             }
 
@@ -1042,11 +1061,12 @@ struct LayoutCtx {
             size_t i = 0, n = piece.text.size();
             while (i < n) {
                 if (preserve_nl && piece.text[i] == '\n') {
-                    flush_line(true);
-                    ++i;
-                    continue;
-                }
-                if (cur_x == 0.0f && !preserve_sp && piece.text[i] == ' ') {
+                    InlineTok t;
+                    t.kind = InlineTok::Kind::Br;
+                    t.piece_idx = pi;
+                    toks.push_back(t);
+                    prev_text_open = false;
+                    prev_ends_soft_break = true;
                     ++i;
                     continue;
                 }
@@ -1064,31 +1084,111 @@ struct LayoutCtx {
                 i = seg_end;
                 if (word.empty()) continue;
 
-                const float max_w = lines.back().avail;
                 const bool is_single_sp = (word.size() == 1 && word[0] == ' ');
-                float tw = is_single_sp ? space_w : measure_text_spaced(word, st);
-                bool merges = can_merge_chunk(piece, st);
-                float full_w = merges ? tw : (tw + piece.pad_x * 2.0f);
+                const bool glued = prev_text_open && !prev_ends_soft_break && !is_single_sp &&
+                                   word[0] != ' ' && st.word_break != WordBreak::BreakAll;
+                InlineTok t;
+                t.kind = InlineTok::Kind::Text;
+                t.piece_idx = pi;
+                t.word = word;
+                t.tw = is_single_sp ? space_w : measure_text_spaced(word, st);
+                t.lh = lh;
+                t.space_w = space_w;
+                t.is_single_sp = is_single_sp;
+                t.preserve_sp = preserve_sp;
+                t.allow_wrap = allow_wrap;
+                t.glued_to_prev = glued;
+                toks.push_back(t);
 
-                if (allow_wrap && cur_x > 0.0f && cur_x + full_w > max_w) {
-                    if (st.word_break == WordBreak::BreakAll && !is_single_sp) {
-                        // Break right at cur_x across UTF-8 codepoint boundaries
-                    } else {
-                        flush_line();
-                        if (is_single_sp) continue;
-                        merges = false;
-                        full_w = tw + piece.pad_x * 2.0f;
+                prev_text_open = true;
+                prev_ends_soft_break = is_single_sp ||
+                    (allow_wrap && (word.back() == ' ' || word.back() == '-'));
+            }
+        }
+
+        for (size_t ti = 0; ti < toks.size(); ) {
+            const auto& tok = toks[ti];
+            if (tok.kind == InlineTok::Kind::Br) {
+                flush_line(true);
+                ++ti;
+                continue;
+            }
+            if (tok.kind == InlineTok::Kind::Box) {
+                auto& piece = pieces[tok.piece_idx];
+                if (piece.box) {
+                    float bw = piece.box->border_box.w + piece.box->mar_l + piece.box->mar_r;
+                    float bh = piece.box->border_box.h + piece.box->mar_t + piece.box->mar_b;
+                    if (cur_x > 0.0f && cur_x + bw > lines.back().avail) flush_line();
+                    LineItem it;
+                    it.is_box = true;
+                    it.valign = piece.style ? piece.style->vertical_align : VerticalAlign::Baseline;
+                    it.w = bw;
+                    it.h = bh;
+                    it.box = std::move(piece.box);
+                    cur_x += bw;
+                    lines.back().items.push_back(std::move(it));
+                }
+                ++ti;
+                continue;
+            }
+
+            if (cur_x == 0.0f && !tok.preserve_sp && tok.is_single_sp) {
+                ++ti;
+                continue;
+            }
+
+            // Collect contiguous non-breaking inline text tokens into one unbreakable cluster
+            // (e.g. `[` + `<a>tarball</a>` + `]` stays together as `[tarball]`).
+            size_t cluster_end = ti + 1;
+            while (cluster_end < toks.size() && toks[cluster_end].kind == InlineTok::Kind::Text &&
+                   toks[cluster_end].glued_to_prev) {
+                ++cluster_end;
+            }
+
+            float cluster_w = 0.0f;
+            for (size_t k = ti; k < cluster_end; ++k) {
+                const auto& tk = toks[k];
+                const auto& pk = pieces[tk.piece_idx];
+                const ComputedStyle& sk = *pk.style;
+                bool merges = (k == ti)
+                    ? can_merge_chunk(pk, sk)
+                    : (pk.node == pieces[toks[k - 1].piece_idx].node &&
+                       pk.style == pieces[toks[k - 1].piece_idx].style &&
+                       pk.pad_x == pieces[toks[k - 1].piece_idx].pad_x &&
+                       pk.pad_y == pieces[toks[k - 1].piece_idx].pad_y &&
+                       pk.opacity == pieces[toks[k - 1].piece_idx].opacity);
+                cluster_w += merges ? tk.tw : (tk.tw + pk.pad_x * 2.0f);
+            }
+
+            const float max_w = lines.back().avail;
+            if (tok.allow_wrap && cur_x > 0.0f && cur_x + cluster_w > max_w) {
+                const auto& st0 = *pieces[tok.piece_idx].style;
+                if (cluster_end == ti + 1 && st0.word_break == WordBreak::BreakAll && !tok.is_single_sp) {
+                    // Break right at cur_x across UTF-8 codepoint boundaries
+                } else {
+                    flush_line();
+                    if (tok.is_single_sp && !tok.preserve_sp) {
+                        ++ti;
+                        continue;
                     }
                 }
+            }
+
+            for (size_t k = ti; k < cluster_end; ++k) {
+                const auto& tk = toks[k];
+                const auto& piece = pieces[tk.piece_idx];
+                const ComputedStyle& st = *piece.style;
+                bool merges = can_merge_chunk(piece, st);
+                float full_w = merges ? tk.tw : (tk.tw + piece.pad_x * 2.0f);
 
                 const float cur_max_w = lines.back().avail;
                 // CSS Text L3: word-break: break-all or overflow-wrap/word-break: break-word
                 // Binary search over UTF-8 codepoint boundaries avoids O(W^2) font measurements.
-                if (allow_wrap && !is_single_sp &&
+                if (tk.allow_wrap && !tk.is_single_sp &&
                     ((st.word_break == WordBreak::BreakAll && cur_x + full_w > cur_max_w) ||
                      (st.word_break == WordBreak::BreakWord && full_w > cur_max_w))) {
                     std::vector<size_t> cp_bounds;
-                    collect_utf8_boundaries(word, cp_bounds);
+                    collect_utf8_boundaries(tk.word, cp_bounds);
                     size_t cp_idx = 0;
                     const size_t total_cps = cp_bounds.size() > 0 ? (cp_bounds.size() - 1) : 0;
                     while (cp_idx < total_cps) {
@@ -1099,7 +1199,7 @@ struct LayoutCtx {
                         size_t hi = total_cps;
                         while (lo < hi) {
                             size_t mid = lo + (hi - lo + 1) / 2;
-                            std::string_view cand(word.data() + pos, cp_bounds[mid] - pos);
+                            std::string_view cand(tk.word.data() + pos, cp_bounds[mid] - pos);
                             if (measure_text_spaced(cand, st) <= avail_here) lo = mid;
                             else hi = mid - 1;
                         }
@@ -1109,17 +1209,18 @@ struct LayoutCtx {
                             lo = cp_idx + 1;
                         }
                         const size_t best_end = cp_bounds[lo];
-                        std::string_view sub = word.substr(pos, best_end - pos);
+                        std::string_view sub = tk.word.substr(pos, best_end - pos);
                         float sub_w = measure_text_spaced(sub, st);
-                        emit_text_chunk(piece, st, sub, sub_w, lh, space_w);
+                        emit_text_chunk(piece, st, sub, sub_w, tk.lh, tk.space_w);
                         cp_idx = lo;
                         if (cp_idx < total_cps) flush_line();
                     }
                     continue;
                 }
 
-                emit_text_chunk(piece, st, word, tw, lh, space_w);
+                emit_text_chunk(piece, st, tk.word, tk.tw, tk.lh, tk.space_w);
             }
+            ti = cluster_end;
         }
 
         if (lines.size() > 1 && lines.back().items.empty()) lines.pop_back();
@@ -1385,30 +1486,59 @@ struct LayoutCtx {
             return clamp_intrinsic_w(st, res + pad, pad, max_w);
         }
         float best = 0.0f;
+        float cur_word_w = 0.0f;
+        bool has_text_word = false;
+        auto flush_word = [&]() {
+            if (cur_word_w > 0.0f) {
+                best = std::max(best, cur_word_w + (has_text_word ? 1.0f : 0.0f));
+                cur_word_w = 0.0f;
+                has_text_word = false;
+            }
+        };
         std::function<void(const Node*, int)> walk = [&](const Node* n, int d) {
             if (!n || d > 32) return;
             if (n->is_text()) {
                 const auto& pst = style_of(n->parent ? n->parent : n);
                 if (len(pst.text_indent, inner_max, pst.font_size) <= -500.0f) return;
                 std::string t = apply_text_transform(collapse_whitespace(n->text), pst.text_transform);
+                if (t.empty()) return;
                 if (pst.white_space == WhiteSpace::NoWrap || pst.white_space == WhiteSpace::Pre) {
-                    best = std::max(best, measure_text_spaced(trim_view(t), pst));
+                    if (t.front() == ' ') flush_word();
+                    std::string_view tv = trim_view(t);
+                    if (!tv.empty()) {
+                        cur_word_w += measure_text_spaced(tv, pst);
+                        has_text_word = true;
+                    }
+                    if (t.back() == ' ') flush_word();
                     return;
                 }
-                for (auto word : split_ws(t)) {
-                    best = std::max(best, measure_text_spaced(word, pst));
+                size_t pos = 0, tn = t.size();
+                while (pos < tn) {
+                    if (t[pos] == ' ') {
+                        flush_word();
+                        while (pos < tn && t[pos] == ' ') ++pos;
+                        continue;
+                    }
+                    size_t ws = pos;
+                    while (pos < tn && t[pos] != ' ') ++pos;
+                    std::string_view w(t.data() + ws, pos - ws);
+                    cur_word_w += measure_text_spaced(w, pst);
+                    has_text_word = true;
+                    if (w.back() == '-') flush_word();
                 }
                 return;
             }
             if (!n->is_element()) return;
             const auto& nst = style_of(n);
             if (nst.display == Display::None || nst.visually_hidden || is_out_of_flow(nst)) return;
+            if (n->tag == "br") { flush_word(); return; }
             float nmar = (nst.margin.left.is_auto() ? 0.0f : std::max(0.0f, len(nst.margin.left, inner_max, nst.font_size))) +
                          (nst.margin.right.is_auto() ? 0.0f : std::max(0.0f, len(nst.margin.right, inner_max, nst.font_size)));
             if (n != node && (is_block_level(nst.display) || nst.display == Display::InlineBlock ||
                               nst.display == Display::InlineFlex || nst.display == Display::InlineGrid ||
                               n->tag == "img" || n->tag == "svg" || n->tag == "video" || n->tag == "input" ||
                               n->tag == "select" || n->tag == "button")) {
+                flush_word();
                 best = std::max(best, compute_min_content_width(n, inner_max, d + 1) + nmar);
                 return;
             }
@@ -1418,11 +1548,13 @@ struct LayoutCtx {
         };
         if (node->is_text()) {
             walk(node, depth);
+            flush_word();
             return std::clamp(best, 0.0f, max_w);
         }
         std::vector<const Node*> root_chs;
         collect_flow_children(node, root_chs);
         for (const Node* ch : root_chs) walk(ch, depth + 1);
+        flush_word();
         return clamp_intrinsic_w(st, best + pad, pad, max_w);
     }
 
@@ -3108,6 +3240,7 @@ struct LayoutCtx {
     };
     struct TableRowGroup {
         const Node* row_node = nullptr;
+        const Node* section_node = nullptr;
         std::vector<TableCellGroup> cells;
     };
     std::vector<TableRowGroup> collect_table_rows(const Node* tbl) const {
@@ -3138,27 +3271,29 @@ struct LayoutCtx {
 
         std::vector<TableRowGroup> rows;
         std::vector<const Node*> loose;
-        auto flush_loose = [&]() {
+        auto flush_loose = [&](const Node* sec) {
             if (loose.empty()) return;
             TableRowGroup ar;
+            ar.section_node = sec;
             for (const Node* lc : loose) append_cell_node(lc, ar);
             if (!ar.cells.empty()) rows.push_back(std::move(ar));
             loose.clear();
         };
-        std::function<void(const Node*)> walk = [&](const Node* n) {
+        std::function<void(const Node*, const Node*)> walk = [&](const Node* n, const Node* cur_sec) {
             for (const auto& ch : n->children) {
                 if (ch->is_element()) {
                     const auto& cst = style_of(ch.get());
                     if (cst.display == Display::None || is_out_of_flow(cst)) continue;
                     if (ch->tag == "tr" || cst.display == Display::TableRow) {
-                        flush_loose();
+                        flush_loose(cur_sec);
                         TableRowGroup rg;
                         rg.row_node = ch.get();
+                        rg.section_node = cur_sec;
                         for (const auto& rc : ch->children) append_cell_node(rc.get(), rg);
                         rows.push_back(std::move(rg));
                     } else if (ch->tag == "thead" || ch->tag == "tbody" || ch->tag == "tfoot") {
-                        flush_loose();
-                        walk(ch.get());
+                        flush_loose(cur_sec);
+                        walk(ch.get(), ch.get());
                     } else if (ch->tag == "colgroup" || ch->tag == "col" || ch->tag == "caption") {
                         continue;
                     } else {
@@ -3168,9 +3303,9 @@ struct LayoutCtx {
                     loose.push_back(ch.get());
                 }
             }
-            flush_loose();
+            flush_loose(cur_sec);
         };
-        walk(tbl);
+        walk(tbl, nullptr);
         return rows;
     }
 
@@ -3186,9 +3321,10 @@ struct LayoutCtx {
             max_cols = std::max(max_cols, c);
         }
 
-        // CSS 2.1 §17.5.2.2: collect explicit per-column widths first, then measure intrinsic widths
-        // ONLY for columns without an explicit width (avoids wasted intrinsic walks on fixed tables).
+        // CSS 2.1 §17.5.2.2: collect explicit per-column widths first, then measure min-content &
+        // preferred (max-content) intrinsic widths for auto columns.
         std::vector<float> col_w(max_cols, 0.0f);
+        std::vector<float> col_min(max_cols, 0.0f);
         std::vector<float> col_intr(max_cols, 0.0f);
         bool any_explicit = false;
         for (const auto& r : rows) {
@@ -3219,10 +3355,13 @@ struct LayoutCtx {
                 size_t col = 0;
                 for (const auto& cell : r.cells) {
                     if (cell.colspan == 1 && col < max_cols && col_w[col] <= 0.0f) {
-                        float iw = 0.0f;
-                        for (const Node* cn : cell.nodes)
+                        float iw = 0.0f, mw = 0.0f;
+                        for (const Node* cn : cell.nodes) {
                             iw = std::max(iw, compute_intrinsic_width(cn, content_w, 0, true));
-                        col_intr[col] = std::max(col_intr[col], iw);
+                            mw = std::max(mw, compute_min_content_width(cn, content_w, 0));
+                        }
+                        col_min[col] = std::max(col_min[col], mw);
+                        col_intr[col] = std::max(col_intr[col], std::max(iw, mw));
                     }
                     col += cell.colspan;
                 }
@@ -3232,25 +3371,61 @@ struct LayoutCtx {
         float total_sp = sp * static_cast<float>(max_cols + 1);
         float avail_cols_w = std::max(1.0f, content_w - total_sp);
         const bool table_auto_w = box.style.width.is_auto() || box.style.width.is_intrinsic();
+        auto distribute_auto_cols = [&](const std::vector<size_t>& cols, float budget) {
+            if (cols.empty()) return;
+            float min_sum = 0.0f, pref_sum = 0.0f;
+            for (size_t c : cols) {
+                const float mn = std::max(1.0f, col_min[c]);
+                const float pr = std::max(mn, col_intr[c]);
+                min_sum += mn;
+                pref_sum += pr;
+            }
+            if (pref_sum <= 0.0f) {
+                float eq = budget / static_cast<float>(cols.size());
+                for (size_t c : cols) col_w[c] = eq;
+                return;
+            }
+            if (budget >= pref_sum) {
+                const float extra = budget - pref_sum;
+                for (size_t c : cols) {
+                    const float pr = std::max(std::max(1.0f, col_min[c]), col_intr[c]);
+                    col_w[c] = pr + extra * (pr / pref_sum);
+                }
+            } else if (budget >= min_sum && pref_sum > min_sum) {
+                const float slack_avail = budget - min_sum;
+                const float slack_total = pref_sum - min_sum;
+                for (size_t c : cols) {
+                    const float mn = std::max(1.0f, col_min[c]);
+                    const float pr = std::max(mn, col_intr[c]);
+                    col_w[c] = mn + slack_avail * ((pr - mn) / slack_total);
+                }
+            } else {
+                for (size_t c : cols) {
+                    const float mn = std::max(1.0f, col_min[c]);
+                    col_w[c] = budget * (mn / std::max(1.0f, min_sum));
+                }
+            }
+        };
+
         if (any_explicit) {
             float used = 0.0f;
-            float unset_intr_sum = 0.0f;
-            size_t unset = 0;
+            std::vector<size_t> unset_cols;
             for (size_t c = 0; c < max_cols; ++c) {
                 if (col_w[c] > 0.0f) used += col_w[c];
-                else { ++unset; unset_intr_sum += std::max(10.0f, col_intr[c]); }
+                else unset_cols.push_back(c);
             }
             float rem = std::max(0.0f, avail_cols_w - used);
-            for (size_t c = 0; c < max_cols; ++c) {
-                if (col_w[c] <= 0.0f) {
-                    if (table_auto_w) {
-                        float share = (unset > 0) ? (rem / static_cast<float>(unset)) : 0.0f;
-                        col_w[c] = std::max(10.0f, std::min(std::max(60.0f, col_intr[c]), share));
-                    } else if (unset_intr_sum > 0.0f) {
-                        col_w[c] = std::max(10.0f, rem * (std::max(10.0f, col_intr[c]) / unset_intr_sum));
+            if (!unset_cols.empty()) {
+                if (table_auto_w) {
+                    float pref_sum = 0.0f;
+                    for (size_t c : unset_cols) pref_sum += std::max(10.0f, col_intr[c]);
+                    if (pref_sum <= rem) {
+                        for (size_t c : unset_cols) col_w[c] = std::max(10.0f, col_intr[c]);
                     } else {
-                        col_w[c] = std::max(10.0f, rem / static_cast<float>(std::max<size_t>(1, unset)));
+                        distribute_auto_cols(unset_cols, rem);
                     }
+                } else {
+                    distribute_auto_cols(unset_cols, rem);
                 }
             }
             float sum = 0.0f;
@@ -3260,22 +3435,51 @@ struct LayoutCtx {
                 for (float& w : col_w) w *= scale;
             }
         } else {
-            float intr_sum = 0.0f;
-            for (float w : col_intr) intr_sum += std::max(1.0f, w);
-            if (intr_sum > 0.0f) {
-                for (size_t c = 0; c < max_cols; ++c)
-                    col_w[c] = avail_cols_w * (std::max(1.0f, col_intr[c]) / intr_sum);
-            } else {
-                float eq = avail_cols_w / static_cast<float>(max_cols);
-                for (float& w : col_w) w = eq;
-            }
+            std::vector<size_t> all_cols(max_cols);
+            for (size_t c = 0; c < max_cols; ++c) all_cols[c] = c;
+            distribute_auto_cols(all_cols, avail_cols_w);
         }
 
         std::vector<float> col_x(max_cols, content_x + sp);
         for (size_t c = 1; c < max_cols; ++c) col_x[c] = col_x[c - 1] + col_w[c - 1] + sp;
+        const float row_x = content_x + sp;
+        const float row_w = std::max(0.0f, (col_x.back() + col_w.back()) - row_x);
 
         float cur_y = content_y + sp;
+        const Node* active_sec_node = nullptr;
+        std::unique_ptr<LayoutBox> active_sec_box;
+        float sec_start_y = cur_y;
+        auto flush_section = [&]() {
+            if (!active_sec_box) return;
+            const float sec_h = std::max(0.0f, (cur_y - sp) - sec_start_y);
+            active_sec_box->border_box.h = sec_h;
+            active_sec_box->content_box.h = sec_h;
+            box.children.push_back(std::move(active_sec_box));
+            active_sec_node = nullptr;
+        };
+
         for (const auto& r : rows) {
+            if (r.section_node != active_sec_node) {
+                flush_section();
+                if (r.section_node) {
+                    active_sec_node = r.section_node;
+                    sec_start_y = cur_y;
+                    active_sec_box = std::make_unique<LayoutBox>();
+                    active_sec_box->node = r.section_node;
+                    active_sec_box->style = style_of(r.section_node);
+                    active_sec_box->style.margin = {};
+                    active_sec_box->style.padding = {};
+                    active_sec_box->dom_order = order_of(r.section_node);
+                    active_sec_box->border_box = {row_x, cur_y, row_w, 0.0f};
+                    active_sec_box->content_box = active_sec_box->border_box;
+                    if (!active_sec_box->style.background_image.empty()) {
+                        auto bit = images.find(active_sec_box->style.background_image);
+                        if (bit != images.end() && bit->second && bit->second->valid())
+                            active_sec_box->bg_image = bit->second;
+                    }
+                }
+            }
+
             float explicit_rh = 0.0f;
             if (r.row_node) {
                 const auto& rst = style_of(r.row_node);
@@ -3342,6 +3546,25 @@ struct LayoutCtx {
                 cells.push_back({std::move(cell), col, va});
                 col += cg.colspan;
             }
+
+            std::unique_ptr<LayoutBox> tr_box;
+            if (r.row_node) {
+                tr_box = std::make_unique<LayoutBox>();
+                tr_box->node = r.row_node;
+                tr_box->style = style_of(r.row_node);
+                tr_box->style.margin = {};
+                tr_box->style.padding = {};
+                tr_box->dom_order = order_of(r.row_node);
+                tr_box->border_box = {row_x, cur_y, row_w, row_h};
+                tr_box->content_box = tr_box->border_box;
+                if (!tr_box->style.background_image.empty()) {
+                    auto bit = images.find(tr_box->style.background_image);
+                    if (bit != images.end() && bit->second && bit->second->valid())
+                        tr_box->bg_image = bit->second;
+                }
+            }
+            auto& cell_parent = tr_box ? tr_box->children
+                                       : (active_sec_box ? active_sec_box->children : box.children);
             for (auto& pc : cells) {
                 if (pc.box && pc.col < max_cols) {
                     float dh = row_h - pc.box->border_box.h;
@@ -3357,11 +3580,16 @@ struct LayoutCtx {
                         pc.box->content_box.h += dh;
                     }
                     offset_tree(*pc.box, col_x[pc.col] - pc.box->border_box.x, cur_y - pc.box->border_box.y);
-                    box.children.push_back(std::move(pc.box));
+                    cell_parent.push_back(std::move(pc.box));
                 }
+            }
+            if (tr_box) {
+                if (active_sec_box) active_sec_box->children.push_back(std::move(tr_box));
+                else box.children.push_back(std::move(tr_box));
             }
             cur_y += row_h + sp;
         }
+        flush_section();
         box.content_box.h = cur_y - content_y;
     }
 

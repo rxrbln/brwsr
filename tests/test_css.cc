@@ -272,6 +272,74 @@ void test_grid_repeat() {
     CHECK(g["d"].grid_cols.size() == 2);
 }
 
+void test_stylesheet_base_url_and_imports() {
+    const std::string base = "https://www.kernel.org/theme/css/main.css";
+    const std::string css = R"CSS(
+        @import "normalize.css";
+        @import url('../extra/print.css') print;
+        @import url('../extra/screen.css') screen;
+        @font-face {
+            font-family: 'oswald';
+            src: url('../fonts/oswald-regular-webfont.eot');
+            src: url('../fonts/oswald-regular-webfont.eot?#iefix') format('embedded-opentype'),
+                 url('../fonts/oswald-regular-webfont.woff2') format('woff2'),
+                 url('../fonts/oswald-regular-webfont.woff') format('woff'),
+                 url('../fonts/oswald-regular-webfont.ttf') format('truetype');
+            font-weight: normal;
+            font-style: normal;
+        }
+        #tux { background-image: url('../images/logos/tux.png'); }
+        #sh { background: #fff url("../images/bg.png") no-repeat center; }
+        #data { background-image: url("data:image/png;base64,AAAA"); }
+    )CSS";
+    Stylesheet sh = parse_css(css, 1280.0f, 800.0f, base);
+    CHECK(sh.base_url == base);
+    CHECK(sh.imports.size() == 2);
+    if (sh.imports.size() == 2) {
+        CHECK(sh.imports[0] == "https://www.kernel.org/theme/css/normalize.css");
+        CHECK(sh.imports[1] == "https://www.kernel.org/theme/extra/screen.css");
+    }
+    CHECK(sh.font_faces.size() == 1);
+    if (sh.font_faces.size() == 1) {
+        CHECK(sh.font_faces[0].family == "oswald");
+        CHECK(sh.font_faces[0].src_url == "https://www.kernel.org/theme/fonts/oswald-regular-webfont.woff2");
+    }
+    auto doc = parse_html("<!DOCTYPE html><html><body><div id=tux></div><div id=sh></div><div id=data></div></body></html>");
+    std::vector<Stylesheet> sheets{std::move(sh)};
+    StyleMap styles = compute_styles(*doc, sheets, 1280.0f, 800.0f);
+    CHECK(styles.at(doc->get_element_by_id("tux")).background_image == "https://www.kernel.org/theme/images/logos/tux.png");
+    CHECK(styles.at(doc->get_element_by_id("sh")).background_image == "https://www.kernel.org/theme/images/bg.png");
+    CHECK(styles.at(doc->get_element_by_id("data")).background_image == "data:image/png;base64,AAAA");
+}
+
+void test_border_shorthands_multivalue() {
+    Styled s(R"CSS(
+        #b1 { border: thin solid; border-color: #111111 #222222 #333333; }
+        #b2 { border-style: solid; border-width: 1px 2px 3px 4px; border-color: #111 #222 #333 #444; }
+        #b3 { border-style: solid; border-width: thin medium thick; border-color: #aaa #bbb; }
+    )CSS", "<div id=b1></div><div id=b2></div><div id=b3></div>");
+    const auto& b1 = s["b1"];
+    CHECK(b1.border_top == 1.0f && b1.border_right == 1.0f && b1.border_bottom == 1.0f && b1.border_left == 1.0f);
+    CHECK(b1.border_top_color == Color::rgb(0x11, 0x11, 0x11));
+    CHECK(b1.border_right_color == Color::rgb(0x22, 0x22, 0x22));
+    CHECK(b1.border_left_color == Color::rgb(0x22, 0x22, 0x22));
+    CHECK(b1.border_bottom_color == Color::rgb(0x33, 0x33, 0x33));
+
+    const auto& b2 = s["b2"];
+    CHECK(b2.border_top == 1.0f && b2.border_right == 2.0f && b2.border_bottom == 3.0f && b2.border_left == 4.0f);
+    CHECK(b2.border_top_color == Color::rgb(0x11, 0x11, 0x11));
+    CHECK(b2.border_right_color == Color::rgb(0x22, 0x22, 0x22));
+    CHECK(b2.border_bottom_color == Color::rgb(0x33, 0x33, 0x33));
+    CHECK(b2.border_left_color == Color::rgb(0x44, 0x44, 0x44));
+
+    const auto& b3 = s["b3"];
+    CHECK(b3.border_top == 1.0f && b3.border_right == 3.0f && b3.border_left == 3.0f && b3.border_bottom == 5.0f);
+    CHECK(b3.border_top_color == Color::rgb(0xaa, 0xaa, 0xaa));
+    CHECK(b3.border_bottom_color == Color::rgb(0xaa, 0xaa, 0xaa));
+    CHECK(b3.border_right_color == Color::rgb(0xbb, 0xbb, 0xbb));
+    CHECK(b3.border_left_color == Color::rgb(0xbb, 0xbb, 0xbb));
+}
+
 } // namespace
 
 void run_css_tests() {
@@ -284,4 +352,6 @@ void run_css_tests() {
     test_custom_properties();
     test_expansion_budget();
     test_grid_repeat();
+    test_stylesheet_base_url_and_imports();
+    test_border_shorthands_multivalue();
 }

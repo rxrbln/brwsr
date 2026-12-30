@@ -2276,8 +2276,15 @@ bool Browser::sync_stylesheets() {
     _sheets_synced = true;
     const MediaEnv menv = media_env();
 
-    auto fnv1a_key = [](const char* prefix, std::string_view s) -> std::string {
+    const std::string doc_base_str = base_url().str();
+    auto fnv1a_key = [&doc_base_str](const char* prefix, std::string_view s) -> std::string {
         uint64_t h = 14695981039346656037ULL;
+        for (unsigned char c : doc_base_str) {
+            h ^= static_cast<uint64_t>(c);
+            h *= 1099511628211ULL;
+        }
+        h ^= 0xFFULL;
+        h *= 1099511628211ULL;
         for (unsigned char c : s) {
             h ^= static_cast<uint64_t>(c);
             h *= 1099511628211ULL;
@@ -2360,8 +2367,21 @@ bool Browser::sync_stylesheets() {
     // Collect uncached external stylesheets (deduplicated by key) for parallel CSS parsing
     struct ParseJob {
         std::string key;
+        std::string base_url;
         std::string_view text;
         Stylesheet parsed;
+    };
+    auto parse_jobs_batch = [&](std::vector<ParseJob>& jobs) {
+        if (jobs.size() > 1) {
+            global_thread_pool().parallel_for(jobs.size(), [&](size_t i) {
+                jobs[i].parsed = parse_css(jobs[i].text, menv, jobs[i].base_url);
+            }, 8);
+        } else if (jobs.size() == 1) {
+            jobs[0].parsed = parse_css(jobs[0].text, menv, jobs[0].base_url);
+        }
+        for (auto& pj : jobs) {
+            sheet_cache_put(pj.key, std::move(pj.parsed));
+        }
     };
     std::vector<ParseJob> parse_jobs;
     std::unordered_set<std::string> queued_parse_keys;
@@ -2373,32 +2393,102 @@ bool Browser::sync_stylesheets() {
         if (it != css_res.end() && it->second && it->second->ok()) {
             _failed_sheet_urls.erase(slot.text_or_url);
             std::string_view sv(reinterpret_cast<const char*>(it->second->body.data()), it->second->body.size());
-            parse_jobs.push_back({slot.key, sv, {}});
+            std::string eff_base = it->second->final_url.valid ? it->second->final_url.str() : slot.text_or_url;
+            parse_jobs.push_back({slot.key, std::move(eff_base), sv, {}});
         } else if (it != css_res.end()) {
             _failed_sheet_urls.insert(slot.text_or_url);
         }
     }
-    if (parse_jobs.size() > 1) {
-        global_thread_pool().parallel_for(parse_jobs.size(), [&](size_t i) {
-            parse_jobs[i].parsed = parse_css(parse_jobs[i].text, menv);
-        }, 8);
-    } else if (parse_jobs.size() == 1) {
-        parse_jobs[0].parsed = parse_css(parse_jobs[0].text, menv);
-    }
-    for (auto& pj : parse_jobs) {
-        sheet_cache_put(pj.key, std::move(pj.parsed));
+    parse_jobs_batch(parse_jobs);
+
+    // Ensure inline stylesheets are parsed and cached before @import expansion
+    for (const auto& slot : sheet_slots) {
+        if (slot.is_inline && !sheet_cache_get(slot.key)) {
+            sheet_cache_put(slot.key, parse_css(slot.text_or_url, menv, doc_base_str));
+        }
     }
 
+    // CSS Cascade L3/L5: iteratively fetch & parse @import chains (bounded depth <= 8, cycle-safe)
+    constexpr int kMaxImportDepth = 8;
+    constexpr size_t kMaxTotalImports = 32;
+    std::unordered_set<std::string> seen_import_urls;
+    std::vector<std::string> frontier_keys;
+    frontier_keys.reserve(sheet_slots.size());
     for (const auto& slot : sheet_slots) {
-        if (const Stylesheet* cached = sheet_cache_get(slot.key)) {
-            _author_sheets.push_back(*cached);
-            continue;
+        if (!slot.is_inline) seen_import_urls.insert(slot.text_or_url);
+        frontier_keys.push_back(slot.key);
+    }
+    size_t total_imports_fetched = 0;
+    for (int depth = 0; depth < kMaxImportDepth && !frontier_keys.empty() && total_imports_fetched < kMaxTotalImports; ++depth) {
+        std::vector<Url> imp_urls;
+        std::vector<std::string> next_frontier;
+        for (const auto& skey : frontier_keys) {
+            const Stylesheet* sh = sheet_cache_get(skey);
+            if (!sh || sh->imports.empty()) continue;
+            for (const auto& raw_imp : sh->imports) {
+                if (total_imports_fetched + imp_urls.size() >= kMaxTotalImports) break;
+                Url iu = Url::parse(raw_imp);
+                if (!iu.valid) {
+                    Url sb = sh->base_url.empty() ? base_url() : Url::parse(sh->base_url);
+                    iu = Url::resolve(sb.valid ? sb : base_url(), raw_imp);
+                }
+                if (!iu.valid || !is_url_allowed_from(_current_url, iu) || is_tracker_host(iu.host)) continue;
+                std::string ustr = iu.str();
+                std::string ikey = "link:" + ustr;
+                if (!seen_import_urls.insert(ustr).second) continue;
+                next_frontier.push_back(ikey);
+                if (!sheet_cache_get(ikey) && _failed_sheet_urls.find(ustr) == _failed_sheet_urls.end()) {
+                    imp_urls.push_back(std::move(iu));
+                }
+            }
         }
-        if (slot.is_inline) {
-            Stylesheet sh = parse_css(slot.text_or_url, menv);
-            sheet_cache_put(slot.key, sh);
-            _author_sheets.push_back(std::move(sh));
+        if (!imp_urls.empty()) {
+            total_imports_fetched += imp_urls.size();
+            auto imp_res = _http.fetch_batch_shared(imp_urls, 8);
+            std::vector<ParseJob> imp_jobs;
+            for (const auto& iu : imp_urls) {
+                std::string ustr = iu.str();
+                std::string ikey = "link:" + ustr;
+                auto it = imp_res.find(ustr);
+                if (it != imp_res.end() && it->second && it->second->ok()) {
+                    _failed_sheet_urls.erase(ustr);
+                    std::string_view sv(reinterpret_cast<const char*>(it->second->body.data()), it->second->body.size());
+                    std::string eff_base = it->second->final_url.valid ? it->second->final_url.str() : ustr;
+                    imp_jobs.push_back({std::move(ikey), std::move(eff_base), sv, {}});
+                } else if (it != imp_res.end()) {
+                    _failed_sheet_urls.insert(ustr);
+                }
+            }
+            parse_jobs_batch(imp_jobs);
         }
+        frontier_keys = std::move(next_frontier);
+    }
+
+    // Emit stylesheets in CSS Cascade order: @import targets BEFORE the importing sheet's own rules
+    std::unordered_set<std::string> active_import_stack;
+    std::function<void(const std::string&, int)> emit_sheet = [&](const std::string& skey, int depth) {
+        if (depth > kMaxImportDepth) return;
+        const Stylesheet* cached = sheet_cache_get(skey);
+        if (!cached) return;
+        if (!active_import_stack.insert(skey).second) return; // cycle guard
+        // Copy imports list before recursing (sheet_cache_get pointer remains stable, but be safe)
+        std::vector<std::string> imps = cached->imports;
+        std::string sbase = cached->base_url;
+        Stylesheet copy = *cached;
+        for (const auto& raw_imp : imps) {
+            Url iu = Url::parse(raw_imp);
+            if (!iu.valid) {
+                Url sb = sbase.empty() ? base_url() : Url::parse(sbase);
+                iu = Url::resolve(sb.valid ? sb : base_url(), raw_imp);
+            }
+            if (!iu.valid) continue;
+            emit_sheet("link:" + iu.str(), depth + 1);
+        }
+        _author_sheets.push_back(std::move(copy));
+        active_import_stack.erase(skey);
+    };
+    for (const auto& slot : sheet_slots) {
+        emit_sheet(slot.key, 0);
     }
     _has_hover_rules = false;
     for (const auto& sh : _author_sheets) {
@@ -4359,10 +4449,12 @@ void Browser::load_web_fonts() {
     std::vector<FontReq> reqs;
     std::vector<Url> urls;
     for (const auto& sheet : _author_sheets) {
+        const Url sbase = sheet.base_url.empty() ? base_url() : Url::parse(sheet.base_url);
+        const Url& font_base = sbase.valid ? sbase : base_url();
         for (const auto& ff : sheet.font_faces) {
             if (_loaded_font_urls.size() >= 8) break;
             if (ff.src_url.empty()) continue;
-            Url fu = Url::resolve(base_url(), ff.src_url);
+            Url fu = Url::resolve(font_base, ff.src_url);
             if (!is_url_allowed_from(_current_url, fu) || is_tracker_host(fu.host)) continue;
             std::string key = fu.str();
             if (!_loaded_font_urls.insert(key).second) continue;
@@ -4413,8 +4505,15 @@ bool Browser::sync_iframe_stylesheets(Node* iframe_node, IframeState& st, int64_
 
     const MediaEnv menv{static_cast<float>(st.width), static_cast<float>(st.height), _dpr, is_touch_device()};
     const Url& ibase = st.base_url.valid ? st.base_url : st.url;
-    auto fnv1a_key = [](const char* prefix, std::string_view s) -> std::string {
+    const std::string doc_base_str = base_url().str();
+    auto fnv1a_key = [&doc_base_str](const char* prefix, std::string_view s) -> std::string {
         uint64_t h = 14695981039346656037ULL;
+        for (unsigned char c : doc_base_str) {
+            h ^= static_cast<uint64_t>(c);
+            h *= 1099511628211ULL;
+        }
+        h ^= 0xFFULL;
+        h *= 1099511628211ULL;
         for (unsigned char c : s) {
             h ^= static_cast<uint64_t>(c);
             h *= 1099511628211ULL;
@@ -4473,14 +4572,16 @@ bool Browser::sync_iframe_stylesheets(Node* iframe_node, IframeState& st, int64_
     auto css_res = (css_urls.empty() || (deadline_ms > 0 && mono_ms() >= deadline_ms))
         ? std::unordered_map<std::string, std::shared_ptr<const HttpResponse>>{}
         : _http.fetch_batch_shared(css_urls, 6);
+    const std::string ibase_str = ibase.str();
     for (const auto& slot : slots) {
         if (slot.is_inline) {
-            st.sheets.push_back(parse_css(slot.text_or_url, menv));
+            st.sheets.push_back(parse_css(slot.text_or_url, menv, ibase_str));
         } else {
             auto it = css_res.find(slot.text_or_url);
             if (it != css_res.end() && it->second && it->second->ok() && !it->second->body.empty()) {
                 std::string_view sv(reinterpret_cast<const char*>(it->second->body.data()), it->second->body.size());
-                st.sheets.push_back(parse_css(sv, menv));
+                std::string eff_base = it->second->final_url.valid ? it->second->final_url.str() : slot.text_or_url;
+                st.sheets.push_back(parse_css(sv, menv, eff_base));
             }
         }
     }

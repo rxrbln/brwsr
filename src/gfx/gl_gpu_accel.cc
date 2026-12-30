@@ -837,7 +837,7 @@ std::string make_sdf_fs(ShaderDialect d) {
          "            float d_box = sd_rounded_box(v_center, u_half_size, u_radii);\n"
          "            float aa_b = max(fwidth(d_box), 0.5);\n"
          "            float box_cov = 1.0 - smoothstep(-0.5 * aa_b, 0.5 * aa_b, d_box);\n"
-         "            float hole_cov = eval_rounded_gaussian(v_center, u_inner_half, u_inner_radii, u_sigma);\n"
+         "            float hole_cov = eval_rounded_gaussian(v_center - u_inner_off, u_inner_half, u_inner_radii, u_sigma);\n"
          "            sh_alpha = box_cov * (1.0 - hole_cov);\n"
          "        }\n"
          "        out_col = vec4(u_color_t.rgb, u_color_t.a * sh_alpha * u_opacity);\n"
@@ -2859,7 +2859,8 @@ bool GlGpuAccel::draw_sdf_border(Rect r, float width, Color color, CornerRadii r
 }
 
 bool GlGpuAccel::draw_sdf_shadow(Rect box, Color color, float blur_radius, float spread,
-                                 CornerRadii radii, bool inset, float opacity) {
+                                 CornerRadii radii, bool inset, float opacity,
+                                 float offset_x, float offset_y) {
 #if defined(BRWSR_HAS_GL) || defined(BRWSR_KRNL)
     if (!_impl->ready || box.empty() || color.transparent() || opacity <= 0.0f) return false;
     Impl::AutoScope scope(_impl.get());
@@ -2916,6 +2917,7 @@ bool GlGpuAccel::draw_sdf_shadow(Rect box, Color color, float blur_radius, float
     gl.Uniform2f(p.half_size, box.w * 0.5f, box.h * 0.5f);
     gl.Uniform4f(p.radii, box_r.tl, box_r.tr, box_r.br, box_r.bl);
     gl.Uniform4f(p.color_t, color.r / 255.0f, color.g / 255.0f, color.b / 255.0f, color.a / 255.0f);
+    gl.Uniform2f(p.inner_off, offset_x, offset_y);
     gl.Uniform2f(p.inner_half, sh_w * 0.5f, sh_h * 0.5f);
     gl.Uniform4f(p.inner_radii, sh_r.tl, sh_r.tr, sh_r.br, sh_r.bl);
     gl.Uniform1f(p.sigma, sigma);
@@ -2925,6 +2927,7 @@ bool GlGpuAccel::draw_sdf_shadow(Rect box, Color color, float blur_radius, float
     return true;
 #else
     (void)box; (void)color; (void)blur_radius; (void)spread; (void)radii; (void)inset; (void)opacity;
+    (void)offset_x; (void)offset_y;
     return false;
 #endif
 }

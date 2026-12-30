@@ -4,6 +4,7 @@
 
 #include "css/css.h"
 #include "core/str.h"
+#include "core/url.h"
 
 #include <algorithm>
 #include <atomic>
@@ -1081,9 +1082,99 @@ std::string anchor_relative_selectors(std::string_view sel_text, std::string_vie
 }
 
 // `sel_text` is empty for conditional group rules nested in a style rule: they keep the parent's selectors.
+std::string resolve_css_ref(std::string_view raw, const Url& base) {
+    raw = trim_view(raw);
+    if (raw.empty() || !base.valid || raw[0] == '#') return std::string(raw);
+    if (ascii_istarts_with(raw, "data:") || ascii_istarts_with(raw, "about:") ||
+        ascii_istarts_with(raw, "javascript:") || ascii_istarts_with(raw, "blob:")) {
+        return std::string(raw);
+    }
+    Url resolved = Url::resolve(base, raw);
+    return resolved.valid ? resolved.str() : std::string(raw);
+}
+
+size_t find_url_fn_ci(std::string_view s, size_t from) {
+    const size_t n = s.size();
+    char q = 0;
+    for (size_t i = from; i + 4 <= n; ++i) {
+        char c = s[i];
+        if (q) {
+            if (c == '\\' && i + 1 < n) { ++i; continue; }
+            if (c == q) q = 0;
+            continue;
+        }
+        if (c == '"' || c == '\'') { q = c; continue; }
+        if ((c == 'u' || c == 'U') &&
+            (s[i + 1] == 'r' || s[i + 1] == 'R') &&
+            (s[i + 2] == 'l' || s[i + 2] == 'L') &&
+            s[i + 3] == '(') {
+            if (i > 0) {
+                char prev = s[i - 1];
+                if (is_ascii_alpha(prev) || is_ascii_digit(prev) || prev == '-' || prev == '_')
+                    continue;
+            }
+            return i;
+        }
+    }
+    return std::string_view::npos;
+}
+
+void rewrite_css_urls(std::string& val, const Url& base) {
+    if (!base.valid || val.size() < 5) return;
+    size_t u = find_url_fn_ci(val, 0);
+    if (u == std::string_view::npos) return;
+
+    std::string out;
+    out.reserve(val.size() + 32);
+    size_t pos = 0;
+    const size_t n = val.size();
+    while (u != std::string_view::npos) {
+        out.append(val, pos, u - pos);
+        size_t s = u + 4;
+        while (s < n && is_ascii_space(val[s])) ++s;
+        std::string raw_url;
+        size_t close = std::string::npos;
+        if (s < n && (val[s] == '"' || val[s] == '\'')) {
+            char q = val[s++];
+            size_t e = s;
+            while (e < n && val[e] != q) {
+                if (val[e] == '\\' && e + 1 < n) { ++e; }
+                raw_url.push_back(val[e++]);
+            }
+            if (e < n) ++e;
+            while (e < n && is_ascii_space(val[e])) ++e;
+            if (e < n && val[e] == ')') close = e;
+        } else {
+            size_t e = s;
+            while (e < n && val[e] != ')') ++e;
+            if (e < n && val[e] == ')') {
+                close = e;
+                raw_url.assign(trim_view(std::string_view(val).substr(s, e - s)));
+            }
+        }
+        if (close == std::string::npos) {
+            out.append(val, u, n - u);
+            pos = n;
+            break;
+        }
+        std::string resolved = resolve_css_ref(raw_url, base);
+        out.append("url(\"");
+        for (char c : resolved) {
+            if (c == '"' || c == '\\') out.push_back('\\');
+            out.push_back(c);
+        }
+        out.append("\")");
+        pos = close + 1;
+        u = find_url_fn_ci(val, pos);
+    }
+    if (pos < n) out.append(val, pos, n - pos);
+    val = std::move(out);
+}
+
 void parse_style_block(std::string_view sel_text, const SelectorListPtr& nest, std::string_view decl_text,
                        Stylesheet& sheet, uint32_t& order, const MediaEnv& env, int depth,
-                       const std::string& cur_layer, const std::vector<ScopeCondition>& cur_scopes) {
+                       const std::string& cur_layer, const std::vector<ScopeCondition>& cur_scopes,
+                       const Url& base) {
     if (depth > 8) return;
     std::string sel_clean_buf;
     if (sel_text.find("/*") != std::string_view::npos) {
@@ -1168,6 +1259,14 @@ void parse_style_block(std::string_view sel_text, const SelectorListPtr& nest, s
     if (own && nested_rules.empty()) rule.selectors = std::move(*own);
     else rule.selectors = *selectors;
     rule.declarations = parse_inline_style(flat_decls_view, /*drop_unknown=*/true);
+    if (base.valid) {
+        for (auto& d : rule.declarations) {
+            if (d.prop_id == PropId::Background || d.prop_id == PropId::BackgroundImage ||
+                d.prop_id == PropId::Content || d.prop_id == PropId::ListStyle) {
+                rewrite_css_urls(d.value, base);
+            }
+        }
+    }
     rule.order = order++;
     rule.layer = cur_layer;
     rule.scopes = cur_scopes;
@@ -1175,12 +1274,12 @@ void parse_style_block(std::string_view sel_text, const SelectorListPtr& nest, s
         sheet.rules.push_back(std::move(rule));
 
     for (const auto& nr : nested_rules)
-        parse_style_block(nr.first, selectors, nr.second, sheet, order, env, depth + 1, cur_layer, cur_scopes);
+        parse_style_block(nr.first, selectors, nr.second, sheet, order, env, depth + 1, cur_layer, cur_scopes, base);
 }
 
 void parse_rules_into(std::string_view s, Stylesheet& sheet, uint32_t& order, const MediaEnv& env,
                       int depth, const std::string& cur_layer, uint32_t& anon_layer_id,
-                      const std::vector<ScopeCondition>& cur_scopes) {
+                      const std::vector<ScopeCondition>& cur_scopes, const Url& base) {
     if (depth > 8) return;
     size_t i = 0, n = s.size();
     while (i < n) {
@@ -1222,6 +1321,82 @@ void parse_rules_into(std::string_view s, Stylesheet& sheet, uint32_t& order, co
             }
             if (s[i] == ';') {
                 ++i;
+                // CSS Cascade L5: `@import "url" [supports(...)] [media];` (valid before style rules)
+                if (depth == 0 && sheet.rules.empty() &&
+                    ascii_istarts_with(prelude, "@import") &&
+                    (prelude.size() > 7 && (is_ascii_space(prelude[7]) || prelude[7] == '"' ||
+                                            prelude[7] == '\'' || prelude[7] == '('))) {
+                    std::string_view rest = trim_view(prelude.substr(7));
+                    std::string raw_url;
+                    size_t after = std::string_view::npos;
+                    if (!rest.empty() && (rest[0] == '"' || rest[0] == '\'')) {
+                        char q = rest[0];
+                        size_t p = 1;
+                        while (p < rest.size() && rest[p] != q) {
+                            if (rest[p] == '\\' && p + 1 < rest.size()) ++p;
+                            raw_url.push_back(rest[p++]);
+                        }
+                        if (p < rest.size()) after = p + 1;
+                    } else if (ascii_istarts_with(rest, "url(")) {
+                        size_t p = 4;
+                        while (p < rest.size() && is_ascii_space(rest[p])) ++p;
+                        if (p < rest.size() && (rest[p] == '"' || rest[p] == '\'')) {
+                            char q = rest[p++];
+                            while (p < rest.size() && rest[p] != q) {
+                                if (rest[p] == '\\' && p + 1 < rest.size()) ++p;
+                                raw_url.push_back(rest[p++]);
+                            }
+                            if (p < rest.size()) ++p;
+                            while (p < rest.size() && is_ascii_space(rest[p])) ++p;
+                            if (p < rest.size() && rest[p] == ')') after = p + 1;
+                        } else {
+                            size_t close = rest.find(')', p);
+                            if (close != std::string_view::npos) {
+                                raw_url.assign(trim_view(rest.substr(p, close - p)));
+                                after = close + 1;
+                            }
+                        }
+                    }
+                    if (!raw_url.empty() && after != std::string_view::npos) {
+                        std::string_view tail = trim_view(rest.substr(after));
+                        bool cond_ok = true;
+                        // Optional `layer` / `layer(name)`
+                        if (ascii_istarts_with(tail, "layer")) {
+                            if (tail.size() == 5 || is_ascii_space(tail[5])) {
+                                tail = trim_view(tail.substr(5));
+                            } else if (tail[5] == '(') {
+                                size_t close = tail.find(')', 6);
+                                if (close != std::string_view::npos)
+                                    tail = trim_view(tail.substr(close + 1));
+                            }
+                        }
+                        // Optional `supports(...)`
+                        if (ascii_istarts_with(tail, "supports(")) {
+                            int pd = 1;
+                            size_t p = 9;
+                            while (p < tail.size() && pd > 0) {
+                                if (tail[p] == '(') ++pd;
+                                else if (tail[p] == ')') --pd;
+                                ++p;
+                            }
+                            if (pd == 0) {
+                                std::string_view sup = trim_view(tail.substr(9, p - 10));
+                                std::string wrapped;
+                                if (!sup.empty() && sup[0] != '(' && !ascii_istarts_with(sup, "not")) {
+                                    wrapped = "(" + std::string(sup) + ")";
+                                    sup = wrapped;
+                                }
+                                cond_ok = eval_supports_condition(sup);
+                                tail = trim_view(tail.substr(p));
+                            }
+                        }
+                        if (cond_ok && (tail.empty() || eval_media_query(tail, env))) {
+                            std::string resolved = resolve_css_ref(raw_url, base);
+                            if (!resolved.empty()) sheet.imports.push_back(std::move(resolved));
+                        }
+                    }
+                    continue;
+                }
                 // CSS Cascade L5: `@layer a, b, c;` statement declaration
                 if (ascii_istarts_with(prelude, "@layer") &&
                     (prelude.size() == 6 || is_ascii_space(prelude[6]))) {
@@ -1260,7 +1435,7 @@ void parse_rules_into(std::string_view s, Stylesheet& sheet, uint32_t& order, co
             std::string_view body = s.substr(body_start, (i > body_start ? i - body_start - 1 : 0));
             if (ascii_istarts_with(prelude, "@media")) {
                 if (eval_media_query(prelude.substr(6), env))
-                    parse_rules_into(body, sheet, order, env, depth + 1, cur_layer, anon_layer_id, cur_scopes);
+                    parse_rules_into(body, sheet, order, env, depth + 1, cur_layer, anon_layer_id, cur_scopes, base);
             } else if (ascii_istarts_with(prelude, "@layer") &&
                        (prelude.size() == 6 || is_ascii_space(prelude[6]))) {
                 std::string_view raw_nm = trim_view(prelude.substr(6));
@@ -1274,22 +1449,22 @@ void parse_rules_into(std::string_view s, Stylesheet& sheet, uint32_t& order, co
                     std::string full = sub_nm.empty() ? std::string{} : join_layer_name(cur_layer, sub_nm);
                     if (!full.empty()) {
                         register_layer(sheet, full);
-                        parse_rules_into(body, sheet, order, env, depth + 1, full, anon_layer_id, cur_scopes);
+                        parse_rules_into(body, sheet, order, env, depth + 1, full, anon_layer_id, cur_scopes, base);
                     }
                 }
             } else if (ascii_istarts_with(prelude, "@supports")) {
                 if (eval_supports_condition(prelude.substr(9)))
-                    parse_rules_into(body, sheet, order, env, depth + 1, cur_layer, anon_layer_id, cur_scopes);
+                    parse_rules_into(body, sheet, order, env, depth + 1, cur_layer, anon_layer_id, cur_scopes, base);
             } else if (ascii_istarts_with(prelude, "@container")) {
                 if (eval_container_query(prelude.substr(10), env))
-                    parse_rules_into(body, sheet, order, env, depth + 1, cur_layer, anon_layer_id, cur_scopes);
+                    parse_rules_into(body, sheet, order, env, depth + 1, cur_layer, anon_layer_id, cur_scopes, base);
             } else if (ascii_istarts_with(prelude, "@scope") &&
                        (prelude.size() == 6 || is_ascii_space(prelude[6]) || prelude[6] == '(')) {
                 ScopeCondition sc;
                 if (parse_scope_prelude(prelude.substr(6), sc)) {
                     std::vector<ScopeCondition> next_scopes = cur_scopes;
                     next_scopes.push_back(std::move(sc));
-                    parse_rules_into(body, sheet, order, env, depth + 1, cur_layer, anon_layer_id, next_scopes);
+                    parse_rules_into(body, sheet, order, env, depth + 1, cur_layer, anon_layer_id, next_scopes, base);
                 }
             } else if (ascii_istarts_with(prelude, "@property") &&
                        (prelude.size() == 9 || is_ascii_space(prelude[9]))) {
@@ -1380,8 +1555,9 @@ void parse_rules_into(std::string_view s, Stylesheet& sheet, uint32_t& order, co
                     } else if (d.property == "font-style") {
                         ff.italic = ascii_ieq(d.value, "italic") || ascii_ieq(d.value, "oblique");
                     } else if (d.property == "src") {
-                        size_t u = d.value.find("url(");
-                        while (u != std::string::npos) {
+                        size_t u = find_url_fn_ci(d.value, 0);
+                        int best_rank = 0; // 0=none, 1=fallback, 2=woff/ttf/otf, 3=woff2
+                        while (u != std::string_view::npos) {
                             size_t c = d.value.find(')', u + 4);
                             if (c == std::string::npos) break;
                             std::string_view raw = trim_view(std::string_view(d.value).substr(u + 4, c - u - 4));
@@ -1391,18 +1567,32 @@ void parse_rules_into(std::string_view s, Stylesheet& sheet, uint32_t& order, co
                             size_t comma = d.value.find(',', c + 1);
                             std::string tail = ascii_lower(std::string_view(d.value).substr(
                                 c + 1, (comma == std::string::npos ? d.value.size() : comma) - (c + 1)));
-                            // Accept and prefer WOFF2, TTF, OTF, and WOFF1 web font sources
-                            bool preferred = (low.find(".woff2") != std::string::npos ||
-                                              tail.find("woff2") != std::string::npos ||
-                                              low.find(".ttf") != std::string::npos ||
-                                              low.find(".otf") != std::string::npos ||
-                                              low.find(".woff") != std::string::npos ||
-                                              tail.find("truetype") != std::string::npos ||
-                                              tail.find("opentype") != std::string::npos ||
-                                              tail.find("woff") != std::string::npos);
-                            if (ff.src_url.empty() || preferred) ff.src_url = std::string(raw);
-                            if (preferred) break;
-                            u = d.value.find("url(", c + 1);
+                            // Reject unsupported legacy formats (embedded-opentype .eot, SVG fonts);
+                            // prefer WOFF2 > TTF/OTF/WOFF1.
+                            bool unsupported = (low.find(".eot") != std::string::npos ||
+                                                tail.find("embedded-opentype") != std::string::npos ||
+                                                low.find(".svg") != std::string::npos ||
+                                                tail.find("svg") != std::string::npos);
+                            int rank = 0;
+                            if (!unsupported) {
+                                if (low.find(".woff2") != std::string::npos || tail.find("woff2") != std::string::npos)
+                                    rank = 3;
+                                else if (low.find(".ttf") != std::string::npos ||
+                                         low.find(".otf") != std::string::npos ||
+                                         low.find(".woff") != std::string::npos ||
+                                         tail.find("truetype") != std::string::npos ||
+                                         tail.find("opentype") != std::string::npos ||
+                                         tail.find("woff") != std::string::npos)
+                                    rank = 2;
+                                else
+                                    rank = 1;
+                            }
+                            if (rank > best_rank) {
+                                best_rank = rank;
+                                ff.src_url = resolve_css_ref(raw, base);
+                            }
+                            if (best_rank == 3) break;
+                            u = find_url_fn_ci(d.value, c + 1);
                         }
                     }
                 }
@@ -1447,7 +1637,7 @@ void parse_rules_into(std::string_view s, Stylesheet& sheet, uint32_t& order, co
             else if (c == '}') --bd;
         }
         std::string_view decl_text = s.substr(body_start, (i > body_start ? i - body_start - 1 : 0));
-        parse_style_block(sel_text, nullptr, decl_text, sheet, order, env, depth, cur_layer, cur_scopes);
+        parse_style_block(sel_text, nullptr, decl_text, sheet, order, env, depth, cur_layer, cur_scopes, base);
     }
 }
 
@@ -2453,9 +2643,10 @@ std::vector<Declaration> parse_inline_style(std::string_view decls, bool drop_un
     return out;
 }
 
-Stylesheet parse_css(std::string_view css, const MediaEnv& env) {
+Stylesheet parse_css(std::string_view css, const MediaEnv& env, std::string_view base_url) {
     Stylesheet sheet;
     sheet.sheet_id = g_next_sheet_id.fetch_add(1, std::memory_order_relaxed);
+    sheet.base_url.assign(base_url.data(), base_url.size());
     if (!css.empty()) {
         uint64_t h = 14695981039346656037ULL;
         for (unsigned char c : css) {
@@ -2464,15 +2655,16 @@ Stylesheet parse_css(std::string_view css, const MediaEnv& env) {
         }
         sheet.source_hash = h ? h : 1ULL;
     }
+    const Url base = base_url.empty() ? Url{} : Url::parse(base_url);
     uint32_t order = 0;
     uint32_t anon_layer_id = 0;
     std::vector<ScopeCondition> scopes;
-    parse_rules_into(css, sheet, order, env, 0, {}, anon_layer_id, scopes);
+    parse_rules_into(css, sheet, order, env, 0, {}, anon_layer_id, scopes, base);
     return sheet;
 }
 
-Stylesheet parse_css(std::string_view css, float viewport_w, float viewport_h) {
-    return parse_css(css, MediaEnv{viewport_w, viewport_h, 1.0f, false});
+Stylesheet parse_css(std::string_view css, float viewport_w, float viewport_h, std::string_view base_url) {
+    return parse_css(css, MediaEnv{viewport_w, viewport_h, 1.0f, false}, base_url);
 }
 
 bool matches_selector(const Node* node, const ComplexSelector& sel, std::string_view doc_hash) {
