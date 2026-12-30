@@ -716,6 +716,10 @@ bool Browser::navigate(std::string_view url_str, bool push_history) {
     for (const auto& h : res.headers) {
         if (ascii_ieq(h.first, "content-disposition") &&
             ascii_lower(h.second).find("attachment") != std::string::npos) {
+            if (!res.error.empty()) {
+                _status_text = "Download failed: " + res.error;
+                return false;
+            }
             std::string fname = extract_disposition_filename(h.second);
             if (fname.empty()) fname = sanitize_filename(final_u.path);
             return save_downloaded_bytes(final_u.str(), fname, res.body);
@@ -984,7 +988,7 @@ bool Browser::load_html(std::string_view html, const Url& base_url) {
                 std::fprintf(stderr, "[SENTRY] %s\n", req.body.substr(0, 2000).c_str());
             }
         }
-        if (!res.error.empty() && res.status == 0) return false;
+        if (!res.error.empty()) return false; // network error, also for an incomplete body
         out_res.status = res.status;
         out_res.status_text = (res.status >= 200 && res.status < 300) ? "OK" : "";
         out_res.final_url = res.final_url.valid ? res.final_url.str() : u.str();

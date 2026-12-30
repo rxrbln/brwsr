@@ -30,6 +30,8 @@
 
 namespace brwsr {
 
+struct H2ExchangeResult;
+
 // Parse RFC 7231 / RFC 6265 HTTP-date (IMF-fixdate, RFC 850, ANSI asctime) into Unix epoch seconds.
 bool parse_http_date(std::string_view date_str, int64_t& out_epoch);
 
@@ -51,6 +53,8 @@ enum class HttpPriority : uint8_t {
     Idle   = 6, // Prefetch / speculative       -> u=6, i
 };
 
+using HttpHeaderList = std::vector<std::pair<std::string, std::string>>;
+
 struct HttpRequest {
     Url url;
     std::string method = "GET";
@@ -63,7 +67,8 @@ struct HttpRequest {
 struct HttpResponse {
     int status = 0;
     Url final_url;
-    std::unordered_map<std::string, std::string> headers;
+    std::unordered_map<std::string, std::string> headers; // repeated fields combined; no Set-Cookie
+    std::vector<std::string> set_cookies;
     std::vector<uint8_t> body;
     std::string content_type;
     std::string error;
@@ -203,6 +208,12 @@ public:
     void set_h3_probe_enabled(bool enabled);
     bool h3_probe_enabled() const;
 
+    // Request headers as sent over HTTP/1, and their HTTP/2 form.
+    HttpHeaderList build_request_headers(const Url& url, std::string_view method, const HttpHeaderList* extra,
+                                         size_t body_len, bool xhr, bool send_cookies, bool is_same_site, bool stream);
+    static HttpHeaderList to_h2_headers(HttpHeaderList headers, const Url& url, std::string_view method,
+                                        bool xhr, HttpPriority priority);
+
     void set_user_agent(std::string ua) { _user_agent = std::move(ua); }
     const std::string& user_agent() const { return _user_agent; }
 
@@ -314,6 +325,12 @@ private:
                                  bool is_same_site,
                                  const CancelToken& cancel,
                                  HttpPriority priority = HttpPriority::Normal);
+    bool absorb_response_headers(const Url& url, const HttpHeaderList& fields, bool store_cookies,
+                                 std::unordered_map<std::string, std::string>& headers,
+                                 std::vector<std::string>* set_cookies);
+    HttpResponse finish_response(const Url& url, int status, const HttpHeaderList& fields,
+                                 std::vector<uint8_t> body, bool store_cookies, std::string error);
+    HttpResponse finish_h2_response(const Url& url, std::string_view method, H2ExchangeResult& x, bool store_cookies);
     HttpResponse fetch_file(const Url& url);
     HttpResponse fetch_data(const Url& url);
     HttpResponse fetch_about(const Url& url);

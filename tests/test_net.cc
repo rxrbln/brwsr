@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "test_dir.h"
+#include "browser/browser.h"
 #include "net/http.h"
 #include "net/public_suffix.h"
 #include "net/security.h"
@@ -59,6 +60,7 @@ public:
     std::string url(const std::string& path, const char* host = "127.0.0.1") const {
         return "http://" + std::string(host) + ":" + std::to_string(_port) + path;
     }
+    int connections() const { return _accepted; }
     // Requests seen so far whose first line starts with `prefix`
     std::vector<std::string> requests(const std::string& prefix = {}) {
         std::lock_guard<std::mutex> lk(_mu);
@@ -74,10 +76,17 @@ private:
             pollfd p{_fd, POLLIN, 0};
             if (::poll(&p, 1, 20) <= 0) continue;
             const int c = ::accept(_fd, nullptr, nullptr);
-            if (c >= 0) _conns.emplace_back([this, c]() { serve(c); });
+            if (c < 0) continue;
+            ++_accepted;
+            _conns.emplace_back([this, c]() {
+                while (serve(c)) {}
+                ::close(c);
+            });
         }
     }
-    void serve(int c) {
+    // True if the response asked (X-Keep) to leave the connection open for another request
+    bool serve(int c) {
+        bool keep = false;
         std::string req;
         char buf[16384];
         size_t want = std::string::npos;
@@ -99,6 +108,7 @@ private:
                 _log.push_back(req);
             }
             const std::string resp = _handler(req);
+            keep = resp.find("X-Keep: 1\r\n") != std::string::npos;
             for (size_t off = 0; off < resp.size();) {
                 const ssize_t n = ::send(c, resp.data() + off, resp.size() - off, MSG_NOSIGNAL);
                 if (n <= 0) break;
@@ -110,13 +120,14 @@ private:
             ::shutdown(c, SHUT_WR);
             ::usleep(50000);
         }
-        ::close(c);
+        return keep;
     }
 
     Handler _handler;
     int _fd = -1;
     uint16_t _port = 0;
     std::atomic<bool> _stop{false};
+    std::atomic<int> _accepted{0};
     std::thread _thread;
     std::vector<std::thread> _conns;
     std::mutex _mu;
@@ -244,6 +255,162 @@ void test_cookie_limits() {
     l.set_cookies_path({});
 }
 
+// Raw responses by request path, for tests of message framing
+class RawServer : public TestServer {
+public:
+    explicit RawServer(std::vector<std::pair<std::string, std::string>> pages)
+        : TestServer([pages = std::move(pages)](const std::string& req) {
+              for (const auto& p : pages)
+                  if (has(req, " " + p.first + " HTTP/1.1\r\n")) return p.second;
+              return http_ok("", {}, "404 Not Found");
+          }) {}
+};
+
+void test_response_framing() {
+    const std::string cc = "Cache-Control: max-age=600\r\nContent-Type: text/plain\r\n";
+    const std::string gz_junk = "\x1f\x8b\x08 not really gzip data";
+    RawServer srv({
+        {"/ok", http_ok("complete", cc)},
+        {"/short", "HTTP/1.1 200 OK\r\nContent-Length: 100\r\n" + cc + "\r\npartial"},
+        {"/nochunk", "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n" + cc + "\r\n7\r\npartial\r\n"},
+        {"/badchunk", "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n" + cc + "\r\n7zz\r\npartial\r\n0\r\n\r\n"},
+        {"/chunked", "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3;ext=1\r\nabc\r\n2 \r\nde\r\n0\r\nX: y\r\n\r\n"},
+        {"/eof", "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\r\nuntil close"},
+        {"/clmix", "HTTP/1.1 200 OK\r\nContent-Length: 3\r\nContent-Length: 5\r\n\r\nabcde"},
+        {"/clsame", "HTTP/1.1 200 OK\r\nContent-Length: 3, 3\r\nContent-Length: 3\r\n\r\nabc"},
+        {"/te", "HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip, chunked\r\n\r\n0\r\n\r\n"},
+        {"/gz", http_ok(gz_junk, "Content-Encoding: gzip\r\n" + cc)},
+        {"/odd", http_ok("plain", "Content-Encoding: x-unknown\r\n")},
+        {"/hints", "HTTP/1.1 103 Early Hints\r\nLink: </a.css>; rel=preload\r\nSet-Cookie: early=1\r\n\r\n"
+                   "HTTP/1.1 100 Continue\r\n\r\n" + http_ok("final", "X-Final: 1\r\n")},
+        {"/switch", "HTTP/1.1 101 Switching Protocols\r\nUpgrade: x\r\n\r\nraw"},
+        {"/notHttp", "SSH-2.0-server\r\n\r\n"},
+        {"/bigHead", "HTTP/1.1 200 OK\r\nX: " + std::string(300000, 'h') + "\r\nContent-Length: 0\r\n\r\n"},
+        {"/bigBody", "HTTP/1.1 200 OK\r\nContent-Length: 99999999999999\r\n\r\nx"},
+        {"/fold", "HTTP/1.1 200 OK\r\nX-A: one\r\n  two\r\nBad Name: x\r\n y\r\nContent-Length: 0\r\n\r\n"},
+        {"/multi", http_ok("m", "Vary: Origin\r\nVary: Accept\r\nCache-Control: no-store\r\nCache-Control: private\r\n"
+                                "ETag: \"1\"\r\nETag: \"2\"\r\nContent-Type: text/html\r\nContent-Type: text/plain\r\n"
+                                "Content-Security-Policy: a\r\nContent-Security-Policy: b\r\n"
+                                "Set-Cookie: c1=1\r\nSet-Cookie: c2=2\r\n")},
+        {"/loc2", "HTTP/1.1 302 Found\r\nLocation: /ok\r\nLocation: /eof\r\nContent-Length: 0\r\n\r\n"},
+        {"/events", "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n"
+                    "9\r\ndata: 1\n\n\r\n"},
+    });
+    auto get = [&](const char* path) {
+        HttpClient c;
+        return c.fetch(srv.url(path));
+    };
+    auto stream = [&](const char* path) {
+        HttpClient c;
+        return c.fetch_stream(Url::parse(srv.url(path)), {}, {});
+    };
+
+    // A complete response is cached, an incomplete one fails every time and is fetched again
+    HttpClient cache;
+    for (int i = 0; i < 2; ++i) {
+        CHECK(cache.fetch_shared(Url::parse(srv.url("/ok")))->ok());
+        for (const char* bad : {"/short", "/nochunk", "/badchunk", "/gz"})
+            CHECK(!cache.fetch_shared(Url::parse(srv.url(bad)))->ok());
+    }
+    CHECK(srv.requests("GET /ok ").size() == 1);
+    for (const char* bad : {"GET /short ", "GET /nochunk ", "GET /badchunk ", "GET /gz "})
+        CHECK(srv.requests(bad).size() == 2);
+    auto batch = cache.fetch_batch_shared({Url::parse(srv.url("/short")), Url::parse(srv.url("/nochunk"))});
+    for (const auto& kv : batch) CHECK(kv.second && !kv.second->ok());
+
+    CHECK(get("/short").body_text() == "partial"); // still there for a document to render
+    CHECK(get("/chunked").ok() && get("/chunked").body_text() == "abcde");
+    CHECK(get("/eof").ok() && get("/eof").body_text() == "until close");
+    CHECK(!get("/clmix").ok());
+    CHECK(get("/clsame").ok() && get("/clsame").body_text() == "abc");
+    CHECK(!get("/te").ok());
+    const HttpResponse gz = get("/gz");
+    CHECK(!gz.error.empty() && gz.body.empty());
+    CHECK(get("/odd").ok() && get("/odd").body_text() == "plain");
+    CHECK(get("/events").ok() && get("/events").body_text() == "data: 1\n\n");
+
+    HttpClient hints;
+    const HttpResponse h = hints.fetch(srv.url("/hints"));
+    CHECK(h.status == 200 && h.body_text() == "final" && h.headers.count("x-final") && !h.headers.count("link"));
+    CHECK(hints.cookie_count() == 0);
+    CHECK(get("/switch").status == 0 && !get("/switch").error.empty());
+    CHECK(!get("/notHttp").error.empty());
+    CHECK(has(get("/bigHead").error, "headers too large"));
+    CHECK(has(get("/bigBody").error, "body too large"));
+    CHECK(get("/fold").headers["x-a"] == "one two" && get("/fold").headers.size() == 2);
+
+    HttpClient mc;
+    HttpResponse m = mc.fetch(srv.url("/multi"));
+    CHECK(m.headers["vary"] == "Origin, Accept" && m.headers["cache-control"] == "no-store, private");
+    CHECK(m.headers["content-security-policy"] == "a, b" && m.headers["etag"] == "\"1\"");
+    CHECK(m.content_type == "text/plain");
+    CHECK(m.headers.count("set-cookie") == 0 && m.set_cookies.size() == 2 && mc.cookie_count() == 2);
+    CHECK(!get("/loc2").error.empty());
+
+    // Only a response with a known end leaves its connection usable for the next request
+    const std::string keep = "HTTP/1.1 200 OK\r\nX-Keep: 1\r\nCache-Control: no-store\r\n";
+    RawServer ka({
+        {"/len", keep + "Content-Length: 2\r\n\r\nok"},
+        {"/chunk", "HTTP/1.1 103 Early Hints\r\n\r\n" + keep + "Transfer-Encoding: chunked\r\n\r\n2\r\nok\r\n0\r\n\r\n"},
+        {"/none", "HTTP/1.1 204 No Content\r\nX-Keep: 1\r\n\r\n"},
+        {"/extra", keep + "Content-Length: 2\r\n\r\nokHTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nevil"},
+        {"/both", keep + "Content-Length: 9\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nok\r\n0\r\n\r\n"},
+    });
+    HttpClient kc;
+    for (int i = 0; i < 2; ++i) {
+        CHECK(kc.fetch(ka.url("/len")).body_text() == "ok");
+        CHECK(kc.fetch(ka.url("/chunk")).body_text() == "ok");
+        CHECK(kc.fetch(ka.url("/none")).status == 204);
+        CHECK(kc.fetch_stream(Url::parse(ka.url("/chunk")), {}, {}).bytes_received == 2);
+    }
+    CHECK(ka.connections() == 1);
+    CHECK(kc.fetch(ka.url("/extra")).body_text() == "ok" && kc.fetch(ka.url("/len")).body_text() == "ok");
+    CHECK(ka.connections() == 2);
+    CHECK(kc.fetch(ka.url("/both")).body_text() == "ok" && kc.fetch(ka.url("/len")).body_text() == "ok");
+    CHECK(ka.connections() == 3);
+
+    // Scripts see a network error, not a short body
+    Browser b(800, 600, true);
+    CHECK(b.navigate(srv.url("/ok")));
+    std::string seen;
+    b.js_engine().eval("var x = new XMLHttpRequest(); x.open('GET', '/short', false);"
+                       "try { x.send(); } catch (e) {} String(x.status) + x.responseText", &seen);
+    CHECK(seen == "0");
+
+    CHECK(stream("/ok").ok() && stream("/ok").bytes_received == 8);
+    CHECK(stream("/chunked").ok() && stream("/chunked").bytes_received == 5);
+    CHECK(stream("/hints").ok() && stream("/hints").bytes_received == 5);
+    for (const char* bad : {"/short", "/nochunk", "/badchunk", "/clmix", "/switch", "/bigHead", "/loc2"})
+        CHECK(!stream(bad).error.empty());
+}
+
+void test_request_headers() {
+    TestServer srv([](const std::string&) { return http_ok("x"); });
+    HttpClient c;
+    HttpRequest req;
+    req.url = Url::parse(srv.url("/h"));
+    req.headers = {{"X-Good", "1"}, {"X-Bad", "a\r\nInjected: 1"}, {"Bad Name", "1"}, {"Host", "evil"},
+                   {"Transfer-Encoding", "chunked"}, {"Accept", "x/y"}};
+    req.xhr = true;
+    c.send(req);
+    const std::string got = srv.requests().back();
+    CHECK(has(got, "X-Good: 1\r\n") && has(got, "Accept: x/y\r\n") && !has(got, "*/*"));
+    CHECK(!has(got, "Injected") && !has(got, "Bad Name") && !has(got, "evil") && !has(got, "chunked"));
+    CHECK(!has(got, "X-Requested-With"));
+
+    // HTTP/2 uses the same validated list, in lower case and without connection-level fields
+    const auto h2 = HttpClient::to_h2_headers(c.build_request_headers(req.url, "POST", &req.headers, 3, true, true, true, false),
+                                              req.url, "POST", true, HttpPriority::Normal);
+    size_t good = 0;
+    for (const auto& kv : h2) {
+        CHECK(kv.first == "x-good" || (kv.first != "injected" && kv.first != "x-bad" && kv.first != "bad name" &&
+                                       kv.first != "host" && kv.first != "transfer-encoding" &&
+                                       kv.first != "content-length" && kv.first != "x-requested-with"));
+        if (kv.first == "x-good" || (kv.first == "accept" && kv.second == "x/y") || kv.first == ":authority") ++good;
+    }
+    CHECK(good == 3 && h2[0].first == ":method" && h2[0].second == "POST");
+}
+
 void test_csp_and_sri() {
     const std::string page = "https://site.example";
     // Every policy counts, whether combined in one field or delivered separately
@@ -299,6 +466,8 @@ void run_net_tests() {
     test_cookie_domains();
     test_cookie_limits();
     test_no_sigpipe();
+    test_response_framing();
+    test_request_headers();
     test_csp_and_sri();
     std::printf("net tests: %d passed, %d failed\n", g_net_pass, g_net_fail);
     std::fflush(stdout);

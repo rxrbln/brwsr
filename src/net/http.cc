@@ -75,9 +75,19 @@ bool decode_base64(std::string_view in, std::vector<uint8_t>& out) {
 
 // Dynamic decompression bomb guard: generous minimum for small inputs (32 MiB),
 // max 256x expansion ratio for larger inputs, clamped to physical RAM / 2 when known.
+// Resource budget for the head(s) of one response, all interim responses included.
+constexpr size_t kMaxResponseHeadBytes = 256u << 10;
+constexpr size_t kHardCeil = 512u << 20; // 512 MiB sanity ceiling for single in-memory HTTP response
+
+// Largest body fetch() buffers; bigger resources are streamed by fetch_stream().
+size_t max_buffered_body_bytes() {
+    const uint64_t phys_ram = MemoryProfile::detect_total_ram_bytes();
+    if (phys_ram == 0) return kHardCeil;
+    return static_cast<size_t>(std::min<uint64_t>(kHardCeil, std::max<uint64_t>(16ull << 20, phys_ram / 2ull)));
+}
+
 size_t compute_max_decompressed_size(size_t compressed_len) {
     constexpr size_t kMinBudget = 32u << 20;  // 32 MiB for small legitimate highly-compressible inputs
-    constexpr size_t kHardCeil  = 512u << 20; // 512 MiB sanity ceiling for single in-memory HTTP response
     size_t ratio_cap = (compressed_len <= SIZE_MAX / 256u) ? (compressed_len * 256u) : SIZE_MAX;
     size_t limit = std::max(kMinBudget, ratio_cap);
     if (limit > kHardCeil) limit = kHardCeil;
@@ -482,60 +492,17 @@ std::vector<std::string> parse_content_encodings(std::string_view content_encodi
     return tokens;
 }
 
-// Decompress directly from a raw span (e.g. HTTP/1.1 receive buffer) without copying compressed bytes first.
-// Returns true if at least one encoding was applied and wrote into `out`.
-bool decompress_body_from_span(std::string_view content_encoding, const uint8_t* src, size_t src_len,
-                               std::vector<uint8_t>& out) {
-    if (content_encoding.empty() || !src || src_len == 0) return false;
-    auto tokens = parse_content_encodings(content_encoding);
-    if (tokens.empty() || tokens.size() > 4) return false;
-
-    std::vector<uint8_t> cur;
-    auto it = tokens.rbegin();
-    if (!decompress_single_encoding(*it, src, src_len, cur)) return false;
-    ++it;
-    for (; it != tokens.rend(); ++it) {
-        std::vector<uint8_t> next;
-        if (!decompress_single_encoding(*it, cur.data(), cur.size(), next)) break;
-        cur = std::move(next);
-    }
-    out = std::move(cur);
-    return true;
-}
-
-void decompress_body(std::string_view content_encoding, std::vector<uint8_t>& body) {
-    if (content_encoding.empty() || body.empty()) return;
-    auto tokens = parse_content_encodings(content_encoding);
-    if (tokens.empty() || tokens.size() > 4) return;
+// Decodes in place. Unknown codings leave the body as received; false if a known coding fails to decode.
+bool decompress_body(std::string_view content_encoding, std::vector<uint8_t>& body) {
+    if (content_encoding.empty() || body.empty()) return true;
+    const auto tokens = parse_content_encodings(content_encoding);
+    for (const auto& t : tokens)
+        if (t != "br" && t != "gzip" && t != "x-gzip" && t != "deflate" && t != "zstd") return true;
+    if (tokens.size() > 4) return false;
     for (auto it = tokens.rbegin(); it != tokens.rend(); ++it) {
         std::vector<uint8_t> uncomp;
-        if (!decompress_single_encoding(*it, body.data(), body.size(), uncomp)) break;
+        if (!decompress_single_encoding(*it, body.data(), body.size(), uncomp)) return false;
         body = std::move(uncomp);
-    }
-}
-
-bool decode_chunked(const uint8_t* src, size_t len, std::vector<uint8_t>& out) {
-    size_t pos = 0;
-    while (pos < len) {
-        size_t line_end = pos;
-        while (line_end + 1 < len && !(src[line_end] == '\r' && src[line_end + 1] == '\n')) ++line_end;
-        if (line_end + 1 >= len) break;
-        uint64_t chunk_sz = 0;
-        bool any = false;
-        for (size_t i = pos; i < line_end && src[i] != ';'; ++i) {
-            int hv = hex_val(static_cast<char>(src[i]));
-            if (hv >= 0) {
-                if (chunk_sz > (UINT64_MAX >> 4)) return false;
-                chunk_sz = (chunk_sz << 4) | static_cast<uint64_t>(hv);
-                any = true;
-            }
-        }
-        pos = line_end + 2;
-        if (!any || chunk_sz == 0) break;
-        size_t take = (chunk_sz > static_cast<uint64_t>(len - pos)) ? (len - pos) : static_cast<size_t>(chunk_sz);
-        out.insert(out.end(), src + pos, src + pos + take);
-        pos += take;
-        if (pos + 2 <= len && src[pos] == '\r' && src[pos + 1] == '\n') pos += 2;
     }
     return true;
 }
@@ -561,59 +528,23 @@ std::string guess_mime(std::string_view path) {
     return "text/plain; charset=utf-8";
 }
 
-// Incremental O(N) chunked transfer-encoding completion checker with 64-bit overflow guards.
-struct ChunkScanState {
-    size_t pos = 0;
-    bool complete = false;
-    bool error = false;
-};
-
-bool advance_chunked_complete(const uint8_t* src, size_t len, ChunkScanState& st) {
-    while (!st.complete && !st.error && st.pos < len) {
-        size_t line_end = st.pos;
-        while (line_end + 1 < len && !(src[line_end] == '\r' && src[line_end + 1] == '\n')) ++line_end;
-        if (line_end + 1 >= len) return false;
-        uint64_t chunk_sz = 0;
-        bool any = false;
-        for (size_t i = st.pos; i < line_end && src[i] != ';'; ++i) {
-            int hv = hex_val(static_cast<char>(src[i]));
-            if (hv >= 0) {
-                if (chunk_sz > (static_cast<uint64_t>(SIZE_MAX) >> 4)) { st.error = true; return false; }
-                chunk_sz = (chunk_sz << 4) | static_cast<uint64_t>(hv);
-                any = true;
-            }
-        }
-        if (!any) { st.error = true; return false; }
-        size_t body_pos = line_end + 2;
-        if (chunk_sz == 0) {
-            if (body_pos + 2 <= len && src[body_pos] == '\r' && src[body_pos + 1] == '\n') {
-                st.pos = body_pos + 2;
-                st.complete = true;
-                return true;
-            }
-            for (size_t i = body_pos; i + 3 < len; ++i) {
-                if (src[i] == '\r' && src[i + 1] == '\n' && src[i + 2] == '\r' && src[i + 3] == '\n') {
-                    st.pos = i + 4;
-                    st.complete = true;
-                    return true;
-                }
-            }
-            return false;
-        }
-        if (chunk_sz > static_cast<uint64_t>(len - body_pos)) return false;
-        size_t after = body_pos + static_cast<size_t>(chunk_sz);
-        if (after + 2 > len) return false;
-        st.pos = after + 2;
-    }
-    return st.complete;
-}
-
 // Streaming chunked Transfer-Encoding decoder (zero full-body RAM buffering).
 struct ChunkedStreamDecoder {
     enum class State : uint8_t { SizeLine, Data, DataCr, DataLf, Trailers, Done, Error };
     State state = State::SizeLine;
     std::string line_buf;
     uint64_t remaining = 0;
+    size_t consumed = 0; // bytes of the last feed() that belong to this body
+
+    static bool parse_size(std::string_view line, uint64_t& sz) {
+        size_t k = 0;
+        for (sz = 0; k < line.size() && hex_val(line[k]) >= 0; ++k) {
+            if (sz > (UINT64_MAX >> 4)) return false;
+            sz = (sz << 4) | static_cast<uint64_t>(hex_val(line[k]));
+        }
+        const std::string_view rest = trim_view(line.substr(k));
+        return k > 0 && (rest.empty() || rest.front() == ';');
+    }
 
     bool feed(const uint8_t* data, size_t len, const HttpChunkCallback& on_chunk,
               bool& out_aborted, uint64_t& out_bytes) {
@@ -625,17 +556,11 @@ struct ChunkedStreamDecoder {
                 if (line_buf.size() > 4096) { state = State::Error; return false; }
                 if (line_buf.size() >= 2 && line_buf[line_buf.size() - 2] == '\r' && line_buf.back() == '\n') {
                     uint64_t sz = 0;
-                    bool any = false;
-                    for (size_t k = 0; k + 2 < line_buf.size() && line_buf[k] != ';'; ++k) {
-                        int hv = hex_val(line_buf[k]);
-                        if (hv >= 0) {
-                            if (sz > (UINT64_MAX >> 4)) { state = State::Error; return false; }
-                            sz = (sz << 4) | static_cast<uint64_t>(hv);
-                            any = true;
-                        }
+                    if (!parse_size(std::string_view(line_buf).substr(0, line_buf.size() - 2), sz)) {
+                        state = State::Error;
+                        return false;
                     }
                     line_buf.clear();
-                    if (!any) { state = State::Error; return false; }
                     if (sz == 0) {
                         state = State::Trailers;
                     } else {
@@ -681,6 +606,7 @@ struct ChunkedStreamDecoder {
                 }
             }
         }
+        consumed = i;
         return state != State::Error;
     }
 };
@@ -703,6 +629,251 @@ bool has_ctl_chars(std::string_view s) {
         if (u < 0x20 || u == 0x7F) return true;
     }
     return false;
+}
+
+bool is_redirect_status(int status) {
+    return status == 301 || status == 302 || status == 303 || status == 307 || status == 308;
+}
+
+template <class F> void for_each_list_item(std::string_view list, F&& fn) {
+    for (size_t pos = 0; pos <= list.size();) {
+        const size_t comma = std::min(list.find(',', pos), list.size());
+        const std::string_view item = trim_view(list.substr(pos, comma - pos));
+        if (!item.empty()) fn(item);
+        pos = comma + 1;
+    }
+}
+
+bool parse_i64(std::string_view s, int64_t& out);
+
+// Content-Length of possibly repeated fields: -1 if absent or not a number, false if they contradict.
+bool parse_content_length(const H2HeaderList& fields, int64_t& out) {
+    out = -1;
+    bool seen = false, conflict = false;
+    for (const auto& f : fields) {
+        if (!ascii_ieq(f.first, "content-length")) continue;
+        for_each_list_item(f.second, [&](std::string_view item) {
+            int64_t v = -1;
+            const bool digits = item.find_first_not_of("0123456789") == std::string_view::npos;
+            if (!digits || !parse_i64(item, v)) v = -1;
+            if (seen && v != out) conflict = true;
+            seen = true;
+            out = v;
+        });
+    }
+    return !conflict;
+}
+
+// RFC 9110 §5.3: repeated fields form one list; single-valued fields keep one value.
+bool add_response_header(std::unordered_map<std::string, std::string>& headers, const std::string& name,
+                         const std::string& value) {
+    static constexpr std::string_view kSingle[] = {
+        "age", "content-disposition", "content-length", "content-location", "content-range", "date", "etag",
+        "expires", "last-modified", "refresh", "retry-after", "server", "sourcemap", "strict-transport-security"};
+    auto it = headers.find(name);
+    if (it == headers.end()) {
+        headers.emplace(name, value);
+        return true;
+    }
+    if (name == "location") return it->second == value;
+    if (name == "content-type") {
+        if (value.find('/') != std::string::npos) it->second = value;
+    } else if (std::find(std::begin(kSingle), std::end(kSingle), name) == std::end(kSingle)) {
+        it->second += ", " + value;
+    }
+    return true;
+}
+
+struct H1Head {
+    int status = 0;
+    bool chunked = false;
+    bool close = false;
+    int64_t length = -1;
+    H2HeaderList fields; // lower-case names in wire order
+};
+
+// Incremental parser for the head of the final response; interim 1xx heads are skipped (RFC 9110 §15.2).
+struct H1HeadReader {
+    H1Head head;
+    std::string error;
+    size_t pos = 0; // once done: offset of the body
+    size_t scan = 0;
+
+    // True when done, successfully or with `error` set.
+    bool feed(const std::vector<uint8_t>& buf) {
+        for (;;) {
+            size_t end = std::string::npos;
+            for (size_t i = std::max(scan, pos); i < buf.size(); ++i) {
+                if (buf[i] != '\n') continue;
+                const size_t k = i + 1 + (i + 1 < buf.size() && buf[i + 1] == '\r' ? 1 : 0);
+                if (k < buf.size() && buf[k] == '\n') { end = k + 1; break; }
+            }
+            if ((end == std::string::npos ? buf.size() : end) > kMaxResponseHeadBytes) {
+                error = "HTTP response headers too large";
+                return true;
+            }
+            if (end == std::string::npos) {
+                scan = buf.size() > 2 ? buf.size() - 2 : 0;
+                return false;
+            }
+            if (!parse(std::string_view(reinterpret_cast<const char*>(buf.data()) + pos, end - pos))) return true;
+            pos = scan = end;
+            if (head.status == 101) {
+                error = "Unexpected protocol switch";
+                return true;
+            }
+            if (head.status >= 200) return true;
+        }
+    }
+
+    bool fail(const char* msg) {
+        error = msg;
+        return false;
+    }
+
+    bool parse(std::string_view text) {
+        head = {};
+        bool first = true, http10 = false, keep_last = false;
+        while (!text.empty()) {
+            const size_t nl = text.find('\n');
+            std::string_view line = text.substr(0, nl);
+            text.remove_prefix(nl + 1);
+            if (!line.empty() && line.back() == '\r') line.remove_suffix(1);
+            if (line.empty()) continue;
+            if (line.find('\0') != std::string_view::npos || line.find('\r') != std::string_view::npos)
+                return fail("Malformed HTTP response");
+            if (first) {
+                first = false;
+                const size_t sp = line.find(' ');
+                if (!ascii_istarts_with(line, "HTTP/") || sp == std::string_view::npos)
+                    return fail("Malformed HTTP response");
+                http10 = line.substr(5, sp - 5) == "1.0";
+                line = trim_view(line.substr(sp));
+                if (!parse_int(line.substr(0, line.find(' ')), head.status) || head.status < 100 || head.status > 999)
+                    return fail("Malformed HTTP response");
+                continue;
+            }
+            if (line.front() == ' ' || line.front() == '\t') { // obs-fold
+                if (keep_last) head.fields.back().second += " " + trim(line);
+                continue;
+            }
+            const size_t colon = line.find(':');
+            const std::string_view name = trim_view(line.substr(0, colon));
+            keep_last = colon != std::string_view::npos && is_valid_http_token(name);
+            if (keep_last) head.fields.emplace_back(ascii_lower(name), trim(line.substr(colon + 1)));
+        }
+
+        bool keep_alive = false, unknown_coding = false;
+        for (const auto& f : head.fields) {
+            if (f.first == "connection") {
+                for_each_list_item(f.second, [&](std::string_view t) {
+                    if (ascii_ieq(t, "close")) head.close = true;
+                    else if (ascii_ieq(t, "keep-alive")) keep_alive = true;
+                });
+            } else if (f.first == "transfer-encoding") {
+                for_each_list_item(f.second, [&](std::string_view t) {
+                    if (head.chunked || !(ascii_ieq(t, "chunked") || ascii_ieq(t, "identity"))) unknown_coding = true;
+                    if (ascii_ieq(t, "chunked")) head.chunked = true;
+                });
+            }
+        }
+        if (unknown_coding) return fail("Unsupported transfer coding");
+        if (http10 && !keep_alive) head.close = true;
+        if (!parse_content_length(head.fields, head.length)) return fail("Conflicting Content-Length");
+        if (head.chunked && head.length >= 0) { // RFC 9112 §6.3: chunked wins, the connection is not trusted
+            head.length = -1;
+            head.close = true;
+        }
+        return true;
+    }
+};
+
+// Reads up to len bytes: 0 at a clean EOF, <0 on failure with one of the flags set for cancel or timeout.
+using H1ReadFn = std::function<ssize_t(uint8_t* buf, size_t len, bool* cancelled, bool* timed_out)>;
+
+struct H1Exchange {
+    H1Head head;        // status 0 until a complete final head arrived
+    std::string error;  // transport or framing failure; the body is then incomplete
+    bool got_data = false;
+    bool cancelled = false;
+    bool timed_out = false;
+    bool aborted = false;  // a callback asked to stop
+    bool reusable = false; // the connection is positioned at the next response
+};
+
+// The one HTTP/1 response reader: head, framing (RFC 9112 §6.3) and body delivery.
+H1Exchange read_h1_response(const H1ReadFn& read, bool head_request,
+                            const std::function<bool(const H1Head&)>& on_head, const HttpChunkCallback& on_body) {
+    H1Exchange x;
+    std::vector<uint8_t> buf(65536), start;
+    H1HeadReader hr;
+    while (!hr.feed(start)) {
+        const ssize_t n = read(buf.data(), buf.size(), &x.cancelled, &x.timed_out);
+        if (n <= 0) {
+            x.error = x.cancelled ? "HTTP request cancelled"
+                                  : (x.timed_out ? "HTTP request timed out" : "Malformed HTTP response");
+            return x;
+        }
+        x.got_data = true;
+        start.insert(start.end(), buf.data(), buf.data() + n);
+    }
+    if (!hr.error.empty()) {
+        x.error = std::move(hr.error);
+        return x;
+    }
+    x.head = std::move(hr.head);
+    if (on_head && !on_head(x.head)) {
+        x.aborted = true;
+        return x;
+    }
+
+    const bool no_body = head_request || x.head.status == 204 || x.head.status == 304;
+    const bool chunked = x.head.chunked && !no_body;
+    const int64_t length = no_body ? 0 : x.head.length;
+    ChunkedStreamDecoder dec;
+    uint64_t got = 0;
+    bool done = length == 0, surplus = false;
+    auto deliver = [&](const uint8_t* p, size_t n) {
+        if (done) {
+            surplus = surplus || n > 0;
+        } else if (chunked) {
+            if (!dec.feed(p, n, on_body, x.aborted, got)) {
+                if (!x.aborted) x.error = "Malformed chunked response";
+                return;
+            }
+            done = dec.state == ChunkedStreamDecoder::State::Done;
+            surplus = dec.consumed < n;
+        } else {
+            const size_t take = length < 0 ? n : static_cast<size_t>(std::min<uint64_t>(n, static_cast<uint64_t>(length) - got));
+            surplus = take < n;
+            if (take > 0 && on_body && !on_body(p, take)) {
+                x.aborted = true;
+                return;
+            }
+            got += take;
+            done = length >= 0 && got == static_cast<uint64_t>(length);
+        }
+    };
+    deliver(start.data() + hr.pos, start.size() - hr.pos);
+    std::vector<uint8_t>().swap(start);
+    while (!done && !x.aborted && x.error.empty()) {
+        const ssize_t n = read(buf.data(), buf.size(), &x.cancelled, &x.timed_out);
+        if (n > 0) {
+            deliver(buf.data(), static_cast<size_t>(n));
+            continue;
+        }
+        if (n == 0 && !chunked && length < 0) return x; // delimited by the end of the connection
+        // An event stream has no defined end, so whatever arrived is complete.
+        const auto& fs = x.head.fields;
+        const bool events = std::any_of(fs.begin(), fs.end(), [](const auto& f) {
+            return f.first == "content-type" && ascii_istarts_with(f.second, "text/event-stream");
+        });
+        if (!x.cancelled && events && (n == 0 || x.timed_out)) return x;
+        x.error = x.cancelled ? "HTTP request cancelled"
+                              : (x.timed_out ? "HTTP request timed out" : "Truncated HTTP response");
+    }
+    x.reusable = done && !surplus && !x.aborted && x.error.empty() && !x.head.close;
+    return x;
 }
 
 int64_t monotonic_ms() {
@@ -972,6 +1143,10 @@ bool vary_contains_wildcard(std::string_view vary_hdr) {
     }
     return false;
 }
+
+inline constexpr const char* kAcceptXhr = "application/json, text/plain, */*";
+inline constexpr const char* kAcceptDocument = "text/html,application/xhtml+xml,text/css,image/avif,image/webp,image/jxl,image/png,image/jpeg,image/gif,image/svg+xml,*/*;q=0.8";
+inline constexpr const char* kAcceptLanguage = "en-US,en;q=0.9";
 
 // Cookie jar budget: RFC 6265bis size limits, per-site and total counts as in Chromium.
 inline constexpr size_t kMaxCookieBytes     = 4096;
@@ -2660,11 +2835,9 @@ std::vector<std::pair<std::string, std::string>> HttpClient::capture_vary_header
         if (tok == "accept-encoding") {
             cur = kAcceptEncodingHeader;
         } else if (tok == "accept") {
-            cur = xhr
-                ? "application/json, text/plain, */*"
-                : "text/html,application/xhtml+xml,text/css,image/avif,image/webp,image/jxl,image/png,image/jpeg,image/gif,image/svg+xml,*/*;q=0.8";
+            cur = xhr ? kAcceptXhr : kAcceptDocument;
         } else if (tok == "accept-language") {
-            cur = "en-US,en;q=0.9";
+            cur = kAcceptLanguage;
         } else if (tok == "user-agent") {
             cur = _user_agent;
         } else if (tok == "origin") {
@@ -4274,42 +4447,16 @@ std::unordered_map<std::string, std::shared_ptr<const HttpResponse>> HttpClient:
     std::vector<PendingWave> waves;
 
     auto make_batch_h2_headers = [&](const Url& u, const CacheEntry* stale) -> H2HeaderList {
-        std::string authority = u.host;
-        const uint16_t port = u.effective_port();
-        if (port != 443) authority += ":" + std::to_string(port);
-        H2HeaderList h2hdrs;
-        h2hdrs.reserve(14);
-        h2hdrs.emplace_back(":method", "GET");
-        h2hdrs.emplace_back(":scheme", "https");
-        h2hdrs.emplace_back(":authority", std::move(authority));
-        h2hdrs.emplace_back(":path", u.request_target());
-        h2hdrs.emplace_back("user-agent", _user_agent);
-        h2hdrs.emplace_back("accept", xhr
-            ? "application/json, text/plain, */*"
-            : "text/html,application/xhtml+xml,text/css,image/avif,image/webp,image/jxl,image/png,image/jpeg,image/gif,image/svg+xml,*/*;q=0.8");
-        h2hdrs.emplace_back("accept-language", "en-US,en;q=0.9");
-        h2hdrs.emplace_back("accept-encoding", kAcceptEncodingHeader);
-        h2hdrs.emplace_back("priority", resolve_h2_priority_header(u, xhr, HttpPriority::Normal));
-        if (xhr) {
-            h2hdrs.emplace_back("x-requested-with", "XMLHttpRequest");
-            h2hdrs.emplace_back("sec-fetch-dest", "empty");
-            h2hdrs.emplace_back("sec-fetch-mode", "cors");
-            h2hdrs.emplace_back("sec-fetch-site", "same-origin");
-        } else {
-            h2hdrs.emplace_back("sec-fetch-dest", "document");
-            h2hdrs.emplace_back("sec-fetch-mode", "navigate");
-            h2hdrs.emplace_back("sec-fetch-site", "none");
-            h2hdrs.emplace_back("upgrade-insecure-requests", "1");
-        }
-        std::string cookie_hdr = build_cookie_header(u, false, true, !xhr);
-        if (!cookie_hdr.empty()) h2hdrs.emplace_back("cookie", std::move(cookie_hdr));
+        HttpHeaderList validators;
         if (stale && stale->response) {
-            if (auto et = stale->response->headers.find("etag"); et != stale->response->headers.end() && !et->second.empty())
-                h2hdrs.emplace_back("if-none-match", et->second);
-            if (auto lm = stale->response->headers.find("last-modified"); lm != stale->response->headers.end() && !lm->second.empty())
-                h2hdrs.emplace_back("if-modified-since", lm->second);
+            const auto& sh = stale->response->headers;
+            if (auto et = sh.find("etag"); et != sh.end() && !et->second.empty())
+                validators.emplace_back("If-None-Match", et->second);
+            if (auto lm = sh.find("last-modified"); lm != sh.end() && !lm->second.empty())
+                validators.emplace_back("If-Modified-Since", lm->second);
         }
-        return h2hdrs;
+        return to_h2_headers(build_request_headers(u, "GET", &validators, 0, xhr, true, true, false), u, "GET", xhr,
+                             HttpPriority::Normal);
     };
 
     for (auto& os : origin_sessions) {
@@ -4367,54 +4514,23 @@ std::unordered_map<std::string, std::shared_ptr<const HttpResponse>> HttpClient:
                 retry_indices.push_back(item.todo_idx);
                 continue;
             }
-            if (!h2res.error.empty()) {
-                auto err_r = std::make_shared<HttpResponse>();
-                err_r->final_url = u;
-                err_r->error = std::move(h2res.error);
-                results[item.todo_idx] = std::move(err_r);
-                continue;
-            }
-
-            if ((h2res.status == 301 || h2res.status == 302 || h2res.status == 303 ||
-                 h2res.status == 307 || h2res.status == 308)) {
+            if (is_redirect_status(h2res.status)) {
                 // Follow redirect via standard fetch_shared
                 retry_indices.push_back(item.todo_idx);
                 continue;
             }
 
-            if (h2res.status == 304) {
+            auto resp = std::make_shared<HttpResponse>(finish_h2_response(u, "GET", h2res, true));
+            if (resp->status == 304) {
                 auto sit = stale_cached.find(key);
                 if (sit != stale_cached.end() && sit->second.response) {
                     auto merged = std::make_shared<HttpResponse>(*sit->second.response);
-                    for (const auto& kv : h2res.headers) {
-                        std::string hk = ascii_lower(kv.first);
-                        if (hk == "set-cookie") store_set_cookie(u, kv.second);
-                        else if (hk == "alt-svc") record_alt_svc(u, kv.second);
-                        merged->headers[std::move(hk)] = kv.second;
-                    }
-                    if (auto ct = merged->headers.find("content-type"); ct != merged->headers.end() && !ct->second.empty())
-                        merged->content_type = ct->second;
+                    for (auto& kv : resp->headers) merged->headers[kv.first] = std::move(kv.second);
+                    if (!resp->content_type.empty()) merged->content_type = resp->content_type;
                     cache_store_response(u, xhr, ckey, cdir, merged);
                     results[item.todo_idx] = std::move(merged);
                     continue;
                 }
-            }
-
-            auto resp = std::make_shared<HttpResponse>();
-            resp->final_url = u;
-            resp->status = h2res.status;
-            for (const auto& kv : h2res.headers) {
-                std::string hk = ascii_lower(kv.first);
-                if (hk == "set-cookie") store_set_cookie(u, kv.second);
-                else if (hk == "alt-svc") record_alt_svc(u, kv.second);
-                resp->headers[std::move(hk)] = kv.second;
-            }
-            if (auto ct = resp->headers.find("content-type"); ct != resp->headers.end()) {
-                resp->content_type = ct->second;
-            }
-            resp->body = std::move(h2res.body);
-            if (auto ce = resp->headers.find("content-encoding"); ce != resp->headers.end() && !ce->second.empty()) {
-                decompress_body(ce->second, resp->body);
             }
             cache_store_response(u, xhr, ckey, cdir, resp);
             results[item.todo_idx] = std::move(resp);
@@ -5023,6 +5139,155 @@ size_t HttpClient::cookie_count() const {
 // Core HTTP/1.1 + Multiplexed HTTP/2 + HTTP/3 Fetch Implementation
 // ---------------------------------------------------------------------------
 
+// The one builder of request headers, in HTTP/1 spelling; to_h2_headers() adapts the result.
+// `stream` keeps the body as sent (identity), so byte offsets and Range match.
+HttpHeaderList HttpClient::build_request_headers(const Url& url, std::string_view method,
+                                                 const HttpHeaderList* extra, size_t body_len, bool xhr,
+                                                 bool send_cookies, bool is_same_site, bool stream) {
+    static constexpr std::string_view kManaged[] = {"host", "content-length", "connection", "keep-alive",
+                                                    "transfer-encoding", "upgrade", "te"};
+    const bool idempotent = ascii_ieq(method, "GET") || ascii_ieq(method, "HEAD");
+    HttpHeaderList custom, out;
+    if (extra) {
+        for (const auto& kv : *extra) {
+            if (!is_valid_http_token(kv.first) || has_ctl_chars(kv.second)) continue;
+            const std::string lk = ascii_lower(kv.first);
+            if (std::find(std::begin(kManaged), std::end(kManaged), lk) != std::end(kManaged) ||
+                ascii_istarts_with(lk, "proxy-") || (lk == "accept-encoding" && !stream)) continue;
+            custom.push_back(kv);
+        }
+    }
+    auto given = [&](std::string_view name) {
+        return std::any_of(custom.begin(), custom.end(), [&](const auto& kv) { return ascii_ieq(kv.first, name); });
+    };
+    auto add = [&](const char* name, std::string value) {
+        if (!given(name)) out.emplace_back(name, std::move(value));
+    };
+    add("User-Agent", _user_agent);
+    if (stream) {
+        add("Accept", "*/*");
+        add("Accept-Encoding", "identity");
+    } else {
+        add("Accept", xhr ? kAcceptXhr : kAcceptDocument);
+        add("Accept-Language", kAcceptLanguage);
+        add("Accept-Encoding", kAcceptEncodingHeader);
+        add("Sec-Fetch-Dest", xhr ? "empty" : "document");
+        add("Sec-Fetch-Mode", xhr ? "cors" : "navigate");
+        add("Sec-Fetch-Site", !xhr ? "none" : (is_same_site ? "same-origin" : "cross-site"));
+        if (!xhr) add("Upgrade-Insecure-Requests", "1");
+    }
+    if (send_cookies && !given("cookie")) {
+        std::string cookies = build_cookie_header(url, false, is_same_site, !xhr && idempotent);
+        if (!cookies.empty()) add("Cookie", std::move(cookies));
+    }
+    if (body_len > 0) add("Content-Type", stream ? "application/octet-stream" : "text/plain;charset=UTF-8");
+    out.insert(out.end(), std::make_move_iterator(custom.begin()), std::make_move_iterator(custom.end()));
+    if (body_len > 0 || method == "POST" || method == "PUT" || method == "PATCH")
+        out.emplace_back("Content-Length", std::to_string(body_len));
+    return out;
+}
+
+static std::string url_authority(const Url& url) {
+    const uint16_t port = url.effective_port();
+    if (port == (url.scheme == "https" ? 443 : 80)) return url.host;
+    return url.host + ":" + std::to_string(port);
+}
+
+HttpHeaderList HttpClient::to_h2_headers(HttpHeaderList headers, const Url& url, std::string_view method,
+                                         bool xhr, HttpPriority priority) {
+    HttpHeaderList out;
+    out.reserve(headers.size() + 5);
+    out.emplace_back(":method", std::string(method));
+    out.emplace_back(":scheme", url.scheme);
+    out.emplace_back(":authority", url_authority(url));
+    out.emplace_back(":path", url.request_target());
+    bool has_priority = false;
+    for (auto& kv : headers) {
+        std::string name = ascii_lower(kv.first);
+        if (name == "content-length") continue; // DATA frames delimit the body
+        has_priority = has_priority || name == "priority";
+        out.emplace_back(std::move(name), std::move(kv.second));
+    }
+    if (!has_priority) out.emplace_back("priority", resolve_h2_priority_header(url, xhr, priority));
+    return out;
+}
+
+static std::string serialize_h1_request(const HttpHeaderList& headers, const Url& url, std::string_view method,
+                                        std::string_view body) {
+    std::string req = std::string(method) + " " + url.request_target() + " HTTP/1.1\r\nHost: " + url_authority(url) + "\r\n";
+    for (const auto& kv : headers) req += kv.first + ": " + kv.second + "\r\n";
+    req += "Connection: keep-alive\r\n\r\n";
+    req.append(body.data(), body.size());
+    return req;
+}
+
+// Stores cookies and Alt-Svc, and combines the remaining fields; false if they contradict each other.
+bool HttpClient::absorb_response_headers(const Url& url, const HttpHeaderList& fields, bool store_cookies,
+                                         std::unordered_map<std::string, std::string>& headers,
+                                         std::vector<std::string>* set_cookies) {
+    headers.clear();
+    for (const auto& kv : fields) {
+        const std::string name = ascii_lower(kv.first);
+        if (name.empty() || name[0] == ':') continue;
+        if (name == "set-cookie") {
+            if (store_cookies) store_set_cookie(url, kv.second);
+            if (set_cookies) set_cookies->push_back(kv.second);
+            continue;
+        }
+        if (name == "alt-svc") record_alt_svc(url, kv.second);
+        if (!add_response_header(headers, name, kv.second)) {
+            headers.clear();
+            return false;
+        }
+    }
+    return true;
+}
+
+// The one conversion from a finished exchange to HttpResponse. With `error` set the body is incomplete:
+// an unencoded part is kept for documents, but the response is never ok() and so never cached.
+HttpResponse HttpClient::finish_response(const Url& url, int status, const HttpHeaderList& fields,
+                                         std::vector<uint8_t> body, bool store_cookies, std::string error) {
+    HttpResponse r;
+    r.final_url = url;
+    r.status = status;
+    r.error = std::move(error);
+    if (!absorb_response_headers(url, fields, store_cookies, r.headers, &r.set_cookies)) {
+        r.error = "Conflicting Location headers";
+        return r;
+    }
+    if (auto ct = r.headers.find("content-type"); ct != r.headers.end()) r.content_type = ct->second;
+    r.body = std::move(body);
+    if (auto ce = r.headers.find("content-encoding"); ce != r.headers.end()) {
+        if (!r.error.empty()) {
+            r.body.clear();
+        } else if (!decompress_body(ce->second, r.body)) {
+            r.body.clear();
+            r.error = "Content decoding failed";
+        }
+    }
+    return r;
+}
+
+// RFC 9113 §8.1.1: a Content-Length that differs from the DATA received makes the response malformed.
+static bool h2_length_matches(const HttpHeaderList& fields, int status, std::string_view method, uint64_t received) {
+    if (ascii_ieq(method, "HEAD") || status == 204 || status == 304) return true;
+    int64_t length = -1;
+    return parse_content_length(fields, length) && (length < 0 || static_cast<uint64_t>(length) == received);
+}
+
+HttpResponse HttpClient::finish_h2_response(const Url& url, std::string_view method, H2ExchangeResult& x,
+                                            bool store_cookies) {
+    if (!x.error.empty()) {
+        HttpResponse r;
+        r.final_url = url;
+        r.error = std::move(x.error);
+        return r;
+    }
+    const bool complete = h2_length_matches(x.headers, x.status, method, x.body.size());
+    return finish_response(url, x.status, x.headers, std::move(x.body), store_cookies,
+                           complete ? std::string() : "Truncated HTTP response");
+}
+
 HttpResponse HttpClient::fetch_http(const Url& url, int redirects_left, bool xhr,
                                     std::string_view method,
                                     const std::vector<std::pair<std::string, std::string>>* extra_headers,
@@ -5053,110 +5318,31 @@ HttpResponse HttpClient::fetch_http(const Url& url, int redirects_left, bool xhr
     const bool use_tls = (url.scheme == "https");
     const uint16_t port = url.effective_port();
     const std::string origin_key = url.scheme + "://" + ascii_lower(url.host) + ":" + std::to_string(port);
-    std::string authority = url.host;
-    if ((!use_tls && port != 80) || (use_tls && port != 443)) {
-        authority += ":" + std::to_string(port);
-    }
-
     std::string meth = method.empty() ? std::string("GET") : std::string(method);
     const bool idempotent = ascii_ieq(meth, "GET") || ascii_ieq(meth, "HEAD");
 
-    if (!is_valid_http_token(meth) || has_ctl_chars(url.request_target()) || has_ctl_chars(authority)) {
+    if (!is_valid_http_token(meth) || has_ctl_chars(url.request_target()) || has_ctl_chars(url.host)) {
         r.error = "Invalid HTTP request";
         return r;
     }
 
-    auto build_h2_headers = [&]() -> H2HeaderList {
-        H2HeaderList h2hdrs;
-        h2hdrs.emplace_back(":method", meth);
-        h2hdrs.emplace_back(":scheme", "https");
-        h2hdrs.emplace_back(":authority", authority);
-        h2hdrs.emplace_back(":path", url.request_target());
-        bool has_accept = false, has_accept_lang = false, has_ct = false, has_cookie = false, has_ua = false, has_xrw = false, has_prio = false;
-        if (extra_headers) {
-            for (const auto& kv : *extra_headers) {
-                std::string lk = ascii_lower(kv.first);
-                if (lk == "host" || lk == "content-length" || lk == "connection" ||
-                    lk == "accept-encoding" || lk == "transfer-encoding" ||
-                    lk == "keep-alive" || lk == "proxy-connection" || lk == "upgrade" ||
-                    lk == "te" || ascii_istarts_with(lk, "proxy-")) continue;
-                if (lk == "accept") has_accept = true;
-                else if (lk == "accept-language") has_accept_lang = true;
-                else if (lk == "content-type") has_ct = true;
-                else if (lk == "cookie") has_cookie = true;
-                else if (lk == "user-agent") has_ua = true;
-                else if (lk == "x-requested-with") has_xrw = true;
-                else if (lk == "priority") has_prio = true;
-                h2hdrs.emplace_back(std::move(lk), kv.second);
-            }
-        }
-        if (!has_ua) h2hdrs.emplace_back("user-agent", _user_agent);
-        if (!has_accept) {
-            h2hdrs.emplace_back("accept", xhr
-                ? "application/json, text/plain, */*"
-                : "text/html,application/xhtml+xml,text/css,image/avif,image/webp,image/jxl,image/png,image/jpeg,image/gif,image/svg+xml,*/*;q=0.8");
-        }
-        if (!has_accept_lang) h2hdrs.emplace_back("accept-language", "en-US,en;q=0.9");
-        h2hdrs.emplace_back("accept-encoding", kAcceptEncodingHeader);
-        if (!has_prio) {
-            h2hdrs.emplace_back("priority", resolve_h2_priority_header(url, xhr, priority));
-        }
-        if (xhr) {
-            if (!has_xrw) h2hdrs.emplace_back("x-requested-with", "XMLHttpRequest");
-            h2hdrs.emplace_back("sec-fetch-dest", "empty");
-            h2hdrs.emplace_back("sec-fetch-mode", "cors");
-            h2hdrs.emplace_back("sec-fetch-site", is_same_site ? "same-origin" : "cross-site");
-        } else {
-            h2hdrs.emplace_back("sec-fetch-dest", "document");
-            h2hdrs.emplace_back("sec-fetch-mode", "navigate");
-            h2hdrs.emplace_back("sec-fetch-site", "none");
-            h2hdrs.emplace_back("upgrade-insecure-requests", "1");
-        }
-        if (send_cookies && !has_cookie) {
-            std::string cookie_hdr = build_cookie_header(url, false, is_same_site, !xhr && idempotent);
-            if (!cookie_hdr.empty()) h2hdrs.emplace_back("cookie", std::move(cookie_hdr));
-        }
-        if (!req_body.empty() && !has_ct) h2hdrs.emplace_back("content-type", "text/plain;charset=UTF-8");
-        return h2hdrs;
+    auto build_headers = [&]() {
+        return build_request_headers(url, meth, extra_headers, req_body.size(), xhr, send_cookies, is_same_site, false);
     };
+    auto build_h2_headers = [&]() { return to_h2_headers(build_headers(), url, meth, xhr, priority); };
 
-    auto finalize_h2_response = [&](H2ExchangeResult& h2res) -> HttpResponse {
-        HttpResponse out;
-        out.final_url = url;
-        if (!h2res.error.empty()) {
-            out.error = std::move(h2res.error);
-            return out;
-        }
-        out.status = h2res.status;
-        for (const auto& kv : h2res.headers) {
-            std::string key = ascii_lower(kv.first);
-            if (key == "set-cookie" && send_cookies) {
-                store_set_cookie(url, kv.second);
-            } else if (key == "alt-svc") {
-                record_alt_svc(url, kv.second);
-            }
-            out.headers[key] = kv.second;
-        }
-        if ((out.status == 301 || out.status == 302 || out.status == 303 || out.status == 307 || out.status == 308) &&
-            redirects_left > 0) {
+    auto follow_or_return = [&](HttpResponse&& out) -> HttpResponse {
+        if (is_redirect_status(out.status) && redirects_left > 0) {
             auto it = out.headers.find("location");
-            if (it != out.headers.end() && !it->second.empty()) {
-                Url next = Url::resolve(url, it->second);
-                if (next.valid) {
-                    return follow_redirect(url, out.status, it->second, redirects_left, xhr, meth,
-                                           extra_headers, req_body, send_cookies, is_same_site, cancel, priority);
-                }
+            if (it != out.headers.end() && !it->second.empty() && Url::resolve(url, it->second).valid) {
+                return follow_redirect(url, out.status, it->second, redirects_left, xhr, meth,
+                                       extra_headers, req_body, send_cookies, is_same_site, cancel, priority);
             }
         }
-        auto ct = out.headers.find("content-type");
-        if (ct != out.headers.end()) out.content_type = ct->second;
-        std::vector<uint8_t> decoded = std::move(h2res.body);
-        auto ce = out.headers.find("content-encoding");
-        if (ce != out.headers.end()) {
-            decompress_body(ce->second, decoded);
-        }
-        out.body = std::move(decoded);
-        return out;
+        return std::move(out);
+    };
+    auto finalize_h2_response = [&](H2ExchangeResult& h2res) {
+        return follow_or_return(finish_h2_response(url, meth, h2res, send_cookies));
     };
 
 #ifndef BRWSR_KRNL
@@ -5377,70 +5563,20 @@ HttpResponse HttpClient::fetch_http(const Url& url, int redirects_left, bool xhr
     }
 #endif
 
-    bool has_accept = false, has_accept_lang = false, has_ct = false, has_cookie = false, has_ua = false;
-    std::string custom_hdrs;
-    if (extra_headers) {
-        for (const auto& kv : *extra_headers) {
-            if (!is_valid_http_token(kv.first) || has_ctl_chars(kv.second)) continue;
-            std::string lk = ascii_lower(kv.first);
-            if (lk == "host" || lk == "content-length" || lk == "connection" || lk == "accept-encoding" ||
-                lk == "transfer-encoding" || lk == "upgrade" || lk == "te" ||
-                ascii_istarts_with(lk, "proxy-")) continue;
-            if (lk == "accept") has_accept = true;
-            else if (lk == "accept-language") has_accept_lang = true;
-            else if (lk == "content-type") has_ct = true;
-            else if (lk == "cookie") has_cookie = true;
-            else if (lk == "user-agent") has_ua = true;
-            custom_hdrs += kv.first + ": " + kv.second + "\r\n";
-        }
-    }
+    const std::string req = serialize_h1_request(build_headers(), url, meth, req_body);
+    const size_t body_budget = max_buffered_body_bytes();
+    std::vector<uint8_t> body;
+    bool cancelled = false, timed_out = false, too_large = false;
+    H1Exchange x;
 
-    std::string req = meth + " " + url.request_target() + " HTTP/1.1\r\n"
-                      "Host: " + authority + "\r\n";
-    if (!has_ua) req += "User-Agent: " + _user_agent + "\r\n";
-    if (!has_accept) {
-        req += xhr
-            ? "Accept: application/json, text/plain, */*\r\n"
-            : "Accept: text/html,application/xhtml+xml,text/css,image/avif,image/webp,image/jxl,image/png,image/jpeg,image/gif,image/svg+xml,*/*;q=0.8\r\n";
-    }
-    if (!has_accept_lang) req += "Accept-Language: en-US,en;q=0.9\r\n";
-    req += std::string("Accept-Encoding: ") + kAcceptEncodingHeader + "\r\n";
-    if (xhr) {
-        req += "X-Requested-With: XMLHttpRequest\r\n"
-               "Sec-Fetch-Dest: empty\r\n"
-               "Sec-Fetch-Mode: cors\r\n";
-        req += is_same_site ? "Sec-Fetch-Site: same-origin\r\n" : "Sec-Fetch-Site: cross-site\r\n";
-    } else {
-        req += "Sec-Fetch-Dest: document\r\n"
-               "Sec-Fetch-Mode: navigate\r\n"
-               "Sec-Fetch-Site: none\r\n"
-               "Upgrade-Insecure-Requests: 1\r\n";
-    }
-    if (send_cookies && !has_cookie) {
-        std::string cookie_hdr = build_cookie_header(url, false, is_same_site, !xhr && idempotent);
-        if (!cookie_hdr.empty()) req += "Cookie: " + cookie_hdr + "\r\n";
-    }
-    req += custom_hdrs;
-    if (!req_body.empty() || meth == "POST" || meth == "PUT" || meth == "PATCH") {
-        if (!has_ct) req += "Content-Type: text/plain;charset=UTF-8\r\n";
-        req += "Content-Length: " + std::to_string(req_body.size()) + "\r\n";
-    }
-    req += "Connection: keep-alive\r\n\r\n";
-    if (!req_body.empty()) req.append(req_body.data(), req_body.size());
-
-    std::vector<uint8_t> raw;
-    size_t hdr_end = std::string::npos;
-    bool hdrs_inspected = false;
-    bool bodyless_resp = false;
-    bool is_chunked_resp = false;
-    bool has_content_len = false;
-    bool server_close = false;
-    bool saw_eof = false;
-    bool conflicting_cl = false;
-    bool cancelled = false;
-    bool timed_out = false;
-    uint64_t expected_content_len = 0;
-    ChunkScanState chunk_scan;
+    auto read_some = [&](uint8_t* buf, size_t len, bool* out_cancelled, bool* out_timed_out) -> ssize_t {
+        const int to_ms = effective_timeout_ms(kIdleStallMs);
+        if (to_ms <= 0) { *out_timed_out = true; return -1; }
+        const ssize_t n = sock_read_cancelable(fd, use_tls ? tls.get() : nullptr, buf, len, cancel, to_ms,
+                                               out_cancelled, out_timed_out);
+        // Many TLS servers close without close_notify; framing decides whether the response was complete
+        return (n < 0 && use_tls && !*out_cancelled && !*out_timed_out) ? 0 : n;
+    };
 
     for (int attempt = 0; attempt < 2; ++attempt) {
         size_t sent = 0;
@@ -5468,209 +5604,40 @@ HttpResponse HttpClient::fetch_http(const Url& url, int redirects_left, bool xhr
             return r;
         }
 
-        raw.clear();
-        uint8_t buf[16384];
-        hdr_end = std::string::npos;
-        hdrs_inspected = false;
-        bodyless_resp = false;
-        is_chunked_resp = false;
-        has_content_len = false;
-        server_close = false;
-        saw_eof = false;
-        conflicting_cl = false;
-        expected_content_len = 0;
-        chunk_scan = {};
-        size_t hdr_scan_from = 0;
-
-        for (;;) {
-            const int to_ms = effective_timeout_ms(kIdleStallMs);
-            if (to_ms <= 0) { timed_out = true; saw_eof = true; break; }
-            ssize_t n = sock_read_cancelable(
-                fd, use_tls ? tls.get() : nullptr, buf, sizeof(buf),
-                cancel, to_ms, &cancelled, &timed_out);
-            if (n <= 0) { saw_eof = true; break; }
-            raw.insert(raw.end(), buf, buf + n);
-
-            if (hdr_end == std::string::npos && raw.size() >= 4) {
-                size_t start = hdr_scan_from > 3 ? (hdr_scan_from - 3) : 0;
-                for (size_t i = start; i + 3 < raw.size(); ++i) {
-                    if (raw[i] == '\r' && raw[i + 1] == '\n' && raw[i + 2] == '\r' && raw[i + 3] == '\n') {
-                        hdr_end = i;
-                        break;
-                    }
-                }
-                hdr_scan_from = raw.size();
-            }
-            if (hdr_end != std::string::npos && !hdrs_inspected) {
-                hdrs_inspected = true;
-                std::string_view ht(reinterpret_cast<const char*>(raw.data()), hdr_end);
-                int st_code = 0;
-                size_t ls = 0;
-                bool fl = true;
-                while (ls < ht.size()) {
-                    size_t eol = ht.find("\r\n", ls);
-                    if (eol == std::string_view::npos) eol = ht.size();
-                    std::string_view ln = ht.substr(ls, eol - ls);
-                    ls = (eol + 2 <= ht.size()) ? (eol + 2) : ht.size();
-                    if (fl) {
-                        fl = false;
-                        size_t sp1 = ln.find(' ');
-                        if (sp1 != std::string_view::npos) {
-                            size_t sp2 = ln.find(' ', sp1 + 1);
-                            parse_int(sp2 == std::string_view::npos ? ln.substr(sp1 + 1) : ln.substr(sp1 + 1, sp2 - sp1 - 1), st_code);
-                        }
-                        continue;
-                    }
-                    size_t col = ln.find(':');
-                    if (col == std::string_view::npos) continue;
-                    std::string k = ascii_lower(trim_view(ln.substr(0, col)));
-                    std::string_view v = trim_view(ln.substr(col + 1));
-                    if (k == "transfer-encoding" && ascii_lower(v).find("chunked") != std::string::npos) {
-                        is_chunked_resp = true;
-                    } else if (k == "content-length") {
-                        int64_t cl_val = -1;
-                        if (parse_i64(v, cl_val) && cl_val >= 0) {
-                            const uint64_t cl_u64 = static_cast<uint64_t>(cl_val);
-                            if (has_content_len && expected_content_len != cl_u64) {
-                                conflicting_cl = true;
-                                server_close = true;
-                            }
-                            has_content_len = true;
-                            expected_content_len = cl_u64;
-                        }
-                    } else if (k == "connection" && ascii_lower(v).find("close") != std::string::npos) {
-                        server_close = true;
-                    }
-                }
-                if (ascii_ieq(meth, "HEAD") || (st_code >= 100 && st_code < 200) || st_code == 204 || st_code == 304)
-                    bodyless_resp = true;
-                if (has_content_len && !is_chunked_resp && !bodyless_resp && !conflicting_cl) {
-                    constexpr uint64_t kMaxPrealloc = 64u << 20;
-                    const size_t want_cap = hdr_end + 4u + static_cast<size_t>(std::min<uint64_t>(expected_content_len, kMaxPrealloc));
-                    if (want_cap > raw.capacity()) raw.reserve(want_cap);
-                }
-            }
-            if (hdrs_inspected) {
-                if (conflicting_cl) { saw_eof = true; break; }
-                const uint64_t body_got = static_cast<uint64_t>(raw.size() - (hdr_end + 4));
-                if (bodyless_resp) break;
-                if (is_chunked_resp) {
-                    if (advance_chunked_complete(raw.data() + hdr_end + 4, static_cast<size_t>(body_got), chunk_scan) ||
-                        chunk_scan.error) break;
-                } else if (has_content_len && body_got >= expected_content_len) {
-                    break;
-                }
-            }
-        }
-
-        if (raw.empty() && !cancelled && reused_conn && idempotent && attempt == 0 && open_fresh(false)) {
-            continue;
-        }
+        body.clear();
+        too_large = false;
+        x = read_h1_response(read_some, ascii_ieq(meth, "HEAD"),
+            [&](const H1Head& h) {
+                if (h.length <= 0) return true;
+                too_large = static_cast<uint64_t>(h.length) > body_budget;
+                if (!too_large) body.reserve(static_cast<size_t>(std::min<int64_t>(h.length, 64 << 20)));
+                return !too_large;
+            },
+            [&](const uint8_t* p, size_t n) {
+                too_large = n > body_budget - body.size();
+                if (!too_large) body.insert(body.end(), p, p + n);
+                return !too_large;
+            });
+        if (!x.got_data && !x.cancelled && reused_conn && idempotent && attempt == 0 && open_fresh(false)) continue;
         break;
     }
 
-    const uint64_t body_avail = (hdr_end != std::string::npos) ? static_cast<uint64_t>(raw.size() - (hdr_end + 4)) : 0;
-    const bool can_keep_alive =
-        _pool && !server_close && !saw_eof && !conflicting_cl && !cancelled && !timed_out && hdr_end != std::string::npos &&
-        ((bodyless_resp && body_avail == 0) ||
-         (is_chunked_resp && chunk_scan.complete && !chunk_scan.error && chunk_scan.pos == body_avail) ||
-         (!is_chunked_resp && has_content_len && body_avail == expected_content_len));
-    if (can_keep_alive) {
+    if (x.reusable && _pool) {
         _pool->release(origin_key, fd, std::move(tls));
         fd = -1;
     } else {
         close_conn();
     }
-
-    if (cancelled) {
-        r.error = "HTTP request cancelled";
+    if (too_large) {
+        std::vector<uint8_t>().swap(body);
+        x.error = "HTTP response body too large";
+    }
+    if (x.head.status == 0 || x.cancelled) {
+        r.error = std::move(x.error);
         return r;
     }
-    if (hdr_end == std::string::npos) {
-        r.error = timed_out ? "HTTP request timed out" : "Malformed HTTP response";
-        return r;
-    }
-
-    std::string_view hdr_text(reinterpret_cast<const char*>(raw.data()), hdr_end);
-    size_t line_start = 0;
-    bool first_line = true;
-    while (line_start < hdr_text.size()) {
-        size_t eol = hdr_text.find("\r\n", line_start);
-        if (eol == std::string_view::npos) eol = hdr_text.size();
-        std::string_view line = hdr_text.substr(line_start, eol - line_start);
-        line_start = (eol + 2 <= hdr_text.size()) ? (eol + 2) : hdr_text.size();
-        if (first_line) {
-            first_line = false;
-            size_t sp1 = line.find(' ');
-            if (sp1 != std::string_view::npos) {
-                size_t sp2 = line.find(' ', sp1 + 1);
-                std::string_view code = (sp2 == std::string_view::npos)
-                    ? line.substr(sp1 + 1)
-                    : line.substr(sp1 + 1, sp2 - sp1 - 1);
-                parse_int(code, r.status);
-            }
-            continue;
-        }
-        size_t colon = line.find(':');
-        if (colon != std::string_view::npos) {
-            std::string key = ascii_lower(trim_view(line.substr(0, colon)));
-            std::string val = trim(line.substr(colon + 1));
-            if (key == "set-cookie" && send_cookies) {
-                store_set_cookie(url, val);
-            } else if (key == "alt-svc") {
-                record_alt_svc(url, val);
-            }
-            r.headers[key] = val;
-        }
-    }
-
-    if ((r.status == 301 || r.status == 302 || r.status == 303 || r.status == 307 || r.status == 308) &&
-        redirects_left > 0) {
-        auto it = r.headers.find("location");
-        if (it != r.headers.end() && !it->second.empty()) {
-            Url next = Url::resolve(url, it->second);
-            if (next.valid) {
-                return follow_redirect(url, r.status, it->second, redirects_left, xhr, meth,
-                                       extra_headers, req_body, send_cookies, is_same_site, cancel, priority);
-            }
-        }
-    }
-
-    auto ct = r.headers.find("content-type");
-    if (ct != r.headers.end()) r.content_type = ct->second;
-
-    const uint8_t* body_ptr = raw.data() + hdr_end + 4;
-    size_t body_len = raw.size() - (hdr_end + 4);
-    if (bodyless_resp) body_len = 0;
-    else if (!is_chunked_resp && has_content_len && static_cast<uint64_t>(body_len) > expected_content_len)
-        body_len = static_cast<size_t>(expected_content_len);
-
-    auto ce = r.headers.find("content-encoding");
-    const bool has_ce = (ce != r.headers.end() && !ce->second.empty() && body_len > 0);
-
-    if (is_chunked_resp) {
-        std::vector<uint8_t> decoded;
-        decode_chunked(body_ptr, body_len, decoded);
-        // Release raw wire buffer before decompressing to avoid 3x peak RAM.
-        std::vector<uint8_t>().swap(raw);
-        if (has_ce) {
-            decompress_body(ce->second, decoded);
-        }
-        r.body = std::move(decoded);
-    } else if (has_ce) {
-        // Decompress directly from raw.data() + hdr_end + 4 (no intermediate compressed copy: 2x peak RAM).
-        std::vector<uint8_t> decoded;
-        if (!decompress_body_from_span(ce->second, body_ptr, body_len, decoded)) {
-            decoded.assign(body_ptr, body_ptr + body_len);
-        }
-        r.body = std::move(decoded);
-    } else if (body_len > 0) {
-        // Avoid allocating a second full-body buffer for uncompressed HTTP/1.1 responses.
-        std::memmove(raw.data(), raw.data() + hdr_end + 4, body_len);
-        raw.resize(body_len);
-        r.body = std::move(raw);
-    }
-    return r;
+    return follow_or_return(finish_response(url, x.head.status, x.head.fields, std::move(body), send_cookies,
+                                            std::move(x.error)));
 }
 
 // ---------------------------------------------------------------------------
@@ -5796,13 +5763,9 @@ HttpStreamResult HttpClient::fetch_stream_http(const Url& url, int redirects_lef
     const bool use_tls = (url.scheme == "https");
     const uint16_t port = url.effective_port();
     const std::string origin_key = url.scheme + "://" + ascii_lower(url.host) + ":" + std::to_string(port);
-    std::string authority = url.host;
-    if ((!use_tls && port != 80) || (use_tls && port != 443)) {
-        authority += ":" + std::to_string(port);
-    }
     std::string meth = method.empty() ? std::string("GET") : std::string(method);
     const bool idempotent = ascii_ieq(meth, "GET") || ascii_ieq(meth, "HEAD");
-    if (!is_valid_http_token(meth) || has_ctl_chars(url.request_target()) || has_ctl_chars(authority)) {
+    if (!is_valid_http_token(meth) || has_ctl_chars(url.request_target()) || has_ctl_chars(url.host)) {
         sr.error = "Invalid HTTP request";
         return sr;
     }
@@ -5843,6 +5806,37 @@ HttpStreamResult HttpClient::fetch_stream_http(const Url& url, int redirects_lef
                                  on_headers, on_chunk, cancel, idle_timeout_ms);
     };
 
+    const HttpHeaderList headers = build_request_headers(url, meth, extra_headers, req_body.size(), xhr, true, true, true);
+    bool is_redirect = false;
+    std::string redir_loc;
+    auto accept_head = [&](int status, const HttpHeaderList& fields) -> bool {
+        sr.status = status;
+        if (!absorb_response_headers(url, fields, true, sr.headers, nullptr)) {
+            sr.error = "Conflicting Location headers";
+            return false;
+        }
+        if (is_redirect_status(status) && redirects_left > 0) {
+            auto lit = sr.headers.find("location");
+            if (lit != sr.headers.end() && !lit->second.empty()) {
+                is_redirect = true;
+                redir_loc = lit->second;
+                return false; // Abort redirect body immediately
+            }
+        }
+        if (auto ct = sr.headers.find("content-type"); ct != sr.headers.end()) sr.content_type = ct->second;
+        parse_content_length(fields, sr.content_length);
+        auto ar = sr.headers.find("accept-ranges");
+        const bool ranges = ar != sr.headers.end() && ascii_lower(ar->second).find("bytes") != std::string::npos;
+        const HttpStreamHead head{sr.status, sr.final_url, sr.headers, sr.content_type, sr.content_length, ranges};
+        sr.aborted = on_headers && !on_headers(head);
+        return !sr.aborted;
+    };
+    auto accept_body = [&](const uint8_t* data, size_t len) -> bool {
+        sr.aborted = on_chunk && !on_chunk(data, len);
+        if (!sr.aborted) sr.bytes_received += len;
+        return !sr.aborted;
+    };
+
 #ifndef BRWSR_KRNL
     // 1. Streaming over Multiplexed HTTP/2 Session (zero body buffering + GOAWAY/EOF retry!)
     if (use_tls && _pool) {
@@ -5881,31 +5875,7 @@ HttpStreamResult HttpClient::fetch_stream_http(const Url& url, int redirects_lef
             }
             if (!sess) break;
 
-            H2HeaderList h2hdrs;
-            h2hdrs.emplace_back(":method", meth);
-            h2hdrs.emplace_back(":scheme", "https");
-            h2hdrs.emplace_back(":authority", authority);
-            h2hdrs.emplace_back(":path", url.request_target());
-            bool has_ua = false, has_ae = false, has_cookie = false, has_accept = false;
-            if (extra_headers) {
-                for (const auto& kv : *extra_headers) {
-                    std::string lk = ascii_lower(kv.first);
-                    if (lk == "host" || lk == "content-length" || lk == "connection" || lk == "transfer-encoding") continue;
-                    if (lk == "user-agent") has_ua = true;
-                    else if (lk == "accept-encoding") has_ae = true;
-                    else if (lk == "cookie") has_cookie = true;
-                    else if (lk == "accept") has_accept = true;
-                    h2hdrs.emplace_back(std::move(lk), kv.second);
-                }
-            }
-            if (!has_ua) h2hdrs.emplace_back("user-agent", _user_agent);
-            if (!has_accept) h2hdrs.emplace_back("accept", "*/*");
-            // Default to identity for streaming downloads so byte offsets & Range: match raw bytes
-            if (!has_ae) h2hdrs.emplace_back("accept-encoding", "identity");
-            if (!has_cookie) {
-                std::string ch = build_cookie_header(url, false, true, !xhr && idempotent);
-                if (!ch.empty()) h2hdrs.emplace_back("cookie", std::move(ch));
-            }
+            const HttpHeaderList h2hdrs = to_h2_headers(headers, url, meth, xhr, HttpPriority::Normal);
 
             sr.status = 0;
             sr.headers.clear();
@@ -5915,70 +5885,21 @@ HttpStreamResult HttpClient::fetch_stream_http(const Url& url, int redirects_lef
             sr.error.clear();
             sr.aborted = false;
 
-            bool is_redirect = false;
-            std::string redir_loc;
-            bool user_aborted = false;
-            bool headers_received = false;
-            uint64_t streamed_bytes = 0;
-
             H2ExchangeResult h2res = sess->request(
                 h2hdrs,
                 reinterpret_cast<const uint8_t*>(req_body.data()), req_body.size(),
-                cancel, idle_timeout_ms, 0,
-                [&](int status, const H2HeaderList& hdrs) -> bool {
-                    headers_received = true;
-                    sr.status = status;
-                    for (const auto& kv : hdrs) {
-                        std::string k = ascii_lower(kv.first);
-                        if (k == "set-cookie") store_set_cookie(url, kv.second);
-                        else if (k == "alt-svc") record_alt_svc(url, kv.second);
-                        sr.headers[k] = kv.second;
-                    }
-                    if ((status == 301 || status == 302 || status == 303 || status == 307 || status == 308) &&
-                        redirects_left > 0) {
-                        auto lit = sr.headers.find("location");
-                        if (lit != sr.headers.end() && !lit->second.empty()) {
-                            is_redirect = true;
-                            redir_loc = lit->second;
-                            return false; // Abort redirect body immediately
-                        }
-                    }
-                    if (auto ct = sr.headers.find("content-type"); ct != sr.headers.end()) sr.content_type = ct->second;
-                    if (auto cl = sr.headers.find("content-length"); cl != sr.headers.end()) {
-                        int64_t v = -1;
-                        if (parse_i64(cl->second, v) && v >= 0) sr.content_length = v;
-                    }
-                    bool accept_ranges = false;
-                    if (auto ar = sr.headers.find("accept-ranges"); ar != sr.headers.end()) {
-                        accept_ranges = ascii_lower(ar->second).find("bytes") != std::string::npos;
-                    }
-                    HttpStreamHead head{sr.status, sr.final_url, sr.headers, sr.content_type, sr.content_length, accept_ranges};
-                    if (on_headers && !on_headers(head)) {
-                        user_aborted = true;
-                        return false;
-                    }
-                    return true;
-                },
-                [&](const uint8_t* data, size_t len) -> bool {
-                    if (is_redirect) return false;
-                    if (on_chunk && !on_chunk(data, len)) {
-                        user_aborted = true;
-                        return false;
-                    }
-                    streamed_bytes += len;
-                    return true;
-                });
+                cancel, idle_timeout_ms, 0, accept_head, accept_body);
 
             if (is_redirect) {
                 return follow_stream_redirect(sr.status, redir_loc);
             }
-            if (h2res.retryable && idempotent && !headers_received && streamed_bytes == 0 &&
-                !user_aborted && h2_try == 0 && !cancel.is_cancelled()) {
+            if (h2res.retryable && idempotent && sr.status == 0 && !sr.aborted && h2_try == 0 && !cancel.is_cancelled())
                 continue;
-            }
-            sr.bytes_received = streamed_bytes;
-            sr.aborted = user_aborted || h2res.aborted;
-            if (!user_aborted && !h2res.error.empty()) sr.error = std::move(h2res.error);
+            if (sr.aborted || !sr.error.empty()) return sr;
+            sr.aborted = h2res.aborted;
+            sr.error = std::move(h2res.error);
+            if (sr.error.empty() && !h2_length_matches(h2res.headers, sr.status, meth, sr.bytes_received))
+                sr.error = "Truncated HTTP response";
             return sr;
         }
     }
@@ -6012,261 +5933,57 @@ HttpStreamResult HttpClient::fetch_stream_http(const Url& url, int redirects_lef
         if (_pool) _pool->mark_succeeded(origin_key);
     }
 
-    bool has_accept = false, has_ct = false, has_cookie = false, has_ua = false, has_ae = false;
-    std::string custom_hdrs;
-    if (extra_headers) {
-        for (const auto& kv : *extra_headers) {
-            if (!is_valid_http_token(kv.first) || has_ctl_chars(kv.second)) continue;
-            std::string lk = ascii_lower(kv.first);
-            if (lk == "host" || lk == "content-length" || lk == "connection" ||
-                lk == "transfer-encoding" || lk == "upgrade" || lk == "te" ||
-                ascii_istarts_with(lk, "proxy-")) continue;
-            if (lk == "accept") has_accept = true;
-            else if (lk == "content-type") has_ct = true;
-            else if (lk == "cookie") has_cookie = true;
-            else if (lk == "user-agent") has_ua = true;
-            else if (lk == "accept-encoding") has_ae = true;
-            custom_hdrs += kv.first + ": " + kv.second + "\r\n";
-        }
-    }
+    const std::string req = serialize_h1_request(headers, url, meth, req_body);
+    auto read_some = [&](uint8_t* buf, size_t len, bool* out_cancelled, bool* out_timed_out) -> ssize_t {
+        const ssize_t n = sock_read_cancelable(fd, use_tls ? tls.get() : nullptr, buf, len, cancel, idle_timeout_ms,
+                                               out_cancelled, out_timed_out);
+        return (n < 0 && use_tls && !*out_cancelled && !*out_timed_out) ? 0 : n;
+    };
 
-    std::string req = meth + " " + url.request_target() + " HTTP/1.1\r\nHost: " + authority + "\r\n";
-    if (!has_ua) req += "User-Agent: " + _user_agent + "\r\n";
-    if (!has_accept) req += "Accept: */*\r\n";
-    if (!has_ae) req += "Accept-Encoding: identity\r\n";
-    if (!has_cookie) {
-        std::string ch = build_cookie_header(url, false, true, !xhr && idempotent);
-        if (!ch.empty()) req += "Cookie: " + ch + "\r\n";
-    }
-    req += custom_hdrs;
-    if (!req_body.empty() || meth == "POST" || meth == "PUT" || meth == "PATCH") {
-        if (!has_ct) req += "Content-Type: application/octet-stream\r\n";
-        req += "Content-Length: " + std::to_string(req_body.size()) + "\r\n";
-    }
-    req += "Connection: keep-alive\r\n\r\n";
-    if (!req_body.empty()) req.append(req_body.data(), req_body.size());
-
-    // Send request and read response header block (bounded to 128 KiB),
-    // retrying stale keep-alive send failure or immediate EOF once on a fresh connection.
-    bool cancelled = false, timed_out = false;
-    std::vector<uint8_t> hdr_buf;
-    size_t hdr_end = std::string::npos;
-    uint8_t rbuf[65536];
-
+    // Retry a stale keep-alive connection (send failure or immediate EOF) once on a fresh one.
+    H1Exchange x;
     for (int attempt = 0; attempt < 2; ++attempt) {
+        x = {};
         size_t sent = 0;
-        bool send_ok = true;
-        cancelled = false;
-        timed_out = false;
         while (sent < req.size()) {
             ssize_t w = sock_write_cancelable(
                 fd, use_tls ? tls.get() : nullptr,
                 reinterpret_cast<const uint8_t*>(req.data() + sent), req.size() - sent,
-                cancel, idle_timeout_ms, &cancelled, &timed_out);
-            if (w <= 0) { send_ok = false; break; }
+                cancel, idle_timeout_ms, &x.cancelled, &x.timed_out);
+            if (w <= 0) break;
             sent += static_cast<size_t>(w);
         }
-
-        hdr_buf.clear();
-        hdr_end = std::string::npos;
-        bool header_eof = false;
-
-        if (send_ok) {
-            while (hdr_end == std::string::npos) {
-                ssize_t n = sock_read_cancelable(fd, use_tls ? tls.get() : nullptr, rbuf, sizeof(rbuf),
-                                                 cancel, idle_timeout_ms, &cancelled, &timed_out);
-                if (n <= 0) {
-                    header_eof = true;
-                    break;
-                }
-                const size_t prev = hdr_buf.size();
-                hdr_buf.insert(hdr_buf.end(), rbuf, rbuf + n);
-                size_t start = prev > 3 ? (prev - 3) : 0;
-                for (size_t i = start; i + 3 < hdr_buf.size(); ++i) {
-                    if (hdr_buf[i] == '\r' && hdr_buf[i + 1] == '\n' && hdr_buf[i + 2] == '\r' && hdr_buf[i + 3] == '\n') {
-                        hdr_end = i;
-                        break;
-                    }
-                }
-                if (hdr_end == std::string::npos && hdr_buf.size() > 131072u) {
-                    sr.error = "HTTP response headers too large";
-                    close_conn();
-                    return sr;
-                }
-            }
-        }
-
-        if (send_ok && hdr_end != std::string::npos) break;
-
-        if (!cancelled && reused && idempotent && attempt == 0 && (!send_ok || (header_eof && hdr_buf.empty()))) {
-            close_conn();
-            reused = false;
-            fd = connect_tcp(url.host, port, sr.error, 5000, cancel);
-            if (fd < 0) return sr;
-            if (use_tls) {
-                set_sock_timeout_ms(fd, 4500);
-                tls = std::make_unique<TlsStream>();
-                if (!tls->connect(fd, url.host, sr.error, false, port, cancel, 4500)) {
-                    close_conn();
-                    return sr;
-                }
-            }
-            continue;
-        }
-
-        sr.error = cancelled ? "Stream cancelled"
-                             : (timed_out ? "Stream timed out"
-                                          : (!send_ok ? "HTTP send failed" : "Unexpected EOF in headers"));
-        sr.aborted = cancelled;
-        close_conn();
-        return sr;
-    }
-
-    // Parse status & headers
-    bool is_chunked = false;
-    bool has_cl = false;
-    bool server_close = false;
-    bool accept_ranges = false;
-    uint64_t expected_cl = 0;
-
-    std::string_view hdr_text(reinterpret_cast<const char*>(hdr_buf.data()), hdr_end);
-    size_t ls = 0;
-    bool fl = true;
-    while (ls < hdr_text.size()) {
-        size_t eol = hdr_text.find("\r\n", ls);
-        if (eol == std::string_view::npos) eol = hdr_text.size();
-        std::string_view ln = hdr_text.substr(ls, eol - ls);
-        ls = (eol + 2 <= hdr_text.size()) ? (eol + 2) : hdr_text.size();
-        if (fl) {
-            fl = false;
-            size_t sp1 = ln.find(' ');
-            if (sp1 != std::string_view::npos) {
-                size_t sp2 = ln.find(' ', sp1 + 1);
-                parse_int(sp2 == std::string_view::npos ? ln.substr(sp1 + 1) : ln.substr(sp1 + 1, sp2 - sp1 - 1), sr.status);
-            }
-            continue;
-        }
-        size_t col = ln.find(':');
-        if (col == std::string_view::npos) continue;
-        std::string k = ascii_lower(trim_view(ln.substr(0, col)));
-        std::string v = trim(ln.substr(col + 1));
-        if (k == "set-cookie") store_set_cookie(url, v);
-        else if (k == "alt-svc") record_alt_svc(url, v);
-        else if (k == "transfer-encoding" && ascii_lower(v).find("chunked") != std::string::npos) is_chunked = true;
-        else if (k == "content-length") {
-            int64_t clv = -1;
-            if (parse_i64(v, clv) && clv >= 0) {
-                has_cl = true;
-                expected_cl = static_cast<uint64_t>(clv);
-                sr.content_length = clv;
-            }
-        } else if (k == "connection" && ascii_lower(v).find("close") != std::string::npos) {
-            server_close = true;
-        } else if (k == "accept-ranges" && ascii_lower(v).find("bytes") != std::string::npos) {
-            accept_ranges = true;
-        }
-        sr.headers[k] = v;
-    }
-
-    if ((sr.status == 301 || sr.status == 302 || sr.status == 303 || sr.status == 307 || sr.status == 308) &&
-        redirects_left > 0) {
-        auto lit = sr.headers.find("location");
-        if (lit != sr.headers.end() && !lit->second.empty()) {
-            close_conn();
-            return follow_stream_redirect(sr.status, lit->second);
-        }
-    }
-
-    if (auto ct = sr.headers.find("content-type"); ct != sr.headers.end()) sr.content_type = ct->second;
-    HttpStreamHead head{sr.status, sr.final_url, sr.headers, sr.content_type, sr.content_length, accept_ranges};
-    if (on_headers && !on_headers(head)) {
-        sr.aborted = true;
-        close_conn();
-        return sr;
-    }
-
-    const bool bodyless = ascii_ieq(meth, "HEAD") || (sr.status >= 100 && sr.status < 200) ||
-                          sr.status == 204 || sr.status == 304;
-    if (bodyless) {
-        if (!server_close && _pool && hdr_buf.size() == hdr_end + 4) {
-            _pool->release(origin_key, fd, std::move(tls));
-            fd = -1;
+        if (sent == req.size()) {
+            x = read_h1_response(read_some, ascii_ieq(meth, "HEAD"),
+                                 [&](const H1Head& h) { return accept_head(h.status, h.fields); }, accept_body);
         } else {
-            close_conn();
+            x.error = x.cancelled ? "HTTP request cancelled" : (x.timed_out ? "HTTP request timed out" : "HTTP send failed");
         }
-        return sr;
+        if (x.got_data || x.cancelled || !reused || !idempotent || attempt > 0) break;
+
+        close_conn();
+        reused = false;
+        fd = connect_tcp(url.host, port, sr.error, 5000, cancel);
+        if (fd < 0) return sr;
+        if (use_tls) {
+            set_sock_timeout_ms(fd, 4500);
+            tls = std::make_unique<TlsStream>();
+            if (!tls->connect(fd, url.host, sr.error, false, port, cancel, 4500)) {
+                close_conn();
+                return sr;
+            }
+        }
     }
 
-    // Stream any body bytes already present in hdr_buf, then continue reading 64 KiB chunks directly
-    const uint8_t* init_ptr = hdr_buf.data() + hdr_end + 4;
-    const size_t init_len = hdr_buf.size() - (hdr_end + 4);
-    ChunkedStreamDecoder chunk_dec;
-    bool clean_complete = false;
-
-    auto deliver_span = [&](const uint8_t* p, size_t n) -> bool {
-        if (n == 0) return true;
-        if (is_chunked) {
-            bool ok = chunk_dec.feed(p, n, on_chunk, sr.aborted, sr.bytes_received);
-            if (!ok) {
-                if (!sr.aborted) sr.error = "Malformed chunked stream";
-                return false;
-            }
-            if (chunk_dec.state == ChunkedStreamDecoder::State::Done) {
-                clean_complete = true;
-                return false;
-            }
-            return true;
-        }
-        size_t take = n;
-        if (has_cl) {
-            const uint64_t rem = (expected_cl > sr.bytes_received) ? (expected_cl - sr.bytes_received) : 0;
-            if (static_cast<uint64_t>(take) > rem) take = static_cast<size_t>(rem);
-        }
-        if (take > 0) {
-            if (on_chunk && !on_chunk(p, take)) {
-                sr.aborted = true;
-                return false;
-            }
-            sr.bytes_received += take;
-        }
-        if (has_cl && sr.bytes_received >= expected_cl) {
-            clean_complete = true;
-            return false;
-        }
-        return true;
-    };
-
-    bool keep_reading = true;
-    if (has_cl && expected_cl == 0) {
-        clean_complete = true;
-        keep_reading = false;
-    } else if (init_len > 0) {
-        keep_reading = deliver_span(init_ptr, init_len);
-    }
-
-    while (keep_reading) {
-        ssize_t n = sock_read_cancelable(fd, use_tls ? tls.get() : nullptr, rbuf, sizeof(rbuf),
-                                         cancel, idle_timeout_ms, &cancelled, &timed_out);
-        if (n < 0) {
-            sr.error = cancelled ? "Stream cancelled" : (timed_out ? "Stream idle timeout" : "Stream read error");
-            sr.aborted = cancelled;
-            break;
-        }
-        if (n == 0) {
-            if (!is_chunked && !has_cl) clean_complete = true;
-            else if (has_cl && sr.bytes_received < expected_cl) sr.error = "Truncated HTTP stream";
-            else if (is_chunked && chunk_dec.state != ChunkedStreamDecoder::State::Done) sr.error = "Truncated chunked stream";
-            break;
-        }
-        keep_reading = deliver_span(rbuf, static_cast<size_t>(n));
-    }
-
-    if (clean_complete && !server_close && !sr.aborted && sr.error.empty() && _pool && (is_chunked || has_cl)) {
+    if (x.reusable && _pool) {
         _pool->release(origin_key, fd, std::move(tls));
         fd = -1;
     } else {
         close_conn();
     }
+    if (is_redirect) return follow_stream_redirect(sr.status, redir_loc);
+    if (!x.error.empty()) sr.error = std::move(x.error);
+    sr.aborted = sr.aborted || x.cancelled;
     return sr;
 }
 
