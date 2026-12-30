@@ -267,71 +267,114 @@ void test_jpeg_decoder() {
 }
 
 void test_jxl_decoder() {
-    // Build a minimal valid bare JXL codestream (0xFF 0x0A) for a 2x1 RGB Modular lossless image
-    std::vector<uint8_t> cs;
-    cs.push_back(0xFF);
-    cs.push_back(0x0A);
-    uint64_t bitbuf = 0;
-    int bitcnt = 0;
-    auto put_bits = [&](uint64_t v, int n) {
-        for (int i = 0; i < n; ++i) {
-            bitbuf |= ((v >> i) & 1ULL) << bitcnt;
-            if (++bitcnt == 8) { cs.push_back(static_cast<uint8_t>(bitbuf)); bitbuf = 0; bitcnt = 0; }
-        }
+    // 1. Spec-compliant 4x2 RGB Modular lossless JXL bare codestream (ISO/IEC 18181-1)
+    // Pixels: (20,40,60), (10,30,50), (200,100,50), (0,255,128), (255,0,0), (0,255,0), (0,0,255), (128,128,128)
+    static constexpr uint8_t kModJxl[] = {
+        0xFF, 0x0A, 0x08, 0x70, 0x10, 0x50, 0x5C, 0x08, 0x08, 0x00, 0x01, 0x00, 0x94, 0x00, 0x4B, 0x18,
+        0x8B, 0x15, 0xC2, 0x09, 0x78, 0x73, 0x25, 0xB9, 0x0B, 0x44, 0x01, 0x60, 0x32, 0x15, 0x8D, 0x07,
+        0x67, 0x23, 0x89, 0x0C, 0xA1, 0x4B, 0xFD, 0xE8, 0x91, 0xE7, 0xCA, 0x7D, 0x8D, 0x10, 0x40, 0x22,
+        0xC0, 0x6C, 0x07,
     };
-    auto pad_byte = [&]() { if (bitcnt) { cs.push_back(static_cast<uint8_t>(bitbuf)); bitbuf = 0; bitcnt = 0; } };
-
-    // SizeHeader: div8=0, h=1 (sel=0, 9 bits=0), ratio=0, w=2 (sel=0, 9 bits=1)
-    put_bits(0, 1); put_bits(0, 2); put_bits(0, 9);
-    put_bits(0, 3); put_bits(0, 2); put_bits(1, 9);
-    // ImageMetadata: all_default=0, extra_fields=0, float=0, bps=8(sel=0), mod16=1,
-    //                extra_ch=0(sel=0), xyb_encoded=0, colour_all_default=1, extensions=0(sel=0)
-    put_bits(0, 1); put_bits(0, 1); put_bits(0, 1); put_bits(0, 2); put_bits(1, 1);
-    put_bits(0, 2); put_bits(0, 1); put_bits(1, 1); put_bits(0, 2);
-    pad_byte();
-
-    // FrameHeader: all_default=0, frame_type=0(2b), encoding=1(Modular,1b), flags=0(sel=0,2b),
-    //              do_ycbcr=0(1b), upsampling=0(2b), group_size=1(2b), num_passes=1(sel=0,2b),
-    //              have_crop=0(1b), name_len=0(sel=0,2b), restoration_all_default=1(1b), ext=0(sel=0,2b)
-    put_bits(0, 1); put_bits(0, 2); put_bits(1, 1); put_bits(0, 2);
-    put_bits(0, 1); put_bits(0, 2); put_bits(1, 2); put_bits(0, 2);
-    put_bits(0, 1); put_bits(0, 2); put_bits(1, 1); put_bits(0, 2);
-    // TOC: permuted=0, pad, group_sz=0 (sel=0, 10b), pad
-    put_bits(0, 1); pad_byte(); put_bits(0, 2); put_bits(0, 10); pad_byte();
-    // Modular: use_global_tree=0, nb_transforms=0 (sel=0, 2b), predictor=0 (Zero, 4b)
-    put_bits(0, 1); put_bits(0, 2); put_bits(0, 4);
-    // Samples (zigzag varints) for 2 pixels: pixel0=(20, 40, 60), pixel1=(10, 30, 50)
-    auto put_zig = [&](int32_t v) {
-        uint32_t u = (v >= 0) ? static_cast<uint32_t>(v * 2) : static_cast<uint32_t>(-v * 2 - 1);
-        while (u >= 0x80u) { put_bits((u & 0x7Fu) | 0x80u, 8); u >>= 7; }
-        put_bits(u, 8);
-    };
-    put_zig(20); put_zig(10); // R
-    put_zig(40); put_zig(30); // G
-    put_zig(60); put_zig(50); // B
-    pad_byte();
 
     usr::JxlInfo info{};
-    CHECK(usr::probe_jxl(cs.data(), cs.size(), info));
-    CHECK(info.width == 2 && info.height == 1 && info.bits_per_sample == 8 && !info.xyb_encoded);
+    CHECK(usr::probe_jxl(kModJxl, sizeof(kModJxl), info));
+    CHECK(info.width == 4 && info.height == 2 && info.bits_per_sample == 8 && !info.xyb_encoded);
 
     brwsr::Image img;
-    CHECK(brwsr::decode_jxl(cs.data(), cs.size(), img));
-    CHECK(img.width == 2 && img.height == 1);
+    CHECK(brwsr::decode_jxl(kModJxl, sizeof(kModJxl), img));
+    CHECK(img.width == 4 && img.height == 2);
     CHECK(img.rgba[0] == 20 && img.rgba[1] == 40 && img.rgba[2] == 60 && img.rgba[3] == 255);
     CHECK(img.rgba[4] == 10 && img.rgba[5] == 30 && img.rgba[6] == 50 && img.rgba[7] == 255);
+    CHECK(img.rgba[8] == 200 && img.rgba[9] == 100 && img.rgba[10] == 50 && img.rgba[11] == 255);
+    CHECK(img.rgba[16] == 255 && img.rgba[17] == 0 && img.rgba[18] == 0 && img.rgba[19] == 255);
+    CHECK(img.rgba[28] == 128 && img.rgba[29] == 128 && img.rgba[30] == 128 && img.rgba[31] == 255);
 
-    // Also wrap inside ISOBMFF JXL container (signature box + jxlc box)
+    // 2. Spec-compliant 16x16 VarDCT lossy RGB JXL (left half red ~(220,40,30), right half blue ~(30,80,220))
+    static constexpr uint8_t kVarDctJxl[] = {
+        0xFF, 0x0A, 0x43, 0x40, 0x42, 0x71, 0x21, 0x00, 0x15, 0x88, 0x02, 0x00, 0xAC, 0x01, 0xB5, 0x9F,
+        0x20, 0x00, 0x00, 0x15, 0x2A, 0xA3, 0x8C, 0x1B, 0xBC, 0x9C, 0xEB, 0xF9, 0xF2, 0x43, 0x87, 0xC5,
+        0xB4, 0x8D, 0xEB, 0x0C, 0x6D, 0xB5, 0x6D, 0x61, 0x09, 0x63, 0xB3, 0xBD, 0x30, 0x48, 0x48, 0x38,
+        0x83, 0x6D, 0x93, 0xF1, 0x29, 0x6E, 0x9E, 0x90, 0x9C, 0x47, 0x66, 0x05, 0xEE, 0xF4, 0xF2, 0x4D,
+        0x59, 0x9A, 0x1C, 0x8E, 0x32, 0x20, 0x84, 0x06, 0x2A, 0xA4, 0x40, 0x12, 0x32, 0x18, 0xBC, 0x8C,
+        0x97, 0x99, 0x31, 0xE3, 0x65, 0xCC, 0xA4, 0x07, 0x4E, 0x09, 0x58, 0x45, 0xFF, 0x3F, 0x39, 0x23,
+        0x78, 0x92, 0x61, 0xFB, 0xA0, 0xFC, 0xDF, 0x73, 0xBA, 0xBB, 0xAC, 0xE8, 0x74, 0xBA, 0xB8, 0x0F,
+        0xAC, 0x48, 0x4A, 0x55, 0x2D, 0xB4, 0xE1, 0xC6, 0x00,
+    };
+    usr::JxlInfo vinfo{};
+    CHECK(usr::probe_jxl(kVarDctJxl, sizeof(kVarDctJxl), vinfo));
+    CHECK(vinfo.width == 16 && vinfo.height == 16 && vinfo.xyb_encoded && !vinfo.has_alpha);
+
+    brwsr::Image vimg;
+    CHECK(brwsr::decode_jxl(kVarDctJxl, sizeof(kVarDctJxl), vimg));
+    CHECK(vimg.width == 16 && vimg.height == 16);
+    // Left side pixel (2,8): strongly red
+    size_t p_left = (8 * 16 + 2) * 4;
+    CHECK(vimg.rgba[p_left + 0] > 190 && vimg.rgba[p_left + 1] < 70 && vimg.rgba[p_left + 2] < 60 && vimg.rgba[p_left + 3] == 255);
+    // Right side pixel (13,8): strongly blue
+    size_t p_right = (8 * 16 + 13) * 4;
+    CHECK(vimg.rgba[p_right + 0] < 60 && vimg.rgba[p_right + 1] < 110 && vimg.rgba[p_right + 2] > 190 && vimg.rgba[p_right + 3] == 255);
+
+    // 3. Spec-compliant 16x16 VarDCT lossy + Modular Alpha JXL (top half opaque green, bottom half transparent)
+    static constexpr uint8_t kAlphaJxl[] = {
+        0xFF, 0x0A, 0x43, 0xC0, 0x4E, 0x00, 0x4C, 0x80, 0x28, 0x00, 0x4C, 0x01, 0xB5, 0x9F, 0x20, 0x00,
+        0x00, 0x15, 0x2A, 0xA3, 0x8C, 0x1B, 0xBC, 0x9C, 0xEB, 0xF9, 0xF2, 0x43, 0x87, 0xC5, 0xB4, 0x8D,
+        0xEB, 0x0C, 0x6D, 0xB5, 0x6D, 0x61, 0x09, 0x63, 0xB3, 0x3D, 0x17, 0x0A, 0x06, 0x09, 0x01, 0x70,
+        0xC1, 0x5D, 0x54, 0x24, 0x23, 0xE3, 0x5D, 0x00, 0x04, 0x00, 0x17, 0x82, 0xDD, 0x2A, 0x7F, 0xB3,
+        0x3C, 0x10, 0x81, 0x8D, 0x63, 0xCD, 0x18, 0xC0, 0xB8, 0x37, 0x87, 0x07, 0x54, 0xDC, 0x9A, 0x5A,
+        0x00, 0x1C, 0xA3, 0x14, 0x03, 0x1E, 0xAA, 0x79, 0x01, 0x00, 0x08, 0xB8, 0x95, 0x24, 0x00,
+    };
+    usr::JxlInfo ainfo{};
+    CHECK(usr::probe_jxl(kAlphaJxl, sizeof(kAlphaJxl), ainfo));
+    CHECK(ainfo.width == 16 && ainfo.height == 16 && ainfo.has_alpha && ainfo.num_extra_channels == 1);
+
+    brwsr::Image aimg;
+    CHECK(brwsr::decode_jxl(kAlphaJxl, sizeof(kAlphaJxl), aimg));
+    CHECK(aimg.width == 16 && aimg.height == 16);
+    size_t p_top = (2 * 16 + 8) * 4;
+    size_t p_bot = (12 * 16 + 8) * 4;
+    CHECK(aimg.rgba[p_top + 1] > 170 && aimg.rgba[p_top + 3] == 255);
+    CHECK(aimg.rgba[p_bot + 3] == 0);
+
+    // 4. ISOBMFF container with single jxlc box
     std::vector<uint8_t> box = {0x00,0x00,0x00,0x0C, 'J','X','L',' ', 0x0D,0x0A,0x87,0x0A};
-    uint32_t jxlc_len = static_cast<uint32_t>(8 + cs.size());
     uint8_t len_be[4];
-    abi::wr_be32(len_be, jxlc_len);
+    abi::wr_be32(len_be, static_cast<uint32_t>(8 + sizeof(kModJxl)));
     box.insert(box.end(), len_be, len_be + 4);
     box.insert(box.end(), {'j','x','l','c'});
-    box.insert(box.end(), cs.begin(), cs.end());
+    box.insert(box.end(), kModJxl, kModJxl + sizeof(kModJxl));
     brwsr::Image cimg;
     CHECK(brwsr::decode_image(box.data(), box.size(), cimg));
-    CHECK(cimg.width == 2 && cimg.height == 1 && cimg.rgba[0] == 20 && cimg.rgba[5] == 30);
+    CHECK(cimg.width == 4 && cimg.height == 2 && cimg.rgba[0] == 20 && cimg.rgba[5] == 30);
+
+    // 5. ISOBMFF container with split jxlp partial codestream boxes + skipped brob metadata box
+    std::vector<uint8_t> pbox = {0x00,0x00,0x00,0x0C, 'J','X','L',' ', 0x0D,0x0A,0x87,0x0A};
+    auto append_box = [&](const char tag[4], const uint8_t* payload, size_t plen) {
+        uint8_t b[4];
+        abi::wr_be32(b, static_cast<uint32_t>(8 + plen));
+        pbox.insert(pbox.end(), b, b + 4);
+        pbox.insert(pbox.end(), tag, tag + 4);
+        pbox.insert(pbox.end(), payload, payload + plen);
+    };
+    const uint8_t dummy_brob[8] = {'E','x','i','f', 1, 2, 3, 4};
+    append_box("brob", dummy_brob, sizeof(dummy_brob));
+    size_t split = sizeof(kVarDctJxl) / 2;
+    std::vector<uint8_t> part0(4 + split);
+    abi::wr_be32(part0.data(), 0u);
+    std::memcpy(part0.data() + 4, kVarDctJxl, split);
+    append_box("jxlp", part0.data(), part0.size());
+    std::vector<uint8_t> part1(4 + (sizeof(kVarDctJxl) - split));
+    abi::wr_be32(part1.data(), 0x80000001u); // bit 31 = last partial box
+    std::memcpy(part1.data() + 4, kVarDctJxl + split, sizeof(kVarDctJxl) - split);
+    append_box("jxlp", part1.data(), part1.size());
+
+    brwsr::Image pimg;
+    CHECK(brwsr::decode_image(pbox.data(), pbox.size(), pimg));
+    CHECK(pimg.width == 16 && pimg.height == 16);
+    CHECK(pimg.rgba[p_left + 0] > 190 && pimg.rgba[p_right + 2] > 190);
+
+    // 6. Malformed / truncated input rejected safely
+    brwsr::Image bad;
+    CHECK(!brwsr::decode_jxl(kVarDctJxl, 10, bad));
 }
 
 void test_ttf_font() {
