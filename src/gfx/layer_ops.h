@@ -17,8 +17,8 @@ float filter_outset(const FilterList& filters);
 // Number of filters that move or spread colour.
 int filter_spreads(const FilterList& filters);
 
-// Factor by which a layer whose shorter side has `side` pixels may shrink before a wide blur.
-int filter_reduction(const FilterList& filters, float scale, int side);
+// Factor by which a layer may shrink before a wide blur.
+int filter_reduction(const FilterList& filters, float scale);
 
 // Applies the filters in order to a w x h premultiplied buffer; `scale` converts px to pixels.
 void apply_filters(uint8_t* px, int w, int h, const FilterList& filters, float scale);

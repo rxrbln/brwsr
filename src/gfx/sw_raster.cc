@@ -840,6 +840,15 @@ private:
         }
     }
 
+    // Whole cells of a reduced copy that cover [a, b]. Their grid starts at the content of the group and
+    // not at the clip, so painting only a part of the group gives the same pixels.
+    struct CellSpan { double start, size; };
+    static CellSpan cell_span(double a, double b, double content, int cell) {
+        const double from = std::floor(content);
+        const double start = from + std::floor((std::floor(a) - from) / cell) * cell;
+        return {start, std::max(1.0, std::ceil((std::ceil(b) - start) / cell)) * cell};
+    }
+
     bool push_transform(const DrawCmd& cmd, const GroupInfo& g) {
         Surface& sf = top();
         const float* m = cmd.transform;
@@ -890,9 +899,11 @@ private:
         const double room = surface_room();
         const double want = (local.w * s + 6.0) * (local.h * s + 6.0);
         if (want > room) s *= std::sqrt(room / want);
-        const double pad = 2.0;
-        const double ox = std::floor(local.x * s - pad), oy = std::floor(local.y * s - pad);
-        const double ow = std::ceil((local.x + local.w) * s + pad) - ox, oh = std::ceil((local.y + local.h) * s + pad) - oy;
+        const int reduce = static_cast<int>(std::clamp(s / output, 1.0, 1e6));
+        const double pad = 2.0 * reduce;
+        const CellSpan sx = cell_span(local.x * s - pad, (local.x + local.w) * s + pad, g.content.x * s, reduce);
+        const CellSpan sy = cell_span(local.y * s - pad, (local.y + local.h) * s + pad, g.content.y * s, reduce);
+        const double ox = sx.start, oy = sy.start, ow = sx.size, oh = sy.size;
         if (!(ow >= 1.0) || !(oh >= 1.0) || ow * oh > room * 2.0 + 4096.0) return false;
 
         Surface off;
@@ -902,7 +913,7 @@ private:
         off.shift_x = static_cast<float>(-ox);
         off.shift_y = static_cast<float>(-oy);
         off.target = target;
-        off.reduce = static_cast<int>(std::min(s / output, 1e6));
+        off.reduce = reduce;
         const double k = s / sf.scale;
         off.inv[0] = ia * k; off.inv[1] = ib * k;
         off.inv[2] = ic * k; off.inv[3] = id * k;
@@ -941,14 +952,15 @@ private:
 
         Surface off;
         off.scale = static_cast<float>(sf.scale * k);
-        off.reduce = filter_reduction(cmd.layer->filters, off.scale,
-                                      static_cast<int>(std::min(area.x1 - area.x0, area.y1 - area.y0) * k));
+        off.reduce = filter_reduction(cmd.layer->filters, off.scale);
         // Keeps the soft edge of the resampled surface outside the visible part.
         if (k < 1.0 || off.reduce > 1) pad += static_cast<int>(std::ceil(2.0 * off.reduce / k));
         area = {area.x0 - pad, area.y0 - pad, area.x1 + pad, area.y1 + pad};
-        const double ox = std::floor(area.x0 * k), oy = std::floor(area.y0 * k);
-        off.w = std::max(1, static_cast<int>(std::ceil(area.x1 * k) - ox));
-        off.h = std::max(1, static_cast<int>(std::ceil(area.y1 * k) - oy));
+        const CellSpan sx = cell_span(area.x0 * k, area.x1 * k, content.x0 * k, off.reduce);
+        const CellSpan sy = cell_span(area.y0 * k, area.y1 * k, content.y0 * k, off.reduce);
+        const double ox = sx.start, oy = sy.start;
+        off.w = static_cast<int>(sx.size);
+        off.h = static_cast<int>(sy.size);
         off.shift_x = static_cast<float>(sf.shift_x * k - ox);
         off.shift_y = static_cast<float>(sf.shift_y * k - oy);
         off.target = target;

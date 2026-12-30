@@ -17,6 +17,7 @@ namespace {
 
 constexpr float kDirectSigma = 2.0f; // below this three box passes differ visibly from a Gaussian
 constexpr float kWideLines = 4.0f;   // from this many line lengths on the Gaussian is flat across a line
+constexpr float kCellSigma = 8.0f;   // blurs that are wide for their line run on averaged cells, this many per sigma
 constexpr int   kBatch = 16;         // neighbouring lines blurred together, which the compiler vectorizes
 
 // Weights of a box of width 2 * r + 1 plus two partial samples `edge`.
@@ -88,19 +89,6 @@ void gaussian_blur(uint8_t* px, int w, int h, int channels, float sigma_x, float
     for (int axis = 0; axis < 2; ++axis) {
         const float sigma = axis == 0 ? sigma_x : sigma_y;
         if (!(sigma > 0.05f)) continue;
-        std::vector<float> kernel;
-        Box box;
-        if (sigma < kDirectSigma) {
-            const int r = static_cast<int>(std::ceil(sigma * 3.0f));
-            float sum = 0.0f;
-            for (int k = 0; k <= r; ++k) {
-                kernel.push_back(std::exp(-0.5f * static_cast<float>(k * k) / (sigma * sigma)));
-                sum += k == 0 ? kernel.back() : kernel.back() * 2.0f;
-            }
-            for (float& k : kernel) k /= sum;
-        } else {
-            box = box_for(sigma);
-        }
         const int n = axis == 0 ? w : h;
         const size_t stride = static_cast<size_t>(w) * static_cast<size_t>(channels);
         const size_t step = axis == 0 ? static_cast<size_t>(channels) : stride;
@@ -113,8 +101,26 @@ void gaussian_blur(uint8_t* px, int w, int h, int channels, float sigma_x, float
             for (size_t l = 0; l < lines; ++l) wide_blur_line(px + line_start(l), step, n, sigma, extend_edges);
             continue;
         }
-        const int pad = blur_margin(sigma) + 1; // at most about 12 line lengths
-        const int total = n + pad * 2;
+        // Keeps the padding short. Averaging into cells and interpolating between them blurs too, which counts as part of sigma.
+        const int cell = sigma * 2.0f < static_cast<float>(n) ? 1 : std::max(1, static_cast<int>(sigma / kCellSigma));
+        const float fc = static_cast<float>(cell);
+        const float cell_sigma = cell == 1 ? sigma : std::sqrt(sigma * sigma / (fc * fc) - 0.25f + 1.0f / (12.0f * fc * fc));
+        std::vector<float> kernel;
+        Box box;
+        if (cell_sigma < kDirectSigma) {
+            const int r = static_cast<int>(std::ceil(cell_sigma * 3.0f));
+            float sum = 0.0f;
+            for (int k = 0; k <= r; ++k) {
+                kernel.push_back(std::exp(-0.5f * static_cast<float>(k * k) / (cell_sigma * cell_sigma)));
+                sum += k == 0 ? kernel.back() : kernel.back() * 2.0f;
+            }
+            for (float& k : kernel) k /= sum;
+        } else {
+            box = box_for(cell_sigma);
+        }
+        const int cells = (n + cell - 1) / cell;
+        const int pad = blur_margin(cell_sigma) + 1;
+        const int total = cells + pad * 2;
         std::vector<float> a(static_cast<size_t>(total) * kBatch), b(a.size());
         for (size_t l0 = 0; l0 < lines; l0 += kBatch) {
             const int cnt = static_cast<int>(std::min<size_t>(kBatch, lines - l0));
@@ -123,22 +129,26 @@ void gaussian_blur(uint8_t* px, int w, int h, int channels, float sigma_x, float
             for (int k = 0; k < cnt; ++k) {
                 const uint8_t* p = px + line_start(l0 + static_cast<size_t>(k));
                 float* o = a.data() + static_cast<size_t>(pad) * kBatch + k;
+                const float first = p[0], last = p[static_cast<size_t>(n - 1) * step];
                 for (int i = 0; i < n; ++i) {
                     const uint8_t v = p[static_cast<size_t>(i) * step];
                     any |= v;
-                    o[static_cast<size_t>(i) * kBatch] = v;
+                    o[static_cast<size_t>(i / cell) * kBatch] += v;
+                }
+                if (cell > 1) {
+                    if (extend_edges) o[static_cast<size_t>(cells - 1) * kBatch] += last * static_cast<float>(cells * cell - n);
+                    for (int i = 0; i < cells; ++i) o[static_cast<size_t>(i) * kBatch] /= fc;
                 }
                 if (!extend_edges) continue;
-                const float first = p[0], last = p[static_cast<size_t>(n - 1) * step];
                 for (int i = 0; i < pad; ++i) {
                     a[static_cast<size_t>(i) * kBatch + static_cast<size_t>(k)] = first;
-                    a[static_cast<size_t>(pad + n + i) * kBatch + static_cast<size_t>(k)] = last;
+                    a[static_cast<size_t>(pad + cells + i) * kBatch + static_cast<size_t>(k)] = last;
                 }
             }
             if (!any) continue;
             if (!kernel.empty()) {
                 const int r = static_cast<int>(kernel.size()) - 1;
-                for (int i = pad; i < pad + n; ++i) {
+                for (int i = pad; i < pad + cells; ++i) {
                     const float* c = a.data() + static_cast<ptrdiff_t>(i) * kBatch;
                     float* o = b.data() + static_cast<ptrdiff_t>(i) * kBatch;
                     for (int k = 0; k < kBatch; ++k) o[k] = c[k] * kernel[0];
@@ -158,6 +168,16 @@ void gaussian_blur(uint8_t* px, int w, int h, int channels, float sigma_x, float
             for (int k = 0; k < cnt; ++k) {
                 uint8_t* p = px + line_start(l0 + static_cast<size_t>(k));
                 const float* s = a.data() + static_cast<size_t>(pad) * kBatch + k;
+                if (cell > 1) {
+                    for (int i = 0; i < n; ++i) {
+                        const float at = (static_cast<float>(i) + 0.5f) / fc - 0.5f;
+                        const int c = static_cast<int>(std::floor(at));
+                        const float lo = s[static_cast<ptrdiff_t>(c) * kBatch], hi = s[static_cast<ptrdiff_t>(c + 1) * kBatch];
+                        p[static_cast<size_t>(i) * step] =
+                            static_cast<uint8_t>(std::clamp(lo + (hi - lo) * (at - static_cast<float>(c)) + 0.5f, 0.0f, 255.0f));
+                    }
+                    continue;
+                }
                 for (int i = 0; i < n; ++i)
                     p[static_cast<size_t>(i) * step] =
                         static_cast<uint8_t>(std::clamp(s[static_cast<size_t>(i) * kBatch] + 0.5f, 0.0f, 255.0f));

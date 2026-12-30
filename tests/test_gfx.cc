@@ -511,6 +511,50 @@ void test_gl_layers(Both& t) {
     CHECK(t.same(0, 0, kGlW, kGlH, 4));
 }
 
+// A page painted in narrow bands looks like the page painted at once.
+void test_band_independence() {
+    constexpr int W = 240, H = 900, kBand = 37;
+    DisplayList dl;
+    dl.content_height = H;
+    FilterOp blur, shadow;
+    blur.amount = 24.0f;
+    shadow.kind = FilterOp::Kind::DropShadow;
+    shadow.amount = 6.0f;
+    shadow.dx = 9.0f;
+    shadow.dy = -30.0f;
+    shadow.color = Color::black();
+    dl.cmds.push_back(layer_cmd(1.0f, BlendMode::Normal, {blur}));
+    dl.fill_rect({20, 100, 100, 200}, Color::black());
+    dl.fill_rect({90, 330, 90, 60}, Color::rgb(200, 0, 0));
+    DisplayList::pop_layer_into(dl.cmds);
+    dl.cmds.push_back(layer_cmd(1.0f, BlendMode::Normal, {shadow}));
+    dl.fill_rect({30, 500, 80, 40}, Color::rgb(0, 0, 255));
+    DisplayList::pop_layer_into(dl.cmds);
+    const float c = 0.3f * std::cos(0.2f), n = 0.3f * std::sin(0.2f), m[6] = {c, n, -n, c, 60, 600};
+    DisplayList::push_transform_into(dl.cmds, m);
+    for (int i = 0; i < 30; ++i) dl.fill_rect({0, i * 25.0f, 400, 11}, Color::black());
+    DisplayList::pop_transform_into(dl.cmds);
+
+    FontEngine fonts;
+    std::vector<uint8_t> whole(static_cast<size_t>(W) * H * 4u), band(static_cast<size_t>(W) * kBand * 4u);
+    SoftwareRenderer::render_band(dl, fonts, whole.data(), W, H, 0.0f);
+    int worst[3] = {0, 0, 0}; // blur, shadow, transform
+    for (int y0 = 0; y0 + kBand <= H; y0 += kBand) {
+        SoftwareRenderer::render_band(dl, fonts, band.data(), W, kBand, static_cast<float>(y0));
+        for (size_t i = 0; i < band.size(); ++i) {
+            const size_t at = static_cast<size_t>(y0) * W * 4u + i;
+            const int y = static_cast<int>(at / (W * 4u));
+            int& w = worst[y < 460 ? 0 : y < 580 ? 1 : 2];
+            w = std::max(w, std::abs(whole[at] - band[i]));
+        }
+    }
+    if (worst[0] > 2 || worst[1] > 2 || worst[2] > 2)
+        std::fprintf(stderr, "  bands differ by up to %d (blur), %d (shadow), %d (transform)\n", worst[0], worst[1], worst[2]);
+    CHECK(worst[0] <= 2);
+    CHECK(worst[1] <= 2);
+    CHECK(worst[2] <= 2);
+}
+
 void test_tiled_background() {
     // 10x10 px image, painted 60 x 40 times.
     Page p(R"HTML(<style>div{background-image:url(data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAoAAAAKCAYAAACNMs+9AAAAGUlEQVR4nGP4z8DwHx1jEfqPVXRUIe0UAgAvJ8c55JULYQAAAABJRU5ErkJggg==)}</style>
@@ -1028,6 +1072,7 @@ void run_gfx_tests() {
     test_huge_blur();
     test_layers();
     test_huge_filters();
+    test_band_independence();
     test_tiled_background();
     test_svg_clip_from_style();
     test_canvas_size();

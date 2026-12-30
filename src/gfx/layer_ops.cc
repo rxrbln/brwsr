@@ -71,21 +71,29 @@ ColorMatrix color_matrix(const FilterOp& op) {
 void drop_shadow(uint8_t* px, int w, int h, const FilterOp& op, float scale) {
     auto offset = [scale](float v) { return static_cast<int>(std::round(std::clamp(v * scale, -1e8f, 1e8f))); };
     const int dx = offset(op.dx), dy = offset(op.dy);
-    std::vector<uint8_t> a(static_cast<size_t>(w) * static_cast<size_t>(h));
-    for (int y = std::max(0, dy); y < std::min(h, h + dy); ++y) {
-        for (int x = std::max(0, dx); x < std::min(w, w + dx); ++x)
-            a[static_cast<size_t>(y) * w + x] = px[(static_cast<size_t>(y - dy) * w + static_cast<size_t>(x - dx)) * 4u + 3u];
+    // Room for content that moves out of the buffer but still blurs back into it.
+    const int m = std::min(blur_margin(op.amount * scale), std::max(w, h));
+    const int left = std::clamp(-dx, 0, m), top = std::clamp(-dy, 0, m);
+    const int aw = w + left + std::clamp(dx, 0, m), ah = h + top + std::clamp(dy, 0, m);
+    std::vector<uint8_t> a(static_cast<size_t>(aw) * static_cast<size_t>(ah));
+    for (int y = std::max(0, top + dy); y < std::min(ah, h + top + dy); ++y) {
+        const uint8_t* from = px + static_cast<size_t>(y - top - dy) * static_cast<size_t>(w) * 4u + 3u;
+        for (int x = std::max(0, left + dx); x < std::min(aw, w + left + dx); ++x)
+            a[static_cast<size_t>(y) * static_cast<size_t>(aw) + static_cast<size_t>(x)] = from[static_cast<size_t>(x - left - dx) * 4u];
     }
-    gaussian_blur(a.data(), w, h, 1, op.amount * scale, op.amount * scale);
+    gaussian_blur(a.data(), aw, ah, 1, op.amount * scale, op.amount * scale);
     const uint8_t straight[4] = {op.color.r, op.color.g, op.color.b, op.color.a};
     uint8_t c[4];
     premultiply_px(straight, c);
-    for (size_t i = 0; i < a.size(); ++i, px += 4) {
-        if (!a[i] || px[3] == 255) continue;
-        uint8_t s[4];
-        for (int k = 0; k < 4; ++k) s[k] = div255_round(static_cast<uint32_t>(c[k]) * a[i]);
-        over_premul_px(s, px);
-        std::memcpy(px, s, 4);
+    for (int y = 0; y < h; ++y) {
+        const uint8_t* cov = a.data() + static_cast<size_t>(y + top) * static_cast<size_t>(aw) + left;
+        for (int x = 0; x < w; ++x, px += 4) {
+            if (!cov[x] || px[3] == 255) continue;
+            uint8_t s[4];
+            for (int k = 0; k < 4; ++k) s[k] = div255_round(static_cast<uint32_t>(c[k]) * cov[x]);
+            over_premul_px(s, px);
+            std::memcpy(px, s, 4);
+        }
     }
 }
 
@@ -164,13 +172,12 @@ int filter_spreads(const FilterList& filters) {
     }));
 }
 
-int filter_reduction(const FilterList& filters, float scale, int side) {
+int filter_reduction(const FilterList& filters, float scale) {
     constexpr float kKeepSigma = 4.0f; // with this much blur left, scaling up again adds no visible error
-    constexpr int kKeepSide = 16;
+    constexpr float kMaxCell = 64.0f; // the surface is padded by a few cells
     float sigma = 0.0f;
     for (const FilterOp& f : filters) if (f.kind == FilterOp::Kind::Blur) sigma = std::max(sigma, f.amount * scale);
-    const float most = static_cast<float>(std::max(1, side / kKeepSide));
-    return static_cast<int>(std::clamp(sigma / kKeepSigma, 1.0f, most));
+    return static_cast<int>(std::clamp(sigma / kKeepSigma, 1.0f, kMaxCell));
 }
 
 void apply_filters(uint8_t* px, int w, int h, const FilterList& filters, float scale) {
