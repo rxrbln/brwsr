@@ -60,17 +60,25 @@ namespace {
 
 constexpr uint32_t kDocNodeId = 0;
 constexpr uint32_t kWinNodeId = UINT32_MAX;
-constexpr int kMaxDispatchDepth = 16;
 constexpr int kMaxLoadedModules = 1024;
 constexpr int kMaxHttpFetches = 1024;
 constexpr int kMaxHttpFetchAttempts = 2048;
 
 struct EventListener {
-    uint32_t    node_id = 0;
+    uint64_t    seq = 0;
     std::string type;
     JSVal       fn = JS_UNDEF;
     bool        once = false;
     bool        capture = false;
+    bool        passive = false;
+    bool        removed = false; // checked right before the call, dispatch works on a snapshot
+};
+using ListenerList = std::vector<std::shared_ptr<EventListener>>;
+
+// Compiled on<type> content attribute, dropped by the GC hook when unused for one whole cycle.
+struct InlineHandler {
+    JSVal fn = JS_UNDEF;
+    bool  used = true;
 };
 
 struct DomBridge {
@@ -149,6 +157,7 @@ struct DomBridge {
     u32         pid_ev_stopProp = UINT32_MAX;
     u32         pid_ev_stopImm = UINT32_MAX;
     u32         pid_ev_composedPath = UINT32_MAX;
+    u32         pid_ev_inPassive = UINT32_MAX;
     u32         pid_ev_pointerId = UINT32_MAX;
     u32         pid_ev_pointerType = UINT32_MAX;
     u32         pid_ev_isPrimary = UINT32_MAX;
@@ -220,7 +229,10 @@ struct DomBridge {
     std::unordered_map<uint32_t, JSObject*> iframe_doc_wrappers;
     std::unordered_map<uint32_t, Node*>     iframe_root_to_el;
     std::unordered_map<uint32_t, Node*>     node_ptrs;
-    std::unordered_map<uint32_t, std::vector<EventListener>> listeners_by_node;
+    std::unordered_map<uint32_t, ListenerList> listeners_by_node;
+    std::unordered_map<std::string, InlineHandler> inline_handlers; // keyed by attribute source
+    uint64_t next_listener_seq = 1;
+    std::vector<JSVal> deferred_errors; // thrown near the stack limit, reported after unwinding
     std::unordered_map<std::string, uint32_t> listener_type_counts;
     std::unordered_map<uint32_t, std::unique_ptr<Node>> detached_nodes;
     uint64_t win_name_gen = 0;
@@ -2023,26 +2035,96 @@ JSVal wrap_node(DomBridge* b, Node* n) {
     return fromPtr(TAG_OBJ, o);
 }
 
+void drop_listener(DomBridge* br, uint32_t nid, uint64_t seq) {
+    auto mit = br->listeners_by_node.find(nid);
+    if (mit == br->listeners_by_node.end()) return;
+    auto& vec = mit->second;
+    for (auto it = vec.begin(); it != vec.end(); ++it) {
+        if ((*it)->seq != seq) continue;
+        (*it)->removed = true;
+        auto cit = br->listener_type_counts.find((*it)->type);
+        if (cit != br->listener_type_counts.end() && cit->second > 0) --cit->second;
+        vec.erase(it);
+        if (vec.empty()) br->listeners_by_node.erase(mit);
+        return;
+    }
+}
+
+// Registers `on_abort` with options.signal. Returns false if the signal is already aborted.
+bool bind_listener_signal(JSRuntime* r, JSVal opts, JSClosure* on_abort) {
+    JSVal roots[4] = { fromPtr(TAG_FUNC, on_abort), JS_UNDEF, JS_UNDEF, JS_UNDEF }; // cb, signal, args[2]
+    GcFrame gf{r->gcTop, roots, 4};
+    r->gcTop = &gf;
+    roots[1] = r->getProp(opts, r->internProp("signal"));
+    bool live = true;
+    if (isTag(roots[1], TAG_OBJ)) {
+        live = !isTruthy(r->getProp(roots[1], r->internProp("aborted")));
+        JSVal add = live ? r->getProp(roots[1], r->internProp("addEventListener")) : JS_UNDEF;
+        if (isTag(add, TAG_FUNC)) {
+            roots[2] = fromPtr(TAG_STR, r->newString("abort"));
+            JSVal args[2] = { roots[2], roots[0] };
+            r->call(add, roots[1], args, 2);
+        }
+    }
+    r->gcTop = gf.prev;
+    return live;
+}
+
+bool has_signal_option(JSRuntime* r, const JSVal* a, u32 argc) {
+    return argc >= 3 && isTag(a[2], TAG_OBJ) && isTag(r->getProp(a[2], r->internProp("signal")), TAG_OBJ);
+}
+
+// DOM Standard "default passive value"
+bool default_passive(const DomBridge* br, uint32_t nid, std::string_view type) {
+    if (type != "touchstart" && type != "touchmove" && type != "wheel" && type != "mousewheel") return false;
+    if (nid == kWinNodeId || nid == kDocNodeId) return true;
+    const Node* de = br->doc ? br->doc->document_element() : nullptr;
+    const Node* bd = br->doc ? br->doc->body() : nullptr;
+    return (de && de->id == nid) || (bd && bd->id == nid);
+}
+
 void add_listener(DomBridge* br, JSRuntime* r, uint32_t nid, const JSVal* a, u32 argc) {
     if (!br || argc < 2) return;
     if (!isTag(a[1], TAG_FUNC) && !isTag(a[1], TAG_OBJ)) return;
-    std::string type = r->toString(a[0]);
-    bool once = false;
-    bool capture = false;
+    auto l = std::make_shared<EventListener>();
+    l->type = r->toString(a[0]);
+    l->fn = a[1];
+    JSVal passive = JS_UNDEF;
     if (argc >= 3) {
         if (isTag(a[2], TAG_OBJ) || isTag(a[2], TAG_FUNC)) {
-            once = isTruthy(r->getProp(a[2], r->internProp("once")));
-            capture = isTruthy(r->getProp(a[2], r->internProp("capture")));
+            l->once = isTruthy(r->getProp(a[2], r->internProp("once")));
+            l->capture = isTruthy(r->getProp(a[2], r->internProp("capture")));
+            passive = r->getProp(a[2], r->internProp("passive"));
         } else {
-            capture = isTruthy(a[2]);
+            l->capture = isTruthy(a[2]);
         }
     }
-    auto& vec = br->listeners_by_node[nid];
-    for (const auto& l : vec) {
-        if (l.type == type && l.fn == a[1] && l.capture == capture) return;
+    l->passive = (passive == JS_UNDEF) ? default_passive(br, nid, l->type) : isTruthy(passive);
+    if (auto mit = br->listeners_by_node.find(nid); mit != br->listeners_by_node.end()) {
+        for (const auto& o : mit->second) {
+            if (o->type == l->type && o->fn == l->fn && o->capture == l->capture) return;
+        }
     }
-    br->listener_type_counts[type] += 1;
-    vec.push_back({nid, std::move(type), a[1], once, capture});
+    l->seq = br->next_listener_seq++;
+    if (has_signal_option(r, a, argc)) {
+        JSClosure* cb = r->newClosure(nullptr, [](JSRuntime* rr, JSVal, const JSVal*, u32) -> JSVal {
+            JSClosure* self = rr->curNativeCl;
+            if (auto* b2 = get_bridge(rr))
+                drop_listener(b2, static_cast<uint32_t>(asNum(self->upvals[0]->val)),
+                              static_cast<uint64_t>(asNum(self->upvals[1]->val)));
+            return JS_UNDEF;
+        }, 2);
+        JSVal cb_root = fromPtr(TAG_FUNC, cb);
+        GcFrame gf{r->gcTop, &cb_root, 1};
+        r->gcTop = &gf;
+        cb->upvals[0] = r->newUpval(fromNum(static_cast<double>(nid)));
+        cb->upvals[1] = r->newUpval(fromNum(static_cast<double>(l->seq)));
+        const bool live = bind_listener_signal(r, a[2], cb);
+        r->gcTop = gf.prev;
+        if (!live) return;
+    }
+    br->listener_type_counts[l->type] += 1;
+    br->listeners_by_node[nid].push_back(std::move(l));
 }
 
 void remove_listener(DomBridge* br, JSRuntime* r, uint32_t nid, const JSVal* a, u32 argc) {
@@ -2055,13 +2137,9 @@ void remove_listener(DomBridge* br, JSRuntime* r, uint32_t nid, const JSVal* a, 
     }
     auto mit = br->listeners_by_node.find(nid);
     if (mit == br->listeners_by_node.end()) return;
-    auto& vec = mit->second;
-    for (auto it = vec.begin(); it != vec.end(); ++it) {
-        if (it->type == type && it->fn == a[1] && it->capture == capture) {
-            auto cit = br->listener_type_counts.find(it->type);
-            if (cit != br->listener_type_counts.end() && cit->second > 0) --cit->second;
-            vec.erase(it);
-            if (vec.empty()) br->listeners_by_node.erase(mit);
+    for (const auto& l : mit->second) {
+        if (l->type == type && l->fn == a[1] && l->capture == capture) {
+            drop_listener(br, nid, l->seq);
             return;
         }
     }
@@ -2075,9 +2153,21 @@ struct BoolFlagGuard {
     ~BoolFlagGuard() { flag = false; }
 };
 
+// True when too little stack is left to run an error handler
+bool near_stack_limit(const JSRuntime& rt) {
+    constexpr uintptr_t kReserve = 256 * 1024;
+    constexpr int kReserveCalls = 128;
+    const auto sp = reinterpret_cast<uintptr_t>(__builtin_frame_address(0));
+    return (rt.cStackLimit && sp < rt.cStackLimit + kReserve) || rt.callDepth >= 2048 - kReserveCalls;
+}
+
 void report_uncaught_error(JSRuntime& rt, JSVal err_val) {
     DomBridge* br = get_bridge(&rt);
     if (!br || br->detached || br->reporting_error) return;
+    if (br->dispatch_depth > 0 && near_stack_limit(rt)) {
+        br->deferred_errors.push_back(err_val);
+        return;
+    }
     BoolFlagGuard guard(br->reporting_error);
 
     JSVal roots[3] = { err_val, JS_UNDEF, JS_UNDEF }; // err, msg, ev
@@ -2151,7 +2241,7 @@ void report_uncaught_error(JSRuntime& rt, JSVal err_val) {
         std::vector<JSVal> fns;
         if (auto mit = br->listeners_by_node.find(kWinNodeId); mit != br->listeners_by_node.end()) {
             for (const auto& l : mit->second) {
-                if (l.type == "error") fns.push_back(l.fn);
+                if (l->type == "error") fns.push_back(l->fn);
             }
         }
         if (!fns.empty()) {
@@ -2254,26 +2344,64 @@ void invoke_listener_safe(JSRuntime* rt, JSVal listener, JSVal this_val, JSVal e
     }
 }
 
+JSVal compile_inline_handler(DomBridge* b, const std::string& code) {
+    if (auto it = b->inline_handlers.find(code); it != b->inline_handlers.end()) {
+        it->second.used = true;
+        return it->second.fn;
+    }
+    JSRuntime* rt = b->rt;
+    std::string wrapped = "(function(event){\n" + code + "\n})";
+    Parser parser(wrapped, rt);
+    Ast* prog = parser.parseProgram();
+    for (size_t pi = 0, pn = parser.pool.size(); pi < pn; ++pi) {
+        Ast& nd = parser.pool[pi];
+        if (nd.kind == AstKind::DynImport) {
+            Ast* callee = parser.mk(AstKind::Ident);
+            callee->str = "__rv_dyn_import";
+            Ast* spec = nd.a;
+            nd.kind = AstKind::Call;
+            nd.a = callee;
+            nd.b = nullptr;
+            nd.flag = false;
+            nd.flag2 = false;
+            nd.list.clear();
+            if (spec) nd.list.push_back(spec);
+        }
+    }
+    Compiler comp(*rt);
+    JSProto* p = comp.compileProgram(prog, true);
+    JSVal fn = rt->runFunc(rt->newClosure(p), rt->globalThisVal, nullptr, 0);
+    if (isTag(fn, TAG_FUNC)) b->inline_handlers[code] = InlineHandler{fn, true};
+    return fn;
+}
+
 bool dispatch_event_internal_impl(DomBridge* b, uint32_t start_nid, JSVal ev_val, bool bubbles);
 
 bool dispatch_event_internal(DomBridge* b, uint32_t start_nid, JSVal ev_val, bool bubbles) {
     if (!b || !b->rt || b->detached || !isTag(ev_val, TAG_OBJ)) return false;
     JSRuntime* rt = b->rt;
+    const int prev_depth = b->dispatch_depth;
     ErrFrame ef;
     rt->pushErrFrame(ef);
     if (setjmp(ef.env) == 0) {
         bool res = dispatch_event_internal_impl(b, start_nid, ev_val, bubbles);
+        while (b->dispatch_depth == 0 && !b->deferred_errors.empty()) {
+            JSVal err = b->deferred_errors.front();
+            b->deferred_errors.erase(b->deferred_errors.begin());
+            report_uncaught_error(*rt, err);
+        }
         rt->errTop = ef.prev;
         return res;
     } else {
         rt->errTop = ef.prev;
+        b->dispatch_depth = prev_depth;
+        rt->setObjProp(asPtr<JSObject>(ev_val), b->pid_ev_eventPhase, fromNum(0.0));
         return false;
     }
 }
 
 bool dispatch_event_internal_impl(DomBridge* b, uint32_t start_nid, JSVal ev_val, bool bubbles) {
     if (!b || !b->rt || b->detached || !isTag(ev_val, TAG_OBJ)) return false;
-    if (b->dispatch_depth >= kMaxDispatchDepth) return false;
     DispatchDepthGuard guard(b->dispatch_depth);
 
     JSRuntime* rt = b->rt;
@@ -2457,26 +2585,16 @@ bool dispatch_event_internal_impl(DomBridge* b, uint32_t start_nid, JSVal ev_val
     rt->setObjProp(ev, pid_cpath, cpath_val);
     rt->gcTop = gf_cpath.prev;
 
-    auto invoke_at = [&](uint32_t nid, int phase) -> bool {
-        // phase: 1=capture, 2=target, 3=bubble
+    // phase: 1=capture, 2=target, 3=bubble
+    auto invoke_at = [&](uint32_t nid, int phase, bool capture) -> bool {
+        ListenerList snap;
         std::vector<JSVal> fns;
         if (auto mit = b->listeners_by_node.find(nid); mit != b->listeners_by_node.end()) {
-            auto& vec = mit->second;
-            for (size_t i = 0; i < vec.size();) {
-                const auto& l = vec[i];
-                bool match_phase = (phase == 2) || (phase == 1 && l.capture) || (phase == 3 && !l.capture);
-                if (l.type == ev_type && match_phase) {
-                    fns.push_back(l.fn);
-                    if (l.once) {
-                        auto cit = b->listener_type_counts.find(l.type);
-                        if (cit != b->listener_type_counts.end() && cit->second > 0) --cit->second;
-                        vec.erase(vec.begin() + static_cast<ptrdiff_t>(i));
-                        continue;
-                    }
-                }
-                ++i;
+            for (const auto& l : mit->second) {
+                if (l->capture != capture || l->type != ev_type) continue;
+                snap.push_back(l);
+                fns.push_back(l->fn);
             }
-            if (vec.empty()) b->listeners_by_node.erase(mit);
         }
 
         JSVal local_roots[3] = { JS_NULL, JS_UNDEF, JS_UNDEF }; // this_val, idl_fn, attr_hfn
@@ -2493,12 +2611,13 @@ bool dispatch_event_internal_impl(DomBridge* b, uint32_t start_nid, JSVal ev_val
 
         JSVal& idl_fn = local_roots[1];
         std::string attr_code;
-        if (phase != 1) {
+        if (!capture) {
             if (isTag(this_val, TAG_OBJ)) {
                 JSVal v = rt->getProp(this_val, pid_idl);
                 if (isTag(v, TAG_FUNC)) idl_fn = v;
+                else if (v == JS_NULL && nid != kWinNodeId) idl_fn = JS_NULL; // attribute handler was cleared
             }
-            if (!isTag(idl_fn, TAG_FUNC)) {
+            if (idl_fn == JS_UNDEF) {
                 Node* attr_node = nullptr;
                 if (nid == kWinNodeId && b->doc) {
                     attr_node = b->doc->body();
@@ -2520,52 +2639,33 @@ bool dispatch_event_internal_impl(DomBridge* b, uint32_t start_nid, JSVal ev_val
         rt->setObjProp(ev, pid_phase, fromNum(static_cast<double>(phase)));
         rt->setObjProp(ev, pid_curr, this_val);
 
-        if (isTag(idl_fn, TAG_FUNC)) {
-            invoke_listener_safe(rt, idl_fn, this_val, roots[0], handled);
-        } else if (!attr_code.empty()) {
+        if (isTag(idl_fn, TAG_FUNC) || !attr_code.empty()) {
             ErrFrame ef;
             rt->pushErrFrame(ef);
             if (setjmp(ef.env) == 0) {
-                std::string wrapped = "(function(event){\n" + attr_code + "\n})";
-                Parser parser(wrapped, rt);
-                Ast* prog = parser.parseProgram();
-                for (size_t pi = 0, pn = parser.pool.size(); pi < pn; ++pi) {
-                    Ast& nd = parser.pool[pi];
-                    if (nd.kind == AstKind::DynImport) {
-                        Ast* callee = parser.mk(AstKind::Ident);
-                        callee->str = "__rv_dyn_import";
-                        Ast* spec = nd.a;
-                        nd.kind = AstKind::Call;
-                        nd.a = callee;
-                        nd.b = nullptr;
-                        nd.flag = false;
-                        nd.flag2 = false;
-                        nd.list.clear();
-                        if (spec) nd.list.push_back(spec);
-                    }
-                }
-                Compiler comp(*rt);
-                JSProto* p = comp.compileProgram(prog, true);
-                JSClosure* cl = rt->newClosure(p);
-                local_roots[2] = rt->runFunc(cl, rt->globalThisVal, nullptr, 0);
+                local_roots[2] = isTag(idl_fn, TAG_FUNC) ? idl_fn : compile_inline_handler(b, attr_code);
                 if (isTag(local_roots[2], TAG_FUNC)) {
                     JSVal ret = rt->call(local_roots[2], this_val, &roots[0], 1);
-                    if (ret == JS_FALSE) {
-                        if (isTruthy(rt->getObjProp(ev, rt->internProp("cancelable"))))
-                            rt->setObjProp(ev, rt->internProp("defaultPrevented"), JS_TRUE);
-                    }
+                    if (ret == JS_FALSE && ev_type != "error" && ev_type != "beforeunload" &&
+                        isTruthy(rt->getObjProp(ev, b->pid_ev_cancelable)))
+                        rt->setObjProp(ev, b->pid_ev_defaultPrevented, JS_TRUE);
                     handled = true;
                 }
                 if (rt->callDepth == 0 && !b->detached) rt->drainMicrotasks();
                 rt->errTop = ef.prev;
             } else {
                 rt->errTop = ef.prev;
+                report_uncaught_error(*rt, rt->thrownVal);
             }
         }
 
-        for (JSVal fn : fns) {
+        for (const auto& l : snap) {
             if (b->detached || isTruthy(rt->getObjProp(ev, pid_stop_imm))) break;
-            invoke_listener_safe(rt, fn, this_val, roots[0], handled);
+            if (l->removed) continue;
+            if (l->once) drop_listener(b, nid, l->seq);
+            if (l->passive) rt->setObjProp(ev, b->pid_ev_inPassive, JS_TRUE);
+            invoke_listener_safe(rt, l->fn, this_val, roots[0], handled);
+            if (l->passive) rt->setObjProp(ev, b->pid_ev_inPassive, JS_FALSE);
         }
 
         bool cont_prop = !b->detached && !(isTruthy(rt->getObjProp(ev, pid_stop_prop)) || isTruthy(rt->getObjProp(ev, pid_stop_imm)));
@@ -2577,17 +2677,18 @@ bool dispatch_event_internal_impl(DomBridge* b, uint32_t start_nid, JSVal ev_val
     bool cont = true;
     for (size_t i = path.size(); i-- > 1;) {
         if (b->detached) break;
-        cont = invoke_at(path[i], 1);
+        cont = invoke_at(path[i], 1, true);
         if (!cont) break;
     }
     // Phase 2: Target
     if (cont && !b->detached && !path.empty()) {
-        cont = invoke_at(path[0], 2);
+        cont = invoke_at(path[0], 2, true);
+        if (cont && !b->detached) cont = invoke_at(path[0], 2, false);
     }
     // Phase 3: Bubble (parent -> ... -> document -> window)
     if (cont && !b->detached && bubbles) {
         for (size_t i = 1; i < path.size(); ++i) {
-            if (b->detached || !invoke_at(path[i], 3)) { cont = false; break; }
+            if (b->detached || !invoke_at(path[i], 3, false)) { cont = false; break; }
         }
         if (cont && !b->detached && is_iframe_event && include_win && !stopped_at_shadow && isTag(roots[4], TAG_OBJ)) {
             JSVal dfn = rt->getProp(roots[4], rt->internProp("dispatchEvent"));
@@ -2608,10 +2709,81 @@ bool dispatch_event_internal_impl(DomBridge* b, uint32_t start_nid, JSVal ev_val
     return handled;
 }
 
+// EventTargets which are not DOM nodes (XMLHttpRequest, MessagePort, AbortSignal, ...) use the runtime's native store.
+JSVal add_target_listener(JSRuntime* r, JSVal th, const JSVal* a, u32 argc) {
+    if (argc < 2) return JS_UNDEF;
+    const bool has_signal = has_signal_option(r, a, argc);
+    if (has_signal) {
+        JSVal signal = r->getProp(a[2], r->internProp("signal"));
+        if (isTruthy(r->getProp(signal, r->internProp("aborted")))) return JS_UNDEF;
+    }
+    if (isTag(a[1], TAG_OBJ) && !asNativeVal<JSAbortSignal, NK_ABORT_SIGNAL>(th)) {
+        const std::string type = r->toString(a[0]);
+        const bool once = argc >= 3 && isTag(a[2], TAG_OBJ) && isTruthy(r->getProp(a[2], r->internProp("once")));
+        JSEventTarget* et = getEventTarget(r, th, true);
+        if (!et) return JS_UNDEF;
+        auto& vec = et->listeners[type];
+        for (const auto& l : vec) if (l.fn == a[1]) return JS_UNDEF;
+        vec.push_back({a[1], once});
+    } else {
+        natEtAddListener(r, th, a, argc);
+    }
+    if (!has_signal) return JS_UNDEF;
+    JSClosure* cb = r->newClosure(nullptr, [](JSRuntime* rr, JSVal, const JSVal*, u32) -> JSVal {
+        JSClosure* self = rr->curNativeCl;
+        JSVal rm[2] = { self->upvals[1]->val, self->upvals[2]->val };
+        return natEtRemoveListener(rr, self->upvals[0]->val, rm, 2);
+    }, 3);
+    JSVal cb_root = fromPtr(TAG_FUNC, cb);
+    GcFrame gf{r->gcTop, &cb_root, 1};
+    r->gcTop = &gf;
+    cb->upvals[0] = r->newUpval(th);
+    cb->upvals[1] = r->newUpval(a[0]);
+    cb->upvals[2] = r->newUpval(a[1]);
+    bind_listener_signal(r, a[2], cb);
+    r->gcTop = gf.prev;
+    return JS_UNDEF;
+}
+
+JSVal dispatch_target_event(JSRuntime* r, JSVal th, const JSVal* a, u32 argc) {
+    if (argc == 0 || !isTag(a[0], TAG_OBJ)) r->throwTypeError("dispatchEvent requires an Event");
+    JSEventTarget* et = getEventTarget(r, th, true);
+    JSObject* ev = asPtr<JSObject>(a[0]);
+    const std::string type = r->toString(r->getObjProp(ev, r->internProp("type")));
+    r->setObjProp(ev, r->internProp("target"), th);
+    r->setObjProp(ev, r->internProp("currentTarget"), th);
+    std::vector<JSVal> roots = { th, a[0] };
+    if (et) {
+        if (auto it = et->listeners.find(type); it != et->listeners.end())
+            for (const auto& l : it->second) roots.push_back(l.fn);
+    }
+    GcFrame gf{r->gcTop, roots.data(), roots.size()};
+    r->gcTop = &gf;
+    const u32 stop_pid = r->internProp("__stopImm");
+    bool handled = false;
+    for (size_t i = 2; i < roots.size(); ++i) {
+        if (isTruthy(r->getObjProp(ev, stop_pid))) break;
+        auto it = et->listeners.find(type);
+        if (it == et->listeners.end()) break;
+        auto& vec = it->second;
+        auto lit = std::find_if(vec.begin(), vec.end(), [&](const auto& l) { return l.fn == roots[i]; });
+        if (lit == vec.end()) continue; // removed by an earlier listener
+        if (lit->once) vec.erase(lit);
+        invoke_listener_safe(r, roots[i], th, a[0], handled);
+    }
+    r->setObjProp(ev, r->internProp("currentTarget"), JS_NULL);
+    const bool prevented = isTruthy(r->getObjProp(ev, r->internProp("defaultPrevented")));
+    r->gcTop = gf.prev;
+    return prevented ? JS_FALSE : JS_TRUE;
+}
+
 JSVal dispatch_js_event(JSRuntime* r, uint32_t nid, const JSVal* a, u32 argc) {
     auto* br = get_bridge(r);
     if (!br || argc == 0 || !isTag(a[0], TAG_OBJ)) return JS_FALSE;
     JSObject* ev = asPtr<JSObject>(a[0]);
+    JSVal phase = r->getObjProp(ev, br->pid_ev_eventPhase);
+    if (isNum(phase) && asNum(phase) != 0.0)
+        r->throwVal(makeDomError(r, "InvalidStateError", "The event is already being dispatched"));
     bool bubbles = isTruthy(r->getObjProp(ev, r->internProp("bubbles")));
     dispatch_event_internal(br, nid, a[0], bubbles);
     return isTruthy(r->getObjProp(ev, r->internProp("defaultPrevented"))) ? JS_FALSE : JS_TRUE;
@@ -2694,7 +2866,7 @@ constexpr const char* kWebApiPrelude = R"JS(
     G.Event.CAPTURING_PHASE = ep.CAPTURING_PHASE = 1;
     G.Event.AT_TARGET = ep.AT_TARGET = 2;
     G.Event.BUBBLING_PHASE = ep.BUBBLING_PHASE = 3;
-    ep.preventDefault = function() { if (this.cancelable !== false) this.defaultPrevented = true; };
+    ep.preventDefault = function() { if (this.cancelable !== false && !this.__inPassive) this.defaultPrevented = true; };
     ep.stopPropagation = function() { this.__stopProp = true; };
     ep.stopImmediatePropagation = function() { this.__stopProp = true; this.__stopImm = true; };
     ep.composedPath = function() {
@@ -7089,14 +7261,17 @@ R"JS(
         const k = String(type || '');
         if (!iListeners.has(k)) iListeners.set(k, []);
         const arr = iListeners.get(k);
-        if (!arr.some(e => e.fn === fn)) arr.push({ fn, once: !!(opts && opts.once) });
+        const signal = opts && opts.signal;
+        if ((signal && signal.aborted) || arr.some(e => e.fn === fn)) return;
+        arr.push({ fn, once: !!(opts && opts.once), removed: false });
+        if (signal) signal.addEventListener('abort', () => own.removeEventListener(k, fn));
       },
       removeEventListener(type, fn) {
         const k = String(type || '');
         const arr = iListeners.get(k);
         if (!arr) return;
         const idx = arr.findIndex(e => e.fn === fn);
-        if (idx >= 0) arr.splice(idx, 1);
+        if (idx >= 0) arr.splice(idx, 1)[0].removed = true;
       },
       dispatchEvent(ev) {
         if (!ev) return true;
@@ -7115,6 +7290,7 @@ R"JS(
             const snap = arr.slice();
             for (let i = 0; i < snap.length; i++) {
               const entry = snap[i];
+              if (entry.removed) continue;
               if (entry.once) own.removeEventListener(k, entry.fn);
               try {
                 if (typeof entry.fn === 'function') entry.fn.call(iwinProxy, ev);
@@ -10096,7 +10272,7 @@ R"JS(
           if (compileAttr && typeof this.getAttribute === 'function') {
             const code = this.getAttribute(prop);
             if (code !== null) {
-              try { return new Function('event', code); } catch (_) { return null; }
+              try { return G.__brwsr_inline_handler(code); } catch (_) { return null; }
             }
           }
           return null;
@@ -16001,6 +16177,7 @@ void init_dom_bindings(DomBridge* b) {
     b->pid_ev_stopProp         = rt->internProp("__stopProp");
     b->pid_ev_stopImm          = rt->internProp("__stopImm");
     b->pid_ev_composedPath     = rt->internProp("__composedPath");
+    b->pid_ev_inPassive        = rt->internProp("__inPassive");
     b->pid_ev_pointerId        = rt->internProp("pointerId");
     b->pid_ev_pointerType      = rt->internProp("pointerType");
     b->pid_ev_isPrimary        = rt->internProp("isPrimary");
@@ -17912,6 +18089,11 @@ void init_dom_bindings(DomBridge* b) {
         return roots[0];
     }, "__brwsr_fetch");
 
+    rt->globals[rt->internGlobal("__brwsr_inline_handler")] = make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        auto* br = get_bridge(r);
+        return (br && argc > 0) ? compile_inline_handler(br, r->toString(a[0])) : JS_NULL;
+    }, "__brwsr_inline_handler");
+
     rt->globals[rt->internGlobal("__brwsr_set_mo_active")] = make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
         if (auto* br = get_bridge(r)) {
             bool active = (argc >= 1 && isTruthy(a[0]));
@@ -19616,7 +19798,7 @@ void init_dom_bindings(DomBridge* b) {
                     return JS_UNDEF;
                 }
             }
-            return natEtAddListener(r, th, a, argc);
+            return add_target_listener(r, th, a, argc);
         }, "addEventListener"));
         rt->setObjProp(et_proto, rt->internProp("removeEventListener"), make_native_fn(rt, [](JSRuntime* r, JSVal th, const JSVal* a, u32 argc) -> JSVal {
             if (auto* br = get_bridge(r)) {
@@ -19647,7 +19829,7 @@ void init_dom_bindings(DomBridge* b) {
                     return dispatch_js_event(r, nd->id, a, argc);
                 }
             }
-            return natEtDispatchEvent(r, th, a, argc);
+            return dispatch_target_event(r, th, a, argc);
         }, "dispatchEvent"));
     }
 
@@ -20088,7 +20270,14 @@ void mark_dom_bridge_roots(JSRuntime* rt, void* userdata) {
         if (kv.second) rt->markObj(kv.second);
     }
     for (const auto& kv : b->listeners_by_node) {
-        for (const auto& l : kv.second) rt->markVal(l.fn);
+        for (const auto& l : kv.second) rt->markVal(l->fn);
+    }
+    for (JSVal v : b->deferred_errors) rt->markVal(v);
+    for (auto it = b->inline_handlers.begin(); it != b->inline_handlers.end(); ) {
+        if (!it->second.used) { it = b->inline_handlers.erase(it); continue; }
+        it->second.used = false;
+        rt->markVal(it->second.fn);
+        ++it;
     }
 }
 

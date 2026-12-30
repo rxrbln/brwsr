@@ -7948,8 +7948,10 @@ void record_test_result(bool ok, const char* file, int line, const char* expr) {
 void run_life_tests();
 void run_net_tests();
 extern int g_net_pass, g_net_fail;
+void run_jsrt_tests();
 
 int main() {
+    run_jsrt_tests();
     run_life_tests();
     run_net_tests();
     g_pass += g_net_pass;
