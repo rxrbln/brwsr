@@ -119,13 +119,24 @@ CalcVal eval_calc_expr(std::string_view expr, float font_px, float root_px, floa
         if (u == "%") return {v, 0.0f, true};
         if (ascii_ieq(u, "em")) return {0.0f, v * font_px, true};
         if (ascii_ieq(u, "rem")) return {0.0f, v * root_px, true};
-        if (ascii_ieq(u, "vw") || ascii_ieq(u, "dvw") || ascii_ieq(u, "svw") || ascii_ieq(u, "lvw"))
+        if (ascii_ieq(u, "vw") || ascii_ieq(u, "dvw") || ascii_ieq(u, "svw") || ascii_ieq(u, "lvw") ||
+            ascii_ieq(u, "cqw") || ascii_ieq(u, "cqi") || ascii_ieq(u, "vi"))
             return {0.0f, vw * v * 0.01f, true};
-        if (ascii_ieq(u, "vh") || ascii_ieq(u, "dvh") || ascii_ieq(u, "svh") || ascii_ieq(u, "lvh"))
+        if (ascii_ieq(u, "vh") || ascii_ieq(u, "dvh") || ascii_ieq(u, "svh") || ascii_ieq(u, "lvh") ||
+            ascii_ieq(u, "cqh") || ascii_ieq(u, "cqb") || ascii_ieq(u, "vb"))
             return {0.0f, vh * v * 0.01f, true};
-        if (ascii_ieq(u, "vmin")) return {0.0f, std::min(vw, vh) * v * 0.01f, true};
-        if (ascii_ieq(u, "vmax")) return {0.0f, std::max(vw, vh) * v * 0.01f, true};
+        if (ascii_ieq(u, "vmin") || ascii_ieq(u, "svmin") || ascii_ieq(u, "dvmin") || ascii_ieq(u, "lvmin") || ascii_ieq(u, "cqmin"))
+            return {0.0f, std::min(vw, vh) * v * 0.01f, true};
+        if (ascii_ieq(u, "vmax") || ascii_ieq(u, "svmax") || ascii_ieq(u, "dvmax") || ascii_ieq(u, "lvmax") || ascii_ieq(u, "cqmax"))
+            return {0.0f, std::max(vw, vh) * v * 0.01f, true};
+        if (ascii_ieq(u, "lh")) return {0.0f, v * font_px * 1.35f, true};
+        if (ascii_ieq(u, "rlh")) return {0.0f, v * root_px * 1.35f, true};
         if (ascii_ieq(u, "pt")) return {0.0f, v * (96.0f / 72.0f), true};
+        if (ascii_ieq(u, "pc")) return {0.0f, v * 16.0f, true};
+        if (ascii_ieq(u, "in")) return {0.0f, v * 96.0f, true};
+        if (ascii_ieq(u, "cm")) return {0.0f, v * (96.0f / 2.54f), true};
+        if (ascii_ieq(u, "mm")) return {0.0f, v * (96.0f / 25.4f), true};
+        if (ascii_ieq(u, "q"))  return {0.0f, v * (96.0f / 101.6f), true};
         if (ascii_ieq(u, "ch")) return {0.0f, v * font_px * 0.55f, true};
         if (ascii_ieq(u, "ex")) return {0.0f, v * font_px * 0.5f, true};
         return {0.0f, v, true};
@@ -258,10 +269,23 @@ bool parse_length(std::string_view raw, Length& out, float font_px, float root_p
     else if (unit == "%") out = {v, 0, Length::Unit::Percent};
     else if (ascii_ieq(unit, "em")) out = {v, 0, Length::Unit::Em};
     else if (ascii_ieq(unit, "rem")) out = {v, 0, Length::Unit::Rem};
-    else if (ascii_ieq(unit, "vw") || ascii_ieq(unit, "dvw") || ascii_ieq(unit, "svw")) out = {v, 0, Length::Unit::Vw};
-    else if (ascii_ieq(unit, "vh") || ascii_ieq(unit, "dvh") || ascii_ieq(unit, "svh")) out = {v, 0, Length::Unit::Vh};
+    else if (ascii_ieq(unit, "vw") || ascii_ieq(unit, "dvw") || ascii_ieq(unit, "svw") || ascii_ieq(unit, "lvw") ||
+             ascii_ieq(unit, "cqw") || ascii_ieq(unit, "cqi") || ascii_ieq(unit, "vi")) out = {v, 0, Length::Unit::Vw};
+    else if (ascii_ieq(unit, "vh") || ascii_ieq(unit, "dvh") || ascii_ieq(unit, "svh") || ascii_ieq(unit, "lvh") ||
+             ascii_ieq(unit, "cqh") || ascii_ieq(unit, "cqb") || ascii_ieq(unit, "vb")) out = {v, 0, Length::Unit::Vh};
+    else if (ascii_ieq(unit, "vmin") || ascii_ieq(unit, "svmin") || ascii_ieq(unit, "dvmin") || ascii_ieq(unit, "lvmin") || ascii_ieq(unit, "cqmin"))
+        out = {std::min(vw, vh) * v * 0.01f, 0, Length::Unit::Px};
+    else if (ascii_ieq(unit, "vmax") || ascii_ieq(unit, "svmax") || ascii_ieq(unit, "dvmax") || ascii_ieq(unit, "lvmax") || ascii_ieq(unit, "cqmax"))
+        out = {std::max(vw, vh) * v * 0.01f, 0, Length::Unit::Px};
+    else if (ascii_ieq(unit, "lh")) out = {v * font_px * 1.35f, 0, Length::Unit::Px};
+    else if (ascii_ieq(unit, "rlh")) out = {v * root_px * 1.35f, 0, Length::Unit::Px};
     else if (ascii_ieq(unit, "fr")) out = {v, 0, Length::Unit::Fr};
     else if (ascii_ieq(unit, "pt")) out = {v * (96.0f / 72.0f), 0, Length::Unit::Px};
+    else if (ascii_ieq(unit, "pc")) out = {v * 16.0f, 0, Length::Unit::Px};
+    else if (ascii_ieq(unit, "in")) out = {v * 96.0f, 0, Length::Unit::Px};
+    else if (ascii_ieq(unit, "cm")) out = {v * (96.0f / 2.54f), 0, Length::Unit::Px};
+    else if (ascii_ieq(unit, "mm")) out = {v * (96.0f / 25.4f), 0, Length::Unit::Px};
+    else if (ascii_ieq(unit, "q"))  out = {v * (96.0f / 101.6f), 0, Length::Unit::Px};
     else if (ascii_ieq(unit, "ch")) out = {v * font_px * 0.55f, 0, Length::Unit::Px};
     else if (ascii_ieq(unit, "ex")) out = {v * font_px * 0.5f, 0, Length::Unit::Px};
     else return false;
@@ -1985,6 +2009,11 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, const std::strin
             std::string u = extract_css_url(val);
             if (!u.empty()) { st.background_image = std::move(u); st.bg_gradient = CssGradient{}; }
         }
+    } else if (prop == "background-clip" || prop == "-webkit-background-clip") {
+        st.bg_clip_text = ascii_ieq(trim_view(val), "text");
+    } else if (prop == "-webkit-text-fill-color") {
+        Color c;
+        if (parse_css_color(val, c)) st.color = c;
     } else if (prop == "background-repeat") {
         if (ascii_ieq(val, "no-repeat")) st.bg_repeat = BgRepeat::NoRepeat;
         else if (ascii_ieq(val, "repeat-x")) st.bg_repeat = BgRepeat::RepeatX;

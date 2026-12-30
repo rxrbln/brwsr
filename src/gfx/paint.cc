@@ -456,10 +456,10 @@ void paint_box_self(const LayoutBox& box, std::vector<DrawCmd>& out, float op, b
         }
 
         // 2. Background color, CSS gradients, & background-image (CSS Backgrounds & Borders L3)
-        if (!st.background.transparent()) {
+        if (!st.bg_clip_text && !st.background.transparent()) {
             DisplayList::fill_rect_into(out, bb, st.background, radius, op);
         }
-        if (st.bg_gradient.type != CssGradient::Type::None && st.bg_gradient.stops.size() >= 2 && !bb.empty()) {
+        if (!st.bg_clip_text && st.bg_gradient.type != CssGradient::Type::None && st.bg_gradient.stops.size() >= 2 && !bb.empty()) {
             DrawCmd cmd;
             cmd.op = DrawOp::Image;
             cmd.rect = bb;
@@ -472,7 +472,7 @@ void paint_box_self(const LayoutBox& box, std::vector<DrawCmd>& out, float op, b
             cmd.filter_grayscale = st.filter_grayscale;
             out.push_back(std::move(cmd));
         }
-        if (box.bg_image && box.bg_image->valid() && !bb.empty()) {
+        if (!st.bg_clip_text && box.bg_image && box.bg_image->valid() && !bb.empty()) {
             if (st.bg_size == BgSize::Cover || st.bg_size == BgSize::Contain) {
                 DrawCmd cmd;
                 cmd.op = DrawOp::Image;
@@ -622,6 +622,13 @@ void paint_box_self(const LayoutBox& box, std::vector<DrawCmd>& out, float op, b
         cmd.rect = {rr.x + run.pad_x, rr.y + run.pad_y, rr.w - run.pad_x * 2.0f, rr.h - run.pad_y * 2.0f};
         cmd.text = run.text;
         cmd.color = run.color;
+        if (st.bg_clip_text && cmd.color.transparent()) {
+            if (!st.bg_gradient.stops.empty()) {
+                cmd.color = st.bg_gradient.stops[st.bg_gradient.stops.size() / 2].second;
+            } else if (!st.background.transparent()) {
+                cmd.color = st.background;
+            }
+        }
         cmd.font_size = run.font_size;
         cmd.font_weight = run.font_weight;
         cmd.font_italic = run.font_italic;

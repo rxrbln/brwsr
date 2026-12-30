@@ -14327,7 +14327,10 @@ void init_dom_bindings(DomBridge* b) {
                 if (raw_src.empty()) raw_src = src_node->attr("data-resolved-src");
                 if (!raw_src.empty()) {
                     int iw = 0, ih = 0;
+                    const double t_io0 = vmNowMs();
                     (*br->image_loader)(src_node, raw_src, iw, ih);
+                    const double io_ms = vmNowMs() - t_io0;
+                    if (r->execDeadlineMs > 0.0 && io_ms > 0.0) r->execDeadlineMs += io_ms;
                 }
             }
             if (src_node && src_node->media_image && src_node->media_image->valid()) {
@@ -15564,7 +15567,10 @@ void init_dom_bindings(DomBridge* b) {
                 }
             }
         } else if (br->image_loader && *br->image_loader) {
+            const double t_io0 = vmNowMs();
             ok = (*br->image_loader)(n, url, w, h);
+            const double io_ms = vmNowMs() - t_io0;
+            if (r->execDeadlineMs > 0.0 && io_ms > 0.0) r->execDeadlineMs += io_ms;
         } else {
             return JS_NULL;
         }
@@ -16220,7 +16226,11 @@ void init_dom_bindings(DomBridge* b) {
                         JsHttpRequest hreq;
                         hreq.url = su.str();
                         JsHttpResponse hres;
-                        if ((*br->http_fetcher)(hreq, hres) && hres.status >= 200 && hres.status < 300) {
+                        const double t_io0 = vmNowMs();
+                        const bool hok = (*br->http_fetcher)(hreq, hres);
+                        const double io_ms = vmNowMs() - t_io0;
+                        if (r->execDeadlineMs > 0.0 && io_ms > 0.0) r->execDeadlineMs += io_ms;
+                        if (hok && hres.status >= 200 && hres.status < 300) {
                             code = std::move(hres.body);
                         }
                     }

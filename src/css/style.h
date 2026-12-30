@@ -338,6 +338,7 @@ struct ComputedStyle {
     Length      bg_size_w = Length::auto_len();
     Length      bg_size_h = Length::auto_len();
     BgRepeat    bg_repeat = BgRepeat::Repeat;
+    bool        bg_clip_text = false; // background-clip: text / -webkit-background-clip: text
     Length      bg_pos_x = Length::pct(0.0f);
     Length      bg_pos_y = Length::pct(0.0f);
     Color       color = Color::rgb(17, 24, 39);

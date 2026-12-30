@@ -563,6 +563,7 @@ std::string expand_nested_selector(std::string_view parent_sel, std::string_view
         for (size_t i = 0; i <= s.size(); ++i) {
             if (i < s.size()) {
                 char c = s[i];
+                if (c == '\\' && i + 1 < s.size()) { ++i; continue; }
                 if (c == '(') ++par; else if (c == ')' && par > 0) --par;
                 else if (c == '[') ++brk; else if (c == ']' && brk > 0) --brk;
             }
@@ -692,7 +693,8 @@ std::string normalize_scoped_selector_text(std::string_view sel_text) {
     for (size_t i = 0; i <= sel_text.size(); ++i) {
         if (i < sel_text.size()) {
             char c = sel_text[i];
-            if (q) { if (c == '\\' && i + 1 < sel_text.size()) ++i; else if (c == q) q = 0; }
+            if (q) { if (c == '\\' && i + 1 < sel_text.size()) { ++i; continue; } else if (c == q) q = 0; }
+            else if (c == '\\' && i + 1 < sel_text.size()) { ++i; continue; }
             else if (c == '"' || c == '\'') q = c;
             else if (c == '(') ++par;
             else if (c == ')' && par > 0) --par;
@@ -1352,9 +1354,9 @@ std::vector<ComplexSelector> parse_selector_list_uncached(std::string_view input
     while (i <= n) {
         if (i < n) {
             char c = input[i];
-            if (q) { if (c == '\\' && i + 1 < n) ++i; else if (c == q) q = 0; }
+            if (q) { if (c == '\\' && i + 1 < n) { i += 2; continue; } else if (c == q) q = 0; }
             else if (c == '"' || c == '\'') q = c;
-            else if (c == '\\' && i + 1 < n) ++i;
+            else if (c == '\\' && i + 1 < n) { i += 2; continue; }
             else if (c == '(') ++paren;
             else if (c == ')' && paren > 0) --paren;
             else if (c == '[') ++brack;
