@@ -8,6 +8,7 @@
 #include "html/parser.h"
 #include "media/jit_dsp.h"
 #include "media/media.h"
+#include "net/security.h"
 
 #include <algorithm>
 #include <cmath>
@@ -103,6 +104,7 @@ bool is_supported_image_type(std::string_view type) {
     if (essence.empty()) return true;
     return ascii_ieq(essence, "image/png") || ascii_ieq(essence, "image/jpeg") ||
            ascii_ieq(essence, "image/jpg") || ascii_ieq(essence, "image/webp") ||
+           ascii_ieq(essence, "image/jxl") || ascii_ieq(essence, "image/avif") ||
            ascii_ieq(essence, "image/gif") || ascii_ieq(essence, "image/bmp") ||
            ascii_ieq(essence, "image/x-icon") || ascii_ieq(essence, "image/vnd.microsoft.icon") ||
            ascii_ieq(essence, "image/svg+xml");
@@ -315,6 +317,8 @@ Browser::Browser(int width, int height, bool headless, DeviceProfile profile)
     if (!_headless) {
         _config_dir = default_config_dir();
         load_persistent_data();
+        std::string cdir = HttpClient::default_cache_dir();
+        if (!cdir.empty()) _http.set_cache_dir(cdir);
     }
 #endif
     apply_device_user_agent();
@@ -322,6 +326,13 @@ Browser::Browser(int width, int height, bool headless, DeviceProfile profile)
 }
 
 Browser::~Browser() {
+#ifndef BRWSR_KRNL
+    if (!_config_dir.empty() && (!_headless || _config_dir_explicit)) {
+        if (ensure_dir_recursive(_config_dir)) {
+            _http.save_cookies(_config_dir + "/cookies.tsv");
+        }
+    }
+#endif
     if (_doc) _doc->on_node_destroyed = nullptr;
 }
 
@@ -1193,6 +1204,14 @@ bool Browser::load_html(std::string_view html, const Url& base_url) {
     });
     _js.set_rtc_answer_handler([this](std::string_view remote_sdp) -> std::string {
         return _media_session.rtc_create_answer(std::string(remote_sdp));
+    });
+    _js.set_clipboard_read_handler([](std::string& out) -> bool {
+        out = PlatformWindow::get_clipboard_text();
+        return true;
+    });
+    _js.set_clipboard_write_handler([](std::string_view text) -> bool {
+        PlatformWindow::set_clipboard_text(text);
+        return true;
     });
     _js.set_image_loader_handler([this](Node* img_node, std::string_view raw_url, int& out_w, int& out_h) -> bool {
         out_w = 0; out_h = 0;
@@ -2101,7 +2120,13 @@ void Browser::run_scripts(Node* root) {
             } else {
                 auto it = fetched.find(slot.code_or_url);
                 if (it != fetched.end() && it->second.ok()) {
-                    code = it->second.body_text();
+                    if (cur_node && cur_node->has_attr("integrity") &&
+                        !verify_sri(cur_node->attr("integrity"), it->second.body.data(), it->second.body.size())) {
+                        log_console(std::string("[security] Blocked script failing SRI: ") + slot.url);
+                        fetch_failed = true;
+                    } else {
+                        code = it->second.body_text();
+                    }
                 } else {
                     fetch_failed = true;
                 }
@@ -5619,9 +5644,42 @@ bool Browser::handle_event(const InputEvent& ev) {
             float fy = (ev.fx > 0.0f || ev.fy > 0.0f) ? ev.fy : static_cast<float>(_h) * 0.5f;
             zoom_at(_zoom * factor, fx, fy, false);
         } else {
-            // Smooth scrolling: never rebuilds DisplayList, just eases scroll_x/y over pre-rendered tiles!
             const float scale = 96.0f / std::max(0.25f, _zoom);
-            scroll_by_2d(static_cast<float>(ev.wheel_x) * scale, -static_cast<float>(ev.wheel_y) * scale, true);
+            const float dx = static_cast<float>(ev.wheel_x) * scale;
+            const float dy = -static_cast<float>(ev.wheel_y) * scale;
+            bool consumed_by_sub = false;
+            if (_layout && _doc && ev.y >= static_cast<int>(chrome_height())) {
+                const float z = std::max(0.1f, _zoom);
+                const float doc_x = _scroll_x + static_cast<float>(ev.x) / z;
+                const float doc_y = _scroll_y + (static_cast<float>(ev.y) - chrome_height()) / z;
+                const Node* hit = _layout->hit_test(doc_x, doc_y);
+                for (Node* cur = const_cast<Node*>(hit); cur; cur = cur->parent) {
+                    const LayoutBox* lb = _layout->find_box(cur);
+                    if (!lb) continue;
+                    const bool can_y = (lb->style.overflow_y == Overflow::Auto || lb->style.overflow_y == Overflow::Scroll) &&
+                                       lb->scroll_h > lb->content_box.h + 1.0f;
+                    const bool can_x = (lb->style.overflow_x == Overflow::Auto || lb->style.overflow_x == Overflow::Scroll) &&
+                                       lb->scroll_w > lb->content_box.w + 1.0f;
+                    if (!can_y && !can_x) continue;
+                    const float max_sy = std::max(0.0f, lb->scroll_h - lb->content_box.h);
+                    const float max_sx = std::max(0.0f, lb->scroll_w - lb->content_box.w);
+                    const float new_sy = can_y ? std::clamp(cur->scroll_top + dy, 0.0f, max_sy) : cur->scroll_top;
+                    const float new_sx = can_x ? std::clamp(cur->scroll_left + dx, 0.0f, max_sx) : cur->scroll_left;
+                    if (std::fabs(new_sy - cur->scroll_top) > 0.5f || std::fabs(new_sx - cur->scroll_left) > 0.5f) {
+                        cur->scroll_top = new_sy;
+                        cur->scroll_left = new_sx;
+                        _doc->dirty_layout = true;
+                        _doc->dirty_paint = true;
+                        _dirty_present = true;
+                        consumed_by_sub = true;
+                        break;
+                    }
+                }
+            }
+            if (!consumed_by_sub) {
+                // Smooth scrolling: never rebuilds DisplayList, just eases scroll_x/y over pre-rendered tiles!
+                scroll_by_2d(dx, dy, true);
+            }
         }
         break;
     case EventType::TouchDown:
@@ -6020,6 +6078,7 @@ void Browser::load_persistent_data() {
             std::fclose(f);
         }
     }
+    _http.load_cookies(_config_dir + "/cookies.tsv");
 #endif
 }
 
