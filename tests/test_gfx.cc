@@ -794,6 +794,23 @@ void test_canvas_paths() {
     CHECK(r.is(20, 20, 0, 0, 0, 0) && r.is(104, 104, 0, 0, 0) && r.p.out() == "1");
 }
 
+// A Path2D that fails half way, inside transformed groups, leaves the context as it was.
+void test_canvas_path_failure() {
+    Canvas c(R"JS(
+        x.beginPath(); x.rect(100, 20, 10, 10); // stays the current path through all of it
+        let p = new Path2D('M0 0h5v5z');
+        for (let i = 0; i < 200000; i++) { const q = new Path2D(); q.addPath(p, { a: 1, b: 0, c: 0, d: 1, e: 1, f: 0 }); p = q; }
+        const outer = new Path2D(); outer.addPath(p, { a: 1, b: 0, c: 0, d: 1, e: 30, f: 30 });
+        for (const f of [() => x.fill(outer), () => x.clip(outer), () => x.stroke(outer),
+                         () => x.isPointInPath(outer, 1, 1), () => x.isPointInStroke(outer, 1, 1)]) {
+            try { f(); out.push('done'); } catch (e) { out.push(e.name); }
+        }
+        x.fillStyle = '#00f'; x.fill();
+        x.fillStyle = '#f00'; x.beginPath(); x.rect(20, 20, 10, 10); x.fill();)JS");
+    CHECK(c.p.out() == "RangeError,RangeError,RangeError,RangeError,RangeError");
+    CHECK(c.is(105, 25, 0, 0, 255) && c.is(25, 25, 255, 0, 0) && c.is(55, 55, 0, 0, 0, 0));
+}
+
 // Array-like image data is accepted only if it holds all the pixels its size claims.
 void test_put_image_data_bounds() {
     Page p(R"HTML(<canvas id=c width=20 height=20></canvas><script>
@@ -1086,6 +1103,7 @@ void run_gfx_tests() {
             test_canvas_paint();
             test_canvas_text();
             test_canvas_paths();
+            test_canvas_path_failure();
             test_put_image_data_bounds();
         }
     }

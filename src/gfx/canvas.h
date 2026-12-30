@@ -121,7 +121,7 @@ public:
     bool is_point_in_path(float x, float y, bool evenodd = false) const;
     bool is_point_in_stroke(float x, float y) const;
     // Sets the current path aside while a Path2D is drawn.
-    void push_path() { _saved_paths.push_back(std::move(_path)); _path.clear(); }
+    void push_path();
     void pop_path();
 
     // Text
@@ -194,7 +194,11 @@ private:
     std::vector<State> _stack;
     size_t _unsaved = 0; // save() calls beyond the limit of the stack
     std::vector<Subpath> _path; // in pixels
-    std::vector<std::vector<Subpath>> _saved_paths;
+    struct SavedPath {
+        std::vector<Subpath> path;
+        std::vector<Affine>  xf;
+    };
+    std::vector<SavedPath> _saved_paths;
     std::vector<Affine> _path_xf;
     std::unordered_map<uint64_t, std::shared_ptr<const std::vector<Subpath>>> _glyph_paths;
 };

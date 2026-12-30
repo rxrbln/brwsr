@@ -623,9 +623,16 @@ void Canvas2D::stroke_rect(float x, float y, float w, float h) {
 
 void Canvas2D::begin_path() { _path.clear(); }
 
+void Canvas2D::push_path() {
+    _saved_paths.push_back({std::move(_path), std::move(_path_xf)});
+    _path.clear();
+    _path_xf.clear();
+}
+
 void Canvas2D::pop_path() {
     if (_saved_paths.empty()) return;
-    _path = std::move(_saved_paths.back());
+    _path = std::move(_saved_paths.back().path);
+    _path_xf = std::move(_saved_paths.back().xf); // also if the script stopped inside a transformed group
     _saved_paths.pop_back();
 }
 
