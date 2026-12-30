@@ -238,6 +238,10 @@ void test_gl_images(Both& t) {
     const auto checker = make_image(512, 512, [](int x, int y) { return ((x + y) & 1) ? Color::white() : Color::black(); });
     dl.cmds.push_back(image_cmd({120, 150, 50, 50}, checker));
     dl.cmds.push_back(image_cmd({200.4f, 150.4f, 30, 30}, tile));
+    DrawCmd round = image_cmd({250, 150, 60, 60}, edge);
+    round.radius = 30;
+    round.filter_invert = 1.0f;
+    dl.cmds.push_back(round);
     t.draw(dl);
     CHECK(t.is(105, 105, 0, 0, 255));
     CHECK(t.is(108, 108, 255, 0, 0));
@@ -246,7 +250,82 @@ void test_gl_images(Both& t) {
     CHECK(t.is(12, 160, 255, 0, 0));
     CHECK(t.is(42, 160, 124, 0, 0, 6));
     CHECK(t.is(140, 170, 128, 128, 128, 4));
-    CHECK(t.same(0, 0, kGlW, kGlH, 6));
+    CHECK(t.is(260, 180, 0, 255, 255) && t.is(252, 152, 0, 0, 0));
+    CHECK(t.same(0, 0, 245, kGlH, 6));
+}
+
+DrawCmd gradient_cmd(Rect r, GpuGradientKind kind, std::initializer_list<GpuGradientStop> stops,
+                     float x0, float y0, float x1, float y1) {
+    auto gp = std::make_shared<GpuGradientParams>();
+    gp->kind = kind;
+    gp->x0 = x0; gp->y0 = y0; gp->x1 = x1; gp->y1 = y1;
+    for (const auto& st : stops) gp->stops[gp->stop_count++] = st;
+    DrawCmd cmd;
+    cmd.op = DrawOp::Gradient;
+    cmd.rect = r;
+    cmd.gradient = gp;
+    return cmd;
+}
+
+void test_gl_gradients(Both& t) {
+    const GpuGradientStop red{Color::rgb(255, 0, 0), 0.0f}, clear{Color::clear(), 1.0f};
+    const GpuGradientStop blue{Color::rgb(0, 0, 255), 0.5f}, white{Color::rgba(255, 255, 255, 128), 1.0f};
+    DisplayList dl;
+    dl.cmds.push_back(gradient_cmd({10, 10, 200, 40}, GpuGradientKind::Linear, {red, clear}, 0, 0, 200, 0));
+    dl.cmds.push_back(gradient_cmd({10, 60, 200, 100}, GpuGradientKind::Linear, {red, blue, white}, 0, 0, 0, 100));
+    dl.cmds.push_back(gradient_cmd({10, 170, 200, 100}, GpuGradientKind::Radial, {red, blue, clear}, 100, 50, 100, 50));
+    dl.cmds.push_back(gradient_cmd({220, 10, 150, 150}, GpuGradientKind::Conic, {red, blue, white}, 75, 75, 0.5f, 0));
+    dl.cmds.push_back(gradient_cmd({220, 170, 200, 100}, GpuGradientKind::Linear, {red, {Color::rgb(0, 0, 255), 0.1f}}, 0, 0, 200, 100));
+    auto rep = std::make_shared<GpuGradientParams>(*dl.cmds.back().gradient);
+    rep->repeating = true;
+    dl.cmds.back().gradient = rep;
+    t.draw(dl);
+    // The colour of a transparent stop has no weight: half way, red is still pure.
+    CHECK(t.is(110, 30, 255, 127, 127));
+    CHECK(t.is(110, 110, 0, 0, 255, 6));
+    CHECK(t.same(0, 0, 215, 300, 4));
+}
+
+void test_gradient_page() {
+    Page p(R"HTML(<div style="background:#000;width:300px"><div style="width:200px;height:40px;
+        background:linear-gradient(90deg,#fff,rgba(0,0,0,0))"></div></div>)HTML");
+    CHECK(p.is(100, 20, 127, 127, 127));
+    CHECK(p.is(150, 20, 63, 63, 63));
+}
+
+void test_transforms() {
+    // A subtree much larger than the window keeps its full resolution.
+    Page p(R"HTML(<div style="transform:scale(2);transform-origin:0 0;width:400px;height:6000px">
+        <div style="height:101px"></div><div style="height:1px;width:300px;background:#000"></div></div>)HTML");
+    CHECK(p.is(100, 201, 255, 255, 255));
+    CHECK(p.is(100, 202, 0, 0, 0) && p.is(100, 203, 0, 0, 0));
+    CHECK(p.is(100, 204, 255, 255, 255));
+
+    Page r(R"HTML(<div style="transform:translate(500px,0) rotate(90deg);transform-origin:0 0;width:3000px;height:400px">
+        <div style="margin-left:300px;width:2px;height:400px;background:#000"></div></div>)HTML");
+    CHECK(r.is(300, 298, 255, 255, 255));
+    CHECK(r.is(300, 300, 0, 0, 0) && r.is(300, 301, 0, 0, 0));
+    CHECK(r.is(300, 303, 255, 255, 255));
+
+    // Nesting has no limit: 40 quarter turns end up where they started.
+    std::string body;
+    for (int i = 0; i < 40; ++i) body += "<div style='transform:rotate(90deg);width:100px;height:100px'>";
+    body += "<div style='width:50px;height:50px;background:#f00'></div>";
+    for (int i = 0; i < 40; ++i) body += "</div>";
+    Page n(body);
+    CHECK(n.is(25, 25, 255, 0, 0));
+    CHECK(n.is(75, 75, 255, 255, 255));
+}
+
+void test_rounded_clip() {
+    Page p(R"HTML(<div style="width:200px;height:200px;border-radius:50%;overflow:hidden">
+        <div style="width:200px;height:200px;background:linear-gradient(#00f,#00f)"></div></div>
+        <div style="width:200px;height:200px;clip-path:polygon(0 0,100% 0,0 100%)">
+        <div style="width:200px;height:200px;background:#0a0"></div></div>)HTML");
+    CHECK(p.is(100, 100, 0, 0, 255) && p.is(2, 100, 0, 0, 255));
+    CHECK(p.is(10, 10, 255, 255, 255) && p.is(190, 190, 255, 255, 255));
+    CHECK(p.is(100, 1, 0, 0, 255));
+    CHECK(p.is(50, 250, 0, 170, 0) && p.is(150, 380, 255, 255, 255));
 }
 
 void test_tiled_background() {
@@ -304,7 +383,13 @@ void test_put_image_data_bounds() {
 } // namespace
 
 void run_gfx_tests() {
-    with_gl(test_gl_images); // first, before anything starts threads
+    with_gl([](Both& t) { // first, before anything starts threads
+        test_gl_images(t);
+        test_gl_gradients(t);
+    });
+    test_gradient_page();
+    test_transforms();
+    test_rounded_clip();
     test_tiled_background();
     test_canvas_size();
     test_put_image_data_bounds();

@@ -893,8 +893,7 @@ std::string make_gradient_fs(ShaderDialect d) {
          "        float p1 = u_stop_pos[i + 1];\n"
          "        float span = max(p1 - p0, 1e-5);\n"
          "        float f = clamp((t - p0) / span, 0.0, 1.0);\n"
-         "        float active = step(p0, t);\n"
-         "        col = mix(col, mix(u_stop_colors[i], u_stop_colors[i + 1], f), active);\n"
+         "        col = mix(col, mix(u_stop_colors[i], u_stop_colors[i + 1], f), step(p0, t));\n"
          "    }\n"
          "    float cov = 1.0;\n"
          "    if (u_has_radii != 0) {\n"
@@ -902,8 +901,7 @@ std::string make_gradient_fs(ShaderDialect d) {
          "        float aa = max(fwidth(sd), 0.5);\n"
          "        cov = 1.0 - smoothstep(-0.5 * aa, 0.5 * aa, sd);\n"
          "    }\n"
-         "    col.a *= cov * u_opacity;\n"
-         "    "; s += kw_fout(d); s += " = vec4(col.rgb * col.a, col.a);\n"
+                  "    "; s += kw_fout(d); s += " = col * (cov * u_opacity);\n"
          "}\n";
     return s;
 }
@@ -2852,10 +2850,12 @@ bool GlGpuAccel::draw_gradient(Rect r, const GpuGradientParams& params) {
     float colors[kMaxGpuGradientStops * 4]{};
     float pos[kMaxGpuGradientStops]{};
     for (int i = 0; i < n; ++i) {
-        colors[i * 4 + 0] = params.stops[i].color.r / 255.0f;
-        colors[i * 4 + 1] = params.stops[i].color.g / 255.0f;
-        colors[i * 4 + 2] = params.stops[i].color.b / 255.0f;
-        colors[i * 4 + 3] = params.stops[i].color.a / 255.0f;
+        const Color& c = params.stops[i].color; // interpolated premultiplied
+        const float a = c.a / 255.0f;
+        colors[i * 4 + 0] = c.r / 255.0f * a;
+        colors[i * 4 + 1] = c.g / 255.0f * a;
+        colors[i * 4 + 2] = c.b / 255.0f * a;
+        colors[i * 4 + 3] = a;
         pos[i] = params.stops[i].position;
     }
 

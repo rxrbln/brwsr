@@ -4,13 +4,15 @@
 
 #include "gfx/sw_raster.h"
 #include "abi/utf8.h"
+#include "gfx/blur.h"
+#include "gfx/display_index.h"
+#include "gfx/gradient_ramp.h"
 #include "gfx/image_sampler.h"
 #include "gfx/pixel_ops.h"
 #include "gfx/shape_math.h"
 #include "gfx/svg.h"
 
 #include <algorithm>
-#include <array>
 #include <cmath>
 #include <cstring>
 
@@ -26,9 +28,10 @@ struct IClip {
     bool empty() const { return x0 >= x1 || y0 >= y1; }
 };
 
-// Exact division by 255 without hardware divide (valid for all x in 0..65534).
-inline uint8_t div255(uint32_t x) {
-    return static_cast<uint8_t>((x + 1u + (x >> 8)) >> 8);
+// Pixels touched by `r`; far-away coordinates saturate instead of overflowing.
+IClip pixel_bounds(const Rect& r) {
+    auto px = [](float v) { return v > -1e9f ? static_cast<int>(std::min(v, 1e9f)) : -1000000000; };
+    return {px(std::floor(r.x)), px(std::floor(r.y)), px(std::ceil(r.x + r.w)), px(std::ceil(r.y + r.h))};
 }
 
 // Endian-safe byte-order RGBA8 opaque span fill (auto-vectorizes to SSE2/AVX2/NEON/AltiVec).
@@ -58,14 +61,14 @@ inline void blend_span_solid(uint8_t* dst, int count, uint8_t sr, uint8_t sg, ui
     }
     const uint32_t a = sa;
     const uint32_t inv = 255u - a;
-    const uint32_t sr_a = static_cast<uint32_t>(sr) * a + 127u;
-    const uint32_t sg_a = static_cast<uint32_t>(sg) * a + 127u;
-    const uint32_t sb_a = static_cast<uint32_t>(sb) * a + 127u;
+    const uint32_t sr_a = static_cast<uint32_t>(sr) * a;
+    const uint32_t sg_a = static_cast<uint32_t>(sg) * a;
+    const uint32_t sb_a = static_cast<uint32_t>(sb) * a;
     for (int i = 0; i < count; ++i, dst += 4) {
-        dst[0] = div255(sr_a + static_cast<uint32_t>(dst[0]) * inv);
-        dst[1] = div255(sg_a + static_cast<uint32_t>(dst[1]) * inv);
-        dst[2] = div255(sb_a + static_cast<uint32_t>(dst[2]) * inv);
-        dst[3] = static_cast<uint8_t>(a + div255(static_cast<uint32_t>(dst[3]) * inv + 127u));
+        dst[0] = div255_round(sr_a + static_cast<uint32_t>(dst[0]) * inv);
+        dst[1] = div255_round(sg_a + static_cast<uint32_t>(dst[1]) * inv);
+        dst[2] = div255_round(sb_a + static_cast<uint32_t>(dst[2]) * inv);
+        dst[3] = static_cast<uint8_t>(a + div255_round(static_cast<uint32_t>(dst[3]) * inv));
     }
 }
 
@@ -77,28 +80,10 @@ inline void blend_px(uint8_t* dst, uint8_t sr, uint8_t sg, uint8_t sb, uint8_t s
     }
     const uint32_t a = sa;
     const uint32_t inv = 255u - a;
-    dst[0] = div255(static_cast<uint32_t>(sr) * a + static_cast<uint32_t>(dst[0]) * inv + 127u);
-    dst[1] = div255(static_cast<uint32_t>(sg) * a + static_cast<uint32_t>(dst[1]) * inv + 127u);
-    dst[2] = div255(static_cast<uint32_t>(sb) * a + static_cast<uint32_t>(dst[2]) * inv + 127u);
-    dst[3] = static_cast<uint8_t>(a + div255(static_cast<uint32_t>(dst[3]) * inv + 127u));
-}
-
-// Composite a premultiplied RGBA8 source pixel over a premultiplied/opaque RGBA8 destination pixel.
-inline void blend_premul_px(uint8_t* dst, uint8_t pr, uint8_t pg, uint8_t pb, uint8_t pa) {
-    if (pa == 0) return;
-    if (pa == 255) {
-        dst[0] = pr; dst[1] = pg; dst[2] = pb; dst[3] = 255;
-        return;
-    }
-    const uint32_t inv = 255u - static_cast<uint32_t>(pa);
-    const uint32_t r = static_cast<uint32_t>(pr) + div255(static_cast<uint32_t>(dst[0]) * inv + 127u);
-    const uint32_t g = static_cast<uint32_t>(pg) + div255(static_cast<uint32_t>(dst[1]) * inv + 127u);
-    const uint32_t b = static_cast<uint32_t>(pb) + div255(static_cast<uint32_t>(dst[2]) * inv + 127u);
-    const uint32_t a = static_cast<uint32_t>(pa) + div255(static_cast<uint32_t>(dst[3]) * inv + 127u);
-    dst[0] = static_cast<uint8_t>(r > 255u ? 255u : r);
-    dst[1] = static_cast<uint8_t>(g > 255u ? 255u : g);
-    dst[2] = static_cast<uint8_t>(b > 255u ? 255u : b);
-    dst[3] = static_cast<uint8_t>(a > 255u ? 255u : a);
+    dst[0] = div255_round(static_cast<uint32_t>(sr) * a + static_cast<uint32_t>(dst[0]) * inv);
+    dst[1] = div255_round(static_cast<uint32_t>(sg) * a + static_cast<uint32_t>(dst[1]) * inv);
+    dst[2] = div255_round(static_cast<uint32_t>(sb) * a + static_cast<uint32_t>(dst[2]) * inv);
+    dst[3] = static_cast<uint8_t>(a + div255_round(static_cast<uint32_t>(dst[3]) * inv));
 }
 
 inline void clear_rows(uint8_t* fb, int w, int y0, int y1, Color c) {
@@ -107,685 +92,511 @@ inline void clear_rows(uint8_t* fb, int w, int y0, int y1, Color c) {
     }
 }
 
-// Signed distance to axis-aligned rounded box centered at origin with half-extents (hx, hy) and corner radius r
-inline float sd_rounded_box(float px, float py, float hx, float hy, float r) {
-    float qx = std::fabs(px) - hx + r;
-    float qy = std::fabs(py) - hy + r;
-    float mx = std::max(qx, 0.0f), my = std::max(qy, 0.0f);
-    return std::min(std::max(qx, qy), 0.0f) + std::sqrt(mx * mx + my * my) - r;
-}
-
 struct RClip {
     ClipShape shape = ClipShape::Rect;
     float cx = 0.0f, cy = 0.0f, hx = 0.0f, hy = 0.0f, rad = 0.0f;
     std::shared_ptr<const ClipGeo> geo; // pixel-space polygon vertices for Polygon
 };
 
-inline bool point_in_poly_px(float px, float py, const ClipGeo& geo) {
-    const size_t n = geo.poly.size();
-    if (n < 3) return false;
-    if (geo.even_odd) {
-        bool inside = false;
-        for (size_t i = 0, j = n - 1; i < n; j = i++) {
-            float xi = geo.poly[i].first, yi = geo.poly[i].second;
-            float xj = geo.poly[j].first, yj = geo.poly[j].second;
-            if (((yi > py) != (yj > py)) && (px < (xj - xi) * (py - yi) / (yj - yi) + xi))
-                inside = !inside;
-        }
-        return inside;
-    }
-    int wn = 0;
-    for (size_t i = 0; i < n; ++i) {
-        size_t j = (i + 1) % n;
-        float xi = geo.poly[i].first, yi = geo.poly[i].second;
-        float xj = geo.poly[j].first, yj = geo.poly[j].second;
-        if (yi <= py) {
-            if (yj > py && (xj - xi) * (py - yi) - (px - xi) * (yj - yi) > 0.0f) ++wn;
-        } else {
-            if (yj <= py && (xj - xi) * (py - yi) - (px - xi) * (yj - yi) < 0.0f) --wn;
-        }
-    }
-    return wn != 0;
+float ellipse_distance(float dx, float dy, float rx, float ry) {
+    const float k0 = std::hypot(dx / rx, dy / ry);
+    if (k0 < 1e-5f) return -std::min(rx, ry);
+    const float k1 = std::hypot(dx / (rx * rx), dy / (ry * ry));
+    return (k0 - 1.0f) * k0 / std::max(1e-5f, k1);
 }
 
-inline float rclip_cov(int x, int y, const std::vector<RClip>& rclips) {
-    float cov = 1.0f;
-    const float fx = static_cast<float>(x) + 0.5f;
-    const float fy = static_cast<float>(y) + 0.5f;
-    for (const auto& rc : rclips) {
-        if (rc.shape == ClipShape::Rect) {
-            float d = sd_rounded_box(fx - rc.cx, fy - rc.cy, rc.hx, rc.hy, rc.rad);
-            if (d >= 0.5f) return 0.0f;
-            if (d > -0.5f) cov = std::min(cov, 0.5f - d);
-        } else if (rc.shape == ClipShape::Circle) {
-            float d = std::hypot(fx - rc.cx, fy - rc.cy) - rc.hx;
-            if (d >= 0.5f) return 0.0f;
-            if (d > -0.5f) cov = std::min(cov, 0.5f - d);
-        } else if (rc.shape == ClipShape::Ellipse) {
-            if (rc.hx <= 1e-4f || rc.hy <= 1e-4f) return 0.0f;
-            float dx = (fx - rc.cx) / rc.hx;
-            float dy = (fy - rc.cy) / rc.hy;
-            float k0 = std::hypot(dx, dy);
-            if (k0 < 1e-5f) continue;
-            float k1 = std::hypot(dx / rc.hx, dy / rc.hy);
-            float d = (k0 - 1.0f) * k0 / std::max(1e-5f, k1);
-            if (d >= 0.5f) return 0.0f;
-            if (d > -0.5f) cov = std::min(cov, 0.5f - d);
-        } else if (rc.shape == ClipShape::Polygon && rc.geo) {
-            // 2x2 subpixel supersampling for smooth antialiased polygon edges
-            static constexpr float kOff[2] = {0.25f, 0.75f};
-            int hits = 0;
-            for (int sy = 0; sy < 2; ++sy)
-                for (int sx = 0; sx < 2; ++sx)
-                    if (point_in_poly_px(static_cast<float>(x) + kOff[sx], static_cast<float>(y) + kOff[sy], *rc.geo))
-                        ++hits;
-            if (hits == 0) return 0.0f;
-            if (hits < 4) cov = std::min(cov, static_cast<float>(hits) * 0.25f);
-        }
-    }
-    return cov;
-}
+// Visible part of one pixel row: coverage comes from the rounded clips and, optionally, the
+// rounded shape being drawn. Pixels in [f0, f1) are fully covered, so callers fill them as a span.
+class RowClipper {
+public:
+    int x0 = 0, x1 = 0, f0 = 0, f1 = 0;
 
-#ifdef BRWSR_KRNL
-std::vector<uint8_t> g_blur_buf_a;
-std::vector<uint8_t> g_blur_buf_b;
-#else
-thread_local std::vector<uint8_t> g_blur_buf_a;
-thread_local std::vector<uint8_t> g_blur_buf_b;
-#endif
-
-// Fast O(1)-per-pixel 2-pass separable box blur for CSS `backdrop-filter: blur(Npx)`
-void draw_backdrop_blur(uint8_t* fb, int w, int h, const IClip& clip, const std::vector<RClip>& rclips,
-                        Rect r, float radius, float blur_px) {
-    if (r.empty() || blur_px < 0.5f) return;
-    int x0 = std::max(clip.x0, static_cast<int>(std::floor(r.x)));
-    int y0 = std::max(clip.y0, static_cast<int>(std::floor(r.y)));
-    int x1 = std::min(clip.x1, static_cast<int>(std::ceil(r.x + r.w)));
-    int y1 = std::min(clip.y1, static_cast<int>(std::ceil(r.y + r.h)));
-    x0 = std::clamp(x0, 0, w); x1 = std::clamp(x1, 0, w);
-    y0 = std::clamp(y0, 0, h); y1 = std::clamp(y1, 0, h);
-    if (x0 >= x1 || y0 >= y1) return;
-
-    const int rad_i = std::clamp(static_cast<int>(std::round(blur_px)), 1, 32);
-    const int sx0 = std::max(0, x0 - rad_i);
-    const int sy0 = std::max(0, y0 - rad_i);
-    const int sx1 = std::min(w, x1 + rad_i);
-    const int sy1 = std::min(h, y1 + rad_i);
-    const int bw = sx1 - sx0;
-    const int bh = sy1 - sy0;
-    if (bw <= 0 || bh <= 0) return;
-
-    const size_t need = static_cast<size_t>(bw) * static_cast<size_t>(bh) * 3u;
-    auto& bufA = g_blur_buf_a;
-    auto& bufB = g_blur_buf_b;
-    if (bufA.size() < need) bufA.resize(need);
-    if (bufB.size() < need) bufB.resize(need);
-    for (int y = 0; y < bh; ++y) {
-        const uint8_t* src = fb + (static_cast<size_t>(sy0 + y) * w + sx0) * 4;
-        uint8_t* dst = bufA.data() + static_cast<size_t>(y) * bw * 3;
-        for (int x = 0; x < bw; ++x, src += 4, dst += 3) {
-            dst[0] = src[0]; dst[1] = src[1]; dst[2] = src[2];
-        }
+    RowClipper(const IClip& area, const std::vector<RClip>& clips, const RClip* shape = nullptr)
+        : _area(area), _clips(clips), _shape(shape) {
+        if ((shape || !clips.empty()) && !area.empty()) _cov.resize(static_cast<size_t>(area.x1 - area.x0));
     }
 
-    const uint32_t win = static_cast<uint32_t>(rad_i * 2 + 1);
-    const uint32_t recip = (65536u + (win >> 1)) / win;
-    for (int pass = 0; pass < 2; ++pass) {
-        // Horizontal sliding-window pass: bufA -> bufB
-        for (int y = 0; y < bh; ++y) {
-            const uint8_t* srow = bufA.data() + static_cast<size_t>(y) * bw * 3;
-            uint8_t* drow = bufB.data() + static_cast<size_t>(y) * bw * 3;
-            uint32_t sr = static_cast<uint32_t>(srow[0]) * static_cast<uint32_t>(rad_i + 1);
-            uint32_t sg = static_cast<uint32_t>(srow[1]) * static_cast<uint32_t>(rad_i + 1);
-            uint32_t sb = static_cast<uint32_t>(srow[2]) * static_cast<uint32_t>(rad_i + 1);
-            for (int k = 1; k <= rad_i; ++k) {
-                int cx = std::min(k, bw - 1);
-                sr += srow[cx * 3 + 0]; sg += srow[cx * 3 + 1]; sb += srow[cx * 3 + 2];
-            }
-            for (int x = 0; x < bw; ++x) {
-                drow[x * 3 + 0] = static_cast<uint8_t>((sr * recip + 0x8000u) >> 16);
-                drow[x * 3 + 1] = static_cast<uint8_t>((sg * recip + 0x8000u) >> 16);
-                drow[x * 3 + 2] = static_cast<uint8_t>((sb * recip + 0x8000u) >> 16);
-                int rem_x = std::max(0, x - rad_i);
-                int add_x = std::min(bw - 1, x + rad_i + 1);
-                sr = sr + srow[add_x * 3 + 0] - srow[rem_x * 3 + 0];
-                sg = sg + srow[add_x * 3 + 1] - srow[rem_x * 3 + 1];
-                sb = sb + srow[add_x * 3 + 2] - srow[rem_x * 3 + 2];
-            }
-        }
-        // Vertical sliding-window pass: bufB -> bufA
-        const size_t stride = static_cast<size_t>(bw) * 3;
-        for (int x = 0; x < bw; ++x) {
-            const uint8_t* scol = bufB.data() + static_cast<size_t>(x) * 3;
-            uint8_t* dcol = bufA.data() + static_cast<size_t>(x) * 3;
-            uint32_t sr = static_cast<uint32_t>(scol[0]) * static_cast<uint32_t>(rad_i + 1);
-            uint32_t sg = static_cast<uint32_t>(scol[1]) * static_cast<uint32_t>(rad_i + 1);
-            uint32_t sb = static_cast<uint32_t>(scol[2]) * static_cast<uint32_t>(rad_i + 1);
-            for (int k = 1; k <= rad_i; ++k) {
-                int cy = std::min(k, bh - 1);
-                const uint8_t* p = scol + static_cast<size_t>(cy) * stride;
-                sr += p[0]; sg += p[1]; sb += p[2];
-            }
-            for (int y = 0; y < bh; ++y) {
-                uint8_t* dp = dcol + static_cast<size_t>(y) * stride;
-                dp[0] = static_cast<uint8_t>((sr * recip + 0x8000u) >> 16);
-                dp[1] = static_cast<uint8_t>((sg * recip + 0x8000u) >> 16);
-                dp[2] = static_cast<uint8_t>((sb * recip + 0x8000u) >> 16);
-                int rem_y = std::max(0, y - rad_i);
-                int add_y = std::min(bh - 1, y + rad_i + 1);
-                const uint8_t* pr = scol + static_cast<size_t>(rem_y) * stride;
-                const uint8_t* pa = scol + static_cast<size_t>(add_y) * stride;
-                sr = sr + pa[0] - pr[0];
-                sg = sg + pa[1] - pr[1];
-                sb = sb + pa[2] - pr[2];
-            }
-        }
+    bool row(int y) {
+        x0 = f0 = _area.x0;
+        x1 = f1 = _area.x1;
+        if (_shape && !apply(*_shape, y)) return false;
+        for (const RClip& c : _clips)
+            if (!apply(c, y)) return false;
+        return true;
     }
+    // Coverage of a pixel in [x0, x1).
+    uint32_t cov(int x) const { return (x >= f0 && x < f1) ? 255u : _cov[static_cast<size_t>(x - _area.x0)]; }
 
-    const float rad = std::clamp(radius, 0.0f, std::min(r.w, r.h) * 0.5f);
-    const float cx = r.x + r.w * 0.5f, cy = r.y + r.h * 0.5f;
-    const float hx = r.w * 0.5f, hy = r.h * 0.5f;
-    const bool has_round = (rad >= 0.5f);
-    const bool has_rclip = !rclips.empty();
-
-    for (int y = y0; y < y1; ++y) {
-        uint8_t* dst = fb + (static_cast<size_t>(y) * w + x0) * 4;
-        const uint8_t* src = bufA.data() + (static_cast<size_t>(y - sy0) * bw + (x0 - sx0)) * 3;
-        const float py = (static_cast<float>(y) + 0.5f) - cy;
-        for (int x = x0; x < x1; ++x, dst += 4, src += 3) {
-            float cov = 1.0f;
-            if (has_round) {
-                float d = sd_rounded_box((static_cast<float>(x) + 0.5f) - cx, py, hx, hy, rad);
-                if (d >= 0.5f) continue;
-                if (d > -0.5f) cov = 0.5f - d;
-            }
-            if (has_rclip) {
-                cov *= rclip_cov(x, y, rclips);
-                if (cov <= 0.0f) continue;
-            }
-            if (cov >= 0.999f) {
-                dst[0] = src[0]; dst[1] = src[1]; dst[2] = src[2];
-            } else {
-                blend_px(dst, src[0], src[1], src[2], clamp_u8(cov * 255.0f));
-            }
-        }
-    }
-}
-
-void draw_fill_rect(uint8_t* fb, int w, const IClip& clip, const std::vector<RClip>& rclips,
-                    Rect r, Color c, float radius, float opacity) {
-    uint8_t a = clamp_u8(static_cast<float>(c.a) * opacity);
-    if (a == 0 || r.empty()) return;
-
-    int x0 = std::max(clip.x0, static_cast<int>(std::floor(r.x)));
-    int y0 = std::max(clip.y0, static_cast<int>(std::floor(r.y)));
-    int x1 = std::min(clip.x1, static_cast<int>(std::ceil(r.x + r.w)));
-    int y1 = std::min(clip.y1, static_cast<int>(std::ceil(r.y + r.h)));
-    if (x0 >= x1 || y0 >= y1) return;
-
-    float rad = std::clamp(radius, 0.0f, std::min(r.w, r.h) * 0.5f);
-    if (rad < 0.5f && rclips.empty()) {
-        const int span = x1 - x0;
-        if (a == 255) {
-            for (int y = y0; y < y1; ++y) {
-                fill_span_opaque(fb + (static_cast<size_t>(y) * w + x0) * 4, span, c.r, c.g, c.b, 255);
-            }
-        } else {
-            for (int y = y0; y < y1; ++y) {
-                blend_span_solid(fb + (static_cast<size_t>(y) * w + x0) * 4, span, c.r, c.g, c.b, a);
-            }
-        }
-        return;
-    }
-
-    float cx = r.x + r.w * 0.5f, cy = r.y + r.h * 0.5f;
-    float hx = r.w * 0.5f, hy = r.h * 0.5f;
-    const bool has_rclip = !rclips.empty();
-
-    if (!has_rclip && rad >= 0.5f) {
-        const int top_end   = std::clamp(static_cast<int>(std::ceil(r.y + rad)), y0, y1);
-        const int bot_start = std::clamp(static_cast<int>(std::floor(r.y + r.h - rad)), top_end, y1);
-        const int ix0       = std::clamp(static_cast<int>(std::ceil(r.x + 0.5f)), x0, x1);
-        const int ix1       = std::clamp(static_cast<int>(std::floor(r.x + r.w - 0.5f)), ix0, x1);
-        const int cx0       = std::clamp(static_cast<int>(std::ceil(r.x + rad)), x0, x1);
-        const int cx1       = std::clamp(static_cast<int>(std::floor(r.x + r.w - rad)), cx0, x1);
-
-        auto render_corner_row = [&](int y) {
-            uint8_t* row_base = fb + static_cast<size_t>(y) * w * 4;
-            const float py = (static_cast<float>(y) + 0.5f) - cy;
-            for (int x = x0; x < cx0; ++x) {
-                float d = sd_rounded_box((static_cast<float>(x) + 0.5f) - cx, py, hx, hy, rad);
-                if (d >= 0.5f) continue;
-                uint8_t sa = (d <= -0.5f) ? a : clamp_u8(static_cast<float>(a) * (0.5f - d));
-                if (sa) blend_px(row_base + static_cast<size_t>(x) * 4, c.r, c.g, c.b, sa);
-            }
-            if (cx1 > cx0) {
-                float dy = std::fabs(py) - hy;
-                if (dy < 0.5f) {
-                    uint8_t sa = (dy <= -0.5f) ? a : clamp_u8(static_cast<float>(a) * (0.5f - dy));
-                    if (sa) blend_span_solid(row_base + static_cast<size_t>(cx0) * 4, cx1 - cx0, c.r, c.g, c.b, sa);
-                }
-            }
-            for (int x = cx1; x < x1; ++x) {
-                float d = sd_rounded_box((static_cast<float>(x) + 0.5f) - cx, py, hx, hy, rad);
-                if (d >= 0.5f) continue;
-                uint8_t sa = (d <= -0.5f) ? a : clamp_u8(static_cast<float>(a) * (0.5f - d));
-                if (sa) blend_px(row_base + static_cast<size_t>(x) * 4, c.r, c.g, c.b, sa);
+private:
+    // Evaluates `coverage` outside [in0, in1) and merges it with what earlier shapes left.
+    template <class F>
+    bool merge(int out0, int out1, int in0, int in1, F coverage) {
+        x0 = std::max(x0, out0);
+        x1 = std::min(x1, out1);
+        if (x0 >= x1) return false;
+        const int of0 = std::clamp(f0, x0, x1), of1 = std::clamp(f1, of0, x1);
+        int nf0 = std::clamp(std::max(of0, in0), x0, x1);
+        int nf1 = std::clamp(std::min(of1, in1), x0, x1);
+        if (nf0 >= nf1) nf0 = nf1 = of0;
+        auto run = [&](int a, int b) {
+            for (int x = a; x < b; ++x) {
+                if (x >= in0 && x < in1) continue;
+                uint8_t& c = _cov[static_cast<size_t>(x - _area.x0)];
+                const uint8_t v = static_cast<uint8_t>(std::clamp(coverage(x), 0.0f, 1.0f) * 255.0f + 0.5f);
+                c = (x >= of0 && x < of1) ? v : std::min(c, v);
             }
         };
-
-        for (int y = y0; y < top_end; ++y) render_corner_row(y);
-        for (int y = top_end; y < bot_start; ++y) {
-            uint8_t* row_base = fb + static_cast<size_t>(y) * w * 4;
-            for (int x = x0; x < ix0; ++x) {
-                float d = std::fabs((static_cast<float>(x) + 0.5f) - cx) - hx;
-                if (d >= 0.5f) continue;
-                uint8_t sa = (d <= -0.5f) ? a : clamp_u8(static_cast<float>(a) * (0.5f - d));
-                if (sa) blend_px(row_base + static_cast<size_t>(x) * 4, c.r, c.g, c.b, sa);
-            }
-            if (ix1 > ix0) {
-                blend_span_solid(row_base + static_cast<size_t>(ix0) * 4, ix1 - ix0, c.r, c.g, c.b, a);
-            }
-            for (int x = ix1; x < x1; ++x) {
-                float d = std::fabs((static_cast<float>(x) + 0.5f) - cx) - hx;
-                if (d >= 0.5f) continue;
-                uint8_t sa = (d <= -0.5f) ? a : clamp_u8(static_cast<float>(a) * (0.5f - d));
-                if (sa) blend_px(row_base + static_cast<size_t>(x) * 4, c.r, c.g, c.b, sa);
-            }
-        }
-        for (int y = bot_start; y < y1; ++y) render_corner_row(y);
-        return;
+        run(x0, nf0);
+        run(nf1, x1);
+        f0 = nf0;
+        f1 = nf1;
+        return true;
     }
 
-    for (int y = y0; y < y1; ++y) {
-        uint8_t* row = fb + (static_cast<size_t>(y) * w + x0) * 4;
-        float py = (static_cast<float>(y) + 0.5f) - cy;
-        for (int x = x0; x < x1; ++x, row += 4) {
-            float cov = 1.0f;
-            if (rad >= 0.5f) {
-                float d = sd_rounded_box((static_cast<float>(x) + 0.5f) - cx, py, hx, hy, rad);
-                if (d >= 0.5f) continue;
-                if (d > -0.5f) cov = 0.5f - d;
+    bool apply(const RClip& c, int y) {
+        const float py = static_cast<float>(y) + 0.5f - c.cy;
+        auto lo = [](float v) { return static_cast<int>(std::floor(std::clamp(v, -1e9f, 1e9f))); };
+        auto hi = [](float v) { return static_cast<int>(std::ceil(std::clamp(v, -1e9f, 1e9f))); };
+        switch (c.shape) {
+        case ClipShape::Rect:
+        case ClipShape::Circle: {
+            const bool circle = c.shape == ClipShape::Circle;
+            const float hx = c.hx, hy = circle ? c.hx : c.hy, rad = circle ? c.hx : c.rad;
+            const float ay = std::fabs(py);
+            if (ay >= hy + 0.5f) return false;
+            const float dy = ay - (hy - rad); // > 0 in the rows of the corners
+            const float flat = hx - rad;
+            float out = hx + 0.5f, in = hx - 0.5f;
+            if (dy > 0.0f) {
+                const float ro = rad + 0.5f, ri = rad - 0.5f;
+                out = flat + std::sqrt(std::max(0.0f, ro * ro - dy * dy));
+                in = ri > dy ? flat + std::sqrt(ri * ri - dy * dy) : -1.0f;
             }
-            if (has_rclip) {
-                cov *= rclip_cov(x, y, rclips);
-                if (cov <= 0.0f) continue;
+            const bool none = in <= 0.0f || ay > hy - 0.5f;
+            return merge(lo(c.cx - out), hi(c.cx + out),
+                         none ? 0 : hi(c.cx - in), none ? 0 : lo(c.cx + in), [&](int x) {
+                return 0.5f - sd_rounded_box(static_cast<float>(x) + 0.5f - c.cx, py, hx, hy, rad);
+            });
+        }
+        case ClipShape::Ellipse: {
+            if (c.hx <= 1e-4f || c.hy <= 1e-4f || std::fabs(py) >= c.hy + 0.5f) return false;
+            auto extent = [&](float grow) {
+                const float rx = c.hx + grow, ry = c.hy + grow;
+                if (rx <= 0.0f || ry <= 0.0f || std::fabs(py) >= ry) return -1.0f;
+                return rx * std::sqrt(1.0f - (py * py) / (ry * ry));
+            };
+            const float in = extent(-1.0f), out = std::max(extent(1.5f), 1.0f);
+            return merge(lo(c.cx - out), hi(c.cx + out),
+                         in <= 0.0f ? 0 : hi(c.cx - in), in <= 0.0f ? 0 : lo(c.cx + in), [&](int x) {
+                return 0.5f - ellipse_distance(static_cast<float>(x) + 0.5f - c.cx, py, c.hx, c.hy);
+            });
+        }
+        case ClipShape::Polygon:
+            if (!c.geo) return true;
+            if (!polygon_row(*c.geo, y)) return false;
+            return merge(_poly_x0, _poly_x1, 0, 0, [&](int x) { return _poly[static_cast<size_t>(x - _area.x0)]; });
+        }
+        return true;
+    }
+
+    // Exact horizontal coverage of four sample lines per row.
+    bool polygon_row(const ClipGeo& g, int y) {
+        constexpr int kLines = 4;
+        const size_t n = g.poly.size();
+        _poly.assign(_cov.size(), 0.0f);
+        _poly_x0 = _area.x1;
+        _poly_x1 = _area.x0;
+        for (int s = 0; s < kLines; ++s) {
+            const float sy = static_cast<float>(y) + (static_cast<float>(s) + 0.5f) / kLines;
+            _xs.clear();
+            for (size_t i = 0, j = n - 1; i < n; j = i++) {
+                const auto& a = g.poly[j];
+                const auto& b = g.poly[i];
+                if ((a.second <= sy) == (b.second <= sy)) continue;
+                _xs.emplace_back(a.first + (sy - a.second) / (b.second - a.second) * (b.first - a.first),
+                                 b.second > a.second ? 1 : -1);
             }
-            if (cov >= 0.999f) blend_px(row, c.r, c.g, c.b, a);
-            else blend_px(row, c.r, c.g, c.b, clamp_u8(static_cast<float>(a) * cov));
+            std::sort(_xs.begin(), _xs.end());
+            int wind = 0;
+            for (size_t i = 0; i + 1 < _xs.size(); ++i) {
+                wind += g.even_odd ? 1 : _xs[i].second;
+                if (g.even_odd ? !(wind & 1) : wind == 0) continue;
+                const float a = std::max(_xs[i].first, static_cast<float>(_area.x0));
+                const float b = std::min(_xs[i + 1].first, static_cast<float>(_area.x1));
+                if (a >= b) continue;
+                const int ia = static_cast<int>(a), ib = static_cast<int>(std::ceil(b));
+                _poly_x0 = std::min(_poly_x0, ia);
+                _poly_x1 = std::max(_poly_x1, ib);
+                for (int x = ia; x < ib; ++x) {
+                    const float l = std::max(a, static_cast<float>(x)), r = std::min(b, static_cast<float>(x + 1));
+                    _poly[static_cast<size_t>(x - _area.x0)] += (r - l) / kLines;
+                }
+            }
+        }
+        return _poly_x0 < _poly_x1;
+    }
+
+    IClip _area;
+    const std::vector<RClip>& _clips;
+    const RClip* _shape;
+    std::vector<uint8_t> _cov;
+    std::vector<float> _poly;
+    std::vector<std::pair<float, int>> _xs;
+    int _poly_x0 = 0, _poly_x1 = 0;
+};
+
+RClip rounded_shape(const Rect& r, float rad) {
+    return {ClipShape::Rect, r.x + r.w * 0.5f, r.y + r.h * 0.5f, r.w * 0.5f, r.h * 0.5f, rad, nullptr};
+}
+
+// A pixel buffer with its clip stack. The colours are premultiplied, or opaque in the base surface.
+struct Surface {
+    uint8_t* fb = nullptr;
+    int w = 0, h = 0;
+    std::vector<uint8_t> own;
+    // Maps command coordinates to pixels: x * scale + shift_x, y * scale + shift_y.
+    float scale = 1.0f, shift_x = 0.0f, shift_y = 0.0f;
+    std::vector<IClip> clips;
+    std::vector<RClip> rclips;
+    std::vector<bool>  clip_has_rc;
+    // Where a finished offscreen surface goes in its parent.
+    IClip  target{0, 0, 0, 0};
+    double inv[6] = {1, 0, 0, 1, 0, 0}; // parent pixel -> own pixel
+    int    reduce = 1; // factor by which the surface is larger than the output needs
+
+    uint8_t* px_row(int y) { return fb + static_cast<size_t>(y) * static_cast<size_t>(w) * 4u; }
+    const IClip& clip() const { return clips.back(); }
+    Rect map(const Rect& r) const {
+        return {r.x * scale + shift_x, r.y * scale + shift_y, r.w * scale, r.h * scale};
+    }
+};
+
+void solid_row(uint8_t* row, const RowClipper& rc, Color c, uint8_t a) {
+    auto edge = [&](int from, int to) {
+        for (int x = from; x < to; ++x)
+            blend_px(row + static_cast<size_t>(x) * 4u, c.r, c.g, c.b, div255_round(a * rc.cov(x)));
+    };
+    edge(rc.x0, rc.f0);
+    blend_span_solid(row + static_cast<size_t>(rc.f0) * 4u, rc.f1 - rc.f0, c.r, c.g, c.b, a);
+    edge(rc.f1, rc.x1);
+}
+
+// Composites premultiplied pixels `src`, whose first pixel belongs to rc.x0.
+void premul_row(uint8_t* row, const RowClipper& rc, const uint8_t* src, uint32_t opacity, bool opaque) {
+    auto edge = [&](int from, int to) {
+        for (int x = from; x < to; ++x)
+            over_premul_px(row + static_cast<size_t>(x) * 4u, src + static_cast<size_t>(x - rc.x0) * 4u,
+                           div255_round(opacity * rc.cov(x)));
+    };
+    edge(rc.x0, rc.f0);
+    const uint8_t* s = src + static_cast<size_t>(rc.f0 - rc.x0) * 4u;
+    uint8_t* d = row + static_cast<size_t>(rc.f0) * 4u;
+    const int n = rc.f1 - rc.f0;
+    if (opaque && opacity == 255u) {
+        if (n > 0) std::memcpy(d, s, static_cast<size_t>(n) * 4u);
+    } else {
+        for (int i = 0; i < n; ++i, s += 4, d += 4) over_premul_px(d, s, opacity);
+    }
+    edge(rc.f1, rc.x1);
+}
+
+// CSS `backdrop-filter: blur()`: replaces the shape by a blurred copy of what is below it.
+void draw_backdrop_blur(Surface& sf, Rect r, float radius, float sigma, float opacity) {
+    const uint32_t op = clamp_u8(std::clamp(opacity, 0.0f, 1.0f) * 255.0f);
+    if (r.empty() || !(sigma >= 0.25f) || op == 0) return;
+    const IClip area = sf.clip().intersect(pixel_bounds(r));
+    if (area.empty()) return;
+    // CSS samples only inside the element, repeating its edge pixels.
+    const int m = blur_margin(sigma);
+    const IClip box = pixel_bounds(r).intersect({0, 0, sf.w, sf.h});
+    const IClip src = box.intersect({area.x0 - m, area.y0 - m, area.x1 + m, area.y1 + m});
+    const int bw = src.x1 - src.x0, bh = src.y1 - src.y0;
+    std::vector<uint8_t> buf(static_cast<size_t>(bw) * static_cast<size_t>(bh) * 4u);
+    for (int y = 0; y < bh; ++y)
+        std::memcpy(buf.data() + static_cast<size_t>(y) * bw * 4u,
+                    sf.px_row(src.y0 + y) + static_cast<size_t>(src.x0) * 4u, static_cast<size_t>(bw) * 4u);
+    gaussian_blur(buf.data(), bw, bh, 4, sigma, sigma, true);
+
+    const float rad = std::clamp(radius, 0.0f, std::min(r.w, r.h) * 0.5f);
+    const RClip shape = rounded_shape(r, rad);
+    RowClipper rc(area, sf.rclips, rad >= 0.5f ? &shape : nullptr);
+    for (int y = area.y0; y < area.y1; ++y) {
+        if (!rc.row(y)) continue;
+        uint8_t* d = sf.px_row(y) + static_cast<size_t>(rc.x0) * 4u;
+        const uint8_t* s = buf.data() + (static_cast<size_t>(y - src.y0) * bw + static_cast<size_t>(rc.x0 - src.x0)) * 4u;
+        for (int x = rc.x0; x < rc.x1; ++x, d += 4, s += 4) {
+            const uint32_t c = div255_round(op * rc.cov(x));
+            for (int k = 0; k < 4; ++k) d[k] = div255_round(s[k] * c + d[k] * (255u - c));
         }
     }
 }
 
-void draw_shadow_rect(uint8_t* fb, int w, const IClip& clip, const std::vector<RClip>& rclips,
-                      const DrawCmd& cmd, Rect r, float radius, float blur_in) {
-    float blur = std::max(1.0f, blur_in);
-    int pad = static_cast<int>(std::ceil(blur * 1.5f));
-    int x0 = std::max(clip.x0, static_cast<int>(std::floor(r.x)) - pad);
-    int y0 = std::max(clip.y0, static_cast<int>(std::floor(r.y)) - pad);
-    int x1 = std::min(clip.x1, static_cast<int>(std::ceil(r.x + r.w)) + pad);
-    int y1 = std::min(clip.y1, static_cast<int>(std::ceil(r.y + r.h)) + pad);
-    if (x0 >= x1 || y0 >= y1) return;
+void draw_fill_rect(Surface& sf, Rect r, Color c, float radius, float opacity) {
+    const uint8_t a = clamp_u8(static_cast<float>(c.a) * opacity);
+    if (a == 0 || r.empty()) return;
+    const IClip area = sf.clip().intersect(pixel_bounds(r));
+    if (area.empty()) return;
+    const float rad = std::clamp(radius, 0.0f, std::min(r.w, r.h) * 0.5f);
+    const RClip shape = rounded_shape(r, rad);
+    RowClipper rc(area, sf.rclips, rad >= 0.5f ? &shape : nullptr);
+    for (int y = area.y0; y < area.y1; ++y)
+        if (rc.row(y)) solid_row(sf.px_row(y), rc, c, a);
+}
+
+void draw_shadow_rect(Surface& sf, const DrawCmd& cmd, Rect r, float radius, float blur) {
+    const float sigma = std::max(0.0f, blur) * 0.5f;
+    const float ext = shadow_extent(blur);
+    const IClip area = sf.clip().intersect(pixel_bounds({r.x - ext, r.y - ext, r.w + ext * 2.0f, r.h + ext * 2.0f}));
+    const float base_a = static_cast<float>(cmd.color.a) * cmd.opacity;
+    if (area.empty() || base_a <= 0.5f) return;
 
     const float cx = r.x + r.w * 0.5f, cy = r.y + r.h * 0.5f;
     const float hx = r.w * 0.5f, hy = r.h * 0.5f;
     const float rad = std::clamp(radius, 0.0f, std::min(hx, hy));
-    const float base_a = static_cast<float>(cmd.color.a) * cmd.opacity;
-    if (base_a <= 0.5f) return;
-    const float inv_denom = 1.0f / (blur * 1.25f);
-    const float shift = blur * 0.25f;
-    const bool has_rclip = !rclips.empty();
+    const float reach = rad + 3.0f * sigma + 1.0f; // beyond this from an edge the coverage is constant
+    auto to_px = [](float v) { return static_cast<int>(std::clamp(v, -1e9f, 1e9f)); };
+    const int flat0 = std::clamp(to_px(std::ceil(r.x + reach)), area.x0, area.x1);
+    const int flat1 = std::clamp(to_px(std::floor(r.x + r.w - reach)), flat0, area.x1);
+    const int flat_y0 = to_px(std::ceil(r.y + reach)), flat_y1 = to_px(std::floor(r.y + r.h - reach));
 
-    auto shadow_alpha = [&](float d) -> uint8_t {
-        if (d >= blur) return 0;
-        float t = std::clamp(1.0f - (d + shift) * inv_denom, 0.0f, 1.0f);
-        return clamp_u8(base_a * t * t);
-    };
-
-    if (!has_rclip) {
-        const float flat_y_lim = hy - rad;
-        const int left_end    = std::clamp(static_cast<int>(std::ceil(r.x + rad)), x0, x1);
-        const int right_start = std::clamp(static_cast<int>(std::floor(r.x + r.w - rad)), left_end, x1);
-
-        for (int y = y0; y < y1; ++y) {
-            uint8_t* row_base = fb + static_cast<size_t>(y) * w * 4;
-            const float py = (static_cast<float>(y) + 0.5f) - cy;
-            const float ay = std::fabs(py);
-
-            if (ay >= flat_y_lim) {
-                // Top / bottom bands: 2D SDF only in left & right corner spans; 1D constant span in middle
-                for (int x = x0; x < left_end; ++x) {
-                    float d = sd_rounded_box((static_cast<float>(x) + 0.5f) - cx, py, hx, hy, rad);
-                    uint8_t a = shadow_alpha(d);
-                    if (a) blend_px(row_base + static_cast<size_t>(x) * 4, cmd.color.r, cmd.color.g, cmd.color.b, a);
-                }
-                if (right_start > left_end) {
-                    uint8_t a = shadow_alpha(ay - hy);
-                    if (a) blend_span_solid(row_base + static_cast<size_t>(left_end) * 4,
-                                            right_start - left_end, cmd.color.r, cmd.color.g, cmd.color.b, a);
-                }
-                for (int x = right_start; x < x1; ++x) {
-                    float d = sd_rounded_box((static_cast<float>(x) + 0.5f) - cx, py, hx, hy, rad);
-                    uint8_t a = shadow_alpha(d);
-                    if (a) blend_px(row_base + static_cast<size_t>(x) * 4, cmd.color.r, cmd.color.g, cmd.color.b, a);
-                }
-            } else {
-                // Middle vertical band: purely 1D (zero sqrt!), constant span across interior
-                const float dy = ay - hy;
-                const float flat_half_x = std::max(0.0f, hx + std::max(dy, -shift));
-                const int mid_x0 = std::clamp(static_cast<int>(std::ceil(cx - flat_half_x)), x0, x1);
-                const int mid_x1 = std::clamp(static_cast<int>(std::floor(cx + flat_half_x)), mid_x0, x1);
-                for (int x = x0; x < mid_x0; ++x) {
-                    float d = std::max(std::fabs((static_cast<float>(x) + 0.5f) - cx) - hx, dy);
-                    uint8_t a = shadow_alpha(d);
-                    if (a) blend_px(row_base + static_cast<size_t>(x) * 4, cmd.color.r, cmd.color.g, cmd.color.b, a);
-                }
-                if (mid_x1 > mid_x0) {
-                    uint8_t a = shadow_alpha(std::max(dy, -shift));
-                    if (a) blend_span_solid(row_base + static_cast<size_t>(mid_x0) * 4,
-                                            mid_x1 - mid_x0, cmd.color.r, cmd.color.g, cmd.color.b, a);
-                }
-                for (int x = mid_x1; x < x1; ++x) {
-                    float d = std::max(std::fabs((static_cast<float>(x) + 0.5f) - cx) - hx, dy);
-                    uint8_t a = shadow_alpha(d);
-                    if (a) blend_px(row_base + static_cast<size_t>(x) * 4, cmd.color.r, cmd.color.g, cmd.color.b, a);
-                }
+    RowClipper rc(area, sf.rclips);
+    std::vector<uint8_t> line(static_cast<size_t>(area.x1 - area.x0));
+    bool line_flat = false; // `line` holds a row from the middle, which all look the same
+    for (int y = area.y0; y < area.y1; ++y) {
+        if (!rc.row(y)) continue;
+        const bool flat = y >= flat_y0 && y < flat_y1;
+        if (!flat || !line_flat) {
+            const float py = static_cast<float>(y) + 0.5f - cy;
+            auto eval = [&](int from, int to) {
+                for (int x = from; x < to; ++x)
+                    line[static_cast<size_t>(x - area.x0)] =
+                        clamp_u8(base_a * shadow_coverage(static_cast<float>(x) + 0.5f - cx, py, hx, hy, rad, sigma));
+            };
+            eval(area.x0, flat0);
+            if (flat1 > flat0) {
+                eval(flat0, flat0 + 1);
+                std::fill(line.begin() + (flat0 - area.x0), line.begin() + (flat1 - area.x0),
+                          line[static_cast<size_t>(flat0 - area.x0)]);
             }
+            eval(flat1, area.x1);
+            line_flat = flat;
         }
-        return;
-    }
-
-    for (int y = y0; y < y1; ++y) {
-        uint8_t* row = fb + (static_cast<size_t>(y) * w + x0) * 4;
-        float py = (static_cast<float>(y) + 0.5f) - cy;
-        for (int x = x0; x < x1; ++x, row += 4) {
-            float px = (static_cast<float>(x) + 0.5f) - cx;
-            float d = sd_rounded_box(px, py, hx, hy, rad);
-            if (d < blur) {
-                float t = std::clamp(1.0f - (d + shift) * inv_denom, 0.0f, 1.0f);
-                float fa = base_a * t * t;
-                float rc = rclip_cov(x, y, rclips);
-                if (rc <= 0.0f) continue;
-                fa *= rc;
-                uint8_t a = clamp_u8(fa);
-                if (a) blend_px(row, cmd.color.r, cmd.color.g, cmd.color.b, a);
+        uint8_t* d = sf.px_row(y);
+        const int s0 = std::max(flat0, rc.f0), s1 = std::min(flat1, rc.f1);
+        for (int x = rc.x0; x < rc.x1; ++x) {
+            const uint8_t a = line[static_cast<size_t>(x - area.x0)];
+            if (x == s0 && s1 > s0) {
+                blend_span_solid(d + static_cast<size_t>(x) * 4u, s1 - s0, cmd.color.r, cmd.color.g, cmd.color.b, a);
+                x = s1 - 1;
+                continue;
             }
+            blend_px(d + static_cast<size_t>(x) * 4u, cmd.color.r, cmd.color.g, cmd.color.b, div255_round(a * rc.cov(x)));
         }
     }
 }
 
-void draw_gradient(uint8_t* fb, int w, const IClip& clip, const std::vector<RClip>& rclips,
-                   const DrawCmd& cmd, Rect r, float radius, float scale) {
-    if (!cmd.gradient || cmd.gradient->stop_count <= 0 || r.empty() || cmd.opacity <= 0.0f) return;
+void draw_gradient(Surface& sf, const DrawCmd& cmd, Rect r, float radius) {
+    if (!cmd.gradient || cmd.gradient->stop_count <= 0 || r.empty()) return;
+    const uint32_t op = clamp_u8(std::clamp(cmd.opacity, 0.0f, 1.0f) * 255.0f);
+    const IClip area = sf.clip().intersect(pixel_bounds(r));
+    if (area.empty() || op == 0) return;
     const GpuGradientParams& gp = *cmd.gradient;
     const int n = std::clamp(gp.stop_count, 1, kMaxGpuGradientStops);
+    std::vector<GradientRamp::Stop> stops;
+    for (int i = 0; i < n; ++i) stops.push_back({gp.stops[i].position, gp.stops[i].color});
 
-    int x0 = std::max(clip.x0, static_cast<int>(std::floor(r.x)));
-    int y0 = std::max(clip.y0, static_cast<int>(std::floor(r.y)));
-    int x1 = std::min(clip.x1, static_cast<int>(std::ceil(r.x + r.w)));
-    int y1 = std::min(clip.y1, static_cast<int>(std::ceil(r.y + r.h)));
-    if (x0 >= x1 || y0 >= y1) return;
+    const float inv_scale = 1.0f / std::max(1e-4f, sf.scale);
+    const float ldx = gp.x1 - gp.x0, ldy = gp.y1 - gp.y0;
+    float length = std::hypot(ldx, ldy);
+    if (gp.kind == GpuGradientKind::Radial) length = std::max(gp.x1, gp.y1);
+    else if (gp.kind == GpuGradientKind::Conic) length = 3.2f * (std::fabs(r.w) + std::fabs(r.h)) * inv_scale;
+    const GradientRamp ramp(stops, gp.repeating ? GradientRamp::Spread::Repeat : GradientRamp::Spread::Pad,
+                            length * sf.scale);
 
-    const float rad = std::clamp(radius, 0.0f, std::min(r.w, r.h) * 0.5f);
-    const float cx = r.x + r.w * 0.5f, cy = r.y + r.h * 0.5f;
-    const float hx = r.w * 0.5f, hy = r.h * 0.5f;
-    const bool has_round = (rad >= 0.5f);
-    const bool has_rclip = !rclips.empty();
-    const float inv_scale = 1.0f / std::max(1e-4f, scale);
-    const float op = std::clamp(cmd.opacity, 0.0f, 1.0f);
-    const uint8_t op_u8 = clamp_u8(op * 255.0f);
-    if (op_u8 == 0) return;
-
-    const float s0 = gp.stops[0].position;
-    const float s1 = gp.stops[n - 1].position;
-    const float period = s1 - s0;
-    const bool do_repeat = gp.repeating && n >= 2 && period > 1e-4f;
-
-    auto sample_stop = [&](float t) -> Color {
-        if (do_repeat) {
-            t = s0 + std::fmod(t - s0, period);
-            if (t < s0) t += period;
-        }
-        if (t <= gp.stops[0].position) return gp.stops[0].color;
-        if (t >= gp.stops[n - 1].position) return gp.stops[n - 1].color;
-        for (int i = 0; i + 1 < n; ++i) {
-            const float p0 = gp.stops[i].position;
-            const float p1 = gp.stops[i + 1].position;
-            if (t >= p0 && t <= p1) {
-                const float span = p1 - p0;
-                if (span < 1e-5f) return gp.stops[i + 1].color;
-                const float f = (t - p0) / span;
-                const Color& c0 = gp.stops[i].color;
-                const Color& c1 = gp.stops[i + 1].color;
-                return {
-                    clamp_u8(static_cast<float>(c0.r) + (static_cast<float>(c1.r) - static_cast<float>(c0.r)) * f),
-                    clamp_u8(static_cast<float>(c0.g) + (static_cast<float>(c1.g) - static_cast<float>(c0.g)) * f),
-                    clamp_u8(static_cast<float>(c0.b) + (static_cast<float>(c1.b) - static_cast<float>(c0.b)) * f),
-                    clamp_u8(static_cast<float>(c0.a) + (static_cast<float>(c1.a) - static_cast<float>(c0.a)) * f)
-                };
-            }
-        }
-        return gp.stops[n - 1].color;
-    };
-
-    const float ldx = gp.x1 - gp.x0;
-    const float ldy = gp.y1 - gp.y0;
-    const float lin_inv_len2 = 1.0f / std::max(ldx * ldx + ldy * ldy, 1e-6f);
-    const float lin_dt_dx = ldx * lin_inv_len2 * inv_scale;
-    const float inv_rx = 1.0f / std::max(gp.x1, 1e-4f);
-    const float inv_ry = 1.0f / std::max(gp.y1, 1e-4f);
+    const float inv_len2 = 1.0f / std::max(ldx * ldx + ldy * ldy, 1e-6f);
+    const float dt = ldx * inv_len2 * inv_scale;
+    const float inv_rx = 1.0f / std::max(gp.x1, 1e-4f), inv_ry = 1.0f / std::max(gp.y1, 1e-4f);
     constexpr float kInvTwoPi = 0.15915494309189535f;
 
-    for (int y = y0; y < y1; ++y) {
-        uint8_t* dst = fb + (static_cast<size_t>(y) * w + x0) * 4;
-        const float py = (static_cast<float>(y) + 0.5f) - cy;
-        const float ly = ((static_cast<float>(y) + 0.5f) - r.y) * inv_scale;
-        const float lx0 = ((static_cast<float>(x0) + 0.5f) - r.x) * inv_scale;
-        float lin_t = ((lx0 - gp.x0) * ldx + (ly - gp.y0) * ldy) * lin_inv_len2;
+    const float rad = std::clamp(radius, 0.0f, std::min(r.w, r.h) * 0.5f);
+    const RClip shape = rounded_shape(r, rad);
+    RowClipper rc(area, sf.rclips, rad >= 0.5f ? &shape : nullptr);
+    std::vector<uint8_t> line(static_cast<size_t>(area.x1 - area.x0) * 4u);
+    // A gradient without vertical change has the same colours in every row.
+    const bool same_rows = gp.kind == GpuGradientKind::Linear && std::fabs(ldy) < 1e-6f;
+    int have0 = 0, have1 = 0;
 
-        for (int x = x0; x < x1; ++x, dst += 4, lin_t += lin_dt_dx) {
-            float cov = 1.0f;
-            if (has_round) {
-                float d = sd_rounded_box((static_cast<float>(x) + 0.5f) - cx, py, hx, hy, rad);
-                if (d >= 0.5f) continue;
-                if (d > -0.5f) cov = 0.5f - d;
+    for (int y = area.y0; y < area.y1; ++y) {
+        if (!rc.row(y)) continue;
+        const float ly = (static_cast<float>(y) + 0.5f - r.y) * inv_scale;
+        uint8_t* s = line.data();
+        const int cnt = rc.x1 - rc.x0;
+        const float lx0 = (static_cast<float>(rc.x0) + 0.5f - r.x) * inv_scale;
+        if (gp.kind == GpuGradientKind::Linear) {
+            const float t0 = ((lx0 - gp.x0) * ldx + (ly - gp.y0) * ldy) * inv_len2;
+            if (std::fabs(dt) * static_cast<float>(cnt) < 1e-6f) {
+                const uint8_t* c = ramp.at(t0);
+                fill_span_opaque(s, cnt, c[0], c[1], c[2], c[3]);
+            } else if (!same_rows || have0 != rc.x0 || have1 != rc.x1) {
+                for (int i = 0; i < cnt; ++i) std::memcpy(s + static_cast<size_t>(i) * 4u, ramp.at(t0 + dt * static_cast<float>(i)), 4);
+                have0 = rc.x0;
+                have1 = rc.x1;
             }
-            if (has_rclip) {
-                cov *= rclip_cov(x, y, rclips);
-                if (cov <= 0.0f) continue;
+        } else {
+            const float dy = ly - gp.y0;
+            for (int i = 0; i < cnt; ++i) {
+                const float dx = lx0 + static_cast<float>(i) * inv_scale - gp.x0;
+                float t;
+                if (gp.kind == GpuGradientKind::Radial) {
+                    t = std::sqrt(dx * inv_rx * dx * inv_rx + dy * inv_ry * dy * inv_ry);
+                } else {
+                    t = (std::atan2(dx, -dy) - gp.x1) * kInvTwoPi;
+                    t -= std::floor(t);
+                }
+                std::memcpy(s + static_cast<size_t>(i) * 4u, ramp.at(t), 4);
             }
-            float t = 0.0f;
-            if (gp.kind == GpuGradientKind::Linear) {
-                t = lin_t;
-            } else if (gp.kind == GpuGradientKind::Radial) {
-                const float lx = ((static_cast<float>(x) + 0.5f) - r.x) * inv_scale;
-                const float dx = (lx - gp.x0) * inv_rx;
-                const float dy = (ly - gp.y0) * inv_ry;
-                t = std::sqrt(dx * dx + dy * dy);
-            } else {
-                const float lx = ((static_cast<float>(x) + 0.5f) - r.x) * inv_scale;
-                float ang = std::atan2(lx - gp.x0, -(ly - gp.y0)) - gp.x1;
-                t = ang * kInvTwoPi;
-                t -= std::floor(t);
-            }
-            Color c = sample_stop(t);
-            if (c.a == 0) continue;
-            uint8_t sa = (op_u8 == 255) ? c.a : div255(static_cast<uint32_t>(c.a) * op_u8 + 127u);
-            if (cov < 0.999f) sa = div255(static_cast<uint32_t>(sa) * clamp_u8(cov * 255.0f) + 127u);
-            if (sa) blend_px(dst, c.r, c.g, c.b, sa);
         }
+        premul_row(sf.px_row(y), rc, s, op, ramp.opaque());
     }
 }
 
-void draw_border_rect(uint8_t* fb, int w, const IClip& clip, const std::vector<RClip>& rclips,
-                      const DrawCmd& cmd, Rect r, float radius,
-                      float bt, float br, float bb, float bl) {
-    if (cmd.border_style == BorderStyle::None) return;
-    const bool vis_t = (bt > 0.0f && !cmd.ct.transparent());
-    const bool vis_r = (br > 0.0f && !cmd.cr.transparent());
-    const bool vis_b = (bb > 0.0f && !cmd.cb.transparent());
-    const bool vis_l = (bl > 0.0f && !cmd.cl.transparent());
-    if (!vis_t && !vis_r && !vis_b && !vis_l) return;
+void draw_border_ring(Surface& sf, const DrawCmd& cmd, Rect r, float rad, float bt, float br, float bb, float bl) {
+    const IClip area = sf.clip().intersect(pixel_bounds(r));
+    if (area.empty()) return;
+    const float hx = r.w * 0.5f, hy = r.h * 0.5f, cx = r.x + hx, cy = r.y + hy;
+    const BorderInner in = border_inner(r, CornerRadii::uniform(rad), bt, br, bb, bl);
+    auto to_px = [](float v) { return static_cast<int>(std::clamp(v, -1e9f, 1e9f)); };
+    // Between these columns only the top and bottom sides are visible, in one colour per row.
+    const int flat0 = std::clamp(to_px(std::ceil(r.x + std::max(rad, bl) + 1.0f)), area.x0, area.x1);
+    const int flat1 = std::clamp(to_px(std::floor(r.x + r.w - std::max(rad, br) - 1.0f)), flat0, area.x1);
+    const int flat_y0 = to_px(std::ceil(r.y + std::max(rad, bt) + 1.0f));
+    const int flat_y1 = to_px(std::floor(r.y + r.h - std::max(rad, bb) - 1.0f));
 
-    float rad = std::clamp(radius, 0.0f, std::min(r.w, r.h) * 0.5f);
-    const bool same_col = (cmd.ct.r == cmd.cr.r && cmd.ct.g == cmd.cr.g && cmd.ct.b == cmd.cr.b && cmd.ct.a == cmd.cr.a &&
-                           cmd.ct.r == cmd.cb.r && cmd.ct.g == cmd.cb.g && cmd.ct.b == cmd.cb.b && cmd.ct.a == cmd.cb.a &&
-                           cmd.ct.r == cmd.cl.r && cmd.ct.g == cmd.cl.g && cmd.ct.b == cmd.cl.b && cmd.ct.a == cmd.cl.a);
-    const bool uniform_4 = vis_t && vis_r && vis_b && vis_l && same_col &&
-                           std::fabs(bt - br) < 0.25f &&
-                           std::fabs(bt - bb) < 0.25f &&
-                           std::fabs(bt - bl) < 0.25f;
-    if (rad < 0.5f || !uniform_4) {
-        std::vector<RClip> edge_rclips;
-        const std::vector<RClip>* active_rclips = &rclips;
-        if (rad >= 0.5f) {
-            edge_rclips = rclips;
-            edge_rclips.push_back(RClip{ClipShape::Rect, r.x + r.w * 0.5f, r.y + r.h * 0.5f,
-                                        r.w * 0.5f, r.h * 0.5f, rad, nullptr});
-            active_rclips = &edge_rclips;
-        }
-        auto draw_edge = [&](Rect er, Color ec, bool horiz, float bw) {
-            if (bw <= 0.0f || ec.transparent()) return;
-            if (cmd.border_style == BorderStyle::Solid) {
-                draw_fill_rect(fb, w, clip, *active_rclips, er, ec, 0, cmd.opacity);
-                return;
-            }
-            const bool dotted = (cmd.border_style == BorderStyle::Dotted);
-            const float seg = dotted ? std::max(1.5f, bw) : std::max(4.0f, bw * 3.0f);
-            const float step = dotted ? std::max(3.0f, bw * 2.5f) : std::max(7.0f, bw * 5.0f);
-            const float len = horiz ? er.w : er.h;
-            if (!std::isfinite(len) || len <= 0.0f) return;
-            // Clip patterned border iteration to the visible clip rect (prevents huge/infinite float loops)
-            const float vis_lo = horiz ? (static_cast<float>(clip.x0) - er.x) : (static_cast<float>(clip.y0) - er.y);
-            const float vis_hi = horiz ? (static_cast<float>(clip.x1) - er.x) : (static_cast<float>(clip.y1) - er.y);
-            const float end_p = std::min(len, vis_hi);
-            if (end_p <= 0.0f || vis_lo >= len) return;
-            float start_p = 0.0f;
-            if (vis_lo > 0.0f) start_p = std::floor(vis_lo / step) * step;
-            for (float p = start_p; p < end_p; p += step) {
-                if (p + step <= p) break;
-                float d = std::min(seg, len - p);
-                Rect sr = horiz ? Rect{er.x + p, er.y, d, er.h} : Rect{er.x, er.y + p, er.w, d};
-                draw_fill_rect(fb, w, clip, *active_rclips, sr, ec, dotted ? bw * 0.5f : 0.0f, cmd.opacity);
+    RowClipper rc(area, sf.rclips);
+    for (int y = area.y0; y < area.y1; ++y) {
+        if (!rc.row(y)) continue;
+        uint8_t* d = sf.px_row(y);
+        const float py = static_cast<float>(y) + 0.5f - cy;
+        auto color_at = [&](int x) -> Color {
+            const float px = static_cast<float>(x) + 0.5f - cx;
+            float cov = std::clamp(0.5f - sd_rounded_box(px, py, hx, hy, rad), 0.0f, 1.0f);
+            if (cov > 0.0f && in.hx > 0.0f && in.hy > 0.0f)
+                cov -= std::clamp(0.5f - sd_rounded_box(px - in.ox, py - in.oy, in.hx, in.hy, in.radii), 0.0f, 1.0f);
+            if (cov <= 0.0f) return Color::clear();
+            Color c = border_color_at(cmd, px, py, hx, hy, bt, br, bb, bl);
+            c.a = clamp_u8(static_cast<float>(c.a) * std::min(cov, 1.0f) * cmd.opacity);
+            return c;
+        };
+        auto run = [&](int from, int to) {
+            for (int x = std::max(from, rc.x0); x < std::min(to, rc.x1); ++x) {
+                const Color c = color_at(x);
+                if (c.a) blend_px(d + static_cast<size_t>(x) * 4u, c.r, c.g, c.b, div255_round(c.a * rc.cov(x)));
             }
         };
-        draw_edge({r.x, r.y, r.w, bt}, cmd.ct, true, bt);
-        draw_edge({r.x, r.y + r.h - bb, r.w, bb}, cmd.cb, true, bb);
-        draw_edge({r.x, r.y, bl, r.h}, cmd.cl, false, bl);
-        draw_edge({r.x + r.w - br, r.y, br, r.h}, cmd.cr, false, br);
+        run(area.x0, flat0);
+        const int s0 = std::max(flat0, rc.x0), s1 = std::min(flat1, rc.x1);
+        if (s0 < s1 && (y < flat_y0 || y >= flat_y1)) {
+            const Color c = color_at(flat0);
+            const int f0 = std::clamp(rc.f0, s0, s1), f1 = std::clamp(rc.f1, f0, s1);
+            for (int x = s0; x < s1; ++x) {
+                if (x == f0 && f1 > f0) {
+                    blend_span_solid(d + static_cast<size_t>(x) * 4u, f1 - f0, c.r, c.g, c.b, c.a);
+                    x = f1 - 1;
+                    continue;
+                }
+                blend_px(d + static_cast<size_t>(x) * 4u, c.r, c.g, c.b, div255_round(c.a * rc.cov(x)));
+            }
+        }
+        run(flat1, area.x1);
+    }
+}
+
+void draw_border_rect(Surface& sf, const DrawCmd& cmd, Rect r, float radius) {
+    if (cmd.border_style == BorderStyle::None || r.empty() || cmd.opacity <= 0.0f) return;
+    const float bt = snap_width(cmd.bt * sf.scale), br = snap_width(cmd.br * sf.scale);
+    const float bb = snap_width(cmd.bb * sf.scale), bl = snap_width(cmd.bl * sf.scale);
+    const bool visible = (bt > 0.0f && !cmd.ct.transparent()) || (br > 0.0f && !cmd.cr.transparent()) ||
+                         (bb > 0.0f && !cmd.cb.transparent()) || (bl > 0.0f && !cmd.cl.transparent());
+    if (!visible) return;
+    const float rad = std::clamp(radius, 0.0f, std::min(r.w, r.h) * 0.5f);
+    if (cmd.border_style == BorderStyle::Solid) {
+        if (border_needs_ring(cmd, rad)) {
+            draw_border_ring(sf, cmd, r, rad, bt, br, bb, bl);
+            return;
+        }
+        const float mid = std::max(0.0f, r.h - bt - bb);
+        draw_fill_rect(sf, {r.x, r.y, r.w, bt}, cmd.ct, 0.0f, cmd.opacity);
+        draw_fill_rect(sf, {r.x, r.y + r.h - bb, r.w, bb}, cmd.cb, 0.0f, cmd.opacity);
+        draw_fill_rect(sf, {r.x, r.y + bt, bl, mid}, cmd.cl, 0.0f, cmd.opacity);
+        draw_fill_rect(sf, {r.x + r.w - br, r.y + bt, br, mid}, cmd.cr, 0.0f, cmd.opacity);
         return;
     }
 
-    float bw = bt;
-    Color c = cmd.ct;
-    uint8_t a = clamp_u8(static_cast<float>(c.a) * cmd.opacity);
-    if (a == 0 || bw <= 0.0f) return;
-
-    int x0 = std::max(clip.x0, static_cast<int>(std::floor(r.x)));
-    int y0 = std::max(clip.y0, static_cast<int>(std::floor(r.y)));
-    int x1 = std::min(clip.x1, static_cast<int>(std::ceil(r.x + r.w)));
-    int y1 = std::min(clip.y1, static_cast<int>(std::ceil(r.y + r.h)));
-    if (x0 >= x1 || y0 >= y1) return;
-
-    float cx = r.x + r.w * 0.5f, cy = r.y + r.h * 0.5f;
-    float hx = r.w * 0.5f, hy = r.h * 0.5f;
-    float ihx = std::max(0.0f, hx - bw), ihy = std::max(0.0f, hy - bw);
-    float irad = std::max(0.0f, rad - bw);
-    const bool has_rclip = !rclips.empty();
-    const bool patterned = (cmd.border_style == BorderStyle::Dashed || cmd.border_style == BorderStyle::Dotted);
-    const float period = (cmd.border_style == BorderStyle::Dotted) ? std::max(3.0f, bw * 2.5f) : std::max(7.0f, bw * 5.0f);
-    const float duty = (cmd.border_style == BorderStyle::Dotted) ? 0.45f : 0.60f;
-
-    if (!has_rclip && !patterned) {
-        const float margin_y = std::max(rad, bw) + 0.5f;
-        const int top_end   = std::clamp(static_cast<int>(std::ceil(r.y + margin_y)), y0, y1);
-        const int bot_start = std::clamp(static_cast<int>(std::floor(r.y + r.h - margin_y)), top_end, y1);
-        const int left_end    = std::clamp(static_cast<int>(std::ceil(r.x + bw + 0.5f)), x0, x1);
-        const int right_start = std::clamp(static_cast<int>(std::floor(r.x + r.w - bw - 0.5f)), left_end, x1);
-        const int cx0         = std::clamp(static_cast<int>(std::ceil(r.x + rad + 0.5f)), x0, x1);
-        const int cx1         = std::clamp(static_cast<int>(std::floor(r.x + r.w - rad - 0.5f)), cx0, x1);
-
-        auto render_corner_border_row = [&](int y) {
-            uint8_t* row_base = fb + static_cast<size_t>(y) * w * 4;
-            const float py = (static_cast<float>(y) + 0.5f) - cy;
-            auto do_px = [&](int x) {
-                float px = (static_cast<float>(x) + 0.5f) - cx;
-                float d_out = sd_rounded_box(px, py, hx, hy, rad);
-                float d_in = sd_rounded_box(px, py, ihx, ihy, irad);
-                float cov_out = std::clamp(0.5f - d_out, 0.0f, 1.0f);
-                float cov_in = std::clamp(0.5f - d_in, 0.0f, 1.0f);
-                float cov = cov_out - cov_in;
-                if (cov > 0.0f) {
-                    blend_px(row_base + static_cast<size_t>(x) * 4, c.r, c.g, c.b, clamp_u8(static_cast<float>(a) * cov));
-                }
+    const bool dotted = cmd.border_style == BorderStyle::Dotted;
+    const bool uniform = bt > 0.0f && std::fabs(bt - br) < 0.25f && std::fabs(bt - bb) < 0.25f &&
+                         std::fabs(bt - bl) < 0.25f && cmd.ct == cmd.cr && cmd.ct == cmd.cb && cmd.ct == cmd.cl;
+    if (rad >= 0.5f && uniform) {
+        const uint8_t a = clamp_u8(static_cast<float>(cmd.ct.a) * cmd.opacity);
+        for (const auto& dash : rounded_border_dashes(r, rad, bt, dotted)) {
+            auto geo = std::make_shared<ClipGeo>();
+            float x0 = 1e9f, y0 = 1e9f, x1 = -1e9f, y1 = -1e9f;
+            auto add = [&](float x, float y) {
+                geo->poly.emplace_back(x, y);
+                x0 = std::min(x0, x); x1 = std::max(x1, x);
+                y0 = std::min(y0, y); y1 = std::max(y1, y);
             };
-            for (int x = x0; x < cx0; ++x) do_px(x);
-            if (cx1 > cx0) {
-                float ay = std::fabs(py);
-                float cov_out = std::clamp(0.5f - (ay - hy), 0.0f, 1.0f);
-                float cov_in  = std::clamp(0.5f - (ay - ihy), 0.0f, 1.0f);
-                float cov = cov_out - cov_in;
-                if (cov > 0.0f) {
-                    uint8_t sa = clamp_u8(static_cast<float>(a) * cov);
-                    if (sa) blend_span_solid(row_base + static_cast<size_t>(cx0) * 4, cx1 - cx0, c.r, c.g, c.b, sa);
-                }
-            }
-            for (int x = cx1; x < x1; ++x) do_px(x);
-        };
-
-        for (int y = y0; y < top_end; ++y) render_corner_border_row(y);
-        for (int y = top_end; y < bot_start; ++y) {
-            uint8_t* row_base = fb + static_cast<size_t>(y) * w * 4;
-            for (int x = x0; x < left_end; ++x) {
-                float ax = std::fabs((static_cast<float>(x) + 0.5f) - cx);
-                float cov = std::clamp(0.5f - (ax - hx), 0.0f, 1.0f) - std::clamp(0.5f - (ax - ihx), 0.0f, 1.0f);
-                if (cov > 0.0f) blend_px(row_base + static_cast<size_t>(x) * 4, c.r, c.g, c.b, clamp_u8(static_cast<float>(a) * cov));
-            }
-            for (int x = right_start; x < x1; ++x) {
-                float ax = std::fabs((static_cast<float>(x) + 0.5f) - cx);
-                float cov = std::clamp(0.5f - (ax - hx), 0.0f, 1.0f) - std::clamp(0.5f - (ax - ihx), 0.0f, 1.0f);
-                if (cov > 0.0f) blend_px(row_base + static_cast<size_t>(x) * 4, c.r, c.g, c.b, clamp_u8(static_cast<float>(a) * cov));
-            }
+            for (const RingPoint& p : dash) add(p.ox, p.oy);
+            for (size_t i = dash.size(); i-- > 0;) add(dash[i].ix, dash[i].iy);
+            const IClip area = sf.clip().intersect(pixel_bounds({x0, y0, x1 - x0, y1 - y0}));
+            if (area.empty()) continue;
+            RClip shape;
+            shape.shape = ClipShape::Polygon;
+            shape.geo = std::move(geo);
+            RowClipper rc(area, sf.rclips, &shape);
+            for (int y = area.y0; y < area.y1; ++y)
+                if (rc.row(y)) solid_row(sf.px_row(y), rc, cmd.ct, a);
         }
-        for (int y = bot_start; y < y1; ++y) render_corner_border_row(y);
         return;
     }
-
-    for (int y = y0; y < y1; ++y) {
-        uint8_t* row = fb + (static_cast<size_t>(y) * w + x0) * 4;
-        float py = (static_cast<float>(y) + 0.5f) - cy;
-        for (int x = x0; x < x1; ++x, row += 4) {
-            float px = (static_cast<float>(x) + 0.5f) - cx;
-            float d_out = sd_rounded_box(px, py, hx, hy, rad);
-            float d_in = sd_rounded_box(px, py, ihx, ihy, irad);
-            float cov_out = std::clamp(0.5f - d_out, 0.0f, 1.0f);
-            float cov_in = std::clamp(0.5f - d_in, 0.0f, 1.0f);
-            float cov = std::max(0.0f, cov_out - cov_in);
-            if (cov <= 0.0f) continue;
-            if (patterned) {
-                float phase = std::fmod(std::fabs(px) + std::fabs(py), period) / period;
-                if (phase > duty) continue;
-            }
-            if (has_rclip) {
-                cov *= rclip_cov(x, y, rclips);
-                if (cov <= 0.0f) continue;
-            }
-            blend_px(row, c.r, c.g, c.b, clamp_u8(static_cast<float>(a) * cov));
+    if (rad >= 0.5f) sf.rclips.push_back(rounded_shape(r, rad));
+    const IClip& clip = sf.clip();
+    auto draw_edge = [&](Rect er, Color ec, bool horiz, float bw) {
+        if (bw <= 0.0f || ec.transparent()) return;
+        const float seg = dotted ? std::max(1.5f, bw) : std::max(4.0f, bw * 3.0f);
+        const float step = dotted ? std::max(3.0f, bw * 2.5f) : std::max(7.0f, bw * 5.0f);
+        const float len = horiz ? er.w : er.h;
+        if (!std::isfinite(len) || len <= 0.0f) return;
+        // Starts at the first visible dash, so huge boxes cost no more than what is on screen.
+        const float vis_lo = horiz ? (static_cast<float>(clip.x0) - er.x) : (static_cast<float>(clip.y0) - er.y);
+        const float vis_hi = horiz ? (static_cast<float>(clip.x1) - er.x) : (static_cast<float>(clip.y1) - er.y);
+        const float end_p = std::min(len, vis_hi);
+        if (end_p <= 0.0f || vis_lo >= len) return;
+        for (float p = vis_lo > 0.0f ? std::floor(vis_lo / step) * step : 0.0f; p < end_p; p += step) {
+            if (p + step <= p) break;
+            const float d = std::min(seg, len - p);
+            const Rect dr = horiz ? Rect{er.x + p, er.y, d, er.h} : Rect{er.x, er.y + p, er.w, d};
+            draw_fill_rect(sf, dr, ec, dotted ? bw * 0.5f : 0.0f, cmd.opacity);
         }
-    }
+    };
+    draw_edge({r.x, r.y, r.w, bt}, cmd.ct, true, bt);
+    draw_edge({r.x, r.y + r.h - bb, r.w, bb}, cmd.cb, true, bb);
+    draw_edge({r.x, r.y, bl, r.h}, cmd.cl, false, bl);
+    draw_edge({r.x + r.w - br, r.y, br, r.h}, cmd.cr, false, br);
+    if (rad >= 0.5f) sf.rclips.pop_back();
 }
 
-void draw_text(uint8_t* fb, int w, const IClip& clip, const std::vector<RClip>& rclips,
-               const DrawCmd& cmd, FontEngine& fonts, Rect r, float font_size, float letter_spacing) {
-    uint8_t text_a = clamp_u8(static_cast<float>(cmd.color.a) * cmd.opacity);
+void draw_text(Surface& sf, const DrawCmd& cmd, FontEngine& fonts, Rect r, float font_size) {
+    const uint8_t text_a = clamp_u8(static_cast<float>(cmd.color.a) * cmd.opacity);
     if (text_a == 0 || cmd.text.empty()) return;
+    const float letter_spacing = cmd.letter_spacing * sf.scale;
+    const IClip& clip = sf.clip();
 
-    FontMetrics fm = fonts.metrics(cmd.font_family, font_size, cmd.font_weight, cmd.font_italic,
-                                   cmd.font_families.get());
+    const FontMetrics fm = fonts.metrics(cmd.font_family, font_size, cmd.font_weight, cmd.font_italic,
+                                         cmd.font_families.get());
     float pen_x = r.x;
-    float baseline = r.y + (r.h - (fm.ascent + fm.descent)) * 0.5f + fm.ascent;
+    const float baseline = r.y + (r.h - (fm.ascent + fm.descent)) * 0.5f + fm.ascent;
     const int baseline_i = static_cast<int>(std::round(baseline));
-    const bool has_rclip = !rclips.empty();
+    const bool has_rclip = !sf.rclips.empty();
     int glyphs_drawn = 0;
 
     utf8::decode(cmd.text.data(), cmd.text.size(), [&](uint32_t cp) {
@@ -794,31 +605,30 @@ void draw_text(uint8_t* fb, int w, const IClip& clip, const std::vector<RClip>& 
                                            cmd.font_families.get());
         const int gx = static_cast<int>(std::round(pen_x)) + g.bearing_x;
         const int gy = baseline_i - g.bearing_y;
+        const IClip area = clip.intersect({gx, gy, gx + g.width, gy + g.height});
 
-        if (g.width > 0 && g.height > 0 && !g.alpha.empty()) {
-            const int row0 = std::max(0, clip.y0 - gy);
-            const int row1 = std::min(g.height, clip.y1 - gy);
-            const int col0 = std::max(0, clip.x0 - gx);
-            const int col1 = std::min(g.width, clip.x1 - gx);
-            for (int row = row0; row < row1; ++row) {
-                const uint8_t* src = g.alpha.data() + static_cast<size_t>(row) * g.width + col0;
-                uint8_t* dst = fb + (static_cast<size_t>(gy + row) * w + (gx + col0)) * 4;
-                if (!has_rclip && text_a == 255) {
-                    for (int col = col0; col < col1; ++col, ++src, dst += 4) {
-                        uint8_t cov = *src;
-                        if (cov) blend_px(dst, cmd.color.r, cmd.color.g, cmd.color.b, cov);
+        if (!area.empty() && !g.alpha.empty()) {
+            auto glyph_row = [&](int y) { return g.alpha.data() + static_cast<size_t>(y - gy) * g.width + (area.x0 - gx); };
+            if (!has_rclip) {
+                for (int y = area.y0; y < area.y1; ++y) {
+                    const uint8_t* src = glyph_row(y);
+                    uint8_t* dst = sf.px_row(y) + static_cast<size_t>(area.x0) * 4u;
+                    for (int x = area.x0; x < area.x1; ++x, ++src, dst += 4) {
+                        if (!*src) continue;
+                        blend_px(dst, cmd.color.r, cmd.color.g, cmd.color.b,
+                                 text_a == 255 ? *src : div255_round(static_cast<uint32_t>(*src) * text_a));
                     }
-                } else {
-                    for (int col = col0; col < col1; ++col, ++src, dst += 4) {
-                        uint8_t cov = *src;
-                        if (!cov) continue;
-                        uint8_t sa = (text_a == 255) ? cov : div255(static_cast<uint32_t>(cov) * text_a + 127u);
-                        if (has_rclip) {
-                            float rc = rclip_cov(gx + col, gy + row, rclips);
-                            if (rc <= 0.0f) continue;
-                            if (rc < 0.999f) sa = clamp_u8(static_cast<float>(sa) * rc);
-                        }
-                        if (sa) blend_px(dst, cmd.color.r, cmd.color.g, cmd.color.b, sa);
+                }
+            } else {
+                RowClipper rc(area, sf.rclips);
+                for (int y = area.y0; y < area.y1; ++y) {
+                    if (!rc.row(y)) continue;
+                    const uint8_t* src = glyph_row(y);
+                    uint8_t* dst = sf.px_row(y);
+                    for (int x = rc.x0; x < rc.x1; ++x) {
+                        const uint32_t a = div255_round(static_cast<uint32_t>(src[x - area.x0]) * text_a);
+                        if (a) blend_px(dst + static_cast<size_t>(x) * 4u, cmd.color.r, cmd.color.g, cmd.color.b,
+                                        div255_round(a * rc.cov(x)));
                     }
                 }
             }
@@ -827,11 +637,12 @@ void draw_text(uint8_t* fb, int w, const IClip& clip, const std::vector<RClip>& 
         ++glyphs_drawn;
     });
 
-    float span_w = std::max(0.0f, pen_x - r.x - (glyphs_drawn > 0 ? letter_spacing : 0.0f));
+    const float span_w = std::max(0.0f, pen_x - r.x - (glyphs_drawn > 0 ? letter_spacing : 0.0f));
+    const float line_h = std::max(1.0f, std::round(sf.scale));
     if (cmd.underline)
-        draw_fill_rect(fb, w, clip, rclips, {r.x, baseline + 2.0f, span_w, 1.0f}, cmd.color, 0, cmd.opacity);
+        draw_fill_rect(sf, {r.x, std::round(baseline + 2.0f * sf.scale), span_w, line_h}, cmd.color, 0, cmd.opacity);
     if (cmd.line_through)
-        draw_fill_rect(fb, w, clip, rclips, {r.x, baseline - fm.ascent * 0.35f, span_w, 1.0f}, cmd.color, 0, cmd.opacity);
+        draw_fill_rect(sf, {r.x, std::round(baseline - fm.ascent * 0.35f), span_w, line_h}, cmd.color, 0, cmd.opacity);
 }
 
 // Applies the per-image colour filters to premultiplied pixels.
@@ -849,20 +660,15 @@ void filter_image_row(const DrawCmd& cmd, uint8_t* px, int n) {
     }
 }
 
-void draw_image(uint8_t* fb, int w, const IClip& clip, const std::vector<RClip>& rclips,
-                const DrawCmd& cmd, const Rect& dst_r, const Rect& tile, float radius) {
-    if (!cmd.image || !cmd.image->valid() || dst_r.empty()) return;
+void draw_image(Surface& sf, const DrawCmd& cmd, Rect dst, float radius) {
+    if (!cmd.image || !cmd.image->valid() || dst.empty()) return;
     const Image& img = *cmd.image;
     const uint32_t op = clamp_u8(std::clamp(cmd.opacity, 0.0f, 1.0f) * 255.0f);
     if (op == 0) return;
-    const ImagePlacement pl = place_image(cmd, tile, dst_r);
+    const ImagePlacement pl = place_image(cmd, sf.map(cmd.tile), dst);
     if (pl.area.empty() || pl.cell.empty()) return;
-    const Rect& r = pl.area;
-    const float fx0 = std::max(static_cast<float>(clip.x0), r.x), fx1 = std::min(static_cast<float>(clip.x1), r.x + r.w);
-    const float fy0 = std::max(static_cast<float>(clip.y0), r.y), fy1 = std::min(static_cast<float>(clip.y1), r.y + r.h);
-    if (!(fx0 < fx1) || !(fy0 < fy1)) return;
-    const int x0 = static_cast<int>(fx0), x1 = static_cast<int>(fx1);
-    const int y0 = static_cast<int>(fy0), y1 = static_cast<int>(fy1);
+    const IClip area = sf.clip().intersect(pixel_bounds(pl.area));
+    if (area.empty()) return;
 
     const double iw = img.width, ih = img.height;
     const double du = (pl.u1 - pl.u0) * iw / pl.cell.w, dv = (pl.v1 - pl.v0) * ih / pl.cell.h;
@@ -872,374 +678,300 @@ void draw_image(uint8_t* fb, int w, const IClip& clip, const std::vector<RClip>&
                   cmd.repeat_y ? ImageSampler::Edge::Repeat : ImageSampler::Edge::Clamp);
     const bool filtered = cmd.filter_invert > 0.001f || cmd.filter_grayscale > 0.001f ||
                           std::fabs(cmd.filter_brightness - 1.0f) > 0.01f;
-    const float hx = r.w * 0.5f, hy = r.h * 0.5f, cx = r.x + hx, cy = r.y + hy;
-    const float rad = std::clamp(radius, 0.0f, std::min(hx, hy));
-    const bool has_cov = rad >= 0.5f || !rclips.empty();
-    const int n = x1 - x0;
-    std::vector<uint8_t> line(static_cast<size_t>(n) * 4u);
-    for (int y = y0; y < y1; ++y) {
-        const bool opaque = smp.row(pl.u0 * iw + (x0 + 0.5 - pl.cell.x) * du,
-                                    pl.v0 * ih + (y + 0.5 - pl.cell.y) * dv, du, 0.0, n, line.data());
-        if (filtered) filter_image_row(cmd, line.data(), n);
-        uint8_t* dst = fb + (static_cast<size_t>(y) * w + static_cast<size_t>(x0)) * 4u;
-        const uint8_t* src = line.data();
-        if (!has_cov) {
-            if (opaque && op == 255u) std::memcpy(dst, src, line.size());
-            else for (int i = 0; i < n; ++i, src += 4, dst += 4) over_premul_px(dst, src, op);
-            continue;
-        }
-        const float py = static_cast<float>(y) + 0.5f - cy;
-        for (int x = x0; x < x1; ++x, src += 4, dst += 4) {
-            float cov = 1.0f;
-            if (rad >= 0.5f) cov = std::clamp(0.5f - sd_rounded_box(static_cast<float>(x) + 0.5f - cx, py, hx, hy, rad), 0.0f, 1.0f);
-            if (cov > 0.0f && !rclips.empty()) cov *= rclip_cov(x, y, rclips);
-            if (cov > 0.0f) over_premul_px(dst, src, clamp_u8(cov * static_cast<float>(op)));
-        }
+
+    const float rad = std::clamp(radius, 0.0f, std::min(pl.area.w, pl.area.h) * 0.5f);
+    const RClip shape = rounded_shape(pl.area, rad);
+    RowClipper rc(area, sf.rclips, rad >= 0.5f ? &shape : nullptr);
+    std::vector<uint8_t> line(static_cast<size_t>(area.x1 - area.x0) * 4u);
+    for (int y = area.y0; y < area.y1; ++y) {
+        if (!rc.row(y)) continue;
+        const double u = pl.u0 * iw + (rc.x0 + 0.5 - pl.cell.x) * du;
+        const double v = pl.v0 * ih + (y + 0.5 - pl.cell.y) * dv;
+        const bool opaque = smp.row(u, v, du, 0.0, rc.x1 - rc.x0, line.data());
+        if (filtered) filter_image_row(cmd, line.data(), rc.x1 - rc.x0);
+        premul_row(sf.px_row(y), rc, line.data(), op, opaque);
     }
 }
 
-void render_cmds_span(const DrawCmd* cmds, size_t count, FontEngine& fonts,
-                      uint8_t* fb, int w, int h, float shift_y, const IClip& initial_clip,
-                      float scale = 1.0f, float shift_x = 0.0f, int transform_depth = 0) {
-    if (!cmds || count == 0 || w <= 0 || h <= 0) return;
+// Rasterises command lists. Offscreen groups live on a heap stack, so nesting depth is unlimited.
+class Interpreter {
+public:
+    Interpreter(const std::vector<DrawCmd>& cmds, const DisplayIndex& index, FontEngine& fonts)
+        : _cmds(cmds), _index(index), _fonts(fonts) {}
 
-    std::vector<IClip> clips;
-    std::vector<RClip> rclips;
-    std::vector<bool>  clip_has_rc;
-    clips.reserve(16);
-    clips.push_back(initial_clip.intersect({0, 0, w, h}));
-    clip_has_rc.push_back(false);
-    int culled_clip_depth = 0;
-
-    for (size_t idx = 0; idx < count; ++idx) {
-        const auto& orig = cmds[idx];
-        if (culled_clip_depth > 0) {
-            if (orig.op == DrawOp::PushClip) ++culled_clip_depth;
-            else if (orig.op == DrawOp::PopClip) --culled_clip_depth;
-            continue;
-        }
-        const IClip& c = clips.back();
-
-        if (orig.op == DrawOp::PushTransform) {
-            size_t end_idx = idx + 1;
-            int nested = 1;
-            while (end_idx < count && nested > 0) {
-                if (cmds[end_idx].op == DrawOp::PushTransform) ++nested;
-                else if (cmds[end_idx].op == DrawOp::PopTransform) --nested;
-                if (nested > 0) ++end_idx;
-            }
-            if (c.empty() || transform_depth >= 8) {
-                idx = end_idx;
+    void run(uint8_t* fb, int w, int h, const IClip& clip, float scale, float shift_x, float shift_y) {
+        if (!fb || w <= 0 || h <= 0) return;
+        _surfaces.emplace_back();
+        Surface& base = _surfaces.back();
+        base.fb = fb;
+        base.w = w;
+        base.h = h;
+        base.scale = scale;
+        base.shift_x = shift_x;
+        base.shift_y = shift_y;
+        base.clips.push_back(clip.intersect({0, 0, w, h}));
+        base.clip_has_rc.push_back(false);
+        for (size_t i = 0; i < _cmds.size(); ++i) {
+            const DrawCmd& cmd = _cmds[i];
+            if (_culled_clips > 0) {
+                if (cmd.op == DrawOp::PushClip) ++_culled_clips;
+                else if (cmd.op == DrawOp::PopClip) --_culled_clips;
+                else if (cmd.op == DrawOp::PushTransform) i = _index.group_at(i)->end;
+                else if (cmd.op == DrawOp::PopTransform) { _culled_clips = 0; pop_group(); }
                 continue;
             }
-            const float* m = orig.transform;
-            bool finite = true;
-            for (int k = 0; k < 6; ++k) if (!std::isfinite(m[k])) finite = false;
-            const float det = m[0] * m[3] - m[1] * m[2];
-            if (!finite || std::fabs(det) < 1e-6f) {
-                idx = end_idx;
-                continue;
-            }
-
-            // Compute exact pre-transform document-space bounding box of subtree
-            float min_x = 0.0f, min_y = 0.0f, max_x = 0.0f, max_y = 0.0f;
-            bool has_bounds = false;
-            auto expand_pt = [&](float px, float py) {
-                if (!has_bounds) { min_x = max_x = px; min_y = max_y = py; has_bounds = true; }
-                else {
-                    min_x = std::min(min_x, px); min_y = std::min(min_y, py);
-                    max_x = std::max(max_x, px); max_y = std::max(max_y, py);
-                }
-            };
-            auto expand_rect = [&](const Rect& r, const std::array<float, 6>& cm) {
-                if (r.w <= 0.0f && r.h <= 0.0f) return;
-                const float xs[2] = {r.x, r.x + r.w};
-                const float ys[2] = {r.y, r.y + r.h};
-                for (int ix = 0; ix < 2; ++ix)
-                    for (int iy = 0; iy < 2; ++iy)
-                        expand_pt(cm[0] * xs[ix] + cm[2] * ys[iy] + cm[4],
-                                  cm[1] * xs[ix] + cm[3] * ys[iy] + cm[5]);
-            };
-
-            std::vector<std::array<float, 6>> local_stack;
-            local_stack.push_back({1.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f});
-            if (!orig.rect.empty()) expand_rect(orig.rect, local_stack.back());
-            for (size_t k = idx + 1; k < end_idx; ++k) {
-                const auto& sc = cmds[k];
-                if (sc.op == DrawOp::PushTransform) {
-                    std::array<float, 6> nxt;
-                    ComputedStyle::mul_affine(local_stack.back().data(), sc.transform, nxt.data());
-                    local_stack.push_back(nxt);
-                } else if (sc.op == DrawOp::PopTransform) {
-                    if (local_stack.size() > 1) local_stack.pop_back();
-                } else if (sc.op == DrawOp::ShadowRect) {
-                    float pad = std::ceil(std::max(1.0f, sc.blur) * 1.5f);
-                    expand_rect({sc.rect.x - pad, sc.rect.y - pad, sc.rect.w + pad * 2.0f, sc.rect.h + pad * 2.0f}, local_stack.back());
-                } else if (sc.op == DrawOp::Text) {
-                    float py = std::max(8.0f, sc.font_size * 0.75f);
-                    float px = std::max(4.0f, sc.font_size * 0.5f);
-                    expand_rect({sc.rect.x - px, sc.rect.y - py, sc.rect.w + px * 2.0f, sc.rect.h + py * 2.0f}, local_stack.back());
-                } else if (sc.op == DrawOp::FillRect || sc.op == DrawOp::BorderRect ||
-                           sc.op == DrawOp::Gradient || sc.op == DrawOp::Image ||
-                           sc.op == DrawOp::BackdropBlur) {
-                    expand_rect(sc.rect, local_stack.back());
-                }
-            }
-            if (!has_bounds) {
-                idx = end_idx;
-                continue;
-            }
-
-            min_x -= 2.0f; min_y -= 2.0f;
-            max_x += 2.0f; max_y += 2.0f;
-
-            // Compute post-transform destination AABB in framebuffer coordinates and early-cull
-            float dmin_x = 0.0f, dmin_y = 0.0f, dmax_x = 0.0f, dmax_y = 0.0f;
-            {
-                const float xs[2] = {min_x, max_x};
-                const float ys[2] = {min_y, max_y};
-                bool first = true;
-                for (int ix = 0; ix < 2; ++ix) {
-                    for (int iy = 0; iy < 2; ++iy) {
-                        float tx = (m[0] * xs[ix] + m[2] * ys[iy] + m[4]) * scale + shift_x;
-                        float ty = (m[1] * xs[ix] + m[3] * ys[iy] + m[5]) * scale + shift_y;
-                        if (first) { dmin_x = dmax_x = tx; dmin_y = dmax_y = ty; first = false; }
-                        else {
-                            dmin_x = std::min(dmin_x, tx); dmin_y = std::min(dmin_y, ty);
-                            dmax_x = std::max(dmax_x, tx); dmax_y = std::max(dmax_y, ty);
-                        }
-                    }
-                }
-            }
-            const int dst_x0 = std::max(c.x0, static_cast<int>(std::floor(dmin_x)));
-            const int dst_y0 = std::max(c.y0, static_cast<int>(std::floor(dmin_y)));
-            const int dst_x1 = std::min(c.x1, static_cast<int>(std::ceil(dmax_x)));
-            const int dst_y1 = std::min(c.y1, static_cast<int>(std::ceil(dmax_y)));
-            if (dst_x0 >= dst_x1 || dst_y0 >= dst_y1) {
-                idx = end_idx;
-                continue;
-            }
-
-            // Rasterize pre-transform subtree into clamped premultiplied RGBA8 offscreen surface
-            float raw_w = (max_x - min_x) * scale;
-            float raw_h = (max_y - min_y) * scale;
-            float s_eff = scale;
-            constexpr float kMaxOffDim = 2048.0f;
-            if (raw_w > kMaxOffDim || raw_h > kMaxOffDim) {
-                float shrink = std::min(kMaxOffDim / std::max(1.0f, raw_w),
-                                        kMaxOffDim / std::max(1.0f, raw_h));
-                s_eff = std::max(0.05f, scale * shrink);
-            }
-            const int off_x0 = static_cast<int>(std::floor(min_x * s_eff));
-            const int off_y0 = static_cast<int>(std::floor(min_y * s_eff));
-            const int off_x1 = static_cast<int>(std::ceil(max_x * s_eff));
-            const int off_y1 = static_cast<int>(std::ceil(max_y * s_eff));
-            const int off_w = std::clamp(off_x1 - off_x0, 1, 2048);
-            const int off_h = std::clamp(off_y1 - off_y0, 1, 2048);
-
-            std::vector<uint8_t> off_buf(static_cast<size_t>(off_w) * static_cast<size_t>(off_h) * 4, 0);
-            render_cmds_span(cmds + (idx + 1), end_idx - (idx + 1), fonts, off_buf.data(), off_w, off_h,
-                             -static_cast<float>(off_y0), {0, 0, off_w, off_h},
-                             s_eff, -static_cast<float>(off_x0), transform_depth + 1);
-
-            // Inverse-affine 16.16 fixed-point bilinear composite into destination surface
-            const double inv_det = 1.0 / static_cast<double>(det);
-            const double ia  =  static_cast<double>(m[3]) * inv_det;
-            const double ib  = -static_cast<double>(m[1]) * inv_det;
-            const double ic  = -static_cast<double>(m[2]) * inv_det;
-            const double id  =  static_cast<double>(m[0]) * inv_det;
-            const double itx = -(ia * m[4] + ic * m[5]);
-            const double ity = -(ib * m[4] + id * m[5]);
-            const double ratio = static_cast<double>(s_eff) / static_cast<double>(scale);
-            const int64_t du_dx_fp = static_cast<int64_t>(std::llround(ia * ratio * 65536.0));
-            const int64_t dv_dx_fp = static_cast<int64_t>(std::llround(ib * ratio * 65536.0));
-            const bool has_rclip = !rclips.empty();
-            static constexpr uint8_t kZeroPx[4] = {0, 0, 0, 0};
-
-            for (int y = dst_y0; y < dst_y1; ++y) {
-                const double x_doc_p = (static_cast<double>(dst_x0) + 0.5 - static_cast<double>(shift_x)) / static_cast<double>(scale);
-                const double y_doc_p = (static_cast<double>(y) + 0.5 - static_cast<double>(shift_y)) / static_cast<double>(scale);
-                const double u_start = (ia * x_doc_p + ic * y_doc_p + itx) * static_cast<double>(s_eff) - static_cast<double>(off_x0) - 0.5;
-                const double v_start = (ib * x_doc_p + id * y_doc_p + ity) * static_cast<double>(s_eff) - static_cast<double>(off_y0) - 0.5;
-                int64_t u_fp = static_cast<int64_t>(std::llround(u_start * 65536.0));
-                int64_t v_fp = static_cast<int64_t>(std::llround(v_start * 65536.0));
-                uint8_t* dst = fb + (static_cast<size_t>(y) * w + dst_x0) * 4;
-
-                for (int x = dst_x0; x < dst_x1; ++x, dst += 4, u_fp += du_dx_fp, v_fp += dv_dx_fp) {
-                    const int u0 = static_cast<int>(u_fp >> 16);
-                    const int v0 = static_cast<int>(v_fp >> 16);
-                    if (u0 < -1 || u0 >= off_w || v0 < -1 || v0 >= off_h) continue;
-                    const int u1 = u0 + 1;
-                    const int v1 = v0 + 1;
-                    const uint32_t wx1 = static_cast<uint32_t>(((u_fp & 0xFFFF) + 128) >> 8);
-                    const uint32_t wx0 = 256u - wx1;
-                    const uint32_t wy1 = static_cast<uint32_t>(((v_fp & 0xFFFF) + 128) >> 8);
-                    const uint32_t wy0 = 256u - wy1;
-                    const uint32_t w00 = wx0 * wy0;
-                    const uint32_t w10 = wx1 * wy0;
-                    const uint32_t w01 = wx0 * wy1;
-                    const uint32_t w11 = wx1 * wy1;
-                    auto sample = [&](int sx, int sy) -> const uint8_t* {
-                        if (sx < 0 || sx >= off_w || sy < 0 || sy >= off_h) return kZeroPx;
-                        return off_buf.data() + (static_cast<size_t>(sy) * off_w + static_cast<size_t>(sx)) * 4;
-                    };
-                    const uint8_t* p00 = sample(u0, v0);
-                    const uint8_t* p10 = sample(u1, v0);
-                    const uint8_t* p01 = sample(u0, v1);
-                    const uint8_t* p11 = sample(u1, v1);
-                    uint8_t pa = static_cast<uint8_t>((p00[3] * w00 + p10[3] * w10 + p01[3] * w01 + p11[3] * w11 + 32768u) >> 16);
-                    if (pa == 0) continue;
-                    uint8_t pr = static_cast<uint8_t>((p00[0] * w00 + p10[0] * w10 + p01[0] * w01 + p11[0] * w11 + 32768u) >> 16);
-                    uint8_t pg = static_cast<uint8_t>((p00[1] * w00 + p10[1] * w10 + p01[1] * w01 + p11[1] * w11 + 32768u) >> 16);
-                    uint8_t pb = static_cast<uint8_t>((p00[2] * w00 + p10[2] * w10 + p01[2] * w01 + p11[2] * w11 + 32768u) >> 16);
-                    if (has_rclip) {
-                        float cov = rclip_cov(x, y, rclips);
-                        if (cov <= 0.0f) continue;
-                        if (cov < 0.999f) {
-                            uint32_t c8 = clamp_u8(cov * 255.0f);
-                            pr = div255(static_cast<uint32_t>(pr) * c8 + 127u);
-                            pg = div255(static_cast<uint32_t>(pg) * c8 + 127u);
-                            pb = div255(static_cast<uint32_t>(pb) * c8 + 127u);
-                            pa = div255(static_cast<uint32_t>(pa) * c8 + 127u);
-                            if (pa == 0) continue;
-                        }
-                    }
-                    blend_premul_px(dst, pr, pg, pb, pa);
-                }
-            }
-            idx = end_idx;
-            continue;
-        }
-        if (orig.op == DrawOp::PopTransform) continue;
-
-        // Early Y-cull and zero-copy scaled parameters (never clones DrawCmd / std::string text!)
-        if (orig.op == DrawOp::PopClip) {
-            if (clips.size() > 1) {
-                clips.pop_back();
-                if (clip_has_rc.back() && !rclips.empty()) rclips.pop_back();
-                clip_has_rc.pop_back();
-            }
-            continue;
-        }
-
-        const Rect sr{
-            orig.rect.x * scale + shift_x,
-            orig.rect.y * scale + shift_y,
-            orig.rect.w * scale,
-            orig.rect.h * scale
-        };
-        const float srad = orig.radius * scale;
-
-        switch (orig.op) {
-        case DrawOp::PushTransform:
-        case DrawOp::PopTransform:
-        case DrawOp::PopClip:
-            break;
-        case DrawOp::PushClip: {
-            IClip nc{static_cast<int>(std::floor(sr.x)),
-                     static_cast<int>(std::floor(sr.y)),
-                     static_cast<int>(std::ceil(sr.x + sr.w)),
-                     static_cast<int>(std::ceil(sr.y + sr.h))};
-            IClip next_c = c.intersect(nc);
-            if (next_c.empty()) {
-                culled_clip_depth = 1;
+            switch (cmd.op) {
+            case DrawOp::PushTransform: {
+                const GroupInfo& g = *_index.group_at(i);
+                if (!push_transform(cmd, g)) i = g.end;
                 break;
             }
-            clips.push_back(next_c);
-            if (orig.clip_geo) {
-                RClip rc;
-                rc.shape = orig.clip_geo->shape;
-                if (rc.shape == ClipShape::Circle || rc.shape == ClipShape::Ellipse) {
-                    rc.cx = orig.clip_geo->cx * scale + shift_x;
-                    rc.cy = orig.clip_geo->cy * scale + shift_y;
-                    rc.hx = orig.clip_geo->rx * scale;
-                    rc.hy = orig.clip_geo->ry * scale;
-                } else if (rc.shape == ClipShape::Polygon) {
-                    auto pgeo = std::make_shared<ClipGeo>();
-                    pgeo->shape = ClipShape::Polygon;
-                    pgeo->even_odd = orig.clip_geo->even_odd;
-                    pgeo->poly.reserve(orig.clip_geo->poly.size());
-                    for (const auto& pt : orig.clip_geo->poly)
-                        pgeo->poly.emplace_back(pt.first * scale + shift_x, pt.second * scale + shift_y);
-                    rc.geo = std::move(pgeo);
-                }
-                rclips.push_back(std::move(rc));
-                clip_has_rc.push_back(true);
-            } else {
-                float rad = std::clamp(srad, 0.0f, std::min(sr.w, sr.h) * 0.5f);
-                if (rad >= 0.5f && !sr.empty()) {
-                    rclips.push_back({ClipShape::Rect,
-                                      sr.x + sr.w * 0.5f,
-                                      sr.y + sr.h * 0.5f,
-                                      sr.w * 0.5f, sr.h * 0.5f, rad, nullptr});
-                    clip_has_rc.push_back(true);
-                } else {
-                    clip_has_rc.push_back(false);
-                }
+            case DrawOp::PopTransform: pop_group(); break;
+            case DrawOp::PushClip:     push_clip(cmd); break;
+            case DrawOp::PopClip:      pop_clip(); break;
+            default:                   draw(cmd); break;
             }
-            break;
         }
-        case DrawOp::BackdropBlur: {
-            if (c.empty()) break;
-            if (sr.y + sr.h <= static_cast<float>(c.y0) || sr.y >= static_cast<float>(c.y1)) break;
-            draw_backdrop_blur(fb, w, h, c, rclips, sr, srad, orig.blur * scale);
-            break;
-        }
-        case DrawOp::Gradient: {
-            if (c.empty()) break;
-            if (sr.y + sr.h <= static_cast<float>(c.y0) || sr.y >= static_cast<float>(c.y1)) break;
-            draw_gradient(fb, w, c, rclips, orig, sr, srad, scale);
-            break;
-        }
-        case DrawOp::ShadowRect: {
-            if (c.empty()) break;
-            const float sblur = orig.blur * scale;
-            const float blur = std::max(1.0f, sblur);
-            const float pad = std::ceil(blur * 1.5f);
-            if (sr.y + sr.h + pad <= static_cast<float>(c.y0) || sr.y - pad >= static_cast<float>(c.y1)) break;
-            draw_shadow_rect(fb, w, c, rclips, orig, sr, srad, sblur);
-            break;
-        }
-        case DrawOp::FillRect: {
-            if (c.empty()) break;
-            if (sr.y + sr.h <= static_cast<float>(c.y0) || sr.y >= static_cast<float>(c.y1)) break;
-            draw_fill_rect(fb, w, c, rclips, sr, orig.color, srad, orig.opacity);
-            break;
-        }
-        case DrawOp::BorderRect: {
-            if (c.empty()) break;
-            if (sr.y + sr.h <= static_cast<float>(c.y0) || sr.y >= static_cast<float>(c.y1)) break;
-            draw_border_rect(fb, w, c, rclips, orig, sr, srad,
-                             orig.bt * scale, orig.br * scale, orig.bb * scale, orig.bl * scale);
-            break;
-        }
-        case DrawOp::Text: {
-            if (c.empty()) break;
-            const float sfsz = std::max(4.0f, orig.font_size * scale);
-            const float pad = std::max(8.0f, sfsz * 0.75f);
-            if (sr.y + sr.h + pad <= static_cast<float>(c.y0) || sr.y - pad >= static_cast<float>(c.y1)) break;
-            draw_text(fb, w, c, rclips, orig, fonts, sr, sfsz, orig.letter_spacing * scale);
-            break;
-        }
-        case DrawOp::Image: {
-            if (c.empty()) break;
-            if (sr.y + sr.h <= static_cast<float>(c.y0) || sr.y >= static_cast<float>(c.y1)) break;
-            if (orig.image && !orig.image->valid() && orig.image->deferred_svg) {
-                materialize_deferred_svg(*orig.image, &fonts);
-            }
-            const Rect tile{orig.tile.x * scale + shift_x, orig.tile.y * scale + shift_y,
-                            orig.tile.w * scale, orig.tile.h * scale};
-            draw_image(fb, w, c, rclips, orig, sr, tile, srad);
-            break;
-        }
+        while (!_groups.empty()) pop_group();
+    }
+
+private:
+    struct Group {
+        bool   offscreen = false;
+        size_t clip_depth = 0;
+        float  scale = 1.0f, shift_x = 0.0f, shift_y = 0.0f; // of the parent, for direct groups
+    };
+
+    // 256 MiB per command list. Groups that would exceed it are drawn at a lower resolution.
+    static constexpr size_t kSurfaceBudgetPx = size_t{64} << 20;
+    // Sizes FontEngine rasterises; text outside this range is drawn within it and resampled.
+    static constexpr float  kMinGlyphPx = 6.0f, kMaxGlyphPx = 128.0f;
+
+    Surface& top() { return _surfaces.back(); }
+
+    void unwind_clips(Surface& sf, size_t depth) {
+        while (sf.clips.size() > depth) {
+            sf.clips.pop_back();
+            if (sf.clip_has_rc.back()) sf.rclips.pop_back();
+            sf.clip_has_rc.pop_back();
         }
     }
-}
+
+    bool push_transform(const DrawCmd& cmd, const GroupInfo& g) {
+        Surface& sf = top();
+        const float* m = cmd.transform;
+        for (int k = 0; k < 6; ++k) if (!std::isfinite(m[k])) return false;
+        const double det = static_cast<double>(m[0]) * m[3] - static_cast<double>(m[1]) * m[2];
+        if (std::fabs(det) < 1e-9 || g.content.empty() || sf.clip().empty()) return false;
+        const Rect dst = sf.map(rect_transform(m, g.content));
+        IClip target = sf.clip().intersect(pixel_bounds({dst.x - 1.0f, dst.y - 1.0f, dst.w + 2.0f, dst.h + 2.0f}));
+        if (target.empty()) return false;
+
+        Group grp;
+        grp.clip_depth = sf.clips.size();
+        grp.scale = sf.scale;
+        grp.shift_x = sf.shift_x;
+        grp.shift_y = sf.shift_y;
+        const bool uniform = m[0] > 0.0f && std::fabs(m[1]) < 1e-6f && std::fabs(m[2]) < 1e-6f &&
+                             std::fabs(m[0] - m[3]) < 1e-6f * m[0];
+        const float direct = m[0] * sf.scale;
+        const bool text_fits = g.max_font <= 0.0f ||
+                               (g.max_font * direct <= kMaxGlyphPx && g.min_font * direct >= kMinGlyphPx);
+        if (uniform && text_fits) {
+            sf.shift_x += m[4] * sf.scale;
+            sf.shift_y += m[5] * sf.scale;
+            sf.scale *= m[0];
+            _groups.push_back(grp);
+            return true;
+        }
+
+        // Only the part of the content that ends up inside the target is rasterised.
+        const double inv_det = 1.0 / det;
+        const double ia = m[3] * inv_det, ib = -m[1] * inv_det, ic = -m[2] * inv_det, id = m[0] * inv_det;
+        const double itx = -(ia * m[4] + ic * m[5]), ity = -(ib * m[4] + id * m[5]);
+        const float to_local[6] = {static_cast<float>(ia), static_cast<float>(ib), static_cast<float>(ic),
+                                   static_cast<float>(id), static_cast<float>(itx), static_cast<float>(ity)};
+        const Rect parent{(static_cast<float>(target.x0) - sf.shift_x) / sf.scale,
+                          (static_cast<float>(target.y0) - sf.shift_y) / sf.scale,
+                          static_cast<float>(target.x1 - target.x0) / sf.scale,
+                          static_cast<float>(target.y1 - target.y0) / sf.scale};
+        const Rect local = rect_intersect(rect_transform(to_local, parent), g.content);
+        if (local.empty()) return false;
+
+        const double output = sf.scale * std::max(std::hypot(m[0], m[1]), std::hypot(m[2], m[3]));
+        double s = output;
+        if (g.max_font > 0.0f) {
+            s = std::max(s, static_cast<double>(kMinGlyphPx / g.min_font));
+            s = std::min(s, static_cast<double>(kMaxGlyphPx / g.max_font));
+        }
+        const double room = static_cast<double>((kSurfaceBudgetPx - std::min(_used_px, kSurfaceBudgetPx - 1)) / 2 + 1);
+        const double want = (local.w * s + 6.0) * (local.h * s + 6.0);
+        if (want > room) s *= std::sqrt(room / want);
+        const double pad = 2.0;
+        const double ox = std::floor(local.x * s - pad), oy = std::floor(local.y * s - pad);
+        const double ow = std::ceil((local.x + local.w) * s + pad) - ox, oh = std::ceil((local.y + local.h) * s + pad) - oy;
+        if (!(ow >= 1.0) || !(oh >= 1.0) || ow * oh > room * 2.0 + 4096.0) return false;
+
+        Surface off;
+        off.w = static_cast<int>(ow);
+        off.h = static_cast<int>(oh);
+        off.own.resize(static_cast<size_t>(off.w) * static_cast<size_t>(off.h) * 4u);
+        off.fb = off.own.data();
+        off.scale = static_cast<float>(s);
+        off.shift_x = static_cast<float>(-ox);
+        off.shift_y = static_cast<float>(-oy);
+        off.clips.push_back({0, 0, off.w, off.h});
+        off.clip_has_rc.push_back(false);
+        off.target = target;
+        off.reduce = static_cast<int>(std::min(s / output, 1e6));
+        const double k = s / sf.scale;
+        off.inv[0] = ia * k; off.inv[1] = ib * k;
+        off.inv[2] = ic * k; off.inv[3] = id * k;
+        off.inv[4] = itx * s - ox - (off.inv[0] * sf.shift_x + off.inv[2] * sf.shift_y);
+        off.inv[5] = ity * s - oy - (off.inv[1] * sf.shift_x + off.inv[3] * sf.shift_y);
+        _used_px += static_cast<size_t>(off.w) * static_cast<size_t>(off.h);
+        grp.offscreen = true;
+        _groups.push_back(grp);
+        _surfaces.push_back(std::move(off));
+        return true;
+    }
+
+    void pop_group() {
+        if (_groups.empty()) return;
+        const Group grp = _groups.back();
+        _groups.pop_back();
+        if (!grp.offscreen) {
+            Surface& sf = top();
+            unwind_clips(sf, grp.clip_depth);
+            sf.scale = grp.scale;
+            sf.shift_x = grp.shift_x;
+            sf.shift_y = grp.shift_y;
+            return;
+        }
+        Surface off = std::move(_surfaces.back());
+        _surfaces.pop_back();
+        _used_px -= static_cast<size_t>(off.w) * static_cast<size_t>(off.h);
+        Surface& sf = top();
+        if (off.reduce > 1) {
+            const int rw = std::max(1, off.w / off.reduce), rh = std::max(1, off.h / off.reduce);
+            off.own = area_downscale_premul(off.own.data(), off.w, off.h, true, rw, rh);
+            for (int i = 0; i < 6; ++i) off.inv[i] *= (i & 1) ? static_cast<double>(rh) / off.h : static_cast<double>(rw) / off.w;
+            off.w = rw;
+            off.h = rh;
+        }
+        ImageSampler smp(off.own.data(), off.w, off.h, true);
+        smp.set_edges(ImageSampler::Edge::Transparent, ImageSampler::Edge::Transparent);
+        RowClipper rc(off.target, sf.rclips);
+        std::vector<uint8_t> line(static_cast<size_t>(off.target.x1 - off.target.x0) * 4u);
+        for (int y = off.target.y0; y < off.target.y1; ++y) {
+            if (!rc.row(y)) continue;
+            const double px = rc.x0 + 0.5, py = y + 0.5;
+            const bool opaque = smp.row(off.inv[0] * px + off.inv[2] * py + off.inv[4],
+                                        off.inv[1] * px + off.inv[3] * py + off.inv[5],
+                                        off.inv[0], off.inv[1], rc.x1 - rc.x0, line.data());
+            premul_row(sf.px_row(y), rc, line.data(), 255u, opaque);
+        }
+    }
+
+    void push_clip(const DrawCmd& cmd) {
+        Surface& sf = top();
+        const Rect sr = sf.map(cmd.rect);
+        const float rad = std::clamp(cmd.radius * sf.scale, 0.0f, std::min(sr.w, sr.h) * 0.5f);
+        const bool round = cmd.clip_geo || (rad >= 0.5f && !sr.empty());
+        const Rect box = cmd.clip_geo ? sr : snap_rect(sr);
+        const IClip next = sf.clip().intersect(pixel_bounds(box));
+        if (next.empty() || box.empty()) {
+            _culled_clips = 1;
+            return;
+        }
+        sf.clips.push_back(next);
+        sf.clip_has_rc.push_back(round);
+        if (!round) return;
+        if (!cmd.clip_geo) {
+            sf.rclips.push_back(rounded_shape(box, rad));
+            return;
+        }
+        RClip rc;
+        rc.shape = cmd.clip_geo->shape;
+        if (rc.shape == ClipShape::Polygon) {
+            auto geo = std::make_shared<ClipGeo>();
+            geo->shape = ClipShape::Polygon;
+            geo->even_odd = cmd.clip_geo->even_odd;
+            geo->poly.reserve(cmd.clip_geo->poly.size());
+            for (const auto& pt : cmd.clip_geo->poly)
+                geo->poly.emplace_back(pt.first * sf.scale + sf.shift_x, pt.second * sf.scale + sf.shift_y);
+            rc.geo = std::move(geo);
+        } else {
+            rc.cx = cmd.clip_geo->cx * sf.scale + sf.shift_x;
+            rc.cy = cmd.clip_geo->cy * sf.scale + sf.shift_y;
+            rc.hx = cmd.clip_geo->rx * sf.scale;
+            rc.hy = cmd.clip_geo->ry * sf.scale;
+        }
+        sf.rclips.push_back(std::move(rc));
+    }
+
+    void pop_clip() {
+        Surface& sf = top();
+        const size_t base = (_groups.empty() || _groups.back().offscreen) ? 1u : _groups.back().clip_depth;
+        if (sf.clips.size() > base) unwind_clips(sf, sf.clips.size() - 1);
+    }
+
+    void draw(const DrawCmd& cmd) {
+        Surface& sf = top();
+        const IClip& c = sf.clip();
+        const Rect r = sf.map(cmd.rect);
+        float pad = 1.0f;
+        if (cmd.op == DrawOp::ShadowRect) pad = shadow_extent(cmd.blur * sf.scale) + 1.0f;
+        else if (cmd.op == DrawOp::Text) pad = std::max(8.0f, cmd.font_size * sf.scale * 0.75f);
+        if (r.y + r.h + pad <= static_cast<float>(c.y0) || r.y - pad >= static_cast<float>(c.y1)) return;
+        const float rad = cmd.radius * sf.scale;
+        switch (cmd.op) {
+        case DrawOp::FillRect:
+            draw_fill_rect(sf, snap_rect(r), cmd.color, rad, cmd.opacity);
+            break;
+        case DrawOp::BorderRect:
+            draw_border_rect(sf, cmd, snap_rect(r), rad);
+            break;
+        case DrawOp::ShadowRect:
+            draw_shadow_rect(sf, cmd, cmd.blur * sf.scale < 1.0f ? snap_rect(r) : r, rad, cmd.blur * sf.scale);
+            break;
+        case DrawOp::BackdropBlur:
+            draw_backdrop_blur(sf, snap_rect(r), rad, cmd.blur * sf.scale * 0.5f, cmd.opacity);
+            break;
+        case DrawOp::Gradient:
+            draw_gradient(sf, cmd, snap_rect(r), rad);
+            break;
+        case DrawOp::Text:
+            draw_text(sf, cmd, _fonts, r, std::max(1.0f, cmd.font_size * sf.scale));
+            break;
+        case DrawOp::Image:
+            if (cmd.image && !cmd.image->valid() && cmd.image->deferred_svg)
+                materialize_deferred_svg(*cmd.image, &_fonts);
+            draw_image(sf, cmd, r, rad);
+            break;
+        case DrawOp::PushClip:
+        case DrawOp::PopClip:
+        case DrawOp::PushTransform:
+        case DrawOp::PopTransform:
+            break;
+        }
+    }
+
+    const std::vector<DrawCmd>& _cmds;
+    const DisplayIndex& _index;
+    FontEngine& _fonts;
+    std::vector<Surface> _surfaces;
+    std::vector<Group> _groups;
+    size_t _used_px = 0;
+    int _culled_clips = 0;
+};
 
 void render_cmds(const std::vector<DrawCmd>& cmds, FontEngine& fonts,
-                 uint8_t* fb, int w, int h, float shift_y, const IClip& initial_clip,
+                 uint8_t* fb, int w, int h, float shift_y, const IClip& clip,
                  float scale = 1.0f, float shift_x = 0.0f) {
-    render_cmds_span(cmds.data(), cmds.size(), fonts, fb, w, h, shift_y, initial_clip, scale, shift_x, 0);
+    if (cmds.empty()) return;
+    const DisplayIndex index(cmds);
+    Interpreter(cmds, index, fonts).run(fb, w, h, clip, scale, shift_x, shift_y);
 }
 
 } // namespace

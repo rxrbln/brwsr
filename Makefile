@@ -39,6 +39,9 @@ CORE_SRC := \
 	src/gfx/svg.cc \
 	src/gfx/paint.cc \
 	src/gfx/sw_raster.cc \
+	src/gfx/blur.cc \
+	src/gfx/display_index.cc \
+	src/gfx/gradient_ramp.cc \
 	src/gfx/image_sampler.cc \
 	src/gfx/shape_math.cc \
 	src/gfx/tile_cache.cc \
