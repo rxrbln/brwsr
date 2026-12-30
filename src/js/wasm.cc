@@ -124,7 +124,7 @@ struct BinReader {
         if (flags & 1u) {
             if (!rd_u32_leb(max_v)) return false;
         } else {
-            max_v = std::max<uint32_t>(init, 256u);
+            max_v = std::max<uint32_t>(init, WasmMemory::kSpecMaxPages);
         }
         return true;
     }
@@ -225,7 +225,7 @@ uint64_t popcnt64(uint64_t x) { return static_cast<uint64_t>(__builtin_popcountl
 
 int32_t WasmMemory::grow(uint32_t delta) {
     uint32_t cur = pages();
-    if (delta > max_pages || cur + delta > max_pages || cur + delta > 1024u) return -1;
+    if (delta > max_pages || cur + delta > max_pages || cur + delta > kSpecMaxPages) return -1;
     data.resize(static_cast<size_t>(cur + delta) * kPageSize, 0);
     return static_cast<int32_t>(cur);
 }

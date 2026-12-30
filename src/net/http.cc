@@ -74,15 +74,15 @@ bool gunzip(const uint8_t* src, size_t len, std::vector<uint8_t>& out) {
     if (pos + 8 > len) return false;
 
     uint32_t isize = abi::rd_le32(src + len - 4);
-    size_t cap = isize > 0 && isize < (64u << 20) ? isize : (len * 4 + 4096);
-    for (int attempt = 0; attempt < 5; ++attempt) {
+    size_t cap = isize > 0 ? static_cast<size_t>(isize) : (len * 4 + 4096);
+    for (int attempt = 0; attempt < 16; ++attempt) {
         out.resize(cap);
         size_t actual = 0;
         if (usr::inflate_raw(src + pos, len - pos - 8, out.data(), out.size(), &actual)) {
             out.resize(actual);
             return true;
         }
-        if (cap >= (64u << 20)) break;
+        if (cap > SIZE_MAX / 2) break;
         cap *= 2;
     }
     return false;
@@ -90,7 +90,7 @@ bool gunzip(const uint8_t* src, size_t len, std::vector<uint8_t>& out) {
 
 bool inflate_auto(const uint8_t* src, size_t len, std::vector<uint8_t>& out) {
     size_t cap = len * 4 + 4096;
-    for (int attempt = 0; attempt < 5; ++attempt) {
+    for (int attempt = 0; attempt < 16; ++attempt) {
         out.resize(cap);
         size_t actual = 0;
         if (usr::inflate_zlib(src, len, out.data(), out.size(), &actual) ||
@@ -98,7 +98,7 @@ bool inflate_auto(const uint8_t* src, size_t len, std::vector<uint8_t>& out) {
             out.resize(actual);
             return true;
         }
-        if (cap >= (64u << 20)) break;
+        if (cap > SIZE_MAX / 2) break;
         cap *= 2;
     }
     return false;
@@ -106,14 +106,14 @@ bool inflate_auto(const uint8_t* src, size_t len, std::vector<uint8_t>& out) {
 
 bool decode_zstd(const uint8_t* src, size_t len, std::vector<uint8_t>& out) {
     size_t cap = len * 4 + 4096;
-    for (int attempt = 0; attempt < 5; ++attempt) {
+    for (int attempt = 0; attempt < 16; ++attempt) {
         out.resize(cap);
         size_t actual = 0;
         if (usr::decompress_zstd(src, len, out.data(), out.size(), &actual)) {
             out.resize(actual);
             return true;
         }
-        if (cap >= (64u << 20)) break;
+        if (cap > SIZE_MAX / 2) break;
         cap *= 2;
     }
     return false;
@@ -338,12 +338,10 @@ H2ExchangeResult h2_perform_stream(H2ConnState& conn,
         }
     }
 
-    // 3. Receive frames until stream `sid` END_STREAM (or error / GOAWAY / size cap)
-    constexpr size_t kMaxH2BodyBytes = 24u << 20;
+    // 3. Receive frames until stream `sid` END_STREAM (or error / GOAWAY)
     std::vector<uint8_t> hdr_block;
     bool stream_ended = false;
     bool saw_goaway = false;
-    bool truncated = false;
     uint32_t pending_window_stream = 0;
 
     while (!stream_ended) {
@@ -445,17 +443,6 @@ H2ExchangeResult h2_perform_stream(H2ConnState& conn,
                     else end = start;
                 }
                 if (start < end) {
-                    size_t n = end - start;
-                    if (res.body.size() + n > kMaxH2BodyBytes) {
-                        size_t take = kMaxH2BodyBytes - res.body.size();
-                        if (take > 0) {
-                            res.body.insert(res.body.end(),
-                                            f.payload.begin() + static_cast<ptrdiff_t>(start),
-                                            f.payload.begin() + static_cast<ptrdiff_t>(start + take));
-                        }
-                        truncated = true;
-                        break;
-                    }
                     res.body.insert(res.body.end(),
                                     f.payload.begin() + static_cast<ptrdiff_t>(start),
                                     f.payload.begin() + static_cast<ptrdiff_t>(end));
@@ -493,7 +480,7 @@ H2ExchangeResult h2_perform_stream(H2ConnState& conn,
         }
     }
 
-    out_can_reuse = stream_ended && res.error.empty() && !saw_goaway && !truncated &&
+    out_can_reuse = stream_ended && res.error.empty() && !saw_goaway &&
                     hdr_block.empty() && conn.next_stream_id < 199u;
     return res;
 }
@@ -1475,7 +1462,6 @@ HttpResponse HttpClient::fetch_http(const Url& url, int redirects_left, bool xhr
             ssize_t n = (use_tls && tls) ? tls->read(buf, sizeof(buf)) : ::recv(fd, buf, sizeof(buf), 0);
             if (n <= 0) { saw_eof = true; break; }
             raw.insert(raw.end(), buf, buf + n);
-            if (raw.size() > (24u << 20)) { saw_eof = true; break; }
 
             if (hdr_end == std::string::npos && raw.size() >= 4) {
                 size_t start = hdr_scan_from > 3 ? (hdr_scan_from - 3) : 0;

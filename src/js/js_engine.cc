@@ -1717,6 +1717,26 @@ void report_uncaught_error(JSRuntime& rt, JSVal err_val) {
         }
     }
 
+    // Record uncaught async/timer errors and report to stderr if not canceled by error listeners
+    if (!br->detached && !isTruthy(rt.getObjProp(ev, rt.internProp("defaultPrevented")))) {
+        std::string stack_str;
+        if (isTag(roots[0], TAG_OBJ)) {
+            ErrFrame ef;
+            rt.pushErrFrame(ef);
+            if (setjmp(ef.env) == 0) {
+                JSVal sv = rt.getObjProp(asPtr<JSObject>(roots[0]), rt.internProp("stack"));
+                if (sv != JS_UNDEF && sv != JS_NULL) stack_str = rt.toString(sv);
+                rt.errTop = ef.prev;
+            } else {
+                rt.errTop = ef.prev;
+            }
+        }
+        if (!stack_str.empty())
+            std::fprintf(stderr, "[js-uncaught] %s | %s\n", msg_str.c_str(), stack_str.c_str());
+        else
+            std::fprintf(stderr, "[js-uncaught] %s\n", msg_str.c_str());
+    }
+
     rt.gcTop = gf.prev;
 }
 
@@ -14836,11 +14856,10 @@ void init_dom_bindings(DomBridge* b) {
         if (!fp) return fromPtr(TAG_ARR, r->newArray(0));
         std::vector<std::pair<std::string, std::string>> pairs;
         uint32_t count = 0;
-        if (std::fread(&count, 4, 1, fp) == 1 && count <= 4096) {
+        if (std::fread(&count, 4, 1, fp) == 1) {
             for (uint32_t i = 0; i < count; ++i) {
                 uint32_t kl = 0, vl = 0;
                 if (std::fread(&kl, 4, 1, fp) != 1 || std::fread(&vl, 4, 1, fp) != 1) break;
-                if (kl > (1u << 20) || vl > (4u << 20)) break;
                 std::string k(kl, '\0'), v(vl, '\0');
                 if (kl && std::fread(&k[0], 1, kl, fp) != kl) break;
                 if (vl && std::fread(&v[0], 1, vl, fp) != vl) break;
@@ -14908,7 +14927,7 @@ void init_dom_bindings(DomBridge* b) {
         long sz = std::ftell(fp);
         std::fseek(fp, 0, SEEK_SET);
         std::string content;
-        if (sz > 0 && sz < (8 << 20)) {
+        if (sz > 0) {
             content.resize(static_cast<size_t>(sz));
             if (std::fread(&content[0], 1, content.size(), fp) != content.size()) content.clear();
         }
@@ -15393,7 +15412,7 @@ void init_dom_bindings(DomBridge* b) {
                 if (flg & 0x02) pos += 2;
                 if (pos + 8 <= in.size()) {
                     size_t cap = std::max<size_t>(in.size() * 4 + 4096, 16384);
-                    for (int attempt = 0; attempt < 6; ++attempt) {
+                    for (int attempt = 0; attempt < 16; ++attempt) {
                         out.resize(cap);
                         size_t actual = 0;
                         if (usr::inflate_raw(in.data() + pos, in.size() - pos - 8, out.data(), out.size(), &actual)) {
@@ -15401,14 +15420,14 @@ void init_dom_bindings(DomBridge* b) {
                             ok = true;
                             break;
                         }
-                        if (cap >= (64u << 20)) break;
+                        if (cap > SIZE_MAX / 2) break;
                         cap *= 2;
                     }
                 }
             }
         } else {
             size_t cap = std::max<size_t>(in.size() * 4 + 4096, 16384);
-            for (int attempt = 0; attempt < 6; ++attempt) {
+            for (int attempt = 0; attempt < 16; ++attempt) {
                 out.resize(cap);
                 size_t actual = 0;
                 if (fmt == "deflate-raw") {
@@ -15421,7 +15440,7 @@ void init_dom_bindings(DomBridge* b) {
                         out.resize(actual); ok = true; break;
                     }
                 }
-                if (cap >= (64u << 20)) break;
+                if (cap > SIZE_MAX / 2) break;
                 cap *= 2;
             }
         }
@@ -16888,7 +16907,7 @@ void JsEngine::tick_timers(double advance_ms) {
     // can never abort a subsequent callback mid-render with a spurious timeout).
     constexpr int kMaxTimersPerTick = 128;
     const double tick_start_ms = vmNowMs();
-    const double loop_deadline = tick_start_ms + 2500.0;
+    const double loop_deadline = tick_start_ms + 8000.0;
     const double cutoff = tick_start_ms + std::max(0.0, advance_ms);
     for (int fired = 0; fired < kMaxTimersPerTick; ++fired) {
         const double now_ms = vmNowMs();
@@ -16918,7 +16937,7 @@ void JsEngine::tick_timers(double advance_ms) {
         rt.alsContext = tm.alsSnap;
 
         {
-            ScopedExecDeadline per_timer_guard(rt, 5000.0);
+            ScopedExecDeadline per_timer_guard(rt, 20000.0);
             call_timer_safe(rt, tm.fn, tm.args.empty() ? nullptr : tm.args.data(), static_cast<u32>(tm.args.size()));
         }
 

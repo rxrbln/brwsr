@@ -4497,7 +4497,7 @@ inline uint8_t literal_context(uint8_t mode, uint8_t p1, uint8_t p2) {
 } // namespace brotli_detail
 
 inline bool decompress_brotli(const uint8_t* src, size_t len, std::vector<uint8_t>& out,
-                              size_t max_out = 32u << 20) {
+                              size_t max_out = SIZE_MAX) {
     using namespace brotli_detail;
     out.clear();
     if (!src || len == 0) return false;

@@ -174,7 +174,7 @@ bool WsFrameParser::next_frame(WsFrame& out) {
         } else if (plen == 127) {
             if (avail < hdr + 8) return false;
             plen = abi::rd_be64(p + hdr);
-            if ((plen >> 63) != 0 || plen > (16u << 20)) {
+            if ((plen >> 63) != 0) {
                 _error = true;
                 return false;
             }

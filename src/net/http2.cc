@@ -493,8 +493,7 @@ H2ExchangeResult h2_perform_request(const H2HeaderList& req_headers,
         }
     }
 
-    // 3. Receive frames until stream 1 END_STREAM (or RST_STREAM / GOAWAY / deadline / size cap)
-    constexpr size_t kMaxH2BodyBytes = 24u << 20;
+    // 3. Receive frames until stream 1 END_STREAM (or RST_STREAM / GOAWAY / deadline)
     auto monotonic_ms = []() -> int64_t {
         struct timespec ts{};
         ::clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -606,13 +605,6 @@ H2ExchangeResult h2_perform_request(const H2HeaderList& req_headers,
                 }
                 if (start < end) {
                     size_t n = end - start;
-                    if (res.body.size() + n > kMaxH2BodyBytes) {
-                        size_t take = kMaxH2BodyBytes - res.body.size();
-                        if (take > 0)
-                            res.body.insert(res.body.end(), f.payload.begin() + static_cast<ptrdiff_t>(start),
-                                            f.payload.begin() + static_cast<ptrdiff_t>(start + take));
-                        break;
-                    }
                     res.body.insert(res.body.end(), f.payload.begin() + static_cast<ptrdiff_t>(start),
                                     f.payload.begin() + static_cast<ptrdiff_t>(end));
                     pending_window_conn += static_cast<uint32_t>(n);

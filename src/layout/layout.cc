@@ -2239,7 +2239,10 @@ struct LayoutCtx {
         };
         auto collect_cells_from_seq = [&](const std::vector<const Node*>& seq, TableRowGroup& out_row) {
             for (const Node* ch : seq) {
-                if (ch->is_element() && style_of(ch).display == Display::None) continue;
+                if (ch->is_element()) {
+                    const auto& cst = style_of(ch);
+                    if (cst.display == Display::None || is_out_of_flow(cst)) continue;
+                }
                 if (ch->is_text() && trim_view(ch->text).empty()) continue;
                 if (is_cell_node(ch)) {
                     out_row.cells.push_back({true, cell_span(ch), {ch}});
@@ -2265,7 +2268,7 @@ struct LayoutCtx {
             for (const auto& ch : n->children) {
                 if (ch->is_element()) {
                     const auto& cst = style_of(ch.get());
-                    if (cst.display == Display::None) continue;
+                    if (cst.display == Display::None || is_out_of_flow(cst)) continue;
                     if (ch->tag == "tr" || cst.display == Display::TableRow) {
                         flush_loose();
                         TableRowGroup rg;
@@ -2337,7 +2340,7 @@ struct LayoutCtx {
 
         float total_sp = sp * static_cast<float>(max_cols + 1);
         float avail_cols_w = std::max(1.0f, content_w - total_sp);
-        const bool table_auto_w = box.style.width.is_auto();
+        const bool table_auto_w = box.style.width.is_auto() || box.style.width.is_intrinsic();
         if (any_explicit) {
             float used = 0.0f;
             float unset_intr_sum = 0.0f;

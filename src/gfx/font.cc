@@ -393,7 +393,7 @@ bool unpack_woff1(const uint8_t* data, size_t len, std::vector<uint8_t>& out_sfn
         uint32_t comp_len = abi::rd_be32(ent + 8);
         uint32_t orig_len = abi::rd_be32(ent + 12);
         uint32_t orig_csum = abi::rd_be32(ent + 16);
-        if (static_cast<size_t>(off) + comp_len > len || orig_len > (16u << 20)) return false;
+        if (static_cast<size_t>(off) + comp_len > len) return false;
 
         std::vector<uint8_t> table_bytes;
         if (comp_len < orig_len) {

@@ -87,7 +87,7 @@ struct WasmModule {
     std::vector<WasmDataSeg> data_segs;
     std::vector<WasmElemSeg> elem_segs;
     uint32_t mem_initial_pages = 0;
-    uint32_t mem_max_pages = 256;
+    uint32_t mem_max_pages = 65536;
     bool has_memory = false;
     uint32_t table_initial = 0;
     int32_t start_func = -1;
@@ -95,10 +95,11 @@ struct WasmModule {
 
 struct WasmMemory {
     static constexpr size_t kPageSize = 65536;
+    static constexpr uint32_t kSpecMaxPages = 65536; // WebAssembly 1.0/2.0 32-bit linear memory spec limit (4 GiB)
     std::vector<uint8_t> data;
-    uint32_t max_pages = 256;
+    uint32_t max_pages = kSpecMaxPages;
 
-    explicit WasmMemory(uint32_t initial_pages = 0, uint32_t max_p = 256)
+    explicit WasmMemory(uint32_t initial_pages = 0, uint32_t max_p = kSpecMaxPages)
         : data(static_cast<size_t>(initial_pages) * kPageSize, 0), max_pages(max_p) {}
 
     uint32_t pages() const { return static_cast<uint32_t>(data.size() / kPageSize); }

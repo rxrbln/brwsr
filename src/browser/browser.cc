@@ -87,8 +87,8 @@ int64_t mono_ms() {
     return static_cast<int64_t>(ts.tv_sec) * 1000 + static_cast<int64_t>(ts.tv_nsec / 1000000);
 }
 
-constexpr int64_t kInitialLoadTotalBudgetMs  = 30000;
-constexpr int64_t kInitialLoadScriptBudgetMs = 20000;
+constexpr int64_t kInitialLoadTotalBudgetMs  = 60000;
+constexpr int64_t kInitialLoadScriptBudgetMs = 45000;
 constexpr int64_t kInitialLoadIframeBudgetMs = 6000;
 constexpr int64_t kPerIframeScriptBudgetMs   = 3000;
 
@@ -394,7 +394,7 @@ bool Browser::load_html(std::string_view html, const Url& base_url) {
         Url u = Url::parse(url_str);
         if (!u.valid || is_tracker_host(u.host)) return false;
         HttpResponse res = _http.fetch(u);
-        if (!res.ok() || res.body.empty() || res.body.size() >= (2u << 20)) return false;
+        if (!res.ok() || res.body.empty()) return false;
         out_code = res.body_text();
         return true;
     });
@@ -413,7 +413,6 @@ bool Browser::load_html(std::string_view html, const Url& base_url) {
         hreq.xhr = true;
         HttpResponse res = _http.send(hreq, 6);
         if (!res.error.empty() && res.status == 0) return false;
-        if (res.body.size() >= (16u << 20)) return false;
         out_res.status = res.status;
         out_res.status_text = (res.status >= 200 && res.status < 300) ? "OK" : "";
         out_res.final_url = res.final_url.valid ? res.final_url.str() : u.str();
@@ -1599,8 +1598,7 @@ bool Browser::drain_async_fetches() {
 void Browser::run_scripts(Node* root) {
     if (!root || !_js.available()) return;
 
-    constexpr size_t kMaxExtPerRound = 128;
-    constexpr size_t kMaxTotalExtScripts = 512;
+    constexpr size_t kExtFetchBatchSize = 128;
 
     struct ScriptSlot {
         Node* node = nullptr;
@@ -1676,9 +1674,7 @@ void Browser::run_scripts(Node* root) {
                                     // HTML5 §4.12.1.1: blocked / invalid external scripts fire an "error" event
                                     // (e.g. anti-flicker overlays attach onerror to unhide the document).
                                     slots.push_back({node, node->id, false, is_mod, phase, true, {}, {}});
-                                } else if (_total_ext_scripts >= kMaxTotalExtScripts) {
-                                    _executed_scripts.insert(node->id);
-                                } else if (ext_urls.size() >= kMaxExtPerRound) {
+                                } else if (ext_urls.size() >= kExtFetchBatchSize) {
                                     // Stop walking immediately and leave this & subsequent scripts
                                     // unmarked so the next round runs them in exact document order.
                                     hit_batch_limit = true;
@@ -1749,7 +1745,7 @@ void Browser::run_scripts(Node* root) {
                 code = slot.code_or_url;
             } else {
                 auto it = fetched.find(slot.code_or_url);
-                if (it != fetched.end() && it->second.ok() && it->second.body.size() < (16u << 20)) {
+                if (it != fetched.end() && it->second.ok()) {
                     code = it->second.body_text();
                 } else {
                     fetch_failed = true;
@@ -2247,7 +2243,7 @@ void Browser::load_web_fonts() {
     auto fetched = _http.fetch_batch(urls, 8);
     for (const auto& rq : reqs) {
         auto it = fetched.find(rq.url.str());
-        if (it != fetched.end() && it->second.ok() && !it->second.body.empty() && it->second.body.size() < (4u << 20)) {
+        if (it != fetched.end() && it->second.ok() && !it->second.body.empty()) {
             _fonts.load_font_memory(rq.family, it->second.body.data(), it->second.body.size(), rq.weight, rq.italic);
         }
     }
