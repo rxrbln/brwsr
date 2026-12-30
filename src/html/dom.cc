@@ -31,6 +31,7 @@ bool Node::has_attr(std::string_view name) const {
 
 void Node::set_attr(std::string_view name, std::string_view value) {
     std::string key = ascii_lower(name);
+    if (key == "id") ++g_dom_gen;
     for (auto& kv : attrs) {
         if (kv.first == key) {
             kv.second = std::string(value);
@@ -41,6 +42,7 @@ void Node::set_attr(std::string_view name, std::string_view value) {
 }
 
 void Node::remove_attr(std::string_view name) {
+    if (ascii_ieq(name, "id")) ++g_dom_gen;
     for (auto it = attrs.begin(); it != attrs.end(); ++it) {
         if (ascii_ieq(it->first, name)) {
             attrs.erase(it);
@@ -463,8 +465,27 @@ void find_cls_rec(Node* n, std::string_view cls, std::vector<Node*>& out) {
 
 } // namespace
 
+void index_id_rec(Node* n, std::unordered_map<std::string, Node*>& out) {
+    if (!n) return;
+    if (n->is_element()) {
+        std::string_view id = n->id_attr();
+        if (!id.empty()) {
+            std::string key(id);
+            if (out.find(key) == out.end()) out.emplace(std::move(key), n);
+        }
+    }
+    for (const auto& ch : n->children) index_id_rec(ch.get(), out);
+}
+
 Node* Document::get_element_by_id(std::string_view id) const {
-    return root ? find_id_rec(root.get(), id) : nullptr;
+    if (!root || id.empty()) return nullptr;
+    if (_id_map_gen != g_dom_gen) {
+        _id_map.clear();
+        index_id_rec(root.get(), _id_map);
+        _id_map_gen = g_dom_gen;
+    }
+    auto it = _id_map.find(std::string(id));
+    return (it != _id_map.end()) ? it->second : nullptr;
 }
 
 Node* Document::find_by_node_id(uint32_t nid) const {

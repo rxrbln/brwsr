@@ -381,6 +381,9 @@ bool Browser::load_html(std::string_view html, const Url& base_url) {
     _author_sheets.clear();
     _loaded_sheet_keys.clear();
     _parsed_sheet_cache.clear();
+    _has_hover_rules = false;
+    _animated_nodes.clear();
+    _page_dl_snap.reset();
     _images.clear();
     _tiles.clear();
     _executed_scripts.clear();
@@ -579,13 +582,13 @@ bool Browser::load_html(std::string_view html, const Url& base_url) {
                 if (_doc->dirty_style || _styles.empty()) {
                     sync_stylesheets();
                     _styles = compute_styles(*_doc, _author_sheets, media_env());
-                    _has_active_animations = false;
+                    _animated_nodes.clear();
                     for (const auto& kv : _styles) {
                         if (!kv.second.animation_name.empty() && kv.second.animation_duration > 0.0f) {
-                            _has_active_animations = true;
-                            break;
+                            _animated_nodes.push_back(kv.first);
                         }
                     }
+                    _has_active_animations = !_animated_nodes.empty();
                     _doc->dirty_style = false;
                     _doc->dirty_layout = true;
                 }
@@ -625,13 +628,13 @@ bool Browser::load_html(std::string_view html, const Url& base_url) {
         if (_doc->dirty_style || _styles.empty()) {
             sync_stylesheets();
             _styles = compute_styles(*_doc, _author_sheets, media_env());
-            _has_active_animations = false;
+            _animated_nodes.clear();
             for (const auto& kv : _styles) {
                 if (!kv.second.animation_name.empty() && kv.second.animation_duration > 0.0f) {
-                    _has_active_animations = true;
-                    break;
+                    _animated_nodes.push_back(kv.first);
                 }
             }
+            _has_active_animations = !_animated_nodes.empty();
             _doc->dirty_style = false;
             _doc->dirty_layout = true;
             _doc->dirty_paint = true;
@@ -1345,6 +1348,22 @@ bool Browser::sync_stylesheets() {
                 _author_sheets.push_back(std::move(sh));
             }
         }
+    }
+    _has_hover_rules = false;
+    for (const auto& sh : _author_sheets) {
+        for (const auto& r : sh.rules) {
+            for (const auto& sel : r.selectors) {
+                for (const auto& p : sel.parts) {
+                    for (const auto& ps : p.pseudos) {
+                        if (ps == "hover") { _has_hover_rules = true; break; }
+                    }
+                    if (_has_hover_rules) break;
+                }
+                if (_has_hover_rules) break;
+            }
+            if (_has_hover_rules) break;
+        }
+        if (_has_hover_rules) break;
     }
     return true;
 }
@@ -2273,13 +2292,13 @@ void Browser::update() {
     if (_doc->dirty_style) {
         sync_stylesheets();
         _styles = compute_styles(*_doc, _author_sheets, menv);
-        _has_active_animations = false;
+        _animated_nodes.clear();
         for (const auto& kv : _styles) {
             if (!kv.second.animation_name.empty() && kv.second.animation_duration > 0.0f) {
-                _has_active_animations = true;
-                break;
+                _animated_nodes.push_back(kv.first);
             }
         }
+        _has_active_animations = !_animated_nodes.empty();
         _doc->dirty_style = false;
         _doc->dirty_layout = true;
     }
@@ -2299,6 +2318,9 @@ void Browser::update() {
     if (_doc->dirty_paint) {
         // Build viewport-independent DisplayList ONCE per layout/style change (never on scroll or pinch!)
         build_display_list(_layout.get(), _dl);
+        auto snap = std::make_shared<DisplayList>(_dl);
+        snap->chrome_cmds.clear();
+        _page_dl_snap = std::move(snap);
         _doc->dirty_paint = false;
         _dirty_present = true;
     }
@@ -2878,9 +2900,12 @@ bool Browser::tick_css_animations(float dt_sec) {
     };
 
     bool any_changed = false;
+    bool any_transform_changed = false;
     bool any_still_running = false;
-    for (auto& kv : _styles) {
-        ComputedStyle& st = kv.second;
+    for (const Node* anim_node : _animated_nodes) {
+        auto sit = _styles.find(anim_node);
+        if (sit == _styles.end()) continue;
+        ComputedStyle& st = sit->second;
         if (st.animation_name.empty() || st.animation_duration <= 0.0f) continue;
         const KeyframesRule* kr = find_kf(st.animation_name);
         if (!kr || kr->stops.empty()) continue;
@@ -2980,15 +3005,18 @@ bool Browser::tick_css_animations(float dt_sec) {
         auto l8 = [t](uint8_t a, uint8_t b) {
             return static_cast<uint8_t>(std::clamp(static_cast<int>(std::round(a + (b - a) * t)), 0, 255));
         };
+        bool node_paint_changed = false;
+        bool node_color_changed = false;
         if (hop0 || hop1) {
             float nop = op0 + (op1 - op0) * t;
-            if (std::fabs(nop - st.opacity) > 1e-4f) { st.opacity = nop; any_changed = true; }
+            if (std::fabs(nop - st.opacity) > 1e-4f) { st.opacity = nop; any_changed = true; node_paint_changed = true; }
         }
         if (hbg0 || hbg1) {
             Color nbg{l8(bg0.r, bg1.r), l8(bg0.g, bg1.g), l8(bg0.b, bg1.b), l8(bg0.a, bg1.a)};
             if (nbg.r != st.background.r || nbg.g != st.background.g || nbg.b != st.background.b || nbg.a != st.background.a) {
                 st.background = nbg;
                 any_changed = true;
+                node_paint_changed = true;
             }
         }
         if (hfg0 || hfg1) {
@@ -2996,6 +3024,8 @@ bool Browser::tick_css_animations(float dt_sec) {
             if (nfg.r != st.color.r || nfg.g != st.color.g || nfg.b != st.color.b || nfg.a != st.color.a) {
                 st.color = nfg;
                 any_changed = true;
+                node_paint_changed = true;
+                node_color_changed = true;
             }
         }
         if (htf0 || htf1) {
@@ -3013,6 +3043,18 @@ bool Browser::tick_css_animations(float dt_sec) {
                 st.scale_y = nsy;
                 st.rotate_deg = nrot;
                 any_changed = true;
+                any_transform_changed = true;
+            }
+        }
+        // Paint-only animation updates: mirror style onto existing LayoutBox in O(1) to avoid 60 FPS layout reflows
+        if (node_paint_changed && !any_transform_changed && _layout) {
+            if (LayoutBox* lbox = const_cast<LayoutBox*>(_layout->find_box(anim_node))) {
+                lbox->style.opacity = st.opacity;
+                lbox->style.background = st.background;
+                lbox->style.color = st.color;
+                if (node_color_changed) {
+                    for (auto& run : lbox->inline_runs) run.color = st.color;
+                }
             }
         }
     }
@@ -3020,7 +3062,7 @@ bool Browser::tick_css_animations(float dt_sec) {
         _has_active_animations = false;
     }
     if (any_changed) {
-        _doc->dirty_layout = true;
+        if (any_transform_changed) _doc->dirty_layout = true;
         _doc->dirty_paint = true;
     }
     return any_changed;
@@ -3403,7 +3445,7 @@ void Browser::update_hover(int mx, int my, const InputEvent* src_ev) {
         for (Node* p = _hovered_node; p; p = p->parent) p->hovered = false;
         _hovered_node = hit;
         for (Node* p = _hovered_node; p; p = p->parent) p->hovered = true;
-        _doc->dirty_style = true;
+        if (_has_hover_rules) _doc->dirty_style = true;
 
         if (hit) {
             auto pe_in = make_pointer_event(static_cast<float>(mx), static_cast<float>(my), dx, dy,

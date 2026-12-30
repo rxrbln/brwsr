@@ -1490,7 +1490,11 @@ Node* query_selector(Node* root, std::string_view selector) {
     std::string_view s = trim_view(selector);
     if (s.empty()) return nullptr;
     if (s[0] == '#' && is_plain_ident(s.substr(1))) {
-        return qs_id_rec(root, s.substr(1));
+        std::string_view id = s.substr(1);
+        if (root->owner_doc && root == root->owner_doc->root.get()) {
+            return root->owner_doc->get_element_by_id(id);
+        }
+        return qs_id_rec(root, id);
     }
     if (s[0] == '.' && is_plain_ident(s.substr(1))) {
         return qs_class_rec(root, s.substr(1));

@@ -121,6 +121,8 @@ struct Document {
     mutable std::unordered_map<uint32_t, Node*> _nid_map;
     mutable uint64_t _nid_map_gen = 0;
     mutable uint32_t _nid_map_next_id = 0;
+    mutable std::unordered_map<std::string, Node*> _id_map;
+    mutable uint64_t _id_map_gen = 0;
     mutable bool _has_iframes = false;
 
     std::unique_ptr<Node> root;

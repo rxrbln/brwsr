@@ -26,7 +26,7 @@ namespace brwsr {
 
 // Immutable snapshot published from the Engine Thread to the Main GUI/Compositor Thread.
 struct FrameSnapshot {
-    DisplayList dl;
+    std::shared_ptr<const DisplayList> dl;
     float content_w = 0.0f;
     float content_h = 0.0f;
     float layout_w = 1280.0f;

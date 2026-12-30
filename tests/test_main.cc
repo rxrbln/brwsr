@@ -3191,6 +3191,58 @@ void test_deferred_nav_cookies_and_vstack() {
         std::vector<brwsr::WasmVal> out_vals;
         CHECK(!inst.call("f", {}, out_vals, &werr));
     }
+
+    // 7. Wave 19: O(1) Document ID index invalidation, indexed event dispatch, layout memoization
+    {
+        auto doc = brwsr::parse_html("<!doctype html><html><body><div id='a'><span id='b'>hi</span></div></body></html>");
+        brwsr::Node* a = doc->get_element_by_id("a");
+        brwsr::Node* b = doc->get_element_by_id("b");
+        CHECK(a != nullptr && b != nullptr);
+        CHECK(brwsr::query_selector(doc->root.get(), "#b") == b);
+        b->set_attr("id", "b2");
+        CHECK(doc->get_element_by_id("b") == nullptr);
+        CHECK(doc->get_element_by_id("b2") == b);
+        CHECK(brwsr::query_selector(doc->root.get(), "#b2") == b);
+        b->remove_attr("id");
+        CHECK(doc->get_element_by_id("b2") == nullptr);
+        a->parent->remove_child(a);
+        CHECK(doc->get_element_by_id("a") == nullptr);
+
+        // Indexed event listeners + once + inline onclick + IDL handler
+        brwsr::Browser br(400, 300, true);
+        br.load_html(
+            "<!doctype html><html><body>"
+            "<button id='btn1' onclick='window.__in1=(window.__in1||0)+1'>1</button>"
+            "<button id='btn2'>2</button>"
+            "<div style='display:flex;flex-direction:column;height:200px'>"
+            "  <div id='f1' style='flex:1'>Alpha</div>"
+            "  <div id='f2' style='flex:1'>Beta</div>"
+            "</div>"
+            "<script>"
+            "const b2=document.getElementById('btn2');"
+            "window.__c=0;"
+            "function fn(){ window.__c+=10; }"
+            "b2.addEventListener('click', fn);"
+            "b2.addEventListener('click', ()=>{ window.__c+=1; }, {once:true});"
+            "b2.onclick = ()=>{ window.__c+=100; };"
+            "b2.dispatchEvent(new Event('click',{bubbles:true}));"
+            "b2.removeEventListener('click', fn);"
+            "b2.dispatchEvent(new Event('click',{bubbles:true}));"
+            "document.getElementById('btn1').dispatchEvent(new Event('click',{bubbles:true}));"
+            "</script></body></html>",
+            brwsr::Url::parse("https://example.com/perf19"));
+        br.update();
+        if (br.js_engine().available()) {
+            std::string s;
+            // First click: fn(+10) + once(+1) + idl(+100) = 111; second click: idl(+100) = 211
+            CHECK(br.js_engine().eval("String(window.__c) + '|' + String(window.__in1)", &s) && s == "211|1");
+        }
+        const brwsr::Node* f1 = br.document()->get_element_by_id("f1");
+        const brwsr::Node* f2 = br.document()->get_element_by_id("f2");
+        const brwsr::LayoutBox* bf1 = br.layout_root() ? br.layout_root()->find_box(f1) : nullptr;
+        const brwsr::LayoutBox* bf2 = br.layout_root() ? br.layout_root()->find_box(f2) : nullptr;
+        CHECK(bf1 != nullptr && bf2 != nullptr && bf1->border_box.h >= 95.0f && bf2->border_box.h >= 95.0f);
+    }
 }
 
 } // namespace

@@ -126,6 +126,24 @@ struct LayoutCtx {
     std::vector<PendingOof>* cur_pending_abs = nullptr;
     std::vector<PendingOof>* cur_pending_fixed = nullptr;
 
+    // Per-layout memoization tables (eliminates exponential O(2^D) intrinsic/inline-block walks)
+    struct IntrKey {
+        const Node* node;
+        int max_w_px;
+        uint8_t kind; // 0=min_content, 1=intrinsic_constrained, 2=intrinsic_unconstrained
+        bool operator==(const IntrKey& o) const { return node == o.node && max_w_px == o.max_w_px && kind == o.kind; }
+    };
+    struct IntrKeyHash {
+        size_t operator()(const IntrKey& k) const noexcept {
+            size_t h = reinterpret_cast<uintptr_t>(k.node);
+            h ^= static_cast<size_t>(k.max_w_px) * 2654435761u;
+            h ^= static_cast<size_t>(k.kind) * 40503u;
+            return h;
+        }
+    };
+    mutable std::unordered_map<IntrKey, float, IntrKeyHash> intr_cache;
+    mutable std::unordered_map<const Node*, bool> inline_blk_cache;
+
     uint32_t order_of(const Node* n) const {
         auto it = dom_order.find(n);
         return (it != dom_order.end()) ? it->second : 0u;
@@ -322,22 +340,37 @@ struct LayoutCtx {
     // (common with HTML custom elements like <react-partial>, <a-menu>, <turbo-frame>, <shreddit-app>)
     bool inline_has_block_descendant(const Node* node, int depth = 0) const {
         if (!node || !node->is_element() || depth > 8) return false;
+        if (depth == 0) {
+            auto cit = inline_blk_cache.find(node);
+            if (cit != inline_blk_cache.end()) return cit->second;
+        }
+        bool result = false;
         const auto& st = style_of(node);
-        if (st.display != Display::Inline) return false;
-        if (st.overflow != Overflow::Visible && !st.height.is_auto()) return true;
-        std::vector<const Node*> chs;
-        collect_flow_children(node, chs);
-        for (const Node* ch : chs) {
-            if (!ch->is_element()) continue;
-            const auto& cst = style_of(ch);
-            if (cst.display == Display::None) continue;
-            if (is_block_level(cst.display) || is_out_of_flow(cst) || cst.float_mode != FloatMode::None)
-                return true;
-            if (cst.display == Display::Contents || cst.display == Display::Inline) {
-                if (inline_has_block_descendant(ch, depth + 1)) return true;
+        if (st.display == Display::Inline) {
+            if (st.overflow != Overflow::Visible && !st.height.is_auto()) {
+                result = true;
+            } else {
+                std::vector<const Node*> chs;
+                collect_flow_children(node, chs);
+                for (const Node* ch : chs) {
+                    if (!ch->is_element()) continue;
+                    const auto& cst = style_of(ch);
+                    if (cst.display == Display::None) continue;
+                    if (is_block_level(cst.display) || is_out_of_flow(cst) || cst.float_mode != FloatMode::None) {
+                        result = true;
+                        break;
+                    }
+                    if (cst.display == Display::Contents || cst.display == Display::Inline) {
+                        if (inline_has_block_descendant(ch, depth + 1)) {
+                            result = true;
+                            break;
+                        }
+                    }
+                }
             }
         }
-        return false;
+        if (depth == 0) inline_blk_cache.emplace(node, result);
+        return result;
     }
 
     void get_svg_intrinsic(const Node* svg, float& out_w, float& out_h, bool* out_ratio_only = nullptr) const {
@@ -900,6 +933,14 @@ struct LayoutCtx {
     float compute_min_content_width(const Node* node, float max_w, int depth = 0) {
         if (!node || depth > 32) return 0.0f;
         max_w = std::max(0.0f, max_w);
+        const IntrKey ikey{node, static_cast<int>(std::round(max_w)), 0};
+        if (auto it = intr_cache.find(ikey); it != intr_cache.end()) return it->second;
+        float out_w = compute_min_content_width_uncached(node, max_w, depth);
+        intr_cache.emplace(ikey, out_w);
+        return out_w;
+    }
+
+    float compute_min_content_width_uncached(const Node* node, float max_w, int depth) {
         const auto& st = style_of(node);
         if (st.display == Display::None || st.visually_hidden) return 0.0f;
         float pad = std::max(0.0f, len(st.padding.left, max_w, st.font_size)) +
@@ -990,6 +1031,14 @@ struct LayoutCtx {
     float compute_intrinsic_width(const Node* node, float max_w, int depth = 0, bool unconstrained = false) {
         if (!node || depth > 32) return 0.0f;
         max_w = std::max(0.0f, max_w);
+        const IntrKey ikey{node, static_cast<int>(std::round(max_w)), unconstrained ? uint8_t(2) : uint8_t(1)};
+        if (auto it = intr_cache.find(ikey); it != intr_cache.end()) return it->second;
+        float out_w = compute_intrinsic_width_uncached(node, max_w, depth, unconstrained);
+        intr_cache.emplace(ikey, out_w);
+        return out_w;
+    }
+
+    float compute_intrinsic_width_uncached(const Node* node, float max_w, int depth, bool unconstrained) {
         const auto& st = style_of(node);
         if (st.display == Display::None || st.visually_hidden) return 0.0f;
         float pad = std::max(0.0f, len(st.padding.left, max_w, st.font_size)) +
@@ -1569,16 +1618,23 @@ struct LayoutCtx {
                 bool needs_forced = (content_h > 0.0f || ci.has_def_basis) &&
                                     (!ci.laid || std::fabs(target_h[i] - ci.laid->border_box.h) > 0.5f);
                 if (needs_forced) {
-                    ci.pending_abs.clear();
-                    ci.pending_fixed.clear();
-                    auto* saved_abs = cur_pending_abs;
-                    auto* saved_fix = cur_pending_fixed;
-                    cur_pending_abs = &ci.pending_abs;
-                    cur_pending_fixed = &ci.pending_fixed;
-                    ci.laid = layout_element_impl(ci.node, content_w, content_h, 0.0f, 0.0f,
-                                                  ci.shrink_x, -1.0f, nullptr, std::max(0.0f, target_h[i]));
-                    cur_pending_abs = saved_abs;
-                    cur_pending_fixed = saved_fix;
+                    if (ci.laid && ci.laid->children.empty() && target_h[i] >= ci.laid->border_box.h) {
+                        // Leaf box growing in column-flex: stretch border/content height in-place
+                        float delta = target_h[i] - ci.laid->border_box.h;
+                        ci.laid->border_box.h = target_h[i];
+                        ci.laid->content_box.h += delta;
+                    } else {
+                        ci.pending_abs.clear();
+                        ci.pending_fixed.clear();
+                        auto* saved_abs = cur_pending_abs;
+                        auto* saved_fix = cur_pending_fixed;
+                        cur_pending_abs = &ci.pending_abs;
+                        cur_pending_fixed = &ci.pending_fixed;
+                        ci.laid = layout_element_impl(ci.node, content_w, content_h, 0.0f, 0.0f,
+                                                      ci.shrink_x, -1.0f, nullptr, std::max(0.0f, target_h[i]));
+                        cur_pending_abs = saved_abs;
+                        cur_pending_fixed = saved_fix;
+                    }
                 } else if (!ci.laid) {
                     auto* saved_abs = cur_pending_abs;
                     auto* saved_fix = cur_pending_fixed;
@@ -3407,7 +3463,7 @@ std::unique_ptr<LayoutBox> compute_layout(const Document& doc,
                                           float viewport_h) {
     std::vector<PendingOof> root_pending_abs;
     std::vector<PendingOof> root_pending_fixed;
-    LayoutCtx ctx{styles, fonts, images, viewport_w, viewport_h, 16.0f, {}, {}, &root_pending_abs, &root_pending_fixed};
+    LayoutCtx ctx{styles, fonts, images, viewport_w, viewport_h, 16.0f, {}, {}, &root_pending_abs, &root_pending_fixed, {}, {}};
     Node* root_elem = doc.document_element();
     if (!root_elem) return nullptr;
 

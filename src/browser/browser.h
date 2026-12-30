@@ -119,6 +119,7 @@ public:
     bool user_scalable() const { return _user_scalable; }
     void sync_scroll_from_compositor(float sx, float sy, float zoom);
     void copy_page_display_list(DisplayList& out) const;
+    std::shared_ptr<const DisplayList> page_display_list_snapshot() const { return _page_dl_snap; }
 
     const DisplayList& display_list() const { return _dl; }
     const SoftwareRenderer& software_renderer() const { return _sw; }
@@ -239,6 +240,9 @@ private:
     ImageCache _images;
     std::unique_ptr<LayoutBox> _layout;
     DisplayList _dl;
+    std::shared_ptr<const DisplayList> _page_dl_snap;
+    bool _has_hover_rules = false;
+    std::vector<const Node*> _animated_nodes;
 
     std::unordered_set<uint32_t>    _executed_scripts;
     std::unordered_set<std::string> _seen_module_urls;

@@ -108,7 +108,12 @@ void AsyncBrowserHost::stop_load() {
 
 void AsyncBrowserHost::publish_snapshot(Browser& browser, bool loading, float progress, uint64_t nav_gen) {
     auto snap = std::make_shared<FrameSnapshot>();
-    browser.copy_page_display_list(snap->dl);
+    snap->dl = browser.page_display_list_snapshot();
+    if (!snap->dl) {
+        auto copy = std::make_shared<DisplayList>();
+        browser.copy_page_display_list(*copy);
+        snap->dl = std::move(copy);
+    }
     snap->content_w = browser.content_width();
     snap->content_h = browser.content_height();
     snap->layout_w = browser.layout_width();
@@ -145,7 +150,7 @@ void AsyncBrowserHost::engine_loop() {
         if (_quit.load(std::memory_order_acquire)) return;
         active_nav_gen = _cancel_gen.fetch_add(1, std::memory_order_acq_rel) + 1;
         auto snap = std::make_shared<FrameSnapshot>();
-        browser->copy_page_display_list(snap->dl);
+        snap->dl = browser->page_display_list_snapshot();
         snap->content_w = browser->content_width();
         snap->content_h = browser->content_height();
         snap->layout_w = browser->layout_width();
@@ -322,9 +327,9 @@ void AsyncBrowserHost::sync_snapshot_on_main() {
         _local_loading = _active_snap->loading;
         _local_progress = _active_snap->load_progress;
     }
-    if (_active_snap->dl.generation != _last_dl_gen) {
-        _last_dl_gen = _active_snap->dl.generation;
-        _compositor_dl = _active_snap->dl;
+    if (_active_snap->dl && _active_snap->dl->generation != _last_dl_gen) {
+        _last_dl_gen = _active_snap->dl->generation;
+        _compositor_dl = *_active_snap->dl;
     }
     clamp_scroll();
     _dirty_chrome = true;

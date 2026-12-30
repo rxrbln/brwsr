@@ -130,7 +130,8 @@ struct DomBridge {
     std::unordered_map<uint32_t, JSObject*> iframe_doc_wrappers;
     std::unordered_map<uint32_t, Node*>     iframe_root_to_el;
     std::unordered_map<uint32_t, Node*>     node_ptrs;
-    std::vector<EventListener> listeners;
+    std::unordered_map<uint32_t, std::vector<EventListener>> listeners_by_node;
+    std::unordered_map<std::string, uint32_t> listener_type_counts;
     std::unordered_map<uint32_t, std::unique_ptr<Node>> detached_nodes;
     std::unordered_map<uint32_t, std::string> crypto_nonces;
     std::unordered_map<uint32_t, std::unique_ptr<Canvas2D>> canvases;
@@ -1591,7 +1592,6 @@ JSVal wrap_node(DomBridge* b, Node* n) {
         }
     }
     JSObject* o = rt->newObject(0, proto);
-    o->flags |= GC_PIN;
     rt->setObjProp(o, rt->internProp("__brwsr_nid"), fromNum(static_cast<double>(n->id)));
     b->node_wrappers[n->id] = o;
     return fromPtr(TAG_OBJ, o);
@@ -1611,12 +1611,12 @@ void add_listener(DomBridge* br, JSRuntime* r, uint32_t nid, const JSVal* a, u32
             capture = isTruthy(a[2]);
         }
     }
-    for (const auto& l : br->listeners) {
-        if (l.node_id == nid && l.type == type && l.fn == a[1] && l.capture == capture) return;
+    auto& vec = br->listeners_by_node[nid];
+    for (const auto& l : vec) {
+        if (l.type == type && l.fn == a[1] && l.capture == capture) return;
     }
-    if (isTag(a[1], TAG_FUNC)) asPtr<JSClosure>(a[1])->flags |= GC_PIN;
-    else if (isTag(a[1], TAG_OBJ)) asPtr<JSObject>(a[1])->flags |= GC_PIN;
-    br->listeners.push_back({nid, std::move(type), a[1], once, capture});
+    br->listener_type_counts[type] += 1;
+    vec.push_back({nid, std::move(type), a[1], once, capture});
 }
 
 void remove_listener(DomBridge* br, JSRuntime* r, uint32_t nid, const JSVal* a, u32 argc) {
@@ -1627,9 +1627,15 @@ void remove_listener(DomBridge* br, JSRuntime* r, uint32_t nid, const JSVal* a, 
         if (isTag(a[2], TAG_OBJ) || isTag(a[2], TAG_FUNC)) capture = isTruthy(r->getProp(a[2], r->internProp("capture")));
         else capture = isTruthy(a[2]);
     }
-    for (auto it = br->listeners.begin(); it != br->listeners.end(); ++it) {
-        if (it->node_id == nid && it->type == type && it->fn == a[1] && it->capture == capture) {
-            br->listeners.erase(it);
+    auto mit = br->listeners_by_node.find(nid);
+    if (mit == br->listeners_by_node.end()) return;
+    auto& vec = mit->second;
+    for (auto it = vec.begin(); it != vec.end(); ++it) {
+        if (it->type == type && it->fn == a[1] && it->capture == capture) {
+            auto cit = br->listener_type_counts.find(it->type);
+            if (cit != br->listener_type_counts.end() && cit->second > 0) --cit->second;
+            vec.erase(it);
+            if (vec.empty()) br->listeners_by_node.erase(mit);
             return;
         }
     }
@@ -1717,8 +1723,10 @@ void report_uncaught_error(JSRuntime& rt, JSVal err_val) {
     // Dispatch 'error' event to window addEventListener('error', ...) listeners
     if (!br->detached) {
         std::vector<JSVal> fns;
-        for (const auto& l : br->listeners) {
-            if (l.node_id == kWinNodeId && l.type == "error") fns.push_back(l.fn);
+        if (auto mit = br->listeners_by_node.find(kWinNodeId); mit != br->listeners_by_node.end()) {
+            for (const auto& l : mit->second) {
+                if (l.type == "error") fns.push_back(l.fn);
+            }
         }
         if (!fns.empty()) {
             GcFrame gf_fns{rt.gcTop, fns.data(), fns.size()};
@@ -1898,7 +1906,41 @@ bool dispatch_event_internal(DomBridge* b, uint32_t start_nid, JSVal ev_val, boo
     u32 pid_stop_prop = rt->internProp("__stopProp");
     u32 pid_stop_imm = rt->internProp("__stopImm");
     u32 pid_cpath = rt->internProp("__composedPath");
-    u32 pid_idl = rt->internProp("on" + ev_type);
+    std::string on_attr_name = "on" + ev_type;
+    u32 pid_idl = rt->internProp(on_attr_name);
+
+    // Fast path: if zero addEventListener handlers exist for ev_type AND no node on the
+    // path has an inline on<type> attribute or IDL handler, skip composedPath & traversal.
+    bool has_any_listener = false;
+    if (auto cit = b->listener_type_counts.find(ev_type); cit != b->listener_type_counts.end() && cit->second > 0) {
+        has_any_listener = true;
+    } else {
+        for (uint32_t pnid : path) {
+            if (pnid == kWinNodeId) {
+                if (isTag(rt->getProp(rt->globalThisVal, pid_idl), TAG_FUNC)) {
+                    has_any_listener = true; break;
+                }
+                if (b->doc) {
+                    if (Node* bd = b->doc->body(); bd && bd->is_element() && bd->has_attr(on_attr_name)) {
+                        has_any_listener = true; break;
+                    }
+                }
+            } else if (pnid == kDocNodeId) {
+                if (b->doc_obj && isTag(rt->getProp(fromPtr(TAG_OBJ, b->doc_obj), pid_idl), TAG_FUNC)) {
+                    has_any_listener = true; break;
+                }
+            } else {
+                if (auto wit = b->node_wrappers.find(pnid); wit != b->node_wrappers.end() && wit->second &&
+                    isTag(rt->getProp(fromPtr(TAG_OBJ, wit->second), pid_idl), TAG_FUNC)) {
+                    has_any_listener = true; break;
+                }
+                if (Node* nd = find_node(b, pnid); nd && nd->is_element() && nd->has_attr(on_attr_name)) {
+                    has_any_listener = true; break;
+                }
+            }
+        }
+    }
+    if (!has_any_listener) return false;
 
     // Build Event.prototype.composedPath() snapshot for the duration of dispatch (DOM §2.2)
     JSArray* cpath_arr = rt->newArray(static_cast<u32>(path.size()));
@@ -1921,17 +1963,23 @@ bool dispatch_event_internal(DomBridge* b, uint32_t start_nid, JSVal ev_val, boo
     auto invoke_at = [&](uint32_t nid, int phase) -> bool {
         // phase: 1=capture, 2=target, 3=bubble
         std::vector<JSVal> fns;
-        for (size_t i = 0; i < b->listeners.size();) {
-            const auto& l = b->listeners[i];
-            bool match_phase = (phase == 2) || (phase == 1 && l.capture) || (phase == 3 && !l.capture);
-            if (l.node_id == nid && l.type == ev_type && match_phase) {
-                fns.push_back(l.fn);
-                if (l.once) {
-                    b->listeners.erase(b->listeners.begin() + static_cast<ptrdiff_t>(i));
-                    continue;
+        if (auto mit = b->listeners_by_node.find(nid); mit != b->listeners_by_node.end()) {
+            auto& vec = mit->second;
+            for (size_t i = 0; i < vec.size();) {
+                const auto& l = vec[i];
+                bool match_phase = (phase == 2) || (phase == 1 && l.capture) || (phase == 3 && !l.capture);
+                if (l.type == ev_type && match_phase) {
+                    fns.push_back(l.fn);
+                    if (l.once) {
+                        auto cit = b->listener_type_counts.find(l.type);
+                        if (cit != b->listener_type_counts.end() && cit->second > 0) --cit->second;
+                        vec.erase(vec.begin() + static_cast<ptrdiff_t>(i));
+                        continue;
+                    }
                 }
+                ++i;
             }
-            ++i;
+            if (vec.empty()) b->listeners_by_node.erase(mit);
         }
 
         JSVal local_roots[3] = { JS_NULL, JS_UNDEF, JS_UNDEF }; // this_val, idl_fn, attr_hfn
@@ -15964,8 +16012,8 @@ void mark_dom_bridge_roots(JSRuntime* rt, void* userdata) {
     for (const auto& kv : b->iframe_doc_wrappers) {
         if (kv.second) rt->markObj(kv.second);
     }
-    for (const auto& l : b->listeners) {
-        rt->markVal(l.fn);
+    for (const auto& kv : b->listeners_by_node) {
+        for (const auto& l : kv.second) rt->markVal(l.fn);
     }
 }
 
