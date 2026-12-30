@@ -14,6 +14,50 @@ namespace brwsr {
 
 namespace {
 
+// WebAssembly implementation limits to prevent OOM aborts under -fno-exceptions
+constexpr uint32_t kMaxWasmTypes        = 1000000u;
+constexpr uint32_t kMaxWasmTypeArity    = 1000u;
+constexpr uint32_t kMaxWasmImports      = 100000u;
+constexpr uint32_t kMaxWasmFuncs        = 1000000u;
+constexpr uint32_t kMaxWasmTables       = 100u;
+constexpr uint32_t kMaxWasmMemories     = 100u;
+constexpr uint32_t kMaxWasmGlobals      = 1000000u;
+constexpr uint32_t kMaxWasmExports      = 1000000u;
+constexpr uint32_t kMaxWasmElemSegs     = 100000u;
+constexpr uint32_t kMaxWasmDataSegs     = 100000u;
+constexpr uint32_t kMaxWasmLocals       = 50000u;
+constexpr uint32_t kMaxWasmTableElems   = 10000000u;
+constexpr uint32_t kMaxWasmBrTable      = 1000000u;
+constexpr uint32_t kMaxWasmInitMemPages = 16384u; // 1 GiB cap on initial linear memory
+constexpr uint64_t kMaxWasmExecFuel     = 2000000ULL;
+
+struct WasmFuelState {
+    uint64_t steps_remaining = kMaxWasmExecFuel;
+    uint32_t batch = 0;
+    bool active = false;
+};
+
+#ifdef BRWSR_KRNL
+static WasmFuelState g_wasm_fuel;
+#else
+static thread_local WasmFuelState g_wasm_fuel;
+#endif
+
+struct ScopedWasmFuel {
+    WasmFuelState saved;
+    bool pushed = false;
+    explicit ScopedWasmFuel(int depth) {
+        if (depth == 0 || !g_wasm_fuel.active) {
+            saved = g_wasm_fuel;
+            g_wasm_fuel = WasmFuelState{kMaxWasmExecFuel, 0u, true};
+            pushed = true;
+        }
+    }
+    ~ScopedWasmFuel() {
+        if (pushed) g_wasm_fuel = saved;
+    }
+};
+
 struct BinReader {
     const uint8_t* data = nullptr;
     size_t len = 0;
@@ -169,7 +213,7 @@ bool skip_immediates(BinReader& r, uint8_t op) {
         case 0x0C: case 0x0D: case 0x10: return r.rd_u32_leb(u); // br, br_if, call
         case 0x0E: { // br_table
             uint32_t cnt = 0;
-            if (!r.rd_u32_leb(cnt)) return false;
+            if (!r.rd_u32_leb(cnt) || cnt > kMaxWasmBrTable || cnt >= r.rem()) return false;
             for (uint32_t k = 0; k <= cnt; ++k) if (!r.rd_u32_leb(u)) return false;
             return true;
         }
@@ -225,8 +269,9 @@ uint64_t popcnt64(uint64_t x) { return static_cast<uint64_t>(__builtin_popcountl
 
 int32_t WasmMemory::grow(uint32_t delta) {
     uint32_t cur = pages();
-    if (delta > max_pages || cur + delta > max_pages || cur + delta > kSpecMaxPages) return -1;
-    const uint64_t new_bytes = static_cast<uint64_t>(cur + delta) * static_cast<uint64_t>(kPageSize);
+    const uint64_t next_pages = static_cast<uint64_t>(cur) + static_cast<uint64_t>(delta);
+    if (next_pages > static_cast<uint64_t>(max_pages) || next_pages > static_cast<uint64_t>(kSpecMaxPages)) return -1;
+    const uint64_t new_bytes = next_pages * static_cast<uint64_t>(kPageSize);
     if (new_bytes > static_cast<uint64_t>(SIZE_MAX)) return -1;
     data.resize(static_cast<size_t>(new_bytes), 0);
     return static_cast<int32_t>(cur);
@@ -266,17 +311,20 @@ bool wasm_parse_module(const uint8_t* data, size_t len, WasmModule& out, std::st
         switch (sec_id) {
             case 1: { // Type section
                 uint32_t count = 0;
-                if (!sr.rd_u32_leb(count)) return fail("Bad type count");
+                if (!sr.rd_u32_leb(count) || count > kMaxWasmTypes || count > sr.rem())
+                    return fail("Bad type count");
                 out.types.resize(count);
                 for (uint32_t i = 0; i < count; ++i) {
                     uint8_t form = 0;
                     if (!sr.rd_u8(form) || form != 0x60) return fail("Invalid func type tag");
                     uint32_t np = 0, nr = 0;
-                    if (!sr.rd_u32_leb(np)) return fail("Bad param count");
+                    if (!sr.rd_u32_leb(np) || np > kMaxWasmTypeArity || np > sr.rem())
+                        return fail("Bad param count");
                     out.types[i].params.resize(np);
                     for (uint32_t j = 0; j < np; ++j)
                         if (!sr.rd_valtype(out.types[i].params[j])) return fail("Bad param type");
-                    if (!sr.rd_u32_leb(nr)) return fail("Bad result count");
+                    if (!sr.rd_u32_leb(nr) || nr > kMaxWasmTypeArity || nr > sr.rem())
+                        return fail("Bad result count");
                     out.types[i].results.resize(nr);
                     for (uint32_t j = 0; j < nr; ++j)
                         if (!sr.rd_valtype(out.types[i].results[j])) return fail("Bad result type");
@@ -285,23 +333,28 @@ bool wasm_parse_module(const uint8_t* data, size_t len, WasmModule& out, std::st
             }
             case 2: { // Import section
                 uint32_t count = 0;
-                if (!sr.rd_u32_leb(count)) return fail("Bad import count");
+                if (!sr.rd_u32_leb(count) || count > kMaxWasmImports || count > sr.rem())
+                    return fail("Bad import count");
+                out.imports.reserve(count);
                 for (uint32_t i = 0; i < count; ++i) {
                     WasmImport imp;
                     if (!sr.rd_str(imp.module) || !sr.rd_str(imp.name) || !sr.rd_u8(imp.kind))
                         return fail("Bad import entry");
                     if (imp.kind == 0) {
-                        if (!sr.rd_u32_leb(imp.type_idx)) return fail("Bad import func type");
+                        if (!sr.rd_u32_leb(imp.type_idx) || imp.type_idx >= out.types.size())
+                            return fail("Bad import func type");
                     } else if (imp.kind == 1) {
                         uint8_t et = 0;
                         uint32_t mn = 0, mx = 0;
-                        if (!sr.rd_u8(et) || !sr.rd_limits(mn, mx)) return fail("Bad import table");
+                        if (!sr.rd_u8(et) || !sr.rd_limits(mn, mx) || mn > kMaxWasmTableElems || mn > mx)
+                            return fail("Bad import table");
                     } else if (imp.kind == 2) {
                         uint32_t mn = 0, mx = 0;
-                        if (!sr.rd_limits(mn, mx)) return fail("Bad import mem");
+                        if (!sr.rd_limits(mn, mx) || mn > WasmMemory::kSpecMaxPages || mn > mx)
+                            return fail("Bad import mem");
                         out.has_memory = true;
                         out.mem_initial_pages = mn;
-                        out.mem_max_pages = mx;
+                        out.mem_max_pages = std::min(mx, WasmMemory::kSpecMaxPages);
                     } else if (imp.kind == 3) {
                         WasmValType vt;
                         uint8_t mut = 0;
@@ -315,7 +368,8 @@ bool wasm_parse_module(const uint8_t* data, size_t len, WasmModule& out, std::st
             }
             case 3: { // Function section
                 uint32_t count = 0;
-                if (!sr.rd_u32_leb(count)) return fail("Bad func section count");
+                if (!sr.rd_u32_leb(count) || count > kMaxWasmFuncs || count > sr.rem())
+                    return fail("Bad func section count");
                 out.func_type_indices.resize(count);
                 for (uint32_t i = 0; i < count; ++i) {
                     if (!sr.rd_u32_leb(out.func_type_indices[i]) ||
@@ -326,32 +380,38 @@ bool wasm_parse_module(const uint8_t* data, size_t len, WasmModule& out, std::st
             }
             case 4: { // Table section
                 uint32_t count = 0;
-                if (!sr.rd_u32_leb(count)) return fail("Bad table count");
+                if (!sr.rd_u32_leb(count) || count > kMaxWasmTables || count > sr.rem())
+                    return fail("Bad table count");
                 for (uint32_t i = 0; i < count; ++i) {
                     uint8_t elem_type = 0;
                     uint32_t mn = 0, mx = 0;
-                    if (!sr.rd_u8(elem_type) || !sr.rd_limits(mn, mx)) return fail("Bad table entry");
+                    if (!sr.rd_u8(elem_type) || !sr.rd_limits(mn, mx) || mn > kMaxWasmTableElems || mn > mx)
+                        return fail("Bad table entry");
                     if (i == 0) out.table_initial = mn;
                 }
                 break;
             }
             case 5: { // Memory section
                 uint32_t count = 0;
-                if (!sr.rd_u32_leb(count)) return fail("Bad memory count");
+                if (!sr.rd_u32_leb(count) || count > kMaxWasmMemories || count > sr.rem())
+                    return fail("Bad memory count");
                 for (uint32_t i = 0; i < count; ++i) {
                     uint32_t mn = 0, mx = 0;
-                    if (!sr.rd_limits(mn, mx)) return fail("Bad memory limits");
+                    if (!sr.rd_limits(mn, mx) || mn > WasmMemory::kSpecMaxPages || mn > mx)
+                        return fail("Bad memory limits");
                     if (i == 0) {
                         out.has_memory = true;
                         out.mem_initial_pages = mn;
-                        out.mem_max_pages = mx;
+                        out.mem_max_pages = std::min(mx, WasmMemory::kSpecMaxPages);
                     }
                 }
                 break;
             }
             case 6: { // Global section
                 uint32_t count = 0;
-                if (!sr.rd_u32_leb(count)) return fail("Bad global count");
+                if (!sr.rd_u32_leb(count) || count > kMaxWasmGlobals || count > sr.rem())
+                    return fail("Bad global count");
+                out.globals.reserve(count);
                 for (uint32_t i = 0; i < count; ++i) {
                     WasmGlobalDef g;
                     uint8_t mut = 0;
@@ -364,7 +424,9 @@ bool wasm_parse_module(const uint8_t* data, size_t len, WasmModule& out, std::st
             }
             case 7: { // Export section
                 uint32_t count = 0;
-                if (!sr.rd_u32_leb(count)) return fail("Bad export count");
+                if (!sr.rd_u32_leb(count) || count > kMaxWasmExports || count > sr.rem())
+                    return fail("Bad export count");
+                out.exports.reserve(count);
                 for (uint32_t i = 0; i < count; ++i) {
                     WasmExport ex;
                     if (!sr.rd_str(ex.name) || !sr.rd_u8(ex.kind) || !sr.rd_u32_leb(ex.index))
@@ -381,11 +443,14 @@ bool wasm_parse_module(const uint8_t* data, size_t len, WasmModule& out, std::st
             }
             case 9: { // Element section
                 uint32_t count = 0;
-                if (!sr.rd_u32_leb(count)) return fail("Bad element count");
+                if (!sr.rd_u32_leb(count) || count > kMaxWasmElemSegs || count > sr.rem())
+                    return fail("Bad element count");
+                out.elem_segs.reserve(count);
                 for (uint32_t i = 0; i < count; ++i) {
                     uint32_t tbl = 0, nf = 0;
                     WasmVal off;
-                    if (!sr.rd_u32_leb(tbl) || !sr.rd_const_expr(off) || !sr.rd_u32_leb(nf))
+                    if (!sr.rd_u32_leb(tbl) || !sr.rd_const_expr(off) || !sr.rd_u32_leb(nf) ||
+                        nf > kMaxWasmTableElems || nf > sr.rem())
                         return fail("Bad element segment");
                     WasmElemSeg seg;
                     seg.offset = static_cast<uint32_t>(off.u.i32);
@@ -398,7 +463,7 @@ bool wasm_parse_module(const uint8_t* data, size_t len, WasmModule& out, std::st
             }
             case 10: { // Code section
                 uint32_t count = 0;
-                if (!sr.rd_u32_leb(count) || count != out.func_type_indices.size())
+                if (!sr.rd_u32_leb(count) || count > kMaxWasmFuncs || count != out.func_type_indices.size())
                     return fail("Code count mismatch");
                 out.funcs.resize(count);
                 for (uint32_t i = 0; i < count; ++i) {
@@ -409,13 +474,16 @@ bool wasm_parse_module(const uint8_t* data, size_t len, WasmModule& out, std::st
                     WasmFuncBody& fb = out.funcs[i];
                     fb.type_idx = out.func_type_indices[i];
                     uint32_t ng = 0;
-                    if (!br.rd_u32_leb(ng)) return fail("Bad local decl count");
+                    if (!br.rd_u32_leb(ng) || ng > kMaxWasmLocals || ng > br.rem())
+                        return fail("Bad local decl count");
+                    uint32_t total_locals = 0;
                     for (uint32_t g = 0; g < ng; ++g) {
                         uint32_t n = 0;
                         WasmValType vt;
-                        if (!br.rd_u32_leb(n) || !br.rd_valtype(vt) || n > 65536u)
+                        if (!br.rd_u32_leb(n) || !br.rd_valtype(vt) || n > kMaxWasmLocals - total_locals)
                             return fail("Bad local decl");
-                        for (uint32_t k = 0; k < n; ++k) fb.locals.push_back(vt);
+                        total_locals += n;
+                        fb.locals.insert(fb.locals.end(), n, vt);
                     }
                     fb.code.assign(br.data + br.pos, br.data + br.len);
                     build_block_targets(fb);
@@ -424,7 +492,9 @@ bool wasm_parse_module(const uint8_t* data, size_t len, WasmModule& out, std::st
             }
             case 11: { // Data section (Wasm 1.0 active + Wasm 2.0 passive/multi-memory segments)
                 uint32_t count = 0;
-                if (!sr.rd_u32_leb(count)) return fail("Bad data segment count");
+                if (!sr.rd_u32_leb(count) || count > kMaxWasmDataSegs || count > sr.rem())
+                    return fail("Bad data segment count");
+                out.data_segs.reserve(count);
                 for (uint32_t i = 0; i < count; ++i) {
                     uint32_t flags = 0, blen = 0;
                     if (!sr.rd_u32_leb(flags)) return fail("Bad data segment flags");
@@ -488,30 +558,43 @@ bool WasmInstance::instantiate(std::shared_ptr<WasmModule> mod,
     if (external_mem) {
         _mem = std::move(external_mem);
     } else if (_mod->has_memory) {
+        if (_mod->mem_initial_pages > kMaxWasmInitMemPages ||
+            static_cast<uint64_t>(_mod->mem_initial_pages) * static_cast<uint64_t>(WasmMemory::kPageSize) >
+                static_cast<uint64_t>(SIZE_MAX)) {
+            if (out_error) *out_error = "Wasm initial memory exceeds limit";
+            return false;
+        }
         _mem = std::make_shared<WasmMemory>(_mod->mem_initial_pages, _mod->mem_max_pages);
     } else {
         _mem = std::make_shared<WasmMemory>(0, 256);
     }
 
     for (const auto& seg : _mod->data_segs) {
-        if (static_cast<uint64_t>(seg.offset) + static_cast<uint64_t>(seg.bytes.size()) >
-            static_cast<uint64_t>(_mem->data.size())) {
+        const uint64_t end = static_cast<uint64_t>(seg.offset) + static_cast<uint64_t>(seg.bytes.size());
+        if (end > static_cast<uint64_t>(_mem->data.size())) {
             if (out_error) *out_error = "Wasm data segment out of bounds";
             return false;
         }
         if (!seg.bytes.empty())
-            std::memcpy(_mem->data.data() + seg.offset, seg.bytes.data(), seg.bytes.size());
+            std::memcpy(_mem->data.data() + static_cast<size_t>(seg.offset), seg.bytes.data(), seg.bytes.size());
     }
 
     _globals.clear();
     for (const auto& g : _mod->globals) _globals.push_back(g.init);
 
+    if (_mod->table_initial > kMaxWasmTableElems) {
+        if (out_error) *out_error = "Wasm table exceeds limit";
+        return false;
+    }
     _table.assign(_mod->table_initial, UINT32_MAX);
     for (const auto& seg : _mod->elem_segs) {
-        if (seg.offset + seg.func_indices.size() > _table.size())
-            _table.resize(seg.offset + seg.func_indices.size(), UINT32_MAX);
+        const uint64_t end = static_cast<uint64_t>(seg.offset) + static_cast<uint64_t>(seg.func_indices.size());
+        if (end > static_cast<uint64_t>(_table.size())) {
+            if (out_error) *out_error = "Wasm element segment out of bounds";
+            return false;
+        }
         for (size_t i = 0; i < seg.func_indices.size(); ++i)
-            _table[seg.offset + i] = seg.func_indices[i];
+            _table[static_cast<size_t>(seg.offset) + i] = seg.func_indices[i];
     }
 
     if (_mod->start_func >= 0) {
@@ -631,9 +714,17 @@ bool WasmInstance::exec_func(uint32_t func_idx, const std::vector<WasmVal>& args
         return true;
     };
 
-    size_t step_budget = 2000000;
+    ScopedWasmFuel fuel_scope(depth);
+    WasmFuelState* fuel = &g_wasm_fuel;
+
     while (!r.eof()) {
-        if (--step_budget == 0) { err = "Wasm execution step limit exceeded"; return false; }
+        if ((++fuel->batch & 4095u) == 0u) {
+            if (fuel->steps_remaining <= 4096u) {
+                err = "Wasm execution step limit exceeded";
+                return false;
+            }
+            fuel->steps_remaining -= 4096u;
+        }
         uint8_t op = 0;
         if (!r.rd_u8(op)) break;
 
@@ -696,7 +787,10 @@ bool WasmInstance::exec_func(uint32_t func_idx, const std::vector<WasmVal>& args
             }
             case 0x0E: { // br_table
                 uint32_t cnt = 0;
-                if (!r.rd_u32_leb(cnt) || cnt > 65536u) { err = "Invalid br_table count"; return false; }
+                if (!r.rd_u32_leb(cnt) || cnt > kMaxWasmBrTable || cnt >= r.rem()) {
+                    err = "Invalid br_table count";
+                    return false;
+                }
                 std::vector<uint32_t> tbl(static_cast<size_t>(cnt) + 1u);
                 for (uint32_t i = 0; i <= cnt; ++i) if (!r.rd_u32_leb(tbl[i])) return false;
                 WASM_POP(iv);
@@ -711,6 +805,8 @@ bool WasmInstance::exec_func(uint32_t func_idx, const std::vector<WasmVal>& args
                 break;
             }
             case 0x10: { // call
+                if (fuel->steps_remaining == 0u) { err = "Wasm execution step limit exceeded"; return false; }
+                --fuel->steps_remaining;
                 uint32_t fidx = 0;
                 if (!r.rd_u32_leb(fidx)) return false;
                 uint32_t tidx = 0;
@@ -735,6 +831,8 @@ bool WasmInstance::exec_func(uint32_t func_idx, const std::vector<WasmVal>& args
                 break;
             }
             case 0x11: { // call_indirect
+                if (fuel->steps_remaining == 0u) { err = "Wasm execution step limit exceeded"; return false; }
+                --fuel->steps_remaining;
                 uint32_t tidx = 0;
                 uint8_t tbl = 0;
                 if (!r.rd_u32_leb(tidx) || !r.rd_u8(tbl) || tidx >= _mod->types.size()) return false;

@@ -142,8 +142,15 @@ Node::~Node() {
             work.push_back(std::move(ch));
         }
         n.children.clear();
-        if (n.template_content) work.push_back(std::move(n.template_content));
-        if (n.shadow_root) work.push_back(std::move(n.shadow_root));
+        if (n.template_content) {
+            n.template_content->parent = n.template_content->prev_sibling = n.template_content->next_sibling = nullptr;
+            work.push_back(std::move(n.template_content));
+        }
+        if (n.shadow_root) {
+            n.shadow_root->shadow_host = nullptr;
+            n.shadow_root->parent = n.shadow_root->prev_sibling = n.shadow_root->next_sibling = nullptr;
+            work.push_back(std::move(n.shadow_root));
+        }
     };
     take(*this);
     while (!work.empty()) {

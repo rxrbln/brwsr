@@ -82,6 +82,8 @@ public:
     using ClipboardReadHandler = std::function<bool(std::string& out_text)>;
     using ClipboardWriteHandler = std::function<bool(std::string_view text)>;
     using FullscreenHandler = std::function<bool(Node* target, bool enter)>;
+    using CookieGetterHandler = std::function<std::string(const std::string& url)>;
+    using CookieSetterHandler = std::function<void(const std::string& url, const std::string& cookie)>;
 
     JsEngine();
     ~JsEngine();
@@ -112,6 +114,7 @@ public:
     void set_clipboard_read_handler(ClipboardReadHandler fn);
     void set_clipboard_write_handler(ClipboardWriteHandler fn);
     void set_fullscreen_handler(FullscreenHandler fn);
+    void set_cookie_handlers(CookieGetterHandler getter, CookieSetterHandler setter);
     void attach(Document* doc, const std::string& url, int viewport_w, int viewport_h,
                 float dpr = 1.0f, bool coarse_pointer = false,
                 std::shared_ptr<FontEngine> shared_fonts = nullptr);

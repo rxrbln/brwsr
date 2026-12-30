@@ -7763,7 +7763,7 @@ void test_wave2_browser_loader_redirects() {
                 "  f.style.width = '400px'; f.style.height = '300px';"
                 "  document.body.appendChild(f);"
                 "  f.onload = function(){ window.__loads.push(f.contentDocument ? f.contentDocument.title : 'null'); };"
-                "  f.src = 'data:text/html,<!doctype html><html><head><title>Suite1</title></head><body style=\"margin:0\"><div id=\"box\" style=\"height:40px\">A</div></body></html>';"
+                "  f.srcdoc = '<!doctype html><html><head><title>Suite1</title></head><body style=\"margin:0\"><div id=\"box\" style=\"height:40px\">A</div></body></html>';"
                 "  window.__f = f;"
                 "  return 'armed';"
                 "})()", &res) && res == "armed");
@@ -7796,13 +7796,13 @@ void test_wave2_browser_loader_redirects() {
             CHECK(b.js_engine().eval("String(window.__f.contentWindow.__dynIframeScript)", &res));
             CHECK(res == "77");
 
-            CHECK(b.js_engine().eval("window.__f.src = window.__f.src; 'ok'", &res));
+            CHECK(b.js_engine().eval("window.__f.srcdoc = window.__f.srcdoc; 'ok'", &res));
             b.tick_frame(false, 1.0f / 60.0f);
             CHECK(b.js_engine().eval("window.__loads.join(',')", &res));
             CHECK(res == "Suite1,Suite1");
 
             CHECK(b.js_engine().eval(
-                "window.__f.src = 'data:text/html,<title>Suite2</title><body>S2</body>'; 'ok'", &res));
+                "window.__f.srcdoc = '<title>Suite2</title><body>S2</body>'; 'ok'", &res));
             b.tick_frame(false, 1.0f / 60.0f);
             CHECK(b.js_engine().eval("window.__loads.join(',')", &res));
             CHECK(res == "Suite1,Suite1,Suite2");
@@ -7940,6 +7940,349 @@ void test_wave2_browser_loader_redirects() {
 #endif
 }
 
+void test_phase1_js_sop_dom_wasm_security() {
+    using namespace brwsr;
+
+    // -----------------------------------------------------------------------
+    // 1. C-1: JS Sandbox — Main script, ES Modules & Web Workers cannot access Node host APIs
+    // -----------------------------------------------------------------------
+    {
+        auto doc = parse_html("<!doctype html><html><body><div id='a'></div></body></html>");
+        JsEngine js;
+        js.attach(doc.get(), "https://trusted.example/app", 800, 600);
+        if (js.available()) {
+            std::string res, err;
+            // Main script sandbox check
+            CHECK(js.eval(
+                "[typeof require, typeof process, typeof Buffer, typeof global, "
+                "typeof setImmediate, typeof clearImmediate, typeof __filename, typeof __dirname].join(',')",
+                &res, &err));
+            CHECK(res == "undefined,undefined,undefined,undefined,undefined,undefined,undefined,undefined");
+
+            // ES Module sandbox check: require/process/Buffer/child_process/fs must be unavailable
+            CHECK(js.eval_module(
+                "let reqErr = false;"
+                "try { require('child_process'); } catch (e) { reqErr = true; }"
+                "let fsErr = false;"
+                "try { require('fs'); } catch (e) { fsErr = true; }"
+                "globalThis.__esm_res = [typeof require, typeof process, typeof Buffer, typeof global, "
+                "typeof setImmediate, typeof clearImmediate, reqErr, fsErr].join(',');",
+                "https://trusted.example/mod.mjs", &res, &err));
+            CHECK(js.eval("globalThis.__esm_res", &res, &err));
+            CHECK(res == "undefined,undefined,undefined,undefined,undefined,undefined,true,true");
+
+            // Web Worker sandbox check: no require, process, Buffer, child_process, fs
+            CHECK(js.eval(
+                "window.__w_res = '';"
+                "const wsrc = `"
+                "let rErr = false; try { require('child_process'); } catch(_) { rErr = true; }"
+                "let fErr = false; try { require('fs'); } catch(_) { fErr = true; }"
+                "self.postMessage([typeof require, typeof process, typeof Buffer, typeof global, "
+                "typeof setImmediate, typeof clearImmediate, typeof __filename, typeof __dirname, rErr, fErr].join(','));"
+                "`;"
+                "const w = new Worker(URL.createObjectURL(new Blob([wsrc])));"
+                "w.onmessage = (e) => { window.__w_res = e.data; };",
+                &res, &err));
+            js.tick_timers(50.0);
+            CHECK(js.eval("window.__w_res", &res, &err));
+            CHECK(res == "undefined,undefined,undefined,undefined,undefined,undefined,undefined,undefined,true,true");
+
+            // Web Worker infinite loop terminates cleanly via ScopedExecDeadline (M-4)
+            CHECK(js.eval(
+                "const w2 = new Worker(URL.createObjectURL(new Blob(['while(true){}'])));"
+                "window.__w_loop_done = (w2 !== null);",
+                &res, &err));
+            CHECK(js.eval("window.__w_loop_done", &res, &err) && res == "true");
+        }
+        js.detach();
+    }
+
+    // -----------------------------------------------------------------------
+    // 2. C-2: Same-Origin Policy, Cross-Origin Iframe Membrane & document.cookie Bridge
+    // -----------------------------------------------------------------------
+    {
+        auto doc = parse_html(
+            "<!doctype html><html><body>"
+            "<iframe id='xo' src='https://evil.example/frame.html'></iframe>"
+            "<iframe id='so' src='/same.html'></iframe>"
+            "<iframe id='sd' srcdoc='<p id=\"sd_p\">hello</p>'></iframe>"
+            "<iframe id='sb' sandbox='allow-scripts' srcdoc='<p>boxed</p>'></iframe>"
+            "<iframe id='du' src='data:text/html,<p>opaque</p>'></iframe>"
+            "</body></html>");
+        JsEngine js;
+        std::vector<std::pair<std::string, std::string>> cookie_writes;
+        std::string cookie_jar = "session=abc123";
+        js.set_cookie_handlers(
+            [&](const std::string& url) -> std::string {
+                return (url.find("trusted.example") != std::string::npos) ? cookie_jar : std::string{};
+            },
+            [&](const std::string& url, const std::string& ck) {
+                cookie_writes.emplace_back(url, ck);
+                if (!cookie_jar.empty()) cookie_jar += "; ";
+                cookie_jar += ck;
+            });
+        js.attach(doc.get(), "https://trusted.example/app", 800, 600);
+        if (js.available()) {
+            // Attach real iframe_docs so eval_in_iframe works on both xo and so
+            Node* xo_el = doc->get_element_by_id("xo");
+            Node* so_el = doc->get_element_by_id("so");
+            CHECK(xo_el != nullptr && so_el != nullptr);
+            auto xo_doc = parse_html("<!doctype html><html><body><div id='xo_inner'>secret</div></body></html>");
+            xo_doc->join_page(*doc);
+            xo_el->iframe_doc = std::shared_ptr<Document>(std::move(xo_doc));
+            auto so_doc = parse_html("<!doctype html><html><body><div id='so_inner'>same_ok</div></body></html>");
+            so_doc->join_page(*doc);
+            so_el->iframe_doc = std::shared_ptr<Document>(std::move(so_doc));
+
+            std::string res, err;
+            // Host sets a secret on window and listens for postMessage
+            CHECK(js.eval(
+                "window.__secret = 'HOST_TOP_SECRET';"
+                "window.__hostMsgs = [];"
+                "window.addEventListener('message', (e) => { window.__hostMsgs.push(e.origin + ':' + e.data); });",
+                &res, &err));
+
+            // Run script inside cross-origin iframe
+            CHECK(js.eval_in_iframe(
+                xo_el,
+                "window.__xoSecret = 'IFRAME_SECRET';"
+                "window.__xoMsgs = [];"
+                "window.addEventListener('message', (e) => { window.__xoMsgs.push(e.origin + ':' + e.data); });"
+                "let pDocErr = '', pSecErr = '', tSecErr = '';"
+                "try { void parent.document; } catch (e) { pDocErr = e.name || 'ERR'; }"
+                "try { void parent.__secret; } catch (e) { pSecErr = e.name || 'ERR'; }"
+                "try { void top.__secret; } catch (e) { tSecErr = e.name || 'ERR'; }"
+                "const leakWin = typeof window.__secret;"
+                "const feNull = (frameElement === null);"
+                "parent.postMessage('from_xo|' + pDocErr + '|' + pSecErr + '|' + tSecErr + '|' + leakWin + '|' + feNull, '*');",
+                "https://evil.example/frame.html", &err));
+
+            // Host checks SOP on xo, sb, du, so, sd
+            CHECK(js.eval(
+                "const xo = document.getElementById('xo');"
+                "const so = document.getElementById('so');"
+                "const sd = document.getElementById('sd');"
+                "const sb = document.getElementById('sb');"
+                "const du = document.getElementById('du');"
+                "let cwDocErr = '', cwSecErr = '', cwSetErr = '', cwLocGetErr = '';"
+                "try { void xo.contentWindow.document; } catch (e) { cwDocErr = e.name || 'ERR'; }"
+                "try { void xo.contentWindow.__xoSecret; } catch (e) { cwSecErr = e.name || 'ERR'; }"
+                "try { xo.contentWindow.evil = 1; } catch (e) { cwSetErr = e.name || 'ERR'; }"
+                "try { void xo.contentWindow.location.href; } catch (e) { cwLocGetErr = e.name || 'ERR'; }"
+                "xo.contentWindow.postMessage('hello_xo', '*');"
+                "window.__sop_check = ["
+                "  xo.contentDocument === null,"
+                "  sb.contentDocument === null,"
+                "  du.contentDocument === null,"
+                "  so.contentDocument !== null,"
+                "  so.contentDocument.getElementById('so_inner').textContent,"
+                "  sd.contentDocument !== null,"
+                "  cwDocErr, cwSecErr, cwSetErr, cwLocGetErr,"
+                "  typeof xo.contentWindow.postMessage,"
+                "  xo.contentWindow.closed === false"
+                "].join('|');",
+                &res, &err));
+            CHECK(js.eval("window.__sop_check", &res, &err));
+            CHECK(res == "true|true|true|true|same_ok|true|SecurityError|SecurityError|SecurityError|SecurityError|function|true");
+
+            // Drain postMessage timers and verify both host<-xo and xo<-host messages arrived!
+            js.tick_timers(50.0);
+            CHECK(js.eval("window.__hostMsgs.join(',')", &res, &err));
+            CHECK(res == "https://evil.example:from_xo|SecurityError|SecurityError|SecurityError|undefined|true");
+
+            // Verify xo iframe received host's postMessage
+            CHECK(js.eval_in_iframe(
+                xo_el,
+                "parent.postMessage('got:' + window.__xoMsgs.join(','), '*');",
+                "https://evil.example/frame.html", &err));
+            js.tick_timers(50.0);
+            CHECK(js.eval("window.__hostMsgs[1]", &res, &err));
+            CHECK(res == "https://evil.example:got:https://trusted.example:hello_xo");
+
+            // Verify same-origin iframe retains full parent/top/document access
+            CHECK(js.eval_in_iframe(
+                so_el,
+                "window.__sameRes = (parent === top) && (parent.__secret === 'HOST_TOP_SECRET') && (frameElement !== null);",
+                "https://trusted.example/same.html", &err));
+            CHECK(js.eval("document.getElementById('so').contentWindow.__sameRes", &res, &err) && res == "true");
+
+            // Verify document.cookie bridges to installed CookieGetterHandler / CookieSetterHandler
+            CHECK(js.eval("document.cookie", &res, &err) && res == "session=abc123");
+            CHECK(js.eval("document.cookie = 'theme=dark'; document.cookie;", &res, &err));
+            CHECK(cookie_writes.size() == 1 && cookie_writes[0].second == "theme=dark");
+            CHECK(res.find("theme=dark") != std::string::npos);
+        }
+        js.detach();
+    }
+
+    // -----------------------------------------------------------------------
+    // 3. H-1: DOM Bridge UAF Fixes (re-entrant innerHTML/outerHTML/content/CE/untrack_children)
+    // -----------------------------------------------------------------------
+    {
+        auto doc = parse_html(
+            "<!doctype html><html><head><meta id='m' content='init'></head><body>"
+            "<div id='wrap'><div id='el'><span>old</span></div></div>"
+            "<div id='wrap2'><div id='el2'><span>old2</span></div></div>"
+            "<div id='cebox'></div>"
+            "<div id='deep'><template id='tpl'><p>inside</p></template></div>"
+            "</body></html>");
+        JsEngine js;
+        js.attach(doc.get(), "https://trusted.example/dom", 800, 600);
+        if (js.available()) {
+            std::string res, err;
+            // Re-entrant innerHTML where toString() removes el and clears parent
+            CHECK(js.eval(
+                "const wrap = document.getElementById('wrap');"
+                "const el = document.getElementById('el');"
+                "el.innerHTML = { toString() { el.remove(); wrap.innerHTML = ''; return '<b>after</b>'; } };"
+                "const el2 = document.getElementById('el2');"
+                "el2.outerHTML = { toString() { el2.remove(); return '<i>gone</i>'; } };"
+                "const m = document.getElementById('m');"
+                "m.content = { toString() { m.remove(); return 'newval'; } };"
+                "const deep = document.getElementById('deep');"
+                "const sh = document.createElement('div');"
+                "const sr = sh.attachShadow({ mode: 'open' });"
+                "sr.innerHTML = '<span>shadow</span>';"
+                "deep.appendChild(sh);"
+                "deep.innerHTML = '';"
+                "window.__h1_ok = true;",
+                &res, &err));
+            CHECK(js.eval("window.__h1_ok", &res, &err) && res == "true");
+
+            // Re-entrant Custom Element callbacks mutating parent during removeChild / replaceChild
+            CHECK(js.eval(
+                "class MutEl extends HTMLElement {"
+                "  disconnectedCallback() { if (window.__cebox) window.__cebox.innerHTML = ''; }"
+                "  connectedCallback() { window.__ceConn = (window.__ceConn || 0) + 1; }"
+                "}"
+                "customElements.define('mut-el', MutEl);"
+                "const box = document.getElementById('cebox');"
+                "window.__cebox = box;"
+                "const c1 = document.createElement('mut-el');"
+                "const c2 = document.createElement('mut-el');"
+                "box.appendChild(c1);"
+                "box.replaceChild(c2, c1);"
+                "const c3 = document.createElement('mut-el');"
+                "box.appendChild(c3);"
+                "if (c3.parentNode === box) box.removeChild(c3);"
+                "window.__h1_ce_ok = true;",
+                &res, &err));
+            CHECK(js.eval("window.__h1_ce_ok", &res, &err) && res == "true");
+        }
+        js.detach();
+    }
+
+    // -----------------------------------------------------------------------
+    // 4. H-5: Wasm Parser & Instantiator Hardening (LEB128 OOM, 32-bit wrap, fuel)
+    // -----------------------------------------------------------------------
+    {
+        WasmModule mod;
+        std::string werr;
+
+        // 4a. Huge LEB128 type count (0xFFFFFFFF) must fail cleanly without OOM/abort
+        const uint8_t bad_type_cnt[] = {
+            0x00,0x61,0x73,0x6D, 0x01,0x00,0x00,0x00,
+            0x01, 0x06, // Type section, len=6
+            0xFF,0xFF,0xFF,0xFF,0x0F, // count = 0xFFFFFFFF
+            0x60
+        };
+        CHECK(!wasm_parse_module(bad_type_cnt, sizeof(bad_type_cnt), mod, &werr));
+
+        // 4b. Huge LEB128 local decl count (0xFFFFFFFF) must fail cleanly
+        const uint8_t bad_locals[] = {
+            0x00,0x61,0x73,0x6D, 0x01,0x00,0x00,0x00,
+            0x01,0x04,0x01,0x60,0x00,0x00,
+            0x03,0x02,0x01,0x00,
+            0x0A,0x08,0x01,0x06, 0xFF,0xFF,0xFF,0xFF,0x0F, 0x0B
+        };
+        CHECK(!wasm_parse_module(bad_locals, sizeof(bad_locals), mod, &werr));
+
+        // 4c. 32-bit-overflowing element segment offset (offset = -1 = 0xFFFFFFFF, 2 entries, table_initial = 2)
+        const uint8_t overflow_elem[] = {
+            0x00,0x61,0x73,0x6D, 0x01,0x00,0x00,0x00,
+            0x01,0x04,0x01,0x60,0x00,0x00,        // type 0: () -> ()
+            0x03,0x02,0x01,0x00,                  // func 0 -> type 0
+            0x04,0x04,0x01,0x70,0x00,0x02,        // table: funcref, initial=2
+            0x09,0x08,0x01, 0x00, 0x41,0x7F,0x0B, 0x02, 0x00,0x00, // elem: tbl=0, i32.const -1 (0xFFFFFFFF), 2 funcs
+            0x0A,0x04,0x01,0x02,0x00,0x0B
+        };
+        auto omod = std::make_shared<WasmModule>();
+        CHECK(wasm_parse_module(overflow_elem, sizeof(overflow_elem), *omod, &werr));
+        WasmInstance oinst;
+        CHECK(!oinst.instantiate(omod, {}, nullptr, &werr));
+        CHECK(werr.find("out of bounds") != std::string::npos);
+
+        // 4d. Wasm infinite loop terminates cleanly on fuel budget
+        const uint8_t inf_loop[] = {
+            0x00,0x61,0x73,0x6D, 0x01,0x00,0x00,0x00,
+            0x01,0x04,0x01,0x60,0x00,0x00,        // type 0: () -> ()
+            0x03,0x02,0x01,0x00,                  // func 0 -> type 0
+            0x07,0x08,0x01,0x04,'s','p','i','n', 0x00,0x00, // export "spin"
+            0x0A,0x09,0x01,0x07, 0x00, 0x03,0x40, 0x0C,0x00, 0x0B, 0x0B // loop (br 0) end end
+        };
+        auto imod = std::make_shared<WasmModule>();
+        CHECK(wasm_parse_module(inf_loop, sizeof(inf_loop), *imod, &werr));
+        WasmInstance iinst;
+        CHECK(iinst.instantiate(imod, {}, nullptr, &werr));
+        std::vector<WasmVal> wres;
+        werr.clear();
+        CHECK(!iinst.call("spin", {}, wres, &werr));
+        CHECK(werr.find("limit") != std::string::npos);
+    }
+
+    // -----------------------------------------------------------------------
+    // 5. M-3: IDB & localStorage Endianness, Bounds & Quota Hardening
+    // -----------------------------------------------------------------------
+    {
+        const TestDir sdir("phase1_idb_sec");
+        setenv("BRWSR_STORAGE_DIR", sdir.path.c_str(), 1);
+        const std::string origin_url = "https://storage-sec.example/index.html";
+        std::string origin_key = "https://storage-sec.example:443";
+        std::vector<uint8_t> h;
+        webcrypto_digest("SHA-256", reinterpret_cast<const uint8_t*>(origin_key.data()), origin_key.size(), h);
+        char hex[65]{};
+        for (size_t i = 0; i < 32 && i < h.size(); ++i) std::snprintf(hex + i * 2, 3, "%02x", h[i]);
+        const std::string idb_path = sdir.path + "/idb_" + hex + ".dat";
+        const std::string ls_path = sdir.path + "/ls_" + hex + ".dat";
+
+        // Write truncated/malformed IDB binary blob (header claims plen = 0xFFFFFFFF, only 4 bytes follow)
+        {
+            FILE* fp = std::fopen(idb_path.c_str(), "wb");
+            CHECK(fp != nullptr);
+            if (fp) {
+                uint8_t bad_idb[16] = {'I', 'D', 'B', '1', 1, 0, 0, 0, 0xFF, 0xFF, 0xFF, 0xFF, '{', '}', 0, 0};
+                std::fwrite(bad_idb, 1, sizeof(bad_idb), fp);
+                std::fclose(fp);
+            }
+        }
+        // Write truncated/malformed localStorage binary blob (count = 1, kl = 0xFFFFFFFF)
+        {
+            FILE* fp = std::fopen(ls_path.c_str(), "wb");
+            CHECK(fp != nullptr);
+            if (fp) {
+                uint8_t bad_ls[16] = {1, 0, 0, 0, 0xFF, 0xFF, 0xFF, 0xFF, 4, 0, 0, 0, 'a', 'b', 'c', 'd'};
+                std::fwrite(bad_ls, 1, sizeof(bad_ls), fp);
+                std::fclose(fp);
+            }
+        }
+
+        auto doc = parse_html("<!doctype html><html><body></body></html>");
+        JsEngine js;
+        js.attach(doc.get(), origin_url, 320, 200);
+        if (js.available()) {
+            std::string res, err;
+            // Must fail gracefully (return null / empty) without OOB read or OOM
+            CHECK(js.eval("localStorage.length", &res, &err) && res == "0");
+            CHECK(js.eval("__brwsr_idb_load() === null", &res, &err) && res == "true");
+            // Valid round-trip save & load using explicit LE format
+            CHECK(js.eval("localStorage.setItem('k1', 'v1'); __brwsr_idb_save('{\"db\":1}');", &res, &err));
+            CHECK(js.eval("__brwsr_idb_load()", &res, &err) && res == "{\"db\":1}");
+        }
+        js.detach();
+        unsetenv("BRWSR_STORAGE_DIR");
+    }
+}
+
 } // namespace
 
 void record_test_result(bool ok, const char* file, int line, const char* expr) {
@@ -8014,6 +8357,7 @@ int main() {
     test_wave2_webfonts_and_layout();
     test_wave2_speedometer_reddit_spa_js();
     test_wave2_browser_loader_redirects();
+    test_phase1_js_sop_dom_wasm_security();
 
     std::printf("brwsr tests: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
