@@ -2,6 +2,7 @@
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
+#include "browser/async_host.h"
 #include "browser/browser.h"
 #include "html/parser.h"
 #include "js/js_engine.h"
@@ -301,6 +302,33 @@ void test_timers_and_frames() {
     }
 }
 
+// The interactive engine thread, without a window
+void test_real_time_pacing() {
+#ifndef BRWSR_KRNL
+    brwsr::AsyncBrowserHost host(320, 200);
+    host.navigate("data:text/html,<title>start</title><script>"
+                  "let n=0,t0=0,early=0,order=0,last=0;const T=()=>performance.now();"
+                  "const timers=k=>{if(!k){document.body.textContent='done';document.title=['done',n,Math.round(span),early,order,Math.round(T()-t1)].join(' ');return}"
+                  "const s=T();setTimeout(()=>{if(T()-s<29.9)early++;timers(k-1)},30)};let span=0,t1=0;"
+                  "requestAnimationFrame(function f(t){if(!t0)t0=t;if(n%26%26t<=last)order++;last=t;"
+                  "if(++n<41)requestAnimationFrame(f);else{span=t-t0;t1=T();timers(10)}})</script>");
+    std::string title;
+    for (int i = 0; i < 4000 && title.rfind("done", 0) != 0; ++i) {
+        host.tick_compositor(false, 1.0f / 60.0f);
+        title = host.window_title();
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    host.shutdown();
+    int frames = 0, span = 0, early = -1, order = -1, timers = 0;
+    CHECK(std::sscanf(title.c_str(), "done %d %d %d %d %d", &frames, &span, &early, &order, &timers) == 5);
+    // 40 intervals of 16.7 ms: never faster than the display, and without the 200 ms idle steps of the engine thread
+    CHECK(frames == 41 && span >= 640 && span < 40 * 100);
+    CHECK(early == 0 && order == 0);
+    CHECK(timers >= 300 && timers < 10 * 150);
+    if (span >= 4000 || timers >= 1500 || early != 0) std::fprintf(stderr, "  got:  %s\n", title.c_str());
+#endif
+}
+
 } // namespace
 
 void run_jsrt_tests() {
@@ -309,4 +337,5 @@ void run_jsrt_tests() {
     test_inline_handler_gc();
     test_insertion_errors();
     test_timers_and_frames();
+    test_real_time_pacing();
 }
