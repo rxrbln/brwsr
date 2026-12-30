@@ -3,16 +3,19 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "browser/browser.h"
+#include "gfx/blur.h"
 #include "gfx/canvas.h"
 #include "gfx/gl_renderer.h"
 #include "gfx/image.h"
 #include "gfx/sw_raster.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <string>
 #include <vector>
@@ -328,6 +331,77 @@ void test_rounded_clip() {
     CHECK(p.is(50, 250, 0, 170, 0) && p.is(150, 380, 255, 255, 255));
 }
 
+// The cost of a blur follows the size of the buffer, not the radius a page asks for.
+void test_huge_blur() {
+    constexpr int kN = 64;
+    auto edge = [](int channels) { // left half black, right half white
+        std::vector<uint8_t> px(static_cast<size_t>(kN * kN * channels));
+        for (size_t i = 0; i < px.size(); ++i)
+            px[i] = (i / static_cast<size_t>(channels)) % kN >= kN / 2 ? 255 : 0;
+        return px;
+    };
+    for (float sigma : {1e5f, 1e6f, 1e9f, std::numeric_limits<float>::infinity()}) {
+        auto px = edge(4);
+        gaussian_blur(px.data(), kN, kN, 4, sigma, sigma, true);
+        CHECK(near_px(px.data(), 127, 127, 127, 1, "extended edges", 0, 0));
+        CHECK(near_px(px.data() + px.size() - 4, 127, 127, 127, 1, "extended edges", kN - 1, kN - 1));
+        px = edge(4);
+        gaussian_blur(px.data(), kN, kN, 4, sigma, sigma, false);
+        CHECK(*std::max_element(px.begin(), px.end()) == 0);
+        CHECK(blur_margin(sigma) > 100000 && blur_margin(sigma) < (1 << 30));
+    }
+    // Both methods agree with the exact Gaussian where one takes over from the other.
+    for (bool extend : {true, false}) {
+        for (float sigma : {3.99f * kN, 4.01f * kN}) {
+            const auto src = edge(1);
+            auto px = src;
+            gaussian_blur(px.data(), kN, kN, 1, sigma, 0.0f, extend);
+            int worst = 0;
+            for (int x = 0; x < kN; ++x) {
+                double acc = 0.0, sum = 0.0;
+                const int r = static_cast<int>(sigma * 5.0f);
+                for (int k = -r; k <= r; ++k) {
+                    const double g = std::exp(-0.5 * k * k / (static_cast<double>(sigma) * sigma));
+                    const int i = x + k;
+                    sum += g;
+                    if (extend || (i >= 0 && i < kN)) acc += g * src[static_cast<size_t>(std::clamp(i, 0, kN - 1))];
+                }
+                worst = std::max(worst, std::abs(px[static_cast<size_t>(x)] - static_cast<int>(acc / sum + 0.5)));
+            }
+            CHECK(worst <= 2);
+        }
+    }
+    for (const char* len : {"1000000px", "1000000000px"}) {
+        Page p(std::string("<div style=\"width:200px;height:200px;background:linear-gradient(90deg,#000 50%,#fff 50%)\">"
+                           "<div style=\"width:200px;height:100px;backdrop-filter:blur(") + len + ")\"></div></div>"
+               "<div style=\"margin:50px;width:100px;height:100px;background:#00f;box-shadow:0 0 " + len + " #000\"></div>");
+        CHECK(p.is(5, 50, 127, 127, 127, 2) && p.is(195, 50, 127, 127, 127, 2));
+        CHECK(p.is(50, 150, 0, 0, 0) && p.is(150, 150, 255, 255, 255));
+        CHECK(p.is(100, 300, 0, 0, 255) && p.is(200, 300, 255, 255, 255));
+    }
+}
+
+void test_gl_huge_blur(Both& t) {
+    for (float blur : {1e6f, 1e9f, 1e12f}) {
+        DisplayList dl;
+        DrawCmd sh;
+        sh.op = DrawOp::ShadowRect;
+        sh.rect = {100, 100, 200, 100};
+        sh.color = Color::black();
+        sh.blur = blur;
+        dl.cmds.push_back(sh);
+        DisplayList::fill_rect_into(dl.cmds, sh.rect, Color::rgb(40, 80, 200));
+        DrawCmd bd; // the backdrop has one colour, which no blur changes
+        bd.op = DrawOp::BackdropBlur;
+        bd.rect = {150, 130, 40, 40};
+        bd.blur = blur;
+        dl.cmds.push_back(bd);
+        t.draw(dl);
+        CHECK(t.same(0, 0, 90, 90, 1) && t.same(110, 110, 30, 80, 1));
+        CHECK(t.is(20, 20, 255, 255, 255) && t.is(120, 150, 40, 80, 200));
+    }
+}
+
 void test_tiled_background() {
     // 10x10 px image, painted 60 x 40 times.
     Page p(R"HTML(<style>div{background-image:url(data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAoAAAAKCAYAAACNMs+9AAAAGUlEQVR4nGP4z8DwHx1jEfqPVXRUIe0UAgAvJ8c55JULYQAAAABJRU5ErkJggg==)}</style>
@@ -386,10 +460,12 @@ void run_gfx_tests() {
     with_gl([](Both& t) { // first, before anything starts threads
         test_gl_images(t);
         test_gl_gradients(t);
+        test_gl_huge_blur(t);
     });
     test_gradient_page();
     test_transforms();
     test_rounded_clip();
+    test_huge_blur();
     test_tiled_background();
     test_canvas_size();
     test_put_image_data_bounds();

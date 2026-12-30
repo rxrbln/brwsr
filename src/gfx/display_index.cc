@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "gfx/display_index.h"
+#include "gfx/shape_math.h"
 
 #include <algorithm>
 #include <cmath>
@@ -44,7 +45,7 @@ Rect cmd_ink_bounds(const DrawCmd& cmd) {
     case DrawOp::BackdropBlur:
         return cmd.rect.empty() ? Rect{} : grown(1.0f, 1.0f);
     case DrawOp::ShadowRect: {
-        const float pad = std::ceil(std::max(0.0f, cmd.blur) * 1.5f) + 2.0f;
+        const float pad = shadow_extent(cmd.blur) + 1.0f;
         return grown(pad, pad);
     }
     case DrawOp::Text:

@@ -4,6 +4,8 @@
 
 #include "gfx/blur.h"
 
+#include "gfx/shape_math.h"
+
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
@@ -14,6 +16,7 @@ namespace brwsr {
 namespace {
 
 constexpr float kDirectSigma = 2.0f; // below this three box passes differ visibly from a Gaussian
+constexpr float kWideLines = 4.0f;   // from this many line lengths on the Gaussian is flat across a line
 constexpr int   kBatch = 16;         // neighbouring lines blurred together, which the compiler vectorizes
 
 // Weights of a box of width 2 * r + 1 plus two partial samples `edge`.
@@ -56,17 +59,35 @@ void box_pass(const float* a, float* b, int total, const Box& box) {
     }
 }
 
+// Blur of a line that is short compared to sigma: every sample gets nearly the same weight, and the
+// extended edges count by the share of the Gaussian beyond them. Needs no padding for any sigma.
+void wide_blur_line(uint8_t* p, size_t step, int n, float sigma, bool extend_edges) {
+    double sum = 0.0;
+    for (int i = 0; i < n; ++i) sum += p[static_cast<size_t>(i) * step];
+    const float inner = static_cast<float>(sum / static_cast<double>(n));
+    const float first = extend_edges ? p[0] : 0.0f;
+    const float last = extend_edges ? p[static_cast<size_t>(n - 1) * step] : 0.0f;
+    const float inv = 0.70710678f / sigma;
+    for (int i = 0; i < n; ++i) {
+        const float x = static_cast<float>(i) + 0.5f;
+        const float before = 0.5f - 0.5f * erf_approx(x * inv);
+        const float after = 0.5f - 0.5f * erf_approx((static_cast<float>(n) - x) * inv);
+        const float v = first * before + last * after + inner * (1.0f - before - after);
+        p[static_cast<size_t>(i) * step] = static_cast<uint8_t>(std::clamp(v + 0.5f, 0.0f, 255.0f));
+    }
+}
+
 } // namespace
 
 int blur_margin(float sigma) {
-    return sigma > 0.0f ? static_cast<int>(std::ceil(sigma * 3.0f)) + 1 : 0;
+    return sigma > 0.0f ? static_cast<int>(std::min(std::ceil(sigma * 3.0f), 1e8f)) + 1 : 0;
 }
 
 void gaussian_blur(uint8_t* px, int w, int h, int channels, float sigma_x, float sigma_y, bool extend_edges) {
     if (!px || w <= 0 || h <= 0 || channels <= 0) return;
     for (int axis = 0; axis < 2; ++axis) {
         const float sigma = axis == 0 ? sigma_x : sigma_y;
-        if (!(sigma > 0.05f) || !std::isfinite(sigma)) continue;
+        if (!(sigma > 0.05f)) continue;
         std::vector<float> kernel;
         Box box;
         if (sigma < kDirectSigma) {
@@ -88,7 +109,11 @@ void gaussian_blur(uint8_t* px, int w, int h, int channels, float sigma_x, float
         auto line_start = [&](size_t l) -> size_t {
             return axis == 0 ? (l / static_cast<size_t>(channels)) * stride + l % static_cast<size_t>(channels) : l;
         };
-        const int pad = blur_margin(sigma) + 1;
+        if (sigma >= kWideLines * static_cast<float>(n)) {
+            for (size_t l = 0; l < lines; ++l) wide_blur_line(px + line_start(l), step, n, sigma, extend_edges);
+            continue;
+        }
+        const int pad = blur_margin(sigma) + 1; // at most about 12 line lengths
         const int total = n + pad * 2;
         std::vector<float> a(static_cast<size_t>(total) * kBatch), b(a.size());
         for (size_t l0 = 0; l0 < lines; l0 += kBatch) {

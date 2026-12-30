@@ -348,7 +348,7 @@ void draw_shadow_rect(Surface& sf, const DrawCmd& cmd, Rect r, float radius, flo
     const float ext = shadow_extent(blur);
     const IClip area = sf.clip().intersect(pixel_bounds({r.x - ext, r.y - ext, r.w + ext * 2.0f, r.h + ext * 2.0f}));
     const float base_a = static_cast<float>(cmd.color.a) * cmd.opacity;
-    if (area.empty() || base_a <= 0.5f) return;
+    if (area.empty() || !shadow_visible(r.w, r.h, blur, base_a)) return;
 
     const float cx = r.x + r.w * 0.5f, cy = r.y + r.h * 0.5f;
     const float hx = r.w * 0.5f, hy = r.h * 0.5f;

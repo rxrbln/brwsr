@@ -1381,7 +1381,8 @@ struct GlRenderer::Impl {
                 if (clip.empty()) break;
                 Rect r{cmd.rect.x, cmd.rect.y + shift_y, cmd.rect.w, cmd.rect.h};
                 float blur = std::max(2.0f, cmd.blur);
-                if (!rect_visible_y(r, clip, blur)) break;
+                if (!rect_visible_y(r, clip, blur) ||
+                    !shadow_visible(r.w, r.h, blur, static_cast<float>(cmd.color.a) * cmd.opacity)) break;
                 if (use_gpu) {
                     gpu_accel.draw_sdf_shadow(r, cmd.color, blur, 0.0f,
                                               CornerRadii::uniform(cmd.radius), false, cmd.opacity);

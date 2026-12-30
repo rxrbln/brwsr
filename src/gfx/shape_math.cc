@@ -173,6 +173,11 @@ float erf_approx(float x) {
     return x < 0.0f ? -v : v;
 }
 
+bool shadow_visible(float w, float h, float blur, float alpha255) {
+    const float norm = 0.79788456f / std::max(blur, 1e-3f); // 1 / (sigma * sqrt(2 * pi))
+    return alpha255 * std::min(1.0f, w * norm) * std::min(1.0f, h * norm) >= 0.5f;
+}
+
 float shadow_coverage(float px, float py, float hx, float hy, float rad, float sigma) {
     if (hx <= 0.0f || hy <= 0.0f) return 0.0f;
     if (sigma < 0.5f) return std::clamp(0.5f - sd_rounded_box(px, py, hx, hy, rad), 0.0f, 1.0f);

@@ -2144,7 +2144,8 @@ struct GlGpuAccel::Impl {
         const float sigma_buf = use_half ? (sigma_px * 0.5f) : sigma_px;
         int passes = 1;
         if (sigma_buf > 4.2f) {
-            passes = std::clamp(static_cast<int>(std::ceil((sigma_buf / 4.0f) * (sigma_buf / 4.0f))), 1, 4);
+            const float want = std::min(sigma_buf / 4.0f, 2.0f);
+            passes = static_cast<int>(std::ceil(want * want));
         }
         const float sigma_pass = std::min(sigma_buf / std::sqrt(static_cast<float>(passes)), 4.5f);
 
@@ -2996,7 +2997,7 @@ bool GlGpuAccel::draw_backdrop_blur(Rect r, float blur_radius_px, CornerRadii ra
     const int vw = _impl->vp_w;
     const int vh = _impl->vp_h;
     const float blur = std::max(0.0f, blur_radius_px);
-    const int margin = std::clamp(static_cast<int>(std::ceil(blur * 1.5f)), 0, 64);
+    const int margin = std::clamp(static_cast<int>(std::ceil(std::min(blur, 64.0f) * 1.5f)), 0, 64);
 
     // Clamp capture region to viewport bounds
     const int rx0 = static_cast<int>(std::floor(r.x));

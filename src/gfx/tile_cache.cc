@@ -7,6 +7,7 @@
 #include "core/memory_profile.h"
 #include "core/thread_pool.h"
 #include "gfx/gl_tex_retire.h"
+#include "gfx/shape_math.h"
 #include "gfx/svg.h"
 #include "gfx/sw_raster.h"
 
@@ -271,7 +272,7 @@ uint64_t TileCache::compute_band_hash(const DisplayList& dl, int tile_index, int
         if (xform_depth == 0) {
             float pad = 2.0f;
             if (cmd.op == DrawOp::ShadowRect) {
-                pad = std::ceil(std::max(1.0f, cmd.blur) * 1.5f) + 2.0f;
+                pad = shadow_extent(cmd.blur) + 2.0f;
             } else if (cmd.op == DrawOp::Text) {
                 pad = std::max(8.0f, cmd.font_size * 0.75f) + 4.0f;
             } else if (cmd.op == DrawOp::BackdropBlur) {

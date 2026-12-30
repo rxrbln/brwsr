@@ -66,6 +66,9 @@ float erf_approx(float x);
 float shadow_coverage(float px, float py, float hx, float hy, float rad, float sigma);
 
 // Width of the soft edge outside the box; CSS uses half the blur radius as sigma.
-inline float shadow_extent(float blur) { return std::ceil(std::max(0.0f, blur) * 1.5f) + 1.0f; }
+inline float shadow_extent(float blur) { return std::ceil(std::clamp(blur, 0.0f, 1e8f) * 1.5f) + 1.0f; }
+
+// False if the blur spreads a w x h box so far that no pixel reaches half a step of 8-bit alpha.
+bool shadow_visible(float w, float h, float blur, float alpha255);
 
 } // namespace brwsr
