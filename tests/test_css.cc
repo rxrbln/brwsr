@@ -417,14 +417,14 @@ struct SelectorOracle {
         if (!c.parts[i](n)) return false;
         if (i == 0) return true;
         switch (c.combs[i - 1]) {
-        case '>': return n->parent && n->parent->is_element() && holds(c, i - 1, n->parent);
+        case '>': return up(n) && up(n)->is_element() && holds(c, i - 1, up(n));
         case '+': return n->prev_element_sibling() && holds(c, i - 1, n->prev_element_sibling());
         case '~':
             for (const Node* s = n->prev_element_sibling(); s; s = s->prev_element_sibling())
                 if (holds(c, i - 1, s)) return true;
             return false;
         default:
-            for (const Node* p = n->parent; p && p->is_element(); p = p->parent)
+            for (const Node* p = up(n); p && p->is_element(); p = up(p))
                 if (holds(c, i - 1, p)) return true;
             return false;
         }
@@ -464,13 +464,18 @@ struct SelectorOracle {
     }
 
     static std::string has_text(char lead, const Chain& x) { return std::string(":has(") + lead + " " + x.text + ")"; }
-    static Pred has_pred(char lead, const Chain& x) {
+    // Shadow trees hang below their host; the host itself has no class and no tag the chains ask for.
+    static const Node* up(const Node* n) { return n->parent && n->parent->shadow_host ? n->parent->shadow_host : n->parent; }
+
+    // `of_host`: `:host:has()`, which looks into the shadow tree
+    static Pred has_pred(char lead, const Chain& x, bool of_host = false) {
         return [=](const Node* anchor) {
             Chain full = x;
             full.parts.insert(full.parts.begin(), [anchor](const Node* n) { return n == anchor; });
             full.combs.insert(full.combs.begin(), lead);
             const Node* top = anchor;
             while (top->parent) top = top->parent;
+            if (of_host && (lead == ' ' || lead == '>')) top = anchor->shadow_root.get();
             bool hit = false;
             walk_nodes(top, false, [&](const Node* n) {
                 hit = hit || (n->is_element() && holds(full, full.parts.size() - 1, n));
@@ -607,6 +612,99 @@ void test_matcher_against_reference() {
     CHECK(hits > 1000);
 }
 
+// :has() of page and shadow sheets on hosts among siblings, and inside of their shadow trees
+void test_has_across_shadow_trees() {
+    SelectorOracle gen;
+    int wrong = 0, hits = 0;
+    const size_t limit = has_direct_visits;
+    std::vector<std::pair<char, SelectorOracle::Chain>> args;
+    std::string page, shadow;
+    for (const char lead : {' ', '>', '+', '~'})
+        for (const char* spec : {"a", "a b", "a>b", "b~a", "b~c d", "d>a+b"}) args.emplace_back(lead, SelectorOracle::classes(spec));
+    for (size_t k = 0; k < args.size(); ++k) {
+        const std::string has = SelectorOracle::has_text(args[k].first, args[k].second), id = std::to_string(k);
+        page += has + " { --p" + id + ": 1 }\n";
+        shadow += ":host" + has + " { --h" + id + ": 1 }\n p" + has + ", div" + has + " { --i" + id + ": 1 }\n";
+    }
+    for (int round = 0; round < 6; ++round) {
+        // The last round exceeds the limit in use, once with siblings and once in a shadow tree
+        const bool large = round == 5;
+        has_direct_visits = large ? limit : round % 2 ? 50 : 0;
+        Styled p(page, "<div id=r></div>");
+        Node* r = p.doc->get_element_by_id("r");
+        std::vector<Node*> hosts;
+        for (int i = 0; i < (large ? 5000 : 60); ++i) {
+            Node* n = r->append_child(p.doc->create_element(large ? "p" : "x"));
+            if (large && i > 1) continue;
+            if (!large && gen.pick(4)) {
+                n->set_attr("class", std::string(1, "abcd"[gen.pick(4)]));
+                n->append_child(p.doc->create_element("p"))->set_attr("class", std::string(1, "abcd"[gen.pick(4)]));
+                continue;
+            }
+            n->shadow_root = p.doc->create_element("#document-fragment");
+            n->shadow_root->shadow_host = n;
+            n->shadow_css.push_back(shadow);
+            hosts.push_back(n);
+            std::vector<Node*> nodes{n->shadow_root.get()};
+            for (int j = 0; j < (large ? 5000 : 20); ++j) {
+                Node* c = nodes[static_cast<size_t>(gen.pick(static_cast<int>(nodes.size())))]->append_child(p.doc->create_element(gen.pick(2) ? "p" : "div"));
+                if (large ? j > 4980 : gen.pick(3) == 0) c->set_attr("class", std::string(1, "abcd"[gen.pick(4)]));
+                nodes.push_back(c);
+            }
+        }
+        if (large) r->children.back()->append_child(p.doc->create_element("p"))->set_attr("class", "a");
+        p.styles = compute_styles(*p.doc, p.sheets, 1280.0f, 800.0f);
+        auto set = [&](const Node* n, const char* prefix, size_t k) {
+            const auto it = p.styles.find(n);
+            return it != p.styles.end() && it->second.custom_props && it->second.custom_props->lookup(prefix + std::to_string(k));
+        };
+        for (size_t k = 0; k < args.size(); ++k) {
+            const auto& [lead, x] = args[k];
+            const auto of_node = SelectorOracle::has_pred(lead, x), of_host = SelectorOracle::has_pred(lead, x, true);
+            int bad = 0;
+            auto expect = [&](bool want, bool got) { hits += want; bad += want != got; };
+            const bool inherited = set(r, "--p", k);
+            for (const Node* h : hosts) {
+                expect(of_host(h), set(h, "--h", k));
+                expect(of_node(h) || inherited, set(h, "--p", k));
+                if (large) continue; // the reference is quadratic
+                walk_nodes(h->shadow_root.get(), false, [&](const Node* n) {
+                    if (n->parent) expect(of_node(n) || set(SelectorOracle::up(n), "--i", k), set(n, "--i", k));
+                });
+            }
+            if (bad && wrong++ < 5) std::fprintf(stderr, "round %d, :has() mismatch (%d): %c %s\n", round, bad, lead, x.text.c_str());
+        }
+    }
+    has_direct_visits = limit;
+    CHECK(wrong == 0);
+    CHECK(hits > 1000);
+
+    // Same selector text in both kinds of sheet, and an anchor the index cannot reach
+    Styled q("div:is(.no :is(.no), :host) { width: 7px } div:is(.no :is(.no), :target) { height: 7px }", "<div id=h><p></p></div>");
+    Node* h = q.doc->get_element_by_id("h");
+    h->shadow_root = q.doc->create_element("#document-fragment");
+    h->shadow_root->shadow_host = h;
+    h->shadow_css.push_back(":host:is(.no :is(.no), :host) { color: red } :host(:is(.no :is(.no), :target)) { opacity: 0.5 }");
+    q.doc->url_hash = "h";
+    q.styles = compute_styles(*q.doc, q.sheets, 1280.0f, 800.0f);
+    CHECK(q.red("h") && q["h"].width.is_auto());
+    CHECK(q["h"].height.value == 7.0f && q["h"].opacity == 0.5f);
+
+    has_direct_visits = 0;
+    auto holder = q.doc->create_text("");
+    Node* outer = holder->append_child(q.doc->create_element("div"));
+    outer->append_child(q.doc->create_element("p"))->append_child(q.doc->create_element("b"));
+    Node* top = q.doc->get_element_by_id("h")->append_child(std::move(holder));
+    {
+        ScopedMatchMemo memo;
+        CHECK(matches_selector_list(outer, parse_selector_list(":has(p b)")));
+        CHECK(!matches_selector_list(outer, parse_selector_list(":has(b p)")));
+        CHECK(matches_selector_list(outer->children[0].get(), parse_selector_list(":not(:has(~ p b))")));
+    }
+    has_direct_visits = limit;
+    CHECK(top->parent == h);
+}
+
 void test_matching_cost() {
     auto timed = [](const char* what, double limit_ms, const std::string& css, const std::string& body) {
         const auto t0 = std::chrono::steady_clock::now();
@@ -658,6 +756,7 @@ void run_css_tests() {
     test_css_wide_keywords_and_color_inherit();
     test_css_mask_non_inheriting();
     test_matcher_against_reference();
+    test_has_across_shadow_trees();
     test_matching_cost();
     test_has();
 }

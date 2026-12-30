@@ -343,6 +343,9 @@ struct ParsedPseudo {
 // Caches that keep selector matching linear while the DOM does not change, e.g. during one restyle or query:
 // sibling positions, sibling scans, :nth-child(of S), nested selector lists and :has().
 struct MatchMemo;
+// Elements a :has() selector may visit by plain walks per restyle; then an index of its matches is built.
+extern size_t has_direct_visits;
+
 struct ScopedMatchMemo {
     std::unique_ptr<MatchMemo> memo;
     MatchMemo* prev = nullptr;

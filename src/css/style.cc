@@ -4516,7 +4516,7 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
                 for (const auto& sel : rule.selectors) {
                     if (sel.parts.empty() || sel.parts.back().pseudo_element != PseudoElement::None) continue;
                     if (!sel.parts.back().has_host_pseudo) continue;
-                    if (matches_selector_in_shadow(node, sel, node, PseudoElement::None)) {
+                    if (matches_selector_in_shadow(node, sel, node, PseudoElement::None, doc_hash)) {
                         hit = true;
                         best_spec = std::max(best_spec, sel.specificity.packed());
                     }

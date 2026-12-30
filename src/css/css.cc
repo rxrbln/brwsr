@@ -12,6 +12,7 @@
 #include <cmath>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <unordered_map>
 #ifndef BRWSR_KRNL
 #include <mutex>
@@ -1676,9 +1677,10 @@ struct MatchKey {
     const Node* node = nullptr;
     const void* what = nullptr; // selector, compound or list the result belongs to
     const Node* scope_root = nullptr;
-    bool operator==(const MatchKey& o) const noexcept {
-        return node == o.node && what == o.what && scope_root == o.scope_root;
-    }
+    const Node* shadow_host = nullptr; // equal selector texts share one list between page and shadow sheets
+    MatchKey(const Node* n, const void* w, const MatchCtx& ctx)
+        : node(n), what(w), scope_root(ctx.scope_root), shadow_host(ctx.shadow_host) {}
+    bool operator==(const MatchKey&) const = default;
 };
 
 struct MatchKeyHash {
@@ -1686,6 +1688,7 @@ struct MatchKeyHash {
         size_t h = reinterpret_cast<uintptr_t>(k.node);
         h ^= reinterpret_cast<uintptr_t>(k.what) * 11400714819323198485ull;
         h ^= reinterpret_cast<uintptr_t>(k.scope_root) * 14029467366897019727ull;
+        h ^= reinterpret_cast<uintptr_t>(k.shadow_host) * 1609587929392839161ull;
         return h ^ (h >> 27);
     }
 };
@@ -1699,12 +1702,15 @@ struct TreeOrder {
 
 } // namespace
 
+size_t has_direct_visits = 4096;
+
 struct MatchMemo {
     std::unordered_map<MatchKey, int, MatchKeyHash> results; // Match, bool or index, depending on the key
     std::unordered_map<const Node*, SiblingInfo> siblings;
     std::unordered_map<const void*, size_t> has_visits;      // per :has() selector
     std::unordered_map<MatchKey, std::vector<uint32_t>, MatchKeyHash> has_hits; // matches as TreeOrder positions
-    std::vector<std::unique_ptr<TreeOrder>> orders;
+    std::unordered_map<const Node*, std::unique_ptr<TreeOrder>> orders; // by root
+    const TreeOrder* last_order = nullptr;
 };
 
 namespace {
@@ -1762,13 +1768,13 @@ int nth_of_index(const Node* node, const std::vector<ComplexSelector>& sels, boo
         return idx;
     }
     auto& memo = g_match_memo->results;
-    if (auto it = memo.find({node, key, ctx.scope_root}); it != memo.end()) return it->second;
+    if (auto it = memo.find({node, key, ctx}); it != memo.end()) return it->second;
     const Node* first = node;
     while (const Node* p = step(first, !from_end)) first = p;
     int count = 0, out = 0;
     for (const Node* s = first; s; s = step(s, from_end)) {
         const int idx = matches_any(s, sels, ctx) ? ++count : 0;
-        memo.emplace(MatchKey{s, key, ctx.scope_root}, idx);
+        memo.emplace(MatchKey{s, key, ctx}, idx);
         if (s == node) out = idx;
     }
     return out;
@@ -1786,7 +1792,7 @@ Match scan_siblings(const Node* first, bool forward, const void* key, const Matc
     size_t steps = 0;
     for (const Node* s = first; s; s = step(s), ++steps) {
         if (memo && steps >= kStride) {
-            if (auto it = memo->results.find({s, key, ctx.scope_root}); it != memo->results.end()) {
+            if (auto it = memo->results.find({s, key, ctx}); it != memo->results.end()) {
                 res = static_cast<Match>(it->second);
                 break;
             }
@@ -1799,17 +1805,21 @@ Match scan_siblings(const Node* first, bool forward, const void* key, const Matc
     if (memo && steps >= kStride) {
         const Node* s = first;
         for (size_t i = 0; i < steps; ++i, s = step(s))
-            if (i % kStride == 0) memo->results.emplace(MatchKey{s, key, ctx.scope_root}, static_cast<int>(res));
+            if (i % kStride == 0) memo->results.emplace(MatchKey{s, key, ctx}, static_cast<int>(res));
     }
     return res;
 }
 
-const TreeOrder& tree_order(MatchMemo& memo, const Node* node) {
-    for (const auto& o : memo.orders)
-        if (o->inner.find(node) != o->inner.end()) return *o;
-    auto order = std::make_unique<TreeOrder>();
-    order->root = node;
-    while (order->root->parent) order->root = order->root->parent;
+// Index of the tree `node` belongs to; null when it is not reachable from the root through elements.
+const TreeOrder* tree_order(MatchMemo& memo, const Node* node) {
+    auto holds = [&](const TreeOrder* o) { return o->inner.find(node) != o->inner.end(); };
+    if (memo.last_order && holds(memo.last_order)) return memo.last_order;
+    const Node* root = node;
+    while (root->parent) root = root->parent;
+    auto& order = memo.orders[root];
+    if (order) return holds(order.get()) ? memo.last_order = order.get() : nullptr;
+    order = std::make_unique<TreeOrder>();
+    order->root = root;
     std::vector<std::pair<const Node*, size_t>> work{{order->root, 0}};
     order->inner[order->root].first = 0;
     while (!work.empty()) {
@@ -1825,12 +1835,8 @@ const TreeOrder& tree_order(MatchMemo& memo, const Node* node) {
         order->inner[ch].first = static_cast<uint32_t>(order->elems.size());
         work.emplace_back(ch, 0);
     }
-    memo.orders.push_back(std::move(order));
-    return *memo.orders.back();
+    return holds(order.get()) ? memo.last_order = order.get() : nullptr;
 }
-
-// Subtree elements a :has() selector may visit by plain walks; after that an index of all matches is built.
-constexpr size_t kHasDirectVisits = 4096;
 
 bool has_matches(const Node* anchor, const HasBranch& br, size_t i, const MatchCtx& outer) {
     const ComplexSelector& rel = (*br.selectors)[i];
@@ -1872,10 +1878,8 @@ bool has_matches(const Node* anchor, const HasBranch& br, size_t i, const MatchC
     }
 
     const bool any_descendant = compound && br.lead == Combinator::Descendant;
-    MatchMemo* memo = g_match_memo;
-    size_t unlimited = 0;
-    size_t& visits = memo ? memo->has_visits[&sel] : unlimited;
-    if (!memo || visits <= kHasDirectVisits) {
+    // Visits the elements in range one by one; no result when `visits` passes `limit`.
+    auto walk = [&](size_t& visits, size_t limit) -> std::optional<bool> {
         std::vector<const Node*> work;
         auto push_children = [&](const Node* n) {
             for (size_t k = n->children.size(); k-- > 0;)
@@ -1883,28 +1887,41 @@ bool has_matches(const Node* anchor, const HasBranch& br, size_t i, const MatchC
         };
         for (const Node* s = next; s; s = s->next_element_sibling(), ++visits) push_children(s);
         if (!from_siblings) push_children(top);
-        while (!work.empty() && (!memo || visits <= kHasDirectVisits)) {
+        while (!work.empty()) {
+            if (visits > limit) return std::nullopt;
             const Node* n = work.back();
             work.pop_back();
             ++visits;
             if (any_descendant ? match_rel(n) : match_full(n)) return true;
             push_children(n);
         }
-        if (work.empty()) return false;
-    }
+        return false;
+    };
+    MatchMemo* memo = g_match_memo;
+    size_t uncounted = 0;
+    if (!memo) return *walk(uncounted, SIZE_MAX);
+    size_t& visits = memo->has_visits[&sel];
+    if (visits <= has_direct_visits)
+        if (const auto res = walk(visits, has_direct_visits)) return *res;
 
-    const TreeOrder& order = tree_order(*memo, top);
-    auto [it, fresh] = memo->has_hits.try_emplace(MatchKey{order.root, &sel, outer.scope_root});
+    // Siblings of a shadow host are in its own tree, not in the shadow tree
+    const Node* base = from_siblings ? anchor : top;
+    const TreeOrder* order = tree_order(*memo, base);
+    if (!order) return *walk(uncounted, SIZE_MAX);
+    auto [it, fresh] = memo->has_hits.try_emplace(MatchKey{order->root, &sel, outer});
     std::vector<uint32_t>& hits = it->second;
     if (fresh) {
-        for (uint32_t k = 0; k < order.elems.size(); ++k)
-            if (match_rel(order.elems[k])) hits.push_back(k);
+        for (uint32_t k = 0; k < order->elems.size(); ++k)
+            if (match_rel(order->elems[k])) hits.push_back(k);
     }
-    const auto [first, last] = order.inner.at(top);
-    const uint32_t lo = from_siblings ? last : first;
-    const uint32_t hi = from_siblings && anchor->parent ? order.inner.at(anchor->parent).second : last;
+    // The index holds `base`, hence also its parent
+    auto [lo, hi] = order->inner.find(base)->second;
+    if (from_siblings) {
+        lo = hi;
+        hi = order->inner.find(anchor->parent)->second.second;
+    }
     for (auto h = std::lower_bound(hits.begin(), hits.end(), lo); h != hits.end() && *h < hi; ++h)
-        if (any_descendant || match_full(order.elems[*h])) return true;
+        if (any_descendant || match_full(order->elems[*h])) return true;
     return false;
 }
 
@@ -1997,7 +2014,7 @@ bool match_simple(const Node* node, const SimpleSelector& ss, PseudoElement expe
         auto matches_inner = [&] {
             if (!inner) return false;
             if (!pp.memoize || !g_match_memo) return matches_any(node, *inner, ctx, sib);
-            const MatchKey key{node, inner, ctx.scope_root};
+            const MatchKey key{node, inner, ctx};
             if (auto it = g_match_memo->results.find(key); it != g_match_memo->results.end()) return it->second != 0;
             const bool hit = matches_any(node, *inner, ctx, sib);
             g_match_memo->results.emplace(key, hit);
@@ -2113,7 +2130,7 @@ bool match_simple(const Node* node, const SimpleSelector& ss, PseudoElement expe
             break;
         case ParsedPseudo::Kind::HostFn: {
             if (!shadow_host || node != shadow_host) return false;
-            if (!inner || !matches_selector_list(node, *inner)) return false;
+            if (!inner || !matches_selector_list(node, *inner, doc_hash)) return false;
             break;
         }
         case ParsedPseudo::Kind::SlottedFn: {
@@ -2160,7 +2177,7 @@ bool match_simple(const Node* node, const SimpleSelector& ss, PseudoElement expe
         case ParsedPseudo::Kind::Has: {
             if (pi >= ss.pseudo_has_branches.size()) return false;
             const auto& branches = ss.pseudo_has_branches[pi];
-            const MatchKey key{node, branches.data(), ctx.scope_root};
+            const MatchKey key{node, branches.data(), ctx};
             if (g_match_memo) {
                 if (auto it = g_match_memo->results.find(key); it != g_match_memo->results.end()) {
                     if (!it->second) return false;
