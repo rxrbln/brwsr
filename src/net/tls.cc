@@ -11,6 +11,7 @@
 #include "crypto/sha256.h"
 #include "crypto/x25519.h"
 
+#include <arpa/inet.h>
 #include <cstring>
 #include <fcntl.h>
 #include <sys/socket.h>
@@ -18,8 +19,10 @@
 #include <vector>
 
 #ifdef BRWSR_HAS_OPENSSL
+#include <mutex>
 #include <openssl/err.h>
 #include <openssl/ssl.h>
+#include <openssl/x509v3.h>
 #endif
 
 namespace brwsr {
@@ -343,12 +346,24 @@ struct TlsStream::Impl {
                 size_t ml = (static_cast<size_t>(hs_buf[off + 1]) << 16) |
                             (static_cast<size_t>(hs_buf[off + 2]) << 8) | hs_buf[off + 3];
                 if (off + 4 + ml > hs_buf.size()) break;
-                transcript.update(hs_buf.data() + off, 4 + ml);
-                off += 4 + ml;
                 if (mt == 20) {
+                    // RFC 8446 §4.4.4: verify Server Finished HMAC against transcript up to Finished
+                    if (ml != 32) { error = "TLS malformed Finished"; return false; }
+                    uint8_t pre_hash[32]{}, s_fin_key[32]{}, expected_fin[32]{};
+                    crypto::Sha256 t_pre = transcript;
+                    t_pre.final(pre_hash);
+                    hkdf_expand_label(s_fin_key, 32, s_hs, "finished", nullptr, 0);
+                    crypto::hmac<crypto::Sha256>(expected_fin, s_fin_key, 32, pre_hash, 32);
+                    uint8_t diff = 0;
+                    for (size_t i = 0; i < 32; ++i) diff |= (hs_buf[off + 4 + i] ^ expected_fin[i]);
+                    if (diff != 0) { error = "TLS server Finished MAC mismatch"; return false; }
+                    transcript.update(hs_buf.data() + off, 4 + ml);
+                    off += 4 + ml;
                     got_finished = true;
                     break;
                 }
+                transcript.update(hs_buf.data() + off, 4 + ml);
+                off += 4 + ml;
             }
             hs_buf.erase(hs_buf.begin(), hs_buf.begin() + static_cast<ptrdiff_t>(off));
         }
@@ -390,21 +405,61 @@ TlsStream::~TlsStream() { close(); }
 
 bool TlsStream::connect(int sock_fd, const std::string& host, std::string& error, bool offer_h2) {
     _impl->fd = sock_fd;
+    if (host.empty() || host.size() > 255) { error = "TLS invalid hostname"; return false; }
 #ifdef BRWSR_HAS_OPENSSL
-    _impl->ctx = SSL_CTX_new(TLS_client_method());
-    if (!_impl->ctx) { error = "SSL_CTX_new failed"; return false; }
-    SSL_CTX_set_default_verify_paths(_impl->ctx);
+    // Share one verified SSL_CTX across all TLS sockets (avoids reloading system CA store per connection
+    // and enables TLS certificate chain verification via SSL_VERIFY_PEER).
+    static SSL_CTX* s_shared_ctx = nullptr;
+    static std::once_flag s_ctx_once;
+    std::call_once(s_ctx_once, []() {
+        SSL_CTX* c = SSL_CTX_new(TLS_client_method());
+        if (c) {
+            SSL_CTX_set_default_verify_paths(c);
+            SSL_CTX_set_verify(c, SSL_VERIFY_PEER, nullptr);
+            SSL_CTX_set_min_proto_version(c, TLS1_2_VERSION);
+        }
+        s_shared_ctx = c;
+    });
+    if (!s_shared_ctx) { error = "SSL_CTX_new failed"; return false; }
+    _impl->ssl = SSL_new(s_shared_ctx);
+    if (!_impl->ssl) { error = "SSL_new failed"; return false; }
     if (offer_h2) {
         static constexpr unsigned char kAlpn[] = { 2, 'h', '2', 8, 'h', 't', 't', 'p', '/', '1', '.', '1' };
-        SSL_CTX_set_alpn_protos(_impl->ctx, kAlpn, sizeof(kAlpn));
+        SSL_set_alpn_protos(_impl->ssl, kAlpn, sizeof(kAlpn));
     }
-    _impl->ssl = SSL_new(_impl->ctx);
-    if (!_impl->ssl) { error = "SSL_new failed"; return false; }
     SSL_set_fd(_impl->ssl, sock_fd);
-    SSL_set_tlsext_host_name(_impl->ssl, host.c_str());
+    // RFC 6125 / RFC 9110: enforce hostname or IP literal SAN verification
+    struct in_addr v4{};
+    struct in6_addr v6{};
+    const bool is_ip = (::inet_pton(AF_INET, host.c_str(), &v4) == 1) ||
+                       (::inet_pton(AF_INET6, host.c_str(), &v6) == 1);
+    if (is_ip) {
+        X509_VERIFY_PARAM* param = SSL_get0_param(_impl->ssl);
+        if (!param || X509_VERIFY_PARAM_set1_ip_asc(param, host.c_str()) != 1) {
+            error = "TLS IP verification setup failed";
+            close();
+            return false;
+        }
+    } else {
+        SSL_set_tlsext_host_name(_impl->ssl, host.c_str());
+        SSL_set_hostflags(_impl->ssl, X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS);
+        if (SSL_set1_host(_impl->ssl, host.c_str()) != 1) {
+            error = "TLS hostname verification setup failed";
+            close();
+            return false;
+        }
+    }
     if (SSL_connect(_impl->ssl) != 1) {
         _impl->io_error = true;
-        error = "TLS handshake failed";
+        long vr = SSL_get_verify_result(_impl->ssl);
+        error = (vr != X509_V_OK) ? ("TLS certificate verification failed: " + std::string(X509_verify_cert_error_string(vr)))
+                                  : "TLS handshake failed";
+        close();
+        return false;
+    }
+    if (SSL_get_verify_result(_impl->ssl) != X509_V_OK) {
+        _impl->io_error = true;
+        error = "TLS certificate verification failed";
         close();
         return false;
     }
@@ -413,6 +468,18 @@ bool TlsStream::connect(int sock_fd, const std::string& host, std::string& error
     (void)offer_h2;
     return _impl->native_handshake(host, error);
 #endif
+}
+
+size_t TlsStream::pending() const {
+#ifdef BRWSR_HAS_OPENSSL
+    if (_impl->ssl) {
+        int p = SSL_pending(_impl->ssl);
+        return p > 0 ? static_cast<size_t>(p) : 0;
+    }
+#else
+    if (_impl->rx_off < _impl->rx_plain.size()) return _impl->rx_plain.size() - _impl->rx_off;
+#endif
+    return 0;
 }
 
 std::string TlsStream::negotiated_alpn() const {

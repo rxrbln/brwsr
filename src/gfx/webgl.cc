@@ -308,25 +308,27 @@ inline bool prepare_unpacked_pixels_2d(int w, int h, uint32_t format, uint32_t t
                                        std::vector<uint8_t>& out) {
     if (!data || w <= 0 || h <= 0) return false;
     if (!flip_y && !premul_alpha) return false;
+    if (!data || len == 0 || w <= 0 || h <= 0 || w > 16384 || h > 16384) return false;
 
     const size_t bpp = pixel_bytes_per_pixel(format, type);
     const size_t align = static_cast<size_t>(std::max(1, unpack_align));
     const size_t src_row_pixels = (row_len > 0) ? static_cast<size_t>(row_len) : static_cast<size_t>(w);
+    if (src_row_pixels > 65536u) return false;
     const size_t unaligned = src_row_pixels * bpp;
     const size_t src_stride = (unaligned + align - 1u) & ~(align - 1u);
     const size_t dst_row_bytes = static_cast<size_t>(w) * bpp;
     const size_t skip_r = static_cast<size_t>(std::max(0, skip_rows));
     const size_t skip_p = static_cast<size_t>(std::max(0, skip_pixels));
+    if (skip_r > 65536u || skip_p > 65536u) return false;
 
     out.assign(dst_row_bytes * static_cast<size_t>(h), 0);
     for (int y = 0; y < h; ++y) {
         const size_t src_y = flip_y ? static_cast<size_t>(h - 1 - y) : static_cast<size_t>(y);
         const size_t src_off = (skip_r + src_y) * src_stride + skip_p * bpp;
         uint8_t* dst = out.data() + static_cast<size_t>(y) * dst_row_bytes;
-        if (len == 0 || src_off + dst_row_bytes <= len) {
-            std::memcpy(dst, data + src_off, dst_row_bytes);
-        } else if (src_off < len) {
-            std::memcpy(dst, data + src_off, len - src_off);
+        if (src_off < len) {
+            size_t avail = len - src_off;
+            std::memcpy(dst, data + src_off, std::min(dst_row_bytes, avail));
         }
 
         if (premul_alpha) {
@@ -3503,6 +3505,9 @@ void WebGLContext::pixel_store_i(uint32_t pname, int param) {
     case kGlPackAlignment:
         if (param == 1 || param == 2 || param == 4 || param == 8) _pack_alignment = param;
         break;
+    case 0x0D02u: _pack_row_length = std::max(0, param); break;   // GL_PACK_ROW_LENGTH
+    case 0x0D03u: _pack_skip_rows = std::max(0, param); break;    // GL_PACK_SKIP_ROWS
+    case 0x0D04u: _pack_skip_pixels = std::max(0, param); break;  // GL_PACK_SKIP_PIXELS
     case kGlUnpackRowLength:   _unpack_row_length = std::max(0, param); break;
     case kGlUnpackSkipRows:    _unpack_skip_rows = std::max(0, param); break;
     case kGlUnpackSkipPixels:  _unpack_skip_pixels = std::max(0, param); break;
@@ -3544,6 +3549,19 @@ void WebGLContext::tex_image_2d_full(uint32_t target, int level, uint32_t intern
         }
 
         const uint8_t* src = (data && len == 0) ? nullptr : data;
+        if (src) {
+            if (w <= 0 || h <= 0 || w > 16384 || h > 16384) return;
+            const size_t bpp = pixel_bytes_per_pixel(format, type);
+            const size_t align = static_cast<size_t>(std::max(1, _unpack_alignment));
+            const size_t row_px = (_unpack_row_length > 0) ? static_cast<size_t>(_unpack_row_length) : static_cast<size_t>(w);
+            if (row_px > 65536u) return;
+            const size_t stride = (row_px * bpp + align - 1u) & ~(align - 1u);
+            const size_t skip_r = static_cast<size_t>(std::max(0, _unpack_skip_rows));
+            const size_t skip_p = static_cast<size_t>(std::max(0, _unpack_skip_pixels));
+            if (skip_r > 65536u || skip_p > 65536u) return;
+            const size_t need = (skip_r + static_cast<size_t>(h - 1)) * stride + (skip_p + static_cast<size_t>(w)) * bpp;
+            if (len < need) return;
+        }
         std::vector<uint8_t> transformed;
         if (src && prepare_unpacked_pixels_2d(w, h, format, type, src, len,
                                               _unpack_flip_y, _unpack_premultiply_alpha,
@@ -3604,7 +3622,19 @@ void WebGLContext::tex_sub_image_2d(uint32_t target, int level, int xoff, int yo
             g.TexSubImage2D(target, level, xoff, yoff, w, h, format, type, data);
             return;
         }
-        if (!data) return;
+        if (!data || len == 0 || w <= 0 || h <= 0 || w > 16384 || h > 16384) return;
+        {
+            const size_t bpp = pixel_bytes_per_pixel(format, type);
+            const size_t align = static_cast<size_t>(std::max(1, _unpack_alignment));
+            const size_t row_px = (_unpack_row_length > 0) ? static_cast<size_t>(_unpack_row_length) : static_cast<size_t>(w);
+            if (row_px > 65536u) return;
+            const size_t stride = (row_px * bpp + align - 1u) & ~(align - 1u);
+            const size_t skip_r = static_cast<size_t>(std::max(0, _unpack_skip_rows));
+            const size_t skip_p = static_cast<size_t>(std::max(0, _unpack_skip_pixels));
+            if (skip_r > 65536u || skip_p > 65536u) return;
+            const size_t need = (skip_r + static_cast<size_t>(h - 1)) * stride + (skip_p + static_cast<size_t>(w)) * bpp;
+            if (len < need) return;
+        }
 
         std::vector<uint8_t> transformed;
         if (prepare_unpacked_pixels_2d(w, h, format, type, data, len,
@@ -4277,7 +4307,7 @@ void WebGLContext::read_pixels(int x, int y, int w, int h, std::vector<uint8_t>&
 
 void WebGLContext::read_pixels_full(int x, int y, int w, int h, uint32_t format, uint32_t type,
                                     uint8_t* out, size_t out_len) const {
-    if (w <= 0 || h <= 0) return;
+    if (w <= 0 || h <= 0 || w > 16384 || h > 16384) return;
 #if defined(BRWSR_HAS_GL) || defined(BRWSR_KRNL)
     if (_is_hw && _hw) {
         HwScope scope(this, _hw.get());
@@ -4286,26 +4316,26 @@ void WebGLContext::read_pixels_full(int x, int y, int w, int h, uint32_t format,
             _hw->gl.ReadPixels(x, y, w, h, format, type, out);
             return;
         }
-        if (!out) return;
+        if (!out || out_len == 0) return;
         const size_t bpp = pixel_bytes_per_pixel(format, type);
         const size_t align = static_cast<size_t>(std::max(1, _pack_alignment));
-        const size_t stride = (static_cast<size_t>(w) * bpp + align - 1u) & ~(align - 1u);
-        const size_t need = stride * static_cast<size_t>(h);
-        if (out_len > 0 && out_len < need) {
-            std::vector<uint8_t> tmp(need, 0);
-            _hw->gl.ReadPixels(x, y, w, h, format, type, tmp.data());
-            std::memcpy(out, tmp.data(), out_len);
-        } else {
-            _hw->gl.ReadPixels(x, y, w, h, format, type, out);
-        }
+        const size_t row_px = (_pack_row_length > 0) ? static_cast<size_t>(_pack_row_length) : static_cast<size_t>(w);
+        if (row_px > 65536u) return;
+        const size_t stride = (row_px * bpp + align - 1u) & ~(align - 1u);
+        const size_t skip_r = static_cast<size_t>(std::max(0, _pack_skip_rows));
+        const size_t skip_p = static_cast<size_t>(std::max(0, _pack_skip_pixels));
+        if (skip_r > 65536u || skip_p > 65536u) return;
+        const size_t need = (skip_r + static_cast<size_t>(h - 1)) * stride + (skip_p + static_cast<size_t>(w)) * bpp;
+        if (out_len < need) return;
+        _hw->gl.ReadPixels(x, y, w, h, format, type, out);
         return;
     }
 #endif
     (void)format; (void)type;
-    if (!out) return;
+    if (!out || out_len == 0) return;
     std::vector<uint8_t> px;
     read_pixels(x, y, w, h, px);
-    size_t n = (out_len > 0) ? std::min(out_len, px.size()) : px.size();
+    size_t n = std::min(out_len, px.size());
     std::memcpy(out, px.data(), n);
 }
 

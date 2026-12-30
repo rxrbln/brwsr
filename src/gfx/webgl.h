@@ -160,6 +160,8 @@ public:
     void bind_texture(uint32_t target, uint32_t id);
     void active_texture(uint32_t texture);
     void pixel_store_i(uint32_t pname, int param);
+    bool has_pixel_unpack_buffer() const { return _bound_pixel_unpack_buf != 0; }
+    bool has_pixel_pack_buffer() const { return _bound_pixel_pack_buf != 0; }
     void tex_image_2d(int w, int h, const uint8_t* rgba, size_t len);
     void tex_image_2d_full(uint32_t target, int level, uint32_t internalformat, int w, int h, int border,
                            uint32_t format, uint32_t type, const uint8_t* data, size_t len);
@@ -338,6 +340,9 @@ private:
     int _unpack_colorspace_conv = 0x9244; // BROWSER_DEFAULT_WEBGL
     int _unpack_alignment = 4;
     int _pack_alignment = 4;
+    int _pack_row_length = 0;
+    int _pack_skip_rows = 0;
+    int _pack_skip_pixels = 0;
     int _unpack_row_length = 0;
     int _unpack_skip_rows = 0;
     int _unpack_skip_pixels = 0;

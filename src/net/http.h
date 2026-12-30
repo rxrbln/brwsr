@@ -93,6 +93,7 @@ private:
         std::string path = "/";
         bool host_only = true;
         bool secure = false;
+        bool http_only = false;
     };
 
     HttpResponse fetch_uncached(const Url& url, int max_redirects, bool xhr,

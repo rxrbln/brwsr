@@ -135,6 +135,12 @@ Url Url::parse(std::string_view input) {
         return u;
     }
 
+    // Reject ASCII control characters (\r, \n, \0, etc.) to prevent HTTP/WS header injection
+    for (char c : rest) {
+        unsigned char uc = static_cast<unsigned char>(c);
+        if (uc < 0x20 || uc == 0x7F) return u;
+    }
+
     if (rest.size() >= 2 && rest[0] == '/' && rest[1] == '/') {
         rest.remove_prefix(2);
         size_t slash = rest.find_first_of("/?");

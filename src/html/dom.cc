@@ -300,6 +300,8 @@ void Document::register_node(Node* n) const {
 
 void Document::unregister_node(Node* n) const {
     if (!n || n->id == 0) return;
+    if (focused_node == n) const_cast<Document*>(this)->focused_node = nullptr;
+    if (on_node_destroyed) on_node_destroyed(n);
     auto it = _nid_map.find(n->id);
     if (it != _nid_map.end() && it->second == n) _nid_map.erase(it);
 }

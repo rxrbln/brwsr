@@ -582,11 +582,19 @@ bool WasmInstance::exec_func(uint32_t func_idx, const std::vector<WasmVal>& args
     labels.push_back(Label{false, 0, fb.code.size(), 0, ft.results.size()});
 
     BinReader r{fb.code.data(), fb.code.size(), 0};
+    auto pop_checked = [&](WasmVal& out) -> bool {
+        if (stack.empty()) { err = "Wasm stack underflow"; return false; }
+        out = stack.back();
+        stack.pop_back();
+        return true;
+    };
     auto pop = [&]() -> WasmVal {
         WasmVal v = stack.back();
         stack.pop_back();
         return v;
     };
+#define WASM_POP(v) WasmVal v; if (!pop_checked(v)) return false
+#define WASM_POP2(a, b) WasmVal b, a; if (!pop_checked(b) || !pop_checked(a)) return false
     auto branch_to = [&](uint32_t rel_depth) -> bool {
         if (rel_depth >= labels.size()) { err = "Invalid branch depth"; return false; }
         const size_t target_idx = labels.size() - 1 - rel_depth;
@@ -682,11 +690,11 @@ bool WasmInstance::exec_func(uint32_t func_idx, const std::vector<WasmVal>& args
             }
             case 0x0E: { // br_table
                 uint32_t cnt = 0;
-                if (!r.rd_u32_leb(cnt)) return false;
-                std::vector<uint32_t> tbl(cnt + 1);
+                if (!r.rd_u32_leb(cnt) || cnt > 65536u) { err = "Invalid br_table count"; return false; }
+                std::vector<uint32_t> tbl(static_cast<size_t>(cnt) + 1u);
                 for (uint32_t i = 0; i <= cnt; ++i) if (!r.rd_u32_leb(tbl[i])) return false;
-                if (stack.empty()) return false;
-                uint32_t idx = static_cast<uint32_t>(pop().u.i32);
+                WASM_POP(iv);
+                uint32_t idx = static_cast<uint32_t>(iv.u.i32);
                 uint32_t target = (idx < cnt) ? tbl[idx] : tbl[cnt];
                 if (!branch_to(target)) return false;
                 break;
@@ -699,9 +707,18 @@ bool WasmInstance::exec_func(uint32_t func_idx, const std::vector<WasmVal>& args
             case 0x10: { // call
                 uint32_t fidx = 0;
                 if (!r.rd_u32_leb(fidx)) return false;
-                uint32_t tidx = (fidx < _imported_func_types.size())
-                                    ? _imported_func_types[fidx]
-                                    : _mod->funcs[fidx - _imported_funcs.size()].type_idx;
+                uint32_t tidx = 0;
+                if (fidx < _imported_func_types.size()) {
+                    tidx = _imported_func_types[fidx];
+                } else {
+                    size_t local_idx = fidx - _imported_funcs.size();
+                    if (fidx < _imported_funcs.size() || local_idx >= _mod->funcs.size()) {
+                        err = "Wasm call function index out of bounds";
+                        return false;
+                    }
+                    tidx = _mod->funcs[local_idx].type_idx;
+                }
+                if (tidx >= _mod->types.size()) { err = "Wasm call type index out of bounds"; return false; }
                 const WasmFuncType& cft = _mod->types[tidx];
                 if (stack.size() < cft.params.size()) { err = "Stack underflow on call"; return false; }
                 std::vector<WasmVal> cargs(cft.params.size());
@@ -714,14 +731,32 @@ bool WasmInstance::exec_func(uint32_t func_idx, const std::vector<WasmVal>& args
             case 0x11: { // call_indirect
                 uint32_t tidx = 0;
                 uint8_t tbl = 0;
-                if (!r.rd_u32_leb(tidx) || !r.rd_u8(tbl) || stack.empty()) return false;
-                uint32_t eidx = static_cast<uint32_t>(pop().u.i32);
+                if (!r.rd_u32_leb(tidx) || !r.rd_u8(tbl) || tidx >= _mod->types.size()) return false;
+                WASM_POP(ev);
+                uint32_t eidx = static_cast<uint32_t>(ev.u.i32);
                 if (eidx >= _table.size() || _table[eidx] == UINT32_MAX) {
                     err = "Undefined Wasm indirect table entry";
                     return false;
                 }
                 uint32_t fidx = _table[eidx];
+                uint32_t callee_tidx = 0;
+                if (fidx < _imported_func_types.size()) {
+                    callee_tidx = _imported_func_types[fidx];
+                } else {
+                    size_t local_idx = fidx - _imported_funcs.size();
+                    if (fidx < _imported_funcs.size() || local_idx >= _mod->funcs.size()) {
+                        err = "Wasm indirect callee out of bounds";
+                        return false;
+                    }
+                    callee_tidx = _mod->funcs[local_idx].type_idx;
+                }
+                if (callee_tidx >= _mod->types.size()) return false;
                 const WasmFuncType& cft = _mod->types[tidx];
+                const WasmFuncType& aft = _mod->types[callee_tidx];
+                if (cft.params != aft.params || cft.results != aft.results) {
+                    err = "Wasm indirect call type mismatch";
+                    return false;
+                }
                 if (stack.size() < cft.params.size()) return false;
                 std::vector<WasmVal> cargs(cft.params.size());
                 for (size_t i = cft.params.size(); i-- > 0;) cargs[i] = pop();
@@ -798,143 +833,145 @@ bool WasmInstance::exec_func(uint32_t func_idx, const std::vector<WasmVal>& args
             case 0x44: { double v = 0; if (!r.rd_f64(v)) return false; stack.push_back(WasmVal::make_f64(v)); break; }
 
             // i32 comparisons
-            case 0x45: { int32_t a = pop().u.i32; stack.push_back(WasmVal::make_i32(a == 0 ? 1 : 0)); break; }
-            case 0x46: { int32_t b = pop().u.i32, a = pop().u.i32; stack.push_back(WasmVal::make_i32(a == b)); break; }
-            case 0x47: { int32_t b = pop().u.i32, a = pop().u.i32; stack.push_back(WasmVal::make_i32(a != b)); break; }
-            case 0x48: { int32_t b = pop().u.i32, a = pop().u.i32; stack.push_back(WasmVal::make_i32(a < b)); break; }
-            case 0x49: { uint32_t b = pop().u.i32, a = pop().u.i32; stack.push_back(WasmVal::make_i32(a < b)); break; }
-            case 0x4A: { int32_t b = pop().u.i32, a = pop().u.i32; stack.push_back(WasmVal::make_i32(a > b)); break; }
-            case 0x4B: { uint32_t b = pop().u.i32, a = pop().u.i32; stack.push_back(WasmVal::make_i32(a > b)); break; }
-            case 0x4C: { int32_t b = pop().u.i32, a = pop().u.i32; stack.push_back(WasmVal::make_i32(a <= b)); break; }
-            case 0x4D: { uint32_t b = pop().u.i32, a = pop().u.i32; stack.push_back(WasmVal::make_i32(a <= b)); break; }
-            case 0x4E: { int32_t b = pop().u.i32, a = pop().u.i32; stack.push_back(WasmVal::make_i32(a >= b)); break; }
-            case 0x4F: { uint32_t b = pop().u.i32, a = pop().u.i32; stack.push_back(WasmVal::make_i32(a >= b)); break; }
+            case 0x45: { WASM_POP(av); stack.push_back(WasmVal::make_i32(av.u.i32 == 0 ? 1 : 0)); break; }
+            case 0x46: { WASM_POP2(av, bv); stack.push_back(WasmVal::make_i32(av.u.i32 == bv.u.i32)); break; }
+            case 0x47: { WASM_POP2(av, bv); stack.push_back(WasmVal::make_i32(av.u.i32 != bv.u.i32)); break; }
+            case 0x48: { WASM_POP2(av, bv); stack.push_back(WasmVal::make_i32(av.u.i32 < bv.u.i32)); break; }
+            case 0x49: { WASM_POP2(av, bv); stack.push_back(WasmVal::make_i32(static_cast<uint32_t>(av.u.i32) < static_cast<uint32_t>(bv.u.i32))); break; }
+            case 0x4A: { WASM_POP2(av, bv); stack.push_back(WasmVal::make_i32(av.u.i32 > bv.u.i32)); break; }
+            case 0x4B: { WASM_POP2(av, bv); stack.push_back(WasmVal::make_i32(static_cast<uint32_t>(av.u.i32) > static_cast<uint32_t>(bv.u.i32))); break; }
+            case 0x4C: { WASM_POP2(av, bv); stack.push_back(WasmVal::make_i32(av.u.i32 <= bv.u.i32)); break; }
+            case 0x4D: { WASM_POP2(av, bv); stack.push_back(WasmVal::make_i32(static_cast<uint32_t>(av.u.i32) <= static_cast<uint32_t>(bv.u.i32))); break; }
+            case 0x4E: { WASM_POP2(av, bv); stack.push_back(WasmVal::make_i32(av.u.i32 >= bv.u.i32)); break; }
+            case 0x4F: { WASM_POP2(av, bv); stack.push_back(WasmVal::make_i32(static_cast<uint32_t>(av.u.i32) >= static_cast<uint32_t>(bv.u.i32))); break; }
 
             // i64 comparisons
-            case 0x50: { int64_t a = pop().u.i64; stack.push_back(WasmVal::make_i32(a == 0 ? 1 : 0)); break; }
-            case 0x51: { int64_t b = pop().u.i64, a = pop().u.i64; stack.push_back(WasmVal::make_i32(a == b)); break; }
-            case 0x52: { int64_t b = pop().u.i64, a = pop().u.i64; stack.push_back(WasmVal::make_i32(a != b)); break; }
-            case 0x53: { int64_t b = pop().u.i64, a = pop().u.i64; stack.push_back(WasmVal::make_i32(a < b)); break; }
-            case 0x54: { uint64_t b = pop().u.i64, a = pop().u.i64; stack.push_back(WasmVal::make_i32(a < b)); break; }
-            case 0x55: { int64_t b = pop().u.i64, a = pop().u.i64; stack.push_back(WasmVal::make_i32(a > b)); break; }
-            case 0x56: { uint64_t b = pop().u.i64, a = pop().u.i64; stack.push_back(WasmVal::make_i32(a > b)); break; }
-            case 0x57: { int64_t b = pop().u.i64, a = pop().u.i64; stack.push_back(WasmVal::make_i32(a <= b)); break; }
-            case 0x58: { uint64_t b = pop().u.i64, a = pop().u.i64; stack.push_back(WasmVal::make_i32(a <= b)); break; }
-            case 0x59: { int64_t b = pop().u.i64, a = pop().u.i64; stack.push_back(WasmVal::make_i32(a >= b)); break; }
-            case 0x5A: { uint64_t b = pop().u.i64, a = pop().u.i64; stack.push_back(WasmVal::make_i32(a >= b)); break; }
+            case 0x50: { WASM_POP(av); stack.push_back(WasmVal::make_i32(av.u.i64 == 0 ? 1 : 0)); break; }
+            case 0x51: { WASM_POP2(av, bv); stack.push_back(WasmVal::make_i32(av.u.i64 == bv.u.i64)); break; }
+            case 0x52: { WASM_POP2(av, bv); stack.push_back(WasmVal::make_i32(av.u.i64 != bv.u.i64)); break; }
+            case 0x53: { WASM_POP2(av, bv); stack.push_back(WasmVal::make_i32(av.u.i64 < bv.u.i64)); break; }
+            case 0x54: { WASM_POP2(av, bv); stack.push_back(WasmVal::make_i32(static_cast<uint64_t>(av.u.i64) < static_cast<uint64_t>(bv.u.i64))); break; }
+            case 0x55: { WASM_POP2(av, bv); stack.push_back(WasmVal::make_i32(av.u.i64 > bv.u.i64)); break; }
+            case 0x56: { WASM_POP2(av, bv); stack.push_back(WasmVal::make_i32(static_cast<uint64_t>(av.u.i64) > static_cast<uint64_t>(bv.u.i64))); break; }
+            case 0x57: { WASM_POP2(av, bv); stack.push_back(WasmVal::make_i32(av.u.i64 <= bv.u.i64)); break; }
+            case 0x58: { WASM_POP2(av, bv); stack.push_back(WasmVal::make_i32(static_cast<uint64_t>(av.u.i64) <= static_cast<uint64_t>(bv.u.i64))); break; }
+            case 0x59: { WASM_POP2(av, bv); stack.push_back(WasmVal::make_i32(av.u.i64 >= bv.u.i64)); break; }
+            case 0x5A: { WASM_POP2(av, bv); stack.push_back(WasmVal::make_i32(static_cast<uint64_t>(av.u.i64) >= static_cast<uint64_t>(bv.u.i64))); break; }
 
             // f32 / f64 comparisons
-            case 0x5B: { float b = pop().u.f32, a = pop().u.f32; stack.push_back(WasmVal::make_i32(a == b)); break; }
-            case 0x5C: { float b = pop().u.f32, a = pop().u.f32; stack.push_back(WasmVal::make_i32(a != b)); break; }
-            case 0x5D: { float b = pop().u.f32, a = pop().u.f32; stack.push_back(WasmVal::make_i32(a < b)); break; }
-            case 0x5E: { float b = pop().u.f32, a = pop().u.f32; stack.push_back(WasmVal::make_i32(a > b)); break; }
-            case 0x5F: { float b = pop().u.f32, a = pop().u.f32; stack.push_back(WasmVal::make_i32(a <= b)); break; }
-            case 0x60: { float b = pop().u.f32, a = pop().u.f32; stack.push_back(WasmVal::make_i32(a >= b)); break; }
-            case 0x61: { double b = pop().u.f64, a = pop().u.f64; stack.push_back(WasmVal::make_i32(a == b)); break; }
-            case 0x62: { double b = pop().u.f64, a = pop().u.f64; stack.push_back(WasmVal::make_i32(a != b)); break; }
-            case 0x63: { double b = pop().u.f64, a = pop().u.f64; stack.push_back(WasmVal::make_i32(a < b)); break; }
-            case 0x64: { double b = pop().u.f64, a = pop().u.f64; stack.push_back(WasmVal::make_i32(a > b)); break; }
-            case 0x65: { double b = pop().u.f64, a = pop().u.f64; stack.push_back(WasmVal::make_i32(a <= b)); break; }
-            case 0x66: { double b = pop().u.f64, a = pop().u.f64; stack.push_back(WasmVal::make_i32(a >= b)); break; }
+            case 0x5B: { WASM_POP2(av, bv); stack.push_back(WasmVal::make_i32(av.u.f32 == bv.u.f32)); break; }
+            case 0x5C: { WASM_POP2(av, bv); stack.push_back(WasmVal::make_i32(av.u.f32 != bv.u.f32)); break; }
+            case 0x5D: { WASM_POP2(av, bv); stack.push_back(WasmVal::make_i32(av.u.f32 < bv.u.f32)); break; }
+            case 0x5E: { WASM_POP2(av, bv); stack.push_back(WasmVal::make_i32(av.u.f32 > bv.u.f32)); break; }
+            case 0x5F: { WASM_POP2(av, bv); stack.push_back(WasmVal::make_i32(av.u.f32 <= bv.u.f32)); break; }
+            case 0x60: { WASM_POP2(av, bv); stack.push_back(WasmVal::make_i32(av.u.f32 >= bv.u.f32)); break; }
+            case 0x61: { WASM_POP2(av, bv); stack.push_back(WasmVal::make_i32(av.u.f64 == bv.u.f64)); break; }
+            case 0x62: { WASM_POP2(av, bv); stack.push_back(WasmVal::make_i32(av.u.f64 != bv.u.f64)); break; }
+            case 0x63: { WASM_POP2(av, bv); stack.push_back(WasmVal::make_i32(av.u.f64 < bv.u.f64)); break; }
+            case 0x64: { WASM_POP2(av, bv); stack.push_back(WasmVal::make_i32(av.u.f64 > bv.u.f64)); break; }
+            case 0x65: { WASM_POP2(av, bv); stack.push_back(WasmVal::make_i32(av.u.f64 <= bv.u.f64)); break; }
+            case 0x66: { WASM_POP2(av, bv); stack.push_back(WasmVal::make_i32(av.u.f64 >= bv.u.f64)); break; }
 
             // i32 ALU
-            case 0x67: stack.push_back(WasmVal::make_i32(static_cast<int32_t>(clz32(static_cast<uint32_t>(pop().u.i32))))); break;
-            case 0x68: stack.push_back(WasmVal::make_i32(static_cast<int32_t>(ctz32(static_cast<uint32_t>(pop().u.i32))))); break;
-            case 0x69: stack.push_back(WasmVal::make_i32(static_cast<int32_t>(popcnt32(static_cast<uint32_t>(pop().u.i32))))); break;
-            case 0x6A: { uint32_t b = pop().u.i32, a = pop().u.i32; stack.push_back(WasmVal::make_i32(static_cast<int32_t>(a + b))); break; }
-            case 0x6B: { uint32_t b = pop().u.i32, a = pop().u.i32; stack.push_back(WasmVal::make_i32(static_cast<int32_t>(a - b))); break; }
-            case 0x6C: { uint32_t b = pop().u.i32, a = pop().u.i32; stack.push_back(WasmVal::make_i32(static_cast<int32_t>(a * b))); break; }
-            case 0x6D: { int32_t b = pop().u.i32, a = pop().u.i32; if (b == 0 || (a == INT32_MIN && b == -1)) { err = "i32.div_s trap"; return false; } stack.push_back(WasmVal::make_i32(a / b)); break; }
-            case 0x6E: { uint32_t b = pop().u.i32, a = pop().u.i32; if (b == 0) { err = "i32.div_u trap"; return false; } stack.push_back(WasmVal::make_i32(static_cast<int32_t>(a / b))); break; }
-            case 0x6F: { int32_t b = pop().u.i32, a = pop().u.i32; if (b == 0) { err = "i32.rem_s trap"; return false; } stack.push_back(WasmVal::make_i32((a == INT32_MIN && b == -1) ? 0 : (a % b))); break; }
-            case 0x70: { uint32_t b = pop().u.i32, a = pop().u.i32; if (b == 0) { err = "i32.rem_u trap"; return false; } stack.push_back(WasmVal::make_i32(static_cast<int32_t>(a % b))); break; }
-            case 0x71: { uint32_t b = pop().u.i32, a = pop().u.i32; stack.push_back(WasmVal::make_i32(static_cast<int32_t>(a & b))); break; }
-            case 0x72: { uint32_t b = pop().u.i32, a = pop().u.i32; stack.push_back(WasmVal::make_i32(static_cast<int32_t>(a | b))); break; }
-            case 0x73: { uint32_t b = pop().u.i32, a = pop().u.i32; stack.push_back(WasmVal::make_i32(static_cast<int32_t>(a ^ b))); break; }
-            case 0x74: { uint32_t b = pop().u.i32 & 31u, a = pop().u.i32; stack.push_back(WasmVal::make_i32(static_cast<int32_t>(a << b))); break; }
-            case 0x75: { uint32_t b = pop().u.i32 & 31u; int32_t a = pop().u.i32; stack.push_back(WasmVal::make_i32(a >> b)); break; }
-            case 0x76: { uint32_t b = pop().u.i32 & 31u, a = pop().u.i32; stack.push_back(WasmVal::make_i32(static_cast<int32_t>(a >> b))); break; }
-            case 0x77: { uint32_t b = pop().u.i32 & 31u, a = pop().u.i32; stack.push_back(WasmVal::make_i32(static_cast<int32_t>(b ? ((a << b) | (a >> (32 - b))) : a))); break; }
-            case 0x78: { uint32_t b = pop().u.i32 & 31u, a = pop().u.i32; stack.push_back(WasmVal::make_i32(static_cast<int32_t>(b ? ((a >> b) | (a << (32 - b))) : a))); break; }
+            case 0x67: { WASM_POP(av); stack.push_back(WasmVal::make_i32(static_cast<int32_t>(clz32(static_cast<uint32_t>(av.u.i32))))); break; }
+            case 0x68: { WASM_POP(av); stack.push_back(WasmVal::make_i32(static_cast<int32_t>(ctz32(static_cast<uint32_t>(av.u.i32))))); break; }
+            case 0x69: { WASM_POP(av); stack.push_back(WasmVal::make_i32(static_cast<int32_t>(popcnt32(static_cast<uint32_t>(av.u.i32))))); break; }
+            case 0x6A: { WASM_POP2(av, bv); stack.push_back(WasmVal::make_i32(static_cast<int32_t>(static_cast<uint32_t>(av.u.i32) + static_cast<uint32_t>(bv.u.i32)))); break; }
+            case 0x6B: { WASM_POP2(av, bv); stack.push_back(WasmVal::make_i32(static_cast<int32_t>(static_cast<uint32_t>(av.u.i32) - static_cast<uint32_t>(bv.u.i32)))); break; }
+            case 0x6C: { WASM_POP2(av, bv); stack.push_back(WasmVal::make_i32(static_cast<int32_t>(static_cast<uint32_t>(av.u.i32) * static_cast<uint32_t>(bv.u.i32)))); break; }
+            case 0x6D: { WASM_POP2(av, bv); int32_t a = av.u.i32, b = bv.u.i32; if (b == 0 || (a == INT32_MIN && b == -1)) { err = "i32.div_s trap"; return false; } stack.push_back(WasmVal::make_i32(a / b)); break; }
+            case 0x6E: { WASM_POP2(av, bv); uint32_t a = av.u.i32, b = bv.u.i32; if (b == 0) { err = "i32.div_u trap"; return false; } stack.push_back(WasmVal::make_i32(static_cast<int32_t>(a / b))); break; }
+            case 0x6F: { WASM_POP2(av, bv); int32_t a = av.u.i32, b = bv.u.i32; if (b == 0) { err = "i32.rem_s trap"; return false; } stack.push_back(WasmVal::make_i32((a == INT32_MIN && b == -1) ? 0 : (a % b))); break; }
+            case 0x70: { WASM_POP2(av, bv); uint32_t a = av.u.i32, b = bv.u.i32; if (b == 0) { err = "i32.rem_u trap"; return false; } stack.push_back(WasmVal::make_i32(static_cast<int32_t>(a % b))); break; }
+            case 0x71: { WASM_POP2(av, bv); stack.push_back(WasmVal::make_i32(static_cast<int32_t>(static_cast<uint32_t>(av.u.i32) & static_cast<uint32_t>(bv.u.i32)))); break; }
+            case 0x72: { WASM_POP2(av, bv); stack.push_back(WasmVal::make_i32(static_cast<int32_t>(static_cast<uint32_t>(av.u.i32) | static_cast<uint32_t>(bv.u.i32)))); break; }
+            case 0x73: { WASM_POP2(av, bv); stack.push_back(WasmVal::make_i32(static_cast<int32_t>(static_cast<uint32_t>(av.u.i32) ^ static_cast<uint32_t>(bv.u.i32)))); break; }
+            case 0x74: { WASM_POP2(av, bv); uint32_t b = bv.u.i32 & 31u, a = av.u.i32; stack.push_back(WasmVal::make_i32(static_cast<int32_t>(a << b))); break; }
+            case 0x75: { WASM_POP2(av, bv); uint32_t b = bv.u.i32 & 31u; int32_t a = av.u.i32; stack.push_back(WasmVal::make_i32(a >> b)); break; }
+            case 0x76: { WASM_POP2(av, bv); uint32_t b = bv.u.i32 & 31u, a = av.u.i32; stack.push_back(WasmVal::make_i32(static_cast<int32_t>(a >> b))); break; }
+            case 0x77: { WASM_POP2(av, bv); uint32_t b = bv.u.i32 & 31u, a = av.u.i32; stack.push_back(WasmVal::make_i32(static_cast<int32_t>(b ? ((a << b) | (a >> (32 - b))) : a))); break; }
+            case 0x78: { WASM_POP2(av, bv); uint32_t b = bv.u.i32 & 31u, a = av.u.i32; stack.push_back(WasmVal::make_i32(static_cast<int32_t>(b ? ((a >> b) | (a << (32 - b))) : a))); break; }
 
             // i64 ALU
-            case 0x79: stack.push_back(WasmVal::make_i64(static_cast<int64_t>(clz64(static_cast<uint64_t>(pop().u.i64))))); break;
-            case 0x7A: stack.push_back(WasmVal::make_i64(static_cast<int64_t>(ctz64(static_cast<uint64_t>(pop().u.i64))))); break;
-            case 0x7B: stack.push_back(WasmVal::make_i64(static_cast<int64_t>(popcnt64(static_cast<uint64_t>(pop().u.i64))))); break;
-            case 0x7C: { uint64_t b = pop().u.i64, a = pop().u.i64; stack.push_back(WasmVal::make_i64(static_cast<int64_t>(a + b))); break; }
-            case 0x7D: { uint64_t b = pop().u.i64, a = pop().u.i64; stack.push_back(WasmVal::make_i64(static_cast<int64_t>(a - b))); break; }
-            case 0x7E: { uint64_t b = pop().u.i64, a = pop().u.i64; stack.push_back(WasmVal::make_i64(static_cast<int64_t>(a * b))); break; }
-            case 0x7F: { int64_t b = pop().u.i64, a = pop().u.i64; if (b == 0 || (a == INT64_MIN && b == -1)) { err = "i64.div_s trap"; return false; } stack.push_back(WasmVal::make_i64(a / b)); break; }
-            case 0x80: { uint64_t b = pop().u.i64, a = pop().u.i64; if (b == 0) { err = "i64.div_u trap"; return false; } stack.push_back(WasmVal::make_i64(static_cast<int64_t>(a / b))); break; }
-            case 0x81: { int64_t b = pop().u.i64, a = pop().u.i64; if (b == 0) { err = "i64.rem_s trap"; return false; } stack.push_back(WasmVal::make_i64((a == INT64_MIN && b == -1) ? 0 : (a % b))); break; }
-            case 0x82: { uint64_t b = pop().u.i64, a = pop().u.i64; if (b == 0) { err = "i64.rem_u trap"; return false; } stack.push_back(WasmVal::make_i64(static_cast<int64_t>(a % b))); break; }
-            case 0x83: { uint64_t b = pop().u.i64, a = pop().u.i64; stack.push_back(WasmVal::make_i64(static_cast<int64_t>(a & b))); break; }
-            case 0x84: { uint64_t b = pop().u.i64, a = pop().u.i64; stack.push_back(WasmVal::make_i64(static_cast<int64_t>(a | b))); break; }
-            case 0x85: { uint64_t b = pop().u.i64, a = pop().u.i64; stack.push_back(WasmVal::make_i64(static_cast<int64_t>(a ^ b))); break; }
-            case 0x86: { uint64_t b = pop().u.i64 & 63u, a = pop().u.i64; stack.push_back(WasmVal::make_i64(static_cast<int64_t>(a << b))); break; }
-            case 0x87: { uint64_t b = pop().u.i64 & 63u; int64_t a = pop().u.i64; stack.push_back(WasmVal::make_i64(a >> b)); break; }
-            case 0x88: { uint64_t b = pop().u.i64 & 63u, a = pop().u.i64; stack.push_back(WasmVal::make_i64(static_cast<int64_t>(a >> b))); break; }
-            case 0x89: { uint64_t b = pop().u.i64 & 63u, a = pop().u.i64; stack.push_back(WasmVal::make_i64(static_cast<int64_t>(b ? ((a << b) | (a >> (64 - b))) : a))); break; }
-            case 0x8A: { uint64_t b = pop().u.i64 & 63u, a = pop().u.i64; stack.push_back(WasmVal::make_i64(static_cast<int64_t>(b ? ((a >> b) | (a << (64 - b))) : a))); break; }
+            case 0x79: { WASM_POP(av); stack.push_back(WasmVal::make_i64(static_cast<int64_t>(clz64(static_cast<uint64_t>(av.u.i64))))); break; }
+            case 0x7A: { WASM_POP(av); stack.push_back(WasmVal::make_i64(static_cast<int64_t>(ctz64(static_cast<uint64_t>(av.u.i64))))); break; }
+            case 0x7B: { WASM_POP(av); stack.push_back(WasmVal::make_i64(static_cast<int64_t>(popcnt64(static_cast<uint64_t>(av.u.i64))))); break; }
+            case 0x7C: { WASM_POP2(av, bv); stack.push_back(WasmVal::make_i64(static_cast<int64_t>(static_cast<uint64_t>(av.u.i64) + static_cast<uint64_t>(bv.u.i64)))); break; }
+            case 0x7D: { WASM_POP2(av, bv); stack.push_back(WasmVal::make_i64(static_cast<int64_t>(static_cast<uint64_t>(av.u.i64) - static_cast<uint64_t>(bv.u.i64)))); break; }
+            case 0x7E: { WASM_POP2(av, bv); stack.push_back(WasmVal::make_i64(static_cast<int64_t>(static_cast<uint64_t>(av.u.i64) * static_cast<uint64_t>(bv.u.i64)))); break; }
+            case 0x7F: { WASM_POP2(av, bv); int64_t a = av.u.i64, b = bv.u.i64; if (b == 0 || (a == INT64_MIN && b == -1)) { err = "i64.div_s trap"; return false; } stack.push_back(WasmVal::make_i64(a / b)); break; }
+            case 0x80: { WASM_POP2(av, bv); uint64_t a = av.u.i64, b = bv.u.i64; if (b == 0) { err = "i64.div_u trap"; return false; } stack.push_back(WasmVal::make_i64(static_cast<int64_t>(a / b))); break; }
+            case 0x81: { WASM_POP2(av, bv); int64_t a = av.u.i64, b = bv.u.i64; if (b == 0) { err = "i64.rem_s trap"; return false; } stack.push_back(WasmVal::make_i64((a == INT64_MIN && b == -1) ? 0 : (a % b))); break; }
+            case 0x82: { WASM_POP2(av, bv); uint64_t a = av.u.i64, b = bv.u.i64; if (b == 0) { err = "i64.rem_u trap"; return false; } stack.push_back(WasmVal::make_i64(static_cast<int64_t>(a % b))); break; }
+            case 0x83: { WASM_POP2(av, bv); stack.push_back(WasmVal::make_i64(static_cast<int64_t>(static_cast<uint64_t>(av.u.i64) & static_cast<uint64_t>(bv.u.i64)))); break; }
+            case 0x84: { WASM_POP2(av, bv); stack.push_back(WasmVal::make_i64(static_cast<int64_t>(static_cast<uint64_t>(av.u.i64) | static_cast<uint64_t>(bv.u.i64)))); break; }
+            case 0x85: { WASM_POP2(av, bv); stack.push_back(WasmVal::make_i64(static_cast<int64_t>(static_cast<uint64_t>(av.u.i64) ^ static_cast<uint64_t>(bv.u.i64)))); break; }
+            case 0x86: { WASM_POP2(av, bv); uint64_t b = bv.u.i64 & 63u, a = av.u.i64; stack.push_back(WasmVal::make_i64(static_cast<int64_t>(a << b))); break; }
+            case 0x87: { WASM_POP2(av, bv); uint64_t b = bv.u.i64 & 63u; int64_t a = av.u.i64; stack.push_back(WasmVal::make_i64(a >> b)); break; }
+            case 0x88: { WASM_POP2(av, bv); uint64_t b = bv.u.i64 & 63u, a = av.u.i64; stack.push_back(WasmVal::make_i64(static_cast<int64_t>(a >> b))); break; }
+            case 0x89: { WASM_POP2(av, bv); uint64_t b = bv.u.i64 & 63u, a = av.u.i64; stack.push_back(WasmVal::make_i64(static_cast<int64_t>(b ? ((a << b) | (a >> (64 - b))) : a))); break; }
+            case 0x8A: { WASM_POP2(av, bv); uint64_t b = bv.u.i64 & 63u, a = av.u.i64; stack.push_back(WasmVal::make_i64(static_cast<int64_t>(b ? ((a >> b) | (a << (64 - b))) : a))); break; }
 
             // f32 ALU
-            case 0x8B: stack.push_back(WasmVal::make_f32(std::fabs(pop().u.f32))); break;
-            case 0x8C: stack.push_back(WasmVal::make_f32(-pop().u.f32)); break;
-            case 0x8D: stack.push_back(WasmVal::make_f32(std::ceil(pop().u.f32))); break;
-            case 0x8E: stack.push_back(WasmVal::make_f32(std::floor(pop().u.f32))); break;
-            case 0x8F: stack.push_back(WasmVal::make_f32(std::trunc(pop().u.f32))); break;
-            case 0x90: stack.push_back(WasmVal::make_f32(std::nearbyint(pop().u.f32))); break;
-            case 0x91: stack.push_back(WasmVal::make_f32(std::sqrt(pop().u.f32))); break;
-            case 0x92: { float b = pop().u.f32, a = pop().u.f32; stack.push_back(WasmVal::make_f32(a + b)); break; }
-            case 0x93: { float b = pop().u.f32, a = pop().u.f32; stack.push_back(WasmVal::make_f32(a - b)); break; }
-            case 0x94: { float b = pop().u.f32, a = pop().u.f32; stack.push_back(WasmVal::make_f32(a * b)); break; }
-            case 0x95: { float b = pop().u.f32, a = pop().u.f32; stack.push_back(WasmVal::make_f32(a / b)); break; }
-            case 0x96: { float b = pop().u.f32, a = pop().u.f32; stack.push_back(WasmVal::make_f32(std::fmin(a, b))); break; }
-            case 0x97: { float b = pop().u.f32, a = pop().u.f32; stack.push_back(WasmVal::make_f32(std::fmax(a, b))); break; }
-            case 0x98: { float b = pop().u.f32, a = pop().u.f32; stack.push_back(WasmVal::make_f32(std::copysign(a, b))); break; }
+            case 0x8B: { WASM_POP(av); stack.push_back(WasmVal::make_f32(std::fabs(av.u.f32))); break; }
+            case 0x8C: { WASM_POP(av); stack.push_back(WasmVal::make_f32(-av.u.f32)); break; }
+            case 0x8D: { WASM_POP(av); stack.push_back(WasmVal::make_f32(std::ceil(av.u.f32))); break; }
+            case 0x8E: { WASM_POP(av); stack.push_back(WasmVal::make_f32(std::floor(av.u.f32))); break; }
+            case 0x8F: { WASM_POP(av); stack.push_back(WasmVal::make_f32(std::trunc(av.u.f32))); break; }
+            case 0x90: { WASM_POP(av); stack.push_back(WasmVal::make_f32(std::nearbyint(av.u.f32))); break; }
+            case 0x91: { WASM_POP(av); stack.push_back(WasmVal::make_f32(std::sqrt(av.u.f32))); break; }
+            case 0x92: { WASM_POP2(av, bv); stack.push_back(WasmVal::make_f32(av.u.f32 + bv.u.f32)); break; }
+            case 0x93: { WASM_POP2(av, bv); stack.push_back(WasmVal::make_f32(av.u.f32 - bv.u.f32)); break; }
+            case 0x94: { WASM_POP2(av, bv); stack.push_back(WasmVal::make_f32(av.u.f32 * bv.u.f32)); break; }
+            case 0x95: { WASM_POP2(av, bv); stack.push_back(WasmVal::make_f32(av.u.f32 / bv.u.f32)); break; }
+            case 0x96: { WASM_POP2(av, bv); stack.push_back(WasmVal::make_f32(std::fmin(av.u.f32, bv.u.f32))); break; }
+            case 0x97: { WASM_POP2(av, bv); stack.push_back(WasmVal::make_f32(std::fmax(av.u.f32, bv.u.f32))); break; }
+            case 0x98: { WASM_POP2(av, bv); stack.push_back(WasmVal::make_f32(std::copysign(av.u.f32, bv.u.f32))); break; }
 
             // f64 ALU
-            case 0x99: stack.push_back(WasmVal::make_f64(std::fabs(pop().u.f64))); break;
-            case 0x9A: stack.push_back(WasmVal::make_f64(-pop().u.f64)); break;
-            case 0x9B: stack.push_back(WasmVal::make_f64(std::ceil(pop().u.f64))); break;
-            case 0x9C: stack.push_back(WasmVal::make_f64(std::floor(pop().u.f64))); break;
-            case 0x9D: stack.push_back(WasmVal::make_f64(std::trunc(pop().u.f64))); break;
-            case 0x9E: stack.push_back(WasmVal::make_f64(std::nearbyint(pop().u.f64))); break;
-            case 0x9F: stack.push_back(WasmVal::make_f64(std::sqrt(pop().u.f64))); break;
-            case 0xA0: { double b = pop().u.f64, a = pop().u.f64; stack.push_back(WasmVal::make_f64(a + b)); break; }
-            case 0xA1: { double b = pop().u.f64, a = pop().u.f64; stack.push_back(WasmVal::make_f64(a - b)); break; }
-            case 0xA2: { double b = pop().u.f64, a = pop().u.f64; stack.push_back(WasmVal::make_f64(a * b)); break; }
-            case 0xA3: { double b = pop().u.f64, a = pop().u.f64; stack.push_back(WasmVal::make_f64(a / b)); break; }
-            case 0xA4: { double b = pop().u.f64, a = pop().u.f64; stack.push_back(WasmVal::make_f64(std::fmin(a, b))); break; }
-            case 0xA5: { double b = pop().u.f64, a = pop().u.f64; stack.push_back(WasmVal::make_f64(std::fmax(a, b))); break; }
-            case 0xA6: { double b = pop().u.f64, a = pop().u.f64; stack.push_back(WasmVal::make_f64(std::copysign(a, b))); break; }
+            case 0x99: { WASM_POP(av); stack.push_back(WasmVal::make_f64(std::fabs(av.u.f64))); break; }
+            case 0x9A: { WASM_POP(av); stack.push_back(WasmVal::make_f64(-av.u.f64)); break; }
+            case 0x9B: { WASM_POP(av); stack.push_back(WasmVal::make_f64(std::ceil(av.u.f64))); break; }
+            case 0x9C: { WASM_POP(av); stack.push_back(WasmVal::make_f64(std::floor(av.u.f64))); break; }
+            case 0x9D: { WASM_POP(av); stack.push_back(WasmVal::make_f64(std::trunc(av.u.f64))); break; }
+            case 0x9E: { WASM_POP(av); stack.push_back(WasmVal::make_f64(std::nearbyint(av.u.f64))); break; }
+            case 0x9F: { WASM_POP(av); stack.push_back(WasmVal::make_f64(std::sqrt(av.u.f64))); break; }
+            case 0xA0: { WASM_POP2(av, bv); stack.push_back(WasmVal::make_f64(av.u.f64 + bv.u.f64)); break; }
+            case 0xA1: { WASM_POP2(av, bv); stack.push_back(WasmVal::make_f64(av.u.f64 - bv.u.f64)); break; }
+            case 0xA2: { WASM_POP2(av, bv); stack.push_back(WasmVal::make_f64(av.u.f64 * bv.u.f64)); break; }
+            case 0xA3: { WASM_POP2(av, bv); stack.push_back(WasmVal::make_f64(av.u.f64 / bv.u.f64)); break; }
+            case 0xA4: { WASM_POP2(av, bv); stack.push_back(WasmVal::make_f64(std::fmin(av.u.f64, bv.u.f64))); break; }
+            case 0xA5: { WASM_POP2(av, bv); stack.push_back(WasmVal::make_f64(std::fmax(av.u.f64, bv.u.f64))); break; }
+            case 0xA6: { WASM_POP2(av, bv); stack.push_back(WasmVal::make_f64(std::copysign(av.u.f64, bv.u.f64))); break; }
 
-            // Conversions & reinterprets
-            case 0xA7: stack.push_back(WasmVal::make_i32(static_cast<int32_t>(pop().u.i64))); break;
-            case 0xA8: stack.push_back(WasmVal::make_i32(static_cast<int32_t>(pop().u.f32))); break;
-            case 0xA9: stack.push_back(WasmVal::make_i32(static_cast<int32_t>(static_cast<uint32_t>(pop().u.f32)))); break;
-            case 0xAA: stack.push_back(WasmVal::make_i32(static_cast<int32_t>(pop().u.f64))); break;
-            case 0xAB: stack.push_back(WasmVal::make_i32(static_cast<int32_t>(static_cast<uint32_t>(pop().u.f64)))); break;
-            case 0xAC: stack.push_back(WasmVal::make_i64(static_cast<int64_t>(pop().u.i32))); break;
-            case 0xAD: stack.push_back(WasmVal::make_i64(static_cast<int64_t>(static_cast<uint32_t>(pop().u.i32)))); break;
-            case 0xAE: stack.push_back(WasmVal::make_i64(static_cast<int64_t>(pop().u.f32))); break;
-            case 0xAF: stack.push_back(WasmVal::make_i64(static_cast<int64_t>(static_cast<uint64_t>(pop().u.f32)))); break;
-            case 0xB0: stack.push_back(WasmVal::make_i64(static_cast<int64_t>(pop().u.f64))); break;
-            case 0xB1: stack.push_back(WasmVal::make_i64(static_cast<int64_t>(static_cast<uint64_t>(pop().u.f64)))); break;
-            case 0xB2: stack.push_back(WasmVal::make_f32(static_cast<float>(pop().u.i32))); break;
-            case 0xB3: stack.push_back(WasmVal::make_f32(static_cast<float>(static_cast<uint32_t>(pop().u.i32)))); break;
-            case 0xB4: stack.push_back(WasmVal::make_f32(static_cast<float>(pop().u.i64))); break;
-            case 0xB5: stack.push_back(WasmVal::make_f32(static_cast<float>(static_cast<uint64_t>(pop().u.i64)))); break;
-            case 0xB6: stack.push_back(WasmVal::make_f32(static_cast<float>(pop().u.f64))); break;
-            case 0xB7: stack.push_back(WasmVal::make_f64(static_cast<double>(pop().u.i32))); break;
-            case 0xB8: stack.push_back(WasmVal::make_f64(static_cast<double>(static_cast<uint32_t>(pop().u.i32)))); break;
-            case 0xB9: stack.push_back(WasmVal::make_f64(static_cast<double>(pop().u.i64))); break;
-            case 0xBA: stack.push_back(WasmVal::make_f64(static_cast<double>(static_cast<uint64_t>(pop().u.i64)))); break;
-            case 0xBB: stack.push_back(WasmVal::make_f64(static_cast<double>(pop().u.f32))); break;
-            case 0xBC: { float f = pop().u.f32; int32_t i; std::memcpy(&i, &f, 4); stack.push_back(WasmVal::make_i32(i)); break; }
-            case 0xBD: { double d = pop().u.f64; int64_t i; std::memcpy(&i, &d, 8); stack.push_back(WasmVal::make_i64(i)); break; }
-            case 0xBE: { int32_t i = pop().u.i32; float f; std::memcpy(&f, &i, 4); stack.push_back(WasmVal::make_f32(f)); break; }
-            case 0xBF: { int64_t i = pop().u.i64; double d; std::memcpy(&d, &i, 8); stack.push_back(WasmVal::make_f64(d)); break; }
+            // Conversions & reinterprets (Wasm spec §4.3.3 traps on NaN / out-of-range float truncations)
+            case 0xA7: { WASM_POP(av); stack.push_back(WasmVal::make_i32(static_cast<int32_t>(av.u.i64))); break; }
+            case 0xA8: { WASM_POP(av); float x = std::trunc(av.u.f32); if (!std::isfinite(x) || x < -2147483648.0f || x >= 2147483648.0f) { err = "i32.trunc_f32_s trap"; return false; } stack.push_back(WasmVal::make_i32(static_cast<int32_t>(x))); break; }
+            case 0xA9: { WASM_POP(av); float x = std::trunc(av.u.f32); if (!std::isfinite(x) || x < 0.0f || x >= 4294967296.0f) { err = "i32.trunc_f32_u trap"; return false; } stack.push_back(WasmVal::make_i32(static_cast<int32_t>(static_cast<uint32_t>(x)))); break; }
+            case 0xAA: { WASM_POP(av); double x = std::trunc(av.u.f64); if (!std::isfinite(x) || x < -2147483648.0 || x >= 2147483648.0) { err = "i32.trunc_f64_s trap"; return false; } stack.push_back(WasmVal::make_i32(static_cast<int32_t>(x))); break; }
+            case 0xAB: { WASM_POP(av); double x = std::trunc(av.u.f64); if (!std::isfinite(x) || x < 0.0 || x >= 4294967296.0) { err = "i32.trunc_f64_u trap"; return false; } stack.push_back(WasmVal::make_i32(static_cast<int32_t>(static_cast<uint32_t>(x)))); break; }
+            case 0xAC: { WASM_POP(av); stack.push_back(WasmVal::make_i64(static_cast<int64_t>(av.u.i32))); break; }
+            case 0xAD: { WASM_POP(av); stack.push_back(WasmVal::make_i64(static_cast<int64_t>(static_cast<uint32_t>(av.u.i32)))); break; }
+            case 0xAE: { WASM_POP(av); float x = std::trunc(av.u.f32); if (!std::isfinite(x) || x < -9223372036854775808.0f || x >= 9223372036854775808.0f) { err = "i64.trunc_f32_s trap"; return false; } stack.push_back(WasmVal::make_i64(static_cast<int64_t>(x))); break; }
+            case 0xAF: { WASM_POP(av); float x = std::trunc(av.u.f32); if (!std::isfinite(x) || x < 0.0f || x >= 18446744073709551616.0f) { err = "i64.trunc_f32_u trap"; return false; } stack.push_back(WasmVal::make_i64(static_cast<int64_t>(static_cast<uint64_t>(x)))); break; }
+            case 0xB0: { WASM_POP(av); double x = std::trunc(av.u.f64); if (!std::isfinite(x) || x < -9223372036854775808.0 || x >= 9223372036854775808.0) { err = "i64.trunc_f64_s trap"; return false; } stack.push_back(WasmVal::make_i64(static_cast<int64_t>(x))); break; }
+            case 0xB1: { WASM_POP(av); double x = std::trunc(av.u.f64); if (!std::isfinite(x) || x < 0.0 || x >= 18446744073709551616.0) { err = "i64.trunc_f64_u trap"; return false; } stack.push_back(WasmVal::make_i64(static_cast<int64_t>(static_cast<uint64_t>(x)))); break; }
+            case 0xB2: { WASM_POP(av); stack.push_back(WasmVal::make_f32(static_cast<float>(av.u.i32))); break; }
+            case 0xB3: { WASM_POP(av); stack.push_back(WasmVal::make_f32(static_cast<float>(static_cast<uint32_t>(av.u.i32)))); break; }
+            case 0xB4: { WASM_POP(av); stack.push_back(WasmVal::make_f32(static_cast<float>(av.u.i64))); break; }
+            case 0xB5: { WASM_POP(av); stack.push_back(WasmVal::make_f32(static_cast<float>(static_cast<uint64_t>(av.u.i64)))); break; }
+            case 0xB6: { WASM_POP(av); stack.push_back(WasmVal::make_f32(static_cast<float>(av.u.f64))); break; }
+            case 0xB7: { WASM_POP(av); stack.push_back(WasmVal::make_f64(static_cast<double>(av.u.i32))); break; }
+            case 0xB8: { WASM_POP(av); stack.push_back(WasmVal::make_f64(static_cast<double>(static_cast<uint32_t>(av.u.i32)))); break; }
+            case 0xB9: { WASM_POP(av); stack.push_back(WasmVal::make_f64(static_cast<double>(av.u.i64))); break; }
+            case 0xBA: { WASM_POP(av); stack.push_back(WasmVal::make_f64(static_cast<double>(static_cast<uint64_t>(av.u.i64)))); break; }
+            case 0xBB: { WASM_POP(av); stack.push_back(WasmVal::make_f64(static_cast<double>(av.u.f32))); break; }
+            case 0xBC: { WASM_POP(av); float f = av.u.f32; int32_t i; std::memcpy(&i, &f, 4); stack.push_back(WasmVal::make_i32(i)); break; }
+            case 0xBD: { WASM_POP(av); double d = av.u.f64; int64_t i; std::memcpy(&i, &d, 8); stack.push_back(WasmVal::make_i64(i)); break; }
+            case 0xBE: { WASM_POP(av); int32_t i = av.u.i32; float f; std::memcpy(&f, &i, 4); stack.push_back(WasmVal::make_f32(f)); break; }
+            case 0xBF: { WASM_POP(av); int64_t i = av.u.i64; double d; std::memcpy(&d, &i, 8); stack.push_back(WasmVal::make_f64(d)); break; }
+#undef WASM_POP
+#undef WASM_POP2
             default:
                 err = "Unsupported Wasm opcode";
                 return false;

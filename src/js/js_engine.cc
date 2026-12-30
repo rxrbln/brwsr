@@ -167,19 +167,35 @@ static std::unordered_map<JSRuntime*, DomBridge::WorkerState*>& worker_rt_map() 
     return m;
 }
 
+static bool ta_valid_bytes(const JSTypedArray* ta, uint8_t*& ptr, size_t& byte_len) {
+    ptr = nullptr;
+    byte_len = 0;
+    if (!ta || !ta->data) return false;
+    const size_t esz = taElemSize(ta->kind);
+    size_t n = static_cast<size_t>(ta->len) * esz;
+    if (ta->bufferObj) {
+        auto* ab = asNative<JSArrayBuffer, NK_ARRAYBUFFER>(ta->bufferObj);
+        if (!ab || ab->detached || !ab->data || ta->byteOffset > ab->byteLen) return false;
+        size_t avail = ab->byteLen - ta->byteOffset;
+        if (n > avail) n = avail;
+    }
+    ptr = static_cast<uint8_t*>(ta->data);
+    byte_len = n;
+    return true;
+}
+
 static bool extract_bytes_val(JSRuntime* r, JSVal v, std::vector<uint8_t>& out) {
     out.clear();
     if (isTag(v, TAG_TYPED)) {
-        JSTypedArray* ta = asPtr<JSTypedArray>(v);
-        if (!ta || !ta->data) return false;
-        size_t n = static_cast<size_t>(ta->len) * taElemSize(ta->kind);
-        const uint8_t* p = static_cast<const uint8_t*>(ta->data);
-        out.assign(p, p + n);
+        uint8_t* p = nullptr; size_t n = 0;
+        if (!ta_valid_bytes(asPtr<JSTypedArray>(v), p, n)) return false;
+        if (n) out.assign(p, p + n);
         return true;
     }
     if (isTag(v, TAG_OBJ)) {
         JSObject* o = asPtr<JSObject>(v);
         if (auto* ab = asNative<JSArrayBuffer, NK_ARRAYBUFFER>(o)) {
+            if (ab->detached) return false;
             if (ab->data && ab->byteLen) out.assign(ab->data, ab->data + ab->byteLen);
             return true;
         }
@@ -13612,8 +13628,10 @@ void init_dom_bindings(DomBridge* b) {
             if (!has_arg(10)) {
                 gl.tex_image_2d_full(target, level, ifmt, w, h, border, fmt, ty, nullptr, 0);
             } else if (isNum(a[10])) {
-                uintptr_t off = static_cast<uintptr_t>(std::max<int64_t>(0, i64num(10)));
-                gl.tex_image_2d_full(target, level, ifmt, w, h, border, fmt, ty, reinterpret_cast<const uint8_t*>(off), 0);
+                if (gl.has_pixel_unpack_buffer()) {
+                    uintptr_t off = static_cast<uintptr_t>(std::max<int64_t>(0, i64num(10)));
+                    gl.tex_image_2d_full(target, level, ifmt, w, h, border, fmt, ty, reinterpret_cast<const uint8_t*>(off), 0);
+                }
             } else {
                 const uint8_t* ptr = nullptr; size_t blen = 0, esz = 1;
                 if (view_bytes(a[10], ptr, blen, esz)) {
@@ -13650,8 +13668,10 @@ void init_dom_bindings(DomBridge* b) {
             int level = inum(3), xoff = inum(4), yoff = inum(5), w = inum(6), h = inum(7);
             if (has_arg(10)) {
                 if (isNum(a[10])) {
-                    uintptr_t off = static_cast<uintptr_t>(std::max<int64_t>(0, i64num(10)));
-                    gl.tex_sub_image_2d(target, level, xoff, yoff, w, h, fmt, ty, reinterpret_cast<const uint8_t*>(off), 0);
+                    if (gl.has_pixel_unpack_buffer()) {
+                        uintptr_t off = static_cast<uintptr_t>(std::max<int64_t>(0, i64num(10)));
+                        gl.tex_sub_image_2d(target, level, xoff, yoff, w, h, fmt, ty, reinterpret_cast<const uint8_t*>(off), 0);
+                    }
                 } else {
                     const uint8_t* ptr = nullptr; size_t blen = 0, esz = 1;
                     if (view_bytes(a[10], ptr, blen, esz)) {
@@ -13683,8 +13703,10 @@ void init_dom_bindings(DomBridge* b) {
             if (!has_arg(11)) {
                 gl.tex_image_3d(target, level, ifmt, w, h, depth, border, fmt, ty, nullptr, 0);
             } else if (isNum(a[11])) {
-                uintptr_t off = static_cast<uintptr_t>(std::max<int64_t>(0, i64num(11)));
-                gl.tex_image_3d(target, level, ifmt, w, h, depth, border, fmt, ty, reinterpret_cast<const uint8_t*>(off), 0);
+                if (gl.has_pixel_unpack_buffer()) {
+                    uintptr_t off = static_cast<uintptr_t>(std::max<int64_t>(0, i64num(11)));
+                    gl.tex_image_3d(target, level, ifmt, w, h, depth, border, fmt, ty, reinterpret_cast<const uint8_t*>(off), 0);
+                }
             } else {
                 const uint8_t* ptr = nullptr; size_t blen = 0, esz = 1;
                 if (view_bytes(a[11], ptr, blen, esz)) {
@@ -13707,8 +13729,10 @@ void init_dom_bindings(DomBridge* b) {
             int w = inum(7), h = inum(8), depth = inum(9);
             if (has_arg(12)) {
                 if (isNum(a[12])) {
-                    uintptr_t off = static_cast<uintptr_t>(std::max<int64_t>(0, i64num(12)));
-                    gl.tex_sub_image_3d(target, level, xoff, yoff, zoff, w, h, depth, fmt, ty, reinterpret_cast<const uint8_t*>(off), 0);
+                    if (gl.has_pixel_unpack_buffer()) {
+                        uintptr_t off = static_cast<uintptr_t>(std::max<int64_t>(0, i64num(12)));
+                        gl.tex_sub_image_3d(target, level, xoff, yoff, zoff, w, h, depth, fmt, ty, reinterpret_cast<const uint8_t*>(off), 0);
+                    }
                 } else {
                     const uint8_t* ptr = nullptr; size_t blen = 0, esz = 1;
                     if (view_bytes(a[12], ptr, blen, esz)) {
@@ -13808,8 +13832,10 @@ void init_dom_bindings(DomBridge* b) {
             uint32_t fmt = unum(6, 0x1908u), ty = unum(7, 0x1401u);
             if (has_arg(8)) {
                 if (isNum(a[8])) {
-                    uintptr_t off = static_cast<uintptr_t>(std::max<int64_t>(0, i64num(8)));
-                    gl.read_pixels_full(x, y, w, h, fmt, ty, reinterpret_cast<uint8_t*>(off), 0);
+                    if (gl.has_pixel_pack_buffer()) {
+                        uintptr_t off = static_cast<uintptr_t>(std::max<int64_t>(0, i64num(8)));
+                        gl.read_pixels_full(x, y, w, h, fmt, ty, reinterpret_cast<uint8_t*>(off), 0);
+                    }
                 } else {
                     uint8_t* ptr = nullptr; size_t blen = 0, esz = 1;
                     if (mut_view_bytes(a[8], ptr, blen, esz) && ptr) {
@@ -14283,14 +14309,15 @@ void init_dom_bindings(DomBridge* b) {
         const uint8_t* data = nullptr;
         size_t len = 0;
         if (isTag(a[0], TAG_OBJ)) {
-            if (auto* ab = asNative<JSArrayBuffer, NK_ARRAYBUFFER>(asPtr<JSObject>(a[0]))) {
+            if (auto* ab = asNative<JSArrayBuffer, NK_ARRAYBUFFER>(asPtr<JSObject>(a[0])); ab && !ab->detached) {
                 data = ab->data;
                 len = ab->byteLen;
             }
         } else if (isTag(a[0], TAG_TYPED)) {
-            if (auto* ta = asPtr<JSTypedArray>(a[0]); ta && ta->data) {
-                data = static_cast<const uint8_t*>(ta->data);
-                len = static_cast<size_t>(ta->len) * taElemSize(ta->kind);
+            uint8_t* p = nullptr; size_t n = 0;
+            if (ta_valid_bytes(asPtr<JSTypedArray>(a[0]), p, n)) {
+                data = p;
+                len = n;
             }
         }
         if (!data || len == 0) return fromPtr(TAG_STR, r->emptyStr);
@@ -14824,10 +14851,9 @@ void init_dom_bindings(DomBridge* b) {
         auto it = br->websockets.find(id);
         if (it == br->websockets.end() || !it->second) return JS_FALSE;
         if (isTag(a[1], TAG_TYPED)) {
-            JSTypedArray* ta = asPtr<JSTypedArray>(a[1]);
-            if (ta && ta->data) {
-                size_t n = static_cast<size_t>(ta->len) * taElemSize(ta->kind);
-                return it->second->send_binary(static_cast<const uint8_t*>(ta->data), n) ? JS_TRUE : JS_FALSE;
+            uint8_t* p = nullptr; size_t n = 0;
+            if (ta_valid_bytes(asPtr<JSTypedArray>(a[1]), p, n)) {
+                return it->second->send_binary(p, n) ? JS_TRUE : JS_FALSE;
             }
         }
         return it->second->send_text(r->toString(a[1])) ? JS_TRUE : JS_FALSE;
@@ -14923,23 +14949,49 @@ void init_dom_bindings(DomBridge* b) {
         if (!br || argc < 1 || !isTag(a[0], TAG_ARR)) return JS_UNDEF;
         std::string path = storage_file_for_origin(br->url, "ls");
         if (path.empty()) return JS_UNDEF;
+        JSVal arr_root = a[0];
+        GcFrame gf{r->gcTop, &arr_root, 1};
+        r->gcTop = &gf;
+        // Snapshot pairs safely across potential re-entrant toString() / GC
+        std::vector<std::pair<std::string, std::string>> items;
+        size_t total_bytes = 0;
+        constexpr size_t kQuotaBytes = 5u << 20;
+        for (u32 i = 0; ; ++i) {
+            JSArray* arr = asPtr<JSArray>(arr_root);
+            if (!arr || i >= arr->len) break;
+            JSVal entry = arr->data[i];
+            if (!isTag(entry, TAG_ARR)) continue;
+            JSVal eroot = entry;
+            GcFrame gf2{r->gcTop, &eroot, 1};
+            r->gcTop = &gf2;
+            JSArray* p = asPtr<JSArray>(eroot);
+            std::string k, v;
+            bool ok = false;
+            if (p && p->len >= 2) {
+                JSVal kv = p->data[0];
+                JSVal vv = p->data[1];
+                k = r->toString(kv);
+                v = r->toString(vv);
+                ok = true;
+            }
+            r->gcTop = gf2.prev;
+            if (ok && total_bytes + k.size() + v.size() <= kQuotaBytes) {
+                total_bytes += k.size() + v.size();
+                items.emplace_back(std::move(k), std::move(v));
+            }
+        }
+        r->gcTop = gf.prev;
         FILE* fp = std::fopen(path.c_str(), "wb");
         if (!fp) return JS_UNDEF;
-        JSArray* arr = asPtr<JSArray>(a[0]);
-        uint32_t count = arr->len;
+        uint32_t count = static_cast<uint32_t>(items.size());
         std::fwrite(&count, 4, 1, fp);
-        for (u32 i = 0; i < arr->len; ++i) {
-            if (!isTag(arr->data[i], TAG_ARR)) continue;
-            JSArray* p = asPtr<JSArray>(arr->data[i]);
-            if (p->len < 2) continue;
-            std::string k = r->toString(p->data[0]);
-            std::string v = r->toString(p->data[1]);
-            uint32_t kl = static_cast<uint32_t>(k.size());
-            uint32_t vl = static_cast<uint32_t>(v.size());
+        for (const auto& kv : items) {
+            uint32_t kl = static_cast<uint32_t>(kv.first.size());
+            uint32_t vl = static_cast<uint32_t>(kv.second.size());
             std::fwrite(&kl, 4, 1, fp);
             std::fwrite(&vl, 4, 1, fp);
-            if (kl) std::fwrite(k.data(), 1, kl, fp);
-            if (vl) std::fwrite(v.data(), 1, vl, fp);
+            if (kl) std::fwrite(kv.first.data(), 1, kl, fp);
+            if (vl) std::fwrite(kv.second.data(), 1, vl, fp);
         }
         std::fclose(fp);
         return JS_UNDEF;
@@ -14980,9 +15032,11 @@ void init_dom_bindings(DomBridge* b) {
     // --- W3C Web Cryptography native hooks ---
     rt->globals[rt->internGlobal("__brwsr_crypto_random")] = make_native_fn(rt, [](JSRuntime*, JSVal, const JSVal* a, u32 argc) -> JSVal {
         if (argc >= 1 && isTag(a[0], TAG_TYPED)) {
-            JSTypedArray* ta = asPtr<JSTypedArray>(a[0]);
-            if (ta && ta->data) {
-                webcrypto_random(static_cast<uint8_t*>(ta->data), static_cast<size_t>(ta->len) * taElemSize(ta->kind));
+            uint8_t* p = nullptr; size_t n = 0;
+            if (ta_valid_bytes(asPtr<JSTypedArray>(a[0]), p, n)) {
+                // W3C WebCrypto §10.1: QuotaExceededError above 65536 bytes
+                if (n > 65536u) n = 65536u;
+                webcrypto_random(p, n);
             }
         }
         return JS_UNDEF;

@@ -37,6 +37,29 @@ bool is_tracker_host(std::string_view host) {
     return false;
 }
 
+// Security: prevent remote http(s):// documents from loading local file:// resources (LFI/SSRF)
+bool is_url_allowed_from(const Url& initiator, const Url& target) {
+    if (!target.valid) return false;
+    if (target.scheme == "file" && initiator.scheme != "file") return false;
+    return true;
+}
+
+std::string html_escape(std::string_view s) {
+    std::string out;
+    out.reserve(s.size());
+    for (char c : s) {
+        switch (c) {
+        case '&':  out += "&amp;"; break;
+        case '<':  out += "&lt;"; break;
+        case '>':  out += "&gt;"; break;
+        case '"':  out += "&quot;"; break;
+        case '\'': out += "&#39;"; break;
+        default:   out.push_back(c); break;
+        }
+    }
+    return out;
+}
+
 // WHATWG MIME Sniffing Standard §4.3: JavaScript MIME type essence matching
 bool is_js_mime_type(std::string_view type) {
     std::string_view trimmed = trim_view(type);
@@ -292,8 +315,8 @@ bool Browser::navigate(std::string_view url_str, bool push_history) {
             ".err{max-width:600px;margin:0 auto;padding:24px;background:#1e293b;border:1px solid #ef4444;border-radius:10px;}"
             "h1{color:#f87171;margin-top:0;}"
             "</style></head><body><div class=\"err\"><h1>Unable to load page</h1><p>" +
-            res.error + "</p><p>URL: " + u.str() + "</p></div></body></html>";
-        load_html(err_html, u);
+            html_escape(res.error) + "</p><p>URL: " + html_escape(u.str()) + "</p></div></body></html>";
+        load_html(err_html, Url::parse("about:error"));
         return false;
     }
 
@@ -309,7 +332,7 @@ bool Browser::navigate(std::string_view url_str, bool push_history) {
     if (ascii_lower(res.content_type).find("text/html") == std::string::npos &&
         ascii_lower(res.content_type).find("xhtml") == std::string::npos &&
         !res.content_type.empty() && final_u.scheme != "about") {
-        html = "<!doctype html><html><head><title>" + final_u.str() + "</title></head><body><pre>";
+        html = "<!doctype html><html><head><title>" + html_escape(final_u.str()) + "</title></head><body><pre>";
         for (uint8_t b : res.body) {
             if (b == '<') html += "&lt;";
             else if (b == '>') html += "&gt;";
@@ -379,6 +402,13 @@ bool Browser::load_html(std::string_view html, const Url& base_url) {
     _doc = parse_html(html);
     if (!_doc) return false;
     _doc->url_hash = _current_url.fragment;
+    _doc->on_node_destroyed = [this](Node* n) {
+        if (_hovered_node == n) _hovered_node = nullptr;
+        if (_active_node == n) _active_node = nullptr;
+        if (_mousedown_node == n) _mousedown_node = nullptr;
+        if (_scrubbing_media == n) _scrubbing_media = nullptr;
+        if (_open_select == n) { _open_select = nullptr; _open_select_hover = -1; }
+    };
 
     // Respect <base href="..."> and <meta name="viewport" content="..."> if present
     auto bases = _doc->get_elements_by_tag("base");
@@ -409,7 +439,7 @@ bool Browser::load_html(std::string_view html, const Url& base_url) {
     _js.set_module_fetcher([this](std::string_view url_str, std::string& out_code) -> bool {
         if (!_initial_load_done && initial_load_elapsed_ms() >= kInitialLoadScriptBudgetMs) return false;
         Url u = Url::parse(url_str);
-        if (!u.valid || is_tracker_host(u.host)) return false;
+        if (!is_url_allowed_from(_current_url, u) || is_tracker_host(u.host)) return false;
         HttpResponse res = _http.fetch(u);
         if (!res.ok() || res.body.empty()) return false;
         out_code = res.body_text();
@@ -418,7 +448,7 @@ bool Browser::load_html(std::string_view html, const Url& base_url) {
     _js.set_http_fetcher([this](const JsHttpRequest& req, JsHttpResponse& out_res) -> bool {
         if (!_initial_load_done && initial_load_elapsed_ms() >= kInitialLoadTotalBudgetMs) return false;
         Url u = Url::resolve(_current_url, trim_view(req.url));
-        if (!u.valid || is_tracker_host(u.host)) return false;
+        if (!is_url_allowed_from(_current_url, u) || is_tracker_host(u.host)) return false;
         HttpRequest hreq;
         hreq.url = u;
         hreq.method = req.method;
@@ -1039,7 +1069,7 @@ bool Browser::load_html(std::string_view html, const Url& base_url) {
             return true;
         }
         Url u = Url::resolve(_current_url, trimmed);
-        if (!u.valid || is_tracker_host(u.host)) return false;
+        if (!is_url_allowed_from(_current_url, u) || is_tracker_host(u.host)) return false;
         std::string ukey = u.str();
         auto it2 = _images.find(ukey);
         if (it2 != _images.end() && it2->second && it2->second->valid()) {
@@ -1184,7 +1214,7 @@ void Browser::collect_resources(Node* root) {
             if (node->tag == "noscript" || node->tag == "template") return;
             if (node->tag == "include-fragment" && node->has_attr("src") && fragment_reqs.size() < 4) {
                 Url fu = Url::resolve(_current_url, node->attr("src"));
-                if (fu.valid && fu.host == _current_url.host && !is_tracker_host(fu.host))
+                if (is_url_allowed_from(_current_url, fu) && fu.host == _current_url.host && !is_tracker_host(fu.host))
                     fragment_reqs.emplace_back(node, fu);
             }
         }
@@ -1254,7 +1284,7 @@ bool Browser::sync_stylesheets() {
                 for (auto tok : split_ws(rel)) if (tok == "stylesheet") is_css = true;
                 if (is_css && (!node->has_attr("media") || eval_media_query(node->attr("media"), menv))) {
                     Url cu = Url::resolve(_current_url, node->attr("href"));
-                    if (cu.valid && !is_tracker_host(cu.host)) {
+                    if (is_url_allowed_from(_current_url, cu) && !is_tracker_host(cu.host)) {
                         std::string ustr = cu.str();
                         sheet_slots.push_back({false, ustr, "link:" + ustr});
                         css_urls.push_back(cu);
@@ -1453,7 +1483,7 @@ void Browser::collect_visible_images() {
     auto queue_img = [&](const std::string& raw, bool eager) {
         if (raw.empty() || _images.find(raw) != _images.end()) return;
         Url iu = Url::resolve(_current_url, raw);
-        if (!iu.valid || is_tracker_host(iu.host)) return;
+        if (!is_url_allowed_from(_current_url, iu) || is_tracker_host(iu.host)) return;
         if (!allow_remote_imgs && (iu.scheme == "http" || iu.scheme == "https")) return;
         std::string ukey = iu.str();
         if (auto it = _images.find(ukey); it != _images.end() && it->second && it->second->valid()) {
@@ -1760,7 +1790,7 @@ void Browser::run_scripts(Node* root) {
                                 }
                             } else {
                                 Url su = Url::resolve(_current_url, raw_src);
-                                if (!su.valid || is_tracker_host(su.host)) {
+                                if (!is_url_allowed_from(_current_url, su) || is_tracker_host(su.host)) {
                                     _executed_scripts.insert(node->id);
                                     // HTML5 §4.12.1.1: blocked / invalid external scripts fire an "error" event
                                     // (e.g. anti-flicker overlays attach onerror to unhide the document).
@@ -2339,7 +2369,7 @@ void Browser::load_web_fonts() {
             if (_loaded_font_urls.size() >= 8) break;
             if (ff.src_url.empty()) continue;
             Url fu = Url::resolve(_current_url, ff.src_url);
-            if (!fu.valid || is_tracker_host(fu.host)) continue;
+            if (!is_url_allowed_from(_current_url, fu) || is_tracker_host(fu.host)) continue;
             std::string key = fu.str();
             if (!_loaded_font_urls.insert(key).second) continue;
             urls.push_back(fu);
@@ -2401,7 +2431,7 @@ void Browser::load_iframes(bool allow_remote) {
                 std::string raw_src(n->attr("src"));
                 if (!raw_src.empty()) {
                     Url u = Url::resolve(_current_url, raw_src);
-                    if (u.valid && !is_tracker_host(u.host)) {
+                    if (is_url_allowed_from(_current_url, u) && !is_tracker_host(u.host)) {
                         key = "src:" + u.str();
                         auto it = _iframes.find(n->id);
                         if ((it == _iframes.end() || it->second.loaded_key != key) &&
@@ -2529,7 +2559,7 @@ void Browser::load_iframes(bool allow_remote) {
             std::string rel = ascii_lower(ln->attr("rel"));
             if (rel.find("stylesheet") != std::string::npos && ln->has_attr("href") && !ln->has_attr("disabled")) {
                 Url cu = Url::resolve(st.url, ln->attr("href"));
-                if (cu.valid && !is_tracker_host(cu.host) && css_urls.size() < 12) css_urls.push_back(cu);
+                if (is_url_allowed_from(_current_url, cu) && !is_tracker_host(cu.host) && css_urls.size() < 12) css_urls.push_back(cu);
             }
         }
         auto css_res = (css_urls.empty() || mono_ms() >= iframe_deadline_ms)
@@ -2589,7 +2619,7 @@ void Browser::load_iframes(bool allow_remote) {
             std::string_view raw_src = trim_view(sc->attr("src"));
             if (raw_src.empty() || ascii_istarts_with(raw_src, "blob:")) continue;
             Url su = Url::resolve(saved.url, raw_src);
-            if (su.valid && !is_tracker_host(su.host) && sc_urls.size() < 64) sc_urls.push_back(su);
+            if (is_url_allowed_from(_current_url, su) && !is_tracker_host(su.host) && sc_urls.size() < 64) sc_urls.push_back(su);
         }
         auto sc_res = (sc_urls.empty() || mono_ms() >= iframe_deadline_ms)
             ? std::unordered_map<std::string, HttpResponse>{}
@@ -2618,7 +2648,7 @@ void Browser::load_iframes(bool allow_remote) {
                     if (!_js.resolve_blob_url(raw_src, code)) continue;
                 } else {
                     Url su = Url::resolve(saved.url, raw_src);
-                    if (!su.valid || is_tracker_host(su.host)) continue;
+                    if (!is_url_allowed_from(_current_url, su) || is_tracker_host(su.host)) continue;
                     auto it = sc_res.find(su.str());
                     if (it == sc_res.end() || !it->second.ok() || it->second.body.empty()) continue;
                     sc_url = it->second.final_url.valid ? it->second.final_url : su;
@@ -2734,7 +2764,7 @@ void Browser::load_media_element(Node* node, std::string_view override_src) {
     }
     if (raw.empty() || ascii_istarts_with(raw, "blob:")) return;
     Url u = Url::resolve(_current_url, raw);
-    if (!u.valid || is_tracker_host(u.host)) return;
+    if (!is_url_allowed_from(_current_url, u) || is_tracker_host(u.host)) return;
     if ((mp->ready_state > 0 || (mp->network_state == 3 && override_src.empty())) && mp->current_src == u.str()) return;
     if (!_initial_load_done && (u.scheme == "http" || u.scheme == "https") &&
         initial_load_elapsed_ms() >= kInitialLoadTotalBudgetMs) return;
@@ -3848,11 +3878,13 @@ bool Browser::flush_pending_navigation() {
         return true;
     }
     if (nav.kind == PendingNavigation::Kind::Get) {
+        if (!is_url_allowed_from(_current_url, nav.url)) return true;
         if (_on_begin_navigation) _on_begin_navigation(nav.url.str());
         navigate(nav.url.str(), nav.push_history);
         return true;
     }
     if (nav.kind == PendingNavigation::Kind::PostForm) {
+        if (!is_url_allowed_from(_current_url, nav.url)) return true;
         if (_on_begin_navigation) _on_begin_navigation(nav.url.str());
         if (_on_progress) _on_progress(0.08f, false);
         if (_is_cancelled && _is_cancelled()) return true;
@@ -3877,8 +3909,8 @@ bool Browser::flush_pending_navigation() {
                 ".err{max-width:600px;margin:0 auto;padding:24px;background:#1e293b;border:1px solid #ef4444;border-radius:10px;}"
                 "h1{color:#f87171;margin-top:0;}"
                 "</style></head><body><div class=\"err\"><h1>Unable to submit form</h1><p>" +
-                res.error + "</p><p>URL: " + nav.url.str() + "</p></div></body></html>";
-            load_html(err_html, nav.url);
+                html_escape(res.error) + "</p><p>URL: " + html_escape(nav.url.str()) + "</p></div></body></html>";
+            load_html(err_html, Url::parse("about:error"));
             return true;
         }
         Url final_u = res.final_url.valid ? res.final_url : nav.url;

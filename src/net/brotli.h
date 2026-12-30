@@ -4635,6 +4635,7 @@ inline bool decompress_brotli(const uint8_t* src, size_t len, std::vector<uint8_
         }
 
         auto switch_block = [&](int kind) -> bool {
+            if (nbltypes[kind] < 2) return false;
             uint16_t sym = 0;
             if (!btype_tree[kind].decode(br, sym)) return false;
             uint32_t next_type = 0;
@@ -4654,8 +4655,10 @@ inline bool decompress_brotli(const uint8_t* src, size_t len, std::vector<uint8_
 
         out.reserve(std::min(max_out, out.size() + mlen));
         size_t meta_rem = mlen;
+        size_t zero_out_streak = 0;
 
         while (meta_rem > 0) {
+            const size_t prev_rem = meta_rem;
             if (blen[1] == 0 && !switch_block(1)) return false;
             --blen[1];
 
@@ -4762,6 +4765,11 @@ inline bool decompress_brotli(const uint8_t* src, size_t len, std::vector<uint8_
                     p1 = out.back();
                 }
                 meta_rem -= emitted;
+            }
+            if (meta_rem == prev_rem) {
+                if (++zero_out_streak > 64) return false;
+            } else {
+                zero_out_streak = 0;
             }
         }
 

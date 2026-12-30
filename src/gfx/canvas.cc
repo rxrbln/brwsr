@@ -600,32 +600,33 @@ void Canvas2D::draw_image(const Image& src, float sx, float sy, float sw, float 
 }
 
 void Canvas2D::get_image_data(int x, int y, int w, int h, std::vector<uint8_t>& out_rgba) const {
-    if (w <= 0 || h <= 0) { out_rgba.clear(); return; }
-    out_rgba.assign(static_cast<size_t>(w) * h * 4, 0);
+    if (w <= 0 || h <= 0 || w > 8192 || h > 8192) { out_rgba.clear(); return; }
+    out_rgba.assign(static_cast<size_t>(w) * static_cast<size_t>(h) * 4u, 0);
     if (!_img || !_img->valid()) return;
     for (int row = 0; row < h; ++row) {
-        int sy = y + row;
+        int64_t sy = static_cast<int64_t>(y) + row;
         if (sy < 0 || sy >= _img->height) continue;
         for (int col = 0; col < w; ++col) {
-            int sx = x + col;
+            int64_t sx = static_cast<int64_t>(x) + col;
             if (sx < 0 || sx >= _img->width) continue;
-            const uint8_t* sp = _img->rgba.data() + (static_cast<size_t>(sy) * _img->width + static_cast<size_t>(sx)) * 4;
-            uint8_t* dp = out_rgba.data() + (static_cast<size_t>(row) * w + static_cast<size_t>(col)) * 4;
+            const uint8_t* sp = _img->rgba.data() + (static_cast<size_t>(sy) * _img->width + static_cast<size_t>(sx)) * 4u;
+            uint8_t* dp = out_rgba.data() + (static_cast<size_t>(row) * w + static_cast<size_t>(col)) * 4u;
             std::memcpy(dp, sp, 4);
         }
     }
 }
 
 void Canvas2D::put_image_data(const uint8_t* rgba, int w, int h, int dx, int dy) {
-    if (!_img || !_img->valid() || !rgba || w <= 0 || h <= 0) return;
+    if (!_img || !_img->valid() || !rgba || w <= 0 || h <= 0 || w > 8192 || h > 8192) return;
+    if (_img.use_count() > 1) _img = std::make_shared<Image>(*_img);
     for (int row = 0; row < h; ++row) {
-        int ty = dy + row;
+        int64_t ty = static_cast<int64_t>(dy) + row;
         if (ty < 0 || ty >= _img->height) continue;
         for (int col = 0; col < w; ++col) {
-            int tx = dx + col;
+            int64_t tx = static_cast<int64_t>(dx) + col;
             if (tx < 0 || tx >= _img->width) continue;
-            const uint8_t* sp = rgba + (static_cast<size_t>(row) * w + static_cast<size_t>(col)) * 4;
-            uint8_t* dp = _img->rgba.data() + (static_cast<size_t>(ty) * _img->width + static_cast<size_t>(tx)) * 4;
+            const uint8_t* sp = rgba + (static_cast<size_t>(row) * w + static_cast<size_t>(col)) * 4u;
+            uint8_t* dp = _img->rgba.data() + (static_cast<size_t>(ty) * _img->width + static_cast<size_t>(tx)) * 4u;
             std::memcpy(dp, sp, 4);
         }
     }

@@ -372,11 +372,13 @@ void MediaElementPlayer::present_video_frame(double time_sec, Node* target_node)
     if (best == _last_video_idx && target_node->media_image && target_node->media_image->valid()) return;
     _last_video_idx = best;
     const auto& vf = _video_frames[static_cast<size_t>(best)];
-    if (!target_node->media_image) target_node->media_image = std::make_shared<Image>();
-    target_node->media_image->width = static_cast<int>(vf.w);
-    target_node->media_image->height = static_cast<int>(vf.h);
-    target_node->media_image->rgba = vf.rgba;
-    target_node->media_image->gl_tex_id = 0;
+    // Publish a fresh immutable Image snapshot so Main Thread compositing never races with frame updates
+    auto img = std::make_shared<Image>();
+    img->width = static_cast<int>(vf.w);
+    img->height = static_cast<int>(vf.h);
+    img->rgba = vf.rgba;
+    img->gl_tex_id = 0;
+    target_node->media_image = std::move(img);
 }
 
 void MediaElementPlayer::sync_node_ui(Node* target_node) const {

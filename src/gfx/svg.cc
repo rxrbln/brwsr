@@ -1258,8 +1258,9 @@ void build_rounded_rect(float x, float y, float rw, float rh, float rx, float ry
 
 void render_svg_rec(const Node* n, const Mat2D& xf, SvgStyle st, SvgContext& ctx,
                     uint8_t* rgba, int w, int h, int use_depth = 0,
-                    bool is_ref_root = false, bool skip_clip = false, bool skip_group_op = false) {
-    if (!n || !n->is_element() || use_depth > 8) return;
+                    bool is_ref_root = false, bool skip_clip = false, bool skip_group_op = false,
+                    int tree_depth = 0) {
+    if (!n || !n->is_element() || use_depth > 8 || tree_depth > 128) return;
 
     if (!is_ref_root) {
         if (n->tag == "defs" || n->tag == "symbol" || n->tag == "title" || n->tag == "desc" ||
@@ -1518,7 +1519,7 @@ void render_svg_rec(const Node* n, const Mat2D& xf, SvgStyle st, SvgContext& ctx
     }
 
     for (const auto& ch : n->children)
-        render_svg_rec(ch.get(), m, st, ctx, rgba, w, h, use_depth, false, false, false);
+        render_svg_rec(ch.get(), m, st, ctx, rgba, w, h, use_depth, false, false, false, tree_depth + 1);
 }
 
 } // namespace

@@ -325,10 +325,20 @@ const GlyphBitmap& FontEngine::glyph(uint32_t cp, FontFamily fam, float size_px,
             g.bearing_y = slot->bitmap_top;
             g.advance = static_cast<float>(slot->advance.x) / 64.0f;
             if (g.width > 0 && g.height > 0 && slot->bitmap.buffer) {
-                g.alpha.resize(static_cast<size_t>(g.width) * g.height);
+                g.alpha.assign(static_cast<size_t>(g.width) * g.height, 0);
+                const int pitch = slot->bitmap.pitch;
+                const int abs_pitch = (pitch < 0) ? -pitch : pitch;
                 for (int y = 0; y < g.height; ++y) {
-                    const uint8_t* src = slot->bitmap.buffer + y * slot->bitmap.pitch;
-                    std::memcpy(g.alpha.data() + static_cast<size_t>(y) * g.width, src, static_cast<size_t>(g.width));
+                    const int sy = (pitch < 0) ? (g.height - 1 - y) : y;
+                    const uint8_t* src = slot->bitmap.buffer + static_cast<size_t>(sy) * static_cast<size_t>(abs_pitch);
+                    uint8_t* dst = g.alpha.data() + static_cast<size_t>(y) * static_cast<size_t>(g.width);
+                    if (slot->bitmap.pixel_mode == FT_PIXEL_MODE_MONO) {
+                        for (int x = 0; x < g.width && (x >> 3) < abs_pitch; ++x)
+                            dst[x] = (src[x >> 3] & (0x80u >> (x & 7))) ? 255 : 0;
+                    } else if (slot->bitmap.pixel_mode == FT_PIXEL_MODE_GRAY) {
+                        int copy_w = std::min(g.width, abs_pitch);
+                        if (copy_w > 0) std::memcpy(dst, src, static_cast<size_t>(copy_w));
+                    }
                 }
             }
             return _impl->cache.emplace(key, std::move(g)).first->second;
@@ -393,7 +403,8 @@ bool unpack_woff1(const uint8_t* data, size_t len, std::vector<uint8_t>& out_sfn
         uint32_t comp_len = abi::rd_be32(ent + 8);
         uint32_t orig_len = abi::rd_be32(ent + 12);
         uint32_t orig_csum = abi::rd_be32(ent + 16);
-        if (static_cast<size_t>(off) + comp_len > len) return false;
+        if (comp_len > len || off > len - comp_len) return false;
+        if (orig_len > (32u << 20)) return false; // Guard against malformed 4 GiB table length bomb
 
         std::vector<uint8_t> table_bytes;
         if (comp_len < orig_len) {

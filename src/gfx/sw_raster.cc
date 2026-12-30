@@ -232,7 +232,16 @@ void draw_border_rect(uint8_t* fb, int w, const IClip& clip, const std::vector<R
             const float seg = dotted ? std::max(1.5f, bw) : std::max(4.0f, bw * 3.0f);
             const float step = dotted ? std::max(3.0f, bw * 2.5f) : std::max(7.0f, bw * 5.0f);
             const float len = horiz ? er.w : er.h;
-            for (float p = 0.0f; p < len; p += step) {
+            if (!std::isfinite(len) || len <= 0.0f) return;
+            // Clip patterned border iteration to the visible clip rect (prevents huge/infinite float loops)
+            const float vis_lo = horiz ? (static_cast<float>(clip.x0) - er.x) : (static_cast<float>(clip.y0) - er.y);
+            const float vis_hi = horiz ? (static_cast<float>(clip.x1) - er.x) : (static_cast<float>(clip.y1) - er.y);
+            const float end_p = std::min(len, vis_hi);
+            if (end_p <= 0.0f || vis_lo >= len) return;
+            float start_p = 0.0f;
+            if (vis_lo > 0.0f) start_p = std::floor(vis_lo / step) * step;
+            for (float p = start_p; p < end_p; p += step) {
+                if (p + step <= p) break;
                 float d = std::min(seg, len - p);
                 Rect sr = horiz ? Rect{er.x + p, er.y, d, er.h} : Rect{er.x, er.y + p, er.w, d};
                 draw_fill_rect(fb, w, clip, rclips, sr, ec, dotted ? bw * 0.5f : 0.0f, cmd.opacity);

@@ -3152,6 +3152,43 @@ void test_deferred_nav_cookies_and_vstack() {
         }
     }
 #endif
+
+    // 5. Security hardening checks: URL CRLF rejection, TLD cookie poisoning rejection,
+    //    http->Secure cookie rejection, Wasm stack underflow trap, HTML depth cap
+    {
+        CHECK(!brwsr::Url::parse("https://example.com/a\r\nX-Evil: 1").valid);
+        brwsr::HttpClient http;
+        brwsr::Url u_http = brwsr::Url::parse("http://evil.com/");
+        brwsr::Url u_other_com = brwsr::Url::parse("https://victim.com/");
+        http.store_set_cookie(u_http, "poison=1; Domain=com; Path=/");
+        http.store_set_cookie(u_http, "sec=1; Secure; Path=/");
+        CHECK(http.build_cookie_header(u_other_com).empty());
+        CHECK(http.build_cookie_header(brwsr::Url::parse("https://evil.com/")).empty());
+
+        std::string deep_html = "<!doctype html><html><body>";
+        for (int i = 0; i < 700; ++i) deep_html += "<div>";
+        deep_html += "ok";
+        for (int i = 0; i < 700; ++i) deep_html += "</div>";
+        deep_html += "</body></html>";
+        auto deep_doc = brwsr::parse_html(deep_html);
+        CHECK(deep_doc != nullptr && deep_doc->root != nullptr);
+
+        // Wasm stack underflow (empty stack i32.add 0x6A) must trap cleanly, not UB/crash
+        const uint8_t bad_wasm[] = {
+            0x00,0x61,0x73,0x6D, 0x01,0x00,0x00,0x00,
+            0x01,0x04,0x01,0x60,0x00,0x00,
+            0x03,0x02,0x01,0x00,
+            0x07,0x05,0x01,0x01,'f',0x00,0x00,
+            0x0A,0x05,0x01,0x03,0x00,0x6A,0x0B
+        };
+        auto mod = std::make_shared<brwsr::WasmModule>();
+        std::string werr;
+        CHECK(brwsr::wasm_parse_module(bad_wasm, sizeof(bad_wasm), *mod, &werr));
+        brwsr::WasmInstance inst;
+        CHECK(inst.instantiate(mod, {}, nullptr, &werr));
+        std::vector<brwsr::WasmVal> out_vals;
+        CHECK(!inst.call("f", {}, out_vals, &werr));
+    }
 }
 
 } // namespace

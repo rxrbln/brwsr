@@ -181,7 +181,10 @@ bool decode_int(const uint8_t* data, size_t len, size_t& pos, uint8_t prefix_bit
     while (pos < len) {
         uint8_t b = data[pos++];
         if (shift > 28) return false;
-        val += static_cast<uint32_t>(b & 0x7Fu) << shift;
+        if (shift == 28 && (b & 0x7Fu) > 0x0Fu) return false;
+        uint32_t add = static_cast<uint32_t>(b & 0x7Fu) << shift;
+        if (val > 0xFFFFFFFFu - add) return false;
+        val += add;
         if ((b & 0x80u) == 0) {
             out = val;
             return true;
@@ -400,9 +403,10 @@ bool HpackCodec::decode(const uint8_t* data, size_t len, H2HeaderList& out) {
             insert_dynamic(n, v);
             out.emplace_back(std::move(n), std::move(v));
         } else if ((b & 0x20u) != 0) {
-            // Dynamic Table Size Update
+            // Dynamic Table Size Update (RFC 7541 §6.3: must not exceed SETTINGS_HEADER_TABLE_SIZE)
             uint32_t newsz = 0;
             if (!decode_int(data, len, pos, 5, newsz)) return false;
+            if (newsz > _protocol_max_table_size) return false;
             set_max_table_size(newsz);
         } else {
             // Literal without Indexing (0x00) or Never Indexed (0x10)

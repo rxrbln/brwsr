@@ -21,6 +21,7 @@ public:
 
     bool connect(int sock_fd, const std::string& host, std::string& error, bool offer_h2 = false);
     std::string negotiated_alpn() const;
+    size_t pending() const;
     ssize_t read(uint8_t* buf, size_t len);
     ssize_t write(const uint8_t* buf, size_t len);
     void close();

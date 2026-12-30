@@ -274,7 +274,7 @@ struct HtmlParser {
                 if (tag == "template" && !inserted->template_content) {
                     inserted->template_content = doc.create_element("#document-fragment");
                 }
-                stack.push_back(inserted);
+                if (stack.size() < 512) stack.push_back(inserted);
             }
         }
     }

@@ -277,6 +277,10 @@ bool WebSocketClient::write_raw(const uint8_t* data, size_t len) {
 
 ssize_t WebSocketClient::read_raw_nonblock(uint8_t* buf, size_t len) {
     if (_fd < 0) return -1;
+    if (_use_tls && _tls && _tls->pending() > 0) {
+        ssize_t r = _tls->read(buf, len);
+        return r > 0 ? r : -1;
+    }
     struct pollfd pfd{_fd, POLLIN, 0};
     int pr = ::poll(&pfd, 1, 0);
     if (pr == 0) return 0; // no data ready
@@ -296,6 +300,15 @@ ssize_t WebSocketClient::read_raw_nonblock(uint8_t* buf, size_t len) {
 bool WebSocketClient::connect(const Url& url, const std::string& origin, const std::string& protocols) {
     close_socket();
     if (!url.valid || (url.scheme != "ws" && url.scheme != "wss")) return false;
+    auto has_ctl = [](std::string_view s) {
+        for (char c : s) {
+            unsigned char uc = static_cast<unsigned char>(c);
+            if (uc < 0x20 || uc == 0x7F) return true;
+        }
+        return false;
+    };
+    if (has_ctl(origin) || has_ctl(protocols) || has_ctl(url.host) || has_ctl(url.path) || has_ctl(url.query))
+        return false;
     _url = url.str();
     _use_tls = (url.scheme == "wss");
     _state = State::Connecting;
@@ -369,7 +382,7 @@ bool WebSocketClient::connect(const Url& url, const std::string& origin, const s
     std::string_view hdr_view(hdr_buf.data(), hdr_end);
     size_t nl = hdr_view.find("\r\n");
     std::string_view status_line = (nl == std::string_view::npos) ? hdr_view : hdr_view.substr(0, nl);
-    if (status_line.find(" 101") == std::string_view::npos) {
+    if (!ascii_istarts_with(status_line, "http/1.1 101 ") && status_line != "HTTP/1.1 101") {
         close_socket();
         return false;
     }
@@ -407,14 +420,18 @@ bool WebSocketClient::connect(const Url& url, const std::string& origin, const s
 
 bool WebSocketClient::send_text(std::string_view msg) {
     if (_state != State::Open) return false;
+    uint32_t mask = 0;
+    fill_ws_random(reinterpret_cast<uint8_t*>(&mask), sizeof(mask));
     auto frame = ws_encode_frame(WsOpcode::Text, reinterpret_cast<const uint8_t*>(msg.data()),
-                                 msg.size(), true, next_mask_u32(_mask_rng), true);
+                                 msg.size(), true, mask, true);
     return write_raw(frame.data(), frame.size());
 }
 
 bool WebSocketClient::send_binary(const uint8_t* data, size_t len) {
     if (_state != State::Open) return false;
-    auto frame = ws_encode_frame(WsOpcode::Binary, data, len, true, next_mask_u32(_mask_rng), true);
+    uint32_t mask = 0;
+    fill_ws_random(reinterpret_cast<uint8_t*>(&mask), sizeof(mask));
+    auto frame = ws_encode_frame(WsOpcode::Binary, data, len, true, mask, true);
     return write_raw(frame.data(), frame.size());
 }
 
@@ -425,8 +442,10 @@ void WebSocketClient::close(uint16_t code, std::string_view reason) {
         std::vector<uint8_t> payload(2 + std::min<size_t>(reason.size(), 123));
         abi::wr_be16(payload.data(), code);
         if (payload.size() > 2) std::memcpy(payload.data() + 2, reason.data(), payload.size() - 2);
+        uint32_t mask = 0;
+        fill_ws_random(reinterpret_cast<uint8_t*>(&mask), sizeof(mask));
         auto frame = ws_encode_frame(WsOpcode::Close, payload.data(), payload.size(),
-                                     true, next_mask_u32(_mask_rng), true);
+                                     true, mask, true);
         write_raw(frame.data(), frame.size());
     }
     close_socket();

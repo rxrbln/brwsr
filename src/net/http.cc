@@ -74,7 +74,10 @@ bool gunzip(const uint8_t* src, size_t len, std::vector<uint8_t>& out) {
     if (pos + 8 > len) return false;
 
     uint32_t isize = abi::rd_le32(src + len - 4);
-    size_t cap = isize > 0 ? static_cast<size_t>(isize) : (len * 4 + 4096);
+    // Clamp initial allocation hint so a tiny crafted gzip trailer cannot pre-allocate 4 GiB;
+    // legitimate large payloads still grow dynamically on demand.
+    size_t hint = std::min<size_t>(isize, len * 8 + 65536);
+    size_t cap = hint > 0 ? hint : (len * 4 + 4096);
     for (int attempt = 0; attempt < 16; ++attempt) {
         out.resize(cap);
         size_t actual = 0;
@@ -132,6 +135,7 @@ void decompress_body(std::string_view content_encoding, std::vector<uint8_t>& bo
         pos = comma + 1;
     }
     for (auto it = tokens.rbegin(); it != tokens.rend(); ++it) {
+        if (tokens.size() > 4) break; // Reject pathological stacked Content-Encoding chains
         std::vector<uint8_t> uncomp;
         bool ok = false;
         if (*it == "br") {
@@ -158,11 +162,15 @@ bool decode_chunked(const uint8_t* src, size_t len, std::vector<uint8_t>& out) {
         bool any = false;
         for (size_t i = pos; i < line_end && src[i] != ';'; ++i) {
             int hv = hex_val(static_cast<char>(src[i]));
-            if (hv >= 0) { chunk_sz = (chunk_sz << 4) | static_cast<size_t>(hv); any = true; }
+            if (hv >= 0) {
+                if (chunk_sz > (SIZE_MAX >> 4)) return false;
+                chunk_sz = (chunk_sz << 4) | static_cast<size_t>(hv);
+                any = true;
+            }
         }
         pos = line_end + 2;
         if (!any || chunk_sz == 0) break;
-        if (pos + chunk_sz > len) chunk_sz = len - pos;
+        if (chunk_sz > len - pos) chunk_sz = len - pos;
         out.insert(out.end(), src + pos, src + pos + chunk_sz);
         pos += chunk_sz;
         if (pos + 2 <= len && src[pos] == '\r' && src[pos + 1] == '\n') pos += 2;
@@ -190,32 +198,69 @@ std::string guess_mime(std::string_view path) {
     return "text/plain; charset=utf-8";
 }
 
-bool is_chunked_complete(const uint8_t* src, size_t len) {
+// Incremental O(N) chunked transfer-encoding completion checker with overflow guards.
+struct ChunkScanState {
     size_t pos = 0;
-    while (pos < len) {
-        size_t line_end = pos;
+    bool complete = false;
+    bool error = false;
+};
+
+bool advance_chunked_complete(const uint8_t* src, size_t len, ChunkScanState& st) {
+    while (!st.complete && !st.error && st.pos < len) {
+        size_t line_end = st.pos;
         while (line_end + 1 < len && !(src[line_end] == '\r' && src[line_end + 1] == '\n')) ++line_end;
         if (line_end + 1 >= len) return false;
         size_t chunk_sz = 0;
         bool any = false;
-        for (size_t i = pos; i < line_end && src[i] != ';'; ++i) {
+        for (size_t i = st.pos; i < line_end && src[i] != ';'; ++i) {
             int hv = hex_val(static_cast<char>(src[i]));
-            if (hv >= 0) { chunk_sz = (chunk_sz << 4) | static_cast<size_t>(hv); any = true; }
+            if (hv >= 0) {
+                if (chunk_sz > (SIZE_MAX >> 4)) { st.error = true; return false; }
+                chunk_sz = (chunk_sz << 4) | static_cast<size_t>(hv);
+                any = true;
+            }
         }
-        if (!any) return false;
-        pos = line_end + 2;
+        if (!any) { st.error = true; return false; }
+        size_t body_pos = line_end + 2;
         if (chunk_sz == 0) {
-            if (pos + 2 <= len && src[pos] == '\r' && src[pos + 1] == '\n') return true;
-            for (size_t i = pos; i + 3 < len; ++i) {
-                if (src[i] == '\r' && src[i + 1] == '\n' && src[i + 2] == '\r' && src[i + 3] == '\n')
+            if (body_pos + 2 <= len && src[body_pos] == '\r' && src[body_pos + 1] == '\n') {
+                st.pos = body_pos + 2;
+                st.complete = true;
+                return true;
+            }
+            for (size_t i = body_pos; i + 3 < len; ++i) {
+                if (src[i] == '\r' && src[i + 1] == '\n' && src[i + 2] == '\r' && src[i + 3] == '\n') {
+                    st.pos = i + 4;
+                    st.complete = true;
                     return true;
+                }
             }
             return false;
         }
-        if (chunk_sz > len - pos) return false;
-        pos += chunk_sz;
-        if (pos + 2 > len) return false;
-        pos += 2;
+        if (chunk_sz > len - body_pos) return false;
+        size_t after = body_pos + chunk_sz;
+        if (after + 2 > len) return false;
+        st.pos = after + 2;
+    }
+    return st.complete;
+}
+
+bool is_valid_http_token(std::string_view s) {
+    if (s.empty()) return false;
+    for (char c : s) {
+        unsigned char u = static_cast<unsigned char>(c);
+        if (u <= 0x20 || u >= 0x7F) return false;
+        if (c == '(' || c == ')' || c == '<' || c == '>' || c == '@' || c == ',' || c == ';' ||
+            c == ':' || c == '\\' || c == '"' || c == '/' || c == '[' || c == ']' || c == '?' ||
+            c == '=' || c == '{' || c == '}') return false;
+    }
+    return true;
+}
+
+bool has_ctl_chars(std::string_view s) {
+    for (char c : s) {
+        unsigned char u = static_cast<unsigned char>(c);
+        if (u < 0x20 || u == 0x7F) return true;
     }
     return false;
 }
@@ -873,10 +918,20 @@ HttpResponse HttpClient::fetch(const Url& url, int max_redirects, bool xhr) {
     }
 
     HttpResponse r = fetch_uncached(url, max_redirects, xhr);
-    if (r.ok() && url.scheme != "about" && r.body.size() < (8u << 20)) {
+    bool cacheable = r.ok() && url.scheme != "about" && r.body.size() < (8u << 20);
+    if (cacheable) {
+        auto cc = r.headers.find("cache-control");
+        if (cc != r.headers.end()) {
+            std::string lcc = ascii_lower(cc->second);
+            if (lcc.find("no-store") != std::string::npos || lcc.find("private") != std::string::npos)
+                cacheable = false;
+        }
+    }
+    if (cacheable) {
 #ifndef BRWSR_KRNL
         std::lock_guard<std::mutex> lk(_cache_mu);
 #endif
+        if (_cache.size() >= 256) _cache.clear();
         _cache[key] = r;
     }
     return r;
@@ -902,6 +957,14 @@ HttpResponse HttpClient::follow_redirect(const Url& from_url, int status, std::s
                                          std::string_view req_body) {
     Url next = Url::resolve(from_url, location);
     if (!next.valid) return HttpResponse{};
+    // Security: never allow http(s) redirects to transition into file:// or other non-HTTP schemes
+    if ((from_url.scheme == "http" || from_url.scheme == "https") &&
+        next.scheme != "http" && next.scheme != "https") {
+        HttpResponse blocked;
+        blocked.final_url = from_url;
+        blocked.error = "Blocked cross-scheme redirect";
+        return blocked;
+    }
 
     // RFC 9110 §15.4.8 (307) & §15.4.9 (308): preserve exact method and request body.
     // RFC 9110 §15.4.4 (303): change to GET unless HEAD, dropping body.
@@ -1131,9 +1194,10 @@ void HttpClient::store_set_cookie(const Url& url, std::string_view set_cookie_he
     StoredCookie c;
     c.name = trim(pair.substr(0, eq));
     c.value = trim(pair.substr(eq + 1));
-    if (c.name.empty()) return;
+    if (c.name.empty() || has_ctl_chars(c.name) || has_ctl_chars(c.value)) return;
 
     std::string req_host = ascii_lower(url.host);
+    const bool req_secure = (url.scheme == "https" || url.scheme == "wss");
     c.domain = req_host;
     c.host_only = true;
     // RFC 6265 §5.1.4 default-path
@@ -1162,6 +1226,9 @@ void HttpClient::store_set_cookie(const Url& url, std::string_view set_cookie_he
             if (aval.front() == '.') aval.remove_prefix(1);
             std::string d = ascii_lower(aval);
             if (!d.empty()) {
+                // Reject TLD/public-suffix poisoning (e.g. Domain=com) and IP literals
+                size_t dot = d.find('.');
+                if (dot == std::string::npos || dot == 0 || dot + 1 >= d.size()) return;
                 // RFC 6265 §5.1.3 domain-match check: request host must equal d or end with "." + d
                 bool ok = (req_host == d) ||
                           (req_host.size() > d.size() &&
@@ -1178,14 +1245,20 @@ void HttpClient::store_set_cookie(const Url& url, std::string_view set_cookie_he
             if (parse_int(aval, ma) && ma <= 0) expired = true;
         } else if (ascii_ieq(aname, "secure")) {
             c.secure = true;
+        } else if (ascii_ieq(aname, "httponly")) {
+            c.http_only = true;
         }
     }
+    // RFC 6265bis: insecure origins cannot set Secure cookies
+    if (c.secure && !req_secure) return;
 
 #ifndef BRWSR_KRNL
     std::lock_guard<std::mutex> lk(_cookie_mu);
 #endif
     for (auto it = _cookies.begin(); it != _cookies.end(); ++it) {
         if (it->name == c.name && it->domain == c.domain && it->path == c.path) {
+            // Insecure origins cannot overwrite or delete an existing Secure cookie
+            if (it->secure && !req_secure) return;
             if (expired) _cookies.erase(it);
             else *it = std::move(c);
             return;
@@ -1440,12 +1513,21 @@ HttpResponse HttpClient::fetch_http(const Url& url, int redirects_left, bool xhr
         }
     }
 
+    if (!is_valid_http_token(meth) || has_ctl_chars(url.request_target()) || has_ctl_chars(authority)) {
+        close_conn();
+        r.error = "Invalid HTTP request";
+        return r;
+    }
+
     bool has_accept = false, has_ct = false, has_cookie = false, has_ua = false;
     std::string custom_hdrs;
     if (extra_headers) {
         for (const auto& kv : *extra_headers) {
+            if (!is_valid_http_token(kv.first) || has_ctl_chars(kv.second)) continue;
             std::string lk = ascii_lower(kv.first);
-            if (lk == "host" || lk == "content-length" || lk == "connection" || lk == "accept-encoding") continue;
+            if (lk == "host" || lk == "content-length" || lk == "connection" || lk == "accept-encoding" ||
+                lk == "transfer-encoding" || lk == "upgrade" || lk == "te" ||
+                ascii_istarts_with(lk, "proxy-")) continue;
             if (lk == "accept") has_accept = true;
             else if (lk == "content-type") has_ct = true;
             else if (lk == "cookie") has_cookie = true;
@@ -1495,7 +1577,9 @@ HttpResponse HttpClient::fetch_http(const Url& url, int redirects_left, bool xhr
     bool has_content_len = false;
     bool server_close = false;
     bool saw_eof = false;
+    bool conflicting_cl = false;
     size_t expected_content_len = 0;
+    ChunkScanState chunk_scan;
 
     for (int attempt = 0; attempt < 2; ++attempt) {
         size_t sent = 0;
@@ -1528,7 +1612,9 @@ HttpResponse HttpClient::fetch_http(const Url& url, int redirects_left, bool xhr
         has_content_len = false;
         server_close = false;
         saw_eof = false;
+        conflicting_cl = false;
         expected_content_len = 0;
+        chunk_scan = {};
         size_t hdr_scan_from = 0;
 
         for (;;) {
@@ -1577,8 +1663,13 @@ HttpResponse HttpClient::fetch_http(const Url& url, int redirects_left, bool xhr
                     } else if (k == "content-length") {
                         int cl_int = -1;
                         if (parse_int(v, cl_int) && cl_int >= 0) {
+                            size_t cl_sz = static_cast<size_t>(cl_int);
+                            if (has_content_len && expected_content_len != cl_sz) {
+                                conflicting_cl = true;
+                                server_close = true;
+                            }
                             has_content_len = true;
-                            expected_content_len = static_cast<size_t>(cl_int);
+                            expected_content_len = cl_sz;
                         }
                     } else if (k == "connection" && ascii_lower(v).find("close") != std::string::npos) {
                         server_close = true;
@@ -1589,10 +1680,11 @@ HttpResponse HttpClient::fetch_http(const Url& url, int redirects_left, bool xhr
                     bodyless_resp = true;
             }
             if (hdrs_inspected) {
+                if (conflicting_cl) { saw_eof = true; break; }
                 const size_t body_got = raw.size() - (hdr_end + 4);
                 if (bodyless_resp) break;
                 if (is_chunked_resp) {
-                    if (is_chunked_complete(raw.data() + hdr_end + 4, body_got)) break;
+                    if (advance_chunked_complete(raw.data() + hdr_end + 4, body_got, chunk_scan) || chunk_scan.error) break;
                 } else if (has_content_len && body_got >= expected_content_len) {
                     break;
                 }
@@ -1606,10 +1698,12 @@ HttpResponse HttpClient::fetch_http(const Url& url, int redirects_left, bool xhr
         break;
     }
 
+    const size_t body_avail = (hdr_end != std::string::npos) ? (raw.size() - (hdr_end + 4)) : 0;
     const bool can_keep_alive =
-        _pool && !server_close && !saw_eof && hdr_end != std::string::npos &&
-        (bodyless_resp || is_chunked_resp ||
-         (has_content_len && (raw.size() - (hdr_end + 4)) == expected_content_len));
+        _pool && !server_close && !saw_eof && !conflicting_cl && hdr_end != std::string::npos &&
+        ((bodyless_resp && body_avail == 0) ||
+         (is_chunked_resp && chunk_scan.complete && !chunk_scan.error && chunk_scan.pos == body_avail) ||
+         (!is_chunked_resp && has_content_len && body_avail == expected_content_len));
     if (can_keep_alive) {
         _pool->release(origin_key, fd, std::move(tls));
         fd = -1;
