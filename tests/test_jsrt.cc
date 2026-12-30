@@ -176,9 +176,26 @@ void test_dom_writes() {
         if (dirty_after(code)) CHECK(code); else CHECK(!code);
 }
 
+
+void test_insertion_errors() {
+    Page p("<html><body><div id=a><b id=b></b></div><div id=c><i id=i></i></div></body></html>");
+    p.eval("var $ = s => document.getElementById(s), a = $('a'), b = $('b'), c = $('c'), i = $('i'), d = document.createElement('u');"
+           "var name = f => { try { f(); return 'none'; } catch (e) { return e.name + (e instanceof DOMException); } }; var html = document.body.innerHTML");
+    CHECK(p.expect("[() => a.insertBefore(d, i), () => a.replaceChild(d, i), () => a.removeChild(i), () => a.removeChild(d)].map(name).join()",
+                   "NotFoundErrortrue,NotFoundErrortrue,NotFoundErrortrue,NotFoundErrortrue"));
+    CHECK(p.expect("[() => b.appendChild(a), () => b.insertBefore(a, null), () => a.replaceChild(a, b), () => a.appendChild(a)].map(name).join()",
+                   "HierarchyRequestErrortrue,HierarchyRequestErrortrue,HierarchyRequestErrortrue,HierarchyRequestErrortrue"));
+    CHECK(p.expect("document.body.innerHTML === html && d.parentNode === null", "true"));
+    // Valid calls do not throw, also next to itself
+    CHECK(p.expect("[() => a.insertBefore(d, b), () => a.insertBefore(d, d), () => a.replaceChild(b, d), () => a.replaceChild(b, b), () => a.removeChild(b), () => a.insertBefore(b, null)].map(name).join()",
+                   "none,none,none,none,none,none"));
+    CHECK(p.expect("a.innerHTML", "<b id=\"b\"></b>"));
+}
+
 } // namespace
 
 void run_jsrt_tests() {
     test_event_dispatch();
     test_dom_writes();
+    test_insertion_errors();
 }

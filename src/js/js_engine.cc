@@ -1281,6 +1281,14 @@ bool detach_to_bridge(DomBridge* br, Node* n) {
     return true;
 }
 
+// DOM "ensure pre-insertion validity"; throws, so call it before anything with a destructor is alive
+void check_insertion(JSRuntime* r, const Node* parent, const Node* child, const Node* ref) {
+    if (is_ancestor(child, parent))
+        r->throwVal(makeDomError(r, "HierarchyRequestError", "The new child node contains the parent"));
+    if (ref && ref->parent != parent)
+        r->throwVal(makeDomError(r, "NotFoundError", "The reference node is not a child of this node"));
+}
+
 bool remove_node_notify(DomBridge* br, Node* n) {
     ChildListRecord rec(br, n->parent);
     rec.removed({n});
@@ -15803,6 +15811,7 @@ void install_native_dom_prototypes(DomBridge* b, JSObject* node_proto, JSObject*
         Node* parent = unwrap_node(r, th);
         Node* child = (argc > 0) ? unwrap_node(r, a[0]) : nullptr;
         if (!br || !parent || !child) return JS_NULL;
+        check_insertion(r, parent, child, nullptr);
         bool track_ce = br->has_custom_elements && br->doc != nullptr;
         bool was_frag = is_fragment(child);
         Node* old_parent = was_frag ? nullptr : child->parent;
@@ -15851,6 +15860,7 @@ void install_native_dom_prototypes(DomBridge* b, JSObject* node_proto, JSObject*
         Node* child = (argc > 0) ? unwrap_node(r, a[0]) : nullptr;
         Node* ref = (argc > 1 && a[1] != JS_NULL && a[1] != JS_UNDEF) ? unwrap_node(r, a[1]) : nullptr;
         if (!br || !parent || !child) return JS_NULL;
+        check_insertion(r, parent, child, ref);
         bool track_ce = br->has_custom_elements && br->doc != nullptr && child != ref;
         bool was_frag = is_fragment(child);
         Node* old_parent = was_frag ? nullptr : child->parent;
@@ -15898,12 +15908,14 @@ void install_native_dom_prototypes(DomBridge* b, JSObject* node_proto, JSObject*
         Node* parent = unwrap_node(r, th);
         Node* child = (argc > 0) ? unwrap_node(r, a[0]) : nullptr;
         if (br && parent && child) {
+            if (child->parent != parent)
+                r->throwVal(makeDomError(r, "NotFoundError", "The node to be removed is not a child of this node"));
             Node* enc_sr = find_enclosing_shadow_root(parent);
             bool removed_slot = enc_sr && (subtree_has_slot(child) || (is_real_element(parent) && parent->tag == "slot"));
             bool was_connected_ce = br->has_custom_elements && br->doc &&
                                     is_connected_node(br->doc->root.get(), child) &&
                                     subtree_has_custom_tag(child, br->doc);
-            if (child->parent == parent && remove_node_notify(br, child)) {
+            if (remove_node_notify(br, child)) {
                 JSVal ret = a[0];
                 GcFrame gf_ret{r->gcTop, &ret, 1};
                 r->gcTop = &gf_ret;
@@ -15922,7 +15934,8 @@ void install_native_dom_prototypes(DomBridge* b, JSObject* node_proto, JSObject*
         Node* parent = unwrap_node(r, th);
         Node* nw = (argc > 0) ? unwrap_node(r, a[0]) : nullptr;
         Node* old = (argc > 1) ? unwrap_node(r, a[1]) : nullptr;
-        if (!br || !parent || !nw || !old || old->parent != parent) return JS_NULL;
+        if (!br || !parent || !nw || !old) return JS_NULL;
+        check_insertion(r, parent, nw, old);
         if (nw == old) return a[1];
         bool track_ce = br->has_custom_elements && br->doc != nullptr;
         bool was_frag = is_fragment(nw);
