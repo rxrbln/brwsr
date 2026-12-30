@@ -76,6 +76,10 @@ struct CalcParser {
     float root_px = 16.0f;
     float vw = 1280.0f;
     float vh = 800.0f;
+    int depth = 0;
+
+    // Nesting budget for parentheses, functions and sign chains; deeper expressions are invalid.
+    static constexpr int kMaxDepth = 100;
 
     void skip() {
         while (i < n && is_ascii_space(expr[i])) ++i;
@@ -121,6 +125,14 @@ struct CalcParser {
     }
 
     CalcVal parse_atom() {
+        if (depth >= kMaxDepth) return {};
+        ++depth;
+        CalcVal v = parse_atom_inner();
+        --depth;
+        return v;
+    }
+
+    CalcVal parse_atom_inner() {
         skip();
         if (i >= n) return {};
         if (expr[i] == '(') {
@@ -248,7 +260,7 @@ struct CalcParser {
 };
 
 CalcVal eval_calc_expr(std::string_view expr, float font_px, float root_px, float vw, float vh) {
-    CalcParser p{expr, 0, expr.size(), font_px, root_px, vw, vh};
+    CalcParser p{expr, 0, expr.size(), font_px, root_px, vw, vh, 0};
     CalcVal res = p.parse_add();
     p.skip();
     if (!res.ok || p.i < p.n) return {};
@@ -3185,13 +3197,14 @@ struct SlotProjection {
 };
 
 const Node* find_slot_in_tree(const Node* root, std::string_view slot_name) {
-    if (!root) return nullptr;
-    for (const auto& ch : root->children) {
-        if (!ch->is_element()) continue;
-        if (ch->tag == "slot" && ch->attr("name") == slot_name) return ch.get();
-        if (const Node* found = find_slot_in_tree(ch.get(), slot_name)) return found;
-    }
-    return nullptr;
+    const Node* hit = nullptr;
+    visit_tree(root, false, [&](const Node* n) {
+        if (hit) return false;
+        if (n != root && !n->is_element()) return false;
+        if (n != root && n->tag == "slot" && n->attr("name") == slot_name) hit = n;
+        return !hit;
+    });
+    return hit;
 }
 
 const Node* find_assigned_slot(const Node* host, const Node* light_child) {
@@ -3272,14 +3285,13 @@ void collect_shadow_styles(const Node* host, ShadowSheetCache& cache, const Medi
         if (it == cache.end()) it = cache.emplace(css, parse_css(css, env)).first;
         out_sheets.push_back(&it->second);
     };
-    std::function<void(const Node*)> walk_styles = [&](const Node* n) {
-        for (const auto& ch : n->children) {
-            if (!ch->is_element()) continue;
-            if (ch->tag == "style") add_css(ch->text_content());
-            else if (ch->tag != "template") walk_styles(ch.get());
-        }
-    };
-    if (host->shadow_root) walk_styles(host->shadow_root.get());
+    const Node* sroot = host->shadow_root.get();
+    visit_tree(sroot, false, [&](const Node* n) {
+        if (n == sroot) return true;
+        if (!n->is_element()) return false;
+        if (n->tag == "style") { add_css(n->text_content()); return false; }
+        return n->tag != "template";
+    });
     for (const auto& css : host->shadow_css) add_css(css);
 }
 
@@ -3333,7 +3345,8 @@ struct ShadowCompiled {
     RuleIndex index;
 };
 
-using ShadowRuleCache = std::unordered_map<uint64_t, std::vector<ShadowCompiled>>;
+// Entries are heap-allocated: walk frames keep pointers into them while the cache grows.
+using ShadowRuleCache = std::unordered_map<uint64_t, std::vector<std::unique_ptr<ShadowCompiled>>>;
 
 struct StyleScratch {
     std::vector<RuleHit> hits_none;
@@ -3402,7 +3415,7 @@ RuleIndex build_rule_index(const std::vector<const Stylesheet*>& sheets) {
             for (const auto& isel : inner) {
                 if (isel.parts.empty()) { all_bucketable = false; break; }
                 const SimpleSelector& ib = isel.parts.back();
-                if (ib.has_host_pseudo) { all_bucketable = false; break; }
+                if (ib.host_only) continue; // the host itself is matched separately
                 if (ib.has_nth_of_type) idx.has_nth_of_type = true;
                 if (!ib.id.empty() || !ib.classes.empty() || (!ib.tag.empty() && ib.tag != "*") ||
                     has_root_pseudo(ib) || !ib.attrs.empty()) {
@@ -3414,6 +3427,7 @@ RuleIndex build_rule_index(const std::vector<const Stylesheet*>& sheets) {
             if (!all_bucketable) continue;
             for (const auto& isel : inner) {
                 const SimpleSelector& ib = isel.parts.back();
+                if (ib.host_only) continue;
                 if (!ib.id.empty()) {
                     push_unique_bucket(idx.by_id[ib.id], e);
                 } else if (!ib.classes.empty()) {
@@ -3458,7 +3472,7 @@ RuleIndex build_rule_index(const std::vector<const Stylesheet*>& sheets) {
                     continue;
                 // :host / :host(...) on the rightmost compound only matches the shadow host itself
                 // (handled separately in the own_shadow_sheets loop), never light/shadow descendants.
-                if (back.has_host_pseudo) continue;
+                if (back.host_only) continue;
                 if (back.has_nth_of_type) idx.has_nth_of_type = true;
 
                 const RuleEntry entry{
@@ -3510,33 +3524,81 @@ const ShadowCompiled& get_or_build_shadow_compiled(const std::vector<const Style
     }
     auto& bucket = cache[h];
     for (const auto& entry : bucket) {
-        if (entry.key_sheets == scoped) return entry;
+        if (entry->key_sheets == scoped) return *entry;
     }
-    ShadowCompiled sc;
-    sc.key_sheets = scoped;
-    sc.ranks = build_layer_ranks(scoped, 1);
-    sc.index = build_rule_index(scoped);
+    auto sc = std::make_unique<ShadowCompiled>();
+    sc->key_sheets = scoped;
+    sc->ranks = build_layer_ranks(scoped, 1);
+    sc->index = build_rule_index(scoped);
     bucket.push_back(std::move(sc));
-    return bucket.back();
+    return *bucket.back();
 }
 
-void compute_rec(const Node* node, const ComputedStyle* parent, float root_font,
-                 const std::vector<const Stylesheet*>& sheets,
-                 const SheetLayerRanks& sheet_ranks,
-                 const RuleIndex& rule_index,
-                 const RegisteredPropMap& reg_props,
-                 const std::shared_ptr<const CustomPropMap>& root_custom_props,
-                 StyleScratch& scratch,
-                 StyleMap& out,
-                 const MediaEnv& env, ShadowSheetCache& shadow_cache,
-                 ShadowRuleCache& shadow_rule_cache,
-                 HostSheetsMap& host_sheets,
-                 CounterEnv& counters, std::vector<CounterSave>& parent_saves,
-                 uint64_t ancestor_bloom,
-                 std::string_view doc_hash = {},
-                 const Node* shadow_host = nullptr,
-                 const std::vector<SlotProjection>* slotted_chain = nullptr,
-                 const SiblingInfo* sib_info = nullptr) {
+// Rules that apply inside one tree: the light document or a single shadow tree.
+struct TreeRules {
+    const std::vector<const Stylesheet*>* sheets = nullptr;
+    const SheetLayerRanks* ranks = nullptr;
+    const RuleIndex* index = nullptr;
+    const Node* shadow_host = nullptr;
+};
+
+struct TagCounters {
+    std::unordered_map<std::string_view, std::pair<int, int>> tags; // tag -> {total, seen}
+
+    void add_total(std::string_view tag) { ++tags[tag].first; }
+    void next_seen(std::string_view tag, int& out_seen, int& out_total) {
+        auto& kv = tags[tag];
+        out_seen = ++kv.second;
+        out_total = kv.first;
+    }
+};
+
+// Explicit stack entry for the children of one styled node, so DOM depth never uses the call stack.
+struct WalkFrame {
+    const Node* node = nullptr;
+    const ComputedStyle* style = nullptr;
+    const decltype(Node::children)* list = nullptr;
+    TreeRules rules;
+    float root_font = 16.0f;
+    uint64_t bloom = 0;
+    size_t next = 0;
+    int elem_idx = 0;
+    int total_elems = 0;
+    bool check_slots = false;
+    std::unique_ptr<TagCounters> tag_counts; // only when :*-of-type rules exist
+    std::vector<CounterSave> saves;
+};
+
+struct StyleWalker {
+    const RegisteredPropMap& reg_props;
+    const std::shared_ptr<const CustomPropMap>& root_custom_props;
+    StyleMap& out;
+    const MediaEnv& env;
+    std::string_view doc_hash;
+    StyleScratch scratch;
+    ShadowSheetCache shadow_cache;
+    ShadowRuleCache shadow_rule_cache;
+    HostSheetsMap host_sheets;
+    CounterEnv counters;
+    std::vector<WalkFrame> stack;
+
+    // Styles `root` and all its descendants.
+    void run(const Node* root, const ComputedStyle* parent, float root_font, const TreeRules& rules,
+             uint64_t ancestor_bloom, const SiblingInfo* sib_info);
+    void style_node(const Node* node, const ComputedStyle* parent, float root_font, const TreeRules& rules,
+                    std::vector<CounterSave>& parent_saves, uint64_t ancestor_bloom,
+                    const std::vector<SlotProjection>* slotted_chain, const SiblingInfo* sib_info);
+    void push_children(const Node* node, const ComputedStyle* st, const decltype(Node::children)& list,
+                       const TreeRules& rules, float root_font, uint64_t bloom, bool check_slots);
+};
+
+void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, float root_font, const TreeRules& rules,
+                             std::vector<CounterSave>& parent_saves, uint64_t ancestor_bloom,
+                             const std::vector<SlotProjection>* slotted_chain, const SiblingInfo* sib_info) {
+    const auto& sheets = *rules.sheets;
+    const auto& sheet_ranks = *rules.ranks;
+    const auto& rule_index = *rules.index;
+    const Node* const shadow_host = rules.shadow_host;
     if (node->dirty_style_subtree) const_cast<Node*>(node)->dirty_style_subtree = false;
     // Skip Text & Comment nodes in StyleMap (40-50% RAM reduction; layout reads parent style for text)
     if (!node->is_element() && !node->is_document()) return;
@@ -4038,124 +4100,94 @@ void compute_rec(const Node* node, const ComputedStyle* parent, float root_font,
     const uint64_t self_bloom = node_bloom_bits(node);
     const uint64_t child_bloom = ancestor_bloom | self_bloom;
 
-    struct SmallTagCounters {
-        struct Entry { std::string_view tag; int total; int seen; };
-        Entry inline_buf[16];
-        size_t inline_n = 0;
-        std::unordered_map<std::string_view, std::pair<int, int>> overflow;
-
-        void add_total(std::string_view tag) {
-            for (size_t i = 0; i < inline_n; ++i) {
-                if (inline_buf[i].tag == tag) { ++inline_buf[i].total; return; }
-            }
-            if (inline_n < 16) {
-                inline_buf[inline_n++] = {tag, 1, 0};
-                return;
-            }
-            ++overflow[tag].first;
-        }
-        void next_seen(std::string_view tag, int& out_seen, int& out_total) {
-            for (size_t i = 0; i < inline_n; ++i) {
-                if (inline_buf[i].tag == tag) {
-                    out_seen = ++inline_buf[i].seen;
-                    out_total = inline_buf[i].total;
-                    return;
-                }
-            }
-            auto& kv = overflow[tag];
-            out_seen = ++kv.second;
-            out_total = kv.first;
-        }
-    };
-
-    auto walk_children_with_sibs = [&](const ChildList& list,
-                                       const std::vector<const Stylesheet*>& csheets,
-                                       const SheetLayerRanks& cranks,
-                                       const RuleIndex& cindex,
-                                       uint64_t cbloom,
-                                       const Node* cshadow_host,
-                                       bool check_slots,
-                                       std::vector<CounterSave>& csaves) {
-        int total_elems = 0;
-        for (const auto& ch : list) {
-            if (ch->is_element()) ++total_elems;
-        }
-        SmallTagCounters tag_counts;
-        const bool track_of_type = cindex.has_nth_of_type && total_elems > 1;
-        if (track_of_type) {
-            for (const auto& ch : list) {
-                if (ch->is_element()) tag_counts.add_total(ch->tag);
-            }
-        }
-        int elem_idx = 0;
-        for (const auto& ch : list) {
-            if (!ch->is_element() && !ch->is_document()) {
-                if (ch->dirty_style_subtree) ch->dirty_style_subtree = false;
-                continue;
-            }
-            SiblingInfo sinfo;
-            const SiblingInfo* sptr = nullptr;
-            if (ch->is_element()) {
-                ++elem_idx;
-                sinfo.node = ch.get();
-                sinfo.elem_index = elem_idx;
-                sinfo.total_elems = total_elems;
-                if (track_of_type) {
-                    tag_counts.next_seen(ch->tag, sinfo.of_type_index, sinfo.total_of_type);
-                }
-                sptr = &sinfo;
-            }
-            std::vector<SlotProjection> slot_chain;
-            const ComputedStyle* child_parent_st = self_st;
-            if (check_slots && node->shadow_root) {
-                // WHATWG DOM §4.2.2.3: follow multi-level <slot> forwarding chain across nested shadow roots
-                const Node* cur_host = node;
-                const Node* cur_child = ch.get();
-                for (int depth = 0; depth < 16; ++depth) {
-                    const Node* slot = find_assigned_slot(cur_host, cur_child);
-                    if (!slot) break;
-                    slot_chain.push_back({slot, cur_host});
-                    const Node* sp = slot->parent;
-                    if (sp && sp->is_element() && sp->shadow_root) {
-                        cur_host = sp;
-                        cur_child = slot;
-                    } else {
-                        break;
-                    }
-                }
-                // CSS Scoping L1: slotted nodes inherit styles & custom properties from their innermost flat-tree parent (<slot>)
-                for (size_t si = slot_chain.size(); si > 0; --si) {
-                    auto sit = out.find(slot_chain[si - 1].slot_node);
-                    if (sit != out.end()) {
-                        child_parent_st = &sit->second;
-                        break;
-                    }
-                }
-            }
-            compute_rec(ch.get(), child_parent_st, root_font, csheets, cranks, cindex, reg_props, root_custom_props, scratch, out,
-                        env, shadow_cache, shadow_rule_cache, host_sheets, counters, csaves, cbloom,
-                        doc_hash, cshadow_host, slot_chain.empty() ? nullptr : &slot_chain, sptr);
-        }
-    };
-
+    if (!node->children.empty())
+        push_children(node, self_st, node->children, rules, root_font, child_bloom, node->shadow_root != nullptr);
     if (node->shadow_root) {
         std::vector<const Stylesheet*> scoped;
         scoped.reserve(1 + own_shadow_sheets.size());
         if (!sheets.empty()) scoped.push_back(sheets[0]); // UA stylesheet
         for (const Stylesheet* ss : own_shadow_sheets) scoped.push_back(ss);
         const ShadowCompiled& sc = get_or_build_shadow_compiled(scoped, shadow_rule_cache);
-        std::vector<CounterSave> shadow_saves;
-        // Shadow tree ancestors start at the shadow host itself (self_bloom)
-        walk_children_with_sibs(node->shadow_root->children, scoped, sc.ranks, sc.index,
-                                self_bloom, node, false, shadow_saves);
-        if (!shadow_saves.empty()) restore_counters(counters, shadow_saves);
+        // Shadow tree ancestors start at the shadow host itself; it is styled before the light children.
+        push_children(node, self_st, node->shadow_root->children, {&sc.key_sheets, &sc.ranks, &sc.index, node},
+                      root_font, self_bloom, false);
     }
+}
 
-    if (!node->children.empty()) {
-        std::vector<CounterSave> child_saves;
-        walk_children_with_sibs(node->children, sheets, sheet_ranks, rule_index,
-                                child_bloom, shadow_host, node->shadow_root != nullptr, child_saves);
-        if (!child_saves.empty()) restore_counters(counters, child_saves);
+void StyleWalker::push_children(const Node* node, const ComputedStyle* st, const decltype(Node::children)& list,
+                                const TreeRules& rules, float root_font, uint64_t bloom, bool check_slots) {
+    WalkFrame f;
+    f.node = node;
+    f.style = st;
+    f.list = &list;
+    f.rules = rules;
+    f.root_font = root_font;
+    f.bloom = bloom;
+    f.check_slots = check_slots;
+    for (const auto& ch : list)
+        if (ch->is_element()) ++f.total_elems;
+    if (rules.index->has_nth_of_type && f.total_elems > 1) {
+        f.tag_counts = std::make_unique<TagCounters>();
+        for (const auto& ch : list)
+            if (ch->is_element()) f.tag_counts->add_total(ch->tag);
+    }
+    stack.push_back(std::move(f));
+}
+
+void StyleWalker::run(const Node* root, const ComputedStyle* parent, float root_font, const TreeRules& rules,
+                      uint64_t ancestor_bloom, const SiblingInfo* sib_info) {
+    std::vector<CounterSave> root_saves;
+    style_node(root, parent, root_font, rules, root_saves, ancestor_bloom, nullptr, sib_info);
+    while (!stack.empty()) {
+        WalkFrame& f = stack.back();
+        if (f.next == f.list->size()) {
+            if (!f.saves.empty()) restore_counters(counters, f.saves);
+            stack.pop_back();
+            continue;
+        }
+        const Node* ch = (*f.list)[f.next++].get();
+        if (!ch->is_element() && !ch->is_document()) {
+            if (ch->dirty_style_subtree) const_cast<Node*>(ch)->dirty_style_subtree = false;
+            continue;
+        }
+        SiblingInfo sinfo;
+        if (ch->is_element()) {
+            sinfo.node = ch;
+            sinfo.elem_index = ++f.elem_idx;
+            sinfo.total_elems = f.total_elems;
+            if (f.tag_counts) f.tag_counts->next_seen(ch->tag, sinfo.of_type_index, sinfo.total_of_type);
+        }
+        std::vector<SlotProjection> slot_chain;
+        const ComputedStyle* parent_st = f.style;
+        if (f.check_slots) {
+            // WHATWG DOM §4.2.2.3: follow multi-level <slot> forwarding chain across nested shadow roots
+            const Node* cur_host = f.node;
+            const Node* cur_child = ch;
+            for (int depth = 0; depth < 16; ++depth) {
+                const Node* slot = find_assigned_slot(cur_host, cur_child);
+                if (!slot) break;
+                slot_chain.push_back({slot, cur_host});
+                const Node* sp = slot->parent;
+                if (!sp || !sp->is_element() || !sp->shadow_root) break;
+                cur_host = sp;
+                cur_child = slot;
+            }
+            // CSS Scoping L1: slotted nodes inherit styles & custom properties from their innermost flat-tree parent (<slot>)
+            for (size_t si = slot_chain.size(); si > 0; --si) {
+                auto sit = out.find(slot_chain[si - 1].slot_node);
+                if (sit != out.end()) {
+                    parent_st = &sit->second;
+                    break;
+                }
+            }
+        }
+        // style_node() may grow the stack and move the frame, so the counter saves travel separately.
+        std::vector<CounterSave> saves = std::move(f.saves);
+        const TreeRules child_rules = f.rules;
+        const size_t self = stack.size() - 1;
+        style_node(ch, parent_st, f.root_font, child_rules, saves, f.bloom,
+                   slot_chain.empty() ? nullptr : &slot_chain, sinfo.node ? &sinfo : nullptr);
+        stack[self].saves = std::move(saves);
     }
 }
 
@@ -4243,21 +4275,16 @@ std::shared_ptr<const CompiledRuleSet> get_or_build_compiled(const std::vector<c
     return compiled;
 }
 
-void clear_dirty_subtree_flags(Node* n) {
-    if (!n) return;
-    n->dirty_style_subtree = false;
-    if (n->shadow_root) clear_dirty_subtree_flags(n->shadow_root.get());
-    for (const auto& ch : n->children) clear_dirty_subtree_flags(ch.get());
+void clear_dirty_subtree_flags(Node* root) {
+    visit_tree(root, true, [](Node* n) { n->dirty_style_subtree = false; return true; });
 }
 
-void collect_dirty_subtrees(Node* n, std::vector<Node*>& out) {
-    if (!n) return;
-    if (n->dirty_style_subtree) {
-        out.push_back(n);
-        return; // subtree restyle covers all descendants
-    }
-    if (n->shadow_root) collect_dirty_subtrees(n->shadow_root.get(), out);
-    for (const auto& ch : n->children) collect_dirty_subtrees(ch.get(), out);
+void collect_dirty_subtrees(Node* root, std::vector<Node*>& out) {
+    visit_tree(root, true, [&](Node* n) {
+        if (!n->dirty_style_subtree) return true;
+        out.push_back(n); // its restyle covers all descendants
+        return false;
+    });
 }
 
 } // namespace
@@ -4425,16 +4452,10 @@ StyleMap compute_styles(const Document& doc, const std::vector<Stylesheet>& auth
 
     StyleMap out;
     out.reserve(doc.node_id_limit() / 2u + 8u);
-    StyleScratch scratch;
-    ShadowSheetCache shadow_cache;
-    ShadowRuleCache shadow_rule_cache;
-    HostSheetsMap host_sheets;
-    CounterEnv counters;
-    std::vector<CounterSave> root_saves;
     if (doc.root) {
-        compute_rec(doc.root.get(), nullptr, 16.0f, all, compiled->ranks, compiled->rule_index,
-                    compiled->reg_props, compiled->default_root_custom_props, scratch, out, env, shadow_cache, shadow_rule_cache,
-                    host_sheets, counters, root_saves, 0ull, doc.url_hash);
+        StyleWalker walker{compiled->reg_props, compiled->default_root_custom_props, out, env, doc.url_hash,
+                           {}, {}, {}, {}, {}, {}};
+        walker.run(doc.root.get(), nullptr, 16.0f, {&all, &compiled->ranks, &compiled->rule_index, nullptr}, 0ull, nullptr);
     }
     return out;
 }
@@ -4522,25 +4543,20 @@ bool compute_styles_subtree_impl(const Document& doc, const Node* subtree_root,
     const CompiledRuleSet* compiled = compiled_ptr;
     ScopedHasMemo has_memo;
 
-    StyleScratch scratch;
-    ShadowSheetCache shadow_cache;
-    ShadowRuleCache shadow_rule_cache;
-    HostSheetsMap host_sheets;
-    CounterEnv counters;
-    std::vector<CounterSave> saves;
+    StyleWalker walker{compiled->reg_props, compiled->default_root_custom_props, styles, env, doc.url_hash,
+                       {}, {}, {}, {}, {}, {}};
 
     if (enclosing_shadow_host) {
         std::vector<const Stylesheet*> own_shadow;
-        collect_shadow_styles(enclosing_shadow_host, shadow_cache, env, own_shadow);
-        if (!own_shadow.empty()) host_sheets[enclosing_shadow_host] = own_shadow;
+        collect_shadow_styles(enclosing_shadow_host, walker.shadow_cache, env, own_shadow);
+        if (!own_shadow.empty()) walker.host_sheets[enclosing_shadow_host] = own_shadow;
         std::vector<const Stylesheet*> scoped;
         scoped.reserve(1 + own_shadow.size());
         scoped.push_back(&default_ua_stylesheet());
         for (const Stylesheet* ss : own_shadow) scoped.push_back(ss);
-        const ShadowCompiled& sc = get_or_build_shadow_compiled(scoped, shadow_rule_cache);
-        compute_rec(subtree_root, parent_st, root_font, scoped, sc.ranks, sc.index,
-                    compiled->reg_props, compiled->default_root_custom_props, scratch, styles, env, shadow_cache, shadow_rule_cache,
-                    host_sheets, counters, saves, anc_bloom, doc.url_hash, enclosing_shadow_host, nullptr, nullptr);
+        const ShadowCompiled& sc = get_or_build_shadow_compiled(scoped, walker.shadow_rule_cache);
+        walker.run(subtree_root, parent_st, root_font, {&sc.key_sheets, &sc.ranks, &sc.index, enclosing_shadow_host},
+                   anc_bloom, nullptr);
         return false;
     }
 
@@ -4569,9 +4585,8 @@ bool compute_styles_subtree_impl(const Document& doc, const Node* subtree_root,
         }
     }
 
-    compute_rec(subtree_root, parent_st, root_font, all, compiled->ranks, compiled->rule_index,
-                compiled->reg_props, compiled->default_root_custom_props, scratch, styles, env, shadow_cache, shadow_rule_cache,
-                host_sheets, counters, saves, anc_bloom, doc.url_hash, nullptr, nullptr, sptr);
+    walker.run(subtree_root, parent_st, root_font, {&all, &compiled->ranks, &compiled->rule_index, nullptr},
+               anc_bloom, sptr);
     return false;
 }
 

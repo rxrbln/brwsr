@@ -7949,6 +7949,7 @@ void run_life_tests();
 void run_net_tests();
 extern int g_net_pass, g_net_fail;
 void run_jsrt_tests();
+void run_css_tests();
 
 int main() {
     run_jsrt_tests();
@@ -7959,6 +7960,7 @@ int main() {
     run_gfx_tests();
     g_pass += g_gfx_pass;
     g_fail += g_gfx_fail;
+    run_css_tests();
     test_url();
     test_color();
     test_html_dom();

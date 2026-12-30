@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <climits>
 #include <cmath>
 #include <functional>
 #include <memory>
@@ -36,7 +37,10 @@ bool parse_strict_an_plus_b_int(std::string_view s, int& out) {
     for (; i < s.size(); ++i) {
         if (!is_ascii_digit(s[i])) return false;
     }
-    return parse_int(s, out);
+    // Out-of-range integers clamp to the representable range (CSS Syntax L3 §4.3.13)
+    const long long v = std::strtoll(std::string(s).c_str(), nullptr, 10);
+    out = static_cast<int>(std::clamp<long long>(v, INT_MIN, INT_MAX));
+    return true;
 }
 
 bool parse_an_plus_b_coeff(std::string_view expr, int& out_a, int& out_b) {
@@ -61,15 +65,10 @@ bool parse_an_plus_b_coeff(std::string_view expr, int& out_a, int& out_b) {
     else if (sa == "-") a = -1;
     else if (!parse_strict_an_plus_b_int(sa, a)) return false;
 
-    char sb_buf[32];
-    size_t sb_len = 0;
-    for (char c : s.substr(npos + 1)) {
-        if (!is_ascii_space(c)) {
-            if (sb_len >= sizeof(sb_buf) - 1) return false;
-            sb_buf[sb_len++] = c;
-        }
-    }
-    if (sb_len > 0 && !parse_strict_an_plus_b_int(std::string_view(sb_buf, sb_len), b)) return false;
+    std::string sb;
+    for (char c : s.substr(npos + 1))
+        if (!is_ascii_space(c)) sb.push_back(c);
+    if (!sb.empty() && !parse_strict_an_plus_b_int(sb, b)) return false;
     out_a = a;
     out_b = b;
     return true;
@@ -106,7 +105,7 @@ void split_nth_of_selector(std::string_view inner, std::string_view& out_anb, st
 
 inline bool match_an_plus_b(int a, int b, int idx) {
     if (a == 0) return idx == b;
-    int diff = idx - b;
+    const int64_t diff = static_cast<int64_t>(idx) - b;
     return (diff % a == 0) && (diff / a >= 0);
 }
 
@@ -262,9 +261,12 @@ SelectorCacheMap* g_selector_cache = nullptr;
 constexpr size_t kMaxSelectorCacheEntries = 1024;
 constexpr size_t kMaxCachedSelectorLen = 2048;
 
-SelectorListPtr parse_selector_list_cached(std::string_view input, int depth = 0);
-std::vector<ComplexSelector> parse_selector_list_uncached(std::string_view input, int depth = 0);
-ComplexSelector parse_complex_selector(std::string_view raw, int depth = 0);
+// `nest` is the selector list of the enclosing style rule, which `&` stands for (CSS Nesting L1).
+SelectorListPtr parse_selector_list_cached(std::string_view input, int depth = 0, const SelectorListPtr* nest = nullptr);
+bool has_nest_selector(std::string_view s);
+std::vector<ComplexSelector> parse_selector_list_uncached(std::string_view input, int depth = 0,
+                                                          const SelectorListPtr* nest = nullptr);
+ComplexSelector parse_complex_selector(std::string_view raw, int depth = 0, const SelectorListPtr* nest = nullptr);
 
 std::string strip_comments(std::string_view css) {
     std::string out;
@@ -332,7 +334,9 @@ std::string read_css_ident(std::string_view s, size_t& pos) {
     return out;
 }
 
-bool parse_simple_selector(std::string_view s, size_t& pos, SimpleSelector& out) {
+constexpr std::string_view kNestPseudo = "is(&)";
+
+bool parse_simple_selector(std::string_view s, size_t& pos, SimpleSelector& out, bool nested) {
     size_t n = s.size();
     bool any = false;
 
@@ -350,7 +354,16 @@ bool parse_simple_selector(std::string_view s, size_t& pos, SimpleSelector& out)
 
     while (pos < n) {
         char c = s[pos];
-        if (c == '#') {
+        if (c == '&') {
+            ++pos;
+            any = true;
+            // Repeated `&` match the same list; only their specificity adds up.
+            if (out.nest_refs++ > 0) continue;
+            const std::string_view name = nested ? kNestPseudo : std::string_view("scope");
+            if (!nested) out.has_scope_pseudo = true;
+            out.parsed_pseudos.push_back(parse_pseudo_entry(name));
+            out.pseudos.emplace_back(name);
+        } else if (c == '#') {
             ++pos;
             std::string id = read_css_ident(s, pos);
             if (!id.empty()) { out.id = std::move(id); any = true; }
@@ -432,7 +445,7 @@ bool parse_simple_selector(std::string_view s, size_t& pos, SimpleSelector& out)
                 ParsedPseudo pp = parse_pseudo_entry(pname);
                 if (pp.kind == ParsedPseudo::Kind::Scope) out.has_scope_pseudo = true;
                 else if (pp.kind == ParsedPseudo::Kind::Host || pp.kind == ParsedPseudo::Kind::HostFn)
-                    out.has_host_pseudo = true;
+                    out.has_host_pseudo = out.host_only = true;
                 else if (pp.kind == ParsedPseudo::Kind::FirstOfType ||
                          pp.kind == ParsedPseudo::Kind::LastOfType ||
                          pp.kind == ParsedPseudo::Kind::OnlyOfType ||
@@ -451,55 +464,101 @@ bool parse_simple_selector(std::string_view s, size_t& pos, SimpleSelector& out)
     return any;
 }
 
-ComplexSelector parse_complex_selector(std::string_view raw, int depth) {
+// Bits demanded by every alternative of each :is()/:where()/`&` list in a compound.
+template <class F>
+uint64_t is_lists_bloom(const SimpleSelector& ss, F&& alt_bits) {
+    uint64_t bits = 0;
+    for (size_t pi = 0; pi < ss.pseudo_selectors.size(); ++pi) {
+        if (ss.parsed_pseudos[pi].kind != ParsedPseudo::Kind::IsOrWhere) continue;
+        const auto& list = ss.pseudo_selectors[pi];
+        if (!list || list->empty()) continue;
+        uint64_t common = ~0ull;
+        for (const auto& alt : *list) common &= alt_bits(alt);
+        bits |= common;
+    }
+    return bits;
+}
+
+uint64_t compound_bloom(const SimpleSelector& ss) {
+    uint64_t bits = is_lists_bloom(ss, [](const ComplexSelector& alt) { return alt.subject_bloom; });
+    if (!ss.tag.empty() && ss.tag != "*") bits |= selector_bloom_bits('t', ss.tag);
+    if (!ss.id.empty()) bits |= selector_bloom_bits('#', ss.id);
+    for (const auto& cls : ss.classes) bits |= selector_bloom_bits('.', cls);
+    return bits;
+}
+
+ComplexSelector parse_complex_selector(std::string_view raw, int depth, const SelectorListPtr* nest) {
     ComplexSelector cs;
     if (depth > 16) return cs;
     std::string_view s = trim_view(raw);
     size_t pos = 0, n = s.size();
     while (pos < n) {
         SimpleSelector ss;
-        if (!parse_simple_selector(s, pos, ss)) break;
-        if (!ss.id.empty()) ++cs.specificity.a;
-        uint16_t pseudo_a = 0, pseudo_b = 0, pseudo_c = 0;
+        if (!parse_simple_selector(s, pos, ss, nest != nullptr)) break;
+        Specificity spec;
+        if (!ss.id.empty()) spec.a = 1;
+        if (!ss.tag.empty() && ss.tag != "*") spec.c = 1;
+        spec.b = Specificity::add(static_cast<unsigned>(std::min<size_t>(ss.classes.size(), 1023)),
+                                  static_cast<unsigned>(std::min<size_t>(ss.attrs.size(), 1023)));
+        if (ss.nest_refs > 0) cs.has_nest_ref = true;
         ss.pseudo_selectors.resize(ss.pseudos.size());
         for (size_t pi = 0; pi < ss.pseudos.size(); ++pi) {
             const auto& p = ss.pseudos[pi];
+            if (nest && p == kNestPseudo) {
+                ss.pseudo_selectors[pi] = *nest;
+                Specificity best{};
+                bool any_host = false, all_host = true;
+                for (const auto& isel : **nest) {
+                    if (isel.specificity.packed() > best.packed()) best = isel.specificity;
+                    any_host |= isel.parts.back().has_host_pseudo;
+                    all_host &= isel.parts.back().host_only;
+                    ss.parsed_pseudos[pi].memoize |= isel.has_nest_ref;
+                }
+                if (any_host) ss.has_host_pseudo = true;
+                if (all_host) ss.host_only = true;
+                for (int k = std::clamp<int>(ss.nest_refs, 1, 1023); k-- > 0;) spec.add(best);
+                cs.has_nest_ref = true;
+                continue;
+            }
             if (p.rfind("where(", 0) == 0 && p.back() == ')') {
                 // :where() has zero specificity; still pre-parse inner selector list once
-                ss.pseudo_selectors[pi] = parse_selector_list_cached(std::string_view(p).substr(6, p.size() - 7), depth + 1);
+                ss.pseudo_selectors[pi] = parse_selector_list_cached(std::string_view(p).substr(6, p.size() - 7), depth + 1, nest);
                 continue;
             }
             if ((p.rfind("not(", 0) == 0 || p.rfind("is(", 0) == 0) && p.back() == ')') {
                 size_t open = p.find('(');
-                if (auto inner = parse_selector_list_cached(std::string_view(p).substr(open + 1, p.size() - open - 2), depth + 1)) {
+                if (auto inner = parse_selector_list_cached(std::string_view(p).substr(open + 1, p.size() - open - 2), depth + 1, nest)) {
                     ss.pseudo_selectors[pi] = inner;
                     Specificity best{};
                     for (const auto& isel : *inner)
                         if (isel.specificity.packed() > best.packed()) best = isel.specificity;
-                    pseudo_a += best.a; pseudo_b += best.b; pseudo_c += best.c;
+                    spec.add(best);
+                    for (const auto& isel : *inner) cs.has_nest_ref |= isel.has_nest_ref;
                 }
                 continue;
             }
             if (p.rfind("slotted(", 0) == 0 && p.back() == ')') {
                 // CSS Scoping L1 §3.2: ::slotted(S) has specificity of pseudo-element (0,0,1) + S
                 Specificity best{};
-                if (auto inner = parse_selector_list_cached(std::string_view(p).substr(8, p.size() - 9), depth + 1)) {
+                if (auto inner = parse_selector_list_cached(std::string_view(p).substr(8, p.size() - 9), depth + 1, nest)) {
                     ss.pseudo_selectors[pi] = inner;
                     for (const auto& isel : *inner)
                         if (isel.specificity.packed() > best.packed()) best = isel.specificity;
                 }
-                pseudo_a += best.a; pseudo_b += best.b; pseudo_c += static_cast<uint16_t>(best.c + 1);
+                spec.add(best);
+                spec.add({0, 0, 1});
                 continue;
             }
             if (p.rfind("host(", 0) == 0 && p.back() == ')') {
                 // CSS Scoping L1 §3.1: :host(S) has specificity of pseudo-class (0,1,0) + S
                 Specificity best{};
-                if (auto inner = parse_selector_list_cached(std::string_view(p).substr(5, p.size() - 6), depth + 1)) {
+                if (auto inner = parse_selector_list_cached(std::string_view(p).substr(5, p.size() - 6), depth + 1, nest)) {
                     ss.pseudo_selectors[pi] = inner;
                     for (const auto& isel : *inner)
                         if (isel.specificity.packed() > best.packed()) best = isel.specificity;
                 }
-                pseudo_a += best.a; pseudo_b += static_cast<uint16_t>(best.b + 1); pseudo_c += best.c;
+                spec.add(best);
+                spec.add({0, 1, 0});
                 continue;
             }
             if (p.rfind("has(", 0) == 0 && p.back() == ')') {
@@ -522,7 +581,7 @@ ComplexSelector parse_complex_selector(std::string_view raw, int depth) {
                         if (rel[0] == '>') { lead = Combinator::Child; sub_sel = trim_view(rel.substr(1)); }
                         else if (rel[0] == '+') { lead = Combinator::Adjacent; sub_sel = trim_view(rel.substr(1)); }
                         else if (rel[0] == '~') { lead = Combinator::Sibling; sub_sel = trim_view(rel.substr(1)); }
-                        if (auto inner = parse_selector_list_cached(sub_sel, depth + 1)) {
+                        if (auto inner = parse_selector_list_cached(sub_sel, depth + 1, nest)) {
                             if (!inner->empty()) branches.push_back({lead, std::move(inner)});
                         }
                     }
@@ -530,12 +589,9 @@ ComplexSelector parse_complex_selector(std::string_view raw, int depth) {
                 if (ss.pseudo_has_branches.size() <= pi) ss.pseudo_has_branches.resize(ss.pseudos.size());
                 ss.pseudo_has_branches[pi] = std::move(branches);
             }
-            ++pseudo_b;
+            spec.add({0, 1, 0});
         }
-        cs.specificity.a += pseudo_a;
-        cs.specificity.b += static_cast<uint16_t>(ss.classes.size() + ss.attrs.size() + pseudo_b);
-        cs.specificity.c += pseudo_c;
-        if (!ss.tag.empty() && ss.tag != "*") ++cs.specificity.c;
+        cs.specificity.add(spec);
         cs.parts.push_back(std::move(ss));
 
         bool saw_ws = false;
@@ -562,47 +618,105 @@ ComplexSelector parse_complex_selector(std::string_view raw, int depth) {
     uint64_t ab = 0;
     for (size_t i = 0; i + 1 < cs.parts.size(); ++i) {
         if (cs.combinators[i] == Combinator::Descendant || cs.combinators[i] == Combinator::Child) {
-            const SimpleSelector& ap = cs.parts[i];
-            if (!ap.tag.empty() && ap.tag != "*") ab |= selector_bloom_bits('t', ap.tag);
-            if (!ap.id.empty()) ab |= selector_bloom_bits('#', ap.id);
-            for (const auto& cls : ap.classes) ab |= selector_bloom_bits('.', cls);
+            ab |= compound_bloom(cs.parts[i]);
         }
     }
+    // Siblings share their ancestors, so what `:is()`/`&` demands above any compound holds for the subject.
+    for (const auto& part : cs.parts) ab |= is_lists_bloom(part, [](const ComplexSelector& alt) { return alt.ancestor_bloom; });
     cs.ancestor_bloom = ab;
+    cs.subject_bloom = compound_bloom(cs.parts.back());
     return cs;
 }
 
-bool eval_media_feature(std::string_view cond, const MediaEnv& env) {
-    const float vw = env.vw, vh = env.vh;
-    cond = trim_view(cond);
-    if (cond.empty()) return true;
-    while (cond.size() >= 2 && cond.front() == '(' && cond.back() == ')') {
-        int d = 0;
-        bool wraps = true;
-        for (size_t i = 0; i < cond.size(); ++i) {
-            if (cond[i] == '(') ++d;
-            else if (cond[i] == ')') --d;
-            if (d == 0 && i + 1 < cond.size()) { wraps = false; break; }
+// Nesting budget for parenthesised @media/@supports/@container conditions; deeper ones are invalid.
+constexpr int kMaxConditionDepth = 64;
+
+// Linear-time evaluator of the CSS Conditional Rules L3 / Media Queries L4 grammar:
+// `not X`, `X and X ...` or `X or X ...`, where X is `(condition)`, `(feature)` or `function(...)`.
+template <class Leaf>
+struct ConditionParser {
+    enum class Value : uint8_t { False, True, Invalid };
+
+    std::string_view s; // lowercase
+    const Leaf& leaf;
+    size_t pos = 0;
+
+    void skip() { while (pos < s.size() && is_ascii_space(s[pos])) ++pos; }
+    bool done() { skip(); return pos >= s.size(); }
+    bool keyword(std::string_view kw) {
+        skip();
+        if (s.substr(pos, kw.size()) != kw) return false;
+        const size_t end = pos + kw.size();
+        if (end < s.size() && !is_ascii_space(s[end]) && s[end] != '(') return false;
+        pos = end;
+        return true;
+    }
+    static Value make(bool b) { return b ? Value::True : Value::False; }
+
+    // Consumes up to the parenthesis matching the already consumed '('.
+    bool skip_block() {
+        int d = 1;
+        char q = 0;
+        while (pos < s.size()) {
+            const char c = s[pos++];
+            if (q) { if (c == '\\' && pos < s.size()) ++pos; else if (c == q) q = 0; }
+            else if (c == '"' || c == '\'') q = c;
+            else if (c == '(') ++d;
+            else if (c == ')' && --d == 0) return true;
         }
-        if (!wraps) break;
-        cond = trim_view(cond.substr(1, cond.size() - 2));
+        return false;
     }
 
-    auto find_top_kw = [](std::string_view s, std::string_view kw) -> size_t {
-        int d = 0;
-        for (size_t i = 0; i + kw.size() <= s.size(); ++i) {
-            if (s[i] == '(') ++d;
-            else if (s[i] == ')' && d > 0) --d;
-            if (d == 0 && s.substr(i, kw.size()) == kw) return i;
+    Value operand(int depth) {
+        skip();
+        const size_t start = pos;
+        while (pos < s.size() && (is_ascii_alpha(s[pos]) || is_ascii_digit(s[pos]) || s[pos] == '-')) ++pos;
+        const bool is_fn = pos > start;
+        if (pos >= s.size() || s[pos] != '(') return Value::Invalid;
+        ++pos;
+        if (is_fn) {
+            if (!skip_block()) return Value::Invalid;
+            return make(leaf(s.substr(start, pos - start)));
         }
-        return std::string_view::npos;
-    };
-    if (size_t p = find_top_kw(cond, " or "); p != std::string_view::npos)
-        return eval_media_feature(cond.substr(0, p), env) || eval_media_feature(cond.substr(p + 4), env);
-    if (size_t p = find_top_kw(cond, " and "); p != std::string_view::npos)
-        return eval_media_feature(cond.substr(0, p), env) && eval_media_feature(cond.substr(p + 5), env);
-    if (cond.size() > 4 && cond.substr(0, 4) == "not ")
-        return !eval_media_feature(cond.substr(4), env);
+        skip();
+        const std::string_view rest = s.substr(pos);
+        if (!rest.empty() && (rest[0] == '(' || rest.rfind("not ", 0) == 0 || rest.rfind("not(", 0) == 0 ||
+                              rest.rfind("selector(", 0) == 0 || rest.rfind("style(", 0) == 0)) {
+            if (depth >= kMaxConditionDepth) return Value::Invalid;
+            const Value v = condition(depth + 1);
+            skip();
+            if (v == Value::Invalid || pos >= s.size() || s[pos] != ')') return Value::Invalid;
+            ++pos;
+            return v;
+        }
+        const size_t body = pos;
+        if (!skip_block()) return Value::Invalid;
+        return make(leaf(trim_view(s.substr(body, pos - body - 1))));
+    }
+
+    Value condition(int depth = 0, bool allow_or = true) {
+        if (keyword("not")) {
+            const Value v = operand(depth);
+            return v == Value::Invalid ? v : make(v == Value::False);
+        }
+        Value acc = operand(depth);
+        bool has_and = false, has_or = false;
+        while (acc != Value::Invalid) {
+            const bool is_and = !has_or && keyword("and");
+            if (!is_and && (has_and || !allow_or || !keyword("or"))) break;
+            (is_and ? has_and : has_or) = true;
+            const Value rhs = operand(depth);
+            if (rhs == Value::Invalid) return rhs;
+            acc = is_and ? make(acc == Value::True && rhs == Value::True)
+                         : make(acc == Value::True || rhs == Value::True);
+        }
+        return acc;
+    }
+};
+
+bool eval_media_feature(std::string_view cond, const MediaEnv& env) {
+    const float vw = env.vw, vh = env.vh;
+    if (cond.empty()) return true;
 
     auto parse_mq_px = [](std::string_view v, float& px) -> bool {
         v = trim_view(v);
@@ -735,80 +849,44 @@ bool eval_media_feature(std::string_view cond, const MediaEnv& env) {
 }
 
 bool eval_media_clause(std::string_view clause, const MediaEnv& env) {
-    std::string low = ascii_lower(trim_view(clause));
+    const std::string low = ascii_lower(trim_view(clause));
     if (low.empty() || low == "all" || low == "screen") return true;
-    bool negate = false;
-    if (low.rfind("not ", 0) == 0) { negate = true; low = trim(std::string_view(low).substr(4)); }
-    if (low.rfind("only ", 0) == 0) low = trim(std::string_view(low).substr(5));
+    auto leaf = [&env](std::string_view f) { return eval_media_feature(f, env); };
+    using Parser = ConditionParser<decltype(leaf)>;
+    Parser p{low, leaf};
 
-    // Check media type prefix before first '('
-    size_t first_p = low.find('(');
-    std::string_view mtype = trim_view(first_p == std::string::npos ? std::string_view(low) : std::string_view(low).substr(0, first_p));
-    if (mtype.size() >= 4 && mtype.substr(mtype.size() - 4) == " and")
-        mtype = trim_view(mtype.substr(0, mtype.size() - 4));
-    bool result = true;
-    if (!mtype.empty() && mtype != "all" && mtype != "screen") {
-        if (mtype == "print" || mtype == "speech") result = false;
+    const bool negate = p.keyword("not");
+    if (!negate) p.keyword("only");
+    p.skip();
+    if (p.pos < low.size() && low[p.pos] == '(') {
+        p.pos = 0;
+        return p.condition() == Parser::Value::True && p.done();
     }
-
-    size_t pos = 0;
-    while (result && (pos = low.find('(', pos)) != std::string::npos) {
-        int depth = 1;
-        size_t end = pos + 1;
-        while (end < low.size() && depth > 0) {
-            if (low[end] == '(') ++depth;
-            else if (low[end] == ')') --depth;
-            ++end;
-        }
-        std::string_view cond = trim_view(std::string_view(low).substr(pos + 1, end - pos - 2));
-        pos = end;
-        if (!eval_media_feature(cond, env)) result = false;
+    const size_t start = p.pos;
+    while (p.pos < low.size() && (is_ascii_alpha(low[p.pos]) || low[p.pos] == '-')) ++p.pos;
+    const std::string_view type = std::string_view(low).substr(start, p.pos - start);
+    if (type.empty() || type == "and" || type == "or" || type == "not" || type == "only") return false;
+    bool result = (type == "all" || type == "screen");
+    if (!p.done()) {
+        if (!p.keyword("and")) return false;
+        const auto v = p.condition(0, /*allow_or=*/false);
+        if (v == Parser::Value::Invalid || !p.done()) return false;
+        result = result && v == Parser::Value::True;
     }
-    return negate ? !result : result;
+    return result != negate;
 }
 
 // CSS Conditional Rules L3: evaluate @supports accurately against supported features
-bool eval_supports_condition(std::string_view cond) {
-    std::string low = ascii_lower(trim_view(cond));
-    if (low.empty()) return false;
-    while (low.size() >= 2 && low.front() == '(' && low.back() == ')') {
-        int d = 0;
-        bool wraps = true;
-        for (size_t i = 0; i < low.size(); ++i) {
-            if (low[i] == '(') ++d;
-            else if (low[i] == ')') --d;
-            if (d == 0 && i + 1 < low.size()) { wraps = false; break; }
-        }
-        if (!wraps) break;
-        low = trim(std::string_view(low).substr(1, low.size() - 2));
-    }
-
-    auto find_top_kw = [](std::string_view s, std::string_view kw) -> size_t {
-        int d = 0;
-        for (size_t i = 0; i + kw.size() <= s.size(); ++i) {
-            if (s[i] == '(') ++d;
-            else if (s[i] == ')' && d > 0) --d;
-            if (d == 0 && s.substr(i, kw.size()) == kw) return i;
-        }
-        return std::string_view::npos;
-    };
-    if (size_t p = find_top_kw(low, " or "); p != std::string_view::npos)
-        return eval_supports_condition(std::string_view(low).substr(0, p)) ||
-               eval_supports_condition(std::string_view(low).substr(p + 4));
-    if (size_t p = find_top_kw(low, " and "); p != std::string_view::npos)
-        return eval_supports_condition(std::string_view(low).substr(0, p)) &&
-               eval_supports_condition(std::string_view(low).substr(p + 5));
-    if (low.rfind("not ", 0) == 0)
-        return !eval_supports_condition(std::string_view(low).substr(4));
+bool eval_supports_feature(std::string_view low) {
     if (low.rfind("selector(", 0) == 0 && low.back() == ')') {
-        auto sels = parse_selector_list_cached(std::string_view(low).substr(9, low.size() - 10));
+        auto sels = parse_selector_list_cached(low.substr(9, low.size() - 10));
         return sels && !sels->empty();
     }
 
     size_t colon = low.find(':');
     if (colon == std::string_view::npos) return false;
-    std::string_view prop = trim_view(std::string_view(low).substr(0, colon));
-    std::string_view val = trim_view(std::string_view(low).substr(colon + 1));
+    std::string_view prop = trim_view(low.substr(0, colon));
+    std::string_view val = trim_view(low.substr(colon + 1));
     if (prop.empty() || val.empty()) return false;
     if (prop.size() >= 2 && prop[0] == '-' && prop[1] == '-') return true;
     if (prop.rfind("-webkit-", 0) == 0 || prop.rfind("-moz-", 0) == 0 || prop.rfind("-ms-", 0) == 0)
@@ -834,57 +912,23 @@ bool eval_supports_condition(std::string_view cond) {
     return true;
 }
 
-// CSS Containment L3: evaluate @container size queries against viewport dimensions
-bool eval_container_query(std::string_view query, const MediaEnv& env) {
-    std::string low = ascii_lower(trim_view(query));
-    if (low.empty()) return true;
-    size_t lp = low.find('(');
-    if (lp == std::string::npos) return true;
-    std::string_view prefix = trim_view(std::string_view(low).substr(0, lp));
-    if (prefix.rfind("not", 0) == 0 && (prefix.size() == 3 || is_ascii_space(prefix[3])))
-        return eval_media_feature(low, env);
-    return eval_media_feature(std::string_view(low).substr(lp), env);
+bool eval_supports_condition(std::string_view cond) {
+    const std::string low = ascii_lower(trim_view(cond));
+    auto leaf = [](std::string_view f) { return eval_supports_feature(f); };
+    ConditionParser<decltype(leaf)> p{low, leaf};
+    return p.condition() == decltype(p)::Value::True && p.done();
 }
 
-std::string expand_nested_selector(std::string_view parent_sel, std::string_view sub_sel) {
-    auto split_top = [](std::string_view s) {
-        std::vector<std::string_view> parts;
-        size_t start = 0;
-        int par = 0, brk = 0;
-        for (size_t i = 0; i <= s.size(); ++i) {
-            if (i < s.size()) {
-                char c = s[i];
-                if (c == '\\' && i + 1 < s.size()) { ++i; continue; }
-                if (c == '(') ++par; else if (c == ')' && par > 0) --par;
-                else if (c == '[') ++brk; else if (c == ']' && brk > 0) --brk;
-            }
-            if (i == s.size() || (s[i] == ',' && par == 0 && brk == 0)) {
-                std::string_view p = trim_view(s.substr(start, i - start));
-                if (!p.empty()) parts.push_back(p);
-                start = i + 1;
-            }
-        }
-        return parts;
-    };
-    auto parents = split_top(parent_sel);
-    auto subs = split_top(sub_sel);
-    std::string out;
-    for (auto p : parents) {
-        for (auto s : subs) {
-            if (!out.empty()) out += ", ";
-            if (s.find('&') != std::string_view::npos) {
-                for (char c : s) {
-                    if (c == '&') out.append(p);
-                    else out.push_back(c);
-                }
-            } else {
-                out.append(p);
-                out.push_back(' ');
-                out.append(s);
-            }
-        }
-    }
-    return out;
+// CSS Containment L3: evaluate @container size queries against viewport dimensions
+bool eval_container_query(std::string_view query, const MediaEnv& env) {
+    const std::string low = ascii_lower(trim_view(query));
+    if (low.find('(') == std::string::npos) return true;
+    auto leaf = [&env](std::string_view f) { return f.rfind("style(", 0) == 0 || eval_media_feature(f, env); };
+    ConditionParser<decltype(leaf)> p{low, leaf};
+    // Optional container name before the condition
+    while (p.pos < low.size() && low[p.pos] != '(' && !is_ascii_space(low[p.pos])) ++p.pos;
+    if (low[p.pos] == '(' || std::string_view(low).substr(0, p.pos) == "not") p.pos = 0;
+    return p.condition() == decltype(p)::Value::True && p.done();
 }
 
 std::string normalize_layer_name(std::string_view raw) {
@@ -902,6 +946,16 @@ std::string normalize_layer_name(std::string_view raw) {
         s = dot + 1;
     }
     return out;
+}
+
+// Depth budget for dotted and nested @layer names; every level registers its own full name.
+constexpr size_t kMaxLayerDepth = 64;
+
+// Full name of a (sub)layer, or empty when it is nested deeper than kMaxLayerDepth.
+std::string join_layer_name(const std::string& outer, std::string_view name) {
+    std::string full = outer.empty() ? std::string(name) : outer + "." + std::string(name);
+    const auto dots = static_cast<size_t>(std::count(full.begin(), full.end(), '.'));
+    return dots < kMaxLayerDepth ? full : std::string{};
 }
 
 // Registers a cascade layer in sheet.layer_order (CSS Cascade L5 §6.4):
@@ -975,7 +1029,25 @@ bool parse_scope_prelude(std::string_view raw, ScopeCondition& out) {
     return true;
 }
 
-std::string normalize_scoped_selector_text(std::string_view sel_text) {
+// True when a selector uses `&` outside of strings and attribute brackets.
+bool has_nest_selector(std::string_view s) {
+    int brk = 0;
+    char q = 0;
+    for (size_t i = 0; i < s.size(); ++i) {
+        const char c = s[i];
+        if (c == '\\') { ++i; continue; }
+        if (q) { if (c == q) q = 0; }
+        else if (c == '"' || c == '\'') q = c;
+        else if (c == '[') ++brk;
+        else if (c == ']' && brk > 0) --brk;
+        else if (c == '&' && brk == 0) return true;
+    }
+    return false;
+}
+
+// Makes the relative selectors of a comma list explicit by prefixing `anchor` (`:scope` or `&`).
+// With `descend`, selectors that do not mention `&` get the anchor as an ancestor, too.
+std::string anchor_relative_selectors(std::string_view sel_text, std::string_view anchor, bool descend) {
     std::string out;
     out.reserve(sel_text.size() + 16);
     size_t start = 0;
@@ -996,7 +1068,10 @@ std::string normalize_scoped_selector_text(std::string_view sel_text) {
             std::string_view part = trim_view(sel_text.substr(start, i - start));
             if (!part.empty()) {
                 if (!out.empty()) out += ", ";
-                if (part[0] == '>' || part[0] == '+' || part[0] == '~') out += ":scope ";
+                if (part[0] == '>' || part[0] == '+' || part[0] == '~' || (descend && !has_nest_selector(part))) {
+                    out += anchor;
+                    out += ' ';
+                }
                 out.append(part);
             }
             start = i + 1;
@@ -1005,7 +1080,8 @@ std::string normalize_scoped_selector_text(std::string_view sel_text) {
     return out;
 }
 
-void parse_style_block(std::string_view sel_text, std::string_view decl_text,
+// `sel_text` is empty for conditional group rules nested in a style rule: they keep the parent's selectors.
+void parse_style_block(std::string_view sel_text, const SelectorListPtr& nest, std::string_view decl_text,
                        Stylesheet& sheet, uint32_t& order, const MediaEnv& env, int depth,
                        const std::string& cur_layer, const std::vector<ScopeCondition>& cur_scopes) {
     if (depth > 8) return;
@@ -1019,9 +1095,21 @@ void parse_style_block(std::string_view sel_text, std::string_view decl_text,
         decl_clean_buf = strip_comments(decl_text);
         decl_text = decl_clean_buf;
     }
+    SelectorListPtr selectors = nest;
+    std::shared_ptr<std::vector<ComplexSelector>> own;
+    if (!sel_text.empty()) {
+        std::string anchored;
+        if (nest) anchored = anchor_relative_selectors(sel_text, "&", true);
+        else if (!cur_scopes.empty()) anchored = anchor_relative_selectors(sel_text, ":scope", false);
+        own = std::make_shared<std::vector<ComplexSelector>>(
+            parse_selector_list_uncached(anchored.empty() ? sel_text : anchored, 0, nest ? &nest : nullptr));
+        selectors = own;
+    }
+    if (!selectors || selectors->empty()) return;
+
     std::string flat_decls_buf;
     std::string_view flat_decls_view = decl_text;
-    std::vector<std::pair<std::string, std::string>> nested_rules;
+    std::vector<std::pair<std::string_view, std::string_view>> nested_rules; // selector text, body
     if (decl_text.find('{') != std::string_view::npos) {
         size_t p = 0, dn = decl_text.size();
         while (p < dn) {
@@ -1056,16 +1144,16 @@ void parse_style_block(std::string_view sel_text, std::string_view decl_text,
                 }
                 std::string_view nbody = decl_text.substr(nb_s, (p > nb_s ? p - nb_s - 1 : 0));
                 if (!nsel.empty() && nsel[0] != '@') {
-                    nested_rules.emplace_back(expand_nested_selector(sel_text, nsel), std::string(nbody));
+                    nested_rules.emplace_back(nsel, nbody);
                 } else if (ascii_istarts_with(nsel, "@media")) {
                     if (eval_media_query(nsel.substr(6), env))
-                        nested_rules.emplace_back(std::string(sel_text), std::string(nbody));
+                        nested_rules.emplace_back(std::string_view{}, nbody);
                 } else if (ascii_istarts_with(nsel, "@supports")) {
                     if (eval_supports_condition(nsel.substr(9)))
-                        nested_rules.emplace_back(std::string(sel_text), std::string(nbody));
+                        nested_rules.emplace_back(std::string_view{}, nbody);
                 } else if (ascii_istarts_with(nsel, "@container")) {
                     if (eval_container_query(nsel.substr(10), env))
-                        nested_rules.emplace_back(std::string(sel_text), std::string(nbody));
+                        nested_rules.emplace_back(std::string_view{}, nbody);
                 }
             } else {
                 flat_decls_buf.append(decl_text.substr(seg_s, p - seg_s));
@@ -1077,21 +1165,17 @@ void parse_style_block(std::string_view sel_text, std::string_view decl_text,
     }
 
     StyleRule rule;
-    if (!cur_scopes.empty()) {
-        std::string norm_sel = normalize_scoped_selector_text(sel_text);
-        rule.selectors = parse_selector_list_uncached(norm_sel);
-    } else {
-        rule.selectors = parse_selector_list_uncached(sel_text);
-    }
+    if (own && nested_rules.empty()) rule.selectors = std::move(*own);
+    else rule.selectors = *selectors;
     rule.declarations = parse_inline_style(flat_decls_view, /*drop_unknown=*/true);
     rule.order = order++;
     rule.layer = cur_layer;
     rule.scopes = cur_scopes;
-    if (!rule.selectors.empty() && !rule.declarations.empty())
+    if (!rule.declarations.empty())
         sheet.rules.push_back(std::move(rule));
 
     for (const auto& nr : nested_rules)
-        parse_style_block(nr.first, nr.second, sheet, order, env, depth + 1, cur_layer, cur_scopes);
+        parse_style_block(nr.first, selectors, nr.second, sheet, order, env, depth + 1, cur_layer, cur_scopes);
 }
 
 void parse_rules_into(std::string_view s, Stylesheet& sheet, uint32_t& order, const MediaEnv& env,
@@ -1148,8 +1232,7 @@ void parse_rules_into(std::string_view s, Stylesheet& sheet, uint32_t& order, co
                         std::string nm = normalize_layer_name(
                             comma == std::string_view::npos ? list.substr(p) : list.substr(p, comma - p));
                         if (!nm.empty()) {
-                            std::string full = cur_layer.empty() ? std::move(nm) : (cur_layer + "." + nm);
-                            register_layer(sheet, full);
+                            register_layer(sheet, join_layer_name(cur_layer, nm));
                         }
                         if (comma == std::string_view::npos) break;
                         p = comma + 1;
@@ -1188,8 +1271,8 @@ void parse_rules_into(std::string_view s, Stylesheet& sheet, uint32_t& order, co
                     } else {
                         sub_nm = normalize_layer_name(raw_nm);
                     }
-                    if (!sub_nm.empty()) {
-                        std::string full = cur_layer.empty() ? std::move(sub_nm) : (cur_layer + "." + sub_nm);
+                    std::string full = sub_nm.empty() ? std::string{} : join_layer_name(cur_layer, sub_nm);
+                    if (!full.empty()) {
                         register_layer(sheet, full);
                         parse_rules_into(body, sheet, order, env, depth + 1, full, anon_layer_id, cur_scopes);
                     }
@@ -1364,7 +1447,7 @@ void parse_rules_into(std::string_view s, Stylesheet& sheet, uint32_t& order, co
             else if (c == '}') --bd;
         }
         std::string_view decl_text = s.substr(body_start, (i > body_start ? i - body_start - 1 : 0));
-        parse_style_block(sel_text, decl_text, sheet, order, env, depth, cur_layer, cur_scopes);
+        parse_style_block(sel_text, nullptr, decl_text, sheet, order, env, depth, cur_layer, cur_scopes);
     }
 }
 
@@ -1629,7 +1712,7 @@ bool match_simple(const Node* node, const SimpleSelector& ss, PseudoElement expe
             bool found = false;
             if (pi < ss.pseudo_has_branches.size() && !ss.pseudo_has_branches[pi].empty()) {
                 const auto& branches = ss.pseudo_has_branches[pi];
-                HasCacheKey hkey{node, branches.data()};
+                HasCacheKey hkey{node, branches.data(), nullptr};
                 if (g_active_has_memo) {
                     auto hit = g_active_has_memo->find(hkey);
                     if (hit != g_active_has_memo->end()) {
@@ -1692,13 +1775,21 @@ bool match_simple(const Node* node, const SimpleSelector& ss, PseudoElement expe
                 inner = parse_selector_list_cached(std::string_view(p).substr(open + 1, p.size() - open - 2));
             }
             if (!inner) return false;
+            const HasCacheKey key{node, inner.get(), scope_root};
             bool any_hit = false;
+            if (pp.memoize && g_active_has_memo) {
+                if (auto hit = g_active_has_memo->find(key); hit != g_active_has_memo->end()) {
+                    if (!hit->second) return false;
+                    break;
+                }
+            }
             for (const auto& isel : *inner) {
                 if (matches_selector_ex(node, isel, scope_root, shadow_host, PseudoElement::None, doc_hash, sib)) {
                     any_hit = true;
                     break;
                 }
             }
+            if (pp.memoize && g_active_has_memo) g_active_has_memo->emplace(key, any_hit);
             if (!any_hit) return false;
             break;
         }
@@ -1820,7 +1911,7 @@ bool match_from(const Node* node, const ComplexSelector& sel, size_t idx,
     return false;
 }
 
-std::vector<ComplexSelector> parse_selector_list_uncached(std::string_view input, int depth) {
+std::vector<ComplexSelector> parse_selector_list_uncached(std::string_view input, int depth, const SelectorListPtr* nest) {
     std::vector<ComplexSelector> out;
     if (depth > 16) return out;
     size_t i = 0, n = input.size(), start = 0;
@@ -1838,7 +1929,7 @@ std::vector<ComplexSelector> parse_selector_list_uncached(std::string_view input
             else if (c == ']' && brack > 0) --brack;
         }
         if (i == n || (input[i] == ',' && paren == 0 && brack == 0 && !q)) {
-            auto cs = parse_complex_selector(input.substr(start, i - start), depth);
+            auto cs = parse_complex_selector(input.substr(start, i - start), depth, nest);
             if (!cs.parts.empty()) out.push_back(std::move(cs));
             start = i + 1;
         }
@@ -1847,13 +1938,14 @@ std::vector<ComplexSelector> parse_selector_list_uncached(std::string_view input
     return out;
 }
 
-SelectorListPtr parse_selector_list_cached(std::string_view input, int depth) {
+SelectorListPtr parse_selector_list_cached(std::string_view input, int depth, const SelectorListPtr* nest) {
     if (depth > 16) return {};
     std::string_view trimmed = trim_view(input);
     if (trimmed.empty()) return {};
-    if (trimmed.size() > kMaxCachedSelectorLen) {
+    const bool uses_nest = nest && has_nest_selector(trimmed);
+    if (uses_nest || trimmed.size() > kMaxCachedSelectorLen) {
         return std::make_shared<const std::vector<ComplexSelector>>(
-            parse_selector_list_uncached(trimmed, depth));
+            parse_selector_list_uncached(trimmed, depth, nest));
     }
     std::string key(trimmed);
     {

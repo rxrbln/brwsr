@@ -14,10 +14,33 @@
 
 namespace brwsr {
 
+// Preorder walk of an inclusive subtree without recursion. `f(N*)` returns false to skip a node's
+// descendants; `shadow` also enters shadow roots (before the light children).
+template <class N, class F>
+void visit_tree(N* root, bool shadow, F&& f) {
+    std::vector<N*> work;
+    if (root) work.push_back(root);
+    while (!work.empty()) {
+        N* n = work.back();
+        work.pop_back();
+        if (!f(n)) continue;
+        for (size_t i = n->children.size(); i-- > 0;) work.push_back(n->children[i].get());
+        if (shadow && n->shadow_root) work.push_back(n->shadow_root.get());
+    }
+}
+
 struct Specificity {
     uint16_t a = 0; // #id
     uint16_t b = 0; // .class, [attr], :pseudo
     uint16_t c = 0; // tag
+
+    // Saturates at the 10 bits per component that packed() can represent.
+    static uint16_t add(unsigned x, unsigned y) { return static_cast<uint16_t>(x + y < 1023u ? x + y : 1023u); }
+    void add(const Specificity& o) {
+        a = add(a, o.a);
+        b = add(b, o.b);
+        c = add(c, o.c);
+    }
 
     uint32_t packed() const {
         return (static_cast<uint32_t>(a) << 20) |
@@ -327,13 +350,15 @@ struct ParsedPseudo {
     int nth_a = 0;
     int nth_b = 0;
     std::string arg; // lowercased/unquoted argument for :lang(...)
+    bool memoize = false; // `&` whose parent list refers to `&` again: cost would multiply per level
 };
 
 struct HasCacheKey {
     const Node* node = nullptr;
-    const void* branches_ptr = nullptr;
+    const void* branches_ptr = nullptr; // :has() branches or `&` parent selector list
+    const Node* scope_root = nullptr;
     bool operator==(const HasCacheKey& o) const noexcept {
-        return node == o.node && branches_ptr == o.branches_ptr;
+        return node == o.node && branches_ptr == o.branches_ptr && scope_root == o.scope_root;
     }
 };
 
@@ -341,6 +366,7 @@ struct HasCacheKeyHash {
     size_t operator()(const HasCacheKey& k) const noexcept {
         size_t h = reinterpret_cast<uintptr_t>(k.node);
         h ^= reinterpret_cast<uintptr_t>(k.branches_ptr) * 11400714819323198485ull;
+        h ^= reinterpret_cast<uintptr_t>(k.scope_root) * 14029467366897019727ull;
         return h ^ (h >> 27);
     }
 };
@@ -371,7 +397,9 @@ struct SimpleSelector {
     PseudoElement pseudo_element = PseudoElement::None;
     bool has_scope_pseudo = false;
     bool has_nth_of_type = false;
-    bool has_host_pseudo = false;
+    bool has_host_pseudo = false; // may match the shadow host
+    bool host_only = false;       // matches nothing but the shadow host
+    uint16_t nest_refs = 0;       // number of `&` in this compound
 };
 
 struct ComplexSelector {
@@ -379,6 +407,8 @@ struct ComplexSelector {
     std::vector<Combinator> combinators;
     Specificity specificity;
     uint64_t ancestor_bloom = 0; // 64-bit bloom filter of mandatory ancestor tags/IDs/classes
+    uint64_t subject_bloom = 0;  // same filter for what the subject itself must have
+    bool has_nest_ref = false;   // contains the nesting selector `&`
 };
 
 struct Declaration {
