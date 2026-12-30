@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include "core/color.h"
 #include "gfx/gl_tex_retire.h"
 
 #include <cstddef>
@@ -16,6 +17,15 @@
 #include <vector>
 
 namespace brwsr {
+
+struct Node;
+
+struct DeferredSvgSpec {
+    const Node* node = nullptr;
+    int         target_w = 0;
+    int         target_h = 0;
+    Color       current_color{};
+};
 
 struct ImageFrame {
     std::vector<uint8_t> rgba; // width * height * 4 straight RGBA8
@@ -40,6 +50,7 @@ struct Image {
     uint64_t anim_version = 0;      // incremented whenever rgba changes to a new frame
     uint64_t gl_tex_version = 0;    // tracks GPU texture sync for glTexSubImage2D
     size_t   rgba_frame_slot = std::numeric_limits<size_t>::max(); // frame index currently swapped into rgba
+    std::shared_ptr<const DeferredSvgSpec> deferred_svg; // optional lazy on-demand SVG rasterization spec
 
     Image() = default;
 
@@ -66,7 +77,8 @@ struct Image {
           anim_elapsed_ms(o.anim_elapsed_ms),
           anim_version(o.anim_version),
           gl_tex_version(0),
-          rgba_frame_slot(o.rgba_frame_slot) {}
+          rgba_frame_slot(o.rgba_frame_slot),
+          deferred_svg(o.deferred_svg) {}
 
     Image& operator=(const Image& o) {
         if (this == &o) return *this;
@@ -89,6 +101,7 @@ struct Image {
         anim_version = o.anim_version;
         gl_tex_version = 0;
         rgba_frame_slot = o.rgba_frame_slot;
+        deferred_svg = o.deferred_svg;
         return *this;
     }
 
@@ -108,7 +121,8 @@ struct Image {
           anim_elapsed_ms(o.anim_elapsed_ms),
           anim_version(o.anim_version),
           gl_tex_version(o.gl_tex_version),
-          rgba_frame_slot(o.rgba_frame_slot) {
+          rgba_frame_slot(o.rgba_frame_slot),
+          deferred_svg(std::move(o.deferred_svg)) {
         o.gl_tex_id = 0;
         o.external_gl_tex_id = 0;
         o.external_gl_flip_y = false;
@@ -116,6 +130,7 @@ struct Image {
         o.width = 0;
         o.height = 0;
         o.rgba_frame_slot = std::numeric_limits<size_t>::max();
+        o.deferred_svg.reset();
     }
 
     Image& operator=(Image&& o) noexcept {
@@ -140,6 +155,7 @@ struct Image {
         anim_version = o.anim_version;
         gl_tex_version = o.gl_tex_version;
         rgba_frame_slot = o.rgba_frame_slot;
+        deferred_svg = std::move(o.deferred_svg);
         o.gl_tex_id = 0;
         o.external_gl_tex_id = 0;
         o.external_gl_flip_y = false;
@@ -147,10 +163,12 @@ struct Image {
         o.width = 0;
         o.height = 0;
         o.rgba_frame_slot = std::numeric_limits<size_t>::max();
+        o.deferred_svg.reset();
         return *this;
     }
 
     bool valid() const { return width > 0 && height > 0 && rgba.size() == static_cast<size_t>(width) * height * 4; }
+    bool has_content() const { return valid() || (deferred_svg != nullptr && width > 0 && height > 0); }
     bool is_animated() const { return frames.size() > 1; }
     const std::vector<uint8_t>& active_rgba() const { return rgba; }
     const std::vector<uint8_t>& frame_rgba(size_t idx) const {

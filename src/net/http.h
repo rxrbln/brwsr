@@ -17,6 +17,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -38,12 +39,22 @@ enum class CookieSameSite : uint8_t {
     None = 2,
 };
 
+// RFC 9218 Extensible Prioritization hint for HTTP/2 & HTTP/3 requests.
+enum class HttpPriority : uint8_t {
+    Urgent = 0, // HTML documents, critical CSS -> u=0
+    High   = 1, // Scripts, fonts               -> u=1
+    Normal = 3, // Default / auto-inferred      -> auto or u=3
+    Low    = 4, // Images (incremental)         -> u=4, i
+    Idle   = 6, // Prefetch / speculative       -> u=6, i
+};
+
 struct HttpRequest {
     Url url;
     std::string method = "GET";
     std::vector<std::pair<std::string, std::string>> headers;
     std::string body;
     bool xhr = false;
+    HttpPriority priority = HttpPriority::Normal;
 };
 
 struct HttpResponse {
@@ -172,6 +183,12 @@ public:
     void cancel_pending_async();
     void cancel_pending_downloads();
 
+    // Speculative resource hints & zero-latency async completion wakeup callback.
+    void prefetch_dns(const std::string& host);
+    void preconnect(const std::string& url);
+    void prefetch(const std::string& url);
+    void set_async_complete_callback(std::function<void()> cb);
+
     // Persistent disk HTTP cache configuration (SHA-256 hashed filenames, conditional revalidation).
     static std::string default_cache_dir();
     void set_cache_dir(std::string dir);
@@ -202,6 +219,12 @@ public:
 
 private:
     struct ConnPool;
+    enum class AsyncJobKind : uint8_t {
+        Normal     = 0,
+        Prefetch   = 1,
+        Preconnect = 2,
+        Revalidate = 3,
+    };
     struct PendingAsync {
         uint64_t id = 0;
         uint64_t cancel_gen = 0;
@@ -209,12 +232,17 @@ private:
         int max_redirects = 8;
         AsyncCancelGroup group = AsyncCancelGroup::Navigation;
         bool shared_only = false;
+        AsyncJobKind kind = AsyncJobKind::Normal;
+        std::string cache_key;
     };
     struct CacheEntry {
         std::shared_ptr<const HttpResponse> response;
         int64_t stored_epoch = 0;
-        int64_t expires_epoch = 0; // 0 = no explicit lifetime, >0 = unix epoch expiry, -1 = stale
+        int64_t expires_epoch = 0;   // >0 = unix epoch expiry, -1 = stale
+        int64_t swr_until_epoch = 0; // >0 = serve stale & revalidate in background until epoch
         bool must_revalidate = false;
+        bool no_cache = false;
+        bool immutable = false;
         size_t approx_bytes = 0;
         std::vector<std::pair<std::string, std::string>> vary_headers;
         std::list<std::string>::iterator lru_it;
@@ -233,7 +261,10 @@ private:
         std::shared_ptr<const HttpResponse> response;
         int64_t stored_epoch = 0;
         int64_t expires_epoch = 0;
+        int64_t swr_until_epoch = 0;
         bool must_revalidate = false;
+        bool no_cache = false;
+        bool immutable = false;
     };
 #endif
     struct StoredCookie {
@@ -256,6 +287,8 @@ private:
     bool cache_entry_matches_vary(const Url& url, bool xhr, const CacheEntry& entry);
     bool load_disk_cache(const std::string& cache_dir, const std::string& key, CacheEntry& out) const;
     void save_disk_cache(const std::string& cache_dir, const std::string& key, const CacheEntry& entry);
+    void cache_store_response(const Url& url, bool xhr, const std::string& key,
+                              const std::string& cdir, std::shared_ptr<const HttpResponse> resp);
     void record_alt_svc(const Url& url, std::string_view alt_svc_hdr);
 
     HttpResponse fetch_uncached(const Url& url, int max_redirects, bool xhr,
@@ -264,14 +297,16 @@ private:
                                 std::string_view req_body = {},
                                 bool send_cookies = true,
                                 bool is_same_site = true,
-                                const CancelToken& cancel = {});
+                                const CancelToken& cancel = {},
+                                HttpPriority priority = HttpPriority::Normal);
     HttpResponse follow_redirect(const Url& from_url, int status, std::string_view location,
                                  int redirects_left, bool xhr, std::string_view method,
                                  const std::vector<std::pair<std::string, std::string>>* extra_headers,
                                  std::string_view req_body,
                                  bool send_cookies,
                                  bool is_same_site,
-                                 const CancelToken& cancel);
+                                 const CancelToken& cancel,
+                                 HttpPriority priority = HttpPriority::Normal);
     HttpResponse fetch_file(const Url& url);
     HttpResponse fetch_data(const Url& url);
     HttpResponse fetch_about(const Url& url);
@@ -281,7 +316,8 @@ private:
                             std::string_view req_body,
                             bool send_cookies,
                             bool is_same_site,
-                            const CancelToken& cancel);
+                            const CancelToken& cancel,
+                            HttpPriority priority = HttpPriority::Normal);
     HttpStreamResult fetch_stream_http(const Url& url, int redirects_left, bool xhr,
                                        std::string_view method,
                                        const std::vector<std::pair<std::string, std::string>>* extra_headers,
@@ -292,6 +328,9 @@ private:
                                        int idle_timeout_ms);
 
 #ifndef BRWSR_KRNL
+    void ensure_disk_index_locked(const std::string& cache_dir) const;
+    void trigger_swr_revalidate(const Url& url, bool xhr, const std::string& key);
+    void do_preconnect(const Url& url, const CancelToken& cancel);
     void ensure_async_workers_locked();
     void async_worker_loop();
     void disk_writer_loop();
@@ -313,6 +352,7 @@ private:
 
     std::deque<PendingAsync> _async_queue;
     std::vector<CompletedFetch> _async_done;
+    std::function<void()> _async_complete_cb;
 #ifndef BRWSR_KRNL
     mutable std::mutex _cache_mu;
     mutable std::mutex _cookie_mu;
@@ -321,6 +361,8 @@ private:
     mutable std::mutex _async_mu;
     mutable std::mutex _inflight_mu;
     std::unordered_map<std::string, std::shared_ptr<InflightFetch>> _inflight_fetches;
+    std::mutex _swr_mu;
+    std::unordered_set<std::string> _swr_inflight;
     std::condition_variable _async_cv;
     std::vector<std::thread> _async_workers;
     bool _async_stop = false;
@@ -329,6 +371,10 @@ private:
     std::atomic<uint64_t> _download_cancel_gen{0};
     std::atomic<size_t> _async_inflight{0};
     std::atomic<bool> _enable_h3_probe{false};
+    mutable std::mutex _disk_index_mu;
+    mutable std::unordered_set<std::string> _disk_cache_keys;
+    mutable std::string _disk_index_dir;
+    mutable bool _disk_index_loaded = false;
     std::mutex _disk_mu;
     std::condition_variable _disk_cv;
     std::deque<DiskWriteJob> _disk_queue;

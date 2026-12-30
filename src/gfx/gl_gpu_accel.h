@@ -111,9 +111,10 @@ public:
     int  glsl_version() const;
     const char* last_error() const;
 
-    // Frame & state management (saves GL state on begin_frame, restores cleanly on end_frame;
-    // standalone draw_* calls outside begin_frame/end_frame also auto-save/restore GL state).
-    void begin_frame(int viewport_w, int viewport_h);
+    // Frame & state management (saves GL state on begin_frame when save_restore_state is true,
+    // restores cleanly on end_frame; pass save_restore_state=false when caller manages its own GL
+    // state to eliminate 18x per-frame glGet* stalls).
+    void begin_frame(int viewport_w, int viewport_h, bool save_restore_state = true);
     void set_transform_2d(const float m[6]);
     void clear_transform();
     void set_scissor(const Rect& clip_rect);

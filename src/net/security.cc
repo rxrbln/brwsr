@@ -91,145 +91,12 @@ bool is_fetch_directive(std::string_view dir) {
            dir == "prefetch-src";
 }
 
-bool is_nonce_or_hash_expr(std::string_view expr) {
-    if (expr.size() < 4 || expr.front() != '\'' || expr.back() != '\'') return false;
-    std::string_view inner = expr.substr(1, expr.size() - 2);
-    return ascii_istarts_with(inner, "nonce-") ||
-           ascii_istarts_with(inner, "sha256-") ||
-           ascii_istarts_with(inner, "sha384-") ||
-           ascii_istarts_with(inner, "sha512-");
-}
-
-bool matches_nonce_or_hash(const std::vector<std::string>& sources, std::string_view nonce_or_hash) {
-    if (nonce_or_hash.empty()) return false;
-    std::string_view clean = trim_view(nonce_or_hash);
-    if (clean.size() >= 2 && clean.front() == '\'' && clean.back() == '\'') {
-        clean = clean.substr(1, clean.size() - 2);
-    }
-    if (clean.empty()) return false;
-
-    for (const auto& src : sources) {
-        if (src.size() < 4 || src.front() != '\'' || src.back() != '\'') continue;
-        std::string_view inner(src.data() + 1, src.size() - 2);
-        if (ascii_istarts_with(inner, "nonce-")) {
-            std::string_view expected = inner.substr(6);
-            std::string_view supplied = ascii_istarts_with(clean, "nonce-") ? clean.substr(6) : clean;
-            if (!expected.empty() && expected.size() == supplied.size() &&
-                crypto::equal(expected.data(), supplied.data(), expected.size())) {
-                return true;
-            }
-        } else if (ascii_istarts_with(inner, "sha256-") ||
-                   ascii_istarts_with(inner, "sha384-") ||
-                   ascii_istarts_with(inner, "sha512-")) {
-            size_t dash_i = inner.find('-');
-            size_t dash_c = clean.find('-');
-            if (dash_i != std::string_view::npos && dash_c == dash_i &&
-                ascii_ieq(inner.substr(0, dash_i), clean.substr(0, dash_c))) {
-                std::string_view b1 = inner.substr(dash_i + 1);
-                std::string_view b2 = clean.substr(dash_c + 1);
-                if (!b1.empty() && b1.size() == b2.size() &&
-                    crypto::equal(b1.data(), b2.data(), b1.size())) {
-                    return true;
-                }
-            }
-        }
-    }
-    return false;
-}
-
 bool csp_scheme_matches(std::string_view expr_scheme, std::string_view res_scheme) {
     if (ascii_ieq(expr_scheme, res_scheme)) return true;
     // CSP3 §6.7.2.2: http: matches https: and ws: matches wss:
     if (ascii_ieq(expr_scheme, "http") && ascii_ieq(res_scheme, "https")) return true;
     if (ascii_ieq(expr_scheme, "ws") && ascii_ieq(res_scheme, "wss")) return true;
     return false;
-}
-
-bool csp_host_source_matches(std::string_view expr, const Url& res_url, const Url& page_url) {
-    if (!res_url.valid || res_url.host.empty()) return false;
-    if (expr.empty() || expr.front() == '\'') return false;
-
-    std::string_view scheme;
-    std::string_view rest = expr;
-    size_t scheme_sep = rest.find("://");
-    if (scheme_sep != std::string_view::npos) {
-        scheme = rest.substr(0, scheme_sep);
-        rest = rest.substr(scheme_sep + 3);
-    }
-
-    std::string_view path;
-    size_t slash = rest.find('/');
-    if (slash != std::string_view::npos) {
-        path = rest.substr(slash);
-        rest = rest.substr(0, slash);
-    }
-
-    std::string_view host = rest;
-    std::string_view port_str;
-    if (!host.empty() && host.front() == '[') {
-        size_t close = host.find(']');
-        if (close == std::string_view::npos) return false;
-        if (close + 1 < host.size() && host[close + 1] == ':') {
-            port_str = host.substr(close + 2);
-        }
-        host = host.substr(1, close - 1);
-    } else {
-        size_t colon = host.rfind(':');
-        if (colon != std::string_view::npos) {
-            port_str = host.substr(colon + 1);
-            host = host.substr(0, colon);
-        }
-    }
-    if (host.empty()) return false;
-
-    // 1. Scheme check
-    if (!scheme.empty()) {
-        if (!csp_scheme_matches(scheme, res_url.scheme)) return false;
-    } else if (page_url.valid && !page_url.scheme.empty()) {
-        if (!csp_scheme_matches(page_url.scheme, res_url.scheme)) return false;
-    }
-
-    // 2. Host check
-    if (host == "*") {
-        // Matches any host
-    } else if (host.size() > 2 && host[0] == '*' && host[1] == '.') {
-        std::string_view suffix = host.substr(2);
-        std::string rhost = ascii_lower(res_url.host);
-        std::string lsuf = ascii_lower(suffix);
-        if (rhost.size() <= lsuf.size() + 1) return false;
-        if (rhost[rhost.size() - lsuf.size() - 1] != '.') return false;
-        if (rhost.compare(rhost.size() - lsuf.size(), lsuf.size(), lsuf) != 0) return false;
-    } else {
-        if (!ascii_ieq(host, res_url.host)) return false;
-    }
-
-    // 3. Port check
-    if (!port_str.empty()) {
-        if (port_str != "*") {
-            int p = 0;
-            if (!parse_int(port_str, p) || p < 1 || p > 65535) return false;
-            if (res_url.effective_port() != static_cast<uint16_t>(p)) return false;
-        }
-    } else {
-        uint16_t def_port = 0;
-        if (res_url.scheme == "http" || res_url.scheme == "ws") def_port = 80;
-        else if (res_url.scheme == "https" || res_url.scheme == "wss") def_port = 443;
-        if (def_port != 0 && res_url.effective_port() != def_port) {
-            if (!page_url.valid || res_url.effective_port() != page_url.effective_port())
-                return false;
-        }
-    }
-
-    // 4. Path check
-    if (!path.empty()) {
-        std::string_view rpath = res_url.path.empty() ? std::string_view("/") : std::string_view(res_url.path);
-        if (path.back() == '/') {
-            if (rpath.size() < path.size() || rpath.substr(0, path.size()) != path) return false;
-        } else {
-            if (rpath != path) return false;
-        }
-    }
-    return true;
 }
 
 bool header_list_contains(std::string_view csv, std::string_view needle, bool case_insensitive, bool allow_wildcard) {
@@ -337,19 +204,129 @@ CspPolicy CspPolicy::parse(std::string_view header) {
         // CSP3 §2.2.1: ignore duplicate directive names within a single policy
         if (pol._directives.find(name) != pol._directives.end()) continue;
 
-        std::vector<std::string> exprs;
-        exprs.reserve(toks.size() > 1 ? toks.size() - 1 : 0);
+        ParsedDirective dir;
+        dir.sources.reserve(toks.size() > 1 ? toks.size() - 1 : 0);
         for (size_t i = 1; i < toks.size(); ++i) {
-            std::string e(toks[i]);
-            // Lowercase CSP keywords and scheme sources, preserve case for nonces/hashes/paths
-            if (e.size() >= 2 && e.front() == '\'' && e.back() == '\'') {
-                if (!is_nonce_or_hash_expr(e)) {
-                    e = ascii_lower(e);
+            std::string_view tok = toks[i];
+            if (tok.empty()) continue;
+
+            ParsedSource ps;
+            if (tok.size() >= 2 && tok.front() == '\'' && tok.back() == '\'') {
+                std::string_view inner = tok.substr(1, tok.size() - 2);
+                if (ascii_ieq(inner, "none")) {
+                    ps.kind = ParsedSource::Kind::None;
+                } else if (ascii_ieq(inner, "self")) {
+                    ps.kind = ParsedSource::Kind::Self;
+                } else if (ascii_ieq(inner, "unsafe-inline")) {
+                    ps.kind = ParsedSource::Kind::UnsafeInline;
+                    dir.has_unsafe_inline = true;
+                } else if (ascii_ieq(inner, "unsafe-eval")) {
+                    ps.kind = ParsedSource::Kind::UnsafeEval;
+                    dir.has_unsafe_eval = true;
+                } else if (ascii_istarts_with(inner, "nonce-")) {
+                    ps.kind = ParsedSource::Kind::Nonce;
+                    std::string_view nval = inner.substr(6);
+                    ps.value.assign(nval.data(), nval.size());
+                    dir.has_nonce_or_hash = true;
+                } else if (ascii_istarts_with(inner, "sha256-") ||
+                           ascii_istarts_with(inner, "sha384-") ||
+                           ascii_istarts_with(inner, "sha512-")) {
+                    size_t dash = inner.find('-');
+                    ps.kind = ParsedSource::Kind::Hash;
+                    ps.scheme = ascii_lower(inner.substr(0, dash));
+                    std::string_view hval = inner.substr(dash + 1);
+                    ps.value.assign(hval.data(), hval.size());
+                    dir.has_nonce_or_hash = true;
+                } else {
+                    ps.kind = ParsedSource::Kind::None;
+                }
+                dir.sources.push_back(std::move(ps));
+                continue;
+            }
+
+            if (tok == "*") {
+                ps.kind = ParsedSource::Kind::WildcardAll;
+                dir.sources.push_back(std::move(ps));
+                continue;
+            }
+
+            // Scheme source: e.g. "data:", "https:", "blob:"
+            if (tok.size() >= 2 && tok.back() == ':' && tok.find('/') == std::string_view::npos) {
+                ps.kind = ParsedSource::Kind::Scheme;
+                ps.scheme = ascii_lower(tok.substr(0, tok.size() - 1));
+                dir.sources.push_back(std::move(ps));
+                continue;
+            }
+
+            // Pre-parse host source: [scheme://][*.]host[:port|*][/path]
+            std::string_view rest = tok;
+            size_t scheme_sep = rest.find("://");
+            if (scheme_sep != std::string_view::npos) {
+                ps.scheme = ascii_lower(rest.substr(0, scheme_sep));
+                rest = rest.substr(scheme_sep + 3);
+            }
+
+            size_t slash = rest.find('/');
+            if (slash != std::string_view::npos) {
+                std::string_view psv = rest.substr(slash);
+                ps.path.assign(psv.data(), psv.size());
+                ps.path_prefix = !ps.path.empty() && ps.path.back() == '/';
+                rest = rest.substr(0, slash);
+            }
+
+            std::string_view host = rest;
+            std::string_view port_str;
+            if (!host.empty() && host.front() == '[') {
+                size_t close = host.find(']');
+                if (close == std::string_view::npos) {
+                    ps.kind = ParsedSource::Kind::None;
+                    dir.sources.push_back(std::move(ps));
+                    continue;
+                }
+                if (close + 1 < host.size() && host[close + 1] == ':') {
+                    port_str = host.substr(close + 2);
+                }
+                host = host.substr(1, close - 1);
+            } else {
+                size_t colon = host.rfind(':');
+                if (colon != std::string_view::npos) {
+                    port_str = host.substr(colon + 1);
+                    host = host.substr(0, colon);
                 }
             }
-            exprs.push_back(std::move(e));
+
+            if (host.empty()) {
+                ps.kind = ParsedSource::Kind::None;
+                dir.sources.push_back(std::move(ps));
+                continue;
+            }
+
+            if (!port_str.empty()) {
+                if (port_str == "*") {
+                    ps.port = 0;
+                } else {
+                    int p = 0;
+                    if (!parse_int(port_str, p) || p < 1 || p > 65535) {
+                        ps.kind = ParsedSource::Kind::None;
+                        dir.sources.push_back(std::move(ps));
+                        continue;
+                    }
+                    ps.port = p;
+                }
+            }
+
+            ps.kind = ParsedSource::Kind::Host;
+            if (host == "*") {
+                ps.host_any = true;
+            } else if (host.size() > 2 && host[0] == '*' && host[1] == '.') {
+                ps.wildcard_sub = true;
+                ps.host = ascii_lower(host.substr(2));
+            } else {
+                ps.host = ascii_lower(host);
+            }
+            dir.sources.push_back(std::move(ps));
         }
-        pol._directives.emplace(std::move(name), std::move(exprs));
+        pol._directives.emplace(std::move(name), std::move(dir));
     }
     return pol;
 }
@@ -358,7 +335,7 @@ bool CspPolicy::has_directive(std::string_view directive) const {
     return _directives.find(ascii_lower(directive)) != _directives.end();
 }
 
-const std::vector<std::string>* CspPolicy::resolve_directive(std::string_view directive) const {
+const CspPolicy::ParsedDirective* CspPolicy::resolve_directive(std::string_view directive) const {
     std::string ldir = ascii_lower(directive);
     auto it = _directives.find(ldir);
     if (it != _directives.end()) return &it->second;
@@ -385,35 +362,55 @@ bool CspPolicy::allows(std::string_view directive,
                        std::string_view resource_url,
                        std::string_view page_origin,
                        std::string_view nonce_or_hash) const {
-    const std::vector<std::string>* sources = resolve_directive(directive);
-    if (!sources) return true; // No applicable directive => allowed
-    if (sources->empty()) return false;
+    const ParsedDirective* dir = resolve_directive(directive);
+    if (!dir) return true; // No applicable directive => allowed
+    if (dir->sources.empty()) return false;
+
+    auto matches_nonce_or_hash = [&]() -> bool {
+        if (!dir->has_nonce_or_hash || nonce_or_hash.empty()) return false;
+        std::string_view clean = trim_view(nonce_or_hash);
+        if (clean.size() >= 2 && clean.front() == '\'' && clean.back() == '\'') {
+            clean = clean.substr(1, clean.size() - 2);
+        }
+        if (clean.empty()) return false;
+        const std::string_view supplied_nonce = ascii_istarts_with(clean, "nonce-") ? clean.substr(6) : clean;
+        const size_t dash_c = clean.find('-');
+        for (const auto& src : dir->sources) {
+            if (src.kind == ParsedSource::Kind::Nonce) {
+                if (!src.value.empty() && src.value.size() == supplied_nonce.size() &&
+                    crypto::equal(src.value.data(), supplied_nonce.data(), src.value.size())) {
+                    return true;
+                }
+            } else if (src.kind == ParsedSource::Kind::Hash) {
+                if (dash_c != std::string_view::npos && dash_c == src.scheme.size() &&
+                    ascii_ieq(src.scheme, clean.substr(0, dash_c))) {
+                    std::string_view b2 = clean.substr(dash_c + 1);
+                    if (!src.value.empty() && src.value.size() == b2.size() &&
+                        crypto::equal(src.value.data(), b2.data(), src.value.size())) {
+                        return true;
+                    }
+                }
+            }
+        }
+        return false;
+    };
 
     std::string_view rurl = trim_view(resource_url);
 
     // 1. Eval check
     if (ascii_ieq(rurl, "'unsafe-eval'") || ascii_ieq(rurl, "eval")) {
-        for (const auto& s : *sources) {
-            if (s == "'unsafe-eval'") return true;
-        }
-        return false;
+        return dir->has_unsafe_eval;
     }
 
     // 2. Inline script/style check
     if (rurl.empty() || ascii_ieq(rurl, "'unsafe-inline'") || ascii_ieq(rurl, "inline")) {
-        if (matches_nonce_or_hash(*sources, nonce_or_hash)) return true;
-        bool has_nonce_or_hash_policy = false;
-        bool has_unsafe_inline = false;
-        for (const auto& s : *sources) {
-            if (is_nonce_or_hash_expr(s)) has_nonce_or_hash_policy = true;
-            else if (s == "'unsafe-inline'") has_unsafe_inline = true;
-        }
+        if (matches_nonce_or_hash()) return true;
         // CSP3 §6.6.1.2: 'unsafe-inline' is ignored if any nonce or hash source is present
-        return has_unsafe_inline && !has_nonce_or_hash_policy;
+        return dir->has_unsafe_inline && !dir->has_nonce_or_hash;
     }
 
     // 3. Matching nonce/hash also allows external script/style elements (CSP3)
-    if (!nonce_or_hash.empty() && matches_nonce_or_hash(*sources, nonce_or_hash)) {
+    if (!nonce_or_hash.empty() && matches_nonce_or_hash()) {
         return true;
     }
 
@@ -421,33 +418,77 @@ bool CspPolicy::allows(std::string_view directive,
     Url res_url = page_url.valid ? Url::resolve(page_url, rurl) : Url::parse(rurl);
     if (!res_url.valid) return false;
 
-    for (const auto& src : *sources) {
-        if (src == "'none'") continue;
-        if (src == "'self'") {
+    const std::string lres_host = ascii_lower(res_url.host);
+    const uint16_t res_port = res_url.effective_port();
+    const uint16_t page_port = page_url.valid ? page_url.effective_port() : 0;
+    uint16_t res_def_port = 0;
+    if (res_url.scheme == "http" || res_url.scheme == "ws") res_def_port = 80;
+    else if (res_url.scheme == "https" || res_url.scheme == "wss") res_def_port = 443;
+    const std::string_view rpath = res_url.path.empty() ? std::string_view("/") : std::string_view(res_url.path);
+
+    for (const auto& src : dir->sources) {
+        switch (src.kind) {
+        case ParsedSource::Kind::None:
+        case ParsedSource::Kind::UnsafeInline:
+        case ParsedSource::Kind::UnsafeEval:
+        case ParsedSource::Kind::Nonce:
+        case ParsedSource::Kind::Hash:
+            break;
+        case ParsedSource::Kind::Self:
             if (page_url.valid &&
                 ascii_ieq(res_url.scheme, page_url.scheme) &&
                 ascii_ieq(res_url.host, page_url.host) &&
-                res_url.effective_port() == page_url.effective_port()) {
+                res_port == page_port) {
                 return true;
             }
-            continue;
-        }
-        if (src == "*") {
+            break;
+        case ParsedSource::Kind::WildcardAll:
             // CSP3 §6.7.2.1: '*' matches network schemes only (not data:, blob:, filesystem:)
             if (res_url.scheme == "http" || res_url.scheme == "https" ||
                 res_url.scheme == "ws"   || res_url.scheme == "wss") {
                 return true;
             }
-            continue;
+            break;
+        case ParsedSource::Kind::Scheme:
+            if (csp_scheme_matches(src.scheme, res_url.scheme)) return true;
+            break;
+        case ParsedSource::Kind::Host: {
+            if (lres_host.empty()) break;
+            // 1. Scheme check
+            if (!src.scheme.empty()) {
+                if (!csp_scheme_matches(src.scheme, res_url.scheme)) break;
+            } else if (page_url.valid && !page_url.scheme.empty()) {
+                if (!csp_scheme_matches(page_url.scheme, res_url.scheme)) break;
+            }
+            // 2. Host check (pre-lowercased)
+            if (!src.host_any) {
+                if (src.wildcard_sub) {
+                    if (lres_host.size() <= src.host.size() + 1) break;
+                    if (lres_host[lres_host.size() - src.host.size() - 1] != '.') break;
+                    if (lres_host.compare(lres_host.size() - src.host.size(), src.host.size(), src.host) != 0) break;
+                } else {
+                    if (lres_host != src.host) break;
+                }
+            }
+            // 3. Port check
+            if (src.port > 0) {
+                if (res_port != static_cast<uint16_t>(src.port)) break;
+            } else if (src.port < 0) {
+                if (res_def_port != 0 && res_port != res_def_port) {
+                    if (!page_url.valid || res_port != page_port) break;
+                }
+            }
+            // 4. Path check
+            if (!src.path.empty()) {
+                if (src.path_prefix) {
+                    if (rpath.size() < src.path.size() || rpath.substr(0, src.path.size()) != src.path) break;
+                } else {
+                    if (rpath != src.path) break;
+                }
+            }
+            return true;
         }
-        // Scheme source: e.g. "data:", "https:", "blob:"
-        if (src.size() >= 2 && src.back() == ':' && src.find('/') == std::string::npos) {
-            std::string_view src_scheme(src.data(), src.size() - 1);
-            if (csp_scheme_matches(src_scheme, res_url.scheme)) return true;
-            continue;
         }
-        // Host source
-        if (csp_host_source_matches(src, res_url, page_url)) return true;
     }
     return false;
 }

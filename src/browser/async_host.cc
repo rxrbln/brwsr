@@ -133,6 +133,7 @@ void AsyncBrowserHost::navigate(std::string_view url) {
     _url_focused = false;
     _local_loading = true;
     _local_progress = 0.06f;
+    _last_progress_paint_ms = now_monotonic_ms();
     _dirty_chrome = true;
     _dirty_present = true;
 
@@ -275,13 +276,23 @@ void AsyncBrowserHost::engine_loop() {
     EngineSnapCache snap_cache;
     uint64_t active_nav_gen = 0;
     uint64_t last_pub_dl_gen = 0;
+    bool last_pub_loading = true;
+    uint64_t last_pub_nav_gen = 0;
 
+    browser->set_async_wakeup_callback([this]() {
+        if (_quit.load(std::memory_order_acquire)) return;
+        {
+            std::lock_guard<std::mutex> lk(_cmd_mu);
+            _async_wakeup.store(true, std::memory_order_release);
+        }
+        _cmd_cv.notify_one();
+    });
     browser->set_cancel_token(CancelToken{&_cancel_gen, active_nav_gen});
     browser->set_cancel_check([this, &active_nav_gen]() -> bool {
         return _quit.load(std::memory_order_acquire) ||
                _cancel_gen.load(std::memory_order_acquire) != active_nav_gen;
     });
-    browser->set_begin_navigation_callback([this, &browser, &snap_cache, &active_nav_gen](std::string_view url) {
+    browser->set_begin_navigation_callback([this, &browser, &snap_cache, &active_nav_gen, &last_pub_loading, &last_pub_nav_gen](std::string_view url) {
         if (_quit.load(std::memory_order_acquire)) return;
         active_nav_gen = _cancel_gen.fetch_add(1, std::memory_order_acq_rel) + 1;
         browser->set_cancel_token(CancelToken{&_cancel_gen, active_nav_gen});
@@ -314,43 +325,72 @@ void AsyncBrowserHost::engine_loop() {
         snap->overlay_cmds = snap_cache.empty_overlay;
         snap->bookmarks = snap_cache.bookmarks;
         snap->recent_history = snap_cache.recent_history;
+        last_pub_loading = true;
+        last_pub_nav_gen = active_nav_gen;
         {
             std::lock_guard<std::mutex> lk(_snap_mu);
             _published_snap = std::move(snap);
         }
         PlatformWindow::wake_event_loop();
     });
-    browser->set_progress_callback([this, &browser, &snap_cache, &active_nav_gen, &last_pub_dl_gen](float prog, bool has_dl) {
+    browser->set_progress_callback([this, &browser, &snap_cache, &active_nav_gen, &last_pub_dl_gen, &last_pub_loading, &last_pub_nav_gen](float prog, bool has_dl) {
         if (_quit.load(std::memory_order_acquire)) return;
         const bool still_loading = (prog < 0.999f);
         if (has_dl) last_pub_dl_gen = browser->display_list().generation;
+        last_pub_loading = still_loading;
+        last_pub_nav_gen = active_nav_gen;
         publish_snapshot(*browser, snap_cache, still_loading, prog, active_nav_gen);
     });
+
+    auto finish_nav_publish = [&]() {
+        if (_cancel_gen.load(std::memory_order_acquire) != active_nav_gen) return;
+        const Document* d = browser->document();
+        const bool doc_dirty = d && (d->needs_style_recompute() || d->dirty_layout || d->dirty_paint);
+        const uint64_t cur_gen = browser->display_list().generation;
+        const bool already_published = !last_pub_loading &&
+                                       last_pub_nav_gen == active_nav_gen &&
+                                       cur_gen > 0 &&
+                                       last_pub_dl_gen == cur_gen &&
+                                       !doc_dirty;
+        if (!already_published) {
+            browser->update();
+            last_pub_dl_gen = browser->display_list().generation;
+            last_pub_loading = false;
+            last_pub_nav_gen = active_nav_gen;
+            publish_snapshot(*browser, snap_cache, false, 1.0f, active_nav_gen);
+        }
+    };
 
     auto last_tick = std::chrono::steady_clock::now();
     int idle_streak = 0;
 
     while (!_quit.load(std::memory_order_acquire)) {
         std::deque<UiCmd> batch;
+        bool woke_async = false;
         {
             std::unique_lock<std::mutex> lk(_cmd_mu);
-            if (_cmds.empty()) {
+            if (_cmds.empty() && !_async_wakeup.load(std::memory_order_acquire)) {
                 if (!browser->has_active_work() && idle_streak >= 8) {
                     _cmd_cv.wait(lk, [this]() {
-                        return !_cmds.empty() || _quit.load(std::memory_order_acquire);
+                        return !_cmds.empty() ||
+                               _async_wakeup.load(std::memory_order_acquire) ||
+                               _quit.load(std::memory_order_acquire);
                     });
                 } else {
                     const int wait_ms = (idle_streak == 0) ? 16 : std::min(200, 16 + idle_streak * 24);
                     _cmd_cv.wait_for(lk, std::chrono::milliseconds(wait_ms), [this]() {
-                        return !_cmds.empty() || _quit.load(std::memory_order_acquire);
+                        return !_cmds.empty() ||
+                               _async_wakeup.load(std::memory_order_acquire) ||
+                               _quit.load(std::memory_order_acquire);
                     });
                 }
             }
+            woke_async = _async_wakeup.exchange(false, std::memory_order_acq_rel);
             batch.swap(_cmds);
         }
         if (_quit.load(std::memory_order_acquire)) break;
 
-        const bool had_cmds = !batch.empty();
+        const bool had_cmds = !batch.empty() || woke_async;
         bool batch_needs_update = false;
         bool force_publish = false;
         while (!batch.empty() && !_quit.load(std::memory_order_acquire)) {
@@ -376,12 +416,12 @@ void AsyncBrowserHost::engine_loop() {
                 if (cmd.gen < _cancel_gen.load(std::memory_order_acquire)) break;
                 active_nav_gen = cmd.gen;
                 browser->set_cancel_token(CancelToken{&_cancel_gen, active_nav_gen});
+                last_pub_loading = true;
+                last_pub_nav_gen = active_nav_gen;
                 publish_snapshot(*browser, snap_cache, true, 0.08f, active_nav_gen);
                 browser->navigate(cmd.text);
+                finish_nav_publish();
                 if (_cancel_gen.load(std::memory_order_acquire) == active_nav_gen) {
-                    browser->update();
-                    last_pub_dl_gen = browser->display_list().generation;
-                    publish_snapshot(*browser, snap_cache, false, 1.0f, active_nav_gen);
                     batch_needs_update = false;
                 }
                 break;
@@ -389,12 +429,12 @@ void AsyncBrowserHost::engine_loop() {
                 if (cmd.gen < _cancel_gen.load(std::memory_order_acquire)) break;
                 active_nav_gen = cmd.gen;
                 browser->set_cancel_token(CancelToken{&_cancel_gen, active_nav_gen});
+                last_pub_loading = true;
+                last_pub_nav_gen = active_nav_gen;
                 publish_snapshot(*browser, snap_cache, true, 0.10f, active_nav_gen);
                 browser->go_back();
+                finish_nav_publish();
                 if (_cancel_gen.load(std::memory_order_acquire) == active_nav_gen) {
-                    browser->update();
-                    last_pub_dl_gen = browser->display_list().generation;
-                    publish_snapshot(*browser, snap_cache, false, 1.0f, active_nav_gen);
                     batch_needs_update = false;
                 }
                 break;
@@ -402,12 +442,12 @@ void AsyncBrowserHost::engine_loop() {
                 if (cmd.gen < _cancel_gen.load(std::memory_order_acquire)) break;
                 active_nav_gen = cmd.gen;
                 browser->set_cancel_token(CancelToken{&_cancel_gen, active_nav_gen});
+                last_pub_loading = true;
+                last_pub_nav_gen = active_nav_gen;
                 publish_snapshot(*browser, snap_cache, true, 0.10f, active_nav_gen);
                 browser->go_forward();
+                finish_nav_publish();
                 if (_cancel_gen.load(std::memory_order_acquire) == active_nav_gen) {
-                    browser->update();
-                    last_pub_dl_gen = browser->display_list().generation;
-                    publish_snapshot(*browser, snap_cache, false, 1.0f, active_nav_gen);
                     batch_needs_update = false;
                 }
                 break;
@@ -415,12 +455,12 @@ void AsyncBrowserHost::engine_loop() {
                 if (cmd.gen < _cancel_gen.load(std::memory_order_acquire)) break;
                 active_nav_gen = cmd.gen;
                 browser->set_cancel_token(CancelToken{&_cancel_gen, active_nav_gen});
+                last_pub_loading = true;
+                last_pub_nav_gen = active_nav_gen;
                 publish_snapshot(*browser, snap_cache, true, 0.10f, active_nav_gen);
                 browser->reload();
+                finish_nav_publish();
                 if (_cancel_gen.load(std::memory_order_acquire) == active_nav_gen) {
-                    browser->update();
-                    last_pub_dl_gen = browser->display_list().generation;
-                    publish_snapshot(*browser, snap_cache, false, 1.0f, active_nav_gen);
                     batch_needs_update = false;
                 }
                 break;
@@ -540,6 +580,7 @@ void AsyncBrowserHost::engine_loop() {
             ++idle_streak;
         }
     }
+    browser->set_async_wakeup_callback(nullptr);
 }
 
 void AsyncBrowserHost::sync_snapshot_on_main() {
@@ -575,6 +616,7 @@ void AsyncBrowserHost::sync_snapshot_on_main() {
     if (_active_snap->nav_gen == _cancel_gen.load(std::memory_order_acquire)) {
         _local_loading = _active_snap->loading;
         _local_progress = _active_snap->load_progress;
+        _last_progress_paint_ms = now_monotonic_ms();
     }
     if (_active_snap->dl && _active_snap->dl->generation != _last_dl_gen) {
         _last_dl_gen = _active_snap->dl->generation;
@@ -1022,6 +1064,7 @@ bool AsyncBrowserHost::handle_chrome_mousedown(const InputEvent& ev) {
             uint64_t g = _cancel_gen.fetch_add(1, std::memory_order_acq_rel) + 1;
             _local_loading = true;
             _local_progress = 0.08f;
+            _last_progress_paint_ms = now_monotonic_ms();
             _dirty_chrome = _dirty_present = true;
             UiCmd c; c.kind = CmdKind::Back; c.gen = g; enqueue(std::move(c));
             return true;
@@ -1030,6 +1073,7 @@ bool AsyncBrowserHost::handle_chrome_mousedown(const InputEvent& ev) {
             uint64_t g = _cancel_gen.fetch_add(1, std::memory_order_acq_rel) + 1;
             _local_loading = true;
             _local_progress = 0.08f;
+            _last_progress_paint_ms = now_monotonic_ms();
             _dirty_chrome = _dirty_present = true;
             UiCmd c; c.kind = CmdKind::Forward; c.gen = g; enqueue(std::move(c));
             return true;
@@ -1041,6 +1085,7 @@ bool AsyncBrowserHost::handle_chrome_mousedown(const InputEvent& ev) {
                 uint64_t g = _cancel_gen.fetch_add(1, std::memory_order_acq_rel) + 1;
                 _local_loading = true;
                 _local_progress = 0.08f;
+                _last_progress_paint_ms = now_monotonic_ms();
                 _dirty_chrome = _dirty_present = true;
                 UiCmd c; c.kind = CmdKind::Reload; c.gen = g; enqueue(std::move(c));
             }
@@ -1130,6 +1175,7 @@ bool AsyncBrowserHost::handle_chrome_key(const InputEvent& ev) {
         uint64_t g = _cancel_gen.fetch_add(1, std::memory_order_acq_rel) + 1;
         _local_loading = true;
         _local_progress = 0.08f;
+        _last_progress_paint_ms = now_monotonic_ms();
         _dirty_chrome = _dirty_present = true;
         UiCmd c; c.kind = CmdKind::Reload; c.gen = g; enqueue(std::move(c));
         return true;
@@ -1548,11 +1594,16 @@ bool AsyncBrowserHost::tick_compositor(bool allow_idle_prerender, float dt_sec) 
     const float dt = std::clamp(dt_sec, 0.001f, 0.05f);
     bool moved = false;
 
-    // Gentle progress-bar creep while network/JS is working so UI feels alive
+    // Gentle progress-bar creep while network/JS is working so UI feels alive,
+    // throttled to ~15 Hz (66 ms) so progress animation doesn't burn 60/120 Hz repaints.
     if (_local_loading && _local_progress < 0.92f) {
         _local_progress = std::min(0.92f, _local_progress + dt * 0.08f);
-        _dirty_chrome = true;
-        _dirty_present = true;
+        const int64_t now_ms = now_monotonic_ms();
+        if ((now_ms - _last_progress_paint_ms) >= 66) {
+            _last_progress_paint_ms = now_ms;
+            _dirty_chrome = true;
+            _dirty_present = true;
+        }
     }
 
     if (_zoom_animating) {
@@ -1673,7 +1724,8 @@ int AsyncBrowserHost::idle_wait_ms() const {
         std::fabs(_overscroll_y) >= 0.25f) {
         return 0;
     }
-    if (_local_loading || _scroll_sync_pending) return 16;
+    if (_scroll_sync_pending) return 16;
+    if (_local_loading) return 66;
     return 250;
 }
 

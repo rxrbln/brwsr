@@ -203,10 +203,17 @@ inline bool decode_webp_animated(const uint8_t* data, size_t len, Image& out) {
     out = Image{};
     out.width = static_cast<int>(canvas_w);
     out.height = static_cast<int>(canvas_h);
-    out.rgba = frames[0].rgba;
     if (frames.size() > 1u) {
+        if (canvas_bytes > 256u) {
+            out.rgba = std::move(frames[0].rgba);
+            out.rgba_frame_slot = 0u;
+        } else {
+            out.rgba = frames[0].rgba;
+        }
         out.frames = std::move(frames);
         out.loop_count = loop_count;
+    } else {
+        out.rgba = std::move(frames[0].rgba);
     }
     return out.valid();
 }

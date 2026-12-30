@@ -9,6 +9,7 @@
 #include "gfx/svg.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <deque>
 #ifndef BRWSR_KRNL
@@ -213,7 +214,28 @@ size_t svg_cache_byte_budget() {
     }
 }
 
-std::shared_ptr<Image> rasterize_svg_cached(const Node* node, int tw, int th, Color svg_col, FontEngine& fonts) {
+std::shared_ptr<Image> lookup_svg_cached(const Node* node, int tw, int th, Color svg_col) {
+    uint64_t chash = 14695981039346656037ull;
+    hash_svg_rec(node, chash, 0);
+    const uint32_t rgba = (static_cast<uint32_t>(svg_col.r) << 24) |
+                          (static_cast<uint32_t>(svg_col.g) << 16) |
+                          (static_cast<uint32_t>(svg_col.b) << 8) |
+                          static_cast<uint32_t>(svg_col.a);
+    const SvgCacheKey key{chash, tw, th, rgba};
+#ifndef BRWSR_KRNL
+    std::lock_guard<std::mutex> lk(g_svg_cache_mu);
+#endif
+    if (g_svg_cache) {
+        auto it = g_svg_cache->map.find(key);
+        if (it != g_svg_cache->map.end()) {
+            g_svg_cache->touch(it->second.get());
+            return it->second->img;
+        }
+    }
+    return nullptr;
+}
+
+std::shared_ptr<Image> rasterize_svg_cached(const Node* node, int tw, int th, Color svg_col, FontEngine* fonts) {
     uint64_t chash = 14695981039346656037ull;
     hash_svg_rec(node, chash, 0);
     const uint32_t rgba = (static_cast<uint32_t>(svg_col.r) << 24) |
@@ -234,7 +256,7 @@ std::shared_ptr<Image> rasterize_svg_cached(const Node* node, int tw, int th, Co
         }
     }
     auto svg_img = std::make_shared<Image>();
-    if (!rasterize_svg_node(node, tw, th, svg_col, *svg_img, &fonts)) return nullptr;
+    if (!rasterize_svg_node(node, tw, th, svg_col, *svg_img, fonts)) return nullptr;
     const size_t px_bytes = std::max(
         svg_img->rgba.size(),
         static_cast<size_t>(std::max(0, svg_img->width)) * static_cast<size_t>(std::max(0, svg_img->height)) * 4u);
@@ -357,8 +379,70 @@ struct LayoutCtx {
         }
     };
     mutable std::unordered_map<IntrKey, float, IntrKeyHash> intr_cache;
+    mutable std::unordered_map<const Node*, float> intr_unc_indep;
     mutable std::unordered_map<ColNatHKey, float, ColNatHKeyHash> col_nat_h_cache;
     mutable std::unordered_map<const Node*, bool> inline_blk_cache;
+
+    // 8-entry per-LayoutCtx MRU cache mapping (family, px_i, bold, italic) -> ASCII advance/kern snapshot.
+    // Eliminates 10,000+ FontEngine shared_mutex acquisitions per layout pass.
+    struct FontMruEntry {
+        uint32_t key = 0xFFFFFFFFu;
+        AsciiMetricsSnapshot snap;
+    };
+    mutable std::array<FontMruEntry, 8> font_mru{};
+    mutable uint8_t font_mru_count = 0;
+
+    const AsciiMetricsSnapshot& get_font_snap(FontFamily fam, float size_px, int weight, bool italic) const {
+        const bool bold = weight >= 600;
+        const int px = std::clamp(static_cast<int>(std::round(size_px)), 6, 128);
+        const uint32_t key = (static_cast<uint32_t>(static_cast<uint8_t>(fam)) << 18) |
+                             (static_cast<uint32_t>(bold ? 1u : 0u) << 17) |
+                             (static_cast<uint32_t>(italic ? 1u : 0u) << 16) |
+                             static_cast<uint32_t>(px & 0xFFFF);
+        if (font_mru_count > 0 && font_mru[0].key == key) return font_mru[0].snap;
+        for (uint8_t i = 1; i < font_mru_count; ++i) {
+            if (font_mru[i].key == key) {
+                std::swap(font_mru[0], font_mru[i]);
+                return font_mru[0].snap;
+            }
+        }
+        const uint8_t target = (font_mru_count < 8) ? font_mru_count++ : uint8_t(7);
+        for (uint8_t i = target; i > 0; --i) {
+            font_mru[i] = std::move(font_mru[i - 1]);
+        }
+        font_mru[0].key = key;
+        fonts.fill_ascii_snapshot(fam, size_px, weight, italic, font_mru[0].snap);
+        return font_mru[0].snap;
+    }
+
+    float measure_text_fast(std::string_view text, FontFamily fam, float size_px, int weight, bool italic) const {
+        const size_t n = text.size();
+        if (n == 0) return 0.0f;
+        const AsciiMetricsSnapshot& snap = get_font_snap(fam, size_px, weight, italic);
+        if (snap.has_kern && !snap.fast_kern) {
+            return fonts.measure_text(text, fam, size_px, weight, italic);
+        }
+        float w = 0.0f;
+        uint8_t prev = 0;
+        const int16_t* ktbl = (snap.fast_kern && snap.ascii_kern_fu) ? snap.ascii_kern_fu->data() : nullptr;
+        for (size_t i = 0; i < n; ++i) {
+            const uint8_t b = static_cast<uint8_t>(text[i]);
+            if (b >= 0x80u) {
+                return fonts.measure_text(text, fam, size_px, weight, italic);
+            }
+            if (ktbl && i > 0 && prev >= 32u && b >= 32u) {
+                int16_t k = ktbl[static_cast<size_t>(prev - 32u) * 96u + static_cast<size_t>(b - 32u)];
+                if (k) w += static_cast<float>(k) * snap.kern_scale;
+            }
+            w += snap.advance[b];
+            prev = b;
+        }
+        return w;
+    }
+
+    static bool is_pct_len(const Length& l) {
+        return l.unit == Length::Unit::Percent || (l.unit == Length::Unit::Calc && l.calc_pct != 0.0f);
+    }
 
     static bool has_pct_height(const ComputedStyle& s) {
         auto is_pct = [](const Length& l) {
@@ -770,7 +854,7 @@ struct LayoutCtx {
     }
 
     float measure_text_spaced(std::string_view text, const ComputedStyle& st) const {
-        float w = fonts.measure_text(text, st.font_family, st.font_size, st.font_weight, st.font_italic);
+        float w = measure_text_fast(text, st.font_family, st.font_size, st.font_weight, st.font_italic);
         if (st.letter_spacing != 0.0f) {
             size_t ncp = utf8_codepoint_count(text);
             if (ncp > 1) w = std::max(0.0f, w + st.letter_spacing * static_cast<float>(ncp - 1));
@@ -926,7 +1010,7 @@ struct LayoutCtx {
 
             const ComputedStyle& st = *piece.style;
             const float lh = st.font_size * st.line_height;
-            const float space_w = fonts.measure_text(" ", st.font_family, st.font_size, st.font_weight, st.font_italic);
+            const float space_w = get_font_snap(st.font_family, st.font_size, st.font_weight, st.font_italic).space_w;
             const bool preserve_nl = (st.white_space == WhiteSpace::Pre || st.white_space == WhiteSpace::PreWrap || st.white_space == WhiteSpace::PreLine);
             const bool preserve_sp = (st.white_space == WhiteSpace::Pre || st.white_space == WhiteSpace::PreWrap);
             const bool allow_wrap = (st.white_space != WhiteSpace::NoWrap && st.white_space != WhiteSpace::Pre);
@@ -1315,20 +1399,44 @@ struct LayoutCtx {
         return clamp_intrinsic_w(st, best + pad, pad, max_w);
     }
 
-    float compute_intrinsic_width(const Node* node, float max_w, int depth = 0, bool unconstrained = false) {
-        if (!node || depth > 32) return 0.0f;
+    float compute_intrinsic_width(const Node* node, float max_w, int depth = 0, bool unconstrained = false,
+                                  bool* out_indep = nullptr) {
+        if (!node || depth > 32) {
+            if (out_indep) *out_indep = true;
+            return 0.0f;
+        }
         max_w = std::max(0.0f, max_w);
+        if (auto uit = intr_unc_indep.find(node); uit != intr_unc_indep.end()) {
+            if (unconstrained || max_w >= uit->second) {
+                if (out_indep) *out_indep = true;
+                return uit->second;
+            }
+        }
         const int key_w = unconstrained ? -1 : static_cast<int>(std::round(max_w));
         const IntrKey ikey{node, key_w, unconstrained ? uint8_t(2) : uint8_t(1)};
-        if (auto it = intr_cache.find(ikey); it != intr_cache.end()) return it->second;
-        float out_w = compute_intrinsic_width_uncached(node, max_w, depth, unconstrained);
+        if (auto it = intr_cache.find(ikey); it != intr_cache.end()) {
+            if (out_indep) *out_indep = (intr_unc_indep.find(node) != intr_unc_indep.end());
+            return it->second;
+        }
+        bool indep = true;
+        float out_w = compute_intrinsic_width_uncached(node, max_w, depth, unconstrained, indep);
         intr_cache.emplace(ikey, out_w);
+        if (indep && (unconstrained || out_w < max_w - 0.5f)) {
+            intr_unc_indep.emplace(node, out_w);
+            if (out_indep) *out_indep = true;
+        } else if (out_indep) {
+            *out_indep = false;
+        }
         return out_w;
     }
 
-    float compute_intrinsic_width_uncached(const Node* node, float max_w, int depth, bool unconstrained) {
+    float compute_intrinsic_width_uncached(const Node* node, float max_w, int depth, bool unconstrained, bool& indep) {
         const auto& st = style_of(node);
         if (st.display == Display::None || st.visually_hidden) return 0.0f;
+        if (is_pct_len(st.padding.left) || is_pct_len(st.padding.right) ||
+            is_pct_len(st.width) || is_pct_len(st.min_width) || is_pct_len(st.max_width)) {
+            indep = false;
+        }
         float pad = std::max(0.0f, len(st.padding.left, max_w, st.font_size)) +
                     std::max(0.0f, len(st.padding.right, max_w, st.font_size)) +
                     st.border_left + st.border_right;
@@ -1366,6 +1474,7 @@ struct LayoutCtx {
                 sw = rh * (sw / sh);
             } else if (ratio_only) {
                 // CSS Images L3 §5.3: viewBox-only SVG has aspect ratio only, no intrinsic px size
+                indep = false;
                 sw = std::min(sw, std::min(max_w, 300.0f));
             }
             return clamp_intrinsic_w(st, sw + pad, pad, max_w, unconstrained);
@@ -1400,10 +1509,17 @@ struct LayoutCtx {
                 } else {
                     const auto& kst = style_of(k);
                     if (kst.display == Display::None || kst.visually_hidden) continue;
+                    if (is_pct_len(kst.margin.left) || is_pct_len(kst.margin.right) ||
+                        is_pct_len(kst.padding.left) || is_pct_len(kst.padding.right) ||
+                        is_pct_len(kst.flex_basis)) {
+                        indep = false;
+                    }
                     float kmar = (kst.margin.left.is_auto() ? 0.0f : std::max(0.0f, len(kst.margin.left, inner_max, kst.font_size))) +
                                  (kst.margin.right.is_auto() ? 0.0f : std::max(0.0f, len(kst.margin.right, inner_max, kst.font_size)));
                     bool child_unc = unconstrained || (is_row && kst.flex_shrink <= 0.0f);
-                    float kiw = compute_intrinsic_width(k, inner_max, depth + 1, child_unc);
+                    bool c_indep = true;
+                    float kiw = compute_intrinsic_width(k, inner_max, depth + 1, child_unc, &c_indep);
+                    if (!c_indep) indep = false;
                     if (is_row && !kst.flex_basis.is_auto() && !kst.flex_basis.is_intrinsic() &&
                         kst.flex_basis.unit != Length::Unit::Percent && kst.flex_basis.unit != Length::Unit::Calc) {
                         float khpb = std::max(0.0f, len(kst.padding.left, inner_max, kst.font_size)) +
@@ -1461,9 +1577,12 @@ struct LayoutCtx {
                     if (cs > 0) c = std::min(static_cast<size_t>(cs - 1), ncols - 1);
                 }
                 if (span > 1) continue;
+                if (is_pct_len(kst.margin.left) || is_pct_len(kst.margin.right)) indep = false;
                 float kmar = (kst.margin.left.is_auto() ? 0.0f : std::max(0.0f, len(kst.margin.left, inner_max, kst.font_size))) +
                              (kst.margin.right.is_auto() ? 0.0f : std::max(0.0f, len(kst.margin.right, inner_max, kst.font_size)));
-                float kw = compute_intrinsic_width(elems[idx], inner_max, depth + 1, unconstrained) + kmar;
+                bool c_indep = true;
+                float kw = compute_intrinsic_width(elems[idx], inner_max, depth + 1, unconstrained, &c_indep) + kmar;
+                if (!c_indep) indep = false;
                 cw[c] = std::max(cw[c], kw);
             }
             float sum = pad + ((ncols > 1) ? st.col_gap * static_cast<float>(ncols - 1) : 0.0f);
@@ -1490,8 +1609,11 @@ struct LayoutCtx {
                     if (col + span > col_w.size()) col_w.resize(col + span, 0.0f);
                     if (span == 1) {
                         float cw = 0.0f;
-                        for (const Node* cn : c.nodes)
-                            cw = std::max(cw, compute_intrinsic_width(cn, inner_max, depth + 1, unconstrained));
+                        for (const Node* cn : c.nodes) {
+                            bool c_indep = true;
+                            cw = std::max(cw, compute_intrinsic_width(cn, inner_max, depth + 1, unconstrained, &c_indep));
+                            if (!c_indep) indep = false;
+                        }
                         col_w[col] = std::max(col_w[col], cw);
                     }
                     col += span;
@@ -1516,6 +1638,7 @@ struct LayoutCtx {
             if (!n || d > 32) return;
             if (n->is_text()) {
                 const auto& pst = style_of(n->parent ? n->parent : n);
+                if (is_pct_len(pst.text_indent)) indep = false;
                 if (len(pst.text_indent, inner_max, pst.font_size) <= -500.0f) return;
                 bool preserve_nl = (pst.white_space == WhiteSpace::Pre || pst.white_space == WhiteSpace::PreWrap ||
                                     pst.white_space == WhiteSpace::PreLine);
@@ -1551,6 +1674,10 @@ struct LayoutCtx {
             if (nst.display == Display::None || nst.visually_hidden || is_out_of_flow(nst)) return;
             if (n->tag == "br") { flush_line(); return; }
 
+            if (is_pct_len(nst.margin.left) || is_pct_len(nst.margin.right) ||
+                is_pct_len(nst.padding.left) || is_pct_len(nst.padding.right)) {
+                indep = false;
+            }
             float nmar = (nst.margin.left.is_auto() ? 0.0f : std::max(0.0f, len(nst.margin.left, inner_max, nst.font_size))) +
                          (nst.margin.right.is_auto() ? 0.0f : std::max(0.0f, len(nst.margin.right, inner_max, nst.font_size)));
             float npad = std::max(0.0f, len(nst.padding.left, inner_max, nst.font_size)) +
@@ -1564,11 +1691,15 @@ struct LayoutCtx {
                 float cw = 0.0f;
                 if (!nst.width.is_auto() && nst.width.unit != Length::Unit::Percent &&
                     nst.width.unit != Length::Unit::Calc && !nst.width.is_intrinsic()) {
+                    if (is_pct_len(nst.min_width) || is_pct_len(nst.max_width)) indep = false;
                     cw = len(nst.width, avail_c, nst.font_size);
                     if (nst.box_sizing == BoxSizing::ContentBox) cw += npad;
                     cw = clamp_intrinsic_w(nst, cw, npad, avail_c, unconstrained);
+                    if (!unconstrained && cw >= avail_c - 0.5f) indep = false;
                 } else {
-                    cw = compute_intrinsic_width(n, avail_c, d + 1, unconstrained);
+                    bool c_indep = true;
+                    cw = compute_intrinsic_width(n, avail_c, d + 1, unconstrained, &c_indep);
+                    if (!c_indep) indep = false;
                 }
                 cur_line_w += cw + nmar;
                 return;
@@ -1580,11 +1711,15 @@ struct LayoutCtx {
                 float cw = 0.0f;
                 if (!nst.width.is_auto() && nst.width.unit != Length::Unit::Percent &&
                     nst.width.unit != Length::Unit::Calc && !nst.width.is_intrinsic()) {
+                    if (is_pct_len(nst.min_width) || is_pct_len(nst.max_width)) indep = false;
                     cw = len(nst.width, avail_c, nst.font_size);
                     if (nst.box_sizing == BoxSizing::ContentBox) cw += npad;
                     cw = clamp_intrinsic_w(nst, cw, npad, avail_c, unconstrained);
+                    if (!unconstrained && cw >= avail_c - 0.5f) indep = false;
                 } else {
-                    cw = compute_intrinsic_width(n, avail_c, d + 1, unconstrained);
+                    bool c_indep = true;
+                    cw = compute_intrinsic_width(n, avail_c, d + 1, unconstrained, &c_indep);
+                    if (!c_indep) indep = false;
                 }
                 max_line_w = std::max(max_line_w, cw + nmar);
                 return;
@@ -1594,7 +1729,9 @@ struct LayoutCtx {
                 nst.display == Display::InlineGrid || n->tag == "img" || n->tag == "svg" ||
                 n->tag == "video" || n->tag == "canvas" || n->tag == "iframe" ||
                 n->tag == "input" || n->tag == "select" || n->tag == "textarea" || n->tag == "button") {
-                float cw = compute_intrinsic_width(n, inner_max, d + 1, unconstrained);
+                bool c_indep = true;
+                float cw = compute_intrinsic_width(n, inner_max, d + 1, unconstrained, &c_indep);
+                if (!c_indep) indep = false;
                 cur_line_w += cw + nmar;
                 return;
             }
@@ -1847,15 +1984,20 @@ struct LayoutCtx {
                     }
                     if (ci.max_h < ci.min_h) ci.max_h = ci.min_h;
 
-                    ci.has_def_basis = !cst.flex_basis.is_auto() && !cst.flex_basis.is_intrinsic() &&
-                                       has_definite_h(cst.flex_basis, content_h);
+                    const bool has_explicit_basis = !cst.flex_basis.is_auto() && !cst.flex_basis.is_intrinsic() &&
+                                                    has_definite_h(cst.flex_basis, content_h);
+                    const bool has_def_height_basis = !has_explicit_basis && cst.flex_basis.is_auto() &&
+                                                      has_definite_h(cst.height, content_h) &&
+                                                      cst.display != Display::Table && n->tag != "table";
+                    ci.has_def_basis = has_explicit_basis || has_def_height_basis;
                     if (ci.has_def_basis) {
-                        float b = len(cst.flex_basis, std::max(0.0f, content_h), cst.font_size);
+                        const Length& blen = has_explicit_basis ? cst.flex_basis : cst.height;
+                        float b = len(blen, std::max(0.0f, content_h), cst.font_size);
                         if (cst.box_sizing == BoxSizing::ContentBox) b += vpb;
                         ci.raw_basis = std::max(0.0f, b);
                         // CSS Flexbox L1 §4.5 / §9.2: in an auto-height column container, `flex: 1`
                         // (`flex-basis: 0`) must not collapse visible content to 0px height.
-                        if (content_h <= 0.0f && ci.grow > 0.0f && ci.raw_basis <= vpb + 0.5f &&
+                        if (has_explicit_basis && content_h <= 0.0f && ci.grow > 0.0f && ci.raw_basis <= vpb + 0.5f &&
                             !is_scroll_overflow(cst.overflow_y) && cst.height.is_auto()) {
                             auto* saved_abs = cur_pending_abs;
                             auto* saved_fix = cur_pending_fixed;
@@ -1920,6 +2062,9 @@ struct LayoutCtx {
             for (size_t i = 0; i < citems.size(); ++i) {
                 auto& ci = citems[i];
                 if (ci.node->is_text()) continue;
+                // When inflexible (grow==0 && shrink==0) and already laid out at natural height,
+                // skip any redundant forced-height pass.
+                if (ci.laid && !ci.has_def_basis && ci.grow == 0.0f && ci.shrink == 0.0f) continue;
                 bool needs_forced = (content_h > 0.0f || ci.has_def_basis) &&
                                     (!ci.laid || std::fabs(target_h[i] - ci.laid->border_box.h) > 0.5f);
                 if (needs_forced) {
@@ -3230,7 +3375,7 @@ struct LayoutCtx {
         } else if (is_block_level(pst.display) || (is_out_of_flow(pst) && !pst.left.is_auto() && !pst.right.is_auto())) {
             bw = std::max(0.0f, containing_w - pb->mar_l - pb->mar_r);
         } else if (!pst.content.empty()) {
-            bw = fonts.measure_text(pst.content, pst.font_family, pst.font_size, pst.font_weight, pst.font_italic) + hpb;
+            bw = measure_text_fast(pst.content, pst.font_family, pst.font_size, pst.font_weight, pst.font_italic) + hpb;
         } else {
             bw = hpb;
         }
@@ -3412,10 +3557,8 @@ struct LayoutCtx {
             box->content_box.w = rw;
             box->border_box.w = rw + horiz_pb;
             box->content_box.h = rh;
-            if (rw >= 1.0f && rh >= 1.0f) {
-                Color svg_col = st.svg_fill.transparent() ? st.color : st.svg_fill;
-                box->image = rasterize_svg_cached(node, static_cast<int>(std::round(rw)), static_cast<int>(std::round(rh)), svg_col, fonts);
-            }
+            // Inline <svg> rasterization is deferred until finalize_box() (or on-demand at paint/tile-raster
+            // for below-the-fold SVGs) so intermediate flex/grid measurement passes never waste CPU rasterizing.
         } else if (node->is_element() && (node->tag == "img" || node->tag == "video" || node->tag == "canvas" || node->tag == "iframe")) {
             bool def_h = has_definite_h(st.height, containing_h);
             if (auto img = find_img_for(node)) {
@@ -4208,6 +4351,24 @@ void clear_svg_raster_cache() {
     if (g_svg_cache) g_svg_cache->clear();
 }
 
+bool materialize_deferred_svg(Image& img, FontEngine* fonts) {
+    if (img.valid()) return true;
+    auto spec = img.deferred_svg;
+    if (!spec || !spec->node || spec->target_w <= 0 || spec->target_h <= 0) return false;
+    auto rastered = rasterize_svg_cached(spec->node, spec->target_w, spec->target_h, spec->current_color, fonts);
+    if (!rastered || !rastered->valid()) return false;
+#ifndef BRWSR_KRNL
+    std::lock_guard<std::mutex> lk(g_svg_cache_mu);
+#endif
+    if (!img.valid()) {
+        img.width = rastered->width;
+        img.height = rastered->height;
+        img.rgba = rastered->rgba;
+        img.deferred_svg.reset();
+    }
+    return img.valid();
+}
+
 std::unique_ptr<LayoutBox> compute_layout(const Document& doc,
                                           const StyleMap& styles,
                                           FontEngine& fonts,
@@ -4216,7 +4377,7 @@ std::unique_ptr<LayoutBox> compute_layout(const Document& doc,
                                           float viewport_h) {
     std::vector<PendingOof> root_pending_abs;
     std::vector<PendingOof> root_pending_fixed;
-    LayoutCtx ctx{styles, fonts, images, viewport_w, viewport_h, 16.0f, {}, {}, &root_pending_abs, &root_pending_fixed, nullptr, {}, {}, {}, {}};
+    LayoutCtx ctx{styles, fonts, images, viewport_w, viewport_h, 16.0f, {}, {}, &root_pending_abs, &root_pending_fixed, nullptr, {}, {}, {}, {}, {}, {}, 0};
     Node* root_elem = doc.document_element();
     if (!root_elem) return nullptr;
 
@@ -4266,9 +4427,39 @@ std::unique_ptr<LayoutBox> compute_layout(const Document& doc,
         };
         float doc_max_r = root_box->border_box.x + root_box->border_box.w;
         float doc_max_b = root_box->border_box.y + root_box->border_box.h;
+        bool has_deferred_svg = false;
 
         std::function<void(LayoutBox&, bool, bool)> finalize_box = [&](LayoutBox& b, bool collect_ext, bool is_doc_root) {
             if (b.node && bidx.find(b.node) == bidx.end()) bidx.emplace(b.node, &b);
+            if (b.node && b.node->is_element() && b.node->tag == "svg" && !b.image &&
+                b.style.visible && !b.style.visually_hidden &&
+                b.content_box.w >= 1.0f && b.content_box.h >= 1.0f) {
+                const int tw = std::clamp(static_cast<int>(std::round(b.content_box.w)), 1, 1024);
+                const int th = std::clamp(static_cast<int>(std::round(b.content_box.h)), 1, 1024);
+                const Color svg_col = b.style.svg_fill.transparent() ? b.style.color : b.style.svg_fill;
+                if (auto cached = lookup_svg_cached(b.node, tw, th, svg_col)) {
+                    b.image = std::move(cached);
+                } else {
+                    const bool near_fold = (b.border_box.y < viewport_h * 1.5f) ||
+                                           (b.style.position == Position::Fixed) ||
+                                           b.is_sticky;
+                    if (near_fold) {
+                        b.image = rasterize_svg_cached(b.node, tw, th, svg_col, &fonts);
+                    } else {
+                        auto stub = std::make_shared<Image>();
+                        stub->width = tw;
+                        stub->height = th;
+                        auto spec = std::make_shared<DeferredSvgSpec>();
+                        spec->node = b.node;
+                        spec->target_w = tw;
+                        spec->target_h = th;
+                        spec->current_color = svg_col;
+                        stub->deferred_svg = std::move(spec);
+                        b.image = std::move(stub);
+                        has_deferred_svg = true;
+                    }
+                }
+            }
             const bool ext_active = collect_ext && !b.style.visually_hidden &&
                                     (is_doc_root || b.style.position != Position::Fixed);
             if (ext_active && b.border_box.w > 0.0f && b.border_box.h > 0.0f) {
@@ -4357,6 +4548,11 @@ std::unique_ptr<LayoutBox> compute_layout(const Document& doc,
             b.visual_bounds = {x0, y0, std::max(0.0f, x1 - x0), std::max(0.0f, y1 - y0)};
         };
         finalize_box(*root_box, true, true);
+        if (has_deferred_svg) {
+            // Pre-build Document::_id_map once on the main thread so any on-demand SVG rasterization
+            // during paint or tile raster only performs read-only ID lookups.
+            (void)doc.is_unique_id("_");
+        }
         root_box->scroll_w = std::max(root_box->border_box.w, doc_max_r - root_box->border_box.x);
         root_box->scroll_h = std::max(root_box->border_box.h, doc_max_b - root_box->border_box.y);
     }

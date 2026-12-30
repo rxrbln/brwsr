@@ -1,4 +1,4 @@
-// TLS 1.3 client over krnl crypto (X25519 + ChaCha20-Poly1305/AES-GCM + SHA-256) with optional OpenSSL
+// TLS 1.2 & 1.3 client over krnl crypto (X25519/P-256 + AES-128/256-GCM/ChaCha20-Poly1305 + SHA-256/384) with optional OpenSSL
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
@@ -8,7 +8,12 @@
 #include "crypto/aead.h"
 #include "crypto/gcm.h"
 #include "crypto/hmac.h"
+#if __has_include("crypto/p256.h")
+#include "crypto/p256.h"
+#define BRWSR_HAS_P256 1
+#endif
 #include "crypto/sha256.h"
+#include "crypto/sha512.h"
 #include "crypto/x25519.h"
 
 #include <algorithm>
@@ -42,7 +47,6 @@ int64_t tls_monotonic_ms() {
     return static_cast<int64_t>(ts.tv_sec) * 1000 + static_cast<int64_t>(ts.tv_nsec / 1000000);
 }
 
-#ifndef BRWSR_KRNL
 bool wait_fd_cancelable(int fd, short events, const CancelToken& cancel, int64_t deadline_ms,
                         bool* out_cancelled = nullptr, bool* out_timed_out = nullptr) {
     for (;;) {
@@ -62,29 +66,22 @@ bool wait_fd_cancelable(int fd, short events, const CancelToken& cancel, int64_t
         if (pr < 0 && errno != EINTR) return false;
     }
 }
-#endif
 
 bool read_exact_cancelable(int fd, uint8_t* dst, size_t n, const CancelToken& cancel, int64_t deadline_ms) {
     size_t got = 0;
     while (got < n) {
-#ifndef BRWSR_KRNL
         if (cancel.gen != nullptr || deadline_ms > 0) {
-            if (!wait_fd_cancelable(fd, POLLIN, cancel, deadline_ms)) return false;
+            const int64_t eff_deadline = (deadline_ms > 0) ? deadline_ms : (tls_monotonic_ms() + 10000);
+            if (!wait_fd_cancelable(fd, POLLIN, cancel, eff_deadline)) return false;
         }
-#else
-        (void)cancel;
-        (void)deadline_ms;
-#endif
         ssize_t r = ::recv(fd, dst + got, n - got, 0);
         if (r < 0 && errno == EINTR) continue;
-#ifndef BRWSR_KRNL
         if (r < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
             if (cancel.gen == nullptr && deadline_ms <= 0) {
                 if (!wait_fd_cancelable(fd, POLLIN, cancel, tls_monotonic_ms() + 10000)) return false;
             }
             continue;
         }
-#endif
         if (r <= 0) return false;
         got += static_cast<size_t>(r);
     }
@@ -94,24 +91,18 @@ bool read_exact_cancelable(int fd, uint8_t* dst, size_t n, const CancelToken& ca
 bool write_all_cancelable(int fd, const uint8_t* src, size_t n, const CancelToken& cancel, int64_t deadline_ms) {
     size_t sent = 0;
     while (sent < n) {
-#ifndef BRWSR_KRNL
         if (cancel.gen != nullptr || deadline_ms > 0) {
-            if (!wait_fd_cancelable(fd, POLLOUT, cancel, deadline_ms)) return false;
+            const int64_t eff_deadline = (deadline_ms > 0) ? deadline_ms : (tls_monotonic_ms() + 10000);
+            if (!wait_fd_cancelable(fd, POLLOUT, cancel, eff_deadline)) return false;
         }
-#else
-        (void)cancel;
-        (void)deadline_ms;
-#endif
         ssize_t w = ::send(fd, src + sent, n - sent, 0);
         if (w < 0 && errno == EINTR) continue;
-#ifndef BRWSR_KRNL
         if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
             if (cancel.gen == nullptr && deadline_ms <= 0) {
                 if (!wait_fd_cancelable(fd, POLLOUT, cancel, tls_monotonic_ms() + 10000)) return false;
             }
             continue;
         }
-#endif
         if (w <= 0) return false;
         sent += static_cast<size_t>(w);
     }
@@ -139,17 +130,19 @@ void fill_random(uint8_t* out, size_t n) {
     }
 }
 
-void hkdf_extract(uint8_t prk[32], const uint8_t* salt, size_t salt_len, const uint8_t* ikm, size_t ikm_len) {
-    uint8_t zero[32]{};
+template <class H>
+void hkdf_extract_h(uint8_t prk[H::kHash], const uint8_t* salt, size_t salt_len, const uint8_t* ikm, size_t ikm_len) {
+    uint8_t zero[H::kHash]{};
     if (!salt || salt_len == 0) {
         salt = zero;
-        salt_len = 32;
+        salt_len = H::kHash;
     }
-    crypto::hmac<crypto::Sha256>(prk, salt, salt_len, ikm, ikm_len);
+    crypto::hmac<H>(prk, salt, salt_len, ikm, ikm_len);
 }
 
-void hkdf_expand_label(uint8_t* out, size_t out_len, const uint8_t secret[32],
-                       const char* label, const uint8_t* ctx, size_t ctx_len) {
+template <class H>
+void hkdf_expand_label_h(uint8_t* out, size_t out_len, const uint8_t secret[H::kHash],
+                         const char* label, const uint8_t* ctx, size_t ctx_len) {
     const size_t l_len = std::strlen(label);
     const size_t full_l = 6 + l_len; // "tls13 " + label
     std::vector<uint8_t> info;
@@ -163,31 +156,89 @@ void hkdf_expand_label(uint8_t* out, size_t out_len, const uint8_t secret[32],
     info.push_back(static_cast<uint8_t>(ctx_len));
     if (ctx_len) info.insert(info.end(), ctx, ctx + ctx_len);
 
-    uint8_t t[32]{};
+    uint8_t t[H::kHash]{};
     size_t t_len = 0, pos = 0;
     uint8_t ctr = 1;
     while (pos < out_len) {
-        crypto::Hmac<crypto::Sha256> hm(secret, 32);
+        crypto::Hmac<H> hm(secret, H::kHash);
         if (t_len) hm.update(t, t_len);
         hm.update(info.data(), info.size());
         hm.update(&ctr, 1);
         hm.final(t);
-        t_len = 32;
-        size_t take = (out_len - pos < 32) ? (out_len - pos) : 32;
+        t_len = H::kHash;
+        size_t take = (out_len - pos < H::kHash) ? (out_len - pos) : H::kHash;
         std::memcpy(out + pos, t, take);
         pos += take;
         ++ctr;
     }
 }
 
-void derive_secret(uint8_t out[32], const uint8_t secret[32], const char* label, const uint8_t transcript_hash[32]) {
-    hkdf_expand_label(out, 32, secret, label, transcript_hash, 32);
+template <class H>
+void derive_secret_h(uint8_t out[H::kHash], const uint8_t secret[H::kHash], const char* label,
+                     const uint8_t transcript_hash[H::kHash]) {
+    hkdf_expand_label_h<H>(out, H::kHash, secret, label, transcript_hash, H::kHash);
+}
+
+// TLS 1.2 PRF (RFC 5246 §5): P_hash(secret, label || seed)
+template <class H>
+void tls12_prf_h(uint8_t* out, size_t out_len, const uint8_t* secret, size_t secret_len,
+                 const char* label, const uint8_t* seed, size_t seed_len) {
+    const size_t l_len = std::strlen(label);
+    std::vector<uint8_t> full_seed;
+    full_seed.reserve(l_len + seed_len);
+    full_seed.insert(full_seed.end(), label, label + l_len);
+    if (seed_len) full_seed.insert(full_seed.end(), seed, seed + seed_len);
+
+    uint8_t a[H::kHash]{};
+    crypto::hmac<H>(a, secret, secret_len, full_seed.data(), full_seed.size());
+
+    size_t pos = 0;
+    uint8_t block[H::kHash]{};
+    while (pos < out_len) {
+        crypto::Hmac<H> hm(secret, secret_len);
+        hm.update(a, H::kHash);
+        hm.update(full_seed.data(), full_seed.size());
+        hm.final(block);
+        size_t take = (out_len - pos < H::kHash) ? (out_len - pos) : H::kHash;
+        std::memcpy(out + pos, block, take);
+        pos += take;
+        if (pos < out_len) {
+            crypto::hmac<H>(a, secret, secret_len, a, H::kHash);
+        }
+    }
+    crypto::wipe(a, sizeof(a));
+    crypto::wipe(block, sizeof(block));
+}
+
+void tls12_prf(bool use_sha384, uint8_t* out, size_t out_len, const uint8_t* secret, size_t secret_len,
+               const char* label, const uint8_t* seed, size_t seed_len) {
+    if (use_sha384) tls12_prf_h<crypto::Sha384>(out, out_len, secret, secret_len, label, seed, seed_len);
+    else            tls12_prf_h<crypto::Sha256>(out, out_len, secret, secret_len, label, seed, seed_len);
+}
+
+bool is_tls13_suite(uint16_t cs) { return cs == 0x1301 || cs == 0x1302 || cs == 0x1303; }
+bool is_tls12_suite(uint16_t cs) {
+    return cs == 0xC02F || cs == 0xC02B || cs == 0xC030 || cs == 0xC02C || cs == 0xCCA8 || cs == 0xCCA9;
+}
+bool is_sha384_suite(uint16_t cs) { return cs == 0x1302 || cs == 0xC030 || cs == 0xC02C; }
+bool is_chacha_suite(uint16_t cs) { return cs == 0x1303 || cs == 0xCCA8 || cs == 0xCCA9; }
+size_t suite_key_len(uint16_t cs) {
+    return (cs == 0x1301 || cs == 0xC02F || cs == 0xC02B) ? 16u : 32u;
 }
 
 void make_nonce(uint8_t out[12], const uint8_t iv[12], uint64_t seq) {
     std::memcpy(out, iv, 12);
     for (int i = 0; i < 8; ++i)
         out[11 - i] ^= static_cast<uint8_t>((seq >> (8 * i)) & 0xFF);
+}
+
+void make_tls12_aad(uint8_t aad[13], uint64_t seq, uint8_t type, uint8_t ver_hi, uint8_t ver_lo, size_t plain_len) {
+    abi::wr_be64(aad, seq);
+    aad[8] = type;
+    aad[9] = ver_hi;
+    aad[10] = ver_lo;
+    aad[11] = static_cast<uint8_t>((plain_len >> 8) & 0xFF);
+    aad[12] = static_cast<uint8_t>(plain_len & 0xFF);
 }
 
 #ifdef BRWSR_HAS_OPENSSL
@@ -289,6 +340,9 @@ SSL_CTX* get_shared_ssl_ctx() {
             SSL_CTX_set_default_verify_paths(c);
             SSL_CTX_set_verify(c, SSL_VERIFY_PEER, nullptr);
             SSL_CTX_set_min_proto_version(c, TLS1_2_VERSION);
+            SSL_CTX_set_mode(c, SSL_MODE_ENABLE_PARTIAL_WRITE |
+                                SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER |
+                                SSL_MODE_RELEASE_BUFFERS);
             SSL_CTX_set_session_cache_mode(c, SSL_SESS_CACHE_CLIENT | SSL_SESS_CACHE_NO_INTERNAL_STORE);
             g_ssl_key_ex_idx = SSL_get_ex_new_index(0, nullptr, nullptr, nullptr, nullptr);
             SSL_CTX_sess_set_new_cb(c, on_openssl_new_session);
@@ -310,8 +364,10 @@ struct TlsStream::Impl {
     bool     io_error = false;
     std::string session_key;
 #endif
-    // Native krnl-crypto TLS 1.3 state (TLS_AES_128_GCM_SHA256 + TLS_CHACHA20_POLY1305_SHA256)
+    // Native krnl-crypto TLS 1.2 & TLS 1.3 state
     bool     native_ready = false;
+    bool     is_tls12 = false;
+    std::string negotiated_alpn_proto;
     uint16_t cipher_suite = 0x1301;
     uint8_t  c_key[32]{}, c_iv[12]{};
     uint8_t  s_key[32]{}, s_iv[12]{};
@@ -321,7 +377,7 @@ struct TlsStream::Impl {
     std::unique_ptr<crypto::AesGcm> s_gcm;
     std::vector<uint8_t> rx_plain;
     size_t   rx_off = 0;
-    // Non-blocking partial record assembly for native TLS 1.3
+    // Non-blocking partial record assembly for native TLS
     std::vector<uint8_t> nb_raw_rx;
     std::vector<uint8_t> nb_raw_tx;
     size_t   nb_tx_off = 0;
@@ -329,9 +385,10 @@ struct TlsStream::Impl {
     void refresh_key_schedules() {
         c_gcm.reset();
         s_gcm.reset();
-        if (cipher_suite == 0x1301) {
-            c_gcm = std::make_unique<crypto::AesGcm>(c_key, 16);
-            s_gcm = std::make_unique<crypto::AesGcm>(s_key, 16);
+        if (!is_chacha_suite(cipher_suite)) {
+            const size_t klen = suite_key_len(cipher_suite);
+            c_gcm = std::make_unique<crypto::AesGcm>(c_key, klen);
+            s_gcm = std::make_unique<crypto::AesGcm>(s_key, klen);
         }
     }
 
@@ -347,6 +404,43 @@ struct TlsStream::Impl {
             return true;
         }
         if (len > 16384) return false;
+
+        if (is_tls12) {
+            const uint64_t seq = c_seq++;
+            uint8_t aad[13];
+            make_tls12_aad(aad, seq, type, 0x03, 0x03, len);
+            if (is_chacha_suite(cipher_suite)) {
+                // RFC 7905: ChaCha20-Poly1305 in TLS 1.2 (no explicit nonce)
+                const size_t wire_len = len + crypto::kAeadTag;
+                out.resize(5 + wire_len);
+                out[0] = type;
+                out[1] = 0x03;
+                out[2] = 0x03;
+                out[3] = static_cast<uint8_t>(wire_len >> 8);
+                out[4] = static_cast<uint8_t>(wire_len & 0xFF);
+                uint8_t nonce[12];
+                make_nonce(nonce, c_iv, seq);
+                crypto::aead_seal(out.data() + 5, c_key, nonce, aad, sizeof(aad), data, len);
+            } else {
+                // RFC 5288: AES-GCM in TLS 1.2 (8-byte explicit nonce + ciphertext + 16-byte tag)
+                const size_t wire_len = 8 + len + crypto::kAeadTag;
+                out.resize(5 + wire_len);
+                out[0] = type;
+                out[1] = 0x03;
+                out[2] = 0x03;
+                out[3] = static_cast<uint8_t>(wire_len >> 8);
+                out[4] = static_cast<uint8_t>(wire_len & 0xFF);
+                uint8_t nonce[12];
+                std::memcpy(nonce, c_iv, 4);
+                abi::wr_be64(nonce + 4, seq);
+                std::memcpy(out.data() + 5, nonce + 4, 8);
+                if (!c_gcm) c_gcm = std::make_unique<crypto::AesGcm>(c_key, suite_key_len(cipher_suite));
+                c_gcm->seal(out.data() + 13, out.data() + 13 + len, nonce, aad, sizeof(aad), data, len);
+            }
+            return true;
+        }
+
+        // TLS 1.3 record (RFC 8446 §5.2)
         std::vector<uint8_t> inner(len + 1);
         if (len) std::memcpy(inner.data(), data, len);
         inner[len] = type;
@@ -360,8 +454,8 @@ struct TlsStream::Impl {
         out[4] = static_cast<uint8_t>(ct_len & 0xFF);
         uint8_t nonce[12];
         make_nonce(nonce, c_iv, c_seq++);
-        if (cipher_suite == 0x1301) {
-            if (!c_gcm) c_gcm = std::make_unique<crypto::AesGcm>(c_key, 16);
+        if (!is_chacha_suite(cipher_suite)) {
+            if (!c_gcm) c_gcm = std::make_unique<crypto::AesGcm>(c_key, suite_key_len(cipher_suite));
             c_gcm->seal(out.data() + 5, out.data() + 5 + inner.size(), nonce, out.data(), 5, inner.data(), inner.size());
         } else {
             crypto::aead_seal(out.data() + 5, c_key, nonce, out.data(), 5, inner.data(), inner.size());
@@ -378,18 +472,49 @@ struct TlsStream::Impl {
 
     bool decrypt_record_payload(const uint8_t hdr[5], const uint8_t* raw, size_t rec_len,
                                 uint8_t& out_type, std::vector<uint8_t>& out_payload, bool decrypt) {
-        if (!decrypt || hdr[0] == 20) {
+        if (!decrypt || (!is_tls12 && hdr[0] == 20)) {
             out_type = hdr[0];
             out_payload.assign(raw, raw + rec_len);
             return true;
         }
+        if (is_tls12) {
+            const uint64_t seq = s_seq++;
+            if (is_chacha_suite(cipher_suite)) {
+                if (rec_len < crypto::kAeadTag) return false;
+                const size_t plain_len = rec_len - crypto::kAeadTag;
+                uint8_t aad[13];
+                make_tls12_aad(aad, seq, hdr[0], hdr[1], hdr[2], plain_len);
+                uint8_t nonce[12];
+                make_nonce(nonce, s_iv, seq);
+                std::vector<uint8_t> plain(plain_len);
+                if (!crypto::aead_open(plain.data(), s_key, nonce, aad, sizeof(aad), raw, rec_len)) return false;
+                out_type = hdr[0];
+                out_payload = std::move(plain);
+                return true;
+            }
+            if (rec_len < 8 + crypto::kAeadTag) return false;
+            const size_t plain_len = rec_len - 8 - crypto::kAeadTag;
+            uint8_t aad[13];
+            make_tls12_aad(aad, seq, hdr[0], hdr[1], hdr[2], plain_len);
+            uint8_t nonce[12];
+            std::memcpy(nonce, s_iv, 4);
+            std::memcpy(nonce + 4, raw, 8);
+            std::vector<uint8_t> plain(plain_len);
+            if (!s_gcm) s_gcm = std::make_unique<crypto::AesGcm>(s_key, suite_key_len(cipher_suite));
+            if (!s_gcm->open(plain.data(), raw + 8 + plain_len, nonce, aad, sizeof(aad), raw + 8, plain_len)) return false;
+            out_type = hdr[0];
+            out_payload = std::move(plain);
+            return true;
+        }
+
+        // TLS 1.3 record decryption
         if (hdr[0] != 23 || rec_len < crypto::kAeadTag + 1) return false;
         uint8_t nonce[12];
         make_nonce(nonce, s_iv, s_seq++);
         std::vector<uint8_t> plain(rec_len - crypto::kAeadTag);
         bool ok = false;
-        if (cipher_suite == 0x1301) {
-            if (!s_gcm) s_gcm = std::make_unique<crypto::AesGcm>(s_key, 16);
+        if (!is_chacha_suite(cipher_suite)) {
+            if (!s_gcm) s_gcm = std::make_unique<crypto::AesGcm>(s_key, suite_key_len(cipher_suite));
             ok = s_gcm->open(plain.data(), raw + plain.size(), nonce, hdr, 5, raw, plain.size());
         } else {
             ok = crypto::aead_open(plain.data(), s_key, nonce, hdr, 5, raw, rec_len);
@@ -403,28 +528,197 @@ struct TlsStream::Impl {
         return true;
     }
 
+    bool read_raw_exact(uint8_t* dst, size_t n, const CancelToken& cancel, int64_t deadline_ms) {
+        size_t taken = 0;
+        if (!nb_raw_rx.empty()) {
+            taken = std::min(n, nb_raw_rx.size());
+            std::memcpy(dst, nb_raw_rx.data(), taken);
+            nb_raw_rx.erase(nb_raw_rx.begin(), nb_raw_rx.begin() + static_cast<ptrdiff_t>(taken));
+        }
+        if (taken < n) {
+            return read_exact_cancelable(fd, dst + taken, n - taken, cancel, deadline_ms);
+        }
+        return true;
+    }
+
     bool recv_record(uint8_t& out_type, std::vector<uint8_t>& out_payload, bool decrypt,
                      const CancelToken& cancel = {}, int64_t deadline_ms = 0) {
         uint8_t hdr[5];
-        if (!read_exact_cancelable(fd, hdr, 5, cancel, deadline_ms)) return false;
+        if (!read_raw_exact(hdr, 5, cancel, deadline_ms)) return false;
         const size_t rec_len = (static_cast<size_t>(hdr[3]) << 8) | hdr[4];
         if (rec_len > 18432) return false;
         std::vector<uint8_t> raw(rec_len);
-        if (rec_len && !read_exact_cancelable(fd, raw.data(), rec_len, cancel, deadline_ms)) return false;
+        if (rec_len && !read_raw_exact(raw.data(), rec_len, cancel, deadline_ms)) return false;
         return decrypt_record_payload(hdr, raw.data(), rec_len, out_type, out_payload, decrypt);
     }
 
-    bool native_handshake(const std::string& host, std::string& error,
+    void parse_alpn_extension(const uint8_t* data, size_t el) {
+        if (el < 4) return;
+        const size_t list_len = abi::rd_be16(data);
+        if (list_len < 2 || 2 + list_len > el) return;
+        const size_t proto_len = data[2];
+        if (proto_len == 0 || 3 + proto_len > 2 + list_len) return;
+        negotiated_alpn_proto.assign(reinterpret_cast<const char*>(data + 3), proto_len);
+    }
+
+    bool recv_hs_msg(std::vector<uint8_t>& hs_buf, std::vector<uint8_t>& out_msg, bool decrypt,
+                     const CancelToken& cancel, int64_t deadline_ms, std::string& error) {
+        for (;;) {
+            if (hs_buf.size() >= 4) {
+                const size_t ml = (static_cast<size_t>(hs_buf[1]) << 16) |
+                                  (static_cast<size_t>(hs_buf[2]) << 8) | hs_buf[3];
+                if (ml > 262144) { error = "TLS handshake message too large"; return false; }
+                if (hs_buf.size() >= 4 + ml) {
+                    out_msg.assign(hs_buf.begin(), hs_buf.begin() + static_cast<ptrdiff_t>(4 + ml));
+                    hs_buf.erase(hs_buf.begin(), hs_buf.begin() + static_cast<ptrdiff_t>(4 + ml));
+                    return true;
+                }
+            }
+            uint8_t rtype = 0;
+            std::vector<uint8_t> rec;
+            if (!recv_record(rtype, rec, decrypt, cancel, deadline_ms)) {
+                error = cancel.is_cancelled() ? "TLS handshake cancelled" : "TLS handshake record error";
+                return false;
+            }
+            if (rtype == 20) continue; // TLS 1.3 middlebox ChangeCipherSpec
+            if (rtype == 21) {
+                if (rec.size() >= 2) {
+                    error = "TLS alert " + std::to_string(rec[1]);
+                } else {
+                    error = "TLS alert during handshake";
+                }
+                return false;
+            }
+            if (rtype != 22) continue;
+            hs_buf.insert(hs_buf.end(), rec.begin(), rec.end());
+        }
+    }
+
+    template <class H>
+    bool finish_tls13(const uint8_t shared[32], H& transcript, std::vector<uint8_t>& hs_buf,
+                      const CancelToken& cancel, int64_t deadline_ms, std::string& error) {
+        constexpr size_t HL = H::kHash;
+        const size_t key_len = suite_key_len(cipher_suite);
+
+        uint8_t zero_h[HL]{}, empty_hash[HL]{};
+        H().final(empty_hash);
+        uint8_t early[HL]{}, derived[HL]{}, hs_secret[HL]{};
+        hkdf_extract_h<H>(early, zero_h, HL, zero_h, HL);
+        derive_secret_h<H>(derived, early, "derived", empty_hash);
+        hkdf_extract_h<H>(hs_secret, derived, HL, shared, 32);
+
+        uint8_t sh_hash[HL]{};
+        H t_copy = transcript;
+        t_copy.final(sh_hash);
+
+        uint8_t c_hs[HL]{}, s_hs[HL]{};
+        derive_secret_h<H>(c_hs, hs_secret, "c hs traffic", sh_hash);
+        derive_secret_h<H>(s_hs, hs_secret, "s hs traffic", sh_hash);
+        hkdf_expand_label_h<H>(c_key, key_len, c_hs, "key", nullptr, 0);
+        hkdf_expand_label_h<H>(c_iv, 12, c_hs, "iv", nullptr, 0);
+        hkdf_expand_label_h<H>(s_key, key_len, s_hs, "key", nullptr, 0);
+        hkdf_expand_label_h<H>(s_iv, 12, s_hs, "iv", nullptr, 0);
+        c_seq = s_seq = 0;
+        is_tls12 = false;
+        refresh_key_schedules();
+
+        bool got_finished = false;
+        while (!got_finished) {
+            std::vector<uint8_t> msg;
+            if (!recv_hs_msg(hs_buf, msg, true, cancel, deadline_ms, error)) return false;
+            const uint8_t mt = msg[0];
+            const size_t ml = msg.size() - 4;
+            if (mt == 8 && ml >= 2) {
+                // RFC 8446 §4.3.1: EncryptedExtensions carries TLS 1.3 ALPN (0x0010)
+                const uint8_t* ee = msg.data() + 4;
+                const size_t ee_len = abi::rd_be16(ee);
+                size_t ep = 2;
+                const size_t ee_end = (2 + ee_len <= ml) ? (2 + ee_len) : ml;
+                while (ep + 4 <= ee_end) {
+                    uint16_t et = abi::rd_be16(ee + ep);
+                    uint16_t el = abi::rd_be16(ee + ep + 2);
+                    ep += 4;
+                    if (ep + el > ee_end) break;
+                    if (et == 0x0010) parse_alpn_extension(ee + ep, el);
+                    ep += el;
+                }
+            }
+            if (mt == 20) {
+                if (ml != HL) { error = "TLS malformed Finished"; return false; }
+                uint8_t pre_hash[HL]{}, s_fin_key[HL]{}, expected_fin[HL]{};
+                H t_pre = transcript;
+                t_pre.final(pre_hash);
+                hkdf_expand_label_h<H>(s_fin_key, HL, s_hs, "finished", nullptr, 0);
+                crypto::hmac<H>(expected_fin, s_fin_key, HL, pre_hash, HL);
+                uint8_t diff = 0;
+                for (size_t i = 0; i < HL; ++i) diff |= (msg[4 + i] ^ expected_fin[i]);
+                if (diff != 0) { error = "TLS server Finished MAC mismatch"; return false; }
+                transcript.update(msg.data(), msg.size());
+                got_finished = true;
+                break;
+            }
+            transcript.update(msg.data(), msg.size());
+        }
+
+        uint8_t sf_hash[HL]{};
+        H t_sf = transcript;
+        t_sf.final(sf_hash);
+
+        uint8_t fin_key[HL]{}, verify[HL]{};
+        hkdf_expand_label_h<H>(fin_key, HL, c_hs, "finished", nullptr, 0);
+        crypto::hmac<H>(verify, fin_key, HL, sf_hash, HL);
+        uint8_t cfin[4 + HL];
+        cfin[0] = 20; cfin[1] = 0; cfin[2] = 0; cfin[3] = static_cast<uint8_t>(HL);
+        std::memcpy(cfin + 4, verify, HL);
+        if (!send_record(22, cfin, sizeof(cfin), true, cancel, deadline_ms)) {
+            error = cancel.is_cancelled() ? "TLS handshake cancelled" : "TLS send Finished failed";
+            return false;
+        }
+
+        // Derive application traffic keys & cache AES-GCM key schedules once
+        uint8_t d2[HL]{}, master[HL]{}, c_ap[HL]{}, s_ap[HL]{};
+        derive_secret_h<H>(d2, hs_secret, "derived", empty_hash);
+        hkdf_extract_h<H>(master, d2, HL, zero_h, HL);
+        derive_secret_h<H>(c_ap, master, "c ap traffic", sf_hash);
+        derive_secret_h<H>(s_ap, master, "s ap traffic", sf_hash);
+        hkdf_expand_label_h<H>(c_key, key_len, c_ap, "key", nullptr, 0);
+        hkdf_expand_label_h<H>(c_iv, 12, c_ap, "iv", nullptr, 0);
+        hkdf_expand_label_h<H>(s_key, key_len, s_ap, "key", nullptr, 0);
+        hkdf_expand_label_h<H>(s_iv, 12, s_ap, "iv", nullptr, 0);
+        c_seq = s_seq = 0;
+        refresh_key_schedules();
+        native_ready = true;
+        return true;
+    }
+
+    bool native_handshake(const std::string& host, std::string& error, bool offer_h2,
                           const CancelToken& cancel, int timeout_ms) {
+        negotiated_alpn_proto.clear();
+        is_tls12 = false;
         const int64_t deadline_ms = (timeout_ms > 0) ? (tls_monotonic_ms() + timeout_ms) : 0;
-        uint8_t priv[32], pub[32], rnd[32], sid[32];
-        fill_random(priv, 32);
-        fill_random(rnd, 32);
-        fill_random(sid, 32);
-        if (!crypto::x25519_public(pub, priv)) {
+        // Batch all 128 bytes of entropy into a single /dev/urandom open/read/close.
+        uint8_t rnd_pool[128];
+        fill_random(rnd_pool, sizeof(rnd_pool));
+        const uint8_t* x25519_priv = rnd_pool;
+#ifdef BRWSR_HAS_P256
+        const uint8_t* p256_priv   = rnd_pool + 32;
+#endif
+        const uint8_t* client_rnd  = rnd_pool + 64;
+        const uint8_t* sid         = rnd_pool + 96;
+        uint8_t x25519_pub[32];
+#ifdef BRWSR_HAS_P256
+        uint8_t p256_pub[crypto::kP256Pub];
+#endif
+        if (!crypto::x25519_public(x25519_pub, x25519_priv)) {
             error = "x25519 keygen failed";
             return false;
         }
+#ifdef BRWSR_HAS_P256
+        if (!crypto::p256_public(p256_pub, p256_priv)) {
+            error = "p256 keygen failed";
+            return false;
+        }
+#endif
 
         std::vector<uint8_t> exts;
         auto push_u16 = [](std::vector<uint8_t>& v, uint16_t x) {
@@ -439,23 +733,62 @@ struct TlsStream::Impl {
             push_u16(exts, static_cast<uint16_t>(host.size()));
             exts.insert(exts.end(), host.begin(), host.end());
         }
+        if (offer_h2) {
+            static constexpr uint8_t kAlpnList[] = { 2, 'h', '2', 8, 'h', 't', 't', 'p', '/', '1', '.', '1' };
+            push_u16(exts, 0x0010);
+            push_u16(exts, static_cast<uint16_t>(sizeof(kAlpnList) + 2));
+            push_u16(exts, static_cast<uint16_t>(sizeof(kAlpnList)));
+            exts.insert(exts.end(), kAlpnList, kAlpnList + sizeof(kAlpnList));
+        }
+        // supported_groups: x25519 (0x001d)[, secp256r1 (0x0017)]
+#ifdef BRWSR_HAS_P256
+        push_u16(exts, 0x000a); push_u16(exts, 6); push_u16(exts, 4); push_u16(exts, 0x001d); push_u16(exts, 0x0017);
+#else
         push_u16(exts, 0x000a); push_u16(exts, 4); push_u16(exts, 2); push_u16(exts, 0x001d);
-        push_u16(exts, 0x000d); push_u16(exts, 12); push_u16(exts, 10);
-        push_u16(exts, 0x0403); push_u16(exts, 0x0804); push_u16(exts, 0x0807); push_u16(exts, 0x0503); push_u16(exts, 0x0401);
-        push_u16(exts, 0x002b); push_u16(exts, 3); exts.push_back(2); push_u16(exts, 0x0304);
-        push_u16(exts, 0x0033); push_u16(exts, 38); push_u16(exts, 36); push_u16(exts, 0x001d); push_u16(exts, 32);
-        exts.insert(exts.end(), pub, pub + 32);
+#endif
+        // ec_point_formats (RFC 4492 for TLS 1.2 ECDHE): uncompressed (0)
+        push_u16(exts, 0x000b); push_u16(exts, 2); exts.push_back(1); exts.push_back(0);
+        // extended_master_secret (RFC 7627)
+        push_u16(exts, 0x0017); push_u16(exts, 0);
+        // signature_algorithms
+        static constexpr uint16_t kSigAlgs[] = {
+            0x0403, 0x0503, 0x0804, 0x0805, 0x0806, 0x0807, 0x0401, 0x0501, 0x0601
+        };
+        push_u16(exts, 0x000d);
+        push_u16(exts, static_cast<uint16_t>(sizeof(kSigAlgs) + 2));
+        push_u16(exts, static_cast<uint16_t>(sizeof(kSigAlgs)));
+        for (uint16_t sa : kSigAlgs) push_u16(exts, sa);
+        // supported_versions: TLS 1.3 (0x0304), TLS 1.2 (0x0303)
+        push_u16(exts, 0x002b); push_u16(exts, 5); exts.push_back(4); push_u16(exts, 0x0304); push_u16(exts, 0x0303);
+        // key_share: X25519 (36 bytes)[ + P-256 (69 bytes) = 105 bytes]
+#ifdef BRWSR_HAS_P256
+        push_u16(exts, 0x0033); push_u16(exts, 107); push_u16(exts, 105);
+        push_u16(exts, 0x001d); push_u16(exts, 32);
+        exts.insert(exts.end(), x25519_pub, x25519_pub + 32);
+        push_u16(exts, 0x0017); push_u16(exts, static_cast<uint16_t>(sizeof(p256_pub)));
+        exts.insert(exts.end(), p256_pub, p256_pub + sizeof(p256_pub));
+#else
+        push_u16(exts, 0x0033); push_u16(exts, 38); push_u16(exts, 36);
+        push_u16(exts, 0x001d); push_u16(exts, 32);
+        exts.insert(exts.end(), x25519_pub, x25519_pub + 32);
+#endif
+
+        static constexpr uint16_t kCiphers[] = {
+            0x1301, 0x1302, 0x1303, // TLS 1.3: AES-128-GCM, AES-256-GCM, ChaCha20-Poly1305
+            0xC02F, 0xC02B,         // TLS 1.2: ECDHE-RSA/ECDSA-AES128-GCM-SHA256
+            0xC030, 0xC02C,         // TLS 1.2: ECDHE-RSA/ECDSA-AES256-GCM-SHA384
+            0xCCA8, 0xCCA9,         // TLS 1.2: ECDHE-RSA/ECDSA-CHACHA20-POLY1305-SHA256
+        };
 
         std::vector<uint8_t> ch;
         ch.push_back(1);
         ch.push_back(0); ch.push_back(0); ch.push_back(0);
         push_u16(ch, 0x0303);
-        ch.insert(ch.end(), rnd, rnd + 32);
+        ch.insert(ch.end(), client_rnd, client_rnd + 32);
         ch.push_back(32);
         ch.insert(ch.end(), sid, sid + 32);
-        push_u16(ch, 4);
-        push_u16(ch, 0x1301);
-        push_u16(ch, 0x1303);
+        push_u16(ch, static_cast<uint16_t>(sizeof(kCiphers)));
+        for (uint16_t cs : kCiphers) push_u16(ch, cs);
         ch.push_back(1); ch.push_back(0);
         push_u16(ch, static_cast<uint16_t>(exts.size()));
         ch.insert(ch.end(), exts.begin(), exts.end());
@@ -464,147 +797,293 @@ struct TlsStream::Impl {
         ch[2] = static_cast<uint8_t>((ch_body >> 8) & 0xFF);
         ch[3] = static_cast<uint8_t>(ch_body & 0xFF);
 
-        crypto::Sha256 transcript;
-        transcript.update(ch.data(), ch.size());
+        crypto::Sha256 transcript256;
+        crypto::Sha384 transcript384;
+        transcript256.update(ch.data(), ch.size());
+        transcript384.update(ch.data(), ch.size());
         if (!send_record(22, ch.data(), ch.size(), false, cancel, deadline_ms)) {
             error = cancel.is_cancelled() ? "TLS handshake cancelled" : "TLS send ClientHello failed";
             return false;
         }
 
-        uint8_t rtype = 0;
+        std::vector<uint8_t> hs_buf;
         std::vector<uint8_t> sh;
-        if (!recv_record(rtype, sh, false, cancel, deadline_ms) || rtype != 22 || sh.size() < 42 || sh[0] != 2) {
-            error = cancel.is_cancelled() ? "TLS handshake cancelled" : "TLS expected ServerHello";
+        if (!recv_hs_msg(hs_buf, sh, false, cancel, deadline_ms, error)) return false;
+        if (sh.size() < 42 || sh[0] != 2) {
+            error = "TLS expected ServerHello";
             return false;
         }
-        transcript.update(sh.data(), sh.size());
+        transcript256.update(sh.data(), sh.size());
+        transcript384.update(sh.data(), sh.size());
+
+        const uint16_t sh_legacy_ver = abi::rd_be16(sh.data() + 4);
+        uint8_t server_rnd[32];
+        std::memcpy(server_rnd, sh.data() + 6, 32);
 
         size_t p = 4 + 2 + 32;
-        if (p >= sh.size()) return false;
+        if (p >= sh.size()) { error = "TLS malformed ServerHello"; return false; }
         size_t sid_len = sh[p++];
-        if (p + sid_len + 3 > sh.size()) return false;
+        if (p + sid_len + 3 > sh.size()) { error = "TLS malformed ServerHello"; return false; }
         cipher_suite = abi::rd_be16(sh.data() + p + sid_len);
-        if (cipher_suite != 0x1301 && cipher_suite != 0x1303) {
-            error = "TLS server selected unsupported cipher suite";
-            return false;
-        }
-        const size_t key_len = (cipher_suite == 0x1301) ? 16u : 32u;
         p += sid_len + 2 + 1;
-        if (p + 2 > sh.size()) return false;
-        size_t ext_len = abi::rd_be16(sh.data() + p);
-        p += 2;
-        uint8_t srv_pub[32]{};
-        bool got_key = false;
-        size_t ext_end = (p + ext_len <= sh.size()) ? p + ext_len : sh.size();
-        while (p + 4 <= ext_end) {
-            uint16_t et = abi::rd_be16(sh.data() + p);
-            uint16_t el = abi::rd_be16(sh.data() + p + 2);
-            p += 4;
-            if (p + el > ext_end) break;
-            if (et == 0x0033 && el == 36 && abi::rd_be16(sh.data() + p) == 0x001d && abi::rd_be16(sh.data() + p + 2) == 32) {
-                std::memcpy(srv_pub, sh.data() + p + 4, 32);
-                got_key = true;
+
+        uint16_t selected_ver = sh_legacy_ver;
+        uint16_t ks_group = 0;
+        std::vector<uint8_t> ks_pub;
+        bool use_ems = false;
+        if (p + 2 <= sh.size()) {
+            size_t ext_len = abi::rd_be16(sh.data() + p);
+            p += 2;
+            size_t ext_end = (p + ext_len <= sh.size()) ? (p + ext_len) : sh.size();
+            while (p + 4 <= ext_end) {
+                uint16_t et = abi::rd_be16(sh.data() + p);
+                uint16_t el = abi::rd_be16(sh.data() + p + 2);
+                p += 4;
+                if (p + el > ext_end) break;
+                if (et == 0x002b && el == 2) {
+                    selected_ver = abi::rd_be16(sh.data() + p);
+                } else if (et == 0x0033 && el >= 4) {
+                    uint16_t grp = abi::rd_be16(sh.data() + p);
+                    uint16_t klen = abi::rd_be16(sh.data() + p + 2);
+                    if (4u + klen <= el) {
+                        ks_group = grp;
+                        ks_pub.assign(sh.data() + p + 4, sh.data() + p + 4 + klen);
+                    }
+                } else if (et == 0x0010) {
+                    parse_alpn_extension(sh.data() + p, el);
+                } else if (et == 0x0017 && el == 0) {
+                    use_ems = true;
+                }
+                p += el;
             }
-            p += el;
-        }
-        if (!got_key) {
-            error = "TLS server did not return x25519 key_share";
-            return false;
         }
 
-        uint8_t shared[32]{};
-        if (!crypto::x25519(shared, priv, srv_pub)) {
-            error = "TLS x25519 shared secret failed";
-            return false;
-        }
-
-        uint8_t zero32[32]{}, empty_hash[32]{};
-        crypto::Sha256().final(empty_hash);
-        uint8_t early[32]{}, derived[32]{}, hs_secret[32]{};
-        hkdf_extract(early, zero32, 32, zero32, 32);
-        derive_secret(derived, early, "derived", empty_hash);
-        hkdf_extract(hs_secret, derived, 32, shared, 32);
-
-        uint8_t sh_hash[32]{};
-        crypto::Sha256 t_copy = transcript;
-        t_copy.final(sh_hash);
-
-        uint8_t c_hs[32]{}, s_hs[32]{};
-        derive_secret(c_hs, hs_secret, "c hs traffic", sh_hash);
-        derive_secret(s_hs, hs_secret, "s hs traffic", sh_hash);
-        hkdf_expand_label(c_key, key_len, c_hs, "key", nullptr, 0);
-        hkdf_expand_label(c_iv, 12, c_hs, "iv", nullptr, 0);
-        hkdf_expand_label(s_key, key_len, s_hs, "key", nullptr, 0);
-        hkdf_expand_label(s_iv, 12, s_hs, "iv", nullptr, 0);
-        c_seq = s_seq = 0;
-        refresh_key_schedules();
-
-        bool got_finished = false;
-        std::vector<uint8_t> hs_buf;
-        while (!got_finished) {
-            std::vector<uint8_t> rec;
-            if (!recv_record(rtype, rec, true, cancel, deadline_ms)) {
-                error = cancel.is_cancelled() ? "TLS handshake cancelled" : "TLS handshake record error";
+        // Branch 1: TLS 1.3 (RFC 8446)
+        if (selected_ver == 0x0304 || is_tls13_suite(cipher_suite)) {
+            static constexpr uint8_t kHrrMagic[32] = {
+                0xCF, 0x21, 0xAD, 0x74, 0xE5, 0x9A, 0x61, 0x11,
+                0xBE, 0x1D, 0x8C, 0x02, 0x1E, 0x65, 0xB8, 0x91,
+                0xC2, 0xA2, 0x11, 0x16, 0x7A, 0xBB, 0x8C, 0x5E,
+                0x07, 0x9E, 0x09, 0xE2, 0xC8, 0xA8, 0x33, 0x9C,
+            };
+            if (std::memcmp(server_rnd, kHrrMagic, 32) == 0) {
+                error = "TLS HelloRetryRequest unsupported";
                 return false;
             }
-            if (rtype == 20) continue;
-            if (rtype == 21) { error = "TLS alert during handshake"; return false; }
-            if (rtype != 22) continue;
-            hs_buf.insert(hs_buf.end(), rec.begin(), rec.end());
-            size_t off = 0;
-            while (off + 4 <= hs_buf.size()) {
-                uint8_t mt = hs_buf[off];
-                size_t ml = (static_cast<size_t>(hs_buf[off + 1]) << 16) |
-                            (static_cast<size_t>(hs_buf[off + 2]) << 8) | hs_buf[off + 3];
-                if (off + 4 + ml > hs_buf.size()) break;
-                if (mt == 20) {
-                    if (ml != 32) { error = "TLS malformed Finished"; return false; }
-                    uint8_t pre_hash[32]{}, s_fin_key[32]{}, expected_fin[32]{};
-                    crypto::Sha256 t_pre = transcript;
-                    t_pre.final(pre_hash);
-                    hkdf_expand_label(s_fin_key, 32, s_hs, "finished", nullptr, 0);
-                    crypto::hmac<crypto::Sha256>(expected_fin, s_fin_key, 32, pre_hash, 32);
-                    uint8_t diff = 0;
-                    for (size_t i = 0; i < 32; ++i) diff |= (hs_buf[off + 4 + i] ^ expected_fin[i]);
-                    if (diff != 0) { error = "TLS server Finished MAC mismatch"; return false; }
-                    transcript.update(hs_buf.data() + off, 4 + ml);
-                    off += 4 + ml;
-                    got_finished = true;
-                    break;
-                }
-                transcript.update(hs_buf.data() + off, 4 + ml);
-                off += 4 + ml;
+            if (!is_tls13_suite(cipher_suite)) {
+                error = "TLS 1.3 server selected unsupported cipher suite";
+                return false;
             }
-            hs_buf.erase(hs_buf.begin(), hs_buf.begin() + static_cast<ptrdiff_t>(off));
+            uint8_t shared[32]{};
+            if (ks_group == 0x001d && ks_pub.size() == 32) {
+                if (!crypto::x25519(shared, x25519_priv, ks_pub.data())) {
+                    error = "TLS x25519 shared secret failed";
+                    return false;
+                }
+#ifdef BRWSR_HAS_P256
+            } else if (ks_group == 0x0017 && ks_pub.size() == crypto::kP256Pub) {
+                if (!crypto::p256_shared(shared, p256_priv, ks_pub.data())) {
+                    error = "TLS p256 shared secret failed";
+                    return false;
+                }
+#endif
+            } else {
+                error = "TLS server returned unsupported key_share";
+                return false;
+            }
+            if (is_sha384_suite(cipher_suite)) {
+                return finish_tls13<crypto::Sha384>(shared, transcript384, hs_buf, cancel, deadline_ms, error);
+            }
+            return finish_tls13<crypto::Sha256>(shared, transcript256, hs_buf, cancel, deadline_ms, error);
         }
 
-        uint8_t sf_hash[32]{};
-        crypto::Sha256 t_sf = transcript;
-        t_sf.final(sf_hash);
+        // Branch 2: TLS 1.2 ECDHE (RFC 5246 + RFC 4492 + RFC 5288 / RFC 7905)
+        if (selected_ver != 0x0303 || !is_tls12_suite(cipher_suite)) {
+            error = "TLS server selected unsupported version or cipher suite";
+            return false;
+        }
+        const bool use_sha384 = is_sha384_suite(cipher_suite);
 
-        uint8_t fin_key[32]{}, verify[32]{};
-        hkdf_expand_label(fin_key, 32, c_hs, "finished", nullptr, 0);
-        crypto::hmac<crypto::Sha256>(verify, fin_key, 32, sf_hash, 32);
-        uint8_t cfin[36];
-        cfin[0] = 20; cfin[1] = 0; cfin[2] = 0; cfin[3] = 32;
-        std::memcpy(cfin + 4, verify, 32);
+        bool got_ske = false, got_cert_req = false, got_shd = false;
+        uint8_t pms[32]{};
+        std::vector<uint8_t> cke_pub;
+        while (!got_shd) {
+            std::vector<uint8_t> msg;
+            if (!recv_hs_msg(hs_buf, msg, false, cancel, deadline_ms, error)) return false;
+            transcript256.update(msg.data(), msg.size());
+            transcript384.update(msg.data(), msg.size());
+            const uint8_t mt = msg[0];
+            const size_t ml = msg.size() - 4;
+            if (mt == 12) {
+                // ServerKeyExchange (ECDHE named_curve)
+                if (ml < 5) { error = "TLS malformed ServerKeyExchange"; return false; }
+                const uint8_t* b = msg.data() + 4;
+                if (b[0] != 3) { error = "TLS unsupported EC curve type"; return false; }
+                const uint16_t curve = abi::rd_be16(b + 1);
+                const size_t plen = b[3];
+                if (4 + plen > ml) { error = "TLS truncated ServerKeyExchange"; return false; }
+                if (curve == 0x001d && plen == 32) {
+                    if (!crypto::x25519(pms, x25519_priv, b + 4)) {
+                        error = "TLS x25519 shared secret failed";
+                        return false;
+                    }
+                    cke_pub.assign(x25519_pub, x25519_pub + 32);
+                    got_ske = true;
+#ifdef BRWSR_HAS_P256
+                } else if (curve == 0x0017 && plen == crypto::kP256Pub) {
+                    if (!crypto::p256_shared(pms, p256_priv, b + 4)) {
+                        error = "TLS p256 shared secret failed";
+                        return false;
+                    }
+                    cke_pub.assign(p256_pub, p256_pub + sizeof(p256_pub));
+                    got_ske = true;
+#endif
+                } else {
+                    error = "TLS unsupported ECDHE named curve";
+                    return false;
+                }
+            } else if (mt == 13) {
+                got_cert_req = true;
+            } else if (mt == 14) {
+                got_shd = true;
+            }
+        }
+        if (!got_ske) {
+            error = "TLS missing ServerKeyExchange";
+            return false;
+        }
+
+        if (got_cert_req) {
+            static constexpr uint8_t kEmptyCert[7] = { 11, 0, 0, 3, 0, 0, 0 };
+            transcript256.update(kEmptyCert, sizeof(kEmptyCert));
+            transcript384.update(kEmptyCert, sizeof(kEmptyCert));
+            if (!send_record(22, kEmptyCert, sizeof(kEmptyCert), false, cancel, deadline_ms)) {
+                error = cancel.is_cancelled() ? "TLS handshake cancelled" : "TLS send Certificate failed";
+                return false;
+            }
+        }
+
+        // Send ClientKeyExchange
+        std::vector<uint8_t> cke;
+        const size_t cke_body = 1 + cke_pub.size();
+        cke.reserve(4 + cke_body);
+        cke.push_back(16);
+        cke.push_back(0);
+        cke.push_back(static_cast<uint8_t>((cke_body >> 8) & 0xFF));
+        cke.push_back(static_cast<uint8_t>(cke_body & 0xFF));
+        cke.push_back(static_cast<uint8_t>(cke_pub.size()));
+        cke.insert(cke.end(), cke_pub.begin(), cke_pub.end());
+        transcript256.update(cke.data(), cke.size());
+        transcript384.update(cke.data(), cke.size());
+        if (!send_record(22, cke.data(), cke.size(), false, cancel, deadline_ms)) {
+            error = cancel.is_cancelled() ? "TLS handshake cancelled" : "TLS send ClientKeyExchange failed";
+            return false;
+        }
+
+        auto snapshot_hash = [&](uint8_t out[48]) -> size_t {
+            if (use_sha384) {
+                crypto::Sha384 t = transcript384;
+                t.final(out);
+                return 48;
+            }
+            crypto::Sha256 t = transcript256;
+            t.final(out);
+            return 32;
+        };
+
+        uint8_t master[48]{};
+        if (use_ems) {
+            uint8_t shash[48]{};
+            const size_t shlen = snapshot_hash(shash);
+            tls12_prf(use_sha384, master, 48, pms, 32, "extended master secret", shash, shlen);
+        } else {
+            uint8_t seed[64];
+            std::memcpy(seed, client_rnd, 32);
+            std::memcpy(seed + 32, server_rnd, 32);
+            tls12_prf(use_sha384, master, 48, pms, 32, "master secret", seed, 64);
+        }
+        crypto::wipe(pms, sizeof(pms));
+
+        const size_t key_len = suite_key_len(cipher_suite);
+        const size_t iv_len = is_chacha_suite(cipher_suite) ? 12u : 4u;
+        uint8_t key_seed[64];
+        std::memcpy(key_seed, server_rnd, 32);
+        std::memcpy(key_seed + 32, client_rnd, 32);
+        uint8_t key_block[2 * 32 + 2 * 12]{};
+        tls12_prf(use_sha384, key_block, 2 * key_len + 2 * iv_len, master, 48, "key expansion", key_seed, 64);
+        std::memcpy(c_key, key_block, key_len);
+        std::memcpy(s_key, key_block + key_len, key_len);
+        std::memset(c_iv, 0, sizeof(c_iv));
+        std::memset(s_iv, 0, sizeof(s_iv));
+        std::memcpy(c_iv, key_block + 2 * key_len, iv_len);
+        std::memcpy(s_iv, key_block + 2 * key_len + iv_len, iv_len);
+        crypto::wipe(key_block, sizeof(key_block));
+
+        c_seq = s_seq = 0;
+        is_tls12 = true;
+        refresh_key_schedules();
+
+        // Send ChangeCipherSpec
+        static constexpr uint8_t kCcs = 1;
+        if (!send_record(20, &kCcs, 1, false, cancel, deadline_ms)) {
+            error = cancel.is_cancelled() ? "TLS handshake cancelled" : "TLS send ChangeCipherSpec failed";
+            return false;
+        }
+
+        // Send encrypted client Finished
+        uint8_t cf_hash[48]{};
+        const size_t cf_hlen = snapshot_hash(cf_hash);
+        uint8_t cfin[16]{};
+        cfin[0] = 20; cfin[1] = 0; cfin[2] = 0; cfin[3] = 12;
+        tls12_prf(use_sha384, cfin + 4, 12, master, 48, "client finished", cf_hash, cf_hlen);
+        transcript256.update(cfin, sizeof(cfin));
+        transcript384.update(cfin, sizeof(cfin));
         if (!send_record(22, cfin, sizeof(cfin), true, cancel, deadline_ms)) {
             error = cancel.is_cancelled() ? "TLS handshake cancelled" : "TLS send Finished failed";
             return false;
         }
 
-        // Derive application traffic keys & cache AES-GCM key schedules once
-        uint8_t d2[32]{}, master[32]{}, c_ap[32]{}, s_ap[32]{};
-        derive_secret(d2, hs_secret, "derived", empty_hash);
-        hkdf_extract(master, d2, 32, zero32, 32);
-        derive_secret(c_ap, master, "c ap traffic", sf_hash);
-        derive_secret(s_ap, master, "s ap traffic", sf_hash);
-        hkdf_expand_label(c_key, key_len, c_ap, "key", nullptr, 0);
-        hkdf_expand_label(c_iv, 12, c_ap, "iv", nullptr, 0);
-        hkdf_expand_label(s_key, key_len, s_ap, "key", nullptr, 0);
-        hkdf_expand_label(s_iv, 12, s_ap, "iv", nullptr, 0);
-        c_seq = s_seq = 0;
-        refresh_key_schedules();
+        // Receive optional plaintext NewSessionTicket (RFC 5077) then ChangeCipherSpec
+        for (;;) {
+            uint8_t rtype = 0;
+            std::vector<uint8_t> rec;
+            if (!recv_record(rtype, rec, false, cancel, deadline_ms)) {
+                error = cancel.is_cancelled() ? "TLS handshake cancelled" : "TLS expected ChangeCipherSpec";
+                return false;
+            }
+            if (rtype == 20) break;
+            if (rtype == 21) {
+                error = (rec.size() >= 2) ? ("TLS alert " + std::to_string(rec[1])) : "TLS alert during handshake";
+                return false;
+            }
+            if (rtype == 22) {
+                // RFC 5077: NewSessionTicket before CCS is included in handshake transcript
+                transcript256.update(rec.data(), rec.size());
+                transcript384.update(rec.data(), rec.size());
+            }
+        }
+
+        // Receive encrypted server Finished
+        uint8_t sf_rtype = 0;
+        std::vector<uint8_t> sfin;
+        if (!recv_record(sf_rtype, sfin, true, cancel, deadline_ms) || sf_rtype != 22 ||
+            sfin.size() != 16 || sfin[0] != 20 || sfin[1] != 0 || sfin[2] != 0 || sfin[3] != 12) {
+            error = (sf_rtype == 21 && sfin.size() >= 2)
+                        ? ("TLS alert " + std::to_string(sfin[1]))
+                        : (cancel.is_cancelled() ? "TLS handshake cancelled" : "TLS invalid server Finished");
+            return false;
+        }
+        uint8_t sf_hash[48]{}, expected_sf[12]{};
+        const size_t sf_hlen = snapshot_hash(sf_hash);
+        tls12_prf(use_sha384, expected_sf, 12, master, 48, "server finished", sf_hash, sf_hlen);
+        crypto::wipe(master, sizeof(master));
+        uint8_t diff = 0;
+        for (size_t i = 0; i < 12; ++i) diff |= (sfin[4 + i] ^ expected_sf[i]);
+        if (diff != 0) {
+            error = "TLS server Finished MAC mismatch";
+            return false;
+        }
+
         native_ready = true;
         return true;
     }
@@ -624,10 +1103,8 @@ bool TlsStream::connect(int sock_fd, const std::string& host, std::string& error
     if (host.empty() || host.size() > 255) { error = "TLS invalid hostname"; return false; }
     if (cancel.is_cancelled()) { error = "TLS handshake cancelled"; return false; }
 
-#ifndef BRWSR_KRNL
     int orig_flags = ::fcntl(sock_fd, F_GETFL, 0);
     _impl->is_nonblock = (orig_flags >= 0 && (orig_flags & O_NONBLOCK) != 0);
-#endif
 
 #ifdef BRWSR_HAS_OPENSSL
     SSL_CTX* shared_ctx = get_shared_ssl_ctx();
@@ -730,9 +1207,8 @@ bool TlsStream::connect(int sock_fd, const std::string& host, std::string& error
     }
     return true;
 #else
-    (void)offer_h2;
     (void)port;
-    return _impl->native_handshake(host, error, cancel, timeout_ms);
+    return _impl->native_handshake(host, error, offer_h2, cancel, timeout_ms);
 #endif
 }
 
@@ -756,8 +1232,10 @@ std::string TlsStream::negotiated_alpn() const {
         SSL_get0_alpn_selected(_impl->ssl, &data, &len);
         if (data && len > 0) return std::string(reinterpret_cast<const char*>(data), len);
     }
-#endif
     return {};
+#else
+    return _impl->negotiated_alpn_proto;
+#endif
 }
 
 ssize_t TlsStream::read(uint8_t* buf, size_t len) {
@@ -824,10 +1302,7 @@ ssize_t TlsStream::read_cancelable(uint8_t* buf, size_t len, const CancelToken& 
         if (out_cancelled) *out_cancelled = true;
         return -1;
     }
-#ifdef BRWSR_KRNL
-    (void)timeout_ms;
-    return read(buf, len);
-#elif defined(BRWSR_HAS_OPENSSL)
+#ifdef BRWSR_HAS_OPENSSL
     if (!_impl->ssl || _impl->fd < 0) return -1;
     if (SSL_pending(_impl->ssl) > 0) {
         int r = SSL_read(_impl->ssl, buf, static_cast<int>(len));
@@ -888,8 +1363,10 @@ ssize_t TlsStream::read_cancelable(uint8_t* buf, size_t len, const CancelToken& 
     }
     const int64_t deadline_ms = tls_monotonic_ms() + (timeout_ms > 0 ? timeout_ms : 10000);
     for (;;) {
-        if (!wait_fd_cancelable(_impl->fd, POLLIN, cancel, deadline_ms, out_cancelled, out_timed_out)) {
-            return -1;
+        if (_impl->nb_raw_rx.empty()) {
+            if (!wait_fd_cancelable(_impl->fd, POLLIN, cancel, deadline_ms, out_cancelled, out_timed_out)) {
+                return -1;
+            }
         }
         uint8_t rtype = 0;
         std::vector<uint8_t> rec;
@@ -927,10 +1404,7 @@ ssize_t TlsStream::write_cancelable(const uint8_t* buf, size_t len, const Cancel
         if (out_cancelled) *out_cancelled = true;
         return -1;
     }
-#ifdef BRWSR_KRNL
-    (void)timeout_ms;
-    return write(buf, len);
-#elif defined(BRWSR_HAS_OPENSSL)
+#ifdef BRWSR_HAS_OPENSSL
     if (!_impl->ssl || _impl->fd < 0) return -1;
     const int64_t deadline_ms = tls_monotonic_ms() + (timeout_ms > 0 ? timeout_ms : 10000);
     int orig_flags = -1;
@@ -1108,9 +1582,7 @@ TlsIoResult TlsStream::try_write_nonblock(const uint8_t* buf, size_t len, size_t
 
 TlsIdleState TlsStream::check_idle_alive() {
     if (_impl->fd < 0) return TlsIdleState::Dead;
-#ifdef BRWSR_KRNL
-    return (pending() > 0) ? TlsIdleState::HasAppData : TlsIdleState::Alive;
-#elif defined(BRWSR_HAS_OPENSSL)
+#ifdef BRWSR_HAS_OPENSSL
     if (!_impl->ssl) return TlsIdleState::Dead;
     if (SSL_pending(_impl->ssl) > 0) return TlsIdleState::HasAppData;
 
@@ -1206,6 +1678,8 @@ void TlsStream::close() {
     _impl->rx_plain.clear();
     _impl->rx_off = 0;
     _impl->native_ready = false;
+    _impl->is_tls12 = false;
+    _impl->negotiated_alpn_proto.clear();
     _impl->is_nonblock = false;
     _impl->fd = -1;
 }

@@ -660,8 +660,8 @@ void paint_box_self(const LayoutBox& box, std::vector<DrawCmd>& out, float op, b
         DisplayList::push_clip_into(out, pb, clip_radius);
     }
 
-    // 5. Image / inline SVG payload
-    if (st.visible && box.image && box.image->valid()) {
+    // 5. Image / inline SVG payload (including deferred below-the-fold SVGs)
+    if (st.visible && box.image && box.image->has_content()) {
         DrawCmd cmd;
         cmd.op = DrawOp::Image;
         cmd.rect = cb;
@@ -820,10 +820,40 @@ struct ScLayer {
     std::vector<ClipEntry> clips;
 };
 
+struct ScScratchFrame {
+    std::vector<ScLayer>   neg_sc;
+    std::vector<ScLayer>   zero_pos;
+    std::vector<ScLayer>   pos_sc;
+    std::vector<ScLayer>   sticky_sc;
+    std::vector<ScLayer>   fixed_sc;
+    std::vector<ClipEntry> root_clips;
+
+    void clear() {
+        neg_sc.clear();
+        zero_pos.clear();
+        pos_sc.clear();
+        sticky_sc.clear();
+        fixed_sc.clear();
+        root_clips.clear();
+    }
+};
+
+struct PaintScratch {
+    std::vector<std::unique_ptr<ScScratchFrame>> frames;
+
+    ScScratchFrame& acquire(size_t depth) {
+        if (depth >= frames.size()) frames.resize(depth + 1);
+        if (!frames[depth]) frames[depth] = std::make_unique<ScScratchFrame>();
+        frames[depth]->clear();
+        return *frames[depth];
+    }
+};
+
 void paint_stacking_context(const LayoutBox& box, std::vector<DrawCmd>& target,
                             std::vector<StickyLayer>& sticky_out,
                             std::vector<DrawCmd>& fixed_out, float inherited_opacity,
                             bool in_fixed_layer, bool in_sticky_layer, bool is_root,
+                            PaintScratch& scratch, size_t sc_depth = 0,
                             bool has_clip = false, Rect clip_rect = {});
 
 void collect_sc_layers(const LayoutBox& parent, float inherited_opacity, bool in_fixed_layer,
@@ -922,6 +952,7 @@ void paint_stacking_context(const LayoutBox& box, std::vector<DrawCmd>& target,
                             std::vector<StickyLayer>& sticky_out,
                             std::vector<DrawCmd>& fixed_out, float inherited_opacity,
                             bool in_fixed_layer, bool in_sticky_layer, bool is_root,
+                            PaintScratch& scratch, size_t sc_depth,
                             bool has_clip, Rect clip_rect) {
     const auto& st = box.style;
     if (st.visually_hidden) return;
@@ -971,8 +1002,13 @@ void paint_stacking_context(const LayoutBox& box, std::vector<DrawCmd>& target,
                              st.filter_grayscale > 0.0f || std::fabs(st.filter_brightness - 1.0f) > 0.01f ||
                              st.isolate;
 
-    std::vector<ScLayer> neg_sc, zero_pos, pos_sc, sticky_sc, fixed_sc;
-    std::vector<ClipEntry> root_clips;
+    ScScratchFrame& sf = scratch.acquire(sc_depth);
+    auto& neg_sc     = sf.neg_sc;
+    auto& zero_pos   = sf.zero_pos;
+    auto& pos_sc     = sf.pos_sc;
+    auto& sticky_sc  = sf.sticky_sc;
+    auto& fixed_sc   = sf.fixed_sc;
+    auto& root_clips = sf.root_clips;
     uint32_t visit_seq = 0;
     collect_sc_layers(box, op, now_fixed, in_sticky_layer, is_root,
                       root_clips, visit_seq, neg_sc, zero_pos, pos_sc, sticky_sc, fixed_sc);
@@ -1103,7 +1139,7 @@ void paint_stacking_context(const LayoutBox& box, std::vector<DrawCmd>& target,
             intersect_clip_rect(eff_has_clip, eff_clip, ce.rect);
         }
         if (sc.is_sc) {
-            paint_stacking_context(*sc.box, out, sticky_out, fixed_out, sc.opacity, now_fixed, in_sticky_layer, false, eff_has_clip, eff_clip);
+            paint_stacking_context(*sc.box, out, sticky_out, fixed_out, sc.opacity, now_fixed, in_sticky_layer, false, scratch, sc_depth + 1, eff_has_clip, eff_clip);
         } else {
             const float iop = sc.opacity * sc.box->style.opacity;
             bool iclip = false;
@@ -1144,13 +1180,13 @@ void paint_stacking_context(const LayoutBox& box, std::vector<DrawCmd>& target,
         sl.max_y = ssc.box->sticky_max_y;
         sl.has_clip = eff_has_clip;
         sl.clip_rect = eff_clip;
-        paint_stacking_context(*ssc.box, sl.cmds, sticky_out, fixed_out, ssc.opacity, false, true, false, eff_has_clip, eff_clip);
+        paint_stacking_context(*ssc.box, sl.cmds, sticky_out, fixed_out, ssc.opacity, false, true, false, scratch, sc_depth + 1, eff_has_clip, eff_clip);
         if (!sl.cmds.empty()) sticky_out.push_back(std::move(sl));
     }
 
     // Viewport-anchored fixed layers route into fixed_out (outside scrollable clip)
     for (const auto& fsc : fixed_sc)
-        paint_stacking_context(*fsc.box, fixed_out, sticky_out, fixed_out, fsc.opacity, true, in_sticky_layer, false, false, {});
+        paint_stacking_context(*fsc.box, fixed_out, sticky_out, fixed_out, fsc.opacity, true, in_sticky_layer, false, scratch, sc_depth + 1, false, {});
     (void)is_root;
 }
 
@@ -1179,7 +1215,8 @@ void build_display_list(const LayoutBox* root, DisplayList& out) {
     out.clear_color = clear;
     out.content_height = std::max(root->border_box.h, root->scroll_h);
 
-    paint_stacking_context(*root, out.cmds, out.sticky_layers, out.fixed_cmds, 1.0f, false, false, true);
+    PaintScratch scratch;
+    paint_stacking_context(*root, out.cmds, out.sticky_layers, out.fixed_cmds, 1.0f, false, false, true, scratch, 0);
 }
 
 } // namespace brwsr

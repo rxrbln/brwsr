@@ -259,7 +259,7 @@ struct HtmlParser {
                     aval_view = aval_owned;
                 }
             }
-            if (!akey.empty()) elem->set_attr(akey, aval_view);
+            if (!akey.empty()) elem->append_attr_initial(akey, aval_view);
         }
 
         // HTML5 §13.2.6.4.3 / §13.2.6.4.7: duplicate <html> or <body> start tags merge
@@ -268,7 +268,7 @@ struct HtmlParser {
             for (Node* open : stack) {
                 if (open->is_element() && open->tag == tag) {
                     for (const auto& kv : elem->attrs) {
-                        if (!open->has_attr(kv.first)) open->set_attr(kv.first, kv.second);
+                        if (!open->has_attr_lower(kv.first)) open->set_attr(kv.first, kv.second);
                     }
                     return;
                 }
@@ -534,7 +534,7 @@ void parse_html_fragment(Document& doc, Node* container, std::string_view html) 
     container->clear_children();
     HtmlParser parser{doc, html, 0, {}};
     parser.parse_into(container);
-    doc.mark_dirty();
+    mark_dom_mutated(&doc, container, true, true);
 }
 
 } // namespace brwsr

@@ -9,6 +9,7 @@
 #include "common/decompress.h"
 #include "common/ttf_font.h"
 #include "core/memory_profile.h"
+#include "core/thread_pool.h"
 
 #include <algorithm>
 #include <array>
@@ -143,6 +144,12 @@ uint64_t glyph_key(uint32_t cp, FontFamily fam, int px_int, bool bold, bool ital
            static_cast<uint64_t>(px_int & 0xFFFF);
 }
 
+float fallback_advance(float size_px) {
+    int px = std::clamp(static_cast<int>(std::round(size_px)), 8, 96);
+    float scale = static_cast<float>(px) / 9.0f;
+    return std::round(6.0f * scale);
+}
+
 GlyphBitmap rasterize_fallback(uint32_t cp, float size_px, bool bold) {
     GlyphBitmap g;
     int px = std::clamp(static_cast<int>(std::round(size_px)), 8, 96);
@@ -208,13 +215,13 @@ struct FaceKernFast {
     KernTable table;
     uint32_t  ascii_gid[128]{};
     bool      has_ascii_kern = false;
-    std::vector<int16_t> ascii_kern_fu; // 96 * 96 when has_ascii_kern == true (18 KiB)
+    std::shared_ptr<const std::vector<int16_t>> ascii_kern_fu; // 96 * 96 when has_ascii_kern == true (18 KiB)
 
     void clear() {
         table.pairs.clear();
         std::memset(ascii_gid, 0, sizeof(ascii_gid));
         has_ascii_kern = false;
-        ascii_kern_fu.clear();
+        ascii_kern_fu.reset();
     }
 
     void build(const usr::TtfFont& tf, KernTable&& kt) {
@@ -232,6 +239,7 @@ struct FaceKernFast {
         for (uint32_t c = 32u; c < 128u; ++c) {
             if (ascii_gid[c] != 0u) gid_to_ascii.emplace(ascii_gid[c], static_cast<uint8_t>(c - 32u));
         }
+        std::shared_ptr<std::vector<int16_t>> tbl;
         for (const auto& p : table.pairs) {
             if (p.value == 0) continue;
             uint32_t lg = p.key >> 16;
@@ -240,18 +248,21 @@ struct FaceKernFast {
             if (itl == gid_to_ascii.end()) continue;
             auto itr = gid_to_ascii.find(rg);
             if (itr == gid_to_ascii.end()) continue;
-            if (!has_ascii_kern) {
-                ascii_kern_fu.assign(96u * 96u, 0);
-                has_ascii_kern = true;
+            if (!tbl) {
+                tbl = std::make_shared<std::vector<int16_t>>(96u * 96u, 0);
             }
-            ascii_kern_fu[static_cast<size_t>(itl->second) * 96u + static_cast<size_t>(itr->second)] = p.value;
+            (*tbl)[static_cast<size_t>(itl->second) * 96u + static_cast<size_t>(itr->second)] = p.value;
+        }
+        if (tbl) {
+            ascii_kern_fu = std::move(tbl);
+            has_ascii_kern = true;
         }
     }
 
     int16_t lookup_ascii_fu(uint32_t left_cp, uint32_t right_cp) const {
-        if (!has_ascii_kern || left_cp < 32u || left_cp >= 128u || right_cp < 32u || right_cp >= 128u)
+        if (!has_ascii_kern || !ascii_kern_fu || left_cp < 32u || left_cp >= 128u || right_cp < 32u || right_cp >= 128u)
             return 0;
-        return ascii_kern_fu[static_cast<size_t>(left_cp - 32u) * 96u + static_cast<size_t>(right_cp - 32u)];
+        return (*ascii_kern_fu)[static_cast<size_t>(left_cp - 32u) * 96u + static_cast<size_t>(right_cp - 32u)];
     }
 };
 
@@ -612,6 +623,110 @@ std::string bidi_reorder_utf8(std::string_view utf8_text, TextDirection base_dir
     return out;
 }
 
+// Process-wide immutable system TTF byte + parsed face cache (no static destructors for krnl safety).
+struct CachedSysFontSlot {
+    bool                 bytes_attempted = false;
+    std::vector<uint8_t> bytes;
+    bool                 ttf_attempted = false;
+    usr::TtfFont         ttf;
+    FaceKernFast         kern;
+};
+
+struct ProcessSysFontCache {
+    CachedSysFontSlot slots[3][4];
+};
+
+#ifndef BRWSR_KRNL
+std::mutex g_sys_font_mu;
+#endif
+ProcessSysFontCache* g_sys_font_cache = nullptr;
+
+const char* const* sys_font_paths(int fam, int style) {
+    static const char* const kSansR[] = {"/usr/share/fonts/DejaVuSans.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", "/boot/fonts/DejaVuSans.ttf", nullptr};
+    static const char* const kSansB[] = {"/usr/share/fonts/DejaVuSans-Bold.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", "/boot/fonts/DejaVuSans-Bold.ttf", nullptr};
+    static const char* const kSansI[] = {"/usr/share/fonts/DejaVuSans-Oblique.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSans-Oblique.ttf", nullptr};
+    static const char* const kSansBI[] = {"/usr/share/fonts/DejaVuSans-BoldOblique.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSans-BoldOblique.ttf", nullptr};
+    static const char* const kSerR[] = {"/usr/share/fonts/DejaVuSerif.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSerif.ttf", nullptr};
+    static const char* const kSerB[] = {"/usr/share/fonts/DejaVuSerif-Bold.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSerif-Bold.ttf", nullptr};
+    static const char* const kSerI[] = {"/usr/share/fonts/DejaVuSerif-Italic.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSerif-Italic.ttf", nullptr};
+    static const char* const kSerBI[] = {"/usr/share/fonts/DejaVuSerif-BoldItalic.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSerif-BoldItalic.ttf", nullptr};
+    static const char* const kMonR[] = {"/usr/share/fonts/DejaVuSansMono.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf", nullptr};
+    static const char* const kMonB[] = {"/usr/share/fonts/DejaVuSansMono-Bold.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSansMono-Bold.ttf", nullptr};
+    static const char* const kMonI[] = {"/usr/share/fonts/DejaVuSansMono-Oblique.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSansMono-Oblique.ttf", nullptr};
+    static const char* const kMonBI[] = {"/usr/share/fonts/DejaVuSansMono-BoldOblique.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSansMono-BoldOblique.ttf", nullptr};
+    static const char* const* const kTable[3][4] = {
+        {kSansR, kSansB, kSansI, kSansBI},
+        {kSerR,  kSerB,  kSerI,  kSerBI},
+        {kMonR,  kMonB,  kMonI,  kMonBI},
+    };
+    return kTable[std::clamp(fam, 0, 2)][std::clamp(style, 0, 3)];
+}
+
+void load_sys_font_bytes_locked(CachedSysFontSlot& slot, int fam, int style) {
+    if (slot.bytes_attempted) return;
+    slot.bytes_attempted = true;
+    const char* const* paths = sys_font_paths(fam, style);
+    for (int i = 0; paths[i]; ++i) {
+        FILE* fp = std::fopen(paths[i], "rb");
+        if (!fp) continue;
+        std::fseek(fp, 0, SEEK_END);
+        long sz = std::ftell(fp);
+        std::fseek(fp, 0, SEEK_SET);
+        if (sz > 12 && sz <= (32L << 20)) {
+            std::vector<uint8_t> buf(static_cast<size_t>(sz));
+            size_t got = std::fread(buf.data(), 1, buf.size(), fp);
+            std::fclose(fp);
+            if (got == buf.size()) {
+                slot.bytes = std::move(buf);
+                return;
+            }
+        } else {
+            std::fclose(fp);
+        }
+    }
+}
+
+const std::vector<uint8_t>* get_cached_sys_font_bytes(int fam, int style) {
+#ifndef BRWSR_KRNL
+    std::lock_guard<std::mutex> lk(g_sys_font_mu);
+#endif
+    if (!g_sys_font_cache) g_sys_font_cache = new ProcessSysFontCache();
+    auto& slot = g_sys_font_cache->slots[fam][style];
+    load_sys_font_bytes_locked(slot, fam, style);
+    return slot.bytes.empty() ? nullptr : &slot.bytes;
+}
+
+const CachedSysFontSlot* get_cached_sys_ttf(int fam, int style) {
+#ifndef BRWSR_KRNL
+    std::lock_guard<std::mutex> lk(g_sys_font_mu);
+#endif
+    if (!g_sys_font_cache) g_sys_font_cache = new ProcessSysFontCache();
+    auto& slot = g_sys_font_cache->slots[fam][style];
+    if (!slot.ttf_attempted) {
+        slot.ttf_attempted = true;
+        load_sys_font_bytes_locked(slot, fam, style);
+        if (!slot.bytes.empty()) {
+            KernTable kt;
+            parse_sfnt_kern(slot.bytes.data(), slot.bytes.size(), kt);
+            std::vector<uint8_t> copy = slot.bytes;
+            if (slot.ttf.load_memory(std::move(copy))) {
+                slot.kern.build(slot.ttf, std::move(kt));
+            }
+        }
+    }
+    return slot.ttf.loaded() ? &slot : nullptr;
+}
+
+struct PreparedFontData {
+    static constexpr uint32_t kMagic = 0x50464E54u;
+    uint32_t     magic = kMagic;
+    int          fam = 0;
+    int          style = 0;
+    bool         has_latin = false;
+    usr::TtfFont ttf;
+    FaceKernFast kern;
+};
+
 struct FontEngine::Impl {
 #ifndef BRWSR_KRNL
     mutable std::shared_mutex mu;
@@ -621,10 +736,13 @@ struct FontEngine::Impl {
 #endif
 #ifdef BRWSR_HAS_FREETYPE
     FT_Library ft = nullptr;
-    FT_Face faces[3][4]{}; // [Sans, Serif, Mono][0=reg, 1=bold, 2=italic, 3=bold-italic]
+    bool       ft_init_attempted = false;
+    FT_Face    faces[3][4]{}; // [Sans, Serif, Mono][0=reg, 1=bold, 2=italic, 3=bold-italic]
+    bool       ft_attempted[3][4]{};
 #endif
-    usr::TtfFont ttf[3][4];
-    FaceKernFast sys_kern[3][4];
+    const usr::TtfFont* sys_ttf[3][4]{};
+    const FaceKernFast* sys_kern[3][4]{};
+    bool                sys_ttf_attempted[3][4]{};
     usr::TtfFont web_ttf[3][4];
     FaceKernFast web_kern[3][4];
     std::vector<usr::TtfFont> icon_fonts;
@@ -644,6 +762,7 @@ struct FontEngine::Impl {
     // Per-(family, px, bold, italic) fast ASCII advance + kerning table
     struct AsciiMetricsTable {
         float advance[128];
+        bool  all_ascii_ready = false;
         bool  has_kern = false;
         bool  use_ft_kern = false;
         const usr::TtfFont* tf = nullptr;
@@ -668,85 +787,7 @@ struct FontEngine::Impl {
                static_cast<uint32_t>(px & 0xFFFF);
     }
 
-    static bool load_ttf_file_with_kern(const char* path, usr::TtfFont& dst_ttf, FaceKernFast& dst_kern) {
-        FILE* fp = std::fopen(path, "rb");
-        if (!fp) return false;
-        std::fseek(fp, 0, SEEK_END);
-        long sz = std::ftell(fp);
-        std::fseek(fp, 0, SEEK_SET);
-        if (sz <= 12 || sz > (32L << 20)) {
-            std::fclose(fp);
-            return false;
-        }
-        std::vector<uint8_t> buf(static_cast<size_t>(sz));
-        size_t got = std::fread(buf.data(), 1, buf.size(), fp);
-        std::fclose(fp);
-        if (got != buf.size()) return false;
-        KernTable kt;
-        parse_sfnt_kern(buf.data(), buf.size(), kt);
-        if (!dst_ttf.load_memory(std::move(buf))) return false;
-        dst_kern.build(dst_ttf, std::move(kt));
-        return true;
-    }
-
-    Impl() {
-        static const char* kSansR[] = {"/usr/share/fonts/DejaVuSans.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", "/boot/fonts/DejaVuSans.ttf", nullptr};
-        static const char* kSansB[] = {"/usr/share/fonts/DejaVuSans-Bold.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", "/boot/fonts/DejaVuSans-Bold.ttf", nullptr};
-        static const char* kSansI[] = {"/usr/share/fonts/DejaVuSans-Oblique.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSans-Oblique.ttf", nullptr};
-        static const char* kSansBI[] = {"/usr/share/fonts/DejaVuSans-BoldOblique.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSans-BoldOblique.ttf", nullptr};
-        static const char* kSerR[] = {"/usr/share/fonts/DejaVuSerif.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSerif.ttf", nullptr};
-        static const char* kSerB[] = {"/usr/share/fonts/DejaVuSerif-Bold.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSerif-Bold.ttf", nullptr};
-        static const char* kSerI[] = {"/usr/share/fonts/DejaVuSerif-Italic.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSerif-Italic.ttf", nullptr};
-        static const char* kSerBI[] = {"/usr/share/fonts/DejaVuSerif-BoldItalic.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSerif-BoldItalic.ttf", nullptr};
-        static const char* kMonR[] = {"/usr/share/fonts/DejaVuSansMono.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf", nullptr};
-        static const char* kMonB[] = {"/usr/share/fonts/DejaVuSansMono-Bold.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSansMono-Bold.ttf", nullptr};
-        static const char* kMonI[] = {"/usr/share/fonts/DejaVuSansMono-Oblique.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSansMono-Oblique.ttf", nullptr};
-        static const char* kMonBI[] = {"/usr/share/fonts/DejaVuSansMono-BoldOblique.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSansMono-BoldOblique.ttf", nullptr};
-
-        auto load_ttf = [&](FontFamily fam, int style, const char* const* paths) {
-            for (int i = 0; paths[i]; ++i) {
-                if (load_ttf_file_with_kern(paths[i],
-                                            ttf[static_cast<int>(fam)][style],
-                                            sys_kern[static_cast<int>(fam)][style]))
-                    return;
-            }
-        };
-        load_ttf(FontFamily::Sans, 0, kSansR);
-        load_ttf(FontFamily::Sans, 1, kSansB);
-        load_ttf(FontFamily::Sans, 2, kSansI);
-        load_ttf(FontFamily::Sans, 3, kSansBI);
-        load_ttf(FontFamily::Serif, 0, kSerR);
-        load_ttf(FontFamily::Serif, 1, kSerB);
-        load_ttf(FontFamily::Serif, 2, kSerI);
-        load_ttf(FontFamily::Serif, 3, kSerBI);
-        load_ttf(FontFamily::Mono, 0, kMonR);
-        load_ttf(FontFamily::Mono, 1, kMonB);
-        load_ttf(FontFamily::Mono, 2, kMonI);
-        load_ttf(FontFamily::Mono, 3, kMonBI);
-
-#ifdef BRWSR_HAS_FREETYPE
-        if (FT_Init_FreeType(&ft) == 0) {
-            auto load_ft = [&](FontFamily fam, int style, const char* const* paths) {
-                for (int i = 0; paths[i]; ++i) {
-                    if (FT_New_Face(ft, paths[i], 0, &faces[static_cast<int>(fam)][style]) == 0)
-                        return;
-                }
-            };
-            load_ft(FontFamily::Sans, 0, kSansR);
-            load_ft(FontFamily::Sans, 1, kSansB);
-            load_ft(FontFamily::Sans, 2, kSansI);
-            load_ft(FontFamily::Sans, 3, kSansBI);
-            load_ft(FontFamily::Serif, 0, kSerR);
-            load_ft(FontFamily::Serif, 1, kSerB);
-            load_ft(FontFamily::Serif, 2, kSerI);
-            load_ft(FontFamily::Serif, 3, kSerBI);
-            load_ft(FontFamily::Mono, 0, kMonR);
-            load_ft(FontFamily::Mono, 1, kMonB);
-            load_ft(FontFamily::Mono, 2, kMonI);
-            load_ft(FontFamily::Mono, 3, kMonBI);
-        }
-#endif
-    }
+    Impl() = default;
 
     ~Impl() {
 #ifdef BRWSR_HAS_FREETYPE
@@ -757,8 +798,49 @@ struct FontEngine::Impl {
 #endif
     }
 
+#ifdef BRWSR_HAS_FREETYPE
+    FT_Face ensure_ft_face_locked(int f, int s) {
+        if (ft_attempted[f][s]) return faces[f][s];
+        ft_attempted[f][s] = true;
+        if (!ft_init_attempted) {
+            ft_init_attempted = true;
+            if (FT_Init_FreeType(&ft) != 0) ft = nullptr;
+        }
+        if (!ft) return nullptr;
+        if (const std::vector<uint8_t>* bytes = get_cached_sys_font_bytes(f, s)) {
+            if (FT_New_Memory_Face(ft, bytes->data(), static_cast<FT_Long>(bytes->size()), 0, &faces[f][s]) == 0) {
+                return faces[f][s];
+            }
+            faces[f][s] = nullptr;
+        }
+        return nullptr;
+    }
+
+    FT_Face pick_face(FontFamily fam, bool bold, bool italic) {
+        int f = static_cast<int>(fam);
+        int s = (bold ? 1 : 0) | (italic ? 2 : 0);
+        if (FT_Face fc = ensure_ft_face_locked(f, s)) return fc;
+        if (s != 0) {
+            if (FT_Face fc = ensure_ft_face_locked(f, 0)) return fc;
+        }
+        if (f != 0 || s != 0) {
+            if (FT_Face fc = ensure_ft_face_locked(0, 0)) return fc;
+        }
+        return nullptr;
+    }
+#endif
+
+    void ensure_sys_ttf_locked(int f, int s) {
+        if (sys_ttf_attempted[f][s]) return;
+        sys_ttf_attempted[f][s] = true;
+        if (const CachedSysFontSlot* slot = get_cached_sys_ttf(f, s)) {
+            sys_ttf[f][s] = &slot->ttf;
+            sys_kern[f][s] = &slot->kern;
+        }
+    }
+
     const usr::TtfFont* pick_ttf(FontFamily fam, bool bold, bool italic, uint32_t cp = 0,
-                                 const FaceKernFast** out_kern = nullptr) const {
+                                 const FaceKernFast** out_kern = nullptr) {
         if (out_kern) *out_kern = nullptr;
         int f = static_cast<int>(fam);
         int s = (bold ? 1 : 0) | (italic ? 2 : 0);
@@ -782,31 +864,50 @@ struct FontEngine::Impl {
                 if (ic.loaded() && ic.glyph_index(cp) != 0) return &ic;
             }
         }
-        // System fallback font (never overwritten by @font-face icon fonts)
-        if (ttf[f][s].loaded()) {
-            if (out_kern) *out_kern = &sys_kern[f][s];
-            return &ttf[f][s];
+        // System fallback font (lazily loaded; never overwritten by @font-face icon fonts)
+        ensure_sys_ttf_locked(f, s);
+        if (sys_ttf[f][s]) {
+            if (out_kern) *out_kern = sys_kern[f][s];
+            return sys_ttf[f][s];
         }
-        if (ttf[f][0].loaded()) {
-            if (out_kern) *out_kern = &sys_kern[f][0];
-            return &ttf[f][0];
+        if (s != 0) {
+            ensure_sys_ttf_locked(f, 0);
+            if (sys_ttf[f][0]) {
+                if (out_kern) *out_kern = sys_kern[f][0];
+                return sys_ttf[f][0];
+            }
         }
-        if (ttf[0][0].loaded()) {
-            if (out_kern) *out_kern = &sys_kern[0][0];
-            return &ttf[0][0];
+        if (f != 0 || s != 0) {
+            ensure_sys_ttf_locked(0, 0);
+            if (sys_ttf[0][0]) {
+                if (out_kern) *out_kern = sys_kern[0][0];
+                return sys_ttf[0][0];
+            }
         }
         return nullptr;
     }
 
-#ifdef BRWSR_HAS_FREETYPE
-    FT_Face pick_face(FontFamily fam, bool bold, bool italic) const {
+    // Const-safe lookup for already-loaded faces (used during parallel glyph prewarm under shared_lock)
+    const usr::TtfFont* pick_ttf_loaded_only(FontFamily fam, bool bold, bool italic, uint32_t cp) const {
         int f = static_cast<int>(fam);
         int s = (bold ? 1 : 0) | (italic ? 2 : 0);
-        if (faces[f][s]) return faces[f][s];
-        if (faces[f][0]) return faces[f][0];
-        return faces[0][0];
+        auto has_cp = [](const usr::TtfFont& tf, const FaceKernFast& fk, uint32_t codepoint) -> bool {
+            if (codepoint == 0u) return true;
+            if (codepoint < 128u) return fk.ascii_gid[codepoint] != 0u;
+            return tf.glyph_index(codepoint) != 0u;
+        };
+        if (web_ttf[f][s].loaded() && has_cp(web_ttf[f][s], web_kern[f][s], cp)) return &web_ttf[f][s];
+        if (web_ttf[f][0].loaded() && has_cp(web_ttf[f][0], web_kern[f][0], cp)) return &web_ttf[f][0];
+        if (cp >= 0xE000u) {
+            for (const auto& ic : icon_fonts) {
+                if (ic.loaded() && ic.glyph_index(cp) != 0) return &ic;
+            }
+        }
+        if (sys_ttf[f][s]) return sys_ttf[f][s];
+        if (sys_ttf[f][0]) return sys_ttf[f][0];
+        if (sys_ttf[0][0]) return sys_ttf[0][0];
+        return nullptr;
     }
-#endif
 
     void evict_lru_if_needed() {
         const size_t max_entries = std::max<size_t>(256u, active_memory_profile().glyph_cache_max);
@@ -927,6 +1028,21 @@ struct FontEngine::Impl {
 
         if (ascii_tables.size() >= 64u) ascii_tables.clear();
         auto& tbl = ascii_tables[key];
+#ifdef BRWSR_HAS_FREETYPE
+        // Check if a web font overrides this family/style; otherwise FreeType handles system faces
+        // without building a duplicate usr::TtfFont.
+        const int fi = static_cast<int>(fam);
+        const int si = (bold ? 1 : 0) | (italic ? 2 : 0);
+        const bool has_web = web_ttf[fi][si].loaded() || web_ttf[fi][0].loaded();
+        tbl.ft_face = has_web ? nullptr : pick_face(fam, bold, italic);
+        if (tbl.ft_face) {
+            if (FT_HAS_KERNING(tbl.ft_face)) {
+                tbl.has_kern = true;
+                tbl.use_ft_kern = true;
+            }
+            return tbl;
+        }
+#endif
         const FaceKernFast* fk = nullptr;
         const usr::TtfFont* tf = pick_ttf(fam, bold, italic, 0, &fk);
         tbl.tf = tf;
@@ -937,23 +1053,40 @@ struct FontEngine::Impl {
                 tbl.has_kern = true;
             }
         }
+        return tbl;
+    }
+
+    // Fast advance-only lookup (never rasterizes glyph bitmaps during CSS layout or measurement!).
+    float advance_locked(uint32_t cp, FontFamily fam, float size_px, int weight, bool italic) {
+        const bool bold = weight >= 600;
+        const int px = std::clamp(static_cast<int>(std::round(size_px)), 6, 128);
 #ifdef BRWSR_HAS_FREETYPE
-        tbl.ft_face = pick_face(fam, bold, italic);
-        if (!tbl.has_kern && tbl.ft_face && FT_HAS_KERNING(tbl.ft_face)) {
-            tbl.has_kern = true;
-            tbl.use_ft_kern = true;
+        const int fi = static_cast<int>(fam);
+        const int si = (bold ? 1 : 0) | (italic ? 2 : 0);
+        const bool has_web = web_ttf[fi][si].loaded() || web_ttf[fi][0].loaded();
+        if (!has_web && cp < 0xE000u) {
+            if (FT_Face face = pick_face(fam, bold, italic)) {
+                FT_Set_Pixel_Sizes(face, 0, static_cast<FT_UInt>(px));
+                if (FT_Load_Char(face, cp, FT_LOAD_DEFAULT) == 0) {
+                    return static_cast<float>(face->glyph->advance.x) / 64.0f;
+                }
+            }
         }
 #endif
-        return tbl;
+        if (const usr::TtfFont* tf = pick_ttf(fam, bold, italic, cp)) {
+            return tf->advance(cp, static_cast<float>(px));
+        }
+        return fallback_advance(size_px);
     }
 
     float ascii_advance_locked(AsciiMetricsTable& tbl, uint8_t ch, FontFamily fam,
                                float size_px, int weight, bool italic) {
         float adv = tbl.advance[ch];
         if (adv >= 0.0f) return adv;
+        const bool bold = weight >= 600;
+        const int px = std::clamp(static_cast<int>(std::round(size_px)), 6, 128);
 #ifdef BRWSR_HAS_FREETYPE
         if (tbl.ft_face) {
-            const int px = std::clamp(static_cast<int>(std::round(size_px)), 6, 128);
             FT_Set_Pixel_Sizes(tbl.ft_face, 0, static_cast<FT_UInt>(px));
             if (FT_Load_Char(tbl.ft_face, ch, FT_LOAD_DEFAULT) == 0) {
                 adv = static_cast<float>(tbl.ft_face->glyph->advance.x) / 64.0f;
@@ -962,7 +1095,14 @@ struct FontEngine::Impl {
             }
         }
 #endif
-        adv = get_glyph_locked(ch, fam, size_px, weight, italic)->advance;
+        const FaceKernFast* fk = nullptr;
+        if (const usr::TtfFont* tf = pick_ttf(fam, bold, italic, ch, &fk)) {
+            if (fk) adv = tf->advance_for_gid(fk->ascii_gid[ch], static_cast<float>(px));
+            else adv = tf->advance(ch, static_cast<float>(px));
+            tbl.advance[ch] = adv;
+            return adv;
+        }
+        adv = fallback_advance(size_px);
         tbl.advance[ch] = adv;
         return adv;
     }
@@ -1014,6 +1154,27 @@ struct FontEngine::Impl {
             return ascii_kerning_locked(tbl, static_cast<uint8_t>(left_cp), static_cast<uint8_t>(right_cp), px_i);
         }
         const float px = static_cast<float>(px_i);
+#ifdef BRWSR_HAS_FREETYPE
+        const int fi = static_cast<int>(fam);
+        const int si = (bold ? 1 : 0) | (italic ? 2 : 0);
+        const bool has_web = web_ttf[fi][si].loaded() || web_ttf[fi][0].loaded();
+        if (!has_web && left_cp < 0xE000u && right_cp < 0xE000u) {
+            if (FT_Face face = pick_face(fam, bold, italic)) {
+                if (FT_HAS_KERNING(face)) {
+                    FT_Set_Pixel_Sizes(face, 0, static_cast<FT_UInt>(px_i));
+                    FT_UInt lg = FT_Get_Char_Index(face, left_cp);
+                    FT_UInt rg = FT_Get_Char_Index(face, right_cp);
+                    if (lg && rg) {
+                        FT_Vector delta{};
+                        if (FT_Get_Kerning(face, lg, rg, FT_KERNING_DEFAULT, &delta) == 0) {
+                            return static_cast<float>(delta.x) / 64.0f;
+                        }
+                    }
+                }
+                return 0.0f;
+            }
+        }
+#endif
         const FaceKernFast* fk = nullptr;
         if (const usr::TtfFont* tf = pick_ttf(fam, bold, italic, left_cp, &fk)) {
             if (fk && !fk->table.empty()) {
@@ -1028,21 +1189,6 @@ struct FontEngine::Impl {
             float kv = tf->kerning(left_cp, right_cp, px);
             if (kv != 0.0f) return kv;
         }
-#ifdef BRWSR_HAS_FREETYPE
-        if (FT_Face face = pick_face(fam, bold, italic)) {
-            if (FT_HAS_KERNING(face)) {
-                FT_Set_Pixel_Sizes(face, 0, static_cast<FT_UInt>(px_i));
-                FT_UInt lg = FT_Get_Char_Index(face, left_cp);
-                FT_UInt rg = FT_Get_Char_Index(face, right_cp);
-                if (lg && rg) {
-                    FT_Vector delta{};
-                    if (FT_Get_Kerning(face, lg, rg, FT_KERNING_DEFAULT, &delta) == 0) {
-                        return static_cast<float>(delta.x) / 64.0f;
-                    }
-                }
-            }
-        }
-#endif
         return 0.0f;
     }
 
@@ -1094,7 +1240,7 @@ struct FontEngine::Impl {
         for (size_t i = 0; i < visual.size(); ++i) {
             const uint32_t cp = visual[i].cp;
             if (i > 0) pen_x += kerning_locked(prev_cp, cp, fam, size_px, weight, italic);
-            const float adv = get_glyph_locked(cp, fam, size_px, weight, italic)->advance;
+            const float adv = advance_locked(cp, fam, size_px, weight, italic);
             out.push_back({cp, pen_x, adv, (visual[i].level & 1u) != 0});
             pen_x += adv;
             prev_cp = cp;
@@ -1345,7 +1491,7 @@ float FontEngine::measure_text(std::string_view utf8_text, FontFamily fam, float
         if (cp < 128u) {
             w += _impl->ascii_advance_locked(tbl, static_cast<uint8_t>(cp), fam, size_px, weight, italic);
         } else {
-            w += _impl->get_glyph_locked(cp, fam, size_px, weight, italic)->advance;
+            w += _impl->advance_locked(cp, fam, size_px, weight, italic);
         }
         prev_cp = cp;
         first = false;
@@ -1417,48 +1563,230 @@ bool unpack_woff1(const uint8_t* data, size_t len, std::vector<uint8_t>& out_sfn
 
 } // namespace
 
-bool FontEngine::load_font_memory(std::string_view family_name, const uint8_t* data, size_t len,
-                                  int weight, bool italic) {
-    if (!data || len < 16) return false;
+void FontEngine::fill_ascii_snapshot(FontFamily fam, float size_px, int weight, bool italic,
+                                     AsciiMetricsSnapshot& out) {
+    const bool bold = weight >= 600;
+    const int px = std::clamp(static_cast<int>(std::round(size_px)), 6, 128);
+    const uint32_t key = Impl::face_size_key(fam, px, bold, italic);
+
+    auto copy_out = [&](const Impl::AsciiMetricsTable& tbl) {
+        std::memcpy(out.advance, tbl.advance, sizeof(out.advance));
+        out.space_w = tbl.advance[' '];
+        out.has_kern = tbl.has_kern;
+        out.fast_kern = (tbl.has_kern && tbl.fk && tbl.fk->has_ascii_kern && tbl.fk->ascii_kern_fu != nullptr);
+        out.kern_scale = out.fast_kern ? tbl.tf_scale : 0.0f;
+        out.ascii_kern_fu = out.fast_kern ? tbl.fk->ascii_kern_fu : nullptr;
+    };
+
+#ifndef BRWSR_KRNL
+    {
+        std::shared_lock<std::shared_mutex> slk(_impl->mu);
+        auto it = _impl->ascii_tables.find(key);
+        if (it != _impl->ascii_tables.end() && it->second.all_ascii_ready) {
+            copy_out(it->second);
+            return;
+        }
+    }
+    std::unique_lock<std::shared_mutex> ulk(_impl->mu);
+#endif
+    auto& tbl = _impl->get_ascii_table_locked(fam, size_px, weight, italic);
+    if (!tbl.all_ascii_ready) {
+        for (uint32_t ch = 0; ch < 128u; ++ch) {
+            if (tbl.advance[ch] < 0.0f) {
+                (void)_impl->ascii_advance_locked(tbl, static_cast<uint8_t>(ch), fam, size_px, weight, italic);
+            }
+        }
+        tbl.all_ascii_ready = true;
+    }
+    copy_out(tbl);
+}
+
+void FontEngine::prewarm_glyphs(const std::vector<PrewarmGlyphReq>& reqs) {
+    if (reqs.empty()) return;
+
+    struct MissingItem {
+        uint64_t   key;
+        uint32_t   cp;
+        FontFamily fam;
+        float      size_px;
+        int        px;
+        int        weight;
+        bool       bold;
+        bool       italic;
+    };
+    std::vector<MissingItem> missing;
+    missing.reserve(reqs.size());
+
+#ifndef BRWSR_KRNL
+    {
+        std::shared_lock<std::shared_mutex> slk(_impl->mu);
+        for (const auto& r : reqs) {
+            const bool bold = r.weight >= 600;
+            const int px = std::clamp(static_cast<int>(std::round(r.size_px)), 6, 128);
+            const uint64_t key = glyph_key(r.codepoint, r.family, px, bold, r.italic);
+            if (_impl->cache.find(key) == _impl->cache.end()) {
+                missing.push_back({key, r.codepoint, r.family, r.size_px, px, r.weight, bold, r.italic});
+            }
+        }
+    }
+#else
+    for (const auto& r : reqs) {
+        const bool bold = r.weight >= 600;
+        const int px = std::clamp(static_cast<int>(std::round(r.size_px)), 6, 128);
+        const uint64_t key = glyph_key(r.codepoint, r.family, px, bold, r.italic);
+        if (_impl->cache.find(key) == _impl->cache.end()) {
+            missing.push_back({key, r.codepoint, r.family, r.size_px, px, r.weight, bold, r.italic});
+        }
+    }
+#endif
+    if (missing.empty()) return;
+
+#if !defined(BRWSR_HAS_FREETYPE) && !defined(BRWSR_KRNL)
+    if (missing.size() >= 8u) {
+        // Ensure all required system faces are lazily loaded before parallel read-only rasterization
+        {
+            std::unique_lock<std::shared_mutex> ulk(_impl->mu);
+            for (const auto& m : missing) {
+                (void)_impl->pick_ttf(m.fam, m.bold, m.italic, m.cp);
+            }
+        }
+        std::vector<std::shared_ptr<const GlyphBitmap>> built(missing.size());
+        {
+            // Hold shared_lock while workers invoke const usr::TtfFont::rasterize() so no writer
+            // can concurrently replace web_ttf/icon_fonts.
+            std::shared_lock<std::shared_mutex> slk(_impl->mu);
+            global_thread_pool().parallel_for(missing.size(), [&](size_t i) {
+                const auto& m = missing[i];
+                auto g = std::make_shared<GlyphBitmap>();
+                bool ok = false;
+                if (const usr::TtfFont* tf = _impl->pick_ttf_loaded_only(m.fam, m.bold, m.italic, m.cp)) {
+                    usr::TtfGlyph tg;
+                    if (tf->rasterize(m.cp, static_cast<float>(m.px), tg)) {
+                        g->width = tg.width;
+                        g->height = tg.height;
+                        g->bearing_x = tg.bearing_x;
+                        g->bearing_y = tg.bearing_y;
+                        g->advance = tg.advance;
+                        g->alpha = std::move(tg.alpha);
+                        ok = true;
+                    }
+                }
+                if (!ok) *g = rasterize_fallback(m.cp, m.size_px, m.bold);
+                built[i] = std::move(g);
+            });
+        }
+        {
+            std::unique_lock<std::shared_mutex> ulk(_impl->mu);
+            const uint64_t tick = _impl->lru_clock.fetch_add(1u, std::memory_order_relaxed) + 1u;
+            for (size_t i = 0; i < missing.size(); ++i) {
+                auto& entry = _impl->cache[missing[i].key];
+                if (!entry.bmp) {
+                    entry.bmp = std::move(built[i]);
+                    entry.last_used_tick.store(tick, std::memory_order_relaxed);
+                }
+            }
+            _impl->evict_lru_if_needed();
+        }
+        return;
+    }
+#endif
+
+#ifndef BRWSR_KRNL
+    std::unique_lock<std::shared_mutex> ulk(_impl->mu);
+#endif
+    for (const auto& m : missing) {
+        (void)_impl->get_glyph_locked(m.cp, m.fam, m.size_px, m.weight, m.italic);
+    }
+}
+
+std::shared_ptr<void> FontEngine::prepare_font_memory(const std::string& family, bool bold, bool italic,
+                                                      const uint8_t* data, size_t len) const {
+    if (!data || len < 16) return nullptr;
     std::vector<uint8_t> sfnt;
     if (std::memcmp(data, "wOF2", 4) == 0) {
-        if (!woff2_decode(data, len, sfnt)) return false;
+        if (!woff2_decode(data, len, sfnt)) return nullptr;
     } else if (std::memcmp(data, "wOFF", 4) == 0) {
-        if (!unpack_woff1(data, len, sfnt)) return false;
+        if (!unpack_woff1(data, len, sfnt)) return nullptr;
     } else {
         sfnt.assign(data, data + len);
     }
 
     int fam = 0; // Sans default
     std::string low;
-    low.reserve(family_name.size());
-    for (char c : family_name) low.push_back((c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c);
+    low.reserve(family.size());
+    for (char c : family) low.push_back((c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c);
     if (low.find("mono") != std::string::npos || low.find("code") != std::string::npos) fam = 2;
     else if (low.find("serif") != std::string::npos && low.find("sans") == std::string::npos) fam = 1;
-    int style = (weight >= 600 ? 1 : 0) | (italic ? 2 : 0);
+    int style = (bold ? 1 : 0) | (italic ? 2 : 0);
 
     KernTable kt;
     parse_sfnt_kern(sfnt.data(), sfnt.size(), kt);
 
-    usr::TtfFont candidate;
-    if (!candidate.load_memory(std::move(sfnt))) return false;
+    auto prepared = std::make_shared<PreparedFontData>();
+    if (!prepared->ttf.load_memory(std::move(sfnt))) return nullptr;
+    prepared->fam = fam;
+    prepared->style = style;
     // Distinguish text web fonts (contain basic Latin letters) from symbol/icon fonts (PUA-only)
     // so an @font-face icon font never eclipses regular text rendering.
-    bool has_latin = (candidate.glyph_index('A') != 0 && candidate.glyph_index('e') != 0);
+    prepared->has_latin = (prepared->ttf.glyph_index('A') != 0 && prepared->ttf.glyph_index('e') != 0);
+    if (prepared->has_latin) {
+        prepared->kern.build(prepared->ttf, std::move(kt));
+    }
+    return prepared;
+}
+
+bool FontEngine::commit_prepared_font(std::shared_ptr<void> prepared) {
+    if (!prepared) return false;
+    auto pf = std::static_pointer_cast<PreparedFontData>(prepared);
+    if (!pf || pf->magic != PreparedFontData::kMagic || !pf->ttf.loaded()) return false;
+
 #ifndef BRWSR_KRNL
     std::unique_lock<std::shared_mutex> lk(_impl->mu);
 #endif
-    if (has_latin) {
-        _impl->web_ttf[fam][style] = std::move(candidate);
-        _impl->web_kern[fam][style].build(_impl->web_ttf[fam][style], std::move(kt));
-    } else if (_impl->icon_fonts.size() < 16) {
-        _impl->icon_fonts.push_back(std::move(candidate));
+    if (pf->has_latin) {
+        const int fam = pf->fam;
+        const int style = pf->style;
+        _impl->web_ttf[fam][style] = std::move(pf->ttf);
+        _impl->web_kern[fam][style] = std::move(pf->kern);
+
+        // Targeted invalidation: only invalidate entries matching (fam, style), plus any style s of fam
+        // that falls back to web_ttf[fam][0] when style == 0.
+        auto matches_face = [&](uint64_t key) -> bool {
+            const int efam = static_cast<int>((key >> 18) & 0x3Fu);
+            if (efam != fam) return false;
+            const int estyle = static_cast<int>(((key >> 17) & 1u) | (((key >> 16) & 1u) << 1));
+            return (estyle == style) || (style == 0 && !_impl->web_ttf[fam][estyle].loaded());
+        };
+        for (auto it = _impl->cache.begin(); it != _impl->cache.end(); ) {
+            if (matches_face(it->first)) it = _impl->cache.erase(it);
+            else ++it;
+        }
+        for (auto it = _impl->ascii_tables.begin(); it != _impl->ascii_tables.end(); ) {
+            if (matches_face(it->first)) it = _impl->ascii_tables.erase(it);
+            else ++it;
+        }
+        for (auto it = _impl->metrics_cache.begin(); it != _impl->metrics_cache.end(); ) {
+            if (matches_face(it->first)) it = _impl->metrics_cache.erase(it);
+            else ++it;
+        }
+    } else {
+        if (_impl->icon_fonts.size() < 16) {
+            _impl->icon_fonts.push_back(std::move(pf->ttf));
+        }
+        // PUA-only icon font: preserve Latin/ASCII tables & metrics_cache; only invalidate PUA glyphs.
+        for (auto it = _impl->cache.begin(); it != _impl->cache.end(); ) {
+            if ((it->first >> 24) >= 0xE000u) it = _impl->cache.erase(it);
+            else ++it;
+        }
     }
     _impl->web_font_count.fetch_add(1u, std::memory_order_relaxed);
-    _impl->cache.clear();
-    _impl->ascii_tables.clear();
-    _impl->metrics_cache.clear();
     return true;
+}
+
+bool FontEngine::load_font_memory(std::string_view family_name, const uint8_t* data, size_t len,
+                                  int weight, bool italic) {
+    auto prepared = prepare_font_memory(std::string(family_name), weight >= 600, italic, data, len);
+    return commit_prepared_font(std::move(prepared));
 }
 
 size_t FontEngine::loaded_web_font_count() const {

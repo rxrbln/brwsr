@@ -61,6 +61,7 @@ struct Node {
     bool focus_within : 1;
     bool custom_defined : 1;
     bool dirty_style_subtree : 1;
+    bool connected : 1;
     // HTML5 §4.8.4.3.1: density descriptor (e.g. 2.0 for 2x srcset candidate) for intrinsic sizing
     float img_density = 1.0f;
 
@@ -103,7 +104,7 @@ struct Node {
 
     Node()
         : hovered(false), active(false), focused(false), focus_within(false),
-          custom_defined(false), dirty_style_subtree(false) {}
+          custom_defined(false), dirty_style_subtree(false), connected(false) {}
 
     bool is_element() const { return type == NodeType::Element; }
     bool is_text() const { return type == NodeType::Text; }
@@ -112,12 +113,21 @@ struct Node {
     ~Node();
 
     const std::string* find_attr(std::string_view name) const;
+    const std::string* find_attr_lower(std::string_view lower_name) const;
     std::string_view attr(std::string_view name) const;
+    std::string_view attr_lower(std::string_view lower_name) const {
+        if (const std::string* v = find_attr_lower(lower_name)) return *v;
+        return {};
+    }
     bool has_attr(std::string_view name) const;
+    bool has_attr_lower(std::string_view lower_name) const {
+        return find_attr_lower(lower_name) != nullptr;
+    }
     void set_attr(std::string_view name, std::string_view value);
+    void append_attr_initial(std::string_view name, std::string_view value);
     void remove_attr(std::string_view name);
 
-    std::string_view id_attr() const { return attr("id"); }
+    std::string_view id_attr() const { return attr_lower("id"); }
     bool has_class(std::string_view cls) const;
     void add_class(std::string_view cls);
     void remove_class(std::string_view cls);
@@ -128,9 +138,12 @@ struct Node {
     void set_text_content(std::string_view s);
 
     Node* append_child(std::unique_ptr<Node> child);
+    Node* insert_child_before(std::unique_ptr<Node> child, size_t pos);
+    void insert_children_before(size_t pos, std::vector<std::unique_ptr<Node>>&& moved);
     std::unique_ptr<Node> remove_child(Node* child);
     void clear_children();
     void relink_children();
+    void set_connected_recursive(bool val);
 
     Node* first_element_child() const;
     Node* next_element_sibling() const;
@@ -211,5 +224,7 @@ struct Document {
     void _on_subtree_detached(Node* subtree) const;
     void _invalidate_id_map() const;
 };
+
+void mark_dom_mutated(Document* doc, Node* target, bool affects_style = true, bool affects_layout = true);
 
 } // namespace brwsr

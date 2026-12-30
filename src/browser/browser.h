@@ -22,11 +22,13 @@
 #include "platform/platform.h"
 
 #include <atomic>
+#include <list>
 #include <memory>
 #include <string>
 #include <unordered_set>
 #include <vector>
 #ifndef BRWSR_KRNL
+#include <condition_variable>
 #include <mutex>
 #endif
 
@@ -189,9 +191,11 @@ public:
     using ProgressCallback = std::function<void(float progress, bool has_content)>;
     using BeginNavigationCallback = std::function<void(std::string_view url)>;
     using CancelCheck = std::function<bool()>;
+    using AsyncWakeupCallback = std::function<void()>;
     void set_progress_callback(ProgressCallback cb) { _on_progress = std::move(cb); }
     void set_begin_navigation_callback(BeginNavigationCallback cb) { _on_begin_navigation = std::move(cb); }
     void set_cancel_check(CancelCheck cb) { _is_cancelled = std::move(cb); }
+    void set_async_wakeup_callback(AsyncWakeupCallback cb);
     bool has_pending_navigation() const { return _pending_nav.kind != PendingNavigation::Kind::None; }
     bool flush_pending_navigation();
     bool can_go_back() const { return _history_idx > 0; }
@@ -270,7 +274,7 @@ public:
     void clear_cancel_token() { _http.clear_cancel_token(); }
     bool execute_javascript_url(std::string_view href);
 
-    const DisplayList& display_list() const { return _dl; }
+    const DisplayList& display_list() const { return *_page_dl; }
     const SoftwareRenderer& software_renderer() const { return _sw; }
     const TileCache& tile_cache() const { return _tiles; }
     const Document* document() const { return _doc.get(); }
@@ -310,7 +314,13 @@ private:
     int64_t initial_load_elapsed_ms() const;
     int64_t initial_load_remaining_ms() const;
     void recompute_styles();
-    void paint_chrome(DisplayList& dl);
+    void paint_chrome(std::vector<DrawCmd>& dst);
+    const Stylesheet* sheet_cache_get(const std::string& key);
+    void sheet_cache_put(const std::string& key, Stylesheet sheet);
+    void sheet_cache_clear();
+    std::shared_ptr<Image> cross_nav_img_get(const std::string& abs_url);
+    void cross_nav_img_put(const std::string& abs_url, const std::shared_ptr<Image>& img);
+    void cross_nav_img_clear();
     void paint_overlays(std::vector<DrawCmd>& dst) const;
     void paint_select_popup(std::vector<DrawCmd>& dst) const;
     void paint_context_menu(std::vector<DrawCmd>& dst) const;
@@ -336,8 +346,9 @@ private:
     bool tick_animated_images(float dt_sec);
     bool update_range_from_pointer(Node* n, float doc_x, float doc_y, bool fire_change);
     MediaElementPlayer* ensure_media_player(Node* node);
-    void load_media_element(Node* node, std::string_view override_src = {});
-    void collect_media_elements();
+    void load_media_element(Node* node, std::string_view override_src = {}, bool allow_async = false,
+                            bool allow_remote = true);
+    void collect_media_elements(bool allow_remote = true);
     void clamp_scroll(bool allow_overscroll = false);
     void focus_node(Node* target);
     void clear_active_state();
@@ -412,24 +423,56 @@ private:
     std::unique_ptr<Document> _doc;
     std::vector<Stylesheet> _author_sheets;
     std::vector<std::string> _loaded_sheet_keys;
-    std::unordered_map<std::string, Stylesheet> _parsed_sheet_cache;
+    static constexpr size_t kMaxParsedSheetCache = 64;
+    struct CachedSheetEntry {
+        Stylesheet sheet;
+        std::list<std::string>::iterator lru_it;
+    };
+    std::list<std::string> _sheet_cache_lru;
+    std::unordered_map<std::string, CachedSheetEntry> _parsed_sheet_cache;
     bool _sheets_synced = false;
     bool _fonts_synced = false;
+    bool _layout_notified = false;
     StyleMap _styles;
     StyleRuleCache _style_rule_cache;
     ImageCache _images;
+    struct CachedImageEntry {
+        std::shared_ptr<Image> image;
+        size_t approx_bytes = 0;
+        std::list<std::string>::iterator lru_it;
+    };
+    std::list<std::string> _cross_nav_img_lru;
+    std::unordered_map<std::string, CachedImageEntry> _cross_nav_images;
+    size_t _cross_nav_img_bytes = 0;
+    bool _has_deferred_lazy_images = false;
+    float _last_lazy_check_scroll_y = 0.0f;
     int64_t _last_console_sync_ms = 0;
     std::unique_ptr<LayoutBox> _layout;
-    DisplayList _dl;
+    std::shared_ptr<DisplayList> _page_dl = std::make_shared<DisplayList>();
+    uint64_t _dl_gen = 0;
+    std::vector<DrawCmd> _chrome_cmds;
     std::shared_ptr<const DisplayList> _page_dl_snap;
     std::shared_ptr<const std::vector<ScrollableRegion>> _scrollable_regions_snap;
     bool _has_hover_rules = false;
     std::vector<const Node*> _animated_nodes;
 
+    struct PendingImageFetch {
+        std::string raw_key;
+        std::string resolved_url;
+    };
     struct PendingFontFetch {
         std::string family;
         int weight = 400;
         bool italic = false;
+    };
+    struct PendingScriptFetch {
+        uint32_t node_id = 0;
+        bool is_module = false;
+        std::string url;
+    };
+    struct PendingMediaFetch {
+        uint32_t node_id = 0;
+        std::string url;
     };
     struct BgDownloadState {
         std::atomic<uint64_t> cancel_gen{0};
@@ -438,8 +481,18 @@ private:
         std::mutex mu;
 #endif
         std::vector<DownloadRecord> completed;
+        AsyncWakeupCallback wakeup_cb;
     };
     std::shared_ptr<BgDownloadState> _bg_downloads = std::make_shared<BgDownloadState>();
+    struct BgHistoryWriter {
+#ifndef BRWSR_KRNL
+        std::mutex mu;
+        std::condition_variable cv;
+#endif
+        uint64_t latest_gen = 0;
+        int inflight = 0;
+    };
+    std::shared_ptr<BgHistoryWriter> _bg_history = std::make_shared<BgHistoryWriter>();
 
     std::unordered_set<uint32_t>    _executed_scripts;
     std::unordered_set<std::string> _seen_module_urls;
@@ -448,8 +501,10 @@ private:
     std::unordered_set<std::string> _attempted_image_keys;
     std::unordered_set<std::string> _failed_image_urls;
     std::unordered_set<std::string> _failed_iframe_keys;
-    std::unordered_map<uint64_t, std::string> _pending_async_images;
+    std::unordered_map<uint64_t, PendingImageFetch> _pending_async_images;
     std::unordered_map<uint64_t, PendingFontFetch> _pending_async_fonts;
+    std::unordered_map<uint64_t, PendingScriptFetch> _pending_async_scripts;
+    std::unordered_map<uint64_t, PendingMediaFetch> _pending_async_media;
     std::unordered_map<uint64_t, std::pair<std::string, std::string>> _pending_async_downloads;
     bool                            _initial_load_done = false;
     int64_t                         _load_start_ms = 0;

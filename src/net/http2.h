@@ -61,7 +61,8 @@ bool hpack_huffman_decode(const uint8_t* src, size_t len, std::string& out);
 // RFC 7541 HPACK encoder & decoder (static 61-entry table + dynamic table + Huffman)
 class HpackCodec {
 public:
-    explicit HpackCodec(size_t max_table_size = 4096) : _max_table_size(max_table_size) {}
+    explicit HpackCodec(size_t max_table_size = 4096)
+        : _max_table_size(max_table_size), _protocol_max_table_size(max_table_size) {}
 
     void set_max_table_size(size_t sz);
     void encode(const H2HeaderList& headers, std::vector<uint8_t>& out);
@@ -74,6 +75,7 @@ private:
         size_t size() const { return name.size() + value.size() + 32; }
     };
 
+    void resize_dynamic(size_t sz);
     void insert_dynamic(std::string name, std::string value);
     bool lookup_index(size_t idx, std::string& name, std::string& value) const;
 
@@ -107,15 +109,45 @@ H2ExchangeResult h2_perform_request(const H2HeaderList& req_headers,
                                     const H2ReadFn& read_fn, const H2WriteFn& write_fn);
 
 #ifndef BRWSR_KRNL
+class H2Session;
+
+// Async handle for a multiplexed HTTP/2 stream submitted via H2Session::submit().
+class H2StreamHandle {
+public:
+    ~H2StreamHandle();
+
+    H2StreamHandle(const H2StreamHandle&) = delete;
+    H2StreamHandle& operator=(const H2StreamHandle&) = delete;
+
+    bool ready() const;
+    H2ExchangeResult wait(const CancelToken& cancel = {},
+                          int idle_timeout_ms = 10000,
+                          int64_t total_deadline_ms = 0);
+    void cancel();
+
+private:
+    friend class H2Session;
+    struct State;
+    std::unique_ptr<State> _state;
+    explicit H2StreamHandle(std::unique_ptr<State> state);
+};
+
 // True RFC 9113 multiplexed HTTP/2 client session sharing ONE TLS socket and ONE I/O event-loop
 // thread across many concurrent caller threads / streams.
-class H2Session {
+class H2Session : public std::enable_shared_from_this<H2Session> {
 public:
     static std::shared_ptr<H2Session> create(int sock_fd, std::unique_ptr<TlsStream> tls);
     ~H2Session();
 
     H2Session(const H2Session&) = delete;
     H2Session& operator=(const H2Session&) = delete;
+
+    // Non-blocking async submission returning a handle (allows submitting up to peer_max_concurrent
+    // streams simultaneously in 1 RTT wave without tying up a worker thread per stream).
+    std::shared_ptr<H2StreamHandle> submit(const H2HeaderList& req_headers,
+                                           const uint8_t* req_body = nullptr,
+                                           size_t req_body_len = 0,
+                                           const CancelToken& cancel = {});
 
     // Submit a request on a new odd stream ID (multiplexed concurrently with sibling streams).
     H2ExchangeResult request(const H2HeaderList& req_headers,
@@ -128,11 +160,13 @@ public:
 
     bool is_usable() const;
     bool has_capacity() const;
+    uint32_t max_concurrent_streams() const;
     size_t active_streams() const;
     int64_t last_active_ms() const;
     void shutdown();
 
 private:
+    friend class H2StreamHandle;
     struct Impl;
     std::unique_ptr<Impl> _impl;
     explicit H2Session(std::unique_ptr<Impl> impl);

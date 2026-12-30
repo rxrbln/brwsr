@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
+#include <cstring>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -172,15 +173,14 @@ struct SvgContext {
     float vb_w = 24.0f;
     float vb_h = 24.0f;
     std::vector<Stylesheet> sheets;
-    std::unordered_map<std::string, const Node*> id_map;
+    std::unordered_map<std::string, const Node*, StringViewHash, StringViewEq> id_map;
 
     void index_tree(const Node* n, bool collect_styles) {
         if (!n) return;
         if (n->is_element()) {
             std::string_view id = n->id_attr();
-            if (!id.empty()) {
-                std::string key(id);
-                if (id_map.find(key) == id_map.end()) id_map.emplace(std::move(key), n);
+            if (!id.empty() && id_map.find(id) == id_map.end()) {
+                id_map.emplace(std::string(id), n);
             }
             if (collect_styles && n->tag == "style") {
                 std::string css = n->text_content();
@@ -192,20 +192,23 @@ struct SvgContext {
 
     const Node* find_by_id(std::string_view id) {
         if (id.empty()) return nullptr;
-        std::string key(id);
-        if (auto it = id_map.find(key); it != id_map.end()) return it->second;
+        if (auto it = id_map.find(id); it != id_map.end()) return it->second;
+        // O(1) document-level ID lookup via Document::_id_map instead of O(N_DOM) re-indexing per <svg>.
+        if (svg_root && svg_root->owner_doc) {
+            return svg_root->owner_doc->get_element_by_id(id);
+        }
         if (doc_root && doc_root != svg_root) {
-            // Lazily index document-level sprite/defs ids on cache miss
+            // Detached synthetic subtree without owner_doc: lazily index once
             index_tree(doc_root, false);
             doc_root = svg_root;
-            if (auto it = id_map.find(key); it != id_map.end()) return it->second;
+            if (auto it = id_map.find(id); it != id_map.end()) return it->second;
         }
         return nullptr;
     }
 };
 
 struct Edge {
-    float x0, y0, x1, y1;
+    float x0, y0, y1, dx_dy;
     int dir;
 };
 
@@ -283,30 +286,68 @@ void raster_polys(uint8_t* rgba, int w, int h,
         for (size_t i = 0; i < poly.size(); ++i) {
             const auto& p0 = poly[i];
             const auto& p1 = poly[(i + 1) % poly.size()];
-            if (std::fabs(p1.second - p0.second) < 1e-5f) continue;
-            min_y = std::min({min_y, p0.second, p1.second});
-            max_y = std::max({max_y, p0.second, p1.second});
-            if (p0.second < p1.second) edges.push_back({p0.first, p0.second, p1.first, p1.second, 1});
-            else edges.push_back({p1.first, p1.second, p0.first, p0.second, -1});
+            float dy = p1.second - p0.second;
+            if (std::fabs(dy) < 1e-5f) continue;
+            if (p0.second < p1.second) {
+                if (p1.second <= 0.0f || p0.second >= static_cast<float>(h)) continue;
+                min_y = std::min(min_y, p0.second);
+                max_y = std::max(max_y, p1.second);
+                edges.push_back({p0.first, p0.second, p1.second, (p1.first - p0.first) / dy, 1});
+            } else {
+                if (p0.second <= 0.0f || p1.second >= static_cast<float>(h)) continue;
+                min_y = std::min(min_y, p1.second);
+                max_y = std::max(max_y, p0.second);
+                edges.push_back({p1.first, p1.second, p0.second, (p0.first - p1.first) / (-dy), -1});
+            }
         }
     }
     if (edges.empty()) return;
 
     int y0 = std::max(0, static_cast<int>(std::floor(min_y)));
     int y1 = std::min(h, static_cast<int>(std::ceil(max_y)) + 1);
+    if (y0 >= y1) return;
+
+    const bool use_active = (edges.size() > 16u && (y1 - y0) > 2);
+    if (use_active) {
+        std::sort(edges.begin(), edges.end(), [](const Edge& a, const Edge& b) { return a.y0 < b.y0; });
+    }
+    std::vector<Edge> active;
+    if (use_active) active.reserve(std::min<size_t>(edges.size(), 64u));
+    size_t next_edge = 0;
+
     constexpr int kSub = 4;
     std::vector<std::pair<float, int>> xs;
     std::vector<float> cov(static_cast<size_t>(w), 0.0f);
 
     for (int y = y0; y < y1; ++y) {
+        const float row_y0 = static_cast<float>(y);
+        const float row_y1 = static_cast<float>(y + 1);
+        if (use_active) {
+            // Retire edges that end at or before this scanline
+            for (size_t i = 0; i < active.size(); ) {
+                if (active[i].y1 <= row_y0) {
+                    active[i] = active.back();
+                    active.pop_back();
+                } else {
+                    ++i;
+                }
+            }
+            // Activate edges starting before the bottom of this scanline
+            while (next_edge < edges.size() && edges[next_edge].y0 < row_y1) {
+                if (edges[next_edge].y1 > row_y0) active.push_back(edges[next_edge]);
+                ++next_edge;
+            }
+            if (active.size() < 2u) continue;
+        }
+        const auto& row_edges = use_active ? active : edges;
+
         std::fill(cov.begin(), cov.end(), 0.0f);
         for (int s = 0; s < kSub; ++s) {
-            float sy = static_cast<float>(y) + (static_cast<float>(s) + 0.5f) / kSub;
+            float sy = row_y0 + (static_cast<float>(s) + 0.5f) / kSub;
             xs.clear();
-            for (const auto& e : edges) {
+            for (const auto& e : row_edges) {
                 if (sy >= e.y0 && sy < e.y1) {
-                    float t = (sy - e.y0) / (e.y1 - e.y0);
-                    xs.emplace_back(e.x0 + t * (e.x1 - e.x0), e.dir);
+                    xs.emplace_back(e.x0 + (sy - e.y0) * e.dx_dy, e.dir);
                 }
             }
             if (xs.size() < 2) continue;
@@ -588,8 +629,16 @@ void parse_path_d(std::string_view d, float scale, std::vector<Subpath>& polys) 
             while (i < n && is_ascii_digit(d[i])) { edig = true; ++i; }
             if (!edig) i = epos;
         }
-        std::string tmp(d.substr(start, i - start));
-        out = std::strtof(tmp.c_str(), nullptr);
+        const size_t nlen = i - start;
+        char num_buf[64];
+        if (nlen < sizeof(num_buf)) {
+            std::memcpy(num_buf, d.data() + start, nlen);
+            num_buf[nlen] = '\0';
+            out = std::strtof(num_buf, nullptr);
+        } else {
+            std::string tmp(d.substr(start, nlen));
+            out = std::strtof(tmp.c_str(), nullptr);
+        }
         return true;
     };
     auto read_flag = [&](bool& out) -> bool {

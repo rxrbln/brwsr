@@ -1323,10 +1323,12 @@ struct GlGpuAccel::Impl {
     ShaderDialect dialect = ShaderDialect::None;
     int           glsl_ver = 0;
     bool          ready = false;
+    bool          compute_supported = false;
     bool          compute_ok = false;
     std::string   error;
+    std::string   cached_qvs;
 
-    // Shader programs
+    // Shader programs (p_batch & p_sdf compiled eagerly; rest compiled lazily on first use)
     BatchProgLocs    p_batch;
     SdfProgLocs      p_sdf;
     GradProgLocs     p_grad;
@@ -1334,6 +1336,11 @@ struct GlGpuAccel::Impl {
     BlurFragProgLocs p_blur_f;
     BlurCompProgLocs p_blur_c;
     YuvProgLocs      p_yuv;
+    bool             grad_attempted = false;
+    bool             comp_attempted = false;
+    bool             blur_f_attempted = false;
+    bool             blur_c_attempted = false;
+    bool             yuv_attempted = false;
 
     // Streaming VBO + EBO + VAO for batched quads & glyphs
     GLuint                 batch_vao = 0;
@@ -1362,6 +1369,7 @@ struct GlGpuAccel::Impl {
 
     // Active frame state
     bool         in_frame = false;
+    bool         frame_restore_state = false;
     SavedGlState frame_saved;
     int          vp_w = 1, vp_h = 1;
     float        proj_ortho[16]{};
@@ -1539,7 +1547,7 @@ struct GlGpuAccel::Impl {
         return prog;
     }
 
-    bool build_all_programs(ShaderDialect d) {
+    bool build_core_programs(ShaderDialect d) {
         dialect = d;
         const char* batch_attribs[3] = {"a_pos", "a_uv", "a_color"};
         const char* quad_attribs[1]  = {"a_unit"};
@@ -1547,19 +1555,14 @@ struct GlGpuAccel::Impl {
         p_batch.prog = link_graphics_program(make_batch_vs(d), make_batch_fs(d), batch_attribs, 3);
         if (!p_batch.prog) return false;
 
-        const std::string qvs = make_quad_vs(d);
-        p_sdf.prog    = link_graphics_program(qvs, make_sdf_fs(d), quad_attribs, 1);
-        p_grad.prog   = link_graphics_program(qvs, make_gradient_fs(d), quad_attribs, 1);
-        p_comp.prog   = link_graphics_program(qvs, make_tex_composite_fs(d), quad_attribs, 1);
-        p_blur_f.prog = link_graphics_program(qvs, make_blur_fs(d), quad_attribs, 1);
-        p_yuv.prog    = link_graphics_program(qvs, make_yuv_fs(d), quad_attribs, 1);
-
-        if (!p_sdf.prog || !p_grad.prog || !p_comp.prog || !p_blur_f.prog || !p_yuv.prog) {
+        cached_qvs = make_quad_vs(d);
+        p_sdf.prog = link_graphics_program(cached_qvs, make_sdf_fs(d), quad_attribs, 1);
+        if (!p_sdf.prog) {
             destroy_programs();
             return false;
         }
 
-        // Resolve uniform locations once at init
+        // Resolve core uniform locations once at init
         p_batch.mvp  = gl.GetUniformLocation(p_batch.prog, "u_mvp");
         p_batch.tex  = gl.GetUniformLocation(p_batch.prog, "u_tex");
         p_batch.mode = gl.GetUniformLocation(p_batch.prog, "u_mode");
@@ -1583,7 +1586,16 @@ struct GlGpuAccel::Impl {
         p_sdf.sigma       = gl.GetUniformLocation(p_sdf.prog, "u_sigma");
         p_sdf.inset       = gl.GetUniformLocation(p_sdf.prog, "u_inset");
         p_sdf.opacity     = gl.GetUniformLocation(p_sdf.prog, "u_opacity");
+        return true;
+    }
 
+    bool ensure_grad_program() {
+        if (p_grad.prog) return true;
+        if (grad_attempted) return false;
+        grad_attempted = true;
+        const char* quad_attribs[1] = {"a_unit"};
+        p_grad.prog = link_graphics_program(cached_qvs, make_gradient_fs(dialect), quad_attribs, 1);
+        if (!p_grad.prog) return false;
         p_grad.mvp         = gl.GetUniformLocation(p_grad.prog, "u_mvp");
         p_grad.quad_rect   = gl.GetUniformLocation(p_grad.prog, "u_quad_rect");
         p_grad.uv_rect     = gl.GetUniformLocation(p_grad.prog, "u_uv_rect");
@@ -1599,7 +1611,16 @@ struct GlGpuAccel::Impl {
         p_grad.radii       = gl.GetUniformLocation(p_grad.prog, "u_radii");
         p_grad.has_radii   = gl.GetUniformLocation(p_grad.prog, "u_has_radii");
         p_grad.opacity     = gl.GetUniformLocation(p_grad.prog, "u_opacity");
+        return true;
+    }
 
+    bool ensure_comp_program() {
+        if (p_comp.prog) return true;
+        if (comp_attempted) return false;
+        comp_attempted = true;
+        const char* quad_attribs[1] = {"a_unit"};
+        p_comp.prog = link_graphics_program(cached_qvs, make_tex_composite_fs(dialect), quad_attribs, 1);
+        if (!p_comp.prog) return false;
         p_comp.mvp           = gl.GetUniformLocation(p_comp.prog, "u_mvp");
         p_comp.quad_rect     = gl.GetUniformLocation(p_comp.prog, "u_quad_rect");
         p_comp.uv_rect       = gl.GetUniformLocation(p_comp.prog, "u_uv_rect");
@@ -1614,7 +1635,32 @@ struct GlGpuAccel::Impl {
         p_comp.radii         = gl.GetUniformLocation(p_comp.prog, "u_radii");
         p_comp.has_radii     = gl.GetUniformLocation(p_comp.prog, "u_has_radii");
         p_comp.opacity       = gl.GetUniformLocation(p_comp.prog, "u_opacity");
+        return true;
+    }
 
+    bool ensure_blur_programs() {
+        if (compute_supported && !blur_c_attempted) {
+            blur_c_attempted = true;
+            p_blur_c.prog = build_compute_program(kBlurComputeGlsl);
+            if (p_blur_c.prog) {
+                p_blur_c.tex       = gl.GetUniformLocation(p_blur_c.prog, "u_tex");
+                p_blur_c.inv_tex   = gl.GetUniformLocation(p_blur_c.prog, "u_inv_tex");
+                p_blur_c.step      = gl.GetUniformLocation(p_blur_c.prog, "u_step");
+                p_blur_c.uv_bounds = gl.GetUniformLocation(p_blur_c.prog, "u_uv_bounds");
+                p_blur_c.dst_size  = gl.GetUniformLocation(p_blur_c.prog, "u_dst_size");
+                p_blur_c.tap_count = gl.GetUniformLocation(p_blur_c.prog, "u_tap_count");
+                p_blur_c.offsets   = gl.GetUniformLocation(p_blur_c.prog, "u_offsets");
+                p_blur_c.weights   = gl.GetUniformLocation(p_blur_c.prog, "u_weights");
+                compute_ok = true;
+            }
+        }
+        if (compute_ok && p_blur_c.prog) return true;
+        if (p_blur_f.prog) return true;
+        if (blur_f_attempted) return false;
+        blur_f_attempted = true;
+        const char* quad_attribs[1] = {"a_unit"};
+        p_blur_f.prog = link_graphics_program(cached_qvs, make_blur_fs(dialect), quad_attribs, 1);
+        if (!p_blur_f.prog) return false;
         p_blur_f.mvp        = gl.GetUniformLocation(p_blur_f.prog, "u_mvp");
         p_blur_f.quad_rect  = gl.GetUniformLocation(p_blur_f.prog, "u_quad_rect");
         p_blur_f.uv_rect    = gl.GetUniformLocation(p_blur_f.prog, "u_uv_rect");
@@ -1626,7 +1672,16 @@ struct GlGpuAccel::Impl {
         p_blur_f.tap_count  = gl.GetUniformLocation(p_blur_f.prog, "u_tap_count");
         p_blur_f.offsets    = gl.GetUniformLocation(p_blur_f.prog, "u_offsets");
         p_blur_f.weights    = gl.GetUniformLocation(p_blur_f.prog, "u_weights");
+        return true;
+    }
 
+    bool ensure_yuv_program() {
+        if (p_yuv.prog) return true;
+        if (yuv_attempted) return false;
+        yuv_attempted = true;
+        const char* quad_attribs[1] = {"a_unit"};
+        p_yuv.prog = link_graphics_program(cached_qvs, make_yuv_fs(dialect), quad_attribs, 1);
+        if (!p_yuv.prog) return false;
         p_yuv.mvp        = gl.GetUniformLocation(p_yuv.prog, "u_mvp");
         p_yuv.quad_rect  = gl.GetUniformLocation(p_yuv.prog, "u_quad_rect");
         p_yuv.uv_rect    = gl.GetUniformLocation(p_yuv.prog, "u_uv_rect");
@@ -1642,7 +1697,6 @@ struct GlGpuAccel::Impl {
         p_yuv.radii      = gl.GetUniformLocation(p_yuv.prog, "u_radii");
         p_yuv.has_radii  = gl.GetUniformLocation(p_yuv.prog, "u_has_radii");
         p_yuv.opacity    = gl.GetUniformLocation(p_yuv.prog, "u_opacity");
-
         return true;
     }
 
@@ -1658,6 +1712,12 @@ struct GlGpuAccel::Impl {
         del(p_blur_f.prog);
         del(p_blur_c.prog);
         del(p_yuv.prog);
+        grad_attempted = false;
+        comp_attempted = false;
+        blur_f_attempted = false;
+        blur_c_attempted = false;
+        yuv_attempted = false;
+        compute_ok = false;
     }
 
     void bind_batch_attribs() {
@@ -1786,7 +1846,7 @@ struct GlGpuAccel::Impl {
 
         bool built = false;
         for (int i = 0; i < order_n; ++i) {
-            if (build_all_programs(order[i])) {
+            if (build_core_programs(order[i])) {
                 built = true;
                 break;
             }
@@ -1800,23 +1860,10 @@ struct GlGpuAccel::Impl {
         glsl_ver = (dialect == ShaderDialect::Glsl330) ? 330
                  : (dialect == ShaderDialect::Glsl130) ? 130 : 120;
 
-        // Optionally initialize GL 4.3 compute shader fast path for separable Gaussian blur
+        // Defer compiling optional GL 4.3 compute blur shader (and grad/comp/blur/yuv) until first use
+        compute_supported = (gl.has_compute_procs() && dialect == ShaderDialect::Glsl330 &&
+                             (reported_gl >= 430 || has_gl_extension(gl, "GL_ARB_compute_shader")));
         compute_ok = false;
-        if (gl.has_compute_procs() && dialect == ShaderDialect::Glsl330 &&
-            (reported_gl >= 430 || has_gl_extension(gl, "GL_ARB_compute_shader"))) {
-            p_blur_c.prog = build_compute_program(kBlurComputeGlsl);
-            if (p_blur_c.prog) {
-                p_blur_c.tex       = gl.GetUniformLocation(p_blur_c.prog, "u_tex");
-                p_blur_c.inv_tex   = gl.GetUniformLocation(p_blur_c.prog, "u_inv_tex");
-                p_blur_c.step      = gl.GetUniformLocation(p_blur_c.prog, "u_step");
-                p_blur_c.uv_bounds = gl.GetUniformLocation(p_blur_c.prog, "u_uv_bounds");
-                p_blur_c.dst_size  = gl.GetUniformLocation(p_blur_c.prog, "u_dst_size");
-                p_blur_c.tap_count = gl.GetUniformLocation(p_blur_c.prog, "u_tap_count");
-                p_blur_c.offsets   = gl.GetUniformLocation(p_blur_c.prog, "u_offsets");
-                p_blur_c.weights   = gl.GetUniformLocation(p_blur_c.prog, "u_weights");
-                compute_ok = true;
-            }
-        }
 
         init_buffers();
         set_mat4_identity(xform_mat);
@@ -1841,7 +1888,8 @@ struct GlGpuAccel::Impl {
         }
         if (in_frame) {
             flush_batch();
-            frame_saved.restore(gl);
+            if (frame_restore_state) frame_saved.restore(gl);
+            frame_restore_state = false;
             in_frame = false;
         }
 
@@ -1873,7 +1921,9 @@ struct GlGpuAccel::Impl {
 
         gl.close();
         ready = false;
+        compute_supported = false;
         compute_ok = false;
+        cached_qvs.clear();
         dialect = ShaderDialect::None;
         glsl_ver = 0;
     }
@@ -2080,6 +2130,7 @@ struct GlGpuAccel::Impl {
                               bool exact_target_size,
                               int& out_dst_w, int& out_dst_h) {
         if (!src_tex || src_sub_w <= 0 || src_sub_h <= 0 || src_tex_w <= 0 || src_tex_h <= 0) return 0;
+        if (!ensure_blur_programs()) return 0;
 
         const bool use_half = half_res && src_sub_w >= 8 && src_sub_h >= 8 && sigma_px >= 1.5f;
         const int dst_w = use_half ? std::max(1, (src_sub_w + 1) / 2) : src_sub_w;
@@ -2232,6 +2283,7 @@ struct GlGpuAccel::Impl {
 
     bool draw_tex_composite_internal(const GpuTextureQuadParams& params) {
         if (!params.tex_id || params.dst_rect.empty() || params.opacity <= 0.0f) return false;
+        if (!ensure_comp_program()) return false;
         flush_batch();
 
         float mvp[16];
@@ -2374,7 +2426,7 @@ bool GlGpuAccel::available() const {
 
 bool GlGpuAccel::has_compute() const {
 #if defined(BRWSR_HAS_GL) || defined(BRWSR_KRNL)
-    return _impl->ready && _impl->compute_ok;
+    return _impl->ready && (_impl->compute_ok || (_impl->compute_supported && !_impl->blur_c_attempted));
 #else
     return false;
 #endif
@@ -2392,13 +2444,16 @@ const char* GlGpuAccel::last_error() const {
     return _impl->error.c_str();
 }
 
-void GlGpuAccel::begin_frame(int viewport_w, int viewport_h) {
+void GlGpuAccel::begin_frame(int viewport_w, int viewport_h, bool save_restore_state) {
 #if defined(BRWSR_HAS_GL) || defined(BRWSR_KRNL)
     if (!_impl->ready || viewport_w <= 0 || viewport_h <= 0) return;
     if (_impl->in_frame) {
         _impl->flush_batch();
     } else {
-        _impl->frame_saved.capture(_impl->gl);
+        _impl->frame_restore_state = save_restore_state;
+        if (save_restore_state) {
+            _impl->frame_saved.capture(_impl->gl);
+        }
         _impl->in_frame = true;
     }
     _impl->invalidate_state_cache();
@@ -2419,7 +2474,7 @@ void GlGpuAccel::begin_frame(int viewport_w, int viewport_h) {
         glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
     }
 #else
-    (void)viewport_w; (void)viewport_h;
+    (void)viewport_w; (void)viewport_h; (void)save_restore_state;
 #endif
 }
 
@@ -2529,7 +2584,23 @@ void GlGpuAccel::end_frame() {
     _impl->flush_batch();
     _impl->has_xform = false;
     set_mat4_identity(_impl->xform_mat);
-    _impl->frame_saved.restore(_impl->gl);
+    if (_impl->frame_restore_state) {
+        _impl->frame_saved.restore(_impl->gl);
+    } else {
+        const auto& gl = _impl->gl;
+        gl.UseProgram(0);
+        if (gl.has_vao()) {
+            gl.BindVertexArray(0);
+        } else {
+            gl.DisableVertexAttribArray(0);
+            gl.DisableVertexAttribArray(1);
+            gl.DisableVertexAttribArray(2);
+        }
+        gl.BindBuffer(kGlArrayBuffer, 0);
+        gl.BindBuffer(kGlElementArrayBuffer, 0);
+        glDisable(GL_SCISSOR_TEST);
+    }
+    _impl->frame_restore_state = false;
     _impl->invalidate_state_cache();
     _impl->in_frame = false;
 #endif
@@ -2756,6 +2827,7 @@ bool GlGpuAccel::draw_gradient(Rect r, const GpuGradientParams& params) {
 #if defined(BRWSR_HAS_GL) || defined(BRWSR_KRNL)
     if (!_impl->ready || r.empty() || params.stop_count <= 0 || params.opacity <= 0.0f) return false;
     Impl::AutoScope scope(_impl.get());
+    if (!_impl->ensure_grad_program()) return false;
     _impl->flush_batch();
 
     const int n = std::clamp(params.stop_count, 1, kMaxGpuGradientStops);
@@ -2898,7 +2970,7 @@ bool GlGpuAccel::draw_backdrop_blur(Rect r, float blur_radius_px, CornerRadii ra
                                     float opacity, const CssFilterParams* extra_filter) {
 #if defined(BRWSR_HAS_GL) || defined(BRWSR_KRNL)
     if (!_impl->ready || r.empty() || opacity <= 0.0f) return false;
-    if (!_impl->compute_ok && !_impl->gl.has_fbo()) return false;
+    if (!_impl->compute_supported && !_impl->gl.has_fbo()) return false;
 
     Impl::AutoScope scope(_impl.get());
     _impl->flush_batch();
@@ -3072,6 +3144,7 @@ bool GlGpuAccel::draw_yuv420_video(uint64_t video_key, Rect r, CornerRadii radii
     slot.last_used = ++_impl->yuv_lru_tick;
 
     Impl::AutoScope scope(_impl.get());
+    if (!_impl->ensure_yuv_program()) return false;
     _impl->flush_batch();
 
     float yuv_mat[9]{};

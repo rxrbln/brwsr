@@ -49,9 +49,39 @@ public:
     bool upgrade_insecure_requests() const { return _upgrade_insecure_requests; }
 
 private:
-    const std::vector<std::string>* resolve_directive(std::string_view directive) const;
+    struct ParsedSource {
+        enum class Kind : uint8_t {
+            None = 0,
+            Self,
+            UnsafeInline,
+            UnsafeEval,
+            WildcardAll,
+            Scheme,
+            Nonce,
+            Hash,
+            Host,
+        };
+        Kind kind = Kind::None;
+        std::string scheme;   // lowercased scheme (or lowercased hash algorithm for Hash)
+        std::string host;     // lowercased host (or suffix after "*." when wildcard_sub is true)
+        std::string path;     // case-sensitive path
+        std::string value;    // case-sensitive nonce or base64 digest
+        int32_t port = -1;    // -1 = default/unspecified, 0 = '*', 1..65535 = explicit port
+        bool host_any = false;
+        bool wildcard_sub = false;
+        bool path_prefix = false;
+    };
 
-    std::unordered_map<std::string, std::vector<std::string>> _directives;
+    struct ParsedDirective {
+        std::vector<ParsedSource> sources;
+        bool has_unsafe_inline = false;
+        bool has_unsafe_eval = false;
+        bool has_nonce_or_hash = false;
+    };
+
+    const ParsedDirective* resolve_directive(std::string_view directive) const;
+
+    std::unordered_map<std::string, ParsedDirective> _directives;
     bool _upgrade_insecure_requests = false;
 };
 

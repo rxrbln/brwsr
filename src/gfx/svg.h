@@ -21,4 +21,7 @@ bool rasterize_svg_node(const Node* svg_node, int target_w, int target_h, Color 
 bool decode_svg(std::string_view svg_xml, int target_w, int target_h, Color current_color,
                 Image& out, FontEngine* fonts = nullptr);
 
+// Materializes a deferred below-the-fold inline <svg> Image on demand (thread-safe).
+bool materialize_deferred_svg(Image& img, FontEngine* fonts = nullptr);
+
 } // namespace brwsr

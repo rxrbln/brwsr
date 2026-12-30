@@ -166,7 +166,50 @@ struct TransformOp {
     float  v[6] = {1.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f};
 };
 
-using CustomPropMap = std::unordered_map<std::string, std::string, StringViewHash, StringViewEq>;
+// Parent-pointer layered custom property map: O(1) child overrides without cloning :root vars,
+// and lazy resolution of non-inheriting @property initial values without per-descendant copies.
+struct CustomPropMap {
+    struct Entry {
+        std::pair<std::string, std::string> kv;
+        bool removed = false;
+    };
+    using LargeTable = std::unordered_map<std::string, Entry, StringViewHash, StringViewEq>;
+    using NonInheritingDefaults = std::unordered_map<std::string, std::pair<std::string, std::string>, StringViewHash, StringViewEq>;
+
+    struct ConstIterator {
+        const std::pair<std::string, std::string>* ptr = nullptr;
+        const std::pair<std::string, std::string>* operator->() const noexcept { return ptr; }
+        const std::pair<std::string, std::string>& operator*() const noexcept { return *ptr; }
+        bool operator==(const ConstIterator& o) const noexcept { return ptr == o.ptr; }
+        bool operator!=(const ConstIterator& o) const noexcept { return ptr != o.ptr; }
+    };
+
+    std::shared_ptr<const CustomPropMap> parent;
+    std::shared_ptr<const NonInheritingDefaults> non_inheriting_defaults;
+    std::vector<Entry> local;
+    std::unique_ptr<LargeTable> large;
+    uint16_t depth = 0;
+    bool has_non_inheriting_local = false;
+
+    static constexpr size_t kPromoteThreshold = 16;
+
+    const Entry* find_local(std::string_view key) const noexcept;
+    Entry* find_local_mut(std::string_view key) noexcept;
+    const std::pair<std::string, std::string>* lookup_pair(std::string_view key) const noexcept;
+
+    const std::string* lookup(std::string_view key) const noexcept {
+        if (const auto* p = lookup_pair(key)) return &p->second;
+        return nullptr;
+    }
+
+    ConstIterator find(std::string_view key) const noexcept {
+        return ConstIterator{lookup_pair(key)};
+    }
+    ConstIterator end() const noexcept { return ConstIterator{nullptr}; }
+
+    void set_local(std::string_view key, std::string_view value);
+    void erase_local(std::string_view key);
+};
 
 struct ComputedStyle {
     Display   display = Display::Inline;

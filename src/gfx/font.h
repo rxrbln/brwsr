@@ -49,6 +49,23 @@ struct FontMetrics {
     float line_height = 18.0f;
 };
 
+struct AsciiMetricsSnapshot {
+    float advance[128]{};
+    float space_w = 0.0f;
+    float kern_scale = 0.0f;
+    bool  has_kern = false;
+    bool  fast_kern = false;
+    std::shared_ptr<const std::vector<int16_t>> ascii_kern_fu;
+};
+
+struct PrewarmGlyphReq {
+    uint32_t   codepoint = 0;
+    FontFamily family = FontFamily::Sans;
+    float      size_px = 16.0f;
+    int        weight = 400;
+    bool       italic = false;
+};
+
 class FontEngine {
 public:
     FontEngine();
@@ -65,6 +82,12 @@ public:
     float measure_text(std::string_view utf8_text, FontFamily family, float size_px, int weight, bool italic);
     std::vector<ShapedGlyph> layout_text(std::string_view utf8_text, FontFamily family, float size_px,
                                          int weight, bool italic, TextDirection base_dir = TextDirection::Auto);
+    void fill_ascii_snapshot(FontFamily family, float size_px, int weight, bool italic,
+                             AsciiMetricsSnapshot& out);
+    void prewarm_glyphs(const std::vector<PrewarmGlyphReq>& reqs);
+    std::shared_ptr<void> prepare_font_memory(const std::string& family, bool bold, bool italic,
+                                              const uint8_t* data, size_t len) const;
+    bool commit_prepared_font(std::shared_ptr<void> prepared);
     bool load_font_memory(std::string_view family_name, const uint8_t* data, size_t len,
                           int weight = 400, bool italic = false);
     size_t loaded_web_font_count() const;

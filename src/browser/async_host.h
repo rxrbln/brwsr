@@ -194,6 +194,7 @@ private:
     int         _autocomplete_idx = -1;
     bool        _local_loading = false;
     float       _local_progress = 0.0f;
+    int64_t     _last_progress_paint_ms = 0;
     bool        _dirty_chrome = true;
     bool        _dirty_present = true;
     bool        _did_idle_prerender = false;
@@ -216,6 +217,7 @@ private:
     std::mutex              _cmd_mu;
     std::condition_variable _cmd_cv;
     std::deque<UiCmd>       _cmds;
+    std::atomic<bool>       _async_wakeup{false};
     std::atomic<uint64_t>   _cancel_gen{0};
     std::atomic<bool>       _quit{false};
     std::thread             _engine_thread;

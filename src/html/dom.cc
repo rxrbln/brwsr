@@ -28,14 +28,6 @@ bool is_resource_node(const Node* n) {
     return t == "img" || t == "picture" || t == "source" || t == "video" || t == "audio" || t == "iframe";
 }
 
-bool is_connected_to_root(const Node* n, const Node* root) {
-    if (!n || !root) return false;
-    for (const Node* cur = n; cur; cur = cur->parent) {
-        if (cur == root) return true;
-    }
-    return false;
-}
-
 void index_id_rec(Node* n,
                   std::unordered_map<std::string, Node*, StringViewHash, StringViewEq>& out,
                   std::unordered_map<std::string, uint32_t, StringViewHash, StringViewEq>& counts) {
@@ -68,6 +60,12 @@ const std::string* Node::find_attr(std::string_view name) const {
     return nullptr;
 }
 
+const std::string* Node::find_attr_lower(std::string_view lower_name) const {
+    for (const auto& kv : attrs)
+        if (kv.first == lower_name) return &kv.second;
+    return nullptr;
+}
+
 std::string_view Node::attr(std::string_view name) const {
     if (const std::string* v = find_attr(name)) return *v;
     return {};
@@ -77,15 +75,43 @@ bool Node::has_attr(std::string_view name) const {
     return find_attr(name) != nullptr;
 }
 
+void Node::append_attr_initial(std::string_view name, std::string_view value) {
+    char stack_buf[64];
+    std::string heap_buf;
+    std::string_view key = name;
+    if (!is_all_lower_ascii(name)) {
+        if (name.size() <= sizeof(stack_buf)) {
+            for (size_t i = 0; i < name.size(); ++i) stack_buf[i] = ascii_lower_char(name[i]);
+            key = std::string_view(stack_buf, name.size());
+        } else {
+            heap_buf = ascii_lower(name);
+            key = heap_buf;
+        }
+    }
+    for (auto& kv : attrs) {
+        if (kv.first == key) {
+            kv.second.assign(value.data(), value.size());
+            return;
+        }
+    }
+    attrs.emplace_back(std::string(key), std::string(value));
+}
+
 void Node::set_attr(std::string_view name, std::string_view value) {
+    char stack_buf[64];
     std::string lower_buf;
     std::string_view key = name;
     if (!is_all_lower_ascii(name)) {
-        lower_buf = ascii_lower(name);
-        key = lower_buf;
+        if (name.size() <= sizeof(stack_buf)) {
+            for (size_t i = 0; i < name.size(); ++i) stack_buf[i] = ascii_lower_char(name[i]);
+            key = std::string_view(stack_buf, name.size());
+        } else {
+            lower_buf = ascii_lower(name);
+            key = lower_buf;
+        }
     }
     const bool is_id = (key == "id");
-    if (owner_doc) {
+    if (owner_doc && connected) {
         if (is_stylesheet_node(this)) owner_doc->stylesheets_dirty = true;
         if (key == "src" || key == "srcset" || key == "poster" ||
             (key == "style" && (value.find("url(") != std::string_view::npos ||
@@ -112,7 +138,7 @@ void Node::set_attr(std::string_view name, std::string_view value) {
 
 void Node::remove_attr(std::string_view name) {
     const bool is_id = ascii_ieq(name, "id");
-    if (owner_doc) {
+    if (owner_doc && connected) {
         if (is_stylesheet_node(this)) owner_doc->stylesheets_dirty = true;
         if (ascii_ieq(name, "src") || ascii_ieq(name, "srcset") || ascii_ieq(name, "poster"))
             owner_doc->resources_dirty = true;
@@ -130,7 +156,7 @@ void Node::remove_attr(std::string_view name) {
 
 bool Node::has_class(std::string_view cls) const {
     if (cls.empty()) return false;
-    const std::string_view ca = attr("class");
+    const std::string_view ca = attr_lower("class");
     const size_t n = ca.size();
     const size_t clen = cls.size();
     size_t i = 0;
@@ -145,14 +171,14 @@ bool Node::has_class(std::string_view cls) const {
 
 void Node::add_class(std::string_view cls) {
     if (cls.empty() || has_class(cls)) return;
-    std::string cur(attr("class"));
+    std::string cur(attr_lower("class"));
     if (!cur.empty()) cur.push_back(' ');
     cur.append(cls);
     set_attr("class", cur);
 }
 
 void Node::remove_class(std::string_view cls) {
-    auto list = split_ws(attr("class"));
+    auto list = split_ws(attr_lower("class"));
     std::string out;
     for (auto tok : list) {
         if (tok == cls) continue;
@@ -186,15 +212,26 @@ std::string Node::text_content() const {
     return out;
 }
 
+void Node::set_connected_recursive(bool val) {
+    if (connected == val) return;
+    connected = val;
+    if (val && owner_doc) {
+        if (is_stylesheet_node(this)) owner_doc->stylesheets_dirty = true;
+        if (is_resource_node(this)) owner_doc->resources_dirty = true;
+    }
+    if (shadow_root) shadow_root->set_connected_recursive(val);
+    for (const auto& ch : children) ch->set_connected_recursive(val);
+}
+
 void Node::set_text_content(std::string_view s) {
     if (type == NodeType::Text) {
         text.assign(s.data(), s.size());
-        if (owner_doc && is_stylesheet_node(parent)) owner_doc->stylesheets_dirty = true;
+        if (owner_doc && connected && is_stylesheet_node(parent)) owner_doc->stylesheets_dirty = true;
         return;
     }
-    if (owner_doc) {
+    if (owner_doc && connected) {
         if (is_stylesheet_node(this)) owner_doc->stylesheets_dirty = true;
-        if (owner_doc->_id_map_valid && !children.empty() && is_connected_to_root(this, owner_doc->root.get())) {
+        if (owner_doc->_id_map_valid && !children.empty()) {
             for (const auto& ch : children) {
                 if (ch->is_element()) owner_doc->_on_subtree_detached(ch.get());
             }
@@ -207,6 +244,7 @@ void Node::set_text_content(std::string_view s) {
         t->text.assign(s.data(), s.size());
         t->parent = this;
         t->owner_doc = owner_doc;
+        t->connected = connected;
         t->_child_idx = 0;
         t->prev_sibling = nullptr;
         t->next_sibling = nullptr;
@@ -224,6 +262,7 @@ void Node::relink_children() {
         ch->next_sibling = nullptr;
         if (prev) prev->next_sibling = ch.get();
         prev = ch.get();
+        ch->set_connected_recursive(connected);
     }
     if (owner_doc) {
         ++owner_doc->_dom_gen;
@@ -241,16 +280,83 @@ Node* Node::append_child(std::unique_ptr<Node> child) {
     raw->next_sibling = nullptr;
     if (prev) prev->next_sibling = raw;
     children.push_back(std::move(child));
+    raw->set_connected_recursive(connected);
     if (owner_doc) {
         if (raw->owner_doc != owner_doc) ++owner_doc->_dom_gen;
-        if (is_stylesheet_node(raw) || is_stylesheet_node(this)) owner_doc->stylesheets_dirty = true;
-        if (is_resource_node(raw)) owner_doc->resources_dirty = true;
-        if (owner_doc->_id_map_valid && (raw->is_element() || !raw->children.empty()) &&
-            is_connected_to_root(this, owner_doc->root.get())) {
-            owner_doc->_on_subtree_attached(raw);
+        if (connected) {
+            if (is_stylesheet_node(raw) || is_stylesheet_node(this)) owner_doc->stylesheets_dirty = true;
+            if (is_resource_node(raw)) owner_doc->resources_dirty = true;
+            if (owner_doc->_id_map_valid && (raw->is_element() || !raw->children.empty())) {
+                owner_doc->_on_subtree_attached(raw);
+            }
         }
     }
     return raw;
+}
+
+Node* Node::insert_child_before(std::unique_ptr<Node> child, size_t pos) {
+    if (!child) return nullptr;
+    if (pos >= children.size()) return append_child(std::move(child));
+    Node* raw = child.get();
+    Node* prev = (pos > 0) ? children[pos - 1].get() : nullptr;
+    Node* next = children[pos].get();
+    raw->parent = this;
+    raw->prev_sibling = prev;
+    raw->next_sibling = next;
+    if (prev) prev->next_sibling = raw;
+    if (next) next->prev_sibling = raw;
+    children.insert(children.begin() + static_cast<ptrdiff_t>(pos), std::move(child));
+    for (size_t i = pos; i < children.size(); ++i) {
+        children[i]->_child_idx = static_cast<uint32_t>(i);
+    }
+    raw->set_connected_recursive(connected);
+    if (owner_doc) {
+        if (raw->owner_doc != owner_doc) ++owner_doc->_dom_gen;
+        if (connected) {
+            if (is_stylesheet_node(raw) || is_stylesheet_node(this)) owner_doc->stylesheets_dirty = true;
+            if (is_resource_node(raw)) owner_doc->resources_dirty = true;
+            if (owner_doc->_id_map_valid && (raw->is_element() || !raw->children.empty())) {
+                owner_doc->_on_subtree_attached(raw);
+            }
+        }
+    }
+    return raw;
+}
+
+void Node::insert_children_before(size_t pos, std::vector<std::unique_ptr<Node>>&& moved) {
+    if (moved.empty()) return;
+    if (pos > children.size()) pos = children.size();
+    const size_t count = moved.size();
+    Node* prev = (pos > 0) ? children[pos - 1].get() : nullptr;
+    Node* next = (pos < children.size()) ? children[pos].get() : nullptr;
+    for (size_t k = 0; k < count; ++k) {
+        Node* cur = moved[k].get();
+        cur->parent = this;
+        cur->prev_sibling = (k == 0) ? prev : moved[k - 1].get();
+        cur->next_sibling = (k + 1 < count) ? moved[k + 1].get() : next;
+    }
+    if (prev) prev->next_sibling = moved.front().get();
+    if (next) next->prev_sibling = moved.back().get();
+    children.insert(children.begin() + static_cast<ptrdiff_t>(pos),
+                    std::make_move_iterator(moved.begin()),
+                    std::make_move_iterator(moved.end()));
+    for (size_t i = pos; i < children.size(); ++i) {
+        children[i]->_child_idx = static_cast<uint32_t>(i);
+    }
+    for (size_t i = pos; i < pos + count; ++i) {
+        Node* raw = children[i].get();
+        raw->set_connected_recursive(connected);
+        if (owner_doc) {
+            if (raw->owner_doc != owner_doc) ++owner_doc->_dom_gen;
+            if (connected) {
+                if (is_stylesheet_node(raw) || is_stylesheet_node(this)) owner_doc->stylesheets_dirty = true;
+                if (is_resource_node(raw)) owner_doc->resources_dirty = true;
+                if (owner_doc->_id_map_valid && (raw->is_element() || !raw->children.empty())) {
+                    owner_doc->_on_subtree_attached(raw);
+                }
+            }
+        }
+    }
 }
 
 std::unique_ptr<Node> Node::remove_child(Node* child) {
@@ -286,12 +392,16 @@ std::unique_ptr<Node> Node::remove_child(Node* child) {
         children.pop_back();
     } else {
         children.erase(children.begin() + static_cast<ptrdiff_t>(idx));
+        for (size_t i = idx; i < children.size(); ++i) {
+            children[i]->_child_idx = static_cast<uint32_t>(i);
+        }
     }
-    if (owner_doc) {
+    const bool was_connected = connected;
+    owned->set_connected_recursive(false);
+    if (owner_doc && was_connected) {
         if (is_stylesheet_node(owned.get()) || is_stylesheet_node(this)) owner_doc->stylesheets_dirty = true;
         if (is_resource_node(owned.get())) owner_doc->resources_dirty = true;
-        if (owner_doc->_id_map_valid && (owned->is_element() || !owned->children.empty()) &&
-            is_connected_to_root(this, owner_doc->root.get())) {
+        if (owner_doc->_id_map_valid && (owned->is_element() || !owned->children.empty())) {
             owner_doc->_on_subtree_detached(owned.get());
         }
     }
@@ -300,9 +410,9 @@ std::unique_ptr<Node> Node::remove_child(Node* child) {
 
 void Node::clear_children() {
     if (children.empty()) return;
-    if (owner_doc) {
+    if (owner_doc && connected) {
         if (is_stylesheet_node(this)) owner_doc->stylesheets_dirty = true;
-        if (owner_doc->_id_map_valid && is_connected_to_root(this, owner_doc->root.get())) {
+        if (owner_doc->_id_map_valid) {
             for (const auto& ch : children) {
                 if (ch->is_element()) owner_doc->_on_subtree_detached(ch.get());
             }
@@ -313,6 +423,7 @@ void Node::clear_children() {
         ch->_child_idx = 0;
         ch->prev_sibling = nullptr;
         ch->next_sibling = nullptr;
+        ch->set_connected_recursive(false);
     }
     children.clear();
 }
@@ -352,7 +463,7 @@ Node* Node::selected_option() const {
     collect_select_options(this, opts);
     if (opts.empty()) return nullptr;
     for (Node* o : opts) {
-        if (o->has_attr("selected")) return o;
+        if (o->has_attr_lower("selected")) return o;
     }
     return opts[0];
 }
@@ -363,7 +474,7 @@ int Node::selected_option_index() const {
     collect_select_options(this, opts);
     if (opts.empty()) return -1;
     for (size_t i = 0; i < opts.size(); ++i) {
-        if (opts[i]->has_attr("selected")) return static_cast<int>(i);
+        if (opts[i]->has_attr_lower("selected")) return static_cast<int>(i);
     }
     return 0;
 }
@@ -385,8 +496,8 @@ std::string Node::selected_option_label() const {
     Node* opt = selected_option();
     if (!opt) return {};
     std::string label = opt->text_content();
-    if (label.empty()) label = std::string(opt->attr("label"));
-    if (label.empty()) label = std::string(opt->attr("value"));
+    if (label.empty()) label = std::string(opt->attr_lower("label"));
+    if (label.empty()) label = std::string(opt->attr_lower("value"));
     return std::string(trim_view(label));
 }
 
@@ -395,12 +506,12 @@ std::string Node::get_control_value() const {
     if (tag == "select") {
         Node* opt = selected_option();
         if (!opt) return {};
-        if (opt->has_attr("value")) return std::string(opt->attr("value"));
+        if (opt->has_attr_lower("value")) return std::string(opt->attr_lower("value"));
         return std::string(trim_view(opt->text_content()));
     }
     if (_form_state && _form_state->value_dirty) return _form_state->value;
     if (tag == "textarea") return text_content();
-    return std::string(attr("value"));
+    return std::string(attr_lower("value"));
 }
 
 void Node::set_control_value(std::string_view v) {
@@ -409,8 +520,8 @@ void Node::set_control_value(std::string_view v) {
         std::vector<Node*> opts;
         collect_select_options(this, opts);
         for (size_t i = 0; i < opts.size(); ++i) {
-            std::string ov = opts[i]->has_attr("value")
-                ? std::string(opts[i]->attr("value"))
+            std::string ov = opts[i]->has_attr_lower("value")
+                ? std::string(opts[i]->attr_lower("value"))
                 : std::string(trim_view(opts[i]->text_content()));
             if (ov == v) {
                 select_option_index(static_cast<int>(i));
@@ -427,7 +538,7 @@ void Node::set_control_value(std::string_view v) {
 
 bool Node::is_checked() const {
     if (_form_state && _form_state->checked_dirty) return _form_state->checked;
-    return has_attr("checked");
+    return has_attr_lower("checked");
 }
 
 void Node::set_checked(bool c) {
@@ -445,6 +556,7 @@ Document::Document() {
     root = std::make_unique<Node>();
     root->id = next_id++;
     root->type = NodeType::Document;
+    root->connected = true;
     register_node(root.get());
 }
 
@@ -520,6 +632,61 @@ void Document::mark_resources_dirty() {
     dirty_paint = true;
 }
 
+void mark_dom_mutated(Document* doc, Node* target, bool affects_style, bool affects_layout) {
+    if (!doc) return;
+    if (target) {
+        if (!target->connected) return; // No-op for detached subtrees & <template> content
+        if (target->owner_doc && target->owner_doc != doc) {
+            mark_dom_mutated(target->owner_doc, target, affects_style, affects_layout);
+            doc->dirty_paint = true;
+            return;
+        }
+        if (target->is_element()) {
+            const std::string& t = target->tag;
+            if (t == "style" || t == "link") {
+                doc->stylesheets_dirty = true;
+                doc->dirty_style = true;
+                doc->dirty_layout = true;
+                doc->dirty_paint = true;
+                return;
+            }
+            if (t == "img" || t == "picture" || t == "source" || t == "video" ||
+                t == "audio" || t == "iframe" || t == "script") {
+                doc->resources_dirty = true;
+            }
+        } else if (target->parent && target->parent->is_element() &&
+                   (target->parent->tag == "style" || target->parent->tag == "link")) {
+            doc->stylesheets_dirty = true;
+            doc->dirty_style = true;
+            doc->dirty_layout = true;
+            doc->dirty_paint = true;
+            return;
+        }
+        if (doc->stylesheets_dirty) {
+            doc->dirty_style = true;
+            doc->dirty_layout = true;
+            doc->dirty_paint = true;
+            return;
+        }
+        if (affects_style) {
+            Node* scope = target;
+            if (!scope->is_element() && !scope->is_document()) scope = scope->parent;
+            if (scope && scope->shadow_host) scope = scope->shadow_host;
+            doc->mark_style_dirty(scope, affects_layout);
+        } else {
+            if (affects_layout) doc->dirty_layout = true;
+            doc->dirty_paint = true;
+        }
+        return;
+    }
+    if (affects_style) {
+        doc->dirty_style = true;
+        doc->has_subtree_dirty_style = false;
+    }
+    if (affects_layout) doc->dirty_layout = true;
+    doc->dirty_paint = true;
+}
+
 void Document::_invalidate_id_map() const {
     _id_map_valid = false;
 }
@@ -542,7 +709,7 @@ void Document::_on_id_changed(Node* n, std::string_view old_id, std::string_view
             }
         }
     }
-    if (!new_id.empty() && is_connected_to_root(n, root.get())) {
+    if (!new_id.empty() && n->connected) {
         auto cit = _id_counts.find(new_id);
         if (cit == _id_counts.end()) {
             std::string key(new_id);

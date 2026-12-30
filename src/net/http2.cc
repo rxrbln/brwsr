@@ -296,16 +296,34 @@ void append_frame(std::vector<uint8_t>& dst, H2FrameType type, uint8_t flags, ui
 
 void append_preface_and_settings(std::vector<uint8_t>& out) {
     out.insert(out.end(), kHttp2ClientPreface.begin(), kHttp2ClientPreface.end());
-    // SETTINGS: ENABLE_PUSH(0x2)=0, INITIAL_WINDOW_SIZE(0x4)=2 MiB, MAX_FRAME_SIZE(0x5)=64 KiB
-    uint8_t settings_pl[18];
-    abi::wr_be16(settings_pl + 0,  0x0002u); abi::wr_be32(settings_pl + 2,  0u);
-    abi::wr_be16(settings_pl + 6,  0x0004u); abi::wr_be32(settings_pl + 8,  kH2StreamInitialWindow);
-    abi::wr_be16(settings_pl + 12, 0x0005u); abi::wr_be32(settings_pl + 14, 65536u);
+    // SETTINGS: HEADER_TABLE_SIZE(0x1)=64 KiB, ENABLE_PUSH(0x2)=0,
+    //           INITIAL_WINDOW_SIZE(0x4)=2 MiB, MAX_FRAME_SIZE(0x5)=64 KiB,
+    //           NO_RFC7540_PRIORITIES(0x9)=1 (RFC 9218)
+    uint8_t settings_pl[30];
+    abi::wr_be16(settings_pl + 0,  0x0001u); abi::wr_be32(settings_pl + 2,  65536u);
+    abi::wr_be16(settings_pl + 6,  0x0002u); abi::wr_be32(settings_pl + 8,  0u);
+    abi::wr_be16(settings_pl + 12, 0x0004u); abi::wr_be32(settings_pl + 14, kH2StreamInitialWindow);
+    abi::wr_be16(settings_pl + 18, 0x0005u); abi::wr_be32(settings_pl + 20, 65536u);
+    abi::wr_be16(settings_pl + 24, 0x0009u); abi::wr_be32(settings_pl + 26, 1u);
     append_frame(out, H2FrameType::Settings, 0, 0, settings_pl, sizeof(settings_pl));
     // Connection WINDOW_UPDATE to 4 MiB
     uint8_t wu_pl[4];
     abi::wr_be32(wu_pl, kH2ConnInitialWindow - 65535u);
     append_frame(out, H2FrameType::WindowUpdate, 0, 0, wu_pl, sizeof(wu_pl));
+}
+
+size_t parse_cl_reserve_hint(std::string_view val) {
+    constexpr size_t kMaxReserve = 64u << 20; // 64 MiB clamp
+    size_t i = 0;
+    while (i < val.size() && (val[i] == ' ' || val[i] == '\t')) ++i;
+    if (i >= val.size() || val[i] < '0' || val[i] > '9') return 0;
+    uint64_t acc = 0;
+    for (; i < val.size(); ++i) {
+        if (val[i] < '0' || val[i] > '9') break;
+        acc = acc * 10u + static_cast<uint64_t>(val[i] - '0');
+        if (acc >= kMaxReserve) return kMaxReserve;
+    }
+    return static_cast<size_t>(acc);
 }
 
 void append_headers_frames(std::vector<uint8_t>& out, uint32_t sid,
@@ -395,13 +413,17 @@ bool hpack_huffman_decode(const uint8_t* src, size_t len, std::string& out) {
     return pending_bits <= 7 && all_ones;
 }
 
-void HpackCodec::set_max_table_size(size_t sz) {
-    if (sz != _max_table_size) _pending_size_update = true;
+void HpackCodec::resize_dynamic(size_t sz) {
     _max_table_size = sz;
     while (_dyn_size > _max_table_size && !_dyn.empty()) {
         _dyn_size -= _dyn.back().size();
         _dyn.pop_back();
     }
+}
+
+void HpackCodec::set_max_table_size(size_t sz) {
+    if (sz != _max_table_size) _pending_size_update = true;
+    resize_dynamic(sz);
 }
 
 void HpackCodec::insert_dynamic(std::string name, std::string value) {
@@ -534,7 +556,7 @@ bool HpackCodec::decode(const uint8_t* data, size_t len, H2HeaderList& out) {
             uint32_t newsz = 0;
             if (!decode_int(data, len, pos, 5, newsz)) return false;
             if (newsz > _protocol_max_table_size) return false;
-            set_max_table_size(newsz);
+            resize_dynamic(newsz);
         } else {
             uint32_t idx = 0;
             if (!decode_int(data, len, pos, 4, idx)) return false;
@@ -562,7 +584,8 @@ H2ExchangeResult h2_perform_request(const H2HeaderList& req_headers,
     }
 
     // Coalesce client preface + SETTINGS + connection WINDOW_UPDATE + stream 1 HEADERS into 1 write!
-    HpackCodec enc, dec;
+    HpackCodec enc;
+    HpackCodec dec(65536u);
     std::vector<uint8_t> init_buf;
     init_buf.reserve(256);
     append_preface_and_settings(init_buf);
@@ -711,6 +734,10 @@ H2ExchangeResult h2_perform_request(const H2HeaderList& req_headers,
                             if (kv.first == ":status") {
                                 res.status = std::atoi(kv.second.c_str());
                             } else {
+                                if (kv.first == "content-length") {
+                                    const size_t hint = parse_cl_reserve_hint(kv.second);
+                                    if (hint > res.body.capacity()) res.body.reserve(hint);
+                                }
                                 res.headers.push_back(std::move(kv));
                             }
                         }
@@ -763,7 +790,7 @@ H2ExchangeResult h2_perform_request(const H2HeaderList& req_headers,
 
 struct H2Session::Impl {
     static constexpr uint32_t kMaxStreamId = 0x7FFFFFFFu; // (1u << 31) - 1
-    static constexpr int64_t  kIdleTtlMs   = 25000;
+    static constexpr int64_t  kIdleTtlMs   = 60000;
 
     struct RxChunk {
         std::vector<uint8_t> data;
@@ -786,10 +813,12 @@ struct H2Session::Impl {
         int status = 0;
         H2HeaderList headers;
         bool headers_updated = false;
+        int64_t last_activity_ms = 0;
         std::vector<uint8_t> body;
         std::deque<RxChunk> rx_chunks;
 
         bool ended = false;
+        std::atomic<bool> ended_atomic{false};
         bool cancelled = false;
         bool retryable = false;
         std::string error;
@@ -798,6 +827,7 @@ struct H2Session::Impl {
     int fd = -1;
     std::unique_ptr<TlsStream> tls;
     int wake_fds[2] = {-1, -1};
+    std::atomic<bool> wake_pending{false};
 
     mutable std::mutex mu;
     std::deque<std::shared_ptr<StreamState>> submit_queue;
@@ -821,7 +851,7 @@ struct H2Session::Impl {
     int64_t conn_send_window = 65535;
     uint32_t pending_conn_recv_window = 0;
     HpackCodec enc;
-    HpackCodec dec;
+    HpackCodec dec{65536u};
 
     std::vector<uint8_t> tx_buf;
     size_t tx_off = 0;
@@ -834,7 +864,7 @@ struct H2Session::Impl {
     std::vector<uint8_t> cont_hdr_block;
 
     void wake_io() {
-        if (wake_fds[1] >= 0) {
+        if (wake_fds[1] >= 0 && !wake_pending.exchange(true, std::memory_order_seq_cst)) {
             uint8_t b = 1;
             ssize_t r = ::write(wake_fds[1], &b, 1);
             (void)r;
@@ -845,6 +875,7 @@ struct H2Session::Impl {
         if (wake_fds[0] < 0) return;
         uint8_t tmp[64];
         while (::read(wake_fds[0], tmp, sizeof(tmp)) > 0) {}
+        wake_pending.store(false, std::memory_order_seq_cst);
     }
 
     void queue_rst_stream(uint32_t sid, uint32_t err_code) {
@@ -902,6 +933,7 @@ struct H2Session::Impl {
                         st->error = "HTTP/2 session draining";
                         st->retryable = true;
                         st->ended = true;
+                        st->ended_atomic.store(true, std::memory_order_release);
                     }
                     st->cv.notify_all();
                     continue;
@@ -1040,6 +1072,7 @@ struct H2Session::Impl {
                             st->error = "HTTP/2 GOAWAY";
                             st->retryable = (st->status == 0);
                             st->ended = true;
+                            st->ended_atomic.store(true, std::memory_order_release);
                         }
                         st->cv.notify_all();
                     } else {
@@ -1058,6 +1091,7 @@ struct H2Session::Impl {
                         std::lock_guard<std::mutex> slk(st->mu);
                         st->error = "HTTP/2 RST_STREAM";
                         st->ended = true;
+                        st->ended_atomic.store(true, std::memory_order_release);
                     }
                     st->cv.notify_all();
                 }
@@ -1107,11 +1141,19 @@ struct H2Session::Impl {
                                 if (kv.first == ":status") {
                                     st->status = std::atoi(kv.second.c_str());
                                 } else {
+                                    if (!st->streaming && kv.first == "content-length") {
+                                        const size_t hint = parse_cl_reserve_hint(kv.second);
+                                        if (hint > st->body.capacity()) st->body.reserve(hint);
+                                    }
                                     st->headers.push_back(std::move(kv));
                                 }
                             }
                             st->headers_updated = true;
-                            if (cont_end_stream) st->ended = true;
+                            st->last_activity_ms = h2_monotonic_ms();
+                            if (cont_end_stream) {
+                                st->ended = true;
+                                st->ended_atomic.store(true, std::memory_order_release);
+                            }
                         }
                         st->cv.notify_all();
                     }
@@ -1168,7 +1210,11 @@ struct H2Session::Impl {
                         } else if (start < end) {
                             st->body.insert(st->body.end(), pl + start, pl + end);
                         }
-                        if (end_stream) st->ended = true;
+                        st->last_activity_ms = h2_monotonic_ms();
+                        if (end_stream) {
+                            st->ended = true;
+                            st->ended_atomic.store(true, std::memory_order_release);
+                        }
                     }
                     st->cv.notify_all();
                 }
@@ -1200,6 +1246,7 @@ struct H2Session::Impl {
                     st->error = err_msg;
                     st->retryable = true;
                     st->ended = true;
+                    st->ended_atomic.store(true, std::memory_order_release);
                 }
             }
             st->cv.notify_all();
@@ -1212,6 +1259,7 @@ struct H2Session::Impl {
                     st->error = err_msg;
                     st->retryable = (st->status == 0 && st->body.empty() && st->rx_chunks.empty());
                     st->ended = true;
+                    st->ended_atomic.store(true, std::memory_order_release);
                 }
             }
             st->cv.notify_all();
@@ -1306,19 +1354,21 @@ struct H2Session::Impl {
             }
             if (any_queued) continue;
 
+            // 3. Poll socket + wake pipe (no unconditional 50 ms busy polling; wake_fds handles events)
+            int poll_ms = 5000;
             if (active_streams.empty()) {
                 if (goaway.load(std::memory_order_acquire)) break;
-                if (h2_monotonic_ms() - last_active_ms.load(std::memory_order_relaxed) >= kIdleTtlMs) break;
+                const int64_t rem = kIdleTtlMs - (h2_monotonic_ms() - last_active_ms.load(std::memory_order_relaxed));
+                if (rem <= 0) break;
+                poll_ms = static_cast<int>(std::min<int64_t>(rem, kIdleTtlMs));
             }
 
-            // 3. Poll socket + wake pipe
             short fd_ev = POLLIN;
             if (tx_want_write || rx_want_write || tx_off < tx_buf.size()) fd_ev |= POLLOUT;
             struct pollfd pfds[2] = {
                 {fd, fd_ev, 0},
                 {wake_fds[0], POLLIN, 0},
             };
-            const int poll_ms = active_streams.empty() ? 500 : 50;
             int pr = ::poll(pfds, 2, poll_ms);
             if (pr > 0) {
                 if (pfds[1].revents & POLLIN) drain_wake();
@@ -1400,6 +1450,147 @@ size_t H2Session::active_streams() const {
 
 int64_t H2Session::last_active_ms() const {
     return _impl ? _impl->last_active_ms.load(std::memory_order_relaxed) : 0;
+}
+
+struct H2StreamHandle::State {
+    std::shared_ptr<H2Session> session;
+    std::shared_ptr<H2Session::Impl::StreamState> stream;
+    bool waited = false;
+};
+
+H2StreamHandle::H2StreamHandle(std::unique_ptr<State> state) : _state(std::move(state)) {}
+
+H2StreamHandle::~H2StreamHandle() {
+    if (_state && _state->stream && !_state->waited &&
+        !_state->stream->ended_atomic.load(std::memory_order_acquire)) {
+        cancel();
+    }
+}
+
+bool H2StreamHandle::ready() const {
+    if (!_state || !_state->stream) return true;
+    return _state->stream->ended_atomic.load(std::memory_order_acquire);
+}
+
+void H2StreamHandle::cancel() {
+    if (!_state || !_state->stream || !_state->session || !_state->session->_impl) return;
+    auto& st = _state->stream;
+    auto* impl = _state->session->_impl.get();
+    uint32_t sid = 0;
+    {
+        std::lock_guard<std::mutex> slk(st->mu);
+        if (st->ended || st->cancelled) return;
+        st->cancelled = true;
+        sid = st->stream_id;
+    }
+    if (sid != 0) {
+        std::lock_guard<std::mutex> lk(impl->mu);
+        impl->cancel_ids.push_back(sid);
+    }
+    impl->wake_io();
+}
+
+H2ExchangeResult H2StreamHandle::wait(const CancelToken& cancel,
+                                      int idle_timeout_ms,
+                                      int64_t total_deadline_ms) {
+    H2ExchangeResult res;
+    if (!_state || !_state->stream) {
+        res.error = "HTTP/2 invalid stream handle";
+        res.retryable = true;
+        return res;
+    }
+    _state->waited = true;
+    auto& st = _state->stream;
+    int64_t last_activity = h2_monotonic_ms();
+
+    for (;;) {
+        bool done = false;
+        {
+            std::unique_lock<std::mutex> slk(st->mu);
+            const int64_t now = h2_monotonic_ms();
+            int64_t wait_ms = (cancel.gen != nullptr) ? 50 : 250;
+            if (total_deadline_ms > 0) {
+                int64_t rem = total_deadline_ms - now;
+                if (rem <= 0) wait_ms = 0;
+                else if (rem < wait_ms) wait_ms = rem;
+            }
+            if (idle_timeout_ms > 0) {
+                int64_t rem = idle_timeout_ms - (now - last_activity);
+                if (rem <= 0) wait_ms = 0;
+                else if (rem < wait_ms) wait_ms = rem;
+            }
+            if (!st->ended && wait_ms > 0) {
+                st->cv.wait_for(slk, std::chrono::milliseconds(wait_ms), [&]() {
+                    return st->ended || st->headers_updated;
+                });
+            }
+            if (st->headers_updated) {
+                st->headers_updated = false;
+                last_activity = h2_monotonic_ms();
+            }
+            if (st->last_activity_ms > last_activity) {
+                last_activity = st->last_activity_ms;
+            }
+            done = st->ended;
+        }
+        if (done) break;
+        if (cancel.is_cancelled()) {
+            res.error = "HTTP/2 request cancelled";
+            res.aborted = true;
+            this->cancel();
+            break;
+        }
+        const int64_t now = h2_monotonic_ms();
+        if ((total_deadline_ms > 0 && now >= total_deadline_ms) ||
+            (idle_timeout_ms > 0 && now - last_activity >= idle_timeout_ms)) {
+            res.error = "HTTP/2 request timed out";
+            this->cancel();
+            break;
+        }
+    }
+
+    {
+        std::lock_guard<std::mutex> slk(st->mu);
+        res.status = st->status;
+        res.headers = std::move(st->headers);
+        res.body = std::move(st->body);
+        if (res.error.empty()) res.error = std::move(st->error);
+        res.retryable = st->retryable;
+    }
+    return res;
+}
+
+uint32_t H2Session::max_concurrent_streams() const {
+    return _impl ? _impl->peer_max_concurrent.load(std::memory_order_relaxed) : 0u;
+}
+
+std::shared_ptr<H2StreamHandle> H2Session::submit(const H2HeaderList& req_headers,
+                                                  const uint8_t* req_body,
+                                                  size_t req_body_len,
+                                                  const CancelToken& cancel) {
+    if (!_impl || !is_usable() || cancel.is_cancelled()) return nullptr;
+    auto st = std::make_shared<Impl::StreamState>();
+    st->req_headers = req_headers;
+    if (req_body && req_body_len > 0) {
+        st->req_body.assign(req_body, req_body + req_body_len);
+    }
+    st->streaming = false;
+
+    {
+        std::lock_guard<std::mutex> lk(_impl->mu);
+        if (_impl->closed.load(std::memory_order_acquire) ||
+            _impl->goaway.load(std::memory_order_acquire) ||
+            _impl->stop.load(std::memory_order_acquire)) {
+            return nullptr;
+        }
+        _impl->submit_queue.push_back(st);
+    }
+    _impl->wake_io();
+
+    auto hstate = std::make_unique<H2StreamHandle::State>();
+    hstate->session = shared_from_this();
+    hstate->stream = std::move(st);
+    return std::shared_ptr<H2StreamHandle>(new H2StreamHandle(std::move(hstate)));
 }
 
 H2ExchangeResult H2Session::request(const H2HeaderList& req_headers,

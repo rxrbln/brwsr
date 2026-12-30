@@ -641,9 +641,8 @@ std::string resolve_vars(std::string_view val, const std::shared_ptr<const Custo
         std::string_view name = trim_view(comma == std::string_view::npos ? inner : inner.substr(0, comma));
         std::string_view fallback = (comma == std::string_view::npos) ? std::string_view{} : trim_view(inner.substr(comma + 1));
         if (props) {
-            auto it = props->find(name);
-            if (it != props->end() && !trim_view(it->second).empty()) {
-                out += resolve_vars(it->second, props, depth + 1);
+            if (const std::string* pv = props->lookup(name); pv && !trim_view(*pv).empty()) {
+                out += resolve_vars(*pv, props, depth + 1);
                 i = p;
                 continue;
             }
@@ -660,25 +659,66 @@ std::string_view resolve_vars_view(std::string_view val, const std::shared_ptr<c
     return storage;
 }
 
+std::shared_ptr<CustomPropMap> make_child_custom_layer(const std::shared_ptr<const CustomPropMap>& base) {
+    auto m = std::make_shared<CustomPropMap>();
+    if (!base) return m;
+    m->non_inheriting_defaults = base->non_inheriting_defaults;
+    if (base->depth < 32) {
+        m->parent = base;
+        m->depth = static_cast<uint16_t>(base->depth + 1);
+        return m;
+    }
+    // Compact very deep chains (>= 32 layers) into a single flat layer to bound lookup depth
+    std::vector<const CustomPropMap*> chain;
+    for (const CustomPropMap* cur = base.get(); cur; cur = cur->parent.get()) chain.push_back(cur);
+    for (size_t i = chain.size(); i-- > 0;) {
+        const CustomPropMap* layer = chain[i];
+        auto apply_entry = [&](const CustomPropMap::Entry& e) {
+            // Skip non-inheriting entries from ancestor layers (only base's own non-inheriting would apply on base,
+            // and this helper is called when creating a child layer or mutating a shared parent layer).
+            if (m->non_inheriting_defaults &&
+                m->non_inheriting_defaults->find(e.kv.first) != m->non_inheriting_defaults->end()) {
+                return;
+            }
+            if (e.removed) m->erase_local(e.kv.first);
+            else m->set_local(e.kv.first, e.kv.second);
+        };
+        if (layer->large) {
+            for (const auto& kv : *layer->large) apply_entry(kv.second);
+        } else {
+            for (const auto& e : layer->local) apply_entry(e);
+        }
+    }
+    m->depth = 0;
+    return m;
+}
+
+std::shared_ptr<const CustomPropMap> inherit_custom_props(
+        const ComputedStyle* parent,
+        const std::shared_ptr<const CustomPropMap>& root_defaults) {
+    if (!parent || !parent->custom_props) return root_defaults;
+    if (!parent->custom_props->has_non_inheriting_local) return parent->custom_props;
+    // Parent explicitly wrote a non-inheriting @property: start a lightweight empty child layer
+    // so non-inheriting lookups stop at this layer (returning @property initial-value) without cloning.
+    return make_child_custom_layer(parent->custom_props);
+}
+
 void set_custom_prop(ComputedStyle& st, std::string_view prop, std::string_view value) {
     if (!st.custom_props) {
         auto m = std::make_shared<CustomPropMap>();
-        m->emplace(std::string(prop), std::string(value));
+        m->set_local(prop, value);
         st.custom_props = std::move(m);
         return;
     }
-    // Avoid cloning (COW) or mutating when key already exists with the exact same value
-    auto it = st.custom_props->find(prop);
-    if (it != st.custom_props->end() && it->second == value) return;
+    // Avoid creating a child layer or mutating when key already resolves to the exact same value
+    if (const std::string* cur = st.custom_props->lookup(prop); cur && *cur == value) return;
     if (st.custom_props.use_count() == 1) {
         auto* m = const_cast<CustomPropMap*>(st.custom_props.get());
-        if (auto mit = m->find(prop); mit != m->end()) mit->second.assign(value.data(), value.size());
-        else m->emplace(std::string(prop), std::string(value));
+        m->set_local(prop, value);
         return;
     }
-    auto m = std::make_shared<CustomPropMap>(*st.custom_props);
-    if (auto mit = m->find(prop); mit != m->end()) mit->second.assign(value.data(), value.size());
-    else m->emplace(std::string(prop), std::string(value));
+    auto m = make_child_custom_layer(st.custom_props);
+    m->set_local(prop, value);
     st.custom_props = std::move(m);
 }
 
@@ -862,14 +902,14 @@ void restore_counters(CounterEnv& env, const std::vector<CounterSave>& saves) {
 }
 
 void erase_custom_prop(ComputedStyle& st, std::string_view prop) {
-    if (!st.custom_props || st.custom_props->find(prop) == st.custom_props->end()) return;
+    if (!st.custom_props || !st.custom_props->lookup(prop)) return;
     if (st.custom_props.use_count() == 1) {
         auto* m = const_cast<CustomPropMap*>(st.custom_props.get());
-        if (auto mit = m->find(prop); mit != m->end()) m->erase(mit);
+        m->erase_local(prop);
         return;
     }
-    auto m = std::make_shared<CustomPropMap>(*st.custom_props);
-    if (auto mit = m->find(prop); mit != m->end()) m->erase(mit);
+    auto m = make_child_custom_layer(st.custom_props);
+    m->erase_local(prop);
     st.custom_props = std::move(m);
 }
 
@@ -954,39 +994,10 @@ bool validate_property_syntax(std::string_view syntax, std::string_view val, Col
     return false;
 }
 
-void apply_registered_prop_defaults(ComputedStyle& st, const ComputedStyle* parent,
-                                    const RegisteredPropMap& reg_props) {
-    if (reg_props.empty()) return;
-    if (!parent) {
-        for (const auto& [name, pr] : reg_props) {
-            if (!pr.initial_value.empty()) set_custom_prop(st, name, pr.initial_value);
-        }
-        return;
-    }
-    for (const auto& [name, pr] : reg_props) {
-        if (!pr.inherits) {
-            if (!pr.initial_value.empty()) {
-                bool differs = true;
-                if (st.custom_props) {
-                    auto it = st.custom_props->find(name);
-                    if (it != st.custom_props->end() && it->second == pr.initial_value) differs = false;
-                }
-                if (differs) set_custom_prop(st, name, pr.initial_value);
-            } else {
-                erase_custom_prop(st, name);
-            }
-        } else if (!pr.initial_value.empty()) {
-            if (!st.custom_props || st.custom_props->find(name) == st.custom_props->end()) {
-                set_custom_prop(st, name, pr.initial_value);
-            }
-        }
-    }
-}
-
 void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std::string_view prop_sv, std::string_view raw_val,
                 float parent_font, float root_font, float vw, float vh, std::string* out_content_expr = nullptr,
                 const RegisteredPropMap* reg_props = nullptr) {
-    if (pid == PropId::Unknown) return;
+    if (pid == PropId::Unknown || pid == PropId::SvgStyle) return;
     if (pid == PropId::Custom) {
         // Resolve self-referencing custom properties (e.g. `--x: var(--x, 10px)`) against inherited value.
         // Match whole custom-ident token only so `--neutral-66: hsl(var(--neutral-66-hsl)/1)` is NOT
@@ -1017,9 +1028,8 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
                 }
                 if (ascii_ieq(tv, "inherit") || (ascii_ieq(tv, "unset") && pr.inherits)) {
                     if (parent && parent->custom_props) {
-                        auto pit = parent->custom_props->find(prop_sv);
-                        if (pit != parent->custom_props->end()) {
-                            set_custom_prop(st, prop_sv, pit->second);
+                        if (const std::string* pv = parent->custom_props->lookup(prop_sv)) {
+                            set_custom_prop(st, prop_sv, *pv);
                             return;
                         }
                     }
@@ -2973,6 +2983,7 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
     }
     case PropId::Unknown:
     case PropId::Custom:
+    case PropId::SvgStyle:
         break;
     }
 }
@@ -3338,6 +3349,7 @@ void compute_rec(const Node* node, const ComputedStyle* parent, float root_font,
                  const SheetLayerRanks& sheet_ranks,
                  const RuleIndex& rule_index,
                  const RegisteredPropMap& reg_props,
+                 const std::shared_ptr<const CustomPropMap>& root_custom_props,
                  StyleScratch& scratch,
                  StyleMap& out,
                  const MediaEnv& env, ShadowSheetCache& shadow_cache,
@@ -3375,11 +3387,10 @@ void compute_rec(const Node* node, const ComputedStyle* parent, float root_font,
         st.visible = parent->visible;
         st.pointer_events_none = parent->pointer_events_none;
         st.list_marker = parent->list_marker;
-        st.custom_props = parent->custom_props;
     }
-    if (!reg_props.empty()) apply_registered_prop_defaults(st, parent, reg_props);
+    st.custom_props = inherit_custom_props(parent, root_custom_props);
     if (node->is_element()) {
-        if (const std::string* dv = node->find_attr("dir")) {
+        if (const std::string* dv = node->find_attr_lower("dir")) {
             if (ascii_ieq(*dv, "rtl")) {
                 st.direction = Direction::Rtl;
                 if (!st.text_align_set) st.text_align = TextAlign::Right;
@@ -3563,8 +3574,8 @@ void compute_rec(const Node* node, const ComputedStyle* parent, float root_font,
         emit_hits(scratch.hits_none, matched, false);
 
         std::vector<Declaration> inline_decls;
-        if (const std::string* sval = node->find_attr("style")) {
-            inline_decls = parse_inline_style(*sval);
+        if (const std::string* sval = node->find_attr_lower("style")) {
+            inline_decls = parse_inline_style(*sval, /*drop_unknown=*/true);
             for (const auto& d : inline_decls)
                 matched.push_back({&d, 2, UINT32_MAX, 0xFFFFFFFFu, 0u, 0xFFFFFFFFu, 0xFFFFFFFFu, static_cast<uint32_t>(matched.size())});
         }
@@ -3808,8 +3819,7 @@ void compute_rec(const Node* node, const ComputedStyle* parent, float root_font,
                 ps->white_space = st.white_space;
                 ps->writing_mode = st.writing_mode;
                 ps->visible = st.visible;
-                ps->custom_props = st.custom_props;
-                if (!reg_props.empty()) apply_registered_prop_defaults(*ps, &st, reg_props);
+                ps->custom_props = inherit_custom_props(&st, root_custom_props);
                 for (const auto& m : pdecls) {
                     if (is_pass1(m.decl->prop_id))
                         apply_decl(*ps, &st, m.decl->prop_id, m.decl->property, m.decl->value, st.font_size, root_font, vw, vh, nullptr, rp_ptr);
@@ -3944,7 +3954,7 @@ void compute_rec(const Node* node, const ComputedStyle* parent, float root_font,
                     }
                 }
             }
-            compute_rec(ch.get(), child_parent_st, root_font, csheets, cranks, cindex, reg_props, scratch, out,
+            compute_rec(ch.get(), child_parent_st, root_font, csheets, cranks, cindex, reg_props, root_custom_props, scratch, out,
                         env, shadow_cache, shadow_rule_cache, host_sheets, counters, csaves, cbloom,
                         doc_hash, cshadow_host, slot_chain.empty() ? nullptr : &slot_chain, sptr);
         }
@@ -3978,6 +3988,7 @@ struct CompiledRuleSet {
     SheetLayerRanks ranks;
     RuleIndex rule_index;
     RegisteredPropMap reg_props;
+    std::shared_ptr<const CustomPropMap> default_root_custom_props;
 };
 
 namespace {
@@ -4020,6 +4031,24 @@ std::shared_ptr<const CompiledRuleSet> get_or_build_compiled(const std::vector<c
     compiled->sigs = std::move(sigs);
     for (size_t i = 1; i < all.size(); ++i) {
         for (const auto& pr : all[i]->properties) compiled->reg_props[pr.name] = pr;
+    }
+    if (!compiled->reg_props.empty()) {
+        auto non_inh = std::make_shared<CustomPropMap::NonInheritingDefaults>();
+        auto root_map = std::make_shared<CustomPropMap>();
+        for (const auto& [name, pr] : compiled->reg_props) {
+            if (!pr.inherits) {
+                non_inh->emplace(name, std::pair<std::string, std::string>{name, pr.initial_value});
+            }
+        }
+        if (!non_inh->empty()) root_map->non_inheriting_defaults = std::move(non_inh);
+        for (const auto& [name, pr] : compiled->reg_props) {
+            if (pr.inherits && !pr.initial_value.empty()) {
+                root_map->set_local(name, pr.initial_value);
+            }
+        }
+        if (root_map->non_inheriting_defaults || !root_map->local.empty() || root_map->large) {
+            compiled->default_root_custom_props = std::move(root_map);
+        }
     }
     compiled->ranks = build_layer_ranks(all, 1);
     compiled->rule_index = build_rule_index(all);
@@ -4127,7 +4156,7 @@ StyleMap compute_styles(const Document& doc, const std::vector<Stylesheet>& auth
     std::vector<CounterSave> root_saves;
     if (doc.root) {
         compute_rec(doc.root.get(), nullptr, 16.0f, all, compiled->ranks, compiled->rule_index,
-                    compiled->reg_props, scratch, out, env, shadow_cache, shadow_rule_cache,
+                    compiled->reg_props, compiled->default_root_custom_props, scratch, out, env, shadow_cache, shadow_rule_cache,
                     host_sheets, counters, root_saves, 0ull, doc.url_hash);
     }
     return out;
@@ -4222,7 +4251,7 @@ bool compute_styles_subtree_impl(const Document& doc, const Node* subtree_root,
         for (const Stylesheet* ss : own_shadow) scoped.push_back(ss);
         const ShadowCompiled& sc = get_or_build_shadow_compiled(scoped, shadow_rule_cache);
         compute_rec(subtree_root, parent_st, root_font, scoped, sc.ranks, sc.index,
-                    compiled->reg_props, scratch, styles, env, shadow_cache, shadow_rule_cache,
+                    compiled->reg_props, compiled->default_root_custom_props, scratch, styles, env, shadow_cache, shadow_rule_cache,
                     host_sheets, counters, saves, anc_bloom, doc.url_hash, enclosing_shadow_host, nullptr, nullptr);
         return false;
     }
@@ -4253,7 +4282,7 @@ bool compute_styles_subtree_impl(const Document& doc, const Node* subtree_root,
     }
 
     compute_rec(subtree_root, parent_st, root_font, all, compiled->ranks, compiled->rule_index,
-                compiled->reg_props, scratch, styles, env, shadow_cache, shadow_rule_cache,
+                compiled->reg_props, compiled->default_root_custom_props, scratch, styles, env, shadow_cache, shadow_rule_cache,
                 host_sheets, counters, saves, anc_bloom, doc.url_hash, nullptr, nullptr, sptr);
     return false;
 }
@@ -4297,6 +4326,104 @@ void update_styles(Document& doc, const std::vector<Stylesheet>& author_sheets,
     }
     doc.has_subtree_dirty_style = false;
     if (out_dirty_roots) *out_dirty_roots = std::move(dirty_roots);
+}
+
+const CustomPropMap::Entry* CustomPropMap::find_local(std::string_view key) const noexcept {
+    if (large) {
+        auto it = large->find(key);
+        return (it != large->end()) ? &it->second : nullptr;
+    }
+    for (const auto& e : local) {
+        if (e.kv.first == key) return &e;
+    }
+    return nullptr;
+}
+
+CustomPropMap::Entry* CustomPropMap::find_local_mut(std::string_view key) noexcept {
+    if (large) {
+        auto it = large->find(key);
+        return (it != large->end()) ? &it->second : nullptr;
+    }
+    for (auto& e : local) {
+        if (e.kv.first == key) return &e;
+    }
+    return nullptr;
+}
+
+const std::pair<std::string, std::string>* CustomPropMap::lookup_pair(std::string_view key) const noexcept {
+    if (non_inheriting_defaults) {
+        auto nit = non_inheriting_defaults->find(key);
+        if (nit != non_inheriting_defaults->end()) {
+            if (has_non_inheriting_local) {
+                if (const Entry* e = find_local(key)) {
+                    return e->removed ? nullptr : &e->kv;
+                }
+            }
+            return nit->second.second.empty() ? nullptr : &nit->second;
+        }
+    }
+    for (const CustomPropMap* cur = this; cur; cur = cur->parent.get()) {
+        if (const Entry* e = cur->find_local(key)) {
+            return e->removed ? nullptr : &e->kv;
+        }
+    }
+    return nullptr;
+}
+
+void CustomPropMap::set_local(std::string_view key, std::string_view value) {
+    if (non_inheriting_defaults && non_inheriting_defaults->find(key) != non_inheriting_defaults->end()) {
+        has_non_inheriting_local = true;
+    }
+    if (Entry* e = find_local_mut(key)) {
+        e->kv.second.assign(value.data(), value.size());
+        e->removed = false;
+        return;
+    }
+    if (!large && local.size() >= kPromoteThreshold) {
+        large = std::make_unique<LargeTable>();
+        large->reserve(local.size() * 2 + 8);
+        for (auto& e : local) {
+            std::string k = e.kv.first;
+            large->emplace(std::move(k), std::move(e));
+        }
+        local.clear();
+        local.shrink_to_fit();
+    }
+    if (large) {
+        std::string k(key);
+        Entry ent{{k, std::string(value)}, false};
+        large->emplace(std::move(k), std::move(ent));
+    } else {
+        local.push_back({{std::string(key), std::string(value)}, false});
+    }
+}
+
+void CustomPropMap::erase_local(std::string_view key) {
+    if (non_inheriting_defaults && non_inheriting_defaults->find(key) != non_inheriting_defaults->end()) {
+        has_non_inheriting_local = true;
+    }
+    if (Entry* e = find_local_mut(key)) {
+        e->kv.second.clear();
+        e->removed = true;
+        return;
+    }
+    if (!large && local.size() >= kPromoteThreshold) {
+        large = std::make_unique<LargeTable>();
+        large->reserve(local.size() * 2 + 8);
+        for (auto& e : local) {
+            std::string k = e.kv.first;
+            large->emplace(std::move(k), std::move(e));
+        }
+        local.clear();
+        local.shrink_to_fit();
+    }
+    if (large) {
+        std::string k(key);
+        Entry ent{{k, {}}, true};
+        large->emplace(std::move(k), std::move(ent));
+    } else {
+        local.push_back({{std::string(key), {}}, true});
+    }
 }
 
 } // namespace brwsr

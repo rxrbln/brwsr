@@ -4,6 +4,7 @@
 
 #include "gfx/sw_raster.h"
 #include "abi/utf8.h"
+#include "gfx/svg.h"
 
 #include <algorithm>
 #include <array>
@@ -1004,9 +1005,15 @@ void render_cmds_span(const DrawCmd* cmds, size_t count, FontEngine& fonts,
     clips.reserve(16);
     clips.push_back(initial_clip.intersect({0, 0, w, h}));
     clip_has_rc.push_back(false);
+    int culled_clip_depth = 0;
 
     for (size_t idx = 0; idx < count; ++idx) {
         const auto& orig = cmds[idx];
+        if (culled_clip_depth > 0) {
+            if (orig.op == DrawOp::PushClip) ++culled_clip_depth;
+            else if (orig.op == DrawOp::PopClip) --culled_clip_depth;
+            continue;
+        }
         const IClip& c = clips.back();
 
         if (orig.op == DrawOp::PushTransform) {
@@ -1229,7 +1236,12 @@ void render_cmds_span(const DrawCmd* cmds, size_t count, FontEngine& fonts,
                      static_cast<int>(std::floor(sr.y)),
                      static_cast<int>(std::ceil(sr.x + sr.w)),
                      static_cast<int>(std::ceil(sr.y + sr.h))};
-            clips.push_back(c.intersect(nc));
+            IClip next_c = c.intersect(nc);
+            if (next_c.empty()) {
+                culled_clip_depth = 1;
+                break;
+            }
+            clips.push_back(next_c);
             if (orig.clip_geo) {
                 RClip rc;
                 rc.shape = orig.clip_geo->shape;
@@ -1308,6 +1320,9 @@ void render_cmds_span(const DrawCmd* cmds, size_t count, FontEngine& fonts,
         case DrawOp::Image: {
             if (c.empty()) break;
             if (sr.y + sr.h <= static_cast<float>(c.y0) || sr.y >= static_cast<float>(c.y1)) break;
+            if (orig.image && !orig.image->valid() && orig.image->deferred_svg) {
+                materialize_deferred_svg(*orig.image, &fonts);
+            }
             draw_image(fb, w, c, rclips, orig, sr, srad);
             break;
         }
@@ -1401,7 +1416,9 @@ void SoftwareRenderer::render_tiled(TileCache& cache, const DisplayList& dl, Fon
 
     if (page_h > 0) {
         const float vis_css_h = static_cast<float>(page_h) / zoom;
-        const int overscan_budget = (std::fabs(zoom - tscale) > 0.01f) ? 0 : 1;
+        const bool is_first_paint_top = (vt.scroll_y <= 0.5f && cache.tile_count() == 0 &&
+                                         vis_css_h * tscale > static_cast<float>(TileCache::kTileHeight));
+        const int overscan_budget = (std::fabs(zoom - tscale) > 0.01f || is_first_paint_top) ? 0 : 1;
         cache.prepare(dl, fonts, tile_w, vt.scroll_y, vis_css_h, vt.scroll_dir, overscan_budget, tscale);
 
         const bool fast_1to1 = (tile_w == _w &&

@@ -962,6 +962,16 @@ void parse_style_block(std::string_view sel_text, std::string_view decl_text,
                        Stylesheet& sheet, uint32_t& order, const MediaEnv& env, int depth,
                        const std::string& cur_layer, const std::vector<ScopeCondition>& cur_scopes) {
     if (depth > 8) return;
+    std::string sel_clean_buf;
+    if (sel_text.find("/*") != std::string_view::npos) {
+        sel_clean_buf = strip_comments(sel_text);
+        sel_text = sel_clean_buf;
+    }
+    std::string decl_clean_buf;
+    if (decl_text.find("/*") != std::string_view::npos) {
+        decl_clean_buf = strip_comments(decl_text);
+        decl_text = decl_clean_buf;
+    }
     std::string flat_decls_buf;
     std::string_view flat_decls_view = decl_text;
     std::vector<std::pair<std::string, std::string>> nested_rules;
@@ -1026,7 +1036,7 @@ void parse_style_block(std::string_view sel_text, std::string_view decl_text,
     } else {
         rule.selectors = parse_selector_list_uncached(sel_text);
     }
-    rule.declarations = parse_inline_style(flat_decls_view);
+    rule.declarations = parse_inline_style(flat_decls_view, /*drop_unknown=*/true);
     rule.order = order++;
     rule.layer = cur_layer;
     rule.scopes = cur_scopes;
@@ -1043,7 +1053,16 @@ void parse_rules_into(std::string_view s, Stylesheet& sheet, uint32_t& order, co
     if (depth > 8) return;
     size_t i = 0, n = s.size();
     while (i < n) {
-        while (i < n && (is_ascii_space(s[i]) || s[i] == ';')) ++i;
+        while (i < n) {
+            if (is_ascii_space(s[i]) || s[i] == ';') { ++i; continue; }
+            if (i + 1 < n && s[i] == '/' && s[i + 1] == '*') {
+                i += 2;
+                while (i + 1 < n && !(s[i] == '*' && s[i + 1] == '/')) ++i;
+                i = (i + 1 < n) ? (i + 2) : n;
+                continue;
+            }
+            break;
+        }
         if (i >= n) break;
 
         if (s[i] == '@') {
@@ -1054,11 +1073,22 @@ void parse_rules_into(std::string_view s, Stylesheet& sheet, uint32_t& order, co
                 if (q) { if (c == '\\' && i + 1 < n) ++i; else if (c == q) q = 0; }
                 else if (c == '\\' && i + 1 < n) ++i;
                 else if (c == '"' || c == '\'') q = c;
+                else if (c == '/' && i + 1 < n && s[i + 1] == '*') {
+                    i += 2;
+                    while (i + 1 < n && !(s[i] == '*' && s[i + 1] == '/')) ++i;
+                    i = (i + 1 < n) ? (i + 2) : n;
+                    continue;
+                }
                 else if (c == '{' || c == ';') break;
                 ++i;
             }
             if (i >= n) break;
+            std::string prelude_clean_buf;
             std::string_view prelude = trim_view(s.substr(start, i - start));
+            if (prelude.find("/*") != std::string_view::npos) {
+                prelude_clean_buf = strip_comments(prelude);
+                prelude = trim_view(prelude_clean_buf);
+            }
             if (s[i] == ';') {
                 ++i;
                 // CSS Cascade L5: `@layer a, b, c;` statement declaration
@@ -1089,6 +1119,11 @@ void parse_rules_into(std::string_view s, Stylesheet& sheet, uint32_t& order, co
                 if (q) { if (c == '\\' && i < n) ++i; else if (c == q) q = 0; }
                 else if (c == '\\' && i < n) ++i;
                 else if (c == '"' || c == '\'') q = c;
+                else if (c == '/' && i < n && s[i] == '*') {
+                    ++i;
+                    while (i + 1 < n && !(s[i] == '*' && s[i + 1] == '/')) ++i;
+                    i = (i + 1 < n) ? (i + 2) : n;
+                }
                 else if (c == '{') ++bd;
                 else if (c == '}') --bd;
             }
@@ -1177,7 +1212,7 @@ void parse_rules_into(std::string_view s, Stylesheet& sheet, uint32_t& order, co
                             ++kp;
                         }
                         std::string_view kdecl = body.substr(kb, (kp > kb ? kp - kb - 1 : 0));
-                        auto decls = parse_inline_style(kdecl);
+                        auto decls = parse_inline_style(kdecl, /*drop_unknown=*/true);
                         size_t sp = 0;
                         while (sp < sel.size()) {
                             size_t comma = sel.find(',', sp);
@@ -1253,6 +1288,12 @@ void parse_rules_into(std::string_view s, Stylesheet& sheet, uint32_t& order, co
             if (q) { if (c == '\\' && i + 1 < n) ++i; else if (c == q) q = 0; }
             else if (c == '\\' && i + 1 < n) ++i;
             else if (c == '"' || c == '\'') q = c;
+            else if (c == '/' && i + 1 < n && s[i + 1] == '*') {
+                i += 2;
+                while (i + 1 < n && !(s[i] == '*' && s[i + 1] == '/')) ++i;
+                i = (i + 1 < n) ? (i + 2) : n;
+                continue;
+            }
             else if (c == '{' || c == '}') break;
             ++i;
         }
@@ -1264,9 +1305,14 @@ void parse_rules_into(std::string_view s, Stylesheet& sheet, uint32_t& order, co
         q = 0;
         while (i < n && bd > 0) {
             char c = s[i++];
-            if (q) { if (c == '\\' && i + 1 < n) ++i; else if (c == q) q = 0; }
+            if (q) { if (c == '\\' && i < n) ++i; else if (c == q) q = 0; }
             else if (c == '\\' && i < n) ++i;
             else if (c == '"' || c == '\'') q = c;
+            else if (c == '/' && i < n && s[i] == '*') {
+                ++i;
+                while (i + 1 < n && !(s[i] == '*' && s[i + 1] == '/')) ++i;
+                i = (i + 1 < n) ? (i + 2) : n;
+            }
             else if (c == '{') ++bd;
             else if (c == '}') --bd;
         }
@@ -1291,7 +1337,7 @@ bool match_simple(const Node* node, const SimpleSelector& ss, PseudoElement expe
         if (!node->has_class(cls)) return false;
 
     for (const auto& am : ss.attrs) {
-        const std::string* aval = node->find_attr(am.name);
+        const std::string* aval = node->find_attr_lower(am.name);
         if (!aval) return false;
         if (am.op == AttrMatcher::Op::Exists) continue;
         std::string_view val = *aval;
@@ -1428,27 +1474,27 @@ bool match_simple(const Node* node, const SimpleSelector& ss, PseudoElement expe
             break;
         case ParsedPseudo::Kind::PlaceholderShown:
             if ((node->tag != "input" && node->tag != "textarea") ||
-                !node->has_attr("placeholder") || !node->get_control_value().empty()) return false;
+                !node->has_attr_lower("placeholder") || !node->get_control_value().empty()) return false;
             break;
         case ParsedPseudo::Kind::Required:
-            if (!node->has_attr("required")) return false;
+            if (!node->has_attr_lower("required")) return false;
             break;
         case ParsedPseudo::Kind::Optional:
-            if (node->has_attr("required")) return false;
+            if (node->has_attr_lower("required")) return false;
             break;
         case ParsedPseudo::Kind::ReadOnly: {
             const std::string* ce = nullptr;
             bool editable = (node->tag == "input" || node->tag == "textarea")
-                ? (!node->has_attr("readonly") && !node->has_attr("disabled"))
-                : ((ce = node->find_attr("contenteditable")) != nullptr && !ascii_ieq(*ce, "false"));
+                ? (!node->has_attr_lower("readonly") && !node->has_attr_lower("disabled"))
+                : ((ce = node->find_attr_lower("contenteditable")) != nullptr && !ascii_ieq(*ce, "false"));
             if (editable) return false;
             break;
         }
         case ParsedPseudo::Kind::ReadWrite: {
             const std::string* ce = nullptr;
             bool editable = (node->tag == "input" || node->tag == "textarea")
-                ? (!node->has_attr("readonly") && !node->has_attr("disabled"))
-                : ((ce = node->find_attr("contenteditable")) != nullptr && !ascii_ieq(*ce, "false"));
+                ? (!node->has_attr_lower("readonly") && !node->has_attr_lower("disabled"))
+                : ((ce = node->find_attr_lower("contenteditable")) != nullptr && !ascii_ieq(*ce, "false"));
             if (!editable) return false;
             break;
         }
@@ -1456,24 +1502,24 @@ bool match_simple(const Node* node, const SimpleSelector& ss, PseudoElement expe
             if (doc_hash.empty() || node->id_attr() != doc_hash) return false;
             break;
         case ParsedPseudo::Kind::Indeterminate:
-            if (!node->has_attr("indeterminate")) return false;
+            if (!node->has_attr_lower("indeterminate")) return false;
             break;
         case ParsedPseudo::Kind::Default:
-            if (!(node->has_attr("checked") || node->has_attr("selected"))) return false;
+            if (!(node->has_attr_lower("checked") || node->has_attr_lower("selected"))) return false;
             break;
         case ParsedPseudo::Kind::Link:
-            if (node->tag != "a" || !node->has_attr("href")) return false;
+            if (node->tag != "a" || !node->has_attr_lower("href")) return false;
             break;
         case ParsedPseudo::Kind::Visited:
             return false;
         case ParsedPseudo::Kind::Checked:
-            if (!(node->is_checked() || (node->tag == "option" && node->has_attr("selected")))) return false;
+            if (!(node->is_checked() || (node->tag == "option" && node->has_attr_lower("selected")))) return false;
             break;
         case ParsedPseudo::Kind::Disabled:
-            if (!node->has_attr("disabled")) return false;
+            if (!node->has_attr_lower("disabled")) return false;
             break;
         case ParsedPseudo::Kind::Enabled:
-            if (node->has_attr("disabled")) return false;
+            if (node->has_attr_lower("disabled")) return false;
             break;
         case ParsedPseudo::Kind::Defined:
             if (node->tag.find('-') != std::string::npos && !node->custom_defined) return false;
@@ -1502,7 +1548,7 @@ bool match_simple(const Node* node, const SimpleSelector& ss, PseudoElement expe
             bool is_rtl = false;
             for (const Node* cur = node; cur; cur = cur->parent) {
                 if (cur->is_element()) {
-                    if (const std::string* dv = cur->find_attr("dir")) {
+                    if (const std::string* dv = cur->find_attr_lower("dir")) {
                         is_rtl = ascii_ieq(*dv, "rtl");
                         break;
                     }
@@ -1518,7 +1564,7 @@ bool match_simple(const Node* node, const SimpleSelector& ss, PseudoElement expe
             std::string_view doc_lang = "en";
             for (const Node* cur = node; cur; cur = cur->parent) {
                 if (cur->is_element()) {
-                    if (const std::string* lv = cur->find_attr("lang")) {
+                    if (const std::string* lv = cur->find_attr_lower("lang")) {
                         std::string_view tv = trim_view(*lv);
                         if (!tv.empty()) { doc_lang = tv; break; }
                     }
@@ -2014,6 +2060,7 @@ PropId lookup_prop_id(std::string_view p) {
         if (p == "flex-basis") return PropId::FlexBasis;
         if (p == "float") return PropId::Float;
         if (p == "fill") return PropId::Fill;
+        if (p == "fill-opacity" || p == "fill-rule") return PropId::SvgStyle;
         if (p == "filter") return PropId::Filter;
         return PropId::Unknown;
     case 'g':
@@ -2119,6 +2166,12 @@ PropId lookup_prop_id(std::string_view p) {
         if (p == "right") return PropId::Right;
         if (p == "row-gap") return PropId::RowGap;
         return PropId::Unknown;
+    case 's':
+        if (p == "stroke" || p == "stroke-width" || p == "stroke-opacity" ||
+            p == "stroke-linecap" || p == "stroke-linejoin" ||
+            p == "stroke-dasharray" || p == "stroke-dashoffset" ||
+            p == "stop-color" || p == "stop-opacity") return PropId::SvgStyle;
+        return PropId::Unknown;
     case 't':
         if (p == "top") return PropId::Top;
         if (p == "text-align") return PropId::TextAlign;
@@ -2154,7 +2207,16 @@ PropId lookup_prop_id(std::string_view p) {
 }
 
 std::vector<Declaration> parse_inline_style(std::string_view decls) {
+    return parse_inline_style(decls, false);
+}
+
+std::vector<Declaration> parse_inline_style(std::string_view decls, bool drop_unknown) {
     std::vector<Declaration> out;
+    std::string clean_buf;
+    if (decls.find("/*") != std::string_view::npos) {
+        clean_buf = strip_comments(decls);
+        decls = clean_buf;
+    }
     size_t i = 0, n = decls.size();
     while (i < n) {
         size_t semi = i;
@@ -2179,12 +2241,35 @@ std::vector<Declaration> parse_inline_style(std::string_view decls) {
         size_t colon = item.find(':');
         if (colon == std::string_view::npos) continue;
         std::string_view raw_prop = trim_view(item.substr(0, colon));
-        std::string prop;
+        if (raw_prop.empty()) continue;
+
+        PropId pid = PropId::Unknown;
+        char low_buf[64];
+        std::string prop_heap;
+        std::string_view prop_sv;
         if (raw_prop.size() >= 2 && raw_prop[0] == '-' && raw_prop[1] == '-') {
-            prop.assign(raw_prop.data(), raw_prop.size());
+            pid = PropId::Custom;
+            prop_sv = raw_prop;
+        } else if (raw_prop.size() <= sizeof(low_buf)) {
+            bool has_upper = false;
+            for (char c : raw_prop) {
+                if (c >= 'A' && c <= 'Z') { has_upper = true; break; }
+            }
+            if (has_upper) {
+                for (size_t k = 0; k < raw_prop.size(); ++k) low_buf[k] = ascii_lower_char(raw_prop[k]);
+                prop_sv = std::string_view(low_buf, raw_prop.size());
+            } else {
+                prop_sv = raw_prop;
+            }
+            pid = lookup_prop_id(prop_sv);
+            if (drop_unknown && pid == PropId::Unknown) continue;
         } else {
-            prop = ascii_lower(raw_prop);
+            if (drop_unknown) continue;
+            prop_heap = ascii_lower(raw_prop);
+            prop_sv = prop_heap;
+            pid = PropId::Unknown;
         }
+
         std::string_view val = trim_view(item.substr(colon + 1));
         bool imp = false;
         if (val.size() >= 10) {
@@ -2194,9 +2279,8 @@ std::vector<Declaration> parse_inline_style(std::string_view decls) {
                 val = trim_view(val.substr(0, val.size() - 10));
             }
         }
-        if (!prop.empty() && !val.empty()) {
-            PropId pid = lookup_prop_id(prop);
-            out.push_back({std::move(prop), std::string(val), imp, pid});
+        if (!val.empty()) {
+            out.push_back({std::string(prop_sv), std::string(val), imp, pid});
         }
     }
     return out;
@@ -2205,16 +2289,10 @@ std::vector<Declaration> parse_inline_style(std::string_view decls) {
 Stylesheet parse_css(std::string_view css, const MediaEnv& env) {
     Stylesheet sheet;
     sheet.sheet_id = g_next_sheet_id.fetch_add(1, std::memory_order_relaxed);
-    std::string clean_buf;
-    std::string_view clean_view = css;
-    if (css.find("/*") != std::string_view::npos) {
-        clean_buf = strip_comments(css);
-        clean_view = clean_buf;
-    }
     uint32_t order = 0;
     uint32_t anon_layer_id = 0;
     std::vector<ScopeCondition> scopes;
-    parse_rules_into(clean_view, sheet, order, env, 0, {}, anon_layer_id, scopes);
+    parse_rules_into(css, sheet, order, env, 0, {}, anon_layer_id, scopes);
     return sheet;
 }
 

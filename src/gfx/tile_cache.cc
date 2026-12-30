@@ -7,12 +7,14 @@
 #include "core/memory_profile.h"
 #include "core/thread_pool.h"
 #include "gfx/gl_tex_retire.h"
+#include "gfx/svg.h"
 #include "gfx/sw_raster.h"
 
 #include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstring>
+#include <unordered_set>
 
 namespace brwsr {
 
@@ -73,20 +75,60 @@ inline void fnv_mix_bytes(uint64_t& h, const void* data, size_t len) {
 void prewarm_glyphs_for_range(const DisplayList& dl, FontEngine& fonts,
                               float min_y0_css, float max_y1_css, float scale) {
     int xform_depth = 0;
+    int culled_clip_depth = 0;
+    std::unordered_set<uint32_t> seen_metrics;
+    std::unordered_set<uint64_t> seen_glyphs;
+    std::vector<PrewarmGlyphReq> uniq_reqs;
+    uniq_reqs.reserve(128);
+
     for (const auto& cmd : dl.cmds) {
+        if (cmd.op == DrawOp::PushClip) {
+            if (culled_clip_depth > 0) { ++culled_clip_depth; continue; }
+            if (xform_depth == 0 && (cmd.rect.y + cmd.rect.h <= min_y0_css || cmd.rect.y >= max_y1_css)) {
+                culled_clip_depth = 1;
+                continue;
+            }
+            continue;
+        }
+        if (cmd.op == DrawOp::PopClip) {
+            if (culled_clip_depth > 0) --culled_clip_depth;
+            continue;
+        }
+        if (culled_clip_depth > 0) continue;
         if (cmd.op == DrawOp::PushTransform) { ++xform_depth; continue; }
         if (cmd.op == DrawOp::PopTransform) { if (xform_depth > 0) --xform_depth; continue; }
+
+        if (cmd.op == DrawOp::Image && cmd.image && cmd.image->deferred_svg && !cmd.image->valid()) {
+            if (xform_depth != 0 || (cmd.rect.y + cmd.rect.h >= min_y0_css && cmd.rect.y <= max_y1_css)) {
+                materialize_deferred_svg(*cmd.image, &fonts);
+            }
+            continue;
+        }
         if (cmd.op != DrawOp::Text || cmd.text.empty()) continue;
         if (xform_depth == 0) {
             const float pad = std::max(8.0f, cmd.font_size * 0.75f) + 8.0f;
             if (cmd.rect.y + cmd.rect.h + pad < min_y0_css || cmd.rect.y - pad > max_y1_css) continue;
         }
         const float fsz = std::max(4.0f, cmd.font_size * scale);
-        (void)fonts.metrics(cmd.font_family, fsz, cmd.font_weight, cmd.font_italic);
+        const bool bold = cmd.font_weight >= 600;
+        const int px = std::clamp(static_cast<int>(std::round(fsz)), 6, 128);
+        const uint32_t mkey = (static_cast<uint32_t>(static_cast<uint8_t>(cmd.font_family)) << 18) |
+                              (static_cast<uint32_t>(bold ? 1u : 0u) << 17) |
+                              (static_cast<uint32_t>(cmd.font_italic ? 1u : 0u) << 16) |
+                              static_cast<uint32_t>(px & 0xFFFF);
+        if (seen_metrics.insert(mkey).second) {
+            (void)fonts.metrics(cmd.font_family, fsz, cmd.font_weight, cmd.font_italic);
+        }
         utf8::decode(cmd.text.data(), cmd.text.size(), [&](uint32_t cp) {
             if (cp == utf8::kInvalid) cp = utf8::kReplacement;
-            (void)fonts.glyph(cp, cmd.font_family, fsz, cmd.font_weight, cmd.font_italic);
+            const uint64_t gkey = (static_cast<uint64_t>(cp) << 24) | static_cast<uint64_t>(mkey);
+            if (seen_glyphs.insert(gkey).second) {
+                uniq_reqs.push_back({cp, cmd.font_family, fsz, cmd.font_weight, cmd.font_italic});
+            }
         });
+    }
+    if (!uniq_reqs.empty()) {
+        fonts.prewarm_glyphs(uniq_reqs);
     }
 }
 
@@ -398,14 +440,24 @@ void TileCache::prepare(const DisplayList& dl, FontEngine& fonts, int tile_w,
     const size_t visible_tiles = static_cast<size_t>(last_tile - first_tile + 1);
     _max_tiles = compute_max_tiles(tile_w, visible_tiles);
 
-    // Protect all already-cached visible tiles (same gen OR matching band hash) before eviction.
+    struct PrecomputedBand {
+        int      th = 0;
+        uint64_t hash = 0;
+        bool     valid = false;
+    };
+    std::vector<PrecomputedBand> vis_bands(visible_tiles);
+
+    // Protect all already-cached visible tiles (same gen OR matching band hash) before eviction,
+    // caching (th, band_hash) so schedule_tile() never scans the DisplayList a second time.
     for (int idx = first_tile; idx <= last_tile; ++idx) {
         if (SurfaceTile* t = find_slot_any_gen(idx, tile_w, sk)) {
             if (t->generation == dl.generation) {
                 t->last_used = _frame_tick;
             } else {
                 const int th = tile_height_for(dl, idx, s);
-                if (t->height == th && t->content_hash == compute_band_hash(dl, idx, th, s)) {
+                const uint64_t bh = compute_band_hash(dl, idx, th, s);
+                vis_bands[static_cast<size_t>(idx - first_tile)] = {th, bh, true};
+                if (t->height == th && t->content_hash == bh) {
                     t->generation = dl.generation;
                     t->last_used = _frame_tick;
                 }
@@ -424,14 +476,14 @@ void TileCache::prepare(const DisplayList& dl, FontEngine& fonts, int tile_w,
     std::vector<RasterJob> jobs;
     jobs.reserve(visible_tiles + static_cast<size_t>(std::max(0, overscan_budget)));
 
-    auto schedule_tile = [&](int idx, uint64_t used_tick) -> bool {
+    auto schedule_tile = [&](int idx, uint64_t used_tick, const PrecomputedBand* pre = nullptr) -> bool {
         if (SurfaceTile* existing = find_tile(idx, dl.generation, tile_w, s)) {
             existing->last_used = used_tick;
             ++_hits;
             return false;
         }
-        const int th = tile_height_for(dl, idx, s);
-        const uint64_t band_hash = compute_band_hash(dl, idx, th, s);
+        const int th = (pre && pre->valid) ? pre->th : tile_height_for(dl, idx, s);
+        const uint64_t band_hash = (pre && pre->valid) ? pre->hash : compute_band_hash(dl, idx, th, s);
         if (SurfaceTile* stale = find_slot_any_gen(idx, tile_w, sk)) {
             if (stale->height == th && stale->content_hash == band_hash) {
                 stale->generation = dl.generation;
@@ -459,7 +511,7 @@ void TileCache::prepare(const DisplayList& dl, FontEngine& fonts, int tile_w,
     };
 
     for (int idx = first_tile; idx <= last_tile; ++idx) {
-        schedule_tile(idx, _frame_tick);
+        schedule_tile(idx, _frame_tick, &vis_bands[static_cast<size_t>(idx - first_tile)]);
     }
 
     if (overscan_budget > 0) {
@@ -479,16 +531,7 @@ void TileCache::prepare(const DisplayList& dl, FontEngine& fonts, int tile_w,
 
     if (jobs.empty()) return;
 
-    if (jobs.size() == 1) {
-        const auto& job = jobs[0];
-        SurfaceTile& slot = _tiles[job.slot_idx];
-        const float origin_y_css = static_cast<float>(job.tile_index * kTileHeight) / s;
-        SoftwareRenderer::render_band(dl, fonts, slot.rgba.data(), tile_w, job.tile_h, origin_y_css, s);
-        return;
-    }
-
-    // Pre-warm glyphs needed for all dirty bands on the calling thread so parallel workers
-    // only perform read-only glyph lookups with zero contention or cache mutation.
+    // Deduplicate & parallel-prewarm missing glyphs (and materialize any deferred SVGs) across all dirty bands.
     float min_y0_css = static_cast<float>(jobs[0].tile_index * kTileHeight) / s;
     float max_y1_css = static_cast<float>(jobs[0].tile_index * kTileHeight + jobs[0].tile_h) / s;
     for (size_t i = 1; i < jobs.size(); ++i) {
@@ -498,6 +541,14 @@ void TileCache::prepare(const DisplayList& dl, FontEngine& fonts, int tile_w,
         max_y1_css = std::max(max_y1_css, y1c);
     }
     prewarm_glyphs_for_range(dl, fonts, min_y0_css, max_y1_css, s);
+
+    if (jobs.size() == 1) {
+        const auto& job = jobs[0];
+        SurfaceTile& slot = _tiles[job.slot_idx];
+        const float origin_y_css = static_cast<float>(job.tile_index * kTileHeight) / s;
+        SoftwareRenderer::render_band(dl, fonts, slot.rgba.data(), tile_w, job.tile_h, origin_y_css, s);
+        return;
+    }
 
     global_thread_pool().parallel_for(jobs.size(), [&](size_t j) {
         const auto& job = jobs[j];

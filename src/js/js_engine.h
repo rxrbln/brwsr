@@ -61,6 +61,7 @@ struct DomInputEvent {
 class JsEngine {
 public:
     using ModuleFetcher = std::function<bool(std::string_view url, std::string& out_code)>;
+    using ModuleBatchPrefetcher = std::function<void(const std::vector<std::string>&)>;
     using HttpFetcher = std::function<bool(const JsHttpRequest& req, JsHttpResponse& out_res)>;
     using FocusHandler = std::function<void(Node* target)>;
     using SubmitHandler = std::function<void(Node* form, Node* submitter)>;
@@ -89,6 +90,8 @@ public:
     JsEngine& operator=(const JsEngine&) = delete;
 
     void set_module_fetcher(ModuleFetcher fn);
+    void set_module_batch_prefetcher(ModuleBatchPrefetcher fn);
+    void set_bootstrap_gc_mode(bool on);
     void set_http_fetcher(HttpFetcher fn);
     void set_focus_handler(FocusHandler fn);
     void set_submit_handler(SubmitHandler fn);

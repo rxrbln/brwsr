@@ -37,6 +37,7 @@ struct AttrMatcher {
 enum class PropId : uint16_t {
     Unknown = 0,
     Custom,
+    SvgStyle,
     Display,
     Position,
     Float,
@@ -445,6 +446,7 @@ bool eval_media_query(std::string_view mq, float viewport_w, float viewport_h);
 Stylesheet parse_css(std::string_view css, const MediaEnv& env);
 Stylesheet parse_css(std::string_view css, float viewport_w = 1280.0f, float viewport_h = 800.0f);
 std::vector<Declaration> parse_inline_style(std::string_view decls);
+std::vector<Declaration> parse_inline_style(std::string_view decls, bool drop_unknown);
 std::vector<ComplexSelector> parse_selector_list(std::string_view input);
 
 bool matches_selector(const Node* node, const ComplexSelector& sel, std::string_view doc_hash = {});

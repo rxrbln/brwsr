@@ -1,0 +1,234 @@
+# brwsr Real-World Website Test Suite (201 sites: 100 Core/Tech/News + 101 Everyday Consumer)
+# Format: <id_name> <url>
+# All 201 sites are distinct from the original 37-site coverage suite.
+
+# --- Reference, Knowledge & Search (10) ---
+001_wikipedia https://www.wikipedia.org/
+002_en_wiki_linux https://en.wikipedia.org/wiki/Linux_kernel
+003_wikidata https://www.wikidata.org/
+004_archive_org https://archive.org/
+005_duckduckgo https://duckduckgo.com/
+006_bing https://www.bing.com/
+007_yahoo https://www.yahoo.com/
+008_ecosia https://www.ecosia.org/
+009_wolframalpha https://www.wolframalpha.com/
+010_britannica https://www.britannica.com/
+
+# --- Developer, Docs, Open Source & Tech (18) ---
+011_stackoverflow https://stackoverflow.com/
+012_mdn https://developer.mozilla.org/en-US/
+013_hackernews https://news.ycombinator.com/
+014_kernel_org https://www.kernel.org/
+015_lwn https://lwn.net/
+016_phoronix https://www.phoronix.com/
+017_arstechnica https://arstechnica.com/
+018_theverge https://www.theverge.com/
+019_techcrunch https://techcrunch.com/
+020_wired https://www.wired.com/
+021_npmjs https://www.npmjs.com/
+022_pypi https://pypi.org/
+023_crates_io https://crates.io/
+024_rust_lang https://www.rust-lang.org/
+025_go_dev https://go.dev/
+026_python_org https://www.python.org/
+027_debian https://www.debian.org/
+028_archlinux https://archlinux.org/
+
+# --- Global & European News / Media (16) ---
+029_bbc https://www.bbc.com/
+030_theguardian https://www.theguardian.com/
+031_nytimes https://www.nytimes.com/
+032_reuters https://www.reuters.com/
+033_apnews https://apnews.com/
+034_spiegel https://www.spiegel.de/
+035_zeit https://www.zeit.de/
+036_faz https://www.faz.net/
+037_sueddeutsche https://www.sueddeutsche.de/
+038_golem https://www.golem.de/
+039_dw https://www.dw.com/
+040_lemonde https://www.lemonde.fr/
+041_elpais https://elpais.com/
+042_aljazeera https://www.aljazeera.com/
+043_npr https://www.npr.org/
+044_bloomberg https://www.bloomberg.com/
+
+# --- E-Commerce, Retail & Marketplaces (12) ---
+045_amazon https://www.amazon.com/
+046_ikea https://www.ikea.com/
+047_walmart https://www.walmart.com/
+048_etsy https://www.etsy.com/
+049_booking https://www.booking.com/
+050_expedia https://www.expedia.com/
+051_zalando https://www.zalando.de/
+052_nike https://www.nike.com/
+053_adidas https://www.adidas.com/
+054_thomann https://www.thomann.de/
+055_aliexpress https://www.aliexpress.com/
+056_shopify https://www.shopify.com/
+
+# --- Social, Video, Music & Entertainment (12) ---
+057_imdb https://www.imdb.com/
+058_rottentomatoes https://www.rottentomatoes.com/
+059_spotify https://www.spotify.com/
+060_soundcloud https://soundcloud.com/
+061_vimeo https://vimeo.com/
+062_dailymotion https://www.dailymotion.com/
+063_pinterest https://www.pinterest.com/
+064_tumblr https://www.tumblr.com/
+065_bsky https://bsky.app/
+066_linkedin https://www.linkedin.com/
+067_medium https://medium.com/
+068_substack https://substack.com/
+
+# --- Cloud, SaaS, Productivity & AI (12) ---
+069_cloudflare https://www.cloudflare.com/
+070_aws https://aws.amazon.com/
+071_vercel https://vercel.com/
+072_netlify https://www.netlify.com/
+073_notion https://www.notion.so/
+074_dropbox https://www.dropbox.com/
+075_slack https://slack.com/
+076_zoom https://zoom.us/
+077_atlassian https://www.atlassian.com/
+078_stripe https://stripe.com/
+079_huggingface https://huggingface.co/
+080_openai https://openai.com/
+
+# --- Hardware, Automotive, Travel & Finance (10) ---
+081_nvidia https://www.nvidia.com/
+082_amd https://www.amd.com/
+083_intel https://www.intel.com/
+084_samsung https://www.samsung.com/
+085_sony https://www.sony.com/
+086_tesla https://www.tesla.com/
+087_bmw https://www.bmw.com/
+088_bahn https://www.bahn.de/
+089_lufthansa https://www.lufthansa.com/
+090_yahoo_finance https://finance.yahoo.com/
+
+# --- Science, Maps, Weather, Culture, Sports & Standards (10) ---
+091_openstreetmap https://www.openstreetmap.org/
+092_nasa https://www.nasa.gov/
+093_esa https://www.esa.int/
+094_cern https://home.cern/
+095_w3c https://www.w3.org/
+096_mozilla https://www.mozilla.org/
+097_espn https://www.espn.com/
+098_weather https://www.weather.com/
+099_ted https://www.ted.com/
+100_khanacademy https://www.khanacademy.org/
+
+# --- Everyday Consumer: Streaming, Video, Music & Gaming (16) ---
+101_netflix https://www.netflix.com/
+102_disneyplus https://www.disneyplus.com/
+103_max https://www.max.com/
+104_hulu https://www.hulu.com/
+105_crunchyroll https://www.crunchyroll.com/
+106_tiktok https://www.tiktok.com/
+107_kick https://kick.com/
+108_steam https://store.steampowered.com/
+109_epicgames https://store.epicgames.com/
+110_roblox https://www.roblox.com/
+111_ign https://www.ign.com/
+112_chess https://www.chess.com/
+113_bandcamp https://bandcamp.com/
+114_genius https://genius.com/
+115_audible https://www.audible.com/
+116_letterboxd https://letterboxd.com/
+
+# --- Everyday Consumer: Social, Messaging, Communities & Creative (14) ---
+117_whatsapp https://web.whatsapp.com/
+118_telegram https://web.telegram.org/
+119_snapchat https://www.snapchat.com/
+120_threads https://www.threads.net/
+121_quora https://www.quora.com/
+122_goodreads https://www.goodreads.com/
+123_imgur https://imgur.com/
+124_9gag https://9gag.com/
+125_flickr https://www.flickr.com/
+126_deviantart https://www.deviantart.com/
+127_behance https://www.behance.net/
+128_dribbble https://dribbble.com/
+129_patreon https://www.patreon.com/
+130_kickstarter https://www.kickstarter.com/
+
+# --- Everyday Consumer: Shopping, Deals, Classifieds & Local (20) ---
+131_target https://www.target.com/
+132_bestbuy https://www.bestbuy.com/
+133_costco https://www.costco.com/
+134_homedepot https://www.homedepot.com/
+135_wayfair https://www.wayfair.com/
+136_shein https://www.shein.com/
+137_temu https://www.temu.com/
+138_otto https://www.otto.de/
+139_mediamarkt https://www.mediamarkt.de/
+140_idealo https://www.idealo.de/
+141_geizhals https://geizhals.de/
+142_kleinanzeigen https://www.kleinanzeigen.de/
+143_mercadolibre https://www.mercadolibre.com/
+144_rakuten https://www.rakuten.co.jp/
+145_yelp https://www.yelp.com/
+146_tripadvisor https://www.tripadvisor.com/
+147_zillow https://www.zillow.com/
+148_immoscout24 https://www.immobilienscout24.de/
+149_mobile_de https://www.mobile.de/
+150_doordash https://www.doordash.com/
+
+# --- Everyday Consumer: Email, Productivity, Design & Learning (14) ---
+151_outlook https://outlook.live.com/
+152_icloud https://www.icloud.com/
+153_proton https://proton.me/
+154_canva https://www.canva.com/
+155_miro https://miro.com/
+156_trello https://trello.com/
+157_deepl https://www.deepl.com/
+158_gtranslate https://translate.google.com/
+159_duolingo https://www.duolingo.com/
+160_coursera https://www.coursera.org/
+161_udemy https://www.udemy.com/
+162_quizlet https://quizlet.com/
+163_grammarly https://www.grammarly.com/
+164_ao3 https://archiveofourown.org/
+
+# --- Everyday Consumer: Finance, Crypto & Jobs (12) ---
+165_wise https://wise.com/
+166_revolut https://www.revolut.com/
+167_chase https://www.chase.com/
+168_sparkasse https://www.sparkasse.de/
+169_coinbase https://www.coinbase.com/
+170_coinmarketcap https://coinmarketcap.com/
+171_tradingview https://www.tradingview.com/
+172_investing https://www.investing.com/
+173_indeed https://www.indeed.com/
+174_glassdoor https://www.glassdoor.com/
+175_stepstone https://www.stepstone.de/
+176_fiverr https://www.fiverr.com/
+
+# --- Everyday Consumer: Travel, Weather, Health, Sports & Food (12) ---
+177_skyscanner https://www.skyscanner.net/
+178_kayak https://www.kayak.com/
+179_hotels https://www.hotels.com/
+180_uber https://www.uber.com/
+181_flixbus https://www.flixbus.com/
+182_flightradar24 https://www.flightradar24.com/
+183_accuweather https://www.accuweather.com/
+184_windy https://www.windy.com/
+185_webmd https://www.webmd.com/
+186_mayoclinic https://www.mayoclinic.org/
+187_transfermarkt https://www.transfermarkt.com/
+188_allrecipes https://www.allrecipes.com/
+
+# --- Everyday Consumer: Everyday News, Portals & Reviews (12) ---
+189_bild https://www.bild.de/
+190_tonline https://www.t-online.de/
+191_web_de https://web.de/
+192_gmx https://www.gmx.net/
+193_dailymail https://www.dailymail.co.uk/
+194_forbes https://www.forbes.com/
+195_businessinsider https://www.businessinsider.com/
+196_washpost https://www.washingtonpost.com/
+197_usatoday https://www.usatoday.com/
+198_cnet https://www.cnet.com/
+199_gsmarena https://www.gsmarena.com/
+200_rtings https://www.rtings.com/
+201_onlyfans https://onlyfans.com/

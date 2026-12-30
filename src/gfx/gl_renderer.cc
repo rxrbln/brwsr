@@ -6,6 +6,7 @@
 #include "abi/utf8.h"
 #include "gfx/gl_gpu_accel.h"
 #include "gfx/gl_tex_retire.h"
+#include "gfx/svg.h"
 
 #include <algorithm>
 #include <array>
@@ -767,6 +768,7 @@ struct GlRenderer::Impl {
         e.adv = g.advance;
 
         if (g.width > 0 && g.height > 0 && g.width < kAtlasSize - 2 && g.height < kAtlasSize - 2) {
+            if (atlas_pixels.empty()) reset_atlas();
             if (pen_x + g.width + 1 >= kAtlasSize) {
                 pen_x = 1;
                 pen_y += row_h + 1;
@@ -810,8 +812,15 @@ struct GlRenderer::Impl {
     }
 
     void flush_atlas() {
-        if (!atlas_dirty) return;
-        glBindTexture(GL_TEXTURE_2D, atlas_tex);
+        if (!atlas_dirty || atlas_pixels.empty()) return;
+        if (atlas_tex == 0) {
+            glGenTextures(1, &atlas_tex);
+            glBindTexture(GL_TEXTURE_2D, atlas_tex);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+        } else {
+            glBindTexture(GL_TEXTURE_2D, atlas_tex);
+        }
         if (atlas_r8) {
             const bool use_r8 = (gpu_accel.glsl_version() >= 130);
             const GLint ifmt = use_r8 ? 0x8229 /* GL_R8 */ : 0x1909 /* GL_LUMINANCE */;
@@ -1037,7 +1046,7 @@ struct GlRenderer::Impl {
         glClear(GL_COLOR_BUFFER_BIT);
 
         if (gpu_accel.available()) {
-            gpu_accel.begin_frame(vw, vh);
+            gpu_accel.begin_frame(vw, vh, false);
             return;
         }
 
@@ -1514,6 +1523,7 @@ struct GlRenderer::Impl {
                     if (atlas_dirty) {
                         batch.flush();
                         flush_atlas();
+                        batch.set_tex(atlas_tex);
                     }
                     if (e.w > 0 && e.h > 0) {
                         float gx = std::round(pen_x) + static_cast<float>(e.bx);
@@ -1540,7 +1550,11 @@ struct GlRenderer::Impl {
                 if (clip.empty()) break;
                 Rect r{cmd.rect.x, cmd.rect.y + shift_y, cmd.rect.w, cmd.rect.h};
                 if (!rect_visible_y(r, clip)) break;
-                if (!cmd.image || !cmd.image->valid()) break;
+                if (!cmd.image) break;
+                if (!cmd.image->valid() && cmd.image->deferred_svg) {
+                    materialize_deferred_svg(*cmd.image, &fonts);
+                }
+                if (!cmd.image->valid()) break;
                 float u0 = 0.0f, v0 = 0.0f, u1 = 1.0f, v1 = 1.0f;
                 float src_ar = static_cast<float>(cmd.image->width) / static_cast<float>(std::max(1, cmd.image->height));
                 float dst_ar = r.w / std::max(0.001f, r.h);
@@ -1627,14 +1641,9 @@ bool GlRenderer::init() {
     glGetIntegerv(GL_STENCIL_BITS, &_impl->stencil_bits);
     _impl->gpu_accel.init();
     _impl->atlas_r8 = _impl->gpu_accel.available();
-    glGenTextures(1, &_impl->atlas_tex);
-    glBindTexture(GL_TEXTURE_2D, _impl->atlas_tex);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    // Defer glyph atlas memory & GL texture allocation until first text draw
     _impl->batch.verts.reserve(4096);
     _impl->glyph_quad_scratch.reserve(256);
-    _impl->reset_atlas();
-    _impl->flush_atlas();
     _impl->ready = true;
     return true;
 #else
@@ -1727,7 +1736,8 @@ void GlRenderer::render_tiled(TileCache& cache, const DisplayList& dl, FontEngin
     const int tile_w = std::max(1, static_cast<int>(std::ceil(layout_w * tscale)));
     const float page_h = std::max(1.0f, static_cast<float>(vh) - vt.chrome_y);
     const float vis_css_h = page_h / zoom;
-    const int overscan_budget = (std::fabs(zoom - tscale) > 0.01f) ? 0 : 1;
+    const bool is_first_paint_top = (vt.scroll_y <= 0.5f && cache.tile_count() == 0);
+    const int overscan_budget = (std::fabs(zoom - tscale) > 0.01f || is_first_paint_top) ? 0 : 1;
     cache.prepare(dl, fonts, tile_w, vt.scroll_y, vis_css_h, vt.scroll_dir, overscan_budget, tscale);
 
     // 3. Frame setup (ortho, blend, clear)
@@ -1773,6 +1783,9 @@ void GlRenderer::render_tiled(TileCache& cache, const DisplayList& dl, FontEngin
         } else if (tile->gl_dirty) {
             glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(tile->gl_tex_id));
             if (tile->gl_tex_w == tile->width && tile->gl_tex_h == tile->height) {
+                // Orphan backing texture storage before re-upload to avoid driver pipeline stalls
+                glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, tile->width, tile->height, 0,
+                             GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
                 glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, tile->width, tile->height,
                                 GL_RGBA, GL_UNSIGNED_BYTE, tile->rgba.data());
             } else {
