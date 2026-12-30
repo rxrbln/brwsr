@@ -9,6 +9,7 @@
 #include <atomic>
 #include <csignal>
 #include <cstdio>
+#include <filesystem>
 #include <functional>
 #include <mutex>
 #include <netinet/in.h>
@@ -29,6 +30,21 @@ using namespace brwsr;
     if (cond) { ++g_net_pass; } \
     else { ++g_net_fail; std::fprintf(stderr, "FAIL [%s:%d]: %s\n", __FILE__, __LINE__, #cond); } \
 } while (0)
+
+// Directory private to this process, so parallel suites never share files; removed on scope exit.
+struct TestDir {
+    std::string path;
+    explicit TestDir(const char* name)
+        : path("objs/brwsr_" + std::string(name) + "_" + std::to_string(static_cast<long>(::getpid()))) {
+        clear();
+        std::error_code ec;
+        std::filesystem::create_directories(path, ec);
+    }
+    ~TestDir() { clear(); }
+    TestDir(const TestDir&) = delete;
+    TestDir& operator=(const TestDir&) = delete;
+    void clear() { std::error_code ec; std::filesystem::remove_all(path, ec); }
+};
 
 // Loopback HTTP server on an ephemeral port: `handler` maps one raw request to the raw response bytes.
 class TestServer {
@@ -183,7 +199,7 @@ void test_cookie_domains() {
 }
 
 void test_cookie_limits() {
-    const std::string dir = "objs/home/";
+    const TestDir dir("net_jar");
     HttpClient c;
     const Url big = Url::parse("https://www.big.com/"), keep = Url::parse("https://keep.org/");
     c.store_set_cookie(keep, "k=1; Path=/; Max-Age=9999");
@@ -212,7 +228,7 @@ void test_cookie_limits() {
     CHECK(sz.cookie_count() == 1);
 
     // A jar file beyond the old 8 MB cap keeps its most recent cookies instead of being discarded
-    const std::string path = dir + "net_jar.tsv";
+    const std::string path = dir.path + "/jar.tsv";
     FILE* fp = std::fopen(path.c_str(), "wb");
     CHECK(fp != nullptr);
     if (!fp) return;
@@ -228,7 +244,6 @@ void test_cookie_limits() {
     CHECK(l.build_cookie_header(Url::parse("https://j0.org/")).empty());
     CHECK(l.build_cookie_header(Url::parse("https://bank.co.uk/")).empty());
     l.set_cookies_path({});
-    ::unlink(path.c_str());
 }
 
 volatile std::sig_atomic_t g_sigpipes = 0;
