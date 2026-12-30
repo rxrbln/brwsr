@@ -25,6 +25,7 @@
 #include "css/css.h"
 #include "css/style.h"
 #include "gfx/font.h"
+#include "gfx/woff2.h"
 #include "gfx/glsl_translate.h"
 #include "gfx/image.h"
 #include "gfx/paint.h"
@@ -4381,6 +4382,625 @@ void test_agent3_web_platform_apis() {
     }
 }
 
+void test_agent1_woff2_avif_typo() {
+    auto push_be16 = [](std::vector<uint8_t>& v, uint16_t x) {
+        v.push_back(static_cast<uint8_t>(x >> 8));
+        v.push_back(static_cast<uint8_t>(x & 0xFFu));
+    };
+    auto push_be32 = [](std::vector<uint8_t>& v, uint32_t x) {
+        v.push_back(static_cast<uint8_t>(x >> 24));
+        v.push_back(static_cast<uint8_t>((x >> 16) & 0xFFu));
+        v.push_back(static_cast<uint8_t>((x >> 8) & 0xFFu));
+        v.push_back(static_cast<uint8_t>(x & 0xFFu));
+    };
+    auto push_base128 = [](std::vector<uint8_t>& v, uint32_t val) {
+        uint8_t tmp[5];
+        int n = 0;
+        tmp[n++] = static_cast<uint8_t>(val & 0x7Fu);
+        val >>= 7;
+        while (val > 0) {
+            tmp[n++] = static_cast<uint8_t>((val & 0x7Fu) | 0x80u);
+            val >>= 7;
+        }
+        for (int i = n - 1; i >= 0; --i) v.push_back(tmp[i]);
+    };
+
+    // Minimal valid RFC 7932 Brotli encoder using uncompressed meta-blocks
+    auto encode_brotli_raw = [](const std::vector<uint8_t>& raw) {
+        std::vector<uint8_t> out;
+        uint64_t bitbuf = 0;
+        int nbits = 0;
+        auto put_bits = [&](uint32_t v, int bits) {
+            bitbuf |= (static_cast<uint64_t>(v) << nbits);
+            nbits += bits;
+            while (nbits >= 8) {
+                out.push_back(static_cast<uint8_t>(bitbuf & 0xFFu));
+                bitbuf >>= 8;
+                nbits -= 8;
+            }
+        };
+        auto align_zero = [&]() {
+            if (nbits > 0) {
+                out.push_back(static_cast<uint8_t>(bitbuf & 0xFFu));
+                bitbuf = 0;
+                nbits = 0;
+            }
+        };
+        put_bits(0, 1); // WBITS = 16
+        size_t off = 0;
+        while (off < raw.size()) {
+            size_t chunk = std::min<size_t>(raw.size() - off, 65536u);
+            put_bits(0, 1); // ISLAST = 0
+            put_bits(0, 2); // MNIBBLES = 4 (16-bit MLEN-1)
+            put_bits(static_cast<uint32_t>(chunk - 1u), 16);
+            put_bits(1, 1); // ISUNCOMPRESSED = 1
+            align_zero();
+            out.insert(out.end(), raw.begin() + static_cast<ptrdiff_t>(off),
+                       raw.begin() + static_cast<ptrdiff_t>(off + chunk));
+            off += chunk;
+        }
+        put_bits(1, 1); // ISLAST = 1
+        put_bits(1, 1); // ISLASTEMPTY = 1
+        align_zero();
+        return out;
+    };
+
+    // 1. WOFF2 primitive encoders/decoders (UIntBase128 & 255UInt16)
+    {
+        std::vector<uint8_t> b128;
+        push_base128(b128, 0);
+        push_base128(b128, 127);
+        push_base128(b128, 128);
+        push_base128(b128, 16384);
+        push_base128(b128, 0x12345678u);
+        size_t p = 0;
+        uint32_t v = 0;
+        CHECK(brwsr::woff2_detail::read_uint_base128(b128.data(), b128.size(), p, v) && v == 0);
+        CHECK(brwsr::woff2_detail::read_uint_base128(b128.data(), b128.size(), p, v) && v == 127);
+        CHECK(brwsr::woff2_detail::read_uint_base128(b128.data(), b128.size(), p, v) && v == 128);
+        CHECK(brwsr::woff2_detail::read_uint_base128(b128.data(), b128.size(), p, v) && v == 16384);
+        CHECK(brwsr::woff2_detail::read_uint_base128(b128.data(), b128.size(), p, v) && v == 0x12345678u);
+        // Leading zero 0x80 must be rejected
+        const uint8_t bad_b128[2] = {0x80, 0x01};
+        p = 0;
+        CHECK(!brwsr::woff2_detail::read_uint_base128(bad_b128, 2, p, v));
+
+        const uint8_t u255[] = {42, 255, 10, 254, 10, 253, 0x12, 0x34};
+        p = 0;
+        uint16_t u16 = 0;
+        CHECK(brwsr::woff2_detail::read_255_uint16(u255, sizeof(u255), p, u16) && u16 == 42);
+        CHECK(brwsr::woff2_detail::read_255_uint16(u255, sizeof(u255), p, u16) && u16 == 263);
+        CHECK(brwsr::woff2_detail::read_255_uint16(u255, sizeof(u255), p, u16) && u16 == 516);
+        CHECK(brwsr::woff2_detail::read_255_uint16(u255, sizeof(u255), p, u16) && u16 == 0x1234u);
+    }
+
+    // 2. Full WOFF 2.0 font with transformed glyf+loca (simple + composite + instructions),
+    //    transformed hmtx, and OpenType format-0 kern table -> FontEngine + kerning verification
+    {
+        // 5 glyphs: 0=.notdef (empty), 1='A', 2='B' (composite of A+V), 3='V', 4='e'
+        constexpr uint16_t kNumGlyphs = 5;
+        constexpr uint16_t kNumHMetrics = 5;
+
+        // head (54 bytes)
+        std::vector<uint8_t> t_head(54, 0);
+        t_head[0] = 0; t_head[1] = 1; // majorVersion = 1
+        t_head[12] = 0x5F; t_head[13] = 0x0F; t_head[14] = 0x3C; t_head[15] = 0xF5; // magic
+        t_head[18] = 0x03; t_head[19] = 0xE8; // unitsPerEm = 1000
+        t_head[50] = 0x00; t_head[51] = 0x00; // indexToLocFormat = 0 (short loca)
+
+        // hhea (36 bytes): ascent=800, descent=-200, lineGap=0, numHMetrics=5
+        std::vector<uint8_t> t_hhea(36, 0);
+        t_hhea[1] = 1;
+        t_hhea[4] = 0x03; t_hhea[5] = 0x20;   // ascent = 800
+        t_hhea[6] = 0xFF; t_hhea[7] = 0x38;   // descent = -200
+        t_hhea[34] = 0x00; t_hhea[35] = kNumHMetrics;
+
+        // maxp (6 bytes): version 0.5/1.0, numGlyphs=5
+        std::vector<uint8_t> t_maxp(6, 0);
+        t_maxp[1] = 1;
+        t_maxp[4] = 0x00; t_maxp[5] = kNumGlyphs;
+
+        // cmap: 1 subtable (platform 3, encoding 1, format 4) mapping:
+        //   'A'(65)->1, 'B'(66)->2, 'V'(86)->3, 'e'(101)->4
+        std::vector<uint8_t> t_cmap;
+        push_be16(t_cmap, 0); push_be16(t_cmap, 1); // version 0, 1 subtable
+        push_be16(t_cmap, 3); push_be16(t_cmap, 1); push_be32(t_cmap, 12); // offset=12
+        const uint16_t end_c[5]   = {'A', 'B', 'V', 'e', 0xFFFFu};
+        const uint16_t start_c[5] = {'A', 'B', 'V', 'e', 0xFFFFu};
+        const int16_t  delta_c[5] = {static_cast<int16_t>(1 - 'A'), static_cast<int16_t>(2 - 'B'),
+                                     static_cast<int16_t>(3 - 'V'), static_cast<int16_t>(4 - 'e'), 1};
+        const uint16_t range_c[5] = {0, 0, 0, 0, 0};
+        uint16_t seg_x2 = 10;
+        push_be16(t_cmap, 4); // format 4
+        push_be16(t_cmap, static_cast<uint16_t>(14 + 4 * seg_x2 + 2)); // length
+        push_be16(t_cmap, 0); // language
+        push_be16(t_cmap, seg_x2);
+        push_be16(t_cmap, 8); push_be16(t_cmap, 2); push_be16(t_cmap, 2);
+        for (uint16_t x : end_c) push_be16(t_cmap, x);
+        push_be16(t_cmap, 0); // reservedPad
+        for (uint16_t x : start_c) push_be16(t_cmap, x);
+        for (int16_t x : delta_c) push_be16(t_cmap, static_cast<uint16_t>(x));
+        for (uint16_t x : range_c) push_be16(t_cmap, x);
+
+        // Transformed glyf stream (WOFF2 §5.1)
+        std::vector<uint8_t> nc_s, np_s, fl_s, gl_s, cp_s, bb_s, in_s;
+        // bboxBitmap for 5 glyphs (4-byte aligned = 4 bytes): bit for glyph 2 (composite) & glyph 3 ('V') set
+        bb_s.assign(4, 0);
+        bb_s[0] = static_cast<uint8_t>((0x80u >> 2) | (0x80u >> 3));
+
+        // Helper to emit a 4-point rectangle simple glyph at (x0,y0)-(x1,y1) using WOFF2 triplets
+        auto add_simple_rect = [&](int x0, int y0, int w, int h, const std::vector<uint8_t>& instr) {
+            push_be16(nc_s, 1); // 1 contour
+            np_s.push_back(4);  // 4 points
+            // Point 0: (x0, y0) using flag 87 (+x in 1..256, +y in 1..256), on-curve (bit7=0)
+            fl_s.push_back(87);
+            gl_s.push_back(static_cast<uint8_t>(x0 - 1));
+            gl_s.push_back(static_cast<uint8_t>(y0 - 1));
+            // Point 1: (+w, 0) using flag 11 (dy=0, +dx in 0..255)
+            fl_s.push_back(11);
+            gl_s.push_back(static_cast<uint8_t>(w));
+            // Point 2: (0, +h) using flag 1 (dx=0, +dy in 0..255)
+            fl_s.push_back(1);
+            gl_s.push_back(static_cast<uint8_t>(h));
+            // Point 3: (-w, 0) using flag 10 (dy=0, -dx in 0..255)
+            fl_s.push_back(10);
+            gl_s.push_back(static_cast<uint8_t>(w));
+            // instructionLength in glyphStream + bytes in instructionStream
+            gl_s.push_back(static_cast<uint8_t>(instr.size()));
+            in_s.insert(in_s.end(), instr.begin(), instr.end());
+        };
+
+        // Glyph 0: empty (.notdef)
+        push_be16(nc_s, 0);
+        // Glyph 1 ('A'): rect (50, 0) size 200x250, implicit bbox -> xMin=50, 2-byte instructions
+        add_simple_rect(50, 10, 200, 250, {0x00, 0x00});
+        // Glyph 2 ('B'): composite of glyph 1 + glyph 3 with WE_HAVE_INSTRUCTIONS
+        push_be16(nc_s, static_cast<uint16_t>(-1));
+        push_be16(bb_s, 50); push_be16(bb_s, 10); push_be16(bb_s, 450); push_be16(bb_s, 260); // explicit bbox
+        // Component 0: flags = MORE_COMPONENTS(0x20) | ARGS_ARE_XY_VALUES(0x02) | WE_HAVE_INSTRUCTIONS(0x100)
+        push_be16(cp_s, 0x0122u); push_be16(cp_s, 1); cp_s.push_back(0); cp_s.push_back(0);
+        // Component 1: flags = ARGS_ARE_XY_VALUES(0x02)
+        push_be16(cp_s, 0x0002u); push_be16(cp_s, 3); cp_s.push_back(100); cp_s.push_back(0);
+        // Composite instruction length (in glyphStream) & bytes (in instructionStream)
+        gl_s.push_back(1);
+        in_s.push_back(0x00);
+        // Glyph 3 ('V'): rect (40, 10) size 200x250, explicit bbox -> xMin=40
+        add_simple_rect(40, 10, 200, 250, {});
+        push_be16(bb_s, 40); push_be16(bb_s, 10); push_be16(bb_s, 240); push_be16(bb_s, 260);
+        // Glyph 4 ('e'): rect (30, 10) size 180x200, implicit bbox -> xMin=30
+        add_simple_rect(30, 10, 180, 200, {});
+
+        std::vector<uint8_t> xform_glyf;
+        push_be16(xform_glyf, 0); // reserved
+        push_be16(xform_glyf, 0); // optionFlags
+        push_be16(xform_glyf, kNumGlyphs);
+        push_be16(xform_glyf, 0); // indexFormat = 0 (short loca)
+        push_be32(xform_glyf, static_cast<uint32_t>(nc_s.size()));
+        push_be32(xform_glyf, static_cast<uint32_t>(np_s.size()));
+        push_be32(xform_glyf, static_cast<uint32_t>(fl_s.size()));
+        push_be32(xform_glyf, static_cast<uint32_t>(gl_s.size()));
+        push_be32(xform_glyf, static_cast<uint32_t>(cp_s.size()));
+        push_be32(xform_glyf, static_cast<uint32_t>(bb_s.size()));
+        push_be32(xform_glyf, static_cast<uint32_t>(in_s.size()));
+        xform_glyf.insert(xform_glyf.end(), nc_s.begin(), nc_s.end());
+        xform_glyf.insert(xform_glyf.end(), np_s.begin(), np_s.end());
+        xform_glyf.insert(xform_glyf.end(), fl_s.begin(), fl_s.end());
+        xform_glyf.insert(xform_glyf.end(), gl_s.begin(), gl_s.end());
+        xform_glyf.insert(xform_glyf.end(), cp_s.begin(), cp_s.end());
+        xform_glyf.insert(xform_glyf.end(), bb_s.begin(), bb_s.end());
+        xform_glyf.insert(xform_glyf.end(), in_s.begin(), in_s.end());
+
+        // Transformed hmtx (flags = 0x03: omit both proportional and monospace LSBs -> reconstructed from glyf xMin!)
+        std::vector<uint8_t> xform_hmtx;
+        xform_hmtx.push_back(0x03);
+        const uint16_t advs[5] = {500, 600, 650, 600, 550};
+        for (uint16_t a : advs) push_be16(xform_hmtx, a);
+
+        // OpenType format-0 'kern' table with 2 pairs: (gid 1='A', gid 3='V')=-120, (gid 1='A', gid 4='e')=+40
+        std::vector<uint8_t> t_kern;
+        push_be16(t_kern, 0); push_be16(t_kern, 1); // version 0, 1 subtable
+        push_be16(t_kern, 0); push_be16(t_kern, 6 + 8 + 2 * 6); push_be16(t_kern, 0x0001u); // fmt0, horizontal
+        push_be16(t_kern, 2); push_be16(t_kern, 12); push_be16(t_kern, 1); push_be16(t_kern, 0);
+        push_be16(t_kern, 1); push_be16(t_kern, 3); push_be16(t_kern, static_cast<uint16_t>(static_cast<int16_t>(-120)));
+        push_be16(t_kern, 1); push_be16(t_kern, 4); push_be16(t_kern, static_cast<uint16_t>(static_cast<int16_t>(40)));
+
+        // Assemble decompressed table stream (order: cmap, head, hhea, hmtx, maxp, glyf, loca, kern)
+        std::vector<uint8_t> raw_stream;
+        auto append_vec = [&](const std::vector<uint8_t>& v) {
+            raw_stream.insert(raw_stream.end(), v.begin(), v.end());
+        };
+        append_vec(t_cmap);
+        append_vec(t_head);
+        append_vec(t_hhea);
+        append_vec(xform_hmtx);
+        append_vec(t_maxp);
+        append_vec(xform_glyf);
+        // loca has 0 stream bytes when transformed
+        append_vec(t_kern);
+
+        std::vector<uint8_t> brotli_stream = encode_brotli_raw(raw_stream);
+
+        // Build WOFF2 table directory (known tag indices: cmap=0, head=1, hhea=2, hmtx=3, maxp=4, glyf=10, loca=11, kern=19)
+        std::vector<uint8_t> tdir;
+        auto add_dir = [&](uint8_t flags, uint32_t orig_len, bool has_xform, uint32_t xform_len) {
+            tdir.push_back(flags);
+            push_base128(tdir, orig_len);
+            if (has_xform) push_base128(tdir, xform_len);
+        };
+        add_dir(0, static_cast<uint32_t>(t_cmap.size()), false, 0);
+        add_dir(1, static_cast<uint32_t>(t_head.size()), false, 0);
+        add_dir(2, static_cast<uint32_t>(t_hhea.size()), false, 0);
+        add_dir(static_cast<uint8_t>(3 | (1u << 6)), kNumHMetrics * 4u, true, static_cast<uint32_t>(xform_hmtx.size())); // hmtx xform v1
+        add_dir(4, static_cast<uint32_t>(t_maxp.size()), false, 0);
+        add_dir(10, 256u, true, static_cast<uint32_t>(xform_glyf.size())); // glyf xform v0
+        add_dir(11, (kNumGlyphs + 1u) * 2u, true, 0u);                     // loca xform v0 (len 0)
+        add_dir(19, static_cast<uint32_t>(t_kern.size()), false, 0);
+
+        std::vector<uint8_t> woff2(48, 0);
+        uint32_t total_woff2_len = static_cast<uint32_t>(48 + tdir.size() + brotli_stream.size());
+        abi::wr_be32(woff2.data() + 0, 0x774F4632u); // 'wOF2'
+        abi::wr_be32(woff2.data() + 4, 0x00010000u); // TrueType flavor
+        abi::wr_be32(woff2.data() + 8, total_woff2_len);
+        abi::wr_be16(woff2.data() + 12, 8);          // numTables
+        abi::wr_be32(woff2.data() + 16, 1024);       // totalSfntSize estimate
+        abi::wr_be32(woff2.data() + 20, static_cast<uint32_t>(brotli_stream.size()));
+        woff2.insert(woff2.end(), tdir.begin(), tdir.end());
+        woff2.insert(woff2.end(), brotli_stream.begin(), brotli_stream.end());
+
+        std::vector<uint8_t> sfnt;
+        CHECK(brwsr::woff2_decode(woff2.data(), woff2.size(), sfnt));
+        CHECK(sfnt.size() > 12 + 8 * 16);
+        CHECK(abi::rd_be32(sfnt.data()) == 0x00010000u);
+        CHECK(abi::rd_be16(sfnt.data() + 4) == 8);
+        // Verify SFNT whole-font checksum magic (0xB1B0AFBA)
+        CHECK(brwsr::woff2_detail::sfnt_checksum(sfnt.data(), sfnt.size()) == 0xB1B0AFBAu);
+        // Verify reconstructed hmtx LSBs match glyf xMins (50, 50, 40, 30)
+        for (uint16_t i = 0; i < 8; ++i) {
+            size_t rec = 12u + i * 16u;
+            if (std::memcmp(sfnt.data() + rec, "hmtx", 4) == 0) {
+                uint32_t hoff = abi::rd_be32(sfnt.data() + rec + 8);
+                CHECK(static_cast<int16_t>(abi::rd_be16(sfnt.data() + hoff + 1 * 4 + 2)) == 50);
+                CHECK(static_cast<int16_t>(abi::rd_be16(sfnt.data() + hoff + 2 * 4 + 2)) == 50);
+                CHECK(static_cast<int16_t>(abi::rd_be16(sfnt.data() + hoff + 3 * 4 + 2)) == 40);
+                CHECK(static_cast<int16_t>(abi::rd_be16(sfnt.data() + hoff + 4 * 4 + 2)) == 30);
+            }
+        }
+
+        // Load WOFF2 directly into FontEngine & test rasterization + format-0 kerning
+        brwsr::FontEngine fe;
+        CHECK(fe.load_font_memory("TestWoff2Sans", woff2.data(), woff2.size(), 400, false));
+        CHECK(fe.loaded_web_font_count() == 1);
+        const auto& gA = fe.glyph('A', brwsr::FontFamily::Sans, 32.0f, 400, false);
+        const auto& gB = fe.glyph('B', brwsr::FontFamily::Sans, 32.0f, 400, false);
+        const auto& gV = fe.glyph('V', brwsr::FontFamily::Sans, 32.0f, 400, false);
+        const auto& ge = fe.glyph('e', brwsr::FontFamily::Sans, 32.0f, 400, false);
+        CHECK(gA.width > 0 && gA.height > 0);
+        CHECK(gB.width > gA.width && gB.height > 0); // Composite glyph 'B' combines 'A' + 'V' shifted by +100
+
+        // OpenType format-0 kerning checks
+        float k_av = fe.kerning('A', 'V', brwsr::FontFamily::Sans, 32.0f, 400, false);
+        float k_ae = fe.kerning('A', 'e', brwsr::FontFamily::Sans, 32.0f, 400, false);
+        float k_va = fe.kerning('V', 'A', brwsr::FontFamily::Sans, 32.0f, 400, false);
+        CHECK(k_av < -3.0f && std::fabs(k_av - (-120.0f * 32.0f / 1000.0f)) < 0.05f);
+        CHECK(k_ae > 1.0f && std::fabs(k_ae - (40.0f * 32.0f / 1000.0f)) < 0.05f);
+        CHECK(k_va == 0.0f);
+
+        float w_av = fe.measure_text("AV", brwsr::FontFamily::Sans, 32.0f, 400, false);
+        float w_ae = fe.measure_text("Ae", brwsr::FontFamily::Sans, 32.0f, 400, false);
+        CHECK(std::fabs(w_av - (gA.advance + gV.advance + k_av)) < 0.05f);
+        CHECK(std::fabs(w_ae - (gA.advance + ge.advance + k_ae)) < 0.05f);
+        auto laid = fe.layout_text("AVe", brwsr::FontFamily::Sans, 32.0f, 400, false);
+        CHECK(laid.size() == 3);
+        CHECK(std::fabs(laid[1].x - (gA.advance + k_av)) < 0.05f);
+
+        // CFF 'OTTO' flavor WOFF2 round-trip
+        std::vector<uint8_t> otto_cff = {1, 0, 4, 1, 0, 0, 0, 0};
+        std::vector<uint8_t> otto_raw;
+        otto_raw.insert(otto_raw.end(), otto_cff.begin(), otto_cff.end());
+        otto_raw.insert(otto_raw.end(), t_head.begin(), t_head.end());
+        std::vector<uint8_t> otto_br = encode_brotli_raw(otto_raw);
+        std::vector<uint8_t> otto_dir;
+        otto_dir.push_back(13); push_base128(otto_dir, static_cast<uint32_t>(otto_cff.size())); // 'CFF '
+        otto_dir.push_back(1);  push_base128(otto_dir, static_cast<uint32_t>(t_head.size()));   // 'head'
+        std::vector<uint8_t> otto_w2(48, 0);
+        abi::wr_be32(otto_w2.data() + 0, 0x774F4632u);
+        abi::wr_be32(otto_w2.data() + 4, 0x4F54544Fu); // 'OTTO'
+        abi::wr_be32(otto_w2.data() + 8, static_cast<uint32_t>(48 + otto_dir.size() + otto_br.size()));
+        abi::wr_be16(otto_w2.data() + 12, 2);
+        abi::wr_be32(otto_w2.data() + 20, static_cast<uint32_t>(otto_br.size()));
+        otto_w2.insert(otto_w2.end(), otto_dir.begin(), otto_dir.end());
+        otto_w2.insert(otto_w2.end(), otto_br.begin(), otto_br.end());
+        std::vector<uint8_t> otto_sfnt;
+        CHECK(brwsr::woff2_decode(otto_w2.data(), otto_w2.size(), otto_sfnt));
+        CHECK(abi::rd_be32(otto_sfnt.data()) == 0x4F54544Fu);
+        CHECK(brwsr::woff2_detail::sfnt_checksum(otto_sfnt.data(), otto_sfnt.size()) == 0xB1B0AFBAu);
+    }
+
+    // 3. CSS @font-face WOFF2 preference
+    {
+        auto sheet = brwsr::parse_css(R"CSS(
+            @font-face {
+                font-family: 'ModernWeb';
+                src: url('fallback.eot'), url('modern.woff2') format('woff2'), url('older.woff') format('woff');
+            }
+            @font-face {
+                font-family: 'FormatOnly';
+                src: url('/fonts/custom-bin') format('woff2'), url('/fonts/custom.ttf') format('truetype');
+            }
+        )CSS", 800, 600);
+        CHECK(sheet.font_faces.size() == 2);
+        if (sheet.font_faces.size() == 2) {
+            CHECK(sheet.font_faces[0].src_url == "modern.woff2");
+            CHECK(sheet.font_faces[1].src_url == "/fonts/custom-bin");
+        }
+    }
+
+    // 4. Lightweight Unicode BiDi / RTL visual reordering (UAX #9 subset)
+    {
+        CHECK(brwsr::is_rtl_codepoint(0x05D0u)); // Hebrew Alef
+        CHECK(brwsr::is_rtl_codepoint(0x0627u)); // Arabic Alef
+        CHECK(!brwsr::is_rtl_codepoint('A'));
+        CHECK(!brwsr::is_rtl_codepoint('5'));
+
+        // Pure LTR unchanged
+        CHECK(brwsr::bidi_reorder_utf8("Hello World 123") == "Hello World 123");
+
+        // Pure Hebrew RTL reverses visually: ש ל ו ם -> ם ו ל ש
+        std::vector<uint32_t> heb = {0x05E9u, 0x05DCu, 0x05D5u, 0x05DDu};
+        auto heb_vis = brwsr::bidi_reorder_visual(heb);
+        CHECK(heb_vis.size() == 4 && heb_vis[0] == 0x05DDu && heb_vis[1] == 0x05D5u &&
+              heb_vis[2] == 0x05DCu && heb_vis[3] == 0x05E9u);
+
+        // Arabic + European digits: "م ر 123" -> "123 ر م" (digits stay LTR!)
+        std::vector<uint32_t> ar_num = {0x0645u, 0x0631u, ' ', '1', '2', '3'};
+        auto ar_vis = brwsr::bidi_reorder_visual(ar_num);
+        CHECK(ar_vis.size() == 6 && ar_vis[0] == '1' && ar_vis[1] == '2' && ar_vis[2] == '3' &&
+              ar_vis[3] == ' ' && ar_vis[4] == 0x0631u && ar_vis[5] == 0x0645u);
+
+        // Mixed LTR sentence with embedded Hebrew word: "Hi שלום!" -> "Hi םולש!"
+        std::vector<uint32_t> mix_ltr = {'H', 'i', ' ', 0x05E9u, 0x05DCu, 0x05D5u, 0x05DDu, '!'};
+        auto mix_vis = brwsr::bidi_reorder_visual(mix_ltr);
+        CHECK(mix_vis.size() == 8 && mix_vis[0] == 'H' && mix_vis[1] == 'i' && mix_vis[2] == ' ' &&
+              mix_vis[3] == 0x05DDu && mix_vis[4] == 0x05D5u && mix_vis[5] == 0x05DCu &&
+              mix_vis[6] == 0x05E9u && mix_vis[7] == '!');
+
+        // RTL paragraph with embedded English word: "אב Hi גד" -> "דג Hi בא"
+        std::vector<uint32_t> mix_rtl = {0x05D0u, 0x05D1u, ' ', 'H', 'i', ' ', 0x05D2u, 0x05D3u};
+        auto mrtl_vis = brwsr::bidi_reorder_visual(mix_rtl);
+        CHECK(mrtl_vis.size() == 8 && mrtl_vis[0] == 0x05D3u && mrtl_vis[1] == 0x05D2u &&
+              mrtl_vis[2] == ' ' && mrtl_vis[3] == 'H' && mrtl_vis[4] == 'i' &&
+              mrtl_vis[5] == ' ' && mrtl_vis[6] == 0x05D1u && mrtl_vis[7] == 0x05D0u);
+
+        // Bracket mirroring in RTL: "א (ב)" -> "(ב) א"
+        std::vector<uint32_t> brk = {0x05D0u, ' ', '(', 0x05D1u, ')'};
+        auto brk_vis = brwsr::bidi_reorder_visual(brk);
+        CHECK(brk_vis.size() == 5 && brk_vis[0] == '(' && brk_vis[1] == 0x05D1u &&
+              brk_vis[2] == ')' && brk_vis[3] == ' ' && brk_vis[4] == 0x05D0u);
+
+        // FontEngine::layout_text on RTL UTF-8 string
+        brwsr::FontEngine fe_bidi;
+        auto rtl_glyphs = fe_bidi.layout_text("\xD7\xA9\xD7\x9C\xD7\x95\xD7\x9D",
+                                              brwsr::FontFamily::Sans, 16.0f, 400, false);
+        CHECK(rtl_glyphs.size() == 4 && rtl_glyphs[0].codepoint == 0x05DDu && rtl_glyphs[0].rtl &&
+              rtl_glyphs[3].codepoint == 0x05E9u && rtl_glyphs[3].x > rtl_glyphs[0].x);
+    }
+
+    // 5. Native ISOBMFF AVIF image decoder (primary AV1 item + optional alpha auxC item + ispe crop)
+    {
+        struct BitW {
+            std::vector<uint8_t> out;
+            uint8_t cur = 0; int n = 0;
+            void put(uint32_t v, int bits) {
+                for (int i = bits - 1; i >= 0; --i) {
+                    cur = static_cast<uint8_t>((cur << 1) | ((v >> i) & 1u));
+                    if (++n == 8) { out.push_back(cur); cur = 0; n = 0; }
+                }
+            }
+            void align() { if (n) { out.push_back(static_cast<uint8_t>(cur << (8 - n))); cur = 0; n = 0; } }
+        };
+        auto make_obu = [](uint8_t type, const std::vector<uint8_t>& body) {
+            std::vector<uint8_t> o;
+            o.push_back(static_cast<uint8_t>((type << 3) | 0x02u));
+            o.push_back(static_cast<uint8_t>(body.size()));
+            o.insert(o.end(), body.begin(), body.end());
+            return o;
+        };
+        auto make_av1_still = [&](uint32_t w, uint32_t h, bool mono, uint8_t tile_byte) {
+            BitW seq;
+            seq.put(0, 3); // profile 0
+            seq.put(1, 1); // still_picture=1
+            seq.put(1, 1); // reduced_still_picture_header=1
+            seq.put(0, 5); // seq_level_idx=0
+            seq.put(7, 4); seq.put(7, 4); // 8-bit width/height
+            seq.put(w - 1u, 8); seq.put(h - 1u, 8);
+            seq.put(0, 1); // use_128x128=0
+            seq.put(0, 1); seq.put(0, 1); // filter_intra, intra_edge_filter
+            seq.put(0, 1); seq.put(0, 1); seq.put(0, 1); // superres, cdef, restoration
+            seq.put(0, 1); // high_bitdepth=0
+            seq.put(mono ? 1u : 0u, 1); // mono_chrome
+            seq.put(0, 1); // color_description_present=0
+            seq.put(1, 1); // color_range=1 (full range)
+            if (!mono) {
+                seq.put(0, 2); // chroma_sample_position
+                seq.put(0, 1); // separate_uv_delta_q
+            }
+            seq.put(0, 1); // film_grain_present=0
+            seq.align();
+
+            BitW frm;
+            frm.put(1, 1);  // uniform_tile_spacing=1
+            frm.put(32, 8); // base_q=32
+            frm.put(0, 1);  // dq_ydc=0
+            if (!mono) { frm.put(0, 1); frm.put(0, 1); } // dq_udc, dq_uac
+            frm.put(0, 1);  // using_qmatrix=0
+            frm.put(0, 1);  // segmentation_enabled=0
+            frm.put(0, 1);  // delta_q_present=0
+            frm.put(0, 6); frm.put(0, 6); // lf_level[0..1]=0
+            frm.put(0, 3); frm.put(0, 1); // lf_sharpness, lf_delta_enabled
+            frm.put(0, 1);  // tx_mode=LARGEST
+            frm.put(0, 1);  // reduced_tx_set=0
+            frm.align();
+            frm.out.push_back(tile_byte); frm.out.push_back(0xAA); frm.out.push_back(0x00);
+
+            std::vector<uint8_t> pkt;
+            auto o1 = make_obu(1, seq.out);
+            auto o2 = make_obu(6, frm.out);
+            pkt.insert(pkt.end(), o1.begin(), o1.end());
+            pkt.insert(pkt.end(), o2.begin(), o2.end());
+            return pkt;
+        };
+
+        auto make_box = [&](const char tag[4], const std::vector<uint8_t>& body) {
+            std::vector<uint8_t> b;
+            push_be32(b, static_cast<uint32_t>(8 + body.size()));
+            b.insert(b.end(), tag, tag + 4);
+            b.insert(b.end(), body.begin(), body.end());
+            return b;
+        };
+        auto make_fullbox = [&](const char tag[4], uint8_t ver, uint32_t flags, const std::vector<uint8_t>& body) {
+            std::vector<uint8_t> fb;
+            fb.push_back(ver);
+            fb.push_back(static_cast<uint8_t>((flags >> 16) & 0xFFu));
+            fb.push_back(static_cast<uint8_t>((flags >> 8) & 0xFFu));
+            fb.push_back(static_cast<uint8_t>(flags & 0xFFu));
+            fb.insert(fb.end(), body.begin(), body.end());
+            return make_box(tag, fb);
+        };
+
+        auto color_av1 = make_av1_still(16, 16, false, 0x55);
+        auto alpha_av1 = make_av1_still(16, 16, true, 0x33);
+
+        // Build AVIF with primary item 1 (cropped via ispe to 12x10) + alpha aux item 2
+        auto build_avif = [&](bool with_alpha, uint32_t crop_w, uint32_t crop_h) {
+            std::vector<uint8_t> ftyp_b;
+            ftyp_b.insert(ftyp_b.end(), {'a','v','i','f', 0,0,0,0, 'm','i','f','1','m','i','a','f'});
+            auto ftyp = make_box("ftyp", ftyp_b);
+
+            std::vector<uint8_t> pitm_b; push_be16(pitm_b, 1);
+            auto pitm = make_fullbox("pitm", 0, 0, pitm_b);
+
+            std::vector<uint8_t> iinf_b;
+            push_be16(iinf_b, with_alpha ? 2 : 1);
+            {
+                std::vector<uint8_t> infe1; push_be16(infe1, 1); push_be16(infe1, 0);
+                infe1.insert(infe1.end(), {'a','v','0','1', 0});
+                auto b1 = make_fullbox("infe", 2, 0, infe1);
+                iinf_b.insert(iinf_b.end(), b1.begin(), b1.end());
+            }
+            if (with_alpha) {
+                std::vector<uint8_t> infe2; push_be16(infe2, 2); push_be16(infe2, 0);
+                infe2.insert(infe2.end(), {'a','v','0','1', 0});
+                auto b2 = make_fullbox("infe", 2, 0, infe2);
+                iinf_b.insert(iinf_b.end(), b2.begin(), b2.end());
+            }
+            auto iinf = make_fullbox("iinf", 0, 0, iinf_b);
+
+            std::vector<uint8_t> iref;
+            if (with_alpha) {
+                std::vector<uint8_t> auxl_b;
+                push_be16(auxl_b, 2); // from alpha item 2
+                push_be16(auxl_b, 1); // ref count 1
+                push_be16(auxl_b, 1); // to primary item 1
+                auto auxl = make_box("auxl", auxl_b);
+                iref = make_fullbox("iref", 0, 0, auxl);
+            }
+
+            // ipco: 1=ispe, 2=pixi, 3=av1C, 4=auxC(alpha)
+            std::vector<uint8_t> ispe_b; push_be32(ispe_b, crop_w); push_be32(ispe_b, crop_h);
+            auto ispe = make_fullbox("ispe", 0, 0, ispe_b);
+            std::vector<uint8_t> pixi_b = {3, 8, 8, 8};
+            auto pixi = make_fullbox("pixi", 0, 0, pixi_b);
+            std::vector<uint8_t> av1c_b = {0x81, 0x00, 0x0C, 0x00};
+            auto av1c = make_box("av1C", av1c_b);
+            const char* urn = "urn:mpeg:mpegB:cicp:systems:auxiliary:alpha";
+            std::vector<uint8_t> auxc_b(urn, urn + std::strlen(urn) + 1);
+            auto auxc = make_fullbox("auxC", 0, 0, auxc_b);
+
+            std::vector<uint8_t> ipco_b;
+            ipco_b.insert(ipco_b.end(), ispe.begin(), ispe.end());
+            ipco_b.insert(ipco_b.end(), pixi.begin(), pixi.end());
+            ipco_b.insert(ipco_b.end(), av1c.begin(), av1c.end());
+            ipco_b.insert(ipco_b.end(), auxc.begin(), auxc.end());
+            auto ipco = make_box("ipco", ipco_b);
+
+            std::vector<uint8_t> ipma_b;
+            push_be32(ipma_b, with_alpha ? 2 : 1);
+            push_be16(ipma_b, 1); ipma_b.push_back(3); ipma_b.push_back(1); ipma_b.push_back(2); ipma_b.push_back(3);
+            if (with_alpha) {
+                push_be16(ipma_b, 2); ipma_b.push_back(3); ipma_b.push_back(1); ipma_b.push_back(3); ipma_b.push_back(4);
+            }
+            auto ipma = make_fullbox("ipma", 0, 0, ipma_b);
+
+            std::vector<uint8_t> iprp_b;
+            iprp_b.insert(iprp_b.end(), ipco.begin(), ipco.end());
+            iprp_b.insert(iprp_b.end(), ipma.begin(), ipma.end());
+            auto iprp = make_box("iprp", iprp_b);
+
+            auto build_iloc = [&](uint32_t off1, uint32_t off2) {
+                std::vector<uint8_t> iloc_b;
+                iloc_b.push_back(0x44); // offset_size=4, length_size=4
+                iloc_b.push_back(0x00); // base_offset_size=0, reserved=0
+                push_be16(iloc_b, with_alpha ? 2 : 1);
+                // Item 1
+                push_be16(iloc_b, 1); push_be16(iloc_b, 0); push_be16(iloc_b, 1);
+                push_be32(iloc_b, off1); push_be32(iloc_b, static_cast<uint32_t>(color_av1.size()));
+                if (with_alpha) {
+                    push_be16(iloc_b, 2); push_be16(iloc_b, 0); push_be16(iloc_b, 1);
+                    push_be32(iloc_b, off2); push_be32(iloc_b, static_cast<uint32_t>(alpha_av1.size()));
+                }
+                return make_fullbox("iloc", 0, 0, iloc_b);
+            };
+
+            auto assemble = [&](uint32_t off1, uint32_t off2) {
+                auto iloc = build_iloc(off1, off2);
+                std::vector<uint8_t> meta_b;
+                meta_b.insert(meta_b.end(), pitm.begin(), pitm.end());
+                meta_b.insert(meta_b.end(), iinf.begin(), iinf.end());
+                meta_b.insert(meta_b.end(), iref.begin(), iref.end());
+                meta_b.insert(meta_b.end(), iprp.begin(), iprp.end());
+                meta_b.insert(meta_b.end(), iloc.begin(), iloc.end());
+                auto meta = make_fullbox("meta", 0, 0, meta_b);
+
+                std::vector<uint8_t> mdat_b = color_av1;
+                if (with_alpha) mdat_b.insert(mdat_b.end(), alpha_av1.begin(), alpha_av1.end());
+                auto mdat = make_box("mdat", mdat_b);
+
+                std::vector<uint8_t> file;
+                file.insert(file.end(), ftyp.begin(), ftyp.end());
+                file.insert(file.end(), meta.begin(), meta.end());
+                file.insert(file.end(), mdat.begin(), mdat.end());
+                return std::pair<std::vector<uint8_t>, uint32_t>{file, static_cast<uint32_t>(ftyp.size() + meta.size() + 8u)};
+            };
+
+            auto pass1 = assemble(0, 0);
+            uint32_t mdat_payload = pass1.second;
+            return assemble(mdat_payload, mdat_payload + static_cast<uint32_t>(color_av1.size())).first;
+        };
+
+        // Opaque 16x16 AVIF
+        auto avif_opaque = build_avif(false, 16, 16);
+        brwsr::Image img1;
+        CHECK(brwsr::decode_image(avif_opaque.data(), avif_opaque.size(), img1));
+        CHECK(img1.valid() && img1.width == 16 && img1.height == 16 && img1.rgba[3] == 255);
+
+        // Alpha + ispe-cropped (12x10) AVIF
+        auto avif_alpha = build_avif(true, 12, 10);
+        brwsr::Image img2;
+        CHECK(brwsr::decode_image(avif_alpha.data(), avif_alpha.size(), img2));
+        CHECK(img2.valid() && img2.width == 12 && img2.height == 10);
+        // Verify alpha channel came from auxiliary alpha AV1 plane (not hardcoded opaque 255)
+        bool any_non_255_alpha = false;
+        for (size_t i = 0; i < static_cast<size_t>(img2.width) * img2.height; ++i) {
+            if (img2.rgba[i * 4u + 3u] != 255u) { any_non_255_alpha = true; break; }
+        }
+        CHECK(any_non_255_alpha);
+
+        // Truncated/corrupt AVIF fails cleanly
+        brwsr::Image bad_img;
+        CHECK(!brwsr::decode_image(avif_opaque.data(), 20, bad_img));
+    }
+}
+
 } // namespace
 
 int main() {
@@ -4421,6 +5041,7 @@ int main() {
     test_deferred_nav_cookies_and_vstack();
     test_agent4_net_security_quic();
     test_agent3_web_platform_apis();
+    test_agent1_woff2_avif_typo();
 
     std::printf("brwsr tests: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

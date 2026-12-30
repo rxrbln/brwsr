@@ -7,13 +7,474 @@
 
 #include "abi/endian.h"
 #include "media/image.h"
+#include "media/video.h"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
+#include <unordered_map>
 
 namespace brwsr {
 
 namespace {
+
+constexpr uint32_t fourcc(char a, char b, char c, char d) {
+    return (static_cast<uint32_t>(static_cast<uint8_t>(a)) << 24) |
+           (static_cast<uint32_t>(static_cast<uint8_t>(b)) << 16) |
+           (static_cast<uint32_t>(static_cast<uint8_t>(c)) << 8) |
+           static_cast<uint32_t>(static_cast<uint8_t>(d));
+}
+
+struct IsoBox {
+    uint32_t type = 0;
+    size_t   payload_off = 0;
+    size_t   payload_len = 0;
+    size_t   next_off = 0;
+};
+
+bool read_iso_box(const uint8_t* data, size_t start, size_t end, IsoBox& out) {
+    if (start + 8u > end) return false;
+    uint32_t sz32 = abi::rd_be32(data + start);
+    uint32_t type = abi::rd_be32(data + start + 4u);
+    uint64_t hdr = 8u;
+    uint64_t total = sz32;
+    if (sz32 == 1u) {
+        if (start + 16u > end) return false;
+        total = abi::rd_be64(data + start + 8u);
+        hdr = 16u;
+    } else if (sz32 == 0u) {
+        total = end - start;
+    }
+    if (total < hdr || total > end - start) return false;
+    out.type = type;
+    out.payload_off = start + static_cast<size_t>(hdr);
+    out.payload_len = static_cast<size_t>(total - hdr);
+    out.next_off = start + static_cast<size_t>(total);
+    return true;
+}
+
+bool is_avif_ftyp(const uint8_t* data, size_t len) {
+    IsoBox box;
+    if (!read_iso_box(data, 0, len, box) || box.type != fourcc('f','t','y','p') || box.payload_len < 8u)
+        return false;
+    auto matches = [](uint32_t b) {
+        return b == fourcc('a','v','i','f') || b == fourcc('a','v','i','s') ||
+               b == fourcc('m','i','f','1') || b == fourcc('m','i','a','f');
+    };
+    uint32_t major = abi::rd_be32(data + box.payload_off);
+    if (matches(major)) return true;
+    for (size_t p = box.payload_off + 8u; p + 4u <= box.next_off; p += 4u) {
+        if (matches(abi::rd_be32(data + p))) return true;
+    }
+    return false;
+}
+
+// Native ISOBMFF AVIF container parser + AV1 still-image decoder (with optional alpha auxC item)
+bool decode_avif_internal(const uint8_t* data, size_t len, Image& out) {
+    if (!data || len < 16u || !is_avif_ftyp(data, len)) return false;
+
+    struct Extent { uint64_t offset = 0; uint64_t length = 0; bool length_implicit = false; };
+    struct ItemLoc {
+        uint8_t method = 0; // 0 = file offset, 1 = idat offset
+        uint64_t base_offset = 0;
+        std::vector<Extent> extents;
+    };
+    struct PropEntry {
+        uint32_t width = 0;
+        uint32_t height = 0;
+        uint8_t  pixi_channels = 0;
+        bool     is_alpha_aux = false;
+        std::vector<uint8_t> av1c;
+    };
+    struct ItemProps {
+        uint32_t width = 0;
+        uint32_t height = 0;
+        uint8_t  pixi_channels = 0;
+        bool     is_alpha_aux = false;
+        std::vector<uint8_t> av1c;
+    };
+    struct ItemRef {
+        uint32_t type = 0;
+        uint32_t from_id = 0;
+        std::vector<uint32_t> to_ids;
+    };
+
+    uint32_t primary_id = 0;
+    bool has_primary = false;
+    size_t idat_off = 0, idat_len = 0;
+    std::unordered_map<uint32_t, uint32_t> item_types;
+    std::unordered_map<uint32_t, ItemLoc> item_locs;
+    std::unordered_map<uint32_t, ItemProps> item_props;
+    std::vector<PropEntry> ipco_props;
+    std::vector<ItemRef> item_refs;
+
+    auto read_be_n = [&](size_t& p, size_t end, uint8_t nbytes, uint64_t& val) -> bool {
+        if (nbytes == 0u) { val = 0; return true; }
+        if (p + nbytes > end) return false;
+        if (nbytes == 4u) { val = abi::rd_be32(data + p); p += 4u; return true; }
+        if (nbytes == 8u) { val = abi::rd_be64(data + p); p += 8u; return true; }
+        return false;
+    };
+
+    // Locate top-level 'meta' box
+    size_t meta_start = 0, meta_end = 0;
+    for (size_t pos = 0; pos < len; ) {
+        IsoBox box;
+        if (!read_iso_box(data, pos, len, box)) break;
+        if (box.type == fourcc('m','e','t','a') && box.payload_len >= 4u) {
+            meta_start = box.payload_off + 4u; // FullBox version + flags
+            meta_end = box.next_off;
+            break;
+        }
+        pos = box.next_off;
+    }
+    if (meta_start == 0 || meta_start >= meta_end) return false;
+
+    // Parse children inside 'meta'
+    for (size_t pos = meta_start; pos < meta_end; ) {
+        IsoBox box;
+        if (!read_iso_box(data, pos, meta_end, box)) break;
+        const size_t p0 = box.payload_off;
+        const size_t pe = box.next_off;
+
+        if (box.type == fourcc('p','i','t','m') && box.payload_len >= 6u) {
+            uint8_t ver = data[p0];
+            if (ver == 0u) {
+                primary_id = abi::rd_be16(data + p0 + 4u);
+                has_primary = true;
+            } else if (box.payload_len >= 8u) {
+                primary_id = abi::rd_be32(data + p0 + 4u);
+                has_primary = true;
+            }
+        } else if (box.type == fourcc('i','d','a','t')) {
+            idat_off = p0;
+            idat_len = box.payload_len;
+        } else if (box.type == fourcc('i','i','n','f') && box.payload_len >= 6u) {
+            uint8_t ver = data[p0];
+            size_t cur = p0 + 4u;
+            uint32_t cnt = 0;
+            if (ver == 0u) {
+                if (cur + 2u > pe) { pos = box.next_off; continue; }
+                cnt = abi::rd_be16(data + cur);
+                cur += 2u;
+            } else {
+                if (cur + 4u > pe) { pos = box.next_off; continue; }
+                cnt = abi::rd_be32(data + cur);
+                cur += 4u;
+            }
+            for (uint32_t i = 0; i < cnt && cur < pe; ++i) {
+                IsoBox infe;
+                if (!read_iso_box(data, cur, pe, infe)) break;
+                if (infe.type == fourcc('i','n','f','e') && infe.payload_len >= 12u) {
+                    uint8_t iver = data[infe.payload_off];
+                    if (iver == 2u) {
+                        uint32_t iid = abi::rd_be16(data + infe.payload_off + 4u);
+                        uint32_t itype = abi::rd_be32(data + infe.payload_off + 8u);
+                        item_types[iid] = itype;
+                    } else if (iver == 3u && infe.payload_len >= 14u) {
+                        uint32_t iid = abi::rd_be32(data + infe.payload_off + 4u);
+                        uint32_t itype = abi::rd_be32(data + infe.payload_off + 10u);
+                        item_types[iid] = itype;
+                    }
+                }
+                cur = infe.next_off;
+            }
+        } else if (box.type == fourcc('i','l','o','c') && box.payload_len >= 8u) {
+            uint8_t ver = data[p0];
+            uint8_t off_sz = (data[p0 + 4u] >> 4) & 0x0Fu;
+            uint8_t len_sz = data[p0 + 4u] & 0x0Fu;
+            uint8_t base_sz = (data[p0 + 5u] >> 4) & 0x0Fu;
+            uint8_t idx_sz = (ver == 1u || ver == 2u) ? (data[p0 + 5u] & 0x0Fu) : 0u;
+            auto valid_sz = [](uint8_t s) { return s == 0u || s == 4u || s == 8u; };
+            if (valid_sz(off_sz) && valid_sz(len_sz) && valid_sz(base_sz) && valid_sz(idx_sz)) {
+                size_t cur = p0 + 6u;
+                uint32_t cnt = 0;
+                bool ok = true;
+                if (ver < 2u) {
+                    if (cur + 2u > pe) ok = false;
+                    else { cnt = abi::rd_be16(data + cur); cur += 2u; }
+                } else {
+                    if (cur + 4u > pe) ok = false;
+                    else { cnt = abi::rd_be32(data + cur); cur += 4u; }
+                }
+                for (uint32_t i = 0; ok && i < cnt; ++i) {
+                    uint32_t iid = 0;
+                    if (ver < 2u) {
+                        if (cur + 2u > pe) { ok = false; break; }
+                        iid = abi::rd_be16(data + cur);
+                        cur += 2u;
+                    } else {
+                        if (cur + 4u > pe) { ok = false; break; }
+                        iid = abi::rd_be32(data + cur);
+                        cur += 4u;
+                    }
+                    ItemLoc loc;
+                    if (ver == 1u || ver == 2u) {
+                        if (cur + 2u > pe) { ok = false; break; }
+                        loc.method = static_cast<uint8_t>(abi::rd_be16(data + cur) & 0x0Fu);
+                        cur += 2u;
+                    }
+                    if (cur + 2u > pe) { ok = false; break; }
+                    cur += 2u; // data_reference_index
+                    if (!read_be_n(cur, pe, base_sz, loc.base_offset)) { ok = false; break; }
+                    if (cur + 2u > pe) { ok = false; break; }
+                    uint16_t ext_cnt = abi::rd_be16(data + cur);
+                    cur += 2u;
+                    loc.extents.reserve(ext_cnt);
+                    for (uint16_t e = 0; e < ext_cnt; ++e) {
+                        uint64_t dummy_idx = 0, eoff = 0, elen = 0;
+                        if (!read_be_n(cur, pe, idx_sz, dummy_idx) ||
+                            !read_be_n(cur, pe, off_sz, eoff) ||
+                            !read_be_n(cur, pe, len_sz, elen)) {
+                            ok = false;
+                            break;
+                        }
+                        loc.extents.push_back({eoff, elen, len_sz == 0u});
+                    }
+                    if (ok) item_locs[iid] = std::move(loc);
+                }
+            }
+        } else if (box.type == fourcc('i','r','e','f') && box.payload_len >= 4u) {
+            uint8_t ver = data[p0];
+            size_t cur = p0 + 4u;
+            while (cur < pe) {
+                IsoBox refb;
+                if (!read_iso_box(data, cur, pe, refb)) break;
+                size_t rp = refb.payload_off;
+                size_t re = refb.next_off;
+                ItemRef ir;
+                ir.type = refb.type;
+                bool rok = true;
+                if (ver == 0u) {
+                    if (rp + 4u > re) rok = false;
+                    else {
+                        ir.from_id = abi::rd_be16(data + rp);
+                        uint16_t rcnt = abi::rd_be16(data + rp + 2u);
+                        rp += 4u;
+                        for (uint16_t k = 0; k < rcnt && rp + 2u <= re; ++k, rp += 2u)
+                            ir.to_ids.push_back(abi::rd_be16(data + rp));
+                    }
+                } else {
+                    if (rp + 6u > re) rok = false;
+                    else {
+                        ir.from_id = abi::rd_be32(data + rp);
+                        uint16_t rcnt = abi::rd_be16(data + rp + 4u);
+                        rp += 6u;
+                        for (uint16_t k = 0; k < rcnt && rp + 4u <= re; ++k, rp += 4u)
+                            ir.to_ids.push_back(abi::rd_be32(data + rp));
+                    }
+                }
+                if (rok) item_refs.push_back(std::move(ir));
+                cur = refb.next_off;
+            }
+        } else if (box.type == fourcc('i','p','r','p')) {
+            for (size_t cur = p0; cur < pe; ) {
+                IsoBox sub;
+                if (!read_iso_box(data, cur, pe, sub)) break;
+                if (sub.type == fourcc('i','p','c','o')) {
+                    for (size_t pc = sub.payload_off; pc < sub.next_off; ) {
+                        IsoBox pb;
+                        if (!read_iso_box(data, pc, sub.next_off, pb)) break;
+                        PropEntry pe_ent;
+                        if (pb.type == fourcc('i','s','p','e') && pb.payload_len >= 12u) {
+                            pe_ent.width = abi::rd_be32(data + pb.payload_off + 4u);
+                            pe_ent.height = abi::rd_be32(data + pb.payload_off + 8u);
+                        } else if (pb.type == fourcc('p','i','x','i') && pb.payload_len >= 5u) {
+                            pe_ent.pixi_channels = data[pb.payload_off + 4u];
+                        } else if (pb.type == fourcc('a','v','1','C') && pb.payload_len >= 4u) {
+                            pe_ent.av1c.assign(data + pb.payload_off, data + pb.next_off);
+                        } else if (pb.type == fourcc('a','u','x','C') && pb.payload_len > 4u) {
+                            const char* s = reinterpret_cast<const char*>(data + pb.payload_off + 4u);
+                            size_t slen = 0;
+                            const size_t max_s = pb.payload_len - 4u;
+                            while (slen < max_s && s[slen] != '\0') ++slen;
+                            if (std::string_view(s, slen) == "urn:mpeg:mpegB:cicp:systems:auxiliary:alpha")
+                                pe_ent.is_alpha_aux = true;
+                        }
+                        ipco_props.push_back(std::move(pe_ent));
+                        pc = pb.next_off;
+                    }
+                } else if (sub.type == fourcc('i','p','m','a') && sub.payload_len >= 8u) {
+                    uint8_t ver = data[sub.payload_off];
+                    uint32_t flags = (static_cast<uint32_t>(data[sub.payload_off + 1u]) << 16) |
+                                     (static_cast<uint32_t>(data[sub.payload_off + 2u]) << 8) |
+                                     static_cast<uint32_t>(data[sub.payload_off + 3u]);
+                    uint32_t ecnt = abi::rd_be32(data + sub.payload_off + 4u);
+                    size_t mp = sub.payload_off + 8u;
+                    for (uint32_t e = 0; e < ecnt && mp < sub.next_off; ++e) {
+                        uint32_t iid = 0;
+                        if (ver < 1u) {
+                            if (mp + 2u > sub.next_off) break;
+                            iid = abi::rd_be16(data + mp);
+                            mp += 2u;
+                        } else {
+                            if (mp + 4u > sub.next_off) break;
+                            iid = abi::rd_be32(data + mp);
+                            mp += 4u;
+                        }
+                        if (mp >= sub.next_off) break;
+                        uint8_t acnt = data[mp++];
+                        auto& dst_p = item_props[iid];
+                        for (uint8_t a = 0; a < acnt; ++a) {
+                            uint16_t pidx = 0;
+                            if (flags & 1u) {
+                                if (mp + 2u > sub.next_off) break;
+                                pidx = static_cast<uint16_t>(abi::rd_be16(data + mp) & 0x7FFFu);
+                                mp += 2u;
+                            } else {
+                                if (mp >= sub.next_off) break;
+                                pidx = static_cast<uint16_t>(data[mp++] & 0x7Fu);
+                            }
+                            if (pidx >= 1u && pidx <= ipco_props.size()) {
+                                const auto& src_p = ipco_props[pidx - 1u];
+                                if (src_p.width > 0 && src_p.height > 0) {
+                                    dst_p.width = src_p.width;
+                                    dst_p.height = src_p.height;
+                                }
+                                if (src_p.pixi_channels > 0) dst_p.pixi_channels = src_p.pixi_channels;
+                                if (src_p.is_alpha_aux) dst_p.is_alpha_aux = true;
+                                if (!src_p.av1c.empty()) dst_p.av1c = src_p.av1c;
+                            }
+                        }
+                    }
+                }
+                cur = sub.next_off;
+            }
+        }
+        pos = box.next_off;
+    }
+
+    // Fallback to first 'av01' item if pitm was omitted
+    if (!has_primary) {
+        for (const auto& kv : item_types) {
+            if (kv.second == fourcc('a','v','0','1')) {
+                primary_id = kv.first;
+                has_primary = true;
+                break;
+            }
+        }
+    }
+    if (!has_primary) return false;
+    auto tit = item_types.find(primary_id);
+    if (tit != item_types.end() && tit->second != fourcc('a','v','0','1')) return false;
+
+    auto extract_item = [&](uint32_t iid, std::vector<uint8_t>& bytes) -> bool {
+        bytes.clear();
+        auto lit = item_locs.find(iid);
+        if (lit == item_locs.end() || lit->second.extents.empty()) return false;
+        const auto& loc = lit->second;
+        if (loc.method > 1u) return false;
+        const size_t base_start = (loc.method == 1u) ? idat_off : 0u;
+        const size_t base_limit = (loc.method == 1u) ? (idat_off + idat_len) : len;
+        if (base_start > len || base_limit > len) return false;
+        for (const auto& ext : loc.extents) {
+            if (loc.base_offset > base_limit - base_start) return false;
+            uint64_t rel = loc.base_offset + ext.offset;
+            if (rel > base_limit - base_start) return false;
+            size_t abs_off = base_start + static_cast<size_t>(rel);
+            size_t avail = base_limit - abs_off;
+            size_t elen = ext.length_implicit ? avail : static_cast<size_t>(ext.length);
+            if (!ext.length_implicit && ext.length > avail) return false;
+            bytes.insert(bytes.end(), data + abs_off, data + abs_off + elen);
+        }
+        return !bytes.empty();
+    };
+
+    auto decode_av1_item = [&](uint32_t iid, media::VideoFrame& vf) -> bool {
+        std::vector<uint8_t> payload;
+        if (!extract_item(iid, payload)) return false;
+        media::StreamInfo st;
+        st.type = media::MediaType::Video;
+        st.codec = media::CodecId::Av1;
+        auto pit = item_props.find(iid);
+        if (pit != item_props.end()) {
+            st.width = pit->second.width;
+            st.height = pit->second.height;
+            st.extradata = pit->second.av1c;
+        }
+        media::Av1VideoDecoder dec;
+        if (!dec.open(st)) return false;
+        media::Packet pkt;
+        pkt.keyframe = true;
+        pkt.data = std::move(payload);
+        return dec.decode(pkt, vf) && vf.valid();
+    };
+
+    media::VideoFrame color_vf;
+    if (!decode_av1_item(primary_id, color_vf)) return false;
+
+    uint32_t out_w = color_vf.width;
+    uint32_t out_h = color_vf.height;
+    auto ppit = item_props.find(primary_id);
+    if (ppit != item_props.end() && ppit->second.width > 0 && ppit->second.height > 0 &&
+        ppit->second.width <= color_vf.width && ppit->second.height <= color_vf.height) {
+        out_w = ppit->second.width;
+        out_h = ppit->second.height;
+    }
+
+    out.width = static_cast<int>(out_w);
+    out.height = static_cast<int>(out_h);
+    out.gl_tex_id = 0;
+    if (out_w == color_vf.width && out_h == color_vf.height) {
+        out.rgba = std::move(color_vf.rgba);
+    } else {
+        out.rgba.resize(static_cast<size_t>(out_w) * out_h * 4u);
+        for (uint32_t y = 0; y < out_h; ++y) {
+            std::memcpy(out.rgba.data() + static_cast<size_t>(y) * out_w * 4u,
+                        color_vf.rgba.data() + static_cast<size_t>(y) * color_vf.width * 4u,
+                        static_cast<size_t>(out_w) * 4u);
+        }
+    }
+
+    // Optional alpha auxiliary item: iref 'auxl' (from alpha -> to primary) + auxC alpha URN
+    uint32_t alpha_id = 0;
+    bool has_alpha = false;
+    for (const auto& ir : item_refs) {
+        if (ir.type != fourcc('a','u','x','l')) continue;
+        for (uint32_t tid : ir.to_ids) {
+            if (tid == primary_id) {
+                auto apit = item_props.find(ir.from_id);
+                if (apit != item_props.end() && apit->second.is_alpha_aux) {
+                    alpha_id = ir.from_id;
+                    has_alpha = true;
+                    break;
+                }
+            }
+        }
+        if (has_alpha) break;
+    }
+
+    if (has_alpha) {
+        media::VideoFrame alpha_vf;
+        if (decode_av1_item(alpha_id, alpha_vf)) {
+            bool premul = false;
+            for (const auto& ir : item_refs) {
+                if (ir.type == fourcc('p','r','e','m') && ir.from_id == primary_id) {
+                    for (uint32_t tid : ir.to_ids) {
+                        if (tid == alpha_id) { premul = true; break; }
+                    }
+                }
+            }
+            const uint32_t cw = std::min(out_w, alpha_vf.width);
+            const uint32_t ch = std::min(out_h, alpha_vf.height);
+            for (uint32_t y = 0; y < ch; ++y) {
+                uint8_t* dst = out.rgba.data() + static_cast<size_t>(y) * out_w * 4u;
+                const uint8_t* asrc = alpha_vf.rgba.data() + static_cast<size_t>(y) * alpha_vf.width * 4u;
+                for (uint32_t x = 0; x < cw; ++x) {
+                    uint8_t a = asrc[x * 4u];
+                    dst[x * 4u + 3u] = a;
+                    if (premul && a > 0 && a < 255) {
+                        dst[x * 4u + 0u] = static_cast<uint8_t>(std::min<uint32_t>(255u, (static_cast<uint32_t>(dst[x * 4u + 0u]) * 255u + a / 2u) / a));
+                        dst[x * 4u + 1u] = static_cast<uint8_t>(std::min<uint32_t>(255u, (static_cast<uint32_t>(dst[x * 4u + 1u]) * 255u + a / 2u) / a));
+                        dst[x * 4u + 2u] = static_cast<uint8_t>(std::min<uint32_t>(255u, (static_cast<uint32_t>(dst[x * 4u + 2u]) * 255u + a / 2u) / a));
+                    }
+                }
+            }
+        }
+    }
+
+    return out.valid();
+}
 
 bool from_media_frame(media::ImageFrame&& src, Image& out) {
     if (!src.valid() || src.format != media::PixelFormat::Rgba8) return false;
@@ -75,6 +536,9 @@ bool decode_image(const uint8_t* data, size_t len, Image& out) {
     media::ImageFrame frame;
     if (media::decode_image(data, len, frame)) {
         return from_media_frame(std::move(frame), out);
+    }
+    if (decode_avif_internal(data, len, out)) {
+        return true;
     }
     // Standalone SVG text (e.g. image/svg+xml)
     std::string_view sv(reinterpret_cast<const char*>(data), len);

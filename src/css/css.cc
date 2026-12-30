@@ -851,10 +851,18 @@ void parse_rules_into(std::string_view s, Stylesheet& sheet, uint32_t& order, co
                             if (raw.size() >= 2 && (raw.front() == '"' || raw.front() == '\''))
                                 raw = raw.substr(1, raw.size() - 2);
                             std::string low = ascii_lower(raw);
-                            // Prefer TTF/OTF/WOFF1 over WOFF2 when multiple sources are listed
-                            bool preferred = (low.find(".ttf") != std::string::npos ||
+                            size_t comma = d.value.find(',', c + 1);
+                            std::string tail = ascii_lower(std::string_view(d.value).substr(
+                                c + 1, (comma == std::string::npos ? d.value.size() : comma) - (c + 1)));
+                            // Accept and prefer WOFF2, TTF, OTF, and WOFF1 web font sources
+                            bool preferred = (low.find(".woff2") != std::string::npos ||
+                                              tail.find("woff2") != std::string::npos ||
+                                              low.find(".ttf") != std::string::npos ||
                                               low.find(".otf") != std::string::npos ||
-                                              (low.find(".woff") != std::string::npos && low.find(".woff2") == std::string::npos));
+                                              low.find(".woff") != std::string::npos ||
+                                              tail.find("truetype") != std::string::npos ||
+                                              tail.find("opentype") != std::string::npos ||
+                                              tail.find("woff") != std::string::npos);
                             if (ff.src_url.empty() || preferred) ff.src_url = std::string(raw);
                             if (preferred) break;
                             u = d.value.find("url(", c + 1);

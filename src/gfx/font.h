@@ -8,10 +8,31 @@
 
 #include <cstdint>
 #include <memory>
+#include <string>
 #include <string_view>
 #include <vector>
 
 namespace brwsr {
+
+enum class TextDirection : uint8_t {
+    Auto = 0,
+    Ltr,
+    Rtl,
+};
+
+struct ShapedGlyph {
+    uint32_t codepoint = 0;
+    float x = 0.0f;
+    float advance = 0.0f;
+    bool rtl = false;
+};
+
+// Lightweight UAX #9 Unicode BiDi helpers for RTL/LTR visual run reordering
+bool is_rtl_codepoint(uint32_t cp);
+std::vector<uint32_t> bidi_reorder_visual(const std::vector<uint32_t>& logical,
+                                          TextDirection base_dir = TextDirection::Auto);
+std::string bidi_reorder_utf8(std::string_view utf8_text,
+                              TextDirection base_dir = TextDirection::Auto);
 
 struct GlyphBitmap {
     int width = 0;
@@ -38,7 +59,10 @@ public:
 
     FontMetrics metrics(FontFamily family, float size_px, int weight, bool italic);
     const GlyphBitmap& glyph(uint32_t codepoint, FontFamily family, float size_px, int weight, bool italic);
+    float kerning(uint32_t left_cp, uint32_t right_cp, FontFamily family, float size_px, int weight, bool italic);
     float measure_text(std::string_view utf8_text, FontFamily family, float size_px, int weight, bool italic);
+    std::vector<ShapedGlyph> layout_text(std::string_view utf8_text, FontFamily family, float size_px,
+                                         int weight, bool italic, TextDirection base_dir = TextDirection::Auto);
     bool load_font_memory(std::string_view family_name, const uint8_t* data, size_t len,
                           int weight = 400, bool italic = false);
     size_t loaded_web_font_count() const;
