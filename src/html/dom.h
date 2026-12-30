@@ -4,6 +4,8 @@
 
 #pragma once
 
+#include "core/id_map.h"
+
 #include <cstdint>
 #include <functional>
 #include <iterator>
@@ -24,8 +26,12 @@ struct Node;
 
 // Node ids of one page: a top-level document and all its frames share the table. Ids are never reused.
 struct NodeTable {
-    std::vector<Node*> slots{nullptr};
+    IdMap<Node*> nodes;
+    uint32_t next_id = 1;
     Document* page = nullptr; // inherits nodes that outlive a frame's document
+    // Set once the nodes joined another page: id n became n + moved_by there
+    std::shared_ptr<NodeTable> moved_to;
+    uint32_t moved_by = 0;
 };
 
 // Read-only outside Document: id, owner and table slot change together (Document::adopt / release).
@@ -57,7 +63,12 @@ class NodeRef {
 public:
     NodeRef() = default;
     NodeRef(const Node* n);
-    Node* get() const { return _table ? _table->slots[_id] : nullptr; }
+    Node* get() const {
+        const NodeTable* t = _table.get();
+        uint32_t id = _id;
+        for (; t && t->moved_to; t = t->moved_to.get()) id += t->moved_by;
+        return t ? t->nodes.get(id) : nullptr;
+    }
     operator Node*() const { return get(); }
     Node* operator->() const { return get(); }
 private:
@@ -284,8 +295,8 @@ struct Document {
     // Makes this document a frame of `page`: its nodes get ids that are unique across the page.
     void join_page(Document& page);
     bool same_page(const Document& o) const { return _table == o._table; }
-    // Exclusive upper bound of the node ids in use on this page.
-    uint32_t node_id_limit() const { return static_cast<uint32_t>(_table->slots.size()); }
+    // Live nodes owned by this document, detached ones included.
+    size_t node_count() const { return _owned; }
 
     void set_focused(Node* node);
 

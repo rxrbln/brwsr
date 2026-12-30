@@ -346,8 +346,8 @@ struct LayoutCtx {
     float             vw = 1280.0f;
     float             vh = 800.0f;
     float             root_font = 16.0f;
-    std::vector<uint32_t> dom_order;
-    std::vector<uint32_t> dom_order_end;
+    IdMap<uint32_t> dom_order;
+    IdMap<uint32_t> dom_order_end;
     std::vector<PendingOof>* cur_pending_abs = nullptr;
     std::vector<PendingOof>* cur_pending_fixed = nullptr;
     const SubgridTracks* pending_subgrid = nullptr;
@@ -507,13 +507,11 @@ struct LayoutCtx {
     }
 
     uint32_t order_of(const Node* n) const {
-        if (!n || n->id >= dom_order.size()) return 0u;
-        return dom_order[n->id];
+        return n ? dom_order.get(n->id) : 0u;
     }
 
     uint32_t end_order_of(const Node* n) const {
-        if (!n || n->id >= dom_order_end.size()) return order_of(n) + 1u;
-        uint32_t e = dom_order_end[n->id];
+        uint32_t e = n ? dom_order_end.get(n->id) : 0u;
         return e ? e : (order_of(n) + 1u);
     }
 
@@ -4549,24 +4547,16 @@ std::unique_ptr<LayoutBox> compute_layout(const Document& doc,
     Node* root_elem = doc.document_element();
     if (!root_elem) return nullptr;
 
-    const size_t initial_nid_cap = static_cast<size_t>(doc.node_id_limit());
-    ctx.dom_order.assign(initial_nid_cap, 0u);
-    ctx.dom_order_end.assign(initial_nid_cap, 0u);
-
     uint32_t next_ord = 1;
     std::function<void(const Node*)> assign_order = [&](const Node* n) {
         if (!n) return;
         const uint32_t nid = n->id;
-        if (nid >= ctx.dom_order.size()) {
-            ctx.dom_order.resize(static_cast<size_t>(nid) + 1u, 0u);
-            ctx.dom_order_end.resize(static_cast<size_t>(nid) + 1u, 0u);
-        }
-        ctx.dom_order[nid] = next_ord++;
+        ctx.dom_order.set(nid, next_ord++);
         if (n->shadow_root) {
             for (const auto& ch : n->shadow_root->children) assign_order(ch.get());
         }
         for (const auto& ch : n->children) assign_order(ch.get());
-        ctx.dom_order_end[nid] = next_ord++;
+        ctx.dom_order_end.set(nid, next_ord++);
     };
     assign_order(root_elem);
 

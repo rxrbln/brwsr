@@ -623,11 +623,12 @@ Document::~Document() {
     root.reset();
     Document* heir = (_table->page != this) ? _table->page : nullptr;
     // Script may still hold detached nodes: the page inherits them, or they become ownerless.
-    for (size_t i = 0; _owned && i < _table->slots.size(); ++i) {
-        Node* n = _table->slots[i];
-        if (!n || n->owner_doc != this) continue;
-        if (heir) heir->adopt_one(n);
-        else release(n);
+    if (_owned) {
+        _table->nodes.for_each([&](uint32_t, Node* n) {
+            if (n->owner_doc != this) return;
+            if (heir) heir->adopt_one(n);
+            else release(n);
+        });
     }
     if (_table->page == this) _table->page = nullptr;
 }
@@ -649,8 +650,8 @@ void Document::adopt_one(Node* n) {
     n->owner_doc._doc = this;
     ++_owned;
     if (n->id == 0) {
-        n->id._v = node_id_limit();
-        _table->slots.push_back(n);
+        n->id._v = _table->next_id++;
+        _table->nodes.set(n->id, n);
     }
     if (n->iframe_doc) n->iframe_doc->join_page(*this);
     if (n->iframe_doc || (n->is_element() && n->tag == "iframe")) _has_iframes = true;
@@ -669,7 +670,7 @@ void Document::release(Node* n) {
     if (!n || n->owner_doc != this) return;
     if (_table->page && _table->page->on_node_destroyed) _table->page->on_node_destroyed(n);
     forget(n);
-    _table->slots[n->id] = nullptr;
+    _table->nodes.set(n->id, nullptr);
     n->id._v = 0;
     n->owner_doc._doc = nullptr;
 }
@@ -678,14 +679,17 @@ void Document::join_page(Document& page) {
     if (_table == page._table) return;
     const std::shared_ptr<NodeTable> from = _table;
     const std::shared_ptr<NodeTable> to = page._table;
-    for (Node* n : from->slots) {
-        if (!n) continue;
+    from->moved_by = to->next_id - 1;
+    from->nodes.for_each([&](uint32_t id, Node* n) {
         n->owner_doc->_table = to;
-        n->id._v = page.node_id_limit();
-        to->slots.push_back(n);
-    }
-    from->slots.assign(1, nullptr);
+        n->id._v = id + from->moved_by;
+        to->nodes.set(n->id, n);
+    });
+    to->next_id += from->next_id - 1;
+    from->nodes = {};
     from->page = nullptr;
+    from->moved_to = to;
+    _table = to;
 }
 
 void Document::mark_dirty() {
@@ -948,8 +952,7 @@ bool Document::is_unique_id(std::string_view id) const {
 }
 
 Node* Document::find_by_node_id(uint32_t nid) const {
-    if (nid >= _table->slots.size()) return nullptr;
-    Node* n = _table->slots[nid];
+    Node* n = _table->nodes.get(nid);
     // The page also resolves nodes that belong to its frames.
     return (n && (n->owner_doc == this || _table->page == this)) ? n : nullptr;
 }

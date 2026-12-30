@@ -4801,7 +4801,7 @@ StyleMap compute_styles(const Document& doc, const std::vector<Stylesheet>& auth
     ScopedHasMemo has_memo;
 
     StyleMap out;
-    out.reserve(doc.node_id_limit() / 2u + 8u);
+    out.reserve(doc.node_count() / 2u + 8u);
     if (doc.root) {
         StyleWalker walker{compiled->reg_props, compiled->default_root_custom_props, out, env, doc.url_hash,
                            {}, {}, {}, {}, {}, {}, {}};

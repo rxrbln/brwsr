@@ -6,7 +6,8 @@
 #include "html/parser.h"
 #include "js/js_engine.h"
 
-#include <chrono>
+#include <algorithm>
+#include <ctime>
 #include <cstdio>
 #include <memory>
 #include <string>
@@ -35,8 +36,8 @@ struct Page {
     }
 };
 
-double ms_since(std::chrono::steady_clock::time_point t0) {
-    return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+double cpu_ms_since(std::clock_t t0) {
+    return 1000.0 * static_cast<double>(std::clock() - t0) / CLOCKS_PER_SEC;
 }
 
 // Every node below `root` has the expected owner and is what its id resolves to.
@@ -112,6 +113,52 @@ void test_frame_documents() {
     CHECK(late->body()->text_content() == "late" && consistent(*late, late->root.get(), late.get()));
 }
 
+void test_node_ref_follows_join() {
+    auto page = parse_html("<body><p>host</p></body>");
+    auto frame = parse_html("<body><i id=i>1</i><b id=b>2</b></body>");
+    Node* i = frame->get_element_by_id("i");
+    Node* b = frame->get_element_by_id("b");
+    // Old ids beyond anything the emptied table can hold
+    for (int k = 0; k < 3000; ++k) frame->create_text("gap");
+    auto late = frame->create_element("u");
+    NodeRef ri(i), rb(b), rl(late.get());
+    const uint32_t old_id = late->id;
+    frame->join_page(*page);
+    CHECK(late->id != old_id && ri == i && rb == b && rl == late.get());
+    CHECK(consistent(*page, frame->root.get(), frame.get()));
+
+    // Across a second move, and after new nodes were created on the page
+    auto top = parse_html("<body><p>top</p></body>");
+    page->join_page(*top);
+    auto fresh = page->create_element("s");
+    CHECK(ri == i && rl == late.get() && top->find_by_node_id(fresh->id) == fresh.get());
+    b->parent->remove_child(b);
+    late.reset();
+    CHECK(ri == i && !rb && !rl);
+    frame.reset();
+    CHECK(!ri);
+}
+
+void test_id_storage_follows_live_nodes() {
+    auto doc = parse_html("<html><body><p id=p>x</p></body></html>");
+    const size_t live = doc->node_count();
+    Node* body = doc->body();
+    for (int round = 0; round < 200; ++round) {
+        for (int k = 0; k < 1000; ++k) body->append_child(doc->create_element("i"));
+        while (body->children.size() > 1) body->remove_child(body->children.back().get());
+    }
+    NodeRef p(doc->get_element_by_id("p"));
+    auto last = doc->create_element("u");
+    CHECK(doc->node_count() == live + 1 && last->id > 200000u && p && p->id < 100u);
+
+    IdMap<uint32_t> m;
+    for (uint32_t id = 1; id <= 1000000; ++id) {
+        m.set(id, id);
+        if (id > 100) m.set(id - 100, 0);
+    }
+    CHECK(m.page_count() <= 3 && m.get(1000000) == 1000000 && m.get(5) == 0 && m.get(5000000) == 0);
+}
+
 void test_script_moves_between_documents() {
     Page p("<body><div id=d></div><iframe id=f></iframe></body>");
     CHECK(p.eval("var f = document.getElementById('f'), fd = f.contentDocument, d = document.getElementById('d');"
@@ -178,17 +225,21 @@ void test_child_list() {
 }
 
 void test_remove_first_scales() {
-    auto run = [](size_t n) {
-        auto doc = parse_html("<body></body>");
-        Node* body = doc->body();
-        for (size_t i = 0; i < n; ++i) body->append_child(doc->create_element("p"));
-        const auto t0 = std::chrono::steady_clock::now();
-        while (!body->children.empty()) body->remove_child(body->children[0].get());
-        return ms_since(t0);
+    // Processor time, best of three: independent of other load on the machine
+    auto best = [](size_t n) {
+        double ms = 1e30;
+        for (int round = 0; round < 3; ++round) {
+            auto doc = parse_html("<body></body>");
+            Node* body = doc->body();
+            for (size_t i = 0; i < n; ++i) body->append_child(doc->create_element("p"));
+            const std::clock_t t0 = std::clock();
+            while (!body->children.empty()) body->remove_child(body->children[0].get());
+            ms = std::min(ms, cpu_ms_since(t0));
+        }
+        return ms;
     };
-    run(20000);
     // Quadratic behaviour would need a factor of 64
-    const double small = run(20000), large = run(160000);
+    const double small = best(20000), large = best(160000);
     CHECK(large < small * 32 + 20);
 }
 
@@ -229,6 +280,8 @@ void test_browser_document_swap() {
 void run_life_tests() {
     test_adopt_invariant();
     test_frame_documents();
+    test_node_ref_follows_join();
+    test_id_storage_follows_live_nodes();
     test_script_moves_between_documents();
     test_child_list();
     test_remove_first_scales();
