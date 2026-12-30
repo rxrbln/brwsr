@@ -3428,6 +3428,7 @@ const Stylesheet& default_ua_stylesheet() {
         audio[controls] { display: inline-block; width: 300px; height: 36px; background-color: #0f172a; border-radius: 6px; }
         button { display: inline-block; padding: 4px 12px; background-color: #e2e8f0; color: #0f172a; border: 1px solid #94a3b8; border-radius: 6px; }
         input, select, textarea { display: inline-block; padding: 4px 8px; background-color: #ffffff; color: #0f172a; border: 1px solid #94a3b8; border-radius: 4px; }
+        input[type="range"] { padding: 0; border: 0; background-color: transparent; box-sizing: border-box; width: 129px; height: 16px; }
         input:focus, select:focus, textarea:focus, button:focus { border-color: #2563eb; }
         input:disabled, select:disabled, textarea:disabled, button:disabled { opacity: 0.6; }
     )CSS");

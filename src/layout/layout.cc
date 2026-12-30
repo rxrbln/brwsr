@@ -3103,6 +3103,9 @@ struct LayoutCtx {
                 box->style.border_radius = ascii_ieq(type, "radio") ? 7.0f : 3.0f;
                 box->style.border_radius_pct = false;
                 box->style.background = node->is_checked() ? Color::rgb(37, 99, 235) : Color::white();
+            } else if (node->tag == "input" && ascii_ieq(type, "range")) {
+                // HTML5 §4.10.5.1.13 Range state: track + thumb painted in paint.cc; no text runs
+                box->content_box.h = 16.0f;
             } else if (node->tag == "select") {
                 float lh = st.font_size * st.line_height;
                 std::string label = node->selected_option_label();

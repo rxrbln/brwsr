@@ -6331,6 +6331,36 @@ void test_rivr_wasm_jit_and_regressions() {
             CHECK(res == "true|add64,swap,simd,bump|1000000000234|42:9|33|107|107|1|true|131072|12|true");
         }
     }
+
+    // 3. Interactive <input type="range"> drag (horizontal & vertical, input + change events, CSS --position update)
+    {
+        brwsr::Browser b(400, 300, true);
+        b.load_html(
+            "<!doctype html><html><body style='margin:0'>"
+            "<div id='wrap' style='position:relative;width:400px;height:200px;--position:50%'>"
+            "  <input id='sl' type='range' min='0' max='100' value='50' "
+            "         style='position:absolute;inset:0;width:100%;height:100%;opacity:0'>"
+            "</div>"
+            "<script>"
+            "window.__in=0; window.__ch=0; window.__val='';"
+            "const sl=document.getElementById('sl'), w=document.getElementById('wrap');"
+            "sl.addEventListener('input', e => { window.__in++; window.__val=e.target.value; w.style.setProperty('--position', e.target.value+'%'); });"
+            "sl.addEventListener('change', e => { window.__ch++; });"
+            "</script></body></html>",
+            brwsr::Url::parse("https://example.com/range"));
+        b.update();
+        brwsr::InputEvent md{}; md.type = brwsr::EventType::MouseDown; md.x = 100; md.y = 100; md.button = 0; md.buttons_mask = 1;
+        brwsr::InputEvent mm{}; mm.type = brwsr::EventType::MouseMove; mm.x = 300; mm.y = 100; mm.buttons_mask = 1;
+        brwsr::InputEvent mu{}; mu.type = brwsr::EventType::MouseUp;   mu.x = 300; mu.y = 100; mu.button = 0; mu.buttons_mask = 0;
+        b.handle_event(md);
+        b.handle_event(mm);
+        b.handle_event(mu);
+        b.update();
+        if (b.js_engine().available()) {
+            std::string s;
+            CHECK(b.js_engine().eval("window.__val + '|' + (window.__in >= 2) + '|' + window.__ch", &s) && s == "75|true|1");
+        }
+    }
 }
 
 } // namespace

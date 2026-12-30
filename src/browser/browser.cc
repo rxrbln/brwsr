@@ -529,6 +529,7 @@ bool Browser::load_html(std::string_view html, const Url& base_url) {
     _active_node = nullptr;
     _mousedown_node = nullptr;
     _scrubbing_media = nullptr;
+    _dragging_range = nullptr;
     _open_select = nullptr;
     _open_select_hover = -1;
     _focus_initial_value.clear();
@@ -586,6 +587,7 @@ bool Browser::load_html(std::string_view html, const Url& base_url) {
         if (_active_node == n) _active_node = nullptr;
         if (_mousedown_node == n) _mousedown_node = nullptr;
         if (_scrubbing_media == n) _scrubbing_media = nullptr;
+        if (_dragging_range == n) _dragging_range = nullptr;
         if (_open_select == n) { _open_select = nullptr; _open_select_hover = -1; }
         _active_transitions.erase(n);
         _styles.erase(n);
@@ -4264,6 +4266,53 @@ void Browser::position_caret_at(Node* node, float doc_x, float doc_y) {
     if (_doc) _doc->dirty_layout = true;
 }
 
+bool Browser::update_range_from_pointer(Node* n, float doc_x, float doc_y, bool fire_change) {
+    if (!n || !n->is_element() || n->tag != "input" || !ascii_ieq(n->attr("type"), "range") || !_layout || !_doc)
+        return false;
+    const LayoutBox* lb = _layout->find_box(n);
+    if (!lb || lb->border_box.w < 1.0f || lb->border_box.h < 1.0f) return false;
+    const Rect& bb = lb->border_box;
+    float rmin = 0.0f, rmax = 100.0f, rstep = 1.0f;
+    bool step_any = false;
+    if (n->has_attr("min")) parse_float(n->attr("min"), rmin);
+    if (n->has_attr("max")) parse_float(n->attr("max"), rmax);
+    if (rmax <= rmin) rmax = rmin + 100.0f;
+    if (n->has_attr("step")) {
+        std::string_view sv = trim_view(n->attr("step"));
+        if (ascii_ieq(sv, "any")) step_any = true;
+        else if (parse_float(sv, rstep) && rstep <= 0.0f) rstep = 1.0f;
+    }
+    const float frac = (bb.w >= bb.h)
+        ? std::clamp((doc_x - bb.x) / std::max(1.0f, bb.w), 0.0f, 1.0f)
+        : std::clamp(1.0f - (doc_y - bb.y) / std::max(1.0f, bb.h), 0.0f, 1.0f);
+    float val = rmin + frac * (rmax - rmin);
+    if (!step_any && rstep > 0.0f) {
+        val = rmin + std::round((val - rmin) / rstep) * rstep;
+        val = std::clamp(val, rmin, rmax);
+    }
+    char buf[64];
+    if (std::fabs(val - std::round(val)) < 1e-4f) {
+        std::snprintf(buf, sizeof(buf), "%.0f", std::round(val));
+    } else {
+        std::snprintf(buf, sizeof(buf), "%.4g", val);
+    }
+    std::string next_val(buf);
+    const bool changed = (n->get_control_value() != next_val);
+    if (changed) {
+        n->set_control_value(next_val);
+        _doc->dirty_paint = true;
+        _dirty_present = true;
+        DomInputEvent ie;
+        ie.data = next_val;
+        ie.input_type = "insertReplacementText";
+        _js.dispatch_input_event(n, "input", ie);
+    }
+    if (fire_change) {
+        _js.dispatch_event(n, "change");
+    }
+    return changed;
+}
+
 void Browser::update_hover(int mx, int my, const InputEvent* src_ev) {
     _last_mouse_x = mx;
     _last_mouse_y = my;
@@ -4355,6 +4404,11 @@ void Browser::update_hover(int mx, int my, const InputEvent* src_ev) {
                                         0, btns, 1, "mouse", ctrl, shift, alt, meta, 0, nullptr);
         _js.dispatch_pointer_event(hit, "pointermove", pe_mv);
         _js.dispatch_mouse_event(hit, "mousemove", pe_mv);
+    }
+
+    // Live <input type="range"> drag scrubbing while left mouse button is held
+    if (_dragging_range && (btns & 1u) && _layout) {
+        update_range_from_pointer(_dragging_range, dx, dy, false);
     }
 
     // Live <video>/<audio> seekbar drag-scrubbing while left mouse button is held
@@ -4604,6 +4658,11 @@ void Browser::handle_mouse_down(const InputEvent& ev) {
         if (foc && is_text_editable_input(foc)) {
             position_caret_at(foc, dx, dy);
         }
+        // Start <input type="range"> drag-scrubbing immediately on left mouse press
+        if (hit && hit->is_element() && hit->tag == "input" && ascii_ieq(hit->attr("type"), "range")) {
+            _dragging_range = hit;
+            update_range_from_pointer(hit, dx, dy, false);
+        }
         // Start seekbar drag-scrubbing if pressing directly on a media element's controls timeline
         for (Node* cur = hit; cur; cur = cur->parent) {
             if (cur->is_element() && (cur->tag == "video" || cur->tag == "audio") && cur->has_attr("controls")) {
@@ -4635,6 +4694,20 @@ void Browser::handle_mouse_up(const InputEvent& ev) {
     const uint32_t bit = (ev.button == 0) ? 1u : (ev.button == 2 ? 2u : 4u);
     _pointer_buttons = ev.buttons_mask ? ev.buttons_mask : (_pointer_buttons & ~bit);
     clear_active_state();
+
+    if (_dragging_range && ev.button == 0) {
+        Node* rg = _dragging_range;
+        _dragging_range = nullptr;
+        _mousedown_node = nullptr;
+        float rdx = 0.0f, rdy = 0.0f;
+        if (static_cast<float>(ev.y) >= chrome_height()) {
+            screen_to_doc(static_cast<float>(ev.x), static_cast<float>(ev.y), rdx, rdy);
+            update_range_from_pointer(rg, rdx, rdy, true);
+        } else {
+            _js.dispatch_event(rg, "change");
+        }
+        return;
+    }
 
     if (_scrubbing_media && ev.button == 0) {
         Node* sm = _scrubbing_media;

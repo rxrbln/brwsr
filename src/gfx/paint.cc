@@ -586,9 +586,37 @@ void paint_box_self(const LayoutBox& box, std::vector<DrawCmd>& out, float op, b
         out.push_back(std::move(cmd));
     }
 
-    // 5b. Native form control indicators (checked checkbox/radio, select chevron)
+    // 5b. Native form control indicators (checked checkbox/radio, range slider, select chevron)
     if (st.visible && box.node && box.node->is_element()) {
-        if (box.node->tag == "input" && box.node->is_checked()) {
+        if (box.node->tag == "input" && ascii_ieq(box.node->attr("type"), "range") && bb.w >= 4.0f && bb.h >= 4.0f) {
+            float rmin = 0.0f, rmax = 100.0f;
+            if (box.node->has_attr("min")) parse_float(box.node->attr("min"), rmin);
+            if (box.node->has_attr("max")) parse_float(box.node->attr("max"), rmax);
+            if (rmax <= rmin) rmax = rmin + 100.0f;
+            float rval = (rmin + rmax) * 0.5f;
+            std::string cv = box.node->get_control_value();
+            if (!cv.empty()) parse_float(cv, rval);
+            float frac = std::clamp((rval - rmin) / (rmax - rmin), 0.0f, 1.0f);
+            const Color track_col = Color::rgba(148, 163, 184, 160);
+            const Color fill_col  = Color::rgb(56, 189, 248);
+            const Color thumb_col = Color::white();
+            if (bb.w >= bb.h) {
+                float th = std::clamp(bb.h * 0.25f, 3.0f, 6.0f);
+                float ty = bb.y + (bb.h - th) * 0.5f;
+                DisplayList::fill_rect_into(out, {bb.x, ty, bb.w, th}, track_col, th * 0.5f, op);
+                if (frac > 0.0f) DisplayList::fill_rect_into(out, {bb.x, ty, bb.w * frac, th}, fill_col, th * 0.5f, op);
+                float knob = std::clamp(std::min(bb.h, 14.0f), 8.0f, 16.0f);
+                float kx = bb.x + frac * std::max(0.0f, bb.w - knob);
+                DisplayList::fill_rect_into(out, {kx, bb.y + (bb.h - knob) * 0.5f, knob, knob}, thumb_col, knob * 0.5f, op);
+            } else {
+                float tw = std::clamp(bb.w * 0.45f, 3.0f, 6.0f);
+                float tx = bb.x + (bb.w - tw) * 0.5f;
+                DisplayList::fill_rect_into(out, {tx, bb.y, tw, bb.h}, track_col, tw * 0.5f, op);
+                float knob = std::clamp(std::min(bb.w + 4.0f, 14.0f), 8.0f, 16.0f);
+                float ky = bb.y + (1.0f - frac) * std::max(0.0f, bb.h - knob);
+                DisplayList::fill_rect_into(out, {bb.x + (bb.w - knob) * 0.5f, ky, knob, knob}, thumb_col, knob * 0.5f, op);
+            }
+        } else if (box.node->tag == "input" && box.node->is_checked()) {
             std::string_view type = box.node->attr("type");
             if (ascii_ieq(type, "radio")) {
                 float dot = std::max(4.0f, std::min(bb.w, bb.h) * 0.42f);

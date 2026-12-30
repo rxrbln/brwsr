@@ -312,6 +312,7 @@ private:
     bool tick_css_transitions(float dt_sec);
     bool tick_media_players(float dt_sec);
     bool tick_animated_images(float dt_sec);
+    bool update_range_from_pointer(Node* n, float doc_x, float doc_y, bool fire_change);
     MediaElementPlayer* ensure_media_player(Node* node);
     void load_media_element(Node* node, std::string_view override_src = {});
     void collect_media_elements();
@@ -484,6 +485,7 @@ private:
     Node* _active_node = nullptr;
     Node* _mousedown_node = nullptr;
     Node* _scrubbing_media = nullptr;
+    Node* _dragging_range = nullptr;
     Node* _open_select = nullptr;
     int   _open_select_hover = -1;
     std::string _focus_initial_value;
