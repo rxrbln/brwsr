@@ -353,6 +353,9 @@ Browser::~Browser() {
         }
     }
 #endif
+    for (auto& kv : _iframes) {
+        if (kv.second.doc_keepalive) kv.second.doc_keepalive->on_node_destroyed = nullptr;
+    }
     if (_doc) _doc->on_node_destroyed = nullptr;
 }
 
@@ -714,6 +717,8 @@ bool Browser::load_html(std::string_view html, const Url& base_url) {
     _seen_module_urls.clear();
     _loaded_font_urls.clear();
     _fired_links.clear();
+    _failed_sheet_urls.clear();
+    _prefetched_modulepreload_urls.clear();
     _attempted_image_keys.clear();
     _failed_image_urls.clear();
     _failed_iframe_keys.clear();
@@ -733,11 +738,15 @@ bool Browser::load_html(std::string_view html, const Url& base_url) {
     _dirty_chrome = true;
     _dirty_present = true;
 
+    for (auto& kv : _iframes) {
+        if (kv.second.doc_keepalive) kv.second.doc_keepalive->on_node_destroyed = nullptr;
+    }
     if (_doc) _doc->on_node_destroyed = nullptr;
     _doc = parse_html(html);
     if (!_doc) return false;
     _doc->url_hash = _current_url.fragment;
     _doc->on_node_destroyed = [this](Node* n) {
+        if (_doc && _doc->focused_node == n) _doc->focused_node = nullptr;
         if (_hovered_node == n) _hovered_node = nullptr;
         if (_active_node == n) _active_node = nullptr;
         if (_mousedown_node == n) _mousedown_node = nullptr;
@@ -746,6 +755,7 @@ bool Browser::load_html(std::string_view html, const Url& base_url) {
         if (_open_select == n) { _open_select = nullptr; _open_select_hover = -1; }
         _active_transitions.erase(n);
         _styles.erase(n);
+        _js.notify_node_destroyed(n);
     };
 
     // Respect <base href="..."> and <meta name="viewport" content="..."> if present
@@ -808,6 +818,43 @@ bool Browser::load_html(std::string_view html, const Url& base_url) {
         if (!_initial_load_done && initial_load_elapsed_ms() >= kInitialLoadTotalBudgetMs) return false;
         Url u = Url::resolve(_current_url, trim_view(req.url));
         if (!is_url_allowed_from(_current_url, u) || is_tracker_host(u.host)) return false;
+        // When JS (e.g. Vite's modulepreload polyfill) sequentially fetches dynamically inserted
+        // <link rel="modulepreload"> dependencies, fan out sibling unprefetched modulepreload
+        // URLs onto HttpClient's background worker pool so they download in parallel and coalesce
+        // via singleflight deduplication instead of serializing 1-by-1 over high-RTT HTTP/1.1.
+        if ((req.method.empty() || ascii_ieq(req.method, "GET")) && _doc && _doc->root &&
+            (u.scheme == "http" || u.scheme == "https")) {
+            const std::string req_ustr = u.str();
+            if (_prefetched_modulepreload_urls.find(req_ustr) == _prefetched_modulepreload_urls.end()) {
+                bool is_mp_target = false;
+                std::vector<std::string> mp_siblings;
+                auto links = _doc->get_elements_by_tag("link");
+                for (Node* lnk : links) {
+                    if (!lnk || !lnk->has_attr("href")) continue;
+                    std::string rel = ascii_lower(lnk->attr("rel"));
+                    bool is_mp = false;
+                    for (auto tok : split_ws(rel)) {
+                        if (tok == "modulepreload") { is_mp = true; break; }
+                    }
+                    if (!is_mp) continue;
+                    Url lu = Url::resolve(_current_url, trim_view(lnk->attr("href")));
+                    if (!lu.valid || (lu.scheme != "http" && lu.scheme != "https")) continue;
+                    if (!is_url_allowed_from(_current_url, lu) || is_tracker_host(lu.host)) continue;
+                    std::string lstr = lu.str();
+                    if (lstr == req_ustr) is_mp_target = true;
+                    if (_prefetched_modulepreload_urls.find(lstr) == _prefetched_modulepreload_urls.end()) {
+                        mp_siblings.push_back(std::move(lstr));
+                    }
+                }
+                if (is_mp_target) {
+                    for (const auto& s : mp_siblings) {
+                        if (_prefetched_modulepreload_urls.insert(s).second && s != req_ustr) {
+                            _http.prefetch(s);
+                        }
+                    }
+                }
+            }
+        }
         HttpRequest hreq;
         hreq.url = u;
         hreq.method = req.method;
@@ -818,6 +865,26 @@ bool Browser::load_html(std::string_view html, const Url& base_url) {
         hreq.body = req.body;
         hreq.xhr = true;
         HttpResponse res = _http.send(hreq, 6);
+        if (std::getenv("BRWSR_TRACE")) {
+            std::string preview, tail;
+            for (size_t i = 0; i < res.body.size() && i < 160; ++i) {
+                unsigned char c = res.body[i];
+                preview.push_back((c >= 32 && c < 127) ? static_cast<char>(c) : '.');
+            }
+            size_t t0 = res.body.size() > 160 ? res.body.size() - 160 : 0;
+            for (size_t i = t0; i < res.body.size(); ++i) {
+                unsigned char c = res.body[i];
+                tail.push_back((c >= 32 && c < 127) ? static_cast<char>(c) : '.');
+            }
+            auto ceit = res.headers.find("content-encoding");
+            std::string ce = (ceit != res.headers.end()) ? ceit->second : "";
+            std::fprintf(stderr, "[FETCH] %s %s -> status=%d len=%zu ce=%s err=%s\n  head=%s\n  tail=%s\n",
+                         req.method.c_str(), u.str().c_str(), res.status, res.body.size(),
+                         ce.c_str(), res.error.c_str(), preview.c_str(), tail.c_str());
+            if (u.host.find("sentry") != std::string::npos) {
+                std::fprintf(stderr, "[SENTRY] %s\n", req.body.substr(0, 2000).c_str());
+            }
+        }
         if (!res.error.empty() && res.status == 0) return false;
         out_res.status = res.status;
         out_res.status_text = (res.status >= 200 && res.status < 300) ? "OK" : "";
@@ -1576,17 +1643,23 @@ bool Browser::load_html(std::string_view html, const Url& base_url) {
 
     load_iframes(true);
 
-    // Pump animation frames so rAF callbacks scheduled by post-layout observers or
-    // `new Image()` onload handlers (e.g. canvas tile painters) execute before capture.
-    const int64_t raf_deadline = mono_ms() + 2000;
-    for (int frame = 0; frame < 3; ++frame) {
-        if (mono_ms() >= raf_deadline) break;
+    // Pump animation frames, timers, and dynamically injected scripts/stylesheets triggered by
+    // post-layout observers, `new Image()` onload handlers, or first-party iframe postMessage
+    // handshakes (e.g. player/auth bridges that trigger deferred SPA bundle loading).
+    static constexpr double kPostIframeSteps[] = { 50.0, 100.0, 200.0, 16.0, 16.0 };
+    const int64_t raf_deadline = mono_ms() + 3500;
+    for (double step_ms : kPostIframeSteps) {
+        if (mono_ms() >= raf_deadline || (_is_cancelled && _is_cancelled())) break;
         if (!_js.has_pending_work() && !_http.has_pending_async() &&
             !_doc->needs_style_recompute() && !_doc->dirty_layout && !_doc->dirty_paint) {
             break;
         }
-        _js.tick_timers(16.0);
+        _js.tick_timers(step_ms);
         drain_async_fetches();
+        if (mono_ms() < raf_deadline && initial_load_elapsed_ms() < kInitialLoadScriptBudgetMs + 4000) {
+            run_scripts(_doc->root.get());
+        }
+        if (sync_stylesheets()) _doc->mark_dirty();
         if (_doc->needs_style_recompute() || _doc->dirty_layout || _doc->dirty_paint) {
             update();
         }
@@ -2041,8 +2114,11 @@ bool Browser::sync_stylesheets() {
         if (!queued_parse_keys.insert(slot.key).second) continue;
         auto it = css_res.find(slot.text_or_url);
         if (it != css_res.end() && it->second && it->second->ok()) {
+            _failed_sheet_urls.erase(slot.text_or_url);
             std::string_view sv(reinterpret_cast<const char*>(it->second->body.data()), it->second->body.size());
             parse_jobs.push_back({slot.key, sv, {}});
+        } else if (it != css_res.end()) {
+            _failed_sheet_urls.insert(slot.text_or_url);
         }
     }
     if (parse_jobs.size() > 1) {
@@ -2905,7 +2981,22 @@ void Browser::run_scripts(Node* root) {
 
         if (!onload_links.empty()) {
             if (sync_stylesheets() && _doc) _doc->mark_dirty();
-            for (Node* lnk : onload_links) _js.dispatch_event(lnk, "load");
+            for (Node* lnk : onload_links) {
+                bool failed_css = false;
+                if (lnk && lnk->has_attr("href")) {
+                    std::string rel = ascii_lower(lnk->attr("rel"));
+                    bool is_css = false;
+                    for (auto tok : split_ws(rel)) if (tok == "stylesheet") { is_css = true; break; }
+                    if (is_css) {
+                        Url cu = Url::resolve(_current_url, lnk->attr("href"));
+                        if (!is_url_allowed_from(_current_url, cu) || is_tracker_host(cu.host) ||
+                            _failed_sheet_urls.count(cu.str())) {
+                            failed_css = true;
+                        }
+                    }
+                }
+                _js.dispatch_event(lnk, failed_css ? "error" : "load");
+            }
             if (sync_stylesheets() && _doc) _doc->mark_dirty();
         }
 
@@ -2974,11 +3065,17 @@ void Browser::run_scripts(Node* root) {
                     }
                 }
                 if (fetch_failed) {
+                    if (std::getenv("BRWSR_TRACE")) {
+                        std::fprintf(stderr, "[SCRIPT-FAIL] %s (blocked=%d)\n", slot.url.c_str(), (int)slot.blocked);
+                    }
                     if (cur_node) {
                         ++ran;
                         _js.dispatch_event(cur_node, "error");
                     }
                     continue;
+                }
+                if (std::getenv("BRWSR_TRACE") && !slot.is_inline) {
+                    std::fprintf(stderr, "[SCRIPT-OK] %s (len=%zu)\n", slot.url.c_str(), code.size());
                 }
                 if (code.empty()) {
                     if (!slot.is_inline && cur_node) _js.dispatch_event(cur_node, "load");
@@ -4031,6 +4128,8 @@ void Browser::load_iframes(bool allow_remote) {
     std::vector<PendingIframe> pending;
     std::function<void(Node*)> walk = [&](Node* n) {
         if (!n || pending.size() >= 12) return;
+        // HTML5 §4.12.2 / §4.12.3: inert <template> and <noscript> (when scripting is active)
+        if (n->is_element() && (n->tag == "noscript" || n->tag == "template")) return;
         if (n->is_element() && n->tag == "iframe") {
             if (n->id == 0) n->id = _doc->next_id++;
             std::string key;
@@ -4093,9 +4192,11 @@ void Browser::load_iframes(bool allow_remote) {
                     }
                 }
                 const bool same_origin = !need_fetch || ascii_ieq(sub_url.host, _current_url.host);
-                // Defer hidden cross-origin remote iframes during initial load (e.g. invisible
-                // passive SSO/telemetry frames) so they never stall main-document rendering.
-                if (!_initial_load_done && need_fetch && hidden && !same_origin) {
+                const bool same_site = same_origin || urls_same_site(_current_url, sub_url);
+                // Defer hidden cross-site remote iframes during initial load (e.g. invisible
+                // third-party SSO/telemetry frames) while still loading hidden same-site
+                // first-party iframes (e.g. player/auth bridges on sibling subdomains).
+                if (!_initial_load_done && need_fetch && hidden && !same_site) {
                     return;
                 }
                 if (_layout) {
@@ -4104,7 +4205,7 @@ void Browser::load_iframes(bool allow_remote) {
                         if (ib->content_box.h >= 32.0f) ih = std::clamp(static_cast<int>(ib->content_box.h), 16, 1024);
                     }
                 }
-                int prio = same_origin ? 0 : (hidden ? 2 : 1);
+                int prio = same_origin ? 0 : (hidden ? (same_site ? 1 : 2) : (same_site ? 0 : 1));
                 pending.push_back(PendingIframe{n, std::move(key), std::move(sub_html), sub_url, need_fetch, prio, iw, ih});
             }
         }
@@ -4161,6 +4262,9 @@ void Browser::load_iframes(bool allow_remote) {
         std::function<void(Node*)> reindex = [&](Node* sn) {
             if (!sn) return;
             sn->id = _doc->next_id++;
+            sdoc->register_node(sn);
+            if (sn->shadow_root) reindex(sn->shadow_root.get());
+            if (sn->template_content) reindex(sn->template_content.get());
             for (const auto& ch : sn->children) reindex(ch.get());
         };
         reindex(sdoc->root.get());
@@ -4196,7 +4300,9 @@ void Browser::load_iframes(bool allow_remote) {
                 st.sheets.push_back(parse_css(stn->text_content(), menv));
         }
 
-        // Attach iframe_doc BEFORE executing scripts so contentDocument / contentWindow are live
+        // Attach iframe_doc BEFORE executing scripts so contentDocument / contentWindow are live.
+        // Forward node-destruction notifications so tearing down an iframe clears host focus/hover pointers.
+        if (_doc) sdoc->on_node_destroyed = _doc->on_node_destroyed;
         n->iframe_doc = std::shared_ptr<Document>(std::move(sdoc));
         st.doc_keepalive = n->iframe_doc;
         auto& saved = (_iframes[n->id] = std::move(st));
@@ -4208,16 +4314,11 @@ void Browser::load_iframes(bool allow_remote) {
         }
         _js.eval_in_iframe(n, "if (document) document.readyState = 'interactive';", saved.url.str());
 
-        // Execute inline and external <script> tags inside this iframe's Window/Document realm
-        std::vector<Node*> scripts;
-        std::function<void(Node*)> collect_scripts = [&](Node* sn) {
-            if (!sn) return;
-            if (sn->is_element() && sn->tag == "script") scripts.push_back(sn);
-            for (const auto& ch : sn->children) collect_scripts(ch.get());
-        };
-        collect_scripts(n->iframe_doc->root.get());
-
-        // HTML5 §4.12.1.1: classic scripts first, then defer/module, then async
+        // Execute inline, external, and dynamically-inserted <script> tags inside this iframe's
+        // Window/Document realm (bounded rounds + per-iframe budget).
+        const uint32_t iframe_nid = n->id;
+        const Url iframe_base_url = saved.url;
+        const int64_t per_iframe_start = mono_ms();
         auto iframe_script_phase = [](const Node* sc) -> uint8_t {
             const bool is_mod = ascii_ieq(trim_view(sc->attr("type")), "module");
             const bool has_src = sc->has_attr("src");
@@ -4228,72 +4329,150 @@ void Browser::load_iframes(bool allow_remote) {
             if (has_src && has_defer) return 1u;
             return 0u;
         };
-        std::stable_sort(scripts.begin(), scripts.end(), [&](const Node* a, const Node* b) {
-            return iframe_script_phase(a) < iframe_script_phase(b);
-        });
 
-        // Batch-fetch all non-tracker external scripts in parallel
-        std::vector<Url> sc_urls;
-        for (Node* sc : scripts) {
-            if (sc->has_attr("nomodule") || !sc->has_attr("src")) continue;
-            std::string_view raw_src = trim_view(sc->attr("src"));
-            if (raw_src.empty() || ascii_istarts_with(raw_src, "blob:")) continue;
-            Url su = Url::resolve(saved.url, raw_src);
-            if (is_url_allowed_from(_current_url, su) && !is_tracker_host(su.host) && sc_urls.size() < 64) sc_urls.push_back(su);
-        }
-        auto sc_res = (sc_urls.empty() || mono_ms() >= iframe_deadline_ms)
-            ? std::unordered_map<std::string, std::shared_ptr<const HttpResponse>>{}
-            : _http.fetch_batch_shared(sc_urls, 8);
-
-        const int64_t per_iframe_start = mono_ms();
-        for (Node* sc : scripts) {
-            const int64_t now = mono_ms();
-            if ((now - per_iframe_start) >= kPerIframeScriptBudgetMs ||
-                (item.need_fetch && now >= iframe_deadline_ms)) {
+        for (int round = 0; round < 4; ++round) {
+            const int64_t rnow = mono_ms();
+            if ((rnow - per_iframe_start) >= kPerIframeScriptBudgetMs ||
+                (item.need_fetch && rnow >= iframe_deadline_ms)) {
                 break;
             }
-            if (sc->has_attr("nomodule")) continue;
-            if (saved.executed_scripts.count(sc->id)) continue;
-            saved.executed_scripts.insert(sc->id);
-            std::string_view type = sc->attr("type");
-            const bool is_module = ascii_ieq(trim_view(type), "module");
-            if (!is_module && !is_js_mime_type(type)) {
-                continue;
-            }
-            std::string code;
-            Url sc_url = saved.url;
-            if (sc->has_attr("src")) {
-                std::string_view raw_src = sc->attr("src");
-                if (ascii_istarts_with(raw_src, "blob:")) {
-                    if (!_js.resolve_blob_url(raw_src, code)) continue;
-                } else {
-                    Url su = Url::resolve(saved.url, raw_src);
-                    if (!is_url_allowed_from(_current_url, su) || is_tracker_host(su.host)) continue;
-                    auto it = sc_res.find(su.str());
-                    if (it == sc_res.end() || !it->second || !it->second->ok() || it->second->body.empty()) continue;
-                    sc_url = it->second->final_url.valid ? it->second->final_url : su;
-                    code = it->second->body_text();
+            Node* cur_n = _doc ? _doc->find_by_node_id(iframe_nid) : nullptr;
+            if (!cur_n || !cur_n->iframe_doc || !cur_n->iframe_doc->root) break;
+            auto sit0 = _iframes.find(iframe_nid);
+            if (sit0 == _iframes.end()) break;
+
+            std::vector<Node*> scripts;
+            std::function<void(Node*)> collect_scripts = [&](Node* sn) {
+                if (!sn) return;
+                if (sn->is_element() && (sn->tag == "noscript" || sn->tag == "template")) return;
+                if (sn->is_element() && sn->tag == "script") {
+                    if (sn->id == 0) {
+                        sn->id = _doc->next_id++;
+                        cur_n->iframe_doc->register_node(sn);
+                    }
+                    if (!sit0->second.executed_scripts.count(sn->id)) scripts.push_back(sn);
                 }
-            } else {
-                code = sc->text_content();
+                for (const auto& ch : sn->children) collect_scripts(ch.get());
+            };
+            collect_scripts(cur_n->iframe_doc->root.get());
+            if (scripts.empty()) break;
+
+            // HTML5 §4.12.1.1: classic scripts first, then defer/module, then async
+            std::stable_sort(scripts.begin(), scripts.end(), [&](const Node* a, const Node* b) {
+                return iframe_script_phase(a) < iframe_script_phase(b);
+            });
+
+            // Batch-fetch all non-tracker external scripts in parallel
+            std::vector<Url> sc_urls;
+            std::vector<uint32_t> script_ids;
+            script_ids.reserve(scripts.size());
+            for (Node* sc : scripts) {
+                script_ids.push_back(sc->id);
+                if (sc->has_attr("nomodule") || !sc->has_attr("src")) continue;
+                std::string_view raw_src = trim_view(sc->attr("src"));
+                if (raw_src.empty() || ascii_istarts_with(raw_src, "blob:")) continue;
+                Url su = Url::resolve(iframe_base_url, raw_src);
+                if (is_url_allowed_from(_current_url, su) && !is_tracker_host(su.host) && sc_urls.size() < 64) sc_urls.push_back(su);
             }
-            if (code.empty()) continue;
-            std::string err;
-            if (!_js.eval_in_iframe(n, code, sc_url.str(), &err) && !err.empty()) {
-                std::fprintf(stderr, "[js-iframe] %s: %s\n", sc_url.str().c_str(), err.c_str());
+            auto sc_res = (sc_urls.empty() || mono_ms() >= iframe_deadline_ms)
+                ? std::unordered_map<std::string, std::shared_ptr<const HttpResponse>>{}
+                : _http.fetch_batch_shared(sc_urls, 8);
+
+            size_t ran_in_round = 0;
+            for (uint32_t sc_id : script_ids) {
+                const int64_t now = mono_ms();
+                if ((now - per_iframe_start) >= kPerIframeScriptBudgetMs ||
+                    (item.need_fetch && now >= iframe_deadline_ms)) {
+                    break;
+                }
+                // Re-resolve iframe element, iframe state, and script node each iteration
+                // because earlier scripts can mutate/remove DOM nodes or navigate the iframe.
+                Node* rn = _doc ? _doc->find_by_node_id(iframe_nid) : nullptr;
+                if (!rn || !rn->iframe_doc || !rn->iframe_doc->root) break;
+                auto sit = _iframes.find(iframe_nid);
+                if (sit == _iframes.end()) break;
+                Node* sc = rn->iframe_doc->find_by_node_id(sc_id);
+                if (!sc || !sc->is_element() || sc->tag != "script") continue;
+                if (sc->has_attr("nomodule")) {
+                    sit->second.executed_scripts.insert(sc_id);
+                    continue;
+                }
+                if (sit->second.executed_scripts.count(sc_id)) continue;
+                sit->second.executed_scripts.insert(sc_id);
+                std::string_view type = sc->attr("type");
+                const bool is_module = ascii_ieq(trim_view(type), "module");
+                if (!is_module && !is_js_mime_type(type)) {
+                    continue;
+                }
+                std::string code;
+                Url sc_url = iframe_base_url;
+                const bool has_src = sc->has_attr("src");
+                bool fetch_failed = false;
+                if (has_src) {
+                    std::string_view raw_src = trim_view(sc->attr("src"));
+                    if (raw_src.empty()) {
+                        continue;
+                    } else if (ascii_istarts_with(raw_src, "blob:")) {
+                        if (!_js.resolve_blob_url(raw_src, code)) fetch_failed = true;
+                    } else {
+                        Url su = Url::resolve(iframe_base_url, raw_src);
+                        if (!is_url_allowed_from(_current_url, su) || is_tracker_host(su.host)) {
+                            fetch_failed = true;
+                        } else {
+                            auto it = sc_res.find(su.str());
+                            if (it == sc_res.end() || !it->second || !it->second->ok()) {
+                                fetch_failed = true;
+                            } else {
+                                sc_url = it->second->final_url.valid ? it->second->final_url : su;
+                                code = it->second->body_text();
+                            }
+                        }
+                    }
+                } else {
+                    code = sc->text_content();
+                }
+                if (fetch_failed) {
+                    ++ran_in_round;
+                    _js.dispatch_event(sc, "error");
+                    continue;
+                }
+                if (code.empty()) {
+                    if (has_src) _js.dispatch_event(sc, "load");
+                    continue;
+                }
+                ++ran_in_round;
+                std::string err;
+                if (!_js.eval_in_iframe(rn, code, sc_url.str(), &err, is_module) && !err.empty()) {
+                    std::fprintf(stderr, "[js-iframe] %s: %s\n", sc_url.str().c_str(), err.c_str());
+                }
+                if (has_src) {
+                    Node* rn2 = _doc ? _doc->find_by_node_id(iframe_nid) : nullptr;
+                    Node* sc2 = (rn2 && rn2->iframe_doc) ? rn2->iframe_doc->find_by_node_id(sc_id) : nullptr;
+                    if (sc2) _js.dispatch_event(sc2, "load");
+                }
             }
+            if (ran_in_round == 0) break;
         }
 
         // Fire iframe DOMContentLoaded, contentWindow load, and <iframe> element load event
-        if (n->iframe_doc && n->iframe_doc->root) {
-            _js.dispatch_event(n->iframe_doc->root.get(), "DOMContentLoaded");
+        Node* cur_n = _doc ? _doc->find_by_node_id(iframe_nid) : nullptr;
+        if (!cur_n) continue;
+        if (cur_n->iframe_doc && cur_n->iframe_doc->root) {
+            _js.dispatch_event(cur_n->iframe_doc->root.get(), "DOMContentLoaded");
         }
-        _js.eval_in_iframe(n, "if (document) document.readyState = 'complete';", saved.url.str());
-        _js.dispatch_iframe_window_event(n, "load");
-        _js.dispatch_event(n, "load");
+        cur_n = _doc ? _doc->find_by_node_id(iframe_nid) : nullptr;
+        if (!cur_n) continue;
+        _js.eval_in_iframe(cur_n, "if (document) document.readyState = 'complete';", iframe_base_url.str());
+        cur_n = _doc ? _doc->find_by_node_id(iframe_nid) : nullptr;
+        if (!cur_n) continue;
+        _js.dispatch_iframe_window_event(cur_n, "load");
+        cur_n = _doc ? _doc->find_by_node_id(iframe_nid) : nullptr;
+        if (!cur_n) continue;
+        _js.dispatch_event(cur_n, "load");
 
         // Mark dirty so render_dirty_iframes() rasterizes the post-script DOM snapshot
-        if (n->iframe_doc) n->iframe_doc->mark_dirty();
+        cur_n = _doc ? _doc->find_by_node_id(iframe_nid) : nullptr;
+        if (cur_n && cur_n->iframe_doc) cur_n->iframe_doc->mark_dirty();
         _doc->dirty_layout = true;
         _doc->dirty_paint = true;
     }
@@ -4398,12 +4577,52 @@ void Browser::load_media_element(Node* node, std::string_view override_src, bool
         _pending_async_media[fid] = PendingMediaFetch{node->id, ustr};
         return;
     }
-    auto res = _http.fetch_shared(u);
-    if (!res || !res->ok() || res->body.empty()) {
-        mp->network_state = 3;
-        return;
+    std::shared_ptr<const HttpResponse> res;
+    std::vector<uint8_t> streamed_bytes;
+    const uint8_t* media_data = nullptr;
+    size_t media_size = 0;
+    if (is_remote && _headless) {
+        // Bound remote <video>/<audio> fetches in headless mode (max 8 MiB / 4 s)
+        // so 100+ MB hero background videos never stall page load while still decoding MP4 keyframes.
+        constexpr size_t kMaxHeadlessMediaBytes = 8u * 1024u * 1024u;
+        const int64_t media_deadline = mono_ms() + 4000;
+        bool head_ok = false;
+        HttpStreamResult sr = _http.fetch_stream(
+            u,
+            [&](const HttpStreamHead& head) -> bool {
+                head_ok = (head.status >= 200 && head.status < 300);
+                if (!head_ok) return false;
+                if (head.content_length > 0 && static_cast<size_t>(head.content_length) <= kMaxHeadlessMediaBytes) {
+                    streamed_bytes.reserve(static_cast<size_t>(head.content_length));
+                }
+                return true;
+            },
+            [&](const uint8_t* data, size_t len) -> bool {
+                if (!head_ok) return false;
+                const size_t avail = (streamed_bytes.size() < kMaxHeadlessMediaBytes)
+                    ? (kMaxHeadlessMediaBytes - streamed_bytes.size()) : 0u;
+                const size_t take = std::min(len, avail);
+                if (take > 0) streamed_bytes.insert(streamed_bytes.end(), data, data + take);
+                return streamed_bytes.size() < kMaxHeadlessMediaBytes && mono_ms() < media_deadline;
+            },
+            6, {}, 3500);
+        if (!head_ok || streamed_bytes.empty()) {
+            (void)sr;
+            mp->network_state = 3;
+            return;
+        }
+        media_data = streamed_bytes.data();
+        media_size = streamed_bytes.size();
+    } else {
+        res = _http.fetch_shared(u);
+        if (!res || !res->ok() || res->body.empty()) {
+            mp->network_state = 3;
+            return;
+        }
+        media_data = res->body.data();
+        media_size = res->body.size();
     }
-    if (mp->load_bytes(res->body.data(), res->body.size(), node)) {
+    if (mp->load_bytes(media_data, media_size, node)) {
         if (node->has_attr("autoplay")) {
             if (!_headless && !_audio.is_open()) _audio.open(48000, 2);
             mp->play();
@@ -4421,8 +4640,10 @@ void Browser::load_media_element(Node* node, std::string_view override_src, bool
 
 void Browser::collect_media_elements(bool allow_remote) {
     if (!_doc || !_doc->root) return;
+    const int64_t media_pass_deadline = (_headless && allow_remote) ? (mono_ms() + 6000) : 0;
     std::function<void(Node*)> walk = [&](Node* n) {
         if (!n) return;
+        if (media_pass_deadline > 0 && mono_ms() >= media_pass_deadline) return;
         if (n->is_element() && (n->tag == "audio" || n->tag == "video")) {
             if (n->has_attr("controls")) n->media_ui.has_controls = true;
             const bool preload_none = ascii_ieq(n->attr("preload"), "none") && !n->has_attr("autoplay");

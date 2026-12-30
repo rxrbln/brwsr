@@ -662,15 +662,14 @@ void reset_anim_state(Image& out) {
     out.external_gl_tex_id = 0;
     out.external_gl_flip_y = false;
     out.image_id = next_unique_image_id();
-    out.content_version = 1;
+    out.content_version.store(1u, std::memory_order_relaxed);
     out.frames.clear();
     out.loop_count = 0;
-    out.current_frame = 0;
+    out.current_frame.store(0u, std::memory_order_relaxed);
     out.completed_loops = 0;
     out.anim_elapsed_ms = 0.0;
-    out.anim_version = 0;
+    out.anim_version.store(0u, std::memory_order_relaxed);
     out.gl_tex_version = 0;
-    out.rgba_frame_slot = std::numeric_limits<size_t>::max();
     out.deferred_svg.reset();
 }
 
@@ -718,7 +717,6 @@ bool decode_png(const uint8_t* data, size_t len, Image& out) {
     out.height = frames[0].image.height;
     if (frames.size() > 1u) {
         const size_t cap = compute_anim_frame_cap(static_cast<uint32_t>(out.width), static_cast<uint32_t>(out.height));
-        const size_t frame_bytes = frames[0].image.rgba.size();
         out.loop_count = loop_count;
         out.frames.reserve(std::min(frames.size(), cap));
         for (auto& f : frames) {
@@ -731,9 +729,6 @@ bool decode_png(const uint8_t* data, size_t len, Image& out) {
         if (out.frames.size() <= 1u) {
             if (!out.frames.empty()) out.rgba = std::move(out.frames[0].rgba);
             out.frames.clear();
-        } else if (frame_bytes > 256u) {
-            out.rgba = std::move(out.frames[0].rgba);
-            out.rgba_frame_slot = 0u;
         } else {
             out.rgba = out.frames[0].rgba;
         }
@@ -763,7 +758,6 @@ bool decode_jxl(const uint8_t* data, size_t len, Image& out) {
     out.height = frames[0].image.height;
     if (frames.size() > 1u) {
         const size_t cap = compute_anim_frame_cap(static_cast<uint32_t>(out.width), static_cast<uint32_t>(out.height));
-        const size_t frame_bytes = frames[0].image.rgba.size();
         out.loop_count = 0;
         out.frames.reserve(std::min(frames.size(), cap));
         for (auto& f : frames) {
@@ -776,9 +770,6 @@ bool decode_jxl(const uint8_t* data, size_t len, Image& out) {
         if (out.frames.size() <= 1u) {
             if (!out.frames.empty()) out.rgba = std::move(out.frames[0].rgba);
             out.frames.clear();
-        } else if (frame_bytes > 256u) {
-            out.rgba = std::move(out.frames[0].rgba);
-            out.rgba_frame_slot = 0u;
         } else {
             out.rgba = out.frames[0].rgba;
         }
@@ -803,7 +794,6 @@ bool decode_gif(const uint8_t* data, size_t len, Image& out) {
     out.height = frames[0].image.height;
     if (frames.size() > 1u) {
         const size_t cap = compute_anim_frame_cap(static_cast<uint32_t>(out.width), static_cast<uint32_t>(out.height));
-        const size_t frame_bytes = frames[0].image.rgba.size();
         out.loop_count = loop_count;
         out.frames.reserve(std::min(frames.size(), cap));
         for (auto& f : frames) {
@@ -816,9 +806,6 @@ bool decode_gif(const uint8_t* data, size_t len, Image& out) {
         if (out.frames.size() <= 1u) {
             if (!out.frames.empty()) out.rgba = std::move(out.frames[0].rgba);
             out.frames.clear();
-        } else if (frame_bytes > 256u) {
-            out.rgba = std::move(out.frames[0].rgba);
-            out.rgba_frame_slot = 0u;
         } else {
             out.rgba = out.frames[0].rgba;
         }

@@ -1143,11 +1143,42 @@ std::string registrable_site(std::string_view host) {
     return h.substr(prev_dot + 1);
 }
 
-bool urls_same_site(const Url& a, const Url& b) {
-    if (!a.valid || !b.valid) return false;
-    if (!ascii_ieq(a.scheme, b.scheme)) return false;
-    if (ascii_ieq(a.host, b.host)) return true;
-    return registrable_site(a.host) == registrable_site(b.host);
+// Returns true when a cached or in-flight response stored under the opposite xhr flag
+// (e.g. <link rel="modulepreload"> / <script> vs fetch()) can be safely reused without
+// violating Vary or HTML-vs-JSON Accept content negotiation.
+bool is_xhr_cache_shareable(const HttpResponse& resp, bool req_xhr) {
+    if (!resp.ok()) return false;
+    if (auto vy = resp.headers.find("vary"); vy != resp.headers.end() && !vy->second.empty()) {
+        std::string_view val = vy->second;
+        size_t pos = 0;
+        while (pos < val.size()) {
+            size_t comma = val.find(',', pos);
+            if (comma == std::string_view::npos) comma = val.size();
+            std::string tok = ascii_lower(trim_view(val.substr(pos, comma - pos)));
+            pos = comma + 1;
+            if (tok == "*" || tok == "accept" || tok == "cookie" || tok == "origin" ||
+                tok == "sec-fetch-mode" || tok == "sec-fetch-dest" || tok == "sec-fetch-site") {
+                return false;
+            }
+        }
+    }
+    std::string ct = ascii_lower(trim_view(resp.content_type));
+    if (size_t semi = ct.find(';'); semi != std::string::npos) {
+        ct = ascii_lower(trim_view(std::string_view(ct).substr(0, semi)));
+    }
+    if (ct == "application/javascript" || ct == "text/javascript" ||
+        ct == "application/x-javascript" || ct == "text/x-javascript" ||
+        ct == "application/ecmascript" || ct == "text/ecmascript" ||
+        ct == "text/css" || ct == "application/wasm" ||
+        ct == "application/octet-stream" ||
+        ascii_istarts_with(ct, "font/") || ascii_istarts_with(ct, "application/font") ||
+        ascii_istarts_with(ct, "image/") || ascii_istarts_with(ct, "audio/") ||
+        ascii_istarts_with(ct, "video/")) {
+        return true;
+    }
+    if (req_xhr && (ct == "text/html" || ct == "application/xhtml+xml")) return false;
+    if (!req_xhr && (ct == "application/json" || ct.ends_with("+json"))) return false;
+    return !ct.empty();
 }
 
 #ifndef BRWSR_KRNL
@@ -1985,6 +2016,13 @@ void lru_touch(std::list<std::string>& lru, std::list<std::string>::iterator& it
 }
 
 } // namespace
+
+bool urls_same_site(const Url& a, const Url& b) {
+    if (!a.valid || !b.valid) return false;
+    if (!ascii_ieq(a.scheme, b.scheme)) return false;
+    if (ascii_ieq(a.host, b.host)) return true;
+    return registrable_site(a.host) == registrable_site(b.host);
+}
 
 // ---------------------------------------------------------------------------
 // Connection Pool: Multiplexed H2Sessions + HTTP/1.1 Keep-Alive + H3 Backoff
@@ -3575,12 +3613,15 @@ std::shared_ptr<const HttpResponse> HttpClient::fetch_shared(const Url& url, int
         return r;
     }
     const CancelToken eff_cancel = effective_cancel(cancel);
-    const std::string key = xhr ? ("xhr:" + url.str()) : url.str();
+    const std::string raw_url_str = url.str();
+    const std::string key = xhr ? ("xhr:" + raw_url_str) : raw_url_str;
+    const std::string alt_key = xhr ? raw_url_str : ("xhr:" + raw_url_str);
     const bool is_http = (url.scheme == "http" || url.scheme == "https");
 
     for (int sf_attempt = 0; sf_attempt < 2; ++sf_attempt) {
         CacheEntry cached;
         bool has_cached = false;
+        bool cached_from_alt = false;
         std::string cdir;
         {
 #ifndef BRWSR_KRNL
@@ -3592,6 +3633,15 @@ std::shared_ptr<const HttpResponse> HttpClient::fetch_shared(const Url& url, int
                 lru_touch(_cache_lru, it->second.lru_it);
                 cached = it->second;
                 has_cached = true;
+            } else {
+                auto ait = _cache.find(alt_key);
+                if (ait != _cache.end() && ait->second.response &&
+                    is_xhr_cache_shareable(*ait->second.response, xhr)) {
+                    lru_touch(_cache_lru, ait->second.lru_it);
+                    cached = ait->second;
+                    has_cached = true;
+                    cached_from_alt = true;
+                }
             }
         }
 
@@ -3607,11 +3657,23 @@ std::shared_ptr<const HttpResponse> HttpClient::fetch_shared(const Url& url, int
                 }
                 cached = std::move(disk_entry);
                 has_cached = true;
+            } else if (load_disk_cache(cdir, alt_key, disk_entry) && disk_entry.response &&
+                       is_xhr_cache_shareable(*disk_entry.response, xhr)) {
+                {
+#ifndef BRWSR_KRNL
+                    std::lock_guard<std::mutex> lk(_cache_mu);
+#endif
+                    cache_put_locked(alt_key, disk_entry);
+                }
+                cached = std::move(disk_entry);
+                has_cached = true;
+                cached_from_alt = true;
             }
         }
 
         if (has_cached && cached.response && !cache_entry_matches_vary(url, xhr, cached)) {
             has_cached = false;
+            cached_from_alt = false;
             cached = CacheEntry{};
         }
 
@@ -3623,26 +3685,39 @@ std::shared_ptr<const HttpResponse> HttpClient::fetch_shared(const Url& url, int
                                  cached.swr_until_epoch > 0 && now < cached.swr_until_epoch;
             if (can_swr) {
 #ifndef BRWSR_KRNL
-                if (is_http) trigger_swr_revalidate(url, xhr, key);
+                if (is_http) trigger_swr_revalidate(url, cached_from_alt ? !xhr : xhr, cached_from_alt ? alt_key : key);
+#else
+                (void)cached_from_alt;
 #endif
                 return cached.response;
             }
+            (void)cached_from_alt;
         }
 
 #ifndef BRWSR_KRNL
         // In-flight singleflight deduplication for concurrent identical HTTP/HTTPS GET requests:
         // sibling callers share ONE wire fetch and receive the same shared_ptr<const HttpResponse>!
+        // Also join an in-flight fetch under the alternate xhr key (e.g. <link rel="modulepreload">
+        // prefetched with xhr=false while Vite's polyfill calls fetch() with xhr=true), falling
+        // through to a fresh fetch if the completed response is not safely cross-xhr shareable.
         std::shared_ptr<InflightFetch> my_inflight;
         if (is_http) {
             std::shared_ptr<InflightFetch> existing;
+            bool joined_alt = false;
             {
                 std::lock_guard<std::mutex> lk(_inflight_mu);
                 auto it = _inflight_fetches.find(key);
                 if (it != _inflight_fetches.end()) {
                     existing = it->second;
                 } else {
-                    my_inflight = std::make_shared<InflightFetch>();
-                    _inflight_fetches.emplace(key, my_inflight);
+                    auto ait = _inflight_fetches.find(alt_key);
+                    if (ait != _inflight_fetches.end()) {
+                        existing = ait->second;
+                        joined_alt = true;
+                    } else {
+                        my_inflight = std::make_shared<InflightFetch>();
+                        _inflight_fetches.emplace(key, my_inflight);
+                    }
                 }
             }
             if (existing) {
@@ -3657,9 +3732,11 @@ std::shared_ptr<const HttpResponse> HttpClient::fetch_shared(const Url& url, int
                     existing->cv.wait_for(lk, std::chrono::milliseconds(25), [&]() { return existing->done; });
                 }
                 if (!existing->cancelled && existing->response) {
-                    return existing->response;
+                    if (!joined_alt || is_xhr_cache_shareable(*existing->response, xhr)) {
+                        return existing->response;
+                    }
                 }
-                // Leader was cancelled while we were NOT cancelled: retry as new leader.
+                // Leader was cancelled or returned a non-shareable response: retry as new leader.
                 if (sf_attempt == 0 && !eff_cancel.is_cancelled()) continue;
             }
         }
@@ -3962,7 +4039,17 @@ std::unordered_map<std::string, std::shared_ptr<const HttpResponse>> HttpClient:
             std::string key = u.str();
             if (out.find(key) != out.end()) continue;
             std::string ckey = xhr ? ("xhr:" + key) : key;
+            std::string alt_ckey = xhr ? key : ("xhr:" + key);
             auto cit = _cache.find(ckey);
+            bool from_alt = false;
+            if (cit == _cache.end() || !cit->second.response) {
+                auto ait = _cache.find(alt_ckey);
+                if (ait != _cache.end() && ait->second.response &&
+                    is_xhr_cache_shareable(*ait->second.response, xhr)) {
+                    cit = ait;
+                    from_alt = true;
+                }
+            }
             if (cit != _cache.end() && cit->second.response) {
                 const bool fresh = !cit->second.no_cache &&
                                    (cit->second.expires_epoch > 0 && now < cit->second.expires_epoch);
@@ -3971,7 +4058,7 @@ std::unordered_map<std::string, std::shared_ptr<const HttpResponse>> HttpClient:
                 if (fresh || can_swr) {
                     lru_touch(_cache_lru, cit->second.lru_it);
                     out.emplace(key, nullptr);
-                    candidates.push_back(CacheCand{std::move(key), std::move(ckey), u, cit->second, can_swr});
+                    candidates.push_back(CacheCand{std::move(key), from_alt ? std::move(alt_ckey) : std::move(ckey), u, cit->second, can_swr});
                     continue;
                 }
                 if (response_has_validators(*cit->second.response)) {
@@ -4003,14 +4090,25 @@ std::unordered_map<std::string, std::shared_ptr<const HttpResponse>> HttpClient:
             const bool is_http = (u.scheme == "http" || u.scheme == "https");
             const std::string key = u.str();
             const std::string ckey = xhr ? ("xhr:" + key) : key;
+            const std::string alt_ckey = xhr ? key : ("xhr:" + key);
             if (is_http && stale_cached.find(key) == stale_cached.end()) {
                 CacheEntry de;
-                if (load_disk_cache(cdir, ckey, de) && de.response && cache_entry_matches_vary(u, xhr, de)) {
+                std::string used_ckey = ckey;
+                bool loaded = load_disk_cache(cdir, ckey, de) && de.response && cache_entry_matches_vary(u, xhr, de);
+                if (!loaded) {
+                    de = CacheEntry{};
+                    if (load_disk_cache(cdir, alt_ckey, de) && de.response &&
+                        is_xhr_cache_shareable(*de.response, xhr) && cache_entry_matches_vary(u, xhr, de)) {
+                        loaded = true;
+                        used_ckey = alt_ckey;
+                    }
+                }
+                if (loaded) {
                     {
 #ifndef BRWSR_KRNL
                         std::lock_guard<std::mutex> lk(_cache_mu);
 #endif
-                        cache_put_locked(ckey, de);
+                        cache_put_locked(used_ckey, de);
                     }
                     const bool fresh = !de.no_cache && (de.expires_epoch > 0 && now < de.expires_epoch);
                     const bool can_swr = !fresh && !de.no_cache && !de.must_revalidate &&
@@ -4018,7 +4116,7 @@ std::unordered_map<std::string, std::shared_ptr<const HttpResponse>> HttpClient:
                     if (fresh || can_swr) {
                         out[key] = std::move(de.response);
 #ifndef BRWSR_KRNL
-                        if (can_swr) trigger_swr_revalidate(u, xhr, ckey);
+                        if (can_swr) trigger_swr_revalidate(u, used_ckey == alt_ckey ? !xhr : xhr, used_ckey);
 #endif
                         continue;
                     }

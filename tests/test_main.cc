@@ -6504,6 +6504,787 @@ void test_perf_waves_and_octane_regressions() {
     }
 }
 
+// ============================================================================
+// Class 4 Regressions: Gfx / Image Animation Thread Safety / CSS / Layout
+// ============================================================================
+void test_class4_gfx_css_layout_regressions() {
+    using namespace brwsr;
+
+    // 1. Image::advance_animation() concurrent safety & immutable per-frame storage
+    {
+        Image img;
+        img.width = 16;
+        img.height = 16;
+        const size_t nbytes = 16u * 16u * 4u;
+        const uint8_t palette[4][4] = {
+            {255, 0, 0, 255},
+            {0, 255, 0, 255},
+            {0, 0, 255, 255},
+            {255, 255, 0, 255},
+        };
+        img.frames.resize(4);
+        for (size_t f = 0; f < 4; ++f) {
+            img.frames[f].delay_ms = 20u;
+            img.frames[f].rgba.resize(nbytes);
+            for (size_t i = 0; i < nbytes; i += 4) {
+                img.frames[f].rgba[i + 0] = palette[f][0];
+                img.frames[f].rgba[i + 1] = palette[f][1];
+                img.frames[f].rgba[i + 2] = palette[f][2];
+                img.frames[f].rgba[i + 3] = palette[f][3];
+            }
+        }
+        img.rgba = img.frames[0].rgba;
+
+#ifndef BRWSR_KRNL
+        std::atomic<bool> stop{false};
+        std::atomic<int> bad_reads{0};
+        auto reader = [&]() {
+            while (!stop.load(std::memory_order_acquire)) {
+                if (!img.valid()) { bad_reads.fetch_add(1, std::memory_order_relaxed); break; }
+                const auto& px = img.active_rgba();
+                if (px.size() != nbytes) { bad_reads.fetch_add(1, std::memory_order_relaxed); break; }
+                const uint8_t r0 = px[0], g0 = px[1], b0 = px[2], a0 = px[3];
+                bool ok = (a0 == 255u) &&
+                          ((r0 == 255 && g0 == 0 && b0 == 0) ||
+                           (r0 == 0 && g0 == 255 && b0 == 0) ||
+                           (r0 == 0 && g0 == 0 && b0 == 255) ||
+                           (r0 == 255 && g0 == 255 && b0 == 0));
+                // Verify tail pixel matches head pixel (no mid-buffer tear)
+                if (!ok || px[nbytes - 4] != r0 || px[nbytes - 3] != g0 || px[nbytes - 2] != b0) {
+                    bad_reads.fetch_add(1, std::memory_order_relaxed);
+                    break;
+                }
+            }
+        };
+        std::thread r1(reader), r2(reader);
+        for (int step = 0; step < 3000; ++step) {
+            img.advance_animation(20.0);
+        }
+        stop.store(true, std::memory_order_release);
+        r1.join();
+        r2.join();
+        CHECK(bad_reads.load() == 0);
+        CHECK(img.anim_version.load() == 3000u);
+#else
+        CHECK(img.advance_animation(20.0) && img.current_frame.load() == 1u);
+#endif
+        // All frame buffers remain intact and immutable after animation advances
+        for (size_t f = 0; f < 4; ++f) {
+            CHECK(img.frame_rgba(f).size() == nbytes);
+            CHECK(img.frame_rgba(f)[0] == palette[f][0] && img.frame_rgba(f)[1] == palette[f][1]);
+        }
+    }
+
+    // 2. CSS `width: unset !important` & `margin/padding: unset` (Ecosia Didomi flex banner fix)
+    {
+        Browser b(1280, 800, true);
+        const char* html = R"HTML(<!doctype html><html><head><style>
+            body { margin: 0; }
+            #wrap { display: flex; flex-direction: row; width: 1240px; }
+            #text { flex-shrink: 1; margin: 20px; padding: 15px; margin: unset; padding: unset; }
+            #btns { display: flex; flex-direction: column; flex-shrink: 0; width: 100%; }
+            @media (min-width: 992px) { #btns { width: unset !important; } }
+            #btns button { width: 100%; min-width: 140px; height: 40px; }
+        </style></head><body>
+            <div id="wrap">
+                <div id="text">With your agreement we and our partners process personal data to provide search services.</div>
+                <div id="btns"><button>Accept all</button><button>Reject</button></div>
+            </div>
+        </body></html>)HTML";
+        CHECK(b.load_html(html, Url::parse("https://ecosia.test/")));
+        b.update();
+        const LayoutBox* tb = b.layout_root() ? b.layout_root()->find_box(b.document()->get_element_by_id("text")) : nullptr;
+        const LayoutBox* bb = b.layout_root() ? b.layout_root()->find_box(b.document()->get_element_by_id("btns")) : nullptr;
+        CHECK(tb != nullptr && bb != nullptr);
+        if (tb && bb) {
+            CHECK(bb->border_box.w >= 140.0f && bb->border_box.w < 350.0f);
+            CHECK(tb->border_box.w >= 400.0f);
+            CHECK(tb->mar_t == 0.0f && tb->mar_l == 0.0f && tb->pad_t == 0.0f && tb->pad_l == 0.0f);
+        }
+    }
+
+    // 3. CSS Selectors L4 `:nth-child(An+B of S)` & `:nth-last-child(An+B of S)` (W3C fix)
+    {
+        Browser b(800, 600, true);
+        const char* html = R"HTML(<!doctype html><html><head><style>
+            body { margin: 0; }
+            div { height: 20px; }
+            :nth-child(1 of .card) { margin-top: 40px; }
+            :nth-last-child(1 of .card) { margin-bottom: 30px; }
+        </style></head><body>
+            <div id="lead">Lead</div>
+            <div id="c1" class="card">Card 1</div>
+            <div id="c2" class="card">Card 2</div>
+        </body></html>)HTML";
+        CHECK(b.load_html(html, Url::parse("https://w3c.test/")));
+        b.update();
+        const LayoutBox* l0 = b.layout_root() ? b.layout_root()->find_box(b.document()->get_element_by_id("lead")) : nullptr;
+        const LayoutBox* c1 = b.layout_root() ? b.layout_root()->find_box(b.document()->get_element_by_id("c1")) : nullptr;
+        const LayoutBox* c2 = b.layout_root() ? b.layout_root()->find_box(b.document()->get_element_by_id("c2")) : nullptr;
+        CHECK(l0 != nullptr && c1 != nullptr && c2 != nullptr);
+        if (l0 && c1 && c2) {
+            CHECK(l0->mar_t == 0.0f);
+            CHECK(c1->mar_t == 40.0f && c1->mar_b == 0.0f);
+            CHECK(c2->mar_t == 0.0f && c2->mar_b == 30.0f);
+        }
+    }
+
+    // 4. Multi-layer `background-image: linear-gradient(transparent, transparent), url(...)` (Wikipedia sprite fix)
+    {
+        auto doc = parse_html("<!doctype html><html><head><style>"
+                              ".sp{background-image:linear-gradient(transparent,transparent),url(sprite.svg);}"
+                              "</style></head><body><div id='d' class='sp'></div></body></html>");
+        CHECK(doc != nullptr);
+        if (doc) {
+            auto ss = parse_css(".sp{background-image:linear-gradient(transparent,transparent),url(sprite.svg);}");
+            StyleMap sm = compute_styles(*doc, {ss}, 800, 600);
+            const Node* d = doc->get_element_by_id("d");
+            CHECK(d != nullptr && sm.count(d) > 0);
+            if (d && sm.count(d) > 0) {
+                CHECK(sm[d].background_image == "sprite.svg");
+                CHECK(sm[d].bg_gradient.type == CssGradient::Type::None);
+            }
+        }
+    }
+
+    // 5. SVG CSS absolute length units `in`, `pt`, `cm` (W3C 5in x 5in logo fix)
+    {
+        Image svg_in;
+        CHECK(decode_svg("<svg width=\"5in\" height=\"5in\" viewBox=\"0 0 360 360\">"
+                         "<rect width=\"360\" height=\"360\" fill=\"#005a9c\"/></svg>",
+                         0, 0, Color::black(), svg_in));
+        CHECK(svg_in.valid() && svg_in.width == 480 && svg_in.height == 480);
+
+        Image svg_pt_cm;
+        CHECK(decode_svg("<svg width=\"72pt\" height=\"2.54cm\" viewBox=\"0 0 100 100\">"
+                         "<rect width=\"100\" height=\"100\" fill=\"#ff0000\"/></svg>",
+                         0, 0, Color::black(), svg_pt_cm));
+        CHECK(svg_pt_cm.valid() && svg_pt_cm.width == 96 && svg_pt_cm.height == 96);
+    }
+
+    // 6. Non-uniform & transparent rounded borders (Chase nav button fix)
+    {
+        Browser b(200, 120, true);
+        const char* html = R"HTML(<!doctype html><html><body style="margin:0;background:#ffffff">
+            <div id="b1" style="box-sizing:border-box;margin:10px;width:80px;height:30px;color:#000000;background:#ffffff;
+                        border:0;border-bottom:5px solid transparent;border-radius:6px;"></div>
+            <div id="b2" style="box-sizing:border-box;margin:10px;width:80px;height:30px;color:#000000;background:#ffffff;
+                        border:0;border-bottom:4px solid #0000ff;border-radius:6px;"></div>
+        </body></html>)HTML";
+        CHECK(b.load_html(html, Url::parse("https://chase.test/")));
+        b.update();
+        b.render_software();
+        const uint8_t* fb = b.software_renderer().pixels();
+        const LayoutBox* box1 = b.layout_root() ? b.layout_root()->find_box(b.document()->get_element_by_id("b1")) : nullptr;
+        const LayoutBox* box2 = b.layout_root() ? b.layout_root()->find_box(b.document()->get_element_by_id("b2")) : nullptr;
+        CHECK(box1 && box2);
+        if (box1 && box2) {
+            auto sample = [&](int x, int y) { return fb + (static_cast<size_t>(y) * 200u + static_cast<size_t>(x)) * 4u; };
+            const int x1 = static_cast<int>(box1->border_box.x + box1->border_box.w * 0.5f);
+            const int y1_top = static_cast<int>(box1->border_box.y + 1.0f);
+            const int y1_bot = static_cast<int>(box1->border_box.y + box1->border_box.h - 2.0f);
+            // First box (transparent bottom border + border-radius: 6px): top/bottom edges must remain pure white
+            CHECK(sample(x1, y1_top)[0] == 255 && sample(x1, y1_top)[1] == 255 && sample(x1, y1_top)[2] == 255);
+            CHECK(sample(x1, y1_bot)[0] == 255 && sample(x1, y1_bot)[1] == 255 && sample(x1, y1_bot)[2] == 255);
+            const int x2 = static_cast<int>(box2->border_box.x + box2->border_box.w * 0.5f);
+            const int y2_top = static_cast<int>(box2->border_box.y + 1.0f);
+            const int y2_bot = static_cast<int>(box2->border_box.y + box2->border_box.h - 2.0f);
+            // Second box (blue bottom border only + border-radius: 6px): top stays white, bottom is blue
+            CHECK(sample(x2, y2_top)[0] == 255 && sample(x2, y2_top)[1] == 255 && sample(x2, y2_top)[2] == 255);
+            CHECK(sample(x2, y2_bot)[0] < 20 && sample(x2, y2_bot)[1] < 20 && sample(x2, y2_bot)[2] > 235);
+        }
+    }
+
+    // 7. `position: fixed` with `top: auto` / `left: auto` static positioning (Reddit left sidebar fix)
+    {
+        Browser b(1280, 800, true);
+        const char* html = R"HTML(<!doctype html><html><body style="margin:0">
+            <div style="padding-top:56px;padding-left:20px;">
+                <div id="fixed1" style="position:fixed;width:200px;height:300px;">Sidebar</div>
+                <div style="height:100px;">Block</div>
+                <div id="fixed2" style="position:fixed;width:200px;height:50px;">Below</div>
+            </div>
+        </body></html>)HTML";
+        CHECK(b.load_html(html, Url::parse("https://reddit.test/")));
+        b.update();
+        const LayoutBox* f1 = b.layout_root() ? b.layout_root()->find_box(b.document()->get_element_by_id("fixed1")) : nullptr;
+        const LayoutBox* f2 = b.layout_root() ? b.layout_root()->find_box(b.document()->get_element_by_id("fixed2")) : nullptr;
+        CHECK(f1 != nullptr && f2 != nullptr);
+        if (f1 && f2) {
+            CHECK(std::fabs(f1->border_box.x - 20.0f) < 1.0f);
+            CHECK(std::fabs(f1->border_box.y - 56.0f) < 1.0f);
+            CHECK(std::fabs(f2->border_box.x - 20.0f) < 1.0f);
+            CHECK(std::fabs(f2->border_box.y - 156.0f) < 1.0f);
+        }
+    }
+
+    // 8. CSS Grid `minmax(0, 756px) 316px` shrinks cleanly inside smaller container & caps in larger (Reddit grid fix)
+    {
+        Browser b(1280, 800, true);
+        const char* html = R"HTML(<!doctype html><html><body style="margin:0">
+            <div style="display:grid;width:917px;grid-template-columns:minmax(0,756px) 316px;column-gap:24px;">
+                <div id="m1" style="height:40px;">Main</div>
+                <div id="r1" style="height:40px;">Right</div>
+            </div>
+            <div style="display:grid;width:1200px;grid-template-columns:minmax(0,756px) 316px;column-gap:24px;">
+                <div id="m2" style="height:40px;">Main2</div>
+                <div id="r2" style="height:40px;">Right2</div>
+            </div>
+        </body></html>)HTML";
+        CHECK(b.load_html(html, Url::parse("https://reddit-grid.test/")));
+        b.update();
+        const LayoutBox* m1 = b.layout_root() ? b.layout_root()->find_box(b.document()->get_element_by_id("m1")) : nullptr;
+        const LayoutBox* r1 = b.layout_root() ? b.layout_root()->find_box(b.document()->get_element_by_id("r1")) : nullptr;
+        const LayoutBox* m2 = b.layout_root() ? b.layout_root()->find_box(b.document()->get_element_by_id("m2")) : nullptr;
+        const LayoutBox* r2 = b.layout_root() ? b.layout_root()->find_box(b.document()->get_element_by_id("r2")) : nullptr;
+        CHECK(m1 && r1 && m2 && r2);
+        if (m1 && r1 && m2 && r2) {
+            CHECK(std::fabs(m1->border_box.w - 577.0f) < 1.0f);
+            CHECK(std::fabs(r1->border_box.x - 601.0f) < 1.0f);
+            CHECK(std::fabs(r1->border_box.w - 316.0f) < 1.0f);
+            CHECK(r1->border_box.x + r1->border_box.w <= 917.5f);
+            CHECK(std::fabs(m2->border_box.w - 756.0f) < 1.0f);
+            CHECK(std::fabs(r2->border_box.w - 316.0f) < 1.0f);
+        }
+    }
+
+    // 9. Nested Shadow DOM `<slot name="outer" slot="inner">` forwarding & innermost style inheritance
+    {
+        Browser b(600, 300, true);
+        const char* html = R"HTML(<!doctype html><html><body style="margin:0;color:#000000">
+            <x-outer id="out"><div id="lbl" slot="outer">Best</div></x-outer>
+            <script>
+                const out = document.getElementById('out');
+                const sr1 = out.attachShadow({mode:'open'});
+                sr1.innerHTML = '<style>.o{color:rgb(0,0,255);}</style><div class="o"><x-inner id="inn"><slot name="outer" slot="inner"></slot></x-inner></div>';
+                const inn = sr1.querySelector('#inn');
+                const sr2 = inn.attachShadow({mode:'open'});
+                sr2.innerHTML = '<style>.wrap{color:rgb(220,38,38);padding:8px;}</style><div class="wrap"><slot name="inner"></slot></div>';
+            </script>
+        </body></html>)HTML";
+        CHECK(b.load_html(html, Url::parse("https://slot-fwd.test/")));
+        b.update();
+        if (b.js_engine().available()) {
+            const Node* lbl = b.document()->get_element_by_id("lbl");
+            const LayoutBox* lb = (lbl && b.layout_root()) ? b.layout_root()->find_box(lbl) : nullptr;
+            CHECK(lb != nullptr);
+            if (lb) {
+                CHECK(lb->border_box.w > 10.0f && lb->border_box.h > 10.0f);
+                CHECK(lb->border_box.x >= 7.5f && lb->border_box.y >= 7.5f);
+                CHECK(lb->style.color.r == 220 && lb->style.color.g == 38 && lb->style.color.b == 38);
+            }
+        }
+    }
+}
+
+// ===========================================================================
+// Class 2: Top-201 Web API & Modern SPA Compatibility Regression Tests
+// ===========================================================================
+void test_top201_web_api_and_spa_fixes() {
+    using namespace brwsr;
+    // 1. kLazyMedia getDisplayMedia uses window.innerWidth/innerHeight (no leaked _vw/_vh)
+    {
+        Browser b;
+        b.resize(1024, 640);
+        CHECK(b.load_html("<!doctype html><html><body></body></html>", Url::parse("https://example.com/")));
+        if (b.js_engine().available()) {
+            std::string res;
+            CHECK(b.js_engine().eval(
+                "(function(){"
+                "  window.__gdm = 'pending';"
+                "  navigator.mediaDevices.getDisplayMedia({video:true}).then(function(st){"
+                "    var tr = st.getVideoTracks()[0];"
+                "    var s = tr.getSettings();"
+                "    window.__gdm = (s.width === window.innerWidth && s.height === window.innerHeight && s.width === 1024 && s.height > 0) ? 'ok' : (s.width + 'x' + s.height);"
+                "  }).catch(function(e){ window.__gdm = 'ERR:' + e.message; });"
+                "  return 'ok';"
+                "})()", &res));
+            b.js_engine().tick_timers(50.0);
+            CHECK(b.js_engine().eval("window.__gdm", &res) && res == "ok");
+        }
+    }
+
+    // 2. WHATWG TextDecoder: utf-8, utf-16le, utf-16be, windows-1252, BOM, ignoreBOM, fatal, stream
+    {
+        Browser b;
+        CHECK(b.load_html("<!doctype html><html><body></body></html>", Url::parse("https://example.com/")));
+        if (b.js_engine().available()) {
+            std::string res;
+            CHECK(b.js_engine().eval(
+                "(function(){"
+                "  var le = new TextDecoder('utf-16le');"
+                "  var leBom = le.decode(new Uint8Array([0xFF,0xFE,0x48,0x00,0x69,0x00]));"
+                "  var leKeepBom = new TextDecoder('utf-16', {ignoreBOM:true}).decode(new Uint8Array([0xFF,0xFE,0x41,0x00]));"
+                "  var be = new TextDecoder('utf-16be').decode(new Uint8Array([0xFE,0xFF,0x00,0x4F,0x00,0x4B]));"
+                "  var w1252 = new TextDecoder('windows-1252').decode(new Uint8Array([0x80,0x93,0xE9]));"
+                "  var lat = new TextDecoder('latin1').encoding;"
+                "  var st = new TextDecoder('utf-16le');"
+                "  var s1 = st.decode(new Uint8Array([0x3D,0xD8]), {stream:true});"
+                "  var s2 = st.decode(new Uint8Array([0x00,0xDE]));"
+                "  var fatalCaught = false;"
+                "  try { new TextDecoder('utf-16le', {fatal:true}).decode(new Uint8Array([0x00,0xD8])); } catch(e) { fatalCaught = (e instanceof TypeError); }"
+                "  var badEncCaught = false;"
+                "  try { new TextDecoder('bogus-enc-999'); } catch(e) { badEncCaught = (e instanceof RangeError); }"
+                "  return [le.encoding, leBom, leKeepBom.charCodeAt(0) === 0xFEFF && leKeepBom[1] === 'A', be, w1252 === '\\u20AC\\u201C\\u00E9', lat, (s1 + s2).codePointAt(0) === 0x1F600, fatalCaught, badEncCaught].join('|');"
+                "})()", &res));
+            CHECK(res == "utf-16le|Hi|true|OK|true|windows-1252|true|true|true");
+        }
+    }
+
+    // 3. MediaQueryList (iCloud React #96 regression) & GlobalEventHandlers (DuckDuckGo / Bing)
+    {
+        Browser b;
+        CHECK(b.load_html("<!doctype html><html><body><div id='d'></div></body></html>", Url::parse("https://example.com/")));
+        if (b.js_engine().available()) {
+            std::string res;
+            CHECK(b.js_engine().eval(
+                "(function(){"
+                "  var mq = matchMedia('(min-width: 1px)');"
+                "  var mqOk = (typeof MediaQueryList === 'function') && (mq instanceof MediaQueryList) && (Object.getPrototypeOf(mq) === MediaQueryList.prototype) && (Object.getPrototypeOf(mq) !== Object.prototype) && (typeof MediaQueryList.prototype.addEventListener === 'function');"
+                "  var div = document.createElement('div');"
+                "  div.setAttribute('oninput', 'return 7;');"
+                "  var evOk = ('oninput' in document) && ('onclick' in document) && (typeof div.oninput === 'function') && (onload === null);"
+                "  var noPollute = (Object.keys(Object.prototype).length === 0);"
+                "  return [mqOk, evOk, noPollute].join('|');"
+                "})()", &res));
+            CHECK(res == "true|true|true");
+        }
+    }
+
+    // 4. Transcend airgap.js WebIDL prototype descriptors, XMLSerializer, ValidityState, NodeIterator & subdocuments
+    {
+        Browser b;
+        CHECK(b.load_html("<!doctype html><html><head><base href='https://example.com/a/'></head><body><svg id='sv'><rect/></svg><input id='inp' required></body></html>", Url::parse("https://example.com/")));
+        if (b.js_engine().available()) {
+            std::string res;
+            CHECK(b.js_engine().eval(
+                "(function(){"
+                "  var H = function(C, p){ var d = Object.getOwnPropertyDescriptor(C.prototype, p); return !!(d && (typeof d.get === 'function' || typeof d.set === 'function')); };"
+                "  var descs = ["
+                "    H(Document, 'body'), H(Document, 'head'), H(Document, 'documentElement'),"
+                "    H(Document, 'cookie'), H(Document, 'readyState'), H(Document, 'currentScript'),"
+                "    H(Document, 'defaultView'), H(Document, 'doctype'), H(Document, 'implementation'),"
+                "    H(Document, 'xmlVersion'), H(HTMLBaseElement, 'href'), H(HTMLScriptElement, 'src'),"
+                "    H(HTMLAnchorElement, 'href'), H(HTMLAnchorElement, 'download'), H(HTMLAnchorElement, 'ping'),"
+                "    H(HTMLIFrameElement, 'src'), H(HTMLIFrameElement, 'srcdoc'), H(HTMLIFrameElement, 'credentialless'),"
+                "    H(HTMLImageElement, 'srcset'), H(HTMLInputElement, 'value'), H(HTMLInputElement, 'formAction'),"
+                "    H(HTMLButtonElement, 'formAction'), H(Element, 'namespaceURI'),"
+                "    H(HTMLElement, 'dataset'), H(SVGElement, 'dataset'), H(HTMLCollection, 'length'),"
+                "    H(Attr, 'ownerElement'), H(Attr, 'name'), H(Attr, 'value'),"
+                "    H(Navigator, 'languages'), H(Request, 'url'),"
+                "    H(XMLHttpRequest, 'readyState'), H(XMLHttpRequest, 'response'), H(XMLHttpRequest, 'responseText'),"
+                "    H(XMLHttpRequest, 'responseType'), H(XMLHttpRequest, 'withCredentials'),"
+                "    H(ValidityState, 'valid')"
+                "  ].every(Boolean);"
+                "  var closedDesc = Object.getOwnPropertyDescriptor(window, 'closed');"
+                "  var closedOk = !!(closedDesc && typeof closedDesc.get === 'function' && closedDesc.get.call(window) === false);"
+                "  var ser = new XMLSerializer().serializeToString(document.createTextNode('a&b'));"
+                "  var sub = document.implementation.createHTMLDocument('sub');"
+                "  var ni = sub.createNodeIterator(sub.body, NodeFilter.SHOW_ELEMENT);"
+                "  var subOk = (sub instanceof Document) && (sub.nodeType === 9) && (ni instanceof NodeIterator) && (ni.nextNode() === sub.body);"
+                "  var nsOk = (document.getElementById('sv').namespaceURI === 'http://www.w3.org/2000/svg') && (document.body.namespaceURI === 'http://www.w3.org/1999/xhtml');"
+                "  var valOk = (document.getElementById('inp').validity.valid === false);"
+                "  var beaconOk = (navigator.sendBeacon('https://example.com/b', 'x') === true) && (navigator.sendBeacon('') === false);"
+                "  return [descs, closedOk, ser === 'a&amp;b', subOk, nsOk, valOk, beaconOk].join('|');"
+                "})()", &res));
+            CHECK(res == "true|true|true|true|true|true|true");
+        }
+    }
+
+    // 5. window.postMessage macrotask delivery (HTML5 §9.3.2) & React 18 Scheduler MessageChannel (no Node setImmediate)
+    {
+        Browser b;
+        CHECK(b.load_html("<!doctype html><html><body></body></html>", Url::parse("https://example.com/")));
+        if (b.js_engine().available()) {
+            std::string res;
+            CHECK(b.js_engine().eval(
+                "(function(){"
+                "  window.__log = [];"
+                "  window.addEventListener('message', function(e){ window.__log.push('pm:' + e.data); });"
+                "  window.postMessage('hi', '*');"
+                "  Promise.resolve().then(function(){ window.__log.push('micro'); });"
+                "  setTimeout(function(){}, 60000);"
+                "  var mc = new MessageChannel();"
+                "  mc.port1.onmessage = function(e){ window.__log.push('mc:' + e.data); };"
+                "  mc.port2.postMessage('go');"
+                "  return String(typeof setImmediate === 'undefined');"
+                "})()", &res));
+            CHECK(res == "true");
+            CHECK(b.js_engine().eval("window.__log.join(',')", &res) && res == "micro");
+            b.js_engine().tick_timers(50.0);
+            CHECK(b.js_engine().eval("window.__log.join(',')", &res) && res == "micro,pm:hi,mc:go");
+        }
+    }
+
+    // 6. window.event during DOM event dispatch & eval_in_iframe live var/function aliasing
+    {
+        Browser b;
+        CHECK(b.load_html(
+            "<!doctype html><html><body><button id='btn'></button><iframe id='fr'></iframe></body></html>",
+            Url::parse("https://example.com/")));
+        if (b.js_engine().available()) {
+            std::string res;
+            CHECK(b.js_engine().eval(
+                "(function(){"
+                "  var before = typeof event;"
+                "  var during = '';"
+                "  document.getElementById('btn').addEventListener('click', function(){ during = event.type; });"
+                "  document.getElementById('btn').dispatchEvent(new Event('click'));"
+                "  var after = typeof event;"
+                "  return [before, during, after].join('|');"
+                "})()", &res));
+            CHECK(res == "undefined|click|undefined");
+
+            brwsr::Node* fr = b.document()->get_element_by_id("fr");
+            CHECK(fr != nullptr);
+            if (fr) {
+                fr->iframe_doc = brwsr::parse_html("<!doctype html><html><body></body></html>");
+                std::string err;
+                CHECK(b.js_engine().eval_in_iframe(
+                    fr, "var ytcfg = { a: 1 }; window.ytcfg.b = 2; var re = /[\"'`]/;", "https://example.com/frame", &err));
+                CHECK(err.empty());
+                CHECK(b.js_engine().eval_in_iframe(
+                    fr, "window.res = ytcfg.a + ':' + ytcfg.b;", "https://example.com/frame", &err));
+                CHECK(err.empty());
+                CHECK(b.js_engine().eval("document.getElementById('fr').contentWindow.res", &res) && res == "1:2");
+            }
+        }
+    }
+}
+
+// ============================================================================
+// Class 3: Timeout & Network Loader Regressions
+// ============================================================================
+void test_timeout_and_network_loader_regressions() {
+    using namespace brwsr;
+    CHECK(urls_same_site(Url::parse("https://www.dailymotion.com/"),
+                         Url::parse("https://geo.dailymotion.com/player/xtv3w.html")));
+    CHECK(urls_same_site(Url::parse("https://archive.org/"),
+                         Url::parse("https://archive.org/offshoot_assets/main.js")));
+    CHECK(!urls_same_site(Url::parse("https://www.dailymotion.com/"),
+                          Url::parse("https://tracker.thirdparty.example/frame.html")));
+    CHECK(!urls_same_site(Url::parse("http://geo.dailymotion.com/"),
+                          Url::parse("https://www.dailymotion.com/")));
+
+    {
+        Browser b(800, 600, true);
+        const char* html = R"HTML(<!doctype html><html><body>
+            <noscript><iframe id="ns-if" srcdoc="<p>noscript fallback</p>"></iframe></noscript>
+            <template id="tpl"><iframe id="tpl-if" srcdoc="<p>template inert</p>"></iframe></template>
+            <iframe id="live-if" srcdoc="<p>live iframe</p>"></iframe>
+        </body></html>)HTML";
+        CHECK(b.load_html(html, Url::parse("https://example.com/")));
+        b.update();
+        const Node* ns_if = b.document()->get_element_by_id("ns-if");
+        const Node* tpl = b.document()->get_element_by_id("tpl");
+        const Node* tpl_if = nullptr;
+        if (tpl && tpl->template_content) {
+            for (const auto& ch : tpl->template_content->children) {
+                if (ch && ch->is_element() && ch->tag == "iframe") { tpl_if = ch.get(); break; }
+            }
+        }
+        const Node* live_if = b.document()->get_element_by_id("live-if");
+        CHECK(ns_if != nullptr && ns_if->iframe_doc == nullptr);
+        CHECK(tpl_if != nullptr && tpl_if->iframe_doc == nullptr);
+        CHECK(live_if != nullptr && live_if->iframe_doc != nullptr);
+    }
+
+#ifndef BRWSR_KRNL
+    {
+        int srv = ::socket(AF_INET, SOCK_STREAM, 0);
+        if (srv >= 0) {
+            int one = 1;
+            ::setsockopt(srv, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+            struct sockaddr_in addr{};
+            addr.sin_family = AF_INET;
+            addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+            addr.sin_port = 0;
+            if (::bind(srv, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr)) == 0 &&
+                ::listen(srv, 32) == 0) {
+                socklen_t alen = sizeof(addr);
+                ::getsockname(srv, reinterpret_cast<struct sockaddr*>(&addr), &alen);
+                const int port = ntohs(addr.sin_port);
+                const std::string base = "http://127.0.0.1:" + std::to_string(port);
+
+                std::mutex mu;
+                std::unordered_map<std::string, int> hit_counts;
+                std::atomic<bool> stop{false};
+
+                std::thread server_thread([&]() {
+                    while (!stop.load(std::memory_order_acquire)) {
+                        fd_set rfds;
+                        FD_ZERO(&rfds);
+                        FD_SET(srv, &rfds);
+                        struct timeval tv{0, 20000};
+                        if (::select(srv + 1, &rfds, nullptr, nullptr, &tv) <= 0) continue;
+                        int cfd = ::accept(srv, nullptr, nullptr);
+                        if (cfd < 0) continue;
+                        char buf[4096];
+                        ssize_t n = ::recv(cfd, buf, sizeof(buf) - 1, 0);
+                        if (n <= 0) { ::close(cfd); continue; }
+                        buf[n] = '\0';
+                        std::string req(buf, static_cast<size_t>(n));
+                        std::string path = "/";
+                        size_t sp1 = req.find(' ');
+                        if (sp1 != std::string::npos) {
+                            size_t sp2 = req.find(' ', sp1 + 1);
+                            if (sp2 != std::string::npos) path = req.substr(sp1 + 1, sp2 - sp1 - 1);
+                        }
+                        {
+                            std::lock_guard<std::mutex> lk(mu);
+                            ++hit_counts[path];
+                        }
+                        std::string resp;
+                        auto make_resp = [](int status, const char* reason, const char* ctype,
+                                            const std::string& body, const char* extra = "") {
+                            return "HTTP/1.1 " + std::to_string(status) + " " + reason + "\r\n" +
+                                   "Content-Type: " + ctype + "\r\n" +
+                                   "Content-Length: " + std::to_string(body.size()) + "\r\n" +
+                                   extra +
+                                   "Connection: close\r\n\r\n" + body;
+                        };
+                        if (path == "/mod1.js") {
+                            resp = make_resp(200, "OK", "application/javascript",
+                                             "export const v = 42;",
+                                             "Cache-Control: max-age=60\r\nVary: Accept-Encoding\r\n");
+                        } else if (path == "/mod2.js") {
+                            resp = make_resp(200, "OK", "application/javascript",
+                                             "export const w = 99;",
+                                             "Cache-Control: max-age=60\r\nVary: Accept-Encoding\r\n");
+                        } else if (path == "/ifmod/entry.js") {
+                            resp = make_resp(200, "OK", "application/javascript",
+                                             "import { msg } from './dep.js'; document.getElementById('out').textContent = msg;",
+                                             "Cache-Control: max-age=60\r\n");
+                        } else if (path == "/ifmod/dep.js") {
+                            resp = make_resp(200, "OK", "application/javascript",
+                                             "export const msg = 'iframe-esm-ok';",
+                                             "Cache-Control: max-age=60\r\n");
+                        } else if (path == "/ifmod/index.html") {
+                            resp = make_resp(200, "OK", "text/html",
+                                             "<!doctype html><html><body><div id='out'>init</div><script type='module' src='./entry.js'></script></body></html>");
+                        } else if (path == "/vary_accept") {
+                            bool is_json = req.find("application/json") != std::string::npos;
+                            resp = make_resp(200, "OK", is_json ? "application/json" : "text/plain",
+                                             is_json ? "{\"ok\":1}" : "plain",
+                                             "Cache-Control: max-age=60\r\nVary: Accept\r\n");
+                        } else if (path == "/html_or_json") {
+                            bool is_json = req.find("application/json") != std::string::npos;
+                            resp = make_resp(200, "OK", is_json ? "application/json" : "text/html",
+                                             is_json ? "{\"api\":true}" : "<html></html>",
+                                             "Cache-Control: max-age=60\r\n");
+                        } else if (path == "/ok.css") {
+                            resp = make_resp(200, "OK", "text/css", "body { color: #123456; }",
+                                             "Cache-Control: max-age=60\r\n");
+                        } else if (path == "/missing.css") {
+                            resp = make_resp(404, "Not Found", "text/plain", "not found");
+                        } else if (path == "/child.html") {
+                            const std::string body =
+                                "<!doctype html><html><head></head><body><script>"
+                                "window.__childLog = ['init'];"
+                                "var s = document.createElement('script');"
+                                "s.src = '/child_dyn.js';"
+                                "s.onload = function(){ window.__childLog.push('loaded'); };"
+                                "document.head.appendChild(s);"
+                                "</script></body></html>";
+                            resp = make_resp(200, "OK", "text/html", body);
+                        } else if (path == "/child_dyn.js") {
+                            resp = make_resp(200, "OK", "application/javascript",
+                                             "window.__childLog.push('dyn');",
+                                             "Cache-Control: max-age=60\r\n");
+                        } else {
+                            resp = make_resp(404, "Not Found", "text/plain", "404");
+                        }
+                        (void)::send(cfd, resp.data(), resp.size(), 0);
+                        ::close(cfd);
+                    }
+                });
+
+                {
+                    HttpClient hc;
+                    auto r1 = hc.fetch_shared(Url::parse(base + "/mod1.js"), 4, false);
+                    CHECK(r1 && r1->ok() && r1->body_text() == "export const v = 42;");
+                    auto r2 = hc.fetch_shared(Url::parse(base + "/mod1.js"), 4, true);
+                    CHECK(r2 && r2->ok() && r2->body_text() == "export const v = 42;");
+                    {
+                        std::lock_guard<std::mutex> lk(mu);
+                        CHECK(hit_counts["/mod1.js"] == 1);
+                    }
+
+                    auto r3 = hc.fetch_shared(Url::parse(base + "/mod2.js"), 4, true);
+                    CHECK(r3 && r3->ok());
+                    auto batch = hc.fetch_batch_shared({Url::parse(base + "/mod2.js")}, 4, {}, 4000, false);
+                    auto bit = batch.find(base + "/mod2.js");
+                    CHECK(bit != batch.end() && bit->second && bit->second->ok() &&
+                          bit->second->body_text() == "export const w = 99;");
+                    {
+                        std::lock_guard<std::mutex> lk(mu);
+                        CHECK(hit_counts["/mod2.js"] == 1);
+                    }
+
+                    auto va1 = hc.fetch_shared(Url::parse(base + "/vary_accept"), 4, false);
+                    auto va2 = hc.fetch_shared(Url::parse(base + "/vary_accept"), 4, true);
+                    CHECK(va1 && va1->ok() && va1->body_text() == "plain");
+                    CHECK(va2 && va2->ok() && va2->body_text() == "{\"ok\":1}");
+                    {
+                        std::lock_guard<std::mutex> lk(mu);
+                        CHECK(hit_counts["/vary_accept"] == 2);
+                    }
+
+                    auto hj1 = hc.fetch_shared(Url::parse(base + "/html_or_json"), 4, false);
+                    auto hj2 = hc.fetch_shared(Url::parse(base + "/html_or_json"), 4, true);
+                    CHECK(hj1 && hj1->ok() && hj1->body_text() == "<html></html>");
+                    CHECK(hj2 && hj2->ok() && hj2->body_text() == "{\"api\":true}");
+                    {
+                        std::lock_guard<std::mutex> lk(mu);
+                        CHECK(hit_counts["/html_or_json"] == 2);
+                    }
+                }
+
+                {
+                    Browser b(800, 600, true);
+                    if (b.js_engine().available()) {
+                        const std::string html =
+                            "<!doctype html><html><body>"
+                            "<iframe id=\"hid\" src=\"/child.html\" style=\"visibility:hidden\"></iframe>"
+                            "</body></html>";
+                        CHECK(b.load_html(html, Url::parse(base + "/")));
+                        b.update();
+                        const Node* ifr = b.document()->get_element_by_id("hid");
+                        CHECK(ifr != nullptr && ifr->iframe_doc != nullptr);
+                        std::string out;
+                        CHECK(b.js_engine().eval("document.getElementById('hid').contentWindow.__childLog.join(',')", &out) &&
+                              out == "init,dyn,loaded");
+                    }
+                }
+
+                {
+                    Browser b(800, 600, true);
+                    if (b.js_engine().available()) {
+                        const std::string html =
+                            "<!doctype html><html><head><script>"
+                            "window.__cssEv = [];"
+                            "function addLink(href, tag) {"
+                            "  var l = document.createElement('link');"
+                            "  l.rel = 'stylesheet'; l.href = href;"
+                            "  l.addEventListener('load', function(){ window.__cssEv.push(tag + ':load'); });"
+                            "  l.addEventListener('error', function(){ window.__cssEv.push(tag + ':error'); });"
+                            "  document.head.appendChild(l);"
+                            "}"
+                            "addLink('/ok.css', 'ok');"
+                            "addLink('/missing.css', 'miss');"
+                            "</script></head><body></body></html>";
+                        CHECK(b.load_html(html, Url::parse(base + "/")));
+                        std::string out;
+                        CHECK(b.js_engine().eval("window.__cssEv.slice().sort().join(',')", &out) &&
+                              out == "miss:error,ok:load");
+                    }
+                }
+
+                {
+                    {
+                        std::lock_guard<std::mutex> lk(mu);
+                        hit_counts.erase("/mod1.js");
+                        hit_counts.erase("/mod2.js");
+                    }
+                    Browser b(800, 600, true);
+                    if (b.js_engine().available()) {
+                        const std::string html =
+                            "<!doctype html><html><head>"
+                            "<link rel=\"modulepreload\" href=\"/mod1.js\">"
+                            "<link rel=\"modulepreload\" href=\"/mod2.js\">"
+                            "<script>"
+                            "window.__mpDone = '';"
+                            "Promise.all([fetch('/mod1.js').then(r=>r.text()), fetch('/mod2.js').then(r=>r.text())])"
+                            "  .then(a => { window.__mpDone = a.join('|'); });"
+                            "</script></head><body></body></html>";
+                        CHECK(b.load_html(html, Url::parse(base + "/")));
+                        std::string out;
+                        CHECK(b.js_engine().eval("window.__mpDone", &out) &&
+                              out == "export const v = 42;|export const w = 99;");
+                        std::lock_guard<std::mutex> lk(mu);
+                        CHECK(hit_counts["/mod1.js"] == 1);
+                        CHECK(hit_counts["/mod2.js"] == 1);
+                    }
+                }
+
+                // 3e. <script type="module"> inside <iframe> resolves relative imports in iframe realm (Speedometer 3)
+                {
+                    Browser b(800, 600, true);
+                    if (b.js_engine().available()) {
+                        const std::string html =
+                            "<!doctype html><html><body>"
+                            "<iframe id=\"mfr\" src=\"/ifmod/index.html\"></iframe>"
+                            "</body></html>";
+                        CHECK(b.load_html(html, Url::parse(base + "/")));
+                        std::string out;
+                        CHECK(b.js_engine().eval("document.getElementById('mfr').contentDocument.getElementById('out').textContent", &out) &&
+                              out == "iframe-esm-ok");
+                    }
+                }
+
+                stop.store(true, std::memory_order_release);
+                server_thread.join();
+            }
+            ::close(srv);
+        }
+    }
+#endif
+}
+
+// ============================================================================
+// Top-201 Crash Fixes & Speedometer 3 Regressions
+// ============================================================================
+void test_top201_crashes_and_speedometer_regressions() {
+    using namespace brwsr;
+    // 1. Speedometer 3 iframe focus UAF: focusing element inside iframe then removing iframe & focusing host input
+    {
+        Browser b(800, 600, true);
+        const char* html = R"HTML(<!doctype html><html><body>
+            <input id="host-in" value="a">
+            <iframe id="f1" srcdoc="<input id='sub-in' value='b'>"></iframe>
+        </body></html>)HTML";
+        CHECK(b.load_html(html, Url::parse("https://example.com/")));
+        if (b.js_engine().available()) {
+            std::string res;
+            CHECK(b.js_engine().eval(
+                "(function(){"
+                "  var f = document.getElementById('f1');"
+                "  f.contentDocument.getElementById('sub-in').focus();"
+                "  f.remove();"
+                "  document.getElementById('host-in').focus();"
+                "  return 'no-uaf';"
+                "})()", &res) && res == "no-uaf");
+        }
+    }
+
+    // 2. CSSGroupingRule (@media/@supports .cssRules/.insertRule), XMLHttpRequestEventTarget, %TypedArray%.prototype getters, TaggedTemplate .raw GC safety
+    {
+        Browser b(800, 600, true);
+        CHECK(b.load_html("<!doctype html><html><head><style id='st'></style></head><body></body></html>",
+                          Url::parse("https://example.com/")));
+        if (b.js_engine().available()) {
+            std::string res;
+            CHECK(b.js_engine().eval(
+                "(function(){"
+                "  var sh = document.getElementById('st').sheet;"
+                "  sh.insertRule('@media (min-width: 1px) { .a { color: red; } }', 0);"
+                "  var mr = sh.cssRules[0];"
+                "  mr.insertRule('.b { display: block; }', 1);"
+                "  var cssOk = (mr.type === 4) && (mr.cssRules.length === 2) && (mr.cssText.indexOf('.b') >= 0);"
+                "  var xhrOk = (typeof XMLHttpRequestEventTarget === 'function') && (typeof XMLHttpRequestUpload === 'function') && (new XMLHttpRequest() instanceof XMLHttpRequestEventTarget);"
+                "  var taProto = Object.getPrototypeOf(Uint8Array.prototype);"
+                "  var blDesc = Object.getOwnPropertyDescriptor(taProto, 'byteLength');"
+                "  var taOk = !!(blDesc && typeof blDesc.get === 'function' && blDesc.get.call(new Uint8Array(7)) === 7);"
+                "  var tag = function(s){ return s.raw[0]; };"
+                "  var rawOk = true;"
+                "  for (var i = 0; i < 400; i++) { var tmp = {}; if (tag`hello\\nworld` !== 'hello\\\\nworld') rawOk = false; }"
+                "  return [cssOk, xhrOk, taOk, rawOk].join('|');"
+                "})()", &res));
+            CHECK(res == "true|true|true|true");
+        }
+    }
+}
+
 } // namespace
 
 int main() {
@@ -6550,6 +7331,10 @@ int main() {
     test_agent9_animated_images();
     test_rivr_wasm_jit_and_regressions();
     test_perf_waves_and_octane_regressions();
+    test_class4_gfx_css_layout_regressions();
+    test_top201_web_api_and_spa_fixes();
+    test_timeout_and_network_loader_regressions();
+    test_top201_crashes_and_speedometer_regressions();
 
     std::printf("brwsr tests: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

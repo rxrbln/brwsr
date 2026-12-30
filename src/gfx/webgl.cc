@@ -17,8 +17,10 @@
 #if defined(BRWSR_KRNL)
 #include <GL/gl.h>
 #elif defined(BRWSR_HAS_GL)
+#include <dirent.h>
 #include <dlfcn.h>
 #include <pthread.h>
+#include <unistd.h>
 #endif
 
 namespace brwsr {
@@ -684,6 +686,55 @@ constexpr EGLint kEglContextMinorVersion       = 0x30FB;
 constexpr EGLenum kEglOpenglEsApi              = 0x30A0;
 constexpr EGLenum kEglPlatformDeviceExt        = 0x313F;
 constexpr EGLenum kEglPlatformSurfacelessMesa  = 0x31DD;
+constexpr EGLint  kEglDrmDeviceFileExt         = 0x3233;
+
+// Fast pre-check before dlopen("libEGL.so.1") to avoid Mesa/libEGL_amber stderr spam
+// and llvmpipe startup overhead on headless/sandboxed Linux machines with no GPU display/DRM access.
+bool has_accessible_egl_target() {
+    if (const char* sw = std::getenv("BRWSR_WEBGL_SW"); sw && sw[0] == '1') {
+        return false;
+    }
+    if (const char* dpy = std::getenv("DISPLAY"); dpy && dpy[0] != '\0') {
+        return true;
+    }
+    if (const char* wl = std::getenv("WAYLAND_DISPLAY"); wl && wl[0] != '\0') {
+        return true;
+    }
+    if (const char* force_sw = std::getenv("LIBGL_ALWAYS_SOFTWARE"); force_sw && force_sw[0] == '1') {
+        return true;
+    }
+    if (::access("/dev/nvidia0", R_OK | W_OK) == 0) {
+        return true;
+    }
+    DIR* dir = ::opendir("/dev/dri");
+    if (!dir) return false;
+    bool found_hw = false;
+    while (struct dirent* ent = ::readdir(dir)) {
+        const char* name = ent->d_name;
+        if (std::strncmp(name, "renderD", 7) != 0 && std::strncmp(name, "card", 4) != 0) continue;
+        char dev_path[128];
+        if (std::snprintf(dev_path, sizeof(dev_path), "/dev/dri/%s", name) <= 0) continue;
+        if (::access(dev_path, R_OK | W_OK) != 0) continue;
+
+        // Ignore virtual/faux GEM nodes (vgem, vkms, faux) that cannot provide real GPU EGL.
+        char sys_path[160];
+        char link_buf[256];
+        if (std::snprintf(sys_path, sizeof(sys_path), "/sys/class/drm/%s", name) > 0) {
+            ssize_t n = ::readlink(sys_path, link_buf, sizeof(link_buf) - 1);
+            if (n > 0) {
+                link_buf[n] = '\0';
+                if (std::strstr(link_buf, "/vgem/") || std::strstr(link_buf, "/vkms/") ||
+                    std::strstr(link_buf, "/faux/")) {
+                    continue;
+                }
+            }
+        }
+        found_hw = true;
+        break;
+    }
+    ::closedir(dir);
+    return found_hw;
+}
 
 template <typename Fn>
 inline void assign_proc(Fn& dst, void* ptr) {
@@ -706,6 +757,7 @@ struct EglRuntime {
     EGLDisplay (*eglGetPlatformDisplay)(EGLenum, void*, const EGLAttrib*) = nullptr;
     EGLDisplay (*eglGetPlatformDisplayEXT)(EGLenum, void*, const EGLint*) = nullptr;
     EGLBoolean (*eglQueryDevicesEXT)(EGLint, void**, EGLint*) = nullptr;
+    const char* (*eglQueryDeviceStringEXT)(void*, EGLint) = nullptr;
     EGLBoolean (*eglInitialize)(EGLDisplay, EGLint*, EGLint*) = nullptr;
     EGLBoolean (*eglBindAPI)(EGLenum) = nullptr;
     EGLBoolean (*eglChooseConfig)(EGLDisplay, const EGLint*, EGLConfig*, EGLint, EGLint*) = nullptr;
@@ -739,6 +791,8 @@ struct EglRuntime {
         if (attempted) return ready;
         attempted = true;
 
+        if (!has_accessible_egl_target()) return false;
+
         egl_lib = dlopen("libEGL.so.1", RTLD_LAZY | RTLD_LOCAL);
         if (!egl_lib) egl_lib = dlopen("libEGL.so", RTLD_LAZY | RTLD_LOCAL);
         gles_lib = dlopen("libGLESv2.so.2", RTLD_LAZY | RTLD_LOCAL);
@@ -767,6 +821,7 @@ struct EglRuntime {
         if (eglGetProcAddress) {
             assign_proc(eglGetPlatformDisplayEXT, eglGetProcAddress("eglGetPlatformDisplayEXT"));
             assign_proc(eglQueryDevicesEXT, eglGetProcAddress("eglQueryDevicesEXT"));
+            assign_proc(eglQueryDeviceStringEXT, eglGetProcAddress("eglQueryDeviceStringEXT"));
         }
 
         // Probe optional GLX symbols in case host SDL2 window uses GLX on X11
@@ -831,6 +886,12 @@ struct EglRuntime {
             EGLint ndevs = 0;
             if (eglQueryDevicesEXT(16, devs, &ndevs) && ndevs > 0) {
                 for (EGLint i = 0; i < ndevs && !ok; ++i) {
+                    if (eglQueryDeviceStringEXT) {
+                        const char* drm_file = eglQueryDeviceStringEXT(devs[i], kEglDrmDeviceFileExt);
+                        if (drm_file && drm_file[0] == '/' && ::access(drm_file, R_OK | W_OK) != 0) {
+                            continue;
+                        }
+                    }
                     ok = try_display(get_plat_dpy(kEglPlatformDeviceExt, devs[i]));
                 }
             }

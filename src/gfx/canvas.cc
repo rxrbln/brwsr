@@ -667,6 +667,8 @@ void Canvas2D::fill_text(std::string_view text, float x, float y, FontEngine& fo
 void Canvas2D::draw_image(const Image& src, float sx, float sy, float sw, float sh,
                           float dx, float dy, float dw, float dh) {
     if (!_img || !src.valid() || sw <= 0 || sh <= 0 || dw <= 0 || dh <= 0) return;
+    const std::vector<uint8_t>& src_px = src.active_rgba();
+    if (src_px.size() < static_cast<size_t>(src.width) * static_cast<size_t>(src.height) * 4u) return;
 
     const CanvasMat2D& xf = _state.xf;
     if (std::fabs(xf.b) < 1e-6f && std::fabs(xf.c) < 1e-6f) {
@@ -697,7 +699,7 @@ void Canvas2D::draw_image(const Image& src, float sx, float sy, float sw, float 
             float v = (static_cast<float>(py) + 0.5f - p0.second) * inv_span_y;
             if (v < 0.0f || v >= 1.0f) continue;
             int isy = std::clamp(static_cast<int>(std::floor(sy + v * sh)), 0, src.height - 1);
-            const uint8_t* src_row = src.rgba.data() + static_cast<size_t>(isy) * src.width * 4;
+            const uint8_t* src_row = src_px.data() + static_cast<size_t>(isy) * src.width * 4;
             uint8_t* dst_row = _img->rgba.data() + (static_cast<size_t>(py) * _img->width + static_cast<size_t>(x0)) * 4u;
             for (int px = x0; px < x1; ++px, dst_row += 4) {
                 float u = (static_cast<float>(px) + 0.5f - p0.first) * inv_span_x;
@@ -781,10 +783,10 @@ void Canvas2D::draw_image(const Image& src, float sx, float sy, float sw, float 
             float w01 = (1.0f - fx) * fy;
             float w11 = fx * fy;
 
-            const uint8_t* p00 = src.rgba.data() + (static_cast<size_t>(iy0) * src.width + static_cast<size_t>(ix0)) * 4;
-            const uint8_t* p10 = src.rgba.data() + (static_cast<size_t>(iy0) * src.width + static_cast<size_t>(ix1)) * 4;
-            const uint8_t* p01 = src.rgba.data() + (static_cast<size_t>(iy1) * src.width + static_cast<size_t>(ix0)) * 4;
-            const uint8_t* p11 = src.rgba.data() + (static_cast<size_t>(iy1) * src.width + static_cast<size_t>(ix1)) * 4;
+            const uint8_t* p00 = src_px.data() + (static_cast<size_t>(iy0) * src.width + static_cast<size_t>(ix0)) * 4;
+            const uint8_t* p10 = src_px.data() + (static_cast<size_t>(iy0) * src.width + static_cast<size_t>(ix1)) * 4;
+            const uint8_t* p01 = src_px.data() + (static_cast<size_t>(iy1) * src.width + static_cast<size_t>(ix0)) * 4;
+            const uint8_t* p11 = src_px.data() + (static_cast<size_t>(iy1) * src.width + static_cast<size_t>(ix1)) * 4;
 
             float a00 = p00[3] * w00;
             float a10 = p10[3] * w10;

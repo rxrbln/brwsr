@@ -416,7 +416,9 @@ struct GlBatch {
 };
 
 inline uint64_t image_tex_sync_key(const Image& img) {
-    return (static_cast<uint64_t>(img.content_version) << 32) ^ img.anim_version;
+    const uint32_t cv = img.content_version.load(std::memory_order_acquire);
+    const uint64_t av = img.anim_version.load(std::memory_order_acquire);
+    return (static_cast<uint64_t>(cv) << 32) ^ av;
 }
 
 void emit_rounded_rect_tris(std::vector<float>& out, Rect r, float radius) {
@@ -937,6 +939,12 @@ struct GlRenderer::Impl {
 
     GLuint ensure_image_tex(Image& img, bool invert = false,
                             float grayscale = 0.0f, float brightness = 1.0f) {
+        const uint32_t img_cv = img.content_version.load(std::memory_order_acquire);
+        const uint64_t img_av = img.anim_version.load(std::memory_order_acquire);
+        const std::vector<uint8_t>& px = img.active_rgba();
+        const size_t need_bytes = static_cast<size_t>(img.width) * static_cast<size_t>(img.height) * 4u;
+        if (px.size() < need_bytes) return 0;
+
         const uint32_t gs_q = static_cast<uint32_t>(clamp_u8(grayscale * 255.0f));
         const uint32_t br_q = static_cast<uint32_t>(std::clamp(static_cast<int>(std::round(brightness * 100.0f)), 0, 1000));
         const bool has_filter = invert || gs_q > 0u || br_q != 100u;
@@ -945,8 +953,8 @@ struct GlRenderer::Impl {
             FilteredTexKey key{img.image_id, img.width, img.height, params};
             auto it = filtered_tex.find(key);
             if (it != filtered_tex.end() && it->second.w == img.width && it->second.h == img.height &&
-                it->second.content_version == img.content_version &&
-                it->second.anim_version == img.anim_version) {
+                it->second.content_version == img_cv &&
+                it->second.anim_version == img_av) {
                 it->second.last_used = frame_tick;
                 return it->second.tex;
             }
@@ -968,13 +976,13 @@ struct GlRenderer::Impl {
                 filtered_tex.erase(victim);
             }
 
-            std::vector<uint8_t> tmp(img.rgba.size());
+            std::vector<uint8_t> tmp(need_bytes);
             const float g = static_cast<float>(gs_q) / 255.0f;
             const float br = static_cast<float>(br_q) * 0.01f;
-            for (size_t i = 0; i + 3 < img.rgba.size(); i += 4) {
-                float rr = static_cast<float>(img.rgba[i + 0]);
-                float gg = static_cast<float>(img.rgba[i + 1]);
-                float bb = static_cast<float>(img.rgba[i + 2]);
+            for (size_t i = 0; i + 3 < need_bytes; i += 4) {
+                float rr = static_cast<float>(px[i + 0]);
+                float gg = static_cast<float>(px[i + 1]);
+                float bb = static_cast<float>(px[i + 2]);
                 if (invert) { rr = 255.0f - rr; gg = 255.0f - gg; bb = 255.0f - bb; }
                 if (gs_q > 0u) {
                     float lum = 0.2126f * rr + 0.7152f * gg + 0.0722f * bb;
@@ -990,14 +998,14 @@ struct GlRenderer::Impl {
                 tmp[i + 0] = clamp_u8(rr);
                 tmp[i + 1] = clamp_u8(gg);
                 tmp[i + 2] = clamp_u8(bb);
-                tmp[i + 3] = img.rgba[i + 3];
+                tmp[i + 3] = px[i + 3];
             }
             if (reuse_id != 0) {
                 glBindTexture(GL_TEXTURE_2D, reuse_id);
                 glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, img.width, img.height,
                                 GL_RGBA, GL_UNSIGNED_BYTE, tmp.data());
                 if (gpu_accel.available()) gpu_accel.invalidate_tex0();
-                filtered_tex[key] = {reuse_id, img.width, img.height, img.content_version, img.anim_version, frame_tick};
+                filtered_tex[key] = {reuse_id, img.width, img.height, img_cv, img_av, frame_tick};
                 return reuse_id;
             }
             GLuint id = 0;
@@ -1010,15 +1018,15 @@ struct GlRenderer::Impl {
             glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, img.width, img.height, 0,
                          GL_RGBA, GL_UNSIGNED_BYTE, tmp.data());
             if (gpu_accel.available()) gpu_accel.invalidate_tex0();
-            filtered_tex[key] = {id, img.width, img.height, img.content_version, img.anim_version, frame_tick};
+            filtered_tex[key] = {id, img.width, img.height, img_cv, img_av, frame_tick};
             return id;
         }
-        const uint64_t sync_key = image_tex_sync_key(img);
+        const uint64_t sync_key = (static_cast<uint64_t>(img_cv) << 32) ^ img_av;
         if (img.gl_tex_id != 0) {
             if (img.gl_tex_version != sync_key) {
                 glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(img.gl_tex_id));
                 glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, img.width, img.height,
-                                GL_RGBA, GL_UNSIGNED_BYTE, img.rgba.data());
+                                GL_RGBA, GL_UNSIGNED_BYTE, px.data());
                 if (gpu_accel.available()) gpu_accel.invalidate_tex0();
                 img.gl_tex_version = sync_key;
             }
@@ -1032,7 +1040,7 @@ struct GlRenderer::Impl {
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP);
         glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, img.width, img.height, 0,
-                     GL_RGBA, GL_UNSIGNED_BYTE, img.rgba.data());
+                     GL_RGBA, GL_UNSIGNED_BYTE, px.data());
         if (gpu_accel.available()) gpu_accel.invalidate_tex0();
         img.gl_tex_id = id;
         img.gl_tex_version = sync_key;
@@ -1394,38 +1402,48 @@ struct GlRenderer::Impl {
                 if (clip.empty() || cmd.border_style == BorderStyle::None) break;
                 Rect r{cmd.rect.x, cmd.rect.y + shift_y, cmd.rect.w, cmd.rect.h};
                 if (!rect_visible_y(r, clip)) break;
-                float bw = std::max({cmd.bt, cmd.br, cmd.bb, cmd.bl});
-                if (cmd.radius >= 0.75f && bw > 0.0f) {
-                    if (use_gpu) {
-                        if (cmd.border_style == BorderStyle::Solid) {
-                            gpu_accel.draw_sdf_border(r, cmd.bt, cmd.br, cmd.bb, cmd.bl,
-                                                      cmd.ct, cmd.cr, cmd.cb, cmd.cl,
-                                                      CornerRadii::uniform(cmd.radius), cmd.opacity);
-                        } else {
-                            Color bc = !cmd.ct.transparent() ? cmd.ct
-                                     : (!cmd.cl.transparent() ? cmd.cl
-                                     : (!cmd.cb.transparent() ? cmd.cb : cmd.cr));
+                const bool vis_t = (cmd.bt > 0.0f && !cmd.ct.transparent());
+                const bool vis_r = (cmd.br > 0.0f && !cmd.cr.transparent());
+                const bool vis_b = (cmd.bb > 0.0f && !cmd.cb.transparent());
+                const bool vis_l = (cmd.bl > 0.0f && !cmd.cl.transparent());
+                if (!vis_t && !vis_r && !vis_b && !vis_l) break;
+                const bool same_col = (cmd.ct.r == cmd.cr.r && cmd.ct.g == cmd.cr.g && cmd.ct.b == cmd.cr.b && cmd.ct.a == cmd.cr.a &&
+                                       cmd.ct.r == cmd.cb.r && cmd.ct.g == cmd.cb.g && cmd.ct.b == cmd.cb.b && cmd.ct.a == cmd.cb.a &&
+                                       cmd.ct.r == cmd.cl.r && cmd.ct.g == cmd.cl.g && cmd.ct.b == cmd.cl.b && cmd.ct.a == cmd.cl.a);
+                const bool uniform_4 = vis_t && vis_r && vis_b && vis_l && same_col &&
+                                       std::fabs(cmd.bt - cmd.br) < 0.25f &&
+                                       std::fabs(cmd.bt - cmd.bb) < 0.25f &&
+                                       std::fabs(cmd.bt - cmd.bl) < 0.25f;
+                float bw = std::max({vis_t ? cmd.bt : 0.0f, vis_r ? cmd.br : 0.0f,
+                                     vis_b ? cmd.bb : 0.0f, vis_l ? cmd.bl : 0.0f});
+                if (cmd.radius >= 0.75f && bw > 0.0f && (use_gpu || uniform_4)) {
+                    if (use_gpu && cmd.border_style == BorderStyle::Solid) {
+                        gpu_accel.draw_sdf_border(r, cmd.bt, cmd.br, cmd.bb, cmd.bl,
+                                                  cmd.ct, cmd.cr, cmd.cb, cmd.cl,
+                                                  CornerRadii::uniform(cmd.radius), cmd.opacity);
+                        break;
+                    }
+                    if (uniform_4) {
+                        Color bc = cmd.ct;
+                        uint8_t a = clamp_u8(static_cast<float>(bc.a) * cmd.opacity);
+                        if (use_gpu) {
                             tri_scratch.clear();
                             emit_rounded_border_dashed_tris(tri_scratch, r, cmd.radius, bw,
                                                             cmd.border_style == BorderStyle::Dotted);
                             if (tri_scratch.size() >= 6) {
                                 gpu_accel.draw_solid_triangles(tri_scratch.data(), tri_scratch.size() / 2, bc, cmd.opacity);
                             }
+                        } else if (cmd.border_style == BorderStyle::Solid) {
+                            batch.push_rounded_border(r, cmd.radius, bw, bc.r, bc.g, bc.b, a);
+                        } else {
+                            batch.push_rounded_border_dashed(r, cmd.radius, bw,
+                                                             cmd.border_style == BorderStyle::Dotted,
+                                                             bc.r, bc.g, bc.b, a);
                         }
                         break;
                     }
-                    Color bc = !cmd.ct.transparent() ? cmd.ct
-                             : (!cmd.cl.transparent() ? cmd.cl
-                             : (!cmd.cb.transparent() ? cmd.cb : cmd.cr));
-                    uint8_t a = clamp_u8(static_cast<float>(bc.a) * cmd.opacity);
-                    if (cmd.border_style == BorderStyle::Solid) {
-                        batch.push_rounded_border(r, cmd.radius, bw, bc.r, bc.g, bc.b, a);
-                    } else {
-                        batch.push_rounded_border_dashed(r, cmd.radius, bw,
-                                                         cmd.border_style == BorderStyle::Dotted,
-                                                         bc.r, bc.g, bc.b, a);
-                    }
-                } else {
+                }
+                {
                     auto draw_edge = [&](Rect er, Color ec, bool horiz, float ebw) {
                         if (ebw <= 0.0f || ec.transparent()) return;
                         uint8_t a = clamp_u8(static_cast<float>(ec.a) * cmd.opacity);

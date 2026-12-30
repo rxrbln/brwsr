@@ -27,6 +27,18 @@ thread_local ScopedHasMemo::Map* g_active_has_memo = nullptr;
 ScopedHasMemo::Map* g_active_has_memo = nullptr;
 #endif
 
+bool parse_strict_an_plus_b_int(std::string_view s, int& out) {
+    s = trim_view(s);
+    if (s.empty()) return false;
+    size_t i = 0;
+    if (s[i] == '+' || s[i] == '-') ++i;
+    if (i >= s.size()) return false;
+    for (; i < s.size(); ++i) {
+        if (!is_ascii_digit(s[i])) return false;
+    }
+    return parse_int(s, out);
+}
+
 bool parse_an_plus_b_coeff(std::string_view expr, int& out_a, int& out_b) {
     std::string_view s = trim_view(expr);
     if (s.empty()) return false;
@@ -38,7 +50,7 @@ bool parse_an_plus_b_coeff(std::string_view expr, int& out_a, int& out_b) {
     }
     if (npos == std::string_view::npos) {
         int target = 0;
-        if (!parse_int(s, target)) return false;
+        if (!parse_strict_an_plus_b_int(s, target)) return false;
         out_a = 0;
         out_b = target;
         return true;
@@ -47,7 +59,7 @@ bool parse_an_plus_b_coeff(std::string_view expr, int& out_a, int& out_b) {
     std::string_view sa = trim_view(s.substr(0, npos));
     if (sa.empty() || sa == "+") a = 1;
     else if (sa == "-") a = -1;
-    else if (!parse_int(sa, a)) return false;
+    else if (!parse_strict_an_plus_b_int(sa, a)) return false;
 
     char sb_buf[32];
     size_t sb_len = 0;
@@ -57,10 +69,39 @@ bool parse_an_plus_b_coeff(std::string_view expr, int& out_a, int& out_b) {
             sb_buf[sb_len++] = c;
         }
     }
-    if (sb_len > 0 && !parse_int(std::string_view(sb_buf, sb_len), b)) return false;
+    if (sb_len > 0 && !parse_strict_an_plus_b_int(std::string_view(sb_buf, sb_len), b)) return false;
     out_a = a;
     out_b = b;
     return true;
+}
+
+// Split CSS Selectors Level 4 `<An+B> of <selector-list>` inside :nth-child() / :nth-last-child().
+void split_nth_of_selector(std::string_view inner, std::string_view& out_anb, std::string_view& out_of_sel) {
+    out_anb = trim_view(inner);
+    out_of_sel = {};
+    int paren = 0, bracket = 0;
+    char quote = 0;
+    for (size_t i = 0; i + 3 < out_anb.size(); ++i) {
+        char c = out_anb[i];
+        if (quote) {
+            if (c == '\\' && i + 1 < out_anb.size()) { ++i; continue; }
+            if (c == quote) quote = 0;
+            continue;
+        }
+        if (c == '"' || c == '\'') { quote = c; continue; }
+        if (c == '(') { ++paren; continue; }
+        if (c == ')' && paren > 0) { --paren; continue; }
+        if (c == '[') { ++bracket; continue; }
+        if (c == ']' && bracket > 0) { --bracket; continue; }
+        if (paren == 0 && bracket == 0 && is_ascii_space(c) &&
+            (out_anb[i + 1] == 'o' || out_anb[i + 1] == 'O') &&
+            (out_anb[i + 2] == 'f' || out_anb[i + 2] == 'F') &&
+            is_ascii_space(out_anb[i + 3])) {
+            out_of_sel = trim_view(out_anb.substr(i + 4));
+            out_anb = trim_view(out_anb.substr(0, i));
+            return;
+        }
+    }
 }
 
 inline bool match_an_plus_b(int a, int b, int idx) {
@@ -150,10 +191,16 @@ ParsedPseudo parse_pseudo_entry(std::string_view p) {
         pp.kind = ParsedPseudo::Kind::SlottedFn;
     } else if (p.rfind("nth-child(", 0) == 0) {
         pp.kind = ParsedPseudo::Kind::NthChild;
-        pp.nth_valid = parse_an_plus_b_coeff(p.substr(10, p.size() - 11), pp.nth_a, pp.nth_b);
+        std::string_view anb, of_sel;
+        split_nth_of_selector(p.substr(10, p.size() - 11), anb, of_sel);
+        pp.nth_valid = parse_an_plus_b_coeff(anb, pp.nth_a, pp.nth_b);
+        if (!of_sel.empty()) pp.arg.assign(of_sel);
     } else if (p.rfind("nth-last-child(", 0) == 0) {
         pp.kind = ParsedPseudo::Kind::NthLastChild;
-        pp.nth_valid = parse_an_plus_b_coeff(p.substr(15, p.size() - 16), pp.nth_a, pp.nth_b);
+        std::string_view anb, of_sel;
+        split_nth_of_selector(p.substr(15, p.size() - 16), anb, of_sel);
+        pp.nth_valid = parse_an_plus_b_coeff(anb, pp.nth_a, pp.nth_b);
+        if (!of_sel.empty()) pp.arg.assign(of_sel);
     } else if (p.rfind("nth-of-type(", 0) == 0) {
         pp.kind = ParsedPseudo::Kind::NthOfType;
         pp.nth_valid = parse_an_plus_b_coeff(p.substr(12, p.size() - 13), pp.nth_a, pp.nth_b);
@@ -1658,7 +1705,21 @@ bool match_simple(const Node* node, const SimpleSelector& ss, PseudoElement expe
         case ParsedPseudo::Kind::NthChild: {
             if (!pp.nth_valid) return false;
             int idx = 1;
-            if (has_sib_idx) {
+            if (!pp.arg.empty()) {
+                auto of_sels = parse_selector_list_cached(pp.arg);
+                if (!of_sels || of_sels->empty()) return false;
+                auto matches_of = [&](const Node* cand) -> bool {
+                    for (const auto& isel : *of_sels) {
+                        if (matches_selector_ex(cand, isel, scope_root, shadow_host, PseudoElement::None, doc_hash))
+                            return true;
+                    }
+                    return false;
+                };
+                if (!matches_of(node)) return false;
+                for (const Node* s = node->prev_element_sibling(); s; s = s->prev_element_sibling()) {
+                    if (matches_of(s)) ++idx;
+                }
+            } else if (has_sib_idx) {
                 idx = sib->elem_index;
             } else {
                 for (const Node* s = node->prev_element_sibling(); s; s = s->prev_element_sibling()) ++idx;
@@ -1669,7 +1730,21 @@ bool match_simple(const Node* node, const SimpleSelector& ss, PseudoElement expe
         case ParsedPseudo::Kind::NthLastChild: {
             if (!pp.nth_valid) return false;
             int idx = 1;
-            if (has_sib_idx) {
+            if (!pp.arg.empty()) {
+                auto of_sels = parse_selector_list_cached(pp.arg);
+                if (!of_sels || of_sels->empty()) return false;
+                auto matches_of = [&](const Node* cand) -> bool {
+                    for (const auto& isel : *of_sels) {
+                        if (matches_selector_ex(cand, isel, scope_root, shadow_host, PseudoElement::None, doc_hash))
+                            return true;
+                    }
+                    return false;
+                };
+                if (!matches_of(node)) return false;
+                for (const Node* s = node->next_element_sibling(); s; s = s->next_element_sibling()) {
+                    if (matches_of(s)) ++idx;
+                }
+            } else if (has_sib_idx) {
                 idx = sib->total_elems - sib->elem_index + 1;
             } else {
                 for (const Node* s = node->next_element_sibling(); s; s = s->next_element_sibling()) ++idx;

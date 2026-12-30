@@ -2698,7 +2698,8 @@ bool GlGpuAccel::draw_sdf_border(Rect r, float bt, float br, float bb, float bl,
     bb = std::max(0.0f, bb);
     bl = std::max(0.0f, bl);
     if (bt <= 0.0f && br <= 0.0f && bb <= 0.0f && bl <= 0.0f) return false;
-    if (ct.transparent() && cr.transparent() && cb.transparent() && cl.transparent()) return false;
+    if ((bt <= 0.0f || ct.transparent()) && (br <= 0.0f || cr.transparent()) &&
+        (bb <= 0.0f || cb.transparent()) && (bl <= 0.0f || cl.transparent())) return false;
 
     Impl::AutoScope scope(_impl.get());
     _impl->flush_batch();

@@ -271,7 +271,8 @@ bool has_matching_outer_paren(std::string_view s, size_t open_pos) {
 bool parse_length(std::string_view raw, Length& out, float font_px, float root_px, float vw, float vh) {
     std::string_view s = trim_view(raw);
     if (s.empty()) return false;
-    if (ascii_ieq(s, "auto") || ascii_ieq(s, "none") || ascii_ieq(s, "initial")) {
+    if (ascii_ieq(s, "auto") || ascii_ieq(s, "none") || ascii_ieq(s, "initial") ||
+        ascii_ieq(s, "unset") || ascii_ieq(s, "revert") || ascii_ieq(s, "revert-layer")) {
         out = Length::auto_len();
         return true;
     }
@@ -486,8 +487,8 @@ std::string extract_css_url(std::string_view val) {
     return unescape_css_string(trim_view(val.substr(s, e - s)));
 }
 
-std::vector<Length> parse_grid_tracks(std::string_view raw, float font_px, float root_px, float vw, float vh) {
-    std::vector<Length> tracks;
+std::vector<GridTrack> parse_grid_tracks(std::string_view raw, float font_px, float root_px, float vw, float vh) {
+    std::vector<GridTrack> tracks;
     size_t i = 0, n = raw.size();
     while (i < n) {
         while (i < n && is_ascii_space(raw[i])) ++i;
@@ -538,12 +539,30 @@ std::vector<Length> parse_grid_tracks(std::string_view raw, float font_px, float
         std::string_view tok = raw.substr(start, i - start);
         if (tok == "[" || (!tok.empty() && tok[0] == '[')) continue; // skip named grid lines [main-start]
         if (ascii_istarts_with(tok, "minmax(") && tok.back() == ')') {
-            size_t comma = tok.find(',');
-            if (comma != std::string_view::npos)
-                tok = trim_view(tok.substr(comma + 1, tok.size() - comma - 2));
+            std::string_view inner = tok.substr(7, tok.size() - 8);
+            size_t comma = std::string_view::npos;
+            int pd = 0;
+            for (size_t k = 0; k < inner.size(); ++k) {
+                if (inner[k] == '(') ++pd;
+                else if (inner[k] == ')' && pd > 0) --pd;
+                else if (inner[k] == ',' && pd == 0) { comma = k; break; }
+            }
+            if (comma != std::string_view::npos) {
+                Length lo, hi;
+                bool ok_lo = parse_length(inner.substr(0, comma), lo, font_px, root_px, vw, vh);
+                bool ok_hi = parse_length(inner.substr(comma + 1), hi, font_px, root_px, vw, vh);
+                if (ok_lo && ok_hi) {
+                    tracks.push_back(GridTrack::minmax(lo, hi));
+                    continue;
+                }
+                if (ok_hi) {
+                    tracks.push_back(GridTrack::single(hi));
+                    continue;
+                }
+            }
         }
         Length l;
-        if (parse_length(tok, l, font_px, root_px, vw, vh)) tracks.push_back(l);
+        if (parse_length(tok, l, font_px, root_px, vw, vh)) tracks.push_back(GridTrack::single(l));
     }
     return tracks;
 }
@@ -1555,76 +1574,124 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
         break;
     }
     case PropId::Margin:
-        parse_edges(val, st.margin, fp, root_font, vw, vh);
+        if (ascii_ieq(val, "initial") || ascii_ieq(val, "unset") || ascii_ieq(val, "revert") || ascii_ieq(val, "revert-layer")) {
+            st.margin.top = st.margin.right = st.margin.bottom = st.margin.left = Length::px(0.0f);
+        } else {
+            parse_edges(val, st.margin, fp, root_font, vw, vh);
+        }
         break;
     case PropId::MarginTop:
     case PropId::MarginBlockStart:
-        parse_length(val, st.margin.top, fp, root_font, vw, vh);
+        if (ascii_ieq(val, "initial") || ascii_ieq(val, "unset") || ascii_ieq(val, "revert") || ascii_ieq(val, "revert-layer"))
+            st.margin.top = Length::px(0.0f);
+        else
+            parse_length(val, st.margin.top, fp, root_font, vw, vh);
         break;
     case PropId::MarginRight:
     case PropId::MarginInlineEnd:
-        parse_length(val, st.margin.right, fp, root_font, vw, vh);
+        if (ascii_ieq(val, "initial") || ascii_ieq(val, "unset") || ascii_ieq(val, "revert") || ascii_ieq(val, "revert-layer"))
+            st.margin.right = Length::px(0.0f);
+        else
+            parse_length(val, st.margin.right, fp, root_font, vw, vh);
         break;
     case PropId::MarginBottom:
     case PropId::MarginBlockEnd:
-        parse_length(val, st.margin.bottom, fp, root_font, vw, vh);
+        if (ascii_ieq(val, "initial") || ascii_ieq(val, "unset") || ascii_ieq(val, "revert") || ascii_ieq(val, "revert-layer"))
+            st.margin.bottom = Length::px(0.0f);
+        else
+            parse_length(val, st.margin.bottom, fp, root_font, vw, vh);
         break;
     case PropId::MarginLeft:
     case PropId::MarginInlineStart:
-        parse_length(val, st.margin.left, fp, root_font, vw, vh);
+        if (ascii_ieq(val, "initial") || ascii_ieq(val, "unset") || ascii_ieq(val, "revert") || ascii_ieq(val, "revert-layer"))
+            st.margin.left = Length::px(0.0f);
+        else
+            parse_length(val, st.margin.left, fp, root_font, vw, vh);
         break;
     case PropId::MarginInline: {
-        auto t = split_css_tokens(val);
-        if (!t.empty()) {
-            parse_length(t[0], st.margin.left, fp, root_font, vw, vh);
-            if (t.size() >= 2) parse_length(t[1], st.margin.right, fp, root_font, vw, vh);
-            else st.margin.right = st.margin.left;
+        if (ascii_ieq(val, "initial") || ascii_ieq(val, "unset") || ascii_ieq(val, "revert") || ascii_ieq(val, "revert-layer")) {
+            st.margin.left = st.margin.right = Length::px(0.0f);
+        } else {
+            auto t = split_css_tokens(val);
+            if (!t.empty()) {
+                parse_length(t[0], st.margin.left, fp, root_font, vw, vh);
+                if (t.size() >= 2) parse_length(t[1], st.margin.right, fp, root_font, vw, vh);
+                else st.margin.right = st.margin.left;
+            }
         }
         break;
     }
     case PropId::MarginBlock: {
-        auto t = split_css_tokens(val);
-        if (!t.empty()) {
-            parse_length(t[0], st.margin.top, fp, root_font, vw, vh);
-            if (t.size() >= 2) parse_length(t[1], st.margin.bottom, fp, root_font, vw, vh);
-            else st.margin.bottom = st.margin.top;
+        if (ascii_ieq(val, "initial") || ascii_ieq(val, "unset") || ascii_ieq(val, "revert") || ascii_ieq(val, "revert-layer")) {
+            st.margin.top = st.margin.bottom = Length::px(0.0f);
+        } else {
+            auto t = split_css_tokens(val);
+            if (!t.empty()) {
+                parse_length(t[0], st.margin.top, fp, root_font, vw, vh);
+                if (t.size() >= 2) parse_length(t[1], st.margin.bottom, fp, root_font, vw, vh);
+                else st.margin.bottom = st.margin.top;
+            }
         }
         break;
     }
     case PropId::Padding:
-        parse_edges(val, st.padding, fp, root_font, vw, vh);
+        if (ascii_ieq(val, "initial") || ascii_ieq(val, "unset") || ascii_ieq(val, "revert") || ascii_ieq(val, "revert-layer")) {
+            st.padding.top = st.padding.right = st.padding.bottom = st.padding.left = Length::px(0.0f);
+        } else {
+            parse_edges(val, st.padding, fp, root_font, vw, vh);
+        }
         break;
     case PropId::PaddingTop:
     case PropId::PaddingBlockStart:
-        parse_length(val, st.padding.top, fp, root_font, vw, vh);
+        if (ascii_ieq(val, "initial") || ascii_ieq(val, "unset") || ascii_ieq(val, "revert") || ascii_ieq(val, "revert-layer"))
+            st.padding.top = Length::px(0.0f);
+        else
+            parse_length(val, st.padding.top, fp, root_font, vw, vh);
         break;
     case PropId::PaddingRight:
     case PropId::PaddingInlineEnd:
-        parse_length(val, st.padding.right, fp, root_font, vw, vh);
+        if (ascii_ieq(val, "initial") || ascii_ieq(val, "unset") || ascii_ieq(val, "revert") || ascii_ieq(val, "revert-layer"))
+            st.padding.right = Length::px(0.0f);
+        else
+            parse_length(val, st.padding.right, fp, root_font, vw, vh);
         break;
     case PropId::PaddingBottom:
     case PropId::PaddingBlockEnd:
-        parse_length(val, st.padding.bottom, fp, root_font, vw, vh);
+        if (ascii_ieq(val, "initial") || ascii_ieq(val, "unset") || ascii_ieq(val, "revert") || ascii_ieq(val, "revert-layer"))
+            st.padding.bottom = Length::px(0.0f);
+        else
+            parse_length(val, st.padding.bottom, fp, root_font, vw, vh);
         break;
     case PropId::PaddingLeft:
     case PropId::PaddingInlineStart:
-        parse_length(val, st.padding.left, fp, root_font, vw, vh);
+        if (ascii_ieq(val, "initial") || ascii_ieq(val, "unset") || ascii_ieq(val, "revert") || ascii_ieq(val, "revert-layer"))
+            st.padding.left = Length::px(0.0f);
+        else
+            parse_length(val, st.padding.left, fp, root_font, vw, vh);
         break;
     case PropId::PaddingInline: {
-        auto t = split_css_tokens(val);
-        if (!t.empty()) {
-            parse_length(t[0], st.padding.left, fp, root_font, vw, vh);
-            if (t.size() >= 2) parse_length(t[1], st.padding.right, fp, root_font, vw, vh);
-            else st.padding.right = st.padding.left;
+        if (ascii_ieq(val, "initial") || ascii_ieq(val, "unset") || ascii_ieq(val, "revert") || ascii_ieq(val, "revert-layer")) {
+            st.padding.left = st.padding.right = Length::px(0.0f);
+        } else {
+            auto t = split_css_tokens(val);
+            if (!t.empty()) {
+                parse_length(t[0], st.padding.left, fp, root_font, vw, vh);
+                if (t.size() >= 2) parse_length(t[1], st.padding.right, fp, root_font, vw, vh);
+                else st.padding.right = st.padding.left;
+            }
         }
         break;
     }
     case PropId::PaddingBlock: {
-        auto t = split_css_tokens(val);
-        if (!t.empty()) {
-            parse_length(t[0], st.padding.top, fp, root_font, vw, vh);
-            if (t.size() >= 2) parse_length(t[1], st.padding.bottom, fp, root_font, vw, vh);
-            else st.padding.bottom = st.padding.top;
+        if (ascii_ieq(val, "initial") || ascii_ieq(val, "unset") || ascii_ieq(val, "revert") || ascii_ieq(val, "revert-layer")) {
+            st.padding.top = st.padding.bottom = Length::px(0.0f);
+        } else {
+            auto t = split_css_tokens(val);
+            if (!t.empty()) {
+                parse_length(t[0], st.padding.top, fp, root_font, vw, vh);
+                if (t.size() >= 2) parse_length(t[1], st.padding.bottom, fp, root_font, vw, vh);
+                else st.padding.bottom = st.padding.top;
+            }
         }
         break;
     }
@@ -2251,14 +2318,55 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
             out = std::move(g);
             return true;
         };
-        if (ascii_ieq(val, "none")) {
+        if (ascii_ieq(val, "none") || ascii_ieq(val, "initial") || ascii_ieq(val, "unset") ||
+            ascii_ieq(val, "revert") || ascii_ieq(val, "revert-layer")) {
             st.background_image.clear();
             st.bg_gradient = CssGradient{};
-        } else if (try_parse_grad(val, st.bg_gradient)) {
-            st.background_image.clear();
         } else {
-            std::string u = extract_css_url(val);
-            if (!u.empty()) { st.background_image = std::move(u); st.bg_gradient = CssGradient{}; }
+            // Support multi-layer comma-separated background-image (e.g.
+            // `linear-gradient(transparent, transparent), url(sprite.svg)` used by Wikipedia).
+            std::string found_url;
+            CssGradient found_grad;
+            bool has_grad = false;
+            size_t seg_start = 0;
+            int paren = 0;
+            char quote = 0;
+            for (size_t i = 0; i <= val.size(); ++i) {
+                if (i < val.size()) {
+                    char c = val[i];
+                    if (quote) {
+                        if (c == '\\' && i + 1 < val.size()) { ++i; continue; }
+                        if (c == quote) quote = 0;
+                        continue;
+                    }
+                    if (c == '"' || c == '\'') { quote = c; continue; }
+                    if (c == '(') { ++paren; continue; }
+                    if (c == ')' && paren > 0) { --paren; continue; }
+                }
+                if (i == val.size() || (val[i] == ',' && paren == 0 && quote == 0)) {
+                    std::string_view layer = trim_view(val.substr(seg_start, i - seg_start));
+                    seg_start = i + 1;
+                    if (layer.empty() || ascii_ieq(layer, "none")) continue;
+                    CssGradient g;
+                    if (try_parse_grad(layer, g)) {
+                        bool any_opaque = false;
+                        for (const auto& stp : g.stops) {
+                            if (!stp.second.transparent()) { any_opaque = true; break; }
+                        }
+                        if (any_opaque && !has_grad) {
+                            found_grad = std::move(g);
+                            has_grad = true;
+                        }
+                    } else if (found_url.empty()) {
+                        std::string u = extract_css_url(layer);
+                        if (!u.empty()) found_url = std::move(u);
+                    }
+                }
+            }
+            if (!found_url.empty() || has_grad) {
+                st.background_image = std::move(found_url);
+                st.bg_gradient = has_grad ? std::move(found_grad) : CssGradient{};
+            }
         }
         break;
     }
@@ -3945,9 +4053,9 @@ void compute_rec(const Node* node, const ComputedStyle* parent, float root_font,
                         break;
                     }
                 }
-                // CSS Scoping L1: slotted nodes inherit styles & custom properties from their flat-tree parent (<slot>)
-                for (const auto& sp : slot_chain) {
-                    auto sit = out.find(sp.slot_node);
+                // CSS Scoping L1: slotted nodes inherit styles & custom properties from their innermost flat-tree parent (<slot>)
+                for (size_t si = slot_chain.size(); si > 0; --si) {
+                    auto sit = out.find(slot_chain[si - 1].slot_node);
                     if (sit != out.end()) {
                         child_parent_st = &sit->second;
                         break;

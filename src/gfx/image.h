@@ -7,6 +7,7 @@
 #include "core/color.h"
 #include "gfx/gl_tex_retire.h"
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -40,16 +41,15 @@ struct Image {
     uint32_t external_gl_tex_id = 0; // non-owning GPU texture handle (e.g. WebGL FBO color tex; NOT retired by ~Image())
     bool     external_gl_flip_y = false;
     uint64_t image_id = next_unique_image_id();
-    uint32_t content_version = 1;
+    std::atomic<uint32_t> content_version{1};
 
-    std::vector<ImageFrame> frames; // empty for static images; >= 2 frames for animated images
+    std::vector<ImageFrame> frames; // empty for static images; >= 2 immutable frames for animated images
     uint32_t loop_count = 0;        // 0 = infinite loop
-    size_t   current_frame = 0;
+    std::atomic<size_t> current_frame{0}; // atomically published frame index (frames[i].rgba is immutable after decode)
     uint32_t completed_loops = 0;
     double   anim_elapsed_ms = 0.0;
-    uint64_t anim_version = 0;      // incremented whenever rgba changes to a new frame
+    std::atomic<uint64_t> anim_version{0}; // incremented whenever active frame or canvas content changes
     uint64_t gl_tex_version = 0;    // tracks GPU texture sync for glTexSubImage2D
-    size_t   rgba_frame_slot = std::numeric_limits<size_t>::max(); // frame index currently swapped into rgba
     std::shared_ptr<const DeferredSvgSpec> deferred_svg; // optional lazy on-demand SVG rasterization spec
 
     Image() = default;
@@ -69,15 +69,14 @@ struct Image {
           external_gl_tex_id(o.external_gl_tex_id),
           external_gl_flip_y(o.external_gl_flip_y),
           image_id(next_unique_image_id()),
-          content_version(o.content_version),
+          content_version(o.content_version.load(std::memory_order_acquire)),
           frames(o.frames),
           loop_count(o.loop_count),
-          current_frame(o.current_frame),
+          current_frame(o.current_frame.load(std::memory_order_acquire)),
           completed_loops(o.completed_loops),
           anim_elapsed_ms(o.anim_elapsed_ms),
-          anim_version(o.anim_version),
+          anim_version(o.anim_version.load(std::memory_order_acquire)),
           gl_tex_version(0),
-          rgba_frame_slot(o.rgba_frame_slot),
           deferred_svg(o.deferred_svg) {}
 
     Image& operator=(const Image& o) {
@@ -92,15 +91,14 @@ struct Image {
         external_gl_tex_id = o.external_gl_tex_id;
         external_gl_flip_y = o.external_gl_flip_y;
         image_id = next_unique_image_id();
-        content_version = o.content_version;
+        content_version.store(o.content_version.load(std::memory_order_acquire), std::memory_order_relaxed);
         frames = o.frames;
         loop_count = o.loop_count;
-        current_frame = o.current_frame;
+        current_frame.store(o.current_frame.load(std::memory_order_acquire), std::memory_order_relaxed);
         completed_loops = o.completed_loops;
         anim_elapsed_ms = o.anim_elapsed_ms;
-        anim_version = o.anim_version;
+        anim_version.store(o.anim_version.load(std::memory_order_acquire), std::memory_order_relaxed);
         gl_tex_version = 0;
-        rgba_frame_slot = o.rgba_frame_slot;
         deferred_svg = o.deferred_svg;
         return *this;
     }
@@ -113,15 +111,14 @@ struct Image {
           external_gl_tex_id(o.external_gl_tex_id),
           external_gl_flip_y(o.external_gl_flip_y),
           image_id(o.image_id),
-          content_version(o.content_version),
+          content_version(o.content_version.load(std::memory_order_relaxed)),
           frames(std::move(o.frames)),
           loop_count(o.loop_count),
-          current_frame(o.current_frame),
+          current_frame(o.current_frame.load(std::memory_order_relaxed)),
           completed_loops(o.completed_loops),
           anim_elapsed_ms(o.anim_elapsed_ms),
-          anim_version(o.anim_version),
+          anim_version(o.anim_version.load(std::memory_order_relaxed)),
           gl_tex_version(o.gl_tex_version),
-          rgba_frame_slot(o.rgba_frame_slot),
           deferred_svg(std::move(o.deferred_svg)) {
         o.gl_tex_id = 0;
         o.external_gl_tex_id = 0;
@@ -129,7 +126,7 @@ struct Image {
         o.gl_tex_version = 0;
         o.width = 0;
         o.height = 0;
-        o.rgba_frame_slot = std::numeric_limits<size_t>::max();
+        o.current_frame.store(0, std::memory_order_relaxed);
         o.deferred_svg.reset();
     }
 
@@ -146,15 +143,14 @@ struct Image {
         external_gl_tex_id = o.external_gl_tex_id;
         external_gl_flip_y = o.external_gl_flip_y;
         image_id = o.image_id;
-        content_version = o.content_version;
+        content_version.store(o.content_version.load(std::memory_order_relaxed), std::memory_order_relaxed);
         frames = std::move(o.frames);
         loop_count = o.loop_count;
-        current_frame = o.current_frame;
+        current_frame.store(o.current_frame.load(std::memory_order_relaxed), std::memory_order_relaxed);
         completed_loops = o.completed_loops;
         anim_elapsed_ms = o.anim_elapsed_ms;
-        anim_version = o.anim_version;
+        anim_version.store(o.anim_version.load(std::memory_order_relaxed), std::memory_order_relaxed);
         gl_tex_version = o.gl_tex_version;
-        rgba_frame_slot = o.rgba_frame_slot;
         deferred_svg = std::move(o.deferred_svg);
         o.gl_tex_id = 0;
         o.external_gl_tex_id = 0;
@@ -162,68 +158,64 @@ struct Image {
         o.gl_tex_version = 0;
         o.width = 0;
         o.height = 0;
-        o.rgba_frame_slot = std::numeric_limits<size_t>::max();
+        o.current_frame.store(0, std::memory_order_relaxed);
         o.deferred_svg.reset();
         return *this;
     }
 
-    bool valid() const { return width > 0 && height > 0 && rgba.size() == static_cast<size_t>(width) * height * 4; }
+    bool valid() const {
+        if (width <= 0 || height <= 0) return false;
+        return active_rgba().size() == static_cast<size_t>(width) * static_cast<size_t>(height) * 4u;
+    }
     bool has_content() const { return valid() || (deferred_svg != nullptr && width > 0 && height > 0); }
-    bool is_animated() const { return frames.size() > 1; }
-    const std::vector<uint8_t>& active_rgba() const { return rgba; }
+    bool is_animated() const { return frames.size() > 1u; }
+    // Lock-free concurrent-safe pixel snapshot: static images incur zero atomic overhead;
+    // animated images atomically index immutable per-frame storage so advance_animation()
+    // never mutates, swaps, or reallocates a buffer under a concurrent paint/upload thread.
+    const std::vector<uint8_t>& active_rgba() const {
+        if (frames.size() > 1u) {
+            const size_t idx = current_frame.load(std::memory_order_acquire);
+            if (idx < frames.size()) return frames[idx].rgba;
+        }
+        return rgba;
+    }
     const std::vector<uint8_t>& frame_rgba(size_t idx) const {
-        return (idx == rgba_frame_slot) ? rgba : frames[idx].rgba;
+        return frames[idx].rgba;
     }
 
     bool advance_animation(double dt_ms) {
-        if (frames.size() <= 1 || dt_ms <= 0.0) return false;
+        if (frames.size() <= 1u || dt_ms <= 0.0) return false;
         if (loop_count > 0 && completed_loops >= loop_count) return false;
-        if (current_frame >= frames.size()) current_frame = 0;
+        size_t next_frame = current_frame.load(std::memory_order_relaxed);
+        if (next_frame >= frames.size()) next_frame = 0;
 
         anim_elapsed_ms += dt_ms;
-        const size_t prev_frame = current_frame;
+        const size_t prev_frame = next_frame;
         int guard = 0;
         while (guard++ < 1024) {
-            uint32_t d = frames[current_frame].delay_ms;
+            uint32_t d = frames[next_frame].delay_ms;
             if (d < 10u) d = 10u; // >= 10ms floor so animations never spin at 1000 FPS
             const double delay = static_cast<double>(d);
             if (anim_elapsed_ms < delay) break;
             anim_elapsed_ms -= delay;
-            if (current_frame + 1u < frames.size()) {
-                ++current_frame;
+            if (next_frame + 1u < frames.size()) {
+                ++next_frame;
             } else {
                 ++completed_loops;
                 if (loop_count > 0 && completed_loops >= loop_count) {
                     anim_elapsed_ms = 0.0;
                     break;
                 }
-                current_frame = 0;
+                next_frame = 0;
             }
         }
 
-        if (current_frame != prev_frame) {
-            // Zero-copy O(1) buffer rotation:
-            // - On first advance from decode-time state (rgba_frame_slot == max), reclaim the
-            //   duplicate frame-0 buffer while keeping the previously active rgba buffer alive
-            //   in frames[0].rgba so concurrent readers never observe an empty or freed vector.
-            // - On every subsequent advance, rotate buffers in O(1) with zero allocation/memcpy.
-            if (rgba_frame_slot >= frames.size()) {
-                std::vector<uint8_t> dup;
-                dup.swap(frames[0].rgba);
-                std::vector<uint8_t> next_buf;
-                next_buf.swap(frames[current_frame].rgba);
-                rgba.swap(next_buf);
-                frames[0].rgba.swap(next_buf);
-                rgba_frame_slot = current_frame;
-            } else if (rgba_frame_slot != current_frame) {
-                std::vector<uint8_t> next_buf;
-                next_buf.swap(frames[current_frame].rgba);
-                rgba.swap(next_buf);
-                frames[rgba_frame_slot].rgba.swap(next_buf);
-                rgba_frame_slot = current_frame;
-            }
-            ++anim_version;
-            ++content_version;
+        if (next_frame != prev_frame) {
+            // Publish new frame index before incrementing versions so readers that observe
+            // the updated version with acquire ordering always see >= next_frame.
+            current_frame.store(next_frame, std::memory_order_release);
+            anim_version.fetch_add(1u, std::memory_order_release);
+            content_version.fetch_add(1u, std::memory_order_release);
             return true;
         }
         return false;

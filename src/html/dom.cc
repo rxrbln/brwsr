@@ -565,10 +565,15 @@ Document::~Document() {
     _id_map_valid = false;
     _id_map.clear();
     _id_counts.clear();
+    auto cb = std::move(on_node_destroyed);
     for (Node* n : _nid_vec) {
-        if (n && n->owner_doc == this) n->owner_doc = nullptr;
+        if (n) {
+            if (cb) cb(n);
+            if (n->owner_doc == this) n->owner_doc = nullptr;
+        }
     }
     _nid_vec.clear();
+    focused_node = nullptr;
     root.reset();
 }
 

@@ -124,10 +124,11 @@ public:
     bool eval_module(std::string_view code, std::string_view module_url,
                      std::string* out_result = nullptr, std::string* out_error = nullptr);
     bool eval_in_iframe(Node* iframe, std::string_view code, std::string_view base_url,
-                        std::string* out_error = nullptr);
+                        std::string* out_error = nullptr, bool is_module = false);
     bool dispatch_iframe_window_event(Node* iframe, std::string_view event_type);
     bool resolve_blob_url(std::string_view url, std::string& out_data);
     void set_current_script(Node* script_node);
+    void notify_node_destroyed(const Node* n);
     bool dispatch_event(Node* target, std::string_view event_type, bool* out_default_prevented = nullptr);
     bool dispatch_mouse_event(Node* target, std::string_view event_type, const DomPointerEvent& info);
     bool dispatch_pointer_event(Node* target, std::string_view event_type, const DomPointerEvent& info);

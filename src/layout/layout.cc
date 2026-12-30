@@ -315,11 +315,19 @@ struct FloatRect {
     FloatMode side;
 };
 
+struct DeferredOof {
+    const Node* node = nullptr;
+    float       static_dx = 0.0f; // static position offset relative to parent's content_box.x
+    float       static_dy = 0.0f; // static position offset relative to parent's content_box.y
+};
+
 struct PendingOof {
     LayoutBox*           parent_box = nullptr;
     const Node*          node = nullptr;
     const ComputedStyle* pseudo_style = nullptr;
     uint32_t             pseudo_ord = 0;
+    float                static_dx = 0.0f;
+    float                static_dy = 0.0f;
 };
 
 struct SubgridTracks {
@@ -1587,13 +1595,27 @@ struct LayoutCtx {
             }
             float sum = pad + ((ncols > 1) ? st.col_gap * static_cast<float>(ncols - 1) : 0.0f);
             for (size_t c = 0; c < ncols; ++c) {
-                Length track = (c < st.grid_cols.size()) ? st.grid_cols[c]
-                             : (st.grid_auto_flow_col ? st.grid_auto_col : Length::auto_len());
-                if (!track.is_auto() && !track.is_intrinsic() && track.unit != Length::Unit::Fr &&
-                    track.unit != Length::Unit::Percent && track.unit != Length::Unit::Calc)
-                    sum += len(track, inner_max, st.font_size);
-                else
+                GridTrack track = (c < st.grid_cols.size()) ? st.grid_cols[c]
+                                : (st.grid_auto_flow_col ? st.grid_auto_col : GridTrack::single(Length::auto_len()));
+                if (track.is_minmax) {
+                    float lo_w = (!track.min_len.is_auto() && !track.min_len.is_intrinsic() &&
+                                  track.min_len.unit != Length::Unit::Fr && track.min_len.unit != Length::Unit::Percent &&
+                                  track.min_len.unit != Length::Unit::Calc)
+                        ? std::max(0.0f, len(track.min_len, inner_max, st.font_size)) : 0.0f;
+                    if (!track.max_len.is_auto() && !track.max_len.is_intrinsic() &&
+                        track.max_len.unit != Length::Unit::Fr && track.max_len.unit != Length::Unit::Percent &&
+                        track.max_len.unit != Length::Unit::Calc) {
+                        float hi_w = std::max(lo_w, len(track.max_len, inner_max, st.font_size));
+                        sum += std::clamp(cw[c], lo_w, hi_w);
+                    } else {
+                        sum += std::max(lo_w, cw[c]);
+                    }
+                } else if (!track.max_len.is_auto() && !track.max_len.is_intrinsic() && track.max_len.unit != Length::Unit::Fr &&
+                           track.max_len.unit != Length::Unit::Percent && track.max_len.unit != Length::Unit::Calc) {
+                    sum += len(track.max_len, inner_max, st.font_size);
+                } else {
                     sum += cw[c];
+                }
             }
             return clamp_intrinsic_w(st, sum, pad, max_w, unconstrained);
         }
@@ -1855,7 +1877,7 @@ struct LayoutCtx {
     }
 
     void layout_flex(LayoutBox& box, float content_x, float content_y, float content_w, float content_h,
-                     std::vector<const Node*>& out_of_flow) {
+                     std::vector<DeferredOof>& out_of_flow) {
         const auto& st = box.style;
         const bool is_row = (st.flex_dir == FlexDir::Row || st.flex_dir == FlexDir::RowReverse);
         const bool reversed = (st.flex_dir == FlexDir::RowReverse || st.flex_dir == FlexDir::ColumnReverse);
@@ -1878,7 +1900,7 @@ struct LayoutCtx {
             if (!ch->is_element()) continue;
             const auto& cst = style_of(ch);
             if (cst.display == Display::None) continue;
-            if (is_out_of_flow(cst)) { out_of_flow.push_back(ch); continue; }
+            if (is_out_of_flow(cst)) { out_of_flow.push_back({ch, 0.0f, 0.0f}); continue; }
             items.push_back(ch);
         }
 
@@ -2373,7 +2395,7 @@ struct LayoutCtx {
     }
 
     void layout_grid(LayoutBox& box, float content_x, float content_y, float content_w, float content_h,
-                     std::vector<const Node*>& out_of_flow, const SubgridTracks* subgrid = nullptr) {
+                     std::vector<DeferredOof>& out_of_flow, const SubgridTracks* subgrid = nullptr) {
         const auto& st = box.style;
         std::vector<const Node*> raw_children;
         collect_flow_children(box.node, raw_children);
@@ -2383,7 +2405,7 @@ struct LayoutCtx {
             if (!ch->is_element()) continue;
             const auto& cst = style_of(ch);
             if (cst.display == Display::None) continue;
-            if (is_out_of_flow(cst)) { out_of_flow.push_back(ch); continue; }
+            if (is_out_of_flow(cst)) { out_of_flow.push_back({ch, 0.0f, 0.0f}); continue; }
             items.push_back(ch);
         }
         const bool sg_cols = (subgrid && subgrid->has_cols && !subgrid->col_w.empty());
@@ -2582,32 +2604,65 @@ struct LayoutCtx {
             float total_cgap = (ncols > 1) ? eff_col_gap * static_cast<float>(ncols - 1) : 0.0f;
             float avail_cols_w = std::max(0.0f, content_w - total_cgap);
             std::vector<bool> is_intr_col(ncols, false);
-            float fixed_sum = 0.0f, intr_sum = 0.0f, fr_sum = 0.0f;
-            for (size_t c = 0; c < ncols; ++c) {
-                Length track = (c < st.grid_cols.size()) ? st.grid_cols[c]
-                             : (st.grid_auto_flow_col ? st.grid_auto_col : Length::auto_len());
-                if (track.is_intrinsic()) {
-                    float mw = 0.0f;
-                    for (const auto& pl : placed) {
-                        if (pl.col == c && pl.span == 1) {
-                            const auto& cst = style_of(pl.node);
-                            float cmar = (cst.margin.left.is_auto() ? 0.0f : std::max(0.0f, len(cst.margin.left, avail_cols_w, cst.font_size))) +
-                                         (cst.margin.right.is_auto() ? 0.0f : std::max(0.0f, len(cst.margin.right, avail_cols_w, cst.font_size)));
-                            float iw = (track.unit == Length::Unit::MinContent)
-                                ? compute_min_content_width(pl.node, avail_cols_w)
-                                : compute_intrinsic_width(pl.node, avail_cols_w);
-                            mw = std::max(mw, std::min(avail_cols_w, iw + cmar));
-                        }
+            std::vector<bool> is_bounded_minmax(ncols, false);
+            std::vector<float> col_limit(ncols, 0.0f);
+            std::vector<float> col_fr(ncols, 0.0f);
+            auto measure_col_items = [&](size_t c, bool min_content) -> float {
+                float mw = 0.0f;
+                for (const auto& pl : placed) {
+                    if (pl.col == c && pl.span == 1) {
+                        const auto& cst = style_of(pl.node);
+                        float cmar = (cst.margin.left.is_auto() ? 0.0f : std::max(0.0f, len(cst.margin.left, avail_cols_w, cst.font_size))) +
+                                     (cst.margin.right.is_auto() ? 0.0f : std::max(0.0f, len(cst.margin.right, avail_cols_w, cst.font_size)));
+                        float iw = min_content
+                            ? compute_min_content_width(pl.node, avail_cols_w)
+                            : compute_intrinsic_width(pl.node, avail_cols_w);
+                        mw = std::max(mw, std::min(avail_cols_w, iw + cmar));
                     }
-                    col_w[c] = mw;
+                }
+                return mw;
+            };
+
+            float fixed_sum = 0.0f, intr_sum = 0.0f;
+            for (size_t c = 0; c < ncols; ++c) {
+                GridTrack track = (c < st.grid_cols.size()) ? st.grid_cols[c]
+                                : (st.grid_auto_flow_col ? st.grid_auto_col : GridTrack::single(Length::auto_len()));
+                if (track.is_minmax) {
+                    // CSS Grid L1 §11.4-11.5: initialize baseSize from min_len and growthLimit from max_len
+                    float min_v = 0.0f;
+                    if (track.min_len.unit == Length::Unit::MinContent) {
+                        min_v = measure_col_items(c, true);
+                    } else if (track.min_len.is_intrinsic()) {
+                        min_v = measure_col_items(c, false);
+                    } else if (!track.min_len.is_auto() && track.min_len.unit != Length::Unit::Fr) {
+                        min_v = std::max(0.0f, len(track.min_len, content_w, st.font_size));
+                    }
+                    col_w[c] = min_v;
+                    if (track.max_len.unit == Length::Unit::Fr) {
+                        col_fr[c] = std::max(0.01f, track.max_len.value);
+                    } else if (track.max_len.is_auto()) {
+                        col_fr[c] = 1.0f;
+                    } else if (track.max_len.is_intrinsic()) {
+                        float hi_v = std::max(min_v, measure_col_items(c, track.max_len.unit == Length::Unit::MinContent));
+                        col_limit[c] = hi_v;
+                        is_bounded_minmax[c] = (hi_v > min_v + 0.01f);
+                        fixed_sum += min_v;
+                    } else {
+                        float hi_v = std::max(min_v, len(track.max_len, content_w, st.font_size));
+                        col_limit[c] = hi_v;
+                        is_bounded_minmax[c] = (hi_v > min_v + 0.01f);
+                        fixed_sum += min_v;
+                    }
+                } else if (track.is_intrinsic()) {
+                    col_w[c] = measure_col_items(c, track.max_len.unit == Length::Unit::MinContent);
                     is_intr_col[c] = true;
                     intr_sum += col_w[c];
                 } else if (track.is_auto()) {
-                    fr_sum += 1.0f;
-                } else if (track.unit == Length::Unit::Fr) {
-                    fr_sum += std::max(0.01f, track.value);
+                    col_fr[c] = 1.0f;
+                } else if (track.max_len.unit == Length::Unit::Fr) {
+                    col_fr[c] = std::max(0.01f, track.max_len.value);
                 } else {
-                    col_w[c] = std::max(0.0f, len(track, content_w, st.font_size));
+                    col_w[c] = std::max(0.0f, len(track.max_len, content_w, st.font_size));
                     fixed_sum += col_w[c];
                 }
             }
@@ -2623,17 +2678,67 @@ struct LayoutCtx {
                     }
                 }
             }
-            float rem = std::max(0.0f, avail_cols_w - fixed_sum - intr_sum);
-            float used_cols_w = total_cgap;
-            for (size_t c = 0; c < ncols; ++c) {
-                Length track = (c < st.grid_cols.size()) ? st.grid_cols[c]
-                             : (st.grid_auto_flow_col ? st.grid_auto_col : Length::auto_len());
-                if (track.is_auto())
-                    col_w[c] = (fr_sum > 0.0f) ? rem * (1.0f / fr_sum) : 0.0f;
-                else if (track.unit == Length::Unit::Fr)
-                    col_w[c] = (fr_sum > 0.0f) ? rem * (std::max(0.01f, track.value) / fr_sum) : 0.0f;
-                used_cols_w += col_w[c];
+            // CSS Grid L1 §11.5 (Maximize Tracks): grow bounded minmax(min, max) tracks up to growthLimit
+            // using available free space without overflowing the container.
+            {
+                float base_total = 0.0f;
+                for (size_t c = 0; c < ncols; ++c) base_total += col_w[c];
+                float free_space = std::max(0.0f, avail_cols_w - base_total);
+                for (int iter = 0; iter < 16 && free_space > 0.01f; ++iter) {
+                    size_t active = 0;
+                    for (size_t c = 0; c < ncols; ++c)
+                        if (is_bounded_minmax[c] && col_w[c] < col_limit[c] - 0.01f) ++active;
+                    if (active == 0) break;
+                    float share = free_space / static_cast<float>(active);
+                    float spent = 0.0f;
+                    for (size_t c = 0; c < ncols; ++c) {
+                        if (is_bounded_minmax[c] && col_w[c] < col_limit[c] - 0.01f) {
+                            float add = std::min(share, col_limit[c] - col_w[c]);
+                            col_w[c] += add;
+                            spent += add;
+                        }
+                    }
+                    if (spent <= 0.001f) break;
+                    free_space = std::max(0.0f, free_space - spent);
+                }
             }
+            // CSS Grid L1 §11.7 (Expand Flexible Tracks): distribute remaining free space to fr / auto tracks
+            // while respecting any minmax(min, Nfr) floor.
+            {
+                float non_fr_sum = 0.0f;
+                std::vector<bool> fr_frozen(ncols, false);
+                for (size_t c = 0; c < ncols; ++c) {
+                    if (col_fr[c] <= 0.0f) non_fr_sum += col_w[c];
+                }
+                float fr_budget = std::max(0.0f, avail_cols_w - non_fr_sum);
+                for (int iter = 0; iter < 16; ++iter) {
+                    float active_fr = 0.0f;
+                    for (size_t c = 0; c < ncols; ++c)
+                        if (col_fr[c] > 0.0f && !fr_frozen[c]) active_fr += col_fr[c];
+                    if (active_fr <= 0.0f) break;
+                    bool froze_any = false;
+                    for (size_t c = 0; c < ncols; ++c) {
+                        if (col_fr[c] > 0.0f && !fr_frozen[c]) {
+                            float share = fr_budget * (col_fr[c] / active_fr);
+                            if (share < col_w[c]) {
+                                fr_frozen[c] = true;
+                                fr_budget = std::max(0.0f, fr_budget - col_w[c]);
+                                froze_any = true;
+                            }
+                        }
+                    }
+                    if (!froze_any) {
+                        for (size_t c = 0; c < ncols; ++c) {
+                            if (col_fr[c] > 0.0f && !fr_frozen[c]) {
+                                col_w[c] = fr_budget * (col_fr[c] / active_fr);
+                            }
+                        }
+                        break;
+                    }
+                }
+            }
+            float used_cols_w = total_cgap;
+            for (size_t c = 0; c < ncols; ++c) used_cols_w += col_w[c];
             float col_start_x = content_x;
             if (used_cols_w < content_w - 0.5f) {
                 float free_w = content_w - used_cols_w;
@@ -2662,11 +2767,16 @@ struct LayoutCtx {
             }
         } else {
             for (size_t r = 0; r < nrows; ++r) {
-                if (r < st.grid_rows.size() && !st.grid_rows[r].is_auto() &&
-                    !st.grid_rows[r].is_intrinsic() && st.grid_rows[r].unit != Length::Unit::Fr &&
-                    has_definite_h(st.grid_rows[r], content_h)) {
-                    row_h[r] = std::max(0.0f, len(st.grid_rows[r], content_h > 0.0f ? content_h : vh, st.font_size));
-                    row_explicit_fixed[r] = true;
+                if (r < st.grid_rows.size()) {
+                    const GridTrack& rt = st.grid_rows[r];
+                    if (!rt.is_minmax && !rt.is_auto() && !rt.is_intrinsic() && rt.max_len.unit != Length::Unit::Fr &&
+                        has_definite_h(rt.max_len, content_h)) {
+                        row_h[r] = std::max(0.0f, len(rt.max_len, content_h > 0.0f ? content_h : vh, st.font_size));
+                        row_explicit_fixed[r] = true;
+                    } else if (rt.is_minmax && !rt.min_len.is_auto() && !rt.min_len.is_intrinsic() &&
+                               rt.min_len.unit != Length::Unit::Fr && has_definite_h(rt.min_len, content_h)) {
+                        row_h[r] = std::max(0.0f, len(rt.min_len, content_h > 0.0f ? content_h : vh, st.font_size));
+                    }
                 }
             }
         }
@@ -2790,16 +2900,16 @@ struct LayoutCtx {
                 float row_fr_sum = 0.0f;
                 float non_fr_h = total_rgap;
                 for (size_t r = 0; r < nrows; ++r) {
-                    if (r < st.grid_rows.size() && st.grid_rows[r].unit == Length::Unit::Fr)
-                        row_fr_sum += std::max(0.01f, st.grid_rows[r].value);
+                    if (r < st.grid_rows.size() && st.grid_rows[r].max_len.unit == Length::Unit::Fr)
+                        row_fr_sum += std::max(0.01f, st.grid_rows[r].max_len.value);
                     else
                         non_fr_h += row_h[r];
                 }
                 if (row_fr_sum > 0.0f) {
                     float rem_h = std::max(0.0f, content_h - non_fr_h);
                     for (size_t r = 0; r < nrows; ++r) {
-                        if (r < st.grid_rows.size() && st.grid_rows[r].unit == Length::Unit::Fr) {
-                            row_h[r] = std::max(row_h[r], rem_h * (std::max(0.01f, st.grid_rows[r].value) / row_fr_sum));
+                        if (r < st.grid_rows.size() && st.grid_rows[r].max_len.unit == Length::Unit::Fr) {
+                            row_h[r] = std::max(row_h[r], rem_h * (std::max(0.01f, st.grid_rows[r].max_len.value) / row_fr_sum));
                         }
                     }
                 } else if (nrows == 1) {
@@ -3224,6 +3334,9 @@ struct LayoutCtx {
             const float ref_w = is_fixed_pass ? vw : std::max(cb_rect.w, 0.0f);
             const float ref_h = is_fixed_pass ? vh : std::max(cb_rect.h, 0.0f);
 
+            const float static_x = item.parent_box->content_box.x + item.static_dx;
+            const float static_y = item.parent_box->content_box.y + item.static_dy;
+
             std::unique_ptr<LayoutBox> ob;
             if (item.pseudo_style) {
                 const ComputedStyle& pst = *item.pseudo_style;
@@ -3238,7 +3351,7 @@ struct LayoutCtx {
                     ob->border_box.h = th;
                     ob->content_box.h = std::max(0.0f, th - vpb);
                 }
-                float nx = ob->border_box.x, ny = ob->border_box.y;
+                float nx = static_x + ob->mar_l, ny = static_y + ob->mar_t;
                 if (!pst.left.is_auto() && !pst.right.is_auto() && pst.margin.left.is_auto() && pst.margin.right.is_auto()) {
                     float lpx = len(pst.left, ref_w, pst.font_size);
                     float rpx = len(pst.right, ref_w, pst.font_size);
@@ -3271,15 +3384,17 @@ struct LayoutCtx {
                                          has_lr ? target_w : -1.0f, nullptr,
                                          has_tb ? target_h : -1.0f);
                 if (!ob) continue;
-                float nx = ob->border_box.x, ny = ob->border_box.y;
+                // CSS 2.1 §10.3.7 & §10.6.4 / CSS Position 3: when both insets on an axis are `auto`,
+                // both `position: absolute` and `position: fixed` use the box's static position.
+                float nx = static_x + ob->mar_l, ny = static_y + ob->mar_t;
 
-                // CSS Flexbox L1 §4.1: Static position of an absolutely-positioned child of a flex container
+                // CSS Flexbox L1 §4.1: Static position of an out-of-flow child of a flex container
                 // respects justify-content (main axis) and align-items / align-self (cross axis) when insets are auto.
                 const LayoutBox& pbox = *item.parent_box;
                 const bool is_flex_parent = (pbox.style.display == Display::Flex || pbox.style.display == Display::InlineFlex);
                 const bool auto_x = ost.left.is_auto() && ost.right.is_auto();
                 const bool auto_y = ost.top.is_auto() && ost.bottom.is_auto();
-                if (!is_fixed_pass && is_flex_parent && (auto_x || auto_y)) {
+                if (is_flex_parent && (auto_x || auto_y)) {
                     const bool is_row = (pbox.style.flex_dir == FlexDir::Row || pbox.style.flex_dir == FlexDir::RowReverse);
                     const bool reversed = (pbox.style.flex_dir == FlexDir::RowReverse || pbox.style.flex_dir == FlexDir::ColumnReverse);
                     const float ow = ob->border_box.w + ob->mar_l + ob->mar_r;
@@ -3545,7 +3660,7 @@ struct LayoutCtx {
         std::vector<PendingOof>* saved_pending_abs = cur_pending_abs;
         if (is_abs_cb) cur_pending_abs = &local_pending_abs;
 
-        std::vector<const Node*> deferred_out_of_flow;
+        std::vector<DeferredOof> deferred_out_of_flow;
         if (node->is_element() && node->tag == "svg") {
             float iw = 0, ih = 0;
             get_svg_intrinsic(node, iw, ih);
@@ -3789,7 +3904,7 @@ struct LayoutCtx {
                 if (ch->is_element()) {
                     const auto& cst = style_of(ch);
                     if (cst.display == Display::None) continue;
-                    if (is_out_of_flow(cst)) { deferred_out_of_flow.push_back(ch); continue; }
+                    if (is_out_of_flow(cst)) { deferred_out_of_flow.push_back({ch, 0.0f, 0.0f}); continue; }
                     if (is_block_level(cst.display)) {
                         auto cbox = layout_element(ch, content_w, child_ch, 0.0f, 0.0f, cst.width.is_auto());
                         if (cbox) {
@@ -3920,7 +4035,7 @@ struct LayoutCtx {
                     const auto& cst = style_of(ch);
                     if (cst.display == Display::None) continue;
                     if (is_out_of_flow(cst)) {
-                        deferred_out_of_flow.push_back(ch);
+                        deferred_out_of_flow.push_back({ch, 0.0f, (cur_y + pending_mar()) - content_y});
                         continue;
                     }
                     if (cst.float_mode != FloatMode::None) {
@@ -4063,9 +4178,9 @@ struct LayoutCtx {
 
         // Enqueue direct out-of-flow children and ::before/::after pseudo-elements into their
         // true containing block's pending list (this box if positioned, else nearest positioned ancestor).
-        for (const Node* oof : deferred_out_of_flow) {
-            const auto& ost = style_of(oof);
-            PendingOof entry{box.get(), oof, nullptr, 0u};
+        for (const DeferredOof& oof : deferred_out_of_flow) {
+            const auto& ost = style_of(oof.node);
+            PendingOof entry{box.get(), oof.node, nullptr, 0u, oof.static_dx, oof.static_dy};
             if (ost.position == Position::Fixed) {
                 if (cur_pending_fixed) cur_pending_fixed->push_back(entry);
             } else {
@@ -4074,7 +4189,7 @@ struct LayoutCtx {
         }
         auto enqueue_oof_pseudo = [&](const std::shared_ptr<ComputedStyle>& pst, uint32_t ord) {
             if (!pst || !is_out_of_flow(*pst) || !pst->has_content) return;
-            PendingOof entry{box.get(), nullptr, pst.get(), ord};
+            PendingOof entry{box.get(), nullptr, pst.get(), ord, 0.0f, 0.0f};
             if (pst->position == Position::Fixed) {
                 if (cur_pending_fixed) cur_pending_fixed->push_back(entry);
             } else {

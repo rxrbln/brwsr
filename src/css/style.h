@@ -112,6 +112,17 @@ struct Length {
     }
 };
 
+struct GridTrack {
+    Length min_len = Length::auto_len();
+    Length max_len = Length::auto_len();
+    bool   is_minmax = false;
+
+    static GridTrack single(Length l) { return {l, l, false}; }
+    static GridTrack minmax(Length lo, Length hi) { return {lo, hi, true}; }
+    bool is_auto() const { return !is_minmax && max_len.is_auto(); }
+    bool is_intrinsic() const { return !is_minmax && max_len.is_intrinsic(); }
+};
+
 struct Edges {
     Length top = Length::px(0), right = Length::px(0), bottom = Length::px(0), left = Length::px(0);
 };
@@ -430,14 +441,14 @@ struct ComputedStyle {
     int            column_count = 0; // CSS multi-column: 0 = auto
 
     // Grid
-    std::vector<Length> grid_cols;
-    std::vector<Length> grid_rows;
+    std::vector<GridTrack> grid_cols;
+    std::vector<GridTrack> grid_rows;
     bool     grid_subgrid_cols = false;
     bool     grid_subgrid_rows = false;
     std::unordered_map<std::string, GridAreaRect> grid_areas;
     std::string grid_area_name;
     bool     grid_auto_flow_col = false;
-    Length   grid_auto_col = Length::auto_len();
+    GridTrack grid_auto_col = GridTrack::single(Length::auto_len());
     GridLine grid_col_start;
     GridLine grid_col_end;
     GridLine grid_row_start;

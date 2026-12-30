@@ -498,6 +498,8 @@ private:
     std::unordered_set<std::string> _seen_module_urls;
     std::unordered_set<std::string> _loaded_font_urls;
     std::unordered_set<uint32_t>    _fired_links;
+    std::unordered_set<std::string> _failed_sheet_urls;
+    std::unordered_set<std::string> _prefetched_modulepreload_urls;
     std::unordered_set<std::string> _attempted_image_keys;
     std::unordered_set<std::string> _failed_image_urls;
     std::unordered_set<std::string> _failed_iframe_keys;

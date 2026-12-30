@@ -832,11 +832,24 @@ bool parse_viewbox(std::string_view vb, float& x, float& y, float& w, float& h) 
 bool parse_svg_px_length(std::string_view raw, float& out) {
     raw = trim_view(raw);
     if (raw.empty() || raw.back() == '%') return false;
-    if (raw.size() >= 2 && (ascii_ieq(raw.substr(raw.size() - 2), "em") ||
-                            ascii_ieq(raw.substr(raw.size() - 2), "vw") ||
-                            ascii_ieq(raw.substr(raw.size() - 2), "vh")))
-        return false;
-    return parse_float(raw, out) && out > 0.0f;
+    float v = 0.0f;
+    if (!parse_float(raw, v) || v <= 0.0f) return false;
+
+    size_t u = 0;
+    while (u < raw.size() && (is_ascii_digit(raw[u]) || raw[u] == '.' || raw[u] == '-' || raw[u] == '+' ||
+                              raw[u] == 'e' || raw[u] == 'E')) {
+        ++u;
+    }
+    std::string_view unit = trim_view(raw.substr(u));
+    if (unit.empty() || ascii_ieq(unit, "px")) { out = v; return true; }
+    if (ascii_ieq(unit, "in")) { out = v * 96.0f; return true; }
+    if (ascii_ieq(unit, "cm")) { out = v * (96.0f / 2.54f); return true; }
+    if (ascii_ieq(unit, "mm")) { out = v * (96.0f / 25.4f); return true; }
+    if (ascii_ieq(unit, "pt")) { out = v * (96.0f / 72.0f); return true; }
+    if (ascii_ieq(unit, "pc")) { out = v * 16.0f; return true; }
+    if (ascii_ieq(unit, "q"))  { out = v * (96.0f / 101.6f); return true; }
+    // Relative units (em/rem/vw/vh/ex/ch) cannot resolve without layout font/viewport context here
+    return false;
 }
 
 std::string_view extract_ref_id(std::string_view raw) {

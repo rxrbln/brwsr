@@ -618,12 +618,33 @@ void draw_border_rect(uint8_t* fb, int w, const IClip& clip, const std::vector<R
                       const DrawCmd& cmd, Rect r, float radius,
                       float bt, float br, float bb, float bl) {
     if (cmd.border_style == BorderStyle::None) return;
+    const bool vis_t = (bt > 0.0f && !cmd.ct.transparent());
+    const bool vis_r = (br > 0.0f && !cmd.cr.transparent());
+    const bool vis_b = (bb > 0.0f && !cmd.cb.transparent());
+    const bool vis_l = (bl > 0.0f && !cmd.cl.transparent());
+    if (!vis_t && !vis_r && !vis_b && !vis_l) return;
+
     float rad = std::clamp(radius, 0.0f, std::min(r.w, r.h) * 0.5f);
-    if (rad < 0.5f) {
+    const bool same_col = (cmd.ct.r == cmd.cr.r && cmd.ct.g == cmd.cr.g && cmd.ct.b == cmd.cr.b && cmd.ct.a == cmd.cr.a &&
+                           cmd.ct.r == cmd.cb.r && cmd.ct.g == cmd.cb.g && cmd.ct.b == cmd.cb.b && cmd.ct.a == cmd.cb.a &&
+                           cmd.ct.r == cmd.cl.r && cmd.ct.g == cmd.cl.g && cmd.ct.b == cmd.cl.b && cmd.ct.a == cmd.cl.a);
+    const bool uniform_4 = vis_t && vis_r && vis_b && vis_l && same_col &&
+                           std::fabs(bt - br) < 0.25f &&
+                           std::fabs(bt - bb) < 0.25f &&
+                           std::fabs(bt - bl) < 0.25f;
+    if (rad < 0.5f || !uniform_4) {
+        std::vector<RClip> edge_rclips;
+        const std::vector<RClip>* active_rclips = &rclips;
+        if (rad >= 0.5f) {
+            edge_rclips = rclips;
+            edge_rclips.push_back(RClip{ClipShape::Rect, r.x + r.w * 0.5f, r.y + r.h * 0.5f,
+                                        r.w * 0.5f, r.h * 0.5f, rad, nullptr});
+            active_rclips = &edge_rclips;
+        }
         auto draw_edge = [&](Rect er, Color ec, bool horiz, float bw) {
             if (bw <= 0.0f || ec.transparent()) return;
             if (cmd.border_style == BorderStyle::Solid) {
-                draw_fill_rect(fb, w, clip, rclips, er, ec, 0, cmd.opacity);
+                draw_fill_rect(fb, w, clip, *active_rclips, er, ec, 0, cmd.opacity);
                 return;
             }
             const bool dotted = (cmd.border_style == BorderStyle::Dotted);
@@ -642,7 +663,7 @@ void draw_border_rect(uint8_t* fb, int w, const IClip& clip, const std::vector<R
                 if (p + step <= p) break;
                 float d = std::min(seg, len - p);
                 Rect sr = horiz ? Rect{er.x + p, er.y, d, er.h} : Rect{er.x, er.y + p, er.w, d};
-                draw_fill_rect(fb, w, clip, rclips, sr, ec, dotted ? bw * 0.5f : 0.0f, cmd.opacity);
+                draw_fill_rect(fb, w, clip, *active_rclips, sr, ec, dotted ? bw * 0.5f : 0.0f, cmd.opacity);
             }
         };
         draw_edge({r.x, r.y, r.w, bt}, cmd.ct, true, bt);
@@ -652,8 +673,8 @@ void draw_border_rect(uint8_t* fb, int w, const IClip& clip, const std::vector<R
         return;
     }
 
-    float bw = std::max({bt, br, bb, bl});
-    Color c = !cmd.ct.transparent() ? cmd.ct : cmd.cl;
+    float bw = bt;
+    Color c = cmd.ct;
     uint8_t a = clamp_u8(static_cast<float>(c.a) * cmd.opacity);
     if (a == 0 || bw <= 0.0f) return;
 
@@ -889,6 +910,9 @@ void draw_image(uint8_t* fb, int w, const IClip& clip, const std::vector<RClip>&
                              std::fabs(src_off_x - std::round(src_off_x)) < 0.01f &&
                              std::fabs(src_off_y - std::round(src_off_y)) < 0.01f);
 
+    const std::vector<uint8_t>& img_px = img.active_rgba();
+    if (img_px.size() < static_cast<size_t>(img.width) * static_cast<size_t>(img.height) * 4u) return;
+
     if (exact_1to1) {
         const int ox = static_cast<int>(std::round(src_off_x));
         const int oy = static_cast<int>(std::round(src_off_y));
@@ -896,7 +920,7 @@ void draw_image(uint8_t* fb, int w, const IClip& clip, const std::vector<RClip>&
             for (int y = y0; y < y1; ++y) {
                 const int sy = std::clamp(y + oy, 0, img.height - 1);
                 uint8_t* dst = fb + (static_cast<size_t>(y) * w + x0) * 4;
-                const uint8_t* img_row = img.rgba.data() + static_cast<size_t>(sy) * img.width * 4;
+                const uint8_t* img_row = img_px.data() + static_cast<size_t>(sy) * img.width * 4;
                 for (int x = x0; x < x1; ++x, dst += 4) {
                     const int sx = std::clamp(x + ox, 0, img.width - 1);
                     const uint8_t* s = img_row + static_cast<size_t>(sx) * 4;
@@ -909,7 +933,7 @@ void draw_image(uint8_t* fb, int w, const IClip& clip, const std::vector<RClip>&
             const int sy = std::clamp(y + oy, 0, img.height - 1);
             const float py = (static_cast<float>(y) + 0.5f) - cy;
             uint8_t* dst = fb + (static_cast<size_t>(y) * w + x0) * 4;
-            const uint8_t* img_row = img.rgba.data() + static_cast<size_t>(sy) * img.width * 4;
+            const uint8_t* img_row = img_px.data() + static_cast<size_t>(sy) * img.width * 4;
             for (int x = x0; x < x1; ++x, dst += 4) {
                 float cov = 1.0f;
                 if (has_round) {
@@ -950,8 +974,8 @@ void draw_image(uint8_t* fb, int w, const IClip& clip, const std::vector<RClip>&
         const int sy1 = std::min(sy0 + 1, img.height - 1);
         const uint32_t wy1 = static_cast<uint32_t>(std::round((fy - static_cast<float>(sy0)) * 256.0f));
         const uint32_t wy0 = 256u - wy1;
-        const uint8_t* row0 = img.rgba.data() + static_cast<size_t>(sy0) * img.width * 4;
-        const uint8_t* row1 = img.rgba.data() + static_cast<size_t>(sy1) * img.width * 4;
+        const uint8_t* row0 = img_px.data() + static_cast<size_t>(sy0) * img.width * 4;
+        const uint8_t* row1 = img_px.data() + static_cast<size_t>(sy1) * img.width * 4;
         const float py = (static_cast<float>(y) + 0.5f) - cy;
         uint8_t* dst = fb + (static_cast<size_t>(y) * w + x0) * 4;
         int64_t fx_fp = base_fx_fp;

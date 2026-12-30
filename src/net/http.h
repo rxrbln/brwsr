@@ -33,6 +33,9 @@ namespace brwsr {
 // Parse RFC 7231 / RFC 6265 HTTP-date (IMF-fixdate, RFC 850, ANSI asctime) into Unix epoch seconds.
 bool parse_http_date(std::string_view date_str, int64_t& out_epoch);
 
+// Returns true if two valid URLs share the same scheme and registrable site (eTLD+1).
+bool urls_same_site(const Url& a, const Url& b);
+
 enum class CookieSameSite : uint8_t {
     Lax = 0,
     Strict = 1,
