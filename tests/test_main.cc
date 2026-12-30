@@ -7617,16 +7617,16 @@ void test_wave2_speedometer_reddit_spa_js() {
     {
         Browser b(800, 600, true);
         const char* html = R"HTML(<!doctype html><html><head>
-            <link id="csslink" rel="stylesheet" href="https://example.com/app.css">
+            <link id="csslink" rel="stylesheet" href="http://127.0.0.1:1/app.css">
         </head><body>
             <div id="alertManager" style="width:320px;height:120px;">hello</div>
             <div id="autoBox">auto width box</div>
             <svg id="sv"><rect id="rc" class="c1"></rect></svg>
         </body></html>)HTML";
-        CHECK(b.load_html(html, Url::parse("https://example.com/")));
+        CHECK(b.load_html(html, Url::parse("http://127.0.0.1:1/")));
         if (b.js_engine().available()) {
             b.js_engine().set_module_fetcher([](std::string_view url, std::string& out) -> bool {
-                if (url == "https://example.com/app.css") {
+                if (url == "http://127.0.0.1:1/app.css") {
                     out = ".a { color: red; } @media (min-width: 1px) { .b { display: block; } }";
                     return true;
                 }
