@@ -76,12 +76,6 @@ struct EventListener {
 };
 using ListenerList = std::vector<std::shared_ptr<EventListener>>;
 
-// Compiled on<type> content attribute, dropped by the GC hook when unused for one whole cycle.
-struct InlineHandler {
-    JSVal fn = JS_UNDEF;
-    bool  used = true;
-};
-
 struct DomBridge {
     Document*   doc = nullptr;
     std::string url;
@@ -159,6 +153,7 @@ struct DomBridge {
     u32         pid_ev_stopImm = UINT32_MAX;
     u32         pid_ev_composedPath = UINT32_MAX;
     u32         pid_ev_inPassive = UINT32_MAX;
+    u32         pid_inline = UINT32_MAX;
     u32         pid_ev_pointerId = UINT32_MAX;
     u32         pid_ev_pointerType = UINT32_MAX;
     u32         pid_ev_isPrimary = UINT32_MAX;
@@ -231,7 +226,7 @@ struct DomBridge {
     std::unordered_map<uint32_t, Node*>     iframe_root_to_el;
     std::unordered_map<uint32_t, Node*>     node_ptrs;
     std::unordered_map<uint32_t, ListenerList> listeners_by_node;
-    std::unordered_map<std::string, InlineHandler> inline_handlers; // keyed by attribute source
+    std::unordered_map<std::string, JSProto*> inline_protos; // compiled on<type> attributes by source, owned by rt
     uint64_t next_listener_seq = 1;
     std::vector<JSVal> deferred_errors; // thrown near the stack limit, reported after unwinding
     std::unordered_map<std::string, uint32_t> listener_type_counts;
@@ -2535,11 +2530,8 @@ void invoke_listener_safe(JSRuntime* rt, JSVal listener, JSVal this_val, JSVal e
     }
 }
 
-JSVal compile_inline_handler(DomBridge* b, const std::string& code) {
-    if (auto it = b->inline_handlers.find(code); it != b->inline_handlers.end()) {
-        it->second.used = true;
-        return it->second.fn;
-    }
+JSProto* compile_inline_handler(DomBridge* b, const std::string& code) {
+    if (auto it = b->inline_protos.find(code); it != b->inline_protos.end()) return it->second;
     JSRuntime* rt = b->rt;
     std::string wrapped = "(function(event){\n" + code + "\n})";
     Parser parser(wrapped, rt);
@@ -2561,8 +2553,33 @@ JSVal compile_inline_handler(DomBridge* b, const std::string& code) {
     }
     Compiler comp(*rt);
     JSProto* p = comp.compileProgram(prog, true);
-    JSVal fn = rt->runFunc(rt->newClosure(p), rt->globalThisVal, nullptr, 0);
-    if (isTag(fn, TAG_FUNC)) b->inline_handlers[code] = InlineHandler{fn, true};
+    b->inline_protos.emplace(code, p);
+    return p;
+}
+
+// The function of an on<type> content attribute: one per element and attribute until the source changes.
+JSVal inline_handler(DomBridge* b, Node* n, const std::string& attr, const std::string& code) {
+    JSRuntime* rt = b->rt;
+    JSVal roots[3] = { wrap_node(b, n), JS_UNDEF, JS_UNDEF }; // wrapper, {attr: [code, fn]}, entry
+    if (!isTag(roots[0], TAG_OBJ)) return JS_UNDEF;
+    GcFrame gf{rt->gcTop, roots, 3};
+    rt->gcTop = &gf;
+    const u32 pid = rt->internProp(attr);
+    roots[1] = rt->getObjProp(asPtr<JSObject>(roots[0]), b->pid_inline);
+    if (!isTag(roots[1], TAG_OBJ)) {
+        roots[1] = fromPtr(TAG_OBJ, rt->newObject(0, rt->objProto));
+        rt->setObjProp(asPtr<JSObject>(roots[0]), b->pid_inline, roots[1]);
+    }
+    roots[2] = rt->getObjProp(asPtr<JSObject>(roots[1]), pid);
+    if (!isTag(roots[2], TAG_ARR) || rt->toString(rt->arrGetAt(asPtr<JSArray>(roots[2]), 0)) != code) {
+        JSProto* p = compile_inline_handler(b, code);
+        roots[2] = fromPtr(TAG_ARR, rt->newArray(0));
+        rt->arrAppend(asPtr<JSArray>(roots[2]), fromPtr(TAG_STR, rt->newString(code)));
+        rt->arrAppend(asPtr<JSArray>(roots[2]), rt->runFunc(rt->newClosure(p), rt->globalThisVal, nullptr, 0));
+        rt->setObjProp(asPtr<JSObject>(roots[1]), pid, roots[2]);
+    }
+    JSVal fn = rt->arrGetAt(asPtr<JSArray>(roots[2]), 1);
+    rt->gcTop = gf.prev;
     return fn;
 }
 
@@ -2802,6 +2819,7 @@ bool dispatch_event_internal_impl(DomBridge* b, uint32_t start_nid, JSVal ev_val
 
         JSVal& idl_fn = local_roots[1];
         std::string attr_code;
+        Node* attr_node = nullptr;
         if (!capture) {
             if (isTag(this_val, TAG_OBJ)) {
                 JSVal v = rt->getProp(this_val, pid_idl);
@@ -2809,7 +2827,6 @@ bool dispatch_event_internal_impl(DomBridge* b, uint32_t start_nid, JSVal ev_val
                 else if (v == JS_NULL && nid != kWinNodeId) idl_fn = JS_NULL; // attribute handler was cleared
             }
             if (idl_fn == JS_UNDEF) {
-                Node* attr_node = nullptr;
                 if (nid == kWinNodeId && b->doc) {
                     attr_node = b->doc->body();
                 } else if (nid != kDocNodeId) {
@@ -2834,7 +2851,8 @@ bool dispatch_event_internal_impl(DomBridge* b, uint32_t start_nid, JSVal ev_val
             ErrFrame ef;
             rt->pushErrFrame(ef);
             if (setjmp(ef.env) == 0) {
-                local_roots[2] = isTag(idl_fn, TAG_FUNC) ? idl_fn : compile_inline_handler(b, attr_code);
+                local_roots[2] = isTag(idl_fn, TAG_FUNC) ? idl_fn
+                    : inline_handler(b, attr_node, on_attr_name, attr_code);
                 if (isTag(local_roots[2], TAG_FUNC)) {
                     JSVal ret = rt->call(local_roots[2], this_val, &roots[0], 1);
                     if (ret == JS_FALSE && ev_type != "error" && ev_type != "beforeunload" &&
@@ -10487,7 +10505,7 @@ R"JS(
           if (compileAttr && typeof this.getAttribute === 'function') {
             const code = this.getAttribute(prop);
             if (code !== null) {
-              try { return G.__brwsr_inline_handler(code); } catch (_) { return null; }
+              try { return G.__brwsr_inline_handler(this, prop, code); } catch (_) { return null; }
             }
           }
           return null;
@@ -16147,6 +16165,7 @@ void init_dom_bindings(DomBridge* b) {
     b->pid_ev_stopImm          = rt->internProp("__stopImm");
     b->pid_ev_composedPath     = rt->internProp("__composedPath");
     b->pid_ev_inPassive        = rt->internProp("__inPassive");
+    b->pid_inline              = rt->internProp("__brwsr_inline");
     b->pid_ev_pointerId        = rt->internProp("pointerId");
     b->pid_ev_pointerType      = rt->internProp("pointerType");
     b->pid_ev_isPrimary        = rt->internProp("isPrimary");
@@ -18060,7 +18079,8 @@ void init_dom_bindings(DomBridge* b) {
 
     rt->globals[rt->internGlobal("__brwsr_inline_handler")] = make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
         auto* br = get_bridge(r);
-        return (br && argc > 0) ? compile_inline_handler(br, r->toString(a[0])) : JS_NULL;
+        Node* n = (br && argc > 2) ? unwrap_node(r, a[0]) : nullptr;
+        return n ? inline_handler(br, n, r->toString(a[1]), r->toString(a[2])) : JS_NULL;
     }, "__brwsr_inline_handler");
 
     rt->globals[rt->internGlobal("__brwsr_empty_node_list")] = make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal*, u32) -> JSVal {
@@ -20117,7 +20137,8 @@ bool wrapper_has_js_expandos(const JSRuntime* rt, const DomBridge* b, const JSOb
     if (!rt || !b || !o) return false;
     if (o->flags & (OBJ_HAS_ACC | OBJ_HAS_META)) return true;
     auto is_internal_pid = [&](u32 pid) {
-        return pid == b->pid_nid || pid == b->pid_style || pid == b->pid_classList || pid == b->pid_dataset;
+        return pid == b->pid_nid || pid == b->pid_style || pid == b->pid_classList || pid == b->pid_dataset ||
+               pid == b->pid_inline;
     };
     if (o->flags & OBJ_DICT) {
         const JSDict* d = JSRuntime::asDict(o);
@@ -20247,12 +20268,6 @@ void mark_dom_bridge_roots(JSRuntime* rt, void* userdata) {
         for (const auto& l : kv.second) rt->markVal(l->fn);
     }
     for (JSVal v : b->deferred_errors) rt->markVal(v);
-    for (auto it = b->inline_handlers.begin(); it != b->inline_handlers.end(); ) {
-        if (!it->second.used) { it = b->inline_handlers.erase(it); continue; }
-        it->second.used = false;
-        rt->markVal(it->second.fn);
-        ++it;
-    }
 }
 
 void sweep_dom_bridge_weak_refs(JSRuntime* rt, void* userdata) {

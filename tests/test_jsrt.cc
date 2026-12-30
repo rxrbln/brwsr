@@ -97,6 +97,13 @@ void test_event_dispatch() {
     CHECK(p.expect("(() => { s.setAttribute('onclick', 'return false'); const f = s.onclick, e = () => new Event('click', { cancelable: true });"
                    "const r = [f === s.onclick, s.dispatchEvent(e())]; s.onclick = () => false; r.push(s.dispatchEvent(e()));"
                    "s.onclick = null; r.push(s.dispatchEvent(e())); return r.join(); })()", "true,false,false,true"));
+    // One function per element and attribute, also for the same source
+    CHECK(p.expect("(() => { const x = document.createElement('i'), y = document.createElement('i'), r = [];"
+                   "for (const e of [x, y]) { e.setAttribute('onclick', 'window.seen = this.onclick.tag'); e.setAttribute('onkeyup', e.getAttribute('onclick')); }"
+                   "x.onclick.tag = 'X'; y.onclick.tag = 'Y'; r.push(x.onclick === y.onclick, x.onclick === x.onkeyup, x.onclick === x.onclick);"
+                   "x.dispatchEvent(new Event('click')); r.push(seen); y.dispatchEvent(new Event('click')); r.push(seen);"
+                   "const f = x.onclick; x.setAttribute('onclick', '1'); r.push(f === x.onclick, x.onclick.tag); return r.join(); })()",
+                   "false,false,true,X,Y,false,"));
     CHECK(p.expect("(() => { let r = ''; s.addEventListener('again', e => { try { s.dispatchEvent(e); } catch (x) { r += x.name; } });"
                    "const e = new Event('again'); s.dispatchEvent(e); s.dispatchEvent(e); return r; })()", "InvalidStateErrorInvalidStateError"));
     CHECK(p.expect("(() => { s.setAttribute('ondblclick', 'window.zz=1;' + 'if(window.nope){f(1,2,\"abc\");g({a:1,b:[1,2,3]});}'.repeat(40));"
