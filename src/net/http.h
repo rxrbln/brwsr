@@ -285,7 +285,9 @@ private:
     };
 
     CancelToken effective_cancel(const CancelToken& per_call) const;
-    size_t evict_cookies_locked(const std::string& domain);
+    size_t adjust_cookie_count_locked(const std::string& domain, ptrdiff_t delta);
+    void evict_cookies_locked(const std::string& site, size_t keep);
+    void enforce_cookie_limits_locked(const std::string& domain, size_t site_count);
     void cache_put_locked(const std::string& key, CacheEntry entry);
     std::vector<std::pair<std::string, std::string>> capture_vary_headers(const Url& url, bool xhr,
                                                                           const HttpResponse& resp);
@@ -348,6 +350,8 @@ private:
     size_t _cache_bytes = 0;
     mutable std::unordered_map<std::string, AltSvcEndpoint> _alt_svc_h3;
     std::unordered_map<std::string, std::vector<StoredCookie>> _cookies_by_domain;
+    std::unordered_map<std::string, size_t> _cookies_per_site;
+    size_t   _cookie_total = 0;
     uint64_t _cookie_clock = 0;
     std::string _cookies_path;
     mutable bool _cookies_dirty = false;

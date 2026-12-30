@@ -30,6 +30,7 @@
 #include <sys/time.h>
 #include <time.h>
 #include <unistd.h>
+#include <tuple>
 #include <unordered_set>
 
 #ifndef BRWSR_KRNL
@@ -976,7 +977,9 @@ bool vary_contains_wildcard(std::string_view vary_hdr) {
 inline constexpr size_t kMaxCookieBytes     = 4096;
 inline constexpr size_t kMaxCookieAttrBytes = 1024;
 inline constexpr size_t kMaxCookiesPerSite  = 180;
+inline constexpr size_t kKeepCookiesPerSite = 150;
 inline constexpr size_t kMaxCookiesTotal    = 3300;
+inline constexpr size_t kKeepCookiesTotal   = 3000;
 inline constexpr size_t kMaxCookieRowBytes  = 4u * (kMaxCookieBytes + kMaxCookieAttrBytes);
 
 inline constexpr const char* kAcceptEncodingHeader = "zstd, br, gzip, deflate";
@@ -4716,7 +4719,8 @@ void HttpClient::store_set_cookie(const Url& url, std::string_view set_cookie_he
             if (it->secure && !req_secure) return;
             if (expired) {
                 bucket.erase(it);
-                if (bucket.empty()) _cookies_by_domain.erase(c.domain);
+                adjust_cookie_count_locked(domain, -1);
+                if (bucket.empty()) _cookies_by_domain.erase(domain);
             } else {
                 *it = std::move(c);
             }
@@ -4727,65 +4731,62 @@ void HttpClient::store_set_cookie(const Url& url, std::string_view set_cookie_he
     if (!expired) {
         bucket.push_back(std::move(c));
         _cookies_dirty = true;
-        evict_cookies_locked(domain);
+        enforce_cookie_limits_locked(domain, adjust_cookie_count_locked(domain, 1));
     } else if (bucket.empty()) {
         _cookies_by_domain.erase(c.domain);
     }
 }
 
-// RFC 6265bis 5.7: expired cookies go first, then non-secure ones, then the least recently used.
-// An empty `domain` checks every site, otherwise only the site that just grew.
-size_t HttpClient::evict_cookies_locked(const std::string& domain) {
-    const int64_t now = current_epoch_sec();
-    auto site_of = [](const std::string& d) {
-        std::string site = registrable_domain(d);
-        return site.empty() ? d : site;
-    };
-    auto drop_if = [](std::vector<StoredCookie>& v, auto pred) {
-        const size_t before = v.size();
-        v.erase(std::remove_if(v.begin(), v.end(), pred), v.end());
-        return before - v.size();
-    };
-    size_t total = 0, removed = 0;
-    std::unordered_map<std::string, size_t> per_site;
-    const std::string only = domain.empty() ? std::string() : site_of(domain);
-    for (auto it = _cookies_by_domain.begin(); it != _cookies_by_domain.end();) {
-        auto& bucket = it->second;
-        removed += drop_if(bucket, [&](const StoredCookie& c) { return c.persistent && c.expires_epoch <= now; });
-        if (bucket.empty()) {
-            it = _cookies_by_domain.erase(it);
-            continue;
-        }
-        total += bucket.size();
-        std::string site = site_of(it->first);
-        if (only.empty() || site == only) per_site[std::move(site)] += bucket.size();
-        ++it;
-    }
+// Site key of the per-site cookie limit: a public suffix or IP host counts on its own.
+static std::string cookie_site(const std::string& domain) {
+    std::string site = registrable_domain(domain);
+    return site.empty() ? domain : site;
+}
 
-    auto trim_to = [&](const std::string& site, size_t excess) {
-        std::vector<std::pair<bool, uint64_t>> order; // {secure, last_access}
-        for (const auto& kv : _cookies_by_domain) {
-            if (!site.empty() && site_of(kv.first) != site) continue;
-            for (const auto& c : kv.second) order.emplace_back(c.secure, c.last_access);
-        }
-        std::nth_element(order.begin(), order.begin() + static_cast<ptrdiff_t>(excess - 1), order.end());
-        const auto last = order[excess - 1];
-        for (auto it = _cookies_by_domain.begin(); it != _cookies_by_domain.end();) {
-            if (site.empty() || site_of(it->first) == site) {
-                removed += drop_if(it->second, [&](const StoredCookie& c) {
-                    return std::make_pair(c.secure, c.last_access) <= last;
-                });
-            }
-            if (it->second.empty()) it = _cookies_by_domain.erase(it);
-            else ++it;
-        }
-        total -= excess;
+// Returns the new number of cookies of the site `domain` belongs to.
+size_t HttpClient::adjust_cookie_count_locked(const std::string& domain, ptrdiff_t delta) {
+    _cookie_total += static_cast<size_t>(delta);
+    const std::string site = cookie_site(domain);
+    const size_t n = _cookies_per_site[site] += static_cast<size_t>(delta);
+    if (n == 0) _cookies_per_site.erase(site);
+    return n;
+}
+
+// RFC 6265bis 5.7: expired cookies go first, then non-secure ones, then the least recently used.
+// Evicts below the limit, so a full jar is not scanned again for every new cookie.
+void HttpClient::evict_cookies_locked(const std::string& site, size_t keep) {
+    const int64_t now = current_epoch_sec();
+    using Rank = std::tuple<bool, bool, uint64_t>; // {live, secure, last_access}
+    auto rank = [now](const StoredCookie& c) {
+        return Rank(!c.persistent || c.expires_epoch > now, c.secure, c.last_access);
     };
-    for (const auto& kv : per_site)
-        if (kv.second > kMaxCookiesPerSite) trim_to(kv.first, kv.second - kMaxCookiesPerSite);
-    if (total > kMaxCookiesTotal) trim_to({}, total - kMaxCookiesTotal);
-    if (removed > 0) _cookies_dirty = true;
-    return removed;
+    std::vector<std::string> domains;
+    std::vector<Rank> order;
+    for (const auto& kv : _cookies_by_domain) {
+        if (!site.empty() && (!kv.first.ends_with(site) || cookie_site(kv.first) != site)) continue;
+        domains.push_back(kv.first);
+        for (const auto& c : kv.second) order.push_back(rank(c));
+    }
+    if (order.size() <= keep) return;
+    const size_t excess = order.size() - keep;
+    std::nth_element(order.begin(), order.begin() + static_cast<ptrdiff_t>(excess - 1), order.end());
+    const Rank last = order[excess - 1];
+    for (const auto& d : domains) {
+        auto it = _cookies_by_domain.find(d);
+        auto& bucket = it->second;
+        const size_t before = bucket.size();
+        bucket.erase(std::remove_if(bucket.begin(), bucket.end(),
+                                    [&](const StoredCookie& c) { return rank(c) <= last; }), bucket.end());
+        if (bucket.size() != before)
+            adjust_cookie_count_locked(d, static_cast<ptrdiff_t>(bucket.size()) - static_cast<ptrdiff_t>(before));
+        if (bucket.empty()) _cookies_by_domain.erase(it);
+    }
+    _cookies_dirty = true;
+}
+
+void HttpClient::enforce_cookie_limits_locked(const std::string& domain, size_t site_count) {
+    if (site_count > kMaxCookiesPerSite) evict_cookies_locked(cookie_site(domain), kKeepCookiesPerSite);
+    if (_cookie_total > kMaxCookiesTotal) evict_cookies_locked({}, kKeepCookiesTotal);
 }
 
 std::string HttpClient::build_cookie_header(const Url& url, bool for_js,
@@ -4812,6 +4813,7 @@ std::string HttpClient::build_cookie_header(const Url& url, bool for_js,
                 auto& c = bucket[i];
                 if (c.persistent && c.expires_epoch <= now) {
                     bucket.erase(bucket.begin() + static_cast<ptrdiff_t>(i));
+                    adjust_cookie_count_locked(suffix, -1);
                     _cookies_dirty = true;
                     continue;
                 }
@@ -4972,6 +4974,7 @@ bool HttpClient::load_cookies(const std::string& path) {
 
     std::lock_guard<std::mutex> lk(_cookie_mu);
     _cookies_path = path;
+    _cookies_dirty = false;
     for (auto& c : loaded) {
         c.last_access = ++_cookie_clock;
         auto& bucket = _cookies_by_domain[c.domain];
@@ -4983,9 +4986,12 @@ bool HttpClient::load_cookies(const std::string& path) {
                 break;
             }
         }
-        if (!updated) bucket.push_back(std::move(c));
+        if (!updated) {
+            const std::string domain = c.domain;
+            bucket.push_back(std::move(c));
+            enforce_cookie_limits_locked(domain, adjust_cookie_count_locked(domain, 1));
+        }
     }
-    _cookies_dirty = evict_cookies_locked({}) > 0;
     _last_cookie_flush_ms = monotonic_ms();
     return true;
 #else
@@ -4999,6 +5005,8 @@ void HttpClient::clear_cookies() {
     std::lock_guard<std::mutex> lk(_cookie_mu);
 #endif
     _cookies_by_domain.clear();
+    _cookies_per_site.clear();
+    _cookie_total = 0;
     _cookies_dirty = true;
 }
 
