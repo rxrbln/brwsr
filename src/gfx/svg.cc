@@ -1,4 +1,4 @@
-// Dependency-free SVG 1.1/2 vector path & shape rasterizer (4x oversampled AA)
+// Dependency-free SVG 1.1/2 vector path & shape rasterizer
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
@@ -6,6 +6,8 @@
 #include "abi/utf8.h"
 #include "core/str.h"
 #include "css/css.h"
+#include "gfx/path_raster.h"
+#include "gfx/pixel_ops.h"
 #include "html/parser.h"
 
 #include <algorithm>
@@ -23,45 +25,7 @@ namespace {
 
 constexpr float kSvgPi = 3.14159265358979323846f;
 
-struct Mat2D {
-    float a = 1, b = 0, c = 0, d = 1, e = 0, f = 0;
-
-    std::pair<float, float> apply(float x, float y) const {
-        return {a * x + c * y + e, b * x + d * y + f};
-    }
-
-    Mat2D mul(const Mat2D& o) const {
-        return {
-            a * o.a + c * o.b, b * o.a + d * o.b,
-            a * o.c + c * o.d, b * o.c + d * o.d,
-            a * o.e + c * o.f + e, b * o.e + d * o.f + f
-        };
-    }
-
-    float scale_factor() const {
-        return std::sqrt(std::fabs(a * d - b * c));
-    }
-
-    bool invert(Mat2D& out) const {
-        float det = a * d - b * c;
-        if (std::fabs(det) < 1e-12f) return false;
-        float inv_det = 1.0f / det;
-        out = {
-             d * inv_det, -b * inv_det,
-            -c * inv_det,  a * inv_det,
-            (c * f - d * e) * inv_det,
-            (b * e - a * f) * inv_det
-        };
-        return true;
-    }
-};
-
-struct Subpath {
-    std::vector<std::pair<float, float>> pts;
-    bool closed = false;
-};
-
-enum class LineCap : uint8_t { Butt, Round, Square };
+using Mat2D = Affine;
 
 struct GradientStop {
     float offset = 0.0f;
@@ -158,10 +122,7 @@ struct SvgStyle {
     bool  stroke_is_current = false;
     float stroke_w = 1.0f;
     float stroke_opacity = 1.0f;
-    LineCap line_cap = LineCap::Butt;
-    bool  round_join = false;
-    std::vector<float> stroke_dasharray;
-    float stroke_dashoffset = 0.0f;
+    StrokeStyle line{1.0f, LineCap::Butt, LineJoin::Miter, 4.0f, {}, 0.0f}; // the width is stroke_w
     float opacity = 1.0f;
     bool  visible = true;
 };
@@ -205,11 +166,6 @@ struct SvgContext {
         }
         return nullptr;
     }
-};
-
-struct Edge {
-    float x0, y0, y1, dx_dy;
-    int dir;
 };
 
 void blend_px(uint8_t* dst, Color c, uint8_t sa) {
@@ -274,491 +230,22 @@ void raster_polys(uint8_t* rgba, int w, int h,
                   const std::vector<Subpath>& polys,
                   Color color, float opacity, bool evenodd,
                   const ResolvedGradient* grad = nullptr) {
-    float eff_op = std::clamp(opacity, 0.0f, 1.0f);
-    uint8_t base_a = grad ? clamp_u8(255.0f * eff_op) : clamp_u8(static_cast<float>(color.a) * eff_op);
-    if (base_a == 0 || polys.empty()) return;
-
-    std::vector<Edge> edges;
-    float min_y = static_cast<float>(h), max_y = 0.0f;
-    for (const auto& sp : polys) {
-        const auto& poly = sp.pts;
-        if (poly.size() < 3) continue;
-        for (size_t i = 0; i < poly.size(); ++i) {
-            const auto& p0 = poly[i];
-            const auto& p1 = poly[(i + 1) % poly.size()];
-            float dy = p1.second - p0.second;
-            if (std::fabs(dy) < 1e-5f) continue;
-            if (p0.second < p1.second) {
-                if (p1.second <= 0.0f || p0.second >= static_cast<float>(h)) continue;
-                min_y = std::min(min_y, p0.second);
-                max_y = std::max(max_y, p1.second);
-                edges.push_back({p0.first, p0.second, p1.second, (p1.first - p0.first) / dy, 1});
+    const float eff_op = std::clamp(opacity, 0.0f, 1.0f);
+    const uint32_t base_a = clamp_u8((grad ? 255.0f : static_cast<float>(color.a)) * eff_op);
+    if (base_a == 0) return;
+    fill_path(polys, evenodd, {0, 0, w, h}, [&](int y, int x0, int x1, const uint8_t* cov) {
+        uint8_t* px = rgba + (static_cast<size_t>(y) * w + static_cast<size_t>(x0)) * 4u;
+        for (int x = x0; x < x1; ++x, px += 4) {
+            const uint32_t c = cov[x - x0];
+            if (!c) continue;
+            if (grad) {
+                const Color gc = grad->sample(static_cast<float>(x) + 0.5f, static_cast<float>(y) + 0.5f);
+                blend_px(px, gc, div255_round(div255_round(gc.a * base_a) * c));
             } else {
-                if (p0.second <= 0.0f || p1.second >= static_cast<float>(h)) continue;
-                min_y = std::min(min_y, p1.second);
-                max_y = std::max(max_y, p0.second);
-                edges.push_back({p1.first, p1.second, p0.second, (p0.first - p1.first) / (-dy), -1});
+                blend_px(px, color, div255_round(base_a * c));
             }
         }
-    }
-    if (edges.empty()) return;
-
-    int y0 = std::max(0, static_cast<int>(std::floor(min_y)));
-    int y1 = std::min(h, static_cast<int>(std::ceil(max_y)) + 1);
-    if (y0 >= y1) return;
-
-    const bool use_active = (edges.size() > 16u && (y1 - y0) > 2);
-    if (use_active) {
-        std::sort(edges.begin(), edges.end(), [](const Edge& a, const Edge& b) { return a.y0 < b.y0; });
-    }
-    std::vector<Edge> active;
-    if (use_active) active.reserve(std::min<size_t>(edges.size(), 64u));
-    size_t next_edge = 0;
-
-    constexpr int kSub = 4;
-    std::vector<std::pair<float, int>> xs;
-    std::vector<float> cov(static_cast<size_t>(w), 0.0f);
-
-    for (int y = y0; y < y1; ++y) {
-        const float row_y0 = static_cast<float>(y);
-        const float row_y1 = static_cast<float>(y + 1);
-        if (use_active) {
-            // Retire edges that end at or before this scanline
-            for (size_t i = 0; i < active.size(); ) {
-                if (active[i].y1 <= row_y0) {
-                    active[i] = active.back();
-                    active.pop_back();
-                } else {
-                    ++i;
-                }
-            }
-            // Activate edges starting before the bottom of this scanline
-            while (next_edge < edges.size() && edges[next_edge].y0 < row_y1) {
-                if (edges[next_edge].y1 > row_y0) active.push_back(edges[next_edge]);
-                ++next_edge;
-            }
-            if (active.size() < 2u) continue;
-        }
-        const auto& row_edges = use_active ? active : edges;
-
-        std::fill(cov.begin(), cov.end(), 0.0f);
-        for (int s = 0; s < kSub; ++s) {
-            float sy = row_y0 + (static_cast<float>(s) + 0.5f) / kSub;
-            xs.clear();
-            for (const auto& e : row_edges) {
-                if (sy >= e.y0 && sy < e.y1) {
-                    xs.emplace_back(e.x0 + (sy - e.y0) * e.dx_dy, e.dir);
-                }
-            }
-            if (xs.size() < 2) continue;
-            std::sort(xs.begin(), xs.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
-
-            int winding = 0;
-            for (size_t i = 0; i + 1 < xs.size(); ++i) {
-                winding += xs[i].second;
-                bool inside = evenodd ? ((winding & 1) != 0) : (winding != 0);
-                if (!inside) continue;
-                float a = std::clamp(xs[i].first, 0.0f, static_cast<float>(w));
-                float b = std::clamp(xs[i + 1].first, 0.0f, static_cast<float>(w));
-                if (b <= a) continue;
-                int ix0 = static_cast<int>(std::floor(a));
-                int ix1 = static_cast<int>(std::floor(b));
-                if (ix0 == ix1) {
-                    if (ix0 >= 0 && ix0 < w) cov[static_cast<size_t>(ix0)] += (b - a);
-                } else {
-                    if (ix0 >= 0 && ix0 < w) cov[static_cast<size_t>(ix0)] += (static_cast<float>(ix0 + 1) - a);
-                    for (int x = std::max(0, ix0 + 1); x < std::min(w, ix1); ++x) cov[static_cast<size_t>(x)] += 1.0f;
-                    if (ix1 >= 0 && ix1 < w) cov[static_cast<size_t>(ix1)] += (b - static_cast<float>(ix1));
-                }
-            }
-        }
-        uint8_t* row = rgba + static_cast<size_t>(y) * w * 4u;
-        if (!grad) {
-            for (int x = 0; x < w; ++x) {
-                if (cov[static_cast<size_t>(x)] > 0.0f) {
-                    float c = std::clamp(cov[static_cast<size_t>(x)] / kSub, 0.0f, 1.0f);
-                    blend_px(row + static_cast<size_t>(x) * 4u, color, clamp_u8(static_cast<float>(base_a) * c));
-                }
-            }
-        } else {
-            const float py = static_cast<float>(y) + 0.5f;
-            for (int x = 0; x < w; ++x) {
-                if (cov[static_cast<size_t>(x)] > 0.0f) {
-                    float c = std::clamp(cov[static_cast<size_t>(x)] / kSub, 0.0f, 1.0f);
-                    Color gc = grad->sample(static_cast<float>(x) + 0.5f, py);
-                    uint8_t sa = clamp_u8(static_cast<float>(gc.a) * eff_op * c);
-                    if (sa) blend_px(row + static_cast<size_t>(x) * 4u, gc, sa);
-                }
-            }
-        }
-    }
-}
-
-void push_disk(std::vector<Subpath>& out, float cx, float cy, float r) {
-    constexpr int kSegs = 10;
-    Subpath sp;
-    sp.closed = true;
-    sp.pts.reserve(kSegs);
-    for (int k = 0; k < kSegs; ++k) {
-        float a = 2.0f * kSvgPi * static_cast<float>(k) / kSegs;
-        sp.pts.emplace_back(cx + std::cos(a) * r, cy + std::sin(a) * r);
-    }
-    out.push_back(std::move(sp));
-}
-
-std::vector<Subpath> dash_polylines(const std::vector<Subpath>& polys,
-                                    const std::vector<float>& dasharray,
-                                    float dashoffset) {
-    if (dasharray.empty()) return polys;
-    float pat_len = 0.0f;
-    for (float v : dasharray) pat_len += v;
-    if (pat_len <= 1e-4f) return polys;
-
-    float off = std::fmod(dashoffset, pat_len);
-    if (off < 0.0f) off += pat_len;
-
-    std::vector<Subpath> out;
-    for (const auto& sp : polys) {
-        if (sp.pts.size() < 2) continue;
-        size_t idx = 0;
-        float rem = off;
-        while (rem >= dasharray[idx] && dasharray[idx] >= 0.0f) {
-            rem -= dasharray[idx];
-            idx = (idx + 1) % dasharray.size();
-        }
-        float left = dasharray[idx] - rem;
-        bool on = ((idx & 1u) == 0u);
-
-        Subpath cur;
-        cur.closed = false;
-        const size_t nsegs = sp.closed ? sp.pts.size() : (sp.pts.size() - 1);
-        for (size_t i = 0; i < nsegs; ++i) {
-            auto p0 = sp.pts[i];
-            auto p1 = sp.pts[(i + 1) % sp.pts.size()];
-            float dx = p1.first - p0.first;
-            float dy = p1.second - p0.second;
-            float seg_len = std::hypot(dx, dy);
-            if (seg_len < 1e-5f) continue;
-
-            float pos = 0.0f;
-            while (pos < seg_len - 1e-5f) {
-                if (left <= 1e-5f) {
-                    if (on && cur.pts.size() >= 2) out.push_back(std::move(cur));
-                    cur.pts.clear();
-                    idx = (idx + 1) % dasharray.size();
-                    on = ((idx & 1u) == 0u);
-                    left = dasharray[idx];
-                    if (left <= 1e-5f) continue;
-                }
-                float take = std::min(left, seg_len - pos);
-                float t0 = pos / seg_len;
-                float t1 = (pos + take) / seg_len;
-                std::pair<float, float> a{p0.first + dx * t0, p0.second + dy * t0};
-                std::pair<float, float> b{p0.first + dx * t1, p0.second + dy * t1};
-                if (on) {
-                    if (cur.pts.empty()) cur.pts.push_back(a);
-                    cur.pts.push_back(b);
-                }
-                pos += take;
-                left -= take;
-                if (left <= 1e-5f) {
-                    if (on && cur.pts.size() >= 2) out.push_back(std::move(cur));
-                    cur.pts.clear();
-                    idx = (idx + 1) % dasharray.size();
-                    on = ((idx & 1u) == 0u);
-                    left = dasharray[idx];
-                }
-            }
-        }
-        if (on && cur.pts.size() >= 2) out.push_back(std::move(cur));
-    }
-    return out;
-}
-
-void stroke_polylines(uint8_t* rgba, int w, int h,
-                      const std::vector<Subpath>& polys,
-                      Color color, float stroke_w, float opacity,
-                      LineCap line_cap, bool round_join,
-                      const ResolvedGradient* grad = nullptr) {
-    if (stroke_w <= 0.0f || (!grad && color.transparent()) || opacity <= 0.0f) return;
-    float hw = std::max(0.5f, stroke_w * 0.5f);
-    std::vector<Subpath> shapes;
-    for (const auto& sp : polys) {
-        const auto& poly = sp.pts;
-        if (poly.size() < 2) continue;
-        size_t n = sp.closed ? poly.size() : (poly.size() - 1);
-        for (size_t i = 0; i < n; ++i) {
-            auto p0 = poly[i], p1 = poly[(i + 1) % poly.size()];
-            float dx = p1.first - p0.first, dy = p1.second - p0.second;
-            float len = std::sqrt(dx * dx + dy * dy);
-            if (len < 1e-4f) continue;
-            float ux = dx / len, uy = dy / len;
-            float nx = -uy * hw, ny = ux * hw;
-            if (line_cap == LineCap::Square && !sp.closed) {
-                if (i == 0) { p0.first -= ux * hw; p0.second -= uy * hw; }
-                if (i + 1 == n) { p1.first += ux * hw; p1.second += uy * hw; }
-            }
-            Subpath q;
-            q.closed = true;
-            q.pts = {{p0.first + nx, p0.second + ny}, {p0.first - nx, p0.second - ny},
-                     {p1.first - nx, p1.second - ny}, {p1.first + nx, p1.second + ny}};
-            shapes.push_back(std::move(q));
-        }
-        if (line_cap == LineCap::Round && !sp.closed) {
-            push_disk(shapes, poly.front().first, poly.front().second, hw);
-            push_disk(shapes, poly.back().first, poly.back().second, hw);
-        }
-        if (round_join || hw >= 0.75f) {
-            size_t start = sp.closed ? 0 : 1;
-            size_t end = sp.closed ? poly.size() : (poly.size() - 1);
-            for (size_t i = start; i < end; ++i)
-                push_disk(shapes, poly[i].first, poly[i].second, hw);
-        }
-    }
-    raster_polys(rgba, w, h, shapes, color, opacity, false, grad);
-}
-
-void flatten_cubic(float x0, float y0, float x1, float y1, float x2, float y2, float x3, float y3,
-                   float tol_sq, std::vector<std::pair<float, float>>& out, int depth = 0) {
-    float dx = x3 - x0, dy = y3 - y0;
-    float d2 = std::fabs((x1 - x3) * dy - (y1 - y3) * dx);
-    float d3 = std::fabs((x2 - x3) * dy - (y2 - y3) * dx);
-    if (depth >= 8 || (d2 + d3) * (d2 + d3) <= tol_sq * (dx * dx + dy * dy + 1e-6f)) {
-        out.emplace_back(x3, y3);
-        return;
-    }
-    float x01 = (x0 + x1) * 0.5f, y01 = (y0 + y1) * 0.5f;
-    float x12 = (x1 + x2) * 0.5f, y12 = (y1 + y2) * 0.5f;
-    float x23 = (x2 + x3) * 0.5f, y23 = (y2 + y3) * 0.5f;
-    float x012 = (x01 + x12) * 0.5f, y012 = (y01 + y12) * 0.5f;
-    float x123 = (x12 + x23) * 0.5f, y123 = (y12 + y23) * 0.5f;
-    float xm = (x012 + x123) * 0.5f, ym = (y012 + y123) * 0.5f;
-    flatten_cubic(x0, y0, x01, y01, x012, y012, xm, ym, tol_sq, out, depth + 1);
-    flatten_cubic(xm, ym, x123, y123, x23, y23, x3, y3, tol_sq, out, depth + 1);
-}
-
-void flatten_quad(float x0, float y0, float x1, float y1, float x2, float y2,
-                  float tol_sq, std::vector<std::pair<float, float>>& out, int depth = 0) {
-    float mx = (x0 + x2) * 0.5f, my = (y0 + y2) * 0.5f;
-    float dx = x1 - mx, dy = y1 - my;
-    if (depth >= 8 || dx * dx + dy * dy <= tol_sq) {
-        out.emplace_back(x2, y2);
-        return;
-    }
-    float x01 = (x0 + x1) * 0.5f, y01 = (y0 + y1) * 0.5f;
-    float x12 = (x1 + x2) * 0.5f, y12 = (y1 + y2) * 0.5f;
-    float xm = (x01 + x12) * 0.5f, ym = (y01 + y12) * 0.5f;
-    flatten_quad(x0, y0, x01, y01, xm, ym, tol_sq, out, depth + 1);
-    flatten_quad(xm, ym, x12, y12, x2, y2, tol_sq, out, depth + 1);
-}
-
-void flatten_arc(float x1, float y1, float rx, float ry, float rot_deg, bool large_arc, bool sweep,
-                 float x2, float y2, float scale, std::vector<std::pair<float, float>>& out) {
-    rx = std::fabs(rx); ry = std::fabs(ry);
-    if (rx < 1e-4f || ry < 1e-4f || (std::fabs(x1 - x2) < 1e-4f && std::fabs(y1 - y2) < 1e-4f)) {
-        out.emplace_back(x2, y2);
-        return;
-    }
-    float phi = rot_deg * kSvgPi / 180.0f;
-    float cp = std::cos(phi), sp = std::sin(phi);
-    float dx2 = (x1 - x2) * 0.5f, dy2 = (y1 - y2) * 0.5f;
-    float x1p = cp * dx2 + sp * dy2;
-    float y1p = -sp * dx2 + cp * dy2;
-    float lam = (x1p * x1p) / (rx * rx) + (y1p * y1p) / (ry * ry);
-    if (lam > 1.0f) { float sl = std::sqrt(lam); rx *= sl; ry *= sl; }
-
-    float num = std::max(0.0f, rx * rx * ry * ry - rx * rx * y1p * y1p - ry * ry * x1p * x1p);
-    float den = rx * rx * y1p * y1p + ry * ry * x1p * x1p;
-    float coef = std::sqrt(den > 1e-9f ? (num / den) : 0.0f);
-    if (large_arc == sweep) coef = -coef;
-    float cxp = coef * (rx * y1p / ry);
-    float cyp = coef * (-ry * x1p / rx);
-    float cx = cp * cxp - sp * cyp + (x1 + x2) * 0.5f;
-    float cy = sp * cxp + cp * cyp + (y1 + y2) * 0.5f;
-
-    auto ang = [](float ux, float uy, float vx, float vy) {
-        float dot = ux * vx + uy * vy;
-        float len = std::sqrt((ux * ux + uy * uy) * (vx * vx + vy * vy));
-        float a = std::acos(std::clamp(len > 1e-9f ? dot / len : 1.0f, -1.0f, 1.0f));
-        return (ux * vy - uy * vx < 0.0f) ? -a : a;
-    };
-    float ux = (x1p - cxp) / rx, uy = (y1p - cyp) / ry;
-    float vx = (-x1p - cxp) / rx, vy = (-y1p - cyp) / ry;
-    float theta1 = ang(1.0f, 0.0f, ux, uy);
-    float dtheta = ang(ux, uy, vx, vy);
-    if (!sweep && dtheta > 0.0f) dtheta -= 2.0f * kSvgPi;
-    else if (sweep && dtheta < 0.0f) dtheta += 2.0f * kSvgPi;
-
-    float r_px = std::max(rx, ry) * std::max(scale, 0.25f);
-    float max_step = (r_px > 1.0f)
-        ? (2.0f * std::acos(std::clamp(1.0f - 0.25f / r_px, -1.0f, 1.0f)))
-        : (kSvgPi / 8.0f);
-    max_step = std::clamp(max_step, kSvgPi / 64.0f, kSvgPi / 8.0f);
-    int segs = std::clamp(static_cast<int>(std::ceil(std::fabs(dtheta) / max_step)), 4, 128);
-    for (int i = 1; i <= segs; ++i) {
-        float t = theta1 + dtheta * (static_cast<float>(i) / segs);
-        float px = rx * std::cos(t), py = ry * std::sin(t);
-        out.emplace_back(cp * px - sp * py + cx, sp * px + cp * py + cy);
-    }
-}
-
-void parse_path_d(std::string_view d, float scale, std::vector<Subpath>& polys) {
-    float tol = 0.25f / std::max(scale, 1e-3f);
-    float tol_sq = tol * tol;
-
-    size_t i = 0, n = d.size();
-    auto skip = [&]() {
-        while (i < n && (is_ascii_space(d[i]) || d[i] == ',')) ++i;
-    };
-    auto read_num = [&](float& out) -> bool {
-        skip();
-        if (i >= n) return false;
-        size_t start = i;
-        if (d[i] == '+' || d[i] == '-') ++i;
-        bool dot = false, any = false;
-        while (i < n && (is_ascii_digit(d[i]) || (!dot && d[i] == '.'))) {
-            if (d[i] == '.') dot = true;
-            else any = true;
-            ++i;
-        }
-        if (!any) { i = start; return false; }
-        if (i < n && (d[i] == 'e' || d[i] == 'E')) {
-            size_t epos = i++;
-            if (i < n && (d[i] == '+' || d[i] == '-')) ++i;
-            bool edig = false;
-            while (i < n && is_ascii_digit(d[i])) { edig = true; ++i; }
-            if (!edig) i = epos;
-        }
-        const size_t nlen = i - start;
-        char num_buf[64];
-        if (nlen < sizeof(num_buf)) {
-            std::memcpy(num_buf, d.data() + start, nlen);
-            num_buf[nlen] = '\0';
-            out = std::strtof(num_buf, nullptr);
-        } else {
-            std::string tmp(d.substr(start, nlen));
-            out = std::strtof(tmp.c_str(), nullptr);
-        }
-        return true;
-    };
-    auto read_flag = [&](bool& out) -> bool {
-        skip();
-        if (i >= n || (d[i] != '0' && d[i] != '1')) return false;
-        out = (d[i++] == '1');
-        return true;
-    };
-
-    float cx = 0, cy = 0, sx = 0, sy = 0, px2 = 0, py2 = 0;
-    char cmd = 0, prev_cmd = 0;
-    Subpath cur;
-    auto flush = [&](bool is_closed) {
-        if (cur.pts.size() >= 2) {
-            cur.closed = is_closed;
-            polys.push_back(std::move(cur));
-        }
-        cur.pts.clear();
-        cur.closed = false;
-    };
-
-    while (i < n) {
-        skip();
-        if (i >= n) break;
-        if (is_ascii_alpha(d[i])) {
-            cmd = d[i++];
-        } else if (cmd == 0) {
-            break;
-        }
-        const bool rel = (cmd >= 'a' && cmd <= 'z');
-        const char up = rel ? static_cast<char>(cmd - ('a' - 'A')) : cmd;
-
-        if (up == 'Z') {
-            if (!cur.pts.empty()) flush(true);
-            cx = sx; cy = sy;
-            prev_cmd = up; cmd = 0;
-            continue;
-        }
-        if (up == 'M') {
-            float x = 0, y = 0;
-            if (!read_num(x) || !read_num(y)) break;
-            flush(false);
-            cx = rel ? (cx + x) : x;
-            cy = rel ? (cy + y) : y;
-            sx = cx; sy = cy;
-            cur.pts.emplace_back(cx, cy);
-            cmd = rel ? 'l' : 'L';
-            prev_cmd = 'M';
-        } else if (up == 'L') {
-            float x = 0, y = 0;
-            if (!read_num(x) || !read_num(y)) break;
-            if (cur.pts.empty()) cur.pts.emplace_back(cx, cy);
-            cx = rel ? (cx + x) : x;
-            cy = rel ? (cy + y) : y;
-            cur.pts.emplace_back(cx, cy);
-            prev_cmd = 'L';
-        } else if (up == 'H') {
-            float x = 0;
-            if (!read_num(x)) break;
-            if (cur.pts.empty()) cur.pts.emplace_back(cx, cy);
-            cx = rel ? (cx + x) : x;
-            cur.pts.emplace_back(cx, cy);
-            prev_cmd = 'H';
-        } else if (up == 'V') {
-            float y = 0;
-            if (!read_num(y)) break;
-            if (cur.pts.empty()) cur.pts.emplace_back(cx, cy);
-            cy = rel ? (cy + y) : y;
-            cur.pts.emplace_back(cx, cy);
-            prev_cmd = 'V';
-        } else if (up == 'C') {
-            float x1 = 0, y1 = 0, x2 = 0, y2 = 0, x = 0, y = 0;
-            if (!read_num(x1) || !read_num(y1) || !read_num(x2) || !read_num(y2) || !read_num(x) || !read_num(y)) break;
-            if (cur.pts.empty()) cur.pts.emplace_back(cx, cy);
-            if (rel) { x1 += cx; y1 += cy; x2 += cx; y2 += cy; x += cx; y += cy; }
-            flatten_cubic(cx, cy, x1, y1, x2, y2, x, y, tol_sq, cur.pts);
-            px2 = x2; py2 = y2; cx = x; cy = y;
-            prev_cmd = 'C';
-        } else if (up == 'S') {
-            float x2 = 0, y2 = 0, x = 0, y = 0;
-            if (!read_num(x2) || !read_num(y2) || !read_num(x) || !read_num(y)) break;
-            if (cur.pts.empty()) cur.pts.emplace_back(cx, cy);
-            float x1 = (prev_cmd == 'C' || prev_cmd == 'S') ? (2 * cx - px2) : cx;
-            float y1 = (prev_cmd == 'C' || prev_cmd == 'S') ? (2 * cy - py2) : cy;
-            if (rel) { x2 += cx; y2 += cy; x += cx; y += cy; }
-            flatten_cubic(cx, cy, x1, y1, x2, y2, x, y, tol_sq, cur.pts);
-            px2 = x2; py2 = y2; cx = x; cy = y;
-            prev_cmd = 'S';
-        } else if (up == 'Q') {
-            float x1 = 0, y1 = 0, x = 0, y = 0;
-            if (!read_num(x1) || !read_num(y1) || !read_num(x) || !read_num(y)) break;
-            if (cur.pts.empty()) cur.pts.emplace_back(cx, cy);
-            if (rel) { x1 += cx; y1 += cy; x += cx; y += cy; }
-            flatten_quad(cx, cy, x1, y1, x, y, tol_sq, cur.pts);
-            px2 = x1; py2 = y1; cx = x; cy = y;
-            prev_cmd = 'Q';
-        } else if (up == 'T') {
-            float x = 0, y = 0;
-            if (!read_num(x) || !read_num(y)) break;
-            if (cur.pts.empty()) cur.pts.emplace_back(cx, cy);
-            float x1 = (prev_cmd == 'Q' || prev_cmd == 'T') ? (2 * cx - px2) : cx;
-            float y1 = (prev_cmd == 'Q' || prev_cmd == 'T') ? (2 * cy - py2) : cy;
-            if (rel) { x += cx; y += cy; }
-            flatten_quad(cx, cy, x1, y1, x, y, tol_sq, cur.pts);
-            px2 = x1; py2 = y1; cx = x; cy = y;
-            prev_cmd = 'T';
-        } else if (up == 'A') {
-            float rx = 0, ry = 0, rot = 0, x = 0, y = 0;
-            bool la = false, sw = false;
-            if (!read_num(rx) || !read_num(ry) || !read_num(rot) || !read_flag(la) || !read_flag(sw) || !read_num(x) || !read_num(y)) break;
-            if (cur.pts.empty()) cur.pts.emplace_back(cx, cy);
-            if (rel) { x += cx; y += cy; }
-            flatten_arc(cx, cy, rx, ry, rot, la, sw, x, y, scale, cur.pts);
-            cx = x; cy = y;
-            prev_cmd = 'A';
-        } else {
-            break;
-        }
-    }
-    flush(false);
+    });
 }
 
 Mat2D parse_transform(std::string_view s) {
@@ -1158,11 +645,6 @@ void parse_dasharray(std::string_view v, std::vector<float>& out) {
         }
     }
     if (vals.empty()) return;
-    if (vals.size() & 1u) {
-        size_t orig = vals.size();
-        vals.reserve(orig * 2u);
-        for (size_t i = 0; i < orig; ++i) vals.push_back(vals[i]);
-    }
     out = std::move(vals);
 }
 
@@ -1260,17 +742,21 @@ void apply_svg_style(const Node* node, SvgStyle& st, SvgContext& ctx,
             float o = 1.0f;
             if (!ascii_ieq(v, "inherit") && parse_float(v, o)) st.stroke_opacity = std::clamp(o, 0.0f, 1.0f);
         } else if (ascii_ieq(k, "stroke-linecap")) {
-            if (ascii_ieq(v, "round")) st.line_cap = LineCap::Round;
-            else if (ascii_ieq(v, "square")) st.line_cap = LineCap::Square;
-            else if (ascii_ieq(v, "butt")) st.line_cap = LineCap::Butt;
+            if (ascii_ieq(v, "round")) st.line.cap = LineCap::Round;
+            else if (ascii_ieq(v, "square")) st.line.cap = LineCap::Square;
+            else if (ascii_ieq(v, "butt")) st.line.cap = LineCap::Butt;
         } else if (ascii_ieq(k, "stroke-linejoin")) {
-            if (ascii_ieq(v, "round")) st.round_join = true;
-            else if (ascii_ieq(v, "miter") || ascii_ieq(v, "bevel")) st.round_join = false;
+            if (ascii_ieq(v, "round")) st.line.join = LineJoin::Round;
+            else if (ascii_ieq(v, "bevel")) st.line.join = LineJoin::Bevel;
+            else if (ascii_ieq(v, "miter")) st.line.join = LineJoin::Miter;
+        } else if (ascii_ieq(k, "stroke-miterlimit")) {
+            float lim = 0.0f;
+            if (parse_float(v, lim) && lim >= 1.0f) st.line.miter_limit = lim;
         } else if (ascii_ieq(k, "stroke-dasharray")) {
-            parse_dasharray(v, st.stroke_dasharray);
+            parse_dasharray(v, st.line.dash);
         } else if (ascii_ieq(k, "stroke-dashoffset")) {
             float d = 0.0f;
-            if (!ascii_ieq(v, "inherit") && parse_float(v, d)) st.stroke_dashoffset = d;
+            if (!ascii_ieq(v, "inherit") && parse_float(v, d)) st.line.dash_offset = d;
         } else if (ascii_ieq(k, "clip-path")) {
             if (ascii_ieq(v, "none")) clip_path_id = {};
             else clip_path_id = extract_url_or_ref_id(v);
@@ -1304,7 +790,7 @@ void compute_polys_bbox(const std::vector<Subpath>& polys,
 }
 
 void build_rounded_rect(float x, float y, float rw, float rh, float rx, float ry,
-                        std::vector<Subpath>& polys) {
+                        float scale, std::vector<Subpath>& polys) {
     Subpath sp;
     sp.closed = true;
     if (rx <= 1e-4f || ry <= 1e-4f) {
@@ -1314,10 +800,10 @@ void build_rounded_rect(float x, float y, float rw, float rh, float rx, float ry
     }
     rx = std::min(rx, rw * 0.5f);
     ry = std::min(ry, rh * 0.5f);
-    constexpr int kCorner = 6;
+    const int corner = arc_segments(std::max(rx, ry) * scale, kSvgPi * 0.5f);
     auto add_arc = [&](float cx, float cy, float a0, float a1) {
-        for (int k = 0; k <= kCorner; ++k) {
-            float a = a0 + (a1 - a0) * (static_cast<float>(k) / kCorner);
+        for (int k = 0; k <= corner; ++k) {
+            float a = a0 + (a1 - a0) * (static_cast<float>(k) / static_cast<float>(corner));
             sp.pts.emplace_back(cx + std::cos(a) * rx, cy + std::sin(a) * ry);
         }
     };
@@ -1620,15 +1106,14 @@ void render_svg_rec(const Node* n, const Mat2D& xf, SvgStyle st, SvgContext& ctx
                 float ry = has_ry ? std::max(0.0f, attr_f("ry")) : 0.0f;
                 if (has_rx && !has_ry) ry = rx;
                 else if (has_ry && !has_rx) rx = ry;
-                build_rounded_rect(x, y, rw, rh, rx, ry, polys);
+                build_rounded_rect(x, y, rw, rh, rx, ry, scale, polys);
             }
         } else if (n->tag == "circle" || n->tag == "ellipse") {
             float cx = attr_f("cx"), cy = attr_f("cy");
             float rx = (n->tag == "circle") ? attr_f("r") : attr_f("rx");
             float ry = (n->tag == "circle") ? rx : attr_f("ry");
             if (rx > 0.0f && ry > 0.0f) {
-                float px_r = std::max(rx, ry) * scale;
-                int segs = std::clamp(static_cast<int>(std::ceil(px_r * 1.5f)), 24, 96);
+                const int segs = std::max(8, arc_segments(std::max(rx, ry) * scale, 2.0f * kSvgPi));
                 Subpath sp;
                 sp.closed = true;
                 sp.pts.reserve(static_cast<size_t>(segs));
@@ -1718,11 +1203,10 @@ void render_svg_rec(const Node* n, const Mat2D& xf, SvgStyle st, SvgContext& ctx
                 compute_polys_bbox(polys, bx0, by0, bx1, by1);
             }
 
-            std::vector<Subpath> stroke_src;
-            if (st.has_stroke && st.stroke_w > 0.0f && !st.stroke_dasharray.empty()) {
-                stroke_src = dash_polylines(polys, st.stroke_dasharray, st.stroke_dashoffset);
-                for (auto& sp : stroke_src)
-                    for (auto& pt : sp.pts) pt = m.apply(pt.first, pt.second);
+            std::vector<Subpath> outline;
+            if (st.has_stroke && st.stroke_w > 0.0f) {
+                st.line.width = st.stroke_w;
+                outline = stroke_outline(polys, st.line, m, {0, 0, w, h});
             }
 
             for (auto& sp : polys)
@@ -1737,15 +1221,12 @@ void render_svg_rec(const Node* n, const Mat2D& xf, SvgStyle st, SvgContext& ctx
                 raster_polys(rgba, w, h, polys, st.fill, st.opacity * st.fill_opacity, st.evenodd, fg);
             }
             if (st.has_stroke && st.stroke_w > 0.0f) {
-                float eff_sw = st.stroke_w * std::max(0.25f, scale);
                 ResolvedGradient stroke_g;
                 const ResolvedGradient* sg = nullptr;
                 if (st.stroke_grad && resolve_gradient(st.stroke_grad, m, bx0, by0, bx1, by1, st.current_color, ctx, stroke_g)) {
                     sg = &stroke_g;
                 }
-                const auto& stroke_polys = st.stroke_dasharray.empty() ? polys : stroke_src;
-                stroke_polylines(rgba, w, h, stroke_polys, st.stroke, eff_sw,
-                                 st.opacity * st.stroke_opacity, st.line_cap, st.round_join, sg);
+                raster_polys(rgba, w, h, outline, st.stroke, st.opacity * st.stroke_opacity, false, sg);
             }
         }
     }

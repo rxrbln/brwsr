@@ -4,20 +4,33 @@
 
 #include "gfx/canvas.h"
 #include "core/str.h"
+#include "gfx/blur.h"
 #include "gfx/gl_tex_retire.h"
+#include "gfx/glyph_outline.h"
+#include "gfx/image_sampler.h"
+#include "gfx/layer_ops.h"
+#include "gfx/pixel_ops.h"
 
-#include "abi/utf8.h"
 #include "common/image_png.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstring>
+#include <initializer_list>
+#include <iterator>
 
 namespace brwsr {
 
 namespace {
 
 constexpr float kCanvasPi = 3.14159265358979323846f;
+constexpr float kCurveTolSq = 0.01f; // squared distance in px between a curve and its lines
+constexpr float kMinGlyphPx = 6.0f, kMaxGlyphPx = 128.0f; // sizes the font engine rasterises
+
+bool all_finite(std::initializer_list<float> v) {
+    return std::all_of(v.begin(), v.end(), [](float f) { return std::isfinite(f); });
+}
 
 std::string base64_encode(const uint8_t* data, size_t len) {
     static const char kTab[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -35,40 +48,7 @@ std::string base64_encode(const uint8_t* data, size_t len) {
     return out;
 }
 
-Color lerp_color(Color a, Color b, float t) {
-    t = std::clamp(t, 0.0f, 1.0f);
-    auto mix = [t](uint8_t x, uint8_t y) -> uint8_t {
-        return static_cast<uint8_t>(std::clamp(static_cast<int>(std::round(x + (y - x) * t)), 0, 255));
-    };
-    return {mix(a.r, b.r), mix(a.g, b.g), mix(a.b, b.b), mix(a.a, b.a)};
-}
-
 } // namespace
-
-Color CanvasGradientSpec::sample(float x, float y) const {
-    if (stops.empty()) return Color::clear();
-    if (stops.size() == 1) return stops[0].second;
-    float t = 0.0f;
-    if (type == Type::Linear) {
-        float dx = x1 - x0, dy = y1 - y0;
-        float len2 = dx * dx + dy * dy;
-        t = (len2 > 1e-6f) ? (((x - x0) * dx + (y - y0) * dy) / len2) : 0.0f;
-    } else if (type == Type::Radial) {
-        float dist = std::hypot(x - x1, y - y1);
-        float denom = std::max(1e-4f, r1 - r0);
-        t = (dist - r0) / denom;
-    }
-    t = std::clamp(t, 0.0f, 1.0f);
-    if (t <= stops.front().first) return stops.front().second;
-    if (t >= stops.back().first) return stops.back().second;
-    for (size_t i = 0; i + 1 < stops.size(); ++i) {
-        if (t >= stops[i].first && t <= stops[i + 1].first) {
-            float span = std::max(1e-6f, stops[i + 1].first - stops[i].first);
-            return lerp_color(stops[i].second, stops[i + 1].second, (t - stops[i].first) / span);
-        }
-    }
-    return stops.back().second;
-}
 
 Canvas2D::Canvas2D(std::shared_ptr<Image> backing, int width, int height)
     : _img(backing ? std::move(backing) : std::make_shared<Image>()) {
@@ -97,7 +77,10 @@ void Canvas2D::resize(int width, int height) {
     ++_img->content_version;
     _state = State{};
     _stack.clear();
+    _unsaved = 0;
     _path.clear();
+    _saved_paths.clear();
+    _path_xf.clear();
 }
 
 void Canvas2D::mark_mutated() {
@@ -109,39 +92,46 @@ void Canvas2D::mark_mutated() {
 }
 
 void Canvas2D::save() {
-    if (_stack.size() < 64) _stack.push_back(_state);
+    constexpr size_t kMaxSaved = 1u << 16; // calls beyond are only counted, so restore() stays paired
+    if (_stack.size() < kMaxSaved) _stack.push_back(_state);
+    else ++_unsaved;
 }
 
 void Canvas2D::restore() {
-    if (!_stack.empty()) {
+    if (_unsaved > 0) {
+        --_unsaved;
+    } else if (!_stack.empty()) {
         _state = _stack.back();
         _stack.pop_back();
     }
 }
 
 void Canvas2D::translate(float tx, float ty) {
+    if (!all_finite({tx, ty})) return;
     _state.xf = _state.xf.mul({1, 0, 0, 1, tx, ty});
 }
 
 void Canvas2D::scale(float sx, float sy) {
+    if (!all_finite({sx, sy})) return;
     _state.xf = _state.xf.mul({sx, 0, 0, sy, 0, 0});
 }
 
 void Canvas2D::rotate(float radians) {
+    if (!all_finite({radians})) return;
     float c = std::cos(radians), s = std::sin(radians);
     _state.xf = _state.xf.mul({c, s, -s, c, 0, 0});
 }
 
 void Canvas2D::transform(float a, float b, float c, float d, float e, float f) {
-    _state.xf = _state.xf.mul({a, b, c, d, e, f});
+    if (all_finite({a, b, c, d, e, f})) _state.xf = _state.xf.mul({a, b, c, d, e, f});
 }
 
 void Canvas2D::set_transform(float a, float b, float c, float d, float e, float f) {
-    _state.xf = {a, b, c, d, e, f};
+    if (all_finite({a, b, c, d, e, f})) _state.xf = {a, b, c, d, e, f};
 }
 
 void Canvas2D::reset_transform() {
-    _state.xf = CanvasMat2D{};
+    _state.xf = Affine{};
 }
 
 void Canvas2D::set_global_alpha(float a) {
@@ -149,29 +139,85 @@ void Canvas2D::set_global_alpha(float a) {
 }
 
 void Canvas2D::set_line_width(float w) {
-    if (std::isfinite(w) && w > 0.0f) _state.line_width = w;
+    if (std::isfinite(w) && w > 0.0f) _state.line.width = w;
 }
 
-void Canvas2D::set_font(std::string_view css_font) {
-    _state.font_weight = 400;
-    _state.font_italic = false;
-    _state.font_family = FontFamily::Sans;
-    for (auto tok : split_ws(css_font)) {
-        std::string low = ascii_lower(tok);
-        if (low == "bold" || low == "700" || low == "800" || low == "900") _state.font_weight = 700;
-        else if (low == "italic" || low == "oblique") _state.font_italic = true;
-        else if (low.find("mono") != std::string::npos || low.find("courier") != std::string::npos)
-            _state.font_family = FontFamily::Mono;
-        else if (low.find("serif") != std::string::npos && low.find("sans") == std::string::npos)
-            _state.font_family = FontFamily::Serif;
-        else {
-            float sz = 0.0f;
-            if (low.size() > 2 && low.substr(low.size() - 2) == "px" &&
-                parse_float(std::string_view(low).substr(0, low.size() - 2), sz) && sz > 0.0f) {
-                _state.font_size = std::clamp(sz, 4.0f, 256.0f);
-            }
+void Canvas2D::set_miter_limit(float v) {
+    if (std::isfinite(v) && v > 0.0f) _state.line.miter_limit = v;
+}
+
+void Canvas2D::set_line_dash_offset(float v) {
+    if (std::isfinite(v)) _state.line.dash_offset = v;
+}
+
+void Canvas2D::set_shadow_blur(float v) {
+    if (std::isfinite(v) && v >= 0.0f) _state.shadow_blur = v;
+}
+
+void Canvas2D::set_shadow_offset(float x, float y) {
+    if (std::isfinite(x)) _state.shadow_x = x;
+    if (std::isfinite(y)) _state.shadow_y = y;
+}
+
+bool Canvas2D::set_composite(std::string_view name) {
+    static constexpr std::string_view kNames[] = {
+        "source-over", "source-in", "source-out", "source-atop",
+        "destination-over", "destination-in", "destination-out", "destination-atop",
+        "lighter", "copy", "xor",
+        "multiply", "screen", "overlay", "darken", "lighten", "color-dodge", "color-burn", "hard-light",
+        "soft-light", "difference", "exclusion", "hue", "saturation", "color", "luminosity",
+    };
+    for (size_t i = 0; i < std::size(kNames); ++i) {
+        if (name != kNames[i]) continue;
+        _state.composite = static_cast<CanvasComposite>(i);
+        return true;
+    }
+    return false;
+}
+
+bool Canvas2D::set_font(std::string_view css_font) {
+    int weight = 400;
+    bool italic = false;
+    float size = 0.0f;
+    std::string_view rest = trim_view(css_font);
+    while (size <= 0.0f && !rest.empty()) {
+        const size_t end = std::min(rest.find_first_of(" \t\n\r\f"), rest.size());
+        const std::string tok = ascii_lower(rest.substr(0, end));
+        rest = trim_view(rest.substr(end));
+        float v = 0.0f;
+        if (tok == "italic" || tok == "oblique") italic = true;
+        else if (tok == "bold" || tok == "bolder") weight = 700;
+        else if (tok == "lighter") weight = 300;
+        else if (parse_float(tok, v) && v > 0.0f) {
+            const std::string_view unit = std::string_view(tok).substr(std::min(tok.find_first_not_of("+-.0123456789"), tok.size()));
+            const std::string_view u = unit.substr(0, std::min(unit.find('/'), unit.size()));
+            if (u.empty()) weight = std::clamp(static_cast<int>(v), 1, 1000);
+            else if (u == "px") size = v;
+            else if (u == "pt") size = v * 4.0f / 3.0f;
+            else if (u == "em") size = v * 10.0f; // relative to the default of 10px
+            else if (u == "rem") size = v * 16.0f;
+            else if (u == "%") size = v * 0.1f;
         }
     }
+    if (!(size > 0.0f) || !std::isfinite(size)) return false;
+
+    FontFamily family = FontFamily::Sans;
+    std::string list = ascii_lower(rest);
+    for (size_t at = 0; at < list.size();) {
+        const size_t end = std::min(list.find(',', at), list.size());
+        const std::string_view name = std::string_view(list).substr(at, end - at);
+        auto has = [&](std::string_view s) { return name.find(s) != std::string_view::npos; };
+        at = end + 1;
+        if (has("mono") || has("courier") || has("consolas") || has("menlo")) family = FontFamily::Mono;
+        else if ((has("serif") && !has("sans")) || has("times") || has("georgia")) family = FontFamily::Serif;
+        else if (!has("sans") && !has("arial") && !has("helvetica") && !has("system-ui")) continue;
+        break;
+    }
+    _state.font_size = std::min(size, 1e5f);
+    _state.font_weight = weight;
+    _state.font_italic = italic;
+    _state.font_family = family;
+    return true;
 }
 
 void Canvas2D::set_text_align(std::string_view align) { _state.text_align = ascii_lower(align); }
@@ -199,391 +245,426 @@ inline void blend_px_ptr(uint8_t* dst, Color c, uint8_t cov, uint32_t ga_u8) {
     dst[3] = static_cast<uint8_t>(std::min<uint32_t>(255u, out_a));
 }
 
-#ifdef BRWSR_KRNL
-std::vector<std::pair<float, int>> g_poly_xs;
-std::vector<uint8_t> g_poly_cov_row;
-#else
-thread_local std::vector<std::pair<float, int>> g_poly_xs;
-thread_local std::vector<uint8_t> g_poly_cov_row;
-#endif
+// Premultiplied `s` over the straight pixel `d`.
+inline void over_straight_px(uint8_t* d, const uint8_t* s, uint32_t cov) {
+    if (cov == 0 || s[3] == 0) return;
+    if (d[3] == 255) { over_premul_px(d, s, cov); return; }
+    const uint32_t sa = div255_round(s[3] * cov);
+    const uint32_t back = static_cast<uint32_t>(d[3]) * (255u - sa); // / 255
+    const uint32_t oa = sa * 255u + back;                           // / 255
+    if (oa == 0) return;
+    for (int k = 0; k < 3; ++k)
+        d[k] = static_cast<uint8_t>(std::min<uint32_t>(255u, (s[k] * cov * 255u + d[k] * back + oa / 2u) / oa));
+    d[3] = static_cast<uint8_t>((oa + 127u) / 255u);
+}
+
+bool covers_whole_clip(CanvasComposite op) {
+    return op == CanvasComposite::SourceIn || op == CanvasComposite::SourceOut || op == CanvasComposite::Copy ||
+           op == CanvasComposite::DestinationIn || op == CanvasComposite::DestinationAtop;
+}
+
+// Porter-Duff operators on a row of straight pixels. `mask` limits the change to the clip, or is null.
+void porter_duff_row(uint8_t* d, const uint8_t* s, const uint8_t* cov, const uint8_t* mask, int n, CanvasComposite op) {
+    constexpr float k255 = 1.0f / 255.0f;
+    for (int i = 0; i < n; ++i, d += 4, s += 4) {
+        const float c = cov[i] * k255, m = mask ? mask[i] * k255 : 1.0f;
+        if (m <= 0.0f) continue;
+        const float sa = s[3] * k255 * c, da = d[3] * k255;
+        float fs = 0.0f, fd = 0.0f;
+        switch (op) {
+        case CanvasComposite::SourceIn:        fs = da; break;
+        case CanvasComposite::SourceOut:       fs = 1.0f - da; break;
+        case CanvasComposite::SourceAtop:      fs = da; fd = 1.0f - sa; break;
+        case CanvasComposite::DestinationOver: fs = 1.0f - da; fd = 1.0f; break;
+        case CanvasComposite::DestinationIn:   fd = sa; break;
+        case CanvasComposite::DestinationOut:  fd = 1.0f - sa; break;
+        case CanvasComposite::DestinationAtop: fs = 1.0f - da; fd = sa; break;
+        case CanvasComposite::Xor:             fs = 1.0f - da; fd = 1.0f - sa; break;
+        default:                               fs = 1.0f; break; // copy
+        }
+        fd = 1.0f + (fd - 1.0f) * m;
+        const float a = sa * fs * m + da * fd;
+        if (a < 0.5f * k255) { std::memset(d, 0, 4); continue; }
+        for (int k = 0; k < 3; ++k) d[k] = clamp_u8((s[k] * c * fs * m + d[k] * da * fd) / a);
+        d[3] = clamp_u8(a * 255.0f);
+    }
+}
+
+// Coverage of an axis-aligned rectangle with fractional edges.
+void rect_rows(float x0, float y0, float x1, float y1, const PixelRect& clip, const CoverageRow& row) {
+    auto px = [](float v) { return static_cast<int>(std::clamp(v, -1e8f, 1e8f)); };
+    const PixelRect r = clip.intersect({px(std::floor(x0)), px(std::floor(y0)), px(std::ceil(x1)), px(std::ceil(y1))});
+    if (r.empty()) return;
+    auto share = [](int p, float a, float b) {
+        return std::clamp(std::min(static_cast<float>(p) + 1.0f, b) - std::max(static_cast<float>(p), a), 0.0f, 1.0f);
+    };
+    std::vector<uint8_t> full(static_cast<size_t>(r.x1 - r.x0)), part(full.size());
+    for (int x = r.x0; x < r.x1; ++x) full[static_cast<size_t>(x - r.x0)] = clamp_u8(share(x, x0, x1) * 255.0f);
+    for (int y = r.y0; y < r.y1; ++y) {
+        const float v = share(y, y0, y1);
+        if (v >= 1.0f) { row(y, r.x0, r.x1, full.data()); continue; }
+        for (size_t i = 0; i < part.size(); ++i) part[i] = clamp_u8(static_cast<float>(full[i]) * v);
+        row(y, r.x0, r.x1, part.data());
+    }
+}
+
+bool axis_aligned(const Affine& m) { return std::fabs(m.b) < 1e-6f && std::fabs(m.c) < 1e-6f; }
+
+// Edges of the box of a rectangle under an axis-aligned transform: x0, y0, x1, y1.
+std::array<float, 4> map_rect(const Affine& m, float x, float y, float w, float h) {
+    const auto p = m.apply(x, y), q = m.apply(x + w, y + h);
+    return {std::min(p.first, q.first), std::min(p.second, q.second), std::max(p.first, q.first), std::max(p.second, q.second)};
+}
+
+Subpath rect_path(float x, float y, float w, float h) {
+    Subpath sp;
+    sp.closed = true;
+    sp.pts = {{x, y}, {x + w, y}, {x + w, y + h}, {x, y + h}};
+    return sp;
+}
+
+void transform_paths(std::vector<Subpath>& polys, const Affine& m) {
+    for (auto& sp : polys)
+        for (auto& p : sp.pts) p = m.apply(p.first, p.second);
+}
 
 } // namespace
 
-void Canvas2D::blend_px(int x, int y, Color c, uint8_t cov) {
-    if (!_img || x < 0 || y < 0 || x >= _img->width || y >= _img->height || cov == 0) return;
-    const uint32_t ga_u8 = static_cast<uint32_t>(std::round(_state.global_alpha * 255.0f));
-    uint8_t* dst = _img->rgba.data() + (static_cast<size_t>(y) * _img->width + static_cast<size_t>(x)) * 4;
-    blend_px_ptr(dst, c, cov, ga_u8);
-}
+// Colours of a style as rows of premultiplied pixels.
+struct Canvas2D::PaintSource {
+    enum class Kind : uint8_t { Nothing, Solid, Gradient, Image };
+    Kind kind = Kind::Solid;
+    Color color;
+    const CanvasShader* shader = nullptr;
+    GradientRamp ramp;
+    ImageSampler sampler;
+    Affine inv; // from canvas pixels to the gradient or image
 
-void Canvas2D::fill_polys(const std::vector<Subpath>& polys, Color solid, const CanvasGradientSpec& grad, bool evenodd) {
-    if (!_img || polys.empty()) return;
-    const uint32_t ga_u8 = static_cast<uint32_t>(std::round(_state.global_alpha * 255.0f));
-    if (ga_u8 == 0) return;
-    const bool use_grad = (grad.type != CanvasGradientSpec::Type::None);
-    const uint32_t solid_eff_a = use_grad ? 0u : ((static_cast<uint32_t>(solid.a) * ga_u8 + 127u) / 255u);
-    if (!use_grad && solid_eff_a == 0) return;
+    explicit PaintSource(Color c) : color(c) { if (c.a == 0) kind = Kind::Nothing; }
 
-    const int w = _img->width, h = _img->height;
-    float min_y = static_cast<float>(h), max_y = 0.0f;
-    for (const auto& sp : polys) {
-        for (const auto& pt : sp.pts) {
-            min_y = std::min(min_y, pt.second);
-            max_y = std::max(max_y, pt.second);
+    PaintSource(const Style& st, const Affine& xf, bool smoothing) : PaintSource(st.color) {
+        if (!st.shader) return;
+        shader = st.shader.get();
+        kind = Kind::Nothing;
+        const CanvasShader& sh = *shader;
+        if (sh.type == CanvasShader::Type::Pattern) {
+            if (!sh.image || !sh.image->valid() || !xf.mul(sh.pattern_xf).invert(inv)) return;
+            set_image(*sh.image, smoothing);
+            sampler.set_edges(sh.repeat_x ? ImageSampler::Edge::Repeat : ImageSampler::Edge::Transparent,
+                              sh.repeat_y ? ImageSampler::Edge::Repeat : ImageSampler::Edge::Transparent);
+            return;
         }
+        if (sh.stops.empty() || !xf.invert(inv)) return;
+        float len = 512.0f; // conic
+        if (sh.type == CanvasShader::Type::Linear) len = std::hypot(sh.x1 - sh.x0, sh.y1 - sh.y0);
+        else if (sh.type == CanvasShader::Type::Radial) len = std::hypot(sh.x1 - sh.x0, sh.y1 - sh.y0) + std::fabs(sh.r1 - sh.r0);
+        if (!(len > 0.0f)) return;
+        ramp = GradientRamp(sh.stops, GradientRamp::Spread::Pad, len * xf.max_scale());
+        kind = Kind::Gradient;
     }
-    int y0 = std::max(0, static_cast<int>(std::floor(min_y)));
-    int y1 = std::min(h - 1, static_cast<int>(std::ceil(max_y)));
-    if (y0 > y1) return;
 
-    auto& xs = g_poly_xs;
-    auto& cov_row = g_poly_cov_row;
-    if (cov_row.size() < static_cast<size_t>(w)) cov_row.resize(static_cast<size_t>(w), 0);
+    void set_image(const Image& img, bool smoothing) {
+        sampler = ImageSampler(img, smoothing ? inv.max_scale() : 1.0);
+        sampler.set_nearest(!smoothing);
+        kind = sampler.valid() ? Kind::Image : Kind::Nothing;
+    }
 
-    const uint8_t opaque_px[4] = {solid.r, solid.g, solid.b, 255};
-    uint32_t opaque_word = 0;
-    std::memcpy(&opaque_word, opaque_px, 4);
-    const uint32_t solid_inv_a = 255u - solid_eff_a;
-
-    for (int y = y0; y <= y1; ++y) {
-        int row_x0 = w;
-        int row_x1 = 0;
-        constexpr int kSS = 4;
-        for (int sy = 0; sy < kSS; ++sy) {
-            float sample_y = static_cast<float>(y) + (static_cast<float>(sy) + 0.5f) / kSS;
-            xs.clear();
-            for (const auto& sp : polys) {
-                if (sp.pts.size() < 2) continue;
-                size_t n = sp.pts.size();
-                for (size_t i = 0; i < n; ++i) {
-                    const auto& p0 = sp.pts[i];
-                    const auto& p1 = sp.pts[(i + 1) % n];
-                    if ((p0.second <= sample_y && p1.second > sample_y) ||
-                        (p1.second <= sample_y && p0.second > sample_y)) {
-                        float t = (sample_y - p0.second) / (p1.second - p0.second);
-                        float ix = p0.first + t * (p1.first - p0.first);
-                        xs.emplace_back(ix, (p1.second > p0.second) ? 1 : -1);
-                    }
-                }
-            }
-            if (xs.size() < 2) continue;
-            std::sort(xs.begin(), xs.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
-            if (evenodd) {
-                for (size_t i = 0; i + 1 < xs.size(); i += 2) {
-                    int x0 = std::max(0, static_cast<int>(std::floor(xs[i].first)));
-                    int x1 = std::min(w, static_cast<int>(std::ceil(xs[i + 1].first)));
-                    if (x0 < x1) {
-                        if (x0 < row_x0) row_x0 = x0;
-                        if (x1 > row_x1) row_x1 = x1;
-                        for (int x = x0; x < x1; ++x) cov_row[static_cast<size_t>(x)] += (255 / kSS);
-                    }
-                }
-            } else {
-                int wind = 0;
-                for (size_t i = 0; i + 1 < xs.size(); ++i) {
-                    wind += xs[i].second;
-                    if (wind != 0) {
-                        int x0 = std::max(0, static_cast<int>(std::floor(xs[i].first)));
-                        int x1 = std::min(w, static_cast<int>(std::ceil(xs[i + 1].first)));
-                        if (x0 < x1) {
-                            if (x0 < row_x0) row_x0 = x0;
-                            if (x1 > row_x1) row_x1 = x1;
-                            for (int x = x0; x < x1; ++x) cov_row[static_cast<size_t>(x)] += (255 / kSS);
-                        }
-                    }
-                }
-            }
-        }
-        if (row_x0 >= row_x1) continue;
-        uint8_t* row_dst = _img->rgba.data() + static_cast<size_t>(y) * static_cast<size_t>(w) * 4u;
-        if (!use_grad) {
-            int x = row_x0;
-            while (x < row_x1) {
-                uint8_t cv = cov_row[static_cast<size_t>(x)];
-                if (cv == 0) { ++x; continue; }
-                if (cv >= 252) {
-                    int start = x;
-                    while (x < row_x1 && cov_row[static_cast<size_t>(x)] >= 252) ++x;
-                    const int span = x - start;
-                    uint8_t* dst = row_dst + static_cast<size_t>(start) * 4u;
-                    if (solid_eff_a >= 255u) {
-                        int i = 0;
-                        for (; i + 4 <= span; i += 4, dst += 16) {
-                            std::memcpy(dst + 0,  &opaque_word, 4);
-                            std::memcpy(dst + 4,  &opaque_word, 4);
-                            std::memcpy(dst + 8,  &opaque_word, 4);
-                            std::memcpy(dst + 12, &opaque_word, 4);
-                        }
-                        for (; i < span; ++i, dst += 4) std::memcpy(dst, &opaque_word, 4);
-                    } else {
-                        for (int i = 0; i < span; ++i, dst += 4) {
-                            uint32_t da = dst[3];
-                            uint32_t out_a = solid_eff_a + (da * solid_inv_a + 127u) / 255u;
-                            if (out_a == 0) continue;
-                            uint32_t da_inv = da * solid_inv_a;
-                            uint32_t half_a = out_a >> 1;
-                            dst[0] = static_cast<uint8_t>(std::min<uint32_t>(255u, (solid.r * solid_eff_a + (dst[0] * da_inv + 127u) / 255u + half_a) / out_a));
-                            dst[1] = static_cast<uint8_t>(std::min<uint32_t>(255u, (solid.g * solid_eff_a + (dst[1] * da_inv + 127u) / 255u + half_a) / out_a));
-                            dst[2] = static_cast<uint8_t>(std::min<uint32_t>(255u, (solid.b * solid_eff_a + (dst[2] * da_inv + 127u) / 255u + half_a) / out_a));
-                            dst[3] = static_cast<uint8_t>(std::min<uint32_t>(255u, out_a));
-                        }
-                    }
-                } else {
-                    blend_px_ptr(row_dst + static_cast<size_t>(x) * 4u, solid, cv, ga_u8);
-                    ++x;
-                }
+    void row(int y, int x0, int n, uint8_t* out) const {
+        const double px = x0 + 0.5, py = y + 0.5;
+        const double u = inv.a * px + inv.c * py + inv.e, v = inv.b * px + inv.d * py + inv.f;
+        if (kind == Kind::Image) {
+            sampler.row(u, v, inv.a, inv.b, n, out);
+        } else if (kind == Kind::Gradient) {
+            for (int i = 0; i < n; ++i, out += 4) {
+                float t = 0.0f;
+                if (position(u + i * static_cast<double>(inv.a), v + i * static_cast<double>(inv.b), t)) std::memcpy(out, ramp.at(t), 4);
+                else std::memset(out, 0, 4);
             }
         } else {
-            const float fy = static_cast<float>(y) + 0.5f;
-            for (int x = row_x0; x < row_x1; ++x) {
-                uint8_t cv = cov_row[static_cast<size_t>(x)];
-                if (cv == 0) continue;
-                if (cv >= 252) cv = 255;
-                Color col = grad.sample(static_cast<float>(x) + 0.5f, fy);
-                blend_px_ptr(row_dst + static_cast<size_t>(x) * 4u, col, cv, ga_u8);
-            }
+            const uint8_t straight[4] = {color.r, color.g, color.b, color.a};
+            uint8_t c[4];
+            premultiply_px(straight, c);
+            for (int i = 0; i < n; ++i) std::memcpy(out + static_cast<size_t>(i) * 4u, c, 4);
         }
-        std::memset(cov_row.data() + row_x0, 0, static_cast<size_t>(row_x1 - row_x0));
     }
+
+private:
+    bool position(double x, double y, float& t) const {
+        const CanvasShader& g = *shader;
+        const double dx = static_cast<double>(g.x1) - g.x0, dy = static_cast<double>(g.y1) - g.y0;
+        x -= g.x0;
+        y -= g.y0;
+        if (g.type == CanvasShader::Type::Linear) {
+            t = static_cast<float>((x * dx + y * dy) / (dx * dx + dy * dy));
+            return true;
+        }
+        if (g.type == CanvasShader::Type::Conic) {
+            const double turn = (std::atan2(y, x) - g.r0) / (2.0 * static_cast<double>(kCanvasPi));
+            t = static_cast<float>(turn - std::floor(turn));
+            return true;
+        }
+        // Largest circle between the two that passes through the point and has a radius of at least 0.
+        const double dr = static_cast<double>(g.r1) - g.r0;
+        const double a = dx * dx + dy * dy - dr * dr, b = x * dx + y * dy + g.r0 * dr, c = x * x + y * y - static_cast<double>(g.r0) * g.r0;
+        double roots[2];
+        int n = 0;
+        if (std::fabs(a) < 1e-9) {
+            if (std::fabs(b) < 1e-12) return false;
+            roots[n++] = c / (2.0 * b);
+        } else {
+            const double disc = b * b - a * c;
+            if (disc < 0.0) return false;
+            const double s = std::sqrt(disc);
+            roots[n++] = std::max((b + s) / a, (b - s) / a);
+            roots[n++] = std::min((b + s) / a, (b - s) / a);
+        }
+        for (int i = 0; i < n; ++i) {
+            if (g.r0 + roots[i] * dr < 0.0) continue;
+            t = static_cast<float>(roots[i]);
+            return true;
+        }
+        return false;
+    }
+};
+
+PixelRect Canvas2D::clip_box() const {
+    const PixelRect all{0, 0, _img->width, _img->height};
+    return _state.clip ? all.intersect(_state.clip->box) : all;
+}
+
+void Canvas2D::composite(const Shape& shape, const PixelRect& area, const PaintSource& src, uint32_t alpha, CanvasComposite op) {
+    if (area.empty()) return;
+    const ClipMask* clip = _state.clip.get();
+    const size_t width = static_cast<size_t>(area.x1 - area.x0);
+    const bool solid = src.kind == PaintSource::Kind::Solid;
+    const uint8_t word_px[4] = {src.color.r, src.color.g, src.color.b, 255};
+    const bool erase = op == CanvasComposite::DestinationOut;
+    std::vector<uint8_t> line(solid && op == CanvasComposite::SourceOver ? 0u : width * 4u), cov2(width), back;
+    auto dst = [&](int x, int y) {
+        return _img->rgba.data() + (static_cast<size_t>(y) * static_cast<size_t>(_img->width) + static_cast<size_t>(x)) * 4u;
+    };
+    auto mask_at = [&](int x, int y) -> const uint8_t* {
+        const uint8_t* m = clip ? clip->row(y) : nullptr;
+        return m ? m + (x - clip->box.x0) : nullptr;
+    };
+
+    if (covers_whole_clip(op)) {
+        // Pixels outside the shape change too, as if it was transparent there.
+        int next = area.y0;
+        auto full_row = [&](int y, int x0, int x1, const uint8_t* cov) {
+            std::fill(cov2.begin(), cov2.end(), uint8_t{0});
+            if (x1 > x0) {
+                src.row(y, x0, x1 - x0, line.data() + static_cast<size_t>(x0 - area.x0) * 4u);
+                for (int x = x0; x < x1; ++x) cov2[static_cast<size_t>(x - area.x0)] = div255_round(cov[x - x0] * alpha);
+            }
+            porter_duff_row(dst(area.x0, y), line.data(), cov2.data(), mask_at(area.x0, y), static_cast<int>(width), op);
+        };
+        shape(area, [&](int y, int x0, int x1, const uint8_t* cov) {
+            for (; next < y; ++next) full_row(next, 0, 0, nullptr);
+            full_row(y, x0, x1, cov);
+            next = y + 1;
+        });
+        for (; next < area.y1; ++next) full_row(next, 0, 0, nullptr);
+        return;
+    }
+
+    shape(area, [&](int y, int x0, int x1, const uint8_t* cov) {
+        const int n = x1 - x0;
+        if (const uint8_t* m = mask_at(x0, y)) {
+            for (int i = 0; i < n; ++i) cov2[static_cast<size_t>(i)] = div255_round(static_cast<uint32_t>(cov[i]) * m[i]);
+            cov = cov2.data();
+        }
+        uint8_t* d = dst(x0, y);
+        if (solid && (op == CanvasComposite::SourceOver || erase)) {
+            const bool full = src.color.a == 255 && alpha == 255;
+            const uint8_t* fill = erase ? nullptr : word_px;
+            for (int i = 0; i < n;) {
+                if (full && cov[i] == 255) {
+                    int e = i + 1;
+                    while (e < n && cov[e] == 255) ++e;
+                    if (!fill) std::memset(d + static_cast<size_t>(i) * 4u, 0, static_cast<size_t>(e - i) * 4u);
+                    else for (int k = i; k < e; ++k) std::memcpy(d + static_cast<size_t>(k) * 4u, fill, 4);
+                    i = e;
+                    continue;
+                }
+                uint8_t* p = d + static_cast<size_t>(i) * 4u;
+                if (fill) blend_px_ptr(p, src.color, cov[i], alpha);
+                else if (cov[i]) p[3] = div255_round(p[3] * (255u - div255_round(div255_round(src.color.a * alpha) * cov[i])));
+                ++i;
+            }
+            return;
+        }
+        src.row(y, x0, n, line.data());
+        if (op == CanvasComposite::SourceOver) {
+            for (int i = 0; i < n; ++i)
+                over_straight_px(d + static_cast<size_t>(i) * 4u, line.data() + static_cast<size_t>(i) * 4u, div255_round(cov[i] * alpha));
+            return;
+        }
+        for (int i = 0; i < n; ++i) cov2[static_cast<size_t>(i)] = div255_round(cov[i] * alpha);
+        if (op < CanvasComposite::Multiply && op != CanvasComposite::Lighter) {
+            porter_duff_row(d, line.data(), cov2.data(), nullptr, n, op);
+            return;
+        }
+        const BlendMode mode = op == CanvasComposite::Lighter ? BlendMode::PlusLighter
+            : static_cast<BlendMode>(static_cast<int>(BlendMode::Multiply) + static_cast<int>(op) - static_cast<int>(CanvasComposite::Multiply));
+        back.resize(static_cast<size_t>(n) * 4u);
+        for (int i = 0; i < n; ++i) premultiply_px(d + static_cast<size_t>(i) * 4u, back.data() + static_cast<size_t>(i) * 4u);
+        blend_row(back.data(), line.data(), cov2.data(), n, mode);
+        for (int i = 0; i < n; ++i) {
+            if (!cov2[static_cast<size_t>(i)]) continue;
+            const uint8_t* b = back.data() + static_cast<size_t>(i) * 4u;
+            uint8_t* p = d + static_cast<size_t>(i) * 4u;
+            for (int k = 0; k < 3; ++k) p[k] = b[3] ? static_cast<uint8_t>(std::min(255u, (b[k] * 255u + b[3] / 2u) / b[3])) : uint8_t{0};
+            p[3] = b[3];
+        }
+    });
+}
+
+void Canvas2D::paint(const Shape& shape, const PixelRect& bounds, const PaintSource& src) {
+    if (!_img || !_img->valid() || src.kind == PaintSource::Kind::Nothing) return;
+    const PixelRect box = clip_box();
+    const uint32_t alpha = clamp_u8(_state.global_alpha * 255.0f);
+    const CanvasComposite op = _state.composite;
+    if (box.empty()) return;
+
+    if (_state.shadow_color.a && (_state.shadow_blur > 0.0f || _state.shadow_x != 0.0f || _state.shadow_y != 0.0f)) {
+        const float sigma = _state.shadow_blur * 0.5f;
+        auto whole = [](float v) { return static_cast<int>(std::round(std::clamp(v, -1e8f, 1e8f))); };
+        const int dx = whole(_state.shadow_x), dy = whole(_state.shadow_y);
+        // Parts of the shape around the visible area reach into it, but not from arbitrarily far away.
+        constexpr int64_t kMaxShadowPixels = int64_t{1} << 26;
+        int m = std::min(blur_margin(sigma), std::max(_img->width, _img->height));
+        while (m > 0 && (static_cast<int64_t>(box.x1) - box.x0 + m * 2) * (static_cast<int64_t>(box.y1) - box.y0 + m * 2) > kMaxShadowPixels) m /= 2;
+        const PixelRect need{box.x0 - dx - m, box.y0 - dy - m, box.x1 - dx + m, box.y1 - dy + m};
+        const PixelRect r = need.intersect({bounds.x0 - m, bounds.y0 - m, bounds.x1 + m, bounds.y1 + m});
+        if (!r.empty()) {
+            const int rw = r.x1 - r.x0, rh = r.y1 - r.y0;
+            std::vector<uint8_t> a(static_cast<size_t>(rw) * static_cast<size_t>(rh)), line(static_cast<size_t>(rw) * 4u);
+            shape(r, [&](int y, int x0, int x1, const uint8_t* cov) {
+                uint8_t* o = a.data() + static_cast<size_t>(y - r.y0) * static_cast<size_t>(rw) + (x0 - r.x0);
+                src.row(y, x0, x1 - x0, line.data());
+                for (int i = 0; i < x1 - x0; ++i) o[i] = div255_round(static_cast<uint32_t>(cov[i]) * line[static_cast<size_t>(i) * 4u + 3u]);
+            });
+            gaussian_blur(a.data(), rw, rh, 1, sigma, sigma);
+            const Shape blurred = [&](const PixelRect& area, const CoverageRow& row) {
+                for (int y = area.y0; y < area.y1; ++y)
+                    row(y, area.x0, area.x1, a.data() + static_cast<size_t>(y - dy - r.y0) * static_cast<size_t>(rw) + (area.x0 - dx - r.x0));
+            };
+            const PixelRect at = box.intersect({r.x0 + dx, r.y0 + dy, r.x1 + dx, r.y1 + dy});
+            if (!covers_whole_clip(op)) composite(blurred, at, PaintSource(_state.shadow_color), alpha, op);
+            else if (op != CanvasComposite::Copy)
+                composite([&](const PixelRect& area, const CoverageRow& row) { if (!at.empty()) blurred(area.intersect(at), row); },
+                          box, PaintSource(_state.shadow_color), alpha, op);
+        }
+    }
+    composite(shape, covers_whole_clip(op) ? box : box.intersect(bounds), src, alpha, op);
     mark_mutated();
 }
 
-void Canvas2D::stroke_polys(const std::vector<Subpath>& polys, Color solid, const CanvasGradientSpec& grad) {
-    if (!_img || polys.empty()) return;
-    float scale = std::sqrt(std::fabs(_state.xf.a * _state.xf.d - _state.xf.b * _state.xf.c));
-    float hw = std::max(0.5f, _state.line_width * std::max(0.25f, scale) * 0.5f);
-    std::vector<Subpath> quads;
-    for (const auto& sp : polys) {
-        if (sp.pts.size() < 2) continue;
-        size_t segs = sp.closed ? sp.pts.size() : (sp.pts.size() - 1);
-        for (size_t i = 0; i < segs; ++i) {
-            const auto& p0 = sp.pts[i];
-            const auto& p1 = sp.pts[(i + 1) % sp.pts.size()];
-            float dx = p1.first - p0.first, dy = p1.second - p0.second;
-            float len = std::hypot(dx, dy);
-            if (len < 1e-4f) continue;
-            float nx = -dy / len * hw, ny = dx / len * hw;
-            Subpath q;
-            q.closed = true;
-            q.pts = {
-                {p0.first + nx, p0.second + ny},
-                {p1.first + nx, p1.second + ny},
-                {p1.first - nx, p1.second - ny},
-                {p0.first - nx, p0.second - ny}
-            };
-            quads.push_back(std::move(q));
-        }
-    }
-    fill_polys(quads, solid, grad, false);
+void Canvas2D::fill_polys(const std::vector<Subpath>& polys, const Style& style, bool evenodd) {
+    paint([&](const PixelRect& area, const CoverageRow& row) { fill_path(polys, evenodd, area, row); },
+          path_bounds(polys), PaintSource(style, _state.xf, _state.smoothing));
+}
+
+std::vector<Subpath> Canvas2D::outline(const std::vector<Subpath>& polys) const {
+    return stroke_outline(polys, _state.line, _state.xf, {-1, -1, _img->width + 1, _img->height + 1});
 }
 
 void Canvas2D::clear_rect(float x, float y, float w, float h) {
-    if (!_img || w <= 0 || h <= 0) return;
-    auto p0 = _state.xf.apply(x, y);
-    auto p1 = _state.xf.apply(x + w, y + h);
-    int x0 = std::max(0, static_cast<int>(std::floor(std::min(p0.first, p1.first))));
-    int y0 = std::max(0, static_cast<int>(std::floor(std::min(p0.second, p1.second))));
-    int x1 = std::min(_img->width, static_cast<int>(std::ceil(std::max(p0.first, p1.first))));
-    int y1 = std::min(_img->height, static_cast<int>(std::ceil(std::max(p0.second, p1.second))));
-    for (int py = y0; py < y1; ++py) {
-        if (x1 > x0) {
-            std::memset(_img->rgba.data() + (static_cast<size_t>(py) * _img->width + static_cast<size_t>(x0)) * 4,
-                        0, static_cast<size_t>(x1 - x0) * 4);
-        }
+    if (!_img || !_img->valid() || !all_finite({x, y, w, h}) || w == 0.0f || h == 0.0f) return;
+    const PaintSource opaque(Color::black());
+    if (axis_aligned(_state.xf)) {
+        const auto r = map_rect(_state.xf, x, y, w, h);
+        composite([&](const PixelRect& area, const CoverageRow& row) { rect_rows(r[0], r[1], r[2], r[3], area, row); },
+                  clip_box(), opaque, 255u, CanvasComposite::DestinationOut);
+    } else {
+        std::vector<Subpath> polys{rect_path(x, y, w, h)};
+        transform_paths(polys, _state.xf);
+        composite([&](const PixelRect& area, const CoverageRow& row) { fill_path(polys, false, area, row); },
+                  clip_box(), opaque, 255u, CanvasComposite::DestinationOut);
     }
     mark_mutated();
 }
 
 void Canvas2D::fill_rect(float x, float y, float w, float h) {
-    if (!_img || w == 0 || h == 0) return;
-    // Fast axis-aligned path (pure translate/scale): skips 4x polygon scanline rasterizer
-    if (std::fabs(_state.xf.b) < 1e-6f && std::fabs(_state.xf.c) < 1e-6f) {
-        auto p0 = _state.xf.apply(x, y);
-        auto p1 = _state.xf.apply(x + w, y + h);
-        float rx0 = std::min(p0.first, p1.first);
-        float rx1 = std::max(p0.first, p1.first);
-        float ry0 = std::min(p0.second, p1.second);
-        float ry1 = std::max(p0.second, p1.second);
-        if (!std::isfinite(rx0) || !std::isfinite(rx1) || !std::isfinite(ry0) || !std::isfinite(ry1)) return;
-        const int cw = _img->width, ch = _img->height;
-        int x0 = std::max(0, static_cast<int>(std::floor(rx0)));
-        int y0 = std::max(0, static_cast<int>(std::floor(ry0)));
-        int x1 = std::min(cw, static_cast<int>(std::ceil(rx1)));
-        int y1 = std::min(ch, static_cast<int>(std::ceil(ry1)));
-        if (x0 >= x1 || y0 >= y1) return;
-
-        const bool use_grad = (_state.fill_grad.type != CanvasGradientSpec::Type::None);
-        const int ix0 = std::clamp(static_cast<int>(std::ceil(rx0)), x0, x1);
-        const int ix1 = std::clamp(static_cast<int>(std::floor(rx1)), ix0, x1);
-        const int iy0 = std::clamp(static_cast<int>(std::ceil(ry0)), y0, y1);
-        const int iy1 = std::clamp(static_cast<int>(std::floor(ry1)), iy0, y1);
-
-        if (!use_grad) {
-            const Color col = _state.fill_color;
-            const uint32_t eff_a = static_cast<uint32_t>(std::round(static_cast<float>(col.a) * _state.global_alpha));
-            if (eff_a == 0) return;
-
-            auto fill_edge_row = [&](int py, float cy_cov) {
-                if (cy_cov <= 0.0f) return;
-                for (int px = x0; px < x1; ++px) {
-                    float cx_cov = std::min(static_cast<float>(px + 1), rx1) - std::max(static_cast<float>(px), rx0);
-                    if (cx_cov <= 0.0f) continue;
-                    uint8_t cv = static_cast<uint8_t>(std::clamp(static_cast<int>(std::round(cx_cov * cy_cov * 255.0f)), 0, 255));
-                    if (cv) blend_px(px, py, col, cv);
-                }
-            };
-
-            for (int py = y0; py < iy0; ++py) {
-                fill_edge_row(py, std::min(static_cast<float>(py + 1), ry1) - std::max(static_cast<float>(py), ry0));
-            }
-            const uint8_t opaque_px[4] = {col.r, col.g, col.b, 255};
-            uint32_t opaque_word = 0;
-            std::memcpy(&opaque_word, opaque_px, 4);
-            for (int py = iy0; py < iy1; ++py) {
-                for (int px = x0; px < ix0; ++px) {
-                    float cx_cov = std::min(static_cast<float>(px + 1), rx1) - std::max(static_cast<float>(px), rx0);
-                    uint8_t cv = static_cast<uint8_t>(std::clamp(static_cast<int>(std::round(cx_cov * 255.0f)), 0, 255));
-                    if (cv) blend_px(px, py, col, cv);
-                }
-                if (ix1 > ix0) {
-                    uint8_t* dst = _img->rgba.data() + (static_cast<size_t>(py) * cw + static_cast<size_t>(ix0)) * 4u;
-                    const int span = ix1 - ix0;
-                    if (eff_a >= 255u) {
-                        int i = 0;
-                        for (; i + 4 <= span; i += 4, dst += 16) {
-                            std::memcpy(dst + 0,  &opaque_word, 4);
-                            std::memcpy(dst + 4,  &opaque_word, 4);
-                            std::memcpy(dst + 8,  &opaque_word, 4);
-                            std::memcpy(dst + 12, &opaque_word, 4);
-                        }
-                        for (; i < span; ++i, dst += 4) std::memcpy(dst, &opaque_word, 4);
-                    } else {
-                        const uint32_t inv_sa = 255u - eff_a;
-                        for (int i = 0; i < span; ++i, dst += 4) {
-                            uint32_t da = dst[3];
-                            uint32_t out_a = eff_a + (da * inv_sa + 127u) / 255u;
-                            if (out_a == 0) continue;
-                            uint32_t da_inv = da * inv_sa;
-                            dst[0] = static_cast<uint8_t>(std::min<uint32_t>(255u, (col.r * eff_a + (dst[0] * da_inv + 127u) / 255u + out_a / 2u) / out_a));
-                            dst[1] = static_cast<uint8_t>(std::min<uint32_t>(255u, (col.g * eff_a + (dst[1] * da_inv + 127u) / 255u + out_a / 2u) / out_a));
-                            dst[2] = static_cast<uint8_t>(std::min<uint32_t>(255u, (col.b * eff_a + (dst[2] * da_inv + 127u) / 255u + out_a / 2u) / out_a));
-                            dst[3] = static_cast<uint8_t>(std::min<uint32_t>(255u, out_a));
-                        }
-                    }
-                }
-                for (int px = ix1; px < x1; ++px) {
-                    float cx_cov = std::min(static_cast<float>(px + 1), rx1) - std::max(static_cast<float>(px), rx0);
-                    uint8_t cv = static_cast<uint8_t>(std::clamp(static_cast<int>(std::round(cx_cov * 255.0f)), 0, 255));
-                    if (cv) blend_px(px, py, col, cv);
-                }
-            }
-            for (int py = iy1; py < y1; ++py) {
-                fill_edge_row(py, std::min(static_cast<float>(py + 1), ry1) - std::max(static_cast<float>(py), ry0));
-            }
-        } else {
-            for (int py = y0; py < y1; ++py) {
-                float cy_cov = std::min(static_cast<float>(py + 1), ry1) - std::max(static_cast<float>(py), ry0);
-                if (cy_cov <= 0.0f) continue;
-                const float fy = static_cast<float>(py) + 0.5f;
-                for (int px = x0; px < x1; ++px) {
-                    float cx_cov = std::min(static_cast<float>(px + 1), rx1) - std::max(static_cast<float>(px), rx0);
-                    if (cx_cov <= 0.0f) continue;
-                    uint8_t cv = static_cast<uint8_t>(std::clamp(static_cast<int>(std::round(cx_cov * cy_cov * 255.0f)), 0, 255));
-                    if (cv) blend_px(px, py, _state.fill_grad.sample(static_cast<float>(px) + 0.5f, fy), cv);
-                }
-            }
-        }
-        mark_mutated();
-        return;
-    }
-
-    Subpath sp;
-    sp.closed = true;
-    sp.pts = {
-        _state.xf.apply(x, y),
-        _state.xf.apply(x + w, y),
-        _state.xf.apply(x + w, y + h),
-        _state.xf.apply(x, y + h)
-    };
-    fill_polys({sp}, _state.fill_color, _state.fill_grad, false);
+    if (!all_finite({x, y, w, h}) || w == 0.0f || h == 0.0f) return;
+    std::vector<Subpath> polys{rect_path(x, y, w, h)};
+    transform_paths(polys, _state.xf);
+    if (!axis_aligned(_state.xf)) { fill_polys(polys, _state.fill, false); return; }
+    const auto r = map_rect(_state.xf, x, y, w, h);
+    paint([&](const PixelRect& area, const CoverageRow& row) { rect_rows(r[0], r[1], r[2], r[3], area, row); },
+          path_bounds(polys), PaintSource(_state.fill, _state.xf, _state.smoothing));
 }
 
 void Canvas2D::stroke_rect(float x, float y, float w, float h) {
-    if (!_img || (w == 0 && h == 0)) return;
-    Subpath sp;
-    sp.closed = true;
-    sp.pts = {
-        _state.xf.apply(x, y),
-        _state.xf.apply(x + w, y),
-        _state.xf.apply(x + w, y + h),
-        _state.xf.apply(x, y + h)
-    };
-    stroke_polys({sp}, _state.stroke_color, _state.stroke_grad);
+    if (!_img || !all_finite({x, y, w, h}) || (w == 0.0f && h == 0.0f)) return;
+    fill_polys(outline({rect_path(x, y, w, h)}), _state.stroke, false);
 }
 
 void Canvas2D::begin_path() { _path.clear(); }
 
+void Canvas2D::pop_path() {
+    if (_saved_paths.empty()) return;
+    _path = std::move(_saved_paths.back());
+    _saved_paths.pop_back();
+}
+
 void Canvas2D::close_path() {
-    if (!_path.empty()) _path.back().closed = true;
+    if (_path.empty() || _path.back().closed || _path.back().pts.size() < 2) return;
+    _path.back().closed = true;
+    Subpath sp; // drawing continues from the start of the closed one
+    sp.pts.push_back(_path.back().pts.front());
+    _path.push_back(std::move(sp));
 }
 
 void Canvas2D::move_to(float x, float y) {
+    if (!all_finite({x, y})) return;
+    if (!_path.empty() && _path.back().pts.size() < 2) _path.pop_back();
     Subpath sp;
-    sp.pts.push_back(_state.xf.apply(x, y));
+    sp.pts.push_back(path_transform().apply(x, y));
     _path.push_back(std::move(sp));
 }
 
 void Canvas2D::line_to(float x, float y) {
+    if (!all_finite({x, y})) return;
     if (_path.empty()) { move_to(x, y); return; }
-    _path.back().pts.push_back(_state.xf.apply(x, y));
+    _path.back().pts.push_back(path_transform().apply(x, y));
+}
+
+std::pair<float, float> Canvas2D::last_point() const { return _path.back().pts.back(); }
+
+void Canvas2D::curve_start(float x, float y) {
+    if (_path.empty()) move_to(x, y);
 }
 
 void Canvas2D::quadratic_curve_to(float cpx, float cpy, float x, float y) {
-    if (_path.empty() || _path.back().pts.empty()) { move_to(cpx, cpy); }
-    auto p0 = _path.back().pts.back();
-    auto p1 = _state.xf.apply(cpx, cpy);
-    auto p2 = _state.xf.apply(x, y);
-    constexpr int kSteps = 16;
-    for (int i = 1; i <= kSteps; ++i) {
-        float t = static_cast<float>(i) / kSteps;
-        float u = 1.0f - t;
-        float px = u * u * p0.first + 2 * u * t * p1.first + t * t * p2.first;
-        float py = u * u * p0.second + 2 * u * t * p1.second + t * t * p2.second;
-        _path.back().pts.emplace_back(px, py);
-    }
+    if (!all_finite({cpx, cpy, x, y})) return;
+    curve_start(cpx, cpy);
+    const Affine m = path_transform();
+    const auto p0 = last_point(), p1 = m.apply(cpx, cpy), p2 = m.apply(x, y);
+    flatten_quad(p0.first, p0.second, p1.first, p1.second, p2.first, p2.second, kCurveTolSq, _path.back().pts);
 }
 
 void Canvas2D::bezier_curve_to(float cp1x, float cp1y, float cp2x, float cp2y, float x, float y) {
-    if (_path.empty() || _path.back().pts.empty()) { move_to(cp1x, cp1y); }
-    auto p0 = _path.back().pts.back();
-    auto p1 = _state.xf.apply(cp1x, cp1y);
-    auto p2 = _state.xf.apply(cp2x, cp2y);
-    auto p3 = _state.xf.apply(x, y);
-    constexpr int kSteps = 20;
-    for (int i = 1; i <= kSteps; ++i) {
-        float t = static_cast<float>(i) / kSteps;
-        float u = 1.0f - t;
-        float px = u*u*u*p0.first + 3*u*u*t*p1.first + 3*u*t*t*p2.first + t*t*t*p3.first;
-        float py = u*u*u*p0.second + 3*u*u*t*p1.second + 3*u*t*t*p2.second + t*t*t*p3.second;
-        _path.back().pts.emplace_back(px, py);
-    }
+    if (!all_finite({cp1x, cp1y, cp2x, cp2y, x, y})) return;
+    curve_start(cp1x, cp1y);
+    const Affine m = path_transform();
+    const auto p0 = last_point(), p1 = m.apply(cp1x, cp1y), p2 = m.apply(cp2x, cp2y), p3 = m.apply(x, y);
+    flatten_cubic(p0.first, p0.second, p1.first, p1.second, p2.first, p2.second, p3.first, p3.second, kCurveTolSq, _path.back().pts);
 }
 
 void Canvas2D::ellipse(float cx, float cy, float rx, float ry, float rot, float start_ang, float end_ang, bool ccw) {
-    if (rx <= 0 || ry <= 0) return;
+    if (!all_finite({cx, cy, rx, ry, rot, start_ang, end_ang}) || rx < 0.0f || ry < 0.0f) return;
     float sweep = end_ang - start_ang;
     if (!ccw && sweep < 0) sweep += 2.0f * kCanvasPi * std::ceil(-sweep / (2.0f * kCanvasPi));
     if (ccw && sweep > 0) sweep -= 2.0f * kCanvasPi * std::ceil(sweep / (2.0f * kCanvasPi));
     if (std::fabs(sweep) > 2.0f * kCanvasPi) sweep = ccw ? -2.0f * kCanvasPi : 2.0f * kCanvasPi;
-    int segs = std::clamp(static_cast<int>(std::ceil(std::fabs(sweep) * std::max(rx, ry) * 0.4f)), 12, 96);
-    float cr = std::cos(rot), sr = std::sin(rot);
+    const int segs = rx == 0.0f && ry == 0.0f ? 1 : arc_segments(std::max(rx, ry) * path_transform().max_scale(), sweep);
+    const float cr = std::cos(rot), sr = std::sin(rot);
     for (int i = 0; i <= segs; ++i) {
-        float a = start_ang + sweep * (static_cast<float>(i) / segs);
-        float lx = std::cos(a) * rx, ly = std::sin(a) * ry;
-        float px = cx + lx * cr - ly * sr;
-        float py = cy + lx * sr + ly * cr;
-        if (i == 0 && _path.empty()) move_to(px, py);
-        else line_to(px, py);
+        const float a = start_ang + sweep * (static_cast<float>(i) / static_cast<float>(segs));
+        const float lx = std::cos(a) * rx, ly = std::sin(a) * ry;
+        line_to(cx + lx * cr - ly * sr, cy + lx * sr + ly * cr);
     }
 }
 
@@ -591,7 +672,29 @@ void Canvas2D::arc(float cx, float cy, float r, float start_ang, float end_ang, 
     ellipse(cx, cy, r, r, 0.0f, start_ang, end_ang, ccw);
 }
 
+void Canvas2D::arc_to(float x1, float y1, float x2, float y2, float r) {
+    if (!all_finite({x1, y1, x2, y2, r}) || r < 0.0f) return;
+    curve_start(x1, y1);
+    Affine inv;
+    if (!path_transform().invert(inv)) { line_to(x1, y1); return; }
+    const auto p0 = inv.apply(last_point().first, last_point().second);
+    const float ax = p0.first - x1, ay = p0.second - y1, bx = x2 - x1, by = y2 - y1;
+    const float la = std::hypot(ax, ay), lb = std::hypot(bx, by);
+    const float cross = ax * by - ay * bx;
+    // Without a corner there is nothing to round.
+    if (r == 0.0f || la < 1e-6f || lb < 1e-6f || std::fabs(cross) < 1e-6f * la * lb) { line_to(x1, y1); return; }
+    const float cos_a = (ax * bx + ay * by) / (la * lb);
+    const float half = 0.5f * std::acos(std::clamp(cos_a, -1.0f, 1.0f));
+    const float dist = r / std::tan(half);
+    const float t0x = x1 + ax / la * dist, t0y = y1 + ay / la * dist;
+    const float t1x = x1 + bx / lb * dist, t1y = y1 + by / lb * dist;
+    const float mx = ax / la + bx / lb, my = ay / la + by / lb, ml = std::hypot(mx, my);
+    const float cx = x1 + mx / ml * r / std::sin(half), cy = y1 + my / ml * r / std::sin(half);
+    arc(cx, cy, r, std::atan2(t0y - cy, t0x - cx), std::atan2(t1y - cy, t1x - cx), cross > 0.0f);
+}
+
 void Canvas2D::rect(float x, float y, float w, float h) {
+    if (!all_finite({x, y, w, h})) return;
     move_to(x, y);
     line_to(x + w, y);
     line_to(x + w, y + h);
@@ -599,219 +702,232 @@ void Canvas2D::rect(float x, float y, float w, float h) {
     close_path();
 }
 
-void Canvas2D::round_rect(float x, float y, float w, float h, float radius) {
-    float r = std::clamp(radius, 0.0f, std::min(std::fabs(w), std::fabs(h)) * 0.5f);
-    if (r <= 0.1f) { rect(x, y, w, h); return; }
-    move_to(x + r, y);
-    line_to(x + w - r, y);
-    arc(x + w - r, y + r, r, -kCanvasPi * 0.5f, 0.0f, false);
-    line_to(x + w, y + h - r);
-    arc(x + w - r, y + h - r, r, 0.0f, kCanvasPi * 0.5f, false);
-    line_to(x + r, y + h);
-    arc(x + r, y + h - r, r, kCanvasPi * 0.5f, kCanvasPi, false);
-    line_to(x, y + r);
-    arc(x + r, y + r, r, kCanvasPi, kCanvasPi * 1.5f, false);
-    close_path();
+void Canvas2D::svg_path(std::string_view d) {
+    const Affine m = path_transform();
+    std::vector<Subpath> polys;
+    parse_path_d(d, m.max_scale(), polys);
+    transform_paths(polys, m);
+    for (Subpath& sp : polys) {
+        const bool closed = sp.closed;
+        sp.closed = false;
+        _path.push_back(std::move(sp));
+        if (closed) close_path();
+    }
 }
 
-void Canvas2D::fill(bool evenodd) {
-    fill_polys(_path, _state.fill_color, _state.fill_grad, evenodd);
-}
+void Canvas2D::fill(bool evenodd) { fill_polys(_path, _state.fill, evenodd); }
 
 void Canvas2D::stroke() {
-    stroke_polys(_path, _state.stroke_color, _state.stroke_grad);
+    Affine inv;
+    if (!_img || !_state.xf.invert(inv)) return;
+    auto user = _path; // the pen is round before the transform
+    transform_paths(user, inv);
+    fill_polys(outline(user), _state.stroke, false);
 }
 
-float Canvas2D::measure_text(std::string_view text, FontEngine& fonts) const {
-    return fonts.measure_text(text, _state.font_family, _state.font_size, _state.font_weight, _state.font_italic);
+void Canvas2D::clip(bool evenodd) {
+    if (!_img) return;
+    auto next = std::make_shared<ClipMask>();
+    next->box = clip_box().intersect(path_bounds(_path));
+    if (next->box.empty()) next->box = {};
+    const PixelRect& b = next->box;
+    const size_t w = static_cast<size_t>(b.x1 - b.x0);
+    std::vector<uint8_t> cov(w * static_cast<size_t>(b.y1 - b.y0));
+    const ClipMask* old = _state.clip.get();
+    fill_path(_path, evenodd, b, [&](int y, int x0, int x1, const uint8_t* c) {
+        uint8_t* o = cov.data() + static_cast<size_t>(y - b.y0) * w + (x0 - b.x0);
+        const uint8_t* m = old ? old->row(y) : nullptr;
+        for (int i = 0; i < x1 - x0; ++i)
+            o[i] = m ? div255_round(static_cast<uint32_t>(c[i]) * m[x0 - old->box.x0 + i]) : c[i];
+    });
+    if (std::any_of(cov.begin(), cov.end(), [](uint8_t c) { return c != 255; })) next->cov = std::move(cov);
+    _state.clip = std::move(next);
 }
 
-void Canvas2D::fill_text(std::string_view text, float x, float y, FontEngine& fonts) {
-    if (!_img || text.empty()) return;
-    float tw = measure_text(text, fonts);
-    float ox = x;
-    if (_state.text_align == "center") ox -= tw * 0.5f;
-    else if (_state.text_align == "right" || _state.text_align == "end") ox -= tw;
+bool Canvas2D::is_point_in_path(float x, float y, bool evenodd) const {
+    return all_finite({x, y}) && point_in_path(_path, evenodd, x, y);
+}
 
-    FontMetrics fm = fonts.metrics(_state.font_family, _state.font_size, _state.font_weight, _state.font_italic);
-    float base_y = y;
-    if (_state.text_baseline == "top" || _state.text_baseline == "hanging") base_y += fm.ascent;
-    else if (_state.text_baseline == "middle") base_y += (fm.ascent - fm.descent) * 0.5f;
-    else if (_state.text_baseline == "bottom") base_y -= fm.descent;
+bool Canvas2D::is_point_in_stroke(float x, float y) const {
+    Affine inv;
+    if (!_img || !all_finite({x, y}) || !_state.xf.invert(inv)) return false;
+    auto user = _path;
+    transform_paths(user, inv);
+    return point_in_path(outline(user), false, x, y);
+}
 
-    auto pt = _state.xf.apply(ox, base_y);
-    float pen_x = pt.first;
-    float pen_y = pt.second;
-    const bool use_grad = (_state.fill_grad.type != CanvasGradientSpec::Type::None);
+// Glyph positions at the size the font engine rasterises; `unit` converts them to the font size asked for.
+struct Canvas2D::TextRun {
+    std::vector<ShapedGlyph> glyphs;
+    float unit = 1.0f;
+    float width = 0.0f;
+    float shift_x = 0.0f, shift_y = 0.0f; // from the alignment point to the start of the baseline
+    FontMetrics fm;
+};
 
-    const uint32_t ga_u8 = static_cast<uint32_t>(std::round(_state.global_alpha * 255.0f));
-    if (ga_u8 == 0) return;
-    const int cw = _img->width, ch = _img->height;
-    utf8::decode(text.data(), text.size(), [&](uint32_t cp) {
-        if (cp == utf8::kInvalid) cp = utf8::kReplacement;
-        const GlyphBitmap& g = fonts.glyph(cp, _state.font_family, _state.font_size, _state.font_weight, _state.font_italic);
-        int gx = static_cast<int>(std::round(pen_x)) + g.bearing_x;
-        int gy = static_cast<int>(std::round(pen_y)) - g.bearing_y;
-        int r0 = std::max(0, -gy), r1 = std::min(g.height, ch - gy);
-        int c0 = std::max(0, -gx), c1 = std::min(g.width, cw - gx);
-        for (int row = r0; row < r1; ++row) {
-            uint8_t* dst = _img->rgba.data() + (static_cast<size_t>(gy + row) * cw + static_cast<size_t>(gx + c0)) * 4u;
-            const uint8_t* src_a = g.alpha.data() + static_cast<size_t>(row) * g.width + static_cast<size_t>(c0);
-            for (int col = c0; col < c1; ++col, ++src_a, dst += 4) {
-                uint8_t a = *src_a;
-                if (a == 0) continue;
-                Color c = use_grad ? _state.fill_grad.sample(static_cast<float>(gx + col), static_cast<float>(gy + row))
-                                   : _state.fill_color;
-                blend_px_ptr(dst, c, a, ga_u8);
+Canvas2D::TextRun Canvas2D::layout(std::string_view text, FontEngine& fonts) const {
+    TextRun run;
+    const float size = std::round(std::clamp(_state.font_size, kMinGlyphPx, kMaxGlyphPx));
+    run.unit = _state.font_size / size;
+    run.glyphs = fonts.layout_text(text, _state.font_family, size, _state.font_weight, _state.font_italic);
+    for (const ShapedGlyph& g : run.glyphs) run.width = std::max(run.width, (g.x + g.advance) * run.unit);
+    run.fm = fonts.metrics(_state.font_family, size, _state.font_weight, _state.font_italic);
+    run.fm.ascent *= run.unit;
+    run.fm.descent *= run.unit;
+    if (_state.text_align == "center") run.shift_x = -run.width * 0.5f;
+    else if (_state.text_align == "right" || _state.text_align == "end") run.shift_x = -run.width;
+    const std::string& base = _state.text_baseline;
+    if (base == "top" || base == "hanging") run.shift_y = run.fm.ascent;
+    else if (base == "middle") run.shift_y = (run.fm.ascent - run.fm.descent) * 0.5f;
+    else if (base == "bottom" || base == "ideographic") run.shift_y = -run.fm.descent;
+    return run;
+}
+
+CanvasTextMetrics Canvas2D::measure_text(std::string_view text, FontEngine& fonts) const {
+    const TextRun run = layout(text, fonts);
+    CanvasTextMetrics m;
+    m.width = run.width;
+    m.font_ascent = run.fm.ascent - run.shift_y;
+    m.font_descent = run.fm.descent + run.shift_y;
+    bool any = false;
+    float x0 = 0.0f, y0 = 0.0f, x1 = 0.0f, y1 = 0.0f;
+    const float size = std::round(std::clamp(_state.font_size, kMinGlyphPx, kMaxGlyphPx));
+    for (const ShapedGlyph& sg : run.glyphs) {
+        const auto g = fonts.glyph_shared(sg.codepoint, _state.font_family, size, _state.font_weight, _state.font_italic);
+        if (!g || g->width <= 0 || g->height <= 0) continue;
+        const float gx = sg.x + static_cast<float>(g->bearing_x), gy = -static_cast<float>(g->bearing_y);
+        x0 = any ? std::min(x0, gx) : gx;
+        y0 = any ? std::min(y0, gy) : gy;
+        x1 = any ? std::max(x1, gx + static_cast<float>(g->width)) : gx + static_cast<float>(g->width);
+        y1 = any ? std::max(y1, gy + static_cast<float>(g->height)) : gy + static_cast<float>(g->height);
+        any = true;
+    }
+    if (!any) return m;
+    m.left = -(x0 * run.unit + run.shift_x);
+    m.right = x1 * run.unit + run.shift_x;
+    m.ascent = -(y0 * run.unit + run.shift_y);
+    m.descent = y1 * run.unit + run.shift_y;
+    return m;
+}
+
+std::vector<Subpath> Canvas2D::text_paths(const TextRun& run, float x, float y, float squeeze, FontEngine& fonts) {
+    constexpr size_t kMaxCached = 4096;
+    if (_glyph_paths.size() > kMaxCached) _glyph_paths.clear();
+    const uint64_t font = fonts.font_cache_key(_state.font_family, _state.font_weight, _state.font_italic);
+    const float k = _state.font_size / kMaxGlyphPx;
+    std::vector<Subpath> out;
+    for (const ShapedGlyph& g : run.glyphs) {
+        auto& slot = _glyph_paths[font ^ (static_cast<uint64_t>(g.codepoint) * 0x9E3779B97F4A7C15ULL)];
+        if (!slot) {
+            // The largest bitmap gives the most exact outline, which then scales to any size.
+            const auto bmp = fonts.glyph_shared(g.codepoint, _state.font_family, kMaxGlyphPx, _state.font_weight, _state.font_italic);
+            slot = std::make_shared<const std::vector<Subpath>>(bmp ? trace_glyph(*bmp) : std::vector<Subpath>{});
+        }
+        for (const Subpath& sp : *slot) {
+            Subpath o = sp;
+            for (auto& p : o.pts) p = {x + (g.x * run.unit + p.first * k) * squeeze, y + p.second * k};
+            out.push_back(std::move(o));
+        }
+    }
+    return out;
+}
+
+void Canvas2D::draw_text(std::string_view text, float x, float y, FontEngine& fonts, float max_width, bool stroked) {
+    if (!_img || !_img->valid() || text.empty() || !all_finite({x, y})) return;
+    TextRun run = layout(text, fonts);
+    const float squeeze = max_width > 0.0f && run.width > max_width ? max_width / run.width : 1.0f;
+    x += run.shift_x * squeeze;
+    y += run.shift_y;
+
+    const Affine& m = _state.xf;
+    const float size = _state.font_size * m.a, px = std::round(size);
+    const bool upright = !stroked && squeeze == 1.0f && axis_aligned(m) && m.a > 0.0f && std::fabs(m.a - m.d) < 1e-4f * m.a &&
+                         px >= kMinGlyphPx && px <= kMaxGlyphPx && std::fabs(size - px) <= 0.05f * px;
+    if (!upright) {
+        auto polys = text_paths(run, x, y, squeeze, fonts);
+        if (stroked) {
+            polys = outline(polys);
+        } else {
+            transform_paths(polys, m);
+        }
+        fill_polys(polys, stroked ? _state.stroke : _state.fill, false);
+        return;
+    }
+
+    // Unrotated text uses the bitmaps of the font engine at whole pixels.
+    struct Placed { std::shared_ptr<const GlyphBitmap> g; int x, y; };
+    std::vector<Placed> glyphs;
+    PixelRect bounds{1 << 28, 1 << 28, -(1 << 28), -(1 << 28)};
+    auto whole = [](float v) { return static_cast<int>(std::round(std::clamp(v, -1e8f, 1e8f))); };
+    const auto pen = m.apply(x, y);
+    for (const ShapedGlyph& sg : run.glyphs) {
+        Placed p{fonts.glyph_shared(sg.codepoint, _state.font_family, px, _state.font_weight, _state.font_italic), 0, 0};
+        if (!p.g || p.g->width <= 0 || p.g->height <= 0) continue;
+        p.x = whole(pen.first + sg.x * run.unit * m.a) + p.g->bearing_x;
+        p.y = whole(pen.second) - p.g->bearing_y;
+        bounds = {std::min(bounds.x0, p.x), std::min(bounds.y0, p.y),
+                  std::max(bounds.x1, p.x + p.g->width), std::max(bounds.y1, p.y + p.g->height)};
+        glyphs.push_back(std::move(p));
+    }
+    if (glyphs.empty()) return;
+    paint([&](const PixelRect& area, const CoverageRow& row) {
+        const PixelRect r = area.intersect(bounds);
+        if (r.empty()) return;
+        const size_t w = static_cast<size_t>(r.x1 - r.x0);
+        std::vector<uint8_t> cov(w * static_cast<size_t>(r.y1 - r.y0));
+        for (const Placed& p : glyphs) {
+            const PixelRect g = r.intersect({p.x, p.y, p.x + p.g->width, p.y + p.g->height});
+            for (int gy = g.y0; gy < g.y1; ++gy) {
+                const uint8_t* s = p.g->alpha.data() + static_cast<size_t>(gy - p.y) * static_cast<size_t>(p.g->width);
+                uint8_t* o = cov.data() + static_cast<size_t>(gy - r.y0) * w;
+                for (int gx = g.x0; gx < g.x1; ++gx) {
+                    uint8_t& c = o[gx - r.x0];
+                    const uint32_t a = s[gx - p.x];
+                    c = static_cast<uint8_t>(c + a - div255_round(c * a));
+                }
             }
         }
-        pen_x += g.advance;
-    });
-    mark_mutated();
+        for (int gy = r.y0; gy < r.y1; ++gy) row(gy, r.x0, r.x1, cov.data() + static_cast<size_t>(gy - r.y0) * w);
+    }, bounds, PaintSource(_state.fill, _state.xf, _state.smoothing));
+}
+
+void Canvas2D::fill_text(std::string_view text, float x, float y, FontEngine& fonts, float max_width) {
+    draw_text(text, x, y, fonts, max_width, false);
+}
+
+void Canvas2D::stroke_text(std::string_view text, float x, float y, FontEngine& fonts, float max_width) {
+    draw_text(text, x, y, fonts, max_width, true);
 }
 
 void Canvas2D::draw_image(const Image& src, float sx, float sy, float sw, float sh,
                           float dx, float dy, float dw, float dh) {
-    if (!_img || !src.valid() || sw <= 0 || sh <= 0 || dw <= 0 || dh <= 0) return;
-    const std::vector<uint8_t>& src_px = src.active_rgba();
-    if (src_px.size() < static_cast<size_t>(src.width) * static_cast<size_t>(src.height) * 4u) return;
+    if (!_img || !src.valid() || !all_finite({sx, sy, sw, sh, dx, dy, dw, dh})) return;
+    // Negative sizes name the opposite corner and do not mirror the image.
+    if (sw < 0.0f) { sx += sw; sw = -sw; }
+    if (sh < 0.0f) { sy += sh; sh = -sh; }
+    if (dw < 0.0f) { dx += dw; dw = -dw; }
+    if (dh < 0.0f) { dy += dh; dh = -dh; }
+    if (!(sw > 0.0f && sh > 0.0f && dw > 0.0f && dh > 0.0f)) return;
+    // Only the part of the source inside the image is drawn.
+    const float kx = dw / sw, ky = dh / sh;
+    const float cx0 = std::max(sx, 0.0f), cy0 = std::max(sy, 0.0f);
+    const float cx1 = std::min(sx + sw, static_cast<float>(src.width)), cy1 = std::min(sy + sh, static_cast<float>(src.height));
+    if (!(cx1 > cx0 && cy1 > cy0)) return;
+    const float x = dx + (cx0 - sx) * kx, y = dy + (cy0 - sy) * ky, w = (cx1 - cx0) * kx, h = (cy1 - cy0) * ky;
 
-    const CanvasMat2D& xf = _state.xf;
-    if (std::fabs(xf.b) < 1e-6f && std::fabs(xf.c) < 1e-6f) {
-        // Fast axis-aligned path (pure translate/scale, including negative scale flips)
-        auto p0 = xf.apply(dx, dy);
-        auto p1 = xf.apply(dx + dw, dy + dh);
-        float span_x = p1.first - p0.first;
-        float span_y = p1.second - p0.second;
-        if (!std::isfinite(p0.first) || !std::isfinite(p0.second) ||
-            !std::isfinite(p1.first) || !std::isfinite(p1.second) ||
-            std::fabs(span_x) < 1e-6f || std::fabs(span_y) < 1e-6f) return;
+    PaintSource paint_src(Color::black());
+    if (!_state.xf.mul({kx, 0, 0, ky, dx - sx * kx, dy - sy * ky}).invert(paint_src.inv)) return;
+    paint_src.set_image(src, _state.smoothing);
+    paint_src.sampler.set_bounds(cx0, cy0, cx1, cy1);
 
-        float min_x = std::min(p0.first, p1.first);
-        float max_x = std::max(p0.first, p1.first);
-        float min_y = std::min(p0.second, p1.second);
-        float max_y = std::max(p0.second, p1.second);
-        int x0 = static_cast<int>(std::floor(std::clamp(min_x, 0.0f, static_cast<float>(_img->width))));
-        int y0 = static_cast<int>(std::floor(std::clamp(min_y, 0.0f, static_cast<float>(_img->height))));
-        int x1 = static_cast<int>(std::ceil(std::clamp(max_x, 0.0f, static_cast<float>(_img->width))));
-        int y1 = static_cast<int>(std::ceil(std::clamp(max_y, 0.0f, static_cast<float>(_img->height))));
-        if (x0 >= x1 || y0 >= y1) return;
-
-        const uint32_t ga_u8 = static_cast<uint32_t>(std::round(_state.global_alpha * 255.0f));
-        if (ga_u8 == 0) return;
-        float inv_span_x = 1.0f / span_x;
-        float inv_span_y = 1.0f / span_y;
-        for (int py = y0; py < y1; ++py) {
-            float v = (static_cast<float>(py) + 0.5f - p0.second) * inv_span_y;
-            if (v < 0.0f || v >= 1.0f) continue;
-            int isy = std::clamp(static_cast<int>(std::floor(sy + v * sh)), 0, src.height - 1);
-            const uint8_t* src_row = src_px.data() + static_cast<size_t>(isy) * src.width * 4;
-            uint8_t* dst_row = _img->rgba.data() + (static_cast<size_t>(py) * _img->width + static_cast<size_t>(x0)) * 4u;
-            for (int px = x0; px < x1; ++px, dst_row += 4) {
-                float u = (static_cast<float>(px) + 0.5f - p0.first) * inv_span_x;
-                if (u < 0.0f || u >= 1.0f) continue;
-                int isx = std::clamp(static_cast<int>(std::floor(sx + u * sw)), 0, src.width - 1);
-                const uint8_t* sp = src_row + static_cast<size_t>(isx) * 4;
-                if (sp[3] != 0) blend_px_ptr(dst_row, {sp[0], sp[1], sp[2], sp[3]}, 255, ga_u8);
-            }
-        }
-        mark_mutated();
-        return;
-    }
-
-    // General 2D affine transform path (rotation / skew) with premultiplied bilinear filtering
-    float det = xf.a * xf.d - xf.b * xf.c;
-    if (!std::isfinite(det) || std::fabs(det) < 1e-9f) return;
-
-    auto c00 = xf.apply(dx, dy);
-    auto c10 = xf.apply(dx + dw, dy);
-    auto c01 = xf.apply(dx, dy + dh);
-    auto c11 = xf.apply(dx + dw, dy + dh);
-
-    float min_x = std::min(std::min(c00.first, c10.first), std::min(c01.first, c11.first));
-    float max_x = std::max(std::max(c00.first, c10.first), std::max(c01.first, c11.first));
-    float min_y = std::min(std::min(c00.second, c10.second), std::min(c01.second, c11.second));
-    float max_y = std::max(std::max(c00.second, c10.second), std::max(c01.second, c11.second));
-    if (!std::isfinite(min_x) || !std::isfinite(max_x) ||
-        !std::isfinite(min_y) || !std::isfinite(max_y)) return;
-
-    int x0 = static_cast<int>(std::floor(std::clamp(min_x, 0.0f, static_cast<float>(_img->width))));
-    int y0 = static_cast<int>(std::floor(std::clamp(min_y, 0.0f, static_cast<float>(_img->height))));
-    int x1 = static_cast<int>(std::ceil(std::clamp(max_x, 0.0f, static_cast<float>(_img->width))));
-    int y1 = static_cast<int>(std::ceil(std::clamp(max_y, 0.0f, static_cast<float>(_img->height))));
-    if (x0 >= x1 || y0 >= y1) return;
-
-    float inv_det = 1.0f / det;
-    float inv_a =  xf.d * inv_det;
-    float inv_c = -xf.c * inv_det;
-    float inv_b = -xf.b * inv_det;
-    float inv_d =  xf.a * inv_det;
-    float inv_dw = 1.0f / dw;
-    float inv_dh = 1.0f / dh;
-
-    int min_sx = std::clamp(static_cast<int>(std::floor(sx)), 0, src.width - 1);
-    int min_sy = std::clamp(static_cast<int>(std::floor(sy)), 0, src.height - 1);
-    int max_sx = std::clamp(static_cast<int>(std::ceil(sx + sw)) - 1, min_sx, src.width - 1);
-    int max_sy = std::clamp(static_cast<int>(std::ceil(sy + sh)) - 1, min_sy, src.height - 1);
-    float f_min_sx = static_cast<float>(min_sx);
-    float f_min_sy = static_cast<float>(min_sy);
-    float f_max_sx = static_cast<float>(max_sx);
-    float f_max_sy = static_cast<float>(max_sy);
-
-    auto to_u8 = [](float val) -> uint8_t {
-        return static_cast<uint8_t>(std::clamp(static_cast<int>(std::round(val)), 0, 255));
-    };
-
-    const uint32_t ga_u8 = static_cast<uint32_t>(std::round(_state.global_alpha * 255.0f));
-    if (ga_u8 == 0) return;
-
-    for (int py = y0; py < y1; ++py) {
-        float ry = static_cast<float>(py) + 0.5f - xf.f;
-        float row_lx = inv_c * ry;
-        float row_ly = inv_d * ry;
-        uint8_t* dst_row = _img->rgba.data() + (static_cast<size_t>(py) * _img->width + static_cast<size_t>(x0)) * 4u;
-        for (int px = x0; px < x1; ++px, dst_row += 4) {
-            float rx = static_cast<float>(px) + 0.5f - xf.e;
-            float lx = inv_a * rx + row_lx;
-            float ly = inv_b * rx + row_ly;
-            if (lx < dx || lx >= dx + dw || ly < dy || ly >= dy + dh) continue;
-
-            float fsx = std::clamp(sx + (lx - dx) * inv_dw * sw - 0.5f, f_min_sx, f_max_sx);
-            float fsy = std::clamp(sy + (ly - dy) * inv_dh * sh - 0.5f, f_min_sy, f_max_sy);
-            int ix0 = static_cast<int>(std::floor(fsx));
-            int iy0 = static_cast<int>(std::floor(fsy));
-            int ix1 = std::min(ix0 + 1, max_sx);
-            int iy1 = std::min(iy0 + 1, max_sy);
-            float fx = fsx - static_cast<float>(ix0);
-            float fy = fsy - static_cast<float>(iy0);
-            float w00 = (1.0f - fx) * (1.0f - fy);
-            float w10 = fx * (1.0f - fy);
-            float w01 = (1.0f - fx) * fy;
-            float w11 = fx * fy;
-
-            const uint8_t* p00 = src_px.data() + (static_cast<size_t>(iy0) * src.width + static_cast<size_t>(ix0)) * 4;
-            const uint8_t* p10 = src_px.data() + (static_cast<size_t>(iy0) * src.width + static_cast<size_t>(ix1)) * 4;
-            const uint8_t* p01 = src_px.data() + (static_cast<size_t>(iy1) * src.width + static_cast<size_t>(ix0)) * 4;
-            const uint8_t* p11 = src_px.data() + (static_cast<size_t>(iy1) * src.width + static_cast<size_t>(ix1)) * 4;
-
-            float a00 = p00[3] * w00;
-            float a10 = p10[3] * w10;
-            float a01 = p01[3] * w01;
-            float a11 = p11[3] * w11;
-            float a_sum = a00 + a10 + a01 + a11;
-            if (a_sum <= 0.5f) continue;
-
-            float inv_a_sum = 1.0f / a_sum;
-            Color col{
-                to_u8((p00[0] * a00 + p10[0] * a10 + p01[0] * a01 + p11[0] * a11) * inv_a_sum),
-                to_u8((p00[1] * a00 + p10[1] * a10 + p01[1] * a01 + p11[1] * a11) * inv_a_sum),
-                to_u8((p00[2] * a00 + p10[2] * a10 + p01[2] * a01 + p11[2] * a11) * inv_a_sum),
-                to_u8(a_sum)
-            };
-            blend_px_ptr(dst_row, col, 255, ga_u8);
-        }
-    }
-    mark_mutated();
+    std::vector<Subpath> polys{rect_path(x, y, w, h)};
+    transform_paths(polys, _state.xf);
+    const auto r = map_rect(_state.xf, x, y, w, h);
+    const bool aligned = axis_aligned(_state.xf);
+    paint([&](const PixelRect& area, const CoverageRow& row) {
+        if (aligned) rect_rows(r[0], r[1], r[2], r[3], area, row);
+        else fill_path(polys, false, area, row);
+    }, path_bounds(polys), paint_src);
 }
 
 void Canvas2D::get_image_data(int x, int y, int w, int h, std::vector<uint8_t>& out_rgba) const {

@@ -6,40 +6,45 @@
 
 #include "core/color.h"
 #include "gfx/font.h"
+#include "gfx/gradient_ramp.h"
 #include "gfx/image.h"
+#include "gfx/path_raster.h"
 
 #include <cstdint>
 #include <memory>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
 namespace brwsr {
 
-struct CanvasMat2D {
-    float a = 1, b = 0, c = 0, d = 1, e = 0, f = 0;
-
-    std::pair<float, float> apply(float x, float y) const {
-        return {a * x + c * y + e, b * x + d * y + f};
-    }
-    CanvasMat2D mul(const CanvasMat2D& o) const {
-        return {
-            a * o.a + c * o.b, b * o.a + d * o.b,
-            a * o.c + c * o.d, b * o.c + d * o.d,
-            a * o.e + c * o.f + e, b * o.e + d * o.f + f
-        };
-    }
+// Gradient or pattern of a fill or stroke style, in the coordinates of the page's drawing.
+struct CanvasShader {
+    enum class Type : uint8_t { Linear, Radial, Conic, Pattern };
+    Type type = Type::Linear;
+    float x0 = 0, y0 = 0, r0 = 0; // conic gradients keep their start angle in r0
+    float x1 = 0, y1 = 0, r1 = 0;
+    std::vector<GradientRamp::Stop> stops; // ordered by position
+    std::shared_ptr<const Image> image;
+    bool repeat_x = true, repeat_y = true;
+    Affine pattern_xf;
 };
 
-struct CanvasGradientSpec {
-    enum class Type : uint8_t { None, Linear, Radial };
-    Type type = Type::None;
-    float x0 = 0, y0 = 0, r0 = 0;
-    float x1 = 0, y1 = 0, r1 = 0;
-    std::vector<std::pair<float, Color>> stops;
+// Names as in globalCompositeOperation; the blend modes follow the order of BlendMode.
+enum class CanvasComposite : uint8_t {
+    SourceOver, SourceIn, SourceOut, SourceAtop,
+    DestinationOver, DestinationIn, DestinationOut, DestinationAtop,
+    Lighter, Copy, Xor,
+    Multiply, Screen, Overlay, Darken, Lighten, ColorDodge, ColorBurn, HardLight,
+    SoftLight, Difference, Exclusion, Hue, Saturation, Color, Luminosity,
+};
 
-    Color sample(float x, float y) const;
+struct CanvasTextMetrics {
+    float width = 0;
+    float left = 0, right = 0, ascent = 0, descent = 0; // ink box relative to the alignment point
+    float font_ascent = 0, font_descent = 0;
 };
 
 class Canvas2D {
@@ -65,16 +70,31 @@ public:
     void transform(float a, float b, float c, float d, float e, float f);
     void set_transform(float a, float b, float c, float d, float e, float f);
     void reset_transform();
-    CanvasMat2D current_transform() const { return _state.xf; }
+    Affine current_transform() const { return _state.xf; }
+    // Applied to path points before the current transform, for Path2D::addPath(path, transform).
+    void push_path_transform(const Affine& m) { _path_xf.push_back(_path_xf.empty() ? m : _path_xf.back().mul(m)); }
+    void pop_path_transform() { if (!_path_xf.empty()) _path_xf.pop_back(); }
 
     // Style setters
-    void set_fill_color(Color c) { _state.fill_color = c; _state.fill_grad.type = CanvasGradientSpec::Type::None; }
-    void set_stroke_color(Color c) { _state.stroke_color = c; _state.stroke_grad.type = CanvasGradientSpec::Type::None; }
-    void set_fill_gradient(const CanvasGradientSpec& g) { _state.fill_grad = g; }
-    void set_stroke_gradient(const CanvasGradientSpec& g) { _state.stroke_grad = g; }
+    void set_fill_color(Color c) { _state.fill = {c, nullptr}; }
+    void set_stroke_color(Color c) { _state.stroke = {c, nullptr}; }
+    void set_fill_shader(std::shared_ptr<const CanvasShader> s) { _state.fill.shader = std::move(s); }
+    void set_stroke_shader(std::shared_ptr<const CanvasShader> s) { _state.stroke.shader = std::move(s); }
     void set_global_alpha(float a);
     void set_line_width(float w);
-    void set_font(std::string_view css_font);
+    void set_line_cap(LineCap c) { _state.line.cap = c; }
+    void set_line_join(LineJoin j) { _state.line.join = j; }
+    void set_miter_limit(float v);
+    void set_line_dash(std::vector<float> dash) { _state.line.dash = std::move(dash); }
+    void set_line_dash_offset(float v);
+    // Returns false for an unknown name, which leaves the operation unchanged.
+    bool set_composite(std::string_view name);
+    void set_shadow_color(Color c) { _state.shadow_color = c; }
+    void set_shadow_blur(float v);
+    void set_shadow_offset(float x, float y);
+    void set_smoothing(bool on) { _state.smoothing = on; }
+    // Returns false if the value has no font size, which leaves the font unchanged.
+    bool set_font(std::string_view css_font);
     void set_text_align(std::string_view align);
     void set_text_baseline(std::string_view baseline);
 
@@ -93,13 +113,22 @@ public:
     void arc(float cx, float cy, float r, float start_ang, float end_ang, bool ccw = false);
     void ellipse(float cx, float cy, float rx, float ry, float rot, float start_ang, float end_ang, bool ccw = false);
     void rect(float x, float y, float w, float h);
-    void round_rect(float x, float y, float w, float h, float radius);
+    void arc_to(float x1, float y1, float x2, float y2, float r);
+    void svg_path(std::string_view d);
     void fill(bool evenodd = false);
     void stroke();
+    void clip(bool evenodd = false);
+    bool is_point_in_path(float x, float y, bool evenodd = false) const;
+    bool is_point_in_stroke(float x, float y) const;
+    // Sets the current path aside while a Path2D is drawn.
+    void push_path() { _saved_paths.push_back(std::move(_path)); _path.clear(); }
+    void pop_path();
 
     // Text
-    float measure_text(std::string_view text, FontEngine& fonts) const;
-    void fill_text(std::string_view text, float x, float y, FontEngine& fonts);
+    CanvasTextMetrics measure_text(std::string_view text, FontEngine& fonts) const;
+    // `max_width` > 0 squeezes longer text to that width.
+    void fill_text(std::string_view text, float x, float y, FontEngine& fonts, float max_width = 0.0f);
+    void stroke_text(std::string_view text, float x, float y, FontEngine& fonts, float max_width = 0.0f);
 
     // Pixel & Image blitting
     void draw_image(const Image& src, float sx, float sy, float sw, float sh,
@@ -111,18 +140,31 @@ public:
     std::string to_data_url_png() const;
 
 private:
-    struct Subpath {
-        std::vector<std::pair<float, float>> pts;
-        bool closed = false;
+    struct Style {
+        Color color = Color::black();
+        std::shared_ptr<const CanvasShader> shader; // replaces the colour if set
     };
+    // Part of the canvas that clip() leaves; without coverage bytes the whole box counts.
+    struct ClipMask {
+        PixelRect box;
+        std::vector<uint8_t> cov;
+        const uint8_t* row(int y) const {
+            return cov.empty() ? nullptr : cov.data() + static_cast<size_t>(y - box.y0) * static_cast<size_t>(box.x1 - box.x0);
+        }
+    };
+    struct PaintSource;
+    // Draws the coverage of a shape inside the given rectangle.
+    using Shape = std::function<void(const PixelRect&, const CoverageRow&)>;
     struct State {
-        CanvasMat2D xf;
-        Color fill_color = Color::black();
-        Color stroke_color = Color::black();
-        CanvasGradientSpec fill_grad;
-        CanvasGradientSpec stroke_grad;
+        Affine xf;
+        Style fill, stroke;
+        std::shared_ptr<const ClipMask> clip;
         float global_alpha = 1.0f;
-        float line_width = 1.0f;
+        StrokeStyle line;
+        CanvasComposite composite = CanvasComposite::SourceOver;
+        Color shadow_color = Color::clear();
+        float shadow_blur = 0.0f, shadow_x = 0.0f, shadow_y = 0.0f;
+        bool  smoothing = true;
         float font_size = 10.0f;
         int   font_weight = 400;
         bool  font_italic = false;
@@ -132,16 +174,29 @@ private:
     };
 
     void mark_mutated();
-    void blend_px(int x, int y, Color c, uint8_t cov);
-    void fill_polys(const std::vector<Subpath>& polys, Color solid, const CanvasGradientSpec& grad, bool evenodd);
-    void stroke_polys(const std::vector<Subpath>& polys, Color solid, const CanvasGradientSpec& grad);
+    PixelRect clip_box() const;
+    Affine path_transform() const { return _path_xf.empty() ? _state.xf : _state.xf.mul(_path_xf.back()); }
+    std::pair<float, float> last_point() const; // in pixels
+    void curve_start(float x, float y);
+    void paint(const Shape& shape, const PixelRect& bounds, const PaintSource& src);
+    void composite(const Shape& shape, const PixelRect& area, const PaintSource& src, uint32_t alpha, CanvasComposite op);
+    void fill_polys(const std::vector<Subpath>& polys, const Style& style, bool evenodd);
+    std::vector<Subpath> outline(const std::vector<Subpath>& polys) const;
+    struct TextRun;
+    TextRun layout(std::string_view text, FontEngine& fonts) const;
+    std::vector<Subpath> text_paths(const TextRun& run, float x, float y, float squeeze, FontEngine& fonts);
+    void draw_text(std::string_view text, float x, float y, FontEngine& fonts, float max_width, bool stroked);
 
     std::shared_ptr<Image> _img;
     int _req_w = 0;
     int _req_h = 0;
     State _state;
     std::vector<State> _stack;
-    std::vector<Subpath> _path;
+    size_t _unsaved = 0; // save() calls beyond the limit of the stack
+    std::vector<Subpath> _path; // in pixels
+    std::vector<std::vector<Subpath>> _saved_paths;
+    std::vector<Affine> _path_xf;
+    std::unordered_map<uint64_t, std::shared_ptr<const std::vector<Subpath>>> _glyph_paths;
 };
 
 } // namespace brwsr

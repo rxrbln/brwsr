@@ -10,6 +10,7 @@
 #include "gfx/sw_raster.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -546,6 +547,193 @@ void test_canvas_size() {
     CHECK(!big.image()->valid());
 }
 
+// Canvas #c of 200x200 px that a script has drawn to; `at` reads its straight RGBA pixels.
+struct Canvas {
+    Page p;
+    explicit Canvas(const std::string& script)
+        : p("<canvas id=c width=200 height=200></canvas><script>const c = document.getElementById('c');"
+            "const x = c.getContext('2d'); const out = [];" + script +
+            ";document.getElementById('out').textContent = out.join();</script>") {}
+    const uint8_t* at(int px, int py) const {
+        const auto& img = p.b.document()->get_element_by_id("c")->media_image;
+        return img->rgba.data() + (static_cast<size_t>(py) * static_cast<size_t>(img->width) + static_cast<size_t>(px)) * 4u;
+    }
+    bool is(int px, int py, int r, int g, int b, int a = 255, int tol = 3) const {
+        const uint8_t* c = at(px, py);
+        const bool ok = std::abs(c[3] - a) <= tol && (a == 0 || near_px(c, r, g, b, tol, "canvas", px, py));
+        if (std::abs(c[3] - a) > tol) std::fprintf(stderr, "  canvas (%d,%d): alpha %d want %d\n", px, py, c[3], a);
+        return ok;
+    }
+};
+
+void test_canvas_clip() {
+    Canvas c(R"JS(
+        x.save(); x.beginPath(); x.arc(50, 50, 30, 0, 7); x.clip();
+        x.fillStyle = '#f00'; x.fillRect(0, 0, 200, 100);
+        x.beginPath(); x.rect(50, 0, 100, 200); x.clip(); // both clips apply
+        x.fillStyle = '#00f'; x.fillRect(0, 0, 200, 200);
+        x.clearRect(60, 40, 10, 10);
+        x.restore();
+        x.fillStyle = '#0f0'; x.fillRect(100, 100, 50, 50);
+        x.save(); x.clip(new Path2D('M0 150h40v40h-40z M10 160h20v20h-20z'), 'evenodd');
+        x.fillStyle = '#000'; x.fillRect(0, 100, 200, 100); x.restore();)JS");
+    CHECK(c.is(30, 50, 255, 0, 0) && c.is(70, 60, 0, 0, 255) && c.is(65, 45, 0, 0, 0, 0));
+    CHECK(c.is(25, 25, 0, 0, 0, 0) && c.is(90, 50, 0, 0, 0, 0));
+    CHECK(c.is(120, 120, 0, 255, 0));
+    CHECK(c.is(5, 155, 0, 0, 0) && c.is(20, 170, 0, 0, 0, 0) && c.is(60, 170, 0, 0, 0, 0));
+}
+
+void test_canvas_stroke() {
+    Canvas c(R"JS(
+        x.lineWidth = 20;
+        const v = (y, j, k) => { x.lineJoin = j; x.lineCap = k; x.beginPath(); x.moveTo(20, y); x.lineTo(100, y); x.lineTo(100, y + 40); x.stroke(); };
+        v(20, 'miter', 'butt');
+        x.save(); x.translate(100, 0); x.strokeStyle = '#00f'; x.lineJoin = 'round'; x.lineCap = 'square';
+        x.beginPath(); x.moveTo(20, 20); x.lineTo(80, 20); x.stroke(); x.restore();
+        x.strokeStyle = '#f00'; x.lineWidth = 10; x.lineCap = 'butt'; x.setLineDash([10, 20]); x.lineDashOffset = -5;
+        x.beginPath(); x.moveTo(0, 100); x.lineTo(200, 100); x.stroke();
+        out.push(x.getLineDash().join('/')); x.setLineDash([1, -1]); out.push(x.getLineDash().length);
+        x.setLineDash([]); x.strokeStyle = '#000'; x.lineWidth = 1;
+        x.beginPath(); x.moveTo(0, 130.5); x.lineTo(200, 130.5); x.stroke(); // one full row
+        x.beginPath(); x.moveTo(0, 140); x.lineTo(200, 140); x.stroke();     // half of two rows
+        x.save(); x.scale(4, 1); x.lineWidth = 5; x.strokeRect(10, 160, 30, 20); x.restore(); // pen is scaled too
+        x.beginPath(); x.moveTo(-1e9, 195); x.lineTo(1e9, 195); x.setLineDash([4, 4]); x.lineDashOffset = 0; x.lineWidth = 4; x.stroke();)JS");
+    CHECK(c.is(109, 11, 0, 0, 0) && c.is(112, 11, 0, 0, 255) && c.is(19, 20, 0, 0, 0, 0));
+    CHECK(c.is(189, 11, 0, 0, 255) && c.is(191, 20, 0, 0, 0, 0));
+    CHECK(c.is(2, 100, 0, 0, 0, 0) && c.is(10, 100, 255, 0, 0) && c.is(20, 100, 0, 0, 0, 0) && c.is(40, 100, 255, 0, 0));
+    CHECK(c.is(100, 130, 0, 0, 0) && c.is(100, 129, 0, 0, 0, 0) && c.is(100, 131, 0, 0, 0, 0));
+    CHECK(c.is(100, 139, 0, 0, 0, 128) && c.is(100, 140, 0, 0, 0, 128));
+    CHECK(c.is(31, 170, 0, 0, 0) && c.is(49, 170, 0, 0, 0) && c.is(51, 170, 0, 0, 0, 0) && c.is(100, 158, 0, 0, 0) && c.is(100, 157, 0, 0, 0, 128) && c.is(100, 156, 0, 0, 0, 0));
+    int dark = 0;
+    for (int i = 0; i < 200; ++i) dark += c.at(i, 195)[3];
+    CHECK(std::abs(dark / 255 - 100) <= 4); // half of the line is dashes, wherever they start
+    CHECK(c.p.out() == "10/20,2");
+}
+
+void test_canvas_composite() {
+    // Blue at x 0..20 under orange at x 10..30: only blue, both, only orange, neither.
+    struct Case { const char* op; int px[4][4]; };
+    static const Case kCases[] = {
+        {"source-in",        {{0, 0, 0, 0}, {255, 128, 0, 255}, {0, 0, 0, 0}, {0, 0, 0, 0}}},
+        {"source-out",       {{0, 0, 0, 0}, {0, 0, 0, 0}, {255, 128, 0, 255}, {0, 0, 0, 0}}},
+        {"source-atop",      {{0, 0, 255, 255}, {255, 128, 0, 255}, {0, 0, 0, 0}, {0, 0, 0, 0}}},
+        {"destination-over", {{0, 0, 255, 255}, {0, 0, 255, 255}, {255, 128, 0, 255}, {0, 0, 0, 0}}},
+        {"destination-in",   {{0, 0, 0, 0}, {0, 0, 255, 255}, {0, 0, 0, 0}, {0, 0, 0, 0}}},
+        {"destination-out",  {{0, 0, 255, 255}, {0, 0, 0, 0}, {0, 0, 0, 0}, {0, 0, 0, 0}}},
+        {"destination-atop", {{0, 0, 0, 0}, {0, 0, 255, 255}, {255, 128, 0, 255}, {0, 0, 0, 0}}},
+        {"lighter",          {{0, 0, 255, 255}, {255, 128, 255, 255}, {255, 128, 0, 255}, {0, 0, 0, 0}}},
+        {"copy",             {{0, 0, 0, 0}, {255, 128, 0, 255}, {255, 128, 0, 255}, {0, 0, 0, 0}}},
+        {"xor",              {{0, 0, 255, 255}, {0, 0, 0, 0}, {255, 128, 0, 255}, {0, 0, 0, 0}}},
+        {"multiply",         {{0, 0, 255, 255}, {0, 0, 0, 255}, {255, 128, 0, 255}, {0, 0, 0, 0}}},
+        {"screen",           {{0, 0, 255, 255}, {255, 128, 255, 255}, {255, 128, 0, 255}, {0, 0, 0, 0}}},
+        {"difference",       {{0, 0, 255, 255}, {255, 128, 255, 255}, {255, 128, 0, 255}, {0, 0, 0, 0}}},
+    };
+    for (const Case& k : kCases) {
+        Canvas c(std::string("x.fillStyle = '#00f'; x.fillRect(0, 0, 20, 20); x.fillRect(0, 100, 20, 20);"
+                             "x.beginPath(); x.rect(0, 0, 200, 50); x.clip();"
+                             "x.globalCompositeOperation = '") + k.op + "'; x.fillStyle = '#ff8000'; x.fillRect(10, 0, 20, 20);");
+        bool ok = c.is(5, 105, 0, 0, 255); // outside the clip nothing changes
+        for (int i = 0; i < 4; ++i) ok = c.is(5 + i * 10, 10, k.px[i][0], k.px[i][1], k.px[i][2], k.px[i][3]) && ok;
+        if (!ok) std::fprintf(stderr, "  operation %s\n", k.op);
+        CHECK(ok);
+    }
+    Canvas c("x.globalCompositeOperation = 'xor'; x.globalCompositeOperation = 'nonsense'; out.push(x.globalCompositeOperation)");
+    CHECK(c.p.out() == "xor");
+}
+
+void test_canvas_shadow() {
+    Canvas c(R"JS(
+        x.shadowColor = 'rgba(255,0,0,.5)'; x.shadowOffsetX = 50; x.shadowOffsetY = 10;
+        x.fillStyle = '#00f'; x.fillRect(10, 10, 30, 30);
+        x.shadowColor = '#000'; x.shadowBlur = 20; x.shadowOffsetX = 1050; x.shadowOffsetY = 0;
+        x.fillRect(-1000, 100, 60, 60); // only the shadow is in view
+        x.shadowBlur = 1e9; x.shadowOffsetX = 0; x.fillStyle = '#0f0'; x.fillRect(150, 150, 20, 20);
+        x.shadowColor = 'transparent'; x.shadowBlur = 5; x.fillRect(150, 10, 20, 20);)JS");
+    CHECK(c.is(20, 20, 0, 0, 255) && c.is(75, 30, 255, 0, 0, 128) && c.is(75, 15, 0, 0, 0, 0));
+    CHECK(c.at(80, 130)[3] > 240 && c.is(50, 130, 0, 0, 0, 128, 8) && c.at(45, 130)[3] > c.at(40, 130)[3]);
+    CHECK(c.is(160, 160, 0, 255, 0) && c.is(190, 190, 0, 0, 0, 0) && c.is(148, 20, 0, 0, 0, 0));
+}
+
+void test_canvas_paint() {
+    Canvas c(R"JS(
+        const g = x.createLinearGradient(0, 0, 50, 0);
+        x.fillStyle = g; g.addColorStop(0, '#f00'); g.addColorStop(1, '#00f'); // stops added later count
+        x.save(); x.translate(100, 0); x.scale(2, 1); x.fillRect(0, 0, 50, 20); x.restore(); // moves with the transform
+        const r = x.createRadialGradient(50, 50, 10, 50, 50, 20); r.addColorStop(0, '#0f0'); r.addColorStop(1, '#000');
+        x.fillStyle = r; x.fillRect(30, 30, 40, 40);
+        const t = document.createElement('canvas'); t.width = t.height = 10;
+        const y = t.getContext('2d'); y.fillStyle = '#f0f'; y.fillRect(0, 0, 5, 10);
+        const p = x.createPattern(t, 'repeat-x'); y.clearRect(0, 0, 10, 10); // keeps the pixels it was made from
+        x.save(); x.translate(0, 100); x.fillStyle = p; x.fillRect(0, 0, 200, 20); x.restore();
+        const s = document.createElement('canvas'); s.width = 2; s.height = 1;
+        const z = s.getContext('2d'); z.fillStyle = '#f00'; z.fillRect(0, 0, 1, 1); z.fillStyle = '#00f'; z.fillRect(1, 0, 1, 1);
+        x.drawImage(s, 0, 150, 40, 20); x.imageSmoothingEnabled = false; x.drawImage(s, 50, 150, 40, 20);
+        try { x.createRadialGradient(0, 0, -1, 0, 0, 5); } catch (e) { out.push(e.name); }
+        try { x.createLinearGradient(NaN, 0, 1, 1); } catch (e) { out.push(e.name); }
+        try { g.addColorStop(2, 'red'); } catch (e) { out.push(e.name); }
+        try { g.addColorStop(0, 'bogus'); } catch (e) { out.push(e.name); }
+        x.fillStyle = 'red'; x.save(); x.fillStyle = 'rgba(1,2,3,.5)'; out.push(x.fillStyle.replace(/, /g, '/'));
+        x.fillStyle = 'bogus'; x.restore(); out.push(x.fillStyle);)JS");
+    CHECK(c.is(102, 10, 250, 0, 5, 255, 5) && c.is(150, 10, 127, 0, 128, 255, 5) && c.is(198, 10, 4, 0, 251, 255, 5));
+    CHECK(c.is(50, 50, 0, 255, 0) && c.is(65, 50, 0, 121, 0, 255, 8) && c.is(31, 31, 0, 0, 0));
+    CHECK(c.is(2, 105, 255, 0, 255) && c.is(7, 105, 0, 0, 0, 0) && c.is(192, 105, 255, 0, 255) && c.is(2, 115, 0, 0, 0, 0));
+    CHECK(c.is(20, 160, 124, 0, 131, 255, 6) && c.is(69, 160, 255, 0, 0) && c.is(71, 160, 0, 0, 255));
+    CHECK(c.p.out() == "IndexSizeError,TypeError,IndexSizeError,SyntaxError,rgba(1/2/3/0.5),#ff0000");
+}
+
+void test_canvas_text() {
+    Canvas c(R"JS(
+        x.font = 'bold 60px sans-serif'; x.fillStyle = '#000';
+        x.fillText('I', 10, 60);
+        x.save(); x.translate(100, 60); x.rotate(Math.PI / 2); x.fillText('I', 0, 0); x.restore();
+        x.lineWidth = 2; x.strokeStyle = '#f00'; x.strokeText('I', 10, 140);
+        const m = x.measureText('I'), n = x.measureText('II');
+        out.push(Math.abs(n.width - 2 * m.width) < 1, m.actualBoundingBoxAscent > 35 && m.actualBoundingBoxAscent < 50,
+                 m.actualBoundingBoxDescent <= 1, m.fontBoundingBoxAscent > 45);
+        x.font = 'nonsense'; out.push(x.font);
+        x.font = '300px serif'; out.push(x.measureText('M').width > 200);)JS");
+    // Ink of an upright I: taller than wide; turned by 90 degrees it is wider than tall.
+    auto ink = [&](int x0, int y0, int x1, int y1) {
+        std::array<int, 4> b{x1, y1, x0, y0};
+        for (int y = y0; y < y1; ++y)
+            for (int x = x0; x < x1; ++x)
+                if (c.at(x, y)[3] > 127) b = {std::min(b[0], x), std::min(b[1], y), std::max(b[2], x + 1), std::max(b[3], y + 1)};
+        return std::pair<int, int>{b[2] - b[0], b[3] - b[1]};
+    };
+    const auto up = ink(0, 0, 60, 80), turned = ink(80, 40, 200, 100), outline = ink(0, 80, 60, 160);
+    CHECK(up.second > 35 && up.first < up.second / 2);
+    CHECK(std::abs(turned.first - up.second) <= 1 && std::abs(turned.second - up.first) <= 1);
+    CHECK(std::abs(outline.first - up.first - 2) <= 1 && std::abs(outline.second - up.second - 2) <= 1);
+    int filled = 0;
+    for (int x = 0; x < 60; ++x) filled += c.at(x, 118)[3] > 127;
+    CHECK(filled >= 2 && filled <= 6); // two lines of the outline and nothing between them
+    CHECK(c.p.out() == "true,true,true,true,bold 60px sans-serif,true");
+}
+
+void test_canvas_paths() {
+    Canvas c(R"JS(
+        const p = new Path2D('M10 10h40v40h-40z');
+        x.beginPath(); x.rect(100, 100, 20, 20);
+        x.fillStyle = '#f00'; x.fill(p);
+        x.fillStyle = '#00f'; x.fill(); // the path of the context is still the rectangle
+        const q = new Path2D(); q.addPath(p, { a: .5, b: 0, c: 0, d: .5, e: 100, f: 0 });
+        x.fillStyle = '#0f0'; x.fill(q);
+        out.push(x.isPointInPath(p, 20, 20), x.isPointInPath(p, 60, 20), x.isPointInPath(110, 110), x.isPointInPath(90, 110));
+        x.lineWidth = 6; out.push(x.isPointInStroke(p, 52, 30), x.isPointInStroke(p, 30, 30));
+        x.fillStyle = '#000'; x.beginPath(); x.roundRect(10, 100, 60, 40, [20, 0]); x.fill();
+        x.beginPath(); x.moveTo(10, 180); x.arcTo(60, 180, 60, 130, 20); x.lineTo(60, 160); x.lineWidth = 2; x.stroke();
+        try { x.arc(0, 0, -1, 0, 1); } catch (e) { out.push(e.name); }
+        x.beginPath(); x.moveTo(150, 150); x.lineTo(170, 150); x.lineTo(170, 170); x.closePath(); x.lineTo(150, 190); x.stroke();)JS");
+    CHECK(c.is(30, 30, 255, 0, 0) && c.is(110, 110, 0, 0, 255) && c.is(110, 10, 0, 255, 0) && c.is(130, 10, 0, 0, 0, 0));
+    CHECK(c.is(12, 102, 0, 0, 0, 0) && c.is(68, 102, 0, 0, 0) && c.is(12, 138, 0, 0, 0) && c.is(68, 138, 0, 0, 0, 0));
+    CHECK(c.is(30, 180, 0, 0, 0) && c.is(59, 179, 0, 0, 0, 0) && c.is(53, 173, 0, 0, 0, 200, 56));
+    CHECK(c.is(150, 180, 0, 0, 0)); // the line after closePath() starts at the start of the subpath
+    CHECK(c.p.out() == "true,false,true,false,true,false,IndexSizeError");
+
+    Canvas r("x.fillRect(0, 0, 50, 50); x.lineWidth = 9; c.width = c.width; out.push(x.lineWidth); x.fillRect(100, 100, 9, 9);");
+    CHECK(r.is(20, 20, 0, 0, 0, 0) && r.is(104, 104, 0, 0, 0) && r.p.out() == "1");
+}
+
 // Array-like image data is accepted only if it holds all the pixels its size claims.
 void test_put_image_data_bounds() {
     Page p(R"HTML(<canvas id=c width=20 height=20></canvas><script>
@@ -576,6 +764,13 @@ void run_gfx_tests() {
     test_huge_filters();
     test_tiled_background();
     test_canvas_size();
+    test_canvas_clip();
+    test_canvas_stroke();
+    test_canvas_composite();
+    test_canvas_shadow();
+    test_canvas_paint();
+    test_canvas_text();
+    test_canvas_paths();
     test_put_image_data_bounds();
     std::printf("gfx tests: %d passed, %d failed\n", g_gfx_pass, g_gfx_fail);
 }

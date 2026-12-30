@@ -5261,7 +5261,10 @@ constexpr const char* kWebApiPrelude = R"JS(
       if (this.localName === 'img') return this.naturalWidth || 0;
       return this.localName === 'canvas' ? 300 : 0;
     },
-    set(v) { this.setAttribute('width', String(Math.max(0, v | 0))); },
+    set(v) {
+      this.setAttribute('width', String(Math.max(0, v | 0)));
+      if (this.__brwsr_ctx2d) this.__brwsr_ctx2d.reset(); // also for the same size
+    },
     configurable: true
   });
   Object.defineProperty(HTMLElement.prototype, 'height', {
@@ -5271,7 +5274,10 @@ constexpr const char* kWebApiPrelude = R"JS(
       if (this.localName === 'img') return this.naturalHeight || 0;
       return this.localName === 'canvas' ? 150 : 0;
     },
-    set(v) { this.setAttribute('height', String(Math.max(0, v | 0))); },
+    set(v) {
+      this.setAttribute('height', String(Math.max(0, v | 0)));
+      if (this.__brwsr_ctx2d) this.__brwsr_ctx2d.reset(); // also for the same size
+    },
     configurable: true
   });
 
@@ -10653,7 +10659,7 @@ R"JS(
         });
       }
     };
-    regLazy(0, ['CanvasGradient', 'CanvasRenderingContext2D', 'Path2D', 'ImageBitmap', 'createImageBitmap', 'ImageData', 'OffscreenCanvas', 'OffscreenCanvasRenderingContext2D']);
+    regLazy(0, ['CanvasGradient', 'CanvasPattern', 'CanvasRenderingContext2D', 'Path2D', 'ImageBitmap', 'createImageBitmap', 'ImageData', 'OffscreenCanvas', 'OffscreenCanvasRenderingContext2D']);
     regLazy(1, ['WebGLRenderingContext', 'WebGL2RenderingContext', 'WebGLBuffer', 'WebGLShader', 'WebGLProgram', 'WebGLTexture', 'WebGLFramebuffer', 'WebGLRenderbuffer', 'WebGLVertexArrayObject', 'WebGLSampler', 'WebGLSync', 'WebGLQuery', 'WebGLUniformLocation', 'WebGLActiveInfo', 'WebGLShaderPrecisionFormat', 'WebGLContextEvent']);
     regLazy(2, ['Cache', 'CacheStorage', 'ServiceWorker', 'ServiceWorkerRegistration', 'ServiceWorkerContainer', 'caches']);
     regLazy(3, ['IDBKeyRange', 'IDBRequest', 'IDBOpenDBRequest', 'IDBObjectStore', 'IDBIndex', 'IDBCursor', 'IDBCursorWithValue', 'IDBTransaction', 'IDBDatabase', 'IDBFactory', 'indexedDB']);
@@ -10669,105 +10675,243 @@ constexpr const char* kLazyCanvas2D = R"JS(
   // --- HTMLCanvasElement & CanvasRenderingContext2D (real pixel-backed native 2D canvas) ---
   class CanvasGradient {
     constructor(type, x0, y0, r0, x1, y1, r1) {
-      this.__grad = type; this.x0 = +x0 || 0; this.y0 = +y0 || 0; this.r0 = +r0 || 0;
-      this.x1 = +x1 || 0; this.y1 = +y1 || 0; this.r1 = +r1 || 0;
+      const v = [x0, y0, r0, x1, y1, r1].map(Number);
+      if (!v.every(isFinite)) throw new TypeError('The gradient needs finite numbers');
+      if (type === 'radial') { radiusCheck(v[2]); radiusCheck(v[5]); }
+      this.__grad = type;
+      [this.x0, this.y0, this.r0, this.x1, this.y1, this.r1] = v;
       this.stops = [];
+      this._v = 0;
     }
-    addColorStop(offset, color) { this.stops.push([+offset || 0, String(color || '#000')]); }
+    addColorStop(offset, color) {
+      const o = +offset;
+      if (!(o >= 0 && o <= 1)) throw new G.DOMException('The offset is not between 0 and 1', 'IndexSizeError');
+      if (!G.__brwsr_canvas_op(null, 'isColor', String(color))) throw new G.DOMException('Invalid color: ' + color, 'SyntaxError');
+      this.stops.push([o, String(color)]);
+      this._v++;
+    }
   }
+  function matrixOf(a) {
+    const pick = (n, m, d) => a[n] !== undefined ? +a[n] : (a[m] !== undefined ? +a[m] : d);
+    return a ? [pick('a', 'm11', 1), pick('b', 'm12', 0), pick('c', 'm21', 0), pick('d', 'm22', 1), pick('e', 'm41', 0), pick('f', 'm42', 0)]
+             : [1, 0, 0, 1, 0, 0];
+  }
+  class CanvasPattern {
+    constructor(node, repetition) {
+      this.__brwsr_node = node;
+      this.repetition = repetition;
+      this.m = [1, 0, 0, 1, 0, 0];
+      this._v = 0;
+    }
+    setTransform(m) { this.m = matrixOf(m); this._v++; }
+  }
+  const isStyleObject = (v) => v instanceof CanvasGradient || v instanceof CanvasPattern;
+  function radiusCheck(r) {
+    if (r < 0) throw new G.DOMException('The radius provided (' + r + ') is negative', 'IndexSizeError');
+  }
+  // Path methods shared by the context and Path2D; _p() draws or records one operation.
+  const pathMethods = {
+    closePath() { this._p('closePath'); },
+    moveTo(x, y) { this._p('moveTo', +x, +y); },
+    lineTo(x, y) { this._p('lineTo', +x, +y); },
+    bezierCurveTo(a, b, c, d, x, y) { this._p('bezierCurveTo', +a, +b, +c, +d, +x, +y); },
+    quadraticCurveTo(a, b, x, y) { this._p('quadraticCurveTo', +a, +b, +x, +y); },
+    arc(x, y, r, s, e, ccw) { radiusCheck(+r); this._p('arc', +x, +y, +r, +s, +e, !!ccw); },
+    arcTo(x1, y1, x2, y2, r) { radiusCheck(+r); this._p('arcTo', +x1, +y1, +x2, +y2, +r); },
+    ellipse(x, y, rx, ry, rot, s, e, ccw) {
+      radiusCheck(+rx);
+      radiusCheck(+ry);
+      this._p('ellipse', +x, +y, +rx, +ry, +rot, +s, +e, !!ccw);
+    },
+    rect(x, y, w, h) { this._p('rect', +x, +y, +w, +h); },
+    roundRect(x, y, w, h, radii) {
+      x = +x; y = +y; w = +w; h = +h;
+      const list = radii === undefined ? [0]
+        : (radii && typeof radii === 'object' && typeof radii[Symbol.iterator] === 'function') ? Array.from(radii) : [radii];
+      if (list.length < 1 || list.length > 4) throw new RangeError('roundRect needs between 1 and 4 radii');
+      const c = list.map((r) => (r && typeof r === 'object') ? [+(r.x || 0), +(r.y || 0)] : [+r, +r]);
+      for (const r of c) if (r[0] < 0 || r[1] < 0) throw new RangeError('A radius is negative');
+      for (const r of c) if (!isFinite(r[0]) || !isFinite(r[1])) return;
+      if (!isFinite(x) || !isFinite(y) || !isFinite(w) || !isFinite(h)) return;
+      const n = c.length;
+      let tl = c[0], tr = n > 1 ? c[1] : c[0], br = n > 2 ? c[2] : c[0], bl = n > 3 ? c[3] : tr;
+      if (w < 0) { x += w; w = -w; [tl, tr, br, bl] = [tr, tl, bl, br]; }
+      if (h < 0) { y += h; h = -h; [tl, tr, br, bl] = [bl, br, tr, tl]; }
+      const fit = (len, sum) => sum > len ? len / sum : 1;
+      const k = Math.min(fit(w, tl[0] + tr[0]), fit(w, bl[0] + br[0]), fit(h, tl[1] + bl[1]), fit(h, tr[1] + br[1]));
+      const q = Math.PI / 2;
+      this.moveTo(x + tl[0] * k, y);
+      this.ellipse(x + w - tr[0] * k, y + tr[1] * k, tr[0] * k, tr[1] * k, 0, -q, 0);
+      this.ellipse(x + w - br[0] * k, y + h - br[1] * k, br[0] * k, br[1] * k, 0, 0, q);
+      this.ellipse(x + bl[0] * k, y + h - bl[1] * k, bl[0] * k, bl[1] * k, 0, q, 2 * q);
+      this.ellipse(x + tl[0] * k, y + tl[1] * k, tl[0] * k, tl[1] * k, 0, 2 * q, 3 * q);
+      this.closePath();
+    }
+  };
+  function addPathMethods(cls) {
+    for (const k of Object.keys(pathMethods))
+      Object.defineProperty(cls.prototype, k, { value: pathMethods[k], writable: true, configurable: true, enumerable: false });
+  }
+  class Path2D {
+    constructor(src) {
+      this._ops = [];
+      if (src instanceof Path2D) this._ops = src._ops.slice();
+      else if (src !== undefined) this._ops.push(['svgPath', String(src)]);
+    }
+    _p(name, a, b, c, d, e, f, g, h) { this._ops.push([name, a, b, c, d, e, f, g, h]); }
+    addPath(p, m) {
+      if (!(p instanceof Path2D)) throw new TypeError('addPath needs a Path2D');
+      this._ops.push(['group', p._ops.slice(), matrixOf(m)]);
+    }
+  }
+  addPathMethods(Path2D);
+  function initialState() {
+    return {
+      fillStyle: '#000000', strokeStyle: '#000000', fillV: 0, strokeV: 0,
+      globalAlpha: 1, globalCompositeOperation: 'source-over',
+      lineWidth: 1, lineCap: 'butt', lineJoin: 'miter', miterLimit: 10, lineDash: [], lineDashOffset: 0,
+      font: '10px sans-serif', textAlign: 'start', textBaseline: 'alphabetic',
+      shadowBlur: 0, shadowColor: 'rgba(0, 0, 0, 0)', shadowOffsetX: 0, shadowOffsetY: 0,
+      imageSmoothingEnabled: true
+    };
+  }
+  const isRule = (r) => r === 'evenodd';
   class CanvasRenderingContext2D {
     constructor(canvas) {
       this.canvas = canvas;
-      this._fillStyle = '#000000';
-      this._strokeStyle = '#000000';
-      this._globalAlpha = 1;
-      this._lineWidth = 1;
-      this._font = '10px sans-serif';
-      this._textAlign = 'start';
-      this._textBaseline = 'alphabetic';
-      this.globalCompositeOperation = 'source-over';
-      this.lineCap = 'butt';
-      this.lineJoin = 'miter';
-      this.miterLimit = 10;
-      this.lineDashOffset = 0;
-      this._lineDash = [];
-      this.shadowBlur = 0;
-      this.shadowColor = 'rgba(0, 0, 0, 0)';
-      this.shadowOffsetX = 0;
-      this.shadowOffsetY = 0;
-      this.imageSmoothingEnabled = true;
+      this._s = initialState();
+      this._stack = [];
       this._op('init');
     }
     _op(name, a, b, c, d, e, f, g, h, i) {
       return typeof G.__brwsr_canvas_op === 'function' ? G.__brwsr_canvas_op(this.canvas, name, a, b, c, d, e, f, g, h, i) : undefined;
     }
-    get fillStyle() { return this._fillStyle; }
-    set fillStyle(v) { this._fillStyle = v; this._op('fillStyle', v); }
-    get strokeStyle() { return this._strokeStyle; }
-    set strokeStyle(v) { this._strokeStyle = v; this._op('strokeStyle', v); }
-    get globalAlpha() { return this._globalAlpha; }
-    set globalAlpha(v) { this._globalAlpha = +v; this._op('globalAlpha', +v); }
-    get lineWidth() { return this._lineWidth; }
-    set lineWidth(v) { this._lineWidth = +v; this._op('lineWidth', +v); }
-    get font() { return this._font; }
-    set font(v) { this._font = String(v); this._op('font', this._font); }
-    get textAlign() { return this._textAlign; }
-    set textAlign(v) { this._textAlign = String(v); this._op('textAlign', this._textAlign); }
-    get textBaseline() { return this._textBaseline; }
-    set textBaseline(v) { this._textBaseline = String(v); this._op('textBaseline', this._textBaseline); }
-    fillRect(x, y, w, h) { this._op('fillRect', +x || 0, +y || 0, +w || 0, +h || 0); }
-    clearRect(x, y, w, h) { this._op('clearRect', +x || 0, +y || 0, +w || 0, +h || 0); }
-    strokeRect(x, y, w, h) { this._op('strokeRect', +x || 0, +y || 0, +w || 0, +h || 0); }
+    _p(name, a, b, c, d, e, f, g, h) { this._op(name, a, b, c, d, e, f, g, h); }
+    // Assigns a number the page set if the attribute accepts it.
+    _num(key, v, ok) {
+      const n = +v;
+      if (!isFinite(n) || !ok(n)) return;
+      this._s[key] = n;
+      this._op(key, n);
+    }
+    _word(key, v, words) {
+      if (words.indexOf(v) < 0) return;
+      this._s[key] = v;
+      this._op(key, v);
+    }
+    _style(key, version, v) {
+      if (isStyleObject(v)) {
+        this._s[key] = v;
+        this._s[version] = v._v;
+        this._op(key, v);
+        return;
+      }
+      const color = this._op(key, String(v));
+      if (typeof color === 'string') this._s[key] = color;
+    }
+    // Gradients and patterns may change after they were assigned.
+    _syncFill() { const f = this._s.fillStyle; if (typeof f === 'object' && f._v !== this._s.fillV) this.fillStyle = f; }
+    _syncStroke() { const f = this._s.strokeStyle; if (typeof f === 'object' && f._v !== this._s.strokeV) this.strokeStyle = f; }
+    get fillStyle() { return this._s.fillStyle; }
+    set fillStyle(v) { this._style('fillStyle', 'fillV', v); }
+    get strokeStyle() { return this._s.strokeStyle; }
+    set strokeStyle(v) { this._style('strokeStyle', 'strokeV', v); }
+    get globalAlpha() { return this._s.globalAlpha; }
+    set globalAlpha(v) { this._num('globalAlpha', v, (n) => n >= 0 && n <= 1); }
+    get globalCompositeOperation() { return this._s.globalCompositeOperation; }
+    set globalCompositeOperation(v) { if (this._op('globalCompositeOperation', String(v))) this._s.globalCompositeOperation = String(v); }
+    get lineWidth() { return this._s.lineWidth; }
+    set lineWidth(v) { this._num('lineWidth', v, (n) => n > 0); }
+    get lineCap() { return this._s.lineCap; }
+    set lineCap(v) { this._word('lineCap', String(v), ['butt', 'round', 'square']); }
+    get lineJoin() { return this._s.lineJoin; }
+    set lineJoin(v) { this._word('lineJoin', String(v), ['miter', 'round', 'bevel']); }
+    get miterLimit() { return this._s.miterLimit; }
+    set miterLimit(v) { this._num('miterLimit', v, (n) => n > 0); }
+    get lineDashOffset() { return this._s.lineDashOffset; }
+    set lineDashOffset(v) { this._num('lineDashOffset', v, () => true); }
+    get shadowBlur() { return this._s.shadowBlur; }
+    set shadowBlur(v) { this._num('shadowBlur', v, (n) => n >= 0); }
+    get shadowOffsetX() { return this._s.shadowOffsetX; }
+    set shadowOffsetX(v) { this._num('shadowOffsetX', v, () => true); }
+    get shadowOffsetY() { return this._s.shadowOffsetY; }
+    set shadowOffsetY(v) { this._num('shadowOffsetY', v, () => true); }
+    get shadowColor() { return this._s.shadowColor; }
+    set shadowColor(v) { const c = this._op('shadowColor', String(v)); if (typeof c === 'string') this._s.shadowColor = c; }
+    get imageSmoothingEnabled() { return this._s.imageSmoothingEnabled; }
+    set imageSmoothingEnabled(v) { this._s.imageSmoothingEnabled = !!v; this._op('imageSmoothingEnabled', !!v); }
+    get font() { return this._s.font; }
+    set font(v) { if (this._op('font', String(v))) this._s.font = String(v); }
+    get textAlign() { return this._s.textAlign; }
+    set textAlign(v) { this._word('textAlign', String(v), ['start', 'end', 'left', 'right', 'center']); }
+    get textBaseline() { return this._s.textBaseline; }
+    set textBaseline(v) { this._word('textBaseline', String(v), ['top', 'hanging', 'middle', 'alphabetic', 'ideographic', 'bottom']); }
+    fillRect(x, y, w, h) { this._syncFill(); this._op('fillRect', +x, +y, +w, +h); }
+    clearRect(x, y, w, h) { this._op('clearRect', +x, +y, +w, +h); }
+    strokeRect(x, y, w, h) { this._syncStroke(); this._op('strokeRect', +x, +y, +w, +h); }
     beginPath() { this._op('beginPath'); }
-    moveTo(x, y) { this._op('moveTo', +x || 0, +y || 0); }
-    lineTo(x, y) { this._op('lineTo', +x || 0, +y || 0); }
-    closePath() { this._op('closePath'); }
-    arc(x, y, r, sa, ea, ccw) { this._op('arc', +x || 0, +y || 0, +r || 0, +sa || 0, +ea || 0, !!ccw); }
-    arcTo(x1, y1, x2, y2) { this._op('lineTo', +x1 || 0, +y1 || 0); this._op('lineTo', +x2 || 0, +y2 || 0); }
-    bezierCurveTo(cp1x, cp1y, cp2x, cp2y, x, y) { this._op('bezierCurveTo', +cp1x || 0, +cp1y || 0, +cp2x || 0, +cp2y || 0, +x || 0, +y || 0); }
-    quadraticCurveTo(cpx, cpy, x, y) { this._op('quadraticCurveTo', +cpx || 0, +cpy || 0, +x || 0, +y || 0); }
-    ellipse(x, y, rx, ry, rot, sa, ea, ccw) { this._op('ellipse', +x || 0, +y || 0, +rx || 0, +ry || 0, +rot || 0, +sa || 0, +ea || 0, !!ccw); }
-    rect(x, y, w, h) { this._op('rect', +x || 0, +y || 0, +w || 0, +h || 0); }
-    roundRect(x, y, w, h, r) { const rv = Array.isArray(r) ? (+r[0] || 0) : (+r || 0); this._op('roundRect', +x || 0, +y || 0, +w || 0, +h || 0, rv); }
-    _replayPath(p) {
-      if (!p || !Array.isArray(p._ops)) return;
-      this.beginPath();
-      for (let i = 0; i < p._ops.length; i++) {
-        const op = p._ops[i];
-        const fn = op && this[op[0]];
-        if (typeof fn === 'function') fn.apply(this, op.slice(1));
+    _replay(ops) {
+      for (let i = 0; i < ops.length; i++) {
+        const o = ops[i];
+        if (o[0] === 'group') {
+          const m = o[2];
+          this._op('pushPathTransform', m[0], m[1], m[2], m[3], m[4], m[5]);
+          this._replay(o[1]);
+          this._op('popPathTransform');
+        } else {
+          this._op(o[0], o[1], o[2], o[3], o[4], o[5], o[6], o[7], o[8]);
+        }
+      }
+    }
+    // Runs an operation on a Path2D and keeps the current path of the context.
+    _withPath(p, name, a, b, c) {
+      this._op('pushPath');
+      try {
+        this._replay(p._ops);
+        return this._op(name, a, b, c);
+      } finally {
+        this._op('popPath');
       }
     }
     fill(a, b) {
-      if (a instanceof Path2D) {
-        this._replayPath(a);
-        this._op('fill', b === 'evenodd');
-      } else {
-        this._op('fill', a === 'evenodd');
-      }
+      this._syncFill();
+      if (a instanceof Path2D) this._withPath(a, 'fill', isRule(b));
+      else this._op('fill', isRule(a));
     }
     stroke(p) {
-      if (p instanceof Path2D) this._replayPath(p);
-      this._op('stroke');
+      this._syncStroke();
+      if (p instanceof Path2D) this._withPath(p, 'stroke');
+      else this._op('stroke');
     }
-    save() { this._op('save'); }
-    restore() { this._op('restore'); }
-    translate(x, y) { this._op('translate', +x || 0, +y || 0); }
-    scale(x, y) { this._op('scale', +x || 0, +y || 0); }
-    rotate(a) { this._op('rotate', +a || 0); }
-    transform(a, b, c, d, e, f) { this._op('transform', +a || 0, +b || 0, +c || 0, +d || 0, +e || 0, +f || 0); }
+    clip(a, b) {
+      if (a instanceof Path2D) this._withPath(a, 'clip', isRule(b));
+      else this._op('clip', isRule(a));
+    }
+    isPointInPath(a, b, c, d) {
+      if (a instanceof Path2D) return !!this._withPath(a, 'isPointInPath', +b, +c, isRule(d));
+      return !!this._op('isPointInPath', +a, +b, isRule(c));
+    }
+    isPointInStroke(a, b, c) {
+      if (a instanceof Path2D) return !!this._withPath(a, 'isPointInStroke', +b, +c);
+      return !!this._op('isPointInStroke', +a, +b);
+    }
+    save() { this._stack.push(Object.assign({}, this._s)); this._op('save'); }
+    restore() {
+      if (this._stack.length) this._s = this._stack.pop();
+      this._op('restore');
+    }
+    reset() {
+      this._s = initialState();
+      this._stack = [];
+      this._op('reset');
+    }
+    translate(x, y) { this._op('translate', +x, +y); }
+    scale(x, y) { this._op('scale', +x, +y); }
+    rotate(a) { this._op('rotate', +a); }
+    transform(a, b, c, d, e, f) { this._op('transform', +a, +b, +c, +d, +e, +f); }
     setTransform(a, b, c, d, e, f) {
-      if (a && typeof a === 'object') {
-        const ma = a.a !== undefined ? +a.a : (a.m11 !== undefined ? +a.m11 : 1);
-        const mb = a.b !== undefined ? +a.b : (a.m12 !== undefined ? +a.m12 : 0);
-        const mc = a.c !== undefined ? +a.c : (a.m21 !== undefined ? +a.m21 : 0);
-        const md = a.d !== undefined ? +a.d : (a.m22 !== undefined ? +a.m22 : 1);
-        const me = a.e !== undefined ? +a.e : (a.m41 !== undefined ? +a.m41 : 0);
-        const mf = a.f !== undefined ? +a.f : (a.m42 !== undefined ? +a.m42 : 0);
-        this._op('setTransform', ma, mb, mc, md, me, mf);
-      } else {
-        this._op('setTransform', +a || 0, +b || 0, +c || 0, +d || 0, +e || 0, +f || 0);
-      }
+      if (a === undefined || (a && typeof a === 'object')) [a, b, c, d, e, f] = matrixOf(a);
+      this._op('setTransform', +a, +b, +c, +d, +e, +f);
     }
     resetTransform() { this._op('resetTransform'); }
     getTransform() {
@@ -10775,37 +10919,38 @@ constexpr const char* kLazyCanvas2D = R"JS(
       return new DOMMatrix([m.a, m.b, m.c, m.d, m.e, m.f]);
     }
     getContextAttributes() { return { alpha: true, colorSpace: 'srgb', desynchronized: false, willReadFrequently: false }; }
-    clip() {}
     setLineDash(segs) {
-      if (!segs || typeof segs[Symbol.iterator] !== 'function') return;
+      if (!segs || typeof segs[Symbol.iterator] !== 'function') throw new TypeError('setLineDash needs a sequence');
       const out = [];
       for (const v of segs) {
         const n = Number(v);
         if (!isFinite(n) || n < 0) return;
         out.push(n);
       }
-      this._lineDash = (out.length % 2 === 1) ? out.concat(out) : out;
+      this._s.lineDash = (out.length % 2 === 1) ? out.concat(out) : out;
+      this._op('lineDash', this._s.lineDash);
     }
-    getLineDash() { return this._lineDash ? this._lineDash.slice() : []; }
-    isPointInPath() { return false; }
+    getLineDash() { return this._s.lineDash.slice(); }
     measureText(s) {
-      const str = String(s === undefined ? '' : s);
-      const w = this._op('measureText', str);
-      const width = typeof w === 'number' ? w : str.length * 8;
+      const m = this._op('measureText', String(s === undefined ? '' : s)) || [0, 0, 0, 0, 0, 0, 0];
       return {
-        width,
-        actualBoundingBoxLeft: 0,
-        actualBoundingBoxRight: width,
-        actualBoundingBoxAscent: 8,
-        actualBoundingBoxDescent: 2,
-        fontBoundingBoxAscent: 10,
-        fontBoundingBoxDescent: 3,
-        emHeightAscent: 10,
-        emHeightDescent: 3
+        width: m[0],
+        actualBoundingBoxLeft: m[1],
+        actualBoundingBoxRight: m[2],
+        actualBoundingBoxAscent: m[3],
+        actualBoundingBoxDescent: m[4],
+        fontBoundingBoxAscent: m[5],
+        fontBoundingBoxDescent: m[6],
+        emHeightAscent: m[5],
+        emHeightDescent: m[6]
       };
     }
-    fillText(s, x, y) { this._op('fillText', String(s === undefined ? '' : s), +x || 0, +y || 0); }
-    strokeText(s, x, y) { this._op('fillText', String(s === undefined ? '' : s), +x || 0, +y || 0); }
+    _text(name, s, x, y, max) {
+      if (max !== undefined && !(+max > 0)) return;
+      this._op(name, String(s === undefined ? '' : s), +x, +y, max === undefined ? 0 : +max);
+    }
+    fillText(s, x, y, max) { this._syncFill(); this._text('fillText', s, x, y, max); }
+    strokeText(s, x, y, max) { this._syncStroke(); this._text('strokeText', s, x, y, max); }
     drawImage(src, a, b, c, d, e, f, g, h) {
       if (!src) return;
       const target = (src && src.__brwsr_node) ? src.__brwsr_node : src;
@@ -10834,52 +10979,44 @@ constexpr const char* kLazyCanvas2D = R"JS(
       }
       return (iw > 0 && ih > 0) ? new ImageData(data, iw, ih) : { width: iw, height: ih, data, colorSpace: 'srgb' };
     }
-    putImageData(imgData, dx, dy) {
+    putImageData(imgData, dx, dy, sx, sy, sw, sh) {
       if (!imgData || !imgData.data) return;
+      if (sw !== undefined && sh !== undefined) {
+        // Only the dirty part is copied.
+        const iw = imgData.width | 0, ih = imgData.height | 0;
+        const x0 = Math.max(0, Math.min(sx | 0, (sx | 0) + (sw | 0))), y0 = Math.max(0, Math.min(sy | 0, (sy | 0) + (sh | 0)));
+        const w = Math.min(iw, Math.max(sx | 0, (sx | 0) + (sw | 0))) - x0, h = Math.min(ih, Math.max(sy | 0, (sy | 0) + (sh | 0))) - y0;
+        if (w <= 0 || h <= 0) return;
+        const part = new Uint8ClampedArray(w * h * 4);
+        for (let y = 0; y < h; y++) {
+          const at = ((y0 + y) * iw + x0) * 4;
+          part.set(imgData.data.subarray(at, at + w * 4), y * w * 4);
+        }
+        this._op('putImageData', part, w, h, (dx | 0) + x0, (dy | 0) + y0);
+        return;
+      }
       this._op('putImageData', imgData.data, imgData.width | 0, imgData.height | 0, dx | 0, dy | 0);
     }
     createLinearGradient(x0, y0, x1, y1) { return new CanvasGradient('linear', x0, y0, 0, x1, y1, 0); }
     createRadialGradient(x0, y0, r0, x1, y1, r1) { return new CanvasGradient('radial', x0, y0, r0, x1, y1, r1); }
-    createPattern() { return {}; }
-  }
-  class Path2D {
-    constructor(src) {
-      this._ops = [];
-      if (src instanceof Path2D) this._ops = src._ops.slice();
-      else if (typeof src === 'string') this._d = src;
-    }
-    addPath(p) { if (p && Array.isArray(p._ops)) this._ops.push(...p._ops); }
-    closePath() { this._ops.push(['closePath']); }
-    moveTo(x, y) { this._ops.push(['moveTo', +x || 0, +y || 0]); }
-    lineTo(x, y) { this._ops.push(['lineTo', +x || 0, +y || 0]); }
-    bezierCurveTo(a, b, c, d, e, f) { this._ops.push(['bezierCurveTo', +a||0, +b||0, +c||0, +d||0, +e||0, +f||0]); }
-    quadraticCurveTo(a, b, c, d) { this._ops.push(['quadraticCurveTo', +a||0, +b||0, +c||0, +d||0]); }
-    arc(x, y, r, s, e, ccw) { this._ops.push(['arc', +x||0, +y||0, +r||0, +s||0, +e||0, !!ccw]); }
-    arcTo(x1, y1, x2, y2, r) { this._ops.push(['arcTo', +x1||0, +y1||0, +x2||0, +y2||0, +r||0]); }
-    ellipse(x, y, rx, ry, rot, s, e, ccw) { this._ops.push(['ellipse', +x||0, +y||0, +rx||0, +ry||0, +rot||0, +s||0, +e||0, !!ccw]); }
-    rect(x, y, w, h) { this._ops.push(['rect', +x||0, +y||0, +w||0, +h||0]); }
-    roundRect(x, y, w, h, radii) {
-      const r = Array.isArray(radii) ? (+radii[0] || 0) : (+radii || 0);
-      this._ops.push(['roundRect', +x||0, +y||0, +w||0, +h||0, r]);
+    createConicGradient(angle, x, y) { return new CanvasGradient('conic', x, y, angle, 0, 0, 0); }
+    createPattern(image, repetition) {
+      const rep = (repetition === null || repetition === '') ? 'repeat' : String(repetition);
+      if (['repeat', 'repeat-x', 'repeat-y', 'no-repeat'].indexOf(rep) < 0) {
+        throw new G.DOMException('Invalid repetition: ' + rep, 'SyntaxError');
+      }
+      const src = image && image.__brwsr_node ? image.__brwsr_node : image;
+      if (!src || typeof G.__brwsr_create_image_bitmap !== 'function') return null;
+      this._op('loadImage', src);
+      const res = G.__brwsr_create_image_bitmap(src, false, 0, 0, 0, 0); // the pattern keeps the pixels as they are now
+      return (Array.isArray(res) && res[0]) ? new CanvasPattern(res[0], rep) : null;
     }
   }
+  addPathMethods(CanvasRenderingContext2D);
   G.Path2D = Path2D;
   G.CanvasGradient = CanvasGradient;
+  G.CanvasPattern = CanvasPattern;
   G.CanvasRenderingContext2D = CanvasRenderingContext2D;
-  CanvasRenderingContext2D.prototype.roundRect = function(x, y, w, h, radii) {
-    const rx = +x || 0, ry = +y || 0, rw = +w || 0, rh = +h || 0;
-    const rad = Math.min(Math.abs(rw) / 2, Math.abs(rh) / 2, Math.max(0, Array.isArray(radii) ? (+radii[0] || 0) : (+radii || 0)));
-    this.moveTo(rx + rad, ry);
-    this.lineTo(rx + rw - rad, ry);
-    this.quadraticCurveTo(rx + rw, ry, rx + rw, ry + rad);
-    this.lineTo(rx + rw, ry + rh - rad);
-    this.quadraticCurveTo(rx + rw, ry + rh, rx + rw - rad, ry + rh);
-    this.lineTo(rx + rad, ry + rh);
-    this.quadraticCurveTo(rx, ry + rh, rx, ry + rh - rad);
-    this.lineTo(rx, ry + rad);
-    this.quadraticCurveTo(rx, ry, rx + rad, ry);
-    this.closePath();
-  };
   class ImageBitmap {
     constructor(node, w, h) {
       this.__brwsr_node = node || null;
@@ -10952,11 +11089,13 @@ constexpr const char* kLazyCanvas2D = R"JS(
     set width(v) {
       this._w = Math.max(0, v | 0);
       if (this.__brwsr_node) this.__brwsr_node.setAttribute('width', String(this._w));
+      if (this.__brwsr_ctx2d) this.__brwsr_ctx2d.reset();
     }
     get height() { return this._h; }
     set height(v) {
       this._h = Math.max(0, v | 0);
       if (this.__brwsr_node) this.__brwsr_node.setAttribute('height', String(this._h));
+      if (this.__brwsr_ctx2d) this.__brwsr_ctx2d.reset();
     }
     getContext(type, attrs) {
       const target = this.__brwsr_node || this;
@@ -16551,9 +16690,13 @@ void init_dom_bindings(DomBridge* b) {
     rt->globals[rt->internGlobal("__brwsr_canvas_op")] = make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
         auto* br = get_bridge(r);
         if (!br || !br->doc || argc < 2) return JS_UNDEF;
+        std::string op = r->toString(a[1]);
+        if (op == "isColor") {
+            Color col;
+            return argc >= 3 && parse_css_color(r->toString(a[2]), col) ? JS_TRUE : JS_FALSE;
+        }
         Node* n = unwrap_node(r, a[0]);
         if (!n) return JS_UNDEF;
-        std::string op = r->toString(a[1]);
         if (op == "toDataURL") {
             auto wit = br->webgl_contexts.find(n->id);
             if (wit != br->webgl_contexts.end() && wit->second) {
@@ -16579,50 +16722,116 @@ void init_dom_bindings(DomBridge* b) {
         auto num = [&](u32 idx, float def = 0.0f) -> float {
             return (idx < argc && a[idx] != JS_UNDEF) ? static_cast<float>(toNumber(a[idx])) : def;
         };
-        auto parse_style = [&](JSVal v, bool is_fill) {
-            if (isTag(v, TAG_OBJ)) {
-                JSVal gt = r->getProp(v, r->internProp("__grad"));
-                if (isTag(gt, TAG_STR)) {
-                    std::string kind = r->toString(gt);
-                    CanvasGradientSpec g;
-                    g.type = (kind == "radial") ? CanvasGradientSpec::Type::Radial : CanvasGradientSpec::Type::Linear;
-                    g.x0 = static_cast<float>(toNumber(r->getProp(v, r->internProp("x0"))));
-                    g.y0 = static_cast<float>(toNumber(r->getProp(v, r->internProp("y0"))));
-                    g.r0 = static_cast<float>(toNumber(r->getProp(v, r->internProp("r0"))));
-                    g.x1 = static_cast<float>(toNumber(r->getProp(v, r->internProp("x1"))));
-                    g.y1 = static_cast<float>(toNumber(r->getProp(v, r->internProp("y1"))));
-                    g.r1 = static_cast<float>(toNumber(r->getProp(v, r->internProp("r1"))));
-                    JSVal sv = r->getProp(v, r->internProp("stops"));
-                    if (isTag(sv, TAG_ARR)) {
-                        JSArray* arr = asPtr<JSArray>(sv);
-                        for (u32 i = 0; i < arr->len; ++i) {
-                            if (!isTag(arr->data[i], TAG_ARR)) continue;
-                            JSArray* stp = asPtr<JSArray>(arr->data[i]);
-                            if (stp->len >= 2) {
-                                Color col;
-                                if (parse_css_color(r->toString(stp->data[1]), col))
-                                    g.stops.emplace_back(static_cast<float>(toNumber(stp->data[0])), col);
-                            }
-                        }
-                    }
-                    std::sort(g.stops.begin(), g.stops.end(),
-                              [](const auto& x, const auto& y) { return x.first < y.first; });
-                    if (is_fill) c.set_fill_gradient(g); else c.set_stroke_gradient(g);
-                    return;
+        // Colour as the style attributes return it, or undefined if the value is not a colour.
+        auto parse_color = [&](JSVal v, Color& col) -> JSVal {
+            if (!parse_css_color(r->toString(v), col)) return JS_UNDEF;
+            char buf[64];
+            if (col.a == 255) {
+                std::snprintf(buf, sizeof(buf), "#%02x%02x%02x", col.r, col.g, col.b);
+            } else {
+                // Two decimals if they give the same byte again, else three.
+                double al = std::round(col.a / 2.55) / 100.0;
+                if (static_cast<int>(std::round(al * 255.0)) != col.a) al = std::round(col.a / 0.255) / 1000.0;
+                std::snprintf(buf, sizeof(buf), "rgba(%d, %d, %d, %g)", col.r, col.g, col.b, al);
+            }
+            return fromPtr(TAG_STR, r->newString(buf));
+        };
+        auto prop_num = [&](JSVal o, const char* name) { return static_cast<float>(toNumber(r->getProp(o, r->internProp(name)))); };
+        auto parse_style = [&](JSVal v, bool is_fill) -> JSVal {
+            if (!isTag(v, TAG_OBJ)) {
+                Color col;
+                const JSVal text = parse_color(v, col);
+                if (text != JS_UNDEF) {
+                    if (is_fill) c.set_fill_color(col); else c.set_stroke_color(col);
                 }
+                return text;
             }
-            Color col;
-            if (parse_css_color(r->toString(v), col)) {
-                if (is_fill) c.set_fill_color(col); else c.set_stroke_color(col);
+            auto sh = std::make_shared<CanvasShader>();
+            const JSVal gt = r->getProp(v, r->internProp("__grad"));
+            if (isTag(gt, TAG_STR)) {
+                const std::string kind = r->toString(gt);
+                sh->type = kind == "radial" ? CanvasShader::Type::Radial
+                         : kind == "conic" ? CanvasShader::Type::Conic : CanvasShader::Type::Linear;
+                sh->x0 = prop_num(v, "x0");
+                sh->y0 = prop_num(v, "y0");
+                sh->r0 = prop_num(v, "r0");
+                sh->x1 = prop_num(v, "x1");
+                sh->y1 = prop_num(v, "y1");
+                sh->r1 = prop_num(v, "r1");
+                const JSVal sv = r->getProp(v, r->internProp("stops"));
+                for (u32 i = 0; isTag(sv, TAG_ARR) && i < asPtr<JSArray>(sv)->len; ++i) {
+                    const JSVal st = asPtr<JSArray>(sv)->data[i];
+                    if (!isTag(st, TAG_ARR) || asPtr<JSArray>(st)->len < 2) continue;
+                    Color col;
+                    if (parse_css_color(r->toString(asPtr<JSArray>(st)->data[1]), col))
+                        sh->stops.push_back({static_cast<float>(toNumber(asPtr<JSArray>(st)->data[0])), col});
+                }
+                std::stable_sort(sh->stops.begin(), sh->stops.end(),
+                                 [](const auto& x, const auto& y) { return x.position < y.position; });
+            } else if (Node* pn = unwrap_node(r, r->getProp(v, r->internProp("__brwsr_node"))); pn && pn->media_image) {
+                sh->type = CanvasShader::Type::Pattern;
+                sh->image = pn->media_image;
+                const std::string rep = r->toString(r->getProp(v, r->internProp("repetition")));
+                sh->repeat_x = rep == "repeat" || rep == "repeat-x";
+                sh->repeat_y = rep == "repeat" || rep == "repeat-y";
+                const JSVal mv = r->getProp(v, r->internProp("m"));
+                if (isTag(mv, TAG_ARR) && asPtr<JSArray>(mv)->len >= 6) {
+                    auto at = [&](u32 i) { return static_cast<float>(toNumber(asPtr<JSArray>(mv)->data[i])); };
+                    sh->pattern_xf = {at(0), at(1), at(2), at(3), at(4), at(5)};
+                }
+            } else {
+                return JS_UNDEF;
             }
+            if (is_fill) c.set_fill_shader(std::move(sh)); else c.set_stroke_shader(std::move(sh));
+            return JS_UNDEF;
+        };
+        auto load_image = [&](Node* src) {
+            if (!src || (src->media_image && src->media_image->valid()) || !src->is_element() || src->tag != "img" ||
+                !br->image_loader || !*br->image_loader) return;
+            std::string_view raw_src = src->attr("src");
+            if (raw_src.empty()) raw_src = src->attr("data-resolved-src");
+            if (raw_src.empty()) return;
+            int iw = 0, ih = 0;
+            const double t_io0 = vmNowMs();
+            (*br->image_loader)(src, raw_src, iw, ih);
+            const double io_ms = vmNowMs() - t_io0;
+            if (r->execDeadlineMs > 0.0 && io_ms > 0.0) r->execDeadlineMs += io_ms;
         };
 
         bool mutated = created;
-        if (op == "fillStyle" && argc >= 3) parse_style(a[2], true);
-        else if (op == "strokeStyle" && argc >= 3) parse_style(a[2], false);
+        if (op == "fillStyle" && argc >= 3) return parse_style(a[2], true);
+        else if (op == "strokeStyle" && argc >= 3) return parse_style(a[2], false);
+        else if (op == "reset") {
+            if (!created) c.resize(cw, ch);
+            n->media_image = c.image();
+            mutated = true;
+        }
         else if (op == "globalAlpha") c.set_global_alpha(num(2, 1.0f));
         else if (op == "lineWidth") c.set_line_width(num(2, 1.0f));
-        else if (op == "font" && argc >= 3) c.set_font(r->toString(a[2]));
+        else if (op == "lineCap" && argc >= 3) {
+            const std::string v = r->toString(a[2]);
+            c.set_line_cap(v == "round" ? LineCap::Round : v == "square" ? LineCap::Square : LineCap::Butt);
+        } else if (op == "lineJoin" && argc >= 3) {
+            const std::string v = r->toString(a[2]);
+            c.set_line_join(v == "round" ? LineJoin::Round : v == "bevel" ? LineJoin::Bevel : LineJoin::Miter);
+        } else if (op == "miterLimit") c.set_miter_limit(num(2, 10.0f));
+        else if (op == "lineDash" && argc >= 3) {
+            std::vector<float> dash;
+            for (u32 i = 0; isTag(a[2], TAG_ARR) && i < asPtr<JSArray>(a[2])->len; ++i)
+                dash.push_back(static_cast<float>(toNumber(asPtr<JSArray>(a[2])->data[i])));
+            c.set_line_dash(std::move(dash));
+        } else if (op == "lineDashOffset") c.set_line_dash_offset(num(2));
+        else if (op == "globalCompositeOperation" && argc >= 3) return c.set_composite(r->toString(a[2])) ? JS_TRUE : JS_FALSE;
+        else if (op == "shadowBlur") c.set_shadow_blur(num(2));
+        else if (op == "shadowOffsetX") c.set_shadow_offset(num(2), NAN);
+        else if (op == "shadowOffsetY") c.set_shadow_offset(NAN, num(2));
+        else if (op == "shadowColor" && argc >= 3) {
+            Color col;
+            const JSVal text = parse_color(a[2], col);
+            if (text != JS_UNDEF) c.set_shadow_color(col);
+            return text;
+        } else if (op == "imageSmoothingEnabled") c.set_smoothing(argc >= 3 && isTruthy(a[2]));
+        else if (op == "font" && argc >= 3) return c.set_font(r->toString(a[2])) ? JS_TRUE : JS_FALSE;
         else if (op == "textAlign" && argc >= 3) c.set_text_align(r->toString(a[2]));
         else if (op == "textBaseline" && argc >= 3) c.set_text_baseline(r->toString(a[2]));
         else if (op == "fillRect") { c.fill_rect(num(2), num(3), num(4), num(5)); mutated = true; }
@@ -16637,7 +16846,15 @@ void init_dom_bindings(DomBridge* b) {
         else if (op == "arc") c.arc(num(2), num(3), num(4), num(5), num(6), argc >= 8 && isTruthy(a[7]));
         else if (op == "ellipse") c.ellipse(num(2), num(3), num(4), num(5), num(6), num(7), num(8), argc >= 10 && isTruthy(a[9]));
         else if (op == "rect") c.rect(num(2), num(3), num(4), num(5));
-        else if (op == "roundRect") c.round_rect(num(2), num(3), num(4), num(5), num(6));
+        else if (op == "arcTo") c.arc_to(num(2), num(3), num(4), num(5), num(6));
+        else if (op == "svgPath" && argc >= 3) c.svg_path(r->toString(a[2]));
+        else if (op == "pushPath") c.push_path();
+        else if (op == "popPath") c.pop_path();
+        else if (op == "pushPathTransform") c.push_path_transform({num(2), num(3), num(4), num(5), num(6), num(7)});
+        else if (op == "popPathTransform") c.pop_path_transform();
+        else if (op == "clip") c.clip(argc >= 3 && isTruthy(a[2]));
+        else if (op == "isPointInPath") return c.is_point_in_path(num(2), num(3), argc >= 5 && isTruthy(a[4])) ? JS_TRUE : JS_FALSE;
+        else if (op == "isPointInStroke") return c.is_point_in_stroke(num(2), num(3)) ? JS_TRUE : JS_FALSE;
         else if (op == "fill") { c.fill(argc >= 3 && isTruthy(a[2])); mutated = true; }
         else if (op == "stroke") { c.stroke(); mutated = true; }
         else if (op == "save") c.save();
@@ -16660,11 +16877,18 @@ void init_dom_bindings(DomBridge* b) {
             return fromPtr(TAG_OBJ, o);
         } else if (op == "measureText" && argc >= 3) {
             if (!br->canvas_fonts) br->canvas_fonts = std::make_shared<FontEngine>();
-            return fromNum(c.measure_text(r->toString(a[2]), *br->canvas_fonts));
-        } else if (op == "fillText" && argc >= 5) {
+            const CanvasTextMetrics m = c.measure_text(r->toString(a[2]), *br->canvas_fonts);
+            const float v[] = {m.width, m.left, m.right, m.ascent, m.descent, m.font_ascent, m.font_descent};
+            JSArray* arr = r->newArray(static_cast<u32>(std::size(v)));
+            for (u32 i = 0; i < std::size(v); ++i) arr->data[i] = fromNum(v[i]);
+            return fromPtr(TAG_ARR, arr);
+        } else if ((op == "fillText" || op == "strokeText") && argc >= 5) {
             if (!br->canvas_fonts) br->canvas_fonts = std::make_shared<FontEngine>();
-            c.fill_text(r->toString(a[2]), num(3), num(4), *br->canvas_fonts);
+            if (op == "fillText") c.fill_text(r->toString(a[2]), num(3), num(4), *br->canvas_fonts, num(5));
+            else c.stroke_text(r->toString(a[2]), num(3), num(4), *br->canvas_fonts, num(5));
             mutated = true;
+        } else if (op == "loadImage" && argc >= 3) {
+            load_image(unwrap_node(r, a[2]));
         } else if (op == "drawImage" && argc >= 11) {
             Node* src_node = unwrap_node(r, a[2]);
             if (!src_node && isTag(a[2], TAG_OBJ)) {
@@ -16672,19 +16896,7 @@ void init_dom_bindings(DomBridge* b) {
                 src_node = unwrap_node(r, inner);
             }
             if (src_node) sync_webgl_node(br, src_node);
-            if (src_node && (!src_node->media_image || !src_node->media_image->valid()) &&
-                src_node->is_element() && src_node->tag == "img" &&
-                br->image_loader && *br->image_loader) {
-                std::string_view raw_src = src_node->attr("src");
-                if (raw_src.empty()) raw_src = src_node->attr("data-resolved-src");
-                if (!raw_src.empty()) {
-                    int iw = 0, ih = 0;
-                    const double t_io0 = vmNowMs();
-                    (*br->image_loader)(src_node, raw_src, iw, ih);
-                    const double io_ms = vmNowMs() - t_io0;
-                    if (r->execDeadlineMs > 0.0 && io_ms > 0.0) r->execDeadlineMs += io_ms;
-                }
-            }
+            load_image(src_node);
             if (src_node && src_node->media_image && src_node->media_image->valid()) {
                 const float iw = static_cast<float>(src_node->media_image->width);
                 const float ih = static_cast<float>(src_node->media_image->height);
