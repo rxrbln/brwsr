@@ -50,7 +50,7 @@ struct DomPointerEvent {
     bool is_primary = true;
     bool ctrl = false, shift = false, alt = false, meta = false;
     int detail = 0;
-    Node* related_target = nullptr;
+    NodeRef related_target;
 };
 
 struct DomKeyboardEvent {
@@ -161,6 +161,26 @@ public:
     bool dispatch_input_event(Node* target, std::string_view event_type, const DomInputEvent& info);
     bool dispatch_submit_event(Node* form, Node* submitter = nullptr);
     bool dispatch_touch_event(Node* target, std::string_view event_type, float client_x, float client_y, int64_t touch_id);
+    // Same, for a target an earlier handler may have destroyed: nothing is dispatched once it is gone.
+    bool dispatch_event(const NodeRef& t, std::string_view type, bool* out_default_prevented = nullptr) {
+        if (out_default_prevented) *out_default_prevented = false;
+        return t && dispatch_event(t.get(), type, out_default_prevented);
+    }
+    bool dispatch_mouse_event(const NodeRef& t, std::string_view type, const DomPointerEvent& info) {
+        return !t || dispatch_mouse_event(t.get(), type, info);
+    }
+    bool dispatch_pointer_event(const NodeRef& t, std::string_view type, const DomPointerEvent& info) {
+        return !t || dispatch_pointer_event(t.get(), type, info);
+    }
+    bool dispatch_focus_event(const NodeRef& t, std::string_view type, Node* related_target = nullptr) {
+        return !t || dispatch_focus_event(t.get(), type, related_target);
+    }
+    bool dispatch_input_event(const NodeRef& t, std::string_view type, const DomInputEvent& info) {
+        return !t || dispatch_input_event(t.get(), type, info);
+    }
+    bool dispatch_touch_event(const NodeRef& t, std::string_view type, float client_x, float client_y, int64_t touch_id) {
+        return !t || dispatch_touch_event(t.get(), type, client_x, client_y, touch_id);
+    }
     bool dispatch_window_event(std::string_view event_type);
     // Virtual time (default, headless): a tick moves the page clock by advance_ms without waiting. Timers and
     // animation frames run at their own times on it. Real time: advance_ms is ignored, only due timers fire.

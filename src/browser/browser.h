@@ -355,13 +355,13 @@ private:
     bool tick_css_transitions(float dt_sec);
     bool tick_media_players(float dt_sec);
     bool tick_animated_images(float dt_sec);
-    bool update_range_from_pointer(Node* n, float doc_x, float doc_y, bool fire_change);
+    bool update_range_from_pointer(NodeRef n, float doc_x, float doc_y, bool fire_change);
     MediaElementPlayer* ensure_media_player(Node* node);
-    void load_media_element(Node* node, std::string_view override_src = {}, bool allow_async = false,
+    void load_media_element(NodeRef node, std::string_view override_src = {}, bool allow_async = false,
                             bool allow_remote = true);
     void collect_media_elements(bool allow_remote = true);
     void clamp_scroll(bool allow_overscroll = false);
-    void focus_node(Node* target);
+    void focus_node(NodeRef target);
     void clear_active_state();
     void set_active_state(Node* node);
     DomPointerEvent make_pointer_event(float sx, float sy, float dx, float dy, int button,
@@ -369,16 +369,20 @@ private:
                                        bool ctrl, bool shift, bool alt, bool meta,
                                        int detail, Node* related) const;
     DomKeyboardEvent make_keyboard_event(const InputEvent& ev) const;
+    void flush_layout();
+    bool layout_has_dead_nodes() const { return _layout_node_died && _doc && _doc->dirty_layout; }
+    // The layout tree holds raw node pointers: look nodes up through this, not through _layout.
+    Node* hit_node(float doc_x, float doc_y);
     void update_hover(int mx, int my, const InputEvent* src_ev = nullptr);
     void handle_mouse_down(const InputEvent& ev);
     void handle_mouse_up(const InputEvent& ev);
     void handle_click(int mx, int my);
-    void activate_element(Node* hit, const InputEvent& ev, float dx, float dy);
+    void activate_element(NodeRef hit, const InputEvent& ev, float dx, float dy);
     void handle_key_event(const InputEvent& ev, bool is_down);
     void handle_text_input(const InputEvent& ev);
     void cycle_focus(bool backwards);
-    void submit_form(Node* form, Node* submitter, bool fire_event, bool defer = false);
-    void reset_form(Node* form);
+    void submit_form(NodeRef form, NodeRef submitter, bool fire_event, bool defer = false);
+    void reset_form(NodeRef form);
     void position_caret_at(Node* node, float doc_x, float doc_y);
     bool select_popup_rect(Rect& out_rect, std::vector<Node*>& out_opts) const;
     void handle_touch_down(const InputEvent& ev);
@@ -389,6 +393,7 @@ private:
     bool  _headless = false;
     bool  _destroying = false;
     bool _in_layout_query = false;
+    bool _layout_node_died = false;
     int64_t _last_layout_flush_ms = 0;
     int64_t _last_layout_flush_dur_ms = 0;
     DeviceProfile _profile = DeviceProfile::Desktop;

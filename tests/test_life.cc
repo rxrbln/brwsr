@@ -611,6 +611,162 @@ void test_cross_site_frame_event_handlers() {
     CHECK(ascii_lower(api.requests()).find("\r\norigin: http://127.0.0.1:" + site.port + "\r\n") != std::string::npos);
 }
 
+// Drives a headless Browser with input events on a page whose handlers rebuild the content.
+// The base address is a closed loopback port: a stray navigation fails at once, without leaving the machine.
+struct InputPage {
+    Browser b{800, 600, true};
+    uint64_t now = 1000;
+
+    explicit InputPage(const std::string& body) {
+        b.load_html("<html><head><style>body,p{margin:0}#w>*{display:block;width:200px;height:60px;margin:0}</style>"
+                    "</head><body>" + body + "</body></html>", Url::parse("http://127.0.0.1:1/"));
+        b.update();
+    }
+    void send(EventType type, int x = 0, int y = 0, int buttons = 0) {
+        InputEvent ev{};
+        ev.type = type;
+        ev.x = x;
+        ev.y = y;
+        ev.finger_id = 7;
+        ev.buttons_mask = static_cast<uint32_t>(buttons);
+        ev.timestamp_ms = now += 50;
+        b.handle_event(ev);
+    }
+    void key(KeyCode code, const char* name) {
+        InputEvent ev{};
+        ev.key = code;
+        ev.key_name = name;
+        for (EventType t : {EventType::KeyDown, EventType::KeyUp}) {
+            ev.type = t;
+            b.handle_event(ev);
+        }
+    }
+    void text(const char* t) {
+        InputEvent ev{};
+        ev.type = EventType::TextInput;
+        ev.text = t;
+        b.handle_event(ev);
+    }
+    std::string eval(std::string_view code) {
+        std::string res, err;
+        return b.js_engine().eval(code, &res, &err) ? res : "error: " + err;
+    }
+};
+
+// Any handler may destroy the target, its ancestors and everything the default action needs.
+void test_handlers_destroy_target() {
+    const char* const controls[] = {
+        "<button id=c>b</button>", "<p id=c><b>text</b> more</p>", "<input id=c value=abc>",
+        "<input id=c type=checkbox>", "<input id=c type=radio name=r>", "<input id=c type=range>",
+        "<textarea id=c>one</textarea>", "<select id=c><option>1<option>2<option>3</select>",
+        "<label id=c>l<input type=checkbox></label>", "<video id=c controls></video>",
+        "<form id=c><input name=a><button>go</button></form>", "<a id=c href='javascript:void(0)'>link</a>",
+    };
+    const char* const types[] = {
+        "pointerover", "mouseover", "mouseenter", "pointermove", "mousemove", "pointerout", "mouseout", "mouseleave",
+        "pointerdown", "mousedown", "pointerup", "mouseup", "click", "dblclick", "contextmenu", "focus", "focusin",
+        "blur", "focusout", "change", "beforeinput", "input", "keydown", "keyup", "touchstart", "touchmove", "touchend",
+        "reset", "submit",
+    };
+    size_t fired = 0;
+    bool alive = true;
+    for (const char* control : controls) {
+        for (const char* type : types) {
+            for (const char* after : {"", "html"}) {
+                InputPage p("<div id=w>" + std::string(control) + "</div><p>rest</p><script>var n = 0,"
+                            "w = document.getElementById('w'), html = w.innerHTML;"
+                            "document.addEventListener('" + type + "', function(e) { ++n; w.innerHTML = " +
+                            (*after ? after : "''") + "; }, true);"
+                            "document.addEventListener('submit', function(e) { e.preventDefault(); }, true);</script>");
+                p.send(EventType::MouseMove, 20, 20);
+                p.send(EventType::MouseMove, 21, 200);
+                p.send(EventType::MouseMove, 40, 20);
+                for (int i = 0; i < 2; ++i) {
+                    p.send(EventType::MouseDown, 40, 20, 1);
+                    p.send(EventType::MouseMove, 60, 20, 1);
+                    p.send(EventType::MouseUp, 60, 20);
+                }
+                for (int i = 0; i < 3; ++i) {
+                    p.key(KeyCode::Tab, "Tab");
+                    p.text("z");
+                    p.key(KeyCode::Backspace, "Backspace");
+                    p.key(KeyCode::Down, "ArrowDown");
+                    p.key(KeyCode::Space, " ");
+                    p.key(KeyCode::Return, "Enter");
+                }
+                p.b.update();
+                p.send(EventType::TouchDown, 30, 20);
+                p.send(EventType::TouchMove, 33, 20);
+                p.send(EventType::TouchUp, 33, 20);
+                InputEvent right{};
+                right.type = EventType::MouseDown;
+                right.x = right.y = 20;
+                right.button = 2;
+                p.b.handle_event(right);
+                right.type = EventType::MouseUp;
+                p.b.handle_event(right);
+                p.send(EventType::MouseMove, 21, 200);
+                p.b.update();
+                fired += p.eval("n") != "0";
+                alive = alive && p.eval("document.body.children.length") == "3";
+            }
+        }
+    }
+    CHECK(alive);
+    CHECK(fired > 300);
+}
+
+// The default action of a destroyed target does not happen, and later events do not reach it.
+void test_no_default_action_on_destroyed_target() {
+    InputPage p("<div id=w><a id=a href='/next'><b>go</b></a></div><script>var log = '';"
+                "for (const t of ['mousedown', 'mouseup', 'click']) document.addEventListener(t, function(e) {"
+                " log += e.type + ':' + (e.target === document ? 'document' : e.target.tagName) + ' ';"
+                " if (e.type == 'mousedown') document.getElementById('w').innerHTML = ''; });</script>");
+    p.b.click_at(20, 20);
+    const std::string log = p.eval("log");
+    CHECK(log == "mousedown:A mouseup:HTML ");
+    CHECK(p.b.current_url().str() == "http://127.0.0.1:1/");
+
+    // A destroyed target must not turn into an event on the document
+    InputPage q("<div id=w><p>x</p></div><script>var log = '';"
+                "document.addEventListener('pointerover', function() { document.getElementById('w').innerHTML = ''; });"
+                "document.addEventListener('mouseover', function(e) { log += e.target === document; });</script>");
+    q.send(EventType::MouseMove, 20, 20);
+    CHECK(q.eval("log").find("true") == std::string::npos);
+}
+
+// Hit testing after a handler destroyed laid out nodes, before the next update
+void test_hit_test_after_destroy() {
+    InputPage p("<div id=w><p>first</p></div><div id=v><p>second</p></div><script>var last = '';"
+                "document.addEventListener('mousedown', function(e) { last = e.target.textContent; });</script>");
+    p.eval("document.getElementById('w').innerHTML = ''; document.getElementById('w').remove(); 0");
+    p.send(EventType::MouseDown, 5, 5, 1);
+    p.send(EventType::MouseUp, 5, 5);
+    CHECK(p.eval("last") == "second");
+}
+
+void test_transition_and_link_handlers_destroy_nodes() {
+    InputPage p("<style>.t{opacity:1;transition:opacity 0.05s}#w:hover .t{opacity:.2}</style>"
+                "<div id=w><p class=t>1</p><p class=t>2</p><p class=t>3</p></div><script>var n = 0;"
+                "document.addEventListener('transitionend', function() { ++n; document.getElementById('w').innerHTML = ''; });"
+                "</script>");
+    p.send(EventType::MouseMove, 20, 20);
+    p.b.update();
+    CHECK(p.b.active_transition_count() == 3);
+    for (int i = 0; i < 10; ++i) {
+        p.b.tick_frame(true, 0.02f);
+        p.b.update();
+    }
+    CHECK(p.eval("n") == "1" && p.b.active_transition_count() == 0);
+
+    const std::string on = " onload=\"this.onload = null; window.n = (window.n || 0) + 1;"
+                           " document.getElementById('w').innerHTML = ''\">";
+    InputPage q("<div id=w><link rel=stylesheet href='data:text/css,p{color:red}'" + on +
+                "<link rel=stylesheet href='data:text/css,p{color:blue}'" + on + "</div>");
+    for (int i = 0; i < 5; ++i) q.b.tick_frame(true, 0.02f);
+    CHECK(q.eval("window.n") == "1");
+}
+
 } // namespace
 
 void run_life_tests() {
@@ -628,4 +784,8 @@ void run_life_tests() {
     test_meta_refresh_javascript();
     test_frame_event_handlers();
     test_cross_site_frame_event_handlers();
+    test_handlers_destroy_target();
+    test_no_default_action_on_destroyed_target();
+    test_hit_test_after_destroy();
+    test_transition_and_link_handlers_destroy_nodes();
 }

@@ -1105,7 +1105,12 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
         if (_dragging_range == n) _dragging_range = nullptr;
         if (_open_select == n) { _open_select = nullptr; _open_select_hover = -1; }
         _active_transitions.erase(n);
-        _styles.erase(n);
+        if (_styles.erase(n) > 0) {
+            _layout_node_died = true;
+            _doc->dirty_layout = true;
+        } else if (!n->is_element()) {
+            _layout_node_died = true;
+        }
         _js.notify_node_destroyed(n);
     };
 
@@ -1351,10 +1356,12 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
         if (op == "setCurrentTime") {
             float t = 0.0f;
             if (parse_float(arg, t)) {
-                _js.dispatch_event(n, "seeking");
-                mp->seek(static_cast<double>(t), n);
+                const NodeRef ref(n);
+                _js.dispatch_event(ref, "seeking");
+                if (!ref) return "1";
+                mp->seek(static_cast<double>(t), ref);
                 if (_doc) _doc->dirty_paint = true;
-                _js.dispatch_event(n, "seeked");
+                _js.dispatch_event(ref, "seeked");
             }
             return "1";
         }
@@ -1388,8 +1395,9 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
             _doc->dirty_layout = true;
             _doc->dirty_paint = true;
             if (was_empty) {
-                _js.dispatch_event(n, "loadedmetadata");
-                _js.dispatch_event(n, "canplay");
+                const NodeRef ref(n);
+                _js.dispatch_event(ref, "loadedmetadata");
+                _js.dispatch_event(ref, "canplay");
             }
         }
         return ok;
@@ -1428,23 +1436,7 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
                 ? std::clamp<int64_t>(_last_layout_flush_dur_ms * 4, 80, 1500)
                 : 80;
             if (missing_visible || (now_ms - _last_layout_flush_ms) >= min_interval) {
-                _in_layout_query = true;
-                const int64_t t0 = mono_ms();
-                if (_doc->needs_style_recompute() || _styles.empty()) {
-                    recompute_styles();
-                }
-                if (_doc->dirty_layout || !_layout) {
-                    _layout = compute_layout(*_doc, _styles, _fonts, _images, _layout_w, _layout_h);
-                    _content_w = _layout ? std::max(_layout->border_box.w, _layout->scroll_w) : _layout_w;
-                    _content_h = _layout ? std::max(_layout->border_box.h, _layout->scroll_h) : _layout_h;
-                    _doc->dirty_layout = false;
-                    _doc->dirty_paint = true;
-                    _layout_notified = false;
-                }
-                const int64_t t1 = mono_ms();
-                _last_layout_flush_ms = t1;
-                _last_layout_flush_dur_ms = std::max<int64_t>(0, t1 - t0);
-                _in_layout_query = false;
+                flush_layout();
             }
         }
         if (n->owner_doc && n->owner_doc != _doc.get()) {
@@ -1939,9 +1931,10 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
             }
             mp->sync_node_ui(n);
             if (_doc) { _doc->dirty_layout = true; _doc->dirty_paint = true; }
-            _js.dispatch_event(n, "loadedmetadata");
-            _js.dispatch_event(n, "canplay");
-            _js.dispatch_event(n, "playing");
+            const NodeRef ref(n);
+            _js.dispatch_event(ref, "loadedmetadata");
+            _js.dispatch_event(ref, "canplay");
+            _js.dispatch_event(ref, "playing");
         }
     });
     _js.set_recorder_chunk_handler([this](std::string_view stream_id, std::string_view mime, std::vector<uint8_t>& out) -> bool {
@@ -2545,6 +2538,38 @@ void Browser::preload_html_subresources(std::string_view html) {
             }
         }
     }
+}
+
+void Browser::flush_layout() {
+    if (!_doc) return;
+    _in_layout_query = true;
+    const int64_t t0 = mono_ms();
+    if (_doc->needs_style_recompute() || _styles.empty()) {
+        recompute_styles();
+    }
+    if (_doc->dirty_layout || !_layout) {
+        _layout = compute_layout(*_doc, _styles, _fonts, _images, _layout_w, _layout_h);
+        _content_w = _layout ? std::max(_layout->border_box.w, _layout->scroll_w) : _layout_w;
+        _content_h = _layout ? std::max(_layout->border_box.h, _layout->scroll_h) : _layout_h;
+        _doc->dirty_layout = false;
+        _doc->dirty_paint = true;
+        _layout_notified = false;
+        _layout_node_died = false;
+    }
+    _last_layout_flush_ms = mono_ms();
+    _last_layout_flush_dur_ms = std::max<int64_t>(0, _last_layout_flush_ms - t0);
+    _in_layout_query = false;
+}
+
+Node* Browser::hit_node(float doc_x, float doc_y) {
+    if (layout_has_dead_nodes()) flush_layout();
+    const Node* hit = _layout ? _layout->hit_test(doc_x, doc_y) : nullptr;
+    if (hit && !hit->connected) {
+        // Removed since the last layout, but still alive
+        flush_layout();
+        hit = _layout ? _layout->hit_test(doc_x, doc_y) : nullptr;
+    }
+    return const_cast<Node*>(hit);
 }
 
 void Browser::rebuild_scrollable_regions() {
@@ -3371,7 +3396,7 @@ bool Browser::drain_async_fetches() {
     // Complete non-blocking interactive media fetches
     if (!ready_media.empty() && _doc) {
         for (auto& rm : ready_media) {
-            Node* mn = _doc->find_by_node_id(rm.meta.node_id);
+            NodeRef mn = _doc->find_by_node_id(rm.meta.node_id);
             if (!mn) continue;
             MediaElementPlayer* mp = ensure_media_player(mn);
             if (!mp || mp->current_src != rm.meta.url) continue;
@@ -3399,7 +3424,7 @@ bool Browser::drain_async_fetches() {
     }
 
     if ((any_new || any_font_loaded || any_media_loaded) && _doc && _doc->root) {
-        bool need_relayout = any_font_loaded || any_media_loaded || !_layout;
+        bool need_relayout = any_font_loaded || any_media_loaded || !_layout || layout_has_dead_nodes();
         if (any_new) {
             auto has_explicit_layout_size = [&](const Node* n) -> bool {
                 float aw = 0.0f, ah = 0.0f;
@@ -3498,7 +3523,7 @@ bool Browser::drain_async_fetches() {
     if (!ready_scripts.empty() && _doc && _js.available()) {
         for (auto& rs : ready_scripts) {
             if (_is_cancelled && _is_cancelled()) break;
-            Node* cur_node = (rs.meta.node_id != 0) ? _doc->find_by_node_id(rs.meta.node_id) : nullptr;
+            NodeRef cur_node = (rs.meta.node_id != 0) ? _doc->find_by_node_id(rs.meta.node_id) : nullptr;
             const HttpResponse& eff = rs.resp ? *rs.resp : rs.owned_resp;
             bool failed = !rs.ok;
             std::string code;
@@ -3549,7 +3574,6 @@ void Browser::run_scripts(Node* root) {
     constexpr size_t kExtFetchBatchSize = 128;
 
     struct ScriptSlot {
-        Node* node = nullptr;
         uint32_t node_id = 0;
         bool is_inline = false;
         bool is_module = false;
@@ -3584,7 +3608,7 @@ void Browser::run_scripts(Node* root) {
         std::vector<HttpRequest> phase1_reqs;
         std::vector<HttpRequest> phase2_reqs;
         size_t ext_count = 0;
-        std::vector<Node*> onload_links;
+        std::vector<NodeRef> onload_links;
         bool hit_batch_limit = false;
 
         std::function<void(Node*)> walk = [&](Node* node) {
@@ -3622,15 +3646,15 @@ void Browser::run_scripts(Node* root) {
                                 const bool is_parser_inserted = (initial_parser_max_id != 0u && static_cast<uint32_t>(node->id) <= initial_parser_max_id);
                                 if (_csp.active() && !_csp.allows("script-src-elem", raw_src, _current_url.origin(), node->attr("nonce"), is_parser_inserted)) {
                                     log_console(std::string("[security] Blocked blob script by CSP script-src: ") + std::string(raw_src));
-                                    slots.push_back({node, node->id, false, is_mod, phase, true, {}, std::string(raw_src)});
+                                    slots.push_back({node->id, false, is_mod, phase, true, {}, std::string(raw_src)});
                                 } else {
                                     std::string bcode;
                                     if (_js.resolve_blob_url(raw_src, bcode)) {
                                         if (!trim_view(bcode).empty()) {
-                                            slots.push_back({node, node->id, true, is_mod, phase, false, std::move(bcode), std::string(raw_src)});
+                                            slots.push_back({node->id, true, is_mod, phase, false, std::move(bcode), std::string(raw_src)});
                                         }
                                     } else {
-                                        slots.push_back({node, node->id, false, is_mod, phase, true, {}, std::string(raw_src)});
+                                        slots.push_back({node->id, false, is_mod, phase, true, {}, std::string(raw_src)});
                                     }
                                 }
                             } else {
@@ -3649,7 +3673,7 @@ void Browser::run_scripts(Node* root) {
                                         log_console(std::string("[security] Blocked external script by CSP script-src: ") + su_str);
                                     }
                                     _executed_scripts.insert(node->id);
-                                    slots.push_back({node, node->id, false, is_mod, phase, true, {}, {}});
+                                    slots.push_back({node->id, false, is_mod, phase, true, {}, {}});
                                 } else if (ext_count >= kExtFetchBatchSize) {
                                     hit_batch_limit = true;
                                     return;
@@ -3671,7 +3695,7 @@ void Browser::run_scripts(Node* root) {
                                             uint64_t fid = _http.fetch_async_shared(sreq, 6);
                                             _pending_async_scripts[fid] = PendingScriptFetch{node->id, is_mod, std::move(ustr)};
                                         } else {
-                                            slots.push_back({node, node->id, false, is_mod, phase, false, ustr, ustr});
+                                            slots.push_back({node->id, false, is_mod, phase, false, ustr, ustr});
                                             if (phase == 0u) phase0_reqs.push_back(std::move(sreq));
                                             else if (phase == 1u) phase1_reqs.push_back(std::move(sreq));
                                             else phase2_reqs.push_back(std::move(sreq));
@@ -3687,7 +3711,7 @@ void Browser::run_scripts(Node* root) {
                                 if (_csp.active() && !_csp.allows_inline("script-src-elem", _current_url.origin(), node->attr("nonce"), code)) {
                                     log_console("[security] Blocked inline <script> by CSP script-src");
                                 } else {
-                                    slots.push_back({node, node->id, true, is_mod, phase, false, std::move(code), _current_url.str()});
+                                    slots.push_back({node->id, true, is_mod, phase, false, std::move(code), _current_url.str()});
                                 }
                             }
                         }
@@ -3703,7 +3727,7 @@ void Browser::run_scripts(Node* root) {
 
         if (!onload_links.empty()) {
             if (sync_stylesheets() && _doc) _doc->mark_dirty();
-            for (Node* lnk : onload_links) {
+            for (const NodeRef& lnk : onload_links) {
                 bool failed_css = false;
                 if (lnk && lnk->has_attr("href")) {
                     std::string rel = ascii_lower(lnk->attr("rel"));
@@ -3751,7 +3775,7 @@ void Browser::run_scripts(Node* root) {
                 if (slot.phase != ph) continue;
                 if ((_is_cancelled && _is_cancelled()) || has_pending_navigation()) break;
                 if (!_initial_load_done && initial_load_elapsed_ms() >= kInitialLoadScriptBudgetMs) break;
-                Node* cur_node = (_doc && slot.node_id != 0) ? _doc->find_by_node_id(slot.node_id) : slot.node;
+                NodeRef cur_node = (_doc && slot.node_id != 0) ? _doc->find_by_node_id(slot.node_id) : nullptr;
                 if (slot.blocked) {
                     if (cur_node) {
                         ++ran;
@@ -4398,7 +4422,7 @@ bool Browser::tick_css_transitions(float dt_sec) {
     if (!_doc || _active_transitions.empty()) return false;
     bool any_changed = false;
     bool any_transform_changed = false;
-    std::vector<Node*> finished_nodes;
+    std::vector<NodeRef> finished_nodes;
 
     for (auto it = _active_transitions.begin(); it != _active_transitions.end();) {
         const Node* node = it->first;
@@ -4476,7 +4500,7 @@ bool Browser::tick_css_transitions(float dt_sec) {
         }
 
         if (raw_t >= 1.0f) {
-            finished_nodes.push_back(const_cast<Node*>(node));
+            finished_nodes.emplace_back(node);
             it = _active_transitions.erase(it);
         } else {
             ++it;
@@ -4487,7 +4511,7 @@ bool Browser::tick_css_transitions(float dt_sec) {
         if (any_transform_changed) _doc->dirty_layout = true;
         _doc->dirty_paint = true;
     }
-    for (Node* fn : finished_nodes) {
+    for (const NodeRef& fn : finished_nodes) {
         _js.dispatch_event(fn, "transitionend");
     }
     return any_changed;
@@ -4513,6 +4537,7 @@ void Browser::update() {
         }
         if (_doc->dirty_layout || !_layout) {
             _layout = compute_layout(*_doc, _styles, _fonts, _images, _layout_w, _layout_h);
+            _layout_node_died = false;
             if (_has_deferred_lazy_images && !_headless && _layout) {
                 // Now that layout boxes exist, load any loading="lazy" images near the initial viewport
                 collect_visible_images();
@@ -5166,7 +5191,7 @@ void Browser::load_iframes(bool allow_remote) {
     const bool allow_remote_iframes = allow_remote && (iframe_budget_ms > 0);
 
     struct PendingIframe {
-        Node* node = nullptr;
+        NodeRef node;
         std::string key;
         uint32_t nav_gen = 0;
         std::string sub_html;
@@ -5332,19 +5357,12 @@ void Browser::load_iframes(bool allow_remote) {
         }
         if (item.sub_html.empty()) continue;
         Node* n = item.node;
+        if (!n) continue;
         auto sdoc = parse_html(item.sub_html);
         if (!sdoc) continue;
         sdoc->url_hash = item.sub_url.fragment;
 
         sdoc->join_page(*_doc);
-        sdoc->on_node_destroyed = [this](Node* dn) {
-            if (_destroying) return;
-            if (_doc && _doc->focused_node == dn) _doc->focused_node = nullptr;
-            if (_hovered_node == dn) _hovered_node = nullptr;
-            if (_active_node == dn) _active_node = nullptr;
-            if (_mousedown_node == dn) _mousedown_node = nullptr;
-            _js.notify_node_destroyed(dn);
-        };
 
         IframeState st;
         st.loaded_key = std::move(item.key);
@@ -5503,7 +5521,7 @@ MediaElementPlayer* Browser::ensure_media_player(Node* node) {
     return slot.get();
 }
 
-void Browser::load_media_element(Node* node, std::string_view override_src, bool allow_async,
+void Browser::load_media_element(NodeRef node, std::string_view override_src, bool allow_async,
                                  bool allow_remote) {
     MediaElementPlayer* mp = ensure_media_player(node);
     if (!mp) return;
@@ -5642,37 +5660,48 @@ void Browser::load_media_element(Node* node, std::string_view override_src, bool
 void Browser::collect_media_elements(bool allow_remote) {
     if (!_doc || !_doc->root) return;
     const int64_t media_pass_deadline = (_headless && allow_remote) ? (mono_ms() + 6000) : 0;
-    std::function<void(Node*)> walk = [&](Node* n) {
-        if (!n) return;
+    // Loading runs event handlers: collect first
+    std::vector<NodeRef> media;
+    walk_nodes(_doc->root.get(), false, [&](Node* n) {
+        if (n->is_element() && (n->tag == "audio" || n->tag == "video")) media.emplace_back(n);
+        return true;
+    });
+    for (const NodeRef& n : media) {
         if (media_pass_deadline > 0 && mono_ms() >= media_pass_deadline) return;
-        if (n->is_element() && (n->tag == "audio" || n->tag == "video")) {
-            if (n->has_attr("controls")) n->media_ui.has_controls = true;
-            const bool preload_none = ascii_ieq(n->attr("preload"), "none") && !n->has_attr("autoplay");
-            if (!preload_none && (n->has_attr("src") || !n->children.empty())) {
-                load_media_element(n, {}, !_headless, allow_remote);
-            }
+        if (!n) continue;
+        if (n->has_attr("controls")) n->media_ui.has_controls = true;
+        const bool preload_none = ascii_ieq(n->attr("preload"), "none") && !n->has_attr("autoplay");
+        if (!preload_none && (n->has_attr("src") || !n->children.empty())) {
+            load_media_element(n, {}, !_headless, allow_remote);
         }
-        for (const auto& ch : n->children) walk(ch.get());
-    };
-    walk(_doc->root.get());
+    }
 }
 
 bool Browser::tick_media_players(float dt_sec) {
     if (!_doc || (_media_players.empty() && _attached_streams.empty())) return false;
     bool any_dirty = false;
-    for (auto& kv : _media_players) {
-        Node* n = _doc->find_by_node_id(kv.first);
-        if (!n || !kv.second) continue;
-        const int prev_ready = kv.second->ready_state;
+    // Handlers may destroy nodes and create or drop players: look the player up again after every event
+    auto player_of = [this](const NodeRef& n) -> MediaElementPlayer* {
+        const auto it = n ? _media_players.find(n->id) : _media_players.end();
+        return it != _media_players.end() ? it->second.get() : nullptr;
+    };
+    std::vector<NodeRef> nodes;
+    nodes.reserve(_media_players.size());
+    for (auto& kv : _media_players) nodes.emplace_back(_doc->find_by_node_id(kv.first));
+    for (const NodeRef& n : nodes) {
+        MediaElementPlayer* player = player_of(n);
+        if (!player) continue;
+        const int prev_ready = player->ready_state;
         bool timeupdate = false, ended = false;
-        if (kv.second->tick(static_cast<double>(dt_sec), _headless ? nullptr : &_audio, n, timeupdate, ended)) {
+        if (player->tick(static_cast<double>(dt_sec), _headless ? nullptr : &_audio, n, timeupdate, ended)) {
             any_dirty = true;
         }
-        if (prev_ready == 0 && kv.second->ready_state >= 3) {
+        if (prev_ready == 0 && player->ready_state >= 3) {
             _js.dispatch_event(n, "loadedmetadata");
             _js.dispatch_event(n, "canplay");
             _js.dispatch_event(n, "canplaythrough");
-            if (!kv.second->paused) _js.dispatch_event(n, "playing");
+            player = player_of(n);
+            if (player && !player->paused) _js.dispatch_event(n, "playing");
         }
         if (timeupdate) _js.dispatch_event(n, "timeupdate");
         if (ended) _js.dispatch_event(n, "ended");
@@ -6349,15 +6378,17 @@ DomKeyboardEvent Browser::make_keyboard_event(const InputEvent& ev) const {
     return ke;
 }
 
-void Browser::focus_node(Node* target) {
+void Browser::focus_node(NodeRef target) {
     if (!_doc) return;
     if (target && !is_focusable_node(target)) target = nullptr;
-    Node* prev = _doc->focused_node;
+    NodeRef prev = _doc->focused_node;
     if (prev == target) return;
 
     if (prev && is_text_editable_input(prev)) {
         if (prev->get_control_value() != _focus_initial_value) {
+            const bool had_target = target;
             _js.dispatch_event(prev, "change");
+            if (had_target && (!target || !is_focusable_node(target))) target = nullptr;
         }
     }
     if (_open_select && _open_select != target) {
@@ -6447,12 +6478,12 @@ void Browser::position_caret_at(Node* node, float doc_x, float doc_y) {
     if (_doc) _doc->dirty_layout = true;
 }
 
-bool Browser::update_range_from_pointer(Node* n, float doc_x, float doc_y, bool fire_change) {
+bool Browser::update_range_from_pointer(NodeRef n, float doc_x, float doc_y, bool fire_change) {
     if (!n || !n->is_element() || n->tag != "input" || !ascii_ieq(n->attr("type"), "range") || !_layout || !_doc)
         return false;
     const LayoutBox* lb = _layout->find_box(n);
     if (!lb || lb->border_box.w < 1.0f || lb->border_box.h < 1.0f) return false;
-    const Rect& bb = lb->border_box;
+    const Rect bb = lb->border_box;
     float rmin = 0.0f, rmax = 100.0f, rstep = 1.0f;
     bool step_any = false;
     if (n->has_attr("min")) parse_float(n->attr("min"), rmin);
@@ -6532,7 +6563,7 @@ void Browser::update_hover(int mx, int my, const InputEvent* src_ev) {
     if (!_layout || !_doc) return;
     float ch = chrome_height();
     float dx = 0.0f, dy = 0.0f;
-    Node* hit = nullptr;
+    NodeRef hit;
     if (static_cast<float>(my) >= ch) {
         screen_to_doc(static_cast<float>(mx), static_cast<float>(my), dx, dy);
         hit = hit_test_page(dx, dy);
@@ -6545,13 +6576,13 @@ void Browser::update_hover(int mx, int my, const InputEvent* src_ev) {
     const uint32_t btns = src_ev ? src_ev->buttons_mask : _pointer_buttons;
 
     if (hit != _hovered_node) {
-        Node* old = _hovered_node;
+        const NodeRef old = _hovered_node;
         if (old) {
             auto pe_out = make_pointer_event(static_cast<float>(mx), static_cast<float>(my), dx, dy,
                                              0, btns, 1, "mouse", ctrl, shift, alt, meta, 0, hit);
             _js.dispatch_pointer_event(old, "pointerout", pe_out);
             _js.dispatch_mouse_event(old, "mouseout", pe_out);
-            for (Node* p = old; p; p = p->parent) {
+            for (NodeRef p = old; p; p = p->parent) {
                 if (hit && node_contains(p, hit)) break;
                 _js.dispatch_pointer_event(p, "pointerleave", pe_out);
                 _js.dispatch_mouse_event(p, "mouseleave", pe_out);
@@ -6568,10 +6599,10 @@ void Browser::update_hover(int mx, int my, const InputEvent* src_ev) {
                                             0, btns, 1, "mouse", ctrl, shift, alt, meta, 0, old);
             _js.dispatch_pointer_event(hit, "pointerover", pe_in);
             _js.dispatch_mouse_event(hit, "mouseover", pe_in);
-            std::vector<Node*> entered;
+            std::vector<NodeRef> entered;
             for (Node* p = hit; p; p = p->parent) {
                 if (old && node_contains(p, old)) break;
-                if (p->is_element()) entered.push_back(p);
+                if (p->is_element()) entered.emplace_back(p);
             }
             for (size_t i = entered.size(); i-- > 0;) {
                 _js.dispatch_pointer_event(entered[i], "pointerenter", pe_in);
@@ -6597,7 +6628,7 @@ void Browser::update_hover(int mx, int my, const InputEvent* src_ev) {
         if (const LayoutBox* mb = _layout->find_box(_scrubbing_media)) {
             if (MediaElementPlayer* mp = ensure_media_player(_scrubbing_media)) {
                 if (mp->duration > 0.0) {
-                    const Rect& bb = mb->border_box;
+                    const Rect bb = mb->border_box;
                     float frac = std::clamp((dx - bb.x - 36.0f) / std::max(16.0f, bb.w - 72.0f), 0.0f, 1.0f);
                     mp->seek(static_cast<double>(frac) * mp->duration, _scrubbing_media);
                     _doc->dirty_paint = true;
@@ -6683,7 +6714,7 @@ void Browser::handle_mouse_down(const InputEvent& ev) {
         if (select_popup_rect(pr, opts) && pr.contains(static_cast<float>(ev.x), static_cast<float>(ev.y))) {
             int idx = std::clamp(static_cast<int>((static_cast<float>(ev.y) - pr.y - 2.0f) / 26.0f),
                                  0, static_cast<int>(opts.size()) - 1);
-            Node* sel = _open_select;
+            const NodeRef sel = _open_select;
             int prev_idx = sel->selected_option_index();
             _open_select = nullptr;
             _open_select_hover = -1;
@@ -6805,7 +6836,7 @@ void Browser::handle_mouse_down(const InputEvent& ev) {
 
     float dx = 0.0f, dy = 0.0f;
     screen_to_doc(static_cast<float>(ev.x), static_cast<float>(ev.y), dx, dy);
-    Node* hit = hit_test_page(dx, dy);
+    const NodeRef hit = hit_test_page(dx, dy);
     _mousedown_node = hit;
     if (!hit) {
         focus_node(nullptr);
@@ -6834,7 +6865,7 @@ void Browser::handle_mouse_down(const InputEvent& ev) {
     if (has_pending_navigation()) return;
 
     if (ev.button == 0 && pd_ok && md_ok) {
-        Node* foc = nearest_focusable(hit);
+        const NodeRef foc = nearest_focusable(hit);
         focus_node(foc);
         if (foc && is_text_editable_input(foc)) {
             position_caret_at(foc, dx, dy);
@@ -6845,10 +6876,10 @@ void Browser::handle_mouse_down(const InputEvent& ev) {
             update_range_from_pointer(hit, dx, dy, false);
         }
         // Start seekbar drag-scrubbing if pressing directly on a media element's controls timeline
-        for (Node* cur = hit; cur; cur = cur->parent) {
+        for (NodeRef cur = hit; cur && _layout; cur = cur->parent) {
             if (cur->is_element() && (cur->tag == "video" || cur->tag == "audio") && cur->has_attr("controls")) {
                 if (const LayoutBox* mb = _layout->find_box(cur)) {
-                    const Rect& bb = mb->border_box;
+                    const Rect bb = mb->border_box;
                     const float rel_x = dx - bb.x;
                     const float bar_h = (cur->tag == "audio") ? bb.h : std::min(34.0f, bb.h);
                     const float bar_y = bb.y + bb.h - bar_h;
@@ -6857,7 +6888,7 @@ void Browser::handle_mouse_down(const InputEvent& ev) {
                             _scrubbing_media = cur;
                             float frac = std::clamp((rel_x - 36.0f) / std::max(16.0f, bb.w - 72.0f), 0.0f, 1.0f);
                             _js.dispatch_event(cur, "seeking");
-                            mp->seek(static_cast<double>(frac) * mp->duration, cur);
+                            if (cur) mp->seek(static_cast<double>(frac) * mp->duration, cur);
                             _doc->dirty_paint = true;
                             _dirty_present = true;
                         }
@@ -6877,7 +6908,7 @@ void Browser::handle_mouse_up(const InputEvent& ev) {
     clear_active_state();
 
     if (_dragging_range && ev.button == 0) {
-        Node* rg = _dragging_range;
+        const NodeRef rg = _dragging_range;
         _dragging_range = nullptr;
         _mousedown_node = nullptr;
         float rdx = 0.0f, rdy = 0.0f;
@@ -6891,7 +6922,7 @@ void Browser::handle_mouse_up(const InputEvent& ev) {
     }
 
     if (_scrubbing_media && ev.button == 0) {
-        Node* sm = _scrubbing_media;
+        const NodeRef sm = _scrubbing_media;
         _scrubbing_media = nullptr;
         _mousedown_node = nullptr;
         _js.dispatch_event(sm, "seeked");
@@ -6901,7 +6932,7 @@ void Browser::handle_mouse_up(const InputEvent& ev) {
 
     if (!_layout || !_doc) { _mousedown_node = nullptr; return; }
     float dx = 0.0f, dy = 0.0f;
-    Node* hit = nullptr;
+    NodeRef hit;
     if (static_cast<float>(ev.y) >= chrome_height()) {
         screen_to_doc(static_cast<float>(ev.x), static_cast<float>(ev.y), dx, dy);
         hit = hit_test_page(dx, dy);
@@ -6921,7 +6952,7 @@ void Browser::handle_mouse_up(const InputEvent& ev) {
     _mousedown_node = nullptr;
 
     if (ev.button == 0 && hit && down_node) {
-        Node* click_target = (hit == down_node) ? hit : common_ancestor(down_node, hit);
+        Node* click_target = common_ancestor(down_node, hit);
         if (click_target) activate_element(click_target, ev, dx, dy);
     } else if (ev.button == 1 && hit) {
         // Middle-click (button == 1): open link in a new background tab
@@ -6962,29 +6993,26 @@ void Browser::handle_click(int mx, int my) {
 }
 
 Node* Browser::hit_test_page(float& dx, float& dy) {
-    if (!_layout) return nullptr;
-    Node* hit = const_cast<Node*>(_layout->hit_test(dx, dy));
-    if (hit && hit->is_element() && hit->tag == "iframe") {
-        auto it = _iframes.find(hit->id);
-        if (it != _iframes.end() && it->second.layout) {
-            if (const LayoutBox* ib = _layout->find_box(hit)) {
-                const float ix = dx - ib->content_box.x;
-                const float iy = dy - ib->content_box.y;
-                if (ix >= 0.0f && iy >= 0.0f &&
-                    ix <= ib->content_box.w && iy <= ib->content_box.h) {
-                    if (const Node* inner = it->second.layout->hit_test(ix, iy)) {
-                        dx = ix;
-                        dy = iy;
-                        return const_cast<Node*>(inner);
-                    }
-                }
-            }
-        }
-    }
-    return hit;
+    Node* hit = hit_node(dx, dy);
+    if (!hit || !hit->iframe_doc || !hit->iframe_doc->root || hit->tag != "iframe") return hit;
+    // The frame's layout holds raw node pointers, too: bring it up to date first
+    const std::shared_ptr<Document> inner_doc = hit->iframe_doc;
+    flush_iframe_layout_if_dirty(inner_doc->root.get());
+    const auto it = _iframes.find(hit->id);
+    if (it == _iframes.end() || !it->second.layout || it->second.doc_keepalive != inner_doc || inner_doc->dirty_layout) return hit;
+    const LayoutBox* ib = _layout->find_box(hit);
+    if (!ib) return hit;
+    const float ix = dx - ib->content_box.x;
+    const float iy = dy - ib->content_box.y;
+    if (ix < 0.0f || iy < 0.0f || ix > ib->content_box.w || iy > ib->content_box.h) return hit;
+    const Node* inner = it->second.layout->hit_test(ix, iy);
+    if (!inner || !inner->connected) return hit;
+    dx = ix;
+    dy = iy;
+    return const_cast<Node*>(inner);
 }
 
-void Browser::activate_element(Node* hit, const InputEvent& ev, float dx, float dy) {
+void Browser::activate_element(NodeRef hit, const InputEvent& ev, float dx, float dy) {
     if (!hit || !_doc) return;
     struct Activation {
         bool& on;
@@ -7003,11 +7031,11 @@ void Browser::activate_element(Node* hit, const InputEvent& ev, float dx, float 
     }
 
     // Walk ancestors for default HTML activation behavior
-    for (Node* cur = hit; cur; cur = cur->parent) {
+    for (NodeRef cur = hit; cur; cur = cur->parent) {
         if (!cur->is_element()) continue;
 
         if (cur->tag == "label") {
-            Node* ctl = nullptr;
+            NodeRef ctl;
             if (cur->has_attr("for")) {
                 ctl = _doc->get_element_by_id(cur->attr("for"));
             } else {
@@ -7023,7 +7051,7 @@ void Browser::activate_element(Node* hit, const InputEvent& ev, float dx, float 
             }
             if (ctl && ctl != hit && !ctl->has_attr("disabled")) {
                 focus_node(ctl);
-                if (ctl->tag == "input" && (ascii_ieq(ctl->attr("type"), "checkbox") || ascii_ieq(ctl->attr("type"), "radio"))) {
+                if (ctl && ctl->tag == "input" && (ascii_ieq(ctl->attr("type"), "checkbox") || ascii_ieq(ctl->attr("type"), "radio"))) {
                     activate_element(ctl, ev, dx, dy);
                 }
             }
@@ -7097,7 +7125,7 @@ void Browser::activate_element(Node* hit, const InputEvent& ev, float dx, float 
                 if (const LayoutBox* mb = _layout->find_box(cur)) {
                     MediaElementPlayer* mp = ensure_media_player(cur);
                     if (mp) {
-                        const Rect& bb = mb->border_box;
+                        const Rect bb = mb->border_box;
                         const float rel_x = dx - bb.x;
                         const float bar_h = (cur->tag == "audio") ? bb.h : std::min(34.0f, bb.h);
                         const float bar_y = bb.y + bb.h - bar_h;
@@ -7110,6 +7138,7 @@ void Browser::activate_element(Node* hit, const InputEvent& ev, float dx, float 
                         } else if (in_bar && rel_x >= 34.0f && rel_x <= bb.w - 34.0f && mp->duration > 0.0) {
                             float frac = std::clamp((rel_x - 36.0f) / std::max(16.0f, bb.w - 72.0f), 0.0f, 1.0f);
                             _js.dispatch_event(cur, "seeking");
+                            if (!cur) return;
                             mp->seek(static_cast<double>(frac) * mp->duration, cur);
                             _doc->dirty_paint = true;
                             _js.dispatch_event(cur, "seeked");
@@ -7118,7 +7147,7 @@ void Browser::activate_element(Node* hit, const InputEvent& ev, float dx, float 
                             if (mp->paused) {
                                 if (mp->ready_state == 0) load_media_element(cur);
                                 if (!_headless && !_audio.is_open()) _audio.open(48000, 2);
-                                if (mp->play()) {
+                                if (cur && mp->play()) {
                                     mp->sync_node_ui(cur);
                                     _doc->dirty_paint = true;
                                     _js.dispatch_event(cur, "play");
@@ -7205,7 +7234,7 @@ void Browser::cycle_focus(bool backwards) {
         if (backwards) next_idx = (pos == 0) ? (focusables.size() - 1) : (pos - 1);
         else next_idx = (pos + 1) % focusables.size();
     }
-    Node* chosen = focusables[next_idx];
+    const NodeRef chosen = focusables[next_idx];
     focus_node(chosen);
     if (_doc) _doc->dirty_paint = true;
     // Scroll newly focused element into view if off-screen
@@ -7221,11 +7250,11 @@ void Browser::cycle_focus(bool backwards) {
     }
 }
 
-void Browser::reset_form(Node* form) {
+void Browser::reset_form(NodeRef form) {
     if (!form || !_doc) return;
     bool dp = false;
     _js.dispatch_event(form, "reset", &dp);
-    if (dp) return;
+    if (dp || !form) return;
     std::function<void(Node*)> walk = [&](Node* n) {
         if (!n) return;
         if (n->is_element() && (n->tag == "input" || n->tag == "textarea" || n->tag == "select")) {
@@ -7240,12 +7269,12 @@ void Browser::reset_form(Node* form) {
     _doc->mark_dirty();
 }
 
-void Browser::submit_form(Node* form, Node* submitter, bool fire_event, bool defer) {
+void Browser::submit_form(NodeRef form, NodeRef submitter, bool fire_event, bool defer) {
     if (!form || !_doc) return;
     if (!frame_allows(containing_frame(static_cast<const Document*>(form->owner_doc)), "allow-forms"))
         return log_console("[security] Blocked form submission in a sandboxed frame");
     if (fire_event && !_js.dispatch_submit_event(form, submitter)) return;
-    if (fire_event && has_pending_navigation()) return;
+    if (!form || (fire_event && has_pending_navigation())) return;
 
     // Collect enabled named form controls (HTML5 §4.10.21)
     std::vector<std::pair<std::string, std::string>> pairs;
@@ -7396,11 +7425,11 @@ void Browser::handle_text_input(const InputEvent& ev) {
         return;
     }
     if (!_doc) return;
-    Node* foc = _doc->focused_node;
+    const NodeRef foc = _doc->focused_node;
     if (!foc || !is_text_editable_input(foc) || foc->has_attr("disabled") || foc->has_attr("readonly")) return;
 
     DomInputEvent bi{ev.text, "insertText"};
-    if (!_js.dispatch_input_event(foc, "beforeinput", bi)) return;
+    if (!_js.dispatch_input_event(foc, "beforeinput", bi) || !foc) return;
 
     std::string val = foc->get_control_value();
     size_t pos = std::min(foc->caret_pos, val.size());
@@ -7534,13 +7563,14 @@ void Browser::handle_key_event(const InputEvent& ev, bool is_down) {
     }
 
     if (!_doc) return;
-    Node* foc = _doc->focused_node;
-    Node* target = foc ? foc : _doc->body();
+    NodeRef foc = _doc->focused_node;
+    Node* target = foc ? foc.get() : _doc->body();
     if (!target) target = _doc->document_element();
 
     auto ke = make_keyboard_event(ev);
     bool allowed = _js.dispatch_keyboard_event(target, is_down ? "keydown" : "keyup", ke);
     if (!is_down || !allowed) return;
+    foc = _doc->focused_node; // the handler may have moved focus
 
     // 1. Open <select> dropdown keyboard navigation
     if (_open_select) {
@@ -7565,7 +7595,7 @@ void Browser::handle_key_event(const InputEvent& ev, bool is_down) {
             return;
         }
         if ((ev.key == KeyCode::Return || ev.key == KeyCode::Space) && !opts.empty()) {
-            Node* sel = _open_select;
+            const NodeRef sel = _open_select;
             int idx = (_open_select_hover >= 0) ? _open_select_hover : sel->selected_option_index();
             int prev_idx = sel->selected_option_index();
             _open_select = nullptr;
@@ -7600,7 +7630,7 @@ void Browser::handle_key_event(const InputEvent& ev, bool is_down) {
             }
             if (ev.ctrl && ev.key == KeyCode::CharX && editable) {
                 PlatformWindow::set_clipboard_text(val);
-                if (_js.dispatch_input_event(foc, "beforeinput", DomInputEvent{"", "deleteByCut"})) {
+                if (_js.dispatch_input_event(foc, "beforeinput", DomInputEvent{"", "deleteByCut"}) && foc) {
                     foc->caret_pos = 0;
                     foc->set_control_value("");
                     _doc->mark_dirty();
@@ -7619,7 +7649,7 @@ void Browser::handle_key_event(const InputEvent& ev, bool is_down) {
                 return;
             }
             if (ev.key == KeyCode::Backspace && editable) {
-                if (pos > 0 && _js.dispatch_input_event(foc, "beforeinput", DomInputEvent{"", "deleteContentBackward"})) {
+                if (pos > 0 && _js.dispatch_input_event(foc, "beforeinput", DomInputEvent{"", "deleteContentBackward"}) && foc) {
                     size_t prev = utf8_prev_char(val, pos);
                     val.erase(prev, pos - prev);
                     foc->caret_pos = prev;
@@ -7630,7 +7660,7 @@ void Browser::handle_key_event(const InputEvent& ev, bool is_down) {
                 return;
             }
             if (ev.key == KeyCode::Delete && editable) {
-                if (pos < val.size() && _js.dispatch_input_event(foc, "beforeinput", DomInputEvent{"", "deleteContentForward"})) {
+                if (pos < val.size() && _js.dispatch_input_event(foc, "beforeinput", DomInputEvent{"", "deleteContentForward"}) && foc) {
                     size_t next = utf8_next_char(val, pos);
                     val.erase(pos, next - pos);
                     foc->caret_pos = pos;
@@ -7662,7 +7692,7 @@ void Browser::handle_key_event(const InputEvent& ev, bool is_down) {
             }
             if (ev.key == KeyCode::Return) {
                 if (foc->tag == "textarea" && editable) {
-                    if (_js.dispatch_input_event(foc, "beforeinput", DomInputEvent{"\n", "insertLineBreak"})) {
+                    if (_js.dispatch_input_event(foc, "beforeinput", DomInputEvent{"\n", "insertLineBreak"}) && foc) {
                         val.insert(pos, "\n");
                         foc->caret_pos = pos + 1;
                         foc->set_control_value(val);
@@ -7674,7 +7704,7 @@ void Browser::handle_key_event(const InputEvent& ev, bool is_down) {
                         _focus_initial_value = val;
                         _js.dispatch_event(foc, "change");
                     }
-                    if (Node* form = owning_form(foc)) submit_form(form, foc, true);
+                    if (Node* form = foc ? owning_form(foc) : nullptr) submit_form(form, foc, true);
                 }
                 return;
             }
@@ -7732,7 +7762,7 @@ void Browser::handle_key_event(const InputEvent& ev, bool is_down) {
                     if (mp->paused) {
                         if (mp->ready_state == 0) load_media_element(foc);
                         if (!_headless && !_audio.is_open()) _audio.open(48000, 2);
-                        if (mp->play()) {
+                        if (foc && mp->play()) {
                             mp->sync_node_ui(foc);
                             _doc->dirty_paint = true;
                             _js.dispatch_event(foc, "play");
@@ -7750,6 +7780,7 @@ void Browser::handle_key_event(const InputEvent& ev, bool is_down) {
                     double delta = (ev.key == KeyCode::Right) ? 5.0 : -5.0;
                     double target_t = std::clamp(mp->current_time + delta, 0.0, mp->duration);
                     _js.dispatch_event(foc, "seeking");
+                    if (!foc) return;
                     mp->seek(target_t, foc);
                     _doc->dirty_paint = true;
                     _js.dispatch_event(foc, "seeked");
@@ -7822,7 +7853,7 @@ void Browser::handle_touch_down(const InputEvent& ev) {
     if (_layout && _doc && sy >= chrome_height()) {
         float dx = 0.0f, dy = 0.0f;
         screen_to_doc(sx, sy, dx, dy);
-        if (Node* hit = const_cast<Node*>(_layout->hit_test(dx, dy))) {
+        if (const NodeRef hit = hit_node(dx, dy)) {
             auto pe = make_pointer_event(sx, sy, dx, dy, 0, 1, ev.finger_id, "touch",
                                          ev.ctrl, ev.shift, ev.alt, ev.meta, 0, nullptr);
             _js.dispatch_pointer_event(hit, "pointerdown", pe);
@@ -7906,7 +7937,7 @@ void Browser::handle_touch_move(const InputEvent& ev) {
     if (_layout && _doc && sy >= chrome_height()) {
         float dx = 0.0f, dy = 0.0f;
         screen_to_doc(sx, sy, dx, dy);
-        if (Node* hit = const_cast<Node*>(_layout->hit_test(dx, dy))) {
+        if (const NodeRef hit = hit_node(dx, dy)) {
             auto pe = make_pointer_event(sx, sy, dx, dy, 0, 1, ev.finger_id, "touch",
                                          ev.ctrl, ev.shift, ev.alt, ev.meta, 0, nullptr);
             _js.dispatch_pointer_event(hit, "pointermove", pe);
@@ -7927,7 +7958,7 @@ void Browser::handle_touch_up(const InputEvent& ev, bool cancelled) {
     if (_layout && _doc && sy >= chrome_height()) {
         float dx = 0.0f, dy = 0.0f;
         screen_to_doc(sx, sy, dx, dy);
-        if (Node* hit = const_cast<Node*>(_layout->hit_test(dx, dy))) {
+        if (const NodeRef hit = hit_node(dx, dy)) {
             auto pe = make_pointer_event(sx, sy, dx, dy, 0, 0, ev.finger_id, "touch",
                                          ev.ctrl, ev.shift, ev.alt, ev.meta, 0, nullptr);
             _js.dispatch_pointer_event(hit, cancelled ? "pointercancel" : "pointerup", pe);
@@ -8003,8 +8034,7 @@ bool Browser::handle_event(const InputEvent& ev) {
                 const float z = std::max(0.1f, _zoom);
                 const float doc_x = _scroll_x + static_cast<float>(ev.x) / z;
                 const float doc_y = _scroll_y + (static_cast<float>(ev.y) - chrome_height()) / z;
-                const Node* hit = _layout->hit_test(doc_x, doc_y);
-                for (Node* cur = const_cast<Node*>(hit); cur; cur = cur->parent) {
+                for (Node* cur = hit_node(doc_x, doc_y); cur && _layout; cur = cur->parent) {
                     if (cur->is_element() && (cur->tag == "html" || cur->tag == "body")) continue;
                     const LayoutBox* lb = _layout->find_box(cur);
                     if (!lb) continue;
