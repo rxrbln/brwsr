@@ -226,7 +226,9 @@ uint64_t popcnt64(uint64_t x) { return static_cast<uint64_t>(__builtin_popcountl
 int32_t WasmMemory::grow(uint32_t delta) {
     uint32_t cur = pages();
     if (delta > max_pages || cur + delta > max_pages || cur + delta > kSpecMaxPages) return -1;
-    data.resize(static_cast<size_t>(cur + delta) * kPageSize, 0);
+    const uint64_t new_bytes = static_cast<uint64_t>(cur + delta) * static_cast<uint64_t>(kPageSize);
+    if (new_bytes > static_cast<uint64_t>(SIZE_MAX)) return -1;
+    data.resize(static_cast<size_t>(new_bytes), 0);
     return static_cast<int32_t>(cur);
 }
 
@@ -492,7 +494,8 @@ bool WasmInstance::instantiate(std::shared_ptr<WasmModule> mod,
     }
 
     for (const auto& seg : _mod->data_segs) {
-        if (static_cast<size_t>(seg.offset) + seg.bytes.size() > _mem->data.size()) {
+        if (static_cast<uint64_t>(seg.offset) + static_cast<uint64_t>(seg.bytes.size()) >
+            static_cast<uint64_t>(_mem->data.size())) {
             if (out_error) *out_error = "Wasm data segment out of bounds";
             return false;
         }

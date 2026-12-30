@@ -126,11 +126,14 @@ struct MemoryProfile {
             t = DeviceTier::Mobile;
         }
         MemoryProfile p = for_tier(t);
-        // Scale desktop budgets gracefully on high-RAM machines (without static caps)
-        if (t == DeviceTier::Desktop && ram >= 16ull * 1024ull * 1024ull * 1024ull) {
-            p.image_cache_bytes     = 512u * 1024u * 1024u;
-            p.tile_cache_max_bytes  = 128u * 1024u * 1024u;
-            p.tab_session_limit     = 10;
+        // Scale desktop budgets gracefully on high-RAM 64-bit machines; 32-bit processes
+        // stay within their 32-bit virtual address space without inflating cache ceilings.
+        if constexpr (sizeof(size_t) > 4) {
+            if (t == DeviceTier::Desktop && ram >= 16ull * 1024ull * 1024ull * 1024ull) {
+                p.image_cache_bytes     = 512u * 1024u * 1024u;
+                p.tile_cache_max_bytes  = 128u * 1024u * 1024u;
+                p.tab_session_limit     = 10;
+            }
         }
         return p;
     }

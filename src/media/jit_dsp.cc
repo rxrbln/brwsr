@@ -56,8 +56,22 @@ Inst* emit_clamp_u8(IRFunc* f, Block* bb, Inst* v, Inst* c0, Inst* c255) {
     return f->emitEnd(bb, Op::SMin, IT_W, IRFunc::zeroLoc, hi, c255);
 }
 
+Inst* emit_zext32(IRFunc* f, Block* bb, Inst* v, u32 word_bits) {
+    if (word_bits <= 32) return v;
+    Inst* e = f->emitEnd(bb, Op::ZExt, IT_W, IRFunc::zeroLoc, v);
+    e->imm = 32;
+    return e;
+}
+
+Inst* emit_sext32(IRFunc* f, Block* bb, Inst* v, u32 word_bits) {
+    if (word_bits <= 32) return v;
+    Inst* e = f->emitEnd(bb, Op::SExt, IT_W, IRFunc::zeroLoc, v);
+    e->imm = 32;
+    return e;
+}
+
 // Kernel 1: void media_jit_mc_bilinear_row(u8* dst, const u8* s0, const u8* s1, u32 width, i32 fx, i32 fy)
-IRFunc* build_mc_bilinear_ir(IRModule& M) {
+IRFunc* build_mc_bilinear_ir(IRModule& M, u32 word_bits) {
     IRFunc* f = M.A.make<IRFunc>();
     f->name = strtab.intern("media_jit_mc_bilinear_row");
     f->index = M.funcs.n;
@@ -84,9 +98,9 @@ IRFunc* build_mc_bilinear_ir(IRModule& M) {
     Inst* c8   = f->emitConstEnd(entry, 8);
     Inst* c16  = f->emitConstEnd(entry, 16);
     Inst* c128 = f->emitConstEnd(entry, 128);
-    Inst* w_u  = f->emitEnd(entry, Op::ZExt, IT_W, IRFunc::zeroLoc, p_w); w_u->imm = 32;
-    Inst* fx   = f->emitEnd(entry, Op::SExt, IT_W, IRFunc::zeroLoc, p_fx); fx->imm = 32;
-    Inst* fy   = f->emitEnd(entry, Op::SExt, IT_W, IRFunc::zeroLoc, p_fy); fy->imm = 32;
+    Inst* w_u  = emit_zext32(f, entry, p_w, word_bits);
+    Inst* fx   = emit_sext32(f, entry, p_fx, word_bits);
+    Inst* fy   = emit_sext32(f, entry, p_fy, word_bits);
     Inst* ifx  = f->emitEnd(entry, Op::Sub, IT_W, IRFunc::zeroLoc, c16, fx);
     Inst* ify  = f->emitEnd(entry, Op::Sub, IT_W, IRFunc::zeroLoc, c16, fy);
     Inst* w00  = f->emitEnd(entry, Op::Mul, IT_W, IRFunc::zeroLoc, ifx, ify);
@@ -136,7 +150,7 @@ IRFunc* build_mc_bilinear_ir(IRModule& M) {
 }
 
 // Kernel 2: void media_jit_window_overlap_add(float* out, const float* cur, const float* prev, const float* win, u32 n)
-IRFunc* build_overlap_add_ir(IRModule& M) {
+IRFunc* build_overlap_add_ir(IRModule& M, u32 word_bits) {
     IRFunc* f = M.A.make<IRFunc>();
     f->name = strtab.intern("media_jit_window_overlap_add");
     f->index = M.funcs.n;
@@ -160,7 +174,7 @@ IRFunc* build_overlap_add_ir(IRModule& M) {
     Inst* c0   = f->emitConstEnd(entry, 0);
     Inst* c1   = f->emitConstEnd(entry, 1);
     Inst* c2   = f->emitConstEnd(entry, 2);
-    Inst* n_u  = f->emitEnd(entry, Op::ZExt, IT_W, IRFunc::zeroLoc, p_n); n_u->imm = 32;
+    Inst* n_u  = emit_zext32(f, entry, p_n, word_bits);
     Inst* n_by = f->emitEnd(entry, Op::Shl, IT_W, IRFunc::zeroLoc, n_u, c2);
     Inst* win2 = f->emitEnd(entry, Op::Add, IT_W, IRFunc::zeroLoc, p_win, n_by);
     Inst* br0  = f->emitEnd(entry, Op::Br, IT_VOID); br0->tgt[0] = hdr;
@@ -202,7 +216,7 @@ IRFunc* build_overlap_add_ir(IRModule& M) {
 
 // Kernel 3: void media_jit_yuv420p_row_bt601(const u8* y, const u8* u, const u8* v, u8* rgba, u32 width)
 // (also parameterized by coefficients for BT.709!)
-IRFunc* build_yuv420p_row_ir(IRModule& M, const char* fn_name, int c_rv, int c_gu, int c_gv, int c_bu) {
+IRFunc* build_yuv420p_row_ir(IRModule& M, u32 word_bits, const char* fn_name, int c_rv, int c_gu, int c_gv, int c_bu) {
     IRFunc* f = M.A.make<IRFunc>();
     f->name = strtab.intern(fn_name);
     f->index = M.funcs.n;
@@ -236,7 +250,7 @@ IRFunc* build_yuv420p_row_ir(IRModule& M, const char* fn_name, int c_rv, int c_g
     Inst* cgu   = f->emitConstEnd(entry, c_gu);
     Inst* cgv   = f->emitConstEnd(entry, c_gv);
     Inst* cbu   = f->emitConstEnd(entry, c_bu);
-    Inst* w_u   = f->emitEnd(entry, Op::ZExt, IT_W, IRFunc::zeroLoc, p_w); w_u->imm = 32;
+    Inst* w_u   = emit_zext32(f, entry, p_w, word_bits);
     Inst* br0   = f->emitEnd(entry, Op::Br, IT_VOID); br0->tgt[0] = hdr;
     connect(entry, hdr);
 
@@ -303,7 +317,7 @@ IRFunc* build_yuv420p_row_ir(IRModule& M, const char* fn_name, int c_rv, int c_g
 
 // Kernel 4: void media_jit_idct4x4_add(u8* dst, i32 stride, const i16* coeff)
 // Completely unrolled SSA butterfly -> SLP-vectorized straight-line machine code!
-IRFunc* build_idct4x4_add_ir(IRModule& M) {
+IRFunc* build_idct4x4_add_ir(IRModule& M, u32 word_bits) {
     IRFunc* f = M.A.make<IRFunc>();
     f->name = strtab.intern("media_jit_idct4x4_add");
     f->index = M.funcs.n;
@@ -323,7 +337,7 @@ IRFunc* build_idct4x4_add_ir(IRModule& M) {
     Inst* c6   = f->emitConstEnd(bb, 6);
     Inst* c32  = f->emitConstEnd(bb, 32);
     Inst* c255 = f->emitConstEnd(bb, 255);
-    Inst* stride = f->emitEnd(bb, Op::SExt, IT_W, IRFunc::zeroLoc, p_str); stride->imm = 32;
+    Inst* stride = emit_sext32(f, bb, p_str, word_bits);
 
     Inst* tmp[16];
     for (int i = 0; i < 4; ++i) {
@@ -417,12 +431,13 @@ bool init_rivr_media_jit() {
     T->jit = true;
     enableHostExts(*T, true);
 
+    const u32 word_bits = T->wordBits();
     IRModule M;
-    build_mc_bilinear_ir(M);
-    build_overlap_add_ir(M);
-    build_yuv420p_row_ir(M, "media_jit_yuv420p_row_bt601", 409, 100, 208, 516);
-    build_yuv420p_row_ir(M, "media_jit_yuv420p_row_bt709", 459, 55, 136, 541);
-    build_idct4x4_add_ir(M);
+    build_mc_bilinear_ir(M, word_bits);
+    build_overlap_add_ir(M, word_bits);
+    build_yuv420p_row_ir(M, word_bits, "media_jit_yuv420p_row_bt601", 409, 100, 208, 516);
+    build_yuv420p_row_ir(M, word_bits, "media_jit_yuv420p_row_bt709", 459, 55, 136, 541);
+    build_idct4x4_add_ir(M, word_bits);
 
     CompileOptions opt;
     opt.optLevel = 3;

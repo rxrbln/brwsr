@@ -5,6 +5,9 @@
 CXX      ?= g++
 OPT      ?= -O2
 BUILD    ?= build
+BITS     ?=
+BITS_FLAG := $(if $(filter 32,$(BITS)),-m32,)
+RIVR_BUILD ?= $(if $(or $(filter 32,$(BITS)),$(findstring -m32,$(CXX))),build32,build)
 
 # Feature toggles for Linux host builds (set =0 for pure dependency-free builds)
 USE_SDL2     ?= 1
@@ -42,10 +45,10 @@ CORE_SRC := \
 	src/media/live_stream.cc \
 	src/browser/browser.cc
 
-HOST_CXXFLAGS := $(OPT) -g -std=c++20 -Wall -Wextra -Werror \
+HOST_CXXFLAGS := $(BITS_FLAG) $(OPT) -g -std=c++20 -Wall -Wextra -Werror \
 	-fno-exceptions -fno-rtti -fno-threadsafe-statics \
 	-Isrc -Ikrnl/include -Ikrnl/user -Ikrnl/lib -MMD -MP
-HOST_LDFLAGS := -lpthread -lm
+HOST_LDFLAGS := $(BITS_FLAG) -lpthread -lm
 
 ifeq ($(USE_SDL2),1)
 	HOST_CXXFLAGS += -DBRWSR_HAS_SDL2
@@ -65,14 +68,14 @@ ifeq ($(USE_OPENSSL),1)
 endif
 
 RIVR_LIB :=
-RIVR_JS_CXXFLAGS := $(OPT) -g -std=c++17 -fno-exceptions -fno-rtti -fno-threadsafe-statics \
+RIVR_JS_CXXFLAGS := $(BITS_FLAG) $(OPT) -g -std=c++17 -fno-exceptions -fno-rtti -fno-threadsafe-statics \
 	-Isrc -Ikrnl/include -Ikrnl/user -Ikrnl/lib -Irivr -Irivr/comp -MMD -MP
 
 ifeq ($(USE_RIVR_JS),1)
-	HOST_MACHINE := $(shell $(CXX) -dumpmachine 2>/dev/null)
-	HOST_BACKEND := $(if $(filter x86_64% i386% i486% i586% i686%,$(HOST_MACHINE)),X86,$(if $(filter aarch64% arm64%,$(HOST_MACHINE)),ARM,$(if $(filter arm%,$(HOST_MACHINE)),ARM32,$(if $(filter riscv%,$(HOST_MACHINE)),RISCV,$(if $(filter powerpc% ppc%,$(HOST_MACHINE)),PPC,$(if $(filter mips%,$(HOST_MACHINE)),MIPS,$(if $(filter sparc%,$(HOST_MACHINE)),SPARC,$(if $(filter alpha%,$(HOST_MACHINE)),ALPHA,$(if $(filter ia64%,$(HOST_MACHINE)),IA64,$(if $(filter m68k%,$(HOST_MACHINE)),M68K,$(if $(filter hppa%,$(HOST_MACHINE)),HPPA,$(if $(filter sh4%,$(HOST_MACHINE)),SH,X86))))))))))))
+	HOST_MACHINE := $(shell $(CXX) $(BITS_FLAG) -dumpmachine 2>/dev/null)
+	HOST_BACKEND := $(if $(filter x86_64% i386% i486% i586% i686%,$(HOST_MACHINE)),X86,$(if $(filter aarch64% arm64%,$(HOST_MACHINE)),ARM,$(if $(filter arm%,$(HOST_MACHINE)),ARM32,$(if $(filter riscv%,$(HOST_MACHINE)),RISCV,$(if $(filter powerpc% ppc%,$(HOST_MACHINE)),PPC,$(if $(filter mips%,$(HOST_MACHINE)),MIPS,$(if $(filter sparc%,$(HOST_MACHINE)),SPARC,$(if $(filter alpha%,$(HOST_MACHINE)),ALPHA,$(if $(filter ia64%,$(HOST_MACHINE)),IA64,$(if $(filter m68k%,$(HOST_MACHINE)),M68K,$(if $(filter hppa%,$(HOST_MACHINE)),HPPA,$(if $(filter sh4% sh%,$(HOST_MACHINE)),SH,X86))))))))))))
 	RIVR_JS_CXXFLAGS += -DBRWSR_HAS_RIVR_JS -DRIVR_JS_WASM -Irivr/examples/vm -DRIVR_BACKEND_$(HOST_BACKEND)
-	RIVR_LIB := rivr/build/libwasmjit.a rivr/build/librivr-host.a
+	RIVR_LIB := rivr/$(RIVR_BUILD)/libwasmjit.a rivr/$(RIVR_BUILD)/librivr-host.a
 	HOST_LDFLAGS += -ldl
 endif
 
@@ -85,11 +88,11 @@ TEST_OBJ := $(BUILD)/host/tests/test_main.o
 
 all: $(BUILD)/brwsr
 
-rivr/build/librivr-host.a:
-	$(MAKE) -C rivr librivr-host
+rivr/$(RIVR_BUILD)/librivr-host.a:
+	$(MAKE) -C rivr BUILD=$(RIVR_BUILD) CXX="$(CXX)" CXXFLAGS="$(if $(filter 32,$(BITS)),-m32 )$(OPT) -g" HOST_BACKEND=$(shell echo $(HOST_BACKEND) | tr A-Z a-z) librivr-host
 
-rivr/build/libwasmjit.a: rivr/build/librivr-host.a
-	$(MAKE) -C rivr libwasmjit
+rivr/$(RIVR_BUILD)/libwasmjit.a: rivr/$(RIVR_BUILD)/librivr-host.a
+	$(MAKE) -C rivr BUILD=$(RIVR_BUILD) CXX="$(CXX)" CXXFLAGS="$(if $(filter 32,$(BITS)),-m32 )$(OPT) -g" HOST_BACKEND=$(shell echo $(HOST_BACKEND) | tr A-Z a-z) libwasmjit
 
 $(BUILD)/host/src/js/js_engine.o: src/js/js_engine.cc $(RIVR_LIB)
 	@mkdir -p $(dir $@)
@@ -122,6 +125,8 @@ KRNL_CXX ?= clang++
 KRNL_LD  ?= ld.lld
 KRNL_DIR := $(BUILD)/krnl/$(ARCH)
 KRNL_TRIPLE := $(if $(filter x86_64,$(ARCH)),x86_64-none-elf,$(ARCH)-none-elf)
+KRNL_ARCH32 := x86 i386 i486 i586 i686 arm arm32 riscv32 ppc ppc32 powerpc sparc mips mipsel m68k sh sh4
+KRNL_LD_SCRIPT := $(if $(and $(filter $(KRNL_ARCH32),$(ARCH)),$(wildcard krnl/user/user32.ld)),krnl/user/user32.ld,krnl/user/user64.ld)
 
 KRNL_CXXFLAGS := --target=$(KRNL_TRIPLE) -ffreestanding -fno-pic -fno-pie \
 	-ftls-model=local-exec -std=c++20 -O2 -Wall -Wextra -Werror \
@@ -141,7 +146,7 @@ krnl-libs:
 	$(MAKE) -C krnl ARCH=$(ARCH) build/$(ARCH)/libc.a build/$(ARCH)/libcxx.a build/$(ARCH)/libusr.a build/$(ARCH)/libgl.a
 
 krnl: krnl-libs $(KRNL_OBJ)
-	$(KRNL_LD) -T krnl/user/user64.ld -z max-page-size=4096 --gc-sections -nostdlib \
+	$(KRNL_LD) -T $(KRNL_LD_SCRIPT) -z max-page-size=4096 --gc-sections -nostdlib \
 		-o $(KRNL_DIR)/brwsr.elf $(KRNL_OBJ) \
 		krnl/build/$(ARCH)/libgl.a krnl/build/$(ARCH)/libcxx.a \
 		krnl/build/$(ARCH)/libc.a krnl/build/$(ARCH)/libusr.a

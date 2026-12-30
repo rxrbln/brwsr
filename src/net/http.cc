@@ -82,7 +82,10 @@ size_t compute_max_decompressed_size(size_t compressed_len) {
     if (compressed_len > limit) limit = compressed_len; // Never smaller than input itself
     const uint64_t phys_ram = MemoryProfile::detect_total_ram_bytes();
     if (phys_ram > 0) {
-        const size_t ram_cap = static_cast<size_t>(std::max<uint64_t>(16ull << 20, phys_ram / 2ull));
+        const uint64_t half_ram = std::max<uint64_t>(16ull << 20, phys_ram / 2ull);
+        const size_t ram_cap = (half_ram >= static_cast<uint64_t>(SIZE_MAX))
+                                   ? SIZE_MAX
+                                   : static_cast<size_t>(half_ram);
         if (limit > ram_cap) limit = ram_cap;
     }
     return limit;
