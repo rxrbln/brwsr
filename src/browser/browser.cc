@@ -3,7 +3,9 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "browser/browser.h"
+#include "core/memory_profile.h"
 #include "core/str.h"
+#include "core/thread_pool.h"
 #include "gfx/paint.h"
 #include "html/parser.h"
 #include "media/jit_dsp.h"
@@ -305,8 +307,11 @@ ViewportMeta parse_viewport_meta(std::string_view content) {
     return vm;
 }
 
-Browser::Browser(int width, int height, bool headless, DeviceProfile profile)
-    : _w(std::max(1, width)), _h(std::max(1, height)), _headless(headless), _profile(profile) {
+Browser::Browser(int width, int height, bool headless, DeviceProfile profile,
+                 std::shared_ptr<FontEngine> shared_fonts)
+    : _w(std::max(1, width)), _h(std::max(1, height)), _headless(headless), _profile(profile),
+      _fonts_holder(shared_fonts ? std::move(shared_fonts) : std::make_shared<FontEngine>()),
+      _fonts(*_fonts_holder) {
     init_rivr_media_jit();
     _dpr = (profile == DeviceProfile::Desktop) ? 1.0f : 2.0f;
     _sw.resize(_w, _h);
@@ -317,6 +322,9 @@ Browser::Browser(int width, int height, bool headless, DeviceProfile profile)
     if (!_headless) {
         _config_dir = default_config_dir();
         load_persistent_data();
+        if (!_config_dir.empty() && ensure_dir_recursive(_config_dir)) {
+            _http.set_cookies_path(_config_dir + "/cookies.tsv");
+        }
         std::string cdir = HttpClient::default_cache_dir();
         if (!cdir.empty()) _http.set_cache_dir(cdir);
     }
@@ -440,9 +448,41 @@ std::string Browser::window_title() const {
     return "brwsr";
 }
 
+bool Browser::execute_javascript_url(std::string_view href) {
+    std::string_view trimmed = trim_view(href);
+    if (!ascii_istarts_with(trimmed, "javascript:")) return false;
+    std::string_view raw = trimmed.substr(11);
+    std::string code;
+    code.reserve(raw.size());
+    for (size_t i = 0; i < raw.size(); ++i) {
+        if (raw[i] == '%' && i + 2 < raw.size()) {
+            int hi = hex_val(raw[i + 1]);
+            int lo = hex_val(raw[i + 2]);
+            if (hi >= 0 && lo >= 0) {
+                code.push_back(static_cast<char>((hi << 4) | lo));
+                i += 2;
+                continue;
+            }
+        }
+        code.push_back(raw[i]);
+    }
+    if (!code.empty() && _js.available()) {
+        _js.eval(code, nullptr);
+        if (_doc) {
+            if (_doc->needs_style_recompute() || _doc->dirty_layout || _doc->dirty_paint) {
+                _dirty_present = true;
+            }
+        }
+    }
+    return true;
+}
+
 bool Browser::navigate(std::string_view url_str, bool push_history) {
     std::string trimmed = trim(url_str);
     if (trimmed.empty()) return false;
+    if (ascii_istarts_with(trimmed, "javascript:")) {
+        return execute_javascript_url(trimmed);
+    }
     if (trimmed.find("://") == std::string::npos &&
         !ascii_istarts_with(trimmed, "about:") &&
         !ascii_istarts_with(trimmed, "data:") &&
@@ -555,6 +595,7 @@ bool Browser::load_html(std::string_view html, const Url& base_url) {
     _author_sheets.clear();
     _loaded_sheet_keys.clear();
     _parsed_sheet_cache.clear();
+    _style_rule_cache.clear();
     _has_hover_rules = false;
     _animated_nodes.clear();
     _page_dl_snap.reset();
@@ -752,13 +793,22 @@ bool Browser::load_html(std::string_view html, const Url& base_url) {
     });
     _js.set_layout_rect_query([this](Node* n, float& x, float& y, float& w, float& h) -> bool {
         if (!n) return false;
-        if (!_in_layout_query && _doc && (_doc->dirty_style || _doc->dirty_layout || !_layout)) {
+        if (!_in_layout_query && _doc && (_doc->needs_style_recompute() || _doc->dirty_layout || !_layout)) {
             const LayoutBox* existing = _layout ? _layout->find_box(n) : nullptr;
-            const bool missing_or_empty = (!existing || (existing->border_box.w <= 0.0f && existing->border_box.h <= 0.0f));
+            // Only bypass throttle if the node is connected & visible (not display:none / detached)
+            bool connected = false;
+            for (const Node* p = n; p; p = p->parent) {
+                if (p == _doc->root.get()) { connected = true; break; }
+            }
+            bool known_hidden = false;
+            if (auto sit = _styles.find(n); sit != _styles.end() && sit->second.display == Display::None) {
+                known_hidden = true;
+            }
+            const bool missing_visible = connected && !known_hidden && !existing && !_layout;
             const int64_t now_ms = mono_ms();
-            if (missing_or_empty || (now_ms - _last_layout_flush_ms) >= 80) {
+            if (missing_visible || (now_ms - _last_layout_flush_ms) >= 80) {
                 _in_layout_query = true;
-                if (_doc->dirty_style || _styles.empty()) {
+                if (_doc->needs_style_recompute() || _styles.empty()) {
                     recompute_styles();
                 }
                 if (_doc->dirty_layout || !_layout) {
@@ -794,7 +844,7 @@ bool Browser::load_html(std::string_view html, const Url& base_url) {
     });
     _js.set_computed_style_query([this](Node* n, std::string_view prop, std::string_view pseudo, std::string& out) -> bool {
         if (!n || !_doc) return false;
-        if (_doc->dirty_style || _styles.empty()) {
+        if (_doc->needs_style_recompute() || _styles.empty()) {
             recompute_styles();
             _doc->dirty_paint = true;
         }
@@ -1448,6 +1498,8 @@ void Browser::collect_resources(Node* root) {
 
 bool Browser::sync_stylesheets() {
     if (!_doc || !_doc->root) return false;
+    if (!_doc->stylesheets_dirty && !_loaded_sheet_keys.empty()) return false;
+    _doc->stylesheets_dirty = false;
     const MediaEnv menv = media_env();
 
     auto fnv1a_key = [](const char* prefix, std::string_view s) -> std::string {
@@ -1804,40 +1856,15 @@ void Browser::collect_visible_images() {
             for (const auto& kv : sync_reqs) img_urls.push_back(kv.second);
             auto img_res = _http.fetch_batch(img_urls, 8);
             std::vector<std::shared_ptr<Image>> decoded(sync_reqs.size());
-#ifndef BRWSR_KRNL
-            const int nthreads = std::min<int>(8, static_cast<int>(sync_reqs.size()));
-            if (nthreads > 1) {
-                std::atomic<size_t> next_idx{0};
-                auto worker = [&]() {
-                    for (;;) {
-                        if (!_initial_load_done && initial_load_elapsed_ms() >= kInitialLoadTotalBudgetMs + 2000) break;
-                        size_t i = next_idx.fetch_add(1);
-                        if (i >= sync_reqs.size()) break;
-                        auto it = img_res.find(sync_reqs[i].second.str());
-                        if (it != img_res.end() && it->second.ok() && !it->second.body.empty()) {
-                            auto img = std::make_shared<Image>();
-                            if (decode_image(it->second.body.data(), it->second.body.size(), *img))
-                                decoded[i] = std::move(img);
-                        }
-                    }
-                };
-                std::vector<std::thread> pool;
-                pool.reserve(static_cast<size_t>(nthreads));
-                for (int t = 0; t < nthreads; ++t) pool.emplace_back(worker);
-                for (auto& th : pool) th.join();
-            } else
-#endif
-            {
-                for (size_t i = 0; i < sync_reqs.size(); ++i) {
-                    if (!_initial_load_done && initial_load_elapsed_ms() >= kInitialLoadTotalBudgetMs + 2000) break;
-                    auto it = img_res.find(sync_reqs[i].second.str());
-                    if (it != img_res.end() && it->second.ok() && !it->second.body.empty()) {
-                        auto img = std::make_shared<Image>();
-                        if (decode_image(it->second.body.data(), it->second.body.size(), *img))
-                            decoded[i] = std::move(img);
-                    }
+            global_thread_pool().parallel_for(sync_reqs.size(), [&](size_t i) {
+                if (!_initial_load_done && initial_load_elapsed_ms() >= kInitialLoadTotalBudgetMs + 2000) return;
+                auto it = img_res.find(sync_reqs[i].second.str());
+                if (it != img_res.end() && it->second.ok() && !it->second.body.empty()) {
+                    auto img = std::make_shared<Image>();
+                    if (decode_image(it->second.body.data(), it->second.body.size(), *img))
+                        decoded[i] = std::move(img);
                 }
-            }
+            }, 8);
             for (size_t i = 0; i < sync_reqs.size(); ++i) {
                 if (decoded[i]) {
                     if (decoded[i]->is_animated()) _has_animated_images = true;
@@ -1915,32 +1942,11 @@ bool Browser::drain_async_fetches() {
         }
     }
     if (!jobs.empty()) {
-#ifndef BRWSR_KRNL
-        const int nthreads = std::min<int>(8, static_cast<int>(jobs.size()));
-        if (nthreads > 1) {
-            std::atomic<size_t> next_idx{0};
-            auto worker = [&]() {
-                for (;;) {
-                    size_t i = next_idx.fetch_add(1);
-                    if (i >= jobs.size()) break;
-                    auto img = std::make_shared<Image>();
-                    if (decode_image(jobs[i].bytes.data(), jobs[i].bytes.size(), *img) && img->valid())
-                        jobs[i].decoded = std::move(img);
-                }
-            };
-            std::vector<std::thread> pool;
-            pool.reserve(static_cast<size_t>(nthreads));
-            for (int t = 0; t < nthreads; ++t) pool.emplace_back(worker);
-            for (auto& th : pool) th.join();
-        } else
-#endif
-        {
-            for (auto& j : jobs) {
-                auto img = std::make_shared<Image>();
-                if (decode_image(j.bytes.data(), j.bytes.size(), *img) && img->valid())
-                    j.decoded = std::move(img);
-            }
-        }
+        global_thread_pool().parallel_for(jobs.size(), [&](size_t i) {
+            auto img = std::make_shared<Image>();
+            if (decode_image(jobs[i].bytes.data(), jobs[i].bytes.size(), *img) && img->valid())
+                jobs[i].decoded = std::move(img);
+        }, 8);
     }
     bool any_new = false;
     for (auto& j : jobs) {
@@ -2525,9 +2531,38 @@ bool Browser::tick_frame(bool allow_idle_prerender, float dt_sec) {
 
 void Browser::recompute_styles() {
     if (!_doc) return;
+    if (_doc->stylesheets_dirty) {
+        if (sync_stylesheets()) {
+            _doc->dirty_style = true;
+            _doc->dirty_layout = true;
+        }
+    }
+    // Fast path: subtree-only restyle (e.g. range slider drag / single-node inline style mutation)
+    if (!_doc->dirty_style && _doc->has_subtree_dirty_style && !_styles.empty()) {
+        const bool need_layout = _doc->dirty_layout;
+        update_styles(*_doc, _author_sheets, media_env(), _styles, &_style_rule_cache);
+        if (!need_layout && _layout) {
+            // Paint-only inline style change: sync updated styles into existing LayoutBoxes in-place
+            std::function<void(LayoutBox*)> sync_box = [&](LayoutBox* b) {
+                if (!b) return;
+                if (b->node) {
+                    if (auto sit = _styles.find(b->node); sit != _styles.end()) {
+                        b->style = sit->second;
+                    }
+                }
+                for (auto& ch : b->children) sync_box(ch.get());
+            };
+            sync_box(_layout.get());
+        } else {
+            _doc->dirty_layout = true;
+        }
+        _doc->dirty_paint = true;
+        return;
+    }
+
     sync_stylesheets();
     StyleMap old_styles = std::move(_styles);
-    _styles = compute_styles(*_doc, _author_sheets, media_env());
+    _styles = compute_styles(*_doc, _author_sheets, media_env(), &_style_rule_cache);
 
     // CSS Transitions Runtime: compare previous ComputedStyle vs newly computed style
     // when transition_duration > 0 and smoothly interpolate opacity/background/color/transform.
@@ -2748,18 +2783,22 @@ bool Browser::tick_css_transitions(float dt_sec) {
 }
 
 void Browser::update() {
-    _js.tick_timers();
     drain_async_fetches();
     if (!_doc) return;
-    load_iframes();
+    if (_doc->resources_dirty || _headless) {
+        load_iframes();
+    }
     render_dirty_iframes();
 
-    if (_doc->dirty_style) {
+    if (_doc->needs_style_recompute()) {
         recompute_styles();
     }
     if (_doc->dirty_layout) {
-        load_web_fonts();
-        collect_visible_images();
+        if (_doc->resources_dirty || _loaded_font_urls.empty()) {
+            load_web_fonts();
+            collect_visible_images();
+            _doc->resources_dirty = false;
+        }
         _layout = compute_layout(*_doc, _styles, _fonts, _images, _layout_w, _layout_h);
         _content_w = _layout ? std::max(_layout->border_box.w, _layout->scroll_w) : _layout_w;
         _content_h = _layout ? std::max(_layout->border_box.h, _layout->scroll_h) : _layout_h;
@@ -3521,17 +3560,12 @@ bool Browser::tick_animated_images(float dt_sec) {
     const double dt_ms = static_cast<double>(dt_sec) * 1000.0;
     bool any_changed = false;
     bool any_still_playing = false;
-    std::vector<Image*> seen;
+    std::unordered_set<Image*> seen;
     seen.reserve(_images.size());
     for (auto& kv : _images) {
         Image* img = kv.second.get();
         if (!img || !img->is_animated()) continue;
-        bool dup = false;
-        for (Image* s : seen) {
-            if (s == img) { dup = true; break; }
-        }
-        if (dup) continue;
-        seen.push_back(img);
+        if (!seen.insert(img).second) continue;
         if (img->advance_animation(dt_ms)) {
             any_changed = true;
         }
@@ -4928,7 +4962,12 @@ void Browser::activate_element(Node* hit, const InputEvent& ev, float dx, float 
         }
 
         if (cur->tag == "a" && cur->has_attr("href")) {
-            Url next = Url::resolve(_current_url, cur->attr("href"));
+            std::string_view raw_href = cur->attr("href");
+            if (ascii_istarts_with(trim_view(raw_href), "javascript:")) {
+                execute_javascript_url(raw_href);
+                return;
+            }
+            Url next = Url::resolve(_current_url, raw_href);
             if (next.valid) {
                 if (cur->has_attr("download")) {
                     if (is_url_allowed_from(_current_url, next)) {
@@ -6515,6 +6554,9 @@ void Browser::log_console(std::string msg) {
 
 void Browser::sync_js_console() {
     if (!_js.available()) return;
+    const int64_t now_ms = mono_ms();
+    if (!_headless && _last_console_sync_ms > 0 && (now_ms - _last_console_sync_ms) < 250) return;
+    _last_console_sync_ms = now_ms;
     std::string out;
     if (_js.eval("(window.__brwsrConsole&&window.__brwsrConsole.length)?window.__brwsrConsole.splice(0).join('\\n'):''", &out)) {
         size_t pos = 0;
@@ -6629,10 +6671,98 @@ bool Browser::save_downloaded_bytes(std::string_view url_str, std::string_view s
     return true;
 }
 
+bool Browser::has_active_work() const {
+    if (needs_redraw() || has_pending_navigation() || _pending_interactive_iframes) return true;
+    if (_has_active_animations || !_active_transitions.empty() || _has_animated_images) return true;
+    if (!_pending_async_images.empty() || !_pending_async_downloads.empty() || _http.has_pending_async()) return true;
+    if (_banner_timer_sec > 0.0f || _zoom_animating) return true;
+    if (std::hypot(_vel_x, _vel_y) >= 12.0f) return true;
+    for (const auto& kv : _media_players) {
+        if (kv.second && !kv.second->paused) return true;
+    }
+    if (_js.has_pending_work()) return true;
+    return false;
+}
+
 bool Browser::start_download(const Url& url, std::string_view suggested_name) {
     if (!url.valid) return false;
     std::string fname = trim_view(suggested_name).empty()
                             ? sanitize_filename(url.path) : sanitize_filename(suggested_name);
+#ifndef BRWSR_KRNL
+    if (url.scheme == "http" || url.scheme == "https") {
+        std::string dir = _download_dir.empty() ? default_download_dir() : _download_dir;
+        if (!dir.empty() && ensure_dir_recursive(dir)) {
+            std::string full_path = dir + "/" + fname;
+            FILE* fp = std::fopen(full_path.c_str(), "wb");
+            if (fp) {
+                if (!_headless) {
+                    show_banner("Downloading " + fname + "...", 4.0f);
+                    log_console("[download] Streaming: " + url.str());
+                }
+                size_t total_written = 0;
+                bool write_err = false;
+                std::string final_name = fname;
+                auto res = _http.fetch_stream(
+                    url,
+                    [&](const HttpStreamHead& head) -> bool {
+                        for (const auto& h : head.headers) {
+                            if (ascii_ieq(h.first, "content-disposition")) {
+                                std::string dn = extract_disposition_filename(h.second);
+                                if (!dn.empty()) final_name = std::move(dn);
+                            }
+                        }
+                        return true;
+                    },
+                    [&](const uint8_t* data, size_t len) -> bool {
+                        if (len == 0) return true;
+                        if (std::fwrite(data, 1, len, fp) != len) {
+                            write_err = true;
+                            return false;
+                        }
+                        total_written += len;
+                        return true;
+                    });
+                std::fclose(fp);
+                if (res.ok() && !write_err) {
+                    if (final_name != fname) {
+                        std::string new_path = dir + "/" + final_name;
+                        if (std::rename(full_path.c_str(), new_path.c_str()) == 0) {
+                            full_path = std::move(new_path);
+                            fname = std::move(final_name);
+                        }
+                    }
+                    DownloadRecord rec;
+                    rec.url = url.str();
+                    rec.filename = fname;
+                    rec.saved_path = full_path;
+                    rec.bytes = total_written;
+                    rec.completed = true;
+                    _downloads.push_back(std::move(rec));
+                    char size_buf[48];
+                    if (total_written >= 1024u * 1024u) {
+                        std::snprintf(size_buf, sizeof(size_buf), "%.1f MB", static_cast<double>(total_written) / (1024.0 * 1024.0));
+                    } else if (total_written >= 1024u) {
+                        std::snprintf(size_buf, sizeof(size_buf), "%.1f KB", static_cast<double>(total_written) / 1024.0);
+                    } else {
+                        std::snprintf(size_buf, sizeof(size_buf), "%zu B", total_written);
+                    }
+                    show_banner("Downloaded " + fname + " (" + size_buf + ")", 4.0f);
+                    log_console("[download] Saved " + fname + " (" + size_buf + ") -> " + full_path);
+                    return true;
+                }
+                std::remove(full_path.c_str());
+                DownloadRecord rec;
+                rec.url = url.str();
+                rec.filename = fname;
+                rec.failed = true;
+                _downloads.push_back(std::move(rec));
+                show_banner("Download failed: " + fname, 4.0f);
+                log_console("[download] Failed: " + url.str());
+                return false;
+            }
+        }
+    }
+#endif
     if (!_headless && (url.scheme == "http" || url.scheme == "https")) {
         uint64_t fid = _http.fetch_async(url, 8, false);
         _pending_async_downloads[fid] = {url.str(), fname};

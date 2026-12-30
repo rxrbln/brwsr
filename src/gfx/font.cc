@@ -8,11 +8,21 @@
 #include "abi/utf8.h"
 #include "common/decompress.h"
 #include "common/ttf_font.h"
+#include "core/memory_profile.h"
 
 #include <algorithm>
+#include <array>
+#include <atomic>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
+#include <limits>
+#include <list>
 #include <unordered_map>
+
+#ifndef BRWSR_KRNL
+#include <mutex>
+#endif
 
 #ifdef BRWSR_HAS_FREETYPE
 #include <ft2build.h>
@@ -191,6 +201,77 @@ struct KernTable {
         return (it != pairs.end() && it->key == k) ? it->value : 0;
     }
 };
+
+// Precomputed per-face O(1) ASCII glyph-index & kerning lookup (size-independent FUnits)
+struct FaceKernFast {
+    KernTable table;
+    uint32_t  ascii_gid[128]{};
+    bool      has_ascii_kern = false;
+    std::vector<int16_t> ascii_kern_fu; // 96 * 96 when has_ascii_kern == true (18 KiB)
+
+    void clear() {
+        table.pairs.clear();
+        std::memset(ascii_gid, 0, sizeof(ascii_gid));
+        has_ascii_kern = false;
+        ascii_kern_fu.clear();
+    }
+
+    void build(const usr::TtfFont& tf, KernTable&& kt) {
+        clear();
+        table = std::move(kt);
+        if (!tf.loaded()) return;
+        for (uint32_t c = 0; c < 128u; ++c) {
+            ascii_gid[c] = tf.glyph_index(c);
+        }
+        if (table.empty()) return;
+
+        // Build reverse map GID -> printable ASCII index [0..95] for O(|pairs|) table construction
+        std::unordered_map<uint32_t, uint8_t> gid_to_ascii;
+        gid_to_ascii.reserve(128);
+        for (uint32_t c = 32u; c < 128u; ++c) {
+            if (ascii_gid[c] != 0u) gid_to_ascii.emplace(ascii_gid[c], static_cast<uint8_t>(c - 32u));
+        }
+        for (const auto& p : table.pairs) {
+            if (p.value == 0) continue;
+            uint32_t lg = p.key >> 16;
+            uint32_t rg = p.key & 0xFFFFu;
+            auto itl = gid_to_ascii.find(lg);
+            if (itl == gid_to_ascii.end()) continue;
+            auto itr = gid_to_ascii.find(rg);
+            if (itr == gid_to_ascii.end()) continue;
+            if (!has_ascii_kern) {
+                ascii_kern_fu.assign(96u * 96u, 0);
+                has_ascii_kern = true;
+            }
+            ascii_kern_fu[static_cast<size_t>(itl->second) * 96u + static_cast<size_t>(itr->second)] = p.value;
+        }
+    }
+
+    int16_t lookup_ascii_fu(uint32_t left_cp, uint32_t right_cp) const {
+        if (!has_ascii_kern || left_cp < 32u || left_cp >= 128u || right_cp < 32u || right_cp >= 128u)
+            return 0;
+        return ascii_kern_fu[static_cast<size_t>(left_cp - 32u) * 96u + static_cast<size_t>(right_cp - 32u)];
+    }
+};
+
+#ifndef BRWSR_KRNL
+// Per-thread pin ring keeps const GlyphBitmap& returned by FontEngine::glyph() alive
+// even if another thread concurrently evicts entries from the LRU cache or loads a web font.
+struct GlyphTlsPinRing {
+    static constexpr size_t kSlots = 8;
+    std::array<std::shared_ptr<const GlyphBitmap>, kSlots> slots{};
+    size_t cursor = 0;
+
+    const GlyphBitmap& pin(std::shared_ptr<const GlyphBitmap> sp) {
+        auto& dst = slots[cursor];
+        dst = std::move(sp);
+        cursor = (cursor + 1u) & (kSlots - 1u);
+        return *dst;
+    }
+};
+
+thread_local GlyphTlsPinRing g_glyph_tls_pins;
+#endif
 
 void parse_sfnt_kern(const uint8_t* data, size_t len, KernTable& out) {
     out.pairs.clear();
@@ -530,16 +611,78 @@ std::string bidi_reorder_utf8(std::string_view utf8_text, TextDirection base_dir
 }
 
 struct FontEngine::Impl {
+#ifndef BRWSR_KRNL
+    mutable std::mutex mu;
+#else
+    std::array<std::shared_ptr<const GlyphBitmap>, 8> krnl_pins{};
+    size_t krnl_pin_cursor = 0;
+#endif
 #ifdef BRWSR_HAS_FREETYPE
     FT_Library ft = nullptr;
     FT_Face faces[3][4]{}; // [Sans, Serif, Mono][0=reg, 1=bold, 2=italic, 3=bold-italic]
 #endif
     usr::TtfFont ttf[3][4];
+    FaceKernFast sys_kern[3][4];
     usr::TtfFont web_ttf[3][4];
-    KernTable web_kern[3][4];
+    FaceKernFast web_kern[3][4];
     std::vector<usr::TtfFont> icon_fonts;
-    size_t web_font_count = 0;
-    std::unordered_map<uint64_t, GlyphBitmap> cache;
+    std::atomic<size_t> web_font_count{0};
+
+    // LRU-bounded glyph bitmap cache (immutable shared_ptr values for thread-safe sharing)
+    struct CacheEntry {
+        std::shared_ptr<const GlyphBitmap> bmp;
+        std::list<uint64_t>::iterator      lru_it;
+    };
+    std::list<uint64_t> lru_order;
+    std::unordered_map<uint64_t, CacheEntry> cache;
+
+    // Per-(family, px, bold, italic) fast ASCII advance + kerning table
+    struct AsciiMetricsTable {
+        float advance[128];
+        bool  has_kern = false;
+        bool  use_ft_kern = false;
+        const usr::TtfFont* tf = nullptr;
+        const FaceKernFast* fk = nullptr;
+        float tf_scale = 0.0f;
+#ifdef BRWSR_HAS_FREETYPE
+        FT_Face ft_face = nullptr;
+        FT_UInt ft_gid[128]{};
+        bool    ft_gid_ready = false;
+        std::vector<int16_t> ft_kern_26_6; // 96*96 lazy cache, INT16_MIN = uncached
+#endif
+        AsciiMetricsTable() {
+            for (int i = 0; i < 128; ++i) advance[i] = -1.0f;
+        }
+    };
+    std::unordered_map<uint32_t, AsciiMetricsTable> ascii_tables;
+
+    static uint32_t face_size_key(FontFamily fam, int px, bool bold, bool italic) {
+        return (static_cast<uint32_t>(static_cast<uint8_t>(fam)) << 18) |
+               (static_cast<uint32_t>(bold ? 1u : 0u) << 17) |
+               (static_cast<uint32_t>(italic ? 1u : 0u) << 16) |
+               static_cast<uint32_t>(px & 0xFFFF);
+    }
+
+    static bool load_ttf_file_with_kern(const char* path, usr::TtfFont& dst_ttf, FaceKernFast& dst_kern) {
+        FILE* fp = std::fopen(path, "rb");
+        if (!fp) return false;
+        std::fseek(fp, 0, SEEK_END);
+        long sz = std::ftell(fp);
+        std::fseek(fp, 0, SEEK_SET);
+        if (sz <= 12 || sz > (32L << 20)) {
+            std::fclose(fp);
+            return false;
+        }
+        std::vector<uint8_t> buf(static_cast<size_t>(sz));
+        size_t got = std::fread(buf.data(), 1, buf.size(), fp);
+        std::fclose(fp);
+        if (got != buf.size()) return false;
+        KernTable kt;
+        parse_sfnt_kern(buf.data(), buf.size(), kt);
+        if (!dst_ttf.load_memory(std::move(buf))) return false;
+        dst_kern.build(dst_ttf, std::move(kt));
+        return true;
+    }
 
     Impl() {
         static const char* kSansR[] = {"/usr/share/fonts/DejaVuSans.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", "/boot/fonts/DejaVuSans.ttf", nullptr};
@@ -557,7 +700,10 @@ struct FontEngine::Impl {
 
         auto load_ttf = [&](FontFamily fam, int style, const char* const* paths) {
             for (int i = 0; paths[i]; ++i) {
-                if (ttf[static_cast<int>(fam)][style].load_file(paths[i])) return;
+                if (load_ttf_file_with_kern(paths[i],
+                                            ttf[static_cast<int>(fam)][style],
+                                            sys_kern[static_cast<int>(fam)][style]))
+                    return;
             }
         };
         load_ttf(FontFamily::Sans, 0, kSansR);
@@ -607,16 +753,21 @@ struct FontEngine::Impl {
     }
 
     const usr::TtfFont* pick_ttf(FontFamily fam, bool bold, bool italic, uint32_t cp = 0,
-                                 const KernTable** out_kern = nullptr) const {
+                                 const FaceKernFast** out_kern = nullptr) const {
         if (out_kern) *out_kern = nullptr;
         int f = static_cast<int>(fam);
         int s = (bold ? 1 : 0) | (italic ? 2 : 0);
+        auto has_cp = [](const usr::TtfFont& tf, const FaceKernFast& fk, uint32_t codepoint) -> bool {
+            if (codepoint == 0u) return true;
+            if (codepoint < 128u) return fk.ascii_gid[codepoint] != 0u;
+            return tf.glyph_index(codepoint) != 0u;
+        };
         // CSS Fonts L3 §5.2: prefer matching loaded @font-face text font when it has the glyph
-        if (web_ttf[f][s].loaded() && (cp == 0 || web_ttf[f][s].glyph_index(cp) != 0)) {
+        if (web_ttf[f][s].loaded() && has_cp(web_ttf[f][s], web_kern[f][s], cp)) {
             if (out_kern) *out_kern = &web_kern[f][s];
             return &web_ttf[f][s];
         }
-        if (web_ttf[f][0].loaded() && (cp == 0 || web_ttf[f][0].glyph_index(cp) != 0)) {
+        if (web_ttf[f][0].loaded() && has_cp(web_ttf[f][0], web_kern[f][0], cp)) {
             if (out_kern) *out_kern = &web_kern[f][0];
             return &web_ttf[f][0];
         }
@@ -627,9 +778,18 @@ struct FontEngine::Impl {
             }
         }
         // System fallback font (never overwritten by @font-face icon fonts)
-        if (ttf[f][s].loaded()) return &ttf[f][s];
-        if (ttf[f][0].loaded()) return &ttf[f][0];
-        if (ttf[0][0].loaded()) return &ttf[0][0];
+        if (ttf[f][s].loaded()) {
+            if (out_kern) *out_kern = &sys_kern[f][s];
+            return &ttf[f][s];
+        }
+        if (ttf[f][0].loaded()) {
+            if (out_kern) *out_kern = &sys_kern[f][0];
+            return &ttf[f][0];
+        }
+        if (ttf[0][0].loaded()) {
+            if (out_kern) *out_kern = &sys_kern[0][0];
+            return &ttf[0][0];
+        }
         return nullptr;
     }
 
@@ -642,12 +802,276 @@ struct FontEngine::Impl {
         return faces[0][0];
     }
 #endif
+
+    void evict_lru_if_needed() {
+        const size_t max_entries = std::max<size_t>(256u, active_memory_profile().glyph_cache_max);
+        while (cache.size() > max_entries && !lru_order.empty()) {
+            uint64_t victim = lru_order.back();
+            lru_order.pop_back();
+            cache.erase(victim);
+        }
+    }
+
+    std::shared_ptr<const GlyphBitmap> get_glyph_locked(uint32_t cp, FontFamily fam,
+                                                        float size_px, int weight, bool italic) {
+        const bool bold = weight >= 600;
+        const int px = std::clamp(static_cast<int>(std::round(size_px)), 6, 128);
+        const uint64_t key = glyph_key(cp, fam, px, bold, italic);
+        auto it = cache.find(key);
+        if (it != cache.end()) {
+            lru_order.splice(lru_order.begin(), lru_order, it->second.lru_it);
+            return it->second.bmp;
+        }
+
+        auto g = std::make_shared<GlyphBitmap>();
+        bool rasterized = false;
+#ifdef BRWSR_HAS_FREETYPE
+        if (FT_Face face = pick_face(fam, bold, italic)) {
+            FT_Set_Pixel_Sizes(face, 0, static_cast<FT_UInt>(px));
+            if (FT_Load_Char(face, cp, FT_LOAD_RENDER) == 0) {
+                FT_GlyphSlot slot = face->glyph;
+                g->width = static_cast<int>(slot->bitmap.width);
+                g->height = static_cast<int>(slot->bitmap.rows);
+                g->bearing_x = slot->bitmap_left;
+                g->bearing_y = slot->bitmap_top;
+                g->advance = static_cast<float>(slot->advance.x) / 64.0f;
+                if (g->width > 0 && g->height > 0 && slot->bitmap.buffer) {
+                    g->alpha.assign(static_cast<size_t>(g->width) * g->height, 0);
+                    const int pitch = slot->bitmap.pitch;
+                    const int abs_pitch = (pitch < 0) ? -pitch : pitch;
+                    for (int y = 0; y < g->height; ++y) {
+                        const int sy = (pitch < 0) ? (g->height - 1 - y) : y;
+                        const uint8_t* src = slot->bitmap.buffer + static_cast<size_t>(sy) * static_cast<size_t>(abs_pitch);
+                        uint8_t* dst = g->alpha.data() + static_cast<size_t>(y) * static_cast<size_t>(g->width);
+                        if (slot->bitmap.pixel_mode == FT_PIXEL_MODE_MONO) {
+                            for (int x = 0; x < g->width && (x >> 3) < abs_pitch; ++x)
+                                dst[x] = (src[x >> 3] & (0x80u >> (x & 7))) ? 255 : 0;
+                        } else if (slot->bitmap.pixel_mode == FT_PIXEL_MODE_GRAY) {
+                            int copy_w = std::min(g->width, abs_pitch);
+                            if (copy_w > 0) std::memcpy(dst, src, static_cast<size_t>(copy_w));
+                        }
+                    }
+                }
+                rasterized = true;
+            }
+        }
+#endif
+        if (!rasterized) {
+            if (const usr::TtfFont* tf = pick_ttf(fam, bold, italic, cp)) {
+                usr::TtfGlyph tg;
+                if (tf->rasterize(cp, static_cast<float>(px), tg)) {
+                    g->width = tg.width;
+                    g->height = tg.height;
+                    g->bearing_x = tg.bearing_x;
+                    g->bearing_y = tg.bearing_y;
+                    g->advance = tg.advance;
+                    g->alpha = std::move(tg.alpha);
+                    rasterized = true;
+                }
+            }
+        }
+        if (!rasterized) {
+            *g = rasterize_fallback(cp, size_px, bold);
+        }
+
+        lru_order.push_front(key);
+        cache.emplace(key, CacheEntry{g, lru_order.begin()});
+        evict_lru_if_needed();
+        return g;
+    }
+
+    AsciiMetricsTable& get_ascii_table_locked(FontFamily fam, float size_px, int weight, bool italic) {
+        const bool bold = weight >= 600;
+        const int px = std::clamp(static_cast<int>(std::round(size_px)), 6, 128);
+        const uint32_t key = face_size_key(fam, px, bold, italic);
+        auto it = ascii_tables.find(key);
+        if (it != ascii_tables.end()) return it->second;
+
+        if (ascii_tables.size() >= 64u) ascii_tables.clear();
+        auto& tbl = ascii_tables[key];
+        const FaceKernFast* fk = nullptr;
+        const usr::TtfFont* tf = pick_ttf(fam, bold, italic, 0, &fk);
+        tbl.tf = tf;
+        tbl.fk = fk;
+        if (tf) {
+            tbl.tf_scale = tf->scale_for_pixel_height(static_cast<float>(px));
+            if (fk && fk->has_ascii_kern) {
+                tbl.has_kern = true;
+            }
+        }
+#ifdef BRWSR_HAS_FREETYPE
+        tbl.ft_face = pick_face(fam, bold, italic);
+        if (!tbl.has_kern && tbl.ft_face && FT_HAS_KERNING(tbl.ft_face)) {
+            tbl.has_kern = true;
+            tbl.use_ft_kern = true;
+        }
+#endif
+        return tbl;
+    }
+
+    float ascii_advance_locked(AsciiMetricsTable& tbl, uint8_t ch, FontFamily fam,
+                               float size_px, int weight, bool italic) {
+        float adv = tbl.advance[ch];
+        if (adv >= 0.0f) return adv;
+#ifdef BRWSR_HAS_FREETYPE
+        if (tbl.ft_face) {
+            const int px = std::clamp(static_cast<int>(std::round(size_px)), 6, 128);
+            FT_Set_Pixel_Sizes(tbl.ft_face, 0, static_cast<FT_UInt>(px));
+            if (FT_Load_Char(tbl.ft_face, ch, FT_LOAD_DEFAULT) == 0) {
+                adv = static_cast<float>(tbl.ft_face->glyph->advance.x) / 64.0f;
+                tbl.advance[ch] = adv;
+                return adv;
+            }
+        }
+#endif
+        adv = get_glyph_locked(ch, fam, size_px, weight, italic)->advance;
+        tbl.advance[ch] = adv;
+        return adv;
+    }
+
+    float ascii_kerning_locked(AsciiMetricsTable& tbl, uint8_t left, uint8_t right, int px) {
+        if (!tbl.has_kern) return 0.0f;
+        if (tbl.fk && tbl.fk->has_ascii_kern) {
+            int16_t k = tbl.fk->lookup_ascii_fu(left, right);
+            return k ? (static_cast<float>(k) * tbl.tf_scale) : 0.0f;
+        }
+#ifdef BRWSR_HAS_FREETYPE
+        if (tbl.use_ft_kern && tbl.ft_face && left >= 32u && left < 128u && right >= 32u && right < 128u) {
+            if (!tbl.ft_gid_ready) {
+                for (uint32_t c = 0; c < 128u; ++c) tbl.ft_gid[c] = FT_Get_Char_Index(tbl.ft_face, c);
+                tbl.ft_kern_26_6.assign(96u * 96u, std::numeric_limits<int16_t>::min());
+                tbl.ft_gid_ready = true;
+            }
+            const size_t idx = static_cast<size_t>(left - 32u) * 96u + static_cast<size_t>(right - 32u);
+            int16_t cached = tbl.ft_kern_26_6[idx];
+            if (cached != std::numeric_limits<int16_t>::min()) {
+                return static_cast<float>(cached) / 64.0f;
+            }
+            FT_UInt lg = tbl.ft_gid[left];
+            FT_UInt rg = tbl.ft_gid[right];
+            int16_t val = 0;
+            if (lg && rg) {
+                FT_Set_Pixel_Sizes(tbl.ft_face, 0, static_cast<FT_UInt>(px));
+                FT_Vector delta{};
+                if (FT_Get_Kerning(tbl.ft_face, lg, rg, FT_KERNING_DEFAULT, &delta) == 0) {
+                    val = static_cast<int16_t>(std::clamp<long>(delta.x, -32767L, 32767L));
+                }
+            }
+            tbl.ft_kern_26_6[idx] = val;
+            return static_cast<float>(val) / 64.0f;
+        }
+#else
+        (void)left; (void)right; (void)px;
+#endif
+        return 0.0f;
+    }
+
+    float kerning_locked(uint32_t left_cp, uint32_t right_cp, FontFamily fam,
+                         float size_px, int weight, bool italic) {
+        if (left_cp == 0 || right_cp == 0) return 0.0f;
+        const bool bold = weight >= 600;
+        const int px_i = std::clamp(static_cast<int>(std::round(size_px)), 6, 128);
+        if (left_cp < 128u && right_cp < 128u) {
+            auto& tbl = get_ascii_table_locked(fam, size_px, weight, italic);
+            return ascii_kerning_locked(tbl, static_cast<uint8_t>(left_cp), static_cast<uint8_t>(right_cp), px_i);
+        }
+        const float px = static_cast<float>(px_i);
+        const FaceKernFast* fk = nullptr;
+        if (const usr::TtfFont* tf = pick_ttf(fam, bold, italic, left_cp, &fk)) {
+            if (fk && !fk->table.empty()) {
+                uint32_t lg = (left_cp < 128u) ? fk->ascii_gid[left_cp] : tf->glyph_index(left_cp);
+                uint32_t rg = (right_cp < 128u) ? fk->ascii_gid[right_cp] : tf->glyph_index(right_cp);
+                if (lg != 0 && rg != 0) {
+                    int16_t k = fk->table.lookup(lg, rg);
+                    if (k != 0) return static_cast<float>(k) * tf->scale_for_pixel_height(px);
+                }
+                return 0.0f;
+            }
+            float kv = tf->kerning(left_cp, right_cp, px);
+            if (kv != 0.0f) return kv;
+        }
+#ifdef BRWSR_HAS_FREETYPE
+        if (FT_Face face = pick_face(fam, bold, italic)) {
+            if (FT_HAS_KERNING(face)) {
+                FT_Set_Pixel_Sizes(face, 0, static_cast<FT_UInt>(px_i));
+                FT_UInt lg = FT_Get_Char_Index(face, left_cp);
+                FT_UInt rg = FT_Get_Char_Index(face, right_cp);
+                if (lg && rg) {
+                    FT_Vector delta{};
+                    if (FT_Get_Kerning(face, lg, rg, FT_KERNING_DEFAULT, &delta) == 0) {
+                        return static_cast<float>(delta.x) / 64.0f;
+                    }
+                }
+            }
+        }
+#endif
+        return 0.0f;
+    }
+
+    std::vector<ShapedGlyph> layout_text_locked(std::string_view utf8_text, FontFamily fam,
+                                                float size_px, int weight, bool italic,
+                                                TextDirection base_dir) {
+        const size_t n = utf8_text.size();
+        if (n == 0) return {};
+
+        // Fast path: pure ASCII LTR text (zero BiDi, zero UTF-8 decoding, O(1) table lookup)
+        if (base_dir != TextDirection::Rtl) {
+            bool all_ascii = true;
+            for (size_t i = 0; i < n; ++i) {
+                if (static_cast<uint8_t>(utf8_text[i]) >= 0x80u) { all_ascii = false; break; }
+            }
+            if (all_ascii) {
+                const int px_i = std::clamp(static_cast<int>(std::round(size_px)), 6, 128);
+                auto& tbl = get_ascii_table_locked(fam, size_px, weight, italic);
+                std::vector<ShapedGlyph> out;
+                out.reserve(n);
+                float pen_x = 0.0f;
+                uint8_t prev = 0;
+                for (size_t i = 0; i < n; ++i) {
+                    const uint8_t ch = static_cast<uint8_t>(utf8_text[i]);
+                    if (i > 0 && tbl.has_kern) pen_x += ascii_kerning_locked(tbl, prev, ch, px_i);
+                    const float adv = ascii_advance_locked(tbl, ch, fam, size_px, weight, italic);
+                    out.push_back({static_cast<uint32_t>(ch), pen_x, adv, false});
+                    pen_x += adv;
+                    prev = ch;
+                }
+                return out;
+            }
+        }
+
+        std::vector<uint32_t> logical;
+        logical.reserve(n);
+        utf8::decode(utf8_text.data(), n, [&](uint32_t cp) {
+            if (cp == utf8::kInvalid) cp = utf8::kReplacement;
+            logical.push_back(cp);
+        });
+
+        std::vector<BidiVisualItem> visual;
+        bidi_resolve_visual(logical, base_dir, visual);
+
+        std::vector<ShapedGlyph> out;
+        out.reserve(visual.size());
+        float pen_x = 0.0f;
+        uint32_t prev_cp = 0;
+        for (size_t i = 0; i < visual.size(); ++i) {
+            const uint32_t cp = visual[i].cp;
+            if (i > 0) pen_x += kerning_locked(prev_cp, cp, fam, size_px, weight, italic);
+            const float adv = get_glyph_locked(cp, fam, size_px, weight, italic)->advance;
+            out.push_back({cp, pen_x, adv, (visual[i].level & 1u) != 0});
+            pen_x += adv;
+            prev_cp = cp;
+        }
+        return out;
+    }
 };
 
 FontEngine::FontEngine() : _impl(std::make_unique<Impl>()) {}
 FontEngine::~FontEngine() = default;
 
 FontMetrics FontEngine::metrics(FontFamily fam, float size_px, int weight, bool italic) {
+#ifndef BRWSR_KRNL
+    std::lock_guard<std::mutex> lk(_impl->mu);
+#endif
     FontMetrics m;
     m.ascent = size_px * 0.8f;
     m.descent = size_px * 0.2f;
@@ -671,141 +1095,87 @@ FontMetrics FontEngine::metrics(FontFamily fam, float size_px, int weight, bool 
     return m;
 }
 
-const GlyphBitmap& FontEngine::glyph(uint32_t cp, FontFamily fam, float size_px, int weight, bool italic) {
-    const bool bold = weight >= 600;
-    const int px = std::clamp(static_cast<int>(std::round(size_px)), 6, 128);
-    const uint64_t key = glyph_key(cp, fam, px, bold, italic);
-    auto it = _impl->cache.find(key);
-    if (it != _impl->cache.end()) return it->second;
-
-    GlyphBitmap g;
-#ifdef BRWSR_HAS_FREETYPE
-    if (FT_Face face = _impl->pick_face(fam, bold, italic)) {
-        FT_Set_Pixel_Sizes(face, 0, static_cast<FT_UInt>(px));
-        if (FT_Load_Char(face, cp, FT_LOAD_RENDER) == 0) {
-            FT_GlyphSlot slot = face->glyph;
-            g.width = static_cast<int>(slot->bitmap.width);
-            g.height = static_cast<int>(slot->bitmap.rows);
-            g.bearing_x = slot->bitmap_left;
-            g.bearing_y = slot->bitmap_top;
-            g.advance = static_cast<float>(slot->advance.x) / 64.0f;
-            if (g.width > 0 && g.height > 0 && slot->bitmap.buffer) {
-                g.alpha.assign(static_cast<size_t>(g.width) * g.height, 0);
-                const int pitch = slot->bitmap.pitch;
-                const int abs_pitch = (pitch < 0) ? -pitch : pitch;
-                for (int y = 0; y < g.height; ++y) {
-                    const int sy = (pitch < 0) ? (g.height - 1 - y) : y;
-                    const uint8_t* src = slot->bitmap.buffer + static_cast<size_t>(sy) * static_cast<size_t>(abs_pitch);
-                    uint8_t* dst = g.alpha.data() + static_cast<size_t>(y) * static_cast<size_t>(g.width);
-                    if (slot->bitmap.pixel_mode == FT_PIXEL_MODE_MONO) {
-                        for (int x = 0; x < g.width && (x >> 3) < abs_pitch; ++x)
-                            dst[x] = (src[x >> 3] & (0x80u >> (x & 7))) ? 255 : 0;
-                    } else if (slot->bitmap.pixel_mode == FT_PIXEL_MODE_GRAY) {
-                        int copy_w = std::min(g.width, abs_pitch);
-                        if (copy_w > 0) std::memcpy(dst, src, static_cast<size_t>(copy_w));
-                    }
-                }
-            }
-            return _impl->cache.emplace(key, std::move(g)).first->second;
-        }
-    }
+std::shared_ptr<const GlyphBitmap> FontEngine::glyph_shared(uint32_t cp, FontFamily fam,
+                                                            float size_px, int weight, bool italic) {
+#ifndef BRWSR_KRNL
+    std::lock_guard<std::mutex> lk(_impl->mu);
 #endif
-    if (const usr::TtfFont* tf = _impl->pick_ttf(fam, bold, italic, cp)) {
-        usr::TtfGlyph tg;
-        if (tf->rasterize(cp, static_cast<float>(px), tg)) {
-            g.width = tg.width;
-            g.height = tg.height;
-            g.bearing_x = tg.bearing_x;
-            g.bearing_y = tg.bearing_y;
-            g.advance = tg.advance;
-            g.alpha = std::move(tg.alpha);
-            return _impl->cache.emplace(key, std::move(g)).first->second;
-        }
-    }
-    g = rasterize_fallback(cp, size_px, bold);
-    return _impl->cache.emplace(key, std::move(g)).first->second;
+    return _impl->get_glyph_locked(cp, fam, size_px, weight, italic);
+}
+
+const GlyphBitmap& FontEngine::glyph(uint32_t cp, FontFamily fam, float size_px, int weight, bool italic) {
+    std::shared_ptr<const GlyphBitmap> sp = glyph_shared(cp, fam, size_px, weight, italic);
+#ifndef BRWSR_KRNL
+    return g_glyph_tls_pins.pin(std::move(sp));
+#else
+    auto& dst = _impl->krnl_pins[_impl->krnl_pin_cursor];
+    dst = std::move(sp);
+    _impl->krnl_pin_cursor = (_impl->krnl_pin_cursor + 1u) & 7u;
+    return *dst;
+#endif
 }
 
 float FontEngine::kerning(uint32_t left_cp, uint32_t right_cp, FontFamily fam,
                           float size_px, int weight, bool italic) {
     if (left_cp == 0 || right_cp == 0) return 0.0f;
-    const bool bold = weight >= 600;
-    const float px = static_cast<float>(std::clamp(static_cast<int>(std::round(size_px)), 6, 128));
-    const KernTable* kt = nullptr;
-    if (const usr::TtfFont* tf = _impl->pick_ttf(fam, bold, italic, left_cp, &kt)) {
-        if (kt && !kt->empty()) {
-            uint32_t lg = tf->glyph_index(left_cp);
-            uint32_t rg = tf->glyph_index(right_cp);
-            if (lg != 0 && rg != 0) {
-                int16_t k = kt->lookup(lg, rg);
-                if (k != 0) return static_cast<float>(k) * tf->scale_for_pixel_height(px);
-            }
-            return 0.0f;
-        }
-        float kv = tf->kerning(left_cp, right_cp, px);
-        if (kv != 0.0f) return kv;
-    }
-#ifdef BRWSR_HAS_FREETYPE
-    if (FT_Face face = _impl->pick_face(fam, bold, italic)) {
-        if (FT_HAS_KERNING(face)) {
-            FT_Set_Pixel_Sizes(face, 0, static_cast<FT_UInt>(px));
-            FT_UInt lg = FT_Get_Char_Index(face, left_cp);
-            FT_UInt rg = FT_Get_Char_Index(face, right_cp);
-            if (lg && rg) {
-                FT_Vector delta{};
-                if (FT_Get_Kerning(face, lg, rg, FT_KERNING_DEFAULT, &delta) == 0) {
-                    return static_cast<float>(delta.x) / 64.0f;
-                }
-            }
-        }
-    }
+#ifndef BRWSR_KRNL
+    std::lock_guard<std::mutex> lk(_impl->mu);
 #endif
-    return 0.0f;
+    return _impl->kerning_locked(left_cp, right_cp, fam, size_px, weight, italic);
 }
 
 std::vector<ShapedGlyph> FontEngine::layout_text(std::string_view utf8_text, FontFamily fam,
                                                  float size_px, int weight, bool italic,
                                                  TextDirection base_dir) {
-    std::vector<uint32_t> logical;
-    utf8::decode(utf8_text.data(), utf8_text.size(), [&](uint32_t cp) {
-        if (cp == utf8::kInvalid) cp = utf8::kReplacement;
-        logical.push_back(cp);
-    });
-
-    std::vector<BidiVisualItem> visual;
-    bidi_resolve_visual(logical, base_dir, visual);
-
-    std::vector<ShapedGlyph> out;
-    out.reserve(visual.size());
-    float pen_x = 0.0f;
-    uint32_t prev_cp = 0;
-    for (size_t i = 0; i < visual.size(); ++i) {
-        const uint32_t cp = visual[i].cp;
-        if (i > 0) pen_x += kerning(prev_cp, cp, fam, size_px, weight, italic);
-        const float adv = glyph(cp, fam, size_px, weight, italic).advance;
-        out.push_back({cp, pen_x, adv, (visual[i].level & 1u) != 0});
-        pen_x += adv;
-        prev_cp = cp;
-    }
-    return out;
+#ifndef BRWSR_KRNL
+    std::lock_guard<std::mutex> lk(_impl->mu);
+#endif
+    return _impl->layout_text_locked(utf8_text, fam, size_px, weight, italic, base_dir);
 }
 
 float FontEngine::measure_text(std::string_view utf8_text, FontFamily fam, float size_px, int weight, bool italic) {
+    const size_t n = utf8_text.size();
+    if (n == 0) return 0.0f;
+#ifndef BRWSR_KRNL
+    std::lock_guard<std::mutex> lk(_impl->mu);
+#endif
+    const int px_i = std::clamp(static_cast<int>(std::round(size_px)), 6, 128);
+    auto& tbl = _impl->get_ascii_table_locked(fam, size_px, weight, italic);
+
+    // Single-pass ASCII fast path (no double UTF-8 decode, no BiDi scan, O(1) advance & kerning)
+    float w = 0.0f;
+    uint32_t prev_cp = 0;
+    size_t i = 0;
+    for (; i < n; ++i) {
+        const uint8_t b = static_cast<uint8_t>(utf8_text[i]);
+        if (b >= 0x80u) break;
+        if (i > 0 && tbl.has_kern) {
+            w += _impl->ascii_kerning_locked(tbl, static_cast<uint8_t>(prev_cp), b, px_i);
+        }
+        w += _impl->ascii_advance_locked(tbl, b, fam, size_px, weight, italic);
+        prev_cp = b;
+    }
+    if (i == n) return w;
+
+    // Non-ASCII encountered at offset i: check remaining bytes for RTL
     bool has_rtl = false;
-    utf8::decode(utf8_text.data(), utf8_text.size(), [&](uint32_t cp) {
+    utf8::decode(utf8_text.data() + i, n - i, [&](uint32_t cp) {
         if (cp != utf8::kInvalid && is_rtl_codepoint(cp)) has_rtl = true;
     });
     if (has_rtl) {
-        auto laid = layout_text(utf8_text, fam, size_px, weight, italic, TextDirection::Auto);
+        auto laid = _impl->layout_text_locked(utf8_text, fam, size_px, weight, italic, TextDirection::Auto);
         return laid.empty() ? 0.0f : (laid.back().x + laid.back().advance);
     }
-    float w = 0.0f;
-    uint32_t prev_cp = 0;
-    bool first = true;
-    utf8::decode(utf8_text.data(), utf8_text.size(), [&](uint32_t cp) {
+
+    bool first = (i == 0);
+    utf8::decode(utf8_text.data() + i, n - i, [&](uint32_t cp) {
         if (cp == utf8::kInvalid) cp = utf8::kReplacement;
-        if (!first) w += kerning(prev_cp, cp, fam, size_px, weight, italic);
-        w += glyph(cp, fam, size_px, weight, italic).advance;
+        if (!first) w += _impl->kerning_locked(prev_cp, cp, fam, size_px, weight, italic);
+        if (cp < 128u) {
+            w += _impl->ascii_advance_locked(tbl, static_cast<uint8_t>(cp), fam, size_px, weight, italic);
+        } else {
+            w += _impl->get_glyph_locked(cp, fam, size_px, weight, italic)->advance;
+        }
         prev_cp = cp;
         first = false;
     });
@@ -904,19 +1274,31 @@ bool FontEngine::load_font_memory(std::string_view family_name, const uint8_t* d
     // Distinguish text web fonts (contain basic Latin letters) from symbol/icon fonts (PUA-only)
     // so an @font-face icon font never eclipses regular text rendering.
     bool has_latin = (candidate.glyph_index('A') != 0 && candidate.glyph_index('e') != 0);
+#ifndef BRWSR_KRNL
+    std::lock_guard<std::mutex> lk(_impl->mu);
+#endif
     if (has_latin) {
         _impl->web_ttf[fam][style] = std::move(candidate);
-        _impl->web_kern[fam][style] = std::move(kt);
+        _impl->web_kern[fam][style].build(_impl->web_ttf[fam][style], std::move(kt));
     } else if (_impl->icon_fonts.size() < 16) {
         _impl->icon_fonts.push_back(std::move(candidate));
     }
-    ++_impl->web_font_count;
+    _impl->web_font_count.fetch_add(1u, std::memory_order_relaxed);
     _impl->cache.clear();
+    _impl->lru_order.clear();
+    _impl->ascii_tables.clear();
     return true;
 }
 
 size_t FontEngine::loaded_web_font_count() const {
-    return _impl->web_font_count;
+    return _impl->web_font_count.load(std::memory_order_relaxed);
+}
+
+size_t FontEngine::glyph_cache_size() const {
+#ifndef BRWSR_KRNL
+    std::lock_guard<std::mutex> lk(_impl->mu);
+#endif
+    return _impl->cache.size();
 }
 
 } // namespace brwsr

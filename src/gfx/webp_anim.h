@@ -6,6 +6,7 @@
 
 #include "abi/endian.h"
 #include "common/image_webp.h"
+#include "core/memory_profile.h"
 #include "gfx/image.h"
 
 #include <algorithm>
@@ -132,7 +133,7 @@ inline bool decode_webp_animated(const uint8_t* data, size_t len, Image& out) {
 
     const size_t canvas_bytes = static_cast<size_t>(canvas_w) * canvas_h * 4u;
     constexpr size_t kMaxFrameCap = 4096u;
-    constexpr size_t kMaxTotalBytes = 256u * 1024u * 1024u;
+    const size_t max_total_bytes = std::max<size_t>(4u * 1024u * 1024u, active_memory_profile().image_cache_bytes / 2u);
 
     std::vector<uint8_t> canvas(canvas_bytes, 0);
     fill_rect_rgba(canvas, canvas_w, canvas_h, 0, 0, canvas_w, canvas_h, bg_rgba);
@@ -194,7 +195,7 @@ inline bool decode_webp_animated(const uint8_t* data, size_t len, Image& out) {
             fill_rect_rgba(canvas, canvas_w, canvas_h, fx, fy, fw, fh, bg_rgba);
         }
 
-        if (canvas_bytes > 0 && (frames.size() + 1u) > kMaxTotalBytes / canvas_bytes) break;
+        if (canvas_bytes > 0 && (frames.size() + 1u) > max_total_bytes / canvas_bytes) break;
     }
 
     if (frames.empty()) return false;

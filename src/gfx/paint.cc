@@ -4,9 +4,11 @@
 
 #include "gfx/paint.h"
 #include "core/str.h"
+#include "gfx/gl_tex_retire.h"
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <unordered_map>
 #ifndef BRWSR_KRNL
 #include <mutex>
@@ -150,10 +152,27 @@ void for_each_paint_child(const LayoutBox& parent, Fn&& fn) {
     for (const LayoutBox* ch : ordered) fn(ch);
 }
 
+struct GradCacheKey {
+    uint64_t h1 = 0;
+    uint64_t h2 = 0;
+    uint32_t stop_count = 0;
+    uint32_t flags = 0;
+    bool operator==(const GradCacheKey& o) const {
+        return h1 == o.h1 && h2 == o.h2 && stop_count == o.stop_count && flags == o.flags;
+    }
+};
+
+struct GradCacheKeyHash {
+    size_t operator()(const GradCacheKey& k) const {
+        uint64_t x = k.h1 ^ (k.h2 * 0x9E3779B97F4A7C15ULL) ^ (static_cast<uint64_t>(k.stop_count) << 32) ^ k.flags;
+        return static_cast<size_t>(x ^ (x >> 32));
+    }
+};
+
 #ifndef BRWSR_KRNL
 std::mutex g_grad_cache_mu;
 #endif
-std::unordered_map<std::string, std::shared_ptr<Image>> g_grad_cache;
+std::unordered_map<GradCacheKey, std::shared_ptr<Image>, GradCacheKeyHash> g_grad_cache;
 
 std::shared_ptr<Image> rasterize_gradient_cached(const CssGradient& grad, float box_w, float box_h) {
     const float rad = (grad.angle_deg - 90.0f) * 0.017453292519943295f;
@@ -166,29 +185,32 @@ std::shared_ptr<Image> rasterize_gradient_cached(const CssGradient& grad, float 
             px_ref = std::max(1.0f, std::max(box_w, box_h) * 0.5f);
     }
 
-    std::string key;
-    key.reserve(32 + grad.stops.size() * 9);
-    key.push_back(static_cast<char>(grad.type));
-    key.push_back(grad.repeating ? 1 : 0);
-    key.push_back(grad.has_px_stops ? 1 : 0);
-    auto append_i32 = [&](int32_t v) {
-        key.push_back(static_cast<char>(v & 0xFF));
-        key.push_back(static_cast<char>((v >> 8) & 0xFF));
-        key.push_back(static_cast<char>((v >> 16) & 0xFF));
-        key.push_back(static_cast<char>((v >> 24) & 0xFF));
+    GradCacheKey key;
+    key.h1 = 14695981039346656037ULL;
+    key.h2 = 0x243F6A8885A308D3ULL;
+    key.stop_count = static_cast<uint32_t>(grad.stops.size());
+    key.flags = static_cast<uint32_t>(grad.type) |
+                (grad.repeating ? 0x10u : 0u) |
+                (grad.has_px_stops ? 0x20u : 0u);
+    auto mix_u32 = [&](uint32_t v) {
+        key.h1 ^= static_cast<uint64_t>(v);
+        key.h1 *= 1099511628211ULL;
+        key.h2 ^= static_cast<uint64_t>(v) + 0x9E3779B97F4A7C15ULL + (key.h2 << 6) + (key.h2 >> 2);
+        key.h2 *= 0xBF58476D1CE4E5B9ULL;
     };
-    append_i32(static_cast<int32_t>(std::round(grad.angle_deg * 10.0f)));
-    append_i32(static_cast<int32_t>(std::round(grad.center_x * 1000.0f)));
-    append_i32(static_cast<int32_t>(std::round(grad.center_y * 1000.0f)));
-    if (grad.has_px_stops) append_i32(static_cast<int32_t>(std::round(px_ref)));
+    mix_u32(key.flags);
+    mix_u32(static_cast<uint32_t>(static_cast<int32_t>(std::round(grad.angle_deg * 10.0f))));
+    mix_u32(static_cast<uint32_t>(static_cast<int32_t>(std::round(grad.center_x * 1000.0f))));
+    mix_u32(static_cast<uint32_t>(static_cast<int32_t>(std::round(grad.center_y * 1000.0f))));
+    if (grad.has_px_stops) mix_u32(static_cast<uint32_t>(static_cast<int32_t>(std::round(px_ref))));
     for (size_t i = 0; i < grad.stops.size(); ++i) {
         const auto& stp = grad.stops[i];
-        append_i32(static_cast<int32_t>(std::round(stp.first * 1000.0f)));
-        key.push_back((i < grad.stop_is_px.size() && grad.stop_is_px[i]) ? 1 : 0);
-        key.push_back(static_cast<char>(stp.second.r));
-        key.push_back(static_cast<char>(stp.second.g));
-        key.push_back(static_cast<char>(stp.second.b));
-        key.push_back(static_cast<char>(stp.second.a));
+        mix_u32(static_cast<uint32_t>(static_cast<int32_t>(std::round(stp.first * 1000.0f))));
+        uint32_t rgba = (static_cast<uint32_t>(stp.second.r) << 24) |
+                        (static_cast<uint32_t>(stp.second.g) << 16) |
+                        (static_cast<uint32_t>(stp.second.b) << 8) |
+                        static_cast<uint32_t>(stp.second.a);
+        mix_u32(rgba ^ ((i < grad.stop_is_px.size() && grad.stop_is_px[i]) ? 0xA5A5A5A5u : 0u));
     }
     {
 #ifndef BRWSR_KRNL
@@ -272,8 +294,16 @@ std::shared_ptr<Image> rasterize_gradient_cached(const CssGradient& grad, float 
 #ifndef BRWSR_KRNL
         std::lock_guard<std::mutex> lk(g_grad_cache_mu);
 #endif
-        if (g_grad_cache.size() >= 256) g_grad_cache.clear();
-        g_grad_cache.emplace(std::move(key), gimg);
+        if (g_grad_cache.size() >= 256) {
+            for (auto& kv : g_grad_cache) {
+                if (kv.second && kv.second.use_count() == 1 && kv.second->gl_tex_id != 0) {
+                    retire_gl_texture(kv.second->gl_tex_id);
+                    kv.second->gl_tex_id = 0;
+                }
+            }
+            g_grad_cache.clear();
+        }
+        g_grad_cache.emplace(key, gimg);
     }
     return gimg;
 }
@@ -737,7 +767,7 @@ void paint_stacking_context(const LayoutBox& box, std::vector<DrawCmd>& target,
 
 void collect_sc_layers(const LayoutBox& parent, float inherited_opacity, bool in_fixed_layer,
                        bool in_sticky_layer, bool parent_is_root_sc,
-                       const std::vector<ClipEntry>& active_clips, uint32_t& visit_seq,
+                       std::vector<ClipEntry>& active_clips, uint32_t& visit_seq,
                        std::vector<ScLayer>& neg_sc, std::vector<ScLayer>& zero_pos,
                        std::vector<ScLayer>& pos_sc, std::vector<ScLayer>& sticky_sc,
                        std::vector<ScLayer>& fixed_sc) {
@@ -775,22 +805,38 @@ void collect_sc_layers(const LayoutBox& parent, float inherited_opacity, bool in
             zero_pos.push_back({ch, inherited_opacity, 0, seq, false, filter_clips_for(cst.position, active_clips)});
         }
 
-        // Propagate active overflow clips (and containing-block status) to descendants
+        // Propagate active overflow clips in-place (zero per-node vector copies)
         Rect cpb{};
         float crad = 0.0f;
         const bool ch_clips = box_clip_rect(*ch, cpb, crad);
         const bool ch_pos = (cst.position != Position::Static);
-        if (ch_clips || (ch_pos && !active_clips.empty())) {
-            std::vector<ClipEntry> next_clips = active_clips;
-            if (ch_pos) {
-                for (auto& ce : next_clips) ce.applies_to_abs = true;
+        const size_t prev_clip_count = active_clips.size();
+        uint64_t cleared_abs_mask = 0;
+        std::vector<size_t> cleared_abs_overflow;
+        if (ch_pos && prev_clip_count > 0) {
+            for (size_t ci = 0; ci < prev_clip_count; ++ci) {
+                if (!active_clips[ci].applies_to_abs) {
+                    active_clips[ci].applies_to_abs = true;
+                    if (ci < 64) cleared_abs_mask |= (uint64_t(1) << ci);
+                    else cleared_abs_overflow.push_back(ci);
+                }
             }
-            if (ch_clips) next_clips.push_back({cpb, crad, ch_pos});
-            collect_sc_layers(*ch, op, in_fixed_layer, in_sticky_layer, parent_is_root_sc,
-                              next_clips, visit_seq, neg_sc, zero_pos, pos_sc, sticky_sc, fixed_sc);
-        } else {
-            collect_sc_layers(*ch, op, in_fixed_layer, in_sticky_layer, parent_is_root_sc,
-                              active_clips, visit_seq, neg_sc, zero_pos, pos_sc, sticky_sc, fixed_sc);
+        }
+        if (ch_clips) active_clips.push_back({cpb, crad, ch_pos});
+
+        collect_sc_layers(*ch, op, in_fixed_layer, in_sticky_layer, parent_is_root_sc,
+                          active_clips, visit_seq, neg_sc, zero_pos, pos_sc, sticky_sc, fixed_sc);
+
+        if (ch_clips) active_clips.pop_back();
+        if (cleared_abs_mask != 0) {
+            for (size_t ci = 0; ci < prev_clip_count && ci < 64; ++ci) {
+                if (cleared_abs_mask & (uint64_t(1) << ci)) {
+                    active_clips[ci].applies_to_abs = false;
+                }
+            }
+        }
+        for (size_t ci : cleared_abs_overflow) {
+            active_clips[ci].applies_to_abs = false;
         }
     });
 }
@@ -865,7 +911,7 @@ void paint_stacking_context(const LayoutBox& box, std::vector<DrawCmd>& target,
     // CSS 2.1 Appendix E: if a root-level position:fixed layer is overlapped by a non-fixed
     // layer that paints after it (higher z-index, or equal z-index with later paint order),
     // paint it in its true z-order slot rather than hoisting it into fixed_out above that content.
-    // Use subtree visual bounds so 0-height containers wrapping out-of-flow modals are handled accurately.
+    // Compute subtree bounds lazily only for layers that could actually cover a fixed layer.
     if (!fixed_sc.empty() && (!pos_sc.empty() || !zero_pos.empty())) {
         auto rects_overlap = [](const Rect& a, const Rect& b) {
             return a.w > 0.0f && a.h > 0.0f && b.w > 0.0f && b.h > 0.0f &&
@@ -873,18 +919,33 @@ void paint_stacking_context(const LayoutBox& box, std::vector<DrawCmd>& target,
                    a.y < b.y + b.h && a.y + a.h > b.y;
         };
         std::vector<Rect> fixed_bounds(fixed_sc.size());
-        for (size_t i = 0; i < fixed_sc.size(); ++i)
-            fixed_bounds[i] = compute_subtree_bounds(*fixed_sc[i].box, false);
+        std::vector<uint8_t> fixed_computed(fixed_sc.size(), 0);
+        std::vector<Rect> pos_bounds(pos_sc.size());
+        std::vector<uint8_t> pos_computed(pos_sc.size(), 0);
+        std::vector<Rect> zero_bounds(zero_pos.size());
+        std::vector<uint8_t> zero_computed(zero_pos.size(), 0);
 
-        std::vector<Rect> pos_bounds;
-        pos_bounds.reserve(pos_sc.size());
-        for (const auto& psc : pos_sc)
-            pos_bounds.push_back(compute_subtree_bounds(*psc.box, !psc.is_sc));
-
-        std::vector<Rect> zero_bounds;
-        zero_bounds.reserve(zero_pos.size());
-        for (const auto& zsc : zero_pos)
-            zero_bounds.push_back(compute_subtree_bounds(*zsc.box, !zsc.is_sc));
+        auto get_fixed_bounds = [&](size_t i) -> const Rect& {
+            if (!fixed_computed[i]) {
+                fixed_bounds[i] = compute_subtree_bounds(*fixed_sc[i].box, false);
+                fixed_computed[i] = 1;
+            }
+            return fixed_bounds[i];
+        };
+        auto get_pos_bounds = [&](size_t j) -> const Rect& {
+            if (!pos_computed[j]) {
+                pos_bounds[j] = compute_subtree_bounds(*pos_sc[j].box, !pos_sc[j].is_sc);
+                pos_computed[j] = 1;
+            }
+            return pos_bounds[j];
+        };
+        auto get_zero_bounds = [&](size_t j) -> const Rect& {
+            if (!zero_computed[j]) {
+                zero_bounds[j] = compute_subtree_bounds(*zero_pos[j].box, !zero_pos[j].is_sc);
+                zero_computed[j] = 1;
+            }
+            return zero_bounds[j];
+        };
 
         std::vector<bool> demoted(fixed_sc.size(), false);
         bool changed = true;
@@ -893,36 +954,44 @@ void paint_stacking_context(const LayoutBox& box, std::vector<DrawCmd>& target,
             for (size_t i = 0; i < fixed_sc.size(); ++i) {
                 if (demoted[i]) continue;
                 const auto& fsc = fixed_sc[i];
-                const Rect& fr = fixed_bounds[i];
-                if (fr.empty()) continue;
                 bool covered = false;
                 for (size_t j = 0; j < pos_sc.size(); ++j) {
                     const auto& psc = pos_sc[j];
-                    if ((psc.z_index > fsc.z_index ||
-                         (psc.z_index == fsc.z_index && psc.paint_order > fsc.paint_order)) &&
-                        rects_overlap(fr, pos_bounds[j])) {
-                        covered = true;
-                        break;
+                    if (psc.z_index > fsc.z_index ||
+                        (psc.z_index == fsc.z_index && psc.paint_order > fsc.paint_order)) {
+                        const Rect& fr = get_fixed_bounds(i);
+                        if (fr.empty()) break;
+                        if (rects_overlap(fr, get_pos_bounds(j))) {
+                            covered = true;
+                            break;
+                        }
                     }
                 }
                 if (!covered && fsc.z_index == 0) {
                     for (size_t j = 0; j < zero_pos.size(); ++j) {
                         const auto& zsc = zero_pos[j];
-                        if (zsc.paint_order > fsc.paint_order && rects_overlap(fr, zero_bounds[j])) {
-                            covered = true;
-                            break;
+                        if (zsc.paint_order > fsc.paint_order) {
+                            const Rect& fr = get_fixed_bounds(i);
+                            if (fr.empty()) break;
+                            if (rects_overlap(fr, get_zero_bounds(j))) {
+                                covered = true;
+                                break;
+                            }
                         }
                     }
                 }
                 if (covered) {
                     demoted[i] = true;
                     changed = true;
+                    const Rect fr = get_fixed_bounds(i);
                     if (fsc.z_index == 0) {
                         zero_pos.push_back(fsc);
                         zero_bounds.push_back(fr);
+                        zero_computed.push_back(1);
                     } else {
                         pos_sc.push_back(fsc);
                         pos_bounds.push_back(fr);
+                        pos_computed.push_back(1);
                     }
                 }
             }

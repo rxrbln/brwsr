@@ -26,9 +26,42 @@ enum class NodeType : uint8_t {
     Comment,
 };
 
+struct StringViewHash {
+    using is_transparent = void;
+    size_t operator()(std::string_view sv) const noexcept {
+        return std::hash<std::string_view>{}(sv);
+    }
+    size_t operator()(const std::string& s) const noexcept {
+        return std::hash<std::string_view>{}(s);
+    }
+};
+
+struct StringViewEq {
+    using is_transparent = void;
+    bool operator()(std::string_view a, std::string_view b) const noexcept {
+        return a == b;
+    }
+};
+
+struct FormControlState {
+    std::string value;
+    bool value_dirty = false;
+    bool checked_dirty = false;
+    bool checked = false;
+};
+
 struct Node {
     uint32_t id = 0;
+    uint32_t _child_idx = 0;
     NodeType type = NodeType::Element;
+    // Interactive, custom-element & fine-grained dirty flags (tightly packed)
+    bool hovered = false;
+    bool active = false;
+    bool focused = false;
+    bool focus_within = false;
+    bool custom_defined = false;
+    bool dirty_style_subtree = false;
+
     std::string tag;       // lowercase tag name for Element
     std::string text;      // data for Text / Comment
     std::vector<std::pair<std::string, std::string>> attrs;
@@ -38,22 +71,12 @@ struct Node {
     Document* owner_doc = nullptr;
     std::vector<std::unique_ptr<Node>> children;
 
-    // Interactive & custom-element state flags
-    bool hovered = false;
-    bool active = false;
-    bool focused = false;
-    bool focus_within = false;
-    bool custom_defined = false;
-
     // Sub-container scroll offset (overflow: auto | scroll)
     float scroll_left = 0.0f;
     float scroll_top = 0.0f;
 
-    // Live HTML5 form control state (HTML5 §4.10 dirty value / checkedness flags)
-    bool value_dirty = false;
-    bool checked_dirty = false;
-    bool control_checked = false;
-    std::string control_value;
+    // Live HTML5 form control state (allocated on demand to keep non-form Nodes slim)
+    std::unique_ptr<FormControlState> _form_state;
     size_t caret_pos = 0;
 
     // Shadow DOM v1 & HTML <template> content (DOM Living Standard)
@@ -121,12 +144,14 @@ struct Node {
 };
 
 struct Document {
-    // O(1) node-id index declared before `root` so `root` tears down first
+    // O(1) node-id & element-id indices declared before `root` so `root` tears down first
     mutable std::unordered_map<uint32_t, Node*> _nid_map;
+    mutable uint64_t _dom_gen = 1;
     mutable uint64_t _nid_map_gen = 0;
     mutable uint32_t _nid_map_next_id = 0;
-    mutable std::unordered_map<std::string, Node*> _id_map;
-    mutable uint64_t _id_map_gen = 0;
+    mutable std::unordered_map<std::string, Node*, StringViewHash, StringViewEq> _id_map;
+    mutable std::unordered_map<std::string, uint32_t, StringViewHash, StringViewEq> _id_counts;
+    mutable bool _id_map_valid = false;
     mutable bool _has_iframes = false;
 
     std::unique_ptr<Node> root;
@@ -135,6 +160,9 @@ struct Document {
     bool dirty_style = true;
     bool dirty_layout = true;
     bool dirty_paint = true;
+    bool stylesheets_dirty = true;
+    bool resources_dirty = true;
+    bool has_subtree_dirty_style = false;
     Node* focused_node = nullptr;
     std::function<void(Node*)> on_node_destroyed;
     std::unordered_set<std::string> defined_custom_elements;
@@ -159,11 +187,23 @@ struct Document {
     Node* head() const;
     Node* body() const;
     Node* get_element_by_id(std::string_view id) const;
+    bool is_unique_id(std::string_view id) const;
     std::vector<Node*> get_elements_by_tag(std::string_view tag) const;
     std::vector<Node*> get_elements_by_class(std::string_view cls) const;
     Node* find_by_node_id(uint32_t nid) const;
 
     void mark_dirty();
+    void mark_style_dirty(Node* subtree = nullptr);
+    void mark_paint_dirty();
+    void mark_stylesheets_dirty();
+    void mark_resources_dirty();
+    bool needs_style_recompute() const { return dirty_style || has_subtree_dirty_style; }
+
+    // Internal incremental #id index maintenance hooks
+    void _on_id_changed(Node* n, std::string_view old_id, std::string_view new_id) const;
+    void _on_subtree_attached(Node* subtree) const;
+    void _on_subtree_detached(Node* subtree) const;
+    void _invalidate_id_map() const;
 };
 
 } // namespace brwsr

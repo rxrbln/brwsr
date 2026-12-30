@@ -9,6 +9,7 @@
 #include "platform/platform.h"
 
 #include <cstdint>
+#include <deque>
 #include <memory>
 #include <string>
 #include <vector>
@@ -53,32 +54,63 @@ public:
     std::string current_src;
 
     size_t decoded_audio_frames() const;
+    size_t buffered_audio_frames() const;
     size_t decoded_video_frames() const;
 
 private:
+    struct AsyncAudioState;
+
     bool decode_loaded(Node* target_node);
-    bool decode_track_buffer(const std::vector<uint8_t>& buf, bool want_audio, bool want_video,
-                             size_t max_video_frames, int64_t max_video_ms, bool keep_video_pipe);
+    bool decode_video_initial(const std::vector<uint8_t>& buf, size_t max_video_frames, int64_t max_video_ms);
     bool probe_metadata(const std::vector<uint8_t>& buf, bool want_video);
     void decode_more_video_if_needed(double target_time, size_t max_new_frames, int64_t max_ms);
-    void decode_pending_audio_if_needed();
-    void present_video_frame(double time_sec, Node* target_node);
+    void evict_old_video_frames(double keep_time);
+    bool present_video_frame(double time_sec, Node* target_node);
+
+    // Incremental streaming audio decode helpers (bounded PCM deque + async prefetch)
+    const std::vector<uint8_t>& active_audio_buf() const;
+    bool open_audio_pipe_locked(std::unique_ptr<media::MediaPipeline>& pipe,
+                                const std::vector<uint8_t>& buf, int64_t seek_us_pos);
+    size_t step_audio_sync(size_t target_ahead_frames, int64_t max_ms);
+    void kick_audio_prefetch_if_needed();
+    void harvest_audio_worker();
+    void wait_audio_worker();
+    void reset_audio_stream(double seek_sec);
+    void discard_consumed_audio();
 
     struct DecodedVideo {
         double pts_sec = 0.0;
         uint32_t w = 0, h = 0;
-        std::vector<uint8_t> rgba;
+        size_t byte_size = 0;
+        std::shared_ptr<Image> image;
     };
 
     std::vector<uint8_t>      _raw;
     std::vector<uint8_t>      _audio_raw; // separate MSE audio SourceBuffer stream
     std::vector<uint8_t>      _video_raw; // separate MSE video SourceBuffer stream
-    std::vector<float>        _audio_pcm; // resampled 48kHz stereo interleaved float32
+
+    // Bounded streaming PCM ring/deque (only keeps ~2-4s ahead of playback, discards behind)
+    std::deque<float>         _audio_pcm; // resampled 48kHz stereo interleaved float32
     uint32_t                  _audio_rate = 48000;
     uint32_t                  _audio_ch = 2;
-    size_t                    _audio_cursor_frame = 0;
-    std::vector<DecodedVideo> _video_frames;
-    int                       _last_video_idx = -1;
+    size_t                    _audio_base_frame = 0;           // global frame index of _audio_pcm[0]
+    size_t                    _audio_cursor_frame = 0;         // current playback cursor (global frames)
+    size_t                    _audio_decoded_total_frames = 0; // highest decoded frame count
+    int64_t                   _audio_decoded_end_us = 0;       // timestamp end of decoded audio
+    int64_t                   _audio_last_pkt_pts_us = -1;     // last decoded packet pts_us (<0 if none)
+    size_t                    _audio_packets_decoded = 0;      // packets consumed (fallback when pts == kNoPts)
+    std::unique_ptr<media::MediaPipeline> _audio_pipe;
+    const uint8_t*            _audio_pipe_data = nullptr;
+    size_t                    _audio_pipe_size = 0;
+    bool                      _audio_eof = false;
+    bool                      _audio_buf_dirty = false;
+    bool                      _audio_has_track = false;
+    std::shared_ptr<AsyncAudioState> _audio_async;
+
+    // Bounded sliding video frame window governed by active_memory_profile()
+    std::deque<DecodedVideo>  _video_frames;
+    size_t                    _video_window_bytes = 0;
+    double                    _last_presented_pts = -1.0;
     double                    _timeupdate_accum = 0.0;
 
     std::unique_ptr<media::MediaPipeline> _video_pipe;
@@ -86,7 +118,6 @@ private:
     size_t                    _video_pipe_size = 0;
     bool                      _video_eof = false;
     bool                      _video_buf_dirty = false;
-    bool                      _audio_dirty = false;
 };
 
 } // namespace brwsr

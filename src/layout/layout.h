@@ -67,7 +67,8 @@ struct LayoutBox {
     // Precomputed bottom-up hit-test acceleration & root O(1) Node->LayoutBox index
     Rect visual_bounds;
     bool children_need_sort = false;
-    std::unordered_map<const Node*, const LayoutBox*> box_index;
+    std::unique_ptr<std::vector<uint32_t>> hit_order;
+    std::unique_ptr<std::unordered_map<const Node*, const LayoutBox*>> box_index;
 
     const Node* hit_test(float px, float py) const;
     const LayoutBox* find_box(const Node* target) const;

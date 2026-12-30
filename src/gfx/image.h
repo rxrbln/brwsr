@@ -4,11 +4,15 @@
 
 #pragma once
 
+#include "gfx/gl_tex_retire.h"
+
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace brwsr {
@@ -23,6 +27,8 @@ struct Image {
     int height = 0;
     std::vector<uint8_t> rgba; // width * height * 4 straight RGBA8 (byte-order)
     uint32_t gl_tex_id = 0;    // lazily uploaded GPU texture handle
+    uint64_t image_id = next_unique_image_id();
+    uint32_t content_version = 1;
 
     std::vector<ImageFrame> frames; // empty for static images; >= 2 frames for animated images
     uint32_t loop_count = 0;        // 0 = infinite loop
@@ -31,9 +37,111 @@ struct Image {
     double   anim_elapsed_ms = 0.0;
     uint64_t anim_version = 0;      // incremented whenever rgba changes to a new frame
     uint64_t gl_tex_version = 0;    // tracks GPU texture sync for glTexSubImage2D
+    size_t   rgba_frame_slot = std::numeric_limits<size_t>::max(); // frame index currently swapped into rgba
+
+    Image() = default;
+
+    ~Image() {
+        if (gl_tex_id != 0) {
+            retire_gl_texture(gl_tex_id);
+            gl_tex_id = 0;
+        }
+    }
+
+    Image(const Image& o)
+        : width(o.width),
+          height(o.height),
+          rgba(o.rgba),
+          gl_tex_id(0),
+          image_id(next_unique_image_id()),
+          content_version(o.content_version),
+          frames(o.frames),
+          loop_count(o.loop_count),
+          current_frame(o.current_frame),
+          completed_loops(o.completed_loops),
+          anim_elapsed_ms(o.anim_elapsed_ms),
+          anim_version(o.anim_version),
+          gl_tex_version(0),
+          rgba_frame_slot(o.rgba_frame_slot) {}
+
+    Image& operator=(const Image& o) {
+        if (this == &o) return *this;
+        if (gl_tex_id != 0) {
+            retire_gl_texture(gl_tex_id);
+            gl_tex_id = 0;
+        }
+        width = o.width;
+        height = o.height;
+        rgba = o.rgba;
+        image_id = next_unique_image_id();
+        content_version = o.content_version;
+        frames = o.frames;
+        loop_count = o.loop_count;
+        current_frame = o.current_frame;
+        completed_loops = o.completed_loops;
+        anim_elapsed_ms = o.anim_elapsed_ms;
+        anim_version = o.anim_version;
+        gl_tex_version = 0;
+        rgba_frame_slot = o.rgba_frame_slot;
+        return *this;
+    }
+
+    Image(Image&& o) noexcept
+        : width(o.width),
+          height(o.height),
+          rgba(std::move(o.rgba)),
+          gl_tex_id(o.gl_tex_id),
+          image_id(o.image_id),
+          content_version(o.content_version),
+          frames(std::move(o.frames)),
+          loop_count(o.loop_count),
+          current_frame(o.current_frame),
+          completed_loops(o.completed_loops),
+          anim_elapsed_ms(o.anim_elapsed_ms),
+          anim_version(o.anim_version),
+          gl_tex_version(o.gl_tex_version),
+          rgba_frame_slot(o.rgba_frame_slot) {
+        o.gl_tex_id = 0;
+        o.gl_tex_version = 0;
+        o.width = 0;
+        o.height = 0;
+        o.rgba_frame_slot = std::numeric_limits<size_t>::max();
+    }
+
+    Image& operator=(Image&& o) noexcept {
+        if (this == &o) return *this;
+        if (gl_tex_id != 0) {
+            retire_gl_texture(gl_tex_id);
+            gl_tex_id = 0;
+        }
+        width = o.width;
+        height = o.height;
+        rgba = std::move(o.rgba);
+        gl_tex_id = o.gl_tex_id;
+        image_id = o.image_id;
+        content_version = o.content_version;
+        frames = std::move(o.frames);
+        loop_count = o.loop_count;
+        current_frame = o.current_frame;
+        completed_loops = o.completed_loops;
+        anim_elapsed_ms = o.anim_elapsed_ms;
+        anim_version = o.anim_version;
+        gl_tex_version = o.gl_tex_version;
+        rgba_frame_slot = o.rgba_frame_slot;
+        o.gl_tex_id = 0;
+        o.gl_tex_version = 0;
+        o.width = 0;
+        o.height = 0;
+        o.rgba_frame_slot = std::numeric_limits<size_t>::max();
+        return *this;
+    }
 
     bool valid() const { return width > 0 && height > 0 && rgba.size() == static_cast<size_t>(width) * height * 4; }
     bool is_animated() const { return frames.size() > 1; }
+    const std::vector<uint8_t>& active_rgba() const { return rgba; }
+    const std::vector<uint8_t>& frame_rgba(size_t idx) const {
+        return (idx == rgba_frame_slot) ? rgba : frames[idx].rgba;
+    }
 
     bool advance_animation(double dt_ms) {
         if (frames.size() <= 1 || dt_ms <= 0.0) return false;
@@ -62,8 +170,28 @@ struct Image {
         }
 
         if (current_frame != prev_frame) {
-            rgba = frames[current_frame].rgba;
+            // Zero-copy O(1) buffer rotation:
+            // - On first advance from decode-time state (rgba_frame_slot == max), reclaim the
+            //   duplicate frame-0 buffer while keeping the previously active rgba buffer alive
+            //   in frames[0].rgba so concurrent readers never observe an empty or freed vector.
+            // - On every subsequent advance, rotate buffers in O(1) with zero allocation/memcpy.
+            if (rgba_frame_slot >= frames.size()) {
+                std::vector<uint8_t> dup;
+                dup.swap(frames[0].rgba);
+                std::vector<uint8_t> next_buf;
+                next_buf.swap(frames[current_frame].rgba);
+                rgba.swap(next_buf);
+                frames[0].rgba.swap(next_buf);
+                rgba_frame_slot = current_frame;
+            } else if (rgba_frame_slot != current_frame) {
+                std::vector<uint8_t> next_buf;
+                next_buf.swap(frames[current_frame].rgba);
+                rgba.swap(next_buf);
+                frames[rgba_frame_slot].rgba.swap(next_buf);
+                rgba_frame_slot = current_frame;
+            }
             ++anim_version;
+            ++content_version;
             return true;
         }
         return false;

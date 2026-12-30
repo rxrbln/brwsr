@@ -43,8 +43,8 @@ struct FrameSnapshot {
     bool  can_forward = false;
     uint64_t nav_gen = 0;
 
-    // Interactive UX state synced from Engine Thread
-    std::vector<std::string> tab_titles;
+    // Interactive UX state synced from Engine Thread (immutable cached shared_ptrs)
+    std::shared_ptr<const std::vector<std::string>> tab_titles;
     int   active_tab = 0;
     bool  is_bookmarked = false;
     bool  find_open = false;
@@ -52,9 +52,9 @@ struct FrameSnapshot {
     size_t find_matches = 0;
     int   find_active = -1;
     bool  has_overlay = false;
-    std::vector<DrawCmd> overlay_cmds;
-    std::vector<BookmarkEntry> bookmarks;
-    std::vector<HistoryEntry> recent_history;
+    std::shared_ptr<const std::vector<DrawCmd>> overlay_cmds;
+    std::shared_ptr<const std::vector<BookmarkEntry>> bookmarks;
+    std::shared_ptr<const std::vector<HistoryEntry>> recent_history;
 };
 
 // Decouples interactive OS input, 120 FPS smooth scrolling/pinch-zoom, top chrome & URL bar
@@ -76,6 +76,7 @@ public:
     // Main-thread interactive loop entry points (non-blocking, sub-millisecond).
     bool handle_event(const InputEvent& ev);
     bool tick_compositor(bool allow_idle_prerender = true, float dt_sec = 1.0f / 60.0f);
+    int  idle_wait_ms() const;
     void render_gl(GlRenderer& gl);
     void render_software();
     const SoftwareRenderer& software_renderer() const { return _sw; }
@@ -122,8 +123,17 @@ private:
         uint64_t last_ms = 0;
     };
 
+    struct EngineSnapCache {
+        std::shared_ptr<const std::vector<std::string>>   tab_titles;
+        std::shared_ptr<const std::vector<DrawCmd>>       overlay_cmds;
+        std::shared_ptr<const std::vector<BookmarkEntry>> bookmarks;
+        std::shared_ptr<const std::vector<HistoryEntry>>  recent_history;
+        std::shared_ptr<const std::vector<DrawCmd>>       empty_overlay;
+        std::vector<DrawCmd> scratch_overlay;
+    };
+
     void engine_loop();
-    void publish_snapshot(Browser& browser, bool loading, float progress, uint64_t nav_gen);
+    void publish_snapshot(Browser& browser, EngineSnapCache& cache, bool loading, float progress, uint64_t nav_gen);
     void enqueue(UiCmd cmd);
     void sync_snapshot_on_main();
     void clamp_scroll(bool allow_overscroll = false);
@@ -134,7 +144,7 @@ private:
     float chrome_height() const;
     void update_autocomplete();
     ViewTransform view_transform() const;
-    void paint_chrome_into(DisplayList& dl) const;
+    void paint_chrome_into(std::vector<DrawCmd>& dst) const;
     void zoom_at(float new_scale, float focal_screen_x, float focal_screen_y, bool smooth);
     void send_scroll_sync();
     bool handle_chrome_mousedown(const InputEvent& ev);
@@ -146,11 +156,13 @@ private:
     // Compositor / Main-Thread-only state (never touched by Engine Thread)
     int           _w = 1280, _h = 800;
     DeviceProfile _profile = DeviceProfile::Desktop;
-    FontEngine    _fonts;
+    std::shared_ptr<FontEngine> _fonts = std::make_shared<FontEngine>();
     TileCache     _tiles;
     SoftwareRenderer _sw;
     std::shared_ptr<const FrameSnapshot> _active_snap;
-    DisplayList   _compositor_dl;
+    std::shared_ptr<const DisplayList>   _active_page_dl;
+    DisplayList                          _empty_dl;
+    std::vector<DrawCmd>                 _chrome_cmds;
     uint64_t      _last_dl_gen = 0;
     uint64_t      _last_nav_gen = 0;
 
@@ -179,6 +191,8 @@ private:
     float       _local_progress = 0.0f;
     bool        _dirty_chrome = true;
     bool        _dirty_present = true;
+    bool        _did_idle_prerender = false;
+    bool        _pointer_captured_by_page = false;
     int64_t     _last_scroll_sync_ms = 0;
     bool        _scroll_sync_pending = false;
 

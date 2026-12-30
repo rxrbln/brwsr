@@ -531,4 +531,108 @@ bool cors_check_preflight(const HttpResponse& preflight_res,
     return true;
 }
 
+bool cors_parse_max_age(const HttpResponse& preflight_res, int64_t& out_seconds) {
+    // Fetch Standard §4.9: default preflight cache max-age is 5 seconds when header is absent.
+    auto it = preflight_res.headers.find("access-control-max-age");
+    if (it == preflight_res.headers.end()) {
+        out_seconds = 5;
+        return true;
+    }
+    std::string_view s = trim_view(it->second);
+    if (s.empty()) {
+        out_seconds = 0;
+        return false;
+    }
+    int64_t acc = 0;
+    for (char c : s) {
+        if (!is_ascii_digit(c)) {
+            out_seconds = 0;
+            return false;
+        }
+        int64_t d = static_cast<int64_t>(c - '0');
+        if (acc > 86400) {
+            acc = 86400;
+        } else {
+            acc = acc * 10 + d;
+        }
+    }
+    if (acc > 86400) acc = 86400;
+    out_seconds = acc;
+    return true;
+}
+
+std::string CorsPreflightCache::make_key(std::string_view origin,
+                                         std::string_view url,
+                                         std::string_view method,
+                                         const std::vector<std::string>& req_headers,
+                                         bool credentials) {
+    std::string k;
+    k.reserve(origin.size() + url.size() + method.size() + 32);
+    k += ascii_lower(trim_view(origin));
+    k.push_back('\x1f');
+    k += url;
+    k.push_back('\x1f');
+    for (char c : method) {
+        k.push_back((c >= 'a' && c <= 'z') ? static_cast<char>(c - ('a' - 'A')) : c);
+    }
+    k.push_back('\x1f');
+    k.push_back(credentials ? '1' : '0');
+    if (!req_headers.empty()) {
+        std::vector<std::string> sorted;
+        sorted.reserve(req_headers.size());
+        for (const auto& h : req_headers) sorted.push_back(ascii_lower(trim_view(h)));
+        std::sort(sorted.begin(), sorted.end());
+        sorted.erase(std::unique(sorted.begin(), sorted.end()), sorted.end());
+        for (const auto& h : sorted) {
+            k.push_back('\x1f');
+            k += h;
+        }
+    }
+    return k;
+}
+
+bool CorsPreflightCache::lookup(std::string_view origin,
+                                std::string_view url,
+                                std::string_view method,
+                                const std::vector<std::string>& req_headers,
+                                bool credentials,
+                                int64_t now_epoch) const {
+    std::string k = make_key(origin, url, method, req_headers, credentials);
+    auto it = _entries.find(k);
+    if (it == _entries.end()) return false;
+    if (now_epoch >= it->second) {
+        _entries.erase(it);
+        return false;
+    }
+    return true;
+}
+
+void CorsPreflightCache::store(std::string_view origin,
+                               std::string_view url,
+                               std::string_view method,
+                               const std::vector<std::string>& req_headers,
+                               bool credentials,
+                               int64_t max_age_seconds,
+                               int64_t now_epoch) {
+    if (max_age_seconds <= 0) return;
+    if (max_age_seconds > 86400) max_age_seconds = 86400;
+    if (_entries.size() >= 512) {
+        for (auto it = _entries.begin(); it != _entries.end(); ) {
+            if (now_epoch >= it->second) it = _entries.erase(it);
+            else ++it;
+        }
+        if (_entries.size() >= 512) _entries.clear();
+    }
+    std::string k = make_key(origin, url, method, req_headers, credentials);
+    _entries[std::move(k)] = now_epoch + max_age_seconds;
+}
+
+void CorsPreflightCache::clear() {
+    _entries.clear();
+}
+
+size_t CorsPreflightCache::size() const {
+    return _entries.size();
+}
+
 } // namespace brwsr

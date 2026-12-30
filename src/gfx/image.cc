@@ -7,6 +7,7 @@
 #include "gfx/webp_anim.h"
 
 #include "abi/endian.h"
+#include "core/memory_profile.h"
 #include "media/image.h"
 #include "media/video.h"
 
@@ -18,6 +19,8 @@
 namespace brwsr {
 
 namespace {
+
+void reset_anim_state(Image& out);
 
 constexpr uint32_t fourcc(char a, char b, char c, char d) {
     return (static_cast<uint32_t>(static_cast<uint8_t>(a)) << 24) |
@@ -524,9 +527,9 @@ bool decode_avif_internal(const uint8_t* data, size_t len, Image& out) {
         out_h = ppit->second.height;
     }
 
+    reset_anim_state(out);
     out.width = static_cast<int>(out_w);
     out.height = static_cast<int>(out_h);
-    out.gl_tex_id = 0;
     if (out_w == color_vf.width && out_h == color_vf.height) {
         out.rgba = std::move(color_vf.rgba);
     } else {
@@ -628,7 +631,12 @@ bool decode_avif_internal(const uint8_t* data, size_t len, Image& out) {
 }
 
 void reset_anim_state(Image& out) {
-    out.gl_tex_id = 0;
+    if (out.gl_tex_id != 0) {
+        retire_gl_texture(out.gl_tex_id);
+        out.gl_tex_id = 0;
+    }
+    out.image_id = next_unique_image_id();
+    out.content_version = 1;
     out.frames.clear();
     out.loop_count = 0;
     out.current_frame = 0;
@@ -636,6 +644,16 @@ void reset_anim_state(Image& out) {
     out.anim_elapsed_ms = 0.0;
     out.anim_version = 0;
     out.gl_tex_version = 0;
+    out.rgba_frame_slot = std::numeric_limits<size_t>::max();
+}
+
+size_t compute_anim_frame_cap(uint32_t w, uint32_t h) {
+    if (w == 0 || h == 0) return 4096u;
+    const size_t budget = std::max<size_t>(4u * 1024u * 1024u, active_memory_profile().image_cache_bytes / 2u);
+    const uint64_t frame_bytes = static_cast<uint64_t>(w) * static_cast<uint64_t>(h) * 4ULL;
+    if (frame_bytes == 0) return 4096u;
+    const uint64_t cap = budget / frame_bytes;
+    return static_cast<size_t>(std::clamp<uint64_t>(cap, 1ULL, 4096ULL));
 }
 
 bool from_media_frame(media::ImageFrame&& src, Image& out) {
@@ -659,19 +677,25 @@ bool from_usr_rgba(usr::ImageRgba&& src, Image& out) {
 } // namespace
 
 bool decode_png(const uint8_t* data, size_t len, Image& out) {
+    size_t max_frames = 0u;
+    if (data && len >= 24 && std::memcmp(data + 12, "IHDR", 4) == 0) {
+        max_frames = compute_anim_frame_cap(abi::rd_be32(data + 16), abi::rd_be32(data + 20));
+    }
     std::vector<usr::PngFrame> frames;
     uint32_t loop_count = 0;
-    if (!usr::decode_apng_frames(data, len, frames, loop_count) || frames.empty() || !frames[0].image.valid()) {
+    if (!usr::decode_apng_frames(data, len, frames, loop_count, max_frames) || frames.empty() || !frames[0].image.valid()) {
         return false;
     }
     reset_anim_state(out);
     out.width = frames[0].image.width;
     out.height = frames[0].image.height;
     if (frames.size() > 1u) {
+        const size_t cap = compute_anim_frame_cap(static_cast<uint32_t>(out.width), static_cast<uint32_t>(out.height));
         out.rgba = frames[0].image.rgba;
         out.loop_count = loop_count;
-        out.frames.reserve(frames.size());
+        out.frames.reserve(std::min(frames.size(), cap));
         for (auto& f : frames) {
+            if (out.frames.size() >= cap) break;
             if (f.image.width == out.width && f.image.height == out.height && f.image.valid()) {
                 uint32_t d = f.delay_ms < 10u ? 10u : f.delay_ms;
                 out.frames.push_back({std::move(f.image.rgba), d});
@@ -690,18 +714,25 @@ bool decode_jpeg(const uint8_t* data, size_t len, Image& out) {
 }
 
 bool decode_jxl(const uint8_t* data, size_t len, Image& out) {
+    size_t max_frames = 0u;
+    usr::JxlInfo jinfo;
+    if (usr::probe_jxl(data, len, jinfo) && jinfo.width > 0 && jinfo.height > 0) {
+        max_frames = jinfo.has_animation ? compute_anim_frame_cap(jinfo.width, jinfo.height) : 1u;
+    }
     std::vector<usr::JxlFrame> frames;
-    if (!usr::decode_jxl_frames(data, len, frames) || frames.empty() || !frames[0].image.valid()) {
+    if (!usr::decode_jxl_frames(data, len, frames, max_frames) || frames.empty() || !frames[0].image.valid()) {
         return false;
     }
     reset_anim_state(out);
     out.width = frames[0].image.width;
     out.height = frames[0].image.height;
     if (frames.size() > 1u) {
+        const size_t cap = compute_anim_frame_cap(static_cast<uint32_t>(out.width), static_cast<uint32_t>(out.height));
         out.rgba = frames[0].image.rgba;
         out.loop_count = 0;
-        out.frames.reserve(frames.size());
+        out.frames.reserve(std::min(frames.size(), cap));
         for (auto& f : frames) {
+            if (out.frames.size() >= cap) break;
             if (f.image.width == out.width && f.image.height == out.height && f.image.valid()) {
                 uint32_t d = f.duration_ms < 10u ? 10u : f.duration_ms;
                 out.frames.push_back({std::move(f.image.rgba), d});
@@ -715,19 +746,25 @@ bool decode_jxl(const uint8_t* data, size_t len, Image& out) {
 }
 
 bool decode_gif(const uint8_t* data, size_t len, Image& out) {
+    size_t max_frames = 0u;
+    if (data && len >= 10) {
+        max_frames = compute_anim_frame_cap(abi::rd_le16(data + 6), abi::rd_le16(data + 8));
+    }
     std::vector<usr::GifFrame> frames;
     uint32_t loop_count = 0;
-    if (!usr::decode_gif_frames(data, len, frames, loop_count) || frames.empty() || !frames[0].image.valid()) {
+    if (!usr::decode_gif_frames(data, len, frames, loop_count, max_frames) || frames.empty() || !frames[0].image.valid()) {
         return false;
     }
     reset_anim_state(out);
     out.width = frames[0].image.width;
     out.height = frames[0].image.height;
     if (frames.size() > 1u) {
+        const size_t cap = compute_anim_frame_cap(static_cast<uint32_t>(out.width), static_cast<uint32_t>(out.height));
         out.rgba = frames[0].image.rgba;
         out.loop_count = loop_count;
-        out.frames.reserve(frames.size());
+        out.frames.reserve(std::min(frames.size(), cap));
         for (auto& f : frames) {
+            if (out.frames.size() >= cap) break;
             if (f.image.width == out.width && f.image.height == out.height && f.image.valid()) {
                 uint32_t d = f.delay_ms < 20u ? 100u : f.delay_ms;
                 out.frames.push_back({std::move(f.image.rgba), d});

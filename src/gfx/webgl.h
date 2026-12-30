@@ -43,6 +43,7 @@ public:
     int height() const { return _h; }
     bool is_webgl2() const { return _webgl2; }
     bool is_hw_accelerated() const { return _is_hw; }
+    uint32_t hw_color_texture() const;
     const std::shared_ptr<Image>& image() const;
     void sync_readback() const;
     uint32_t get_error();

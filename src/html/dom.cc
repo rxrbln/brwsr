@@ -10,8 +10,53 @@
 namespace brwsr {
 
 namespace {
-uint64_t g_dom_gen = 1;
+
+bool is_all_lower_ascii(std::string_view s) {
+    for (char c : s) {
+        if (c >= 'A' && c <= 'Z') return false;
+    }
+    return true;
 }
+
+bool is_stylesheet_node(const Node* n) {
+    return n && n->is_element() && (n->tag == "style" || n->tag == "link");
+}
+
+bool is_resource_node(const Node* n) {
+    if (!n || !n->is_element()) return false;
+    const std::string& t = n->tag;
+    return t == "img" || t == "picture" || t == "source" || t == "video" || t == "audio" || t == "iframe";
+}
+
+bool is_connected_to_root(const Node* n, const Node* root) {
+    if (!n || !root) return false;
+    for (const Node* cur = n; cur; cur = cur->parent) {
+        if (cur == root) return true;
+    }
+    return false;
+}
+
+void index_id_rec(Node* n,
+                  std::unordered_map<std::string, Node*, StringViewHash, StringViewEq>& out,
+                  std::unordered_map<std::string, uint32_t, StringViewHash, StringViewEq>& counts) {
+    if (!n) return;
+    if (n->is_element()) {
+        std::string_view id = n->id_attr();
+        if (!id.empty()) {
+            auto cit = counts.find(id);
+            if (cit == counts.end()) {
+                std::string key(id);
+                out.emplace(key, n);
+                counts.emplace(std::move(key), 1u);
+            } else {
+                ++cit->second;
+            }
+        }
+    }
+    for (const auto& ch : n->children) index_id_rec(ch.get(), out, counts);
+}
+
+} // namespace
 
 Node::~Node() {
     if (owner_doc && id != 0) owner_doc->unregister_node(this);
@@ -30,22 +75,51 @@ bool Node::has_attr(std::string_view name) const {
 }
 
 void Node::set_attr(std::string_view name, std::string_view value) {
-    std::string key = ascii_lower(name);
-    if (key == "id") ++g_dom_gen;
+    std::string lower_buf;
+    std::string_view key = name;
+    if (!is_all_lower_ascii(name)) {
+        lower_buf = ascii_lower(name);
+        key = lower_buf;
+    }
+    const bool is_id = (key == "id");
+    if (owner_doc) {
+        if (is_stylesheet_node(this)) owner_doc->stylesheets_dirty = true;
+        if (key == "src" || key == "srcset" || key == "poster" ||
+            (key == "style" && (value.find("url(") != std::string_view::npos ||
+                                value.find("URL(") != std::string_view::npos))) {
+            owner_doc->resources_dirty = true;
+        }
+    }
     for (auto& kv : attrs) {
         if (kv.first == key) {
-            kv.second = std::string(value);
+            if (is_id) {
+                if (kv.second == value) return;
+                std::string old_id = std::move(kv.second);
+                kv.second.assign(value.data(), value.size());
+                if (owner_doc) owner_doc->_on_id_changed(this, old_id, kv.second);
+            } else {
+                kv.second.assign(value.data(), value.size());
+            }
             return;
         }
     }
-    attrs.emplace_back(std::move(key), std::string(value));
+    attrs.emplace_back(std::string(key), std::string(value));
+    if (is_id && owner_doc) owner_doc->_on_id_changed(this, {}, attrs.back().second);
 }
 
 void Node::remove_attr(std::string_view name) {
-    if (ascii_ieq(name, "id")) ++g_dom_gen;
+    const bool is_id = ascii_ieq(name, "id");
+    if (owner_doc) {
+        if (is_stylesheet_node(this)) owner_doc->stylesheets_dirty = true;
+        if (ascii_ieq(name, "src") || ascii_ieq(name, "srcset") || ascii_ieq(name, "poster"))
+            owner_doc->resources_dirty = true;
+    }
     for (auto it = attrs.begin(); it != attrs.end(); ++it) {
         if (ascii_ieq(it->first, name)) {
+            std::string old_id;
+            if (is_id) old_id = std::move(it->second);
             attrs.erase(it);
+            if (is_id && owner_doc && !old_id.empty()) owner_doc->_on_id_changed(this, old_id, {});
             return;
         }
     }
@@ -111,16 +185,26 @@ std::string Node::text_content() const {
 
 void Node::set_text_content(std::string_view s) {
     if (type == NodeType::Text) {
-        text = std::string(s);
+        text.assign(s.data(), s.size());
+        if (owner_doc && is_stylesheet_node(parent)) owner_doc->stylesheets_dirty = true;
         return;
     }
-    ++g_dom_gen;
+    if (owner_doc) {
+        if (is_stylesheet_node(this)) owner_doc->stylesheets_dirty = true;
+        if (owner_doc->_id_map_valid && !children.empty() && is_connected_to_root(this, owner_doc->root.get())) {
+            for (const auto& ch : children) {
+                if (ch->is_element()) owner_doc->_on_subtree_detached(ch.get());
+            }
+        }
+    }
     children.clear();
     if (!s.empty()) {
         auto t = std::make_unique<Node>();
         t->type = NodeType::Text;
-        t->text = std::string(s);
+        t->text.assign(s.data(), s.size());
         t->parent = this;
+        t->owner_doc = owner_doc;
+        t->_child_idx = 0;
         t->prev_sibling = nullptr;
         t->next_sibling = nullptr;
         children.push_back(std::move(t));
@@ -129,49 +213,101 @@ void Node::set_text_content(std::string_view s) {
 
 void Node::relink_children() {
     Node* prev = nullptr;
+    uint32_t idx = 0;
     for (auto& ch : children) {
         ch->parent = this;
+        ch->_child_idx = idx++;
         ch->prev_sibling = prev;
         ch->next_sibling = nullptr;
         if (prev) prev->next_sibling = ch.get();
         prev = ch.get();
     }
+    if (owner_doc) {
+        ++owner_doc->_dom_gen;
+        owner_doc->_invalidate_id_map();
+    }
 }
 
 Node* Node::append_child(std::unique_ptr<Node> child) {
     if (!child) return nullptr;
-    ++g_dom_gen;
     child->parent = this;
     Node* raw = child.get();
     Node* prev = children.empty() ? nullptr : children.back().get();
+    raw->_child_idx = static_cast<uint32_t>(children.size());
     raw->prev_sibling = prev;
     raw->next_sibling = nullptr;
     if (prev) prev->next_sibling = raw;
     children.push_back(std::move(child));
+    if (owner_doc) {
+        if (raw->owner_doc != owner_doc) ++owner_doc->_dom_gen;
+        if (is_stylesheet_node(raw) || is_stylesheet_node(this)) owner_doc->stylesheets_dirty = true;
+        if (is_resource_node(raw)) owner_doc->resources_dirty = true;
+        if (owner_doc->_id_map_valid && (raw->is_element() || !raw->children.empty()) &&
+            is_connected_to_root(this, owner_doc->root.get())) {
+            owner_doc->_on_subtree_attached(raw);
+        }
+    }
     return raw;
 }
 
 std::unique_ptr<Node> Node::remove_child(Node* child) {
-    for (auto it = children.begin(); it != children.end(); ++it) {
-        if (it->get() == child) {
-            ++g_dom_gen;
-            auto owned = std::move(*it);
-            if (owned->prev_sibling) owned->prev_sibling->next_sibling = owned->next_sibling;
-            if (owned->next_sibling) owned->next_sibling->prev_sibling = owned->prev_sibling;
-            owned->prev_sibling = nullptr;
-            owned->next_sibling = nullptr;
-            owned->parent = nullptr;
-            children.erase(it);
-            return owned;
+    if (!child || child->parent != this || children.empty()) return nullptr;
+    size_t idx = children.size();
+    if (child->_child_idx < children.size() && children[child->_child_idx].get() == child) {
+        idx = child->_child_idx;
+    } else if (children.back().get() == child) {
+        idx = children.size() - 1;
+    } else if (children.front().get() == child) {
+        idx = 0;
+    } else {
+        size_t hint = std::min<size_t>(child->_child_idx, children.size() - 1);
+        for (size_t i = hint + 1; i-- > 0;) {
+            if (children[i].get() == child) { idx = i; break; }
+        }
+        if (idx == children.size()) {
+            for (size_t i = hint + 1; i < children.size(); ++i) {
+                if (children[i].get() == child) { idx = i; break; }
+            }
         }
     }
-    return nullptr;
+    if (idx == children.size()) return nullptr;
+
+    auto owned = std::move(children[idx]);
+    if (owned->prev_sibling) owned->prev_sibling->next_sibling = owned->next_sibling;
+    if (owned->next_sibling) owned->next_sibling->prev_sibling = owned->prev_sibling;
+    owned->prev_sibling = nullptr;
+    owned->next_sibling = nullptr;
+    owned->parent = nullptr;
+    owned->_child_idx = 0;
+    if (idx + 1 == children.size()) {
+        children.pop_back();
+    } else {
+        children.erase(children.begin() + static_cast<ptrdiff_t>(idx));
+    }
+    if (owner_doc) {
+        if (is_stylesheet_node(owned.get()) || is_stylesheet_node(this)) owner_doc->stylesheets_dirty = true;
+        if (is_resource_node(owned.get())) owner_doc->resources_dirty = true;
+        if (owner_doc->_id_map_valid && (owned->is_element() || !owned->children.empty()) &&
+            is_connected_to_root(this, owner_doc->root.get())) {
+            owner_doc->_on_subtree_detached(owned.get());
+        }
+    }
+    return owned;
 }
 
 void Node::clear_children() {
-    ++g_dom_gen;
+    if (children.empty()) return;
+    if (owner_doc) {
+        if (is_stylesheet_node(this)) owner_doc->stylesheets_dirty = true;
+        if (owner_doc->_id_map_valid && is_connected_to_root(this, owner_doc->root.get())) {
+            for (const auto& ch : children) {
+                if (ch->is_element()) owner_doc->_on_subtree_detached(ch.get());
+            }
+        }
+    }
     for (auto& ch : children) {
         ch->parent = nullptr;
+        ch->_child_idx = 0;
         ch->prev_sibling = nullptr;
         ch->next_sibling = nullptr;
     }
@@ -259,7 +395,7 @@ std::string Node::get_control_value() const {
         if (opt->has_attr("value")) return std::string(opt->attr("value"));
         return std::string(trim_view(opt->text_content()));
     }
-    if (value_dirty) return control_value;
+    if (_form_state && _form_state->value_dirty) return _form_state->value;
     if (tag == "textarea") return text_content();
     return std::string(attr("value"));
 }
@@ -280,26 +416,25 @@ void Node::set_control_value(std::string_view v) {
         }
         return;
     }
-    control_value.assign(v.data(), v.size());
-    value_dirty = true;
-    if (caret_pos > control_value.size()) caret_pos = control_value.size();
+    if (!_form_state) _form_state = std::make_unique<FormControlState>();
+    _form_state->value.assign(v.data(), v.size());
+    _form_state->value_dirty = true;
+    if (caret_pos > _form_state->value.size()) caret_pos = _form_state->value.size();
 }
 
 bool Node::is_checked() const {
-    if (checked_dirty) return control_checked;
+    if (_form_state && _form_state->checked_dirty) return _form_state->checked;
     return has_attr("checked");
 }
 
 void Node::set_checked(bool c) {
-    control_checked = c;
-    checked_dirty = true;
+    if (!_form_state) _form_state = std::make_unique<FormControlState>();
+    _form_state->checked = c;
+    _form_state->checked_dirty = true;
 }
 
 void Node::reset_control() {
-    value_dirty = false;
-    control_value.clear();
-    checked_dirty = false;
-    control_checked = false;
+    _form_state.reset();
     caret_pos = 0;
 }
 
@@ -311,6 +446,9 @@ Document::Document() {
 }
 
 Document::~Document() {
+    _id_map_valid = false;
+    _id_map.clear();
+    _id_counts.clear();
     root.reset();
     for (auto& kv : _nid_map) {
         if (kv.second && kv.second->owner_doc == this) kv.second->owner_doc = nullptr;
@@ -330,12 +468,131 @@ void Document::unregister_node(Node* n) const {
     if (!n || n->id == 0) return;
     if (focused_node == n) const_cast<Document*>(this)->focused_node = nullptr;
     if (on_node_destroyed) on_node_destroyed(n);
+    if (_id_map_valid && n->is_element()) {
+        std::string_view nid = n->id_attr();
+        if (!nid.empty()) _on_id_changed(n, nid, {});
+    }
     auto it = _nid_map.find(n->id);
     if (it != _nid_map.end() && it->second == n) _nid_map.erase(it);
 }
 
 void Document::mark_dirty() {
     dirty_style = dirty_layout = dirty_paint = true;
+    stylesheets_dirty = resources_dirty = true;
+    has_subtree_dirty_style = false;
+}
+
+void Document::mark_style_dirty(Node* subtree) {
+    if (!subtree || subtree == root.get()) {
+        dirty_style = true;
+        dirty_layout = true;
+        dirty_paint = true;
+        return;
+    }
+    subtree->dirty_style_subtree = true;
+    has_subtree_dirty_style = true;
+    dirty_layout = true;
+    dirty_paint = true;
+}
+
+void Document::mark_paint_dirty() {
+    dirty_paint = true;
+}
+
+void Document::mark_stylesheets_dirty() {
+    stylesheets_dirty = true;
+    dirty_style = true;
+    dirty_layout = true;
+    dirty_paint = true;
+}
+
+void Document::mark_resources_dirty() {
+    resources_dirty = true;
+    dirty_layout = true;
+    dirty_paint = true;
+}
+
+void Document::_invalidate_id_map() const {
+    _id_map_valid = false;
+}
+
+void Document::_on_id_changed(Node* n, std::string_view old_id, std::string_view new_id) const {
+    if (!_id_map_valid || !n || !n->is_element()) return;
+    if (!old_id.empty()) {
+        auto cit = _id_counts.find(old_id);
+        if (cit != _id_counts.end()) {
+            if (cit->second <= 1u) {
+                auto mit = _id_map.find(old_id);
+                if (mit != _id_map.end() && mit->second == n) {
+                    _id_map.erase(mit);
+                    _id_counts.erase(cit);
+                }
+            } else {
+                // Duplicate IDs existed; rebuild lazily to preserve first-in-tree-order semantics
+                _id_map_valid = false;
+                return;
+            }
+        }
+    }
+    if (!new_id.empty() && is_connected_to_root(n, root.get())) {
+        auto cit = _id_counts.find(new_id);
+        if (cit == _id_counts.end()) {
+            std::string key(new_id);
+            _id_map.emplace(key, n);
+            _id_counts.emplace(std::move(key), 1u);
+        } else {
+            // Multiple elements share this ID; rebuild lazily to guarantee tree order
+            _id_map_valid = false;
+        }
+    }
+}
+
+void Document::_on_subtree_attached(Node* subtree) const {
+    if (!_id_map_valid || !subtree) return;
+    if (subtree->is_element()) {
+        std::string_view id = subtree->id_attr();
+        if (!id.empty()) {
+            auto cit = _id_counts.find(id);
+            if (cit == _id_counts.end()) {
+                std::string key(id);
+                _id_map.emplace(key, subtree);
+                _id_counts.emplace(std::move(key), 1u);
+            } else {
+                _id_map_valid = false;
+                return;
+            }
+        }
+    }
+    for (const auto& ch : subtree->children) {
+        if (!_id_map_valid) return;
+        if (ch->is_element() || !ch->children.empty()) _on_subtree_attached(ch.get());
+    }
+}
+
+void Document::_on_subtree_detached(Node* subtree) const {
+    if (!_id_map_valid || !subtree) return;
+    if (subtree->is_element()) {
+        std::string_view id = subtree->id_attr();
+        if (!id.empty()) {
+            auto cit = _id_counts.find(id);
+            if (cit != _id_counts.end()) {
+                if (cit->second <= 1u) {
+                    auto mit = _id_map.find(id);
+                    if (mit != _id_map.end() && mit->second == subtree) {
+                        _id_map.erase(mit);
+                        _id_counts.erase(cit);
+                    }
+                } else {
+                    _id_map_valid = false;
+                    return;
+                }
+            }
+        }
+    }
+    for (const auto& ch : subtree->children) {
+        if (!_id_map_valid) return;
+        if (ch->is_element() || !ch->children.empty()) _on_subtree_detached(ch.get());
+    }
 }
 
 void Document::set_focused(Node* node) {
@@ -376,8 +633,9 @@ std::unique_ptr<Node> Document::create_element(std::string_view tag) {
     auto n = std::make_unique<Node>();
     n->id = next_id++;
     n->type = NodeType::Element;
-    n->tag = ascii_lower(tag);
-    if (defined_custom_elements.count(n->tag)) n->custom_defined = true;
+    if (is_all_lower_ascii(tag)) n->tag.assign(tag.data(), tag.size());
+    else n->tag = ascii_lower(tag);
+    if (!defined_custom_elements.empty() && defined_custom_elements.count(n->tag)) n->custom_defined = true;
     register_node(n.get());
     return n;
 }
@@ -424,13 +682,6 @@ Node* Document::body() const {
 
 namespace {
 
-Node* find_id_rec(Node* n, std::string_view id) {
-    if (n->is_element() && n->id_attr() == id) return n;
-    for (const auto& ch : n->children)
-        if (Node* f = find_id_rec(ch.get(), id)) return f;
-    return nullptr;
-}
-
 void index_nid_rec(Node* n, const Document* doc) {
     if (!n) return;
     if (n->id != 0) doc->register_node(n);
@@ -465,27 +716,28 @@ void find_cls_rec(Node* n, std::string_view cls, std::vector<Node*>& out) {
 
 } // namespace
 
-void index_id_rec(Node* n, std::unordered_map<std::string, Node*>& out) {
-    if (!n) return;
-    if (n->is_element()) {
-        std::string_view id = n->id_attr();
-        if (!id.empty()) {
-            std::string key(id);
-            if (out.find(key) == out.end()) out.emplace(std::move(key), n);
-        }
-    }
-    for (const auto& ch : n->children) index_id_rec(ch.get(), out);
-}
-
 Node* Document::get_element_by_id(std::string_view id) const {
     if (!root || id.empty()) return nullptr;
-    if (_id_map_gen != g_dom_gen) {
+    if (!_id_map_valid) {
         _id_map.clear();
-        index_id_rec(root.get(), _id_map);
-        _id_map_gen = g_dom_gen;
+        _id_counts.clear();
+        index_id_rec(root.get(), _id_map, _id_counts);
+        _id_map_valid = true;
     }
-    auto it = _id_map.find(std::string(id));
+    auto it = _id_map.find(id);
     return (it != _id_map.end()) ? it->second : nullptr;
+}
+
+bool Document::is_unique_id(std::string_view id) const {
+    if (!root || id.empty()) return true;
+    if (!_id_map_valid) {
+        _id_map.clear();
+        _id_counts.clear();
+        index_id_rec(root.get(), _id_map, _id_counts);
+        _id_map_valid = true;
+    }
+    auto cit = _id_counts.find(id);
+    return cit == _id_counts.end() || cit->second <= 1u;
 }
 
 Node* Document::find_by_node_id(uint32_t nid) const {
@@ -493,9 +745,9 @@ Node* Document::find_by_node_id(uint32_t nid) const {
     auto it = _nid_map.find(nid);
     if (it != _nid_map.end() && it->second && it->second->id == nid) return it->second;
 
-    if (_nid_map_gen != g_dom_gen || _nid_map_next_id != next_id) {
+    if (_nid_map_gen != _dom_gen || _nid_map_next_id != next_id) {
         index_nid_rec(root.get(), this);
-        _nid_map_gen = g_dom_gen;
+        _nid_map_gen = _dom_gen;
         _nid_map_next_id = next_id;
         it = _nid_map.find(nid);
         if (it != _nid_map.end() && it->second && it->second->id == nid) return it->second;

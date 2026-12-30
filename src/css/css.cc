@@ -6,6 +6,7 @@
 #include "core/str.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <functional>
 #include <memory>
@@ -17,6 +18,8 @@
 namespace brwsr {
 
 namespace {
+
+std::atomic<uint64_t> g_next_sheet_id{1};
 
 using SelectorListPtr = std::shared_ptr<const std::vector<ComplexSelector>>;
 using SelectorCacheMap = std::unordered_map<std::string, SelectorListPtr>;
@@ -193,6 +196,11 @@ bool parse_simple_selector(std::string_view s, size_t& pos, SimpleSelector& out)
                        pname == "first-line" || pname == "first-letter" || pname == "marker") {
                 out.pseudo_element = PseudoElement::Other;
             } else {
+                if (pname == "scope") out.has_scope_pseudo = true;
+                else if (pname == "first-of-type" || pname == "last-of-type" || pname == "only-of-type" ||
+                         pname.rfind("nth-of-type(", 0) == 0 || pname.rfind("nth-last-of-type(", 0) == 0) {
+                    out.has_nth_of_type = true;
+                }
                 out.pseudos.push_back(std::move(pname));
             }
             any = true;
@@ -254,6 +262,34 @@ ComplexSelector parse_complex_selector(std::string_view raw, int depth) {
                 pseudo_a += best.a; pseudo_b += static_cast<uint16_t>(best.b + 1); pseudo_c += best.c;
                 continue;
             }
+            if (p.rfind("has(", 0) == 0 && p.back() == ')') {
+                std::string_view raw_has = trim_view(std::string_view(p).substr(4, p.size() - 5));
+                std::vector<HasBranch> branches;
+                size_t seg_s = 0;
+                int par = 0, brk = 0;
+                for (size_t hi = 0; hi <= raw_has.size(); ++hi) {
+                    if (hi < raw_has.size()) {
+                        char hc = raw_has[hi];
+                        if (hc == '(') ++par; else if (hc == ')' && par > 0) --par;
+                        else if (hc == '[') ++brk; else if (hc == ']' && brk > 0) --brk;
+                    }
+                    if (hi == raw_has.size() || (raw_has[hi] == ',' && par == 0 && brk == 0)) {
+                        std::string_view rel = trim_view(raw_has.substr(seg_s, hi - seg_s));
+                        seg_s = hi + 1;
+                        if (rel.empty()) continue;
+                        Combinator lead = Combinator::Descendant;
+                        std::string_view sub_sel = rel;
+                        if (rel[0] == '>') { lead = Combinator::Child; sub_sel = trim_view(rel.substr(1)); }
+                        else if (rel[0] == '+') { lead = Combinator::Adjacent; sub_sel = trim_view(rel.substr(1)); }
+                        else if (rel[0] == '~') { lead = Combinator::Sibling; sub_sel = trim_view(rel.substr(1)); }
+                        if (auto inner = parse_selector_list_cached(sub_sel, depth + 1)) {
+                            if (!inner->empty()) branches.push_back({lead, std::move(inner)});
+                        }
+                    }
+                }
+                if (ss.pseudo_has_branches.size() <= pi) ss.pseudo_has_branches.resize(ss.pseudos.size());
+                ss.pseudo_has_branches[pi] = std::move(branches);
+            }
             ++pseudo_b;
         }
         cs.specificity.a += pseudo_a;
@@ -277,7 +313,22 @@ ComplexSelector parse_complex_selector(std::string_view raw, int depth) {
     if (pos < n || cs.combinators.size() + 1 != cs.parts.size()) {
         cs.parts.clear();
         cs.combinators.clear();
+        cs.ancestor_bloom = 0;
+        return cs;
     }
+    // Precompute 64-bit bloom filter of mandatory strict-ancestor tags/IDs/classes.
+    // Every compound `parts[i]` followed by Child ('>') or Descendant (' ') MUST match
+    // a strict ancestor of the subject `parts.back()` (even if siblings follow later).
+    uint64_t ab = 0;
+    for (size_t i = 0; i + 1 < cs.parts.size(); ++i) {
+        if (cs.combinators[i] == Combinator::Descendant || cs.combinators[i] == Combinator::Child) {
+            const SimpleSelector& ap = cs.parts[i];
+            if (!ap.tag.empty() && ap.tag != "*") ab |= selector_bloom_bits('t', ap.tag);
+            if (!ap.id.empty()) ab |= selector_bloom_bits('#', ap.id);
+            for (const auto& cls : ap.classes) ab |= selector_bloom_bits('.', cls);
+        }
+    }
+    cs.ancestor_bloom = ab;
     return cs;
 }
 
@@ -718,11 +769,10 @@ void parse_style_block(std::string_view sel_text, std::string_view decl_text,
                        Stylesheet& sheet, uint32_t& order, const MediaEnv& env, int depth,
                        const std::string& cur_layer, const std::vector<ScopeCondition>& cur_scopes) {
     if (depth > 8) return;
-    std::string flat_decls;
+    std::string flat_decls_buf;
+    std::string_view flat_decls_view = decl_text;
     std::vector<std::pair<std::string, std::string>> nested_rules;
-    if (decl_text.find('{') == std::string_view::npos) {
-        flat_decls = std::string(decl_text);
-    } else {
+    if (decl_text.find('{') != std::string_view::npos) {
         size_t p = 0, dn = decl_text.size();
         while (p < dn) {
             while (p < dn && (is_ascii_space(decl_text[p]) || decl_text[p] == ';')) ++p;
@@ -768,11 +818,12 @@ void parse_style_block(std::string_view sel_text, std::string_view decl_text,
                         nested_rules.emplace_back(std::string(sel_text), std::string(nbody));
                 }
             } else {
-                flat_decls.append(decl_text.substr(seg_s, p - seg_s));
-                flat_decls.push_back(';');
+                flat_decls_buf.append(decl_text.substr(seg_s, p - seg_s));
+                flat_decls_buf.push_back(';');
                 if (p < dn) ++p;
             }
         }
+        flat_decls_view = flat_decls_buf;
     }
 
     StyleRule rule;
@@ -782,7 +833,7 @@ void parse_style_block(std::string_view sel_text, std::string_view decl_text,
     } else {
         rule.selectors = parse_selector_list(sel_text);
     }
-    rule.declarations = parse_inline_style(flat_decls);
+    rule.declarations = parse_inline_style(flat_decls_view);
     rule.order = order++;
     rule.layer = cur_layer;
     rule.scopes = cur_scopes;
@@ -1032,24 +1083,33 @@ void parse_rules_into(std::string_view s, Stylesheet& sheet, uint32_t& order, co
 }
 
 bool eval_an_plus_b(std::string_view expr, int idx) {
-    std::string s = ascii_lower(trim_view(expr));
-    if (s == "odd") return (idx % 2) == 1;
-    if (s == "even") return (idx % 2) == 0;
-    size_t npos = s.find('n');
-    if (npos == std::string::npos) {
+    std::string_view s = trim_view(expr);
+    if (s.empty()) return false;
+    if (ascii_ieq(s, "odd")) return (idx % 2) == 1;
+    if (ascii_ieq(s, "even")) return (idx % 2) == 0;
+    size_t npos = std::string_view::npos;
+    for (size_t i = 0; i < s.size(); ++i) {
+        if (s[i] == 'n' || s[i] == 'N') { npos = i; break; }
+    }
+    if (npos == std::string_view::npos) {
         int target = 0;
         return parse_int(s, target) && idx == target;
     }
     int a = 1, b = 0;
-    std::string_view sa = trim_view(std::string_view(s).substr(0, npos));
+    std::string_view sa = trim_view(s.substr(0, npos));
     if (sa.empty() || sa == "+") a = 1;
     else if (sa == "-") a = -1;
     else if (!parse_int(sa, a)) return false;
 
-    std::string sb;
-    for (char c : std::string_view(s).substr(npos + 1))
-        if (!is_ascii_space(c)) sb.push_back(c);
-    if (!sb.empty() && !parse_int(sb, b)) return false;
+    char sb_buf[32];
+    size_t sb_len = 0;
+    for (char c : s.substr(npos + 1)) {
+        if (!is_ascii_space(c)) {
+            if (sb_len >= sizeof(sb_buf) - 1) return false;
+            sb_buf[sb_len++] = c;
+        }
+    }
+    if (sb_len > 0 && !parse_int(std::string_view(sb_buf, sb_len), b)) return false;
     if (a == 0) return idx == b;
     int diff = idx - b;
     return (diff % a == 0) && (diff / a >= 0);
@@ -1057,7 +1117,8 @@ bool eval_an_plus_b(std::string_view expr, int idx) {
 
 bool match_simple(const Node* node, const SimpleSelector& ss, PseudoElement expected_pe = PseudoElement::None,
                   const Node* shadow_host = nullptr, std::string_view doc_hash = {},
-                  const Node* slotted_node = nullptr, const Node* scope_root = nullptr) {
+                  const Node* slotted_node = nullptr, const Node* scope_root = nullptr,
+                  const SiblingInfo* sib = nullptr) {
     if (!node || !node->is_element()) return false;
     if (ss.pseudo_element != expected_pe) return false;
     // CSS Scoping L1 §3.1: inside a shadow tree, the shadow host is featureless and only matches :host / :host(...)
@@ -1105,6 +1166,9 @@ bool match_simple(const Node* node, const SimpleSelector& ss, PseudoElement expe
         }
     }
 
+    const bool has_sib_idx = (sib && sib->node == node && sib->elem_index > 0);
+    const bool has_sib_type = (sib && sib->node == node && sib->of_type_index > 0);
+
     for (size_t pi = 0; pi < ss.pseudos.size(); ++pi) {
         const auto& p = ss.pseudos[pi];
         const auto& pre_sel = (pi < ss.pseudo_selectors.size()) ? ss.pseudo_selectors[pi] : SelectorListPtr{};
@@ -1113,25 +1177,43 @@ bool match_simple(const Node* node, const SimpleSelector& ss, PseudoElement expe
         else if (p == "focus" || p == "focus-visible") { if (!node->focused) return false; }
         else if (p == "focus-within") { if (!node->focus_within) return false; }
         else if (p == "root") { if (node->tag != "html") return false; }
-        else if (p == "first-child") { if (node->prev_element_sibling() != nullptr) return false; }
-        else if (p == "last-child") { if (node->next_element_sibling() != nullptr) return false; }
-        else if (p == "only-child") { if (node->prev_element_sibling() || node->next_element_sibling()) return false; }
-        else if (p == "empty") {
+        else if (p == "first-child") {
+            if (has_sib_idx) { if (sib->elem_index != 1) return false; }
+            else if (node->prev_element_sibling() != nullptr) return false;
+        } else if (p == "last-child") {
+            if (has_sib_idx) { if (sib->elem_index != sib->total_elems) return false; }
+            else if (node->next_element_sibling() != nullptr) return false;
+        } else if (p == "only-child") {
+            if (has_sib_idx) { if (sib->total_elems != 1) return false; }
+            else if (node->prev_element_sibling() || node->next_element_sibling()) return false;
+        } else if (p == "empty") {
             bool emp = true;
             for (const auto& ch : node->children)
                 if (ch->is_element() || (ch->is_text() && !ch->text.empty())) { emp = false; break; }
             if (!emp) return false;
         } else if (p == "first-of-type") {
-            for (const Node* s = node->prev_element_sibling(); s; s = s->prev_element_sibling())
-                if (s->tag == node->tag) return false;
+            if (has_sib_type) {
+                if (sib->of_type_index != 1) return false;
+            } else {
+                for (const Node* s = node->prev_element_sibling(); s; s = s->prev_element_sibling())
+                    if (s->tag == node->tag) return false;
+            }
         } else if (p == "last-of-type") {
-            for (const Node* s = node->next_element_sibling(); s; s = s->next_element_sibling())
-                if (s->tag == node->tag) return false;
+            if (has_sib_type) {
+                if (sib->of_type_index != sib->total_of_type) return false;
+            } else {
+                for (const Node* s = node->next_element_sibling(); s; s = s->next_element_sibling())
+                    if (s->tag == node->tag) return false;
+            }
         } else if (p == "only-of-type") {
-            for (const Node* s = node->prev_element_sibling(); s; s = s->prev_element_sibling())
-                if (s->tag == node->tag) return false;
-            for (const Node* s = node->next_element_sibling(); s; s = s->next_element_sibling())
-                if (s->tag == node->tag) return false;
+            if (has_sib_type) {
+                if (sib->total_of_type != 1) return false;
+            } else {
+                for (const Node* s = node->prev_element_sibling(); s; s = s->prev_element_sibling())
+                    if (s->tag == node->tag) return false;
+                for (const Node* s = node->next_element_sibling(); s; s = s->next_element_sibling())
+                    if (s->tag == node->tag) return false;
+            }
         } else if (p == "placeholder-shown") {
             if ((node->tag != "input" && node->tag != "textarea") ||
                 !node->has_attr("placeholder") || !node->get_control_value().empty()) return false;
@@ -1208,54 +1290,60 @@ bool match_simple(const Node* node, const SimpleSelector& ss, PseudoElement expe
                       (doc_lang.size() > target.size() && doc_lang.compare(0, target.size(), target) == 0 && doc_lang[target.size()] == '-');
             if (!ok) return false;
         } else if (p.rfind("has(", 0) == 0 && p.back() == ')') {
-            std::string_view raw = trim_view(std::string_view(p).substr(4, p.size() - 5));
             bool found = false;
-            size_t seg_s = 0;
-            int par = 0, brk = 0;
-            for (size_t i = 0; i <= raw.size() && !found; ++i) {
-                if (i < raw.size()) {
-                    char c = raw[i];
-                    if (c == '(') ++par; else if (c == ')' && par > 0) --par;
-                    else if (c == '[') ++brk; else if (c == ']' && brk > 0) --brk;
+            auto eval_has_branch = [&](Combinator lead, const std::vector<ComplexSelector>& inner) -> bool {
+                if (lead == Combinator::Child) {
+                    for (const auto& ch : node->children)
+                        if (ch->is_element() && matches_selector_list(ch.get(), inner)) return true;
+                    return false;
                 }
-                if (i == raw.size() || (raw[i] == ',' && par == 0 && brk == 0)) {
-                    std::string_view rel = trim_view(raw.substr(seg_s, i - seg_s));
-                    seg_s = i + 1;
-                    if (rel.empty()) continue;
-                    char lead = rel[0];
-                    if (lead == '>') {
-                        auto inner = parse_selector_list_cached(trim_view(rel.substr(1)));
-                        if (inner && !inner->empty()) {
-                            for (const auto& ch : node->children)
-                                if (ch->is_element() && matches_selector_list(ch.get(), *inner)) { found = true; break; }
-                        }
-                    } else if (lead == '+') {
-                        auto inner = parse_selector_list_cached(trim_view(rel.substr(1)));
-                        if (inner && !inner->empty()) {
-                            if (const Node* sib = node->next_element_sibling())
-                                if (matches_selector_list(sib, *inner)) found = true;
-                        }
-                    } else if (lead == '~') {
-                        auto inner = parse_selector_list_cached(trim_view(rel.substr(1)));
-                        if (inner && !inner->empty()) {
-                            for (const Node* sib = node->next_element_sibling(); sib; sib = sib->next_element_sibling())
-                                if (matches_selector_list(sib, *inner)) { found = true; break; }
-                        }
-                    } else {
-                        auto inner = parse_selector_list_cached(rel);
-                        if (inner && !inner->empty()) {
-                            int visited = 0;
-                            std::function<bool(const Node*)> search_desc = [&](const Node* cur) -> bool {
-                                for (const auto& ch : cur->children) {
-                                    if (!ch->is_element()) continue;
-                                    if (++visited > 256) return false;
-                                    if (matches_selector_list(ch.get(), *inner)) return true;
-                                    if (search_desc(ch.get())) return true;
-                                }
-                                return false;
-                            };
-                            found = search_desc(node);
-                        }
+                if (lead == Combinator::Adjacent) {
+                    if (const Node* nxt = node->next_element_sibling())
+                        return matches_selector_list(nxt, inner);
+                    return false;
+                }
+                if (lead == Combinator::Sibling) {
+                    for (const Node* nxt = node->next_element_sibling(); nxt; nxt = nxt->next_element_sibling())
+                        if (matches_selector_list(nxt, inner)) return true;
+                    return false;
+                }
+                int visited = 0;
+                std::function<bool(const Node*)> search_desc = [&](const Node* cur) -> bool {
+                    for (const auto& ch : cur->children) {
+                        if (!ch->is_element()) continue;
+                        if (++visited > 256) return false;
+                        if (matches_selector_list(ch.get(), inner)) return true;
+                        if (search_desc(ch.get())) return true;
+                    }
+                    return false;
+                };
+                return search_desc(node);
+            };
+            if (pi < ss.pseudo_has_branches.size() && !ss.pseudo_has_branches[pi].empty()) {
+                for (const auto& br : ss.pseudo_has_branches[pi]) {
+                    if (br.selectors && eval_has_branch(br.lead, *br.selectors)) { found = true; break; }
+                }
+            } else {
+                std::string_view raw = trim_view(std::string_view(p).substr(4, p.size() - 5));
+                size_t seg_s = 0;
+                int par = 0, brk = 0;
+                for (size_t i = 0; i <= raw.size() && !found; ++i) {
+                    if (i < raw.size()) {
+                        char c = raw[i];
+                        if (c == '(') ++par; else if (c == ')' && par > 0) --par;
+                        else if (c == '[') ++brk; else if (c == ']' && brk > 0) --brk;
+                    }
+                    if (i == raw.size() || (raw[i] == ',' && par == 0 && brk == 0)) {
+                        std::string_view rel = trim_view(raw.substr(seg_s, i - seg_s));
+                        seg_s = i + 1;
+                        if (rel.empty()) continue;
+                        Combinator lead = Combinator::Descendant;
+                        std::string_view sub_sel = rel;
+                        if (rel[0] == '>') { lead = Combinator::Child; sub_sel = trim_view(rel.substr(1)); }
+                        else if (rel[0] == '+') { lead = Combinator::Adjacent; sub_sel = trim_view(rel.substr(1)); }
+                        else if (rel[0] == '~') { lead = Combinator::Sibling; sub_sel = trim_view(rel.substr(1)); }
+                        auto inner = parse_selector_list_cached(sub_sel);
+                        if (inner && !inner->empty() && eval_has_branch(lead, *inner)) found = true;
                     }
                 }
             }
@@ -1265,8 +1353,10 @@ bool match_simple(const Node* node, const SimpleSelector& ss, PseudoElement expe
             if (inner) {
                 bool any_hit = false;
                 for (const auto& isel : *inner) {
-                    if (scope_root ? matches_selector_scoped(node, isel, scope_root, shadow_host, PseudoElement::None, doc_hash)
-                                   : matches_selector(node, isel, doc_hash)) { any_hit = true; break; }
+                    if (matches_selector_ex(node, isel, scope_root, shadow_host, PseudoElement::None, doc_hash, sib)) {
+                        any_hit = true;
+                        break;
+                    }
                 }
                 if (any_hit) return false;
             }
@@ -1279,27 +1369,45 @@ bool match_simple(const Node* node, const SimpleSelector& ss, PseudoElement expe
             if (!inner) return false;
             bool any_hit = false;
             for (const auto& isel : *inner) {
-                if (scope_root ? matches_selector_scoped(node, isel, scope_root, shadow_host, PseudoElement::None, doc_hash)
-                               : matches_selector(node, isel, doc_hash)) { any_hit = true; break; }
+                if (matches_selector_ex(node, isel, scope_root, shadow_host, PseudoElement::None, doc_hash, sib)) {
+                    any_hit = true;
+                    break;
+                }
             }
             if (!any_hit) return false;
         } else if (p.rfind("nth-child(", 0) == 0 && p.back() == ')') {
             int idx = 1;
-            for (const Node* sib = node->prev_element_sibling(); sib; sib = sib->prev_element_sibling()) ++idx;
+            if (has_sib_idx) {
+                idx = sib->elem_index;
+            } else {
+                for (const Node* s = node->prev_element_sibling(); s; s = s->prev_element_sibling()) ++idx;
+            }
             if (!eval_an_plus_b(std::string_view(p).substr(10, p.size() - 11), idx)) return false;
         } else if (p.rfind("nth-last-child(", 0) == 0 && p.back() == ')') {
             int idx = 1;
-            for (const Node* sib = node->next_element_sibling(); sib; sib = sib->next_element_sibling()) ++idx;
+            if (has_sib_idx) {
+                idx = sib->total_elems - sib->elem_index + 1;
+            } else {
+                for (const Node* s = node->next_element_sibling(); s; s = s->next_element_sibling()) ++idx;
+            }
             if (!eval_an_plus_b(std::string_view(p).substr(15, p.size() - 16), idx)) return false;
         } else if (p.rfind("nth-of-type(", 0) == 0 && p.back() == ')') {
             int idx = 1;
-            for (const Node* sib = node->prev_element_sibling(); sib; sib = sib->prev_element_sibling())
-                if (sib->tag == node->tag) ++idx;
+            if (has_sib_type) {
+                idx = sib->of_type_index;
+            } else {
+                for (const Node* s = node->prev_element_sibling(); s; s = s->prev_element_sibling())
+                    if (s->tag == node->tag) ++idx;
+            }
             if (!eval_an_plus_b(std::string_view(p).substr(12, p.size() - 13), idx)) return false;
         } else if (p.rfind("nth-last-of-type(", 0) == 0 && p.back() == ')') {
             int idx = 1;
-            for (const Node* sib = node->next_element_sibling(); sib; sib = sib->next_element_sibling())
-                if (sib->tag == node->tag) ++idx;
+            if (has_sib_type) {
+                idx = sib->total_of_type - sib->of_type_index + 1;
+            } else {
+                for (const Node* s = node->next_element_sibling(); s; s = s->next_element_sibling())
+                    if (s->tag == node->tag) ++idx;
+            }
             if (!eval_an_plus_b(std::string_view(p).substr(17, p.size() - 18), idx)) return false;
         } else {
             return false;
@@ -1311,8 +1419,8 @@ bool match_simple(const Node* node, const SimpleSelector& ss, PseudoElement expe
 bool match_from(const Node* node, const ComplexSelector& sel, size_t idx,
                 PseudoElement expected_pe = PseudoElement::None, const Node* shadow_host = nullptr,
                 std::string_view doc_hash = {}, const Node* slotted_node = nullptr,
-                const Node* scope_root = nullptr) {
-    if (!match_simple(node, sel.parts[idx], expected_pe, shadow_host, doc_hash, slotted_node, scope_root)) return false;
+                const Node* scope_root = nullptr, const SiblingInfo* sib = nullptr) {
+    if (!match_simple(node, sel.parts[idx], expected_pe, shadow_host, doc_hash, slotted_node, scope_root, sib)) return false;
     if (idx == 0) return true;
 
     auto shadow_parent = [shadow_host](const Node* n) -> const Node* {
@@ -1327,17 +1435,17 @@ bool match_from(const Node* node, const ComplexSelector& sel, size_t idx,
     switch (comb) {
     case Combinator::Child: {
         const Node* p = shadow_parent(node);
-        return p && match_from(p, sel, idx - 1, PseudoElement::None, shadow_host, doc_hash, nullptr, scope_root);
+        return p && match_from(p, sel, idx - 1, PseudoElement::None, shadow_host, doc_hash, nullptr, scope_root, nullptr);
     }
     case Combinator::Descendant:
         for (const Node* p = shadow_parent(node); p; p = shadow_parent(p))
-            if (match_from(p, sel, idx - 1, PseudoElement::None, shadow_host, doc_hash, nullptr, scope_root)) return true;
+            if (match_from(p, sel, idx - 1, PseudoElement::None, shadow_host, doc_hash, nullptr, scope_root, nullptr)) return true;
         return false;
     case Combinator::Adjacent:
-        return node->prev_element_sibling() && match_from(node->prev_element_sibling(), sel, idx - 1, PseudoElement::None, shadow_host, doc_hash, nullptr, scope_root);
+        return node->prev_element_sibling() && match_from(node->prev_element_sibling(), sel, idx - 1, PseudoElement::None, shadow_host, doc_hash, nullptr, scope_root, nullptr);
     case Combinator::Sibling:
         for (const Node* s = node->prev_element_sibling(); s; s = s->prev_element_sibling())
-            if (match_from(s, sel, idx - 1, PseudoElement::None, shadow_host, doc_hash, nullptr, scope_root)) return true;
+            if (match_from(s, sel, idx - 1, PseudoElement::None, shadow_host, doc_hash, nullptr, scope_root, nullptr)) return true;
         return false;
     case Combinator::None:
         return false;
@@ -1549,6 +1657,247 @@ std::vector<ComplexSelector> parse_selector_list(std::string_view input) {
     return sels ? *sels : std::vector<ComplexSelector>{};
 }
 
+PropId lookup_prop_id(std::string_view p) {
+    if (p.empty()) return PropId::Unknown;
+    if (p.size() >= 2 && p[0] == '-' && p[1] == '-') return PropId::Custom;
+    switch (p[0]) {
+    case '-':
+        if (p == "-webkit-backdrop-filter") return PropId::WebkitBackdropFilter;
+        if (p == "-webkit-background-clip") return PropId::WebkitBackgroundClip;
+        if (p == "-webkit-line-clamp") return PropId::WebkitLineClamp;
+        if (p == "-webkit-text-fill-color") return PropId::WebkitTextFillColor;
+        return PropId::Unknown;
+    case 'a':
+        if (p == "align-items") return PropId::AlignItems;
+        if (p == "align-self") return PropId::AlignSelf;
+        if (p == "align-content") return PropId::AlignContent;
+        if (p == "aspect-ratio") return PropId::AspectRatio;
+        if (p == "animation") return PropId::Animation;
+        if (p == "animation-name") return PropId::AnimationName;
+        if (p == "animation-duration") return PropId::AnimationDuration;
+        if (p == "animation-delay") return PropId::AnimationDelay;
+        if (p == "animation-iteration-count") return PropId::AnimationIterationCount;
+        if (p == "animation-direction") return PropId::AnimationDirection;
+        return PropId::Unknown;
+    case 'b':
+        if (p == "background") return PropId::Background;
+        if (p == "background-color") return PropId::BackgroundColor;
+        if (p == "background-image") return PropId::BackgroundImage;
+        if (p == "background-size") return PropId::BackgroundSize;
+        if (p == "background-position") return PropId::BackgroundPosition;
+        if (p == "background-position-x") return PropId::BackgroundPositionX;
+        if (p == "background-position-y") return PropId::BackgroundPositionY;
+        if (p == "background-repeat") return PropId::BackgroundRepeat;
+        if (p == "background-clip") return PropId::BackgroundClip;
+        if (p == "border") return PropId::Border;
+        if (p == "border-radius") return PropId::BorderRadius;
+        if (p == "border-color") return PropId::BorderColor;
+        if (p == "border-width") return PropId::BorderWidth;
+        if (p == "border-style") return PropId::BorderStyle;
+        if (p == "border-top") return PropId::BorderTop;
+        if (p == "border-right") return PropId::BorderRight;
+        if (p == "border-bottom") return PropId::BorderBottom;
+        if (p == "border-left") return PropId::BorderLeft;
+        if (p == "border-top-color") return PropId::BorderTopColor;
+        if (p == "border-right-color") return PropId::BorderRightColor;
+        if (p == "border-bottom-color") return PropId::BorderBottomColor;
+        if (p == "border-left-color") return PropId::BorderLeftColor;
+        if (p == "border-top-width") return PropId::BorderTopWidth;
+        if (p == "border-right-width") return PropId::BorderRightWidth;
+        if (p == "border-bottom-width") return PropId::BorderBottomWidth;
+        if (p == "border-left-width") return PropId::BorderLeftWidth;
+        if (p == "border-top-style") return PropId::BorderTopStyle;
+        if (p == "border-right-style") return PropId::BorderRightStyle;
+        if (p == "border-bottom-style") return PropId::BorderBottomStyle;
+        if (p == "border-left-style") return PropId::BorderLeftStyle;
+        if (p == "border-top-left-radius") return PropId::BorderTopLeftRadius;
+        if (p == "border-top-right-radius") return PropId::BorderTopRightRadius;
+        if (p == "border-bottom-left-radius") return PropId::BorderBottomLeftRadius;
+        if (p == "border-bottom-right-radius") return PropId::BorderBottomRightRadius;
+        if (p == "border-spacing") return PropId::BorderSpacing;
+        if (p == "border-block") return PropId::BorderBlock;
+        if (p == "border-inline") return PropId::BorderInline;
+        if (p == "border-block-start") return PropId::BorderBlockStart;
+        if (p == "border-block-end") return PropId::BorderBlockEnd;
+        if (p == "border-inline-start") return PropId::BorderInlineStart;
+        if (p == "border-inline-end") return PropId::BorderInlineEnd;
+        if (p == "bottom") return PropId::Bottom;
+        if (p == "box-sizing") return PropId::BoxSizing;
+        if (p == "box-shadow") return PropId::BoxShadow;
+        if (p == "block-size") return PropId::BlockSize;
+        if (p == "backdrop-filter") return PropId::BackdropFilter;
+        return PropId::Unknown;
+    case 'c':
+        if (p == "color") return PropId::Color;
+        if (p == "content") return PropId::Content;
+        if (p == "clear") return PropId::Clear;
+        if (p == "clip") return PropId::Clip;
+        if (p == "clip-path") return PropId::ClipPath;
+        if (p == "column-gap") return PropId::ColumnGap;
+        if (p == "column-count") return PropId::ColumnCount;
+        if (p == "columns") return PropId::Columns;
+        if (p == "contain") return PropId::Contain;
+        if (p == "counter-reset") return PropId::CounterReset;
+        if (p == "counter-increment") return PropId::CounterIncrement;
+        return PropId::Unknown;
+    case 'd':
+        if (p == "display") return PropId::Display;
+        if (p == "direction") return PropId::Direction;
+        return PropId::Unknown;
+    case 'f':
+        if (p == "font-size") return PropId::FontSize;
+        if (p == "font-weight") return PropId::FontWeight;
+        if (p == "font-family") return PropId::FontFamily;
+        if (p == "font-style") return PropId::FontStyle;
+        if (p == "font") return PropId::Font;
+        if (p == "flex") return PropId::Flex;
+        if (p == "flex-direction") return PropId::FlexDirection;
+        if (p == "flex-wrap") return PropId::FlexWrap;
+        if (p == "flex-flow") return PropId::FlexFlow;
+        if (p == "flex-grow") return PropId::FlexGrow;
+        if (p == "flex-shrink") return PropId::FlexShrink;
+        if (p == "flex-basis") return PropId::FlexBasis;
+        if (p == "float") return PropId::Float;
+        if (p == "fill") return PropId::Fill;
+        if (p == "filter") return PropId::Filter;
+        return PropId::Unknown;
+    case 'g':
+        if (p == "gap") return PropId::Gap;
+        if (p == "grid-template-columns") return PropId::GridTemplateColumns;
+        if (p == "grid-template-rows") return PropId::GridTemplateRows;
+        if (p == "grid-template-areas") return PropId::GridTemplateAreas;
+        if (p == "grid-column") return PropId::GridColumn;
+        if (p == "grid-column-start") return PropId::GridColumnStart;
+        if (p == "grid-column-end") return PropId::GridColumnEnd;
+        if (p == "grid-row") return PropId::GridRow;
+        if (p == "grid-row-start") return PropId::GridRowStart;
+        if (p == "grid-row-end") return PropId::GridRowEnd;
+        if (p == "grid-area") return PropId::GridArea;
+        if (p == "grid-auto-flow") return PropId::GridAutoFlow;
+        if (p == "grid-auto-columns") return PropId::GridAutoColumns;
+        if (p == "grid-gap") return PropId::GridGap;
+        if (p == "grid-row-gap") return PropId::GridRowGap;
+        if (p == "grid-column-gap") return PropId::GridColumnGap;
+        return PropId::Unknown;
+    case 'h':
+        if (p == "height") return PropId::Height;
+        return PropId::Unknown;
+    case 'i':
+        if (p == "inset") return PropId::Inset;
+        if (p == "inset-inline") return PropId::InsetInline;
+        if (p == "inset-block") return PropId::InsetBlock;
+        if (p == "inset-block-start") return PropId::InsetBlockStart;
+        if (p == "inset-block-end") return PropId::InsetBlockEnd;
+        if (p == "inset-inline-start") return PropId::InsetInlineStart;
+        if (p == "inset-inline-end") return PropId::InsetInlineEnd;
+        if (p == "inline-size") return PropId::InlineSize;
+        if (p == "isolation") return PropId::Isolation;
+        return PropId::Unknown;
+    case 'j':
+        if (p == "justify-content") return PropId::JustifyContent;
+        if (p == "justify-items") return PropId::JustifyItems;
+        if (p == "justify-self") return PropId::JustifySelf;
+        return PropId::Unknown;
+    case 'l':
+        if (p == "left") return PropId::Left;
+        if (p == "line-height") return PropId::LineHeight;
+        if (p == "letter-spacing") return PropId::LetterSpacing;
+        if (p == "list-style") return PropId::ListStyle;
+        if (p == "list-style-type") return PropId::ListStyleType;
+        if (p == "line-clamp") return PropId::LineClamp;
+        return PropId::Unknown;
+    case 'm':
+        if (p == "margin") return PropId::Margin;
+        if (p == "margin-top") return PropId::MarginTop;
+        if (p == "margin-right") return PropId::MarginRight;
+        if (p == "margin-bottom") return PropId::MarginBottom;
+        if (p == "margin-left") return PropId::MarginLeft;
+        if (p == "margin-inline") return PropId::MarginInline;
+        if (p == "margin-block") return PropId::MarginBlock;
+        if (p == "margin-block-start") return PropId::MarginBlockStart;
+        if (p == "margin-block-end") return PropId::MarginBlockEnd;
+        if (p == "margin-inline-start") return PropId::MarginInlineStart;
+        if (p == "margin-inline-end") return PropId::MarginInlineEnd;
+        if (p == "max-width") return PropId::MaxWidth;
+        if (p == "min-width") return PropId::MinWidth;
+        if (p == "max-height") return PropId::MaxHeight;
+        if (p == "min-height") return PropId::MinHeight;
+        if (p == "max-inline-size") return PropId::MaxInlineSize;
+        if (p == "min-inline-size") return PropId::MinInlineSize;
+        if (p == "max-block-size") return PropId::MaxBlockSize;
+        if (p == "min-block-size") return PropId::MinBlockSize;
+        if (p == "mix-blend-mode") return PropId::MixBlendMode;
+        return PropId::Unknown;
+    case 'o':
+        if (p == "opacity") return PropId::Opacity;
+        if (p == "overflow") return PropId::Overflow;
+        if (p == "overflow-x") return PropId::OverflowX;
+        if (p == "overflow-y") return PropId::OverflowY;
+        if (p == "overflow-wrap") return PropId::OverflowWrap;
+        if (p == "outline") return PropId::Outline;
+        if (p == "outline-width") return PropId::OutlineWidth;
+        if (p == "outline-style") return PropId::OutlineStyle;
+        if (p == "outline-color") return PropId::OutlineColor;
+        if (p == "outline-offset") return PropId::OutlineOffset;
+        if (p == "object-fit") return PropId::ObjectFit;
+        if (p == "order") return PropId::Order;
+        return PropId::Unknown;
+    case 'p':
+        if (p == "padding") return PropId::Padding;
+        if (p == "padding-top") return PropId::PaddingTop;
+        if (p == "padding-right") return PropId::PaddingRight;
+        if (p == "padding-bottom") return PropId::PaddingBottom;
+        if (p == "padding-left") return PropId::PaddingLeft;
+        if (p == "padding-inline") return PropId::PaddingInline;
+        if (p == "padding-block") return PropId::PaddingBlock;
+        if (p == "padding-block-start") return PropId::PaddingBlockStart;
+        if (p == "padding-block-end") return PropId::PaddingBlockEnd;
+        if (p == "padding-inline-start") return PropId::PaddingInlineStart;
+        if (p == "padding-inline-end") return PropId::PaddingInlineEnd;
+        if (p == "position") return PropId::Position;
+        if (p == "pointer-events") return PropId::PointerEvents;
+        if (p == "place-items") return PropId::PlaceItems;
+        if (p == "place-content") return PropId::PlaceContent;
+        if (p == "place-self") return PropId::PlaceSelf;
+        return PropId::Unknown;
+    case 'r':
+        if (p == "right") return PropId::Right;
+        if (p == "row-gap") return PropId::RowGap;
+        return PropId::Unknown;
+    case 't':
+        if (p == "top") return PropId::Top;
+        if (p == "text-align") return PropId::TextAlign;
+        if (p == "text-decoration") return PropId::TextDecoration;
+        if (p == "text-decoration-line") return PropId::TextDecorationLine;
+        if (p == "text-transform") return PropId::TextTransform;
+        if (p == "text-overflow") return PropId::TextOverflow;
+        if (p == "text-indent") return PropId::TextIndent;
+        if (p == "transform") return PropId::Transform;
+        if (p == "transform-origin") return PropId::TransformOrigin;
+        if (p == "transition") return PropId::Transition;
+        if (p == "transition-duration") return PropId::TransitionDuration;
+        if (p == "transition-property") return PropId::TransitionProperty;
+        return PropId::Unknown;
+    case 'v':
+        if (p == "visibility") return PropId::Visibility;
+        if (p == "vertical-align") return PropId::VerticalAlign;
+        return PropId::Unknown;
+    case 'w':
+        if (p == "width") return PropId::Width;
+        if (p == "white-space") return PropId::WhiteSpace;
+        if (p == "word-break") return PropId::WordBreak;
+        if (p == "word-wrap") return PropId::WordWrap;
+        if (p == "writing-mode") return PropId::WritingMode;
+        if (p == "will-change") return PropId::WillChange;
+        return PropId::Unknown;
+    case 'z':
+        if (p == "z-index") return PropId::ZIndex;
+        return PropId::Unknown;
+    default:
+        return PropId::Unknown;
+    }
+}
+
 std::vector<Declaration> parse_inline_style(std::string_view decls) {
     std::vector<Declaration> out;
     size_t i = 0, n = decls.size();
@@ -1574,9 +1923,13 @@ std::vector<Declaration> parse_inline_style(std::string_view decls) {
         i = (semi < n) ? (semi + 1) : n;
         size_t colon = item.find(':');
         if (colon == std::string_view::npos) continue;
-        std::string prop = trim(item.substr(0, colon));
-        if (!(prop.size() >= 2 && prop[0] == '-' && prop[1] == '-'))
-            prop = ascii_lower(prop);
+        std::string_view raw_prop = trim_view(item.substr(0, colon));
+        std::string prop;
+        if (raw_prop.size() >= 2 && raw_prop[0] == '-' && raw_prop[1] == '-') {
+            prop.assign(raw_prop.data(), raw_prop.size());
+        } else {
+            prop = ascii_lower(raw_prop);
+        }
         std::string_view val = trim_view(item.substr(colon + 1));
         bool imp = false;
         if (val.size() >= 10) {
@@ -1586,19 +1939,27 @@ std::vector<Declaration> parse_inline_style(std::string_view decls) {
                 val = trim_view(val.substr(0, val.size() - 10));
             }
         }
-        if (!prop.empty() && !val.empty())
-            out.push_back({std::move(prop), std::string(val), imp});
+        if (!prop.empty() && !val.empty()) {
+            PropId pid = lookup_prop_id(prop);
+            out.push_back({std::move(prop), std::string(val), imp, pid});
+        }
     }
     return out;
 }
 
 Stylesheet parse_css(std::string_view css, const MediaEnv& env) {
     Stylesheet sheet;
-    std::string clean = strip_comments(css);
+    sheet.sheet_id = g_next_sheet_id.fetch_add(1, std::memory_order_relaxed);
+    std::string clean_buf;
+    std::string_view clean_view = css;
+    if (css.find("/*") != std::string_view::npos) {
+        clean_buf = strip_comments(css);
+        clean_view = clean_buf;
+    }
     uint32_t order = 0;
     uint32_t anon_layer_id = 0;
     std::vector<ScopeCondition> scopes;
-    parse_rules_into(clean, sheet, order, env, 0, {}, anon_layer_id, scopes);
+    parse_rules_into(clean_view, sheet, order, env, 0, {}, anon_layer_id, scopes);
     return sheet;
 }
 
@@ -1625,7 +1986,22 @@ bool matches_selector_in_shadow(const Node* node, const ComplexSelector& sel, co
 bool matches_selector_scoped(const Node* node, const ComplexSelector& sel, const Node* scope_root,
                              const Node* shadow_host, PseudoElement pe, std::string_view doc_hash) {
     if (sel.parts.empty()) return false;
-    return match_from(node, sel, sel.parts.size() - 1, pe, shadow_host, doc_hash, nullptr, scope_root);
+    return match_from(node, sel, sel.parts.size() - 1, pe, shadow_host, doc_hash, nullptr, scope_root, nullptr);
+}
+
+bool matches_rightmost_simple(const Node* node, const ComplexSelector& sel,
+                              PseudoElement pe, const Node* shadow_host,
+                              std::string_view doc_hash, const SiblingInfo* sib) {
+    if (sel.parts.empty()) return false;
+    return match_simple(node, sel.parts.back(), pe, shadow_host, doc_hash, nullptr, nullptr, sib);
+}
+
+bool matches_selector_ex(const Node* node, const ComplexSelector& sel,
+                         const Node* scope_root, const Node* shadow_host,
+                         PseudoElement pe, std::string_view doc_hash,
+                         const SiblingInfo* sib) {
+    if (sel.parts.empty()) return false;
+    return match_from(node, sel, sel.parts.size() - 1, pe, shadow_host, doc_hash, nullptr, scope_root, sib);
 }
 
 bool matches_rule_scopes(const Node* node, const std::vector<ScopeCondition>& scopes,
@@ -1755,7 +2131,16 @@ std::vector<Node*> query_selector_all(Node* root, std::string_view selector) {
     std::string_view s = trim_view(selector);
     if (s.empty()) return out;
     if (s[0] == '#' && is_plain_ident(s.substr(1))) {
-        qsa_id_rec(root, s.substr(1), out);
+        std::string_view id = s.substr(1);
+        if (root->owner_doc && root == root->owner_doc->root.get()) {
+            Node* first = root->owner_doc->get_element_by_id(id);
+            if (!first) return out;
+            if (root->owner_doc->is_unique_id(id)) {
+                out.push_back(first);
+                return out;
+            }
+        }
+        qsa_id_rec(root, id, out);
         return out;
     }
     if (s[0] == '.' && is_plain_ident(s.substr(1))) {

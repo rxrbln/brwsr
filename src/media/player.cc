@@ -4,12 +4,19 @@
 
 #include "media/player.h"
 
+#include "core/memory_profile.h"
+#include "core/thread_pool.h"
 #include "media/media.h"
 
 #include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <time.h>
+
+#ifndef BRWSR_KRNL
+#include <condition_variable>
+#include <mutex>
+#endif
 
 namespace brwsr {
 
@@ -21,37 +28,461 @@ int64_t mono_ms() {
     return static_cast<int64_t>(ts.tv_sec) * 1000 + static_cast<int64_t>(ts.tv_nsec / 1000000);
 }
 
-constexpr size_t  kMaxCachedVideoFrames   = 600;
-constexpr size_t  kEagerLoadVideoFrames   = 16;
 constexpr int64_t kEagerLoadVideoMs       = 80;
-constexpr size_t  kEagerAppendVideoFrames = 8;
 constexpr int64_t kEagerAppendVideoMs     = 50;
-constexpr size_t  kTickDecodeVideoFrames  = 8;
 constexpr int64_t kTickDecodeVideoMs      = 25;
-constexpr size_t  kSeekDecodeVideoFrames  = 16;
 constexpr int64_t kSeekDecodeVideoMs      = 60;
-constexpr size_t  kLazyAudioRawThreshold  = 2u << 20;
+constexpr int64_t kEagerAudioDecodeMs     = 30;
+constexpr int64_t kAsyncAudioChunkMs      = 16;
+constexpr int64_t kSyncAudioRescueMs      = 6;
+
+struct AudioWindowPolicy {
+    size_t target_ahead_frames;
+    size_t low_water_frames;
+    size_t critical_frames;
+    size_t eager_frames;
+    size_t bg_chunk_frames;
+};
+
+AudioWindowPolicy audio_window_policy(uint32_t rate) {
+    const auto prof = active_memory_profile();
+    const uint32_t r = rate ? rate : 48000u;
+    if (prof.tier == DeviceTier::WatchULV) {
+        return {
+            static_cast<size_t>(r) * 2u,       // 2.0s max ahead (~768 KB)
+            static_cast<size_t>(r),            // 1.0s low-water trigger
+            static_cast<size_t>(r) / 6u,       // 0.16s sync rescue
+            static_cast<size_t>(r) / 2u,       // 0.5s initial eager decode
+            static_cast<size_t>(r) / 2u,       // 0.5s per background batch
+        };
+    }
+    return {
+        static_cast<size_t>(r) * 3u,           // 3.0s max ahead (~1.15 MB)
+        static_cast<size_t>(r) * 3u / 2u,      // 1.5s low-water trigger
+        static_cast<size_t>(r) / 5u,           // 0.2s sync rescue
+        static_cast<size_t>(r) * 3u / 4u,      // 0.75s initial eager decode
+        static_cast<size_t>(r) * 3u / 4u,      // 0.75s per background batch
+    };
+}
+
+// Helper: step an open MediaPipeline's audio decoder for up to max_frames or max_ms,
+// resampling chunks to (dst_rate, dst_ch) and splicing cleanly past skip_before_us / skip_packets.
+struct AudioStepResult {
+    std::vector<float> pcm;
+    size_t frames = 0;
+    int64_t end_us = 0;
+    int64_t last_pkt_pts_us = -1;
+    size_t packets = 0;
+    double max_duration = 0.0;
+    bool eof = false;
+};
+
+void step_audio_pipeline(media::MediaPipeline& pipe,
+                         uint32_t dst_rate, uint32_t dst_ch,
+                         size_t max_frames, int64_t max_ms,
+                         int64_t resume_from_us,
+                         int64_t skip_up_to_pkt_pts_us,
+                         bool trim_overlap,
+                         size_t skip_nop_packets,
+                         AudioStepResult& res) {
+    res = AudioStepResult{};
+    res.end_us = resume_from_us;
+    res.last_pkt_pts_us = skip_up_to_pkt_pts_us;
+    if (!pipe.is_open() || !pipe.has_audio_decoder() || max_frames == 0) {
+        res.eof = true;
+        return;
+    }
+
+    const int64_t t0 = mono_ms();
+    media::AudioFrame chunk;
+    media::AudioFrame conv;
+    bool got_a = false;
+    size_t skipped_nop = 0;
+    int64_t cur_us = resume_from_us;
+
+    while (res.frames < max_frames) {
+        if (res.frames > 0 && max_ms > 0 && (mono_ms() - t0) >= max_ms) break;
+        if (!pipe.step(&chunk, &got_a, nullptr, nullptr)) {
+            res.eof = true;
+            break;
+        }
+        if (!got_a || !chunk.valid()) continue;
+
+        const bool has_pts = (chunk.pts_us != media::kNoPts);
+        if (!has_pts && skipped_nop < skip_nop_packets) {
+            ++skipped_nop;
+            continue;
+        }
+        if (trim_overlap && has_pts && skip_up_to_pkt_pts_us >= 0 && chunk.pts_us <= skip_up_to_pkt_pts_us) {
+            continue; // Already decoded packet before MSE append/resume
+        }
+        ++res.packets;
+
+        const media::AudioFrame* src_af = &chunk;
+        if (chunk.sample_rate != dst_rate || chunk.channels != dst_ch) {
+            media::AudioResampler::convert(chunk, dst_rate, dst_ch, 1.0f, conv);
+            if (!conv.valid()) continue;
+            src_af = &conv;
+        }
+
+        const int64_t chunk_dur_us = (dst_rate > 0)
+            ? static_cast<int64_t>((static_cast<uint64_t>(src_af->frames) * 1000000ULL) / dst_rate)
+            : 0;
+        const int64_t chunk_pts_us = has_pts ? chunk.pts_us : cur_us;
+        const int64_t chunk_end_us = chunk_pts_us + chunk_dur_us;
+
+        size_t start_frame = 0;
+        if (trim_overlap && has_pts && resume_from_us > 0) {
+            if (chunk_pts_us < resume_from_us && chunk_end_us > resume_from_us) {
+                int64_t ov_us = resume_from_us - chunk_pts_us;
+                size_t ov_frames = static_cast<size_t>((static_cast<uint64_t>(ov_us) * dst_rate) / 1000000ULL);
+                if (ov_frames < src_af->frames) start_frame = ov_frames;
+            }
+            trim_overlap = false;
+        }
+
+        const size_t take_frames = static_cast<size_t>(src_af->frames) - start_frame;
+        if (take_frames == 0) continue;
+        const size_t sample_off = start_frame * dst_ch;
+        const size_t sample_cnt = take_frames * dst_ch;
+        if (sample_off + sample_cnt > src_af->samples.size()) continue;
+
+        res.pcm.insert(res.pcm.end(),
+                       src_af->samples.data() + sample_off,
+                       src_af->samples.data() + sample_off + sample_cnt);
+        res.frames += take_frames;
+        cur_us = std::max(cur_us, chunk_end_us);
+        res.end_us = cur_us;
+        if (has_pts) res.last_pkt_pts_us = chunk.pts_us;
+        double end_sec = static_cast<double>(cur_us) * 1e-6;
+        if (end_sec > res.max_duration) res.max_duration = end_sec;
+    }
+}
 
 } // namespace
 
-MediaElementPlayer::MediaElementPlayer() = default;
-MediaElementPlayer::~MediaElementPlayer() = default;
+struct MediaElementPlayer::AsyncAudioState {
+#ifndef BRWSR_KRNL
+    std::mutex mu;
+    std::condition_variable cv;
+#endif
+    bool in_flight = false;
+    uint64_t generation = 0;
+    uint64_t result_gen = 0;
+    bool has_result = false;
+    AudioStepResult result;
+    std::unique_ptr<media::MediaPipeline> pipe;
+};
+
+MediaElementPlayer::MediaElementPlayer()
+    : _audio_async(std::make_shared<AsyncAudioState>()) {}
+
+MediaElementPlayer::~MediaElementPlayer() {
+    wait_audio_worker();
+}
+
+void MediaElementPlayer::wait_audio_worker() {
+    if (!_audio_async) return;
+#ifndef BRWSR_KRNL
+    std::unique_lock<std::mutex> lk(_audio_async->mu);
+    ++_audio_async->generation;
+    _audio_async->cv.wait(lk, [&]() { return !_audio_async->in_flight; });
+    if (_audio_async->pipe && !_audio_pipe) {
+        _audio_pipe = std::move(_audio_async->pipe);
+    } else {
+        _audio_async->pipe.reset();
+    }
+    _audio_async->has_result = false;
+    _audio_async->result = AudioStepResult{};
+#else
+    ++_audio_async->generation;
+    _audio_async->has_result = false;
+    _audio_async->pipe.reset();
+#endif
+}
+
+void MediaElementPlayer::harvest_audio_worker() {
+    if (!_audio_async) return;
+    AudioStepResult harvested;
+    bool got = false;
+#ifndef BRWSR_KRNL
+    {
+        std::lock_guard<std::mutex> lk(_audio_async->mu);
+        if (_audio_async->in_flight || !_audio_async->has_result) return;
+        if (_audio_async->result_gen == _audio_async->generation) {
+            harvested = std::move(_audio_async->result);
+            if (_audio_async->pipe) _audio_pipe = std::move(_audio_async->pipe);
+            got = true;
+        } else {
+            _audio_async->pipe.reset();
+        }
+        _audio_async->has_result = false;
+        _audio_async->result = AudioStepResult{};
+    }
+#else
+    if (!_audio_async->has_result) return;
+    if (_audio_async->result_gen == _audio_async->generation) {
+        harvested = std::move(_audio_async->result);
+        if (_audio_async->pipe) _audio_pipe = std::move(_audio_async->pipe);
+        got = true;
+    }
+    _audio_async->has_result = false;
+    _audio_async->result = AudioStepResult{};
+#endif
+    if (!got) return;
+    if (!harvested.pcm.empty()) {
+        _audio_pcm.insert(_audio_pcm.end(), harvested.pcm.begin(), harvested.pcm.end());
+        _audio_decoded_end_us = std::max(_audio_decoded_end_us, harvested.end_us);
+        if (harvested.last_pkt_pts_us >= 0) _audio_last_pkt_pts_us = harvested.last_pkt_pts_us;
+        _audio_packets_decoded += harvested.packets;
+        const size_t end_frame = _audio_base_frame + buffered_audio_frames();
+        if (end_frame > _audio_decoded_total_frames) _audio_decoded_total_frames = end_frame;
+        if (harvested.max_duration > duration) duration = harvested.max_duration;
+    }
+    if (harvested.eof) {
+        _audio_eof = true;
+        double adur = static_cast<double>(_audio_base_frame + buffered_audio_frames()) /
+                      static_cast<double>(std::max<uint32_t>(1u, _audio_rate));
+        if (adur > duration) duration = adur;
+    }
+}
+
+const std::vector<uint8_t>& MediaElementPlayer::active_audio_buf() const {
+    return !_audio_raw.empty() ? _audio_raw : _raw;
+}
+
+bool MediaElementPlayer::open_audio_pipe_locked(std::unique_ptr<media::MediaPipeline>& pipe,
+                                                const std::vector<uint8_t>& buf, int64_t seek_us_pos) {
+    if (buf.empty()) return false;
+    pipe = std::make_unique<media::MediaPipeline>();
+    if (!pipe->open(buf.data(), buf.size())) {
+        pipe.reset();
+        return false;
+    }
+    double d = static_cast<double>(pipe->duration_us()) * 1e-6;
+    if (d > duration) duration = d;
+    if (!pipe->has_audio_decoder()) {
+        pipe.reset();
+        return false;
+    }
+    pipe->seek_us(std::max<int64_t>(0, seek_us_pos));
+    return true;
+}
+
+void MediaElementPlayer::discard_consumed_audio() {
+    if (_audio_ch == 0 || _audio_pcm.empty()) return;
+    if (_audio_cursor_frame <= _audio_base_frame) return;
+    const size_t buffered = _audio_pcm.size() / _audio_ch;
+    const size_t consumed = std::min(buffered, _audio_cursor_frame - _audio_base_frame);
+    if (consumed == 0) return;
+    _audio_pcm.erase(_audio_pcm.begin(),
+                     _audio_pcm.begin() + static_cast<ptrdiff_t>(consumed * _audio_ch));
+    _audio_base_frame += consumed;
+}
+
+void MediaElementPlayer::reset_audio_stream(double seek_sec) {
+    wait_audio_worker();
+    _audio_pcm.clear();
+    _audio_pipe.reset();
+    _audio_pipe_data = nullptr;
+    _audio_pipe_size = 0;
+    _audio_eof = false;
+    _audio_buf_dirty = true;
+    const double clamped = std::max(0.0, seek_sec);
+    _audio_base_frame = static_cast<size_t>(clamped * static_cast<double>(_audio_rate));
+    _audio_cursor_frame = _audio_base_frame;
+    _audio_decoded_end_us = static_cast<int64_t>(clamped * 1e6);
+    _audio_last_pkt_pts_us = -1;
+    _audio_packets_decoded = 0;
+}
+
+size_t MediaElementPlayer::step_audio_sync(size_t target_ahead_frames, int64_t max_ms) {
+    harvest_audio_worker();
+    const std::vector<uint8_t>& abuf = active_audio_buf();
+    if (abuf.empty()) return 0;
+
+    // If a background worker currently owns _audio_pipe, don't duplicate decode synchronously unless needed.
+#ifndef BRWSR_KRNL
+    if (_audio_async) {
+        std::lock_guard<std::mutex> lk(_audio_async->mu);
+        if (_audio_async->in_flight) return 0;
+    }
+#endif
+
+    const size_t end_frame = _audio_base_frame + buffered_audio_frames();
+    const size_t buffered_ahead = (end_frame > _audio_cursor_frame) ? (end_frame - _audio_cursor_frame) : 0;
+    if (buffered_ahead >= target_ahead_frames) return 0;
+    if (_audio_eof && !_audio_buf_dirty) return 0;
+
+    bool reopened = false;
+    const bool pipe_fresh = _audio_pipe && !_audio_buf_dirty &&
+                            _audio_pipe_data == abuf.data() && _audio_pipe_size == abuf.size();
+    if (!pipe_fresh) {
+        const int64_t resume_us = _audio_decoded_end_us;
+        if (!open_audio_pipe_locked(_audio_pipe, abuf, resume_us)) {
+            _audio_pipe.reset();
+            _audio_pipe_data = nullptr;
+            _audio_pipe_size = 0;
+            _audio_buf_dirty = false;
+            _audio_eof = true;
+            return 0;
+        }
+        _audio_pipe_data = abuf.data();
+        _audio_pipe_size = abuf.size();
+        _audio_buf_dirty = false;
+        _audio_eof = false;
+        _audio_has_track = true;
+        reopened = true;
+    }
+
+    const size_t need_frames = target_ahead_frames - buffered_ahead;
+    AudioStepResult res;
+    step_audio_pipeline(*_audio_pipe, _audio_rate, _audio_ch, need_frames, max_ms,
+                        _audio_decoded_end_us,
+                        reopened ? _audio_last_pkt_pts_us : -1,
+                        reopened && (_audio_decoded_end_us > 0 || _audio_last_pkt_pts_us >= 0),
+                        reopened ? _audio_packets_decoded : 0u,
+                        res);
+
+    if (!res.pcm.empty()) {
+        _audio_pcm.insert(_audio_pcm.end(), res.pcm.begin(), res.pcm.end());
+        _audio_decoded_end_us = std::max(_audio_decoded_end_us, res.end_us);
+        if (res.last_pkt_pts_us >= 0) _audio_last_pkt_pts_us = res.last_pkt_pts_us;
+        _audio_packets_decoded += res.packets;
+        const size_t new_end = _audio_base_frame + buffered_audio_frames();
+        if (new_end > _audio_decoded_total_frames) _audio_decoded_total_frames = new_end;
+        if (res.max_duration > duration) duration = res.max_duration;
+    }
+    if (res.eof) {
+        _audio_eof = true;
+        double adur = static_cast<double>(_audio_base_frame + buffered_audio_frames()) /
+                      static_cast<double>(std::max<uint32_t>(1u, _audio_rate));
+        if (adur > duration) duration = adur;
+    }
+    return res.frames;
+}
+
+void MediaElementPlayer::kick_audio_prefetch_if_needed() {
+    harvest_audio_worker();
+    const std::vector<uint8_t>& abuf = active_audio_buf();
+    if (abuf.empty() || !_audio_async) return;
+    if (_audio_eof && !_audio_buf_dirty) return;
+
+    const auto pol = audio_window_policy(_audio_rate);
+    const size_t end_frame = _audio_base_frame + buffered_audio_frames();
+    const size_t ahead = (end_frame > _audio_cursor_frame) ? (end_frame - _audio_cursor_frame) : 0;
+    if (ahead >= pol.low_water_frames) return;
+
+    uint64_t gen = 0;
+#ifndef BRWSR_KRNL
+    {
+        std::lock_guard<std::mutex> lk(_audio_async->mu);
+        if (_audio_async->in_flight) return;
+        gen = _audio_async->generation;
+    }
+#else
+    gen = _audio_async->generation;
+#endif
+
+    // Ensure _audio_pipe is open on the current buffer before handing ownership to the worker.
+    bool reopened = false;
+    const bool pipe_fresh = _audio_pipe && !_audio_buf_dirty &&
+                            _audio_pipe_data == abuf.data() && _audio_pipe_size == abuf.size();
+    if (!pipe_fresh) {
+        if (!open_audio_pipe_locked(_audio_pipe, abuf, _audio_decoded_end_us)) {
+            _audio_pipe.reset();
+            _audio_pipe_data = nullptr;
+            _audio_pipe_size = 0;
+            _audio_buf_dirty = false;
+            _audio_eof = true;
+            return;
+        }
+        _audio_pipe_data = abuf.data();
+        _audio_pipe_size = abuf.size();
+        _audio_buf_dirty = false;
+        _audio_eof = false;
+        _audio_has_track = true;
+        reopened = true;
+    }
+
+    const size_t want_frames = std::min(pol.bg_chunk_frames,
+                                        (pol.target_ahead_frames > ahead) ? (pol.target_ahead_frames - ahead) : pol.bg_chunk_frames);
+    const uint32_t rate = _audio_rate;
+    const uint32_t ch = _audio_ch;
+    const int64_t resume_us = _audio_decoded_end_us;
+    const int64_t last_pts = reopened ? _audio_last_pkt_pts_us : -1;
+    const bool trim_ov = reopened && (resume_us > 0 || last_pts >= 0);
+    const size_t skip_nop = reopened ? _audio_packets_decoded : 0u;
+    std::shared_ptr<AsyncAudioState> state = _audio_async;
+
+#ifndef BRWSR_KRNL
+    {
+        std::lock_guard<std::mutex> lk(state->mu);
+        state->in_flight = true;
+        state->pipe = std::move(_audio_pipe);
+    }
+#else
+    state->in_flight = true;
+    state->pipe = std::move(_audio_pipe);
+#endif
+
+    global_thread_pool().submit([state, gen, rate, ch, want_frames, resume_us, last_pts, trim_ov, skip_nop]() {
+        AudioStepResult res;
+        if (state->pipe) {
+            step_audio_pipeline(*state->pipe, rate, ch, want_frames, kAsyncAudioChunkMs,
+                                resume_us, last_pts, trim_ov, skip_nop, res);
+        } else {
+            res.eof = true;
+        }
+#ifndef BRWSR_KRNL
+        {
+            std::lock_guard<std::mutex> lk(state->mu);
+            state->result = std::move(res);
+            state->result_gen = gen;
+            state->has_result = true;
+            state->in_flight = false;
+        }
+        state->cv.notify_all();
+#else
+        state->result = std::move(res);
+        state->result_gen = gen;
+        state->has_result = true;
+        state->in_flight = false;
+#endif
+    });
+
+#ifdef BRWSR_KRNL
+    harvest_audio_worker();
+#endif
+}
 
 void MediaElementPlayer::clear() {
+    wait_audio_worker();
     _raw.clear();
     _audio_raw.clear();
     _video_raw.clear();
     _audio_pcm.clear();
+    _audio_base_frame = 0;
     _audio_cursor_frame = 0;
+    _audio_decoded_total_frames = 0;
+    _audio_decoded_end_us = 0;
+    _audio_last_pkt_pts_us = -1;
+    _audio_packets_decoded = 0;
+    _audio_pipe.reset();
+    _audio_pipe_data = nullptr;
+    _audio_pipe_size = 0;
+    _audio_eof = false;
+    _audio_buf_dirty = false;
+    _audio_has_track = false;
     _video_frames.clear();
-    _last_video_idx = -1;
+    _video_window_bytes = 0;
+    _last_presented_pts = -1.0;
     _timeupdate_accum = 0.0;
     _video_pipe.reset();
     _video_pipe_data = nullptr;
     _video_pipe_size = 0;
     _video_eof = false;
     _video_buf_dirty = false;
-    _audio_dirty = false;
     current_time = 0.0;
     duration = 0.0;
     ready_state = 0;
@@ -74,6 +505,7 @@ bool MediaElementPlayer::probe_metadata(const std::vector<uint8_t>& buf, bool wa
     if (!pipe.open(buf.data(), buf.size())) return false;
     double d = static_cast<double>(pipe.duration_us()) * 1e-6;
     if (d > duration) duration = d;
+    if (pipe.has_audio_decoder()) _audio_has_track = true;
     if (want_video) {
         if (const auto* vs = pipe.video_stream()) {
             if (vs->width > 0) video_width = vs->width;
@@ -88,18 +520,30 @@ bool MediaElementPlayer::append_bytes(const uint8_t* data, size_t len, Node* tar
     const bool is_audio_mime = (mime_hint.find("audio/") != std::string_view::npos);
     const bool is_video_mime = (mime_hint.find("video/") != std::string_view::npos);
     const double saved_t = current_time;
+    const auto apol = audio_window_policy(_audio_rate);
+    const auto vprof = active_memory_profile();
+    const size_t init_vframes = std::max<size_t>(2u, vprof.video_window_frames);
     bool ok = false;
 
     if (is_audio_mime && !is_video_mime) {
+        // Synchronize with any in-flight background audio worker before mutating _audio_raw,
+        // WITHOUT clearing _audio_pcm or re-decoding from byte 0!
+        wait_audio_worker();
+        harvest_audio_worker();
         _audio_raw.insert(_audio_raw.end(), data, data + len);
-        // Never touch or re-decode _video_frames when only the audio MSE buffer grows.
-        if (paused && !_audio_pcm.empty() && _audio_raw.size() > kLazyAudioRawThreshold) {
-            _audio_dirty = true;
-            ok = probe_metadata(_audio_raw, false) || (ready_state > 0);
+        _audio_pipe.reset();
+        _audio_pipe_data = nullptr;
+        _audio_pipe_size = 0;
+        _audio_buf_dirty = true;
+        _audio_eof = false;
+
+        const size_t end_frame = _audio_base_frame + buffered_audio_frames();
+        const size_t ahead = (end_frame > _audio_cursor_frame) ? (end_frame - _audio_cursor_frame) : 0;
+        if (ahead < apol.eager_frames) {
+            size_t got = step_audio_sync(apol.eager_frames, kEagerAudioDecodeMs);
+            ok = (got > 0) || probe_metadata(_audio_raw, false) || (ready_state > 0);
         } else {
-            _audio_pcm.clear();
-            _audio_dirty = false;
-            ok = decode_track_buffer(_audio_raw, true, false, 0, 0, false);
+            ok = probe_metadata(_audio_raw, false) || (ready_state > 0);
         }
     } else if (is_video_mime && !is_audio_mime) {
         _video_raw.insert(_video_raw.end(), data, data + len);
@@ -108,36 +552,39 @@ bool MediaElementPlayer::append_bytes(const uint8_t* data, size_t len, Node* tar
         _video_pipe_size = 0;
         _video_eof = false;
         if (_video_frames.empty()) {
-            // Decode a small initial batch synchronously so the first video frame renders immediately.
             _video_buf_dirty = false;
-            ok = decode_track_buffer(_video_raw, false, true, kEagerAppendVideoFrames, kEagerAppendVideoMs, true);
+            ok = decode_video_initial(_video_raw, init_vframes, kEagerAppendVideoMs);
         } else {
-            // Already have decoded video frames: avoid O(N^2) synchronous H.264 re-decoding on
-            // every MSE segment append; update container metadata now and decode further frames lazily.
             _video_buf_dirty = true;
             ok = probe_metadata(_video_raw, true) || (ready_state > 0);
         }
     } else {
+        wait_audio_worker();
+        harvest_audio_worker();
         _raw.insert(_raw.end(), data, data + len);
+        _audio_pipe.reset();
+        _audio_pipe_data = nullptr;
+        _audio_pipe_size = 0;
+        _audio_buf_dirty = true;
+        _audio_eof = false;
         _video_pipe.reset();
         _video_pipe_data = nullptr;
         _video_pipe_size = 0;
         _video_eof = false;
+
         if (_video_frames.empty()) {
-            _audio_pcm.clear();
-            _audio_dirty = false;
             _video_buf_dirty = false;
-            ok = decode_track_buffer(_raw, true, true, kEagerAppendVideoFrames, kEagerAppendVideoMs, true);
+            ok |= decode_video_initial(_raw, init_vframes, kEagerAppendVideoMs);
         } else {
             _video_buf_dirty = true;
-            if (paused && !_audio_pcm.empty() && _raw.size() > kLazyAudioRawThreshold) {
-                _audio_dirty = true;
-                ok = probe_metadata(_raw, true) || (ready_state > 0);
-            } else {
-                _audio_dirty = false;
-                ok = decode_track_buffer(_raw, true, false, 0, 0, false) || (ready_state > 0);
-            }
+            ok |= probe_metadata(_raw, true);
         }
+        const size_t end_frame = _audio_base_frame + buffered_audio_frames();
+        const size_t ahead = (end_frame > _audio_cursor_frame) ? (end_frame - _audio_cursor_frame) : 0;
+        if (ahead < apol.eager_frames) {
+            if (step_audio_sync(apol.eager_frames, kEagerAudioDecodeMs) > 0) ok = true;
+        }
+        ok = ok || (ready_state > 0);
     }
 
     if (!ok && ready_state == 0) {
@@ -154,90 +601,106 @@ bool MediaElementPlayer::append_bytes(const uint8_t* data, size_t len, Node* tar
     return true;
 }
 
-bool MediaElementPlayer::decode_track_buffer(const std::vector<uint8_t>& buf, bool want_audio, bool want_video,
-                                             size_t max_video_frames, int64_t max_video_ms, bool keep_video_pipe) {
+void MediaElementPlayer::evict_old_video_frames(double keep_time) {
+    if (_video_frames.size() <= 1u) return;
+    size_t best = 0;
+    for (size_t i = 0; i < _video_frames.size(); ++i) {
+        if (_video_frames[i].pts_sec <= keep_time + 1e-4) best = i;
+        else break;
+    }
+    while (best > 0 && _video_frames.size() > 1u) {
+        const size_t sz = _video_frames.front().byte_size;
+        _video_window_bytes = (_video_window_bytes >= sz) ? (_video_window_bytes - sz) : 0u;
+        _video_frames.pop_front();
+        --best;
+    }
+}
+
+bool MediaElementPlayer::decode_video_initial(const std::vector<uint8_t>& buf,
+                                              size_t max_video_frames, int64_t max_video_ms) {
     if (buf.empty()) return false;
     auto pipe = std::make_unique<media::MediaPipeline>();
     if (!pipe->open(buf.data(), buf.size())) return false;
 
     double d = static_cast<double>(pipe->duration_us()) * 1e-6;
     if (d > duration) duration = d;
+    if (pipe->has_audio_decoder()) _audio_has_track = true;
 
-    if (want_video) {
-        if (const auto* vs = pipe->video_stream()) {
-            if (vs->width > 0) video_width = vs->width;
-            if (vs->height > 0) video_height = vs->height;
-        }
+    if (const auto* vs = pipe->video_stream()) {
+        if (vs->width > 0) video_width = vs->width;
+        if (vs->height > 0) video_height = vs->height;
     }
 
     bool decoded_any = false;
-    if (want_audio && pipe->has_audio_decoder()) {
-        media::AudioFrame af;
-        if (pipe->decode_all_audio(af, 48000, 2, 1.0f) && af.valid()) {
-            _audio_rate = af.sample_rate;
-            _audio_ch = af.channels;
-            _audio_pcm = std::move(af.samples);
-            double adur = static_cast<double>(af.frames) / static_cast<double>(_audio_rate);
-            if (adur > duration) duration = adur;
-            decoded_any = true;
-        }
-    }
+    const auto prof = active_memory_profile();
+    const size_t win_frames = std::max<size_t>(2u, prof.video_window_frames);
+    const size_t win_bytes  = std::max<size_t>(2u * 1024u * 1024u, prof.video_window_bytes);
+    const size_t cap_frames = std::min(max_video_frames, win_frames);
 
-    if (want_video && pipe->has_video_decoder() && max_video_frames > 0) {
+    if (pipe->has_video_decoder() && cap_frames > 0) {
         pipe->seek_us(0);
         const int64_t t0 = mono_ms();
         size_t decoded_here = 0;
         bool hit_eof = false;
         media::VideoFrame vf;
         bool got_v = false;
-        while (_video_frames.size() < kMaxCachedVideoFrames && decoded_here < max_video_frames) {
+        while (_video_frames.size() < win_frames && decoded_here < cap_frames) {
+            if (!_video_frames.empty() && _video_window_bytes >= win_bytes) break;
             if (decoded_here >= 1 && max_video_ms > 0 && (mono_ms() - t0) >= max_video_ms) break;
             if (!pipe->step(nullptr, nullptr, &vf, &got_v)) {
                 hit_eof = true;
                 break;
             }
             if (!got_v || !vf.valid()) continue;
+
+            const size_t fbytes = vf.rgba.size();
+            auto img = std::make_shared<Image>();
+            img->width = static_cast<int>(vf.width);
+            img->height = static_cast<int>(vf.height);
+            img->rgba = std::move(vf.rgba);
+
             DecodedVideo dv;
             dv.pts_sec = (vf.pts_us != media::kNoPts) ? (static_cast<double>(vf.pts_us) * 1e-6)
                                                       : (static_cast<double>(_video_frames.size()) / 30.0);
             dv.w = vf.width;
             dv.h = vf.height;
-            dv.rgba = std::move(vf.rgba);
+            dv.byte_size = fbytes;
+            dv.image = std::move(img);
+
             if (video_width == 0) { video_width = dv.w; video_height = dv.h; }
             double end_t = dv.pts_sec + std::max(0.033, static_cast<double>(vf.duration_us) * 1e-6);
             if (end_t > duration) duration = end_t;
+            _video_window_bytes += dv.byte_size;
             _video_frames.push_back(std::move(dv));
             ++decoded_here;
             decoded_any = true;
         }
-        if (keep_video_pipe) {
-            _video_eof = hit_eof;
-            if (!hit_eof && _video_frames.size() < kMaxCachedVideoFrames) {
-                _video_pipe = std::move(pipe);
-                _video_pipe_data = buf.data();
-                _video_pipe_size = buf.size();
-            } else {
-                _video_pipe.reset();
-                _video_pipe_data = nullptr;
-                _video_pipe_size = 0;
-            }
+        _video_eof = hit_eof;
+        if (!hit_eof) {
+            _video_pipe = std::move(pipe);
+            _video_pipe_data = buf.data();
+            _video_pipe_size = buf.size();
+        } else {
+            _video_pipe.reset();
+            _video_pipe_data = nullptr;
+            _video_pipe_size = 0;
         }
     }
     return decoded_any || (pipe ? pipe->is_open() : true);
 }
 
-void MediaElementPlayer::decode_pending_audio_if_needed() {
-    if (!_audio_dirty) return;
-    _audio_dirty = false;
-    const std::vector<uint8_t>& abuf = !_audio_raw.empty() ? _audio_raw : _raw;
-    if (abuf.empty()) return;
-    _audio_pcm.clear();
-    decode_track_buffer(abuf, true, false, 0, 0, false);
-}
-
 void MediaElementPlayer::decode_more_video_if_needed(double target_time, size_t max_new_frames, int64_t max_ms) {
     const std::vector<uint8_t>& vbuf = !_video_raw.empty() ? _video_raw : _raw;
-    if (vbuf.empty() || max_new_frames == 0 || _video_frames.size() >= kMaxCachedVideoFrames) return;
+    if (vbuf.empty() || max_new_frames == 0) return;
+
+    evict_old_video_frames(target_time);
+
+    const auto prof = active_memory_profile();
+    const size_t win_frames = std::max<size_t>(2u, prof.video_window_frames);
+    const size_t win_bytes  = std::max<size_t>(2u * 1024u * 1024u, prof.video_window_bytes);
+
+    if (_video_frames.size() >= win_frames) return;
+    if (!_video_frames.empty() && _video_window_bytes >= win_bytes) return;
 
     const bool need_more = _video_frames.empty() || (target_time + 0.25 > _video_frames.back().pts_sec);
     if (!need_more) return;
@@ -277,10 +740,11 @@ void MediaElementPlayer::decode_more_video_if_needed(double target_time, size_t 
     const double last_pts = _video_frames.empty() ? -1.0 : _video_frames.back().pts_sec;
     size_t decoded_new = 0;
     size_t steps = 0;
-    const size_t max_steps = max_new_frames * 6;
+    const size_t max_steps = std::max<size_t>(max_new_frames * 6u, 24u);
     media::VideoFrame vf;
     bool got_v = false;
-    while (_video_frames.size() < kMaxCachedVideoFrames && decoded_new < max_new_frames && steps < max_steps) {
+    while (_video_frames.size() < win_frames && decoded_new < max_new_frames && steps < max_steps) {
+        if (!_video_frames.empty() && _video_window_bytes >= win_bytes) break;
         if (decoded_new >= 1 && max_ms > 0 && (mono_ms() - t0) >= max_ms) break;
         if (!_video_pipe->step(nullptr, nullptr, &vf, &got_v)) {
             _video_eof = true;
@@ -292,40 +756,74 @@ void MediaElementPlayer::decode_more_video_if_needed(double target_time, size_t 
         ++steps;
         if (!got_v || !vf.valid()) continue;
         double pts = (vf.pts_us != media::kNoPts) ? (static_cast<double>(vf.pts_us) * 1e-6)
-                                                  : (static_cast<double>(_video_frames.size()) / 30.0);
+                                                  : ((last_pts >= 0.0) ? (last_pts + 1.0 / 30.0) : 0.0);
         if (last_pts >= 0.0 && pts <= last_pts + 1e-4) continue;
+
+        const size_t fbytes = vf.rgba.size();
+        auto img = std::make_shared<Image>();
+        img->width = static_cast<int>(vf.width);
+        img->height = static_cast<int>(vf.height);
+        img->rgba = std::move(vf.rgba);
+
         DecodedVideo dv;
         dv.pts_sec = pts;
         dv.w = vf.width;
         dv.h = vf.height;
-        dv.rgba = std::move(vf.rgba);
+        dv.byte_size = fbytes;
+        dv.image = std::move(img);
+
         if (video_width == 0) { video_width = dv.w; video_height = dv.h; }
         double end_t = dv.pts_sec + std::max(0.033, static_cast<double>(vf.duration_us) * 1e-6);
         if (end_t > duration) duration = end_t;
+        _video_window_bytes += dv.byte_size;
         _video_frames.push_back(std::move(dv));
         ++decoded_new;
     }
 }
 
 bool MediaElementPlayer::decode_loaded(Node* target_node) {
+    wait_audio_worker();
     _audio_pcm.clear();
+    _audio_base_frame = 0;
     _audio_cursor_frame = 0;
+    _audio_decoded_total_frames = 0;
+    _audio_decoded_end_us = 0;
+    _audio_last_pkt_pts_us = -1;
+    _audio_packets_decoded = 0;
+    _audio_pipe.reset();
+    _audio_pipe_data = nullptr;
+    _audio_pipe_size = 0;
+    _audio_eof = false;
+    _audio_buf_dirty = true;
+    _audio_has_track = false;
+
     current_time = 0.0;
     ended = false;
     _video_frames.clear();
+    _video_window_bytes = 0;
     _video_pipe.reset();
     _video_pipe_data = nullptr;
     _video_pipe_size = 0;
     _video_eof = false;
     _video_buf_dirty = false;
-    _audio_dirty = false;
-    _last_video_idx = -1;
+    _last_presented_pts = -1.0;
     duration = 0.0;
 
+    const auto prof = active_memory_profile();
+    const size_t init_vframes = std::max<size_t>(2u, prof.video_window_frames);
+    const auto apol = audio_window_policy(_audio_rate);
+
     bool ok = false;
-    if (!_raw.empty()) ok |= decode_track_buffer(_raw, true, true, kEagerLoadVideoFrames, kEagerLoadVideoMs, true);
-    if (!_audio_raw.empty()) ok |= decode_track_buffer(_audio_raw, true, false, 0, 0, false);
-    if (!_video_raw.empty()) ok |= decode_track_buffer(_video_raw, false, true, kEagerLoadVideoFrames, kEagerLoadVideoMs, true);
+    if (!_raw.empty()) {
+        ok |= decode_video_initial(_raw, init_vframes, kEagerLoadVideoMs);
+    }
+    if (!_video_raw.empty()) {
+        ok |= decode_video_initial(_video_raw, init_vframes, kEagerLoadVideoMs);
+    }
+    if (!active_audio_buf().empty()) {
+        if (step_audio_sync(apol.eager_frames, kEagerAudioDecodeMs) > 0) ok = true;
+        else if (probe_metadata(active_audio_buf(), false)) ok = true;
+    }
 
     if (!ok) {
         network_state = 3; // NETWORK_NO_SOURCE
@@ -341,13 +839,21 @@ bool MediaElementPlayer::decode_loaded(Node* target_node) {
 
 bool MediaElementPlayer::play() {
     if (ready_state == 0) return false;
-    decode_pending_audio_if_needed();
     if (ended) {
         current_time = 0.0;
-        _audio_cursor_frame = 0;
         ended = false;
+        reset_audio_stream(0.0);
+        _video_frames.clear();
+        _video_window_bytes = 0;
+        _video_pipe.reset();
+        _video_pipe_data = nullptr;
+        _video_pipe_size = 0;
+        _video_eof = false;
+        _video_buf_dirty = true;
+        _last_presented_pts = -1.0;
     }
     paused = false;
+    kick_audio_prefetch_if_needed();
     return true;
 }
 
@@ -358,30 +864,60 @@ void MediaElementPlayer::pause() {
 void MediaElementPlayer::seek(double seconds, Node* target_node) {
     if (!std::isfinite(seconds)) return;
     current_time = std::clamp(seconds, 0.0, std::max(0.0, duration));
-    _audio_cursor_frame = static_cast<size_t>(current_time * static_cast<double>(_audio_rate));
     ended = (duration > 0.0 && current_time >= duration);
-    decode_more_video_if_needed(current_time, kSeekDecodeVideoFrames, kSeekDecodeVideoMs);
+
+    const size_t target_frame = static_cast<size_t>(current_time * static_cast<double>(_audio_rate));
+    const size_t buf_end = _audio_base_frame + buffered_audio_frames();
+    if (target_frame < _audio_base_frame || target_frame > buf_end) {
+        reset_audio_stream(current_time);
+        const auto apol = audio_window_policy(_audio_rate);
+        step_audio_sync(apol.eager_frames, kEagerAudioDecodeMs);
+    } else {
+        _audio_cursor_frame = target_frame;
+        discard_consumed_audio();
+    }
+
+    // If seeking outside the currently cached video window, reset the sliding window to target_time.
+    if (!_video_frames.empty() &&
+        (current_time + 1e-4 < _video_frames.front().pts_sec ||
+         current_time > _video_frames.back().pts_sec + 1.0)) {
+        _video_frames.clear();
+        _video_window_bytes = 0;
+        _video_pipe.reset();
+        _video_pipe_data = nullptr;
+        _video_pipe_size = 0;
+        _video_eof = false;
+        _video_buf_dirty = true;
+        _last_presented_pts = -1.0;
+    }
+
+    const size_t win_frames = std::max<size_t>(2u, active_memory_profile().video_window_frames);
+    decode_more_video_if_needed(current_time, win_frames, kSeekDecodeVideoMs);
     present_video_frame(current_time, target_node);
     sync_node_ui(target_node);
 }
 
-void MediaElementPlayer::present_video_frame(double time_sec, Node* target_node) {
-    if (!target_node || _video_frames.empty()) return;
-    int best = 0;
-    for (int i = 0; i < static_cast<int>(_video_frames.size()); ++i) {
-        if (_video_frames[static_cast<size_t>(i)].pts_sec <= time_sec + 1e-4) best = i;
+bool MediaElementPlayer::present_video_frame(double time_sec, Node* target_node) {
+    if (!target_node || _video_frames.empty()) return false;
+    evict_old_video_frames(time_sec);
+    if (_video_frames.empty()) return false;
+
+    size_t best = 0;
+    for (size_t i = 0; i < _video_frames.size(); ++i) {
+        if (_video_frames[i].pts_sec <= time_sec + 1e-4) best = i;
         else break;
     }
-    if (best == _last_video_idx && target_node->media_image && target_node->media_image->valid()) return;
-    _last_video_idx = best;
-    const auto& vf = _video_frames[static_cast<size_t>(best)];
-    // Publish a fresh immutable Image snapshot so Main Thread compositing never races with frame updates
-    auto img = std::make_shared<Image>();
-    img->width = static_cast<int>(vf.w);
-    img->height = static_cast<int>(vf.h);
-    img->rgba = vf.rgba;
-    img->gl_tex_id = 0;
-    target_node->media_image = std::move(img);
+    const auto& vf = _video_frames[best];
+    if (!vf.image || !vf.image->valid()) return false;
+    if (target_node->media_image == vf.image && std::fabs(_last_presented_pts - vf.pts_sec) < 1e-6) {
+        return false;
+    }
+
+    // Zero-copy immutable Image pointer swap: when the old media_image refcount hits 0,
+    // ~Image() automatically retires its GL texture handle via retire_gl_texture().
+    target_node->media_image = vf.image;
+    _last_presented_pts = vf.pts_sec;
+    return true;
 }
 
 void MediaElementPlayer::sync_node_ui(Node* target_node) const {
@@ -400,31 +936,70 @@ bool MediaElementPlayer::tick(double dt_sec, PlatformAudio* audio_out, Node* tar
     out_ended = false;
     if (paused || ready_state == 0) return false;
 
-    decode_pending_audio_if_needed();
+    harvest_audio_worker();
 
     const double step = std::max(0.0, dt_sec) * std::clamp(static_cast<double>(playback_rate), 0.25, 4.0);
     current_time += step;
     _timeupdate_accum += step;
 
-    // Push newly elapsed audio slice to PlatformAudio
+    // Ensure streaming audio buffer stays topped up without blocking the Engine Thread
+    if (!active_audio_buf().empty()) {
+        const auto apol = audio_window_policy(_audio_rate);
+        const size_t buf_end = _audio_base_frame + buffered_audio_frames();
+        const size_t ahead = (buf_end > _audio_cursor_frame) ? (buf_end - _audio_cursor_frame) : 0;
+        if (ahead < apol.critical_frames && (!_audio_eof || _audio_buf_dirty)) {
+            step_audio_sync(apol.critical_frames * 2u, kSyncAudioRescueMs);
+        }
+        kick_audio_prefetch_if_needed();
+    }
+
+    // Push newly elapsed audio slice to PlatformAudio and discard consumed PCM behind playback
     if (!_audio_pcm.empty() && audio_out && audio_out->is_open()) {
-        size_t total_frames = _audio_pcm.size() / std::max<uint32_t>(1u, _audio_ch);
-        size_t target_frame = std::min(total_frames, static_cast<size_t>(current_time * static_cast<double>(_audio_rate)));
+        const size_t buffered = buffered_audio_frames();
+        const size_t total_end = _audio_base_frame + buffered;
+        const size_t target_frame = std::min(total_end,
+                                             static_cast<size_t>(current_time * static_cast<double>(_audio_rate)));
         if (target_frame > _audio_cursor_frame) {
-            size_t count = target_frame - _audio_cursor_frame;
-            float gain = muted ? 0.0f : std::clamp(volume, 0.0f, 1.0f);
-            std::vector<float> slice(count * _audio_ch);
-            const float* src = _audio_pcm.data() + _audio_cursor_frame * _audio_ch;
-            for (size_t i = 0; i < slice.size(); ++i) slice[i] = src[i] * gain;
-            audio_out->queue_f32(slice.data(), slice.size());
+            if (_audio_cursor_frame < _audio_base_frame) _audio_cursor_frame = _audio_base_frame;
+            if (target_frame > _audio_cursor_frame) {
+                const size_t rel_start = _audio_cursor_frame - _audio_base_frame;
+                const size_t count = target_frame - _audio_cursor_frame;
+                const float gain = muted ? 0.0f : std::clamp(volume, 0.0f, 1.0f);
+                const size_t sample_off = rel_start * _audio_ch;
+                const size_t sample_cnt = count * _audio_ch;
+                std::vector<float> slice(sample_cnt);
+                for (size_t i = 0; i < sample_cnt; ++i) {
+                    slice[i] = _audio_pcm[sample_off + i] * gain;
+                }
+                audio_out->queue_f32(slice.data(), slice.size());
+                _audio_cursor_frame = target_frame;
+                discard_consumed_audio();
+            }
+        }
+    } else if (!_audio_pcm.empty()) {
+        const size_t total_end = _audio_base_frame + buffered_audio_frames();
+        const size_t target_frame = std::min(total_end,
+                                             static_cast<size_t>(current_time * static_cast<double>(_audio_rate)));
+        if (target_frame > _audio_cursor_frame) {
             _audio_cursor_frame = target_frame;
+            discard_consumed_audio();
         }
     }
 
     if (duration > 0.0 && current_time >= duration) {
         if (loop) {
             current_time = std::fmod(current_time, duration);
-            _audio_cursor_frame = static_cast<size_t>(current_time * static_cast<double>(_audio_rate));
+            reset_audio_stream(current_time);
+            const auto apol = audio_window_policy(_audio_rate);
+            step_audio_sync(apol.eager_frames, kEagerAudioDecodeMs);
+            _video_frames.clear();
+            _video_window_bytes = 0;
+            _video_pipe.reset();
+            _video_pipe_data = nullptr;
+            _video_pipe_size = 0;
+            _video_eof = false;
+            _video_buf_dirty = true;
+            _last_presented_pts = -1.0;
         } else {
             current_time = duration;
             paused = true;
@@ -437,14 +1012,18 @@ bool MediaElementPlayer::tick(double dt_sec, PlatformAudio* audio_out, Node* tar
         out_timeupdate = true;
     }
 
-    decode_more_video_if_needed(current_time, kTickDecodeVideoFrames, kTickDecodeVideoMs);
-    int prev_vid = _last_video_idx;
-    present_video_frame(current_time, target_node);
+    const size_t win_frames = std::max<size_t>(2u, active_memory_profile().video_window_frames);
+    decode_more_video_if_needed(current_time, win_frames, kTickDecodeVideoMs);
+    const bool video_changed = present_video_frame(current_time, target_node);
     sync_node_ui(target_node);
-    return (prev_vid != _last_video_idx) || out_timeupdate || out_ended || (target_node && target_node->has_attr("controls"));
+    return video_changed || out_timeupdate || out_ended || (target_node && target_node->has_attr("controls"));
 }
 
 size_t MediaElementPlayer::decoded_audio_frames() const {
+    return _audio_decoded_total_frames;
+}
+
+size_t MediaElementPlayer::buffered_audio_frames() const {
     return _audio_ch ? (_audio_pcm.size() / _audio_ch) : 0;
 }
 

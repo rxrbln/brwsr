@@ -114,7 +114,8 @@ public:
     static constexpr float kFindBarHeight = 36.0f;
 
     Browser(int width = 1280, int height = 800, bool headless = false,
-            DeviceProfile profile = DeviceProfile::Desktop);
+            DeviceProfile profile = DeviceProfile::Desktop,
+            std::shared_ptr<FontEngine> shared_fonts = nullptr);
     ~Browser();
 
     void set_device_profile(DeviceProfile profile);
@@ -246,9 +247,13 @@ public:
     const std::vector<DownloadRecord>& downloads() const { return _downloads; }
     const std::string& status_banner() const { return _banner_text; }
 
-    // CSS Transitions Runtime
+    // CSS Transitions Runtime & Engine Activity Queries
     size_t active_transition_count() const { return _active_transitions.size(); }
     bool has_animated_images() const { return _has_animated_images; }
+    bool has_active_work() const;
+    void set_cancel_token(CancelToken token) { _http.set_cancel_token(token); }
+    void clear_cancel_token() { _http.clear_cancel_token(); }
+    bool execute_javascript_url(std::string_view href);
 
     const DisplayList& display_list() const { return _dl; }
     const SoftwareRenderer& software_renderer() const { return _sw; }
@@ -359,7 +364,8 @@ private:
     bool  _zoom_animating = false;
 
     HttpClient _http;
-    FontEngine _fonts;
+    std::shared_ptr<FontEngine> _fonts_holder;
+    FontEngine& _fonts;
     JsEngine   _js;
     PlatformAudio _audio;
     SoftwareRenderer _sw;
@@ -388,7 +394,9 @@ private:
     std::vector<std::string> _loaded_sheet_keys;
     std::unordered_map<std::string, Stylesheet> _parsed_sheet_cache;
     StyleMap _styles;
+    StyleRuleCache _style_rule_cache;
     ImageCache _images;
+    int64_t _last_console_sync_ms = 0;
     std::unique_ptr<LayoutBox> _layout;
     DisplayList _dl;
     std::shared_ptr<const DisplayList> _page_dl_snap;

@@ -8,13 +8,23 @@
 #include <SDL2/SDL.h>
 #endif
 
+#include <algorithm>
+#include <atomic>
 #include <unistd.h>
 
 namespace brwsr {
 
+namespace {
+#ifdef BRWSR_HAS_SDL2
+std::atomic<uint32_t> g_wake_event_type{0};
+std::atomic<bool>     g_wake_pending{false};
+#endif
+} // namespace
+
 struct PlatformWindow::Impl {
     int  w = 1280, h = 800;
     bool gl_ok = false;
+    bool vsync_ok = false;
     bool fullscreen = false;
 #ifdef BRWSR_HAS_SDL2
     SDL_Window*   win = nullptr;
@@ -55,14 +65,26 @@ bool PlatformWindow::create(const std::string& title, int width, int height, boo
     if (want_gl) {
         _impl->gl_ctx = SDL_GL_CreateContext(_impl->win);
         if (_impl->gl_ctx) {
-            SDL_GL_SetSwapInterval(1);
+            _impl->vsync_ok = (SDL_GL_SetSwapInterval(1) == 0);
             _impl->gl_ok = true;
         }
     }
     if (!_impl->gl_ok) {
         _impl->ren = SDL_CreateRenderer(_impl->win, -1, SDL_RENDERER_ACCELERATED | SDL_RENDERER_PRESENTVSYNC);
-        if (!_impl->ren) _impl->ren = SDL_CreateRenderer(_impl->win, -1, SDL_RENDERER_SOFTWARE);
+        if (_impl->ren) {
+            _impl->vsync_ok = true;
+        } else {
+            _impl->ren = SDL_CreateRenderer(_impl->win, -1, SDL_RENDERER_SOFTWARE);
+            _impl->vsync_ok = false;
+        }
     }
+    if (g_wake_event_type.load(std::memory_order_acquire) == 0) {
+        uint32_t ev_type = SDL_RegisterEvents(1);
+        if (ev_type != static_cast<uint32_t>(-1)) {
+            g_wake_event_type.store(ev_type, std::memory_order_release);
+        }
+    }
+    g_wake_pending.store(false, std::memory_order_release);
     SDL_StartTextInput();
     return true;
 #else
@@ -73,6 +95,8 @@ bool PlatformWindow::create(const std::string& title, int width, int height, boo
 
 void PlatformWindow::destroy() {
 #ifdef BRWSR_HAS_SDL2
+    g_wake_event_type.store(0, std::memory_order_release);
+    g_wake_pending.store(false, std::memory_order_release);
     if (_impl->tex) { SDL_DestroyTexture(_impl->tex); _impl->tex = nullptr; }
     if (_impl->ren) { SDL_DestroyRenderer(_impl->ren); _impl->ren = nullptr; }
     if (_impl->gl_ctx) { SDL_GL_DeleteContext(_impl->gl_ctx); _impl->gl_ctx = nullptr; }
@@ -80,6 +104,7 @@ void PlatformWindow::destroy() {
     SDL_Quit();
 #endif
     _impl->gl_ok = false;
+    _impl->vsync_ok = false;
 }
 
 void PlatformWindow::set_title(const std::string& title) {
@@ -102,189 +127,240 @@ void PlatformWindow::set_fullscreen(bool fullscreen) {
 bool PlatformWindow::is_fullscreen() const { return _impl->fullscreen; }
 
 bool PlatformWindow::has_gl() const { return _impl->gl_ok; }
+bool PlatformWindow::has_vsync() const { return _impl->vsync_ok; }
 int  PlatformWindow::width() const { return _impl->w; }
 int  PlatformWindow::height() const { return _impl->h; }
+
+#ifdef BRWSR_HAS_SDL2
+namespace {
+void translate_sdl_event(const SDL_Event& ev, int& win_w, int& win_h, std::vector<InputEvent>& out) {
+    const uint32_t wake_type = g_wake_event_type.load(std::memory_order_acquire);
+    if (wake_type != 0 && ev.type == wake_type) {
+        g_wake_pending.store(false, std::memory_order_release);
+        return;
+    }
+    InputEvent ie;
+    switch (ev.type) {
+    case SDL_QUIT:
+        ie.type = EventType::Quit;
+        out.push_back(ie);
+        break;
+    case SDL_WINDOWEVENT:
+        if (ev.window.event == SDL_WINDOWEVENT_SIZE_CHANGED) {
+            win_w = ev.window.data1;
+            win_h = ev.window.data2;
+            ie.type = EventType::Resize;
+            ie.x = win_w;
+            ie.y = win_h;
+            out.push_back(ie);
+        }
+        break;
+    case SDL_MOUSEMOTION: {
+        ie.type = EventType::MouseMove;
+        ie.x = ev.motion.x;
+        ie.y = ev.motion.y;
+        uint32_t st = ev.motion.state;
+        ie.buttons_mask = ((st & SDL_BUTTON_LMASK) ? 1u : 0u) |
+                          ((st & SDL_BUTTON_RMASK) ? 2u : 0u) |
+                          ((st & SDL_BUTTON_MMASK) ? 4u : 0u);
+        SDL_Keymod km = SDL_GetModState();
+        ie.ctrl = (km & KMOD_CTRL) != 0;
+        ie.shift = (km & KMOD_SHIFT) != 0;
+        ie.alt = (km & KMOD_ALT) != 0;
+        ie.meta = (km & KMOD_GUI) != 0;
+        ie.timestamp_ms = ev.motion.timestamp;
+        out.push_back(ie);
+        break;
+    }
+    case SDL_MOUSEBUTTONDOWN:
+    case SDL_MOUSEBUTTONUP: {
+        ie.type = (ev.type == SDL_MOUSEBUTTONDOWN) ? EventType::MouseDown : EventType::MouseUp;
+        ie.x = ev.button.x;
+        ie.y = ev.button.y;
+        ie.button = (ev.button.button == SDL_BUTTON_LEFT) ? 0
+                  : (ev.button.button == SDL_BUTTON_MIDDLE ? 1
+                  : (ev.button.button == SDL_BUTTON_RIGHT ? 2 : 0));
+        uint32_t st = SDL_GetMouseState(nullptr, nullptr);
+        ie.buttons_mask = ((st & SDL_BUTTON_LMASK) ? 1u : 0u) |
+                          ((st & SDL_BUTTON_RMASK) ? 2u : 0u) |
+                          ((st & SDL_BUTTON_MMASK) ? 4u : 0u);
+        SDL_Keymod km = SDL_GetModState();
+        ie.ctrl = (km & KMOD_CTRL) != 0;
+        ie.shift = (km & KMOD_SHIFT) != 0;
+        ie.alt = (km & KMOD_ALT) != 0;
+        ie.meta = (km & KMOD_GUI) != 0;
+        ie.timestamp_ms = ev.button.timestamp;
+        out.push_back(ie);
+        break;
+    }
+    case SDL_MOUSEWHEEL: {
+        ie.type = EventType::MouseWheel;
+        ie.wheel_x = ev.wheel.x;
+        ie.wheel_y = ev.wheel.y;
+        SDL_Keymod km = SDL_GetModState();
+        ie.ctrl = (km & KMOD_CTRL) != 0;
+        ie.shift = (km & KMOD_SHIFT) != 0;
+        ie.alt = (km & KMOD_ALT) != 0;
+        ie.meta = (km & KMOD_GUI) != 0;
+        SDL_GetMouseState(&ie.x, &ie.y);
+        ie.fx = static_cast<float>(ie.x);
+        ie.fy = static_cast<float>(ie.y);
+        ie.timestamp_ms = ev.wheel.timestamp;
+        out.push_back(ie);
+        break;
+    }
+    case SDL_FINGERDOWN:
+    case SDL_FINGERMOTION:
+    case SDL_FINGERUP:
+        ie.type = (ev.type == SDL_FINGERDOWN) ? EventType::TouchDown
+                : (ev.type == SDL_FINGERMOTION) ? EventType::TouchMove
+                : EventType::TouchUp;
+        ie.finger_id = static_cast<int64_t>(ev.tfinger.fingerId);
+        ie.fx = ev.tfinger.x * static_cast<float>(win_w);
+        ie.fy = ev.tfinger.y * static_cast<float>(win_h);
+        ie.x = static_cast<int>(ie.fx);
+        ie.y = static_cast<int>(ie.fy);
+        ie.timestamp_ms = ev.tfinger.timestamp;
+        out.push_back(ie);
+        break;
+    case SDL_MULTIGESTURE:
+        if (ev.mgesture.numFingers >= 2 && (ev.mgesture.dDist > 1e-4f || ev.mgesture.dDist < -1e-4f)) {
+            ie.type = EventType::PinchZoom;
+            ie.fx = ev.mgesture.x * static_cast<float>(win_w);
+            ie.fy = ev.mgesture.y * static_cast<float>(win_h);
+            ie.x = static_cast<int>(ie.fx);
+            ie.y = static_cast<int>(ie.fy);
+            ie.pinch_scale = 1.0f + ev.mgesture.dDist * 2.5f;
+            ie.timestamp_ms = ev.mgesture.timestamp;
+            out.push_back(ie);
+        }
+        break;
+    case SDL_TEXTINPUT:
+        ie.type = EventType::TextInput;
+        ie.text = ev.text.text;
+        out.push_back(ie);
+        break;
+    case SDL_KEYDOWN:
+    case SDL_KEYUP: {
+        ie.type = (ev.type == SDL_KEYDOWN) ? EventType::KeyDown : EventType::KeyUp;
+        ie.ctrl = (ev.key.keysym.mod & KMOD_CTRL) != 0;
+        ie.shift = (ev.key.keysym.mod & KMOD_SHIFT) != 0;
+        ie.alt = (ev.key.keysym.mod & KMOD_ALT) != 0;
+        ie.meta = (ev.key.keysym.mod & KMOD_GUI) != 0;
+        ie.repeat = ev.key.repeat != 0;
+        ie.timestamp_ms = ev.key.timestamp;
+        const SDL_Keycode sym = ev.key.keysym.sym;
+        switch (sym) {
+        case SDLK_BACKSPACE: ie.key = KeyCode::Backspace; ie.key_name = "Backspace"; ie.key_code = "Backspace"; ie.dom_key_code = 8; break;
+        case SDLK_DELETE:    ie.key = KeyCode::Delete;    ie.key_name = "Delete";    ie.key_code = "Delete";    ie.dom_key_code = 46; break;
+        case SDLK_RETURN:
+        case SDLK_KP_ENTER:  ie.key = KeyCode::Return;    ie.key_name = "Enter";     ie.key_code = "Enter";     ie.dom_key_code = 13; break;
+        case SDLK_ESCAPE:    ie.key = KeyCode::Escape;    ie.key_name = "Escape";    ie.key_code = "Escape";    ie.dom_key_code = 27; break;
+        case SDLK_TAB:       ie.key = KeyCode::Tab;       ie.key_name = "Tab";       ie.key_code = "Tab";       ie.dom_key_code = 9; break;
+        case SDLK_SPACE:     ie.key = KeyCode::Space;     ie.key_name = " ";         ie.key_code = "Space";     ie.dom_key_code = 32; break;
+        case SDLK_UP:        ie.key = KeyCode::Up;        ie.key_name = "ArrowUp";   ie.key_code = "ArrowUp";   ie.dom_key_code = 38; break;
+        case SDLK_DOWN:      ie.key = KeyCode::Down;      ie.key_name = "ArrowDown"; ie.key_code = "ArrowDown"; ie.dom_key_code = 40; break;
+        case SDLK_LEFT:      ie.key = KeyCode::Left;      ie.key_name = "ArrowLeft"; ie.key_code = "ArrowLeft"; ie.dom_key_code = 37; break;
+        case SDLK_RIGHT:     ie.key = KeyCode::Right;     ie.key_name = "ArrowRight";ie.key_code = "ArrowRight";ie.dom_key_code = 39; break;
+        case SDLK_PAGEUP:    ie.key = KeyCode::PageUp;    ie.key_name = "PageUp";    ie.key_code = "PageUp";    ie.dom_key_code = 33; break;
+        case SDLK_PAGEDOWN:  ie.key = KeyCode::PageDown;  ie.key_name = "PageDown";  ie.key_code = "PageDown";  ie.dom_key_code = 34; break;
+        case SDLK_HOME:      ie.key = KeyCode::Home;      ie.key_name = "Home";      ie.key_code = "Home";      ie.dom_key_code = 36; break;
+        case SDLK_END:       ie.key = KeyCode::End;       ie.key_name = "End";       ie.key_code = "End";       ie.dom_key_code = 35; break;
+        case SDLK_F5:        ie.key = KeyCode::F5;        ie.key_name = "F5";        ie.key_code = "F5";        ie.dom_key_code = 116; break;
+        case SDLK_F11:       ie.key = KeyCode::F11;       ie.key_name = "F11";       ie.key_code = "F11";       ie.dom_key_code = 122; break;
+        case SDLK_F12:       ie.key = KeyCode::F12;       ie.key_name = "F12";       ie.key_code = "F12";       ie.dom_key_code = 123; break;
+        case SDLK_a:         ie.key = KeyCode::CharA; break;
+        case SDLK_c:         ie.key = KeyCode::CharC; break;
+        case SDLK_d:         ie.key = KeyCode::CharD; break;
+        case SDLK_f:         ie.key = KeyCode::CharF; break;
+        case SDLK_i:         ie.key = KeyCode::CharI; break;
+        case SDLK_l:         ie.key = KeyCode::CharL; break;
+        case SDLK_r:         ie.key = KeyCode::CharR; break;
+        case SDLK_s:         ie.key = KeyCode::CharS; break;
+        case SDLK_t:         ie.key = KeyCode::CharT; break;
+        case SDLK_v:         ie.key = KeyCode::CharV; break;
+        case SDLK_w:         ie.key = KeyCode::CharW; break;
+        case SDLK_x:         ie.key = KeyCode::CharX; break;
+        case SDLK_PLUS:
+        case SDLK_EQUALS:
+        case SDLK_KP_PLUS:   ie.key = KeyCode::Plus;  ie.key_name = (sym == SDLK_EQUALS && !ie.shift) ? "=" : "+"; ie.key_code = "Equal"; ie.dom_key_code = 187; break;
+        case SDLK_MINUS:
+        case SDLK_KP_MINUS:  ie.key = KeyCode::Minus; ie.key_name = ie.shift ? "_" : "-"; ie.key_code = "Minus"; ie.dom_key_code = 189; break;
+        case SDLK_0:
+        case SDLK_KP_0:      ie.key = KeyCode::Zero;  ie.key_name = ie.shift ? ")" : "0"; ie.key_code = "Digit0"; ie.dom_key_code = 48; break;
+        default: break;
+        }
+        if (ie.key_name.empty()) {
+            if (sym >= 'a' && sym <= 'z') {
+                char ch = static_cast<char>(ie.shift ? (sym - 'a' + 'A') : sym);
+                ie.key_name.assign(1, ch);
+                ie.key_code = std::string("Key") + static_cast<char>(sym - 'a' + 'A');
+                ie.dom_key_code = static_cast<int>(sym - 'a' + 'A');
+            } else if (sym >= '0' && sym <= '9') {
+                ie.key_name.assign(1, static_cast<char>(sym));
+                ie.key_code = std::string("Digit") + static_cast<char>(sym);
+                ie.dom_key_code = static_cast<int>(sym);
+            } else if (sym >= 32 && sym < 127) {
+                ie.key_name.assign(1, static_cast<char>(sym));
+                ie.dom_key_code = static_cast<int>(sym);
+            } else if (const char* nm = SDL_GetKeyName(sym); nm && nm[0]) {
+                ie.key_name = nm;
+            }
+        }
+        out.push_back(ie);
+        break;
+    }
+    default: break;
+    }
+}
+} // namespace
+#endif
 
 void PlatformWindow::poll_events(std::vector<InputEvent>& out) {
 #ifdef BRWSR_HAS_SDL2
     SDL_Event ev;
     while (SDL_PollEvent(&ev)) {
-        InputEvent ie;
-        switch (ev.type) {
-        case SDL_QUIT:
-            ie.type = EventType::Quit;
-            out.push_back(ie);
-            break;
-        case SDL_WINDOWEVENT:
-            if (ev.window.event == SDL_WINDOWEVENT_SIZE_CHANGED) {
-                _impl->w = ev.window.data1;
-                _impl->h = ev.window.data2;
-                ie.type = EventType::Resize;
-                ie.x = _impl->w;
-                ie.y = _impl->h;
-                out.push_back(ie);
-            }
-            break;
-        case SDL_MOUSEMOTION: {
-            ie.type = EventType::MouseMove;
-            ie.x = ev.motion.x;
-            ie.y = ev.motion.y;
-            uint32_t st = ev.motion.state;
-            ie.buttons_mask = ((st & SDL_BUTTON_LMASK) ? 1u : 0u) |
-                              ((st & SDL_BUTTON_RMASK) ? 2u : 0u) |
-                              ((st & SDL_BUTTON_MMASK) ? 4u : 0u);
-            SDL_Keymod km = SDL_GetModState();
-            ie.ctrl = (km & KMOD_CTRL) != 0;
-            ie.shift = (km & KMOD_SHIFT) != 0;
-            ie.alt = (km & KMOD_ALT) != 0;
-            ie.meta = (km & KMOD_GUI) != 0;
-            ie.timestamp_ms = ev.motion.timestamp;
-            out.push_back(ie);
-            break;
+        translate_sdl_event(ev, _impl->w, _impl->h, out);
+    }
+#else
+    (void)out;
+#endif
+}
+
+void PlatformWindow::wait_events(std::vector<InputEvent>& out, int timeout_ms) {
+#ifdef BRWSR_HAS_SDL2
+    SDL_Event ev;
+    if (SDL_PollEvent(&ev)) {
+        translate_sdl_event(ev, _impl->w, _impl->h, out);
+        while (SDL_PollEvent(&ev)) {
+            translate_sdl_event(ev, _impl->w, _impl->h, out);
         }
-        case SDL_MOUSEBUTTONDOWN:
-        case SDL_MOUSEBUTTONUP: {
-            ie.type = (ev.type == SDL_MOUSEBUTTONDOWN) ? EventType::MouseDown : EventType::MouseUp;
-            ie.x = ev.button.x;
-            ie.y = ev.button.y;
-            ie.button = (ev.button.button == SDL_BUTTON_LEFT) ? 0
-                      : (ev.button.button == SDL_BUTTON_MIDDLE ? 1
-                      : (ev.button.button == SDL_BUTTON_RIGHT ? 2 : 0));
-            uint32_t st = SDL_GetMouseState(nullptr, nullptr);
-            ie.buttons_mask = ((st & SDL_BUTTON_LMASK) ? 1u : 0u) |
-                              ((st & SDL_BUTTON_RMASK) ? 2u : 0u) |
-                              ((st & SDL_BUTTON_MMASK) ? 4u : 0u);
-            SDL_Keymod km = SDL_GetModState();
-            ie.ctrl = (km & KMOD_CTRL) != 0;
-            ie.shift = (km & KMOD_SHIFT) != 0;
-            ie.alt = (km & KMOD_ALT) != 0;
-            ie.meta = (km & KMOD_GUI) != 0;
-            ie.timestamp_ms = ev.button.timestamp;
-            out.push_back(ie);
-            break;
-        }
-        case SDL_MOUSEWHEEL: {
-            ie.type = EventType::MouseWheel;
-            ie.wheel_x = ev.wheel.x;
-            ie.wheel_y = ev.wheel.y;
-            SDL_Keymod km = SDL_GetModState();
-            ie.ctrl = (km & KMOD_CTRL) != 0;
-            ie.shift = (km & KMOD_SHIFT) != 0;
-            ie.alt = (km & KMOD_ALT) != 0;
-            ie.meta = (km & KMOD_GUI) != 0;
-            SDL_GetMouseState(&ie.x, &ie.y);
-            ie.fx = static_cast<float>(ie.x);
-            ie.fy = static_cast<float>(ie.y);
-            ie.timestamp_ms = ev.wheel.timestamp;
-            out.push_back(ie);
-            break;
-        }
-        case SDL_FINGERDOWN:
-        case SDL_FINGERMOTION:
-        case SDL_FINGERUP:
-            ie.type = (ev.type == SDL_FINGERDOWN) ? EventType::TouchDown
-                    : (ev.type == SDL_FINGERMOTION) ? EventType::TouchMove
-                    : EventType::TouchUp;
-            ie.finger_id = static_cast<int64_t>(ev.tfinger.fingerId);
-            ie.fx = ev.tfinger.x * static_cast<float>(_impl->w);
-            ie.fy = ev.tfinger.y * static_cast<float>(_impl->h);
-            ie.x = static_cast<int>(ie.fx);
-            ie.y = static_cast<int>(ie.fy);
-            ie.timestamp_ms = ev.tfinger.timestamp;
-            out.push_back(ie);
-            break;
-        case SDL_MULTIGESTURE:
-            if (ev.mgesture.numFingers >= 2 && (ev.mgesture.dDist > 1e-4f || ev.mgesture.dDist < -1e-4f)) {
-                ie.type = EventType::PinchZoom;
-                ie.fx = ev.mgesture.x * static_cast<float>(_impl->w);
-                ie.fy = ev.mgesture.y * static_cast<float>(_impl->h);
-                ie.x = static_cast<int>(ie.fx);
-                ie.y = static_cast<int>(ie.fy);
-                ie.pinch_scale = 1.0f + ev.mgesture.dDist * 2.5f;
-                ie.timestamp_ms = ev.mgesture.timestamp;
-                out.push_back(ie);
-            }
-            break;
-        case SDL_TEXTINPUT:
-            ie.type = EventType::TextInput;
-            ie.text = ev.text.text;
-            out.push_back(ie);
-            break;
-        case SDL_KEYDOWN:
-        case SDL_KEYUP: {
-            ie.type = (ev.type == SDL_KEYDOWN) ? EventType::KeyDown : EventType::KeyUp;
-            ie.ctrl = (ev.key.keysym.mod & KMOD_CTRL) != 0;
-            ie.shift = (ev.key.keysym.mod & KMOD_SHIFT) != 0;
-            ie.alt = (ev.key.keysym.mod & KMOD_ALT) != 0;
-            ie.meta = (ev.key.keysym.mod & KMOD_GUI) != 0;
-            ie.repeat = ev.key.repeat != 0;
-            ie.timestamp_ms = ev.key.timestamp;
-            const SDL_Keycode sym = ev.key.keysym.sym;
-            switch (sym) {
-            case SDLK_BACKSPACE: ie.key = KeyCode::Backspace; ie.key_name = "Backspace"; ie.key_code = "Backspace"; ie.dom_key_code = 8; break;
-            case SDLK_DELETE:    ie.key = KeyCode::Delete;    ie.key_name = "Delete";    ie.key_code = "Delete";    ie.dom_key_code = 46; break;
-            case SDLK_RETURN:
-            case SDLK_KP_ENTER:  ie.key = KeyCode::Return;    ie.key_name = "Enter";     ie.key_code = "Enter";     ie.dom_key_code = 13; break;
-            case SDLK_ESCAPE:    ie.key = KeyCode::Escape;    ie.key_name = "Escape";    ie.key_code = "Escape";    ie.dom_key_code = 27; break;
-            case SDLK_TAB:       ie.key = KeyCode::Tab;       ie.key_name = "Tab";       ie.key_code = "Tab";       ie.dom_key_code = 9; break;
-            case SDLK_SPACE:     ie.key = KeyCode::Space;     ie.key_name = " ";         ie.key_code = "Space";     ie.dom_key_code = 32; break;
-            case SDLK_UP:        ie.key = KeyCode::Up;        ie.key_name = "ArrowUp";   ie.key_code = "ArrowUp";   ie.dom_key_code = 38; break;
-            case SDLK_DOWN:      ie.key = KeyCode::Down;      ie.key_name = "ArrowDown"; ie.key_code = "ArrowDown"; ie.dom_key_code = 40; break;
-            case SDLK_LEFT:      ie.key = KeyCode::Left;      ie.key_name = "ArrowLeft"; ie.key_code = "ArrowLeft"; ie.dom_key_code = 37; break;
-            case SDLK_RIGHT:     ie.key = KeyCode::Right;     ie.key_name = "ArrowRight";ie.key_code = "ArrowRight";ie.dom_key_code = 39; break;
-            case SDLK_PAGEUP:    ie.key = KeyCode::PageUp;    ie.key_name = "PageUp";    ie.key_code = "PageUp";    ie.dom_key_code = 33; break;
-            case SDLK_PAGEDOWN:  ie.key = KeyCode::PageDown;  ie.key_name = "PageDown";  ie.key_code = "PageDown";  ie.dom_key_code = 34; break;
-            case SDLK_HOME:      ie.key = KeyCode::Home;      ie.key_name = "Home";      ie.key_code = "Home";      ie.dom_key_code = 36; break;
-            case SDLK_END:       ie.key = KeyCode::End;       ie.key_name = "End";       ie.key_code = "End";       ie.dom_key_code = 35; break;
-            case SDLK_F5:        ie.key = KeyCode::F5;        ie.key_name = "F5";        ie.key_code = "F5";        ie.dom_key_code = 116; break;
-            case SDLK_F11:       ie.key = KeyCode::F11;       ie.key_name = "F11";       ie.key_code = "F11";       ie.dom_key_code = 122; break;
-            case SDLK_F12:       ie.key = KeyCode::F12;       ie.key_name = "F12";       ie.key_code = "F12";       ie.dom_key_code = 123; break;
-            case SDLK_a:         ie.key = KeyCode::CharA; break;
-            case SDLK_c:         ie.key = KeyCode::CharC; break;
-            case SDLK_d:         ie.key = KeyCode::CharD; break;
-            case SDLK_f:         ie.key = KeyCode::CharF; break;
-            case SDLK_i:         ie.key = KeyCode::CharI; break;
-            case SDLK_l:         ie.key = KeyCode::CharL; break;
-            case SDLK_r:         ie.key = KeyCode::CharR; break;
-            case SDLK_s:         ie.key = KeyCode::CharS; break;
-            case SDLK_t:         ie.key = KeyCode::CharT; break;
-            case SDLK_v:         ie.key = KeyCode::CharV; break;
-            case SDLK_w:         ie.key = KeyCode::CharW; break;
-            case SDLK_x:         ie.key = KeyCode::CharX; break;
-            case SDLK_PLUS:
-            case SDLK_EQUALS:
-            case SDLK_KP_PLUS:   ie.key = KeyCode::Plus;  ie.key_name = (sym == SDLK_EQUALS && !ie.shift) ? "=" : "+"; ie.key_code = "Equal"; ie.dom_key_code = 187; break;
-            case SDLK_MINUS:
-            case SDLK_KP_MINUS:  ie.key = KeyCode::Minus; ie.key_name = ie.shift ? "_" : "-"; ie.key_code = "Minus"; ie.dom_key_code = 189; break;
-            case SDLK_0:
-            case SDLK_KP_0:      ie.key = KeyCode::Zero;  ie.key_name = ie.shift ? ")" : "0"; ie.key_code = "Digit0"; ie.dom_key_code = 48; break;
-            default: break;
-            }
-            if (ie.key_name.empty()) {
-                if (sym >= 'a' && sym <= 'z') {
-                    char ch = static_cast<char>(ie.shift ? (sym - 'a' + 'A') : sym);
-                    ie.key_name.assign(1, ch);
-                    ie.key_code = std::string("Key") + static_cast<char>(sym - 'a' + 'A');
-                    ie.dom_key_code = static_cast<int>(sym - 'a' + 'A');
-                } else if (sym >= '0' && sym <= '9') {
-                    ie.key_name.assign(1, static_cast<char>(sym));
-                    ie.key_code = std::string("Digit") + static_cast<char>(sym);
-                    ie.dom_key_code = static_cast<int>(sym);
-                } else if (sym >= 32 && sym < 127) {
-                    ie.key_name.assign(1, static_cast<char>(sym));
-                    ie.dom_key_code = static_cast<int>(sym);
-                } else if (const char* nm = SDL_GetKeyName(sym); nm && nm[0]) {
-                    ie.key_name = nm;
-                }
-            }
-            out.push_back(ie);
-            break;
-        }
-        default: break;
+        return;
+    }
+    if (SDL_WaitEventTimeout(&ev, std::max(0, timeout_ms))) {
+        translate_sdl_event(ev, _impl->w, _impl->h, out);
+        while (SDL_PollEvent(&ev)) {
+            translate_sdl_event(ev, _impl->w, _impl->h, out);
         }
     }
 #else
     (void)out;
+    if (timeout_ms > 0) sleep_ms(std::min(timeout_ms, 16));
+#endif
+}
+
+void PlatformWindow::wake_event_loop() {
+#ifdef BRWSR_HAS_SDL2
+    const uint32_t wt = g_wake_event_type.load(std::memory_order_acquire);
+    if (wt == 0 || wt == static_cast<uint32_t>(-1)) return;
+    if (!(SDL_WasInit(SDL_INIT_VIDEO) & SDL_INIT_VIDEO)) return;
+    if (!g_wake_pending.exchange(true, std::memory_order_acq_rel)) {
+        SDL_Event ev{};
+        ev.type = wt;
+        if (SDL_PushEvent(&ev) <= 0) {
+            g_wake_pending.store(false, std::memory_order_release);
+        }
+    }
 #endif
 }
 

@@ -1,4 +1,4 @@
-// RFC 9113 HTTP/2 framing + RFC 7541 HPACK header compression (zero external dependencies)
+// RFC 9113 HTTP/2 framing + RFC 7541 HPACK header compression + multiplexed H2Session
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
@@ -10,6 +10,20 @@
 #include <array>
 #include <cstring>
 #include <time.h>
+
+#ifndef BRWSR_KRNL
+#include <atomic>
+#include <cerrno>
+#include <chrono>
+#include <condition_variable>
+#include <fcntl.h>
+#include <mutex>
+#include <poll.h>
+#include <sys/socket.h>
+#include <thread>
+#include <unistd.h>
+#include <unordered_map>
+#endif
 
 namespace brwsr {
 
@@ -154,6 +168,12 @@ constexpr std::array<HuffNode, 513> build_huff_trie() {
 // Compile-time immutable RFC 7541 Appendix B Huffman trie (thread-safe with -fno-threadsafe-statics)
 inline constexpr std::array<HuffNode, 513> kHuffTrie = build_huff_trie();
 
+int64_t h2_monotonic_ms() {
+    struct timespec ts{};
+    ::clock_gettime(CLOCK_MONOTONIC, &ts);
+    return static_cast<int64_t>(ts.tv_sec) * 1000 + static_cast<int64_t>(ts.tv_nsec / 1000000);
+}
+
 void encode_int(uint32_t value, uint8_t prefix_bits, uint8_t prefix_mask, std::vector<uint8_t>& out) {
     const uint32_t max_pfx = (1u << prefix_bits) - 1u;
     if (value < max_pfx) {
@@ -224,6 +244,57 @@ bool read_exact_fn(const H2ReadFn& read_fn, uint8_t* dst, size_t n) {
     return true;
 }
 
+void append_frame(std::vector<uint8_t>& dst, H2FrameType type, uint8_t flags, uint32_t stream_id,
+                  const uint8_t* payload, size_t plen) {
+    const size_t base = dst.size();
+    dst.resize(base + 9 + plen);
+    uint8_t* p = dst.data() + base;
+    p[0] = static_cast<uint8_t>((plen >> 16) & 0xFFu);
+    p[1] = static_cast<uint8_t>((plen >> 8) & 0xFFu);
+    p[2] = static_cast<uint8_t>(plen & 0xFFu);
+    p[3] = static_cast<uint8_t>(type);
+    p[4] = flags;
+    abi::wr_be32(p + 5, stream_id & 0x7FFFFFFFu);
+    if (plen > 0 && payload) std::memcpy(p + 9, payload, plen);
+}
+
+void append_preface_and_settings(std::vector<uint8_t>& out) {
+    out.insert(out.end(), kHttp2ClientPreface.begin(), kHttp2ClientPreface.end());
+    // SETTINGS: ENABLE_PUSH(0x2)=0, INITIAL_WINDOW_SIZE(0x4)=1 MiB, MAX_FRAME_SIZE(0x5)=64 KiB
+    uint8_t settings_pl[18];
+    abi::wr_be16(settings_pl + 0,  0x0002u); abi::wr_be32(settings_pl + 2,  0u);
+    abi::wr_be16(settings_pl + 6,  0x0004u); abi::wr_be32(settings_pl + 8,  1048576u);
+    abi::wr_be16(settings_pl + 12, 0x0005u); abi::wr_be32(settings_pl + 14, 65536u);
+    append_frame(out, H2FrameType::Settings, 0, 0, settings_pl, sizeof(settings_pl));
+    // Connection WINDOW_UPDATE to 1 MiB
+    uint8_t wu_pl[4];
+    abi::wr_be32(wu_pl, 1048576u - 65535u);
+    append_frame(out, H2FrameType::WindowUpdate, 0, 0, wu_pl, sizeof(wu_pl));
+}
+
+void append_headers_frames(std::vector<uint8_t>& out, uint32_t sid,
+                           const std::vector<uint8_t>& hblock,
+                           bool end_stream, uint32_t max_frame_size) {
+    const size_t lim = std::max<uint32_t>(16384u, max_frame_size);
+    if (hblock.size() <= lim) {
+        uint8_t fl = h2_flags::kEndHeaders | (end_stream ? h2_flags::kEndStream : 0);
+        append_frame(out, H2FrameType::Headers, fl, sid, hblock.data(), hblock.size());
+        return;
+    }
+    size_t off = 0;
+    bool first = true;
+    while (off < hblock.size()) {
+        const size_t take = std::min(lim, hblock.size() - off);
+        const bool last = (off + take == hblock.size());
+        uint8_t fl = last ? h2_flags::kEndHeaders : 0;
+        if (first && end_stream) fl |= h2_flags::kEndStream;
+        append_frame(out, first ? H2FrameType::Headers : H2FrameType::Continuation,
+                     fl, sid, hblock.data() + off, take);
+        off += take;
+        first = false;
+    }
+}
+
 } // namespace
 
 std::vector<uint8_t> h2_encode_frame(const H2Frame& frame) {
@@ -279,7 +350,6 @@ bool hpack_huffman_decode(const uint8_t* src, size_t len, std::string& out) {
             }
         }
     }
-    // RFC 7541 §5.2: trailing padding must be <= 7 bits and all 1s
     return pending_bits <= 7 && all_ones;
 }
 
@@ -323,7 +393,6 @@ bool HpackCodec::lookup_index(size_t idx, std::string& name, std::string& value)
 
 void HpackCodec::encode(const H2HeaderList& headers, std::vector<uint8_t>& out) {
     if (_pending_size_update) {
-        // RFC 7541 §6.3: Dynamic Table Size Update
         encode_int(static_cast<uint32_t>(_max_table_size), 5, 0x20u, out);
         _pending_size_update = false;
     }
@@ -352,10 +421,8 @@ void HpackCodec::encode(const H2HeaderList& headers, std::vector<uint8_t>& out) 
         }
 
         if (full_idx > 0) {
-            // Indexed Header Field Representation (RFC 7541 §6.1)
             encode_int(static_cast<uint32_t>(full_idx), 7, 0x80u, out);
         } else if (_max_table_size == 0) {
-            // Literal Header Field without Indexing (RFC 7541 §6.2.2)
             if (name_idx > 0) {
                 encode_int(static_cast<uint32_t>(name_idx), 4, 0x00u, out);
             } else {
@@ -364,7 +431,6 @@ void HpackCodec::encode(const H2HeaderList& headers, std::vector<uint8_t>& out) 
             }
             encode_string(kv.second, out);
         } else {
-            // Literal Header Field with Incremental Indexing (RFC 7541 §6.2.1)
             if (name_idx > 0) {
                 encode_int(static_cast<uint32_t>(name_idx), 6, 0x40u, out);
             } else {
@@ -382,14 +448,12 @@ bool HpackCodec::decode(const uint8_t* data, size_t len, H2HeaderList& out) {
     while (pos < len) {
         const uint8_t b = data[pos];
         if ((b & 0x80u) != 0) {
-            // Indexed Header Field
             uint32_t idx = 0;
             if (!decode_int(data, len, pos, 7, idx)) return false;
             std::string n, v;
             if (!lookup_index(idx, n, v)) return false;
             out.emplace_back(std::move(n), std::move(v));
         } else if ((b & 0x40u) != 0) {
-            // Literal with Incremental Indexing
             uint32_t idx = 0;
             if (!decode_int(data, len, pos, 6, idx)) return false;
             std::string n, v;
@@ -403,13 +467,11 @@ bool HpackCodec::decode(const uint8_t* data, size_t len, H2HeaderList& out) {
             insert_dynamic(n, v);
             out.emplace_back(std::move(n), std::move(v));
         } else if ((b & 0x20u) != 0) {
-            // Dynamic Table Size Update (RFC 7541 §6.3: must not exceed SETTINGS_HEADER_TABLE_SIZE)
             uint32_t newsz = 0;
             if (!decode_int(data, len, pos, 5, newsz)) return false;
             if (newsz > _protocol_max_table_size) return false;
             set_max_table_size(newsz);
         } else {
-            // Literal without Indexing (0x00) or Never Indexed (0x10)
             uint32_t idx = 0;
             if (!decode_int(data, len, pos, 4, idx)) return false;
             std::string n, v;
@@ -435,82 +497,66 @@ H2ExchangeResult h2_perform_request(const H2HeaderList& req_headers,
         return res;
     }
 
-    // 1. Send client connection preface + initial SETTINGS frame (disable server push)
-    if (!write_fn(reinterpret_cast<const uint8_t*>(kHttp2ClientPreface.data()), kHttp2ClientPreface.size())) {
-        res.error = "Failed to send HTTP/2 preface";
-        return res;
-    }
-    H2Frame cli_settings;
-    cli_settings.type = H2FrameType::Settings;
-    cli_settings.payload.resize(12);
-    // SETTINGS_ENABLE_PUSH (0x2) = 0, SETTINGS_INITIAL_WINDOW_SIZE (0x4) = 1 MiB
-    abi::wr_be16(cli_settings.payload.data() + 0, 0x0002u);
-    abi::wr_be32(cli_settings.payload.data() + 2, 0u);
-    abi::wr_be16(cli_settings.payload.data() + 6, 0x0004u);
-    abi::wr_be32(cli_settings.payload.data() + 8, 1048576u);
-    auto sf = h2_encode_frame(cli_settings);
-    if (!write_fn(sf.data(), sf.size())) {
-        res.error = "Failed to send HTTP/2 SETTINGS";
-        return res;
-    }
-    // Expand connection-level receive window to match stream initial window (1 MiB)
-    {
-        H2Frame cwu;
-        cwu.type = H2FrameType::WindowUpdate;
-        cwu.stream_id = 0;
-        cwu.payload.resize(4);
-        abi::wr_be32(cwu.payload.data(), 1048576u - 65535u);
-        auto cwuf = h2_encode_frame(cwu);
-        if (!write_fn(cwuf.data(), cwuf.size())) {
-            res.error = "Failed to send HTTP/2 WINDOW_UPDATE";
-            return res;
-        }
-    }
-
-    // 2. Encode and send HEADERS on stream 1 (+ optional DATA)
+    // Coalesce client preface + SETTINGS + connection WINDOW_UPDATE + stream 1 HEADERS into 1 write!
     HpackCodec enc, dec;
-    H2Frame hdr_frame;
-    hdr_frame.type = H2FrameType::Headers;
-    hdr_frame.stream_id = 1;
-    hdr_frame.flags = h2_flags::kEndHeaders | (req_body_len == 0 ? h2_flags::kEndStream : 0);
-    enc.encode(req_headers, hdr_frame.payload);
-    auto hf = h2_encode_frame(hdr_frame);
-    if (!write_fn(hf.data(), hf.size())) {
-        res.error = "Failed to send HTTP/2 HEADERS";
-        return res;
-    }
-    if (req_body && req_body_len > 0) {
-        size_t off = 0;
-        while (off < req_body_len) {
-            size_t chunk = std::min<size_t>(req_body_len - off, 16384u);
-            H2Frame df;
-            df.type = H2FrameType::Data;
-            df.stream_id = 1;
-            df.flags = (off + chunk == req_body_len) ? h2_flags::kEndStream : 0;
-            df.payload.assign(req_body + off, req_body + off + chunk);
-            auto enc_df = h2_encode_frame(df);
-            if (!write_fn(enc_df.data(), enc_df.size())) {
-                res.error = "Failed to send HTTP/2 DATA";
-                return res;
-            }
-            off += chunk;
-        }
+    std::vector<uint8_t> init_buf;
+    init_buf.reserve(256);
+    append_preface_and_settings(init_buf);
+    std::vector<uint8_t> hblock;
+    enc.encode(req_headers, hblock);
+    append_headers_frames(init_buf, 1u, hblock, req_body_len == 0, 16384u);
+
+    size_t body_sent = 0;
+    int64_t conn_send_window = 65535;
+    int64_t stream_send_window = 65535;
+    uint32_t peer_max_frame_size = 16384u;
+
+    // Coalesce initial DATA frames fitting within initial send window
+    while (req_body && body_sent < req_body_len && conn_send_window > 0 && stream_send_window > 0) {
+        const size_t avail = std::min<size_t>(
+            req_body_len - body_sent,
+            std::min<size_t>(peer_max_frame_size,
+                             static_cast<size_t>(std::min(conn_send_window, stream_send_window))));
+        const bool is_last = (body_sent + avail == req_body_len);
+        append_frame(init_buf, H2FrameType::Data, is_last ? h2_flags::kEndStream : 0,
+                     1u, req_body + body_sent, avail);
+        body_sent += avail;
+        conn_send_window -= static_cast<int64_t>(avail);
+        stream_send_window -= static_cast<int64_t>(avail);
     }
 
-    // 3. Receive frames until stream 1 END_STREAM (or RST_STREAM / GOAWAY / deadline)
-    auto monotonic_ms = []() -> int64_t {
-        struct timespec ts{};
-        ::clock_gettime(CLOCK_MONOTONIC, &ts);
-        return static_cast<int64_t>(ts.tv_sec) * 1000 + static_cast<int64_t>(ts.tv_nsec / 1000000);
-    };
-    const int64_t h2_deadline_ms = monotonic_ms() + 12000;
+    if (!write_fn(init_buf.data(), init_buf.size())) {
+        res.error = "Failed to send HTTP/2 request";
+        return res;
+    }
+
+    int64_t last_activity_ms = h2_monotonic_ms();
     std::vector<uint8_t> hdr_block;
     bool stream_ended = false;
     uint32_t pending_window_conn = 0;
     uint32_t pending_window_stream = 0;
 
+    auto flush_pending_body = [&]() -> bool {
+        if (!req_body || body_sent >= req_body_len) return true;
+        std::vector<uint8_t> out_data;
+        while (body_sent < req_body_len && conn_send_window > 0 && stream_send_window > 0) {
+            const size_t avail = std::min<size_t>(
+                req_body_len - body_sent,
+                std::min<size_t>(peer_max_frame_size,
+                                 static_cast<size_t>(std::min(conn_send_window, stream_send_window))));
+            const bool is_last = (body_sent + avail == req_body_len);
+            append_frame(out_data, H2FrameType::Data, is_last ? h2_flags::kEndStream : 0,
+                         1u, req_body + body_sent, avail);
+            body_sent += avail;
+            conn_send_window -= static_cast<int64_t>(avail);
+            stream_send_window -= static_cast<int64_t>(avail);
+        }
+        if (out_data.empty()) return true;
+        return write_fn(out_data.data(), out_data.size());
+    };
+
     while (!stream_ended) {
-        if (monotonic_ms() >= h2_deadline_ms) {
+        if (h2_monotonic_ms() - last_activity_ms >= 12000) {
             if (res.status == 0) res.error = "HTTP/2 request timed out";
             break;
         }
@@ -519,6 +565,7 @@ H2ExchangeResult h2_perform_request(const H2HeaderList& req_headers,
             if (res.status == 0) res.error = "Unexpected EOF in HTTP/2 stream";
             break;
         }
+        last_activity_ms = h2_monotonic_ms();
         const uint32_t plen = (static_cast<uint32_t>(fh[0]) << 16) |
                               (static_cast<uint32_t>(fh[1]) << 8) |
                               static_cast<uint32_t>(fh[2]);
@@ -538,18 +585,25 @@ H2ExchangeResult h2_perform_request(const H2HeaderList& req_headers,
 
         if (f.type == H2FrameType::Settings) {
             if ((f.flags & h2_flags::kAck) == 0) {
-                // Respect peer SETTINGS_HEADER_TABLE_SIZE (0x0001) if advertised
                 for (size_t off = 0; off + 6 <= f.payload.size(); off += 6) {
                     uint16_t sid = abi::rd_be16(f.payload.data() + off);
                     uint32_t sval = abi::rd_be32(f.payload.data() + off + 2);
                     if (sid == 0x0001u) enc.set_max_table_size(std::min<size_t>(sval, 65536u));
+                    else if (sid == 0x0004u) stream_send_window += static_cast<int64_t>(sval) - 65535;
+                    else if (sid == 0x0005u && sval >= 16384u) peer_max_frame_size = std::min<uint32_t>(sval, 65536u);
                 }
                 H2Frame ack;
                 ack.type = H2FrameType::Settings;
                 ack.flags = h2_flags::kAck;
                 auto af = h2_encode_frame(ack);
                 write_fn(af.data(), af.size());
+                if (!flush_pending_body()) { res.error = "Failed to send HTTP/2 DATA"; break; }
             }
+        } else if (f.type == H2FrameType::WindowUpdate && f.payload.size() == 4) {
+            uint32_t inc = abi::rd_be32(f.payload.data()) & 0x7FFFFFFFu;
+            if (f.stream_id == 0) conn_send_window += inc;
+            else if (f.stream_id == 1) stream_send_window += inc;
+            if (!flush_pending_body()) { res.error = "Failed to send HTTP/2 DATA"; break; }
         } else if (f.type == H2FrameType::Ping) {
             if ((f.flags & h2_flags::kAck) == 0 && f.payload.size() == 8) {
                 H2Frame pong = f;
@@ -578,12 +632,13 @@ H2ExchangeResult h2_perform_request(const H2HeaderList& req_headers,
                     if (pad <= end - start) end -= pad;
                     else end = start;
                 }
-                if (start < end) hdr_block.insert(hdr_block.end(), f.payload.begin() + static_cast<ptrdiff_t>(start),
-                                                  f.payload.begin() + static_cast<ptrdiff_t>(end));
+                if (start < end) {
+                    hdr_block.insert(hdr_block.end(), f.payload.begin() + static_cast<ptrdiff_t>(start),
+                                     f.payload.begin() + static_cast<ptrdiff_t>(end));
+                }
                 if (f.flags & h2_flags::kEndHeaders) {
                     H2HeaderList decoded;
                     if (dec.decode(hdr_block.data(), hdr_block.size(), decoded)) {
-                        // RFC 9113 §8.1: discard interim 1xx headers when final response HEADERS arrive
                         if (res.status >= 100 && res.status < 200) {
                             res.status = 0;
                             res.headers.clear();
@@ -608,24 +663,25 @@ H2ExchangeResult h2_perform_request(const H2HeaderList& req_headers,
                     else end = start;
                 }
                 if (start < end) {
-                    size_t n = end - start;
                     res.body.insert(res.body.end(), f.payload.begin() + static_cast<ptrdiff_t>(start),
                                     f.payload.begin() + static_cast<ptrdiff_t>(end));
-                    pending_window_conn += static_cast<uint32_t>(n);
-                    pending_window_stream += static_cast<uint32_t>(n);
-                    if (pending_window_conn >= 32768u) {
-                        H2Frame wu;
-                        wu.type = H2FrameType::WindowUpdate;
-                        wu.payload.resize(4);
-                        abi::wr_be32(wu.payload.data(), pending_window_conn);
-                        auto w0 = h2_encode_frame(wu);
-                        write_fn(w0.data(), w0.size());
-                        wu.stream_id = 1;
-                        abi::wr_be32(wu.payload.data(), pending_window_stream);
-                        auto w1 = h2_encode_frame(wu);
-                        write_fn(w1.data(), w1.size());
+                }
+                if (plen > 0) {
+                    pending_window_conn += plen;
+                    pending_window_stream += plen;
+                    if (pending_window_conn >= 65536u) {
+                        std::vector<uint8_t> wubuf;
+                        uint8_t wu0[4];
+                        abi::wr_be32(wu0, pending_window_conn);
+                        append_frame(wubuf, H2FrameType::WindowUpdate, 0, 0, wu0, 4);
                         pending_window_conn = 0;
-                        pending_window_stream = 0;
+                        if (pending_window_stream >= 65536u && (f.flags & h2_flags::kEndStream) == 0) {
+                            uint8_t wu1[4];
+                            abi::wr_be32(wu1, pending_window_stream);
+                            append_frame(wubuf, H2FrameType::WindowUpdate, 0, 1u, wu1, 4);
+                            pending_window_stream = 0;
+                        }
+                        write_fn(wubuf.data(), wubuf.size());
                     }
                 }
                 if (f.flags & h2_flags::kEndStream) stream_ended = true;
@@ -634,5 +690,762 @@ H2ExchangeResult h2_perform_request(const H2HeaderList& req_headers,
     }
     return res;
 }
+
+#ifndef BRWSR_KRNL
+
+// ---------------------------------------------------------------------------
+// True Multiplexed HTTP/2 Session (RFC 9113)
+// ---------------------------------------------------------------------------
+
+struct H2Session::Impl {
+    static constexpr uint32_t kMaxStreamId = 0x7FFFFFFFu; // (1u << 31) - 1
+    static constexpr int64_t  kIdleTtlMs   = 25000;
+
+    struct StreamState {
+        std::mutex mu;
+        std::condition_variable cv;
+
+        uint32_t stream_id = 0;
+        H2HeaderList req_headers;
+        std::vector<uint8_t> req_body;
+        size_t req_body_off = 0;
+        int64_t send_window = 65535;
+        uint32_t pending_recv_window = 0;
+
+        bool streaming = false;
+        int status = 0;
+        H2HeaderList headers;
+        bool headers_updated = false;
+        std::vector<uint8_t> body;
+        std::deque<std::vector<uint8_t>> rx_chunks;
+
+        bool ended = false;
+        bool cancelled = false;
+        bool retryable = false;
+        std::string error;
+    };
+
+    int fd = -1;
+    std::unique_ptr<TlsStream> tls;
+    int wake_fds[2] = {-1, -1};
+
+    mutable std::mutex mu;
+    std::deque<std::shared_ptr<StreamState>> submit_queue;
+    std::vector<uint32_t> cancel_ids;
+    std::atomic<bool> stop{false};
+    std::atomic<bool> closed{false};
+    std::atomic<bool> goaway{false};
+    std::atomic<size_t> active_count{0};
+    std::atomic<uint32_t> peer_max_concurrent{100u};
+    std::atomic<uint32_t> atomic_next_sid{1u};
+    std::atomic<int64_t> last_active_ms{0};
+
+    std::thread io_thread;
+
+    // Owned exclusively by io_thread:
+    std::unordered_map<uint32_t, std::shared_ptr<StreamState>> active_streams;
+    uint32_t next_stream_id = 1u;
+    bool preface_sent = false;
+    uint32_t peer_max_frame_size = 16384u;
+    uint32_t peer_initial_window_size = 65535u;
+    int64_t conn_send_window = 65535;
+    uint32_t pending_conn_recv_window = 0;
+    HpackCodec enc;
+    HpackCodec dec;
+
+    std::vector<uint8_t> tx_buf;
+    size_t tx_off = 0;
+    std::vector<uint8_t> rx_buf;
+    size_t rx_off = 0;
+
+    // CONTINUATION header block reassembly (RFC 9113 §6.10)
+    uint32_t cont_stream_id = 0;
+    bool cont_end_stream = false;
+    std::vector<uint8_t> cont_hdr_block;
+
+    void wake_io() {
+        if (wake_fds[1] >= 0) {
+            uint8_t b = 1;
+            ssize_t r = ::write(wake_fds[1], &b, 1);
+            (void)r;
+        }
+    }
+
+    void drain_wake() {
+        if (wake_fds[0] < 0) return;
+        uint8_t tmp[64];
+        while (::read(wake_fds[0], tmp, sizeof(tmp)) > 0) {}
+    }
+
+    void queue_rst_stream(uint32_t sid, uint32_t err_code) {
+        uint8_t pl[4];
+        abi::wr_be32(pl, err_code);
+        append_frame(tx_buf, H2FrameType::RstStream, 0, sid, pl, 4);
+    }
+
+    void pump_upload_data() {
+        if (conn_send_window <= 0) return;
+        for (auto& kv : active_streams) {
+            auto& st = kv.second;
+            if (st->req_body_off >= st->req_body.size()) continue;
+            while (st->req_body_off < st->req_body.size() && conn_send_window > 0 && st->send_window > 0) {
+                const size_t rem = st->req_body.size() - st->req_body_off;
+                const size_t win = static_cast<size_t>(std::min(conn_send_window, st->send_window));
+                const size_t take = std::min<size_t>(rem, std::min<size_t>(peer_max_frame_size, win));
+                const bool is_last = (st->req_body_off + take == st->req_body.size());
+                append_frame(tx_buf, H2FrameType::Data, is_last ? h2_flags::kEndStream : 0,
+                             st->stream_id, st->req_body.data() + st->req_body_off, take);
+                st->req_body_off += take;
+                conn_send_window -= static_cast<int64_t>(take);
+                st->send_window -= static_cast<int64_t>(take);
+                if (is_last) {
+                    std::vector<uint8_t>().swap(st->req_body);
+                    st->req_body_off = 0;
+                    break;
+                }
+            }
+            if (conn_send_window <= 0) break;
+        }
+    }
+
+    void start_queued_streams() {
+        const uint32_t max_conc = std::max<uint32_t>(1u, peer_max_concurrent.load(std::memory_order_relaxed));
+        std::vector<std::shared_ptr<StreamState>> to_start;
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            while (!submit_queue.empty()) {
+                auto& front = submit_queue.front();
+                bool is_canc = false;
+                {
+                    std::lock_guard<std::mutex> slk(front->mu);
+                    is_canc = front->cancelled;
+                }
+                if (is_canc) {
+                    submit_queue.pop_front();
+                    continue;
+                }
+                if (goaway.load(std::memory_order_acquire) || next_stream_id > kMaxStreamId - 2u) {
+                    auto st = std::move(front);
+                    submit_queue.pop_front();
+                    {
+                        std::lock_guard<std::mutex> slk(st->mu);
+                        st->error = "HTTP/2 session draining";
+                        st->retryable = true;
+                        st->ended = true;
+                    }
+                    st->cv.notify_all();
+                    continue;
+                }
+                if (active_streams.size() + to_start.size() >= max_conc) break;
+                to_start.push_back(std::move(front));
+                submit_queue.pop_front();
+            }
+        }
+
+        if (to_start.empty()) return;
+
+        // Coalesce initial preface + SETTINGS + connection WINDOW_UPDATE + first stream HEADERS into 1 write!
+        if (!preface_sent) {
+            append_preface_and_settings(tx_buf);
+            preface_sent = true;
+        }
+
+        for (auto& st : to_start) {
+            const uint32_t sid = next_stream_id;
+            next_stream_id = (next_stream_id <= kMaxStreamId - 2u) ? (next_stream_id + 2u) : (kMaxStreamId + 1u);
+            atomic_next_sid.store(next_stream_id, std::memory_order_relaxed);
+
+            {
+                std::lock_guard<std::mutex> slk(st->mu);
+                st->stream_id = sid;
+            }
+            st->send_window = static_cast<int64_t>(peer_initial_window_size);
+
+            std::vector<uint8_t> hblock;
+            enc.encode(st->req_headers, hblock);
+            append_headers_frames(tx_buf, sid, hblock, st->req_body.empty(), peer_max_frame_size);
+            active_streams.emplace(sid, std::move(st));
+        }
+
+        active_count.store(active_streams.size(), std::memory_order_release);
+        last_active_ms.store(h2_monotonic_ms(), std::memory_order_relaxed);
+        pump_upload_data();
+    }
+
+    void process_cancellations() {
+        std::vector<uint32_t> cids;
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            if (cancel_ids.empty()) return;
+            cids.swap(cancel_ids);
+        }
+        for (uint32_t sid : cids) {
+            auto it = active_streams.find(sid);
+            if (it != active_streams.end()) {
+                queue_rst_stream(sid, 0x08u); // CANCEL
+                active_streams.erase(it);
+            }
+        }
+        active_count.store(active_streams.size(), std::memory_order_release);
+    }
+
+    bool process_frames() {
+        while (rx_buf.size() - rx_off >= 9) {
+            const uint8_t* p = rx_buf.data() + rx_off;
+            const uint32_t plen = (static_cast<uint32_t>(p[0]) << 16) |
+                                  (static_cast<uint32_t>(p[1]) << 8) |
+                                  static_cast<uint32_t>(p[2]);
+            if (plen > (16u << 20)) return false;
+            if (rx_buf.size() - rx_off < 9u + plen) break;
+
+            const H2FrameType ftype = static_cast<H2FrameType>(p[3]);
+            const uint8_t fflags = p[4];
+            const uint32_t sid = abi::rd_be32(p + 5) & 0x7FFFFFFFu;
+            const uint8_t* pl = p + 9;
+            rx_off += 9u + plen;
+            last_active_ms.store(h2_monotonic_ms(), std::memory_order_relaxed);
+
+            if (ftype == H2FrameType::Settings) {
+                if ((fflags & h2_flags::kAck) == 0) {
+                    for (size_t off = 0; off + 6 <= plen; off += 6) {
+                        const uint16_t set_id = abi::rd_be16(pl + off);
+                        const uint32_t sval = abi::rd_be32(pl + off + 2);
+                        if (set_id == 0x0001u) {
+                            enc.set_max_table_size(std::min<size_t>(sval, 65536u));
+                        } else if (set_id == 0x0003u) {
+                            peer_max_concurrent.store(std::max<uint32_t>(1u, sval), std::memory_order_relaxed);
+                        } else if (set_id == 0x0004u) {
+                            const int64_t delta = static_cast<int64_t>(sval) - static_cast<int64_t>(peer_initial_window_size);
+                            peer_initial_window_size = sval;
+                            for (auto& kv : active_streams) kv.second->send_window += delta;
+                        } else if (set_id == 0x0005u && sval >= 16384u) {
+                            peer_max_frame_size = std::min<uint32_t>(sval, 65536u);
+                        }
+                    }
+                    append_frame(tx_buf, H2FrameType::Settings, h2_flags::kAck, 0, nullptr, 0);
+                    pump_upload_data();
+                }
+            } else if (ftype == H2FrameType::Ping) {
+                if ((fflags & h2_flags::kAck) == 0 && plen == 8) {
+                    append_frame(tx_buf, H2FrameType::Ping, h2_flags::kAck, 0, pl, 8);
+                }
+            } else if (ftype == H2FrameType::WindowUpdate) {
+                if (plen == 4) {
+                    const uint32_t inc = abi::rd_be32(pl) & 0x7FFFFFFFu;
+                    if (inc > 0) {
+                        if (sid == 0) {
+                            conn_send_window += inc;
+                        } else {
+                            auto it = active_streams.find(sid);
+                            if (it != active_streams.end()) it->second->send_window += inc;
+                        }
+                        pump_upload_data();
+                    }
+                }
+            } else if (ftype == H2FrameType::GoAway) {
+                goaway.store(true, std::memory_order_release);
+                const uint32_t last_sid = (plen >= 4) ? (abi::rd_be32(pl) & 0x7FFFFFFFu) : 0u;
+                // Fail streams > last_sid (server never processed them -> retryable!)
+                for (auto it = active_streams.begin(); it != active_streams.end(); ) {
+                    if (it->first > last_sid) {
+                        auto st = it->second;
+                        it = active_streams.erase(it);
+                        {
+                            std::lock_guard<std::mutex> slk(st->mu);
+                            st->error = "HTTP/2 GOAWAY";
+                            st->retryable = (st->status == 0);
+                            st->ended = true;
+                        }
+                        st->cv.notify_all();
+                    } else {
+                        ++it;
+                    }
+                }
+                active_count.store(active_streams.size(), std::memory_order_release);
+                start_queued_streams(); // Fails queued requests as retryable
+            } else if (ftype == H2FrameType::RstStream) {
+                auto it = active_streams.find(sid);
+                if (it != active_streams.end()) {
+                    auto st = it->second;
+                    active_streams.erase(it);
+                    active_count.store(active_streams.size(), std::memory_order_release);
+                    {
+                        std::lock_guard<std::mutex> slk(st->mu);
+                        st->error = "HTTP/2 RST_STREAM";
+                        st->ended = true;
+                    }
+                    st->cv.notify_all();
+                }
+            } else if (ftype == H2FrameType::Headers || ftype == H2FrameType::Continuation) {
+                size_t start = 0;
+                size_t end = plen;
+                if (ftype == H2FrameType::Headers) {
+                    uint8_t pad = 0;
+                    if (fflags & h2_flags::kPadded) {
+                        if (start < end) pad = pl[start++];
+                    }
+                    if (fflags & h2_flags::kPriority) {
+                        start = (start + 5 <= end) ? (start + 5) : end;
+                    }
+                    if (pad <= end - start) end -= pad;
+                    else end = start;
+                    cont_stream_id = sid;
+                    cont_end_stream = (fflags & h2_flags::kEndStream) != 0;
+                    cont_hdr_block.clear();
+                } else {
+                    if (sid != cont_stream_id) return false;
+                }
+                if (start < end) {
+                    cont_hdr_block.insert(cont_hdr_block.end(), pl + start, pl + end);
+                }
+                if (fflags & h2_flags::kEndHeaders) {
+                    // Always decode HPACK to keep dynamic table synchronized even for cancelled streams.
+                    H2HeaderList decoded;
+                    if (!dec.decode(cont_hdr_block.data(), cont_hdr_block.size(), decoded)) {
+                        return false;
+                    }
+                    cont_hdr_block.clear();
+                    auto it = active_streams.find(cont_stream_id);
+                    if (it != active_streams.end()) {
+                        auto st = it->second;
+                        if (cont_end_stream) {
+                            active_streams.erase(it);
+                            active_count.store(active_streams.size(), std::memory_order_release);
+                        }
+                        {
+                            std::lock_guard<std::mutex> slk(st->mu);
+                            if (st->status >= 100 && st->status < 200) {
+                                st->status = 0;
+                                st->headers.clear();
+                            }
+                            for (auto& kv : decoded) {
+                                if (kv.first == ":status") {
+                                    st->status = std::atoi(kv.second.c_str());
+                                } else {
+                                    st->headers.push_back(std::move(kv));
+                                }
+                            }
+                            st->headers_updated = true;
+                            if (cont_end_stream) st->ended = true;
+                        }
+                        st->cv.notify_all();
+                    }
+                    cont_stream_id = 0;
+                    cont_end_stream = false;
+                }
+            } else if (ftype == H2FrameType::Data) {
+                size_t start = 0;
+                size_t end = plen;
+                if (fflags & h2_flags::kPadded) {
+                    uint8_t pad = (start < end) ? pl[start++] : 0;
+                    if (pad <= end - start) end -= pad;
+                    else end = start;
+                }
+                // RFC 9113 §6.9: connection flow control always counts full DATA payload (even for cancelled streams)
+                if (plen > 0) {
+                    pending_conn_recv_window += plen;
+                    if (pending_conn_recv_window >= 65536u) {
+                        uint8_t wu0[4];
+                        abi::wr_be32(wu0, pending_conn_recv_window);
+                        append_frame(tx_buf, H2FrameType::WindowUpdate, 0, 0, wu0, 4);
+                        pending_conn_recv_window = 0;
+                    }
+                }
+                auto it = active_streams.find(sid);
+                if (it != active_streams.end()) {
+                    auto st = it->second;
+                    const bool end_stream = (fflags & h2_flags::kEndStream) != 0;
+                    if (plen > 0 && !end_stream) {
+                        st->pending_recv_window += plen;
+                        if (st->pending_recv_window >= 65536u) {
+                            uint8_t wu1[4];
+                            abi::wr_be32(wu1, st->pending_recv_window);
+                            append_frame(tx_buf, H2FrameType::WindowUpdate, 0, sid, wu1, 4);
+                            st->pending_recv_window = 0;
+                        }
+                    }
+                    if (end_stream) {
+                        active_streams.erase(it);
+                        active_count.store(active_streams.size(), std::memory_order_release);
+                    }
+                    {
+                        std::lock_guard<std::mutex> slk(st->mu);
+                        if (start < end) {
+                            if (st->streaming) {
+                                st->rx_chunks.emplace_back(pl + start, pl + end);
+                            } else {
+                                st->body.insert(st->body.end(), pl + start, pl + end);
+                            }
+                        }
+                        if (end_stream) st->ended = true;
+                    }
+                    st->cv.notify_all();
+                }
+            }
+        }
+        if (rx_off > 0) {
+            if (rx_off == rx_buf.size()) {
+                rx_buf.clear();
+                rx_off = 0;
+            } else if (rx_off >= 65536u) {
+                rx_buf.erase(rx_buf.begin(), rx_buf.begin() + static_cast<ptrdiff_t>(rx_off));
+                rx_off = 0;
+            }
+        }
+        return true;
+    }
+
+    void fail_all_streams(const char* err_msg) {
+        closed.store(true, std::memory_order_release);
+        std::deque<std::shared_ptr<StreamState>> queued;
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            queued.swap(submit_queue);
+        }
+        for (auto& st : queued) {
+            {
+                std::lock_guard<std::mutex> slk(st->mu);
+                if (!st->ended) {
+                    st->error = err_msg;
+                    st->retryable = true;
+                    st->ended = true;
+                }
+            }
+            st->cv.notify_all();
+        }
+        for (auto& kv : active_streams) {
+            auto& st = kv.second;
+            {
+                std::lock_guard<std::mutex> slk(st->mu);
+                if (!st->ended) {
+                    st->error = err_msg;
+                    st->retryable = (st->status == 0 && st->body.empty() && st->rx_chunks.empty());
+                    st->ended = true;
+                }
+            }
+            st->cv.notify_all();
+        }
+        active_streams.clear();
+        active_count.store(0, std::memory_order_release);
+    }
+
+    void io_loop() {
+        last_active_ms.store(h2_monotonic_ms(), std::memory_order_relaxed);
+        const char* close_reason = "HTTP/2 session closed";
+
+        while (!stop.load(std::memory_order_acquire)) {
+            process_cancellations();
+            start_queued_streams();
+            pump_upload_data();
+
+            // 1. Flush outgoing tx_buf
+            bool tx_want_write = false;
+            bool tx_want_read = false;
+            bool fatal = false;
+            while (tx_off < tx_buf.size()) {
+                size_t written = 0;
+                TlsIoResult wr = tls->try_write_nonblock(tx_buf.data() + tx_off, tx_buf.size() - tx_off, written);
+                if (wr == TlsIoResult::Ok) {
+                    tx_off += written;
+                    last_active_ms.store(h2_monotonic_ms(), std::memory_order_relaxed);
+                } else if (wr == TlsIoResult::WantWrite) {
+                    tx_want_write = true;
+                    break;
+                } else if (wr == TlsIoResult::WantRead) {
+                    tx_want_read = true;
+                    break;
+                } else {
+                    close_reason = "HTTP/2 write failed";
+                    fatal = true;
+                    break;
+                }
+            }
+            if (tx_off == tx_buf.size()) {
+                tx_buf.clear();
+                tx_off = 0;
+            } else if (tx_off >= 65536u) {
+                tx_buf.erase(tx_buf.begin(), tx_buf.begin() + static_cast<ptrdiff_t>(tx_off));
+                tx_off = 0;
+            }
+            if (fatal) break;
+
+            // 2. Drain incoming TLS bytes & process frames
+            bool rx_want_write = false;
+            uint8_t tmp[16384];
+            size_t total_read_this_iter = 0;
+            while (total_read_this_iter < 262144u) {
+                size_t got = 0;
+                TlsIoResult rr = tls->try_read_nonblock(tmp, sizeof(tmp), got);
+                if (rr == TlsIoResult::Ok && got > 0) {
+                    rx_buf.insert(rx_buf.end(), tmp, tmp + got);
+                    total_read_this_iter += got;
+                    if (!process_frames()) {
+                        close_reason = "HTTP/2 protocol error";
+                        fatal = true;
+                        break;
+                    }
+                } else if (rr == TlsIoResult::WantRead) {
+                    break;
+                } else if (rr == TlsIoResult::WantWrite) {
+                    rx_want_write = true;
+                    break;
+                } else if (rr == TlsIoResult::Eof) {
+                    close_reason = "Unexpected EOF in HTTP/2 stream";
+                    fatal = true;
+                    break;
+                } else {
+                    close_reason = "HTTP/2 read error";
+                    fatal = true;
+                    break;
+                }
+            }
+            if (fatal) break;
+
+            // If frame processing queued new tx frames (SETTINGS ACK / PING ACK / WINDOW_UPDATE), flush immediately!
+            if (tx_off < tx_buf.size() && !tx_want_write && !tx_want_read) continue;
+            // If OpenSSL still has buffered decrypted plaintext, keep reading!
+            if (tls->pending() > 0) continue;
+
+            // Exit cleanly once GOAWAY is drained or idle TTL elapsed with no active/queued streams
+            bool any_queued = false;
+            {
+                std::lock_guard<std::mutex> lk(mu);
+                any_queued = !submit_queue.empty() || !cancel_ids.empty();
+            }
+            if (any_queued) continue;
+
+            if (active_streams.empty()) {
+                if (goaway.load(std::memory_order_acquire)) break;
+                if (h2_monotonic_ms() - last_active_ms.load(std::memory_order_relaxed) >= kIdleTtlMs) break;
+            }
+
+            // 3. Poll socket + wake pipe
+            short fd_ev = POLLIN;
+            if (tx_want_write || rx_want_write || tx_off < tx_buf.size()) fd_ev |= POLLOUT;
+            struct pollfd pfds[2] = {
+                {fd, fd_ev, 0},
+                {wake_fds[0], POLLIN, 0},
+            };
+            const int poll_ms = active_streams.empty() ? 500 : 50;
+            int pr = ::poll(pfds, 2, poll_ms);
+            if (pr > 0) {
+                if (pfds[1].revents & POLLIN) drain_wake();
+                if (pfds[0].revents & (POLLERR | POLLNVAL)) {
+                    close_reason = "HTTP/2 socket error";
+                    break;
+                }
+            } else if (pr < 0 && errno != EINTR) {
+                close_reason = "HTTP/2 poll error";
+                break;
+            }
+        }
+
+        fail_all_streams(close_reason);
+        if (tls) { tls->close(); tls.reset(); }
+        if (fd >= 0) { ::close(fd); fd = -1; }
+    }
+};
+
+H2Session::H2Session(std::unique_ptr<Impl> impl) : _impl(std::move(impl)) {}
+
+std::shared_ptr<H2Session> H2Session::create(int sock_fd, std::unique_ptr<TlsStream> tls) {
+    if (sock_fd < 0 || !tls) return nullptr;
+    auto impl = std::make_unique<Impl>();
+    if (::pipe(impl->wake_fds) != 0) {
+        return nullptr;
+    }
+    for (int i = 0; i < 2; ++i) {
+        int fl = ::fcntl(impl->wake_fds[i], F_GETFL, 0);
+        if (fl >= 0) ::fcntl(impl->wake_fds[i], F_SETFL, fl | O_NONBLOCK);
+    }
+    int sfl = ::fcntl(sock_fd, F_GETFL, 0);
+    if (sfl >= 0) ::fcntl(sock_fd, F_SETFL, sfl | O_NONBLOCK);
+
+    impl->fd = sock_fd;
+    impl->tls = std::move(tls);
+    impl->last_active_ms.store(h2_monotonic_ms(), std::memory_order_relaxed);
+    Impl* raw = impl.get();
+    impl->io_thread = std::thread([raw]() { raw->io_loop(); });
+    return std::shared_ptr<H2Session>(new H2Session(std::move(impl)));
+}
+
+H2Session::~H2Session() {
+    shutdown();
+}
+
+void H2Session::shutdown() {
+    if (!_impl) return;
+    _impl->stop.store(true, std::memory_order_release);
+    _impl->wake_io();
+    if (_impl->io_thread.joinable()) {
+        _impl->io_thread.join();
+    }
+    for (int i = 0; i < 2; ++i) {
+        if (_impl->wake_fds[i] >= 0) {
+            ::close(_impl->wake_fds[i]);
+            _impl->wake_fds[i] = -1;
+        }
+    }
+}
+
+bool H2Session::is_usable() const {
+    if (!_impl) return false;
+    return !_impl->closed.load(std::memory_order_acquire) &&
+           !_impl->goaway.load(std::memory_order_acquire) &&
+           !_impl->stop.load(std::memory_order_acquire) &&
+           _impl->atomic_next_sid.load(std::memory_order_relaxed) <= Impl::kMaxStreamId - 2u;
+}
+
+bool H2Session::has_capacity() const {
+    if (!is_usable()) return false;
+    return _impl->active_count.load(std::memory_order_acquire) <
+           _impl->peer_max_concurrent.load(std::memory_order_relaxed);
+}
+
+size_t H2Session::active_streams() const {
+    return _impl ? _impl->active_count.load(std::memory_order_acquire) : 0;
+}
+
+int64_t H2Session::last_active_ms() const {
+    return _impl ? _impl->last_active_ms.load(std::memory_order_relaxed) : 0;
+}
+
+H2ExchangeResult H2Session::request(const H2HeaderList& req_headers,
+                                    const uint8_t* req_body, size_t req_body_len,
+                                    const CancelToken& cancel,
+                                    int idle_timeout_ms,
+                                    int64_t total_deadline_ms,
+                                    const H2StreamHeadersCb& on_headers,
+                                    const H2StreamDataCb& on_data) {
+    H2ExchangeResult res;
+    if (!_impl || !is_usable()) {
+        res.error = "HTTP/2 session closed";
+        res.retryable = true;
+        return res;
+    }
+    if (cancel.is_cancelled()) {
+        res.error = "HTTP/2 request cancelled";
+        res.aborted = true;
+        return res;
+    }
+
+    auto st = std::make_shared<Impl::StreamState>();
+    st->req_headers = req_headers;
+    if (req_body && req_body_len > 0) {
+        st->req_body.assign(req_body, req_body + req_body_len);
+    }
+    const bool streaming = static_cast<bool>(on_headers) || static_cast<bool>(on_data);
+    st->streaming = streaming;
+
+    {
+        std::lock_guard<std::mutex> lk(_impl->mu);
+        if (_impl->closed.load(std::memory_order_acquire) ||
+            _impl->goaway.load(std::memory_order_acquire) ||
+            _impl->stop.load(std::memory_order_acquire)) {
+            res.error = "HTTP/2 session closed";
+            res.retryable = true;
+            return res;
+        }
+        _impl->submit_queue.push_back(st);
+    }
+    _impl->wake_io();
+
+    auto cancel_stream = [&]() {
+        uint32_t sid = 0;
+        {
+            std::lock_guard<std::mutex> slk(st->mu);
+            st->cancelled = true;
+            sid = st->stream_id;
+        }
+        if (sid != 0) {
+            std::lock_guard<std::mutex> lk(_impl->mu);
+            _impl->cancel_ids.push_back(sid);
+        }
+        _impl->wake_io();
+    };
+
+    int64_t last_activity = h2_monotonic_ms();
+    bool headers_delivered = false;
+    bool callback_aborted = false;
+
+    for (;;) {
+        int cb_status = 0;
+        H2HeaderList cb_headers;
+        bool fire_headers = false;
+        std::deque<std::vector<uint8_t>> chunks;
+        bool done = false;
+
+        {
+            std::unique_lock<std::mutex> slk(st->mu);
+            st->cv.wait_for(slk, std::chrono::milliseconds(50), [&]() {
+                return st->ended || st->headers_updated || !st->rx_chunks.empty();
+            });
+            if (st->headers_updated) {
+                st->headers_updated = false;
+                last_activity = h2_monotonic_ms();
+                if (streaming && on_headers && !headers_delivered && st->status >= 200) {
+                    cb_status = st->status;
+                    cb_headers = st->headers;
+                    fire_headers = true;
+                    headers_delivered = true;
+                }
+            }
+            if (!st->rx_chunks.empty()) {
+                chunks.swap(st->rx_chunks);
+                last_activity = h2_monotonic_ms();
+            }
+            done = st->ended;
+        }
+
+        if (fire_headers) {
+            if (!on_headers(cb_status, cb_headers)) {
+                callback_aborted = true;
+                res.aborted = true;
+                cancel_stream();
+                break;
+            }
+        }
+        if (!chunks.empty() && on_data) {
+            for (const auto& ch : chunks) {
+                if (!ch.empty() && !on_data(ch.data(), ch.size())) {
+                    callback_aborted = true;
+                    res.aborted = true;
+                    cancel_stream();
+                    break;
+                }
+            }
+            if (callback_aborted) break;
+        }
+
+        if (done) break;
+
+        if (cancel.is_cancelled()) {
+            res.error = "HTTP/2 request cancelled";
+            res.aborted = true;
+            cancel_stream();
+            break;
+        }
+
+        const int64_t now = h2_monotonic_ms();
+        if ((total_deadline_ms > 0 && now >= total_deadline_ms) ||
+            (idle_timeout_ms > 0 && now - last_activity >= idle_timeout_ms)) {
+            res.error = "HTTP/2 request timed out";
+            cancel_stream();
+            break;
+        }
+    }
+
+    {
+        std::lock_guard<std::mutex> slk(st->mu);
+        res.status = st->status;
+        res.headers = std::move(st->headers);
+        if (!streaming) res.body = std::move(st->body);
+        if (res.error.empty()) res.error = std::move(st->error);
+        res.retryable = st->retryable;
+    }
+    return res;
+}
+
+#endif // !BRWSR_KRNL
 
 } // namespace brwsr

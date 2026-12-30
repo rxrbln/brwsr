@@ -4,6 +4,7 @@
 
 #include "gfx/canvas.h"
 #include "core/str.h"
+#include "gfx/gl_tex_retire.h"
 
 #include "abi/utf8.h"
 #include "common/image_png.h"
@@ -78,17 +79,23 @@ void Canvas2D::resize(int width, int height) {
     int w = std::clamp(width, 1, 2048);
     int h = std::clamp(height, 1, 2048);
     if (!_img) _img = std::make_shared<Image>();
+    if (_img->gl_tex_id != 0 && (_img->width != w || _img->height != h)) {
+        retire_gl_texture(_img->gl_tex_id);
+        _img->gl_tex_id = 0;
+        _img->gl_tex_version = 0;
+    }
     _img->width = w;
     _img->height = h;
     _img->rgba.assign(static_cast<size_t>(w) * h * 4, 0);
-    _img->gl_tex_id = 0;
+    ++_img->anim_version;
     _state = State{};
     _stack.clear();
     _path.clear();
 }
 
 void Canvas2D::mark_mutated() {
-    if (_img) _img->gl_tex_id = 0;
+    // Keep existing gl_tex_id alive so GlRenderer updates it in-place with glTexSubImage2D!
+    if (_img) ++_img->anim_version;
 }
 
 void Canvas2D::save() {
@@ -298,6 +305,107 @@ void Canvas2D::clear_rect(float x, float y, float w, float h) {
 
 void Canvas2D::fill_rect(float x, float y, float w, float h) {
     if (!_img || w == 0 || h == 0) return;
+    // Fast axis-aligned path (pure translate/scale): skips 4x polygon scanline rasterizer
+    if (std::fabs(_state.xf.b) < 1e-6f && std::fabs(_state.xf.c) < 1e-6f) {
+        auto p0 = _state.xf.apply(x, y);
+        auto p1 = _state.xf.apply(x + w, y + h);
+        float rx0 = std::min(p0.first, p1.first);
+        float rx1 = std::max(p0.first, p1.first);
+        float ry0 = std::min(p0.second, p1.second);
+        float ry1 = std::max(p0.second, p1.second);
+        if (!std::isfinite(rx0) || !std::isfinite(rx1) || !std::isfinite(ry0) || !std::isfinite(ry1)) return;
+        const int cw = _img->width, ch = _img->height;
+        int x0 = std::max(0, static_cast<int>(std::floor(rx0)));
+        int y0 = std::max(0, static_cast<int>(std::floor(ry0)));
+        int x1 = std::min(cw, static_cast<int>(std::ceil(rx1)));
+        int y1 = std::min(ch, static_cast<int>(std::ceil(ry1)));
+        if (x0 >= x1 || y0 >= y1) return;
+
+        const bool use_grad = (_state.fill_grad.type != CanvasGradientSpec::Type::None);
+        const int ix0 = std::clamp(static_cast<int>(std::ceil(rx0)), x0, x1);
+        const int ix1 = std::clamp(static_cast<int>(std::floor(rx1)), ix0, x1);
+        const int iy0 = std::clamp(static_cast<int>(std::ceil(ry0)), y0, y1);
+        const int iy1 = std::clamp(static_cast<int>(std::floor(ry1)), iy0, y1);
+
+        if (!use_grad) {
+            const Color col = _state.fill_color;
+            const uint32_t eff_a = static_cast<uint32_t>(std::round(static_cast<float>(col.a) * _state.global_alpha));
+            if (eff_a == 0) return;
+
+            auto fill_edge_row = [&](int py, float cy_cov) {
+                if (cy_cov <= 0.0f) return;
+                for (int px = x0; px < x1; ++px) {
+                    float cx_cov = std::min(static_cast<float>(px + 1), rx1) - std::max(static_cast<float>(px), rx0);
+                    if (cx_cov <= 0.0f) continue;
+                    uint8_t cv = static_cast<uint8_t>(std::clamp(static_cast<int>(std::round(cx_cov * cy_cov * 255.0f)), 0, 255));
+                    if (cv) blend_px(px, py, col, cv);
+                }
+            };
+
+            for (int py = y0; py < iy0; ++py) {
+                fill_edge_row(py, std::min(static_cast<float>(py + 1), ry1) - std::max(static_cast<float>(py), ry0));
+            }
+            const uint8_t opaque_px[4] = {col.r, col.g, col.b, 255};
+            uint32_t opaque_word = 0;
+            std::memcpy(&opaque_word, opaque_px, 4);
+            for (int py = iy0; py < iy1; ++py) {
+                for (int px = x0; px < ix0; ++px) {
+                    float cx_cov = std::min(static_cast<float>(px + 1), rx1) - std::max(static_cast<float>(px), rx0);
+                    uint8_t cv = static_cast<uint8_t>(std::clamp(static_cast<int>(std::round(cx_cov * 255.0f)), 0, 255));
+                    if (cv) blend_px(px, py, col, cv);
+                }
+                if (ix1 > ix0) {
+                    uint8_t* dst = _img->rgba.data() + (static_cast<size_t>(py) * cw + static_cast<size_t>(ix0)) * 4u;
+                    const int span = ix1 - ix0;
+                    if (eff_a >= 255u) {
+                        int i = 0;
+                        for (; i + 4 <= span; i += 4, dst += 16) {
+                            std::memcpy(dst + 0,  &opaque_word, 4);
+                            std::memcpy(dst + 4,  &opaque_word, 4);
+                            std::memcpy(dst + 8,  &opaque_word, 4);
+                            std::memcpy(dst + 12, &opaque_word, 4);
+                        }
+                        for (; i < span; ++i, dst += 4) std::memcpy(dst, &opaque_word, 4);
+                    } else {
+                        const uint32_t inv_sa = 255u - eff_a;
+                        for (int i = 0; i < span; ++i, dst += 4) {
+                            uint32_t da = dst[3];
+                            uint32_t out_a = eff_a + (da * inv_sa + 127u) / 255u;
+                            if (out_a == 0) continue;
+                            uint32_t da_inv = da * inv_sa;
+                            dst[0] = static_cast<uint8_t>(std::min<uint32_t>(255u, (col.r * eff_a + (dst[0] * da_inv + 127u) / 255u + out_a / 2u) / out_a));
+                            dst[1] = static_cast<uint8_t>(std::min<uint32_t>(255u, (col.g * eff_a + (dst[1] * da_inv + 127u) / 255u + out_a / 2u) / out_a));
+                            dst[2] = static_cast<uint8_t>(std::min<uint32_t>(255u, (col.b * eff_a + (dst[2] * da_inv + 127u) / 255u + out_a / 2u) / out_a));
+                            dst[3] = static_cast<uint8_t>(std::min<uint32_t>(255u, out_a));
+                        }
+                    }
+                }
+                for (int px = ix1; px < x1; ++px) {
+                    float cx_cov = std::min(static_cast<float>(px + 1), rx1) - std::max(static_cast<float>(px), rx0);
+                    uint8_t cv = static_cast<uint8_t>(std::clamp(static_cast<int>(std::round(cx_cov * 255.0f)), 0, 255));
+                    if (cv) blend_px(px, py, col, cv);
+                }
+            }
+            for (int py = iy1; py < y1; ++py) {
+                fill_edge_row(py, std::min(static_cast<float>(py + 1), ry1) - std::max(static_cast<float>(py), ry0));
+            }
+        } else {
+            for (int py = y0; py < y1; ++py) {
+                float cy_cov = std::min(static_cast<float>(py + 1), ry1) - std::max(static_cast<float>(py), ry0);
+                if (cy_cov <= 0.0f) continue;
+                const float fy = static_cast<float>(py) + 0.5f;
+                for (int px = x0; px < x1; ++px) {
+                    float cx_cov = std::min(static_cast<float>(px + 1), rx1) - std::max(static_cast<float>(px), rx0);
+                    if (cx_cov <= 0.0f) continue;
+                    uint8_t cv = static_cast<uint8_t>(std::clamp(static_cast<int>(std::round(cx_cov * cy_cov * 255.0f)), 0, 255));
+                    if (cv) blend_px(px, py, _state.fill_grad.sample(static_cast<float>(px) + 0.5f, fy), cv);
+                }
+            }
+        }
+        mark_mutated();
+        return;
+    }
+
     Subpath sp;
     sp.closed = true;
     sp.pts = {
@@ -618,7 +726,11 @@ void Canvas2D::get_image_data(int x, int y, int w, int h, std::vector<uint8_t>& 
 
 void Canvas2D::put_image_data(const uint8_t* rgba, int w, int h, int dx, int dy) {
     if (!_img || !_img->valid() || !rgba || w <= 0 || h <= 0 || w > 8192 || h > 8192) return;
-    if (_img.use_count() > 1) _img = std::make_shared<Image>(*_img);
+    if (_img.use_count() > 1) {
+        _img = std::make_shared<Image>(*_img);
+        _img->gl_tex_id = 0;
+        _img->gl_tex_version = 0;
+    }
     for (int row = 0; row < h; ++row) {
         int64_t ty = static_cast<int64_t>(dy) + row;
         if (ty < 0 || ty >= _img->height) continue;

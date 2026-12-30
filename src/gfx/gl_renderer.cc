@@ -4,6 +4,8 @@
 
 #include "gfx/gl_renderer.h"
 #include "abi/utf8.h"
+#include "gfx/gl_gpu_accel.h"
+#include "gfx/gl_tex_retire.h"
 
 #include <algorithm>
 #include <array>
@@ -137,7 +139,8 @@ struct GlBatch {
         verts.push_back({ax3, ay3, u0, v1, r, g, b, a});
     }
 
-    void push_clip_geo(const ClipGeo& geo, float shift_y) {
+    void push_clip_geo(const ClipGeo& geo, float shift_y,
+                       const std::vector<std::pair<float, float>>* pre_tris = nullptr) {
         set_tex(0);
         if (geo.shape == ClipShape::Circle || geo.shape == ClipShape::Ellipse) {
             if (geo.rx <= 0.0f || geo.ry <= 0.0f) return;
@@ -152,7 +155,18 @@ struct GlBatch {
                 px = nx; py = ny;
             }
         } else if (geo.shape == ClipShape::Polygon && geo.poly.size() >= 3) {
-            // Simple ear-clipping triangulation (handles convex and concave simple polygons)
+            if (pre_tris) {
+                for (size_t i = 0; i + 2 < pre_tris->size(); i += 3) {
+                    const auto& a = (*pre_tris)[i + 0];
+                    const auto& b = (*pre_tris)[i + 1];
+                    const auto& c = (*pre_tris)[i + 2];
+                    push_tri(a.first, a.second + shift_y, 0.0f, 0.0f,
+                             b.first, b.second + shift_y, 0.0f, 0.0f,
+                             c.first, c.second + shift_y, 0.0f, 0.0f, 255, 255, 255, 255);
+                }
+                return;
+            }
+            // Fallback ear-clipping triangulation if caller didn't supply cached triangles
             std::vector<std::pair<float, float>> pts;
             pts.reserve(geo.poly.size());
             for (const auto& pt : geo.poly) pts.emplace_back(pt.first, pt.second + shift_y);
@@ -308,22 +322,22 @@ struct GlBatch {
             {r.x + rad,       r.y + rad,       ir.x + irad,        ir.y + irad,         kPi},
         };
 
-        std::vector<RingPt> ring;
-        ring.reserve(4 * (kSegs + 1) + 1);
+        std::array<RingPt, 4 * (kSegs + 1) + 1> ring;
+        size_t ring_len = 0;
         for (int c = 0; c < 4; ++c) {
             for (int s = 0; s <= kSegs; ++s) {
                 float a = cs[c].a0 + (kPi * 0.5f) * (static_cast<float>(s) / kSegs);
                 float ca_ = std::cos(a), sa_ = std::sin(a);
-                ring.push_back({cs[c].ox + ca_ * rad, cs[c].oy + sa_ * rad,
-                                cs[c].ix + ca_ * irad, cs[c].iy + sa_ * irad});
+                ring[ring_len++] = {cs[c].ox + ca_ * rad, cs[c].oy + sa_ * rad,
+                                    cs[c].ix + ca_ * irad, cs[c].iy + sa_ * irad};
             }
         }
-        ring.push_back(ring.front());
+        ring[ring_len++] = ring[0];
 
         const float seg_len = dotted ? std::max(1.5f, bw) : std::max(4.0f, bw * 3.0f);
         const float period = dotted ? std::max(3.0f, bw * 2.5f) : std::max(7.0f, bw * 5.0f);
         float dist = 0.0f;
-        for (size_t i = 0; i + 1 < ring.size(); ++i) {
+        for (size_t i = 0; i + 1 < ring_len; ++i) {
             const auto& p0 = ring[i];
             const auto& p1 = ring[i + 1];
             float mx0 = (p0.ox + p0.ix) * 0.5f, my0 = (p0.oy + p0.iy) * 0.5f;
@@ -400,6 +414,46 @@ struct GlBatch {
     }
 };
 
+uint64_t image_rgba_fingerprint(const Image& img) {
+    uint64_t h = 14695981039346656037ULL;
+    auto mix = [&](uint64_t v) { h ^= v; h *= 1099511628211ULL; };
+    mix(static_cast<uint64_t>(img.width));
+    mix(static_cast<uint64_t>(img.height));
+    mix(static_cast<uint64_t>(img.rgba.size()));
+    const size_t n = img.rgba.size();
+    if (n >= 4) {
+        const size_t samples = 8;
+        const size_t step = std::max<size_t>(4, ((n - 4) / samples) & ~size_t(3));
+        for (size_t i = 0, off = 0; i < samples && off + 4 <= n; ++i, off += step) {
+            uint32_t px = 0;
+            std::memcpy(&px, img.rgba.data() + off, 4);
+            mix(px);
+        }
+        uint32_t tail = 0;
+        std::memcpy(&tail, img.rgba.data() + n - 4, 4);
+        mix(tail);
+    }
+    return h;
+}
+
+uint64_t polygon_hash(const std::vector<std::pair<float, float>>& poly) {
+    uint64_t h = 14695981039346656037ULL;
+    auto mix_f = [&](float f) {
+        if (f == 0.0f) f = 0.0f;
+        uint32_t b = 0;
+        std::memcpy(&b, &f, 4);
+        h ^= b;
+        h *= 1099511628211ULL;
+    };
+    h ^= poly.size();
+    h *= 1099511628211ULL;
+    for (const auto& p : poly) {
+        mix_f(p.first);
+        mix_f(p.second);
+    }
+    return h;
+}
+
 } // namespace
 
 struct GlRenderer::Impl {
@@ -412,32 +466,152 @@ struct GlRenderer::Impl {
     bool   atlas_allocated = false;
     int    atlas_dirty_y0 = kAtlasSize;
     int    atlas_dirty_y1 = 0;
+    uint64_t frame_tick = 0;
     std::unordered_map<uint64_t, AtlasEntry> glyphs;
     GlBatch batch;
+    GlGpuAccel gpu_accel;
 
+    static constexpr size_t kMaxFilteredTex = 64;
     struct FilteredTexKey {
-        const Image* img = nullptr;
+        uint32_t base_tex_id = 0;
+        int      w = 0;
+        int      h = 0;
         uint32_t params = 0;
-        bool operator==(const FilteredTexKey& o) const { return img == o.img && params == o.params; }
+        uint64_t img_tag = 0; // image pointer identity only as tiebreaker alongside fingerprint check
+        bool operator==(const FilteredTexKey& o) const {
+            return base_tex_id == o.base_tex_id && w == o.w && h == o.h &&
+                   params == o.params && img_tag == o.img_tag;
+        }
     };
     struct FilteredTexHash {
         size_t operator()(const FilteredTexKey& k) const {
-            return std::hash<const void*>{}(k.img) ^ (static_cast<size_t>(k.params) * 2654435761u);
+            uint64_t h = static_cast<uint64_t>(k.base_tex_id) * 0x9E3779B97F4A7C15ULL;
+            h ^= (static_cast<uint64_t>(k.w) << 32) | static_cast<uint32_t>(k.h);
+            h *= 0xBF58476D1CE4E5B9ULL;
+            h ^= (static_cast<uint64_t>(k.params) << 17) ^ k.img_tag;
+            return static_cast<size_t>(h ^ (h >> 31));
         }
     };
     struct FilteredTexEntry {
-        GLuint tex = 0;
-        int w = 0;
-        int h = 0;
+        GLuint   tex = 0;
+        int      w = 0;
+        int      h = 0;
         uint64_t anim_version = 0;
+        uint64_t fingerprint = 0;
+        uint64_t last_used = 0;
     };
     std::unordered_map<FilteredTexKey, FilteredTexEntry, FilteredTexHash> filtered_tex;
+
+    static constexpr size_t kMaxPolyCache = 64;
+    struct PolyTriCacheEntry {
+        std::vector<std::pair<float, float>> poly;
+        std::vector<std::pair<float, float>> tris;
+        uint64_t last_used = 0;
+    };
+    std::unordered_map<uint64_t, PolyTriCacheEntry> poly_tri_cache;
+
+    const std::vector<std::pair<float, float>>& get_polygon_tris(const ClipGeo& geo) {
+        const uint64_t key = polygon_hash(geo.poly);
+        auto it = poly_tri_cache.find(key);
+        if (it != poly_tri_cache.end() && it->second.poly == geo.poly) {
+            it->second.last_used = frame_tick;
+            return it->second.tris;
+        }
+        if (poly_tri_cache.size() >= kMaxPolyCache) {
+            auto victim = poly_tri_cache.begin();
+            for (auto pit = poly_tri_cache.begin(); pit != poly_tri_cache.end(); ++pit) {
+                if (pit->second.last_used < victim->second.last_used) victim = pit;
+            }
+            poly_tri_cache.erase(victim);
+        }
+        PolyTriCacheEntry entry;
+        entry.poly = geo.poly;
+        entry.last_used = frame_tick;
+        std::vector<std::pair<float, float>> pts = geo.poly;
+        float area2 = 0.0f;
+        for (size_t i = 0; i < pts.size(); ++i) {
+            const auto& a = pts[i];
+            const auto& b = pts[(i + 1) % pts.size()];
+            area2 += a.first * b.second - b.first * a.second;
+        }
+        if (area2 < 0.0f) std::reverse(pts.begin(), pts.end());
+        auto cross2 = [](std::pair<float, float> a, std::pair<float, float> b, std::pair<float, float> c) {
+            return (b.first - a.first) * (c.second - a.second) - (b.second - a.second) * (c.first - a.first);
+        };
+        auto pt_in_tri = [&](std::pair<float, float> p, std::pair<float, float> a, std::pair<float, float> b, std::pair<float, float> c) {
+            return cross2(a, b, p) >= 0.0f && cross2(b, c, p) >= 0.0f && cross2(c, a, p) >= 0.0f;
+        };
+        entry.tris.reserve(pts.size() * 3);
+        int guard = static_cast<int>(pts.size() * pts.size()) + 4;
+        while (pts.size() > 3 && guard-- > 0) {
+            bool clipped = false;
+            for (size_t i = 0; i < pts.size(); ++i) {
+                const auto& a = pts[(i + pts.size() - 1) % pts.size()];
+                const auto& b = pts[i];
+                const auto& c = pts[(i + 1) % pts.size()];
+                if (cross2(a, b, c) <= 1e-4f) continue;
+                bool any_in = false;
+                for (size_t j = 0; j < pts.size(); ++j) {
+                    if (j == i || j == (i + pts.size() - 1) % pts.size() || j == (i + 1) % pts.size()) continue;
+                    if (pt_in_tri(pts[j], a, b, c)) { any_in = true; break; }
+                }
+                if (!any_in) {
+                    entry.tris.push_back(a);
+                    entry.tris.push_back(b);
+                    entry.tris.push_back(c);
+                    pts.erase(pts.begin() + static_cast<ptrdiff_t>(i));
+                    clipped = true;
+                    break;
+                }
+            }
+            if (!clipped) break;
+        }
+        if (pts.size() >= 3) {
+            for (size_t i = 1; i + 1 < pts.size(); ++i) {
+                entry.tris.push_back(pts[0]);
+                entry.tris.push_back(pts[i]);
+                entry.tris.push_back(pts[i + 1]);
+            }
+        }
+        auto& slot = poly_tri_cache[key];
+        slot = std::move(entry);
+        return slot.tris;
+    }
 
     void clear_filtered_textures() {
         for (auto& kv : filtered_tex) {
             if (kv.second.tex != 0) glDeleteTextures(1, &kv.second.tex);
         }
         filtered_tex.clear();
+    }
+
+    void reclaim_retired_textures(TileCache* cache = nullptr) {
+        std::vector<uint32_t> retired;
+        drain_retired_gl_textures(retired);
+        if (cache) cache->take_retired_gl_textures(retired);
+        if (retired.empty()) return;
+        for (uint32_t id : retired) {
+            if (id != 0) {
+                GLuint tid = static_cast<GLuint>(id);
+                glDeleteTextures(1, &tid);
+            }
+        }
+        if (!filtered_tex.empty()) {
+            for (auto it = filtered_tex.begin(); it != filtered_tex.end();) {
+                bool stale = false;
+                if (it->first.base_tex_id != 0) {
+                    for (uint32_t id : retired) {
+                        if (id == it->first.base_tex_id) { stale = true; break; }
+                    }
+                }
+                if (stale) {
+                    if (it->second.tex != 0) glDeleteTextures(1, &it->second.tex);
+                    it = filtered_tex.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+        }
     }
 
     void reset_atlas() {
@@ -522,10 +696,18 @@ struct GlRenderer::Impl {
         const bool has_filter = invert || gs_q > 0u || br_q != 100u;
         if (has_filter) {
             const uint32_t params = (invert ? 1u : 0u) | (gs_q << 1) | (br_q << 9);
-            FilteredTexKey key{&img, params};
+            const uint64_t fp = image_rgba_fingerprint(img);
+            FilteredTexKey key{
+                img.gl_tex_id,
+                img.width,
+                img.height,
+                params,
+                img.gl_tex_id != 0 ? 0u : static_cast<uint64_t>(reinterpret_cast<uintptr_t>(&img))
+            };
             auto it = filtered_tex.find(key);
             if (it != filtered_tex.end() && it->second.w == img.width && it->second.h == img.height &&
-                it->second.anim_version == img.anim_version) {
+                it->second.anim_version == img.anim_version && it->second.fingerprint == fp) {
+                it->second.last_used = frame_tick;
                 return it->second.tex;
             }
             GLuint reuse_id = 0;
@@ -537,7 +719,14 @@ struct GlRenderer::Impl {
                     filtered_tex.erase(it);
                 }
             }
-            if (reuse_id == 0 && filtered_tex.size() >= 256) clear_filtered_textures();
+            if (reuse_id == 0 && filtered_tex.size() >= kMaxFilteredTex) {
+                auto victim = filtered_tex.begin();
+                for (auto fit = filtered_tex.begin(); fit != filtered_tex.end(); ++fit) {
+                    if (fit->second.last_used < victim->second.last_used) victim = fit;
+                }
+                if (victim->second.tex != 0) glDeleteTextures(1, &victim->second.tex);
+                filtered_tex.erase(victim);
+            }
 
             std::vector<uint8_t> tmp(img.rgba.size());
             const float g = static_cast<float>(gs_q) / 255.0f;
@@ -567,7 +756,7 @@ struct GlRenderer::Impl {
                 glBindTexture(GL_TEXTURE_2D, reuse_id);
                 glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, img.width, img.height,
                                 GL_RGBA, GL_UNSIGNED_BYTE, tmp.data());
-                filtered_tex[key] = {reuse_id, img.width, img.height, img.anim_version};
+                filtered_tex[key] = {reuse_id, img.width, img.height, img.anim_version, fp, frame_tick};
                 return reuse_id;
             }
             GLuint id = 0;
@@ -579,7 +768,7 @@ struct GlRenderer::Impl {
             glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP);
             glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, img.width, img.height, 0,
                          GL_RGBA, GL_UNSIGNED_BYTE, tmp.data());
-            filtered_tex[key] = {id, img.width, img.height, img.anim_version};
+            filtered_tex[key] = {id, img.width, img.height, img.anim_version, fp, frame_tick};
             return id;
         }
         if (img.gl_tex_id != 0) {
@@ -779,8 +968,15 @@ struct GlRenderer::Impl {
                     glStencilMask(0xFF);
                     glStencilFunc(GL_EQUAL, stencil_depth, 0xFF);
                     glStencilOp(GL_KEEP, GL_KEEP, GL_INCR);
-                    if (cmd.clip_geo) batch.push_clip_geo(*cmd.clip_geo, shift_y);
-                    else batch.push_rounded_rect(shifted, rad, 255, 255, 255, 255);
+                    if (cmd.clip_geo) {
+                        const std::vector<std::pair<float, float>>* pre_tris =
+                            (cmd.clip_geo->shape == ClipShape::Polygon && cmd.clip_geo->poly.size() >= 3)
+                                ? &get_polygon_tris(*cmd.clip_geo)
+                                : nullptr;
+                        batch.push_clip_geo(*cmd.clip_geo, shift_y, pre_tris);
+                    } else {
+                        batch.push_rounded_rect(shifted, rad, 255, 255, 255, 255);
+                    }
                     batch.flush();
                     ++stencil_depth;
                     glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
@@ -809,8 +1005,15 @@ struct GlRenderer::Impl {
                             glStencilMask(0xFF);
                             glStencilFunc(GL_EQUAL, stencil_depth + 1, 0xFF);
                             glStencilOp(GL_KEEP, GL_KEEP, GL_DECR);
-                            if (ss.geo) batch.push_clip_geo(*ss.geo, ss.shift_y);
-                            else batch.push_rounded_rect(ss.rect, ss.radius, 255, 255, 255, 255);
+                            if (ss.geo) {
+                                const std::vector<std::pair<float, float>>* pre_tris =
+                                    (ss.geo->shape == ClipShape::Polygon && ss.geo->poly.size() >= 3)
+                                        ? &get_polygon_tris(*ss.geo)
+                                        : nullptr;
+                                batch.push_clip_geo(*ss.geo, ss.shift_y, pre_tris);
+                            } else {
+                                batch.push_rounded_rect(ss.rect, ss.radius, 255, 255, 255, 255);
+                            }
                             batch.flush();
                             glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
                             glStencilMask(0x00);
@@ -823,14 +1026,36 @@ struct GlRenderer::Impl {
                     apply_scissor(clips.back(), vw, vh);
                 }
                 break;
-            case DrawOp::BackdropBlur:
+            case DrawOp::BackdropBlur: {
+                const Rect& clip = clips.back();
+                if (clip.empty() || cmd.blur <= 0.1f) break;
+                Rect r{cmd.rect.x, cmd.rect.y + shift_y, cmd.rect.w, cmd.rect.h};
+                if (!rect_visible_y(r, clip)) break;
+                if (gpu_accel.available()) {
+                    batch.flush();
+                    gpu_accel.begin_frame(vw, vh);
+                    gpu_accel.set_scissor(clip);
+                    if (batch.has_xform) gpu_accel.set_transform_2d(batch.xform);
+                    gpu_accel.draw_backdrop_blur(r, cmd.blur, CornerRadii::uniform(cmd.radius), cmd.opacity);
+                    gpu_accel.end_frame();
+                }
                 break;
+            }
             case DrawOp::ShadowRect: {
                 const Rect& clip = clips.back();
                 if (clip.empty()) break;
                 Rect r{cmd.rect.x, cmd.rect.y + shift_y, cmd.rect.w, cmd.rect.h};
                 float blur = std::max(2.0f, cmd.blur);
                 if (!rect_visible_y(r, clip, blur)) break;
+                if (gpu_accel.available() && !batch.has_xform) {
+                    batch.flush();
+                    gpu_accel.begin_frame(vw, vh);
+                    gpu_accel.set_scissor(clip);
+                    gpu_accel.draw_sdf_shadow(r, cmd.color, blur, 0.0f,
+                                              CornerRadii::uniform(cmd.radius), false, cmd.opacity);
+                    gpu_accel.end_frame();
+                    break;
+                }
                 for (int step = 3; step >= 1; --step) {
                     float grow = blur * (static_cast<float>(step) / 3.0f);
                     Rect sr{r.x - grow, r.y - grow, r.w + grow * 2.0f, r.h + grow * 2.0f};
@@ -846,6 +1071,14 @@ struct GlRenderer::Impl {
                 if (clip.empty()) break;
                 Rect r{cmd.rect.x, cmd.rect.y + shift_y, cmd.rect.w, cmd.rect.h};
                 if (!rect_visible_y(r, clip)) break;
+                if (cmd.radius >= 0.75f && gpu_accel.available() && !batch.has_xform) {
+                    batch.flush();
+                    gpu_accel.begin_frame(vw, vh);
+                    gpu_accel.set_scissor(clip);
+                    gpu_accel.draw_sdf_rect(r, cmd.color, cmd.radius, cmd.opacity);
+                    gpu_accel.end_frame();
+                    break;
+                }
                 uint8_t a = clamp_u8(static_cast<float>(cmd.color.a) * cmd.opacity);
                 batch.push_rounded_rect(r, cmd.radius, cmd.color.r, cmd.color.g, cmd.color.b, a);
                 break;
@@ -857,6 +1090,16 @@ struct GlRenderer::Impl {
                 if (!rect_visible_y(r, clip)) break;
                 float bw = std::max({cmd.bt, cmd.br, cmd.bb, cmd.bl});
                 if (cmd.radius >= 0.75f && bw > 0.0f) {
+                    if (cmd.border_style == BorderStyle::Solid && gpu_accel.available() && !batch.has_xform) {
+                        batch.flush();
+                        gpu_accel.begin_frame(vw, vh);
+                        gpu_accel.set_scissor(clip);
+                        gpu_accel.draw_sdf_border(r, cmd.bt, cmd.br, cmd.bb, cmd.bl,
+                                                  cmd.ct, cmd.cr, cmd.cb, cmd.cl,
+                                                  CornerRadii::uniform(cmd.radius), cmd.opacity);
+                        gpu_accel.end_frame();
+                        break;
+                    }
                     Color bc = !cmd.ct.transparent() ? cmd.ct
                              : (!cmd.cl.transparent() ? cmd.cl
                              : (!cmd.cb.transparent() ? cmd.cb : cmd.cr));
@@ -939,6 +1182,48 @@ struct GlRenderer::Impl {
                 Rect r{cmd.rect.x, cmd.rect.y + shift_y, cmd.rect.w, cmd.rect.h};
                 if (!rect_visible_y(r, clip)) break;
                 if (!cmd.image || !cmd.image->valid()) break;
+                const bool has_css_filter = (cmd.filter_invert > 0.005f ||
+                                             cmd.filter_grayscale > 0.005f ||
+                                             std::fabs(cmd.filter_brightness - 1.0f) > 0.005f);
+                if (gpu_accel.available() && (has_css_filter || cmd.radius >= 0.75f)) {
+                    GLuint base_tex = ensure_image_tex(*cmd.image, 0.0f, 0.0f, 1.0f);
+                    float u0 = 0.0f, v0 = 0.0f, u1 = 1.0f, v1 = 1.0f;
+                    float src_ar = static_cast<float>(cmd.image->width) / static_cast<float>(std::max(1, cmd.image->height));
+                    float dst_ar = r.w / std::max(0.001f, r.h);
+                    if (cmd.object_fit == ObjectFit::Cover) {
+                        if (src_ar > dst_ar) {
+                            float keep = dst_ar / src_ar;
+                            u0 = (1.0f - keep) * 0.5f; u1 = 1.0f - u0;
+                        } else {
+                            float keep = src_ar / dst_ar;
+                            v0 = (1.0f - keep) * 0.5f; v1 = 1.0f - v0;
+                        }
+                    } else if (cmd.object_fit == ObjectFit::Contain) {
+                        if (src_ar > dst_ar) {
+                            float nh = r.w / src_ar;
+                            r.y += (r.h - nh) * 0.5f; r.h = nh;
+                        } else {
+                            float nw = r.h * src_ar;
+                            r.x += (r.w - nw) * 0.5f; r.w = nw;
+                        }
+                    }
+                    batch.flush();
+                    gpu_accel.begin_frame(vw, vh);
+                    gpu_accel.set_scissor(clip);
+                    GpuTextureQuadParams qp;
+                    qp.tex_id = base_tex;
+                    qp.dst_rect = r;
+                    qp.u0 = u0; qp.v0 = v0; qp.u1 = u1; qp.v1 = v1;
+                    qp.opacity = cmd.opacity;
+                    qp.radii = CornerRadii::uniform(cmd.radius);
+                    qp.filter.invert = cmd.filter_invert;
+                    qp.filter.grayscale = cmd.filter_grayscale;
+                    qp.filter.brightness = cmd.filter_brightness;
+                    if (batch.has_xform) qp.set_affine_2d(batch.xform);
+                    gpu_accel.draw_gpu_texture_quad(qp);
+                    gpu_accel.end_frame();
+                    break;
+                }
                 GLuint tex = ensure_image_tex(*cmd.image, cmd.filter_invert,
                                               cmd.filter_grayscale, cmd.filter_brightness);
                 float u0 = 0.0f, v0 = 0.0f, u1 = 1.0f, v1 = 1.0f;
@@ -1004,6 +1289,7 @@ bool GlRenderer::init() {
     _impl->batch.verts.reserve(4096);
     _impl->reset_atlas();
     _impl->flush_atlas();
+    _impl->gpu_accel.init();
     _impl->ready = true;
     return true;
 #else
@@ -1014,12 +1300,18 @@ bool GlRenderer::init() {
 void GlRenderer::shutdown() {
 #ifdef BRWSR_HAS_GL
     if (_impl->ready) {
+        _impl->gpu_accel.shutdown();
+        _impl->reclaim_retired_textures();
         if (_impl->atlas_tex) {
             glDeleteTextures(1, &_impl->atlas_tex);
             _impl->atlas_tex = 0;
         }
         _impl->atlas_allocated = false;
         _impl->clear_filtered_textures();
+        _impl->poly_tri_cache.clear();
+        _impl->glyphs.clear();
+        _impl->atlas_rgba.clear();
+        _impl->batch.verts.clear();
     }
 #endif
     _impl->ready = false;
@@ -1029,6 +1321,9 @@ void GlRenderer::render(const DisplayList& dl, FontEngine& fonts, int vw, int vh
 #ifdef BRWSR_HAS_GL
     if (vw <= 0 || vh <= 0) return;
     if (!_impl->ready && !init()) return;
+
+    ++_impl->frame_tick;
+    _impl->reclaim_retired_textures();
 
     _impl->begin_frame(dl.clear_color, vw, vh);
     const Rect full_clip{0.0f, 0.0f, static_cast<float>(vw), static_cast<float>(vh)};
@@ -1066,20 +1361,16 @@ void GlRenderer::render_tiled(TileCache& cache, const DisplayList& dl, FontEngin
 }
 
 void GlRenderer::render_tiled(TileCache& cache, const DisplayList& dl, FontEngine& fonts,
-                              const ViewTransform& vt, int vw, int vh) {
+                              const ViewTransform& vt, int vw, int vh,
+                              const std::vector<DrawCmd>* chrome_override) {
 #ifdef BRWSR_HAS_GL
     if (vw <= 0 || vh <= 0) return;
     if (!_impl->ready && !init()) return;
 
-    // 1. Reclaim retired tile GL textures from eviction/invalidation
-    std::vector<uint32_t> retired;
-    cache.take_retired_gl_textures(retired);
-    for (uint32_t id : retired) {
-        if (id != 0) {
-            GLuint tid = static_cast<GLuint>(id);
-            glDeleteTextures(1, &tid);
-        }
-    }
+    ++_impl->frame_tick;
+
+    // 1. Reclaim retired GL textures (global retire queue + TileCache evictions)
+    _impl->reclaim_retired_textures(&cache);
 
     // 2. Prepare visible + overscan tiles at steady tile_scale (zero re-rasterization during active pinch!)
     const float zoom = std::clamp(vt.zoom, 0.2f, 6.0f);
@@ -1187,12 +1478,13 @@ void GlRenderer::render_tiled(TileCache& cache, const DisplayList& dl, FontEngin
 
     // 6. Render browser chrome shifted by 0 clipped to full viewport
     const Rect full_clip{0.0f, 0.0f, static_cast<float>(vw), static_cast<float>(vh)};
-    _impl->render_cmds(dl.chrome_cmds, fonts, 0.0f, full_clip, vw, vh);
+    const std::vector<DrawCmd>& chrome_list = chrome_override ? *chrome_override : dl.chrome_cmds;
+    _impl->render_cmds(chrome_list, fonts, 0.0f, full_clip, vw, vh);
 
     _impl->end_frame();
 #else
     (void)cache; (void)dl; (void)fonts;
-    (void)vt; (void)vw; (void)vh;
+    (void)vt; (void)vw; (void)vh; (void)chrome_override;
 #endif
 }
 

@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "gfx/webgl.h"
+#include "gfx/gl_tex_retire.h"
 #include "gfx/glsl_translate.h"
 
 #include "core/str.h"
@@ -1252,6 +1253,7 @@ struct WebGLContext::HwState {
     GLuint default_ds_rb = 0;
     GLuint default_stencil_rb = 0;
     GLuint default_vao = 0; // Required for Desktop GL 3.3 core when WebGL VAO 0 is bound
+    std::vector<uint8_t> readback_scratch; // Reusable readback buffer (avoids per-frame alloc)
 
     // Tracked raw GL bindings (for krnl state save/restore & default FBO mapping)
     GLuint cur_draw_fbo = 0;
@@ -1466,6 +1468,10 @@ WebGLContext::WebGLContext(int w, int h, bool webgl2) {
 }
 
 WebGLContext::~WebGLContext() {
+    if (_img && _img.use_count() == 1 && _img->gl_tex_id != 0) {
+        retire_gl_texture(_img->gl_tex_id);
+        _img->gl_tex_id = 0;
+    }
     destroy_hw_backend();
 }
 
@@ -1696,6 +1702,10 @@ void WebGLContext::resize_hw_fbo(int w, int h) {
 void WebGLContext::resize(int w, int h) {
     _w = std::clamp(w, 1, 4096);
     _h = std::clamp(h, 1, 4096);
+    if (_img && _img.use_count() == 1 && _img->gl_tex_id != 0) {
+        retire_gl_texture(_img->gl_tex_id);
+        _img->gl_tex_id = 0;
+    }
     _img = std::make_shared<Image>();
     _img->width = _w;
     _img->height = _h;
@@ -1707,6 +1717,13 @@ void WebGLContext::resize(int w, int h) {
     if (_is_hw) {
         resize_hw_fbo(_w, _h);
     }
+}
+
+uint32_t WebGLContext::hw_color_texture() const {
+#if defined(BRWSR_HAS_GL) || defined(BRWSR_KRNL)
+    if (_is_hw && _hw) return static_cast<uint32_t>(_hw->default_color_tex);
+#endif
+    return 0;
 }
 
 const std::shared_ptr<Image>& WebGLContext::image() const {
@@ -1741,17 +1758,22 @@ void WebGLContext::sync_readback() const {
 
     const size_t row_bytes = static_cast<size_t>(_w) * 4u;
     const size_t total_bytes = row_bytes * static_cast<size_t>(_h);
-    std::vector<uint8_t> tmp(total_bytes, 0);
-    g.ReadPixels(0, 0, _w, _h, kGlRgba, kGlUnsignedByte, tmp.data());
+    if (_hw->readback_scratch.size() != total_bytes) _hw->readback_scratch.resize(total_bytes);
+    g.ReadPixels(0, 0, _w, _h, kGlRgba, kGlUnsignedByte, _hw->readback_scratch.data());
 
     if (_img->rgba.size() != total_bytes) _img->rgba.resize(total_bytes);
     // Flip Y from OpenGL bottom-left origin to DOM top-left byte-order RGBA8 (big-endian safe)
     for (int y = 0; y < _h; ++y) {
-        const uint8_t* src_row = tmp.data() + static_cast<size_t>(_h - 1 - y) * row_bytes;
+        const uint8_t* src_row = _hw->readback_scratch.data() + static_cast<size_t>(_h - 1 - y) * row_bytes;
         uint8_t* dst_row = _img->rgba.data() + static_cast<size_t>(y) * row_bytes;
         std::memcpy(dst_row, src_row, row_bytes);
     }
-    _img->gl_tex_id = 0;
+    if (_img->gl_tex_id != 0 && (_img->width != _w || _img->height != _h)) {
+        retire_gl_texture(_img->gl_tex_id);
+        _img->gl_tex_id = 0;
+        _img->gl_tex_version = 0;
+    }
+    ++_img->anim_version;
 
     // Restore pack state and read FBO
     g.PixelStorei(kGlPackAlignment, _pack_alignment);
@@ -2099,7 +2121,7 @@ void WebGLContext::clear(uint32_t mask) {
             }
         }
     }
-    if (_img) _img->gl_tex_id = 0;
+    if (_img) ++_img->anim_version;
 }
 
 void WebGLContext::clear_buffer_fv(uint32_t buffer, int drawbuffer, const float* values) {
@@ -4179,7 +4201,7 @@ void WebGLContext::draw_arrays(uint32_t mode, int first, int count) {
     verts.reserve(static_cast<size_t>(count));
     for (int i = 0; i < count; ++i) verts.push_back(fetch_vertex(pit->second, first + i));
     draw_vertex_list(mode, verts);
-    if (_img) _img->gl_tex_id = 0;
+    if (_img) ++_img->anim_version;
 }
 
 void WebGLContext::draw_elements(uint32_t mode, int count, uint32_t type, int offset) {
@@ -4214,7 +4236,7 @@ void WebGLContext::draw_elements(uint32_t mode, int count, uint32_t type, int of
         verts.push_back(fetch_vertex(pit->second, static_cast<int>(idx)));
     }
     draw_vertex_list(mode, verts);
-    if (_img) _img->gl_tex_id = 0;
+    if (_img) ++_img->anim_version;
 }
 
 void WebGLContext::draw_arrays_instanced(uint32_t mode, int first, int count, int instance_count) {

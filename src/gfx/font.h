@@ -59,6 +59,8 @@ public:
 
     FontMetrics metrics(FontFamily family, float size_px, int weight, bool italic);
     const GlyphBitmap& glyph(uint32_t codepoint, FontFamily family, float size_px, int weight, bool italic);
+    std::shared_ptr<const GlyphBitmap> glyph_shared(uint32_t codepoint, FontFamily family,
+                                                    float size_px, int weight, bool italic);
     float kerning(uint32_t left_cp, uint32_t right_cp, FontFamily family, float size_px, int weight, bool italic);
     float measure_text(std::string_view utf8_text, FontFamily family, float size_px, int weight, bool italic);
     std::vector<ShapedGlyph> layout_text(std::string_view utf8_text, FontFamily family, float size_px,
@@ -66,6 +68,7 @@ public:
     bool load_font_memory(std::string_view family_name, const uint8_t* data, size_t len,
                           int weight = 400, bool italic = false);
     size_t loaded_web_font_count() const;
+    size_t glyph_cache_size() const;
 
 private:
     struct Impl;

@@ -41,7 +41,7 @@ void AsyncBrowserHost::shutdown() {
 }
 
 bool AsyncBrowserHost::show_tab_bar() const {
-    return _active_snap && _active_snap->tab_titles.size() > 1 && _w >= 320 && _h >= 240;
+    return _active_snap && _active_snap->tab_titles && _active_snap->tab_titles->size() > 1 && _w >= 320 && _h >= 240;
 }
 
 float AsyncBrowserHost::tab_bar_height() const {
@@ -80,25 +80,29 @@ void AsyncBrowserHost::update_autocomplete() {
             _autocomplete_items.push_back(AutocompleteItem{url, title, bm});
         }
     };
-    for (const auto& bm : _active_snap->bookmarks) push_if(bm.url, bm.title, true);
-    for (const auto& he : _active_snap->recent_history) push_if(he.url, he.title, false);
+    if (_active_snap->bookmarks) {
+        for (const auto& bm : *_active_snap->bookmarks) push_if(bm.url, bm.title, true);
+    }
+    if (_active_snap->recent_history) {
+        for (const auto& he : *_active_snap->recent_history) push_if(he.url, he.title, false);
+    }
     if (_autocomplete_idx >= static_cast<int>(_autocomplete_items.size())) _autocomplete_idx = -1;
 }
 
 void AsyncBrowserHost::enqueue(UiCmd cmd) {
     {
         std::lock_guard<std::mutex> lk(_cmd_mu);
-        // Coalesce high-frequency pointer/resize/scroll events so the Engine Thread
-        // always processes the latest state without backlogging.
-        if (cmd.kind == CmdKind::Resize || cmd.kind == CmdKind::ScrollSync ||
-            (cmd.kind == CmdKind::ForwardEvent && cmd.ev.type == EventType::MouseMove)) {
-            for (auto it = _cmds.rbegin(); it != _cmds.rend(); ++it) {
-                if (it->kind == cmd.kind &&
-                    (cmd.kind != CmdKind::ForwardEvent || it->ev.type == EventType::MouseMove)) {
-                    *it = std::move(cmd);
-                    _cmd_cv.notify_one();
-                    return;
-                }
+        // Only coalesce against the tail command so ordering across clicks/keys is strictly preserved.
+        if (!_cmds.empty()) {
+            UiCmd& back = _cmds.back();
+            if ((cmd.kind == CmdKind::Resize && back.kind == CmdKind::Resize) ||
+                (cmd.kind == CmdKind::ScrollSync && back.kind == CmdKind::ScrollSync) ||
+                (cmd.kind == CmdKind::ForwardEvent && cmd.ev.type == EventType::MouseMove &&
+                 back.kind == CmdKind::ForwardEvent && back.ev.type == EventType::MouseMove &&
+                 back.ev.buttons_mask == cmd.ev.buttons_mask)) {
+                back = std::move(cmd);
+                _cmd_cv.notify_one();
+                return;
             }
         }
         _cmds.push_back(std::move(cmd));
@@ -147,7 +151,8 @@ void AsyncBrowserHost::stop_load() {
     _dirty_present = true;
 }
 
-void AsyncBrowserHost::publish_snapshot(Browser& browser, bool loading, float progress, uint64_t nav_gen) {
+void AsyncBrowserHost::publish_snapshot(Browser& browser, EngineSnapCache& cache,
+                                        bool loading, float progress, uint64_t nav_gen) {
     auto snap = std::make_shared<FrameSnapshot>();
     snap->dl = browser.page_display_list_snapshot();
     if (!snap->dl) {
@@ -171,12 +176,29 @@ void AsyncBrowserHost::publish_snapshot(Browser& browser, bool loading, float pr
     snap->can_forward = browser.can_go_forward();
     snap->nav_gen = nav_gen;
 
-    snap->tab_titles.reserve(browser.tabs().size());
-    for (const auto& t : browser.tabs()) {
-        std::string lbl = t.title;
-        if (lbl.empty()) lbl = t.url.valid ? (t.url.host.empty() ? t.url.str() : t.url.host) : "New Tab";
-        snap->tab_titles.push_back(std::move(lbl));
+    // Rebuild tab_titles only when titles/count changed
+    const auto& tabs = browser.tabs();
+    bool tabs_changed = (!cache.tab_titles || cache.tab_titles->size() != tabs.size());
+    if (!tabs_changed) {
+        for (size_t i = 0; i < tabs.size(); ++i) {
+            const auto& t = tabs[i];
+            std::string lbl = t.title;
+            if (lbl.empty()) lbl = t.url.valid ? (t.url.host.empty() ? t.url.str() : t.url.host) : "New Tab";
+            if ((*cache.tab_titles)[i] != lbl) { tabs_changed = true; break; }
+        }
     }
+    if (tabs_changed) {
+        auto titles = std::make_shared<std::vector<std::string>>();
+        titles->reserve(tabs.size());
+        for (const auto& t : tabs) {
+            std::string lbl = t.title;
+            if (lbl.empty()) lbl = t.url.valid ? (t.url.host.empty() ? t.url.str() : t.url.host) : "New Tab";
+            titles->push_back(std::move(lbl));
+        }
+        cache.tab_titles = std::move(titles);
+    }
+    snap->tab_titles = cache.tab_titles;
+
     snap->active_tab = browser.active_tab_index();
     snap->is_bookmarked = browser.is_current_bookmarked();
     snap->find_open = browser.find_open();
@@ -184,31 +206,82 @@ void AsyncBrowserHost::publish_snapshot(Browser& browser, bool loading, float pr
     snap->find_matches = browser.find_match_count();
     snap->find_active = browser.find_active_index();
     snap->has_overlay = browser.has_interactive_overlay();
-    browser.copy_overlay_cmds(snap->overlay_cmds);
-    snap->bookmarks = browser.bookmarks();
-    const auto& hist = browser.browsing_history();
-    size_t hlim = std::min<size_t>(64, hist.size());
-    snap->recent_history.assign(hist.begin(), hist.begin() + static_cast<ptrdiff_t>(hlim));
 
-    std::lock_guard<std::mutex> lk(_snap_mu);
-    _published_snap = std::move(snap);
+    // Reuse a shared empty overlay vector when no overlays/banners are active
+    cache.scratch_overlay.clear();
+    browser.copy_overlay_cmds(cache.scratch_overlay);
+    if (cache.scratch_overlay.empty()) {
+        if (!cache.empty_overlay) cache.empty_overlay = std::make_shared<std::vector<DrawCmd>>();
+        cache.overlay_cmds = cache.empty_overlay;
+    } else {
+        auto ov = std::make_shared<std::vector<DrawCmd>>();
+        ov->swap(cache.scratch_overlay);
+        cache.overlay_cmds = std::move(ov);
+    }
+    snap->overlay_cmds = cache.overlay_cmds;
+
+    // Rebuild bookmarks shared_ptr only when bookmarks changed
+    const auto& bms = browser.bookmarks();
+    bool bms_changed = (!cache.bookmarks || cache.bookmarks->size() != bms.size());
+    if (!bms_changed) {
+        for (size_t i = 0; i < bms.size(); ++i) {
+            if ((*cache.bookmarks)[i].url != bms[i].url || (*cache.bookmarks)[i].title != bms[i].title) {
+                bms_changed = true;
+                break;
+            }
+        }
+    }
+    if (bms_changed) {
+        cache.bookmarks = std::make_shared<std::vector<BookmarkEntry>>(bms);
+    }
+    snap->bookmarks = cache.bookmarks;
+
+    // Rebuild recent_history shared_ptr only when head/size changed
+    const auto& hist = browser.browsing_history();
+    const size_t hlim = std::min<size_t>(64, hist.size());
+    bool hist_changed = (!cache.recent_history || cache.recent_history->size() != hlim);
+    if (!hist_changed && hlim > 0) {
+        const auto& c0 = cache.recent_history->front();
+        const auto& cl = cache.recent_history->back();
+        const auto& h0 = hist.front();
+        const auto& hl = hist[hlim - 1];
+        if (c0.url != h0.url || c0.timestamp != h0.timestamp || c0.title != h0.title ||
+            cl.url != hl.url || cl.timestamp != hl.timestamp) {
+            hist_changed = true;
+        }
+    }
+    if (hist_changed) {
+        auto rh = std::make_shared<std::vector<HistoryEntry>>();
+        rh->assign(hist.begin(), hist.begin() + static_cast<ptrdiff_t>(hlim));
+        cache.recent_history = std::move(rh);
+    }
+    snap->recent_history = cache.recent_history;
+
+    {
+        std::lock_guard<std::mutex> lk(_snap_mu);
+        _published_snap = std::move(snap);
+    }
+    PlatformWindow::wake_event_loop();
 }
 
 void AsyncBrowserHost::engine_loop() {
     // Engine Thread owns the Browser instance exclusively (DOM, CSS, Layout, JS/rivr, HTTP).
     // Uses headless=false so interactive async image streaming, media players, and device
     // profiles behave identically to desktop/mobile browsers, while main thread handles chrome.
-    auto browser = std::make_unique<Browser>(_w, _h, false, _profile);
+    auto browser = std::make_unique<Browser>(_w, _h, false, _profile, _fonts);
+    EngineSnapCache snap_cache;
     uint64_t active_nav_gen = 0;
     uint64_t last_pub_dl_gen = 0;
 
+    browser->set_cancel_token(CancelToken{&_cancel_gen, active_nav_gen});
     browser->set_cancel_check([this, &active_nav_gen]() -> bool {
         return _quit.load(std::memory_order_acquire) ||
                _cancel_gen.load(std::memory_order_acquire) != active_nav_gen;
     });
-    browser->set_begin_navigation_callback([this, &browser, &active_nav_gen](std::string_view url) {
+    browser->set_begin_navigation_callback([this, &browser, &snap_cache, &active_nav_gen](std::string_view url) {
         if (_quit.load(std::memory_order_acquire)) return;
         active_nav_gen = _cancel_gen.fetch_add(1, std::memory_order_acq_rel) + 1;
+        browser->set_cancel_token(CancelToken{&_cancel_gen, active_nav_gen});
         auto snap = std::make_shared<FrameSnapshot>();
         snap->dl = browser->page_display_list_snapshot();
         snap->content_w = browser->content_width();
@@ -226,31 +299,56 @@ void AsyncBrowserHost::engine_loop() {
         snap->can_back = browser->can_go_back();
         snap->can_forward = browser->can_go_forward();
         snap->nav_gen = active_nav_gen;
-        std::lock_guard<std::mutex> lk(_snap_mu);
-        _published_snap = std::move(snap);
+        // Preserve cached tab bar & chrome metadata so UI never flashes/collapses on link clicks
+        snap->tab_titles = snap_cache.tab_titles;
+        snap->active_tab = browser->active_tab_index();
+        snap->is_bookmarked = browser->is_current_bookmarked();
+        snap->find_open = browser->find_open();
+        snap->find_query = browser->find_query();
+        snap->find_matches = browser->find_match_count();
+        snap->find_active = browser->find_active_index();
+        snap->has_overlay = false;
+        snap->overlay_cmds = snap_cache.empty_overlay;
+        snap->bookmarks = snap_cache.bookmarks;
+        snap->recent_history = snap_cache.recent_history;
+        {
+            std::lock_guard<std::mutex> lk(_snap_mu);
+            _published_snap = std::move(snap);
+        }
+        PlatformWindow::wake_event_loop();
     });
-    browser->set_progress_callback([this, &browser, &active_nav_gen, &last_pub_dl_gen](float prog, bool has_dl) {
+    browser->set_progress_callback([this, &browser, &snap_cache, &active_nav_gen, &last_pub_dl_gen](float prog, bool has_dl) {
         if (_quit.load(std::memory_order_acquire)) return;
         const bool still_loading = (prog < 0.999f);
         if (has_dl) last_pub_dl_gen = browser->display_list().generation;
-        publish_snapshot(*browser, still_loading, prog, active_nav_gen);
+        publish_snapshot(*browser, snap_cache, still_loading, prog, active_nav_gen);
     });
 
     auto last_tick = std::chrono::steady_clock::now();
+    int idle_streak = 0;
 
     while (!_quit.load(std::memory_order_acquire)) {
         std::deque<UiCmd> batch;
         {
             std::unique_lock<std::mutex> lk(_cmd_mu);
             if (_cmds.empty()) {
-                _cmd_cv.wait_for(lk, std::chrono::milliseconds(16), [this]() {
-                    return !_cmds.empty() || _quit.load(std::memory_order_acquire);
-                });
+                if (!browser->has_active_work() && idle_streak >= 8) {
+                    _cmd_cv.wait(lk, [this]() {
+                        return !_cmds.empty() || _quit.load(std::memory_order_acquire);
+                    });
+                } else {
+                    const int wait_ms = (idle_streak == 0) ? 16 : std::min(200, 16 + idle_streak * 24);
+                    _cmd_cv.wait_for(lk, std::chrono::milliseconds(wait_ms), [this]() {
+                        return !_cmds.empty() || _quit.load(std::memory_order_acquire);
+                    });
+                }
             }
             batch.swap(_cmds);
         }
         if (_quit.load(std::memory_order_acquire)) break;
 
+        const bool had_cmds = !batch.empty();
+        bool batch_needs_update = false;
         bool force_publish = false;
         while (!batch.empty() && !_quit.load(std::memory_order_acquire)) {
             UiCmd cmd = std::move(batch.front());
@@ -265,7 +363,7 @@ void AsyncBrowserHost::engine_loop() {
                 break;
             case CmdKind::Resize:
                 browser->resize(cmd.w, cmd.h);
-                browser->update();
+                batch_needs_update = true;
                 force_publish = true;
                 break;
             case CmdKind::ScrollSync:
@@ -274,50 +372,59 @@ void AsyncBrowserHost::engine_loop() {
             case CmdKind::Navigate:
                 if (cmd.gen < _cancel_gen.load(std::memory_order_acquire)) break;
                 active_nav_gen = cmd.gen;
-                publish_snapshot(*browser, true, 0.08f, active_nav_gen);
+                browser->set_cancel_token(CancelToken{&_cancel_gen, active_nav_gen});
+                publish_snapshot(*browser, snap_cache, true, 0.08f, active_nav_gen);
                 browser->navigate(cmd.text);
                 if (_cancel_gen.load(std::memory_order_acquire) == active_nav_gen) {
                     browser->update();
                     last_pub_dl_gen = browser->display_list().generation;
-                    publish_snapshot(*browser, false, 1.0f, active_nav_gen);
+                    publish_snapshot(*browser, snap_cache, false, 1.0f, active_nav_gen);
+                    batch_needs_update = false;
                 }
                 break;
             case CmdKind::Back:
                 if (cmd.gen < _cancel_gen.load(std::memory_order_acquire)) break;
                 active_nav_gen = cmd.gen;
-                publish_snapshot(*browser, true, 0.10f, active_nav_gen);
+                browser->set_cancel_token(CancelToken{&_cancel_gen, active_nav_gen});
+                publish_snapshot(*browser, snap_cache, true, 0.10f, active_nav_gen);
                 browser->go_back();
                 if (_cancel_gen.load(std::memory_order_acquire) == active_nav_gen) {
                     browser->update();
                     last_pub_dl_gen = browser->display_list().generation;
-                    publish_snapshot(*browser, false, 1.0f, active_nav_gen);
+                    publish_snapshot(*browser, snap_cache, false, 1.0f, active_nav_gen);
+                    batch_needs_update = false;
                 }
                 break;
             case CmdKind::Forward:
                 if (cmd.gen < _cancel_gen.load(std::memory_order_acquire)) break;
                 active_nav_gen = cmd.gen;
-                publish_snapshot(*browser, true, 0.10f, active_nav_gen);
+                browser->set_cancel_token(CancelToken{&_cancel_gen, active_nav_gen});
+                publish_snapshot(*browser, snap_cache, true, 0.10f, active_nav_gen);
                 browser->go_forward();
                 if (_cancel_gen.load(std::memory_order_acquire) == active_nav_gen) {
                     browser->update();
                     last_pub_dl_gen = browser->display_list().generation;
-                    publish_snapshot(*browser, false, 1.0f, active_nav_gen);
+                    publish_snapshot(*browser, snap_cache, false, 1.0f, active_nav_gen);
+                    batch_needs_update = false;
                 }
                 break;
             case CmdKind::Reload:
                 if (cmd.gen < _cancel_gen.load(std::memory_order_acquire)) break;
                 active_nav_gen = cmd.gen;
-                publish_snapshot(*browser, true, 0.10f, active_nav_gen);
+                browser->set_cancel_token(CancelToken{&_cancel_gen, active_nav_gen});
+                publish_snapshot(*browser, snap_cache, true, 0.10f, active_nav_gen);
                 browser->reload();
                 if (_cancel_gen.load(std::memory_order_acquire) == active_nav_gen) {
                     browser->update();
                     last_pub_dl_gen = browser->display_list().generation;
-                    publish_snapshot(*browser, false, 1.0f, active_nav_gen);
+                    publish_snapshot(*browser, snap_cache, false, 1.0f, active_nav_gen);
+                    batch_needs_update = false;
                 }
                 break;
             case CmdKind::ForwardEvent: {
                 // Ensure a previously cancelled load never aborts a fresh user-triggered click/submit
                 active_nav_gen = _cancel_gen.load(std::memory_order_acquire);
+                browser->set_cancel_token(CancelToken{&_cancel_gen, active_nav_gen});
                 const Url before_url = browser->current_url();
                 const size_t before_tabs = browser->tab_count();
                 const bool before_ctx = browser->context_menu_open();
@@ -329,8 +436,8 @@ void AsyncBrowserHost::engine_loop() {
                     const bool ui_changed = (browser->tab_count() != before_tabs) ||
                                             (browser->context_menu_open() != before_ctx) ||
                                             (browser->devtools_open() != before_dt);
-                    browser->update();
-                    if (url_changed || ui_changed || !is_move || browser->display_list().generation != last_pub_dl_gen) {
+                    batch_needs_update = true;
+                    if (url_changed || ui_changed || !is_move) {
                         force_publish = true;
                     }
                 }
@@ -341,57 +448,61 @@ void AsyncBrowserHost::engine_loop() {
                 browser->new_tab(cmd.text.empty() ? "about:home" : cmd.text, true);
                 browser->update();
                 last_pub_dl_gen = browser->display_list().generation;
-                publish_snapshot(*browser, false, 1.0f, active_nav_gen);
+                publish_snapshot(*browser, snap_cache, false, 1.0f, active_nav_gen);
+                batch_needs_update = false;
                 break;
             case CmdKind::CloseTab:
                 active_nav_gen = _cancel_gen.fetch_add(1, std::memory_order_acq_rel) + 1;
                 browser->close_tab(cmd.w);
                 browser->update();
                 last_pub_dl_gen = browser->display_list().generation;
-                publish_snapshot(*browser, false, 1.0f, active_nav_gen);
+                publish_snapshot(*browser, snap_cache, false, 1.0f, active_nav_gen);
+                batch_needs_update = false;
                 break;
             case CmdKind::SwitchTab:
                 active_nav_gen = _cancel_gen.fetch_add(1, std::memory_order_acq_rel) + 1;
                 browser->switch_tab(cmd.w);
                 browser->update();
                 last_pub_dl_gen = browser->display_list().generation;
-                publish_snapshot(*browser, false, 1.0f, active_nav_gen);
+                publish_snapshot(*browser, snap_cache, false, 1.0f, active_nav_gen);
+                batch_needs_update = false;
                 break;
             case CmdKind::CycleTab:
                 active_nav_gen = _cancel_gen.fetch_add(1, std::memory_order_acq_rel) + 1;
                 browser->cycle_tab(cmd.w != 0);
                 browser->update();
                 last_pub_dl_gen = browser->display_list().generation;
-                publish_snapshot(*browser, false, 1.0f, active_nav_gen);
+                publish_snapshot(*browser, snap_cache, false, 1.0f, active_nav_gen);
+                batch_needs_update = false;
                 break;
             case CmdKind::ToggleBookmark:
                 browser->toggle_bookmark();
-                browser->update();
+                batch_needs_update = true;
                 force_publish = true;
                 break;
             case CmdKind::OpenFind:
                 browser->open_find();
-                browser->update();
+                batch_needs_update = true;
                 force_publish = true;
                 break;
             case CmdKind::CloseFind:
                 browser->close_find();
-                browser->update();
+                batch_needs_update = true;
                 force_publish = true;
                 break;
             case CmdKind::SetFindQuery:
                 browser->set_find_query(cmd.text);
-                browser->update();
+                batch_needs_update = true;
                 force_publish = true;
                 break;
             case CmdKind::FindNext:
                 browser->find_next(cmd.w != 0);
-                browser->update();
+                batch_needs_update = true;
                 force_publish = true;
                 break;
             case CmdKind::ToggleDevTools:
                 browser->toggle_devtools();
-                browser->update();
+                batch_needs_update = true;
                 force_publish = true;
                 break;
             }
@@ -407,13 +518,19 @@ void AsyncBrowserHost::engine_loop() {
         // Background page tick: drains completed async images, ticks CSS animations,
         // media playback, and JS timers — never touching GPU or OS window.
         bool changed = browser->tick_frame(false, dt);
-        if (changed || force_publish) {
+        if (changed || batch_needs_update || force_publish) {
             browser->update();
             uint64_t cur_gen = browser->display_list().generation;
             if (cur_gen != last_pub_dl_gen || force_publish) {
                 last_pub_dl_gen = cur_gen;
-                publish_snapshot(*browser, false, 0.0f, active_nav_gen);
+                publish_snapshot(*browser, snap_cache, false, 0.0f, active_nav_gen);
             }
+        }
+
+        if (had_cmds || changed || force_publish || browser->needs_redraw() || browser->has_pending_navigation()) {
+            idle_streak = 0;
+        } else if (idle_streak < 16) {
+            ++idle_streak;
         }
     }
 }
@@ -453,7 +570,7 @@ void AsyncBrowserHost::sync_snapshot_on_main() {
     }
     if (_active_snap->dl && _active_snap->dl->generation != _last_dl_gen) {
         _last_dl_gen = _active_snap->dl->generation;
-        _compositor_dl = *_active_snap->dl;
+        _active_page_dl = _active_snap->dl; // zero-copy shared_ptr handoff!
     }
     clamp_scroll();
     _dirty_chrome = true;
@@ -546,8 +663,7 @@ void AsyncBrowserHost::send_scroll_sync() {
     _scroll_sync_pending = false;
 }
 
-void AsyncBrowserHost::paint_chrome_into(DisplayList& dl) const {
-    auto& dst = dl.chrome_cmds;
+void AsyncBrowserHost::paint_chrome_into(std::vector<DrawCmd>& dst) const {
     dst.clear();
     const float ch = chrome_height();
     const float tbh = tab_bar_height();
@@ -557,9 +673,10 @@ void AsyncBrowserHost::paint_chrome_into(DisplayList& dl) const {
     DisplayList::fill_rect_into(dst, {0, ch - 1.0f, static_cast<float>(_w), 1.0f}, Color::rgb(51, 65, 85));
 
     // 1. Compact Tab Bar Strip (when > 1 tab and not watch-sized)
-    if (tbh > 0.0f && _active_snap) {
+    if (tbh > 0.0f && _active_snap && _active_snap->tab_titles) {
+        const auto& titles = *_active_snap->tab_titles;
         DisplayList::fill_rect_into(dst, {0, 0, static_cast<float>(_w), tbh}, Color::rgb(11, 17, 32));
-        const int ntabs = static_cast<int>(_active_snap->tab_titles.size());
+        const int ntabs = static_cast<int>(titles.size());
         const float plus_w = 26.0f;
         const float avail_w = std::max(60.0f, static_cast<float>(_w) - plus_w - 12.0f);
         const float tab_w = std::clamp(avail_w / std::max(1, ntabs), 64.0f, 180.0f);
@@ -577,7 +694,7 @@ void AsyncBrowserHost::paint_chrome_into(DisplayList& dl) const {
             DrawCmd tt;
             tt.op = DrawOp::Text;
             tt.rect = {tx + 6.0f, 6.0f, std::max(0.0f, tab_w - 24.0f), tbh - 8.0f};
-            tt.text = _active_snap->tab_titles[static_cast<size_t>(i)];
+            tt.text = titles[static_cast<size_t>(i)];
             tt.color = active ? Color::rgb(241, 245, 249) : Color::rgb(148, 163, 184);
             tt.font_size = 11.5f;
             dst.push_back(std::move(tt));
@@ -787,8 +904,8 @@ void AsyncBrowserHost::paint_chrome_into(DisplayList& dl) const {
     }
 
     // 5. Engine-rendered overlays (context menu, DevTools drawer, <select> popup, download banner)
-    if (_active_snap && !_active_snap->overlay_cmds.empty()) {
-        dst.insert(dst.end(), _active_snap->overlay_cmds.begin(), _active_snap->overlay_cmds.end());
+    if (_active_snap && _active_snap->overlay_cmds && !_active_snap->overlay_cmds->empty()) {
+        dst.insert(dst.end(), _active_snap->overlay_cmds->begin(), _active_snap->overlay_cmds->end());
     }
 }
 
@@ -833,9 +950,9 @@ bool AsyncBrowserHost::handle_chrome_mousedown(const InputEvent& ev) {
     const float tlh = toolbar_height();
 
     // 1. Tab bar strip
-    if (tbh > 0.0f && static_cast<float>(ev.y) < tbh && _active_snap) {
+    if (tbh > 0.0f && static_cast<float>(ev.y) < tbh && _active_snap && _active_snap->tab_titles) {
         if (ev.button == 0 || ev.button == 1) {
-            const int ntabs = static_cast<int>(_active_snap->tab_titles.size());
+            const int ntabs = static_cast<int>(_active_snap->tab_titles->size());
             const float plus_w = 26.0f;
             const float avail_w = std::max(60.0f, static_cast<float>(_w) - plus_w - 12.0f);
             const float tab_w = std::clamp(avail_w / std::max(1, ntabs), 64.0f, 180.0f);
@@ -1331,15 +1448,25 @@ bool AsyncBrowserHost::handle_event(const InputEvent& ev) {
         break;
     case EventType::MouseDown:
         if (handle_chrome_mousedown(ev)) break;
+        _pointer_captured_by_page = true;
         if (_scroll_sync_pending) send_scroll_sync();
         {
             UiCmd c; c.kind = CmdKind::ForwardEvent; c.ev = ev;
             enqueue(std::move(c));
         }
         break;
-    case EventType::MouseUp:
+    case EventType::MouseUp: {
+        const bool was_captured = _pointer_captured_by_page;
+        _pointer_captured_by_page = false;
+        if (!was_captured && ev.y < static_cast<int>(chrome_height())) break;
+        {
+            UiCmd c; c.kind = CmdKind::ForwardEvent; c.ev = ev;
+            enqueue(std::move(c));
+        }
+        break;
+    }
     case EventType::MouseMove:
-        if (ev.y < static_cast<int>(chrome_height())) break;
+        if (!_pointer_captured_by_page && ev.y < static_cast<int>(chrome_height())) break;
         {
             UiCmd c; c.kind = CmdKind::ForwardEvent; c.ev = ev;
             enqueue(std::move(c));
@@ -1461,10 +1588,11 @@ bool AsyncBrowserHost::tick_compositor(bool allow_idle_prerender, float dt_sec) 
         moved = true;
     }
 
+    const float ease_k = 1.0f - std::exp(-dt * 22.0f);
     auto ease_axis = [&](float& cur, float target) {
         float diff = target - cur;
         if (std::fabs(diff) >= 0.25f) {
-            float step = diff * 0.30f;
+            float step = diff * ease_k;
             if (std::fabs(step) < 0.5f) step = (diff > 0.0f) ? 0.5f : -0.5f;
             if (std::fabs(step) >= std::fabs(diff)) cur = target;
             else cur += step;
@@ -1486,33 +1614,50 @@ bool AsyncBrowserHost::tick_compositor(bool allow_idle_prerender, float dt_sec) 
         send_scroll_sync();
     }
 
+    _did_idle_prerender = false;
     if (_dirty_chrome || _dirty_present) return true;
 
-    if (allow_idle_prerender && _compositor_dl.generation > 0) {
+    if (allow_idle_prerender && _active_page_dl && _active_page_dl->generation > 0) {
         const float layout_w = _active_snap ? _active_snap->layout_w : static_cast<float>(_w);
         const float page_h = std::max(1.0f, static_cast<float>(_h) - chrome_height());
         const int tile_w = std::max(1, static_cast<int>(std::ceil(layout_w * _tile_scale)));
-        _tiles.prerender_one_overscan(_compositor_dl, _fonts, tile_w, _scroll_y,
-                                      page_h / std::max(0.1f, _zoom), _scroll_dir, _tile_scale);
+        _did_idle_prerender = _tiles.prerender_one_overscan(
+            *_active_page_dl, *_fonts, tile_w, _scroll_y,
+            page_h / std::max(0.1f, _zoom), _scroll_dir, _tile_scale);
     }
     return false;
 }
 
+int AsyncBrowserHost::idle_wait_ms() const {
+    if (_dirty_chrome || _dirty_present || _did_idle_prerender || _zoom_animating) return 0;
+    if (std::fabs(_target_scroll_y - _scroll_y) >= 0.25f ||
+        std::fabs(_target_scroll_x - _scroll_x) >= 0.25f ||
+        std::hypot(_vel_x, _vel_y) >= 12.0f ||
+        std::fabs(_overscroll_x) >= 0.25f ||
+        std::fabs(_overscroll_y) >= 0.25f) {
+        return 0;
+    }
+    if (_local_loading || _scroll_sync_pending) return 16;
+    return 250;
+}
+
 void AsyncBrowserHost::render_gl(GlRenderer& gl) {
-    if (_dirty_chrome || _compositor_dl.chrome_cmds.empty()) {
-        paint_chrome_into(_compositor_dl);
+    if (_dirty_chrome || _chrome_cmds.empty()) {
+        paint_chrome_into(_chrome_cmds);
         _dirty_chrome = false;
     }
-    gl.render_tiled(_tiles, _compositor_dl, _fonts, view_transform(), _w, _h);
+    const DisplayList& page_dl = _active_page_dl ? *_active_page_dl : _empty_dl;
+    gl.render_tiled(_tiles, page_dl, *_fonts, view_transform(), _w, _h, &_chrome_cmds);
     _dirty_present = false;
 }
 
 void AsyncBrowserHost::render_software() {
-    if (_dirty_chrome || _compositor_dl.chrome_cmds.empty()) {
-        paint_chrome_into(_compositor_dl);
+    if (_dirty_chrome || _chrome_cmds.empty()) {
+        paint_chrome_into(_chrome_cmds);
         _dirty_chrome = false;
     }
-    _sw.render_tiled(_tiles, _compositor_dl, _fonts, view_transform());
+    const DisplayList& page_dl = _active_page_dl ? *_active_page_dl : _empty_dl;
+    _sw.render_tiled(_tiles, page_dl, *_fonts, view_transform(), &_chrome_cmds);
     _dirty_present = false;
 }
 

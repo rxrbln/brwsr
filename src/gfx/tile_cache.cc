@@ -3,11 +3,16 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "gfx/tile_cache.h"
+#include "abi/utf8.h"
+#include "core/memory_profile.h"
+#include "core/thread_pool.h"
+#include "gfx/gl_tex_retire.h"
 #include "gfx/sw_raster.h"
 
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstring>
 
 namespace brwsr {
 
@@ -19,7 +24,86 @@ int total_doc_height(const DisplayList& dl, float scale) {
     return std::max(1, static_cast<int>(std::ceil(dl.content_height * s)));
 }
 
+inline void fnv_mix_u64(uint64_t& h, uint64_t v) {
+    h ^= v;
+    h *= 1099511628211ULL;
+}
+
+inline void fnv_mix_u32(uint64_t& h, uint32_t v) {
+    fnv_mix_u64(h, static_cast<uint64_t>(v));
+}
+
+inline void fnv_mix_float(uint64_t& h, float f) {
+    if (f == 0.0f) f = 0.0f; // normalize -0.0f to +0.0f
+    uint32_t bits = 0;
+    std::memcpy(&bits, &f, sizeof(bits));
+    fnv_mix_u32(h, bits);
+}
+
+inline void fnv_mix_color(uint64_t& h, Color c) {
+    uint32_t packed = (static_cast<uint32_t>(c.r) << 24) |
+                      (static_cast<uint32_t>(c.g) << 16) |
+                      (static_cast<uint32_t>(c.b) << 8) |
+                      static_cast<uint32_t>(c.a);
+    fnv_mix_u32(h, packed);
+}
+
+inline void fnv_mix_rect(uint64_t& h, const Rect& r) {
+    fnv_mix_float(h, r.x);
+    fnv_mix_float(h, r.y);
+    fnv_mix_float(h, r.w);
+    fnv_mix_float(h, r.h);
+}
+
+inline void fnv_mix_bytes(uint64_t& h, const void* data, size_t len) {
+    const auto* p = static_cast<const uint8_t*>(data);
+    size_t i = 0;
+    while (i + 8 <= len) {
+        uint64_t w = 0;
+        std::memcpy(&w, p + i, 8);
+        fnv_mix_u64(h, w);
+        i += 8;
+    }
+    while (i < len) {
+        h ^= static_cast<uint64_t>(p[i++]);
+        h *= 1099511628211ULL;
+    }
+}
+
+void prewarm_glyphs_for_range(const DisplayList& dl, FontEngine& fonts,
+                              float min_y0_css, float max_y1_css, float scale) {
+    int xform_depth = 0;
+    for (const auto& cmd : dl.cmds) {
+        if (cmd.op == DrawOp::PushTransform) { ++xform_depth; continue; }
+        if (cmd.op == DrawOp::PopTransform) { if (xform_depth > 0) --xform_depth; continue; }
+        if (cmd.op != DrawOp::Text || cmd.text.empty()) continue;
+        if (xform_depth == 0) {
+            const float pad = std::max(8.0f, cmd.font_size * 0.75f) + 8.0f;
+            if (cmd.rect.y + cmd.rect.h + pad < min_y0_css || cmd.rect.y - pad > max_y1_css) continue;
+        }
+        const float fsz = std::max(4.0f, cmd.font_size * scale);
+        (void)fonts.metrics(cmd.font_family, fsz, cmd.font_weight, cmd.font_italic);
+        utf8::decode(cmd.text.data(), cmd.text.size(), [&](uint32_t cp) {
+            if (cp == utf8::kInvalid) cp = utf8::kReplacement;
+            (void)fonts.glyph(cp, cmd.font_family, fsz, cmd.font_weight, cmd.font_italic);
+        });
+    }
+}
+
 } // namespace
+
+TileCache::~TileCache() {
+    for (uint32_t id : _retired_gl_textures) {
+        if (id != 0) retire_gl_texture(id);
+    }
+    _retired_gl_textures.clear();
+    for (auto& t : _tiles) {
+        if (t.gl_tex_id != 0) {
+            retire_gl_texture(t.gl_tex_id);
+            t.gl_tex_id = 0;
+        }
+    }
+}
 
 int TileCache::to_scale_key(float scale) {
     return std::max(10, static_cast<int>(std::round(std::clamp(scale, 0.2f, 4.0f) * 100.0f)));
@@ -34,6 +118,203 @@ int TileCache::tile_height_for(const DisplayList& dl, int tile_index, float scal
     const int total_h = total_doc_height(dl, scale);
     const int rem = total_h - tile_index * kTileHeight;
     return std::clamp(rem, 1, kTileHeight);
+}
+
+size_t TileCache::compute_max_tiles(int tile_w, size_t visible_tiles) const {
+    const MemoryProfile prof = active_memory_profile();
+    const size_t tile_bytes = static_cast<size_t>(std::max(1, tile_w)) *
+                              static_cast<size_t>(kTileHeight) * 4u;
+    const size_t budget_tiles = (tile_bytes > 0)
+        ? (prof.tile_cache_max_bytes / tile_bytes)
+        : prof.tile_cache_min_tiles;
+    const size_t min_floor = std::max<size_t>(prof.tile_cache_min_tiles, visible_tiles + 2u);
+    const size_t desired = std::max<size_t>(prof.tile_cache_min_tiles, visible_tiles * 3u);
+    return std::max(min_floor, std::min(desired, budget_tiles));
+}
+
+void TileCache::trim_to_max_tiles() {
+    while (_tiles.size() > _max_tiles) {
+        size_t victim = 0;
+        for (size_t i = 1; i < _tiles.size(); ++i) {
+            if (_tiles[i].last_used < _tiles[victim].last_used) {
+                victim = i;
+            }
+        }
+        if (_tiles[victim].gl_tex_id != 0) {
+            _retired_gl_textures.push_back(_tiles[victim].gl_tex_id);
+            _tiles[victim].gl_tex_id = 0;
+        }
+        if (victim + 1 < _tiles.size()) {
+            _tiles[victim] = std::move(_tiles.back());
+        }
+        _tiles.pop_back();
+    }
+}
+
+uint64_t TileCache::compute_band_hash(const DisplayList& dl, int tile_index, int tile_h, float scale) {
+    uint64_t h = 14695981039346656037ULL;
+    fnv_mix_color(h, dl.clear_color);
+    fnv_mix_u32(h, static_cast<uint32_t>(tile_index));
+    fnv_mix_u32(h, static_cast<uint32_t>(tile_h));
+    fnv_mix_u32(h, static_cast<uint32_t>(to_scale_key(scale)));
+
+    const float y0_css = static_cast<float>(tile_index * kTileHeight) / scale;
+    const float y1_css = static_cast<float>(tile_index * kTileHeight + tile_h) / scale;
+
+    int xform_depth = 0;
+    int culled_clip_depth = 0;
+
+    for (const auto& cmd : dl.cmds) {
+        if (cmd.op == DrawOp::PushClip) {
+            if (culled_clip_depth > 0) {
+                ++culled_clip_depth;
+                continue;
+            }
+            if (xform_depth == 0 && (cmd.rect.y + cmd.rect.h <= y0_css || cmd.rect.y >= y1_css)) {
+                culled_clip_depth = 1;
+                continue;
+            }
+            fnv_mix_u32(h, static_cast<uint32_t>(DrawOp::PushClip) + 0x100u);
+            fnv_mix_rect(h, cmd.rect);
+            fnv_mix_float(h, cmd.radius);
+            if (cmd.clip_geo) {
+                fnv_mix_u32(h, static_cast<uint32_t>(cmd.clip_geo->shape) + (cmd.clip_geo->even_odd ? 0x10u : 0u));
+                fnv_mix_float(h, cmd.clip_geo->cx);
+                fnv_mix_float(h, cmd.clip_geo->cy);
+                fnv_mix_float(h, cmd.clip_geo->rx);
+                fnv_mix_float(h, cmd.clip_geo->ry);
+                fnv_mix_u64(h, cmd.clip_geo->poly.size());
+                for (const auto& pt : cmd.clip_geo->poly) {
+                    fnv_mix_float(h, pt.first);
+                    fnv_mix_float(h, pt.second);
+                }
+            }
+            continue;
+        }
+        if (cmd.op == DrawOp::PopClip) {
+            if (culled_clip_depth > 0) {
+                --culled_clip_depth;
+                continue;
+            }
+            fnv_mix_u32(h, static_cast<uint32_t>(DrawOp::PopClip) + 0x100u);
+            continue;
+        }
+        if (culled_clip_depth > 0) continue;
+
+        if (cmd.op == DrawOp::PushTransform) {
+            ++xform_depth;
+            fnv_mix_u32(h, static_cast<uint32_t>(DrawOp::PushTransform) + 0x200u);
+            fnv_mix_rect(h, cmd.rect);
+            for (int k = 0; k < 6; ++k) fnv_mix_float(h, cmd.transform[k]);
+            continue;
+        }
+        if (cmd.op == DrawOp::PopTransform) {
+            if (xform_depth > 0) --xform_depth;
+            fnv_mix_u32(h, static_cast<uint32_t>(DrawOp::PopTransform) + 0x200u);
+            continue;
+        }
+
+        if (xform_depth == 0) {
+            float pad = 2.0f;
+            if (cmd.op == DrawOp::ShadowRect) {
+                pad = std::ceil(std::max(1.0f, cmd.blur) * 1.5f) + 2.0f;
+            } else if (cmd.op == DrawOp::Text) {
+                pad = std::max(8.0f, cmd.font_size * 0.75f) + 4.0f;
+            } else if (cmd.op == DrawOp::BackdropBlur) {
+                pad = std::clamp(std::ceil(cmd.blur), 1.0f, 32.0f) + 2.0f;
+            }
+            if (cmd.rect.y + cmd.rect.h + pad < y0_css || cmd.rect.y - pad > y1_css) continue;
+        }
+
+        fnv_mix_u32(h, static_cast<uint32_t>(cmd.op) + 0x300u);
+        fnv_mix_rect(h, cmd.rect);
+        fnv_mix_color(h, cmd.color);
+        fnv_mix_float(h, cmd.radius);
+        fnv_mix_float(h, cmd.opacity);
+
+        switch (cmd.op) {
+        case DrawOp::BorderRect:
+            fnv_mix_float(h, cmd.bt);
+            fnv_mix_float(h, cmd.br);
+            fnv_mix_float(h, cmd.bb);
+            fnv_mix_float(h, cmd.bl);
+            fnv_mix_color(h, cmd.ct);
+            fnv_mix_color(h, cmd.cr);
+            fnv_mix_color(h, cmd.cb);
+            fnv_mix_color(h, cmd.cl);
+            fnv_mix_u32(h, static_cast<uint32_t>(cmd.border_style));
+            break;
+        case DrawOp::ShadowRect:
+        case DrawOp::BackdropBlur:
+            fnv_mix_float(h, cmd.blur);
+            break;
+        case DrawOp::Text:
+            fnv_mix_float(h, cmd.font_size);
+            fnv_mix_u32(h, static_cast<uint32_t>(cmd.font_weight));
+            fnv_mix_u32(h, (cmd.font_italic ? 1u : 0u) |
+                           (cmd.underline ? 2u : 0u) |
+                           (cmd.line_through ? 4u : 0u) |
+                           (static_cast<uint32_t>(cmd.font_family) << 3));
+            fnv_mix_float(h, cmd.letter_spacing);
+            fnv_mix_u64(h, cmd.text.size());
+            if (!cmd.text.empty()) fnv_mix_bytes(h, cmd.text.data(), cmd.text.size());
+            break;
+        case DrawOp::Image:
+            fnv_mix_u32(h, static_cast<uint32_t>(cmd.object_fit) | (cmd.filter_invert ? 0x100u : 0u));
+            fnv_mix_float(h, cmd.filter_brightness);
+            fnv_mix_float(h, cmd.filter_grayscale);
+            if (cmd.image) {
+                fnv_mix_u64(h, static_cast<uint64_t>(reinterpret_cast<uintptr_t>(cmd.image.get())));
+                fnv_mix_u32(h, static_cast<uint32_t>(cmd.image->width));
+                fnv_mix_u32(h, static_cast<uint32_t>(cmd.image->height));
+                fnv_mix_u64(h, cmd.image->anim_version);
+                fnv_mix_u32(h, cmd.image->gl_tex_id);
+                fnv_mix_u64(h, cmd.image->rgba.size());
+                if (cmd.image->rgba.size() >= 8) {
+                    uint32_t p0 = 0, pm = 0;
+                    std::memcpy(&p0, cmd.image->rgba.data(), 4);
+                    std::memcpy(&pm, cmd.image->rgba.data() + ((cmd.image->rgba.size() / 2u) & ~size_t(3)), 4);
+                    fnv_mix_u32(h, p0);
+                    fnv_mix_u32(h, pm);
+                }
+            }
+            break;
+        default:
+            break;
+        }
+    }
+    return h;
+}
+
+SurfaceTile* TileCache::find_slot_any_gen(int tile_index, int tile_w, int scale_key) {
+    for (auto& t : _tiles) {
+        if (t.index == tile_index && t.width == tile_w && t.scale_key == scale_key) {
+            return &t;
+        }
+    }
+    return nullptr;
+}
+
+size_t TileCache::acquire_slot(int tile_index, int tile_w, int scale_key) {
+    // Prefer reusing the exact slot for this tile_index (preserves its GL texture for glTexSubImage2D!)
+    for (size_t i = 0; i < _tiles.size(); ++i) {
+        if (_tiles[i].index == tile_index && _tiles[i].width == tile_w && _tiles[i].scale_key == scale_key) {
+            return i;
+        }
+    }
+    if (_tiles.size() < _max_tiles) {
+        _tiles.emplace_back();
+        return _tiles.size() - 1;
+    }
+    size_t victim = 0;
+    for (size_t i = 1; i < _tiles.size(); ++i) {
+        if (_tiles[i].last_used < _tiles[victim].last_used) {
+            victim = i;
+        }
+    }
+    // Keep victim's gl_tex_id so GlRenderer updates it in-place with glTexSubImage2D/glTexImage2D
+    // instead of retiring & calling glGenTextures on every scroll eviction.
+    return victim;
 }
 
 SurfaceTile* TileCache::find_tile(int tile_index, uint64_t generation, int tile_w, float scale) {
@@ -67,56 +348,12 @@ void TileCache::clear() {
         if (t.gl_tex_id != 0) {
             _retired_gl_textures.push_back(t.gl_tex_id);
             t.gl_tex_id = 0;
+            t.gl_tex_w = 0;
+            t.gl_tex_h = 0;
         }
     }
     _tiles.clear();
     _last_w = 0;
-}
-
-SurfaceTile& TileCache::ensure_tile(const DisplayList& dl, FontEngine& fonts, int tile_w, int tile_index, float scale) {
-    if (SurfaceTile* existing = find_tile(tile_index, dl.generation, tile_w, scale)) {
-        existing->last_used = _frame_tick;
-        ++_hits;
-        return *existing;
-    }
-
-    ++_misses;
-
-    SurfaceTile* slot = nullptr;
-    if (_tiles.size() < _max_tiles) {
-        _tiles.emplace_back();
-        slot = &_tiles.back();
-    } else {
-        size_t victim = 0;
-        for (size_t i = 1; i < _tiles.size(); ++i) {
-            if (_tiles[i].last_used < _tiles[victim].last_used) {
-                victim = i;
-            }
-        }
-        slot = &_tiles[victim];
-        if (slot->gl_tex_id != 0) {
-            _retired_gl_textures.push_back(slot->gl_tex_id);
-            slot->gl_tex_id = 0;
-            slot->gl_tex_w = 0;
-            slot->gl_tex_h = 0;
-        }
-    }
-
-    const float s = std::clamp(scale, 0.2f, 4.0f);
-    const int th = tile_height_for(dl, tile_index, s);
-    slot->index = tile_index;
-    slot->width = tile_w;
-    slot->height = th;
-    slot->scale = s;
-    slot->scale_key = to_scale_key(s);
-    slot->generation = dl.generation;
-    slot->last_used = _frame_tick;
-    slot->gl_dirty = true;
-    slot->rgba.resize(static_cast<size_t>(tile_w) * static_cast<size_t>(th) * 4);
-
-    const float origin_y_css = static_cast<float>(tile_index * kTileHeight) / s;
-    SoftwareRenderer::render_band(dl, fonts, slot->rgba.data(), tile_w, th, origin_y_css, s);
-    return *slot;
 }
 
 void TileCache::prepare(const DisplayList& dl, FontEngine& fonts, int tile_w,
@@ -126,12 +363,14 @@ void TileCache::prepare(const DisplayList& dl, FontEngine& fonts, int tile_w,
     const float s = std::clamp(scale, 0.2f, 4.0f);
     const int sk = to_scale_key(s);
 
-    if (dl.generation != _last_gen || tile_w != _last_w || sk != _last_scale_key) {
+    // Only drop all tiles when tile geometry or scale changes; when only dl.generation
+    // bumps, keep cached tiles and validate each band via content_hash!
+    if (tile_w != _last_w || sk != _last_scale_key) {
         clear();
-        _last_gen = dl.generation;
         _last_w = tile_w;
         _last_scale_key = sk;
     }
+    _last_gen = dl.generation;
 
     // Advance tick by 2 so visible tiles (_frame_tick) strictly outrank
     // same-frame overscan tiles (_frame_tick - 1) during LRU eviction.
@@ -143,37 +382,115 @@ void TileCache::prepare(const DisplayList& dl, FontEngine& fonts, int tile_w,
     const int first_tile = std::clamp(y0 / kTileHeight, 0, max_tile);
     const int last_tile  = std::clamp(y1 / kTileHeight, first_tile, max_tile);
     const size_t visible_tiles = static_cast<size_t>(last_tile - first_tile + 1);
-    _max_tiles = std::max<size_t>(kMinTiles, visible_tiles * 3);
+    _max_tiles = compute_max_tiles(tile_w, visible_tiles);
 
-    // Protect all already-cached visible tiles from eviction before rasterizing missing ones.
+    // Protect all already-cached visible tiles (same gen OR matching band hash) before eviction.
     for (int idx = first_tile; idx <= last_tile; ++idx) {
-        if (SurfaceTile* t = find_tile(idx, dl.generation, tile_w, s)) {
-            t->last_used = _frame_tick;
+        if (SurfaceTile* t = find_slot_any_gen(idx, tile_w, sk)) {
+            if (t->generation == dl.generation) {
+                t->last_used = _frame_tick;
+            } else {
+                const int th = tile_height_for(dl, idx, s);
+                if (t->height == th && t->content_hash == compute_band_hash(dl, idx, th, s)) {
+                    t->generation = dl.generation;
+                    t->last_used = _frame_tick;
+                }
+            }
         }
     }
 
-    for (int idx = first_tile; idx <= last_tile; ++idx) {
-        ensure_tile(dl, fonts, tile_w, idx, s);
-    }
+    trim_to_max_tiles();
+    _tiles.reserve(_max_tiles);
 
-    if (overscan_budget <= 0) return;
+    struct RasterJob {
+        size_t   slot_idx = 0;
+        int      tile_index = 0;
+        int      tile_h = 0;
+    };
+    std::vector<RasterJob> jobs;
+    jobs.reserve(visible_tiles + static_cast<size_t>(std::max(0, overscan_budget)));
 
-    const std::array<int, 3> candidates = (scroll_dir >= 0)
-        ? std::array<int, 3>{last_tile + 1, last_tile + 2, first_tile - 1}
-        : std::array<int, 3>{first_tile - 1, first_tile - 2, last_tile + 1};
-
-    int built = 0;
-    for (int cand : candidates) {
-        if (built >= overscan_budget) break;
-        if (cand < 0 || cand > max_tile) continue;
-        if (SurfaceTile* existing = find_tile(cand, dl.generation, tile_w, s)) {
-            existing->last_used = _frame_tick - 1;
-            continue;
+    auto schedule_tile = [&](int idx, uint64_t used_tick) -> bool {
+        if (SurfaceTile* existing = find_tile(idx, dl.generation, tile_w, s)) {
+            existing->last_used = used_tick;
+            ++_hits;
+            return false;
         }
-        SurfaceTile& t = ensure_tile(dl, fonts, tile_w, cand, s);
-        t.last_used = _frame_tick - 1;
-        ++built;
+        const int th = tile_height_for(dl, idx, s);
+        const uint64_t band_hash = compute_band_hash(dl, idx, th, s);
+        if (SurfaceTile* stale = find_slot_any_gen(idx, tile_w, sk)) {
+            if (stale->height == th && stale->content_hash == band_hash) {
+                stale->generation = dl.generation;
+                stale->last_used = used_tick;
+                ++_hits;
+                return false;
+            }
+        }
+
+        ++_misses;
+        const size_t slot_idx = acquire_slot(idx, tile_w, sk);
+        SurfaceTile& slot = _tiles[slot_idx];
+        slot.index = idx;
+        slot.width = tile_w;
+        slot.height = th;
+        slot.scale = s;
+        slot.scale_key = sk;
+        slot.generation = dl.generation;
+        slot.content_hash = band_hash;
+        slot.last_used = used_tick;
+        slot.gl_dirty = true;
+        slot.rgba.resize(static_cast<size_t>(tile_w) * static_cast<size_t>(th) * 4u);
+        jobs.push_back({slot_idx, idx, th});
+        return true;
+    };
+
+    for (int idx = first_tile; idx <= last_tile; ++idx) {
+        schedule_tile(idx, _frame_tick);
     }
+
+    if (overscan_budget > 0) {
+        const std::array<int, 3> candidates = (scroll_dir >= 0)
+            ? std::array<int, 3>{last_tile + 1, last_tile + 2, first_tile - 1}
+            : std::array<int, 3>{first_tile - 1, first_tile - 2, last_tile + 1};
+
+        int built = 0;
+        for (int cand : candidates) {
+            if (built >= overscan_budget) break;
+            if (cand < 0 || cand > max_tile) continue;
+            if (schedule_tile(cand, _frame_tick - 1)) {
+                ++built;
+            }
+        }
+    }
+
+    if (jobs.empty()) return;
+
+    if (jobs.size() == 1) {
+        const auto& job = jobs[0];
+        SurfaceTile& slot = _tiles[job.slot_idx];
+        const float origin_y_css = static_cast<float>(job.tile_index * kTileHeight) / s;
+        SoftwareRenderer::render_band(dl, fonts, slot.rgba.data(), tile_w, job.tile_h, origin_y_css, s);
+        return;
+    }
+
+    // Pre-warm glyphs needed for all dirty bands on the calling thread so parallel workers
+    // only perform read-only glyph lookups with zero contention or cache mutation.
+    float min_y0_css = static_cast<float>(jobs[0].tile_index * kTileHeight) / s;
+    float max_y1_css = static_cast<float>(jobs[0].tile_index * kTileHeight + jobs[0].tile_h) / s;
+    for (size_t i = 1; i < jobs.size(); ++i) {
+        float y0c = static_cast<float>(jobs[i].tile_index * kTileHeight) / s;
+        float y1c = static_cast<float>(jobs[i].tile_index * kTileHeight + jobs[i].tile_h) / s;
+        min_y0_css = std::min(min_y0_css, y0c);
+        max_y1_css = std::max(max_y1_css, y1c);
+    }
+    prewarm_glyphs_for_range(dl, fonts, min_y0_css, max_y1_css, s);
+
+    global_thread_pool().parallel_for(jobs.size(), [&](size_t j) {
+        const auto& job = jobs[j];
+        SurfaceTile& slot = _tiles[job.slot_idx];
+        const float origin_y_css = static_cast<float>(job.tile_index * kTileHeight) / s;
+        SoftwareRenderer::render_band(dl, fonts, slot.rgba.data(), tile_w, job.tile_h, origin_y_css, s);
+    });
 }
 
 bool TileCache::prerender_one_overscan(const DisplayList& dl, FontEngine& fonts, int tile_w,
@@ -183,12 +500,12 @@ bool TileCache::prerender_one_overscan(const DisplayList& dl, FontEngine& fonts,
     const float s = std::clamp(scale, 0.2f, 4.0f);
     const int sk = to_scale_key(s);
 
-    if (dl.generation != _last_gen || tile_w != _last_w || sk != _last_scale_key) {
+    if (tile_w != _last_w || sk != _last_scale_key) {
         clear();
-        _last_gen = dl.generation;
         _last_w = tile_w;
         _last_scale_key = sk;
     }
+    _last_gen = dl.generation;
 
     const int max_tile = max_tile_index(dl, s);
     const int y0 = std::max(0, static_cast<int>(std::floor(scroll_y * s)));
@@ -196,7 +513,7 @@ bool TileCache::prerender_one_overscan(const DisplayList& dl, FontEngine& fonts,
     const int first_tile = std::clamp(y0 / kTileHeight, 0, max_tile);
     const int last_tile  = std::clamp(y1 / kTileHeight, first_tile, max_tile);
     const size_t visible_tiles = static_cast<size_t>(last_tile - first_tile + 1);
-    _max_tiles = std::max<size_t>(kMinTiles, visible_tiles * 3);
+    _max_tiles = compute_max_tiles(tile_w, visible_tiles);
 
     const std::array<int, 4> candidates = (scroll_dir >= 0)
         ? std::array<int, 4>{last_tile + 1, last_tile + 2, first_tile - 1, first_tile - 2}
@@ -206,15 +523,40 @@ bool TileCache::prerender_one_overscan(const DisplayList& dl, FontEngine& fonts,
         if (cand < 0 || cand > max_tile) continue;
         if (find_tile(cand, dl.generation, tile_w, s)) continue;
 
+        const int th = tile_height_for(dl, cand, s);
+        const uint64_t band_hash = compute_band_hash(dl, cand, th, s);
+        if (SurfaceTile* stale = find_slot_any_gen(cand, tile_w, sk)) {
+            if (stale->height == th && stale->content_hash == band_hash) {
+                stale->generation = dl.generation;
+                ++_hits;
+                continue;
+            }
+        }
+
         _frame_tick += 2;
         for (int idx = first_tile; idx <= last_tile; ++idx) {
             if (SurfaceTile* t = find_tile(idx, dl.generation, tile_w, s)) {
                 t->last_used = _frame_tick;
             }
         }
+        trim_to_max_tiles();
 
-        SurfaceTile& t = ensure_tile(dl, fonts, tile_w, cand, s);
-        t.last_used = _frame_tick - 1;
+        ++_misses;
+        const size_t slot_idx = acquire_slot(cand, tile_w, sk);
+        SurfaceTile& slot = _tiles[slot_idx];
+        slot.index = cand;
+        slot.width = tile_w;
+        slot.height = th;
+        slot.scale = s;
+        slot.scale_key = sk;
+        slot.generation = dl.generation;
+        slot.content_hash = band_hash;
+        slot.last_used = _frame_tick - 1;
+        slot.gl_dirty = true;
+        slot.rgba.resize(static_cast<size_t>(tile_w) * static_cast<size_t>(th) * 4u);
+
+        const float origin_y_css = static_cast<float>(cand * kTileHeight) / s;
+        SoftwareRenderer::render_band(dl, fonts, slot.rgba.data(), tile_w, th, origin_y_css, s);
         return true;
     }
 

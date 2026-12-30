@@ -41,6 +41,7 @@ void PlatformWindow::set_fullscreen(bool fullscreen) { _impl->fullscreen = fulls
 bool PlatformWindow::is_fullscreen() const { return _impl->fullscreen; }
 
 bool PlatformWindow::has_gl() const { return _impl->gl_ok; }
+bool PlatformWindow::has_vsync() const { return _impl->gl_ok; }
 int  PlatformWindow::width() const { return _impl->w; }
 int  PlatformWindow::height() const { return _impl->h; }
 
@@ -147,6 +148,15 @@ void PlatformWindow::poll_events(std::vector<InputEvent>& out) {
         }
     }
 }
+
+void PlatformWindow::wait_events(std::vector<InputEvent>& out, int timeout_ms) {
+    poll_events(out);
+    if (!out.empty() || timeout_ms <= 0) return;
+    sleep_ms(std::min(timeout_ms, 8));
+    poll_events(out);
+}
+
+void PlatformWindow::wake_event_loop() {}
 
 void PlatformWindow::swap_gl() {
     if (_impl->gl_ok) glSwapBuffers(true);

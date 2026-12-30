@@ -36,6 +36,7 @@ CORE_SRC := \
 	src/gfx/paint.cc \
 	src/gfx/sw_raster.cc \
 	src/gfx/tile_cache.cc \
+	src/gfx/gl_gpu_accel.cc \
 	src/gfx/gl_renderer.cc \
 	src/media/player.cc \
 	src/media/live_stream.cc \

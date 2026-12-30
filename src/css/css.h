@@ -34,25 +34,231 @@ struct AttrMatcher {
     bool case_insensitive = false;
 };
 
+enum class PropId : uint16_t {
+    Unknown = 0,
+    Custom,
+    Display,
+    Position,
+    Float,
+    Clear,
+    Visibility,
+    PointerEvents,
+    ListStyle,
+    ListStyleType,
+    BoxSizing,
+    Overflow,
+    OverflowX,
+    OverflowY,
+    ObjectFit,
+    AspectRatio,
+    Clip,
+    ClipPath,
+    Filter,
+    BackdropFilter,
+    WebkitBackdropFilter,
+    MixBlendMode,
+    Isolation,
+    Contain,
+    WillChange,
+    ZIndex,
+    CounterReset,
+    CounterIncrement,
+    Content,
+    Width,
+    Height,
+    InlineSize,
+    BlockSize,
+    MinWidth,
+    MaxWidth,
+    MinHeight,
+    MaxHeight,
+    MinInlineSize,
+    MaxInlineSize,
+    MinBlockSize,
+    MaxBlockSize,
+    Top,
+    Right,
+    Bottom,
+    Left,
+    Inset,
+    InsetInline,
+    InsetBlock,
+    InsetBlockStart,
+    InsetInlineEnd,
+    InsetBlockEnd,
+    InsetInlineStart,
+    Margin,
+    MarginTop,
+    MarginRight,
+    MarginBottom,
+    MarginLeft,
+    MarginInline,
+    MarginBlock,
+    MarginBlockStart,
+    MarginInlineEnd,
+    MarginBlockEnd,
+    MarginInlineStart,
+    Padding,
+    PaddingTop,
+    PaddingRight,
+    PaddingBottom,
+    PaddingLeft,
+    PaddingInline,
+    PaddingBlock,
+    PaddingBlockStart,
+    PaddingInlineEnd,
+    PaddingBlockEnd,
+    PaddingInlineStart,
+    Border,
+    BorderTop,
+    BorderRight,
+    BorderBottom,
+    BorderLeft,
+    BorderBlock,
+    BorderInline,
+    BorderBlockStart,
+    BorderInlineEnd,
+    BorderBlockEnd,
+    BorderInlineStart,
+    BorderStyle,
+    BorderTopStyle,
+    BorderRightStyle,
+    BorderBottomStyle,
+    BorderLeftStyle,
+    BorderColor,
+    BorderTopColor,
+    BorderRightColor,
+    BorderBottomColor,
+    BorderLeftColor,
+    BorderWidth,
+    BorderTopWidth,
+    BorderRightWidth,
+    BorderBottomWidth,
+    BorderLeftWidth,
+    BorderRadius,
+    BorderTopLeftRadius,
+    BorderTopRightRadius,
+    BorderBottomLeftRadius,
+    BorderBottomRightRadius,
+    BorderSpacing,
+    Outline,
+    OutlineWidth,
+    OutlineStyle,
+    OutlineColor,
+    OutlineOffset,
+    Transform,
+    TransformOrigin,
+    BackgroundImage,
+    BackgroundClip,
+    WebkitBackgroundClip,
+    WebkitTextFillColor,
+    BackgroundRepeat,
+    BackgroundSize,
+    BackgroundPosition,
+    BackgroundPositionX,
+    BackgroundPositionY,
+    Background,
+    BackgroundColor,
+    Color,
+    Fill,
+    AnimationName,
+    AnimationDuration,
+    AnimationDelay,
+    AnimationIterationCount,
+    AnimationDirection,
+    Animation,
+    TransitionProperty,
+    TransitionDuration,
+    Transition,
+    Opacity,
+    BoxShadow,
+    Font,
+    FontSize,
+    FontWeight,
+    FontStyle,
+    FontFamily,
+    LineHeight,
+    TextAlign,
+    Direction,
+    WritingMode,
+    TextOverflow,
+    WebkitLineClamp,
+    LineClamp,
+    LetterSpacing,
+    WordBreak,
+    OverflowWrap,
+    WordWrap,
+    VerticalAlign,
+    TextTransform,
+    TextIndent,
+    TextDecoration,
+    TextDecorationLine,
+    WhiteSpace,
+    FlexDirection,
+    FlexWrap,
+    FlexFlow,
+    JustifyContent,
+    AlignContent,
+    PlaceContent,
+    AlignItems,
+    JustifyItems,
+    PlaceItems,
+    AlignSelf,
+    JustifySelf,
+    PlaceSelf,
+    Order,
+    Flex,
+    FlexGrow,
+    FlexShrink,
+    FlexBasis,
+    Gap,
+    GridGap,
+    RowGap,
+    GridRowGap,
+    ColumnGap,
+    GridColumnGap,
+    ColumnCount,
+    Columns,
+    GridTemplateColumns,
+    GridTemplateRows,
+    GridTemplateAreas,
+    GridAutoFlow,
+    GridAutoColumns,
+    GridColumn,
+    GridColumnStart,
+    GridColumnEnd,
+    GridRow,
+    GridRowStart,
+    GridRowEnd,
+    GridArea,
+};
+
+PropId lookup_prop_id(std::string_view prop);
+
+inline uint64_t selector_bloom_bits(char kind, std::string_view s) {
+    uint64_t h = 14695981039346656037ull ^ static_cast<unsigned char>(kind);
+    h *= 1099511628211ull;
+    for (unsigned char c : s) {
+        h ^= c;
+        h *= 1099511628211ull;
+    }
+    return (1ull << (h & 63u)) | (1ull << ((h >> 6) & 63u));
+}
+
+struct SiblingInfo {
+    const Node* node = nullptr;
+    int elem_index = 0;    // 1-based element index among parent's element children
+    int total_elems = 0;   // total element children of parent
+    int of_type_index = 0; // 1-based index among same-tag element siblings (0 if not computed)
+    int total_of_type = 0; // total same-tag element children of parent (0 if not computed)
+};
+
 enum class PseudoElement : uint8_t {
     None,
     Before,
     After,
     Slotted,
     Other,
-};
-
-struct ComplexSelector;
-
-struct SimpleSelector {
-    std::string tag; // empty or "*" matches any
-    std::string id;
-    std::vector<std::string> classes;
-    std::vector<AttrMatcher> attrs;
-    std::vector<std::string> pseudos;
-    // Pre-parsed nested selector lists indexed parallel to `pseudos` (avoids per-element mutex/parse)
-    std::vector<std::shared_ptr<const std::vector<ComplexSelector>>> pseudo_selectors;
-    PseudoElement pseudo_element = PseudoElement::None;
 };
 
 enum class Combinator : uint8_t {
@@ -63,16 +269,40 @@ enum class Combinator : uint8_t {
     Sibling,    // '~'
 };
 
+struct ComplexSelector;
+
+struct HasBranch {
+    Combinator lead = Combinator::Descendant;
+    std::shared_ptr<const std::vector<ComplexSelector>> selectors;
+};
+
+struct SimpleSelector {
+    std::string tag; // empty or "*" matches any
+    std::string id;
+    std::vector<std::string> classes;
+    std::vector<AttrMatcher> attrs;
+    std::vector<std::string> pseudos;
+    // Pre-parsed nested selector lists indexed parallel to `pseudos` (avoids per-element mutex/parse)
+    std::vector<std::shared_ptr<const std::vector<ComplexSelector>>> pseudo_selectors;
+    // Pre-parsed :has(...) relative selector branches (empty unless `:has(...)` is present)
+    std::vector<std::vector<HasBranch>> pseudo_has_branches;
+    PseudoElement pseudo_element = PseudoElement::None;
+    bool has_scope_pseudo = false;
+    bool has_nth_of_type = false;
+};
+
 struct ComplexSelector {
     std::vector<SimpleSelector> parts;
     std::vector<Combinator> combinators;
     Specificity specificity;
+    uint64_t ancestor_bloom = 0; // 64-bit bloom filter of mandatory ancestor tags/IDs/classes
 };
 
 struct Declaration {
     std::string property;
     std::string value;
     bool important = false;
+    PropId prop_id = PropId::Unknown;
 };
 
 struct ScopeCondition {
@@ -118,6 +348,7 @@ struct Stylesheet {
     std::vector<FontFaceRule> font_faces;
     std::vector<PropertyRule> properties;
     std::vector<std::string> layer_order; // ordered cascade layers (earliest = lowest normal priority)
+    uint64_t sheet_id = 0;
 };
 
 struct MediaEnv {
@@ -144,6 +375,17 @@ bool matches_rule_scopes(const Node* node, const std::vector<ScopeCondition>& sc
 bool matches_selector_scoped(const Node* node, const ComplexSelector& sel, const Node* scope_root,
                              const Node* shadow_host = nullptr, PseudoElement pe = PseudoElement::None,
                              std::string_view doc_hash = {});
+bool matches_rightmost_simple(const Node* node, const ComplexSelector& sel,
+                              PseudoElement pe = PseudoElement::None,
+                              const Node* shadow_host = nullptr,
+                              std::string_view doc_hash = {},
+                              const SiblingInfo* sib = nullptr);
+bool matches_selector_ex(const Node* node, const ComplexSelector& sel,
+                         const Node* scope_root = nullptr,
+                         const Node* shadow_host = nullptr,
+                         PseudoElement pe = PseudoElement::None,
+                         std::string_view doc_hash = {},
+                         const SiblingInfo* sib = nullptr);
 bool matches_slotted_selector(const Node* slotted_node, const Node* slot_node,
                               const ComplexSelector& sel, const Node* shadow_host,
                               std::string_view doc_hash = {});

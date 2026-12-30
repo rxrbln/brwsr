@@ -28,7 +28,8 @@ public:
                       float scroll_y, float chrome_y, int scroll_dir,
                       int viewport_w, int viewport_h);
     void render_tiled(TileCache& cache, const DisplayList& dl, FontEngine& fonts,
-                      const ViewTransform& vt, int viewport_w, int viewport_h);
+                      const ViewTransform& vt, int viewport_w, int viewport_h,
+                      const std::vector<DrawCmd>* chrome_override = nullptr);
 
 private:
     struct Impl;

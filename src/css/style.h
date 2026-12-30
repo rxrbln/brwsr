@@ -424,10 +424,33 @@ struct ComputedStyle {
 
 using StyleMap = std::unordered_map<const Node*, ComputedStyle>;
 
+struct CompiledRuleSet;
+
+// Reusable compiled RuleIndex + cascade layer ranks + @property registry cache
+struct StyleRuleCache {
+    std::shared_ptr<const CompiledRuleSet> compiled;
+    void clear() { compiled.reset(); }
+};
+
 const Stylesheet& default_ua_stylesheet();
 StyleMap compute_styles(const Document& doc, const std::vector<Stylesheet>& author_sheets,
                         const MediaEnv& env);
 StyleMap compute_styles(const Document& doc, const std::vector<Stylesheet>& author_sheets,
+                        const MediaEnv& env, StyleRuleCache* cache);
+StyleMap compute_styles(const Document& doc, const std::vector<Stylesheet>& author_sheets,
                         float viewport_w, float viewport_h);
+
+// Restyle ONLY `subtree_root` and its descendants in-place inside `styles`,
+// reusing cached RuleIndex and all StyleMap entries outside the dirty subtree.
+void compute_styles_subtree(const Document& doc, const Node* subtree_root,
+                            const std::vector<Stylesheet>& author_sheets,
+                            const MediaEnv& env, StyleMap& styles,
+                            StyleRuleCache* cache = nullptr);
+
+// Smart incremental style update: handles full dirty (`doc.dirty_style` or empty `styles`)
+// or subtree-only dirty (`doc.has_subtree_dirty_style`) automatically and clears dirty flags.
+void update_styles(Document& doc, const std::vector<Stylesheet>& author_sheets,
+                   const MediaEnv& env, StyleMap& styles,
+                   StyleRuleCache* cache = nullptr);
 
 } // namespace brwsr

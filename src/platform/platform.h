@@ -105,10 +105,13 @@ public:
     bool is_fullscreen() const;
 
     bool has_gl() const;
+    bool has_vsync() const;
     int  width() const;
     int  height() const;
 
     void poll_events(std::vector<InputEvent>& out);
+    void wait_events(std::vector<InputEvent>& out, int timeout_ms);
+    static void wake_event_loop();
     void swap_gl();
     void present_rgba(const uint8_t* rgba, int w, int h);
     void sleep_ms(int ms);

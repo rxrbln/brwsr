@@ -21,10 +21,14 @@
 #include <thread>
 #endif
 #include "core/color.h"
+#include "core/memory_profile.h"
+#include "core/thread_pool.h"
 #include "core/url.h"
 #include "css/css.h"
 #include "css/style.h"
 #include "gfx/font.h"
+#include "gfx/gl_gpu_accel.h"
+#include "gfx/gl_tex_retire.h"
 #include "gfx/woff2.h"
 #include "gfx/glsl_translate.h"
 #include "gfx/image.h"
@@ -6363,6 +6367,143 @@ void test_rivr_wasm_jit_and_regressions() {
     }
 }
 
+void test_perf_waves_and_octane_regressions() {
+    using namespace brwsr;
+    // 1. MemoryProfile tier scaling (WatchULV < Mobile < Desktop)
+    {
+        auto watch = MemoryProfile::for_tier(DeviceTier::WatchULV);
+        auto mobile = MemoryProfile::for_tier(DeviceTier::Mobile);
+        auto desk = MemoryProfile::for_tier(DeviceTier::Desktop);
+        CHECK(watch.js_gc_byte_threshold < mobile.js_gc_byte_threshold);
+        CHECK(mobile.js_gc_byte_threshold < desk.js_gc_byte_threshold);
+        CHECK(watch.tile_cache_max_bytes < desk.tile_cache_max_bytes);
+        CHECK(watch.video_window_frames < desk.video_window_frames);
+    }
+    // 2. Persistent ThreadPool parallel_for correctness
+    {
+        std::vector<int> vals(64, 0);
+        global_thread_pool().parallel_for(vals.size(), [&](size_t i) {
+            vals[i] = static_cast<int>(i * 3 + 1);
+        }, 4);
+        bool all_ok = true;
+        for (size_t i = 0; i < vals.size(); ++i) {
+            if (vals[i] != static_cast<int>(i * 3 + 1)) all_ok = false;
+        }
+        CHECK(all_ok);
+    }
+    // 3. GL texture retirement queue + Image RAII destructor + unique image_id
+    {
+        std::vector<uint32_t> scratch;
+        drain_retired_gl_textures(scratch);
+        scratch.clear();
+        uint64_t id1 = 0, id2 = 0;
+        {
+            Image a;
+            a.gl_tex_id = 777;
+            id1 = a.image_id;
+            Image b = std::move(a);
+            id2 = b.image_id;
+            CHECK(a.gl_tex_id == 0);
+            CHECK(b.gl_tex_id == 777);
+            CHECK(id1 != 0 && id1 == id2);
+        }
+        drain_retired_gl_textures(scratch);
+        CHECK(scratch.size() == 1 && scratch[0] == 777);
+    }
+    // 4. GlGpuAccel CSS filter color matrix math (identity & invert)
+    {
+        CssFilterParams id;
+        CHECK(id.is_identity());
+        float mat[16], bias[4];
+        id.build_color_matrix(mat, bias);
+        CHECK(std::fabs(mat[0] - 1.0f) < 1e-4f && std::fabs(mat[5] - 1.0f) < 1e-4f &&
+              std::fabs(mat[10] - 1.0f) < 1e-4f && std::fabs(bias[0]) < 1e-4f);
+        CssFilterParams inv;
+        inv.invert = 1.0f;
+        CHECK(!inv.is_identity());
+        inv.build_color_matrix(mat, bias);
+        CHECK(std::fabs(mat[0] + 1.0f) < 1e-4f && std::fabs(bias[0] - 1.0f) < 1e-4f);
+    }
+    // 5. Wave B: StyleRuleCache + subtree update_styles + incremental _id_map
+    {
+        auto doc = parse_html("<!doctype html><html><body><div id='a' style='color:red'>hi</div><div id='b'>bye</div></body></html>");
+        CHECK(doc != nullptr);
+        Node* a = doc->get_element_by_id("a");
+        Node* b = doc->get_element_by_id("b");
+        CHECK(a != nullptr && b != nullptr);
+        std::vector<Stylesheet> sheets = {parse_css("#b { color: rgb(0, 128, 0); }")};
+        StyleRuleCache cache;
+        MediaEnv menv;
+        StyleMap st = compute_styles(*doc, sheets, menv, &cache);
+        CHECK(st[a].color.r == 255 && st[a].color.g == 0);
+        CHECK(st[b].color.g == 128);
+        doc->dirty_style = false;
+        a->set_attr("style", "color: rgb(0, 0, 255)");
+        doc->mark_style_dirty(a);
+        CHECK(!doc->dirty_style && doc->has_subtree_dirty_style);
+        update_styles(*doc, sheets, menv, st, &cache);
+        CHECK(st[a].color.b == 255 && st[a].color.r == 0);
+        CHECK(st[b].color.g == 128);
+    }
+    // 6. Wave C: CancelToken & CORS preflight max-age cache
+    {
+        std::atomic<uint64_t> gen{1};
+        CancelToken tok = CancelToken::from(gen);
+        CHECK(!tok.is_cancelled());
+        gen.fetch_add(1);
+        CHECK(tok.is_cancelled());
+        HttpResponse pre;
+        pre.headers["access-control-max-age"] = "600";
+        int64_t secs = 0;
+        CHECK(cors_parse_max_age(pre, secs) && secs == 600);
+    }
+    // 7. Octane 2.0 regressions: Object.create(window) + defineProperty non-clobbering,
+    //    short-string concat tail-zeroing across GC, and <a href="javascript:..."> click!
+    {
+        Browser b(800, 600, true);
+        if (b.js_engine().available()) {
+            const char* html = R"HTML(<!doctype html><html><body>
+                <a id="run-btn" href="javascript:RunIt()" style="display:block;width:200px;height:60px;">Start</a>
+                <script>
+                  window.__ran = 0;
+                  function RunIt() { window.__ran++; }
+                  // 7a: PdfJS_window = Object.create(window) + Object.defineProperty must not clobber window
+                  var child = Object.create(window);
+                  Object.defineProperty(child, "document", { value: { mock: true } });
+                  Object.defineProperty(child, "setTimeout", { value: function() {} });
+                  window.__noClobber = (window.document && !window.document.mock && child.document && child.document.mock === true);
+                  // 7b: Short string concat after GC must preserve 24-byte inlineBuf equality
+                  var junk = [];
+                  for (var i = 0; i < 6000; ++i) junk.push("0123456789abcdefghijkl");
+                  junk = null;
+                  var eqOk = true;
+                  var chars = "FlateDecode";
+                  for (var k = 0; k < 200; ++k) {
+                      var s = "";
+                      for (var j = 0; j < chars.length; ++j) s += chars[j];
+                      if (s !== "FlateDecode" || !(s == "FlateDecode")) { eqOk = false; break; }
+                  }
+                  window.__strEqOk = eqOk;
+                </script>
+            </body></html>)HTML";
+            CHECK(b.load_html(html, Url::parse("https://example.com/")));
+            b.update();
+            std::string s;
+            CHECK(b.js_engine().eval("String(window.__noClobber) + '|' + String(window.__strEqOk)", &s) && s == "true|true");
+            // 7c: Click <a href="javascript:RunIt()">
+            const Node* btn = b.document()->get_element_by_id("run-btn");
+            const LayoutBox* box = (btn && b.layout_root()) ? b.layout_root()->find_box(btn) : nullptr;
+            CHECK(box != nullptr);
+            if (box) {
+                int cx = static_cast<int>(box->border_box.x + 20.0f);
+                int cy = static_cast<int>(box->border_box.y + 20.0f + b.chrome_height());
+                b.click_at(cx, cy);
+                CHECK(b.js_engine().eval("String(window.__ran)", &s) && s == "1");
+            }
+        }
+    }
+}
+
 } // namespace
 
 int main() {
@@ -6408,6 +6549,7 @@ int main() {
     test_agent5_browser_ux_transitions();
     test_agent9_animated_images();
     test_rivr_wasm_jit_and_regressions();
+    test_perf_waves_and_octane_regressions();
 
     std::printf("brwsr tests: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

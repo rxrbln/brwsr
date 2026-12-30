@@ -3,8 +3,10 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "browser/browser.h"
+#include "core/memory_profile.h"
 #ifndef BRWSR_KRNL
 #include "browser/async_host.h"
+#include <chrono>
 #endif
 #include "gfx/gl_renderer.h"
 #include "gfx/image.h"
@@ -143,6 +145,8 @@ int main(int argc, char** argv) {
         }
     }
 
+    brwsr::set_active_device_tier(brwsr::MemoryProfile::detect(width, height).tier);
+
     if (headless) {
         brwsr::Browser browser(width, height, true, profile);
         if (dpr_override > 0.0f) browser.set_dpr(dpr_override);
@@ -275,10 +279,19 @@ int main(int argc, char** argv) {
 
     std::vector<brwsr::InputEvent> events;
     std::string last_title = host.window_title();
+    auto last_frame_time = std::chrono::steady_clock::now();
+    int pending_wait_ms = 0;
     bool running = true;
     while (running) {
         events.clear();
-        win.poll_events(events);
+        bool woke_from_wait = false;
+        if (pending_wait_ms > 0) {
+            win.wait_events(events, pending_wait_ms);
+            pending_wait_ms = 0;
+            woke_from_wait = true;
+        } else {
+            win.poll_events(events);
+        }
         for (const auto& ev : events) {
             if (ev.type == brwsr::EventType::KeyDown && ev.key == brwsr::KeyCode::F11) {
                 win.set_fullscreen(!win.is_fullscreen());
@@ -291,7 +304,14 @@ int main(int argc, char** argv) {
         }
         if (!running) break;
 
-        if (host.tick_compositor(true)) {
+        auto now = std::chrono::steady_clock::now();
+        float dt_sec = woke_from_wait
+            ? (1.0f / 60.0f)
+            : std::clamp(std::chrono::duration<float>(now - last_frame_time).count(), 0.001f, 0.1f);
+        last_frame_time = now;
+
+        const bool rendered = host.tick_compositor(true, dt_sec);
+        if (rendered) {
             std::string cur_title = host.window_title();
             if (cur_title != last_title) {
                 win.set_title(cur_title);
@@ -305,11 +325,19 @@ int main(int argc, char** argv) {
                 const auto& sw = host.software_renderer();
                 win.present_rgba(sw.pixels(), sw.width(), sw.height());
             }
+            // With VSync active, swap_gl()/present_rgba() paces the loop at full 60/120 Hz.
+            // Never sleep_ms(8) after a VSync present (that drops 60 Hz down to 30 FPS!).
+            if (!win.has_vsync()) {
+                win.sleep_ms(4);
+            }
+        } else {
+            int wms = host.idle_wait_ms();
+            if (live_broadcaster.is_live() && wms > 16) wms = 16;
+            pending_wait_ms = wms;
         }
         if (live_broadcaster.is_live()) {
             live_broadcaster.step_capture();
         }
-        win.sleep_ms(8);
     }
 
     live_broadcaster.stop();
@@ -323,10 +351,16 @@ int main(int argc, char** argv) {
 
     std::vector<brwsr::InputEvent> events;
     std::string last_title = browser.window_title();
+    bool wait_next = false;
     bool running = true;
     while (running) {
         events.clear();
-        win.poll_events(events);
+        if (wait_next) {
+            win.wait_events(events, 16);
+            wait_next = false;
+        } else {
+            win.poll_events(events);
+        }
         for (const auto& ev : events) {
             if (ev.type == brwsr::EventType::KeyDown && ev.key == brwsr::KeyCode::F11) {
                 win.set_fullscreen(!win.is_fullscreen());
@@ -339,7 +373,7 @@ int main(int argc, char** argv) {
         }
         if (!running) break;
 
-        if (browser.tick_frame(true)) {
+        if (browser.tick_frame(true, 1.0f / 60.0f)) {
             std::string cur_title = browser.window_title();
             if (cur_title != last_title) {
                 win.set_title(cur_title);
@@ -353,8 +387,12 @@ int main(int argc, char** argv) {
                 const auto& sw = browser.software_renderer();
                 win.present_rgba(sw.pixels(), sw.width(), sw.height());
             }
+            if (!win.has_vsync()) {
+                win.sleep_ms(4);
+            }
+        } else {
+            wait_next = true;
         }
-        win.sleep_ms(8);
     }
 #endif
     gl.shutdown();

@@ -74,4 +74,38 @@ bool cors_check_preflight(const HttpResponse& preflight_res,
                           const std::vector<std::string>& req_headers,
                           bool credentials = false);
 
+// Parse Access-Control-Max-Age header (clamped to Fetch Standard ceiling of 86400s; defaults to 5s if absent).
+bool cors_parse_max_age(const HttpResponse& preflight_res, int64_t& out_seconds);
+
+// Fetch Standard §4.9 CORS preflight cache keyed by (origin, url, method, request_headers, credentials).
+class CorsPreflightCache {
+public:
+    bool lookup(std::string_view origin,
+                std::string_view url,
+                std::string_view method,
+                const std::vector<std::string>& req_headers,
+                bool credentials,
+                int64_t now_epoch) const;
+
+    void store(std::string_view origin,
+               std::string_view url,
+               std::string_view method,
+               const std::vector<std::string>& req_headers,
+               bool credentials,
+               int64_t max_age_seconds,
+               int64_t now_epoch);
+
+    void clear();
+    size_t size() const;
+
+private:
+    static std::string make_key(std::string_view origin,
+                                std::string_view url,
+                                std::string_view method,
+                                const std::vector<std::string>& req_headers,
+                                bool credentials);
+
+    mutable std::unordered_map<std::string, int64_t> _entries;
+};
+
 } // namespace brwsr

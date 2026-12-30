@@ -103,7 +103,12 @@ struct HtmlParser {
             } else {
                 size_t start = pos;
                 while (pos < src.size() && src[pos] != '<') ++pos;
-                append_text(decode_html_entities(src.substr(start, pos - start)));
+                std::string_view raw_txt = src.substr(start, pos - start);
+                if (raw_txt.find('&') == std::string_view::npos) {
+                    append_text(raw_txt);
+                } else {
+                    append_text(decode_html_entities(raw_txt));
+                }
             }
         }
     }
@@ -160,9 +165,8 @@ struct HtmlParser {
         ++pos; // '<'
         size_t name_start = pos;
         while (pos < src.size() && !is_ascii_space(src[pos]) && src[pos] != '>' && src[pos] != '/') ++pos;
-        std::string tag = ascii_lower(src.substr(name_start, pos - name_start));
-
-        auto elem = doc.create_element(tag);
+        auto elem = doc.create_element(src.substr(name_start, pos - name_start));
+        std::string_view tag = elem->tag;
         bool self_closing = false;
 
         while (pos < src.size()) {
@@ -180,23 +184,31 @@ struct HtmlParser {
             while (pos < src.size() && !is_ascii_space(src[pos]) && src[pos] != '=' && src[pos] != '>' && src[pos] != '/') ++pos;
             std::string_view akey = src.substr(ak_start, pos - ak_start);
             skip_ws();
-            std::string aval;
+            std::string_view aval_view;
+            std::string aval_owned;
             if (pos < src.size() && src[pos] == '=') {
                 ++pos;
                 skip_ws();
+                std::string_view raw_v;
                 if (pos < src.size() && (src[pos] == '"' || src[pos] == '\'')) {
                     char q = src[pos++];
                     size_t vs = pos;
                     while (pos < src.size() && src[pos] != q) ++pos;
-                    aval = decode_html_entities(src.substr(vs, pos - vs));
+                    raw_v = src.substr(vs, pos - vs);
                     if (pos < src.size()) ++pos;
                 } else {
                     size_t vs = pos;
                     while (pos < src.size() && !is_ascii_space(src[pos]) && src[pos] != '>') ++pos;
-                    aval = decode_html_entities(src.substr(vs, pos - vs));
+                    raw_v = src.substr(vs, pos - vs);
+                }
+                if (raw_v.find('&') == std::string_view::npos) {
+                    aval_view = raw_v;
+                } else {
+                    aval_owned = decode_html_entities(raw_v);
+                    aval_view = aval_owned;
                 }
             }
-            if (!akey.empty()) elem->set_attr(akey, aval);
+            if (!akey.empty()) elem->set_attr(akey, aval_view);
         }
 
         // HTML5 §13.2.6.4.3 / §13.2.6.4.7: duplicate <html> or <body> start tags merge
@@ -269,6 +281,7 @@ struct HtmlParser {
         }
 
         Node* inserted = current_target()->append_child(std::move(elem));
+        tag = inserted->tag;
 
         if (!self_closing && !is_void_tag(tag)) {
             if (is_rawtext_tag(tag)) {
@@ -314,7 +327,23 @@ struct HtmlParser {
         pos += 2; // "</"
         size_t ns = pos;
         while (pos < src.size() && !is_ascii_space(src[pos]) && src[pos] != '>') ++pos;
-        std::string tag = ascii_lower(src.substr(ns, pos - ns));
+        std::string_view raw_tag = src.substr(ns, pos - ns);
+        char low_buf[64];
+        std::string low_heap;
+        std::string_view tag = raw_tag;
+        bool has_upper = false;
+        for (char c : raw_tag) {
+            if (c >= 'A' && c <= 'Z') { has_upper = true; break; }
+        }
+        if (has_upper) {
+            if (raw_tag.size() <= sizeof(low_buf)) {
+                for (size_t k = 0; k < raw_tag.size(); ++k) low_buf[k] = ascii_lower_char(raw_tag[k]);
+                tag = std::string_view(low_buf, raw_tag.size());
+            } else {
+                low_heap = ascii_lower(raw_tag);
+                tag = low_heap;
+            }
+        }
         size_t gt = src.find('>', pos);
         pos = (gt == std::string_view::npos) ? src.size() : (gt + 1);
 
@@ -371,15 +400,27 @@ void ensure_html_structure(Document& doc) {
 } // namespace
 
 std::string decode_html_entities(std::string_view input) {
+    size_t first_amp = input.find('&');
+    if (first_amp == std::string_view::npos) return std::string(input);
     std::string out;
     out.reserve(input.size());
     size_t i = 0, n = input.size();
     while (i < n) {
-        if (input[i] != '&') {
-            out.push_back(input[i++]);
-            continue;
+        size_t amp = (i == 0) ? first_amp : input.find('&', i);
+        if (amp == std::string_view::npos) {
+            out.append(input.substr(i));
+            break;
         }
-        size_t semi = input.find(';', i + 1);
+        if (amp > i) out.append(input.substr(i, amp - i));
+        i = amp;
+        // Cap ';' search window to max entity length (32 chars) to eliminate O(L^2) on bare '&'
+        size_t limit = std::min(n, i + 33);
+        size_t semi = std::string_view::npos;
+        for (size_t k = i + 1; k < limit; ++k) {
+            char c = input[k];
+            if (c == ';') { semi = k; break; }
+            if (c == '&' || c == '<' || is_ascii_space(c)) break;
+        }
         if (semi == std::string_view::npos || semi - i > 16) {
             out.push_back(input[i++]);
             continue;

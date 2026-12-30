@@ -131,6 +131,7 @@ public:
     bool dispatch_touch_event(Node* target, std::string_view event_type, float client_x, float client_y, int64_t touch_id);
     bool dispatch_window_event(std::string_view event_type);
     void tick_timers(double advance_ms = 0.0, int64_t budget_ms = 0);
+    bool has_pending_work() const;
     bool available() const;
 
 private:

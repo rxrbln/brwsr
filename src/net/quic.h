@@ -1,8 +1,10 @@
-// HTTP/3 (RFC 9114), QUIC v1 (RFC 9000), and QPACK (RFC 9204) foundation
+// HTTP/3 (RFC 9114), QUIC v1 (RFC 9000/9001), QPACK (RFC 9204) & UDP Transport
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
 #pragma once
+
+#include "net/tls.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -123,11 +125,66 @@ struct AltSvcEndpoint {
     std::string host;      // empty => same host as origin
     uint16_t port = 0;
     int64_t max_age = 86400;
+    int64_t expires_at = 0; // Unix epoch seconds when this Alt-Svc entry expires (0 = unset)
     bool clear = false;    // true when "Alt-Svc: clear" is received
 };
 
 // Parse RFC 7838 Alt-Svc header for an HTTP/3 ("h3" / "h3-*") UDP endpoint.
 // Returns true if an HTTP/3 endpoint was discovered, false otherwise (check out.clear for "clear").
 bool parse_alt_svc_h3(std::string_view alt_svc_header, AltSvcEndpoint& out);
+
+// ---------------------------------------------------------------------------
+// QUIC v1 UDP Transport & HTTP/3 Fetch Attempt (with fast fallback)
+// ---------------------------------------------------------------------------
+
+struct H3FetchResult {
+    int status = 0;
+    H3HeaderList headers;
+    std::vector<uint8_t> body;
+    std::string error;
+    bool handshake_failed = false;
+};
+
+class QuicTransport {
+public:
+    QuicTransport();
+    ~QuicTransport();
+
+    QuicTransport(const QuicTransport&) = delete;
+    QuicTransport& operator=(const QuicTransport&) = delete;
+
+    // Build an RFC 9000/9001 AES-128-GCM + header-protected QUIC v1 Initial packet (>=1200 bytes)
+    // carrying a TLS 1.3 ClientHello with SNI, ALPN "h3", and quic_transport_parameters.
+    static bool build_initial_packet(std::string_view sni_host,
+                                     const std::vector<uint8_t>& dcid,
+                                     const std::vector<uint8_t>& scid,
+                                     const std::vector<uint8_t>& token,
+                                     uint32_t packet_number,
+                                     std::vector<uint8_t>& out_datagram,
+                                     uint8_t out_client_priv[32] = nullptr);
+
+    // Connect a non-blocking UDP socket and perform a fast QUIC v1 Initial probe/handshake.
+    bool connect_udp(const std::string& host, uint16_t port, std::string& error,
+                     const CancelToken& cancel = {}, int handshake_timeout_ms = 350);
+
+    ssize_t send_datagram(const uint8_t* data, size_t len);
+    ssize_t recv_datagram(uint8_t* buf, size_t cap, const CancelToken& cancel, int timeout_ms);
+    void close();
+    int fd() const { return _fd; }
+
+private:
+    int _fd = -1;
+    std::vector<uint8_t> _dcid;
+    std::vector<uint8_t> _scid;
+    uint32_t _next_pn = 0;
+};
+
+// Attempt an HTTP/3 request over UDP QUIC v1 with fast timeout (~350 ms) so HttpClient can
+// seamlessly fall back to HTTP/2 or HTTP/1.1 if UDP/QUIC is blocked or unsupported.
+H3FetchResult h3_fetch(const std::string& host, uint16_t port,
+                       const H3HeaderList& req_headers,
+                       const uint8_t* req_body, size_t req_body_len,
+                       const CancelToken& cancel = {},
+                       int handshake_timeout_ms = 350);
 
 } // namespace brwsr

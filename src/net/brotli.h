@@ -4733,10 +4733,23 @@ inline bool decompress_brotli(const uint8_t* src, size_t len, std::vector<uint8_
                     dist_rb[dist_rb_idx++ & 3u] = distance;
                 }
                 if (copy_len > meta_rem || copy_len > max_out - out.size()) return false;
-                size_t src_pos = out.size() - distance;
-                out.reserve(out.size() + copy_len);
-                for (size_t k = 0; k < copy_len; ++k) {
-                    out.push_back(out[src_pos + k]);
+                const size_t dst_pos = out.size();
+                const size_t src_pos = dst_pos - distance;
+                out.resize(dst_pos + copy_len);
+                uint8_t* dst_ptr = out.data() + dst_pos;
+                const uint8_t* src_ptr = out.data() + src_pos;
+                if (distance >= copy_len) {
+                    std::memcpy(dst_ptr, src_ptr, copy_len);
+                } else if (distance == 1) {
+                    std::memset(dst_ptr, *src_ptr, copy_len);
+                } else {
+                    size_t copied = distance;
+                    std::memcpy(dst_ptr, src_ptr, copied);
+                    while (copied < copy_len) {
+                        const size_t chunk = std::min(copied, copy_len - copied);
+                        std::memcpy(dst_ptr + copied, dst_ptr, chunk);
+                        copied += chunk;
+                    }
                 }
                 if (copy_len >= 2) {
                     p2 = out[out.size() - 2];

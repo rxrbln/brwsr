@@ -31,6 +31,7 @@ struct SurfaceTile {
     int      scale_key = 100;       // round(tile_scale * 100)
     float    scale = 1.0f;
     uint64_t generation = 0;        // DisplayList::generation this tile matches
+    uint64_t content_hash = 0;      // Hash of DrawCmds intersecting this tile band
     uint64_t last_used = 0;         // LRU frame counter
     std::vector<uint8_t> rgba;      // byte-order RGBA8 backing buffer (big-endian safe)
     uint32_t gl_tex_id = 0;         // optional GL texture ID managed by GlRenderer
@@ -42,7 +43,13 @@ struct SurfaceTile {
 class TileCache {
 public:
     static constexpr int kTileHeight = 512;
-    static constexpr size_t kMinTiles = 16; // dynamically scaled to >= 3x visible tiles for tall/HiDPI viewports
+    static constexpr size_t kMinTiles = 16; // dynamically scaled via active_memory_profile()
+
+    TileCache() = default;
+    ~TileCache();
+
+    TileCache(const TileCache&) = delete;
+    TileCache& operator=(const TileCache&) = delete;
 
     // Prepare all visible tiles for [scroll_y, scroll_y + view_h] (in layout CSS px) at `scale`.
     void prepare(const DisplayList& dl, FontEngine& fonts, int tile_w,
@@ -72,7 +79,11 @@ public:
 
 private:
     static int to_scale_key(float scale);
-    SurfaceTile& ensure_tile(const DisplayList& dl, FontEngine& fonts, int tile_w, int tile_index, float scale);
+    static uint64_t compute_band_hash(const DisplayList& dl, int tile_index, int tile_h, float scale);
+    SurfaceTile* find_slot_any_gen(int tile_index, int tile_w, int scale_key);
+    size_t acquire_slot(int tile_index, int tile_w, int scale_key);
+    size_t compute_max_tiles(int tile_w, size_t visible_tiles) const;
+    void trim_to_max_tiles();
     int tile_height_for(const DisplayList& dl, int tile_index, float scale) const;
     int max_tile_index(const DisplayList& dl, float scale) const;
 

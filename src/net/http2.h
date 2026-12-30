@@ -1,13 +1,16 @@
-// RFC 9113 HTTP/2 framing + RFC 7541 HPACK header compression (zero external dependencies)
+// RFC 9113 HTTP/2 framing + RFC 7541 HPACK header compression + multiplexed H2Session
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
 #pragma once
 
+#include "net/tls.h"
+
 #include <cstddef>
 #include <cstdint>
 #include <deque>
 #include <functional>
+#include <memory>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -80,19 +83,59 @@ private:
     bool _pending_size_update = false;
 };
 
-// Perform a single HTTP/2 request/response exchange over any blocking read/write stream
+// Result of an HTTP/2 request/response exchange
 struct H2ExchangeResult {
     int status = 0;
     H2HeaderList headers;
     std::vector<uint8_t> body;
     std::string error;
+    bool retryable = false;
+    bool aborted = false;
 };
 
 using H2ReadFn  = std::function<ssize_t(uint8_t*, size_t)>;
 using H2WriteFn = std::function<bool(const uint8_t*, size_t)>;
 
+// Optional streaming callbacks for H2Session::request (return false to abort stream with RST_STREAM).
+using H2StreamHeadersCb = std::function<bool(int status, const H2HeaderList& headers)>;
+using H2StreamDataCb    = std::function<bool(const uint8_t* data, size_t len)>;
+
+// Perform a single HTTP/2 request/response exchange over any blocking read/write stream
 H2ExchangeResult h2_perform_request(const H2HeaderList& req_headers,
                                     const uint8_t* req_body, size_t req_body_len,
                                     const H2ReadFn& read_fn, const H2WriteFn& write_fn);
+
+#ifndef BRWSR_KRNL
+// True RFC 9113 multiplexed HTTP/2 client session sharing ONE TLS socket and ONE I/O event-loop
+// thread across many concurrent caller threads / streams.
+class H2Session {
+public:
+    static std::shared_ptr<H2Session> create(int sock_fd, std::unique_ptr<TlsStream> tls);
+    ~H2Session();
+
+    H2Session(const H2Session&) = delete;
+    H2Session& operator=(const H2Session&) = delete;
+
+    // Submit a request on a new odd stream ID (multiplexed concurrently with sibling streams).
+    H2ExchangeResult request(const H2HeaderList& req_headers,
+                             const uint8_t* req_body, size_t req_body_len,
+                             const CancelToken& cancel = {},
+                             int idle_timeout_ms = 10000,
+                             int64_t total_deadline_ms = 0,
+                             const H2StreamHeadersCb& on_headers = nullptr,
+                             const H2StreamDataCb& on_data = nullptr);
+
+    bool is_usable() const;
+    bool has_capacity() const;
+    size_t active_streams() const;
+    int64_t last_active_ms() const;
+    void shutdown();
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> _impl;
+    explicit H2Session(std::unique_ptr<Impl> impl);
+};
+#endif
 
 } // namespace brwsr
