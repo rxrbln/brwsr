@@ -140,7 +140,15 @@ public:
     bool dispatch_submit_event(Node* form, Node* submitter = nullptr);
     bool dispatch_touch_event(Node* target, std::string_view event_type, float client_x, float client_y, int64_t touch_id);
     bool dispatch_window_event(std::string_view event_type);
-    void tick_timers(double advance_ms = 0.0, int64_t budget_ms = 0);
+    // Virtual time (default, headless): a tick moves the page clock by advance_ms without waiting. Timers and
+    // animation frames run at their own times on it. Real time: advance_ms is ignored, only due timers fire.
+    void set_virtual_time(bool on);
+    // run_frames: also run animation frames which become due; callers of run_animation_frame() pass false.
+    void tick_timers(double advance_ms = 0.0, int64_t budget_ms = 0, bool run_frames = true);
+    // requestAnimationFrame callbacks, once per rendered frame before style and layout
+    void run_animation_frame();
+    // Milliseconds until the next timer or animation frame, negative if there is none
+    double next_wakeup_ms() const;
     bool has_pending_work() const;
     bool available() const;
 

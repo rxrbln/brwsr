@@ -25,6 +25,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <deque>
+#include <limits>
 #include <optional>
 #ifndef BRWSR_KRNL
 #include <mutex>
@@ -73,6 +74,10 @@ struct EventListener {
     bool        capture = false;
     bool        passive = false;
     bool        removed = false; // checked right before the call, dispatch works on a snapshot
+};
+struct FrameCallback {
+    uint32_t id = 0;
+    JSVal    fn = JS_UNDEF;
 };
 using ListenerList = std::vector<std::shared_ptr<EventListener>>;
 
@@ -180,7 +185,6 @@ struct DomBridge {
     u32         pid_on_pointerover = UINT32_MAX;
     u32         pid_on_pointerout = UINT32_MAX;
     u32         gid_proxy = UINT32_MAX;
-    u32         gid_raf_clock = UINT32_MAX;
     u32         gid_ws_dispatch = UINT32_MAX;
     u32         gid_on_mutation = UINT32_MAX;
     uint32_t    wrapping_node_id = 0;
@@ -228,6 +232,12 @@ struct DomBridge {
     std::unordered_map<uint32_t, ListenerList> listeners_by_node;
     std::unordered_map<std::string, JSProto*> inline_protos; // compiled on<type> attributes by source, owned by rt
     uint64_t next_listener_seq = 1;
+    std::vector<FrameCallback> frame_callbacks; // requestAnimationFrame, for the next frame
+    std::vector<FrameCallback> frame_running;   // callbacks of the frame which runs right now
+    uint32_t next_frame_id = 1;
+    double   next_frame_ms = 0.0;               // same clock as JSTimer::fireAtMs
+    bool     virtual_time = true;
+    double   clock_offset_ms = 0.0;             // virtual time which passed without waiting
     std::vector<JSVal> deferred_errors; // thrown near the stack limit, reported after unwinding
     std::unordered_map<std::string, uint32_t> listener_type_counts;
     std::unordered_map<uint32_t, std::unique_ptr<Node>> detached_nodes;
@@ -437,6 +447,11 @@ struct DispatchDepthGuard {
 // Fast O(1) JSRuntime* -> DomBridge* lookup via hostMarkData (zero global hash lookup)
 inline DomBridge* get_bridge(JSRuntime* rt) {
     return rt ? static_cast<DomBridge*>(rt->hostMarkData) : nullptr;
+}
+
+double virtual_utc_ms(JSRuntime* rt) {
+    const DomBridge* b = get_bridge(rt);
+    return nowUtcMs() + (b ? std::floor(b->clock_offset_ms) : 0.0);
 }
 
 bool is_fragment(const Node* n) {
@@ -7409,7 +7424,7 @@ R"JS(
       function replaceState(st, _u, url) { iHistState = st === undefined ? null : st; if (url) iloc = parseUrlParts(String(url), iloc.href); }
     );
     const iListeners = new Map();
-    const _iPerfNowBase = () => Math.max((G.performance && G.performance.now) ? G.performance.now() : 0, Number(G.__brwsr_raf_clock) || 0);
+    const _iPerfNowBase = () => (G.performance && G.performance.now) ? G.performance.now() : 0;
     const _iOrigin = _iPerfNowBase();
     const _iPerf = {
       get timeOrigin() { return ((G.performance && G.performance.timeOrigin) || Date.now()) + _iOrigin; },
@@ -8491,18 +8506,7 @@ R"JS(
   // --- Scheduling: rAF, rIC, queueMicrotask ---
   let _nextAnimId = 1;
   const _animHandles = new Map();
-  G.__brwsr_raf_clock = 0;
-  let _hostRAF = function(cb) {
-    if (typeof cb !== 'function') return 0;
-    const id = _nextAnimId++;
-    const h = G.setTimeout(() => {
-      _animHandles.delete(id);
-      const ts = Math.max(_perf.now(), Number(G.__brwsr_raf_clock) || 0);
-      cb(ts);
-    }, 16);
-    _animHandles.set(id, h);
-    return id;
-  };
+  let _hostRAF = function(cb) { return typeof cb === 'function' ? G.__brwsr_request_frame(cb) : 0; };
   G.__brwsr_host_raf = _hostRAF;
   Object.defineProperty(G, 'requestAnimationFrame', {
     get() {
@@ -8516,10 +8520,7 @@ R"JS(
     },
     enumerable: true, configurable: true
   });
-  G.cancelAnimationFrame = function(id) {
-    const h = _animHandles.get(id);
-    if (h !== undefined) { _animHandles.delete(id); G.clearTimeout(h); }
-  };
+  G.cancelAnimationFrame = function(id) { G.__brwsr_cancel_frame(id); };
   G.requestIdleCallback = function(cb, _opts) {
     if (typeof cb !== 'function') return 0;
     const id = _nextAnimId++;
@@ -18096,6 +18097,39 @@ void init_dom_bindings(DomBridge* b) {
         return n ? inline_handler(br, n, r->toString(a[1]), r->toString(a[2])) : JS_NULL;
     }, "__brwsr_inline_handler");
 
+    rt->globals[rt->internGlobal("__brwsr_request_frame")] = make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        auto* br = get_bridge(r);
+        if (!br || argc == 0 || !isTag(a[0], TAG_FUNC)) return fromNum(0.0);
+        const uint32_t id = br->next_frame_id++;
+        br->frame_callbacks.push_back({id, a[0]});
+        return fromNum(static_cast<double>(id));
+    }, "__brwsr_request_frame");
+    rt->globals[rt->internGlobal("__brwsr_cancel_frame")] = make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        auto* br = get_bridge(r);
+        const double id = argc > 0 ? toNumber(a[0]) : 0.0;
+        if (!br || !(id >= 1.0)) return JS_UNDEF;
+        // Ids ascend in both lists
+        auto find = [&](std::vector<FrameCallback>& v) {
+            auto it = std::lower_bound(v.begin(), v.end(), id, [](const FrameCallback& c, double x) { return c.id < x; });
+            return (it != v.end() && it->id == id) ? it : v.end();
+        };
+        if (auto it = find(br->frame_callbacks); it != br->frame_callbacks.end()) br->frame_callbacks.erase(it);
+        if (auto it = find(br->frame_running); it != br->frame_running.end()) it->fn = JS_UNDEF;
+        return JS_UNDEF;
+    }, "__brwsr_cancel_frame");
+    if (b->virtual_time && rt->dateCtor) {
+        // Date follows the virtual clock like performance.now()
+        rt->dateCtor->native = [](JSRuntime* r, JSVal th, const JSVal* a, u32 argc) -> JSVal {
+            const double ms = virtual_utc_ms(r);
+            if (th != JS_TRUE) return fromPtr(TAG_STR, r->newString(formatUtcDate(ms)));
+            JSVal now = fromNum(ms);
+            return argc > 0 ? natDateCtor(r, th, a, argc) : natDateCtor(r, th, &now, 1);
+        };
+        rt->setObjProp(rt->dateCtor->props, rt->internProp("now"), make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal*, u32) -> JSVal {
+            return fromNum(virtual_utc_ms(r));
+        }, "now"));
+    }
+
     rt->globals[rt->internGlobal("__brwsr_empty_node_list")] = make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal*, u32) -> JSVal {
         auto* br = get_bridge(r);
         return br ? wrap_node_list(br, {}) : JS_NULL;
@@ -19762,7 +19796,6 @@ void init_dom_bindings(DomBridge* b) {
     } else {
         rt->errTop = ef.prev;
     }
-    b->gid_raf_clock = rt->internGlobal("__brwsr_raf_clock");
     b->gid_ws_dispatch = rt->internGlobal("__brwsr_ws_dispatch");
     b->gid_on_mutation = rt->internGlobal("__brwsr_on_mutation");
 
@@ -20121,6 +20154,7 @@ struct JsEngine::Impl {
     JsEngine::AudioPushHandler audio_push_handler;
     JsEngine::LayoutRectQuery  layout_rect_query;
     JsEngine::ComputedStyleQuery computed_style_query;
+    bool virtual_time = true;
     JsEngine::EnumerateDevicesHandler enumerate_devices_handler;
     JsEngine::CaptureOpenHandler      capture_open_handler;
     JsEngine::AttachStreamHandler     attach_stream_handler;
@@ -20281,6 +20315,8 @@ void mark_dom_bridge_roots(JSRuntime* rt, void* userdata) {
         for (const auto& l : kv.second) rt->markVal(l->fn);
     }
     for (JSVal v : b->deferred_errors) rt->markVal(v);
+    for (const auto& c : b->frame_callbacks) rt->markVal(c.fn);
+    for (const auto& c : b->frame_running) rt->markVal(c.fn);
 }
 
 void sweep_dom_bridge_weak_refs(JSRuntime* rt, void* userdata) {
@@ -20528,6 +20564,7 @@ void JsEngine::attach(Document* doc, const std::string& url, int vw, int vh,
     st->bridge.audio_push_handler = &_impl->audio_push_handler;
     st->bridge.layout_rect_query = &_impl->layout_rect_query;
     st->bridge.computed_style_query = &_impl->computed_style_query;
+    st->bridge.virtual_time = _impl->virtual_time;
     st->bridge.enumerate_devices_handler = &_impl->enumerate_devices_handler;
     st->bridge.capture_open_handler = &_impl->capture_open_handler;
     st->bridge.attach_stream_handler = &_impl->attach_stream_handler;
@@ -21530,19 +21567,78 @@ bool JsEngine::dispatch_window_event(std::string_view event_type) {
     return handled;
 }
 
+namespace {
+
+constexpr double kFrameMs = 1000.0 / 60.0;
+
+// Moving the origin and every deadline back by ms has the same effect as waiting for ms.
+void advance_clock(JSRuntime& rt, DomBridge& br, double ms) {
+    if (!(ms > 0.0)) return;
+    rt.startTimeMs -= ms;
+    for (JSTimer& t : rt.timers) t.fireAtMs -= ms; // the same shift for all keeps the heap order
+    for (auto& kv : rt.consoleTimers) kv.second -= ms;
+    br.next_frame_ms -= ms;
+    br.clock_offset_ms += ms;
+}
+
+// HTML "run the animation frame callbacks": one timestamp, callbacks requested meanwhile wait for the next frame.
+void run_frame_callbacks(JSRuntime& rt, DomBridge& br) {
+    if (br.frame_callbacks.empty() || !br.frame_running.empty()) return;
+    const double now = vmNowMs();
+    br.next_frame_ms = (now - br.next_frame_ms > kFrameMs) ? now + kFrameMs : br.next_frame_ms + kFrameMs;
+    const double ts = now - rt.startTimeMs;
+    br.frame_running.swap(br.frame_callbacks);
+    for (size_t i = 0; i < br.frame_running.size() && !br.detached; ++i) {
+        JSVal v[2] = { br.frame_running[i].fn, fromNum(ts) };
+        if (!isTag(v[0], TAG_FUNC)) continue; // cancelled by an earlier callback
+        GcFrame gf{rt.gcTop, v, 2};
+        rt.gcTop = &gf;
+        ScopedExecDeadline guard(rt, 60000.0);
+        call_timer_safe(rt, v[0], &v[1], 1);
+        if (!br.detached && (!rt.microtasks.empty() || !rt.nextTicks.empty())) drain_microtasks_safe(rt);
+        rt.gcTop = gf.prev;
+    }
+    br.frame_running.clear();
+}
+
+} // namespace
+
 bool JsEngine::has_pending_work() const {
     auto state = _impl->active;
     if (!state || !state->rt || state->bridge.detached) return false;
     const JSRuntime& rt = *state->rt;
     const DomBridge& br = state->bridge;
     if (!rt.microtasks.empty() || !rt.nextTicks.empty()) return true;
-    if (rt.hasActiveTimers()) return true;
+    if (rt.hasActiveTimers() || !br.frame_callbacks.empty()) return true;
     if (!br.websockets.empty() || !br.dirty_webgl_nodes.empty()) return true;
     if (rt.hasPendingWasmAsync()) return true;
     return false;
 }
 
-void JsEngine::tick_timers(double advance_ms, int64_t budget_ms) {
+void JsEngine::set_virtual_time(bool on) {
+    _impl->virtual_time = on;
+    if (_impl->active) _impl->active->bridge.virtual_time = on;
+}
+
+void JsEngine::run_animation_frame() {
+    auto state = _impl->active;
+    if (!state || !state->rt || state->bridge.detached) return;
+    // Input can cause more ticks than frames; 2 ms of slack absorb the jitter of the frame timer
+    if (!state->bridge.virtual_time && vmNowMs() + 2.0 < state->bridge.next_frame_ms) return;
+    run_frame_callbacks(*state->rt, state->bridge);
+}
+
+double JsEngine::next_wakeup_ms() const {
+    auto state = _impl->active;
+    if (!state || !state->rt || state->bridge.detached) return -1.0;
+    const JSRuntime& rt = *state->rt;
+    double due = std::numeric_limits<double>::infinity();
+    if (!rt.timers.empty()) due = rt.timers.front().fireAtMs;
+    if (!state->bridge.frame_callbacks.empty()) due = std::min(due, state->bridge.next_frame_ms);
+    return std::isfinite(due) ? std::max(0.0, due - vmNowMs()) : -1.0;
+}
+
+void JsEngine::tick_timers(double advance_ms, int64_t budget_ms, bool run_frames) {
     auto state = _impl->active;
     if (!state || !state->rt || state->bridge.detached) return;
     JSRuntime& rt = *state->rt;
@@ -21553,17 +21649,12 @@ void JsEngine::tick_timers(double advance_ms, int64_t budget_ms) {
         drainWasmAsyncJobs(&rt);
     }
 #endif
+    const double advance = br.virtual_time ? std::max(0.0, advance_ms) : 0.0;
     // Zero-cost idle fast path: skip clock/syscall/setjmp work when completely idle
     if (br.websockets.empty() && rt.timers.empty() && rt.microtasks.empty() &&
-        rt.nextTicks.empty() && br.dirty_webgl_nodes.empty()) {
+        rt.nextTicks.empty() && br.dirty_webgl_nodes.empty() && br.frame_callbacks.empty()) {
+        advance_clock(rt, br, advance);
         return;
-    }
-
-    if (advance_ms > 0.0 && br.gid_raf_clock != UINT32_MAX) {
-        double cur = toNumber(rt.globals[br.gid_raf_clock]);
-        double now_rel = std::max(0.0, vmNowMs() - rt.startTimeMs);
-        if (!std::isfinite(cur) || cur < now_rel) cur = now_rel;
-        rt.globals[br.gid_raf_clock] = fromNum(cur + advance_ms);
     }
 
     // Poll active RFC 6455 WebSocket connections without blocking
@@ -21625,12 +21716,13 @@ void JsEngine::tick_timers(double advance_ms, int64_t budget_ms) {
         drain_microtasks_safe(rt);
     }
 
-    // Fire due timers via O(1) min-heap peek / O(log N) pop with bounded interactive budgets
-    if (!rt.timers.empty()) {
+    // Fire due timers via O(1) min-heap peek / O(log N) pop with bounded interactive budgets.
+    // In virtual time the clock then moves to the next timer or frame, until `advance` is used up.
+    {
         constexpr int kMaxTimersPerTick = 128;
         const double tick_start_ms = vmNowMs();
         const double loop_deadline = tick_start_ms + ((budget_ms > 0) ? static_cast<double>(budget_ms) : 8000.0);
-        const double cutoff = tick_start_ms + std::max(0.0, advance_ms);
+        double remaining = advance;
         // loop_deadline keeps multi-timer frames within budget_ms (16ms), while per_timer_budget
         // allows legitimate compute-heavy single callbacks (e.g. Octane zlib/Speedometer/Photopea)
         // to complete cleanly without aborting; UI thread remains 100% responsive via AsyncBrowserHost.
@@ -21638,9 +21730,26 @@ void JsEngine::tick_timers(double advance_ms, int64_t budget_ms) {
         for (int fired = 0; fired < kMaxTimersPerTick; ++fired) {
             const double now_ms = (fired == 0) ? tick_start_ms : vmNowMs();
             if (br.detached || now_ms >= loop_deadline) break;
-            const double due_cutoff = std::max(cutoff, now_ms);
+            const bool frames = br.virtual_time && run_frames && !br.frame_callbacks.empty();
+            if (frames && br.next_frame_ms <= now_ms &&
+                (rt.timers.empty() || br.next_frame_ms <= rt.timers.front().fireAtMs)) {
+                run_frame_callbacks(rt, br);
+                continue;
+            }
             JSTimer tm;
-            if (!rt.popDueTimer(due_cutoff, tm)) break;
+            if (!rt.popDueTimer(now_ms, tm)) {
+                double due = rt.timers.empty() ? std::numeric_limits<double>::infinity() : rt.timers.front().fireAtMs;
+                if (frames) due = std::min(due, br.next_frame_ms);
+                const double wait = std::max(0.0, due - now_ms);
+                if (wait > remaining) {
+                    advance_clock(rt, br, remaining);
+                    break;
+                }
+                advance_clock(rt, br, wait);
+                remaining -= wait;
+                --fired; // moving the clock is not a callback
+                continue;
+            }
 
             std::vector<JSVal> roots;
             roots.reserve(2 + tm.args.size());
@@ -21663,7 +21772,8 @@ void JsEngine::tick_timers(double advance_ms, int64_t budget_ms) {
             if (br.detached) break;
             if (tm.isInterval && !tm.cancelled && !rt.cancelledTimers.count(tm.id)) {
                 tm.seq = rt.nextTimerSeq++;
-                tm.fireAtMs = std::max(vmNowMs(), cutoff) + std::max(1.0, tm.intervalMs);
+                const double interval = std::max(1.0, tm.intervalMs), now = vmNowMs();
+                tm.fireAtMs = std::max(tm.fireAtMs, now - interval) + interval;
                 rt.pushTimer(std::move(tm));
             } else {
                 rt.cancelledTimers.erase(tm.id);
@@ -21732,7 +21842,10 @@ bool JsEngine::dispatch_input_event(Node*, std::string_view, const DomInputEvent
 bool JsEngine::dispatch_submit_event(Node*, Node*) { return true; }
 bool JsEngine::dispatch_touch_event(Node*, std::string_view, float, float, int64_t) { return false; }
 bool JsEngine::dispatch_window_event(std::string_view) { return false; }
-void JsEngine::tick_timers(double, int64_t) {}
+void JsEngine::tick_timers(double, int64_t, bool) {}
+void JsEngine::set_virtual_time(bool) {}
+void JsEngine::run_animation_frame() {}
+double JsEngine::next_wakeup_ms() const { return -1.0; }
 bool JsEngine::has_pending_work() const { return false; }
 
 } // namespace brwsr

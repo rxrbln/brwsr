@@ -2,12 +2,15 @@
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
+#include "browser/browser.h"
 #include "html/parser.h"
 #include "js/js_engine.h"
 
+#include <chrono>
 #include <cstdio>
 #include <memory>
 #include <string>
+#include <thread>
 
 void record_test_result(bool ok, const char* file, int line, const char* expr);
 void run_jsrt_tests();
@@ -20,7 +23,8 @@ struct Page {
     std::unique_ptr<brwsr::Document> doc;
     brwsr::JsEngine js;
 
-    explicit Page(const char* html) : doc(brwsr::parse_html(html)) {
+    explicit Page(const char* html, bool virtual_time = true) : doc(brwsr::parse_html(html)) {
+        js.set_virtual_time(virtual_time);
         js.attach(doc.get(), "https://example.com/app/", 1280, 900);
     }
     std::string eval(const char* code) {
@@ -192,10 +196,75 @@ void test_insertion_errors() {
     CHECK(p.expect("a.innerHTML", "<b id=\"b\"></b>"));
 }
 
+void test_timers_and_frames() {
+    {
+        Page p("<html><body></body></html>");
+        // Virtual time: a tick moves the clock, nothing runs before its delay
+        CHECK(p.expect("var o = [], t0 = performance.now(), d0 = Date.now(), at = n => () => o.push([n, performance.now() - t0 >= n, Date.now() - d0 >= n - 1].join(':'));"
+                       "for (const n of [300, 5, 100, 40]) setTimeout(at(n), n); o.length", "0"));
+        p.js.tick_timers(50.0);
+        CHECK(p.expect("o.join()", "5:true:true,40:true:true"));
+        p.js.tick_timers(20.0);
+        CHECK(p.expect("o.length", "2"));
+        p.js.tick_timers(400.0);
+        CHECK(p.expect("o.join()", "5:true:true,40:true:true,100:true:true,300:true:true"));
+        // The clock also moves when nothing is pending
+        p.eval("t0 = performance.now(); d0 = Date.now()");
+        p.js.tick_timers(1000.0);
+        CHECK(p.expect("var a = performance.now() - t0, b = new Date() - d0; a >= 1000 && a < 3000 && Math.abs(a - b) < 50", "true"));
+        // An interval keeps its period
+        p.eval("var n = 0, h = setInterval(() => { n++; }, 100)");
+        for (int i = 0; i < 10; ++i) p.js.tick_timers(100.0);
+        CHECK(p.expect("clearInterval(h); n >= 10 && n <= 13", "true"));
+    }
+    {
+        Page p("<html><body></body></html>");
+        // One timestamp per frame, requests made in a callback wait for the next frame, cancel works inside a frame
+        p.eval("var o = [], c; requestAnimationFrame(t => { window.t1 = t; o.push('a'); cancelAnimationFrame(c); Promise.resolve().then(() => o.push('m'));"
+               "  requestAnimationFrame(t => { window.t2 = t; o.push('d'); }); });"
+               "requestAnimationFrame(t => { for (const e = performance.now() + 3; performance.now() < e;); o.push('b' + (t === t1)); });"
+               "c = requestAnimationFrame(() => o.push('c')); requestAnimationFrame(t => { o.push('e' + (t === t1)); throw new Error('expected'); });"
+               "requestAnimationFrame(t => o.push('f' + (t === t1 && t <= performance.now()))); const x = requestAnimationFrame(() => o.push('x')); cancelAnimationFrame(x);");
+        CHECK(p.js.has_pending_work());
+        p.js.run_animation_frame();
+        CHECK(p.expect("o.join()", "a,m,btrue,etrue,ftrue"));
+        p.js.run_animation_frame();
+        CHECK(p.expect("o.join() + (t2 > t1)", "a,m,btrue,etrue,ftrue,dtrue"));
+        CHECK(!p.js.has_pending_work());
+        // A tick without own frames runs about one frame per 16.7 ms and keeps the order with timers
+        p.eval("o = []; let k = 0; (function f(t) { o.push(t); if (++k < 200) requestAnimationFrame(f); })(0)");
+        p.js.tick_timers(500.0);
+        CHECK(p.expect("var s = o.slice(1); s.length >= 28 && s.length <= 36 && s.every((t, i) => !i || t - s[i - 1] > 16)", "true"));
+    }
+    {
+        // Real time: advance is ignored, a timer fires when it is due and not before
+        Page p("<html><body></body></html>", false);
+        p.eval("var r = 0, t0 = performance.now(); setTimeout(() => { r = performance.now() - t0; }, 30); requestAnimationFrame(() => { window.f = 1; })");
+        p.js.tick_timers(1000.0);
+        CHECK(p.expect("r + ',' + window.f", "0,undefined"));
+        CHECK(p.js.next_wakeup_ms() >= 0.0 && p.js.next_wakeup_ms() <= 30.0);
+        p.js.run_animation_frame();
+        std::this_thread::sleep_for(std::chrono::milliseconds(31));
+        p.js.tick_timers(0.0);
+        CHECK(p.expect("(r >= 30) + ',' + window.f", "true,1"));
+        CHECK(p.js.next_wakeup_ms() < 0.0);
+    }
+    {
+        // A page gets one animation frame per rendered frame
+        brwsr::Browser b(200, 100, true);
+        CHECK(b.load_html("<html><body><script>var n = 0, s = new Set();</script></body></html>", brwsr::Url::parse("https://example.com/")));
+        std::string res;
+        CHECK(b.js_engine().eval("for (let i = 0; i < 5; i++) (function f(t) { if (t) { n++; s.add(t); } requestAnimationFrame(f); })()", &res));
+        for (int i = 0; i < 20; ++i) b.tick_frame(false, 1.0f / 60.0f);
+        CHECK(b.js_engine().eval("n + ',' + s.size", &res) && res == "100,20");
+    }
+}
+
 } // namespace
 
 void run_jsrt_tests() {
     test_event_dispatch();
     test_dom_writes();
     test_insertion_errors();
+    test_timers_and_frames();
 }

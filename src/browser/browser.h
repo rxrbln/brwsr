@@ -270,6 +270,7 @@ public:
     size_t active_transition_count() const { return _active_transitions.size(); }
     bool has_animated_images() const { return _has_animated_images; }
     bool has_active_work() const;
+    double next_js_wakeup_ms() const { return _js.next_wakeup_ms(); }
     void set_cancel_token(CancelToken token) { _http.set_cancel_token(token); }
     void clear_cancel_token() { _http.clear_cancel_token(); }
     bool execute_javascript_url(std::string_view href);

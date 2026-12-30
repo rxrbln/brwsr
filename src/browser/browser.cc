@@ -917,6 +917,7 @@ bool Browser::load_html(std::string_view html, const Url& base_url) {
             _http.fetch_batch_shared(to_fetch, 8);
         }
     });
+    _js.set_virtual_time(_headless);
     _js.set_http_fetcher([this](const JsHttpRequest& req, JsHttpResponse& out_res) -> bool {
         if (!_initial_load_done && initial_load_elapsed_ms() >= kInitialLoadTotalBudgetMs) return false;
         Url u = Url::resolve(this->base_url(), trim_view(req.url));
@@ -3632,7 +3633,8 @@ bool Browser::tick_frame(bool allow_idle_prerender, float dt_sec) {
             _dirty_present = true;
         }
     }
-    _js.tick_timers(static_cast<double>(dt) * 1000.0, _headless ? 0 : 16);
+    _js.tick_timers(static_cast<double>(dt) * 1000.0, _headless ? 0 : 16, false);
+    _js.run_animation_frame();
     if (has_pending_navigation()) {
         flush_pending_navigation();
         return true;
