@@ -131,7 +131,7 @@ private:
     void collect_resources(Node* node);
     bool sync_stylesheets();
     void load_web_fonts();
-    void load_iframes();
+    void load_iframes(bool allow_remote = true);
     void render_dirty_iframes();
     void collect_visible_images();
     bool drain_async_fetches();
@@ -172,6 +172,8 @@ private:
 
     int  _w = 1280, _h = 800;
     bool _headless = false;
+    bool _in_layout_query = false;
+    int64_t _last_layout_flush_ms = 0;
     DeviceProfile _profile = DeviceProfile::Desktop;
     float _dpr = 1.0f;
     ViewportMeta _viewport_meta;

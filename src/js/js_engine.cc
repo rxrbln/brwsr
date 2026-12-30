@@ -722,16 +722,29 @@ bool nodes_equal_js(JSRuntime* r, JSVal a, JSVal b, int depth) {
         };
         GcFrame gf_attr{r->gcTop, attr_roots, 2};
         r->gcTop = &gf_attr;
-        u32 alen = isTag(attr_roots[0], TAG_ARR) ? asPtr<JSArray>(attr_roots[0])->len : 0;
-        u32 blen = isTag(attr_roots[1], TAG_ARR) ? asPtr<JSArray>(attr_roots[1])->len : 0;
+        auto attr_len = [&](JSVal v) -> u32 {
+            if (isTag(v, TAG_ARR)) return asPtr<JSArray>(v)->len;
+            if (isTag(v, TAG_OBJ)) {
+                JSVal lv = r->getProp(v, r->internProp("length"));
+                if (isNum(lv) && asNum(lv) >= 0.0) return static_cast<u32>(asNum(lv));
+            }
+            return 0;
+        };
+        auto attr_at = [&](JSVal v, u32 idx) -> JSVal {
+            if (isTag(v, TAG_ARR)) return r->arrGetAt(asPtr<JSArray>(v), idx);
+            if (isTag(v, TAG_OBJ)) return r->getProp(v, r->internProp(std::to_string(idx)));
+            return JS_UNDEF;
+        };
+        u32 alen = attr_len(attr_roots[0]);
+        u32 blen = attr_len(attr_roots[1]);
         bool attrs_ok = (alen == blen);
         for (u32 i = 0; attrs_ok && i < alen; ++i) {
-            JSVal item_a = r->arrGetAt(asPtr<JSArray>(attr_roots[0]), i);
+            JSVal item_a = attr_at(attr_roots[0], i);
             std::string an = str_prop(item_a, "name");
             std::string av = str_prop(item_a, "value");
             bool matched = false;
             for (u32 j = 0; j < blen; ++j) {
-                JSVal item_b = r->arrGetAt(asPtr<JSArray>(attr_roots[1]), j);
+                JSVal item_b = attr_at(attr_roots[1], j);
                 if (str_prop(item_b, "name") == an && str_prop(item_b, "value") == av) {
                     matched = true;
                     break;
@@ -2792,6 +2805,7 @@ constexpr const char* kWebApiPrelude = R"JS(
     configurable: true
   });
   class NamedNodeMap {}
+  class StyleSheetList {}
   class CSSStyleDeclaration {}
   class DOMRectReadOnly {
     constructor(x, y, w, h) {
@@ -2969,20 +2983,60 @@ constexpr const char* kWebApiPrelude = R"JS(
   Element.prototype.hasAttributeNS = function(_ns, localName) {
     return this.hasAttribute(String(localName || ''));
   };
+  function _makeAttrNode(el, name) {
+    const k = String(name || '');
+    let detached = false;
+    let cachedVal = '';
+    const attr = Object.create(Attr.prototype);
+    Object.defineProperties(attr, {
+      nodeType: { value: 2, enumerable: true },
+      name: { value: k, enumerable: true },
+      localName: { value: k.toLowerCase(), enumerable: true },
+      nodeName: { value: k, enumerable: true },
+      namespaceURI: { value: null, enumerable: true },
+      prefix: { value: null, enumerable: true },
+      specified: { value: true, enumerable: true },
+      ownerElement: {
+        get() { return detached ? null : el; },
+        enumerable: true, configurable: true
+      },
+      value: {
+        get() {
+          if (detached) return cachedVal;
+          const v = el.getAttribute(k);
+          return v === null ? '' : v;
+        },
+        set(v) {
+          const s = String(v);
+          if (detached) { cachedVal = s; return; }
+          el.setAttribute(k, s);
+        },
+        enumerable: true, configurable: true
+      },
+      nodeValue: {
+        get() { return this.value; },
+        set(v) { this.value = v; },
+        enumerable: true, configurable: true
+      },
+      textContent: {
+        get() { return this.value; },
+        set(v) { this.value = v; },
+        enumerable: true, configurable: true
+      },
+      __brwsr_detach: {
+        value(v) { cachedVal = String(v === null || v === undefined ? '' : v); detached = true; },
+        enumerable: false, configurable: true
+      }
+    });
+    return attr;
+  }
   Element.prototype.getAttributeNode = function(name) {
     const k = String(name || '');
     if (!this.hasAttribute(k)) return null;
-    const el = this;
-    return {
-      nodeType: 2,
-      name: k,
-      localName: k.toLowerCase(),
-      nodeName: k,
-      ownerElement: el,
-      specified: true,
-      get value() { const v = el.getAttribute(k); return v === null ? '' : v; },
-      set value(v) { el.setAttribute(k, String(v)); }
-    };
+    return _makeAttrNode(this, k);
+  };
+  Element.prototype.getAttributeNodeNS = function(_ns, localName) {
+    return this.getAttributeNode(localName);
   };
   Element.prototype.setAttributeNode = function(attr) {
     if (!attr || typeof attr !== 'object' || !attr.name) return null;
@@ -2990,6 +3044,98 @@ constexpr const char* kWebApiPrelude = R"JS(
     this.setAttribute(attr.name, attr.value !== undefined ? String(attr.value) : '');
     return old;
   };
+  Element.prototype.setAttributeNodeNS = function(attr) {
+    return this.setAttributeNode(attr);
+  };
+  Element.prototype.removeAttributeNode = function(attr) {
+    if (!attr || typeof attr !== 'object' || !attr.name || !this.hasAttribute(attr.name)) {
+      throw new G.DOMException('The node to be removed is not an attribute of this element.', 'NotFoundError');
+    }
+    const oldVal = this.getAttribute(attr.name);
+    this.removeAttribute(attr.name);
+    if (typeof attr.__brwsr_detach === 'function') attr.__brwsr_detach(oldVal);
+    return attr;
+  };
+  function _createLiveNamedNodeMap(el) {
+    const target = Object.create(NamedNodeMap.prototype);
+    const getNames = () => (typeof el.__brwsr_raw_attrs === 'function') ? el.__brwsr_raw_attrs() : [];
+    target.item = function(index) {
+      const names = getNames();
+      const idx = index >>> 0;
+      return idx < names.length ? _makeAttrNode(el, names[idx]) : null;
+    };
+    target.getNamedItem = function(name) { return el.getAttributeNode(name); };
+    target.getNamedItemNS = function(ns, name) { return el.getAttributeNodeNS(ns, name); };
+    target.setNamedItem = function(attr) { return el.setAttributeNode(attr); };
+    target.setNamedItemNS = function(attr) { return el.setAttributeNodeNS(attr); };
+    target.removeNamedItem = function(name) {
+      const a = el.getAttributeNode(name);
+      if (!a) throw new G.DOMException('The named item was not found.', 'NotFoundError');
+      return el.removeAttributeNode(a);
+    };
+    target.removeNamedItemNS = function(ns, name) { return target.removeNamedItem(name); };
+    target[Symbol.iterator] = function() {
+      const names = getNames();
+      let i = 0;
+      return {
+        next() {
+          if (i < names.length) return { value: _makeAttrNode(el, names[i++]), done: false };
+          return { value: undefined, done: true };
+        }
+      };
+    };
+    return new Proxy(target, {
+      get(t, prop) {
+        if (prop === 'length') return getNames().length;
+        if (prop in t) return t[prop];
+        if (typeof prop === 'string') {
+          if (/^(0|[1-9]\d*)$/.test(prop)) {
+            const names = getNames();
+            const idx = Number(prop);
+            return idx < names.length ? _makeAttrNode(el, names[idx]) : undefined;
+          }
+          if (el.hasAttribute(prop)) return _makeAttrNode(el, prop);
+        }
+        return undefined;
+      },
+      has(t, prop) {
+        if (prop === 'length' || (prop in t)) return true;
+        if (typeof prop === 'string') {
+          if (/^(0|[1-9]\d*)$/.test(prop)) return Number(prop) < getNames().length;
+          return el.hasAttribute(prop);
+        }
+        return false;
+      },
+      ownKeys() {
+        const names = getNames();
+        const keys = [];
+        for (let i = 0; i < names.length; i++) keys.push(String(i));
+        return keys;
+      },
+      getOwnPropertyDescriptor(t, prop) {
+        if (typeof prop === 'string' && /^(0|[1-9]\d*)$/.test(prop)) {
+          const names = getNames();
+          const idx = Number(prop);
+          if (idx < names.length) {
+            return { value: _makeAttrNode(el, names[idx]), writable: false, enumerable: true, configurable: true };
+          }
+        }
+        return undefined;
+      }
+    });
+  }
+  Object.defineProperty(Element.prototype, 'attributes', {
+    get() {
+      if (!this.__brwsr_named_node_map) {
+        Object.defineProperty(this, '__brwsr_named_node_map', {
+          value: _createLiveNamedNodeMap(this),
+          writable: false, enumerable: false, configurable: true
+        });
+      }
+      return this.__brwsr_named_node_map;
+    },
+    configurable: true
+  });
 
   // --- Shadow DOM v1 ---
   // --- Shadow DOM v1 <slot> API (WHATWG DOM §4.2.2.3 & HTML §4.12.4) ---
@@ -3252,7 +3398,7 @@ constexpr const char* kWebApiPrelude = R"JS(
         },
         ownerNode: el,
         type: 'text/css',
-        get href() { return isStylesheetLink ? (el.getAttribute('href') || null) : null; },
+        get href() { return isStylesheetLink ? (el.href || null) : null; },
         get title() { return el.getAttribute('title') || null; },
         media: mediaObj,
         insertRule(rule, index) {
@@ -4801,7 +4947,7 @@ constexpr const char* kWebApiPrelude = R"JS(
   G.Screen = Screen;
   G.NodeList = NodeList; G.HTMLCollection = HTMLCollection;
   G.HTMLFormControlsCollection = HTMLFormControlsCollection; G.RadioNodeList = RadioNodeList;
-  G.DOMTokenList = DOMTokenList; G.DOMStringMap = DOMStringMap; G.NamedNodeMap = NamedNodeMap;
+  G.DOMTokenList = DOMTokenList; G.DOMStringMap = DOMStringMap; G.NamedNodeMap = NamedNodeMap; G.StyleSheetList = StyleSheetList;
   G.CSSStyleDeclaration = CSSStyleDeclaration;
   G.DOMRectReadOnly = DOMRectReadOnly; G.DOMRect = DOMRect;
 
@@ -5549,6 +5695,27 @@ constexpr const char* kWebApiPrelude = R"JS(
       }
     }
   }
+  function _reportCeError(e) {
+    try {
+      if (typeof G.ErrorEvent === 'function' && typeof G.dispatchEvent === 'function') {
+        G.dispatchEvent(new G.ErrorEvent('error', {
+          message: (e && e.message) ? String(e.message) : String(e),
+          error: e
+        }));
+      }
+    } catch (_) {}
+  }
+  // HTML5 §8.1.7.3.6 reportError(e)
+  G.__brwsr_reported_errors = [];
+  G.reportError = function(e) {
+    if (G.__brwsr_reported_errors.length < 32) {
+      G.__brwsr_reported_errors.push(
+        ((e && e.message) ? String(e.message) : String(e)) +
+        ((e && e.stack) ? (' | ' + String(e.stack).slice(0, 320)) : '')
+      );
+    }
+    _reportCeError(e);
+  };
   function _upgradeSubtree(node, callConnected, onlyTag) {
     if (!node || typeof node !== 'object') return;
     if (_ceDefs.size === 0) return;
@@ -5568,7 +5735,7 @@ constexpr const char* kWebApiPrelude = R"JS(
           if (callConnected && el.isConnected && !el.__brwsr_ce_connected) {
             el.__brwsr_ce_connected = true;
             if (typeof el.connectedCallback === 'function') {
-              try { el.connectedCallback(); } catch (_) {}
+              try { el.connectedCallback(); } catch (e) { _reportCeError(e); }
             }
           }
         }
@@ -5586,7 +5753,7 @@ constexpr const char* kWebApiPrelude = R"JS(
           if (callConnected && node.isConnected && !node.__brwsr_ce_connected) {
             node.__brwsr_ce_connected = true;
             if (typeof node.connectedCallback === 'function') {
-              try { node.connectedCallback(); } catch (_) {}
+              try { node.connectedCallback(); } catch (e) { _reportCeError(e); }
             }
           }
         }
@@ -7885,10 +8052,15 @@ constexpr const char* kWebApiPrelude = R"JS(
       this._scheduled = true;
       G.setTimeout(() => {
         this._scheduled = false;
-        while (!this._closed && this._started && this._queue.length > 0) {
-          const item = this._queue.shift();
+        if (this._closed || !this._started || this._queue.length === 0) return;
+        // HTML5 §9.3.2: deliver one queued port message per task so microtasks
+        // drain between messages and re-entrant postMessage() schedules a new task.
+        const item = this._queue.shift();
+        try {
           const ev = new MessageEvent('message', { data: item.data, origin: '', source: null, ports: item.ports });
           this.dispatchEvent(ev);
+        } finally {
+          if (!this._closed && this._started && this._queue.length > 0) this._schedule();
         }
       }, 0);
     }
@@ -8198,7 +8370,8 @@ constexpr const char* kWebApiPrelude = R"JS(
         nextSibling: null,
         attributeName: type === 'attributes' ? attrName : null,
         attributeNamespace: null,
-        oldValue: (type === 'attributes' && matched.attributeOldValue) ? oldValue : null
+        oldValue: (type === 'attributes' && matched.attributeOldValue) ? oldValue
+                : (type === 'characterData' && matched.characterDataOldValue) ? oldValue : null
       });
       queued = true;
     }
@@ -8392,6 +8565,7 @@ constexpr const char* kWebApiPrelude = R"JS(
         attributes: attr,
         childList: ch,
         characterData: cd,
+        characterDataOldValue: !!o.characterDataOldValue,
         subtree: !!o.subtree,
         attributeOldValue: !!o.attributeOldValue,
         attributeFilter: Array.isArray(o.attributeFilter) ? o.attributeFilter : null
@@ -9690,16 +9864,68 @@ constexpr const char* kWebApiPrelude = R"JS(
       },
       configurable: true
     });
-    Object.defineProperty(doc, 'styleSheets', {
-      get() {
-        const out = [];
-        const nodes = doc.querySelectorAll('style, link');
-        for (let i = 0; i < nodes.length; i++) {
-          const s = nodes[i].sheet;
-          if (s) out.push(s);
+    const _collectStyleSheets = () => {
+      const out = [];
+      const nodes = doc.querySelectorAll('style, link');
+      for (let i = 0; i < nodes.length; i++) {
+        const s = nodes[i].sheet;
+        if (s) out.push(s);
+      }
+      return out;
+    };
+    const _styleSheetListTarget = Object.create(StyleSheetList.prototype);
+    _styleSheetListTarget.item = function(index) {
+      const list = _collectStyleSheets();
+      const idx = index >>> 0;
+      return idx < list.length ? list[idx] : null;
+    };
+    _styleSheetListTarget[Symbol.iterator] = function() {
+      const list = _collectStyleSheets();
+      let i = 0;
+      return {
+        next() {
+          if (i < list.length) return { value: list[i++], done: false };
+          return { value: undefined, done: true };
         }
-        return out;
+      };
+    };
+    const _liveStyleSheets = new Proxy(_styleSheetListTarget, {
+      get(t, prop) {
+        if (prop === 'length') return _collectStyleSheets().length;
+        if (prop in t) return t[prop];
+        if (typeof prop === 'string' && /^(0|[1-9]\d*)$/.test(prop)) {
+          const list = _collectStyleSheets();
+          const idx = Number(prop);
+          return idx < list.length ? list[idx] : undefined;
+        }
+        return undefined;
       },
+      has(t, prop) {
+        if (prop === 'length' || (prop in t)) return true;
+        if (typeof prop === 'string' && /^(0|[1-9]\d*)$/.test(prop)) {
+          return Number(prop) < _collectStyleSheets().length;
+        }
+        return false;
+      },
+      ownKeys() {
+        const list = _collectStyleSheets();
+        const keys = [];
+        for (let i = 0; i < list.length; i++) keys.push(String(i));
+        return keys;
+      },
+      getOwnPropertyDescriptor(t, prop) {
+        if (typeof prop === 'string' && /^(0|[1-9]\d*)$/.test(prop)) {
+          const list = _collectStyleSheets();
+          const idx = Number(prop);
+          if (idx < list.length) {
+            return { value: list[idx], writable: false, enumerable: true, configurable: true };
+          }
+        }
+        return undefined;
+      }
+    });
+    Object.defineProperty(doc, 'styleSheets', {
+      get() { return _liveStyleSheets; },
       configurable: true
     });
     class FontFace {
@@ -10872,8 +11098,25 @@ void install_native_dom_prototypes(DomBridge* b, JSObject* node_proto, JSObject*
     auto set_node_val = [](JSRuntime* r, JSVal th, const JSVal* a, u32 argc) -> JSVal {
         Node* n = unwrap_node(r, th);
         if (n && argc > 0 && (n->type == NodeType::Text || n->type == NodeType::Comment)) {
-            n->text = r->toString(a[0]);
-            if (auto* br = get_bridge(r); br && br->doc) br->doc->mark_dirty();
+            std::string old_txt = n->text;
+            n->text = (a[0] == JS_NULL) ? std::string{} : r->toString(a[0]);
+            if (auto* br = get_bridge(r)) {
+                if (br->doc) br->doc->mark_dirty();
+                if (br->has_mutation_observers) {
+                    JSVal fn = r->globals[r->internGlobal("__brwsr_on_mutation")];
+                    if (isTag(fn, TAG_FUNC)) {
+                        JSVal args[6] = {
+                            fromPtr(TAG_STR, r->newString("characterData")),
+                            th, JS_NULL,
+                            fromPtr(TAG_STR, r->newString(old_txt)),
+                            JS_NULL, JS_NULL
+                        };
+                        GcFrame gf{r->gcTop, args, 6}; r->gcTop = &gf;
+                        r->runFunc(asPtr<JSClosure>(fn), r->globalThisVal, args, 6);
+                        r->gcTop = gf.prev;
+                    }
+                }
+            }
         }
         return JS_UNDEF;
     };
@@ -10979,6 +11222,28 @@ void install_native_dom_prototypes(DomBridge* b, JSObject* node_proto, JSObject*
         [](JSRuntime* r, JSVal th, const JSVal* a, u32 argc) -> JSVal {
             if (Node* n = unwrap_node(r, th); n && argc > 0) {
                 auto* br = get_bridge(r);
+                if (n->type == NodeType::Text || n->type == NodeType::Comment) {
+                    std::string old_txt = n->text;
+                    n->text = (a[0] == JS_NULL) ? std::string{} : r->toString(a[0]);
+                    if (br) {
+                        if (br->doc) br->doc->mark_dirty();
+                        if (br->has_mutation_observers) {
+                            JSVal fn = r->globals[r->internGlobal("__brwsr_on_mutation")];
+                            if (isTag(fn, TAG_FUNC)) {
+                                JSVal args[6] = {
+                                    fromPtr(TAG_STR, r->newString("characterData")),
+                                    th, JS_NULL,
+                                    fromPtr(TAG_STR, r->newString(old_txt)),
+                                    JS_NULL, JS_NULL
+                                };
+                                GcFrame gf{r->gcTop, args, 6}; r->gcTop = &gf;
+                                r->runFunc(asPtr<JSClosure>(fn), r->globalThisVal, args, 6);
+                                r->gcTop = gf.prev;
+                            }
+                        }
+                    }
+                    return JS_UNDEF;
+                }
                 Node* enc_sr = find_enclosing_shadow_root(n);
                 bool had_slot = enc_sr && subtree_has_slot(n);
                 std::vector<Node*> old_ce;
@@ -11001,6 +11266,28 @@ void install_native_dom_prototypes(DomBridge* b, JSObject* node_proto, JSObject*
         [](JSRuntime* r, JSVal th, const JSVal* a, u32 argc) -> JSVal {
             if (Node* n = unwrap_node(r, th); n && argc > 0) {
                 auto* br = get_bridge(r);
+                if (n->type == NodeType::Text || n->type == NodeType::Comment) {
+                    std::string old_txt = n->text;
+                    n->text = (a[0] == JS_NULL) ? std::string{} : r->toString(a[0]);
+                    if (br) {
+                        if (br->doc) br->doc->mark_dirty();
+                        if (br->has_mutation_observers) {
+                            JSVal fn = r->globals[r->internGlobal("__brwsr_on_mutation")];
+                            if (isTag(fn, TAG_FUNC)) {
+                                JSVal args[6] = {
+                                    fromPtr(TAG_STR, r->newString("characterData")),
+                                    th, JS_NULL,
+                                    fromPtr(TAG_STR, r->newString(old_txt)),
+                                    JS_NULL, JS_NULL
+                                };
+                                GcFrame gf{r->gcTop, args, 6}; r->gcTop = &gf;
+                                r->runFunc(asPtr<JSClosure>(fn), r->globalThisVal, args, 6);
+                                r->gcTop = gf.prev;
+                            }
+                        }
+                    }
+                    return JS_UNDEF;
+                }
                 Node* enc_sr = find_enclosing_shadow_root(n);
                 bool had_slot = enc_sr && subtree_has_slot(n);
                 std::vector<Node*> old_ce;
@@ -11502,20 +11789,16 @@ void install_native_dom_prototypes(DomBridge* b, JSObject* node_proto, JSObject*
             return (n && br) ? wrap_node(br, n->prev_element_sibling()) : JS_NULL;
         }, nullptr);
 
-    def_acc(el_proto, "attributes",
-        [](JSRuntime* r, JSVal th, const JSVal*, u32) -> JSVal {
-            Node* n = unwrap_node(r, th);
-            JSArray* arr = r->newArray(n ? static_cast<u32>(n->attrs.size()) : 0);
-            if (n) {
-                for (size_t i = 0; i < n->attrs.size(); ++i) {
-                    JSObject* aobj = r->newObject(0, r->objProto);
-                    r->setObjProp(aobj, r->internProp("name"), fromPtr(TAG_STR, r->newString(n->attrs[i].first)));
-                    r->setObjProp(aobj, r->internProp("value"), fromPtr(TAG_STR, r->newString(n->attrs[i].second)));
-                    arr->data[i] = fromPtr(TAG_OBJ, aobj);
-                }
+    rt->setObjProp(el_proto, rt->internProp("__brwsr_raw_attrs"), make_native_fn(rt, [](JSRuntime* r, JSVal th, const JSVal*, u32) -> JSVal {
+        Node* n = unwrap_node(r, th);
+        JSArray* arr = r->newArray(n ? static_cast<u32>(n->attrs.size()) : 0);
+        if (n) {
+            for (size_t i = 0; i < n->attrs.size(); ++i) {
+                arr->data[i] = fromPtr(TAG_STR, r->newString(n->attrs[i].first));
             }
-            return fromPtr(TAG_ARR, arr);
-        }, nullptr);
+        }
+        return fromPtr(TAG_ARR, arr);
+    }, "__brwsr_raw_attrs"));
 
     // Element & Node methods
     rt->setObjProp(el_proto, rt->internProp("getAttribute"), make_native_fn(rt, [](JSRuntime* r, JSVal th, const JSVal* a, u32 argc) -> JSVal {
@@ -13916,7 +14199,11 @@ void init_dom_bindings(DomBridge* b) {
         Node* n = unwrap_node(r, a[0]);
         if (!n) return JS_NULL;
         float x = 0, y = 0, w = 0, h = 0;
-        if (!(*br->layout_rect_query)(n, x, y, w, h)) return JS_NULL;
+        const double t0 = vmNowMs();
+        const bool ok = (*br->layout_rect_query)(n, x, y, w, h);
+        const double dt = vmNowMs() - t0;
+        if (r->execDeadlineMs > 0.0 && dt > 5.0) r->execDeadlineMs += dt;
+        if (!ok) return JS_NULL;
         JSArray* arr = r->newArray(4);
         arr->data[0] = fromNum(x);
         arr->data[1] = fromNum(y);
@@ -15807,7 +16094,9 @@ bool JsEngine::eval(std::string_view code, std::string* out_result, std::string*
     auto state = _impl->active;
     if (!state || !state->rt || state->bridge.detached) return false;
     JSRuntime& rt = *state->rt;
-    ScopedExecDeadline deadline_guard(rt, 6000.0);
+    // Scale execution budget for large bundles and exclude parse/compile time so
+    // multi-MB SPA bundles (e.g. Polymer/React apps) aren't aborted mid-init.
+    const double exec_budget_ms = std::clamp(6000.0 + static_cast<double>(code.size()) * 0.001, 6000.0, 18000.0);
     std::string prev_parse_file = rt.currentParseFile;
     if (!script_url.empty()) rt.currentParseFile.assign(script_url.data(), script_url.size());
     ErrFrame ef;
@@ -15820,8 +16109,15 @@ bool JsEngine::eval(std::string_view code, std::string* out_result, std::string*
         Compiler comp(rt);
         JSProto* p = comp.compileProgram(prog, out_result != nullptr);
         JSClosure* cl = rt.newClosure(p);
-        JSVal res = rt.runFunc(cl, rt.globalThisVal, nullptr, 0);
-        if (!state->bridge.detached) rt.drainMicrotasks();
+        JSVal res = JS_UNDEF;
+        {
+            ScopedExecDeadline deadline_guard(rt, exec_budget_ms);
+            res = rt.runFunc(cl, rt.globalThisVal, nullptr, 0);
+        }
+        if (!state->bridge.detached) {
+            ScopedExecDeadline micro_guard(rt, 5000.0);
+            rt.drainMicrotasks();
+        }
         rt.errTop = ef.prev;
         rt.currentParseFile = std::move(prev_parse_file);
         sync_dirty_webgl(&state->bridge);
@@ -16174,7 +16470,7 @@ bool JsEngine::dispatch_event(Node* target, std::string_view event_type, bool* o
     if (!state || !state->rt || !state->bridge.doc || state->bridge.detached) return false;
     JSRuntime& rt = *state->rt;
     DomBridge& br = state->bridge;
-    ScopedExecDeadline deadline_guard(rt, 3000.0);
+    ScopedExecDeadline deadline_guard(rt, 5000.0);
 
     bool bubbles = !(event_type == "load" || event_type == "error" || event_type == "readystatechange" ||
                      event_type == "focus" || event_type == "blur" || event_type == "scroll" ||
@@ -16498,7 +16794,7 @@ bool JsEngine::dispatch_window_event(std::string_view event_type) {
     if (!state || !state->rt || !state->bridge.doc || state->bridge.detached) return false;
     JSRuntime& rt = *state->rt;
     DomBridge& br = state->bridge;
-    ScopedExecDeadline deadline_guard(rt, 3000.0);
+    ScopedExecDeadline deadline_guard(rt, 5000.0);
     JSObject* ev = rt.newObject(0, rt.eventProto ? rt.eventProto : rt.objProto);
     JSVal ev_root = fromPtr(TAG_OBJ, ev);
     GcFrame gf{rt.gcTop, &ev_root, 1};
@@ -16582,18 +16878,26 @@ void JsEngine::tick_timers(double advance_ms) {
     }
 
     if (br.detached) return;
-    drain_microtasks_safe(rt);
+    {
+        ScopedExecDeadline micro_guard(rt, 5000.0);
+        drain_microtasks_safe(rt);
+    }
 
-    // Fire any due timers (non-blocking, bounded per tick to prevent hangs)
-    ScopedExecDeadline deadline_guard(rt, 4000.0);
-    constexpr int kMaxTimersPerTick = 64;
-    const double cutoff = vmNowMs() + std::max(0.0, advance_ms);
+    // Fire any due timers (non-blocking, bounded loop wall time while giving each
+    // individual timer callback its own clean execution deadline so earlier timers
+    // can never abort a subsequent callback mid-render with a spurious timeout).
+    constexpr int kMaxTimersPerTick = 128;
+    const double tick_start_ms = vmNowMs();
+    const double loop_deadline = tick_start_ms + 2500.0;
+    const double cutoff = tick_start_ms + std::max(0.0, advance_ms);
     for (int fired = 0; fired < kMaxTimersPerTick; ++fired) {
-        if (br.detached || rt.execTimedOut || (rt.execDeadlineMs > 0.0 && vmNowMs() >= rt.execDeadlineMs)) break;
+        const double now_ms = vmNowMs();
+        if (br.detached || now_ms >= loop_deadline) break;
+        const double due_cutoff = std::max(cutoff, now_ms);
         size_t best = SIZE_MAX;
         for (size_t i = 0; i < rt.timers.size(); ++i) {
             if (rt.timers[i].cancelled || rt.cancelledTimers.count(rt.timers[i].id)) continue;
-            if (rt.timers[i].fireAtMs > cutoff) continue;
+            if (rt.timers[i].fireAtMs > due_cutoff) continue;
             if (best == SIZE_MAX || rt.timers[i].fireAtMs < rt.timers[best].fireAtMs ||
                 (rt.timers[i].fireAtMs == rt.timers[best].fireAtMs && rt.timers[i].seq < rt.timers[best].seq)) {
                 best = i;
@@ -16613,7 +16917,10 @@ void JsEngine::tick_timers(double advance_ms) {
         JSVal prev_als = rt.alsContext;
         rt.alsContext = tm.alsSnap;
 
-        call_timer_safe(rt, tm.fn, tm.args.empty() ? nullptr : tm.args.data(), static_cast<u32>(tm.args.size()));
+        {
+            ScopedExecDeadline per_timer_guard(rt, 5000.0);
+            call_timer_safe(rt, tm.fn, tm.args.empty() ? nullptr : tm.args.data(), static_cast<u32>(tm.args.size()));
+        }
 
         rt.alsContext = prev_als;
         rt.gcTop = gf.prev;
@@ -16626,7 +16933,10 @@ void JsEngine::tick_timers(double advance_ms) {
         } else {
             rt.cancelledTimers.erase(tm.id);
         }
-        drain_microtasks_safe(rt);
+        {
+            ScopedExecDeadline micro_guard(rt, 5000.0);
+            drain_microtasks_safe(rt);
+        }
     }
     sync_dirty_webgl(&br);
 }

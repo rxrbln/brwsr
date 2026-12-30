@@ -87,8 +87,8 @@ int64_t mono_ms() {
     return static_cast<int64_t>(ts.tv_sec) * 1000 + static_cast<int64_t>(ts.tv_nsec / 1000000);
 }
 
-constexpr int64_t kInitialLoadTotalBudgetMs  = 22000;
-constexpr int64_t kInitialLoadScriptBudgetMs = 12000;
+constexpr int64_t kInitialLoadTotalBudgetMs  = 30000;
+constexpr int64_t kInitialLoadScriptBudgetMs = 20000;
 constexpr int64_t kInitialLoadIframeBudgetMs = 6000;
 constexpr int64_t kPerIframeScriptBudgetMs   = 3000;
 
@@ -507,6 +507,34 @@ bool Browser::load_html(std::string_view html, const Url& base_url) {
     });
     _js.set_layout_rect_query([this](Node* n, float& x, float& y, float& w, float& h) -> bool {
         if (!n) return false;
+        if (!_in_layout_query && _doc && (_doc->dirty_style || _doc->dirty_layout || !_layout)) {
+            const LayoutBox* existing = _layout ? _layout->find_box(n) : nullptr;
+            const bool missing_or_empty = (!existing || (existing->border_box.w <= 0.0f && existing->border_box.h <= 0.0f));
+            const int64_t now_ms = mono_ms();
+            if (missing_or_empty || (now_ms - _last_layout_flush_ms) >= 80) {
+                _in_layout_query = true;
+                if (_doc->dirty_style || _styles.empty()) {
+                    sync_stylesheets();
+                    _styles = compute_styles(*_doc, _author_sheets, media_env());
+                    _has_active_animations = false;
+                    for (const auto& kv : _styles) {
+                        if (!kv.second.animation_name.empty() && kv.second.animation_duration > 0.0f) {
+                            _has_active_animations = true;
+                            break;
+                        }
+                    }
+                    _doc->dirty_style = false;
+                    _doc->dirty_layout = true;
+                }
+                if (_doc->dirty_layout || !_layout) {
+                    _layout = compute_layout(*_doc, _styles, _fonts, _images, _layout_w, _layout_h);
+                    _doc->dirty_layout = false;
+                    _doc->dirty_paint = true;
+                }
+                _last_layout_flush_ms = mono_ms();
+                _in_layout_query = false;
+            }
+        }
         if (_layout) {
             if (const LayoutBox* box = _layout->find_box(n)) {
                 x = box->border_box.x - _scroll_x;
@@ -1018,16 +1046,17 @@ bool Browser::load_html(std::string_view html, const Url& base_url) {
                static_cast<int>(std::round(_layout_h)),
                _dpr, is_touch_device());
     sync_js_visual_viewport();
-    load_iframes();
+    load_iframes(false);
     collect_media_elements();
 
     run_scripts(_doc->root.get());
     drain_async_fetches();
     _js.dispatch_event(_doc->root.get(), "DOMContentLoaded");
-    if (initial_load_elapsed_ms() < kInitialLoadScriptBudgetMs) {
+    {
+        const int64_t dcl_deadline = mono_ms() + 2000;
         _js.tick_timers(50.0);
         drain_async_fetches();
-        run_scripts(_doc->root.get());
+        if (mono_ms() < dcl_deadline) run_scripts(_doc->root.get());
     }
     if (sync_stylesheets()) _doc->mark_dirty();
 
@@ -1037,25 +1066,28 @@ bool Browser::load_html(std::string_view html, const Url& base_url) {
 
     // Pump timers, async fetches, dynamic scripts, and stylesheets so SPAs hydrate
     // cards/lists/images and standard anti-flicker timers (typically 1000ms) settle
-    // before the first layout & image collection pass.
+    // before the first layout & image collection pass. Use a dedicated post-load
+    // settle window so large multi-MB initial bundles never skip startup timers.
     static constexpr double kSettleSteps[] = { 100.0, 200.0, 1050.0 };
+    const int64_t settle_deadline = mono_ms() + 6000;
     for (double step_ms : kSettleSteps) {
-        if (initial_load_elapsed_ms() >= kInitialLoadScriptBudgetMs) break;
+        if (mono_ms() >= settle_deadline) break;
         _js.tick_timers(step_ms);
         drain_async_fetches();
-        run_scripts(_doc->root.get());
+        if (mono_ms() < settle_deadline) {
+            run_scripts(_doc->root.get());
+        }
         if (sync_stylesheets()) _doc->mark_dirty();
     }
 
     _doc->mark_dirty();
     update();
-    load_iframes();
     collect_media_elements();
 
     // Post-layout settle pass: update() triggers IntersectionObserver/ResizeObserver via
-    // notify_layout_and_scroll() and load_iframes() may execute iframe scripts; pump any
-    // resulting timers/scripts/stylesheets and fetch newly revealed images synchronously.
-    if (initial_load_elapsed_ms() < kInitialLoadTotalBudgetMs) {
+    // notify_layout_and_scroll(); pump resulting timers/debouncers BEFORE slow remote
+    // iframes run so main-document UI (e.g. Polymer dom-if/consent modals) always settles.
+    {
         _js.tick_timers(50.0);
         drain_async_fetches();
         if (initial_load_elapsed_ms() < kInitialLoadScriptBudgetMs + 4000) {
@@ -1063,16 +1095,18 @@ bool Browser::load_html(std::string_view html, const Url& base_url) {
         }
         if (sync_stylesheets()) _doc->mark_dirty();
         if (_doc->dirty_style || _doc->dirty_layout || _doc->dirty_paint) {
-            load_iframes();
             collect_media_elements();
             update();
         }
     }
 
+    load_iframes(true);
+
     // Pump animation frames so rAF callbacks scheduled by post-layout observers or
     // `new Image()` onload handlers (e.g. canvas tile painters) execute before capture.
+    const int64_t raf_deadline = mono_ms() + 2000;
     for (int frame = 0; frame < 3; ++frame) {
-        if (initial_load_elapsed_ms() >= kInitialLoadTotalBudgetMs) break;
+        if (mono_ms() >= raf_deadline) break;
         _js.tick_timers(16.0);
         drain_async_fetches();
         if (_doc->dirty_style || _doc->dirty_layout || _doc->dirty_paint) {
@@ -1612,12 +1646,13 @@ void Browser::run_scripts(Node* root) {
                         const bool has_src = node->has_attr("src");
                         const bool has_async = node->has_attr("async");
                         const bool has_defer = node->has_attr("defer");
-                        // HTML5 §4.12.1.1: classic scripts (and already-fetched async scripts)
-                        // run in document order; external defer (without async) and non-async
-                        // module scripts run in document order after classic scripts.
+                        // HTML5 §4.12.1.1: parser-blocking classic scripts run first (phase 0)
+                        // in document order, followed by defer & non-async module scripts (phase 1),
+                        // and non-blocking async external scripts (phase 2) so inline parser scripts
+                        // (e.g. RSC streaming payloads) run before async hydration bundles.
                         const uint8_t phase = is_mod
-                            ? (has_async ? 0u : 1u)
-                            : ((has_src && has_defer && !has_async) ? 1u : 0u);
+                            ? (has_async ? 2u : 1u)
+                            : (has_src ? (has_async ? 2u : (has_defer ? 1u : 0u)) : 0u);
                         if (node->has_attr("nomodule") || !is_js) {
                             _executed_scripts.insert(node->id);
                         } else if (has_src) {
@@ -1679,6 +1714,7 @@ void Browser::run_scripts(Node* root) {
         if (!onload_links.empty()) {
             if (sync_stylesheets() && _doc) _doc->mark_dirty();
             for (Node* lnk : onload_links) _js.dispatch_event(lnk, "load");
+            if (sync_stylesheets() && _doc) _doc->mark_dirty();
         }
 
         if (!_initial_load_done && initial_load_elapsed_ms() >= kInitialLoadScriptBudgetMs) {
@@ -2217,7 +2253,7 @@ void Browser::load_web_fonts() {
     }
 }
 
-void Browser::load_iframes() {
+void Browser::load_iframes(bool allow_remote) {
     if (!_doc || !_doc->root) return;
     const int64_t fn_start = mono_ms();
     int64_t iframe_budget_ms = _headless ? 6000 : 1500;
@@ -2227,7 +2263,7 @@ void Browser::load_iframes() {
         iframe_budget_ms = std::min(rem_iframe, rem_total);
     }
     const int64_t iframe_deadline_ms = fn_start + iframe_budget_ms;
-    const bool allow_remote_iframes = (iframe_budget_ms > 0);
+    const bool allow_remote_iframes = allow_remote && (iframe_budget_ms > 0);
 
     struct PendingIframe {
         Node* node = nullptr;
@@ -2303,13 +2339,18 @@ void Browser::load_iframes() {
                         hidden = true;
                     }
                 }
+                const bool same_origin = !need_fetch || ascii_ieq(sub_url.host, _current_url.host);
+                // Defer hidden cross-origin remote iframes during initial load (e.g. invisible
+                // passive SSO/telemetry frames) so they never stall main-document rendering.
+                if (!_initial_load_done && need_fetch && hidden && !same_origin) {
+                    return;
+                }
                 if (_layout) {
                     if (const LayoutBox* ib = _layout->find_box(n)) {
                         if (ib->content_box.w >= 32.0f) iw = std::clamp(static_cast<int>(ib->content_box.w), 16, 1280);
                         if (ib->content_box.h >= 32.0f) ih = std::clamp(static_cast<int>(ib->content_box.h), 16, 1024);
                     }
                 }
-                const bool same_origin = !need_fetch || ascii_ieq(sub_url.host, _current_url.host);
                 int prio = same_origin ? 0 : (hidden ? 2 : 1);
                 pending.push_back(PendingIframe{n, std::move(key), std::move(sub_html), sub_url, need_fetch, prio, iw, ih});
             }

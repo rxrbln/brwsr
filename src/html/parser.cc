@@ -103,9 +103,16 @@ struct HtmlParser {
         }
     }
 
+    Node* current_target() const {
+        Node* cur = stack.back();
+        if (cur->is_element() && cur->tag == "template" && cur->template_content)
+            return cur->template_content.get();
+        return cur;
+    }
+
     void append_text(std::string_view txt) {
         if (txt.empty() || stack.empty()) return;
-        Node* cur = stack.back();
+        Node* cur = current_target();
         if (!cur->children.empty() && cur->children.back()->is_text()) {
             cur->children.back()->text.append(txt);
         } else {
@@ -118,7 +125,7 @@ struct HtmlParser {
         size_t end = src.find("-->", pos);
         size_t cend = (end == std::string_view::npos) ? src.size() : end;
         if (!stack.empty()) {
-            stack.back()->append_child(doc.create_comment(src.substr(pos, cend - pos)));
+            current_target()->append_child(doc.create_comment(src.substr(pos, cend - pos)));
         }
         pos = (end == std::string_view::npos) ? src.size() : (end + 3);
     }
@@ -135,7 +142,7 @@ struct HtmlParser {
         size_t end = src.find('>', pos);
         size_t cend = (end == std::string_view::npos) ? src.size() : end;
         if (!stack.empty()) {
-            stack.back()->append_child(doc.create_comment(src.substr(start, cend - start)));
+            current_target()->append_child(doc.create_comment(src.substr(start, cend - start)));
         }
         pos = (end == std::string_view::npos) ? src.size() : (end + 1);
     }
@@ -211,7 +218,7 @@ struct HtmlParser {
             return std::string_view::npos;
         };
         auto push_implicit = [&](std::string_view itag) {
-            Node* imp = stack.back()->append_child(doc.create_element(itag));
+            Node* imp = current_target()->append_child(doc.create_element(itag));
             stack.push_back(imp);
         };
 
@@ -256,12 +263,17 @@ struct HtmlParser {
             else if (is_heading_tag(cur_tag) && is_heading_tag(tag)) stack.pop_back();
         }
 
-        Node* inserted = stack.back()->append_child(std::move(elem));
+        Node* inserted = current_target()->append_child(std::move(elem));
 
         if (!self_closing && !is_void_tag(tag)) {
             if (is_rawtext_tag(tag)) {
                 read_rawtext(inserted, tag);
             } else {
+                // HTML5 §13.2.6.4.4: <template> contents live in an inert DocumentFragment
+                // (`template_content`), never as direct children of the <template> element.
+                if (tag == "template" && !inserted->template_content) {
+                    inserted->template_content = doc.create_element("#document-fragment");
+                }
                 stack.push_back(inserted);
             }
         }

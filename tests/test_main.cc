@@ -2812,6 +2812,87 @@ void test_wave9_to_11_standards() {
 #endif
 }
 
+void test_wave12_standards() {
+    // 1. HTML5 §13.2.6.4.4: <template> parses children into template_content, not element children
+    {
+        auto doc = brwsr::parse_html("<div><template id='t'><p>hi<template id='t2'><span>nested</span></template></p></template></div>");
+        auto* t = brwsr::query_selector(doc->root.get(), "#t");
+        CHECK(t && t->children.empty() && t->template_content && t->template_content->children.size() == 1);
+        auto* t2 = t && t->template_content ? brwsr::query_selector(t->template_content.get(), "#t2") : nullptr;
+        CHECK(t2 && t2->children.empty() && t2->template_content && t2->template_content->children.size() == 1);
+    }
+
+#ifdef BRWSR_HAS_RIVR_JS
+    // 2. Live NamedNodeMap/removeAttributeNode, StyleSheetList/href, MutationObserver characterData,
+    //    reportError, ECMA-262 §15.7.14 class-field scope, and MessagePort microtask interleaving
+    {
+        brwsr::Browser b(800, 600, true);
+        b.load_html(R"HTML(
+            <!doctype html><html><head>
+              <link rel="stylesheet" href="https://example.test/a.css">
+              <style>.x{color:red}</style>
+            </head><body>
+              <div id="el" data-a="1" data-b="2" title="t"></div>
+              <script>
+                (function() {
+                  const el = document.getElementById('el');
+                  const attrs = el.attributes;
+                  let removed = 0;
+                  while (attrs.length) { el.removeAttributeNode(attrs[0]); removed++; }
+                  const attrOk = (removed === 4 && el.attributes.length === 0);
+
+                  const ss = document.styleSheets;
+                  const ssOk = (ss.length >= 2 && ss[0].href === 'https://example.test/a.css' && ss[1].href === null);
+
+                  const tn = document.createTextNode('0');
+                  const seen = [];
+                  const mo = new MutationObserver(recs => {
+                    for (const r of recs) seen.push(r.type + ':' + r.oldValue + '->' + r.target.data);
+                  });
+                  mo.observe(tn, { characterData: true, characterDataOldValue: true });
+                  tn.textContent = '1';
+
+                  let repOk = false;
+                  if (typeof reportError === 'function') {
+                    reportError(new Error('w12-test'));
+                    repOk = Array.isArray(globalThis.__brwsr_reported_errors) &&
+                            globalThis.__brwsr_reported_errors.length >= 1;
+                  }
+
+                  class C {
+                    static def = { v: 42 };
+                    #f = { ...C.def };
+                    constructor(C) { this.param = C; }
+                    val() { return this.#f.v + ':' + this.param; }
+                  }
+                  const clsOk = (new C('arg').val() === '42:arg');
+
+                  const mc = new MessageChannel();
+                  const order = [];
+                  mc.port1.onmessage = e => {
+                    order.push('m' + e.data);
+                    Promise.resolve().then(() => order.push('u' + e.data));
+                  };
+                  mc.port2.postMessage(1);
+                  mc.port2.postMessage(2);
+
+                  setTimeout(() => {
+                    const moOk = (seen.length === 1 && seen[0] === 'characterData:0->1');
+                    const mpOk = (order.join(',') === 'm1,u1,m2,u2');
+                    document.body.setAttribute('data-w12',
+                      [attrOk, ssOk, moOk, repOk, clsOk, mpOk].join(','));
+                  }, 10);
+                })();
+              </script>
+            </body></html>
+        )HTML", brwsr::Url::parse("https://example.test/w12"));
+        for (int i = 0; i < 4; ++i) b.tick_frame(false, 0.02f);
+        auto* body = brwsr::query_selector(b.document()->root.get(), "body");
+        CHECK(body && body->attr("data-w12") == "true,true,true,true,true,true");
+    }
+#endif
+}
+
 } // namespace
 
 int main() {
@@ -2846,6 +2927,7 @@ int main() {
     test_api_gaps_brotli_color4_layer_layout_svg_streams_idb();
     test_webgl2_glsl_transforms_shadow_and_es_compliance();
     test_wave9_to_11_standards();
+    test_wave12_standards();
 
     std::printf("brwsr tests: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
