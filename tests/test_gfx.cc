@@ -402,6 +402,111 @@ void test_gl_huge_blur(Both& t) {
     }
 }
 
+void test_layers() {
+    // Overlapping children of a half transparent group do not show through each other.
+    Page p(R"HTML(<div style="opacity:.5;width:100px;height:100px;background:#f00">
+        <div style="width:50px;height:50px;background:#00f"></div></div>
+        <div style="background:#0ff;width:100px;height:100px"><div style="mix-blend-mode:multiply;width:50px;height:50px;background:#ff0"></div></div>
+        <div style="isolation:isolate;width:100px;height:100px"><div style="mix-blend-mode:difference;width:50px;height:50px;background:#fff"></div></div>
+        <div style="filter:sepia(1);width:100px;height:100px;background:#fff"><div style="width:50px;height:50px;background:#888"></div></div>
+        <div style="filter:invert(1) brightness(50%);width:100px;height:100px;background:#000"></div>)HTML");
+    CHECK(p.is(25, 25, 127, 127, 255));
+    CHECK(p.is(75, 75, 255, 127, 127));
+    CHECK(p.is(25, 125, 0, 255, 0) && p.is(75, 175, 0, 255, 255));
+    CHECK(p.is(25, 225, 255, 255, 255)); // blends with the empty isolated group, not with the page
+    CHECK(p.is(25, 325, 184, 163, 127, 4));
+    CHECK(p.is(50, 450, 127, 127, 127)); // the functions run in the order they are written
+
+    Page q(R"HTML(<div style="height:500px"></div>
+        <div style="filter:blur(10px);margin:0 100px;width:200px;height:100px;background:#000"></div>
+        <div style="filter:drop-shadow(20px 10px 0 #f00);margin:50px 100px;width:50px;height:50px;background:#00f"></div>
+        <div style="position:fixed;left:400px;top:0;opacity:.5;width:100px;height:100px;background:#f00">
+        <div style="width:50px;height:50px;background:#00f"></div></div>)HTML", 600, 800);
+    CHECK(q.is(200, 550, 0, 0, 0));
+    CHECK(q.is(100, 550, 127, 127, 127, 8));
+    // Continuous across the border of the tile bands at 512 px, also above the box itself.
+    CHECK(std::abs(q.at(200, 511)[0] - q.at(200, 512)[0]) < 14);
+    CHECK(q.at(200, 495)[0] < 250 && q.is(200, 460, 255, 255, 255));
+    CHECK(q.is(120, 670, 0, 0, 255) && q.is(160, 700, 255, 0, 0) && q.is(110, 655, 0, 0, 255));
+    CHECK(q.is(425, 25, 127, 127, 255) && q.is(475, 75, 255, 127, 127));
+
+    // Invalid lists are ignored as a whole.
+    Page v(R"HTML(<div style="filter:invert(1);filter:invert(1) blur(-1px);width:50px;height:50px;background:#fff"></div>
+        <div style="filter:invert(1);filter:none;width:50px;height:50px;background:#f00"></div>)HTML");
+    CHECK(v.is(25, 25, 0, 0, 0) && v.is(25, 75, 255, 0, 0));
+}
+
+void test_huge_filters() {
+    for (const char* len : {"1000000px", "1000000000px"}) {
+        Page p(std::string("<div style=\"height:200px\"><div style=\"filter:blur(") + len +
+               ");width:100px;height:100px;background:#000\"></div></div>"
+               "<div style=\"filter:drop-shadow(0 0 " + len + " #000);width:100px;height:100px;background:#00f\"></div>"
+               "<div style=\"filter:drop-shadow(" + len + " " + len + " 0 #000);width:100px;height:100px;background:#0f0\"></div>"
+               "<div style=\"filter:blur(" + len + ") blur(2px);width:100px;height:100px;background:#000\"></div>");
+        CHECK(p.is(50, 50, 255, 255, 255) && p.is(200, 50, 255, 255, 255));
+        CHECK(p.is(50, 250, 0, 0, 255) && p.is(200, 250, 255, 255, 255));
+        CHECK(p.is(50, 350, 0, 255, 0) && p.is(200, 350, 255, 255, 255));
+        CHECK(p.is(50, 450, 255, 255, 255));
+    }
+    // A wide blur runs at reduced resolution and still matches the exact profile of an edge.
+    Page w("<div style=\"filter:blur(40px);margin:0 0 0 400px;width:600px;height:700px;background:#000\"></div>");
+    for (int x : {300, 340, 380, 400, 420, 460, 500}) {
+        const double want = 255.0 * 0.5 * std::erfc((x + 0.5 - 400.0) / (40.0 * std::sqrt(2.0)));
+        CHECK(std::abs(w.at(x, 350)[0] - want) <= 4.0);
+        CHECK(std::abs(w.at(x, 511)[0] - w.at(x, 512)[0]) <= 2);
+    }
+}
+
+DrawCmd layer_cmd(float opacity, BlendMode blend, FilterList filters = {}) {
+    return DisplayList::push_layer_cmd(std::make_shared<LayerParams>(LayerParams{opacity, blend, std::move(filters)}));
+}
+
+void test_gl_layers(Both& t) {
+    DisplayList dl;
+    dl.cmds.push_back(gradient_cmd({0, 0, 640, 420}, GpuGradientKind::Linear,
+                                   {{Color::rgb(230, 60, 20), 0.0f}, {Color::rgb(10, 200, 240), 1.0f}}, 0, 0, 640, 420));
+    for (int i = 0; i <= static_cast<int>(BlendMode::PlusLighter); ++i) {
+        const float x = 10.0f + static_cast<float>(i % 6) * 60.0f, y = 10.0f + static_cast<float>(i / 6) * 60.0f;
+        dl.cmds.push_back(layer_cmd(0.8f, static_cast<BlendMode>(i)));
+        DisplayList::fill_rect_into(dl.cmds, {x, y, 40, 40}, Color::rgb(200, 90, 60));
+        DisplayList::fill_rect_into(dl.cmds, {x + 20, y + 20, 30, 30}, Color::rgba(20, 60, 220, 180));
+        DisplayList::pop_layer_into(dl.cmds);
+    }
+    FilterOp blur, hue, shadow;
+    blur.amount = 4.0f;
+    hue.kind = FilterOp::Kind::HueRotate;
+    hue.amount = 90.0f;
+    shadow.kind = FilterOp::Kind::DropShadow;
+    shadow.dx = 8.0f;
+    shadow.dy = 6.0f;
+    shadow.amount = 2.0f;
+    shadow.color = Color::black();
+    dl.cmds.push_back(layer_cmd(1.0f, BlendMode::Normal, {blur, hue, shadow}));
+    DisplayList::fill_rect_into(dl.cmds, {40, 220, 80, 60}, Color::rgb(255, 0, 0));
+    dl.cmds.push_back(layer_cmd(0.5f, BlendMode::Normal)); // nested
+    DisplayList::fill_rect_into(dl.cmds, {90, 240, 60, 60}, Color::rgb(0, 255, 0));
+    DisplayList::pop_layer_into(dl.cmds);
+    DisplayList::pop_layer_into(dl.cmds);
+    // Inside a scaled group.
+    const float m[6] = {2, 0, 0, 2, -200, -240};
+    DisplayList::push_transform_into(dl.cmds, m, {200, 230, 80, 60});
+    dl.cmds.push_back(layer_cmd(0.5f, BlendMode::Multiply));
+    DisplayList::fill_rect_into(dl.cmds, {220, 230, 60, 40}, Color::rgb(90, 200, 90), 8.0f);
+    DisplayList::fill_rect_into(dl.cmds, {250, 240, 60, 40}, Color::rgb(200, 90, 200));
+    DisplayList::pop_layer_into(dl.cmds);
+    DisplayList::pop_transform_into(dl.cmds);
+    for (float sigma : {1e6f, 1e9f}) {
+        blur.amount = sigma;
+        dl.cmds.push_back(layer_cmd(1.0f, BlendMode::Normal, {blur}));
+        DisplayList::fill_rect_into(dl.cmds, {10, 300, 60, 40}, Color::black());
+        DisplayList::pop_layer_into(dl.cmds);
+    }
+    t.draw(dl);
+    CHECK(t.same(0, 0, kGlW, kGlH, 4));
+    t.draw(dl); // from the cached textures
+    CHECK(t.same(0, 0, kGlW, kGlH, 4));
+}
+
 void test_tiled_background() {
     // 10x10 px image, painted 60 x 40 times.
     Page p(R"HTML(<style>div{background-image:url(data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAoAAAAKCAYAAACNMs+9AAAAGUlEQVR4nGP4z8DwHx1jEfqPVXRUIe0UAgAvJ8c55JULYQAAAABJRU5ErkJggg==)}</style>
@@ -461,11 +566,14 @@ void run_gfx_tests() {
         test_gl_images(t);
         test_gl_gradients(t);
         test_gl_huge_blur(t);
+        test_gl_layers(t);
     });
     test_gradient_page();
     test_transforms();
     test_rounded_clip();
     test_huge_blur();
+    test_layers();
+    test_huge_filters();
     test_tiled_background();
     test_canvas_size();
     test_put_image_data_bounds();

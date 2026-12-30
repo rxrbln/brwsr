@@ -183,6 +183,9 @@ public:
     // 6. Zero-Readback GPU WebGL / Canvas / External Texture Layer Compositor
     bool draw_gpu_texture_quad(const GpuTextureQuadParams& params);
 
+    // Draws a premultiplied texture with a CSS blend mode against what is in the framebuffer.
+    bool draw_blended_quad(uint32_t tex_id, Rect r, float opacity, BlendMode mode);
+
     // 7. GPU Planar YUV420p (I420) / NV12 -> RGB Video Compositor
     bool upload_yuv420_frame(uint64_t video_key, const GpuYuvFrame& frame);
     bool draw_yuv420_video(uint64_t video_key, Rect r, CornerRadii radii = {},

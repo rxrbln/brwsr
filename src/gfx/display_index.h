@@ -29,7 +29,7 @@ Rect rect_transform(const float m[6], const Rect& r);
 // Area a drawing command can touch, in its own coordinates. Empty for push and pop commands.
 Rect cmd_ink_bounds(const DrawCmd& cmd);
 
-// One PushTransform .. PopTransform range.
+// One PushTransform .. PopTransform or PushLayer .. PopLayer range.
 struct GroupInfo {
     size_t start = 0;      // index of the push command
     size_t end = 0;        // index of the matching pop, or the command count if it is missing

@@ -423,6 +423,81 @@ bool parse_color_or_current(std::string_view tok, Color current_color, Color& ou
     return parse_css_color_with_current(tok, current_color, out);
 }
 
+// Parses `none` or a list of filter functions. Returns false for invalid or unsupported values.
+bool parse_filter_list(std::string_view val, FilterList& out, Color current_color,
+                       float font_px, float root_px, float vw, float vh) {
+    val = trim_view(val);
+    if (ascii_ieq(val, "none")) return true;
+    struct Func { const char* name; FilterOp::Kind kind; bool capped; };
+    static constexpr Func kFuncs[] = {
+        {"brightness", FilterOp::Kind::Brightness, false}, {"contrast", FilterOp::Kind::Contrast, false},
+        {"saturate", FilterOp::Kind::Saturate, false},     {"grayscale", FilterOp::Kind::Grayscale, true},
+        {"invert", FilterOp::Kind::Invert, true},          {"opacity", FilterOp::Kind::Opacity, true},
+        {"sepia", FilterOp::Kind::Sepia, true},
+    };
+    while (!(val = trim_view(val)).empty()) {
+        const size_t open = val.find('(');
+        if (open == std::string_view::npos) return false;
+        size_t close = open + 1;
+        for (int depth = 1; close < val.size(); ++close) {
+            if (val[close] == '(') ++depth;
+            else if (val[close] == ')' && --depth == 0) break;
+        }
+        if (close >= val.size()) return false;
+        const std::string_view name = trim_view(val.substr(0, open));
+        const std::string_view arg = trim_view(val.substr(open + 1, close - open - 1));
+        val.remove_prefix(close + 1);
+        FilterOp op;
+        if (ascii_ieq(name, "blur")) {
+            op.kind = FilterOp::Kind::Blur;
+            op.amount = arg.empty() ? 0.0f : parse_px_val(arg, font_px, root_px, vw, vh, -1.0f);
+            if (!(op.amount >= 0.0f)) return false;
+        } else if (ascii_ieq(name, "hue-rotate")) {
+            op.kind = FilterOp::Kind::HueRotate;
+            if (!arg.empty() && !parse_float(arg, op.amount)) return false;
+            if (ascii_icontains(arg, "grad")) op.amount *= 0.9f;
+            else if (ascii_icontains(arg, "rad")) op.amount *= 57.29577951308232f;
+            else if (ascii_icontains(arg, "turn")) op.amount *= 360.0f;
+        } else if (ascii_ieq(name, "drop-shadow")) {
+            op.kind = FilterOp::Kind::DropShadow;
+            op.color = current_color;
+            op.current_color = true;
+            float len[3] = {0.0f, 0.0f, 0.0f};
+            int n = 0;
+            for (auto tok : split_css_tokens(arg)) {
+                Length l;
+                if (parse_length(tok, l, font_px, root_px, vw, vh) && !l.is_auto()) {
+                    if (n == 3) return false;
+                    len[n++] = l.resolve(0.0f, font_px, root_px, vw, vh);
+                } else if (ascii_ieq(tok, "currentcolor")) {
+                    op.current_color = true;
+                } else if (parse_color_or_current(tok, current_color, op.color)) {
+                    op.current_color = false;
+                } else {
+                    return false;
+                }
+            }
+            if (n < 2 || len[2] < 0.0f) return false;
+            op.dx = len[0];
+            op.dy = len[1];
+            op.amount = len[2] * 0.5f; // blur radius to sigma, as for box-shadow
+        } else {
+            const Func* f = nullptr;
+            for (const Func& k : kFuncs) if (ascii_ieq(name, k.name)) f = &k;
+            if (!f) return false;
+            op.kind = f->kind;
+            op.amount = 1.0f;
+            if (!arg.empty()) {
+                if (!parse_float(arg, op.amount) || op.amount < 0.0f) return false;
+                if (arg.back() == '%') op.amount *= 0.01f;
+            }
+            if (f->capped) op.amount = std::min(op.amount, 1.0f);
+        }
+        out.push_back(op);
+    }
+    return true;
+}
+
 void parse_border_side(std::string_view val, float& w, Color& c, float font_px, float root_px, float vw, float vh, Color current_color, BorderStyle* out_style = nullptr) {
     auto toks = split_css_tokens(val);
     bool none = false, got_w = false, got_c = false;
@@ -1106,7 +1181,7 @@ void unset_property(ComputedStyle& st, const ComputedStyle* parent, PropId pid) 
     case PropId::Clip: reset(&S::visually_hidden); break;
     case PropId::ClipPath: reset(&S::clip_path); break;
     case PropId::Filter:
-        reset(&S::filter_invert, &S::filter_opacity, &S::filter_brightness, &S::filter_grayscale);
+        reset(&S::filters);
         break;
     case PropId::BackdropFilter:
     case PropId::WebkitBackdropFilter: reset(&S::backdrop_blur); break;
@@ -1605,30 +1680,9 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
         break;
     }
     case PropId::Filter: {
-        std::string low = ascii_lower(val);
-        if (low == "none") {
-            st.filter_invert = 0.0f;
-            st.filter_opacity = 1.0f;
-            st.filter_brightness = 1.0f;
-            st.filter_grayscale = 0.0f;
-        } else {
-            auto parse_fn_val = [&](const char* fn, float& out) -> bool {
-                size_t pos = low.find(fn);
-                if (pos == std::string::npos) return false;
-                pos += std::string_view(fn).size();
-                float v = 0.0f;
-                if (!parse_float(std::string_view(low).substr(pos), v)) return false;
-                size_t close = low.find(')', pos);
-                bool pct = (close != std::string::npos && low.find('%', pos) < close);
-                out = pct ? (v * 0.01f) : v;
-                return true;
-            };
-            float fv = 0.0f;
-            if (parse_fn_val("invert(", fv)) st.filter_invert = std::clamp(fv, 0.0f, 1.0f);
-            if (parse_fn_val("opacity(", fv)) st.filter_opacity = std::clamp(fv, 0.0f, 1.0f);
-            if (parse_fn_val("brightness(", fv)) st.filter_brightness = std::max(0.0f, fv);
-            if (parse_fn_val("grayscale(", fv)) st.filter_grayscale = std::clamp(fv, 0.0f, 1.0f);
-        }
+        FilterList list;
+        if (parse_filter_list(val, list, st.color, fp, root_font, vw, vh))
+            st.filters = list.empty() ? nullptr : std::make_shared<const FilterList>(std::move(list));
         break;
     }
     case PropId::BackdropFilter:

@@ -7,6 +7,7 @@
 #include "core/memory_profile.h"
 #include "core/thread_pool.h"
 #include "gfx/gl_tex_retire.h"
+#include "gfx/layer_ops.h"
 #include "gfx/shape_math.h"
 #include "gfx/svg.h"
 #include "gfx/sw_raster.h"
@@ -206,6 +207,114 @@ void TileCache::trim_to_max_tiles() {
     }
 }
 
+uint64_t hash_draw_cmd(uint64_t h, const DrawCmd& cmd) {
+    fnv_mix_u32(h, static_cast<uint32_t>(cmd.op) + 0x300u);
+    fnv_mix_rect(h, cmd.rect);
+    fnv_mix_color(h, cmd.color);
+    fnv_mix_float(h, cmd.radius);
+    fnv_mix_float(h, cmd.opacity);
+
+    switch (cmd.op) {
+    case DrawOp::BorderRect:
+        fnv_mix_float(h, cmd.bt);
+        fnv_mix_float(h, cmd.br);
+        fnv_mix_float(h, cmd.bb);
+        fnv_mix_float(h, cmd.bl);
+        fnv_mix_color(h, cmd.ct);
+        fnv_mix_color(h, cmd.cr);
+        fnv_mix_color(h, cmd.cb);
+        fnv_mix_color(h, cmd.cl);
+        fnv_mix_u32(h, static_cast<uint32_t>(cmd.border_style));
+        break;
+    case DrawOp::ShadowRect:
+    case DrawOp::BackdropBlur:
+        fnv_mix_float(h, cmd.blur);
+        break;
+    case DrawOp::Gradient:
+        if (cmd.gradient) {
+            const auto& g = *cmd.gradient;
+            fnv_mix_u32(h, static_cast<uint32_t>(g.kind) | (g.repeating ? 0x10u : 0u) |
+                           (static_cast<uint32_t>(g.stop_count) << 8));
+            fnv_mix_float(h, g.x0);
+            fnv_mix_float(h, g.y0);
+            fnv_mix_float(h, g.x1);
+            fnv_mix_float(h, g.y1);
+            fnv_mix_float(h, g.radii.tl);
+            fnv_mix_float(h, g.radii.tr);
+            fnv_mix_float(h, g.radii.br);
+            fnv_mix_float(h, g.radii.bl);
+            fnv_mix_float(h, g.opacity);
+            const int n = std::clamp(g.stop_count, 0, kMaxGpuGradientStops);
+            for (int i = 0; i < n; ++i) {
+                fnv_mix_color(h, g.stops[i].color);
+                fnv_mix_float(h, g.stops[i].position);
+            }
+        }
+        break;
+    case DrawOp::Text:
+        fnv_mix_float(h, cmd.font_size);
+        fnv_mix_u32(h, static_cast<uint32_t>(cmd.font_weight));
+        fnv_mix_u32(h, (cmd.font_italic ? 1u : 0u) |
+                       (cmd.underline ? 2u : 0u) |
+                       (cmd.line_through ? 4u : 0u) |
+                       (static_cast<uint32_t>(cmd.font_family) << 3));
+        fnv_mix_u32(h, cmd.font_families ? cmd.font_families->hash : 0u);
+        fnv_mix_float(h, cmd.letter_spacing);
+        fnv_mix_u64(h, cmd.text.size());
+        if (!cmd.text.empty()) fnv_mix_bytes(h, cmd.text.data(), cmd.text.size());
+        break;
+    case DrawOp::Image:
+        fnv_mix_u32(h, static_cast<uint32_t>(cmd.object_fit) | (cmd.repeat_x ? 0x100u : 0u) |
+                       (cmd.repeat_y ? 0x200u : 0u));
+        fnv_mix_rect(h, cmd.tile);
+        fnv_mix_float(h, cmd.filter_invert);
+        fnv_mix_float(h, cmd.filter_brightness);
+        fnv_mix_float(h, cmd.filter_grayscale);
+        if (cmd.image) {
+            fnv_mix_u64(h, cmd.image->image_id);
+            fnv_mix_u32(h, static_cast<uint32_t>(cmd.image->width));
+            fnv_mix_u32(h, static_cast<uint32_t>(cmd.image->height));
+            fnv_mix_u32(h, cmd.image->content_version);
+            fnv_mix_u64(h, cmd.image->anim_version);
+            fnv_mix_u32(h, cmd.image->gl_tex_id);
+        }
+        break;
+    case DrawOp::PushLayer:
+        if (cmd.layer) {
+            fnv_mix_float(h, cmd.layer->opacity);
+            fnv_mix_u32(h, static_cast<uint32_t>(cmd.layer->blend));
+            for (const FilterOp& f : cmd.layer->filters) {
+                fnv_mix_u32(h, static_cast<uint32_t>(f.kind));
+                fnv_mix_float(h, f.amount);
+                fnv_mix_float(h, f.dx);
+                fnv_mix_float(h, f.dy);
+                fnv_mix_color(h, f.color);
+            }
+        }
+        break;
+    case DrawOp::PushClip:
+        if (cmd.clip_geo) {
+            fnv_mix_u32(h, static_cast<uint32_t>(cmd.clip_geo->shape) + (cmd.clip_geo->even_odd ? 0x10u : 0u));
+            fnv_mix_float(h, cmd.clip_geo->cx);
+            fnv_mix_float(h, cmd.clip_geo->cy);
+            fnv_mix_float(h, cmd.clip_geo->rx);
+            fnv_mix_float(h, cmd.clip_geo->ry);
+            fnv_mix_u64(h, cmd.clip_geo->poly.size());
+            for (const auto& pt : cmd.clip_geo->poly) {
+                fnv_mix_float(h, pt.first);
+                fnv_mix_float(h, pt.second);
+            }
+        }
+        break;
+    case DrawOp::PushTransform:
+        for (float v : cmd.transform) fnv_mix_float(h, v);
+        break;
+    default:
+        break;
+    }
+    return h;
+}
+
 uint64_t TileCache::compute_band_hash(const DisplayList& dl, int tile_index, int tile_h, float scale) {
     uint64_t h = 14695981039346656037ULL;
     fnv_mix_color(h, dl.clear_color);
@@ -218,6 +327,8 @@ uint64_t TileCache::compute_band_hash(const DisplayList& dl, int tile_index, int
 
     int xform_depth = 0;
     int culled_clip_depth = 0;
+    float layer_pad = 0.0f; // how far the filters of the open layers spread content
+    std::vector<float> layer_outsets;
 
     for (const auto& cmd : dl.cmds) {
         if (cmd.op == DrawOp::PushClip) {
@@ -225,25 +336,11 @@ uint64_t TileCache::compute_band_hash(const DisplayList& dl, int tile_index, int
                 ++culled_clip_depth;
                 continue;
             }
-            if (xform_depth == 0 && (cmd.rect.y + cmd.rect.h + 1.0f <= y0_css || cmd.rect.y - 1.0f >= y1_css)) {
+            if (xform_depth == 0 && (cmd.rect.y + cmd.rect.h + 1.0f + layer_pad <= y0_css || cmd.rect.y - 1.0f - layer_pad >= y1_css)) {
                 culled_clip_depth = 1;
                 continue;
             }
-            fnv_mix_u32(h, static_cast<uint32_t>(DrawOp::PushClip) + 0x100u);
-            fnv_mix_rect(h, cmd.rect);
-            fnv_mix_float(h, cmd.radius);
-            if (cmd.clip_geo) {
-                fnv_mix_u32(h, static_cast<uint32_t>(cmd.clip_geo->shape) + (cmd.clip_geo->even_odd ? 0x10u : 0u));
-                fnv_mix_float(h, cmd.clip_geo->cx);
-                fnv_mix_float(h, cmd.clip_geo->cy);
-                fnv_mix_float(h, cmd.clip_geo->rx);
-                fnv_mix_float(h, cmd.clip_geo->ry);
-                fnv_mix_u64(h, cmd.clip_geo->poly.size());
-                for (const auto& pt : cmd.clip_geo->poly) {
-                    fnv_mix_float(h, pt.first);
-                    fnv_mix_float(h, pt.second);
-                }
-            }
+            h = hash_draw_cmd(h, cmd);
             continue;
         }
         if (cmd.op == DrawOp::PopClip) {
@@ -251,21 +348,35 @@ uint64_t TileCache::compute_band_hash(const DisplayList& dl, int tile_index, int
                 --culled_clip_depth;
                 continue;
             }
-            fnv_mix_u32(h, static_cast<uint32_t>(DrawOp::PopClip) + 0x100u);
+            h = hash_draw_cmd(h, cmd);
             continue;
         }
         if (culled_clip_depth > 0) continue;
 
         if (cmd.op == DrawOp::PushTransform) {
             ++xform_depth;
-            fnv_mix_u32(h, static_cast<uint32_t>(DrawOp::PushTransform) + 0x200u);
-            fnv_mix_rect(h, cmd.rect);
-            for (int k = 0; k < 6; ++k) fnv_mix_float(h, cmd.transform[k]);
+            h = hash_draw_cmd(h, cmd);
             continue;
         }
         if (cmd.op == DrawOp::PopTransform) {
             if (xform_depth > 0) --xform_depth;
-            fnv_mix_u32(h, static_cast<uint32_t>(DrawOp::PopTransform) + 0x200u);
+            h = hash_draw_cmd(h, cmd);
+            continue;
+        }
+
+        if (cmd.op == DrawOp::PushLayer) {
+            const float o = cmd.layer ? filter_outset(cmd.layer->filters) : 0.0f;
+            layer_outsets.push_back(o);
+            layer_pad += o;
+            h = hash_draw_cmd(h, cmd);
+            continue;
+        }
+        if (cmd.op == DrawOp::PopLayer) {
+            if (!layer_outsets.empty()) {
+                layer_pad -= layer_outsets.back();
+                layer_outsets.pop_back();
+            }
+            h = hash_draw_cmd(h, cmd);
             continue;
         }
 
@@ -278,83 +389,11 @@ uint64_t TileCache::compute_band_hash(const DisplayList& dl, int tile_index, int
             } else if (cmd.op == DrawOp::BackdropBlur) {
                 pad = std::clamp(std::ceil(cmd.blur), 1.0f, 32.0f) + 2.0f;
             }
+            pad += layer_pad;
             if (cmd.rect.y + cmd.rect.h + pad < y0_css || cmd.rect.y - pad > y1_css) continue;
         }
 
-        fnv_mix_u32(h, static_cast<uint32_t>(cmd.op) + 0x300u);
-        fnv_mix_rect(h, cmd.rect);
-        fnv_mix_color(h, cmd.color);
-        fnv_mix_float(h, cmd.radius);
-        fnv_mix_float(h, cmd.opacity);
-
-        switch (cmd.op) {
-        case DrawOp::BorderRect:
-            fnv_mix_float(h, cmd.bt);
-            fnv_mix_float(h, cmd.br);
-            fnv_mix_float(h, cmd.bb);
-            fnv_mix_float(h, cmd.bl);
-            fnv_mix_color(h, cmd.ct);
-            fnv_mix_color(h, cmd.cr);
-            fnv_mix_color(h, cmd.cb);
-            fnv_mix_color(h, cmd.cl);
-            fnv_mix_u32(h, static_cast<uint32_t>(cmd.border_style));
-            break;
-        case DrawOp::ShadowRect:
-        case DrawOp::BackdropBlur:
-            fnv_mix_float(h, cmd.blur);
-            break;
-        case DrawOp::Gradient:
-            if (cmd.gradient) {
-                const auto& g = *cmd.gradient;
-                fnv_mix_u32(h, static_cast<uint32_t>(g.kind) | (g.repeating ? 0x10u : 0u) |
-                               (static_cast<uint32_t>(g.stop_count) << 8));
-                fnv_mix_float(h, g.x0);
-                fnv_mix_float(h, g.y0);
-                fnv_mix_float(h, g.x1);
-                fnv_mix_float(h, g.y1);
-                fnv_mix_float(h, g.radii.tl);
-                fnv_mix_float(h, g.radii.tr);
-                fnv_mix_float(h, g.radii.br);
-                fnv_mix_float(h, g.radii.bl);
-                fnv_mix_float(h, g.opacity);
-                const int n = std::clamp(g.stop_count, 0, kMaxGpuGradientStops);
-                for (int i = 0; i < n; ++i) {
-                    fnv_mix_color(h, g.stops[i].color);
-                    fnv_mix_float(h, g.stops[i].position);
-                }
-            }
-            break;
-        case DrawOp::Text:
-            fnv_mix_float(h, cmd.font_size);
-            fnv_mix_u32(h, static_cast<uint32_t>(cmd.font_weight));
-            fnv_mix_u32(h, (cmd.font_italic ? 1u : 0u) |
-                           (cmd.underline ? 2u : 0u) |
-                           (cmd.line_through ? 4u : 0u) |
-                           (static_cast<uint32_t>(cmd.font_family) << 3));
-            fnv_mix_u32(h, cmd.font_families ? cmd.font_families->hash : 0u);
-            fnv_mix_float(h, cmd.letter_spacing);
-            fnv_mix_u64(h, cmd.text.size());
-            if (!cmd.text.empty()) fnv_mix_bytes(h, cmd.text.data(), cmd.text.size());
-            break;
-        case DrawOp::Image:
-            fnv_mix_u32(h, static_cast<uint32_t>(cmd.object_fit) | (cmd.repeat_x ? 0x100u : 0u) |
-                           (cmd.repeat_y ? 0x200u : 0u));
-            fnv_mix_rect(h, cmd.tile);
-            fnv_mix_float(h, cmd.filter_invert);
-            fnv_mix_float(h, cmd.filter_brightness);
-            fnv_mix_float(h, cmd.filter_grayscale);
-            if (cmd.image) {
-                fnv_mix_u64(h, cmd.image->image_id);
-                fnv_mix_u32(h, static_cast<uint32_t>(cmd.image->width));
-                fnv_mix_u32(h, static_cast<uint32_t>(cmd.image->height));
-                fnv_mix_u32(h, cmd.image->content_version);
-                fnv_mix_u64(h, cmd.image->anim_version);
-                fnv_mix_u32(h, cmd.image->gl_tex_id);
-            }
-            break;
-        default:
-            break;
-        }
+        h = hash_draw_cmd(h, cmd);
     }
     return h;
 }

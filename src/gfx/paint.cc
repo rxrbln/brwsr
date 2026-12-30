@@ -4,6 +4,7 @@
 
 #include "gfx/paint.h"
 #include "core/str.h"
+#include "gfx/display_index.h"
 #include "gfx/gl_tex_retire.h"
 
 #include <algorithm>
@@ -35,8 +36,7 @@ bool establishes_stacking_context(const LayoutBox& box, bool is_root, bool paren
     // Note: overflow: hidden/scroll/auto does NOT establish a stacking context (CSS 2.1 §9.9.1).
     if (st.opacity < 1.0f || st.isolate || st.mix_blend_mode != BlendMode::Normal ||
         st.backdrop_blur > 0.0f || st.clip_path.kind != ClipPath::Kind::None ||
-        st.filter_invert > 0.001f || st.filter_opacity < 1.0f ||
-        st.filter_grayscale > 0.0f || std::fabs(st.filter_brightness - 1.0f) > 0.01f)
+        st.filters)
         return true;
     if (st.has_any_transform()) return true;
     return false;
@@ -495,7 +495,6 @@ void intersect_clip_rect(bool& has_clip, Rect& clip_rect, const Rect& r) {
 
 void paint_box_self(const LayoutBox& box, std::vector<DrawCmd>& out, float op, bool& pushed_clip) {
     const auto& st = box.style;
-    op *= st.filter_opacity;
     if (op <= 0.001f) return;
     Rect bb = box.border_box;
     Rect cb = box.content_box;
@@ -523,25 +522,12 @@ void paint_box_self(const LayoutBox& box, std::vector<DrawCmd>& out, float op, b
             }
         }
 
-        // 1b. Backdrop filter blur (CSS Filter Effects L2): blur framebuffer inside rounded box BEFORE compositing background
-        if (st.backdrop_blur > 0.5f && !bb.empty()) {
-            DrawCmd bcmd;
-            bcmd.op = DrawOp::BackdropBlur;
-            bcmd.rect = bb;
-            bcmd.radius = radius;
-            bcmd.blur = st.backdrop_blur;
-            bcmd.opacity = op;
-            out.push_back(std::move(bcmd));
-        }
-
         // 2. Background color, CSS gradients, & background-image (CSS Backgrounds & Borders L3)
         if (!st.bg_clip_text && !st.background.transparent()) {
             DisplayList::fill_rect_into(out, bb, st.background, radius, op);
         }
         if (!st.bg_clip_text && st.bg_gradient.type != CssGradient::Type::None && st.bg_gradient.stops.size() >= 2 && !bb.empty()) {
-            const bool has_filter = st.filter_invert > 0.001f || st.filter_grayscale > 0.001f ||
-                                    std::fabs(st.filter_brightness - 1.0f) > 0.01f;
-            if (!has_filter && st.bg_gradient.stops.size() <= static_cast<size_t>(kMaxGpuGradientStops)) {
+            if (st.bg_gradient.stops.size() <= static_cast<size_t>(kMaxGpuGradientStops)) {
                 DrawCmd cmd;
                 cmd.op = DrawOp::Gradient;
                 cmd.rect = bb;
@@ -557,9 +543,6 @@ void paint_box_self(const LayoutBox& box, std::vector<DrawCmd>& out, float op, b
                 cmd.object_fit = ObjectFit::Fill;
                 cmd.opacity = op;
                 cmd.radius = radius;
-                cmd.filter_invert = st.filter_invert;
-                cmd.filter_brightness = st.filter_brightness;
-                cmd.filter_grayscale = st.filter_grayscale;
                 out.push_back(std::move(cmd));
             }
         }
@@ -572,9 +555,6 @@ void paint_box_self(const LayoutBox& box, std::vector<DrawCmd>& out, float op, b
                 cmd.object_fit = (st.bg_size == BgSize::Cover) ? ObjectFit::Cover : ObjectFit::Contain;
                 cmd.opacity = op;
                 cmd.radius = radius;
-                cmd.filter_invert = st.filter_invert;
-                cmd.filter_brightness = st.filter_brightness;
-                cmd.filter_grayscale = st.filter_grayscale;
                 out.push_back(std::move(cmd));
             } else {
                 float iw = static_cast<float>(box.bg_image->width);
@@ -604,9 +584,6 @@ void paint_box_self(const LayoutBox& box, std::vector<DrawCmd>& out, float op, b
                         cmd.image = box.bg_image;
                         cmd.opacity = op;
                         cmd.radius = 0.0f;
-                        cmd.filter_invert = st.filter_invert;
-                        cmd.filter_brightness = st.filter_brightness;
-                        cmd.filter_grayscale = st.filter_grayscale;
                         out.push_back(std::move(cmd));
                     } else {
                         bool rx = (st.bg_repeat == BgRepeat::Repeat || st.bg_repeat == BgRepeat::RepeatX);
@@ -621,9 +598,6 @@ void paint_box_self(const LayoutBox& box, std::vector<DrawCmd>& out, float op, b
                         cmd.repeat_y = ry;
                         cmd.image = box.bg_image;
                         cmd.opacity = op;
-                        cmd.filter_invert = st.filter_invert;
-                        cmd.filter_brightness = st.filter_brightness;
-                        cmd.filter_grayscale = st.filter_grayscale;
                         out.push_back(std::move(cmd));
                     }
                     DisplayList::pop_clip_into(out);
@@ -666,9 +640,6 @@ void paint_box_self(const LayoutBox& box, std::vector<DrawCmd>& out, float op, b
         cmd.radius = st.border_radius_pct
             ? (std::min(cb.w, cb.h) * (st.border_radius * 0.01f))
             : std::max(0.0f, radius - std::max({st.border_top, st.border_right, st.border_bottom, st.border_left}));
-        cmd.filter_invert = st.filter_invert;
-        cmd.filter_brightness = st.filter_brightness;
-        cmd.filter_grayscale = st.filter_grayscale;
         out.push_back(std::move(cmd));
     }
 
@@ -807,6 +778,40 @@ void paint_box_self(const LayoutBox& box, std::vector<DrawCmd>& out, float op, b
     }
 }
 
+using LayerPtr = std::shared_ptr<const LayerParams>;
+
+// Opacity, filters and blending of a stacking context, or null if it has none.
+LayerPtr layer_params_for(const ComputedStyle& st) {
+    if (st.opacity >= 1.0f && !st.filters && st.mix_blend_mode == BlendMode::Normal) return nullptr;
+    auto lp = std::make_shared<LayerParams>();
+    lp->opacity = st.opacity;
+    lp->blend = st.mix_blend_mode;
+    if (st.filters) lp->filters = *st.filters;
+    for (FilterOp& f : lp->filters) if (f.current_color) f.color = st.color;
+    return lp;
+}
+
+// Closes the layer opened at `start`. If its commands do not overlap, a plain opacity is the same
+// for each of them alone, which saves the offscreen surface.
+void close_layer(std::vector<DrawCmd>& out, size_t start) {
+    constexpr size_t kMaxFold = 16; // the overlap test is quadratic
+    const size_t n = out.size() - start - 1;
+    if (n == 0) { out.pop_back(); return; }
+    const LayerParams& lp = *out[start].layer;
+    bool fold = n <= kMaxFold && lp.blend == BlendMode::Normal && lp.filters.empty();
+    std::vector<Rect> ink;
+    for (size_t i = start + 1; fold && i < out.size(); ++i) {
+        const Rect r = cmd_ink_bounds(out[i]);
+        fold = !r.empty() && out[i].op != DrawOp::BackdropBlur;
+        for (const Rect& o : ink) fold = fold && rect_intersect(o, r).empty();
+        ink.push_back(r);
+    }
+    if (!fold) { DisplayList::pop_layer_into(out); return; }
+    const float op = lp.opacity;
+    out.erase(out.begin() + static_cast<ptrdiff_t>(start));
+    for (size_t i = start; i < out.size(); ++i) out[i].opacity *= op;
+}
+
 struct ScLayer {
     const LayoutBox* box = nullptr;
     float opacity = 1.0f;
@@ -849,7 +854,7 @@ void paint_stacking_context(const LayoutBox& box, std::vector<DrawCmd>& target,
                             std::vector<StickyLayer>& sticky_out,
                             std::vector<DrawCmd>& fixed_out, float inherited_opacity,
                             bool in_fixed_layer, bool in_sticky_layer, bool is_root,
-                            PaintScratch& scratch, size_t sc_depth = 0,
+                            PaintScratch& scratch, std::vector<LayerPtr>& effects, size_t sc_depth = 0,
                             bool has_clip = false, Rect clip_rect = {});
 
 void collect_sc_layers(const LayoutBox& parent, float inherited_opacity, bool in_fixed_layer,
@@ -948,12 +953,12 @@ void paint_stacking_context(const LayoutBox& box, std::vector<DrawCmd>& target,
                             std::vector<StickyLayer>& sticky_out,
                             std::vector<DrawCmd>& fixed_out, float inherited_opacity,
                             bool in_fixed_layer, bool in_sticky_layer, bool is_root,
-                            PaintScratch& scratch, size_t sc_depth,
+                            PaintScratch& scratch, std::vector<LayerPtr>& effects, size_t sc_depth,
                             bool has_clip, Rect clip_rect) {
     const auto& st = box.style;
     if (st.visually_hidden) return;
-    const float op = inherited_opacity * st.opacity;
-    if (op <= 0.0f) return;
+    if (inherited_opacity * st.opacity <= 0.0f) return;
+    const float op = inherited_opacity; // the context's own opacity applies to its layer
 
     const bool enter_fixed = (!in_fixed_layer && is_root && st.position == Position::Fixed);
     std::vector<DrawCmd>& out = enter_fixed ? fixed_out : target;
@@ -970,12 +975,29 @@ void paint_stacking_context(const LayoutBox& box, std::vector<DrawCmd>& target,
 
     const bool pushed_clip_path = push_clip_path_if_any(box, out);
 
+    // The backdrop is everything painted so far, so it is blurred before the layer of the box starts.
+    if (st.visible && st.backdrop_blur > 0.5f && !box.border_box.empty()) {
+        const Rect& bb = box.border_box;
+        DrawCmd cmd;
+        cmd.op = DrawOp::BackdropBlur;
+        cmd.rect = bb;
+        cmd.radius = st.border_radius_pct ? std::min(bb.w, bb.h) * (st.border_radius * 0.01f) : st.border_radius;
+        cmd.blur = st.backdrop_blur;
+        cmd.opacity = op * st.opacity;
+        out.push_back(std::move(cmd));
+    }
+
+    LayerPtr layer = layer_params_for(st);
+    const size_t layer_at = out.size();
+    if (layer) out.push_back(DisplayList::push_layer_cmd(layer));
+
     bool clip = false;
     paint_box_self(box, out, op, clip);
 
     if (box.children.empty()) {
         paint_box_scrollbars(box, out, op);
         if (clip) DisplayList::pop_clip_into(out);
+        if (layer) close_layer(out, layer_at);
         if (pushed_clip_path) DisplayList::pop_clip_into(out);
         if (pushed_transform) DisplayList::pop_transform_into(out);
         return;
@@ -994,8 +1016,7 @@ void paint_stacking_context(const LayoutBox& box, std::vector<DrawCmd>& target,
         }
     }
     const bool is_fixed_cb = st.has_any_transform() || st.backdrop_blur > 0.0f ||
-                             st.filter_invert > 0.001f || st.filter_opacity < 1.0f ||
-                             st.filter_grayscale > 0.0f || std::fabs(st.filter_brightness - 1.0f) > 0.01f ||
+                             st.filters ||
                              st.isolate;
 
     ScScratchFrame& sf = scratch.acquire(sc_depth);
@@ -1117,6 +1138,20 @@ void paint_stacking_context(const LayoutBox& box, std::vector<DrawCmd>& target,
     std::stable_sort(sticky_sc.begin(), sticky_sc.end(), by_z_and_order);
     std::stable_sort(fixed_sc.begin(), fixed_sc.end(), by_z_and_order);
 
+    // A stacking context isolates the blending of its descendants from what is below it.
+    if (!layer && !is_root) {
+        auto blends = [](const std::vector<ScLayer>& v) {
+            return std::any_of(v.begin(), v.end(), [](const ScLayer& sc) {
+                return sc.is_sc && sc.box->style.mix_blend_mode != BlendMode::Normal;
+            });
+        };
+        if (blends(neg_sc) || blends(zero_pos) || blends(pos_sc)) {
+            layer = std::make_shared<LayerParams>();
+            out.insert(out.begin() + static_cast<ptrdiff_t>(layer_at), DisplayList::push_layer_cmd(layer));
+        }
+    }
+    if (layer) effects.push_back(layer);
+
     auto paint_sc_item = [&](const ScLayer& sc) {
         // CSS 2.1 §11.1.1 / CSS Transforms L1: overflow clips only apply to descendants whose
         // containing block chain passes through `box`. Do not clip `position: fixed` descendants
@@ -1135,7 +1170,7 @@ void paint_stacking_context(const LayoutBox& box, std::vector<DrawCmd>& target,
             intersect_clip_rect(eff_has_clip, eff_clip, ce.rect);
         }
         if (sc.is_sc) {
-            paint_stacking_context(*sc.box, out, sticky_out, fixed_out, sc.opacity, now_fixed, in_sticky_layer, false, scratch, sc_depth + 1, eff_has_clip, eff_clip);
+            paint_stacking_context(*sc.box, out, sticky_out, fixed_out, sc.opacity, now_fixed, in_sticky_layer, false, scratch, effects, sc_depth + 1, eff_has_clip, eff_clip);
         } else {
             const float iop = sc.opacity * sc.box->style.opacity;
             bool iclip = false;
@@ -1160,8 +1195,20 @@ void paint_stacking_context(const LayoutBox& box, std::vector<DrawCmd>& target,
 
     paint_box_scrollbars(box, out, op);
     if (clip) DisplayList::pop_clip_into(out);
+    if (layer) close_layer(out, layer_at);
     if (pushed_clip_path) DisplayList::pop_clip_into(out);
     if (pushed_transform) DisplayList::pop_transform_into(out);
+
+    // Content that leaves this list takes the effects of its ancestors along.
+    auto paint_routed = [&](const LayoutBox& b, std::vector<DrawCmd>& dst, float opacity, bool fixed, bool sticky,
+                            bool with_clip, Rect clip_to) {
+        const size_t first = dst.size();
+        for (const LayerPtr& e : effects) dst.push_back(DisplayList::push_layer_cmd(e));
+        std::vector<LayerPtr> inner = effects;
+        paint_stacking_context(b, dst, sticky_out, fixed_out, opacity, fixed, sticky, false, scratch, inner,
+                               sc_depth + 1, with_clip, clip_to);
+        for (size_t i = effects.size(); i-- > 0;) close_layer(dst, first + i);
+    };
 
     // Sticky layers route into sticky_out (composited & clamped against scroll_y without tile invalidation)
     for (const auto& ssc : sticky_sc) {
@@ -1176,14 +1223,14 @@ void paint_stacking_context(const LayoutBox& box, std::vector<DrawCmd>& target,
         sl.max_y = ssc.box->sticky_max_y;
         sl.has_clip = eff_has_clip;
         sl.clip_rect = eff_clip;
-        paint_stacking_context(*ssc.box, sl.cmds, sticky_out, fixed_out, ssc.opacity, false, true, false, scratch, sc_depth + 1, eff_has_clip, eff_clip);
+        paint_routed(*ssc.box, sl.cmds, ssc.opacity, false, true, eff_has_clip, eff_clip);
         if (!sl.cmds.empty()) sticky_out.push_back(std::move(sl));
     }
 
     // Viewport-anchored fixed layers route into fixed_out (outside scrollable clip)
     for (const auto& fsc : fixed_sc)
-        paint_stacking_context(*fsc.box, fixed_out, sticky_out, fixed_out, fsc.opacity, true, in_sticky_layer, false, scratch, sc_depth + 1, false, {});
-    (void)is_root;
+        paint_routed(*fsc.box, fixed_out, fsc.opacity, true, in_sticky_layer, false, {});
+    if (layer) effects.pop_back();
 }
 
 } // namespace
@@ -1212,7 +1259,8 @@ void build_display_list(const LayoutBox* root, DisplayList& out) {
     out.content_height = std::max(root->border_box.h, root->scroll_h);
 
     PaintScratch scratch;
-    paint_stacking_context(*root, out.cmds, out.sticky_layers, out.fixed_cmds, 1.0f, false, false, true, scratch, 0);
+    std::vector<LayerPtr> effects;
+    paint_stacking_context(*root, out.cmds, out.sticky_layers, out.fixed_cmds, 1.0f, false, false, true, scratch, effects, 0);
 }
 
 } // namespace brwsr

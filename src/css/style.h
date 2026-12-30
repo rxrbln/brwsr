@@ -5,6 +5,7 @@
 #pragma once
 
 #include "core/color.h"
+#include "css/filter_ops.h"
 #include "css/css.h"
 #include "html/dom.h"
 
@@ -314,10 +315,7 @@ struct ComputedStyle {
     bool      pointer_events_none = false; // pointer-events: none (inherited)
     bool      visually_hidden = false; // clip: rect(0,0,0,0) / sr-only
     ClipPath  clip_path;               // geometric clip-path: inset/circle/ellipse/polygon
-    float     filter_invert = 0.0f;    // CSS filter: invert(0..1)
-    float     filter_opacity = 1.0f;
-    float     filter_brightness = 1.0f;
-    float     filter_grayscale = 0.0f;
+    std::shared_ptr<const FilterList> filters; // CSS filter functions in order, null for none
     float     backdrop_blur = 0.0f;    // backdrop-filter: blur(Npx)
     BlendMode mix_blend_mode = BlendMode::Normal;
     bool      isolate = false;         // isolation: isolate / contain: layout|paint / will-change

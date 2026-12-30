@@ -8,6 +8,7 @@
 #include "gfx/display_index.h"
 #include "gfx/gradient_ramp.h"
 #include "gfx/image_sampler.h"
+#include "gfx/layer_ops.h"
 #include "gfx/pixel_ops.h"
 #include "gfx/shape_math.h"
 #include "gfx/svg.h"
@@ -262,6 +263,7 @@ struct Surface {
     // Where a finished offscreen surface goes in its parent.
     IClip  target{0, 0, 0, 0};
     double inv[6] = {1, 0, 0, 1, 0, 0}; // parent pixel -> own pixel
+    std::shared_ptr<const LayerParams> layer; // effects for the finished surface
     int    reduce = 1; // factor by which the surface is larger than the output needs
 
     uint8_t* px_row(int y) { return fb + static_cast<size_t>(y) * static_cast<size_t>(w) * 4u; }
@@ -699,7 +701,11 @@ public:
     Interpreter(const std::vector<DrawCmd>& cmds, const DisplayIndex& index, FontEngine& fonts)
         : _cmds(cmds), _index(index), _fonts(fonts) {}
 
-    void run(uint8_t* fb, int w, int h, const IClip& clip, float scale, float shift_x, float shift_y) {
+    // Composites this layer without its opacity and blend mode, which the caller applies.
+    void set_plain_layer(const LayerParams* layer) { _plain = layer; }
+
+    void run(uint8_t* fb, int w, int h, const IClip& clip, float scale, float shift_x, float shift_y,
+             size_t begin = 0, size_t end = SIZE_MAX) {
         if (!fb || w <= 0 || h <= 0) return;
         _surfaces.emplace_back();
         Surface& base = _surfaces.back();
@@ -711,13 +717,14 @@ public:
         base.shift_y = shift_y;
         base.clips.push_back(clip.intersect({0, 0, w, h}));
         base.clip_has_rc.push_back(false);
-        for (size_t i = 0; i < _cmds.size(); ++i) {
+        end = std::min(end, _cmds.size());
+        for (size_t i = begin; i < end; ++i) {
             const DrawCmd& cmd = _cmds[i];
             if (_culled_clips > 0) {
                 if (cmd.op == DrawOp::PushClip) ++_culled_clips;
                 else if (cmd.op == DrawOp::PopClip) --_culled_clips;
-                else if (cmd.op == DrawOp::PushTransform) i = _index.group_at(i)->end;
-                else if (cmd.op == DrawOp::PopTransform) { _culled_clips = 0; pop_group(); }
+                else if (cmd.op == DrawOp::PushTransform || cmd.op == DrawOp::PushLayer) i = _index.group_at(i)->end;
+                else if (cmd.op == DrawOp::PopTransform || cmd.op == DrawOp::PopLayer) { _culled_clips = 0; pop_group(); }
                 continue;
             }
             switch (cmd.op) {
@@ -726,7 +733,13 @@ public:
                 if (!push_transform(cmd, g)) i = g.end;
                 break;
             }
-            case DrawOp::PopTransform: pop_group(); break;
+            case DrawOp::PushLayer: {
+                const GroupInfo& g = *_index.group_at(i);
+                if (!push_layer(cmd, g)) i = g.end;
+                break;
+            }
+            case DrawOp::PopTransform:
+            case DrawOp::PopLayer:     pop_group(); break;
             case DrawOp::PushClip:     push_clip(cmd); break;
             case DrawOp::PopClip:      pop_clip(); break;
             default:                   draw(cmd); break;
@@ -804,7 +817,7 @@ private:
             s = std::max(s, static_cast<double>(kMinGlyphPx / g.min_font));
             s = std::min(s, static_cast<double>(kMaxGlyphPx / g.max_font));
         }
-        const double room = static_cast<double>((kSurfaceBudgetPx - std::min(_used_px, kSurfaceBudgetPx - 1)) / 2 + 1);
+        const double room = surface_room();
         const double want = (local.w * s + 6.0) * (local.h * s + 6.0);
         if (want > room) s *= std::sqrt(room / want);
         const double pad = 2.0;
@@ -815,13 +828,9 @@ private:
         Surface off;
         off.w = static_cast<int>(ow);
         off.h = static_cast<int>(oh);
-        off.own.resize(static_cast<size_t>(off.w) * static_cast<size_t>(off.h) * 4u);
-        off.fb = off.own.data();
         off.scale = static_cast<float>(s);
         off.shift_x = static_cast<float>(-ox);
         off.shift_y = static_cast<float>(-oy);
-        off.clips.push_back({0, 0, off.w, off.h});
-        off.clip_has_rc.push_back(false);
         off.target = target;
         off.reduce = static_cast<int>(std::min(s / output, 1e6));
         const double k = s / sf.scale;
@@ -829,11 +838,67 @@ private:
         off.inv[2] = ic * k; off.inv[3] = id * k;
         off.inv[4] = itx * s - ox - (off.inv[0] * sf.shift_x + off.inv[2] * sf.shift_y);
         off.inv[5] = ity * s - oy - (off.inv[1] * sf.shift_x + off.inv[3] * sf.shift_y);
-        _used_px += static_cast<size_t>(off.w) * static_cast<size_t>(off.h);
+        push_surface(std::move(off));
+        return true;
+    }
+
+    // Pixels a new surface may use: half of what is left, so deeper groups always get some.
+    double surface_room() const {
+        return static_cast<double>((kSurfaceBudgetPx - std::min(_used_px, kSurfaceBudgetPx - 1)) / 2 + 1);
+    }
+
+    // Opens a surface with the visible content of a layer and the part of its effect that is visible.
+    bool push_layer(const DrawCmd& cmd, const GroupInfo& g) {
+        Surface& sf = top();
+        if (!cmd.layer || cmd.layer->opacity <= 0.0f || g.content.empty() || sf.clip().empty()) return false;
+        const float o = filter_outset(cmd.layer->filters) * sf.scale;
+        const Rect c = sf.map(g.content);
+        const IClip content = pixel_bounds({c.x - 1.0f, c.y - 1.0f, c.w + 2.0f, c.h + 2.0f});
+        const IClip target = sf.clip().intersect(pixel_bounds({c.x - o - 1.0f, c.y - o - 1.0f,
+                                                               c.w + o * 2.0f + 2.0f, c.h + o * 2.0f + 2.0f}));
+        if (target.empty()) return false;
+        const int m = static_cast<int>(std::ceil(std::min(o, 1e8f)));
+        const IClip src = content.intersect({target.x0 - m, target.y0 - m, target.x1 + m, target.y1 + m});
+        if (src.empty()) return false;
+        IClip area{std::min(src.x0, target.x0), std::min(src.y0, target.y0),
+                   std::max(src.x1, target.x1), std::max(src.y1, target.y1)};
+        // A second blur also reads what the first one spread beyond the visible part.
+        int pad = 0;
+        if (filter_spreads(cmd.layer->filters) > 1)
+            pad = std::min(m, std::max(area.x1 - area.x0, area.y1 - area.y0));
+        const double want = static_cast<double>(area.x1 - area.x0 + pad * 2.0) * (area.y1 - area.y0 + pad * 2.0);
+        const double k = want > surface_room() ? std::sqrt(surface_room() / want) : 1.0;
+
+        Surface off;
+        off.scale = static_cast<float>(sf.scale * k);
+        off.reduce = filter_reduction(cmd.layer->filters, off.scale,
+                                      static_cast<int>(std::min(area.x1 - area.x0, area.y1 - area.y0) * k));
+        // Keeps the soft edge of the resampled surface outside the visible part.
+        if (k < 1.0 || off.reduce > 1) pad += static_cast<int>(std::ceil(2.0 * off.reduce / k));
+        area = {area.x0 - pad, area.y0 - pad, area.x1 + pad, area.y1 + pad};
+        const double ox = std::floor(area.x0 * k), oy = std::floor(area.y0 * k);
+        off.w = std::max(1, static_cast<int>(std::ceil(area.x1 * k) - ox));
+        off.h = std::max(1, static_cast<int>(std::ceil(area.y1 * k) - oy));
+        off.shift_x = static_cast<float>(sf.shift_x * k - ox);
+        off.shift_y = static_cast<float>(sf.shift_y * k - oy);
+        off.target = target;
+        off.layer = cmd.layer;
+        const double inv[6] = {k, 0, 0, k, -ox, -oy};
+        std::copy(inv, inv + 6, off.inv);
+        push_surface(std::move(off));
+        return true;
+    }
+
+    void push_surface(Surface&& off) {
+        Group grp;
         grp.offscreen = true;
+        off.own.resize(static_cast<size_t>(off.w) * static_cast<size_t>(off.h) * 4u);
+        off.fb = off.own.data();
+        off.clips.push_back({0, 0, off.w, off.h});
+        off.clip_has_rc.push_back(false);
+        _used_px += static_cast<size_t>(off.w) * static_cast<size_t>(off.h);
         _groups.push_back(grp);
         _surfaces.push_back(std::move(off));
-        return true;
     }
 
     void pop_group() {
@@ -856,20 +921,36 @@ private:
             const int rw = std::max(1, off.w / off.reduce), rh = std::max(1, off.h / off.reduce);
             off.own = area_downscale_premul(off.own.data(), off.w, off.h, true, rw, rh);
             for (int i = 0; i < 6; ++i) off.inv[i] *= (i & 1) ? static_cast<double>(rh) / off.h : static_cast<double>(rw) / off.w;
+            off.scale *= static_cast<float>(rw) / static_cast<float>(off.w);
             off.w = rw;
             off.h = rh;
         }
         ImageSampler smp(off.own.data(), off.w, off.h, true);
         smp.set_edges(ImageSampler::Edge::Transparent, ImageSampler::Edge::Transparent);
         RowClipper rc(off.target, sf.rclips);
+        uint32_t opacity = 255u;
+        BlendMode blend = BlendMode::Normal;
+        if (off.layer) {
+            apply_filters(off.own.data(), off.w, off.h, off.layer->filters, off.scale);
+            if (off.layer.get() != _plain) {
+                opacity = clamp_u8(off.layer->opacity * 255.0f);
+                blend = off.layer->blend;
+            }
+        }
         std::vector<uint8_t> line(static_cast<size_t>(off.target.x1 - off.target.x0) * 4u);
+        std::vector<uint8_t> cov(blend != BlendMode::Normal ? line.size() / 4u : 0u);
         for (int y = off.target.y0; y < off.target.y1; ++y) {
             if (!rc.row(y)) continue;
             const double px = rc.x0 + 0.5, py = y + 0.5;
             const bool opaque = smp.row(off.inv[0] * px + off.inv[2] * py + off.inv[4],
                                         off.inv[1] * px + off.inv[3] * py + off.inv[5],
                                         off.inv[0], off.inv[1], rc.x1 - rc.x0, line.data());
-            premul_row(sf.px_row(y), rc, line.data(), 255u, opaque);
+            if (blend == BlendMode::Normal) {
+                premul_row(sf.px_row(y), rc, line.data(), opacity, opaque);
+                continue;
+            }
+            for (int x = rc.x0; x < rc.x1; ++x) cov[static_cast<size_t>(x - rc.x0)] = div255_round(opacity * rc.cov(x));
+            blend_row(sf.px_row(y) + static_cast<size_t>(rc.x0) * 4u, line.data(), cov.data(), rc.x1 - rc.x0, blend);
         }
     }
 
@@ -953,11 +1034,14 @@ private:
         case DrawOp::PopClip:
         case DrawOp::PushTransform:
         case DrawOp::PopTransform:
+        case DrawOp::PushLayer:
+        case DrawOp::PopLayer:
             break;
         }
     }
 
     const std::vector<DrawCmd>& _cmds;
+    const LayerParams* _plain = nullptr;
     const DisplayIndex& _index;
     FontEngine& _fonts;
     std::vector<Surface> _surfaces;
@@ -1001,6 +1085,23 @@ void SoftwareRenderer::render_band(const DisplayList& dl, FontEngine& fonts,
     const float s = std::clamp(scale, 0.2f, 4.0f);
     clear_rows(dst_rgba, dst_w, 0, dst_h, dl.clear_color);
     render_cmds(dl.cmds, fonts, dst_rgba, dst_w, dst_h, -origin_y * s, {0, 0, dst_w, dst_h}, s, 0.0f);
+}
+
+bool SoftwareRenderer::render_layer(const std::vector<DrawCmd>& cmds, const DisplayIndex& index, size_t push,
+                                    FontEngine& fonts, float scale, const Rect& visible, LayerBitmap& out) {
+    const GroupInfo* g = index.group_at(push);
+    if (!g || !cmds[push].layer || visible.empty() || !(scale > 0.0f)) return false;
+    const IClip px = pixel_bounds({visible.x * scale, visible.y * scale, visible.w * scale, visible.h * scale});
+    out.x = px.x0;
+    out.y = px.y0;
+    out.w = px.x1 - px.x0;
+    out.h = px.y1 - px.y0;
+    out.rgba.assign(static_cast<size_t>(out.w) * static_cast<size_t>(out.h) * 4u, 0);
+    Interpreter in(cmds, index, fonts);
+    in.set_plain_layer(cmds[push].layer.get());
+    in.run(out.rgba.data(), out.w, out.h, {0, 0, out.w, out.h}, scale,
+           static_cast<float>(-px.x0), static_cast<float>(-px.y0), push, g->end + 1);
+    return true;
 }
 
 void SoftwareRenderer::render(const DisplayList& dl, FontEngine& fonts) {

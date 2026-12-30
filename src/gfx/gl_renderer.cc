@@ -4,12 +4,16 @@
 
 #include "gfx/gl_renderer.h"
 #include "abi/utf8.h"
+#include "gfx/display_index.h"
 #include "gfx/gl_gpu_accel.h"
 #include "gfx/gl_tex_retire.h"
 #include "gfx/image_sampler.h"
+#include "gfx/layer_ops.h"
 #include "gfx/pixel_ops.h"
 #include "gfx/shape_math.h"
 #include "gfx/svg.h"
+#include "gfx/sw_raster.h"
+#include "gfx/tile_cache.h"
 
 #include <algorithm>
 #include <array>
@@ -661,6 +665,88 @@ struct GlRenderer::Impl {
     };
     std::unordered_map<uint64_t, FallbackGradEntry> fallback_grad_tex;
 
+    // Layers of sticky, fixed and chrome content, drawn once by the software rasteriser.
+    static constexpr size_t kMaxLayerTexBytes = size_t{128} << 20;
+    struct LayerTex {
+        GLuint   tex = 0;
+        int      x = 0, y = 0, w = 0, h = 0; // position in the scaled coordinates of the list
+        uint64_t last_used = 0;
+    };
+    std::unordered_map<uint64_t, LayerTex> layer_tex;
+    size_t layer_tex_bytes = 0;
+
+    // Returns the texture of the layer starting at command `push`, or null if nothing is visible.
+    const LayerTex* ensure_layer_tex(const std::vector<DrawCmd>& cmds, const DisplayIndex& index, size_t push,
+                                     FontEngine& fonts, float scale, Rect visible, int vw, int vh) {
+        const GroupInfo& g = *index.group_at(push);
+        const float o = filter_outset(cmds[push].layer->filters) + 1.0f / scale;
+        const Rect whole{g.content.x - o, g.content.y - o, g.content.w + o * 2.0f, g.content.h + o * 2.0f};
+        // A layer that is not much larger than the window is drawn whole, so scrolling reuses it.
+        const float budget = 4.0f * static_cast<float>(vw) * static_cast<float>(vh);
+        GLint max_side = 0;
+        glGetIntegerv(GL_MAX_TEXTURE_SIZE, &max_side);
+        if (whole.w * whole.h * scale * scale <= budget &&
+            std::max(whole.w, whole.h) * scale + 2.0f <= static_cast<float>(max_side)) {
+            visible = whole;
+        } else {
+            const float block = 256.0f / scale;
+            const float x0 = std::floor(visible.x / block) * block, y0 = std::floor(visible.y / block) * block;
+            visible = rect_intersect(whole, {x0, y0, std::ceil((visible.x + visible.w) / block) * block - x0,
+                                             std::ceil((visible.y + visible.h) / block) * block - y0});
+            if (visible.empty()) return nullptr;
+        }
+        uint64_t key = 14695981039346656037ULL;
+        // Opacity and blending apply when the texture is drawn and are left out of the key.
+        DrawCmd head = DisplayList::push_layer_cmd(std::make_shared<LayerParams>(
+            LayerParams{1.0f, BlendMode::Normal, cmds[push].layer->filters}));
+        head.rect = visible;
+        head.blur = scale;
+        head.radius = scale;
+        key = hash_draw_cmd(key, head);
+        for (size_t i = push + 1; i < g.end; ++i) key = hash_draw_cmd(key, cmds[i]);
+        auto it = layer_tex.find(key);
+        if (it == layer_tex.end()) {
+            LayerBitmap bm;
+            if (!SoftwareRenderer::render_layer(cmds, index, push, fonts, scale, visible, bm)) return nullptr;
+            const size_t bytes = bm.rgba.size();
+            while (!layer_tex.empty() && layer_tex_bytes + bytes > kMaxLayerTexBytes) {
+                auto victim = layer_tex.begin();
+                for (auto lt = layer_tex.begin(); lt != layer_tex.end(); ++lt)
+                    if (lt->second.last_used < victim->second.last_used) victim = lt;
+                drop_layer_tex(victim);
+            }
+            LayerTex e;
+            e.x = bm.x; e.y = bm.y; e.w = bm.w; e.h = bm.h;
+            glGenTextures(1, &e.tex);
+            glBindTexture(GL_TEXTURE_2D, e.tex);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, kClampToEdge);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, kClampToEdge);
+            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, e.w, e.h, 0, GL_RGBA, GL_UNSIGNED_BYTE, bm.rgba.data());
+            if (gpu_accel.available()) gpu_accel.invalidate_tex0();
+            layer_tex_bytes += bytes;
+            it = layer_tex.emplace(key, e).first;
+        }
+        it->second.last_used = frame_tick;
+        return &it->second;
+    }
+
+    std::unordered_map<uint64_t, LayerTex>::iterator
+    drop_layer_tex(std::unordered_map<uint64_t, LayerTex>::iterator it) {
+        glDeleteTextures(1, &it->second.tex);
+        if (gpu_accel.available()) gpu_accel.invalidate_tex0();
+        layer_tex_bytes -= static_cast<size_t>(it->second.w) * static_cast<size_t>(it->second.h) * 4u;
+        return layer_tex.erase(it);
+    }
+
+    // Frees layers that were not drawn for a while, such as the steps of an animation.
+    void expire_layer_tex() {
+        constexpr uint64_t kKeepFrames = 30;
+        for (auto it = layer_tex.begin(); it != layer_tex.end();)
+            it = it->second.last_used + kKeepFrames < frame_tick ? drop_layer_tex(it) : std::next(it);
+    }
+
     static constexpr size_t kMaxPolyCache = 64;
     struct PolyTriCacheEntry {
         std::vector<std::pair<float, float>> poly;
@@ -738,6 +824,7 @@ struct GlRenderer::Impl {
     }
 
     void clear_filtered_textures() {
+        while (!layer_tex.empty()) drop_layer_tex(layer_tex.begin());
         for (auto& kv : filtered_tex) {
             if (kv.second.tex != 0) glDeleteTextures(1, &kv.second.tex);
         }
@@ -749,6 +836,7 @@ struct GlRenderer::Impl {
     }
 
     void reclaim_retired_textures(TileCache* cache = nullptr) {
+        expire_layer_tex();
         std::vector<uint32_t> retired;
         drain_retired_gl_textures(retired);
         if (cache) cache->take_retired_gl_textures(retired);
@@ -1281,8 +1369,56 @@ struct GlRenderer::Impl {
             }
         };
 
-        for (const auto& cmd : cmds) {
+        const bool has_layers = std::any_of(cmds.begin(), cmds.end(), [](const DrawCmd& c) { return c.op == DrawOp::PushLayer; });
+        const DisplayIndex index = has_layers ? DisplayIndex(cmds) : DisplayIndex();
+        for (size_t ci = 0; ci < cmds.size(); ++ci) {
+            const DrawCmd& cmd = cmds[ci];
             switch (cmd.op) {
+            case DrawOp::PopLayer:
+                break;
+            case DrawOp::PushLayer: {
+                const GroupInfo& g = *index.group_at(ci);
+                const Rect& clip = clips.back();
+                const size_t push = ci;
+                ci = g.end;
+                if (clip.empty() || g.content.empty() || !cmd.layer || cmd.layer->opacity <= 0.0f) break;
+                // Resolution of the texture: the largest stretch of the transform in effect.
+                const float* m = eff_xform;
+                const float scale = std::max(std::hypot(m[0], m[1]), std::hypot(m[2], m[3]));
+                const float det = m[0] * m[3] - m[1] * m[2];
+                if (!(scale > 1e-4f) || !(std::fabs(det) > 1e-9f)) break;
+                const float inv[6] = {m[3] / det, -m[1] / det, -m[2] / det, m[0] / det,
+                                      (m[2] * m[5] - m[3] * m[4]) / det, (m[1] * m[4] - m[0] * m[5]) / det};
+                Rect visible = rect_transform(inv, clip);
+                visible.y -= shift_y;
+                const LayerTex* lt = ensure_layer_tex(cmds, index, push, fonts, scale, visible, vw, vh);
+                if (!lt) break;
+                const float is = 1.0f / scale;
+                Rect r{static_cast<float>(lt->x) * is, static_cast<float>(lt->y) * is + shift_y,
+                       static_cast<float>(lt->w) * is, static_cast<float>(lt->h) * is};
+                const bool aligned = std::fabs(m[1]) < 1e-6f && std::fabs(m[2]) < 1e-6f && m[0] > 0.0f &&
+                                     std::fabs(m[0] - m[3]) < 1e-6f * scale;
+                if (aligned) { // one texel per pixel
+                    r = {std::round(r.x * scale + m[4]), std::round(r.y * scale + m[5]),
+                         static_cast<float>(lt->w), static_cast<float>(lt->h)};
+                }
+                if (use_gpu) {
+                    if (aligned) { gpu_accel.flush(); gpu_accel.clear_transform(); }
+                    if (cmd.layer->blend == BlendMode::Normal ||
+                        !gpu_accel.draw_blended_quad(lt->tex, r, cmd.layer->opacity, cmd.layer->blend)) {
+                        gpu_accel.draw_textured_quad(lt->tex, r, 0.0f, 0.0f, 1.0f, 1.0f, Color::white(), cmd.layer->opacity);
+                    }
+                    gpu_accel.flush();
+                } else {
+                    if (aligned) { batch.flush(); batch.clear_transform(); }
+                    batch.set_tex(lt->tex);
+                    batch.push_quad(r.x, r.y, r.x + r.w, r.y + r.h, 0.0f, 0.0f, 1.0f, 1.0f, 255, 255, 255,
+                                    clamp_u8(255.0f * cmd.layer->opacity));
+                    batch.flush();
+                }
+                if (aligned) sync_xform();
+                break;
+            }
             case DrawOp::PushTransform: {
                 std::array<float, 6> next;
                 if (doc_xforms.empty()) {

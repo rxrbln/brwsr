@@ -7582,7 +7582,9 @@ void test_wave2_webfonts_and_layout() {
         auto doc = brwsr::parse_html("<img id='im' src='b.png' style='width:4px;height:4px;filter:invert(50%)'>");
         auto styles = brwsr::compute_styles(*doc, {}, 100, 100);
         const auto* im = doc->get_element_by_id("im");
-        CHECK(im && std::fabs(styles[im].filter_invert - 0.5f) < 0.01f);
+        CHECK(im && styles[im].filters && styles[im].filters->size() == 1 &&
+              (*styles[im].filters)[0].kind == brwsr::FilterOp::Kind::Invert &&
+              std::fabs((*styles[im].filters)[0].amount - 0.5f) < 0.01f);
         auto img = std::make_shared<brwsr::Image>();
         img->width = 4; img->height = 4;
         img->rgba.assign(4 * 4 * 4, 0);

@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "gfx/display_index.h"
+#include "gfx/layer_ops.h"
 #include "gfx/shape_math.h"
 
 #include <algorithm>
@@ -55,6 +56,8 @@ Rect cmd_ink_bounds(const DrawCmd& cmd) {
     case DrawOp::PopClip:
     case DrawOp::PushTransform:
     case DrawOp::PopTransform:
+    case DrawOp::PushLayer:
+    case DrawOp::PopLayer:
         break;
     }
     return {};
@@ -84,8 +87,12 @@ void DisplayIndex::build(const std::vector<DrawCmd>& cmds) {
         clips.resize(clip_base);
         clip_base = o.clip_base;
         if (open.empty()) return;
-        const float* m = cmds[g.start].transform;
+        const float* m = cmds[g.start].transform; // identity for layers
         Rect r = rect_transform(m, g.content);
+        if (cmds[g.start].layer && !r.empty()) {
+            const float o = filter_outset(cmds[g.start].layer->filters);
+            r = {r.x - o, r.y - o, r.w + o * 2.0f, r.h + o * 2.0f};
+        }
         if (clips.size() > clip_base) r = rect_intersect(r, clips.back());
         GroupInfo& parent = _groups[open.back().group];
         parent.content = rect_union(parent.content, r);
@@ -96,7 +103,7 @@ void DisplayIndex::build(const std::vector<DrawCmd>& cmds) {
 
     for (size_t i = 0; i < cmds.size(); ++i) {
         const DrawCmd& cmd = cmds[i];
-        if (cmd.op == DrawOp::PushTransform) {
+        if (cmd.op == DrawOp::PushTransform || cmd.op == DrawOp::PushLayer) {
             open.push_back({_groups.size(), clip_base});
             clip_base = clips.size();
             _groups.push_back({i, cmds.size(), {}, 0.0f, 0.0f});
@@ -105,6 +112,7 @@ void DisplayIndex::build(const std::vector<DrawCmd>& cmds) {
         if (open.empty()) continue;
         switch (cmd.op) {
         case DrawOp::PopTransform:
+        case DrawOp::PopLayer:
             close(i);
             break;
         case DrawOp::PushClip:

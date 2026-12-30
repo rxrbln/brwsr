@@ -40,6 +40,9 @@ struct SurfaceTile {
     bool     gl_dirty = true;       // needs GPU texture upload
 };
 
+// Continues hash `h` with everything about a command that affects its pixels.
+uint64_t hash_draw_cmd(uint64_t h, const DrawCmd& cmd);
+
 class TileCache {
 public:
     static constexpr int kTileHeight = 512;

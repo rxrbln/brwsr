@@ -942,6 +942,71 @@ std::string make_tex_composite_fs(ShaderDialect d) {
     return s;
 }
 
+// Texture blended with a copy of the framebuffer (Compositing 1); u_mode is a BlendMode
+std::string make_blend_fs(ShaderDialect d) {
+    std::string s = fs_header(d);
+    s += kw_fs_in(d); s += " vec2 v_uv;\n";
+    s += "uniform sampler2D u_tex;\n"
+         "uniform sampler2D u_backdrop;\n"
+         "uniform vec4  u_region;\n" // origin of the copy in window pixels, 1 / texture size
+         "uniform int   u_mode;\n"
+         "uniform float u_opacity;\n"
+         "float lum(vec3 c) { return dot(c, vec3(0.3, 0.59, 0.11)); }\n"
+         "float sat(vec3 c) { return max(c.r, max(c.g, c.b)) - min(c.r, min(c.g, c.b)); }\n"
+         "vec3 set_lum(vec3 c, float l) {\n"
+         "    c += vec3(l - lum(c));\n"
+         "    float n = min(c.r, min(c.g, c.b));\n"
+         "    float x = max(c.r, max(c.g, c.b));\n"
+         "    if (n < 0.0 && l > n) c = vec3(l) + (c - vec3(l)) * l / (l - n);\n"
+         "    if (x > 1.0 && x > l) c = vec3(l) + (c - vec3(l)) * (1.0 - l) / (x - l);\n"
+         "    return c;\n"
+         "}\n"
+         "vec3 set_sat(vec3 c, float s) {\n"
+         "    float d = sat(c);\n"
+         "    return d > 0.0 ? (c - vec3(min(c.r, min(c.g, c.b)))) * s / d : vec3(0.0);\n"
+         "}\n"
+         "float hard_light(float b, float s) {\n"
+         "    return s <= 0.5 ? b * 2.0 * s : b + (2.0 * s - 1.0) - b * (2.0 * s - 1.0);\n"
+         "}\n"
+         "float channel(float b, float s) {\n"
+         "    if (u_mode == 1) return b * s;\n"
+         "    if (u_mode == 2) return b + s - b * s;\n"
+         "    if (u_mode == 3) return hard_light(s, b);\n"
+         "    if (u_mode == 4) return min(b, s);\n"
+         "    if (u_mode == 5) return max(b, s);\n"
+         "    if (u_mode == 6) return b <= 0.0 ? 0.0 : (s >= 1.0 ? 1.0 : min(1.0, b / (1.0 - s)));\n"
+         "    if (u_mode == 7) return b >= 1.0 ? 1.0 : (s <= 0.0 ? 0.0 : 1.0 - min(1.0, (1.0 - b) / s));\n"
+         "    if (u_mode == 8) return hard_light(b, s);\n"
+         "    if (u_mode == 9) {\n"
+         "        if (s <= 0.5) return b - (1.0 - 2.0 * s) * b * (1.0 - b);\n"
+         "        float d = b <= 0.25 ? ((16.0 * b - 12.0) * b + 4.0) * b : sqrt(b);\n"
+         "        return b + (2.0 * s - 1.0) * (d - b);\n"
+         "    }\n"
+         "    if (u_mode == 10) return abs(b - s);\n"
+         "    if (u_mode == 11) return b + s - 2.0 * b * s;\n"
+         "    return s;\n"
+         "}\n"
+         "void main() {\n"
+         "    vec4 src = "; s += kw_tex2d(d); s += "(u_tex, v_uv) * u_opacity;\n"
+         "    vec4 dst = "; s += kw_tex2d(d); s += "(u_backdrop, (gl_FragCoord.xy - u_region.xy) * u_region.zw);\n"
+         "    if (u_mode == 16) {\n"
+         "        "; s += kw_fout(d); s += " = min(src + dst, vec4(1.0));\n"
+         "        return;\n"
+         "    }\n"
+         "    vec3 cs = src.a > 0.0 ? min(src.rgb / src.a, vec3(1.0)) : vec3(0.0);\n"
+         "    vec3 cb = dst.a > 0.0 ? min(dst.rgb / dst.a, vec3(1.0)) : vec3(0.0);\n"
+         "    vec3 o;\n"
+         "    if (u_mode == 12) o = set_lum(set_sat(cs, sat(cb)), lum(cb));\n"
+         "    else if (u_mode == 13) o = set_lum(set_sat(cb, sat(cs)), lum(cb));\n"
+         "    else if (u_mode == 14) o = set_lum(cs, lum(cb));\n"
+         "    else if (u_mode == 15) o = set_lum(cb, lum(cs));\n"
+         "    else o = vec3(channel(cb.r, cs.r), channel(cb.g, cs.g), channel(cb.b, cs.b));\n"
+         "    vec3 rgb = src.rgb * (1.0 - dst.a) + dst.rgb * (1.0 - src.a) + src.a * dst.a * o;\n"
+         "    "; s += kw_fout(d); s += " = vec4(rgb, src.a + dst.a - src.a * dst.a);\n"
+         "}\n";
+    return s;
+}
+
 // 5a. Two-Pass Separable Gaussian Blur Fragment Shader (9 bilinear-merged taps)
 std::string make_blur_fs(ShaderDialect d) {
     std::string s = fs_header(d);
@@ -1280,6 +1345,12 @@ struct TexCompProgLocs {
     GLint  half_size = -1, radii = -1, has_radii = -1, opacity = -1;
 };
 
+struct BlendProgLocs {
+    GLuint prog = 0;
+    GLint  mvp = -1, quad_rect = -1, uv_rect = -1;
+    GLint  tex = -1, backdrop = -1, region = -1, mode = -1, opacity = -1;
+};
+
 struct BlurFragProgLocs {
     GLuint prog = 0;
     GLint  mvp = -1, quad_rect = -1, uv_rect = -1, box_origin = -1, box_center = -1;
@@ -1334,11 +1405,13 @@ struct GlGpuAccel::Impl {
     SdfProgLocs      p_sdf;
     GradProgLocs     p_grad;
     TexCompProgLocs  p_comp;
+    BlendProgLocs    p_blend;
     BlurFragProgLocs p_blur_f;
     BlurCompProgLocs p_blur_c;
     YuvProgLocs      p_yuv;
     bool             grad_attempted = false;
     bool             comp_attempted = false;
+    bool             blend_attempted = false;
     bool             blur_f_attempted = false;
     bool             blur_c_attempted = false;
     bool             yuv_attempted = false;
@@ -1639,6 +1712,24 @@ struct GlGpuAccel::Impl {
         return true;
     }
 
+    bool ensure_blend_program() {
+        if (p_blend.prog) return true;
+        if (blend_attempted) return false;
+        blend_attempted = true;
+        const char* quad_attribs[1] = {"a_unit"};
+        p_blend.prog = link_graphics_program(cached_qvs, make_blend_fs(dialect), quad_attribs, 1);
+        if (!p_blend.prog) return false;
+        p_blend.mvp       = gl.GetUniformLocation(p_blend.prog, "u_mvp");
+        p_blend.quad_rect = gl.GetUniformLocation(p_blend.prog, "u_quad_rect");
+        p_blend.uv_rect   = gl.GetUniformLocation(p_blend.prog, "u_uv_rect");
+        p_blend.tex       = gl.GetUniformLocation(p_blend.prog, "u_tex");
+        p_blend.backdrop  = gl.GetUniformLocation(p_blend.prog, "u_backdrop");
+        p_blend.region    = gl.GetUniformLocation(p_blend.prog, "u_region");
+        p_blend.mode      = gl.GetUniformLocation(p_blend.prog, "u_mode");
+        p_blend.opacity   = gl.GetUniformLocation(p_blend.prog, "u_opacity");
+        return true;
+    }
+
     bool ensure_blur_programs() {
         if (compute_supported && !blur_c_attempted) {
             blur_c_attempted = true;
@@ -1710,11 +1801,13 @@ struct GlGpuAccel::Impl {
         del(p_sdf.prog);
         del(p_grad.prog);
         del(p_comp.prog);
+        del(p_blend.prog);
         del(p_blur_f.prog);
         del(p_blur_c.prog);
         del(p_yuv.prog);
         grad_attempted = false;
         comp_attempted = false;
+        blend_attempted = false;
         blur_f_attempted = false;
         blur_c_attempted = false;
         yuv_attempted = false;
@@ -3071,6 +3164,48 @@ bool GlGpuAccel::draw_backdrop_blur(Rect r, float blur_radius_px, CornerRadii ra
 // ----------------------------------------------------------------------------
 // 6. Zero-Readback GPU WebGL / Canvas / External Texture Layer Compositor
 // ----------------------------------------------------------------------------
+
+bool GlGpuAccel::draw_blended_quad(uint32_t tex_id, Rect r, float opacity, BlendMode mode) {
+#if defined(BRWSR_HAS_GL) || defined(BRWSR_KRNL)
+    if (!_impl->ready || !tex_id || r.empty() || !_impl->gl.ActiveTexture) return false;
+    Impl::AutoScope scope(_impl.get());
+    if (!_impl->ensure_blend_program()) return false;
+    _impl->flush_batch();
+    const int vw = _impl->vp_w, vh = _impl->vp_h;
+    // The whole window is copied, because the quad may be transformed.
+    if (!_impl->ensure_capture_tex(vw, vh)) return false;
+    _impl->bind_tex0(_impl->capture_tex);
+    glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 0, 0, vw, vh);
+
+    const auto& gl = _impl->gl;
+    const auto& p = _impl->p_blend;
+    gl.ActiveTexture(kGlTexture0 + 1);
+    glBindTexture(GL_TEXTURE_2D, _impl->capture_tex);
+    gl.ActiveTexture(kGlTexture0);
+    _impl->bind_tex0(static_cast<GLuint>(tex_id));
+    _impl->use_program(p.prog);
+    gl.UniformMatrix4fv(p.mvp, 1, GL_FALSE, _impl->mvp_mat);
+    gl.Uniform4f(p.quad_rect, r.x, r.y, r.w, r.h);
+    gl.Uniform4f(p.uv_rect, 0.0f, 0.0f, 1.0f, 1.0f);
+    gl.Uniform1i(p.tex, 0);
+    gl.Uniform1i(p.backdrop, 1);
+    gl.Uniform4f(p.region, 0.0f, 0.0f, 1.0f / static_cast<float>(_impl->capture_alloc_w),
+                 1.0f / static_cast<float>(_impl->capture_alloc_h));
+    gl.Uniform1i(p.mode, static_cast<int>(mode));
+    gl.Uniform1f(p.opacity, std::clamp(opacity, 0.0f, 1.0f));
+    glDisable(GL_BLEND); // the shader already includes the backdrop
+    _impl->draw_unit_quad();
+    glEnable(GL_BLEND);
+    gl.ActiveTexture(kGlTexture0 + 1);
+    glBindTexture(GL_TEXTURE_2D, 0);
+    gl.ActiveTexture(kGlTexture0);
+    return true;
+#else
+    (void)tex_id; (void)r; (void)opacity; (void)mode;
+    return false;
+#endif
+}
+
 
 bool GlGpuAccel::draw_gpu_texture_quad(const GpuTextureQuadParams& params) {
 #if defined(BRWSR_HAS_GL) || defined(BRWSR_KRNL)

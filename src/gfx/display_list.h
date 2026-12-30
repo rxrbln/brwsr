@@ -36,6 +36,8 @@ enum class DrawOp : uint8_t {
     PopClip,
     PushTransform,
     PopTransform,
+    PushLayer,
+    PopLayer,
 };
 
 // Independent 4-corner radii in CSS pixel order: top-left, top-right, bottom-right, bottom-left.
@@ -91,6 +93,13 @@ struct ClipGeo {
     bool even_odd = false;
 };
 
+// Effects applied to the content between PushLayer and PopLayer as a whole.
+struct LayerParams {
+    float      opacity = 1.0f;
+    BlendMode  blend = BlendMode::Normal;
+    FilterList filters; // run before opacity and blending
+};
+
 struct DrawCmd {
     DrawOp op = DrawOp::FillRect;
     Rect   rect;
@@ -130,6 +139,9 @@ struct DrawCmd {
 
     // Optional geometric clip shape for PushClip (circle, ellipse, polygon)
     std::shared_ptr<const ClipGeo> clip_geo;
+
+    // Effects for DrawOp::PushLayer
+    std::shared_ptr<const LayerParams> layer;
 
     // Optional analytical gradient payload for DrawOp::Gradient
     std::shared_ptr<const GpuGradientParams> gradient;
@@ -209,6 +221,17 @@ struct DisplayList {
     static void pop_transform_into(std::vector<DrawCmd>& dst) {
         DrawCmd cmd;
         cmd.op = DrawOp::PopTransform;
+        dst.push_back(std::move(cmd));
+    }
+    static DrawCmd push_layer_cmd(std::shared_ptr<const LayerParams> params) {
+        DrawCmd cmd;
+        cmd.op = DrawOp::PushLayer;
+        cmd.layer = std::move(params);
+        return cmd;
+    }
+    static void pop_layer_into(std::vector<DrawCmd>& dst) {
+        DrawCmd cmd;
+        cmd.op = DrawOp::PopLayer;
         dst.push_back(std::move(cmd));
     }
 };

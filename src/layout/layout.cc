@@ -1950,7 +1950,9 @@ struct LayoutCtx {
             tb->style.z_index = 0;
             tb->style.z_index_auto = true;
             tb->style.opacity = 1.0f;
-            tb->style.filter_invert = 0.0f;
+            tb->style.filters.reset();
+            tb->style.backdrop_blur = 0.0f;
+            tb->style.mix_blend_mode = BlendMode::Normal;
             tb->style.overflow = Overflow::Visible;
             tb->style.overflow_x = Overflow::Visible;
             tb->style.overflow_y = Overflow::Visible;
