@@ -110,6 +110,9 @@ public:
     bool has_compute() const;
     int  glsl_version() const;
     const char* last_error() const;
+    bool has_mipmaps() const;
+    // Builds the mip levels of the texture bound to GL_TEXTURE_2D.
+    void generate_mipmap();
 
     // Frame & state management (saves GL state on begin_frame when save_restore_state is true,
     // restores cleanly on end_frame; pass save_restore_state=false when caller manages its own GL
@@ -126,6 +129,7 @@ public:
     // 2. Streaming VBO Quad/Batch Renderer
     void draw_solid_quad(Rect r, Color c, float opacity = 1.0f);
     void draw_solid_triangles(const float* xy, size_t vert_count, Color c, float opacity = 1.0f);
+    // The texture holds premultiplied colours.
     void draw_textured_quad(uint32_t tex_id, Rect r,
                             float u0, float v0, float u1, float v1,
                             Color tint = Color::white(), float opacity = 1.0f);

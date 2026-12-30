@@ -321,6 +321,7 @@ struct GlProcs {
 
     using FnActiveTexture            = void   (APIENTRY*)(GLenum);
     using FnBlendFuncSeparate        = void   (APIENTRY*)(GLenum, GLenum, GLenum, GLenum);
+    using FnGenerateMipmap           = void   (APIENTRY*)(GLenum);
     using FnGetStringi               = const GLubyte* (APIENTRY*)(GLenum, GLuint);
 
     // GL 4.3 Compute Shader optional entry points
@@ -380,6 +381,7 @@ struct GlProcs {
     FnActiveTexture            ActiveTexture = nullptr;
     FnBlendFuncSeparate        BlendFuncSeparate = nullptr;
     FnGetStringi               GetStringi = nullptr;
+    FnGenerateMipmap           GenerateMipmap = nullptr;
 
     FnDispatchCompute          DispatchCompute = nullptr;
     FnBindImageTexture         BindImageTexture = nullptr;
@@ -559,6 +561,7 @@ struct GlProcs {
         load(ActiveTexture,            "glActiveTexture");
         load(BlendFuncSeparate,        "glBlendFuncSeparate");
         load(GetStringi,               "glGetStringi");
+        load(GenerateMipmap,           "glGenerateMipmap");
 
         load(DispatchCompute,          "glDispatchCompute");
         load(BindImageTexture,         "glBindImageTexture");
@@ -697,13 +700,13 @@ std::string make_batch_fs(ShaderDialect d) {
     s += kw_fs_in(d); s += " vec2 v_uv;\n";
     s += kw_fs_in(d); s += " vec4 v_color;\n";
     s += "uniform sampler2D u_tex;\n"
-         "uniform int u_mode;\n" // 0=solid, 1=rgba tex, 2=single-channel alpha glyph
+         "uniform int u_mode;\n" // 0=solid, 1=premultiplied rgba tex, 2=single-channel alpha glyph
          "void main() {\n"
-         "    vec4 c = v_color;\n"
+         "    vec4 c = vec4(v_color.rgb * v_color.a, v_color.a);\n"
          "    if (u_mode == 1) {\n"
          "        c *= "; s += kw_tex2d(d); s += "(u_tex, v_uv);\n"
          "    } else if (u_mode == 2) {\n"
-         "        c.a *= "; s += kw_tex2d(d); s += "(u_tex, v_uv).r;\n"
+         "        c *= "; s += kw_tex2d(d); s += "(u_tex, v_uv).r;\n"
          "    }\n"
          "    "; s += kw_fout(d); s += " = c;\n"
          "}\n";
@@ -839,7 +842,7 @@ std::string make_sdf_fs(ShaderDialect d) {
          "        }\n"
          "        out_col = vec4(u_color_t.rgb, u_color_t.a * sh_alpha * u_opacity);\n"
          "    }\n"
-         "    "; s += kw_fout(d); s += " = out_col;\n"
+         "    "; s += kw_fout(d); s += " = vec4(out_col.rgb * out_col.a, out_col.a);\n"
          "}\n";
     return s;
 }
@@ -900,7 +903,7 @@ std::string make_gradient_fs(ShaderDialect d) {
          "        cov = 1.0 - smoothstep(-0.5 * aa, 0.5 * aa, sd);\n"
          "    }\n"
          "    col.a *= cov * u_opacity;\n"
-         "    "; s += kw_fout(d); s += " = col;\n"
+         "    "; s += kw_fout(d); s += " = vec4(col.rgb * col.a, col.a);\n"
          "}\n";
     return s;
 }
@@ -936,7 +939,7 @@ std::string make_tex_composite_fs(ShaderDialect d) {
          "        cov = 1.0 - smoothstep(-0.5 * aa, 0.5 * aa, sd);\n"
          "    }\n"
          "    col.a *= cov * u_opacity;\n"
-         "    "; s += kw_fout(d); s += " = col;\n"
+         "    "; s += kw_fout(d); s += " = vec4(col.rgb * col.a, col.a);\n"
          "}\n";
     return s;
 }
@@ -1037,7 +1040,7 @@ std::string make_yuv_fs(ShaderDialect d) {
          "        float aa = max(fwidth(sd), 0.5);\n"
          "        cov = 1.0 - smoothstep(-0.5 * aa, 0.5 * aa, sd);\n"
          "    }\n"
-         "    "; s += kw_fout(d); s += " = vec4(rgb, cov * u_opacity);\n"
+         "    "; s += kw_fout(d); s += " = vec4(rgb, 1.0) * (cov * u_opacity);\n"
          "}\n";
     return s;
 }
@@ -1436,10 +1439,10 @@ struct GlGpuAccel::Impl {
                 glDisable(GL_CULL_FACE);
                 glEnable(GL_BLEND);
                 if (self->gl.BlendFuncSeparate) {
-                    self->gl.BlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA,
+                    self->gl.BlendFuncSeparate(GL_ONE, GL_ONE_MINUS_SRC_ALPHA,
                                                GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
                 } else {
-                    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+                    glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
                 }
                 active = true;
             }
@@ -2440,6 +2443,20 @@ int GlGpuAccel::glsl_version() const {
 #endif
 }
 
+bool GlGpuAccel::has_mipmaps() const {
+#if defined(BRWSR_HAS_GL) || defined(BRWSR_KRNL)
+    return _impl->ready && _impl->gl.GenerateMipmap != nullptr;
+#else
+    return false;
+#endif
+}
+
+void GlGpuAccel::generate_mipmap() {
+#if defined(BRWSR_HAS_GL) || defined(BRWSR_KRNL)
+    if (has_mipmaps()) _impl->gl.GenerateMipmap(GL_TEXTURE_2D);
+#endif
+}
+
 const char* GlGpuAccel::last_error() const {
     return _impl->error.c_str();
 }
@@ -2468,10 +2485,10 @@ void GlGpuAccel::begin_frame(int viewport_w, int viewport_h, bool save_restore_s
     glDisable(GL_CULL_FACE);
     glEnable(GL_BLEND);
     if (_impl->gl.BlendFuncSeparate) {
-        _impl->gl.BlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA,
+        _impl->gl.BlendFuncSeparate(GL_ONE, GL_ONE_MINUS_SRC_ALPHA,
                                     GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
     } else {
-        glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+        glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
     }
 #else
     (void)viewport_w; (void)viewport_h; (void)save_restore_state;

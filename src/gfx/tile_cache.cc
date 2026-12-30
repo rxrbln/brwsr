@@ -224,7 +224,7 @@ uint64_t TileCache::compute_band_hash(const DisplayList& dl, int tile_index, int
                 ++culled_clip_depth;
                 continue;
             }
-            if (xform_depth == 0 && (cmd.rect.y + cmd.rect.h <= y0_css || cmd.rect.y >= y1_css)) {
+            if (xform_depth == 0 && (cmd.rect.y + cmd.rect.h + 1.0f <= y0_css || cmd.rect.y - 1.0f >= y1_css)) {
                 culled_clip_depth = 1;
                 continue;
             }
@@ -336,7 +336,9 @@ uint64_t TileCache::compute_band_hash(const DisplayList& dl, int tile_index, int
             if (!cmd.text.empty()) fnv_mix_bytes(h, cmd.text.data(), cmd.text.size());
             break;
         case DrawOp::Image:
-            fnv_mix_u32(h, static_cast<uint32_t>(cmd.object_fit));
+            fnv_mix_u32(h, static_cast<uint32_t>(cmd.object_fit) | (cmd.repeat_x ? 0x100u : 0u) |
+                           (cmd.repeat_y ? 0x200u : 0u));
+            fnv_mix_rect(h, cmd.tile);
             fnv_mix_float(h, cmd.filter_invert);
             fnv_mix_float(h, cmd.filter_brightness);
             fnv_mix_float(h, cmd.filter_grayscale);

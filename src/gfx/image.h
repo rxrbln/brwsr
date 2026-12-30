@@ -50,6 +50,7 @@ struct Image {
     double   anim_elapsed_ms = 0.0;
     std::atomic<uint64_t> anim_version{0}; // incremented whenever active frame or canvas content changes
     uint64_t gl_tex_version = 0;    // tracks GPU texture sync for glTexSubImage2D
+    uint64_t gl_mip_version = 0;    // gl_tex_version + 1 for which the mip levels were built
     bool     svg_ratio_only = false; // true when decoded from SVG with viewBox only (no intrinsic width/height attrs)
     std::shared_ptr<const DeferredSvgSpec> deferred_svg; // optional lazy on-demand SVG rasterization spec
 

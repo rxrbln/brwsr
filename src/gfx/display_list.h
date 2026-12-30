@@ -123,6 +123,10 @@ struct DrawCmd {
     float     filter_invert = 0.0f;
     float     filter_brightness = 1.0f;
     float     filter_grayscale = 0.0f;
+    // Tiled images: `rect` is the painted area and `tile` one image cell, repeated along these axes.
+    Rect      tile;
+    bool      repeat_x = false;
+    bool      repeat_y = false;
 
     // Optional geometric clip shape for PushClip (circle, ellipse, polygon)
     std::shared_ptr<const ClipGeo> clip_geo;

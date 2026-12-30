@@ -613,23 +613,18 @@ void paint_box_self(const LayoutBox& box, std::vector<DrawCmd>& out, float op, b
                         bool ry = (st.bg_repeat == BgRepeat::Repeat || st.bg_repeat == BgRepeat::RepeatY);
                         float sx = rx ? (px - std::ceil(px / iw) * iw) : px;
                         float sy = ry ? (py - std::ceil(py / ih) * ih) : py;
-                        int count = 0;
-                        for (float y = sy; y < bb.h && count < 64; y += ih) {
-                            for (float x = sx; x < bb.w && count < 64; x += iw) {
-                                DrawCmd cmd;
-                                cmd.op = DrawOp::Image;
-                                cmd.rect = {bb.x + x, bb.y + y, iw, ih};
-                                cmd.image = box.bg_image;
-                                cmd.opacity = op;
-                                cmd.filter_invert = st.filter_invert;
-                                cmd.filter_brightness = st.filter_brightness;
-                                cmd.filter_grayscale = st.filter_grayscale;
-                                out.push_back(std::move(cmd));
-                                ++count;
-                                if (!rx) break;
-                            }
-                            if (!ry) break;
-                        }
+                        DrawCmd cmd;
+                        cmd.op = DrawOp::Image;
+                        cmd.tile = {bb.x + sx, bb.y + sy, iw, ih};
+                        cmd.rect = {rx ? bb.x : cmd.tile.x, ry ? bb.y : cmd.tile.y, rx ? bb.w : iw, ry ? bb.h : ih};
+                        cmd.repeat_x = rx;
+                        cmd.repeat_y = ry;
+                        cmd.image = box.bg_image;
+                        cmd.opacity = op;
+                        cmd.filter_invert = st.filter_invert;
+                        cmd.filter_brightness = st.filter_brightness;
+                        cmd.filter_grayscale = st.filter_grayscale;
+                        out.push_back(std::move(cmd));
                     }
                     DisplayList::pop_clip_into(out);
                 }

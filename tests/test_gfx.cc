@@ -4,12 +4,25 @@
 
 #include "browser/browser.h"
 #include "gfx/canvas.h"
+#include "gfx/gl_renderer.h"
 #include "gfx/image.h"
 #include "gfx/sw_raster.h"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
+#include <functional>
+#include <memory>
 #include <string>
+#include <vector>
+
+#ifdef BRWSR_HAS_GL
+#include <GL/gl.h>
+#include <dlfcn.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
 
 void run_gfx_tests();
 extern int g_gfx_pass, g_gfx_fail;
@@ -60,6 +73,194 @@ struct Page {
     }
 };
 
+#ifdef BRWSR_HAS_GL
+// Makes a software OpenGL context current without a display server. EGL is loaded at run time and
+// declared here, because the krnl EGL headers come first in the include path.
+bool make_gl_context(int w, int h) {
+    setenv("__EGL_VENDOR_LIBRARY_FILENAMES", "/usr/share/glvnd/egl_vendor.d/50_mesa.json", 1);
+    setenv("EGL_PLATFORM", "surfaceless", 1);
+    setenv("LIBGL_ALWAYS_SOFTWARE", "1", 1);
+    void* lib = dlopen("libEGL.so.1", RTLD_NOW | RTLD_GLOBAL);
+    if (!lib) return false;
+    void* syms[7];
+    const char* names[7] = {"eglGetDisplay", "eglInitialize", "eglBindAPI", "eglChooseConfig",
+                            "eglCreatePbufferSurface", "eglCreateContext", "eglMakeCurrent"};
+    for (int i = 0; i < 7; ++i) if (!(syms[i] = dlsym(lib, names[i]))) return false;
+    using P = void*;
+    auto get_display = reinterpret_cast<P (*)(P)>(syms[0]);
+    auto initialize = reinterpret_cast<unsigned (*)(P, int*, int*)>(syms[1]);
+    auto bind_api = reinterpret_cast<unsigned (*)(unsigned)>(syms[2]);
+    auto choose = reinterpret_cast<unsigned (*)(P, const int*, P*, int, int*)>(syms[3]);
+    auto pbuffer = reinterpret_cast<P (*)(P, P, const int*)>(syms[4]);
+    auto context = reinterpret_cast<P (*)(P, P, P, const int*)>(syms[5]);
+    auto current = reinterpret_cast<unsigned (*)(P, P, P, P)>(syms[6]);
+    P dpy = get_display(nullptr);
+    int major = 0, minor = 0, n = 0;
+    if (!dpy || !initialize(dpy, &major, &minor) || !bind_api(0x30A2 /* EGL_OPENGL_API */)) return false;
+    const int cfg_attr[] = {0x3033, 0x0001, 0x3040, 0x0008, // pbuffer surface, desktop GL
+                            0x3024, 8, 0x3021, 8, 0x3026, 8, 0x3038}; // red, alpha and stencil bits
+    P cfg = nullptr;
+    if (!choose(dpy, cfg_attr, &cfg, 1, &n) || n < 1) return false;
+    const int size[] = {0x3057, w, 0x3056, h, 0x3038};
+    P surface = pbuffer(dpy, cfg, size);
+    P ctx = context(dpy, cfg, nullptr, nullptr);
+    return surface && ctx && current(dpy, surface, surface, ctx);
+}
+#endif
+
+constexpr int kGlW = 640, kGlH = 420;
+
+// Draws the same list with both renderers.
+struct Both {
+    FontEngine fonts;
+    SoftwareRenderer sw;
+    GlRenderer gl;
+    std::vector<uint8_t> gl_px;
+
+    void draw(const DisplayList& dl) {
+        sw.resize(kGlW, kGlH);
+        sw.render(dl, fonts);
+#ifdef BRWSR_HAS_GL
+        gl.render(dl, fonts, kGlW, kGlH);
+        const size_t stride = static_cast<size_t>(kGlW) * 4u;
+        std::vector<uint8_t> up(stride * kGlH);
+        glReadPixels(0, 0, kGlW, kGlH, GL_RGBA, GL_UNSIGNED_BYTE, up.data());
+        gl_px.resize(up.size());
+        for (size_t y = 0; y < static_cast<size_t>(kGlH); ++y)
+            std::memcpy(gl_px.data() + y * stride, up.data() + (kGlH - 1 - y) * stride, stride);
+#endif
+    }
+    const uint8_t* at(const uint8_t* px, int x, int y) const { return px + (static_cast<size_t>(y) * kGlW + x) * 4u; }
+    bool is(int x, int y, int r, int g, int b, int tol = 3) const {
+        const bool a = near_px(at(sw.pixels(), x, y), r, g, b, tol, "software", x, y);
+        const bool c = near_px(at(gl_px.data(), x, y), r, g, b, tol, "gl", x, y);
+        return a && c;
+    }
+    // True if no channel in the area differs by more than `tol`.
+    bool same(int x0, int y0, int x1, int y1, int tol) const {
+        int worst = 0, wx = 0, wy = 0;
+        for (int y = y0; y < y1; ++y) {
+            for (int x = x0; x < x1; ++x) {
+                for (int k = 0; k < 3; ++k) {
+                    const int d = std::abs(at(sw.pixels(), x, y)[k] - at(gl_px.data(), x, y)[k]);
+                    if (d > worst) { worst = d; wx = x; wy = y; }
+                }
+            }
+        }
+        if (worst <= tol) return true;
+        const uint8_t* a = at(sw.pixels(), wx, wy);
+        const uint8_t* c = at(gl_px.data(), wx, wy);
+        std::fprintf(stderr, "  (%d,%d): software %d,%d,%d gl %d,%d,%d\n", wx, wy, a[0], a[1], a[2], c[0], c[1], c[2]);
+        return false;
+    }
+};
+
+// Runs `fn` with a GL context in a child process, so the context cannot affect other tests.
+// Has to be called before this process starts any thread.
+void with_gl(const std::function<void(Both&)>& fn) {
+#ifdef BRWSR_HAS_GL
+    std::fflush(nullptr);
+    int fd[2];
+    if (pipe(fd) != 0) return;
+    const pid_t pid = fork();
+    if (pid == 0) {
+        close(fd[0]);
+        alarm(300);
+        int res[3] = {0, 0, 0};
+        if (make_gl_context(kGlW, kGlH)) {
+            g_gfx_pass = g_gfx_fail = 0;
+            Both both;
+            if (both.gl.init()) {
+                fn(both);
+                res[0] = 1;
+                res[1] = g_gfx_pass;
+                res[2] = g_gfx_fail;
+            }
+        }
+        const bool sent = write(fd[1], res, sizeof(res)) == static_cast<ssize_t>(sizeof(res));
+        std::fflush(nullptr);
+        _exit(sent ? 0 : 1);
+    }
+    close(fd[1]);
+    int res[3] = {0, 0, 0};
+    const bool got = pid > 0 && read(fd[0], res, sizeof(res)) == static_cast<ssize_t>(sizeof(res));
+    close(fd[0]);
+    int status = 0;
+    if (pid > 0) waitpid(pid, &status, 0);
+    CHECK(got && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    if (got && !res[0]) std::printf("SKIP: GL comparison tests, no EGL software context available\n");
+    g_gfx_pass += res[1];
+    g_gfx_fail += res[2];
+#else
+    (void)fn;
+    std::printf("SKIP: GL comparison tests, built without GL\n");
+#endif
+}
+
+std::shared_ptr<Image> make_image(int w, int h, const std::function<Color(int, int)>& px) {
+    auto img = std::make_shared<Image>();
+    img->width = w;
+    img->height = h;
+    for (int y = 0; y < h; ++y) {
+        for (int x = 0; x < w; ++x) {
+            const Color c = px(x, y);
+            img->rgba.insert(img->rgba.end(), {c.r, c.g, c.b, c.a});
+        }
+    }
+    return img;
+}
+
+DrawCmd image_cmd(Rect r, std::shared_ptr<Image> img) {
+    DrawCmd cmd;
+    cmd.op = DrawOp::Image;
+    cmd.rect = r;
+    cmd.image = std::move(img);
+    return cmd;
+}
+
+void test_gl_images(Both& t) {
+    DisplayList dl;
+    dl.clear_color = Color::black();
+    // 20x20 cells of 5x5 px images: more than the 64 tiles that were drawn once.
+    const auto tile = make_image(5, 5, [](int x, int) { return x < 2 ? Color::rgb(255, 0, 0) : Color::rgb(0, 0, 255); });
+    DrawCmd c = image_cmd({10, 10, 100, 100}, tile);
+    c.tile = {8, 10, 5, 5};
+    c.repeat_x = c.repeat_y = true;
+    dl.cmds.push_back(c);
+    c.rect = {120, 10, 100, 5};
+    c.tile = {120, 10, 5, 5};
+    c.repeat_y = false;
+    dl.cmds.push_back(c);
+    // The hidden white of transparent texels must not appear when the image is enlarged.
+    const auto edge = make_image(2, 1, [](int x, int) { return x ? Color::rgba(255, 255, 255, 0) : Color::rgb(255, 0, 0); });
+    dl.cmds.push_back(image_cmd({10, 150, 64, 20}, edge));
+    // A reduced fine checkerboard is an even grey.
+    const auto checker = make_image(512, 512, [](int x, int y) { return ((x + y) & 1) ? Color::white() : Color::black(); });
+    dl.cmds.push_back(image_cmd({120, 150, 50, 50}, checker));
+    dl.cmds.push_back(image_cmd({200.4f, 150.4f, 30, 30}, tile));
+    t.draw(dl);
+    CHECK(t.is(105, 105, 0, 0, 255));
+    CHECK(t.is(108, 108, 255, 0, 0));
+    CHECK(t.is(112, 60, 0, 0, 0));
+    CHECK(t.is(216, 12, 255, 0, 0) && t.is(216, 16, 0, 0, 0));
+    CHECK(t.is(12, 160, 255, 0, 0));
+    CHECK(t.is(42, 160, 124, 0, 0, 6));
+    CHECK(t.is(140, 170, 128, 128, 128, 4));
+    CHECK(t.same(0, 0, kGlW, kGlH, 6));
+}
+
+void test_tiled_background() {
+    // 10x10 px image, painted 60 x 40 times.
+    Page p(R"HTML(<style>div{background-image:url(data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAoAAAAKCAYAAACNMs+9AAAAGUlEQVR4nGP4z8DwHx1jEfqPVXRUIe0UAgAvJ8c55JULYQAAAABJRU5ErkJggg==)}</style>
+        <div style="width:600px;height:400px"></div>
+        <div style="width:600px;height:50px;background-repeat:repeat-x"></div>
+        <div style="width:600px;height:50px;background-size:20px 20px;background-position:5px 5px"></div>)HTML");
+    CHECK(p.is(1, 1, 255, 0, 0) && p.is(7, 1, 0, 0, 255));
+    CHECK(p.is(591, 395, 255, 0, 0) && p.is(597, 395, 0, 0, 255));
+    CHECK(p.is(597, 405, 0, 0, 255) && p.is(597, 415, 255, 255, 255));
+    CHECK(p.is(589, 490, 255, 0, 0) && p.is(598, 490, 0, 0, 255));
+}
+
 void test_canvas_size() {
     Page p(R"HTML(<canvas id=w width=2560 height=20 style="display:block"></canvas>
         <canvas id=h width=10 height=5000 style="display:block"></canvas><script>
@@ -103,6 +304,8 @@ void test_put_image_data_bounds() {
 } // namespace
 
 void run_gfx_tests() {
+    with_gl(test_gl_images); // first, before anything starts threads
+    test_tiled_background();
     test_canvas_size();
     test_put_image_data_bounds();
     std::printf("gfx tests: %d passed, %d failed\n", g_gfx_pass, g_gfx_fail);

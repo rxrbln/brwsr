@@ -4,6 +4,9 @@
 
 #include "gfx/sw_raster.h"
 #include "abi/utf8.h"
+#include "gfx/image_sampler.h"
+#include "gfx/pixel_ops.h"
+#include "gfx/shape_math.h"
 #include "gfx/svg.h"
 
 #include <algorithm>
@@ -831,196 +834,66 @@ void draw_text(uint8_t* fb, int w, const IClip& clip, const std::vector<RClip>& 
         draw_fill_rect(fb, w, clip, rclips, {r.x, baseline - fm.ascent * 0.35f, span_w, 1.0f}, cmd.color, 0, cmd.opacity);
 }
 
-inline void blend_img_px(uint8_t* dst, uint8_t sr, uint8_t sg, uint8_t sb, uint8_t sa,
-                         bool has_filter, const DrawCmd& cmd) {
-    if (sa == 0) return;
-    if (!has_filter) {
-        blend_px(dst, sr, sg, sb, sa);
-        return;
+// Applies the per-image colour filters to premultiplied pixels.
+void filter_image_row(const DrawCmd& cmd, uint8_t* px, int n) {
+    for (int i = 0; i < n; ++i, px += 4) {
+        const float a = px[3];
+        if (a <= 0.0f) continue;
+        float c[3] = {static_cast<float>(px[0]), static_cast<float>(px[1]), static_cast<float>(px[2])};
+        for (float& v : c) v += (a - 2.0f * v) * cmd.filter_invert;
+        const float lum = 0.2126f * c[0] + 0.7152f * c[1] + 0.0722f * c[2];
+        for (int k = 0; k < 3; ++k) {
+            const float v = (c[k] + (lum - c[k]) * cmd.filter_grayscale) * cmd.filter_brightness;
+            px[k] = clamp_u8(std::min(v, a));
+        }
     }
-    float rr = static_cast<float>(sr);
-    float gg = static_cast<float>(sg);
-    float bb = static_cast<float>(sb);
-    if (cmd.filter_invert > 0.001f) {
-        const float inv = cmd.filter_invert;
-        rr += (255.0f - 2.0f * rr) * inv;
-        gg += (255.0f - 2.0f * gg) * inv;
-        bb += (255.0f - 2.0f * bb) * inv;
-    }
-    if (cmd.filter_grayscale > 0.001f) {
-        float lum = 0.2126f * rr + 0.7152f * gg + 0.0722f * bb;
-        float g = cmd.filter_grayscale;
-        rr += (lum - rr) * g;
-        gg += (lum - gg) * g;
-        bb += (lum - bb) * g;
-    }
-    if (std::fabs(cmd.filter_brightness - 1.0f) > 0.01f) {
-        rr *= cmd.filter_brightness;
-        gg *= cmd.filter_brightness;
-        bb *= cmd.filter_brightness;
-    }
-    blend_px(dst, clamp_u8(rr), clamp_u8(gg), clamp_u8(bb), sa);
 }
 
 void draw_image(uint8_t* fb, int w, const IClip& clip, const std::vector<RClip>& rclips,
-                const DrawCmd& cmd, Rect dst_r, float radius) {
+                const DrawCmd& cmd, const Rect& dst_r, const Rect& tile, float radius) {
     if (!cmd.image || !cmd.image->valid() || dst_r.empty()) return;
     const Image& img = *cmd.image;
+    const uint32_t op = clamp_u8(std::clamp(cmd.opacity, 0.0f, 1.0f) * 255.0f);
+    if (op == 0) return;
+    const ImagePlacement pl = place_image(cmd, tile, dst_r);
+    if (pl.area.empty() || pl.cell.empty()) return;
+    const Rect& r = pl.area;
+    const float fx0 = std::max(static_cast<float>(clip.x0), r.x), fx1 = std::min(static_cast<float>(clip.x1), r.x + r.w);
+    const float fy0 = std::max(static_cast<float>(clip.y0), r.y), fy1 = std::min(static_cast<float>(clip.y1), r.y + r.h);
+    if (!(fx0 < fx1) || !(fy0 < fy1)) return;
+    const int x0 = static_cast<int>(fx0), x1 = static_cast<int>(fx1);
+    const int y0 = static_cast<int>(fy0), y1 = static_cast<int>(fy1);
 
-    float u0 = 0.0f, v0 = 0.0f, u1 = 1.0f, v1 = 1.0f;
-    float src_ar = static_cast<float>(img.width) / static_cast<float>(std::max(1, img.height));
-    float dst_ar = dst_r.w / std::max(0.001f, dst_r.h);
-    if (cmd.object_fit == ObjectFit::Cover) {
-        if (src_ar > dst_ar) {
-            float keep = dst_ar / src_ar;
-            u0 = (1.0f - keep) * 0.5f;
-            u1 = 1.0f - u0;
-        } else {
-            float keep = src_ar / dst_ar;
-            v0 = (1.0f - keep) * 0.5f;
-            v1 = 1.0f - v0;
-        }
-    } else if (cmd.object_fit == ObjectFit::Contain) {
-        if (src_ar > dst_ar) {
-            float nh = dst_r.w / src_ar;
-            dst_r.y += (dst_r.h - nh) * 0.5f;
-            dst_r.h = nh;
-        } else {
-            float nw = dst_r.h * src_ar;
-            dst_r.x += (dst_r.w - nw) * 0.5f;
-            dst_r.w = nw;
-        }
-    }
-
-    int x0 = std::max(clip.x0, static_cast<int>(std::floor(dst_r.x)));
-    int y0 = std::max(clip.y0, static_cast<int>(std::floor(dst_r.y)));
-    int x1 = std::min(clip.x1, static_cast<int>(std::ceil(dst_r.x + dst_r.w)));
-    int y1 = std::min(clip.y1, static_cast<int>(std::ceil(dst_r.y + dst_r.h)));
-    if (x0 >= x1 || y0 >= y1) return;
-
-    float rad = std::clamp(radius, 0.0f, std::min(dst_r.w, dst_r.h) * 0.5f);
-    float cx = dst_r.x + dst_r.w * 0.5f, cy = dst_r.y + dst_r.h * 0.5f;
-    float hx = dst_r.w * 0.5f, hy = dst_r.h * 0.5f;
-    const uint8_t op_u8 = clamp_u8(cmd.opacity * 255.0f);
-    if (op_u8 == 0) return;
-    const bool has_rclip = !rclips.empty();
-    const bool has_round = (rad >= 0.5f);
-    const bool has_filter = cmd.filter_invert > 0.001f || cmd.filter_grayscale > 0.001f ||
-                            std::fabs(cmd.filter_brightness - 1.0f) > 0.01f;
-
-    const float src_span_x = (u1 - u0) * static_cast<float>(img.width);
-    const float src_span_y = (v1 - v0) * static_cast<float>(img.height);
-    const float src_off_x = u0 * static_cast<float>(img.width) - dst_r.x;
-    const float src_off_y = v0 * static_cast<float>(img.height) - dst_r.y;
-    const bool exact_1to1 = (std::fabs(src_span_x - dst_r.w) < 0.01f &&
-                             std::fabs(src_span_y - dst_r.h) < 0.01f &&
-                             std::fabs(src_off_x - std::round(src_off_x)) < 0.01f &&
-                             std::fabs(src_off_y - std::round(src_off_y)) < 0.01f);
-
-    const std::vector<uint8_t>& img_px = img.active_rgba();
-    if (img_px.size() < static_cast<size_t>(img.width) * static_cast<size_t>(img.height) * 4u) return;
-
-    if (exact_1to1) {
-        const int ox = static_cast<int>(std::round(src_off_x));
-        const int oy = static_cast<int>(std::round(src_off_y));
-        if (!has_round && !has_rclip && !has_filter && op_u8 == 255) {
-            for (int y = y0; y < y1; ++y) {
-                const int sy = std::clamp(y + oy, 0, img.height - 1);
-                uint8_t* dst = fb + (static_cast<size_t>(y) * w + x0) * 4;
-                const uint8_t* img_row = img_px.data() + static_cast<size_t>(sy) * img.width * 4;
-                for (int x = x0; x < x1; ++x, dst += 4) {
-                    const int sx = std::clamp(x + ox, 0, img.width - 1);
-                    const uint8_t* s = img_row + static_cast<size_t>(sx) * 4;
-                    if (s[3]) blend_px(dst, s[0], s[1], s[2], s[3]);
-                }
-            }
-            return;
-        }
-        for (int y = y0; y < y1; ++y) {
-            const int sy = std::clamp(y + oy, 0, img.height - 1);
-            const float py = (static_cast<float>(y) + 0.5f) - cy;
-            uint8_t* dst = fb + (static_cast<size_t>(y) * w + x0) * 4;
-            const uint8_t* img_row = img_px.data() + static_cast<size_t>(sy) * img.width * 4;
-            for (int x = x0; x < x1; ++x, dst += 4) {
-                float cov = 1.0f;
-                if (has_round) {
-                    float d = sd_rounded_box((static_cast<float>(x) + 0.5f) - cx, py, hx, hy, rad);
-                    if (d >= 0.5f) continue;
-                    if (d > -0.5f) cov = 0.5f - d;
-                }
-                if (has_rclip) {
-                    cov *= rclip_cov(x, y, rclips);
-                    if (cov <= 0.0f) continue;
-                }
-                const int sx = std::clamp(x + ox, 0, img.width - 1);
-                const uint8_t* s = img_row + static_cast<size_t>(sx) * 4;
-                if (s[3] == 0) continue;
-                uint8_t sa = (op_u8 == 255) ? s[3] : div255(static_cast<uint32_t>(s[3]) * op_u8 + 127u);
-                if (cov < 0.999f) sa = div255(static_cast<uint32_t>(sa) * clamp_u8(cov * 255.0f) + 127u);
-                blend_img_px(dst, s[0], s[1], s[2], sa, has_filter, cmd);
-            }
-        }
-        return;
-    }
-
-    // Fast 2x2 bilinear interpolation (division-free >> 16 & div255, big-endian safe byte-order RGBA8)
-    const float du_dx = src_span_x / dst_r.w;
-    const float dv_dy = src_span_y / dst_r.h;
-    const float fx_start = u0 * static_cast<float>(img.width) +
-                           ((static_cast<float>(x0) + 0.5f - dst_r.x) / dst_r.w) * src_span_x - 0.5f;
-    const float fy_start = v0 * static_cast<float>(img.height) +
-                           ((static_cast<float>(y0) + 0.5f - dst_r.y) / dst_r.h) * src_span_y - 0.5f;
-    const int64_t step_x_fp = static_cast<int64_t>(std::llround(static_cast<double>(du_dx) * 65536.0));
-    const int64_t base_fx_fp = static_cast<int64_t>(std::llround(static_cast<double>(fx_start) * 65536.0));
-    const int64_t max_fx_fp = static_cast<int64_t>(img.width - 1) << 16;
-    const float max_fy = static_cast<float>(img.height - 1);
-
+    const double iw = img.width, ih = img.height;
+    const double du = (pl.u1 - pl.u0) * iw / pl.cell.w, dv = (pl.v1 - pl.v0) * ih / pl.cell.h;
+    ImageSampler smp(img, std::max(du, dv));
+    if (!smp.valid()) return;
+    smp.set_edges(cmd.repeat_x ? ImageSampler::Edge::Repeat : ImageSampler::Edge::Clamp,
+                  cmd.repeat_y ? ImageSampler::Edge::Repeat : ImageSampler::Edge::Clamp);
+    const bool filtered = cmd.filter_invert > 0.001f || cmd.filter_grayscale > 0.001f ||
+                          std::fabs(cmd.filter_brightness - 1.0f) > 0.01f;
+    const float hx = r.w * 0.5f, hy = r.h * 0.5f, cx = r.x + hx, cy = r.y + hy;
+    const float rad = std::clamp(radius, 0.0f, std::min(hx, hy));
+    const bool has_cov = rad >= 0.5f || !rclips.empty();
+    const int n = x1 - x0;
+    std::vector<uint8_t> line(static_cast<size_t>(n) * 4u);
     for (int y = y0; y < y1; ++y) {
-        const float fy = std::clamp(fy_start + static_cast<float>(y - y0) * dv_dy, 0.0f, max_fy);
-        const int sy0 = static_cast<int>(fy);
-        const int sy1 = std::min(sy0 + 1, img.height - 1);
-        const uint32_t wy1 = static_cast<uint32_t>(std::round((fy - static_cast<float>(sy0)) * 256.0f));
-        const uint32_t wy0 = 256u - wy1;
-        const uint8_t* row0 = img_px.data() + static_cast<size_t>(sy0) * img.width * 4;
-        const uint8_t* row1 = img_px.data() + static_cast<size_t>(sy1) * img.width * 4;
-        const float py = (static_cast<float>(y) + 0.5f) - cy;
-        uint8_t* dst = fb + (static_cast<size_t>(y) * w + x0) * 4;
-        int64_t fx_fp = base_fx_fp;
-
-        for (int x = x0; x < x1; ++x, dst += 4, fx_fp += step_x_fp) {
+        const bool opaque = smp.row(pl.u0 * iw + (x0 + 0.5 - pl.cell.x) * du,
+                                    pl.v0 * ih + (y + 0.5 - pl.cell.y) * dv, du, 0.0, n, line.data());
+        if (filtered) filter_image_row(cmd, line.data(), n);
+        uint8_t* dst = fb + (static_cast<size_t>(y) * w + static_cast<size_t>(x0)) * 4u;
+        const uint8_t* src = line.data();
+        if (!has_cov) {
+            if (opaque && op == 255u) std::memcpy(dst, src, line.size());
+            else for (int i = 0; i < n; ++i, src += 4, dst += 4) over_premul_px(dst, src, op);
+            continue;
+        }
+        const float py = static_cast<float>(y) + 0.5f - cy;
+        for (int x = x0; x < x1; ++x, src += 4, dst += 4) {
             float cov = 1.0f;
-            if (has_round) {
-                float d = sd_rounded_box((static_cast<float>(x) + 0.5f) - cx, py, hx, hy, rad);
-                if (d >= 0.5f) continue;
-                if (d > -0.5f) cov = 0.5f - d;
-            }
-            if (has_rclip) {
-                cov *= rclip_cov(x, y, rclips);
-                if (cov <= 0.0f) continue;
-            }
-            const int64_t cfx = std::clamp<int64_t>(fx_fp, 0, max_fx_fp);
-            const int sx0 = static_cast<int>(cfx >> 16);
-            const int sx1 = std::min(sx0 + 1, img.width - 1);
-            const uint32_t wx1 = static_cast<uint32_t>(((cfx & 0xFFFF) + 128) >> 8);
-            const uint32_t wx0 = 256u - wx1;
-            const uint32_t w00 = wx0 * wy0;
-            const uint32_t w10 = wx1 * wy0;
-            const uint32_t w01 = wx0 * wy1;
-            const uint32_t w11 = wx1 * wy1;
-            const uint8_t* p00 = row0 + static_cast<size_t>(sx0) * 4;
-            const uint8_t* p10 = row0 + static_cast<size_t>(sx1) * 4;
-            const uint8_t* p01 = row1 + static_cast<size_t>(sx0) * 4;
-            const uint8_t* p11 = row1 + static_cast<size_t>(sx1) * 4;
-
-            const uint8_t raw_a = static_cast<uint8_t>((p00[3] * w00 + p10[3] * w10 + p01[3] * w01 + p11[3] * w11 + 32768u) >> 16);
-            if (raw_a == 0) continue;
-            const uint8_t sr = static_cast<uint8_t>((p00[0] * w00 + p10[0] * w10 + p01[0] * w01 + p11[0] * w11 + 32768u) >> 16);
-            const uint8_t sg = static_cast<uint8_t>((p00[1] * w00 + p10[1] * w10 + p01[1] * w01 + p11[1] * w11 + 32768u) >> 16);
-            const uint8_t sb = static_cast<uint8_t>((p00[2] * w00 + p10[2] * w10 + p01[2] * w01 + p11[2] * w11 + 32768u) >> 16);
-
-            uint8_t sa = (op_u8 == 255) ? raw_a : div255(static_cast<uint32_t>(raw_a) * op_u8 + 127u);
-            if (cov < 0.999f) sa = div255(static_cast<uint32_t>(sa) * clamp_u8(cov * 255.0f) + 127u);
-            blend_img_px(dst, sr, sg, sb, sa, has_filter, cmd);
+            if (rad >= 0.5f) cov = std::clamp(0.5f - sd_rounded_box(static_cast<float>(x) + 0.5f - cx, py, hx, hy, rad), 0.0f, 1.0f);
+            if (cov > 0.0f && !rclips.empty()) cov *= rclip_cov(x, y, rclips);
+            if (cov > 0.0f) over_premul_px(dst, src, clamp_u8(cov * static_cast<float>(op)));
         }
     }
 }
@@ -1354,7 +1227,9 @@ void render_cmds_span(const DrawCmd* cmds, size_t count, FontEngine& fonts,
             if (orig.image && !orig.image->valid() && orig.image->deferred_svg) {
                 materialize_deferred_svg(*orig.image, &fonts);
             }
-            draw_image(fb, w, c, rclips, orig, sr, srad);
+            const Rect tile{orig.tile.x * scale + shift_x, orig.tile.y * scale + shift_y,
+                            orig.tile.w * scale, orig.tile.h * scale};
+            draw_image(fb, w, c, rclips, orig, sr, tile, srad);
             break;
         }
         }

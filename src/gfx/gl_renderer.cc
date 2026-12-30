@@ -6,6 +6,9 @@
 #include "abi/utf8.h"
 #include "gfx/gl_gpu_accel.h"
 #include "gfx/gl_tex_retire.h"
+#include "gfx/image_sampler.h"
+#include "gfx/pixel_ops.h"
+#include "gfx/shape_math.h"
 #include "gfx/svg.h"
 
 #include <algorithm>
@@ -27,6 +30,9 @@ namespace {
 
 constexpr int kAtlasSize = 1024;
 constexpr float kPi = 3.14159265358979323846f;
+constexpr GLint  kClampToEdge = 0x812F;         // GL_CLAMP_TO_EDGE
+constexpr GLint  kLinearMipmapNearest = 0x2701; // GL_LINEAR_MIPMAP_NEAREST
+constexpr GLenum kTextureLodBias = 0x8501;      // GL_TEXTURE_LOD_BIAS
 
 struct AtlasEntry {
     int   w = 0, h = 0;
@@ -93,6 +99,11 @@ struct GlBatch {
 
     void flush() {
         if (verts.empty()) return;
+        // Textures and blending are premultiplied; callers pass straight colours.
+        for (GlVert& v : verts) {
+            const uint8_t c[4] = {v.r, v.g, v.b, v.a};
+            premultiply_px(c, &v.r);
+        }
 
         glEnableClientState(GL_VERTEX_ARRAY);
         glEnableClientState(GL_COLOR_ARRAY);
@@ -798,10 +809,7 @@ struct GlRenderer::Impl {
                     uint8_t* dst = atlas_pixels.data() + (static_cast<size_t>(pen_y + y) * kAtlasSize + pen_x) * 4;
                     const uint8_t* src = g.alpha.data() + static_cast<size_t>(y) * g.width;
                     for (int x = 0; x < g.width; ++x) {
-                        dst[x * 4 + 0] = 255;
-                        dst[x * 4 + 1] = 255;
-                        dst[x * 4 + 2] = 255;
-                        dst[x * 4 + 3] = src[x];
+                        std::memset(dst + x * 4, src[x], 4);
                     }
                 }
             }
@@ -927,7 +935,8 @@ struct GlRenderer::Impl {
                 }
                 Color c = sample(t);
                 size_t idx = (static_cast<size_t>(y) * gw + static_cast<size_t>(x)) * 4u;
-                rgba[idx + 0] = c.r; rgba[idx + 1] = c.g; rgba[idx + 2] = c.b; rgba[idx + 3] = c.a;
+                const uint8_t s[4] = {c.r, c.g, c.b, c.a};
+                premultiply_px(s, rgba.data() + idx);
             }
         }
         GLuint id = 0;
@@ -935,8 +944,8 @@ struct GlRenderer::Impl {
         glBindTexture(GL_TEXTURE_2D, id);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, kClampToEdge);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, kClampToEdge);
         glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, gw, gh, 0, GL_RGBA, GL_UNSIGNED_BYTE, rgba.data());
         fallback_grad_tex[key] = {id, frame_tick};
         return id;
@@ -1006,10 +1015,8 @@ struct GlRenderer::Impl {
                     gg *= br;
                     bb *= br;
                 }
-                tmp[i + 0] = clamp_u8(rr);
-                tmp[i + 1] = clamp_u8(gg);
-                tmp[i + 2] = clamp_u8(bb);
-                tmp[i + 3] = px[i + 3];
+                const uint8_t s[4] = {clamp_u8(rr), clamp_u8(gg), clamp_u8(bb), px[i + 3]};
+                premultiply_px(s, tmp.data() + i);
             }
             if (reuse_id != 0) {
                 glBindTexture(GL_TEXTURE_2D, reuse_id);
@@ -1024,8 +1031,8 @@ struct GlRenderer::Impl {
             glBindTexture(GL_TEXTURE_2D, id);
             glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
             glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP);
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, kClampToEdge);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, kClampToEdge);
             glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, img.width, img.height, 0,
                          GL_RGBA, GL_UNSIGNED_BYTE, tmp.data());
             if (gpu_accel.available()) gpu_accel.invalidate_tex0();
@@ -1033,29 +1040,49 @@ struct GlRenderer::Impl {
             return id;
         }
         const uint64_t sync_key = (static_cast<uint64_t>(img_cv) << 32) ^ img_av;
-        if (img.gl_tex_id != 0) {
-            if (img.gl_tex_version != sync_key) {
-                glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(img.gl_tex_id));
-                glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, img.width, img.height,
-                                GL_RGBA, GL_UNSIGNED_BYTE, px.data());
-                if (gpu_accel.available()) gpu_accel.invalidate_tex0();
-                img.gl_tex_version = sync_key;
-            }
-            return img.gl_tex_id;
+        if (img.gl_tex_id != 0 && img.gl_tex_version == sync_key) return img.gl_tex_id;
+        const uint8_t* data = px.data();
+        std::vector<uint8_t> premul;
+        size_t i = 0;
+        while (i < need_bytes && px[i + 3] == 255) i += 4;
+        if (i < need_bytes) {
+            premul.assign(px.begin(), px.begin() + static_cast<ptrdiff_t>(need_bytes));
+            for (; i < need_bytes; i += 4) premultiply_px(px.data() + i, premul.data() + i);
+            data = premul.data();
         }
-        GLuint id = 0;
-        glGenTextures(1, &id);
-        glBindTexture(GL_TEXTURE_2D, id);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP);
-        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, img.width, img.height, 0,
-                     GL_RGBA, GL_UNSIGNED_BYTE, px.data());
+        if (img.gl_tex_id != 0) {
+            glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(img.gl_tex_id));
+            glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, img.width, img.height,
+                            GL_RGBA, GL_UNSIGNED_BYTE, data);
+        } else {
+            GLuint id = 0;
+            glGenTextures(1, &id);
+            glBindTexture(GL_TEXTURE_2D, id);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, kClampToEdge);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, kClampToEdge);
+            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, img.width, img.height, 0,
+                         GL_RGBA, GL_UNSIGNED_BYTE, data);
+            img.gl_tex_id = id;
+        }
+        img.gl_mip_version = 0;
         if (gpu_accel.available()) gpu_accel.invalidate_tex0();
-        img.gl_tex_id = id;
         img.gl_tex_version = sync_key;
-        return id;
+        return img.gl_tex_id;
+    }
+
+    // Selects filtering and wrapping of an image texture. Mip levels follow ImageSampler::level_for.
+    void set_image_sampling(GLuint tex, bool mip, bool gen_mip, bool repeat_x, bool repeat_y) {
+        if (gpu_accel.available()) gpu_accel.flush();
+        else batch.flush();
+        glBindTexture(GL_TEXTURE_2D, tex);
+        if (gen_mip) gpu_accel.generate_mipmap();
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, mip ? kLinearMipmapNearest : GL_LINEAR);
+        if (mip) glTexParameterf(GL_TEXTURE_2D, kTextureLodBias, -0.5f);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, repeat_x ? GL_REPEAT : kClampToEdge);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, repeat_y ? GL_REPEAT : kClampToEdge);
+        if (gpu_accel.available()) gpu_accel.invalidate_tex0();
     }
 
     void begin_frame(Color clear_color, int vw, int vh) {
@@ -1073,7 +1100,7 @@ struct GlRenderer::Impl {
         glDisable(GL_CULL_FACE);
         glDisable(GL_LIGHTING);
         glEnable(GL_BLEND);
-        glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+        glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
 
         glMatrixMode(GL_PROJECTION);
         glLoadIdentity();
@@ -1588,31 +1615,30 @@ struct GlRenderer::Impl {
                     materialize_deferred_svg(*cmd.image, &fonts);
                 }
                 if (!cmd.image->valid()) break;
-                float u0 = 0.0f, v0 = 0.0f, u1 = 1.0f, v1 = 1.0f;
-                float src_ar = static_cast<float>(cmd.image->width) / static_cast<float>(std::max(1, cmd.image->height));
-                float dst_ar = r.w / std::max(0.001f, r.h);
-                if (cmd.object_fit == ObjectFit::Cover) {
-                    if (src_ar > dst_ar) {
-                        float keep = dst_ar / src_ar;
-                        u0 = (1.0f - keep) * 0.5f; u1 = 1.0f - u0;
-                    } else {
-                        float keep = src_ar / dst_ar;
-                        v0 = (1.0f - keep) * 0.5f; v1 = 1.0f - v0;
-                    }
-                } else if (cmd.object_fit == ObjectFit::Contain) {
-                    if (src_ar > dst_ar) {
-                        float nh = r.w / src_ar;
-                        r.y += (r.h - nh) * 0.5f; r.h = nh;
-                    } else {
-                        float nw = r.h * src_ar;
-                        r.x += (r.w - nw) * 0.5f; r.w = nw;
-                    }
-                }
+                const ImagePlacement pl = place_image(
+                    cmd, {cmd.tile.x, cmd.tile.y + shift_y, cmd.tile.w, cmd.tile.h}, r);
+                if (pl.area.empty() || pl.cell.empty()) break;
+                r = pl.area;
+                const float du = (pl.u1 - pl.u0) / pl.cell.w, dv = (pl.v1 - pl.v0) / pl.cell.h;
+                const float u0 = pl.u0 + (r.x - pl.cell.x) * du, u1 = u0 + r.w * du;
+                const float v0 = pl.v0 + (r.y - pl.cell.y) * dv, v1 = v0 + r.h * dv;
+                const float px_scale = has_eff_xform
+                    ? std::max(1e-6f, std::sqrt(std::fabs(eff_xform[0] * eff_xform[3] - eff_xform[1] * eff_xform[2]))) : 1.0f;
+                const float src_per_dst = std::max(du * static_cast<float>(cmd.image->width),
+                                                   dv * static_cast<float>(cmd.image->height)) / px_scale;
+                const bool mip = use_gpu && gpu_accel.has_mipmaps() && ImageSampler::level_for(src_per_dst) > 0;
+                const bool special = mip || cmd.repeat_x || cmd.repeat_y;
                 const bool has_css_filter = (cmd.filter_invert > 0.005f ||
                                              cmd.filter_grayscale > 0.005f ||
                                              std::fabs(cmd.filter_brightness - 1.0f) > 0.005f);
                 if (use_gpu) {
                     GLuint base_tex = ensure_image_tex(*cmd.image, 0.0f, 0.0f, 1.0f);
+                    if (special) {
+                        const uint64_t want = cmd.image->gl_tex_version + 1;
+                        set_image_sampling(base_tex, mip, mip && cmd.image->gl_mip_version != want,
+                                           cmd.repeat_x, cmd.repeat_y);
+                        if (mip) cmd.image->gl_mip_version = want;
+                    }
                     if (!has_css_filter && cmd.radius < 0.75f) {
                         gpu_accel.draw_textured_quad(base_tex, r, u0, v0, u1, v1, Color::white(), cmd.opacity);
                     } else {
@@ -1621,16 +1647,19 @@ struct GlRenderer::Impl {
                         qp.dst_rect = r;
                         qp.u0 = u0; qp.v0 = v0; qp.u1 = u1; qp.v1 = v1;
                         qp.opacity = cmd.opacity;
+                        qp.premultiplied = true;
                         qp.radii = CornerRadii::uniform(cmd.radius);
                         qp.filter.invert = cmd.filter_invert;
                         qp.filter.grayscale = cmd.filter_grayscale;
                         qp.filter.brightness = cmd.filter_brightness;
                         gpu_accel.draw_gpu_texture_quad(qp);
                     }
+                    if (special) set_image_sampling(base_tex, false, false, false, false);
                     break;
                 }
                 GLuint tex = ensure_image_tex(*cmd.image, cmd.filter_invert,
                                               cmd.filter_grayscale, cmd.filter_brightness);
+                if (special) set_image_sampling(tex, false, false, cmd.repeat_x, cmd.repeat_y);
                 uint8_t a = clamp_u8(255.0f * cmd.opacity);
                 batch.set_tex(tex);
                 if (cmd.radius >= 0.75f) {
@@ -1638,6 +1667,7 @@ struct GlRenderer::Impl {
                 } else {
                     batch.push_quad(r.x, r.y, r.x + r.w, r.y + r.h, u0, v0, u1, v1, 255, 255, 255, a);
                 }
+                if (special) set_image_sampling(tex, false, false, false, false);
                 break;
             }
             }
@@ -1804,8 +1834,8 @@ void GlRenderer::render_tiled(TileCache& cache, const DisplayList& dl, FontEngin
             glBindTexture(GL_TEXTURE_2D, tid);
             glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
             glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP);
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, kClampToEdge);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, kClampToEdge);
             glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, tile->width, tile->height, 0,
                          GL_RGBA, GL_UNSIGNED_BYTE, tile->rgba.data());
             if (use_gpu) _impl->gpu_accel.invalidate_tex0();
