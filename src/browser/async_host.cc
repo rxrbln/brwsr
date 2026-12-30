@@ -141,6 +141,29 @@ void AsyncBrowserHost::engine_loop() {
         return _quit.load(std::memory_order_acquire) ||
                _cancel_gen.load(std::memory_order_acquire) != active_nav_gen;
     });
+    browser->set_begin_navigation_callback([this, &browser, &active_nav_gen](std::string_view url) {
+        if (_quit.load(std::memory_order_acquire)) return;
+        active_nav_gen = _cancel_gen.fetch_add(1, std::memory_order_acq_rel) + 1;
+        auto snap = std::make_shared<FrameSnapshot>();
+        browser->copy_page_display_list(snap->dl);
+        snap->content_w = browser->content_width();
+        snap->content_h = browser->content_height();
+        snap->layout_w = browser->layout_width();
+        snap->layout_h = browser->layout_height();
+        snap->base_zoom = browser->base_zoom();
+        snap->zoom_min = browser->zoom_min();
+        snap->zoom_max = browser->zoom_max();
+        snap->user_scalable = browser->user_scalable();
+        snap->title = browser->window_title();
+        snap->url = std::string(url);
+        snap->loading = true;
+        snap->load_progress = 0.08f;
+        snap->can_back = browser->can_go_back();
+        snap->can_forward = browser->can_go_forward();
+        snap->nav_gen = active_nav_gen;
+        std::lock_guard<std::mutex> lk(_snap_mu);
+        _published_snap = std::move(snap);
+    });
     browser->set_progress_callback([this, &browser, &active_nav_gen, &last_pub_dl_gen](float prog, bool has_dl) {
         if (_quit.load(std::memory_order_acquire)) return;
         const bool still_loading = (prog < 0.999f);
@@ -228,14 +251,17 @@ void AsyncBrowserHost::engine_loop() {
                 }
                 break;
             case CmdKind::ForwardEvent: {
-                // If an in-page click triggers a link navigation, treat it as a fresh active nav gen
+                // Ensure a previously cancelled load never aborts a fresh user-triggered click/submit
+                active_nav_gen = _cancel_gen.load(std::memory_order_acquire);
                 const Url before_url = browser->current_url();
                 browser->handle_event(cmd.ev);
-                if (browser->current_url().str() != before_url.str()) {
-                    active_nav_gen = _cancel_gen.fetch_add(1, std::memory_order_acq_rel) + 1;
+                if (_cancel_gen.load(std::memory_order_acquire) == active_nav_gen) {
+                    if (browser->current_url().str() != before_url.str()) {
+                        last_pub_dl_gen = browser->display_list().generation;
+                    }
+                    browser->update();
+                    force_publish = true;
                 }
-                browser->update();
-                force_publish = true;
                 break;
             }
             }

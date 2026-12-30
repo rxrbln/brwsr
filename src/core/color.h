@@ -234,10 +234,200 @@ inline bool parse_num_strict(std::string_view s, float& out) {
     return true;
 }
 
+// Lightweight recursive-descent evaluator for CSS Values 4 §10.9 calc()/min()/max()/clamp()
+// inside color channels (e.g. Discord's `hsl(223 calc(1 * 6.7%) 20.6% / 1)`).
+inline bool eval_color_math(std::string_view expr, float& out_val, bool& out_pct, int depth = 0) {
+    if (depth > 8) return false;
+    expr = trim_view(expr);
+    if (expr.empty()) return false;
+
+    auto eval_list_fn = [&](std::string_view inner, int mode, float& rv, bool& rpct) -> bool {
+        // mode: 0=min, 1=max, 2=clamp
+        float vals[16]{};
+        bool pcts[16]{};
+        int n = 0;
+        size_t st = 0;
+        int pd = 0;
+        for (size_t i = 0; i <= inner.size(); ++i) {
+            if (i < inner.size()) {
+                if (inner[i] == '(') ++pd;
+                else if (inner[i] == ')' && pd > 0) --pd;
+            }
+            if (i == inner.size() || (inner[i] == ',' && pd == 0)) {
+                if (n >= 16) return false;
+                if (!eval_color_math(inner.substr(st, i - st), vals[n], pcts[n], depth + 1)) return false;
+                ++n;
+                st = i + 1;
+            }
+        }
+        if (n == 0) return false;
+        rpct = pcts[0];
+        if (mode == 0) {
+            float m = vals[0];
+            for (int k = 1; k < n; ++k) if (vals[k] < m) m = vals[k];
+            rv = m;
+            return true;
+        }
+        if (mode == 1) {
+            float m = vals[0];
+            for (int k = 1; k < n; ++k) if (vals[k] > m) m = vals[k];
+            rv = m;
+            return true;
+        }
+        if (mode == 2 && n == 3) {
+            rv = std::clamp(vals[1], vals[0], vals[2]);
+            rpct = pcts[0] || pcts[1] || pcts[2];
+            return true;
+        }
+        return false;
+    };
+
+    struct Parser {
+        std::string_view s;
+        size_t p = 0;
+        int depth = 0;
+        const decltype(eval_list_fn)& list_fn;
+
+        void skip_ws() { while (p < s.size() && is_ascii_space(s[p])) ++p; }
+        bool parse_expr(float& v, bool& pct) {
+            if (!parse_term(v, pct)) return false;
+            for (;;) {
+                skip_ws();
+                if (p >= s.size() || (s[p] != '+' && s[p] != '-')) break;
+                char op = s[p++];
+                float rhs = 0.0f; bool rpct = false;
+                if (!parse_term(rhs, rpct)) return false;
+                v = (op == '+') ? (v + rhs) : (v - rhs);
+                pct = pct || rpct;
+            }
+            return std::isfinite(v);
+        }
+        bool parse_term(float& v, bool& pct) {
+            if (!parse_factor(v, pct)) return false;
+            for (;;) {
+                skip_ws();
+                if (p >= s.size() || (s[p] != '*' && s[p] != '/')) break;
+                char op = s[p++];
+                float rhs = 0.0f; bool rpct = false;
+                if (!parse_factor(rhs, rpct)) return false;
+                if (op == '*') v *= rhs;
+                else {
+                    if (rhs == 0.0f) return false;
+                    v /= rhs;
+                }
+                pct = pct || rpct;
+            }
+            return std::isfinite(v);
+        }
+        bool parse_factor(float& v, bool& pct) {
+            skip_ws();
+            if (p >= s.size()) return false;
+            if (s[p] == '+') { ++p; return parse_factor(v, pct); }
+            if (s[p] == '-') { ++p; if (!parse_factor(v, pct)) return false; v = -v; return true; }
+            if (s[p] == '(') {
+                ++p;
+                if (!parse_expr(v, pct)) return false;
+                skip_ws();
+                if (p >= s.size() || s[p] != ')') return false;
+                ++p;
+                return true;
+            }
+            // Nested calc()/min()/max()/clamp()
+            if ((s[p] >= 'a' && s[p] <= 'z') || (s[p] >= 'A' && s[p] <= 'Z')) {
+                size_t id_st = p;
+                while (p < s.size() && ((s[p] >= 'a' && s[p] <= 'z') || (s[p] >= 'A' && s[p] <= 'Z'))) ++p;
+                std::string_view fn = s.substr(id_st, p - id_st);
+                if (p >= s.size() || s[p] != '(') return false;
+                size_t body_st = ++p;
+                int pd = 1;
+                while (p < s.size() && pd > 0) {
+                    if (s[p] == '(') ++pd;
+                    else if (s[p] == ')') --pd;
+                    ++p;
+                }
+                if (pd != 0) return false;
+                std::string_view inner = s.substr(body_st, p - body_st - 1);
+                if (ascii_ieq(fn, "calc")) return eval_color_math(inner, v, pct, depth + 1);
+                if (ascii_ieq(fn, "min")) return list_fn(inner, 0, v, pct);
+                if (ascii_ieq(fn, "max")) return list_fn(inner, 1, v, pct);
+                if (ascii_ieq(fn, "clamp")) return list_fn(inner, 2, v, pct);
+                return false;
+            }
+            size_t num_st = p;
+            bool has_digit = false;
+            while (p < s.size() && ((s[p] >= '0' && s[p] <= '9') || s[p] == '.')) {
+                if (s[p] >= '0' && s[p] <= '9') has_digit = true;
+                ++p;
+            }
+            if (!has_digit) return false;
+            if (p < s.size() && (s[p] == 'e' || s[p] == 'E')) {
+                size_t ep = p + 1;
+                if (ep < s.size() && (s[ep] == '+' || s[ep] == '-')) ++ep;
+                size_t dg = ep;
+                while (ep < s.size() && s[ep] >= '0' && s[ep] <= '9') ++ep;
+                if (ep > dg) p = ep;
+            }
+            if (!parse_num_strict(s.substr(num_st, p - num_st), v)) return false;
+            pct = false;
+            if (p < s.size() && s[p] == '%') {
+                pct = true;
+                ++p;
+            } else {
+                // Optional angle unit (deg/rad/grad/turn)
+                size_t u_st = p;
+                while (p < s.size() && ((s[p] >= 'a' && s[p] <= 'z') || (s[p] >= 'A' && s[p] <= 'Z'))) ++p;
+                std::string_view unit = s.substr(u_st, p - u_st);
+                if (!unit.empty()) {
+                    if (ascii_ieq(unit, "deg")) {}
+                    else if (ascii_ieq(unit, "rad")) v *= (180.0f / kPi);
+                    else if (ascii_ieq(unit, "grad")) v *= 0.9f;
+                    else if (ascii_ieq(unit, "turn")) v *= 360.0f;
+                    else return false;
+                }
+            }
+            return true;
+        }
+    };
+
+    // Unwrap outer calc()/min()/max()/clamp() if the whole expression is a single call
+    if (expr.back() == ')') {
+        size_t op = expr.find('(');
+        if (op != std::string_view::npos && op > 0) {
+            int pd = 0;
+            bool wraps = true;
+            for (size_t i = op; i < expr.size(); ++i) {
+                if (expr[i] == '(') ++pd;
+                else if (expr[i] == ')') { --pd; if (pd == 0 && i + 1 < expr.size()) { wraps = false; break; } }
+            }
+            if (wraps && pd == 0) {
+                std::string_view fn = expr.substr(0, op);
+                std::string_view inner = expr.substr(op + 1, expr.size() - op - 2);
+                if (ascii_ieq(fn, "min")) return eval_list_fn(inner, 0, out_val, out_pct);
+                if (ascii_ieq(fn, "max")) return eval_list_fn(inner, 1, out_val, out_pct);
+                if (ascii_ieq(fn, "clamp")) return eval_list_fn(inner, 2, out_val, out_pct);
+                if (ascii_ieq(fn, "calc")) return eval_color_math(inner, out_val, out_pct, depth + 1);
+            }
+        }
+    }
+
+    Parser pr{expr, 0, depth, eval_list_fn};
+    float v = 0.0f; bool pct = false;
+    if (!pr.parse_expr(v, pct)) return false;
+    pr.skip_ws();
+    if (pr.p != expr.size()) return false;
+    out_val = v;
+    out_pct = pct;
+    return true;
+}
+
 inline bool parse_angle(std::string_view tok, float& deg) {
     tok = trim_view(tok);
     if (tok.empty()) return false;
     if (ascii_ieq(tok, "none")) { deg = 0.0f; return true; }
+    if (tok.find('(') != std::string_view::npos) {
+        bool pct = false;
+        return eval_color_math(tok, deg, pct);
+    }
     float scale = 1.0f;
     if (tok.size() > 4 && ascii_ieq(tok.substr(tok.size() - 4), "grad")) {
         tok.remove_suffix(4); scale = 0.9f;
@@ -258,6 +448,9 @@ inline bool parse_chan(std::string_view tok, float& val, bool& is_pct) {
     tok = trim_view(tok);
     if (tok.empty()) return false;
     if (ascii_ieq(tok, "none")) { val = 0.0f; is_pct = false; return true; }
+    if (tok.find('(') != std::string_view::npos) {
+        return eval_color_math(tok, val, is_pct);
+    }
     is_pct = false;
     if (tok.back() == '%') {
         is_pct = true;
@@ -271,46 +464,6 @@ inline bool parse_alpha(std::string_view tok, float& alpha) {
     bool pct = false;
     if (!parse_chan(tok, v, pct)) return false;
     alpha = std::clamp(pct ? (v * 0.01f) : v, 0.0f, 1.0f);
-    return true;
-}
-
-// Splits a color function body into 3 channel tokens + optional alpha token.
-// Supports both modern CSS Color 4 (`c1 c2 c3 [/ alpha]`) and legacy comma (`c1, c2, c3 [, alpha]`).
-inline bool split_color_args(std::string_view body, bool allow_commas,
-                             std::string_view toks[4], int& count) {
-    body = trim_view(body);
-    if (body.empty()) return false;
-    count = 0;
-
-    size_t slash = body.find('/');
-    size_t comma = body.find(',');
-    if (slash != std::string_view::npos) {
-        if (comma != std::string_view::npos) return false;
-        if (body.find('/', slash + 1) != std::string_view::npos) return false;
-        auto left = split_ws(body.substr(0, slash));
-        auto right = split_ws(body.substr(slash + 1));
-        if (left.size() != 3 || right.size() != 1) return false;
-        toks[0] = left[0]; toks[1] = left[1]; toks[2] = left[2]; toks[3] = right[0];
-        count = 4;
-        return true;
-    }
-    if (comma != std::string_view::npos) {
-        if (!allow_commas) return false;
-        size_t s = 0;
-        while (s <= body.size()) {
-            size_t c = body.find(',', s);
-            std::string_view part = trim_view(c == std::string_view::npos ? body.substr(s) : body.substr(s, c - s));
-            if (part.empty() || count >= 4) return false;
-            toks[count++] = part;
-            if (c == std::string_view::npos) break;
-            s = c + 1;
-        }
-        return count == 3 || count == 4;
-    }
-    auto parts = split_ws(body);
-    if (parts.size() != 3) return false;
-    toks[0] = parts[0]; toks[1] = parts[1]; toks[2] = parts[2];
-    count = 3;
     return true;
 }
 
@@ -347,6 +500,54 @@ inline std::vector<std::string_view> split_top_level_ws(std::string_view s) {
         out.push_back(s.substr(start, i - start));
     }
     return out;
+}
+
+// Splits a color function body into 3 channel tokens + optional alpha token.
+// Parenthesis-depth-aware so calc()/min()/max()/clamp() inside channels work cleanly.
+inline bool split_color_args(std::string_view body, bool allow_commas,
+                             std::string_view toks[4], int& count) {
+    body = trim_view(body);
+    if (body.empty()) return false;
+    count = 0;
+
+    size_t slash = std::string_view::npos;
+    size_t comma = std::string_view::npos;
+    int depth = 0;
+    for (size_t i = 0; i < body.size(); ++i) {
+        if (body[i] == '(') { ++depth; continue; }
+        if (body[i] == ')') { if (depth > 0) --depth; continue; }
+        if (depth != 0) continue;
+        if (body[i] == '/') {
+            if (slash != std::string_view::npos) return false;
+            slash = i;
+        } else if (body[i] == ',') {
+            if (comma == std::string_view::npos) comma = i;
+        }
+    }
+    if (slash != std::string_view::npos) {
+        if (comma != std::string_view::npos) return false;
+        auto left = split_top_level_ws(body.substr(0, slash));
+        auto right = split_top_level_ws(body.substr(slash + 1));
+        if (left.size() != 3 || right.size() != 1) return false;
+        toks[0] = left[0]; toks[1] = left[1]; toks[2] = left[2]; toks[3] = right[0];
+        count = 4;
+        return true;
+    }
+    if (comma != std::string_view::npos) {
+        if (!allow_commas) return false;
+        auto parts = split_top_level_commas(body);
+        if (parts.size() != 3 && parts.size() != 4) return false;
+        for (size_t i = 0; i < parts.size(); ++i) {
+            if (parts[i].empty()) return false;
+            toks[count++] = parts[i];
+        }
+        return true;
+    }
+    auto parts = split_top_level_ws(body);
+    if (parts.size() != 3) return false;
+    toks[0] = parts[0]; toks[1] = parts[1]; toks[2] = parts[2];
+    count = 3;
+    return true;
 }
 
 enum class HueMethod : uint8_t { Shorter, Longer, Increasing, Decreasing };

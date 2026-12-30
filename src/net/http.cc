@@ -1120,6 +1120,114 @@ HttpResponse HttpClient::fetch_file(const Url& url) {
     return r;
 }
 
+void HttpClient::store_set_cookie(const Url& url, std::string_view set_cookie_header) {
+    // RFC 6265 §5.2/§5.3: parse name=value and Domain/Path/Max-Age/Secure attributes.
+    size_t semi = set_cookie_header.find(';');
+    std::string_view pair = trim_view(semi == std::string_view::npos ? set_cookie_header
+                                                                      : set_cookie_header.substr(0, semi));
+    size_t eq = pair.find('=');
+    if (eq == std::string_view::npos || eq == 0) return;
+
+    StoredCookie c;
+    c.name = trim(pair.substr(0, eq));
+    c.value = trim(pair.substr(eq + 1));
+    if (c.name.empty()) return;
+
+    std::string req_host = ascii_lower(url.host);
+    c.domain = req_host;
+    c.host_only = true;
+    // RFC 6265 §5.1.4 default-path
+    if (!url.path.empty() && url.path[0] == '/') {
+        size_t last_sl = url.path.rfind('/');
+        c.path = (last_sl > 0) ? url.path.substr(0, last_sl) : "/";
+    } else {
+        c.path = "/";
+    }
+
+    bool expired = false;
+    size_t pos = (semi == std::string_view::npos) ? set_cookie_header.size() : semi + 1;
+    while (pos < set_cookie_header.size()) {
+        size_t next = set_cookie_header.find(';', pos);
+        std::string_view attr = trim_view(next == std::string_view::npos
+                                              ? set_cookie_header.substr(pos)
+                                              : set_cookie_header.substr(pos, next - pos));
+        pos = (next == std::string_view::npos) ? set_cookie_header.size() : next + 1;
+        if (attr.empty()) continue;
+
+        size_t aeq = attr.find('=');
+        std::string_view aname = trim_view(aeq == std::string_view::npos ? attr : attr.substr(0, aeq));
+        std::string_view aval = (aeq == std::string_view::npos) ? std::string_view{} : trim_view(attr.substr(aeq + 1));
+
+        if (ascii_ieq(aname, "domain") && !aval.empty()) {
+            if (aval.front() == '.') aval.remove_prefix(1);
+            std::string d = ascii_lower(aval);
+            if (!d.empty()) {
+                // RFC 6265 §5.1.3 domain-match check: request host must equal d or end with "." + d
+                bool ok = (req_host == d) ||
+                          (req_host.size() > d.size() &&
+                           req_host[req_host.size() - d.size() - 1] == '.' &&
+                           req_host.compare(req_host.size() - d.size(), d.size(), d) == 0);
+                if (!ok) return; // Reject cross-domain Set-Cookie
+                c.domain = std::move(d);
+                c.host_only = false;
+            }
+        } else if (ascii_ieq(aname, "path") && !aval.empty() && aval.front() == '/') {
+            c.path = std::string(aval);
+        } else if (ascii_ieq(aname, "max-age") && !aval.empty()) {
+            int ma = 0;
+            if (parse_int(aval, ma) && ma <= 0) expired = true;
+        } else if (ascii_ieq(aname, "secure")) {
+            c.secure = true;
+        }
+    }
+
+#ifndef BRWSR_KRNL
+    std::lock_guard<std::mutex> lk(_cookie_mu);
+#endif
+    for (auto it = _cookies.begin(); it != _cookies.end(); ++it) {
+        if (it->name == c.name && it->domain == c.domain && it->path == c.path) {
+            if (expired) _cookies.erase(it);
+            else *it = std::move(c);
+            return;
+        }
+    }
+    if (!expired) _cookies.push_back(std::move(c));
+}
+
+std::string HttpClient::build_cookie_header(const Url& url) {
+    std::string req_host = ascii_lower(url.host);
+    std::string_view req_path = url.path.empty() ? std::string_view("/") : std::string_view(url.path);
+    const bool is_secure = (url.scheme == "https" || url.scheme == "wss");
+
+    std::string cookie_hdr;
+#ifndef BRWSR_KRNL
+    std::lock_guard<std::mutex> lk(_cookie_mu);
+#endif
+    for (const auto& c : _cookies) {
+        if (c.secure && !is_secure) continue;
+        // RFC 6265 §5.1.3 domain-matching
+        bool dom_ok = false;
+        if (c.host_only) {
+            dom_ok = (req_host == c.domain);
+        } else {
+            dom_ok = (req_host == c.domain) ||
+                     (req_host.size() > c.domain.size() &&
+                      req_host[req_host.size() - c.domain.size() - 1] == '.' &&
+                      req_host.compare(req_host.size() - c.domain.size(), c.domain.size(), c.domain) == 0);
+        }
+        if (!dom_ok) continue;
+        // RFC 6265 §5.1.4 path-matching
+        bool path_ok = (req_path == c.path) ||
+                       (req_path.size() > c.path.size() &&
+                        req_path.compare(0, c.path.size(), c.path) == 0 &&
+                        (c.path.back() == '/' || req_path[c.path.size()] == '/'));
+        if (!path_ok) continue;
+        if (!cookie_hdr.empty()) cookie_hdr += "; ";
+        cookie_hdr += c.name + "=" + c.value;
+    }
+    return cookie_hdr;
+}
+
 HttpResponse HttpClient::fetch_http(const Url& url, int redirects_left, bool xhr,
                                     std::string_view method,
                                     const std::vector<std::pair<std::string, std::string>>* extra_headers,
@@ -1255,19 +1363,7 @@ HttpResponse HttpClient::fetch_http(const Url& url, int redirects_left, bool xhr
             h2hdrs.emplace_back("upgrade-insecure-requests", "1");
         }
         if (!has_cookie) {
-            std::string cookie_hdr;
-            {
-#ifndef BRWSR_KRNL
-                std::lock_guard<std::mutex> lk(_cookie_mu);
-#endif
-                auto cit = _cookies.find(ascii_lower(url.host));
-                if (cit != _cookies.end()) {
-                    for (const auto& kv : cit->second) {
-                        if (!cookie_hdr.empty()) cookie_hdr += "; ";
-                        cookie_hdr += kv.first + "=" + kv.second;
-                    }
-                }
-            }
+            std::string cookie_hdr = build_cookie_header(url);
             if (!cookie_hdr.empty()) h2hdrs.emplace_back("cookie", std::move(cookie_hdr));
         }
         if (!req_body.empty() && !has_ct) h2hdrs.emplace_back("content-type", "text/plain;charset=UTF-8");
@@ -1318,16 +1414,7 @@ HttpResponse HttpClient::fetch_http(const Url& url, int redirects_left, bool xhr
             for (const auto& kv : h2res.headers) {
                 std::string key = ascii_lower(kv.first);
                 if (key == "set-cookie") {
-                    std::string_view pair = trim_view(std::string_view(kv.second).substr(0, kv.second.find(';')));
-                    size_t eq = pair.find('=');
-                    if (eq != std::string_view::npos && eq > 0) {
-                        std::string ck = trim(pair.substr(0, eq));
-                        std::string cv = trim(pair.substr(eq + 1));
-#ifndef BRWSR_KRNL
-                        std::lock_guard<std::mutex> lk(_cookie_mu);
-#endif
-                        _cookies[ascii_lower(url.host)][std::move(ck)] = std::move(cv);
-                    }
+                    store_set_cookie(url, kv.second);
                 }
                 r.headers[key] = kv.second;
             }
@@ -1389,19 +1476,7 @@ HttpResponse HttpClient::fetch_http(const Url& url, int redirects_left, bool xhr
                "Upgrade-Insecure-Requests: 1\r\n";
     }
     if (!has_cookie) {
-        std::string cookie_hdr;
-        {
-#ifndef BRWSR_KRNL
-            std::lock_guard<std::mutex> lk(_cookie_mu);
-#endif
-            auto cit = _cookies.find(ascii_lower(url.host));
-            if (cit != _cookies.end()) {
-                for (const auto& kv : cit->second) {
-                    if (!cookie_hdr.empty()) cookie_hdr += "; ";
-                    cookie_hdr += kv.first + "=" + kv.second;
-                }
-            }
-        }
+        std::string cookie_hdr = build_cookie_header(url);
         if (!cookie_hdr.empty()) req += "Cookie: " + cookie_hdr + "\r\n";
     }
     req += custom_hdrs;
@@ -1572,16 +1647,7 @@ HttpResponse HttpClient::fetch_http(const Url& url, int redirects_left, bool xhr
             std::string key = ascii_lower(trim_view(line.substr(0, colon)));
             std::string val = trim(line.substr(colon + 1));
             if (key == "set-cookie") {
-                std::string_view pair = trim_view(std::string_view(val).substr(0, val.find(';')));
-                size_t eq = pair.find('=');
-                if (eq != std::string_view::npos && eq > 0) {
-                    std::string ck = trim(pair.substr(0, eq));
-                    std::string cv = trim(pair.substr(eq + 1));
-#ifndef BRWSR_KRNL
-                    std::lock_guard<std::mutex> lk(_cookie_mu);
-#endif
-                    _cookies[ascii_lower(url.host)][std::move(ck)] = std::move(cv);
-                }
+                store_set_cookie(url, val);
             }
             r.headers[key] = val;
         }

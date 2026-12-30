@@ -106,6 +106,7 @@ struct DomBridge {
     JsEngine::HttpFetcher*   http_fetcher = nullptr;
     JsEngine::FocusHandler*  focus_handler = nullptr;
     JsEngine::SubmitHandler* submit_handler = nullptr;
+    JsEngine::NavigateHandler* navigate_handler = nullptr;
     JsEngine::MediaOpHandler* media_op_handler = nullptr;
     JsEngine::MediaAppendHandler* media_append_handler = nullptr;
     JsEngine::AudioDecodeHandler* audio_decode_handler = nullptr;
@@ -7358,20 +7359,38 @@ constexpr const char* kWebApiPrelude = R"JS(
     }
   }
   let _loc = parseUrlParts(_urlStr || 'about:blank');
+  function _navTo(target, replace) {
+    const prev = _loc;
+    const next = parseUrlParts(String(target), prev.href);
+    _loc = next;
+    const sameDoc = prev.origin === next.origin && prev.pathname === next.pathname && prev.search === next.search;
+    if (sameDoc) {
+      if (typeof G.__brwsr_set_url_hash === 'function') G.__brwsr_set_url_hash(_loc.hash);
+      if (prev.href !== next.href) {
+        const ev = new G.HashChangeEvent('hashchange');
+        ev.oldURL = prev.href; ev.newURL = next.href;
+        if (typeof G.onhashchange === 'function') { try { G.onhashchange(ev); } catch (_) {} }
+        if (typeof G.dispatchEvent === 'function') G.dispatchEvent(ev);
+      }
+      return;
+    }
+    if (/^javascript:/i.test(String(target || '').trim())) return;
+    if (typeof G.__brwsr_navigate === 'function') G.__brwsr_navigate(next.href, !!replace, false);
+  }
   const locationObj = {
     get href() { return _loc.href; },
-    set href(v) { _loc = parseUrlParts(String(v), _loc.href); },
+    set href(v) { _navTo(v, false); },
     get protocol() { return _loc.protocol; },
     get host() { return _loc.host; },
     get hostname() { return _loc.hostname; },
     get port() { return _loc.port; },
     get pathname() { return _loc.pathname; },
     set pathname(v) {
-      try { const u = new G.URL(_loc.href); u.pathname = String(v); _loc = parseUrlParts(u.href); } catch (_) {}
+      try { const u = new G.URL(_loc.href); u.pathname = String(v); _navTo(u.href, false); } catch (_) {}
     },
     get search() { return _loc.search; },
     set search(v) {
-      try { const u = new G.URL(_loc.href); u.search = String(v); _loc = parseUrlParts(u.href); } catch (_) {}
+      try { const u = new G.URL(_loc.href); u.search = String(v); _navTo(u.href, false); } catch (_) {}
     },
     get hash() { return _loc.hash; },
     set hash(v) {
@@ -7387,9 +7406,9 @@ constexpr const char* kWebApiPrelude = R"JS(
     },
     get origin() { return _loc.origin; },
     ancestorOrigins: [],
-    assign(u) { _loc = parseUrlParts(String(u), _loc.href); if (typeof G.__brwsr_set_url_hash === 'function') G.__brwsr_set_url_hash(_loc.hash); },
-    replace(u) { _loc = parseUrlParts(String(u), _loc.href); if (typeof G.__brwsr_set_url_hash === 'function') G.__brwsr_set_url_hash(_loc.hash); },
-    reload() {},
+    assign(u) { _navTo(u, false); },
+    replace(u) { _navTo(u, true); },
+    reload() { if (typeof G.__brwsr_navigate === 'function') G.__brwsr_navigate(_loc.href, true, true); },
     toString() { return _loc.href; }
   };
   G.location = locationObj;
@@ -12639,6 +12658,16 @@ void init_dom_bindings(DomBridge* b) {
         return JS_UNDEF;
     }, "__brwsr_submit");
 
+    rt->globals[rt->internGlobal("__brwsr_navigate")] = make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        auto* br = get_bridge(r);
+        if (!br || br->detached) return JS_UNDEF;
+        std::string url = (argc > 0 && a[0] != JS_UNDEF && a[0] != JS_NULL) ? r->toString(a[0]) : std::string();
+        bool replace = (argc > 1) ? isTruthy(a[1]) : false;
+        bool reload = (argc > 2) ? isTruthy(a[2]) : false;
+        if (br->navigate_handler && *br->navigate_handler) (*br->navigate_handler)(url, replace, reload);
+        return JS_UNDEF;
+    }, "__brwsr_navigate");
+
     rt->globals[rt->internGlobal("__brwsr_reset_form")] = make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
         auto* br = get_bridge(r);
         Node* form = (argc > 0) ? unwrap_node(r, a[0]) : nullptr;
@@ -15040,7 +15069,7 @@ void init_dom_bindings(DomBridge* b) {
         std::string code = r->toString(a[0]);
         auto ws = std::make_unique<DomBridge::WorkerState>();
         ws->rt = std::make_unique<JSRuntime>();
-        ws->rt->jitEnabled = true;
+        ws->rt->jitEnabled = (std::getenv("BRWSR_NO_JIT") == nullptr);
         JSRuntime* wrt = ws->rt.get();
         worker_rt_map()[wrt] = ws.get();
 
@@ -15827,6 +15856,7 @@ struct JsEngine::Impl {
     JsEngine::HttpFetcher   http_fetcher;
     JsEngine::FocusHandler  focus_handler;
     JsEngine::SubmitHandler submit_handler;
+    JsEngine::NavigateHandler navigate_handler;
     JsEngine::MediaOpHandler media_op_handler;
     JsEngine::MediaAppendHandler media_append_handler;
     JsEngine::AudioDecodeHandler audio_decode_handler;
@@ -15911,6 +15941,11 @@ void JsEngine::set_focus_handler(FocusHandler fn) {
 void JsEngine::set_submit_handler(SubmitHandler fn) {
     _impl->submit_handler = std::move(fn);
     if (_impl->active) _impl->active->bridge.submit_handler = &_impl->submit_handler;
+}
+
+void JsEngine::set_navigate_handler(NavigateHandler fn) {
+    _impl->navigate_handler = std::move(fn);
+    if (_impl->active) _impl->active->bridge.navigate_handler = &_impl->navigate_handler;
 }
 
 void JsEngine::set_media_op_handler(MediaOpHandler fn) {
@@ -16027,7 +16062,7 @@ void JsEngine::attach(Document* doc, const std::string& url, int vw, int vh,
     }
     auto st = std::make_shared<Impl::RuntimeState>();
     st->rt = std::make_unique<JSRuntime>();
-    st->rt->jitEnabled = true;
+    st->rt->jitEnabled = (std::getenv("BRWSR_NO_JIT") == nullptr);
     st->bridge.doc = doc;
     st->bridge.url = url;
     st->bridge.vw = vw;
@@ -16039,6 +16074,7 @@ void JsEngine::attach(Document* doc, const std::string& url, int vw, int vh,
     st->bridge.http_fetcher = &_impl->http_fetcher;
     st->bridge.focus_handler = &_impl->focus_handler;
     st->bridge.submit_handler = &_impl->submit_handler;
+    st->bridge.navigate_handler = &_impl->navigate_handler;
     st->bridge.media_op_handler = &_impl->media_op_handler;
     st->bridge.media_append_handler = &_impl->media_append_handler;
     st->bridge.audio_decode_handler = &_impl->audio_decode_handler;
@@ -16975,6 +17011,7 @@ void JsEngine::set_module_fetcher(ModuleFetcher) {}
 void JsEngine::set_http_fetcher(HttpFetcher) {}
 void JsEngine::set_focus_handler(FocusHandler) {}
 void JsEngine::set_submit_handler(SubmitHandler) {}
+void JsEngine::set_navigate_handler(NavigateHandler) {}
 void JsEngine::set_media_op_handler(MediaOpHandler) {}
 void JsEngine::set_media_append_handler(MediaAppendHandler) {}
 void JsEngine::set_audio_decode_handler(AudioDecodeHandler) {}

@@ -102,9 +102,13 @@ public:
     void render_gl(GlRenderer& gl);
 
     using ProgressCallback = std::function<void(float progress, bool has_content)>;
+    using BeginNavigationCallback = std::function<void(std::string_view url)>;
     using CancelCheck = std::function<bool()>;
     void set_progress_callback(ProgressCallback cb) { _on_progress = std::move(cb); }
+    void set_begin_navigation_callback(BeginNavigationCallback cb) { _on_begin_navigation = std::move(cb); }
     void set_cancel_check(CancelCheck cb) { _is_cancelled = std::move(cb); }
+    bool has_pending_navigation() const { return _pending_nav.kind != PendingNavigation::Kind::None; }
+    bool flush_pending_navigation();
     bool can_go_back() const { return _history_idx > 0; }
     bool can_go_forward() const { return _history_idx + 1 < static_cast<int>(_history.size()); }
     float content_width() const { return _content_w; }
@@ -177,7 +181,7 @@ private:
     void handle_key_event(const InputEvent& ev, bool is_down);
     void handle_text_input(const InputEvent& ev);
     void cycle_focus(bool backwards);
-    void submit_form(Node* form, Node* submitter, bool fire_event);
+    void submit_form(Node* form, Node* submitter, bool fire_event, bool defer = false);
     void reset_form(Node* form);
     void position_caret_at(Node* node, float doc_x, float doc_y);
     bool select_popup_rect(Rect& out_rect, std::vector<Node*>& out_opts) const;
@@ -285,7 +289,17 @@ private:
     float    _anim_time_sec = 0.0f;
     bool     _has_active_animations = false;
     bool     _pending_interactive_iframes = false;
+    struct PendingNavigation {
+        enum class Kind { None, Get, PostForm, Reload };
+        Kind kind = Kind::None;
+        Url url;
+        std::string body;
+        std::string content_type;
+        bool push_history = true;
+    };
+    PendingNavigation _pending_nav;
     ProgressCallback _on_progress;
+    BeginNavigationCallback _on_begin_navigation;
     CancelCheck      _is_cancelled;
 };
 

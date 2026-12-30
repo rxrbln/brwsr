@@ -62,6 +62,7 @@ public:
     using HttpFetcher = std::function<bool(const JsHttpRequest& req, JsHttpResponse& out_res)>;
     using FocusHandler = std::function<void(Node* target)>;
     using SubmitHandler = std::function<void(Node* form, Node* submitter)>;
+    using NavigateHandler = std::function<void(std::string_view url, bool replace, bool reload)>;
     using MediaOpHandler = std::function<std::string(Node* media_node, std::string_view op, std::string_view arg)>;
     using MediaAppendHandler = std::function<bool(Node* media_node, const uint8_t* data, size_t len, std::string_view mime_type)>;
     using AudioDecodeHandler = std::function<bool(const uint8_t* data, size_t len, uint32_t& rate, uint32_t& channels, std::vector<float>& pcm)>;
@@ -86,6 +87,7 @@ public:
     void set_http_fetcher(HttpFetcher fn);
     void set_focus_handler(FocusHandler fn);
     void set_submit_handler(SubmitHandler fn);
+    void set_navigate_handler(NavigateHandler fn);
     void set_media_op_handler(MediaOpHandler fn);
     void set_media_append_handler(MediaAppendHandler fn);
     void set_audio_decode_handler(AudioDecodeHandler fn);

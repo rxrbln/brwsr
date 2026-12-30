@@ -325,6 +325,7 @@ bool Browser::navigate(std::string_view url_str, bool push_history) {
 }
 
 bool Browser::load_html(std::string_view html, const Url& base_url) {
+    _pending_nav = {};
     _current_url = base_url;
     _url_input = base_url.str();
     _scroll_x = _target_scroll_x = 0.0f;
@@ -441,7 +442,23 @@ bool Browser::load_html(std::string_view html, const Url& base_url) {
         focus_node(target);
     });
     _js.set_submit_handler([this](Node* form, Node* submitter) {
-        submit_form(form, submitter, false);
+        // Defer form submission until the active JS call unwinds (HTML5 §7.4.2):
+        // tearing down _js/_doc synchronously inside rivr would UAF the active JSRuntime.
+        submit_form(form, submitter, false, true);
+    });
+    _js.set_navigate_handler([this](std::string_view url, bool replace, bool reload_flag) {
+        if (reload_flag) {
+            _pending_nav = {};
+            _pending_nav.kind = PendingNavigation::Kind::Reload;
+            _pending_nav.url = _current_url;
+            return;
+        }
+        Url target = Url::resolve(_current_url, trim_view(url));
+        if (!target.valid) return;
+        _pending_nav = {};
+        _pending_nav.kind = PendingNavigation::Kind::Get;
+        _pending_nav.url = std::move(target);
+        _pending_nav.push_history = !replace;
     });
     _js.set_media_op_handler([this](Node* n, std::string_view op, std::string_view arg) -> std::string {
         if (!n) return {};
@@ -2158,6 +2175,10 @@ bool Browser::tick_frame(bool allow_idle_prerender, float dt_sec) {
         moved = true;
     }
     _js.tick_timers(static_cast<double>(dt) * 1000.0);
+    if (has_pending_navigation()) {
+        flush_pending_navigation();
+        return true;
+    }
     if (_doc) {
         if (_pending_interactive_iframes) {
             _pending_interactive_iframes = false;
@@ -3395,6 +3416,7 @@ void Browser::handle_mouse_down(const InputEvent& ev) {
                 sel->select_option_index(idx);
                 if (_doc) _doc->mark_dirty();
                 _js.dispatch_input_event(sel, "input", DomInputEvent{"", "insertReplacementText"});
+                if (has_pending_navigation()) { _mousedown_node = nullptr; return; }
                 _js.dispatch_event(sel, "change");
             }
             _mousedown_node = nullptr;
@@ -3447,7 +3469,9 @@ void Browser::handle_mouse_down(const InputEvent& ev) {
                                  ev.button, _pointer_buttons, 1, "mouse",
                                  ev.ctrl, ev.shift, ev.alt, ev.meta, _click_detail, nullptr);
     bool pd_ok = _js.dispatch_pointer_event(hit, "pointerdown", pe);
+    if (has_pending_navigation()) return;
     bool md_ok = _js.dispatch_mouse_event(hit, "mousedown", pe);
+    if (has_pending_navigation()) return;
 
     if (ev.button == 0 && pd_ok && md_ok) {
         Node* foc = nearest_focusable(hit);
@@ -3509,7 +3533,9 @@ void Browser::handle_mouse_up(const InputEvent& ev) {
                                      ev.button, _pointer_buttons, 1, "mouse",
                                      ev.ctrl, ev.shift, ev.alt, ev.meta, _click_detail, nullptr);
         _js.dispatch_pointer_event(hit, "pointerup", pe);
+        if (has_pending_navigation()) { _mousedown_node = nullptr; return; }
         _js.dispatch_mouse_event(hit, "mouseup", pe);
+        if (has_pending_navigation()) { _mousedown_node = nullptr; return; }
     }
 
     Node* down_node = _mousedown_node;
@@ -3530,9 +3556,11 @@ void Browser::handle_click(int mx, int my) {
     InputEvent md{};
     md.type = EventType::MouseDown; md.x = mx; md.y = my; md.button = 0; md.buttons_mask = 1;
     handle_mouse_down(md);
+    if (flush_pending_navigation()) return;
     InputEvent mu{};
     mu.type = EventType::MouseUp; mu.x = mx; mu.y = my; mu.button = 0; mu.buttons_mask = 0;
     handle_mouse_up(mu);
+    flush_pending_navigation();
 }
 
 void Browser::activate_element(Node* hit, const InputEvent& ev, float dx, float dy) {
@@ -3541,9 +3569,11 @@ void Browser::activate_element(Node* hit, const InputEvent& ev, float dx, float 
                                  0, 0, 1, "mouse", ev.ctrl, ev.shift, ev.alt, ev.meta,
                                  std::max(1, _click_detail), nullptr);
     if (!_js.dispatch_mouse_event(hit, "click", pe)) return; // preventDefault() cancelled activation
+    if (has_pending_navigation()) return; // onclick already queued form.submit() / location navigation
 
     if (_click_detail == 2) {
         _js.dispatch_mouse_event(hit, "dblclick", pe);
+        if (has_pending_navigation()) return;
     }
 
     // Walk ancestors for default HTML activation behavior
@@ -3683,7 +3713,12 @@ void Browser::activate_element(Node* hit, const InputEvent& ev, float dx, float 
 
         if (cur->tag == "a" && cur->has_attr("href")) {
             Url next = Url::resolve(_current_url, cur->attr("href"));
-            if (next.valid) navigate(next.str(), true);
+            if (next.valid) {
+                _pending_nav = {};
+                _pending_nav.kind = PendingNavigation::Kind::Get;
+                _pending_nav.url = std::move(next);
+                _pending_nav.push_history = true;
+            }
             return;
         }
     }
@@ -3736,9 +3771,10 @@ void Browser::reset_form(Node* form) {
     _doc->mark_dirty();
 }
 
-void Browser::submit_form(Node* form, Node* submitter, bool fire_event) {
+void Browser::submit_form(Node* form, Node* submitter, bool fire_event, bool defer) {
     if (!form || !_doc) return;
     if (fire_event && !_js.dispatch_submit_event(form, submitter)) return;
+    if (fire_event && has_pending_navigation()) return;
 
     // Collect enabled named form controls (HTML5 §4.10.21)
     std::vector<std::pair<std::string, std::string>> pairs;
@@ -3785,24 +3821,77 @@ void Browser::submit_form(Node* form, Node* submitter, bool fire_event) {
     if (!action_url.valid) return;
 
     std::string_view method = form->attr("method");
+    _pending_nav = {};
+    _pending_nav.push_history = true;
     if (ascii_ieq(method, "post")) {
-        HttpRequest req;
-        req.url = action_url;
-        req.method = "POST";
-        req.body = encoded;
-        req.headers.emplace_back("Content-Type", "application/x-www-form-urlencoded");
-        HttpResponse res = _http.send(req, 6);
-        Url final_u = res.final_url.valid ? res.final_url : action_url;
-        if (_history_idx + 1 < static_cast<int>(_history.size()))
-            _history.resize(static_cast<size_t>(_history_idx + 1));
-        _history.push_back(final_u);
-        _history_idx = static_cast<int>(_history.size()) - 1;
-        load_html(res.body_text(), final_u);
+        _pending_nav.kind = PendingNavigation::Kind::PostForm;
+        _pending_nav.url = std::move(action_url);
+        _pending_nav.body = std::move(encoded);
+        _pending_nav.content_type = "application/x-www-form-urlencoded";
     } else {
-        action_url.query = encoded;
+        action_url.query = std::move(encoded);
         action_url.fragment.clear();
-        navigate(action_url.str(), true);
+        _pending_nav.kind = PendingNavigation::Kind::Get;
+        _pending_nav.url = std::move(action_url);
     }
+    if (!defer) flush_pending_navigation();
+}
+
+bool Browser::flush_pending_navigation() {
+    if (_pending_nav.kind == PendingNavigation::Kind::None) return false;
+    PendingNavigation nav = std::move(_pending_nav);
+    _pending_nav = {};
+
+    if (nav.kind == PendingNavigation::Kind::Reload) {
+        if (_on_begin_navigation) _on_begin_navigation(_current_url.str());
+        reload();
+        return true;
+    }
+    if (nav.kind == PendingNavigation::Kind::Get) {
+        if (_on_begin_navigation) _on_begin_navigation(nav.url.str());
+        navigate(nav.url.str(), nav.push_history);
+        return true;
+    }
+    if (nav.kind == PendingNavigation::Kind::PostForm) {
+        if (_on_begin_navigation) _on_begin_navigation(nav.url.str());
+        if (_on_progress) _on_progress(0.08f, false);
+        if (_is_cancelled && _is_cancelled()) return true;
+
+        HttpRequest req;
+        req.url = nav.url;
+        req.method = "POST";
+        req.body = nav.body;
+        req.headers.emplace_back("Content-Type", nav.content_type.empty()
+                                     ? "application/x-www-form-urlencoded" : nav.content_type);
+        if (_current_url.valid && (_current_url.scheme == "http" || _current_url.scheme == "https")) {
+            req.headers.emplace_back("Referer", _current_url.str());
+            req.headers.emplace_back("Origin", _current_url.origin());
+        }
+        HttpResponse res = _http.send(req, 8);
+        if (_is_cancelled && _is_cancelled()) return true;
+        if (_on_progress) _on_progress(0.24f, false);
+        if (!res.error.empty() && res.body.empty()) {
+            std::string err_html =
+                "<!doctype html><html><head><title>Load Error</title><style>"
+                "body{font-family:sans-serif;padding:40px;background:#0f172a;color:#f8fafc;}"
+                ".err{max-width:600px;margin:0 auto;padding:24px;background:#1e293b;border:1px solid #ef4444;border-radius:10px;}"
+                "h1{color:#f87171;margin-top:0;}"
+                "</style></head><body><div class=\"err\"><h1>Unable to submit form</h1><p>" +
+                res.error + "</p><p>URL: " + nav.url.str() + "</p></div></body></html>";
+            load_html(err_html, nav.url);
+            return true;
+        }
+        Url final_u = res.final_url.valid ? res.final_url : nav.url;
+        if (nav.push_history) {
+            if (_history_idx + 1 < static_cast<int>(_history.size()))
+                _history.resize(static_cast<size_t>(_history_idx + 1));
+            _history.push_back(final_u);
+            _history_idx = static_cast<int>(_history.size()) - 1;
+        }
+        load_html(res.body_text(), final_u);
+        return true;
+    }
+    return false;
 }
 
 void Browser::handle_text_input(const InputEvent& ev) {
@@ -4369,6 +4458,7 @@ bool Browser::handle_event(const InputEvent& ev) {
     default:
         break;
     }
+    flush_pending_navigation();
     return true;
 }
 

@@ -3036,6 +3036,124 @@ void test_async_threaded_host() {
 #endif
 }
 
+void test_deferred_nav_cookies_and_vstack() {
+    // 1. RFC 6265 cookie jar: Domain= suffix matching, Path= prefix matching, Max-Age=0 deletion, cross-domain rejection
+    {
+        brwsr::HttpClient http;
+        brwsr::Url u_www = brwsr::Url::parse("https://www.example.com/shop/cart");
+        brwsr::Url u_sub = brwsr::Url::parse("https://checkout.example.com/pay");
+        brwsr::Url u_other = brwsr::Url::parse("https://evil.org/pay");
+        http.store_set_cookie(u_www, "sid=abc123; Domain=.example.com; Path=/; Secure");
+        http.store_set_cookie(u_www, "hostonly=1; Path=/shop");
+        http.store_set_cookie(u_www, "bad=999; Domain=evil.org; Path=/");
+        std::string h_www = http.build_cookie_header(u_www);
+        std::string h_sub = http.build_cookie_header(u_sub);
+        std::string h_other = http.build_cookie_header(u_other);
+        CHECK(h_www.find("sid=abc123") != std::string::npos);
+        CHECK(h_www.find("hostonly=1") != std::string::npos);
+        CHECK(h_sub.find("sid=abc123") != std::string::npos);
+        CHECK(h_sub.find("hostonly=1") == std::string::npos);
+        CHECK(h_other.empty());
+        http.store_set_cookie(u_www, "sid=; Domain=example.com; Path=/; Max-Age=0");
+        CHECK(http.build_cookie_header(u_sub).find("sid=") == std::string::npos);
+    }
+
+    // 1b. CSS Color 4 calc() inside hsl()/hsla() channels (CSS Values 4 §10.9)
+    {
+        brwsr::Color c{};
+        CHECK(brwsr::parse_css_color("hsl(223 calc(1 * 6.7%) 20.6% / 1)", c));
+        CHECK(c.a == 255 && c.r >= 45 && c.r <= 58 && c.b > c.r);
+        CHECK(brwsr::parse_css_color("hsla(220, calc(1 * 8.9%), 91%, 0.5)", c));
+        CHECK(c.a >= 126 && c.a <= 129 && c.r >= 225 && c.g >= 225 && c.b >= 230);
+    }
+
+    // 1c. CSS custom property prefix collision (`--foo: hsl(var(--foo-hsl)/1)` must NOT self-reference)
+    {
+        brwsr::Browser b(640, 480, true);
+        b.load_html(
+            "<!doctype html><html><head><style>"
+            ":root { --n2: hsl(var(--n2-hsl)/1); --n2-hsl: 220 calc(1 * 8.9%) 91%; }"
+            "h1 { color: var(--n2); }"
+            "</style></head><body><h1 id='t'>Hi</h1></body></html>",
+            brwsr::Url::parse("https://example.test/"));
+        b.update();
+        std::string res;
+        b.js_engine().eval("getComputedStyle(document.getElementById('t')).color", &res);
+        CHECK(res.find("rgb(230") != std::string::npos || res.find("rgb(229") != std::string::npos ||
+              res.find("rgb(231") != std::string::npos);
+    }
+
+#ifdef BRWSR_HAS_RIVR_JS
+    // 2. rivr vstack reallocation safety inside Array.prototype.forEach/map/filter/reduce callbacks
+    {
+        brwsr::Browser b(640, 480, true);
+        b.load_html("<!doctype html><html><body></body></html>", brwsr::Url::parse("https://example.test/"));
+        std::string res, err;
+        bool ok = b.js_engine().eval(R"JS(
+            function deep(n) {
+                if (n <= 0) return 1;
+                let a = n, b = n + 1, c = n + 2, d = n + 3;
+                return deep(n - 1) + (a - a) + (b - b) + (c - c) + (d - d);
+            }
+            const arr = [];
+            for (let i = 0; i < 40; i++) arr.push(i);
+            let sum = 0;
+            arr.forEach(function(x) { sum += x + deep(x === 16 ? 250 : 2); });
+            const mapped = arr.map(function(x) { return x + deep(x === 10 ? 250 : 1); });
+            const filtered = arr.filter(function(x) { deep(x === 12 ? 250 : 1); return x % 2 === 0; });
+            const reduced = arr.reduce(function(acc, x) { deep(x === 14 ? 250 : 1); return acc + x; }, 0);
+            `${sum}:${mapped.length}:${filtered.length}:${reduced}`;
+        )JS", &res, &err);
+        CHECK(ok);
+        CHECK(res == "820:40:20:780");
+    }
+
+    // 3. Deferred form.submit() inside onclick (must not UAF active JSRuntime or old DOM!)
+    {
+        brwsr::Browser b(640, 480, true);
+        b.load_html(
+            "<!doctype html><html><body>"
+            "<form id='cart' action='about:blank' method='get'>"
+            "<input type='hidden' name='item' value='Widget'/>"
+            "</form>"
+            "<button id='buy' style='width:120px;height:40px' "
+            "onclick=\"window.__tail=0; document.forms['cart'].elements['item'].value='ExactScan'; "
+            "document.forms['cart'].submit(); window.__tail=42;\">Buy</button>"
+            "</body></html>",
+            brwsr::Url::parse("https://example.test/store"));
+        b.update();
+        const brwsr::LayoutBox* btn = b.layout_root()->find_box(b.document()->get_element_by_id("buy"));
+        CHECK(btn != nullptr);
+        if (btn) {
+            int cx = static_cast<int>(btn->border_box.x + btn->border_box.w * 0.5f);
+            int cy = static_cast<int>(btn->border_box.y + btn->border_box.h * 0.5f);
+            b.click_at(cx, cy);
+            CHECK(b.current_url().str().find("item=ExactScan") != std::string::npos);
+        }
+    }
+
+    // 4. Deferred location.href navigation from JS onclick
+    {
+        brwsr::Browser b(640, 480, true);
+        b.load_html(
+            "<!doctype html><html><body>"
+            "<button id='go' style='width:120px;height:40px' "
+            "onclick=\"location.href='data:text/html,<title>NavigatedOK</title><h1>OK</h1>';\">Go</button>"
+            "</body></html>",
+            brwsr::Url::parse("https://example.test/"));
+        b.update();
+        const brwsr::LayoutBox* btn = b.layout_root()->find_box(b.document()->get_element_by_id("go"));
+        CHECK(btn != nullptr);
+        if (btn) {
+            int cx = static_cast<int>(btn->border_box.x + btn->border_box.w * 0.5f);
+            int cy = static_cast<int>(btn->border_box.y + btn->border_box.h * 0.5f);
+            b.click_at(cx, cy);
+            CHECK(b.document() && b.document()->title == "NavigatedOK");
+        }
+    }
+#endif
+}
+
 } // namespace
 
 int main() {
@@ -3073,6 +3191,7 @@ int main() {
     test_wave12_standards();
     test_wave13_legacy_and_layout_standards();
     test_async_threaded_host();
+    test_deferred_nav_cookies_and_vstack();
 
     std::printf("brwsr tests: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

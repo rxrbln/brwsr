@@ -728,8 +728,24 @@ void restore_counters(CounterEnv& env, const std::vector<CounterSave>& saves) {
 void apply_decl(ComputedStyle& st, const ComputedStyle* parent, const std::string& prop, std::string_view raw_val,
                 float parent_font, float root_font, float vw, float vh, std::string* out_content_expr = nullptr) {
     if (prop.size() >= 2 && prop[0] == '-' && prop[1] == '-') {
-        // Resolve self-referencing custom properties (e.g. `--x: var(--x, 10px)`) against inherited value
-        if (raw_val.find(prop) != std::string_view::npos && parent) {
+        // Resolve self-referencing custom properties (e.g. `--x: var(--x, 10px)`) against inherited value.
+        // Match whole custom-ident token only so `--neutral-66: hsl(var(--neutral-66-hsl)/1)` is NOT
+        // mistaken for a self-reference!
+        bool self_ref = false;
+        auto is_ident_ch = [](char c) -> bool {
+            unsigned char u = static_cast<unsigned char>(c);
+            return (u >= 'a' && u <= 'z') || (u >= 'A' && u <= 'Z') ||
+                   (u >= '0' && u <= '9') || u == '-' || u == '_' || u >= 0x80;
+        };
+        size_t pos = 0;
+        while ((pos = raw_val.find(prop, pos)) != std::string_view::npos) {
+            size_t end = pos + prop.size();
+            bool left_ok = (pos == 0 || !is_ident_ch(raw_val[pos - 1]));
+            bool right_ok = (end == raw_val.size() || !is_ident_ch(raw_val[end]));
+            if (left_ok && right_ok) { self_ref = true; break; }
+            pos = end;
+        }
+        if (self_ref && parent) {
             st.custom_props[prop] = resolve_vars(raw_val, parent->custom_props);
         } else {
             st.custom_props[prop] = std::string(raw_val);

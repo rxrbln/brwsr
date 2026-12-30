@@ -75,6 +75,8 @@ public:
 
     void set_user_agent(std::string ua) { _user_agent = std::move(ua); }
     const std::string& user_agent() const { return _user_agent; }
+    void store_set_cookie(const Url& url, std::string_view set_cookie_header);
+    std::string build_cookie_header(const Url& url);
     void clear_cache();
 
 private:
@@ -83,6 +85,14 @@ private:
         uint64_t id = 0;
         HttpRequest req;
         int max_redirects = 8;
+    };
+    struct StoredCookie {
+        std::string name;
+        std::string value;
+        std::string domain;
+        std::string path = "/";
+        bool host_only = true;
+        bool secure = false;
     };
 
     HttpResponse fetch_uncached(const Url& url, int max_redirects, bool xhr,
@@ -108,7 +118,7 @@ private:
 
     std::string _user_agent = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) brwsr/0.1 Safari/537.36";
     std::unordered_map<std::string, HttpResponse> _cache;
-    std::unordered_map<std::string, std::unordered_map<std::string, std::string>> _cookies; // host -> (name -> value)
+    std::vector<StoredCookie> _cookies;
     std::unique_ptr<ConnPool> _pool;
 
     std::deque<PendingAsync> _async_queue;
