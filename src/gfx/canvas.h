@@ -46,9 +46,14 @@ class Canvas2D {
 public:
     explicit Canvas2D(std::shared_ptr<Image> backing = nullptr, int width = 300, int height = 150);
 
+    // Memory budget for one canvas (1 GiB RGBA8); larger ones keep their size but hold no pixels.
+    static constexpr int kMaxDimension = 32767;
+    static constexpr int64_t kMaxPixels = int64_t{1} << 28;
+
     void resize(int width, int height);
-    int width() const { return _img ? _img->width : 0; }
-    int height() const { return _img ? _img->height : 0; }
+    // Size asked for by the page, also when it is over the budget.
+    int width() const { return _req_w; }
+    int height() const { return _req_h; }
     std::shared_ptr<Image> image() const { return _img; }
 
     // State stack & transforms
@@ -132,6 +137,8 @@ private:
     void stroke_polys(const std::vector<Subpath>& polys, Color solid, const CanvasGradientSpec& grad);
 
     std::shared_ptr<Image> _img;
+    int _req_w = 0;
+    int _req_h = 0;
     State _state;
     std::vector<State> _stack;
     std::vector<Subpath> _path;

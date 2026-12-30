@@ -58,6 +58,9 @@
 #include <unistd.h>
 #endif
 
+void run_gfx_tests();
+extern int g_gfx_pass, g_gfx_fail;
+
 namespace {
 
 int g_pass = 0, g_fail = 0;
@@ -7944,6 +7947,9 @@ int main() {
     run_net_tests();
     g_pass += g_net_pass;
     g_fail += g_net_fail;
+    run_gfx_tests();
+    g_pass += g_gfx_pass;
+    g_fail += g_gfx_fail;
     test_url();
     test_color();
     test_html_dom();

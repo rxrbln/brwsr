@@ -76,8 +76,14 @@ Canvas2D::Canvas2D(std::shared_ptr<Image> backing, int width, int height)
 }
 
 void Canvas2D::resize(int width, int height) {
-    int w = std::clamp(width, 1, 2048);
-    int h = std::clamp(height, 1, 2048);
+    _req_w = width;
+    _req_h = height;
+    int w = std::max(width, 0);
+    int h = std::max(height, 0);
+    if (w > kMaxDimension || h > kMaxDimension ||
+        static_cast<int64_t>(w) * h > kMaxPixels) {
+        w = h = 0;
+    }
     if (!_img) _img = std::make_shared<Image>();
     if (_img->gl_tex_id != 0 && (_img->width != w || _img->height != h)) {
         retire_gl_texture(_img->gl_tex_id);
@@ -809,7 +815,7 @@ void Canvas2D::draw_image(const Image& src, float sx, float sy, float sw, float 
 }
 
 void Canvas2D::get_image_data(int x, int y, int w, int h, std::vector<uint8_t>& out_rgba) const {
-    if (w <= 0 || h <= 0 || w > 8192 || h > 8192) { out_rgba.clear(); return; }
+    if (w <= 0 || h <= 0 || static_cast<int64_t>(w) * h > kMaxPixels) { out_rgba.clear(); return; }
     out_rgba.assign(static_cast<size_t>(w) * static_cast<size_t>(h) * 4u, 0);
     if (!_img || !_img->valid()) return;
     for (int row = 0; row < h; ++row) {
@@ -826,7 +832,7 @@ void Canvas2D::get_image_data(int x, int y, int w, int h, std::vector<uint8_t>& 
 }
 
 void Canvas2D::put_image_data(const uint8_t* rgba, int w, int h, int dx, int dy) {
-    if (!_img || !_img->valid() || !rgba || w <= 0 || h <= 0 || w > 8192 || h > 8192) return;
+    if (!_img || !_img->valid() || !rgba || w <= 0 || h <= 0) return;
     if (_img.use_count() > 1) {
         _img = std::make_shared<Image>(*_img);
         _img->gl_tex_id = 0;

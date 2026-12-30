@@ -16402,8 +16402,8 @@ void init_dom_bindings(DomBridge* b) {
             }
         }
         int cw = 300, ch = 150;
-        if (n->has_attr("width")) { float fw = 0; if (parse_float(n->attr("width"), fw) && fw > 0) cw = static_cast<int>(fw); }
-        if (n->has_attr("height")) { float fh = 0; if (parse_float(n->attr("height"), fh) && fh > 0) ch = static_cast<int>(fh); }
+        if (n->has_attr("width")) { float fw = 0; if (parse_float(n->attr("width"), fw) && fw > 0) cw = static_cast<int>(std::min(fw, 1e9f)); }
+        if (n->has_attr("height")) { float fh = 0; if (parse_float(n->attr("height"), fh) && fh > 0) ch = static_cast<int>(std::min(fh, 1e9f)); }
         auto& slot = br->canvases[n->id];
         bool created = false;
         if (!slot) {
