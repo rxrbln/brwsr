@@ -248,6 +248,7 @@ public:
 
     // CSS Transitions Runtime
     size_t active_transition_count() const { return _active_transitions.size(); }
+    bool has_animated_images() const { return _has_animated_images; }
 
     const DisplayList& display_list() const { return _dl; }
     const SoftwareRenderer& software_renderer() const { return _sw; }
@@ -310,6 +311,7 @@ private:
     bool tick_css_animations(float dt_sec);
     bool tick_css_transitions(float dt_sec);
     bool tick_media_players(float dt_sec);
+    bool tick_animated_images(float dt_sec);
     MediaElementPlayer* ensure_media_player(Node* node);
     void load_media_element(Node* node, std::string_view override_src = {});
     void collect_media_elements();
@@ -503,6 +505,7 @@ private:
     uint64_t _synthetic_ms = 0;
     float    _anim_time_sec = 0.0f;
     bool     _has_active_animations = false;
+    bool     _has_animated_images = false;
     bool     _pending_interactive_iframes = false;
     struct PendingNavigation {
         enum class Kind { None, Get, PostForm, Reload };

@@ -4,6 +4,7 @@
 
 #include "gfx/image.h"
 #include "gfx/svg.h"
+#include "gfx/webp_anim.h"
 
 #include "abi/endian.h"
 #include "media/image.h"
@@ -476,29 +477,61 @@ bool decode_avif_internal(const uint8_t* data, size_t len, Image& out) {
     return out.valid();
 }
 
+void reset_anim_state(Image& out) {
+    out.gl_tex_id = 0;
+    out.frames.clear();
+    out.loop_count = 0;
+    out.current_frame = 0;
+    out.completed_loops = 0;
+    out.anim_elapsed_ms = 0.0;
+    out.anim_version = 0;
+    out.gl_tex_version = 0;
+}
+
 bool from_media_frame(media::ImageFrame&& src, Image& out) {
     if (!src.valid() || src.format != media::PixelFormat::Rgba8) return false;
+    reset_anim_state(out);
     out.width = static_cast<int>(src.width);
     out.height = static_cast<int>(src.height);
     out.rgba = std::move(src.pixels);
-    out.gl_tex_id = 0;
     return true;
 }
 
 bool from_usr_rgba(usr::ImageRgba&& src, Image& out) {
     if (!src.valid()) return false;
+    reset_anim_state(out);
     out.width = src.width;
     out.height = src.height;
     out.rgba = std::move(src.rgba);
-    out.gl_tex_id = 0;
     return true;
 }
 
 } // namespace
 
 bool decode_png(const uint8_t* data, size_t len, Image& out) {
-    usr::ImageRgba tmp;
-    return usr::decode_png(data, len, tmp) && from_usr_rgba(std::move(tmp), out);
+    std::vector<usr::PngFrame> frames;
+    uint32_t loop_count = 0;
+    if (!usr::decode_apng_frames(data, len, frames, loop_count) || frames.empty() || !frames[0].image.valid()) {
+        return false;
+    }
+    reset_anim_state(out);
+    out.width = frames[0].image.width;
+    out.height = frames[0].image.height;
+    if (frames.size() > 1u) {
+        out.rgba = frames[0].image.rgba;
+        out.loop_count = loop_count;
+        out.frames.reserve(frames.size());
+        for (auto& f : frames) {
+            if (f.image.width == out.width && f.image.height == out.height && f.image.valid()) {
+                uint32_t d = f.delay_ms < 10u ? 10u : f.delay_ms;
+                out.frames.push_back({std::move(f.image.rgba), d});
+            }
+        }
+        if (out.frames.size() <= 1u) out.frames.clear();
+    } else {
+        out.rgba = std::move(frames[0].image.rgba);
+    }
+    return out.valid();
 }
 
 bool decode_jpeg(const uint8_t* data, size_t len, Image& out) {
@@ -507,16 +540,60 @@ bool decode_jpeg(const uint8_t* data, size_t len, Image& out) {
 }
 
 bool decode_jxl(const uint8_t* data, size_t len, Image& out) {
-    usr::ImageRgba tmp;
-    return usr::decode_jxl(data, len, tmp) && from_usr_rgba(std::move(tmp), out);
+    std::vector<usr::JxlFrame> frames;
+    if (!usr::decode_jxl_frames(data, len, frames) || frames.empty() || !frames[0].image.valid()) {
+        return false;
+    }
+    reset_anim_state(out);
+    out.width = frames[0].image.width;
+    out.height = frames[0].image.height;
+    if (frames.size() > 1u) {
+        out.rgba = frames[0].image.rgba;
+        out.loop_count = 0;
+        out.frames.reserve(frames.size());
+        for (auto& f : frames) {
+            if (f.image.width == out.width && f.image.height == out.height && f.image.valid()) {
+                uint32_t d = f.duration_ms < 10u ? 10u : f.duration_ms;
+                out.frames.push_back({std::move(f.image.rgba), d});
+            }
+        }
+        if (out.frames.size() <= 1u) out.frames.clear();
+    } else {
+        out.rgba = std::move(frames[0].image.rgba);
+    }
+    return out.valid();
 }
 
 bool decode_gif(const uint8_t* data, size_t len, Image& out) {
-    usr::ImageRgba tmp;
-    return usr::decode_gif(data, len, tmp) && from_usr_rgba(std::move(tmp), out);
+    std::vector<usr::GifFrame> frames;
+    uint32_t loop_count = 0;
+    if (!usr::decode_gif_frames(data, len, frames, loop_count) || frames.empty() || !frames[0].image.valid()) {
+        return false;
+    }
+    reset_anim_state(out);
+    out.width = frames[0].image.width;
+    out.height = frames[0].image.height;
+    if (frames.size() > 1u) {
+        out.rgba = frames[0].image.rgba;
+        out.loop_count = loop_count;
+        out.frames.reserve(frames.size());
+        for (auto& f : frames) {
+            if (f.image.width == out.width && f.image.height == out.height && f.image.valid()) {
+                uint32_t d = f.delay_ms < 20u ? 100u : f.delay_ms;
+                out.frames.push_back({std::move(f.image.rgba), d});
+            }
+        }
+        if (out.frames.size() <= 1u) out.frames.clear();
+    } else {
+        out.rgba = std::move(frames[0].image.rgba);
+    }
+    return out.valid();
 }
 
 bool decode_webp(const uint8_t* data, size_t len, Image& out) {
+    if (decode_webp_animated(data, len, out)) {
+        return true;
+    }
     usr::ImageRgba tmp;
     return usr::decode_webp(data, len, tmp) && from_usr_rgba(std::move(tmp), out);
 }
@@ -533,6 +610,16 @@ bool decode_ppm(const uint8_t* data, size_t len, Image& out) {
 
 bool decode_image(const uint8_t* data, size_t len, Image& out) {
     if (!data || len < 4) return false;
+    switch (media::detect_image_codec(data, len)) {
+    case media::CodecId::Png:  return decode_png(data, len, out);
+    case media::CodecId::Gif:  return decode_gif(data, len, out);
+    case media::CodecId::Webp: return decode_webp(data, len, out);
+    case media::CodecId::Jxl:  return decode_jxl(data, len, out);
+    case media::CodecId::Jpeg: return decode_jpeg(data, len, out);
+    case media::CodecId::Bmp:  return decode_bmp(data, len, out);
+    case media::CodecId::Pnm:  return decode_ppm(data, len, out);
+    default: break;
+    }
     media::ImageFrame frame;
     if (media::decode_image(data, len, frame)) {
         return from_media_frame(std::move(frame), out);

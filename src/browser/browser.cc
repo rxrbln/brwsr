@@ -558,6 +558,7 @@ bool Browser::load_html(std::string_view html, const Url& base_url) {
     _animated_nodes.clear();
     _page_dl_snap.reset();
     _images.clear();
+    _has_animated_images = false;
     _tiles.clear();
     _executed_scripts.clear();
     _seen_module_urls.clear();
@@ -1234,6 +1235,7 @@ bool Browser::load_html(std::string_view html, const Url& base_url) {
             out_w = img->width;
             out_h = img->height;
             if (img_node) img_node->media_image = img;
+            if (img->is_animated()) _has_animated_images = true;
             _images[key] = std::move(img);
             if (_doc) { _doc->dirty_layout = true; _doc->dirty_paint = true; }
             return true;
@@ -1268,6 +1270,7 @@ bool Browser::load_html(std::string_view html, const Url& base_url) {
         out_w = img->width;
         out_h = img->height;
         if (img_node) img_node->media_image = img;
+        if (img->is_animated()) _has_animated_images = true;
         _images[key] = img;
         if (ukey != key) _images[ukey] = std::move(img);
         if (_doc) { _doc->dirty_layout = true; _doc->dirty_paint = true; }
@@ -1834,7 +1837,10 @@ void Browser::collect_visible_images() {
                 }
             }
             for (size_t i = 0; i < sync_reqs.size(); ++i) {
-                if (decoded[i]) _images[sync_reqs[i].first] = std::move(decoded[i]);
+                if (decoded[i]) {
+                    if (decoded[i]->is_animated()) _has_animated_images = true;
+                    _images[sync_reqs[i].first] = std::move(decoded[i]);
+                }
             }
         }
     }
@@ -1937,6 +1943,7 @@ bool Browser::drain_async_fetches() {
     bool any_new = false;
     for (auto& j : jobs) {
         if (j.decoded) {
+            if (j.decoded->is_animated()) _has_animated_images = true;
             _images[j.raw_key] = std::move(j.decoded);
             any_new = true;
         }
@@ -2345,7 +2352,7 @@ void Browser::reset_zoom(bool smooth) {
 
 bool Browser::needs_redraw() const {
     if (_dirty_present || _dirty_chrome) return true;
-    if (_has_active_animations || !_active_transitions.empty()) return true;
+    if (_has_active_animations || _has_animated_images || !_active_transitions.empty()) return true;
     if (_banner_timer_sec > 0.0f) return true;
     if (_http.has_pending_async()) return true;
     if (_doc && (_doc->dirty_style || _doc->dirty_layout || _doc->dirty_paint)) return true;
@@ -2465,6 +2472,9 @@ bool Browser::tick_frame(bool allow_idle_prerender, float dt_sec) {
         moved = true;
     }
     if (tick_media_players(dt)) {
+        moved = true;
+    }
+    if (tick_animated_images(dt)) {
         moved = true;
     }
     if (_banner_timer_sec > 0.0f) {
@@ -3497,6 +3507,37 @@ bool Browser::tick_media_players(float dt_sec) {
         _dirty_present = true;
     }
     return any_dirty;
+}
+
+bool Browser::tick_animated_images(float dt_sec) {
+    if (!_doc || !_has_animated_images || _images.empty()) return false;
+    const double dt_ms = static_cast<double>(dt_sec) * 1000.0;
+    bool any_changed = false;
+    bool any_still_playing = false;
+    std::vector<Image*> seen;
+    seen.reserve(_images.size());
+    for (auto& kv : _images) {
+        Image* img = kv.second.get();
+        if (!img || !img->is_animated()) continue;
+        bool dup = false;
+        for (Image* s : seen) {
+            if (s == img) { dup = true; break; }
+        }
+        if (dup) continue;
+        seen.push_back(img);
+        if (img->advance_animation(dt_ms)) {
+            any_changed = true;
+        }
+        if (img->loop_count == 0 || img->completed_loops < img->loop_count) {
+            any_still_playing = true;
+        }
+    }
+    _has_animated_images = any_still_playing;
+    if (any_changed) {
+        _doc->dirty_paint = true;
+        _dirty_present = true;
+    }
+    return any_changed;
 }
 
 bool Browser::tick_css_animations(float dt_sec) {

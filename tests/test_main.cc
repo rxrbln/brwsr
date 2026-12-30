@@ -5727,6 +5727,404 @@ void test_agent2_modern_css_layout() {
     }
 }
 
+void test_agent9_animated_images() {
+    auto b64_encode = [](const std::vector<uint8_t>& in) -> std::string {
+        static constexpr char kTab[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        std::string out;
+        out.reserve(((in.size() + 2u) / 3u) * 4u);
+        for (size_t i = 0; i < in.size(); i += 3u) {
+            uint32_t v = static_cast<uint32_t>(in[i]) << 16;
+            if (i + 1u < in.size()) v |= static_cast<uint32_t>(in[i + 1u]) << 8;
+            if (i + 2u < in.size()) v |= static_cast<uint32_t>(in[i + 2u]);
+            out.push_back(kTab[(v >> 18) & 63u]);
+            out.push_back(kTab[(v >> 12) & 63u]);
+            out.push_back((i + 1u < in.size()) ? kTab[(v >> 6) & 63u] : '=');
+            out.push_back((i + 2u < in.size()) ? kTab[v & 63u] : '=');
+        }
+        return out;
+    };
+
+    // Helper: minimal uncompressed GIF LZW payload (min_code_size=2 -> clear=4, eoi=5, 3-bit codes)
+    auto emit_gif_lzw = [](std::vector<uint8_t>& dst, const std::vector<uint8_t>& idxs) {
+        dst.push_back(2u); // LZW minimum code size = 2
+        std::vector<uint8_t> packed;
+        uint32_t bitbuf = 0;
+        int bitcnt = 0;
+        auto push_code = [&](uint32_t c) {
+            bitbuf |= (c & 7u) << bitcnt;
+            bitcnt += 3;
+            while (bitcnt >= 8) {
+                packed.push_back(static_cast<uint8_t>(bitbuf & 0xFFu));
+                bitbuf >>= 8;
+                bitcnt -= 8;
+            }
+        };
+        push_code(4u); // clear
+        for (uint8_t idx : idxs) {
+            push_code(idx & 3u);
+            push_code(4u); // keep code size fixed at 3 bits
+        }
+        push_code(5u); // EOI
+        if (bitcnt > 0) packed.push_back(static_cast<uint8_t>(bitbuf & 0xFFu));
+        dst.push_back(static_cast<uint8_t>(packed.size()));
+        dst.insert(dst.end(), packed.begin(), packed.end());
+        dst.push_back(0u); // block terminator
+    };
+
+    auto push_gif_gce = [](std::vector<uint8_t>& dst, uint8_t disposal, bool has_trans, uint16_t delay_cs, uint8_t tidx) {
+        dst.push_back(0x21); dst.push_back(0xF9); dst.push_back(4u);
+        dst.push_back(static_cast<uint8_t>(((disposal & 7u) << 2) | (has_trans ? 1u : 0u)));
+        dst.push_back(static_cast<uint8_t>(delay_cs & 0xFFu));
+        dst.push_back(static_cast<uint8_t>((delay_cs >> 8) & 0xFFu));
+        dst.push_back(tidx);
+        dst.push_back(0u);
+    };
+
+    auto push_gif_frame = [&](std::vector<uint8_t>& dst, uint16_t x, uint16_t y, uint16_t w, uint16_t h,
+                              const std::vector<uint8_t>& idxs) {
+        dst.push_back(0x2C);
+        dst.push_back(static_cast<uint8_t>(x & 0xFFu)); dst.push_back(static_cast<uint8_t>(x >> 8));
+        dst.push_back(static_cast<uint8_t>(y & 0xFFu)); dst.push_back(static_cast<uint8_t>(y >> 8));
+        dst.push_back(static_cast<uint8_t>(w & 0xFFu)); dst.push_back(static_cast<uint8_t>(w >> 8));
+        dst.push_back(static_cast<uint8_t>(h & 0xFFu)); dst.push_back(static_cast<uint8_t>(h >> 8));
+        dst.push_back(0u); // no LCT, not interlaced
+        emit_gif_lzw(dst, idxs);
+    };
+
+    // 1. Multi-frame GIF89a: GCE delays (<20ms -> 100ms), transparency, disposal 1/2/3, NETSCAPE2.0 loop_count
+    {
+        std::vector<uint8_t> gif = {
+            'G','I','F','8','9','a',
+            2, 0, 2, 0,       // 2x2 logical screen
+            0x91, 0, 0,       // GCT present, 4 entries (size=1 => 2^(1+1)=4)
+            255, 0, 0,        // idx 0: Red
+            0, 255, 0,        // idx 1: Green
+            0, 0, 255,        // idx 2: Blue
+            255, 255, 255,    // idx 3: White
+            // NETSCAPE2.0 application extension with loop_count = 2
+            0x21, 0xFF, 11, 'N','E','T','S','C','A','P','E','2','.','0',
+            3, 1, 2, 0, 0
+        };
+        // Frame 0: full 2x2 Red, delay=4cs (40ms), disposal=1 (none)
+        push_gif_gce(gif, 1, false, 4, 0);
+        push_gif_frame(gif, 0, 0, 2, 2, {0, 0, 0, 0});
+        // Frame 1: 2x1 at (0,0) with [transparent(3), Green(1)], delay=0cs (->100ms), disposal=2 (restore bg)
+        push_gif_gce(gif, 2, true, 0, 3);
+        push_gif_frame(gif, 0, 0, 2, 1, {3, 1});
+        // Frame 2: 2x1 Blue at (0,1), delay=5cs (50ms), disposal=3 (restore previous)
+        push_gif_gce(gif, 3, false, 5, 0);
+        push_gif_frame(gif, 0, 1, 2, 1, {2, 2});
+        // Frame 3: 1x1 White at (0,0), delay=6cs (60ms), disposal=0
+        push_gif_gce(gif, 0, false, 6, 0);
+        push_gif_frame(gif, 0, 0, 1, 1, {3});
+        gif.push_back(0x3B);
+
+        brwsr::Image img;
+        CHECK(brwsr::decode_image(gif.data(), gif.size(), img));
+        CHECK(img.valid() && img.width == 2 && img.height == 2);
+        CHECK(img.is_animated() && img.frames.size() == 4u && img.loop_count == 2u);
+        CHECK(img.frames[0].delay_ms == 40u);
+        CHECK(img.frames[1].delay_ms == 100u); // GIF 0ms clamped to 100ms
+        CHECK(img.frames[2].delay_ms == 50u);
+        CHECK(img.frames[3].delay_ms == 60u);
+
+        auto px = [&](size_t fi, int x, int y) {
+            return img.frames[fi].rgba.data() + (static_cast<size_t>(y) * 2u + static_cast<size_t>(x)) * 4u;
+        };
+        // Frame 0: all Red
+        CHECK(px(0, 0, 0)[0] == 255 && px(0, 0, 0)[1] == 0 && px(0, 0, 0)[3] == 255);
+        // Frame 1: (0,0) preserved Red via transparency, (1,0) Green
+        CHECK(px(1, 0, 0)[0] == 255 && px(1, 0, 0)[1] == 0 && px(1, 0, 0)[3] == 255);
+        CHECK(px(1, 1, 0)[0] == 0 && px(1, 1, 0)[1] == 255 && px(1, 1, 0)[3] == 255);
+        // Frame 2: top row cleared to transparent by frame 1 disposal=2, bottom row Blue
+        CHECK(px(2, 0, 0)[3] == 0 && px(2, 1, 0)[3] == 0);
+        CHECK(px(2, 0, 1)[2] == 255 && px(2, 1, 1)[2] == 255);
+        // Frame 3: bottom row restored to Red by frame 2 disposal=3, (0,0) White
+        CHECK(px(3, 0, 0)[0] == 255 && px(3, 0, 0)[1] == 255 && px(3, 0, 0)[2] == 255 && px(3, 0, 0)[3] == 255);
+        CHECK(px(3, 0, 1)[0] == 255 && px(3, 0, 1)[2] == 0 && px(3, 0, 1)[3] == 255);
+
+        // Verify advance_animation honors loop_count = 2 and stops on final frame
+        CHECK(img.advance_animation(40.0) && img.current_frame == 1u && img.anim_version == 1u);
+        CHECK(img.advance_animation(100.0) && img.current_frame == 2u && img.anim_version == 2u);
+        CHECK(img.advance_animation(50.0) && img.current_frame == 3u && img.anim_version == 3u);
+        CHECK(img.advance_animation(60.0) && img.current_frame == 0u && img.completed_loops == 1u);
+        // Complete second loop (40 + 100 + 50 + 60 = 250ms)
+        CHECK(img.advance_animation(250.0) && img.current_frame == 3u && img.completed_loops == 2u);
+        CHECK(!img.advance_animation(500.0) && img.current_frame == 3u); // stopped after 2 loops
+    }
+
+    // 2. Multi-frame APNG: acTL, fcTL, IDAT + fdAT, BLEND_OP_OVER, DISPOSE_OP_BACKGROUND, delay floor
+    {
+        auto write_chunk = [](std::vector<uint8_t>& out, const char tag[4], const uint8_t* p, size_t n) {
+            uint8_t be[4];
+            abi::wr_be32(be, static_cast<uint32_t>(n));
+            out.insert(out.end(), be, be + 4);
+            size_t cs = out.size();
+            out.insert(out.end(), tag, tag + 4);
+            if (n) out.insert(out.end(), p, p + n);
+            abi::wr_be32(be, usr::png_detail::crc32_png(out.data() + cs, out.size() - cs));
+            out.insert(out.end(), be, be + 4);
+        };
+        auto zlib_rgba = [](int w, int h, const std::vector<uint8_t>& rgba) {
+            std::vector<uint8_t> raw;
+            const size_t stride = static_cast<size_t>(w) * 4u;
+            for (int y = 0; y < h; ++y) {
+                raw.push_back(0u); // None filter
+                raw.insert(raw.end(), rgba.begin() + static_cast<ptrdiff_t>(y * stride),
+                           rgba.begin() + static_cast<ptrdiff_t>((y + 1) * stride));
+            }
+            std::vector<uint8_t> z;
+            z.push_back(0x78); z.push_back(0x01);
+            z.push_back(0x01); // final stored block
+            uint16_t n16 = static_cast<uint16_t>(raw.size());
+            uint16_t nl = static_cast<uint16_t>(~n16);
+            z.push_back(static_cast<uint8_t>(n16 & 0xFF)); z.push_back(static_cast<uint8_t>(n16 >> 8));
+            z.push_back(static_cast<uint8_t>(nl & 0xFF));  z.push_back(static_cast<uint8_t>(nl >> 8));
+            z.insert(z.end(), raw.begin(), raw.end());
+            uint8_t adl[4];
+            abi::wr_be32(adl, usr::adler32(raw.data(), raw.size()));
+            z.insert(z.end(), adl, adl + 4);
+            return z;
+        };
+        auto make_fctl = [](uint32_t seq, uint32_t fw, uint32_t fh, uint32_t fx, uint32_t fy,
+                            uint16_t dn, uint16_t dd, uint8_t disp, uint8_t blend) {
+            std::vector<uint8_t> b(26, 0);
+            abi::wr_be32(b.data() + 0, seq);
+            abi::wr_be32(b.data() + 4, fw);
+            abi::wr_be32(b.data() + 8, fh);
+            abi::wr_be32(b.data() + 12, fx);
+            abi::wr_be32(b.data() + 16, fy);
+            abi::wr_be16(b.data() + 20, dn);
+            abi::wr_be16(b.data() + 22, dd);
+            b[24] = disp;
+            b[25] = blend;
+            return b;
+        };
+
+        std::vector<uint8_t> apng = {137, 80, 78, 71, 13, 10, 26, 10};
+        uint8_t ihdr[13]{};
+        abi::wr_be32(ihdr, 2u); abi::wr_be32(ihdr + 4, 2u);
+        ihdr[8] = 8; ihdr[9] = 6;
+        write_chunk(apng, "IHDR", ihdr, 13);
+
+        uint8_t actl[8]{};
+        abi::wr_be32(actl, 3u);     // num_frames = 3
+        abi::wr_be32(actl + 4, 0u); // num_plays = 0 (infinite)
+        write_chunk(apng, "acTL", actl, 8);
+
+        // Frame 0: 2x2 opaque Red via IDAT, 50ms (1/20), dispose=NONE, blend=SOURCE
+        auto f0 = make_fctl(0, 2, 2, 0, 0, 1, 20, 0, 0);
+        write_chunk(apng, "fcTL", f0.data(), f0.size());
+        auto z0 = zlib_rgba(2, 2, {255,0,0,255, 255,0,0,255, 255,0,0,255, 255,0,0,255});
+        write_chunk(apng, "IDAT", z0.data(), z0.size());
+
+        // Frame 1: 1x1 50% Blue at (1,0) via fdAT, 40ms (1/25), dispose=BACKGROUND, blend=OVER
+        auto f1 = make_fctl(1, 1, 1, 1, 0, 1, 25, 1, 1);
+        write_chunk(apng, "fcTL", f1.data(), f1.size());
+        auto z1 = zlib_rgba(1, 1, {0,0,255,128});
+        std::vector<uint8_t> fd1(4); abi::wr_be32(fd1.data(), 2u);
+        fd1.insert(fd1.end(), z1.begin(), z1.end());
+        write_chunk(apng, "fdAT", fd1.data(), fd1.size());
+
+        // Frame 2: 1x1 Green at (0,1) via fdAT, 0ms (->10ms floor), dispose=NONE, blend=SOURCE
+        auto f2 = make_fctl(3, 1, 1, 0, 1, 0, 0, 0, 0);
+        write_chunk(apng, "fcTL", f2.data(), f2.size());
+        auto z2 = zlib_rgba(1, 1, {0,255,0,255});
+        std::vector<uint8_t> fd2(4); abi::wr_be32(fd2.data(), 4u);
+        fd2.insert(fd2.end(), z2.begin(), z2.end());
+        write_chunk(apng, "fdAT", fd2.data(), fd2.size());
+
+        write_chunk(apng, "IEND", nullptr, 0);
+
+        brwsr::Image img;
+        CHECK(brwsr::decode_image(apng.data(), apng.size(), img));
+        CHECK(img.valid() && img.width == 2 && img.height == 2);
+        CHECK(img.is_animated() && img.frames.size() == 3u && img.loop_count == 0u);
+        CHECK(img.frames[0].delay_ms == 50u);
+        CHECK(img.frames[1].delay_ms == 40u);
+        CHECK(img.frames[2].delay_ms == 10u); // 0ms floored to 10ms
+
+        auto px = [&](size_t fi, int x, int y) {
+            return img.frames[fi].rgba.data() + (static_cast<size_t>(y) * 2u + static_cast<size_t>(x)) * 4u;
+        };
+        // Frame 1: (1,0) alpha-blended 50% blue over red -> purple, (0,0) remains red
+        CHECK(px(1, 1, 0)[0] > 110 && px(1, 1, 0)[0] < 145 && px(1, 1, 0)[2] > 110 && px(1, 1, 0)[2] < 145 && px(1, 1, 0)[3] == 255);
+        CHECK(px(1, 0, 0)[0] == 255 && px(1, 0, 0)[2] == 0);
+        // Frame 2: (1,0) disposed to transparent by frame 1, (0,1) Green
+        CHECK(px(2, 1, 0)[3] == 0);
+        CHECK(px(2, 0, 1)[1] == 255 && px(2, 0, 1)[3] == 255);
+    }
+
+    // 3. Multi-frame Animated WebP: VP8X + ANIM + multi-ANMF (VP8L sub-frames, blend=0/1, disposal=0/1)
+    {
+        auto make_solid_vp8l = [](uint32_t w, uint32_t h, uint8_t r, uint8_t g, uint8_t b, uint8_t a) {
+            std::vector<uint8_t> out;
+            out.push_back(0x2F);
+            uint64_t bb = 0;
+            int bc = 0;
+            auto put = [&](uint32_t val, int nbits) {
+                bb |= (static_cast<uint64_t>(val) & ((1ULL << nbits) - 1ULL)) << bc;
+                bc += nbits;
+                while (bc >= 8) {
+                    out.push_back(static_cast<uint8_t>(bb & 0xFFu));
+                    bb >>= 8;
+                    bc -= 8;
+                }
+            };
+            put(w - 1u, 14);
+            put(h - 1u, 14);
+            put(1u, 1); // alpha_is_used
+            put(0u, 3); // version
+            put(0u, 1); // no transform
+            put(0u, 1); // no color cache
+            put(0u, 1); // no meta huffman
+            // 5 single-symbol simple prefix codes: G, R, B, A, Dist
+            uint8_t syms[5] = {g, r, b, a, 0};
+            for (int i = 0; i < 5; ++i) {
+                put(1u, 1);       // simple code
+                put(0u, 1);       // 1 symbol
+                put(1u, 1);       // 8-bit symbol
+                put(syms[i], 8);
+            }
+            if (bc > 0) out.push_back(static_cast<uint8_t>(bb & 0xFFu));
+            return out;
+        };
+        auto append_chunk = [](std::vector<uint8_t>& dst, const char fourcc[4], const std::vector<uint8_t>& payload) {
+            dst.insert(dst.end(), fourcc, fourcc + 4);
+            uint8_t sz[4]; abi::wr_le32(sz, static_cast<uint32_t>(payload.size()));
+            dst.insert(dst.end(), sz, sz + 4);
+            dst.insert(dst.end(), payload.begin(), payload.end());
+            if (payload.size() & 1u) dst.push_back(0u);
+        };
+        auto wr24 = [](uint8_t* p, uint32_t v) {
+            p[0] = static_cast<uint8_t>(v & 0xFFu);
+            p[1] = static_cast<uint8_t>((v >> 8) & 0xFFu);
+            p[2] = static_cast<uint8_t>((v >> 16) & 0xFFu);
+        };
+        auto make_anmf = [&](uint32_t fx, uint32_t fy, uint32_t fw, uint32_t fh,
+                             uint32_t dur, bool no_blend, bool dispose_bg,
+                             const std::vector<uint8_t>& vp8l) {
+            std::vector<uint8_t> p(16, 0);
+            wr24(p.data() + 0, fx / 2u);
+            wr24(p.data() + 3, fy / 2u);
+            wr24(p.data() + 6, fw - 1u);
+            wr24(p.data() + 9, fh - 1u);
+            wr24(p.data() + 12, dur);
+            p[15] = static_cast<uint8_t>((no_blend ? 2u : 0u) | (dispose_bg ? 1u : 0u));
+            append_chunk(p, "VP8L", vp8l);
+            return p;
+        };
+
+        std::vector<uint8_t> body;
+        // VP8X: 4x4 canvas, animation flag=0x02 (opaque bg so ANIM bg color is used on disposal)
+        std::vector<uint8_t> vp8x(10, 0);
+        vp8x[0] = 0x02;
+        wr24(vp8x.data() + 4, 4u - 1u);
+        wr24(vp8x.data() + 7, 4u - 1u);
+        append_chunk(body, "VP8X", vp8x);
+
+        // ANIM: bg BGRA = (40, 20, 10, 255) => RGBA (10, 20, 40, 255), loop_count = 3
+        std::vector<uint8_t> anim = {40, 20, 10, 255, 3, 0};
+        append_chunk(body, "ANIM", anim);
+
+        // Frame 0: full 4x4 Red, dur=60ms, overwrite, no dispose
+        auto anmf0 = make_anmf(0, 0, 4, 4, 60, true, false, make_solid_vp8l(4, 4, 255, 0, 0, 255));
+        append_chunk(body, "ANMF", anmf0);
+
+        // Frame 1: 2x2 50% Blue at (2,0), dur=40ms, alpha-blend (no_blend=false), dispose=1 (clear to ANIM bg)
+        auto anmf1 = make_anmf(2, 0, 2, 2, 40, false, true, make_solid_vp8l(2, 2, 0, 0, 255, 128));
+        append_chunk(body, "ANMF", anmf1);
+
+        // Frame 2: 2x2 Green at (0,2), dur=0ms (->10ms floor), overwrite, no dispose
+        auto anmf2 = make_anmf(0, 2, 2, 2, 0, true, false, make_solid_vp8l(2, 2, 0, 255, 0, 255));
+        append_chunk(body, "ANMF", anmf2);
+
+        std::vector<uint8_t> webp = {'R','I','F','F', 0,0,0,0, 'W','E','B','P'};
+        abi::wr_le32(webp.data() + 4, static_cast<uint32_t>(4u + body.size()));
+        webp.insert(webp.end(), body.begin(), body.end());
+
+        brwsr::Image img;
+        CHECK(brwsr::decode_image(webp.data(), webp.size(), img));
+        CHECK(img.valid() && img.width == 4 && img.height == 4);
+        CHECK(img.is_animated() && img.frames.size() == 3u && img.loop_count == 3u);
+        CHECK(img.frames[0].delay_ms == 60u);
+        CHECK(img.frames[1].delay_ms == 40u);
+        CHECK(img.frames[2].delay_ms == 10u);
+
+        auto px = [&](size_t fi, int x, int y) {
+            return img.frames[fi].rgba.data() + (static_cast<size_t>(y) * 4u + static_cast<size_t>(x)) * 4u;
+        };
+        // Frame 0: Red
+        CHECK(px(0, 0, 0)[0] == 255 && px(0, 0, 0)[1] == 0 && px(0, 0, 0)[2] == 0);
+        // Frame 1: (2,0) alpha-blended purple over red
+        CHECK(px(1, 2, 0)[0] > 110 && px(1, 2, 0)[0] < 145 && px(1, 2, 0)[2] > 110 && px(1, 2, 0)[2] < 145);
+        // Frame 2: (2,0) disposed to ANIM bg (10,20,40,255), (0,2) Green, (0,0) still Red
+        CHECK(px(2, 2, 0)[0] == 10 && px(2, 2, 0)[1] == 20 && px(2, 2, 0)[2] == 40 && px(2, 2, 0)[3] == 255);
+        CHECK(px(2, 0, 2)[1] == 255 && px(2, 0, 2)[3] == 255);
+        CHECK(px(2, 0, 0)[0] == 255 && px(2, 0, 0)[2] == 0);
+    }
+
+    // 4. Browser::tick_frame() smooth animated image playback without layout reflow
+    {
+        std::vector<uint8_t> gif = {
+            'G','I','F','8','9','a',
+            2, 0, 2, 0,
+            0x91, 0, 0,
+            255, 0, 0,        // idx 0: Red
+            0, 255, 0,        // idx 1: Green
+            0, 0, 255,        // idx 2: Blue
+            255, 255, 255,    // idx 3: White
+            0x21, 0xFF, 11, 'N','E','T','S','C','A','P','E','2','.','0',
+            3, 1, 0, 0, 0     // infinite loop
+        };
+        push_gif_gce(gif, 1, false, 4, 0); // 40ms Red
+        push_gif_frame(gif, 0, 0, 2, 2, {0, 0, 0, 0});
+        push_gif_gce(gif, 1, false, 4, 0); // 40ms Green
+        push_gif_frame(gif, 0, 0, 2, 2, {1, 1, 1, 1});
+        gif.push_back(0x3B);
+
+        std::string html =
+            "<!doctype html><html><body style='margin:0;background:#fff'>"
+            "<img id='anim' src='data:image/gif;base64," + b64_encode(gif) +
+            "' style='display:block;width:32px;height:32px'>"
+            "</body></html>";
+
+        brwsr::Browser browser(128, 128, true);
+        CHECK(browser.load_html(html, brwsr::Url::parse("https://anim.test/")));
+        browser.update();
+        browser.render_software();
+
+        CHECK(browser.has_animated_images());
+        CHECK(browser.needs_redraw());
+        const brwsr::LayoutBox* layout_before = browser.layout_root();
+        CHECK(layout_before != nullptr);
+
+        // Initial rendered frame 0 pixel at (16,16) is Red
+        const uint8_t* p0 = browser.software_renderer().pixels() + (static_cast<size_t>(16) * 128u + 16u) * 4u;
+        CHECK(p0[0] > 200 && p0[1] < 30 && p0[2] < 30);
+
+        // Advance 50ms (> 40ms frame 0 delay): switches to Green WITHOUT triggering layout reflow
+        CHECK(browser.tick_frame(false, 0.05f));
+        CHECK(browser.document() != nullptr && !browser.document()->dirty_layout);
+        CHECK(browser.document()->dirty_paint);
+
+        browser.update();
+        CHECK(browser.layout_root() == layout_before); // zero layout reflow!
+        browser.render_software();
+        const uint8_t* p1 = browser.software_renderer().pixels() + (static_cast<size_t>(16) * 128u + 16u) * 4u;
+        CHECK(p1[1] > 200 && p1[0] < 30 && p1[2] < 30); // now Green!
+
+        // Advance another 50ms: wraps back to frame 0 (Red) on infinite loop
+        CHECK(browser.tick_frame(false, 0.05f));
+        CHECK(!browser.document()->dirty_layout);
+        browser.update();
+        CHECK(browser.layout_root() == layout_before);
+        browser.render_software();
+        const uint8_t* p2 = browser.software_renderer().pixels() + (static_cast<size_t>(16) * 128u + 16u) * 4u;
+        CHECK(p2[0] > 200 && p2[1] < 30 && p2[2] < 30); // back to Red!
+    }
+}
+
 } // namespace
 
 int main() {
@@ -5770,6 +6168,7 @@ int main() {
     test_agent1_woff2_avif_typo();
     test_agent2_modern_css_layout();
     test_agent5_browser_ux_transitions();
+    test_agent9_animated_images();
 
     std::printf("brwsr tests: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

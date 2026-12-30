@@ -429,6 +429,7 @@ struct GlRenderer::Impl {
         GLuint tex = 0;
         int w = 0;
         int h = 0;
+        uint64_t anim_version = 0;
     };
     std::unordered_map<FilteredTexKey, FilteredTexEntry, FilteredTexHash> filtered_tex;
 
@@ -523,14 +524,20 @@ struct GlRenderer::Impl {
             const uint32_t params = (invert ? 1u : 0u) | (gs_q << 1) | (br_q << 9);
             FilteredTexKey key{&img, params};
             auto it = filtered_tex.find(key);
-            if (it != filtered_tex.end() && it->second.w == img.width && it->second.h == img.height) {
+            if (it != filtered_tex.end() && it->second.w == img.width && it->second.h == img.height &&
+                it->second.anim_version == img.anim_version) {
                 return it->second.tex;
             }
+            GLuint reuse_id = 0;
             if (it != filtered_tex.end()) {
-                if (it->second.tex != 0) glDeleteTextures(1, &it->second.tex);
-                filtered_tex.erase(it);
+                if (it->second.w == img.width && it->second.h == img.height && it->second.tex != 0) {
+                    reuse_id = it->second.tex;
+                } else {
+                    if (it->second.tex != 0) glDeleteTextures(1, &it->second.tex);
+                    filtered_tex.erase(it);
+                }
             }
-            if (filtered_tex.size() >= 256) clear_filtered_textures();
+            if (reuse_id == 0 && filtered_tex.size() >= 256) clear_filtered_textures();
 
             std::vector<uint8_t> tmp(img.rgba.size());
             const float g = static_cast<float>(gs_q) / 255.0f;
@@ -556,6 +563,13 @@ struct GlRenderer::Impl {
                 tmp[i + 2] = clamp_u8(bb);
                 tmp[i + 3] = img.rgba[i + 3];
             }
+            if (reuse_id != 0) {
+                glBindTexture(GL_TEXTURE_2D, reuse_id);
+                glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, img.width, img.height,
+                                GL_RGBA, GL_UNSIGNED_BYTE, tmp.data());
+                filtered_tex[key] = {reuse_id, img.width, img.height, img.anim_version};
+                return reuse_id;
+            }
             GLuint id = 0;
             glGenTextures(1, &id);
             glBindTexture(GL_TEXTURE_2D, id);
@@ -565,10 +579,18 @@ struct GlRenderer::Impl {
             glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP);
             glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, img.width, img.height, 0,
                          GL_RGBA, GL_UNSIGNED_BYTE, tmp.data());
-            filtered_tex[key] = {id, img.width, img.height};
+            filtered_tex[key] = {id, img.width, img.height, img.anim_version};
             return id;
         }
-        if (img.gl_tex_id != 0) return img.gl_tex_id;
+        if (img.gl_tex_id != 0) {
+            if (img.gl_tex_version != img.anim_version) {
+                glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(img.gl_tex_id));
+                glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, img.width, img.height,
+                                GL_RGBA, GL_UNSIGNED_BYTE, img.rgba.data());
+                img.gl_tex_version = img.anim_version;
+            }
+            return img.gl_tex_id;
+        }
         GLuint id = 0;
         glGenTextures(1, &id);
         glBindTexture(GL_TEXTURE_2D, id);
@@ -579,6 +601,7 @@ struct GlRenderer::Impl {
         glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, img.width, img.height, 0,
                      GL_RGBA, GL_UNSIGNED_BYTE, img.rgba.data());
         img.gl_tex_id = id;
+        img.gl_tex_version = img.anim_version;
         return id;
     }
 
