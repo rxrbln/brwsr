@@ -24,9 +24,9 @@ namespace {
 std::atomic<uint64_t> g_next_sheet_id{1};
 
 #ifndef BRWSR_KRNL
-thread_local ScopedHasMemo::Map* g_active_has_memo = nullptr;
+thread_local MatchMemo* g_match_memo = nullptr;
 #else
-ScopedHasMemo::Map* g_active_has_memo = nullptr;
+MatchMemo* g_match_memo = nullptr;
 #endif
 
 bool parse_strict_an_plus_b_int(std::string_view s, int& out) {
@@ -220,36 +220,6 @@ ParsedPseudo parse_pseudo_entry(std::string_view p) {
         pp.arg = ascii_lower(raw_t);
     }
     return pp;
-}
-
-bool has_search_desc(const Node* cur, const std::vector<ComplexSelector>& inner, int& visited) {
-    for (const auto& ch : cur->children) {
-        if (!ch->is_element()) continue;
-        if (++visited > 256) return false;
-        if (matches_selector_list(ch.get(), inner)) return true;
-        if (has_search_desc(ch.get(), inner, visited)) return true;
-    }
-    return false;
-}
-
-bool eval_has_branch_node(const Node* node, Combinator lead, const std::vector<ComplexSelector>& inner) {
-    if (lead == Combinator::Child) {
-        for (const auto& ch : node->children)
-            if (ch->is_element() && matches_selector_list(ch.get(), inner)) return true;
-        return false;
-    }
-    if (lead == Combinator::Adjacent) {
-        if (const Node* nxt = node->next_element_sibling())
-            return matches_selector_list(nxt, inner);
-        return false;
-    }
-    if (lead == Combinator::Sibling) {
-        for (const Node* nxt = node->next_element_sibling(); nxt; nxt = nxt->next_element_sibling())
-            if (matches_selector_list(nxt, inner)) return true;
-        return false;
-    }
-    int visited = 0;
-    return has_search_desc(node, inner, visited);
 }
 
 using SelectorListPtr = std::shared_ptr<const std::vector<ComplexSelector>>;
@@ -488,6 +458,40 @@ uint64_t compound_bloom(const SimpleSelector& ss) {
     return bits;
 }
 
+// Compounds per selector; matching recurses once per compound. Longer selectors are invalid.
+constexpr size_t kMaxCompounds = 1024;
+
+// `:has(> x)` as a complete selector: the anchor element, the leading combinator and the rest.
+ComplexSelector make_anchored_selector(Combinator lead, const ComplexSelector& rel) {
+    ComplexSelector out;
+    SimpleSelector anchor;
+    anchor.has_host_pseudo = true; // a shadow host can be the anchor
+    anchor.pseudos.emplace_back("has-anchor");
+    anchor.parsed_pseudos.emplace_back().kind = ParsedPseudo::Kind::HasAnchor;
+    anchor.pseudo_selectors.resize(1);
+    out.parts.push_back(std::move(anchor));
+    out.parts.insert(out.parts.end(), rel.parts.begin(), rel.parts.end());
+    out.combinators.push_back(lead);
+    out.combinators.insert(out.combinators.end(), rel.combinators.begin(), rel.combinators.end());
+    return out;
+}
+
+// Nested lists that nest further lists multiply the matching cost per level unless results are cached.
+void note_inner_list(ComplexSelector& cs, ParsedPseudo& pp, const std::vector<ComplexSelector>& list) {
+    cs.has_inner_list = true;
+    for (const auto& isel : list) {
+        cs.has_nest_ref |= isel.has_nest_ref;
+        pp.memoize |= isel.has_nest_ref || (isel.has_inner_list && isel.parts.size() > 1);
+    }
+}
+
+Specificity max_specificity(const std::vector<ComplexSelector>& list) {
+    Specificity best{};
+    for (const auto& sel : list)
+        if (sel.specificity.packed() > best.packed()) best = sel.specificity;
+    return best;
+}
+
 ComplexSelector parse_complex_selector(std::string_view raw, int depth, const SelectorListPtr* nest) {
     ComplexSelector cs;
     if (depth > 16) return cs;
@@ -496,6 +500,7 @@ ComplexSelector parse_complex_selector(std::string_view raw, int depth, const Se
     while (pos < n) {
         SimpleSelector ss;
         if (!parse_simple_selector(s, pos, ss, nest != nullptr)) break;
+        if (cs.parts.size() >= kMaxCompounds) return {};
         Specificity spec;
         if (!ss.id.empty()) spec.a = 1;
         if (!ss.tag.empty() && ss.tag != "*") spec.c = 1;
@@ -507,14 +512,13 @@ ComplexSelector parse_complex_selector(std::string_view raw, int depth, const Se
             const auto& p = ss.pseudos[pi];
             if (nest && p == kNestPseudo) {
                 ss.pseudo_selectors[pi] = *nest;
-                Specificity best{};
+                const Specificity best = max_specificity(**nest);
                 bool any_host = false, all_host = true;
                 for (const auto& isel : **nest) {
-                    if (isel.specificity.packed() > best.packed()) best = isel.specificity;
                     any_host |= isel.parts.back().has_host_pseudo;
                     all_host &= isel.parts.back().host_only;
-                    ss.parsed_pseudos[pi].memoize |= isel.has_nest_ref;
                 }
+                note_inner_list(cs, ss.parsed_pseudos[pi], **nest);
                 if (any_host) ss.has_host_pseudo = true;
                 if (all_host) ss.host_only = true;
                 for (int k = std::clamp<int>(ss.nest_refs, 1, 1023); k-- > 0;) spec.add(best);
@@ -524,41 +528,33 @@ ComplexSelector parse_complex_selector(std::string_view raw, int depth, const Se
             if (p.rfind("where(", 0) == 0 && p.back() == ')') {
                 // :where() has zero specificity; still pre-parse inner selector list once
                 ss.pseudo_selectors[pi] = parse_selector_list_cached(std::string_view(p).substr(6, p.size() - 7), depth + 1, nest);
+                if (ss.pseudo_selectors[pi]) note_inner_list(cs, ss.parsed_pseudos[pi], *ss.pseudo_selectors[pi]);
                 continue;
             }
             if ((p.rfind("not(", 0) == 0 || p.rfind("is(", 0) == 0) && p.back() == ')') {
                 size_t open = p.find('(');
                 if (auto inner = parse_selector_list_cached(std::string_view(p).substr(open + 1, p.size() - open - 2), depth + 1, nest)) {
                     ss.pseudo_selectors[pi] = inner;
-                    Specificity best{};
-                    for (const auto& isel : *inner)
-                        if (isel.specificity.packed() > best.packed()) best = isel.specificity;
-                    spec.add(best);
-                    for (const auto& isel : *inner) cs.has_nest_ref |= isel.has_nest_ref;
+                    spec.add(max_specificity(*inner));
+                    note_inner_list(cs, ss.parsed_pseudos[pi], *inner);
                 }
                 continue;
             }
             if (p.rfind("slotted(", 0) == 0 && p.back() == ')') {
                 // CSS Scoping L1 §3.2: ::slotted(S) has specificity of pseudo-element (0,0,1) + S
-                Specificity best{};
                 if (auto inner = parse_selector_list_cached(std::string_view(p).substr(8, p.size() - 9), depth + 1, nest)) {
                     ss.pseudo_selectors[pi] = inner;
-                    for (const auto& isel : *inner)
-                        if (isel.specificity.packed() > best.packed()) best = isel.specificity;
+                    spec.add(max_specificity(*inner));
                 }
-                spec.add(best);
                 spec.add({0, 0, 1});
                 continue;
             }
             if (p.rfind("host(", 0) == 0 && p.back() == ')') {
                 // CSS Scoping L1 §3.1: :host(S) has specificity of pseudo-class (0,1,0) + S
-                Specificity best{};
                 if (auto inner = parse_selector_list_cached(std::string_view(p).substr(5, p.size() - 6), depth + 1, nest)) {
                     ss.pseudo_selectors[pi] = inner;
-                    for (const auto& isel : *inner)
-                        if (isel.specificity.packed() > best.packed()) best = isel.specificity;
+                    spec.add(max_specificity(*inner));
                 }
-                spec.add(best);
                 spec.add({0, 1, 0});
                 continue;
             }
@@ -583,12 +579,29 @@ ComplexSelector parse_complex_selector(std::string_view raw, int depth, const Se
                         else if (rel[0] == '+') { lead = Combinator::Adjacent; sub_sel = trim_view(rel.substr(1)); }
                         else if (rel[0] == '~') { lead = Combinator::Sibling; sub_sel = trim_view(rel.substr(1)); }
                         if (auto inner = parse_selector_list_cached(sub_sel, depth + 1, nest)) {
-                            if (!inner->empty()) branches.push_back({lead, std::move(inner)});
+                            if (!inner->empty()) {
+                                HasBranch br{lead, inner, {}};
+                                for (const auto& rel_sel : *inner) br.anchored.push_back(make_anchored_selector(lead, rel_sel));
+                                branches.push_back(std::move(br));
+                            }
                         }
                     }
                 }
                 if (ss.pseudo_has_branches.size() <= pi) ss.pseudo_has_branches.resize(ss.pseudos.size());
+                // Selectors L4 §17: :has() weighs as much as its most specific argument
+                Specificity best{};
+                for (const auto& br : branches) {
+                    const Specificity sp = max_specificity(*br.selectors);
+                    if (sp.packed() > best.packed()) best = sp;
+                }
+                spec.add(best);
                 ss.pseudo_has_branches[pi] = std::move(branches);
+                continue;
+            }
+            if (const auto& pp = ss.parsed_pseudos[pi]; (pp.kind == ParsedPseudo::Kind::NthChild ||
+                                                         pp.kind == ParsedPseudo::Kind::NthLastChild) && !pp.arg.empty()) {
+                ss.pseudo_selectors[pi] = parse_selector_list_cached(pp.arg, depth + 1, nest);
+                if (ss.pseudo_selectors[pi]) spec.add(max_specificity(*ss.pseudo_selectors[pi]));
             }
             spec.add({0, 1, 0});
         }
@@ -1642,10 +1655,263 @@ void parse_rules_into(std::string_view s, Stylesheet& sheet, uint32_t& order, co
     }
 }
 
-bool match_simple(const Node* node, const SimpleSelector& ss, PseudoElement expected_pe = PseudoElement::None,
-                  const Node* shadow_host = nullptr, std::string_view doc_hash = {},
-                  const Node* slotted_node = nullptr, const Node* scope_root = nullptr,
+// Outcome of matching a selector from some compound leftwards. Failures say how far they reach, so that the
+// combinator loops further right do not retry what must fail again (as in WebKit and Blink).
+enum class Match : uint8_t {
+    Yes,
+    FailsLocally,     // this element does not match
+    FailsAllSiblings, // no sibling further left can match either
+    FailsCompletely,  // no ancestor can match either
+};
+
+struct MatchCtx {
+    const Node* shadow_host = nullptr;
+    std::string_view doc_hash;
+    const Node* scope_root = nullptr;
+    const Node* slotted_node = nullptr;
+    const Node* has_anchor = nullptr; // set inside :has()
+};
+
+struct MatchKey {
+    const Node* node = nullptr;
+    const void* what = nullptr; // selector, compound or list the result belongs to
+    const Node* scope_root = nullptr;
+    bool operator==(const MatchKey& o) const noexcept {
+        return node == o.node && what == o.what && scope_root == o.scope_root;
+    }
+};
+
+struct MatchKeyHash {
+    size_t operator()(const MatchKey& k) const noexcept {
+        size_t h = reinterpret_cast<uintptr_t>(k.node);
+        h ^= reinterpret_cast<uintptr_t>(k.what) * 11400714819323198485ull;
+        h ^= reinterpret_cast<uintptr_t>(k.scope_root) * 14029467366897019727ull;
+        return h ^ (h >> 27);
+    }
+};
+
+// Elements of one tree in preorder; `inner` gives the positions of each node's strict descendants.
+struct TreeOrder {
+    const Node* root = nullptr;
+    std::vector<const Node*> elems;
+    std::unordered_map<const Node*, std::pair<uint32_t, uint32_t>> inner;
+};
+
+} // namespace
+
+struct MatchMemo {
+    std::unordered_map<MatchKey, int, MatchKeyHash> results; // Match, bool or index, depending on the key
+    std::unordered_map<const Node*, SiblingInfo> siblings;
+    std::unordered_map<const void*, size_t> has_visits;      // per :has() selector
+    std::unordered_map<MatchKey, std::vector<uint32_t>, MatchKeyHash> has_hits; // matches as TreeOrder positions
+    std::vector<std::unique_ptr<TreeOrder>> orders;
+};
+
+namespace {
+
+Match match_from(const Node* node, const ComplexSelector& sel, size_t idx, PseudoElement expected_pe,
+                 const MatchCtx& ctx, const SiblingInfo* sib = nullptr);
+
+bool matches_any(const Node* node, const std::vector<ComplexSelector>& sels, const MatchCtx& ctx,
+                 const SiblingInfo* sib = nullptr) {
+    for (const auto& sel : sels) {
+        if (!sel.parts.empty() &&
+            match_from(node, sel, sel.parts.size() - 1, PseudoElement::None, ctx, sib) == Match::Yes) return true;
+    }
+    return false;
+}
+
+// Numbers all element siblings of `node`.
+template <class F>
+void number_siblings(const Node* node, F&& put) {
+    std::unordered_map<std::string_view, int> types;
+    std::vector<SiblingInfo> all;
+    const Node* first = node;
+    while (const Node* p = first->prev_element_sibling()) first = p;
+    for (const Node* s = first; s; s = s->next_element_sibling())
+        all.push_back({s, static_cast<int>(all.size()) + 1, 0, ++types[s->tag], 0});
+    for (auto& si : all) {
+        si.total_elems = static_cast<int>(all.size());
+        si.total_of_type = types[si.node->tag];
+        put(si);
+    }
+}
+
+SiblingInfo sibling_info(const Node* node, const SiblingInfo* given, bool of_type) {
+    if (given && given->node == node && given->elem_index > 0 && (!of_type || given->of_type_index > 0)) return *given;
+    SiblingInfo out;
+    if (g_match_memo) {
+        auto it = g_match_memo->siblings.find(node);
+        if (it != g_match_memo->siblings.end()) return it->second;
+    }
+    number_siblings(node, [&](const SiblingInfo& si) {
+        if (si.node == node) out = si;
+        if (g_match_memo) g_match_memo->siblings.emplace(si.node, si);
+    });
+    return out;
+}
+
+// Position of `node` among the siblings that match `sels`, counted from the start or the end; 0 = no match.
+int nth_of_index(const Node* node, const std::vector<ComplexSelector>& sels, bool from_end, const void* key,
+                 const MatchCtx& ctx) {
+    auto step = [&](const Node* n, bool back) { return back ? n->prev_element_sibling() : n->next_element_sibling(); };
+    if (!g_match_memo || ctx.has_anchor) {
+        if (!matches_any(node, sels, ctx)) return 0;
+        int idx = 1;
+        for (const Node* s = step(node, !from_end); s; s = step(s, !from_end)) idx += matches_any(s, sels, ctx);
+        return idx;
+    }
+    auto& memo = g_match_memo->results;
+    if (auto it = memo.find({node, key, ctx.scope_root}); it != memo.end()) return it->second;
+    const Node* first = node;
+    while (const Node* p = step(first, !from_end)) first = p;
+    int count = 0, out = 0;
+    for (const Node* s = first; s; s = step(s, from_end)) {
+        const int idx = matches_any(s, sels, ctx) ? ++count : 0;
+        memo.emplace(MatchKey{s, key, ctx.scope_root}, idx);
+        if (s == node) out = idx;
+    }
+    return out;
+}
+
+// Tests `first` and the siblings after (or before) it until `test` returns more than a local failure.
+// The result holds for every sibling passed on the way, so some of them are marked: repeated scans over a long
+// sibling list are linear in total.
+template <class F>
+Match scan_siblings(const Node* first, bool forward, const void* key, const MatchCtx& ctx, F&& test) {
+    constexpr size_t kStride = 8;
+    auto step = [&](const Node* n) { return forward ? n->next_element_sibling() : n->prev_element_sibling(); };
+    MatchMemo* memo = ctx.has_anchor ? nullptr : g_match_memo;
+    Match res = Match::FailsAllSiblings;
+    size_t steps = 0;
+    for (const Node* s = first; s; s = step(s), ++steps) {
+        if (memo && steps >= kStride) {
+            if (auto it = memo->results.find({s, key, ctx.scope_root}); it != memo->results.end()) {
+                res = static_cast<Match>(it->second);
+                break;
+            }
+        }
+        if (const Match m = test(s); m != Match::FailsLocally) {
+            res = m;
+            break;
+        }
+    }
+    if (memo && steps >= kStride) {
+        const Node* s = first;
+        for (size_t i = 0; i < steps; ++i, s = step(s))
+            if (i % kStride == 0) memo->results.emplace(MatchKey{s, key, ctx.scope_root}, static_cast<int>(res));
+    }
+    return res;
+}
+
+const TreeOrder& tree_order(MatchMemo& memo, const Node* node) {
+    for (const auto& o : memo.orders)
+        if (o->inner.find(node) != o->inner.end()) return *o;
+    auto order = std::make_unique<TreeOrder>();
+    order->root = node;
+    while (order->root->parent) order->root = order->root->parent;
+    std::vector<std::pair<const Node*, size_t>> work{{order->root, 0}};
+    order->inner[order->root].first = 0;
+    while (!work.empty()) {
+        const Node* n = work.back().first;
+        if (work.back().second == n->children.size()) {
+            order->inner[n].second = static_cast<uint32_t>(order->elems.size());
+            work.pop_back();
+            continue;
+        }
+        const Node* ch = n->children[work.back().second++].get();
+        if (!ch->is_element()) continue;
+        order->elems.push_back(ch);
+        order->inner[ch].first = static_cast<uint32_t>(order->elems.size());
+        work.emplace_back(ch, 0);
+    }
+    memo.orders.push_back(std::move(order));
+    return *memo.orders.back();
+}
+
+// Subtree elements a :has() selector may visit by plain walks; after that an index of all matches is built.
+constexpr size_t kHasDirectVisits = 4096;
+
+bool has_matches(const Node* anchor, const HasBranch& br, size_t i, const MatchCtx& outer) {
+    const ComplexSelector& rel = (*br.selectors)[i];
+    const ComplexSelector& sel = br.anchored[i];
+    const bool compound = rel.parts.size() == 1;
+    const bool from_siblings = br.lead == Combinator::Adjacent || br.lead == Combinator::Sibling;
+    MatchCtx plain = outer, anchored = outer;
+    plain.slotted_node = anchored.slotted_node = nullptr;
+    plain.has_anchor = nullptr;
+    anchored.has_anchor = anchor;
+    // `rel` alone is a necessary condition, `sel` ties it to the anchor
+    auto match_rel = [&](const Node* n) {
+        return match_from(n, rel, rel.parts.size() - 1, PseudoElement::None, plain) == Match::Yes;
+    };
+    auto match_full = [&](const Node* n) {
+        return match_from(n, sel, sel.parts.size() - 1, PseudoElement::None, anchored) == Match::Yes;
+    };
+
+    // The shadow tree is what :host:has() looks into
+    const Node* top = anchor == outer.shadow_host && anchor->shadow_root ? anchor->shadow_root.get() : anchor;
+    if (compound && br.lead == Combinator::Child) {
+        for (const auto& ch : top->children)
+            if (ch->is_element() && match_rel(ch.get())) return true;
+        return false;
+    }
+    const Node* next = from_siblings ? anchor->next_element_sibling() : nullptr;
+    if (from_siblings && !next) return false;
+    if (compound && br.lead == Combinator::Adjacent) return match_rel(next);
+    bool deep = !from_siblings;
+    for (Combinator c : rel.combinators) deep |= c == Combinator::Child || c == Combinator::Descendant;
+    if (!deep) {
+        const Match any = scan_siblings(next, true, &rel, plain, [&](const Node* n) {
+            return match_rel(n) ? Match::Yes : Match::FailsLocally;
+        });
+        if (any != Match::Yes || compound) return any == Match::Yes;
+        for (const Node* s = next; s; s = s->next_element_sibling())
+            if (match_full(s)) return true;
+        return false;
+    }
+
+    const bool any_descendant = compound && br.lead == Combinator::Descendant;
+    MatchMemo* memo = g_match_memo;
+    size_t unlimited = 0;
+    size_t& visits = memo ? memo->has_visits[&sel] : unlimited;
+    if (!memo || visits <= kHasDirectVisits) {
+        std::vector<const Node*> work;
+        auto push_children = [&](const Node* n) {
+            for (size_t k = n->children.size(); k-- > 0;)
+                if (n->children[k]->is_element()) work.push_back(n->children[k].get());
+        };
+        for (const Node* s = next; s; s = s->next_element_sibling(), ++visits) push_children(s);
+        if (!from_siblings) push_children(top);
+        while (!work.empty() && (!memo || visits <= kHasDirectVisits)) {
+            const Node* n = work.back();
+            work.pop_back();
+            ++visits;
+            if (any_descendant ? match_rel(n) : match_full(n)) return true;
+            push_children(n);
+        }
+        if (work.empty()) return false;
+    }
+
+    const TreeOrder& order = tree_order(*memo, top);
+    auto [it, fresh] = memo->has_hits.try_emplace(MatchKey{order.root, &sel, outer.scope_root});
+    std::vector<uint32_t>& hits = it->second;
+    if (fresh) {
+        for (uint32_t k = 0; k < order.elems.size(); ++k)
+            if (match_rel(order.elems[k])) hits.push_back(k);
+    }
+    const auto [first, last] = order.inner.at(top);
+    const uint32_t lo = from_siblings ? last : first;
+    const uint32_t hi = from_siblings && anchor->parent ? order.inner.at(anchor->parent).second : last;
+    for (auto h = std::lower_bound(hits.begin(), hits.end(), lo); h != hits.end() && *h < hi; ++h)
+        if (any_descendant || match_full(order.elems[*h])) return true;
+    return false;
+}
+
+bool match_simple(const Node* node, const SimpleSelector& ss, PseudoElement expected_pe, const MatchCtx& ctx,
                   const SiblingInfo* sib = nullptr) {
+    const Node* const shadow_host = ctx.shadow_host;
+    const std::string_view doc_hash = ctx.doc_hash;
     if (!node || !node->is_element()) return false;
     if (ss.pseudo_element != expected_pe) return false;
     // CSS Scoping L1 §3.1: inside a shadow tree, the shadow host is featureless and only matches :host / :host(...)
@@ -1723,14 +1989,20 @@ bool match_simple(const Node* node, const SimpleSelector& ss, PseudoElement expe
     if (ss.pseudos.empty()) return true;
 
     const bool has_sib_idx = (sib && sib->node == node && sib->elem_index > 0);
-    const bool has_sib_type = (sib && sib->node == node && sib->of_type_index > 0);
-    const bool use_parsed = (ss.parsed_pseudos.size() == ss.pseudos.size());
 
     for (size_t pi = 0; pi < ss.pseudos.size(); ++pi) {
-        const auto& p = ss.pseudos[pi];
-        const auto& pre_sel = (pi < ss.pseudo_selectors.size()) ? ss.pseudo_selectors[pi] : SelectorListPtr{};
-        ParsedPseudo fallback_pp;
-        const ParsedPseudo& pp = use_parsed ? ss.parsed_pseudos[pi] : (fallback_pp = parse_pseudo_entry(p));
+        const std::vector<ComplexSelector>* inner = ss.pseudo_selectors[pi].get();
+        const ParsedPseudo& pp = ss.parsed_pseudos[pi];
+        // Result of a nested selector list for this node, cached where nesting would multiply the cost
+        auto matches_inner = [&] {
+            if (!inner) return false;
+            if (!pp.memoize || !g_match_memo) return matches_any(node, *inner, ctx, sib);
+            const MatchKey key{node, inner, ctx.scope_root};
+            if (auto it = g_match_memo->results.find(key); it != g_match_memo->results.end()) return it->second != 0;
+            const bool hit = matches_any(node, *inner, ctx, sib);
+            g_match_memo->results.emplace(key, hit);
+            return hit;
+        };
 
         switch (pp.kind) {
         case ParsedPseudo::Kind::Hover:
@@ -1768,30 +2040,15 @@ bool match_simple(const Node* node, const SimpleSelector& ss, PseudoElement expe
             break;
         }
         case ParsedPseudo::Kind::FirstOfType:
-            if (has_sib_type) {
-                if (sib->of_type_index != 1) return false;
-            } else {
-                for (const Node* s = node->prev_element_sibling(); s; s = s->prev_element_sibling())
-                    if (s->tag == node->tag) return false;
-            }
+            if (sibling_info(node, sib, true).of_type_index != 1) return false;
             break;
-        case ParsedPseudo::Kind::LastOfType:
-            if (has_sib_type) {
-                if (sib->of_type_index != sib->total_of_type) return false;
-            } else {
-                for (const Node* s = node->next_element_sibling(); s; s = s->next_element_sibling())
-                    if (s->tag == node->tag) return false;
-            }
+        case ParsedPseudo::Kind::LastOfType: {
+            const SiblingInfo si = sibling_info(node, sib, true);
+            if (si.of_type_index != si.total_of_type) return false;
             break;
+        }
         case ParsedPseudo::Kind::OnlyOfType:
-            if (has_sib_type) {
-                if (sib->total_of_type != 1) return false;
-            } else {
-                for (const Node* s = node->prev_element_sibling(); s; s = s->prev_element_sibling())
-                    if (s->tag == node->tag) return false;
-                for (const Node* s = node->next_element_sibling(); s; s = s->next_element_sibling())
-                    if (s->tag == node->tag) return false;
-            }
+            if (sibling_info(node, sib, true).total_of_type != 1) return false;
             break;
         case ParsedPseudo::Kind::PlaceholderShown:
             if ((node->tag != "input" && node->tag != "textarea") ||
@@ -1846,21 +2103,22 @@ bool match_simple(const Node* node, const SimpleSelector& ss, PseudoElement expe
             if (node->tag.find('-') != std::string::npos && !node->custom_defined) return false;
             break;
         case ParsedPseudo::Kind::Scope:
-            if (scope_root && node != scope_root) return false;
+            if (ctx.scope_root && node != ctx.scope_root) return false;
+            break;
+        case ParsedPseudo::Kind::HasAnchor:
+            if (node != ctx.has_anchor) return false;
             break;
         case ParsedPseudo::Kind::Host:
             if (!shadow_host || node != shadow_host) return false;
             break;
         case ParsedPseudo::Kind::HostFn: {
             if (!shadow_host || node != shadow_host) return false;
-            auto inner = pre_sel ? pre_sel : parse_selector_list_cached(std::string_view(p).substr(5, p.size() - 6));
             if (!inner || !matches_selector_list(node, *inner)) return false;
             break;
         }
         case ParsedPseudo::Kind::SlottedFn: {
             if (expected_pe != PseudoElement::Slotted) return false;
-            const Node* target = slotted_node ? slotted_node : node;
-            auto inner = pre_sel ? pre_sel : parse_selector_list_cached(std::string_view(p).substr(8, p.size() - 9));
+            const Node* target = ctx.slotted_node ? ctx.slotted_node : node;
             if (!inner || !matches_selector_list(target, *inner, doc_hash)) return false;
             break;
         }
@@ -1900,161 +2158,48 @@ bool match_simple(const Node* node, const SimpleSelector& ss, PseudoElement expe
             break;
         }
         case ParsedPseudo::Kind::Has: {
-            bool found = false;
-            if (pi < ss.pseudo_has_branches.size() && !ss.pseudo_has_branches[pi].empty()) {
-                const auto& branches = ss.pseudo_has_branches[pi];
-                HasCacheKey hkey{node, branches.data(), nullptr};
-                if (g_active_has_memo) {
-                    auto hit = g_active_has_memo->find(hkey);
-                    if (hit != g_active_has_memo->end()) {
-                        if (!hit->second) return false;
-                        break;
-                    }
-                }
-                for (const auto& br : branches) {
-                    if (br.selectors && eval_has_branch_node(node, br.lead, *br.selectors)) {
-                        found = true;
-                        break;
-                    }
-                }
-                if (g_active_has_memo) g_active_has_memo->emplace(hkey, found);
-            } else {
-                std::string_view raw = trim_view(std::string_view(p).substr(4, p.size() - 5));
-                size_t seg_s = 0;
-                int par = 0, brk = 0;
-                for (size_t i = 0; i <= raw.size() && !found; ++i) {
-                    if (i < raw.size()) {
-                        char c = raw[i];
-                        if (c == '(') ++par; else if (c == ')' && par > 0) --par;
-                        else if (c == '[') ++brk; else if (c == ']' && brk > 0) --brk;
-                    }
-                    if (i == raw.size() || (raw[i] == ',' && par == 0 && brk == 0)) {
-                        std::string_view rel = trim_view(raw.substr(seg_s, i - seg_s));
-                        seg_s = i + 1;
-                        if (rel.empty()) continue;
-                        Combinator lead = Combinator::Descendant;
-                        std::string_view sub_sel = rel;
-                        if (rel[0] == '>') { lead = Combinator::Child; sub_sel = trim_view(rel.substr(1)); }
-                        else if (rel[0] == '+') { lead = Combinator::Adjacent; sub_sel = trim_view(rel.substr(1)); }
-                        else if (rel[0] == '~') { lead = Combinator::Sibling; sub_sel = trim_view(rel.substr(1)); }
-                        auto inner = parse_selector_list_cached(sub_sel);
-                        if (inner && !inner->empty() && eval_has_branch_node(node, lead, *inner)) found = true;
-                    }
+            if (pi >= ss.pseudo_has_branches.size()) return false;
+            const auto& branches = ss.pseudo_has_branches[pi];
+            const MatchKey key{node, branches.data(), ctx.scope_root};
+            if (g_match_memo) {
+                if (auto it = g_match_memo->results.find(key); it != g_match_memo->results.end()) {
+                    if (!it->second) return false;
+                    break;
                 }
             }
+            bool found = false;
+            for (const auto& br : branches)
+                for (size_t i = 0; i < br.anchored.size() && !found; ++i) found = has_matches(node, br, i, ctx);
+            if (g_match_memo) g_match_memo->results.emplace(key, found);
             if (!found) return false;
             break;
         }
-        case ParsedPseudo::Kind::Not: {
-            auto inner = pre_sel ? pre_sel : parse_selector_list_cached(std::string_view(p).substr(4, p.size() - 5));
-            if (inner) {
-                bool any_hit = false;
-                for (const auto& isel : *inner) {
-                    if (matches_selector_ex(node, isel, scope_root, shadow_host, PseudoElement::None, doc_hash, sib)) {
-                        any_hit = true;
-                        break;
-                    }
-                }
-                if (any_hit) return false;
-            }
+        case ParsedPseudo::Kind::Not:
+            if (matches_inner()) return false;
             break;
-        }
-        case ParsedPseudo::Kind::IsOrWhere: {
-            auto inner = pre_sel;
-            if (!inner) {
-                size_t open = p.find('(');
-                inner = parse_selector_list_cached(std::string_view(p).substr(open + 1, p.size() - open - 2));
-            }
-            if (!inner) return false;
-            const HasCacheKey key{node, inner.get(), scope_root};
-            bool any_hit = false;
-            if (pp.memoize && g_active_has_memo) {
-                if (auto hit = g_active_has_memo->find(key); hit != g_active_has_memo->end()) {
-                    if (!hit->second) return false;
-                    break;
-                }
-            }
-            for (const auto& isel : *inner) {
-                if (matches_selector_ex(node, isel, scope_root, shadow_host, PseudoElement::None, doc_hash, sib)) {
-                    any_hit = true;
-                    break;
-                }
-            }
-            if (pp.memoize && g_active_has_memo) g_active_has_memo->emplace(key, any_hit);
-            if (!any_hit) return false;
+        case ParsedPseudo::Kind::IsOrWhere:
+            if (!matches_inner()) return false;
             break;
-        }
-        case ParsedPseudo::Kind::NthChild: {
-            if (!pp.nth_valid) return false;
-            int idx = 1;
-            if (!pp.arg.empty()) {
-                auto of_sels = parse_selector_list_cached(pp.arg);
-                if (!of_sels || of_sels->empty()) return false;
-                auto matches_of = [&](const Node* cand) -> bool {
-                    for (const auto& isel : *of_sels) {
-                        if (matches_selector_ex(cand, isel, scope_root, shadow_host, PseudoElement::None, doc_hash))
-                            return true;
-                    }
-                    return false;
-                };
-                if (!matches_of(node)) return false;
-                for (const Node* s = node->prev_element_sibling(); s; s = s->prev_element_sibling()) {
-                    if (matches_of(s)) ++idx;
-                }
-            } else if (has_sib_idx) {
-                idx = sib->elem_index;
-            } else {
-                for (const Node* s = node->prev_element_sibling(); s; s = s->prev_element_sibling()) ++idx;
-            }
-            if (!match_an_plus_b(pp.nth_a, pp.nth_b, idx)) return false;
-            break;
-        }
+        case ParsedPseudo::Kind::NthChild:
         case ParsedPseudo::Kind::NthLastChild: {
             if (!pp.nth_valid) return false;
-            int idx = 1;
+            const bool from_end = pp.kind == ParsedPseudo::Kind::NthLastChild;
+            int idx = 0;
             if (!pp.arg.empty()) {
-                auto of_sels = parse_selector_list_cached(pp.arg);
-                if (!of_sels || of_sels->empty()) return false;
-                auto matches_of = [&](const Node* cand) -> bool {
-                    for (const auto& isel : *of_sels) {
-                        if (matches_selector_ex(cand, isel, scope_root, shadow_host, PseudoElement::None, doc_hash))
-                            return true;
-                    }
-                    return false;
-                };
-                if (!matches_of(node)) return false;
-                for (const Node* s = node->next_element_sibling(); s; s = s->next_element_sibling()) {
-                    if (matches_of(s)) ++idx;
-                }
-            } else if (has_sib_idx) {
-                idx = sib->total_elems - sib->elem_index + 1;
+                if (!inner || (idx = nth_of_index(node, *inner, from_end, &pp, ctx)) == 0) return false;
             } else {
-                for (const Node* s = node->next_element_sibling(); s; s = s->next_element_sibling()) ++idx;
+                const SiblingInfo si = sibling_info(node, sib, false);
+                idx = from_end ? si.total_elems - si.elem_index + 1 : si.elem_index;
             }
             if (!match_an_plus_b(pp.nth_a, pp.nth_b, idx)) return false;
             break;
         }
-        case ParsedPseudo::Kind::NthOfType: {
-            if (!pp.nth_valid) return false;
-            int idx = 1;
-            if (has_sib_type) {
-                idx = sib->of_type_index;
-            } else {
-                for (const Node* s = node->prev_element_sibling(); s; s = s->prev_element_sibling())
-                    if (s->tag == node->tag) ++idx;
-            }
-            if (!match_an_plus_b(pp.nth_a, pp.nth_b, idx)) return false;
-            break;
-        }
+        case ParsedPseudo::Kind::NthOfType:
         case ParsedPseudo::Kind::NthLastOfType: {
             if (!pp.nth_valid) return false;
-            int idx = 1;
-            if (has_sib_type) {
-                idx = sib->total_of_type - sib->of_type_index + 1;
-            } else {
-                for (const Node* s = node->next_element_sibling(); s; s = s->next_element_sibling())
-                    if (s->tag == node->tag) ++idx;
-            }
+            const SiblingInfo si = sibling_info(node, sib, true);
+            const int idx = pp.kind == ParsedPseudo::Kind::NthLastOfType ? si.total_of_type - si.of_type_index + 1
+                                                                        : si.of_type_index;
             if (!match_an_plus_b(pp.nth_a, pp.nth_b, idx)) return false;
             break;
         }
@@ -2065,41 +2210,41 @@ bool match_simple(const Node* node, const SimpleSelector& ss, PseudoElement expe
     return true;
 }
 
-bool match_from(const Node* node, const ComplexSelector& sel, size_t idx,
-                PseudoElement expected_pe = PseudoElement::None, const Node* shadow_host = nullptr,
-                std::string_view doc_hash = {}, const Node* slotted_node = nullptr,
-                const Node* scope_root = nullptr, const SiblingInfo* sib = nullptr) {
-    if (!match_simple(node, sel.parts[idx], expected_pe, shadow_host, doc_hash, slotted_node, scope_root, sib)) return false;
-    if (idx == 0) return true;
+Match match_from(const Node* node, const ComplexSelector& sel, size_t idx, PseudoElement expected_pe,
+                 const MatchCtx& ctx, const SiblingInfo* sib) {
+    if (!match_simple(node, sel.parts[idx], expected_pe, ctx, sib)) return Match::FailsLocally;
+    if (idx == 0) return Match::Yes;
 
-    auto shadow_parent = [shadow_host](const Node* n) -> const Node* {
-        if (!n) return nullptr;
-        if (shadow_host && n == shadow_host) return nullptr;
+    auto parent_of = [&ctx](const Node* n) -> const Node* {
+        if (ctx.shadow_host && n == ctx.shadow_host) return nullptr;
         const Node* p = n->parent;
-        if (p && p->shadow_host) return p->shadow_host;
-        return p;
+        return p && p->shadow_host ? p->shadow_host : p;
     };
+    auto match_left = [&](const Node* n) { return match_from(n, sel, idx - 1, PseudoElement::None, ctx); };
 
-    Combinator comb = sel.combinators[idx - 1];
-    switch (comb) {
+    switch (sel.combinators[idx - 1]) {
     case Combinator::Child: {
-        const Node* p = shadow_parent(node);
-        return p && match_from(p, sel, idx - 1, PseudoElement::None, shadow_host, doc_hash, nullptr, scope_root, nullptr);
+        const Node* p = parent_of(node);
+        if (!p) return Match::FailsCompletely;
+        const Match m = match_left(p);
+        return m == Match::Yes || m == Match::FailsCompletely ? m : Match::FailsAllSiblings;
     }
     case Combinator::Descendant:
-        for (const Node* p = shadow_parent(node); p; p = shadow_parent(p))
-            if (match_from(p, sel, idx - 1, PseudoElement::None, shadow_host, doc_hash, nullptr, scope_root, nullptr)) return true;
-        return false;
-    case Combinator::Adjacent:
-        return node->prev_element_sibling() && match_from(node->prev_element_sibling(), sel, idx - 1, PseudoElement::None, shadow_host, doc_hash, nullptr, scope_root, nullptr);
-    case Combinator::Sibling:
-        for (const Node* s = node->prev_element_sibling(); s; s = s->prev_element_sibling())
-            if (match_from(s, sel, idx - 1, PseudoElement::None, shadow_host, doc_hash, nullptr, scope_root, nullptr)) return true;
-        return false;
-    case Combinator::None:
-        return false;
+        for (const Node* p = parent_of(node); p; p = parent_of(p)) {
+            const Match m = match_left(p);
+            if (m == Match::Yes || m == Match::FailsCompletely) return m;
+        }
+        return Match::FailsCompletely;
+    case Combinator::Adjacent: {
+        const Node* s = node->prev_element_sibling();
+        return s ? match_left(s) : Match::FailsAllSiblings;
     }
-    return false;
+    case Combinator::Sibling:
+        return scan_siblings(node->prev_element_sibling(), false, &sel.parts[idx], ctx, match_left);
+    case Combinator::None:
+        break;
+    }
+    return Match::FailsCompletely;
 }
 
 std::vector<ComplexSelector> parse_selector_list_uncached(std::string_view input, int depth, const SelectorListPtr* nest) {
@@ -2202,90 +2347,32 @@ std::string_view lower_into_buf(std::string_view s, char (&buf)[64], std::string
     return heap;
 }
 
-Node* qs_id_rec(Node* n, std::string_view id) {
-    if (!n) return nullptr;
-    if (n->is_element() && n->id_attr() == id) return n;
-    for (const auto& ch : n->children) {
-        if (Node* hit = qs_id_rec(ch.get(), id)) return hit;
-    }
-    return nullptr;
+// First element of an inclusive subtree, in document order, that satisfies `pred`.
+template <class F>
+Node* find_in_tree(Node* root, F&& pred) {
+    Node* hit = nullptr;
+    walk_nodes(root, false, [&](Node* n) {
+        if (!hit && n->is_element() && pred(n)) hit = n;
+        return !hit;
+    });
+    return hit;
 }
 
-void qsa_id_rec(Node* n, std::string_view id, std::vector<Node*>& out) {
-    if (!n) return;
-    if (n->is_element() && n->id_attr() == id) out.push_back(n);
-    for (const auto& ch : n->children) qsa_id_rec(ch.get(), id, out);
-}
-
-Node* qs_class_rec(Node* n, std::string_view cls) {
-    if (!n) return nullptr;
-    if (n->is_element() && n->has_class(cls)) return n;
-    for (const auto& ch : n->children) {
-        if (Node* hit = qs_class_rec(ch.get(), cls)) return hit;
-    }
-    return nullptr;
-}
-
-void qsa_class_rec(Node* n, std::string_view cls, std::vector<Node*>& out) {
-    if (!n) return;
-    if (n->is_element() && n->has_class(cls)) out.push_back(n);
-    for (const auto& ch : n->children) qsa_class_rec(ch.get(), cls, out);
-}
-
-Node* qs_tag_rec(Node* n, std::string_view tag) {
-    if (!n) return nullptr;
-    if (n->is_element() && n->tag == tag) return n;
-    for (const auto& ch : n->children) {
-        if (Node* hit = qs_tag_rec(ch.get(), tag)) return hit;
-    }
-    return nullptr;
-}
-
-void qsa_tag_rec(Node* n, std::string_view tag, std::vector<Node*>& out) {
-    if (!n) return;
-    if (n->is_element() && n->tag == tag) out.push_back(n);
-    for (const auto& ch : n->children) qsa_tag_rec(ch.get(), tag, out);
-}
-
-Node* qs_attr_rec(Node* n, std::string_view attr) {
-    if (!n) return nullptr;
-    if (n->is_element() && n->has_attr(attr)) return n;
-    for (const auto& ch : n->children) {
-        if (Node* hit = qs_attr_rec(ch.get(), attr)) return hit;
-    }
-    return nullptr;
-}
-
-void qsa_attr_rec(Node* n, std::string_view attr, std::vector<Node*>& out) {
-    if (!n) return;
-    if (n->is_element() && n->has_attr(attr)) out.push_back(n);
-    for (const auto& ch : n->children) qsa_attr_rec(ch.get(), attr, out);
-}
-
-Node* qs_rec(Node* n, const std::vector<ComplexSelector>& sels) {
-    if (!n) return nullptr;
-    if (n->is_element() && matches_selector_list(n, sels)) return n;
-    for (const auto& ch : n->children) {
-        if (Node* hit = qs_rec(ch.get(), sels)) return hit;
-    }
-    return nullptr;
-}
-
-void qsa_rec(Node* n, const std::vector<ComplexSelector>& sels, std::vector<Node*>& out) {
-    if (!n) return;
-    if (n->is_element() && matches_selector_list(n, sels)) out.push_back(n);
-    for (const auto& ch : n->children) qsa_rec(ch.get(), sels, out);
+template <class F>
+void collect_in_tree(Node* root, std::vector<Node*>& out, F&& pred) {
+    walk_nodes(root, false, [&](Node* n) {
+        if (n->is_element() && pred(n)) out.push_back(n);
+    });
 }
 
 } // namespace
 
-ScopedHasMemo::ScopedHasMemo() {
-    prev = g_active_has_memo;
-    g_active_has_memo = &cache;
+ScopedMatchMemo::ScopedMatchMemo() : memo(std::make_unique<MatchMemo>()), prev(g_match_memo) {
+    g_match_memo = memo.get();
 }
 
-ScopedHasMemo::~ScopedHasMemo() {
-    g_active_has_memo = prev;
+ScopedMatchMemo::~ScopedMatchMemo() {
+    g_match_memo = prev;
 }
 
 bool eval_media_query(std::string_view mq, const MediaEnv& env) {
@@ -2674,31 +2761,31 @@ Stylesheet parse_css(std::string_view css, float viewport_w, float viewport_h, s
 
 bool matches_selector(const Node* node, const ComplexSelector& sel, std::string_view doc_hash) {
     if (sel.parts.empty()) return false;
-    return match_from(node, sel, sel.parts.size() - 1, PseudoElement::None, nullptr, doc_hash);
+    return match_from(node, sel, sel.parts.size() - 1, PseudoElement::None, {nullptr, doc_hash}) == Match::Yes;
 }
 
 bool matches_selector_pseudo(const Node* node, const ComplexSelector& sel, PseudoElement pe, std::string_view doc_hash) {
     if (sel.parts.empty()) return false;
-    return match_from(node, sel, sel.parts.size() - 1, pe, nullptr, doc_hash);
+    return match_from(node, sel, sel.parts.size() - 1, pe, {nullptr, doc_hash}) == Match::Yes;
 }
 
 bool matches_selector_in_shadow(const Node* node, const ComplexSelector& sel, const Node* shadow_host,
                                 PseudoElement pe, std::string_view doc_hash) {
     if (sel.parts.empty()) return false;
-    return match_from(node, sel, sel.parts.size() - 1, pe, shadow_host, doc_hash);
+    return match_from(node, sel, sel.parts.size() - 1, pe, {shadow_host, doc_hash}) == Match::Yes;
 }
 
 bool matches_selector_scoped(const Node* node, const ComplexSelector& sel, const Node* scope_root,
                              const Node* shadow_host, PseudoElement pe, std::string_view doc_hash) {
     if (sel.parts.empty()) return false;
-    return match_from(node, sel, sel.parts.size() - 1, pe, shadow_host, doc_hash, nullptr, scope_root, nullptr);
+    return match_from(node, sel, sel.parts.size() - 1, pe, {shadow_host, doc_hash, scope_root}) == Match::Yes;
 }
 
 bool matches_rightmost_simple(const Node* node, const ComplexSelector& sel,
                               PseudoElement pe, const Node* shadow_host,
                               std::string_view doc_hash, const SiblingInfo* sib) {
     if (sel.parts.empty()) return false;
-    return match_simple(node, sel.parts.back(), pe, shadow_host, doc_hash, nullptr, nullptr, sib);
+    return match_simple(node, sel.parts.back(), pe, {shadow_host, doc_hash}, sib);
 }
 
 bool matches_selector_ex(const Node* node, const ComplexSelector& sel,
@@ -2706,7 +2793,7 @@ bool matches_selector_ex(const Node* node, const ComplexSelector& sel,
                          PseudoElement pe, std::string_view doc_hash,
                          const SiblingInfo* sib) {
     if (sel.parts.empty()) return false;
-    return match_from(node, sel, sel.parts.size() - 1, pe, shadow_host, doc_hash, nullptr, scope_root, sib);
+    return match_from(node, sel, sel.parts.size() - 1, pe, {shadow_host, doc_hash, scope_root}, sib) == Match::Yes;
 }
 
 bool matches_rule_scopes(const Node* node, const std::vector<ScopeCondition>& scopes,
@@ -2789,7 +2876,8 @@ bool matches_slotted_selector(const Node* slotted_node, const Node* slot_node,
                               std::string_view doc_hash) {
     if (!slotted_node || !slotted_node->is_element() || !slot_node || sel.parts.empty()) return false;
     if (sel.parts.back().pseudo_element != PseudoElement::Slotted) return false;
-    return match_from(slot_node, sel, sel.parts.size() - 1, PseudoElement::Slotted, shadow_host, doc_hash, slotted_node);
+    return match_from(slot_node, sel, sel.parts.size() - 1, PseudoElement::Slotted,
+                      {shadow_host, doc_hash, nullptr, slotted_node}) == Match::Yes;
 }
 
 bool matches_selector_list(const Node* node, const std::vector<ComplexSelector>& sels, std::string_view doc_hash) {
@@ -2807,27 +2895,32 @@ Node* query_selector(Node* root, std::string_view selector) {
         if (root->owner_doc && root == root->owner_doc->root.get()) {
             return root->owner_doc->get_element_by_id(id);
         }
-        return qs_id_rec(root, id);
+        const std::string_view want = id;
+        return find_in_tree(root, [&](const Node* n) { return n->id_attr() == want; });
     }
     if (s[0] == '.' && is_plain_ident(s.substr(1))) {
-        return qs_class_rec(root, s.substr(1));
+        const std::string_view want = s.substr(1);
+        return find_in_tree(root, [&](const Node* n) { return n->has_class(want); });
     }
     if (is_plain_ascii_tag(s)) {
         char buf[64];
         std::string heap;
-        return qs_tag_rec(root, lower_into_buf(s, buf, heap));
+        const std::string_view want = lower_into_buf(s, buf, heap);
+        return find_in_tree(root, [&](const Node* n) { return n->tag == want; });
     }
     if (s.size() >= 3 && s.front() == '[' && s.back() == ']') {
         std::string_view inner = trim_view(s.substr(1, s.size() - 2));
         if (is_plain_ident(inner)) {
             char buf[64];
             std::string heap;
-            return qs_attr_rec(root, lower_into_buf(inner, buf, heap));
+            const std::string_view want = lower_into_buf(inner, buf, heap);
+            return find_in_tree(root, [&](const Node* n) { return n->has_attr(want); });
         }
     }
     auto sels = parse_selector_list_cached(s);
     if (!sels || sels->empty()) return nullptr;
-    return qs_rec(root, *sels);
+    ScopedMatchMemo memo;
+    return find_in_tree(root, [&](const Node* n) { return matches_selector_list(n, *sels); });
 }
 
 std::vector<Node*> query_selector_all(Node* root, std::string_view selector) {
@@ -2845,17 +2938,20 @@ std::vector<Node*> query_selector_all(Node* root, std::string_view selector) {
                 return out;
             }
         }
-        qsa_id_rec(root, id, out);
+        const std::string_view want = id;
+        collect_in_tree(root, out, [&](const Node* n) { return n->id_attr() == want; });
         return out;
     }
     if (s[0] == '.' && is_plain_ident(s.substr(1))) {
-        qsa_class_rec(root, s.substr(1), out);
+        const std::string_view want = s.substr(1);
+        collect_in_tree(root, out, [&](const Node* n) { return n->has_class(want); });
         return out;
     }
     if (is_plain_ascii_tag(s)) {
         char buf[64];
         std::string heap;
-        qsa_tag_rec(root, lower_into_buf(s, buf, heap), out);
+        const std::string_view want = lower_into_buf(s, buf, heap);
+        collect_in_tree(root, out, [&](const Node* n) { return n->tag == want; });
         return out;
     }
     if (s.size() >= 3 && s.front() == '[' && s.back() == ']') {
@@ -2863,12 +2959,15 @@ std::vector<Node*> query_selector_all(Node* root, std::string_view selector) {
         if (is_plain_ident(inner)) {
             char buf[64];
             std::string heap;
-            qsa_attr_rec(root, lower_into_buf(inner, buf, heap), out);
+            const std::string_view want = lower_into_buf(inner, buf, heap);
+            collect_in_tree(root, out, [&](const Node* n) { return n->has_attr(want); });
             return out;
         }
     }
     auto sels = parse_selector_list_cached(s);
-    if (sels && !sels->empty()) qsa_rec(root, *sels, out);
+    if (!sels || sels->empty()) return out;
+    ScopedMatchMemo memo;
+    collect_in_tree(root, out, [&](const Node* n) { return matches_selector_list(n, *sels); });
     return out;
 }
 

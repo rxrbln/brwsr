@@ -14,21 +14,6 @@
 
 namespace brwsr {
 
-// Preorder walk of an inclusive subtree without recursion. `f(N*)` returns false to skip a node's
-// descendants; `shadow` also enters shadow roots (before the light children).
-template <class N, class F>
-void visit_tree(N* root, bool shadow, F&& f) {
-    std::vector<N*> work;
-    if (root) work.push_back(root);
-    while (!work.empty()) {
-        N* n = work.back();
-        work.pop_back();
-        if (!f(n)) continue;
-        for (size_t i = n->children.size(); i-- > 0;) work.push_back(n->children[i].get());
-        if (shadow && n->shadow_root) work.push_back(n->shadow_root.get());
-    }
-}
-
 struct Specificity {
     uint16_t a = 0; // #id
     uint16_t b = 0; // .class, [attr], :pseudo
@@ -298,6 +283,7 @@ struct ComplexSelector;
 struct HasBranch {
     Combinator lead = Combinator::Descendant;
     std::shared_ptr<const std::vector<ComplexSelector>> selectors;
+    std::vector<ComplexSelector> anchored; // the same selectors tied to the element :has() is evaluated for
 };
 
 struct ParsedPseudo {
@@ -344,42 +330,26 @@ struct ParsedPseudo {
         NthLastChild,
         NthOfType,
         NthLastOfType,
+        HasAnchor, // the element a :has() is evaluated for
     };
     Kind kind = Kind::Unknown;
     bool nth_valid = false;
     int nth_a = 0;
     int nth_b = 0;
     std::string arg; // lowercased/unquoted argument for :lang(...)
-    bool memoize = false; // `&` whose parent list refers to `&` again: cost would multiply per level
+    bool memoize = false; // inner list nests further lists: cost would multiply per level
 };
 
-struct HasCacheKey {
-    const Node* node = nullptr;
-    const void* branches_ptr = nullptr; // :has() branches or `&` parent selector list
-    const Node* scope_root = nullptr;
-    bool operator==(const HasCacheKey& o) const noexcept {
-        return node == o.node && branches_ptr == o.branches_ptr && scope_root == o.scope_root;
-    }
-};
-
-struct HasCacheKeyHash {
-    size_t operator()(const HasCacheKey& k) const noexcept {
-        size_t h = reinterpret_cast<uintptr_t>(k.node);
-        h ^= reinterpret_cast<uintptr_t>(k.branches_ptr) * 11400714819323198485ull;
-        h ^= reinterpret_cast<uintptr_t>(k.scope_root) * 14029467366897019727ull;
-        return h ^ (h >> 27);
-    }
-};
-
-// Stack-scoped per-restyle memoization cache for :has(...) selector evaluation
-struct ScopedHasMemo {
-    using Map = std::unordered_map<HasCacheKey, bool, HasCacheKeyHash>;
-    Map cache;
-    Map* prev = nullptr;
-    ScopedHasMemo();
-    ~ScopedHasMemo();
-    ScopedHasMemo(const ScopedHasMemo&) = delete;
-    ScopedHasMemo& operator=(const ScopedHasMemo&) = delete;
+// Caches that keep selector matching linear while the DOM does not change, e.g. during one restyle or query:
+// sibling positions, sibling scans, :nth-child(of S), nested selector lists and :has().
+struct MatchMemo;
+struct ScopedMatchMemo {
+    std::unique_ptr<MatchMemo> memo;
+    MatchMemo* prev = nullptr;
+    ScopedMatchMemo();
+    ~ScopedMatchMemo();
+    ScopedMatchMemo(const ScopedMatchMemo&) = delete;
+    ScopedMatchMemo& operator=(const ScopedMatchMemo&) = delete;
 };
 
 struct SimpleSelector {
@@ -409,6 +379,7 @@ struct ComplexSelector {
     uint64_t ancestor_bloom = 0; // 64-bit bloom filter of mandatory ancestor tags/IDs/classes
     uint64_t subject_bloom = 0;  // same filter for what the subject itself must have
     bool has_nest_ref = false;   // contains the nesting selector `&`
+    bool has_inner_list = false; // contains :is(), :where(), :not() or `&`
 };
 
 struct Declaration {

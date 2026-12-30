@@ -4047,7 +4047,7 @@ struct SlotProjection {
 
 const Node* find_slot_in_tree(const Node* root, std::string_view slot_name) {
     const Node* hit = nullptr;
-    visit_tree(root, false, [&](const Node* n) {
+    walk_nodes(root, false, [&](const Node* n) {
         if (hit) return false;
         if (n != root && !n->is_element()) return false;
         if (n != root && n->tag == "slot" && n->attr("name") == slot_name) hit = n;
@@ -4135,7 +4135,7 @@ void collect_shadow_styles(const Node* host, ShadowSheetCache& cache, const Medi
         out_sheets.push_back(&it->second);
     };
     const Node* sroot = host->shadow_root.get();
-    visit_tree(sroot, false, [&](const Node* n) {
+    walk_nodes(sroot, false, [&](const Node* n) {
         if (n == sroot) return true;
         if (!n->is_element()) return false;
         if (n->tag == "style") { add_css(n->text_content()); return false; }
@@ -5163,11 +5163,11 @@ std::shared_ptr<const CompiledRuleSet> get_or_build_compiled(const std::vector<c
 }
 
 void clear_dirty_subtree_flags(Node* root) {
-    visit_tree(root, true, [](Node* n) { n->dirty_style_subtree = false; return true; });
+    walk_nodes(root, true, [](Node* n) { n->dirty_style_subtree = false; });
 }
 
 void collect_dirty_subtrees(Node* root, std::vector<Node*>& out) {
-    visit_tree(root, true, [&](Node* n) {
+    walk_nodes(root, true, [&](Node* n) {
         if (!n->dirty_style_subtree) return true;
         out.push_back(n); // its restyle covers all descendants
         return false;
@@ -5335,7 +5335,7 @@ StyleMap compute_styles(const Document& doc, const std::vector<Stylesheet>& auth
     build_light_doc_sheets(doc, author_sheets, all);
 
     auto compiled = get_or_build_compiled(all, cache);
-    ScopedHasMemo has_memo;
+    ScopedMatchMemo match_memo;
 
     StyleMap out;
     out.reserve(doc.node_count() / 2u + 8u);
@@ -5428,7 +5428,7 @@ bool compute_styles_subtree_impl(const Document& doc, const Node* subtree_root,
         compiled_ptr = local_compiled.get();
     }
     const CompiledRuleSet* compiled = compiled_ptr;
-    ScopedHasMemo has_memo;
+    ScopedMatchMemo match_memo;
 
     StyleWalker walker{compiled->reg_props, compiled->default_root_custom_props, styles, env, doc.url_hash,
                        {}, {}, {}, {}, {}, {}, {}};

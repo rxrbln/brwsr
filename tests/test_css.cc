@@ -9,7 +9,9 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <functional>
 #include <memory>
+#include <random>
 #include <string>
 #include <vector>
 
@@ -137,7 +139,7 @@ void test_nesting_selector() {
 
     // Expanding this textually needs 20^7 copies of the parent selector
     const auto t0 = std::chrono::steady_clock::now();
-    const std::string amp = repeat("&", 20) + "{", desc = repeat("& ", 6) + "{";
+    const std::string amp = repeat("&", 20) + "{", desc = repeat("& ", 6) + "{", deep = repeat("& ", 20) + "{";
     std::string nested;
     for (int i = 1; i <= 40; ++i) nested += "<div class=b id=n" + std::to_string(i) + ">";
     Styled m(".a{" + repeat(amp, 7) + "color:red" + repeat("}", 8) + ".b{" + repeat(desc, 7) + "width:3px" + repeat("}", 8),
@@ -146,6 +148,8 @@ void test_nesting_selector() {
     // Each of the 7 levels asks for 5 more `.b` ancestors
     CHECK(m["n35"].width.is_auto());
     CHECK(m["n36"].width.value == 3.0f);
+    Styled u(".b{" + repeat(deep, 7) + "width:3px" + repeat("}", 8), nested);
+    CHECK(u["n40"].width.is_auto()); // would need 134 levels
     CHECK(ms_since(t0) < 3000.0);
 }
 
@@ -397,6 +401,246 @@ void test_css_mask_non_inheriting() {
     CHECK(none_entry == nullptr || none_entry->removed);
 }
 
+// A random selector with a predicate that decides it by exhaustive search, independent of the matcher.
+struct SelectorOracle {
+    using Pred = std::function<bool(const Node*)>;
+    struct Chain {
+        std::string text;
+        std::vector<Pred> parts;
+        std::vector<char> combs; // combs[i] joins parts[i] and parts[i + 1]
+    };
+    std::mt19937 rng{20261230};
+
+    int pick(int n) { return static_cast<int>(rng() % static_cast<unsigned>(n)); }
+
+    static bool holds(const Chain& c, size_t i, const Node* n) {
+        if (!c.parts[i](n)) return false;
+        if (i == 0) return true;
+        switch (c.combs[i - 1]) {
+        case '>': return n->parent && n->parent->is_element() && holds(c, i - 1, n->parent);
+        case '+': return n->prev_element_sibling() && holds(c, i - 1, n->prev_element_sibling());
+        case '~':
+            for (const Node* s = n->prev_element_sibling(); s; s = s->prev_element_sibling())
+                if (holds(c, i - 1, s)) return true;
+            return false;
+        default:
+            for (const Node* p = n->parent; p && p->is_element(); p = p->parent)
+                if (holds(c, i - 1, p)) return true;
+            return false;
+        }
+    }
+
+    static int index(const Node* n, const Pred& p, bool from_end) {
+        int idx = 1;
+        for (const Node* s = n; (s = from_end ? s->next_element_sibling() : s->prev_element_sibling());) idx += p(s);
+        return idx;
+    }
+
+    std::pair<std::string, Pred> compound(int depth) {
+        const std::string cls(1, static_cast<char>('a' + pick(4)));
+        const Pred has_cls = [cls](const Node* n) { return n->has_class(cls); };
+        const int kind = depth > 2 ? 0 : pick(12);
+        if (kind <= 5) return {"." + cls, has_cls};
+        if (kind == 6) return {"*", [](const Node*) { return true; }};
+        if (kind == 7) {
+            const int k = 1 + pick(3);
+            const bool end = pick(2) != 0;
+            return {std::string(end ? ":nth-last-child(" : ":nth-child(") + std::to_string(k) + "n of ." + cls + ")",
+                    [=](const Node* n) { return has_cls(n) && index(n, has_cls, end) % k == 0; }};
+        }
+        if (kind == 8) {
+            const Pred same = [](const Node* n) { return n->tag == "p"; };
+            return {"p:nth-of-type(odd)", [=](const Node* n) { return same(n) && index(n, same, false) % 2 == 1; }};
+        }
+        const Chain x = chain(depth + 1), y = chain(depth + 1);
+        if (kind == 9 || kind == 10) {
+            const bool neg = kind == 9;
+            return {(neg ? ":not(" : ":is(") + x.text + ", " + y.text + ")", [=](const Node* n) {
+                        return (holds(x, x.parts.size() - 1, n) || holds(y, y.parts.size() - 1, n)) != neg;
+                    }};
+        }
+        const char lead = " >+~"[pick(4)];
+        return {has_text(lead, x), has_pred(lead, x)};
+    }
+
+    static std::string has_text(char lead, const Chain& x) { return std::string(":has(") + lead + " " + x.text + ")"; }
+    static Pred has_pred(char lead, const Chain& x) {
+        return [=](const Node* anchor) {
+            Chain full = x;
+            full.parts.insert(full.parts.begin(), [anchor](const Node* n) { return n == anchor; });
+            full.combs.insert(full.combs.begin(), lead);
+            const Node* top = anchor;
+            while (top->parent) top = top->parent;
+            bool hit = false;
+            walk_nodes(top, false, [&](const Node* n) {
+                hit = hit || (n->is_element() && holds(full, full.parts.size() - 1, n));
+                return !hit;
+            });
+            return hit;
+        };
+    }
+
+    // Classes joined by combinators, e.g. "a~b c"
+    static Chain classes(std::string_view spec) {
+        Chain c;
+        for (size_t i = 0; i < spec.size(); i += 2) {
+            const std::string cls(1, spec[i]);
+            c.text += "." + cls;
+            c.parts.push_back([cls](const Node* n) { return n->has_class(cls); });
+            if (i + 1 < spec.size()) {
+                c.combs.push_back(spec[i + 1]);
+                c.text += std::string(" ") + spec[i + 1] + " ";
+            }
+        }
+        return c;
+    }
+
+    Chain chain(int depth) {
+        Chain c;
+        const int n = 1 + pick(depth == 0 ? 5 : 3);
+        for (int i = 0; i < n; ++i) {
+            if (i > 0) {
+                c.combs.push_back(" >+~"[pick(4)]);
+                c.text += std::string(" ") + c.combs.back() + " ";
+            }
+            auto [text, pred] = compound(depth);
+            c.text += text;
+            c.parts.push_back(std::move(pred));
+        }
+        return c;
+    }
+};
+
+// Compares cascade, query and single-element matching with the reference; returns the number of wrong selectors.
+int compare_with_reference(Styled& p, const std::vector<SelectorOracle::Chain>& chains, int& hits) {
+    std::string css;
+    for (size_t k = 0; k < chains.size(); ++k) css += chains[k].text + " { --m" + std::to_string(k) + ": 1 }\n";
+    p.sheets = {parse_css(css)};
+    p.styles = compute_styles(*p.doc, p.sheets, 1280.0f, 800.0f);
+    int wrong = 0;
+    for (size_t k = 0; k < chains.size(); ++k) {
+        const auto& c = chains[k];
+        const auto sels = parse_selector_list(c.text);
+        const auto found = query_selector_all(p.doc->root.get(), c.text);
+        const std::string prop = "--m" + std::to_string(k);
+        size_t at = 0;
+        int bad = 0;
+        walk_nodes(p.doc->root.get(), false, [&](Node* n) {
+            if (!n->is_element()) return true;
+            const bool want = SelectorOracle::holds(c, c.parts.size() - 1, n);
+            const bool queried = at < found.size() && found[at] == n;
+            at += queried;
+            hits += want;
+            bad += want != queried;
+            bad += want != matches_selector_list(n, sels);
+            if (auto it = p.styles.find(n); it != p.styles.end()) {
+                const ComputedStyle& st = it->second;
+                const Node* up = n->parent;
+                const bool inherited = up && up->is_element() && p.styles.at(up).custom_props &&
+                                       p.styles.at(up).custom_props->lookup(prop);
+                const bool set = st.custom_props && st.custom_props->lookup(prop);
+                bad += set != (want || inherited);
+            }
+            return true;
+        });
+        bad += query_selector(p.doc->root.get(), c.text) != (found.empty() ? nullptr : found[0]);
+        if (bad && wrong++ < 5) std::fprintf(stderr, "selector mismatch (%d): %s\n", bad, c.text.c_str());
+    }
+    return wrong;
+}
+
+// Random tree below #r. `recent` favours the latest nodes as parents, `one_in` is the class density.
+void grow_tree(Styled& p, SelectorOracle& gen, int size, int recent, int one_in) {
+    std::vector<Node*> nodes{p.doc->get_element_by_id("r")};
+    for (int i = 0; i < size; ++i) {
+        const int n_nodes = static_cast<int>(nodes.size());
+        const int at = gen.pick(3) ? n_nodes - 1 - gen.pick(std::min(recent, n_nodes)) : gen.pick(n_nodes);
+        Node* n = nodes[static_cast<size_t>(at)]->append_child(p.doc->create_element(gen.pick(2) ? "p" : "div"));
+        std::string cls;
+        for (char c = 'a'; c <= 'd'; ++c)
+            if (gen.pick(one_in) == 0) cls += std::string(1, c) + " ";
+        n->set_attr("class", cls);
+        nodes.push_back(n);
+    }
+}
+
+void test_matcher_against_reference() {
+    SelectorOracle gen;
+    int wrong = 0, hits = 0;
+    for (int round = 0; round < 150; ++round) {
+        Styled p("", "<div id=r></div>");
+        grow_tree(p, gen, 60, 6, 3);
+        std::vector<SelectorOracle::Chain> chains;
+        for (int k = 0; k < 8; ++k) chains.push_back(gen.chain(0));
+        wrong += compare_with_reference(p, chains, hits);
+    }
+    CHECK(wrong == 0);
+    CHECK(hits > 5000);
+
+    // Large sparse trees: searches fail often enough to use the :has() index and the sibling marks
+    wrong = hits = 0;
+    for (int round = 0; round < 6; ++round) {
+        Styled p("", "<div id=r></div>");
+        const bool flat = round % 2 != 0;
+        if (flat) {
+            Node* r = p.doc->get_element_by_id("r");
+            for (int i = 0; i < 500; ++i) {
+                Node* n = r->append_child(p.doc->create_element("p"));
+                const int k = gen.pick(60);
+                n->set_attr("class", k < 4 ? std::string(1, static_cast<char>('a' + k)) : "");
+                if (gen.pick(40) == 0) n->append_child(p.doc->create_element("i"))->set_attr("class", "a");
+            }
+        } else {
+            grow_tree(p, gen, 1500, 2, 40);
+        }
+        std::vector<SelectorOracle::Chain> chains;
+        for (const char* spec : {"a~b", "a~b~c", "a+b~c", "a b~c", "a>b", "a b c"}) chains.push_back(SelectorOracle::classes(spec));
+        for (const char lead : {' ', '>', '+', '~'}) {
+            for (const char* spec : {"a", "b a", "b~a", "c>a"}) {
+                const auto x = SelectorOracle::classes(spec);
+                chains.push_back({SelectorOracle::has_text(lead, x), {SelectorOracle::has_pred(lead, x)}, {}});
+            }
+        }
+        wrong += compare_with_reference(p, chains, hits);
+    }
+    CHECK(wrong == 0);
+    CHECK(hits > 1000);
+}
+
+void test_matching_cost() {
+    auto timed = [](const char* what, double limit_ms, const std::string& css, const std::string& body) {
+        const auto t0 = std::chrono::steady_clock::now();
+        Styled p(css, body);
+        const double ms = ms_since(t0);
+        if (ms >= limit_ms) std::fprintf(stderr, "%s: %.0f ms\n", what, ms);
+        return ms < limit_ms;
+    };
+    // Each of these needs seconds to minutes when failures are retried from every ancestor or sibling
+    const std::string deep = repeat("<div>", 200) + "<p>x</p>";
+    CHECK(timed("descendant", 2000, "x " + repeat("div ", 12) + "p { color: red } x > div " + repeat("div > div ", 8) + "p { color: red }", deep));
+    CHECK(timed("nested :is", 2000, repeat(":is(", 10) + "x p" + repeat(", * p)", 10) + " { color: red }", deep));
+    const std::string wide = repeat("<i></i>", 30000);
+    CHECK(timed("siblings", 4000, "i[x] ~ i { color: red } i[x] ~ i ~ i ~ i { color: red } i[x] > i ~ i { color: red }", wide));
+    CHECK(timed("nth", 4000, "i:nth-child(2n of :not([x])) { color: red } i:nth-last-child(3 of i) ~ b { color: red }"
+                             "i:nth-child(7n) + i { color: red } i:nth-last-of-type(5n) + i { color: red }", wide));
+    CHECK(timed("has siblings", 4000, "i:has(~ b) { color: red } i:has(~ i b) { color: red } i:has(+ b) { color: red }", wide));
+    CHECK(timed("has descendants", 4000, "div:has(b) { color: red } div:has(> div b) { color: red } :has(i) { color: red }",
+                repeat("<div>", 400) + repeat("<i></i>", 20000)));
+}
+
+void test_has() {
+    Styled p("#far:has(.x) { color: red } #anc:has(.anc .y) { color: red } #in:has(.in .y) { color: red }"
+             "#w:has(b) { width: 1px } #w.k { width: 2px } #o:has(#nope, b) { width: 1px } #o.k.k.k { width: 2px }",
+             "<div id=far>" + repeat("<i></i>", 1000) + "<b class=x></b></div>"
+             "<div class=anc><div id=anc><b class=y></b></div></div><div id=in><div class=in><b class=y></b></div></div>"
+             "<div id=w class=k><b></b></div><div id=o class=k><b></b></div>");
+    CHECK(p.red("far"));
+    CHECK(!p.red("anc")); // both compounds must be below the anchor
+    CHECK(p.red("in"));
+    CHECK(p["w"].width.value == 2.0f); // :has(b) weighs (0,0,1)
+    CHECK(p["o"].width.value == 1.0f); // :has(#nope, b) weighs (1,0,0)
+}
+
 } // namespace
 
 void run_css_tests() {
@@ -413,4 +657,7 @@ void run_css_tests() {
     test_border_shorthands_multivalue();
     test_css_wide_keywords_and_color_inherit();
     test_css_mask_non_inheriting();
+    test_matcher_against_reference();
+    test_matching_cost();
+    test_has();
 }
