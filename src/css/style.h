@@ -143,6 +143,8 @@ struct TransformOp {
     float  v[6] = {1.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f};
 };
 
+using CustomPropMap = std::unordered_map<std::string, std::string>;
+
 struct ComputedStyle {
     Display   display = Display::Inline;
     Position  position = Position::Static;
@@ -382,8 +384,8 @@ struct ComputedStyle {
     std::vector<std::pair<std::string, int>> counter_reset;
     std::vector<std::pair<std::string, int>> counter_increment;
 
-    // Custom properties (inherited)
-    std::unordered_map<std::string, std::string> custom_props;
+    // Custom properties (copy-on-write shared across inherited descendants & LayoutBox copies)
+    std::shared_ptr<const CustomPropMap> custom_props;
 
     // Generated pseudo-element styles (::before / ::after when content is set)
     std::shared_ptr<ComputedStyle> before_style;

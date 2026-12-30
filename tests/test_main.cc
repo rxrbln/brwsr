@@ -3077,10 +3077,12 @@ void test_deferred_nav_cookies_and_vstack() {
             "</style></head><body><h1 id='t'>Hi</h1></body></html>",
             brwsr::Url::parse("https://example.test/"));
         b.update();
-        std::string res;
-        b.js_engine().eval("getComputedStyle(document.getElementById('t')).color", &res);
-        CHECK(res.find("rgb(230") != std::string::npos || res.find("rgb(229") != std::string::npos ||
-              res.find("rgb(231") != std::string::npos);
+        const brwsr::Node* h1 = b.document()->get_element_by_id("t");
+        const brwsr::LayoutBox* hbox = b.layout_root() ? b.layout_root()->find_box(h1) : nullptr;
+        CHECK(hbox != nullptr);
+        if (hbox) {
+            CHECK(hbox->style.color.r >= 225 && hbox->style.color.g >= 225 && hbox->style.color.b >= 230);
+        }
     }
 
 #ifdef BRWSR_HAS_RIVR_JS

@@ -380,6 +380,7 @@ bool Browser::load_html(std::string_view html, const Url& base_url) {
     _viewport_meta = ViewportMeta{};
     _author_sheets.clear();
     _loaded_sheet_keys.clear();
+    _parsed_sheet_cache.clear();
     _images.clear();
     _tiles.clear();
     _executed_scripts.clear();
@@ -676,10 +677,12 @@ bool Browser::load_html(std::string_view html, const Url& base_url) {
 
         // CSS Custom Properties (--*)
         if (prop.size() >= 2 && prop[0] == '-' && prop[1] == '-') {
-            auto cit = st.custom_props.find(std::string(prop));
-            if (cit != st.custom_props.end()) {
-                out = cit->second;
-                return true;
+            if (st.custom_props) {
+                auto cit = st.custom_props->find(std::string(prop));
+                if (cit != st.custom_props->end()) {
+                    out = cit->second;
+                    return true;
+                }
             }
             return false;
         }
@@ -1314,14 +1317,33 @@ bool Browser::sync_stylesheets() {
     _loaded_sheet_keys = std::move(new_keys);
 
     _author_sheets.clear();
-    auto css_res = _http.fetch_batch(css_urls, 8);
+    _author_sheets.reserve(sheet_slots.size());
+    std::vector<Url> missing_css_urls;
     for (const auto& slot : sheet_slots) {
+        if (!slot.is_inline && _parsed_sheet_cache.find(slot.key) == _parsed_sheet_cache.end()) {
+            Url u = Url::parse(slot.text_or_url);
+            if (u.valid) missing_css_urls.push_back(std::move(u));
+        }
+    }
+    auto css_res = missing_css_urls.empty() ? std::unordered_map<std::string, HttpResponse>{}
+                                            : _http.fetch_batch(missing_css_urls, 8);
+    for (const auto& slot : sheet_slots) {
+        auto cached = _parsed_sheet_cache.find(slot.key);
+        if (cached != _parsed_sheet_cache.end()) {
+            _author_sheets.push_back(cached->second);
+            continue;
+        }
         if (slot.is_inline) {
-            _author_sheets.push_back(parse_css(slot.text_or_url, menv));
+            Stylesheet sh = parse_css(slot.text_or_url, menv);
+            _parsed_sheet_cache[slot.key] = sh;
+            _author_sheets.push_back(std::move(sh));
         } else {
             auto it = css_res.find(slot.text_or_url);
-            if (it != css_res.end() && it->second.ok())
-                _author_sheets.push_back(parse_css(it->second.body_text(), menv));
+            if (it != css_res.end() && it->second.ok()) {
+                Stylesheet sh = parse_css(it->second.body_text(), menv);
+                _parsed_sheet_cache[slot.key] = sh;
+                _author_sheets.push_back(std::move(sh));
+            }
         }
     }
     return true;
@@ -4514,11 +4536,6 @@ void Browser::sync_scroll_from_compositor(float sx, float sy, float zoom) {
     }
     clamp_scroll();
     sync_js_visual_viewport();
-    if (_doc) {
-        _js.notify_layout_and_scroll(_scroll_x, _scroll_y,
-                                     static_cast<float>(_w),
-                                     std::max(1.0f, static_cast<float>(_h) - chrome_height()));
-    }
 }
 
 void Browser::copy_page_display_list(DisplayList& out) const {

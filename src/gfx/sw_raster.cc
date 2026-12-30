@@ -755,6 +755,14 @@ void render_cmds(const std::vector<DrawCmd>& cmds, FontEngine& fonts,
         }
         if (orig.op == DrawOp::PopTransform) continue;
 
+        // Early Y-cull BEFORE scaling/copying DrawCmd (avoids deep-copying DrawCmd::text/image for off-tile commands)
+        if (orig.op != DrawOp::PushClip && orig.op != DrawOp::PopClip && orig.op != DrawOp::ShadowRect) {
+            const float y0 = orig.rect.y * scale + shift_y;
+            const float y1 = (orig.rect.y + orig.rect.h) * scale + shift_y;
+            const float pad = (orig.op == DrawOp::Text) ? (orig.font_size * scale + 8.0f) : 4.0f;
+            if (y1 + pad < static_cast<float>(clips.back().y0) || y0 - pad > static_cast<float>(clips.back().y1)) continue;
+        }
+
         DrawCmd scmd;
         const DrawCmd* pcmd = &orig;
         if (scaled && orig.op != DrawOp::PopClip) {

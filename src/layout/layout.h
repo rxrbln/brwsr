@@ -58,6 +58,11 @@ struct LayoutBox {
     bool has_caret = false;
     Rect caret_rect;
 
+    // Precomputed bottom-up hit-test acceleration & root O(1) Node->LayoutBox index
+    Rect visual_bounds;
+    bool children_need_sort = false;
+    std::unordered_map<const Node*, const LayoutBox*> box_index;
+
     const Node* hit_test(float px, float py) const;
     const LayoutBox* find_box(const Node* target) const;
 };

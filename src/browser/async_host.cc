@@ -254,13 +254,14 @@ void AsyncBrowserHost::engine_loop() {
                 // Ensure a previously cancelled load never aborts a fresh user-triggered click/submit
                 active_nav_gen = _cancel_gen.load(std::memory_order_acquire);
                 const Url before_url = browser->current_url();
+                const bool is_move = (cmd.ev.type == EventType::MouseMove);
                 browser->handle_event(cmd.ev);
                 if (_cancel_gen.load(std::memory_order_acquire) == active_nav_gen) {
-                    if (browser->current_url().str() != before_url.str()) {
-                        last_pub_dl_gen = browser->display_list().generation;
-                    }
+                    const bool url_changed = (browser->current_url().str() != before_url.str());
                     browser->update();
-                    force_publish = true;
+                    if (url_changed || !is_move || browser->display_list().generation != last_pub_dl_gen) {
+                        force_publish = true;
+                    }
                 }
                 break;
             }

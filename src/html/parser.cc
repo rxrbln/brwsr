@@ -335,8 +335,7 @@ void ensure_html_structure(Document& doc) {
         auto h = doc.create_element("html");
         auto b = doc.create_element("body");
         for (auto& ch : doc.root->children) {
-            ch->parent = b.get();
-            b->children.push_back(std::move(ch));
+            b->append_child(std::move(ch));
         }
         doc.root->children.clear();
         h->append_child(std::move(b));
@@ -355,11 +354,11 @@ void ensure_html_structure(Document& doc) {
             if (ch->is_element() && ch->tag == "head") {
                 keep.push_back(std::move(ch));
             } else {
-                ch->parent = b.get();
-                b->children.push_back(std::move(ch));
+                b->append_child(std::move(ch));
             }
         }
         html->children = std::move(keep);
+        html->relink_children();
         html->append_child(std::move(b));
     }
 }

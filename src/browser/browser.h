@@ -234,6 +234,7 @@ private:
     std::unique_ptr<Document> _doc;
     std::vector<Stylesheet> _author_sheets;
     std::vector<std::string> _loaded_sheet_keys;
+    std::unordered_map<std::string, Stylesheet> _parsed_sheet_cache;
     StyleMap _styles;
     ImageCache _images;
     std::unique_ptr<LayoutBox> _layout;

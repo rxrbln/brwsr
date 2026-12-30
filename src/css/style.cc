@@ -505,7 +505,7 @@ void parse_grid_pair(std::string_view val, GridLine& start, GridLine& end) {
     }
 }
 
-std::string resolve_vars(std::string_view val, const std::unordered_map<std::string, std::string>& props, int depth = 0) {
+std::string resolve_vars(std::string_view val, const std::shared_ptr<const CustomPropMap>& props, int depth = 0) {
     if (depth > 16 || val.find("var(") == std::string_view::npos) return std::string(val);
     std::string out;
     size_t i = 0, n = val.size();
@@ -534,12 +534,35 @@ std::string resolve_vars(std::string_view val, const std::unordered_map<std::str
         }
         std::string name = trim(comma == std::string_view::npos ? inner : inner.substr(0, comma));
         std::string_view fallback = (comma == std::string_view::npos) ? std::string_view{} : trim_view(inner.substr(comma + 1));
-        auto it = props.find(name);
-        if (it != props.end() && !trim_view(it->second).empty()) out += resolve_vars(it->second, props, depth + 1);
-        else out += resolve_vars(fallback, props, depth + 1);
+        if (props) {
+            auto it = props->find(name);
+            if (it != props->end() && !trim_view(it->second).empty()) {
+                out += resolve_vars(it->second, props, depth + 1);
+                i = p;
+                continue;
+            }
+        }
+        out += resolve_vars(fallback, props, depth + 1);
         i = p;
     }
     return out;
+}
+
+void set_custom_prop(ComputedStyle& st, const std::string& prop, std::string value) {
+    if (!st.custom_props) {
+        auto m = std::make_shared<CustomPropMap>();
+        m->emplace(prop, std::move(value));
+        st.custom_props = std::move(m);
+        return;
+    }
+    if (st.custom_props.use_count() == 1) {
+        auto* m = const_cast<CustomPropMap*>(st.custom_props.get());
+        (*m)[prop] = std::move(value);
+        return;
+    }
+    auto m = std::make_shared<CustomPropMap>(*st.custom_props);
+    (*m)[prop] = std::move(value);
+    st.custom_props = std::move(m);
 }
 
 struct CounterSave {
@@ -746,9 +769,9 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, const std::strin
             pos = end;
         }
         if (self_ref && parent) {
-            st.custom_props[prop] = resolve_vars(raw_val, parent->custom_props);
+            set_custom_prop(st, prop, resolve_vars(raw_val, parent->custom_props));
         } else {
-            st.custom_props[prop] = std::string(raw_val);
+            set_custom_prop(st, prop, std::string(raw_val));
         }
         return;
     }

@@ -28,7 +28,9 @@ SelectorCacheMap* g_selector_cache = nullptr;
 constexpr size_t kMaxSelectorCacheEntries = 1024;
 constexpr size_t kMaxCachedSelectorLen = 2048;
 
-SelectorListPtr parse_selector_list_cached(std::string_view input);
+SelectorListPtr parse_selector_list_cached(std::string_view input, int depth = 0);
+std::vector<ComplexSelector> parse_selector_list_uncached(std::string_view input, int depth = 0);
+ComplexSelector parse_complex_selector(std::string_view raw, int depth = 0);
 
 std::string strip_comments(std::string_view css) {
     std::string out;
@@ -201,8 +203,9 @@ bool parse_simple_selector(std::string_view s, size_t& pos, SimpleSelector& out)
     return any;
 }
 
-ComplexSelector parse_complex_selector(std::string_view raw) {
+ComplexSelector parse_complex_selector(std::string_view raw, int depth) {
     ComplexSelector cs;
+    if (depth > 16) return cs;
     std::string_view s = trim_view(raw);
     size_t pos = 0, n = s.size();
     while (pos < n) {
@@ -210,11 +213,18 @@ ComplexSelector parse_complex_selector(std::string_view raw) {
         if (!parse_simple_selector(s, pos, ss)) break;
         if (!ss.id.empty()) ++cs.specificity.a;
         uint16_t pseudo_a = 0, pseudo_b = 0, pseudo_c = 0;
-        for (const auto& p : ss.pseudos) {
-            if (p.rfind("where(", 0) == 0) continue; // :where() has zero specificity
+        ss.pseudo_selectors.resize(ss.pseudos.size());
+        for (size_t pi = 0; pi < ss.pseudos.size(); ++pi) {
+            const auto& p = ss.pseudos[pi];
+            if (p.rfind("where(", 0) == 0 && p.back() == ')') {
+                // :where() has zero specificity; still pre-parse inner selector list once
+                ss.pseudo_selectors[pi] = parse_selector_list_cached(std::string_view(p).substr(6, p.size() - 7), depth + 1);
+                continue;
+            }
             if ((p.rfind("not(", 0) == 0 || p.rfind("is(", 0) == 0) && p.back() == ')') {
                 size_t open = p.find('(');
-                if (auto inner = parse_selector_list_cached(std::string_view(p).substr(open + 1, p.size() - open - 2))) {
+                if (auto inner = parse_selector_list_cached(std::string_view(p).substr(open + 1, p.size() - open - 2), depth + 1)) {
+                    ss.pseudo_selectors[pi] = inner;
                     Specificity best{};
                     for (const auto& isel : *inner)
                         if (isel.specificity.packed() > best.packed()) best = isel.specificity;
@@ -225,7 +235,8 @@ ComplexSelector parse_complex_selector(std::string_view raw) {
             if (p.rfind("slotted(", 0) == 0 && p.back() == ')') {
                 // CSS Scoping L1 §3.2: ::slotted(S) has specificity of pseudo-element (0,0,1) + S
                 Specificity best{};
-                if (auto inner = parse_selector_list_cached(std::string_view(p).substr(8, p.size() - 9))) {
+                if (auto inner = parse_selector_list_cached(std::string_view(p).substr(8, p.size() - 9), depth + 1)) {
+                    ss.pseudo_selectors[pi] = inner;
                     for (const auto& isel : *inner)
                         if (isel.specificity.packed() > best.packed()) best = isel.specificity;
                 }
@@ -235,7 +246,8 @@ ComplexSelector parse_complex_selector(std::string_view raw) {
             if (p.rfind("host(", 0) == 0 && p.back() == ')') {
                 // CSS Scoping L1 §3.1: :host(S) has specificity of pseudo-class (0,1,0) + S
                 Specificity best{};
-                if (auto inner = parse_selector_list_cached(std::string_view(p).substr(5, p.size() - 6))) {
+                if (auto inner = parse_selector_list_cached(std::string_view(p).substr(5, p.size() - 6), depth + 1)) {
+                    ss.pseudo_selectors[pi] = inner;
                     for (const auto& isel : *inner)
                         if (isel.specificity.packed() > best.packed()) best = isel.specificity;
                 }
@@ -957,7 +969,9 @@ bool match_simple(const Node* node, const SimpleSelector& ss, PseudoElement expe
         }
     }
 
-    for (const auto& p : ss.pseudos) {
+    for (size_t pi = 0; pi < ss.pseudos.size(); ++pi) {
+        const auto& p = ss.pseudos[pi];
+        const auto& pre_sel = (pi < ss.pseudo_selectors.size()) ? ss.pseudo_selectors[pi] : SelectorListPtr{};
         if (p == "hover") { if (!node->hovered) return false; }
         else if (p == "active") { if (!node->active) return false; }
         else if (p == "focus" || p == "focus-visible") { if (!node->focused) return false; }
@@ -1025,12 +1039,12 @@ bool match_simple(const Node* node, const SimpleSelector& ss, PseudoElement expe
             if (!shadow_host || node != shadow_host) return false;
         } else if (p.rfind("host(", 0) == 0 && p.back() == ')') {
             if (!shadow_host || node != shadow_host) return false;
-            auto inner = parse_selector_list_cached(std::string_view(p).substr(5, p.size() - 6));
+            auto inner = pre_sel ? pre_sel : parse_selector_list_cached(std::string_view(p).substr(5, p.size() - 6));
             if (!inner || !matches_selector_list(node, *inner)) return false;
         } else if (p.rfind("slotted(", 0) == 0 && p.back() == ')') {
             if (expected_pe != PseudoElement::Slotted) return false;
             const Node* target = slotted_node ? slotted_node : node;
-            auto inner = parse_selector_list_cached(std::string_view(p).substr(8, p.size() - 9));
+            auto inner = pre_sel ? pre_sel : parse_selector_list_cached(std::string_view(p).substr(8, p.size() - 9));
             if (!inner || !matches_selector_list(target, *inner, doc_hash)) return false;
         } else if (p.rfind("dir(", 0) == 0 && p.back() == ')') {
             std::string_view d = trim_view(std::string_view(p).substr(4, p.size() - 5));
@@ -1111,11 +1125,14 @@ bool match_simple(const Node* node, const SimpleSelector& ss, PseudoElement expe
             }
             if (!found) return false;
         } else if (p.rfind("not(", 0) == 0 && p.back() == ')') {
-            auto inner = parse_selector_list_cached(std::string_view(p).substr(4, p.size() - 5));
+            auto inner = pre_sel ? pre_sel : parse_selector_list_cached(std::string_view(p).substr(4, p.size() - 5));
             if (inner && matches_selector_list(node, *inner, doc_hash)) return false;
         } else if ((p.rfind("is(", 0) == 0 || p.rfind("where(", 0) == 0) && p.back() == ')') {
-            size_t open = p.find('(');
-            auto inner = parse_selector_list_cached(std::string_view(p).substr(open + 1, p.size() - open - 2));
+            auto inner = pre_sel;
+            if (!inner) {
+                size_t open = p.find('(');
+                inner = parse_selector_list_cached(std::string_view(p).substr(open + 1, p.size() - open - 2));
+            }
             if (!inner || !matches_selector_list(node, *inner, doc_hash)) return false;
         } else if (p.rfind("nth-child(", 0) == 0 && p.back() == ')') {
             int idx = 1;
@@ -1178,8 +1195,9 @@ bool match_from(const Node* node, const ComplexSelector& sel, size_t idx,
     return false;
 }
 
-std::vector<ComplexSelector> parse_selector_list_uncached(std::string_view input) {
+std::vector<ComplexSelector> parse_selector_list_uncached(std::string_view input, int depth) {
     std::vector<ComplexSelector> out;
+    if (depth > 16) return out;
     size_t i = 0, n = input.size(), start = 0;
     int paren = 0, brack = 0;
     char q = 0;
@@ -1195,7 +1213,7 @@ std::vector<ComplexSelector> parse_selector_list_uncached(std::string_view input
             else if (c == ']' && brack > 0) --brack;
         }
         if (i == n || (input[i] == ',' && paren == 0 && brack == 0 && !q)) {
-            auto cs = parse_complex_selector(input.substr(start, i - start));
+            auto cs = parse_complex_selector(input.substr(start, i - start), depth);
             if (!cs.parts.empty()) out.push_back(std::move(cs));
             start = i + 1;
         }
@@ -1204,12 +1222,13 @@ std::vector<ComplexSelector> parse_selector_list_uncached(std::string_view input
     return out;
 }
 
-SelectorListPtr parse_selector_list_cached(std::string_view input) {
+SelectorListPtr parse_selector_list_cached(std::string_view input, int depth) {
+    if (depth > 16) return {};
     std::string_view trimmed = trim_view(input);
     if (trimmed.empty()) return {};
     if (trimmed.size() > kMaxCachedSelectorLen) {
         return std::make_shared<const std::vector<ComplexSelector>>(
-            parse_selector_list_uncached(trimmed));
+            parse_selector_list_uncached(trimmed, depth));
     }
     std::string key(trimmed);
     {
@@ -1223,7 +1242,7 @@ SelectorListPtr parse_selector_list_cached(std::string_view input) {
     }
     // Parse outside the lock so nested :is()/:not()/:where()/:has() calls cannot deadlock.
     auto parsed = std::make_shared<const std::vector<ComplexSelector>>(
-        parse_selector_list_uncached(trimmed));
+        parse_selector_list_uncached(trimmed, depth));
     {
 #ifndef BRWSR_KRNL
         std::lock_guard<std::mutex> lock(g_selector_cache_mu);

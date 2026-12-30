@@ -7,6 +7,7 @@
 #include "html/dom.h"
 
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -41,12 +42,16 @@ enum class PseudoElement : uint8_t {
     Other,
 };
 
+struct ComplexSelector;
+
 struct SimpleSelector {
     std::string tag; // empty or "*" matches any
     std::string id;
     std::vector<std::string> classes;
     std::vector<AttrMatcher> attrs;
     std::vector<std::string> pseudos;
+    // Pre-parsed nested selector lists indexed parallel to `pseudos` (avoids per-element mutex/parse)
+    std::vector<std::shared_ptr<const std::vector<ComplexSelector>>> pseudo_selectors;
     PseudoElement pseudo_element = PseudoElement::None;
 };
 

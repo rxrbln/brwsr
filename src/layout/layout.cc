@@ -3325,6 +3325,12 @@ const Node* LayoutBox::hit_test(float px, float py) const {
         px = ( m[3] * dx - m[2] * dy) * inv_det;
         py = (-m[1] * dx + m[0] * dy) * inv_det;
     }
+    // Quick subtree visual-bounds cull when box has no local 2D transform
+    if (!style.has_any_transform() &&
+        (px < visual_bounds.x || px > visual_bounds.x + visual_bounds.w ||
+         py < visual_bounds.y || py > visual_bounds.y + visual_bounds.h)) {
+        return nullptr;
+    }
     // Respect per-axis overflow clipping (CSS Overflow L3 §3.1): descendants outside a clipped
     // axis cannot receive pointer hits, while an unclipped axis (e.g. overflow-x: clip; overflow-y: visible) stays open.
     const bool fallback_both = (style.overflow_x == Overflow::Visible && style.overflow_y == Overflow::Visible &&
@@ -3334,38 +3340,42 @@ const Node* LayoutBox::hit_test(float px, float py) const {
     if (clip_x && (px < border_box.x || px > border_box.x + border_box.w)) return nullptr;
     if (clip_y && (py < border_box.y || py > border_box.y + border_box.h)) return nullptr;
 
-    // Test children in reverse CSS stacking/paint order:
-    // highest z-index positioned boxes first, then non-positioned, then negative z-index,
-    // breaking ties by reverse order-modified document order (later painted on top).
-    auto layer_rank = [](const LayoutBox* b) -> int {
-        const bool pos = (b->style.position != Position::Static);
-        if (pos && !b->style.z_index_auto) {
-            return (b->style.z_index < 0) ? -1 : 2;
+    // Fast-path: when children are already in plain document paint order, iterate in reverse without allocating/sorting.
+    if (!children_need_sort) {
+        for (size_t i = children.size(); i-- > 0;) {
+            if (const Node* hit = children[i]->hit_test(px, py)) return hit;
         }
-        return pos ? 1 : 0;
-    };
-    const bool pfg = (style.display == Display::Flex || style.display == Display::InlineFlex ||
-                      style.display == Display::Grid || style.display == Display::InlineGrid);
-    std::vector<size_t> order(children.size());
-    for (size_t i = 0; i < children.size(); ++i) order[i] = i;
-    std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) {
-        const LayoutBox* ba = children[a].get();
-        const LayoutBox* bb = children[b].get();
-        int ra = layer_rank(ba), rb = layer_rank(bb);
-        if (ra != rb) return ra > rb;
-        if (ra == 2 || ra == -1) {
-            if (ba->style.z_index != bb->style.z_index) return ba->style.z_index > bb->style.z_index;
+    } else {
+        auto layer_rank = [](const LayoutBox* b) -> int {
+            const bool pos = (b->style.position != Position::Static);
+            if (pos && !b->style.z_index_auto) {
+                return (b->style.z_index < 0) ? -1 : 2;
+            }
+            return pos ? 1 : 0;
+        };
+        const bool pfg = (style.display == Display::Flex || style.display == Display::InlineFlex ||
+                          style.display == Display::Grid || style.display == Display::InlineGrid);
+        std::vector<size_t> order(children.size());
+        for (size_t i = 0; i < children.size(); ++i) order[i] = i;
+        std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+            const LayoutBox* ba = children[a].get();
+            const LayoutBox* bb = children[b].get();
+            int ra = layer_rank(ba), rb = layer_rank(bb);
+            if (ra != rb) return ra > rb;
+            if (ra == 2 || ra == -1) {
+                if (ba->style.z_index != bb->style.z_index) return ba->style.z_index > bb->style.z_index;
+            }
+            if (pfg) {
+                int oa = (ba->style.position == Position::Absolute || ba->style.position == Position::Fixed) ? 0 : ba->style.order;
+                int ob = (bb->style.position == Position::Absolute || bb->style.position == Position::Fixed) ? 0 : bb->style.order;
+                if (oa != ob) return oa > ob;
+            }
+            if (ba->dom_order != bb->dom_order) return ba->dom_order > bb->dom_order;
+            return a > b;
+        });
+        for (size_t idx : order) {
+            if (const Node* hit = children[idx]->hit_test(px, py)) return hit;
         }
-        if (pfg) {
-            int oa = (ba->style.position == Position::Absolute || ba->style.position == Position::Fixed) ? 0 : ba->style.order;
-            int ob = (bb->style.position == Position::Absolute || bb->style.position == Position::Fixed) ? 0 : bb->style.order;
-            if (oa != ob) return oa > ob;
-        }
-        if (ba->dom_order != bb->dom_order) return ba->dom_order > bb->dom_order;
-        return a > b;
-    });
-    for (size_t idx : order) {
-        if (const Node* hit = children[idx]->hit_test(px, py)) return hit;
     }
 
     if (!style.visible || style.pointer_events_none) return nullptr;
@@ -3378,6 +3388,10 @@ const Node* LayoutBox::hit_test(float px, float py) const {
 
 const LayoutBox* LayoutBox::find_box(const Node* target) const {
     if (!target) return nullptr;
+    if (!box_index.empty()) {
+        auto it = box_index.find(target);
+        return (it != box_index.end()) ? it->second : nullptr;
+    }
     if (node == target) return this;
     for (const auto& ch : children) {
         if (const LayoutBox* found = ch->find_box(target)) return found;
@@ -3421,6 +3435,50 @@ std::unique_ptr<LayoutBox> compute_layout(const Document& doc,
         if (!root_pending_fixed.empty()) ctx.resolve_pending_oof(root_pending_fixed, icb, true);
         ctx.apply_transforms(*root_box);
         ctx.compute_sticky_bounds(*root_box, nullptr);
+
+        // Precompute O(1) Node->LayoutBox index, visual bounding boxes, and hit-test sort flags
+        auto& bidx = root_box->box_index;
+        std::function<void(LayoutBox&)> finalize_box = [&](LayoutBox& b) {
+            if (b.node && bidx.find(b.node) == bidx.end()) bidx.emplace(b.node, &b);
+            float x0 = b.border_box.x, y0 = b.border_box.y;
+            float x1 = b.border_box.x + b.border_box.w, y1 = b.border_box.y + b.border_box.h;
+            for (const auto& r : b.inline_runs) {
+                x0 = std::min(x0, r.rect.x);
+                y0 = std::min(y0, r.rect.y);
+                x1 = std::max(x1, r.rect.x + r.rect.w);
+                y1 = std::max(y1, r.rect.y + r.rect.h);
+            }
+            bool need_sort = false;
+            uint32_t prev_dom = 0;
+            const bool pfg = (b.style.display == Display::Flex || b.style.display == Display::InlineFlex ||
+                              b.style.display == Display::Grid || b.style.display == Display::InlineGrid);
+            for (size_t i = 0; i < b.children.size(); ++i) {
+                LayoutBox& ch = *b.children[i];
+                finalize_box(ch);
+                if (ch.style.has_any_transform()) {
+                    // Conservative bounds when child has local 2D transform
+                    x0 = std::min(x0, ch.visual_bounds.x - ch.visual_bounds.w);
+                    y0 = std::min(y0, ch.visual_bounds.y - ch.visual_bounds.h);
+                    x1 = std::max(x1, ch.visual_bounds.x + ch.visual_bounds.w * 2.0f);
+                    y1 = std::max(y1, ch.visual_bounds.y + ch.visual_bounds.h * 2.0f);
+                } else {
+                    x0 = std::min(x0, ch.visual_bounds.x);
+                    y0 = std::min(y0, ch.visual_bounds.y);
+                    x1 = std::max(x1, ch.visual_bounds.x + ch.visual_bounds.w);
+                    y1 = std::max(y1, ch.visual_bounds.y + ch.visual_bounds.h);
+                }
+                if (b.children.size() > 1 && !need_sort) {
+                    if (ch.style.position != Position::Static || (pfg && ch.style.order != 0) ||
+                        ch.dom_order < prev_dom) {
+                        need_sort = true;
+                    }
+                    prev_dom = ch.dom_order;
+                }
+            }
+            b.children_need_sort = need_sort;
+            b.visual_bounds = {x0, y0, std::max(0.0f, x1 - x0), std::max(0.0f, y1 - y0)};
+        };
+        finalize_box(*root_box);
     }
     return root_box;
 }

@@ -33,6 +33,8 @@ struct Node {
     std::string text;      // data for Text / Comment
     std::vector<std::pair<std::string, std::string>> attrs;
     Node* parent = nullptr;
+    Node* prev_sibling = nullptr;
+    Node* next_sibling = nullptr;
     Document* owner_doc = nullptr;
     std::vector<std::unique_ptr<Node>> children;
 
@@ -90,11 +92,13 @@ struct Node {
     bool toggle_class(std::string_view cls);
 
     std::string text_content() const;
+    void append_text_content(std::string& out) const;
     void set_text_content(std::string_view s);
 
     Node* append_child(std::unique_ptr<Node> child);
     std::unique_ptr<Node> remove_child(Node* child);
     void clear_children();
+    void relink_children();
 
     Node* first_element_child() const;
     Node* next_element_sibling() const;

@@ -15,20 +15,20 @@ namespace brwsr {
 
 namespace {
 
-bool from_media_frame(const media::ImageFrame& src, Image& out) {
+bool from_media_frame(media::ImageFrame&& src, Image& out) {
     if (!src.valid() || src.format != media::PixelFormat::Rgba8) return false;
     out.width = static_cast<int>(src.width);
     out.height = static_cast<int>(src.height);
-    out.rgba = src.pixels;
+    out.rgba = std::move(src.pixels);
     out.gl_tex_id = 0;
     return true;
 }
 
-bool from_usr_rgba(const usr::ImageRgba& src, Image& out) {
+bool from_usr_rgba(usr::ImageRgba&& src, Image& out) {
     if (!src.valid()) return false;
     out.width = src.width;
     out.height = src.height;
-    out.rgba = src.rgba;
+    out.rgba = std::move(src.rgba);
     out.gl_tex_id = 0;
     return true;
 }
@@ -37,44 +37,44 @@ bool from_usr_rgba(const usr::ImageRgba& src, Image& out) {
 
 bool decode_png(const uint8_t* data, size_t len, Image& out) {
     usr::ImageRgba tmp;
-    return usr::decode_png(data, len, tmp) && from_usr_rgba(tmp, out);
+    return usr::decode_png(data, len, tmp) && from_usr_rgba(std::move(tmp), out);
 }
 
 bool decode_jpeg(const uint8_t* data, size_t len, Image& out) {
     usr::ImageRgba tmp;
-    return usr::decode_jpeg(data, len, tmp) && from_usr_rgba(tmp, out);
+    return usr::decode_jpeg(data, len, tmp) && from_usr_rgba(std::move(tmp), out);
 }
 
 bool decode_jxl(const uint8_t* data, size_t len, Image& out) {
     usr::ImageRgba tmp;
-    return usr::decode_jxl(data, len, tmp) && from_usr_rgba(tmp, out);
+    return usr::decode_jxl(data, len, tmp) && from_usr_rgba(std::move(tmp), out);
 }
 
 bool decode_gif(const uint8_t* data, size_t len, Image& out) {
     usr::ImageRgba tmp;
-    return usr::decode_gif(data, len, tmp) && from_usr_rgba(tmp, out);
+    return usr::decode_gif(data, len, tmp) && from_usr_rgba(std::move(tmp), out);
 }
 
 bool decode_webp(const uint8_t* data, size_t len, Image& out) {
     usr::ImageRgba tmp;
-    return usr::decode_webp(data, len, tmp) && from_usr_rgba(tmp, out);
+    return usr::decode_webp(data, len, tmp) && from_usr_rgba(std::move(tmp), out);
 }
 
 bool decode_bmp(const uint8_t* data, size_t len, Image& out) {
     media::ImageFrame tmp;
-    return media::decode_bmp(data, len, tmp) && from_media_frame(tmp, out);
+    return media::decode_bmp(data, len, tmp) && from_media_frame(std::move(tmp), out);
 }
 
 bool decode_ppm(const uint8_t* data, size_t len, Image& out) {
     media::ImageFrame tmp;
-    return media::decode_pnm(data, len, tmp) && from_media_frame(tmp, out);
+    return media::decode_pnm(data, len, tmp) && from_media_frame(std::move(tmp), out);
 }
 
 bool decode_image(const uint8_t* data, size_t len, Image& out) {
     if (!data || len < 4) return false;
     media::ImageFrame frame;
     if (media::decode_image(data, len, frame)) {
-        return from_media_frame(frame, out);
+        return from_media_frame(std::move(frame), out);
     }
     // Standalone SVG text (e.g. image/svg+xml)
     std::string_view sv(reinterpret_cast<const char*>(data), len);

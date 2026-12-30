@@ -92,10 +92,18 @@ bool Node::toggle_class(std::string_view cls) {
     return true;
 }
 
+void Node::append_text_content(std::string& out) const {
+    if (type == NodeType::Text) {
+        out.append(text);
+        return;
+    }
+    for (const auto& ch : children) ch->append_text_content(out);
+}
+
 std::string Node::text_content() const {
     if (type == NodeType::Text) return text;
     std::string out;
-    for (const auto& ch : children) out += ch->text_content();
+    append_text_content(out);
     return out;
 }
 
@@ -111,7 +119,20 @@ void Node::set_text_content(std::string_view s) {
         t->type = NodeType::Text;
         t->text = std::string(s);
         t->parent = this;
+        t->prev_sibling = nullptr;
+        t->next_sibling = nullptr;
         children.push_back(std::move(t));
+    }
+}
+
+void Node::relink_children() {
+    Node* prev = nullptr;
+    for (auto& ch : children) {
+        ch->parent = this;
+        ch->prev_sibling = prev;
+        ch->next_sibling = nullptr;
+        if (prev) prev->next_sibling = ch.get();
+        prev = ch.get();
     }
 }
 
@@ -120,6 +141,10 @@ Node* Node::append_child(std::unique_ptr<Node> child) {
     ++g_dom_gen;
     child->parent = this;
     Node* raw = child.get();
+    Node* prev = children.empty() ? nullptr : children.back().get();
+    raw->prev_sibling = prev;
+    raw->next_sibling = nullptr;
+    if (prev) prev->next_sibling = raw;
     children.push_back(std::move(child));
     return raw;
 }
@@ -129,6 +154,10 @@ std::unique_ptr<Node> Node::remove_child(Node* child) {
         if (it->get() == child) {
             ++g_dom_gen;
             auto owned = std::move(*it);
+            if (owned->prev_sibling) owned->prev_sibling->next_sibling = owned->next_sibling;
+            if (owned->next_sibling) owned->next_sibling->prev_sibling = owned->prev_sibling;
+            owned->prev_sibling = nullptr;
+            owned->next_sibling = nullptr;
             owned->parent = nullptr;
             children.erase(it);
             return owned;
@@ -139,6 +168,11 @@ std::unique_ptr<Node> Node::remove_child(Node* child) {
 
 void Node::clear_children() {
     ++g_dom_gen;
+    for (auto& ch : children) {
+        ch->parent = nullptr;
+        ch->prev_sibling = nullptr;
+        ch->next_sibling = nullptr;
+    }
     children.clear();
 }
 
@@ -149,22 +183,14 @@ Node* Node::first_element_child() const {
 }
 
 Node* Node::next_element_sibling() const {
-    if (!parent) return nullptr;
-    bool seen = false;
-    for (const auto& ch : parent->children) {
-        if (seen && ch->is_element()) return ch.get();
-        if (ch.get() == this) seen = true;
-    }
+    for (Node* n = next_sibling; n; n = n->next_sibling)
+        if (n->is_element()) return n;
     return nullptr;
 }
 
 Node* Node::prev_element_sibling() const {
-    if (!parent) return nullptr;
-    Node* prev = nullptr;
-    for (const auto& ch : parent->children) {
-        if (ch.get() == this) return prev;
-        if (ch->is_element()) prev = ch.get();
-    }
+    for (Node* n = prev_sibling; n; n = n->prev_sibling)
+        if (n->is_element()) return n;
     return nullptr;
 }
 

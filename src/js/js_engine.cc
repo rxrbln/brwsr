@@ -504,6 +504,7 @@ void detach_and_collect_ce_children(DomBridge* br, Node* n, std::vector<Node*>& 
             ++it;
         }
     }
+    n->relink_children();
 }
 
 JSVal wrap_node(DomBridge* b, Node* n);
@@ -600,10 +601,12 @@ bool insert_node_before(DomBridge* b, Node* parent, Node* child, Node* ref) {
         }
         std::vector<std::unique_ptr<Node>> moved;
         moved.swap(child->children);
-        for (auto& ch : moved) {
-            ch->parent = parent;
-            parent->children.insert(parent->children.begin() + static_cast<ptrdiff_t>(pos++), std::move(ch));
-        }
+        child->relink_children();
+        for (auto& ch : moved) ch->parent = parent;
+        parent->children.insert(parent->children.begin() + static_cast<ptrdiff_t>(pos),
+                                std::make_move_iterator(moved.begin()),
+                                std::make_move_iterator(moved.end()));
+        parent->relink_children();
         if (b->doc) b->doc->mark_dirty();
         return true;
     }
@@ -622,6 +625,7 @@ bool insert_node_before(DomBridge* b, Node* parent, Node* child, Node* ref) {
         if (it->get() == ref) {
             owned->parent = parent;
             parent->children.insert(it, std::move(owned));
+            parent->relink_children();
             if (b->doc) b->doc->mark_dirty();
             return true;
         }
@@ -11403,8 +11407,7 @@ void install_native_dom_prototypes(DomBridge* b, JSObject* node_proto, JSObject*
                 if (!n->template_content) {
                     n->template_content = br->doc->create_element("#document-fragment");
                     for (auto& ch : n->children) {
-                        ch->parent = n->template_content.get();
-                        n->template_content->children.push_back(std::move(ch));
+                        n->template_content->append_child(std::move(ch));
                     }
                     n->children.clear();
                 }
@@ -11459,10 +11462,12 @@ void install_native_dom_prototypes(DomBridge* b, JSObject* node_proto, JSObject*
                     if (subtree_has_custom_tag(ch.get(), br->doc)) new_ce.push_back(ch.get());
                 }
             }
-            for (auto& ch : tmp->children) {
-                ch->parent = parent;
-                parent->children.insert(parent->children.begin() + static_cast<ptrdiff_t>(pos++), std::move(ch));
-            }
+            for (auto& ch : tmp->children) ch->parent = parent;
+            parent->children.insert(parent->children.begin() + static_cast<ptrdiff_t>(pos),
+                                    std::make_move_iterator(tmp->children.begin()),
+                                    std::make_move_iterator(tmp->children.end()));
+            tmp->children.clear();
+            parent->relink_children();
             if (auto owned = parent->remove_child(n)) {
                 uint32_t nid = owned->id;
                 br->detached_nodes[nid] = std::move(owned);
@@ -11812,22 +11817,14 @@ void install_native_dom_prototypes(DomBridge* b, JSObject* node_proto, JSObject*
         [](JSRuntime* r, JSVal th, const JSVal*, u32) -> JSVal {
             Node* n = unwrap_node(r, th);
             auto* br = get_bridge(r);
-            if (!n || !n->parent) return JS_NULL;
-            const auto& chs = n->parent->children;
-            for (size_t i = 0; i + 1 < chs.size(); ++i)
-                if (chs[i].get() == n) return wrap_node(br, chs[i + 1].get());
-            return JS_NULL;
+            return (n && br) ? wrap_node(br, n->next_sibling) : JS_NULL;
         }, nullptr);
 
     def_acc(node_proto, "previousSibling",
         [](JSRuntime* r, JSVal th, const JSVal*, u32) -> JSVal {
             Node* n = unwrap_node(r, th);
             auto* br = get_bridge(r);
-            if (!n || !n->parent) return JS_NULL;
-            const auto& chs = n->parent->children;
-            for (size_t i = 1; i < chs.size(); ++i)
-                if (chs[i].get() == n) return wrap_node(br, chs[i - 1].get());
-            return JS_NULL;
+            return (n && br) ? wrap_node(br, n->prev_sibling) : JS_NULL;
         }, nullptr);
 
     def_acc(el_proto, "nextElementSibling",
