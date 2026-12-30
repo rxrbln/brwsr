@@ -3795,6 +3795,592 @@ void test_agent4_net_security_quic() {
 #endif
 }
 
+void test_agent3_web_platform_apis() {
+    brwsr::JsEngine js;
+    if (!js.available()) {
+        // Verify zero-dep build setters compile and link cleanly
+        js.set_clipboard_read_handler([](std::string&) { return false; });
+        js.set_clipboard_write_handler([](std::string_view) { return false; });
+        js.set_fullscreen_handler([](brwsr::Node*, bool) { return false; });
+        return;
+    }
+
+    auto doc = brwsr::parse_html(R"HTML(
+        <!doctype html>
+        <html><body>
+            <dialog id="dlg">
+                <form method="dialog"><button id="dlg-ok" value="saved">OK</button></form>
+            </dialog>
+            <button id="pop-btn" popovertarget="pop1" popovertargetaction="toggle">Toggle</button>
+            <button id="pop-show" popovertarget="pop1" popovertargetaction="show">Show</button>
+            <button id="pop-hide" popovertarget="pop1" popovertargetaction="hide">Hide</button>
+            <div id="pop1" popover="auto">Pop 1</div>
+            <div id="pop2" popover="auto">Pop 2</div>
+            <div id="popM" popover="manual">Manual Pop</div>
+            <div id="outside">Outside</div>
+            <div id="ed" contenteditable="true">Hello World</div>
+            <div id="range-box"><span id="r1">Alpha</span><span id="r2">Beta</span></div>
+            <div id="fs-box">Fullscreen Target</div>
+            <video id="vid"></video>
+        </body></html>
+    )HTML");
+    js.attach(doc.get(), "https://example.com/app/index.html", 1024, 768);
+
+    // Install layout rect query for Range.getBoundingClientRect()
+    js.set_layout_rect_query([](brwsr::Node* n, float& x, float& y, float& w, float& h) -> bool {
+        if (!n || !n->is_element()) return false;
+        if (n->id_attr() == "r1") { x = 10; y = 20; w = 50; h = 16; return true; }
+        if (n->id_attr() == "r2") { x = 60; y = 20; w = 40; h = 16; return true; }
+        x = 0; y = 0; w = 100; h = 20;
+        return true;
+    });
+
+    // Capture HTTP requests for FormData multipart + Cache.add/addAll + ServiceWorker tests
+    std::vector<brwsr::JsHttpRequest> captured_reqs;
+    js.set_http_fetcher([&](const brwsr::JsHttpRequest& req, brwsr::JsHttpResponse& res) -> bool {
+        captured_reqs.push_back(req);
+        res.status = 200;
+        res.status_text = "OK";
+        res.final_url = req.url;
+        if (req.url.find("/api/a") != std::string::npos) {
+            res.headers = {{"Content-Type", "application/json"}};
+            res.body = "{\"item\":\"a\"}";
+            return true;
+        }
+        if (req.url.find("/api/b") != std::string::npos) {
+            res.headers = {{"Content-Type", "text/plain"}};
+            res.body = "hello-b";
+            return true;
+        }
+        if (req.url.find("/sw.js") != std::string::npos) {
+            res.headers = {{"Content-Type", "application/javascript"}};
+            res.body = "self.addEventListener('fetch', () => {});";
+            return true;
+        }
+        res.headers = {{"Content-Type", "text/plain"}};
+        res.body = "ok:" + req.method;
+        return true;
+    });
+
+    // 1. Rich Intl API
+    {
+        std::string res, err;
+        bool ok = js.eval(R"JS(
+            (function() {
+                const nfUs = new Intl.NumberFormat('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+                const nfDe = new Intl.NumberFormat('de-DE', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+                const nfUsd = new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD' });
+                const nfEur = new Intl.NumberFormat('de-DE', { style: 'currency', currency: 'EUR' });
+                const nfCode = new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD', currencyDisplay: 'code' });
+                const nfPct = new Intl.NumberFormat('en-US', { style: 'percent' });
+                const nfCmp = new Intl.NumberFormat('en-US', { notation: 'compact' });
+                const nfParts = nfUsd.formatToParts(1234.5);
+                const nfPartsRt = nfParts.map(p => p.value).join('') === nfUsd.format(1234.5);
+                const nfPartsTypes = nfParts.map(p => p.type).join(',');
+                const nfRange = nfUs.formatRange(10, 20);
+
+                const ts = Date.UTC(2026, 4, 15, 14, 30, 5);
+                const dtfLong = new Intl.DateTimeFormat('en-US', { dateStyle: 'long', timeZone: 'UTC' });
+                const dtfComp = new Intl.DateTimeFormat('en-US', {
+                    year: 'numeric', month: '2-digit', day: '2-digit',
+                    hour: '2-digit', minute: '2-digit', second: '2-digit',
+                    hour12: false, timeZone: 'UTC'
+                });
+                const dtfParts = dtfComp.formatToParts(ts);
+                const dtfPartsRt = dtfParts.map(p => p.value).join('') === dtfComp.format(ts);
+                const hasHourPart = dtfParts.some(p => p.type === 'hour' && p.value === '14');
+
+                const rtfAuto = new Intl.RelativeTimeFormat('en', { numeric: 'auto' });
+                const rtfAlways = new Intl.RelativeTimeFormat('en', { numeric: 'always', style: 'long' });
+
+                const lfConj = new Intl.ListFormat('en', { style: 'long', type: 'conjunction' });
+                const lfDisj = new Intl.ListFormat('en', { style: 'long', type: 'disjunction' });
+
+                const prCard = new Intl.PluralRules('en');
+                const prOrd = new Intl.PluralRules('en', { type: 'ordinal' });
+                const prRu = new Intl.PluralRules('ru');
+
+                const col = new Intl.Collator('en', { numeric: true, sensitivity: 'base' });
+                const sorted = ['item10', 'item2', 'item1'].sort(col.compare).join(',');
+
+                const segG = new Intl.Segmenter('en', { granularity: 'grapheme' });
+                const segW = new Intl.Segmenter('en', { granularity: 'word' });
+                const segS = new Intl.Segmenter('en', { granularity: 'sentence' });
+                const words = Array.from(segW.segment('Hello, world!')).filter(s => s.isWordLike).map(s => s.segment).join('+');
+                const sents = Array.from(segS.segment('One. Two!')).length;
+                const graphs = Array.from(segG.segment('a\u0301b')).length;
+
+                return [
+                    nfUs.format(12345.6),
+                    nfDe.format(12345.6),
+                    nfUsd.format(99.5),
+                    nfEur.format(99.5),
+                    nfCode.format(5).includes('USD'),
+                    nfPct.format(0.75),
+                    nfCmp.format(1500000),
+                    nfPartsRt,
+                    nfPartsTypes,
+                    nfRange.includes('10.00') && nfRange.includes('20.00'),
+                    dtfLong.format(ts),
+                    dtfPartsRt && hasHourPart,
+                    rtfAuto.format(-1, 'day') + '/' + rtfAlways.format(3, 'days'),
+                    lfConj.format(['a', 'b', 'c']) + '/' + lfDisj.format(['x', 'y']),
+                    prCard.select(1) + '/' + prCard.select(2) + '/' + prOrd.select(3) + '/' + prRu.select(2),
+                    sorted + '/' + (col.compare('cafe', 'caf\u00e9') === 0),
+                    words + '/' + sents + '/' + graphs
+                ].join('|');
+            })();
+        )JS", &res, &err);
+        if (!ok) std::fprintf(stderr, "Agent3 Intl error: %s\n", err.c_str());
+        CHECK(ok);
+        CHECK(res ==
+            "12,345.60|12.345,60|$99.50|99,50 \xE2\x82\xAC|true|75%|1.5M|true|"
+            "currency,integer,group,integer,decimal,fraction|true|May 15, 2026|true|"
+            "yesterday/in 3 days|a, b, and c/x or y|one/other/few/few|item1,item2,item10/true|"
+            "Hello+world/2/2");
+    }
+
+    // 2. Top-layer <dialog> & HTML Popover API
+    {
+        std::string res, err;
+        bool ok = js.eval(R"JS(
+            (function() {
+                const dlg = document.getElementById('dlg');
+                const isDlg = dlg instanceof HTMLDialogElement;
+                let events = [];
+                dlg.addEventListener('close', () => events.push('close:' + dlg.returnValue));
+                dlg.addEventListener('cancel', (e) => {
+                    events.push('cancel:' + e.cancelable);
+                    if (globalThis.__blockCancel) e.preventDefault();
+                });
+
+                dlg.show();
+                const openAfterShow = dlg.open && dlg.hasAttribute('open');
+                dlg.close('first');
+                const closedAfterClose = !dlg.open && dlg.returnValue === 'first';
+
+                dlg.showModal();
+                const modalStyleOk = dlg.open && dlg.style.position === 'fixed' && dlg.style.zIndex === '2147483647';
+                let dupModalThrew = false;
+                try { dlg.showModal(); } catch (e) { dupModalThrew = (e.name === 'InvalidStateError'); }
+
+                // Blocked cancel keeps dialog open
+                globalThis.__blockCancel = true;
+                dlg.requestClose('blocked');
+                const stayedOpen = dlg.open;
+
+                // Unblocked cancel closes dialog
+                globalThis.__blockCancel = false;
+                dlg.requestClose('esc');
+                const closedByCancel = !dlg.open && dlg.returnValue === 'esc';
+
+                // Re-open modal for Escape keydown dispatch from C++
+                dlg.showModal();
+
+                // Popover API
+                const p1 = document.getElementById('pop1');
+                const p2 = document.getElementById('pop2');
+                const pM = document.getElementById('popM');
+                const popEvents = [];
+                p1.addEventListener('beforetoggle', (e) => {
+                    popEvents.push('bt:' + (e instanceof ToggleEvent) + ':' + e.oldState + '->' + e.newState);
+                    if (globalThis.__blockPop) e.preventDefault();
+                });
+                p1.addEventListener('toggle', (e) => {
+                    popEvents.push('tg:' + e.oldState + '->' + e.newState);
+                });
+
+                globalThis.__blockPop = true;
+                p1.showPopover();
+                const blockedPop = !p1.__brwsr_popover_open;
+
+                globalThis.__blockPop = false;
+                pM.showPopover();
+                const t1 = p1.togglePopover(); // open p1
+                p2.showPopover();              // light-dismisses p1 (auto), keeps pM (manual)
+                const afterLightDismiss = (!p1.__brwsr_popover_open) && (!!p2.__brwsr_popover_open) && (!!pM.__brwsr_popover_open);
+
+                // popovertarget button click invocation
+                const btnShow = document.getElementById('pop-show');
+                const btnHide = document.getElementById('pop-hide');
+                const btnTog = document.getElementById('pop-btn');
+                const targetOk = (btnShow.popoverTargetElement === p1) && (btnShow.popoverTargetAction === 'show');
+                btnShow.click();
+                const shownByBtn = !!p1.__brwsr_popover_open && !p2.__brwsr_popover_open;
+                btnHide.click();
+                const hiddenByBtn = !p1.__brwsr_popover_open;
+                btnTog.click();
+                const toggledOn = !!p1.__brwsr_popover_open;
+                p1.hidePopover();
+                pM.hidePopover();
+
+                return [
+                    isDlg, openAfterShow, closedAfterClose, modalStyleOk, dupModalThrew,
+                    stayedOpen, closedByCancel, events.join(','),
+                    p1.popover, pM.popover, blockedPop, t1, afterLightDismiss,
+                    targetOk, shownByBtn, hiddenByBtn, toggledOn,
+                    popEvents.slice(0, 3).join(',')
+                ].join('|');
+            })();
+        )JS", &res, &err);
+        if (!ok) std::fprintf(stderr, "Agent3 Dialog/Popover error: %s\n", err.c_str());
+        CHECK(ok);
+        CHECK(res ==
+            "true|true|true|true|true|true|true|"
+            "close:first,cancel:true,cancel:true,close:esc|"
+            "auto|manual|true|true|true|true|true|true|true|"
+            "bt:true:closed->open,bt:true:closed->open,tg:closed->open");
+
+        // Verify native Escape keydown cancels open modal <dialog>
+        brwsr::DomKeyboardEvent esc;
+        esc.key = "Escape";
+        esc.code = "Escape";
+        js.dispatch_keyboard_event(doc->get_element_by_id("dlg"), "keydown", esc);
+        std::string open_after_esc;
+        CHECK(js.eval("String(document.getElementById('dlg').open)", &open_after_esc) && open_after_esc == "false");
+
+        // Verify native click dispatch on popovertarget button toggles popover
+        CHECK(js.dispatch_event(doc->get_element_by_id("pop-btn"), "click") || true);
+        std::string pop_after_native_click;
+        CHECK(js.eval("String(!!document.getElementById('pop1').__brwsr_popover_open)", &pop_after_native_click) &&
+              pop_after_native_click == "true");
+        // Click outside light-dismisses auto popover
+        js.dispatch_event(doc->get_element_by_id("outside"), "click");
+        CHECK(js.eval("String(!!document.getElementById('pop1').__brwsr_popover_open)", &pop_after_native_click) &&
+              pop_after_native_click == "false");
+    }
+
+    // 3. Clipboard API (fallback + host handlers), Selection/Range & contenteditable execCommand
+    {
+        // First test in-memory fallback (no host handlers installed)
+        std::string res, err;
+        bool ok = js.eval(R"JS(
+            globalThis.__clip1 = '';
+            navigator.clipboard.writeText('fallback-clip').then(() => navigator.clipboard.readText()).then(t => {
+                globalThis.__clip1 = t;
+            });
+        )JS", &res, &err);
+        CHECK(ok);
+        CHECK(js.eval("globalThis.__clip1", &res) && res == "fallback-clip");
+
+        // Now install host ClipboardReadHandler & ClipboardWriteHandler
+        std::string host_clipboard = "initial-host";
+        js.set_clipboard_read_handler([&](std::string& out) {
+            out = host_clipboard;
+            return true;
+        });
+        js.set_clipboard_write_handler([&](std::string_view text) {
+            host_clipboard.assign(text.data(), text.size());
+            return true;
+        });
+
+        ok = js.eval(R"JS(
+            globalThis.__clip2 = '';
+            navigator.clipboard.readText().then(t0 => {
+                return navigator.clipboard.writeText('from-js:' + t0).then(() => navigator.clipboard.readText());
+            }).then(t1 => {
+                globalThis.__clip2 = t1;
+            });
+        )JS", &res, &err);
+        CHECK(ok);
+        CHECK(host_clipboard == "from-js:initial-host");
+        CHECK(js.eval("globalThis.__clip2", &res) && res == "from-js:initial-host");
+
+        // Selection, Range & contenteditable execCommand
+        ok = js.eval(R"JS(
+            (function() {
+                const ed = document.getElementById('ed');
+                const ceOk = ed.contentEditable === 'true' && ed.isContentEditable === true &&
+                             document.getElementById('outside').isContentEditable === false;
+                ed.focus();
+                document.execCommand('selectAll');
+                const sel = window.getSelection();
+                const selDocEq = (sel === document.getSelection());
+                const selAllText = sel.toString();
+                document.execCommand('copy');
+                document.execCommand('delete');
+                const afterDel = ed.textContent;
+                document.execCommand('insertText', false, 'Hi ');
+                document.execCommand('insertText', false, 'brwsr');
+                const afterIns = ed.textContent;
+
+                // Range API: setStart, setEnd, selectNodeContents, cloneContents, extractContents, insertNode, getBoundingClientRect
+                const rbox = document.getElementById('range-box');
+                const r1 = document.getElementById('r1');
+                const r2 = document.getElementById('r2');
+                const rng = document.createRange();
+                rng.setStart(r1.firstChild, 1);
+                rng.setEnd(r2.firstChild, 2);
+                const rngStr = rng.toString();
+                const rect = rng.getBoundingClientRect();
+                const rectOk = (rect.left === 10 && rect.top === 20 && rect.width === 90 && rect.height === 16);
+                const cloned = rng.cloneContents().textContent;
+                const extracted = rng.extractContents().textContent;
+                const insEl = document.createElement('em');
+                insEl.textContent = 'MID';
+                rng.insertNode(insEl);
+                const finalBox = rbox.textContent;
+
+                return [ceOk, selDocEq, selAllText, afterDel, afterIns, rngStr, rectOk, cloned, extracted, finalBox].join('|');
+            })();
+        )JS", &res, &err);
+        if (!ok) std::fprintf(stderr, "Agent3 Selection/Range/CE error: %s\n", err.c_str());
+        CHECK(ok);
+        CHECK(res == "true|true|Hello World||Hi brwsr|lphaBe|true|lphaBe|lphaBe|AMIDta");
+        CHECK(host_clipboard == "Hello World");
+    }
+
+    // 4. HTML5 Drag & Drop + FormData Multipart + File / FileReader
+    {
+        captured_reqs.clear();
+        std::string res, err;
+        bool ok = js.eval(R"JS(
+            globalThis.__r4 = '';
+            (function() {
+                const dt = new DataTransfer();
+                dt.dropEffect = 'copy';
+                dt.effectAllowed = 'copyMove';
+                dt.setData('text', 'drag-payload');
+                dt.setData('url', '# comment\nhttps://example.com/item');
+                const f = new File(['hello-file'], 'note.txt', { type: 'text/plain', lastModified: 1700000000000 });
+                dt.items.add(f);
+                const de = new DragEvent('drop', { bubbles: true, dataTransfer: dt });
+                const dtOk = de.dataTransfer === dt &&
+                             dt.getData('text/plain') === 'drag-payload' &&
+                             dt.getData('url') === 'https://example.com/item' &&
+                             dt.types.includes('text/plain') &&
+                             dt.types.includes('Files') &&
+                             dt.files.length === 1 && dt.files[0].name === 'note.txt' &&
+                             dt.dropEffect === 'copy' && dt.effectAllowed === 'copyMove';
+                dt.clearData('text/plain');
+                const clearedOk = dt.getData('text/plain') === '';
+
+                // FileReader: readAsText, readAsDataURL, readAsArrayBuffer + events
+                const evSeq = [];
+                const fr1 = new FileReader();
+                fr1.addEventListener('loadstart', () => evSeq.push('loadstart'));
+                fr1.addEventListener('progress', () => evSeq.push('progress'));
+                fr1.addEventListener('load', () => evSeq.push('load'));
+                fr1.addEventListener('loadend', () => evSeq.push('loadend'));
+                fr1.readAsText(f);
+
+                const fr2 = new FileReader();
+                fr2.readAsDataURL(f);
+
+                const fr3 = new FileReader();
+                fr3.readAsArrayBuffer(new Blob([new Uint8Array([1, 2, 3, 4])], { type: 'application/octet-stream' }));
+
+                // FormData multipart serialization in fetch() and XMLHttpRequest.send()
+                const fd = new FormData();
+                fd.append('user', 'alice');
+                fd.append('doc', f);
+                const f0 = new File(['x'], 'z.txt', { lastModified: 0 });
+                const zeroLmOk = f0.lastModified === 0 && (f instanceof Blob) && (f instanceof File);
+
+                const xhr = new XMLHttpRequest();
+                xhr.open('POST', 'https://example.com/upload-xhr', false);
+                xhr.send(fd);
+
+                fetch('https://example.com/upload-fetch', { method: 'POST', body: fd }).then(() => {
+                    const ab = fr3.result;
+                    const u8 = ab ? Array.from(new Uint8Array(ab)).join(',') : '';
+                    globalThis.__r4 = [
+                        dtOk, clearedOk, zeroLmOk,
+                        evSeq.join(','),
+                        fr1.readyState === FileReader.DONE && fr1.result === 'hello-file',
+                        fr2.result === 'data:text/plain;base64,aGVsbG8tZmlsZQ==',
+                        u8 === '1,2,3,4',
+                        xhr.status === 200
+                    ].join('|');
+                });
+            })();
+        )JS", &res, &err);
+        if (!ok) std::fprintf(stderr, "Agent3 DnD/FileReader/FormData error: %s\n", err.c_str());
+        CHECK(ok);
+        CHECK(js.eval("globalThis.__r4", &res) && res == "true|true|true|loadstart,progress,load,loadend|true|true|true|true");
+        CHECK(captured_reqs.size() == 2);
+        if (captured_reqs.size() == 2) {
+            for (const auto& rq : captured_reqs) {
+                bool has_mp_ct = false;
+                for (const auto& h : rq.headers) {
+                    if (h.first == "Content-Type" && h.second.find("multipart/form-data; boundary=") != std::string::npos)
+                        has_mp_ct = true;
+                }
+                CHECK(has_mp_ct);
+                CHECK(rq.body.find("name=\"user\"") != std::string::npos);
+                CHECK(rq.body.find("alice") != std::string::npos);
+                CHECK(rq.body.find("name=\"doc\"; filename=\"note.txt\"") != std::string::npos);
+                CHECK(rq.body.find("Content-Type: text/plain") != std::string::npos);
+                CHECK(rq.body.find("hello-file") != std::string::npos);
+            }
+        }
+    }
+
+    // 5. Service Workers & Cache Storage API
+    {
+        std::string res, err;
+        bool ok = js.eval(R"JS(
+            globalThis.__r5 = '';
+            (async function() {
+                const c = await caches.open('v1');
+                await c.add('/api/a');
+                await c.addAll(['/api/b']);
+                await c.put('/custom?q=1', new Response('custom-body', { headers: { 'x-test': '1' } }));
+                const hitA1 = await c.match('/api/a');
+                const hitA2 = await caches.match('/api/a');
+                const txtA1 = await hitA1.text();
+                const txtA2 = await hitA2.text();
+                const hitIgn = await c.match('/custom', { ignoreSearch: true });
+                const txtIgn = hitIgn ? await hitIgn.text() : '';
+                const allResp = await c.matchAll();
+                const keys = await c.keys();
+                const hasV1 = await caches.has('v1');
+                const cNames = (await caches.keys()).join(',');
+                const delB = await c.delete('/api/b');
+                const afterDelB = await c.match('/api/b');
+                const delCache = await caches.delete('v1');
+
+                // ServiceWorkerContainer & ServiceWorkerRegistration
+                const swc = navigator.serviceWorker;
+                let ctrlChanged = 0;
+                swc.addEventListener('controllerchange', () => { ctrlChanged++; });
+                const reg = await swc.register('/app/sw.js', { scope: '/app/' });
+                const readyReg = await swc.ready;
+                const gotReg = await swc.getRegistration('/app/page');
+                const allRegs = await swc.getRegistrations();
+                const swOk = (reg instanceof ServiceWorkerRegistration) &&
+                             (reg === readyReg) && (reg === gotReg) &&
+                             allRegs.length === 1 &&
+                             reg.scope === 'https://example.com/app/' &&
+                             reg.active && reg.active.state === 'activated' &&
+                             swc.controller === reg.active &&
+                             ctrlChanged === 1;
+                await reg.update();
+                const unregOk = await reg.unregister();
+                const afterUnreg = (swc.controller === null) && ((await swc.getRegistrations()).length === 0);
+
+                globalThis.__r5 = [
+                    txtA1 === '{"item":"a"}',
+                    txtA2 === '{"item":"a"}',
+                    txtIgn === 'custom-body',
+                    allResp.length === 3,
+                    keys.length === 3,
+                    hasV1,
+                    cNames === 'v1',
+                    delB && afterDelB === undefined,
+                    delCache,
+                    swOk,
+                    unregOk,
+                    afterUnreg
+                ].join('|');
+            })();
+        )JS", &res, &err);
+        if (!ok) std::fprintf(stderr, "Agent3 SW/Cache error: %s\n", err.c_str());
+        CHECK(ok);
+        CHECK(js.eval("globalThis.__r5", &res) && res == "true|true|true|true|true|true|true|true|true|true|true|true");
+    }
+
+    // 6. Fullscreen API & Picture-in-Picture API
+    {
+        bool allow_fs = true;
+        int fs_enters = 0, fs_exits = 0;
+        js.set_fullscreen_handler([&](brwsr::Node*, bool enter) -> bool {
+            if (enter) {
+                if (!allow_fs) return false;
+                ++fs_enters;
+                return true;
+            }
+            ++fs_exits;
+            return true;
+        });
+
+        std::string res, err;
+        bool ok = js.eval(R"JS(
+            globalThis.__r6 = '';
+            (async function() {
+                const box = document.getElementById('fs-box');
+                let fsChanges = 0;
+                document.addEventListener('fullscreenchange', () => { fsChanges++; });
+                const fsEn = document.fullscreenEnabled === true && document.fullscreenElement === null;
+                await box.requestFullscreen();
+                const fsIn = document.fullscreenElement === box && document.fullscreen === true;
+                await document.exitFullscreen();
+                const fsOut = document.fullscreenElement === null && document.fullscreen === false;
+
+                // Picture-in-Picture
+                const vid = document.getElementById('vid');
+                let pipEvs = [];
+                vid.addEventListener('enterpictureinpicture', (e) => pipEvs.push('enter:' + e.pictureInPictureWindow.width));
+                vid.addEventListener('leavepictureinpicture', () => pipEvs.push('leave'));
+                const pipEn = document.pictureInPictureEnabled === true && document.pictureInPictureElement === null;
+                const pipWin = await vid.requestPictureInPicture();
+                const pipIn = document.pictureInPictureElement === vid && pipWin.width === 320 && pipWin.height === 180;
+                await document.exitPictureInPicture();
+                const pipOut = document.pictureInPictureElement === null;
+
+                globalThis.__r6 = [fsEn, fsIn, fsOut, fsChanges === 2, pipEn, pipIn, pipOut, pipEvs.join(',')].join('|');
+            })();
+        )JS", &res, &err);
+        if (!ok) std::fprintf(stderr, "Agent3 Fullscreen/PiP error: %s\n", err.c_str());
+        CHECK(ok);
+        CHECK(fs_enters == 1 && fs_exits == 1);
+        CHECK(js.eval("globalThis.__r6", &res) && res == "true|true|true|true|true|true|true|enter:320,leave");
+
+        // Verify FullscreenHandler denial fires fullscreenerror and rejects
+        allow_fs = false;
+        ok = js.eval(R"JS(
+            globalThis.__r6deny = '';
+            (async function() {
+                const box = document.getElementById('fs-box');
+                let errFired = false;
+                box.addEventListener('fullscreenerror', () => { errFired = true; });
+                let rejected = false;
+                try { await box.requestFullscreen(); } catch (_) { rejected = true; }
+                globalThis.__r6deny = String(errFired && rejected && document.fullscreenElement === null);
+            })();
+        )JS", &res, &err);
+        CHECK(ok);
+        CHECK(js.eval("globalThis.__r6deny", &res) && res == "true");
+    }
+
+    // 7. SharedArrayBuffer & Atomics
+    {
+        std::string res, err;
+        bool ok = js.eval(R"JS(
+            (function() {
+                const present = ('SharedArrayBuffer' in window) && ('Atomics' in window);
+                const sab = new SharedArrayBuffer(16);
+                const i32 = new Int32Array(sab);
+                Atomics.store(i32, 0, 10);
+                const a1 = Atomics.add(i32, 0, 5);      // 10 -> 15
+                const a2 = Atomics.sub(i32, 0, 3);      // 15 -> 12
+                const a3 = Atomics.or(i32, 0, 0x10);    // 12 -> 28
+                const a4 = Atomics.and(i32, 0, 0x1f);   // 28 -> 28
+                const a5 = Atomics.xor(i32, 0, 0x03);   // 28 -> 31
+                const a6 = Atomics.exchange(i32, 0, 50);// 31 -> 50
+                const a7 = Atomics.compareExchange(i32, 0, 99, 77); // 50 (no swap)
+                const a8 = Atomics.compareExchange(i32, 0, 50, 77); // 50 -> 77
+                const loaded = Atomics.load(i32, 0);
+                const lf = Atomics.isLockFree(4) && !Atomics.isLockFree(3);
+                const wNe = Atomics.wait(i32, 0, 99);
+                const wTo = Atomics.wait(i32, 0, 77, 0);
+                const notf = Atomics.notify(i32, 0, 1);
+                const blobSz = new Blob([sab]).size;
+                return [
+                    present,
+                    sab instanceof SharedArrayBuffer,
+                    sab.byteLength === 16,
+                    a1, a2, a3, a4, a5, a6, a7, a8, loaded,
+                    lf, wNe, wTo, notf === 0, blobSz === 16
+                ].join('|');
+            })();
+        )JS", &res, &err);
+        if (!ok) std::fprintf(stderr, "Agent3 SAB/Atomics error: %s\n", err.c_str());
+        CHECK(ok);
+        CHECK(res == "true|true|true|10|15|12|28|28|31|50|50|77|true|not-equal|timed-out|true|true");
+    }
+}
+
 } // namespace
 
 int main() {
@@ -3834,6 +4420,7 @@ int main() {
     test_async_threaded_host();
     test_deferred_nav_cookies_and_vstack();
     test_agent4_net_security_quic();
+    test_agent3_web_platform_apis();
 
     std::printf("brwsr tests: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

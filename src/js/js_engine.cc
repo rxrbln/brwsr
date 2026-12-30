@@ -120,6 +120,11 @@ struct DomBridge {
     JsEngine::RtcOfferHandler*         rtc_offer_handler = nullptr;
     JsEngine::RtcAnswerHandler*        rtc_answer_handler = nullptr;
     JsEngine::ImageLoaderHandler*      image_loader = nullptr;
+    JsEngine::ClipboardReadHandler*    clipboard_read_handler = nullptr;
+    JsEngine::ClipboardWriteHandler*   clipboard_write_handler = nullptr;
+    JsEngine::FullscreenHandler*       fullscreen_handler = nullptr;
+    std::string                        clipboard_fallback;
+    bool                        has_top_layer_open = false;
     bool                        has_mutation_observers = false;
     bool                        has_custom_elements = false;
     JSVal                       ce_upgrade_fn = JS_UNDEF;
@@ -1940,7 +1945,40 @@ bool dispatch_event_internal(DomBridge* b, uint32_t start_nid, JSVal ev_val, boo
             }
         }
     }
-    if (!has_any_listener) return false;
+    auto run_default_actions = [&]() {
+        if (b->detached || isTruthy(rt->getObjProp(ev, rt->internProp("defaultPrevented")))) return;
+        if (ev_type == "click") {
+            bool need = b->has_top_layer_open;
+            if (!need && start_nid != kWinNodeId && start_nid != kDocNodeId) {
+                for (Node* cur = find_node(b, start_nid); cur; cur = cur->parent) {
+                    if (cur->is_element() && (cur->has_attr("popovertarget") || cur->tag == "button" || cur->tag == "input")) {
+                        if (cur->has_attr("popovertarget")) { need = true; break; }
+                    }
+                }
+            }
+            if (need) {
+                JSVal fn = rt->globals[rt->internGlobal("__brwsr_on_click_default")];
+                if (isTag(fn, TAG_FUNC)) {
+                    JSVal arg = target_val;
+                    call_ce_hook_safe(*rt, fn, &arg, 1);
+                }
+            }
+        } else if (ev_type == "keydown" && b->has_top_layer_open) {
+            JSVal kv = rt->getObjProp(ev, rt->internProp("key"));
+            if (isTag(kv, TAG_STR) && rt->toString(kv) == "Escape") {
+                JSVal fn = rt->globals[rt->internGlobal("__brwsr_on_escape_default")];
+                if (isTag(fn, TAG_FUNC)) {
+                    call_ce_hook_safe(*rt, fn, nullptr, 0);
+                }
+            }
+        }
+    };
+
+    if (!has_any_listener) {
+        run_default_actions();
+        pop_gf();
+        return false;
+    }
 
     // Build Event.prototype.composedPath() snapshot for the duration of dispatch (DOM §2.2)
     JSArray* cpath_arr = rt->newArray(static_cast<u32>(path.size()));
@@ -2097,6 +2135,7 @@ bool dispatch_event_internal(DomBridge* b, uint32_t start_nid, JSVal ev_val, boo
     rt->setObjProp(ev, pid_phase, fromNum(0.0));
     rt->setObjProp(ev, pid_curr, JS_NULL);
     rt->setObjProp(ev, pid_cpath, JS_NULL);
+    run_default_actions();
     pop_gf();
     if (b->dispatch_depth == 1) sync_dirty_webgl(b);
     return handled;
@@ -2274,10 +2313,173 @@ constexpr const char* kWebApiPrelude = R"JS(
     }
   }
   class DragEvent extends MouseEvent {
-    constructor(type, init) { super(type, init); this.dataTransfer = (init && init.dataTransfer) || null; }
+    constructor(type, init) { super(type, init); this.dataTransfer = (init && init.dataTransfer !== undefined) ? init.dataTransfer : null; }
   }
   class ClipboardEvent extends G.Event {
     constructor(type, init) { super(type, init); this.clipboardData = (init && init.clipboardData) || null; }
+  }
+  class ToggleEvent extends G.Event {
+    constructor(type, init) {
+      super(type, init);
+      const o = init || {};
+      this.oldState = o.oldState !== undefined ? String(o.oldState) : '';
+      this.newState = o.newState !== undefined ? String(o.newState) : '';
+    }
+  }
+  class PictureInPictureWindow extends G.EventTarget {
+    constructor(w, h) {
+      super();
+      this.width = (w | 0) > 0 ? (w | 0) : 320;
+      this.height = (h | 0) > 0 ? (h | 0) : 180;
+      this.onresize = null;
+    }
+  }
+  class PictureInPictureEvent extends G.Event {
+    constructor(type, init) {
+      super(type, init);
+      this.pictureInPictureWindow = (init && init.pictureInPictureWindow) || null;
+    }
+  }
+  class DataTransferItem {
+    constructor(kind, type, value) {
+      this.kind = kind;
+      this.type = String(type || '').toLowerCase();
+      this._value = value;
+    }
+    getAsString(cb) {
+      if (this.kind === 'string' && typeof cb === 'function') cb(String(this._value || ''));
+    }
+    getAsFile() {
+      return this.kind === 'file' ? this._value : null;
+    }
+  }
+  class DataTransferItemList {
+    constructor(owner) {
+      this._owner = owner;
+      this._items = [];
+    }
+    get length() { return this._items.length; }
+    _reindex() {
+      for (let i = 0; i < this._items.length; i++) this[i] = this._items[i];
+      for (let i = this._items.length; i in this; i++) delete this[i];
+    }
+    add(data, type) {
+      if (typeof G.File === 'function' && data instanceof G.File) {
+        const item = new DataTransferItem('file', data.type || '', data);
+        this._items.push(item);
+        this._reindex();
+        if (this._owner) this._owner._syncFromItems();
+        return item;
+      }
+      const normType = String(type || '').toLowerCase();
+      if (!normType) return null;
+      for (let i = 0; i < this._items.length; i++) {
+        if (this._items[i].kind === 'string' && this._items[i].type === normType) {
+          throw new G.DOMException('An item of type "' + normType + '" already exists.', 'NotSupportedError');
+        }
+      }
+      const item = new DataTransferItem('string', normType, String(data));
+      this._items.push(item);
+      this._reindex();
+      if (this._owner) this._owner._syncFromItems();
+      return item;
+    }
+    remove(index) {
+      const idx = index | 0;
+      if (idx < 0 || idx >= this._items.length) return;
+      this._items.splice(idx, 1);
+      this._reindex();
+      if (this._owner) this._owner._syncFromItems();
+    }
+    clear() {
+      this._items.length = 0;
+      this._reindex();
+      if (this._owner) this._owner._syncFromItems();
+    }
+    [Symbol.iterator]() { return this._items[Symbol.iterator](); }
+  }
+  class DataTransfer {
+    constructor() {
+      this._dropEffect = 'none';
+      this._effectAllowed = 'uninitialized';
+      this._dataMap = new Map();
+      this._files = [];
+      this._items = new DataTransferItemList(this);
+      this._dragImage = null;
+    }
+    static _normFormat(fmt) {
+      const f = String(fmt || '').toLowerCase();
+      if (f === 'text') return 'text/plain';
+      if (f === 'url') return 'text/uri-list';
+      return f;
+    }
+    _syncFromItems() {
+      this._dataMap.clear();
+      this._files = [];
+      for (const it of this._items._items) {
+        if (it.kind === 'string') this._dataMap.set(it.type, String(it._value || ''));
+        else if (it.kind === 'file' && it._value) this._files.push(it._value);
+      }
+    }
+    get dropEffect() { return this._dropEffect; }
+    set dropEffect(v) {
+      const s = String(v);
+      if (s === 'none' || s === 'copy' || s === 'link' || s === 'move') this._dropEffect = s;
+    }
+    get effectAllowed() { return this._effectAllowed; }
+    set effectAllowed(v) {
+      const s = String(v);
+      if (s === 'none' || s === 'copy' || s === 'copyLink' || s === 'copyMove' ||
+          s === 'link' || s === 'linkMove' || s === 'move' || s === 'all' || s === 'uninitialized') {
+        this._effectAllowed = s;
+      }
+    }
+    get items() { return this._items; }
+    get files() { return typeof G.FileList === 'function' ? new G.FileList(this._files) : this._files.slice(); }
+    get types() {
+      const t = Array.from(this._dataMap.keys());
+      if (this._files.length > 0 && t.indexOf('Files') < 0) t.push('Files');
+      return t;
+    }
+    setData(format, data) {
+      const k = DataTransfer._normFormat(format);
+      const val = String(data);
+      this._dataMap.set(k, val);
+      const idx = this._items._items.findIndex(it => it.kind === 'string' && it.type === k);
+      if (idx >= 0) this._items._items[idx]._value = val;
+      else {
+        this._items._items.push(new DataTransferItem('string', k, val));
+        this._items._reindex();
+      }
+    }
+    getData(format) {
+      const raw = String(format || '').toLowerCase();
+      const k = DataTransfer._normFormat(raw);
+      if (!this._dataMap.has(k)) return '';
+      const v = this._dataMap.get(k);
+      if (raw === 'url') {
+        const lines = v.split(/\r?\n/);
+        for (const line of lines) {
+          const t = line.trim();
+          if (t && !t.startsWith('#')) return t;
+        }
+        return '';
+      }
+      return v;
+    }
+    clearData(format) {
+      if (format === undefined) {
+        this._dataMap.clear();
+        this._items._items = this._items._items.filter(it => it.kind !== 'string');
+        this._items._reindex();
+        return;
+      }
+      const k = DataTransfer._normFormat(format);
+      this._dataMap.delete(k);
+      this._items._items = this._items._items.filter(it => !(it.kind === 'string' && it.type === k));
+      this._items._reindex();
+    }
+    setDragImage(image, x, y) { this._dragImage = { image, x: x | 0, y: y | 0 }; }
   }
   class CompositionEvent extends UIEvent {
     constructor(type, init) { super(type, init); this.data = (init && init.data) || ''; }
@@ -2332,6 +2534,9 @@ constexpr const char* kWebApiPrelude = R"JS(
   G.SubmitEvent = SubmitEvent; G.MediaQueryListEvent = MediaQueryListEvent;
   G.SecurityPolicyViolationEvent = SecurityPolicyViolationEvent;
   G.TrackEvent = TrackEvent; G.BlobEvent = BlobEvent;
+  G.ToggleEvent = ToggleEvent; G.PictureInPictureWindow = PictureInPictureWindow;
+  G.PictureInPictureEvent = PictureInPictureEvent;
+  G.DataTransfer = DataTransfer; G.DataTransferItem = DataTransferItem; G.DataTransferItemList = DataTransferItemList;
   G.RTCTrackEvent = RTCTrackEvent; G.RTCPeerConnectionIceEvent = RTCPeerConnectionIceEvent;
   G.RTCDataChannelEvent = RTCDataChannelEvent;
 
@@ -2456,6 +2661,29 @@ constexpr const char* kWebApiPrelude = R"JS(
     get password() { const u = this._urlObj(); return u ? (u.password || '') : ''; }
     toString() { return this.href || ''; }
   }
+  function _getPopoverTargetEl(invoker) {
+    if (invoker._popoverTargetEl !== undefined) return invoker._popoverTargetEl;
+    const id = invoker.getAttribute('popovertarget');
+    if (!id || !G.document) return null;
+    return G.document.getElementById(id) || null;
+  }
+  function _setPopoverTargetEl(invoker, v) {
+    if (v === null || v === undefined) {
+      invoker._popoverTargetEl = null;
+      invoker.removeAttribute('popovertarget');
+    } else if (typeof v === 'object' && v.nodeType === 1) {
+      invoker._popoverTargetEl = v;
+      if (v.id) invoker.setAttribute('popovertarget', v.id);
+    }
+  }
+  function _getPopoverTargetAction(invoker) {
+    const raw = String(invoker.getAttribute('popovertargetaction') || '').toLowerCase();
+    if (raw === 'show' || raw === 'hide') return raw;
+    return 'toggle';
+  }
+  function _setPopoverTargetAction(invoker, v) {
+    invoker.setAttribute('popovertargetaction', String(v));
+  }
   class HTMLInputElement extends HTMLElement {
     get files() {
       if (!this._files) this._files = new G.FileList();
@@ -2464,8 +2692,112 @@ constexpr const char* kWebApiPrelude = R"JS(
     set files(v) {
       if (v instanceof G.FileList) this._files = v;
     }
+    get popoverTargetElement() { return _getPopoverTargetEl(this); }
+    set popoverTargetElement(v) { _setPopoverTargetEl(this, v); }
+    get popoverTargetAction() { return _getPopoverTargetAction(this); }
+    set popoverTargetAction(v) { _setPopoverTargetAction(this, v); }
   }
-  class HTMLButtonElement extends HTMLElement {}
+  class HTMLButtonElement extends HTMLElement {
+    get popoverTargetElement() { return _getPopoverTargetEl(this); }
+    set popoverTargetElement(v) { _setPopoverTargetEl(this, v); }
+    get popoverTargetAction() { return _getPopoverTargetAction(this); }
+    set popoverTargetAction(v) { _setPopoverTargetAction(this, v); }
+  }
+  const _modalDialogs = [];
+  const _openPopovers = [];
+  let _fullscreenEl = null;
+  let _pipEl = null;
+  let _pipWin = null;
+  function _syncTopLayerFlag() {
+    if (typeof G.__brwsr_set_top_layer_open === 'function') {
+      G.__brwsr_set_top_layer_open(_modalDialogs.length > 0 || _openPopovers.length > 0);
+    }
+  }
+  function _applyTopLayerStyle(el, zIndex) {
+    if (!el._brwsr_saved_tl) {
+      el._brwsr_saved_tl = {
+        position: el.style ? el.style.position : '',
+        zIndex: el.style ? el.style.zIndex : '',
+        display: el.style ? el.style.display : ''
+      };
+    }
+    if (el.style) {
+      if (!el.style.position) el.style.position = 'fixed';
+      if (!el.style.zIndex) el.style.zIndex = String(zIndex);
+      if (el.style.display === 'none') el.style.display = 'block';
+    }
+  }
+  function _restoreTopLayerStyle(el) {
+    const sv = el._brwsr_saved_tl;
+    if (!sv) return;
+    el._brwsr_saved_tl = null;
+    if (el.style) {
+      el.style.position = sv.position || '';
+      el.style.zIndex = sv.zIndex || '';
+      if (sv.display === 'none') el.style.display = 'none';
+    }
+  }
+  class HTMLDialogElement extends HTMLElement {
+    get open() { return this.hasAttribute('open'); }
+    set open(v) {
+      if (v) {
+        this.setAttribute('open', '');
+      } else {
+        this.removeAttribute('open');
+        if (this._isModal) {
+          this._isModal = false;
+          const idx = _modalDialogs.indexOf(this);
+          if (idx >= 0) _modalDialogs.splice(idx, 1);
+          _restoreTopLayerStyle(this);
+          _syncTopLayerFlag();
+        }
+      }
+    }
+    get returnValue() { return this._returnValue !== undefined ? this._returnValue : ''; }
+    set returnValue(v) { this._returnValue = String(v); }
+    show() {
+      if (this.hasAttribute('open')) return;
+      this._isModal = false;
+      this.setAttribute('open', '');
+    }
+    showModal() {
+      if (this.hasAttribute('open')) {
+        throw new G.DOMException("Failed to execute 'showModal' on 'HTMLDialogElement': The element already has an 'open' attribute, and therefore cannot be opened modally.", 'InvalidStateError');
+      }
+      if (!this.isConnected) {
+        throw new G.DOMException("Failed to execute 'showModal' on 'HTMLDialogElement': The element is not in a Document.", 'InvalidStateError');
+      }
+      this.setAttribute('open', '');
+      this._isModal = true;
+      const idx = _modalDialogs.indexOf(this);
+      if (idx >= 0) _modalDialogs.splice(idx, 1);
+      _modalDialogs.push(this);
+      _applyTopLayerStyle(this, 2147483647);
+      _syncTopLayerFlag();
+      const autoEl = this.querySelector ? this.querySelector('[autofocus]') : null;
+      if (autoEl && typeof autoEl.focus === 'function') autoEl.focus();
+      else if (typeof this.focus === 'function') this.focus();
+    }
+    close(returnValue) {
+      if (!this.hasAttribute('open')) return;
+      if (returnValue !== undefined) this._returnValue = String(returnValue);
+      this.removeAttribute('open');
+      if (this._isModal) {
+        this._isModal = false;
+        const idx = _modalDialogs.indexOf(this);
+        if (idx >= 0) _modalDialogs.splice(idx, 1);
+        _restoreTopLayerStyle(this);
+        _syncTopLayerFlag();
+      }
+      this.dispatchEvent(new G.Event('close', { bubbles: false, cancelable: false }));
+    }
+    requestClose(returnValue) {
+      if (!this.hasAttribute('open')) return;
+      const ev = new G.Event('cancel', { bubbles: false, cancelable: true });
+      this.dispatchEvent(ev);
+      if (!ev.defaultPrevented) this.close(returnValue);
+    }
+  }
   class HTMLImageElement extends HTMLElement {
     get src() {
       const raw = this.getAttribute('src');
@@ -2553,8 +2885,24 @@ constexpr const char* kWebApiPrelude = R"JS(
       return _populateCollectionNames(col);
     }
     get length() { return this.elements.length; }
-    submit() { if (typeof G.__brwsr_submit === 'function') G.__brwsr_submit(this, null, false); }
-    requestSubmit(submitter) { if (typeof G.__brwsr_submit === 'function') G.__brwsr_submit(this, submitter || null, true); }
+    submit() {
+      if (String(this.getAttribute('method') || '').toLowerCase() === 'dialog') {
+        const dlg = this.closest ? this.closest('dialog[open]') : null;
+        if (dlg && typeof dlg.close === 'function') { dlg.close(); return; }
+      }
+      if (typeof G.__brwsr_submit === 'function') G.__brwsr_submit(this, null, false);
+    }
+    requestSubmit(submitter) {
+      if (String(this.getAttribute('method') || '').toLowerCase() === 'dialog') {
+        const dlg = this.closest ? this.closest('dialog[open]') : null;
+        if (dlg && typeof dlg.close === 'function') {
+          const rv = (submitter && submitter.value !== undefined) ? submitter.value : undefined;
+          dlg.close(rv);
+          return;
+        }
+      }
+      if (typeof G.__brwsr_submit === 'function') G.__brwsr_submit(this, submitter || null, true);
+    }
     reset() { if (typeof G.__brwsr_reset_form === 'function') G.__brwsr_reset_form(this); }
   }
   class HTMLTemplateElement extends HTMLElement {}
@@ -2739,6 +3087,23 @@ constexpr const char* kWebApiPrelude = R"JS(
     get videoHeight() { return parseInt(this._mop('getVideoHeight'), 10) || 0; }
     get playsInline() { return this.hasAttribute('playsinline'); }
     set playsInline(v) { if (v) this.setAttribute('playsinline', ''); else this.removeAttribute('playsinline'); }
+    get disablePictureInPicture() { return this.hasAttribute('disablepictureinpicture'); }
+    set disablePictureInPicture(v) { if (v) this.setAttribute('disablepictureinpicture', ''); else this.removeAttribute('disablepictureinpicture'); }
+    requestPictureInPicture() {
+      if (this.disablePictureInPicture) {
+        return Promise.reject(new G.DOMException('Picture-in-Picture is disabled for this video element.', 'InvalidStateError'));
+      }
+      if (_pipEl && _pipEl !== this) {
+        const prev = _pipEl, prevWin = _pipWin;
+        _pipEl = null; _pipWin = null;
+        try { prev.dispatchEvent(new PictureInPictureEvent('leavepictureinpicture', { bubbles: true, pictureInPictureWindow: prevWin })); } catch (_) {}
+      }
+      const win = new PictureInPictureWindow(this.videoWidth || 320, this.videoHeight || 180);
+      _pipEl = this;
+      _pipWin = win;
+      this.dispatchEvent(new PictureInPictureEvent('enterpictureinpicture', { bubbles: true, pictureInPictureWindow: win }));
+      return Promise.resolve(win);
+    }
     getVideoPlaybackQuality() {
       return {
         creationTime: (G.performance && G.performance.now) ? G.performance.now() : 0,
@@ -4994,6 +5359,208 @@ constexpr const char* kWebApiPrelude = R"JS(
   HTMLElement.prototype.click = function() {
     this.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
   };
+
+  // --- HTML Popover API (WHATWG HTML §6.12) ---
+  function _isAncestorPopover(candidate, el, invoker) {
+    for (let cur = el ? el.parentNode : null; cur; cur = cur.parentNode) {
+      if (cur === candidate) return true;
+    }
+    for (let cur = invoker || null; cur; cur = cur.parentNode) {
+      if (cur === candidate) return true;
+    }
+    return false;
+  }
+  function _hideAutoPopoversExcept(keepEl, invoker) {
+    for (let i = _openPopovers.length - 1; i >= 0; i--) {
+      const pop = _openPopovers[i];
+      if (!pop || pop === keepEl) continue;
+      if (pop.popover !== 'auto') continue;
+      if (keepEl && _isAncestorPopover(pop, keepEl, invoker)) continue;
+      pop.hidePopover();
+    }
+  }
+  Object.defineProperty(HTMLElement.prototype, 'popover', {
+    get() {
+      if (!this.hasAttribute('popover')) return null;
+      const v = String(this.getAttribute('popover') || '').toLowerCase();
+      if (v === '' || v === 'auto') return 'auto';
+      return 'manual';
+    },
+    set(v) {
+      if (v === null) {
+        if (this.__brwsr_popover_open) this.hidePopover();
+        this.removeAttribute('popover');
+      } else {
+        this.setAttribute('popover', String(v));
+      }
+    },
+    configurable: true
+  });
+  HTMLElement.prototype.showPopover = function(opts) {
+    const mode = this.popover;
+    if (mode === null) {
+      throw new G.DOMException("Failed to execute 'showPopover' on 'HTMLElement': Not supported on elements that are not popovers.", 'NotSupportedError');
+    }
+    if (!this.isConnected) {
+      throw new G.DOMException("Failed to execute 'showPopover' on 'HTMLElement': Cannot show a disconnected popover.", 'InvalidStateError');
+    }
+    if (this.__brwsr_popover_open) return;
+    const invoker = (opts && typeof opts === 'object' && opts.source) ? opts.source : null;
+    const bt = new ToggleEvent('beforetoggle', { bubbles: false, cancelable: true, oldState: 'closed', newState: 'open' });
+    this.dispatchEvent(bt);
+    if (bt.defaultPrevented) return;
+    if (mode === 'auto') _hideAutoPopoversExcept(this, invoker);
+    this.__brwsr_popover_open = true;
+    this.__brwsr_popover_invoker = invoker;
+    const idx = _openPopovers.indexOf(this);
+    if (idx >= 0) _openPopovers.splice(idx, 1);
+    _openPopovers.push(this);
+    _applyTopLayerStyle(this, 2147483646);
+    _syncTopLayerFlag();
+    this.dispatchEvent(new ToggleEvent('toggle', { bubbles: false, cancelable: false, oldState: 'closed', newState: 'open' }));
+  };
+  HTMLElement.prototype.hidePopover = function() {
+    if (this.popover === null) {
+      throw new G.DOMException("Failed to execute 'hidePopover' on 'HTMLElement': Not supported on elements that are not popovers.", 'NotSupportedError');
+    }
+    if (!this.__brwsr_popover_open) return;
+    const bt = new ToggleEvent('beforetoggle', { bubbles: false, cancelable: false, oldState: 'open', newState: 'closed' });
+    this.dispatchEvent(bt);
+    this.__brwsr_popover_open = false;
+    this.__brwsr_popover_invoker = null;
+    const idx = _openPopovers.indexOf(this);
+    if (idx >= 0) _openPopovers.splice(idx, 1);
+    _restoreTopLayerStyle(this);
+    _syncTopLayerFlag();
+    this.dispatchEvent(new ToggleEvent('toggle', { bubbles: false, cancelable: false, oldState: 'open', newState: 'closed' }));
+  };
+  HTMLElement.prototype.togglePopover = function(force) {
+    if (this.popover === null) {
+      throw new G.DOMException("Failed to execute 'togglePopover' on 'HTMLElement': Not supported on elements that are not popovers.", 'NotSupportedError');
+    }
+    let forceVal = force;
+    let source = null;
+    if (force && typeof force === 'object') {
+      forceVal = force.force;
+      source = force.source || null;
+    }
+    const wantOpen = (forceVal === undefined) ? !this.__brwsr_popover_open : Boolean(forceVal);
+    if (wantOpen) {
+      if (!this.__brwsr_popover_open) this.showPopover(source ? { source } : undefined);
+    } else {
+      if (this.__brwsr_popover_open) this.hidePopover();
+    }
+    return !!this.__brwsr_popover_open;
+  };
+  G.__brwsr_on_click_default = function(target) {
+    if (!target || target.nodeType !== 1) return;
+    // Check popovertarget invoker walking up from click target
+    let invoker = null;
+    for (let cur = target; cur && cur.nodeType === 1; cur = cur.parentNode) {
+      if ((cur.localName === 'button' || cur.localName === 'input') &&
+          !cur.disabled && (cur.hasAttribute('popovertarget') || cur._popoverTargetEl)) {
+        invoker = cur;
+        break;
+      }
+    }
+    if (invoker) {
+      const pop = invoker.popoverTargetElement;
+      if (pop && pop.popover !== null) {
+        const action = invoker.popoverTargetAction;
+        if (action === 'show') pop.showPopover({ source: invoker });
+        else if (action === 'hide') pop.hidePopover();
+        else pop.togglePopover({ source: invoker });
+        return;
+      }
+    }
+    // Light-dismiss open auto popovers if click is outside them
+    if (_openPopovers.length > 0) {
+      for (let i = _openPopovers.length - 1; i >= 0; i--) {
+        const pop = _openPopovers[i];
+        if (!pop || pop.popover !== 'auto') continue;
+        let inside = false;
+        for (let cur = target; cur; cur = cur.parentNode) {
+          if (cur === pop) { inside = true; break; }
+        }
+        if (!inside) pop.hidePopover();
+      }
+    }
+  };
+  G.__brwsr_on_escape_default = function() {
+    for (let i = _openPopovers.length - 1; i >= 0; i--) {
+      const pop = _openPopovers[i];
+      if (pop && pop.popover === 'auto') {
+        pop.hidePopover();
+        return;
+      }
+    }
+    if (_modalDialogs.length > 0) {
+      const topDlg = _modalDialogs[_modalDialogs.length - 1];
+      if (topDlg && topDlg.open) topDlg.requestClose();
+    }
+  };
+
+  // --- contentEditable, isContentEditable & draggable (HTML §6.6, §6.11) ---
+  Object.defineProperty(HTMLElement.prototype, 'contentEditable', {
+    get() {
+      if (!this.hasAttribute('contenteditable')) return 'inherit';
+      const v = String(this.getAttribute('contenteditable') || '').toLowerCase();
+      if (v === '' || v === 'true') return 'true';
+      if (v === 'false') return 'false';
+      if (v === 'plaintext-only') return 'plaintext-only';
+      return 'inherit';
+    },
+    set(v) {
+      const s = String(v).toLowerCase();
+      if (s === '' || s === 'true') this.setAttribute('contenteditable', 'true');
+      else if (s === 'false') this.setAttribute('contenteditable', 'false');
+      else if (s === 'plaintext-only') this.setAttribute('contenteditable', 'plaintext-only');
+      else if (s === 'inherit') this.removeAttribute('contenteditable');
+      else throw new G.DOMException("The value provided ('" + v + "') is not one of 'true', 'false', 'plaintext-only', or 'inherit'.", 'SyntaxError');
+    },
+    configurable: true
+  });
+  Object.defineProperty(HTMLElement.prototype, 'isContentEditable', {
+    get() {
+      if (G.document && G.document.designMode === 'on') return true;
+      for (let cur = this; cur && cur.nodeType === 1; cur = cur.parentNode) {
+        const ce = cur.contentEditable;
+        if (ce === 'true' || ce === 'plaintext-only') return true;
+        if (ce === 'false') return false;
+      }
+      return false;
+    },
+    configurable: true
+  });
+  Object.defineProperty(HTMLElement.prototype, 'draggable', {
+    get() {
+      if (this.hasAttribute('draggable')) {
+        const v = String(this.getAttribute('draggable') || '').toLowerCase();
+        if (v === 'true') return true;
+        if (v === 'false') return false;
+      }
+      return (this.localName === 'img') || (this.localName === 'a' && this.hasAttribute('href'));
+    },
+    set(v) { this.setAttribute('draggable', v ? 'true' : 'false'); },
+    configurable: true
+  });
+
+  // --- Fullscreen API (W3C Fullscreen Living Standard) ---
+  Element.prototype.requestFullscreen = function() {
+    if (!this.isConnected) {
+      return Promise.reject(new TypeError('Fullscreen request failed: element is not connected.'));
+    }
+    if (_fullscreenEl === this) return Promise.resolve();
+    const ok = (typeof G.__brwsr_fullscreen === 'function') ? !!G.__brwsr_fullscreen(this, true) : true;
+    if (!ok) {
+      this.dispatchEvent(new G.Event('fullscreenerror', { bubbles: true, cancelable: false }));
+      return Promise.reject(new TypeError('Fullscreen request denied.'));
+    }
+    _fullscreenEl = this;
+    this.dispatchEvent(new G.Event('fullscreenchange', { bubbles: true, cancelable: false }));
+    return Promise.resolve();
+  };
+  Element.prototype.webkitRequestFullscreen = Element.prototype.requestFullscreen;
   HTMLElement.prototype.insertRow = function(index) {
     const tr = G.document ? G.document.createElement('tr') : null;
     if (!tr) return null;
@@ -5018,6 +5585,7 @@ constexpr const char* kWebApiPrelude = R"JS(
   G.HTMLScriptElement = HTMLScriptElement; G.HTMLDivElement = HTMLDivElement;
   G.HTMLSpanElement = HTMLSpanElement; G.HTMLAnchorElement = HTMLAnchorElement;
   G.HTMLInputElement = HTMLInputElement; G.HTMLButtonElement = HTMLButtonElement;
+  G.HTMLDialogElement = HTMLDialogElement;
   G.HTMLImageElement = HTMLImageElement; G.HTMLFormElement = HTMLFormElement;
   G.HTMLTemplateElement = HTMLTemplateElement; G.HTMLStyleElement = HTMLStyleElement;
   G.HTMLLinkElement = HTMLLinkElement; G.HTMLIFrameElement = HTMLIFrameElement;
@@ -5130,7 +5698,7 @@ constexpr const char* kWebApiPrelude = R"JS(
   for (const nm of ['HTMLUnknownElement','HTMLSlotElement','HTMLUListElement','HTMLOListElement',
     'HTMLLIElement','HTMLParagraphElement','HTMLHeadingElement','HTMLTableElement','HTMLTableRowElement',
     'HTMLTableCellElement','HTMLTableSectionElement','HTMLPreElement','HTMLBRElement','HTMLHRElement',
-    'HTMLLabelElement','HTMLFieldSetElement','HTMLDialogElement','HTMLDetailsElement','HTMLSourceElement',
+    'HTMLLabelElement','HTMLFieldSetElement','HTMLDetailsElement','HTMLSourceElement',
     'HTMLTrackElement','HTMLPictureElement','HTMLAreaElement','HTMLMapElement','HTMLProgressElement',
     'HTMLMeterElement','HTMLOutputElement','HTMLDListElement','HTMLModElement','HTMLQuoteElement',
     'HTMLTimeElement','HTMLDataElement','HTMLDataListElement','HTMLOptGroupElement','HTMLTitleElement',
@@ -5156,14 +5724,115 @@ constexpr const char* kWebApiPrelude = R"JS(
     }
   }
   G.IDBKeyRange = IDBKeyRange;
+  // --- Service Workers & Cache Storage API (W3C Service Workers) ---
+  function _resolveCacheUrl(input) {
+    const raw = (input && typeof input === 'object' && input.url !== undefined) ? String(input.url) : String(input || '');
+    const baseHref = (G.document && G.document.baseURI) || (G.location && G.location.href) || 'about:blank';
+    try { return new G.URL(raw, baseHref).href; } catch (_) { return raw; }
+  }
+  function _stripUrlSearch(u) {
+    const q = u.indexOf('?');
+    if (q < 0) return u;
+    const h = u.indexOf('#', q);
+    return h >= 0 ? u.slice(0, q) + u.slice(h) : u.slice(0, q);
+  }
+  function _cacheEntryMatches(entry, reqUrl, reqMethod, opts) {
+    const o = opts || {};
+    if (!o.ignoreMethod && reqMethod && entry.request.method !== reqMethod) return false;
+    const a = o.ignoreSearch ? _stripUrlSearch(entry.url) : entry.url;
+    const b = o.ignoreSearch ? _stripUrlSearch(reqUrl) : reqUrl;
+    return a === b;
+  }
   class Cache {
-    constructor() { this._m = new Map(); }
-    match(req) { const k = typeof req === 'string' ? req : (req && req.url) || ''; return Promise.resolve(this._m.get(k)); }
-    put(req, res) { const k = typeof req === 'string' ? req : (req && req.url) || ''; this._m.set(k, res); return Promise.resolve(); }
-    delete(req) { const k = typeof req === 'string' ? req : (req && req.url) || ''; return Promise.resolve(this._m.delete(k)); }
-    keys() { return Promise.resolve(Array.from(this._m.keys())); }
-    add() { return Promise.resolve(); }
-    addAll() { return Promise.resolve(); }
+    constructor() { this._entries = []; }
+    _toReq(input) {
+      const url = _resolveCacheUrl(input);
+      if (input && typeof G.Request === 'function' && input instanceof G.Request) {
+        return new G.Request(url, { method: input.method, headers: input.headers });
+      }
+      return new G.Request(url);
+    }
+    put(request, response) {
+      if (!response || (typeof G.Response === 'function' && !(response instanceof G.Response))) {
+        return Promise.reject(new TypeError("Failed to execute 'put' on 'Cache': parameter 2 is not of type 'Response'."));
+      }
+      const req = this._toReq(request);
+      if (req.method !== 'GET') {
+        return Promise.reject(new TypeError("Failed to execute 'put' on 'Cache': Request method '" + req.method + "' is unsupported."));
+      }
+      const clonedRes = typeof response.clone === 'function' ? response.clone() : response;
+      const clonedReq = typeof req.clone === 'function' ? req.clone() : req;
+      const idx = this._entries.findIndex(e => e.url === req.url && e.request.method === req.method);
+      const rec = { url: req.url, request: clonedReq, response: clonedRes };
+      if (idx >= 0) this._entries[idx] = rec;
+      else this._entries.push(rec);
+      return Promise.resolve();
+    }
+    match(request, options) {
+      const o = options || {};
+      const reqUrl = _resolveCacheUrl(request);
+      const reqMethod = (request && typeof request === 'object' && request.method) ? String(request.method).toUpperCase() : 'GET';
+      if (!o.ignoreMethod && reqMethod !== 'GET') return Promise.resolve(undefined);
+      for (const e of this._entries) {
+        if (_cacheEntryMatches(e, reqUrl, reqMethod, o)) {
+          return Promise.resolve(typeof e.response.clone === 'function' ? e.response.clone() : e.response);
+        }
+      }
+      return Promise.resolve(undefined);
+    }
+    matchAll(request, options) {
+      if (request === undefined) {
+        return Promise.resolve(this._entries.map(e => (typeof e.response.clone === 'function' ? e.response.clone() : e.response)));
+      }
+      const o = options || {};
+      const reqUrl = _resolveCacheUrl(request);
+      const reqMethod = (request && typeof request === 'object' && request.method) ? String(request.method).toUpperCase() : 'GET';
+      if (!o.ignoreMethod && reqMethod !== 'GET') return Promise.resolve([]);
+      const out = [];
+      for (const e of this._entries) {
+        if (_cacheEntryMatches(e, reqUrl, reqMethod, o)) {
+          out.push(typeof e.response.clone === 'function' ? e.response.clone() : e.response);
+        }
+      }
+      return Promise.resolve(out);
+    }
+    add(request) {
+      return this.addAll([request]);
+    }
+    addAll(requests) {
+      const list = Array.from(requests || []);
+      return Promise.all(list.map(r => G.fetch(r).then(res => {
+        if (!res || !res.ok) throw new TypeError("Failed to execute 'addAll' on 'Cache': Request failed");
+        return [r, res];
+      }))).then(pairs => {
+        const puts = pairs.map(([r, res]) => this.put(r, res));
+        return Promise.all(puts).then(() => undefined);
+      });
+    }
+    delete(request, options) {
+      const o = options || {};
+      const reqUrl = _resolveCacheUrl(request);
+      const reqMethod = (request && typeof request === 'object' && request.method) ? String(request.method).toUpperCase() : 'GET';
+      if (!o.ignoreMethod && reqMethod !== 'GET') return Promise.resolve(false);
+      const before = this._entries.length;
+      this._entries = this._entries.filter(e => !_cacheEntryMatches(e, reqUrl, reqMethod, o));
+      return Promise.resolve(this._entries.length < before);
+    }
+    keys(request, options) {
+      if (request === undefined) {
+        return Promise.resolve(this._entries.map(e => (typeof e.request.clone === 'function' ? e.request.clone() : e.request)));
+      }
+      const o = options || {};
+      const reqUrl = _resolveCacheUrl(request);
+      const reqMethod = (request && typeof request === 'object' && request.method) ? String(request.method).toUpperCase() : 'GET';
+      const out = [];
+      for (const e of this._entries) {
+        if (_cacheEntryMatches(e, reqUrl, reqMethod, o)) {
+          out.push(typeof e.request.clone === 'function' ? e.request.clone() : e.request);
+        }
+      }
+      return Promise.resolve(out);
+    }
   }
   class CacheStorage {
     constructor() { this._c = new Map(); }
@@ -5171,9 +5840,189 @@ constexpr const char* kWebApiPrelude = R"JS(
     has(n) { return Promise.resolve(this._c.has(String(n))); }
     delete(n) { return Promise.resolve(this._c.delete(String(n))); }
     keys() { return Promise.resolve(Array.from(this._c.keys())); }
-    match(req) { for (const c of this._c.values()) { const k = typeof req === 'string' ? req : (req && req.url) || ''; if (c._m.has(k)) return Promise.resolve(c._m.get(k)); } return Promise.resolve(undefined); }
+    match(req, options) {
+      const o = options || {};
+      if (o.cacheName !== undefined) {
+        const c = this._c.get(String(o.cacheName));
+        return c ? c.match(req, o) : Promise.resolve(undefined);
+      }
+      const cachesList = Array.from(this._c.values());
+      const step = (i) => {
+        if (i >= cachesList.length) return Promise.resolve(undefined);
+        return cachesList[i].match(req, o).then(hit => hit !== undefined ? hit : step(i + 1));
+      };
+      return step(0);
+    }
+  }
+  class ServiceWorker extends G.EventTarget {
+    constructor(scriptURL, state) {
+      super();
+      this.scriptURL = String(scriptURL || '');
+      this.state = state || 'parsed';
+      this.onstatechange = null;
+      this.onerror = null;
+    }
+    _setState(st) {
+      if (this.state === st) return;
+      this.state = st;
+      const ev = new G.Event('statechange');
+      this.dispatchEvent(ev);
+      if (typeof this.onstatechange === 'function') this.onstatechange.call(this, ev);
+    }
+    postMessage(message) {
+      const cloned = (typeof G.structuredClone === 'function') ? G.structuredClone(message) : message;
+      Promise.resolve().then(() => {
+        const ev = new G.MessageEvent('message', { data: cloned, origin: (G.location && G.location.origin) || '', source: this });
+        this.dispatchEvent(ev);
+      });
+    }
+  }
+  class ServiceWorkerRegistration extends G.EventTarget {
+    constructor(container, scope, scriptURL, sw) {
+      super();
+      this._container = container;
+      this.scope = scope;
+      this._scriptURL = scriptURL;
+      this.installing = null;
+      this.waiting = null;
+      this.active = sw || null;
+      this.updateViaCache = 'imports';
+      this.navigationPreload = {
+        enable() { return Promise.resolve(); },
+        disable() { return Promise.resolve(); },
+        setHeaderValue() { return Promise.resolve(); },
+        getState() { return Promise.resolve({ enabled: false, headerValue: 'true' }); }
+      };
+      this.onupdatefound = null;
+    }
+    update() {
+      if (typeof G.__brwsr_fetch === 'function' && this._scriptURL) {
+        const r = G.__brwsr_fetch('GET', this._scriptURL, [], '');
+        if (r && r.status >= 400) {
+          return Promise.reject(new TypeError('Failed to update ServiceWorker: HTTP ' + r.status));
+        }
+        if (r && r.body !== undefined && r.body !== this._lastScriptBody) {
+          this._lastScriptBody = r.body;
+          const ev = new G.Event('updatefound');
+          this.dispatchEvent(ev);
+          if (typeof this.onupdatefound === 'function') this.onupdatefound.call(this, ev);
+        }
+      }
+      return Promise.resolve(this);
+    }
+    unregister() {
+      if (!this._container || !this._container._regs.has(this.scope)) return Promise.resolve(false);
+      this._container._regs.delete(this.scope);
+      if (this.active) this.active._setState('redundant');
+      if (this._container.controller === this.active) {
+        this._container.controller = null;
+        const ev = new G.Event('controllerchange');
+        this._container.dispatchEvent(ev);
+        if (typeof this._container.oncontrollerchange === 'function') this._container.oncontrollerchange.call(this._container, ev);
+      }
+      this.active = null;
+      return Promise.resolve(true);
+    }
+  }
+  class ServiceWorkerContainer extends G.EventTarget {
+    constructor() {
+      super();
+      this._regs = new Map();
+      this.controller = null;
+      this.oncontrollerchange = null;
+      this.onmessage = null;
+      this.onmessageerror = null;
+      this._readyResolvers = [];
+      this._readyPromise = null;
+    }
+    get ready() {
+      const curUrl = (G.location && G.location.href) || '';
+      const existing = this._matchScope(curUrl);
+      if (existing && existing.active) return Promise.resolve(existing);
+      if (!this._readyPromise) {
+        this._readyPromise = new Promise(resolve => { this._readyResolvers.push(resolve); });
+      }
+      return this._readyPromise;
+    }
+    _matchScope(urlStr) {
+      let best = null;
+      for (const [scope, reg] of this._regs.entries()) {
+        if (urlStr.startsWith(scope)) {
+          if (!best || scope.length > best.scope.length) best = reg;
+        }
+      }
+      return best;
+    }
+    register(scriptURL, options) {
+      if (!scriptURL) return Promise.reject(new TypeError('Failed to register a ServiceWorker: scriptURL is required.'));
+      const baseHref = (G.document && G.document.baseURI) || (G.location && G.location.href) || 'https://localhost/';
+      let resolvedScript = '';
+      try { resolvedScript = new G.URL(String(scriptURL), baseHref).href; } catch (_) { resolvedScript = String(scriptURL); }
+      let scope = '';
+      if (options && options.scope !== undefined) {
+        try { scope = new G.URL(String(options.scope), baseHref).href; } catch (_) { scope = String(options.scope); }
+      } else {
+        const lastSlash = resolvedScript.lastIndexOf('/');
+        scope = lastSlash >= 0 ? resolvedScript.slice(0, lastSlash + 1) : baseHref;
+      }
+      let scriptBody = '';
+      if (typeof G.__brwsr_fetch === 'function') {
+        const r = G.__brwsr_fetch('GET', resolvedScript, [], '');
+        if (r && r.status >= 400) {
+          return Promise.reject(new TypeError('Failed to register a ServiceWorker for scope "' + scope + '": HTTP ' + r.status));
+        }
+        if (r && typeof r.body === 'string') scriptBody = r.body;
+      }
+      const sw = new ServiceWorker(resolvedScript, 'installing');
+      let reg = this._regs.get(scope);
+      if (!reg) {
+        reg = new ServiceWorkerRegistration(this, scope, resolvedScript, null);
+        this._regs.set(scope, reg);
+      } else {
+        reg._scriptURL = resolvedScript;
+      }
+      reg._lastScriptBody = scriptBody;
+      reg.installing = sw;
+      sw._setState('installed');
+      reg.installing = null;
+      reg.waiting = sw;
+      sw._setState('activating');
+      reg.waiting = null;
+      reg.active = sw;
+      sw._setState('activated');
+      const pageUrl = (G.location && G.location.href) || '';
+      if (pageUrl.startsWith(scope)) {
+        const changed = this.controller !== sw;
+        this.controller = sw;
+        if (changed) {
+          const ev = new G.Event('controllerchange');
+          this.dispatchEvent(ev);
+          if (typeof this.oncontrollerchange === 'function') this.oncontrollerchange.call(this, ev);
+        }
+        if (this._readyResolvers.length > 0) {
+          const list = this._readyResolvers.splice(0);
+          this._readyPromise = null;
+          for (const res of list) res(reg);
+        }
+      }
+      return Promise.resolve(reg);
+    }
+    getRegistration(clientURL) {
+      const baseHref = (G.location && G.location.href) || '';
+      let target = baseHref;
+      if (clientURL !== undefined) {
+        try { target = new G.URL(String(clientURL), baseHref).href; } catch (_) { target = String(clientURL); }
+      }
+      return Promise.resolve(this._matchScope(target) || undefined);
+    }
+    getRegistrations() {
+      return Promise.resolve(Array.from(this._regs.values()));
+    }
+    startMessages() {}
   }
   G.Cache = Cache; G.CacheStorage = CacheStorage;
+  G.ServiceWorker = ServiceWorker; G.ServiceWorkerRegistration = ServiceWorkerRegistration;
+  G.ServiceWorkerContainer = ServiceWorkerContainer;
   if (!G.caches) G.caches = new CacheStorage();
 
   // --- W3C DOM Range, StaticRange & Selection ---
@@ -5495,9 +6344,13 @@ constexpr const char* kWebApiPrelude = R"JS(
     }
     getClientRects() {
       const rects = [];
+      const seen = new Set();
       const addNodeRect = (n) => {
         const el = (n && n.nodeType === 1) ? n : (n && n.parentNode && n.parentNode.nodeType === 1 ? n.parentNode : null);
-        if (el && typeof el.getBoundingClientRect === 'function') rects.push(el.getBoundingClientRect());
+        if (el && !seen.has(el) && typeof el.getBoundingClientRect === 'function') {
+          seen.add(el);
+          rects.push(el.getBoundingClientRect());
+        }
       };
       if (this.startContainer === this.endContainer) {
         if (this.startContainer && this.startContainer.nodeType === 1 && !this.collapsed) {
@@ -5510,7 +6363,10 @@ constexpr const char* kWebApiPrelude = R"JS(
         let cur = this.startContainer;
         let guard = 0;
         while (cur && guard++ < 256) {
-          if (cur.nodeType === 1 && this.intersectsNode(cur)) addNodeRect(cur);
+          if (cur === this.startContainer || cur === this.endContainer ||
+              (cur.nodeType === 1 && this.intersectsNode(cur))) {
+            addNodeRect(cur);
+          }
           if (cur === this.endContainer) break;
           cur = _nextTreeNode(cur, ca);
         }
@@ -7569,6 +8425,47 @@ constexpr const char* kWebApiPrelude = R"JS(
   const _ua = _coarse
     ? 'Mozilla/5.0 (Linux; Android 14; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) brwsr/0.1 Mobile Safari/537.36'
     : 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36 brwsr/1.0';
+  class ClipboardItem {
+    constructor(items, options) {
+      this._items = new Map();
+      if (items && typeof items === 'object') {
+        for (const k of Object.keys(items)) this._items.set(String(k), items[k]);
+      }
+      this.presentationStyle = (options && options.presentationStyle) || 'unspecified';
+    }
+    get types() { return Array.from(this._items.keys()); }
+    getType(type) {
+      const k = String(type);
+      if (!this._items.has(k)) return Promise.reject(new G.DOMException('Type not found: ' + k, 'NotFoundError'));
+      return Promise.resolve(this._items.get(k)).then(v => {
+        if (typeof G.Blob === 'function' && v instanceof G.Blob) return v;
+        return new G.Blob([String(v)], { type: k });
+      });
+    }
+  }
+  G.ClipboardItem = ClipboardItem;
+  const _clipboardObj = {
+    writeText(text) {
+      const s = (text === undefined || text === null) ? '' : String(text);
+      if (typeof G.__brwsr_clipboard_write === 'function') G.__brwsr_clipboard_write(s);
+      return Promise.resolve();
+    },
+    readText() {
+      const s = (typeof G.__brwsr_clipboard_read === 'function') ? String(G.__brwsr_clipboard_read() || '') : '';
+      return Promise.resolve(s);
+    },
+    write(items) {
+      const arr = Array.from(items || []);
+      if (arr.length > 0 && arr[0] && typeof arr[0].getType === 'function' && arr[0].types && arr[0].types.indexOf('text/plain') >= 0) {
+        return arr[0].getType('text/plain').then(b => b.text()).then(t => _clipboardObj.writeText(t));
+      }
+      return Promise.resolve();
+    },
+    read() {
+      return _clipboardObj.readText().then(t => [new ClipboardItem({ 'text/plain': new G.Blob([t], { type: 'text/plain' }) })]);
+    }
+  };
+  const _serviceWorkerContainer = new ServiceWorkerContainer();
   G.navigator = {
     userAgent: _ua,
     appName: 'Netscape',
@@ -7587,7 +8484,8 @@ constexpr const char* kWebApiPrelude = R"JS(
     plugins: [],
     mimeTypes: [],
     sendBeacon() { return false; },
-    clipboard: { writeText() { return Promise.resolve(); }, readText() { return Promise.resolve(''); } },
+    clipboard: _clipboardObj,
+    serviceWorker: _serviceWorkerContainer,
     permissions: { query() { return Promise.resolve({ state: 'granted', addEventListener() {}, removeEventListener() {} }); } },
     mediaDevices: new MediaDevices(),
     userAgentData: { brands: [], mobile: _coarse, platform: _coarse ? 'Android' : 'Linux', getHighEntropyValues() { return Promise.resolve({}); } }
@@ -8770,7 +9668,7 @@ constexpr const char* kWebApiPrelude = R"JS(
           if (p instanceof Blob) u8 = p._u8 || _utf8ToBytes(p._text || '');
           else if (p instanceof Uint8Array) u8 = p;
           else if (ArrayBuffer.isView(p)) u8 = new Uint8Array(p.buffer, p.byteOffset, p.byteLength);
-          else if (p instanceof ArrayBuffer) u8 = new Uint8Array(p);
+          else if (p instanceof ArrayBuffer || (typeof G.SharedArrayBuffer === 'function' && p instanceof G.SharedArrayBuffer)) u8 = new Uint8Array(p);
           else u8 = _utf8ToBytes(String(p));
           chunks.push(u8);
           total += u8.length;
@@ -8795,13 +9693,113 @@ constexpr const char* kWebApiPrelude = R"JS(
       return new Blob([this._u8.slice(s, Math.max(s, e))], { type: type || this.type });
     }
   }
+  function _u8ToBase64(u8) {
+    const tab = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+    let out = '';
+    for (let i = 0; i < u8.length; i += 3) {
+      const b0 = u8[i];
+      const has1 = (i + 1) < u8.length;
+      const has2 = (i + 2) < u8.length;
+      const b1 = has1 ? u8[i + 1] : 0;
+      const b2 = has2 ? u8[i + 2] : 0;
+      const v = (b0 << 16) | (b1 << 8) | b2;
+      out += tab[(v >> 18) & 63] + tab[(v >> 12) & 63] + (has1 ? tab[(v >> 6) & 63] : '=') + (has2 ? tab[v & 63] : '=');
+    }
+    return out;
+  }
   class File extends Blob {
     constructor(parts, name, opts) {
       super(parts, opts);
-      this.name = String(name || '');
-      this.lastModified = (opts && opts.lastModified) || Date.now();
+      this.name = String(name !== undefined ? name : '');
+      this.lastModified = (opts && opts.lastModified !== undefined) ? Number(opts.lastModified) : Date.now();
+      this.webkitRelativePath = '';
+    }
+    get lastModifiedDate() { return new Date(this.lastModified); }
+  }
+  class FileReader extends G.EventTarget {
+    constructor() {
+      super();
+      this.readyState = 0;
+      this.result = null;
+      this.error = null;
+      this.onloadstart = null;
+      this.onprogress = null;
+      this.onload = null;
+      this.onabort = null;
+      this.onerror = null;
+      this.onloadend = null;
+      this._aborted = false;
+    }
+    _fire(type, loaded, total) {
+      const ev = new ProgressEvent(type, { lengthComputable: total >= 0, loaded: loaded || 0, total: total || 0 });
+      this.dispatchEvent(ev);
+      const h = this['on' + type];
+      if (typeof h === 'function') h.call(this, ev);
+    }
+    _startRead(blob, mode, encoding) {
+      if (this.readyState === 1) {
+        throw new G.DOMException("Failed to execute read on 'FileReader': The object is already busy reading Blobs.", 'InvalidStateError');
+      }
+      if (!(blob instanceof Blob)) {
+        throw new TypeError("Failed to execute read on 'FileReader': parameter 1 is not of type 'Blob'.");
+      }
+      this.readyState = 1;
+      this.result = null;
+      this.error = null;
+      this._aborted = false;
+      const u8 = blob._u8 || _utf8ToBytes(blob._text || '');
+      const total = u8.length;
+      Promise.resolve().then(() => {
+        if (this._aborted) return;
+        this._fire('loadstart', 0, total);
+        if (this._aborted) return;
+        try {
+          let res;
+          if (mode === 'text') {
+            const enc = encoding ? String(encoding) : 'utf-8';
+            try { res = new G.TextDecoder(enc).decode(u8); } catch (_) { res = _bytesToUtf8(u8); }
+          } else if (mode === 'dataURL') {
+            const mime = blob.type || 'application/octet-stream';
+            res = 'data:' + mime + ';base64,' + _u8ToBase64(u8);
+          } else if (mode === 'arrayBuffer') {
+            res = (typeof G.__brwsr_crypto_copy_ab === 'function')
+              ? G.__brwsr_crypto_copy_ab(u8)
+              : u8.slice().buffer;
+          } else {
+            let s = '';
+            for (let i = 0; i < u8.length; i++) s += String.fromCharCode(u8[i]);
+            res = s;
+          }
+          if (this._aborted) return;
+          this.result = res;
+          this.readyState = 2;
+          this._fire('progress', total, total);
+          this._fire('load', total, total);
+          this._fire('loadend', total, total);
+        } catch (err) {
+          this.error = err;
+          this.readyState = 2;
+          this._fire('error', 0, total);
+          this._fire('loadend', 0, total);
+        }
+      });
+    }
+    readAsText(blob, encoding) { this._startRead(blob, 'text', encoding); }
+    readAsDataURL(blob) { this._startRead(blob, 'dataURL'); }
+    readAsArrayBuffer(blob) { this._startRead(blob, 'arrayBuffer'); }
+    readAsBinaryString(blob) { this._startRead(blob, 'binaryString'); }
+    abort() {
+      if (this.readyState !== 1) { this.result = null; return; }
+      this._aborted = true;
+      this.readyState = 2;
+      this.result = null;
+      this._fire('abort', 0, 0);
+      this._fire('loadend', 0, 0);
     }
   }
+  FileReader.EMPTY = FileReader.prototype.EMPTY = 0;
+  FileReader.LOADING = FileReader.prototype.LOADING = 1;
+  FileReader.DONE = FileReader.prototype.DONE = 2;
   class FileList {
     constructor(items) {
       let n = 0;
@@ -8836,14 +9834,64 @@ constexpr const char* kWebApiPrelude = R"JS(
     });
   }
   class FormData {
-    constructor() { this._e = []; }
-    append(k, v) { this._e.push([String(k), String(v)]); }
-    set(k, v) { this.delete(k); this.append(k, v); }
+    constructor(form) {
+      this._e = [];
+      if (form && form.nodeType === 1 && form.querySelectorAll) {
+        const els = form.querySelectorAll('input, textarea, select');
+        for (let i = 0; i < els.length; i++) {
+          const el = els[i];
+          if (!el || el.disabled) continue;
+          const nm = el.getAttribute('name');
+          if (!nm) continue;
+          if (el.localName === 'input') {
+            const t = String(el.getAttribute('type') || 'text').toLowerCase();
+            if (t === 'submit' || t === 'button' || t === 'reset' || t === 'image') continue;
+            if ((t === 'checkbox' || t === 'radio') && !el.checked) continue;
+            if (t === 'file') {
+              const fl = el.files;
+              if (fl && fl.length > 0) {
+                for (let j = 0; j < fl.length; j++) this.append(nm, fl[j]);
+              } else {
+                this.append(nm, new File([], '', { type: 'application/octet-stream' }));
+              }
+              continue;
+            }
+          }
+          this.append(nm, el.value !== undefined ? el.value : '');
+        }
+      }
+    }
+    _normVal(v, filename) {
+      if (v instanceof Blob) {
+        if (v instanceof File && filename === undefined) return v;
+        const fname = filename !== undefined ? String(filename) : (v instanceof File ? v.name : 'blob');
+        return new File([v], fname, { type: v.type, lastModified: v instanceof File ? v.lastModified : Date.now() });
+      }
+      return String(v);
+    }
+    append(k, v, filename) { this._e.push([String(k), this._normVal(v, filename)]); }
+    set(k, v, filename) {
+      const s = String(k);
+      const val = this._normVal(v, filename);
+      let replaced = false;
+      const next = [];
+      for (let i = 0; i < this._e.length; i++) {
+        if (this._e[i][0] === s) {
+          if (!replaced) { next.push([s, val]); replaced = true; }
+        } else {
+          next.push(this._e[i]);
+        }
+      }
+      if (!replaced) next.push([s, val]);
+      this._e = next;
+    }
     delete(k) { const s = String(k); this._e = this._e.filter(p => p[0] !== s); }
     get(k) { const s = String(k); const f = this._e.find(p => p[0] === s); return f ? f[1] : null; }
     getAll(k) { const s = String(k); return this._e.filter(p => p[0] === s).map(p => p[1]); }
     has(k) { const s = String(k); return this._e.some(p => p[0] === s); }
     forEach(cb, thisArg) { for (const [k, v] of this._e) cb.call(thisArg, v, k, this); }
+    keys() { return this._e.map(p => p[0])[Symbol.iterator](); }
+    values() { return this._e.map(p => p[1])[Symbol.iterator](); }
     entries() { return this._e[Symbol.iterator](); }
     [Symbol.iterator]() { return this._e[Symbol.iterator](); }
   }
@@ -9423,9 +10471,10 @@ constexpr const char* kWebApiPrelude = R"JS(
       } else if (body instanceof Uint8Array) {
         this._ab = G.__brwsr_crypto_copy_ab(body);
         this._body = _bytesToUtf8(body);
-      } else if (body instanceof ArrayBuffer) {
-        this._ab = G.__brwsr_crypto_copy_ab(body);
-        this._body = _bytesToUtf8(new Uint8Array(body));
+      } else if (body instanceof ArrayBuffer || (typeof G.SharedArrayBuffer === 'function' && body instanceof G.SharedArrayBuffer)) {
+        const u8 = new Uint8Array(body);
+        this._ab = G.__brwsr_crypto_copy_ab(u8);
+        this._body = _bytesToUtf8(u8);
       } else {
         this._body = body !== undefined && body !== null ? String(body) : '';
         this._ab = G.__brwsr_crypto_copy_ab(this._body);
@@ -9476,15 +10525,26 @@ constexpr const char* kWebApiPrelude = R"JS(
   G.Blob = Blob;
   G.File = File;
   G.FileList = FileList;
+  G.FileReader = FileReader;
   G.FormData = FormData;
+  function _escapeMultipartName(s) {
+    return String(s).replace(/\r/g, '%0D').replace(/\n/g, '%0A').replace(/"/g, '%22');
+  }
   function _serializeBody(body, hdrs) {
     if (body === null || body === undefined) return '';
     if (body instanceof FormData) {
       const boundary = '----brwsrFormBoundary7MA4YWxkTrZu0gW';
       let out = '';
       for (const [k, v] of body._e) {
-        out += '--' + boundary + '\r\nContent-Disposition: form-data; name="' +
-               String(k).replace(/"/g, '%22') + '"\r\n\r\n' + String(v) + '\r\n';
+        out += '--' + boundary + '\r\nContent-Disposition: form-data; name="' + _escapeMultipartName(k) + '"';
+        if (v instanceof Blob) {
+          const fname = (v instanceof File && v.name !== undefined) ? v.name : 'blob';
+          const ctype = v.type || 'application/octet-stream';
+          const content = (v._text !== undefined && v._text.length > 0) ? v._text : _bytesToUtf8(v._u8 || new Uint8Array(0));
+          out += '; filename="' + _escapeMultipartName(fname) + '"\r\nContent-Type: ' + ctype + '\r\n\r\n' + content + '\r\n';
+        } else {
+          out += '\r\n\r\n' + String(v) + '\r\n';
+        }
       }
       out += '--' + boundary + '--\r\n';
       if (!hdrs.some(p => String(p[0]).toLowerCase() === 'content-type'))
@@ -9496,8 +10556,8 @@ constexpr const char* kWebApiPrelude = R"JS(
         hdrs.push(['Content-Type', 'application/x-www-form-urlencoded;charset=UTF-8']);
       return body.toString();
     }
-    if (body instanceof Blob) return body._text || '';
-    if (body instanceof ArrayBuffer) return _bytesToUtf8(new Uint8Array(body));
+    if (body instanceof Blob) return body._text || _bytesToUtf8(body._u8 || new Uint8Array(0));
+    if (body instanceof ArrayBuffer || (typeof G.SharedArrayBuffer === 'function' && body instanceof G.SharedArrayBuffer)) return _bytesToUtf8(new Uint8Array(body));
     if (ArrayBuffer.isView(body)) return _bytesToUtf8(new Uint8Array(body.buffer, body.byteOffset, body.byteLength));
     return String(body);
   }
@@ -10133,6 +11193,385 @@ constexpr const char* kWebApiPrelude = R"JS(
     doc.writeln = function() {};
     doc.open = function() { return doc; };
     doc.close = function() {};
+
+    // --- Fullscreen API on Document ---
+    Object.defineProperty(doc, 'fullscreenEnabled', { get() { return true; }, configurable: true });
+    Object.defineProperty(doc, 'webkitFullscreenEnabled', { get() { return true; }, configurable: true });
+    Object.defineProperty(doc, 'fullscreenElement', { get() { return _fullscreenEl; }, configurable: true });
+    Object.defineProperty(doc, 'webkitFullscreenElement', { get() { return _fullscreenEl; }, configurable: true });
+    Object.defineProperty(doc, 'fullscreen', { get() { return _fullscreenEl !== null; }, configurable: true });
+    doc.onfullscreenchange = null;
+    doc.onfullscreenerror = null;
+    doc.exitFullscreen = function() {
+      if (!_fullscreenEl) {
+        return Promise.reject(new TypeError('Document not active in fullscreen.'));
+      }
+      const prev = _fullscreenEl;
+      _fullscreenEl = null;
+      if (typeof G.__brwsr_fullscreen === 'function') G.__brwsr_fullscreen(prev, false);
+      const target = (prev && prev.isConnected) ? prev : doc;
+      target.dispatchEvent(new G.Event('fullscreenchange', { bubbles: true, cancelable: false }));
+      return Promise.resolve();
+    };
+    doc.webkitExitFullscreen = doc.exitFullscreen;
+
+    // --- Picture-in-Picture API on Document ---
+    Object.defineProperty(doc, 'pictureInPictureEnabled', { get() { return true; }, configurable: true });
+    Object.defineProperty(doc, 'pictureInPictureElement', { get() { return _pipEl; }, configurable: true });
+    doc.exitPictureInPicture = function() {
+      if (!_pipEl) {
+        return Promise.reject(new G.DOMException('There is no Picture-in-Picture element in this document.', 'InvalidStateError'));
+      }
+      const prev = _pipEl, prevWin = _pipWin;
+      _pipEl = null;
+      _pipWin = null;
+      prev.dispatchEvent(new PictureInPictureEvent('leavepictureinpicture', { bubbles: true, pictureInPictureWindow: prevWin }));
+      return Promise.resolve();
+    };
+
+    // --- contenteditable & document.execCommand ---
+    let _designMode = 'off';
+    Object.defineProperty(doc, 'designMode', {
+      get() { return _designMode; },
+      set(v) {
+        const s = String(v || '').toLowerCase();
+        if (s === 'on' || s === 'off') _designMode = s;
+      },
+      configurable: true
+    });
+    function _findEditableHost(node) {
+      let cur = (node && node.nodeType === 1) ? node : (node ? node.parentNode : null);
+      let host = null;
+      while (cur && cur.nodeType === 1) {
+        if (cur.isContentEditable) host = cur;
+        else if (host) break;
+        cur = cur.parentNode;
+      }
+      return host;
+    }
+    function _ensureEditableRange() {
+      const sel = G.getSelection();
+      if (sel && sel.rangeCount > 0) {
+        const r = sel.getRangeAt(0);
+        const host = _findEditableHost(r.startContainer);
+        if (host) return { sel, r, host };
+      }
+      const ae = doc.activeElement;
+      if (ae && ae.isContentEditable) {
+        const r = doc.createRange();
+        r.selectNodeContents(ae);
+        r.collapse(false);
+        if (sel) { sel.removeAllRanges(); sel.addRange(r); }
+        return { sel, r, host: _findEditableHost(ae) || ae };
+      }
+      return null;
+    }
+    doc.queryCommandSupported = function(cmd) {
+      const c = String(cmd || '').toLowerCase();
+      return c === 'inserttext' || c === 'delete' || c === 'forwarddelete' ||
+             c === 'copy' || c === 'cut' || c === 'selectall' ||
+             c === 'bold' || c === 'italic' || c === 'underline';
+    };
+    doc.queryCommandEnabled = function(cmd) {
+      return doc.queryCommandSupported(cmd);
+    };
+    doc.execCommand = function(commandId, _showUI, value) {
+      const cmd = String(commandId || '').toLowerCase();
+      const ae = doc.activeElement;
+      const isFormText = ae && (ae.localName === 'input' || ae.localName === 'textarea');
+      if (cmd === 'selectall') {
+        if (isFormText) {
+          const len = (ae.value || '').length;
+          if (typeof ae.setSelectionRange === 'function') ae.setSelectionRange(0, len);
+          return true;
+        }
+        const host = (ae && ae.isContentEditable) ? (_findEditableHost(ae) || ae) : doc.body;
+        if (!host) return false;
+        const sel = G.getSelection();
+        const r = doc.createRange();
+        r.selectNodeContents(host);
+        sel.removeAllRanges();
+        sel.addRange(r);
+        return true;
+      }
+      if (cmd === 'copy' || cmd === 'cut') {
+        let selected = '';
+        if (isFormText) {
+          const v = String(ae.value || '');
+          const s0 = Math.min(ae.selectionStart || 0, ae.selectionEnd || 0);
+          const s1 = Math.max(ae.selectionStart || 0, ae.selectionEnd || 0);
+          selected = s1 > s0 ? v.slice(s0, s1) : v;
+        } else {
+          selected = G.getSelection().toString();
+        }
+        const dt = new DataTransfer();
+        dt.setData('text/plain', selected);
+        const ev = new ClipboardEvent(cmd, { bubbles: true, cancelable: true, clipboardData: dt });
+        (ae || doc.body || doc).dispatchEvent(ev);
+        if (!ev.defaultPrevented) {
+          const textToWrite = dt.getData('text/plain');
+          if (typeof G.__brwsr_clipboard_write === 'function') G.__brwsr_clipboard_write(textToWrite);
+          if (cmd === 'cut') {
+            if (isFormText) {
+              const v = String(ae.value || '');
+              const s0 = Math.min(ae.selectionStart || 0, ae.selectionEnd || 0);
+              const s1 = Math.max(ae.selectionStart || 0, ae.selectionEnd || 0);
+              if (s1 > s0) {
+                ae.value = v.slice(0, s0) + v.slice(s1);
+                ae.setSelectionRange(s0, s0);
+              }
+            } else {
+              const ctx = _ensureEditableRange();
+              if (ctx && !ctx.r.collapsed) ctx.r.deleteContents();
+            }
+          }
+        }
+        return true;
+      }
+      if (cmd === 'inserttext') {
+        const text = (value !== undefined && value !== null) ? String(value) : '';
+        if (isFormText) {
+          const v = String(ae.value || '');
+          const pos = Math.min(v.length, ae.selectionStart || 0);
+          ae.value = v.slice(0, pos) + text + v.slice(pos);
+          if (typeof ae.setSelectionRange === 'function') ae.setSelectionRange(pos + text.length, pos + text.length);
+          ae.dispatchEvent(new InputEvent('input', { bubbles: true, data: text, inputType: 'insertText' }));
+          return true;
+        }
+        const ctx = _ensureEditableRange();
+        if (!ctx) return false;
+        const { r, host } = ctx;
+        if (!r.collapsed) r.deleteContents();
+        if (r.startContainer.nodeType === 3) {
+          const cur = r.startContainer.nodeValue || '';
+          const off = r.startOffset;
+          r.startContainer.nodeValue = cur.slice(0, off) + text + cur.slice(off);
+          r.setStart(r.startContainer, off + text.length);
+          r.collapse(true);
+        } else {
+          const tn = doc.createTextNode(text);
+          r.insertNode(tn);
+          r.setStart(tn, text.length);
+          r.collapse(true);
+        }
+        host.dispatchEvent(new InputEvent('input', { bubbles: true, data: text, inputType: 'insertText' }));
+        return true;
+      }
+      if (cmd === 'delete' || cmd === 'forwarddelete') {
+        if (isFormText) {
+          const v = String(ae.value || '');
+          const pos = Math.min(v.length, ae.selectionStart || 0);
+          if (cmd === 'delete' && pos > 0) {
+            ae.value = v.slice(0, pos - 1) + v.slice(pos);
+            ae.setSelectionRange(pos - 1, pos - 1);
+          } else if (cmd === 'forwarddelete' && pos < v.length) {
+            ae.value = v.slice(0, pos) + v.slice(pos + 1);
+            ae.setSelectionRange(pos, pos);
+          }
+          ae.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: cmd === 'delete' ? 'deleteContentBackward' : 'deleteContentForward' }));
+          return true;
+        }
+        const ctx = _ensureEditableRange();
+        if (!ctx) return false;
+        const { r, host } = ctx;
+        if (!r.collapsed) {
+          r.deleteContents();
+        } else if (r.startContainer.nodeType === 3) {
+          const cur = r.startContainer.nodeValue || '';
+          const off = r.startOffset;
+          if (cmd === 'delete' && off > 0) {
+            r.startContainer.nodeValue = cur.slice(0, off - 1) + cur.slice(off);
+            r.setStart(r.startContainer, off - 1);
+            r.collapse(true);
+          } else if (cmd === 'forwarddelete' && off < cur.length) {
+            r.startContainer.nodeValue = cur.slice(0, off) + cur.slice(off + 1);
+            r.setStart(r.startContainer, off);
+            r.collapse(true);
+          }
+        } else if (r.startContainer.nodeType === 1 && cmd === 'delete' && r.startOffset > 0) {
+          const prev = r.startContainer.childNodes && r.startContainer.childNodes[r.startOffset - 1];
+          if (prev && prev.nodeType === 3 && (prev.nodeValue || '').length > 0) {
+            const s = prev.nodeValue;
+            prev.nodeValue = s.slice(0, -1);
+            r.setStart(prev, prev.nodeValue.length);
+            r.collapse(true);
+          } else if (prev && r.startContainer.removeChild) {
+            r.startContainer.removeChild(prev);
+            r.setStart(r.startContainer, r.startOffset - 1);
+            r.collapse(true);
+          }
+        }
+        host.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: cmd === 'delete' ? 'deleteContentBackward' : 'deleteContentForward' }));
+        return true;
+      }
+      if (cmd === 'bold' || cmd === 'italic' || cmd === 'underline') {
+        const ctx = _ensureEditableRange();
+        if (!ctx || ctx.r.collapsed) return false;
+        const tag = cmd === 'bold' ? 'b' : (cmd === 'italic' ? 'i' : 'u');
+        const wrap = doc.createElement(tag);
+        const frag = ctx.r.extractContents();
+        if (frag) wrap.appendChild(frag);
+        ctx.r.insertNode(wrap);
+        ctx.r.selectNodeContents(wrap);
+        return true;
+      }
+      return false;
+    };
+
+    // --- Rich Intl enhancements (formatToParts & formatRange for NumberFormat & DateTimeFormat) ---
+    if (G.Intl && G.Intl.NumberFormat && G.Intl.NumberFormat.prototype) {
+      if (typeof G.Intl.NumberFormat.prototype.formatToParts !== 'function') {
+        G.Intl.NumberFormat.prototype.formatToParts = function(value) {
+          const str = this.format(value);
+          const opts = this.resolvedOptions ? this.resolvedOptions() : {};
+          if (str === 'NaN') return [{ type: 'nan', value: 'NaN' }];
+          const parts = [];
+          let s = str;
+          if (s.startsWith('-')) { parts.push({ type: 'minusSign', value: '-' }); s = s.slice(1); }
+          else if (s.startsWith('+')) { parts.push({ type: 'plusSign', value: '+' }); s = s.slice(1); }
+          if (s === '\u221e') { parts.push({ type: 'infinity', value: '\u221e' }); return parts; }
+          const lang = String(opts.locale || 'en').split('-')[0].toLowerCase();
+          const euroSep = ['de','es','it','pt','nl','da'].indexOf(lang) >= 0;
+          const spaceSep = ['fr','ru','fi','sv','pl'].indexOf(lang) >= 0;
+          const grpSep = euroSep ? '.' : (spaceSep ? ' ' : ',');
+          const decSep = (euroSep || spaceSep) ? ',' : '.';
+          let suffixParts = [];
+          if (opts.style === 'currency') {
+            if (euroSep || spaceSep) {
+              const spIdx = s.lastIndexOf(' ');
+              if (spIdx >= 0) {
+                suffixParts.push({ type: 'literal', value: ' ' }, { type: 'currency', value: s.slice(spIdx + 1) });
+                s = s.slice(0, spIdx);
+              }
+            } else {
+              const m = /^([^0-9]+?)(\s*)(?=[0-9])/.exec(s);
+              if (m) {
+                parts.push({ type: 'currency', value: m[1] });
+                if (m[2]) parts.push({ type: 'literal', value: m[2] });
+                s = s.slice(m[0].length);
+              }
+            }
+          } else if (opts.style === 'percent' && s.endsWith('%')) {
+            suffixParts.push({ type: 'percentSign', value: '%' });
+            s = s.slice(0, -1);
+          }
+          if (opts.notation === 'compact') {
+            const cm = /( trillion| billion| million| thousand|[KMBT])$/.exec(s);
+            if (cm) {
+              const raw = cm[1];
+              if (raw.startsWith(' ')) {
+                suffixParts.unshift({ type: 'literal', value: ' ' }, { type: 'compact', value: raw.slice(1) });
+              } else {
+                suffixParts.unshift({ type: 'compact', value: raw });
+              }
+              s = s.slice(0, s.length - raw.length);
+            }
+          }
+          const dIdx = s.indexOf(decSep);
+          const intStr = dIdx >= 0 ? s.slice(0, dIdx) : s;
+          const fracStr = dIdx >= 0 ? s.slice(dIdx + 1) : '';
+          if (intStr.length > 0) {
+            if (opts.useGrouping !== false && intStr.indexOf(grpSep) >= 0) {
+              const chunks = intStr.split(grpSep);
+              for (let i = 0; i < chunks.length; i++) {
+                if (i > 0) parts.push({ type: 'group', value: grpSep });
+                parts.push({ type: 'integer', value: chunks[i] });
+              }
+            } else {
+              parts.push({ type: 'integer', value: intStr });
+            }
+          }
+          if (dIdx >= 0) {
+            parts.push({ type: 'decimal', value: decSep });
+            if (fracStr.length > 0) parts.push({ type: 'fraction', value: fracStr });
+          }
+          for (const sp of suffixParts) parts.push(sp);
+          return parts;
+        };
+      }
+      if (typeof G.Intl.NumberFormat.prototype.formatRange !== 'function') {
+        G.Intl.NumberFormat.prototype.formatRange = function(start, end) {
+          const a = this.format(start), b = this.format(end);
+          return a === b ? ('~' + a) : (a + ' \u2013 ' + b);
+        };
+      }
+      if (typeof G.Intl.NumberFormat.prototype.formatRangeToParts !== 'function') {
+        G.Intl.NumberFormat.prototype.formatRangeToParts = function(start, end) {
+          const pa = this.formatToParts(start).map(p => ({ type: p.type, value: p.value, source: 'startRange' }));
+          const pb = this.formatToParts(end).map(p => ({ type: p.type, value: p.value, source: 'endRange' }));
+          return pa.concat([{ type: 'literal', value: ' \u2013 ', source: 'shared' }], pb);
+        };
+      }
+    }
+    if (G.Intl && G.Intl.DateTimeFormat && G.Intl.DateTimeFormat.prototype) {
+      if (typeof G.Intl.DateTimeFormat.prototype.formatToParts !== 'function') {
+        G.Intl.DateTimeFormat.prototype.formatToParts = function(date) {
+          const str = this.format(date);
+          const opts = this.resolvedOptions ? this.resolvedOptions() : {};
+          const lang = String(opts.locale || 'en').split('-')[0].toLowerCase();
+          const wkRe = /^(Sunday|Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sun|Mon|Tue|Wed|Thu|Fri|Sat)\b/;
+          const monRe = /^(January|February|March|April|May|June|July|August|September|October|November|December|Jan|Feb|Mar|Apr|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\b/;
+          const parts = [];
+          let i = 0;
+          let seenTextMonth = false;
+          let numDateIdx = 0;
+          let inTime = false;
+          let timeIdx = 0;
+          const dateOrder = (lang === 'ja' || lang === 'zh' || lang === 'sv')
+            ? ['year', 'month', 'day']
+            : ((lang === 'de' || lang === 'fr' || lang === 'es' || lang === 'it') ? ['day', 'month', 'year'] : ['month', 'day', 'year']);
+          while (i < str.length) {
+            const rest = str.slice(i);
+            let m;
+            if ((m = wkRe.exec(rest))) {
+              parts.push({ type: 'weekday', value: m[1] });
+              i += m[1].length;
+            } else if ((m = monRe.exec(rest))) {
+              parts.push({ type: 'month', value: m[1] });
+              seenTextMonth = true;
+              i += m[1].length;
+            } else if (/^(AM|PM)\b/.test(rest)) {
+              parts.push({ type: 'dayPeriod', value: rest.slice(0, 2) });
+              i += 2;
+            } else if (/^(UTC|GMT)\b/.test(rest)) {
+              parts.push({ type: 'timeZoneName', value: rest.slice(0, 3) });
+              i += 3;
+            } else if ((m = /^\d+/.exec(rest))) {
+              const num = m[0];
+              const nextCh = str[i + num.length];
+              if (nextCh === ':' || inTime) {
+                inTime = true;
+                const tk = timeIdx === 0 ? 'hour' : (timeIdx === 1 ? 'minute' : 'second');
+                parts.push({ type: tk, value: num });
+                timeIdx++;
+              } else if (seenTextMonth) {
+                const tk = num.length === 4 ? 'year' : (parts.some(p => p.type === 'day') ? 'year' : 'day');
+                parts.push({ type: tk, value: num });
+              } else {
+                const tk = dateOrder[Math.min(numDateIdx, 2)];
+                parts.push({ type: tk, value: num });
+                numDateIdx++;
+              }
+              i += num.length;
+            } else {
+              let j = i + 1;
+              while (j < str.length && !/^[A-Za-z0-9]/.test(str.slice(j))) j++;
+              const lit = str.slice(i, j);
+              if (lit.indexOf(':') >= 0) inTime = true;
+              parts.push({ type: 'literal', value: lit });
+              i = j;
+            }
+          }
+          return parts;
+        };
+      }
+      if (typeof G.Intl.DateTimeFormat.prototype.formatRange !== 'function') {
+        G.Intl.DateTimeFormat.prototype.formatRange = function(start, end) {
+          const a = this.format(start), b = this.format(end);
+          return a === b ? a : (a + ' \u2013 ' + b);
+        };
+      }
+    }
     if (G.Event && G.Event.prototype && !G.Event.prototype.initEvent) {
       G.Event.prototype.initEvent = function(type, bubbles, cancelable) {
         this.type = String(type || '');
@@ -15630,6 +17069,53 @@ void init_dom_bindings(DomBridge* b) {
         return fromPtr(TAG_STR, r->newString((*br->rtc_answer_handler)(r->toString(a[0]))));
     }, "__brwsr_rtc_create_answer");
 
+    // Clipboard API, Fullscreen API, and top-layer state native bridges
+    rt->globals[rt->internGlobal("__brwsr_clipboard_read")] = make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal*, u32) -> JSVal {
+        auto* br = get_bridge(r);
+        if (!br) return fromPtr(TAG_STR, r->emptyStr);
+        if (br->clipboard_read_handler && *br->clipboard_read_handler) {
+            std::string text;
+            if ((*br->clipboard_read_handler)(text))
+                return fromPtr(TAG_STR, r->newString(text));
+        }
+        return fromPtr(TAG_STR, r->newString(br->clipboard_fallback));
+    }, "__brwsr_clipboard_read");
+
+    rt->globals[rt->internGlobal("__brwsr_clipboard_write")] = make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        auto* br = get_bridge(r);
+        if (!br) return JS_FALSE;
+        std::string text = (argc >= 1 && a[0] != JS_UNDEF && a[0] != JS_NULL) ? r->toString(a[0]) : std::string();
+        br->clipboard_fallback = text;
+        if (br->clipboard_write_handler && *br->clipboard_write_handler) {
+            return (*br->clipboard_write_handler)(text) ? JS_TRUE : JS_FALSE;
+        }
+        return JS_TRUE;
+    }, "__brwsr_clipboard_write");
+
+    rt->globals[rt->internGlobal("__brwsr_fullscreen")] = make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        auto* br = get_bridge(r);
+        if (!br) return JS_FALSE;
+        Node* target = (argc >= 1) ? unwrap_node(r, a[0]) : nullptr;
+        bool enter = (argc >= 2) ? isTruthy(a[1]) : true;
+        if (br->fullscreen_handler && *br->fullscreen_handler) {
+            return (*br->fullscreen_handler)(target, enter) ? JS_TRUE : JS_FALSE;
+        }
+        return JS_TRUE;
+    }, "__brwsr_fullscreen");
+
+    rt->globals[rt->internGlobal("__brwsr_set_top_layer_open")] = make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        if (auto* br = get_bridge(r)) br->has_top_layer_open = (argc >= 1 && isTruthy(a[0]));
+        return JS_UNDEF;
+    }, "__brwsr_set_top_layer_open");
+
+    // Eagerly materialize SharedArrayBuffer & Atomics on globalThis/window
+    {
+        u32 sab_gid = rt->internGlobal("SharedArrayBuffer");
+        rt->initLazyGlobal("SharedArrayBuffer", sab_gid);
+        u32 atm_gid = rt->internGlobal("Atomics");
+        rt->initLazyGlobal("Atomics", atm_gid);
+    }
+
     // ECMA-262 §23.1.3.30: Array.prototype.splice is intentionally generic and must work
     // on Proxy-wrapped arrays and array-like objects (fast-pathing native arrays to natArrSplice).
     if (rt->arrProto) {
@@ -15894,6 +17380,7 @@ void init_dom_bindings(DomBridge* b) {
         {"head", "HTMLHeadElement"}, {"body", "HTMLBodyElement"}, {"html", "HTMLHtmlElement"},
         {"select", "HTMLSelectElement"}, {"option", "HTMLOptionElement"}, {"textarea", "HTMLTextAreaElement"},
         {"video", "HTMLVideoElement"}, {"audio", "HTMLAudioElement"}, {"svg", "SVGSVGElement"},
+        {"dialog", "HTMLDialogElement"},
     };
     b->tag_protos.clear();
     for (const auto& tc : kTagCtors) {
@@ -15969,6 +17456,9 @@ struct JsEngine::Impl {
     JsEngine::RtcOfferHandler         rtc_offer_handler;
     JsEngine::RtcAnswerHandler        rtc_answer_handler;
     JsEngine::ImageLoaderHandler      image_loader;
+    JsEngine::ClipboardReadHandler    clipboard_read_handler;
+    JsEngine::ClipboardWriteHandler   clipboard_write_handler;
+    JsEngine::FullscreenHandler       fullscreen_handler;
 
     ~Impl() {
         if (active) {
@@ -16097,6 +17587,21 @@ void JsEngine::set_image_loader_handler(ImageLoaderHandler fn) {
     if (_impl->active) _impl->active->bridge.image_loader = &_impl->image_loader;
 }
 
+void JsEngine::set_clipboard_read_handler(ClipboardReadHandler fn) {
+    _impl->clipboard_read_handler = std::move(fn);
+    if (_impl->active) _impl->active->bridge.clipboard_read_handler = &_impl->clipboard_read_handler;
+}
+
+void JsEngine::set_clipboard_write_handler(ClipboardWriteHandler fn) {
+    _impl->clipboard_write_handler = std::move(fn);
+    if (_impl->active) _impl->active->bridge.clipboard_write_handler = &_impl->clipboard_write_handler;
+}
+
+void JsEngine::set_fullscreen_handler(FullscreenHandler fn) {
+    _impl->fullscreen_handler = std::move(fn);
+    if (_impl->active) _impl->active->bridge.fullscreen_handler = &_impl->fullscreen_handler;
+}
+
 namespace {
 struct ScopedExecDeadline {
     JSRuntime& rt;
@@ -16187,6 +17692,9 @@ void JsEngine::attach(Document* doc, const std::string& url, int vw, int vh,
     st->bridge.rtc_offer_handler = &_impl->rtc_offer_handler;
     st->bridge.rtc_answer_handler = &_impl->rtc_answer_handler;
     st->bridge.image_loader = &_impl->image_loader;
+    st->bridge.clipboard_read_handler = &_impl->clipboard_read_handler;
+    st->bridge.clipboard_write_handler = &_impl->clipboard_write_handler;
+    st->bridge.fullscreen_handler = &_impl->fullscreen_handler;
     st->rt->hostMarkRoots = mark_dom_bridge_roots;
     st->rt->hostUnhandledRejection = report_unhandled_rejection;
     st->rt->hostMarkData = &st->bridge;
@@ -17125,6 +18633,9 @@ void JsEngine::set_recorder_chunk_handler(RecorderChunkHandler) {}
 void JsEngine::set_rtc_offer_handler(RtcOfferHandler) {}
 void JsEngine::set_rtc_answer_handler(RtcAnswerHandler) {}
 void JsEngine::set_image_loader_handler(ImageLoaderHandler) {}
+void JsEngine::set_clipboard_read_handler(ClipboardReadHandler) {}
+void JsEngine::set_clipboard_write_handler(ClipboardWriteHandler) {}
+void JsEngine::set_fullscreen_handler(FullscreenHandler) {}
 void JsEngine::notify_layout_and_scroll(float, float, float, float) {}
 void JsEngine::attach(Document*, const std::string&, int, int, float, bool) {}
 void JsEngine::sync_visual_viewport(float, float, float, float, float, float, float) {}
