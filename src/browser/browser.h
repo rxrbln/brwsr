@@ -101,6 +101,21 @@ public:
     void render_software();
     void render_gl(GlRenderer& gl);
 
+    using ProgressCallback = std::function<void(float progress, bool has_content)>;
+    using CancelCheck = std::function<bool()>;
+    void set_progress_callback(ProgressCallback cb) { _on_progress = std::move(cb); }
+    void set_cancel_check(CancelCheck cb) { _is_cancelled = std::move(cb); }
+    bool can_go_back() const { return _history_idx > 0; }
+    bool can_go_forward() const { return _history_idx + 1 < static_cast<int>(_history.size()); }
+    float content_width() const { return _content_w; }
+    float content_height() const { return _content_h; }
+    float base_zoom() const { return _base_zoom; }
+    float zoom_min() const { return _zoom_min; }
+    float zoom_max() const { return _zoom_max; }
+    bool user_scalable() const { return _user_scalable; }
+    void sync_scroll_from_compositor(float sx, float sy, float zoom);
+    void copy_page_display_list(DisplayList& out) const;
+
     const DisplayList& display_list() const { return _dl; }
     const SoftwareRenderer& software_renderer() const { return _sw; }
     const TileCache& tile_cache() const { return _tiles; }
@@ -269,6 +284,9 @@ private:
     uint64_t _synthetic_ms = 0;
     float    _anim_time_sec = 0.0f;
     bool     _has_active_animations = false;
+    bool     _pending_interactive_iframes = false;
+    ProgressCallback _on_progress;
+    CancelCheck      _is_cancelled;
 };
 
 } // namespace brwsr

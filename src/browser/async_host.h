@@ -1,0 +1,172 @@
+// Multi-threaded interactive browser host: Main-Thread GUI/Compositor + Background Engine Thread
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
+#pragma once
+
+#include "browser/browser.h"
+#include "gfx/font.h"
+#include "gfx/gl_renderer.h"
+#include "gfx/sw_raster.h"
+#include "gfx/tile_cache.h"
+#include "platform/platform.h"
+
+#include <atomic>
+#include <condition_variable>
+#include <cstdint>
+#include <deque>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <string_view>
+#include <thread>
+#include <vector>
+
+namespace brwsr {
+
+// Immutable snapshot published from the Engine Thread to the Main GUI/Compositor Thread.
+struct FrameSnapshot {
+    DisplayList dl;
+    float content_w = 0.0f;
+    float content_h = 0.0f;
+    float layout_w = 1280.0f;
+    float layout_h = 800.0f;
+    float base_zoom = 1.0f;
+    float zoom_min = 0.25f;
+    float zoom_max = 5.0f;
+    bool  user_scalable = true;
+    std::string title;
+    std::string url;
+    bool  loading = false;
+    float load_progress = 0.0f;
+    bool  can_back = false;
+    bool  can_forward = false;
+    uint64_t nav_gen = 0;
+};
+
+// Decouples interactive OS input, 120 FPS smooth scrolling/pinch-zoom, top chrome & URL bar
+// editing, and GPU/SW tile compositing (Main Thread) from networking, HTML/CSS/Layout,
+// rivr JS execution, and image/media decoding (Background Engine Thread + Worker Pools).
+class AsyncBrowserHost {
+public:
+    AsyncBrowserHost(int width, int height, DeviceProfile profile = DeviceProfile::Desktop);
+    ~AsyncBrowserHost();
+
+    AsyncBrowserHost(const AsyncBrowserHost&) = delete;
+    AsyncBrowserHost& operator=(const AsyncBrowserHost&) = delete;
+
+    void set_dpr(float dpr);
+    void set_initial_zoom(float zoom);
+    void navigate(std::string_view url);
+    void stop_load();
+
+    // Main-thread interactive loop entry points (non-blocking, sub-millisecond).
+    bool handle_event(const InputEvent& ev);
+    bool tick_compositor(bool allow_idle_prerender = true, float dt_sec = 1.0f / 60.0f);
+    void render_gl(GlRenderer& gl);
+    void render_software();
+    const SoftwareRenderer& software_renderer() const { return _sw; }
+    std::string window_title() const;
+
+    void shutdown();
+
+private:
+    enum class CmdKind : uint8_t {
+        Navigate,
+        Back,
+        Forward,
+        Reload,
+        Resize,
+        ScrollSync,
+        SetDpr,
+        SetZoom,
+        ForwardEvent,
+    };
+    struct UiCmd {
+        CmdKind    kind = CmdKind::ForwardEvent;
+        std::string text;
+        int        w = 0, h = 0;
+        float      fx = 0.0f, fy = 0.0f, fz = 1.0f;
+        uint64_t   gen = 0;
+        InputEvent ev;
+    };
+    struct ActiveTouch {
+        int64_t  id = 0;
+        float    start_x = 0.0f, start_y = 0.0f;
+        float    cur_x = 0.0f, cur_y = 0.0f;
+        float    prev_x = 0.0f, prev_y = 0.0f;
+        uint64_t start_ms = 0;
+        uint64_t last_ms = 0;
+    };
+
+    void engine_loop();
+    void publish_snapshot(Browser& browser, bool loading, float progress, uint64_t nav_gen);
+    void enqueue(UiCmd cmd);
+    void sync_snapshot_on_main();
+    void clamp_scroll(bool allow_overscroll = false);
+    float chrome_height() const;
+    ViewTransform view_transform() const;
+    void paint_chrome_into(DisplayList& dl) const;
+    void zoom_at(float new_scale, float focal_screen_x, float focal_screen_y, bool smooth);
+    void send_scroll_sync();
+    bool handle_chrome_mousedown(const InputEvent& ev);
+    bool handle_chrome_key(const InputEvent& ev);
+    void handle_touch_down(const InputEvent& ev);
+    void handle_touch_move(const InputEvent& ev);
+    void handle_touch_up(const InputEvent& ev, bool cancelled);
+
+    // Compositor / Main-Thread-only state (never touched by Engine Thread)
+    int           _w = 1280, _h = 800;
+    DeviceProfile _profile = DeviceProfile::Desktop;
+    FontEngine    _fonts;
+    TileCache     _tiles;
+    SoftwareRenderer _sw;
+    std::shared_ptr<const FrameSnapshot> _active_snap;
+    DisplayList   _compositor_dl;
+    uint64_t      _last_dl_gen = 0;
+    uint64_t      _last_nav_gen = 0;
+
+    float _scroll_x = 0.0f, _target_scroll_x = 0.0f;
+    float _scroll_y = 0.0f, _target_scroll_y = 0.0f;
+    float _vel_x = 0.0f, _vel_y = 0.0f;
+    float _overscroll_x = 0.0f, _overscroll_y = 0.0f;
+    int   _scroll_dir = 1;
+    float _base_zoom = 1.0f;
+    float _zoom = 1.0f, _target_zoom = 1.0f;
+    float _tile_scale = 1.0f;
+    float _zoom_min = 0.25f, _zoom_max = 5.0f;
+    bool  _user_scalable = true;
+    float _zoom_anchor_x = 0.0f, _zoom_anchor_y = 0.0f;
+    float _zoom_anchor_doc_x = 0.0f, _zoom_anchor_doc_y = 0.0f;
+    bool  _zoom_animating = false;
+
+    bool        _url_focused = false;
+    std::string _url_input;
+    bool        _local_loading = false;
+    float       _local_progress = 0.0f;
+    bool        _dirty_chrome = true;
+    bool        _dirty_present = true;
+    int64_t     _last_scroll_sync_ms = 0;
+    bool        _scroll_sync_pending = false;
+
+    std::vector<ActiveTouch> _touches;
+    bool     _touch_dragging = false;
+    bool     _pinch_active = false;
+    float    _pinch_prev_dist = 0.0f;
+    float    _pinch_prev_mid_x = 0.0f, _pinch_prev_mid_y = 0.0f;
+    uint64_t _last_tap_ms = 0;
+    float    _last_tap_x = 0.0f, _last_tap_y = 0.0f;
+
+    // Cross-thread synchronization
+    mutable std::mutex                   _snap_mu;
+    std::shared_ptr<const FrameSnapshot> _published_snap;
+
+    std::mutex              _cmd_mu;
+    std::condition_variable _cmd_cv;
+    std::deque<UiCmd>       _cmds;
+    std::atomic<uint64_t>   _cancel_gen{0};
+    std::atomic<bool>       _quit{false};
+    std::thread             _engine_thread;
+};
+
+} // namespace brwsr

@@ -279,7 +279,12 @@ bool Browser::navigate(std::string_view url_str, bool push_history) {
         return false;
     }
 
+    if (_on_progress) _on_progress(0.08f, false);
+    if (_is_cancelled && _is_cancelled()) return false;
+
     HttpResponse res = _http.fetch(u);
+    if (_is_cancelled && _is_cancelled()) return false;
+    if (_on_progress) _on_progress(0.24f, false);
     if (!res.error.empty() && res.body.empty()) {
         std::string err_html =
             "<!doctype html><html><head><title>Load Error</title><style>"
@@ -363,6 +368,7 @@ bool Browser::load_html(std::string_view html, const Url& base_url) {
     _pending_async_images.clear();
     _http.cancel_pending_async();
     _initial_load_done = false;
+    _pending_interactive_iframes = false;
     _load_start_ms = mono_ms();
     _iframe_load_ms = 0;
     _total_ext_scripts = 0;
@@ -388,6 +394,16 @@ bool Browser::load_html(std::string_view html, const Url& base_url) {
     update_viewport_metrics();
 
     collect_resources(_doc->root.get());
+    if (_is_cancelled && _is_cancelled()) return false;
+
+    // Interactive First Contentful Paint: publish styled/laid-out HTML immediately
+    // BEFORE heavy JS bundles execute so the user can read and scroll at 120 FPS right away.
+    if (_on_progress) {
+        _doc->mark_dirty();
+        update();
+        _on_progress(0.48f, true);
+        if (_is_cancelled && _is_cancelled()) return false;
+    }
 
     _js.set_module_fetcher([this](std::string_view url_str, std::string& out_code) -> bool {
         if (!_initial_load_done && initial_load_elapsed_ms() >= kInitialLoadScriptBudgetMs) return false;
@@ -1049,31 +1065,52 @@ bool Browser::load_html(std::string_view html, const Url& base_url) {
     collect_media_elements();
 
     run_scripts(_doc->root.get());
+    if (_is_cancelled && _is_cancelled()) return false;
     drain_async_fetches();
     _js.dispatch_event(_doc->root.get(), "DOMContentLoaded");
     {
         const int64_t dcl_deadline = mono_ms() + 2000;
         _js.tick_timers(50.0);
         drain_async_fetches();
-        if (mono_ms() < dcl_deadline) run_scripts(_doc->root.get());
+        if (mono_ms() < dcl_deadline && !(_is_cancelled && _is_cancelled())) run_scripts(_doc->root.get());
     }
+    if (_is_cancelled && _is_cancelled()) return false;
     if (sync_stylesheets()) _doc->mark_dirty();
+    if (_on_progress && (_doc->dirty_style || _doc->dirty_layout || _doc->dirty_paint)) {
+        update();
+        _on_progress(0.75f, true);
+    }
 
     _js.eval("if (document) document.readyState = 'complete';");
     _js.dispatch_event(_doc->root.get(), "readystatechange");
     _js.dispatch_window_event("load");
+    if (_is_cancelled && _is_cancelled()) return false;
 
-    // Pump timers, async fetches, dynamic scripts, and stylesheets so SPAs hydrate
-    // cards/lists/images and standard anti-flicker timers (typically 1000ms) settle
-    // before the first layout & image collection pass. Use a dedicated post-load
-    // settle window so large multi-MB initial bundles never skip startup timers.
+    // Pump timers, async fetches, dynamic scripts, and stylesheets so SPAs hydrate.
+    // In interactive threaded mode (_on_progress set), run a single brief settle step and
+    // let the background Engine Thread's 60 FPS loop pump subsequent timers & remote iframes
+    // progressively without stalling navigation completion.
+    if (_on_progress) {
+        _js.tick_timers(50.0);
+        drain_async_fetches();
+        if (!(_is_cancelled && _is_cancelled())) run_scripts(_doc->root.get());
+        if (sync_stylesheets()) _doc->mark_dirty();
+        _doc->mark_dirty();
+        update();
+        collect_media_elements();
+        _pending_interactive_iframes = true;
+        _initial_load_done = true;
+        _on_progress(1.0f, true);
+        return true;
+    }
+
     static constexpr double kSettleSteps[] = { 100.0, 200.0, 1050.0 };
     const int64_t settle_deadline = mono_ms() + 6000;
     for (double step_ms : kSettleSteps) {
-        if (mono_ms() >= settle_deadline) break;
+        if (mono_ms() >= settle_deadline || (_is_cancelled && _is_cancelled())) break;
         _js.tick_timers(step_ms);
         drain_async_fetches();
-        if (mono_ms() < settle_deadline) {
+        if (mono_ms() < settle_deadline && !(_is_cancelled && _is_cancelled())) {
             run_scripts(_doc->root.get());
         }
         if (sync_stylesheets()) _doc->mark_dirty();
@@ -1467,10 +1504,10 @@ void Browser::collect_visible_images() {
         // Mark keys attempted immediately so failed/in-flight URLs never stall future hover/style passes
         for (const auto& kv : img_reqs) _attempted_image_keys.insert(kv.first);
 
-        // After initial page load in interactive mode, fetch newly discovered remote images asynchronously
-        // so hover/JS DOM updates never block the UI thread on network I/O.
+        // In interactive mode, ALWAYS fetch remote images asynchronously on background HTTP
+        // workers so First Contentful Paint and subsequent layouts never block on image I/O.
         std::vector<std::pair<std::string, Url>> sync_reqs;
-        if (_initial_load_done && !_headless) {
+        if (!_headless) {
             for (auto& kv : img_reqs) {
                 if (kv.second.scheme == "http" || kv.second.scheme == "https") {
                     uint64_t fid = _http.fetch_async(kv.second, 6, false);
@@ -1554,18 +1591,55 @@ bool Browser::drain_async_fetches() {
     if (_pending_async_images.empty() && !_http.has_pending_async()) return false;
     std::vector<CompletedFetch> done;
     if (_http.poll_completed(done) == 0) return false;
-    bool any_new = false;
+    struct PendingDecode {
+        std::string raw_key;
+        std::vector<uint8_t> bytes;
+        std::shared_ptr<Image> decoded;
+    };
+    std::vector<PendingDecode> jobs;
+    jobs.reserve(done.size());
     for (auto& cf : done) {
         auto pit = _pending_async_images.find(cf.id);
         if (pit == _pending_async_images.end()) continue;
         std::string raw_key = std::move(pit->second);
         _pending_async_images.erase(pit);
         if (cf.response.ok() && !cf.response.body.empty()) {
-            auto img = std::make_shared<Image>();
-            if (decode_image(cf.response.body.data(), cf.response.body.size(), *img) && img->valid()) {
-                _images[raw_key] = std::move(img);
-                any_new = true;
+            jobs.push_back({std::move(raw_key), std::move(cf.response.body), nullptr});
+        }
+    }
+    if (!jobs.empty()) {
+#ifndef BRWSR_KRNL
+        const int nthreads = std::min<int>(8, static_cast<int>(jobs.size()));
+        if (nthreads > 1) {
+            std::atomic<size_t> next_idx{0};
+            auto worker = [&]() {
+                for (;;) {
+                    size_t i = next_idx.fetch_add(1);
+                    if (i >= jobs.size()) break;
+                    auto img = std::make_shared<Image>();
+                    if (decode_image(jobs[i].bytes.data(), jobs[i].bytes.size(), *img) && img->valid())
+                        jobs[i].decoded = std::move(img);
+                }
+            };
+            std::vector<std::thread> pool;
+            pool.reserve(static_cast<size_t>(nthreads));
+            for (int t = 0; t < nthreads; ++t) pool.emplace_back(worker);
+            for (auto& th : pool) th.join();
+        } else
+#endif
+        {
+            for (auto& j : jobs) {
+                auto img = std::make_shared<Image>();
+                if (decode_image(j.bytes.data(), j.bytes.size(), *img) && img->valid())
+                    j.decoded = std::move(img);
             }
+        }
+    }
+    bool any_new = false;
+    for (auto& j : jobs) {
+        if (j.decoded) {
+            _images[j.raw_key] = std::move(j.decoded);
+            any_new = true;
         }
     }
     if (any_new && _doc && _doc->root) {
@@ -1728,6 +1802,7 @@ void Browser::run_scripts(Node* root) {
             : _http.fetch_batch(ext_urls, 8);
         size_t ran = 0;
         for (const auto& slot : slots) {
+            if (_is_cancelled && _is_cancelled()) break;
             if (!_initial_load_done && initial_load_elapsed_ms() >= kInitialLoadScriptBudgetMs) {
                 break;
             }
@@ -1783,6 +1858,7 @@ void Browser::run_scripts(Node* root) {
     const bool interactive_tick = _initial_load_done && !_headless;
     const int max_rounds = interactive_tick ? 3 : 10;
     for (int round = 0; round < max_rounds; ++round) {
+        if (_is_cancelled && _is_cancelled()) break;
         if (!_initial_load_done && initial_load_elapsed_ms() >= kInitialLoadScriptBudgetMs) {
             break;
         }
@@ -1791,12 +1867,17 @@ void Browser::run_scripts(Node* root) {
 
         RoundResult rr = run_round();
         if (rr.ran == 0 && !rr.hit_batch_limit) break;
+        if (_is_cancelled && _is_cancelled()) break;
 
         if (!_initial_load_done && initial_load_elapsed_ms() >= kInitialLoadScriptBudgetMs) break;
         drain_async_fetches();
         if (sync_stylesheets() && _doc) _doc->mark_dirty();
         _js.tick_timers(20.0);
         drain_async_fetches();
+        if (!_initial_load_done && _on_progress && _doc && (_doc->dirty_style || _doc->dirty_layout || _doc->dirty_paint)) {
+            update();
+            _on_progress(std::min(0.72f, 0.52f + 0.04f * static_cast<float>(round + 1)), true);
+        }
     }
 }
 
@@ -1970,7 +2051,6 @@ bool Browser::needs_redraw() const {
 }
 
 bool Browser::tick_frame(bool allow_idle_prerender, float dt_sec) {
-    _js.tick_timers();
     const float dt = std::clamp(dt_sec, 0.001f, 0.05f);
     bool moved = false;
 
@@ -2079,8 +2159,15 @@ bool Browser::tick_frame(bool allow_idle_prerender, float dt_sec) {
     }
     _js.tick_timers(static_cast<double>(dt) * 1000.0);
     if (_doc) {
-        load_iframes();
-        run_scripts(_doc->root.get());
+        if (_pending_interactive_iframes) {
+            _pending_interactive_iframes = false;
+            load_iframes(true);
+        } else if (_headless || _doc->dirty_layout || _doc->dirty_style) {
+            load_iframes();
+        }
+        if (_headless || _doc->dirty_layout || _doc->dirty_style) {
+            run_scripts(_doc->root.get());
+        }
         render_dirty_iframes();
     }
 
@@ -4295,6 +4382,26 @@ void Browser::render_gl(GlRenderer& gl) {
     update();
     gl.render_tiled(_tiles, _dl, _fonts, view_transform(), _w, _h);
     _dirty_present = false;
+}
+
+void Browser::sync_scroll_from_compositor(float sx, float sy, float zoom) {
+    _scroll_x = _target_scroll_x = sx;
+    _scroll_y = _target_scroll_y = sy;
+    if (zoom > 0.0f) {
+        _zoom = _target_zoom = std::clamp(zoom, _zoom_min, _zoom_max);
+    }
+    clamp_scroll();
+    sync_js_visual_viewport();
+    if (_doc) {
+        _js.notify_layout_and_scroll(_scroll_x, _scroll_y,
+                                     static_cast<float>(_w),
+                                     std::max(1.0f, static_cast<float>(_h) - chrome_height()));
+    }
+}
+
+void Browser::copy_page_display_list(DisplayList& out) const {
+    out = _dl;
+    out.chrome_cmds.clear();
 }
 
 } // namespace brwsr

@@ -3,6 +3,9 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "browser/browser.h"
+#ifndef BRWSR_KRNL
+#include "browser/async_host.h"
+#endif
 #include "gfx/gl_renderer.h"
 #include "gfx/image.h"
 #include "media/live_stream.h"
@@ -238,17 +241,20 @@ int main(int argc, char** argv) {
     brwsr::GlRenderer gl;
     const bool use_gl = !force_sw && win.has_gl() && gl.init();
 
-    brwsr::Browser browser(win.width(), win.height(), false, profile);
-    if (dpr_override > 0.0f) browser.set_dpr(dpr_override);
-    browser.navigate(url);
-    if (zoom_override > 0.0f) browser.set_zoom(zoom_override, false);
-    win.set_title(browser.window_title());
+#ifndef BRWSR_KRNL
+    // Multi-threaded interactive mode: Main Thread handles OS events, 120 FPS smooth scrolling,
+    // pinch-zoom, live chrome/URL editing & GPU/SW compositing; Engine Thread handles HTTP/JS/layout.
+    brwsr::AsyncBrowserHost host(win.width(), win.height(), profile);
+    if (dpr_override > 0.0f) host.set_dpr(dpr_override);
+    if (zoom_override > 0.0f) host.set_initial_zoom(zoom_override);
+    host.navigate(url);
+    win.set_title(host.window_title());
 
     brwsr::LiveBroadcaster live_broadcaster;
     if (!stream_rtmp_url.empty()) {
-        live_broadcaster.set_screen_callback([&browser](media::FramebufferView& fb) -> bool {
-            browser.render_software();
-            const auto& r = browser.software_renderer();
+        live_broadcaster.set_screen_callback([&host](media::FramebufferView& fb) -> bool {
+            host.render_software();
+            const auto& r = host.software_renderer();
             if (r.width() <= 0 || r.height() <= 0 || !r.pixels()) return false;
             fb.rgba = r.pixels();
             fb.width = static_cast<uint32_t>(r.width());
@@ -266,6 +272,50 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "brwsr: RTMP stream failed: %s\n", live_broadcaster.last_error().c_str());
         }
     }
+
+    std::vector<brwsr::InputEvent> events;
+    std::string last_title = host.window_title();
+    bool running = true;
+    while (running) {
+        events.clear();
+        win.poll_events(events);
+        for (const auto& ev : events) {
+            if (!host.handle_event(ev)) {
+                running = false;
+                break;
+            }
+        }
+        if (!running) break;
+
+        if (host.tick_compositor(true)) {
+            std::string cur_title = host.window_title();
+            if (cur_title != last_title) {
+                win.set_title(cur_title);
+                last_title = std::move(cur_title);
+            }
+            if (use_gl) {
+                host.render_gl(gl);
+                win.swap_gl();
+            } else {
+                host.render_software();
+                const auto& sw = host.software_renderer();
+                win.present_rgba(sw.pixels(), sw.width(), sw.height());
+            }
+        }
+        if (live_broadcaster.is_live()) {
+            live_broadcaster.step_capture();
+        }
+        win.sleep_ms(8);
+    }
+
+    live_broadcaster.stop();
+    host.shutdown();
+#else
+    brwsr::Browser browser(win.width(), win.height(), false, profile);
+    if (dpr_override > 0.0f) browser.set_dpr(dpr_override);
+    browser.navigate(url);
+    if (zoom_override > 0.0f) browser.set_zoom(zoom_override, false);
+    win.set_title(browser.window_title());
 
     std::vector<brwsr::InputEvent> events;
     std::string last_title = browser.window_title();
@@ -296,13 +346,9 @@ int main(int argc, char** argv) {
                 win.present_rgba(sw.pixels(), sw.width(), sw.height());
             }
         }
-        if (live_broadcaster.is_live()) {
-            live_broadcaster.step_capture();
-        }
         win.sleep_ms(8);
     }
-
-    live_broadcaster.stop();
+#endif
     gl.shutdown();
     win.destroy();
     return 0;

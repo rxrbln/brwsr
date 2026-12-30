@@ -13,6 +13,11 @@
 #include "net/webcrypto.h"
 #include "net/websocket.h"
 #include "browser/browser.h"
+#ifndef BRWSR_KRNL
+#include "browser/async_host.h"
+#include <chrono>
+#include <thread>
+#endif
 #include "core/color.h"
 #include "core/url.h"
 #include "css/css.h"
@@ -2998,6 +3003,39 @@ void test_wave13_legacy_and_layout_standards() {
     }
 }
 
+void test_async_threaded_host() {
+#ifndef BRWSR_KRNL
+    brwsr::AsyncBrowserHost host(800, 600, brwsr::DeviceProfile::Desktop);
+    auto t0 = std::chrono::steady_clock::now();
+    host.navigate("about:home");
+    auto nav_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                      std::chrono::steady_clock::now() - t0).count();
+    CHECK(nav_ms < 50); // Main thread navigate() returns immediately without blocking
+
+    // Wait for Engine Thread to publish snapshot for about:home
+    bool got_title = false;
+    for (int i = 0; i < 200; ++i) {
+        host.tick_compositor(false, 1.0f / 60.0f);
+        if (host.window_title().find("brwsr") != std::string::npos) {
+            got_title = true;
+            if (i > 5) break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    CHECK(got_title);
+
+    // Main-thread scroll & URL focus work immediately and render cleanly
+    brwsr::InputEvent wheel;
+    wheel.type = brwsr::EventType::MouseWheel;
+    wheel.wheel_y = -2;
+    CHECK(host.handle_event(wheel));
+    CHECK(host.tick_compositor(false, 1.0f / 60.0f));
+    host.render_software();
+    CHECK(host.software_renderer().width() == 800 && host.software_renderer().height() == 600);
+    host.shutdown();
+#endif
+}
+
 } // namespace
 
 int main() {
@@ -3034,6 +3072,7 @@ int main() {
     test_wave9_to_11_standards();
     test_wave12_standards();
     test_wave13_legacy_and_layout_standards();
+    test_async_threaded_host();
 
     std::printf("brwsr tests: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
