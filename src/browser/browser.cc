@@ -12,10 +12,14 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <ctime>
 #include <time.h>
 #include <unordered_set>
 #ifndef BRWSR_KRNL
 #include <atomic>
+#include <cstdlib>
+#include <errno.h>
+#include <sys/stat.h>
 #include <thread>
 #endif
 
@@ -115,6 +119,132 @@ constexpr int64_t kInitialLoadScriptBudgetMs = 45000;
 constexpr int64_t kInitialLoadIframeBudgetMs = 6000;
 constexpr int64_t kPerIframeScriptBudgetMs   = 3000;
 
+std::string sanitize_filename(std::string_view raw) {
+    std::string_view s = trim_view(raw);
+    size_t slash = s.find_last_of("/\\");
+    if (slash != std::string_view::npos) s = s.substr(slash + 1);
+    std::string out;
+    out.reserve(s.size());
+    for (unsigned char c : s) {
+        if (c < 32 || c == '/' || c == '\\' || c == ':' || c == '*' || c == '?' ||
+            c == '"' || c == '<' || c == '>' || c == '|') {
+            out.push_back('_');
+        } else {
+            out.push_back(static_cast<char>(c));
+        }
+    }
+    while (!out.empty() && out.front() == '.') out.erase(out.begin());
+    if (out.empty()) out = "download.bin";
+    return out;
+}
+
+std::string extract_disposition_filename(std::string_view disp) {
+    std::string low = ascii_lower(disp);
+    size_t pos = low.find("filename=");
+    if (pos == std::string::npos) return {};
+    std::string_view rest = trim_view(disp.substr(pos + 9));
+    if (rest.empty()) return {};
+    if (rest.front() == '"' || rest.front() == '\'') {
+        char q = rest.front();
+        rest.remove_prefix(1);
+        size_t end = rest.find(q);
+        if (end != std::string_view::npos) rest = rest.substr(0, end);
+    } else {
+        size_t end = rest.find(';');
+        if (end != std::string_view::npos) rest = trim_view(rest.substr(0, end));
+    }
+    return sanitize_filename(rest);
+}
+
+bool color_eq(Color a, Color b) {
+    return a.r == b.r && a.g == b.g && a.b == b.b && a.a == b.a;
+}
+
+void extract_transform_values(const ComputedStyle& st, float& tx, float& ty,
+                              float& sx, float& sy, float& rot) {
+    tx = 0.0f; ty = 0.0f; sx = 1.0f; sy = 1.0f; rot = 0.0f;
+    if (st.has_legacy_transform()) {
+        tx = st.translate_x.value;
+        ty = st.translate_y.value;
+        sx = st.scale_x;
+        sy = st.scale_y;
+        rot = st.rotate_deg;
+        return;
+    }
+    for (const auto& op : st.transforms) {
+        switch (op.kind) {
+        case TransformOp::Kind::Translate:
+            tx += op.tx.value;
+            ty += op.ty.value;
+            break;
+        case TransformOp::Kind::Scale:
+            sx *= op.v[0];
+            sy *= op.v[1];
+            break;
+        case TransformOp::Kind::Rotate:
+            rot += op.v[0] * 57.2957795f;
+            break;
+        default:
+            break;
+        }
+    }
+}
+
+#ifndef BRWSR_KRNL
+std::string sanitize_tsv_field(std::string_view s) {
+    std::string out;
+    out.reserve(s.size());
+    for (char c : s) {
+        if (c == '\t' || c == '\r' || c == '\n') out.push_back(' ');
+        else out.push_back(c);
+    }
+    return out;
+}
+
+std::string default_config_dir() {
+    if (const char* xdg = std::getenv("XDG_CONFIG_HOME"); xdg && xdg[0]) {
+        return std::string(xdg) + "/brwsr";
+    }
+    if (const char* home = std::getenv("HOME"); home && home[0]) {
+        return std::string(home) + "/.config/brwsr";
+    }
+    return {};
+}
+
+std::string default_download_dir() {
+    if (const char* home = std::getenv("HOME"); home && home[0]) {
+        return std::string(home) + "/Downloads";
+    }
+    return "/tmp";
+}
+
+bool ensure_dir_recursive(const std::string& path) {
+    if (path.empty()) return false;
+    std::string cur;
+    cur.reserve(path.size());
+    size_t i = 0;
+    if (path[0] == '/') {
+        cur.push_back('/');
+        i = 1;
+    }
+    while (i < path.size()) {
+        size_t next = path.find('/', i);
+        std::string part = (next == std::string::npos) ? path.substr(i) : path.substr(i, next - i);
+        if (!part.empty()) {
+            if (!cur.empty() && cur.back() != '/') cur.push_back('/');
+            cur += part;
+            if (::mkdir(cur.c_str(), 0755) != 0 && errno != EEXIST) {
+                struct stat st{};
+                if (::stat(cur.c_str(), &st) != 0 || !S_ISDIR(st.st_mode)) return false;
+            }
+        }
+        if (next == std::string::npos) break;
+        i = next + 1;
+    }
+    return true;
+}
+#endif
+
 } // namespace
 
 int64_t Browser::initial_load_elapsed_ms() const {
@@ -178,8 +308,21 @@ Browser::Browser(int width, int height, bool headless, DeviceProfile profile)
     init_rivr_media_jit();
     _dpr = (profile == DeviceProfile::Desktop) ? 1.0f : 2.0f;
     _sw.resize(_w, _h);
+    _tabs.push_back(TabState{Url::parse("about:home"), "New Tab", {}, {}, -1, 0.0f, 0.0f, 1.0f});
+    _active_tab = 0;
+#ifndef BRWSR_KRNL
+    _download_dir = default_download_dir();
+    if (!_headless) {
+        _config_dir = default_config_dir();
+        load_persistent_data();
+    }
+#endif
     apply_device_user_agent();
     update_viewport_metrics();
+}
+
+Browser::~Browser() {
+    if (_doc) _doc->on_node_destroyed = nullptr;
 }
 
 void Browser::apply_device_user_agent() {
@@ -321,6 +464,17 @@ bool Browser::navigate(std::string_view url_str, bool push_history) {
     }
 
     Url final_u = res.final_url.valid ? res.final_url : u;
+
+    // Download Manager: handle Content-Disposition: attachment without replacing current page
+    for (const auto& h : res.headers) {
+        if (ascii_ieq(h.first, "content-disposition") &&
+            ascii_lower(h.second).find("attachment") != std::string::npos) {
+            std::string fname = extract_disposition_filename(h.second);
+            if (fname.empty()) fname = sanitize_filename(final_u.path);
+            return save_downloaded_bytes(final_u.str(), fname, res.body);
+        }
+    }
+
     if (push_history) {
         if (_history_idx + 1 < static_cast<int>(_history.size()))
             _history.resize(static_cast<size_t>(_history_idx + 1));
@@ -372,6 +526,14 @@ bool Browser::load_html(std::string_view html, const Url& base_url) {
     _last_tap_ms = 0;
     _anim_time_sec = 0.0f;
     _has_active_animations = false;
+    _active_transitions.clear();
+    _ctx_open = false;
+    _ctx_hover = -1;
+    _ctx_items.clear();
+    _find_matches.clear();
+    _find_active = -1;
+    if (html.size() <= 512u * 1024u) _active_html_source.assign(html.data(), html.size());
+    else _active_html_source.clear();
     _media_players.clear();
     _attached_streams.clear();
     _media_session.close_all();
@@ -403,6 +565,7 @@ bool Browser::load_html(std::string_view html, const Url& base_url) {
     _dirty_chrome = true;
     _dirty_present = true;
 
+    if (_doc) _doc->on_node_destroyed = nullptr;
     _doc = parse_html(html);
     if (!_doc) return false;
     _doc->url_hash = _current_url.fragment;
@@ -412,6 +575,8 @@ bool Browser::load_html(std::string_view html, const Url& base_url) {
         if (_mousedown_node == n) _mousedown_node = nullptr;
         if (_scrubbing_media == n) _scrubbing_media = nullptr;
         if (_open_select == n) { _open_select = nullptr; _open_select_hover = -1; }
+        _active_transitions.erase(n);
+        _styles.erase(n);
     };
 
     // Respect <base href="..."> and <meta name="viewport" content="..."> if present
@@ -580,17 +745,7 @@ bool Browser::load_html(std::string_view html, const Url& base_url) {
             if (missing_or_empty || (now_ms - _last_layout_flush_ms) >= 80) {
                 _in_layout_query = true;
                 if (_doc->dirty_style || _styles.empty()) {
-                    sync_stylesheets();
-                    _styles = compute_styles(*_doc, _author_sheets, media_env());
-                    _animated_nodes.clear();
-                    for (const auto& kv : _styles) {
-                        if (!kv.second.animation_name.empty() && kv.second.animation_duration > 0.0f) {
-                            _animated_nodes.push_back(kv.first);
-                        }
-                    }
-                    _has_active_animations = !_animated_nodes.empty();
-                    _doc->dirty_style = false;
-                    _doc->dirty_layout = true;
+                    recompute_styles();
                 }
                 if (_doc->dirty_layout || !_layout) {
                     _layout = compute_layout(*_doc, _styles, _fonts, _images, _layout_w, _layout_h);
@@ -626,17 +781,7 @@ bool Browser::load_html(std::string_view html, const Url& base_url) {
     _js.set_computed_style_query([this](Node* n, std::string_view prop, std::string_view pseudo, std::string& out) -> bool {
         if (!n || !_doc) return false;
         if (_doc->dirty_style || _styles.empty()) {
-            sync_stylesheets();
-            _styles = compute_styles(*_doc, _author_sheets, media_env());
-            _animated_nodes.clear();
-            for (const auto& kv : _styles) {
-                if (!kv.second.animation_name.empty() && kv.second.animation_duration > 0.0f) {
-                    _animated_nodes.push_back(kv.first);
-                }
-            }
-            _has_active_animations = !_animated_nodes.empty();
-            _doc->dirty_style = false;
-            _doc->dirty_layout = true;
+            recompute_styles();
             _doc->dirty_paint = true;
         }
         const ComputedStyle* base_st = nullptr;
@@ -1113,6 +1258,15 @@ bool Browser::load_html(std::string_view html, const Url& base_url) {
                static_cast<int>(std::round(_layout_w)),
                static_cast<int>(std::round(_layout_h)),
                _dpr, is_touch_device());
+    if (_js.available()) {
+        _js.eval(
+            "(function(){if(!window.console)return;window.__brwsrConsole=[];"
+            "['log','warn','error','info'].forEach(function(k){"
+            "var orig=console[k];console[k]=function(){"
+            "var s=[];for(var i=0;i<arguments.length;i++)s.push(String(arguments[i]));"
+            "if(window.__brwsrConsole.length<128)window.__brwsrConsole.push('['+k+'] '+s.join(' '));"
+            "if(orig)return orig.apply(console,arguments);};});})();");
+    }
     sync_js_visual_viewport();
     load_iframes(false);
     collect_media_elements();
@@ -1153,6 +1307,12 @@ bool Browser::load_html(std::string_view html, const Url& base_url) {
         collect_media_elements();
         _pending_interactive_iframes = true;
         _initial_load_done = true;
+        _last_load_ms = mono_ms() - _load_start_ms;
+        sync_active_tab_meta();
+        record_history(_current_url, _doc ? _doc->title : "");
+        log_console("[load] " + _current_url.str() + " (" + std::to_string(_last_load_ms) + " ms)");
+        sync_js_console();
+        if (_find_open && !_find_query.empty()) update_find_matches(false);
         _on_progress(1.0f, true);
         return true;
     }
@@ -1203,6 +1363,12 @@ bool Browser::load_html(std::string_view html, const Url& base_url) {
         }
     }
     _initial_load_done = true;
+    _last_load_ms = mono_ms() - _load_start_ms;
+    sync_active_tab_meta();
+    record_history(_current_url, _doc ? _doc->title : "");
+    log_console("[load] " + _current_url.str() + " (" + std::to_string(_last_load_ms) + " ms)");
+    sync_js_console();
+    if (_find_open && !_find_query.empty()) update_find_matches(false);
     return true;
 }
 
@@ -1676,7 +1842,7 @@ void Browser::collect_visible_images() {
 }
 
 bool Browser::drain_async_fetches() {
-    if (_pending_async_images.empty() && !_http.has_pending_async()) return false;
+    if (_pending_async_images.empty() && _pending_async_downloads.empty() && !_http.has_pending_async()) return false;
     std::vector<CompletedFetch> done;
     if (_http.poll_completed(done) == 0) return false;
     struct PendingDecode {
@@ -1686,7 +1852,33 @@ bool Browser::drain_async_fetches() {
     };
     std::vector<PendingDecode> jobs;
     jobs.reserve(done.size());
+    bool any_download_done = false;
     for (auto& cf : done) {
+        auto dit = _pending_async_downloads.find(cf.id);
+        if (dit != _pending_async_downloads.end()) {
+            std::string durl = std::move(dit->second.first);
+            std::string dfname = std::move(dit->second.second);
+            _pending_async_downloads.erase(dit);
+            if (cf.response.ok()) {
+                for (const auto& h : cf.response.headers) {
+                    if (ascii_ieq(h.first, "content-disposition")) {
+                        std::string disp_name = extract_disposition_filename(h.second);
+                        if (!disp_name.empty()) dfname = std::move(disp_name);
+                    }
+                }
+                save_downloaded_bytes(durl, dfname, cf.response.body);
+            } else {
+                DownloadRecord rec;
+                rec.url = durl;
+                rec.filename = dfname;
+                rec.failed = true;
+                _downloads.push_back(std::move(rec));
+                show_banner("Download failed: " + dfname, 4.0f);
+                log_console("[download] Failed: " + durl);
+            }
+            any_download_done = true;
+            continue;
+        }
         auto pit = _pending_async_images.find(cf.id);
         if (pit == _pending_async_images.end()) continue;
         std::string raw_key = std::move(pit->second);
@@ -1754,7 +1946,7 @@ bool Browser::drain_async_fetches() {
         _doc->dirty_paint = true;
         _dirty_present = true;
     }
-    return any_new;
+    return any_new || any_download_done;
 }
 
 void Browser::run_scripts(Node* root) {
@@ -1935,6 +2127,7 @@ void Browser::run_scripts(Node* root) {
             if (!ok && !err.empty()) {
                 const char* src_lbl = slot.is_inline ? "<inline>" : slot.url.c_str();
                 std::fprintf(stderr, "[js] %s: %s\n", src_lbl, err.c_str());
+                log_console(std::string("[error] ") + src_lbl + ": " + err);
             }
             if (!slot.is_inline && cur_node) _js.dispatch_event(cur_node, "load");
         }
@@ -2127,7 +2320,8 @@ void Browser::reset_zoom(bool smooth) {
 
 bool Browser::needs_redraw() const {
     if (_dirty_present || _dirty_chrome) return true;
-    if (_has_active_animations) return true;
+    if (_has_active_animations || !_active_transitions.empty()) return true;
+    if (_banner_timer_sec > 0.0f) return true;
     if (_http.has_pending_async()) return true;
     if (_doc && (_doc->dirty_style || _doc->dirty_layout || _doc->dirty_paint)) return true;
     if (std::fabs(_target_scroll_y - _scroll_y) >= 0.25f) return true;
@@ -2235,15 +2429,27 @@ bool Browser::tick_frame(bool allow_idle_prerender, float dt_sec) {
     ease_axis(_scroll_x, _target_scroll_x);
     ease_axis(_scroll_y, _target_scroll_y);
 
-    // 4b. Drain completed background subresource fetches & tick CSS animations / media players
+    // 4b. Drain completed background subresource fetches & tick CSS animations/transitions/media
     if (drain_async_fetches()) {
         moved = true;
     }
     if (tick_css_animations(dt)) {
         moved = true;
     }
+    if (tick_css_transitions(dt)) {
+        moved = true;
+    }
     if (tick_media_players(dt)) {
         moved = true;
+    }
+    if (_banner_timer_sec > 0.0f) {
+        _banner_timer_sec -= dt;
+        if (_banner_timer_sec <= 0.0f) {
+            _banner_timer_sec = 0.0f;
+            _banner_text.clear();
+            _dirty_chrome = true;
+            _dirty_present = true;
+        }
     }
     _js.tick_timers(static_cast<double>(dt) * 1000.0, _headless ? 0 : 16);
     if (has_pending_navigation()) {
@@ -2280,6 +2486,230 @@ bool Browser::tick_frame(bool allow_idle_prerender, float dt_sec) {
     return false;
 }
 
+void Browser::recompute_styles() {
+    if (!_doc) return;
+    sync_stylesheets();
+    StyleMap old_styles = std::move(_styles);
+    _styles = compute_styles(*_doc, _author_sheets, media_env());
+
+    // CSS Transitions Runtime: compare previous ComputedStyle vs newly computed style
+    // when transition_duration > 0 and smoothly interpolate opacity/background/color/transform.
+    if (!old_styles.empty()) {
+        for (auto& kv : _styles) {
+            const Node* node = kv.first;
+            ComputedStyle& new_st = kv.second;
+            if (new_st.transition_duration <= 0.0f || new_st.transition_property == "none") {
+                _active_transitions.erase(node);
+                continue;
+            }
+            auto oit = old_styles.find(node);
+            if (oit == old_styles.end()) continue;
+            const ComputedStyle& prev_st = oit->second;
+
+            const std::string& tp = new_st.transition_property;
+            const bool allow_all = tp.empty() || tp == "all";
+            const bool allow_op  = allow_all || tp.find("opacity") != std::string::npos;
+            const bool allow_bg  = allow_all || tp.find("background") != std::string::npos;
+            const bool allow_fg  = allow_all || tp == "color" ||
+                                   tp.find(",color") != std::string::npos ||
+                                   tp.find(" color") != std::string::npos;
+            const bool allow_tf  = allow_all || tp.find("transform") != std::string::npos;
+
+            float ptx = 0.0f, pty = 0.0f, psx = 1.0f, psy = 1.0f, prot = 0.0f;
+            float ntx = 0.0f, nty = 0.0f, nsx = 1.0f, nsy = 1.0f, nrot = 0.0f;
+            if (allow_tf) {
+                extract_transform_values(prev_st, ptx, pty, psx, psy, prot);
+                extract_transform_values(new_st, ntx, nty, nsx, nsy, nrot);
+            }
+
+            // Preserve already-running transition if its target values didn't change
+            auto tit = _active_transitions.find(node);
+            if (tit != _active_transitions.end()) {
+                ActiveTransition& tr = tit->second;
+                const bool same_op = !tr.anim_opacity || std::fabs(tr.end_opacity - new_st.opacity) <= 1e-4f;
+                const bool same_bg = !tr.anim_bg || color_eq(tr.end_bg, new_st.background);
+                const bool same_fg = !tr.anim_color || color_eq(tr.end_color, new_st.color);
+                const bool same_tf = !tr.anim_transform ||
+                                     (std::fabs(tr.end_tx - ntx) <= 1e-3f && std::fabs(tr.end_ty - nty) <= 1e-3f &&
+                                      std::fabs(tr.end_sx - nsx) <= 1e-4f && std::fabs(tr.end_sy - nsy) <= 1e-4f &&
+                                      std::fabs(tr.end_rot - nrot) <= 1e-3f);
+                if (same_op && same_bg && same_fg && same_tf) {
+                    float raw_t = (tr.duration > 1e-5f) ? std::clamp(tr.elapsed / tr.duration, 0.0f, 1.0f) : 1.0f;
+                    float u = raw_t * raw_t * (3.0f - 2.0f * raw_t);
+                    auto l8 = [u](uint8_t a, uint8_t b) {
+                        return static_cast<uint8_t>(std::clamp(static_cast<int>(std::round(a + (b - a) * u)), 0, 255));
+                    };
+                    if (tr.anim_opacity) new_st.opacity = tr.start_opacity + (tr.end_opacity - tr.start_opacity) * u;
+                    if (tr.anim_bg) new_st.background = {l8(tr.start_bg.r, tr.end_bg.r), l8(tr.start_bg.g, tr.end_bg.g), l8(tr.start_bg.b, tr.end_bg.b), l8(tr.start_bg.a, tr.end_bg.a)};
+                    if (tr.anim_color) new_st.color = {l8(tr.start_color.r, tr.end_color.r), l8(tr.start_color.g, tr.end_color.g), l8(tr.start_color.b, tr.end_color.b), l8(tr.start_color.a, tr.end_color.a)};
+                    if (tr.anim_transform) {
+                        new_st.transforms.clear();
+                        new_st.translate_x = Length::px(tr.start_tx + (tr.end_tx - tr.start_tx) * u);
+                        new_st.translate_y = Length::px(tr.start_ty + (tr.end_ty - tr.start_ty) * u);
+                        new_st.scale_x = tr.start_sx + (tr.end_sx - tr.start_sx) * u;
+                        new_st.scale_y = tr.start_sy + (tr.end_sy - tr.start_sy) * u;
+                        new_st.rotate_deg = tr.start_rot + (tr.end_rot - tr.start_rot) * u;
+                    }
+                    continue;
+                }
+            }
+
+            const bool diff_op = allow_op && std::fabs(prev_st.opacity - new_st.opacity) > 1e-4f;
+            const bool diff_bg = allow_bg && !color_eq(prev_st.background, new_st.background);
+            const bool diff_fg = allow_fg && !color_eq(prev_st.color, new_st.color);
+            const bool diff_tf = allow_tf &&
+                                 (std::fabs(ptx - ntx) > 1e-3f || std::fabs(pty - nty) > 1e-3f ||
+                                  std::fabs(psx - nsx) > 1e-4f || std::fabs(psy - nsy) > 1e-4f ||
+                                  std::fabs(prot - nrot) > 1e-3f);
+
+            if (diff_op || diff_bg || diff_fg || diff_tf) {
+                ActiveTransition tr;
+                tr.elapsed = 0.0f;
+                tr.duration = new_st.transition_duration;
+                if (diff_op) {
+                    tr.anim_opacity = true;
+                    tr.start_opacity = prev_st.opacity;
+                    tr.end_opacity = new_st.opacity;
+                    new_st.opacity = prev_st.opacity;
+                }
+                if (diff_bg) {
+                    tr.anim_bg = true;
+                    tr.start_bg = prev_st.background;
+                    tr.end_bg = new_st.background;
+                    new_st.background = prev_st.background;
+                }
+                if (diff_fg) {
+                    tr.anim_color = true;
+                    tr.start_color = prev_st.color;
+                    tr.end_color = new_st.color;
+                    new_st.color = prev_st.color;
+                }
+                if (diff_tf) {
+                    tr.anim_transform = true;
+                    tr.start_tx = ptx; tr.start_ty = pty; tr.start_sx = psx; tr.start_sy = psy; tr.start_rot = prot;
+                    tr.end_tx = ntx;   tr.end_ty = nty;   tr.end_sx = nsx;   tr.end_sy = nsy;   tr.end_rot = nrot;
+                    new_st.transforms.clear();
+                    new_st.translate_x = Length::px(ptx);
+                    new_st.translate_y = Length::px(pty);
+                    new_st.scale_x = psx;
+                    new_st.scale_y = psy;
+                    new_st.rotate_deg = prot;
+                }
+                _active_transitions[node] = tr;
+            }
+        }
+    }
+
+    _animated_nodes.clear();
+    for (const auto& kv : _styles) {
+        if (!kv.second.animation_name.empty() && kv.second.animation_duration > 0.0f) {
+            _animated_nodes.push_back(kv.first);
+        }
+    }
+    _has_active_animations = !_animated_nodes.empty();
+    _doc->dirty_style = false;
+    _doc->dirty_layout = true;
+}
+
+bool Browser::tick_css_transitions(float dt_sec) {
+    if (!_doc || _active_transitions.empty()) return false;
+    bool any_changed = false;
+    bool any_transform_changed = false;
+    std::vector<Node*> finished_nodes;
+
+    for (auto it = _active_transitions.begin(); it != _active_transitions.end();) {
+        const Node* node = it->first;
+        ActiveTransition& tr = it->second;
+        auto sit = _styles.find(node);
+        if (sit == _styles.end()) {
+            it = _active_transitions.erase(it);
+            continue;
+        }
+        ComputedStyle& st = sit->second;
+        tr.elapsed += dt_sec;
+        const float raw_t = (tr.duration > 1e-5f) ? std::clamp(tr.elapsed / tr.duration, 0.0f, 1.0f) : 1.0f;
+        const float u = raw_t * raw_t * (3.0f - 2.0f * raw_t);
+        auto l8 = [u](uint8_t a, uint8_t b) {
+            return static_cast<uint8_t>(std::clamp(static_cast<int>(std::round(a + (b - a) * u)), 0, 255));
+        };
+
+        bool node_paint_changed = false;
+        bool node_color_changed = false;
+        if (tr.anim_opacity) {
+            float nop = tr.start_opacity + (tr.end_opacity - tr.start_opacity) * u;
+            if (std::fabs(nop - st.opacity) > 1e-4f || raw_t >= 1.0f) {
+                st.opacity = (raw_t >= 1.0f) ? tr.end_opacity : nop;
+                any_changed = true;
+                node_paint_changed = true;
+            }
+        }
+        if (tr.anim_bg) {
+            Color nbg = (raw_t >= 1.0f) ? tr.end_bg
+                : Color{l8(tr.start_bg.r, tr.end_bg.r), l8(tr.start_bg.g, tr.end_bg.g),
+                        l8(tr.start_bg.b, tr.end_bg.b), l8(tr.start_bg.a, tr.end_bg.a)};
+            if (!color_eq(nbg, st.background) || raw_t >= 1.0f) {
+                st.background = nbg;
+                any_changed = true;
+                node_paint_changed = true;
+            }
+        }
+        if (tr.anim_color) {
+            Color nfg = (raw_t >= 1.0f) ? tr.end_color
+                : Color{l8(tr.start_color.r, tr.end_color.r), l8(tr.start_color.g, tr.end_color.g),
+                        l8(tr.start_color.b, tr.end_color.b), l8(tr.start_color.a, tr.end_color.a)};
+            if (!color_eq(nfg, st.color) || raw_t >= 1.0f) {
+                st.color = nfg;
+                any_changed = true;
+                node_paint_changed = true;
+                node_color_changed = true;
+            }
+        }
+        if (tr.anim_transform) {
+            float ntx = (raw_t >= 1.0f) ? tr.end_tx : (tr.start_tx + (tr.end_tx - tr.start_tx) * u);
+            float nty = (raw_t >= 1.0f) ? tr.end_ty : (tr.start_ty + (tr.end_ty - tr.start_ty) * u);
+            float nsx = (raw_t >= 1.0f) ? tr.end_sx : (tr.start_sx + (tr.end_sx - tr.start_sx) * u);
+            float nsy = (raw_t >= 1.0f) ? tr.end_sy : (tr.start_sy + (tr.end_sy - tr.start_sy) * u);
+            float nrot = (raw_t >= 1.0f) ? tr.end_rot : (tr.start_rot + (tr.end_rot - tr.start_rot) * u);
+            st.transforms.clear();
+            st.translate_x = Length::px(ntx);
+            st.translate_y = Length::px(nty);
+            st.scale_x = nsx;
+            st.scale_y = nsy;
+            st.rotate_deg = nrot;
+            any_changed = true;
+            any_transform_changed = true;
+        }
+
+        // Paint-only fast path for opacity/background/color (matches Wave 19 @keyframes optimization)
+        if (node_paint_changed && !tr.anim_transform && _layout) {
+            if (LayoutBox* lbox = const_cast<LayoutBox*>(_layout->find_box(node))) {
+                lbox->style.opacity = st.opacity;
+                lbox->style.background = st.background;
+                lbox->style.color = st.color;
+                if (node_color_changed) {
+                    for (auto& run : lbox->inline_runs) run.color = st.color;
+                }
+            }
+        }
+
+        if (raw_t >= 1.0f) {
+            finished_nodes.push_back(const_cast<Node*>(node));
+            it = _active_transitions.erase(it);
+        } else {
+            ++it;
+        }
+    }
+
+    if (any_changed) {
+        if (any_transform_changed) _doc->dirty_layout = true;
+        _doc->dirty_paint = true;
+    }
+    for (Node* fn : finished_nodes) {
+        _js.dispatch_event(fn, "transitionend");
+    }
+    return any_changed;
+}
+
 void Browser::update() {
     _js.tick_timers();
     drain_async_fetches();
@@ -2287,20 +2717,8 @@ void Browser::update() {
     load_iframes();
     render_dirty_iframes();
 
-    const MediaEnv menv = media_env();
-
     if (_doc->dirty_style) {
-        sync_stylesheets();
-        _styles = compute_styles(*_doc, _author_sheets, menv);
-        _animated_nodes.clear();
-        for (const auto& kv : _styles) {
-            if (!kv.second.animation_name.empty() && kv.second.animation_duration > 0.0f) {
-                _animated_nodes.push_back(kv.first);
-            }
-        }
-        _has_active_animations = !_animated_nodes.empty();
-        _doc->dirty_style = false;
-        _doc->dirty_layout = true;
+        recompute_styles();
     }
     if (_doc->dirty_layout) {
         load_web_fonts();
@@ -2311,6 +2729,9 @@ void Browser::update() {
         clamp_scroll();
         _doc->dirty_layout = false;
         _doc->dirty_paint = true;
+        if (_find_open && !_find_query.empty()) {
+            update_find_matches(false);
+        }
         _js.notify_layout_and_scroll(_scroll_x, _scroll_y,
                                      static_cast<float>(_w) / std::max(0.1f, _zoom),
                                      std::max(1.0f, static_cast<float>(_h) - chrome_height()) / std::max(0.1f, _zoom));
@@ -2318,6 +2739,33 @@ void Browser::update() {
     if (_doc->dirty_paint) {
         // Build viewport-independent DisplayList ONCE per layout/style change (never on scroll or pinch!)
         build_display_list(_layout.get(), _dl);
+
+        // Find-in-Page translucent yellow/orange highlight rects over matched InlineRuns
+        if (_find_open && !_find_matches.empty()) {
+            for (size_t i = 0; i < _find_matches.size(); ++i) {
+                const bool is_active = (static_cast<int>(i) == _find_active);
+                Color hc = is_active ? Color::rgba(249, 115, 22, 175) : Color::rgba(250, 204, 21, 130);
+                DisplayList::fill_rect_into(_dl.cmds, _find_matches[i].rect, hc, 2.0f);
+            }
+        }
+
+        // Keyboard Accessibility: crisp focus ring around focused element
+        if (_doc->focused_node && _layout) {
+            if (const LayoutBox* fbox = _layout->find_box(_doc->focused_node)) {
+                if (!fbox->border_box.empty()) {
+                    Rect fr{fbox->border_box.x - 2.0f, fbox->border_box.y - 2.0f,
+                            fbox->border_box.w + 4.0f, fbox->border_box.h + 4.0f};
+                    DrawCmd ring;
+                    ring.op = DrawOp::BorderRect;
+                    ring.rect = fr;
+                    ring.radius = std::max(3.0f, fbox->style.border_radius + 2.0f);
+                    ring.bt = ring.br = ring.bb = ring.bl = 2.0f;
+                    ring.ct = ring.cr = ring.cb = ring.cl = Color::rgb(37, 99, 235);
+                    _dl.cmds.push_back(std::move(ring));
+                }
+            }
+        }
+
         auto snap = std::make_shared<DisplayList>(_dl);
         snap->chrome_cmds.clear();
         _page_dl_snap = std::move(snap);
@@ -2325,9 +2773,12 @@ void Browser::update() {
         _dirty_present = true;
     }
     if (_dirty_chrome) {
+        if (_devtools_open) sync_js_console();
         _dl.chrome_cmds.clear();
         if (!_headless) paint_chrome(_dl);
-        paint_select_popup(_dl);
+        _overlay_cmds.clear();
+        paint_overlays(_overlay_cmds);
+        _dl.chrome_cmds.insert(_dl.chrome_cmds.end(), _overlay_cmds.begin(), _overlay_cmds.end());
         _dirty_chrome = false;
         _dirty_present = true;
     }
@@ -2336,17 +2787,75 @@ void Browser::update() {
 void Browser::paint_chrome(DisplayList& dl) {
     auto& dst = dl.chrome_cmds;
     const float ch = chrome_height();
-    const float pad_y = (ch - 28.0f) * 0.5f;
+    const float tbh = tab_bar_height();
+    const float tlh = toolbar_height();
+    const float fbh = find_bar_height();
     DisplayList::fill_rect_into(dst, {0, 0, static_cast<float>(_w), ch}, Color::rgb(15, 23, 42));
     DisplayList::fill_rect_into(dst, {0, ch - 1.0f, static_cast<float>(_w), 1.0f}, Color::rgb(51, 65, 85));
 
-    auto draw_btn = [&](float x, const char* label, bool enabled) {
+    // 1. Compact Tab Bar Strip (shown when > 1 tab and not on ultra-small watch viewport)
+    if (tbh > 0.0f) {
+        DisplayList::fill_rect_into(dst, {0, 0, static_cast<float>(_w), tbh}, Color::rgb(11, 17, 32));
+        const int ntabs = static_cast<int>(_tabs.size());
+        const float plus_w = 26.0f;
+        const float avail_w = std::max(60.0f, static_cast<float>(_w) - plus_w - 12.0f);
+        const float tab_w = std::clamp(avail_w / std::max(1, ntabs), 64.0f, 180.0f);
+        for (int i = 0; i < ntabs; ++i) {
+            float tx = 6.0f + static_cast<float>(i) * (tab_w + 3.0f);
+            if (tx + 36.0f > static_cast<float>(_w) - plus_w - 6.0f) break;
+            const bool active = (i == _active_tab);
+            DisplayList::fill_rect_into(dst, {tx, 3.0f, tab_w, tbh - 4.0f},
+                                        active ? Color::rgb(30, 41, 59) : Color::rgb(19, 28, 46), 5.0f);
+            if (active) {
+                DisplayList::fill_rect_into(dst, {tx + 4.0f, 3.0f, std::max(0.0f, tab_w - 8.0f), 2.0f},
+                                            Color::rgb(56, 189, 248));
+            }
+            std::string label = _tabs[static_cast<size_t>(i)].title;
+            if (label.empty()) label = _tabs[static_cast<size_t>(i)].url.valid
+                ? _tabs[static_cast<size_t>(i)].url.host : "New Tab";
+            if (label.empty()) label = "New Tab";
+            DisplayList::push_clip_into(dst, {tx + 6.0f, 4.0f, std::max(0.0f, tab_w - 24.0f), tbh - 6.0f});
+            DrawCmd tt;
+            tt.op = DrawOp::Text;
+            tt.rect = {tx + 6.0f, 6.0f, std::max(0.0f, tab_w - 24.0f), tbh - 8.0f};
+            tt.text = std::move(label);
+            tt.color = active ? Color::rgb(241, 245, 249) : Color::rgb(148, 163, 184);
+            tt.font_size = 11.5f;
+            dst.push_back(std::move(tt));
+            DisplayList::pop_clip_into(dst);
+
+            // Close 'x' button on each tab
+            DrawCmd xt;
+            xt.op = DrawOp::Text;
+            xt.rect = {tx + tab_w - 16.0f, 6.0f, 14.0f, tbh - 8.0f};
+            xt.text = "x";
+            xt.color = Color::rgb(148, 163, 184);
+            xt.font_size = 11.5f;
+            xt.font_weight = 700;
+            dst.push_back(std::move(xt));
+        }
+        float px = std::min(static_cast<float>(_w) - plus_w - 4.0f,
+                            6.0f + static_cast<float>(ntabs) * (tab_w + 3.0f));
+        DisplayList::fill_rect_into(dst, {px, 3.0f, plus_w, tbh - 4.0f}, Color::rgb(30, 41, 59), 5.0f);
+        DrawCmd pt;
+        pt.op = DrawOp::Text;
+        pt.rect = {px + 8.0f, 5.0f, 14.0f, tbh - 6.0f};
+        pt.text = "+";
+        pt.color = Color::rgb(226, 232, 240);
+        pt.font_size = 14.0f;
+        pt.font_weight = 700;
+        dst.push_back(std::move(pt));
+    }
+
+    // 2. Navigation Toolbar
+    const float pad_y = tbh + (tlh - 28.0f) * 0.5f;
+    auto draw_btn = [&](float x, const char* label, bool enabled, Color fg = Color::rgb(226, 232, 240)) {
         DisplayList::fill_rect_into(dst, {x, pad_y, 28, 28}, Color::rgb(30, 41, 59), 6.0f);
         DrawCmd t;
         t.op = DrawOp::Text;
         t.rect = {x + 8, pad_y, 20, 28};
         t.text = label;
-        t.color = enabled ? Color::rgb(226, 232, 240) : Color::rgb(100, 116, 139);
+        t.color = enabled ? fg : Color::rgb(100, 116, 139);
         t.font_size = 15.0f;
         t.font_weight = 700;
         dst.push_back(std::move(t));
@@ -2358,8 +2867,15 @@ void Browser::paint_chrome(DisplayList& dl) {
 
     const bool show_zoom = std::fabs(_zoom - _base_zoom) > 0.04f;
     const float zoom_badge_w = show_zoom ? 52.0f : 0.0f;
+    const bool show_star = (_w >= 260);
+    const bool show_inline_plus = (!show_tab_bar() && !is_touch_device() && _w >= 320);
+    float right_used = 12.0f;
+    if (show_zoom) right_used += zoom_badge_w + 6.0f;
+    if (show_inline_plus) right_used += 34.0f;
+    if (show_star) right_used += 34.0f;
+
     float bar_x = 114.0f;
-    float bar_w = std::max(80.0f, static_cast<float>(_w) - bar_x - 12.0f - (show_zoom ? (zoom_badge_w + 6.0f) : 0.0f));
+    float bar_w = std::max(80.0f, static_cast<float>(_w) - bar_x - right_used);
     DisplayList::fill_rect_into(dst, {bar_x, pad_y, bar_w, 28}, Color::rgb(30, 41, 59), 6.0f);
     if (_url_focused) {
         DrawCmd b;
@@ -2382,19 +2898,90 @@ void Browser::paint_chrome(DisplayList& dl) {
     dst.push_back(std::move(ut));
     DisplayList::pop_clip_into(dst);
 
+    float rx = bar_x + bar_w + 6.0f;
+    if (show_star) {
+        bool bm = is_current_bookmarked();
+        draw_btn(rx, "*", true, bm ? Color::rgb(250, 204, 21) : Color::rgb(148, 163, 184));
+        rx += 34.0f;
+    }
+    if (show_inline_plus) {
+        draw_btn(rx, "+", true);
+        rx += 34.0f;
+    }
     if (show_zoom) {
-        float zx = bar_x + bar_w + 6.0f;
-        DisplayList::fill_rect_into(dst, {zx, pad_y, zoom_badge_w, 28}, Color::rgb(30, 41, 59), 6.0f);
+        DisplayList::fill_rect_into(dst, {rx, pad_y, zoom_badge_w, 28}, Color::rgb(30, 41, 59), 6.0f);
         char zbuf[16];
         std::snprintf(zbuf, sizeof(zbuf), "%d%%", static_cast<int>(std::round(_zoom * 100.0f)));
         DrawCmd zt;
         zt.op = DrawOp::Text;
-        zt.rect = {zx + 6, pad_y + 2, zoom_badge_w - 12, 24};
+        zt.rect = {rx + 6, pad_y + 2, zoom_badge_w - 12, 24};
         zt.text = zbuf;
         zt.color = Color::rgb(125, 211, 252);
         zt.font_size = 12.0f;
         zt.font_family = FontFamily::Mono;
         dst.push_back(std::move(zt));
+    }
+
+    // 3. Find-in-Page Bar (Ctrl+F)
+    if (fbh > 0.0f) {
+        const float fy = tbh + tlh;
+        DisplayList::fill_rect_into(dst, {0, fy, static_cast<float>(_w), fbh}, Color::rgb(20, 30, 48));
+        DisplayList::fill_rect_into(dst, {0, fy, static_cast<float>(_w), 1.0f}, Color::rgb(51, 65, 85));
+
+        float fbar_w = std::clamp(static_cast<float>(_w) - 180.0f, 100.0f, 280.0f);
+        DisplayList::fill_rect_into(dst, {10.0f, fy + 5.0f, fbar_w, 26.0f}, Color::rgb(30, 41, 59), 5.0f);
+        if (_find_focused) {
+            DrawCmd fb;
+            fb.op = DrawOp::BorderRect;
+            fb.rect = {10.0f, fy + 5.0f, fbar_w, 26.0f};
+            fb.radius = 5.0f;
+            fb.bt = fb.br = fb.bb = fb.bl = 1.5f;
+            fb.ct = fb.cr = fb.cb = fb.cl = Color::rgb(250, 204, 21);
+            dst.push_back(std::move(fb));
+        }
+        DisplayList::push_clip_into(dst, {16.0f, fy + 5.0f, fbar_w - 12.0f, 26.0f});
+        DrawCmd ft;
+        ft.op = DrawOp::Text;
+        ft.rect = {16.0f, fy + 8.0f, fbar_w - 12.0f, 22.0f};
+        ft.text = _find_query.empty() ? (_find_focused ? "|" : "Find in page...")
+                                      : (_find_focused ? (_find_query + "|") : _find_query);
+        ft.color = _find_query.empty() ? Color::rgb(100, 116, 139) : Color::rgb(241, 245, 249);
+        ft.font_size = 12.5f;
+        ft.font_family = FontFamily::Mono;
+        dst.push_back(std::move(ft));
+        DisplayList::pop_clip_into(dst);
+
+        char cnt_buf[64];
+        if (_find_matches.empty()) {
+            std::snprintf(cnt_buf, sizeof(cnt_buf), "0 / 0");
+        } else {
+            std::snprintf(cnt_buf, sizeof(cnt_buf), "%d / %zu", _find_active + 1, _find_matches.size());
+        }
+        DrawCmd ct;
+        ct.op = DrawOp::Text;
+        ct.rect = {10.0f + fbar_w + 10.0f, fy + 9.0f, 64.0f, 20.0f};
+        ct.text = cnt_buf;
+        ct.color = (!_find_query.empty() && _find_matches.empty()) ? Color::rgb(248, 113, 113)
+                                                                   : Color::rgb(203, 213, 225);
+        ct.font_size = 12.0f;
+        ct.font_family = FontFamily::Mono;
+        dst.push_back(std::move(ct));
+
+        float bx = 10.0f + fbar_w + 76.0f;
+        auto draw_fbtn = [&](float x, const char* lbl) {
+            DisplayList::fill_rect_into(dst, {x, fy + 5.0f, 24.0f, 26.0f}, Color::rgb(30, 41, 59), 5.0f);
+            DrawCmd t;
+            t.op = DrawOp::Text;
+            t.rect = {x + 7.0f, fy + 7.0f, 16.0f, 22.0f};
+            t.text = lbl;
+            t.color = Color::rgb(226, 232, 240);
+            t.font_size = 13.0f;
+            t.font_weight = 700;
+            dst.push_back(std::move(t));
+        };
+        draw_fbtn(bx, "<");
+        draw_fbtn(bx + 28.0f, ">");
+        draw_fbtn(bx + 56.0f, "x");
     }
 }
 
@@ -3068,11 +3655,10 @@ bool Browser::tick_css_animations(float dt_sec) {
     return any_changed;
 }
 
-void Browser::paint_select_popup(DisplayList& dl) {
+void Browser::paint_select_popup(std::vector<DrawCmd>& dst) const {
     Rect pr;
     std::vector<Node*> opts;
     if (!select_popup_rect(pr, opts) || opts.empty()) return;
-    auto& dst = dl.chrome_cmds;
     const float row_h = 26.0f;
     DisplayList::fill_rect_into(dst, pr, Color::white(), 6.0f);
     DrawCmd border;
@@ -3105,6 +3691,206 @@ void Browser::paint_select_popup(DisplayList& dl) {
         dst.push_back(std::move(t));
     }
     DisplayList::pop_clip_into(dst);
+}
+
+void Browser::paint_autocomplete_popup(std::vector<DrawCmd>& dst) const {
+    if (_headless || !_url_focused || _autocomplete_items.empty()) return;
+    const float tbh = tab_bar_height();
+    const float tlh = toolbar_height();
+    const float row_h = 26.0f;
+    const float px = 114.0f;
+    const float pw = std::max(160.0f, static_cast<float>(_w) - px - 52.0f);
+    const float py = tbh + tlh;
+    const float ph = static_cast<float>(_autocomplete_items.size()) * row_h + 6.0f;
+
+    DisplayList::fill_rect_into(dst, {px, py, pw, ph}, Color::rgb(15, 23, 42), 6.0f);
+    DrawCmd b;
+    b.op = DrawOp::BorderRect;
+    b.rect = {px, py, pw, ph};
+    b.radius = 6.0f;
+    b.bt = b.br = b.bb = b.bl = 1.0f;
+    b.ct = b.cr = b.cb = b.cl = Color::rgb(71, 85, 105);
+    dst.push_back(std::move(b));
+
+    DisplayList::push_clip_into(dst, {px + 2.0f, py + 2.0f, std::max(0.0f, pw - 4.0f), std::max(0.0f, ph - 4.0f)});
+    for (size_t i = 0; i < _autocomplete_items.size(); ++i) {
+        const auto& item = _autocomplete_items[i];
+        float ry = py + 3.0f + static_cast<float>(i) * row_h;
+        bool hl = (static_cast<int>(i) == _autocomplete_idx);
+        if (hl) {
+            DisplayList::fill_rect_into(dst, {px + 3.0f, ry, std::max(0.0f, pw - 6.0f), row_h},
+                                        Color::rgb(37, 99, 235), 4.0f);
+        }
+        std::string line = (item.is_bookmark ? "* " : "  ") + item.url;
+        if (!item.title.empty()) line += "  -  " + item.title;
+        DrawCmd t;
+        t.op = DrawOp::Text;
+        t.rect = {px + 8.0f, ry + 5.0f, std::max(0.0f, pw - 16.0f), row_h - 6.0f};
+        t.text = std::move(line);
+        t.color = hl ? Color::white()
+                     : (item.is_bookmark ? Color::rgb(253, 224, 71) : Color::rgb(226, 232, 240));
+        t.font_size = 12.0f;
+        t.font_family = FontFamily::Mono;
+        dst.push_back(std::move(t));
+    }
+    DisplayList::pop_clip_into(dst);
+}
+
+void Browser::paint_context_menu(std::vector<DrawCmd>& dst) const {
+    if (!_ctx_open || _ctx_items.empty()) return;
+    const float menu_w = 196.0f;
+    const float row_h = 26.0f;
+    const float menu_h = static_cast<float>(_ctx_items.size()) * row_h + 8.0f;
+    const float mx = std::clamp(_ctx_x, 4.0f, std::max(4.0f, static_cast<float>(_w) - menu_w - 4.0f));
+    const float my = std::clamp(_ctx_y, chrome_height() + 2.0f,
+                                std::max(chrome_height() + 2.0f, static_cast<float>(_h) - menu_h - 4.0f));
+
+    DisplayList::fill_rect_into(dst, {mx + 2.0f, my + 2.0f, menu_w, menu_h}, Color::rgba(0, 0, 0, 90), 6.0f);
+    DisplayList::fill_rect_into(dst, {mx, my, menu_w, menu_h}, Color::rgb(15, 23, 42), 6.0f);
+    DrawCmd border;
+    border.op = DrawOp::BorderRect;
+    border.rect = {mx, my, menu_w, menu_h};
+    border.radius = 6.0f;
+    border.bt = border.br = border.bb = border.bl = 1.0f;
+    border.ct = border.cr = border.cb = border.cl = Color::rgb(71, 85, 105);
+    dst.push_back(std::move(border));
+
+    for (size_t i = 0; i < _ctx_items.size(); ++i) {
+        const auto& item = _ctx_items[i];
+        float ry = my + 4.0f + static_cast<float>(i) * row_h;
+        bool hl = (static_cast<int>(i) == _ctx_hover) && item.enabled;
+        if (hl) {
+            DisplayList::fill_rect_into(dst, {mx + 4.0f, ry, menu_w - 8.0f, row_h},
+                                        Color::rgb(37, 99, 235), 4.0f);
+        }
+        DrawCmd t;
+        t.op = DrawOp::Text;
+        t.rect = {mx + 12.0f, ry + 5.0f, menu_w - 24.0f, row_h - 6.0f};
+        t.text = item.label;
+        t.color = !item.enabled ? Color::rgb(100, 116, 139)
+                                : (hl ? Color::white() : Color::rgb(226, 232, 240));
+        t.font_size = 12.5f;
+        dst.push_back(std::move(t));
+    }
+}
+
+void Browser::paint_devtools_drawer(std::vector<DrawCmd>& dst) const {
+    if (!_devtools_open) return;
+    const float dh = std::clamp(static_cast<float>(_h) * 0.28f, 120.0f, 220.0f);
+    const float dy = std::max(chrome_height(), static_cast<float>(_h) - dh);
+    const float dw = static_cast<float>(_w);
+
+    DisplayList::fill_rect_into(dst, {0.0f, dy, dw, dh}, Color::rgba(15, 23, 42, 246));
+    DisplayList::fill_rect_into(dst, {0.0f, dy, dw, 2.0f}, Color::rgb(56, 189, 248));
+    DisplayList::fill_rect_into(dst, {0.0f, dy + 2.0f, dw, 24.0f}, Color::rgb(30, 41, 59));
+
+    char hdr[256];
+    std::snprintf(hdr, sizeof(hdr), "DevTools | DOM:%zu | Boxes:%zu | Load:%lldms | Zoom:%d%% | %s",
+                  dom_node_count(), layout_box_count(), static_cast<long long>(_last_load_ms),
+                  static_cast<int>(std::round(_zoom * 100.0f)),
+                  _current_url.valid ? _current_url.str().c_str() : "about:blank");
+
+    DisplayList::push_clip_into(dst, {8.0f, dy + 4.0f, std::max(0.0f, dw - 38.0f), 20.0f});
+    DrawCmd ht;
+    ht.op = DrawOp::Text;
+    ht.rect = {8.0f, dy + 6.0f, std::max(0.0f, dw - 38.0f), 18.0f};
+    ht.text = hdr;
+    ht.color = Color::rgb(125, 211, 252);
+    ht.font_size = 11.5f;
+    ht.font_family = FontFamily::Mono;
+    dst.push_back(std::move(ht));
+    DisplayList::pop_clip_into(dst);
+
+    // Close [x] button on right of DevTools header
+    DisplayList::fill_rect_into(dst, {dw - 26.0f, dy + 4.0f, 20.0f, 20.0f}, Color::rgb(51, 65, 85), 4.0f);
+    DrawCmd xt;
+    xt.op = DrawOp::Text;
+    xt.rect = {dw - 20.0f, dy + 6.0f, 12.0f, 16.0f};
+    xt.text = "x";
+    xt.color = Color::rgb(241, 245, 249);
+    xt.font_size = 12.0f;
+    xt.font_weight = 700;
+    dst.push_back(std::move(xt));
+
+    // Element inspector summary line
+    float iy = dy + 30.0f;
+    DisplayList::fill_rect_into(dst, {0.0f, iy - 2.0f, dw, 22.0f}, Color::rgb(20, 30, 48));
+    DisplayList::push_clip_into(dst, {8.0f, iy, std::max(0.0f, dw - 16.0f), 18.0f});
+    DrawCmd it;
+    it.op = DrawOp::Text;
+    it.rect = {8.0f, iy, std::max(0.0f, dw - 16.0f), 18.0f};
+    it.text = "Inspect: " + inspector_summary();
+    it.color = Color::rgb(253, 224, 71);
+    it.font_size = 11.5f;
+    it.font_family = FontFamily::Mono;
+    dst.push_back(std::move(it));
+    DisplayList::pop_clip_into(dst);
+
+    // Console log messages
+    float cy = iy + 24.0f;
+    const float line_h = 16.0f;
+    int max_lines = std::max(1, static_cast<int>((dy + dh - cy - 4.0f) / line_h));
+    size_t start_idx = (_console_logs.size() > static_cast<size_t>(max_lines))
+                           ? (_console_logs.size() - static_cast<size_t>(max_lines)) : 0;
+    DisplayList::push_clip_into(dst, {8.0f, cy, std::max(0.0f, dw - 16.0f), std::max(0.0f, dy + dh - cy - 4.0f)});
+    for (size_t i = start_idx; i < _console_logs.size(); ++i) {
+        DrawCmd lt;
+        lt.op = DrawOp::Text;
+        lt.rect = {8.0f, cy, std::max(0.0f, dw - 16.0f), line_h};
+        lt.text = _console_logs[i];
+        bool is_err = ascii_istarts_with(_console_logs[i], "[error]");
+        bool is_warn = ascii_istarts_with(_console_logs[i], "[warn]");
+        lt.color = is_err ? Color::rgb(248, 113, 113)
+                          : (is_warn ? Color::rgb(251, 191, 36) : Color::rgb(203, 213, 225));
+        lt.font_size = 11.5f;
+        lt.font_family = FontFamily::Mono;
+        dst.push_back(std::move(lt));
+        cy += line_h;
+    }
+    DisplayList::pop_clip_into(dst);
+}
+
+void Browser::paint_status_banner(std::vector<DrawCmd>& dst) const {
+    if (_banner_text.empty()) return;
+    const float bh = 28.0f;
+    const float bw = std::clamp(static_cast<float>(_banner_text.size()) * 7.6f + 24.0f, 140.0f,
+                                std::max(140.0f, static_cast<float>(_w) - 24.0f));
+    float by = static_cast<float>(_h) - bh - 10.0f;
+    if (_devtools_open) {
+        const float dh = std::clamp(static_cast<float>(_h) * 0.28f, 120.0f, 220.0f);
+        by = std::max(chrome_height() + 4.0f, static_cast<float>(_h) - dh - bh - 8.0f);
+    }
+    DisplayList::fill_rect_into(dst, {10.0f, by, bw, bh}, Color::rgba(15, 23, 42, 238), 6.0f);
+    DrawCmd b;
+    b.op = DrawOp::BorderRect;
+    b.rect = {10.0f, by, bw, bh};
+    b.radius = 6.0f;
+    b.bt = b.br = b.bb = b.bl = 1.0f;
+    b.ct = b.cr = b.cb = b.cl = Color::rgb(56, 189, 248);
+    dst.push_back(std::move(b));
+
+    DisplayList::push_clip_into(dst, {18.0f, by + 4.0f, bw - 16.0f, bh - 8.0f});
+    DrawCmd t;
+    t.op = DrawOp::Text;
+    t.rect = {18.0f, by + 6.0f, bw - 16.0f, bh - 8.0f};
+    t.text = _banner_text;
+    t.color = Color::rgb(226, 232, 240);
+    t.font_size = 12.0f;
+    t.font_family = FontFamily::Mono;
+    dst.push_back(std::move(t));
+    DisplayList::pop_clip_into(dst);
+}
+
+void Browser::paint_overlays(std::vector<DrawCmd>& dst) const {
+    paint_select_popup(dst);
+    paint_autocomplete_popup(dst);
+    paint_devtools_drawer(dst);
+    paint_status_banner(dst);
+    paint_context_menu(dst);
+}
+
+void Browser::copy_overlay_cmds(std::vector<DrawCmd>& out) const {
+    out = _overlay_cmds;
 }
 
 namespace {
@@ -3286,10 +4072,19 @@ DomKeyboardEvent Browser::make_keyboard_event(const InputEvent& ev) const {
         case KeyCode::Home:      ke.key = "Home";      ke.code = "Home";      ke.key_code = 36; break;
         case KeyCode::End:       ke.key = "End";       ke.code = "End";       ke.key_code = 35; break;
         case KeyCode::F5:        ke.key = "F5";        ke.code = "F5";        ke.key_code = 116; break;
+        case KeyCode::F11:       ke.key = "F11";       ke.code = "F11";       ke.key_code = 122; break;
+        case KeyCode::F12:       ke.key = "F12";       ke.code = "F12";       ke.key_code = 123; break;
         case KeyCode::CharA:     ke.key = ev.shift ? "A" : "a"; ke.code = "KeyA"; ke.key_code = 65; break;
         case KeyCode::CharC:     ke.key = ev.shift ? "C" : "c"; ke.code = "KeyC"; ke.key_code = 67; break;
+        case KeyCode::CharD:     ke.key = ev.shift ? "D" : "d"; ke.code = "KeyD"; ke.key_code = 68; break;
+        case KeyCode::CharF:     ke.key = ev.shift ? "F" : "f"; ke.code = "KeyF"; ke.key_code = 70; break;
+        case KeyCode::CharI:     ke.key = ev.shift ? "I" : "i"; ke.code = "KeyI"; ke.key_code = 73; break;
         case KeyCode::CharL:     ke.key = ev.shift ? "L" : "l"; ke.code = "KeyL"; ke.key_code = 76; break;
+        case KeyCode::CharR:     ke.key = ev.shift ? "R" : "r"; ke.code = "KeyR"; ke.key_code = 82; break;
+        case KeyCode::CharS:     ke.key = ev.shift ? "S" : "s"; ke.code = "KeyS"; ke.key_code = 83; break;
+        case KeyCode::CharT:     ke.key = ev.shift ? "T" : "t"; ke.code = "KeyT"; ke.key_code = 84; break;
         case KeyCode::CharV:     ke.key = ev.shift ? "V" : "v"; ke.code = "KeyV"; ke.key_code = 86; break;
+        case KeyCode::CharW:     ke.key = ev.shift ? "W" : "w"; ke.code = "KeyW"; ke.key_code = 87; break;
         case KeyCode::CharX:     ke.key = ev.shift ? "X" : "x"; ke.code = "KeyX"; ke.key_code = 88; break;
         case KeyCode::Plus:      ke.key = "+"; ke.code = "Equal";  ke.key_code = 187; break;
         case KeyCode::Minus:     ke.key = "-"; ke.code = "Minus";  ke.key_code = 189; break;
@@ -3401,6 +4196,25 @@ void Browser::position_caret_at(Node* node, float doc_x, float doc_y) {
 void Browser::update_hover(int mx, int my, const InputEvent* src_ev) {
     _last_mouse_x = mx;
     _last_mouse_y = my;
+    if (_ctx_open && !_ctx_items.empty()) {
+        const float menu_w = 196.0f;
+        const float row_h = 26.0f;
+        const float menu_h = static_cast<float>(_ctx_items.size()) * row_h + 8.0f;
+        const float rx = std::clamp(_ctx_x, 4.0f, std::max(4.0f, static_cast<float>(_w) - menu_w - 4.0f));
+        const float ry = std::clamp(_ctx_y, chrome_height() + 2.0f,
+                                    std::max(chrome_height() + 2.0f, static_cast<float>(_h) - menu_h - 4.0f));
+        Rect mr{rx, ry, menu_w, menu_h};
+        int nh = -1;
+        if (mr.contains(static_cast<float>(mx), static_cast<float>(my))) {
+            nh = std::clamp(static_cast<int>((static_cast<float>(my) - ry - 4.0f) / row_h),
+                            0, static_cast<int>(_ctx_items.size()) - 1);
+        }
+        if (nh != _ctx_hover) {
+            _ctx_hover = nh;
+            _dirty_chrome = true;
+        }
+        return;
+    }
     if (_open_select) {
         Rect pr;
         std::vector<Node*> opts;
@@ -3446,6 +4260,7 @@ void Browser::update_hover(int mx, int my, const InputEvent* src_ev) {
         _hovered_node = hit;
         for (Node* p = _hovered_node; p; p = p->parent) p->hovered = true;
         if (_has_hover_rules) _doc->dirty_style = true;
+        if (_devtools_open) _dirty_chrome = true;
 
         if (hit) {
             auto pe_in = make_pointer_event(static_cast<float>(mx), static_cast<float>(my), dx, dy,
@@ -3491,8 +4306,69 @@ void Browser::update_hover(int mx, int my, const InputEvent* src_ev) {
 void Browser::handle_mouse_down(const InputEvent& ev) {
     _last_mouse_x = ev.x;
     _last_mouse_y = ev.y;
-    const uint32_t bit = (ev.button == 0) ? 1u : (ev.button == 1 ? 2u : 4u);
+    const uint32_t bit = (ev.button == 0) ? 1u : (ev.button == 2 ? 2u : 4u);
     _pointer_buttons = ev.buttons_mask ? ev.buttons_mask : (_pointer_buttons | bit);
+
+    // 0. Check open floating Context Menu first
+    if (_ctx_open) {
+        const float menu_w = 196.0f;
+        const float row_h = 26.0f;
+        const float menu_h = static_cast<float>(_ctx_items.size()) * row_h + 8.0f;
+        const float rx = std::clamp(_ctx_x, 4.0f, std::max(4.0f, static_cast<float>(_w) - menu_w - 4.0f));
+        const float ry = std::clamp(_ctx_y, chrome_height() + 2.0f,
+                                    std::max(chrome_height() + 2.0f, static_cast<float>(_h) - menu_h - 4.0f));
+        Rect mr{rx, ry, menu_w, menu_h};
+        if (ev.button == 0 && mr.contains(static_cast<float>(ev.x), static_cast<float>(ev.y)) && !_ctx_items.empty()) {
+            int idx = std::clamp(static_cast<int>((static_cast<float>(ev.y) - ry - 4.0f) / row_h),
+                                 0, static_cast<int>(_ctx_items.size()) - 1);
+            ContextAction act = _ctx_items[static_cast<size_t>(idx)].action;
+            bool en = _ctx_items[static_cast<size_t>(idx)].enabled;
+            close_context_menu();
+            if (en) execute_context_action(act);
+            _mousedown_node = nullptr;
+            return;
+        }
+        close_context_menu();
+        if (ev.button == 0) {
+            _mousedown_node = nullptr;
+            return;
+        }
+    }
+
+    // 0b. Check DevTools drawer close button / intercept clicks inside drawer
+    if (_devtools_open) {
+        const float dh = std::clamp(static_cast<float>(_h) * 0.28f, 120.0f, 220.0f);
+        const float dy = std::max(chrome_height(), static_cast<float>(_h) - dh);
+        if (static_cast<float>(ev.y) >= dy) {
+            if (ev.button == 0 && ev.x >= _w - 28 && ev.y <= static_cast<int>(dy + 26.0f)) {
+                set_devtools_open(false);
+            }
+            _mousedown_node = nullptr;
+            return;
+        }
+    }
+
+    // 0c. Check URL autocomplete suggestion dropdown
+    if (!_headless && _url_focused && !_autocomplete_items.empty()) {
+        const float py = tab_bar_height() + toolbar_height();
+        const float px = 114.0f;
+        const float pw = std::max(160.0f, static_cast<float>(_w) - px - 52.0f);
+        const float row_h = 26.0f;
+        const float ph = static_cast<float>(_autocomplete_items.size()) * row_h + 6.0f;
+        Rect ar{px, py, pw, ph};
+        if (ev.button == 0 && ar.contains(static_cast<float>(ev.x), static_cast<float>(ev.y))) {
+            int idx = std::clamp(static_cast<int>((static_cast<float>(ev.y) - py - 3.0f) / row_h),
+                                 0, static_cast<int>(_autocomplete_items.size()) - 1);
+            std::string chosen = _autocomplete_items[static_cast<size_t>(idx)].url;
+            _url_focused = false;
+            _autocomplete_items.clear();
+            _autocomplete_idx = -1;
+            _dirty_chrome = true;
+            navigate(chosen, true);
+            _mousedown_node = nullptr;
+            return;
+        }
+    }
 
     // 1. Check open <select> dropdown popup first
     if (_open_select) {
@@ -3521,20 +4397,104 @@ void Browser::handle_mouse_down(const InputEvent& ev) {
         _dirty_chrome = true;
     }
 
-    // 2. Check browser chrome
+    // 2. Check browser chrome (Tab Bar, Toolbar, Find Bar)
     const float ch = chrome_height();
     if (!_headless && static_cast<float>(ev.y) < ch) {
+        const float tbh = tab_bar_height();
+        const float tlh = toolbar_height();
+        // 2a. Tab bar hit test
+        if (tbh > 0.0f && static_cast<float>(ev.y) < tbh) {
+            if (ev.button == 0 || ev.button == 1) {
+                const int ntabs = static_cast<int>(_tabs.size());
+                const float plus_w = 26.0f;
+                const float avail_w = std::max(60.0f, static_cast<float>(_w) - plus_w - 12.0f);
+                const float tab_w = std::clamp(avail_w / std::max(1, ntabs), 64.0f, 180.0f);
+                for (int i = 0; i < ntabs; ++i) {
+                    float tx = 6.0f + static_cast<float>(i) * (tab_w + 3.0f);
+                    if (ev.x >= static_cast<int>(tx) && ev.x < static_cast<int>(tx + tab_w)) {
+                        if (ev.button == 1 || ev.x >= static_cast<int>(tx + tab_w - 18.0f)) {
+                            close_tab(i);
+                        } else {
+                            switch_tab(i);
+                        }
+                        return;
+                    }
+                }
+                float px = std::min(static_cast<float>(_w) - plus_w - 4.0f,
+                                    6.0f + static_cast<float>(ntabs) * (tab_w + 3.0f));
+                if (ev.button == 0 && ev.x >= static_cast<int>(px) && ev.x <= static_cast<int>(px + plus_w)) {
+                    new_tab("about:home", true);
+                }
+            }
+            return;
+        }
+        // 2b. Find bar hit test
+        if (_find_open && static_cast<float>(ev.y) >= tbh + tlh) {
+            if (ev.button == 0) {
+                float fbar_w = std::clamp(static_cast<float>(_w) - 180.0f, 100.0f, 280.0f);
+                float bx = 10.0f + fbar_w + 76.0f;
+                if (ev.x >= 10 && ev.x < static_cast<int>(10.0f + fbar_w)) {
+                    _find_focused = true;
+                    _url_focused = false;
+                    _dirty_chrome = true;
+                } else if (ev.x >= static_cast<int>(bx) && ev.x < static_cast<int>(bx + 24.0f)) {
+                    find_next(true);
+                } else if (ev.x >= static_cast<int>(bx + 28.0f) && ev.x < static_cast<int>(bx + 52.0f)) {
+                    find_next(false);
+                } else if (ev.x >= static_cast<int>(bx + 56.0f) && ev.x < static_cast<int>(bx + 80.0f)) {
+                    close_find();
+                }
+            }
+            return;
+        }
+        // 2c. Main toolbar hit test
         if (ev.button == 0) {
             focus_node(nullptr);
-            if (ev.x >= 8 && ev.x < 36) { _url_focused = false; _dirty_chrome = true; go_back(); return; }
-            if (ev.x >= 42 && ev.x < 70) { _url_focused = false; _dirty_chrome = true; go_forward(); return; }
-            if (ev.x >= 76 && ev.x < 104) { _url_focused = false; _dirty_chrome = true; reload(); return; }
-            if (std::fabs(_zoom - _base_zoom) > 0.04f && ev.x >= _w - 64) { reset_zoom(true); return; }
-            if (ev.x >= 114) { _url_focused = true; _dirty_chrome = true; return; }
+            _find_focused = false;
+            if (ev.x >= 8 && ev.x < 36) { _url_focused = false; _autocomplete_items.clear(); _dirty_chrome = true; go_back(); return; }
+            if (ev.x >= 42 && ev.x < 70) { _url_focused = false; _autocomplete_items.clear(); _dirty_chrome = true; go_forward(); return; }
+            if (ev.x >= 76 && ev.x < 104) { _url_focused = false; _autocomplete_items.clear(); _dirty_chrome = true; reload(); return; }
+
+            const bool show_zoom = std::fabs(_zoom - _base_zoom) > 0.04f;
+            const float zoom_badge_w = show_zoom ? 52.0f : 0.0f;
+            const bool show_star = (_w >= 260);
+            const bool show_inline_plus = (!show_tab_bar() && !is_touch_device() && _w >= 320);
+            float right_used = 12.0f;
+            if (show_zoom) right_used += zoom_badge_w + 6.0f;
+            if (show_inline_plus) right_used += 34.0f;
+            if (show_star) right_used += 34.0f;
+            float bar_x = 114.0f;
+            float bar_w = std::max(80.0f, static_cast<float>(_w) - bar_x - right_used);
+            float rx = bar_x + bar_w + 6.0f;
+            if (show_star) {
+                if (ev.x >= static_cast<int>(rx) && ev.x < static_cast<int>(rx + 28.0f)) {
+                    toggle_bookmark();
+                    return;
+                }
+                rx += 34.0f;
+            }
+            if (show_inline_plus) {
+                if (ev.x >= static_cast<int>(rx) && ev.x < static_cast<int>(rx + 28.0f)) {
+                    new_tab("about:home", true);
+                    return;
+                }
+                rx += 34.0f;
+            }
+            if (show_zoom && ev.x >= static_cast<int>(rx)) {
+                reset_zoom(true);
+                return;
+            }
+            if (ev.x >= 114) {
+                _url_focused = true;
+                update_autocomplete();
+                _dirty_chrome = true;
+                return;
+            }
         }
         return;
     }
-    if (_url_focused) { _url_focused = false; _dirty_chrome = true; }
+    if (_url_focused) { _url_focused = false; _autocomplete_items.clear(); _autocomplete_idx = -1; _dirty_chrome = true; }
+    if (_find_focused) { _find_focused = false; _dirty_chrome = true; }
     if (!_layout || !_doc) return;
 
     float dx = 0.0f, dy = 0.0f;
@@ -3601,7 +4561,7 @@ void Browser::handle_mouse_down(const InputEvent& ev) {
 void Browser::handle_mouse_up(const InputEvent& ev) {
     _last_mouse_x = ev.x;
     _last_mouse_y = ev.y;
-    const uint32_t bit = (ev.button == 0) ? 1u : (ev.button == 1 ? 2u : 4u);
+    const uint32_t bit = (ev.button == 0) ? 1u : (ev.button == 2 ? 2u : 4u);
     _pointer_buttons = ev.buttons_mask ? ev.buttons_mask : (_pointer_buttons & ~bit);
     clear_active_state();
 
@@ -3639,10 +4599,28 @@ void Browser::handle_mouse_up(const InputEvent& ev) {
         Node* click_target = (hit == down_node) ? hit : common_ancestor(down_node, hit);
         if (click_target) activate_element(click_target, ev, dx, dy);
     } else if (ev.button == 1 && hit) {
-        auto pe = make_pointer_event(static_cast<float>(ev.x), static_cast<float>(ev.y), dx, dy,
-                                     2, _pointer_buttons, 1, "mouse",
-                                     ev.ctrl, ev.shift, ev.alt, ev.meta, 1, nullptr);
-        _js.dispatch_mouse_event(hit, "contextmenu", pe);
+        // Middle-click (button == 1): open link in a new background tab
+        for (Node* cur = hit; cur; cur = cur->parent) {
+            if (cur->is_element() && cur->tag == "a" && cur->has_attr("href")) {
+                Url next = Url::resolve(_current_url, cur->attr("href"));
+                if (next.valid && is_url_allowed_from(_current_url, next)) {
+                    new_tab(next.str(), false);
+                }
+                break;
+            }
+        }
+    } else if (ev.button == 2 && static_cast<float>(ev.y) >= chrome_height()) {
+        // Right-click (button == 2): fire W3C contextmenu event, then open floating menu unless prevented
+        bool allow_menu = true;
+        if (hit) {
+            auto pe = make_pointer_event(static_cast<float>(ev.x), static_cast<float>(ev.y), dx, dy,
+                                         2, _pointer_buttons, 1, "mouse",
+                                         ev.ctrl, ev.shift, ev.alt, ev.meta, 1, nullptr);
+            allow_menu = _js.dispatch_mouse_event(hit, "contextmenu", pe);
+        }
+        if (allow_menu) {
+            open_context_menu(ev.x, ev.y, hit);
+        }
     }
 }
 
@@ -3808,6 +4786,12 @@ void Browser::activate_element(Node* hit, const InputEvent& ev, float dx, float 
         if (cur->tag == "a" && cur->has_attr("href")) {
             Url next = Url::resolve(_current_url, cur->attr("href"));
             if (next.valid) {
+                if (cur->has_attr("download")) {
+                    if (is_url_allowed_from(_current_url, next)) {
+                        start_download(next, cur->attr("download"));
+                    }
+                    return;
+                }
                 _pending_nav = {};
                 _pending_nav.kind = PendingNavigation::Kind::Get;
                 _pending_nav.url = std::move(next);
@@ -3820,17 +4804,37 @@ void Browser::activate_element(Node* hit, const InputEvent& ev, float dx, float 
 
 void Browser::cycle_focus(bool backwards) {
     if (!_doc || !_doc->root) return;
-    std::vector<Node*> focusables;
+    struct FocusCand {
+        Node* node = nullptr;
+        int tabindex = 0; // >0 sorted first ascending, 0 follows in DOM order
+    };
+    std::vector<FocusCand> positive;
+    std::vector<FocusCand> regular;
     std::function<void(Node*)> walk = [&](Node* n) {
         if (!n) return;
         if (n->is_element()) {
             auto sit = _styles.find(n);
             if (sit != _styles.end() && sit->second.display == Display::None) return;
-            if (is_tab_focusable(n, _styles)) focusables.push_back(n);
+            if (is_tab_focusable(n, _styles)) {
+                int ti = 0;
+                if (n->has_attr("tabindex")) {
+                    float fv = 0.0f;
+                    if (parse_float(n->attr("tabindex"), fv)) ti = static_cast<int>(fv);
+                }
+                if (ti > 0) positive.push_back({n, ti});
+                else regular.push_back({n, 0});
+            }
         }
         for (const auto& ch : n->children) walk(ch.get());
     };
     walk(_doc->root.get());
+    std::stable_sort(positive.begin(), positive.end(),
+                     [](const FocusCand& a, const FocusCand& b) { return a.tabindex < b.tabindex; });
+
+    std::vector<Node*> focusables;
+    focusables.reserve(positive.size() + regular.size());
+    for (const auto& c : positive) focusables.push_back(c.node);
+    for (const auto& c : regular) focusables.push_back(c.node);
     if (focusables.empty()) return;
 
     Node* cur = _doc->focused_node;
@@ -3843,7 +4847,20 @@ void Browser::cycle_focus(bool backwards) {
         if (backwards) next_idx = (pos == 0) ? (focusables.size() - 1) : (pos - 1);
         else next_idx = (pos + 1) % focusables.size();
     }
-    focus_node(focusables[next_idx]);
+    Node* chosen = focusables[next_idx];
+    focus_node(chosen);
+    if (_doc) _doc->dirty_paint = true;
+    // Scroll newly focused element into view if off-screen
+    if (chosen && _layout) {
+        if (const LayoutBox* box = _layout->find_box(chosen)) {
+            const float vis_h = std::max(1.0f, (static_cast<float>(_h) - chrome_height()) / std::max(0.1f, _zoom));
+            if (box->border_box.y < _scroll_y) {
+                set_scroll_y(std::max(0.0f, box->border_box.y - 24.0f));
+            } else if (box->border_box.y + box->border_box.h > _scroll_y + vis_h) {
+                set_scroll_y(std::max(0.0f, box->border_box.y + box->border_box.h - vis_h + 24.0f));
+            }
+        }
+    }
 }
 
 void Browser::reset_form(Node* form) {
@@ -3992,8 +5009,13 @@ bool Browser::flush_pending_navigation() {
 
 void Browser::handle_text_input(const InputEvent& ev) {
     if (ev.text.empty()) return;
+    if (_find_focused) {
+        set_find_query(_find_query + ev.text);
+        return;
+    }
     if (_url_focused) {
         _url_input += ev.text;
+        update_autocomplete();
         _dirty_chrome = true;
         return;
     }
@@ -4025,42 +5047,113 @@ void Browser::handle_text_input(const InputEvent& ev) {
 void Browser::handle_key_event(const InputEvent& ev, bool is_down) {
     // Browser-level shortcuts always handled first on KeyDown
     if (is_down) {
+        if (ev.key == KeyCode::Escape && _ctx_open) {
+            close_context_menu();
+            return;
+        }
+        if (ev.key == KeyCode::F12 || (ev.ctrl && ev.shift && ev.key == KeyCode::CharI)) {
+            toggle_devtools();
+            return;
+        }
+        if (ev.ctrl && ev.key == KeyCode::CharT) {
+            new_tab("about:home", true);
+            return;
+        }
+        if (ev.ctrl && ev.key == KeyCode::CharW) {
+            close_tab(_active_tab);
+            return;
+        }
+        if (ev.ctrl && ev.key == KeyCode::Tab) {
+            cycle_tab(ev.shift);
+            return;
+        }
+        if (ev.ctrl && ev.key == KeyCode::CharF) {
+            open_find();
+            return;
+        }
+        if (ev.ctrl && ev.key == KeyCode::CharD) {
+            toggle_bookmark();
+            return;
+        }
         if (ev.ctrl && ev.key == KeyCode::CharL) {
             _url_focused = true;
+            _find_focused = false;
+            update_autocomplete();
             _dirty_chrome = true;
             return;
         }
         if (ev.ctrl && ev.key == KeyCode::Plus) { set_zoom(_zoom * 1.2f, true); return; }
         if (ev.ctrl && ev.key == KeyCode::Minus) { set_zoom(_zoom / 1.2f, true); return; }
         if (ev.ctrl && ev.key == KeyCode::Zero) { reset_zoom(true); return; }
-        if (ev.key == KeyCode::F5) { reload(); return; }
+        if (ev.key == KeyCode::F5 || (ev.ctrl && ev.key == KeyCode::CharR)) { reload(); return; }
         if (ev.alt && ev.key == KeyCode::Left) { go_back(); return; }
         if (ev.alt && ev.key == KeyCode::Right) { go_forward(); return; }
+
+        if (_find_focused) {
+            if (ev.key == KeyCode::Escape) {
+                close_find();
+            } else if (ev.key == KeyCode::Return) {
+                find_next(ev.shift);
+            } else if (ev.key == KeyCode::Backspace && !_find_query.empty()) {
+                std::string q = _find_query;
+                q.resize(utf8_prev_char(q, q.size()));
+                set_find_query(q);
+            } else if (ev.ctrl && ev.key == KeyCode::CharC) {
+                PlatformWindow::set_clipboard_text(_find_query);
+            } else if (ev.ctrl && ev.key == KeyCode::CharV) {
+                set_find_query(_find_query + PlatformWindow::get_clipboard_text());
+            } else if (ev.ctrl && ev.key == KeyCode::CharA) {
+                set_find_query("");
+            }
+            return;
+        }
 
         if (_url_focused) {
             if (ev.ctrl && ev.key == KeyCode::CharC) {
                 PlatformWindow::set_clipboard_text(_url_input);
             } else if (ev.ctrl && ev.key == KeyCode::CharV) {
                 _url_input += PlatformWindow::get_clipboard_text();
+                update_autocomplete();
                 _dirty_chrome = true;
             } else if (ev.ctrl && ev.key == KeyCode::CharA) {
                 _url_input.clear();
+                update_autocomplete();
+                _dirty_chrome = true;
+            } else if (ev.key == KeyCode::Down && !_autocomplete_items.empty()) {
+                _autocomplete_idx = (_autocomplete_idx + 1) % static_cast<int>(_autocomplete_items.size());
+                _dirty_chrome = true;
+            } else if (ev.key == KeyCode::Up && !_autocomplete_items.empty()) {
+                _autocomplete_idx = (_autocomplete_idx <= 0)
+                    ? static_cast<int>(_autocomplete_items.size()) - 1 : (_autocomplete_idx - 1);
                 _dirty_chrome = true;
             } else if (ev.key == KeyCode::Backspace && !_url_input.empty()) {
                 _url_input.resize(utf8_prev_char(_url_input, _url_input.size()));
+                update_autocomplete();
                 _dirty_chrome = true;
             } else if (ev.key == KeyCode::Return) {
+                std::string target_url = _url_input;
+                if (_autocomplete_idx >= 0 && _autocomplete_idx < static_cast<int>(_autocomplete_items.size())) {
+                    target_url = _autocomplete_items[static_cast<size_t>(_autocomplete_idx)].url;
+                }
                 _url_focused = false;
+                _autocomplete_items.clear();
+                _autocomplete_idx = -1;
                 _dirty_chrome = true;
-                navigate(_url_input, true);
+                navigate(target_url, true);
             } else if (ev.key == KeyCode::Escape) {
                 _url_focused = false;
+                _autocomplete_items.clear();
+                _autocomplete_idx = -1;
                 _url_input = _current_url.str();
                 _dirty_chrome = true;
             }
             return;
         }
-    } else if (_url_focused) {
+        if (ev.key == KeyCode::Escape && _find_open) {
+            close_find();
+            return;
+        }
+    } else if (_url_focused || _find_focused) {
         return;
     }
 
@@ -4298,7 +5391,15 @@ void Browser::handle_key_event(const InputEvent& ev, bool is_down) {
         }
     }
 
-    // 4. Default page scrolling when no text field captured the key
+    // 4. Page-level Ctrl+C (copies focused/hovered text or current URL) & default page scrolling
+    if (ev.ctrl && ev.key == KeyCode::CharC) {
+        std::string txt;
+        if (foc) txt = trim(foc->text_content());
+        if (txt.empty() && _hovered_node) txt = trim(_hovered_node->text_content());
+        if (txt.empty() && _current_url.valid) txt = _current_url.str();
+        if (!txt.empty()) PlatformWindow::set_clipboard_text(txt);
+        return;
+    }
     const float step = 72.0f / std::max(0.25f, _zoom);
     if (ev.key == KeyCode::Down) scroll_by(step, true);
     else if (ev.key == KeyCode::Up) scroll_by(-step, true);
@@ -4583,6 +5684,801 @@ void Browser::sync_scroll_from_compositor(float sx, float sy, float zoom) {
 void Browser::copy_page_display_list(DisplayList& out) const {
     out = _dl;
     out.chrome_cmds.clear();
+}
+
+// ---------------------------------------------------------------------------
+// Multi-Tab UI
+// ---------------------------------------------------------------------------
+
+void Browser::save_active_tab_state() {
+    if (_tabs.empty()) {
+        _tabs.push_back(TabState{});
+        _active_tab = 0;
+    }
+    _active_tab = std::clamp(_active_tab, 0, static_cast<int>(_tabs.size()) - 1);
+    TabState& t = _tabs[static_cast<size_t>(_active_tab)];
+    t.url = _current_url;
+    t.title = (_doc && !_doc->title.empty()) ? _doc->title
+              : (_current_url.valid ? (_current_url.host.empty() ? _current_url.str() : _current_url.host) : "New Tab");
+    t.html_cache = _active_html_source;
+    t.history = _history;
+    t.history_idx = _history_idx;
+    t.scroll_x = _scroll_x;
+    t.scroll_y = _scroll_y;
+    t.zoom = _zoom;
+}
+
+void Browser::sync_active_tab_meta() {
+    if (_tabs.empty()) {
+        _tabs.push_back(TabState{});
+        _active_tab = 0;
+    }
+    _active_tab = std::clamp(_active_tab, 0, static_cast<int>(_tabs.size()) - 1);
+    TabState& t = _tabs[static_cast<size_t>(_active_tab)];
+    t.url = _current_url;
+    t.title = (_doc && !_doc->title.empty()) ? _doc->title
+              : (_current_url.valid ? (_current_url.host.empty() ? _current_url.str() : _current_url.host) : "New Tab");
+    t.html_cache = _active_html_source;
+    t.history = _history;
+    t.history_idx = _history_idx;
+}
+
+int Browser::new_tab(std::string_view url, bool switch_to) {
+    save_active_tab_state();
+    const bool had_bar = show_tab_bar();
+    std::string target = trim(url);
+    if (target.empty()) target = "about:home";
+    Url u = Url::parse(target);
+    if (!u.valid) u = Url::parse("about:home");
+
+    TabState nt;
+    nt.url = u;
+    nt.title = u.host.empty() ? u.str() : u.host;
+    nt.history.push_back(u);
+    nt.history_idx = 0;
+    nt.zoom = _base_zoom;
+    _tabs.push_back(std::move(nt));
+    const int new_idx = static_cast<int>(_tabs.size()) - 1;
+
+    if (switch_to) {
+        _active_tab = new_idx;
+        _history.clear();
+        _history_idx = -1;
+        if (had_bar != show_tab_bar()) update_viewport_metrics();
+        navigate(u.str(), true);
+    } else {
+        if (had_bar != show_tab_bar()) {
+            update_viewport_metrics();
+            if (_doc) _doc->mark_dirty();
+        }
+        show_banner("Opened in new tab: " + u.str(), 2.5f);
+    }
+    _dirty_chrome = true;
+    _dirty_present = true;
+    return new_idx;
+}
+
+void Browser::close_tab(int index) {
+    if (_tabs.empty()) return;
+    if (index < 0) index = _active_tab;
+    if (index < 0 || index >= static_cast<int>(_tabs.size())) return;
+
+    if (_tabs.size() == 1) {
+        _tabs[0] = TabState{Url::parse("about:home"), "New Tab", {}, {}, -1, 0.0f, 0.0f, _base_zoom};
+        _active_tab = 0;
+        _history.clear();
+        _history_idx = -1;
+        navigate("about:home", true);
+        _dirty_chrome = true;
+        return;
+    }
+
+    const bool had_bar = show_tab_bar();
+    const bool closing_active = (index == _active_tab);
+    _tabs.erase(_tabs.begin() + index);
+    if (index < _active_tab) {
+        --_active_tab;
+    } else if (_active_tab >= static_cast<int>(_tabs.size())) {
+        _active_tab = static_cast<int>(_tabs.size()) - 1;
+    }
+
+    if (had_bar != show_tab_bar()) {
+        update_viewport_metrics();
+        if (_doc) _doc->mark_dirty();
+    }
+
+    if (closing_active) {
+        const TabState target = _tabs[static_cast<size_t>(_active_tab)];
+        _history = target.history;
+        _history_idx = target.history_idx;
+        if (!target.html_cache.empty()) {
+            load_html(target.html_cache, target.url.valid ? target.url : Url::parse("about:home"));
+        } else {
+            navigate(target.url.valid ? target.url.str() : "about:home", false);
+        }
+        _history = target.history;
+        _history_idx = target.history_idx;
+        if (target.zoom > 0.0f) {
+            _zoom = _target_zoom = std::clamp(target.zoom, _zoom_min, _zoom_max);
+        }
+        set_scroll_x(target.scroll_x);
+        set_scroll_y(target.scroll_y);
+    }
+    _dirty_chrome = true;
+    _dirty_present = true;
+}
+
+void Browser::switch_tab(int index) {
+    if (index < 0 || index >= static_cast<int>(_tabs.size()) || index == _active_tab) return;
+    save_active_tab_state();
+    _active_tab = index;
+    const TabState target = _tabs[static_cast<size_t>(_active_tab)];
+    if (!target.html_cache.empty()) {
+        load_html(target.html_cache, target.url.valid ? target.url : Url::parse("about:home"));
+    } else {
+        navigate(target.url.valid ? target.url.str() : "about:home", false);
+    }
+    _history = target.history;
+    _history_idx = target.history_idx;
+    if (target.zoom > 0.0f) {
+        _zoom = _target_zoom = std::clamp(target.zoom, _zoom_min, _zoom_max);
+    }
+    set_scroll_x(target.scroll_x);
+    set_scroll_y(target.scroll_y);
+    _dirty_chrome = true;
+    _dirty_present = true;
+}
+
+void Browser::cycle_tab(bool backwards) {
+    if (_tabs.size() <= 1) return;
+    const int n = static_cast<int>(_tabs.size());
+    const int next = (_active_tab + (backwards ? (n - 1) : 1)) % n;
+    switch_tab(next);
+}
+
+// ---------------------------------------------------------------------------
+// Find-in-Page (Ctrl+F)
+// ---------------------------------------------------------------------------
+
+void Browser::open_find() {
+    const bool was_open = _find_open;
+    _find_open = true;
+    _find_focused = true;
+    _url_focused = false;
+    _autocomplete_items.clear();
+    _autocomplete_idx = -1;
+    if (!was_open && !_headless) {
+        update_viewport_metrics();
+    }
+    if (!_find_query.empty()) update_find_matches(true);
+    _dirty_chrome = true;
+    _dirty_present = true;
+}
+
+void Browser::close_find() {
+    if (!_find_open && !_find_focused) return;
+    _find_open = false;
+    _find_focused = false;
+    _find_matches.clear();
+    _find_active = -1;
+    if (!_headless) update_viewport_metrics();
+    if (_doc) _doc->dirty_paint = true;
+    _dirty_chrome = true;
+    _dirty_present = true;
+}
+
+void Browser::set_find_query(std::string_view query) {
+    _find_query.assign(query.data(), query.size());
+    update_find_matches(true);
+    _dirty_chrome = true;
+    _dirty_present = true;
+}
+
+void Browser::update_find_matches(bool scroll_to_first) {
+    _find_matches.clear();
+    if (_find_query.empty() || !_layout) {
+        _find_active = -1;
+        if (_doc) _doc->dirty_paint = true;
+        return;
+    }
+
+    const std::string needle = ascii_lower(_find_query);
+    if (needle.empty()) {
+        _find_active = -1;
+        if (_doc) _doc->dirty_paint = true;
+        return;
+    }
+
+    std::function<void(const LayoutBox*)> walk = [&](const LayoutBox* box) {
+        if (!box) return;
+        if (box->style.display == Display::None || !box->style.visible) return;
+        for (const auto& run : box->inline_runs) {
+            if (!run.visible || run.text.empty()) continue;
+            std::string hay = ascii_lower(run.text);
+            size_t pos = 0;
+            while ((pos = hay.find(needle, pos)) != std::string::npos) {
+                float x0 = (pos > 0)
+                    ? _fonts.measure_text(run.text.substr(0, pos), run.font_family, run.font_size,
+                                          run.font_weight, run.font_italic)
+                    : 0.0f;
+                float mw = _fonts.measure_text(run.text.substr(pos, needle.size()), run.font_family,
+                                               run.font_size, run.font_weight, run.font_italic);
+                if (mw <= 0.0f && !run.text.empty()) {
+                    mw = run.rect.w * (static_cast<float>(needle.size()) / static_cast<float>(run.text.size()));
+                }
+                x0 = std::clamp(x0, 0.0f, std::max(0.0f, run.rect.w));
+                mw = std::clamp(mw, 4.0f, std::max(4.0f, run.rect.w - x0));
+                FindMatch fm;
+                fm.rect = {run.rect.x + x0, run.rect.y, mw, std::max(10.0f, run.rect.h)};
+                fm.node = run.node;
+                _find_matches.push_back(fm);
+                pos += needle.size();
+            }
+        }
+        for (const auto& ch : box->children) walk(ch.get());
+    };
+    walk(_layout.get());
+
+    if (_find_matches.empty()) {
+        _find_active = -1;
+    } else {
+        if (scroll_to_first || _find_active < 0 || _find_active >= static_cast<int>(_find_matches.size())) {
+            _find_active = 0;
+        }
+        if (scroll_to_first) {
+            const float vis_h = std::max(1.0f, (static_cast<float>(_h) - chrome_height()) / std::max(0.1f, _zoom));
+            float ty = std::max(0.0f, _find_matches[static_cast<size_t>(_find_active)].rect.y - vis_h * 0.35f);
+            set_scroll_y(ty);
+        }
+    }
+    if (_doc) _doc->dirty_paint = true;
+}
+
+void Browser::find_next(bool backwards) {
+    if (_find_matches.empty()) {
+        _find_active = -1;
+        return;
+    }
+    const int n = static_cast<int>(_find_matches.size());
+    if (_find_active < 0 || _find_active >= n) {
+        _find_active = backwards ? (n - 1) : 0;
+    } else {
+        _find_active = (_find_active + (backwards ? (n - 1) : 1)) % n;
+    }
+    const float vis_h = std::max(1.0f, (static_cast<float>(_h) - chrome_height()) / std::max(0.1f, _zoom));
+    float ty = std::max(0.0f, _find_matches[static_cast<size_t>(_find_active)].rect.y - vis_h * 0.35f);
+    set_scroll_y(ty);
+    if (_doc) _doc->dirty_paint = true;
+    _dirty_chrome = true;
+    _dirty_present = true;
+}
+
+// ---------------------------------------------------------------------------
+// Bookmarks, Persistent History & URL Autocomplete
+// ---------------------------------------------------------------------------
+
+void Browser::set_config_dir(std::string_view dir) {
+    _config_dir.assign(dir.data(), dir.size());
+    _config_dir_explicit = !_config_dir.empty();
+    load_persistent_data();
+}
+
+void Browser::load_persistent_data() {
+#ifndef BRWSR_KRNL
+    if (_config_dir.empty()) return;
+    _bookmarks.clear();
+    _browsing_history.clear();
+
+    // Load bookmarks.tsv (url \t title)
+    {
+        std::string path = _config_dir + "/bookmarks.tsv";
+        if (FILE* f = std::fopen(path.c_str(), "rb")) {
+            char buf[2048];
+            while (std::fgets(buf, sizeof(buf), f)) {
+                std::string_view line(buf);
+                while (!line.empty() && (line.back() == '\n' || line.back() == '\r')) line.remove_suffix(1);
+                if (line.empty()) continue;
+                size_t tab = line.find('\t');
+                BookmarkEntry bm;
+                if (tab == std::string_view::npos) {
+                    bm.url = std::string(line);
+                } else {
+                    bm.url = std::string(line.substr(0, tab));
+                    bm.title = std::string(line.substr(tab + 1));
+                }
+                if (!bm.url.empty() && !is_bookmarked(bm.url)) {
+                    _bookmarks.push_back(std::move(bm));
+                }
+            }
+            std::fclose(f);
+        }
+    }
+
+    // Load history.tsv (timestamp \t url \t title)
+    {
+        std::string path = _config_dir + "/history.tsv";
+        if (FILE* f = std::fopen(path.c_str(), "rb")) {
+            char buf[2048];
+            while (std::fgets(buf, sizeof(buf), f)) {
+                std::string_view line(buf);
+                while (!line.empty() && (line.back() == '\n' || line.back() == '\r')) line.remove_suffix(1);
+                if (line.empty()) continue;
+                size_t t1 = line.find('\t');
+                if (t1 == std::string_view::npos) continue;
+                size_t t2 = line.find('\t', t1 + 1);
+                HistoryEntry he;
+                int ts_i = 0;
+                if (parse_int(line.substr(0, t1), ts_i)) he.timestamp = ts_i;
+                if (t2 == std::string_view::npos) {
+                    he.url = std::string(line.substr(t1 + 1));
+                } else {
+                    he.url = std::string(line.substr(t1 + 1, t2 - t1 - 1));
+                    he.title = std::string(line.substr(t2 + 1));
+                }
+                if (!he.url.empty()) _browsing_history.push_back(std::move(he));
+            }
+            std::fclose(f);
+        }
+    }
+#endif
+}
+
+void Browser::save_bookmarks() const {
+#ifndef BRWSR_KRNL
+    if (_config_dir.empty() || (_headless && !_config_dir_explicit)) return;
+    if (!ensure_dir_recursive(_config_dir)) return;
+    std::string path = _config_dir + "/bookmarks.tsv";
+    if (FILE* f = std::fopen(path.c_str(), "wb")) {
+        for (const auto& bm : _bookmarks) {
+            std::string u = sanitize_tsv_field(bm.url);
+            std::string t = sanitize_tsv_field(bm.title);
+            std::fprintf(f, "%s\t%s\n", u.c_str(), t.c_str());
+        }
+        std::fclose(f);
+    }
+#endif
+}
+
+void Browser::save_history() const {
+#ifndef BRWSR_KRNL
+    if (_config_dir.empty() || (_headless && !_config_dir_explicit)) return;
+    if (!ensure_dir_recursive(_config_dir)) return;
+    std::string path = _config_dir + "/history.tsv";
+    if (FILE* f = std::fopen(path.c_str(), "wb")) {
+        for (const auto& he : _browsing_history) {
+            std::string u = sanitize_tsv_field(he.url);
+            std::string t = sanitize_tsv_field(he.title);
+            std::fprintf(f, "%lld\t%s\t%s\n", static_cast<long long>(he.timestamp), u.c_str(), t.c_str());
+        }
+        std::fclose(f);
+    }
+#endif
+}
+
+void Browser::record_history(const Url& url, std::string_view title) {
+    if (!url.valid) return;
+    if (url.scheme == "about" && url.path == "error") return;
+    const std::string ustr = url.str();
+    if (ustr.empty()) return;
+    for (auto it = _browsing_history.begin(); it != _browsing_history.end(); ++it) {
+        if (it->url == ustr) {
+            _browsing_history.erase(it);
+            break;
+        }
+    }
+    HistoryEntry he;
+    he.url = ustr;
+    he.title = std::string(title);
+    he.timestamp = static_cast<int64_t>(std::time(nullptr));
+    _browsing_history.insert(_browsing_history.begin(), std::move(he));
+    if (_browsing_history.size() > 2000u) _browsing_history.resize(2000u);
+    save_history();
+}
+
+bool Browser::is_bookmarked(std::string_view url) const {
+    for (const auto& bm : _bookmarks) {
+        if (bm.url == url) return true;
+    }
+    return false;
+}
+
+bool Browser::is_current_bookmarked() const {
+    return _current_url.valid && is_bookmarked(_current_url.str());
+}
+
+bool Browser::toggle_bookmark() {
+    if (!_current_url.valid) return false;
+    const std::string ustr = _current_url.str();
+    for (auto it = _bookmarks.begin(); it != _bookmarks.end(); ++it) {
+        if (it->url == ustr) {
+            _bookmarks.erase(it);
+            save_bookmarks();
+            show_banner("Bookmark removed", 2.5f);
+            _dirty_chrome = true;
+            _dirty_present = true;
+            return false;
+        }
+    }
+    BookmarkEntry bm;
+    bm.url = ustr;
+    bm.title = (_doc && !_doc->title.empty()) ? _doc->title : ustr;
+    _bookmarks.insert(_bookmarks.begin(), std::move(bm));
+    save_bookmarks();
+    show_banner("Bookmarked: " + (_doc && !_doc->title.empty() ? _doc->title : ustr), 2.5f);
+    _dirty_chrome = true;
+    _dirty_present = true;
+    return true;
+}
+
+std::vector<AutocompleteItem> Browser::autocomplete_suggestions(std::string_view query, size_t limit) const {
+    std::vector<AutocompleteItem> out;
+    std::string q = ascii_lower(trim_view(query));
+    if (q.empty() || limit == 0) return out;
+
+    struct Scored {
+        AutocompleteItem item;
+        int score = 0;
+    };
+    std::vector<Scored> scored;
+    std::unordered_set<std::string> seen;
+
+    auto score_match = [&](const std::string& url, const std::string& title, bool is_bm) {
+        if (!seen.insert(url).second) return;
+        std::string lu = ascii_lower(url);
+        std::string lt = ascii_lower(title);
+        size_t upos = lu.find(q);
+        size_t tpos = lt.find(q);
+        if (upos == std::string::npos && tpos == std::string::npos) return;
+        int sc = is_bm ? 200 : 100;
+        if (upos == 0) sc += 80;
+        else if (lu.find("://" + q) != std::string::npos || lu.find("://www." + q) != std::string::npos) sc += 60;
+        else if (upos != std::string::npos) sc += 30;
+        if (tpos == 0) sc += 40;
+        else if (tpos != std::string::npos) sc += 15;
+        scored.push_back({AutocompleteItem{url, title, is_bm}, sc});
+    };
+
+    for (const auto& bm : _bookmarks) score_match(bm.url, bm.title, true);
+    for (const auto& he : _browsing_history) score_match(he.url, he.title, false);
+
+    std::stable_sort(scored.begin(), scored.end(),
+                     [](const Scored& a, const Scored& b) { return a.score > b.score; });
+    out.reserve(std::min(limit, scored.size()));
+    for (size_t i = 0; i < scored.size() && i < limit; ++i) {
+        out.push_back(std::move(scored[i].item));
+    }
+    return out;
+}
+
+void Browser::update_autocomplete() {
+    if (!_url_focused) {
+        _autocomplete_items.clear();
+        _autocomplete_idx = -1;
+        return;
+    }
+    _autocomplete_items = autocomplete_suggestions(_url_input, 6);
+    if (_autocomplete_idx >= static_cast<int>(_autocomplete_items.size())) {
+        _autocomplete_idx = -1;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Floating Right-Click Context Menu
+// ---------------------------------------------------------------------------
+
+void Browser::open_context_menu(int mx, int my, Node* hit) {
+    _ctx_items.clear();
+    _ctx_link_url.clear();
+    _ctx_image_url.clear();
+    _ctx_copy_text.clear();
+
+    for (Node* cur = hit; cur; cur = cur->parent) {
+        if (!cur->is_element()) continue;
+        if (_ctx_link_url.empty() && cur->tag == "a" && cur->has_attr("href")) {
+            Url u = Url::resolve(_current_url, cur->attr("href"));
+            if (u.valid && is_url_allowed_from(_current_url, u)) _ctx_link_url = u.str();
+        }
+        if (_ctx_image_url.empty() && cur->tag == "img") {
+            std::string_view src = cur->has_attr("data-resolved-src") ? cur->attr("data-resolved-src") : cur->attr("src");
+            if (!src.empty()) {
+                Url u = Url::resolve(_current_url, src);
+                if (u.valid && is_url_allowed_from(_current_url, u)) _ctx_image_url = u.str();
+            }
+        }
+    }
+
+    if (_doc && _doc->focused_node && is_text_editable_input(_doc->focused_node)) {
+        _ctx_copy_text = _doc->focused_node->get_control_value();
+    } else if (!_ctx_link_url.empty()) {
+        _ctx_copy_text = _ctx_link_url;
+    } else if (hit) {
+        _ctx_copy_text = trim(hit->text_content());
+    }
+    if (_ctx_copy_text.empty() && _current_url.valid) _ctx_copy_text = _current_url.str();
+
+    if (!_ctx_link_url.empty()) {
+        _ctx_items.push_back({"Open Link in New Tab", ContextAction::OpenLinkInNewTab, true});
+    }
+    _ctx_items.push_back({"Back", ContextAction::Back, can_go_back()});
+    _ctx_items.push_back({"Forward", ContextAction::Forward, can_go_forward()});
+    _ctx_items.push_back({"Reload", ContextAction::Reload, _current_url.valid});
+    _ctx_items.push_back({"Copy", ContextAction::Copy, !_ctx_copy_text.empty()});
+    const bool can_paste = !PlatformWindow::get_clipboard_text().empty() &&
+                           (_url_focused || (_doc && _doc->focused_node && is_text_editable_input(_doc->focused_node)));
+    _ctx_items.push_back({"Paste", ContextAction::Paste, can_paste});
+    if (!_ctx_image_url.empty()) {
+        _ctx_items.push_back({"Save Image...", ContextAction::SaveImage, true});
+    }
+    _ctx_items.push_back({"Save Page...", ContextAction::SavePage, _current_url.valid});
+    _ctx_items.push_back({_devtools_open ? "Close DevTools" : "Inspect / DevTools", ContextAction::ToggleDevTools, true});
+
+    _ctx_x = static_cast<float>(mx);
+    _ctx_y = static_cast<float>(my);
+    _ctx_hover = -1;
+    _ctx_open = true;
+    _dirty_chrome = true;
+    _dirty_present = true;
+}
+
+void Browser::close_context_menu() {
+    if (!_ctx_open) return;
+    _ctx_open = false;
+    _ctx_hover = -1;
+    _dirty_chrome = true;
+    _dirty_present = true;
+}
+
+bool Browser::execute_context_action(ContextAction action) {
+    switch (action) {
+    case ContextAction::Back:
+        go_back();
+        return true;
+    case ContextAction::Forward:
+        go_forward();
+        return true;
+    case ContextAction::Reload:
+        reload();
+        return true;
+    case ContextAction::Copy:
+        if (!_ctx_copy_text.empty()) {
+            PlatformWindow::set_clipboard_text(_ctx_copy_text);
+            show_banner("Copied to clipboard", 2.0f);
+            return true;
+        }
+        return false;
+    case ContextAction::Paste: {
+        std::string clip = PlatformWindow::get_clipboard_text();
+        if (clip.empty()) return false;
+        InputEvent ti{};
+        ti.type = EventType::TextInput;
+        ti.text = std::move(clip);
+        handle_text_input(ti);
+        return true;
+    }
+    case ContextAction::OpenLinkInNewTab:
+        if (!_ctx_link_url.empty()) {
+            new_tab(_ctx_link_url, false);
+            return true;
+        }
+        return false;
+    case ContextAction::SaveImage:
+        if (!_ctx_image_url.empty()) {
+            Url u = Url::parse(_ctx_image_url);
+            if (u.valid) return start_download(u, sanitize_filename(u.path));
+        }
+        return false;
+    case ContextAction::SavePage: {
+        std::string fname = _current_url.valid ? sanitize_filename(_current_url.path) : "page.html";
+        if (fname == "download.bin" || fname.find('.') == std::string::npos) fname = "page.html";
+        std::vector<uint8_t> bytes(_active_html_source.begin(), _active_html_source.end());
+        return save_downloaded_bytes(_current_url.str(), fname, bytes);
+    }
+    case ContextAction::ToggleDevTools:
+        toggle_devtools();
+        return true;
+    }
+    return false;
+}
+
+// ---------------------------------------------------------------------------
+// Minimal DevTools / Console Drawer
+// ---------------------------------------------------------------------------
+
+void Browser::toggle_devtools() {
+    set_devtools_open(!_devtools_open);
+}
+
+void Browser::set_devtools_open(bool open) {
+    if (_devtools_open == open) return;
+    _devtools_open = open;
+    if (_devtools_open) sync_js_console();
+    _dirty_chrome = true;
+    _dirty_present = true;
+}
+
+size_t Browser::dom_node_count() const {
+    if (!_doc || !_doc->root) return 0;
+    size_t count = 0;
+    std::function<void(const Node*)> walk = [&](const Node* n) {
+        if (!n) return;
+        ++count;
+        if (n->shadow_root) walk(n->shadow_root.get());
+        for (const auto& ch : n->children) walk(ch.get());
+    };
+    walk(_doc->root.get());
+    return count;
+}
+
+size_t Browser::layout_box_count() const {
+    if (!_layout) return 0;
+    size_t count = 0;
+    std::function<void(const LayoutBox*)> walk = [&](const LayoutBox* b) {
+        if (!b) return;
+        ++count;
+        for (const auto& ch : b->children) walk(ch.get());
+    };
+    walk(_layout.get());
+    return count;
+}
+
+void Browser::log_console(std::string msg) {
+    if (msg.empty()) return;
+    _console_logs.push_back(std::move(msg));
+    if (_console_logs.size() > 200u) {
+        _console_logs.erase(_console_logs.begin(),
+                            _console_logs.begin() + static_cast<ptrdiff_t>(_console_logs.size() - 200u));
+    }
+    if (_devtools_open) {
+        _dirty_chrome = true;
+        _dirty_present = true;
+    }
+}
+
+void Browser::sync_js_console() {
+    if (!_js.available()) return;
+    std::string out;
+    if (_js.eval("(window.__brwsrConsole&&window.__brwsrConsole.length)?window.__brwsrConsole.splice(0).join('\\n'):''", &out)) {
+        size_t pos = 0;
+        while (pos < out.size()) {
+            size_t nl = out.find('\n', pos);
+            std::string line = (nl == std::string::npos) ? out.substr(pos) : out.substr(pos, nl - pos);
+            if (!line.empty()) log_console(std::move(line));
+            if (nl == std::string::npos) break;
+            pos = nl + 1;
+        }
+    }
+}
+
+std::string Browser::inspector_summary() const {
+    const Node* target = _hovered_node ? _hovered_node : (_doc ? _doc->focused_node : nullptr);
+    if (!target) return "(hover or focus an element to inspect)";
+    std::string s;
+    if (target->is_element()) {
+        s = "<" + target->tag;
+        if (target->has_attr("id")) s += "#" + std::string(target->id_attr());
+        if (target->has_attr("class")) {
+            std::string cls(target->attr("class"));
+            if (cls.size() > 28) cls.resize(28);
+            s += "." + cls;
+        }
+        s += ">";
+    } else {
+        s = "#text";
+    }
+    if (_layout) {
+        if (const LayoutBox* box = _layout->find_box(target)) {
+            char buf[128];
+            std::snprintf(buf, sizeof(buf), " %.0fx%.0f @(%.0f,%.0f) fs=%.0fpx op=%.2f",
+                          box->border_box.w, box->border_box.h,
+                          box->border_box.x, box->border_box.y,
+                          box->style.font_size, box->style.opacity);
+            s += buf;
+        }
+    }
+    return s;
+}
+
+// ---------------------------------------------------------------------------
+// Download Manager & Status Banner
+// ---------------------------------------------------------------------------
+
+void Browser::set_download_dir(std::string_view dir) {
+    _download_dir.assign(dir.data(), dir.size());
+}
+
+void Browser::show_banner(std::string msg, float seconds) {
+    _banner_text = std::move(msg);
+    _banner_timer_sec = std::max(0.5f, seconds);
+    _dirty_chrome = true;
+    _dirty_present = true;
+}
+
+bool Browser::save_downloaded_bytes(std::string_view url_str, std::string_view suggested_name,
+                                    const std::vector<uint8_t>& data) {
+    std::string fname = sanitize_filename(suggested_name);
+    DownloadRecord rec;
+    rec.url = std::string(url_str);
+    rec.filename = fname;
+    rec.bytes = data.size();
+
+#ifndef BRWSR_KRNL
+    std::string dir = _download_dir.empty() ? default_download_dir() : _download_dir;
+    if (!ensure_dir_recursive(dir)) {
+        rec.failed = true;
+        _downloads.push_back(rec);
+        show_banner("Download failed (cannot create dir): " + fname, 4.0f);
+        log_console("[download] Failed to create dir: " + dir);
+        return false;
+    }
+    std::string full_path = dir + "/" + fname;
+    FILE* f = std::fopen(full_path.c_str(), "wb");
+    if (!f) {
+        rec.failed = true;
+        _downloads.push_back(rec);
+        show_banner("Download failed: " + fname, 4.0f);
+        log_console("[download] Failed to write: " + full_path);
+        return false;
+    }
+    bool write_ok = true;
+    if (!data.empty()) {
+        write_ok = (std::fwrite(data.data(), 1, data.size(), f) == data.size());
+    }
+    std::fclose(f);
+    if (!write_ok) {
+        rec.failed = true;
+        _downloads.push_back(rec);
+        show_banner("Download write error: " + fname, 4.0f);
+        return false;
+    }
+    rec.saved_path = std::move(full_path);
+#else
+    rec.saved_path = fname;
+#endif
+    rec.completed = true;
+    _downloads.push_back(rec);
+
+    char size_buf[48];
+    if (data.size() >= 1024u * 1024u) {
+        std::snprintf(size_buf, sizeof(size_buf), "%.1f MB", static_cast<double>(data.size()) / (1024.0 * 1024.0));
+    } else if (data.size() >= 1024u) {
+        std::snprintf(size_buf, sizeof(size_buf), "%.1f KB", static_cast<double>(data.size()) / 1024.0);
+    } else {
+        std::snprintf(size_buf, sizeof(size_buf), "%zu B", data.size());
+    }
+    show_banner("Downloaded " + fname + " (" + size_buf + ")", 4.0f);
+    log_console("[download] Saved " + fname + " (" + size_buf + ") -> " + rec.saved_path);
+    return true;
+}
+
+bool Browser::start_download(const Url& url, std::string_view suggested_name) {
+    if (!url.valid) return false;
+    std::string fname = trim_view(suggested_name).empty()
+                            ? sanitize_filename(url.path) : sanitize_filename(suggested_name);
+    if (!_headless && (url.scheme == "http" || url.scheme == "https")) {
+        uint64_t fid = _http.fetch_async(url, 8, false);
+        _pending_async_downloads[fid] = {url.str(), fname};
+        show_banner("Downloading " + fname + "...", 4.0f);
+        log_console("[download] Started: " + url.str());
+        return true;
+    }
+    HttpResponse res = _http.fetch(url);
+    if (!res.ok()) {
+        DownloadRecord rec;
+        rec.url = url.str();
+        rec.filename = fname;
+        rec.failed = true;
+        _downloads.push_back(std::move(rec));
+        show_banner("Download failed: " + fname, 4.0f);
+        log_console("[download] Failed: " + url.str());
+        return false;
+    }
+    for (const auto& h : res.headers) {
+        if (ascii_ieq(h.first, "content-disposition")) {
+            std::string dn = extract_disposition_filename(h.second);
+            if (!dn.empty()) fname = std::move(dn);
+        }
+    }
+    return save_downloaded_bytes(url.str(), fname, res.body);
 }
 
 } // namespace brwsr

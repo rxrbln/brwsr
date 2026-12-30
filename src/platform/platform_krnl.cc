@@ -14,6 +14,7 @@ namespace brwsr {
 struct PlatformWindow::Impl {
     int  w = 1024, h = 768;
     bool gl_ok = false;
+    bool fullscreen = false;
 };
 
 PlatformWindow::PlatformWindow() : _impl(std::make_unique<Impl>()) {}
@@ -36,6 +37,8 @@ void PlatformWindow::destroy() {
 }
 
 void PlatformWindow::set_title(const std::string&) {}
+void PlatformWindow::set_fullscreen(bool fullscreen) { _impl->fullscreen = fullscreen; }
+bool PlatformWindow::is_fullscreen() const { return _impl->fullscreen; }
 
 bool PlatformWindow::has_gl() const { return _impl->gl_ok; }
 int  PlatformWindow::width() const { return _impl->w; }
@@ -66,8 +69,9 @@ void PlatformWindow::poll_events(std::vector<InputEvent>& out) {
             break;
         case abi::WmEvType::kPointerBtn:
             ie.type = ev.b ? EventType::MouseDown : EventType::MouseUp;
-            ie.button = ev.a;
-            ie.buttons_mask = ev.b ? (1u << std::min(ev.a, 2)) : 0u;
+            // abi/wm.h: 0=left, 1=right, 2=middle -> W3C MouseEvent.button: 0=left, 1=middle, 2=right
+            ie.button = (ev.a == 0) ? 0 : (ev.a == 1 ? 2 : 1);
+            ie.buttons_mask = ev.b ? ((ev.a == 0) ? 1u : (ev.a == 1 ? 2u : 4u)) : 0u;
             ie.x = ev.c;
             ie.y = ev.d;
             out.push_back(ie);
@@ -85,14 +89,23 @@ void PlatformWindow::poll_events(std::vector<InputEvent>& out) {
             case 13: case 78: ie.key = KeyCode::Plus;  ie.key_name = ie.shift ? "+" : "="; ie.key_code = "Equal"; ie.dom_key_code = 187; break;
             case 14: ie.key = KeyCode::Backspace; ie.key_name = "Backspace";  ie.key_code = "Backspace";  ie.dom_key_code = 8; break;
             case 15: ie.key = KeyCode::Tab;       ie.key_name = "Tab";        ie.key_code = "Tab";        ie.dom_key_code = 9; break;
+            case 17: ie.key = KeyCode::CharW; break;
+            case 19: ie.key = KeyCode::CharR; break;
+            case 20: ie.key = KeyCode::CharT; break;
+            case 23: ie.key = KeyCode::CharI; break;
             case 28: ie.key = KeyCode::Return;    ie.key_name = "Enter";      ie.key_code = "Enter";      ie.dom_key_code = 13; break;
             case 30: ie.key = KeyCode::CharA; break;
+            case 31: ie.key = KeyCode::CharS; break;
+            case 32: ie.key = KeyCode::CharD; break;
+            case 33: ie.key = KeyCode::CharF; break;
             case 38: ie.key = KeyCode::CharL; break;
             case 45: ie.key = KeyCode::CharX; break;
             case 46: ie.key = KeyCode::CharC; break;
             case 47: ie.key = KeyCode::CharV; break;
             case 57: ie.key = KeyCode::Space;     ie.key_name = " ";          ie.key_code = "Space";      ie.dom_key_code = 32; break;
             case 63: ie.key = KeyCode::F5;        ie.key_name = "F5";         ie.key_code = "F5";         ie.dom_key_code = 116; break;
+            case 87: ie.key = KeyCode::F11;       ie.key_name = "F11";        ie.key_code = "F11";        ie.dom_key_code = 122; break;
+            case 88: ie.key = KeyCode::F12;       ie.key_name = "F12";        ie.key_code = "F12";        ie.dom_key_code = 123; break;
             case 71: ie.key = KeyCode::Home;      ie.key_name = "Home";       ie.key_code = "Home";       ie.dom_key_code = 36; break;
             case 72: ie.key = KeyCode::Up;        ie.key_name = "ArrowUp";    ie.key_code = "ArrowUp";    ie.dom_key_code = 38; break;
             case 73: ie.key = KeyCode::PageUp;    ie.key_name = "PageUp";     ie.key_code = "PageUp";     ie.dom_key_code = 33; break;
@@ -157,7 +170,9 @@ std::string g_krnl_clipboard;
 }
 
 std::string PlatformWindow::get_clipboard_text() { return g_krnl_clipboard; }
-void PlatformWindow::set_clipboard_text(const std::string& text) { g_krnl_clipboard = text; }
+void PlatformWindow::set_clipboard_text(std::string_view text) {
+    g_krnl_clipboard.assign(text.data(), text.size());
+}
 
 struct PlatformAudio::Impl {
     uint32_t rate = 48000;

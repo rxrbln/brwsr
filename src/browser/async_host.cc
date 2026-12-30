@@ -40,8 +40,49 @@ void AsyncBrowserHost::shutdown() {
     if (_engine_thread.joinable()) _engine_thread.join();
 }
 
-float AsyncBrowserHost::chrome_height() const {
+bool AsyncBrowserHost::show_tab_bar() const {
+    return _active_snap && _active_snap->tab_titles.size() > 1 && _w >= 320 && _h >= 240;
+}
+
+float AsyncBrowserHost::tab_bar_height() const {
+    return show_tab_bar() ? Browser::kTabBarHeight : 0.0f;
+}
+
+float AsyncBrowserHost::toolbar_height() const {
     return (_profile != DeviceProfile::Desktop) ? Browser::kTouchChromeHeight : Browser::kChromeHeight;
+}
+
+float AsyncBrowserHost::find_bar_height() const {
+    return _find_open ? Browser::kFindBarHeight : 0.0f;
+}
+
+float AsyncBrowserHost::chrome_height() const {
+    return tab_bar_height() + toolbar_height() + find_bar_height();
+}
+
+void AsyncBrowserHost::update_autocomplete() {
+    _autocomplete_items.clear();
+    if (!_url_focused || !_active_snap) {
+        _autocomplete_idx = -1;
+        return;
+    }
+    std::string q = ascii_lower(trim_view(_url_input));
+    if (q.empty()) {
+        _autocomplete_idx = -1;
+        return;
+    }
+    std::unordered_set<std::string> seen;
+    auto push_if = [&](const std::string& url, const std::string& title, bool bm) {
+        if (_autocomplete_items.size() >= 6) return;
+        if (!seen.insert(url).second) return;
+        if (ascii_lower(url).find(q) != std::string::npos ||
+            ascii_lower(title).find(q) != std::string::npos) {
+            _autocomplete_items.push_back(AutocompleteItem{url, title, bm});
+        }
+    };
+    for (const auto& bm : _active_snap->bookmarks) push_if(bm.url, bm.title, true);
+    for (const auto& he : _active_snap->recent_history) push_if(he.url, he.title, false);
+    if (_autocomplete_idx >= static_cast<int>(_autocomplete_items.size())) _autocomplete_idx = -1;
 }
 
 void AsyncBrowserHost::enqueue(UiCmd cmd) {
@@ -129,6 +170,25 @@ void AsyncBrowserHost::publish_snapshot(Browser& browser, bool loading, float pr
     snap->can_back = browser.can_go_back();
     snap->can_forward = browser.can_go_forward();
     snap->nav_gen = nav_gen;
+
+    snap->tab_titles.reserve(browser.tabs().size());
+    for (const auto& t : browser.tabs()) {
+        std::string lbl = t.title;
+        if (lbl.empty()) lbl = t.url.valid ? (t.url.host.empty() ? t.url.str() : t.url.host) : "New Tab";
+        snap->tab_titles.push_back(std::move(lbl));
+    }
+    snap->active_tab = browser.active_tab_index();
+    snap->is_bookmarked = browser.is_current_bookmarked();
+    snap->find_open = browser.find_open();
+    snap->find_query = browser.find_query();
+    snap->find_matches = browser.find_match_count();
+    snap->find_active = browser.find_active_index();
+    snap->has_overlay = browser.has_interactive_overlay();
+    browser.copy_overlay_cmds(snap->overlay_cmds);
+    snap->bookmarks = browser.bookmarks();
+    const auto& hist = browser.browsing_history();
+    size_t hlim = std::min<size_t>(64, hist.size());
+    snap->recent_history.assign(hist.begin(), hist.begin() + static_cast<ptrdiff_t>(hlim));
 
     std::lock_guard<std::mutex> lk(_snap_mu);
     _published_snap = std::move(snap);
@@ -259,17 +319,81 @@ void AsyncBrowserHost::engine_loop() {
                 // Ensure a previously cancelled load never aborts a fresh user-triggered click/submit
                 active_nav_gen = _cancel_gen.load(std::memory_order_acquire);
                 const Url before_url = browser->current_url();
+                const size_t before_tabs = browser->tab_count();
+                const bool before_ctx = browser->context_menu_open();
+                const bool before_dt = browser->devtools_open();
                 const bool is_move = (cmd.ev.type == EventType::MouseMove);
                 browser->handle_event(cmd.ev);
                 if (_cancel_gen.load(std::memory_order_acquire) == active_nav_gen) {
                     const bool url_changed = (browser->current_url().str() != before_url.str());
+                    const bool ui_changed = (browser->tab_count() != before_tabs) ||
+                                            (browser->context_menu_open() != before_ctx) ||
+                                            (browser->devtools_open() != before_dt);
                     browser->update();
-                    if (url_changed || !is_move || browser->display_list().generation != last_pub_dl_gen) {
+                    if (url_changed || ui_changed || !is_move || browser->display_list().generation != last_pub_dl_gen) {
                         force_publish = true;
                     }
                 }
                 break;
             }
+            case CmdKind::NewTab:
+                active_nav_gen = _cancel_gen.fetch_add(1, std::memory_order_acq_rel) + 1;
+                browser->new_tab(cmd.text.empty() ? "about:home" : cmd.text, true);
+                browser->update();
+                last_pub_dl_gen = browser->display_list().generation;
+                publish_snapshot(*browser, false, 1.0f, active_nav_gen);
+                break;
+            case CmdKind::CloseTab:
+                active_nav_gen = _cancel_gen.fetch_add(1, std::memory_order_acq_rel) + 1;
+                browser->close_tab(cmd.w);
+                browser->update();
+                last_pub_dl_gen = browser->display_list().generation;
+                publish_snapshot(*browser, false, 1.0f, active_nav_gen);
+                break;
+            case CmdKind::SwitchTab:
+                active_nav_gen = _cancel_gen.fetch_add(1, std::memory_order_acq_rel) + 1;
+                browser->switch_tab(cmd.w);
+                browser->update();
+                last_pub_dl_gen = browser->display_list().generation;
+                publish_snapshot(*browser, false, 1.0f, active_nav_gen);
+                break;
+            case CmdKind::CycleTab:
+                active_nav_gen = _cancel_gen.fetch_add(1, std::memory_order_acq_rel) + 1;
+                browser->cycle_tab(cmd.w != 0);
+                browser->update();
+                last_pub_dl_gen = browser->display_list().generation;
+                publish_snapshot(*browser, false, 1.0f, active_nav_gen);
+                break;
+            case CmdKind::ToggleBookmark:
+                browser->toggle_bookmark();
+                browser->update();
+                force_publish = true;
+                break;
+            case CmdKind::OpenFind:
+                browser->open_find();
+                browser->update();
+                force_publish = true;
+                break;
+            case CmdKind::CloseFind:
+                browser->close_find();
+                browser->update();
+                force_publish = true;
+                break;
+            case CmdKind::SetFindQuery:
+                browser->set_find_query(cmd.text);
+                browser->update();
+                force_publish = true;
+                break;
+            case CmdKind::FindNext:
+                browser->find_next(cmd.w != 0);
+                browser->update();
+                force_publish = true;
+                break;
+            case CmdKind::ToggleDevTools:
+                browser->toggle_devtools();
+                browser->update();
+                force_publish = true;
+                break;
             }
         }
 
@@ -426,17 +550,70 @@ void AsyncBrowserHost::paint_chrome_into(DisplayList& dl) const {
     auto& dst = dl.chrome_cmds;
     dst.clear();
     const float ch = chrome_height();
-    const float pad_y = (ch - 28.0f) * 0.5f;
+    const float tbh = tab_bar_height();
+    const float tlh = toolbar_height();
+    const float fbh = find_bar_height();
     DisplayList::fill_rect_into(dst, {0, 0, static_cast<float>(_w), ch}, Color::rgb(15, 23, 42));
     DisplayList::fill_rect_into(dst, {0, ch - 1.0f, static_cast<float>(_w), 1.0f}, Color::rgb(51, 65, 85));
 
-    auto draw_btn = [&](float x, const char* label, bool enabled) {
+    // 1. Compact Tab Bar Strip (when > 1 tab and not watch-sized)
+    if (tbh > 0.0f && _active_snap) {
+        DisplayList::fill_rect_into(dst, {0, 0, static_cast<float>(_w), tbh}, Color::rgb(11, 17, 32));
+        const int ntabs = static_cast<int>(_active_snap->tab_titles.size());
+        const float plus_w = 26.0f;
+        const float avail_w = std::max(60.0f, static_cast<float>(_w) - plus_w - 12.0f);
+        const float tab_w = std::clamp(avail_w / std::max(1, ntabs), 64.0f, 180.0f);
+        for (int i = 0; i < ntabs; ++i) {
+            float tx = 6.0f + static_cast<float>(i) * (tab_w + 3.0f);
+            if (tx + 36.0f > static_cast<float>(_w) - plus_w - 6.0f) break;
+            const bool active = (i == _active_snap->active_tab);
+            DisplayList::fill_rect_into(dst, {tx, 3.0f, tab_w, tbh - 4.0f},
+                                        active ? Color::rgb(30, 41, 59) : Color::rgb(19, 28, 46), 5.0f);
+            if (active) {
+                DisplayList::fill_rect_into(dst, {tx + 4.0f, 3.0f, std::max(0.0f, tab_w - 8.0f), 2.0f},
+                                            Color::rgb(56, 189, 248));
+            }
+            DisplayList::push_clip_into(dst, {tx + 6.0f, 4.0f, std::max(0.0f, tab_w - 24.0f), tbh - 6.0f});
+            DrawCmd tt;
+            tt.op = DrawOp::Text;
+            tt.rect = {tx + 6.0f, 6.0f, std::max(0.0f, tab_w - 24.0f), tbh - 8.0f};
+            tt.text = _active_snap->tab_titles[static_cast<size_t>(i)];
+            tt.color = active ? Color::rgb(241, 245, 249) : Color::rgb(148, 163, 184);
+            tt.font_size = 11.5f;
+            dst.push_back(std::move(tt));
+            DisplayList::pop_clip_into(dst);
+
+            DrawCmd xt;
+            xt.op = DrawOp::Text;
+            xt.rect = {tx + tab_w - 16.0f, 6.0f, 14.0f, tbh - 8.0f};
+            xt.text = "x";
+            xt.color = Color::rgb(148, 163, 184);
+            xt.font_size = 11.5f;
+            xt.font_weight = 700;
+            dst.push_back(std::move(xt));
+        }
+        float px = std::min(static_cast<float>(_w) - plus_w - 4.0f,
+                            6.0f + static_cast<float>(ntabs) * (tab_w + 3.0f));
+        DisplayList::fill_rect_into(dst, {px, 3.0f, plus_w, tbh - 4.0f}, Color::rgb(30, 41, 59), 5.0f);
+        DrawCmd pt;
+        pt.op = DrawOp::Text;
+        pt.rect = {px + 8.0f, 5.0f, 14.0f, tbh - 6.0f};
+        pt.text = "+";
+        pt.color = Color::rgb(226, 232, 240);
+        pt.font_size = 14.0f;
+        pt.font_weight = 700;
+        dst.push_back(std::move(pt));
+    }
+
+    // 2. Navigation Toolbar
+    const float pad_y = tbh + (tlh - 28.0f) * 0.5f;
+    auto draw_btn = [&](float x, const char* label, bool enabled, Color fg = Color::rgb(226, 232, 240)) {
         DisplayList::fill_rect_into(dst, {x, pad_y, 28, 28}, Color::rgb(30, 41, 59), 6.0f);
         DrawCmd t;
         t.op = DrawOp::Text;
         t.rect = {x + 8, pad_y, 20, 28};
         t.text = label;
-        t.color = enabled ? Color::rgb(226, 232, 240) : Color::rgb(100, 116, 139);
+        t.color = enabled ? fg : Color::rgb(100, 116, 139);
         t.font_size = 15.0f;
         t.font_weight = 700;
         dst.push_back(std::move(t));
@@ -450,8 +627,15 @@ void AsyncBrowserHost::paint_chrome_into(DisplayList& dl) const {
 
     const bool show_zoom = std::fabs(_zoom - _base_zoom) > 0.04f;
     const float zoom_badge_w = show_zoom ? 52.0f : 0.0f;
+    const bool show_star = (_w >= 260);
+    const bool show_inline_plus = (!show_tab_bar() && _profile == DeviceProfile::Desktop && _w >= 320);
+    float right_used = 12.0f;
+    if (show_zoom) right_used += zoom_badge_w + 6.0f;
+    if (show_inline_plus) right_used += 34.0f;
+    if (show_star) right_used += 34.0f;
+
     float bar_x = 114.0f;
-    float bar_w = std::max(80.0f, static_cast<float>(_w) - bar_x - 12.0f - (show_zoom ? (zoom_badge_w + 6.0f) : 0.0f));
+    float bar_w = std::max(80.0f, static_cast<float>(_w) - bar_x - right_used);
     DisplayList::fill_rect_into(dst, {bar_x, pad_y, bar_w, 28}, Color::rgb(30, 41, 59), 6.0f);
     if (_url_focused) {
         DrawCmd b;
@@ -474,14 +658,23 @@ void AsyncBrowserHost::paint_chrome_into(DisplayList& dl) const {
     dst.push_back(std::move(ut));
     DisplayList::pop_clip_into(dst);
 
+    float rx = bar_x + bar_w + 6.0f;
+    if (show_star) {
+        bool bm = _active_snap && _active_snap->is_bookmarked;
+        draw_btn(rx, "*", true, bm ? Color::rgb(250, 204, 21) : Color::rgb(148, 163, 184));
+        rx += 34.0f;
+    }
+    if (show_inline_plus) {
+        draw_btn(rx, "+", true);
+        rx += 34.0f;
+    }
     if (show_zoom) {
-        float zx = bar_x + bar_w + 6.0f;
-        DisplayList::fill_rect_into(dst, {zx, pad_y, zoom_badge_w, 28}, Color::rgb(30, 41, 59), 6.0f);
+        DisplayList::fill_rect_into(dst, {rx, pad_y, zoom_badge_w, 28}, Color::rgb(30, 41, 59), 6.0f);
         char zbuf[16];
         std::snprintf(zbuf, sizeof(zbuf), "%d%%", static_cast<int>(std::round(_zoom * 100.0f)));
         DrawCmd zt;
         zt.op = DrawOp::Text;
-        zt.rect = {zx + 6, pad_y + 2, zoom_badge_w - 12, 24};
+        zt.rect = {rx + 6, pad_y + 2, zoom_badge_w - 12, 24};
         zt.text = zbuf;
         zt.color = Color::rgb(125, 211, 252);
         zt.font_size = 12.0f;
@@ -489,35 +682,222 @@ void AsyncBrowserHost::paint_chrome_into(DisplayList& dl) const {
         dst.push_back(std::move(zt));
     }
 
+    // 3. Find-in-Page Bar
+    if (fbh > 0.0f) {
+        const float fy = tbh + tlh;
+        DisplayList::fill_rect_into(dst, {0, fy, static_cast<float>(_w), fbh}, Color::rgb(20, 30, 48));
+        DisplayList::fill_rect_into(dst, {0, fy, static_cast<float>(_w), 1.0f}, Color::rgb(51, 65, 85));
+        float fbar_w = std::clamp(static_cast<float>(_w) - 180.0f, 100.0f, 280.0f);
+        DisplayList::fill_rect_into(dst, {10.0f, fy + 5.0f, fbar_w, 26.0f}, Color::rgb(30, 41, 59), 5.0f);
+        if (_find_focused) {
+            DrawCmd fb;
+            fb.op = DrawOp::BorderRect;
+            fb.rect = {10.0f, fy + 5.0f, fbar_w, 26.0f};
+            fb.radius = 5.0f;
+            fb.bt = fb.br = fb.bb = fb.bl = 1.5f;
+            fb.ct = fb.cr = fb.cb = fb.cl = Color::rgb(250, 204, 21);
+            dst.push_back(std::move(fb));
+        }
+        DisplayList::push_clip_into(dst, {16.0f, fy + 5.0f, fbar_w - 12.0f, 26.0f});
+        DrawCmd ft;
+        ft.op = DrawOp::Text;
+        ft.rect = {16.0f, fy + 8.0f, fbar_w - 12.0f, 22.0f};
+        ft.text = _find_query.empty() ? (_find_focused ? "|" : "Find in page...")
+                                      : (_find_focused ? (_find_query + "|") : _find_query);
+        ft.color = _find_query.empty() ? Color::rgb(100, 116, 139) : Color::rgb(241, 245, 249);
+        ft.font_size = 12.5f;
+        ft.font_family = FontFamily::Mono;
+        dst.push_back(std::move(ft));
+        DisplayList::pop_clip_into(dst);
+
+        char cnt_buf[64];
+        size_t total = _active_snap ? _active_snap->find_matches : 0;
+        int act = _active_snap ? _active_snap->find_active : -1;
+        if (total == 0) std::snprintf(cnt_buf, sizeof(cnt_buf), "0 / 0");
+        else std::snprintf(cnt_buf, sizeof(cnt_buf), "%d / %zu", act + 1, total);
+        DrawCmd ct;
+        ct.op = DrawOp::Text;
+        ct.rect = {10.0f + fbar_w + 10.0f, fy + 9.0f, 64.0f, 20.0f};
+        ct.text = cnt_buf;
+        ct.color = (!_find_query.empty() && total == 0) ? Color::rgb(248, 113, 113) : Color::rgb(203, 213, 225);
+        ct.font_size = 12.0f;
+        ct.font_family = FontFamily::Mono;
+        dst.push_back(std::move(ct));
+
+        float bx = 10.0f + fbar_w + 76.0f;
+        auto draw_fbtn = [&](float x, const char* lbl) {
+            DisplayList::fill_rect_into(dst, {x, fy + 5.0f, 24.0f, 26.0f}, Color::rgb(30, 41, 59), 5.0f);
+            DrawCmd t;
+            t.op = DrawOp::Text;
+            t.rect = {x + 7.0f, fy + 7.0f, 16.0f, 22.0f};
+            t.text = lbl;
+            t.color = Color::rgb(226, 232, 240);
+            t.font_size = 13.0f;
+            t.font_weight = 700;
+            dst.push_back(std::move(t));
+        };
+        draw_fbtn(bx, "<");
+        draw_fbtn(bx + 28.0f, ">");
+        draw_fbtn(bx + 56.0f, "x");
+    }
+
     // Live loading progress bar along bottom edge of chrome (animated on Main Thread)
     if (_local_loading && _local_progress > 0.0f) {
         float pw = std::max(24.0f, static_cast<float>(_w) * std::clamp(_local_progress, 0.05f, 1.0f));
         DisplayList::fill_rect_into(dst, {0.0f, ch - 3.0f, pw, 3.0f}, Color::rgb(56, 189, 248));
     }
+
+    // 4. URL Autocomplete dropdown (Main Thread zero-latency)
+    if (_url_focused && !_autocomplete_items.empty()) {
+        const float row_h = 26.0f;
+        const float px = 114.0f;
+        const float pw = std::max(160.0f, static_cast<float>(_w) - px - 52.0f);
+        const float py = tbh + tlh;
+        const float ph = static_cast<float>(_autocomplete_items.size()) * row_h + 6.0f;
+        DisplayList::fill_rect_into(dst, {px, py, pw, ph}, Color::rgb(15, 23, 42), 6.0f);
+        DrawCmd b;
+        b.op = DrawOp::BorderRect;
+        b.rect = {px, py, pw, ph};
+        b.radius = 6.0f;
+        b.bt = b.br = b.bb = b.bl = 1.0f;
+        b.ct = b.cr = b.cb = b.cl = Color::rgb(71, 85, 105);
+        dst.push_back(std::move(b));
+        DisplayList::push_clip_into(dst, {px + 2.0f, py + 2.0f, std::max(0.0f, pw - 4.0f), std::max(0.0f, ph - 4.0f)});
+        for (size_t i = 0; i < _autocomplete_items.size(); ++i) {
+            const auto& item = _autocomplete_items[i];
+            float ry = py + 3.0f + static_cast<float>(i) * row_h;
+            bool hl = (static_cast<int>(i) == _autocomplete_idx);
+            if (hl) {
+                DisplayList::fill_rect_into(dst, {px + 3.0f, ry, std::max(0.0f, pw - 6.0f), row_h},
+                                            Color::rgb(37, 99, 235), 4.0f);
+            }
+            std::string line = (item.is_bookmark ? "* " : "  ") + item.url;
+            if (!item.title.empty()) line += "  -  " + item.title;
+            DrawCmd t;
+            t.op = DrawOp::Text;
+            t.rect = {px + 8.0f, ry + 5.0f, std::max(0.0f, pw - 16.0f), row_h - 6.0f};
+            t.text = std::move(line);
+            t.color = hl ? Color::white()
+                         : (item.is_bookmark ? Color::rgb(253, 224, 71) : Color::rgb(226, 232, 240));
+            t.font_size = 12.0f;
+            t.font_family = FontFamily::Mono;
+            dst.push_back(std::move(t));
+        }
+        DisplayList::pop_clip_into(dst);
+    }
+
+    // 5. Engine-rendered overlays (context menu, DevTools drawer, <select> popup, download banner)
+    if (_active_snap && !_active_snap->overlay_cmds.empty()) {
+        dst.insert(dst.end(), _active_snap->overlay_cmds.begin(), _active_snap->overlay_cmds.end());
+    }
 }
 
 bool AsyncBrowserHost::handle_chrome_mousedown(const InputEvent& ev) {
+    // Check URL autocomplete dropdown first
+    if (_url_focused && !_autocomplete_items.empty()) {
+        const float py = tab_bar_height() + toolbar_height();
+        const float px = 114.0f;
+        const float pw = std::max(160.0f, static_cast<float>(_w) - px - 52.0f);
+        const float row_h = 26.0f;
+        const float ph = static_cast<float>(_autocomplete_items.size()) * row_h + 6.0f;
+        Rect ar{px, py, pw, ph};
+        if (ev.button == 0 && ar.contains(static_cast<float>(ev.x), static_cast<float>(ev.y))) {
+            int idx = std::clamp(static_cast<int>((static_cast<float>(ev.y) - py - 3.0f) / row_h),
+                                 0, static_cast<int>(_autocomplete_items.size()) - 1);
+            std::string chosen = _autocomplete_items[static_cast<size_t>(idx)].url;
+            _autocomplete_items.clear();
+            _autocomplete_idx = -1;
+            navigate(chosen);
+            return true;
+        }
+    }
+
     const float ch = chrome_height();
     if (ev.y >= static_cast<int>(ch)) {
         if (_url_focused) {
             _url_focused = false;
+            _autocomplete_items.clear();
+            _autocomplete_idx = -1;
+            _dirty_chrome = true;
+            _dirty_present = true;
+        }
+        if (_find_focused) {
+            _find_focused = false;
             _dirty_chrome = true;
             _dirty_present = true;
         }
         return false;
     }
 
-    const float pad_y = (ch - 28.0f) * 0.5f;
-    if (ev.y >= static_cast<int>(pad_y) && ev.y <= static_cast<int>(pad_y + 28.0f)) {
+    const float tbh = tab_bar_height();
+    const float tlh = toolbar_height();
+
+    // 1. Tab bar strip
+    if (tbh > 0.0f && static_cast<float>(ev.y) < tbh && _active_snap) {
+        if (ev.button == 0 || ev.button == 1) {
+            const int ntabs = static_cast<int>(_active_snap->tab_titles.size());
+            const float plus_w = 26.0f;
+            const float avail_w = std::max(60.0f, static_cast<float>(_w) - plus_w - 12.0f);
+            const float tab_w = std::clamp(avail_w / std::max(1, ntabs), 64.0f, 180.0f);
+            for (int i = 0; i < ntabs; ++i) {
+                float tx = 6.0f + static_cast<float>(i) * (tab_w + 3.0f);
+                if (ev.x >= static_cast<int>(tx) && ev.x < static_cast<int>(tx + tab_w)) {
+                    UiCmd c;
+                    if (ev.button == 1 || ev.x >= static_cast<int>(tx + tab_w - 18.0f)) {
+                        c.kind = CmdKind::CloseTab;
+                        c.w = i;
+                    } else {
+                        c.kind = CmdKind::SwitchTab;
+                        c.w = i;
+                    }
+                    enqueue(std::move(c));
+                    return true;
+                }
+            }
+            float px = std::min(static_cast<float>(_w) - plus_w - 4.0f,
+                                6.0f + static_cast<float>(ntabs) * (tab_w + 3.0f));
+            if (ev.button == 0 && ev.x >= static_cast<int>(px) && ev.x <= static_cast<int>(px + plus_w)) {
+                UiCmd c;
+                c.kind = CmdKind::NewTab;
+                c.text = "about:home";
+                enqueue(std::move(c));
+            }
+        }
+        return true;
+    }
+
+    // 2. Find bar
+    if (_find_open && static_cast<float>(ev.y) >= tbh + tlh) {
+        if (ev.button == 0) {
+            float fbar_w = std::clamp(static_cast<float>(_w) - 180.0f, 100.0f, 280.0f);
+            float bx = 10.0f + fbar_w + 76.0f;
+            if (ev.x >= 10 && ev.x < static_cast<int>(10.0f + fbar_w)) {
+                _find_focused = true;
+                _url_focused = false;
+                _dirty_chrome = _dirty_present = true;
+            } else if (ev.x >= static_cast<int>(bx) && ev.x < static_cast<int>(bx + 24.0f)) {
+                UiCmd c; c.kind = CmdKind::FindNext; c.w = 1; enqueue(std::move(c));
+            } else if (ev.x >= static_cast<int>(bx + 28.0f) && ev.x < static_cast<int>(bx + 52.0f)) {
+                UiCmd c; c.kind = CmdKind::FindNext; c.w = 0; enqueue(std::move(c));
+            } else if (ev.x >= static_cast<int>(bx + 56.0f) && ev.x < static_cast<int>(bx + 80.0f)) {
+                _find_open = false;
+                _find_focused = false;
+                _dirty_chrome = _dirty_present = true;
+                UiCmd c; c.kind = CmdKind::CloseFind; enqueue(std::move(c));
+            }
+        }
+        return true;
+    }
+
+    // 3. Main toolbar
+    const float pad_y = tbh + (tlh - 28.0f) * 0.5f;
+    if (ev.button == 0 && ev.y >= static_cast<int>(pad_y) && ev.y <= static_cast<int>(pad_y + 28.0f)) {
         if (ev.x >= 8 && ev.x <= 36) {
             uint64_t g = _cancel_gen.fetch_add(1, std::memory_order_acq_rel) + 1;
             _local_loading = true;
             _local_progress = 0.08f;
             _dirty_chrome = _dirty_present = true;
-            UiCmd c;
-            c.kind = CmdKind::Back;
-            c.gen = g;
-            enqueue(std::move(c));
+            UiCmd c; c.kind = CmdKind::Back; c.gen = g; enqueue(std::move(c));
             return true;
         }
         if (ev.x >= 42 && ev.x <= 70) {
@@ -525,10 +905,7 @@ bool AsyncBrowserHost::handle_chrome_mousedown(const InputEvent& ev) {
             _local_loading = true;
             _local_progress = 0.08f;
             _dirty_chrome = _dirty_present = true;
-            UiCmd c;
-            c.kind = CmdKind::Forward;
-            c.gen = g;
-            enqueue(std::move(c));
+            UiCmd c; c.kind = CmdKind::Forward; c.gen = g; enqueue(std::move(c));
             return true;
         }
         if (ev.x >= 76 && ev.x <= 104) {
@@ -539,15 +916,43 @@ bool AsyncBrowserHost::handle_chrome_mousedown(const InputEvent& ev) {
                 _local_loading = true;
                 _local_progress = 0.08f;
                 _dirty_chrome = _dirty_present = true;
-                UiCmd c;
-                c.kind = CmdKind::Reload;
-                c.gen = g;
-                enqueue(std::move(c));
+                UiCmd c; c.kind = CmdKind::Reload; c.gen = g; enqueue(std::move(c));
             }
+            return true;
+        }
+        const bool show_zoom = std::fabs(_zoom - _base_zoom) > 0.04f;
+        const float zoom_badge_w = show_zoom ? 52.0f : 0.0f;
+        const bool show_star = (_w >= 260);
+        const bool show_inline_plus = (!show_tab_bar() && _profile == DeviceProfile::Desktop && _w >= 320);
+        float right_used = 12.0f;
+        if (show_zoom) right_used += zoom_badge_w + 6.0f;
+        if (show_inline_plus) right_used += 34.0f;
+        if (show_star) right_used += 34.0f;
+        float bar_x = 114.0f;
+        float bar_w = std::max(80.0f, static_cast<float>(_w) - bar_x - right_used);
+        float rx = bar_x + bar_w + 6.0f;
+        if (show_star) {
+            if (ev.x >= static_cast<int>(rx) && ev.x < static_cast<int>(rx + 28.0f)) {
+                UiCmd c; c.kind = CmdKind::ToggleBookmark; enqueue(std::move(c));
+                return true;
+            }
+            rx += 34.0f;
+        }
+        if (show_inline_plus) {
+            if (ev.x >= static_cast<int>(rx) && ev.x < static_cast<int>(rx + 28.0f)) {
+                UiCmd c; c.kind = CmdKind::NewTab; c.text = "about:home"; enqueue(std::move(c));
+                return true;
+            }
+            rx += 34.0f;
+        }
+        if (show_zoom && ev.x >= static_cast<int>(rx)) {
+            zoom_at(_base_zoom, static_cast<float>(_w) * 0.5f, static_cast<float>(_h) * 0.5f, true);
             return true;
         }
         if (ev.x >= 114) {
             _url_focused = true;
+            _find_focused = false;
+            update_autocomplete();
             _dirty_chrome = true;
             _dirty_present = true;
             return true;
@@ -557,21 +962,49 @@ bool AsyncBrowserHost::handle_chrome_mousedown(const InputEvent& ev) {
 }
 
 bool AsyncBrowserHost::handle_chrome_key(const InputEvent& ev) {
+    if (ev.key == KeyCode::F12 || (ev.ctrl && ev.shift && ev.key == KeyCode::CharI)) {
+        UiCmd c; c.kind = CmdKind::ToggleDevTools; enqueue(std::move(c));
+        return true;
+    }
+    if (ev.ctrl && ev.key == KeyCode::CharT) {
+        UiCmd c; c.kind = CmdKind::NewTab; c.text = "about:home"; enqueue(std::move(c));
+        return true;
+    }
+    if (ev.ctrl && ev.key == KeyCode::CharW) {
+        UiCmd c; c.kind = CmdKind::CloseTab; c.w = -1; enqueue(std::move(c));
+        return true;
+    }
+    if (ev.ctrl && ev.key == KeyCode::Tab) {
+        UiCmd c; c.kind = CmdKind::CycleTab; c.w = ev.shift ? 1 : 0; enqueue(std::move(c));
+        return true;
+    }
+    if (ev.ctrl && ev.key == KeyCode::CharD) {
+        UiCmd c; c.kind = CmdKind::ToggleBookmark; enqueue(std::move(c));
+        return true;
+    }
+    if (ev.ctrl && ev.key == KeyCode::CharF) {
+        _find_open = true;
+        _find_focused = true;
+        _url_focused = false;
+        _autocomplete_items.clear();
+        _dirty_chrome = _dirty_present = true;
+        UiCmd c; c.kind = CmdKind::OpenFind; enqueue(std::move(c));
+        return true;
+    }
     if (ev.ctrl && ev.key == KeyCode::CharL) {
         _url_focused = true;
+        _find_focused = false;
+        update_autocomplete();
         _dirty_chrome = true;
         _dirty_present = true;
         return true;
     }
-    if (ev.key == KeyCode::F5) {
+    if (ev.key == KeyCode::F5 || (ev.ctrl && ev.key == KeyCode::CharR)) {
         uint64_t g = _cancel_gen.fetch_add(1, std::memory_order_acq_rel) + 1;
         _local_loading = true;
         _local_progress = 0.08f;
         _dirty_chrome = _dirty_present = true;
-        UiCmd c;
-        c.kind = CmdKind::Reload;
-        c.gen = g;
-        enqueue(std::move(c));
+        UiCmd c; c.kind = CmdKind::Reload; c.gen = g; enqueue(std::move(c));
         return true;
     }
     if (ev.ctrl && ev.key == KeyCode::Plus) {
@@ -586,13 +1019,80 @@ bool AsyncBrowserHost::handle_chrome_key(const InputEvent& ev) {
         zoom_at(_base_zoom, static_cast<float>(_w) * 0.5f, static_cast<float>(_h) * 0.5f, true);
         return true;
     }
-    if (_url_focused) {
+    if (_find_focused) {
+        if (ev.key == KeyCode::Escape) {
+            _find_open = false;
+            _find_focused = false;
+            _dirty_chrome = _dirty_present = true;
+            UiCmd c; c.kind = CmdKind::CloseFind; enqueue(std::move(c));
+            return true;
+        }
         if (ev.key == KeyCode::Return) {
-            navigate(_url_input);
+            UiCmd c; c.kind = CmdKind::FindNext; c.w = ev.shift ? 1 : 0; enqueue(std::move(c));
+            return true;
+        }
+        if (ev.key == KeyCode::Backspace && !_find_query.empty()) {
+            while (!_find_query.empty() && (static_cast<unsigned char>(_find_query.back()) & 0xC0u) == 0x80u)
+                _find_query.pop_back();
+            if (!_find_query.empty()) _find_query.pop_back();
+            _dirty_chrome = _dirty_present = true;
+            UiCmd c; c.kind = CmdKind::SetFindQuery; c.text = _find_query; enqueue(std::move(c));
+            return true;
+        }
+        if (ev.ctrl && ev.key == KeyCode::CharC) {
+            PlatformWindow::set_clipboard_text(_find_query);
+            return true;
+        }
+        if (ev.ctrl && ev.key == KeyCode::CharV) {
+            _find_query += PlatformWindow::get_clipboard_text();
+            _dirty_chrome = _dirty_present = true;
+            UiCmd c; c.kind = CmdKind::SetFindQuery; c.text = _find_query; enqueue(std::move(c));
+            return true;
+        }
+        return true;
+    }
+    if (_url_focused) {
+        if (ev.ctrl && ev.key == KeyCode::CharC) {
+            PlatformWindow::set_clipboard_text(_url_input);
+            return true;
+        }
+        if (ev.ctrl && ev.key == KeyCode::CharV) {
+            _url_input += PlatformWindow::get_clipboard_text();
+            update_autocomplete();
+            _dirty_chrome = _dirty_present = true;
+            return true;
+        }
+        if (ev.ctrl && ev.key == KeyCode::CharA) {
+            _url_input.clear();
+            update_autocomplete();
+            _dirty_chrome = _dirty_present = true;
+            return true;
+        }
+        if (ev.key == KeyCode::Down && !_autocomplete_items.empty()) {
+            _autocomplete_idx = (_autocomplete_idx + 1) % static_cast<int>(_autocomplete_items.size());
+            _dirty_chrome = _dirty_present = true;
+            return true;
+        }
+        if (ev.key == KeyCode::Up && !_autocomplete_items.empty()) {
+            _autocomplete_idx = (_autocomplete_idx <= 0)
+                ? static_cast<int>(_autocomplete_items.size()) - 1 : (_autocomplete_idx - 1);
+            _dirty_chrome = _dirty_present = true;
+            return true;
+        }
+        if (ev.key == KeyCode::Return) {
+            std::string target = _url_input;
+            if (_autocomplete_idx >= 0 && _autocomplete_idx < static_cast<int>(_autocomplete_items.size())) {
+                target = _autocomplete_items[static_cast<size_t>(_autocomplete_idx)].url;
+            }
+            _autocomplete_items.clear();
+            _autocomplete_idx = -1;
+            navigate(target);
             return true;
         }
         if (ev.key == KeyCode::Escape) {
             _url_focused = false;
+            _autocomplete_items.clear();
+            _autocomplete_idx = -1;
             if (_active_snap && !_active_snap->url.empty()) _url_input = _active_snap->url;
             _dirty_chrome = true;
             _dirty_present = true;
@@ -603,10 +1103,18 @@ bool AsyncBrowserHost::handle_chrome_key(const InputEvent& ev) {
             while (!_url_input.empty() && (static_cast<unsigned char>(_url_input.back()) & 0xC0u) == 0x80u)
                 _url_input.pop_back();
             if (!_url_input.empty()) _url_input.pop_back();
+            update_autocomplete();
             _dirty_chrome = true;
             _dirty_present = true;
             return true;
         }
+        return true;
+    }
+    if (ev.key == KeyCode::Escape && _find_open) {
+        _find_open = false;
+        _find_focused = false;
+        _dirty_chrome = _dirty_present = true;
+        UiCmd c; c.kind = CmdKind::CloseFind; enqueue(std::move(c));
         return true;
     }
     // Instant local keyboard scrolling on Main Thread (PageUp/PageDown/Home/End)
@@ -838,8 +1346,15 @@ bool AsyncBrowserHost::handle_event(const InputEvent& ev) {
         }
         break;
     case EventType::TextInput:
-        if (_url_focused) {
+        if (_find_focused) {
+            _find_query += ev.text;
+            _dirty_chrome = true;
+            _dirty_present = true;
+            UiCmd c; c.kind = CmdKind::SetFindQuery; c.text = _find_query;
+            enqueue(std::move(c));
+        } else if (_url_focused) {
             _url_input += ev.text;
+            update_autocomplete();
             _dirty_chrome = true;
             _dirty_present = true;
         } else {
@@ -855,7 +1370,7 @@ bool AsyncBrowserHost::handle_event(const InputEvent& ev) {
         }
         break;
     case EventType::KeyUp:
-        if (_url_focused) break;
+        if (_url_focused || _find_focused) break;
         {
             UiCmd c; c.kind = CmdKind::ForwardEvent; c.ev = ev;
             enqueue(std::move(c));

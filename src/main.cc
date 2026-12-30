@@ -280,6 +280,10 @@ int main(int argc, char** argv) {
         events.clear();
         win.poll_events(events);
         for (const auto& ev : events) {
+            if (ev.type == brwsr::EventType::KeyDown && ev.key == brwsr::KeyCode::F11) {
+                win.set_fullscreen(!win.is_fullscreen());
+                continue;
+            }
             if (!host.handle_event(ev)) {
                 running = false;
                 break;
@@ -324,6 +328,10 @@ int main(int argc, char** argv) {
         events.clear();
         win.poll_events(events);
         for (const auto& ev : events) {
+            if (ev.type == brwsr::EventType::KeyDown && ev.key == brwsr::KeyCode::F11) {
+                win.set_fullscreen(!win.is_fullscreen());
+                continue;
+            }
             if (!browser.handle_event(ev)) {
                 running = false;
                 break;

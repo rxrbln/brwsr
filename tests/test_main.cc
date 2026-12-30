@@ -3796,6 +3796,378 @@ void test_agent4_net_security_quic() {
 #endif
 }
 
+void test_agent5_browser_ux_transitions() {
+    // 1. OS Clipboard (string_view) & Fullscreen toggle
+    {
+        brwsr::PlatformWindow::set_clipboard_text(std::string_view("agent5-clip-test"));
+        CHECK(brwsr::PlatformWindow::get_clipboard_text() == "agent5-clip-test");
+        brwsr::PlatformWindow win;
+        CHECK(!win.is_fullscreen());
+        win.set_fullscreen(true);
+        CHECK(win.is_fullscreen());
+        win.set_fullscreen(false);
+        CHECK(!win.is_fullscreen());
+    }
+
+    // 2. Chrome height invariants (headless == 0, default desktop == 44, multi-tab desktop > 44, watch hides tab bar)
+    {
+        brwsr::Browser hb(800, 600, true);
+        CHECK(hb.chrome_height() == 0.0f);
+        hb.new_tab("about:home", true);
+        hb.open_find();
+        CHECK(hb.chrome_height() == 0.0f); // Headless chrome height must remain 0
+
+        brwsr::Browser db(1280, 800, false, brwsr::DeviceProfile::Desktop);
+        CHECK(db.chrome_height() == brwsr::Browser::kChromeHeight);
+        CHECK(!db.show_tab_bar());
+        db.new_tab("about:home", true);
+        CHECK(db.tab_count() == 2);
+        CHECK(db.show_tab_bar());
+        CHECK(db.tab_bar_height() == brwsr::Browser::kTabBarHeight);
+        CHECK(db.chrome_height() == brwsr::Browser::kChromeHeight + brwsr::Browser::kTabBarHeight);
+        db.render_software(); // paints tab bar + toolbar cleanly
+
+        // Ultra-small watch viewport auto-hides tab bar even with multiple tabs
+        brwsr::Browser wb(240, 240, false, brwsr::DeviceProfile::Mobile);
+        wb.new_tab("about:home", true);
+        CHECK(wb.tab_count() == 2);
+        CHECK(!wb.show_tab_bar());
+        CHECK(wb.tab_bar_height() == 0.0f);
+        CHECK(wb.chrome_height() == brwsr::Browser::kTouchChromeHeight);
+    }
+
+    // 3. Multi-tab keyboard shortcuts (Ctrl+T, Ctrl+Tab, Ctrl+Shift+Tab, Ctrl+W) & middle-click link
+    {
+        brwsr::Browser b(800, 600, true);
+        b.load_html(
+            "<!doctype html><html><head><title>TabOne</title></head>"
+            "<body style='margin:0;height:2000px'>"
+            "<a id='lnk' href='data:text/html,<title>MidTab</title><p>Hello</p>' "
+            "style='display:block;width:200px;height:40px'>OpenMid</a>"
+            "</body></html>",
+            brwsr::Url::parse("https://tab1.test/page"));
+        b.update();
+        CHECK(b.tab_count() == 1 && b.active_tab_index() == 0);
+
+        // Middle-click (button == 1) on link opens new background tab
+        const brwsr::Node* lnk = b.document()->get_element_by_id("lnk");
+        const brwsr::LayoutBox* lbox = b.layout_root() ? b.layout_root()->find_box(lnk) : nullptr;
+        CHECK(lbox != nullptr);
+        if (lbox) {
+            int cx = static_cast<int>(lbox->border_box.x + 20.0f);
+            int cy = static_cast<int>(lbox->border_box.y + 10.0f);
+            brwsr::InputEvent md{}; md.type = brwsr::EventType::MouseDown; md.x = cx; md.y = cy; md.button = 1; md.buttons_mask = 4;
+            brwsr::InputEvent mu{}; mu.type = brwsr::EventType::MouseUp;   mu.x = cx; mu.y = cy; mu.button = 1; mu.buttons_mask = 0;
+            b.handle_event(md);
+            b.handle_event(mu);
+            CHECK(b.tab_count() == 2);
+            CHECK(b.active_tab_index() == 0);
+        }
+        b.set_scroll_y(180.0f);
+
+        // Ctrl+T opens third tab and switches to it
+        brwsr::InputEvent ct{}; ct.type = brwsr::EventType::KeyDown; ct.key = brwsr::KeyCode::CharT; ct.ctrl = true;
+        b.handle_event(ct);
+        CHECK(b.tab_count() == 3 && b.active_tab_index() == 2);
+
+        // Ctrl+Tab cycles back to tab 0 and restores its scroll position & title
+        brwsr::InputEvent ctab{}; ctab.type = brwsr::EventType::KeyDown; ctab.key = brwsr::KeyCode::Tab; ctab.ctrl = true;
+        b.handle_event(ctab);
+        CHECK(b.active_tab_index() == 0);
+        CHECK(b.document() && b.document()->title == "TabOne");
+        CHECK(std::fabs(b.scroll_y() - 180.0f) < 2.0f);
+
+        // Ctrl+Shift+Tab cycles backwards to tab 2, then Ctrl+W closes it
+        brwsr::InputEvent cstab{}; cstab.type = brwsr::EventType::KeyDown; cstab.key = brwsr::KeyCode::Tab; cstab.ctrl = true; cstab.shift = true;
+        b.handle_event(cstab);
+        CHECK(b.active_tab_index() == 2);
+        brwsr::InputEvent cw{}; cw.type = brwsr::EventType::KeyDown; cw.key = brwsr::KeyCode::CharW; cw.ctrl = true;
+        b.handle_event(cw);
+        CHECK(b.tab_count() == 2);
+    }
+
+    // 4. Find-in-Page (Ctrl+F, case-insensitive, match count, Enter/Shift+Enter, auto-scroll, DisplayList highlights, Esc)
+    {
+        brwsr::Browser b(640, 300, true);
+        b.load_html(
+            "<!doctype html><html><body style='margin:0'>"
+            "<p>Alpha Needle one</p>"
+            "<div style='height:900px'>spacer</div>"
+            "<p>Beta NEEDLE two and needle three</p>"
+            "</body></html>",
+            brwsr::Url::parse("https://find.test/"));
+        b.update();
+        CHECK(b.scroll_y() == 0.0f);
+
+        brwsr::InputEvent cf{}; cf.type = brwsr::EventType::KeyDown; cf.key = brwsr::KeyCode::CharF; cf.ctrl = true;
+        b.handle_event(cf);
+        CHECK(b.find_open());
+
+        brwsr::InputEvent ti{}; ti.type = brwsr::EventType::TextInput; ti.text = "needle";
+        b.handle_event(ti);
+        b.update();
+        CHECK(b.find_match_count() == 3);
+        CHECK(b.find_active_index() == 0);
+
+        // Verify translucent yellow/orange highlight rects painted in DisplayList::cmds
+        int yellow_or_orange = 0;
+        for (const auto& cmd : b.display_list().cmds) {
+            if (cmd.op == brwsr::DrawOp::FillRect && cmd.color.a > 100 && cmd.color.a < 220 && cmd.color.r > 240) {
+                ++yellow_or_orange;
+            }
+        }
+        CHECK(yellow_or_orange >= 3);
+
+        // Enter advances to match 2 (which is below y=900 -> triggers auto-scroll!)
+        brwsr::InputEvent ent{}; ent.type = brwsr::EventType::KeyDown; ent.key = brwsr::KeyCode::Return;
+        b.handle_event(ent);
+        CHECK(b.find_active_index() == 1);
+        CHECK(b.scroll_y() > 500.0f);
+
+        // Shift+Enter goes back to match 0
+        brwsr::InputEvent sent{}; sent.type = brwsr::EventType::KeyDown; sent.key = brwsr::KeyCode::Return; sent.shift = true;
+        b.handle_event(sent);
+        CHECK(b.find_active_index() == 0);
+
+        // Esc closes find bar and clears matches
+        brwsr::InputEvent esc{}; esc.type = brwsr::EventType::KeyDown; esc.key = brwsr::KeyCode::Escape;
+        b.handle_event(esc);
+        CHECK(!b.find_open() && b.find_match_count() == 0);
+    }
+
+    // 5. Bookmarks, Persistent History (TSV) & URL Autocomplete
+    {
+        std::string tmp_cfg = "/tmp/brwsr_agent5_cfg_test";
+        {
+            brwsr::Browser b(800, 600, true);
+            b.set_config_dir(tmp_cfg);
+            b.load_html("<!doctype html><html><head><title>Rust Docs</title></head><body>Hi</body></html>",
+                        brwsr::Url::parse("https://docs.rust-lang.org/std/"));
+            b.load_html("<!doctype html><html><head><title>ExactCode Home</title></head><body>Hi</body></html>",
+                        brwsr::Url::parse("https://exactcode.com/"));
+            // Ctrl+D bookmarks current page
+            brwsr::InputEvent cd{}; cd.type = brwsr::EventType::KeyDown; cd.key = brwsr::KeyCode::CharD; cd.ctrl = true;
+            b.handle_event(cd);
+            CHECK(b.is_current_bookmarked());
+            CHECK(!b.browsing_history().empty());
+
+            // Autocomplete ranks bookmark ahead of history
+            auto sugg = b.autocomplete_suggestions("exact", 5);
+            CHECK(!sugg.empty() && sugg[0].url == "https://exactcode.com/" && sugg[0].is_bookmark);
+            auto sugg2 = b.autocomplete_suggestions("rust", 5);
+            CHECK(!sugg2.empty() && sugg2[0].url == "https://docs.rust-lang.org/std/");
+        }
+#ifndef BRWSR_KRNL
+        // Reload from persisted TSV files in a fresh Browser instance
+        {
+            brwsr::Browser b2(800, 600, true);
+            b2.set_config_dir(tmp_cfg);
+            CHECK(b2.is_bookmarked("https://exactcode.com/"));
+            auto sugg = b2.autocomplete_suggestions("rust", 5);
+            CHECK(!sugg.empty() && sugg[0].url == "https://docs.rust-lang.org/std/");
+        }
+        std::remove((tmp_cfg + "/bookmarks.tsv").c_str());
+        std::remove((tmp_cfg + "/history.tsv").c_str());
+#endif
+    }
+
+    // 6. Right-Click Context Menu & DevTools / Console Drawer (F12 / Ctrl+Shift+I)
+    {
+        brwsr::Browser b(800, 600, true);
+        b.load_html(
+            "<!doctype html><html><head><title>CtxPage</title></head><body style='margin:0'>"
+            "<a id='a1' href='data:text/html,<title>NewTab</title><p>ok</p>' "
+            "style='display:block;width:180px;height:40px'>Link1</a>"
+            "</body></html>",
+            brwsr::Url::parse("https://ctx.test/"));
+        b.update();
+        const brwsr::Node* a1 = b.document()->get_element_by_id("a1");
+        const brwsr::LayoutBox* abox = b.layout_root() ? b.layout_root()->find_box(a1) : nullptr;
+        CHECK(abox != nullptr);
+        if (abox) {
+            int rx = static_cast<int>(abox->border_box.x + 15.0f);
+            int ry = static_cast<int>(abox->border_box.y + 15.0f);
+            brwsr::InputEvent rd{}; rd.type = brwsr::EventType::MouseDown; rd.x = rx; rd.y = ry; rd.button = 2; rd.buttons_mask = 2;
+            brwsr::InputEvent ru{}; ru.type = brwsr::EventType::MouseUp;   ru.x = rx; ru.y = ry; ru.button = 2; ru.buttons_mask = 0;
+            b.handle_event(rd);
+            b.handle_event(ru);
+            CHECK(b.context_menu_open());
+            bool has_open_new_tab = false;
+            for (const auto& item : b.context_menu_items()) {
+                if (item.action == brwsr::ContextAction::OpenLinkInNewTab) has_open_new_tab = true;
+            }
+            CHECK(has_open_new_tab);
+            CHECK(b.execute_context_action(brwsr::ContextAction::OpenLinkInNewTab));
+            CHECK(b.tab_count() == 2);
+
+            // Esc dismisses context menu
+            brwsr::InputEvent esc{}; esc.type = brwsr::EventType::KeyDown; esc.key = brwsr::KeyCode::Escape;
+            b.handle_event(esc);
+            CHECK(!b.context_menu_open());
+        }
+
+        // F12 opens DevTools drawer; Ctrl+Shift+I closes it
+        brwsr::InputEvent f12{}; f12.type = brwsr::EventType::KeyDown; f12.key = brwsr::KeyCode::F12;
+        b.handle_event(f12);
+        CHECK(b.devtools_open());
+        CHECK(b.dom_node_count() >= 4);
+        CHECK(b.layout_box_count() >= 2);
+        b.render_software(); // paints DevTools drawer cleanly
+
+        brwsr::InputEvent csi{}; csi.type = brwsr::EventType::KeyDown; csi.key = brwsr::KeyCode::CharI; csi.ctrl = true; csi.shift = true;
+        b.handle_event(csi);
+        CHECK(!b.devtools_open());
+    }
+
+    // 7. Download Manager (<a download>), Keyboard Accessibility (tabindex order + focus ring) & Zoom Shortcuts
+    {
+        brwsr::Browser b(800, 600, true);
+        std::string tmp_dl = "/tmp/brwsr_agent5_dl_test";
+        b.set_download_dir(tmp_dl);
+        b.load_html(
+            "<!doctype html><html><body style='margin:0'>"
+            "<a id='dl' href='data:text/plain,HelloDownload123' download='report.txt' "
+            "style='display:block;width:160px;height:36px'>Download</a>"
+            "<button id='b0'>Zero</button>"
+            "<button id='b2' tabindex='2'>Second</button>"
+            "<button id='b1' tabindex='1'>First</button>"
+            "<button id='bneg' tabindex='-1'>Skip</button>"
+            "</body></html>",
+            brwsr::Url::parse("https://dl.test/"));
+        b.update();
+
+        // Click download link
+        const brwsr::Node* dl = b.document()->get_element_by_id("dl");
+        const brwsr::LayoutBox* dbox = b.layout_root() ? b.layout_root()->find_box(dl) : nullptr;
+        CHECK(dbox != nullptr);
+        if (dbox) {
+            b.click_at(static_cast<int>(dbox->border_box.x + 15.0f),
+                       static_cast<int>(dbox->border_box.y + 15.0f));
+            CHECK(b.downloads().size() == 1);
+            CHECK(b.downloads()[0].completed && b.downloads()[0].filename == "report.txt" &&
+                  b.downloads()[0].bytes == 16);
+            CHECK(b.status_banner().find("report.txt") != std::string::npos);
+#ifndef BRWSR_KRNL
+            FILE* f = std::fopen(b.downloads()[0].saved_path.c_str(), "rb");
+            CHECK(f != nullptr);
+            if (f) {
+                char fbuf[32] = {};
+                size_t nr = std::fread(fbuf, 1, sizeof(fbuf) - 1, f);
+                std::fclose(f);
+                CHECK(nr == 16 && std::string(fbuf, nr) == "HelloDownload123");
+            }
+            std::remove(b.downloads()[0].saved_path.c_str());
+#endif
+        }
+
+        // Tab focus order: [b1(tabindex=1), b2(tabindex=2), dl, b0], skipping bneg(tabindex=-1).
+        // Clicking #dl above already focused #dl, so Tab advances #dl -> #b0 -> #b1 -> #b2 -> #dl.
+        brwsr::InputEvent tab{}; tab.type = brwsr::EventType::KeyDown; tab.key = brwsr::KeyCode::Tab;
+        b.handle_event(tab);
+        CHECK(b.focused_node() == b.document()->get_element_by_id("b0"));
+        b.handle_event(tab);
+        CHECK(b.focused_node() == b.document()->get_element_by_id("b1"));
+        b.handle_event(tab);
+        CHECK(b.focused_node() == b.document()->get_element_by_id("b2"));
+        b.handle_event(tab);
+        CHECK(b.focused_node() == b.document()->get_element_by_id("dl"));
+        // Shift+Tab cycles backwards from #dl -> #b2
+        brwsr::InputEvent stab{}; stab.type = brwsr::EventType::KeyDown; stab.key = brwsr::KeyCode::Tab; stab.shift = true;
+        b.handle_event(stab);
+        CHECK(b.focused_node() == b.document()->get_element_by_id("b2"));
+
+        // Crisp focus ring emitted in DisplayList::cmds
+        b.update();
+        bool found_focus_ring = false;
+        for (const auto& cmd : b.display_list().cmds) {
+            if (cmd.op == brwsr::DrawOp::BorderRect && cmd.bt == 2.0f &&
+                cmd.ct.r == 37 && cmd.ct.g == 99 && cmd.ct.b == 235) {
+                found_focus_ring = true;
+                break;
+            }
+        }
+        CHECK(found_focus_ring);
+
+        // Zoom shortcuts: Ctrl++ / Ctrl+- / Ctrl+0
+        brwsr::InputEvent zp{}; zp.type = brwsr::EventType::KeyDown; zp.key = brwsr::KeyCode::Plus; zp.ctrl = true;
+        b.handle_event(zp);
+        CHECK(b.target_zoom_scale() > 1.05f);
+        brwsr::InputEvent zm{}; zm.type = brwsr::EventType::KeyDown; zm.key = brwsr::KeyCode::Minus; zm.ctrl = true;
+        b.handle_event(zm);
+        brwsr::InputEvent z0{}; z0.type = brwsr::EventType::KeyDown; z0.key = brwsr::KeyCode::Zero; z0.ctrl = true;
+        b.handle_event(z0);
+        CHECK(std::fabs(b.target_zoom_scale() - 1.0f) < 0.01f);
+    }
+
+    // 8. CSS Transitions Runtime: smooth interpolation on opacity/background/color via paint-only fast path
+    {
+        brwsr::Browser b(640, 480, true);
+        b.load_html(
+            "<!doctype html><html><head><style>"
+            "#card { width: 120px; height: 80px; opacity: 1; background-color: #ff0000; color: #000000; "
+            "        transition: all 0.4s; }"
+            "#card:hover { opacity: 0.2; background-color: #0000ff; color: #ffffff; }"
+            "</style></head><body style='margin:0'><div id='card'>Hi</div></body></html>",
+            brwsr::Url::parse("https://trans.test/"));
+        b.update();
+        const brwsr::Node* card = b.document()->get_element_by_id("card");
+        const brwsr::LayoutBox* cbox = b.layout_root() ? b.layout_root()->find_box(card) : nullptr;
+        CHECK(cbox != nullptr);
+        CHECK(b.active_transition_count() == 0);
+        CHECK(std::fabs(cbox->style.opacity - 1.0f) < 0.02f && cbox->style.background.r == 255);
+
+        // Hover over #card -> triggers style recalc & starts transition (stays at start value on t=0)
+        brwsr::InputEvent mv{}; mv.type = brwsr::EventType::MouseMove; mv.x = 40; mv.y = 30;
+        b.handle_event(mv);
+        b.update();
+        CHECK(b.active_transition_count() == 1);
+        cbox = b.layout_root()->find_box(card);
+        CHECK(cbox && std::fabs(cbox->style.opacity - 1.0f) < 0.02f);
+
+        // Mid-transition (~0.2s = 50% of 0.4s): smooth intermediate opacity & blended background!
+        for (int i = 0; i < 4; ++i) b.tick_frame(false, 0.05f);
+        CHECK(b.active_transition_count() == 1);
+        cbox = b.layout_root()->find_box(card);
+        CHECK(cbox && cbox->style.opacity > 0.35f && cbox->style.opacity < 0.85f);
+        CHECK(cbox && cbox->style.background.r > 40 && cbox->style.background.b > 40);
+
+        // Complete transition (another 0.25s) -> reaches target style cleanly
+        for (int i = 0; i < 6; ++i) b.tick_frame(false, 0.05f);
+        CHECK(b.active_transition_count() == 0);
+        cbox = b.layout_root()->find_box(card);
+        CHECK(cbox && std::fabs(cbox->style.opacity - 0.2f) < 0.02f && cbox->style.background.b == 255);
+    }
+
+    // 9. AsyncBrowserHost propagates right-click, middle-click, Ctrl+T, Ctrl+F, F12 cleanly
+#ifndef BRWSR_KRNL
+    {
+        brwsr::AsyncBrowserHost host(800, 600, brwsr::DeviceProfile::Desktop);
+        host.navigate("about:home");
+        for (int i = 0; i < 40; ++i) {
+            host.tick_compositor(false, 1.0f / 60.0f);
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        brwsr::InputEvent ct{}; ct.type = brwsr::EventType::KeyDown; ct.key = brwsr::KeyCode::CharT; ct.ctrl = true;
+        CHECK(host.handle_event(ct));
+        brwsr::InputEvent cf{}; cf.type = brwsr::EventType::KeyDown; cf.key = brwsr::KeyCode::CharF; cf.ctrl = true;
+        CHECK(host.handle_event(cf));
+        brwsr::InputEvent f12{}; f12.type = brwsr::EventType::KeyDown; f12.key = brwsr::KeyCode::F12;
+        CHECK(host.handle_event(f12));
+        brwsr::InputEvent rc_d{}; rc_d.type = brwsr::EventType::MouseDown; rc_d.x = 200; rc_d.y = 200; rc_d.button = 2; rc_d.buttons_mask = 2;
+        brwsr::InputEvent rc_u{}; rc_u.type = brwsr::EventType::MouseUp;   rc_u.x = 200; rc_u.y = 200; rc_u.button = 2; rc_u.buttons_mask = 0;
+        CHECK(host.handle_event(rc_d));
+        CHECK(host.handle_event(rc_u));
+        for (int i = 0; i < 30; ++i) {
+            host.tick_compositor(false, 1.0f / 60.0f);
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        host.render_software();
+        CHECK(host.software_renderer().width() == 800 && host.software_renderer().height() == 600);
+        host.shutdown();
+    }
+#endif
+}
+
 void test_agent3_web_platform_apis() {
     brwsr::JsEngine js;
     if (!js.available()) {
@@ -5354,6 +5726,7 @@ int main() {
     test_agent3_web_platform_apis();
     test_agent1_woff2_avif_typo();
     test_agent2_modern_css_layout();
+    test_agent5_browser_ux_transitions();
 
     std::printf("brwsr tests: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

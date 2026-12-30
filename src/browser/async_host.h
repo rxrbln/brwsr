@@ -42,6 +42,19 @@ struct FrameSnapshot {
     bool  can_back = false;
     bool  can_forward = false;
     uint64_t nav_gen = 0;
+
+    // Interactive UX state synced from Engine Thread
+    std::vector<std::string> tab_titles;
+    int   active_tab = 0;
+    bool  is_bookmarked = false;
+    bool  find_open = false;
+    std::string find_query;
+    size_t find_matches = 0;
+    int   find_active = -1;
+    bool  has_overlay = false;
+    std::vector<DrawCmd> overlay_cmds;
+    std::vector<BookmarkEntry> bookmarks;
+    std::vector<HistoryEntry> recent_history;
 };
 
 // Decouples interactive OS input, 120 FPS smooth scrolling/pinch-zoom, top chrome & URL bar
@@ -81,6 +94,16 @@ private:
         SetDpr,
         SetZoom,
         ForwardEvent,
+        NewTab,
+        CloseTab,
+        SwitchTab,
+        CycleTab,
+        ToggleBookmark,
+        OpenFind,
+        CloseFind,
+        SetFindQuery,
+        FindNext,
+        ToggleDevTools,
     };
     struct UiCmd {
         CmdKind    kind = CmdKind::ForwardEvent;
@@ -104,7 +127,12 @@ private:
     void enqueue(UiCmd cmd);
     void sync_snapshot_on_main();
     void clamp_scroll(bool allow_overscroll = false);
+    bool show_tab_bar() const;
+    float tab_bar_height() const;
+    float toolbar_height() const;
+    float find_bar_height() const;
     float chrome_height() const;
+    void update_autocomplete();
     ViewTransform view_transform() const;
     void paint_chrome_into(DisplayList& dl) const;
     void zoom_at(float new_scale, float focal_screen_x, float focal_screen_y, bool smooth);
@@ -142,6 +170,11 @@ private:
 
     bool        _url_focused = false;
     std::string _url_input;
+    bool        _find_open = false;
+    bool        _find_focused = false;
+    std::string _find_query;
+    std::vector<AutocompleteItem> _autocomplete_items;
+    int         _autocomplete_idx = -1;
     bool        _local_loading = false;
     float       _local_progress = 0.0f;
     bool        _dirty_chrome = true;

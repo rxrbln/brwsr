@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace brwsr {
@@ -45,10 +46,19 @@ enum class KeyCode : uint16_t {
     Home,
     End,
     F5,
+    F11,
+    F12,
     CharA,
     CharC,
+    CharD,
+    CharF,
+    CharI,
     CharL,
+    CharR,
+    CharS,
+    CharT,
     CharV,
+    CharW,
     CharX,
     Plus,
     Minus,
@@ -58,7 +68,7 @@ enum class KeyCode : uint16_t {
 struct InputEvent {
     EventType type = EventType::Quit;
     int       x = 0, y = 0;
-    int       button = 0;       // 0=left, 1=right, 2=middle
+    int       button = 0;       // W3C MouseEvent.button: 0=left, 1=middle, 2=right
     uint32_t  buttons_mask = 0; // W3C MouseEvent.buttons bitmask (1=left, 2=right, 4=middle)
     int       wheel_x = 0;
     int       wheel_y = 0;
@@ -78,6 +88,8 @@ struct InputEvent {
     std::string text;
 };
 
+using PlatformEvent = InputEvent;
+
 class PlatformWindow {
 public:
     PlatformWindow();
@@ -89,6 +101,8 @@ public:
     bool create(const std::string& title, int width, int height, bool want_gl);
     void destroy();
     void set_title(const std::string& title);
+    void set_fullscreen(bool fullscreen);
+    bool is_fullscreen() const;
 
     bool has_gl() const;
     int  width() const;
@@ -100,7 +114,7 @@ public:
     void sleep_ms(int ms);
 
     static std::string get_clipboard_text();
-    static void set_clipboard_text(const std::string& text);
+    static void set_clipboard_text(std::string_view text);
 
 private:
     struct Impl;

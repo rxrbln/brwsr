@@ -15,6 +15,7 @@ namespace brwsr {
 struct PlatformWindow::Impl {
     int  w = 1280, h = 800;
     bool gl_ok = false;
+    bool fullscreen = false;
 #ifdef BRWSR_HAS_SDL2
     SDL_Window*   win = nullptr;
     SDL_GLContext gl_ctx = nullptr;
@@ -89,6 +90,17 @@ void PlatformWindow::set_title(const std::string& title) {
 #endif
 }
 
+void PlatformWindow::set_fullscreen(bool fullscreen) {
+    _impl->fullscreen = fullscreen;
+#ifdef BRWSR_HAS_SDL2
+    if (_impl->win) {
+        SDL_SetWindowFullscreen(_impl->win, fullscreen ? SDL_WINDOW_FULLSCREEN_DESKTOP : 0);
+    }
+#endif
+}
+
+bool PlatformWindow::is_fullscreen() const { return _impl->fullscreen; }
+
 bool PlatformWindow::has_gl() const { return _impl->gl_ok; }
 int  PlatformWindow::width() const { return _impl->w; }
 int  PlatformWindow::height() const { return _impl->h; }
@@ -135,7 +147,9 @@ void PlatformWindow::poll_events(std::vector<InputEvent>& out) {
             ie.type = (ev.type == SDL_MOUSEBUTTONDOWN) ? EventType::MouseDown : EventType::MouseUp;
             ie.x = ev.button.x;
             ie.y = ev.button.y;
-            ie.button = (ev.button.button == SDL_BUTTON_LEFT) ? 0 : (ev.button.button == SDL_BUTTON_RIGHT ? 1 : 2);
+            ie.button = (ev.button.button == SDL_BUTTON_LEFT) ? 0
+                      : (ev.button.button == SDL_BUTTON_MIDDLE ? 1
+                      : (ev.button.button == SDL_BUTTON_RIGHT ? 2 : 0));
             uint32_t st = SDL_GetMouseState(nullptr, nullptr);
             ie.buttons_mask = ((st & SDL_BUTTON_LMASK) ? 1u : 0u) |
                               ((st & SDL_BUTTON_RMASK) ? 2u : 0u) |
@@ -223,10 +237,19 @@ void PlatformWindow::poll_events(std::vector<InputEvent>& out) {
             case SDLK_HOME:      ie.key = KeyCode::Home;      ie.key_name = "Home";      ie.key_code = "Home";      ie.dom_key_code = 36; break;
             case SDLK_END:       ie.key = KeyCode::End;       ie.key_name = "End";       ie.key_code = "End";       ie.dom_key_code = 35; break;
             case SDLK_F5:        ie.key = KeyCode::F5;        ie.key_name = "F5";        ie.key_code = "F5";        ie.dom_key_code = 116; break;
+            case SDLK_F11:       ie.key = KeyCode::F11;       ie.key_name = "F11";       ie.key_code = "F11";       ie.dom_key_code = 122; break;
+            case SDLK_F12:       ie.key = KeyCode::F12;       ie.key_name = "F12";       ie.key_code = "F12";       ie.dom_key_code = 123; break;
             case SDLK_a:         ie.key = KeyCode::CharA; break;
             case SDLK_c:         ie.key = KeyCode::CharC; break;
+            case SDLK_d:         ie.key = KeyCode::CharD; break;
+            case SDLK_f:         ie.key = KeyCode::CharF; break;
+            case SDLK_i:         ie.key = KeyCode::CharI; break;
             case SDLK_l:         ie.key = KeyCode::CharL; break;
+            case SDLK_r:         ie.key = KeyCode::CharR; break;
+            case SDLK_s:         ie.key = KeyCode::CharS; break;
+            case SDLK_t:         ie.key = KeyCode::CharT; break;
             case SDLK_v:         ie.key = KeyCode::CharV; break;
+            case SDLK_w:         ie.key = KeyCode::CharW; break;
             case SDLK_x:         ie.key = KeyCode::CharX; break;
             case SDLK_PLUS:
             case SDLK_EQUALS:
@@ -315,10 +338,10 @@ std::string PlatformWindow::get_clipboard_text() {
     return g_fallback_clipboard;
 }
 
-void PlatformWindow::set_clipboard_text(const std::string& text) {
-    g_fallback_clipboard = text;
+void PlatformWindow::set_clipboard_text(std::string_view text) {
+    g_fallback_clipboard.assign(text.data(), text.size());
 #ifdef BRWSR_HAS_SDL2
-    if (SDL_WasInit(SDL_INIT_VIDEO)) SDL_SetClipboardText(text.c_str());
+    if (SDL_WasInit(SDL_INIT_VIDEO)) SDL_SetClipboardText(g_fallback_clipboard.c_str());
 #endif
 }
 

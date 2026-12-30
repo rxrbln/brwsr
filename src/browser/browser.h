@@ -46,20 +46,90 @@ struct ViewportMeta {
 
 ViewportMeta parse_viewport_meta(std::string_view content);
 
+struct TabState {
+    Url url;
+    std::string title;
+    std::string html_cache;
+    std::vector<Url> history;
+    int history_idx = -1;
+    float scroll_x = 0.0f;
+    float scroll_y = 0.0f;
+    float zoom = 1.0f;
+};
+
+struct FindMatch {
+    Rect rect;
+    const Node* node = nullptr;
+};
+
+struct BookmarkEntry {
+    std::string url;
+    std::string title;
+};
+
+struct HistoryEntry {
+    std::string url;
+    std::string title;
+    int64_t timestamp = 0;
+};
+
+struct AutocompleteItem {
+    std::string url;
+    std::string title;
+    bool is_bookmark = false;
+};
+
+enum class ContextAction : uint8_t {
+    Back,
+    Forward,
+    Reload,
+    Copy,
+    Paste,
+    OpenLinkInNewTab,
+    SavePage,
+    SaveImage,
+    ToggleDevTools,
+};
+
+struct ContextMenuItem {
+    std::string label;
+    ContextAction action = ContextAction::Reload;
+    bool enabled = true;
+};
+
+struct DownloadRecord {
+    std::string url;
+    std::string filename;
+    std::string saved_path;
+    size_t bytes = 0;
+    bool completed = false;
+    bool failed = false;
+};
+
 class Browser {
 public:
     static constexpr float kChromeHeight = 44.0f;
     static constexpr float kTouchChromeHeight = 48.0f;
+    static constexpr float kTabBarHeight = 28.0f;
+    static constexpr float kFindBarHeight = 36.0f;
 
     Browser(int width = 1280, int height = 800, bool headless = false,
             DeviceProfile profile = DeviceProfile::Desktop);
+    ~Browser();
 
     void set_device_profile(DeviceProfile profile);
     DeviceProfile device_profile() const { return _profile; }
     bool is_touch_device() const { return _profile != DeviceProfile::Desktop; }
     void set_dpr(float dpr);
     float dpr() const { return _dpr; }
-    float chrome_height() const { return _headless ? 0.0f : (is_touch_device() ? kTouchChromeHeight : kChromeHeight); }
+    bool show_tab_bar() const { return !_headless && _tabs.size() > 1 && _w >= 320 && _h >= 240; }
+    float tab_bar_height() const { return show_tab_bar() ? kTabBarHeight : 0.0f; }
+    float toolbar_height() const { return _headless ? 0.0f : (is_touch_device() ? kTouchChromeHeight : kChromeHeight); }
+    float find_bar_height() const { return (!_headless && _find_open) ? kFindBarHeight : 0.0f; }
+    float chrome_height() const {
+        if (_headless) return 0.0f;
+        return tab_bar_height() + toolbar_height() + find_bar_height();
+    }
     MediaEnv media_env() const;
 
     bool navigate(std::string_view url_str, bool push_history = true);
@@ -119,7 +189,65 @@ public:
     bool user_scalable() const { return _user_scalable; }
     void sync_scroll_from_compositor(float sx, float sy, float zoom);
     void copy_page_display_list(DisplayList& out) const;
+    void copy_overlay_cmds(std::vector<DrawCmd>& out) const;
+    bool has_interactive_overlay() const { return _open_select != nullptr || _ctx_open || _devtools_open; }
     std::shared_ptr<const DisplayList> page_display_list_snapshot() const { return _page_dl_snap; }
+
+    // Multi-Tab UI
+    size_t tab_count() const { return _tabs.size(); }
+    int active_tab_index() const { return _active_tab; }
+    const std::vector<TabState>& tabs() const { return _tabs; }
+    int new_tab(std::string_view url = "about:home", bool switch_to = true);
+    void close_tab(int index = -1);
+    void switch_tab(int index);
+    void cycle_tab(bool backwards = false);
+
+    // Find-in-Page (Ctrl+F)
+    void open_find();
+    void close_find();
+    bool find_open() const { return _find_open; }
+    void set_find_query(std::string_view query);
+    const std::string& find_query() const { return _find_query; }
+    void find_next(bool backwards = false);
+    size_t find_match_count() const { return _find_matches.size(); }
+    int find_active_index() const { return _find_active; }
+    const std::vector<FindMatch>& find_matches() const { return _find_matches; }
+
+    // Bookmarks, Persistent History & URL Autocomplete
+    void set_config_dir(std::string_view dir);
+    bool is_bookmarked(std::string_view url) const;
+    bool is_current_bookmarked() const;
+    bool toggle_bookmark();
+    const std::vector<BookmarkEntry>& bookmarks() const { return _bookmarks; }
+    const std::vector<HistoryEntry>& browsing_history() const { return _browsing_history; }
+    std::vector<AutocompleteItem> autocomplete_suggestions(std::string_view query, size_t limit = 6) const;
+
+    // Context Menu
+    bool context_menu_open() const { return _ctx_open; }
+    const std::vector<ContextMenuItem>& context_menu_items() const { return _ctx_items; }
+    void open_context_menu(int mx, int my, Node* hit);
+    void close_context_menu();
+    bool execute_context_action(ContextAction action);
+
+    // Minimal DevTools / Console Drawer
+    void toggle_devtools();
+    void set_devtools_open(bool open);
+    bool devtools_open() const { return _devtools_open; }
+    size_t dom_node_count() const;
+    size_t layout_box_count() const;
+    int64_t last_load_time_ms() const { return _last_load_ms; }
+    const std::vector<std::string>& console_messages() const { return _console_logs; }
+    std::string inspector_summary() const;
+
+    // Download Manager & Status Banner
+    void set_download_dir(std::string_view dir);
+    const std::string& download_dir() const { return _download_dir; }
+    bool start_download(const Url& url, std::string_view suggested_name = {});
+    const std::vector<DownloadRecord>& downloads() const { return _downloads; }
+    const std::string& status_banner() const { return _banner_text; }
+
+    // CSS Transitions Runtime
+    size_t active_transition_count() const { return _active_transitions.size(); }
 
     const DisplayList& display_list() const { return _dl; }
     const SoftwareRenderer& software_renderer() const { return _sw; }
@@ -158,9 +286,29 @@ private:
     void run_scripts(Node* node);
     int64_t initial_load_elapsed_ms() const;
     int64_t initial_load_remaining_ms() const;
+    void recompute_styles();
     void paint_chrome(DisplayList& dl);
-    void paint_select_popup(DisplayList& dl);
+    void paint_overlays(std::vector<DrawCmd>& dst) const;
+    void paint_select_popup(std::vector<DrawCmd>& dst) const;
+    void paint_context_menu(std::vector<DrawCmd>& dst) const;
+    void paint_devtools_drawer(std::vector<DrawCmd>& dst) const;
+    void paint_status_banner(std::vector<DrawCmd>& dst) const;
+    void paint_autocomplete_popup(std::vector<DrawCmd>& dst) const;
+    void save_active_tab_state();
+    void sync_active_tab_meta();
+    void update_find_matches(bool scroll_to_first);
+    void update_autocomplete();
+    void load_persistent_data();
+    void save_bookmarks() const;
+    void save_history() const;
+    void record_history(const Url& url, std::string_view title);
+    void show_banner(std::string msg, float seconds = 4.0f);
+    void log_console(std::string msg);
+    void sync_js_console();
+    bool save_downloaded_bytes(std::string_view url_str, std::string_view suggested_name,
+                               const std::vector<uint8_t>& data);
     bool tick_css_animations(float dt_sec);
+    bool tick_css_transitions(float dt_sec);
     bool tick_media_players(float dt_sec);
     MediaElementPlayer* ensure_media_player(Node* node);
     void load_media_element(Node* node, std::string_view override_src = {});
@@ -252,10 +400,72 @@ private:
     std::unordered_set<std::string> _failed_image_urls;
     std::unordered_set<std::string> _failed_iframe_keys;
     std::unordered_map<uint64_t, std::string> _pending_async_images;
+    std::unordered_map<uint64_t, std::pair<std::string, std::string>> _pending_async_downloads;
     bool                            _initial_load_done = false;
     int64_t                         _load_start_ms = 0;
+    int64_t                         _last_load_ms = 0;
     int64_t                         _iframe_load_ms = 0;
     size_t                          _total_ext_scripts = 0;
+
+    // Multi-Tab UI state
+    std::vector<TabState>           _tabs;
+    int                             _active_tab = 0;
+    std::string                     _active_html_source;
+
+    // Find-in-Page state
+    bool                            _find_open = false;
+    bool                            _find_focused = false;
+    std::string                     _find_query;
+    std::vector<FindMatch>          _find_matches;
+    int                             _find_active = -1;
+
+    // Bookmarks, Persistent History & Autocomplete
+    std::string                     _config_dir;
+    bool                            _config_dir_explicit = false;
+    std::vector<BookmarkEntry>      _bookmarks;
+    std::vector<HistoryEntry>       _browsing_history;
+    std::vector<AutocompleteItem>   _autocomplete_items;
+    int                             _autocomplete_idx = -1;
+
+    // Context Menu state
+    bool                            _ctx_open = false;
+    float                           _ctx_x = 0.0f;
+    float                           _ctx_y = 0.0f;
+    int                             _ctx_hover = -1;
+    std::vector<ContextMenuItem>    _ctx_items;
+    std::string                     _ctx_link_url;
+    std::string                     _ctx_image_url;
+    std::string                     _ctx_copy_text;
+
+    // DevTools Drawer & Console state
+    bool                            _devtools_open = false;
+    std::vector<std::string>        _console_logs;
+
+    // Download Manager & Status Banner
+    std::string                     _download_dir;
+    std::vector<DownloadRecord>     _downloads;
+    std::string                     _banner_text;
+    float                           _banner_timer_sec = 0.0f;
+
+    // CSS Transitions Runtime
+    struct ActiveTransition {
+        float elapsed = 0.0f;
+        float duration = 0.0f;
+        bool  anim_opacity = false;
+        float start_opacity = 1.0f;
+        float end_opacity = 1.0f;
+        bool  anim_bg = false;
+        Color start_bg;
+        Color end_bg;
+        bool  anim_color = false;
+        Color start_color;
+        Color end_color;
+        bool  anim_transform = false;
+        float start_tx = 0.0f, start_ty = 0.0f, start_sx = 1.0f, start_sy = 1.0f, start_rot = 0.0f;
+        float end_tx = 0.0f,   end_ty = 0.0f,   end_sx = 1.0f,   end_sy = 1.0f,   end_rot = 0.0f;
+    };
+    std::unordered_map<const Node*, ActiveTransition> _active_transitions;
+    std::vector<DrawCmd>            _overlay_cmds;
 
     float _scroll_x = 0.0f, _target_scroll_x = 0.0f;
     float _scroll_y = 0.0f, _target_scroll_y = 0.0f;
