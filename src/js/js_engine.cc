@@ -404,7 +404,6 @@ void untrack_children(DomBridge* b, Node* n) {
             it = n->children.erase(it);
             owned->parent = nullptr;
             owned->set_connected_recursive(false);
-            if (owned->id == 0 && b->doc) owned->id = b->doc->next_id++;
             uint32_t cid = owned->id;
             b->node_ptrs[cid] = owned.get();
             b->detached_nodes[cid] = std::move(owned);
@@ -741,18 +740,11 @@ bool insert_node_before(DomBridge* b, Node* parent, Node* child, Node* ref) {
     if (is_fragment(child)) {
         size_t pos = parent->children.size();
         if (ref) {
-            bool found = false;
-            for (size_t i = 0; i < parent->children.size(); ++i) {
-                if (parent->children[i].get() == ref) {
-                    pos = i;
-                    found = true;
-                    break;
-                }
-            }
-            if (!found) return false;
+            pos = parent->children.index_of(ref);
+            if (pos == parent->children.size()) return false;
         }
         std::vector<std::unique_ptr<Node>> moved;
-        moved.swap(child->children);
+        moved = child->children.take_all();
         parent->insert_children_before(pos, std::move(moved));
         mark_dom_mutated(b->doc, parent, true, true);
         return true;
@@ -768,12 +760,10 @@ bool insert_node_before(DomBridge* b, Node* parent, Node* child, Node* ref) {
         return true;
     }
 
-    for (size_t i = 0; i < parent->children.size(); ++i) {
-        if (parent->children[i].get() == ref) {
-            parent->insert_child_before(std::move(owned), i);
-            mark_dom_mutated(b->doc, parent, true, true);
-            return true;
-        }
+    if (const size_t pos = parent->children.index_of(ref); pos < parent->children.size()) {
+        parent->insert_child_before(std::move(owned), pos);
+        mark_dom_mutated(b->doc, parent, true, true);
+        return true;
     }
 
     // ref not found in parent: restore detached node
@@ -785,12 +775,11 @@ bool insert_node_before(DomBridge* b, Node* parent, Node* child, Node* ref) {
 std::unique_ptr<Node> clone_node_rec(DomBridge* br, Document* doc, const Node* src, bool deep) {
     if (!doc || !src) return nullptr;
     auto copy = std::make_unique<Node>();
-    copy->id = doc->next_id++;
     copy->type = src->type;
     copy->tag = src->tag;
     copy->text = src->text;
     copy->attrs = src->attrs;
-    copy->owner_doc = src->owner_doc ? src->owner_doc : doc;
+    (src->owner_doc ? static_cast<Document*>(src->owner_doc) : doc)->adopt(copy.get());
     if (br) {
         auto nit = br->crypto_nonces.find(src->id);
         if (nit != br->crypto_nonces.end()) {
@@ -1989,12 +1978,11 @@ JSVal wrap_node(DomBridge* b, Node* n) {
     if (!b || !n) return JS_NULL;
     if (b->doc && n == b->doc->root.get() && b->doc_obj)
         return fromPtr(TAG_OBJ, b->doc_obj);
-    if (n->id == 0 && b->doc) n->id = b->doc->next_id++;
-    if (!n->owner_doc && b->doc) {
+    if (b->doc && !n->owner_doc) {
         Node* p = n->parent ? n->parent : n->shadow_host;
-        n->owner_doc = (p && p->owner_doc) ? p->owner_doc : b->doc;
+        ((p && p->owner_doc) ? static_cast<Document*>(p->owner_doc) : b->doc)->adopt(n);
     }
-    if (n->id != 0 && n->owner_doc) n->owner_doc->register_node(n);
+    if (b->doc && !n->owner_doc->same_page(*b->doc)) n->owner_doc->join_page(*b->doc);
     b->node_ptrs[n->id] = n;
     if (n->type == NodeType::Document) {
         auto dit = b->iframe_doc_wrappers.find(n->id);
@@ -14091,7 +14079,6 @@ void refresh_import_maps(DomBridge* b) {
         if (n->is_element() && n->tag == "script") {
             std::string t = ascii_lower(trim(n->attr("type")));
             if (t == "importmap") {
-                if (n->id == 0) n->id = b->doc->next_id++;
                 if (b->import_map.parsed_script_ids.insert(n->id).second) {
                     parse_import_map_into(b, n->text_content());
                 }
@@ -14977,16 +14964,6 @@ void install_native_dom_prototypes(DomBridge* b, JSObject* node_proto, JSObject*
                 if (was_connected) detach_and_collect_ce_children(br, n, old_ce);
                 untrack_children(br, n);
                 parse_html_fragment(*br->doc, n, r->toString(a[0]));
-                if (n->owner_doc && n->owner_doc != br->doc) {
-                    Document* od = n->owner_doc;
-                    std::function<void(Node*)> fix_od = [&](Node* cur) {
-                        cur->owner_doc = od;
-                        for (const auto& ch : cur->children) fix_od(ch.get());
-                        if (cur->shadow_root) fix_od(cur->shadow_root.get());
-                        if (cur->template_content) fix_od(cur->template_content.get());
-                    };
-                    for (const auto& ch : n->children) fix_od(ch.get());
-                }
                 notify_ce_disconnect_list(br, r, old_ce);
                 if (!is_template && br->has_custom_elements) {
                     std::vector<Node*> new_ce;
@@ -15052,31 +15029,16 @@ void install_native_dom_prototypes(DomBridge* b, JSObject* node_proto, JSObject*
             bool old_has_ce = br->has_custom_elements && was_connected && subtree_has_custom_tag(n, br->doc);
             auto tmp = br->doc->create_element("#document-fragment");
             parse_html_fragment(*br->doc, tmp.get(), r->toString(a[0]));
-            if (parent->owner_doc && parent->owner_doc != br->doc) {
-                Document* od = parent->owner_doc;
-                std::function<void(Node*)> fix_od = [&](Node* cur) {
-                    cur->owner_doc = od;
-                    for (const auto& ch : cur->children) fix_od(ch.get());
-                    if (cur->shadow_root) fix_od(cur->shadow_root.get());
-                    if (cur->template_content) fix_od(cur->template_content.get());
-                };
-                for (const auto& ch : tmp->children) fix_od(ch.get());
-            }
             if (enc_sr && !slot_touched && subtree_has_slot(tmp.get())) slot_touched = true;
-            size_t pos = 0;
-            bool found = false;
-            for (size_t i = 0; i < parent->children.size(); ++i) {
-                if (parent->children[i].get() == n) { pos = i; found = true; break; }
-            }
-            if (!found) return JS_UNDEF;
+            const size_t pos = parent->children.index_of(n);
+            if (pos == parent->children.size()) return JS_UNDEF;
             std::vector<Node*> new_ce;
             if (br->has_custom_elements) {
                 for (const auto& ch : tmp->children) {
                     if (subtree_has_custom_tag(ch.get(), br->doc)) new_ce.push_back(ch.get());
                 }
             }
-            parent->insert_children_before(pos, std::move(tmp->children));
-            tmp->children.clear();
+            parent->insert_children_before(pos, tmp->children.take_all());
             if (auto owned = parent->remove_child(n)) {
                 uint32_t nid = owned->id;
                 br->detached_nodes[nid] = std::move(owned);
@@ -18221,16 +18183,7 @@ void init_dom_bindings(DomBridge* b) {
             // HTML5 §4.8.5: Every connected or created <iframe> starts with an about:blank Document
             auto blank = parse_html("<!doctype html><html><head></head><body></body></html>");
             if (blank && blank->root) {
-                blank->on_node_destroyed = br->doc->on_node_destroyed;
-                std::function<void(Node*)> reindex = [&](Node* sn) {
-                    if (!sn) return;
-                    sn->id = br->doc->next_id++;
-                    blank->register_node(sn);
-                    br->node_ptrs[sn->id] = sn;
-                    for (const auto& ch : sn->children) reindex(ch.get());
-                };
-                reindex(blank->root.get());
-                blank->next_id = br->doc->next_id;
+                blank->join_page(*br->doc);
                 n->iframe_doc = std::shared_ptr<Document>(std::move(blank));
             }
         }
@@ -18395,7 +18348,7 @@ void init_dom_bindings(DomBridge* b) {
             Node* droot = unwrap_node(rr, th);
             auto el = b2->doc->create_element(rr->toString(aa[0]));
             Node* raw = el.get();
-            if (droot && droot->owner_doc) raw->owner_doc = droot->owner_doc;
+            if (droot && droot->owner_doc) droot->owner_doc->adopt(raw);
             b2->detached_nodes[raw->id] = std::move(el);
             return wrap_node(b2, raw);
         }, "createElement"));
@@ -18405,7 +18358,7 @@ void init_dom_bindings(DomBridge* b) {
             Node* droot = unwrap_node(rr, th);
             auto el = b2->doc->create_element(rr->toString(aa[1]));
             Node* raw = el.get();
-            if (droot && droot->owner_doc) raw->owner_doc = droot->owner_doc;
+            if (droot && droot->owner_doc) droot->owner_doc->adopt(raw);
             b2->detached_nodes[raw->id] = std::move(el);
             return wrap_node(b2, raw);
         }, "createElementNS"));
@@ -18415,7 +18368,7 @@ void init_dom_bindings(DomBridge* b) {
             Node* droot = unwrap_node(rr, th);
             auto tn = b2->doc->create_text(ac > 0 ? rr->toString(aa[0]) : std::string{});
             Node* raw = tn.get();
-            if (droot && droot->owner_doc) raw->owner_doc = droot->owner_doc;
+            if (droot && droot->owner_doc) droot->owner_doc->adopt(raw);
             b2->detached_nodes[raw->id] = std::move(tn);
             return wrap_node(b2, raw);
         }, "createTextNode"));
@@ -18425,7 +18378,7 @@ void init_dom_bindings(DomBridge* b) {
             Node* droot = unwrap_node(rr, th);
             auto cn = b2->doc->create_comment(ac > 0 ? rr->toString(aa[0]) : std::string{});
             Node* raw = cn.get();
-            if (droot && droot->owner_doc) raw->owner_doc = droot->owner_doc;
+            if (droot && droot->owner_doc) droot->owner_doc->adopt(raw);
             b2->detached_nodes[raw->id] = std::move(cn);
             return wrap_node(b2, raw);
         }, "createComment"));
@@ -18435,7 +18388,7 @@ void init_dom_bindings(DomBridge* b) {
             Node* droot = unwrap_node(rr, th);
             auto frag = b2->doc->create_element("#document-fragment");
             Node* raw = frag.get();
-            if (droot && droot->owner_doc) raw->owner_doc = droot->owner_doc;
+            if (droot && droot->owner_doc) droot->owner_doc->adopt(raw);
             b2->detached_nodes[raw->id] = std::move(frag);
             return wrap_node(b2, raw);
         }, "createDocumentFragment"));
@@ -18443,18 +18396,17 @@ void init_dom_bindings(DomBridge* b) {
             auto* b2 = get_bridge(rr);
             if (!b2 || !b2->doc || ac < 1) return JS_NULL;
             Node* droot = unwrap_node(rr, th);
-            Document* target_doc = (droot && droot->owner_doc) ? droot->owner_doc : b2->doc;
+            Document* target_doc = (droot && droot->owner_doc) ? static_cast<Document*>(droot->owner_doc) : b2->doc;
             Node* src = unwrap_node(rr, aa[0]);
             if (!src) return JS_NULL;
             bool deep = (ac >= 2) ? isTruthy(aa[1]) : false;
             std::function<std::unique_ptr<Node>(const Node*)> clone_rec = [&](const Node* s) -> std::unique_ptr<Node> {
                 auto c = std::make_unique<Node>();
-                c->id = b2->doc->next_id++;
                 c->type = s->type;
                 c->tag = s->tag;
                 c->text = s->text;
                 c->attrs = s->attrs;
-                c->owner_doc = target_doc;
+                target_doc->adopt(c.get());
                 if (deep) {
                     for (const auto& ch : s->children) c->append_child(clone_rec(ch.get()));
                 }
@@ -18544,19 +18496,9 @@ void init_dom_bindings(DomBridge* b) {
         auto parsed = parse_html(html);
         if (!parsed || !parsed->root) return JS_UNDEF;
 
-        std::function<void(Node*)> reindex = [&](Node* sn) {
-            if (!sn) return;
-            sn->id = br->doc->next_id++;
-            br->node_ptrs[sn->id] = sn;
-            for (const auto& ch : sn->children) reindex(ch.get());
-        };
         sdoc->root->clear_children();
-        for (auto& ch : parsed->root->children) {
-            reindex(ch.get());
-            sdoc->root->append_child(std::move(ch));
-        }
+        sdoc->root->insert_children_before(0, parsed->root->children.take_all());
         sdoc->title = parsed->title;
-        sdoc->next_id = br->doc->next_id;
         sdoc->mark_dirty();
         br->doc->mark_dirty();
 
@@ -19665,7 +19607,6 @@ void init_dom_bindings(DomBridge* b) {
                     return JS_UNDEF;
                 }
                 if (Node* nd = unwrap_node(r, th)) {
-                    if (nd->id == 0 && br->doc) nd->id = br->doc->next_id++;
                     add_listener(br, r, nd->id, a, argc);
                     return JS_UNDEF;
                 }
@@ -19698,7 +19639,6 @@ void init_dom_bindings(DomBridge* b) {
                     return dispatch_js_event(r, kDocNodeId, a, argc);
                 }
                 if (Node* nd = unwrap_node(r, th)) {
-                    if (nd->id == 0 && br->doc) nd->id = br->doc->next_id++;
                     return dispatch_js_event(r, nd->id, a, argc);
                 }
             }
@@ -19998,31 +19938,18 @@ struct JsEngine::Impl {
     JsEngine::ClipboardWriteHandler   clipboard_write_handler;
     JsEngine::FullscreenHandler       fullscreen_handler;
 
-    static void clear_detached_owner_docs(DomBridge& b) {
-        if (b.detached_nodes.empty()) return;
-        std::function<void(Node*)> clear_rec = [&](Node* cur) {
-            if (!cur) return;
-            cur->owner_doc = nullptr;
-            if (cur->iframe_doc) {
-                cur->iframe_doc->on_node_destroyed = nullptr;
-                if (cur->iframe_doc->root) clear_rec(cur->iframe_doc->root.get());
-            }
-            if (cur->shadow_root) clear_rec(cur->shadow_root.get());
-            if (cur->template_content) clear_rec(cur->template_content.get());
-            for (const auto& ch : cur->children) clear_rec(ch.get());
-        };
-        for (auto& kv : b.detached_nodes) clear_rec(kv.second.get());
+    void detach() {
+        if (!active) return;
+        DomBridge& b = active->bridge;
+        b.detached = true;
+        b.doc = nullptr;
+        b.node_ptrs.clear();
+        b.iframe_root_to_el.clear();
         b.detached_nodes.clear();
+        active.reset();
     }
 
-    ~Impl() {
-        if (active) {
-            active->bridge.detached = true;
-            active->bridge.doc = nullptr;
-            clear_detached_owner_docs(active->bridge);
-            active.reset();
-        }
-    }
+    ~Impl() { detach(); }
 };
 
 bool wrapper_has_js_expandos(const JSRuntime* rt, const DomBridge* b, const JSObject* o) {
@@ -20075,9 +20002,6 @@ void cleanup_reclaimed_subtree(DomBridge* b, Node* n) {
     // Clear host focused_node before clearing owner_doc so Document::set_focused never
     // walks a freed iframe or detached node pointer.
     if (b->doc && b->doc->focused_node == n) b->doc->focused_node = nullptr;
-    // Clear owner_doc for detached sub-document (iframe) nodes so ~Node() never
-    // dereferences an already-destroyed iframe Document during GC reclamation.
-    if (n->owner_doc && n->owner_doc != b->doc) n->owner_doc = nullptr;
     b->node_ptrs.erase(id);
     b->node_wrappers.erase(id);
     b->crypto_nonces.erase(id);
@@ -20140,13 +20064,8 @@ void mark_dom_bridge_roots(JSRuntime* rt, void* userdata) {
         uint32_t nid = kv.first;
         Node* n = b->doc ? b->doc->find_by_node_id(nid) : nullptr;
         bool connected = n && n->connected;
-        if (!connected && !n && !live_iframe_docs.empty()) {
-            for (Document* sdoc : live_iframe_docs) {
-                if (Node* sn = sdoc->find_by_node_id(nid); sn && sn->connected) {
-                    connected = true;
-                    break;
-                }
-            }
+        if (connected && n->owner_doc != b->doc) {
+            connected = std::find(live_iframe_docs.begin(), live_iframe_docs.end(), n->owner_doc) != live_iframe_docs.end();
         }
         if (connected) {
             rt->markObj(obj);
@@ -20214,6 +20133,8 @@ JsEngine::JsEngine() : _impl(std::make_unique<Impl>()) {}
 JsEngine::~JsEngine() = default;
 
 bool JsEngine::available() const { return true; }
+
+void JsEngine::detach() { _impl->detach(); }
 
 void JsEngine::set_module_fetcher(ModuleFetcher fn) {
     _impl->module_fetcher = std::move(fn);
@@ -20379,13 +20300,7 @@ void JsEngine::set_audio_push_handler(AudioPushHandler fn) {
 void JsEngine::attach(Document* doc, const std::string& url, int vw, int vh,
                       float dpr, bool coarse_pointer,
                       std::shared_ptr<FontEngine> shared_fonts) {
-    if (_impl->active) {
-        _impl->active->bridge.detached = true;
-        _impl->active->bridge.doc = nullptr;
-        _impl->active->bridge.node_ptrs.clear();
-        _impl->active->bridge.iframe_root_to_el.clear();
-        Impl::clear_detached_owner_docs(_impl->active->bridge);
-    }
+    _impl->detach();
     auto st = std::make_shared<Impl::RuntimeState>();
     st->rt = std::make_unique<JSRuntime>();
     st->rt->jitEnabled = (std::getenv("BRWSR_NO_JIT") == nullptr);
@@ -20666,22 +20581,6 @@ void JsEngine::notify_node_destroyed(const Node* n) {
     if (b.doc && b.doc->focused_node) {
         for (const Node* fp = b.doc->focused_node; fp; fp = fp->parent) {
             if (fp == n) { b.doc->focused_node = nullptr; break; }
-        }
-    }
-    if (n->is_document() && n->owner_doc && n->owner_doc != b.doc) {
-        Document* dead_doc = n->owner_doc;
-        if (b.doc && b.doc->focused_node && b.doc->focused_node->owner_doc == dead_doc) {
-            b.doc->focused_node = nullptr;
-        }
-        if (!b.detached_nodes.empty()) {
-            std::function<void(Node*)> clear_dead_doc = [&](Node* cur) {
-                if (!cur) return;
-                if (cur->owner_doc == dead_doc) cur->owner_doc = nullptr;
-                if (cur->shadow_root) clear_dead_doc(cur->shadow_root.get());
-                if (cur->template_content) clear_dead_doc(cur->template_content.get());
-                for (const auto& ch : cur->children) clear_dead_doc(ch.get());
-            };
-            for (auto& kv : b.detached_nodes) clear_dead_doc(kv.second.get());
         }
     }
     b.win_name_gen = 0;
@@ -21593,6 +21492,7 @@ struct JsEngine::Impl {};
 JsEngine::JsEngine() : _impl(std::make_unique<Impl>()) {}
 JsEngine::~JsEngine() = default;
 bool JsEngine::available() const { return false; }
+void JsEngine::detach() {}
 void JsEngine::set_module_fetcher(ModuleFetcher) {}
 void JsEngine::set_module_batch_prefetcher(ModuleBatchPrefetcher) {}
 void JsEngine::set_bootstrap_gc_mode(bool) {}

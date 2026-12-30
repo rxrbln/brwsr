@@ -7952,10 +7952,18 @@ void test_wave2_browser_loader_redirects() {
 
 } // namespace
 
+void record_test_result(bool ok, const char* file, int line, const char* expr) {
+    if (ok) { ++g_pass; return; }
+    ++g_fail;
+    std::fprintf(stderr, "FAIL [%s:%d]: %s\n", file, line, expr);
+}
+
+void run_life_tests();
 void run_net_tests();
 extern int g_net_pass, g_net_fail;
 
 int main() {
+    run_life_tests();
     run_net_tests();
     g_pass += g_net_pass;
     g_fail += g_net_fail;

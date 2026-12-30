@@ -28,30 +28,129 @@ bool is_resource_node(const Node* n) {
     return t == "img" || t == "picture" || t == "source" || t == "video" || t == "audio" || t == "iframe";
 }
 
-void index_id_rec(Node* n,
-                  std::unordered_map<std::string, Node*, StringViewHash, StringViewEq>& out,
-                  std::unordered_map<std::string, uint32_t, StringViewHash, StringViewEq>& counts) {
-    if (!n) return;
-    if (n->is_element()) {
-        std::string_view id = n->id_attr();
-        if (!id.empty()) {
-            auto cit = counts.find(id);
-            if (cit == counts.end()) {
-                std::string key(id);
-                out.emplace(key, n);
-                counts.emplace(std::move(key), 1u);
-            } else {
-                ++cit->second;
-            }
-        }
-    }
-    for (const auto& ch : n->children) index_id_rec(ch.get(), out, counts);
+} // namespace
+
+NodeRef::NodeRef(const Node* n) {
+    if (!n || !n->owner_doc) return;
+    _table = n->owner_doc->_table;
+    _id = n->id;
 }
 
+void ChildList::renumber(size_t from, size_t to) {
+    for (size_t i = from; i < to; ++i) {
+        if (_v[i]) _v[i]->_child_slot = static_cast<uint32_t>(i);
+    }
+}
+
+void ChildList::push_back(Ptr n) {
+    // Reuse the front gap instead of growing, so append/remove-first queues stay bounded
+    if (_v.size() == _v.capacity() && _head > size()) {
+        _v.erase(_v.begin(), _v.begin() + static_cast<ptrdiff_t>(_head));
+        _head = 0;
+        renumber(0, _v.size());
+    }
+    if (n) n->_child_slot = static_cast<uint32_t>(_v.size());
+    _v.push_back(std::move(n));
+}
+
+ChildList::Ptr* ChildList::insert(Ptr* pos, Ptr n) {
+    const size_t at = static_cast<size_t>(pos - begin());
+    if (at >= size()) {
+        push_back(std::move(n));
+        return end() - 1;
+    }
+    if (at < size() / 2) {
+        if (_head == 0) {
+            const size_t gap = size() / 2 + 4;
+            std::vector<Ptr> grown(gap + _v.size());
+            std::move(_v.begin(), _v.end(), grown.begin() + static_cast<ptrdiff_t>(gap));
+            _v = std::move(grown);
+            _head = gap;
+            renumber(_head, _v.size());
+        }
+        std::move(begin(), begin() + at, begin() - 1);
+        --_head;
+        (*this)[at] = std::move(n);
+        renumber(_head, _head + at + 1);
+    } else {
+        _v.insert(_v.begin() + static_cast<ptrdiff_t>(_head + at), std::move(n));
+        renumber(_head + at, _v.size());
+    }
+    return begin() + at;
+}
+
+void ChildList::insert(size_t pos, std::vector<Ptr>&& nodes) {
+    if (nodes.size() == 1) {
+        insert(begin() + pos, std::move(nodes.front()));
+        return;
+    }
+    const size_t at = _head + pos;
+    _v.insert(_v.begin() + static_cast<ptrdiff_t>(at), std::make_move_iterator(nodes.begin()),
+              std::make_move_iterator(nodes.end()));
+    renumber(at, _v.size());
+}
+
+ChildList::Ptr* ChildList::erase(Ptr* pos) {
+    const size_t at = static_cast<size_t>(pos - begin());
+    if (at < size() / 2) {
+        std::move_backward(begin(), begin() + at, begin() + at + 1);
+        (*this)[0].reset();
+        ++_head;
+        renumber(_head, _head + at);
+    } else {
+        _v.erase(_v.begin() + static_cast<ptrdiff_t>(_head + at));
+        renumber(_head + at, _v.size());
+    }
+    if (empty()) clear();
+    return begin() + at;
+}
+
+std::vector<ChildList::Ptr> ChildList::take_all() {
+    if (_head) _v.erase(_v.begin(), _v.begin() + static_cast<ptrdiff_t>(_head));
+    _head = 0;
+    return std::exchange(_v, {});
+}
+
+size_t ChildList::index_of(const Node* child) const {
+    if (child && child->_child_slot >= _head && child->_child_slot < _v.size() &&
+        _v[child->_child_slot].get() == child) {
+        return child->_child_slot - _head;
+    }
+    size_t i = 0;
+    while (i < size() && (*this)[i].get() != child) ++i;
+    return i;
+}
+
+namespace {
+void adopt_inserted(Node* parent, Node* child) {
+    Document* doc = parent->owner_doc;
+    if (!doc || child->owner_doc == doc) return;
+    ++doc->_dom_gen;
+    doc->adopt(child);
+}
 } // namespace
 
 Node::~Node() {
-    if (owner_doc && !owner_doc->_destroying && id != 0) owner_doc->unregister_node(this);
+    if (owner_doc) owner_doc->release(this);
+    if (children.empty() && !shadow_root && !template_content) return;
+    // Destroy descendants from a list, so tree depth never turns into stack depth.
+    std::vector<std::unique_ptr<Node>> work;
+    auto take = [&work](Node& n) {
+        for (auto& ch : n.children) {
+            if (!ch) continue;
+            ch->parent = ch->prev_sibling = ch->next_sibling = nullptr;
+            work.push_back(std::move(ch));
+        }
+        n.children.clear();
+        if (n.template_content) work.push_back(std::move(n.template_content));
+        if (n.shadow_root) work.push_back(std::move(n.shadow_root));
+    };
+    take(*this);
+    while (!work.empty()) {
+        std::unique_ptr<Node> n = std::move(work.back());
+        work.pop_back();
+        take(*n);
+    }
 }
 
 const std::string* Node::find_attr(std::string_view name) const {
@@ -206,11 +305,9 @@ bool Node::toggle_class(std::string_view cls) {
 }
 
 void Node::append_text_content(std::string& out) const {
-    if (type == NodeType::Text) {
-        out.append(text);
-        return;
-    }
-    for (const auto& ch : children) ch->append_text_content(out);
+    walk_nodes(this, false, [&out](const Node* n) {
+        if (n->type == NodeType::Text) out.append(n->text);
+    });
 }
 
 std::string Node::text_content() const {
@@ -221,14 +318,21 @@ std::string Node::text_content() const {
 }
 
 void Node::set_connected_recursive(bool val) {
-    if (connected == val) return;
-    connected = val;
-    if (val && owner_doc) {
-        if (is_stylesheet_node(this)) owner_doc->stylesheets_dirty = true;
-        if (is_resource_node(this)) owner_doc->resources_dirty = true;
+    std::vector<Node*> work;
+    for (Node* n = this;;) {
+        if (n->connected != val) {
+            n->connected = val;
+            if (val && n->owner_doc) {
+                if (is_stylesheet_node(n)) n->owner_doc->stylesheets_dirty = true;
+                if (is_resource_node(n)) n->owner_doc->resources_dirty = true;
+            }
+            if (n->shadow_root) work.push_back(n->shadow_root.get());
+            for (const auto& ch : n->children) work.push_back(ch.get());
+        }
+        if (work.empty()) return;
+        n = work.back();
+        work.pop_back();
     }
-    if (shadow_root) shadow_root->set_connected_recursive(val);
-    for (const auto& ch : children) ch->set_connected_recursive(val);
 }
 
 void Node::set_text_content(std::string_view s) {
@@ -237,35 +341,23 @@ void Node::set_text_content(std::string_view s) {
         if (owner_doc && connected && is_stylesheet_node(parent)) owner_doc->stylesheets_dirty = true;
         return;
     }
-    if (owner_doc && connected) {
-        if (is_stylesheet_node(this)) owner_doc->stylesheets_dirty = true;
-        if (owner_doc->_id_map_valid && !children.empty()) {
-            for (const auto& ch : children) {
-                if (ch->is_element()) owner_doc->_on_subtree_detached(ch.get());
-            }
-        }
-    }
-    children.clear();
+    if (owner_doc && connected && is_stylesheet_node(this)) owner_doc->stylesheets_dirty = true;
+    clear_children();
     if (!s.empty()) {
         auto t = std::make_unique<Node>();
         t->type = NodeType::Text;
         t->text.assign(s.data(), s.size());
-        t->parent = this;
-        t->owner_doc = owner_doc;
-        t->connected = connected;
-        t->_child_idx = 0;
-        t->prev_sibling = nullptr;
-        t->next_sibling = nullptr;
-        children.push_back(std::move(t));
+        if (owner_doc) owner_doc->adopt(t.get());
+        append_child(std::move(t));
     }
 }
 
 void Node::relink_children() {
     Node* prev = nullptr;
-    uint32_t idx = 0;
+    children = ChildList(children.take_all());
     for (auto& ch : children) {
         ch->parent = this;
-        ch->_child_idx = idx++;
+        if (owner_doc && ch->owner_doc != owner_doc) owner_doc->adopt(ch.get());
         ch->prev_sibling = prev;
         ch->next_sibling = nullptr;
         if (prev) prev->next_sibling = ch.get();
@@ -283,20 +375,17 @@ Node* Node::append_child(std::unique_ptr<Node> child) {
     child->parent = this;
     Node* raw = child.get();
     Node* prev = children.empty() ? nullptr : children.back().get();
-    raw->_child_idx = static_cast<uint32_t>(children.size());
     raw->prev_sibling = prev;
     raw->next_sibling = nullptr;
     if (prev) prev->next_sibling = raw;
     children.push_back(std::move(child));
+    adopt_inserted(this, raw);
     raw->set_connected_recursive(connected);
-    if (owner_doc) {
-        if (raw->owner_doc != owner_doc) ++owner_doc->_dom_gen;
-        if (connected) {
-            if (is_stylesheet_node(raw) || is_stylesheet_node(this)) owner_doc->stylesheets_dirty = true;
-            if (is_resource_node(raw)) owner_doc->resources_dirty = true;
-            if (owner_doc->_id_map_valid && (raw->is_element() || !raw->children.empty())) {
-                owner_doc->_on_subtree_attached(raw);
-            }
+    if (owner_doc && connected) {
+        if (is_stylesheet_node(raw) || is_stylesheet_node(this)) owner_doc->stylesheets_dirty = true;
+        if (is_resource_node(raw)) owner_doc->resources_dirty = true;
+        if (owner_doc->_id_map_valid && (raw->is_element() || !raw->children.empty())) {
+            owner_doc->_on_subtree_attached(raw);
         }
     }
     return raw;
@@ -313,19 +402,14 @@ Node* Node::insert_child_before(std::unique_ptr<Node> child, size_t pos) {
     raw->next_sibling = next;
     if (prev) prev->next_sibling = raw;
     if (next) next->prev_sibling = raw;
-    children.insert(children.begin() + static_cast<ptrdiff_t>(pos), std::move(child));
-    for (size_t i = pos; i < children.size(); ++i) {
-        children[i]->_child_idx = static_cast<uint32_t>(i);
-    }
+    children.insert(children.begin() + pos, std::move(child));
+    adopt_inserted(this, raw);
     raw->set_connected_recursive(connected);
-    if (owner_doc) {
-        if (raw->owner_doc != owner_doc) ++owner_doc->_dom_gen;
-        if (connected) {
-            if (is_stylesheet_node(raw) || is_stylesheet_node(this)) owner_doc->stylesheets_dirty = true;
-            if (is_resource_node(raw)) owner_doc->resources_dirty = true;
-            if (owner_doc->_id_map_valid && (raw->is_element() || !raw->children.empty())) {
-                owner_doc->_on_subtree_attached(raw);
-            }
+    if (owner_doc && connected) {
+        if (is_stylesheet_node(raw) || is_stylesheet_node(this)) owner_doc->stylesheets_dirty = true;
+        if (is_resource_node(raw)) owner_doc->resources_dirty = true;
+        if (owner_doc->_id_map_valid && (raw->is_element() || !raw->children.empty())) {
+            owner_doc->_on_subtree_attached(raw);
         }
     }
     return raw;
@@ -345,23 +429,16 @@ void Node::insert_children_before(size_t pos, std::vector<std::unique_ptr<Node>>
     }
     if (prev) prev->next_sibling = moved.front().get();
     if (next) next->prev_sibling = moved.back().get();
-    children.insert(children.begin() + static_cast<ptrdiff_t>(pos),
-                    std::make_move_iterator(moved.begin()),
-                    std::make_move_iterator(moved.end()));
-    for (size_t i = pos; i < children.size(); ++i) {
-        children[i]->_child_idx = static_cast<uint32_t>(i);
-    }
+    children.insert(pos, std::move(moved));
     for (size_t i = pos; i < pos + count; ++i) {
         Node* raw = children[i].get();
+        adopt_inserted(this, raw);
         raw->set_connected_recursive(connected);
-        if (owner_doc) {
-            if (raw->owner_doc != owner_doc) ++owner_doc->_dom_gen;
-            if (connected) {
-                if (is_stylesheet_node(raw) || is_stylesheet_node(this)) owner_doc->stylesheets_dirty = true;
-                if (is_resource_node(raw)) owner_doc->resources_dirty = true;
-                if (owner_doc->_id_map_valid && (raw->is_element() || !raw->children.empty())) {
-                    owner_doc->_on_subtree_attached(raw);
-                }
+        if (owner_doc && connected) {
+            if (is_stylesheet_node(raw) || is_stylesheet_node(this)) owner_doc->stylesheets_dirty = true;
+            if (is_resource_node(raw)) owner_doc->resources_dirty = true;
+            if (owner_doc->_id_map_valid && (raw->is_element() || !raw->children.empty())) {
+                owner_doc->_on_subtree_attached(raw);
             }
         }
     }
@@ -369,24 +446,7 @@ void Node::insert_children_before(size_t pos, std::vector<std::unique_ptr<Node>>
 
 std::unique_ptr<Node> Node::remove_child(Node* child) {
     if (!child || child->parent != this || children.empty()) return nullptr;
-    size_t idx = children.size();
-    if (child->_child_idx < children.size() && children[child->_child_idx].get() == child) {
-        idx = child->_child_idx;
-    } else if (children.back().get() == child) {
-        idx = children.size() - 1;
-    } else if (children.front().get() == child) {
-        idx = 0;
-    } else {
-        size_t hint = std::min<size_t>(child->_child_idx, children.size() - 1);
-        for (size_t i = hint + 1; i-- > 0;) {
-            if (children[i].get() == child) { idx = i; break; }
-        }
-        if (idx == children.size()) {
-            for (size_t i = hint + 1; i < children.size(); ++i) {
-                if (children[i].get() == child) { idx = i; break; }
-            }
-        }
-    }
+    const size_t idx = children.index_of(child);
     if (idx == children.size()) return nullptr;
 
     auto owned = std::move(children[idx]);
@@ -395,15 +455,7 @@ std::unique_ptr<Node> Node::remove_child(Node* child) {
     owned->prev_sibling = nullptr;
     owned->next_sibling = nullptr;
     owned->parent = nullptr;
-    owned->_child_idx = 0;
-    if (idx + 1 == children.size()) {
-        children.pop_back();
-    } else {
-        children.erase(children.begin() + static_cast<ptrdiff_t>(idx));
-        for (size_t i = idx; i < children.size(); ++i) {
-            children[i]->_child_idx = static_cast<uint32_t>(i);
-        }
-    }
+    children.erase(children.begin() + idx);
     const bool was_connected = connected;
     owned->set_connected_recursive(false);
     if (owner_doc && was_connected) {
@@ -428,7 +480,6 @@ void Node::clear_children() {
     }
     for (auto& ch : children) {
         ch->parent = nullptr;
-        ch->_child_idx = 0;
         ch->prev_sibling = nullptr;
         ch->next_sibling = nullptr;
         ch->set_connected_recursive(false);
@@ -560,53 +611,81 @@ void Node::reset_control() {
     caret_pos = 0;
 }
 
-Document::Document() {
+Document::Document() : _table(std::make_shared<NodeTable>()) {
+    _table->page = this;
     root = std::make_unique<Node>();
-    root->id = next_id++;
     root->type = NodeType::Document;
     root->connected = true;
-    register_node(root.get());
+    adopt_one(root.get());
 }
 
 Document::~Document() {
-    _destroying = true;
-    _id_map_valid = false;
-    _id_map.clear();
-    _id_counts.clear();
-    auto cb = std::move(on_node_destroyed);
-    for (Node* n : _nid_vec) {
-        if (n) {
-            if (cb) cb(n);
-            if (n->owner_doc == this) n->owner_doc = nullptr;
-        }
-    }
-    _nid_vec.clear();
-    focused_node = nullptr;
     root.reset();
+    Document* heir = (_table->page != this) ? _table->page : nullptr;
+    // Script may still hold detached nodes: the page inherits them, or they become ownerless.
+    for (size_t i = 0; _owned && i < _table->slots.size(); ++i) {
+        Node* n = _table->slots[i];
+        if (!n || n->owner_doc != this) continue;
+        if (heir) heir->adopt_one(n);
+        else release(n);
+    }
+    if (_table->page == this) _table->page = nullptr;
 }
 
-void Document::register_node(Node* n) const {
-    if (!n || n->id == 0) return;
-    if (n->owner_doc && n->owner_doc != this) n->owner_doc->unregister_node(n);
-    n->owner_doc = const_cast<Document*>(this);
-    if (n->id >= _nid_vec.size()) {
-        size_t new_sz = std::max<size_t>(static_cast<size_t>(n->id) + 1u, _nid_vec.size() * 2u);
-        if (new_sz < 64u) new_sz = 64u;
-        _nid_vec.resize(new_sz, nullptr);
+void Document::adopt(Node* subtree) {
+    if (!subtree) return;
+    if (subtree->children.empty() && !subtree->shadow_root && !subtree->template_content) {
+        adopt_one(subtree);
+        return;
     }
-    _nid_vec[n->id] = n;
+    walk_nodes(subtree, true, [this](Node* n) { adopt_one(n); });
+}
+
+void Document::adopt_one(Node* n) {
+    Document* old = n->owner_doc;
+    if (old == this) return;
+    if (old && old->_table == _table) old->forget(n);
+    else if (old) old->release(n);
+    n->owner_doc._doc = this;
+    ++_owned;
+    if (n->id == 0) {
+        n->id._v = node_id_limit();
+        _table->slots.push_back(n);
+    }
+    if (n->iframe_doc) n->iframe_doc->join_page(*this);
     if (n->iframe_doc || (n->is_element() && n->tag == "iframe")) _has_iframes = true;
 }
 
-void Document::unregister_node(Node* n) const {
-    if (_destroying || !n || n->id == 0) return;
-    if (focused_node == n) const_cast<Document*>(this)->focused_node = nullptr;
-    if (on_node_destroyed) on_node_destroyed(n);
-    if (_id_map_valid && n->is_element()) {
-        std::string_view nid = n->id_attr();
-        if (!nid.empty()) _on_id_changed(n, nid, {});
+void Document::forget(Node* n) {
+    if (focused_node == n) focused_node = nullptr;
+    if (_id_map_valid && n->is_element() && !n->id_attr().empty()) {
+        auto it = _id_map.find(n->id_attr());
+        if (n->connected || (it != _id_map.end() && it->second == n)) _id_map_valid = false;
     }
-    if (n->id < _nid_vec.size() && _nid_vec[n->id] == n) _nid_vec[n->id] = nullptr;
+    --_owned;
+}
+
+void Document::release(Node* n) {
+    if (!n || n->owner_doc != this) return;
+    if (_table->page && _table->page->on_node_destroyed) _table->page->on_node_destroyed(n);
+    forget(n);
+    _table->slots[n->id] = nullptr;
+    n->id._v = 0;
+    n->owner_doc._doc = nullptr;
+}
+
+void Document::join_page(Document& page) {
+    if (_table == page._table) return;
+    const std::shared_ptr<NodeTable> from = _table;
+    const std::shared_ptr<NodeTable> to = page._table;
+    for (Node* n : from->slots) {
+        if (!n) continue;
+        n->owner_doc->_table = to;
+        n->id._v = page.node_id_limit();
+        to->slots.push_back(n);
+    }
+    from->slots.assign(1, nullptr);
+    from->page = nullptr;
 }
 
 void Document::mark_dirty() {
@@ -736,51 +815,25 @@ void Document::_on_id_changed(Node* n, std::string_view old_id, std::string_view
 }
 
 void Document::_on_subtree_attached(Node* subtree) const {
-    if (!_id_map_valid || !subtree) return;
-    if (subtree->is_element()) {
-        std::string_view id = subtree->id_attr();
-        if (!id.empty()) {
-            auto cit = _id_counts.find(id);
-            if (cit == _id_counts.end()) {
-                std::string key(id);
-                _id_map.emplace(key, subtree);
-                _id_counts.emplace(std::move(key), 1u);
-            } else {
-                _id_map_valid = false;
-                return;
-            }
+    walk_nodes(subtree, false, [this](Node* n) {
+        if (!_id_map_valid) return false;
+        if (n->is_element()) {
+            std::string_view id = n->id_attr();
+            if (!id.empty()) _on_id_changed(n, {}, id);
         }
-    }
-    for (const auto& ch : subtree->children) {
-        if (!_id_map_valid) return;
-        if (ch->is_element() || !ch->children.empty()) _on_subtree_attached(ch.get());
-    }
+        return _id_map_valid;
+    });
 }
 
 void Document::_on_subtree_detached(Node* subtree) const {
-    if (!_id_map_valid || !subtree) return;
-    if (subtree->is_element()) {
-        std::string_view id = subtree->id_attr();
-        if (!id.empty()) {
-            auto cit = _id_counts.find(id);
-            if (cit != _id_counts.end()) {
-                if (cit->second <= 1u) {
-                    auto mit = _id_map.find(id);
-                    if (mit != _id_map.end() && mit->second == subtree) {
-                        _id_map.erase(mit);
-                        _id_counts.erase(cit);
-                    }
-                } else {
-                    _id_map_valid = false;
-                    return;
-                }
-            }
+    walk_nodes(subtree, false, [this](Node* n) {
+        if (!_id_map_valid) return false;
+        if (n->is_element()) {
+            std::string_view id = n->id_attr();
+            if (!id.empty()) _on_id_changed(n, id, {});
         }
-    }
-    for (const auto& ch : subtree->children) {
-        if (!_id_map_valid) return;
-        if (ch->is_element() || !ch->children.empty()) _on_subtree_detached(ch.get());
-    }
+        return _id_map_valid;
+    });
 }
 
 void Document::set_focused(Node* node) {
@@ -803,46 +856,38 @@ void Document::define_custom_element(std::string_view tag) {
     if (low.empty()) return;
     if (!defined_custom_elements.insert(low).second) return;
     bool changed = false;
-    std::function<void(Node*)> walk = [&](Node* n) {
-        if (!n) return;
+    walk_nodes(root.get(), true, [&](Node* n) {
         if (n->is_element() && n->tag == low && !n->custom_defined) {
             n->custom_defined = true;
             changed = true;
         }
-        if (n->shadow_root) walk(n->shadow_root.get());
-        if (n->template_content) walk(n->template_content.get());
-        for (const auto& ch : n->children) walk(ch.get());
-    };
-    walk(root.get());
+    });
     if (changed) mark_dirty();
 }
 
 std::unique_ptr<Node> Document::create_element(std::string_view tag) {
     auto n = std::make_unique<Node>();
-    n->id = next_id++;
     n->type = NodeType::Element;
     if (is_all_lower_ascii(tag)) n->tag.assign(tag.data(), tag.size());
     else n->tag = ascii_lower(tag);
     if (!defined_custom_elements.empty() && defined_custom_elements.count(n->tag)) n->custom_defined = true;
-    register_node(n.get());
+    adopt_one(n.get());
     return n;
 }
 
 std::unique_ptr<Node> Document::create_text(std::string_view text) {
     auto n = std::make_unique<Node>();
-    n->id = next_id++;
     n->type = NodeType::Text;
     n->text = std::string(text);
-    register_node(n.get());
+    adopt_one(n.get());
     return n;
 }
 
 std::unique_ptr<Node> Document::create_comment(std::string_view text) {
     auto n = std::make_unique<Node>();
-    n->id = next_id++;
     n->type = NodeType::Comment;
     n->text = std::string(text);
-    register_node(n.get());
+    adopt_one(n.get());
     return n;
 }
 
@@ -868,94 +913,61 @@ Node* Document::body() const {
     return html;
 }
 
-namespace {
-
-void index_nid_rec(Node* n, const Document* doc) {
-    if (!n) return;
-    if (n->id != 0) doc->register_node(n);
-    if (n->shadow_root) index_nid_rec(n->shadow_root.get(), doc);
-    if (n->template_content) index_nid_rec(n->template_content.get(), doc);
-    for (const auto& ch : n->children) index_nid_rec(ch.get(), doc);
+const std::unordered_map<std::string, Node*, StringViewHash, StringViewEq>& Document::id_index() const {
+    if (_id_map_valid) return _id_map;
+    _id_map.clear();
+    _id_counts.clear();
+    walk_nodes(root.get(), false, [this](Node* n) {
+        if (!n->is_element()) return;
+        std::string_view id = n->id_attr();
+        if (id.empty()) return;
+        auto cit = _id_counts.find(id);
+        if (cit != _id_counts.end()) {
+            ++cit->second;
+            return;
+        }
+        _id_map.emplace(std::string(id), n);
+        _id_counts.emplace(std::string(id), 1u);
+    });
+    _id_map_valid = true;
+    return _id_map;
 }
-
-Node* find_in_iframes_rec(Node* n, uint32_t nid) {
-    if (!n) return nullptr;
-    if (n->iframe_doc) {
-        if (Node* hit = n->iframe_doc->find_by_node_id(nid)) return hit;
-    }
-    if (n->shadow_root) {
-        if (Node* hit = find_in_iframes_rec(n->shadow_root.get(), nid)) return hit;
-    }
-    for (const auto& ch : n->children) {
-        if (Node* hit = find_in_iframes_rec(ch.get(), nid)) return hit;
-    }
-    return nullptr;
-}
-
-void find_tag_rec(Node* n, std::string_view tag, std::vector<Node*>& out) {
-    if (n->is_element() && (tag == "*" || n->tag == tag)) out.push_back(n);
-    for (const auto& ch : n->children) find_tag_rec(ch.get(), tag, out);
-}
-
-void find_cls_rec(Node* n, std::string_view cls, std::vector<Node*>& out) {
-    if (n->is_element() && n->has_class(cls)) out.push_back(n);
-    for (const auto& ch : n->children) find_cls_rec(ch.get(), cls, out);
-}
-
-} // namespace
 
 Node* Document::get_element_by_id(std::string_view id) const {
     if (!root || id.empty()) return nullptr;
-    if (!_id_map_valid) {
-        _id_map.clear();
-        _id_counts.clear();
-        index_id_rec(root.get(), _id_map, _id_counts);
-        _id_map_valid = true;
-    }
-    auto it = _id_map.find(id);
-    return (it != _id_map.end()) ? it->second : nullptr;
+    const auto& index = id_index();
+    auto it = index.find(id);
+    return (it != index.end()) ? it->second : nullptr;
 }
 
 bool Document::is_unique_id(std::string_view id) const {
     if (!root || id.empty()) return true;
-    if (!_id_map_valid) {
-        _id_map.clear();
-        _id_counts.clear();
-        index_id_rec(root.get(), _id_map, _id_counts);
-        _id_map_valid = true;
-    }
+    id_index();
     auto cit = _id_counts.find(id);
     return cit == _id_counts.end() || cit->second <= 1u;
 }
 
 Node* Document::find_by_node_id(uint32_t nid) const {
-    if (!root || nid == 0) return nullptr;
-    if (nid < _nid_vec.size()) {
-        Node* n = _nid_vec[nid];
-        if (n && n->id == nid) return n;
-    }
-
-    if (_nid_map_gen != _dom_gen || _nid_map_next_id != next_id) {
-        index_nid_rec(root.get(), this);
-        _nid_map_gen = _dom_gen;
-        _nid_map_next_id = next_id;
-        if (nid < _nid_vec.size()) {
-            Node* n = _nid_vec[nid];
-            if (n && n->id == nid) return n;
-        }
-    }
-    return _has_iframes ? find_in_iframes_rec(root.get(), nid) : nullptr;
+    if (nid >= _table->slots.size()) return nullptr;
+    Node* n = _table->slots[nid];
+    // The page also resolves nodes that belong to its frames.
+    return (n && (n->owner_doc == this || _table->page == this)) ? n : nullptr;
 }
 
 std::vector<Node*> Document::get_elements_by_tag(std::string_view tag) const {
     std::vector<Node*> out;
-    if (root) find_tag_rec(root.get(), ascii_lower(tag), out);
+    const std::string low = ascii_lower(tag);
+    walk_nodes(root.get(), false, [&](Node* n) {
+        if (n->is_element() && (low == "*" || n->tag == low)) out.push_back(n);
+    });
     return out;
 }
 
 std::vector<Node*> Document::get_elements_by_class(std::string_view cls) const {
     std::vector<Node*> out;
-    if (root) find_cls_rec(root.get(), cls, out);
+    walk_nodes(root.get(), false, [&](Node* n) {
+        if (n->is_element() && n->has_class(cls)) out.push_back(n);
+    });
     return out;
 }
 

@@ -298,6 +298,8 @@ private:
         uint64_t last_ms = 0;
     };
 
+    // Drops the document after everything that points into it: scripts, layout, styles, frames, node handles.
+    void close_document();
     void apply_device_user_agent();
     void update_viewport_metrics();
     void sync_js_visual_viewport();

@@ -4068,7 +4068,7 @@ void compute_rec(const Node* node, const ComputedStyle* parent, float root_font,
         }
     };
 
-    auto walk_children_with_sibs = [&](const std::vector<std::unique_ptr<Node>>& list,
+    auto walk_children_with_sibs = [&](const ChildList& list,
                                        const std::vector<const Stylesheet*>& csheets,
                                        const SheetLayerRanks& cranks,
                                        const RuleIndex& cindex,
@@ -4424,7 +4424,7 @@ StyleMap compute_styles(const Document& doc, const std::vector<Stylesheet>& auth
     ScopedHasMemo has_memo;
 
     StyleMap out;
-    if (doc.next_id > 1) out.reserve(doc.next_id / 2u + 8u);
+    out.reserve(doc.node_id_limit() / 2u + 8u);
     StyleScratch scratch;
     ShadowSheetCache shadow_cache;
     ShadowRuleCache shadow_rule_cache;

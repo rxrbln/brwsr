@@ -1,0 +1,237 @@
+// Regression tests for DOM ownership, node lifetime, document teardown and immutable frames
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
+#include "browser/browser.h"
+#include "html/parser.h"
+#include "js/js_engine.h"
+
+#include <chrono>
+#include <cstdio>
+#include <memory>
+#include <string>
+#include <type_traits>
+#include <vector>
+
+void record_test_result(bool ok, const char* file, int line, const char* expr);
+void run_life_tests();
+
+namespace {
+
+#define CHECK(cond) record_test_result((cond), __FILE__, __LINE__, #cond)
+
+using namespace brwsr;
+
+struct Page {
+    std::unique_ptr<Document> doc;
+    JsEngine js;
+
+    explicit Page(const char* html) : doc(parse_html(html)) {
+        js.attach(doc.get(), "https://example.com/", 800, 600);
+    }
+    std::string eval(std::string_view code) {
+        std::string res, err;
+        return js.eval(code, &res, &err) ? res : "error: " + err;
+    }
+};
+
+double ms_since(std::chrono::steady_clock::time_point t0) {
+    return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+}
+
+// Every node below `root` has the expected owner and is what its id resolves to.
+bool consistent(const Document& page, Node* root, const Document* owner) {
+    bool ok = true;
+    walk_nodes(root, true, [&](Node* n) {
+        if (n->owner_doc != owner || n->id == 0 || page.find_by_node_id(n->id) != n) ok = false;
+    });
+    return ok;
+}
+
+void test_adopt_invariant() {
+    static_assert(!std::is_assignable_v<NodeId&, uint32_t> && !std::is_assignable_v<NodeOwner&, Document*>);
+
+    auto doc = parse_html("<body><div id=a>x</div><template><b>t</b></template></body>");
+    Node* a = doc->get_element_by_id("a");
+    a->set_text_content("new");
+    CHECK(consistent(*doc, doc->root.get(), doc.get()));
+
+    // Detached text created by textContent outlives its document
+    std::unique_ptr<Node> keep = doc->create_element("div");
+    keep->set_text_content("x");
+    Node* text = keep->children[0].get();
+    CHECK(text->id != 0 && doc->find_by_node_id(text->id) == text);
+    const uint32_t text_id = text->id;
+    NodeRef ref(text);
+    CHECK(ref == text);
+    keep->set_text_content("y");
+    CHECK(!ref && doc->find_by_node_id(text_id) == nullptr);
+    ref = keep->children[0].get();
+    doc.reset();
+    CHECK(!ref && !keep->owner_doc && keep->id == 0 && keep->children[0]->id == 0);
+
+    // Moving nodes in from another page gives new ids and leaves no stale slot behind
+    auto page = parse_html("<body><p id=host></p></body>");
+    auto other = parse_html("<body><i id=m><u>1</u></i></body>");
+    Node* moved = other->get_element_by_id("m");
+    const uint32_t old_id = moved->id;
+    page->get_element_by_id("host")->append_child(moved->parent->remove_child(moved));
+    CHECK(other->find_by_node_id(old_id) == nullptr && other->get_element_by_id("m") == nullptr);
+    CHECK(page->get_element_by_id("m") == moved);
+    CHECK(consistent(*page, page->root.get(), page.get()));
+    other.reset();
+    CHECK(consistent(*page, page->root.get(), page.get()));
+}
+
+void test_frame_documents() {
+    auto page = parse_html("<body><iframe id=f></iframe></body>");
+    Node* f = page->get_element_by_id("f");
+    f->iframe_doc = parse_html("<body><em id=e>in</em></body>");
+    f->iframe_doc->join_page(*page);
+    CHECK(consistent(*page, f->iframe_doc->root.get(), f->iframe_doc.get()));
+
+    // Same page: ids stay, only the owner changes
+    Node* e = f->iframe_doc->get_element_by_id("e");
+    const uint32_t eid = e->id;
+    auto owned = e->parent->remove_child(e);
+    page->body()->append_child(std::move(owned));
+    CHECK(e->id == eid && e->owner_doc == page.get() && page->find_by_node_id(eid) == e);
+
+    // The page inherits nodes that survive their frame's document
+    auto stray = f->iframe_doc->create_element("s");
+    stray->set_text_content("stray");
+    const uint32_t sid = stray->id;
+    f->iframe_doc.reset();
+    CHECK(stray->id == sid && consistent(*page, stray.get(), page.get()));
+
+    // A frame may outlive the page
+    f->iframe_doc = parse_html("<body>late</body>");
+    f->iframe_doc->join_page(*page);
+    std::shared_ptr<Document> late = f->iframe_doc;
+    page.reset();
+    CHECK(late->body()->text_content() == "late" && consistent(*late, late->root.get(), late.get()));
+}
+
+void test_script_moves_between_documents() {
+    Page p("<body><div id=d></div><iframe id=f></iframe></body>");
+    CHECK(p.eval("var f = document.getElementById('f'), fd = f.contentDocument, d = document.getElementById('d');"
+                 "var e = fd.createElement('b'); e.textContent = 'one'; fd.body.appendChild(e);"
+                 "var s = e.ownerDocument === fd; d.appendChild(e); s && e.ownerDocument === document && d.innerHTML") ==
+          "<b>one</b>");
+    CHECK(p.eval("fd.body.innerHTML = '<i id=q>two</i>'; var q = fd.getElementById('q');"
+                 "var im = fd.importNode(d, true); fd.body.appendChild(im); fd.body.innerHTML") ==
+          "<i id=\"q\">two</i><div id=\"d\"><b>one</b></div>");
+    Node* frame = p.doc->get_element_by_id("f");
+    CHECK(consistent(*p.doc, p.doc->root.get(), p.doc.get()));
+    CHECK(frame && frame->iframe_doc && consistent(*p.doc, frame->iframe_doc->root.get(), frame->iframe_doc.get()));
+
+    // Script keeps nodes of a frame that goes away
+    CHECK(p.eval("var held = q; q.remove(); f.remove(); f = fd = im = null; held.textContent = 'still'; held.outerHTML") ==
+          "<i id=\"q\">still</i>");
+    // Clones and wrappers stay reachable by id
+    CHECK(p.eval("var c = d.cloneNode(true); c.firstChild.firstChild.data = 'c'; d.innerHTML + c.innerHTML") ==
+          "<b>one</b><b>c</b>");
+}
+
+void test_child_list() {
+    auto doc = parse_html("<html><body></body></html>");
+    Node* body = doc->body();
+    auto in_order = [&](size_t n) {
+        const Node* prev = nullptr;
+        size_t i = 0;
+        for (const auto& ch : body->children) {
+            if (ch->prev_sibling != prev || (prev && prev->next_sibling != ch.get()) ||
+                body->children.index_of(ch.get()) != i++) return false;
+            prev = ch.get();
+        }
+        return i == n && (!prev || !prev->next_sibling);
+    };
+    auto names = [&] {
+        std::string s;
+        for (const auto& ch : body->children) s += ch->text;
+        return s;
+    };
+    for (const char* t : {"d", "e", "f"}) body->append_child(doc->create_text(t));
+    for (const char* t : {"c", "b", "a"}) body->insert_child_before(doc->create_text(t), 0);
+    CHECK(names() == "abcdef" && in_order(6));
+    body->insert_child_before(doc->create_text("X"), 2);
+    body->insert_child_before(doc->create_text("Y"), 5);
+    CHECK(names() == "abXcdYef" && in_order(8));
+    body->remove_child(body->children[1].get());
+    body->remove_child(body->children[5].get());
+    body->remove_child(body->children[0].get());
+    CHECK(names() == "XcdYf" && in_order(5));
+    std::vector<std::unique_ptr<Node>> two;
+    two.push_back(doc->create_text("1"));
+    two.push_back(doc->create_text("2"));
+    body->insert_children_before(1, std::move(two));
+    CHECK(names() == "X12cdYf" && in_order(7));
+    while (!body->children.empty()) body->remove_child(body->children[0].get());
+    CHECK(in_order(0));
+
+    // A sliding window must not accumulate storage or lose order
+    for (int i = 0; i < 1000; ++i) {
+        body->append_child(doc->create_text("w"));
+        if (i >= 10) body->remove_child(body->children[0].get());
+    }
+    CHECK(in_order(10));
+}
+
+void test_remove_first_scales() {
+    auto run = [](size_t n) {
+        auto doc = parse_html("<body></body>");
+        Node* body = doc->body();
+        for (size_t i = 0; i < n; ++i) body->append_child(doc->create_element("p"));
+        const auto t0 = std::chrono::steady_clock::now();
+        while (!body->children.empty()) body->remove_child(body->children[0].get());
+        return ms_since(t0);
+    };
+    run(20000);
+    // Quadratic behaviour would need a factor of 64
+    const double small = run(20000), large = run(160000);
+    CHECK(large < small * 32 + 20);
+}
+
+void test_deep_tree() {
+    constexpr size_t kDepth = 200000;
+    auto doc = parse_html("<body></body>");
+    std::unique_ptr<Node> top = doc->create_element("div");
+    for (size_t i = 1; i < kDepth; ++i) {
+        auto up = doc->create_element("div");
+        up->append_child(std::move(top));
+        top = std::move(up);
+    }
+    Node* raw = doc->body()->append_child(std::move(top));
+    CHECK(doc->get_element_by_id("none") == nullptr);
+    CHECK(doc->get_elements_by_tag("div").size() == kDepth);
+    CHECK(raw->text_content().empty());
+    top = doc->body()->remove_child(raw);
+    CHECK(!top->connected);
+    auto other = parse_html("");
+    other->adopt(top.get());
+    CHECK(top->owner_doc == other.get());
+    top.reset();
+    CHECK(other->get_elements_by_tag("div").empty());
+}
+
+void test_browser_document_swap() {
+    const Url u = Url::parse("https://example.com/");
+    Browser b(800, 600, true);
+    b.load_html("<body><iframe id=f></iframe><script>window.keep = document.createElement('div');"
+                "keep.textContent = 'x'; window.fd = document.getElementById('f').contentDocument;"
+                "window.k2 = fd.createElement('p'); k2.textContent = 'y';</script></body>", u);
+    CHECK(b.load_html("<title>two</title><body><p id=p>2</p></body>", u));
+    CHECK(b.document() && b.document()->title == "two" && b.document()->get_element_by_id("p"));
+}
+
+} // namespace
+
+void run_life_tests() {
+    test_adopt_invariant();
+    test_frame_documents();
+    test_script_moves_between_documents();
+    test_child_list();
+    test_remove_first_scales();
+    test_deep_tree();
+    test_browser_document_swap();
+}

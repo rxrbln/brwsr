@@ -4549,7 +4549,7 @@ std::unique_ptr<LayoutBox> compute_layout(const Document& doc,
     Node* root_elem = doc.document_element();
     if (!root_elem) return nullptr;
 
-    const size_t initial_nid_cap = static_cast<size_t>(doc.next_id) + 1u;
+    const size_t initial_nid_cap = static_cast<size_t>(doc.node_id_limit());
     ctx.dom_order.assign(initial_nid_cap, 0u);
     ctx.dom_order_end.assign(initial_nid_cap, 0u);
 

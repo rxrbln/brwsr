@@ -404,26 +404,6 @@ Browser::Browser(int width, int height, bool headless, DeviceProfile profile,
     update_viewport_metrics();
 }
 
-void clear_doc_destroy_callbacks(Document* doc) {
-    if (!doc) return;
-    doc->on_node_destroyed = nullptr;
-    if (!doc->root) return;
-    std::vector<Node*> stack;
-    stack.push_back(doc->root.get());
-    while (!stack.empty()) {
-        Node* cur = stack.back();
-        stack.pop_back();
-        if (!cur) continue;
-        if (cur->iframe_doc) {
-            cur->iframe_doc->on_node_destroyed = nullptr;
-            if (cur->iframe_doc->root) stack.push_back(cur->iframe_doc->root.get());
-        }
-        if (cur->shadow_root) stack.push_back(cur->shadow_root.get());
-        if (cur->template_content) stack.push_back(cur->template_content.get());
-        for (const auto& ch : cur->children) stack.push_back(ch.get());
-    }
-}
-
 Browser::~Browser() {
     _destroying = true;
     _http.set_async_complete_callback(nullptr);
@@ -445,12 +425,29 @@ Browser::~Browser() {
         }
     }
 #endif
-    for (auto& kv : _iframes) {
-        clear_doc_destroy_callbacks(kv.second.doc_keepalive.get());
-    }
-    clear_doc_destroy_callbacks(_doc.get());
-    _doc.reset();
+    close_document();
+}
+
+void Browser::close_document() {
+    if (_doc) _doc->on_node_destroyed = nullptr;
+    _js.detach();
+    _hovered_node = nullptr;
+    _active_node = nullptr;
+    _mousedown_node = nullptr;
+    _scrubbing_media = nullptr;
+    _dragging_range = nullptr;
+    _open_select = nullptr;
+    _open_select_hover = -1;
+    _active_transitions.clear();
+    _find_matches.clear();
+    _find_active = -1;
+    _animated_nodes.clear();
+    _layout.reset();
+    _styles.clear();
+    _style_rule_cache.clear();
+    clear_svg_raster_cache();
     _iframes.clear();
+    _doc.reset();
 }
 
 void Browser::set_async_wakeup_callback(AsyncWakeupCallback cb) {
@@ -767,42 +764,29 @@ bool Browser::load_html(std::string_view html, const Url& base_url) {
     _touch_dragging = false;
     _pinch_active = false;
     _zoom_animating = false;
-    _hovered_node = nullptr;
-    _active_node = nullptr;
-    _mousedown_node = nullptr;
-    _scrubbing_media = nullptr;
-    _dragging_range = nullptr;
-    _open_select = nullptr;
-    _open_select_hover = -1;
     _focus_initial_value.clear();
     _pointer_buttons = 0;
     _click_detail = 0;
     _last_tap_ms = 0;
     _anim_time_sec = 0.0f;
     _has_active_animations = false;
-    _active_transitions.clear();
     _ctx_open = false;
     _ctx_hover = -1;
     _ctx_items.clear();
-    _find_matches.clear();
-    _find_active = -1;
     if (html.size() <= 512u * 1024u) _active_html_source.assign(html.data(), html.size());
     else _active_html_source.clear();
     _media_players.clear();
     _attached_streams.clear();
     _media_session.close_all();
-    _iframes.clear();
+    close_document();
     _audio.clear();
     _viewport_meta = ViewportMeta{};
     _author_sheets.clear();
     _loaded_sheet_keys.clear();
-    _style_rule_cache.clear();
-    clear_svg_raster_cache();
     _sheets_synced = false;
     _fonts_synced = false;
     _layout_notified = false;
     _has_hover_rules = false;
-    _animated_nodes.clear();
     _page_dl_snap.reset();
     _scrollable_regions_snap.reset();
     _images.clear();
@@ -835,10 +819,6 @@ bool Browser::load_html(std::string_view html, const Url& base_url) {
     _dirty_chrome = true;
     _dirty_present = true;
 
-    for (auto& kv : _iframes) {
-        clear_doc_destroy_callbacks(kv.second.doc_keepalive.get());
-    }
-    clear_doc_destroy_callbacks(_doc.get());
     _doc = parse_html(html);
     if (!_doc) return false;
     _doc->url_hash = _current_url.fragment;
@@ -1597,7 +1577,6 @@ bool Browser::load_html(std::string_view html, const Url& base_url) {
     });
     _js.set_attach_stream_handler([this](Node* n, std::string_view stream_id) {
         if (!n) return;
-        if (n->id == 0 && _doc) n->id = _doc->next_id++;
         if (stream_id.empty()) {
             _attached_streams.erase(n->id);
             return;
@@ -1926,16 +1905,8 @@ void Browser::collect_resources(Node* root) {
             auto fdoc = parse_html(body_txt);
             Node* fbody = fdoc ? fdoc->body() : nullptr;
             if (!fbody || fbody->children.empty()) continue;
-            std::function<void(Node*)> reindex = [&](Node* sn) {
-                if (!sn) return;
-                sn->id = _doc->next_id++;
-                for (const auto& c : sn->children) reindex(c.get());
-            };
-            fr.first->children.clear();
-            for (auto& ch : fbody->children) {
-                reindex(ch.get());
-                fr.first->append_child(std::move(ch));
-            }
+            fr.first->clear_children();
+            fr.first->insert_children_before(0, fbody->children.take_all());
         }
     }
 }
@@ -3112,14 +3083,9 @@ void Browser::run_scripts(Node* root) {
                     std::string rel = ascii_lower(node->attr("rel"));
                     bool is_loadable_link = (rel.find("stylesheet") != std::string::npos) ||
                                             (rel.find("preload") != std::string::npos);
-                    if (node->id == 0 && _doc) node->id = _doc->next_id++;
                     if (is_loadable_link && _fired_links.insert(node->id).second)
                         onload_links.push_back(node);
                 } else if (node->tag == "script") {
-                    if (node->id == 0 && _doc) {
-                        node->id = _doc->next_id++;
-                        _doc->register_node(node);
-                    }
                     if (_executed_scripts.find(node->id) == _executed_scripts.end()) {
                         std::string_view type = node->attr("type");
                         const bool is_mod = ascii_ieq(trim_view(type), "module");
@@ -4461,10 +4427,6 @@ size_t Browser::run_iframe_scripts(uint32_t iframe_nid, int64_t deadline_ms, boo
             if (!sn) return;
             if (sn->is_element() && (sn->tag == "noscript" || sn->tag == "template")) return;
             if (sn->is_element() && sn->tag == "script") {
-                if (sn->id == 0) {
-                    sn->id = _doc->next_id++;
-                    cur_n->iframe_doc->register_node(sn);
-                }
                 if (!sit0->second.executed_scripts.count(sn->id)) scripts.push_back(sn);
             }
             for (const auto& ch : sn->children) collect_scripts(ch.get());
@@ -4650,7 +4612,6 @@ void Browser::load_iframes(bool allow_remote) {
         // HTML5 §4.12.2 / §4.12.3: inert <template> and <noscript> (when scripting is active)
         if (n->is_element() && (n->tag == "noscript" || n->tag == "template")) return;
         if (n->is_element() && n->tag == "iframe") {
-            if (n->id == 0) n->id = _doc->next_id++;
             std::string key;
             std::string sub_html;
             Url sub_url = _current_url;
@@ -4778,18 +4739,7 @@ void Browser::load_iframes(bool allow_remote) {
         if (!sdoc) continue;
         sdoc->url_hash = item.sub_url.fragment;
 
-        // Assign globally unique node IDs in the host document's ID space
-        // so iframe contentDocument nodes never collide in JsEngine node maps.
-        std::function<void(Node*)> reindex = [&](Node* sn) {
-            if (!sn) return;
-            sn->id = _doc->next_id++;
-            sdoc->register_node(sn);
-            if (sn->shadow_root) reindex(sn->shadow_root.get());
-            if (sn->template_content) reindex(sn->template_content.get());
-            for (const auto& ch : sn->children) reindex(ch.get());
-        };
-        reindex(sdoc->root.get());
-        sdoc->next_id = _doc->next_id;
+        sdoc->join_page(*_doc);
 
         IframeState st;
         st.loaded_key = std::move(item.key);
@@ -4813,8 +4763,6 @@ void Browser::load_iframes(bool allow_remote) {
         }
 
         // Attach iframe_doc BEFORE executing scripts so contentDocument / contentWindow are live.
-        // Forward node-destruction notifications so tearing down an iframe clears host focus/hover pointers.
-        if (_doc) sdoc->on_node_destroyed = _doc->on_node_destroyed;
         n->iframe_doc = std::shared_ptr<Document>(std::move(sdoc));
         st.doc_keepalive = n->iframe_doc;
         auto& saved = (_iframes[iframe_nid] = std::move(st));
@@ -4923,7 +4871,6 @@ void Browser::render_dirty_iframes() {
 
 MediaElementPlayer* Browser::ensure_media_player(Node* node) {
     if (!node || !node->is_element() || (node->tag != "audio" && node->tag != "video")) return nullptr;
-    if (node->id == 0 && _doc) node->id = _doc->next_id++;
     auto& slot = _media_players[node->id];
     if (!slot) {
         slot = std::make_unique<MediaElementPlayer>();

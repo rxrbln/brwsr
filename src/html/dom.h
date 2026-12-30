@@ -6,9 +6,11 @@
 
 #include <cstdint>
 #include <functional>
+#include <iterator>
 #include <memory>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -18,6 +20,93 @@ namespace brwsr {
 
 struct Image;
 struct Document;
+struct Node;
+
+// Node ids of one page: a top-level document and all its frames share the table. Ids are never reused.
+struct NodeTable {
+    std::vector<Node*> slots{nullptr};
+    Document* page = nullptr; // inherits nodes that outlive a frame's document
+};
+
+// Read-only outside Document: id, owner and table slot change together (Document::adopt / release).
+class NodeId {
+public:
+    NodeId() = default;
+    NodeId(const NodeId&) = default;
+    NodeId& operator=(const NodeId&) = delete;
+    operator uint32_t() const { return _v; }
+private:
+    friend struct Document;
+    uint32_t _v = 0;
+};
+
+class NodeOwner {
+public:
+    NodeOwner() = default;
+    NodeOwner(const NodeOwner&) = default;
+    NodeOwner& operator=(const NodeOwner&) = delete;
+    operator Document*() const { return _doc; }
+    Document* operator->() const { return _doc; }
+private:
+    friend struct Document;
+    Document* _doc = nullptr;
+};
+
+// Weak node handle: null once the node is destroyed. Use it wherever a node is held across script.
+class NodeRef {
+public:
+    NodeRef() = default;
+    NodeRef(const Node* n);
+    Node* get() const { return _table ? _table->slots[_id] : nullptr; }
+    operator Node*() const { return get(); }
+    Node* operator->() const { return get(); }
+private:
+    std::shared_ptr<const NodeTable> _table;
+    uint32_t _id = 0;
+};
+
+// Child nodes in tree order; both ends grow and shrink in amortised constant time.
+class ChildList {
+public:
+    using Ptr = std::unique_ptr<Node>;
+
+    ChildList() = default;
+    ChildList(ChildList&& o) noexcept { swap(o); }
+    ChildList(std::vector<Ptr>&& v) : _v(std::move(v)) { renumber(0, _v.size()); }
+    ChildList& operator=(ChildList&& o) noexcept { swap(o); return *this; }
+
+    size_t size() const { return _v.size() - _head; }
+    bool empty() const { return size() == 0; }
+    Ptr* begin() { return _v.data() + _head; }
+    Ptr* end() { return _v.data() + _v.size(); }
+    const Ptr* begin() const { return _v.data() + _head; }
+    const Ptr* end() const { return _v.data() + _v.size(); }
+    auto rbegin() { return std::reverse_iterator(end()); }
+    auto rend() { return std::reverse_iterator(begin()); }
+    auto rbegin() const { return std::reverse_iterator(end()); }
+    auto rend() const { return std::reverse_iterator(begin()); }
+    Ptr& operator[](size_t i) { return begin()[i]; }
+    const Ptr& operator[](size_t i) const { return begin()[i]; }
+    Ptr& front() { return *begin(); }
+    const Ptr& front() const { return *begin(); }
+    Ptr& back() { return _v.back(); }
+    const Ptr& back() const { return _v.back(); }
+
+    void swap(ChildList& o) noexcept { _v.swap(o._v); std::swap(_head, o._head); }
+    void clear() { std::vector<Ptr>().swap(_v); _head = 0; }
+    void push_back(Ptr n);
+    Ptr* insert(Ptr* pos, Ptr n);
+    void insert(size_t pos, std::vector<Ptr>&& nodes);
+    Ptr* erase(Ptr* pos);
+    std::vector<Ptr> take_all();
+    size_t index_of(const Node* child) const; // size() when absent
+
+private:
+    void renumber(size_t from, size_t to);
+
+    std::vector<Ptr> _v; // [0, _head) is an empty gap
+    size_t _head = 0;
+};
 
 enum class NodeType : uint8_t {
     Document,
@@ -51,8 +140,8 @@ struct FormControlState {
 };
 
 struct Node {
-    uint32_t id = 0;
-    uint32_t _child_idx = 0;
+    NodeId id;
+    uint32_t _child_slot = 0; // maintained by ChildList
     NodeType type = NodeType::Element;
     // Interactive, custom-element & fine-grained dirty flags (bit-packed into 1 byte)
     bool hovered : 1;
@@ -71,8 +160,8 @@ struct Node {
     Node* parent = nullptr;
     Node* prev_sibling = nullptr;
     Node* next_sibling = nullptr;
-    Document* owner_doc = nullptr;
-    std::vector<std::unique_ptr<Node>> children;
+    NodeOwner owner_doc;
+    ChildList children;
 
     // Sub-container scroll offset (overflow: auto | scroll)
     float scroll_left = 0.0f;
@@ -163,19 +252,14 @@ struct Node {
 };
 
 struct Document {
-    // O(1) node-id & element-id indices declared before `root` so `root` tears down first
-    mutable std::vector<Node*> _nid_vec;
+    // Element-id index declared before `root` so `root` tears down first
     mutable uint64_t _dom_gen = 1;
-    mutable uint64_t _nid_map_gen = 0;
-    mutable uint32_t _nid_map_next_id = 0;
     mutable std::unordered_map<std::string, Node*, StringViewHash, StringViewEq> _id_map;
     mutable std::unordered_map<std::string, uint32_t, StringViewHash, StringViewEq> _id_counts;
     mutable bool _id_map_valid = false;
-    mutable bool _has_iframes = false;
-    bool _destroying = false;
+    bool _has_iframes = false;
 
     std::unique_ptr<Node> root;
-    uint32_t next_id = 1;
     std::string title;
     bool dirty_style = true;
     bool dirty_layout = true;
@@ -184,7 +268,7 @@ struct Document {
     bool resources_dirty = true;
     bool has_subtree_dirty_style = false;
     Node* focused_node = nullptr;
-    std::function<void(Node*)> on_node_destroyed;
+    std::function<void(Node*)> on_node_destroyed; // on the page's document; covers its frames too
     std::unordered_set<std::string> defined_custom_elements;
     std::vector<std::string> adopted_css; // CSS text from document.adoptedStyleSheets
     std::string url_hash;                 // URL fragment (without leading '#') for :target
@@ -192,8 +276,16 @@ struct Document {
     Document();
     ~Document();
 
-    void register_node(Node* n) const;
-    void unregister_node(Node* n) const;
+    // Takes over an inclusive subtree (shadow and template content too). Nodes from the same page
+    // keep their ids, all others get new ones. Inserting into an owned tree adopts implicitly.
+    void adopt(Node* subtree);
+    // Inverse of adopt() for one node: clears id, owner and table slot.
+    void release(Node* n);
+    // Makes this document a frame of `page`: its nodes get ids that are unique across the page.
+    void join_page(Document& page);
+    bool same_page(const Document& o) const { return _table == o._table; }
+    // Exclusive upper bound of the node ids in use on this page.
+    uint32_t node_id_limit() const { return static_cast<uint32_t>(_table->slots.size()); }
 
     void set_focused(Node* node);
 
@@ -224,7 +316,39 @@ struct Document {
     void _on_subtree_attached(Node* subtree) const;
     void _on_subtree_detached(Node* subtree) const;
     void _invalidate_id_map() const;
+
+private:
+    friend class NodeRef;
+    void adopt_one(Node* n);
+    void forget(Node* n);
+    const std::unordered_map<std::string, Node*, StringViewHash, StringViewEq>& id_index() const;
+
+    std::shared_ptr<NodeTable> _table;
+    size_t _owned = 0; // nodes whose owner_doc is this document
 };
+
+// Preorder walk of an inclusive subtree without recursion. `f(Node*)` may return false to skip
+// the node's descendants; `deep` also enters shadow roots and template content.
+template <class N, class F>
+void walk_nodes(N* start, bool deep, F&& f) {
+    if (!start) return;
+    std::vector<N*> work;
+    for (N* n = start;;) {
+        bool descend = true;
+        if constexpr (std::is_same_v<decltype(f(n)), bool>) descend = f(n);
+        else f(n);
+        if (descend) {
+            for (size_t i = n->children.size(); i-- > 0;) {
+                if (N* ch = n->children[i].get()) work.push_back(ch);
+            }
+            if (deep && n->template_content) work.push_back(n->template_content.get());
+            if (deep && n->shadow_root) work.push_back(n->shadow_root.get());
+        }
+        if (work.empty()) return;
+        n = work.back();
+        work.pop_back();
+    }
+}
 
 void mark_dom_mutated(Document* doc, Node* target, bool affects_style = true, bool affects_layout = true);
 

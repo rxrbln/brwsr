@@ -115,6 +115,8 @@ public:
     void attach(Document* doc, const std::string& url, int viewport_w, int viewport_h,
                 float dpr = 1.0f, bool coarse_pointer = false,
                 std::shared_ptr<FontEngine> shared_fonts = nullptr);
+    // Ends the current page's runtime; must precede destroying its document.
+    void detach();
     void drain_console_logs(std::vector<std::string>& out);
     void sync_visual_viewport(float offset_x, float offset_y, float page_x, float page_y,
                               float width, float height, float scale);
