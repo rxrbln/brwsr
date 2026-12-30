@@ -3905,6 +3905,36 @@ std::unique_ptr<LayoutBox> compute_layout(const Document& doc,
             b.visual_bounds = {x0, y0, std::max(0.0f, x1 - x0), std::max(0.0f, y1 - y0)};
         };
         finalize_box(*root_box);
+
+        // CSSOM View / CSS Overflow L3: compute viewport scrollable extents on root <html>
+        // so pages with `html { height: 100%; }` and overflowing <body> scroll to full content height.
+        float doc_max_r = root_box->border_box.x + root_box->border_box.w;
+        float doc_max_b = root_box->border_box.y + root_box->border_box.h;
+        std::function<void(const LayoutBox&, bool)> gather_doc_extents = [&](const LayoutBox& b, bool is_doc_root) {
+            if (b.style.visually_hidden) return;
+            if (!is_doc_root && b.style.position == Position::Fixed) return;
+            if (b.border_box.w > 0.0f && b.border_box.h > 0.0f) {
+                doc_max_r = std::max(doc_max_r, b.border_box.x + b.border_box.w);
+                doc_max_b = std::max(doc_max_b, b.border_box.y + b.border_box.h);
+            }
+            for (const auto& r : b.inline_runs) {
+                if (!r.visible) continue;
+                doc_max_r = std::max(doc_max_r, r.rect.x + r.rect.w);
+                doc_max_b = std::max(doc_max_b, r.rect.y + r.rect.h);
+            }
+            const bool is_root_or_body = is_doc_root || (b.node && b.node->is_element() &&
+                                                         (b.node->tag == "html" || b.node->tag == "body"));
+            const bool clips_y = !is_root_or_body &&
+                                 (b.style.overflow_y != Overflow::Visible || b.style.overflow != Overflow::Visible);
+            if (!clips_y) {
+                for (const auto& ch : b.children) {
+                    if (ch) gather_doc_extents(*ch, false);
+                }
+            }
+        };
+        gather_doc_extents(*root_box, true);
+        root_box->scroll_w = std::max(root_box->border_box.w, doc_max_r - root_box->border_box.x);
+        root_box->scroll_h = std::max(root_box->border_box.h, doc_max_b - root_box->border_box.y);
     }
     return root_box;
 }

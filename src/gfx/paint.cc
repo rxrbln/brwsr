@@ -53,10 +53,14 @@ bool box_clip_rect(const LayoutBox& box, Rect& out_pb, float& out_radius) {
     // CSS Overflow L3 §3.1: `overflow-x: clip` with `overflow-y: visible` (and vice versa)
     // clips ONLY the clipped axis, leaving the visible axis unclipped. Scroll-container values
     // (`hidden`/`scroll`/`auto`) already compute the opposite axis to `auto`/`hidden` in style.cc.
+    const bool is_root_or_body = (box.node && box.node->is_element() &&
+                                  (box.node->tag == "html" || box.node->tag == "body"));
     const bool fallback_both = (st.overflow_x == Overflow::Visible && st.overflow_y == Overflow::Visible &&
                                 st.overflow != Overflow::Visible);
     const bool clip_x = is_form_clip || fallback_both || (st.overflow_x != Overflow::Visible);
-    const bool clip_y = is_form_clip || fallback_both || (st.overflow_y != Overflow::Visible);
+    // CSS Overflow L3 §3.2: overflow on <html>/<body> propagates to the viewport rather than
+    // clipping document content in document space (e.g. `html { height: 100%; overflow-x: hidden }`).
+    const bool clip_y = !is_root_or_body && (is_form_clip || fallback_both || (st.overflow_y != Overflow::Visible));
     if (!clip_x && !clip_y) return false;
 
     const Rect bb = box.border_box;
@@ -1000,7 +1004,7 @@ void build_display_list(const LayoutBox* root, DisplayList& out) {
     }
     if (clear.transparent()) clear = Color::white();
     out.clear_color = clear;
-    out.content_height = root->border_box.h;
+    out.content_height = std::max(root->border_box.h, root->scroll_h);
 
     paint_stacking_context(*root, out.cmds, out.sticky_layers, out.fixed_cmds, 1.0f, false, false, true);
 }

@@ -2749,8 +2749,8 @@ void Browser::update() {
         load_web_fonts();
         collect_visible_images();
         _layout = compute_layout(*_doc, _styles, _fonts, _images, _layout_w, _layout_h);
-        _content_w = _layout ? _layout->border_box.w : _layout_w;
-        _content_h = _layout ? _layout->border_box.h : _layout_h;
+        _content_w = _layout ? std::max(_layout->border_box.w, _layout->scroll_w) : _layout_w;
+        _content_h = _layout ? std::max(_layout->border_box.h, _layout->scroll_h) : _layout_h;
         clamp_scroll();
         _doc->dirty_layout = false;
         _doc->dirty_paint = true;
@@ -5654,6 +5654,7 @@ bool Browser::handle_event(const InputEvent& ev) {
                 const float doc_y = _scroll_y + (static_cast<float>(ev.y) - chrome_height()) / z;
                 const Node* hit = _layout->hit_test(doc_x, doc_y);
                 for (Node* cur = const_cast<Node*>(hit); cur; cur = cur->parent) {
+                    if (cur->is_element() && (cur->tag == "html" || cur->tag == "body")) continue;
                     const LayoutBox* lb = _layout->find_box(cur);
                     if (!lb) continue;
                     const bool can_y = (lb->style.overflow_y == Overflow::Auto || lb->style.overflow_y == Overflow::Scroll) &&
