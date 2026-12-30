@@ -10483,8 +10483,41 @@ R"JS(
     Document.prototype.adoptNode = function(n) { return n; };
     Document.prototype.importNode = function(n, deep) { return (n && typeof n.cloneNode === 'function') ? n.cloneNode(!!deep) : n; };
     Document.prototype.hasFocus = function() { return true; };
-    Document.prototype.write = function() {};
-    Document.prototype.writeln = function() {};
+    let _docWriteScript = null;
+    let _docWriteCursor = null;
+    Document.prototype.write = function() {
+      let html = '';
+      for (let i = 0; i < arguments.length; i++) html += String(arguments[i]);
+      if (!html) return;
+      const tmp = this.createElement('div');
+      tmp.innerHTML = html;
+      const frag = this.createDocumentFragment();
+      let lastNode = null;
+      while (tmp.firstChild) {
+        lastNode = tmp.firstChild;
+        frag.appendChild(lastNode);
+      }
+      if (!lastNode) return;
+      const cur = this.currentScript;
+      if (cur && cur.parentNode) {
+        if (_docWriteScript !== cur || !_docWriteCursor || _docWriteCursor.parentNode !== cur.parentNode) {
+          _docWriteScript = cur;
+          _docWriteCursor = cur;
+        }
+        cur.parentNode.insertBefore(frag, _docWriteCursor.nextSibling);
+        _docWriteCursor = lastNode;
+      } else if (this.body) {
+        this.body.appendChild(frag);
+      } else if (this.head) {
+        this.head.appendChild(frag);
+      }
+    };
+    Document.prototype.writeln = function() {
+      const args = [];
+      for (let i = 0; i < arguments.length; i++) args.push(arguments[i]);
+      args.push('\n');
+      return this.write.apply(this, args);
+    };
     Document.prototype.open = function() { return this; };
     Document.prototype.close = function() {};
 

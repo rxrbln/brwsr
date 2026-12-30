@@ -8281,6 +8281,21 @@ void test_phase1_js_sop_dom_wasm_security() {
         js.detach();
         unsetenv("BRWSR_STORAGE_DIR");
     }
+
+    // document.write() inside <head> injects <style>/<link> in exact cascade order (MacRumors regression)
+    {
+        Browser b(640, 480, true);
+        const char* html = R"HTML(<!doctype html><html><head><script>
+            document.write('<style>#t { color: rgb(255, 0, 0); }</style>');
+            document.write('<style>#t { color: rgb(0, 128, 0); }</style>');
+        </script></head><body><div id="t">ok</div></body></html>)HTML";
+        CHECK(b.load_html(html, Url::parse("https://example.test/")));
+        if (b.js_engine().available()) {
+            std::string res;
+            CHECK(b.js_engine().eval("getComputedStyle(document.getElementById('t')).color", &res));
+            CHECK(res == "rgb(0, 128, 0)");
+        }
+    }
 }
 
 } // namespace
