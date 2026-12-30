@@ -5,8 +5,19 @@
 #include "net/http.h"
 #include "net/public_suffix.h"
 
+#include <arpa/inet.h>
+#include <atomic>
+#include <csignal>
 #include <cstdio>
+#include <functional>
+#include <mutex>
+#include <netinet/in.h>
+#include <poll.h>
 #include <string>
+#include <sys/socket.h>
+#include <thread>
+#include <unistd.h>
+#include <vector>
 
 int g_net_pass = 0, g_net_fail = 0;
 
@@ -18,6 +29,104 @@ using namespace brwsr;
     if (cond) { ++g_net_pass; } \
     else { ++g_net_fail; std::fprintf(stderr, "FAIL [%s:%d]: %s\n", __FILE__, __LINE__, #cond); } \
 } while (0)
+
+// Loopback HTTP server on an ephemeral port: `handler` maps one raw request to the raw response bytes.
+class TestServer {
+public:
+    using Handler = std::function<std::string(const std::string& request)>;
+
+    explicit TestServer(Handler handler) : _handler(std::move(handler)) {
+        _fd = ::socket(AF_INET, SOCK_STREAM, 0);
+        sockaddr_in a{};
+        a.sin_family = AF_INET;
+        a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        socklen_t len = sizeof(a);
+        ::bind(_fd, reinterpret_cast<sockaddr*>(&a), sizeof(a));
+        ::listen(_fd, 32);
+        ::getsockname(_fd, reinterpret_cast<sockaddr*>(&a), &len);
+        _port = ntohs(a.sin_port);
+        _thread = std::thread([this]() { run(); });
+    }
+    ~TestServer() {
+        _stop = true;
+        _thread.join();
+        for (auto& t : _conns) t.join();
+        ::close(_fd);
+    }
+
+    std::string url(const std::string& path, const char* host = "127.0.0.1") const {
+        return "http://" + std::string(host) + ":" + std::to_string(_port) + path;
+    }
+    // Requests seen so far whose first line starts with `prefix`
+    std::vector<std::string> requests(const std::string& prefix = {}) {
+        std::lock_guard<std::mutex> lk(_mu);
+        std::vector<std::string> out;
+        for (const auto& r : _log)
+            if (r.compare(0, prefix.size(), prefix) == 0) out.push_back(r);
+        return out;
+    }
+
+private:
+    void run() {
+        while (!_stop) {
+            pollfd p{_fd, POLLIN, 0};
+            if (::poll(&p, 1, 20) <= 0) continue;
+            const int c = ::accept(_fd, nullptr, nullptr);
+            if (c >= 0) _conns.emplace_back([this, c]() { serve(c); });
+        }
+    }
+    void serve(int c) {
+        std::string req;
+        char buf[16384];
+        size_t want = std::string::npos;
+        while (!_stop && req.size() < want) {
+            pollfd p{c, POLLIN, 0};
+            if (::poll(&p, 1, 20) <= 0) continue;
+            const ssize_t n = ::recv(c, buf, sizeof(buf), 0);
+            if (n <= 0) break;
+            req.append(buf, static_cast<size_t>(n));
+            const size_t end = req.find("\r\n\r\n");
+            if (end == std::string::npos || want != std::string::npos) continue;
+            const size_t cl = req.find("Content-Length: ");
+            want = end + 4 + (cl < end ? std::stoul(req.substr(cl + 16)) : 0);
+            if (req.compare(0, 11, "POST /abort") == 0) break;
+        }
+        if (!req.empty()) {
+            {
+                std::lock_guard<std::mutex> lk(_mu);
+                _log.push_back(req);
+            }
+            const std::string resp = _handler(req);
+            for (size_t off = 0; off < resp.size();) {
+                const ssize_t n = ::send(c, resp.data() + off, resp.size() - off, MSG_NOSIGNAL);
+                if (n <= 0) break;
+                off += static_cast<size_t>(n);
+            }
+        }
+        if (req.compare(0, 11, "POST /abort") == 0) {
+            // FIN before RST: the uploading client then gets EPIPE rather than ECONNRESET
+            ::shutdown(c, SHUT_WR);
+            ::usleep(50000);
+        }
+        ::close(c);
+    }
+
+    Handler _handler;
+    int _fd = -1;
+    uint16_t _port = 0;
+    std::atomic<bool> _stop{false};
+    std::thread _thread;
+    std::vector<std::thread> _conns;
+    std::mutex _mu;
+    std::vector<std::string> _log;
+};
+
+inline std::string http_ok(const std::string& body, const std::string& extra = {}, const char* status = "200 OK") {
+    return "HTTP/1.1 " + std::string(status) + "\r\nContent-Length: " + std::to_string(body.size()) + "\r\n" +
+           extra + "Connection: close\r\n\r\n" + body;
+}
+
+inline bool has(const std::string& s, const std::string& needle) { return s.find(needle) != std::string::npos; }
 
 void test_public_suffixes() {
     // Vectors from publicsuffix.org's test_psl.txt
@@ -73,9 +182,79 @@ void test_cookie_domains() {
     CHECK(get("https://app.bank.co.uk/") == "ok=1");
 }
 
+void test_cookie_limits() {
+    const std::string dir = "objs/home/";
+    HttpClient c;
+    const Url big = Url::parse("https://www.big.com/"), keep = Url::parse("https://keep.org/");
+    c.store_set_cookie(keep, "k=1; Path=/; Max-Age=9999");
+    c.store_set_cookie(big, "first=1; Path=/; Secure; Max-Age=9999");
+    for (int i = 0; i < 400; ++i) {
+        const Url sub = Url::parse("https://s" + std::to_string(i % 7) + ".big.com/");
+        c.store_set_cookie(sub, "c" + std::to_string(i) + "=1; Path=/; Max-Age=9999");
+    }
+    // The limit covers the whole site, spares other sites, and drops old non-secure cookies first
+    CHECK(c.cookie_count() == 181);
+    CHECK(c.build_cookie_header(keep) == "k=1");
+    CHECK(c.build_cookie_header(big) == "first=1");
+    CHECK(has(c.build_cookie_header(Url::parse("https://s0.big.com/")), "c399=1"));
+    CHECK(!has(c.build_cookie_header(Url::parse("https://s0.big.com/")), "c0=1"));
+
+    for (int i = 0; i < 4000; ++i)
+        c.store_set_cookie(Url::parse("https://h" + std::to_string(i) + ".net/"), "x=1; Path=/; Max-Age=9999");
+    CHECK(c.cookie_count() == 3300);
+    CHECK(c.build_cookie_header(Url::parse("https://h3999.net/")) == "x=1");
+    CHECK(c.build_cookie_header(Url::parse("https://h0.net/")).empty());
+
+    HttpClient sz;
+    sz.store_set_cookie(keep, "a=" + std::string(4095, 'v') + "; Path=/");
+    CHECK(sz.cookie_count() == 1);
+    sz.store_set_cookie(keep, "b=" + std::string(4096, 'v') + "; Path=/");
+    CHECK(sz.cookie_count() == 1);
+
+    // A jar file beyond the old 8 MB cap keeps its most recent cookies instead of being discarded
+    const std::string path = dir + "net_jar.tsv";
+    FILE* fp = std::fopen(path.c_str(), "wb");
+    CHECK(fp != nullptr);
+    if (!fp) return;
+    const std::string pad(3000, 'p');
+    for (int i = 0; i < 3400; ++i)
+        std::fprintf(fp, "j%d.org\t1\t/\t0\t0\t0\t99999999999\tn\t%s\n", i, pad.c_str());
+    std::fprintf(fp, "co.uk\t0\t/\t0\t0\t0\t99999999999\tsuper\t1\n");
+    std::fclose(fp);
+    HttpClient l;
+    CHECK(l.load_cookies(path));
+    CHECK(l.cookie_count() == 3300);
+    CHECK(!l.build_cookie_header(Url::parse("https://j3399.org/")).empty());
+    CHECK(l.build_cookie_header(Url::parse("https://j0.org/")).empty());
+    CHECK(l.build_cookie_header(Url::parse("https://bank.co.uk/")).empty());
+    l.set_cookies_path({});
+    ::unlink(path.c_str());
+}
+
+volatile std::sig_atomic_t g_sigpipes = 0;
+
+void test_no_sigpipe() {
+    TestServer srv([](const std::string&) { return std::string(); });
+    auto prev = std::signal(SIGPIPE, [](int) { g_sigpipes = g_sigpipes + 1; });
+    HttpRequest req;
+    req.url = Url::parse(srv.url("/abort"));
+    req.method = "POST";
+    req.body.assign(16u << 20, 'x');
+    for (int i = 0; i < 4; ++i) {
+        HttpClient c;
+        CHECK(!c.send(req).ok());
+    }
+    std::signal(SIGPIPE, prev);
+    CHECK(g_sigpipes == 0);
+}
+
 } // namespace
 
 void run_net_tests() {
     test_public_suffixes();
     test_cookie_domains();
+    test_cookie_limits();
+    test_no_sigpipe();
+    std::printf("net tests: %d passed, %d failed\n", g_net_pass, g_net_fail);
+    std::fflush(stdout);
 }

@@ -281,9 +281,11 @@ private:
         bool secure = false;
         bool http_only = false;
         bool persistent = false;
+        uint64_t last_access = 0; // _cookie_clock value of the last store or send
     };
 
     CancelToken effective_cancel(const CancelToken& per_call) const;
+    size_t evict_cookies_locked(const std::string& domain);
     void cache_put_locked(const std::string& key, CacheEntry entry);
     std::vector<std::pair<std::string, std::string>> capture_vary_headers(const Url& url, bool xhr,
                                                                           const HttpResponse& resp);
@@ -346,6 +348,7 @@ private:
     size_t _cache_bytes = 0;
     mutable std::unordered_map<std::string, AltSvcEndpoint> _alt_svc_h3;
     std::unordered_map<std::string, std::vector<StoredCookie>> _cookies_by_domain;
+    uint64_t _cookie_clock = 0;
     std::string _cookies_path;
     mutable bool _cookies_dirty = false;
     mutable int64_t _last_cookie_flush_ms = 0;
