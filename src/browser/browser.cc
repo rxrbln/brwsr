@@ -6577,37 +6577,37 @@ void Browser::update_hover(int mx, int my, const InputEvent* src_ev) {
 
     if (hit != _hovered_node) {
         const NodeRef old = _hovered_node;
-        if (old) {
-            auto pe_out = make_pointer_event(static_cast<float>(mx), static_cast<float>(my), dx, dy,
-                                             0, btns, 1, "mouse", ctrl, shift, alt, meta, 0, hit);
-            _js.dispatch_pointer_event(old, "pointerout", pe_out);
-            _js.dispatch_mouse_event(old, "mouseout", pe_out);
-            for (NodeRef p = old; p; p = p->parent) {
-                if (hit && node_contains(p, hit)) break;
-                _js.dispatch_pointer_event(p, "pointerleave", pe_out);
-                _js.dispatch_mouse_event(p, "mouseleave", pe_out);
-            }
+        // Handlers may destroy or move any of these nodes: fix both paths before the first event
+        const Node* common = (old && hit) ? common_ancestor(old, hit) : nullptr;
+        std::vector<NodeRef> unhovered, left, entered;
+        for (Node* p = old; p; p = p->parent) unhovered.emplace_back(p);
+        for (Node* p = old; p && p != common; p = p->parent) left.emplace_back(p);
+        for (Node* p = hit; p && p != common; p = p->parent) {
+            if (p->is_element()) entered.emplace_back(p);
         }
-        for (Node* p = _hovered_node; p; p = p->parent) p->hovered = false;
+        const auto pe_out = make_pointer_event(static_cast<float>(mx), static_cast<float>(my), dx, dy,
+                                               0, btns, 1, "mouse", ctrl, shift, alt, meta, 0, hit);
+        _js.dispatch_pointer_event(old, "pointerout", pe_out);
+        _js.dispatch_mouse_event(old, "mouseout", pe_out);
+        for (const NodeRef& p : left) {
+            _js.dispatch_pointer_event(p, "pointerleave", pe_out);
+            _js.dispatch_mouse_event(p, "mouseleave", pe_out);
+        }
+        for (const NodeRef& p : unhovered) {
+            if (p) p->hovered = false;
+        }
         _hovered_node = hit;
         for (Node* p = _hovered_node; p; p = p->parent) p->hovered = true;
         if (_has_hover_rules) _doc->dirty_style = true;
         if (_devtools_open) _dirty_chrome = true;
 
-        if (hit) {
-            auto pe_in = make_pointer_event(static_cast<float>(mx), static_cast<float>(my), dx, dy,
-                                            0, btns, 1, "mouse", ctrl, shift, alt, meta, 0, old);
-            _js.dispatch_pointer_event(hit, "pointerover", pe_in);
-            _js.dispatch_mouse_event(hit, "mouseover", pe_in);
-            std::vector<NodeRef> entered;
-            for (Node* p = hit; p; p = p->parent) {
-                if (old && node_contains(p, old)) break;
-                if (p->is_element()) entered.emplace_back(p);
-            }
-            for (size_t i = entered.size(); i-- > 0;) {
-                _js.dispatch_pointer_event(entered[i], "pointerenter", pe_in);
-                _js.dispatch_mouse_event(entered[i], "mouseenter", pe_in);
-            }
+        const auto pe_in = make_pointer_event(static_cast<float>(mx), static_cast<float>(my), dx, dy,
+                                              0, btns, 1, "mouse", ctrl, shift, alt, meta, 0, old);
+        _js.dispatch_pointer_event(hit, "pointerover", pe_in);
+        _js.dispatch_mouse_event(hit, "mouseover", pe_in);
+        for (size_t i = entered.size(); i-- > 0;) {
+            _js.dispatch_pointer_event(entered[i], "pointerenter", pe_in);
+            _js.dispatch_mouse_event(entered[i], "mouseenter", pe_in);
         }
     }
 

@@ -716,6 +716,28 @@ void test_handlers_destroy_target() {
     CHECK(fired > 300);
 }
 
+// Leave and enter events reach the surviving ancestors when a handler rebuilds the content.
+void test_hover_path_survives_handlers() {
+    const char* const events[] = {"pointerout", "pointerleave", "mouseleave"};
+    for (const char* type : events) {
+        for (const char* at : {"i", "m"}) { // the innermost node, or one of its ancestors
+            InputPage p("<div id=o><div id=m><p id=i>inner</p></div></div><p id=x style='height:300px'>rest</p>"
+                        "<script>var log = '', o = document.getElementById('o'), x = document.getElementById('x');"
+                        "function note(e) { if (e.target === e.currentTarget) log += e.type + ':' + e.currentTarget.id + ' '; }"
+                        "o.addEventListener('mouseleave', note); x.addEventListener('mouseenter', note);"
+                        "document.body.addEventListener('mouseleave', note); document.body.addEventListener('mouseenter', note);"
+                        "document.getElementById('" + std::string(at) + "').addEventListener('" + type +
+                        "', function() { o.innerHTML = ''; });</script>");
+            p.send(EventType::MouseMove, 5, 5);
+            p.eval("log = ''; 0");
+            p.send(EventType::MouseMove, 5, 100);
+            CHECK(p.eval("log") == "mouseleave:o mouseenter:x ");
+            const Node* o = p.b.document()->get_element_by_id("o");
+            CHECK(o && o->children.empty() && !o->hovered && p.b.document()->body()->hovered);
+        }
+    }
+}
+
 // The default action of a destroyed target does not happen, and later events do not reach it.
 void test_no_default_action_on_destroyed_target() {
     InputPage p("<div id=w><a id=a href='/next'><b>go</b></a></div><script>var log = '';"
@@ -785,6 +807,7 @@ void run_life_tests() {
     test_frame_event_handlers();
     test_cross_site_frame_event_handlers();
     test_handlers_destroy_target();
+    test_hover_path_survives_handlers();
     test_no_default_action_on_destroyed_target();
     test_hit_test_after_destroy();
     test_transition_and_link_handlers_destroy_nodes();
