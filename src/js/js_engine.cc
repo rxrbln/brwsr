@@ -16524,13 +16524,18 @@ void init_dom_bindings(DomBridge* b) {
                     c.put_image_data(buf.data(), pw, ph, dx, dy);
                     mutated = true;
                 } else if (isTag(a[2], TAG_OBJ)) {
-                    buf.assign(need, 0);
-                    for (size_t i = 0; i < need; ++i) {
-                        JSVal bv = r->getProp(a[2], r->internProp(std::to_string(i)));
-                        if (bv != JS_UNDEF) buf[i] = static_cast<uint8_t>(std::clamp(static_cast<int>(toNumber(bv)), 0, 255));
+                    // Grows with the entries that exist, so a claimed size cannot allocate memory.
+                    buf.clear();
+                    while (buf.size() < need) {
+                        JSVal bv = r->getProp(a[2], r->internProp(std::to_string(buf.size())));
+                        if (bv == JS_UNDEF) break;
+                        const double v = toNumber(bv);
+                        buf.push_back(v > 0.0 ? static_cast<uint8_t>(std::min(v, 255.0) + 0.5) : uint8_t{0});
                     }
-                    c.put_image_data(buf.data(), pw, ph, dx, dy);
-                    mutated = true;
+                    if (buf.size() == need) {
+                        c.put_image_data(buf.data(), pw, ph, dx, dy);
+                        mutated = true;
+                    }
                 }
             }
         } else if (op == "toDataURL") {

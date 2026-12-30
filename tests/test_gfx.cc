@@ -87,9 +87,23 @@ void test_canvas_size() {
     CHECK(!big.image()->valid());
 }
 
+// Array-like image data is accepted only if it holds all the pixels its size claims.
+void test_put_image_data_bounds() {
+    Page p(R"HTML(<canvas id=c width=20 height=20></canvas><script>
+        const x = document.getElementById('c').getContext('2d');
+        x.putImageData({ width: 1000000, height: 1000000, data: { 0: 255, 3: 255 } }, 0, 0);
+        const a = x.getImageData(0, 0, 1, 1).data;
+        x.putImageData({ width: 1, height: 1, data: { 0: 10, 1: 20, 2: 300, 3: 255 } }, 1, 0);
+        const b = x.getImageData(1, 0, 1, 1).data;
+        document.getElementById('out').textContent = [a[0], a[3], b[0], b[1], b[2], b[3]].join();
+        </script>)HTML");
+    CHECK(p.out() == "0,0,10,20,255,255");
+}
+
 } // namespace
 
 void run_gfx_tests() {
     test_canvas_size();
+    test_put_image_data_bounds();
     std::printf("gfx tests: %d passed, %d failed\n", g_gfx_pass, g_gfx_fail);
 }
