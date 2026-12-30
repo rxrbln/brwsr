@@ -384,6 +384,36 @@ void test_response_framing() {
         CHECK(!stream(bad).error.empty());
 }
 
+// "compressed text, compressed text, compressed text\n"
+const std::string kGzipText("\x1f\x8b\x08\x00\x00\x00\x00\x00\x02\xff\x4b\xce\xcf\x2d\x28\x4a\x2d\x2e\x4e\x4d\x51\x28"
+                            "\x49\xad\x28\xd1\x51\x48\x26\x20\xc0\x05\x00\x82\xf3\xe6\x5b\x32\x00\x00\x00", 41);
+const std::string kZlibText("\x78\x9c\x4b\xce\xcf\x2d\x28\x4a\x2d\x2e\x4e\x4d\x51\x28\x49\xad\x28\xd1\x51\x48\x26\x20"
+                            "\xc0\x05\x00\xed\x06\x12\xf1", 29);
+
+void test_sloppy_compression() {
+    const std::string gz = "Content-Encoding: gzip\r\n", df = "Content-Encoding: deflate\r\n";
+    RawServer srv({
+        {"/gz", http_ok(kGzipText, gz)},
+        {"/gzTail", http_ok(kGzipText + std::string("\0\0\r\nextra bytes", 15), gz)},
+        {"/gzNoTrailer", http_ok(kGzipText.substr(0, 33), gz)},
+        {"/gzHalfTrailer", http_ok(kGzipText.substr(0, 36), gz)},
+        {"/gzCut", http_ok(kGzipText.substr(0, 28), gz)},
+        {"/z", http_ok(kZlibText, df)},
+        {"/zTail", http_ok(kZlibText + "extra bytes", df)},
+        {"/zNoTrailer", http_ok(kZlibText.substr(0, 25), df)},
+        {"/zBadSum", http_ok(kZlibText.substr(0, 25) + "abcd", df)},
+        {"/raw", http_ok(kZlibText.substr(2, 23), df)},
+        {"/zCut", http_ok(kZlibText.substr(0, 18), df)},
+    });
+    HttpClient c;
+    for (const char* good : {"/gz", "/gzTail", "/gzNoTrailer", "/gzHalfTrailer", "/z", "/zTail", "/zNoTrailer", "/raw"}) {
+        const HttpResponse r = c.fetch(srv.url(good));
+        if (!r.ok()) std::fprintf(stderr, "  %s: %s\n", good, r.error.c_str());
+        CHECK(r.ok() && r.body_text() == "compressed text, compressed text, compressed text\n");
+    }
+    for (const char* bad : {"/gzCut", "/zBadSum", "/zCut"}) CHECK(!c.fetch(srv.url(bad)).ok());
+}
+
 void test_request_headers() {
     TestServer srv([](const std::string&) { return http_ok("x"); });
     HttpClient c;
@@ -467,6 +497,7 @@ void run_net_tests() {
     test_cookie_limits();
     test_no_sigpipe();
     test_response_framing();
+    test_sloppy_compression();
     test_request_headers();
     test_csp_and_sri();
     std::printf("net tests: %d passed, %d failed\n", g_net_pass, g_net_fail);

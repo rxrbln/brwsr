@@ -170,7 +170,9 @@ bool inflate_codes_growing(usr::detail::DeflateBitReader& br,
     }
 }
 
-bool inflate_raw_growing(const uint8_t* src, size_t src_len, std::vector<uint8_t>& out, size_t max_out) {
+// `used` receives the length of the deflate stream within src.
+bool inflate_raw_growing(const uint8_t* src, size_t src_len, std::vector<uint8_t>& out, size_t max_out,
+                         size_t* used = nullptr) {
     if (!src) return false;
     usr::detail::DeflateBitReader br{src, src_len, 0u, 0u, 0u};
     uint32_t bfinal = 0u;
@@ -256,6 +258,8 @@ bool inflate_raw_growing(const uint8_t* src, size_t src_len, std::vector<uint8_t
             return false;
         }
     } while (bfinal == 0u);
+    br.align_byte();
+    if (used) *used = br.pos;
     return true;
 }
 
@@ -269,15 +273,15 @@ bool inflate_zlib_growing(const uint8_t* src, size_t src_len, std::vector<uint8_
 
     out.clear();
     out.reserve(std::min(max_out, src_len * 4u + 4096u));
-    if (!inflate_raw_growing(src + 2u, src_len - 2u, out, max_out)) return false;
-    // Verify Adler-32 trailer (last 4 bytes of zlib stream)
-    const uint32_t expected = abi::rd_be32(src + src_len - 4u);
-    if (usr::adler32(out.data(), out.size()) != expected) return false;
-    return true;
+    size_t used = 0;
+    if (!inflate_raw_growing(src + 2u, src_len - 2u, out, max_out, &used)) return false;
+    // Some servers omit the Adler-32 trailer or append bytes after it
+    const uint8_t* trailer = src + 2u + used;
+    return src + src_len - trailer < 4 || usr::adler32(out.data(), out.size()) == abi::rd_be32(trailer);
 }
 
 bool gunzip(const uint8_t* src, size_t len, std::vector<uint8_t>& out) {
-    if (len < 18 || src[0] != 0x1F || src[1] != 0x8B || src[2] != 8) return false;
+    if (len < 12 || src[0] != 0x1F || src[1] != 0x8B || src[2] != 8) return false;
     uint8_t flg = src[3];
     size_t pos = 10;
     if (flg & 0x04) {
@@ -287,14 +291,15 @@ bool gunzip(const uint8_t* src, size_t len, std::vector<uint8_t>& out) {
     if (flg & 0x08) { while (pos < len && src[pos] != 0) ++pos; ++pos; }
     if (flg & 0x10) { while (pos < len && src[pos] != 0) ++pos; ++pos; }
     if (flg & 0x02) pos += 2;
-    if (pos + 8 > len) return false;
+    if (pos >= len) return false;
 
     const size_t max_out = compute_max_decompressed_size(len);
     const uint32_t isize = abi::rd_le32(src + len - 4);
     const size_t hint = std::min<size_t>(std::min<size_t>(isize, len * 8 + 65536), max_out);
     out.clear();
     out.reserve(hint > 0 ? hint : std::min<size_t>(len * 4 + 4096, max_out));
-    return inflate_raw_growing(src + pos, len - pos - 8, out, max_out);
+    // The deflate stream ends itself: servers omit the CRC and length after it or append bytes
+    return inflate_raw_growing(src + pos, len - pos, out, max_out);
 }
 
 bool inflate_auto(const uint8_t* src, size_t len, std::vector<uint8_t>& out) {
