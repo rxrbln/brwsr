@@ -1,0 +1,77 @@
+// W3C Subresource Integrity (SRI), Content-Security-Policy (CSP), and CORS enforcement
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <string>
+#include <string_view>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+
+namespace brwsr {
+
+struct HttpResponse;
+
+// ---------------------------------------------------------------------------
+// W3C Subresource Integrity (SRI)
+// ---------------------------------------------------------------------------
+
+// Verify data against an HTML integrity attribute (space-separated sha256-/sha384-/sha512-<base64> tokens).
+// Follows W3C SRI strongest-algorithm priority and constant-time digest comparison.
+bool verify_sri(std::string_view integrity_attr, const uint8_t* data, size_t len);
+
+// Compute an SRI token ("sha256-<base64>", "sha384-<base64>", or "sha512-<base64>").
+std::string compute_sri_hash(std::string_view alg, const uint8_t* data, size_t len);
+
+// ---------------------------------------------------------------------------
+// W3C Content-Security-Policy (CSP Level 3)
+// ---------------------------------------------------------------------------
+
+class CspPolicy {
+public:
+    static CspPolicy parse(std::string_view header);
+
+    // Evaluate whether a directive allows loading/executing resource_url from page_origin.
+    // - For inline checks, pass resource_url as "" or "'unsafe-inline'" (with optional nonce_or_hash).
+    // - For eval checks, pass resource_url as "'unsafe-eval'".
+    // - For URL checks, pass full or relative URL (with optional nonce_or_hash for script/style nonces).
+    bool allows(std::string_view directive,
+                std::string_view resource_url,
+                std::string_view page_origin,
+                std::string_view nonce_or_hash = {}) const;
+
+    bool empty() const { return _directives.empty() && !_upgrade_insecure_requests; }
+    bool has_directive(std::string_view directive) const;
+    bool upgrade_insecure_requests() const { return _upgrade_insecure_requests; }
+
+private:
+    const std::vector<std::string>* resolve_directive(std::string_view directive) const;
+
+    std::unordered_map<std::string, std::vector<std::string>> _directives;
+    bool _upgrade_insecure_requests = false;
+};
+
+// ---------------------------------------------------------------------------
+// Fetch Standard CORS Evaluation Helpers
+// ---------------------------------------------------------------------------
+
+bool cors_is_simple_method(std::string_view method);
+bool cors_is_simple_header(std::string_view name, std::string_view value);
+bool cors_is_simple_request(std::string_view method,
+                            const std::vector<std::pair<std::string, std::string>>& headers);
+
+// Verify Access-Control-Allow-Origin (+ Access-Control-Allow-Credentials when credentials==true).
+bool cors_check_response(const HttpResponse& res, std::string_view origin, bool credentials = false);
+
+// Verify OPTIONS preflight response (2xx status + ACAO + ACAC + ACAM + ACAH).
+bool cors_check_preflight(const HttpResponse& preflight_res,
+                          std::string_view origin,
+                          std::string_view req_method,
+                          const std::vector<std::string>& req_headers,
+                          bool credentials = false);
+
+} // namespace brwsr

@@ -17,6 +17,8 @@ CORE_SRC := \
 	src/core/url.cc \
 	src/net/tls.cc \
 	src/net/http2.cc \
+	src/net/quic.cc \
+	src/net/security.cc \
 	src/net/http.cc \
 	src/net/websocket.cc \
 	src/net/webcrypto.cc \

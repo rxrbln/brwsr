@@ -10,6 +10,8 @@
 #include "media/player.h"
 #include "net/brotli.h"
 #include "net/http2.h"
+#include "net/quic.h"
+#include "net/security.h"
 #include "net/webcrypto.h"
 #include "net/websocket.h"
 #include "browser/browser.h"
@@ -44,6 +46,8 @@
 #include <string>
 #include <vector>
 #ifndef BRWSR_KRNL
+#include <arpa/inet.h>
+#include <netinet/in.h>
 #include <sys/socket.h>
 #include <thread>
 #include <unistd.h>
@@ -3297,6 +3301,500 @@ void test_deferred_nav_cookies_and_vstack() {
     }
 }
 
+void test_agent4_net_security_quic() {
+    // 1. RFC 7231 / RFC 6265 HTTP-date parsing
+    {
+        int64_t ep1 = -1, ep2 = -1, ep3 = -1, ep0 = -1;
+        CHECK(brwsr::parse_http_date("Sun, 06 Nov 1994 08:49:37 GMT", ep1) && ep1 == 784111777LL);
+        CHECK(brwsr::parse_http_date("Sunday, 06-Nov-94 08:49:37 GMT", ep2) && ep2 == 784111777LL);
+        CHECK(brwsr::parse_http_date("Sun Nov  6 08:49:37 1994", ep3) && ep3 == 784111777LL);
+        CHECK(brwsr::parse_http_date("Thu, 01 Jan 1970 00:00:00 GMT", ep0) && ep0 == 0LL);
+        int64_t bad = 0;
+        CHECK(!brwsr::parse_http_date("not-a-date", bad));
+    }
+
+    // 2. RFC 6265bis Cookie Jar: __Secure-, __Host-, SameSite, HttpOnly/for_js, Expires, Max-Age, persistence
+    {
+        brwsr::HttpClient http;
+        auto https_u = brwsr::Url::parse("https://app.example.com/sub/page");
+        auto https_root = brwsr::Url::parse("https://app.example.com/");
+        auto http_u = brwsr::Url::parse("http://app.example.com/");
+
+        // __Secure- prefix checks
+        http.store_set_cookie(http_u, "__Secure-a=1; Secure; Path=/");
+        http.store_set_cookie(https_u, "__Secure-b=2; Path=/"); // missing Secure
+        http.store_set_cookie(https_u, "__Secure-ok=3; Secure; Path=/; Max-Age=3600");
+        std::string h1 = http.build_cookie_header(https_root);
+        CHECK(h1.find("__Secure-a=") == std::string::npos);
+        CHECK(h1.find("__Secure-b=") == std::string::npos);
+        CHECK(h1.find("__Secure-ok=3") != std::string::npos);
+
+        // __Host- prefix checks (Secure + HTTPS + no Domain + Path=/)
+        http.store_set_cookie(https_u, "__Host-bad1=1; Secure; Domain=app.example.com; Path=/");
+        http.store_set_cookie(https_u, "__Host-bad2=2; Secure; Path=/sub");
+        http.store_set_cookie(https_u, "__Host-bad3=3; Path=/");
+        http.store_set_cookie(https_u, "__Host-good=4; Secure; Path=/; Max-Age=3600");
+        std::string h2 = http.build_cookie_header(https_u);
+        CHECK(h2.find("__Host-bad1=") == std::string::npos);
+        CHECK(h2.find("__Host-bad2=") == std::string::npos);
+        CHECK(h2.find("__Host-bad3=") == std::string::npos);
+        CHECK(h2.find("__Host-good=4") != std::string::npos);
+
+        // SameSite & HttpOnly/for_js enforcement
+        http.store_set_cookie(https_root, "ss_strict=1; Path=/; SameSite=Strict; Max-Age=3600");
+        http.store_set_cookie(https_root, "ss_lax=2; Path=/; SameSite=Lax; Max-Age=3600");
+        http.store_set_cookie(https_root, "ss_none_bad=3; Path=/; SameSite=None"); // missing Secure => rejected
+        http.store_set_cookie(https_root, "ss_none_ok=4; Path=/; Secure; SameSite=None; Max-Age=3600");
+        http.store_set_cookie(https_root, "secret_ho=5; Path=/; HttpOnly; Max-Age=3600");
+        http.store_set_cookie(https_root, "sess_only=6; Path=/");
+        http.store_set_cookie(https_root, "exp_past=7; Path=/; Expires=Thu, 01 Jan 1970 00:00:00 GMT");
+        http.store_set_cookie(https_root, "exp_future=8; Path=/; Expires=Wed, 01 Jan 2098 00:00:00 GMT");
+
+        std::string same_site_hdr = http.build_cookie_header(https_root, false, true, true);
+        CHECK(same_site_hdr.find("ss_strict=1") != std::string::npos);
+        CHECK(same_site_hdr.find("ss_lax=2") != std::string::npos);
+        CHECK(same_site_hdr.find("ss_none_bad=") == std::string::npos);
+        CHECK(same_site_hdr.find("ss_none_ok=4") != std::string::npos);
+        CHECK(same_site_hdr.find("secret_ho=5") != std::string::npos);
+        CHECK(same_site_hdr.find("exp_past=") == std::string::npos);
+        CHECK(same_site_hdr.find("exp_future=8") != std::string::npos);
+
+        // for_js=true hides HttpOnly
+        std::string js_hdr = http.build_cookie_header(https_root, true, true, true);
+        CHECK(js_hdr.find("secret_ho=") == std::string::npos);
+        CHECK(js_hdr.find("ss_strict=1") != std::string::npos);
+
+        // Cross-site top-level navigation: Strict blocked, Lax & None allowed
+        std::string xsite_nav = http.build_cookie_header(https_root, false, false, true);
+        CHECK(xsite_nav.find("ss_strict=") == std::string::npos);
+        CHECK(xsite_nav.find("ss_lax=2") != std::string::npos);
+        CHECK(xsite_nav.find("ss_none_ok=4") != std::string::npos);
+
+        // Cross-site subresource/XHR: Strict & Lax blocked, only None allowed
+        std::string xsite_sub = http.build_cookie_header(https_root, false, false, false);
+        CHECK(xsite_sub.find("ss_strict=") == std::string::npos);
+        CHECK(xsite_sub.find("ss_lax=") == std::string::npos);
+        CHECK(xsite_sub.find("ss_none_ok=4") != std::string::npos);
+
+#ifndef BRWSR_KRNL
+        // Cookie jar disk persistence round-trip
+        std::string cpath = "/tmp/brwsr_agent4_cookies_" + std::to_string(static_cast<long>(::getpid())) + ".tsv";
+        CHECK(http.save_cookies(cpath));
+        brwsr::HttpClient http2;
+        CHECK(http2.load_cookies(cpath));
+        std::string loaded_hdr = http2.build_cookie_header(https_root, false, true, true);
+        CHECK(loaded_hdr.find("__Host-good=4") != std::string::npos);
+        CHECK(loaded_hdr.find("ss_strict=1") != std::string::npos);
+        CHECK(loaded_hdr.find("exp_future=8") != std::string::npos);
+        CHECK(loaded_hdr.find("secret_ho=5") != std::string::npos);
+        CHECK(loaded_hdr.find("sess_only=") == std::string::npos); // non-persistent session cookie excluded
+        CHECK(http2.build_cookie_header(https_root, true, true, true).find("secret_ho=") == std::string::npos);
+        CHECK(http2.build_cookie_header(https_root, false, false, false).find("ss_strict=") == std::string::npos);
+        ::unlink(cpath.c_str());
+#endif
+    }
+
+    // 3. W3C Subresource Integrity (SRI)
+    {
+        const uint8_t abc[] = {'a', 'b', 'c'};
+        // Known FIPS 180-4 SHA-256("abc") in Base64
+        const std::string expected_256 = "sha256-ungWv48Bz+pBQUDeXa4iI7ADYaOWF3qctBD/YfIAFa0=";
+        CHECK(brwsr::compute_sri_hash("sha256", abc, sizeof(abc)) == expected_256);
+        CHECK(brwsr::verify_sri(expected_256, abc, sizeof(abc)));
+
+        std::string s384 = brwsr::compute_sri_hash("sha384", abc, sizeof(abc));
+        std::string s512 = brwsr::compute_sri_hash("sha512", abc, sizeof(abc));
+        CHECK(!s384.empty() && brwsr::verify_sri(s384, abc, sizeof(abc)));
+        CHECK(!s512.empty() && brwsr::verify_sri(s512, abc, sizeof(abc)));
+
+        // Multiple space-separated tokens & strongest-algorithm priority
+        CHECK(brwsr::verify_sri("sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA= " + expected_256, abc, sizeof(abc)));
+        CHECK(brwsr::verify_sri("md5-deadbeef " + s384 + "?ct=application/javascript", abc, sizeof(abc)));
+        CHECK(brwsr::verify_sri("sha256-bad " + s512, abc, sizeof(abc)));
+        CHECK(!brwsr::verify_sri(expected_256 + " sha512-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==", abc, sizeof(abc)));
+
+        const uint8_t tampered[] = {'a', 'b', 'd'};
+        CHECK(!brwsr::verify_sri(expected_256, tampered, sizeof(tampered)));
+        CHECK(!brwsr::verify_sri("unknown-xyz", abc, sizeof(abc)));
+        CHECK(!brwsr::verify_sri("", abc, sizeof(abc)));
+    }
+
+    // 4. W3C Content-Security-Policy (CSP Level 3)
+    {
+        auto csp = brwsr::CspPolicy::parse(
+            "default-src 'self'; "
+            "script-src 'self' https://cdn.example.com *.trusted.org 'nonce-rAnd0m123'; "
+            "style-src 'self' 'unsafe-inline'; "
+            "img-src 'self' data: https:; "
+            "frame-ancestors 'none'; "
+            "upgrade-insecure-requests");
+        const std::string origin = "https://site.example.com";
+
+        CHECK(csp.upgrade_insecure_requests());
+        CHECK(csp.allows("script-src", "https://site.example.com/app.js", origin));
+        CHECK(csp.allows("script-src", "/local.js", origin));
+        CHECK(csp.allows("script-src", "https://cdn.example.com/lib.js", origin));
+        CHECK(csp.allows("script-src", "https://sub.trusted.org/a.js", origin));
+        CHECK(!csp.allows("script-src", "https://trusted.org/a.js", origin)); // wildcard requires subdomain
+        CHECK(!csp.allows("script-src", "https://evil.example.com/x.js", origin));
+        CHECK(csp.allows("script-src", "", origin, "rAnd0m123"));
+        CHECK(csp.allows("script-src", "'unsafe-inline'", origin, "nonce-rAnd0m123"));
+        CHECK(!csp.allows("script-src", "", origin, "wrong-nonce"));
+        CHECK(!csp.allows("script-src", "'unsafe-eval'", origin));
+
+        // style-src allows 'unsafe-inline'
+        CHECK(csp.allows("style-src", "", origin));
+        // img-src allows data: and https:, blocks http:
+        CHECK(csp.allows("img-src", "data:image/png;base64,AAAA", origin));
+        CHECK(csp.allows("img-src", "https://images.other.net/p.avif", origin));
+        CHECK(!csp.allows("img-src", "http://images.other.net/p.png", origin));
+        // connect-src falls back to default-src ('self')
+        CHECK(csp.allows("connect-src", "https://site.example.com/api", origin));
+        CHECK(!csp.allows("connect-src", "https://other.example.com/api", origin));
+        // frame-ancestors 'none' blocks everything
+        CHECK(!csp.allows("frame-ancestors", "https://site.example.com/", origin));
+
+        // 'unsafe-inline' ignored when nonce is present
+        auto csp_nonce = brwsr::CspPolicy::parse("script-src 'unsafe-inline' 'nonce-abc'");
+        CHECK(!csp_nonce.allows("script-src", "", origin));
+        CHECK(csp_nonce.allows("script-src", "", origin, "abc"));
+
+        auto csp_eval = brwsr::CspPolicy::parse("script-src 'self' 'unsafe-eval'");
+        CHECK(csp_eval.allows("script-src", "'unsafe-eval'", origin));
+    }
+
+    // 5. CORS evaluation helpers
+    {
+        CHECK(brwsr::cors_is_simple_request("GET", {{"Accept", "text/html"}}));
+        CHECK(brwsr::cors_is_simple_request("POST", {{"Content-Type", "text/plain; charset=utf-8"}}));
+        CHECK(!brwsr::cors_is_simple_request("POST", {{"Content-Type", "application/json"}}));
+        CHECK(!brwsr::cors_is_simple_request("PUT", {}));
+        CHECK(!brwsr::cors_is_simple_request("GET", {{"X-Api-Key", "123"}}));
+
+        brwsr::HttpResponse r_star;
+        r_star.status = 200;
+        r_star.headers["access-control-allow-origin"] = "*";
+        CHECK(brwsr::cors_check_response(r_star, "https://app.example.com", false));
+        CHECK(!brwsr::cors_check_response(r_star, "https://app.example.com", true)); // '*' forbidden with credentials
+
+        brwsr::HttpResponse r_cred;
+        r_cred.status = 200;
+        r_cred.headers["access-control-allow-origin"] = "https://app.example.com";
+        r_cred.headers["access-control-allow-credentials"] = "true";
+        CHECK(brwsr::cors_check_response(r_cred, "https://app.example.com", true));
+        CHECK(!brwsr::cors_check_response(r_cred, "https://evil.example.com", true));
+    }
+
+    // 6. QUIC v1 VarInt, Long/Short Headers, HTTP/3 Frames, QPACK Static Table (99) & Codec, Alt-Svc
+    {
+        // RFC 9000 §16 exact varint test vectors
+        auto check_vi = [&](uint64_t val, std::initializer_list<uint8_t> expected) {
+            std::vector<uint8_t> enc;
+            CHECK(brwsr::quic_encode_varint(val, enc));
+            CHECK(enc.size() == expected.size() && std::equal(enc.begin(), enc.end(), expected.begin()));
+            size_t pos = 0;
+            uint64_t dec = 0;
+            CHECK(brwsr::quic_decode_varint(enc.data(), enc.size(), pos, dec) && pos == enc.size() && dec == val);
+        };
+        check_vi(37ULL, {0x25});
+        check_vi(15293ULL, {0x7b, 0xbd});
+        check_vi(494878333ULL, {0x9d, 0x7f, 0x3e, 0x7d});
+        check_vi(151288809941952652ULL, {0xc2, 0x19, 0x7c, 0x5e, 0xff, 0x14, 0xe8, 0x8c});
+        CHECK(brwsr::quic_varint_len(brwsr::kQuicVarIntMax) == 8);
+        CHECK(brwsr::quic_varint_len(brwsr::kQuicVarIntMax + 1ULL) == 0);
+
+        // QUIC Long Header (Initial) round-trip
+        brwsr::QuicPacketHeader lh;
+        lh.is_long = true;
+        lh.long_type = brwsr::QuicLongPacketType::Initial;
+        lh.version = brwsr::kQuicVersion1;
+        lh.dcid = {0x83, 0x94, 0xc8, 0xf0, 0x3e, 0x51, 0x57, 0x08};
+        lh.scid = {0x01, 0x02, 0x03, 0x04};
+        lh.token = {0xAA, 0xBB, 0xCC};
+        lh.payload_length = 1200;
+        lh.packet_number_len = 2;
+        std::vector<uint8_t> lh_bytes;
+        CHECK(brwsr::quic_encode_header(lh, lh_bytes));
+        brwsr::QuicPacketHeader lh_dec;
+        size_t consumed = 0;
+        CHECK(brwsr::quic_decode_header(lh_bytes.data(), lh_bytes.size(), 0, lh_dec, consumed));
+        CHECK(consumed == lh_bytes.size() && lh_dec.is_long && lh_dec.version == brwsr::kQuicVersion1 &&
+              lh_dec.long_type == brwsr::QuicLongPacketType::Initial &&
+              lh_dec.dcid == lh.dcid && lh_dec.scid == lh.scid &&
+              lh_dec.token == lh.token && lh_dec.payload_length == 1200);
+
+        // QUIC Short Header (1-RTT) round-trip
+        brwsr::QuicPacketHeader sh;
+        sh.is_long = false;
+        sh.fixed_bit = true;
+        sh.spin_bit = true;
+        sh.key_phase = true;
+        sh.dcid = {0xde, 0xad, 0xbe, 0xef};
+        sh.packet_number_len = 2;
+        sh.packet_number = 0x1234;
+        std::vector<uint8_t> sh_bytes;
+        CHECK(brwsr::quic_encode_header(sh, sh_bytes));
+        brwsr::QuicPacketHeader sh_dec;
+        CHECK(brwsr::quic_decode_header(sh_bytes.data(), sh_bytes.size(), 4, sh_dec, consumed));
+        CHECK(consumed == sh_bytes.size() && !sh_dec.is_long && sh_dec.spin_bit && sh_dec.key_phase &&
+              sh_dec.dcid == sh.dcid && sh_dec.packet_number == 0x1234);
+
+        // HTTP/3 Frames: SETTINGS, GOAWAY, MAX_PUSH_ID, DATA, HEADERS
+        brwsr::H3Frame f_set, f_go, f_mpi, f_data;
+        CHECK(brwsr::h3_encode_settings({{brwsr::h3_setting::kQpackMaxTableCapacity, 0},
+                                         {brwsr::h3_setting::kMaxFieldSectionSize, 65536}}, f_set));
+        CHECK(brwsr::h3_encode_goaway(42, f_go));
+        CHECK(brwsr::h3_encode_max_push_id(7, f_mpi));
+        f_data.type = static_cast<uint64_t>(brwsr::H3FrameType::Data);
+        f_data.payload = {'H', '3', '!'};
+
+        std::vector<uint8_t> wire;
+        CHECK(brwsr::h3_encode_frame(f_set, wire));
+        CHECK(brwsr::h3_encode_frame(f_go, wire));
+        CHECK(brwsr::h3_encode_frame(f_mpi, wire));
+        CHECK(brwsr::h3_encode_frame(f_data, wire));
+
+        size_t fpos = 0;
+        brwsr::H3Frame d1, d2, d3, d4;
+        CHECK(brwsr::h3_decode_frame(wire.data(), wire.size(), fpos, d1));
+        CHECK(brwsr::h3_decode_frame(wire.data(), wire.size(), fpos, d2));
+        CHECK(brwsr::h3_decode_frame(wire.data(), wire.size(), fpos, d3));
+        CHECK(brwsr::h3_decode_frame(wire.data(), wire.size(), fpos, d4));
+        CHECK(fpos == wire.size());
+
+        brwsr::H3SettingList sdec;
+        uint64_t go_id = 0, mpi_id = 0;
+        CHECK(brwsr::h3_decode_settings(d1, sdec) && sdec.size() == 2 && sdec[1].second == 65536);
+        CHECK(brwsr::h3_decode_goaway(d2, go_id) && go_id == 42);
+        CHECK(brwsr::h3_decode_max_push_id(d3, mpi_id) && mpi_id == 7);
+        CHECK(d4.type == static_cast<uint64_t>(brwsr::H3FrameType::Data) && d4.payload == f_data.payload);
+
+        // QPACK RFC 9204 static table (99 entries) + round-trip + Huffman decode
+        CHECK(brwsr::qpack_static_table_size() == 99);
+        CHECK(std::string(brwsr::qpack_static_entry(0)->name) == ":authority");
+        CHECK(std::string(brwsr::qpack_static_entry(17)->name) == ":method" &&
+              std::string(brwsr::qpack_static_entry(17)->value) == "GET");
+        CHECK(std::string(brwsr::qpack_static_entry(25)->name) == ":status" &&
+              std::string(brwsr::qpack_static_entry(25)->value) == "200");
+        CHECK(std::string(brwsr::qpack_static_entry(98)->name) == "x-frame-options" &&
+              std::string(brwsr::qpack_static_entry(98)->value) == "sameorigin");
+        CHECK(brwsr::qpack_static_entry(99) == nullptr);
+
+        brwsr::H3HeaderList hdrs = {
+            {":method", "GET"},
+            {":scheme", "https"},
+            {":authority", "example.com"},
+            {":path", "/hello"},
+            {"x-custom-h3", "brwsr-quic"},
+        };
+        std::vector<uint8_t> qenc;
+        brwsr::H3HeaderList qdec;
+        CHECK(brwsr::qpack_encode_headers(hdrs, qenc));
+        CHECK(brwsr::qpack_decode_headers(qenc.data(), qenc.size(), qdec) && qdec == hdrs);
+
+        // QPACK Huffman-encoded literal value (static name ref 0 = :authority, value "www.example.com" in RFC 7541 Huffman)
+        const uint8_t huff_qpack[] = {
+            0x00, 0x00, // RIC=0, DeltaBase=0
+            0x50,       // Literal with static name ref idx=0 (:authority)
+            0x8c, 0xf1, 0xe3, 0xc2, 0xe5, 0xf2, 0x3a, 0x6b, 0xa0, 0xab, 0x90, 0xf4, 0xff
+        };
+        brwsr::H3HeaderList qhdec;
+        CHECK(brwsr::qpack_decode_headers(huff_qpack, sizeof(huff_qpack), qhdec) &&
+              qhdec.size() == 1 && qhdec[0].first == ":authority" && qhdec[0].second == "www.example.com");
+
+        // Alt-Svc HTTP/3 discovery helper
+        brwsr::AltSvcEndpoint ep;
+        CHECK(brwsr::parse_alt_svc_h3("h3-29=\":443\"; ma=3600, h3=\":8443\"; ma=2592000", ep));
+        CHECK(ep.protocol == "h3" && ep.host.empty() && ep.port == 8443 && ep.max_age == 2592000 && !ep.clear);
+        CHECK(brwsr::parse_alt_svc_h3("h2=\":443\", h3=\"edge.example.com:443\"; ma=600", ep));
+        CHECK(ep.protocol == "h3" && ep.host == "edge.example.com" && ep.port == 443 && ep.max_age == 600);
+        CHECK(!brwsr::parse_alt_svc_h3("clear", ep) && ep.clear);
+    }
+
+#ifndef BRWSR_KRNL
+    // 7. Loopback HTTP/1.1 integration test: Disk Cache, 304 Conditional Revalidation, Accept: image/avif, Alt-Svc & CORS Preflight
+    {
+        int srv = ::socket(AF_INET, SOCK_STREAM, 0);
+        if (srv >= 0) {
+            int opt = 1;
+            ::setsockopt(srv, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+            struct sockaddr_in addr{};
+            addr.sin_family = AF_INET;
+            addr.sin_addr.s_addr = ::htonl(INADDR_LOOPBACK);
+            addr.sin_port = 0;
+            if (::bind(srv, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr)) == 0 && ::listen(srv, 16) == 0) {
+                socklen_t alen = sizeof(addr);
+                ::getsockname(srv, reinterpret_cast<struct sockaddr*>(&addr), &alen);
+                const uint16_t port = ::ntohs(addr.sin_port);
+
+                std::atomic<int> hits_cached{0};
+                std::atomic<int> hits_reval{0};
+                std::atomic<bool> saw_avif{false};
+                std::atomic<bool> saw_cond_hdrs{false};
+                std::atomic<bool> saw_options_preflight{false};
+                std::atomic<bool> saw_put_after_preflight{false};
+                std::atomic<bool> stop_srv{false};
+
+                std::thread srv_thread([&]() {
+                    while (!stop_srv.load()) {
+                        struct timeval tv{0, 100000};
+                        fd_set rfds;
+                        FD_ZERO(&rfds);
+                        FD_SET(srv, &rfds);
+                        if (::select(srv + 1, &rfds, nullptr, nullptr, &tv) <= 0) continue;
+                        int cfd = ::accept(srv, nullptr, nullptr);
+                        if (cfd < 0) continue;
+                        std::string req;
+                        char buf[4096];
+                        while (req.find("\r\n\r\n") == std::string::npos) {
+                            ssize_t n = ::recv(cfd, buf, sizeof(buf), 0);
+                            if (n <= 0) break;
+                            req.append(buf, static_cast<size_t>(n));
+                        }
+                        std::string resp;
+                        if (req.find("GET /cached ") == 0) {
+                            hits_cached.fetch_add(1);
+                            if (req.find("image/avif") != std::string::npos) saw_avif.store(true);
+                            const std::string body = "hello-disk-cache";
+                            resp = "HTTP/1.1 200 OK\r\n"
+                                   "Content-Type: text/plain\r\n"
+                                   "Cache-Control: public, max-age=3600\r\n"
+                                   "ETag: \"v1\"\r\n"
+                                   "Alt-Svc: h3=\":443\"; ma=86400\r\n"
+                                   "Content-Length: " + std::to_string(body.size()) + "\r\n"
+                                   "Connection: close\r\n\r\n" + body;
+                        } else if (req.find("GET /reval ") == 0) {
+                            int n = hits_reval.fetch_add(1) + 1;
+                            if (n >= 2 &&
+                                req.find("If-None-Match: \"etag-42\"") != std::string::npos &&
+                                req.find("If-Modified-Since: Thu, 01 Jan 2026 00:00:00 GMT") != std::string::npos) {
+                                saw_cond_hdrs.store(true);
+                                resp = "HTTP/1.1 304 Not Modified\r\n"
+                                       "ETag: \"etag-42\"\r\n"
+                                       "Cache-Control: public, max-age=600\r\n"
+                                       "Connection: close\r\n\r\n";
+                            } else {
+                                const std::string body = "revalidated-payload";
+                                resp = "HTTP/1.1 200 OK\r\n"
+                                       "Content-Type: text/plain\r\n"
+                                       "ETag: \"etag-42\"\r\n"
+                                       "Last-Modified: Thu, 01 Jan 2026 00:00:00 GMT\r\n"
+                                       "Cache-Control: no-cache\r\n"
+                                       "Content-Length: " + std::to_string(body.size()) + "\r\n"
+                                       "Connection: close\r\n\r\n" + body;
+                            }
+                        } else if (req.find("OPTIONS /cors-api ") == 0) {
+                            if (req.find("Origin: https://app.example.com") != std::string::npos &&
+                                req.find("Access-Control-Request-Method: PUT") != std::string::npos &&
+                                req.find("Access-Control-Request-Headers: x-api-key") != std::string::npos) {
+                                saw_options_preflight.store(true);
+                                resp = "HTTP/1.1 204 No Content\r\n"
+                                       "Access-Control-Allow-Origin: https://app.example.com\r\n"
+                                       "Access-Control-Allow-Methods: GET, PUT\r\n"
+                                       "Access-Control-Allow-Headers: X-Api-Key\r\n"
+                                       "Connection: close\r\n\r\n";
+                            } else {
+                                resp = "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                            }
+                        } else if (req.find("PUT /cors-api ") == 0) {
+                            if (req.find("Origin: https://app.example.com") != std::string::npos) {
+                                saw_put_after_preflight.store(true);
+                            }
+                            const std::string body = "{\"ok\":true}";
+                            resp = "HTTP/1.1 200 OK\r\n"
+                                   "Access-Control-Allow-Origin: https://app.example.com\r\n"
+                                   "Content-Type: application/json\r\n"
+                                   "Content-Length: " + std::to_string(body.size()) + "\r\n"
+                                   "Connection: close\r\n\r\n" + body;
+                        } else if (req.find("GET /no-cors ") == 0) {
+                            const std::string body = "secret";
+                            resp = "HTTP/1.1 200 OK\r\n"
+                                   "Content-Length: " + std::to_string(body.size()) + "\r\n"
+                                   "Connection: close\r\n\r\n" + body;
+                        } else {
+                            resp = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                        }
+                        size_t off = 0;
+                        while (off < resp.size()) {
+                            ssize_t w = ::send(cfd, resp.data() + off, resp.size() - off, 0);
+                            if (w <= 0) break;
+                            off += static_cast<size_t>(w);
+                        }
+                        ::close(cfd);
+                    }
+                });
+
+                std::string cache_dir = "/tmp/brwsr_agent4_cache_" + std::to_string(static_cast<long>(::getpid()));
+                std::string base = "http://127.0.0.1:" + std::to_string(port);
+
+                // Client 1 fetches /cached -> persists to disk, discovers Alt-Svc, advertises image/avif
+                {
+                    brwsr::HttpClient c1;
+                    c1.set_cache_dir(cache_dir);
+                    auto r1 = c1.fetch(base + "/cached");
+                    CHECK(r1.ok() && r1.body_text() == "hello-disk-cache");
+                    CHECK(saw_avif.load());
+                    brwsr::AltSvcEndpoint ep;
+                    CHECK(c1.get_alt_svc_h3(brwsr::Url::parse(base + "/cached"), ep) &&
+                          ep.protocol == "h3" && ep.port == 443);
+                }
+                // Client 2 (cold memory cache) hits disk cache without hitting the server
+                {
+                    brwsr::HttpClient c2;
+                    c2.set_cache_dir(cache_dir);
+                    auto r2 = c2.fetch(base + "/cached");
+                    CHECK(r2.ok() && r2.body_text() == "hello-disk-cache");
+                    CHECK(hits_cached.load() == 1);
+                }
+                // Conditional revalidation (ETag + Last-Modified -> 304 Not Modified -> refreshed cached body)
+                {
+                    brwsr::HttpClient c3;
+                    c3.set_cache_dir(cache_dir);
+                    auto r1 = c3.fetch(base + "/reval");
+                    CHECK(r1.ok() && r1.body_text() == "revalidated-payload");
+                    CHECK(hits_reval.load() == 1);
+
+                    // Second fetch must send If-None-Match & If-Modified-Since and refresh from 304
+                    auto r2 = c3.fetch(base + "/reval");
+                    CHECK(r2.ok() && r2.status == 200 && r2.body_text() == "revalidated-payload");
+                    CHECK(saw_cond_hdrs.load() && hits_reval.load() == 2);
+
+                    // Third fetch is now fresh (max-age=600 from 304) and does not hit server
+                    auto r3 = c3.fetch(base + "/reval");
+                    CHECK(r3.ok() && r3.body_text() == "revalidated-payload");
+                    CHECK(hits_reval.load() == 2);
+                }
+                // CORS preflight + response enforcement
+                {
+                    brwsr::HttpClient c4;
+                    brwsr::HttpRequest req;
+                    req.url = brwsr::Url::parse(base + "/cors-api");
+                    req.method = "PUT";
+                    req.headers.emplace_back("X-Api-Key", "secret-token");
+                    req.body = "payload";
+                    auto r_ok = c4.send_cors(req, "https://app.example.com", false);
+                    CHECK(saw_options_preflight.load() && saw_put_after_preflight.load());
+                    CHECK(r_ok.ok() && r_ok.body_text() == "{\"ok\":true}");
+
+                    brwsr::HttpRequest req_blocked;
+                    req_blocked.url = brwsr::Url::parse(base + "/no-cors");
+                    req_blocked.method = "GET";
+                    auto r_blk = c4.send_cors(req_blocked, "https://app.example.com", false);
+                    CHECK(!r_blk.ok() && !r_blk.error.empty());
+                }
+
+                stop_srv.store(true);
+                srv_thread.join();
+                // Clean up temporary cache directory
+                std::string rm_cmd = "rm -rf " + cache_dir;
+                (void)std::system(rm_cmd.c_str());
+            }
+            ::close(srv);
+        }
+    }
+#endif
+}
+
 } // namespace
 
 int main() {
@@ -3335,6 +3833,7 @@ int main() {
     test_wave13_legacy_and_layout_standards();
     test_async_threaded_host();
     test_deferred_nav_cookies_and_vstack();
+    test_agent4_net_security_quic();
 
     std::printf("brwsr tests: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

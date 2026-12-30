@@ -1,15 +1,17 @@
-// HTTP/1.1, file://, data:, and about: resource loader with cache, timeouts & parallel fetch
+// HTTP/1.1, file://, data:, and about: resource loader with persistent cache, RFC 6265bis cookies & CORS
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
 #pragma once
 
 #include "core/url.h"
+#include "net/quic.h"
 
 #include <cstdint>
 #include <deque>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -22,6 +24,15 @@
 #endif
 
 namespace brwsr {
+
+// Parse RFC 7231 / RFC 6265 HTTP-date (IMF-fixdate, RFC 850, ANSI asctime) into Unix epoch seconds.
+bool parse_http_date(std::string_view date_str, int64_t& out_epoch);
+
+enum class CookieSameSite : uint8_t {
+    Lax = 0,
+    Strict = 1,
+    None = 2,
+};
 
 struct HttpRequest {
     Url url;
@@ -62,6 +73,10 @@ public:
     HttpResponse fetch(std::string_view url_str, int max_redirects = 8);
     HttpResponse send(const HttpRequest& req, int max_redirects = 8);
 
+    // Fetch Standard CORS request with automatic OPTIONS preflight for non-simple cross-origin requests.
+    HttpResponse send_cors(const HttpRequest& req, std::string_view page_origin,
+                           bool credentials = false, int max_redirects = 8);
+
     // Parallel batch fetch for subresources (deduplicated + cached).
     std::unordered_map<std::string, HttpResponse> fetch_batch(const std::vector<Url>& urls, int max_concurrency = 8, bool xhr = false);
 
@@ -73,11 +88,26 @@ public:
     bool has_pending_async() const;
     void cancel_pending_async();
 
+    // Persistent disk HTTP cache configuration (SHA-256 hashed filenames, conditional revalidation).
+    static std::string default_cache_dir();
+    void set_cache_dir(std::string dir);
+    const std::string& cache_dir() const { return _cache_dir; }
+    void clear_cache();
+
     void set_user_agent(std::string ua) { _user_agent = std::move(ua); }
     const std::string& user_agent() const { return _user_agent; }
+
+    // RFC 6265bis Cookie Jar with __Secure-/__Host- prefixes, SameSite, expiry, and persistence.
     void store_set_cookie(const Url& url, std::string_view set_cookie_header);
-    std::string build_cookie_header(const Url& url);
-    void clear_cache();
+    std::string build_cookie_header(const Url& url, bool for_js = false,
+                                    bool is_same_site = true, bool is_top_level_nav = true);
+    bool save_cookies(const std::string& path) const;
+    bool load_cookies(const std::string& path);
+    void clear_cookies();
+    size_t cookie_count() const;
+
+    // Discovered HTTP/3 Alt-Svc endpoint lookup for an origin (falls back cleanly to HTTP/2 / HTTP/1.1).
+    bool get_alt_svc_h3(const Url& url, AltSvcEndpoint& out) const;
 
 private:
     struct ConnPool;
@@ -86,31 +116,50 @@ private:
         HttpRequest req;
         int max_redirects = 8;
     };
+    struct CacheEntry {
+        std::shared_ptr<const HttpResponse> response;
+        int64_t stored_epoch = 0;
+        int64_t expires_epoch = 0; // 0 = no explicit lifetime, >0 = unix epoch expiry, -1 = stale
+        bool must_revalidate = false;
+    };
     struct StoredCookie {
         std::string name;
         std::string value;
         std::string domain;
         std::string path = "/";
+        int64_t expires_epoch = 0;
+        CookieSameSite same_site = CookieSameSite::Lax;
         bool host_only = true;
         bool secure = false;
         bool http_only = false;
+        bool persistent = false;
     };
+
+    bool load_disk_cache(const std::string& key, CacheEntry& out) const;
+    void save_disk_cache(const std::string& key, const CacheEntry& entry) const;
+    void record_alt_svc(const Url& url, std::string_view alt_svc_hdr);
 
     HttpResponse fetch_uncached(const Url& url, int max_redirects, bool xhr,
                                 std::string_view method = "GET",
                                 const std::vector<std::pair<std::string, std::string>>* extra_headers = nullptr,
-                                std::string_view req_body = {});
+                                std::string_view req_body = {},
+                                bool send_cookies = true,
+                                bool is_same_site = true);
     HttpResponse follow_redirect(const Url& from_url, int status, std::string_view location,
                                  int redirects_left, bool xhr, std::string_view method,
                                  const std::vector<std::pair<std::string, std::string>>* extra_headers,
-                                 std::string_view req_body);
+                                 std::string_view req_body,
+                                 bool send_cookies,
+                                 bool is_same_site);
     HttpResponse fetch_file(const Url& url);
     HttpResponse fetch_data(const Url& url);
     HttpResponse fetch_about(const Url& url);
     HttpResponse fetch_http(const Url& url, int redirects_left, bool xhr,
                             std::string_view method,
                             const std::vector<std::pair<std::string, std::string>>* extra_headers,
-                            std::string_view req_body);
+                            std::string_view req_body,
+                            bool send_cookies,
+                            bool is_same_site);
 
 #ifndef BRWSR_KRNL
     void ensure_async_workers_locked();
@@ -118,7 +167,9 @@ private:
 #endif
 
     std::string _user_agent = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) brwsr/0.1 Safari/537.36";
-    std::unordered_map<std::string, std::shared_ptr<const HttpResponse>> _cache;
+    std::string _cache_dir;
+    std::unordered_map<std::string, CacheEntry> _cache;
+    std::unordered_map<std::string, AltSvcEndpoint> _alt_svc_h3;
     std::vector<StoredCookie> _cookies;
     std::unique_ptr<ConnPool> _pool;
 
@@ -126,7 +177,7 @@ private:
     std::vector<CompletedFetch> _async_done;
 #ifndef BRWSR_KRNL
     mutable std::mutex _cache_mu;
-    std::mutex _cookie_mu;
+    mutable std::mutex _cookie_mu;
     mutable std::mutex _async_mu;
     std::condition_variable _async_cv;
     std::vector<std::thread> _async_workers;
