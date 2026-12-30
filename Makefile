@@ -96,14 +96,16 @@ HOST_OBJ := $(CORE_OBJ) $(BUILD)/host/src/browser/async_host.o $(BUILD)/host/src
 MAIN_OBJ := $(BUILD)/host/src/main.o
 TEST_OBJ := $(patsubst %.cc,$(BUILD)/host/%.o,$(sort $(wildcard tests/test_*.cc)))
 
-.PHONY: all test test-asan test-tsan krnl clean
+.PHONY: all test test-asan test-tsan krnl clean FORCE
 
 all: $(BUILD)/brwsr
 
-rivr/$(RIVR_BUILD)/librivr-host.a:
+# rivr's Makefile knows its sources: always ask it, an unchanged library causes no further work
+FORCE:
+rivr/$(RIVR_BUILD)/librivr-host.a: FORCE
 	$(MAKE) -C rivr BUILD=$(RIVR_BUILD) CXX="$(CXX)" CXXFLAGS="$(if $(filter 32,$(BITS)),-m32 )$(OPT) -g" HOST_BACKEND=$(shell echo $(HOST_BACKEND) | tr A-Z a-z) librivr-host
 
-rivr/$(RIVR_BUILD)/libwasmjit.a: rivr/$(RIVR_BUILD)/librivr-host.a
+rivr/$(RIVR_BUILD)/libwasmjit.a: rivr/$(RIVR_BUILD)/librivr-host.a FORCE
 	$(MAKE) -C rivr BUILD=$(RIVR_BUILD) CXX="$(CXX)" CXXFLAGS="$(if $(filter 32,$(BITS)),-m32 )$(OPT) -g" HOST_BACKEND=$(shell echo $(HOST_BACKEND) | tr A-Z a-z) libwasmjit
 
 $(BUILD)/host/src/js/js_engine.o: src/js/js_engine.cc $(RIVR_LIB)
