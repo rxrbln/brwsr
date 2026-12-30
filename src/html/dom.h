@@ -54,13 +54,15 @@ struct Node {
     uint32_t id = 0;
     uint32_t _child_idx = 0;
     NodeType type = NodeType::Element;
-    // Interactive, custom-element & fine-grained dirty flags (tightly packed)
-    bool hovered = false;
-    bool active = false;
-    bool focused = false;
-    bool focus_within = false;
-    bool custom_defined = false;
-    bool dirty_style_subtree = false;
+    // Interactive, custom-element & fine-grained dirty flags (bit-packed into 1 byte)
+    bool hovered : 1;
+    bool active : 1;
+    bool focused : 1;
+    bool focus_within : 1;
+    bool custom_defined : 1;
+    bool dirty_style_subtree : 1;
+    // HTML5 §4.8.4.3.1: density descriptor (e.g. 2.0 for 2x srcset candidate) for intrinsic sizing
+    float img_density = 1.0f;
 
     std::string tag;       // lowercase tag name for Element
     std::string text;      // data for Text / Comment
@@ -88,8 +90,6 @@ struct Node {
     // Live pixel backing shared by <canvas> (2D/WebGL), <video> frames, and <iframe> snapshots
     std::shared_ptr<Image> media_image;
     std::shared_ptr<Document> iframe_doc;
-    // HTML5 §4.8.4.3.1: density descriptor (e.g. 2.0 for 2x srcset candidate) for intrinsic sizing
-    float img_density = 1.0f;
 
     // Built-in <audio controls> / <video controls> UI state
     struct MediaUiState {
@@ -101,12 +101,17 @@ struct Node {
         float duration_sec = 0.0f;
     } media_ui;
 
+    Node()
+        : hovered(false), active(false), focused(false), focus_within(false),
+          custom_defined(false), dirty_style_subtree(false) {}
+
     bool is_element() const { return type == NodeType::Element; }
     bool is_text() const { return type == NodeType::Text; }
     bool is_document() const { return type == NodeType::Document; }
 
     ~Node();
 
+    const std::string* find_attr(std::string_view name) const;
     std::string_view attr(std::string_view name) const;
     bool has_attr(std::string_view name) const;
     void set_attr(std::string_view name, std::string_view value);
@@ -145,7 +150,7 @@ struct Node {
 
 struct Document {
     // O(1) node-id & element-id indices declared before `root` so `root` tears down first
-    mutable std::unordered_map<uint32_t, Node*> _nid_map;
+    mutable std::vector<Node*> _nid_vec;
     mutable uint64_t _dom_gen = 1;
     mutable uint64_t _nid_map_gen = 0;
     mutable uint32_t _nid_map_next_id = 0;
@@ -153,6 +158,7 @@ struct Document {
     mutable std::unordered_map<std::string, uint32_t, StringViewHash, StringViewEq> _id_counts;
     mutable bool _id_map_valid = false;
     mutable bool _has_iframes = false;
+    bool _destroying = false;
 
     std::unique_ptr<Node> root;
     uint32_t next_id = 1;
@@ -193,7 +199,7 @@ struct Document {
     Node* find_by_node_id(uint32_t nid) const;
 
     void mark_dirty();
-    void mark_style_dirty(Node* subtree = nullptr);
+    void mark_style_dirty(Node* subtree = nullptr, bool mark_layout = true);
     void mark_paint_dirty();
     void mark_stylesheets_dirty();
     void mark_resources_dirty();

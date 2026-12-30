@@ -635,6 +635,8 @@ void reset_anim_state(Image& out) {
         retire_gl_texture(out.gl_tex_id);
         out.gl_tex_id = 0;
     }
+    out.external_gl_tex_id = 0;
+    out.external_gl_flip_y = false;
     out.image_id = next_unique_image_id();
     out.content_version = 1;
     out.frames.clear();

@@ -1369,6 +1369,49 @@ struct GlGpuAccel::Impl {
     float        xform_mat[16]{};
     float        mvp_mat[16]{};
 
+    // Tracked GL state cache to eliminate redundant driver calls between primitives
+    bool   cur_prog_valid = false;
+    GLuint cur_prog = 0;
+    bool   cur_vao_valid = false;
+    GLuint cur_vao = 0;
+    bool   cur_tex0_valid = false;
+    GLuint cur_tex0 = 0;
+    bool   cur_scissor_valid = false;
+    bool   cur_scissor_en = false;
+    int    cur_sc_x = 0, cur_sc_y = 0, cur_sc_w = 0, cur_sc_h = 0;
+
+    void invalidate_state_cache() {
+        cur_prog_valid = false;
+        cur_vao_valid = false;
+        cur_tex0_valid = false;
+        cur_scissor_valid = false;
+    }
+
+    void use_program(GLuint prog) {
+        if (!cur_prog_valid || cur_prog != prog) {
+            gl.UseProgram(prog);
+            cur_prog = prog;
+            cur_prog_valid = true;
+        }
+    }
+
+    void bind_vao(GLuint vao) {
+        if (!cur_vao_valid || cur_vao != vao) {
+            gl.BindVertexArray(vao);
+            cur_vao = vao;
+            cur_vao_valid = true;
+        }
+    }
+
+    void bind_tex0(GLuint tex) {
+        if (!cur_tex0_valid || cur_tex0 != tex) {
+            gl.ActiveTexture(kGlTexture0);
+            glBindTexture(GL_TEXTURE_2D, tex);
+            cur_tex0 = tex;
+            cur_tex0_valid = true;
+        }
+    }
+
     struct AutoScope {
         Impl*        self = nullptr;
         SavedGlState saved;
@@ -1377,6 +1420,7 @@ struct GlGpuAccel::Impl {
         explicit AutoScope(Impl* s) : self(s) {
             if (!self->in_frame) {
                 saved.capture(self->gl);
+                self->invalidate_state_cache();
                 self->vp_w = std::max(1, static_cast<int>(saved.viewport[2]));
                 self->vp_h = std::max(1, static_cast<int>(saved.viewport[3]));
                 self->recompute_mvp();
@@ -1396,6 +1440,7 @@ struct GlGpuAccel::Impl {
             if (active) {
                 self->flush_batch();
                 saved.restore(self->gl);
+                self->invalidate_state_cache();
             }
         }
     };
@@ -1639,7 +1684,7 @@ struct GlGpuAccel::Impl {
 
     void draw_unit_quad() {
         if (gl.has_vao() && quad_vao) {
-            gl.BindVertexArray(quad_vao);
+            bind_vao(quad_vao);
         } else {
             bind_quad_attribs();
         }
@@ -1866,17 +1911,16 @@ struct GlGpuAccel::Impl {
             return;
         }
 
-        gl.UseProgram(p_batch.prog);
+        use_program(p_batch.prog);
         gl.UniformMatrix4fv(p_batch.mvp, 1, GL_FALSE, mvp_mat);
         gl.Uniform1i(p_batch.mode, batch_mode);
         if (batch_mode != 0) {
-            gl.ActiveTexture(kGlTexture0);
-            glBindTexture(GL_TEXTURE_2D, batch_tex);
+            bind_tex0(batch_tex);
             gl.Uniform1i(p_batch.tex, 0);
         }
 
         if (gl.has_vao() && batch_vao) {
-            gl.BindVertexArray(batch_vao);
+            bind_vao(batch_vao);
             gl.BindBuffer(kGlArrayBuffer, batch_vbo);
         } else {
             bind_batch_attribs();
@@ -1898,6 +1942,48 @@ struct GlGpuAccel::Impl {
 
         ring_quad_cursor += n_quads;
         batch_verts.clear();
+    }
+
+    void draw_solid_triangles_internal(const float* xy, size_t vert_count, Color c, uint8_t a) {
+        if (!ready || !xy || vert_count < 3) return;
+        flush_batch();
+
+        use_program(p_batch.prog);
+        gl.UniformMatrix4fv(p_batch.mvp, 1, GL_FALSE, mvp_mat);
+        gl.Uniform1i(p_batch.mode, 0);
+
+        if (gl.has_vao() && batch_vao) {
+            bind_vao(batch_vao);
+            gl.BindBuffer(kGlArrayBuffer, batch_vbo);
+        } else {
+            bind_batch_attribs();
+        }
+
+        size_t offset_v = 0;
+        while (offset_v < vert_count) {
+            const size_t chunk = std::min<size_t>(vert_count - offset_v, static_cast<size_t>(kMaxRingVerts) - 3u);
+            const size_t chunk_tris = (chunk / 3u) * 3u;
+            if (chunk_tris == 0) break;
+            const int need_quads = static_cast<int>((chunk_tris + 3u) / 4u);
+            if (ring_quad_cursor + need_quads > kMaxRingQuads) {
+                gl.BufferData(kGlArrayBuffer, static_cast<ptrdiff_t>(kMaxRingVerts * sizeof(BatchVert)),
+                              nullptr, kGlStreamDraw);
+                ring_quad_cursor = 0;
+            }
+            batch_verts.resize(chunk_tris);
+            for (size_t i = 0; i < chunk_tris; ++i) {
+                batch_verts[i] = {xy[(offset_v + i) * 2 + 0], xy[(offset_v + i) * 2 + 1],
+                                  0.0f, 0.0f, c.r, c.g, c.b, a};
+            }
+            const int first_vert = ring_quad_cursor * 4;
+            const ptrdiff_t byte_off = static_cast<ptrdiff_t>(first_vert * sizeof(BatchVert));
+            const ptrdiff_t byte_sz  = static_cast<ptrdiff_t>(chunk_tris * sizeof(BatchVert));
+            gl.BufferSubData(kGlArrayBuffer, byte_off, byte_sz, batch_verts.data());
+            glDrawArrays(GL_TRIANGLES, first_vert, static_cast<GLsizei>(chunk_tris));
+            ring_quad_cursor += need_quads;
+            batch_verts.clear();
+            offset_v += chunk_tris;
+        }
     }
 
     // ------------------------------------------------------------------------
@@ -1926,8 +2012,8 @@ struct GlGpuAccel::Impl {
 
         auto alloc_tex = [&](GLuint& t) {
             if (!t) glGenTextures(1, &t);
-            gl.ActiveTexture(kGlTexture0);
-            glBindTexture(GL_TEXTURE_2D, t);
+            cur_tex0_valid = false;
+            bind_tex0(t);
             glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
             glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
             glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, static_cast<GLint>(kGlClampToEdge));
@@ -1973,8 +2059,8 @@ struct GlGpuAccel::Impl {
         const int alloc_w = std::max(capture_alloc_w, ((w + 63) & ~63));
         const int alloc_h = std::max(capture_alloc_h, ((h + 63) & ~63));
         if (!capture_tex) glGenTextures(1, &capture_tex);
-        gl.ActiveTexture(kGlTexture0);
-        glBindTexture(GL_TEXTURE_2D, capture_tex);
+        cur_tex0_valid = false;
+        bind_tex0(capture_tex);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, static_cast<GLint>(kGlClampToEdge));
@@ -2021,7 +2107,7 @@ struct GlGpuAccel::Impl {
         const float dst_v_max = static_cast<float>(dst_h) / static_cast<float>(blur_alloc_h);
 
         if (compute_ok && p_blur_c.prog) {
-            gl.UseProgram(p_blur_c.prog);
+            use_program(p_blur_c.prog);
             gl.Uniform1i(p_blur_c.tex, 0);
             gl.Uniform1i(p_blur_c.tap_count, tap_count);
             gl.Uniform1fv(p_blur_c.offsets, kMaxBlurTaps, offsets);
@@ -2043,8 +2129,7 @@ struct GlGpuAccel::Impl {
                 const float h_inv_y = (p == 0) ? (src_v_max / static_cast<float>(dst_h))
                                                : (1.0f / static_cast<float>(blur_alloc_h));
 
-                gl.ActiveTexture(kGlTexture0);
-                glBindTexture(GL_TEXTURE_2D, h_src);
+                bind_tex0(h_src);
                 gl.BindImageTexture(0, blur_tex_b, 0, GL_FALSE, 0, kGlWriteOnly, kGlRgba8);
                 gl.Uniform2f(p_blur_c.inv_tex, h_inv_x, h_inv_y);
                 gl.Uniform2f(p_blur_c.step, (p == 0 && use_half) ? (2.0f / h_tw) : (1.0f / h_tw), 0.0f);
@@ -2057,7 +2142,7 @@ struct GlGpuAccel::Impl {
                 // Vertical pass: blur_tex_b -> blur_tex_a
                 const float v_tw = static_cast<float>(blur_alloc_w);
                 const float v_th = static_cast<float>(blur_alloc_h);
-                glBindTexture(GL_TEXTURE_2D, blur_tex_b);
+                bind_tex0(blur_tex_b);
                 gl.BindImageTexture(0, blur_tex_a, 0, GL_FALSE, 0, kGlWriteOnly, kGlRgba8);
                 gl.Uniform2f(p_blur_c.inv_tex, 1.0f / v_tw, 1.0f / v_th);
                 gl.Uniform2f(p_blur_c.step, 0.0f, 1.0f / v_th);
@@ -2090,7 +2175,7 @@ struct GlGpuAccel::Impl {
         ndc_mat[13] = -1.0f;
         ndc_mat[15] =  1.0f;
 
-        gl.UseProgram(p_blur_f.prog);
+        use_program(p_blur_f.prog);
         gl.UniformMatrix4fv(p_blur_f.mvp, 1, GL_FALSE, ndc_mat);
         gl.Uniform4f(p_blur_f.quad_rect, 0.0f, 0.0f, 1.0f, 1.0f);
         gl.Uniform2f(p_blur_f.box_origin, 0.0f, 0.0f);
@@ -2111,8 +2196,7 @@ struct GlGpuAccel::Impl {
             const float h_vmax = (p == 0) ? src_v_max : dst_v_max;
 
             gl.BindFramebuffer(kGlFramebuffer, fbo_b);
-            gl.ActiveTexture(kGlTexture0);
-            glBindTexture(GL_TEXTURE_2D, h_src);
+            bind_tex0(h_src);
             gl.Uniform4f(p_blur_f.uv_rect, 0.0f, 0.0f, h_umax, h_vmax);
             gl.Uniform2f(p_blur_f.step, (p == 0 && use_half) ? (2.0f / h_tw) : (1.0f / h_tw), 0.0f);
             gl.Uniform4f(p_blur_f.uv_bounds, 0.5f / h_tw, 0.5f / h_th,
@@ -2124,7 +2208,7 @@ struct GlGpuAccel::Impl {
             const float v_tw = static_cast<float>(blur_alloc_w);
             const float v_th = static_cast<float>(blur_alloc_h);
             gl.BindFramebuffer(kGlFramebuffer, fbo_a);
-            glBindTexture(GL_TEXTURE_2D, blur_tex_b);
+            bind_tex0(blur_tex_b);
             gl.Uniform4f(p_blur_f.uv_rect, 0.0f, 0.0f, dst_u_max, dst_v_max);
             gl.Uniform2f(p_blur_f.step, 0.0f, 1.0f / v_th);
             gl.Uniform4f(p_blur_f.uv_bounds, 0.5f / v_tw, 0.5f / v_th,
@@ -2137,6 +2221,7 @@ struct GlGpuAccel::Impl {
         glViewport(prev_vp[0], prev_vp[1], prev_vp[2], prev_vp[3]);
         if (prev_scissor) glEnable(GL_SCISSOR_TEST);
         if (prev_blend) glEnable(GL_BLEND);
+        cur_scissor_valid = false;
 
         return blur_tex_a;
     }
@@ -2172,7 +2257,7 @@ struct GlGpuAccel::Impl {
         const float v0 = params.flip_y ? params.v1 : params.v0;
         const float v1 = params.flip_y ? params.v0 : params.v1;
 
-        gl.UseProgram(p_comp.prog);
+        use_program(p_comp.prog);
         gl.UniformMatrix4fv(p_comp.mvp, 1, GL_FALSE, mvp);
         gl.Uniform4f(p_comp.quad_rect, params.dst_rect.x, params.dst_rect.y,
                      params.dst_rect.w, params.dst_rect.h);
@@ -2181,8 +2266,7 @@ struct GlGpuAccel::Impl {
         gl.Uniform2f(p_comp.box_center,
                      params.dst_rect.x + params.dst_rect.w * 0.5f,
                      params.dst_rect.y + params.dst_rect.h * 0.5f);
-        gl.ActiveTexture(kGlTexture0);
-        glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(params.tex_id));
+        bind_tex0(static_cast<GLuint>(params.tex_id));
         gl.Uniform1i(p_comp.tex, 0);
         gl.UniformMatrix4fv(p_comp.color_mat, 1, GL_FALSE, cmat);
         gl.Uniform4f(p_comp.color_bias, cbias[0], cbias[1], cbias[2], cbias[3]);
@@ -2205,7 +2289,8 @@ struct GlGpuAccel::Impl {
             glGenTextures(1, &tex);
             realloc_tex = true;
         }
-        glBindTexture(GL_TEXTURE_2D, tex);
+        cur_tex0_valid = false;
+        bind_tex0(tex);
         if (realloc_tex) {
             glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
             glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
@@ -2316,6 +2401,7 @@ void GlGpuAccel::begin_frame(int viewport_w, int viewport_h) {
         _impl->frame_saved.capture(_impl->gl);
         _impl->in_frame = true;
     }
+    _impl->invalidate_state_cache();
     _impl->vp_w = viewport_w;
     _impl->vp_h = viewport_h;
     _impl->has_xform = false;
@@ -2340,9 +2426,15 @@ void GlGpuAccel::begin_frame(int viewport_w, int viewport_h) {
 void GlGpuAccel::set_transform_2d(const float m[6]) {
 #if defined(BRWSR_HAS_GL) || defined(BRWSR_KRNL)
     if (!_impl->ready || !m) return;
+    float* xm = _impl->xform_mat;
+    if (_impl->has_xform &&
+        xm[0] == m[0] && xm[1] == m[1] &&
+        xm[4] == m[2] && xm[5] == m[3] &&
+        xm[12] == m[4] && xm[13] == m[5]) {
+        return;
+    }
     _impl->flush_batch();
     _impl->has_xform = true;
-    float* xm = _impl->xform_mat;
     xm[0] = m[0]; xm[1] = m[1]; xm[2]  = 0.0f; xm[3]  = 0.0f;
     xm[4] = m[2]; xm[5] = m[3]; xm[6]  = 0.0f; xm[7]  = 0.0f;
     xm[8] = 0.0f; xm[9] = 0.0f; xm[10] = 1.0f; xm[11] = 0.0f;
@@ -2366,21 +2458,42 @@ void GlGpuAccel::clear_transform() {
 void GlGpuAccel::set_scissor(const Rect& clip_rect) {
 #if defined(BRWSR_HAS_GL) || defined(BRWSR_KRNL)
     if (!_impl->ready) return;
-    _impl->flush_batch();
     const int vw = _impl->vp_w;
     const int vh = _impl->vp_h;
     if (clip_rect.x <= 0.0f && clip_rect.y <= 0.0f &&
         clip_rect.x + clip_rect.w >= static_cast<float>(vw) &&
         clip_rect.y + clip_rect.h >= static_cast<float>(vh)) {
+        if (_impl->cur_scissor_valid && !_impl->cur_scissor_en) return;
+        _impl->flush_batch();
         glDisable(GL_SCISSOR_TEST);
+        _impl->cur_scissor_valid = true;
+        _impl->cur_scissor_en = false;
         return;
     }
     const int sx0 = std::clamp(static_cast<int>(std::floor(clip_rect.x)), 0, vw);
     const int sy0 = std::clamp(static_cast<int>(std::floor(clip_rect.y)), 0, vh);
     const int sx1 = std::clamp(static_cast<int>(std::ceil(clip_rect.x + clip_rect.w)), 0, vw);
     const int sy1 = std::clamp(static_cast<int>(std::ceil(clip_rect.y + clip_rect.h)), 0, vh);
-    glEnable(GL_SCISSOR_TEST);
-    glScissor(sx0, std::max(0, vh - sy1), std::max(0, sx1 - sx0), std::max(0, sy1 - sy0));
+    const int sc_x = sx0;
+    const int sc_y = std::max(0, vh - sy1);
+    const int sc_w = std::max(0, sx1 - sx0);
+    const int sc_h = std::max(0, sy1 - sy0);
+    if (_impl->cur_scissor_valid && _impl->cur_scissor_en &&
+        _impl->cur_sc_x == sc_x && _impl->cur_sc_y == sc_y &&
+        _impl->cur_sc_w == sc_w && _impl->cur_sc_h == sc_h) {
+        return;
+    }
+    _impl->flush_batch();
+    if (!_impl->cur_scissor_valid || !_impl->cur_scissor_en) {
+        glEnable(GL_SCISSOR_TEST);
+    }
+    glScissor(sc_x, sc_y, sc_w, sc_h);
+    _impl->cur_scissor_valid = true;
+    _impl->cur_scissor_en = true;
+    _impl->cur_sc_x = sc_x;
+    _impl->cur_sc_y = sc_y;
+    _impl->cur_sc_w = sc_w;
+    _impl->cur_sc_h = sc_h;
 #else
     (void)clip_rect;
 #endif
@@ -2389,8 +2502,17 @@ void GlGpuAccel::set_scissor(const Rect& clip_rect) {
 void GlGpuAccel::clear_scissor() {
 #if defined(BRWSR_HAS_GL) || defined(BRWSR_KRNL)
     if (!_impl->ready) return;
+    if (_impl->cur_scissor_valid && !_impl->cur_scissor_en) return;
     _impl->flush_batch();
     glDisable(GL_SCISSOR_TEST);
+    _impl->cur_scissor_valid = true;
+    _impl->cur_scissor_en = false;
+#endif
+}
+
+void GlGpuAccel::invalidate_tex0() {
+#if defined(BRWSR_HAS_GL) || defined(BRWSR_KRNL)
+    if (_impl->ready) _impl->cur_tex0_valid = false;
 #endif
 }
 
@@ -2408,6 +2530,7 @@ void GlGpuAccel::end_frame() {
     _impl->has_xform = false;
     set_mat4_identity(_impl->xform_mat);
     _impl->frame_saved.restore(_impl->gl);
+    _impl->invalidate_state_cache();
     _impl->in_frame = false;
 #endif
 }
@@ -2426,6 +2549,18 @@ void GlGpuAccel::draw_solid_quad(Rect r, Color c, float opacity) {
     _impl->push_batch_quad(r.x, r.y, r.x + r.w, r.y + r.h, 0.0f, 0.0f, 0.0f, 0.0f, c.r, c.g, c.b, a);
 #else
     (void)r; (void)c; (void)opacity;
+#endif
+}
+
+void GlGpuAccel::draw_solid_triangles(const float* xy, size_t vert_count, Color c, float opacity) {
+#if defined(BRWSR_HAS_GL) || defined(BRWSR_KRNL)
+    if (!_impl->ready || !xy || vert_count < 3 || c.transparent() || opacity <= 0.0f) return;
+    const uint8_t a = clamp_u8(static_cast<float>(c.a) * std::clamp(opacity, 0.0f, 1.0f));
+    if (a == 0) return;
+    Impl::AutoScope scope(_impl.get());
+    _impl->draw_solid_triangles_internal(xy, vert_count, c, a);
+#else
+    (void)xy; (void)vert_count; (void)c; (void)opacity;
 #endif
 }
 
@@ -2459,7 +2594,7 @@ bool GlGpuAccel::draw_sdf_rect(Rect r, Color fill, CornerRadii radii, float opac
     const auto& p = _impl->p_sdf;
     const auto& gl = _impl->gl;
 
-    gl.UseProgram(p.prog);
+    _impl->use_program(p.prog);
     gl.UniformMatrix4fv(p.mvp, 1, GL_FALSE, _impl->mvp_mat);
     gl.Uniform4f(p.quad_rect, r.x - pad, r.y - pad, r.w + pad * 2.0f, r.h + pad * 2.0f);
     gl.Uniform4f(p.uv_rect, 0.0f, 0.0f, 1.0f, 1.0f);
@@ -2511,7 +2646,7 @@ bool GlGpuAccel::draw_sdf_border(Rect r, float bt, float br, float bb, float bl,
     const auto& p = _impl->p_sdf;
     const auto& gl = _impl->gl;
 
-    gl.UseProgram(p.prog);
+    _impl->use_program(p.prog);
     gl.UniformMatrix4fv(p.mvp, 1, GL_FALSE, _impl->mvp_mat);
     gl.Uniform4f(p.quad_rect, r.x - pad, r.y - pad, r.w + pad * 2.0f, r.h + pad * 2.0f);
     gl.Uniform4f(p.uv_rect, 0.0f, 0.0f, 1.0f, 1.0f);
@@ -2590,7 +2725,7 @@ bool GlGpuAccel::draw_sdf_shadow(Rect box, Color color, float blur_radius, float
     const auto& p = _impl->p_sdf;
     const auto& gl = _impl->gl;
 
-    gl.UseProgram(p.prog);
+    _impl->use_program(p.prog);
     gl.UniformMatrix4fv(p.mvp, 1, GL_FALSE, _impl->mvp_mat);
     gl.Uniform4f(p.quad_rect, quad.x, quad.y, quad.w, quad.h);
     gl.Uniform4f(p.uv_rect, 0.0f, 0.0f, 1.0f, 1.0f);
@@ -2641,7 +2776,7 @@ bool GlGpuAccel::draw_gradient(Rect r, const GpuGradientParams& params) {
     const auto& p = _impl->p_grad;
     const auto& gl = _impl->gl;
 
-    gl.UseProgram(p.prog);
+    _impl->use_program(p.prog);
     gl.UniformMatrix4fv(p.mvp, 1, GL_FALSE, _impl->mvp_mat);
     gl.Uniform4f(p.quad_rect, r.x - pad, r.y - pad, r.w + pad * 2.0f, r.h + pad * 2.0f);
     gl.Uniform4f(p.uv_rect, 0.0f, 0.0f, 1.0f, 1.0f);
@@ -2793,8 +2928,7 @@ bool GlGpuAccel::draw_backdrop_blur(Rect r, float blur_radius_px, CornerRadii ra
 
     // Copy current framebuffer pixels (OpenGL bottom-left origin) into capture_tex
     const int gl_y = std::max(0, vh - cap_y1);
-    _impl->gl.ActiveTexture(kGlTexture0);
-    glBindTexture(GL_TEXTURE_2D, _impl->capture_tex);
+    _impl->bind_tex0(_impl->capture_tex);
     glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, cap_x0, gl_y, cap_w, cap_h);
 
     GLuint result_tex = _impl->capture_tex;
@@ -2954,7 +3088,7 @@ bool GlGpuAccel::draw_yuv420_video(uint64_t video_key, Rect r, CornerRadii radii
         nv12_mode = (_impl->dialect != ShaderDialect::Glsl120) ? 1 : 2;
     }
 
-    gl.UseProgram(p.prog);
+    _impl->use_program(p.prog);
     gl.UniformMatrix4fv(p.mvp, 1, GL_FALSE, _impl->mvp_mat);
     gl.Uniform4f(p.quad_rect, r.x, r.y, r.w, r.h);
     gl.Uniform4f(p.uv_rect, u0, v0, u1, v1);
@@ -2972,8 +3106,8 @@ bool GlGpuAccel::draw_yuv420_video(uint64_t video_key, Rect r, CornerRadii radii
     glBindTexture(GL_TEXTURE_2D, (slot.format == GpuYuvFormat::I420) ? slot.tex_v : slot.tex_u);
     gl.Uniform1i(p.tex_v, 2);
 
-    gl.ActiveTexture(kGlTexture0);
-    glBindTexture(GL_TEXTURE_2D, slot.tex_y);
+    _impl->cur_tex0_valid = false;
+    _impl->bind_tex0(slot.tex_y);
     gl.Uniform1i(p.tex_y, 0);
 
     gl.Uniform1i(p.is_nv12, nv12_mode);

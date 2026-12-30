@@ -21,6 +21,190 @@ namespace {
 
 std::atomic<uint64_t> g_next_sheet_id{1};
 
+#ifndef BRWSR_KRNL
+thread_local ScopedHasMemo::Map* g_active_has_memo = nullptr;
+#else
+ScopedHasMemo::Map* g_active_has_memo = nullptr;
+#endif
+
+bool parse_an_plus_b_coeff(std::string_view expr, int& out_a, int& out_b) {
+    std::string_view s = trim_view(expr);
+    if (s.empty()) return false;
+    if (ascii_ieq(s, "odd"))  { out_a = 2; out_b = 1; return true; }
+    if (ascii_ieq(s, "even")) { out_a = 2; out_b = 0; return true; }
+    size_t npos = std::string_view::npos;
+    for (size_t i = 0; i < s.size(); ++i) {
+        if (s[i] == 'n' || s[i] == 'N') { npos = i; break; }
+    }
+    if (npos == std::string_view::npos) {
+        int target = 0;
+        if (!parse_int(s, target)) return false;
+        out_a = 0;
+        out_b = target;
+        return true;
+    }
+    int a = 1, b = 0;
+    std::string_view sa = trim_view(s.substr(0, npos));
+    if (sa.empty() || sa == "+") a = 1;
+    else if (sa == "-") a = -1;
+    else if (!parse_int(sa, a)) return false;
+
+    char sb_buf[32];
+    size_t sb_len = 0;
+    for (char c : s.substr(npos + 1)) {
+        if (!is_ascii_space(c)) {
+            if (sb_len >= sizeof(sb_buf) - 1) return false;
+            sb_buf[sb_len++] = c;
+        }
+    }
+    if (sb_len > 0 && !parse_int(std::string_view(sb_buf, sb_len), b)) return false;
+    out_a = a;
+    out_b = b;
+    return true;
+}
+
+inline bool match_an_plus_b(int a, int b, int idx) {
+    if (a == 0) return idx == b;
+    int diff = idx - b;
+    return (diff % a == 0) && (diff / a >= 0);
+}
+
+ParsedPseudo parse_pseudo_entry(std::string_view p) {
+    ParsedPseudo pp;
+    if (p.empty()) return pp;
+    const bool has_paren = (p.back() == ')' && p.find('(') != std::string_view::npos);
+    if (!has_paren) {
+        switch (p[0]) {
+        case 'a':
+            if (p == "active") pp.kind = ParsedPseudo::Kind::Active;
+            else if (p == "any-link") pp.kind = ParsedPseudo::Kind::Link;
+            break;
+        case 'c':
+            if (p == "checked") pp.kind = ParsedPseudo::Kind::Checked;
+            break;
+        case 'd':
+            if (p == "disabled") pp.kind = ParsedPseudo::Kind::Disabled;
+            else if (p == "default") pp.kind = ParsedPseudo::Kind::Default;
+            else if (p == "defined") pp.kind = ParsedPseudo::Kind::Defined;
+            break;
+        case 'e':
+            if (p == "empty") pp.kind = ParsedPseudo::Kind::Empty;
+            else if (p == "enabled") pp.kind = ParsedPseudo::Kind::Enabled;
+            break;
+        case 'f':
+            if (p == "focus" || p == "focus-visible") pp.kind = ParsedPseudo::Kind::Focus;
+            else if (p == "focus-within") pp.kind = ParsedPseudo::Kind::FocusWithin;
+            else if (p == "first-child") pp.kind = ParsedPseudo::Kind::FirstChild;
+            else if (p == "first-of-type") pp.kind = ParsedPseudo::Kind::FirstOfType;
+            break;
+        case 'h':
+            if (p == "hover") pp.kind = ParsedPseudo::Kind::Hover;
+            else if (p == "host") pp.kind = ParsedPseudo::Kind::Host;
+            break;
+        case 'i':
+            if (p == "indeterminate") pp.kind = ParsedPseudo::Kind::Indeterminate;
+            break;
+        case 'l':
+            if (p == "last-child") pp.kind = ParsedPseudo::Kind::LastChild;
+            else if (p == "last-of-type") pp.kind = ParsedPseudo::Kind::LastOfType;
+            else if (p == "link") pp.kind = ParsedPseudo::Kind::Link;
+            break;
+        case 'o':
+            if (p == "only-child") pp.kind = ParsedPseudo::Kind::OnlyChild;
+            else if (p == "only-of-type") pp.kind = ParsedPseudo::Kind::OnlyOfType;
+            else if (p == "optional") pp.kind = ParsedPseudo::Kind::Optional;
+            break;
+        case 'p':
+            if (p == "placeholder-shown") pp.kind = ParsedPseudo::Kind::PlaceholderShown;
+            break;
+        case 'r':
+            if (p == "root") pp.kind = ParsedPseudo::Kind::Root;
+            else if (p == "required") pp.kind = ParsedPseudo::Kind::Required;
+            else if (p == "read-only") pp.kind = ParsedPseudo::Kind::ReadOnly;
+            else if (p == "read-write") pp.kind = ParsedPseudo::Kind::ReadWrite;
+            break;
+        case 's':
+            if (p == "scope") pp.kind = ParsedPseudo::Kind::Scope;
+            break;
+        case 't':
+            if (p == "target") pp.kind = ParsedPseudo::Kind::Target;
+            break;
+        case 'v':
+            if (p == "visited") pp.kind = ParsedPseudo::Kind::Visited;
+            break;
+        default:
+            break;
+        }
+        return pp;
+    }
+
+    if (p.rfind("not(", 0) == 0) {
+        pp.kind = ParsedPseudo::Kind::Not;
+    } else if (p.rfind("is(", 0) == 0 || p.rfind("where(", 0) == 0) {
+        pp.kind = ParsedPseudo::Kind::IsOrWhere;
+    } else if (p.rfind("has(", 0) == 0) {
+        pp.kind = ParsedPseudo::Kind::Has;
+    } else if (p.rfind("host(", 0) == 0) {
+        pp.kind = ParsedPseudo::Kind::HostFn;
+    } else if (p.rfind("slotted(", 0) == 0) {
+        pp.kind = ParsedPseudo::Kind::SlottedFn;
+    } else if (p.rfind("nth-child(", 0) == 0) {
+        pp.kind = ParsedPseudo::Kind::NthChild;
+        pp.nth_valid = parse_an_plus_b_coeff(p.substr(10, p.size() - 11), pp.nth_a, pp.nth_b);
+    } else if (p.rfind("nth-last-child(", 0) == 0) {
+        pp.kind = ParsedPseudo::Kind::NthLastChild;
+        pp.nth_valid = parse_an_plus_b_coeff(p.substr(15, p.size() - 16), pp.nth_a, pp.nth_b);
+    } else if (p.rfind("nth-of-type(", 0) == 0) {
+        pp.kind = ParsedPseudo::Kind::NthOfType;
+        pp.nth_valid = parse_an_plus_b_coeff(p.substr(12, p.size() - 13), pp.nth_a, pp.nth_b);
+    } else if (p.rfind("nth-last-of-type(", 0) == 0) {
+        pp.kind = ParsedPseudo::Kind::NthLastOfType;
+        pp.nth_valid = parse_an_plus_b_coeff(p.substr(17, p.size() - 18), pp.nth_a, pp.nth_b);
+    } else if (p.rfind("dir(", 0) == 0) {
+        std::string_view d = trim_view(p.substr(4, p.size() - 5));
+        if (ascii_ieq(d, "rtl")) pp.kind = ParsedPseudo::Kind::DirRtl;
+        else if (ascii_ieq(d, "ltr")) pp.kind = ParsedPseudo::Kind::DirLtr;
+        else pp.kind = ParsedPseudo::Kind::DirOther;
+    } else if (p.rfind("lang(", 0) == 0) {
+        pp.kind = ParsedPseudo::Kind::Lang;
+        std::string_view raw_t = trim_view(p.substr(5, p.size() - 6));
+        if (raw_t.size() >= 2 && (raw_t.front() == '"' || raw_t.front() == '\''))
+            raw_t = raw_t.substr(1, raw_t.size() - 2);
+        pp.arg = ascii_lower(raw_t);
+    }
+    return pp;
+}
+
+bool has_search_desc(const Node* cur, const std::vector<ComplexSelector>& inner, int& visited) {
+    for (const auto& ch : cur->children) {
+        if (!ch->is_element()) continue;
+        if (++visited > 256) return false;
+        if (matches_selector_list(ch.get(), inner)) return true;
+        if (has_search_desc(ch.get(), inner, visited)) return true;
+    }
+    return false;
+}
+
+bool eval_has_branch_node(const Node* node, Combinator lead, const std::vector<ComplexSelector>& inner) {
+    if (lead == Combinator::Child) {
+        for (const auto& ch : node->children)
+            if (ch->is_element() && matches_selector_list(ch.get(), inner)) return true;
+        return false;
+    }
+    if (lead == Combinator::Adjacent) {
+        if (const Node* nxt = node->next_element_sibling())
+            return matches_selector_list(nxt, inner);
+        return false;
+    }
+    if (lead == Combinator::Sibling) {
+        for (const Node* nxt = node->next_element_sibling(); nxt; nxt = nxt->next_element_sibling())
+            if (matches_selector_list(nxt, inner)) return true;
+        return false;
+    }
+    int visited = 0;
+    return has_search_desc(node, inner, visited);
+}
+
 using SelectorListPtr = std::shared_ptr<const std::vector<ComplexSelector>>;
 using SelectorCacheMap = std::unordered_map<std::string, SelectorListPtr>;
 
@@ -191,16 +375,25 @@ bool parse_simple_selector(std::string_view s, size_t& pos, SimpleSelector& out)
                 out.pseudo_element = PseudoElement::After;
             } else if (pname.rfind("slotted(", 0) == 0 && pname.back() == ')') {
                 out.pseudo_element = PseudoElement::Slotted;
+                ParsedPseudo pp = parse_pseudo_entry(pname);
+                out.parsed_pseudos.push_back(std::move(pp));
                 out.pseudos.push_back(std::move(pname));
             } else if (dbl || pname == "placeholder" || pname == "selection" ||
                        pname == "first-line" || pname == "first-letter" || pname == "marker") {
                 out.pseudo_element = PseudoElement::Other;
             } else {
-                if (pname == "scope") out.has_scope_pseudo = true;
-                else if (pname == "first-of-type" || pname == "last-of-type" || pname == "only-of-type" ||
-                         pname.rfind("nth-of-type(", 0) == 0 || pname.rfind("nth-last-of-type(", 0) == 0) {
+                ParsedPseudo pp = parse_pseudo_entry(pname);
+                if (pp.kind == ParsedPseudo::Kind::Scope) out.has_scope_pseudo = true;
+                else if (pp.kind == ParsedPseudo::Kind::Host || pp.kind == ParsedPseudo::Kind::HostFn)
+                    out.has_host_pseudo = true;
+                else if (pp.kind == ParsedPseudo::Kind::FirstOfType ||
+                         pp.kind == ParsedPseudo::Kind::LastOfType ||
+                         pp.kind == ParsedPseudo::Kind::OnlyOfType ||
+                         pp.kind == ParsedPseudo::Kind::NthOfType ||
+                         pp.kind == ParsedPseudo::Kind::NthLastOfType) {
                     out.has_nth_of_type = true;
                 }
+                out.parsed_pseudos.push_back(std::move(pp));
                 out.pseudos.push_back(std::move(pname));
             }
             any = true;
@@ -829,9 +1022,9 @@ void parse_style_block(std::string_view sel_text, std::string_view decl_text,
     StyleRule rule;
     if (!cur_scopes.empty()) {
         std::string norm_sel = normalize_scoped_selector_text(sel_text);
-        rule.selectors = parse_selector_list(norm_sel);
+        rule.selectors = parse_selector_list_uncached(norm_sel);
     } else {
-        rule.selectors = parse_selector_list(sel_text);
+        rule.selectors = parse_selector_list_uncached(sel_text);
     }
     rule.declarations = parse_inline_style(flat_decls_view);
     rule.order = order++;
@@ -1082,39 +1275,6 @@ void parse_rules_into(std::string_view s, Stylesheet& sheet, uint32_t& order, co
     }
 }
 
-bool eval_an_plus_b(std::string_view expr, int idx) {
-    std::string_view s = trim_view(expr);
-    if (s.empty()) return false;
-    if (ascii_ieq(s, "odd")) return (idx % 2) == 1;
-    if (ascii_ieq(s, "even")) return (idx % 2) == 0;
-    size_t npos = std::string_view::npos;
-    for (size_t i = 0; i < s.size(); ++i) {
-        if (s[i] == 'n' || s[i] == 'N') { npos = i; break; }
-    }
-    if (npos == std::string_view::npos) {
-        int target = 0;
-        return parse_int(s, target) && idx == target;
-    }
-    int a = 1, b = 0;
-    std::string_view sa = trim_view(s.substr(0, npos));
-    if (sa.empty() || sa == "+") a = 1;
-    else if (sa == "-") a = -1;
-    else if (!parse_int(sa, a)) return false;
-
-    char sb_buf[32];
-    size_t sb_len = 0;
-    for (char c : s.substr(npos + 1)) {
-        if (!is_ascii_space(c)) {
-            if (sb_len >= sizeof(sb_buf) - 1) return false;
-            sb_buf[sb_len++] = c;
-        }
-    }
-    if (sb_len > 0 && !parse_int(std::string_view(sb_buf, sb_len), b)) return false;
-    if (a == 0) return idx == b;
-    int diff = idx - b;
-    return (diff % a == 0) && (diff / a >= 0);
-}
-
 bool match_simple(const Node* node, const SimpleSelector& ss, PseudoElement expected_pe = PseudoElement::None,
                   const Node* shadow_host = nullptr, std::string_view doc_hash = {},
                   const Node* slotted_node = nullptr, const Node* scope_root = nullptr,
@@ -1123,10 +1283,7 @@ bool match_simple(const Node* node, const SimpleSelector& ss, PseudoElement expe
     if (ss.pseudo_element != expected_pe) return false;
     // CSS Scoping L1 §3.1: inside a shadow tree, the shadow host is featureless and only matches :host / :host(...)
     if (shadow_host && node == shadow_host) {
-        bool has_host = false;
-        for (const auto& p : ss.pseudos)
-            if (p == "host" || p.rfind("host(", 0) == 0) { has_host = true; break; }
-        if (!has_host) return false;
+        if (!ss.has_host_pseudo) return false;
     }
     if (!ss.tag.empty() && ss.tag != "*" && node->tag != ss.tag) return false;
     if (!ss.id.empty() && node->id_attr() != ss.id) return false;
@@ -1134,11 +1291,31 @@ bool match_simple(const Node* node, const SimpleSelector& ss, PseudoElement expe
         if (!node->has_class(cls)) return false;
 
     for (const auto& am : ss.attrs) {
-        if (!node->has_attr(am.name)) return false;
-        std::string_view val = node->attr(am.name);
+        const std::string* aval = node->find_attr(am.name);
+        if (!aval) return false;
+        if (am.op == AttrMatcher::Op::Exists) continue;
+        std::string_view val = *aval;
         std::string lv, la;
         std::string_view v = val, a = am.value;
-        if (am.case_insensitive) { lv = ascii_lower(val); la = ascii_lower(am.value); v = lv; a = la; }
+        if (am.case_insensitive) {
+            if (am.op == AttrMatcher::Op::Equals) {
+                if (!ascii_ieq(val, am.value)) return false;
+                continue;
+            }
+            if (am.op == AttrMatcher::Op::Prefix) {
+                if (am.value.empty() || !ascii_istarts_with(val, am.value)) return false;
+                continue;
+            }
+            if (am.op == AttrMatcher::Op::Suffix) {
+                if (am.value.empty() || val.size() < am.value.size() ||
+                    !ascii_ieq(val.substr(val.size() - am.value.size()), am.value)) return false;
+                continue;
+            }
+            lv = ascii_lower(val);
+            la = ascii_lower(am.value);
+            v = lv;
+            a = la;
+        }
         switch (am.op) {
         case AttrMatcher::Op::Exists: break;
         case AttrMatcher::Op::Equals:
@@ -1146,8 +1323,18 @@ bool match_simple(const Node* node, const SimpleSelector& ss, PseudoElement expe
             break;
         case AttrMatcher::Op::Includes: {
             bool found = false;
-            for (auto w : split_ws(v))
-                if (w == a) { found = true; break; }
+            if (!a.empty()) {
+                size_t wi = 0, wn = v.size();
+                while (wi < wn) {
+                    while (wi < wn && is_ascii_space(v[wi])) ++wi;
+                    size_t ws = wi;
+                    while (wi < wn && !is_ascii_space(v[wi])) ++wi;
+                    if (wi - ws == a.size() && v.substr(ws, a.size()) == a) {
+                        found = true;
+                        break;
+                    }
+                }
+            }
             if (!found) return false;
             break;
         }
@@ -1166,46 +1353,70 @@ bool match_simple(const Node* node, const SimpleSelector& ss, PseudoElement expe
         }
     }
 
+    if (ss.pseudos.empty()) return true;
+
     const bool has_sib_idx = (sib && sib->node == node && sib->elem_index > 0);
     const bool has_sib_type = (sib && sib->node == node && sib->of_type_index > 0);
+    const bool use_parsed = (ss.parsed_pseudos.size() == ss.pseudos.size());
 
     for (size_t pi = 0; pi < ss.pseudos.size(); ++pi) {
         const auto& p = ss.pseudos[pi];
         const auto& pre_sel = (pi < ss.pseudo_selectors.size()) ? ss.pseudo_selectors[pi] : SelectorListPtr{};
-        if (p == "hover") { if (!node->hovered) return false; }
-        else if (p == "active") { if (!node->active) return false; }
-        else if (p == "focus" || p == "focus-visible") { if (!node->focused) return false; }
-        else if (p == "focus-within") { if (!node->focus_within) return false; }
-        else if (p == "root") { if (node->tag != "html") return false; }
-        else if (p == "first-child") {
+        ParsedPseudo fallback_pp;
+        const ParsedPseudo& pp = use_parsed ? ss.parsed_pseudos[pi] : (fallback_pp = parse_pseudo_entry(p));
+
+        switch (pp.kind) {
+        case ParsedPseudo::Kind::Hover:
+            if (!node->hovered) return false;
+            break;
+        case ParsedPseudo::Kind::Active:
+            if (!node->active) return false;
+            break;
+        case ParsedPseudo::Kind::Focus:
+            if (!node->focused) return false;
+            break;
+        case ParsedPseudo::Kind::FocusWithin:
+            if (!node->focus_within) return false;
+            break;
+        case ParsedPseudo::Kind::Root:
+            if (node->tag != "html") return false;
+            break;
+        case ParsedPseudo::Kind::FirstChild:
             if (has_sib_idx) { if (sib->elem_index != 1) return false; }
             else if (node->prev_element_sibling() != nullptr) return false;
-        } else if (p == "last-child") {
+            break;
+        case ParsedPseudo::Kind::LastChild:
             if (has_sib_idx) { if (sib->elem_index != sib->total_elems) return false; }
             else if (node->next_element_sibling() != nullptr) return false;
-        } else if (p == "only-child") {
+            break;
+        case ParsedPseudo::Kind::OnlyChild:
             if (has_sib_idx) { if (sib->total_elems != 1) return false; }
             else if (node->prev_element_sibling() || node->next_element_sibling()) return false;
-        } else if (p == "empty") {
+            break;
+        case ParsedPseudo::Kind::Empty: {
             bool emp = true;
             for (const auto& ch : node->children)
                 if (ch->is_element() || (ch->is_text() && !ch->text.empty())) { emp = false; break; }
             if (!emp) return false;
-        } else if (p == "first-of-type") {
+            break;
+        }
+        case ParsedPseudo::Kind::FirstOfType:
             if (has_sib_type) {
                 if (sib->of_type_index != 1) return false;
             } else {
                 for (const Node* s = node->prev_element_sibling(); s; s = s->prev_element_sibling())
                     if (s->tag == node->tag) return false;
             }
-        } else if (p == "last-of-type") {
+            break;
+        case ParsedPseudo::Kind::LastOfType:
             if (has_sib_type) {
                 if (sib->of_type_index != sib->total_of_type) return false;
             } else {
                 for (const Node* s = node->next_element_sibling(); s; s = s->next_element_sibling())
                     if (s->tag == node->tag) return false;
             }
-        } else if (p == "only-of-type") {
+            break;
+        case ParsedPseudo::Kind::OnlyOfType:
             if (has_sib_type) {
                 if (sib->total_of_type != 1) return false;
             } else {
@@ -1214,115 +1425,132 @@ bool match_simple(const Node* node, const SimpleSelector& ss, PseudoElement expe
                 for (const Node* s = node->next_element_sibling(); s; s = s->next_element_sibling())
                     if (s->tag == node->tag) return false;
             }
-        } else if (p == "placeholder-shown") {
+            break;
+        case ParsedPseudo::Kind::PlaceholderShown:
             if ((node->tag != "input" && node->tag != "textarea") ||
                 !node->has_attr("placeholder") || !node->get_control_value().empty()) return false;
-        } else if (p == "required") {
+            break;
+        case ParsedPseudo::Kind::Required:
             if (!node->has_attr("required")) return false;
-        } else if (p == "optional") {
+            break;
+        case ParsedPseudo::Kind::Optional:
             if (node->has_attr("required")) return false;
-        } else if (p == "read-only") {
+            break;
+        case ParsedPseudo::Kind::ReadOnly: {
+            const std::string* ce = nullptr;
             bool editable = (node->tag == "input" || node->tag == "textarea")
                 ? (!node->has_attr("readonly") && !node->has_attr("disabled"))
-                : (node->has_attr("contenteditable") && !ascii_ieq(node->attr("contenteditable"), "false"));
+                : ((ce = node->find_attr("contenteditable")) != nullptr && !ascii_ieq(*ce, "false"));
             if (editable) return false;
-        } else if (p == "read-write") {
+            break;
+        }
+        case ParsedPseudo::Kind::ReadWrite: {
+            const std::string* ce = nullptr;
             bool editable = (node->tag == "input" || node->tag == "textarea")
                 ? (!node->has_attr("readonly") && !node->has_attr("disabled"))
-                : (node->has_attr("contenteditable") && !ascii_ieq(node->attr("contenteditable"), "false"));
+                : ((ce = node->find_attr("contenteditable")) != nullptr && !ascii_ieq(*ce, "false"));
             if (!editable) return false;
-        } else if (p == "target") {
+            break;
+        }
+        case ParsedPseudo::Kind::Target:
             if (doc_hash.empty() || node->id_attr() != doc_hash) return false;
-        } else if (p == "indeterminate") {
+            break;
+        case ParsedPseudo::Kind::Indeterminate:
             if (!node->has_attr("indeterminate")) return false;
-        } else if (p == "default") {
+            break;
+        case ParsedPseudo::Kind::Default:
             if (!(node->has_attr("checked") || node->has_attr("selected"))) return false;
-        } else if (p == "link" || p == "any-link") {
+            break;
+        case ParsedPseudo::Kind::Link:
             if (node->tag != "a" || !node->has_attr("href")) return false;
-        } else if (p == "visited") {
+            break;
+        case ParsedPseudo::Kind::Visited:
             return false;
-        } else if (p == "checked") {
+        case ParsedPseudo::Kind::Checked:
             if (!(node->is_checked() || (node->tag == "option" && node->has_attr("selected")))) return false;
-        } else if (p == "disabled") {
+            break;
+        case ParsedPseudo::Kind::Disabled:
             if (!node->has_attr("disabled")) return false;
-        } else if (p == "enabled") {
+            break;
+        case ParsedPseudo::Kind::Enabled:
             if (node->has_attr("disabled")) return false;
-        } else if (p == "defined") {
-            // Standard HTML elements (no hyphen in tag) are always :defined;
-            // custom elements (containing '-') match :defined once registered via customElements.define().
+            break;
+        case ParsedPseudo::Kind::Defined:
             if (node->tag.find('-') != std::string::npos && !node->custom_defined) return false;
-        } else if (p == "scope") {
+            break;
+        case ParsedPseudo::Kind::Scope:
             if (scope_root && node != scope_root) return false;
-        } else if (p == "host") {
+            break;
+        case ParsedPseudo::Kind::Host:
             if (!shadow_host || node != shadow_host) return false;
-        } else if (p.rfind("host(", 0) == 0 && p.back() == ')') {
+            break;
+        case ParsedPseudo::Kind::HostFn: {
             if (!shadow_host || node != shadow_host) return false;
             auto inner = pre_sel ? pre_sel : parse_selector_list_cached(std::string_view(p).substr(5, p.size() - 6));
             if (!inner || !matches_selector_list(node, *inner)) return false;
-        } else if (p.rfind("slotted(", 0) == 0 && p.back() == ')') {
+            break;
+        }
+        case ParsedPseudo::Kind::SlottedFn: {
             if (expected_pe != PseudoElement::Slotted) return false;
             const Node* target = slotted_node ? slotted_node : node;
             auto inner = pre_sel ? pre_sel : parse_selector_list_cached(std::string_view(p).substr(8, p.size() - 9));
             if (!inner || !matches_selector_list(target, *inner, doc_hash)) return false;
-        } else if (p.rfind("dir(", 0) == 0 && p.back() == ')') {
-            std::string_view d = trim_view(std::string_view(p).substr(4, p.size() - 5));
+            break;
+        }
+        case ParsedPseudo::Kind::DirRtl:
+        case ParsedPseudo::Kind::DirLtr: {
             bool is_rtl = false;
             for (const Node* cur = node; cur; cur = cur->parent) {
-                if (cur->is_element() && cur->has_attr("dir")) {
-                    is_rtl = ascii_ieq(cur->attr("dir"), "rtl");
-                    break;
-                }
-            }
-            if (ascii_ieq(d, "rtl") && !is_rtl) return false;
-            if (ascii_ieq(d, "ltr") && is_rtl) return false;
-        } else if (p.rfind("lang(", 0) == 0 && p.back() == ')') {
-            std::string target = ascii_lower(trim_view(std::string_view(p).substr(5, p.size() - 6)));
-            if (!target.empty() && (target.front() == '"' || target.front() == '\'')) target = target.substr(1, target.size() - 2);
-            std::string doc_lang;
-            for (const Node* cur = node; cur; cur = cur->parent) {
-                if (cur->is_element() && cur->has_attr("lang")) {
-                    doc_lang = ascii_lower(trim_view(cur->attr("lang")));
-                    break;
-                }
-            }
-            if (doc_lang.empty()) doc_lang = "en";
-            bool ok = (doc_lang == target) ||
-                      (doc_lang.size() > target.size() && doc_lang.compare(0, target.size(), target) == 0 && doc_lang[target.size()] == '-');
-            if (!ok) return false;
-        } else if (p.rfind("has(", 0) == 0 && p.back() == ')') {
-            bool found = false;
-            auto eval_has_branch = [&](Combinator lead, const std::vector<ComplexSelector>& inner) -> bool {
-                if (lead == Combinator::Child) {
-                    for (const auto& ch : node->children)
-                        if (ch->is_element() && matches_selector_list(ch.get(), inner)) return true;
-                    return false;
-                }
-                if (lead == Combinator::Adjacent) {
-                    if (const Node* nxt = node->next_element_sibling())
-                        return matches_selector_list(nxt, inner);
-                    return false;
-                }
-                if (lead == Combinator::Sibling) {
-                    for (const Node* nxt = node->next_element_sibling(); nxt; nxt = nxt->next_element_sibling())
-                        if (matches_selector_list(nxt, inner)) return true;
-                    return false;
-                }
-                int visited = 0;
-                std::function<bool(const Node*)> search_desc = [&](const Node* cur) -> bool {
-                    for (const auto& ch : cur->children) {
-                        if (!ch->is_element()) continue;
-                        if (++visited > 256) return false;
-                        if (matches_selector_list(ch.get(), inner)) return true;
-                        if (search_desc(ch.get())) return true;
+                if (cur->is_element()) {
+                    if (const std::string* dv = cur->find_attr("dir")) {
+                        is_rtl = ascii_ieq(*dv, "rtl");
+                        break;
                     }
-                    return false;
-                };
-                return search_desc(node);
-            };
-            if (pi < ss.pseudo_has_branches.size() && !ss.pseudo_has_branches[pi].empty()) {
-                for (const auto& br : ss.pseudo_has_branches[pi]) {
-                    if (br.selectors && eval_has_branch(br.lead, *br.selectors)) { found = true; break; }
                 }
+            }
+            if (pp.kind == ParsedPseudo::Kind::DirRtl && !is_rtl) return false;
+            if (pp.kind == ParsedPseudo::Kind::DirLtr && is_rtl) return false;
+            break;
+        }
+        case ParsedPseudo::Kind::DirOther:
+            break;
+        case ParsedPseudo::Kind::Lang: {
+            std::string_view doc_lang = "en";
+            for (const Node* cur = node; cur; cur = cur->parent) {
+                if (cur->is_element()) {
+                    if (const std::string* lv = cur->find_attr("lang")) {
+                        std::string_view tv = trim_view(*lv);
+                        if (!tv.empty()) { doc_lang = tv; break; }
+                    }
+                }
+            }
+            const std::string_view target = pp.arg;
+            bool ok = ascii_ieq(doc_lang, target) ||
+                      (doc_lang.size() > target.size() &&
+                       ascii_ieq(doc_lang.substr(0, target.size()), target) &&
+                       doc_lang[target.size()] == '-');
+            if (!ok) return false;
+            break;
+        }
+        case ParsedPseudo::Kind::Has: {
+            bool found = false;
+            if (pi < ss.pseudo_has_branches.size() && !ss.pseudo_has_branches[pi].empty()) {
+                const auto& branches = ss.pseudo_has_branches[pi];
+                HasCacheKey hkey{node, branches.data()};
+                if (g_active_has_memo) {
+                    auto hit = g_active_has_memo->find(hkey);
+                    if (hit != g_active_has_memo->end()) {
+                        if (!hit->second) return false;
+                        break;
+                    }
+                }
+                for (const auto& br : branches) {
+                    if (br.selectors && eval_has_branch_node(node, br.lead, *br.selectors)) {
+                        found = true;
+                        break;
+                    }
+                }
+                if (g_active_has_memo) g_active_has_memo->emplace(hkey, found);
             } else {
                 std::string_view raw = trim_view(std::string_view(p).substr(4, p.size() - 5));
                 size_t seg_s = 0;
@@ -1343,12 +1571,14 @@ bool match_simple(const Node* node, const SimpleSelector& ss, PseudoElement expe
                         else if (rel[0] == '+') { lead = Combinator::Adjacent; sub_sel = trim_view(rel.substr(1)); }
                         else if (rel[0] == '~') { lead = Combinator::Sibling; sub_sel = trim_view(rel.substr(1)); }
                         auto inner = parse_selector_list_cached(sub_sel);
-                        if (inner && !inner->empty() && eval_has_branch(lead, *inner)) found = true;
+                        if (inner && !inner->empty() && eval_has_branch_node(node, lead, *inner)) found = true;
                     }
                 }
             }
             if (!found) return false;
-        } else if (p.rfind("not(", 0) == 0 && p.back() == ')') {
+            break;
+        }
+        case ParsedPseudo::Kind::Not: {
             auto inner = pre_sel ? pre_sel : parse_selector_list_cached(std::string_view(p).substr(4, p.size() - 5));
             if (inner) {
                 bool any_hit = false;
@@ -1360,7 +1590,9 @@ bool match_simple(const Node* node, const SimpleSelector& ss, PseudoElement expe
                 }
                 if (any_hit) return false;
             }
-        } else if ((p.rfind("is(", 0) == 0 || p.rfind("where(", 0) == 0) && p.back() == ')') {
+            break;
+        }
+        case ParsedPseudo::Kind::IsOrWhere: {
             auto inner = pre_sel;
             if (!inner) {
                 size_t open = p.find('(');
@@ -1375,23 +1607,32 @@ bool match_simple(const Node* node, const SimpleSelector& ss, PseudoElement expe
                 }
             }
             if (!any_hit) return false;
-        } else if (p.rfind("nth-child(", 0) == 0 && p.back() == ')') {
+            break;
+        }
+        case ParsedPseudo::Kind::NthChild: {
+            if (!pp.nth_valid) return false;
             int idx = 1;
             if (has_sib_idx) {
                 idx = sib->elem_index;
             } else {
                 for (const Node* s = node->prev_element_sibling(); s; s = s->prev_element_sibling()) ++idx;
             }
-            if (!eval_an_plus_b(std::string_view(p).substr(10, p.size() - 11), idx)) return false;
-        } else if (p.rfind("nth-last-child(", 0) == 0 && p.back() == ')') {
+            if (!match_an_plus_b(pp.nth_a, pp.nth_b, idx)) return false;
+            break;
+        }
+        case ParsedPseudo::Kind::NthLastChild: {
+            if (!pp.nth_valid) return false;
             int idx = 1;
             if (has_sib_idx) {
                 idx = sib->total_elems - sib->elem_index + 1;
             } else {
                 for (const Node* s = node->next_element_sibling(); s; s = s->next_element_sibling()) ++idx;
             }
-            if (!eval_an_plus_b(std::string_view(p).substr(15, p.size() - 16), idx)) return false;
-        } else if (p.rfind("nth-of-type(", 0) == 0 && p.back() == ')') {
+            if (!match_an_plus_b(pp.nth_a, pp.nth_b, idx)) return false;
+            break;
+        }
+        case ParsedPseudo::Kind::NthOfType: {
+            if (!pp.nth_valid) return false;
             int idx = 1;
             if (has_sib_type) {
                 idx = sib->of_type_index;
@@ -1399,8 +1640,11 @@ bool match_simple(const Node* node, const SimpleSelector& ss, PseudoElement expe
                 for (const Node* s = node->prev_element_sibling(); s; s = s->prev_element_sibling())
                     if (s->tag == node->tag) ++idx;
             }
-            if (!eval_an_plus_b(std::string_view(p).substr(12, p.size() - 13), idx)) return false;
-        } else if (p.rfind("nth-last-of-type(", 0) == 0 && p.back() == ')') {
+            if (!match_an_plus_b(pp.nth_a, pp.nth_b, idx)) return false;
+            break;
+        }
+        case ParsedPseudo::Kind::NthLastOfType: {
+            if (!pp.nth_valid) return false;
             int idx = 1;
             if (has_sib_type) {
                 idx = sib->total_of_type - sib->of_type_index + 1;
@@ -1408,8 +1652,10 @@ bool match_simple(const Node* node, const SimpleSelector& ss, PseudoElement expe
                 for (const Node* s = node->next_element_sibling(); s; s = s->next_element_sibling())
                     if (s->tag == node->tag) ++idx;
             }
-            if (!eval_an_plus_b(std::string_view(p).substr(17, p.size() - 18), idx)) return false;
-        } else {
+            if (!match_an_plus_b(pp.nth_a, pp.nth_b, idx)) return false;
+            break;
+        }
+        case ParsedPseudo::Kind::Unknown:
             return false;
         }
     }
@@ -1628,6 +1874,15 @@ void qsa_rec(Node* n, const std::vector<ComplexSelector>& sels, std::vector<Node
 }
 
 } // namespace
+
+ScopedHasMemo::ScopedHasMemo() {
+    prev = g_active_has_memo;
+    g_active_has_memo = &cache;
+}
+
+ScopedHasMemo::~ScopedHasMemo() {
+    g_active_has_memo = prev;
+}
 
 bool eval_media_query(std::string_view mq, const MediaEnv& env) {
     if (trim_view(mq).empty()) return true;

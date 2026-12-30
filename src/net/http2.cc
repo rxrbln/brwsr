@@ -214,9 +214,45 @@ bool decode_int(const uint8_t* data, size_t len, size_t& pos, uint8_t prefix_bit
     return false;
 }
 
+inline constexpr uint32_t kH2ConnInitialWindow   = 4u * 1024u * 1024u; // 4 MiB
+inline constexpr uint32_t kH2StreamInitialWindow = 2u * 1024u * 1024u; // 2 MiB
+inline constexpr uint32_t kH2WindowUpdateThresh  = 256u * 1024u;       // 256 KiB
+
+size_t huff_encoded_size(std::string_view s) {
+    size_t bits = 0;
+    for (unsigned char c : s) bits += kHuffTable[c].bits;
+    return (bits + 7u) / 8u;
+}
+
+void huff_append_bytes(std::string_view s, std::vector<uint8_t>& out) {
+    uint64_t acc = 0;
+    int bits = 0;
+    for (unsigned char c : s) {
+        const HuffSym& sym = kHuffTable[c];
+        acc = (acc << sym.bits) | sym.code;
+        bits += sym.bits;
+        while (bits >= 8) {
+            bits -= 8;
+            out.push_back(static_cast<uint8_t>((acc >> bits) & 0xFFu));
+        }
+    }
+    if (bits > 0) {
+        const int rem = 8 - bits;
+        const uint8_t tail = static_cast<uint8_t>(((acc << rem) | ((1u << rem) - 1u)) & 0xFFu);
+        out.push_back(tail);
+    }
+}
+
 void encode_string(std::string_view s, std::vector<uint8_t>& out) {
-    encode_int(static_cast<uint32_t>(s.size()), 7, 0x00u, out);
-    out.insert(out.end(), s.begin(), s.end());
+    const size_t hlen = huff_encoded_size(s);
+    if (hlen < s.size()) {
+        encode_int(static_cast<uint32_t>(hlen), 7, 0x80u, out);
+        out.reserve(out.size() + hlen);
+        huff_append_bytes(s, out);
+    } else {
+        encode_int(static_cast<uint32_t>(s.size()), 7, 0x00u, out);
+        out.insert(out.end(), s.begin(), s.end());
+    }
 }
 
 bool decode_string(const uint8_t* data, size_t len, size_t& pos, std::string& out) {
@@ -260,15 +296,15 @@ void append_frame(std::vector<uint8_t>& dst, H2FrameType type, uint8_t flags, ui
 
 void append_preface_and_settings(std::vector<uint8_t>& out) {
     out.insert(out.end(), kHttp2ClientPreface.begin(), kHttp2ClientPreface.end());
-    // SETTINGS: ENABLE_PUSH(0x2)=0, INITIAL_WINDOW_SIZE(0x4)=1 MiB, MAX_FRAME_SIZE(0x5)=64 KiB
+    // SETTINGS: ENABLE_PUSH(0x2)=0, INITIAL_WINDOW_SIZE(0x4)=2 MiB, MAX_FRAME_SIZE(0x5)=64 KiB
     uint8_t settings_pl[18];
     abi::wr_be16(settings_pl + 0,  0x0002u); abi::wr_be32(settings_pl + 2,  0u);
-    abi::wr_be16(settings_pl + 6,  0x0004u); abi::wr_be32(settings_pl + 8,  1048576u);
+    abi::wr_be16(settings_pl + 6,  0x0004u); abi::wr_be32(settings_pl + 8,  kH2StreamInitialWindow);
     abi::wr_be16(settings_pl + 12, 0x0005u); abi::wr_be32(settings_pl + 14, 65536u);
     append_frame(out, H2FrameType::Settings, 0, 0, settings_pl, sizeof(settings_pl));
-    // Connection WINDOW_UPDATE to 1 MiB
+    // Connection WINDOW_UPDATE to 4 MiB
     uint8_t wu_pl[4];
-    abi::wr_be32(wu_pl, 1048576u - 65535u);
+    abi::wr_be32(wu_pl, kH2ConnInitialWindow - 65535u);
     append_frame(out, H2FrameType::WindowUpdate, 0, 0, wu_pl, sizeof(wu_pl));
 }
 
@@ -323,6 +359,12 @@ bool h2_decode_frame(const uint8_t* data, size_t len, H2Frame& out, size_t& cons
     out.payload.assign(data + 9, data + 9 + plen);
     consumed = 9u + plen;
     return true;
+}
+
+void hpack_huffman_encode(std::string_view src, std::vector<uint8_t>& out) {
+    out.clear();
+    out.reserve(huff_encoded_size(src));
+    huff_append_bytes(src, out);
 }
 
 bool hpack_huffman_decode(const uint8_t* src, size_t len, std::string& out) {
@@ -397,18 +439,21 @@ void HpackCodec::encode(const H2HeaderList& headers, std::vector<uint8_t>& out) 
         _pending_size_update = false;
     }
     for (const auto& kv : headers) {
+        const bool sensitive = (kv.first == "cookie" || kv.first == "authorization" ||
+                                kv.first == "proxy-authorization");
+
         size_t full_idx = 0;
         size_t name_idx = 0;
         for (size_t i = 0; i < 61; ++i) {
             if (kv.first == kStaticTable[i].name) {
                 if (name_idx == 0) name_idx = i + 1;
-                if (kv.second == kStaticTable[i].value) {
+                if (!sensitive && kv.second == kStaticTable[i].value) {
                     full_idx = i + 1;
                     break;
                 }
             }
         }
-        if (full_idx == 0) {
+        if (full_idx == 0 && !sensitive) {
             for (size_t i = 0; i < _dyn.size(); ++i) {
                 if (kv.first == _dyn[i].name) {
                     if (name_idx == 0) name_idx = 62 + i;
@@ -420,25 +465,44 @@ void HpackCodec::encode(const H2HeaderList& headers, std::vector<uint8_t>& out) 
             }
         }
 
-        if (full_idx > 0) {
+        if (sensitive) {
+            // RFC 7541 §6.2.3: Literal Header Field Never Indexed (0x10)
+            if (name_idx > 0) {
+                encode_int(static_cast<uint32_t>(name_idx), 4, 0x10u, out);
+            } else {
+                out.push_back(0x10u);
+                encode_string(kv.first, out);
+            }
+            encode_string(kv.second, out);
+        } else if (full_idx > 0) {
             encode_int(static_cast<uint32_t>(full_idx), 7, 0x80u, out);
-        } else if (_max_table_size == 0) {
-            if (name_idx > 0) {
-                encode_int(static_cast<uint32_t>(name_idx), 4, 0x00u, out);
-            } else {
-                out.push_back(0x00u);
-                encode_string(kv.first, out);
-            }
-            encode_string(kv.second, out);
         } else {
-            if (name_idx > 0) {
-                encode_int(static_cast<uint32_t>(name_idx), 6, 0x40u, out);
+            const bool unique_path = (kv.first == ":path") &&
+                                     (kv.second.size() > 16 ||
+                                      kv.second.find('?') != std::string::npos ||
+                                      kv.second.find('#') != std::string::npos);
+            const size_t entry_sz = kv.first.size() + kv.second.size() + 32u;
+            const bool skip_index = (_max_table_size == 0) || unique_path ||
+                                    (entry_sz > _max_table_size / 2u);
+            if (skip_index) {
+                // RFC 7541 §6.2.2: Literal Header Field without Indexing (0x00)
+                if (name_idx > 0) {
+                    encode_int(static_cast<uint32_t>(name_idx), 4, 0x00u, out);
+                } else {
+                    out.push_back(0x00u);
+                    encode_string(kv.first, out);
+                }
+                encode_string(kv.second, out);
             } else {
-                out.push_back(0x40u);
-                encode_string(kv.first, out);
+                if (name_idx > 0) {
+                    encode_int(static_cast<uint32_t>(name_idx), 6, 0x40u, out);
+                } else {
+                    out.push_back(0x40u);
+                    encode_string(kv.first, out);
+                }
+                encode_string(kv.second, out);
+                insert_dynamic(kv.first, kv.second);
             }
-            encode_string(kv.second, out);
-            insert_dynamic(kv.first, kv.second);
         }
     }
 }
@@ -669,13 +733,13 @@ H2ExchangeResult h2_perform_request(const H2HeaderList& req_headers,
                 if (plen > 0) {
                     pending_window_conn += plen;
                     pending_window_stream += plen;
-                    if (pending_window_conn >= 65536u) {
+                    if (pending_window_conn >= kH2WindowUpdateThresh) {
                         std::vector<uint8_t> wubuf;
                         uint8_t wu0[4];
                         abi::wr_be32(wu0, pending_window_conn);
                         append_frame(wubuf, H2FrameType::WindowUpdate, 0, 0, wu0, 4);
                         pending_window_conn = 0;
-                        if (pending_window_stream >= 65536u && (f.flags & h2_flags::kEndStream) == 0) {
+                        if (pending_window_stream >= kH2WindowUpdateThresh && (f.flags & h2_flags::kEndStream) == 0) {
                             uint8_t wu1[4];
                             abi::wr_be32(wu1, pending_window_stream);
                             append_frame(wubuf, H2FrameType::WindowUpdate, 0, 1u, wu1, 4);
@@ -701,6 +765,11 @@ struct H2Session::Impl {
     static constexpr uint32_t kMaxStreamId = 0x7FFFFFFFu; // (1u << 31) - 1
     static constexpr int64_t  kIdleTtlMs   = 25000;
 
+    struct RxChunk {
+        std::vector<uint8_t> data;
+        uint32_t flow_bytes = 0;
+    };
+
     struct StreamState {
         std::mutex mu;
         std::condition_variable cv;
@@ -711,13 +780,14 @@ struct H2Session::Impl {
         size_t req_body_off = 0;
         int64_t send_window = 65535;
         uint32_t pending_recv_window = 0;
+        std::atomic<uint32_t> stream_consumed_window{0};
 
         bool streaming = false;
         int status = 0;
         H2HeaderList headers;
         bool headers_updated = false;
         std::vector<uint8_t> body;
-        std::deque<std::vector<uint8_t>> rx_chunks;
+        std::deque<RxChunk> rx_chunks;
 
         bool ended = false;
         bool cancelled = false;
@@ -889,6 +959,21 @@ struct H2Session::Impl {
         active_count.store(active_streams.size(), std::memory_order_release);
     }
 
+    void pump_stream_window_updates() {
+        for (auto& kv : active_streams) {
+            auto& st = kv.second;
+            if (!st->streaming) continue;
+            if (st->stream_consumed_window.load(std::memory_order_acquire) >= kH2WindowUpdateThresh) {
+                uint32_t inc = st->stream_consumed_window.exchange(0, std::memory_order_acq_rel);
+                if (inc > 0) {
+                    uint8_t wu[4];
+                    abi::wr_be32(wu, inc);
+                    append_frame(tx_buf, H2FrameType::WindowUpdate, 0, kv.first, wu, 4);
+                }
+            }
+        }
+    }
+
     bool process_frames() {
         while (rx_buf.size() - rx_off >= 9) {
             const uint8_t* p = rx_buf.data() + rx_off;
@@ -1044,7 +1129,7 @@ struct H2Session::Impl {
                 // RFC 9113 §6.9: connection flow control always counts full DATA payload (even for cancelled streams)
                 if (plen > 0) {
                     pending_conn_recv_window += plen;
-                    if (pending_conn_recv_window >= 65536u) {
+                    if (pending_conn_recv_window >= kH2WindowUpdateThresh) {
                         uint8_t wu0[4];
                         abi::wr_be32(wu0, pending_conn_recv_window);
                         append_frame(tx_buf, H2FrameType::WindowUpdate, 0, 0, wu0, 4);
@@ -1055,9 +1140,12 @@ struct H2Session::Impl {
                 if (it != active_streams.end()) {
                     auto st = it->second;
                     const bool end_stream = (fflags & h2_flags::kEndStream) != 0;
-                    if (plen > 0 && !end_stream) {
+                    // For buffered streams, credit stream WINDOW_UPDATE immediately at threshold.
+                    // For streaming streams, defer stream WINDOW_UPDATE until the caller thread
+                    // drains rx_chunks (backpressure caps in-flight RAM at kH2StreamInitialWindow).
+                    if (!st->streaming && plen > 0 && !end_stream) {
                         st->pending_recv_window += plen;
-                        if (st->pending_recv_window >= 65536u) {
+                        if (st->pending_recv_window >= kH2WindowUpdateThresh) {
                             uint8_t wu1[4];
                             abi::wr_be32(wu1, st->pending_recv_window);
                             append_frame(tx_buf, H2FrameType::WindowUpdate, 0, sid, wu1, 4);
@@ -1070,12 +1158,15 @@ struct H2Session::Impl {
                     }
                     {
                         std::lock_guard<std::mutex> slk(st->mu);
-                        if (start < end) {
-                            if (st->streaming) {
-                                st->rx_chunks.emplace_back(pl + start, pl + end);
-                            } else {
-                                st->body.insert(st->body.end(), pl + start, pl + end);
+                        if (st->streaming) {
+                            if (start < end || plen > 0) {
+                                RxChunk ch;
+                                if (start < end) ch.data.assign(pl + start, pl + end);
+                                ch.flow_bytes = plen;
+                                st->rx_chunks.push_back(std::move(ch));
                             }
+                        } else if (start < end) {
+                            st->body.insert(st->body.end(), pl + start, pl + end);
                         }
                         if (end_stream) st->ended = true;
                     }
@@ -1136,6 +1227,7 @@ struct H2Session::Impl {
         while (!stop.load(std::memory_order_acquire)) {
             process_cancellations();
             start_queued_streams();
+            pump_stream_window_updates();
             pump_upload_data();
 
             // 1. Flush outgoing tx_buf
@@ -1259,7 +1351,7 @@ std::shared_ptr<H2Session> H2Session::create(int sock_fd, std::unique_ptr<TlsStr
         if (fl >= 0) ::fcntl(impl->wake_fds[i], F_SETFL, fl | O_NONBLOCK);
     }
     int sfl = ::fcntl(sock_fd, F_GETFL, 0);
-    if (sfl >= 0) ::fcntl(sock_fd, F_SETFL, sfl | O_NONBLOCK);
+    if (sfl >= 0 && (sfl & O_NONBLOCK) == 0) ::fcntl(sock_fd, F_SETFL, sfl | O_NONBLOCK);
 
     impl->fd = sock_fd;
     impl->tls = std::move(tls);
@@ -1372,7 +1464,7 @@ H2ExchangeResult H2Session::request(const H2HeaderList& req_headers,
         int cb_status = 0;
         H2HeaderList cb_headers;
         bool fire_headers = false;
-        std::deque<std::vector<uint8_t>> chunks;
+        std::deque<Impl::RxChunk> chunks;
         bool done = false;
 
         {
@@ -1405,16 +1497,24 @@ H2ExchangeResult H2Session::request(const H2HeaderList& req_headers,
                 break;
             }
         }
-        if (!chunks.empty() && on_data) {
+        if (!chunks.empty()) {
+            uint32_t drained_flow = 0;
             for (const auto& ch : chunks) {
-                if (!ch.empty() && !on_data(ch.data(), ch.size())) {
+                if (!ch.data.empty() && on_data && !on_data(ch.data.data(), ch.data.size())) {
                     callback_aborted = true;
                     res.aborted = true;
                     cancel_stream();
                     break;
                 }
+                drained_flow += ch.flow_bytes;
             }
             if (callback_aborted) break;
+            if (!done && drained_flow > 0) {
+                const uint32_t acc = st->stream_consumed_window.fetch_add(drained_flow, std::memory_order_acq_rel) + drained_flow;
+                if (acc >= kH2WindowUpdateThresh) {
+                    _impl->wake_io();
+                }
+            }
         }
 
         if (done) break;

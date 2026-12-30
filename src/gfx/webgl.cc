@@ -1298,8 +1298,64 @@ struct WebGLContext::HwState {
     }
 
 #if !defined(BRWSR_KRNL)
+    bool       batch_active = false;
+    bool       batch_restore_egl = false;
+    bool       batch_restore_glx = false;
+    EGLDisplay batch_prev_dpy = kEglNoDisplay;
+    EGLSurface batch_prev_draw = kEglNoSurface;
+    EGLSurface batch_prev_read = kEglNoSurface;
+    EGLContext batch_prev_ctx = kEglNoContext;
+    void*      batch_prev_glx_dpy = nullptr;
+    uintptr_t  batch_prev_glx_draw = 0;
+    uintptr_t  batch_prev_glx_read = 0;
+    void*      batch_prev_glx_ctx = nullptr;
+
+    void enter_batch(const WebGLContext*) {
+        if (batch_active || !egl_ctx) return;
+        pthread_mutex_lock(&g_egl_mutex);
+        batch_restore_egl = false;
+        batch_restore_glx = false;
+        batch_prev_dpy = g_egl.eglGetCurrentDisplay ? g_egl.eglGetCurrentDisplay() : kEglNoDisplay;
+        batch_prev_ctx = g_egl.eglGetCurrentContext ? g_egl.eglGetCurrentContext() : kEglNoContext;
+        if (batch_prev_ctx == egl_ctx && batch_prev_dpy == egl_dpy) {
+            batch_active = true;
+            return;
+        }
+        if (batch_prev_ctx != kEglNoContext && batch_prev_dpy != kEglNoDisplay) {
+            batch_prev_draw = g_egl.eglGetCurrentSurface ? g_egl.eglGetCurrentSurface(kEglDraw) : kEglNoSurface;
+            batch_prev_read = g_egl.eglGetCurrentSurface ? g_egl.eglGetCurrentSurface(kEglRead) : kEglNoSurface;
+            batch_restore_egl = true;
+        } else if (g_egl.glXGetCurrentContext && g_egl.glXMakeContextCurrent) {
+            batch_prev_glx_ctx = g_egl.glXGetCurrentContext();
+            if (batch_prev_glx_ctx) {
+                batch_prev_glx_dpy = g_egl.glXGetCurrentDisplay ? g_egl.glXGetCurrentDisplay() : nullptr;
+                batch_prev_glx_draw = g_egl.glXGetCurrentDrawable ? g_egl.glXGetCurrentDrawable() : 0;
+                batch_prev_glx_read = g_egl.glXGetCurrentReadDrawable ? g_egl.glXGetCurrentReadDrawable() : batch_prev_glx_draw;
+                batch_restore_glx = (batch_prev_glx_dpy != nullptr);
+            }
+        }
+        if (g_egl.eglMakeCurrent(egl_dpy, egl_surf, egl_surf, egl_ctx)) {
+            batch_active = true;
+        } else {
+            pthread_mutex_unlock(&g_egl_mutex);
+        }
+    }
+
+    void leave_batch() {
+        if (!batch_active) return;
+        batch_active = false;
+        if (batch_restore_egl) {
+            g_egl.eglMakeCurrent(batch_prev_dpy, batch_prev_draw, batch_prev_read, batch_prev_ctx);
+        } else if (batch_restore_glx) {
+            g_egl.eglMakeCurrent(egl_dpy, kEglNoSurface, kEglNoSurface, kEglNoContext);
+            g_egl.glXMakeContextCurrent(batch_prev_glx_dpy, batch_prev_glx_draw, batch_prev_glx_read, batch_prev_glx_ctx);
+        }
+        pthread_mutex_unlock(&g_egl_mutex);
+    }
+
     struct Scope {
         bool active = false;
+        bool borrowed = false;
         bool restore_egl = false;
         bool restore_glx = false;
         EGLDisplay prev_dpy = kEglNoDisplay;
@@ -1315,6 +1371,11 @@ struct WebGLContext::HwState {
         Scope(const WebGLContext* ctx, HwState* hw) {
             (void)ctx;
             if (!hw || !hw->egl_ctx) return;
+            if (hw->batch_active) {
+                active = true;
+                borrowed = true;
+                return;
+            }
             pthread_mutex_lock(&g_egl_mutex);
             my_dpy = hw->egl_dpy;
             prev_dpy = g_egl.eglGetCurrentDisplay ? g_egl.eglGetCurrentDisplay() : kEglNoDisplay;
@@ -1344,7 +1405,7 @@ struct WebGLContext::HwState {
         }
 
         ~Scope() {
-            if (!active) return;
+            if (!active || borrowed) return;
             if (restore_egl) {
                 g_egl.eglMakeCurrent(prev_dpy, prev_draw, prev_read, prev_ctx);
             } else if (restore_glx) {
@@ -1355,8 +1416,92 @@ struct WebGLContext::HwState {
         }
     };
 #else
+    bool      batch_active = false;
+    GLint     batch_saved_draw_fbo = 0;
+    GLint     batch_saved_read_fbo = 0;
+    GLint     batch_saved_vp[4] = {0, 0, 0, 0};
+    GLint     batch_saved_sc[4] = {0, 0, 0, 0};
+    GLint     batch_saved_prog = 0;
+    GLint     batch_saved_vao = 0;
+    GLint     batch_saved_abuf = 0;
+    GLint     batch_saved_ebuf = 0;
+    GLint     batch_saved_act_tex = 0;
+    GLint     batch_saved_tex2d = 0;
+    GLboolean batch_saved_scissor = 0;
+    GLboolean batch_saved_blend = 0;
+    GLboolean batch_saved_depth = 0;
+    GLboolean batch_saved_stencil = 0;
+    GLboolean batch_saved_cull = 0;
+
+    void enter_batch(const WebGLContext* ctx) {
+        if (batch_active || !ctx) return;
+        ::glGetIntegerv(kGlFramebufferBinding, &batch_saved_draw_fbo);
+        ::glGetIntegerv(kGlReadFramebufferBind, &batch_saved_read_fbo);
+        ::glGetIntegerv(kGlViewport, batch_saved_vp);
+        ::glGetIntegerv(kGlScissorBox, batch_saved_sc);
+        ::glGetIntegerv(kGlCurrentProgram, &batch_saved_prog);
+        ::glGetIntegerv(kGlVertexArrayBinding, &batch_saved_vao);
+        ::glGetIntegerv(kGlArrayBufferBinding, &batch_saved_abuf);
+        ::glGetIntegerv(kGlElemArrayBufBinding, &batch_saved_ebuf);
+        ::glGetIntegerv(kGlActiveTexture, &batch_saved_act_tex);
+        ::glGetIntegerv(kGlTextureBinding2D, &batch_saved_tex2d);
+        batch_saved_scissor = ::glIsEnabled(kGlScissorTest);
+        batch_saved_blend = ::glIsEnabled(kGlBlend);
+        batch_saved_depth = ::glIsEnabled(kGlDepthTest);
+        batch_saved_stencil = ::glIsEnabled(kGlStencilTest);
+        batch_saved_cull = ::glIsEnabled(kGlCullFace);
+
+        ::glBindFramebuffer(kGlDrawFramebuffer, cur_draw_fbo ? cur_draw_fbo : default_fbo);
+        ::glBindFramebuffer(kGlReadFramebuffer, cur_read_fbo ? cur_read_fbo : default_fbo);
+        ::glViewport(vp[0], vp[1], vp[2], vp[3]);
+        ::glScissor(sc[0], sc[1], sc[2], sc[3]);
+        ::glUseProgram(cur_program);
+        ::glBindVertexArray(cur_vao ? cur_vao : default_vao);
+        ::glBindBuffer(kGlArrayBuffer, cur_array_buf);
+        ::glActiveTexture(kGlTexture0);
+        ::glBindTexture(kGlTexture2D, cur_tex2d_unit0);
+        if (active_tex_unit != 0) {
+            ::glActiveTexture(kGlTexture0 + active_tex_unit);
+        }
+        auto set_cap = [](GLenum cap, bool en) {
+            if (en) ::glEnable(cap);
+            else ::glDisable(cap);
+        };
+        set_cap(kGlScissorTest, ctx->is_enabled(kGlScissorTest));
+        set_cap(kGlBlend, ctx->is_enabled(kGlBlend));
+        set_cap(kGlDepthTest, ctx->is_enabled(kGlDepthTest));
+        set_cap(kGlStencilTest, ctx->is_enabled(kGlStencilTest));
+        set_cap(kGlCullFace, ctx->is_enabled(kGlCullFace));
+        batch_active = true;
+    }
+
+    void leave_batch() {
+        if (!batch_active) return;
+        batch_active = false;
+        ::glBindVertexArray(static_cast<GLuint>(batch_saved_vao));
+        ::glBindBuffer(kGlArrayBuffer, static_cast<GLuint>(batch_saved_abuf));
+        ::glBindBuffer(kGlElemArrayBuf, static_cast<GLuint>(batch_saved_ebuf));
+        ::glUseProgram(static_cast<GLuint>(batch_saved_prog));
+        ::glActiveTexture(static_cast<GLenum>(batch_saved_act_tex));
+        ::glBindTexture(kGlTexture2D, static_cast<GLuint>(batch_saved_tex2d));
+        ::glBindFramebuffer(kGlDrawFramebuffer, static_cast<GLuint>(batch_saved_draw_fbo));
+        ::glBindFramebuffer(kGlReadFramebuffer, static_cast<GLuint>(batch_saved_read_fbo));
+        ::glViewport(batch_saved_vp[0], batch_saved_vp[1], batch_saved_vp[2], batch_saved_vp[3]);
+        ::glScissor(batch_saved_sc[0], batch_saved_sc[1], batch_saved_sc[2], batch_saved_sc[3]);
+        auto restore_cap = [](GLenum cap, GLboolean en) {
+            if (en) ::glEnable(cap);
+            else ::glDisable(cap);
+        };
+        restore_cap(kGlScissorTest, batch_saved_scissor);
+        restore_cap(kGlBlend, batch_saved_blend);
+        restore_cap(kGlDepthTest, batch_saved_depth);
+        restore_cap(kGlStencilTest, batch_saved_stencil);
+        restore_cap(kGlCullFace, batch_saved_cull);
+    }
+
     struct Scope {
         bool active = false;
+        bool borrowed = false;
         GLint saved_draw_fbo = 0;
         GLint saved_read_fbo = 0;
         GLint saved_vp[4] = {0, 0, 0, 0};
@@ -1375,6 +1520,11 @@ struct WebGLContext::HwState {
 
         Scope(const WebGLContext* ctx, HwState* hw) {
             if (!ctx || !hw) return;
+            if (hw->batch_active) {
+                active = true;
+                borrowed = true;
+                return;
+            }
             ::glGetIntegerv(kGlFramebufferBinding, &saved_draw_fbo);
             ::glGetIntegerv(kGlReadFramebufferBind, &saved_read_fbo);
             ::glGetIntegerv(kGlViewport, saved_vp);
@@ -1416,7 +1566,7 @@ struct WebGLContext::HwState {
         }
 
         ~Scope() {
-            if (!active) return;
+            if (!active || borrowed) return;
             ::glBindVertexArray(static_cast<GLuint>(saved_vao));
             ::glBindBuffer(kGlArrayBuffer, static_cast<GLuint>(saved_abuf));
             ::glBindBuffer(kGlElemArrayBuf, static_cast<GLuint>(saved_ebuf));
@@ -1555,6 +1705,10 @@ bool WebGLContext::init_hw_backend(bool want_webgl2) {
 void WebGLContext::destroy_hw_backend() {
 #if defined(BRWSR_HAS_GL) || defined(BRWSR_KRNL)
     if (!_hw) return;
+    if (_hw->batch_active) {
+        _hw->leave_batch();
+    }
+    _batch_depth = 0;
     {
         HwScope scope(this, _hw.get());
         if (scope.active) {
@@ -1774,6 +1928,7 @@ void WebGLContext::sync_readback() const {
         _img->gl_tex_version = 0;
     }
     ++_img->anim_version;
+    ++_img->content_version;
 
     // Restore pack state and read FBO
     g.PixelStorei(kGlPackAlignment, _pack_alignment);
@@ -1783,6 +1938,25 @@ void WebGLContext::sync_readback() const {
     g.BindFramebuffer(kGlReadFramebuffer, _hw->resolve_fbo(_bound_read_fbo));
     if (_hw->has_es3 && g.ReadBuffer) g.ReadBuffer(_hw->cur_read_buf);
     _dirty_readback = false;
+#endif
+}
+
+void WebGLContext::begin_batch() {
+    ++_batch_depth;
+#if defined(BRWSR_HAS_GL) || defined(BRWSR_KRNL)
+    if (_batch_depth == 1 && _is_hw && _hw) {
+        _hw->enter_batch(this);
+    }
+#endif
+}
+
+void WebGLContext::end_batch() {
+    if (_batch_depth <= 0) return;
+    --_batch_depth;
+#if defined(BRWSR_HAS_GL) || defined(BRWSR_KRNL)
+    if (_batch_depth == 0 && _hw && _hw->batch_active) {
+        _hw->leave_batch();
+    }
 #endif
 }
 

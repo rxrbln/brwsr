@@ -46,6 +46,9 @@ public:
     uint32_t hw_color_texture() const;
     const std::shared_ptr<Image>& image() const;
     void sync_readback() const;
+    void begin_batch();
+    void end_batch();
+    bool in_batch() const { return _batch_depth > 0; }
     uint32_t get_error();
     std::vector<std::string> get_supported_extensions() const;
     std::string get_string_param(uint32_t pname) const;
@@ -302,6 +305,7 @@ private:
     int _h = 150;
     bool _webgl2 = false;
     bool _is_hw = false;
+    int _batch_depth = 0;
     mutable bool _dirty_readback = false;
     std::shared_ptr<Image> _img;
     std::vector<float> _depth;

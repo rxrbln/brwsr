@@ -17,11 +17,12 @@
 #include <cstdio>
 #include <cstring>
 #include <limits>
-#include <list>
 #include <unordered_map>
+#include <utility>
 
 #ifndef BRWSR_KRNL
 #include <mutex>
+#include <shared_mutex>
 #endif
 
 #ifdef BRWSR_HAS_FREETYPE
@@ -261,6 +262,7 @@ struct GlyphTlsPinRing {
     static constexpr size_t kSlots = 8;
     std::array<std::shared_ptr<const GlyphBitmap>, kSlots> slots{};
     size_t cursor = 0;
+    uint32_t hit_stride = 0;
 
     const GlyphBitmap& pin(std::shared_ptr<const GlyphBitmap> sp) {
         auto& dst = slots[cursor];
@@ -612,7 +614,7 @@ std::string bidi_reorder_utf8(std::string_view utf8_text, TextDirection base_dir
 
 struct FontEngine::Impl {
 #ifndef BRWSR_KRNL
-    mutable std::mutex mu;
+    mutable std::shared_mutex mu;
 #else
     std::array<std::shared_ptr<const GlyphBitmap>, 8> krnl_pins{};
     size_t krnl_pin_cursor = 0;
@@ -628,13 +630,16 @@ struct FontEngine::Impl {
     std::vector<usr::TtfFont> icon_fonts;
     std::atomic<size_t> web_font_count{0};
 
-    // LRU-bounded glyph bitmap cache (immutable shared_ptr values for thread-safe sharing)
+    // Lock-free-hit LRU-bounded glyph bitmap cache (immutable shared_ptr values + atomic recency ticks)
     struct CacheEntry {
         std::shared_ptr<const GlyphBitmap> bmp;
-        std::list<uint64_t>::iterator      lru_it;
+        mutable std::atomic<uint64_t>      last_used_tick{0};
     };
-    std::list<uint64_t> lru_order;
+    mutable std::atomic<uint64_t> lru_clock{1};
     std::unordered_map<uint64_t, CacheEntry> cache;
+
+    // Read-mostly FontMetrics cache keyed by face_size_key(family, px, bold, italic)
+    std::unordered_map<uint32_t, FontMetrics> metrics_cache;
 
     // Per-(family, px, bold, italic) fast ASCII advance + kerning table
     struct AsciiMetricsTable {
@@ -805,11 +810,41 @@ struct FontEngine::Impl {
 
     void evict_lru_if_needed() {
         const size_t max_entries = std::max<size_t>(256u, active_memory_profile().glyph_cache_max);
-        while (cache.size() > max_entries && !lru_order.empty()) {
-            uint64_t victim = lru_order.back();
-            lru_order.pop_back();
-            cache.erase(victim);
+        if (cache.size() <= max_entries) return;
+        // Evict a ~12.5% batch of lowest-tick entries so eviction stays amortized O(1).
+        const size_t headroom = std::min<size_t>(max_entries / 8u, max_entries - 1u);
+        const size_t target_size = max_entries - headroom;
+        const size_t evict_count = (cache.size() > target_size) ? (cache.size() - target_size) : 1u;
+        std::vector<std::pair<uint64_t, uint64_t>> entries;
+        entries.reserve(cache.size());
+        for (const auto& kv : cache) {
+            entries.emplace_back(kv.second.last_used_tick.load(std::memory_order_relaxed), kv.first);
         }
+        if (evict_count < entries.size()) {
+            std::nth_element(entries.begin(),
+                             entries.begin() + static_cast<ptrdiff_t>(evict_count),
+                             entries.end(),
+                             [](const auto& a, const auto& b) { return a.first < b.first; });
+        }
+        const size_t n = std::min(evict_count, entries.size());
+        for (size_t i = 0; i < n; ++i) {
+            cache.erase(entries[i].second);
+        }
+    }
+
+    void touch_entry(const CacheEntry& e) const {
+#ifndef BRWSR_KRNL
+        uint64_t tick = lru_clock.load(std::memory_order_relaxed);
+        if ((++g_glyph_tls_pins.hit_stride & 63u) == 0u) {
+            tick = lru_clock.fetch_add(1u, std::memory_order_relaxed) + 1u;
+        }
+        if (e.last_used_tick.load(std::memory_order_relaxed) != tick) {
+            e.last_used_tick.store(tick, std::memory_order_relaxed);
+        }
+#else
+        e.last_used_tick.store(lru_clock.fetch_add(1u, std::memory_order_relaxed),
+                               std::memory_order_relaxed);
+#endif
     }
 
     std::shared_ptr<const GlyphBitmap> get_glyph_locked(uint32_t cp, FontFamily fam,
@@ -819,7 +854,7 @@ struct FontEngine::Impl {
         const uint64_t key = glyph_key(cp, fam, px, bold, italic);
         auto it = cache.find(key);
         if (it != cache.end()) {
-            lru_order.splice(lru_order.begin(), lru_order, it->second.lru_it);
+            touch_entry(it->second);
             return it->second.bmp;
         }
 
@@ -874,8 +909,11 @@ struct FontEngine::Impl {
             *g = rasterize_fallback(cp, size_px, bold);
         }
 
-        lru_order.push_front(key);
-        cache.emplace(key, CacheEntry{g, lru_order.begin()});
+        auto& entry = cache[key];
+        entry.bmp = g;
+        entry.last_used_tick.store(
+            lru_clock.fetch_add(1u, std::memory_order_relaxed) + 1u,
+            std::memory_order_relaxed);
         evict_lru_if_needed();
         return g;
     }
@@ -1069,36 +1107,64 @@ FontEngine::FontEngine() : _impl(std::make_unique<Impl>()) {}
 FontEngine::~FontEngine() = default;
 
 FontMetrics FontEngine::metrics(FontFamily fam, float size_px, int weight, bool italic) {
+    const bool bold = weight >= 600;
+    const int px = std::clamp(static_cast<int>(std::round(size_px)), 6, 128);
+    const uint32_t key = Impl::face_size_key(fam, px, bold, italic);
+
 #ifndef BRWSR_KRNL
-    std::lock_guard<std::mutex> lk(_impl->mu);
+    {
+        std::shared_lock<std::shared_mutex> slk(_impl->mu);
+        auto it = _impl->metrics_cache.find(key);
+        if (it != _impl->metrics_cache.end()) return it->second;
+    }
+    std::unique_lock<std::shared_mutex> ulk(_impl->mu);
 #endif
+    auto it = _impl->metrics_cache.find(key);
+    if (it != _impl->metrics_cache.end()) return it->second;
+
     FontMetrics m;
-    m.ascent = size_px * 0.8f;
-    m.descent = size_px * 0.2f;
-    m.line_height = size_px * 1.3f;
+    const float fpx = static_cast<float>(px);
+    m.ascent = fpx * 0.8f;
+    m.descent = fpx * 0.2f;
+    m.line_height = fpx * 1.3f;
+    bool got = false;
 #ifdef BRWSR_HAS_FREETYPE
-    if (FT_Face face = _impl->pick_face(fam, weight >= 600, italic)) {
-        int px = std::clamp(static_cast<int>(std::round(size_px)), 6, 128);
+    if (FT_Face face = _impl->pick_face(fam, bold, italic)) {
         FT_Set_Pixel_Sizes(face, 0, static_cast<FT_UInt>(px));
         m.ascent = static_cast<float>(face->size->metrics.ascender) / 64.0f;
         m.descent = -static_cast<float>(face->size->metrics.descender) / 64.0f;
         m.line_height = static_cast<float>(face->size->metrics.height) / 64.0f;
-        return m;
+        got = true;
     }
 #endif
-    if (const usr::TtfFont* tf = _impl->pick_ttf(fam, weight >= 600, italic)) {
-        float sc = tf->scale_for_pixel_height(size_px);
-        float gap = 0.0f;
-        tf->vmetrics(sc, m.ascent, m.descent, gap);
-        m.line_height = m.ascent + m.descent + gap;
+    if (!got) {
+        if (const usr::TtfFont* tf = _impl->pick_ttf(fam, bold, italic)) {
+            float sc = tf->scale_for_pixel_height(fpx);
+            float gap = 0.0f;
+            tf->vmetrics(sc, m.ascent, m.descent, gap);
+            m.line_height = m.ascent + m.descent + gap;
+        }
     }
+    if (_impl->metrics_cache.size() >= 256u) _impl->metrics_cache.clear();
+    _impl->metrics_cache.emplace(key, m);
     return m;
 }
 
 std::shared_ptr<const GlyphBitmap> FontEngine::glyph_shared(uint32_t cp, FontFamily fam,
                                                             float size_px, int weight, bool italic) {
 #ifndef BRWSR_KRNL
-    std::lock_guard<std::mutex> lk(_impl->mu);
+    const bool bold = weight >= 600;
+    const int px = std::clamp(static_cast<int>(std::round(size_px)), 6, 128);
+    const uint64_t key = glyph_key(cp, fam, px, bold, italic);
+    {
+        std::shared_lock<std::shared_mutex> slk(_impl->mu);
+        auto it = _impl->cache.find(key);
+        if (it != _impl->cache.end()) {
+            _impl->touch_entry(it->second);
+            return it->second.bmp;
+        }
+    }
+    std::unique_lock<std::shared_mutex> ulk(_impl->mu);
 #endif
     return _impl->get_glyph_locked(cp, fam, size_px, weight, italic);
 }
@@ -1119,7 +1185,32 @@ float FontEngine::kerning(uint32_t left_cp, uint32_t right_cp, FontFamily fam,
                           float size_px, int weight, bool italic) {
     if (left_cp == 0 || right_cp == 0) return 0.0f;
 #ifndef BRWSR_KRNL
-    std::lock_guard<std::mutex> lk(_impl->mu);
+    if (left_cp < 128u && right_cp < 128u) {
+        const bool bold = weight >= 600;
+        const int px_i = std::clamp(static_cast<int>(std::round(size_px)), 6, 128);
+        const uint32_t tbl_key = Impl::face_size_key(fam, px_i, bold, italic);
+        std::shared_lock<std::shared_mutex> slk(_impl->mu);
+        auto it = _impl->ascii_tables.find(tbl_key);
+        if (it != _impl->ascii_tables.end()) {
+            const auto& tbl = it->second;
+            if (!tbl.has_kern) return 0.0f;
+            if (tbl.fk && tbl.fk->has_ascii_kern) {
+                int16_t k = tbl.fk->lookup_ascii_fu(left_cp, right_cp);
+                return k ? (static_cast<float>(k) * tbl.tf_scale) : 0.0f;
+            }
+#ifdef BRWSR_HAS_FREETYPE
+            if (tbl.use_ft_kern && tbl.ft_gid_ready &&
+                left_cp >= 32u && left_cp < 128u && right_cp >= 32u && right_cp < 128u) {
+                const size_t idx = static_cast<size_t>(left_cp - 32u) * 96u + static_cast<size_t>(right_cp - 32u);
+                int16_t cached = tbl.ft_kern_26_6[idx];
+                if (cached != std::numeric_limits<int16_t>::min()) {
+                    return static_cast<float>(cached) / 64.0f;
+                }
+            }
+#endif
+        }
+    }
+    std::unique_lock<std::shared_mutex> ulk(_impl->mu);
 #endif
     return _impl->kerning_locked(left_cp, right_cp, fam, size_px, weight, italic);
 }
@@ -1127,8 +1218,50 @@ float FontEngine::kerning(uint32_t left_cp, uint32_t right_cp, FontFamily fam,
 std::vector<ShapedGlyph> FontEngine::layout_text(std::string_view utf8_text, FontFamily fam,
                                                  float size_px, int weight, bool italic,
                                                  TextDirection base_dir) {
+    const size_t n = utf8_text.size();
+    if (n == 0) return {};
 #ifndef BRWSR_KRNL
-    std::lock_guard<std::mutex> lk(_impl->mu);
+    if (base_dir != TextDirection::Rtl) {
+        const bool bold = weight >= 600;
+        const int px_i = std::clamp(static_cast<int>(std::round(size_px)), 6, 128);
+        const uint32_t tbl_key = Impl::face_size_key(fam, px_i, bold, italic);
+        std::shared_lock<std::shared_mutex> slk(_impl->mu);
+        auto it = _impl->ascii_tables.find(tbl_key);
+        if (it != _impl->ascii_tables.end()) {
+            const auto& tbl = it->second;
+            std::vector<ShapedGlyph> out;
+            out.reserve(n);
+            float pen_x = 0.0f;
+            uint8_t prev = 0;
+            bool ok = true;
+            for (size_t i = 0; i < n; ++i) {
+                const uint8_t ch = static_cast<uint8_t>(utf8_text[i]);
+                if (ch >= 0x80u) { ok = false; break; }
+                const float adv = tbl.advance[ch];
+                if (adv < 0.0f) { ok = false; break; }
+                if (i > 0 && tbl.has_kern) {
+                    if (tbl.fk && tbl.fk->has_ascii_kern) {
+                        int16_t k = tbl.fk->lookup_ascii_fu(prev, ch);
+                        if (k) pen_x += static_cast<float>(k) * tbl.tf_scale;
+                    }
+#ifdef BRWSR_HAS_FREETYPE
+                    else if (tbl.use_ft_kern && prev >= 32u && prev < 128u && ch >= 32u && ch < 128u) {
+                        if (!tbl.ft_gid_ready) { ok = false; break; }
+                        const size_t idx = static_cast<size_t>(prev - 32u) * 96u + static_cast<size_t>(ch - 32u);
+                        int16_t cached = tbl.ft_kern_26_6[idx];
+                        if (cached == std::numeric_limits<int16_t>::min()) { ok = false; break; }
+                        pen_x += static_cast<float>(cached) / 64.0f;
+                    }
+#endif
+                }
+                out.push_back({static_cast<uint32_t>(ch), pen_x, adv, false});
+                pen_x += adv;
+                prev = ch;
+            }
+            if (ok) return out;
+        }
+    }
+    std::unique_lock<std::shared_mutex> ulk(_impl->mu);
 #endif
     return _impl->layout_text_locked(utf8_text, fam, size_px, weight, italic, base_dir);
 }
@@ -1136,10 +1269,48 @@ std::vector<ShapedGlyph> FontEngine::layout_text(std::string_view utf8_text, Fon
 float FontEngine::measure_text(std::string_view utf8_text, FontFamily fam, float size_px, int weight, bool italic) {
     const size_t n = utf8_text.size();
     if (n == 0) return 0.0f;
-#ifndef BRWSR_KRNL
-    std::lock_guard<std::mutex> lk(_impl->mu);
-#endif
+    const bool bold = weight >= 600;
     const int px_i = std::clamp(static_cast<int>(std::round(size_px)), 6, 128);
+#ifndef BRWSR_KRNL
+    const uint32_t tbl_key = Impl::face_size_key(fam, px_i, bold, italic);
+    {
+        std::shared_lock<std::shared_mutex> slk(_impl->mu);
+        auto it = _impl->ascii_tables.find(tbl_key);
+        if (it != _impl->ascii_tables.end()) {
+            const auto& tbl = it->second;
+            float w = 0.0f;
+            uint8_t prev = 0;
+            bool ok = true;
+            for (size_t i = 0; i < n; ++i) {
+                const uint8_t b = static_cast<uint8_t>(utf8_text[i]);
+                if (b >= 0x80u) { ok = false; break; }
+                const float adv = tbl.advance[b];
+                if (adv < 0.0f) { ok = false; break; }
+                if (i > 0 && tbl.has_kern) {
+                    if (tbl.fk && tbl.fk->has_ascii_kern) {
+                        int16_t k = tbl.fk->lookup_ascii_fu(prev, b);
+                        if (k) w += static_cast<float>(k) * tbl.tf_scale;
+                    }
+#ifdef BRWSR_HAS_FREETYPE
+                    else if (tbl.use_ft_kern && prev >= 32u && prev < 128u && b >= 32u && b < 128u) {
+                        if (!tbl.ft_gid_ready) { ok = false; break; }
+                        const size_t idx = static_cast<size_t>(prev - 32u) * 96u + static_cast<size_t>(b - 32u);
+                        int16_t cached = tbl.ft_kern_26_6[idx];
+                        if (cached == std::numeric_limits<int16_t>::min()) { ok = false; break; }
+                        w += static_cast<float>(cached) / 64.0f;
+                    }
+#endif
+                }
+                w += adv;
+                prev = b;
+            }
+            if (ok) return w;
+        }
+    }
+    std::unique_lock<std::shared_mutex> ulk(_impl->mu);
+#else
+    (void)bold;
+#endif
     auto& tbl = _impl->get_ascii_table_locked(fam, size_px, weight, italic);
 
     // Single-pass ASCII fast path (no double UTF-8 decode, no BiDi scan, O(1) advance & kerning)
@@ -1275,7 +1446,7 @@ bool FontEngine::load_font_memory(std::string_view family_name, const uint8_t* d
     // so an @font-face icon font never eclipses regular text rendering.
     bool has_latin = (candidate.glyph_index('A') != 0 && candidate.glyph_index('e') != 0);
 #ifndef BRWSR_KRNL
-    std::lock_guard<std::mutex> lk(_impl->mu);
+    std::unique_lock<std::shared_mutex> lk(_impl->mu);
 #endif
     if (has_latin) {
         _impl->web_ttf[fam][style] = std::move(candidate);
@@ -1285,8 +1456,8 @@ bool FontEngine::load_font_memory(std::string_view family_name, const uint8_t* d
     }
     _impl->web_font_count.fetch_add(1u, std::memory_order_relaxed);
     _impl->cache.clear();
-    _impl->lru_order.clear();
     _impl->ascii_tables.clear();
+    _impl->metrics_cache.clear();
     return true;
 }
 
@@ -1296,7 +1467,7 @@ size_t FontEngine::loaded_web_font_count() const {
 
 size_t FontEngine::glyph_cache_size() const {
 #ifndef BRWSR_KRNL
-    std::lock_guard<std::mutex> lk(_impl->mu);
+    std::shared_lock<std::shared_mutex> lk(_impl->mu);
 #endif
     return _impl->cache.size();
 }

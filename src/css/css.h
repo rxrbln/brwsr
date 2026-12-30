@@ -276,12 +276,93 @@ struct HasBranch {
     std::shared_ptr<const std::vector<ComplexSelector>> selectors;
 };
 
+struct ParsedPseudo {
+    enum class Kind : uint8_t {
+        Unknown = 0,
+        Hover,
+        Active,
+        Focus,
+        FocusWithin,
+        Root,
+        FirstChild,
+        LastChild,
+        OnlyChild,
+        Empty,
+        FirstOfType,
+        LastOfType,
+        OnlyOfType,
+        PlaceholderShown,
+        Required,
+        Optional,
+        ReadOnly,
+        ReadWrite,
+        Target,
+        Indeterminate,
+        Default,
+        Link,
+        Visited,
+        Checked,
+        Disabled,
+        Enabled,
+        Defined,
+        Scope,
+        Host,
+        HostFn,
+        SlottedFn,
+        DirLtr,
+        DirRtl,
+        DirOther,
+        Lang,
+        Has,
+        Not,
+        IsOrWhere,
+        NthChild,
+        NthLastChild,
+        NthOfType,
+        NthLastOfType,
+    };
+    Kind kind = Kind::Unknown;
+    bool nth_valid = false;
+    int nth_a = 0;
+    int nth_b = 0;
+    std::string arg; // lowercased/unquoted argument for :lang(...)
+};
+
+struct HasCacheKey {
+    const Node* node = nullptr;
+    const void* branches_ptr = nullptr;
+    bool operator==(const HasCacheKey& o) const noexcept {
+        return node == o.node && branches_ptr == o.branches_ptr;
+    }
+};
+
+struct HasCacheKeyHash {
+    size_t operator()(const HasCacheKey& k) const noexcept {
+        size_t h = reinterpret_cast<uintptr_t>(k.node);
+        h ^= reinterpret_cast<uintptr_t>(k.branches_ptr) * 11400714819323198485ull;
+        return h ^ (h >> 27);
+    }
+};
+
+// Stack-scoped per-restyle memoization cache for :has(...) selector evaluation
+struct ScopedHasMemo {
+    using Map = std::unordered_map<HasCacheKey, bool, HasCacheKeyHash>;
+    Map cache;
+    Map* prev = nullptr;
+    ScopedHasMemo();
+    ~ScopedHasMemo();
+    ScopedHasMemo(const ScopedHasMemo&) = delete;
+    ScopedHasMemo& operator=(const ScopedHasMemo&) = delete;
+};
+
 struct SimpleSelector {
     std::string tag; // empty or "*" matches any
     std::string id;
     std::vector<std::string> classes;
     std::vector<AttrMatcher> attrs;
     std::vector<std::string> pseudos;
+    // Pre-parsed compact pseudo-class descriptors indexed parallel to `pseudos`
+    std::vector<ParsedPseudo> parsed_pseudos;
     // Pre-parsed nested selector lists indexed parallel to `pseudos` (avoids per-element mutex/parse)
     std::vector<std::shared_ptr<const std::vector<ComplexSelector>>> pseudo_selectors;
     // Pre-parsed :has(...) relative selector branches (empty unless `:has(...)` is present)
@@ -289,6 +370,7 @@ struct SimpleSelector {
     PseudoElement pseudo_element = PseudoElement::None;
     bool has_scope_pseudo = false;
     bool has_nth_of_type = false;
+    bool has_host_pseudo = false;
 };
 
 struct ComplexSelector {

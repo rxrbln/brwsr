@@ -248,6 +248,27 @@ uint64_t TileCache::compute_band_hash(const DisplayList& dl, int tile_index, int
         case DrawOp::BackdropBlur:
             fnv_mix_float(h, cmd.blur);
             break;
+        case DrawOp::Gradient:
+            if (cmd.gradient) {
+                const auto& g = *cmd.gradient;
+                fnv_mix_u32(h, static_cast<uint32_t>(g.kind) | (g.repeating ? 0x10u : 0u) |
+                               (static_cast<uint32_t>(g.stop_count) << 8));
+                fnv_mix_float(h, g.x0);
+                fnv_mix_float(h, g.y0);
+                fnv_mix_float(h, g.x1);
+                fnv_mix_float(h, g.y1);
+                fnv_mix_float(h, g.radii.tl);
+                fnv_mix_float(h, g.radii.tr);
+                fnv_mix_float(h, g.radii.br);
+                fnv_mix_float(h, g.radii.bl);
+                fnv_mix_float(h, g.opacity);
+                const int n = std::clamp(g.stop_count, 0, kMaxGpuGradientStops);
+                for (int i = 0; i < n; ++i) {
+                    fnv_mix_color(h, g.stops[i].color);
+                    fnv_mix_float(h, g.stops[i].position);
+                }
+            }
+            break;
         case DrawOp::Text:
             fnv_mix_float(h, cmd.font_size);
             fnv_mix_u32(h, static_cast<uint32_t>(cmd.font_weight));
@@ -264,19 +285,12 @@ uint64_t TileCache::compute_band_hash(const DisplayList& dl, int tile_index, int
             fnv_mix_float(h, cmd.filter_brightness);
             fnv_mix_float(h, cmd.filter_grayscale);
             if (cmd.image) {
-                fnv_mix_u64(h, static_cast<uint64_t>(reinterpret_cast<uintptr_t>(cmd.image.get())));
+                fnv_mix_u64(h, cmd.image->image_id);
                 fnv_mix_u32(h, static_cast<uint32_t>(cmd.image->width));
                 fnv_mix_u32(h, static_cast<uint32_t>(cmd.image->height));
+                fnv_mix_u32(h, cmd.image->content_version);
                 fnv_mix_u64(h, cmd.image->anim_version);
                 fnv_mix_u32(h, cmd.image->gl_tex_id);
-                fnv_mix_u64(h, cmd.image->rgba.size());
-                if (cmd.image->rgba.size() >= 8) {
-                    uint32_t p0 = 0, pm = 0;
-                    std::memcpy(&p0, cmd.image->rgba.data(), 4);
-                    std::memcpy(&pm, cmd.image->rgba.data() + ((cmd.image->rgba.size() / 2u) & ~size_t(3)), 4);
-                    fnv_mix_u32(h, p0);
-                    fnv_mix_u32(h, pm);
-                }
             }
             break;
         default:

@@ -26,7 +26,9 @@ struct Image {
     int width = 0;
     int height = 0;
     std::vector<uint8_t> rgba; // width * height * 4 straight RGBA8 (byte-order)
-    uint32_t gl_tex_id = 0;    // lazily uploaded GPU texture handle
+    uint32_t gl_tex_id = 0;          // lazily uploaded GPU texture handle (owned; retired by ~Image())
+    uint32_t external_gl_tex_id = 0; // non-owning GPU texture handle (e.g. WebGL FBO color tex; NOT retired by ~Image())
+    bool     external_gl_flip_y = false;
     uint64_t image_id = next_unique_image_id();
     uint32_t content_version = 1;
 
@@ -53,6 +55,8 @@ struct Image {
           height(o.height),
           rgba(o.rgba),
           gl_tex_id(0),
+          external_gl_tex_id(o.external_gl_tex_id),
+          external_gl_flip_y(o.external_gl_flip_y),
           image_id(next_unique_image_id()),
           content_version(o.content_version),
           frames(o.frames),
@@ -73,6 +77,8 @@ struct Image {
         width = o.width;
         height = o.height;
         rgba = o.rgba;
+        external_gl_tex_id = o.external_gl_tex_id;
+        external_gl_flip_y = o.external_gl_flip_y;
         image_id = next_unique_image_id();
         content_version = o.content_version;
         frames = o.frames;
@@ -91,6 +97,8 @@ struct Image {
           height(o.height),
           rgba(std::move(o.rgba)),
           gl_tex_id(o.gl_tex_id),
+          external_gl_tex_id(o.external_gl_tex_id),
+          external_gl_flip_y(o.external_gl_flip_y),
           image_id(o.image_id),
           content_version(o.content_version),
           frames(std::move(o.frames)),
@@ -102,6 +110,8 @@ struct Image {
           gl_tex_version(o.gl_tex_version),
           rgba_frame_slot(o.rgba_frame_slot) {
         o.gl_tex_id = 0;
+        o.external_gl_tex_id = 0;
+        o.external_gl_flip_y = false;
         o.gl_tex_version = 0;
         o.width = 0;
         o.height = 0;
@@ -118,6 +128,8 @@ struct Image {
         height = o.height;
         rgba = std::move(o.rgba);
         gl_tex_id = o.gl_tex_id;
+        external_gl_tex_id = o.external_gl_tex_id;
+        external_gl_flip_y = o.external_gl_flip_y;
         image_id = o.image_id;
         content_version = o.content_version;
         frames = std::move(o.frames);
@@ -129,6 +141,8 @@ struct Image {
         gl_tex_version = o.gl_tex_version;
         rgba_frame_slot = o.rgba_frame_slot;
         o.gl_tex_id = 0;
+        o.external_gl_tex_id = 0;
+        o.external_gl_flip_y = false;
         o.gl_tex_version = 0;
         o.width = 0;
         o.height = 0;

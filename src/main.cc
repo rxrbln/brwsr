@@ -351,6 +351,7 @@ int main(int argc, char** argv) {
 
     std::vector<brwsr::InputEvent> events;
     std::string last_title = browser.window_title();
+    auto prev_frame = std::chrono::steady_clock::now();
     bool wait_next = false;
     bool running = true;
     while (running) {
@@ -373,7 +374,10 @@ int main(int argc, char** argv) {
         }
         if (!running) break;
 
-        if (browser.tick_frame(true, 1.0f / 60.0f)) {
+        auto now_frame = std::chrono::steady_clock::now();
+        float dt_sec = std::clamp(std::chrono::duration<float>(now_frame - prev_frame).count(), 0.001f, 0.1f);
+        prev_frame = now_frame;
+        if (browser.tick_frame(true, dt_sec)) {
             std::string cur_title = browser.window_title();
             if (cur_title != last_title) {
                 win.set_title(cur_title);

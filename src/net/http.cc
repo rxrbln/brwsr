@@ -447,8 +447,24 @@ bool decode_zstd(const uint8_t* src, size_t src_len, std::vector<uint8_t>& out) 
 }
 
 // RFC 9110 §8.4: decode single or comma-separated stacked Content-Encoding tokens in reverse order.
-void decompress_body(std::string_view content_encoding, std::vector<uint8_t>& body) {
-    if (content_encoding.empty() || body.empty()) return;
+bool decompress_single_encoding(std::string_view enc, const uint8_t* src, size_t src_len,
+                                std::vector<uint8_t>& out) {
+    if (enc == "br") {
+        return decompress_brotli(src, src_len, out, compute_max_decompressed_size(src_len));
+    }
+    if (enc == "gzip" || enc == "x-gzip") {
+        return gunzip(src, src_len, out);
+    }
+    if (enc == "deflate") {
+        return inflate_auto(src, src_len, out);
+    }
+    if (enc == "zstd") {
+        return decode_zstd(src, src_len, out);
+    }
+    return false;
+}
+
+std::vector<std::string> parse_content_encodings(std::string_view content_encoding) {
     std::vector<std::string> tokens;
     size_t pos = 0;
     while (pos < content_encoding.size()) {
@@ -458,20 +474,37 @@ void decompress_body(std::string_view content_encoding, std::vector<uint8_t>& bo
         if (!tok.empty() && tok != "identity") tokens.push_back(std::move(tok));
         pos = comma + 1;
     }
+    return tokens;
+}
+
+// Decompress directly from a raw span (e.g. HTTP/1.1 receive buffer) without copying compressed bytes first.
+// Returns true if at least one encoding was applied and wrote into `out`.
+bool decompress_body_from_span(std::string_view content_encoding, const uint8_t* src, size_t src_len,
+                               std::vector<uint8_t>& out) {
+    if (content_encoding.empty() || !src || src_len == 0) return false;
+    auto tokens = parse_content_encodings(content_encoding);
+    if (tokens.empty() || tokens.size() > 4) return false;
+
+    std::vector<uint8_t> cur;
+    auto it = tokens.rbegin();
+    if (!decompress_single_encoding(*it, src, src_len, cur)) return false;
+    ++it;
+    for (; it != tokens.rend(); ++it) {
+        std::vector<uint8_t> next;
+        if (!decompress_single_encoding(*it, cur.data(), cur.size(), next)) break;
+        cur = std::move(next);
+    }
+    out = std::move(cur);
+    return true;
+}
+
+void decompress_body(std::string_view content_encoding, std::vector<uint8_t>& body) {
+    if (content_encoding.empty() || body.empty()) return;
+    auto tokens = parse_content_encodings(content_encoding);
+    if (tokens.empty() || tokens.size() > 4) return;
     for (auto it = tokens.rbegin(); it != tokens.rend(); ++it) {
-        if (tokens.size() > 4) break;
         std::vector<uint8_t> uncomp;
-        bool ok = false;
-        if (*it == "br") {
-            ok = decompress_brotli(body.data(), body.size(), uncomp, compute_max_decompressed_size(body.size()));
-        } else if (*it == "gzip" || *it == "x-gzip") {
-            ok = gunzip(body.data(), body.size(), uncomp);
-        } else if (*it == "deflate") {
-            ok = inflate_auto(body.data(), body.size(), uncomp);
-        } else if (*it == "zstd") {
-            ok = decode_zstd(body.data(), body.size(), uncomp);
-        }
-        if (!ok) break;
+        if (!decompress_single_encoding(*it, body.data(), body.size(), uncomp)) break;
         body = std::move(uncomp);
     }
 }
@@ -777,22 +810,30 @@ void mkdir_p(const std::string& path) {
 
 std::atomic<uint64_t> g_tmp_file_seq{1};
 
-bool atomic_write_file(const std::string& path, const uint8_t* data, size_t len, mode_t mode) {
-    const uint64_t seq = g_tmp_file_seq.fetch_add(1, std::memory_order_relaxed);
-    std::string tmp = path + ".tmp." + std::to_string(static_cast<long>(::getpid())) + "." + std::to_string(seq);
-    int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC, mode);
-    if (fd < 0) return false;
+bool write_all_fd(int fd, const uint8_t* data, size_t len) {
     size_t off = 0;
-    bool ok = true;
     while (off < len) {
         ssize_t w = ::write(fd, data + off, len - off);
         if (w < 0) {
             if (errno == EINTR) continue;
-            ok = false;
-            break;
+            return false;
         }
         off += static_cast<size_t>(w);
     }
+    return true;
+}
+
+bool atomic_write_file_parts(const std::string& path,
+                             const uint8_t* part1, size_t len1,
+                             const uint8_t* part2, size_t len2,
+                             mode_t mode) {
+    const uint64_t seq = g_tmp_file_seq.fetch_add(1, std::memory_order_relaxed);
+    std::string tmp = path + ".tmp." + std::to_string(static_cast<long>(::getpid())) + "." + std::to_string(seq);
+    int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC, mode);
+    if (fd < 0) return false;
+    bool ok = true;
+    if (part1 && len1 > 0) ok = write_all_fd(fd, part1, len1);
+    if (ok && part2 && len2 > 0) ok = write_all_fd(fd, part2, len2);
     if (::close(fd) != 0) ok = false;
     if (!ok) {
         ::unlink(tmp.c_str());
@@ -803,6 +844,10 @@ bool atomic_write_file(const std::string& path, const uint8_t* data, size_t len,
         return false;
     }
     return true;
+}
+
+bool atomic_write_file(const std::string& path, const uint8_t* data, size_t len, mode_t mode) {
+    return atomic_write_file_parts(path, data, len, nullptr, 0, mode);
 }
 
 void prune_disk_cache_dir(const std::string& dir, size_t budget_bytes) {
@@ -918,6 +963,17 @@ size_t estimate_response_bytes(const std::string& key, const HttpResponse& r) {
     return sz;
 }
 
+bool vary_contains_wildcard(std::string_view vary_hdr) {
+    size_t pos = 0;
+    while (pos < vary_hdr.size()) {
+        size_t comma = vary_hdr.find(',', pos);
+        if (comma == std::string_view::npos) comma = vary_hdr.size();
+        if (trim_view(vary_hdr.substr(pos, comma - pos)) == "*") return true;
+        pos = comma + 1;
+    }
+    return false;
+}
+
 void analyze_cache_headers(const HttpResponse& r, int64_t now,
                            bool& out_cacheable, int64_t& out_expires_epoch, bool& out_must_revalidate) {
     const size_t ram_budget = active_memory_profile().http_ram_cache_bytes;
@@ -926,6 +982,12 @@ void analyze_cache_headers(const HttpResponse& r, int64_t now,
     out_expires_epoch = 0;
     out_must_revalidate = false;
     if (!out_cacheable) return;
+
+    // RFC 9111 §4.1: a response with Vary: * MUST NOT be served from cache.
+    if (auto vy = r.headers.find("vary"); vy != r.headers.end() && vary_contains_wildcard(vy->second)) {
+        out_cacheable = false;
+        return;
+    }
 
     bool has_max_age = false;
     auto cc = r.headers.find("cache-control");
@@ -1059,7 +1121,7 @@ H2ExchangeResult h2_perform_stream(H2ConnState& conn,
         cli_settings.type = H2FrameType::Settings;
         cli_settings.payload.resize(18);
         abi::wr_be16(cli_settings.payload.data() + 0,  0x0002u); abi::wr_be32(cli_settings.payload.data() + 2,  0u);
-        abi::wr_be16(cli_settings.payload.data() + 6,  0x0004u); abi::wr_be32(cli_settings.payload.data() + 8,  1048576u);
+        abi::wr_be16(cli_settings.payload.data() + 6,  0x0004u); abi::wr_be32(cli_settings.payload.data() + 8,  2097152u);
         abi::wr_be16(cli_settings.payload.data() + 12, 0x0005u); abi::wr_be32(cli_settings.payload.data() + 14, 65536u);
         auto sf = h2_encode_frame(cli_settings);
         init_wire.insert(init_wire.end(), sf.begin(), sf.end());
@@ -1068,7 +1130,7 @@ H2ExchangeResult h2_perform_stream(H2ConnState& conn,
         cwu.type = H2FrameType::WindowUpdate;
         cwu.stream_id = 0;
         cwu.payload.resize(4);
-        abi::wr_be32(cwu.payload.data(), 1048576u - 65535u);
+        abi::wr_be32(cwu.payload.data(), 4194304u - 65535u);
         auto cwuf = h2_encode_frame(cwu);
         init_wire.insert(init_wire.end(), cwuf.begin(), cwuf.end());
         conn.preface_sent = true;
@@ -1231,7 +1293,7 @@ H2ExchangeResult h2_perform_stream(H2ConnState& conn,
                 if (plen > 0) {
                     conn.pending_window_conn += plen;
                     pending_window_stream += plen;
-                    if (conn.pending_window_conn >= 65536u) {
+                    if (conn.pending_window_conn >= 262144u) {
                         H2Frame wu;
                         wu.type = H2FrameType::WindowUpdate;
                         wu.stream_id = 0;
@@ -1241,7 +1303,7 @@ H2ExchangeResult h2_perform_stream(H2ConnState& conn,
                         if (!write_fn(w0.data(), w0.size())) { saw_goaway = true; break; }
                         conn.pending_window_conn = 0;
                     }
-                    if (pending_window_stream >= 65536u && (f.flags & h2_flags::kEndStream) == 0) {
+                    if (pending_window_stream >= 262144u && (f.flags & h2_flags::kEndStream) == 0) {
                         H2Frame wu;
                         wu.type = H2FrameType::WindowUpdate;
                         wu.stream_id = sid;
@@ -1359,6 +1421,130 @@ struct DnsCache {
 };
 
 DnsCache g_dns_cache;
+
+// Cancelable singleflight DNS resolver backed by a dedicated lightweight ThreadPool
+// (avoids thread-pool starvation deadlock when global_thread_pool() is busy in fetch_batch).
+struct DnsQueryState {
+    std::mutex mu;
+    std::condition_variable cv;
+    bool done = false;
+    bool ok = false;
+    std::vector<DnsCache::CachedAddr> addrs;
+};
+
+struct DnsSingleflight {
+    std::mutex mu;
+    std::unordered_map<std::string, std::shared_ptr<DnsQueryState>> inflight;
+};
+
+DnsSingleflight g_dns_inflight;
+ThreadPool g_dns_pool;
+
+bool resolve_host_cancelable(const std::string& host, const std::string& lhost, bool cacheable_host,
+                             int64_t deadline_ms, const CancelToken& cancel,
+                             std::vector<DnsCache::CachedAddr>& out_addrs, bool& out_from_cache,
+                             std::string& error) {
+    out_from_cache = false;
+    if (cacheable_host && g_dns_cache.lookup(lhost, out_addrs)) {
+        out_from_cache = true;
+        return true;
+    }
+
+    std::shared_ptr<DnsQueryState> st;
+    bool launch_query = false;
+    {
+        std::lock_guard<std::mutex> lk(g_dns_inflight.mu);
+        auto it = g_dns_inflight.inflight.find(lhost);
+        if (it != g_dns_inflight.inflight.end()) {
+            st = it->second;
+        } else {
+            st = std::make_shared<DnsQueryState>();
+            g_dns_inflight.inflight.emplace(lhost, st);
+            launch_query = true;
+        }
+    }
+
+    if (launch_query) {
+        g_dns_pool.start(4);
+        g_dns_pool.submit([host, lhost, cacheable_host, st]() {
+            struct addrinfo hints{}, *res = nullptr;
+            hints.ai_family = AF_UNSPEC;
+            hints.ai_socktype = SOCK_STREAM;
+            int rc = ::getaddrinfo(host.c_str(), nullptr, &hints, &res);
+            std::vector<DnsCache::CachedAddr> resolved;
+            if (rc == 0 && res) {
+                for (struct addrinfo* p = res; p; p = p->ai_next) {
+                    if (p->ai_addrlen > sizeof(struct sockaddr_storage)) continue;
+                    DnsCache::CachedAddr ca;
+                    ca.family = p->ai_family;
+                    ca.socktype = p->ai_socktype;
+                    ca.protocol = p->ai_protocol;
+                    std::memcpy(&ca.addr, p->ai_addr, p->ai_addrlen);
+                    ca.addrlen = p->ai_addrlen;
+                    resolved.push_back(ca);
+                }
+                ::freeaddrinfo(res);
+                if (cacheable_host && !resolved.empty()) {
+                    g_dns_cache.put(lhost, resolved);
+                }
+            }
+            {
+                std::lock_guard<std::mutex> lk(st->mu);
+                st->addrs = std::move(resolved);
+                st->ok = !st->addrs.empty();
+                st->done = true;
+            }
+            {
+                std::lock_guard<std::mutex> lk(g_dns_inflight.mu);
+                auto it = g_dns_inflight.inflight.find(lhost);
+                if (it != g_dns_inflight.inflight.end() && it->second == st) {
+                    g_dns_inflight.inflight.erase(it);
+                }
+            }
+            st->cv.notify_all();
+        });
+    }
+
+    std::unique_lock<std::mutex> lk(st->mu);
+    while (!st->done) {
+        if (cancel.is_cancelled()) {
+            error = "TCP connect cancelled";
+            return false;
+        }
+        const int64_t rem = deadline_ms - monotonic_ms();
+        if (rem <= 0) {
+            error = "DNS resolution timed out for " + host;
+            return false;
+        }
+        const int64_t slice = std::min<int64_t>(rem, 25);
+        st->cv.wait_for(lk, std::chrono::milliseconds(slice), [&]() { return st->done; });
+    }
+    if (!st->ok || st->addrs.empty()) {
+        error = "DNS resolution failed for " + host;
+        return false;
+    }
+    out_addrs = st->addrs;
+    return true;
+}
+
+// RFC 8305 §4: Interleave IPv6 and IPv4 addresses (preferred family first, alternating families).
+std::vector<DnsCache::CachedAddr> interleave_happy_eyeballs(const std::vector<DnsCache::CachedAddr>& in) {
+    std::vector<DnsCache::CachedAddr> v6, v4, other;
+    for (const auto& a : in) {
+        if (a.family == AF_INET6) v6.push_back(a);
+        else if (a.family == AF_INET) v4.push_back(a);
+        else other.push_back(a);
+    }
+    std::vector<DnsCache::CachedAddr> out;
+    out.reserve(in.size());
+    const size_t pairs = std::max(v6.size(), v4.size());
+    for (size_t i = 0; i < pairs; ++i) {
+        if (i < v6.size()) out.push_back(v6[i]);
+        if (i < v4.size()) out.push_back(v4[i]);
+    }
+    for (const auto& o : other) out.push_back(o);
+    return out;
+}
 #endif
 
 int connect_tcp(const std::string& host, uint16_t port, std::string& error,
@@ -1390,6 +1576,7 @@ int connect_tcp(const std::string& host, uint16_t port, std::string& error,
     }
     return fd;
 #else
+    const int64_t deadline_ms = monotonic_ms() + (timeout_ms > 0 ? timeout_ms : 5000);
     std::vector<DnsCache::CachedAddr> addrs;
     bool from_dns_cache = false;
     const std::string lhost = ascii_lower(host);
@@ -1423,100 +1610,125 @@ int connect_tcp(const std::string& host, uint16_t port, std::string& error,
 
     const bool cacheable_host = addrs.empty() && lhost != "localhost";
     if (addrs.empty()) {
-        if (cacheable_host && g_dns_cache.lookup(lhost, addrs)) {
-            from_dns_cache = true;
-        } else {
-            struct addrinfo hints{}, *res = nullptr;
-            hints.ai_family = AF_UNSPEC;
-            hints.ai_socktype = SOCK_STREAM;
-            std::string port_s = std::to_string(port);
-            int rc = ::getaddrinfo(host.c_str(), port_s.c_str(), &hints, &res);
-            if (rc != 0 || !res) {
-                error = "DNS resolution failed for " + host;
-                return -1;
-            }
-            for (struct addrinfo* p = res; p; p = p->ai_next) {
-                if (p->ai_addrlen > sizeof(struct sockaddr_storage)) continue;
-                DnsCache::CachedAddr ca;
-                ca.family = p->ai_family;
-                ca.socktype = p->ai_socktype;
-                ca.protocol = p->ai_protocol;
-                std::memcpy(&ca.addr, p->ai_addr, p->ai_addrlen);
-                ca.addrlen = p->ai_addrlen;
-                addrs.push_back(ca);
-            }
-            ::freeaddrinfo(res);
-            if (cacheable_host && !addrs.empty()) {
-                g_dns_cache.put(lhost, addrs);
-            }
-        }
-    }
-
-    const int64_t deadline_ms = monotonic_ms() + (timeout_ms > 0 ? timeout_ms : 5000);
-    int fd = -1;
-    for (size_t idx = 0; idx < addrs.size(); ++idx) {
-        if (cancel.is_cancelled()) {
-            error = "TCP connect cancelled";
+        if (!resolve_host_cancelable(host, lhost, cacheable_host, deadline_ms, cancel,
+                                     addrs, from_dns_cache, error)) {
             return -1;
         }
-        int rem_ms = static_cast<int>(deadline_ms - monotonic_ms());
-        if (rem_ms <= 0) break;
-        int attempt_ms = (idx + 1 < addrs.size()) ? std::min(rem_ms, 2000) : rem_ms;
+    }
 
-        DnsCache::CachedAddr ca = addrs[idx];
-        if (ca.family == AF_INET) {
-            reinterpret_cast<struct sockaddr_in*>(&ca.addr)->sin_port = htons(port);
-        } else if (ca.family == AF_INET6) {
-            reinterpret_cast<struct sockaddr_in6*>(&ca.addr)->sin6_port = htons(port);
-        }
+    // RFC 8305 Happy Eyeballs: interleave IPv6/IPv4 and race non-blocking connect()
+    // sockets in a single poll() loop with 250 ms stagger delay.
+    std::vector<DnsCache::CachedAddr> ordered = interleave_happy_eyeballs(addrs);
+    constexpr int64_t kHappyEyeballsDelayMs = 250;
 
-        fd = ::socket(ca.family, ca.socktype, ca.protocol);
-        if (fd < 0) continue;
+    std::vector<int> active_fds;
+    active_fds.reserve(std::min<size_t>(ordered.size(), 8u));
+    size_t next_idx = 0;
+    int64_t next_launch_ms = monotonic_ms();
+    int winner = -1;
 
-        set_sock_timeout_ms(fd, timeout_ms);
-
-        int flags = ::fcntl(fd, F_GETFL, 0);
-        if (flags >= 0) ::fcntl(fd, F_SETFL, flags | O_NONBLOCK);
-        int cr = ::connect(fd, reinterpret_cast<const struct sockaddr*>(&ca.addr), ca.addrlen);
-        bool connected = (cr == 0);
-        if (!connected && errno == EINPROGRESS) {
-            const int64_t att_deadline = monotonic_ms() + attempt_ms;
-            for (;;) {
-                if (cancel.is_cancelled()) break;
-                int64_t rem = att_deadline - monotonic_ms();
-                if (rem <= 0) break;
-                int slice = static_cast<int>(std::min<int64_t>(rem, 50));
-                struct pollfd pfd{fd, POLLOUT, 0};
-                int pr = ::poll(&pfd, 1, slice);
-                if (pr > 0) {
-                    if (pfd.revents & (POLLOUT | POLLERR | POLLHUP)) {
-                        int so_err = 0;
-                        socklen_t sl = sizeof(so_err);
-                        if (::getsockopt(fd, SOL_SOCKET, SO_ERROR, &so_err, &sl) == 0 && so_err == 0) {
-                            connected = true;
-                        }
-                    }
-                    break;
-                }
-                if (pr < 0 && errno != EINTR) break;
+    auto launch_next = [&]() {
+        while (next_idx < ordered.size()) {
+            DnsCache::CachedAddr ca = ordered[next_idx++];
+            if (ca.family == AF_INET) {
+                reinterpret_cast<struct sockaddr_in*>(&ca.addr)->sin_port = htons(port);
+            } else if (ca.family == AF_INET6) {
+                reinterpret_cast<struct sockaddr_in6*>(&ca.addr)->sin6_port = htons(port);
             }
+
+            int s = ::socket(ca.family, ca.socktype, ca.protocol);
+            if (s < 0) continue;
+
+            set_sock_timeout_ms(s, timeout_ms);
+            int flags = ::fcntl(s, F_GETFL, 0);
+            if (flags >= 0 && (flags & O_NONBLOCK) == 0) {
+                ::fcntl(s, F_SETFL, flags | O_NONBLOCK);
+            }
+
+            int cr = ::connect(s, reinterpret_cast<const struct sockaddr*>(&ca.addr), ca.addrlen);
+            if (cr == 0) {
+                winner = s;
+                return;
+            }
+            if (errno == EINPROGRESS) {
+                active_fds.push_back(s);
+                next_launch_ms = monotonic_ms() + kHappyEyeballsDelayMs;
+                return;
+            }
+            // Immediate failure (e.g. ENETUNREACH on IPv6-less host): immediately try next address!
+            ::close(s);
         }
-        if (flags >= 0) ::fcntl(fd, F_SETFL, flags);
-        if (connected) {
-            set_tcp_nodelay(fd);
+    };
+
+    while (winner < 0 && !cancel.is_cancelled()) {
+        const int64_t now = monotonic_ms();
+        if (now >= deadline_ms) break;
+
+        if (next_idx < ordered.size() && (active_fds.empty() || now >= next_launch_ms)) {
+            launch_next();
+            if (winner >= 0) break;
+        }
+
+        if (active_fds.empty()) {
+            if (next_idx >= ordered.size()) break;
+            continue;
+        }
+
+        const int64_t now2 = monotonic_ms();
+        int64_t rem = deadline_ms - now2;
+        if (rem <= 0) break;
+        int64_t wait_ms = std::min<int64_t>(rem, 50);
+        if (next_idx < ordered.size() && next_launch_ms > now2) {
+            wait_ms = std::min<int64_t>(wait_ms, next_launch_ms - now2);
+        }
+        if (wait_ms < 1) wait_ms = 1;
+
+        std::vector<struct pollfd> pfds(active_fds.size());
+        for (size_t i = 0; i < active_fds.size(); ++i) {
+            pfds[i].fd = active_fds[i];
+            pfds[i].events = POLLOUT;
+            pfds[i].revents = 0;
+        }
+
+        int pr = ::poll(pfds.data(), pfds.size(), static_cast<int>(wait_ms));
+        if (pr < 0) {
+            if (errno == EINTR) continue;
             break;
         }
-        ::close(fd);
-        fd = -1;
+        if (pr > 0) {
+            for (size_t i = 0; i < active_fds.size(); ++i) {
+                if ((pfds[i].revents & (POLLOUT | POLLERR | POLLHUP)) == 0) continue;
+                int so_err = 0;
+                socklen_t sl = sizeof(so_err);
+                if (::getsockopt(active_fds[i], SOL_SOCKET, SO_ERROR, &so_err, &sl) == 0 && so_err == 0) {
+                    winner = active_fds[i];
+                    active_fds[i] = -1;
+                    break;
+                }
+                ::close(active_fds[i]);
+                active_fds[i] = -1;
+            }
+            if (winner >= 0) break;
+            active_fds.erase(std::remove(active_fds.begin(), active_fds.end(), -1), active_fds.end());
+        }
     }
 
-    if (fd < 0) {
-        if (from_dns_cache) g_dns_cache.invalidate(lhost);
-        error = cancel.is_cancelled()
-                    ? "TCP connect cancelled"
-                    : ("TCP connect failed to " + host + ":" + std::to_string(port));
+    // Immediately close all losing / in-flight sockets
+    for (int s : active_fds) {
+        if (s >= 0) ::close(s);
     }
-    return fd;
+
+    if (winner >= 0) {
+        // Leave connected HTTP socket permanently O_NONBLOCK (zero per-chunk fcntl() syscalls!).
+        set_tcp_nodelay(winner);
+        return winner;
+    }
+
+    if (from_dns_cache) g_dns_cache.invalidate(lhost);
+    error = cancel.is_cancelled()
+                ? "TCP connect cancelled"
+                : ("TCP connect failed to " + host + ":" + std::to_string(port));
+    return -1;
 #endif
 }
 
@@ -1552,7 +1764,7 @@ ssize_t sock_read_cancelable(int fd, TlsStream* tls, uint8_t* buf, size_t len,
         int pr = ::poll(&pfd, 1, slice);
         if (pr > 0) {
             ssize_t r = ::recv(fd, buf, len, 0);
-            if (r < 0 && errno == EINTR) continue;
+            if (r < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) continue;
             return r;
         }
         if (pr < 0 && errno != EINTR) return -1;
@@ -1592,7 +1804,7 @@ ssize_t sock_write_cancelable(int fd, TlsStream* tls, const uint8_t* buf, size_t
         int pr = ::poll(&pfd, 1, slice);
         if (pr > 0) {
             ssize_t w = ::send(fd, buf, len, 0);
-            if (w < 0 && errno == EINTR) continue;
+            if (w < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) continue;
             return w;
         }
         if (pr < 0 && errno != EINTR) return -1;
@@ -1643,6 +1855,7 @@ struct HttpClient::ConnPool {
     std::unordered_map<std::string, std::vector<std::shared_ptr<H2Session>>> h2_sessions;
     std::unordered_set<std::string> connecting_h2_origins;
     std::unordered_map<std::string, int64_t> non_h2_origins;
+    int64_t last_h2_sweep_ms = 0;
     std::mutex mu;
     std::condition_variable conn_cv;
 #endif
@@ -1745,6 +1958,34 @@ struct HttpClient::ConnPool {
     }
 
 #ifndef BRWSR_KRNL
+    // Periodically sweep dead H2Session entries across ALL origins so closed sessions
+    // don't linger in h2_sessions for origins that are never revisited.
+    void sweep_dead_h2_locked(int64_t now, std::vector<std::shared_ptr<H2Session>>& dead_out) {
+        if (now - last_h2_sweep_ms < 5000) return;
+        last_h2_sweep_ms = now;
+        for (auto it = h2_sessions.begin(); it != h2_sessions.end(); ) {
+            auto& vec = it->second;
+            for (size_t i = 0; i < vec.size(); ) {
+                if (!vec[i] || !vec[i]->is_usable()) {
+                    if (vec[i]) dead_out.push_back(std::move(vec[i]));
+                    vec.erase(vec.begin() + static_cast<ptrdiff_t>(i));
+                } else {
+                    ++i;
+                }
+            }
+            if (vec.empty()) it = h2_sessions.erase(it);
+            else ++it;
+        }
+        for (auto it = non_h2_origins.begin(); it != non_h2_origins.end(); ) {
+            if (now >= it->second) it = non_h2_origins.erase(it);
+            else ++it;
+        }
+        for (auto it = failed_origins.begin(); it != failed_origins.end(); ) {
+            if (now >= it->second) it = failed_origins.erase(it);
+            else ++it;
+        }
+    }
+
     // Look up a live, non-saturated multiplexed H2Session for `origin`.
     // Coalesces concurrent initial TLS+H2 handshakes to the same HTTPS origin so sibling
     // threads immediately multiplex onto the single newly-established H2Session!
@@ -1752,48 +1993,61 @@ struct HttpClient::ConnPool {
                                                   const CancelToken& cancel,
                                                   bool& out_is_leader) {
         out_is_leader = false;
-        std::unique_lock<std::mutex> lk(mu);
-        const int64_t wait_deadline = monotonic_ms() + 2500;
+        std::vector<std::shared_ptr<H2Session>> dead_sessions;
+        std::shared_ptr<H2Session> result;
+        {
+            std::unique_lock<std::mutex> lk(mu);
+            const int64_t wait_deadline = monotonic_ms() + 2500;
+            sweep_dead_h2_locked(monotonic_ms(), dead_sessions);
 
-        for (;;) {
-            // Prune dead sessions & pick one with available stream capacity
-            auto sit = h2_sessions.find(origin);
-            if (sit != h2_sessions.end()) {
-                auto& vec = sit->second;
-                for (size_t i = 0; i < vec.size(); ) {
-                    if (!vec[i] || !vec[i]->is_usable()) {
-                        vec.erase(vec.begin() + static_cast<ptrdiff_t>(i));
-                    } else {
-                        ++i;
+            for (;;) {
+                // Prune dead sessions & pick one with available stream capacity
+                auto sit = h2_sessions.find(origin);
+                if (sit != h2_sessions.end()) {
+                    auto& vec = sit->second;
+                    for (size_t i = 0; i < vec.size(); ) {
+                        if (!vec[i] || !vec[i]->is_usable()) {
+                            if (vec[i]) dead_sessions.push_back(std::move(vec[i]));
+                            vec.erase(vec.begin() + static_cast<ptrdiff_t>(i));
+                        } else {
+                            ++i;
+                        }
                     }
+                    for (auto& s : vec) {
+                        if (s->has_capacity()) {
+                            result = s;
+                            break;
+                        }
+                    }
+                    if (vec.empty()) h2_sessions.erase(sit);
+                    if (result) break;
                 }
-                for (auto& s : vec) {
-                    if (s->has_capacity()) return s;
+
+                // If this origin was recently observed as HTTP/1.1-only, don't serialize connects
+                auto nh = non_h2_origins.find(origin);
+                if (nh != non_h2_origins.end()) {
+                    if (monotonic_ms() < nh->second) break;
+                    non_h2_origins.erase(nh);
                 }
-                if (vec.empty()) h2_sessions.erase(sit);
-            }
 
-            // If this origin was recently observed as HTTP/1.1-only, don't serialize connects
-            auto nh = non_h2_origins.find(origin);
-            if (nh != non_h2_origins.end()) {
-                if (monotonic_ms() < nh->second) return nullptr;
-                non_h2_origins.erase(nh);
-            }
+                // If another thread is already performing TLS+ALPN handshake for this origin, wait briefly
+                if (connecting_h2_origins.count(origin) == 0) {
+                    connecting_h2_origins.insert(origin);
+                    out_is_leader = true;
+                    break;
+                }
 
-            // If another thread is already performing TLS+ALPN handshake for this origin, wait briefly
-            if (connecting_h2_origins.count(origin) == 0) {
-                connecting_h2_origins.insert(origin);
-                out_is_leader = true;
-                return nullptr;
+                if (cancel.is_cancelled() || monotonic_ms() >= wait_deadline) {
+                    break;
+                }
+                conn_cv.wait_for(lk, std::chrono::milliseconds(50), [&]() {
+                    return connecting_h2_origins.count(origin) == 0 || cancel.is_cancelled();
+                });
             }
-
-            if (cancel.is_cancelled() || monotonic_ms() >= wait_deadline) {
-                return nullptr;
-            }
-            conn_cv.wait_for(lk, std::chrono::milliseconds(50), [&]() {
-                return connecting_h2_origins.count(origin) == 0 || cancel.is_cancelled();
-            });
         }
+        // Release dead_sessions outside `mu` so H2Session destructors never run under the pool lock.
+        dead_sessions.clear();
+        return result;
     }
 
     void register_h2_session(const std::string& origin, std::shared_ptr<H2Session> sess) {
@@ -1822,9 +2076,15 @@ struct HttpClient::ConnPool {
     bool acquire(const std::string& origin, int& out_fd, std::unique_ptr<TlsStream>& out_tls,
                  std::unique_ptr<H2ConnState>& out_h2) {
 #ifndef BRWSR_KRNL
+        std::vector<std::shared_ptr<H2Session>> dead_sessions;
+        bool found = false;
+        {
         std::lock_guard<std::mutex> lk(mu);
 #endif
         const int64_t now = monotonic_ms();
+#ifndef BRWSR_KRNL
+        sweep_dead_h2_locked(now, dead_sessions);
+#endif
         for (size_t i = 0; i < conns.size();) {
             if ((now - conns[i].last_used_ms) > kIdleTtlMs || conns[i].fd < 0) {
                 close_entry(conns[i]);
@@ -1863,9 +2123,20 @@ struct HttpClient::ConnPool {
             out_tls = std::move(e.tls);
             out_h2 = std::move(e.h2);
             e.fd = -1;
+#ifndef BRWSR_KRNL
+            found = true;
+            break;
+#else
             return true;
+#endif
         }
+#ifndef BRWSR_KRNL
+        }
+        dead_sessions.clear();
+        return found;
+#else
         return false;
+#endif
     }
 
     void release(const std::string& origin, int fd, std::unique_ptr<TlsStream> tls,
@@ -2037,6 +2308,84 @@ void HttpClient::cache_put_locked(const std::string& key, CacheEntry entry) {
     }
 }
 
+void HttpClient::set_h3_probe_enabled(bool enabled) {
+#ifndef BRWSR_KRNL
+    _enable_h3_probe.store(enabled, std::memory_order_release);
+#else
+    _enable_h3_probe = enabled;
+#endif
+}
+
+bool HttpClient::h3_probe_enabled() const {
+#ifndef BRWSR_KRNL
+    return _enable_h3_probe.load(std::memory_order_acquire);
+#else
+    return _enable_h3_probe;
+#endif
+}
+
+std::vector<std::pair<std::string, std::string>> HttpClient::capture_vary_headers(
+    const Url& url, bool xhr, const HttpResponse& resp) {
+    std::vector<std::pair<std::string, std::string>> out;
+    auto vy = resp.headers.find("vary");
+    if (vy == resp.headers.end() || vy->second.empty()) return out;
+
+    std::string_view val = vy->second;
+    size_t pos = 0;
+    while (pos < val.size()) {
+        size_t comma = val.find(',', pos);
+        if (comma == std::string_view::npos) comma = val.size();
+        std::string tok = ascii_lower(trim_view(val.substr(pos, comma - pos)));
+        pos = comma + 1;
+        if (tok.empty() || tok == "*") continue;
+
+        std::string cur;
+        if (tok == "accept-encoding") {
+            cur = "gzip, deflate, zstd, br";
+        } else if (tok == "accept") {
+            cur = xhr
+                ? "application/json, text/plain, */*"
+                : "text/html,application/xhtml+xml,text/css,image/avif,image/webp,image/jxl,image/png,image/jpeg,image/gif,image/svg+xml,*/*;q=0.8";
+        } else if (tok == "accept-language") {
+            cur = "en-US,en;q=0.9";
+        } else if (tok == "user-agent") {
+            cur = _user_agent;
+        } else if (tok == "origin") {
+            cur = "";
+        } else if (tok == "cookie") {
+            cur = build_cookie_header(url, false, true, !xhr);
+        }
+        out.emplace_back(std::move(tok), std::move(cur));
+    }
+    return out;
+}
+
+bool HttpClient::cache_entry_matches_vary(const Url& url, bool xhr, const CacheEntry& entry) {
+    if (!entry.response) return false;
+    auto vy = entry.response->headers.find("vary");
+    if (vy == entry.response->headers.end() || vy->second.empty()) return true;
+    if (vary_contains_wildcard(vy->second)) return false;
+
+    auto current = capture_vary_headers(url, xhr, *entry.response);
+    for (const auto& cur_kv : current) {
+        bool found_stored = false;
+        for (const auto& st_kv : entry.vary_headers) {
+            if (st_kv.first == cur_kv.first) {
+                found_stored = true;
+                if (st_kv.second != cur_kv.second) return false;
+                break;
+            }
+        }
+        if (!found_stored) {
+            // Disk-loaded entry without stored value for cookie/origin: require mismatch if non-empty
+            if ((cur_kv.first == "cookie" || cur_kv.first == "origin") && !cur_kv.second.empty()) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
 bool HttpClient::load_disk_cache(const std::string& cache_dir, const std::string& key, CacheEntry& out) const {
 #ifndef BRWSR_KRNL
     if (cache_dir.empty()) return false;
@@ -2084,6 +2433,9 @@ bool HttpClient::load_disk_cache(const std::string& cache_dir, const std::string
         }
         resp->headers[std::move(hk)] = std::move(hv);
     }
+    if (auto vy = resp->headers.find("vary"); vy != resp->headers.end() && vary_contains_wildcard(vy->second)) {
+        return false;
+    }
     if (!read_be64(buf.data(), buf.size(), pos, body_len) || body_len > buf.size() - pos) {
         return false;
     }
@@ -2103,7 +2455,88 @@ bool HttpClient::load_disk_cache(const std::string& cache_dir, const std::string
 #endif
 }
 
-void HttpClient::save_disk_cache(const std::string& cache_dir, const std::string& key, const CacheEntry& entry) const {
+#ifndef BRWSR_KRNL
+void HttpClient::disk_writer_loop() {
+    for (;;) {
+        DiskWriteJob job;
+        {
+            std::unique_lock<std::mutex> lk(_disk_mu);
+            _disk_cv.wait(lk, [this]() { return _disk_stop || !_disk_queue.empty(); });
+            if (_disk_stop && _disk_queue.empty()) {
+                _disk_writing = false;
+                _disk_cv.notify_all();
+                return;
+            }
+            job = std::move(_disk_queue.front());
+            _disk_queue.pop_front();
+            const size_t jbytes = job.response ? job.response->body.size() : 0;
+            _disk_queued_bytes = (_disk_queued_bytes >= jbytes) ? (_disk_queued_bytes - jbytes) : 0;
+            _disk_writing = true;
+        }
+
+        if (!job.cache_dir.empty() && job.response) {
+            const HttpResponse& r = *job.response;
+            const size_t disk_budget = active_memory_profile().http_disk_cache_bytes;
+            const size_t max_single = std::min<size_t>(8u << 20, std::max<size_t>(1u << 20, disk_budget / 4u));
+            if (r.ok() && r.body.size() < max_single) {
+                static constexpr const char* kPersistHeaders[] = {
+                    "etag", "last-modified", "cache-control", "content-type", "expires", "date", "vary", "alt-svc"
+                };
+                std::vector<std::pair<std::string, std::string>> hdrs;
+                for (const char* hk : kPersistHeaders) {
+                    auto it = r.headers.find(hk);
+                    if (it != r.headers.end()) hdrs.emplace_back(it->first, it->second);
+                }
+
+                // Serialize ONLY the metadata header (~128-512 bytes) and write r.body directly
+                // via two-part atomic write WITHOUT copying r.body into a second buffer!
+                std::vector<uint8_t> hdr_buf;
+                hdr_buf.reserve(256);
+                hdr_buf.insert(hdr_buf.end(), {'B', 'H', 'C', '1'});
+                append_be32(hdr_buf, static_cast<uint32_t>(r.status));
+                append_be64(hdr_buf, static_cast<uint64_t>(job.stored_epoch));
+                append_be64(hdr_buf, static_cast<uint64_t>(job.expires_epoch));
+                hdr_buf.push_back(job.must_revalidate ? 1u : 0u);
+                append_lstr(hdr_buf, r.final_url.str());
+                append_lstr(hdr_buf, r.content_type);
+                append_be32(hdr_buf, static_cast<uint32_t>(hdrs.size()));
+                for (const auto& kv : hdrs) {
+                    append_lstr(hdr_buf, kv.first);
+                    append_lstr(hdr_buf, kv.second);
+                }
+                append_be64(hdr_buf, static_cast<uint64_t>(r.body.size()));
+
+                std::string fpath = job.cache_dir + "/" + sha256_hex(job.key) + ".cache";
+                if (atomic_write_file_parts(fpath, hdr_buf.data(), hdr_buf.size(),
+                                            r.body.empty() ? nullptr : r.body.data(), r.body.size(), 0600)) {
+                    const uint64_t total_sz = hdr_buf.size() + r.body.size();
+                    const uint64_t written = _disk_written_since_prune.fetch_add(total_sz, std::memory_order_relaxed) + total_sz;
+                    const uint64_t prune_step = std::max<uint64_t>(1u << 20, disk_budget / 8u);
+                    if (written >= prune_step) {
+                        _disk_written_since_prune.store(0, std::memory_order_relaxed);
+                        prune_disk_cache_dir(job.cache_dir, disk_budget);
+                    }
+                }
+            }
+        }
+
+        {
+            std::lock_guard<std::mutex> lk(_disk_mu);
+            _disk_writing = false;
+            if (_disk_queue.empty()) _disk_cv.notify_all();
+        }
+    }
+}
+#endif
+
+void HttpClient::flush_disk_cache() {
+#ifndef BRWSR_KRNL
+    std::unique_lock<std::mutex> lk(_disk_mu);
+    _disk_cv.wait(lk, [this]() { return _disk_queue.empty() && !_disk_writing; });
+#endif
+}
+
+void HttpClient::save_disk_cache(const std::string& cache_dir, const std::string& key, const CacheEntry& entry) {
 #ifndef BRWSR_KRNL
     if (cache_dir.empty() || !entry.response) return;
     const HttpResponse& r = *entry.response;
@@ -2111,41 +2544,22 @@ void HttpClient::save_disk_cache(const std::string& cache_dir, const std::string
     const size_t max_single = std::min<size_t>(8u << 20, std::max<size_t>(1u << 20, disk_budget / 4u));
     if (!r.ok() || r.body.size() >= max_single) return;
 
-    static constexpr const char* kPersistHeaders[] = {
-        "etag", "last-modified", "cache-control", "content-type", "expires", "date", "vary", "alt-svc"
-    };
-    std::vector<std::pair<std::string, std::string>> hdrs;
-    for (const char* hk : kPersistHeaders) {
-        auto it = r.headers.find(hk);
-        if (it != r.headers.end()) hdrs.emplace_back(it->first, it->second);
-    }
-
-    std::vector<uint8_t> buf;
-    buf.reserve(128 + r.body.size());
-    buf.insert(buf.end(), {'B', 'H', 'C', '1'});
-    append_be32(buf, static_cast<uint32_t>(r.status));
-    append_be64(buf, static_cast<uint64_t>(entry.stored_epoch));
-    append_be64(buf, static_cast<uint64_t>(entry.expires_epoch));
-    buf.push_back(entry.must_revalidate ? 1u : 0u);
-    append_lstr(buf, r.final_url.str());
-    append_lstr(buf, r.content_type);
-    append_be32(buf, static_cast<uint32_t>(hdrs.size()));
-    for (const auto& kv : hdrs) {
-        append_lstr(buf, kv.first);
-        append_lstr(buf, kv.second);
-    }
-    append_be64(buf, static_cast<uint64_t>(r.body.size()));
-    buf.insert(buf.end(), r.body.begin(), r.body.end());
-
-    std::string fpath = cache_dir + "/" + sha256_hex(key) + ".cache";
-    if (atomic_write_file(fpath, buf.data(), buf.size(), 0600)) {
-        const uint64_t written = _disk_written_since_prune.fetch_add(buf.size(), std::memory_order_relaxed) + buf.size();
-        const uint64_t prune_step = std::max<uint64_t>(1u << 20, disk_budget / 8u);
-        if (written >= prune_step) {
-            _disk_written_since_prune.store(0, std::memory_order_relaxed);
-            prune_disk_cache_dir(cache_dir, disk_budget);
+    {
+        std::lock_guard<std::mutex> lk(_disk_mu);
+        if (_disk_stop) return;
+        // Bound pending disk-write backlog so bursts never grow RAM unboundedly
+        if (_disk_queue.size() >= 128u || _disk_queued_bytes + r.body.size() > (64u << 20)) {
+            return;
         }
+        if (!_disk_writer.joinable()) {
+            _disk_writer = std::thread([this]() { disk_writer_loop(); });
+        }
+        _disk_queued_bytes += r.body.size();
+        _disk_queue.push_back(DiskWriteJob{
+            cache_dir, key, entry.response, entry.stored_epoch, entry.expires_epoch, entry.must_revalidate
+        });
     }
+    _disk_cv.notify_one();
 #else
     (void)cache_dir;
     (void)key;
@@ -2200,6 +2614,7 @@ HttpClient::HttpClient() : _pool(std::make_unique<ConnPool>()) {}
 HttpClient::~HttpClient() {
 #ifndef BRWSR_KRNL
     _async_cancel_gen.fetch_add(1, std::memory_order_acq_rel);
+    _download_cancel_gen.fetch_add(1, std::memory_order_acq_rel);
     {
         std::lock_guard<std::mutex> lk(_async_mu);
         _async_stop = true;
@@ -2210,6 +2625,14 @@ HttpClient::~HttpClient() {
         if (th.joinable()) th.join();
     }
     _async_workers.clear();
+
+    // Drain and cleanly join the background disk-cache writer thread.
+    {
+        std::lock_guard<std::mutex> lk(_disk_mu);
+        _disk_stop = true;
+    }
+    _disk_cv.notify_all();
+    if (_disk_writer.joinable()) _disk_writer.join();
 #endif
     flush_cookies(true);
     _pool.reset();
@@ -2236,9 +2659,8 @@ void HttpClient::clear_cache() {
 #ifndef BRWSR_KRNL
 void HttpClient::ensure_async_workers_locked() {
     if (!_async_workers.empty()) return;
-    size_t n = active_memory_profile().worker_threads;
-    if (n < 2) n = 2;
-    if (n > 4) n = 4;
+    const unsigned hw = std::thread::hardware_concurrency();
+    const size_t n = std::clamp<size_t>(hw > 0 ? static_cast<size_t>(hw) : 4u, 4u, 8u);
     _async_workers.reserve(n);
     for (size_t i = 0; i < n; ++i) {
         _async_workers.emplace_back([this]() { async_worker_loop(); });
@@ -2255,15 +2677,31 @@ void HttpClient::async_worker_loop() {
             job = std::move(_async_queue.front());
             _async_queue.pop_front();
         }
-        CancelToken tok{&_async_cancel_gen, job.cancel_gen};
-        HttpResponse resp;
+        const std::atomic<uint64_t>& gen_atom =
+            (job.group == AsyncCancelGroup::Download) ? _download_cancel_gen : _async_cancel_gen;
+        CancelToken tok{&gen_atom, job.cancel_gen};
+        std::shared_ptr<const HttpResponse> sp;
         if (!tok.is_cancelled()) {
-            resp = send(job.req, job.max_redirects, tok);
+            std::string meth = job.req.method.empty() ? std::string("GET") : job.req.method;
+            for (char& c : meth) if (c >= 'a' && c <= 'z') c = static_cast<char>(c - ('a' - 'A'));
+            if (meth == "GET" && job.req.headers.empty() && job.req.body.empty()) {
+                sp = fetch_shared(job.req.url, job.max_redirects, job.req.xhr, tok);
+            } else {
+                sp = std::make_shared<HttpResponse>(send(job.req, job.max_redirects, tok));
+            }
         }
         {
             std::lock_guard<std::mutex> lk(_async_mu);
             if (!_async_stop && !tok.is_cancelled()) {
-                _async_done.push_back(CompletedFetch{job.id, std::move(job.req), std::move(resp)});
+                CompletedFetch cf;
+                cf.id = job.id;
+                cf.request = std::move(job.req);
+                cf.shared_response = sp;
+                if (!job.shared_only && sp) {
+                    cf.response = *sp;
+                }
+                cf.group = job.group;
+                _async_done.push_back(std::move(cf));
             }
         }
         _async_inflight.fetch_sub(1, std::memory_order_release);
@@ -2271,32 +2709,62 @@ void HttpClient::async_worker_loop() {
 }
 #endif
 
-uint64_t HttpClient::enqueue_async(const HttpRequest& req, int max_redirects) {
+uint64_t HttpClient::enqueue_async(const HttpRequest& req, int max_redirects,
+                                   AsyncCancelGroup group, bool shared_only) {
 #ifndef BRWSR_KRNL
     const uint64_t id = _next_async_id.fetch_add(1, std::memory_order_relaxed);
-    const uint64_t gen = _async_cancel_gen.load(std::memory_order_acquire);
+    const uint64_t gen = (group == AsyncCancelGroup::Download)
+                             ? _download_cancel_gen.load(std::memory_order_acquire)
+                             : _async_cancel_gen.load(std::memory_order_acquire);
     _async_inflight.fetch_add(1, std::memory_order_acq_rel);
     {
         std::lock_guard<std::mutex> lk(_async_mu);
         ensure_async_workers_locked();
-        _async_queue.push_back(PendingAsync{id, gen, req, max_redirects});
+        _async_queue.push_back(PendingAsync{id, gen, req, max_redirects, group, shared_only});
     }
     _async_cv.notify_one();
     return id;
 #else
     const uint64_t id = _next_async_id++;
-    HttpResponse resp = send(req, max_redirects);
-    _async_done.push_back(CompletedFetch{id, req, std::move(resp)});
+    std::string meth = req.method.empty() ? std::string("GET") : req.method;
+    for (char& c : meth) if (c >= 'a' && c <= 'z') c = static_cast<char>(c - ('a' - 'A'));
+    std::shared_ptr<const HttpResponse> sp =
+        (meth == "GET" && req.headers.empty() && req.body.empty())
+            ? fetch_shared(req.url, max_redirects, req.xhr)
+            : std::make_shared<HttpResponse>(send(req, max_redirects));
+    CompletedFetch cf;
+    cf.id = id;
+    cf.request = req;
+    cf.shared_response = sp;
+    if (!shared_only && sp) cf.response = *sp;
+    cf.group = group;
+    _async_done.push_back(std::move(cf));
     return id;
 #endif
 }
 
-uint64_t HttpClient::fetch_async(const Url& url, int max_redirects, bool xhr) {
+uint64_t HttpClient::fetch_async(const Url& url, int max_redirects, bool xhr, AsyncCancelGroup group) {
     HttpRequest req;
     req.url = url;
     req.method = "GET";
     req.xhr = xhr;
-    return enqueue_async(req, max_redirects);
+    return enqueue_async(req, max_redirects, group, false);
+}
+
+uint64_t HttpClient::fetch_async_shared(const Url& url, int max_redirects, bool xhr, AsyncCancelGroup group) {
+    HttpRequest req;
+    req.url = url;
+    req.method = "GET";
+    req.xhr = xhr;
+    return enqueue_async(req, max_redirects, group, true);
+}
+
+uint64_t HttpClient::fetch_download_async(const Url& url, int max_redirects) {
+    HttpRequest req;
+    req.url = url;
+    req.method = "GET";
+    req.xhr = false;
+    return enqueue_async(req, max_redirects, AsyncCancelGroup::Download, false);
 }
 
 size_t HttpClient::poll_completed(std::vector<CompletedFetch>& out) {
@@ -2323,16 +2791,68 @@ bool HttpClient::has_pending_async() const {
 
 void HttpClient::cancel_pending_async() {
 #ifndef BRWSR_KRNL
-    // Increment async cancel generation so all in-flight worker sockets abort within <=50 ms!
+    // Increment Navigation cancel generation ONLY (never cancels background Download jobs!).
     _async_cancel_gen.fetch_add(1, std::memory_order_acq_rel);
     std::lock_guard<std::mutex> lk(_async_mu);
-    const size_t dropped = _async_queue.size();
-    _async_queue.clear();
-    _async_done.clear();
+    size_t dropped = 0;
+    std::deque<PendingAsync> keep;
+    while (!_async_queue.empty()) {
+        PendingAsync item = std::move(_async_queue.front());
+        _async_queue.pop_front();
+        if (item.group == AsyncCancelGroup::Navigation) ++dropped;
+        else keep.push_back(std::move(item));
+    }
+    _async_queue = std::move(keep);
+    _async_done.erase(
+        std::remove_if(_async_done.begin(), _async_done.end(),
+                       [](const CompletedFetch& cf) { return cf.group == AsyncCancelGroup::Navigation; }),
+        _async_done.end());
     if (dropped > 0) _async_inflight.fetch_sub(dropped, std::memory_order_acq_rel);
 #else
-    _async_queue.clear();
-    _async_done.clear();
+    std::deque<PendingAsync> keep;
+    while (!_async_queue.empty()) {
+        PendingAsync item = std::move(_async_queue.front());
+        _async_queue.pop_front();
+        if (item.group != AsyncCancelGroup::Navigation) keep.push_back(std::move(item));
+    }
+    _async_queue = std::move(keep);
+    _async_done.erase(
+        std::remove_if(_async_done.begin(), _async_done.end(),
+                       [](const CompletedFetch& cf) { return cf.group == AsyncCancelGroup::Navigation; }),
+        _async_done.end());
+#endif
+}
+
+void HttpClient::cancel_pending_downloads() {
+#ifndef BRWSR_KRNL
+    _download_cancel_gen.fetch_add(1, std::memory_order_acq_rel);
+    std::lock_guard<std::mutex> lk(_async_mu);
+    size_t dropped = 0;
+    std::deque<PendingAsync> keep;
+    while (!_async_queue.empty()) {
+        PendingAsync item = std::move(_async_queue.front());
+        _async_queue.pop_front();
+        if (item.group == AsyncCancelGroup::Download) ++dropped;
+        else keep.push_back(std::move(item));
+    }
+    _async_queue = std::move(keep);
+    _async_done.erase(
+        std::remove_if(_async_done.begin(), _async_done.end(),
+                       [](const CompletedFetch& cf) { return cf.group == AsyncCancelGroup::Download; }),
+        _async_done.end());
+    if (dropped > 0) _async_inflight.fetch_sub(dropped, std::memory_order_acq_rel);
+#else
+    std::deque<PendingAsync> keep;
+    while (!_async_queue.empty()) {
+        PendingAsync item = std::move(_async_queue.front());
+        _async_queue.pop_front();
+        if (item.group != AsyncCancelGroup::Download) keep.push_back(std::move(item));
+    }
+    _async_queue = std::move(keep);
+    _async_done.erase(
+        std::remove_if(_async_done.begin(), _async_done.end(),
+                       [](const CompletedFetch& cf) { return cf.group == AsyncCancelGroup::Download; }),
+        _async_done.end());
 #endif
 }
 
@@ -2356,131 +2876,216 @@ std::shared_ptr<const HttpResponse> HttpClient::fetch_shared(const Url& url, int
     const std::string key = xhr ? ("xhr:" + url.str()) : url.str();
     const bool is_http = (url.scheme == "http" || url.scheme == "https");
 
-    CacheEntry cached;
-    bool has_cached = false;
-    std::string cdir;
-    {
+    for (int sf_attempt = 0; sf_attempt < 2; ++sf_attempt) {
+        CacheEntry cached;
+        bool has_cached = false;
+        std::string cdir;
+        {
 #ifndef BRWSR_KRNL
-        std::lock_guard<std::mutex> lk(_cache_mu);
+            std::lock_guard<std::mutex> lk(_cache_mu);
 #endif
-        cdir = _cache_dir;
-        auto it = _cache.find(key);
-        if (it != _cache.end() && it->second.response) {
-            lru_touch(_cache_lru, it->second.lru_it);
-            cached = it->second;
-            has_cached = true;
+            cdir = _cache_dir;
+            auto it = _cache.find(key);
+            if (it != _cache.end() && it->second.response) {
+                lru_touch(_cache_lru, it->second.lru_it);
+                cached = it->second;
+                has_cached = true;
+            }
         }
-    }
 
-    // Load from disk cache WITHOUT holding _cache_mu!
-    if (!has_cached && is_http && !cdir.empty()) {
-        CacheEntry disk_entry;
-        if (load_disk_cache(cdir, key, disk_entry) && disk_entry.response) {
+        // Load from disk cache WITHOUT holding _cache_mu!
+        if (!has_cached && is_http && !cdir.empty()) {
+            CacheEntry disk_entry;
+            if (load_disk_cache(cdir, key, disk_entry) && disk_entry.response) {
+                {
+#ifndef BRWSR_KRNL
+                    std::lock_guard<std::mutex> lk(_cache_mu);
+#endif
+                    cache_put_locked(key, disk_entry);
+                }
+                cached = std::move(disk_entry);
+                has_cached = true;
+            }
+        }
+
+        if (has_cached && cached.response && !cache_entry_matches_vary(url, xhr, cached)) {
+            has_cached = false;
+            cached = CacheEntry{};
+        }
+
+        const int64_t now = current_epoch_sec();
+        if (has_cached && cached.response) {
+            const bool fresh = !cached.must_revalidate &&
+                               (cached.expires_epoch == 0 || (cached.expires_epoch > 0 && now < cached.expires_epoch));
+            if (fresh) return cached.response;
+        }
+
+#ifndef BRWSR_KRNL
+        // In-flight singleflight deduplication for concurrent identical HTTP/HTTPS GET requests:
+        // sibling callers share ONE wire fetch and receive the same shared_ptr<const HttpResponse>!
+        std::shared_ptr<InflightFetch> my_inflight;
+        if (is_http) {
+            std::shared_ptr<InflightFetch> existing;
             {
-#ifndef BRWSR_KRNL
-                std::lock_guard<std::mutex> lk(_cache_mu);
-#endif
-                cache_put_locked(key, disk_entry);
+                std::lock_guard<std::mutex> lk(_inflight_mu);
+                auto it = _inflight_fetches.find(key);
+                if (it != _inflight_fetches.end()) {
+                    existing = it->second;
+                } else {
+                    my_inflight = std::make_shared<InflightFetch>();
+                    _inflight_fetches.emplace(key, my_inflight);
+                }
             }
-            cached = std::move(disk_entry);
-            has_cached = true;
-        }
-    }
-
-    const int64_t now = current_epoch_sec();
-    if (has_cached && cached.response) {
-        const bool fresh = !cached.must_revalidate &&
-                           (cached.expires_epoch == 0 || (cached.expires_epoch > 0 && now < cached.expires_epoch));
-        if (fresh) return cached.response;
-
-        std::vector<std::pair<std::string, std::string>> cond_hdrs;
-        if (auto et = cached.response->headers.find("etag"); et != cached.response->headers.end() && !et->second.empty()) {
-            cond_hdrs.emplace_back("If-None-Match", et->second);
-        }
-        if (auto lm = cached.response->headers.find("last-modified"); lm != cached.response->headers.end() && !lm->second.empty()) {
-            cond_hdrs.emplace_back("If-Modified-Since", lm->second);
-        }
-        if (is_http && !cond_hdrs.empty()) {
-            HttpResponse reval = fetch_uncached(url, max_redirects, xhr, "GET", &cond_hdrs, {}, true, true, eff_cancel);
-            if (reval.status == 304 && reval.error.empty()) {
-                auto merged = std::make_shared<HttpResponse>(*cached.response);
-                for (const auto& kv : reval.headers) {
-                    merged->headers[kv.first] = kv.second;
-                }
-                if (auto ct = merged->headers.find("content-type"); ct != merged->headers.end() && !ct->second.empty()) {
-                    merged->content_type = ct->second;
-                }
-                const int64_t now2 = current_epoch_sec();
-                bool cacheable = false;
-                int64_t exp_ep = 0;
-                bool must_reval = false;
-                analyze_cache_headers(*merged, now2, cacheable, exp_ep, must_reval);
-                if (cacheable) {
-                    CacheEntry refreshed;
-                    refreshed.response = merged;
-                    refreshed.stored_epoch = now2;
-                    refreshed.expires_epoch = exp_ep;
-                    refreshed.must_revalidate = must_reval;
-                    {
-#ifndef BRWSR_KRNL
-                        std::lock_guard<std::mutex> lk(_cache_mu);
-#endif
-                        cache_put_locked(key, refreshed);
+            if (existing) {
+                std::unique_lock<std::mutex> lk(existing->mu);
+                while (!existing->done) {
+                    if (eff_cancel.is_cancelled()) {
+                        auto r = std::make_shared<HttpResponse>();
+                        r->final_url = url;
+                        r->error = "HTTP request cancelled";
+                        return r;
                     }
-                    // Write disk cache WITHOUT holding _cache_mu!
-                    if (!cdir.empty()) save_disk_cache(cdir, key, refreshed);
+                    existing->cv.wait_for(lk, std::chrono::milliseconds(25), [&]() { return existing->done; });
                 }
-                return merged;
-            }
-            auto reval_sp = std::make_shared<HttpResponse>(std::move(reval));
-            if (url.scheme != "about") {
-                const int64_t now2 = current_epoch_sec();
-                bool cacheable = false;
-                int64_t exp_ep = 0;
-                bool must_reval = false;
-                analyze_cache_headers(*reval_sp, now2, cacheable, exp_ep, must_reval);
-                if (cacheable) {
-                    CacheEntry entry;
-                    entry.response = reval_sp;
-                    entry.stored_epoch = now2;
-                    entry.expires_epoch = exp_ep;
-                    entry.must_revalidate = must_reval;
-                    {
-#ifndef BRWSR_KRNL
-                        std::lock_guard<std::mutex> lk(_cache_mu);
-#endif
-                        cache_put_locked(key, entry);
-                    }
-                    if (!cdir.empty()) save_disk_cache(cdir, key, entry);
+                if (!existing->cancelled && existing->response) {
+                    return existing->response;
                 }
+                // Leader was cancelled while we were NOT cancelled: retry as new leader.
+                if (sf_attempt == 0 && !eff_cancel.is_cancelled()) continue;
             }
-            return reval_sp;
         }
+
+        struct InflightGuard {
+            HttpClient* self = nullptr;
+            std::string key;
+            std::shared_ptr<InflightFetch> inf;
+            std::shared_ptr<const HttpResponse> result;
+            bool cancelled = false;
+            ~InflightGuard() {
+                if (!inf) return;
+                {
+                    std::lock_guard<std::mutex> lk(inf->mu);
+                    inf->response = result;
+                    inf->cancelled = cancelled;
+                    inf->done = true;
+                }
+                {
+                    std::lock_guard<std::mutex> lk(self->_inflight_mu);
+                    auto it = self->_inflight_fetches.find(key);
+                    if (it != self->_inflight_fetches.end() && it->second == inf) {
+                        self->_inflight_fetches.erase(it);
+                    }
+                }
+                inf->cv.notify_all();
+            }
+        } sf_guard{this, key, my_inflight, nullptr, false};
+#endif
+
+        auto store_and_return = [&](std::shared_ptr<const HttpResponse> resp_sp) -> std::shared_ptr<const HttpResponse> {
+#ifndef BRWSR_KRNL
+            sf_guard.result = resp_sp;
+            sf_guard.cancelled = eff_cancel.is_cancelled();
+#endif
+            return resp_sp;
+        };
+
+        if (has_cached && cached.response) {
+            std::vector<std::pair<std::string, std::string>> cond_hdrs;
+            if (auto et = cached.response->headers.find("etag"); et != cached.response->headers.end() && !et->second.empty()) {
+                cond_hdrs.emplace_back("If-None-Match", et->second);
+            }
+            if (auto lm = cached.response->headers.find("last-modified"); lm != cached.response->headers.end() && !lm->second.empty()) {
+                cond_hdrs.emplace_back("If-Modified-Since", lm->second);
+            }
+            if (is_http && !cond_hdrs.empty()) {
+                HttpResponse reval = fetch_uncached(url, max_redirects, xhr, "GET", &cond_hdrs, {}, true, true, eff_cancel);
+                if (reval.status == 304 && reval.error.empty()) {
+                    auto merged = std::make_shared<HttpResponse>(*cached.response);
+                    for (const auto& kv : reval.headers) {
+                        merged->headers[kv.first] = kv.second;
+                    }
+                    if (auto ct = merged->headers.find("content-type"); ct != merged->headers.end() && !ct->second.empty()) {
+                        merged->content_type = ct->second;
+                    }
+                    const int64_t now2 = current_epoch_sec();
+                    bool cacheable = false;
+                    int64_t exp_ep = 0;
+                    bool must_reval = false;
+                    analyze_cache_headers(*merged, now2, cacheable, exp_ep, must_reval);
+                    if (cacheable) {
+                        CacheEntry refreshed;
+                        refreshed.response = merged;
+                        refreshed.stored_epoch = now2;
+                        refreshed.expires_epoch = exp_ep;
+                        refreshed.must_revalidate = must_reval;
+                        refreshed.vary_headers = capture_vary_headers(url, xhr, *merged);
+                        {
+#ifndef BRWSR_KRNL
+                            std::lock_guard<std::mutex> lk(_cache_mu);
+#endif
+                            cache_put_locked(key, refreshed);
+                        }
+                        if (!cdir.empty()) save_disk_cache(cdir, key, refreshed);
+                    }
+                    return store_and_return(merged);
+                }
+                auto reval_sp = std::make_shared<HttpResponse>(std::move(reval));
+                if (url.scheme != "about") {
+                    const int64_t now2 = current_epoch_sec();
+                    bool cacheable = false;
+                    int64_t exp_ep = 0;
+                    bool must_reval = false;
+                    analyze_cache_headers(*reval_sp, now2, cacheable, exp_ep, must_reval);
+                    if (cacheable) {
+                        CacheEntry entry;
+                        entry.response = reval_sp;
+                        entry.stored_epoch = now2;
+                        entry.expires_epoch = exp_ep;
+                        entry.must_revalidate = must_reval;
+                        entry.vary_headers = capture_vary_headers(url, xhr, *reval_sp);
+                        {
+#ifndef BRWSR_KRNL
+                            std::lock_guard<std::mutex> lk(_cache_mu);
+#endif
+                            cache_put_locked(key, entry);
+                        }
+                        if (!cdir.empty()) save_disk_cache(cdir, key, entry);
+                    }
+                }
+                return store_and_return(reval_sp);
+            }
+        }
+
+        auto sp = std::make_shared<HttpResponse>(fetch_uncached(url, max_redirects, xhr, "GET", nullptr, {}, true, true, eff_cancel));
+        if (url.scheme != "about") {
+            const int64_t now2 = current_epoch_sec();
+            bool cacheable = false;
+            int64_t exp_ep = 0;
+            bool must_reval = false;
+            analyze_cache_headers(*sp, now2, cacheable, exp_ep, must_reval);
+            if (cacheable) {
+                CacheEntry entry;
+                entry.response = sp;
+                entry.stored_epoch = now2;
+                entry.expires_epoch = exp_ep;
+                entry.must_revalidate = must_reval;
+                entry.vary_headers = capture_vary_headers(url, xhr, *sp);
+                {
+#ifndef BRWSR_KRNL
+                    std::lock_guard<std::mutex> lk(_cache_mu);
+#endif
+                    cache_put_locked(key, entry);
+                }
+                if (is_http && !cdir.empty()) save_disk_cache(cdir, key, entry);
+            }
+        }
+        return store_and_return(sp);
     }
 
-    auto sp = std::make_shared<HttpResponse>(fetch_uncached(url, max_redirects, xhr, "GET", nullptr, {}, true, true, eff_cancel));
-    if (url.scheme != "about") {
-        const int64_t now2 = current_epoch_sec();
-        bool cacheable = false;
-        int64_t exp_ep = 0;
-        bool must_reval = false;
-        analyze_cache_headers(*sp, now2, cacheable, exp_ep, must_reval);
-        if (cacheable) {
-            CacheEntry entry;
-            entry.response = sp;
-            entry.stored_epoch = now2;
-            entry.expires_epoch = exp_ep;
-            entry.must_revalidate = must_reval;
-            {
-#ifndef BRWSR_KRNL
-                std::lock_guard<std::mutex> lk(_cache_mu);
-#endif
-                cache_put_locked(key, entry);
-            }
-            if (is_http && !cdir.empty()) save_disk_cache(cdir, key, entry);
-        }
-    }
-    return sp;
+    auto r = std::make_shared<HttpResponse>();
+    r->final_url = url;
+    r->error = "HTTP request cancelled";
+    return r;
 }
 
 HttpResponse HttpClient::fetch(std::string_view url_str, int max_redirects, CancelToken cancel) {
@@ -2677,13 +3282,15 @@ HttpResponse HttpClient::fetch_uncached(const Url& url, int max_redirects, bool 
     return r;
 }
 
-std::unordered_map<std::string, HttpResponse> HttpClient::fetch_batch(const std::vector<Url>& urls,
-                                                                      int max_concurrency,
-                                                                      bool xhr,
-                                                                      CancelToken cancel) {
+std::unordered_map<std::string, std::shared_ptr<const HttpResponse>> HttpClient::fetch_batch_shared(
+    const std::vector<Url>& urls,
+    int max_concurrent,
+    CancelToken cancel,
+    int max_total_ms,
+    bool xhr) {
     const CancelToken eff_cancel = effective_cancel(cancel);
-    std::unordered_map<std::string, HttpResponse> out;
-    std::vector<std::pair<std::string, std::shared_ptr<const HttpResponse>>> hits;
+    std::unordered_map<std::string, std::shared_ptr<const HttpResponse>> out;
+    std::vector<std::pair<std::string, std::pair<Url, CacheEntry>>> candidates;
     std::vector<Url> todo;
     const int64_t now = current_epoch_sec();
     {
@@ -2693,39 +3300,44 @@ std::unordered_map<std::string, HttpResponse> HttpClient::fetch_batch(const std:
         for (const auto& u : urls) {
             if (!u.valid) continue;
             std::string key = u.str();
-            std::string ckey = xhr ? ("xhr:" + key) : key;
             if (out.find(key) != out.end()) continue;
+            std::string ckey = xhr ? ("xhr:" + key) : key;
             auto cit = _cache.find(ckey);
             if (cit != _cache.end() && cit->second.response) {
                 const bool fresh = !cit->second.must_revalidate &&
                                    (cit->second.expires_epoch == 0 || (cit->second.expires_epoch > 0 && now < cit->second.expires_epoch));
                 if (fresh) {
                     lru_touch(_cache_lru, cit->second.lru_it);
-                    out.emplace(key, HttpResponse{});
-                    hits.emplace_back(std::move(key), cit->second.response);
+                    out.emplace(key, nullptr);
+                    candidates.emplace_back(std::move(key), std::make_pair(u, cit->second));
                     continue;
                 }
             }
-            out.emplace(key, HttpResponse{});
+            out.emplace(key, nullptr);
             todo.push_back(u);
         }
     }
-    for (auto& h : hits) {
-        if (h.second) out[h.first] = *h.second;
+    for (auto& cand : candidates) {
+        if (cache_entry_matches_vary(cand.second.first, xhr, cand.second.second)) {
+            out[cand.first] = std::move(cand.second.second.response);
+        } else {
+            todo.push_back(std::move(cand.second.first));
+        }
     }
     if (todo.empty() || eff_cancel.is_cancelled()) return out;
 
-    const int64_t batch_deadline_ms = monotonic_ms() + 8000;
+    const int64_t batch_deadline_ms = (max_total_ms > 0) ? (monotonic_ms() + max_total_ms) : 0;
 #ifndef BRWSR_KRNL
-    const size_t nthreads = static_cast<size_t>(std::min(std::max(1, max_concurrency), static_cast<int>(todo.size())));
+    const size_t nthreads = static_cast<size_t>(std::min(std::max(1, max_concurrent), static_cast<int>(todo.size())));
     if (nthreads > 1) {
-        std::vector<HttpResponse> results(todo.size());
+        std::vector<std::shared_ptr<const HttpResponse>> results(todo.size());
         global_thread_pool().parallel_for(todo.size(), [&](size_t i) {
             if (eff_cancel.is_cancelled()) return;
             const int64_t now_ms = monotonic_ms();
-            if (now_ms >= batch_deadline_ms) return;
-            ScopedRequestDeadline dg(std::min(now_ms + 7000, batch_deadline_ms));
-            results[i] = fetch(todo[i], 6, xhr, eff_cancel);
+            if (batch_deadline_ms > 0 && now_ms >= batch_deadline_ms) return;
+            const int64_t req_dl = (batch_deadline_ms > 0) ? std::min(now_ms + 7000, batch_deadline_ms) : (now_ms + 7000);
+            ScopedRequestDeadline dg(req_dl);
+            results[i] = fetch_shared(todo[i], 6, xhr, eff_cancel);
         }, nthreads);
         for (size_t i = 0; i < todo.size(); ++i) {
             out[todo[i].str()] = std::move(results[i]);
@@ -2733,15 +3345,28 @@ std::unordered_map<std::string, HttpResponse> HttpClient::fetch_batch(const std:
         return out;
     }
 #else
-    (void)max_concurrency;
+    (void)max_concurrent;
 #endif
     for (const auto& u : todo) {
         if (eff_cancel.is_cancelled()) break;
         const int64_t now_ms = monotonic_ms();
-        if (now_ms >= batch_deadline_ms) break;
-        ScopedRequestDeadline dg(std::min(now_ms + 7000, batch_deadline_ms));
-        HttpResponse r = fetch(u, 6, xhr, eff_cancel);
-        out[u.str()] = std::move(r);
+        if (batch_deadline_ms > 0 && now_ms >= batch_deadline_ms) break;
+        const int64_t req_dl = (batch_deadline_ms > 0) ? std::min(now_ms + 7000, batch_deadline_ms) : (now_ms + 7000);
+        ScopedRequestDeadline dg(req_dl);
+        out[u.str()] = fetch_shared(u, 6, xhr, eff_cancel);
+    }
+    return out;
+}
+
+std::unordered_map<std::string, HttpResponse> HttpClient::fetch_batch(const std::vector<Url>& urls,
+                                                                      int max_concurrency,
+                                                                      bool xhr,
+                                                                      CancelToken cancel) {
+    auto shared_map = fetch_batch_shared(urls, max_concurrency, cancel, 8000, xhr);
+    std::unordered_map<std::string, HttpResponse> out;
+    out.reserve(shared_map.size());
+    for (const auto& kv : shared_map) {
+        out.emplace(kv.first, kv.second ? *kv.second : HttpResponse{});
     }
     return out;
 }
@@ -3363,10 +3988,11 @@ HttpResponse HttpClient::fetch_http(const Url& url, int redirects_left, bool xhr
                     }
                 } lead_guard{_pool.get(), origin_key, &settled};
 
-                // Optional HTTP/3 (QUIC UDP) probe if Alt-Svc advertised h3 for this HTTPS origin
-                // and it is not in back-off (fast 350 ms timeout + automatic fallback to H2/H1).
+                // Explicit opt-in experimental HTTP/3 (QUIC UDP) probe: disabled by default so
+                // Alt-Svc origins never suffer a 350 ms probe stall before falling back to H2/H1.
                 AltSvcEndpoint alt_ep;
-                if (get_alt_svc_h3(url, alt_ep) && !_pool->is_h3_backed_off(origin_key) &&
+                if (_enable_h3_probe.load(std::memory_order_acquire) &&
+                    get_alt_svc_h3(url, alt_ep) && !_pool->is_h3_backed_off(origin_key) &&
                     !ConnPool::is_local_host(url.host)) {
                     const std::string h3_host = alt_ep.host.empty() ? url.host : alt_ep.host;
                     const uint16_t h3_port = alt_ep.port ? alt_ep.port : port;
@@ -3809,19 +4435,28 @@ HttpResponse HttpClient::fetch_http(const Url& url, int redirects_left, bool xhr
     else if (!is_chunked_resp && has_content_len && static_cast<uint64_t>(body_len) > expected_content_len)
         body_len = static_cast<size_t>(expected_content_len);
 
-    std::vector<uint8_t> decoded;
-    if (is_chunked_resp) {
-        decode_chunked(body_ptr, body_len, decoded);
-    } else {
-        decoded.assign(body_ptr, body_ptr + body_len);
-    }
-
     auto ce = r.headers.find("content-encoding");
-    if (ce != r.headers.end()) {
-        decompress_body(ce->second, decoded);
-    }
+    const bool has_ce = (ce != r.headers.end() && !ce->second.empty() && body_len > 0);
 
-    r.body = std::move(decoded);
+    if (is_chunked_resp) {
+        std::vector<uint8_t> decoded;
+        decode_chunked(body_ptr, body_len, decoded);
+        // Release raw wire buffer before decompressing to avoid 3x peak RAM.
+        std::vector<uint8_t>().swap(raw);
+        if (has_ce) {
+            decompress_body(ce->second, decoded);
+        }
+        r.body = std::move(decoded);
+    } else if (has_ce) {
+        // Decompress directly from raw.data() + hdr_end + 4 (no intermediate compressed copy: 2x peak RAM).
+        std::vector<uint8_t> decoded;
+        if (!decompress_body_from_span(ce->second, body_ptr, body_len, decoded)) {
+            decoded.assign(body_ptr, body_ptr + body_len);
+        }
+        r.body = std::move(decoded);
+    } else {
+        r.body.assign(body_ptr, body_ptr + body_len);
+    }
     return r;
 }
 
@@ -3996,41 +4631,43 @@ HttpStreamResult HttpClient::fetch_stream_http(const Url& url, int redirects_lef
     };
 
 #ifndef BRWSR_KRNL
-    // 1. Streaming over Multiplexed HTTP/2 Session (zero body buffering!)
+    // 1. Streaming over Multiplexed HTTP/2 Session (zero body buffering + GOAWAY/EOF retry!)
     if (use_tls && _pool) {
-        bool is_leader = false;
-        auto sess = _pool->acquire_h2_or_lead(origin_key, cancel, is_leader);
-        if (!sess && is_leader) {
-            bool settled = false;
-            struct Guard {
-                ConnPool* p; std::string k; bool* s;
-                ~Guard() { if (!*s && p) p->mark_non_h2_and_finish_lead(k, true, false); }
-            } g{_pool.get(), origin_key, &settled};
+        for (int h2_try = 0; h2_try < 2; ++h2_try) {
+            bool is_leader = false;
+            auto sess = _pool->acquire_h2_or_lead(origin_key, cancel, is_leader);
+            if (!sess && is_leader) {
+                bool settled = false;
+                struct Guard {
+                    ConnPool* p; std::string k; bool* s;
+                    ~Guard() { if (!*s && p) p->mark_non_h2_and_finish_lead(k, true, false); }
+                } g{_pool.get(), origin_key, &settled};
 
-            int cfd = connect_tcp(url.host, port, sr.error, 5000, cancel);
-            if (cfd < 0) return sr;
-            auto ctls = std::make_unique<TlsStream>();
-            if (!ctls->connect(cfd, url.host, sr.error, true, port, cancel, 4500)) {
-                ctls->close();
-                ::close(cfd);
-                return sr;
-            }
-            _pool->mark_succeeded(origin_key);
-            if (ctls->negotiated_alpn() == "h2") {
-                sess = H2Session::create(cfd, std::move(ctls));
-                if (sess) {
-                    _pool->register_h2_session(origin_key, sess);
-                    settled = true;
-                } else {
+                int cfd = connect_tcp(url.host, port, sr.error, 5000, cancel);
+                if (cfd < 0) return sr;
+                auto ctls = std::make_unique<TlsStream>();
+                if (!ctls->connect(cfd, url.host, sr.error, true, port, cancel, 4500)) {
+                    ctls->close();
                     ::close(cfd);
+                    return sr;
                 }
-            } else {
-                _pool->mark_non_h2_and_finish_lead(origin_key, true, true);
-                settled = true;
-                _pool->release(origin_key, cfd, std::move(ctls));
+                _pool->mark_succeeded(origin_key);
+                if (ctls->negotiated_alpn() == "h2") {
+                    sess = H2Session::create(cfd, std::move(ctls));
+                    if (sess) {
+                        _pool->register_h2_session(origin_key, sess);
+                        settled = true;
+                    } else {
+                        ::close(cfd);
+                    }
+                } else {
+                    _pool->mark_non_h2_and_finish_lead(origin_key, true, true);
+                    settled = true;
+                    _pool->release(origin_key, cfd, std::move(ctls));
+                }
             }
-        }
-        if (sess) {
+            if (!sess) break;
+
             H2HeaderList h2hdrs;
             h2hdrs.emplace_back(":method", meth);
             h2hdrs.emplace_back(":scheme", "https");
@@ -4057,9 +4694,18 @@ HttpStreamResult HttpClient::fetch_stream_http(const Url& url, int redirects_lef
                 if (!ch.empty()) h2hdrs.emplace_back("cookie", std::move(ch));
             }
 
+            sr.status = 0;
+            sr.headers.clear();
+            sr.content_type.clear();
+            sr.content_length = -1;
+            sr.bytes_received = 0;
+            sr.error.clear();
+            sr.aborted = false;
+
             bool is_redirect = false;
             std::string redir_loc;
             bool user_aborted = false;
+            bool headers_received = false;
             uint64_t streamed_bytes = 0;
 
             H2ExchangeResult h2res = sess->request(
@@ -4067,6 +4713,7 @@ HttpStreamResult HttpClient::fetch_stream_http(const Url& url, int redirects_lef
                 reinterpret_cast<const uint8_t*>(req_body.data()), req_body.size(),
                 cancel, idle_timeout_ms, 0,
                 [&](int status, const H2HeaderList& hdrs) -> bool {
+                    headers_received = true;
                     sr.status = status;
                     for (const auto& kv : hdrs) {
                         std::string k = ascii_lower(kv.first);
@@ -4111,6 +4758,10 @@ HttpStreamResult HttpClient::fetch_stream_http(const Url& url, int redirects_lef
 
             if (is_redirect) {
                 return follow_stream_redirect(sr.status, redir_loc);
+            }
+            if (h2res.retryable && idempotent && !headers_received && streamed_bytes == 0 &&
+                !user_aborted && h2_try == 0 && !cancel.is_cancelled()) {
+                continue;
             }
             sr.bytes_received = streamed_bytes;
             sr.aborted = user_aborted || h2res.aborted;

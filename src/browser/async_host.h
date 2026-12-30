@@ -55,6 +55,11 @@ struct FrameSnapshot {
     std::shared_ptr<const std::vector<DrawCmd>> overlay_cmds;
     std::shared_ptr<const std::vector<BookmarkEntry>> bookmarks;
     std::shared_ptr<const std::vector<HistoryEntry>> recent_history;
+    std::shared_ptr<const std::vector<ScrollableRegion>> scrollable_regions;
+    bool  restore_view = false;
+    float view_scroll_x = 0.0f;
+    float view_scroll_y = 0.0f;
+    float view_zoom = 1.0f;
 };
 
 // Decouples interactive OS input, 120 FPS smooth scrolling/pinch-zoom, top chrome & URL bar

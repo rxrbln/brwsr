@@ -29,12 +29,52 @@ enum class DrawOp : uint8_t {
     BorderRect,
     ShadowRect,
     BackdropBlur,
+    Gradient,
     Text,
     Image,
     PushClip,
     PopClip,
     PushTransform,
     PopTransform,
+};
+
+// Independent 4-corner radii in CSS pixel order: top-left, top-right, bottom-right, bottom-left.
+struct CornerRadii {
+    float tl = 0.0f;
+    float tr = 0.0f;
+    float br = 0.0f;
+    float bl = 0.0f;
+
+    static constexpr CornerRadii zero() { return {0.0f, 0.0f, 0.0f, 0.0f}; }
+    static constexpr CornerRadii uniform(float r) { return {r, r, r, r}; }
+    constexpr bool any() const { return tl > 0.0f || tr > 0.0f || br > 0.0f || bl > 0.0f; }
+};
+
+static constexpr int kMaxGpuGradientStops = 16;
+
+struct GpuGradientStop {
+    Color color;
+    float position = 0.0f; // normalized stop position (typically 0..1)
+};
+
+enum class GpuGradientKind : uint8_t {
+    Linear = 0,
+    Radial = 1,
+    Conic  = 2,
+};
+
+struct GpuGradientParams {
+    GpuGradientKind kind = GpuGradientKind::Linear;
+    bool            repeating = false;
+    // Rect-local pixel coordinates (origin at top-left of destination rect):
+    //   Linear: (x0, y0) -> (x1, y1) gradient line
+    //   Radial: center (x0, y0), ellipse radii (x1, y1)
+    //   Conic:  center (x0, y0), x1 = start angle in radians (0 = 12 o'clock, clockwise)
+    float           x0 = 0.0f, y0 = 0.0f, x1 = 0.0f, y1 = 0.0f;
+    int             stop_count = 0;
+    GpuGradientStop stops[kMaxGpuGradientStops]{};
+    CornerRadii     radii{};
+    float           opacity = 1.0f;
 };
 
 enum class ClipShape : uint8_t {
@@ -85,6 +125,9 @@ struct DrawCmd {
 
     // Optional geometric clip shape for PushClip (circle, ellipse, polygon)
     std::shared_ptr<const ClipGeo> clip_geo;
+
+    // Optional analytical gradient payload for DrawOp::Gradient
+    std::shared_ptr<const GpuGradientParams> gradient;
 
     // 2D affine transform [a, b, c, d, tx, ty] for PushTransform:
     // maps (x, y) -> (a*x + c*y + tx, b*x + d*y + ty) in document coordinates.

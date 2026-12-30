@@ -308,6 +308,55 @@ std::shared_ptr<Image> rasterize_gradient_cached(const CssGradient& grad, float 
     return gimg;
 }
 
+std::shared_ptr<GpuGradientParams> build_gpu_gradient_params(const CssGradient& grad,
+                                                             float box_w, float box_h,
+                                                             float radius, float opacity) {
+    auto gp = std::make_shared<GpuGradientParams>();
+    gp->repeating = grad.repeating;
+    gp->radii = CornerRadii::uniform(radius);
+    gp->opacity = opacity;
+
+    const float rad = (grad.angle_deg - 90.0f) * 0.017453292519943295f;
+    const float ldx = std::cos(rad), ldy = std::sin(rad);
+    float px_ref = 100.0f;
+
+    if (grad.type == CssGradient::Type::Radial) {
+        gp->kind = GpuGradientKind::Radial;
+        gp->x0 = grad.center_x * box_w;
+        gp->y0 = grad.center_y * box_h;
+        gp->x1 = std::max(0.5f, box_w * 0.5f);
+        gp->y1 = std::max(0.5f, box_h * 0.5f);
+        px_ref = std::max(1.0f, std::max(box_w, box_h) * 0.5f);
+    } else if (grad.type == CssGradient::Type::Conic) {
+        gp->kind = GpuGradientKind::Conic;
+        gp->x0 = grad.center_x * box_w;
+        gp->y0 = grad.center_y * box_h;
+        gp->x1 = grad.angle_deg * 0.017453292519943295f;
+        gp->y1 = 0.0f;
+        px_ref = std::max(1.0f, std::max(box_w, box_h) * 0.5f);
+    } else {
+        const float line_len = std::max(1e-3f, std::fabs(box_w * ldx) + std::fabs(box_h * ldy));
+        gp->kind = GpuGradientKind::Linear;
+        gp->x0 = box_w * 0.5f - ldx * (line_len * 0.5f);
+        gp->y0 = box_h * 0.5f - ldy * (line_len * 0.5f);
+        gp->x1 = box_w * 0.5f + ldx * (line_len * 0.5f);
+        gp->y1 = box_h * 0.5f + ldy * (line_len * 0.5f);
+        px_ref = std::max(1.0f, line_len);
+    }
+
+    const int n = static_cast<int>(std::min<size_t>(grad.stops.size(), static_cast<size_t>(kMaxGpuGradientStops)));
+    gp->stop_count = n;
+    for (int i = 0; i < n; ++i) {
+        float p = grad.stops[static_cast<size_t>(i)].first;
+        if (grad.has_px_stops && static_cast<size_t>(i) < grad.stop_is_px.size() && grad.stop_is_px[static_cast<size_t>(i)]) {
+            p /= px_ref;
+        }
+        gp->stops[i].position = p;
+        gp->stops[i].color = grad.stops[static_cast<size_t>(i)].second;
+    }
+    return gp;
+}
+
 bool push_clip_path_if_any(const LayoutBox& box, std::vector<DrawCmd>& out) {
     const auto& st = box.style;
     const auto& cp = st.clip_path;
@@ -490,17 +539,29 @@ void paint_box_self(const LayoutBox& box, std::vector<DrawCmd>& out, float op, b
             DisplayList::fill_rect_into(out, bb, st.background, radius, op);
         }
         if (!st.bg_clip_text && st.bg_gradient.type != CssGradient::Type::None && st.bg_gradient.stops.size() >= 2 && !bb.empty()) {
-            DrawCmd cmd;
-            cmd.op = DrawOp::Image;
-            cmd.rect = bb;
-            cmd.image = rasterize_gradient_cached(st.bg_gradient, bb.w, bb.h);
-            cmd.object_fit = ObjectFit::Fill;
-            cmd.opacity = op;
-            cmd.radius = radius;
-            cmd.filter_invert = st.filter_invert;
-            cmd.filter_brightness = st.filter_brightness;
-            cmd.filter_grayscale = st.filter_grayscale;
-            out.push_back(std::move(cmd));
+            const bool has_filter = st.filter_invert || st.filter_grayscale > 0.001f ||
+                                    std::fabs(st.filter_brightness - 1.0f) > 0.01f;
+            if (!has_filter && st.bg_gradient.stops.size() <= static_cast<size_t>(kMaxGpuGradientStops)) {
+                DrawCmd cmd;
+                cmd.op = DrawOp::Gradient;
+                cmd.rect = bb;
+                cmd.radius = radius;
+                cmd.opacity = op;
+                cmd.gradient = build_gpu_gradient_params(st.bg_gradient, bb.w, bb.h, radius, op);
+                out.push_back(std::move(cmd));
+            } else {
+                DrawCmd cmd;
+                cmd.op = DrawOp::Image;
+                cmd.rect = bb;
+                cmd.image = rasterize_gradient_cached(st.bg_gradient, bb.w, bb.h);
+                cmd.object_fit = ObjectFit::Fill;
+                cmd.opacity = op;
+                cmd.radius = radius;
+                cmd.filter_invert = st.filter_invert;
+                cmd.filter_brightness = st.filter_brightness;
+                cmd.filter_grayscale = st.filter_grayscale;
+                out.push_back(std::move(cmd));
+            }
         }
         if (!st.bg_clip_text && box.bg_image && box.bg_image->valid() && !bb.empty()) {
             if (st.bg_size == BgSize::Cover || st.bg_size == BgSize::Contain) {
@@ -884,6 +945,14 @@ void paint_stacking_context(const LayoutBox& box, std::vector<DrawCmd>& target,
 
     bool clip = false;
     paint_box_self(box, out, op, clip);
+
+    if (box.children.empty()) {
+        paint_box_scrollbars(box, out, op);
+        if (clip) DisplayList::pop_clip_into(out);
+        if (pushed_clip_path) DisplayList::pop_clip_into(out);
+        if (pushed_transform) DisplayList::pop_transform_into(out);
+        return;
+    }
 
     bool child_has_clip = has_clip;
     Rect child_clip = clip_rect;

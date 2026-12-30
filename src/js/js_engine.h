@@ -15,6 +15,8 @@
 
 namespace brwsr {
 
+class FontEngine;
+
 struct JsHttpRequest {
     std::string method = "GET";
     std::string url;
@@ -108,7 +110,9 @@ public:
     void set_clipboard_write_handler(ClipboardWriteHandler fn);
     void set_fullscreen_handler(FullscreenHandler fn);
     void attach(Document* doc, const std::string& url, int viewport_w, int viewport_h,
-                float dpr = 1.0f, bool coarse_pointer = false);
+                float dpr = 1.0f, bool coarse_pointer = false,
+                std::shared_ptr<FontEngine> shared_fonts = nullptr);
+    void drain_console_logs(std::vector<std::string>& out);
     void sync_visual_viewport(float offset_x, float offset_y, float page_x, float page_y,
                               float width, float height, float scale);
     void notify_layout_and_scroll(float scroll_x, float scroll_y, float view_w, float view_h);

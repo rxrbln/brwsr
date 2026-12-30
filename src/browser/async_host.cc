@@ -235,8 +235,11 @@ void AsyncBrowserHost::publish_snapshot(Browser& browser, EngineSnapCache& cache
         cache.bookmarks = std::make_shared<std::vector<BookmarkEntry>>(bms);
     }
     snap->bookmarks = cache.bookmarks;
-
-    // Rebuild recent_history shared_ptr only when head/size changed
+    snap->recent_history = cache.recent_history;
+    snap->scrollable_regions = browser.scrollable_regions_snapshot();
+    snap->view_scroll_x = browser.scroll_x();
+    snap->view_scroll_y = browser.scroll_y();
+    snap->view_zoom = browser.zoom_scale();
     const auto& hist = browser.browsing_history();
     const size_t hlim = std::min<size_t>(64, hist.size());
     bool hist_changed = (!cache.recent_history || cache.recent_history->size() != hlim);
@@ -445,6 +448,7 @@ void AsyncBrowserHost::engine_loop() {
             }
             case CmdKind::NewTab:
                 active_nav_gen = _cancel_gen.fetch_add(1, std::memory_order_acq_rel) + 1;
+                browser->set_cancel_token(CancelToken{&_cancel_gen, active_nav_gen});
                 browser->new_tab(cmd.text.empty() ? "about:home" : cmd.text, true);
                 browser->update();
                 last_pub_dl_gen = browser->display_list().generation;
@@ -453,6 +457,7 @@ void AsyncBrowserHost::engine_loop() {
                 break;
             case CmdKind::CloseTab:
                 active_nav_gen = _cancel_gen.fetch_add(1, std::memory_order_acq_rel) + 1;
+                browser->set_cancel_token(CancelToken{&_cancel_gen, active_nav_gen});
                 browser->close_tab(cmd.w);
                 browser->update();
                 last_pub_dl_gen = browser->display_list().generation;
@@ -461,6 +466,7 @@ void AsyncBrowserHost::engine_loop() {
                 break;
             case CmdKind::SwitchTab:
                 active_nav_gen = _cancel_gen.fetch_add(1, std::memory_order_acq_rel) + 1;
+                browser->set_cancel_token(CancelToken{&_cancel_gen, active_nav_gen});
                 browser->switch_tab(cmd.w);
                 browser->update();
                 last_pub_dl_gen = browser->display_list().generation;
@@ -469,6 +475,7 @@ void AsyncBrowserHost::engine_loop() {
                 break;
             case CmdKind::CycleTab:
                 active_nav_gen = _cancel_gen.fetch_add(1, std::memory_order_acq_rel) + 1;
+                browser->set_cancel_token(CancelToken{&_cancel_gen, active_nav_gen});
                 browser->cycle_tab(cmd.w != 0);
                 browser->update();
                 last_pub_dl_gen = browser->display_list().generation;
@@ -552,11 +559,12 @@ void AsyncBrowserHost::sync_snapshot_on_main() {
 
     if (nav_changed) {
         _last_nav_gen = _active_snap->nav_gen;
-        _scroll_x = _target_scroll_x = 0.0f;
-        _scroll_y = _target_scroll_y = 0.0f;
+        _scroll_x = _target_scroll_x = _active_snap->view_scroll_x;
+        _scroll_y = _target_scroll_y = _active_snap->view_scroll_y;
         _vel_x = _vel_y = 0.0f;
         _overscroll_x = _overscroll_y = 0.0f;
-        _zoom = _target_zoom = _base_zoom;
+        _zoom = _target_zoom = (_active_snap->view_zoom > 0.05f)
+            ? std::clamp(_active_snap->view_zoom, _zoom_min, _zoom_max) : _base_zoom;
         _tile_scale = std::clamp(_zoom, 0.25f, 3.0f);
         _zoom_animating = false;
         _tiles.clear();
@@ -959,6 +967,7 @@ bool AsyncBrowserHost::handle_chrome_mousedown(const InputEvent& ev) {
             for (int i = 0; i < ntabs; ++i) {
                 float tx = 6.0f + static_cast<float>(i) * (tab_w + 3.0f);
                 if (ev.x >= static_cast<int>(tx) && ev.x < static_cast<int>(tx + tab_w)) {
+                    _cancel_gen.fetch_add(1, std::memory_order_acq_rel);
                     UiCmd c;
                     if (ev.button == 1 || ev.x >= static_cast<int>(tx + tab_w - 18.0f)) {
                         c.kind = CmdKind::CloseTab;
@@ -1057,6 +1066,7 @@ bool AsyncBrowserHost::handle_chrome_mousedown(const InputEvent& ev) {
         }
         if (show_inline_plus) {
             if (ev.x >= static_cast<int>(rx) && ev.x < static_cast<int>(rx + 28.0f)) {
+                _cancel_gen.fetch_add(1, std::memory_order_acq_rel);
                 UiCmd c; c.kind = CmdKind::NewTab; c.text = "about:home"; enqueue(std::move(c));
                 return true;
             }
@@ -1418,13 +1428,39 @@ bool AsyncBrowserHost::handle_event(const InputEvent& ev) {
             const float scale = 96.0f / std::max(0.25f, _zoom);
             const float dx = static_cast<float>(ev.wheel_x) * scale;
             const float dy = -static_cast<float>(ev.wheel_y) * scale;
-            _target_scroll_x += dx;
-            _target_scroll_y += dy;
-            if (dy > 0.0f) _scroll_dir = 1;
-            else if (dy < 0.0f) _scroll_dir = -1;
-            clamp_scroll();
-            _dirty_present = true;
-            _scroll_sync_pending = true;
+            // Forward wheel to Engine Thread when cursor is over a scrollable overflow:auto/scroll sub-container
+            bool forwarded_sub = false;
+            if (_active_snap && _active_snap->scrollable_regions && !_active_snap->scrollable_regions->empty() &&
+                ev.y >= static_cast<int>(chrome_height())) {
+                const float z = std::max(0.1f, _zoom);
+                const float doc_x = _scroll_x + static_cast<float>(ev.x) / z;
+                const float doc_y = _scroll_y + (static_cast<float>(ev.y) - chrome_height()) / z;
+                for (const auto& sr : *_active_snap->scrollable_regions) {
+                    if (!sr.rect.contains(doc_x, doc_y)) continue;
+                    const bool absorbs_y = sr.can_y && ((dy > 0.0f && sr.scroll_y < sr.max_y - 0.5f) ||
+                                                        (dy < 0.0f && sr.scroll_y > 0.5f));
+                    const bool absorbs_x = sr.can_x && ((dx > 0.0f && sr.scroll_x < sr.max_x - 0.5f) ||
+                                                        (dx < 0.0f && sr.scroll_x > 0.5f));
+                    if (absorbs_y || absorbs_x) {
+                        send_scroll_sync();
+                        UiCmd c;
+                        c.kind = CmdKind::ForwardEvent;
+                        c.ev = ev;
+                        enqueue(std::move(c));
+                        forwarded_sub = true;
+                        break;
+                    }
+                }
+            }
+            if (!forwarded_sub) {
+                _target_scroll_x += dx;
+                _target_scroll_y += dy;
+                if (dy > 0.0f) _scroll_dir = 1;
+                else if (dy < 0.0f) _scroll_dir = -1;
+                clamp_scroll();
+                _dirty_present = true;
+                _scroll_sync_pending = true;
+            }
         }
         break;
     case EventType::PinchZoom:

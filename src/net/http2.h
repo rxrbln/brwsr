@@ -54,7 +54,8 @@ using H2HeaderList = std::vector<std::pair<std::string, std::string>>;
 std::vector<uint8_t> h2_encode_frame(const H2Frame& frame);
 bool h2_decode_frame(const uint8_t* data, size_t len, H2Frame& out, size_t& consumed);
 
-// RFC 7541 Appendix B Huffman decoding
+// RFC 7541 Appendix B Huffman encoding & decoding
+void hpack_huffman_encode(std::string_view src, std::vector<uint8_t>& out);
 bool hpack_huffman_decode(const uint8_t* src, size_t len, std::string& out);
 
 // RFC 7541 HPACK encoder & decoder (static 61-entry table + dynamic table + Huffman)

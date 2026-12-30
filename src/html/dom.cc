@@ -59,19 +59,22 @@ void index_id_rec(Node* n,
 } // namespace
 
 Node::~Node() {
-    if (owner_doc && id != 0) owner_doc->unregister_node(this);
+    if (owner_doc && !owner_doc->_destroying && id != 0) owner_doc->unregister_node(this);
+}
+
+const std::string* Node::find_attr(std::string_view name) const {
+    for (const auto& kv : attrs)
+        if (ascii_ieq(kv.first, name)) return &kv.second;
+    return nullptr;
 }
 
 std::string_view Node::attr(std::string_view name) const {
-    for (const auto& kv : attrs)
-        if (ascii_ieq(kv.first, name)) return kv.second;
+    if (const std::string* v = find_attr(name)) return *v;
     return {};
 }
 
 bool Node::has_attr(std::string_view name) const {
-    for (const auto& kv : attrs)
-        if (ascii_ieq(kv.first, name)) return true;
-    return false;
+    return find_attr(name) != nullptr;
 }
 
 void Node::set_attr(std::string_view name, std::string_view value) {
@@ -446,34 +449,39 @@ Document::Document() {
 }
 
 Document::~Document() {
+    _destroying = true;
     _id_map_valid = false;
     _id_map.clear();
     _id_counts.clear();
-    root.reset();
-    for (auto& kv : _nid_map) {
-        if (kv.second && kv.second->owner_doc == this) kv.second->owner_doc = nullptr;
+    for (Node* n : _nid_vec) {
+        if (n && n->owner_doc == this) n->owner_doc = nullptr;
     }
-    _nid_map.clear();
+    _nid_vec.clear();
+    root.reset();
 }
 
 void Document::register_node(Node* n) const {
     if (!n || n->id == 0) return;
     if (n->owner_doc && n->owner_doc != this) n->owner_doc->unregister_node(n);
     n->owner_doc = const_cast<Document*>(this);
-    _nid_map[n->id] = n;
+    if (n->id >= _nid_vec.size()) {
+        size_t new_sz = std::max<size_t>(static_cast<size_t>(n->id) + 1u, _nid_vec.size() * 2u);
+        if (new_sz < 64u) new_sz = 64u;
+        _nid_vec.resize(new_sz, nullptr);
+    }
+    _nid_vec[n->id] = n;
     if (n->iframe_doc || (n->is_element() && n->tag == "iframe")) _has_iframes = true;
 }
 
 void Document::unregister_node(Node* n) const {
-    if (!n || n->id == 0) return;
+    if (_destroying || !n || n->id == 0) return;
     if (focused_node == n) const_cast<Document*>(this)->focused_node = nullptr;
     if (on_node_destroyed) on_node_destroyed(n);
     if (_id_map_valid && n->is_element()) {
         std::string_view nid = n->id_attr();
         if (!nid.empty()) _on_id_changed(n, nid, {});
     }
-    auto it = _nid_map.find(n->id);
-    if (it != _nid_map.end() && it->second == n) _nid_map.erase(it);
+    if (n->id < _nid_vec.size() && _nid_vec[n->id] == n) _nid_vec[n->id] = nullptr;
 }
 
 void Document::mark_dirty() {
@@ -482,16 +490,16 @@ void Document::mark_dirty() {
     has_subtree_dirty_style = false;
 }
 
-void Document::mark_style_dirty(Node* subtree) {
+void Document::mark_style_dirty(Node* subtree, bool mark_layout) {
     if (!subtree || subtree == root.get()) {
         dirty_style = true;
-        dirty_layout = true;
+        if (mark_layout) dirty_layout = true;
         dirty_paint = true;
         return;
     }
     subtree->dirty_style_subtree = true;
     has_subtree_dirty_style = true;
-    dirty_layout = true;
+    if (mark_layout) dirty_layout = true;
     dirty_paint = true;
 }
 
@@ -742,15 +750,19 @@ bool Document::is_unique_id(std::string_view id) const {
 
 Node* Document::find_by_node_id(uint32_t nid) const {
     if (!root || nid == 0) return nullptr;
-    auto it = _nid_map.find(nid);
-    if (it != _nid_map.end() && it->second && it->second->id == nid) return it->second;
+    if (nid < _nid_vec.size()) {
+        Node* n = _nid_vec[nid];
+        if (n && n->id == nid) return n;
+    }
 
     if (_nid_map_gen != _dom_gen || _nid_map_next_id != next_id) {
         index_nid_rec(root.get(), this);
         _nid_map_gen = _dom_gen;
         _nid_map_next_id = next_id;
-        it = _nid_map.find(nid);
-        if (it != _nid_map.end() && it->second && it->second->id == nid) return it->second;
+        if (nid < _nid_vec.size()) {
+            Node* n = _nid_vec[nid];
+            if (n && n->id == nid) return n;
+        }
     }
     return _has_iframes ? find_in_iframes_rec(root.get(), nid) : nullptr;
 }

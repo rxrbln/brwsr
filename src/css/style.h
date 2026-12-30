@@ -166,7 +166,7 @@ struct TransformOp {
     float  v[6] = {1.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f};
 };
 
-using CustomPropMap = std::unordered_map<std::string, std::string>;
+using CustomPropMap = std::unordered_map<std::string, std::string, StringViewHash, StringViewEq>;
 
 struct ComputedStyle {
     Display   display = Display::Inline;
@@ -449,8 +449,10 @@ void compute_styles_subtree(const Document& doc, const Node* subtree_root,
 
 // Smart incremental style update: handles full dirty (`doc.dirty_style` or empty `styles`)
 // or subtree-only dirty (`doc.has_subtree_dirty_style`) automatically and clears dirty flags.
+// If `out_dirty_roots` is non-null, populates it with the restyled subtree roots (or `{doc.root.get()}` on full restyle).
 void update_styles(Document& doc, const std::vector<Stylesheet>& author_sheets,
                    const MediaEnv& env, StyleMap& styles,
-                   StyleRuleCache* cache = nullptr);
+                   StyleRuleCache* cache = nullptr,
+                   std::vector<Node*>* out_dirty_roots = nullptr);
 
 } // namespace brwsr

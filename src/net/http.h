@@ -86,10 +86,21 @@ struct HttpStreamResult {
     bool ok() const { return status >= 200 && status < 300 && error.empty() && !aborted; }
 };
 
+enum class AsyncCancelGroup : uint8_t {
+    Navigation = 0, // Page subresources / navigation fetches (cancelled by cancel_pending_async())
+    Download   = 1, // Background downloads (NOT cancelled by cancel_pending_async())
+};
+
 struct CompletedFetch {
     uint64_t id = 0;
     HttpRequest request;
     HttpResponse response;
+    std::shared_ptr<const HttpResponse> shared_response;
+    AsyncCancelGroup group = AsyncCancelGroup::Navigation;
+
+    const HttpResponse& effective_response() const {
+        return shared_response ? *shared_response : response;
+    }
 };
 
 class HttpClient {
@@ -135,20 +146,42 @@ public:
                                                               int max_concurrency = 8,
                                                               bool xhr = false,
                                                               CancelToken cancel = {});
+    // Zero-copy parallel batch fetch returning shared_ptr<const HttpResponse> directly.
+    std::unordered_map<std::string, std::shared_ptr<const HttpResponse>> fetch_batch_shared(
+        const std::vector<Url>& urls,
+        int max_concurrent = 6,
+        CancelToken cancel = {},
+        int max_total_ms = 8000,
+        bool xhr = false);
 
     // Non-blocking background fetch queue (thread-pool on Linux, immediate fallback on krnl).
-    uint64_t enqueue_async(const HttpRequest& req, int max_redirects = 8);
-    uint64_t fetch_async(const HttpRequest& req, int max_redirects = 8) { return enqueue_async(req, max_redirects); }
-    uint64_t fetch_async(const Url& url, int max_redirects = 8, bool xhr = false);
+    uint64_t enqueue_async(const HttpRequest& req, int max_redirects = 8,
+                           AsyncCancelGroup group = AsyncCancelGroup::Navigation,
+                           bool shared_only = false);
+    uint64_t fetch_async(const HttpRequest& req, int max_redirects = 8,
+                         AsyncCancelGroup group = AsyncCancelGroup::Navigation) {
+        return enqueue_async(req, max_redirects, group, false);
+    }
+    uint64_t fetch_async(const Url& url, int max_redirects = 8, bool xhr = false,
+                         AsyncCancelGroup group = AsyncCancelGroup::Navigation);
+    uint64_t fetch_async_shared(const Url& url, int max_redirects = 8, bool xhr = false,
+                                AsyncCancelGroup group = AsyncCancelGroup::Navigation);
+    uint64_t fetch_download_async(const Url& url, int max_redirects = 8);
     size_t poll_completed(std::vector<CompletedFetch>& out);
     bool has_pending_async() const;
     void cancel_pending_async();
+    void cancel_pending_downloads();
 
     // Persistent disk HTTP cache configuration (SHA-256 hashed filenames, conditional revalidation).
     static std::string default_cache_dir();
     void set_cache_dir(std::string dir);
     const std::string& cache_dir() const { return _cache_dir; }
+    void flush_disk_cache();
     void clear_cache();
+
+    // Explicit opt-in for experimental UDP HTTP/3 (QUIC) probe on Alt-Svc origins (default false).
+    void set_h3_probe_enabled(bool enabled);
+    bool h3_probe_enabled() const;
 
     void set_user_agent(std::string ua) { _user_agent = std::move(ua); }
     const std::string& user_agent() const { return _user_agent; }
@@ -174,6 +207,8 @@ private:
         uint64_t cancel_gen = 0;
         HttpRequest req;
         int max_redirects = 8;
+        AsyncCancelGroup group = AsyncCancelGroup::Navigation;
+        bool shared_only = false;
     };
     struct CacheEntry {
         std::shared_ptr<const HttpResponse> response;
@@ -181,8 +216,26 @@ private:
         int64_t expires_epoch = 0; // 0 = no explicit lifetime, >0 = unix epoch expiry, -1 = stale
         bool must_revalidate = false;
         size_t approx_bytes = 0;
+        std::vector<std::pair<std::string, std::string>> vary_headers;
         std::list<std::string>::iterator lru_it;
     };
+#ifndef BRWSR_KRNL
+    struct InflightFetch {
+        std::mutex mu;
+        std::condition_variable cv;
+        bool done = false;
+        bool cancelled = false;
+        std::shared_ptr<const HttpResponse> response;
+    };
+    struct DiskWriteJob {
+        std::string cache_dir;
+        std::string key;
+        std::shared_ptr<const HttpResponse> response;
+        int64_t stored_epoch = 0;
+        int64_t expires_epoch = 0;
+        bool must_revalidate = false;
+    };
+#endif
     struct StoredCookie {
         std::string name;
         std::string value;
@@ -198,8 +251,11 @@ private:
 
     CancelToken effective_cancel(const CancelToken& per_call) const;
     void cache_put_locked(const std::string& key, CacheEntry entry);
+    std::vector<std::pair<std::string, std::string>> capture_vary_headers(const Url& url, bool xhr,
+                                                                          const HttpResponse& resp);
+    bool cache_entry_matches_vary(const Url& url, bool xhr, const CacheEntry& entry);
     bool load_disk_cache(const std::string& cache_dir, const std::string& key, CacheEntry& out) const;
-    void save_disk_cache(const std::string& cache_dir, const std::string& key, const CacheEntry& entry) const;
+    void save_disk_cache(const std::string& cache_dir, const std::string& key, const CacheEntry& entry);
     void record_alt_svc(const Url& url, std::string_view alt_svc_hdr);
 
     HttpResponse fetch_uncached(const Url& url, int max_redirects, bool xhr,
@@ -238,6 +294,7 @@ private:
 #ifndef BRWSR_KRNL
     void ensure_async_workers_locked();
     void async_worker_loop();
+    void disk_writer_loop();
 #endif
 
     std::string _user_agent = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) brwsr/0.1 Safari/537.36";
@@ -262,15 +319,27 @@ private:
     mutable std::mutex _cors_mu;
     mutable std::mutex _cancel_mu;
     mutable std::mutex _async_mu;
+    mutable std::mutex _inflight_mu;
+    std::unordered_map<std::string, std::shared_ptr<InflightFetch>> _inflight_fetches;
     std::condition_variable _async_cv;
     std::vector<std::thread> _async_workers;
     bool _async_stop = false;
     std::atomic<uint64_t> _next_async_id{1};
     std::atomic<uint64_t> _async_cancel_gen{0};
+    std::atomic<uint64_t> _download_cancel_gen{0};
     std::atomic<size_t> _async_inflight{0};
+    std::atomic<bool> _enable_h3_probe{false};
+    std::mutex _disk_mu;
+    std::condition_variable _disk_cv;
+    std::deque<DiskWriteJob> _disk_queue;
+    size_t _disk_queued_bytes = 0;
+    std::thread _disk_writer;
+    bool _disk_stop = false;
+    bool _disk_writing = false;
     mutable std::atomic<uint64_t> _disk_written_since_prune{0};
 #else
     uint64_t _next_async_id = 1;
+    bool _enable_h3_probe = false;
 #endif
 };
 

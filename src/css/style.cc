@@ -16,54 +16,111 @@ namespace brwsr {
 
 namespace {
 
+// Zero-allocation ASCII case-insensitive substring check
+bool ascii_icontains(std::string_view haystack, std::string_view needle) {
+    if (needle.empty()) return true;
+    if (haystack.size() < needle.size()) return false;
+    const char first_lo = ascii_lower_char(needle[0]);
+    const size_t limit = haystack.size() - needle.size();
+    for (size_t i = 0; i <= limit; ++i) {
+        if (ascii_lower_char(haystack[i]) == first_lo) {
+            bool ok = true;
+            for (size_t j = 1; j < needle.size(); ++j) {
+                if (ascii_lower_char(haystack[i + j]) != ascii_lower_char(needle[j])) {
+                    ok = false;
+                    break;
+                }
+            }
+            if (ok) return true;
+        }
+    }
+    return false;
+}
+
+// Stack-backed small token container (avoids heap allocations for declarations with <= N tokens)
+template <size_t N = 8>
+struct SmallTokens {
+    std::string_view inline_buf[N];
+    size_t count = 0;
+    std::vector<std::string_view> overflow;
+
+    void push_back(std::string_view sv) {
+        if (overflow.empty()) {
+            if (count < N) {
+                inline_buf[count++] = sv;
+                return;
+            }
+            overflow.reserve(N * 2);
+            overflow.insert(overflow.end(), inline_buf, inline_buf + N);
+        }
+        overflow.push_back(sv);
+    }
+    bool empty() const { return overflow.empty() ? (count == 0) : overflow.empty(); }
+    size_t size() const { return overflow.empty() ? count : overflow.size(); }
+    std::string_view operator[](size_t idx) const { return overflow.empty() ? inline_buf[idx] : overflow[idx]; }
+    const std::string_view* begin() const { return overflow.empty() ? inline_buf : overflow.data(); }
+    const std::string_view* end() const { return overflow.empty() ? (inline_buf + count) : (overflow.data() + overflow.size()); }
+};
+
 bool parse_length(std::string_view raw, Length& out, float font_px = 16.0f, float root_px = 16.0f, float vw = 1280.0f, float vh = 800.0f);
 
 // Evaluates CSS Values 4 calc() expressions (including nested calc(), parens, min/max/clamp)
-// producing a linear combination (pct_coeff% + px_val px).
+// producing a linear combination (pct_coeff% + px_val px) with zero heap allocations.
 struct CalcVal { float pct = 0.0f, px = 0.0f; bool ok = false; };
 
-CalcVal eval_calc_expr(std::string_view expr, float font_px, float root_px, float vw, float vh) {
-    size_t i = 0, n = expr.size();
-    auto skip = [&]() { while (i < n && is_ascii_space(expr[i])) ++i; };
+struct CalcParser {
+    std::string_view expr;
+    size_t i = 0;
+    size_t n = 0;
+    float font_px = 16.0f;
+    float root_px = 16.0f;
+    float vw = 1280.0f;
+    float vh = 800.0f;
 
-    std::function<CalcVal()> parse_add;
-    std::function<CalcVal()> parse_atom;
+    void skip() {
+        while (i < n && is_ascii_space(expr[i])) ++i;
+    }
 
-    auto eval_math_fn = [&](std::string_view fn) -> CalcVal {
-        std::vector<CalcVal> args;
+    float approx(const CalcVal& c) const {
+        return vw * (c.pct * 0.01f) + c.px;
+    }
+
+    CalcVal eval_math_fn(std::string_view fn) {
+        const bool is_min = ascii_ieq(fn, "min");
+        const bool is_max = !is_min && ascii_ieq(fn, "max");
+        const bool is_clamp = !is_min && !is_max && ascii_ieq(fn, "clamp");
+        CalcVal args[8];
+        size_t argc = 0;
+        CalcVal running_best{};
         for (;;) {
             CalcVal a = parse_add();
             if (!a.ok) return {};
-            args.push_back(a);
+            if (argc == 0) {
+                running_best = a;
+            } else if (is_min) {
+                if (approx(a) < approx(running_best)) running_best = a;
+            } else if (is_max) {
+                if (approx(a) > approx(running_best)) running_best = a;
+            }
+            if (argc < 8) args[argc] = a;
+            ++argc;
             skip();
             if (i < n && expr[i] == ',') { ++i; continue; }
             if (i < n && expr[i] == ')') { ++i; break; }
             return {};
         }
-        if (args.empty()) return {};
-        auto approx = [&](const CalcVal& c) { return vw * (c.pct * 0.01f) + c.px; };
-        if (ascii_ieq(fn, "min")) {
-            CalcVal best = args[0];
-            for (size_t k = 1; k < args.size(); ++k)
-                if (approx(args[k]) < approx(best)) best = args[k];
-            return best;
-        }
-        if (ascii_ieq(fn, "max")) {
-            CalcVal best = args[0];
-            for (size_t k = 1; k < args.size(); ++k)
-                if (approx(args[k]) > approx(best)) best = args[k];
-            return best;
-        }
-        if (ascii_ieq(fn, "clamp") && args.size() >= 3) {
+        if (argc == 0) return {};
+        if (is_min || is_max) return running_best;
+        if (is_clamp && argc >= 3) {
             float lo = approx(args[0]), mid = approx(args[1]), hi = approx(args[2]);
             if (mid < lo) return args[0];
             if (mid > hi) return args[2];
             return args[1];
         }
         return args[0];
-    };
+    }
 
-    parse_atom = [&]() -> CalcVal {
+    CalcVal parse_atom() {
         skip();
         if (i >= n) return {};
         if (expr[i] == '(') {
@@ -144,9 +201,9 @@ CalcVal eval_calc_expr(std::string_view expr, float font_px, float root_px, floa
         if (ascii_ieq(u, "ch")) return {0.0f, v * font_px * 0.55f, true};
         if (ascii_ieq(u, "ex")) return {0.0f, v * font_px * 0.5f, true};
         return {0.0f, v, true};
-    };
+    }
 
-    auto parse_mul = [&]() -> CalcVal {
+    CalcVal parse_mul() {
         CalcVal lhs = parse_atom();
         if (!lhs.ok) return lhs;
         for (;;) {
@@ -172,9 +229,9 @@ CalcVal eval_calc_expr(std::string_view expr, float font_px, float root_px, floa
             }
         }
         return lhs;
-    };
+    }
 
-    parse_add = [&]() -> CalcVal {
+    CalcVal parse_add() {
         CalcVal lhs = parse_mul();
         if (!lhs.ok) return lhs;
         for (;;) {
@@ -187,11 +244,14 @@ CalcVal eval_calc_expr(std::string_view expr, float font_px, float root_px, floa
             else { lhs.pct -= rhs.pct; lhs.px -= rhs.px; }
         }
         return lhs;
-    };
+    }
+};
 
-    CalcVal res = parse_add();
-    skip();
-    if (!res.ok || i < n) return {};
+CalcVal eval_calc_expr(std::string_view expr, float font_px, float root_px, float vw, float vh) {
+    CalcParser p{expr, 0, expr.size(), font_px, root_px, vw, vh};
+    CalcVal res = p.parse_add();
+    p.skip();
+    if (!res.ok || p.i < p.n) return {};
     return res;
 }
 
@@ -241,24 +301,33 @@ bool parse_length(std::string_view raw, Length& out, float font_px, float root_p
         size_t open = s.find('(');
         std::string_view fn = s.substr(0, open);
         std::string_view inner = s.substr(open + 1, s.size() - open - 2);
-        std::vector<float> vals;
+        const bool is_min = ascii_ieq(fn, "min");
+        const bool is_max = !is_min && ascii_ieq(fn, "max");
+        float vals[8];
+        size_t vcnt = 0;
+        float best_mm = 0.0f;
         size_t p = 0, st = 0;
         int d = 0;
         while (p <= inner.size()) {
             if (p < inner.size()) { if (inner[p] == '(') ++d; else if (inner[p] == ')' && d > 0) --d; }
             if (p == inner.size() || (inner[p] == ',' && d == 0)) {
                 Length arg;
-                if (parse_length(inner.substr(st, p - st), arg, font_px, root_px, vw, vh) && !arg.is_auto())
-                    vals.push_back(arg.resolve(vw, font_px, root_px, vw, vh));
+                if (parse_length(inner.substr(st, p - st), arg, font_px, root_px, vw, vh) && !arg.is_auto()) {
+                    float rv = arg.resolve(vw, font_px, root_px, vw, vh);
+                    if (vcnt == 0) best_mm = rv;
+                    else if (is_min) best_mm = std::min(best_mm, rv);
+                    else if (is_max) best_mm = std::max(best_mm, rv);
+                    if (vcnt < 8) vals[vcnt] = rv;
+                    ++vcnt;
+                }
                 st = p + 1;
             }
             ++p;
         }
-        if (vals.empty()) return false;
+        if (vcnt == 0) return false;
         float res = vals[0];
-        if (ascii_ieq(fn, "min")) { for (float v : vals) res = std::min(res, v); }
-        else if (ascii_ieq(fn, "max")) { for (float v : vals) res = std::max(res, v); }
-        else if (vals.size() >= 3) { res = std::clamp(vals[1], vals[0], vals[2]); }
+        if (is_min || is_max) res = best_mm;
+        else if (vcnt >= 3) res = std::clamp(vals[1], vals[0], vals[2]);
         out = Length::px(res);
         return true;
     }
@@ -296,8 +365,8 @@ bool parse_length(std::string_view raw, Length& out, float font_px, float root_p
     return true;
 }
 
-std::vector<std::string_view> split_css_tokens(std::string_view val) {
-    std::vector<std::string_view> out;
+SmallTokens<8> split_css_tokens(std::string_view val) {
+    SmallTokens<8> out;
     size_t i = 0, n = val.size();
     while (i < n) {
         while (i < n && is_ascii_space(val[i])) ++i;
@@ -482,10 +551,19 @@ std::vector<Length> parse_grid_tracks(std::string_view raw, float font_px, float
 bool parse_strict_int(std::string_view s, int& out) {
     s = trim_view(s);
     if (s.empty()) return false;
-    std::string tmp(s);
+    char stack_buf[64];
     char* end = nullptr;
-    long v = std::strtol(tmp.c_str(), &end, 10);
-    if (end == tmp.c_str() || *end != '\0') return false;
+    long v = 0;
+    if (s.size() < sizeof(stack_buf)) {
+        std::memcpy(stack_buf, s.data(), s.size());
+        stack_buf[s.size()] = '\0';
+        v = std::strtol(stack_buf, &end, 10);
+        if (end == stack_buf || *end != '\0') return false;
+    } else {
+        std::string tmp(s);
+        v = std::strtol(tmp.c_str(), &end, 10);
+        if (end == tmp.c_str() || *end != '\0') return false;
+    }
     out = static_cast<int>(v);
     return true;
 }
@@ -560,7 +638,7 @@ std::string resolve_vars(std::string_view val, const std::shared_ptr<const Custo
             else if (inner[k] == ')' && cd > 0) --cd;
             else if (inner[k] == ',' && cd == 0) { comma = k; break; }
         }
-        std::string name = trim(comma == std::string_view::npos ? inner : inner.substr(0, comma));
+        std::string_view name = trim_view(comma == std::string_view::npos ? inner : inner.substr(0, comma));
         std::string_view fallback = (comma == std::string_view::npos) ? std::string_view{} : trim_view(inner.substr(comma + 1));
         if (props) {
             auto it = props->find(name);
@@ -582,10 +660,10 @@ std::string_view resolve_vars_view(std::string_view val, const std::shared_ptr<c
     return storage;
 }
 
-void set_custom_prop(ComputedStyle& st, const std::string& prop, std::string_view value) {
+void set_custom_prop(ComputedStyle& st, std::string_view prop, std::string_view value) {
     if (!st.custom_props) {
         auto m = std::make_shared<CustomPropMap>();
-        m->emplace(prop, std::string(value));
+        m->emplace(std::string(prop), std::string(value));
         st.custom_props = std::move(m);
         return;
     }
@@ -594,11 +672,13 @@ void set_custom_prop(ComputedStyle& st, const std::string& prop, std::string_vie
     if (it != st.custom_props->end() && it->second == value) return;
     if (st.custom_props.use_count() == 1) {
         auto* m = const_cast<CustomPropMap*>(st.custom_props.get());
-        (*m)[prop].assign(value.data(), value.size());
+        if (auto mit = m->find(prop); mit != m->end()) mit->second.assign(value.data(), value.size());
+        else m->emplace(std::string(prop), std::string(value));
         return;
     }
     auto m = std::make_shared<CustomPropMap>(*st.custom_props);
-    (*m)[prop].assign(value.data(), value.size());
+    if (auto mit = m->find(prop); mit != m->end()) mit->second.assign(value.data(), value.size());
+    else m->emplace(std::string(prop), std::string(value));
     st.custom_props = std::move(m);
 }
 
@@ -624,11 +704,7 @@ void parse_counter_list(std::string_view val, int default_num,
         int num = default_num;
         if (i < toks.size()) {
             int parsed = 0;
-            std::string tmp(toks[i]);
-            char* end = nullptr;
-            long lv = std::strtol(tmp.c_str(), &end, 10);
-            if (end != tmp.c_str() && *end == '\0') {
-                parsed = static_cast<int>(lv);
+            if (parse_strict_int(toks[i], parsed)) {
                 num = parsed;
                 ++i;
             }
@@ -785,19 +861,19 @@ void restore_counters(CounterEnv& env, const std::vector<CounterSave>& saves) {
     }
 }
 
-void erase_custom_prop(ComputedStyle& st, const std::string& prop) {
+void erase_custom_prop(ComputedStyle& st, std::string_view prop) {
     if (!st.custom_props || st.custom_props->find(prop) == st.custom_props->end()) return;
     if (st.custom_props.use_count() == 1) {
         auto* m = const_cast<CustomPropMap*>(st.custom_props.get());
-        m->erase(prop);
+        if (auto mit = m->find(prop); mit != m->end()) m->erase(mit);
         return;
     }
     auto m = std::make_shared<CustomPropMap>(*st.custom_props);
-    m->erase(prop);
+    if (auto mit = m->find(prop); mit != m->end()) m->erase(mit);
     st.custom_props = std::move(m);
 }
 
-using RegisteredPropMap = std::unordered_map<std::string, PropertyRule>;
+using RegisteredPropMap = std::unordered_map<std::string, PropertyRule, StringViewHash, StringViewEq>;
 
 bool validate_property_syntax_atom(std::string_view syn, std::string_view val, Color current_color,
                                    float fp, float root_font, float vw, float vh) {
@@ -912,7 +988,6 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
                 const RegisteredPropMap* reg_props = nullptr) {
     if (pid == PropId::Unknown) return;
     if (pid == PropId::Custom) {
-        std::string prop(prop_sv);
         // Resolve self-referencing custom properties (e.g. `--x: var(--x, 10px)`) against inherited value.
         // Match whole custom-ident token only so `--neutral-66: hsl(var(--neutral-66-hsl)/1)` is NOT
         // mistaken for a self-reference!
@@ -923,33 +998,33 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
                    (u >= '0' && u <= '9') || u == '-' || u == '_' || u >= 0x80;
         };
         size_t pos = 0;
-        while ((pos = raw_val.find(prop, pos)) != std::string_view::npos) {
-            size_t end = pos + prop.size();
+        while ((pos = raw_val.find(prop_sv, pos)) != std::string_view::npos) {
+            size_t end = pos + prop_sv.size();
             bool left_ok = (pos == 0 || !is_ident_ch(raw_val[pos - 1]));
             bool right_ok = (end == raw_val.size() || !is_ident_ch(raw_val[end]));
             if (left_ok && right_ok) { self_ref = true; break; }
             pos = end;
         }
         if (reg_props && !reg_props->empty()) {
-            auto rit = reg_props->find(prop);
+            auto rit = reg_props->find(prop_sv);
             if (rit != reg_props->end()) {
                 const PropertyRule& pr = rit->second;
                 std::string_view tv = trim_view(raw_val);
                 if (ascii_ieq(tv, "initial") || (ascii_ieq(tv, "unset") && !pr.inherits)) {
-                    if (!pr.initial_value.empty()) set_custom_prop(st, prop, pr.initial_value);
-                    else erase_custom_prop(st, prop);
+                    if (!pr.initial_value.empty()) set_custom_prop(st, prop_sv, pr.initial_value);
+                    else erase_custom_prop(st, prop_sv);
                     return;
                 }
                 if (ascii_ieq(tv, "inherit") || (ascii_ieq(tv, "unset") && pr.inherits)) {
                     if (parent && parent->custom_props) {
-                        auto pit = parent->custom_props->find(prop);
+                        auto pit = parent->custom_props->find(prop_sv);
                         if (pit != parent->custom_props->end()) {
-                            set_custom_prop(st, prop, pit->second);
+                            set_custom_prop(st, prop_sv, pit->second);
                             return;
                         }
                     }
-                    if (!pr.initial_value.empty()) set_custom_prop(st, prop, pr.initial_value);
-                    else erase_custom_prop(st, prop);
+                    if (!pr.initial_value.empty()) set_custom_prop(st, prop_sv, pr.initial_value);
+                    else erase_custom_prop(st, prop_sv);
                     return;
                 }
                 std::string cand_buf;
@@ -957,16 +1032,16 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
                     ? resolve_vars_view(raw_val, parent->custom_props, cand_buf)
                     : resolve_vars_view(raw_val, st.custom_props, cand_buf);
                 if (validate_property_syntax(pr.syntax, candidate, st.color, st.font_size, root_font, vw, vh)) {
-                    set_custom_prop(st, prop, candidate);
+                    set_custom_prop(st, prop_sv, candidate);
                 }
                 return;
             }
         }
         if (self_ref && parent) {
             std::string res_buf;
-            set_custom_prop(st, prop, resolve_vars_view(raw_val, parent->custom_props, res_buf));
+            set_custom_prop(st, prop_sv, resolve_vars_view(raw_val, parent->custom_props, res_buf));
         } else {
-            set_custom_prop(st, prop, raw_val);
+            set_custom_prop(st, prop_sv, raw_val);
         }
         return;
     }
@@ -1028,7 +1103,7 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
     }
     case PropId::ListStyle:
     case PropId::ListStyleType: {
-        st.list_marker = ascii_lower(val).find("none") == std::string::npos;
+        st.list_marker = !ascii_icontains(val, "none");
         break;
     }
     case PropId::BoxSizing: {
@@ -1092,9 +1167,8 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
         break;
     }
     case PropId::Clip: {
-        std::string low = ascii_lower(val);
-        if (low == "auto") st.visually_hidden = false;
-        else if (low.find("rect(0") != std::string::npos || low.find("rect(1px") != std::string::npos)
+        if (ascii_ieq(val, "auto")) st.visually_hidden = false;
+        else if (ascii_icontains(val, "rect(0") || ascii_icontains(val, "rect(1px"))
             st.visually_hidden = true;
         break;
     }
@@ -1351,10 +1425,9 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
     }
     case PropId::WillChange: {
         if (!ascii_ieq(val, "auto")) {
-            std::string low = ascii_lower(val);
-            if (low.find("opacity") != std::string::npos || low.find("transform") != std::string::npos ||
-                low.find("filter") != std::string::npos || low.find("z-index") != std::string::npos ||
-                low.find("isolation") != std::string::npos) {
+            if (ascii_icontains(val, "opacity") || ascii_icontains(val, "transform") ||
+                ascii_icontains(val, "filter") || ascii_icontains(val, "z-index") ||
+                ascii_icontains(val, "isolation")) {
                 st.isolate = true;
             }
         }
@@ -2018,7 +2091,7 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
                 if (unit.empty() && v == 0.0f) { deg_out = 0.0f; return true; }
                 return false;
             };
-            auto parse_at_pos = [&](const std::vector<std::string_view>& toks, size_t at_idx, float& cx, float& cy) {
+            auto parse_at_pos = [&](const SmallTokens<8>& toks, size_t at_idx, float& cx, float& cy) {
                 auto one = [](std::string_view t, float& out, int& ax) -> bool {
                     ax = 0;
                     if (ascii_ieq(t, "left")) { out = 0.0f; ax = 1; return true; }
@@ -2257,7 +2330,7 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
         if (parse_color_or_current(val, st.color, c)) {
             st.background = c;
         } else {
-            if (ascii_lower(val).find("gradient(") != std::string::npos) {
+            if (ascii_icontains(val, "gradient(")) {
                 apply_decl(st, parent, PropId::BackgroundImage, "background-image", val, parent_font, root_font, vw, vh);
             }
             std::string u = extract_css_url(val);
@@ -2328,9 +2401,9 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
     case PropId::AnimationDelay:
     case PropId::TransitionDuration: {
         float t = 0.0f;
-        std::string low = ascii_lower(trim_view(val));
-        if (parse_float(low, t)) {
-            if (low.find("ms") != std::string::npos) t *= 0.001f;
+        std::string_view tv = trim_view(val);
+        if (parse_float(tv, t)) {
+            if (ascii_icontains(tv, "ms")) t *= 0.001f;
             if (pid == PropId::AnimationDuration) st.animation_duration = std::max(0.0f, t);
             else if (pid == PropId::AnimationDelay) st.animation_delay = t;
             else st.transition_duration = std::max(0.0f, t);
@@ -2345,8 +2418,7 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
         }
         break;
     case PropId::AnimationDirection: {
-        std::string low = ascii_lower(val);
-        st.animation_alternate = (low.find("alternate") != std::string::npos);
+        st.animation_alternate = ascii_icontains(val, "alternate");
         break;
     }
     case PropId::Animation: {
@@ -2490,12 +2562,11 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
         st.font_italic = ascii_ieq(val, "italic") || ascii_ieq(val, "oblique");
         break;
     case PropId::FontFamily: {
-        std::string low = ascii_lower(val);
-        if (low.find("mono") != std::string::npos || low.find("courier") != std::string::npos || low.find("consolas") != std::string::npos)
+        if (ascii_icontains(val, "mono") || ascii_icontains(val, "courier") || ascii_icontains(val, "consolas"))
             st.font_family = FontFamily::Mono;
-        else if (low.find("sans") != std::string::npos || low.find("arial") != std::string::npos || low.find("helvetica") != std::string::npos || low.find("system-ui") != std::string::npos || low.find("segoe") != std::string::npos)
+        else if (ascii_icontains(val, "sans") || ascii_icontains(val, "arial") || ascii_icontains(val, "helvetica") || ascii_icontains(val, "system-ui") || ascii_icontains(val, "segoe"))
             st.font_family = FontFamily::Sans;
-        else if (low.find("serif") != std::string::npos || low.find("georgia") != std::string::npos || low.find("times") != std::string::npos)
+        else if (ascii_icontains(val, "serif") || ascii_icontains(val, "georgia") || ascii_icontains(val, "times"))
             st.font_family = FontFamily::Serif;
         break;
     }
@@ -2540,7 +2611,7 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
         else if (ascii_ieq(val, "inherit") && parent) st.writing_mode = parent->writing_mode;
         break;
     case PropId::TextOverflow:
-        st.text_ellipsis = (ascii_lower(val).find("ellipsis") != std::string::npos);
+        st.text_ellipsis = ascii_icontains(val, "ellipsis");
         break;
     case PropId::WebkitLineClamp:
     case PropId::LineClamp:
@@ -2584,9 +2655,8 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
         break;
     case PropId::TextDecoration:
     case PropId::TextDecorationLine: {
-        std::string low = ascii_lower(val);
-        st.underline = low.find("underline") != std::string::npos;
-        st.line_through = low.find("line-through") != std::string::npos;
+        st.underline = ascii_icontains(val, "underline");
+        st.line_through = ascii_icontains(val, "line-through");
         break;
     }
     case PropId::WhiteSpace:
@@ -2828,7 +2898,7 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
         break;
     }
     case PropId::GridAutoFlow:
-        st.grid_auto_flow_col = ascii_lower(val).find("column") != std::string::npos;
+        st.grid_auto_flow_col = ascii_icontains(val, "column");
         break;
     case PropId::GridAutoColumns: {
         auto tracks = parse_grid_tracks(val, fp, root_font, vw, vh);
@@ -2915,6 +2985,7 @@ struct MatchedDecl {
     uint32_t scope_prox; // @scope root hops (0 = root itself, UINT32_MAX = unscoped)
     uint32_t sheet_idx;
     uint32_t order;
+    uint32_t decl_idx;   // monotonic insertion index for allocation-free std::sort tiebreaking
 };
 
 using ShadowSheetCache = std::unordered_map<std::string, Stylesheet>;
@@ -3049,7 +3120,9 @@ struct RuleIndex {
     RuleBucketMap by_class;
     RuleBucketMap by_tag;
     RuleBucketMap by_attr;
-    std::vector<RuleEntry> universal;
+    uint64_t by_attr_bloom = 0; // 64-bit fast-reject mask for attribute names present in by_attr
+    std::vector<RuleEntry> universal_elem;   // pe == PseudoElement::None
+    std::vector<RuleEntry> universal_pseudo; // pe == PseudoElement::Before || After
     bool has_nth_of_type = false;
     bool has_counters = false;
 };
@@ -3108,10 +3181,75 @@ uint64_t node_bloom_bits(const Node* n) {
     return bits;
 }
 
-// Bucket each selector by its rightmost SimpleSelector (#id > .class > tag > [attr] > universal)
+// Bucket each selector by its rightmost SimpleSelector (#id > .class > tag > :root > :is/:where > [attr] > universal)
 // to turn O(N*R) rule matching into O(N*k) while preserving exact CSS Cascade L5 semantics.
 RuleIndex build_rule_index(const std::vector<const Stylesheet*>& sheets) {
     RuleIndex idx;
+    auto push_unique_bucket = [](std::vector<RuleEntry>& vec, const RuleEntry& e) {
+        if (!vec.empty()) {
+            const auto& b = vec.back();
+            if (b.sheet_idx == e.sheet_idx && b.rule_idx == e.rule_idx && b.sel_idx == e.sel_idx)
+                return;
+        }
+        vec.push_back(e);
+    };
+    auto has_root_pseudo = [](const SimpleSelector& ss) -> bool {
+        if (ss.parsed_pseudos.size() == ss.pseudos.size()) {
+            for (const auto& pp : ss.parsed_pseudos)
+                if (pp.kind == ParsedPseudo::Kind::Root) return true;
+            return false;
+        }
+        for (const auto& p : ss.pseudos)
+            if (p == "root") return true;
+        return false;
+    };
+    auto try_unpack_is_where = [&](const SimpleSelector& ss, const RuleEntry& e) -> bool {
+        for (size_t pi = 0; pi < ss.pseudos.size(); ++pi) {
+            const bool is_iw = (pi < ss.parsed_pseudos.size())
+                ? (ss.parsed_pseudos[pi].kind == ParsedPseudo::Kind::IsOrWhere)
+                : (ss.pseudos[pi].rfind("is(", 0) == 0 || ss.pseudos[pi].rfind("where(", 0) == 0);
+            if (!is_iw || pi >= ss.pseudo_selectors.size() || !ss.pseudo_selectors[pi]) continue;
+            const auto& inner = *ss.pseudo_selectors[pi];
+            if (inner.empty()) continue;
+            bool all_bucketable = true;
+            for (const auto& isel : inner) {
+                if (isel.parts.empty()) { all_bucketable = false; break; }
+                const SimpleSelector& ib = isel.parts.back();
+                if (ib.has_host_pseudo) { all_bucketable = false; break; }
+                if (ib.has_nth_of_type) idx.has_nth_of_type = true;
+                if (!ib.id.empty() || !ib.classes.empty() || (!ib.tag.empty() && ib.tag != "*") ||
+                    has_root_pseudo(ib) || !ib.attrs.empty()) {
+                    continue;
+                }
+                all_bucketable = false;
+                break;
+            }
+            if (!all_bucketable) continue;
+            for (const auto& isel : inner) {
+                const SimpleSelector& ib = isel.parts.back();
+                if (!ib.id.empty()) {
+                    push_unique_bucket(idx.by_id[ib.id], e);
+                } else if (!ib.classes.empty()) {
+                    const std::string* best_cls = &ib.classes[0];
+                    for (size_t ci = 1; ci < ib.classes.size(); ++ci) {
+                        if (ib.classes[ci].size() > best_cls->size()) best_cls = &ib.classes[ci];
+                    }
+                    push_unique_bucket(idx.by_class[*best_cls], e);
+                } else if (!ib.tag.empty() && ib.tag != "*") {
+                    push_unique_bucket(idx.by_tag[ib.tag], e);
+                } else if (has_root_pseudo(ib)) {
+                    push_unique_bucket(idx.by_tag["html"], e);
+                } else if (!ib.attrs.empty()) {
+                    const std::string& an = ib.attrs[0].name;
+                    idx.by_attr_bloom |= selector_bloom_bits('a', an);
+                    push_unique_bucket(idx.by_attr[an], e);
+                }
+            }
+            return true;
+        }
+        return false;
+    };
+
     for (size_t s_idx = 0; s_idx < sheets.size(); ++s_idx) {
         const auto& rules = sheets[s_idx]->rules;
         for (size_t r_idx = 0; r_idx < rules.size(); ++r_idx) {
@@ -3133,11 +3271,7 @@ RuleIndex build_rule_index(const std::vector<const Stylesheet*>& sheets) {
                     continue;
                 // :host / :host(...) on the rightmost compound only matches the shadow host itself
                 // (handled separately in the own_shadow_sheets loop), never light/shadow descendants.
-                bool has_host = false;
-                for (const auto& p : back.pseudos) {
-                    if (p == "host" || p.rfind("host(", 0) == 0) { has_host = true; break; }
-                }
-                if (has_host) continue;
+                if (back.has_host_pseudo) continue;
                 if (back.has_nth_of_type) idx.has_nth_of_type = true;
 
                 const RuleEntry entry{
@@ -3160,10 +3294,18 @@ RuleIndex build_rule_index(const std::vector<const Stylesheet*>& sheets) {
                     idx.by_class[*best_cls].push_back(entry);
                 } else if (!back.tag.empty() && back.tag != "*") {
                     idx.by_tag[back.tag].push_back(entry);
+                } else if (has_root_pseudo(back)) {
+                    idx.by_tag["html"].push_back(entry);
                 } else if (!back.attrs.empty()) {
-                    idx.by_attr[back.attrs[0].name].push_back(entry);
+                    const std::string& an = back.attrs[0].name;
+                    idx.by_attr_bloom |= selector_bloom_bits('a', an);
+                    idx.by_attr[an].push_back(entry);
+                } else if (try_unpack_is_where(back, entry)) {
+                    // Unpacked single-level :is()/:where() into concrete buckets above
+                } else if (pe == PseudoElement::None) {
+                    idx.universal_elem.push_back(entry);
                 } else {
-                    idx.universal.push_back(entry);
+                    idx.universal_pseudo.push_back(entry);
                 }
             }
         }
@@ -3208,6 +3350,9 @@ void compute_rec(const Node* node, const ComputedStyle* parent, float root_font,
                  const std::vector<SlotProjection>* slotted_chain = nullptr,
                  const SiblingInfo* sib_info = nullptr) {
     if (node->dirty_style_subtree) const_cast<Node*>(node)->dirty_style_subtree = false;
+    // Skip Text & Comment nodes in StyleMap (40-50% RAM reduction; layout reads parent style for text)
+    if (!node->is_element() && !node->is_document()) return;
+
     const float vw = env.vw, vh = env.vh;
     ComputedStyle st;
     if (parent) {
@@ -3233,13 +3378,15 @@ void compute_rec(const Node* node, const ComputedStyle* parent, float root_font,
         st.custom_props = parent->custom_props;
     }
     if (!reg_props.empty()) apply_registered_prop_defaults(st, parent, reg_props);
-    if (node->is_element() && node->has_attr("dir")) {
-        if (ascii_ieq(node->attr("dir"), "rtl")) {
-            st.direction = Direction::Rtl;
-            if (!st.text_align_set) st.text_align = TextAlign::Right;
-        } else if (ascii_ieq(node->attr("dir"), "ltr")) {
-            st.direction = Direction::Ltr;
-            if (!st.text_align_set) st.text_align = TextAlign::Left;
+    if (node->is_element()) {
+        if (const std::string* dv = node->find_attr("dir")) {
+            if (ascii_ieq(*dv, "rtl")) {
+                st.direction = Direction::Rtl;
+                if (!st.text_align_set) st.text_align = TextAlign::Right;
+            } else if (ascii_ieq(*dv, "ltr")) {
+                st.direction = Direction::Ltr;
+                if (!st.text_align_set) st.text_align = TextAlign::Left;
+            }
         }
     }
 
@@ -3265,20 +3412,15 @@ void compute_rec(const Node* node, const ComputedStyle* parent, float root_font,
                 uint32_t best_spec = 0;
                 for (const auto& sel : rule.selectors) {
                     if (sel.parts.empty() || sel.parts.back().pseudo_element != PseudoElement::None) continue;
+                    if (!sel.parts.back().has_host_pseudo) continue;
                     if (matches_selector_in_shadow(node, sel, node, PseudoElement::None)) {
-                        // Only rules targeting :host apply to the shadow host itself
-                        bool has_host = false;
-                        for (const auto& p : sel.parts.back().pseudos)
-                            if (p == "host" || p.rfind("host(", 0) == 0) { has_host = true; break; }
-                        if (has_host) {
-                            hit = true;
-                            best_spec = std::max(best_spec, sel.specificity.packed());
-                        }
+                        hit = true;
+                        best_spec = std::max(best_spec, sel.specificity.packed());
                     }
                 }
                 if (hit) {
                     for (const auto& d : rule.declarations)
-                        matched.push_back({&d, 1, UINT32_MAX, best_spec, UINT32_MAX, 0u, rule.order});
+                        matched.push_back({&d, 1, UINT32_MAX, best_spec, UINT32_MAX, 0u, rule.order, static_cast<uint32_t>(matched.size())});
                 }
             }
         }
@@ -3303,7 +3445,7 @@ void compute_rec(const Node* node, const ComputedStyle* parent, float root_font,
                         }
                         if (hit) {
                             for (const auto& d : rule.declarations)
-                                matched.push_back({&d, 1, UINT32_MAX, best_spec, UINT32_MAX, 0u, rule.order});
+                                matched.push_back({&d, 1, UINT32_MAX, best_spec, UINT32_MAX, 0u, rule.order, static_cast<uint32_t>(matched.size())});
                         }
                     }
                 }
@@ -3342,12 +3484,13 @@ void compute_rec(const Node* node, const ComputedStyle* parent, float root_font,
             }
         };
 
-        if (!rule_index.universal.empty()) eval_bucket(rule_index.universal);
+        if (!rule_index.universal_elem.empty()) eval_bucket(rule_index.universal_elem);
         if (!rule_index.by_tag.empty()) {
             if (auto tit = rule_index.by_tag.find(node->tag); tit != rule_index.by_tag.end())
                 eval_bucket(tit->second);
         }
         bool seen_id = false, seen_class = false;
+        const uint64_t attr_bloom = rule_index.by_attr_bloom;
         for (const auto& kv : node->attrs) {
             std::string_view aname = kv.first;
             std::string low_aname;
@@ -3359,9 +3502,12 @@ void compute_rec(const Node* node, const ComputedStyle* parent, float root_font,
                 low_aname = ascii_lower(aname);
                 aname = low_aname;
             }
-            if (!rule_index.by_attr.empty()) {
-                if (auto ait = rule_index.by_attr.find(aname); ait != rule_index.by_attr.end())
-                    eval_bucket(ait->second);
+            if (attr_bloom != 0) {
+                const uint64_t abits = selector_bloom_bits('a', aname);
+                if ((abits & ~attr_bloom) == 0) {
+                    if (auto ait = rule_index.by_attr.find(aname); ait != rule_index.by_attr.end())
+                        eval_bucket(ait->second);
+                }
             }
             if (!seen_id && aname == "id") {
                 seen_id = true;
@@ -3410,24 +3556,23 @@ void compute_rec(const Node* node, const ComputedStyle* parent, float root_font,
                 for (const auto& d : rule.declarations) {
                     if (check_clearfix && d.prop_id == PropId::Clear && !ascii_ieq(d.value, "none"))
                         st.has_clearfix = true;
-                    dst.push_back({&d, origin, lrank, h.specificity, h.scope_prox, eff_sheet, rule.order});
+                    dst.push_back({&d, origin, lrank, h.specificity, h.scope_prox, eff_sheet, rule.order, static_cast<uint32_t>(dst.size())});
                 }
             }
         };
         emit_hits(scratch.hits_none, matched, false);
-        emit_hits(scratch.hits_before, matched_before, false);
-        emit_hits(scratch.hits_after, matched_after, true);
 
         std::vector<Declaration> inline_decls;
-        if (node->has_attr("style")) {
-            inline_decls = parse_inline_style(node->attr("style"));
+        if (const std::string* sval = node->find_attr("style")) {
+            inline_decls = parse_inline_style(*sval);
             for (const auto& d : inline_decls)
-                matched.push_back({&d, 2, UINT32_MAX, 0xFFFFFFFFu, 0u, 0xFFFFFFFFu, 0xFFFFFFFFu});
+                matched.push_back({&d, 2, UINT32_MAX, 0xFFFFFFFFu, 0u, 0xFFFFFFFFu, 0xFFFFFFFFu, static_cast<uint32_t>(matched.size())});
         }
 
-        // CSS Cascade L5/L6 §6.1: !important > origin > cascade layer (inverted for !important) > specificity > scope proximity > order
+        // CSS Cascade L5/L6 §6.1: !important > origin > cascade layer (inverted for !important) > specificity > scope proximity > order > decl_idx
         auto sort_decls = [](std::vector<MatchedDecl>& v) {
-            std::stable_sort(v.begin(), v.end(), [](const MatchedDecl& a, const MatchedDecl& b) {
+            if (v.size() <= 1) return;
+            std::sort(v.begin(), v.end(), [](const MatchedDecl& a, const MatchedDecl& b) {
                 if (a.decl->important != b.decl->important) return !a.decl->important && b.decl->important;
                 if (a.origin != b.origin) return a.origin < b.origin;
                 if (a.layer_rank != b.layer_rank)
@@ -3435,7 +3580,8 @@ void compute_rec(const Node* node, const ComputedStyle* parent, float root_font,
                 if (a.specificity != b.specificity) return a.specificity < b.specificity;
                 if (a.scope_prox != b.scope_prox) return a.scope_prox > b.scope_prox;
                 if (a.sheet_idx != b.sheet_idx) return a.sheet_idx < b.sheet_idx;
-                return a.order < b.order;
+                if (a.order != b.order) return a.order < b.order;
+                return a.decl_idx < b.decl_idx;
             });
         };
         sort_decls(matched);
@@ -3638,48 +3784,55 @@ void compute_rec(const Node* node, const ComputedStyle* parent, float root_font,
         };
         finalize_overflow(st);
         if (st.display != Display::None) {
-            apply_counters(st, counters, parent_saves);
+            if (rule_index.has_counters || !st.counter_reset.empty() || !st.counter_increment.empty())
+                apply_counters(st, counters, parent_saves);
             if (!content_expr.empty())
                 eval_content_value(content_expr, counters, st.has_content, st.content);
-        }
 
-        auto build_pseudo = [&](std::vector<MatchedDecl>& pdecls) -> std::shared_ptr<ComputedStyle> {
-            if (pdecls.empty()) return nullptr;
-            sort_decls(pdecls);
-            auto ps = std::make_shared<ComputedStyle>();
-            ps->color = st.color;
-            ps->font_size = st.font_size;
-            ps->font_weight = st.font_weight;
-            ps->font_italic = st.font_italic;
-            ps->font_family = st.font_family;
-            ps->line_height = st.line_height;
-            ps->text_align = st.text_align;
-            ps->text_transform = st.text_transform;
-            ps->white_space = st.white_space;
-            ps->writing_mode = st.writing_mode;
-            ps->visible = st.visible;
-            ps->custom_props = st.custom_props;
-            if (!reg_props.empty()) apply_registered_prop_defaults(*ps, &st, reg_props);
-            for (const auto& m : pdecls) {
-                if (is_pass1(m.decl->prop_id))
-                    apply_decl(*ps, &st, m.decl->prop_id, m.decl->property, m.decl->value, st.font_size, root_font, vw, vh, nullptr, rp_ptr);
-            }
-            std::string pcontent_expr;
-            for (const auto& m : pdecls) {
-                if (is_pass1(m.decl->prop_id)) continue;
-                apply_decl(*ps, &st, m.decl->prop_id, m.decl->property, m.decl->value, st.font_size, root_font, vw, vh, &pcontent_expr, rp_ptr);
-            }
-            finalize_overflow(*ps);
-            if (ps->display == Display::None) return nullptr;
-            std::vector<CounterSave> pseudo_saves;
-            apply_counters(*ps, counters, pseudo_saves);
-            if (!pcontent_expr.empty())
-                eval_content_value(pcontent_expr, counters, ps->has_content, ps->content);
-            restore_counters(counters, pseudo_saves);
-            if (!ps->has_content) return nullptr;
-            return ps;
-        };
-        if (st.display != Display::None) {
+            if (!rule_index.universal_pseudo.empty()) eval_bucket(rule_index.universal_pseudo);
+            emit_hits(scratch.hits_before, matched_before, false);
+            emit_hits(scratch.hits_after, matched_after, true);
+
+            auto build_pseudo = [&](std::vector<MatchedDecl>& pdecls) -> std::shared_ptr<ComputedStyle> {
+                if (pdecls.empty()) return nullptr;
+                sort_decls(pdecls);
+                auto ps = std::make_shared<ComputedStyle>();
+                ps->color = st.color;
+                ps->font_size = st.font_size;
+                ps->font_weight = st.font_weight;
+                ps->font_italic = st.font_italic;
+                ps->font_family = st.font_family;
+                ps->line_height = st.line_height;
+                ps->text_align = st.text_align;
+                ps->text_transform = st.text_transform;
+                ps->white_space = st.white_space;
+                ps->writing_mode = st.writing_mode;
+                ps->visible = st.visible;
+                ps->custom_props = st.custom_props;
+                if (!reg_props.empty()) apply_registered_prop_defaults(*ps, &st, reg_props);
+                for (const auto& m : pdecls) {
+                    if (is_pass1(m.decl->prop_id))
+                        apply_decl(*ps, &st, m.decl->prop_id, m.decl->property, m.decl->value, st.font_size, root_font, vw, vh, nullptr, rp_ptr);
+                }
+                std::string pcontent_expr;
+                for (const auto& m : pdecls) {
+                    if (is_pass1(m.decl->prop_id)) continue;
+                    apply_decl(*ps, &st, m.decl->prop_id, m.decl->property, m.decl->value, st.font_size, root_font, vw, vh, &pcontent_expr, rp_ptr);
+                }
+                finalize_overflow(*ps);
+                if (ps->display == Display::None) return nullptr;
+                if (rule_index.has_counters || !ps->counter_reset.empty() || !ps->counter_increment.empty()) {
+                    std::vector<CounterSave> pseudo_saves;
+                    apply_counters(*ps, counters, pseudo_saves);
+                    if (!pcontent_expr.empty())
+                        eval_content_value(pcontent_expr, counters, ps->has_content, ps->content);
+                    if (!pseudo_saves.empty()) restore_counters(counters, pseudo_saves);
+                } else if (!pcontent_expr.empty()) {
+                    eval_content_value(pcontent_expr, counters, ps->has_content, ps->content);
+                }
+                if (!ps->has_content) return nullptr;
+                return ps;
+            };
             st.before_style = build_pseudo(matched_before);
             st.after_style = build_pseudo(matched_after);
         }
@@ -3697,6 +3850,36 @@ void compute_rec(const Node* node, const ComputedStyle* parent, float root_font,
     const uint64_t self_bloom = node_bloom_bits(node);
     const uint64_t child_bloom = ancestor_bloom | self_bloom;
 
+    struct SmallTagCounters {
+        struct Entry { std::string_view tag; int total; int seen; };
+        Entry inline_buf[16];
+        size_t inline_n = 0;
+        std::unordered_map<std::string_view, std::pair<int, int>> overflow;
+
+        void add_total(std::string_view tag) {
+            for (size_t i = 0; i < inline_n; ++i) {
+                if (inline_buf[i].tag == tag) { ++inline_buf[i].total; return; }
+            }
+            if (inline_n < 16) {
+                inline_buf[inline_n++] = {tag, 1, 0};
+                return;
+            }
+            ++overflow[tag].first;
+        }
+        void next_seen(std::string_view tag, int& out_seen, int& out_total) {
+            for (size_t i = 0; i < inline_n; ++i) {
+                if (inline_buf[i].tag == tag) {
+                    out_seen = ++inline_buf[i].seen;
+                    out_total = inline_buf[i].total;
+                    return;
+                }
+            }
+            auto& kv = overflow[tag];
+            out_seen = ++kv.second;
+            out_total = kv.first;
+        }
+    };
+
     auto walk_children_with_sibs = [&](const std::vector<std::unique_ptr<Node>>& list,
                                        const std::vector<const Stylesheet*>& csheets,
                                        const SheetLayerRanks& cranks,
@@ -3709,18 +3892,19 @@ void compute_rec(const Node* node, const ComputedStyle* parent, float root_font,
         for (const auto& ch : list) {
             if (ch->is_element()) ++total_elems;
         }
-        std::unordered_map<std::string_view, int> tag_totals;
-        std::unordered_map<std::string_view, int> tag_seen;
+        SmallTagCounters tag_counts;
         const bool track_of_type = cindex.has_nth_of_type && total_elems > 1;
         if (track_of_type) {
-            tag_totals.reserve(16);
-            tag_seen.reserve(16);
             for (const auto& ch : list) {
-                if (ch->is_element()) ++tag_totals[ch->tag];
+                if (ch->is_element()) tag_counts.add_total(ch->tag);
             }
         }
         int elem_idx = 0;
         for (const auto& ch : list) {
+            if (!ch->is_element() && !ch->is_document()) {
+                if (ch->dirty_style_subtree) ch->dirty_style_subtree = false;
+                continue;
+            }
             SiblingInfo sinfo;
             const SiblingInfo* sptr = nullptr;
             if (ch->is_element()) {
@@ -3729,8 +3913,7 @@ void compute_rec(const Node* node, const ComputedStyle* parent, float root_font,
                 sinfo.elem_index = elem_idx;
                 sinfo.total_elems = total_elems;
                 if (track_of_type) {
-                    sinfo.of_type_index = ++tag_seen[ch->tag];
-                    sinfo.total_of_type = tag_totals[ch->tag];
+                    tag_counts.next_seen(ch->tag, sinfo.of_type_index, sinfo.total_of_type);
                 }
                 sptr = &sinfo;
             }
@@ -3777,14 +3960,14 @@ void compute_rec(const Node* node, const ComputedStyle* parent, float root_font,
         // Shadow tree ancestors start at the shadow host itself (self_bloom)
         walk_children_with_sibs(node->shadow_root->children, scoped, sc.ranks, sc.index,
                                 self_bloom, node, false, shadow_saves);
-        restore_counters(counters, shadow_saves);
+        if (!shadow_saves.empty()) restore_counters(counters, shadow_saves);
     }
 
     if (!node->children.empty()) {
         std::vector<CounterSave> child_saves;
         walk_children_with_sibs(node->children, sheets, sheet_ranks, rule_index,
                                 child_bloom, shadow_host, node->shadow_root != nullptr, child_saves);
-        restore_counters(counters, child_saves);
+        if (!child_saves.empty()) restore_counters(counters, child_saves);
     }
 }
 
@@ -3932,8 +4115,10 @@ StyleMap compute_styles(const Document& doc, const std::vector<Stylesheet>& auth
     for (const auto& s : author_sheets) all.push_back(&s);
 
     auto compiled = get_or_build_compiled(all, cache);
+    ScopedHasMemo has_memo;
 
     StyleMap out;
+    if (doc.next_id > 1) out.reserve(doc.next_id / 2u + 8u);
     StyleScratch scratch;
     ShadowSheetCache shadow_cache;
     ShadowRuleCache shadow_rule_cache;
@@ -3958,15 +4143,22 @@ StyleMap compute_styles(const Document& doc, const std::vector<Stylesheet>& auth
     return compute_styles(doc, author_sheets, MediaEnv{viewport_w, viewport_h, 1.0f, false}, nullptr);
 }
 
-void compute_styles_subtree(const Document& doc, const Node* subtree_root,
-                            const std::vector<Stylesheet>& author_sheets,
-                            const MediaEnv& env, StyleMap& styles,
-                            StyleRuleCache* cache) {
-    if (!doc.root) return;
+namespace {
+
+// Returns true if a full document recompute was performed as fallback.
+bool compute_styles_subtree_impl(const Document& doc, const Node* subtree_root,
+                                 const std::vector<Stylesheet>& author_sheets,
+                                 const MediaEnv& env, StyleMap& styles,
+                                 StyleRuleCache* cache) {
+    if (!doc.root) return false;
+    if (subtree_root && !subtree_root->is_element() && !subtree_root->is_document()) {
+        if (subtree_root->dirty_style_subtree) const_cast<Node*>(subtree_root)->dirty_style_subtree = false;
+        return false;
+    }
     if (!subtree_root || subtree_root == doc.root.get() || styles.empty() ||
         (subtree_root->is_element() && subtree_root->tag == "html")) {
         styles = compute_styles(doc, author_sheets, env, cache);
-        return;
+        return true;
     }
 
     // Locate parent style and check if subtree_root lives inside a ShadowRoot
@@ -3980,7 +4172,7 @@ void compute_styles_subtree(const Document& doc, const Node* subtree_root,
     auto pit = style_parent_node ? styles.find(style_parent_node) : styles.end();
     if (pit == styles.end()) {
         styles = compute_styles(doc, author_sheets, env, cache);
-        return;
+        return true;
     }
     const ComputedStyle* parent_st = &pit->second;
 
@@ -4011,6 +4203,7 @@ void compute_styles_subtree(const Document& doc, const Node* subtree_root,
     all.push_back(&default_ua_stylesheet());
     for (const auto& s : author_sheets) all.push_back(&s);
     auto compiled = get_or_build_compiled(all, cache);
+    ScopedHasMemo has_memo;
 
     StyleScratch scratch;
     ShadowSheetCache shadow_cache;
@@ -4031,7 +4224,7 @@ void compute_styles_subtree(const Document& doc, const Node* subtree_root,
         compute_rec(subtree_root, parent_st, root_font, scoped, sc.ranks, sc.index,
                     compiled->reg_props, scratch, styles, env, shadow_cache, shadow_rule_cache,
                     host_sheets, counters, saves, anc_bloom, doc.url_hash, enclosing_shadow_host, nullptr, nullptr);
-        return;
+        return false;
     }
 
     // Recompute SiblingInfo for subtree_root if parent has element children
@@ -4062,16 +4255,29 @@ void compute_styles_subtree(const Document& doc, const Node* subtree_root,
     compute_rec(subtree_root, parent_st, root_font, all, compiled->ranks, compiled->rule_index,
                 compiled->reg_props, scratch, styles, env, shadow_cache, shadow_rule_cache,
                 host_sheets, counters, saves, anc_bloom, doc.url_hash, nullptr, nullptr, sptr);
+    return false;
+}
+
+} // namespace
+
+void compute_styles_subtree(const Document& doc, const Node* subtree_root,
+                            const std::vector<Stylesheet>& author_sheets,
+                            const MediaEnv& env, StyleMap& styles,
+                            StyleRuleCache* cache) {
+    compute_styles_subtree_impl(doc, subtree_root, author_sheets, env, styles, cache);
 }
 
 void update_styles(Document& doc, const std::vector<Stylesheet>& author_sheets,
-                   const MediaEnv& env, StyleMap& styles, StyleRuleCache* cache) {
+                   const MediaEnv& env, StyleMap& styles, StyleRuleCache* cache,
+                   std::vector<Node*>* out_dirty_roots) {
+    if (out_dirty_roots) out_dirty_roots->clear();
     if (!doc.root) return;
     if (doc.dirty_style || styles.empty()) {
         styles = compute_styles(doc, author_sheets, env, cache);
         if (doc.has_subtree_dirty_style) clear_dirty_subtree_flags(doc.root.get());
         doc.dirty_style = false;
         doc.has_subtree_dirty_style = false;
+        if (out_dirty_roots) out_dirty_roots->push_back(doc.root.get());
         return;
     }
     if (!doc.has_subtree_dirty_style) return;
@@ -4079,9 +4285,18 @@ void update_styles(Document& doc, const std::vector<Stylesheet>& author_sheets,
     std::vector<Node*> dirty_roots;
     collect_dirty_subtrees(doc.root.get(), dirty_roots);
     for (Node* r : dirty_roots) {
-        compute_styles_subtree(doc, r, author_sheets, env, styles, cache);
+        if (compute_styles_subtree_impl(doc, r, author_sheets, env, styles, cache)) {
+            clear_dirty_subtree_flags(doc.root.get());
+            doc.has_subtree_dirty_style = false;
+            if (out_dirty_roots) {
+                out_dirty_roots->clear();
+                out_dirty_roots->push_back(doc.root.get());
+            }
+            return;
+        }
     }
     doc.has_subtree_dirty_style = false;
+    if (out_dirty_roots) *out_dirty_roots = std::move(dirty_roots);
 }
 
 } // namespace brwsr

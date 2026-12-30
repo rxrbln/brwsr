@@ -23,6 +23,7 @@
 #include <vector>
 
 #ifdef BRWSR_HAS_OPENSSL
+#include <deque>
 #include <list>
 #include <mutex>
 #include <unordered_map>
@@ -76,6 +77,14 @@ bool read_exact_cancelable(int fd, uint8_t* dst, size_t n, const CancelToken& ca
 #endif
         ssize_t r = ::recv(fd, dst + got, n - got, 0);
         if (r < 0 && errno == EINTR) continue;
+#ifndef BRWSR_KRNL
+        if (r < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            if (cancel.gen == nullptr && deadline_ms <= 0) {
+                if (!wait_fd_cancelable(fd, POLLIN, cancel, tls_monotonic_ms() + 10000)) return false;
+            }
+            continue;
+        }
+#endif
         if (r <= 0) return false;
         got += static_cast<size_t>(r);
     }
@@ -95,6 +104,14 @@ bool write_all_cancelable(int fd, const uint8_t* src, size_t n, const CancelToke
 #endif
         ssize_t w = ::send(fd, src + sent, n - sent, 0);
         if (w < 0 && errno == EINTR) continue;
+#ifndef BRWSR_KRNL
+        if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            if (cancel.gen == nullptr && deadline_ms <= 0) {
+                if (!wait_fd_cancelable(fd, POLLOUT, cancel, tls_monotonic_ms() + 10000)) return false;
+            }
+            continue;
+        }
+#endif
         if (w <= 0) return false;
         sent += static_cast<size_t>(w);
     }
@@ -174,11 +191,13 @@ void make_nonce(uint8_t out[12], const uint8_t iv[12], uint64_t seq) {
 }
 
 #ifdef BRWSR_HAS_OPENSSL
-// Namespace-scope OpenSSL shared context & LRU SSL_SESSION cache (safe under -fno-threadsafe-statics)
+// Namespace-scope OpenSSL shared context & LRU single-use TLS 1.3 ticket FIFO cache
+// (RFC 8446 §C.4: store up to 4 tickets per (host, port) and pop on use; safe under -fno-threadsafe-statics)
 struct SslSessionCache {
-    static constexpr size_t kMaxSessions = 256;
+    static constexpr size_t kMaxHosts = 256;
+    static constexpr size_t kMaxTicketsPerHost = 4;
     struct Entry {
-        SSL_SESSION* sess = nullptr;
+        std::deque<SSL_SESSION*> tickets;
         std::list<std::string>::iterator lru_it;
     };
     std::mutex mu;
@@ -187,7 +206,9 @@ struct SslSessionCache {
 
     ~SslSessionCache() {
         for (auto& kv : map) {
-            if (kv.second.sess) SSL_SESSION_free(kv.second.sess);
+            for (SSL_SESSION* s : kv.second.tickets) {
+                if (s) SSL_SESSION_free(s);
+            }
         }
         map.clear();
         lru.clear();
@@ -202,33 +223,48 @@ struct SslSessionCache {
         std::lock_guard<std::mutex> lk(mu);
         auto it = map.find(key);
         if (it != map.end()) {
-            if (it->second.sess) SSL_SESSION_free(it->second.sess);
-            it->second.sess = sess;
+            while (it->second.tickets.size() >= kMaxTicketsPerHost) {
+                if (it->second.tickets.front()) SSL_SESSION_free(it->second.tickets.front());
+                it->second.tickets.pop_front();
+            }
+            it->second.tickets.push_back(sess);
             lru.splice(lru.begin(), lru, it->second.lru_it);
             return;
         }
-        while (map.size() >= kMaxSessions && !lru.empty()) {
+        while (map.size() >= kMaxHosts && !lru.empty()) {
             const std::string& old_key = lru.back();
             auto oit = map.find(old_key);
             if (oit != map.end()) {
-                if (oit->second.sess) SSL_SESSION_free(oit->second.sess);
+                for (SSL_SESSION* s : oit->second.tickets) {
+                    if (s) SSL_SESSION_free(s);
+                }
                 map.erase(oit);
             }
             lru.pop_back();
         }
         lru.push_front(key);
-        map.emplace(key, Entry{sess, lru.begin()});
+        Entry e;
+        e.tickets.push_back(sess);
+        e.lru_it = lru.begin();
+        map.emplace(key, std::move(e));
     }
 
-    // Returns an up-reffed SSL_SESSION* (caller must SSL_SESSION_free), or nullptr.
-    SSL_SESSION* get(const std::string& key) {
+    // Pops the oldest ticket from the FIFO queue and transfers ownership to caller
+    // (caller must SSL_SESSION_free), or returns nullptr if none are queued.
+    SSL_SESSION* pop(const std::string& key) {
         if (key.empty()) return nullptr;
         std::lock_guard<std::mutex> lk(mu);
         auto it = map.find(key);
-        if (it == map.end() || !it->second.sess) return nullptr;
-        lru.splice(lru.begin(), lru, it->second.lru_it);
-        SSL_SESSION_up_ref(it->second.sess);
-        return it->second.sess;
+        if (it == map.end() || it->second.tickets.empty()) return nullptr;
+        SSL_SESSION* sess = it->second.tickets.front();
+        it->second.tickets.pop_front();
+        if (it->second.tickets.empty()) {
+            lru.erase(it->second.lru_it);
+            map.erase(it);
+        } else {
+            lru.splice(lru.begin(), lru, it->second.lru_it);
+        }
+        return sess;
     }
 };
 
@@ -267,6 +303,7 @@ SSL_CTX* get_shared_ssl_ctx() {
 
 struct TlsStream::Impl {
     int fd = -1;
+    bool is_nonblock = false;
 #ifdef BRWSR_HAS_OPENSSL
     SSL_CTX* ctx = nullptr;
     SSL*     ssl = nullptr;
@@ -583,8 +620,14 @@ bool TlsStream::connect(int sock_fd, const std::string& host, std::string& error
 bool TlsStream::connect(int sock_fd, const std::string& host, std::string& error, bool offer_h2,
                         uint16_t port, const CancelToken& cancel, int timeout_ms) {
     _impl->fd = sock_fd;
+    _impl->is_nonblock = false;
     if (host.empty() || host.size() > 255) { error = "TLS invalid hostname"; return false; }
     if (cancel.is_cancelled()) { error = "TLS handshake cancelled"; return false; }
+
+#ifndef BRWSR_KRNL
+    int orig_flags = ::fcntl(sock_fd, F_GETFL, 0);
+    _impl->is_nonblock = (orig_flags >= 0 && (orig_flags & O_NONBLOCK) != 0);
+#endif
 
 #ifdef BRWSR_HAS_OPENSSL
     SSL_CTX* shared_ctx = get_shared_ssl_ctx();
@@ -597,7 +640,7 @@ bool TlsStream::connect(int sock_fd, const std::string& host, std::string& error
     }
     SSL_set_fd(_impl->ssl, sock_fd);
 
-    // Session resumption cache keyed by (lowercase host, port)
+    // Session resumption ticket FIFO queue keyed by (lowercase host, port)
     _impl->session_key.clear();
     _impl->session_key.reserve(host.size() + 8);
     for (char c : host) {
@@ -608,7 +651,7 @@ bool TlsStream::connect(int sock_fd, const std::string& host, std::string& error
     if (g_ssl_key_ex_idx >= 0) {
         SSL_set_ex_data(_impl->ssl, g_ssl_key_ex_idx, &_impl->session_key);
     }
-    if (SSL_SESSION* cached_sess = g_ssl_session_cache.get(_impl->session_key)) {
+    if (SSL_SESSION* cached_sess = g_ssl_session_cache.pop(_impl->session_key)) {
         SSL_set_session(_impl->ssl, cached_sess);
         SSL_SESSION_free(cached_sess);
     }
@@ -635,9 +678,9 @@ bool TlsStream::connect(int sock_fd, const std::string& host, std::string& error
         }
     }
 
-    // Non-blocking handshake loop with <=50 ms cancel-aware poll slices
-    int orig_flags = ::fcntl(sock_fd, F_GETFL, 0);
-    if (orig_flags >= 0 && (orig_flags & O_NONBLOCK) == 0) {
+    // Non-blocking handshake loop with <=50 ms cancel-aware poll slices.
+    // Zero fcntl() syscalls when socket is already permanently O_NONBLOCK.
+    if (!_impl->is_nonblock && orig_flags >= 0) {
         ::fcntl(sock_fd, F_SETFL, orig_flags | O_NONBLOCK);
     }
     const int64_t deadline_ms = tls_monotonic_ms() + (timeout_ms > 0 ? timeout_ms : 5000);
@@ -661,7 +704,7 @@ bool TlsStream::connect(int sock_fd, const std::string& host, std::string& error
         }
         break;
     }
-    if (orig_flags >= 0 && (orig_flags & O_NONBLOCK) == 0) {
+    if (!_impl->is_nonblock && orig_flags >= 0) {
         ::fcntl(sock_fd, F_SETFL, orig_flags);
     }
 
@@ -792,9 +835,14 @@ ssize_t TlsStream::read_cancelable(uint8_t* buf, size_t len, const CancelToken& 
         return r;
     }
     const int64_t deadline_ms = tls_monotonic_ms() + (timeout_ms > 0 ? timeout_ms : 10000);
-    int orig_flags = ::fcntl(_impl->fd, F_GETFL, 0);
-    if (orig_flags >= 0 && (orig_flags & O_NONBLOCK) == 0) {
-        ::fcntl(_impl->fd, F_SETFL, orig_flags | O_NONBLOCK);
+    int orig_flags = -1;
+    if (!_impl->is_nonblock) {
+        orig_flags = ::fcntl(_impl->fd, F_GETFL, 0);
+        if (orig_flags >= 0 && (orig_flags & O_NONBLOCK) == 0) {
+            ::fcntl(_impl->fd, F_SETFL, orig_flags | O_NONBLOCK);
+        } else if (orig_flags >= 0) {
+            _impl->is_nonblock = true;
+        }
     }
     ssize_t ret = -1;
     for (;;) {
@@ -829,7 +877,7 @@ ssize_t TlsStream::read_cancelable(uint8_t* buf, size_t len, const CancelToken& 
         ret = -1;
         break;
     }
-    if (orig_flags >= 0 && (orig_flags & O_NONBLOCK) == 0) {
+    if (!_impl->is_nonblock && orig_flags >= 0 && (orig_flags & O_NONBLOCK) == 0) {
         ::fcntl(_impl->fd, F_SETFL, orig_flags);
     }
     return ret;
@@ -885,9 +933,14 @@ ssize_t TlsStream::write_cancelable(const uint8_t* buf, size_t len, const Cancel
 #elif defined(BRWSR_HAS_OPENSSL)
     if (!_impl->ssl || _impl->fd < 0) return -1;
     const int64_t deadline_ms = tls_monotonic_ms() + (timeout_ms > 0 ? timeout_ms : 10000);
-    int orig_flags = ::fcntl(_impl->fd, F_GETFL, 0);
-    if (orig_flags >= 0 && (orig_flags & O_NONBLOCK) == 0) {
-        ::fcntl(_impl->fd, F_SETFL, orig_flags | O_NONBLOCK);
+    int orig_flags = -1;
+    if (!_impl->is_nonblock) {
+        orig_flags = ::fcntl(_impl->fd, F_GETFL, 0);
+        if (orig_flags >= 0 && (orig_flags & O_NONBLOCK) == 0) {
+            ::fcntl(_impl->fd, F_SETFL, orig_flags | O_NONBLOCK);
+        } else if (orig_flags >= 0) {
+            _impl->is_nonblock = true;
+        }
     }
     ssize_t ret = -1;
     for (;;) {
@@ -914,7 +967,7 @@ ssize_t TlsStream::write_cancelable(const uint8_t* buf, size_t len, const Cancel
         ret = -1;
         break;
     }
-    if (orig_flags >= 0 && (orig_flags & O_NONBLOCK) == 0) {
+    if (!_impl->is_nonblock && orig_flags >= 0 && (orig_flags & O_NONBLOCK) == 0) {
         ::fcntl(_impl->fd, F_SETFL, orig_flags);
     }
     return ret;
@@ -1068,14 +1121,19 @@ TlsIdleState TlsStream::check_idle_alive() {
 
     // Socket has readable TLS records: drain non-application records (e.g. TLS 1.3 NewSessionTicket)
     // via non-blocking SSL_peek without consuming application bytes.
-    int orig_flags = ::fcntl(_impl->fd, F_GETFL, 0);
-    if (orig_flags >= 0 && (orig_flags & O_NONBLOCK) == 0) {
-        ::fcntl(_impl->fd, F_SETFL, orig_flags | O_NONBLOCK);
+    int orig_flags = -1;
+    if (!_impl->is_nonblock) {
+        orig_flags = ::fcntl(_impl->fd, F_GETFL, 0);
+        if (orig_flags >= 0 && (orig_flags & O_NONBLOCK) == 0) {
+            ::fcntl(_impl->fd, F_SETFL, orig_flags | O_NONBLOCK);
+        } else if (orig_flags >= 0) {
+            _impl->is_nonblock = true;
+        }
     }
     uint8_t b = 0;
     int r = SSL_peek(_impl->ssl, &b, 1);
     int err = (r <= 0) ? SSL_get_error(_impl->ssl, r) : SSL_ERROR_NONE;
-    if (orig_flags >= 0 && (orig_flags & O_NONBLOCK) == 0) {
+    if (!_impl->is_nonblock && orig_flags >= 0 && (orig_flags & O_NONBLOCK) == 0) {
         ::fcntl(_impl->fd, F_SETFL, orig_flags);
     }
 
@@ -1096,14 +1154,19 @@ TlsIdleState TlsStream::check_idle_alive() {
     if (pr == 0 || (pfd.revents & POLLIN) == 0) return TlsIdleState::Alive;
 
     // Drain any TLS 1.3 NewSessionTicket (handshake type 22) records cleanly without blocking.
-    int orig_flags = ::fcntl(_impl->fd, F_GETFL, 0);
-    if (orig_flags >= 0 && (orig_flags & O_NONBLOCK) == 0) {
-        ::fcntl(_impl->fd, F_SETFL, orig_flags | O_NONBLOCK);
+    int orig_flags = -1;
+    if (!_impl->is_nonblock) {
+        orig_flags = ::fcntl(_impl->fd, F_GETFL, 0);
+        if (orig_flags >= 0 && (orig_flags & O_NONBLOCK) == 0) {
+            ::fcntl(_impl->fd, F_SETFL, orig_flags | O_NONBLOCK);
+        } else if (orig_flags >= 0) {
+            _impl->is_nonblock = true;
+        }
     }
     uint8_t dummy = 0;
     size_t got = 0;
     TlsIoResult res = try_read_nonblock(&dummy, 1, got);
-    if (orig_flags >= 0 && (orig_flags & O_NONBLOCK) == 0) {
+    if (!_impl->is_nonblock && orig_flags >= 0 && (orig_flags & O_NONBLOCK) == 0) {
         ::fcntl(_impl->fd, F_SETFL, orig_flags);
     }
     if (res == TlsIoResult::WantRead || res == TlsIoResult::WantWrite) {
@@ -1143,6 +1206,7 @@ void TlsStream::close() {
     _impl->rx_plain.clear();
     _impl->rx_off = 0;
     _impl->native_ready = false;
+    _impl->is_nonblock = false;
     _impl->fd = -1;
 }
 

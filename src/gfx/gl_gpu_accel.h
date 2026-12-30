@@ -13,18 +13,6 @@
 
 namespace brwsr {
 
-// Independent 4-corner radii in CSS pixel order: top-left, top-right, bottom-right, bottom-left.
-struct CornerRadii {
-    float tl = 0.0f;
-    float tr = 0.0f;
-    float br = 0.0f;
-    float bl = 0.0f;
-
-    static constexpr CornerRadii zero() { return {0.0f, 0.0f, 0.0f, 0.0f}; }
-    static constexpr CornerRadii uniform(float r) { return {r, r, r, r}; }
-    constexpr bool any() const { return tl > 0.0f || tr > 0.0f || br > 0.0f || bl > 0.0f; }
-};
-
 // W3C Filter Effects Level 1 color-matrix filter parameters evaluated in a single GPU pass.
 struct CssFilterParams {
     float brightness     = 1.0f; // >= 0 (1 = identity)
@@ -41,33 +29,6 @@ struct CssFilterParams {
     // Builds column-major 4x4 color matrix (mat16) + 4-component additive bias (bias4)
     // such that out_rgba = clamp(mat4 * in_rgba + bias4, 0, 1).
     void build_color_matrix(float mat16[16], float bias4[4]) const;
-};
-
-static constexpr int kMaxGpuGradientStops = 16;
-
-struct GpuGradientStop {
-    Color color;
-    float position = 0.0f; // normalized stop position (typically 0..1)
-};
-
-enum class GpuGradientKind : uint8_t {
-    Linear = 0,
-    Radial = 1,
-    Conic  = 2,
-};
-
-struct GpuGradientParams {
-    GpuGradientKind kind = GpuGradientKind::Linear;
-    bool            repeating = false;
-    // Rect-local pixel coordinates (origin at top-left of destination rect):
-    //   Linear: (x0, y0) -> (x1, y1) gradient line
-    //   Radial: center (x0, y0), ellipse radii (x1, y1)
-    //   Conic:  center (x0, y0), x1 = start angle in radians (0 = 12 o'clock, clockwise)
-    float           x0 = 0.0f, y0 = 0.0f, x1 = 0.0f, y1 = 0.0f;
-    int             stop_count = 0;
-    GpuGradientStop stops[kMaxGpuGradientStops]{};
-    CornerRadii     radii{};
-    float           opacity = 1.0f;
 };
 
 // Batched glyph quad for GPU glyph atlas text rendering.
@@ -157,11 +118,13 @@ public:
     void clear_transform();
     void set_scissor(const Rect& clip_rect);
     void clear_scissor();
+    void invalidate_tex0();
     void flush();
     void end_frame();
 
     // 2. Streaming VBO Quad/Batch Renderer
     void draw_solid_quad(Rect r, Color c, float opacity = 1.0f);
+    void draw_solid_triangles(const float* xy, size_t vert_count, Color c, float opacity = 1.0f);
     void draw_textured_quad(uint32_t tex_id, Rect r,
                             float u0, float v0, float u1, float v1,
                             Color tint = Color::white(), float opacity = 1.0f);

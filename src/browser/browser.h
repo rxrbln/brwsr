@@ -21,10 +21,14 @@
 #include "net/http.h"
 #include "platform/platform.h"
 
+#include <atomic>
 #include <memory>
 #include <string>
 #include <unordered_set>
 #include <vector>
+#ifndef BRWSR_KRNL
+#include <mutex>
+#endif
 
 namespace brwsr {
 
@@ -104,6 +108,16 @@ struct DownloadRecord {
     size_t bytes = 0;
     bool completed = false;
     bool failed = false;
+};
+
+struct ScrollableRegion {
+    Rect  rect;
+    bool  can_x = false;
+    bool  can_y = false;
+    float scroll_x = 0.0f;
+    float scroll_y = 0.0f;
+    float max_x = 0.0f;
+    float max_y = 0.0f;
 };
 
 class Browser {
@@ -193,6 +207,7 @@ public:
     void copy_overlay_cmds(std::vector<DrawCmd>& out) const;
     bool has_interactive_overlay() const { return _open_select != nullptr || _ctx_open || _devtools_open; }
     std::shared_ptr<const DisplayList> page_display_list_snapshot() const { return _page_dl_snap; }
+    std::shared_ptr<const std::vector<ScrollableRegion>> scrollable_regions_snapshot() const { return _scrollable_regions_snap; }
 
     // Multi-Tab UI
     size_t tab_count() const { return _tabs.size(); }
@@ -282,6 +297,8 @@ private:
     void update_viewport_metrics();
     void sync_js_visual_viewport();
     void screen_to_doc(float sx, float sy, float& doc_x, float& doc_y) const;
+    void preload_html_subresources(std::string_view html);
+    void rebuild_scrollable_regions();
     void collect_resources(Node* node);
     bool sync_stylesheets();
     void load_web_fonts();
@@ -381,6 +398,9 @@ private:
         std::vector<Stylesheet> sheets;
         std::shared_ptr<Document> doc_keepalive;
         std::unique_ptr<LayoutBox> layout;
+        StyleRuleCache rule_cache;
+        ImageCache images;
+        SoftwareRenderer sw;
         std::unordered_set<uint32_t> executed_scripts;
     };
     std::unordered_map<uint32_t, IframeState> _iframes;
@@ -393,6 +413,8 @@ private:
     std::vector<Stylesheet> _author_sheets;
     std::vector<std::string> _loaded_sheet_keys;
     std::unordered_map<std::string, Stylesheet> _parsed_sheet_cache;
+    bool _sheets_synced = false;
+    bool _fonts_synced = false;
     StyleMap _styles;
     StyleRuleCache _style_rule_cache;
     ImageCache _images;
@@ -400,8 +422,24 @@ private:
     std::unique_ptr<LayoutBox> _layout;
     DisplayList _dl;
     std::shared_ptr<const DisplayList> _page_dl_snap;
+    std::shared_ptr<const std::vector<ScrollableRegion>> _scrollable_regions_snap;
     bool _has_hover_rules = false;
     std::vector<const Node*> _animated_nodes;
+
+    struct PendingFontFetch {
+        std::string family;
+        int weight = 400;
+        bool italic = false;
+    };
+    struct BgDownloadState {
+        std::atomic<uint64_t> cancel_gen{0};
+        std::atomic<int> active_count{0};
+#ifndef BRWSR_KRNL
+        std::mutex mu;
+#endif
+        std::vector<DownloadRecord> completed;
+    };
+    std::shared_ptr<BgDownloadState> _bg_downloads = std::make_shared<BgDownloadState>();
 
     std::unordered_set<uint32_t>    _executed_scripts;
     std::unordered_set<std::string> _seen_module_urls;
@@ -411,6 +449,7 @@ private:
     std::unordered_set<std::string> _failed_image_urls;
     std::unordered_set<std::string> _failed_iframe_keys;
     std::unordered_map<uint64_t, std::string> _pending_async_images;
+    std::unordered_map<uint64_t, PendingFontFetch> _pending_async_fonts;
     std::unordered_map<uint64_t, std::pair<std::string, std::string>> _pending_async_downloads;
     bool                            _initial_load_done = false;
     int64_t                         _load_start_ms = 0;

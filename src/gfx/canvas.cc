@@ -88,6 +88,7 @@ void Canvas2D::resize(int width, int height) {
     _img->height = h;
     _img->rgba.assign(static_cast<size_t>(w) * h * 4, 0);
     ++_img->anim_version;
+    ++_img->content_version;
     _state = State{};
     _stack.clear();
     _path.clear();
@@ -95,7 +96,10 @@ void Canvas2D::resize(int width, int height) {
 
 void Canvas2D::mark_mutated() {
     // Keep existing gl_tex_id alive so GlRenderer updates it in-place with glTexSubImage2D!
-    if (_img) ++_img->anim_version;
+    if (_img) {
+        ++_img->anim_version;
+        ++_img->content_version;
+    }
 }
 
 void Canvas2D::save() {
@@ -167,12 +171,13 @@ void Canvas2D::set_font(std::string_view css_font) {
 void Canvas2D::set_text_align(std::string_view align) { _state.text_align = ascii_lower(align); }
 void Canvas2D::set_text_baseline(std::string_view baseline) { _state.text_baseline = ascii_lower(baseline); }
 
-void Canvas2D::blend_px(int x, int y, Color c, uint8_t cov) {
-    if (!_img || x < 0 || y < 0 || x >= _img->width || y >= _img->height || cov == 0) return;
-    uint32_t sa = (static_cast<uint32_t>(c.a) * cov * static_cast<uint32_t>(std::round(_state.global_alpha * 255.0f)) + 32512u) / 65025u;
+namespace {
+
+inline void blend_px_ptr(uint8_t* dst, Color c, uint8_t cov, uint32_t ga_u8) {
+    if (cov == 0 || ga_u8 == 0) return;
+    uint32_t sa = (static_cast<uint32_t>(c.a) * cov * ga_u8 + 32512u) / 65025u;
     if (sa == 0) return;
-    uint8_t* dst = _img->rgba.data() + (static_cast<size_t>(y) * _img->width + static_cast<size_t>(x)) * 4;
-    if (sa >= 255) {
+    if (sa >= 255u) {
         dst[0] = c.r; dst[1] = c.g; dst[2] = c.b; dst[3] = 255;
         return;
     }
@@ -180,16 +185,39 @@ void Canvas2D::blend_px(int x, int y, Color c, uint8_t cov) {
     uint32_t inv_sa = 255u - sa;
     uint32_t out_a = sa + (da * inv_sa + 127u) / 255u;
     if (out_a == 0) return;
-    for (int ch = 0; ch < 3; ++ch) {
-        uint8_t sc = (ch == 0) ? c.r : (ch == 1 ? c.g : c.b);
-        uint32_t premul = sc * sa + (dst[ch] * da * inv_sa + 127u) / 255u;
-        dst[ch] = static_cast<uint8_t>(std::min<uint32_t>(255u, (premul + out_a / 2u) / out_a));
-    }
+    uint32_t da_inv = da * inv_sa;
+    uint32_t half_a = out_a >> 1;
+    dst[0] = static_cast<uint8_t>(std::min<uint32_t>(255u, (c.r * sa + (dst[0] * da_inv + 127u) / 255u + half_a) / out_a));
+    dst[1] = static_cast<uint8_t>(std::min<uint32_t>(255u, (c.g * sa + (dst[1] * da_inv + 127u) / 255u + half_a) / out_a));
+    dst[2] = static_cast<uint8_t>(std::min<uint32_t>(255u, (c.b * sa + (dst[2] * da_inv + 127u) / 255u + half_a) / out_a));
     dst[3] = static_cast<uint8_t>(std::min<uint32_t>(255u, out_a));
+}
+
+#ifdef BRWSR_KRNL
+std::vector<std::pair<float, int>> g_poly_xs;
+std::vector<uint8_t> g_poly_cov_row;
+#else
+thread_local std::vector<std::pair<float, int>> g_poly_xs;
+thread_local std::vector<uint8_t> g_poly_cov_row;
+#endif
+
+} // namespace
+
+void Canvas2D::blend_px(int x, int y, Color c, uint8_t cov) {
+    if (!_img || x < 0 || y < 0 || x >= _img->width || y >= _img->height || cov == 0) return;
+    const uint32_t ga_u8 = static_cast<uint32_t>(std::round(_state.global_alpha * 255.0f));
+    uint8_t* dst = _img->rgba.data() + (static_cast<size_t>(y) * _img->width + static_cast<size_t>(x)) * 4;
+    blend_px_ptr(dst, c, cov, ga_u8);
 }
 
 void Canvas2D::fill_polys(const std::vector<Subpath>& polys, Color solid, const CanvasGradientSpec& grad, bool evenodd) {
     if (!_img || polys.empty()) return;
+    const uint32_t ga_u8 = static_cast<uint32_t>(std::round(_state.global_alpha * 255.0f));
+    if (ga_u8 == 0) return;
+    const bool use_grad = (grad.type != CanvasGradientSpec::Type::None);
+    const uint32_t solid_eff_a = use_grad ? 0u : ((static_cast<uint32_t>(solid.a) * ga_u8 + 127u) / 255u);
+    if (!use_grad && solid_eff_a == 0) return;
+
     const int w = _img->width, h = _img->height;
     float min_y = static_cast<float>(h), max_y = 0.0f;
     for (const auto& sp : polys) {
@@ -202,12 +230,18 @@ void Canvas2D::fill_polys(const std::vector<Subpath>& polys, Color solid, const 
     int y1 = std::min(h - 1, static_cast<int>(std::ceil(max_y)));
     if (y0 > y1) return;
 
-    const bool use_grad = (grad.type != CanvasGradientSpec::Type::None);
-    std::vector<std::pair<float, int>> xs;
-    std::vector<uint8_t> cov_row(static_cast<size_t>(w), 0);
+    auto& xs = g_poly_xs;
+    auto& cov_row = g_poly_cov_row;
+    if (cov_row.size() < static_cast<size_t>(w)) cov_row.resize(static_cast<size_t>(w), 0);
+
+    const uint8_t opaque_px[4] = {solid.r, solid.g, solid.b, 255};
+    uint32_t opaque_word = 0;
+    std::memcpy(&opaque_word, opaque_px, 4);
+    const uint32_t solid_inv_a = 255u - solid_eff_a;
 
     for (int y = y0; y <= y1; ++y) {
-        std::fill(cov_row.begin(), cov_row.end(), 0);
+        int row_x0 = w;
+        int row_x1 = 0;
         constexpr int kSS = 4;
         for (int sy = 0; sy < kSS; ++sy) {
             float sample_y = static_cast<float>(y) + (static_cast<float>(sy) + 0.5f) / kSS;
@@ -232,7 +266,11 @@ void Canvas2D::fill_polys(const std::vector<Subpath>& polys, Color solid, const 
                 for (size_t i = 0; i + 1 < xs.size(); i += 2) {
                     int x0 = std::max(0, static_cast<int>(std::floor(xs[i].first)));
                     int x1 = std::min(w, static_cast<int>(std::ceil(xs[i + 1].first)));
-                    for (int x = x0; x < x1; ++x) cov_row[static_cast<size_t>(x)] += (255 / kSS);
+                    if (x0 < x1) {
+                        if (x0 < row_x0) row_x0 = x0;
+                        if (x1 > row_x1) row_x1 = x1;
+                        for (int x = x0; x < x1; ++x) cov_row[static_cast<size_t>(x)] += (255 / kSS);
+                    }
                 }
             } else {
                 int wind = 0;
@@ -241,18 +279,65 @@ void Canvas2D::fill_polys(const std::vector<Subpath>& polys, Color solid, const 
                     if (wind != 0) {
                         int x0 = std::max(0, static_cast<int>(std::floor(xs[i].first)));
                         int x1 = std::min(w, static_cast<int>(std::ceil(xs[i + 1].first)));
-                        for (int x = x0; x < x1; ++x) cov_row[static_cast<size_t>(x)] += (255 / kSS);
+                        if (x0 < x1) {
+                            if (x0 < row_x0) row_x0 = x0;
+                            if (x1 > row_x1) row_x1 = x1;
+                            for (int x = x0; x < x1; ++x) cov_row[static_cast<size_t>(x)] += (255 / kSS);
+                        }
                     }
                 }
             }
         }
-        for (int x = 0; x < w; ++x) {
-            uint8_t cv = cov_row[static_cast<size_t>(x)];
-            if (cv == 0) continue;
-            if (cv >= 252) cv = 255;
-            Color col = use_grad ? grad.sample(static_cast<float>(x) + 0.5f, static_cast<float>(y) + 0.5f) : solid;
-            blend_px(x, y, col, cv);
+        if (row_x0 >= row_x1) continue;
+        uint8_t* row_dst = _img->rgba.data() + static_cast<size_t>(y) * static_cast<size_t>(w) * 4u;
+        if (!use_grad) {
+            int x = row_x0;
+            while (x < row_x1) {
+                uint8_t cv = cov_row[static_cast<size_t>(x)];
+                if (cv == 0) { ++x; continue; }
+                if (cv >= 252) {
+                    int start = x;
+                    while (x < row_x1 && cov_row[static_cast<size_t>(x)] >= 252) ++x;
+                    const int span = x - start;
+                    uint8_t* dst = row_dst + static_cast<size_t>(start) * 4u;
+                    if (solid_eff_a >= 255u) {
+                        int i = 0;
+                        for (; i + 4 <= span; i += 4, dst += 16) {
+                            std::memcpy(dst + 0,  &opaque_word, 4);
+                            std::memcpy(dst + 4,  &opaque_word, 4);
+                            std::memcpy(dst + 8,  &opaque_word, 4);
+                            std::memcpy(dst + 12, &opaque_word, 4);
+                        }
+                        for (; i < span; ++i, dst += 4) std::memcpy(dst, &opaque_word, 4);
+                    } else {
+                        for (int i = 0; i < span; ++i, dst += 4) {
+                            uint32_t da = dst[3];
+                            uint32_t out_a = solid_eff_a + (da * solid_inv_a + 127u) / 255u;
+                            if (out_a == 0) continue;
+                            uint32_t da_inv = da * solid_inv_a;
+                            uint32_t half_a = out_a >> 1;
+                            dst[0] = static_cast<uint8_t>(std::min<uint32_t>(255u, (solid.r * solid_eff_a + (dst[0] * da_inv + 127u) / 255u + half_a) / out_a));
+                            dst[1] = static_cast<uint8_t>(std::min<uint32_t>(255u, (solid.g * solid_eff_a + (dst[1] * da_inv + 127u) / 255u + half_a) / out_a));
+                            dst[2] = static_cast<uint8_t>(std::min<uint32_t>(255u, (solid.b * solid_eff_a + (dst[2] * da_inv + 127u) / 255u + half_a) / out_a));
+                            dst[3] = static_cast<uint8_t>(std::min<uint32_t>(255u, out_a));
+                        }
+                    }
+                } else {
+                    blend_px_ptr(row_dst + static_cast<size_t>(x) * 4u, solid, cv, ga_u8);
+                    ++x;
+                }
+            }
+        } else {
+            const float fy = static_cast<float>(y) + 0.5f;
+            for (int x = row_x0; x < row_x1; ++x) {
+                uint8_t cv = cov_row[static_cast<size_t>(x)];
+                if (cv == 0) continue;
+                if (cv >= 252) cv = 255;
+                Color col = grad.sample(static_cast<float>(x) + 0.5f, fy);
+                blend_px_ptr(row_dst + static_cast<size_t>(x) * 4u, col, cv, ga_u8);
+            }
         }
+        std::memset(cov_row.data() + row_x0, 0, static_cast<size_t>(row_x1 - row_x0));
     }
     mark_mutated();
 }
@@ -553,18 +638,25 @@ void Canvas2D::fill_text(std::string_view text, float x, float y, FontEngine& fo
     float pen_y = pt.second;
     const bool use_grad = (_state.fill_grad.type != CanvasGradientSpec::Type::None);
 
+    const uint32_t ga_u8 = static_cast<uint32_t>(std::round(_state.global_alpha * 255.0f));
+    if (ga_u8 == 0) return;
+    const int cw = _img->width, ch = _img->height;
     utf8::decode(text.data(), text.size(), [&](uint32_t cp) {
         if (cp == utf8::kInvalid) cp = utf8::kReplacement;
         const GlyphBitmap& g = fonts.glyph(cp, _state.font_family, _state.font_size, _state.font_weight, _state.font_italic);
         int gx = static_cast<int>(std::round(pen_x)) + g.bearing_x;
         int gy = static_cast<int>(std::round(pen_y)) - g.bearing_y;
-        for (int row = 0; row < g.height; ++row) {
-            for (int col = 0; col < g.width; ++col) {
-                uint8_t a = g.alpha[static_cast<size_t>(row) * g.width + static_cast<size_t>(col)];
+        int r0 = std::max(0, -gy), r1 = std::min(g.height, ch - gy);
+        int c0 = std::max(0, -gx), c1 = std::min(g.width, cw - gx);
+        for (int row = r0; row < r1; ++row) {
+            uint8_t* dst = _img->rgba.data() + (static_cast<size_t>(gy + row) * cw + static_cast<size_t>(gx + c0)) * 4u;
+            const uint8_t* src_a = g.alpha.data() + static_cast<size_t>(row) * g.width + static_cast<size_t>(c0);
+            for (int col = c0; col < c1; ++col, ++src_a, dst += 4) {
+                uint8_t a = *src_a;
                 if (a == 0) continue;
                 Color c = use_grad ? _state.fill_grad.sample(static_cast<float>(gx + col), static_cast<float>(gy + row))
                                    : _state.fill_color;
-                blend_px(gx + col, gy + row, c, a);
+                blend_px_ptr(dst, c, a, ga_u8);
             }
         }
         pen_x += g.advance;
@@ -597,6 +689,8 @@ void Canvas2D::draw_image(const Image& src, float sx, float sy, float sw, float 
         int y1 = static_cast<int>(std::ceil(std::clamp(max_y, 0.0f, static_cast<float>(_img->height))));
         if (x0 >= x1 || y0 >= y1) return;
 
+        const uint32_t ga_u8 = static_cast<uint32_t>(std::round(_state.global_alpha * 255.0f));
+        if (ga_u8 == 0) return;
         float inv_span_x = 1.0f / span_x;
         float inv_span_y = 1.0f / span_y;
         for (int py = y0; py < y1; ++py) {
@@ -604,12 +698,13 @@ void Canvas2D::draw_image(const Image& src, float sx, float sy, float sw, float 
             if (v < 0.0f || v >= 1.0f) continue;
             int isy = std::clamp(static_cast<int>(std::floor(sy + v * sh)), 0, src.height - 1);
             const uint8_t* src_row = src.rgba.data() + static_cast<size_t>(isy) * src.width * 4;
-            for (int px = x0; px < x1; ++px) {
+            uint8_t* dst_row = _img->rgba.data() + (static_cast<size_t>(py) * _img->width + static_cast<size_t>(x0)) * 4u;
+            for (int px = x0; px < x1; ++px, dst_row += 4) {
                 float u = (static_cast<float>(px) + 0.5f - p0.first) * inv_span_x;
                 if (u < 0.0f || u >= 1.0f) continue;
                 int isx = std::clamp(static_cast<int>(std::floor(sx + u * sw)), 0, src.width - 1);
                 const uint8_t* sp = src_row + static_cast<size_t>(isx) * 4;
-                if (sp[3] != 0) blend_px(px, py, {sp[0], sp[1], sp[2], sp[3]}, 255);
+                if (sp[3] != 0) blend_px_ptr(dst_row, {sp[0], sp[1], sp[2], sp[3]}, 255, ga_u8);
             }
         }
         mark_mutated();
@@ -659,11 +754,15 @@ void Canvas2D::draw_image(const Image& src, float sx, float sy, float sw, float 
         return static_cast<uint8_t>(std::clamp(static_cast<int>(std::round(val)), 0, 255));
     };
 
+    const uint32_t ga_u8 = static_cast<uint32_t>(std::round(_state.global_alpha * 255.0f));
+    if (ga_u8 == 0) return;
+
     for (int py = y0; py < y1; ++py) {
         float ry = static_cast<float>(py) + 0.5f - xf.f;
         float row_lx = inv_c * ry;
         float row_ly = inv_d * ry;
-        for (int px = x0; px < x1; ++px) {
+        uint8_t* dst_row = _img->rgba.data() + (static_cast<size_t>(py) * _img->width + static_cast<size_t>(x0)) * 4u;
+        for (int px = x0; px < x1; ++px, dst_row += 4) {
             float rx = static_cast<float>(px) + 0.5f - xf.e;
             float lx = inv_a * rx + row_lx;
             float ly = inv_b * rx + row_ly;
@@ -701,7 +800,7 @@ void Canvas2D::draw_image(const Image& src, float sx, float sy, float sw, float 
                 to_u8((p00[2] * a00 + p10[2] * a10 + p01[2] * a01 + p11[2] * a11) * inv_a_sum),
                 to_u8(a_sum)
             };
-            blend_px(px, py, col, 255);
+            blend_px_ptr(dst_row, col, 255, ga_u8);
         }
     }
     mark_mutated();

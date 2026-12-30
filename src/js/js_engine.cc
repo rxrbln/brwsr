@@ -24,6 +24,7 @@
 
 #include <cstdio>
 #include <cstdlib>
+#include <deque>
 #include <sys/stat.h>
 
 #ifdef BRWSR_HAS_RIVR_JS
@@ -114,6 +115,59 @@ struct DomBridge {
     u32         pid_style = UINT32_MAX;
     u32         pid_classList = UINT32_MAX;
     u32         pid_dataset = UINT32_MAX;
+    // Cached event property IDs (initialized once in init_dom_bindings)
+    u32         pid_ev_type = UINT32_MAX;
+    u32         pid_ev_bubbles = UINT32_MAX;
+    u32         pid_ev_cancelable = UINT32_MAX;
+    u32         pid_ev_composed = UINT32_MAX;
+    u32         pid_ev_defaultPrevented = UINT32_MAX;
+    u32         pid_ev_target = UINT32_MAX;
+    u32         pid_ev_currentTarget = UINT32_MAX;
+    u32         pid_ev_eventPhase = UINT32_MAX;
+    u32         pid_ev_view = UINT32_MAX;
+    u32         pid_ev_detail = UINT32_MAX;
+    u32         pid_ev_clientX = UINT32_MAX;
+    u32         pid_ev_clientY = UINT32_MAX;
+    u32         pid_ev_pageX = UINT32_MAX;
+    u32         pid_ev_pageY = UINT32_MAX;
+    u32         pid_ev_screenX = UINT32_MAX;
+    u32         pid_ev_screenY = UINT32_MAX;
+    u32         pid_ev_button = UINT32_MAX;
+    u32         pid_ev_buttons = UINT32_MAX;
+    u32         pid_ev_ctrlKey = UINT32_MAX;
+    u32         pid_ev_shiftKey = UINT32_MAX;
+    u32         pid_ev_altKey = UINT32_MAX;
+    u32         pid_ev_metaKey = UINT32_MAX;
+    u32         pid_ev_relatedTarget = UINT32_MAX;
+    u32         pid_ev_timeStamp = UINT32_MAX;
+    u32         pid_ev_stopProp = UINT32_MAX;
+    u32         pid_ev_stopImm = UINT32_MAX;
+    u32         pid_ev_composedPath = UINT32_MAX;
+    u32         pid_ev_pointerId = UINT32_MAX;
+    u32         pid_ev_pointerType = UINT32_MAX;
+    u32         pid_ev_isPrimary = UINT32_MAX;
+    u32         pid_ev_width = UINT32_MAX;
+    u32         pid_ev_height = UINT32_MAX;
+    u32         pid_ev_pressure = UINT32_MAX;
+    u32         pid_ev_key = UINT32_MAX;
+    u32         pid_ev_code = UINT32_MAX;
+    u32         pid_ev_keyCode = UINT32_MAX;
+    u32         pid_ev_which = UINT32_MAX;
+    u32         pid_ev_repeat = UINT32_MAX;
+    u32         pid_ev_data = UINT32_MAX;
+    u32         pid_ev_inputType = UINT32_MAX;
+    u32         pid_ev_submitter = UINT32_MAX;
+    u32         pid_on_mousemove = UINT32_MAX;
+    u32         pid_on_pointermove = UINT32_MAX;
+    u32         pid_on_mousedown = UINT32_MAX;
+    u32         pid_on_mouseup = UINT32_MAX;
+    u32         pid_on_pointerdown = UINT32_MAX;
+    u32         pid_on_pointerup = UINT32_MAX;
+    u32         pid_on_click = UINT32_MAX;
+    u32         pid_on_mouseover = UINT32_MAX;
+    u32         pid_on_mouseout = UINT32_MAX;
+    u32         pid_on_pointerover = UINT32_MAX;
+    u32         pid_on_pointerout = UINT32_MAX;
     u32         gid_proxy = UINT32_MAX;
     u32         gid_raf_clock = UINT32_MAX;
     u32         gid_ws_dispatch = UINT32_MAX;
@@ -159,7 +213,9 @@ struct DomBridge {
     std::unordered_map<uint32_t, std::unique_ptr<Canvas2D>> canvases;
     std::unordered_map<uint32_t, std::unique_ptr<WebGLContext>> webgl_contexts;
     std::unordered_set<uint32_t> dirty_webgl_nodes;
-    std::unique_ptr<FontEngine> canvas_fonts;
+    std::shared_ptr<FontEngine> canvas_fonts;
+    static constexpr size_t kMaxConsoleRing = 256;
+    std::deque<std::string> console_ring;
     std::unordered_map<uint32_t, std::unique_ptr<WebSocketClient>> websockets;
     uint32_t next_ws_id = 1;
     struct WorkerState {
@@ -325,15 +381,9 @@ struct DispatchDepthGuard {
     ~DispatchDepthGuard() { --depth; }
 };
 
-// Map active JSRuntime* -> DomBridge* (supports multiple JsEngine instances cleanly)
-std::unordered_map<JSRuntime*, DomBridge*>& bridge_map() {
-    static std::unordered_map<JSRuntime*, DomBridge*> m;
-    return m;
-}
-
-DomBridge* get_bridge(JSRuntime* rt) {
-    auto it = bridge_map().find(rt);
-    return (it != bridge_map().end()) ? it->second : nullptr;
+// Fast O(1) JSRuntime* -> DomBridge* lookup via hostMarkData (zero global hash lookup)
+inline DomBridge* get_bridge(JSRuntime* rt) {
+    return rt ? static_cast<DomBridge*>(rt->hostMarkData) : nullptr;
 }
 
 bool is_fragment(const Node* n) {
@@ -401,8 +451,13 @@ Node* find_node(DomBridge* b, uint32_t nid) {
     if (Node* n = b->doc->find_by_node_id(nid)) return n;
     auto dit = b->detached_nodes.find(nid);
     if (dit != b->detached_nodes.end()) return dit->second.get();
+    auto pit = b->node_ptrs.find(nid);
+    if (pit != b->node_ptrs.end() && pit->second) return pit->second;
     for (const auto& kv : b->detached_nodes) {
-        if (Node* hit = find_in_subtree(kv.second.get(), nid)) return hit;
+        if (Node* hit = find_in_subtree(kv.second.get(), nid)) {
+            b->node_ptrs[nid] = hit;
+            return hit;
+        }
     }
     return nullptr;
 }
@@ -411,7 +466,8 @@ Node* unwrap_node(JSRuntime* rt, JSVal v) {
     DomBridge* b = get_bridge(rt);
     if (!b || !b->doc || !isTag(v, TAG_OBJ)) return nullptr;
     if (asPtr<JSObject>(v) == b->doc_obj) return b->doc->root.get();
-    JSVal idv = rt->getProp(v, rt->internProp("__brwsr_nid"));
+    u32 nid_pid = (b->pid_nid != UINT32_MAX) ? b->pid_nid : rt->internProp("__brwsr_nid");
+    JSVal idv = rt->getProp(v, nid_pid);
     if (!isNum(idv)) return nullptr;
     return find_node(b, static_cast<uint32_t>(asNum(idv)));
 }
@@ -1017,7 +1073,7 @@ void mark_inline_style_dirty(DomBridge* b, Node* n, std::string_view prop,
     if (!b || !b->doc) return;
     if (is_paint_only_style_prop(prop, new_val) &&
         (old_val.empty() || is_paint_only_style_prop(prop, old_val))) {
-        b->doc->mark_style_dirty(n);
+        b->doc->mark_style_dirty(n, false);
         b->doc->dirty_paint = true;
     } else if (n && n->is_element()) {
         b->doc->mark_style_dirty(n);
@@ -1811,7 +1867,6 @@ JSVal wrap_node_list(DomBridge* b, const std::vector<Node*>& nodes) {
         arr->flags |= ARR_CUSTOM_PROTO;
         ArraySlabPool::markDirty(arr);
         rt->exoticProtos[arr] = fromPtr(TAG_OBJ, b->node_list_proto);
-        rt->markProtoChain(b->node_list_proto);
     }
     for (size_t i = 0; i < nodes.size(); ++i)
         arr->data[i] = wrap_node(b, nodes[i]);
@@ -1829,7 +1884,6 @@ JSVal wrap_html_collection(DomBridge* b, const std::vector<Node*>& nodes) {
         arr->flags |= ARR_CUSTOM_PROTO;
         ArraySlabPool::markDirty(arr);
         rt->exoticProtos[arr] = fromPtr(TAG_OBJ, b->html_collection_proto);
-        rt->markProtoChain(b->html_collection_proto);
     }
     for (size_t i = 0; i < nodes.size(); ++i)
         arr->data[i] = wrap_node(b, nodes[i]);
@@ -2147,7 +2201,7 @@ bool dispatch_event_internal(DomBridge* b, uint32_t start_nid, JSVal ev_val, boo
     auto pop_gf = [&]() { rt->gcTop = gf_ev.prev; };
 
     JSObject* ev = asPtr<JSObject>(roots[0]);
-    std::string ev_type = rt->toString(rt->getObjProp(ev, rt->internProp("type")));
+    std::string ev_type = rt->toString(rt->getObjProp(ev, b->pid_ev_type));
     if (ev_type.empty()) { pop_gf(); return false; }
 
     JSVal& target_val = roots[1];
@@ -2159,9 +2213,9 @@ bool dispatch_event_internal(DomBridge* b, uint32_t start_nid, JSVal ev_val, boo
         Node* n = find_node(b, start_nid);
         target_val = (b->doc && n == b->doc->root.get()) ? fromPtr(TAG_OBJ, b->doc_obj) : wrap_node(b, n);
     }
-    if (rt->getObjProp(ev, rt->internProp("target")) == JS_NULL ||
-        rt->getObjProp(ev, rt->internProp("target")) == JS_UNDEF) {
-        rt->setObjProp(ev, rt->internProp("target"), target_val);
+    JSVal cur_target = rt->getObjProp(ev, b->pid_ev_target);
+    if (cur_target == JS_NULL || cur_target == JS_UNDEF) {
+        rt->setObjProp(ev, b->pid_ev_target, target_val);
     }
 
     // Build full ancestor propagation path: [target, parent, ..., document, window]
@@ -2170,7 +2224,7 @@ bool dispatch_event_internal(DomBridge* b, uint32_t start_nid, JSVal ev_val, boo
     // Shadow trees: composed events cross shadow_host into light DOM; non-composed events
     // (such as slotchange) stop at the enclosing ShadowRoot.
     const bool include_win = (ev_type != "load");
-    const bool composed = isTruthy(rt->getObjProp(ev, rt->internProp("composed")));
+    const bool composed = isTruthy(rt->getObjProp(ev, b->pid_ev_composed));
     std::vector<uint32_t> path;
     if (start_nid == kWinNodeId) {
         path.push_back(kWinNodeId);
@@ -2208,11 +2262,11 @@ bool dispatch_event_internal(DomBridge* b, uint32_t start_nid, JSVal ev_val, boo
     }
 
     bool handled = false;
-    u32 pid_curr = rt->internProp("currentTarget");
-    u32 pid_phase = rt->internProp("eventPhase");
-    u32 pid_stop_prop = rt->internProp("__stopProp");
-    u32 pid_stop_imm = rt->internProp("__stopImm");
-    u32 pid_cpath = rt->internProp("__composedPath");
+    u32 pid_curr = b->pid_ev_currentTarget;
+    u32 pid_phase = b->pid_ev_eventPhase;
+    u32 pid_stop_prop = b->pid_ev_stopProp;
+    u32 pid_stop_imm = b->pid_ev_stopImm;
+    u32 pid_cpath = b->pid_ev_composedPath;
     std::string on_attr_name = "on" + ev_type;
     u32 pid_idl = rt->internProp(on_attr_name);
 
@@ -14194,6 +14248,58 @@ void init_dom_bindings(DomBridge* b) {
     b->pid_style     = rt->internProp("__brwsr_style");
     b->pid_classList = rt->internProp("__brwsr_classList");
     b->pid_dataset   = rt->internProp("__brwsr_dataset");
+    b->pid_ev_type             = rt->internProp("type");
+    b->pid_ev_bubbles          = rt->internProp("bubbles");
+    b->pid_ev_cancelable       = rt->internProp("cancelable");
+    b->pid_ev_composed         = rt->internProp("composed");
+    b->pid_ev_defaultPrevented = rt->internProp("defaultPrevented");
+    b->pid_ev_target           = rt->internProp("target");
+    b->pid_ev_currentTarget    = rt->internProp("currentTarget");
+    b->pid_ev_eventPhase       = rt->internProp("eventPhase");
+    b->pid_ev_view             = rt->internProp("view");
+    b->pid_ev_detail           = rt->internProp("detail");
+    b->pid_ev_clientX          = rt->internProp("clientX");
+    b->pid_ev_clientY          = rt->internProp("clientY");
+    b->pid_ev_pageX            = rt->internProp("pageX");
+    b->pid_ev_pageY            = rt->internProp("pageY");
+    b->pid_ev_screenX          = rt->internProp("screenX");
+    b->pid_ev_screenY          = rt->internProp("screenY");
+    b->pid_ev_button           = rt->internProp("button");
+    b->pid_ev_buttons          = rt->internProp("buttons");
+    b->pid_ev_ctrlKey          = rt->internProp("ctrlKey");
+    b->pid_ev_shiftKey         = rt->internProp("shiftKey");
+    b->pid_ev_altKey           = rt->internProp("altKey");
+    b->pid_ev_metaKey          = rt->internProp("metaKey");
+    b->pid_ev_relatedTarget    = rt->internProp("relatedTarget");
+    b->pid_ev_timeStamp        = rt->internProp("timeStamp");
+    b->pid_ev_stopProp         = rt->internProp("__stopProp");
+    b->pid_ev_stopImm          = rt->internProp("__stopImm");
+    b->pid_ev_composedPath     = rt->internProp("__composedPath");
+    b->pid_ev_pointerId        = rt->internProp("pointerId");
+    b->pid_ev_pointerType      = rt->internProp("pointerType");
+    b->pid_ev_isPrimary        = rt->internProp("isPrimary");
+    b->pid_ev_width            = rt->internProp("width");
+    b->pid_ev_height           = rt->internProp("height");
+    b->pid_ev_pressure         = rt->internProp("pressure");
+    b->pid_ev_key              = rt->internProp("key");
+    b->pid_ev_code             = rt->internProp("code");
+    b->pid_ev_keyCode          = rt->internProp("keyCode");
+    b->pid_ev_which            = rt->internProp("which");
+    b->pid_ev_repeat           = rt->internProp("repeat");
+    b->pid_ev_data             = rt->internProp("data");
+    b->pid_ev_inputType        = rt->internProp("inputType");
+    b->pid_ev_submitter        = rt->internProp("submitter");
+    b->pid_on_mousemove        = rt->internProp("onmousemove");
+    b->pid_on_pointermove      = rt->internProp("onpointermove");
+    b->pid_on_mousedown        = rt->internProp("onmousedown");
+    b->pid_on_mouseup          = rt->internProp("onmouseup");
+    b->pid_on_pointerdown      = rt->internProp("onpointerdown");
+    b->pid_on_pointerup        = rt->internProp("onpointerup");
+    b->pid_on_click            = rt->internProp("onclick");
+    b->pid_on_mouseover        = rt->internProp("onmouseover");
+    b->pid_on_mouseout         = rt->internProp("onmouseout");
+    b->pid_on_pointerover      = rt->internProp("onpointerover");
+    b->pid_on_pointerout       = rt->internProp("onpointerout");
     b->gid_proxy     = rt->internGlobal("Proxy");
     // Remove Node.js-only globals so browser UMD/CJS-detecting scripts (jQuery, React, etc.)
     // cleanly take the Web Browser path instead of CommonJS/Node SSR branches.
@@ -14625,10 +14731,10 @@ void init_dom_bindings(DomBridge* b) {
             r->setObjProp(o, r->internProp("f"), fromNum(m.f));
             return fromPtr(TAG_OBJ, o);
         } else if (op == "measureText" && argc >= 3) {
-            if (!br->canvas_fonts) br->canvas_fonts = std::make_unique<FontEngine>();
+            if (!br->canvas_fonts) br->canvas_fonts = std::make_shared<FontEngine>();
             return fromNum(c.measure_text(r->toString(a[2]), *br->canvas_fonts));
         } else if (op == "fillText" && argc >= 5) {
-            if (!br->canvas_fonts) br->canvas_fonts = std::make_unique<FontEngine>();
+            if (!br->canvas_fonts) br->canvas_fonts = std::make_shared<FontEngine>();
             c.fill_text(r->toString(a[2]), num(3), num(4), *br->canvas_fonts);
             mutated = true;
         } else if (op == "drawImage" && argc >= 11) {
@@ -17657,6 +17763,8 @@ void init_dom_bindings(DomBridge* b) {
     b->touch_event_proto = get_ctor_proto("TouchEvent");
     b->html_collection_proto = get_ctor_proto("HTMLCollection");
     b->node_list_proto = get_ctor_proto("NodeList");
+    if (b->html_collection_proto) rt->markProtoChain(b->html_collection_proto);
+    if (b->node_list_proto) rt->markProtoChain(b->node_list_proto);
     init_shared_dom_proxy_handlers(b);
 
     if (!html_proto) {
@@ -17723,6 +17831,51 @@ void init_dom_bindings(DomBridge* b) {
     for (const auto& tc : kTagCtors) {
         if (JSObject* tp = get_ctor_proto(tc.second)) b->tag_protos[tc.first] = tp;
     }
+
+    // Native C++ console.{log,warn,error,info} ring buffer hook (cap 256)
+    if (isTag(rt->consoleVal, TAG_OBJ)) {
+        JSObject* con = asPtr<JSObject>(rt->consoleVal);
+        rt->setObjProp(con, rt->internProp("log"), make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+            std::string s = formatConsoleArgs(r, a, argc, false);
+            if (auto* br = get_bridge(r)) {
+                if (br->console_ring.size() >= DomBridge::kMaxConsoleRing) br->console_ring.pop_front();
+                br->console_ring.push_back("[log] " + s);
+            }
+            fwrite(s.data(), 1, s.size(), stdout);
+            fputc('\n', stdout);
+            return JS_UNDEF;
+        }, "log"));
+        rt->setObjProp(con, rt->internProp("info"), make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+            std::string s = formatConsoleArgs(r, a, argc, false);
+            if (auto* br = get_bridge(r)) {
+                if (br->console_ring.size() >= DomBridge::kMaxConsoleRing) br->console_ring.pop_front();
+                br->console_ring.push_back("[info] " + s);
+            }
+            fwrite(s.data(), 1, s.size(), stdout);
+            fputc('\n', stdout);
+            return JS_UNDEF;
+        }, "info"));
+        rt->setObjProp(con, rt->internProp("warn"), make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+            std::string s = formatConsoleArgs(r, a, argc, true);
+            if (auto* br = get_bridge(r)) {
+                if (br->console_ring.size() >= DomBridge::kMaxConsoleRing) br->console_ring.pop_front();
+                br->console_ring.push_back("[warn] " + s);
+            }
+            fwrite(s.data(), 1, s.size(), stderr);
+            fputc('\n', stderr);
+            return JS_UNDEF;
+        }, "warn"));
+        rt->setObjProp(con, rt->internProp("error"), make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+            std::string s = formatConsoleArgs(r, a, argc, true);
+            if (auto* br = get_bridge(r)) {
+                if (br->console_ring.size() >= DomBridge::kMaxConsoleRing) br->console_ring.pop_front();
+                br->console_ring.push_back("[error] " + s);
+            }
+            fwrite(s.data(), 1, s.size(), stderr);
+            fputc('\n', stderr);
+            return JS_UNDEF;
+        }, "error"));
+    }
     rt->gcEnabled = prev_gc_enabled;
 }
 
@@ -17774,7 +17927,6 @@ struct JsEngine::Impl {
                 rt->hostMarkData = nullptr;
                 rt->hostScheduleAsync = nullptr;
                 rt->hostScheduleAsyncData = nullptr;
-                bridge_map().erase(rt.get());
             }
         }
     };
@@ -18128,7 +18280,8 @@ void JsEngine::set_audio_push_handler(AudioPushHandler fn) {
 }
 
 void JsEngine::attach(Document* doc, const std::string& url, int vw, int vh,
-                      float dpr, bool coarse_pointer) {
+                      float dpr, bool coarse_pointer,
+                      std::shared_ptr<FontEngine> shared_fonts) {
     if (_impl->active) {
         _impl->active->bridge.detached = true;
         _impl->active->bridge.doc = nullptr;
@@ -18149,6 +18302,7 @@ void JsEngine::attach(Document* doc, const std::string& url, int vw, int vh,
     st->bridge.dpr = (dpr > 0.1f) ? dpr : 1.0f;
     st->bridge.coarse_pointer = coarse_pointer;
     st->bridge.rt = st->rt.get();
+    st->bridge.canvas_fonts = std::move(shared_fonts);
     st->bridge.module_fetcher = &_impl->module_fetcher;
     st->bridge.http_fetcher = &_impl->http_fetcher;
     st->bridge.focus_handler = &_impl->focus_handler;
@@ -18178,9 +18332,17 @@ void JsEngine::attach(Document* doc, const std::string& url, int vw, int vh,
         global_thread_pool().submit(std::move(work));
     };
     st->rt->hostScheduleAsyncData = nullptr;
-    bridge_map()[st->rt.get()] = &st->bridge;
     _impl->active = st;
     init_dom_bindings(&st->bridge);
+}
+
+void JsEngine::drain_console_logs(std::vector<std::string>& out) {
+    auto state = _impl->active;
+    if (!state || state->bridge.detached || state->bridge.console_ring.empty()) return;
+    out.reserve(out.size() + state->bridge.console_ring.size());
+    for (auto& line : state->bridge.console_ring)
+        out.push_back(std::move(line));
+    state->bridge.console_ring.clear();
 }
 
 void JsEngine::sync_visual_viewport(float offset_x, float offset_y, float page_x, float page_y,
@@ -18606,6 +18768,82 @@ bool JsEngine::resolve_blob_url(std::string_view url, std::string& out_data) {
     return false;
 }
 
+namespace {
+
+inline u32 cached_on_event_pid(DomBridge& br, JSRuntime& rt, std::string_view event_type) {
+    if (event_type == "mousemove")   return br.pid_on_mousemove;
+    if (event_type == "pointermove") return br.pid_on_pointermove;
+    if (event_type == "mousedown")   return br.pid_on_mousedown;
+    if (event_type == "mouseup")     return br.pid_on_mouseup;
+    if (event_type == "pointerdown") return br.pid_on_pointerdown;
+    if (event_type == "pointerup")   return br.pid_on_pointerup;
+    if (event_type == "click")       return br.pid_on_click;
+    if (event_type == "mouseover")   return br.pid_on_mouseover;
+    if (event_type == "mouseout")    return br.pid_on_mouseout;
+    if (event_type == "pointerover") return br.pid_on_pointerover;
+    if (event_type == "pointerout")  return br.pid_on_pointerout;
+    std::string on_name;
+    on_name.reserve(2 + event_type.size());
+    on_name.append("on");
+    on_name.append(event_type);
+    return rt.internProp(on_name);
+}
+
+// Fast zero-allocation pre-check for mouse/pointer events: skips JSObject allocation
+// and 25+ property writes when no addEventListener, inline on* attr, or IDL on* handler exists.
+bool has_mouse_or_pointer_listener(DomBridge& br, JSRuntime& rt, Node* target, std::string_view event_type) {
+    if (!br.listener_type_counts.empty()) {
+        std::string key(event_type);
+        if (auto cit = br.listener_type_counts.find(key);
+            cit != br.listener_type_counts.end() && cit->second > 0) {
+            return true;
+        }
+    }
+    const bool is_click = (event_type == "click");
+    if (is_click && br.has_top_layer_open) return true;
+
+    const u32 pid_idl = cached_on_event_pid(br, rt, event_type);
+    if (isTag(rt.getProp(rt.globalThisVal, pid_idl), TAG_FUNC)) return true;
+    if (br.doc_obj && isTag(rt.getProp(fromPtr(TAG_OBJ, br.doc_obj), pid_idl), TAG_FUNC)) return true;
+
+    char on_buf[64];
+    std::string on_heap;
+    std::string_view on_attr;
+    if (event_type.size() + 2 <= sizeof(on_buf)) {
+        on_buf[0] = 'o';
+        on_buf[1] = 'n';
+        std::memcpy(on_buf + 2, event_type.data(), event_type.size());
+        on_attr = std::string_view(on_buf, event_type.size() + 2);
+    } else {
+        on_heap.reserve(event_type.size() + 2);
+        on_heap.append("on");
+        on_heap.append(event_type);
+        on_attr = on_heap;
+    }
+
+    if (br.doc) {
+        if (Node* bd = br.doc->body(); bd && bd->is_element() && bd->has_attr(on_attr)) return true;
+    }
+    const Node* doc_root = (br.doc && br.doc->root) ? br.doc->root.get() : nullptr;
+    for (Node* cur = target; cur && cur != doc_root; ) {
+        if (!br.node_wrappers.empty()) {
+            if (auto wit = br.node_wrappers.find(cur->id);
+                wit != br.node_wrappers.end() && wit->second &&
+                isTag(rt.getProp(fromPtr(TAG_OBJ, wit->second), pid_idl), TAG_FUNC)) {
+                return true;
+            }
+        }
+        if (cur->is_element()) {
+            if (cur->has_attr(on_attr)) return true;
+            if (is_click && cur->has_attr("popovertarget")) return true;
+        }
+        cur = cur->parent ? cur->parent : cur->shadow_host;
+    }
+    return false;
+}
+
+} // namespace
+
 bool JsEngine::dispatch_event(Node* target, std::string_view event_type, bool* out_default_prevented) {
     if (out_default_prevented) *out_default_prevented = false;
     auto state = _impl->active;
@@ -18623,21 +18861,21 @@ bool JsEngine::dispatch_event(Node* target, std::string_view event_type, bool* o
     JSVal ev_root = fromPtr(TAG_OBJ, ev);
     GcFrame gf{rt.gcTop, &ev_root, 1};
     rt.gcTop = &gf;
-    rt.setObjProp(ev, rt.internProp("type"), fromPtr(TAG_STR, rt.newString(event_type)));
-    rt.setObjProp(ev, rt.internProp("bubbles"), bubbles ? JS_TRUE : JS_FALSE);
-    rt.setObjProp(ev, rt.internProp("cancelable"), JS_TRUE);
-    rt.setObjProp(ev, rt.internProp("composed"), JS_TRUE);
-    rt.setObjProp(ev, rt.internProp("defaultPrevented"), JS_FALSE);
-    rt.setObjProp(ev, rt.internProp("target"), JS_NULL);
-    rt.setObjProp(ev, rt.internProp("currentTarget"), JS_NULL);
-    rt.setObjProp(ev, rt.internProp("timeStamp"), fromNum(vmNowMs() - rt.startTimeMs));
-    rt.setObjProp(ev, rt.internProp("__stopProp"), JS_FALSE);
-    rt.setObjProp(ev, rt.internProp("__stopImm"), JS_FALSE);
+    rt.setObjProp(ev, br.pid_ev_type, fromPtr(TAG_STR, rt.newString(event_type)));
+    rt.setObjProp(ev, br.pid_ev_bubbles, bubbles ? JS_TRUE : JS_FALSE);
+    rt.setObjProp(ev, br.pid_ev_cancelable, JS_TRUE);
+    rt.setObjProp(ev, br.pid_ev_composed, JS_TRUE);
+    rt.setObjProp(ev, br.pid_ev_defaultPrevented, JS_FALSE);
+    rt.setObjProp(ev, br.pid_ev_target, JS_NULL);
+    rt.setObjProp(ev, br.pid_ev_currentTarget, JS_NULL);
+    rt.setObjProp(ev, br.pid_ev_timeStamp, fromNum(vmNowMs() - rt.startTimeMs));
+    rt.setObjProp(ev, br.pid_ev_stopProp, JS_FALSE);
+    rt.setObjProp(ev, br.pid_ev_stopImm, JS_FALSE);
 
     uint32_t start_nid = target ? target->id : kDocNodeId;
     bool handled = dispatch_event_internal(&br, start_nid, ev_root, bubbles);
     if (out_default_prevented) {
-        *out_default_prevented = isTruthy(rt.getObjProp(ev, rt.internProp("defaultPrevented")));
+        *out_default_prevented = isTruthy(rt.getObjProp(ev, br.pid_ev_defaultPrevented));
     }
     rt.gcTop = gf.prev;
     return handled;
@@ -18648,6 +18886,7 @@ bool JsEngine::dispatch_mouse_event(Node* target, std::string_view event_type, c
     if (!state || !state->rt || !state->bridge.doc || state->bridge.detached) return true;
     JSRuntime& rt = *state->rt;
     DomBridge& br = state->bridge;
+    if (!has_mouse_or_pointer_listener(br, rt, target, event_type)) return true;
     const bool bubbles = !(event_type == "mouseenter" || event_type == "mouseleave");
     const bool cancelable = !(event_type == "mouseenter" || event_type == "mouseleave");
     JSObject* proto = br.mouse_event_proto ? br.mouse_event_proto
@@ -18656,36 +18895,36 @@ bool JsEngine::dispatch_mouse_event(Node* target, std::string_view event_type, c
     JSVal ev_root = fromPtr(TAG_OBJ, ev);
     GcFrame gf{rt.gcTop, &ev_root, 1};
     rt.gcTop = &gf;
-    rt.setObjProp(ev, rt.internProp("type"), fromPtr(TAG_STR, rt.newString(event_type)));
-    rt.setObjProp(ev, rt.internProp("bubbles"), bubbles ? JS_TRUE : JS_FALSE);
-    rt.setObjProp(ev, rt.internProp("cancelable"), cancelable ? JS_TRUE : JS_FALSE);
-    rt.setObjProp(ev, rt.internProp("composed"), JS_TRUE);
-    rt.setObjProp(ev, rt.internProp("defaultPrevented"), JS_FALSE);
-    rt.setObjProp(ev, rt.internProp("target"), JS_NULL);
-    rt.setObjProp(ev, rt.internProp("currentTarget"), JS_NULL);
-    rt.setObjProp(ev, rt.internProp("view"), rt.globalThisVal);
-    rt.setObjProp(ev, rt.internProp("detail"), fromNum(static_cast<double>(info.detail)));
-    rt.setObjProp(ev, rt.internProp("clientX"), fromNum(info.client_x));
-    rt.setObjProp(ev, rt.internProp("clientY"), fromNum(info.client_y));
-    rt.setObjProp(ev, rt.internProp("pageX"), fromNum(info.page_x));
-    rt.setObjProp(ev, rt.internProp("pageY"), fromNum(info.page_y));
-    rt.setObjProp(ev, rt.internProp("screenX"), fromNum(info.client_x));
-    rt.setObjProp(ev, rt.internProp("screenY"), fromNum(info.client_y));
-    rt.setObjProp(ev, rt.internProp("button"), fromNum(static_cast<double>(info.button)));
-    rt.setObjProp(ev, rt.internProp("buttons"), fromNum(static_cast<double>(info.buttons)));
-    rt.setObjProp(ev, rt.internProp("ctrlKey"), info.ctrl ? JS_TRUE : JS_FALSE);
-    rt.setObjProp(ev, rt.internProp("shiftKey"), info.shift ? JS_TRUE : JS_FALSE);
-    rt.setObjProp(ev, rt.internProp("altKey"), info.alt ? JS_TRUE : JS_FALSE);
-    rt.setObjProp(ev, rt.internProp("metaKey"), info.meta ? JS_TRUE : JS_FALSE);
-    rt.setObjProp(ev, rt.internProp("relatedTarget"),
+    rt.setObjProp(ev, br.pid_ev_type, fromPtr(TAG_STR, rt.newString(event_type)));
+    rt.setObjProp(ev, br.pid_ev_bubbles, bubbles ? JS_TRUE : JS_FALSE);
+    rt.setObjProp(ev, br.pid_ev_cancelable, cancelable ? JS_TRUE : JS_FALSE);
+    rt.setObjProp(ev, br.pid_ev_composed, JS_TRUE);
+    rt.setObjProp(ev, br.pid_ev_defaultPrevented, JS_FALSE);
+    rt.setObjProp(ev, br.pid_ev_target, JS_NULL);
+    rt.setObjProp(ev, br.pid_ev_currentTarget, JS_NULL);
+    rt.setObjProp(ev, br.pid_ev_view, rt.globalThisVal);
+    rt.setObjProp(ev, br.pid_ev_detail, fromNum(static_cast<double>(info.detail)));
+    rt.setObjProp(ev, br.pid_ev_clientX, fromNum(info.client_x));
+    rt.setObjProp(ev, br.pid_ev_clientY, fromNum(info.client_y));
+    rt.setObjProp(ev, br.pid_ev_pageX, fromNum(info.page_x));
+    rt.setObjProp(ev, br.pid_ev_pageY, fromNum(info.page_y));
+    rt.setObjProp(ev, br.pid_ev_screenX, fromNum(info.client_x));
+    rt.setObjProp(ev, br.pid_ev_screenY, fromNum(info.client_y));
+    rt.setObjProp(ev, br.pid_ev_button, fromNum(static_cast<double>(info.button)));
+    rt.setObjProp(ev, br.pid_ev_buttons, fromNum(static_cast<double>(info.buttons)));
+    rt.setObjProp(ev, br.pid_ev_ctrlKey, info.ctrl ? JS_TRUE : JS_FALSE);
+    rt.setObjProp(ev, br.pid_ev_shiftKey, info.shift ? JS_TRUE : JS_FALSE);
+    rt.setObjProp(ev, br.pid_ev_altKey, info.alt ? JS_TRUE : JS_FALSE);
+    rt.setObjProp(ev, br.pid_ev_metaKey, info.meta ? JS_TRUE : JS_FALSE);
+    rt.setObjProp(ev, br.pid_ev_relatedTarget,
                   info.related_target ? wrap_node(&br, info.related_target) : JS_NULL);
-    rt.setObjProp(ev, rt.internProp("timeStamp"), fromNum(vmNowMs() - rt.startTimeMs));
-    rt.setObjProp(ev, rt.internProp("__stopProp"), JS_FALSE);
-    rt.setObjProp(ev, rt.internProp("__stopImm"), JS_FALSE);
+    rt.setObjProp(ev, br.pid_ev_timeStamp, fromNum(vmNowMs() - rt.startTimeMs));
+    rt.setObjProp(ev, br.pid_ev_stopProp, JS_FALSE);
+    rt.setObjProp(ev, br.pid_ev_stopImm, JS_FALSE);
 
     uint32_t start_nid = target ? target->id : kDocNodeId;
     dispatch_event_internal(&br, start_nid, ev_root, bubbles);
-    bool allowed = !isTruthy(rt.getObjProp(ev, rt.internProp("defaultPrevented")));
+    bool allowed = !isTruthy(rt.getObjProp(ev, br.pid_ev_defaultPrevented));
     rt.gcTop = gf.prev;
     return allowed;
 }
@@ -18695,6 +18934,7 @@ bool JsEngine::dispatch_pointer_event(Node* target, std::string_view event_type,
     if (!state || !state->rt || !state->bridge.doc || state->bridge.detached) return true;
     JSRuntime& rt = *state->rt;
     DomBridge& br = state->bridge;
+    if (!has_mouse_or_pointer_listener(br, rt, target, event_type)) return true;
     const bool bubbles = !(event_type == "pointerenter" || event_type == "pointerleave");
     const bool cancelable = !(event_type == "pointerenter" || event_type == "pointerleave" ||
                               event_type == "pointercancel" || event_type == "gotpointercapture" ||
@@ -18706,42 +18946,42 @@ bool JsEngine::dispatch_pointer_event(Node* target, std::string_view event_type,
     JSVal ev_root = fromPtr(TAG_OBJ, ev);
     GcFrame gf{rt.gcTop, &ev_root, 1};
     rt.gcTop = &gf;
-    rt.setObjProp(ev, rt.internProp("type"), fromPtr(TAG_STR, rt.newString(event_type)));
-    rt.setObjProp(ev, rt.internProp("bubbles"), bubbles ? JS_TRUE : JS_FALSE);
-    rt.setObjProp(ev, rt.internProp("cancelable"), cancelable ? JS_TRUE : JS_FALSE);
-    rt.setObjProp(ev, rt.internProp("composed"), JS_TRUE);
-    rt.setObjProp(ev, rt.internProp("defaultPrevented"), JS_FALSE);
-    rt.setObjProp(ev, rt.internProp("target"), JS_NULL);
-    rt.setObjProp(ev, rt.internProp("currentTarget"), JS_NULL);
-    rt.setObjProp(ev, rt.internProp("view"), rt.globalThisVal);
-    rt.setObjProp(ev, rt.internProp("detail"), fromNum(static_cast<double>(info.detail)));
-    rt.setObjProp(ev, rt.internProp("clientX"), fromNum(info.client_x));
-    rt.setObjProp(ev, rt.internProp("clientY"), fromNum(info.client_y));
-    rt.setObjProp(ev, rt.internProp("pageX"), fromNum(info.page_x));
-    rt.setObjProp(ev, rt.internProp("pageY"), fromNum(info.page_y));
-    rt.setObjProp(ev, rt.internProp("screenX"), fromNum(info.client_x));
-    rt.setObjProp(ev, rt.internProp("screenY"), fromNum(info.client_y));
-    rt.setObjProp(ev, rt.internProp("button"), fromNum(static_cast<double>(info.button)));
-    rt.setObjProp(ev, rt.internProp("buttons"), fromNum(static_cast<double>(info.buttons)));
-    rt.setObjProp(ev, rt.internProp("pointerId"), fromNum(static_cast<double>(info.pointer_id)));
-    rt.setObjProp(ev, rt.internProp("pointerType"), fromPtr(TAG_STR, rt.newString(info.pointer_type)));
-    rt.setObjProp(ev, rt.internProp("isPrimary"), info.is_primary ? JS_TRUE : JS_FALSE);
-    rt.setObjProp(ev, rt.internProp("width"), fromNum(1.0));
-    rt.setObjProp(ev, rt.internProp("height"), fromNum(1.0));
-    rt.setObjProp(ev, rt.internProp("pressure"), fromNum(info.buttons ? 0.5 : 0.0));
-    rt.setObjProp(ev, rt.internProp("ctrlKey"), info.ctrl ? JS_TRUE : JS_FALSE);
-    rt.setObjProp(ev, rt.internProp("shiftKey"), info.shift ? JS_TRUE : JS_FALSE);
-    rt.setObjProp(ev, rt.internProp("altKey"), info.alt ? JS_TRUE : JS_FALSE);
-    rt.setObjProp(ev, rt.internProp("metaKey"), info.meta ? JS_TRUE : JS_FALSE);
-    rt.setObjProp(ev, rt.internProp("relatedTarget"),
+    rt.setObjProp(ev, br.pid_ev_type, fromPtr(TAG_STR, rt.newString(event_type)));
+    rt.setObjProp(ev, br.pid_ev_bubbles, bubbles ? JS_TRUE : JS_FALSE);
+    rt.setObjProp(ev, br.pid_ev_cancelable, cancelable ? JS_TRUE : JS_FALSE);
+    rt.setObjProp(ev, br.pid_ev_composed, JS_TRUE);
+    rt.setObjProp(ev, br.pid_ev_defaultPrevented, JS_FALSE);
+    rt.setObjProp(ev, br.pid_ev_target, JS_NULL);
+    rt.setObjProp(ev, br.pid_ev_currentTarget, JS_NULL);
+    rt.setObjProp(ev, br.pid_ev_view, rt.globalThisVal);
+    rt.setObjProp(ev, br.pid_ev_detail, fromNum(static_cast<double>(info.detail)));
+    rt.setObjProp(ev, br.pid_ev_clientX, fromNum(info.client_x));
+    rt.setObjProp(ev, br.pid_ev_clientY, fromNum(info.client_y));
+    rt.setObjProp(ev, br.pid_ev_pageX, fromNum(info.page_x));
+    rt.setObjProp(ev, br.pid_ev_pageY, fromNum(info.page_y));
+    rt.setObjProp(ev, br.pid_ev_screenX, fromNum(info.client_x));
+    rt.setObjProp(ev, br.pid_ev_screenY, fromNum(info.client_y));
+    rt.setObjProp(ev, br.pid_ev_button, fromNum(static_cast<double>(info.button)));
+    rt.setObjProp(ev, br.pid_ev_buttons, fromNum(static_cast<double>(info.buttons)));
+    rt.setObjProp(ev, br.pid_ev_pointerId, fromNum(static_cast<double>(info.pointer_id)));
+    rt.setObjProp(ev, br.pid_ev_pointerType, fromPtr(TAG_STR, rt.newString(info.pointer_type)));
+    rt.setObjProp(ev, br.pid_ev_isPrimary, info.is_primary ? JS_TRUE : JS_FALSE);
+    rt.setObjProp(ev, br.pid_ev_width, fromNum(1.0));
+    rt.setObjProp(ev, br.pid_ev_height, fromNum(1.0));
+    rt.setObjProp(ev, br.pid_ev_pressure, fromNum(info.buttons ? 0.5 : 0.0));
+    rt.setObjProp(ev, br.pid_ev_ctrlKey, info.ctrl ? JS_TRUE : JS_FALSE);
+    rt.setObjProp(ev, br.pid_ev_shiftKey, info.shift ? JS_TRUE : JS_FALSE);
+    rt.setObjProp(ev, br.pid_ev_altKey, info.alt ? JS_TRUE : JS_FALSE);
+    rt.setObjProp(ev, br.pid_ev_metaKey, info.meta ? JS_TRUE : JS_FALSE);
+    rt.setObjProp(ev, br.pid_ev_relatedTarget,
                   info.related_target ? wrap_node(&br, info.related_target) : JS_NULL);
-    rt.setObjProp(ev, rt.internProp("timeStamp"), fromNum(vmNowMs() - rt.startTimeMs));
-    rt.setObjProp(ev, rt.internProp("__stopProp"), JS_FALSE);
-    rt.setObjProp(ev, rt.internProp("__stopImm"), JS_FALSE);
+    rt.setObjProp(ev, br.pid_ev_timeStamp, fromNum(vmNowMs() - rt.startTimeMs));
+    rt.setObjProp(ev, br.pid_ev_stopProp, JS_FALSE);
+    rt.setObjProp(ev, br.pid_ev_stopImm, JS_FALSE);
 
     uint32_t start_nid = target ? target->id : kDocNodeId;
     dispatch_event_internal(&br, start_nid, ev_root, bubbles);
-    bool allowed = !isTruthy(rt.getObjProp(ev, rt.internProp("defaultPrevented")));
+    bool allowed = !isTruthy(rt.getObjProp(ev, br.pid_ev_defaultPrevented));
     rt.gcTop = gf.prev;
     return allowed;
 }
@@ -18757,30 +18997,30 @@ bool JsEngine::dispatch_keyboard_event(Node* target, std::string_view event_type
     JSVal ev_root = fromPtr(TAG_OBJ, ev);
     GcFrame gf{rt.gcTop, &ev_root, 1};
     rt.gcTop = &gf;
-    rt.setObjProp(ev, rt.internProp("type"), fromPtr(TAG_STR, rt.newString(event_type)));
-    rt.setObjProp(ev, rt.internProp("bubbles"), JS_TRUE);
-    rt.setObjProp(ev, rt.internProp("cancelable"), JS_TRUE);
-    rt.setObjProp(ev, rt.internProp("composed"), JS_TRUE);
-    rt.setObjProp(ev, rt.internProp("defaultPrevented"), JS_FALSE);
-    rt.setObjProp(ev, rt.internProp("target"), JS_NULL);
-    rt.setObjProp(ev, rt.internProp("currentTarget"), JS_NULL);
-    rt.setObjProp(ev, rt.internProp("view"), rt.globalThisVal);
-    rt.setObjProp(ev, rt.internProp("key"), fromPtr(TAG_STR, rt.newString(info.key)));
-    rt.setObjProp(ev, rt.internProp("code"), fromPtr(TAG_STR, rt.newString(info.code)));
-    rt.setObjProp(ev, rt.internProp("keyCode"), fromNum(static_cast<double>(info.key_code)));
-    rt.setObjProp(ev, rt.internProp("which"), fromNum(static_cast<double>(info.key_code)));
-    rt.setObjProp(ev, rt.internProp("ctrlKey"), info.ctrl ? JS_TRUE : JS_FALSE);
-    rt.setObjProp(ev, rt.internProp("shiftKey"), info.shift ? JS_TRUE : JS_FALSE);
-    rt.setObjProp(ev, rt.internProp("altKey"), info.alt ? JS_TRUE : JS_FALSE);
-    rt.setObjProp(ev, rt.internProp("metaKey"), info.meta ? JS_TRUE : JS_FALSE);
-    rt.setObjProp(ev, rt.internProp("repeat"), info.repeat ? JS_TRUE : JS_FALSE);
-    rt.setObjProp(ev, rt.internProp("timeStamp"), fromNum(vmNowMs() - rt.startTimeMs));
-    rt.setObjProp(ev, rt.internProp("__stopProp"), JS_FALSE);
-    rt.setObjProp(ev, rt.internProp("__stopImm"), JS_FALSE);
+    rt.setObjProp(ev, br.pid_ev_type, fromPtr(TAG_STR, rt.newString(event_type)));
+    rt.setObjProp(ev, br.pid_ev_bubbles, JS_TRUE);
+    rt.setObjProp(ev, br.pid_ev_cancelable, JS_TRUE);
+    rt.setObjProp(ev, br.pid_ev_composed, JS_TRUE);
+    rt.setObjProp(ev, br.pid_ev_defaultPrevented, JS_FALSE);
+    rt.setObjProp(ev, br.pid_ev_target, JS_NULL);
+    rt.setObjProp(ev, br.pid_ev_currentTarget, JS_NULL);
+    rt.setObjProp(ev, br.pid_ev_view, rt.globalThisVal);
+    rt.setObjProp(ev, br.pid_ev_key, fromPtr(TAG_STR, rt.newString(info.key)));
+    rt.setObjProp(ev, br.pid_ev_code, fromPtr(TAG_STR, rt.newString(info.code)));
+    rt.setObjProp(ev, br.pid_ev_keyCode, fromNum(static_cast<double>(info.key_code)));
+    rt.setObjProp(ev, br.pid_ev_which, fromNum(static_cast<double>(info.key_code)));
+    rt.setObjProp(ev, br.pid_ev_ctrlKey, info.ctrl ? JS_TRUE : JS_FALSE);
+    rt.setObjProp(ev, br.pid_ev_shiftKey, info.shift ? JS_TRUE : JS_FALSE);
+    rt.setObjProp(ev, br.pid_ev_altKey, info.alt ? JS_TRUE : JS_FALSE);
+    rt.setObjProp(ev, br.pid_ev_metaKey, info.meta ? JS_TRUE : JS_FALSE);
+    rt.setObjProp(ev, br.pid_ev_repeat, info.repeat ? JS_TRUE : JS_FALSE);
+    rt.setObjProp(ev, br.pid_ev_timeStamp, fromNum(vmNowMs() - rt.startTimeMs));
+    rt.setObjProp(ev, br.pid_ev_stopProp, JS_FALSE);
+    rt.setObjProp(ev, br.pid_ev_stopImm, JS_FALSE);
 
     uint32_t start_nid = target ? target->id : kDocNodeId;
     dispatch_event_internal(&br, start_nid, ev_root, true);
-    bool allowed = !isTruthy(rt.getObjProp(ev, rt.internProp("defaultPrevented")));
+    bool allowed = !isTruthy(rt.getObjProp(ev, br.pid_ev_defaultPrevented));
     rt.gcTop = gf.prev;
     return allowed;
 }
@@ -18797,19 +19037,19 @@ bool JsEngine::dispatch_focus_event(Node* target, std::string_view event_type, N
     JSVal ev_root = fromPtr(TAG_OBJ, ev);
     GcFrame gf{rt.gcTop, &ev_root, 1};
     rt.gcTop = &gf;
-    rt.setObjProp(ev, rt.internProp("type"), fromPtr(TAG_STR, rt.newString(event_type)));
-    rt.setObjProp(ev, rt.internProp("bubbles"), bubbles ? JS_TRUE : JS_FALSE);
-    rt.setObjProp(ev, rt.internProp("cancelable"), JS_FALSE);
-    rt.setObjProp(ev, rt.internProp("composed"), JS_TRUE);
-    rt.setObjProp(ev, rt.internProp("defaultPrevented"), JS_FALSE);
-    rt.setObjProp(ev, rt.internProp("target"), JS_NULL);
-    rt.setObjProp(ev, rt.internProp("currentTarget"), JS_NULL);
-    rt.setObjProp(ev, rt.internProp("view"), rt.globalThisVal);
-    rt.setObjProp(ev, rt.internProp("relatedTarget"),
+    rt.setObjProp(ev, br.pid_ev_type, fromPtr(TAG_STR, rt.newString(event_type)));
+    rt.setObjProp(ev, br.pid_ev_bubbles, bubbles ? JS_TRUE : JS_FALSE);
+    rt.setObjProp(ev, br.pid_ev_cancelable, JS_FALSE);
+    rt.setObjProp(ev, br.pid_ev_composed, JS_TRUE);
+    rt.setObjProp(ev, br.pid_ev_defaultPrevented, JS_FALSE);
+    rt.setObjProp(ev, br.pid_ev_target, JS_NULL);
+    rt.setObjProp(ev, br.pid_ev_currentTarget, JS_NULL);
+    rt.setObjProp(ev, br.pid_ev_view, rt.globalThisVal);
+    rt.setObjProp(ev, br.pid_ev_relatedTarget,
                   related_target ? wrap_node(&br, related_target) : JS_NULL);
-    rt.setObjProp(ev, rt.internProp("timeStamp"), fromNum(vmNowMs() - rt.startTimeMs));
-    rt.setObjProp(ev, rt.internProp("__stopProp"), JS_FALSE);
-    rt.setObjProp(ev, rt.internProp("__stopImm"), JS_FALSE);
+    rt.setObjProp(ev, br.pid_ev_timeStamp, fromNum(vmNowMs() - rt.startTimeMs));
+    rt.setObjProp(ev, br.pid_ev_stopProp, JS_FALSE);
+    rt.setObjProp(ev, br.pid_ev_stopImm, JS_FALSE);
 
     uint32_t start_nid = target ? target->id : kDocNodeId;
     dispatch_event_internal(&br, start_nid, ev_root, bubbles);
@@ -18829,22 +19069,22 @@ bool JsEngine::dispatch_input_event(Node* target, std::string_view event_type, c
     JSVal ev_root = fromPtr(TAG_OBJ, ev);
     GcFrame gf{rt.gcTop, &ev_root, 1};
     rt.gcTop = &gf;
-    rt.setObjProp(ev, rt.internProp("type"), fromPtr(TAG_STR, rt.newString(event_type)));
-    rt.setObjProp(ev, rt.internProp("bubbles"), JS_TRUE);
-    rt.setObjProp(ev, rt.internProp("cancelable"), cancelable ? JS_TRUE : JS_FALSE);
-    rt.setObjProp(ev, rt.internProp("composed"), JS_TRUE);
-    rt.setObjProp(ev, rt.internProp("defaultPrevented"), JS_FALSE);
-    rt.setObjProp(ev, rt.internProp("target"), JS_NULL);
-    rt.setObjProp(ev, rt.internProp("currentTarget"), JS_NULL);
-    rt.setObjProp(ev, rt.internProp("data"), info.data.empty() ? JS_NULL : fromPtr(TAG_STR, rt.newString(info.data)));
-    rt.setObjProp(ev, rt.internProp("inputType"), fromPtr(TAG_STR, rt.newString(info.input_type)));
-    rt.setObjProp(ev, rt.internProp("timeStamp"), fromNum(vmNowMs() - rt.startTimeMs));
-    rt.setObjProp(ev, rt.internProp("__stopProp"), JS_FALSE);
-    rt.setObjProp(ev, rt.internProp("__stopImm"), JS_FALSE);
+    rt.setObjProp(ev, br.pid_ev_type, fromPtr(TAG_STR, rt.newString(event_type)));
+    rt.setObjProp(ev, br.pid_ev_bubbles, JS_TRUE);
+    rt.setObjProp(ev, br.pid_ev_cancelable, cancelable ? JS_TRUE : JS_FALSE);
+    rt.setObjProp(ev, br.pid_ev_composed, JS_TRUE);
+    rt.setObjProp(ev, br.pid_ev_defaultPrevented, JS_FALSE);
+    rt.setObjProp(ev, br.pid_ev_target, JS_NULL);
+    rt.setObjProp(ev, br.pid_ev_currentTarget, JS_NULL);
+    rt.setObjProp(ev, br.pid_ev_data, info.data.empty() ? JS_NULL : fromPtr(TAG_STR, rt.newString(info.data)));
+    rt.setObjProp(ev, br.pid_ev_inputType, fromPtr(TAG_STR, rt.newString(info.input_type)));
+    rt.setObjProp(ev, br.pid_ev_timeStamp, fromNum(vmNowMs() - rt.startTimeMs));
+    rt.setObjProp(ev, br.pid_ev_stopProp, JS_FALSE);
+    rt.setObjProp(ev, br.pid_ev_stopImm, JS_FALSE);
 
     uint32_t start_nid = target ? target->id : kDocNodeId;
     dispatch_event_internal(&br, start_nid, ev_root, true);
-    bool allowed = !isTruthy(rt.getObjProp(ev, rt.internProp("defaultPrevented")));
+    bool allowed = !isTruthy(rt.getObjProp(ev, br.pid_ev_defaultPrevented));
     rt.gcTop = gf.prev;
     return allowed;
 }
@@ -18859,20 +19099,20 @@ bool JsEngine::dispatch_submit_event(Node* form, Node* submitter) {
     JSVal ev_root = fromPtr(TAG_OBJ, ev);
     GcFrame gf{rt.gcTop, &ev_root, 1};
     rt.gcTop = &gf;
-    rt.setObjProp(ev, rt.internProp("type"), fromPtr(TAG_STR, rt.newString("submit")));
-    rt.setObjProp(ev, rt.internProp("bubbles"), JS_TRUE);
-    rt.setObjProp(ev, rt.internProp("cancelable"), JS_TRUE);
-    rt.setObjProp(ev, rt.internProp("composed"), JS_FALSE);
-    rt.setObjProp(ev, rt.internProp("defaultPrevented"), JS_FALSE);
-    rt.setObjProp(ev, rt.internProp("target"), JS_NULL);
-    rt.setObjProp(ev, rt.internProp("currentTarget"), JS_NULL);
-    rt.setObjProp(ev, rt.internProp("submitter"), submitter ? wrap_node(&br, submitter) : JS_NULL);
-    rt.setObjProp(ev, rt.internProp("timeStamp"), fromNum(vmNowMs() - rt.startTimeMs));
-    rt.setObjProp(ev, rt.internProp("__stopProp"), JS_FALSE);
-    rt.setObjProp(ev, rt.internProp("__stopImm"), JS_FALSE);
+    rt.setObjProp(ev, br.pid_ev_type, fromPtr(TAG_STR, rt.newString("submit")));
+    rt.setObjProp(ev, br.pid_ev_bubbles, JS_TRUE);
+    rt.setObjProp(ev, br.pid_ev_cancelable, JS_TRUE);
+    rt.setObjProp(ev, br.pid_ev_composed, JS_FALSE);
+    rt.setObjProp(ev, br.pid_ev_defaultPrevented, JS_FALSE);
+    rt.setObjProp(ev, br.pid_ev_target, JS_NULL);
+    rt.setObjProp(ev, br.pid_ev_currentTarget, JS_NULL);
+    rt.setObjProp(ev, br.pid_ev_submitter, submitter ? wrap_node(&br, submitter) : JS_NULL);
+    rt.setObjProp(ev, br.pid_ev_timeStamp, fromNum(vmNowMs() - rt.startTimeMs));
+    rt.setObjProp(ev, br.pid_ev_stopProp, JS_FALSE);
+    rt.setObjProp(ev, br.pid_ev_stopImm, JS_FALSE);
 
     dispatch_event_internal(&br, form->id, ev_root, true);
-    bool allowed = !isTruthy(rt.getObjProp(ev, rt.internProp("defaultPrevented")));
+    bool allowed = !isTruthy(rt.getObjProp(ev, br.pid_ev_defaultPrevented));
     rt.gcTop = gf.prev;
     return allowed;
 }
@@ -19136,7 +19376,8 @@ void JsEngine::set_clipboard_read_handler(ClipboardReadHandler) {}
 void JsEngine::set_clipboard_write_handler(ClipboardWriteHandler) {}
 void JsEngine::set_fullscreen_handler(FullscreenHandler) {}
 void JsEngine::notify_layout_and_scroll(float, float, float, float) {}
-void JsEngine::attach(Document*, const std::string&, int, int, float, bool) {}
+void JsEngine::attach(Document*, const std::string&, int, int, float, bool, std::shared_ptr<FontEngine>) {}
+void JsEngine::drain_console_logs(std::vector<std::string>&) {}
 void JsEngine::sync_visual_viewport(float, float, float, float, float, float, float) {}
 bool JsEngine::eval(std::string_view, std::string*, std::string*, std::string_view) { return false; }
 bool JsEngine::eval_module(std::string_view, std::string_view, std::string*, std::string*) { return false; }

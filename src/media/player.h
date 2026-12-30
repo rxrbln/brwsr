@@ -59,11 +59,18 @@ public:
 
 private:
     struct AsyncAudioState;
+    struct AsyncVideoState;
 
     bool decode_loaded(Node* target_node);
     bool decode_video_initial(const std::vector<uint8_t>& buf, size_t max_video_frames, int64_t max_video_ms);
     bool probe_metadata(const std::vector<uint8_t>& buf, bool want_video);
+    const std::vector<uint8_t>& active_video_buf() const;
+    size_t buffered_video_frames_ahead(double time_sec) const;
     void decode_more_video_if_needed(double target_time, size_t max_new_frames, int64_t max_ms);
+    void kick_video_prefetch_if_needed(double target_time);
+    void harvest_video_worker();
+    void wait_video_worker();
+    void reset_video_window();
     void evict_old_video_frames(double keep_time);
     bool present_video_frame(double time_sec, Node* target_node);
 
@@ -106,6 +113,7 @@ private:
     bool                      _audio_buf_dirty = false;
     bool                      _audio_has_track = false;
     std::shared_ptr<AsyncAudioState> _audio_async;
+    std::vector<float>        _audio_gain_scratch; // reusable per-tick gain-scaled PCM buffer
 
     // Bounded sliding video frame window governed by active_memory_profile()
     std::deque<DecodedVideo>  _video_frames;
@@ -118,6 +126,7 @@ private:
     size_t                    _video_pipe_size = 0;
     bool                      _video_eof = false;
     bool                      _video_buf_dirty = false;
+    std::shared_ptr<AsyncVideoState> _video_async;
 };
 
 } // namespace brwsr

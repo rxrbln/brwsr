@@ -12,17 +12,32 @@ namespace brwsr {
 namespace {
 
 bool is_void_tag(std::string_view tag) {
-    static constexpr std::string_view kVoid[] = {
-        "area", "base", "br", "col", "embed", "hr", "img", "input",
-        "link", "meta", "param", "source", "track", "wbr",
-    };
-    for (auto v : kVoid)
-        if (tag == v) return true;
-    return false;
+    if (tag.empty()) return false;
+    switch (tag[0]) {
+    case 'a': return tag == "area";
+    case 'b': return tag == "br" || tag == "base";
+    case 'c': return tag == "col";
+    case 'e': return tag == "embed";
+    case 'h': return tag == "hr";
+    case 'i': return tag == "img" || tag == "input";
+    case 'l': return tag == "link";
+    case 'm': return tag == "meta";
+    case 'p': return tag == "param";
+    case 's': return tag == "source";
+    case 't': return tag == "track";
+    case 'w': return tag == "wbr";
+    default:  return false;
+    }
 }
 
 bool is_rawtext_tag(std::string_view tag) {
-    return tag == "script" || tag == "style" || tag == "textarea" || tag == "title" || tag == "xmp";
+    if (tag.empty()) return false;
+    switch (tag[0]) {
+    case 's': return tag == "script" || tag == "style";
+    case 't': return tag == "title" || tag == "textarea";
+    case 'x': return tag == "xmp";
+    default:  return false;
+    }
 }
 
 bool is_heading_tag(std::string_view tag) {
@@ -30,7 +45,7 @@ bool is_heading_tag(std::string_view tag) {
 }
 
 bool is_table_section_tag(std::string_view tag) {
-    return tag == "thead" || tag == "tbody" || tag == "tfoot";
+    return tag == "tbody" || tag == "thead" || tag == "tfoot";
 }
 
 bool is_table_scope_barrier(std::string_view tag) {
@@ -38,39 +53,69 @@ bool is_table_scope_barrier(std::string_view tag) {
 }
 
 bool auto_closes_p(std::string_view tag) {
-    static constexpr std::string_view kBlock[] = {
-        "address", "article", "aside", "blockquote", "details", "div", "dl",
-        "fieldset", "figcaption", "figure", "footer", "form", "h1", "h2", "h3",
-        "h4", "h5", "h6", "header", "hr", "main", "menu", "nav", "ol", "p",
-        "pre", "section", "table", "ul",
-    };
-    for (auto b : kBlock)
-        if (tag == b) return true;
-    return false;
+    if (tag.empty()) return false;
+    switch (tag[0]) {
+    case 'a': return tag == "article" || tag == "aside" || tag == "address";
+    case 'b': return tag == "blockquote";
+    case 'd': return tag == "div" || tag == "dl" || tag == "details";
+    case 'f': return tag == "footer" || tag == "form" || tag == "figure" || tag == "figcaption" || tag == "fieldset";
+    case 'h': return is_heading_tag(tag) || tag == "header" || tag == "hr";
+    case 'm': return tag == "main" || tag == "menu";
+    case 'n': return tag == "nav";
+    case 'o': return tag == "ol";
+    case 'p': return tag == "p" || tag == "pre";
+    case 's': return tag == "section";
+    case 't': return tag == "table";
+    case 'u': return tag == "ul";
+    default:  return false;
+    }
 }
 
 uint32_t lookup_named_entity(std::string_view name) {
-    struct Ent { const char* name; uint32_t cp; };
+    struct Ent { std::string_view name; uint32_t cp; };
+    // Sorted in strict ASCII lexicographical order for O(log N) binary search
     static constexpr Ent kEnt[] = {
-        {"amp", '&'}, {"lt", '<'}, {"gt", '>'}, {"quot", '"'}, {"apos", '\''},
-        {"nbsp", 0x00A0}, {"ensp", 0x2002}, {"emsp", 0x2003}, {"thinsp", 0x2009},
-        {"hairsp", 0x200A}, {"shy", 0x00AD}, {"zwnj", 0x200C}, {"zwj", 0x200D},
-        {"lrm", 0x200E}, {"rlm", 0x200F}, {"copy", 0x00A9}, {"reg", 0x00AE}, {"trade", 0x2122},
-        {"mdash", 0x2014}, {"ndash", 0x2013}, {"hellip", 0x2026}, {"bull", 0x2022},
-        {"middot", 0x00B7}, {"laquo", 0x00AB}, {"raquo", 0x00BB}, {"sect", 0x00A7}, {"para", 0x00B6},
-        {"lsquo", 0x2018}, {"rsquo", 0x2019}, {"ldquo", 0x201C}, {"rdquo", 0x201D},
-        {"euro", 0x20AC}, {"pound", 0x00A3}, {"yen", 0x00A5}, {"cent", 0x00A2},
-        {"times", 0x00D7}, {"divide", 0x00F7}, {"plusmn", 0x00B1}, {"deg", 0x00B0},
-        {"minus", 0x2212}, {"le", 0x2264}, {"ge", 0x2265}, {"ne", 0x2260}, {"asymp", 0x2248}, {"infin", 0x221E},
-        {"frac12", 0x00BD}, {"frac14", 0x00BC}, {"frac34", 0x00BE}, {"sup1", 0x00B9}, {"sup2", 0x00B2}, {"sup3", 0x00B3},
-        {"micro", 0x00B5}, {"iexcl", 0x00A1}, {"iquest", 0x00BF},
-        {"larr", 0x2190}, {"uarr", 0x2191}, {"rarr", 0x2192}, {"darr", 0x2193},
-        {"check", 0x2713}, {"cross", 0x2717}, {"star", 0x2605},
-        {"auml", 0x00E4}, {"ouml", 0x00F6}, {"uuml", 0x00FC},
-        {"Auml", 0x00C4}, {"Ouml", 0x00D6}, {"Uuml", 0x00DC}, {"szlig", 0x00DF},
+        {"Auml", 0x00C4}, {"Ouml", 0x00D6}, {"Uuml", 0x00DC},
+        {"amp", '&'}, {"apos", '\''}, {"asymp", 0x2248}, {"auml", 0x00E4},
+        {"bull", 0x2022},
+        {"cent", 0x00A2}, {"check", 0x2713}, {"copy", 0x00A9}, {"cross", 0x2717},
+        {"darr", 0x2193}, {"deg", 0x00B0}, {"divide", 0x00F7},
+        {"emsp", 0x2003}, {"ensp", 0x2002}, {"euro", 0x20AC},
+        {"frac12", 0x00BD}, {"frac14", 0x00BC}, {"frac34", 0x00BE},
+        {"ge", 0x2265}, {"gt", '>'},
+        {"hairsp", 0x200A}, {"hellip", 0x2026},
+        {"iexcl", 0x00A1}, {"infin", 0x221E}, {"iquest", 0x00BF},
+        {"laquo", 0x00AB}, {"larr", 0x2190}, {"ldquo", 0x201C}, {"le", 0x2264},
+        {"lrm", 0x200E}, {"lsquo", 0x2018}, {"lt", '<'},
+        {"mdash", 0x2014}, {"micro", 0x00B5}, {"middot", 0x00B7}, {"minus", 0x2212},
+        {"nbsp", 0x00A0}, {"ndash", 0x2013}, {"ne", 0x2260},
+        {"ouml", 0x00F6},
+        {"para", 0x00B6}, {"plusmn", 0x00B1}, {"pound", 0x00A3},
+        {"quot", '"'},
+        {"raquo", 0x00BB}, {"rarr", 0x2192}, {"rdquo", 0x201D}, {"reg", 0x00AE},
+        {"rlm", 0x200F}, {"rsquo", 0x2019},
+        {"sect", 0x00A7}, {"shy", 0x00AD}, {"star", 0x2605},
+        {"sup1", 0x00B9}, {"sup2", 0x00B2}, {"sup3", 0x00B3}, {"szlig", 0x00DF},
+        {"thinsp", 0x2009}, {"times", 0x00D7}, {"trade", 0x2122},
+        {"uarr", 0x2191}, {"uuml", 0x00FC},
+        {"yen", 0x00A5},
+        {"zwj", 0x200D}, {"zwnj", 0x200C},
     };
-    for (const auto& e : kEnt)
-        if (name == e.name) return e.cp;
+    constexpr auto is_sorted = []() constexpr {
+        for (size_t i = 1; i < sizeof(kEnt) / sizeof(kEnt[0]); ++i) {
+            if (!(kEnt[i - 1].name < kEnt[i].name)) return false;
+        }
+        return true;
+    };
+    static_assert(is_sorted(), "kEnt must be sorted in ascending ASCII order");
+
+    size_t lo = 0, hi = sizeof(kEnt) / sizeof(kEnt[0]);
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        if (kEnt[mid].name < name) lo = mid + 1;
+        else hi = mid;
+    }
+    if (lo < sizeof(kEnt) / sizeof(kEnt[0]) && kEnt[lo].name == name) return kEnt[lo].cp;
     return 0;
 }
 
@@ -102,7 +147,8 @@ struct HtmlParser {
                 }
             } else {
                 size_t start = pos;
-                while (pos < src.size() && src[pos] != '<') ++pos;
+                size_t lt = src.find('<', pos);
+                pos = (lt == std::string_view::npos) ? src.size() : lt;
                 std::string_view raw_txt = src.substr(start, pos - start);
                 if (raw_txt.find('&') == std::string_view::npos) {
                     append_text(raw_txt);
@@ -193,9 +239,14 @@ struct HtmlParser {
                 if (pos < src.size() && (src[pos] == '"' || src[pos] == '\'')) {
                     char q = src[pos++];
                     size_t vs = pos;
-                    while (pos < src.size() && src[pos] != q) ++pos;
-                    raw_v = src.substr(vs, pos - vs);
-                    if (pos < src.size()) ++pos;
+                    size_t qe = src.find(q, pos);
+                    if (qe == std::string_view::npos) {
+                        raw_v = src.substr(vs);
+                        pos = src.size();
+                    } else {
+                        raw_v = src.substr(vs, qe - vs);
+                        pos = qe + 1;
+                    }
                 } else {
                     size_t vs = pos;
                     while (pos < src.size() && !is_ascii_space(src[pos]) && src[pos] != '>') ++pos;
@@ -299,19 +350,35 @@ struct HtmlParser {
 
     void read_rawtext(Node* elem, std::string_view tag) {
         size_t start = pos;
-        std::string close_pat = "</" + std::string(tag);
+        char close_pat[16];
+        size_t cplen = 0;
+        if (tag.size() + 2 <= sizeof(close_pat)) {
+            close_pat[0] = '<';
+            close_pat[1] = '/';
+            std::memcpy(close_pat + 2, tag.data(), tag.size());
+            cplen = tag.size() + 2;
+        }
+        const std::string_view close_sv(close_pat, cplen);
         while (pos < src.size()) {
-            if (src[pos] == '<' && pos + close_pat.size() < src.size() &&
-                ascii_ieq(src.substr(pos, close_pat.size()), close_pat)) {
-                size_t after = pos + close_pat.size();
+            size_t lt = src.find('<', pos);
+            if (lt == std::string_view::npos) {
+                pos = src.size();
+                break;
+            }
+            pos = lt;
+            if (cplen > 0 && pos + cplen < src.size() &&
+                ascii_ieq(src.substr(pos, cplen), close_sv)) {
+                size_t after = pos + cplen;
                 if (after < src.size() && (src[after] == '>' || is_ascii_space(src[after]))) {
                     std::string_view content = src.substr(start, pos - start);
                     if (!content.empty()) {
-                        std::string txt = (tag == "title" || tag == "textarea")
-                            ? decode_html_entities(content)
-                            : std::string(content);
-                        elem->append_child(doc.create_text(txt));
-                        if (tag == "title") doc.title = trim(txt);
+                        if (tag == "title" || tag == "textarea") {
+                            std::string txt = decode_html_entities(content);
+                            elem->append_child(doc.create_text(txt));
+                            if (tag == "title") doc.title = trim(txt);
+                        } else {
+                            elem->append_child(doc.create_text(content));
+                        }
                     }
                     size_t gt = src.find('>', after);
                     pos = (gt == std::string_view::npos) ? src.size() : (gt + 1);

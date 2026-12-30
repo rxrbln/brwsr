@@ -148,15 +148,70 @@ struct SvgCacheKeyHash {
     }
 };
 
+struct SvgLruNode {
+    SvgCacheKey key;
+    std::shared_ptr<Image> img;
+    size_t bytes = 0;
+    SvgLruNode* prev = nullptr;
+    SvgLruNode* next = nullptr;
+};
+
 struct SvgRasterCache {
-    std::unordered_map<SvgCacheKey, std::shared_ptr<Image>, SvgCacheKeyHash> map;
-    std::deque<SvgCacheKey> fifo;
+    std::unordered_map<SvgCacheKey, std::unique_ptr<SvgLruNode>, SvgCacheKeyHash> map;
+    SvgLruNode* head = nullptr; // MRU
+    SvgLruNode* tail = nullptr; // LRU
+    size_t total_bytes = 0;
+
+    void unlink(SvgLruNode* n) {
+        if (n->prev) n->prev->next = n->next;
+        else head = n->next;
+        if (n->next) n->next->prev = n->prev;
+        else tail = n->prev;
+        n->prev = n->next = nullptr;
+    }
+
+    void push_front(SvgLruNode* n) {
+        n->prev = nullptr;
+        n->next = head;
+        if (head) head->prev = n;
+        else tail = n;
+        head = n;
+    }
+
+    void touch(SvgLruNode* n) {
+        if (n == head) return;
+        unlink(n);
+        push_front(n);
+    }
+
+    void evict_lru() {
+        if (!tail) return;
+        SvgLruNode* victim = tail;
+        unlink(victim);
+        total_bytes = (total_bytes >= victim->bytes) ? (total_bytes - victim->bytes) : 0;
+        map.erase(victim->key);
+    }
+
+    void clear() {
+        head = tail = nullptr;
+        total_bytes = 0;
+        map.clear();
+    }
 };
 
 #ifndef BRWSR_KRNL
 std::mutex g_svg_cache_mu;
 #endif
 SvgRasterCache* g_svg_cache = nullptr;
+
+size_t svg_cache_byte_budget() {
+    switch (active_memory_profile().tier) {
+    case DeviceTier::WatchULV: return 2u * 1024u * 1024u;
+    case DeviceTier::Mobile:   return 8u * 1024u * 1024u;
+    case DeviceTier::Desktop:
+    default:                   return 32u * 1024u * 1024u;
+    }
+}
 
 std::shared_ptr<Image> rasterize_svg_cached(const Node* node, int tw, int th, Color svg_col, FontEngine& fonts) {
     uint64_t chash = 14695981039346656037ull;
@@ -172,27 +227,41 @@ std::shared_ptr<Image> rasterize_svg_cached(const Node* node, int tw, int th, Co
 #endif
         if (g_svg_cache) {
             auto it = g_svg_cache->map.find(key);
-            if (it != g_svg_cache->map.end()) return it->second;
+            if (it != g_svg_cache->map.end()) {
+                g_svg_cache->touch(it->second.get());
+                return it->second->img;
+            }
         }
     }
     auto svg_img = std::make_shared<Image>();
     if (!rasterize_svg_node(node, tw, th, svg_col, *svg_img, &fonts)) return nullptr;
+    const size_t px_bytes = std::max(
+        svg_img->rgba.size(),
+        static_cast<size_t>(std::max(0, svg_img->width)) * static_cast<size_t>(std::max(0, svg_img->height)) * 4u);
+    const size_t entry_bytes = px_bytes + sizeof(Image) + sizeof(SvgLruNode) + 64u;
     {
 #ifndef BRWSR_KRNL
         std::lock_guard<std::mutex> lk(g_svg_cache_mu);
 #endif
         if (!g_svg_cache) g_svg_cache = new SvgRasterCache();
-        size_t max_entries = 512;
-        DeviceTier tier = active_memory_profile().tier;
-        if (tier == DeviceTier::WatchULV) max_entries = 64;
-        else if (tier == DeviceTier::Mobile) max_entries = 256;
-        while (g_svg_cache->map.size() >= max_entries && !g_svg_cache->fifo.empty()) {
-            g_svg_cache->map.erase(g_svg_cache->fifo.front());
-            g_svg_cache->fifo.pop_front();
+        if (auto it = g_svg_cache->map.find(key); it != g_svg_cache->map.end()) {
+            g_svg_cache->touch(it->second.get());
+            return it->second->img;
         }
-        auto [it, inserted] = g_svg_cache->map.emplace(key, svg_img);
-        if (inserted) g_svg_cache->fifo.push_back(key);
-        return it->second;
+        const size_t budget = svg_cache_byte_budget();
+        if (entry_bytes > budget) return svg_img;
+        while (g_svg_cache->tail && g_svg_cache->total_bytes + entry_bytes > budget) {
+            g_svg_cache->evict_lru();
+        }
+        auto lnode = std::make_unique<SvgLruNode>();
+        lnode->key = key;
+        lnode->img = svg_img;
+        lnode->bytes = entry_bytes;
+        SvgLruNode* raw = lnode.get();
+        g_svg_cache->map.emplace(key, std::move(lnode));
+        g_svg_cache->push_front(raw);
+        g_svg_cache->total_bytes += entry_bytes;
+        return raw->img;
     }
 }
 
@@ -247,8 +316,8 @@ struct LayoutCtx {
     float             vw = 1280.0f;
     float             vh = 800.0f;
     float             root_font = 16.0f;
-    std::unordered_map<const Node*, uint32_t> dom_order;
-    std::unordered_map<const Node*, uint32_t> dom_order_end;
+    std::vector<uint32_t> dom_order;
+    std::vector<uint32_t> dom_order_end;
     std::vector<PendingOof>* cur_pending_abs = nullptr;
     std::vector<PendingOof>* cur_pending_fixed = nullptr;
     const SubgridTracks* pending_subgrid = nullptr;
@@ -269,8 +338,26 @@ struct LayoutCtx {
             return h;
         }
     };
+    struct ColNatHKey {
+        const Node* node;
+        int max_w_px;
+        int max_h_px; // has_pct_height ? round(content_h) : -1
+        uint8_t shrink_x;
+        bool operator==(const ColNatHKey& o) const {
+            return node == o.node && max_w_px == o.max_w_px && max_h_px == o.max_h_px && shrink_x == o.shrink_x;
+        }
+    };
+    struct ColNatHKeyHash {
+        size_t operator()(const ColNatHKey& k) const noexcept {
+            size_t h = reinterpret_cast<uintptr_t>(k.node);
+            h ^= static_cast<size_t>(k.max_w_px) * 2654435761u;
+            h ^= static_cast<size_t>(k.max_h_px) * 1140071481u;
+            h ^= static_cast<size_t>(k.shrink_x) * 40503u;
+            return h;
+        }
+    };
     mutable std::unordered_map<IntrKey, float, IntrKeyHash> intr_cache;
-    mutable std::unordered_map<IntrKey, float, IntrKeyHash> col_nat_h_cache;
+    mutable std::unordered_map<ColNatHKey, float, ColNatHKeyHash> col_nat_h_cache;
     mutable std::unordered_map<const Node*, bool> inline_blk_cache;
 
     static bool has_pct_height(const ComputedStyle& s) {
@@ -280,12 +367,26 @@ struct LayoutCtx {
         return is_pct(s.height) || is_pct(s.min_height) || is_pct(s.max_height);
     }
 
+    static bool has_pct_height_descendant(const LayoutBox& b, int depth = 0) {
+        if (depth > 8) return false;
+        for (const auto& ch : b.children) {
+            if (has_pct_height(ch->style)) return true;
+            if ((ch->style.height.is_auto() || ch->style.display == Display::Flex ||
+                 ch->style.display == Display::InlineFlex || ch->style.display == Display::Grid ||
+                 ch->style.display == Display::InlineGrid) &&
+                has_pct_height_descendant(*ch, depth + 1)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     bool box_depends_on_forced_h(const LayoutBox& b) const {
         const auto& s = b.style;
         if (s.display == Display::Flex || s.display == Display::InlineFlex ||
             s.display == Display::Grid || s.display == Display::InlineGrid)
             return true;
-        if (s.position != Position::Static && !b.children.empty())
+        if (b.has_abs_children)
             return true;
         if (has_scroll_overflow(s))
             return true;
@@ -300,13 +401,14 @@ struct LayoutCtx {
     }
 
     uint32_t order_of(const Node* n) const {
-        auto it = dom_order.find(n);
-        return (it != dom_order.end()) ? it->second : 0u;
+        if (!n || n->id >= dom_order.size()) return 0u;
+        return dom_order[n->id];
     }
 
     uint32_t end_order_of(const Node* n) const {
-        auto it = dom_order_end.find(n);
-        return (it != dom_order_end.end()) ? it->second : (order_of(n) + 1u);
+        if (!n || n->id >= dom_order_end.size()) return order_of(n) + 1u;
+        uint32_t e = dom_order_end[n->id];
+        return e ? e : (order_of(n) + 1u);
     }
 
     static bool is_scroll_overflow(Overflow ov) {
@@ -585,19 +687,28 @@ struct LayoutCtx {
     void collect_inline_pieces(const Node* node, std::vector<InlinePiece>& out, float avail_w, float containing_h,
                                float cur_opacity = 1.0f) {
         if (!node) return;
-        const auto& st = style_of(node);
-        if (st.display == Display::None) return;
-
         if (node->is_text()) {
             const Node* pnode = node->parent ? node->parent : node;
             const auto& pst = style_of(pnode);
+            if (pst.display == Display::None) return;
             std::string txt;
-            if (pst.white_space == WhiteSpace::Pre || pst.white_space == WhiteSpace::PreWrap)
+            if (pst.white_space == WhiteSpace::Pre || pst.white_space == WhiteSpace::PreWrap) {
                 txt = node->text;
-            else if (pst.white_space == WhiteSpace::PreLine)
+            } else if (pst.white_space == WhiteSpace::PreLine) {
                 txt = collapse_spaces_keep_newlines(node->text);
-            else
-                txt = collapse_whitespace(node->text);
+            } else {
+                // Fast-path whitespace-only indentation text nodes without calling collapse_whitespace()
+                if (trim_view(node->text).empty()) {
+                    if (node->text.empty() || out.empty()) return;
+                    if (!out.back().is_box && !out.back().is_br &&
+                        !out.back().text.empty() && out.back().text.back() == ' ') {
+                        return;
+                    }
+                    txt = " ";
+                } else {
+                    txt = collapse_whitespace(node->text);
+                }
+            }
             if (txt.empty()) return;
             txt = apply_text_transform(std::move(txt), pst.text_transform);
             InlinePiece p;
@@ -610,6 +721,8 @@ struct LayoutCtx {
         }
 
         if (!node->is_element()) return;
+        const auto& st = style_of(node);
+        if (st.display == Display::None) return;
         const float next_opacity = cur_opacity * st.opacity;
         if (node->tag == "br") {
             InlinePiece p;
@@ -669,6 +782,13 @@ struct LayoutCtx {
                               float start_x, float start_y, float avail_w, float containing_h = -1.0f,
                               const std::vector<FloatRect>* floats = nullptr,
                               float box_left = 0.0f, float box_right = 0.0f) {
+        if (nodes.size() == 1 && nodes[0]->is_text() &&
+            parent.style.white_space != WhiteSpace::Pre &&
+            parent.style.white_space != WhiteSpace::PreWrap &&
+            parent.style.white_space != WhiteSpace::PreLine &&
+            trim_view(nodes[0]->text).empty()) {
+            return 0.0f;
+        }
         std::vector<InlinePiece> pieces;
         for (const Node* n : nodes) collect_inline_pieces(n, pieces, avail_w, containing_h);
         if (pieces.empty()) return 0.0f;
@@ -686,6 +806,7 @@ struct LayoutCtx {
             std::unique_ptr<LayoutBox> box;
             VerticalAlign valign = VerticalAlign::Baseline;
             float w = 0, h = 0;
+            float space_w = 0;
         };
         struct BuiltLine {
             float lx = 0.0f;
@@ -743,13 +864,14 @@ struct LayoutCtx {
                    prev.run.pad_y == piece.pad_y && prev.run.opacity == piece.opacity;
         };
 
-        auto emit_text_chunk = [&](const InlinePiece& piece, const ComputedStyle& st, std::string word, float tw, float lh) {
+        auto emit_text_chunk = [&](const InlinePiece& piece, const ComputedStyle& st,
+                                   std::string_view word, float tw, float lh, float cached_space_w) {
             float full_w = tw + piece.pad_x * 2.0f;
             float full_h = lh + piece.pad_y * 2.0f;
             if (can_merge_chunk(piece, st)) {
                 auto& prev = lines.back().items.back();
                 float extra_ls = (st.letter_spacing != 0.0f && !prev.run.text.empty() && !word.empty()) ? st.letter_spacing : 0.0f;
-                prev.run.text += word;
+                prev.run.text.append(word);
                 prev.w += tw + extra_ls;
                 prev.run.rect.w += tw + extra_ls;
                 cur_x += tw + extra_ls;
@@ -760,8 +882,9 @@ struct LayoutCtx {
             it.valign = st.vertical_align;
             it.w = full_w;
             it.h = full_h;
+            it.space_w = cached_space_w;
             it.run.node = piece.node;
-            it.run.text = std::move(word);
+            it.run.text.assign(word.data(), word.size());
             it.run.rect = {0, 0, full_w, full_h};
             it.run.color = st.color;
             it.run.background = st.background;
@@ -803,6 +926,7 @@ struct LayoutCtx {
 
             const ComputedStyle& st = *piece.style;
             const float lh = st.font_size * st.line_height;
+            const float space_w = fonts.measure_text(" ", st.font_family, st.font_size, st.font_weight, st.font_italic);
             const bool preserve_nl = (st.white_space == WhiteSpace::Pre || st.white_space == WhiteSpace::PreWrap || st.white_space == WhiteSpace::PreLine);
             const bool preserve_sp = (st.white_space == WhiteSpace::Pre || st.white_space == WhiteSpace::PreWrap);
             const bool allow_wrap = (st.white_space != WhiteSpace::NoWrap && st.white_space != WhiteSpace::Pre);
@@ -828,21 +952,22 @@ struct LayoutCtx {
                 } else {
                     while (seg_end < n && (!preserve_nl || piece.text[seg_end] != '\n')) ++seg_end;
                 }
-                std::string word(piece.text.substr(i, seg_end - i));
+                const std::string_view word(piece.text.data() + i, seg_end - i);
                 i = seg_end;
                 if (word.empty()) continue;
 
                 const float max_w = lines.back().avail;
-                float tw = measure_text_spaced(word, st);
+                const bool is_single_sp = (word.size() == 1 && word[0] == ' ');
+                float tw = is_single_sp ? space_w : measure_text_spaced(word, st);
                 bool merges = can_merge_chunk(piece, st);
                 float full_w = merges ? tw : (tw + piece.pad_x * 2.0f);
 
                 if (allow_wrap && cur_x > 0.0f && cur_x + full_w > max_w) {
-                    if (st.word_break == WordBreak::BreakAll && word != " ") {
+                    if (st.word_break == WordBreak::BreakAll && !is_single_sp) {
                         // Break right at cur_x across UTF-8 codepoint boundaries
                     } else {
                         flush_line();
-                        if (word == " ") continue;
+                        if (is_single_sp) continue;
                         merges = false;
                         full_w = tw + piece.pad_x * 2.0f;
                     }
@@ -851,7 +976,7 @@ struct LayoutCtx {
                 const float cur_max_w = lines.back().avail;
                 // CSS Text L3: word-break: break-all or overflow-wrap/word-break: break-word
                 // Binary search over UTF-8 codepoint boundaries avoids O(W^2) font measurements.
-                if (allow_wrap && word != " " &&
+                if (allow_wrap && !is_single_sp &&
                     ((st.word_break == WordBreak::BreakAll && cur_x + full_w > cur_max_w) ||
                      (st.word_break == WordBreak::BreakWord && full_w > cur_max_w))) {
                     std::vector<size_t> cp_bounds;
@@ -876,16 +1001,16 @@ struct LayoutCtx {
                             lo = cp_idx + 1;
                         }
                         const size_t best_end = cp_bounds[lo];
-                        std::string sub = word.substr(pos, best_end - pos);
+                        std::string_view sub = word.substr(pos, best_end - pos);
                         float sub_w = measure_text_spaced(sub, st);
-                        emit_text_chunk(piece, st, std::move(sub), sub_w, lh);
+                        emit_text_chunk(piece, st, sub, sub_w, lh, space_w);
                         cp_idx = lo;
                         if (cp_idx < total_cps) flush_line();
                     }
                     continue;
                 }
 
-                emit_text_chunk(piece, st, std::move(word), tw, lh);
+                emit_text_chunk(piece, st, word, tw, lh, space_w);
             }
         }
 
@@ -972,18 +1097,13 @@ struct LayoutCtx {
             }
             if (!line.back().is_box && line.back().run.text == " ") line.pop_back();
             if (!line.empty() && !line.back().is_box) {
-                // Trim trailing single space added by merged words at line end
+                // Trim trailing single space added by merged words at line end using cached space_w (no re-measure)
                 auto& tr = line.back();
                 if (tr.run.text.size() > 1 && tr.run.text.back() == ' ' &&
                     parent.style.white_space != WhiteSpace::Pre && parent.style.white_space != WhiteSpace::PreWrap) {
                     tr.run.text.pop_back();
-                    float nw = fonts.measure_text(tr.run.text, tr.run.font_family, tr.run.font_size,
-                                                  tr.run.font_weight, tr.run.font_italic);
-                    if (tr.run.letter_spacing != 0.0f) {
-                        size_t ncp = utf8_codepoint_count(tr.run.text);
-                        if (ncp > 1) nw += tr.run.letter_spacing * static_cast<float>(ncp - 1);
-                    }
-                    tr.w = nw + tr.run.pad_x * 2.0f;
+                    const float trim_w = tr.space_w + tr.run.letter_spacing;
+                    tr.w = std::max(tr.run.pad_x * 2.0f, tr.w - trim_w);
                     tr.run.rect.w = tr.w;
                 }
             }
@@ -1751,9 +1871,11 @@ struct LayoutCtx {
                             ci.has_def_basis = false;
                         }
                     } else {
-                        const bool cacheable_nat = !has_pct_height(cst);
-                        const IntrKey nat_key{n, static_cast<int>(std::round(content_w)), ci.shrink_x ? uint8_t(1) : uint8_t(0)};
-                        if (cacheable_nat && content_h > 0.0f && (ci.grow > 0.0f || ci.shrink > 0.0f)) {
+                        const int h_key = has_pct_height(cst)
+                            ? (content_h >= 0.0f ? static_cast<int>(std::round(content_h)) : -2)
+                            : -1;
+                        const ColNatHKey nat_key{n, static_cast<int>(std::round(content_w)), h_key, ci.shrink_x ? uint8_t(1) : uint8_t(0)};
+                        if (content_h > 0.0f && (ci.grow > 0.0f || ci.shrink > 0.0f)) {
                             if (auto nit = col_nat_h_cache.find(nat_key); nit != col_nat_h_cache.end()) {
                                 ci.raw_basis = nit->second;
                                 if (!is_scroll_overflow(cst.overflow_y) && cst.height.is_auto() && cst.flex_basis.is_auto()) {
@@ -1773,7 +1895,7 @@ struct LayoutCtx {
                         cur_pending_abs = saved_abs;
                         cur_pending_fixed = saved_fix;
                         ci.raw_basis = ci.laid ? ci.laid->border_box.h : 0.0f;
-                        if (cacheable_nat) col_nat_h_cache.emplace(nat_key, ci.raw_basis);
+                        col_nat_h_cache.emplace(nat_key, ci.raw_basis);
                         // CSS Flexbox L1 §4.5: automatic minimum size prevents crushing auto-sized visible content
                         if (!is_scroll_overflow(cst.overflow_y) && cst.height.is_auto() && cst.flex_basis.is_auto()) {
                             ci.min_h = std::max(ci.min_h, ci.raw_basis);
@@ -2070,7 +2192,7 @@ struct LayoutCtx {
                         dh = std::min(dh, mh - fi.laid->border_box.h);
                     }
                     if (dh > 0.5f && !fi.node->is_text() && fi.laid->style.position != Position::Static &&
-                        !fi.laid->children.empty()) {
+                        (fi.laid->has_abs_children || has_pct_height_descendant(*fi.laid))) {
                         // Clear pass-1 OOFs and recapture from stretched layout so fixed OOFs are never dropped or dangling
                         fi.pending_abs.clear();
                         fi.pending_fixed.clear();
@@ -2181,24 +2303,31 @@ struct LayoutCtx {
             std::vector<PendingOof> pending_fixed;
         };
         std::vector<Placed> placed(items.size());
-        std::vector<std::vector<bool>> occ;
+        std::vector<uint8_t> occ;
+        size_t occ_rows = 0;
         auto ensure_rows = [&](size_t r) {
-            if (r >= occ.size()) occ.resize(r + 1, std::vector<bool>(ncols, false));
+            if (r >= occ_rows) {
+                occ_rows = r + 1;
+                occ.resize(occ_rows * ncols, 0u);
+            }
         };
         auto fits = [&](size_t r, size_t c, size_t rs, size_t cs) -> bool {
             if (c + cs > ncols) return false;
             for (size_t rr = r; rr < r + rs; ++rr) {
-                if (rr >= occ.size()) continue;
+                if (rr >= occ_rows) continue;
+                const uint8_t* row_ptr = occ.data() + rr * ncols;
                 for (size_t cc = c; cc < c + cs; ++cc)
-                    if (occ[rr][cc]) return false;
+                    if (row_ptr[cc]) return false;
             }
             return true;
         };
         auto mark = [&](size_t r, size_t c, size_t rs, size_t cs) {
             ensure_rows(r + rs - 1);
-            for (size_t rr = r; rr < r + rs; ++rr)
+            for (size_t rr = r; rr < r + rs; ++rr) {
+                uint8_t* row_ptr = occ.data() + rr * ncols;
                 for (size_t cc = c; cc < c + cs && cc < ncols; ++cc)
-                    occ[rr][cc] = true;
+                    row_ptr[cc] = 1u;
+            }
         };
 
         struct ItemSpec { int r_start, r_span, c_start, c_span; };
@@ -2692,21 +2821,19 @@ struct LayoutCtx {
             return n->is_element() &&
                    (n->tag == "td" || n->tag == "th" || style_of(n).display == Display::TableCell);
         };
-        auto collect_cells_from_seq = [&](const std::vector<const Node*>& seq, TableRowGroup& out_row) {
-            for (const Node* ch : seq) {
-                if (ch->is_element()) {
-                    const auto& cst = style_of(ch);
-                    if (cst.display == Display::None || is_out_of_flow(cst)) continue;
-                }
-                if (ch->is_text() && trim_view(ch->text).empty()) continue;
-                if (is_cell_node(ch)) {
-                    out_row.cells.push_back({true, cell_span(ch), {ch}});
-                } else {
-                    if (out_row.cells.empty() || out_row.cells.back().is_explicit)
-                        out_row.cells.push_back({false, 1, {ch}});
-                    else
-                        out_row.cells.back().nodes.push_back(ch);
-                }
+        auto append_cell_node = [&](const Node* ch, TableRowGroup& out_row) {
+            if (ch->is_element()) {
+                const auto& cst = style_of(ch);
+                if (cst.display == Display::None || is_out_of_flow(cst)) return;
+            }
+            if (ch->is_text() && trim_view(ch->text).empty()) return;
+            if (is_cell_node(ch)) {
+                out_row.cells.push_back({true, cell_span(ch), {ch}});
+            } else {
+                if (out_row.cells.empty() || out_row.cells.back().is_explicit)
+                    out_row.cells.push_back({false, 1, {ch}});
+                else
+                    out_row.cells.back().nodes.push_back(ch);
             }
         };
 
@@ -2715,7 +2842,7 @@ struct LayoutCtx {
         auto flush_loose = [&]() {
             if (loose.empty()) return;
             TableRowGroup ar;
-            collect_cells_from_seq(loose, ar);
+            for (const Node* lc : loose) append_cell_node(lc, ar);
             if (!ar.cells.empty()) rows.push_back(std::move(ar));
             loose.clear();
         };
@@ -2728,10 +2855,7 @@ struct LayoutCtx {
                         flush_loose();
                         TableRowGroup rg;
                         rg.row_node = ch.get();
-                        std::vector<const Node*> rch;
-                        rch.reserve(ch->children.size());
-                        for (const auto& rc : ch->children) rch.push_back(rc.get());
-                        collect_cells_from_seq(rch, rg);
+                        for (const auto& rc : ch->children) append_cell_node(rc.get(), rg);
                         rows.push_back(std::move(rg));
                     } else if (ch->tag == "thead" || ch->tag == "tbody" || ch->tag == "tfoot") {
                         flush_loose();
@@ -2763,33 +2887,46 @@ struct LayoutCtx {
             max_cols = std::max(max_cols, c);
         }
 
-        // CSS 2.1 §17.5.2.2: compute explicit and intrinsic per-column widths
+        // CSS 2.1 §17.5.2.2: collect explicit per-column widths first, then measure intrinsic widths
+        // ONLY for columns without an explicit width (avoids wasted intrinsic walks on fixed tables).
         std::vector<float> col_w(max_cols, 0.0f);
         std::vector<float> col_intr(max_cols, 0.0f);
         bool any_explicit = false;
         for (const auto& r : rows) {
             size_t col = 0;
             for (const auto& cell : r.cells) {
-                if (cell.colspan == 1 && col < max_cols) {
-                    if (cell.is_explicit) {
-                        const Node* cn = cell.nodes[0];
-                        const auto& cst = style_of(cn);
-                        if (!cst.width.is_auto() && !cst.width.is_intrinsic()) {
-                            float cw = len(cst.width, content_w, cst.font_size);
-                            if (cst.box_sizing == BoxSizing::ContentBox)
-                                cw += len(cst.padding.left, content_w, cst.font_size) +
-                                      len(cst.padding.right, content_w, cst.font_size) +
-                                      cst.border_left + cst.border_right;
-                            col_w[col] = std::max(col_w[col], cw);
-                            any_explicit = true;
-                        }
+                if (cell.colspan == 1 && col < max_cols && cell.is_explicit) {
+                    const Node* cn = cell.nodes[0];
+                    const auto& cst = style_of(cn);
+                    if (!cst.width.is_auto() && !cst.width.is_intrinsic()) {
+                        float cw = len(cst.width, content_w, cst.font_size);
+                        if (cst.box_sizing == BoxSizing::ContentBox)
+                            cw += len(cst.padding.left, content_w, cst.font_size) +
+                                  len(cst.padding.right, content_w, cst.font_size) +
+                                  cst.border_left + cst.border_right;
+                        col_w[col] = std::max(col_w[col], cw);
+                        any_explicit = true;
                     }
-                    float iw = 0.0f;
-                    for (const Node* cn : cell.nodes)
-                        iw = std::max(iw, compute_intrinsic_width(cn, content_w, 0, true));
-                    col_intr[col] = std::max(col_intr[col], iw);
                 }
                 col += cell.colspan;
+            }
+        }
+        bool need_any_intr = false;
+        for (size_t c = 0; c < max_cols; ++c) {
+            if (col_w[c] <= 0.0f) { need_any_intr = true; break; }
+        }
+        if (need_any_intr) {
+            for (const auto& r : rows) {
+                size_t col = 0;
+                for (const auto& cell : r.cells) {
+                    if (cell.colspan == 1 && col < max_cols && col_w[col] <= 0.0f) {
+                        float iw = 0.0f;
+                        for (const Node* cn : cell.nodes)
+                            iw = std::max(iw, compute_intrinsic_width(cn, content_w, 0, true));
+                        col_intr[col] = std::max(col_intr[col], iw);
+                    }
+                    col += cell.colspan;
+                }
             }
         }
 
@@ -3718,6 +3855,11 @@ struct LayoutCtx {
                         continue;
                     }
                 }
+                if (inline_batch.empty() && ch->is_text() &&
+                    st.white_space != WhiteSpace::Pre && st.white_space != WhiteSpace::PreWrap &&
+                    st.white_space != WhiteSpace::PreLine && trim_view(ch->text).empty()) {
+                    continue;
+                }
                 inline_batch.push_back(ch);
             }
             flush_inlines();
@@ -3803,6 +3945,7 @@ struct LayoutCtx {
         // Resolve all `position: absolute` descendants whose containing block is THIS box now that
         // our final padding box (after height/min-height/max-height) is complete (CSS 2.1 §10.1).
         if (is_abs_cb && !local_pending_abs.empty()) {
+            box->has_abs_children = true;
             const Rect abs_cb{
                 box->border_box.x + st.border_left,
                 box->border_box.y + st.border_top,
@@ -4058,6 +4201,13 @@ const LayoutBox* LayoutBox::find_box(const Node* target) const {
     return nullptr;
 }
 
+void clear_svg_raster_cache() {
+#ifndef BRWSR_KRNL
+    std::lock_guard<std::mutex> lk(g_svg_cache_mu);
+#endif
+    if (g_svg_cache) g_svg_cache->clear();
+}
+
 std::unique_ptr<LayoutBox> compute_layout(const Document& doc,
                                           const StyleMap& styles,
                                           FontEngine& fonts,
@@ -4070,15 +4220,24 @@ std::unique_ptr<LayoutBox> compute_layout(const Document& doc,
     Node* root_elem = doc.document_element();
     if (!root_elem) return nullptr;
 
+    const size_t initial_nid_cap = static_cast<size_t>(doc.next_id) + 1u;
+    ctx.dom_order.assign(initial_nid_cap, 0u);
+    ctx.dom_order_end.assign(initial_nid_cap, 0u);
+
     uint32_t next_ord = 1;
     std::function<void(const Node*)> assign_order = [&](const Node* n) {
         if (!n) return;
-        ctx.dom_order[n] = next_ord++;
+        const uint32_t nid = n->id;
+        if (nid >= ctx.dom_order.size()) {
+            ctx.dom_order.resize(static_cast<size_t>(nid) + 1u, 0u);
+            ctx.dom_order_end.resize(static_cast<size_t>(nid) + 1u, 0u);
+        }
+        ctx.dom_order[nid] = next_ord++;
         if (n->shadow_root) {
             for (const auto& ch : n->shadow_root->children) assign_order(ch.get());
         }
         for (const auto& ch : n->children) assign_order(ch.get());
-        ctx.dom_order_end[n] = next_ord++;
+        ctx.dom_order_end[nid] = next_ord++;
     };
     assign_order(root_elem);
 
@@ -4096,17 +4255,26 @@ std::unique_ptr<LayoutBox> compute_layout(const Document& doc,
         ctx.compute_sticky_bounds(*root_box, nullptr);
 
         // Precompute O(1) Node->LayoutBox index ONLY on root_box (saves 56B per non-root LayoutBox),
-        // visual bounding boxes, and zero-allocation hit-test order.
+        // visual bounding boxes, zero-allocation hit-test order, AND viewport scrollable extents in ONE pass.
         root_box->box_index = std::make_unique<std::unordered_map<const Node*, const LayoutBox*>>();
         auto& bidx = *root_box->box_index;
-        bidx.reserve(ctx.dom_order.size());
+        bidx.reserve(styles.size());
         auto layer_rank = [](const LayoutBox* b) -> int {
             const bool pos = (b->style.position != Position::Static);
             if (pos && !b->style.z_index_auto) return (b->style.z_index < 0) ? -1 : 2;
             return pos ? 1 : 0;
         };
-        std::function<void(LayoutBox&)> finalize_box = [&](LayoutBox& b) {
+        float doc_max_r = root_box->border_box.x + root_box->border_box.w;
+        float doc_max_b = root_box->border_box.y + root_box->border_box.h;
+
+        std::function<void(LayoutBox&, bool, bool)> finalize_box = [&](LayoutBox& b, bool collect_ext, bool is_doc_root) {
             if (b.node && bidx.find(b.node) == bidx.end()) bidx.emplace(b.node, &b);
+            const bool ext_active = collect_ext && !b.style.visually_hidden &&
+                                    (is_doc_root || b.style.position != Position::Fixed);
+            if (ext_active && b.border_box.w > 0.0f && b.border_box.h > 0.0f) {
+                doc_max_r = std::max(doc_max_r, b.border_box.x + b.border_box.w);
+                doc_max_b = std::max(doc_max_b, b.border_box.y + b.border_box.h);
+            }
             float x0 = b.border_box.x, y0 = b.border_box.y;
             float x1 = b.border_box.x + b.border_box.w, y1 = b.border_box.y + b.border_box.h;
             for (const auto& r : b.inline_runs) {
@@ -4114,7 +4282,17 @@ std::unique_ptr<LayoutBox> compute_layout(const Document& doc,
                 y0 = std::min(y0, r.rect.y);
                 x1 = std::max(x1, r.rect.x + r.rect.w);
                 y1 = std::max(y1, r.rect.y + r.rect.h);
+                if (ext_active && r.visible) {
+                    doc_max_r = std::max(doc_max_r, r.rect.x + r.rect.w);
+                    doc_max_b = std::max(doc_max_b, r.rect.y + r.rect.h);
+                }
             }
+            const bool is_root_or_body = is_doc_root || (b.node && b.node->is_element() &&
+                                                         (b.node->tag == "html" || b.node->tag == "body"));
+            const bool clips_y = !is_root_or_body &&
+                                 (b.style.overflow_y != Overflow::Visible || b.style.overflow != Overflow::Visible);
+            const bool child_collect_ext = ext_active && !clips_y;
+
             bool need_sort = false;
             const bool pfg = (b.style.display == Display::Flex || b.style.display == Display::InlineFlex ||
                               b.style.display == Display::Grid || b.style.display == Display::InlineGrid);
@@ -4122,7 +4300,7 @@ std::unique_ptr<LayoutBox> compute_layout(const Document& doc,
             uint32_t prev_dom = 0;
             for (size_t i = 0; i < b.children.size(); ++i) {
                 LayoutBox& ch = *b.children[i];
-                finalize_box(ch);
+                finalize_box(ch, child_collect_ext, false);
                 if (ch.style.has_any_transform()) {
                     // Conservative bounds when child has local 2D transform
                     x0 = std::min(x0, ch.visual_bounds.x - ch.visual_bounds.w);
@@ -4178,35 +4356,7 @@ std::unique_ptr<LayoutBox> compute_layout(const Document& doc,
             }
             b.visual_bounds = {x0, y0, std::max(0.0f, x1 - x0), std::max(0.0f, y1 - y0)};
         };
-        finalize_box(*root_box);
-
-        // CSSOM View / CSS Overflow L3: compute viewport scrollable extents on root <html>
-        // so pages with `html { height: 100%; }` and overflowing <body> scroll to full content height.
-        float doc_max_r = root_box->border_box.x + root_box->border_box.w;
-        float doc_max_b = root_box->border_box.y + root_box->border_box.h;
-        std::function<void(const LayoutBox&, bool)> gather_doc_extents = [&](const LayoutBox& b, bool is_doc_root) {
-            if (b.style.visually_hidden) return;
-            if (!is_doc_root && b.style.position == Position::Fixed) return;
-            if (b.border_box.w > 0.0f && b.border_box.h > 0.0f) {
-                doc_max_r = std::max(doc_max_r, b.border_box.x + b.border_box.w);
-                doc_max_b = std::max(doc_max_b, b.border_box.y + b.border_box.h);
-            }
-            for (const auto& r : b.inline_runs) {
-                if (!r.visible) continue;
-                doc_max_r = std::max(doc_max_r, r.rect.x + r.rect.w);
-                doc_max_b = std::max(doc_max_b, r.rect.y + r.rect.h);
-            }
-            const bool is_root_or_body = is_doc_root || (b.node && b.node->is_element() &&
-                                                         (b.node->tag == "html" || b.node->tag == "body"));
-            const bool clips_y = !is_root_or_body &&
-                                 (b.style.overflow_y != Overflow::Visible || b.style.overflow != Overflow::Visible);
-            if (!clips_y) {
-                for (const auto& ch : b.children) {
-                    if (ch) gather_doc_extents(*ch, false);
-                }
-            }
-        };
-        gather_doc_extents(*root_box, true);
+        finalize_box(*root_box, true, true);
         root_box->scroll_w = std::max(root_box->border_box.w, doc_max_r - root_box->border_box.x);
         root_box->scroll_h = std::max(root_box->border_box.h, doc_max_b - root_box->border_box.y);
     }
