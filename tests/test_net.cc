@@ -2910,6 +2910,43 @@ void test_referrer_policy() {
     }
 }
 
+// Every document has a policy of its own: frames do not follow that of the page, and links follow that of their document
+void test_referrer_policy_of_documents() {
+    TestServer other([](const std::string& req) {
+        return has(req, "GET /s") ? http_ok("", "Content-Type: text/javascript\r\n") : http_ok("body{}", "Content-Type: text/css\r\nAccess-Control-Allow-Origin: *\r\n");
+    });
+    TestServer srv([&](const std::string& req) {
+        const std::string path = req.substr(4, req.find(' ', 4) - 4);
+        const auto load = [&](const std::string& who) {
+            return "<link rel=stylesheet href='" + other.url("/c-" + who) + "'><script src='" + other.url("/s-" + who) + "'></script>"
+                   "<script>fetch('" + other.url("/f-" + who) + "');</script>";
+        };
+        if (path == "/page")
+            return html("<iframe src='/plain?key'></iframe><iframe src='/quiet?key'></iframe><iframe src='/meta?key'></iframe><iframe srcdoc=\"" + load("srcdoc") +
+                        "\"></iframe>" + load("page"), "Referrer-Policy: unsafe-url\r\n");
+        if (path == "/quiet?key") return html(load("quiet"), "Referrer-Policy: no-referrer\r\n");
+        if (path == "/meta?key") return html("<meta name=referrer content=nonsense><meta name=referrer content=unsafe-url>" + load("meta"), "Referrer-Policy: no-referrer\r\n");
+        if (path == "/plain?key") return html(load("plain"));
+        if (path == "/leave") return html("<script>location = '/left';</script>", "Referrer-Policy: no-referrer\r\n");
+        return html("<p>x</p>");
+    });
+    Browser b(800, 600, true);
+    if (!b.js_engine().available()) return;
+    CHECK(b.navigate(srv.url("/page")));
+    for (int i = 0; i < 100 && (other.last("GET /f-meta ").empty() || other.last("GET /f-srcdoc ").empty()); ++i) { b.tick_frame(); ::usleep(10000); }
+    const std::pair<const char*, std::string> want[] = {{"page", srv.url("/page")}, {"srcdoc", srv.url("/page")}, {"plain", srv.url("/")},
+                                                        {"quiet", "(none)"}, {"meta", srv.url("/meta?key")}};
+    for (const auto& [who, referrer] : want)
+        for (const char* kind : {"/c-", "/s-", "/f-"}) {
+            const std::string req = other.last("GET " + std::string(kind) + who + " "), got = req.empty() ? "no request" : header_of(req, "Referer");
+            CHECK(got == referrer);
+            if (got != referrer) std::printf("%s%s: %s, not %s\n", kind, who, got.c_str(), referrer.c_str());
+        }
+    CHECK(b.navigate(srv.url("/leave")));
+    for (int i = 0; i < 100 && srv.last("GET /left ").empty(); ++i) { b.tick_frame(); ::usleep(10000); }
+    CHECK(header_of(srv.last("GET /left "), "Referer") == "(none)" && !srv.last("GET /left ").empty());
+}
+
 void test_mixed_content_and_bad_ports() {
     // WHATWG Fetch bad-port list
     for (uint16_t p : {uint16_t(1), uint16_t(21), uint16_t(22), uint16_t(23), uint16_t(25),
@@ -3152,6 +3189,7 @@ void run_net_tests() {
     test_framing_policy();
     test_nosniff_and_mime();
     test_referrer_policy();
+    test_referrer_policy_of_documents();
     test_mixed_content_and_bad_ports();
     test_private_network_from_sandbox();
     test_corp_coop_coep();

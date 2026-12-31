@@ -68,6 +68,11 @@ std::string document_origin(const Url& u) {
     return u.scheme == "file" ? kFileOrigin : "null";
 }
 
+// <meta name=referrer>; an unknown value changes nothing
+void parse_referrer_meta(const Node& meta, ReferrerPolicy& policy) {
+    if (ReferrerPolicy found{}; parse_referrer_policy(meta.attr("content"), found)) policy = found;
+}
+
 // As it was when the frame's document was loaded
 Sandbox loaded_sandbox(const Node& frame) { return frame.iframe_doc ? frame.iframe_doc->sandbox : sandbox_of(frame); }
 
@@ -513,6 +518,7 @@ void Browser::close_document() {
     clear_svg_raster_cache();
     _iframes.clear();
     _frame_urls.clear();
+    _frame_referrer_policies.clear();
     _frame_navs.clear();
     _doc.reset();
 }
@@ -755,6 +761,12 @@ const Url& Browser::client_url(uint32_t document_id) const {
     return it == _frame_urls.end() ? kUnknown : it->second;
 }
 
+ReferrerPolicy Browser::client_referrer_policy(uint32_t document_id) const {
+    if (document_id == 0) return _referrer_policy;
+    const auto it = _frame_referrer_policies.find(document_id);
+    return it == _frame_referrer_policies.end() ? ReferrerPolicy::StrictOriginWhenCrossOrigin : it->second;
+}
+
 uint32_t Browser::node_document_id(const Node& n) const {
     return n.owner_doc ? _js.responsible_document_id(*n.owner_doc) : 0;
 }
@@ -762,6 +774,7 @@ uint32_t Browser::node_document_id(const Node& n) const {
 void Browser::set_pending_nav_client(uint32_t document_id) {
     _pending_nav.in_frame = document_id != 0;
     _pending_nav.client = client_url(document_id);
+    _pending_nav.referrer_policy = client_referrer_policy(document_id);
 }
 
 // nullptr for the page itself and for documents without a frame
@@ -898,7 +911,7 @@ void Browser::navigate_frame(Node& frame, const PendingNavigation& nav, uint32_t
     if (_csp.active() && !_csp.allows("frame-src", nav.url.str(), _current_url.origin()))
         return log_console("[security] Blocked iframe by CSP frame-src: " + nav.url.str());
     FrameNavigation fn;
-    fn.req = page_request(nav.url, RequestDestination::Iframe, RequestMode::Navigate, client);
+    fn.req = page_request(nav.url, RequestDestination::Iframe, RequestMode::Navigate, client, client_referrer_policy(client_document));
     if (nav.kind == PendingNavigation::Kind::PostForm) {
         fn.req.method = "POST";
         fn.req.body = nav.body;
@@ -911,7 +924,8 @@ void Browser::navigate_frame(Node& frame, const PendingNavigation& nav, uint32_t
     _pending_interactive_iframes = true;
 }
 
-HttpRequest Browser::page_request(const Url& url, RequestDestination dest, RequestMode mode, const Url& client) const {
+HttpRequest Browser::page_request(const Url& url, RequestDestination dest, RequestMode mode, const Url& client,
+                                  ReferrerPolicy referrer_policy) const {
     HttpRequest req;
     req.url = url;
     RequestPolicy& pol = req.policy;
@@ -921,7 +935,7 @@ HttpRequest Browser::page_request(const Url& url, RequestDestination dest, Reque
                                ? document_origin(_current_url) : "null";
     if (&client != &_current_url) pol.embedder = document_origin(_current_url);
     pol.referrer = client.str();
-    pol.referrer_policy = _referrer_policy;
+    pol.referrer_policy = referrer_policy;
     pol.mode = mode;
     pol.credentials = mode == RequestMode::Cors ? CredentialsMode::SameOrigin : CredentialsMode::Include;
     pol.destination = dest;
@@ -933,11 +947,12 @@ HttpRequest Browser::page_request(const Url& url, RequestDestination dest, Reque
     return req;
 }
 
-RequestPolicy Browser::navigation_policy(const Url& client) {
+RequestPolicy Browser::navigation_policy(const Url& client, ReferrerPolicy referrer_policy) {
     RequestPolicy pol;
     if (client.valid && client.scheme == "about") return pol; // the browser's own pages
     pol.origin = pol.site_for_cookies = document_origin(client);
     pol.referrer = client.str();
+    pol.referrer_policy = referrer_policy;
     return pol;
 }
 
@@ -954,7 +969,7 @@ bool Browser::prepare_page_fetch(const JsHttpRequest& req, const Url& u, HttpReq
     if (req.mode == "no-cors") mode = RequestMode::NoCors;
     else if (req.mode == "same-origin") mode = RequestMode::SameOrigin;
     else if (req.mode != "cors") return false;
-    out = page_request(u, RequestDestination::Empty, mode, client);
+    out = page_request(u, RequestDestination::Empty, mode, client, client_referrer_policy(req.client_document));
     if (req.credentials == "include") out.policy.credentials = CredentialsMode::Include;
     else if (req.credentials == "same-origin") out.policy.credentials = CredentialsMode::SameOrigin;
     else if (req.credentials == "omit") out.policy.credentials = CredentialsMode::Omit;
@@ -1210,10 +1225,7 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
                         _csp.append(n->attr("content"));
                         _shared_csp.reset();
                     }
-                    if (ascii_ieq(n->attr("name"), "referrer")) {
-                        ReferrerPolicy rp{};
-                        if (parse_referrer_policy(n->attr("content"), rp)) _referrer_policy = rp;
-                    }
+                    if (ascii_ieq(n->attr("name"), "referrer")) parse_referrer_meta(*n, _referrer_policy);
                     if (!meta_refresh_url.valid && ascii_ieq(n->attr("http-equiv"), "refresh")) {
                         int delay_sec = -1;
                         std::string target_raw;
@@ -1268,7 +1280,8 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
             log_console(std::string("[security] Blocked module script by CSP: ") + u.str());
             return false;
         }
-        HttpRequest mreq = page_request(u, RequestDestination::Script, RequestMode::Cors, client);
+        HttpRequest mreq = page_request(u, RequestDestination::Script, RequestMode::Cors, client,
+                                            client_referrer_policy(_js.active_document_id()));
         mreq.policy.csp.parser_inserted = false;
         auto res = _http.fetch_shared(mreq);
         if (!res || !res->ok() || res->body.empty()) return false;
@@ -1287,7 +1300,8 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
             if (!is_url_allowed_from(client, u) || !is_pna_allowed(_current_url, u) || is_tracker_host(u.host)) continue;
             if (_csp.active() && !_csp.allows("script-src-elem", u.str(), _current_url.origin(), {}, false)) continue;
             if (u.scheme == "http" || u.scheme == "https" || u.scheme == "file" || u.scheme == "data") {
-                to_fetch.push_back(page_request(u, RequestDestination::Script, RequestMode::Cors, client));
+                to_fetch.push_back(page_request(u, RequestDestination::Script, RequestMode::Cors, client,
+                                            client_referrer_policy(_js.active_document_id())));
                 to_fetch.back().policy.csp.parser_inserted = false;
             }
         }
@@ -1310,7 +1324,7 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
             return false;
         }
         if (script) {
-            out = page_request(u, RequestDestination::Script, RequestMode::NoCors, client);
+            out = page_request(u, RequestDestination::Script, RequestMode::NoCors, client, client_referrer_policy(req.client_document));
             out.policy.csp.nonce = req.nonce;
             out.policy.csp.parser_inserted = false;
             return true;
@@ -5500,7 +5514,8 @@ bool Browser::sync_iframe_stylesheets(Node* iframe_node, IframeState& st, int64_
     struct SheetSlot { bool is_inline = false; std::string text_or_url; std::string key; };
     std::vector<SheetSlot> slots;
     std::vector<HttpRequest> css_reqs;
-    const Url client = client_url(_js.responsible_document_id(*iframe_node->iframe_doc));
+    const uint32_t client_id = _js.responsible_document_id(*iframe_node->iframe_doc);
+    const Url client = client_url(client_id);
 
     walk_nodes(sdoc->root.get(), false, [&](Node* node) {
         if (node->is_element()) {
@@ -5520,7 +5535,7 @@ bool Browser::sync_iframe_stylesheets(Node* iframe_node, IframeState& st, int64_
                     if (is_url_allowed_from(client, cu) && !is_tracker_host(cu.host) && css_reqs.size() < 24) {
                         std::string ustr = cu.str();
                         slots.push_back({false, ustr, "link:" + ustr});
-                        css_reqs.push_back(page_request(cu, RequestDestination::Style, RequestMode::NoCors, client));
+                        css_reqs.push_back(page_request(cu, RequestDestination::Style, RequestMode::NoCors, client, client_referrer_policy(client_id)));
                         apply_crossorigin(css_reqs.back().policy, node->has_attr("crossorigin"), node->attr("crossorigin"));
                     }
                 }
@@ -5611,7 +5626,8 @@ size_t Browser::run_iframe_scripts(uint32_t iframe_nid, int64_t deadline_ms, boo
 
         // Batch-fetch all non-tracker external scripts in parallel
         std::vector<HttpRequest> sc_reqs;
-        const Url client = client_url(_js.responsible_document_id(*cur_n->iframe_doc));
+        const uint32_t client_id = _js.responsible_document_id(*cur_n->iframe_doc);
+        const Url client = client_url(client_id);
         std::vector<uint32_t> script_ids;
         script_ids.reserve(scripts.size());
         for (Node* sc : scripts) {
@@ -5624,7 +5640,8 @@ size_t Browser::run_iframe_scripts(uint32_t iframe_nid, int64_t deadline_ms, boo
             if (is_url_allowed_from(client, su) && !is_tracker_host(su.host) && sc_reqs.size() < 64) {
                 const bool is_module = ascii_ieq(trim_view(sc->attr("type")), "module");
                 sc_reqs.push_back(page_request(su, RequestDestination::Script,
-                                               is_module ? RequestMode::Cors : RequestMode::NoCors, client));
+                                               is_module ? RequestMode::Cors : RequestMode::NoCors, client,
+                                               client_referrer_policy(client_id)));
                 apply_crossorigin(sc_reqs.back().policy, sc->has_attr("crossorigin"), sc->attr("crossorigin"));
             }
         }
@@ -5789,6 +5806,7 @@ void Browser::load_iframes(bool allow_remote) {
         int iw = 300;
         int ih = 150;
         Sandbox sandbox;
+        ReferrerPolicy referrer_policy = ReferrerPolicy::StrictOriginWhenCrossOrigin;
     };
     std::vector<PendingIframe> pending;
     walk_nodes(_doc->root.get(), false, [&](Node* n) {
@@ -5943,6 +5961,8 @@ void Browser::load_iframes(bool allow_remote) {
                 continue;
             }
             item.sub_html = it->second->body_text();
+            if (auto rit = it->second->headers.find("referrer-policy"); rit != it->second->headers.end())
+                item.referrer_policy = parse_referrer_policy(rit->second);
         }
         if (item.sub_html.empty()) continue;
         Node* n = item.node;
@@ -5984,6 +6004,12 @@ void Browser::load_iframes(bool allow_remote) {
         const bool inherits = (!item.navigated && n->has_attr("srcdoc")) || st.url.scheme == "about";
         const Url frame_url = !item.sandbox.allows("allow-same-origin") ? Url{} : inherits ? client_url(blank_owner) : st.url;
         _frame_urls[n->iframe_doc->root->id] = frame_url;
+        ReferrerPolicy& referrer_policy = _frame_referrer_policies[n->iframe_doc->root->id];
+        referrer_policy = inherits ? client_referrer_policy(blank_owner) : item.referrer_policy;
+        walk_nodes(n->iframe_doc->root.get(), false, [&](Node* m) {
+            if (m->is_element() && m->tag == "meta" && ascii_ieq(m->attr("name"), "referrer")) parse_referrer_meta(*m, referrer_policy);
+            return true;
+        });
         auto& saved = (_iframes[iframe_nid] = std::move(st));
         sync_iframe_stylesheets(n, saved, iframe_deadline_ms);
         {
@@ -9506,9 +9532,10 @@ void Browser::handle_mouse_up(const InputEvent& ev) {
         for (Node* cur = hit; cur; cur = cur->parent) {
             if (cur->is_element() && cur->tag == "a" && cur->has_attr("href")) {
                 Url next = Url::resolve(document_base(*cur), cur->attr("href"));
-                const Url& client = client_url(node_document_id(*cur));
+                const uint32_t client_id = node_document_id(*cur);
+                const Url& client = client_url(client_id);
                 if (next.valid && !is_javascript_url(cur->attr("href")) && is_url_allowed_from(client, next)) {
-                    new_tab(next.str(), false, navigation_policy(client));
+                    new_tab(next.str(), false, navigation_policy(client, client_referrer_policy(client_id)));
                 }
                 break;
             }
@@ -9617,8 +9644,9 @@ void Browser::follow_link(NodeRef link, bool by_script) {
         // A frame needs the user for it
         if (frame && (!frame_allows(frame, "allow-downloads") || !_user_activation))
             return log_console("[security] Blocked download of a frame: " + nav.url.str());
-        const Url& client = client_url(node_document_id(*link));
-        if (is_url_allowed_from(client, nav.url)) start_download(nav.url, link->attr("download"), navigation_policy(client));
+        const uint32_t client_id = node_document_id(*link);
+        const Url& client = client_url(client_id);
+        if (is_url_allowed_from(client, nav.url)) start_download(nav.url, link->attr("download"), navigation_policy(client, client_referrer_policy(client_id)));
         return;
     }
     Node* to = nullptr;
@@ -9956,6 +9984,7 @@ bool Browser::flush_pending_navigation() {
     PendingNavigation nav = std::move(_pending_nav);
     _pending_nav = {};
     const Url client = nav.in_frame ? nav.client : _current_url;
+    const ReferrerPolicy referrer_policy = nav.in_frame ? nav.referrer_policy : _referrer_policy;
 
     if (nav.kind == PendingNavigation::Kind::Reload) {
         if (_on_begin_navigation) _on_begin_navigation(_current_url.str());
@@ -9973,11 +10002,11 @@ bool Browser::flush_pending_navigation() {
     if (nav.kind == PendingNavigation::Kind::Get) {
         if (!is_url_allowed_from(client, nav.url)) return true;
         if (nav.new_tab) {
-            new_tab(nav.url.str(), true, navigation_policy(client));
+            new_tab(nav.url.str(), true, navigation_policy(client, referrer_policy));
             return true;
         }
         if (_on_begin_navigation) _on_begin_navigation(nav.url.str());
-        navigate(nav.url.str(), nav.push_history, navigation_policy(client));
+        navigate(nav.url.str(), nav.push_history, navigation_policy(client, referrer_policy));
         return true;
     }
     if (nav.kind == PendingNavigation::Kind::PostForm) {
@@ -9992,7 +10021,7 @@ bool Browser::flush_pending_navigation() {
         req.body = nav.body;
         req.headers.emplace_back("Content-Type", nav.content_type.empty()
                                      ? "application/x-www-form-urlencoded" : nav.content_type);
-        req.policy = navigation_policy(client);
+        req.policy = navigation_policy(client, referrer_policy);
         HttpResponse res = _http.send(req, 8);
         if (_is_cancelled && _is_cancelled()) return true;
         if (_on_progress) _on_progress(0.24f, false);
@@ -11479,14 +11508,14 @@ bool Browser::execute_context_action(ContextAction action) {
     }
     case ContextAction::OpenLinkInNewTab:
         if (!_ctx_link_url.empty()) {
-            new_tab(_ctx_link_url, false, navigation_policy(_current_url));
+            new_tab(_ctx_link_url, false, navigation_policy(_current_url, _referrer_policy));
             return true;
         }
         return false;
     case ContextAction::SaveImage:
         if (!_ctx_image_url.empty()) {
             Url u = Url::parse(_ctx_image_url);
-            if (u.valid) return start_download(u, sanitize_filename(u.path), navigation_policy(_current_url));
+            if (u.valid) return start_download(u, sanitize_filename(u.path), navigation_policy(_current_url, _referrer_policy));
         }
         return false;
     case ContextAction::SavePage: {

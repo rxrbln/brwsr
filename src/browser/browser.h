@@ -605,11 +605,12 @@ private:
     bool sync_iframe_stylesheets(Node* iframe_node, IframeState& st, int64_t deadline_ms);
 
     // `client` is the URL of the document that causes the request
-    HttpRequest page_request(const Url& url, RequestDestination dest, RequestMode mode, const Url& client) const;
+    HttpRequest page_request(const Url& url, RequestDestination dest, RequestMode mode, const Url& client,
+                             ReferrerPolicy referrer_policy) const;
     HttpRequest page_request(const Url& url, RequestDestination dest, RequestMode mode = RequestMode::NoCors) const {
-        return page_request(url, dest, mode, _current_url);
+        return page_request(url, dest, mode, _current_url, _referrer_policy);
     }
-    static RequestPolicy navigation_policy(const Url& client);
+    static RequestPolicy navigation_policy(const Url& client, ReferrerPolicy referrer_policy);
     // fetch() and XHR of a script; fetch_for_page() in between checks the policy
     bool prepare_page_fetch(const JsHttpRequest& req, const Url& u, HttpRequest& out) const;
     static bool convert_page_response(HttpResponse&& res, JsHttpResponse& out);
@@ -733,6 +734,8 @@ private:
     // URL of the document that causes a request: 0 = the page, else the root node id of a frame's document.
     // Invalid, which means an opaque origin, for sandboxed and unknown documents.
     const Url& client_url(uint32_t document_id) const;
+    ReferrerPolicy client_referrer_policy(uint32_t document_id) const;
+    std::unordered_map<uint32_t, ReferrerPolicy> _frame_referrer_policies; // of the documents in _frame_urls
     std::unordered_map<uint32_t, Url> _frame_urls; // kept while timers of replaced documents run
     std::unordered_map<uint64_t, PendingImageFetch> _pending_async_images;
     std::unordered_map<uint64_t, PendingFontFetch> _pending_async_fonts;
@@ -871,6 +874,7 @@ private:
         bool new_tab = false;
         bool in_frame = false; // `client` is the URL of the frame document that navigates, maybe invalid
         Url client;
+        ReferrerPolicy referrer_policy = ReferrerPolicy::StrictOriginWhenCrossOrigin; // of that document
     };
     PendingNavigation _pending_nav;
     int _pending_nav_depth = 0;
