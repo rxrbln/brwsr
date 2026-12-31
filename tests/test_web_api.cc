@@ -1031,6 +1031,20 @@ void test_dom_exceptions() {
     CHECK(p.expect("got.join()", "NotSupportedError,NotSupportedError,NotSupportedError,done"));
 }
 
+void test_geometry() {
+    Page p("<html><body></body></html>");
+    CHECK(p.expect("[new DOMMatrix('matrix(1, 0, 0, 1, -20, 4)').e, new DOMMatrix(' translate(10px, 1in) scale(200%) ') + '', new DOMMatrix('none').isIdentity, new DOMMatrix('translate3d(1px,2px,0)').is2D].join('|')",
+                   "-20|matrix(2, 0, 0, 2, 10, 96)|true|false"));
+    CHECK(p.expect("[new DOMMatrix('rotate(90deg)'), new DOMMatrix().rotate(180), new DOMMatrix('rotateZ(0deg)').is2D, 'setMatrixValue' in new DOMMatrixReadOnly()].join()",
+                   "matrix(0, 1, -1, 0, 0, 0),matrix(-1, 0, 0, -1, 0, 0),true,false"));
+    CHECK(p.expect("['translate(1em)', 'foo(1)', 'rotate(1)', 'scale(1,2,3)'].map((s) => { try { new DOMMatrix(s); return 'none'; } catch (e) { return e.name; } }).join()", "SyntaxError,SyntaxError,SyntaxError,SyntaxError"));
+    CHECK(p.expect("const r = (m) => Array.from(m.toFloat64Array(), (v) => Math.round(v * 1e6) / 1e6 + 0).join(), a = new DOMMatrix('perspective(100px) rotate3d(1,2,3,40deg) translateZ(5px) skewX(10deg)');"
+                   "r(a.multiply(a.inverse())) + r(new DOMMatrix().rotate(90)) + new DOMMatrix([0, 0, 0, 0, 1, 1]).inverse().is2D", "1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,10,1,0,0,-1,0,0,0,0,0,1,0,0,0,0,1false"));
+    CHECK(p.expect("const m = new DOMMatrix([1, 2, 3, 4, 5, 6]); m.e = 7; m.scaleSelf(2); const q = m.transformPoint({ x: 1, y: 1 }), c = structuredClone(m); [m, m.m41, q.x, q.y, c instanceof DOMMatrix, String(c) === String(m), JSON.stringify(m).slice(0, 13)].join('|')",
+                   "matrix(2, 4, 6, 8, 7, 6)|7|15|18|true|true|{\"a\":2,\"b\":4,"));
+    CHECK(p.expect("const b = DOMQuad.fromRect({ x: 5, y: 6, width: -2, height: 3 }).getBounds(); [b.x, b.y, b.width, b.height, new DOMPoint(1, 2).matrixTransform({ e: 4 }).x].join()", "3,6,2,3,5"));
+}
+
 } // namespace
 
 void run_web_api_tests() {
@@ -1078,4 +1092,5 @@ void run_web_api_tests() {
     test_shared_sheet();
     test_disabled_sheets();
     test_dom_exceptions();
+    test_geometry();
 }

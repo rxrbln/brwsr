@@ -2018,10 +2018,8 @@ void test_rivr_media_jit_and_binary_streaming() {
     bool jit_ok = brwsr::init_rivr_media_jit();
 #ifdef BRWSR_NO_NATIVE_JIT
     CHECK(!jit_ok && !brwsr::rivr_media_jit_active());
-#elif defined(BRWSR_HAS_RIVR_JS)
-    CHECK(jit_ok && brwsr::rivr_media_jit_active());
 #else
-    (void)jit_ok;
+    CHECK(jit_ok && brwsr::rivr_media_jit_active());
 #endif
     const auto& ops = media::dsp_ops();
 
@@ -2451,7 +2449,6 @@ void test_cssom_grid_typography_clip_and_sticky() {
         CHECK(px[stuck_idx + 2] > 240 && px[stuck_idx + 0] < 20);
     }
 
-#ifdef BRWSR_HAS_RIVR_JS
     // 6. Live CSSOM <style>.sheet.insertRule/deleteRule, document.adoptedStyleSheets, and GC-safe dispatchEvent
     {
         Browser b(240, 120, true);
@@ -2488,7 +2485,6 @@ void test_cssom_grid_typography_clip_and_sticky() {
         CHECK(bb && bb->style.background.b == 255 && bb->style.background.r == 0);
         CHECK(b.document()->get_element_by_id("a")->attr("data-hits") == "1");
     }
-#endif
     // ECMA-262 §23.1.3.30 generic Array.prototype.splice on Proxy-wrapped arrays & array-likes,
     // and WHATWG DOM §4.5: non-Window "load" events must NOT propagate to Window in capture phase.
     {
@@ -2561,7 +2557,6 @@ void test_cssom_grid_typography_clip_and_sticky() {
         CHECK(fx && bx && std::fabs((bx->border_box.y - fx->border_box.y) - 80.0f) < 1.0f);
     }
 
-#ifdef BRWSR_HAS_RIVR_JS
     // 9. Custom Elements v1 full lifecycle, HTMLFormControlsCollection.namedItem, hasChildNodes, slotchange, WebIDL fn options, B_ADD
     {
         Browser b(320, 200, true);
@@ -2618,7 +2613,6 @@ void test_cssom_grid_typography_clip_and_sticky() {
         CHECK(b.document()->get_element_by_id("out")->attr("data-res") ==
               "true|true|true|42|true|true|10|10||true");
     }
-#endif
 }
 
 void test_api_gaps_brotli_color4_layer_layout_svg_streams_idb() {
@@ -2744,7 +2738,6 @@ void test_api_gaps_brotli_color4_layer_layout_svg_streams_idb() {
         CHECK(img.rgba[right_i + 2] > 200 && img.rgba[right_i + 0] < 50);
     }
 
-#ifdef BRWSR_HAS_RIVR_JS
     // 5. Streams, AbortSignal.any, async MessageChannel, structuredClone (cyclic), IndexedDB CRUD, Range/Selection
     {
         Browser b(320, 200, true);
@@ -2824,7 +2817,6 @@ void test_api_gaps_brotli_color4_layer_layout_svg_streams_idb() {
         CHECK(b.document()->get_element_by_id("out")->attr("data-res") ==
               "HI!|true|true|ping|77|Hello World");
     }
-#endif
 }
 
 void test_webgl2_glsl_transforms_shadow_and_es_compliance() {
@@ -2895,7 +2887,6 @@ void test_webgl2_glsl_transforms_shadow_and_es_compliance() {
         CHECK(r_at(60, 36) > 200 && g_at(60, 36) < 30);
     }
 
-#ifdef BRWSR_HAS_RIVR_JS
     // 4. WebGL 2.0 context + VAO + Canvas2D putImageData(Uint8ClampedArray) + Shadow DOM slotchange timing
     //    + ECMAScript standards (CreateMethodProperty, lazy fn prototype, Unicode Pattern_Syntax,
     //      try/finally block scope, arrow template literal lookahead, resolved URL IDL)
@@ -2990,7 +2981,6 @@ void test_webgl2_glsl_transforms_shadow_and_es_compliance() {
         CHECK(res && res->attr("data-ok") == "true,true,true,true,true,true,true,true,true");
         CHECK(res && res->attr("data-slot") == "1");
     }
-#endif
 }
 
 void test_wave9_to_11_standards() {
@@ -3054,7 +3044,6 @@ void test_wave9_to_11_standards() {
         CHECK(px[off + 1] == 255 && px[off + 0] == 0);
     }
 
-#ifdef BRWSR_HAS_RIVR_JS
     // 4. Wave 10-11 JS/DOM/Canvas2D standards
     {
         brwsr::Browser b(120, 120, true);
@@ -3116,7 +3105,6 @@ void test_wave9_to_11_standards() {
         auto* body = brwsr::query_selector(b.document()->root.get(), "body");
         CHECK(body && body->attr("data-w11") == "true,true,true,true,true,true,true,true,true,true");
     }
-#endif
 }
 
 void test_wave12_standards() {
@@ -3129,7 +3117,6 @@ void test_wave12_standards() {
         CHECK(t2 && t2->children.empty() && t2->template_content && t2->template_content->children.size() == 1);
     }
 
-#ifdef BRWSR_HAS_RIVR_JS
     // 2. Live NamedNodeMap/removeAttributeNode, StyleSheetList/href, MutationObserver characterData,
     //    reportError, ECMA-262 §15.7.14 class-field scope, and MessagePort microtask interleaving
     {
@@ -3200,7 +3187,6 @@ void test_wave12_standards() {
         auto* body = brwsr::query_selector(b.document()->root.get(), "body");
         CHECK(body && body->attr("data-w12") == "true,true,true,true,true,true");
     }
-#endif
 }
 
 void test_wave13_legacy_and_layout_standards() {
@@ -3390,7 +3376,6 @@ void test_deferred_nav_cookies_and_vstack() {
         }
     }
 
-#ifdef BRWSR_HAS_RIVR_JS
     // 2. rivr vstack reallocation safety inside Array.prototype.forEach/map/filter/reduce callbacks
     {
         brwsr::Browser b(640, 480, true);
@@ -3458,7 +3443,6 @@ void test_deferred_nav_cookies_and_vstack() {
             CHECK(b.document() && b.document()->title == "NavigatedOK");
         }
     }
-#endif
 
     // 5. Security hardening checks: URL CRLF removal, TLD cookie poisoning rejection,
     //    http->Secure cookie rejection, Wasm stack underflow trap, HTML depth cap

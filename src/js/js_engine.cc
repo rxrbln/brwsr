@@ -7506,89 +7506,9 @@ R"JS(
   G.CSSStyleDeclaration = CSSStyleDeclaration;
   G.DOMRectReadOnly = DOMRectReadOnly; G.DOMRect = DOMRect;
 
-  // --- W3C Geometry Interfaces Level 1 (DOMPoint, DOMMatrix, DOMQuad) & CSSOM Rules ---
-  class DOMPointReadOnly {
-    constructor(x, y, z, w) {
-      this.x = x !== undefined ? +x : 0; this.y = y !== undefined ? +y : 0;
-      this.z = z !== undefined ? +z : 0; this.w = w !== undefined ? +w : 1;
-    }
-    static fromPoint(o) { return new this(o && o.x, o && o.y, o && o.z, o && o.w); }
-    toJSON() { return { x: this.x, y: this.y, z: this.z, w: this.w }; }
-    matrixTransform(m) { return (m instanceof DOMMatrixReadOnly ? m : DOMMatrixReadOnly.fromMatrix(m)).transformPoint(this); }
-  }
-  class DOMPoint extends DOMPointReadOnly {}
-  class DOMMatrixReadOnly {
-    constructor(init) {
-      this.a = this.m11 = 1; this.b = this.m12 = 0; this.m13 = 0; this.m14 = 0;
-      this.c = this.m21 = 0; this.d = this.m22 = 1; this.m23 = 0; this.m24 = 0;
-      this.m31 = 0; this.m32 = 0; this.m33 = 1; this.m34 = 0;
-      this.e = this.m41 = 0; this.f = this.m42 = 0; this.m43 = 0; this.m44 = 1;
-      this.is2D = true;
-      if (Array.isArray(init) && init.length >= 6) {
-        this.a = this.m11 = +init[0]; this.b = this.m12 = +init[1];
-        this.c = this.m21 = +init[2]; this.d = this.m22 = +init[3];
-        this.e = this.m41 = +init[4]; this.f = this.m42 = +init[5];
-      }
-    }
-    // Members that are missing are those of the identity, a and m11 etc. are the same
-    static fromMatrix(o) {
-      const src = o || {}, r = new this();
-      for (const k of ['m13', 'm14', 'm23', 'm24', 'm31', 'm32', 'm33', 'm34', 'm43', 'm44']) if (src[k] !== undefined) r[k] = +src[k];
-      for (const [s, l] of [['a', 'm11'], ['b', 'm12'], ['c', 'm21'], ['d', 'm22'], ['e', 'm41'], ['f', 'm42']]) {
-        const v = src[l] !== undefined ? src[l] : src[s];
-        if (v !== undefined) r[s] = r[l] = +v;
-      }
-      r.is2D = src.is2D !== undefined ? !!src.is2D : !r.m13 && !r.m14 && !r.m23 && !r.m24 && !r.m31 && !r.m32 && r.m33 === 1 && !r.m34 && !r.m43 && r.m44 === 1;
-      return r;
-    }
-    get isIdentity() { return this.a === 1 && this.b === 0 && this.c === 0 && this.d === 1 && this.e === 0 && this.f === 0; }
-    translate(tx, ty) {
-      const x = +tx || 0, y = +ty || 0;
-      return new DOMMatrix([this.a, this.b, this.c, this.d, this.a * x + this.c * y + this.e, this.b * x + this.d * y + this.f]);
-    }
-    scale(sx, sy) {
-      const s1 = sx !== undefined ? +sx : 1, s2 = sy !== undefined ? +sy : s1;
-      return new DOMMatrix([this.a * s1, this.b * s1, this.c * s2, this.d * s2, this.e, this.f]);
-    }
-    rotate(deg) {
-      const rad = (+deg || 0) * Math.PI / 180;
-      const cs = Math.cos(rad), sn = Math.sin(rad);
-      return this.multiply({ a: cs, b: sn, c: -sn, d: cs, e: 0, f: 0 });
-    }
-    multiply(other) {
-      const o = other || {};
-      const oa = o.a !== undefined ? +o.a : 1, ob = +o.b || 0;
-      const oc = +o.c || 0, od = o.d !== undefined ? +o.d : 1;
-      const oe = +o.e || 0, of_ = +o.f || 0;
-      return new DOMMatrix([
-        this.a * oa + this.c * ob, this.b * oa + this.d * ob,
-        this.a * oc + this.c * od, this.b * oc + this.d * od,
-        this.a * oe + this.c * of_ + this.e, this.b * oe + this.d * of_ + this.f
-      ]);
-    }
-    inverse() {
-      const det = this.a * this.d - this.b * this.c;
-      if (!det || !isFinite(det)) return new DOMMatrix([NaN, NaN, NaN, NaN, NaN, NaN]);
-      return new DOMMatrix([
-        this.d / det, -this.b / det, -this.c / det, this.a / det,
-        (this.c * this.f - this.d * this.e) / det, (this.b * this.e - this.a * this.f) / det
-      ]);
-    }
-    transformPoint(pt) { const p = pt || {}; const x = +p.x||0, y = +p.y||0; return new DOMPoint(this.a*x + this.c*y + this.e, this.b*x + this.d*y + this.f, +p.z||0, p.w !== undefined ? +p.w : 1); }
-    toFloat32Array() { return new Float32Array([this.m11,this.m12,this.m13,this.m14,this.m21,this.m22,this.m23,this.m24,this.m31,this.m32,this.m33,this.m34,this.m41,this.m42,this.m43,this.m44]); }
-    toFloat64Array() { return new Float64Array([this.m11,this.m12,this.m13,this.m14,this.m21,this.m22,this.m23,this.m24,this.m31,this.m32,this.m33,this.m34,this.m41,this.m42,this.m43,this.m44]); }
-  }
-  class DOMMatrix extends DOMMatrixReadOnly {}
-  class DOMQuad {
-    constructor(p1, p2, p3, p4) {
-      this.p1 = DOMPoint.fromPoint(p1); this.p2 = DOMPoint.fromPoint(p2);
-      this.p3 = DOMPoint.fromPoint(p3); this.p4 = DOMPoint.fromPoint(p4);
-    }
-    getBounds() { return new DOMRect(this.p1.x, this.p1.y, Math.abs(this.p2.x - this.p1.x), Math.abs(this.p4.y - this.p1.y)); }
-  }
-  G.DOMPointReadOnly = DOMPointReadOnly; G.DOMPoint = DOMPoint;
-  G.DOMMatrixReadOnly = DOMMatrixReadOnly; G.DOMMatrix = DOMMatrix; G.WebKitCSSMatrix = DOMMatrix;
-  G.DOMQuad = DOMQuad;
+)JS"
+#include "geometry.js.h"
+R"JS(
 
   // Standard HTML/SVG element interface subclasses
   for (const nm of ['HTMLUnknownElement','HTMLSlotElement','HTMLUListElement','HTMLOListElement',
@@ -13428,8 +13348,7 @@ R"JS(
     _H.__brwsr_cloneable(G.CryptoKey, ['type', 'extractable', 'algorithm', 'usages', '_raw']);
     for (const c of [G.DOMRectReadOnly, G.DOMRect]) _H.__brwsr_cloneable(c, ['x', 'y', 'width', 'height', 'top', 'left', 'right', 'bottom']);
     for (const c of [G.DOMPointReadOnly, G.DOMPoint]) _H.__brwsr_cloneable(c, ['x', 'y', 'z', 'w']);
-    const matrix = Object.keys(new G.DOMMatrix());
-    for (const c of [G.DOMMatrixReadOnly, G.DOMMatrix]) _H.__brwsr_cloneable(c, matrix);
+    for (const c of [G.DOMMatrixReadOnly, G.DOMMatrix]) _H.__brwsr_cloneable(c, (v) => v.toJSON(), (v) => c.fromMatrix(v));
     _H.__brwsr_cloneable(G.DOMQuad, ['p1', 'p2', 'p3', 'p4']);
     _H.__brwsr_cloneable(G.FileList, v => Array.from(v), files => new G.FileList(files));
     _H.__brwsr_cloneable(G.DOMException, v => ({ message: String(v.message), name: String(v.name), stack: String(v.stack) }), state => {
