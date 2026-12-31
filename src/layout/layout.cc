@@ -2115,6 +2115,11 @@ struct LayoutCtx {
         float pad = std::max(0.0f, len(st.padding.left, max_w, st.font_size)) +
                     std::max(0.0f, len(st.padding.right, max_w, st.font_size)) +
                     st.border_left + st.border_right;
+        // CSS Sizing 3 5.2.2: a replaced element gives way when its width depends on the container
+        const bool replaced = node->is_element() && (node->tag == "img" || node->tag == "video" || node->tag == "canvas" ||
+                                                     node->tag == "iframe" || node->tag == "svg" || node->tag == "input" || node->tag == "select");
+        const auto relative = [](const Length& l) { return l.unit == Length::Unit::Percent || l.unit == Length::Unit::Calc; };
+        if (replaced && !ignore_own_width && (relative(st.width) || relative(st.max_width))) return clamp_intrinsic_w(st, pad, pad, max_w, true);
         // CSS Sizing L3 §5.2.1: percentage widths behave as `auto` for min-content contributions.
         if (!ignore_own_width && !st.width.is_auto() && !st.width.is_intrinsic() &&
             st.width.unit != Length::Unit::Percent && st.width.unit != Length::Unit::Calc) {
@@ -2122,14 +2127,7 @@ struct LayoutCtx {
             if (st.box_sizing == BoxSizing::ContentBox) w += pad;
             return clamp_intrinsic_w(st, w, pad, max_w, true);
         }
-        if (node->is_element() && (node->tag == "img" || node->tag == "video" || node->tag == "canvas" ||
-                                   node->tag == "iframe" || node->tag == "svg" || node->tag == "input" ||
-                                   node->tag == "select")) {
-            // CSS Sizing 3 5.2.2: such an element gives way when its width depends on the container
-            const auto relative = [](const Length& l) { return l.unit == Length::Unit::Percent || l.unit == Length::Unit::Calc; };
-            if (!ignore_own_width && (relative(st.width) || relative(st.max_width))) return clamp_intrinsic_w(st, pad, pad, max_w, true);
-            return compute_intrinsic_width(node, max_w, depth + 1);
-        }
+        if (replaced) return compute_intrinsic_width(node, max_w, depth + 1);
         float inner_max = std::max(0.0f, max_w - pad);
         if (st.display == Display::Table) return measure_table(build_table(node), st, inner_max).min_sum + pad;
         if (st.display == Display::Flex || st.display == Display::InlineFlex) {

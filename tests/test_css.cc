@@ -2002,6 +2002,16 @@ void test_containing_block() {
     CHECK(b.js_engine().eval("['a','h','i'].map(i => getComputedStyle(document.getElementById(i)).display).join()", &out, &err) && out == "inline-block,block,flex");
 }
 
+// CSS Sizing 3 5.2.2: images whose width depends on the container do not make it wider
+void test_replaced_gives_way() {
+    Browser b(800, 600, true);
+    b.load_html(R"(<!doctype html><style>body{margin:0}</style><div style="display:flex;flex-wrap:wrap;width:600px"><div style="flex:1;padding:20px;width:50%" id=i1><img width=1024 height=57 style="max-width:96%"></div>
+        <div style="flex:1;width:50%;padding:20px" id=i2>x</div></div>)", Url::parse("https://float.test/2"));
+    b.update();
+    auto rect = [&](const char* id) { return b.layout_root()->find_box(b.document()->get_element_by_id(id))->border_box; };
+    CHECK(rect("i1").w == 300.0f && rect("i2").x == 300.0f && rect("i2").y == 0.0f);
+}
+
 // position: sticky at each side, in boxes that scroll and in the page; numbers of the reference engine
 void test_sticky() {
     Browser b(800, 600, true);
@@ -2459,6 +2469,7 @@ void run_css_tests() {
     test_generated_items();
     test_overflow_wrap();
     test_unknown_keywords();
+    test_replaced_gives_way();
     test_sticky();
     test_containing_block();
     test_flex_column_minimum();
