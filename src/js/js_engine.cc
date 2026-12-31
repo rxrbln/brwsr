@@ -5067,7 +5067,10 @@ constexpr const char* kWebApiPrelude = R"JS(
     }
   }
   class SVGSVGElement extends SVGElement {}
-  class CharacterData extends Node {}
+  class CharacterData extends Node {
+    get data() { return this.nodeValue; }
+    set data(value) { this.nodeValue = value; }
+  }
   class Attr extends Node {
     get nodeType() { return 2; }
     get name() { return this._name || ''; }
@@ -16915,7 +16918,6 @@ void install_native_dom_prototypes(DomBridge* b, JSObject* node_proto, JSObject*
         return JS_UNDEF;
     };
     def_acc(node_proto, "nodeValue", get_node_val, set_node_val);
-    def_acc(node_proto, "data", get_node_val, set_node_val);
 
     // Lazy cached style / classList / dataset accessors (CSSOM / HTMLOrSVGElement)
     def_acc(el_proto, "style",

@@ -4305,6 +4305,24 @@ void test_agent3_web_platform_apis() {
         return true;
     });
 
+    // Frameworks check for a native data property before binding model objects.
+    {
+        std::string res, err;
+        CHECK(js.eval(R"JS(
+            (function() {
+                const el = document.createElement('x-item');
+                if ('data' in el) return false;
+                const model = {items:[1, 2]};
+                el.data = model;
+                const text = document.createTextNode('old');
+                const comment = document.createComment('old');
+                text.data = 'new';
+                comment.nodeValue = 'updated';
+                return el.data === model && text.nodeValue === 'new' && comment.data === 'updated';
+            })()
+        )JS", &res, &err) && res == "true");
+    }
+
     // 1. Rich Intl API
     {
         std::string res, err;
