@@ -19,6 +19,16 @@
 #include <sys/uio.h>
 #endif
 
+// Optional context providers must use fixed storage and never block in a signal handler.
+#if __has_include("platform/crash_context.h")
+#include "platform/crash_context.h"
+#else
+namespace crash_context {
+constexpr char prefix[] = "";
+template<class Emit> void dump(uintptr_t, Emit) {}
+}
+#endif
+
 namespace {
 int log_fd = -1;
 uintptr_t load_bias;
@@ -47,7 +57,7 @@ struct Record {
         number(v, 16);
     }
     void header() {
-        text("time="); number(time(nullptr));
+        text(crash_context::prefix); text("time="); number(time(nullptr));
         text(" pid="); number(getpid());
 #ifndef BRWSR_KRNL
         text(" tid="); number(syscall(SYS_gettid));
@@ -109,6 +119,11 @@ void on_signal(int sig, siginfo_t* info, void* context) {
 #ifdef BRWSR_KRNL
     out.emit();
 #endif
+    crash_context::dump(pc, [](const char* line) {
+        Record r;
+        r.text(line);
+        r.emit();
+    });
     append_callers(out, sp, fp);
     if (out.n) out.emit();
 #ifndef BRWSR_KRNL
@@ -180,5 +195,9 @@ void report_js_error(const char* message, const char* stack, bool fatal) {
     record += '\n';
     record.append(stack, strnlen(stack, 65536));
     record += '\n';
+    crash_context::dump(0, [&](const char* line) {
+        record += line;
+        record += '\n';
+    });
     (void)write(log_fd, record.data(), record.size());
 }

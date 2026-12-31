@@ -31,6 +31,9 @@ def add_crash_hooks(js):
         js = replace_once(js, statement, statement + f'\n      report_js_error("{reason}", "", true);')
     js = replace_once(js, '    exit(1);\n  }\n  void expect(int k)',
                       '    report_js_error("Parser error", msg, true);\n    exit(1);\n  }\n  void expect(int k)')
+    if Path(__file__).with_name("js_crash_context.py").is_file():
+        from js_crash_context import add_context_hooks
+        js = add_context_hooks(js, replace_once)
     return js
 
 
