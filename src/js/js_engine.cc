@@ -363,8 +363,12 @@ struct DomBridge {
     // Roots of the documents without a window (DOMParser, DOMImplementation); true for XML
     std::unordered_map<uint32_t, bool> inert_documents;
     std::unordered_map<uint32_t, uint32_t> made_by; // nodes that such a document created, with its root
-    uint64_t win_name_gen = 0;
-    std::unordered_map<std::string, std::vector<Node*>> win_name_map;
+    // Elements by id and name, for the window of each document; by the id of its root
+    struct NamedElements {
+        uint64_t gen = 0;
+        std::unordered_map<std::string, std::vector<Node*>> by_name;
+    };
+    std::unordered_map<uint32_t, NamedElements> window_names;
     std::unordered_map<uint32_t, std::string> crypto_nonces;
     std::unordered_map<uint32_t, std::unique_ptr<Canvas2D>> canvases;
     std::unordered_map<uint32_t, std::unique_ptr<WebGLContext>> webgl_contexts;
@@ -5770,9 +5774,24 @@ constexpr const char* kWebApiPrelude = R"JS(
     G.console.log(lines.map((l) => l.map((c, i) => c.padEnd(width[i])).join(' | ')).join('\n'));
   };
   // HTML5 §7.3.3 WindowProperties named access on Window.prototype + active iframe realm global fallback
+  // Its elements are those of the document whose script runs
+  const _windowNamed = (prop, probe) => {
+    const own = _H.__brwsr_active_iframe_own;
+    return own ? _H.__brwsr_window_named(prop, probe, own.document) : _H.__brwsr_window_named(prop, probe);
+  };
+  const _has = Object.hasOwn, _next = Object.getPrototypeOf;
+  let _winProps = null;
+  // A member of all windows, not a name of the document at the top
+  const _isWindowMember = (prop) => {
+    for (let o = G; o; o = _next(o)) {
+      if (o === _winProps) o = _next(_winProps);
+      if (_has(o, prop)) return true;
+    }
+    return false;
+  };
   if (typeof Proxy === 'function' && typeof Reflect === 'object') {
     const _winPropsTarget = Object.create(G.EventTarget.prototype);
-    const _winProps = new Proxy(_winPropsTarget, {
+    _winProps = new Proxy(_winPropsTarget, {
       has(target, prop) {
         if (Reflect.has(target, prop)) return true;
         if (typeof prop === 'string' && prop.length > 0 && prop.indexOf('__brwsr') !== 0) {
@@ -5780,7 +5799,7 @@ constexpr const char* kWebApiPrelude = R"JS(
           if (iown && Object.prototype.hasOwnProperty.call(iown, prop)) return true;
           if (prop === 'length') return true;
           if (prop[0] >= '0' && prop[0] <= '9') return _windowChild(_ownWindow, +prop) !== undefined;
-          if (typeof _H.__brwsr_window_named === 'function' && _H.__brwsr_window_named(prop, true)) return true;
+          if (_windowNamed(prop, true)) return true;
         }
         return false;
       },
@@ -5791,10 +5810,8 @@ constexpr const char* kWebApiPrelude = R"JS(
           if (prop[0] >= '0' && prop[0] <= '9') return _windowOf(_windowChild(_ownWindow, +prop)) || undefined;
           const iown = _H.__brwsr_active_iframe_own;
           if (iown && Object.prototype.hasOwnProperty.call(iown, prop)) return iown[prop];
-          if (typeof _H.__brwsr_window_named === 'function') {
-            const hit = _H.__brwsr_window_named(prop, false);
-            if (hit !== undefined) return hit;
-          }
+          const hit = _windowNamed(prop, false);
+          if (hit !== undefined) return hit;
         }
         return undefined;
       }
@@ -9691,7 +9708,7 @@ R"JS(
       get(target, prop) {
         if (prop in target) return target[prop];
         if (isIndex(prop)) return _windowOf(child(+prop)) || undefined;
-        if (typeof prop === 'string' && !(prop in G)) return _windowOf(child(prop)) || undefined;
+        if (typeof prop === 'string' && !_isWindowMember(prop)) return _windowOf(child(prop)) || _H.__brwsr_window_named(prop, false, d);
         const v = G[prop];
         if (typeof v === 'function' && !(v.prototype && Object.keys(v.prototype).length >= 0 && /^[A-Z]/.test(String(prop)))) {
           if (prop === 'setTimeout' || prop === 'clearTimeout' || prop === 'setInterval' || prop === 'clearInterval' ||
@@ -9708,7 +9725,8 @@ R"JS(
       },
       has(target, prop) {
         if (prop in target) return true;
-        return isIndex(prop) ? child(+prop) !== undefined : (prop in G);
+        if (isIndex(prop)) return child(+prop) !== undefined;
+        return _isWindowMember(prop) || (typeof prop === 'string' && (child(prop) !== undefined || _H.__brwsr_window_named(prop, true, d)));
       }
     });
     own.window = iwinProxy;
@@ -23276,13 +23294,20 @@ void init_dom_bindings(DomBridge* b) {
         const bool probe_only = (argc >= 2 && isTruthy(a[1]));
         if (key.empty()) return probe_only ? JS_FALSE : JS_UNDEF;
         Document* doc = br->doc;
-        if (br->win_name_gen != doc->_names_gen) {
-            br->win_name_map.clear();
+        if (argc >= 3) { // of a frame
+            const Node* root = unwrap_node(r, a[2]);
+            const auto frame = root ? br->iframe_root_to_el.find(root->id) : br->iframe_root_to_el.end();
+            doc = frame != br->iframe_root_to_el.end() && frame->second ? frame->second->iframe_doc.get() : nullptr;
+            if (!doc || doc->root.get() != root) return probe_only ? JS_FALSE : JS_UNDEF;
+        }
+        auto& names = br->window_names[static_cast<uint32_t>(doc->root->id)];
+        if (names.gen != doc->_names_gen) {
+            names.by_name.clear();
             walk_nodes(doc->root.get(), false, [&](Node* cur) {
                 if (cur->is_element()) {
                     std::string_view idv = cur->id_attr();
                     if (!idv.empty()) {
-                        br->win_name_map[std::string(idv)].push_back(cur);
+                        names.by_name[std::string(idv)].push_back(cur);
                     }
                     // HTML5 §7.3.3 named elements
                     if (cur->tag == "iframe" || cur->tag == "a" || cur->tag == "applet" ||
@@ -23290,19 +23315,19 @@ void init_dom_bindings(DomBridge* b) {
                         cur->tag == "frameset" || cur->tag == "img" || cur->tag == "object") {
                         std::string_view nm = cur->attr_lower("name");
                         if (!nm.empty() && nm != idv) {
-                            br->win_name_map[std::string(nm)].push_back(cur);
+                            names.by_name[std::string(nm)].push_back(cur);
                         }
                     }
                 }
             });
-            br->win_name_gen = doc->_names_gen;
+            names.gen = doc->_names_gen;
         }
-        auto it = br->win_name_map.find(key);
-        if (it == br->win_name_map.end() || it->second.empty()) {
+        auto it = names.by_name.find(key);
+        if (it == names.by_name.end() || it->second.empty()) {
             return probe_only ? JS_FALSE : JS_UNDEF;
         }
         if (probe_only) return JS_TRUE;
-        const auto& hits = it->second;
+        const auto hits = it->second; // making a wrapper can clear the names
         if (hits.size() == 1) {
             Node* nd = hits[0];
             if (nd->is_element() && nd->tag == "iframe" && nd->attr_lower("name") == key) {
@@ -26158,8 +26183,7 @@ static void forget_node(DomBridge& b, const Node* n, uint32_t id) {
             if (fp == n) { b.doc->focused_node = nullptr; break; }
         }
     }
-    b.win_name_gen = 0;
-    b.win_name_map.clear();
+    b.window_names.clear();
     b.mo_direct_targets.erase(id);
     b.mo_subtree_targets.erase(id);
     b.mse.detach_node(n);
@@ -26256,7 +26280,7 @@ bool JsEngine::eval_in_iframe(Node* iframe, std::string_view code, std::string_v
             "window", "self", "globalThis", "document", "location", "parent", "top",
             "frameElement", "history", "performance", "requestAnimationFrame", "cancelAnimationFrame",
             "customElements", "setTimeout", "clearTimeout", "setInterval", "clearInterval", "queueMicrotask", "fetch",
-            "frames", "name", "innerWidth", "innerHeight",
+            "name", "innerWidth", "innerHeight",
             "outerWidth", "outerHeight", "devicePixelRatio", "scrollX", "scrollY",
             "pageXOffset", "pageYOffset", "scrollTo", "scrollBy", "scroll",
             "focus", "blur", "close", "addEventListener", "removeEventListener",

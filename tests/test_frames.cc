@@ -1040,6 +1040,17 @@ void test_frame_window_proxy() {
     CHECK(p.expect(p.eval("x.remove(); [w.closed, w.length, w.parent, w.top].join()"), "true,0,,"));
 }
 
+// The elements of a document have their names in its own window only (HTML 7.2.2.3)
+void test_frame_names() {
+    Framed p("<p id=above></p><p id=both></p>" + Framed::box("x", "", "<p id=both class=inner></p><form name=late></form><i id=twice></i><b id=twice></b><p id=name></p><iframe name=kid></iframe>"
+             "<script>var own = 1; document.title = [both.className, late.localName, typeof above, twice.length, typeof name, 'late' in window, 'above' in window, kid === frames[0]].join()</script>"));
+    CHECK(p.expect(p.eval("var w = x.contentWindow; x.contentDocument.title"), "inner,form,undefined,2,string,true,false,true"));
+    CHECK(p.expect(p.eval("[w.both.className, w.late.localName, w.above, w.twice.length, 'late' in w, 'above' in w, w.kid === w.frames[0], w.own, both.className === '', typeof late].join()"),
+                   "inner,form,,2,true,false,true,1,true,undefined"));
+    CHECK(p.expect(p.eval("const e = x.contentDocument.createElement('u'); e.id = 'fresh'; const before = w.fresh; x.contentDocument.body.append(e); const during = w.fresh === e; e.remove(); [before, during, w.fresh, typeof fresh].join()"),
+                   ",true,,undefined"));
+}
+
 void test_frame_messages() {
     Framed p("<script>var got = []; addEventListener('message', e => { got.push(e); });</script>" +
              Framed::box("x", "sandbox=allow-scripts", R"HTML(<script>
@@ -1495,6 +1506,7 @@ void run_frame_tests() {
     test_runtime_address();
     test_frame_reach();
     test_frame_window_proxy();
+    test_frame_names();
     test_frame_windows();
     test_ancestor_origins();
     test_filled_blank_frames();
