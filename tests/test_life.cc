@@ -1290,6 +1290,85 @@ void test_refused_address_changes() {
                              "history.pushState(2, '', '#a'); location.hash = 'b'; e + ' ' + location.hash + history.length", &r) && r == "SecurityError #b3");
 }
 
+// The wheel scrolls what is under the pointer: a container in a frame, the frame, then the page.
+void test_wheel_in_frames() {
+    const std::string style = "<style>html,body{margin:0}p{margin:0;height:1000px}</style>";
+    const auto page = [&](const std::string& attrs, const std::string& body) {
+        return "<html><head>" + style + "</head><body><iframe id=f " + attrs + " style='display:block;border:0;width:300px;height:100px' srcdoc=\"<html><head>" + style +
+               "</head><body" + body + "<div id=box style='overflow:auto;height:60px'><p></p></div><p></p></body></html>\"></iframe><p></p><p></p></body></html>";
+    };
+    for (const auto& [attrs, body, frame_scrolls] : {std::tuple<const char*, const char*, bool>{"", ">", true}, {"sandbox", ">", true},
+                                                     {"scrolling=no", ">", false}, {"", " style='overflow:hidden'>", false}}) {
+        Browser b(400, 300, true);
+        b.load_html(page(attrs, body), Url::parse("http://127.0.0.1:1/"));
+        b.tick_frame(true, 0.016f);
+        b.update();
+        Node* f = b.document()->get_element_by_id("f");
+        const Node* box = f->iframe_doc->get_element_by_id("box");
+        auto wheel = [&](int y, int clicks) {
+            InputEvent ev{};
+            ev.type = EventType::MouseWheel;
+            ev.x = 20;
+            ev.y = static_cast<int>(b.chrome_height()) + y;
+            ev.wheel_y = clicks;
+            b.handle_event(ev);
+            for (int i = 0; i < 40; ++i) b.tick_frame(true, 0.016f);
+            b.update();
+        };
+        auto top = [&]() { // of the frame, as the regions tell the window
+            for (const auto& r : *b.scrollable_regions_snapshot())
+                if (r.rect.h == 100.0f) return r.scroll_y;
+            return -1.0f;
+        };
+        CHECK(b.scrollable_regions_snapshot()->size() == (frame_scrolls ? 2u : 1u) && b.scrollable_regions_snapshot()->front().rect.h == 60.0f);
+        wheel(30, -1);
+        CHECK(box->scroll_top == 96.0f && b.scroll_y() == 0.0f && top() <= 0.0f);
+        wheel(80, -1); // below the box
+        CHECK(box->scroll_top == 96.0f && top() == (frame_scrolls ? 96.0f : -1.0f));
+        CHECK(b.scroll_y() == (frame_scrolls ? 0.0f : 96.0f));
+        if (!frame_scrolls) continue;
+        CHECK(b.scrollable_regions_snapshot()->size() == 1); // the box is out of sight
+        wheel(80, -20);
+        CHECK(top() == 960.0f && b.scroll_y() == 0.0f);
+        wheel(80, -1); // the frame is at its end
+        CHECK(top() == 960.0f && b.scroll_y() == 96.0f);
+        b.set_scroll_y(0.0f);
+        wheel(80, 20);
+        CHECK(top() == 0.0f);
+        std::string at;
+        if (!*attrs) CHECK(b.js_engine().eval("document.getElementById('f').contentWindow.scrollY", &at) && at == "0");
+    }
+#ifndef BRWSR_KRNL
+    // The window hands the wheel over to the page only where something can move
+    AsyncBrowserHost host(400, 300);
+    auto wait = [&](auto&& done) {
+        for (int i = 0; i < 6000 && !done(); i += 5) {
+            host.tick_compositor(false, 0.005f);
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        return done();
+    };
+    std::string html = "data:text/html," + page("", ">");
+    host.navigate(html);
+    auto frame_top = [&]() {
+        const auto s = host.latest_snapshot();
+        if (s && !s->loading && s->scrollable_regions)
+            for (const auto& r : *s->scrollable_regions)
+                if (r.rect.h == 100.0f) return r.scroll_y;
+        return -1.0f;
+    };
+    CHECK(wait([&]() { return frame_top() == 0.0f; }));
+    InputEvent ev{};
+    ev.type = EventType::MouseWheel;
+    ev.x = 20;
+    ev.y = static_cast<int>(Browser::kChromeHeight) + 80;
+    ev.wheel_y = -2;
+    host.handle_event(ev);
+    CHECK(wait([&]() { return frame_top() == 192.0f; }) && host.scroll_y() == 0.0f);
+    host.shutdown();
+#endif
+}
+
 // A load that stops at any of its cancel points leaves a browser that can go on.
 void test_cancelled_load() {
     const Url u = Url::parse("http://127.0.0.1:1/");
@@ -1566,6 +1645,7 @@ void run_life_tests() {
     test_history_traversal();
     test_script_clicks_follow_links();
     test_refused_address_changes();
+    test_wheel_in_frames();
     test_cancelled_load();
     test_handlers_destroy_target();
     test_hover_path_survives_handlers();

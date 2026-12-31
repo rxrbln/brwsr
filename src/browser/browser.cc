@@ -2621,34 +2621,106 @@ Node* Browser::hit_node(float doc_x, float doc_y) {
     return const_cast<Node*>(hit);
 }
 
+namespace {
+
+struct ScrollRange {
+    float x = 0.0f, y = 0.0f; // 0: the user cannot scroll that way
+};
+
+Rect common_part(const Rect& a, const Rect& b) {
+    const float x = std::max(a.x, b.x), y = std::max(a.y, b.y);
+    return {x, y, std::max(0.0f, std::min(a.x + a.w, b.x + b.w) - x), std::max(0.0f, std::min(a.y + a.h, b.y + b.h) - y)};
+}
+
+ScrollRange scroll_range(const LayoutBox& lb) {
+    const auto range = [](Overflow o, float inner, float outer) {
+        return (o == Overflow::Auto || o == Overflow::Scroll) && inner > outer + 1.0f ? inner - outer : 0.0f;
+    };
+    return {range(lb.style.overflow_x, lb.scroll_w, lb.content_box.w), range(lb.style.overflow_y, lb.scroll_h, lb.content_box.h)};
+}
+
+} // namespace
+
+float Browser::IframeState::max_scroll_y() const {
+    return layout ? std::max(0.0f, std::max(layout->border_box.h, layout->scroll_h) - static_cast<float>(height)) : 0.0f;
+}
+
+float Browser::user_scroll_range(const Node& frame, const IframeState& st) const {
+    if (!st.layout || !frame.iframe_doc || ascii_ieq(trim_view(frame.attr("scrolling")), "no")) return 0.0f;
+    for (const Node* n : {static_cast<const Node*>(frame.iframe_doc->document_element()), static_cast<const Node*>(frame.iframe_doc->body())}) {
+        auto it = n ? st.styles.find(n) : st.styles.end();
+        if (it != st.styles.end() && (it->second.overflow_y == Overflow::Hidden || it->second.overflow_y == Overflow::Clip)) return 0.0f;
+    }
+    return st.max_scroll_y() > 1.0f ? st.max_scroll_y() : 0.0f;
+}
+
 void Browser::rebuild_scrollable_regions() {
     auto regs = std::make_shared<std::vector<ScrollableRegion>>();
-    if (_layout) {
-        std::function<void(const LayoutBox*)> walk = [&](const LayoutBox* lb) {
-            if (!lb) return;
-            for (const auto& ch : lb->children) walk(ch.get());
-            if (lb->node && lb->node->is_element() &&
-                lb->node->tag != "html" && lb->node->tag != "body") {
-                const bool can_y = (lb->style.overflow_y == Overflow::Auto || lb->style.overflow_y == Overflow::Scroll) &&
-                                   lb->scroll_h > lb->content_box.h + 1.0f;
-                const bool can_x = (lb->style.overflow_x == Overflow::Auto || lb->style.overflow_x == Overflow::Scroll) &&
-                                   lb->scroll_w > lb->content_box.w + 1.0f;
-                if (can_y || can_x) {
-                    ScrollableRegion sr;
-                    sr.rect = lb->border_box;
-                    sr.can_x = can_x;
-                    sr.can_y = can_y;
-                    sr.scroll_x = lb->node->scroll_left;
-                    sr.scroll_y = lb->node->scroll_top;
-                    sr.max_x = std::max(0.0f, lb->scroll_w - lb->content_box.w);
-                    sr.max_y = std::max(0.0f, lb->scroll_h - lb->content_box.h);
-                    regs->push_back(sr);
+    // Inner ones first; a frame adds its own, moved to the page and cut to what it shows
+    std::function<void(const LayoutBox&, float, float, const Rect*)> walk = [&](const LayoutBox& lb, float ox, float oy, const Rect* clip) {
+        for (const auto& ch : lb.children)
+            if (ch) walk(*ch, ox, oy, clip);
+        if (!lb.node || !lb.node->is_element() || lb.node->tag == "html" || lb.node->tag == "body") return;
+        const auto add = [&](Rect r, ScrollRange range, float x, float y) {
+            r.x += ox;
+            r.y += oy;
+            if (clip) r = common_part(r, *clip);
+            if ((range.x > 0.0f || range.y > 0.0f) && !r.empty()) regs->push_back({r, range.x > 0.0f, range.y > 0.0f, x, y, range.x, range.y});
+        };
+        if (lb.node->tag == "iframe") {
+            const auto it = _iframes.find(lb.node->id);
+            if (it == _iframes.end() || !it->second.layout) return;
+            const IframeState& st = it->second;
+            Rect shown = lb.content_box;
+            shown.x += ox;
+            shown.y += oy;
+            if (clip) shown = common_part(shown, *clip);
+            walk(*st.layout, ox + lb.content_box.x, oy + lb.content_box.y - st.scroll_y, &shown);
+            add(lb.content_box, {0.0f, user_scroll_range(*lb.node, st)}, 0.0f, st.scroll_y);
+            return;
+        }
+        add(lb.border_box, scroll_range(lb), lb.node->scroll_left, lb.node->scroll_top);
+    };
+    if (_layout) walk(*_layout, 0.0f, 0.0f, nullptr);
+    _scrollable_regions_snap = std::move(regs);
+    _regions_dirty = false;
+}
+
+bool Browser::scroll_at(float doc_x, float doc_y, float dx, float dy) {
+    Node* cur = hit_test_page(doc_x, doc_y);
+    while (cur && _layout && _doc) {
+        Node* element = nullptr;
+        frame_of(cur, &element);
+        if (cur->is_element() && cur->tag != "html" && cur->tag != "body") {
+            float x = 0.0f, y = 0.0f;
+            if (const LayoutBox* lb = box_of(cur, x, y)) {
+                const ScrollRange range = scroll_range(*lb);
+                const float left = range.x > 0.0f ? std::clamp(cur->scroll_left + dx, 0.0f, range.x) : cur->scroll_left;
+                const float top = range.y > 0.0f ? std::clamp(cur->scroll_top + dy, 0.0f, range.y) : cur->scroll_top;
+                if (std::fabs(top - cur->scroll_top) > 0.5f || std::fabs(left - cur->scroll_left) > 0.5f) {
+                    cur->scroll_left = left;
+                    cur->scroll_top = top;
+                    cur->owner_doc->dirty_layout = cur->owner_doc->dirty_paint = true;
+                    return true;
                 }
             }
-        };
-        walk(_layout.get());
+        }
+        if (cur->parent || !element) {
+            cur = cur->parent;
+            continue;
+        }
+        // The top of a frame's document: the frame itself, then what is around it
+        IframeState& st = _iframes[element->id];
+        const float range = user_scroll_range(*element, st);
+        const float to = range > 0.0f ? std::clamp(st.scroll_y + dy, 0.0f, range) : st.scroll_y;
+        if (std::fabs(to - st.scroll_y) > 0.5f) {
+            st.scroll_y = to;
+            element->iframe_doc->dirty_paint = true;
+            return true;
+        }
+        cur = element;
     }
-    _scrollable_regions_snap = std::move(regs);
+    return false;
 }
 
 bool Browser::sync_stylesheets() {
@@ -4844,6 +4916,7 @@ void Browser::update() {
                                      static_cast<float>(_w) / std::max(0.1f, _zoom),
                                      std::max(1.0f, static_cast<float>(_h) - chrome_height()) / std::max(0.1f, _zoom));
     }
+    if (_regions_dirty && _layout) rebuild_scrollable_regions();
     if (_restore_scroll_y >= 0.0f) scroll_view_to(std::exchange(_restore_scroll_y, -1.0f));
     if (_scroll_to_fragment) scroll_to_fragment();
     if (_doc->dirty_paint) {
@@ -5765,18 +5838,18 @@ void Browser::render_dirty_iframes() {
                 sdoc->dirty_layout = false;
                 report_truncated_layout(it->second.layout.get());
             }
-            const LayoutBox& root = *it->second.layout;
-            float to = it->second.scroll_y;
-            if (it->second.scroll_to_fragment && find_fragment(*sdoc, root, to)) it->second.scroll_to_fragment = false;
-            to = std::clamp(to, 0.0f, std::max(0.0f, std::max(root.border_box.h, root.scroll_h) - static_cast<float>(ih)));
-            if (to != it->second.scroll_y) {
-                it->second.scroll_y = to;
+            IframeState& st = it->second;
+            if (st.scroll_to_fragment && find_fragment(*sdoc, *st.layout, st.scroll_y)) st.scroll_to_fragment = false;
+            st.scroll_y = std::clamp(st.scroll_y, 0.0f, st.max_scroll_y());
+            if (st.scroll_y != st.window_scroll_y) {
+                st.window_scroll_y = st.scroll_y;
                 _scrolled_frames.emplace_back(n);
             }
+            _regions_dirty = true;
             DisplayList sdl;
             build_display_list(it->second.layout.get(), sdl, /*transparent_canvas=*/true);
             it->second.sw.resize(iw, ih);
-            it->second.sw.render(sdl, _fonts, to);
+            it->second.sw.render(sdl, _fonts, st.scroll_y);
             auto img = std::make_shared<Image>();
             img->width = iw;
             img->height = ih;
@@ -8354,29 +8427,8 @@ bool Browser::handle_event(const InputEvent& ev) {
                 const float z = std::max(0.1f, _zoom);
                 const float doc_x = _scroll_x + static_cast<float>(ev.x) / z;
                 const float doc_y = _scroll_y + (static_cast<float>(ev.y) - chrome_height()) / z;
-                for (Node* cur = hit_node(doc_x, doc_y); cur && _layout; cur = cur->parent) {
-                    if (cur->is_element() && (cur->tag == "html" || cur->tag == "body")) continue;
-                    const LayoutBox* lb = _layout->find_box(cur);
-                    if (!lb) continue;
-                    const bool can_y = (lb->style.overflow_y == Overflow::Auto || lb->style.overflow_y == Overflow::Scroll) &&
-                                       lb->scroll_h > lb->content_box.h + 1.0f;
-                    const bool can_x = (lb->style.overflow_x == Overflow::Auto || lb->style.overflow_x == Overflow::Scroll) &&
-                                       lb->scroll_w > lb->content_box.w + 1.0f;
-                    if (!can_y && !can_x) continue;
-                    const float max_sy = std::max(0.0f, lb->scroll_h - lb->content_box.h);
-                    const float max_sx = std::max(0.0f, lb->scroll_w - lb->content_box.w);
-                    const float new_sy = can_y ? std::clamp(cur->scroll_top + dy, 0.0f, max_sy) : cur->scroll_top;
-                    const float new_sx = can_x ? std::clamp(cur->scroll_left + dx, 0.0f, max_sx) : cur->scroll_left;
-                    if (std::fabs(new_sy - cur->scroll_top) > 0.5f || std::fabs(new_sx - cur->scroll_left) > 0.5f) {
-                        cur->scroll_top = new_sy;
-                        cur->scroll_left = new_sx;
-                        _doc->dirty_layout = true;
-                        _doc->dirty_paint = true;
-                        _dirty_present = true;
-                        consumed_by_sub = true;
-                        break;
-                    }
-                }
+                consumed_by_sub = scroll_at(doc_x, doc_y, dx, dy);
+                if (consumed_by_sub) _dirty_present = true;
             }
             if (!consumed_by_sub) {
                 // Smooth scrolling: never rebuilds DisplayList, just eases scroll_x/y over pre-rendered tiles!

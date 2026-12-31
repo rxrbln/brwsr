@@ -327,6 +327,11 @@ private:
     void screen_to_doc(float sx, float sy, float& doc_x, float& doc_y) const;
     void preload_html_subresources(std::string_view html);
     void rebuild_scrollable_regions();
+    struct IframeState;
+    // How far the user can scroll a frame; 0 if its page or element forbids it
+    float user_scroll_range(const Node& frame, const IframeState& st) const;
+    // Scrolls the innermost container or frame there that can still go that way
+    bool scroll_at(float doc_x, float doc_y, float dx, float dy);
     void collect_resources(Node* node);
     bool sync_stylesheets();
     void load_web_fonts();
@@ -374,6 +379,7 @@ private:
     static bool find_fragment(const Document& doc, const LayoutBox& layout, float& y);
     void scroll_view_to(float y);
     bool _scroll_to_fragment = false; // at the next layout
+    bool _regions_dirty = false;       // a frame changed since the last layout
     std::vector<NodeRef> _scrolled_frames; // their windows do not know yet
     uint64_t _scroll_requests = 0;
     void save_active_tab_state();
@@ -414,7 +420,6 @@ private:
     Node* hit_node(float doc_x, float doc_y);
     // The same, continued into the document of a frame. Coordinates are always the page's.
     Node* hit_test_page(float doc_x, float doc_y);
-    struct IframeState;
     // Frame that shows the document of n, null for nodes of the page; x and y move into the frame
     const IframeState* frame_of(const Node* n, Node** element = nullptr, float* x = nullptr, float* y = nullptr) const;
     // Box of a node of the page or a frame; x and y move into its document
@@ -483,6 +488,8 @@ private:
         bool retry_truncated_layout = false; // see _retry_truncated_layout
         bool scroll_to_fragment = false;     // at the next layout
         float scroll_y = 0.0f;
+        float window_scroll_y = 0.0f;        // what its script knows
+        float max_scroll_y() const;
         std::shared_ptr<Document> doc_keepalive;
         StyleMap styles;
         std::unique_ptr<LayoutBox> layout;
