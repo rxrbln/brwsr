@@ -1599,7 +1599,7 @@ setTimeout(() => parent.postMessage('swap', '*'), 200); setTimeout(() => get('/f
     CHECK(frame.requests("GET /leak-").empty() && frame.requests("GET /got-granted ").size() == 1);
 }
 
-// A frame reaches the documents of its own origin, never those of the page, also if it holds the frame element
+// A frame reaches the documents of its own origin, never those of the page, and gets no object from there
 void test_frame_access_by_caller() {
     std::string page_url, other_url;
     TestServer srv([&](const std::string& req) {
@@ -1611,7 +1611,7 @@ void test_frame_access_by_caller() {
                         "window.probe = (el, doc) => { let r = []; try { r.push(!!el.contentDocument); } catch (_) { r.push(false); }"
                         "try { r.push(!!el.contentWindow.document); } catch (_) { r.push(false); }"
                         "try { __brwsr_iframe_write(doc, '<p id=t>changed</p>'); } catch (_) {} console.log('probe ' + r); };"
-                        "addEventListener('message', () => { console.log('reached ' + !!Array.shared); probe(...Array.shared); });</script>");
+                        "addEventListener('message', () => { console.log('reached ' + !!Array.shared); if (Array.shared) probe(...Array.shared); });</script>");
         return html("<iframe id=own src='/inner'></iframe><iframe id=x src='" + other_url + "/frame'></iframe><script>"
                     "const own = document.getElementById('own'), x = document.getElementById('x');"
                     "Promise.all([own, x].map(f => new Promise(r => f.onload = r))).then(() => { console.log('page sees ' + !!own.contentDocument + ' ' + !!x.contentDocument);"
@@ -1627,7 +1627,7 @@ void test_frame_access_by_caller() {
     CHECK(b.navigate(page_url + "/page"));
     const std::string got = console_until(b, "\nfinished\n");
     CHECK(line_in(got, "inner sees true") && line_in(got, "own child true") && line_in(got, "page sees true false"));
-    CHECK(line_in(got, "reached true") && line_in(got, "probe false,false") && line_in(got, "forged true") && line_in(got, "text inner"));
+    CHECK(line_in(got, "reached false") && !has(got, "probe ") && line_in(got, "forged true") && line_in(got, "text inner"));
 }
 
 // A frame that a frame creates has the origin of that frame: never less apart from the page, never closer to it
@@ -2157,7 +2157,7 @@ void test_blank_navigation_owner() {
     std::string page_url, other_url;
     TestServer srv([&](const std::string& req) {
         if (req.compare(0, 11, "GET /other ") == 0)
-            return html("<script>addEventListener('message', () => { Array.shared.location = 'about:blank'; console.log('navigated'); });</script>");
+            return html("<script>addEventListener('message', () => { parent.frames[1].location = 'about:blank'; console.log('navigated'); });</script>");
         if (req.compare(0, 11, "GET /plain ") == 0) return html("plain");
         return html("<iframe id=a src='" + other_url + "/plain'></iframe><iframe id=b src='" + other_url + "/plain'></iframe>"
                     "<iframe id=c src='" + other_url + "/other'></iframe><script>"
@@ -2166,7 +2166,7 @@ void test_blank_navigation_owner() {
                     "Promise.all([a, b, c].map(loaded)).then(async () => {"
                     "console.log('before ' + see(a) + ' ' + see(b));"
                     "a.contentWindow.location = 'about:blank'; await loaded(a); console.log('by page ' + see(a) + ' ' + a.contentDocument.cookie);"
-                    "Array.shared = b.contentWindow; c.contentWindow.postMessage('go', '*'); await loaded(b); console.log('by other ' + see(b));"
+                    "c.contentWindow.postMessage('go', '*'); await loaded(b); console.log('by other ' + see(b));"
                     "console.log('finished'); });</script>",
                     "Set-Cookie: own=1; Path=/\r\n");
     });
