@@ -699,7 +699,7 @@ bool Browser::execute_javascript_url(std::string_view href, const Node* source) 
         for (const auto& [id, st] : _iframes) {
             if (st.doc_keepalive.get() != source->owner_doc) continue;
             Node* el = _doc->find_by_node_id(id);
-            if (el && el->iframe_doc == st.doc_keepalive && frame_allows_scripts(*el) && _js.available())
+            if (el && el->iframe_doc == st.doc_keepalive && st.allows_scripts && _js.available())
                 _js.eval_in_iframe(el, code, std::string(st.url.str()));
             break;
         }
@@ -918,7 +918,7 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
                         std::string target_raw;
                         if (parse_meta_refresh(n->attr("content"), delay_sec, target_raw) && delay_sec == 0 && !target_raw.empty()) {
                             Url ru = Url::resolve(this->base_url(), target_raw);
-                            if (ru.valid && is_url_allowed_from(_current_url, ru) && ru.str() != _current_url.str()) {
+                            if (ru.valid && !is_javascript_url(target_raw) && is_url_allowed_from(_current_url, ru) && ru.str() != _current_url.str()) {
                                 meta_refresh_url = std::move(ru);
                             }
                         }
@@ -4731,7 +4731,7 @@ size_t Browser::run_iframe_scripts(uint32_t iframe_nid, int64_t deadline_ms, boo
         Node* cur_n = _doc ? _doc->find_by_node_id(iframe_nid) : nullptr;
         if (!cur_n || !cur_n->iframe_doc || !cur_n->iframe_doc->root) break;
         auto sit0 = _iframes.find(iframe_nid);
-        if (sit0 == _iframes.end()) break;
+        if (sit0 == _iframes.end() || !sit0->second.allows_scripts) break;
         const Url iframe_base_url = sit0->second.base_url.valid ? sit0->second.base_url : sit0->second.url;
 
         std::vector<Node*> scripts;
@@ -4920,6 +4920,7 @@ void Browser::load_iframes(bool allow_remote) {
         int priority = 0; // 0 = local/same-origin, 1 = visible cross-origin, 2 = hidden/zero-size cross-origin
         int iw = 300;
         int ih = 150;
+        bool allows_scripts = true;
     };
     std::vector<PendingIframe> pending;
     std::function<void(Node*)> walk = [&](Node* n) {
@@ -5008,7 +5009,7 @@ void Browser::load_iframes(bool allow_remote) {
                     }
                 }
                 int prio = same_origin ? 0 : (hidden ? (same_site ? 1 : 2) : (same_site ? 0 : 1));
-                pending.push_back(PendingIframe{n, std::move(key), n->iframe_nav_gen, std::move(sub_html), sub_url, need_fetch, prio, iw, ih});
+                pending.push_back(PendingIframe{n, std::move(key), n->iframe_nav_gen, std::move(sub_html), sub_url, need_fetch, prio, iw, ih, frame_allows_scripts(*n)});
             }
         }
         for (const auto& ch : n->children) walk(ch.get());
@@ -5072,6 +5073,7 @@ void Browser::load_iframes(bool allow_remote) {
         IframeState st;
         st.loaded_key = std::move(item.key);
         st.loaded_nav_gen = item.nav_gen;
+        st.allows_scripts = item.allows_scripts;
         st.url = item.sub_url;
         st.base_url = item.sub_url;
         if (std::string_view ibh = find_first_base_href(sdoc->root.get()); !ibh.empty()) {

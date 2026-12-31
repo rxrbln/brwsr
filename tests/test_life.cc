@@ -345,6 +345,58 @@ void test_frame_javascript_urls() {
     }
 }
 
+// No script of a frame runs if its sandbox did not allow scripts when the document was loaded.
+void test_frame_sandbox_scripts() {
+    const std::string mark = "document.documentElement.id='ran'";
+    struct Case { const char* attrs; bool scripts, access; } const cases[] = {
+        {"", true, true}, {"sandbox=allow-scripts", true, false}, {"sandbox='allow-scripts allow-same-origin'", true, true},
+        {"sandbox", false, false}, {"sandbox='allow-forms xallow-scripts'", false, false}, {"sandbox=allow-same-origin", false, true}};
+    const std::string own[] = {
+        "<script>" + mark + "</script>", "<script type=module>" + mark + "</script>",
+        "<script src=&quot;data:text/javascript," + mark + "&quot;></script>",
+        "<script defer src=&quot;data:text/javascript," + mark + "&quot;></script>",
+        "<script>setTimeout(function(){" + mark + "}, 1)</script>",
+        "<script>document.write(`<script>" + mark + "<\\/script>`)</script>"};
+    auto load = [](Browser& b, const char* attrs, const std::string& body) {
+        b.load_html("<body><iframe id=f " + std::string(attrs) + " srcdoc=\"<!doctype html><html><head></head><body>" + body +
+                    "</body></html>\"></iframe></body>", Url::parse("http://127.0.0.1:1/"));
+        for (int i = 0; i < 3; ++i) b.tick_frame(true, 0.016f);
+    };
+    auto ran = [](const Browser& b) {
+        const Node* f = b.document()->get_element_by_id("f");
+        CHECK(f && f->iframe_doc && f->iframe_doc->document_element());
+        return f && f->iframe_doc && f->iframe_doc->document_element() && f->iframe_doc->document_element()->id_attr() == "ran";
+    };
+    for (const Case& c : cases) {
+        for (const std::string& body : own) {
+            Browser b(800, 600, true);
+            load(b, c.attrs, body);
+            CHECK(ran(b) == c.scripts);
+        }
+        if (!c.access) continue;
+        // Inserted by the page, after it changed the attribute to the opposite
+        Browser b(800, 600, true);
+        load(b, c.attrs, "<p>x</p>");
+        b.js_engine().eval("var f = document.getElementById('f'), d = f.contentDocument, s = d.createElement('script');"
+                           "f." + std::string(c.scripts ? "setAttribute('sandbox', 'allow-same-origin')" : "removeAttribute('sandbox')") + ";"
+                           "s.textContent = \"" + mark + "\"; d.body.appendChild(s);");
+        for (int i = 0; i < 3; ++i) b.tick_frame(true, 0.016f);
+        CHECK(ran(b) == c.scripts);
+    }
+}
+
+// A page cannot run code with an immediate refresh.
+void test_meta_refresh_javascript() {
+    for (const char* to : {"javascript:", " JavaScript:", "java\nscript:"}) {
+        Browser b(800, 600, true);
+        b.load_html("<meta http-equiv=refresh content=\"0; url=" + std::string(to) + "void(document.documentElement.id='ran')\"><p>x</p>",
+                    Url::parse("http://127.0.0.1:1/"));
+        b.tick_frame(true, 0.016f);
+        CHECK(b.current_url().str() == "http://127.0.0.1:1/");
+        CHECK(b.document()->document_element() && b.document()->document_element()->id_attr() != "ran");
+    }
+}
+
 } // namespace
 
 void run_life_tests() {
@@ -358,4 +410,6 @@ void run_life_tests() {
     test_deep_tree();
     test_browser_document_swap();
     test_frame_javascript_urls();
+    test_frame_sandbox_scripts();
+    test_meta_refresh_javascript();
 }
