@@ -435,7 +435,7 @@ void test_idb_transactions() {
           "await open(2, (d, t) => { d.createObjectStore('new'); t.objectStore('k').createIndex('i', 'v'); d.deleteObjectStore('t'); t.abort(); }).catch(e => log.push(e.name));"
           "const d = await wait(indexedDB.open('d')); log.push(d.version, [...d.objectStoreNames].join(), d.transaction('k').objectStore('k').indexNames.length, await all('s'));"
           "await wait(indexedDB.deleteDatabase('d')); log.push((await indexedDB.databases()).length);");
-    CHECK(same_text(p.take(), "5|a,C,d,kept|up 1-2|AbortError|1|s,k,t|0|a,C,d,kept|0|end"));
+    CHECK(same_text(p.take(), "5|a,C,d,kept|up 1-2|AbortError|1|k,s,t|0|a,C,d,kept|0|end"));
     for (const char* opaque : {"data:text/html,x", "about:blank"}) {
         IdbPage o(opaque);
         o.run("for (const f of ['open', 'deleteDatabase']) try { indexedDB[f]('d'); log.push('allowed'); } catch (e) { log.push(e.name); } await indexedDB.databases().catch(e => log.push(e.name));");

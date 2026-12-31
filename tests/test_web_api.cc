@@ -243,6 +243,14 @@ void test_replaced_attribute_methods() {
     CHECK(p.expect("a.setAttribute('rel', 'next'); a.rel + calls", "next1"));
 }
 
+void test_database_names() {
+    Page p("<html><body></body></html>");
+    p.eval("var names; const open = indexedDB.open('names', 1); open.onupgradeneeded = () => { const db = open.result; db.createObjectStore('b'); db.createObjectStore('a'); names = db.objectStoreNames; };");
+    for (int i = 0; i < 20; ++i) p.js.tick_timers(10.0);
+    CHECK(p.expect("[Object.keys(names), [...names], names.length, names.contains('b'), names.contains('c'), names.item(1), names.item(2), names instanceof DOMStringList, Array.isArray(names)].join('|')",
+                   "0,1|a,b|2|true|false|b||true|false"));
+}
+
 // new Text() and its like make nodes, as document.createTextNode() does
 void test_node_constructors() {
     Page p("<html><body></body></html>");
@@ -266,5 +274,6 @@ void run_web_api_tests() {
     test_style_names();
     test_document_members();
     test_replaced_attribute_methods();
+    test_database_names();
     test_node_constructors();
 }
