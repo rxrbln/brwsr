@@ -430,7 +430,8 @@ struct FontFile::Tables {
     struct Axis { uint32_t tag; float min, def, max; };
 
     std::vector<uint8_t> bytes;
-    FontBytes head, hhea, hmtx, maxp, cmap, glyf, loca, os2, gvar, avar, hvar, gsub, cblc, cbdt;
+    FontBytes head, hhea, hmtx, maxp, cmap, glyf, loca, os2, gvar, avar, hvar, gsub, gpos, cblc, cbdt;
+    std::vector<uint32_t> kern_lookups; // of gpos, in order
     std::vector<Axis> axes;
     Cff cff;
     bool has_cff = false, symbol = false;
@@ -449,7 +450,7 @@ struct FontFile::Tables {
         const struct { uint32_t name; FontBytes* to; } wanted[] = {
             {tag("head"), &head}, {tag("hhea"), &hhea}, {tag("hmtx"), &hmtx}, {tag("maxp"), &maxp}, {tag("cmap"), &cmap},
             {tag("glyf"), &glyf}, {tag("loca"), &loca}, {tag("OS/2"), &os2}, {tag("gvar"), &gvar}, {tag("avar"), &avar},
-            {tag("HVAR"), &hvar}, {tag("GSUB"), &gsub}, {tag("CBLC"), &cblc}, {tag("CBDT"), &cbdt}, {tag("fvar"), &fvar}, {tag("CFF "), &cff1}, {tag("CFF2"), &cff2}};
+            {tag("HVAR"), &hvar}, {tag("GSUB"), &gsub}, {tag("GPOS"), &gpos}, {tag("CBLC"), &cblc}, {tag("CBDT"), &cbdt}, {tag("fvar"), &fvar}, {tag("CFF "), &cff1}, {tag("CFF2"), &cff2}};
         const uint32_t count = all.u16(dir + 4);
         for (uint32_t i = 0; i < count; ++i) {
             const size_t e = dir + 12 + size_t{i} * 16;
@@ -459,6 +460,7 @@ struct FontFile::Tables {
         if (!glyphs || !head.u16(18) || !hhea.u16(34) || hmtx.n == 0) return false;
         has_cff = cff2.n ? cff.load(cff2) : cff1.n && cff.load(cff1);
         choose_map();
+        find_kerning();
         const uint32_t axis_count = fvar.u16(8), axis_size = fvar.u16(10);
         for (uint32_t i = 0; i < axis_count && axis_size >= 20; ++i) {
             const FontBytes a = fvar.sub(size_t{fvar.u16(4)} + size_t{i} * axis_size, 20);
@@ -561,6 +563,72 @@ struct FontFile::Tables {
             else return entry == 2 ? mid : static_cast<int64_t>(c.u16(e + 4)) + gid - first;
         }
         return -1;
+    }
+
+    static uint32_t glyph_class(FontBytes c, uint32_t gid) {
+        if (c.u16(0) == 1) {
+            const uint32_t i = gid - c.u16(2);
+            return gid >= c.u16(2) && i < c.u16(4) ? c.u16(6 + size_t{i} * 2) : 0;
+        }
+        uint32_t lo = 0, hi = c.u16(2);
+        while (lo < hi) {
+            const uint32_t mid = lo + (hi - lo) / 2;
+            const size_t e = 4 + size_t{mid} * 6;
+            if (gid < c.u16(e)) hi = mid;
+            else if (gid > c.u16(e + 2)) lo = mid + 1;
+            else return c.u16(e + 4);
+        }
+        return 0;
+    }
+
+    // The lookups of the feature "kern" for Latin or else for any script
+    void find_kerning() {
+        const FontBytes scripts = gpos.sub(gpos.u16(4)), features = gpos.sub(gpos.u16(6));
+        FontBytes script;
+        for (uint32_t i = 0; gpos.n && i < scripts.u16(0); ++i) {
+            const uint32_t name = scripts.u32(2 + size_t{i} * 6);
+            if (name == tag("latn") || (name == tag("DFLT") && !script.n)) script = scripts.sub(scripts.u16(6 + size_t{i} * 6));
+        }
+        if (!script.n || !script.u16(0)) return;
+        const FontBytes lang = script.sub(script.u16(0));
+        for (uint32_t i = 0; i < lang.u16(4); ++i) {
+            const size_t f = 2 + size_t{lang.u16(6 + size_t{i} * 2)} * 6;
+            if (f + 6 > features.n || features.u32(f) != tag("kern")) continue;
+            const FontBytes feature = features.sub(features.u16(f + 4));
+            for (uint32_t k = 0; k < feature.u16(2); ++k) kern_lookups.push_back(feature.u16(4 + size_t{k} * 2));
+        }
+        std::sort(kern_lookups.begin(), kern_lookups.end());
+        kern_lookups.erase(std::unique(kern_lookups.begin(), kern_lookups.end()), kern_lookups.end());
+    }
+
+    // Reads one pair adjustment subtable; false if it says nothing about the pair.
+    static bool pair_adjustment(FontBytes t, uint32_t left, uint32_t right, int32_t& advance) {
+        const int64_t at = coverage_index(t.sub(t.u16(2)), left);
+        if (at < 0) return false;
+        auto size = [](uint32_t format) { size_t n = 0; for (; format; format &= format - 1) n += 2; return n; };
+        const uint32_t format = t.u16(4);
+        const size_t both = size(format & 0xFFu) + size(t.u16(6) & 0xFFu), x_advance = size(format & 3u);
+        size_t value = 0;
+        if (t.u16(0) == 1) {
+            if (at >= t.u16(8)) return false;
+            const size_t set = t.u16(10 + static_cast<size_t>(at) * 2), record = 2 + both;
+            uint32_t lo = 0, hi = t.u16(set);
+            while (lo < hi) {
+                const uint32_t mid = lo + (hi - lo) / 2;
+                if (t.u16(set + 2 + mid * record) < right) lo = mid + 1;
+                else hi = mid;
+            }
+            if (lo >= t.u16(set) || t.u16(set + 2 + lo * record) != right) return false;
+            value = set + 4 + lo * record;
+        } else if (t.u16(0) == 2) {
+            const uint32_t a = glyph_class(t.sub(t.u16(8)), left), b = glyph_class(t.sub(t.u16(10)), right), columns = t.u16(14);
+            if (a >= t.u16(12) || b >= columns) return false;
+            value = 16 + (size_t{a} * columns + b) * both;
+        } else {
+            return false;
+        }
+        if (format & 4u) advance += t.s16(value + x_advance);
+        return true;
     }
 
     // Applies one ligature subtable to the glyphs.
@@ -841,6 +909,27 @@ uint32_t FontFile::glyph_index(uint32_t cp) const {
 float FontFile::advance(uint32_t gid, float em_px) const {
     const uint32_t row = std::min(gid, _t->hhea.u16(34) - 1u);
     return std::max(0.0f, static_cast<float>(_t->hmtx.u16(size_t{row} * 4)) + _t->advance_change(gid, _coords)) * scale(em_px);
+}
+
+bool FontFile::has_kerning() const { return !_t->kern_lookups.empty(); }
+
+int32_t FontFile::kerning(uint32_t left, uint32_t right) const {
+    const FontBytes lookups = _t->gpos.sub(_t->gpos.u16(8));
+    int32_t sum = 0;
+    for (const uint32_t i : _t->kern_lookups) {
+        if (i >= lookups.u16(0)) continue;
+        const FontBytes l = lookups.sub(lookups.u16(2 + size_t{i} * 2));
+        for (uint32_t k = 0; k < l.u16(4); ++k) {
+            FontBytes sub = l.sub(l.u16(6 + size_t{k} * 2));
+            uint32_t type = l.u16(0);
+            if (type == 9) { // extension
+                type = sub.u16(2);
+                sub = sub.sub(sub.u32(4));
+            }
+            if (type == 2 && Tables::pair_adjustment(sub, left, right, sum)) break;
+        }
+    }
+    return sum;
 }
 
 uint32_t FontFile::ligature(std::vector<uint32_t> gids) const {

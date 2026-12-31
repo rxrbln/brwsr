@@ -12,6 +12,7 @@
 
 #include <cmath>
 #include <cstdio>
+#include <initializer_list>
 #include <string>
 #include <utility>
 #include <vector>
@@ -44,6 +45,7 @@ struct FontOptions {
     bool cff = false;
     bool variable = false; // wght 100 to 900, the heaviest is 200 units wider
     bool avar = false;     // half way to the heaviest is a quarter
+    Bytes gpos = {};
 };
 
 Bytes cff_index(const std::vector<Bytes>& items) {
@@ -151,6 +153,7 @@ Bytes make_font(const std::vector<Glyph>& glyphs, const FontOptions& opt = {}) {
         tables.push_back({"fvar", fvar});
         tables.push_back({"gvar", gvar});
     }
+    if (!opt.gpos.empty()) tables.push_back({"GPOS", opt.gpos});
     if (opt.avar) {
         Bytes avar;
         for (const int v : {1, 0, 0, 1, 4, -0x4000, -0x4000, 0, 0, 0x2000, 0x1000, 0x4000, 0x4000}) u16(avar, v);
@@ -451,6 +454,29 @@ void test_fonts_on_page() {
     const_cast<Document*>(b.document())->on_node_destroyed = nullptr;
 }
 
+// Kerning by GPOS: single pairs, then classes, both in extension subtables
+void test_kerning() {
+    FontOptions opt;
+    Bytes& g = opt.gpos;
+    auto words = [&](std::initializer_list<int> list) { for (const int v : list) u16(g, v); };
+    words({1, 0, 10, 30, 44});
+    words({1}); add(g, {'l', 'a', 't', 'n'}); words({8, 4, 0, 0, 0xFFFF, 1, 0}); // scripts
+    words({1}); add(g, {'k', 'e', 'r', 'n'}); words({8, 0, 1, 0});              // features
+    words({1, 4, 9, 0, 2, 10, 18, 1, 2, 0, 16, 1, 2, 0, 32});                   // a lookup with two subtables
+    words({1, 18, 4, 0, 1, 12, 1, 2, -100, 1, 1, 1});                           // A and B: 100 closer
+    words({2, 24, 4, 0, 34, 44, 2, 2, 0, 0, 0, 60, 2, 1, 1, 3, 0, 2, 1, 2, 2, 1, 1, 3, 1, 1}); // B and the third: 60 wider
+    const Bytes font = make_font({{'A', 500, 500, 500}, {'B', 500, 500, 500}, {0x42F, 500, 500, 500}}, opt);
+    const auto f = FontFile::load(font);
+    CHECK(f && f->has_kerning() && f->kerning(1, 2) == -100 && f->kerning(2, 3) == 60);
+    CHECK(f && f->kerning(2, 1) == 0 && f->kerning(1, 3) == 0 && f->kerning(3, 3) == 0);
+    FontEngine e;
+    CHECK(e.register_web_font("k", 400, false, font.data(), font.size()));
+    FontFamilyList list;
+    list.names = {"k"};
+    CHECK(near(e.measure_text("AB", FontFamily::Sans, 100.0f, 400, false, &list), 90.0f));
+    CHECK(near(e.measure_text("AB\xD0\xAF", FontFamily::Sans, 100.0f, 400, false, &list), 146.0f));
+}
+
 // Text has the size that the style gives, also between whole pixels and above and below the usual ones
 void test_font_sizes() {
     FontEngine e;
@@ -505,5 +531,6 @@ void run_font_tests() {
     test_fallback_fonts();
     test_fonts_on_page();
     test_font_sizes();
+    test_kerning();
     std::fprintf(stderr, "font tests: %d passed, %d failed\n", g_font_pass, g_font_fail);
 }

@@ -217,12 +217,13 @@ struct FaceKernFast {
     KernTable table;
     uint32_t  ascii_gid[128]{};
     bool      has_ascii_kern = false;
+    bool      gpos = false; // the font file knows the other pairs
     std::shared_ptr<const std::vector<int16_t>> ascii_kern_fu; // 96 * 96 when has_ascii_kern == true (18 KiB)
 
     void clear() {
         table.pairs.clear();
         std::memset(ascii_gid, 0, sizeof(ascii_gid));
-        has_ascii_kern = false;
+        has_ascii_kern = gpos = false;
         ascii_kern_fu.reset();
     }
 
@@ -231,6 +232,20 @@ struct FaceKernFast {
         table = std::move(kt);
         for (uint32_t c = 0; c < 128u; ++c) {
             ascii_gid[c] = tf.glyph_index(c);
+        }
+        if (tf.has_kerning()) { // GPOS has precedence
+            table.pairs.clear();
+            gpos = true;
+            auto own = std::make_shared<std::vector<int16_t>>(96u * 96u, 0);
+            for (uint32_t l = 32; l < 128u; ++l) {
+                for (uint32_t r = 32; r < 128u && ascii_gid[l]; ++r) {
+                    const int32_t v = ascii_gid[r] ? tf.kerning(ascii_gid[l], ascii_gid[r]) : 0;
+                    (*own)[(l - 32u) * 96u + (r - 32u)] = static_cast<int16_t>(std::clamp(v, -32768, 32767));
+                    has_ascii_kern |= v != 0;
+                }
+            }
+            if (has_ascii_kern) ascii_kern_fu = std::move(own);
+            return;
         }
         if (table.empty()) return;
 
@@ -1398,18 +1413,24 @@ struct FontEngine::Impl {
             tbl.advance[ch] = faces[ch] ? face_advance(*faces[ch], r.gid, px) : fallback_advance(size_px);
             tbl.pending[ch] = r.pending;
             tbl.pending_count += r.pending;
-            if (ch == 'a') main = faces[ch];
+            if (!main && ch > 32u && faces[ch] && faces[ch]->kern && faces[ch]->kern->ascii_kern_fu) main = faces[ch];
         }
-        if (!main || !main->kern || !main->kern->ascii_kern_fu) return tbl;
+        if (!main) return tbl;
         for (uint32_t ch = 32; ch < 128u; ++ch) mixed |= faces[ch] != main;
         tbl.kern_scale = main->file->scale(em(px));
         tbl.kern_fu = main->kern->ascii_kern_fu;
         if (!mixed) return tbl;
-        // Characters of another font have no kerning with these
-        auto own = std::make_shared<std::vector<int16_t>>(*tbl.kern_fu);
-        for (uint32_t l = 32; l < 128u; ++l)
-            for (uint32_t r = 32; r < 128u; ++r)
-                if (faces[l] != main || faces[r] != main) (*own)[(l - 32u) * 96u + (r - 32u)] = 0;
+        // Only two characters of the same font have kerning; that of other fonts goes into the units of `main`.
+        auto own = std::make_shared<std::vector<int16_t>>(96u * 96u, 0);
+        for (uint32_t l = 32; l < 128u; ++l) {
+            const auto* kern = faces[l] && faces[l]->kern ? faces[l]->kern->ascii_kern_fu.get() : nullptr;
+            if (!kern) continue;
+            const float k = faces[l]->file->scale(em(px)) / tbl.kern_scale;
+            for (uint32_t r = 32; r < 128u; ++r) {
+                const size_t at = (l - 32u) * 96u + (r - 32u);
+                if (faces[l] == faces[r]) (*own)[at] = static_cast<int16_t>(std::lround(std::clamp((*kern)[at] * k, -32768.0f, 32767.0f)));
+            }
+        }
         tbl.kern_fu = std::move(own);
         return tbl;
     }
@@ -1444,11 +1465,12 @@ struct FontEngine::Impl {
             return get_ascii_table_locked(fam, size_px, weight, italic, families).kerning(left_cp, right_cp);
         const int px = to_px(size_px);
         const Resolved l = resolve_locked(left_cp, fam, families, weight, italic, px, false);
-        if (!l.gid || (*l.face)->kern->table.empty()) return 0.0f;
+        if (!l.gid || ((*l.face)->kern->table.empty() && !(*l.face)->kern->gpos)) return 0.0f;
         const Face* face = l.face->get();
         const Resolved r = resolve_locked(right_cp, fam, families, weight, italic, px, false);
         if (!r.gid || r.face->get() != face) return 0.0f;
-        return static_cast<float>(face->kern->table.lookup(l.gid, r.gid)) * face->file->scale(em(px));
+        const int32_t v = face->kern->gpos ? face->file->kerning(l.gid, r.gid) : face->kern->table.lookup(l.gid, r.gid);
+        return static_cast<float>(v) * face->file->scale(em(px));
     }
 
     std::vector<ShapedGlyph> layout_text_locked(std::string_view utf8_text, FontFamily fam,

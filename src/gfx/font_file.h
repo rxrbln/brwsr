@@ -59,6 +59,9 @@ public:
     float advance(uint32_t gid, float em_px) const;
     void rasterize(uint32_t gid, float em_px, FontSynthesis synth, GlyphBitmap& out) const;
 
+    // Change of the distance of two glyphs in font units, by the GPOS table; `has_kerning` is false without rules.
+    bool has_kerning() const;
+    int32_t kerning(uint32_t left, uint32_t right) const;
     // The glyph that the font makes of these, 0 if it has none for all of them.
     uint32_t ligature(std::vector<uint32_t> gids) const;
     // The picture of a glyph (PNG) in the size that fits best, for `ppem` pixels per em. Empty without one.
