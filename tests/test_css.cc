@@ -3133,6 +3133,34 @@ void test_inline_rects() {
     CHECK(r[0].y == std::floor((20.0f - r[0].h) * 0.5f) && r[1].y == 20.0f + std::floor((40.0f - r[1].h) * 0.5f) && r[2].y == 60.0f);
 }
 
+// Positions and sizes of the reference engine: boxes out of flow stand where they would be in the line; an <svg> with only a ratio
+void test_static_positions_and_svg() {
+    Browser b(1280, 800, true);
+    b.load_html(R"_(<!DOCTYPE html><style>body{margin:0;font:20px/20px monospace}div{position:relative;width:200px}i{position:absolute;width:5px;height:5px}.c{text-align:center}
+        b{display:block;height:7px;margin:3px 0}.k::after,.k::before{content:"";position:absolute;width:5px;height:5px;background:red}.r::after{left:auto;bottom:0}svg{display:block}.f{display:flex;width:400px}p{margin:0}</style>
+        <div>Tech<i></i></div><div class=c><i></i>Tech</div><div class=c><i style="display:block"></i>Tech</div><div class=c>Tech<i style="display:block"></i></div>
+        <div><b></b><i></i></div><div><b></b><i></i><b></b></div><div class=c><b></b><i></i><b></b></div><div class=c><i></i></div>
+        <div class=k>Tech</div><div class="k c">Tech</div><div class=k><b></b></div><div class="k c"><b></b></div><div class="k r">Tech <u style="display:inline-block;width:20px"></u></div>
+        <div style="width:119px"><svg viewBox="0 0 309 70" width="100%" height="100%"></svg></div><div><svg></svg></div><div><svg width=20></svg></div><div><svg height=20></svg></div><div><svg width="100%"></svg></div>
+        <div><svg viewBox="0 0 30 10" height="50%"></svg></div><div style="height:40px"><svg viewBox="0 0 30 10" height="50%"></svg></div><div><svg viewBox="0 0 30 10" width="50%" height="20"></svg></div>
+        <div style="display:inline-block;width:auto"><svg viewBox="0 0 30 10" width="100%" height="100%"></svg></div><br>
+        <div class=f><svg viewBox="0 0 24 24"></svg><p>text</div><div class=f><svg viewBox="0 0 24 12" style="height:24px"></svg><p>text</div><div class=f><svg viewBox="0 0 24 12" style="max-width:30px"></svg></div>)_", Url::parse("https://static-positions.test/"));
+    b.update();
+    std::string r, e;
+    b.js_engine().eval(R"_([...document.querySelectorAll('i,svg')].map(e => { const r = e.getBoundingClientRect(), p = e.closest('div').getBoundingClientRect();
+        return e.tagName[0] + (e.tagName == 'I' ? [r.x - p.x, r.y - p.y] : [r.width, r.height]).map(v => Math.round(v)); }).join(' '))_", &r, &e);
+    CHECK(r == "I48,0 I76,0 I0,0 I0,20 I0,10 I0,10 I100,10 I100,0 s119,27 s300,150 s20,150 s300,20 s200,150 s200,67 s60,20 s100,20 s300,100 s352,352 s48,24 s30,15");
+    if (r.find("s352,352 s48,24") == std::string::npos) std::fprintf(stderr, "%s %s\n", r.c_str(), e.c_str());
+    std::string red;
+    const std::function<void(const LayoutBox&)> walk = [&](const LayoutBox& box) {
+        if (box.style.background == Color::rgb(255, 0, 0)) red += std::to_string(static_cast<int>(std::lround(box.border_box.x))) + " ";
+        for (const auto& ch : box.children) walk(*ch);
+    };
+    walk(*b.layout_root());
+    CHECK(red == "0 48 76 124 0 0 100 100 0 80 " || red == "48 0 124 76 0 0 100 100 80 0 ");
+    if (red.find("48") == std::string::npos) std::fprintf(stderr, "%s\n", red.c_str());
+}
+
 // CSS Text 4 6.2: lines of the reference engine
 void test_text_balance() {
     Browser b(1280, 800, true);
@@ -3413,6 +3441,7 @@ void run_css_tests() {
     test_inline_rects();
     test_container_queries();
     test_text_balance();
+    test_static_positions_and_svg();
     test_letter_spacing();
     test_floats_in_inline_elements();
     test_offsets();

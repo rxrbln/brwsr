@@ -1065,8 +1065,9 @@ struct LayoutCtx {
     void get_svg_intrinsic(const Node* svg, float& out_w, float& out_h, bool* out_ratio_only = nullptr) const {
         out_w = 0; out_h = 0;
         if (out_ratio_only) *out_ratio_only = false;
-        bool has_w = svg->has_attr("width") && parse_float(svg->attr("width"), out_w) && out_w > 0;
-        bool has_h = svg->has_attr("height") && parse_float(svg->attr("height"), out_h) && out_h > 0;
+        // SVG 2 8.7: a percentage is no size of its own
+        const auto size = [&](const char* name, float& out) { return svg->has_attr(name) && !svg->attr(name).ends_with("%") && parse_float(svg->attr(name), out) && out > 0; };
+        const bool has_w = size("width", out_w), has_h = size("height", out_h);
         if (!has_w) out_w = 0;
         if (!has_h) out_h = 0;
         std::string_view vb = svg->has_attr("viewbox") ? svg->attr("viewbox") : std::string_view{};
@@ -1097,8 +1098,17 @@ struct LayoutCtx {
                 else if (out_h <= 0) out_h = out_w * (vals[3] / vals[2]);
             }
         }
-        if (out_w <= 0) out_w = 16.0f;
-        if (out_h <= 0) out_h = 16.0f;
+        if (out_w <= 0) out_w = 300.0f;
+        if (out_h <= 0) out_h = 150.0f;
+    }
+
+    // CSS 2.1 10.3.2: an <svg> that has only a ratio is as wide as there is room
+    bool svg_fills(const Node* n, const ComputedStyle& st) const {
+        if (!n->is_element() || n->tag != "svg" || !st.width.is_auto() || has_definite_h(st.height, -1.0f)) return false;
+        float w = 0.0f, h = 0.0f;
+        bool ratio_only = false;
+        get_svg_intrinsic(n, w, h, &ratio_only);
+        return ratio_only;
     }
 
     // A child in an inline formatting context, or generated content of the node
@@ -1237,6 +1247,10 @@ struct LayoutCtx {
 
     bool is_inline_content(const std::shared_ptr<ComputedStyle>& pst) const {
         return pst && pst->has_content && pst->display != Display::None && !is_out_of_flow(*pst) && !is_block_level(pst->display);
+    }
+
+    bool is_oof_content(const std::shared_ptr<ComputedStyle>& pst) const {
+        return pst && pst->has_content && pst->display != Display::None && is_out_of_flow(*pst);
     }
 
     // ::before or ::after of an element, whose style is `parent`
@@ -2450,7 +2464,7 @@ struct LayoutCtx {
             } else if (ratio_only) {
                 // CSS Images L3 §5.3: viewBox-only SVG has aspect ratio only, no intrinsic px size
                 indep = false;
-                sw = std::min(sw, std::min(max_w, 300.0f));
+                sw = st.width.is_auto() ? 0.0f : std::min(max_w, 300.0f);
             }
             return clamp_intrinsic_w(st, sw + pad, pad, max_w, unconstrained);
         }
@@ -3229,7 +3243,7 @@ struct LayoutCtx {
                 } else if (cst.width.unit == Length::Unit::MinContent) {
                     fi.basis = compute_min_content_width(n, content_w);
                 } else {
-                    fi.basis = by_ratio >= 0.0f ? by_ratio : ratio_w >= 0.0f ? ratio_w : compute_intrinsic_width(n, content_w, 0, unc_basis);
+                    fi.basis = by_ratio >= 0.0f ? by_ratio : ratio_w >= 0.0f ? ratio_w : svg_fills(n, cst) ? content_w : compute_intrinsic_width(n, content_w, 0, unc_basis);
                 }
                 fi.basis = std::max(0.0f, fi.basis);
                 fi.hypo = std::clamp(fi.basis, fi.min_w, fi.max_w);
@@ -4807,7 +4821,7 @@ struct LayoutCtx {
         return h;
     }
     __attribute__((noinline)) static void push_generated(std::vector<InlineNode>& batch, const Node* node, const std::shared_ptr<ComputedStyle>& pst) {
-        batch.push_back({node, pst.get()});
+        if (is_inline_content(pst) || is_oof_content(pst)) batch.push_back({node, pst.get()});
     }
     // A control has its content in the middle of its height
     __attribute__((noinline)) void center_content(LayoutBox& box, float natural_h, std::vector<DeferredOof>& deferred) const {
@@ -5131,7 +5145,7 @@ struct LayoutCtx {
                 iw = rh * (iw / ih);
             } else if (svg_ratio_only) {
                 float avail = std::max(0.0f, containing_w - box->mar_l - box->mar_r - horiz_pb);
-                iw = shrink_to_fit ? std::min(avail, std::min(iw, 300.0f)) : avail;
+                iw = shrink_to_fit && node->tag != "svg" ? std::min(avail, std::min(iw, 300.0f)) : avail;
             }
             border_w = (iw > 0.0f) ? (iw + horiz_pb)
                                    : (shrink_to_fit ? 0.0f : std::max(0.0f, containing_w - box->mar_l - box->mar_r));
@@ -5204,6 +5218,7 @@ struct LayoutCtx {
         if (is_abs_cb) cur_pending_abs = &local_pending_abs;
 
         std::vector<DeferredOof> deferred_out_of_flow;
+        bool pseudos_placed = false; // those out of flow
         if (node->is_element() && node->tag == "svg") {
             float iw = 0, ih = 0;
             get_svg_intrinsic(node, iw, ih);
@@ -5971,7 +5986,7 @@ struct LayoutCtx {
 
             if (st.before_style && !is_out_of_flow(*st.before_style) && is_block_level(st.before_style->display)) add_pseudo(*st.before_style, box->dom_order);
 
-            if (is_inline_content(st.before_style)) push_generated(inline_batch, node, st.before_style);
+            push_generated(inline_batch, node, st.before_style);
             for (size_t ci = 0; ci < raw_children.size(); ++ci) {
                 const Node* ch = raw_children[ci];
                 if (ch->is_element()) {
@@ -5984,7 +5999,7 @@ struct LayoutCtx {
                         continue;
                     }
                     if (is_out_of_flow(cst)) {
-                        if (inline_batch.empty() && pieces.empty()) deferred_out_of_flow.push_back({ch, 0.0f, (cur_y + pending_mar()) - content_y});
+                        if (inline_batch.empty() && pieces.empty() && is_block_level(cst.display)) deferred_out_of_flow.push_back({ch, 0.0f, (cur_y + pending_mar()) - content_y});
                         else inline_batch.push_back(ch);
                         continue;
                     }
@@ -6029,8 +6044,9 @@ struct LayoutCtx {
                 }
                 inline_batch.push_back(ch);
             }
-            if (is_inline_content(st.after_style)) push_generated(inline_batch, node, st.after_style);
+            push_generated(inline_batch, node, st.after_style);
             flush_inlines();
+            pseudos_placed = true;
 
             if (st.after_style && !is_out_of_flow(*st.after_style) && is_block_level(st.after_style->display)) add_pseudo(*st.after_style, end_order_of(node));
 
@@ -6105,8 +6121,10 @@ struct LayoutCtx {
                 if (cur_pending_abs) cur_pending_abs->push_back(entry);
             }
         };
-        enqueue_oof_pseudo(st.before_style, box->dom_order);
-        enqueue_oof_pseudo(st.after_style, end_order_of(node));
+        if (!pseudos_placed) {
+            enqueue_oof_pseudo(st.before_style, box->dom_order);
+            enqueue_oof_pseudo(st.after_style, end_order_of(node));
+        }
 
         cur_pending_abs = saved_pending_abs;
         // Resolve all `position: absolute` descendants whose containing block is THIS box now that
