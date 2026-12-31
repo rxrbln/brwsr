@@ -3440,6 +3440,8 @@ std::string known_document_url(const DomBridge* b, uint32_t id) {
     return it != b->iframe_root_to_el.end() && it->second && iframe_sandbox_allows_same_origin(it->second) ? iframe_effective_url(b, it->second) : std::string();
 }
 
+#include "realm_message.h"
+
 // Equal for documents of one origin; an opaque origin belongs to its document alone. Empty for unknown documents.
 std::string origin_key(const DomBridge* b, uint32_t id) {
     if (id == ~0u) return {};
@@ -8239,11 +8241,10 @@ R"JS(
   // sees it] for the document that is shown now, or null: a message never reaches the next document of a frame
   const _originKey = _H.__brwsr_origin_key, _urlOrigin = _H.__brwsr_url_origin;
   function _postWindowMessage(data, target, transfer, receiver) {
-    let ports = [];
     if (target === undefined || target === null || typeof target === 'object') {
-      if (target && Array.isArray(target.transfer)) ports = target.transfer.slice();
+      transfer = target ? target.transfer : null;
       target = target && target.targetOrigin !== undefined ? target.targetOrigin : '/';
-    } else if (Array.isArray(transfer)) ports = transfer.slice();
+    }
     const sender = _originKey();
     let wanted = String(target);
     if (wanted === '/') wanted = sender;
@@ -8252,8 +8253,7 @@ R"JS(
       if (wanted === undefined)
         throw new G.DOMException("Failed to execute 'postMessage' on 'Window': Invalid target origin '" + target + "' in a call to 'postMessage'.", 'SyntaxError');
     }
-    let cloned = data;
-    try { if (typeof G.structuredClone === 'function') cloned = G.structuredClone(data); } catch (_) {}
+    const [cloned, ports] = _cloneMessage(data, transfer);
     const at = receiver();
     if (!at) return;
     G.setTimeout(() => {
@@ -9536,63 +9536,67 @@ R"JS(
     G.DOMException = DOMException;
   }
 
-  // --- Full structuredClone(value) with circular reference support ---
-  (function() {
-    let nativeSC = null;
-    try { if (typeof structuredClone === 'function') nativeSC = structuredClone; } catch (_) {}
-    function _jsStructuredClone(val, seen) {
-      if (val === null || val === undefined || typeof val !== 'object') {
-        if (typeof val === 'function' || typeof val === 'symbol')
-          throw new G.DOMException('Value could not be cloned', 'DataCloneError');
-        return val;
-      }
-      if (seen.has(val)) return seen.get(val);
-      if (val instanceof Date) { const d = new Date(val.getTime()); seen.set(val, d); return d; }
-      if (val instanceof RegExp) { const r = new RegExp(val.source, val.flags); r.lastIndex = val.lastIndex; seen.set(val, r); return r; }
-      if (val instanceof ArrayBuffer) { const ab = val.slice(0); seen.set(val, ab); return ab; }
-      if (ArrayBuffer.isView(val)) {
-        const ab = _jsStructuredClone(val.buffer, seen);
-        const Ctor = val.constructor;
-        const view = (val instanceof DataView)
-          ? new DataView(ab, val.byteOffset, val.byteLength)
-          : new Ctor(ab, val.byteOffset, val.length);
-        seen.set(val, view);
-        return view;
-      }
-      if (val instanceof Map) {
-        const m = new Map();
-        seen.set(val, m);
-        for (const [k, v] of val.entries()) m.set(_jsStructuredClone(k, seen), _jsStructuredClone(v, seen));
-        return m;
-      }
-      if (val instanceof Set) {
-        const s = new Set();
-        seen.set(val, s);
-        for (const v of val.values()) s.add(_jsStructuredClone(v, seen));
-        return s;
-      }
-      if (Array.isArray(val)) {
-        const a = new Array(val.length);
-        seen.set(val, a);
-        for (let i = 0; i < val.length; i++) if (i in val) a[i] = _jsStructuredClone(val[i], seen);
-        return a;
-      }
-      if (val instanceof Error) {
-        const e = new (val.constructor || Error)(val.message);
-        e.name = val.name;
-        if (val.stack) e.stack = val.stack;
-        seen.set(val, e);
-        return e;
-      }
-      const out = {};
-      seen.set(val, out);
-      for (const k of Object.keys(val)) out[k] = _jsStructuredClone(val[k], seen);
-      return out;
-    }
-    G.structuredClone = nativeSC || function structuredClone(value) {
-      return _jsStructuredClone(value, new Map());
+  // --- structuredClone(): realm_message.h copies the built-in types, classes of the prelude register here ---
+  const _hostClasses = new Map(), _hostNames = new Map(); // by prototype; by name
+  _hostClasses.get = Map.prototype.get; _hostNames.get = Map.prototype.get;
+  const _protoOf = Object.getPrototypeOf, _setProto = Object.setPrototypeOf, _heir = Object.create;
+  // state: the fields that make up an instance, or a function that returns its state; null refuses the class.
+  // read makes an instance of a copied state, which is the instance itself if there is no read. Classes with a
+  // release can be transferred as well.
+  _H.__brwsr_cloneable = function(cls, state, read, release) {
+    if (typeof cls !== 'function') return;
+    const proto = cls.prototype;
+    if (state === null) { _hostClasses.set(proto, null); return; }
+    const entry = {
+      release,
+      name: cls.name,
+      write: typeof state === 'function' ? state : v => {
+        const out = _heir(null);
+        for (let i = 0; i < state.length; i++) out[state[i]] = v[state[i]];
+        return out;
+      },
+      read: read || (copy => _setProto(copy, proto))
     };
-  })();
+    _hostClasses.set(proto, entry);
+    _hostNames.set(entry.name, entry);
+  };
+  let _transferring = []; // ports that move with the value being copied
+  _H.__brwsr_clone_out = function(v) {
+    const port = _transferring.indexOf(v);
+    if (port >= 0) return [port];
+    for (let p = _protoOf(v); p; p = _protoOf(p)) {
+      const c = _hostClasses.get(p);
+      if (c) return [c.name, c.write(v)];
+      if (c === null) throw new G.DOMException(p.constructor.name + ' object could not be cloned.', 'DataCloneError');
+    }
+  };
+  _H.__brwsr_clone_in = function(name, state) {
+    if (typeof name === 'number') return _transferring[name];
+    let c = _hostNames.get(name);
+    if (!c) { void G[name]; c = _hostNames.get(name); } // loads the part of the prelude that has it
+    return c.read(state);
+  };
+  // [copy, transferred ports]; other transferred objects are detached
+  function _cloneMessage(value, transfer) {
+    const ports = [], buffers = [], others = [], prev = _transferring;
+    if (transfer !== undefined && transfer !== null)
+      for (const t of transfer) {
+        const cls = t && typeof t === 'object' ? _hostClasses.get(_protoOf(t)) : null;
+        const list = t instanceof G.MessagePort ? ports : cls && cls.release ? others : buffers;
+        if (list.includes(t)) throw new G.DOMException('The transfer list contains an object twice.', 'DataCloneError');
+        list.push(t);
+      }
+    _transferring = ports;
+    try {
+      const copy = _H.__brwsr_clone(value, buffers);
+      for (const t of others) _hostClasses.get(_protoOf(t)).release(t);
+      return [copy, ports];
+    } finally { _transferring = prev; }
+  }
+  G.structuredClone = function structuredClone(value, options) {
+    if (arguments.length === 0) throw new TypeError("Failed to execute 'structuredClone' on 'Window': 1 argument required, but only 0 present.");
+    return _cloneMessage(value, options ? options.transfer : null)[0];
+  };
 
   // --- Full AbortController & AbortSignal ---
   try {
@@ -9655,10 +9659,6 @@ R"JS(
   }
 
   // --- Real Async MessageChannel / MessagePort & BroadcastChannel ---
-  function _safeCloneMsg(msg) {
-    if (msg === null || msg === undefined || typeof msg !== 'object') return msg;
-    try { return G.structuredClone(msg); } catch (_) { return msg; }
-  }
   class MessagePort extends G.EventTarget {
     constructor() {
       super();
@@ -9709,8 +9709,8 @@ R"JS(
     }
     postMessage(msg, transfer) {
       if (this._closed || !this._peer || this._peer._closed) return;
-      const cloned = _safeCloneMsg(msg);
-      const ports = Array.isArray(transfer) ? transfer.filter(x => x instanceof MessagePort) : [];
+      if (transfer && transfer[Symbol.iterator] === undefined) transfer = transfer.transfer; // the options form
+      const [cloned, ports] = _cloneMessage(msg, transfer);
       this._peer._queue.push({ data: cloned, ports });
       if (this._peer._started) this._peer._schedule();
     }
@@ -9765,7 +9765,7 @@ R"JS(
       const targets = [];
       for (const ch of set) if (ch !== this && !ch._closed) targets.push(ch);
       for (const dst of targets) {
-        const cloned = _safeCloneMsg(msg);
+        const [cloned] = _cloneMessage(msg);
         G.setTimeout(() => {
           if (dst._closed) return;
           const ev = new MessageEvent('message', { data: cloned, origin, source: null, ports: [] });
@@ -12287,6 +12287,23 @@ R"JS(
         });
       }
     };
+    const blob = ['_u8', '_ab', '_text', 'size', 'type'];
+    _H.__brwsr_cloneable(G.Blob, blob);
+    _H.__brwsr_cloneable(G.File, [...blob, 'name', 'lastModified', 'webkitRelativePath']);
+    _H.__brwsr_cloneable(G.CryptoKey, ['type', 'extractable', 'algorithm', 'usages', '_raw']);
+    for (const c of [G.DOMRectReadOnly, G.DOMRect]) _H.__brwsr_cloneable(c, ['x', 'y', 'width', 'height', 'top', 'left', 'right', 'bottom']);
+    for (const c of [G.DOMPointReadOnly, G.DOMPoint]) _H.__brwsr_cloneable(c, ['x', 'y', 'z', 'w']);
+    const matrix = Object.keys(new G.DOMMatrix());
+    for (const c of [G.DOMMatrixReadOnly, G.DOMMatrix]) _H.__brwsr_cloneable(c, matrix);
+    _H.__brwsr_cloneable(G.DOMQuad, ['p1', 'p2', 'p3', 'p4']);
+    _H.__brwsr_cloneable(G.FileList, v => Array.from(v), files => new G.FileList(files));
+    _H.__brwsr_cloneable(G.DOMException, v => ({ message: String(v.message), name: String(v.name), stack: String(v.stack) }), state => {
+      const e = new G.DOMException(state.message, state.name);
+      try { e.stack = state.stack; } catch (_) {}
+      return e;
+    });
+    for (const c of [G.EventTarget, G.Event, G.Node, G.Request, G.Response, G.Headers, G.FormData, G.Range, G.Selection, G.Location, G.History,
+                     G.Navigator, G.CSSStyleSheet, G.CSSStyleDeclaration, G.NodeList, G.HTMLCollection]) _H.__brwsr_cloneable(c, null);
     regLazy(0, ['CanvasGradient', 'CanvasPattern', 'CanvasRenderingContext2D', 'Path2D', 'ImageBitmap', 'createImageBitmap', 'ImageData', 'OffscreenCanvas', 'OffscreenCanvasRenderingContext2D']);
     regLazy(1, ['WebGLRenderingContext', 'WebGL2RenderingContext', 'WebGLBuffer', 'WebGLShader', 'WebGLProgram', 'WebGLTexture', 'WebGLFramebuffer', 'WebGLRenderbuffer', 'WebGLVertexArrayObject', 'WebGLSampler', 'WebGLSync', 'WebGLQuery', 'WebGLUniformLocation', 'WebGLActiveInfo', 'WebGLShaderPrecisionFormat', 'WebGLContextEvent']);
     regLazy(2, ['Cache', 'CacheStorage', 'ServiceWorker', 'ServiceWorkerRegistration', 'ServiceWorkerContainer', 'caches']);
@@ -12673,6 +12690,19 @@ constexpr const char* kLazyCanvas2D = R"JS(
     }
   }
   G.ImageBitmap = ImageBitmap;
+  // Copied by its pixels; a bitmap that a script may not read cannot be copied either
+  _H.__brwsr_cloneable(ImageBitmap, bitmap => {
+    try {
+      if (!bitmap.width || !bitmap.height) throw null;
+      const ctx = new OffscreenCanvas(bitmap.width, bitmap.height).getContext('2d');
+      ctx.drawImage(bitmap, 0, 0);
+      return ctx.getImageData(0, 0, bitmap.width, bitmap.height);
+    } catch (_) { throw new G.DOMException('The ImageBitmap could not be cloned.', 'DataCloneError'); }
+  }, pixels => {
+    const canvas = new OffscreenCanvas(pixels.width, pixels.height);
+    canvas.getContext('2d').putImageData(pixels, 0, 0);
+    return canvas.transferToImageBitmap();
+  }, bitmap => bitmap.close());
   G.createImageBitmap = function(source, sx, sy, sw, sh) {
     if (!source) return Promise.reject(new G.DOMException('Invalid image source', 'InvalidStateError'));
     const hasCrop = arguments.length >= 5;
@@ -12713,6 +12743,7 @@ constexpr const char* kLazyCanvas2D = R"JS(
     }
   }
   G.ImageData = ImageData;
+  _H.__brwsr_cloneable(ImageData, ['width', 'height', 'data', 'colorSpace']);
 
   class OffscreenCanvasRenderingContext2D extends CanvasRenderingContext2D {}
   class OffscreenCanvas extends G.EventTarget {
@@ -14218,9 +14249,7 @@ constexpr const char* kLazyIndexedDB = R"JS(
     return ev;
   }
   function _idbClone(v) {
-    if (v === null || v === undefined || typeof v !== 'object') return v;
-    try { return G.structuredClone ? G.structuredClone(v) : JSON.parse(JSON.stringify(v)); }
-    catch (_) { return v; }
+    return G.structuredClone(v); // a DataCloneError reaches the caller
   }
   function _idbTypeRank(k) {
     if (typeof k === 'number') return 1;
@@ -19318,6 +19347,30 @@ void init_dom_bindings(DomBridge* b) {
         }
         return fromPtr(TAG_STR, r->newString(key));
     }, "__brwsr_origin_key"));
+
+    // Copy of a value; the buffers in the list are detached
+    set_hook(b, rt, "__brwsr_clone", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        auto* br = get_bridge(r);
+        if (!br || argc < 1) return JS_UNDEF;
+        const JSArray* moved = argc >= 2 && isTag(a[1], TAG_ARR) ? asPtr<JSArray>(a[1]) : nullptr;
+        for (u32 i = 0; moved && i < moved->len; ++i) {
+            const auto* ab = asNativeVal<JSArrayBuffer, NK_ARRAYBUFFER>(r->arrGetAt(const_cast<JSArray*>(moved), i));
+            if (!ab || ab->detached || ab->shared) throw_clone_error(*r, "A value in the transfer list could not be transferred.");
+        }
+        JSVal copy = JS_UNDEF;
+        bool ok;
+        {
+            std::string bytes;
+            ok = clone_write(*r, a[0], get_hook(br, r, "__brwsr_clone_out"), bytes) &&
+                 clone_read(*r, bytes, get_hook(br, r, "__brwsr_clone_in"), copy);
+        }
+        if (!ok) r->throwVal(r->thrownVal);
+        GcFrame gf{r->gcTop, &copy, 1};
+        r->gcTop = &gf;
+        for (u32 i = 0; moved && i < moved->len; ++i) natAbTransfer(r, r->arrGetAt(const_cast<JSArray*>(moved), i), nullptr, 0);
+        r->gcTop = gf.prev;
+        return copy;
+    }, "__brwsr_clone"));
 
     // Origin of an absolute URL, undefined if it is none
     set_hook(b, rt, "__brwsr_url_origin", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {

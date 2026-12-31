@@ -604,6 +604,86 @@ void test_idb_files() {
     ::unsetenv("BRWSR_STORAGE_DIR");
 }
 
+void test_clone_values() {
+    Page p("<body><p id=n>x</p></body>");
+    p.eval("var C = v => structuredClone(v), kind = v => Object.prototype.toString.call(v), thrown = f => { try { f(); return 'nothing'; } catch (e) { return e.name; } };");
+    // Primitives, also those JSON cannot carry
+    CHECK(p.expect("[C(undefined) === undefined, C(null) === null, C(true), Object.is(C(-0), -0), Object.is(C(NaN), NaN), C(-Infinity), C(1.5), C('\\0a\\u20ac\\ud83d\\ude00') === '\\0a\\u20ac\\ud83d\\ude00'].join()",
+                   "true,true,true,true,true,-Infinity,1.5,true"));
+    CHECK(p.expect("C('\\ud800x').charCodeAt(0) + ',' + C('\\ud800x').length", "55296,2"));
+    CHECK(p.expect("[C(0n), C(-5n), C(123456789012345678901234567890n), typeof C(1n)].join()", "0,-5,123456789012345678901234567890,bigint"));
+    CHECK(p.expect("[new Number(3), new String('s'), new Boolean(false), Object(7n)].map(v => { const c = C(v); return typeof c + ':' + kind(c) + ':' + c.valueOf(); }).join()",
+                   "object:[object Number]:3,object:[object String]:s,object:[object Boolean]:false,object:[object BigInt]:7"));
+    CHECK(p.expect("{ const d = new Date(86400000), r = /a(b)/giu; r.lastIndex = 2; const c = C(d), q = C(r); [c !== d, c instanceof Date, c.getTime(), isNaN(C(new Date(NaN))), q.source, q.flags, q.lastIndex].join() }",
+                   "true,true,86400000,true,a(b),giu,0"));
+    // Containers, holes, named properties of arrays, order and prototypes
+    CHECK(p.expect("{ const c = C(new Map([[1, { a: 1 }], ['k', new Set([1, 'x'])]])); [c.size, c.get(1).a, [...c.get('k')].join('+'), c instanceof Map].join() }", "2,1,1+x,true"));
+    CHECK(p.expect("{ const a = [1, , 3]; a.extra = 'e'; const c = C(a); [c.length, 1 in c, c[2], c.extra, Array.isArray(c), C([, , ,]).length, 0 in C([, ,])].join() }", "3,false,3,e,true,3,false"));
+    CHECK(p.expect("{ const a = []; a[5000000] = 1; const c = C(a); [c.length, c[5000000], Object.keys(c).length].join() }", "5000001,1,1"));
+    CHECK(p.expect("{ const m = 'axb'.match(/x/), c = C(m); [c[0], c.index, c.input].join() }", "x,1,axb"));
+    CHECK(p.expect("{ const a = Array.from({ length: 5000 }, (_, i) => i % 2 ? i : 's' + i), c = C(a); [c.length, c.every((v, i) => v === a[i])].join() }", "5000,true"));
+    CHECK(p.expect("JSON.stringify(C({ b: 1, a: [true, null, { z: 'q' }], 2: 'two', 1: 'one' }))", "{\"1\":\"one\",\"2\":\"two\",\"b\":1,\"a\":[true,null,{\"z\":\"q\"}]}"));
+    CHECK(p.expect("{ class Foo { constructor() { this.x = 1; } get y() { return 2; } } const o = new Foo(); Object.defineProperty(o, 'hid', { value: 1 }); o[Symbol('s')] = 1;"
+                   "Object.defineProperty(o, 'got', { get() { return 'g'; }, enumerable: true }); const c = C(o);"
+                   "[Object.getPrototypeOf(c) === Object.prototype, Object.getOwnPropertyNames(c).join('+'), Object.getOwnPropertySymbols(c).length, Object.getOwnPropertyDescriptor(c, 'got').value].join() }", "true,x+got,0,g"));
+    CHECK(p.expect("{ const o = JSON.parse('{\"__proto__\": {\"p\": 1}}'), c = C(o); [Object.getPrototypeOf(c) === Object.prototype, Object.keys(c).join(), c.p].join() }", "true,__proto__,"));
+    // Identity: cycles and shared parts
+    CHECK(p.expect("{ const o = { n: 1 }; o.self = o; o.list = [o, new Map([[o, o]])]; const c = C(o), m = c.list[1]; [c !== o, c.self === c, c.list[0] === c, [...m.keys()][0] === c, m.get(c) === c].join() }", "true,true,true,true,true"));
+    // Buffers and their views
+    CHECK(p.expect("{ const b = new ArrayBuffer(8), u = new Uint8Array(b, 2, 4), f = new Float32Array(b), d = new DataView(b, 1, 3); u[0] = 9; const c = C({ d, u, f, b });"
+                   "[c.u.buffer === c.b, c.f.buffer === c.b, c.d.buffer === c.b, c.u.byteOffset, c.u.length, c.u[0], c.d.byteOffset, c.d.byteLength, c.f.length, c.b !== b, kind(c.f)].join() }",
+                   "true,true,true,2,4,9,1,3,2,true,[object Float32Array]"));
+    CHECK(p.expect("[Int8Array, Uint8Array, Uint8ClampedArray, Int16Array, Uint16Array, Int32Array, Uint32Array, Float32Array, Float64Array, BigInt64Array, BigUint64Array]"
+                   ".every(T => { const v = T.name.startsWith('Big') ? 7n : 7, c = C(new T([v, v])); return c instanceof T && c.length === 2 && c[1] === v; })", "true"));
+    CHECK(p.expect("{ const b = new ArrayBuffer(4), u = new Uint8Array(b); u[1] = 5; const c = structuredClone({ u, b }, { transfer: [b] }); [b.byteLength, u.length, c.u[1], c.b.byteLength, thrown(() => C(b))].join() }", "0,0,5,4,DataCloneError"));
+    // Errors and classes of the platform
+    CHECK(p.expect("{ class Own extends RangeError {} const e = new Own('m'); e.name = 'Own'; const c = C(new TypeError('t')), o = C(e); [c instanceof TypeError, c.message, c.name, o.constructor === Error, o.message, o.name].join() }", "true,t,TypeError,true,m,Error"));
+    CHECK(p.expect("{ const c = C(new DOMException('m', 'AbortError')); [c instanceof DOMException, c.message, c.name].join() }", "true,m,AbortError"));
+    CHECK(p.expect("{ const f = new File(['ab', 'c'], 'n.txt', { type: 'text/plain', lastModified: 5 }), c = C({ f, b: new Blob(['xy']) }); f.text; [c.f instanceof File, c.f.name, c.f.size, c.f.type, c.f.lastModified, c.b instanceof Blob, c.b instanceof File, c.b.size].join() }",
+                   "true,n.txt,3,text/plain,5,true,false,2"));
+    CHECK(p.expect("{ const b = new Blob(['z']); b.self = b; b.fn = () => 1; const c = C(b), m = C(new DOMMatrix([1, 2, 3, 4, 5, 6])); [c.size, 'self' in c, 'fn' in c, m instanceof DOMMatrix, m.f, m.m42].join() }", "1,false,false,true,6,6"));
+    p.eval("var text = ''; C(new Blob(['h\\u20ac'])).text().then(t => text = t);");
+    CHECK(p.expect("text", "h\xe2\x82\xac"));
+    CHECK(p.expect("{ const i = new ImageData(2, 1); i.data[3] = 255; const c = C(i), r = C(new DOMRect(1, 2, 3, 4)); [c instanceof ImageData, c.width, c.height, c.data[3], r instanceof DOMRect, r.right].join() }", "true,2,1,255,true,4"));
+    p.eval("var bits = ''; { const c = document.createElement('canvas'); c.width = 3; c.height = 2; const x = c.getContext('2d'); x.fillStyle = '#0a141e'; x.fillRect(1, 1, 1, 1);"
+           "createImageBitmap(c).then(b => { const read = i => { const o = document.createElement('canvas'); o.width = 3; o.height = 2; const x = o.getContext('2d'); x.drawImage(i, 0, 0); return [...x.getImageData(1, 1, 1, 1).data].join('+'); };"
+           "const k = C(b), m = structuredClone({ b }, { transfer: [b] }).b; bits = [k instanceof ImageBitmap, k.width, k.height, read(k), read(m), b.width, thrown(() => C(b))].join(); }).catch(e => bits = 'error ' + e); }");
+    CHECK(p.expect("bits", "true,3,2,10+20+30+255,10+20+30+255,0,DataCloneError"));
+    // What cannot be copied throws, at any depth, and the original is never passed on
+    CHECK(p.expect("[() => {}, Symbol('s'), document, document.getElementById('n'), document.body.style, window, new Proxy({}, {}), new WeakMap(), Promise.resolve(), new Event('x'), new EventTarget(), new MessageChannel().port1, (function*() {})()]"
+                   ".map(v => thrown(() => C({ deep: [v] }))).filter(n => n !== 'DataCloneError').join()", ""));
+    CHECK(p.expect("thrown(() => C({ get a() { throw new RangeError('mine'); } }))", "RangeError"));
+    CHECK(p.expect("thrown(() => structuredClone())", "TypeError"));
+    CHECK(p.expect("{ const b = new ArrayBuffer(1); [thrown(() => structuredClone(1, { transfer: [b, b] })), thrown(() => structuredClone(1, { transfer: [{}] })), b.byteLength].join() }", "DataCloneError,DataCloneError,1"));
+}
+
+void test_clone_robustness() {
+    Page p("<body></body>");
+    // Depth is no matter of the native stack
+    CHECK(p.expect("{ let o = {}; for (let i = 0; i < 300000; i++) o = i % 2 ? [o] : { o }; let c = structuredClone(o), n = 0; while (c) { c = Array.isArray(c) ? c[0] : c.o; n++; } n }", "300001"));
+    // Getters may change, or drop, what is being copied and run the collector
+    CHECK(p.expect("{ const a = [{ get x() { a.length = 1; return 1; } }, 2, 3], c = structuredClone(a); [c.length, c[0].x, c[1]].join() }", "3,1,"));
+    CHECK(p.expect("{ const o = { get a() { delete o.b; o.late = 1; return 1; }, b: 2, c: 3 }; JSON.stringify(structuredClone(o)) }", "{\"a\":1,\"c\":3}"));
+    CHECK(p.expect("{ const m = new Map([[{ get x() { m.clear(); return 1; } }, 'v'], ['k', 'w']]); [...structuredClone(m).values()].join() }", "v,w"));
+    CHECK(p.expect("{ const o = {}; for (let i = 0; i < 200; i++) Object.defineProperty(o, 'p' + i, { enumerable: true, get() { let g = []; for (let k = 0; k < 2000; k++) g.push({ k }); return { i, s: 'v' + i, list: [i] }; } });"
+                   "const c = structuredClone(o); Object.keys(c).every((k, i) => c[k].i === i && c[k].s === 'v' + i && c[k].list[0] === i) }", "true"));
+    // Nothing a script replaces takes part in the copy
+    CHECK(p.expect("{ let hits = 0; const spy = () => { hits++; }, set = Map.prototype.set, push = Array.prototype.push, assign = Object.assign; Map.prototype.set = Array.prototype.push = Object.assign = spy;"
+                   "Object.defineProperty(Object.prototype, 'trap', { set: spy, get() { return 'proto'; }, configurable: true }); Object.defineProperty(Array.prototype, '1', { set: spy, configurable: true });"
+                   "const own = Object.defineProperty({}, 'trap', { value: 'own', enumerable: true }), src = new Map(); set.call(src, own, [1, 2]); const c = structuredClone(src);"
+                   "delete Object.prototype.trap; delete Array.prototype[1]; Map.prototype.set = set; Array.prototype.push = push; Object.assign = assign;"
+                   "[hits, c.size, [...c.keys()][0].trap, [...c.values()][0].join('+')].join() }", "0,1,own,1+2"));
+    // Ports travel inside the value
+    p.eval("var got = []; { const c = new MessageChannel(), d = new MessageChannel(); d.port2.onmessage = e => got.push('via ' + e.data);"
+           "c.port2.onmessage = e => { got.push(e.ports.length, e.data.p === e.ports[0]); e.data.p.postMessage('port'); }; c.port1.postMessage({ p: d.port1 }, [d.port1]);"
+           "try { c.port1.postMessage({ p: d.port1 }); } catch (e) { got.push(e.name); } try { c.port1.postMessage(() => 1); } catch (e) { got.push(e.name); } }");
+    p.js.tick_timers(50.0);
+    CHECK(p.expect("got.join()", "DataCloneError,DataCloneError,1,true,via port"));
+    IdbPage db;
+    db.run("await open(1, d => d.createObjectStore('s', { autoIncrement: true })); const t = rw('s'); for (const v of [() => 1, { f() {} }, Symbol(), 'kept']) try { t.objectStore('s').put(v); } catch (e) { log.push(e.name); } log.push(await ended(t), await all('s'));");
+    CHECK(same_text(db.take(), "up 0-1|DataCloneError|DataCloneError|DataCloneError|complete|kept|end"));
+}
+
 } // namespace
 
 void run_frame_tests() {
@@ -617,4 +697,7 @@ void run_frame_tests() {
     test_idb_place();
     test_idb_transactions();
     test_idb_files();
+
+    test_clone_values();
+    test_clone_robustness();
 }
