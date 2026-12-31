@@ -22979,10 +22979,13 @@ bool JsEngine::eval(std::string_view code, std::string* out_result, std::string*
             ScopedExecDeadline micro_guard(*rt_ptr, 5000.0);
             rt_ptr->drainMicrotasks();
         }
+        if (out_result) {
+            ScopedExecDeadline conversion_guard(*rt_ptr, 5000.0);
+            *out_result = rt_ptr->toString(res);
+        }
         rt_ptr->errTop = ef.prev;
         rt_ptr->currentParseFile = std::move(prev_parse_file);
         sync_dirty_webgl(&state->bridge);
-        if (out_result) *out_result = rt_ptr->toString(res);
         return true;
     } else {
         rt_ptr->errTop = ef.prev;

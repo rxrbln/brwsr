@@ -6981,6 +6981,26 @@ void test_top201_web_api_and_spa_fixes() {
 // ============================================================================
 void test_timeout_and_network_loader_regressions() {
     using namespace brwsr;
+    {
+        Browser browser(320, 240, true);
+        CHECK(browser.load_html("<body>pointer timeout</body>", Url::parse("https://example.com/")));
+        browser.update();
+        auto& js = browser.js_engine();
+        if (js.available()) {
+            std::string result, error;
+            CHECK(!js.eval("({toString(){ throw new Error('conversion test'); }})", &result, &error));
+            CHECK(error.find("conversion test") != std::string::npos);
+            // Bound the loop even if the VM deadline check regresses.
+            CHECK(!js.eval("const until = Date.now() + 10000; while (Date.now() < until) {}",
+                           nullptr, &error));
+            CHECK(error.find("Script execution timed out") != std::string::npos);
+            CHECK(js.dispatch_pointer_event(browser.document()->body(), "pointermove", {}));
+            CHECK(js.eval("Object.defineProperty(document, 'onmousemove', {get() {"
+                          "window.probed = true; throw new Error('listener lookup'); }});"));
+            CHECK(js.dispatch_mouse_event(browser.document()->body(), "mousemove", {}));
+            CHECK(js.eval("window.probed && 6 * 7", &result) && result == "42");
+        }
+    }
     CHECK(urls_same_site(Url::parse("https://www.dailymotion.com/"),
                          Url::parse("https://geo.dailymotion.com/player/xtv3w.html")));
     CHECK(urls_same_site(Url::parse("https://archive.org/"),
