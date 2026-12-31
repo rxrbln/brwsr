@@ -9,6 +9,7 @@
 #include "core/thread_pool.h"
 #include "core/url.h"
 #include "css/css.h"
+#include "css/declaration_text.h"
 #include "gfx/canvas.h"
 #include "gfx/font.h"
 #include "gfx/image.h"
@@ -2094,43 +2095,11 @@ std::string_view strip_important_view(std::string_view val) {
 }
 
 // Single-pass zero-allocation inline style property lookup
-std::string get_inline_style_prop(const Node* n, std::string_view prop_in) {
-    if (!n || prop_in.empty()) return {};
-    std::string_view style = n->attr("style");
-    if (style.empty()) return {};
-    const bool is_custom = (prop_in.size() >= 2 && prop_in[0] == '-' && prop_in[1] == '-');
-    std::string norm_prop = is_custom ? std::string(prop_in) : ascii_lower(prop_in);
-    std::string_view found;
-    size_t i = 0, len = style.size();
-    while (i < len) {
-        size_t semi = i;
-        int paren = 0;
-        char quote = 0;
-        while (semi < len) {
-            char c = style[semi];
-            if (quote) {
-                if (c == '\\' && semi + 1 < len) ++semi;
-                else if (c == quote) quote = 0;
-            } else {
-                if (c == '\\' && semi + 1 < len) ++semi;
-                else if (c == '"' || c == '\'') quote = c;
-                else if (c == '(') ++paren;
-                else if (c == ')' && paren > 0) --paren;
-                else if (c == ';' && paren == 0) break;
-            }
-            ++semi;
-        }
-        std::string_view item = trim_view(style.substr(i, semi - i));
-        i = (semi < len) ? (semi + 1) : len;
-        size_t colon = item.find(':');
-        if (colon == std::string_view::npos) continue;
-        std::string_view p = trim_view(item.substr(0, colon));
-        if (inline_prop_matches(p, norm_prop, is_custom)) {
-            std::string_view v = strip_important_view(item.substr(colon + 1));
-            if (!v.empty()) found = v;
-        }
-    }
-    return std::string(found);
+bool in_quirks_mode(const Node* n) { return n->owner_doc && n->owner_doc->quirks; }
+
+std::string get_inline_style_prop(const Node* n, std::string_view prop, bool* important = nullptr) {
+    if (!n || prop.empty() || n->attr("style").empty()) return {};
+    return declared_value(n->attr("style"), prop.starts_with("--") ? std::string(prop) : ascii_lower(prop), in_quirks_mode(n), important);
 }
 
 void set_inline_style_prop(DomBridge* b, Node* n, const std::string& prop_in, const std::string& val_in, bool important = false) {
@@ -2139,10 +2108,12 @@ void set_inline_style_prop(DomBridge* b, Node* n, const std::string& prop_in, co
     std::string prop = is_custom ? prop_in : ascii_lower(prop_in);
     std::string val_buf, style_buf;
     std::string_view val = close_blocks(trim_view(val_in), val_buf);
+    const bool quirks = in_quirks_mode(n);
     if (strip_important_view(val).size() != val.size()) return; // the priority is not a part of the value
-    if (!(n->owner_doc && n->owner_doc->quirks) && lacks_unit(prop, val)) return; // the old value stays
-    std::string decl(val);
-    if (important) decl += " !important";
+    if (!val.empty() && !is_valid_declaration(prop, val, quirks)) return; // the old value stays
+    const std::string text = css_value_text(prop, val);
+    val = text;
+    const std::string decl = prop + ": " + text + (important ? " !important;" : ";");
     std::string_view style = close_blocks(n->attr("style"), style_buf);
     auto commit = [&](const std::string& rebuilt, std::string_view old_val) {
         const bool observed = attributes_observed(b, n);
@@ -2154,18 +2125,16 @@ void set_inline_style_prop(DomBridge* b, Node* n, const std::string& prop_in, co
     };
 
     if (style.empty()) {
-        if (val.empty()) return;
-        std::string rebuilt;
-        rebuilt.reserve(prop.size() + val.size() + 2);
-        rebuilt += prop;
-        rebuilt.push_back(':');
-        rebuilt += decl;
-        rebuilt.push_back(';');
-        commit(rebuilt, {});
+        if (!val.empty()) commit(decl, {});
+        return;
+    }
+    if (shares_declarations(style, prop)) {
+        const std::string old_val = declared_value(style, prop, quirks);
+        if (const std::string rebuilt = change_declaration(style, prop, val, important, quirks); rebuilt != style) commit(rebuilt, old_val);
         return;
     }
 
-    // Fast single-pass scan without allocating a std::vector<Declaration>
+    // The common case: one place in the text changes
     size_t match_count = 0;
     size_t match_start = 0, match_end = 0;
     std::string_view match_val;
@@ -2206,73 +2175,22 @@ void set_inline_style_prop(DomBridge* b, Node* n, const std::string& prop_in, co
         }
     }
 
-    if (match_count == 1) {
-        // Exact same value: skip DOM write and dirty flags completely!
-        if (match_val == val && match_important == important) return;
-        std::string old_val(match_val);
-        std::string rebuilt;
-        if (val.empty()) {
-            rebuilt.reserve(style.size() - (match_end - match_start));
-            rebuilt.append(style.substr(0, match_start));
-            rebuilt.append(style.substr(match_end));
-        } else {
-            rebuilt.reserve(style.size() + prop.size() + val.size() + 4);
-            rebuilt.append(style.substr(0, match_start));
-            rebuilt += prop;
-            rebuilt.push_back(':');
-            rebuilt += decl;
-            rebuilt.push_back(';');
-            rebuilt.append(style.substr(match_end));
-        }
-        commit(rebuilt, old_val);
-        return;
-    }
-
-    if (match_count == 0) {
-        if (val.empty()) return;
-        std::string rebuilt;
-        rebuilt.reserve(style.size() + prop.size() + val.size() + 4);
-        rebuilt.append(style);
-        if (!rebuilt.empty() && rebuilt.back() != ';') rebuilt.push_back(';');
-        rebuilt += prop;
-        rebuilt.push_back(':');
-        rebuilt += decl;
-        rebuilt.push_back(';');
-        commit(rebuilt, {});
-        return;
-    }
-
-    // Fallback for duplicate declarations of the same property in raw style attribute
-    std::string old_val(match_val);
-    auto decls = parse_inline_style(style);
+    if (match_count == 0 && val.empty()) return;
+    if (match_count == 1 && match_val == val && match_important == important) return;
     std::string rebuilt;
-    rebuilt.reserve(style.size() + prop.size() + val.size() + 4);
-    bool emitted = false;
-    for (const auto& d : decls) {
-        if (d.property == prop) {
-            if (!emitted && !val.empty()) {
-                rebuilt += prop;
-                rebuilt.push_back(':');
-                rebuilt += decl;
-                rebuilt.push_back(';');
-                emitted = true;
-            }
-            continue;
+    rebuilt.reserve(style.size() + decl.size() + 1);
+    if (match_count > 1) {
+        rebuilt = change_declaration(style, prop, val, important, quirks);
+    } else {
+        const std::string_view before = trim_view(style.substr(0, match_count ? match_start : style.size())), after = trim_view(style.substr(match_count ? match_end : style.size()));
+        rebuilt = before;
+        if (!before.empty() && before.back() != ';') rebuilt += ';';
+        for (const std::string_view part : {val.empty() ? std::string_view{} : std::string_view(decl), after}) {
+            if (!rebuilt.empty() && !part.empty()) rebuilt += ' ';
+            rebuilt += part;
         }
-        if (d.value.empty()) continue;
-        rebuilt += d.property;
-        rebuilt.push_back(':');
-        rebuilt += d.value;
-        if (d.important) rebuilt += " !important";
-        rebuilt.push_back(';');
     }
-    if (!emitted && !val.empty()) {
-        rebuilt += prop;
-        rebuilt.push_back(':');
-        rebuilt += decl;
-        rebuilt.push_back(';');
-    }
-    commit(rebuilt, old_val);
+    commit(rebuilt, std::string(match_val));
 }
 
 JSVal nat_style_set(JSRuntime* rt, JSVal, const JSVal* a, u32 argc) {
@@ -2287,8 +2205,8 @@ JSVal nat_style_set(JSRuntime* rt, JSVal, const JSVal* a, u32 argc) {
     Node* n = n_ref.get();
     if (!n || !b->doc) return JS_TRUE;
     if (key == "cssText") {
-        if (n->attr("style") == val) return JS_TRUE;
-        change_attribute(b, n, "style", val);
+        val = declarations_text(style_declarations(val, in_quirks_mode(n)));
+        if (n->attr("style") != val) change_attribute(b, n, "style", val);
         return JS_TRUE;
     }
     const std::string prop = style_key_to_css(key);
@@ -2328,11 +2246,11 @@ JSVal nat_style_get(JSRuntime* rt, JSVal, const JSVal* a, u32 argc) {
     Node* n = bound_node(b, a[0], DomBridge::Bound::Style);
     if (!n) return fromPtr(TAG_STR, rt->emptyStr);
 
-    if (key == "cssText") return fromPtr(TAG_STR, rt->newString(n->attr("style")));
-    if (key == "length") return fromNum(static_cast<double>(parse_inline_style(n->attr("style")).size()));
+    if (key == "cssText") return fromPtr(TAG_STR, rt->newString(declarations_text(style_declarations(n->attr("style"), in_quirks_mode(n)))));
+    if (key == "length") return fromNum(static_cast<double>(style_declarations(n->attr("style"), in_quirks_mode(n)).size()));
 
     if (size_t index; parse_nonneg_index(key, index)) {
-        const auto decls = parse_inline_style(n->attr("style"));
+        const auto decls = style_declarations(n->attr("style"), in_quirks_mode(n));
         return index < decls.size() ? fromPtr(TAG_STR, rt->newString(decls[index].property)) : JS_UNDEF;
     }
     const std::string prop = style_key_to_css(key), val = get_inline_style_prop(n, prop);
@@ -2411,9 +2329,7 @@ void init_shared_dom_proxy_handlers(DomBridge* b) {
         bool important = false;
         if (n_ref.get()) {
             const std::string name = r->toString(a[0]);
-            const Node* n = n_ref.get();
-            if (n) for (const auto& d : parse_inline_style(n->attr("style")))
-                if (inline_prop_matches(d.property, name.rfind("--", 0) == 0 ? name : ascii_lower(name), name.rfind("--", 0) == 0)) important = d.important;
+            get_inline_style_prop(n_ref.get(), name, &important);
         }
         return fromPtr(TAG_STR, r->newString(important ? "important" : ""));
     }, "getPropertyPriority"));
@@ -2434,7 +2350,7 @@ void init_shared_dom_proxy_handlers(DomBridge* b) {
         if (!br || argc < 1 || !isTag(th, TAG_OBJ)) return fromPtr(TAG_STR, r->emptyStr);
         Node* n = bound_node(br, th, DomBridge::Bound::Style);
         if (!n) return fromPtr(TAG_STR, r->emptyStr);
-        auto decls = parse_inline_style(n->attr("style"));
+        auto decls = style_declarations(n->attr("style"), in_quirks_mode(n));
         int64_t idx = static_cast<int64_t>(toNumber(a[0]));
         if (idx < 0 || static_cast<size_t>(idx) >= decls.size()) return fromPtr(TAG_STR, r->emptyStr);
         return fromPtr(TAG_STR, r->newString(decls[static_cast<size_t>(idx)].property));
@@ -2469,7 +2385,7 @@ void init_shared_dom_proxy_handlers(DomBridge* b) {
         const std::string prop = style_key_to_css(key);
         if (is_style_property(prop) || !get_inline_style_prop(n, prop).empty()) return JS_TRUE;
         size_t index;
-        return parse_nonneg_index(key, index) && index < parse_inline_style(n->attr("style")).size() ? JS_TRUE : JS_FALSE;
+        return parse_nonneg_index(key, index) && index < style_declarations(n->attr("style"), in_quirks_mode(n)).size() ? JS_TRUE : JS_FALSE;
     }, "has"));
     rt->setObjProp(b->style_handler, rt->internProp("ownKeys"), make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
         JSArray* arr = r->newArray(0);
@@ -2481,7 +2397,7 @@ void init_shared_dom_proxy_handlers(DomBridge* b) {
         if (!n) return arr_v;
         GcFrame gf{r->gcTop, &arr_v, 1};
         r->gcTop = &gf;
-        auto decls = parse_inline_style(n->attr("style"));
+        auto decls = style_declarations(n->attr("style"), in_quirks_mode(n));
         r->arrEnsure(arr, static_cast<u32>(decls.size()));
         for (const auto& d : decls) {
             r->arrAppend(arr, fromPtr(TAG_STR, r->newString(d.property)));
@@ -10031,8 +9947,12 @@ R"JS(
   }
   const _ComputedStyleProto = Object.create(CSSStyleDeclaration.prototype);
   _ComputedStyleProto.getPropertyValue = function(name) { return _readComputedStyleProp(this._el, this._ps, name); };
-  _ComputedStyleProto.setProperty = function() {};
-  _ComputedStyleProto.removeProperty = function() { return ''; };
+  const _readOnlyStyle = function(name) {
+    throw new G.DOMException(`Failed to execute '${name}' on 'CSSStyleDeclaration': These styles are computed, and therefore read-only.`, 'NoModificationAllowedError');
+  };
+  _ComputedStyleProto.setProperty = function setProperty() { _readOnlyStyle('setProperty'); };
+  _ComputedStyleProto.removeProperty = function removeProperty() { _readOnlyStyle('removeProperty'); };
+  _ComputedStyleProto.getPropertyPriority = function getPropertyPriority() { return ''; };
   _ComputedStyleProto.item = function() { return ''; };
   const _computedStyleHandler = {
     get(target, prop) {
@@ -20630,6 +20550,10 @@ void init_dom_bindings(DomBridge* b) {
         mark_dom_mutated(br->doc, host, true, true);
         return JS_UNDEF;
     }, "__brwsr_set_shadow_css"));
+    set_hook(b, rt, "__brwsr_css_text", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        const auto* br = get_bridge(r);
+        return fromPtr(TAG_STR, r->newString(argc ? declarations_text(style_declarations(r->toString(a[0]), br && br->doc && br->doc->quirks)) : std::string{}));
+    }, "__brwsr_css_text"));
     set_hook(b, rt, "__brwsr_css_supports", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
         return argc > 0 && eval_supports_condition(r->toString(a[0])) ? JS_TRUE : JS_FALSE;
     }, "__brwsr_css_supports"));

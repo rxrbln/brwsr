@@ -5,6 +5,7 @@
 #include "browser/browser.h"
 #include "core/css_math.h"
 #include "css/css.h"
+#include "css/declaration_text.h"
 #include "css/invalidation.h"
 #include "css/style.h"
 #include "gfx/image.h"
@@ -2976,7 +2977,7 @@ void test_colors() {
 // getComputedStyle() tells what a box paints
 void test_painted_texts() {
     const std::pair<const char*, const char*> cases[] = {
-        {"background-image:url(a.png),linear-gradient(red,#0000ff80 50%)|backgroundImage", "url(\"https://a.test/x/a.png\"), linear-gradient(rgb(255, 0, 0), rgba(0, 0, 255, 0.502) 50%)"},
+        {"background-image:url(a.png),linear-gradient(red,#0000ff80 50%)|backgroundImage", "url(\"https://a.test/x/a.png\"), linear-gradient(rgb(255, 0, 0), rgba(0, 0, 255, 0.5) 50%)"},
         {"background-image:radial-gradient(circle at 10px 20%,red,25%,blue)|background-image", "radial-gradient(circle at 10px 20%, rgb(255, 0, 0), 25%, rgb(0, 0, 255))"},
         {"background-image:linear-gradient(to top left in oklab,red,blue)|backgroundImage", "linear-gradient(to top left in oklab, rgb(255, 0, 0), rgb(0, 0, 255))"},
         {"|backgroundImage", "none"},
@@ -3377,6 +3378,44 @@ void test_unitless_lengths() {
     }
 }
 
+// CSSOM 6.7.2: scripts get declarations in one form (all values as in Chromium)
+void test_declaration_text() {
+    const std::pair<const char*, const char*> cases[] = {
+        {"opacity: .55", "0.55"}, {"opacity: +.5", "0.5"}, {"opacity: 1.0", "1"}, {"opacity: 5E1", "50"}, {"opacity: 50%", "0.5"}, {"opacity: -.0", "0"}, {"opacity: 0.123456789", "0.123457"},
+        {"margin-left: .5em", "0.5em"}, {"margin-left: +5PX", "5px"}, {"margin-left: 1.50Rem", "1.5rem"}, {"margin-left: 00.0", "0px"}, {"margin-left: 1e3px", "1000px"},
+        {"margin: .5em  1.0px", "0.5em 1px"}, {"color: RED", "red"}, {"color: #FFF", "rgb(255, 255, 255)"}, {"color: rgba(0,0,0,.5)", "rgba(0, 0, 0, 0.5)"}, {"color: #0000ff34", "rgba(0, 0, 255, 0.204)"},
+        {"display: BLOCK", "block"}, {"transform: translate(.5px,1.0px)  scale(.5)", "translate(0.5px, 1px) scale(0.5)"}, {"transition-duration: .3s", "0.3s"},
+        {"background-image: url(a.5.png)", "url(\"a.5.png\")"}, {"background-image: linear-gradient(red .5%,blue)", "linear-gradient(red 0.5%, blue)"}, {"font-family: 'Foo .5',Arial", "\"Foo .5\", Arial"},
+        {"font: 1.0em/1.50 a", "1em / 1.5 a"}, {"line-height: 1.50", "1.5"}, {"z-index: 010", "10"}, {"z-index: 2147483647", "2147483647"}, {"content: \".50\"", "\".50\""}, {"--x:  .50 ", ".50"},
+        {"grid-template-columns: 1.0fr  .5fr", "1fr 0.5fr"}, {"left: var(--x, .50px)", "var(--x, .50px)"}, {"aspect-ratio: 1.0/.5", "1 / 0.5"},
+    };
+    for (const auto& [in, want] : cases) {
+        const std::string_view text = in;
+        const size_t colon = text.find(':');
+        const std::string got = css_value_text(text.substr(0, colon), text.substr(colon + 1));
+        CHECK(got == want);
+        if (got != want) std::fprintf(stderr, "  %s: %s, want %s\n", in, got.c_str(), want);
+    }
+
+    Browser b(800, 600, true);
+    b.load_html("<!DOCTYPE html><p id=p style='margin:1px 2px;Width:.5em ;--Y: a ; foo:bar;height : 1px ! important'>x</p>", Url::parse("https://text.test/"));
+    b.update();
+    auto is = [&](const char* js, const char* want) {
+        std::string r, e;
+        const bool ok = b.js_engine().eval(js, &r, &e) && r == want;
+        if (!ok) std::fprintf(stderr, "  %s: %s %s, want %s\n", js, r.c_str(), e.c_str(), want);
+        CHECK(ok);
+    };
+    is("var s = p.style; [s.getPropertyPriority('height'), s.getPropertyPriority('HEIGHT'), s.getPropertyPriority('width'), s.getPropertyPriority('nope'), s.marginLeft, s.marginBottom, s.width].join()", "important,important,,,2px,1px,0.5em");
+    is("s.cssText.replace(' foo: bar;', '')", "margin: 1px 2px; width: 0.5em; --Y: a; height: 1px !important;");
+    is("s.setProperty('width', '2.50em', 'important'); [s.width, s.getPropertyPriority('width'), s.removeProperty('width'), '[' + s.removeProperty('width') + ']', s.removeProperty('--Y')].join()", "2.5em,important,2.5em,[],a");
+    is("s.removeProperty('margin-top') + ' ' + s.marginTop + s.marginLeft + ' ' + s.margin", "1px 2px ");
+    is("s.cssText = 'margin:1px;margin-top:5px;;color:RED'; s.margin = '2px'; s.cssText + getComputedStyle(p).marginTop", "margin: 2px; color: red;2px");
+    is("s.setProperty('color', 'blue', 'bogus'); s.color = 'nonsense'; s.opacity = '.5'; s.setProperty('color', ''); p.getAttribute('style')", "margin: 2px; opacity: 0.5;");
+    is("var c = getComputedStyle(p), n = []; for (const f of [() => c.removeProperty('top'), () => c.setProperty('top', '1px')]) try { f(); } catch (e) { n.push(e.name); } n.join() + '[' + c.getPropertyPriority('opacity') + ']'",
+       "NoModificationAllowedError,NoModificationAllowedError[]");
+}
+
 // CSS 2.1 10.7: the smallest height wins over the largest one
 void test_min_max_height() {
     Browser b(800, 600, true);
@@ -3732,6 +3771,7 @@ void run_css_tests() {
     test_supports();
     test_min_max_height();
     test_unitless_lengths();
+    test_declaration_text();
     test_static_positions_and_svg();
     test_letter_spacing();
     test_floats_in_inline_elements();

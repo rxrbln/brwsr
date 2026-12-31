@@ -528,6 +528,7 @@ struct MediaEnv {
 bool eval_supports_condition(std::string_view cond);
 // A length other than 0 without a unit, which is valid in quirks mode only
 bool lacks_unit(std::string_view prop, std::string_view val);
+bool takes_lengths(PropId id); // and no numbers
 bool supports_declaration(std::string_view prop, std::string_view val);
 
 // `custom` gives the value of a custom property of the container, or null

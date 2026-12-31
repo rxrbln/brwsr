@@ -223,8 +223,10 @@ std::string plain_text(const ComputedStyle& st, std::string_view prop) {
 std::string css_color_text(Color c) {
     std::string out = (c.a == 255 ? "rgb(" : "rgba(") + std::to_string(c.r) + ", " + std::to_string(c.g) + ", " + std::to_string(c.b);
     if (c.a == 255) return out + ")";
+    // CSS Color 4 15.2: two decimals if they stand for the same byte
+    const double alpha = c.a / 255.0, two = std::round(alpha * 100.0) / 100.0;
     char buf[16];
-    std::snprintf(buf, sizeof buf, "%.3g", static_cast<double>(c.a) / 255.0);
+    std::snprintf(buf, sizeof buf, "%.3g", std::lround(two * 255.0) == c.a ? two : std::round(alpha * 1000.0) / 1000.0);
     return out + ", " + buf + ")";
 }
 
