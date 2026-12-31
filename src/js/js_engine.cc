@@ -230,6 +230,7 @@ struct DomBridge {
     JsEngine::SubmitHandler* submit_handler = nullptr;
     JsEngine::NavigateHandler* navigate_handler = nullptr;
     JsEngine::UrlHandler* url_handler = nullptr;
+    JsEngine::HistoryHandlers* history = nullptr;
     JsEngine::MediaOpHandler* media_op_handler = nullptr;
     JsEngine::MediaAppendHandler* media_append_handler = nullptr;
     JsEngine::AudioDecodeHandler* audio_decode_handler = nullptr;
@@ -8029,18 +8030,19 @@ R"JS(
     }
   }
   let _loc = parseUrlParts(_urlStr || 'about:blank');
+  function _fireWindow(ev) {
+    if (typeof G.dispatchEvent === 'function') G.dispatchEvent(ev);
+  }
   function _navTo(target, replace) {
     const prev = _loc;
     const next = parseUrlParts(String(target), prev.href);
     _loc = next;
     const sameDoc = prev.origin === next.origin && prev.pathname === next.pathname && prev.search === next.search;
     if (sameDoc) {
+      _histState = null;
       _urlChanged(!!replace || prev.href === next.href, true);
       if (prev.href !== next.href) {
-        const ev = new G.HashChangeEvent('hashchange');
-        ev.oldURL = prev.href; ev.newURL = next.href;
-        if (typeof G.onhashchange === 'function') { try { G.onhashchange(ev); } catch (_) {} }
-        if (typeof G.dispatchEvent === 'function') G.dispatchEvent(ev);
+        _fireWindow(new G.HashChangeEvent('hashchange', { oldURL: prev.href, newURL: next.href }));
       }
       return;
     }
@@ -8066,12 +8068,10 @@ R"JS(
     set hash(v) {
       const prev = _loc.href;
       try { const u = new G.URL(_loc.href); u.hash = String(v); _loc = parseUrlParts(u.href); } catch (_) {}
+      if (prev !== _loc.href) _histState = null;
       _urlChanged(prev === _loc.href, true);
       if (prev !== _loc.href) {
-        const ev = new G.HashChangeEvent('hashchange');
-        ev.oldURL = prev; ev.newURL = _loc.href;
-        if (typeof G.onhashchange === 'function') { try { G.onhashchange(ev); } catch (_) {} }
-        if (typeof G.dispatchEvent === 'function') G.dispatchEvent(ev);
+        _fireWindow(new G.HashChangeEvent('hashchange', { oldURL: prev, newURL: _loc.href }));
       }
     },
     get origin() { return _loc.origin; },
@@ -8109,8 +8109,12 @@ R"JS(
     G.Window.prototype.postMessage = G.postMessage;
   }
 
-  let _histLen = 1;
   let _histState = null;
+  let _histKey = 0, _histLast = 0; // number of the entry shown and of the newest one made here
+  const _histStates = new Map();   // by entry; those of other documents are not in it
+  function _histGo(delta) {
+    if (typeof _H.__brwsr_history_go === 'function') _H.__brwsr_history_go(Math.trunc(+delta) || 0);
+  }
   function _makeHistory(getLen, getState, doPush, doReplace) {
     const h = Object.create(History.prototype);
     Object.defineProperty(h, 'length', { get: getLen, enumerable: true, configurable: true });
@@ -8118,15 +8122,31 @@ R"JS(
     Object.defineProperty(h, 'scrollRestoration', { value: 'auto', writable: true, enumerable: true, configurable: true });
     Object.defineProperty(h, 'pushState', { value: doPush, writable: true, enumerable: true, configurable: true });
     Object.defineProperty(h, 'replaceState', { value: doReplace, writable: true, enumerable: true, configurable: true });
-    Object.defineProperty(h, 'back', { value: function() {}, writable: true, enumerable: true, configurable: true });
-    Object.defineProperty(h, 'forward', { value: function() {}, writable: true, enumerable: true, configurable: true });
-    Object.defineProperty(h, 'go', { value: function() {}, writable: true, enumerable: true, configurable: true });
+    Object.defineProperty(h, 'back', { value: function back() { _histGo(-1); }, writable: true, enumerable: true, configurable: true });
+    Object.defineProperty(h, 'forward', { value: function forward() { _histGo(1); }, writable: true, enumerable: true, configurable: true });
+    Object.defineProperty(h, 'go', { value: function go(delta) { _histGo(delta); }, writable: true, enumerable: true, configurable: true });
     return h;
   }
   function _urlChanged(replace, fragment) {
-    if (typeof _H.__brwsr_url_changed === 'function') _H.__brwsr_url_changed(_loc.href, _loc.hash, replace, fragment);
+    if (!replace) _histKey = ++_histLast;
+    _histStates.set(_histKey, _histState);
+    if (typeof _H.__brwsr_url_changed === 'function') _H.__brwsr_url_changed(_loc.href, _loc.hash, replace, fragment, _histKey);
   }
+  // The browser goes to an entry of this document; returns whether it restores the scroll position
+  _H.__brwsr_traverse = function(href, key) {
+    const prev = _loc;
+    _loc = parseUrlParts(href);
+    _histKey = key;
+    _histState = _histStates.has(key) ? _histStates.get(key) : null;
+    const manual = G.history.scrollRestoration === 'manual', state = _histState;
+    const pop = new G.PopStateEvent('popstate');
+    pop.state = state;
+    _fireWindow(pop);
+    if (prev.hash !== _loc.hash) _fireWindow(new G.HashChangeEvent('hashchange', { oldURL: prev.href, newURL: href }));
+    return !manual;
+  };
   function _setState(state, url, replace) {
+    state = state === undefined ? null : G.structuredClone(state);
     if (url !== undefined && url !== null && url !== '') {
       const next = parseUrlParts(String(url), (G.document && G.document.baseURI) || _loc.href);
       const http = /^https?:$/.test(_loc.protocol);
@@ -8135,9 +8155,8 @@ R"JS(
         throw new G.DOMException("A history state object with URL '" + next.href + "' cannot be created in this document", 'SecurityError');
       _loc = next;
     }
-    _histState = state === undefined ? null : state;
-    if (!replace) _histLen++;
-    if (url !== undefined && url !== null && url !== '') _urlChanged(replace, false);
+    _histState = state;
+    _urlChanged(replace, false);
   }
   History.prototype.pushState = function(state, _unused, url) {
     if (this === G.history) _setState(state, url, false);
@@ -8145,11 +8164,11 @@ R"JS(
   History.prototype.replaceState = function(state, _unused, url) {
     if (this === G.history) _setState(state, url, true);
   };
-  History.prototype.back = function() {};
-  History.prototype.forward = function() {};
-  History.prototype.go = function() {};
+  History.prototype.back = function() { _histGo(-1); };
+  History.prototype.forward = function() { _histGo(1); };
+  History.prototype.go = function(delta) { _histGo(delta); };
   G.history = _makeHistory(
-    () => _histLen,
+    () => typeof _H.__brwsr_history_length === 'function' ? _H.__brwsr_history_length() : _histStates.size + 1,
     () => _histState,
     function pushState(state, _unused, url) { _setState(state, url, false); },
     function replaceState(state, _unused, url) { _setState(state, url, true); }
@@ -18673,7 +18692,7 @@ void init_dom_bindings(DomBridge* b) {
     }, "__brwsr_set_doc_css"));
     set_hook(b, rt, "__brwsr_url_changed", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
         auto* br = get_bridge(r);
-        if (!br || !br->doc || argc < 4) return JS_UNDEF;
+        if (!br || !br->doc || argc < 5) return JS_UNDEF;
         std::string h = r->toString(a[1]);
         if (!h.empty() && h[0] == '#') h.erase(0, 1);
         if (br->doc->url_hash != h) {
@@ -18681,9 +18700,18 @@ void init_dom_bindings(DomBridge* b) {
             mark_dom_mutated(br->doc, nullptr, true, true);
         }
         br->url = r->toString(a[0]);
-        if (br->url_handler && *br->url_handler) (*br->url_handler)(br->url, isTruthy(a[2]), isTruthy(a[3]));
+        if (br->url_handler && *br->url_handler) (*br->url_handler)(br->url, isTruthy(a[2]), isTruthy(a[3]), static_cast<uint32_t>(toNumber(a[4])));
         return JS_UNDEF;
     }, "__brwsr_url_changed"));
+    set_hook(b, rt, "__brwsr_history_go", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        auto* br = get_bridge(r);
+        if (br && argc > 0 && br->history && br->history->go) br->history->go(static_cast<int>(std::clamp(toNumber(a[0]), -1e9, 1e9)));
+        return JS_UNDEF;
+    }, "__brwsr_history_go"));
+    set_hook(b, rt, "__brwsr_history_length", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal*, u32) -> JSVal {
+        auto* br = get_bridge(r);
+        return fromNum(br && br->history && br->history->length ? br->history->length() : 1);
+    }, "__brwsr_history_length"));
 
     auto def_acc = [&](JSObject* obj, const char* name, JSNativeFn get_fn, JSNativeFn set_fn) {
         u32 pid = rt->internProp(name);
@@ -22362,6 +22390,7 @@ struct JsEngine::Impl {
     JsEngine::SubmitHandler submit_handler;
     JsEngine::NavigateHandler navigate_handler;
     JsEngine::UrlHandler url_handler;
+    JsEngine::HistoryHandlers history;
     JsEngine::MediaOpHandler media_op_handler;
     JsEngine::MediaAppendHandler media_append_handler;
     JsEngine::AudioDecodeHandler audio_decode_handler;
@@ -22685,6 +22714,11 @@ void JsEngine::set_submit_handler(SubmitHandler fn) {
     if (_impl->active) _impl->active->bridge.submit_handler = &_impl->submit_handler;
 }
 
+void JsEngine::set_history_handlers(HistoryHandlers fns) {
+    _impl->history = std::move(fns);
+    if (_impl->active) _impl->active->bridge.history = &_impl->history;
+}
+
 void JsEngine::set_url_handler(UrlHandler fn) {
     _impl->url_handler = std::move(fn);
     if (_impl->active) _impl->active->bridge.url_handler = &_impl->url_handler;
@@ -22841,6 +22875,7 @@ void JsEngine::attach(Document* doc, const std::string& url, int vw, int vh,
     st->bridge.submit_handler = &_impl->submit_handler;
     st->bridge.navigate_handler = &_impl->navigate_handler;
     st->bridge.url_handler = &_impl->url_handler;
+    st->bridge.history = &_impl->history;
     st->bridge.media_op_handler = &_impl->media_op_handler;
     st->bridge.media_append_handler = &_impl->media_append_handler;
     st->bridge.audio_decode_handler = &_impl->audio_decode_handler;
@@ -23893,6 +23928,21 @@ void JsEngine::set_current_script(Node* script_node) {
     });
 }
 
+bool JsEngine::traverse_history(std::string_view url, uint32_t state_key) {
+    return host_call(_impl->active, kHandlerBudgetMs, true, [&](DomBridge& br, JSRuntime& rt) {
+        br.url = std::string(url);
+        JSVal roots[3] = {get_hook(&br, &rt, "__brwsr_traverse"), JS_UNDEF, fromNum(state_key)};
+        if (!isTag(roots[0], TAG_FUNC)) return true;
+        GcFrame gf{rt.gcTop, roots, 3};
+        rt.gcTop = &gf;
+        roots[1] = fromPtr(TAG_STR, rt.newString(url));
+        const bool restore = isTruthy(rt.call(roots[0], rt.globalThisVal, &roots[1], 2));
+        rt.drainMicrotasks();
+        rt.gcTop = gf.prev;
+        return restore;
+    });
+}
+
 bool JsEngine::dispatch_event(Node* target, std::string_view event_type, bool* out_default_prevented) {
     if (out_default_prevented) *out_default_prevented = false;
     return host_call(_impl->active, 5000.0, false, [&](DomBridge& br, JSRuntime& rt) {
@@ -24279,6 +24329,8 @@ void JsEngine::set_focus_handler(FocusHandler) {}
 void JsEngine::set_submit_handler(SubmitHandler) {}
 void JsEngine::set_navigate_handler(NavigateHandler) {}
 void JsEngine::set_url_handler(UrlHandler) {}
+void JsEngine::set_history_handlers(HistoryHandlers) {}
+bool JsEngine::traverse_history(std::string_view, uint32_t) { return true; }
 void JsEngine::set_media_op_handler(MediaOpHandler) {}
 void JsEngine::set_media_append_handler(MediaAppendHandler) {}
 void JsEngine::set_audio_decode_handler(AudioDecodeHandler) {}

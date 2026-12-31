@@ -93,7 +93,11 @@ public:
     using SubmitHandler = std::function<void(Node* form, Node* submitter)>;
     using NavigateHandler = std::function<void(std::string_view url, bool replace, bool reload)>;
     // The page changed its address without a load; `fragment`: it went to a place in the page
-    using UrlHandler = std::function<void(std::string_view url, bool replace, bool fragment)>;
+    using UrlHandler = std::function<void(std::string_view url, bool replace, bool fragment, uint32_t state_key)>;
+    struct HistoryHandlers {
+        std::function<void(int delta)> go; // later, not in the call
+        std::function<int()> length;
+    };
     using MediaOpHandler = std::function<std::string(Node* media_node, std::string_view op, std::string_view arg)>;
     using MediaAppendHandler = std::function<bool(Node* media_node, const uint8_t* data, size_t len, std::string_view mime_type)>;
     using AudioDecodeHandler = std::function<bool(const uint8_t* data, size_t len, uint32_t& rate, uint32_t& channels, std::vector<float>& pcm)>;
@@ -130,6 +134,10 @@ public:
     void set_submit_handler(SubmitHandler fn);
     void set_navigate_handler(NavigateHandler fn);
     void set_url_handler(UrlHandler fn);
+    void set_history_handlers(HistoryHandlers fns);
+    // The address becomes that of another entry of this document. Sends popstate and hashchange;
+    // false if the page restores its scroll position itself
+    bool traverse_history(std::string_view url, uint32_t state_key);
     void set_media_op_handler(MediaOpHandler fn);
     void set_media_append_handler(MediaAppendHandler fn);
     void set_audio_decode_handler(AudioDecodeHandler fn);

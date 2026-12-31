@@ -520,7 +520,7 @@ void AsyncBrowserHost::engine_loop() {
             publish_snapshot(*browser, snap_cache, false, 0.0f, active_nav_gen);
         }
 
-        if (had_cmds || changed || force_publish || browser->needs_redraw() || browser->has_pending_navigation()) {
+        if (had_cmds || changed || force_publish || browser->needs_redraw() || browser->has_any_pending_navigation()) {
             idle_streak = 0;
         } else if (idle_streak < 16) {
             ++idle_streak;

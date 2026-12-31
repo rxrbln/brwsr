@@ -53,11 +53,20 @@ struct ViewportMeta {
 
 ViewportMeta parse_viewport_meta(std::string_view content);
 
+// Entry of a tab's history. Entries with the same document number differ only in address, state and scroll position.
+struct SessionEntry {
+    SessionEntry(Url u) : url(std::move(u)) {}
+    Url url;
+    uint64_t document = 0;
+    uint32_t state_key = 0; // of the page's script
+    float scroll_y = 0.0f;
+};
+
 struct TabState {
     Url url;
     std::string title;
     std::string html_cache;
-    std::vector<Url> history;
+    std::vector<SessionEntry> history;
     int history_idx = -1;
     float scroll_x = 0.0f;
     float scroll_y = 0.0f;
@@ -200,8 +209,10 @@ public:
     void set_begin_navigation_callback(BeginNavigationCallback cb) { _on_begin_navigation = std::move(cb); }
     void set_cancel_check(CancelCheck cb) { _is_cancelled = std::move(cb); }
     void set_async_wakeup_callback(AsyncWakeupCallback cb);
-    bool has_pending_navigation() const { return _pending_nav.kind != PendingNavigation::Kind::None; }
-    bool flush_pending_navigation();
+    // One that leaves the document; history.back() to another entry of it does not, and scripts go on
+    bool has_pending_navigation() const;
+    bool has_any_pending_navigation() const { return _pending_nav.kind != PendingNavigation::Kind::None; }
+    bool flush_pending_navigation(); // true if the document was left
     bool can_go_back() const { return _history_idx > 0; }
     bool can_go_forward() const { return _history_idx + 1 < static_cast<int>(_history.size()); }
     float content_width() const { return _content_w; }
@@ -352,7 +363,10 @@ private:
     // Differs from the page's address in the fragment at most
     bool same_document(const Url& u) const;
     void go_to_fragment(const Url& u, bool replace);
-    void document_url_changed(std::string_view url, bool replace, bool fragment);
+    void document_url_changed(std::string_view url, bool replace, bool fragment, uint32_t state_key);
+    void traverse_history(int delta, bool from_page);
+    bool in_history(int64_t index) const { return index >= 0 && index < static_cast<int64_t>(_history.size()); }
+    bool leaves_document(int64_t index) const; // the entry belongs to another one
     void scroll_to_fragment();
     // Where url_hash of the document points to; false if there is no such place
     static bool find_fragment(const Document& doc, const LayoutBox& layout, float& y);
@@ -514,8 +528,10 @@ private:
     Url _base_url;
     CspPolicy _csp;
     mutable std::shared_ptr<const CspPolicy> _shared_csp; // copy for the requests of the page, made on demand
-    std::vector<Url> _history;
+    std::vector<SessionEntry> _history;
     int _history_idx = -1;
+    uint64_t _last_document = 0;
+    float _restore_scroll_y = -1.0f; // at the next layout
 
     std::unique_ptr<Document> _doc;
     std::vector<Stylesheet> _author_sheets;
@@ -714,8 +730,9 @@ private:
     bool     _has_animated_images = false;
     bool     _pending_interactive_iframes = false;
     struct PendingNavigation {
-        enum class Kind { None, Get, PostForm, Reload };
+        enum class Kind { None, Get, PostForm, Reload, Traverse };
         Kind kind = Kind::None;
+        std::vector<int> steps; // Traverse: one call of a script after the other
         Url url;
         std::string body;
         std::string content_type;

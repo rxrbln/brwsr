@@ -1010,7 +1010,8 @@ void test_window_state_on_engine_thread() {
 void test_fragment_navigation() {
     const std::string page = "<html><head><style>body{margin:0}a{display:block;width:200px;height:40px}p{margin:0;height:2000px}:target{color:#f00}</style></head>"
         "<body><a id=l href='#%C3%A4'>x</a><a href='#' onclick='++clicks'>y</a><a href='sub#q'>z</a><p>text</p><div id='ä'>place</div><p>text</p>"
-        "<script>window.clicks = 0; window.log = ''; addEventListener('hashchange', function(e) { log += e.oldURL + '>' + e.newURL + ' ' })</script></body></html>";
+        "<script>window.clicks = 0; window.log = ''; addEventListener('hashchange', function(e) { log += e.oldURL + '>' + e.newURL + ' ' });"
+        "window.hashes = 0; onhashchange = function() { ++hashes }</script></body></html>";
     const std::string at = "http://127.0.0.1:1/dir/page";
     Browser b(400, 300, true);
     b.load_html(page, Url::parse(at));
@@ -1029,7 +1030,7 @@ void test_fragment_navigation() {
     click(20);
     CHECK(b.document() == doc && b.document()->title == "kept");
     CHECK(b.current_url().str() == at + "#%C3%A4" && eval("location.href") == at + "#%C3%A4");
-    CHECK(eval("log") == at + ">" + at + "#%C3%A4 ");
+    CHECK(eval("log") == at + ">" + at + "#%C3%A4 " && eval("hashes") == "1");
     CHECK(b.scroll_y() == 2120.0f && b.can_go_back());
     b.go_back();
     b.update();
@@ -1126,6 +1127,85 @@ void test_frame_fragment_navigation() {
         const bool top = !*sandbox;
         CHECK(frame->iframe_doc.get() == doc && (top ? b.scroll_y() > 2000.0f : b.scroll_y() == 0.0f) && b.current_url().str() == at + (top ? "#b" : ""));
     }
+}
+
+// history.back(), forward() and go() of a page: popstate inside the document, a load across documents.
+void test_history_traversal() {
+    Browser b(400, 300, true);
+    auto eval = [&](const std::string& code) {
+        std::string r, e;
+        return b.js_engine().eval(code, &r, &e) ? r : "error: " + e;
+    };
+    auto run = [&](const std::string& code) { // the state right after the call, and after the browser did its work
+        const std::string at_once = eval(code + "; log");
+        for (int i = 0; i < 3; ++i) { b.tick_frame(true, 0.016f); b.update(); }
+        return at_once;
+    };
+    const std::string log = "var log = ''; onpopstate = function(e) { log += 'on' + JSON.stringify(e.state) + ' ' };"
+        "addEventListener('popstate', function(e) { log += 'pop' + JSON.stringify(e.state) + location.pathname + location.hash + ' ' });"
+        "addEventListener('hashchange', function(e) { log += 'hash ' });";
+    const std::string page = "<html><body style='margin:0'><p style='height:3000px'></p><div id=x>x</div><p style='height:3000px'></p><script>" + log;
+    b.load_html(page + "</script></body></html>", Url::parse("http://127.0.0.1:1/a"));
+    b.update();
+    CHECK(eval("history.length + ' ' + history.state") == "1 null");
+    eval("var s = {n: 1}; history.replaceState(s, ''); s.n = 2; history.pushState({n: 3}, '', '/b'); history.pushState(null, '', '/c#x'); history.pushState('d', '')");
+    CHECK(eval("history.length + ' ' + history.state + ' ' + location.pathname + location.hash") == "4 d /c#x");
+    b.set_scroll_y(500.0f);
+    CHECK(run("history.back()") == "");
+    CHECK(eval("log") == "onnull popnull/c#x " && b.can_go_forward());
+    CHECK(run("log = ''; history.back()") == "" && eval("log") == "on{\"n\":3} pop{\"n\":3}/b hash ");
+    CHECK(b.current_url().str() == "http://127.0.0.1:1/b" && b.document()->url_hash.empty());
+    CHECK(run("log = ''; history.back()") == "" && eval("log") == "on{\"n\":1} pop{\"n\":1}/a " && eval("history.length") == "4");
+    CHECK(run("log = ''; history.back(); history.go(-7)") == "" && eval("log") == "" && !b.can_go_back());
+    CHECK(run("log = ''; history.back(); history.forward()") == "" && eval("log") == "on{\"n\":3} pop{\"n\":3}/b " && run("history.back()") != "?");
+    CHECK(run("log = ''; history.go(3)") == "" && eval("log") == "on\"d\" pop\"d\"/c#x hash " && b.scroll_y() == 500.0f);
+    CHECK(run("log = ''; history.back(); history.back()") == "" && eval("location.pathname") == "/b");
+    b.go_back(); // the browser's own button does the same
+    CHECK(eval("location.pathname + history.state.n") == "/a1");
+    eval("history.pushState(0, '', '/e')");
+    CHECK(eval("history.length") == "2" && !b.can_go_forward());
+    CHECK(eval("try { history.pushState(function() {}, ''); 'no error' } catch (e) { e.name + history.length }") == "DataCloneError2");
+
+    // The rest of the scripts runs when one goes back within the document
+    Browser c(400, 300, true);
+    c.load_html(page + "history.pushState(1, '', '/f'); history.back()</script><script>var second = 1</script></body></html>", Url::parse("http://127.0.0.1:1/a"));
+    for (int i = 0; i < 3; ++i) { c.tick_frame(true, 0.016f); c.update(); }
+    std::string r;
+    CHECK(c.js_engine().eval("second + location.pathname + ' ' + log", &r) && r == "1/a onnull popnull/a ");
+
+#ifndef BRWSR_KRNL
+    // Across documents it is a load, and the entry made by the script before it stays
+    PageServer server(page + "window.loaded = location.pathname</script></body></html>");
+    Browser n(400, 300, true);
+    auto at = [&](const char* code) {
+        std::string r;
+        n.js_engine().eval(code, &r);
+        return r;
+    };
+    auto settle = [&]() { for (int i = 0; i < 3; ++i) { n.tick_frame(true, 0.016f); n.update(); } };
+    CHECK(n.navigate("http://127.0.0.1:" + server.port + ("/one")));
+    at("history.pushState(5, '', '/pushed')");
+    CHECK(n.navigate("http://127.0.0.1:" + server.port + ("/two")));
+    CHECK(at("loaded + history.length") == "/two3");
+    at("history.go(-2)");
+    settle();
+    CHECK(at("loaded + location.pathname") == "/one/one" && n.can_go_forward() && !n.can_go_back());
+    at("history.forward()"); // made by a document that is gone
+    settle();
+    CHECK(at("loaded + location.pathname + history.state") == "/pushed/pushednull");
+    at("history.go(1)");
+    settle();
+    CHECK(at("loaded + history.length") == "/two3");
+    // A frame may do it unless its sandbox keeps it from the page
+    for (const char* sandbox : {"", "sandbox='allow-scripts'"}) {
+        const std::string before = n.current_url().str();
+        n.js_engine().eval("document.body.innerHTML = `<iframe " + std::string(sandbox) + " srcdoc=\"<script>history.back()</scr` + `ipt>\"></iframe>`; 0");
+        settle();
+        CHECK((n.current_url().str() != before) == !*sandbox);
+        if (n.can_go_forward()) n.go_forward();
+        settle();
+    }
+#endif
 }
 
 // A load that stops at any of its cancel points leaves a browser that can go on.
@@ -1401,6 +1481,7 @@ void run_life_tests() {
     test_window_state_on_engine_thread();
     test_fragment_navigation();
     test_frame_fragment_navigation();
+    test_history_traversal();
     test_cancelled_load();
     test_handlers_destroy_target();
     test_hover_path_survives_handlers();
