@@ -334,7 +334,7 @@ void test_frame_javascript_urls() {
             const auto frames = b.document()->get_elements_by_tag("iframe");
             const Node* frame = frames.empty() ? nullptr : frames[0];
             const bool ran = frame && frame->iframe_doc && frame->iframe_doc->body() && frame->iframe_doc->body()->id_attr() == "ran";
-            CHECK(ran == (c.scripts && (w == "click" || w == "key")));
+            CHECK(ran == (c.scripts && (w == "click" || w == "key" || w == "link.click()")));
         }
     }
     // The page's own addresses still run in the page
@@ -1208,6 +1208,52 @@ void test_history_traversal() {
 #endif
 }
 
+// A click made by a script follows the link, too: into the page, a frame or a place in either.
+void test_script_clicks_follow_links() {
+    const std::string at = "http://127.0.0.1:1/dir/page";
+    const std::string page = "<html><body style='margin:0'><a id=a href='#x'><b id=b>x</b></a><a id=js href='javascript:void(ran=order+=\"js\")'>x</a>"
+        "<a id=no href='/other' onclick='return false'>x</a><p style='height:3000px'></p><div id=x>x</div><p style='height:3000px'></p>"
+        "<script>var order = '', $ = function(i) { return document.getElementById(i) }</script></body></html>";
+    Browser b(400, 300, true);
+    b.load_html(page, Url::parse(at));
+    b.update();
+    auto eval = [&](const std::string& code) {
+        std::string r, e;
+        return b.js_engine().eval(code, &r, &e) ? r : "error: " + e;
+    };
+    CHECK(eval("$('a').click(); location.hash + history.length") == "#x2"); // at once
+    b.update();
+    CHECK(b.scroll_y() > 2900.0f && !b.has_pending_navigation());
+    eval("history.replaceState(0, '', '/dir/page')");
+    CHECK(eval("$('b').dispatchEvent(new MouseEvent('click', {bubbles: true})); location.hash") == "#x");
+    eval("history.replaceState(0, '', '/dir/page')");
+    CHECK(eval("$('b').dispatchEvent(new Event('click', {bubbles: true})); $('no').click(); location.hash") == "" && !b.has_pending_navigation());
+    CHECK(eval("$('js').click(); order += 'script '; order") == "script "); // not inside the script
+    b.tick_frame(true, 0.016f);
+    CHECK(eval("order") == "script js");
+    CHECK(eval("var n = document.createElement('a'); n.href = '/new?1'; n.click(); 1") == "1" && b.has_pending_navigation());
+
+#ifndef BRWSR_KRNL
+    PageServer server("<p>loaded</p>");
+    const std::string to = "http://127.0.0.1:" + server.port + "/";
+    for (const char* sandbox : {"", "sandbox=allow-scripts", "sandbox='allow-scripts allow-popups'", "sandbox='allow-scripts allow-top-navigation'"}) {
+        for (const char* target : {"", "_top", "_blank"}) {
+            Browser f(400, 300, true);
+            f.load_html("<html><body><iframe id=f " + std::string(sandbox) + " srcdoc=\"<a id=l target='" + target + "' href='" + to +
+                        "'>x</a><script>document.getElementById('l').click()</script>\"></iframe></body></html>", Url::parse(to + "page"));
+            for (int i = 0; i < 4; ++i) { f.tick_frame(true, 0.016f); f.update(); }
+            const std::string_view t = target;
+            const auto frames = f.document()->get_elements_by_tag("iframe");
+            const bool left = f.current_url().str() == to;
+            const Node* text = frames.empty() ? nullptr : frames[0]->iframe_doc->body();
+            CHECK(left == (t == "_top" && (!*sandbox || std::string_view(sandbox).find("top") != std::string_view::npos)));
+            CHECK((text && text->text_content().find("loaded") != std::string::npos) == t.empty());
+            CHECK(f.tabs().size() <= 1); // a new tab needs the user
+        }
+    }
+#endif
+}
+
 // A load that stops at any of its cancel points leaves a browser that can go on.
 void test_cancelled_load() {
     const Url u = Url::parse("http://127.0.0.1:1/");
@@ -1482,6 +1528,7 @@ void run_life_tests() {
     test_fragment_navigation();
     test_frame_fragment_navigation();
     test_history_traversal();
+    test_script_clicks_follow_links();
     test_cancelled_load();
     test_handlers_destroy_target();
     test_hover_path_survives_handlers();

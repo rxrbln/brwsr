@@ -363,6 +363,8 @@ private:
     // Differs from the page's address in the fragment at most
     bool same_document(const Url& u) const;
     void go_to_fragment(const Url& u, bool replace);
+    void follow_link(NodeRef link, bool by_script);
+    std::vector<NodeRef> _script_links; // javascript: links that scripts clicked
     void document_url_changed(std::string_view url, bool replace, bool fragment, uint32_t state_key);
     void traverse_history(int delta, bool from_page);
     bool in_history(int64_t index) const { return index >= 0 && index < static_cast<int64_t>(_history.size()); }

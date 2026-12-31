@@ -1370,6 +1370,7 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
         if (!allowed) return log_console("[security] Blocked change of the page's address by a frame");
         document_url_changed(url, replace, fragment, state_key);
     });
+    _js.set_link_handler([this](Node* link) { follow_link(link, true); });
     _js.set_history_handlers({[this](int delta) {
         if (!script_may_navigate_page()) return log_console("[security] Blocked navigation of the page by a frame");
         if (_pending_nav.kind != PendingNavigation::Kind::Traverse) {
@@ -4295,6 +4296,8 @@ bool Browser::tick_frame(bool allow_idle_prerender, float dt_sec) {
     }
     _js.tick_timers(static_cast<double>(dt) * 1000.0, _headless ? 0 : 16, false);
     _js.run_animation_frame();
+    for (const NodeRef& link : std::exchange(_script_links, {}))
+        if (link && _doc) execute_javascript_url(link->attr("href"), link);
     if (has_any_pending_navigation()) {
         flush_pending_navigation();
         return true;
@@ -7303,6 +7306,34 @@ Node* Browser::hit_test_page(float dx, float dy) {
     return inner && inner->connected ? const_cast<Node*>(inner) : hit;
 }
 
+void Browser::follow_link(NodeRef link, bool by_script) {
+    if (!link || !_doc) return;
+    const std::string_view raw_href = link->attr("href");
+    if (is_javascript_url(raw_href)) {
+        if (by_script) _script_links.push_back(link); // not inside the script that runs
+        else execute_javascript_url(raw_href, link);
+        return;
+    }
+    PendingNavigation nav;
+    nav.kind = PendingNavigation::Kind::Get;
+    nav.url = Url::resolve(document_base(*link), raw_href);
+    nav.fragment = raw_href.find('#') != std::string_view::npos;
+    if (!nav.url.valid) return;
+    const Node* frame = containing_frame(link->owner_doc);
+    if (link->has_attr("download")) {
+        // A frame needs the user for it
+        if (frame && (!frame_allows(frame, "allow-downloads") || !_user_activation))
+            return log_console("[security] Blocked download of a frame: " + nav.url.str());
+        const Url& client = client_url(node_document_id(*link));
+        if (is_url_allowed_from(client, nav.url)) start_download(nav.url, link->attr("download"), navigation_policy(client));
+        return;
+    }
+    Node* to = nullptr;
+    if (!_user_activation && choose_navigable(*link, navigation_target(*link), to) == Navigable::NewTab)
+        return log_console("[security] Blocked new tab of a frame: " + nav.url.str());
+    start_navigation(std::move(nav), *link, navigation_target(*link));
+}
+
 void Browser::activate_element(NodeRef hit, const InputEvent& ev, float dx, float dy) {
     if (!hit || !_doc) return;
     struct Activation {
@@ -7454,24 +7485,7 @@ void Browser::activate_element(NodeRef hit, const InputEvent& ev, float dx, floa
         }
 
         if (cur->tag == "a" && cur->has_attr("href")) {
-            std::string_view raw_href = cur->attr("href");
-            if (is_javascript_url(raw_href)) {
-                execute_javascript_url(raw_href, cur);
-                return;
-            }
-            Url next = Url::resolve(document_base(*cur), raw_href);
-            if (next.valid) {
-                if (cur->has_attr("download")) {
-                    const Url& client = client_url(node_document_id(*cur));
-                    if (is_url_allowed_from(client, next)) start_download(next, cur->attr("download"), navigation_policy(client));
-                    return;
-                }
-                PendingNavigation nav;
-                nav.kind = PendingNavigation::Kind::Get;
-                nav.url = std::move(next);
-                nav.fragment = raw_href.find('#') != std::string_view::npos;
-                start_navigation(std::move(nav), *cur, navigation_target(*cur));
-            }
+            follow_link(cur, false);
             return;
         }
     }
@@ -9221,7 +9235,7 @@ bool Browser::save_downloaded_bytes(std::string_view url_str, std::string_view s
 }
 
 bool Browser::has_active_work() const {
-    if (needs_redraw() || has_any_pending_navigation() || _pending_interactive_iframes) return true;
+    if (needs_redraw() || has_any_pending_navigation() || !_script_links.empty() || _pending_interactive_iframes) return true;
     if (_has_active_animations || !_active_transitions.empty() || _has_animated_images) return true;
     if (!_pending_async_images.empty() || !_pending_async_fonts.empty() ||
         !_pending_async_scripts.empty() || !_pending_async_media.empty() ||

@@ -94,6 +94,7 @@ public:
     using NavigateHandler = std::function<void(std::string_view url, bool replace, bool reload)>;
     // The page changed its address without a load; `fragment`: it went to a place in the page
     using UrlHandler = std::function<void(std::string_view url, bool replace, bool fragment, uint32_t state_key)>;
+    using LinkHandler = std::function<void(Node* link)>; // a script clicked it
     struct HistoryHandlers {
         std::function<void(int delta)> go; // later, not in the call
         std::function<int()> length;
@@ -135,6 +136,7 @@ public:
     void set_navigate_handler(NavigateHandler fn);
     void set_url_handler(UrlHandler fn);
     void set_history_handlers(HistoryHandlers fns);
+    void set_link_handler(LinkHandler fn);
     // The address becomes that of another entry of this document. Sends popstate and hashchange;
     // false if the page restores its scroll position itself
     bool traverse_history(std::string_view url, uint32_t state_key);

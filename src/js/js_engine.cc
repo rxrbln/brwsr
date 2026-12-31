@@ -230,6 +230,7 @@ struct DomBridge {
     JsEngine::SubmitHandler* submit_handler = nullptr;
     JsEngine::NavigateHandler* navigate_handler = nullptr;
     JsEngine::UrlHandler* url_handler = nullptr;
+    JsEngine::LinkHandler* link_handler = nullptr;
     JsEngine::HistoryHandlers* history = nullptr;
     JsEngine::MediaOpHandler* media_op_handler = nullptr;
     JsEngine::MediaAppendHandler* media_append_handler = nullptr;
@@ -18010,8 +18011,20 @@ void install_native_dom_prototypes(DomBridge* b, JSObject* node_proto, JSObject*
     }, "removeEventListener"));
 
     rt->setObjProp(node_proto, rt->internProp("dispatchEvent"), make_native_fn(rt, [](JSRuntime* r, JSVal th, const JSVal* a, u32 argc) -> JSVal {
-        Node* n = unwrap_node(r, th);
-        return n ? dispatch_js_event(r, n->id, a, argc) : JS_FALSE;
+        const NodeRef n = unwrap_node(r, th);
+        if (!n) return JS_FALSE;
+        const JSVal unprevented = dispatch_js_event(r, n->id, a, argc);
+        // A click follows the link it is on, also one that a script made
+        auto* br = get_bridge(r);
+        if (!isTruthy(unprevented) || !br || br->detached || !br->link_handler || !*br->link_handler) return unprevented;
+        JSObject* ev = asPtr<JSObject>(a[0]);
+        if (r->toString(r->getObjProp(ev, r->internProp("type"))) != "click" || r->getObjProp(ev, r->internProp("button")) == JS_UNDEF) return unprevented;
+        for (Node* cur = n; cur; cur = cur->parent) {
+            if (!cur->is_element() || (cur->tag != "a" && cur->tag != "area") || !cur->has_attr("href")) continue;
+            (*br->link_handler)(cur);
+            break;
+        }
+        return unprevented;
     }, "dispatchEvent"));
 }
 
@@ -22390,6 +22403,7 @@ struct JsEngine::Impl {
     JsEngine::SubmitHandler submit_handler;
     JsEngine::NavigateHandler navigate_handler;
     JsEngine::UrlHandler url_handler;
+    JsEngine::LinkHandler link_handler;
     JsEngine::HistoryHandlers history;
     JsEngine::MediaOpHandler media_op_handler;
     JsEngine::MediaAppendHandler media_append_handler;
@@ -22714,6 +22728,11 @@ void JsEngine::set_submit_handler(SubmitHandler fn) {
     if (_impl->active) _impl->active->bridge.submit_handler = &_impl->submit_handler;
 }
 
+void JsEngine::set_link_handler(LinkHandler fn) {
+    _impl->link_handler = std::move(fn);
+    if (_impl->active) _impl->active->bridge.link_handler = &_impl->link_handler;
+}
+
 void JsEngine::set_history_handlers(HistoryHandlers fns) {
     _impl->history = std::move(fns);
     if (_impl->active) _impl->active->bridge.history = &_impl->history;
@@ -22875,6 +22894,7 @@ void JsEngine::attach(Document* doc, const std::string& url, int vw, int vh,
     st->bridge.submit_handler = &_impl->submit_handler;
     st->bridge.navigate_handler = &_impl->navigate_handler;
     st->bridge.url_handler = &_impl->url_handler;
+    st->bridge.link_handler = &_impl->link_handler;
     st->bridge.history = &_impl->history;
     st->bridge.media_op_handler = &_impl->media_op_handler;
     st->bridge.media_append_handler = &_impl->media_append_handler;
@@ -24330,6 +24350,7 @@ void JsEngine::set_submit_handler(SubmitHandler) {}
 void JsEngine::set_navigate_handler(NavigateHandler) {}
 void JsEngine::set_url_handler(UrlHandler) {}
 void JsEngine::set_history_handlers(HistoryHandlers) {}
+void JsEngine::set_link_handler(LinkHandler) {}
 bool JsEngine::traverse_history(std::string_view, uint32_t) { return true; }
 void JsEngine::set_media_op_handler(MediaOpHandler) {}
 void JsEngine::set_media_append_handler(MediaAppendHandler) {}
