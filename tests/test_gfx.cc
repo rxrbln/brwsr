@@ -16,6 +16,7 @@
 #include "gfx/image_sampler.h"
 #include "gfx/paint.h"
 #include "gfx/layer_ops.h"
+#include "gfx/pixel_ops.h"
 #include "gfx/paint_damage.h"
 #include "gfx/svg.h"
 #include "gfx/sw_raster.h"
@@ -4128,7 +4129,7 @@ void test_image_sampler_rows() {
         sampler.row(u, v, du, dv, n, out.data());
         int64_t uf = std::llround((u - 0.5) * 65536.0), vf = std::llround((v - 0.5) * 65536.0);
         const int64_t duf = std::llround(du * 65536.0), dvf = std::llround(dv * 65536.0);
-        if (duf == 65536 && dvf == 0 && ((uf | vf) & 0xFFFF) == 0) continue; // the copy path
+        if (duf == 65536 && dvf == 0 && ((uf | vf) & 0xFFFF) == 0) continue; // the copy path, below
         for (int i = 0; i < n; ++i, uf += duf, vf += dvf) {
             const int64_t ix = uf >> 16, iy = vf >> 16;
             const uint32_t wx1 = static_cast<uint32_t>((uf & 0xFFFF) + 128) >> 8, wx0 = 256u - wx1;
@@ -4153,6 +4154,26 @@ void test_image_sampler_rows() {
         }
     }
     CHECK(checked > 5000 && wrong == 0);
+    // Whole texels one to one are copied, premultiplied if needed.
+    for (int round = 0; round < 64; ++round) {
+        const int w = 1 + static_cast<int>(next() % 50), y = static_cast<int>(next() % 3);
+        const bool premul = round & 1;
+        std::vector<uint8_t> img(static_cast<size_t>(w) * 3 * 4u);
+        for (size_t i = 0; i < img.size(); ++i) img[i] = static_cast<uint8_t>(round & 2 && i % 4 == 3 ? 255u : next());
+        if (premul) for (size_t i = 0; i < img.size(); i += 4) premultiply_px(&img[i], &img[i]);
+        ImageSampler sampler(img.data(), w, 3, premul);
+        const int x = static_cast<int>(next() % w), n = w - x;
+        std::vector<uint8_t> out(static_cast<size_t>(n) * 4u), want(out.size());
+        const uint8_t* src = img.data() + (static_cast<size_t>(y) * w + x) * 4u;
+        uint32_t all = 255u;
+        for (int i = 0; i < n; ++i) {
+            if (premul) std::memcpy(&want[i * 4], src + i * 4, 4);
+            else premultiply_px(src + i * 4, &want[i * 4]);
+            all &= want[i * 4 + 3];
+        }
+        const bool opaque = sampler.row(x + 0.5, y + 0.5, 1.0, 0.0, n, out.data());
+        CHECK(out == want && opaque == (all == 255u));
+    }
     // The kernel itself, against its scalar reference, for all weights and random texels.
     wrong = 0;
     for (uint32_t wx1 = 0; wx1 <= 256; ++wx1) {

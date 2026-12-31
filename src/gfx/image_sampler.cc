@@ -258,6 +258,11 @@ bool ImageSampler::row(double u, double v, double du, double dv, int n, uint8_t*
         const int64_t ix = uf >> 16, iy = vf >> 16;
         if (exact && ix >= _x0 && ix + n <= _x1 && iy >= _y0 && iy < _y1) {
             const uint8_t* s = texel(static_cast<int>(ix), static_cast<int>(iy));
+            if (_premul) {
+                std::memcpy(out, s, static_cast<size_t>(n) * 4u);
+                for (; i < n; ++i) all_a &= out[i * 4 + 3];
+                return all_a == 255u;
+            }
             for (; i < n; ++i, s += 4, out += 4) store(s, out);
             return all_a == 255u;
         }
