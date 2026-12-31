@@ -963,6 +963,37 @@ void test_frame_messages() {
 }
 
 // Frames end in the middle of something, and one that never ends does not keep the others from running
+// Text may be dragged from one origin to another: the target sees the types on the way and the values when it is dropped
+void test_frame_drag() {
+    const std::string side = "<body style='margin:0'><div id=from draggable=true style='width:80px;height:30px'>f</div><div id=to style='width:80px;height:30px'>t</div><script>var log = [];"
+                             "const from = document.getElementById('from'), to = document.getElementById('to');"
+                             "from.ondragstart = e => { e.dataTransfer.effectAllowed = 'copyMove'; e.dataTransfer.setData('text/plain', 'secret'); }; from.ondragend = e => log.push('end ' + e.dataTransfer.dropEffect);"
+                             "to.ondragover = e => { e.preventDefault(); const d = e.dataTransfer; log.push('over ' + d.types + ' [' + d.getData('text/plain') + '] ' + d.effectAllowed); d.setData('text/plain', 'changed'); d.dropEffect = 'copy'; };"
+                             "to.ondrop = e => log.push('drop ' + e.dataTransfer.getData('text/plain'));</script>";
+    Framed p(Framed::box("x", "sandbox=allow-scripts style='display:block;border:0;width:300px;height:100px'", side) + side);
+    p.browser.update();
+    const auto drag = [&](int from_y, int to_y) {
+        const std::pair<brwsr::EventType, int> steps[] = {{brwsr::EventType::MouseDown, from_y}, {brwsr::EventType::MouseMove, from_y + 8},
+                                                          {brwsr::EventType::MouseMove, to_y}, {brwsr::EventType::MouseUp, to_y}};
+        for (const auto& [type, y] : steps) {
+            brwsr::InputEvent ev{};
+            ev.type = type;
+            ev.x = 20;
+            ev.y = y;
+            ev.buttons_mask = type == brwsr::EventType::MouseUp ? 0 : 1;
+            p.browser.handle_event(ev);
+        }
+    };
+    const std::string target = "over text/plain [] copyMove|drop secret";
+    drag(110, 45); // from the page into the frame
+    CHECK(p.expect(p.eval("log.splice(0).join('|')"), "end copy"));
+    CHECK(p.expect(p.in_frame("x", "return log.splice(0).join('|')"), target));
+    drag(10, 145); // and back
+    CHECK(p.expect(p.eval("log.splice(0).join('|')"), target));
+    CHECK(p.expect(p.in_frame("x", "return log.splice(0).join('|')"), "end copy"));
+    CHECK(p.browser.js_engine().runtimes_are_separate());
+}
+
 void test_frame_lifetime() {
     const std::string busy = "<script>setInterval(() => parent.postMessage('tick', '*'), 1); const c = new MessageChannel(); parent.postMessage('port', '*', [c.port2]); c.port1.onmessage = () => {}; "
                              "requestAnimationFrame(function f() { requestAnimationFrame(f); }); new Promise(() => {}); document.body.onclick = () => {};</script><p>x</p>";
@@ -1012,5 +1043,6 @@ void run_frame_tests() {
     test_frame_reach();
     test_frame_window_proxy();
     test_frame_messages();
+    test_frame_drag();
     test_frame_lifetime();
 }

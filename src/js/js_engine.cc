@@ -159,6 +159,7 @@ struct DomBridge {
     JSObject*   touch_event_proto = nullptr;
     JSObject*   drag_event_proto = nullptr;
     JSVal       active_data_transfer = JS_NULL;
+    bool        drag_source = false;    // what is dragged comes from a document of this runtime
     bool        host_selection = false; // the user selected something in a document of this runtime
     JSObject*   wheel_event_proto = nullptr;
     JSObject*   touch_proto = nullptr;
@@ -25814,6 +25815,7 @@ void JsEngine::begin_drag_session(const Node* source, std::string_view default_t
             br.active_data_transfer = JS_NULL;
             return false;
         }
+        br.drag_source = true;
         JSVal roots[4] = {JS_NULL, JS_UNDEF, JS_UNDEF, JS_UNDEF};
         GcFrame gf{rt.gcTop, roots, 4};
         rt.gcTop = &gf;
@@ -25840,8 +25842,58 @@ void JsEngine::begin_drag_session(const Node* source, std::string_view default_t
     });
 }
 
+namespace {
+
+// The strings of the DataTransfer: effectAllowed, dropEffect, then type and value of each item. Files do not cross.
+bool drag_read(DomBridge& br, JSRuntime& rt, std::vector<std::string>& out) {
+    JSVal v[2] = {br.active_data_transfer, JS_UNDEF};
+    GcFrame gf{rt.gcTop, v, 2};
+    rt.gcTop = &gf;
+    const JSVal fn = get_hook(&br, &rt, "__brwsr_drag_read");
+    if (isTag(fn, TAG_FUNC) && isTag(v[0], TAG_OBJ)) v[1] = rt.call(fn, rt.globalThisVal, v, 1);
+    if (isTag(v[1], TAG_ARR)) {
+        JSArray* list = asPtr<JSArray>(v[1]);
+        for (u32 i = 0; i < list->len; ++i)
+            if (const JSVal s = rt.arrGetAt(list, i); isTag(s, TAG_STR)) out.emplace_back(strView(asPtr<JSString>(s)));
+    }
+    rt.gcTop = gf.prev;
+    return !out.empty();
+}
+
+// Only a drop shows the values, before that the target sees which types there are
+bool drag_write(DomBridge& br, JSRuntime& rt, const std::vector<std::string>& data, bool readable) {
+    JSVal v[2] = {fromPtr(TAG_ARR, rt.newArray(0)), readable ? JS_TRUE : JS_FALSE};
+    GcFrame gf{rt.gcTop, v, 2};
+    rt.gcTop = &gf;
+    for (const std::string& s : data) {
+        const JSVal text = fromPtr(TAG_STR, rt.newString(s));
+        rt.arrAppend(asPtr<JSArray>(v[0]), text);
+    }
+    const JSVal fn = get_hook(&br, &rt, "__brwsr_drag_write");
+    br.active_data_transfer = isTag(fn, TAG_FUNC) && data.size() > 1 ? rt.call(fn, rt.globalThisVal, v, 2) : JS_NULL;
+    rt.gcTop = gf.prev;
+    return true;
+}
+
+bool drag_effect(DomBridge& br, JSRuntime& rt, const std::string& effect) {
+    if (!isTag(br.active_data_transfer, TAG_OBJ)) return false;
+    rt.setObjProp(asPtr<JSObject>(br.active_data_transfer), rt.internProp("_dropEffect"), fromPtr(TAG_STR, rt.newString(effect)));
+    return true;
+}
+
+} // namespace
+
 bool JsEngine::dispatch_drag_event(Node* target, std::string_view event_type, const DomPointerEvent& info) {
-    return host_call(_impl->of(target), kHandlerBudgetMs, true, [&](DomBridge& br, JSRuntime& rt) {
+    const auto state = _impl->of(target);
+    std::remove_const_t<decltype(state)> source; // null if the target has the runtime of what is dragged
+    for (const auto& st : _impl->runtimes.all())
+        if (st->bridge.drag_source && st != state) source = st;
+    std::vector<std::string> data;
+    if (source) {
+        host_call(source, kHandlerBudgetMs, false, [&](DomBridge& br, JSRuntime& rt) { return drag_read(br, rt, data); });
+        host_call(state, kHandlerBudgetMs, false, [&](DomBridge& br, JSRuntime& rt) { return drag_write(br, rt, data, event_type == "drop"); });
+    }
+    const bool allowed = host_call(state, kHandlerBudgetMs, true, [&](DomBridge& br, JSRuntime& rt) {
         const bool cancelable = !(event_type == "dragleave" || event_type == "dragend");
         JSObject* proto = br.drag_event_proto ? br.drag_event_proto
                         : (br.mouse_event_proto ? br.mouse_event_proto
@@ -25880,14 +25932,24 @@ bool JsEngine::dispatch_drag_event(Node* target, std::string_view event_type, co
 
         uint32_t start_nid = target ? target->id : kDocNodeId;
         dispatch_event_internal(&br, start_nid, ev_root, true);
-        bool allowed = !isTruthy(rt.getObjProp(ev, br.pid_ev_defaultPrevented));
+        const bool go_on = !isTruthy(rt.getObjProp(ev, br.pid_ev_defaultPrevented));
         rt.gcTop = gf.prev;
-        return allowed;
+        return go_on;
     });
+    if (source && state) {
+        data.clear();
+        host_call(state, kHandlerBudgetMs, false, [&](DomBridge& br, JSRuntime& rt) { return drag_read(br, rt, data); });
+        host_call(source, kHandlerBudgetMs, false, [&](DomBridge& br, JSRuntime& rt) { return data.size() > 1 && drag_effect(br, rt, data[1]); });
+        state->bridge.active_data_transfer = JS_NULL;
+    }
+    return allowed;
 }
 
 void JsEngine::end_drag_session() {
-    for (const auto& state : _impl->runtimes.all()) state->bridge.active_data_transfer = JS_NULL;
+    for (const auto& state : _impl->runtimes.all()) {
+        state->bridge.active_data_transfer = JS_NULL;
+        state->bridge.drag_source = false;
+    }
 }
 
 void JsEngine::sync_visual_viewport(float offset_x, float offset_y, float page_x, float page_y,

@@ -116,6 +116,20 @@ R"JS(
     _fireWindow(new G.Event('resize'));
   };
 
+  // What is dragged from one runtime to another
+  _H.__brwsr_drag_read = function(dt) {
+    const out = [dt._effectAllowed, dt._dropEffect];
+    for (const [type, value] of dt._dataMap) out.push(type, String(value));
+    return out;
+  };
+  _H.__brwsr_drag_write = function(data, readable) {
+    const dt = new DataTransfer();
+    dt._effectAllowed = data[0];
+    dt._dropEffect = data[1];
+    for (let i = 2; i < data.length; i += 2) dt.setData(data[i], readable ? data[i + 1] : '');
+    return dt;
+  };
+
   // --- Messages between runtimes ---
   function _wantedOrigin(target) {
     if (target === '*') return target;
