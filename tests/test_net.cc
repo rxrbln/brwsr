@@ -1507,10 +1507,13 @@ void test_node_identity_after_gc() {
         return html(R"JS(<script>
 const text = Object.getOwnPropertyDescriptor(Node.prototype, 'textContent').get, refs = [], plain = [];
 const is = o => { try { return text.call(o) === 'node'; } catch (_) { return false; } };
+// The parent keeps these nodes, but nobody keeps their wrappers
+const home = document.createElement('div');
 let live = document.createElement('p'), round = 0, wrong = 0; live.textContent = 'node';
 const step = () => {
   for (let i = 0; i < 5000; ++i) {
     const e = document.createElement('i'); e.textContent = 'node'; e.style.color = 'red'; e.classList.add('x'); e.dataset.k = 'v';
+    home.appendChild(e);
     if (i % 50 === 0) refs.push(new WeakRef(e));
   }
   for (let i = 0; i < 60000; ++i) ({ a: [i], b: {} });
@@ -1518,7 +1521,8 @@ const step = () => {
   if (++round < 12) return setTimeout(step, 1);
   for (const o of plain) if (is(o)) ++wrong;
   console.log('collected ' + (refs.filter(r => !r.deref()).length > 0));
-  console.log('wrong ' + wrong + ' live ' + is(live)); console.log('finished');
+  console.log('wrong ' + wrong + ' live ' + is(live)); console.log('nodes ' + (home.childNodes.length === 60000 && is(home.lastChild)));
+  console.log('finished');
 };
 step();
 </script>)JS");
@@ -1527,7 +1531,7 @@ step();
     if (!b.js_engine().available()) return;
     CHECK(b.navigate(srv.url("/page")));
     const std::string got = console_until(b, "\nfinished\n");
-    for (const char* line : {"collected true", "wrong 0 live true", "finished"}) CHECK(line_in(got, line));
+    for (const char* line : {"collected true", "wrong 0 live true", "nodes true", "finished"}) CHECK(line_in(got, line));
 }
 
 volatile std::sig_atomic_t g_sigpipes = 0;
