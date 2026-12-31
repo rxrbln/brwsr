@@ -101,6 +101,34 @@ void test_raw_text_markup() {
     CHECK(b.js_engine().eval("window.ran", &res) && res == "true");
 }
 
+// An inline script that a script inserts has run when the insertion returns
+void test_immediate_scripts() {
+    brwsr::Browser b(400, 300, true);
+    CHECK(b.load_html("<body><iframe id=f srcdoc='<p>x'></iframe><script id=outer>var log = [], S = (t) => { const s = document.createElement('script'); s.textContent = t; return s; };"
+                      "addEventListener('error', e => { log.push('error ' + e.message.replace(/^Uncaught /, '')); e.preventDefault(); });"
+                      "document.body.appendChild(S('log.push(1)')); log.push('a');"
+                      "document.head.insertBefore(S('log.push(2, document.currentScript.parentNode.localName)'), null).remove(); log.push(document.currentScript.id);"
+                      "Promise.resolve().then(() => log.push('job')); document.body.append(S('Promise.resolve().then(() => log.push(\"inner job\"))'), S('log.push(3)'), S('log.push(4)')); log.push('b');"
+                      "const e = document.createElement('script'); document.body.append(e); e.textContent = 'log.push(5)'; e.textContent = 'log.push(\"again\")';"
+                      "const h = document.createElement('script'); document.body.append(h); h.innerHTML = 'if (1 < 2) log.push(6)';"
+                      "document.body.append(S('throw new Error(\"x\")')); log.push('c');"
+                      "const d = document.createElement('div'); d.append(S('log.push(7)')); log.push('d'); document.body.replaceChild(d, h); log.push('e');"
+                      "document.body.append(S('document.body.append(S(\"log.push(8)\")); log.push(9)'));"
+                      "</script></body>", brwsr::Url::parse("https://example.com/")));
+    std::string res;
+    CHECK(b.js_engine().eval("log.join()", &res));
+    const std::string want = "1,a,2,head,outer,3,4,b,5,6,c,d,7,e,8,9,job,inner job";
+    if (res != want) std::fprintf(stderr, "  got:  %s\n  want: %s\n", res.c_str(), want.c_str());
+    CHECK(res == want);
+    for (int i = 0; i < 20; ++i) b.tick_frame(false, 1.0f / 60.0f);
+    CHECK(b.js_engine().eval("log = []; { const w = f.contentWindow, s = w.document.createElement('script'); s.textContent = 'parent.log.push(document !== parent.document)'; w.document.body.append(s); } log.join()", &res) && res == "true");
+
+    brwsr::Browser c(400, 300, true);
+    CHECK(c.load_html("<meta http-equiv=Content-Security-Policy content=\"script-src 'nonce-n'\"><body><script nonce=n>var log = []; for (const n of ['', 'n']) { const s = document.createElement('script'); s.nonce = n;"
+                      "s.textContent = 'log.push(1)'; document.body.append(s); log.push(n + '.'); }</script></body>", brwsr::Url::parse("https://example.com/")));
+    CHECK(c.js_engine().eval("log.join()", &res) && res == ".,1,n.");
+}
+
 } // namespace
 
 void run_web_api_tests() {
@@ -108,4 +136,5 @@ void run_web_api_tests() {
     test_console();
     test_timer_arguments();
     test_raw_text_markup();
+    test_immediate_scripts();
 }

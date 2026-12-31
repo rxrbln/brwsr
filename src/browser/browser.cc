@@ -1515,6 +1515,7 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
             if (!u.valid) u = _current_url;
             _http.set_cookie_from_js(u, cookie);
         });
+    _js.set_inline_script_runner([this](Node* script) { return run_inline_script(script); });
     _js.set_focus_handler([this](Node* target) {
         focus_node(target);
     });
@@ -4023,6 +4024,43 @@ bool Browser::drain_async_fetches() {
     }
 
     return any_new || any_font_loaded || any_media_loaded || any_script_ran || any_download_done;
+}
+
+// One that a script inserted, while that script goes on. False if no window shows its document
+bool Browser::run_inline_script(Node* script) {
+    if (!_doc) return false;
+    Node* frame = nullptr;
+    const IframeState* shown = nullptr;
+    if (script->owner_doc != _doc.get()) {
+        for (const auto& [id, state] : _iframes) {
+            Node* n = _doc->find_by_node_id(id);
+            if (n && n->iframe_doc.get() == script->owner_doc) { frame = n; shown = &state; break; }
+        }
+        if (!frame || !frame->iframe_doc->sandbox.allows("allow-scripts")) return false;
+    }
+    const std::string code = script->text_content();
+    if (trim_view(code).empty()) return true;
+    if ((!shown || shown->page_csp) && _csp.active() &&
+        !_csp.allows_inline("script-src-elem", _current_url.origin(), _js.element_nonce(*script), code)) {
+        log_console("[security] Blocked inline <script> by CSP script-src");
+        return true;
+    }
+    std::string err;
+    bool ok;
+    if (frame) {
+        const std::string url = shown->url.str(); // the script can remove the frame
+        ok = _js.eval_in_iframe(frame, code, url, &err);
+    } else {
+        const NodeRef around = _js.current_script();
+        _js.set_current_script(script);
+        ok = _js.eval(code, nullptr, &err, "<inline>");
+        _js.set_current_script(around);
+    }
+    if (!ok && !err.empty()) {
+        std::fprintf(stderr, "%s <inline>: %s\n", frame ? "[js-iframe]" : "[js]", err.c_str());
+        log_console("[error] <inline>: " + err);
+    }
+    return true;
 }
 
 void Browser::run_scripts(Node* root) {

@@ -451,6 +451,8 @@ struct FrameWindow {
 struct EngineState {
     std::deque<std::string> console;
     uint32_t console_groups = 0; // the open console.group()s
+    std::function<bool(Node*)> inline_script_runner;
+    NodeRef current_script;
     DomBridge* running = nullptr; // whose scripts run now
     DomBridge* page = nullptr;    // null between the pages
     double task_limit_ms = 60000.0;
@@ -1528,12 +1530,12 @@ const ChildList& markup_children(const Node* n) {
     return is_real_element(n) && n->tag == "template" && n->template_content ? n->template_content->children : n->children;
 }
 
-void serialize_html_node(const Node* start, std::string& out, bool start_raw = false) {
-    struct Item { const Node* n; bool raw; bool close; };
 bool has_raw_text(const Node* n) {
     return n->tag == "script" || n->tag == "style" || n->tag == "xmp" || n->tag == "iframe" || n->tag == "noembed" || n->tag == "noframes";
 }
 
+void serialize_html_node(const Node* start, std::string& out, bool start_raw = false) {
+    struct Item { const Node* n; bool raw; bool close; };
     std::vector<Item> work{{start, start_raw, false}};
     while (!work.empty()) {
         auto [n, raw_text, close] = work.back();
@@ -1935,6 +1937,23 @@ bool insert_node_notify(DomBridge* br, Node* parent, Node* child, Node* ref, Nod
     from.queue();
     to.queue();
     return true;
+}
+
+// HTML 4.12.1.1: an inline classic script that a script inserts runs before the insertion returns.
+// Anything can have happened to the nodes afterwards.
+void run_inserted_scripts(DomBridge* br, uint32_t near_id) {
+    const Node* near = br->engine->inline_script_runner ? find_node(br, near_id) : nullptr;
+    auto* doc = near ? static_cast<Document*>(near->owner_doc) : nullptr;
+    if (!doc || doc->inserted_scripts.empty()) return;
+    std::vector<Document::InsertedScript> now, later;
+    for (auto& s : doc->inserted_scripts)
+        (!s.has_src && !s.is_module && s.node && !s.node->parser_inserted ? now : later).push_back(std::move(s));
+    doc->inserted_scripts = std::move(later);
+    for (auto& s : now) {
+        Node* n = s.node;
+        if (!n || n->owner_doc != doc || br->engine->inline_script_runner(n)) continue;
+        if (Node* left = s.node; left && left->owner_doc == doc) doc->inserted_scripts.push_back(std::move(s));
+    }
 }
 
 void mark_inline_style_dirty(DomBridge* b, Node* n, std::string_view prop,
@@ -5951,6 +5970,11 @@ constexpr const char* kWebApiPrelude = R"JS(
   Element.prototype.insertAdjacentText = function(pos, text) {
     this.insertAdjacentElement(pos, G.document.createTextNode(String(text)));
   };
+  // An element like the context, as far as the parser asks for it
+  const _contextLike = (ctx) => {
+    const name = ctx && /^(?:script|style|textarea|title|xmp|iframe|noembed|noframes)$/.test(ctx.localName) ? ctx.localName : 'div';
+    return _rawCreateElement ? _rawCreateElement.call(_mainDoc, name) : G.document.createElement(name);
+  };
   Element.prototype.insertAdjacentHTML = function(pos, html) {
     const tmp = _contextLike(/^(?:afterbegin|beforeend)$/i.test(pos) ? this : this.parentNode);
     _setRawInnerHtml(tmp, String(html));
@@ -5970,11 +5994,6 @@ constexpr const char* kWebApiPrelude = R"JS(
   Element.prototype.getClientRects = function() { return [this.getBoundingClientRect()]; };
   Element.prototype.scroll = function() {};
   Element.prototype.scrollTo = function() {};
-  // An element like the context, as far as the parser asks for it
-  const _contextLike = (ctx) => {
-    const name = ctx && /^(?:script|style|textarea|title|xmp|iframe|noembed|noframes)$/.test(ctx.localName) ? ctx.localName : 'div';
-    return _rawCreateElement ? _rawCreateElement.call(_mainDoc, name) : G.document.createElement(name);
-  };
   Element.prototype.scrollBy = function() {};
   Element.prototype.scrollIntoView = function() {};
   Element.prototype.setAttributeNS = function(_ns, name, value) {
@@ -17741,6 +17760,7 @@ void install_native_dom_prototypes(DomBridge* b, JSObject* node_proto, JSObject*
                 change_character_data(br, n, std::move(text));
             else
                 replace_children_with_text(br, n, text);
+            run_inserted_scripts(br, nid);
             return JS_UNDEF;
         });
 
@@ -17761,6 +17781,7 @@ void install_native_dom_prototypes(DomBridge* b, JSObject* node_proto, JSObject*
                 change_character_data(br, n, std::move(text));
             else
                 replace_children_with_text(br, n, text);
+            run_inserted_scripts(br, nid);
             return JS_UNDEF;
         });
 
@@ -17815,6 +17836,7 @@ void install_native_dom_prototypes(DomBridge* b, JSObject* node_proto, JSObject*
             }
             if (host_sr_id) notify_slot_change_by_id(br, r, host_sr_id);
             if (slot_after) notify_slot_change_by_id(br, r, enc_sr_id);
+            run_inserted_scripts(br, host_nid);
             return JS_UNDEF;
         });
 
@@ -18380,6 +18402,7 @@ void install_native_dom_prototypes(DomBridge* b, JSObject* node_proto, JSObject*
             }
         }
         r->gcTop = gf_ret.prev;
+        run_inserted_scripts(br, parent_id);
         return ret;
     }, "appendChild"));
 
@@ -18435,6 +18458,7 @@ void install_native_dom_prototypes(DomBridge* b, JSObject* node_proto, JSObject*
             }
         }
         r->gcTop = gf_ret.prev;
+        run_inserted_scripts(br, parent_id);
         return ret;
     }, "insertBefore"));
 
@@ -18519,6 +18543,7 @@ void install_native_dom_prototypes(DomBridge* b, JSObject* node_proto, JSObject*
             }
         }
         r->gcTop = gf_ret.prev;
+        run_inserted_scripts(br, parent_id);
         return roots[0];
     }, "replaceChild"));
 
@@ -24888,7 +24913,7 @@ bool JsEngine::Impl::eval(const std::shared_ptr<RuntimeState> state, std::string
 #endif
         deadline.start(exec_budget_ms);
         res = rt_ptr->runFunc(cl, rt_ptr->globalThisVal, nullptr, 0);
-        if (!state->bridge.detached) {
+        if (!state->bridge.detached && rt_ptr->callDepth == 0) { // else the script around this one goes on
             deadline.start(5000.0);
             rt_ptr->drainMicrotasks();
         }
@@ -25239,7 +25264,7 @@ bool JsEngine::eval_in_iframe(Node* iframe, std::string_view code, std::string_v
         if (isTag(fn_val, TAG_FUNC)) {
             rt.call(fn_val, iwin, arg_vals.data(), static_cast<u32>(arg_vals.size()));
         }
-        rt.drainMicrotasks();
+        if (rt.callDepth == 0) rt.drainMicrotasks();
         set_hook_pid(b, &rt, pid_active_own, saved_roots[0]);
         b->current_iframe_win = prev_iframe_win;
         b->current_iframe_el = prev_iframe_el;
@@ -25910,7 +25935,12 @@ std::string JsEngine::element_nonce(const Node& element) const {
     return r ? nonce_of(r->bridge, element) : std::string(element.attr("nonce"));
 }
 
+void JsEngine::set_inline_script_runner(std::function<bool(Node*)> run) { _impl->state.inline_script_runner = std::move(run); }
+
+Node* JsEngine::current_script() const { return _impl->state.current_script; }
+
 void JsEngine::set_current_script(Node* script_node) {
+    _impl->state.current_script = script_node;
     host_call(_impl->of(script_node), 3000.0, false, [&](DomBridge& br, JSRuntime& rt) {
         if (br.doc_obj) rt.setObjProp(br.doc_obj, rt.internProp("_currentScript"), script_node ? wrap_node(&br, script_node) : JS_NULL);
         return true;
@@ -26758,6 +26788,8 @@ bool JsEngine::dispatch_iframe_window_event(Node*, std::string_view, std::string
 bool JsEngine::scroll_iframe_window(Node*, float) { return false; }
 bool JsEngine::resolve_blob_url(std::string_view, std::string&) { return false; }
 void JsEngine::set_current_script(Node*) {}
+Node* JsEngine::current_script() const { return nullptr; }
+void JsEngine::set_inline_script_runner(std::function<bool(Node*)>) {}
 std::string JsEngine::element_nonce(const Node& element) const { return std::string(element.attr("nonce")); }
 void JsEngine::notify_node_destroyed(const Node*) {}
 bool JsEngine::dispatch_event(Node*, std::string_view, bool* out_dp) { if (out_dp) *out_dp = false; return false; }

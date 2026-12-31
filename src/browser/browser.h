@@ -386,6 +386,7 @@ private:
     void collect_visible_images();
     bool drain_async_fetches();
     void run_scripts(Node* node);
+    bool run_inline_script(Node* script);
     int64_t initial_load_elapsed_ms() const;
     int64_t initial_load_remaining_ms() const;
     void update_page(bool load_page_iframes);
