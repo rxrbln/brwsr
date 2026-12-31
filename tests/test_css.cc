@@ -252,6 +252,16 @@ void test_custom_properties() {
     CHECK(p["emp"].width.is_auto());
     CHECK(p["init"].width.value == 3.0f);
 
+    // Substituted parts stay tokens of their own, with or without a space between them
+    Styled t("p { --x: 0; --y: calc(calc(100px + 1px)*-1); --n: 5; --u: px; --r: 3px; --none:; margin: 1px }"
+             "#a { margin: var(--x)var(--y) } #b { border: var(--r)solid var(--no,)red } #c { width: var(--n)px; height: var(--n)var(--u) }"
+             "#d { margin: var(--r)var(--none)var(--no,)var(--r) calc(var(--n)*1px) } #e { width: var(--n)% }",
+             "<p id=a></p><p id=b></p><p id=c></p><p id=d></p><p id=e></p>");
+    CHECK(t["a"].margin.top.value == 0.0f && t["a"].margin.right.value == -101.0f);
+    CHECK(t["b"].border_top == 3.0f && t["b"].border_left_color == Color::rgb(255, 0, 0));
+    CHECK(t["c"].width.is_auto() && t["c"].height.is_auto() && t["e"].width.is_auto());
+    CHECK(t["d"].margin.top.value == 3.0f && t["d"].margin.right.value == 3.0f && t["d"].margin.bottom.value == 5.0f);
+
     // Cycles and missing references are invalid at computed-value time: the property computes to `unset`
     Styled c("#p { --a: 1px; color: red; --k: 4px } b { color: blue; color: var(--a) }"
              "#c { --a: var(--b, 2px); --b: var(--a, 2px); --s: var(--s, 2px); --k: var(--a, 6px); --dead: var(--a) }"
@@ -274,7 +284,7 @@ void test_expansion_budget() {
     Styled v(css + "} p { color: red; width: 5px } #q { color: blue; color: var(--a9); width: var(--a9, 6px) }",
              "<p id=p>x</p><p id=q>x</p>");
     const CustomPropMap* props = v["q"].custom_props.get();
-    CHECK(props && props->lookup("--a3") && props->lookup("--a3")->size() == 10000);
+    CHECK(props && props->lookup("--a3") && props->lookup("--a3")->size() == 10999); // with the spaces between
     CHECK(props && !props->lookup("--a9"));
     CHECK(v["q"].width.value == 6.0f);
 

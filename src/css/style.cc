@@ -330,7 +330,7 @@ bool parse_length(std::string_view raw, Length& out, float font_px, float root_p
     const size_t u = scan_css_number(s, v);
     if (u == 0) return false;
     v = limit_length(v);
-    std::string_view unit = trim_view(s.substr(u));
+    std::string_view unit = s.substr(u);
     if (unit.empty() || ascii_ieq(unit, "px")) out = {v, 0, Length::Unit::Px};
     else if (unit == "%") out = {v, 0, Length::Unit::Percent};
     else if (ascii_ieq(unit, "em")) out = {v, 0, Length::Unit::Em};
@@ -849,6 +849,17 @@ constexpr size_t kMaxSubstitutedBytes = 2u << 20;
 // Nesting budget for var() inside of var() fallbacks.
 constexpr int kMaxVarFallbackDepth = 64;
 
+// Appends a part of a value. Parts stay tokens of their own: `0` before `calc(1px)`, or `5` before `px`.
+void append_tokens(std::string& out, std::string_view part) {
+    if (part.empty()) return;
+    auto open_end = [](char c) { return is_css_ident_char(c) || c == ')' || c == '%' || c == '"' || c == '\'' || c == '#' || c == '.'; };
+    auto open_start = [](char c) {
+        return is_css_ident_char(c) || c == '(' || c == '%' || c == '"' || c == '\'' || c == '#' || c == '.' || c == '+' || c == '\\';
+    };
+    if (!out.empty() && open_end(out.back()) && open_start(part.front())) out += ' ';
+    out += part;
+}
+
 // Appends `val` with every var() replaced. Custom properties are stored fully resolved, so only fallbacks
 // recurse. Returns false when the declaration is invalid at computed-value time.
 bool substitute_vars(std::string_view val, const CustomPropMap* props, std::string& out, int depth = 0) {
@@ -856,14 +867,14 @@ bool substitute_vars(std::string_view val, const CustomPropMap* props, std::stri
     size_t i = 0;
     VarRef ref;
     while (next_var_ref(val, i, ref)) {
-        out.append(val.substr(i, ref.begin - i));
+        append_tokens(out, val.substr(i, ref.begin - i));
         const std::string* pv = props ? props->lookup(ref.name) : nullptr;
-        if (pv) out += *pv;
+        if (pv) append_tokens(out, *pv);
         else if (!ref.has_fallback || !substitute_vars(ref.fallback, props, out, depth + 1)) return false;
         if (out.size() > kMaxSubstitutedBytes) return false;
         i = ref.end;
     }
-    out.append(val.substr(i));
+    append_tokens(out, val.substr(i));
     return out.size() <= kMaxSubstitutedBytes;
 }
 
