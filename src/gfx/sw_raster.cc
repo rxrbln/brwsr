@@ -842,11 +842,11 @@ private:
         }
     }
 
-    // Whole cells of a reduced copy that cover [a, b]. Their grid starts at the content of the group and
-    // not at the clip, so painting only a part of the group gives the same pixels.
+    // Whole cells of a reduced copy that cover [a, b]. Their grid starts at the origin of the coordinates, so
+    // neither the painted part nor a child that moves the edge of the group changes the pixels elsewhere.
     struct CellSpan { double start, size; };
-    static CellSpan cell_span(double a, double b, double content, int cell) {
-        const double from = std::floor(content);
+    static CellSpan cell_span(double a, double b, double origin, int cell) {
+        const double from = std::floor(origin);
         const double start = from + std::floor((std::floor(a) - from) / cell) * cell;
         return {start, std::max(1.0, std::ceil((std::ceil(b) - start) / cell)) * cell};
     }
@@ -903,8 +903,8 @@ private:
         if (want > room) s *= std::sqrt(room / want);
         const int reduce = static_cast<int>(std::clamp(s / output, 1.0, 1e6));
         const double pad = 2.0 * reduce;
-        const CellSpan sx = cell_span(local.x * s - pad, (local.x + local.w) * s + pad, g.content.x * s, reduce);
-        const CellSpan sy = cell_span(local.y * s - pad, (local.y + local.h) * s + pad, g.content.y * s, reduce);
+        const CellSpan sx = cell_span(local.x * s - pad, (local.x + local.w) * s + pad, 0.0, reduce);
+        const CellSpan sy = cell_span(local.y * s - pad, (local.y + local.h) * s + pad, 0.0, reduce);
         const double ox = sx.start, oy = sy.start, ow = sx.size, oh = sy.size;
         if (!(ow >= 1.0) || !(oh >= 1.0) || ow * oh > room * 2.0 + 4096.0) return false;
 
@@ -958,8 +958,8 @@ private:
         // Keeps the soft edge of the resampled surface outside the visible part.
         if (k < 1.0 || off.reduce > 1) pad += static_cast<int>(std::ceil(2.0 * off.reduce / k));
         area = {area.x0 - pad, area.y0 - pad, area.x1 + pad, area.y1 + pad};
-        const CellSpan sx = cell_span(area.x0 * k, area.x1 * k, content.x0 * k, off.reduce);
-        const CellSpan sy = cell_span(area.y0 * k, area.y1 * k, content.y0 * k, off.reduce);
+        const CellSpan sx = cell_span(area.x0 * k, area.x1 * k, snap_px(sf.shift_x) * k, off.reduce);
+        const CellSpan sy = cell_span(area.y0 * k, area.y1 * k, snap_px(sf.shift_y) * k, off.reduce);
         const double ox = sx.start, oy = sy.start;
         off.w = static_cast<int>(sx.size);
         off.h = static_cast<int>(sy.size);

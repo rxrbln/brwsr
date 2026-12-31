@@ -699,6 +699,32 @@ void test_canvas_size() {
     CHECK(!big.image()->valid());
 }
 
+// A child that moves the edge of a blurred group leaves the pixels out of its reach alone.
+void test_blur_grid() {
+    constexpr int W = 400, H = 100;
+    FontEngine fonts;
+    std::vector<uint8_t> first, now(W * H * 4u);
+    int worst = 0;
+    for (int k = 0; k < 9; ++k) {
+        DisplayList dl;
+        dl.content_height = H;
+        FilterOp blur;
+        blur.kind = FilterOp::Kind::Blur;
+        blur.amount = 20;
+        dl.cmds.push_back(layer_cmd(1.0f, BlendMode::Normal, {blur}));
+        dl.fill_rect({static_cast<float>(10 + k), static_cast<float>(10 + k), 20, 20}, Color::black());
+        dl.fill_rect({300, 30, 41, 37}, Color::black());
+        DisplayList::pop_layer_into(dl.cmds);
+        SoftwareRenderer::render_area(dl, DisplayIndex(dl.cmds), fonts, now.data(), W, {0, 0, W, H}, 0, 0, 1);
+        if (k == 0) first = now;
+        for (int y = 0; y < H; ++y)
+            for (size_t i = (static_cast<size_t>(y) * W + 200u) * 4u; i < static_cast<size_t>(y + 1) * W * 4u; ++i)
+                worst = std::max(worst, std::abs(now[i] - first[i]));
+    }
+    CHECK(first[(50 * W + 320) * 4] < 200);
+    CHECK(worst == 0);
+}
+
 // Shapes and text at half pixels are in the same place, wherever the painted area starts.
 void test_half_pixels() {
     constexpr int W = 200, H = 160;
@@ -1722,6 +1748,7 @@ void run_gfx_tests() {
     test_partial_raster();
     test_damage_size();
     test_half_pixels();
+    test_blur_grid();
     test_shared_layers();
     test_backdrop_chain();
     test_backdrop_band_seam();
