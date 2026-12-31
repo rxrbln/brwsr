@@ -4188,7 +4188,7 @@ bool Browser::can_keep_layout(const Node* n, const ComputedStyle& old_style, con
     // List markers have the color only, vertical text has no background
     const bool background = old_style.background != new_style.background;
     if (new_style.display == Display::ListItem && new_style.list_style != ListStyle::None &&
-        (background || old_style.underline != new_style.underline || old_style.line_through != new_style.line_through)) return false;
+        (!new_style.background.transparent() || new_style.underline || new_style.line_through)) return false;
     if (background && new_style.writing_mode != WritingMode::HorizontalTb) return false;
     if (text && (new_style.before_style || new_style.after_style || n->shadow_root)) return false;
     if (!_layout->find_box(n)) {
@@ -4500,7 +4500,8 @@ bool Browser::show_animated_style(const Node* n, const ComputedStyle& old_style,
     const ComputedStyle& st = _styles.find(n)->second;
     if (can_keep_layout(n, old_style, st, repaint)) return true;
     auto* box = const_cast<LayoutBox*>(_layout->find_box(n));
-    if (!box) return false;
+    const bool marker = st.display == Display::ListItem && st.list_style != ListStyle::None;
+    if (!box || (marker && !color_eq(old_style.background, st.background))) return false;
     box->style.opacity = st.opacity;
     box->style.background = st.background;
     return true;
