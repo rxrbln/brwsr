@@ -739,9 +739,11 @@ constexpr int kMaxConditionDepth = 64;
 
 // Linear-time evaluator of the CSS Conditional Rules L3 / Media Queries L4 grammar:
 // `not X`, `X and X ...` or `X or X ...`, where X is `(condition)`, `(feature)` or `function(...)`.
+// Media Queries L4 §3.1: Unknown is the value of a feature that this browser does not know
+enum class Condition : uint8_t { False, True, Unknown, Invalid };
 template <class Leaf>
 struct ConditionParser {
-    enum class Value : uint8_t { False, True, Invalid };
+    using Value = Condition;
 
     std::string_view s; // lowercase
     const Leaf& leaf;
@@ -758,6 +760,10 @@ struct ConditionParser {
         return true;
     }
     static Value make(bool b) { return b ? Value::True : Value::False; }
+    static Value make(Value v) { return v; }
+    static Value either(Value a, Value b, Value wins) {
+        return a == wins || b == wins ? wins : a == Value::Unknown || b == Value::Unknown ? Value::Unknown : a;
+    }
 
     // Consumes up to the parenthesis matching the already consumed '('.
     bool skip_block() {
@@ -803,7 +809,7 @@ struct ConditionParser {
     Value condition(int depth = 0, bool allow_or = true) {
         if (keyword("not")) {
             const Value v = operand(depth);
-            return v == Value::Invalid ? v : make(v == Value::False);
+            return v == Value::Invalid || v == Value::Unknown ? v : make(v == Value::False);
         }
         Value acc = operand(depth);
         bool has_and = false, has_or = false;
@@ -813,22 +819,19 @@ struct ConditionParser {
             (is_and ? has_and : has_or) = true;
             const Value rhs = operand(depth);
             if (rhs == Value::Invalid) return rhs;
-            acc = is_and ? make(acc == Value::True && rhs == Value::True)
-                         : make(acc == Value::True || rhs == Value::True);
+            acc = either(acc, rhs, is_and ? Value::False : Value::True);
         }
         return acc;
     }
 };
 
-bool eval_media_feature(std::string_view cond, const MediaEnv& env) {
+Condition eval_media_feature(std::string_view cond, const MediaEnv& env) {
     const float vw = env.vw, vh = env.vh;
-    if (cond.empty()) return true;
+    if (cond.empty()) return Condition::Unknown;
+    auto is = [](bool b) { return b ? Condition::True : Condition::False; };
 
-    auto parse_mq_px = [](std::string_view v, float& px) -> bool {
-        v = trim_view(v);
-        if (!parse_float(v, px)) return false;
-        if (v.find("rem") != std::string_view::npos || v.find("em") != std::string_view::npos) px *= 16.0f;
-        return true;
+    auto parse_mq_px = [&env](std::string_view v, float& px) -> bool {
+        return media_length(trim_view(v), env, px);
     };
     auto parse_ratio = [](std::string_view v, float& out) -> bool {
         v = trim_view(v);
@@ -854,49 +857,50 @@ bool eval_media_feature(std::string_view cond, const MediaEnv& env) {
     if (colon != std::string_view::npos) {
         std::string_view feat = trim_view(cond.substr(0, colon));
         std::string_view val = trim_view(cond.substr(colon + 1));
-        float px = 0.0f;
-        if (feat == "min-width" || feat == "min-inline-size" || feat == "min-device-width") return !parse_mq_px(val, px) || vw >= px;
-        if (feat == "max-width" || feat == "max-inline-size" || feat == "max-device-width") return !parse_mq_px(val, px) || vw <= px;
-        if (feat == "width" || feat == "inline-size" || feat == "device-width") return !parse_mq_px(val, px) || std::fabs(vw - px) < 0.5f;
-        if (feat == "min-height" || feat == "min-block-size" || feat == "min-device-height") return !parse_mq_px(val, px) || vh >= px;
-        if (feat == "max-height" || feat == "max-block-size" || feat == "max-device-height") return !parse_mq_px(val, px) || vh <= px;
-        if (feat == "height" || feat == "block-size" || feat == "device-height") return !parse_mq_px(val, px) || std::fabs(vh - px) < 0.5f;
-        if (feat == "min-aspect-ratio" || feat == "min-device-aspect-ratio") { float r = 0; return !parse_ratio(val, r) || (vw / std::max(1.0f, vh)) >= r; }
-        if (feat == "max-aspect-ratio" || feat == "max-device-aspect-ratio") { float r = 0; return !parse_ratio(val, r) || (vw / std::max(1.0f, vh)) <= r; }
-        if (feat == "aspect-ratio" || feat == "device-aspect-ratio") { float r = 0; return !parse_ratio(val, r) || std::fabs((vw / std::max(1.0f, vh)) - r) < 0.02f; }
-        if (feat == "min-resolution" || feat == "-webkit-min-device-pixel-ratio") {
-            float dp = 1.0f;
-            return !parse_dppx(val, dp) || env.dpr + 1e-4f >= dp;
+        // Range features, with min- or max- in front
+        int side = 0;
+        const bool webkit = feat.rfind("-webkit-", 0) == 0;
+        std::string_view name = webkit ? feat.substr(8) : feat;
+        if (name.rfind("min-", 0) == 0) side = 1;
+        else if (name.rfind("max-", 0) == 0) side = -1;
+        if (side) name.remove_prefix(4);
+        auto range = [&](bool valid, float have, const float& want, float eps) {
+            if (!valid) return Condition::Unknown;
+            return is(side > 0 ? have >= want - eps * 0.1f : side < 0 ? have <= want + eps * 0.1f : std::fabs(have - want) < eps);
+        };
+        float want = 0.0f;
+        if (webkit) {
+            if (name == "device-pixel-ratio") return range(parse_dppx(val, want), env.dpr, want, 0.05f);
+            return feat == "-webkit-transform-3d" ? is(val != "0") : Condition::Unknown;
         }
-        if (feat == "max-resolution" || feat == "-webkit-max-device-pixel-ratio") {
-            float dp = 1.0f;
-            return !parse_dppx(val, dp) || env.dpr - 1e-4f <= dp;
+        if (name == "width" || name == "inline-size" || name == "device-width") return range(parse_mq_px(val, want), vw, want, 0.5f);
+        if (name == "height" || name == "block-size" || name == "device-height") return range(parse_mq_px(val, want), vh, want, 0.5f);
+        if (name == "aspect-ratio" || name == "device-aspect-ratio") return range(parse_ratio(val, want), vw / std::max(1.0f, vh), want, 0.02f);
+        if (name == "resolution") return range(parse_dppx(val, want), env.dpr, want, 0.05f);
+        if (name == "color") return range(parse_float(val, want), 8.0f, want, 0.5f);
+        if (name == "monochrome" || name == "color-index") return range(parse_float(val, want), 0.0f, want, 0.5f);
+        if (side) return Condition::Unknown;
+
+        const bool touch = env.coarse_pointer;
+        // Each value that a feature may have, the current one first
+        static constexpr std::string_view features[][8] = {
+            {"prefers-color-scheme", "light", "dark"}, {"prefers-contrast", "no-preference", "more", "less", "custom"},
+            {"prefers-reduced-motion", "no-preference", "reduce"}, {"prefers-reduced-transparency", "no-preference", "reduce"},
+            {"forced-colors", "none", "active"}, {"inverted-colors", "none", "inverted"}, {"scripting", "enabled", "initial-only", "none"},
+            {"update", "fast", "slow", "none"}, {"overflow-block", "scroll", "none", "paged"}, {"overflow-inline", "scroll", "none"},
+            {"color-gamut", "srgb", "p3", "rec2020"}, {"dynamic-range", "standard", "high"}, {"video-dynamic-range", "standard", "high"},
+            {"display-mode", "browser", "standalone", "fullscreen", "minimal-ui", "picture-in-picture", "window-controls-overlay"},
+            {"grid", "0", "1"}, {"scan", "progressive", "interlace"}};
+        if (feat == "hover" || feat == "any-hover") return val == "none" ? is(touch) : val == "hover" ? is(!touch) : Condition::Unknown;
+        if (feat == "pointer" || feat == "any-pointer")
+            return val == "coarse" ? is(touch) : val == "fine" ? is(!touch) : val == "none" ? Condition::False : Condition::Unknown;
+        if (feat == "orientation") return val == "portrait" ? is(vw < vh) : val == "landscape" ? is(vw >= vh) : Condition::Unknown;
+        for (const auto& known : features) {
+            if (feat != known[0]) continue;
+            for (size_t v = 1; v < std::size(known); ++v) if (!known[v].empty() && val == known[v]) return is(v == 1);
+            return Condition::Unknown;
         }
-        if (feat == "resolution" || feat == "-webkit-device-pixel-ratio") {
-            float dp = 1.0f;
-            return !parse_dppx(val, dp) || std::fabs(env.dpr - dp) < 0.05f;
-        }
-        if (feat == "prefers-color-scheme") return val == "light";
-        if (feat == "prefers-contrast") return val != "more" && val != "high" && val != "custom";
-        if (feat == "forced-colors") return val != "active";
-        if (feat == "prefers-reduced-motion") return val != "reduce";
-        if (feat == "hover" || feat == "any-hover") {
-            if (val == "none") return env.coarse_pointer;
-            if (val == "hover") return !env.coarse_pointer;
-            return !env.coarse_pointer;
-        }
-        if (feat == "pointer" || feat == "any-pointer") {
-            if (val == "coarse") return env.coarse_pointer;
-            if (val == "fine") return !env.coarse_pointer;
-            if (val == "none") return false;
-            return true;
-        }
-        if (feat == "orientation") {
-            bool landscape = vw >= vh;
-            if (val == "portrait") return !landscape;
-            if (val == "landscape") return landscape;
-        }
-        return true;
+        return Condition::Unknown;
     }
 
     // Media Queries Level 4 range syntax: (width >= 768px), (768px <= width), (600px <= width < 1024px)
@@ -916,7 +920,7 @@ bool eval_media_feature(std::string_view cond, const MediaEnv& env) {
             toks.push_back({cond.substr(s, i - s), false});
         }
     }
-    auto eval_cmp = [&](std::string_view lhs, std::string_view op, std::string_view rhs) -> bool {
+    auto eval_cmp = [&](std::string_view lhs, std::string_view op, std::string_view rhs) -> Condition {
         auto resolve_dim = [&](std::string_view t, float& out) -> bool {
             if (t == "width" || t == "inline-size" || t == "device-width") { out = vw; return true; }
             if (t == "height" || t == "block-size" || t == "device-height") { out = vh; return true; }
@@ -927,31 +931,33 @@ bool eval_media_feature(std::string_view cond, const MediaEnv& env) {
             return parse_mq_px(t, out);
         };
         float a = 0.0f, b = 0.0f;
-        if (!resolve_dim(lhs, a) || !resolve_dim(rhs, b)) return true;
-        if (op == "<=") return a <= b;
-        if (op == ">=") return a >= b;
-        if (op == "<")  return a < b;
-        if (op == ">")  return a > b;
-        if (op == "=")  return std::fabs(a - b) < 0.5f;
-        return true;
+        if (!resolve_dim(lhs, a) || !resolve_dim(rhs, b)) return Condition::Unknown;
+        if (op == "<=") return is(a <= b);
+        if (op == ">=") return is(a >= b);
+        if (op == "<")  return is(a < b);
+        if (op == ">")  return is(a > b);
+        if (op == "=")  return is(std::fabs(a - b) < 0.5f);
+        return Condition::Unknown;
     };
     if (toks.size() == 3 && toks[1].is_op)
         return eval_cmp(toks[0].text, toks[1].text, toks[2].text);
-    if (toks.size() == 5 && toks[1].is_op && toks[3].is_op)
-        return eval_cmp(toks[0].text, toks[1].text, toks[2].text) &&
-               eval_cmp(toks[2].text, toks[3].text, toks[4].text);
-    // Media Queries L4 boolean context: (color), (hover), (inverted-colors), (monochrome), (grid)
-    if (toks.size() == 1 && !toks[0].is_op) {
-        std::string_view f = toks[0].text;
-        if (f == "inverted-colors" || f == "monochrome" || f == "grid" ||
-            f == "forced-colors" || f == "prefers-reduced-motion" || f == "prefers-contrast")
-            return false;
-        if (f == "hover" || f == "any-hover") return !env.coarse_pointer;
-        if (f == "color" || f == "pointer" || f == "any-pointer" ||
-            f == "scripting" || f == "width" || f == "height")
-            return true;
+    if (toks.size() == 5 && toks[1].is_op && toks[3].is_op) {
+        const Condition low = eval_cmp(toks[0].text, toks[1].text, toks[2].text), high = eval_cmp(toks[2].text, toks[3].text, toks[4].text);
+        if (low == Condition::Unknown || high == Condition::Unknown) return Condition::Unknown;
+        return is(low == Condition::True && high == Condition::True);
     }
-    return true;
+    // Boolean context: whether the feature has another value than none or 0
+    if (toks.size() == 1 && !toks[0].is_op) {
+        const std::string_view f = toks[0].text;
+        for (const std::string_view off : {"inverted-colors", "monochrome", "color-index", "grid", "forced-colors", "prefers-reduced-motion",
+                                           "prefers-reduced-transparency", "prefers-contrast"}) if (f == off) return Condition::False;
+        if (f == "hover" || f == "any-hover") return is(!env.coarse_pointer);
+        for (const std::string_view on : {"color", "pointer", "any-pointer", "scripting", "width", "height", "device-width", "device-height", "inline-size",
+                                          "block-size", "aspect-ratio", "device-aspect-ratio", "orientation", "resolution", "update", "overflow-block",
+                                          "overflow-inline", "color-gamut", "dynamic-range", "video-dynamic-range", "display-mode",
+                                          "prefers-color-scheme", "scan", "-webkit-transform-3d", "-webkit-device-pixel-ratio"}) if (f == on) return Condition::True;
+    }
+    return Condition::Unknown;
 }
 
 bool eval_media_clause(std::string_view clause, const MediaEnv& env) {
@@ -977,6 +983,7 @@ bool eval_media_clause(std::string_view clause, const MediaEnv& env) {
         if (!p.keyword("and")) return false;
         const auto v = p.condition(0, /*allow_or=*/false);
         if (v == Parser::Value::Invalid || !p.done()) return false;
+        if (v == Parser::Value::Unknown && result) return false; // also with `not`
         result = result && v == Parser::Value::True;
     }
     return result != negate;
@@ -1030,7 +1037,7 @@ bool eval_supports_condition(std::string_view cond) {
 bool eval_container_query(std::string_view query, const MediaEnv& env) {
     const std::string low = ascii_lower(trim_view(query));
     if (low.find('(') == std::string::npos) return true;
-    auto leaf = [&env](std::string_view f) { return f.rfind("style(", 0) == 0 || eval_media_feature(f, env); };
+    auto leaf = [&env](std::string_view f) { return f.rfind("style(", 0) == 0 ? Condition::True : eval_media_feature(f, env); };
     ConditionParser<decltype(leaf)> p{low, leaf};
     // Optional container name before the condition
     while (p.pos < low.size() && low[p.pos] != '(' && !is_ascii_space(low[p.pos])) ++p.pos;

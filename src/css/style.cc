@@ -6150,6 +6150,13 @@ void parse_css_font_family(std::string_view val, FontFamily& out_generic,
     }
 }
 
+bool media_length(std::string_view s, const MediaEnv& env, float& px) {
+    Length len;
+    if (!parse_length(s, len, 16.0f, 16.0f, env.vw, env.vh) || !is_fixed_size(len) || len.unit == Length::Unit::Percent) return false;
+    px = len.resolve(0.0f, 16.0f, 16.0f, env.vw, env.vh);
+    return true;
+}
+
 float source_size(std::string_view sizes, const MediaEnv& env) {
     for (size_t i = 0; i < sizes.size();) {
         size_t end = i;
@@ -6160,9 +6167,8 @@ float source_size(std::string_view sizes, const MediaEnv& env) {
         size_t at = item.size();
         for (int depth = 0; at > 0 && (depth > 0 || !is_ascii_space(item[at - 1])); --at) depth += item[at - 1] == ')' ? 1 : item[at - 1] == '(' ? -1 : 0;
         const std::string_view condition = trim_view(item.substr(0, at));
-        Length len;
-        if (!parse_length(item.substr(at), len, 16.0f, 16.0f, env.vw, env.vh) || !is_fixed_size(len) || len.unit == Length::Unit::Percent) continue;
-        const float px = len.resolve(0.0f, 16.0f, 16.0f, env.vw, env.vh);
+        float px = 0.0f;
+        if (!media_length(item.substr(at), env, px)) continue;
         if (px >= 0.0f && (condition.empty() || eval_media_query(condition, env))) return px;
     }
     return env.vw;

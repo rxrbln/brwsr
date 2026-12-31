@@ -459,6 +459,8 @@ struct MediaEnv {
 
 bool eval_media_query(std::string_view mq, const MediaEnv& env);
 bool eval_media_query(std::string_view mq, float viewport_w, float viewport_h);
+// A length of a media feature or of `sizes`, where em is the initial font size. False for anything else.
+bool media_length(std::string_view s, const MediaEnv& env, float& px);
 // Width of an image by its `sizes` attribute (HTML 4.8.4.2.2), in CSS pixels
 float source_size(std::string_view sizes, const MediaEnv& env);
 // Reads the number at the start of `s` (CSS Syntax L3 §4.3.12), such as the 1e3 of `1e3px`, limited to the range of
