@@ -144,6 +144,10 @@ void test_element_interfaces() {
          "p instanceof SVGPathElement, p instanceof SVGGeometryElement, g instanceof SVGGraphicsElement, fd instanceof HTMLDivElement, mi instanceof MathMLElement, mi instanceof HTMLElement].join()",
          "true,true,true,false,true,true,true,true,true,false");
     same("[mi.namespaceURI, fd.namespaceURI, p.namespaceURI].map(s => s.slice(-7)).join()", "/MathML,9/xhtml,000/svg");
+    // Fixed when an element is made, wherever it goes then
+    same("var S = 'http://www.w3.org/2000/svg', ng = document.createElementNS(S, 'g'), na = document.createElement('a'), ns = document.createElementNS(S, 'svg');"
+         "ng.innerHTML = '<path/>'; na.tagName; ns.append(ng, na); document.body.append(ns);"
+         "[ng instanceof SVGElement, ng.firstChild.namespaceURI === S, na.namespaceURI === S, na instanceof HTMLAnchorElement, ng.cloneNode().namespaceURI === S].join()", "true,true,false,true,true");
     same("var S = 'http://www.w3.org/2000/svg', M = 'http://www.w3.org/1998/Math/MathML'; [document.createElementNS(S, 'circle') instanceof SVGCircleElement, document.createElementNS(S, 'x') instanceof SVGElement,"
          "document.createElementNS(M, 'mfrac') instanceof MathMLElement].join()", "true,true,true");
     // Custom elements made with new, as routers do

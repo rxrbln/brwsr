@@ -965,15 +965,27 @@ uint32_t bound_id(const DomBridge* b, JSVal v, DomBridge::Bound kind) {
     return it != b->bound_objects.end() && it->second.kind == kind ? it->second.nid : 0;
 }
 
-// The namespace that the place of an element gives it; an integration point holds HTML again
-const char* namespace_of(const Node* n) {
-    for (const Node* p = n; p; p = p->parent) {
-        if (!p->is_element()) continue;
-        if (p->tag == "svg") return "http://www.w3.org/2000/svg";
-        if (p->tag == "math") return "http://www.w3.org/1998/Math/MathML";
-        if (p != n && (ascii_ieq(p->tag, "foreignObject") || p->tag == "annotation-xml")) break;
+constexpr std::string_view kSvgNs = "http://www.w3.org/2000/svg", kMathMlNs = "http://www.w3.org/1998/Math/MathML", kHtmlNs = "http://www.w3.org/1999/xhtml";
+
+Node::Ns namespace_named(std::string_view uri) {
+    return uri == kSvgNs ? Node::Ns::Svg : uri == kMathMlNs ? Node::Ns::MathMl : uri == kHtmlNs ? Node::Ns::Html : Node::Ns::Unknown;
+}
+
+// Unknown ones follow from the place; an integration point holds HTML again. Kept, so that a deep tree is walked once.
+Node::Ns namespace_of(const Node* n) {
+    std::vector<const Node*> path;
+    const Node* p = n;
+    for (; p && p->ns == Node::Ns::Unknown; p = p->parent) path.push_back(p);
+    Node::Ns ns = p ? p->ns : Node::Ns::Html;
+    const Node* up = p;
+    for (auto it = path.rbegin(); it != path.rend(); up = *it++) {
+        if (!(*it)->is_element()) continue;
+        if (up && (ascii_ieq(up->tag, "foreignObject") || up->tag == "annotation-xml")) ns = Node::Ns::Html;
+        if ((*it)->tag == "svg") ns = Node::Ns::Svg;
+        else if ((*it)->tag == "math") ns = Node::Ns::MathMl;
+        if ((*it)->connected || ns != Node::Ns::Html) (*it)->ns = ns;
     }
-    return "http://www.w3.org/1999/xhtml";
+    return ns;
 }
 
 Node* bound_node(DomBridge* b, JSVal v, DomBridge::Bound kind) {
@@ -1379,6 +1391,7 @@ std::unique_ptr<Node> clone_node(DomBridge* br, Document* doc, Document* owner, 
         auto copy = std::make_unique<Node>();
         copy->type = from->type;
         copy->tag = from->tag;
+        copy->ns = from->ns;
         copy->text = from->text;
         copy->attrs = from->attrs;
         copy->script_started = from->script_started;
@@ -3195,14 +3208,14 @@ JSVal wrap_node(DomBridge* b, Node* n) {
         if (is_shadow && b->shadow_root_proto) proto = b->shadow_root_proto;
         else if (b->fragment_proto) proto = b->fragment_proto;
     } else if (n->type == NodeType::Element) {
-        const std::string_view ns = namespace_of(n);
+        const Node::Ns ns = namespace_of(n);
         const auto pit = b->tag_protos.find(n->tag);
-        if (ns.ends_with("svg")) {
+        if (ns == Node::Ns::Svg) {
             const auto sit = b->tag_protos.find("svg " + n->tag);
             if (sit != b->tag_protos.end()) proto = sit->second;
             else if (pit != b->tag_protos.end()) proto = pit->second;
             else if (b->svg_elem_proto) proto = b->svg_elem_proto;
-        } else if (ns.ends_with("MathML")) {
+        } else if (ns == Node::Ns::MathMl) {
             if (const auto mit = b->tag_protos.find("math"); mit != b->tag_protos.end()) proto = mit->second;
         } else if (pit != b->tag_protos.end()) {
             proto = pit->second;
@@ -18230,7 +18243,8 @@ void install_native_dom_prototypes(DomBridge* b, JSObject* node_proto, JSObject*
             Node* n = unwrap_node(r, th);
             if (!n) return JS_NULL;
             if (n->is_element()) {
-                return fromPtr(TAG_STR, r->newString(namespace_of(n)));
+                const Node::Ns ns = namespace_of(n);
+                return fromPtr(TAG_STR, r->newString(ns == Node::Ns::Svg ? kSvgNs : ns == Node::Ns::MathMl ? kMathMlNs : kHtmlNs));
             }
             return JS_NULL;
         }, nullptr);
@@ -19580,8 +19594,10 @@ static JSVal get_or_create_iframe_doc_obj(DomBridge* br, JSRuntime* r, Node* n) 
         auto* b2 = get_bridge(rr);
         if (!b2 || !b2->doc || ac < 2) return JS_NULL;
         Node* droot = unwrap_node(rr, th);
+        const std::string ns = rr->toString(aa[0]);
         auto el = b2->doc->create_element(rr->toString(aa[1]));
         Node* raw = el.get();
+        raw->ns = namespace_named(ns);
         if (droot && droot->owner_doc) droot->owner_doc->adopt(raw);
         b2->detached_nodes[raw->id] = std::move(el);
         return wrap_node(b2, raw);
@@ -20452,7 +20468,9 @@ void init_dom_bindings(DomBridge* b) {
         auto* br = get_bridge(r);
         Document* doc = br ? br->doc : nullptr;
         if (!doc || argc < 2) return JS_NULL;
+        const std::string ns = r->toString(a[0]);
         auto el = doc->create_element(r->toString(a[1]));
+        el->ns = namespace_named(ns);
         return wrap_new_node(r, br, th, std::move(el));
     }, "createElementNS"));
 

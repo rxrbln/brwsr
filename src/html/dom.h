@@ -174,6 +174,8 @@ struct Node {
     bool connected : 1;
     bool script_started : 1; // HTML "already started": does not run (again)
     bool parser_inserted : 1; // by the page's markup or document.write(); CSP 'strict-dynamic' asks
+    enum class Ns : uint8_t { Unknown, Html, Svg, MathMl };
+    mutable Ns ns = Ns::Unknown; // of an element: fixed when it is made, or taken from its place at the first use
     // HTML5 §4.8.4.3.1: density descriptor (e.g. 2.0 for 2x srcset candidate) for intrinsic sizing
     float img_density = 1.0f;
     uint32_t img_announced = 0; // hash of the URL whose load or error event went to this <img>
