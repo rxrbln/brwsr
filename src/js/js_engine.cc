@@ -2931,6 +2931,34 @@ bool near_stack_limit(const JSRuntime& rt) {
     return (rt.cStackLimit && sp < rt.cStackLimit + kReserve) || rt.callDepth >= 2048 - kReserveCalls;
 }
 
+// Enters a document_context(). JS errors must not unwind past it.
+struct ContextScope {
+    JSRuntime& rt;
+    JSVal prev;
+    ContextScope(JSRuntime& r, JSVal context) : rt(r), prev(r.alsContext) { r.alsContext = context; }
+    ~ContextScope() { rt.alsContext = prev; }
+    ContextScope(const ContextScope&) = delete;
+    ContextScope& operator=(const ContextScope&) = delete;
+};
+
+// Any property of a page can be a getter that throws: ends fn then, and leaves the runtime as it was
+template <typename F> [[gnu::noinline]] void run_guarded(JSRuntime& rt, DomBridge& br, F&& fn) {
+    const JSVal context = rt.alsContext;
+    const int depth = br.dispatch_depth;
+    ErrFrame ef;
+    rt.pushErrFrame(ef);
+    if (setjmp(ef.env) == 0) {
+        fn();
+        rt.errTop = ef.prev;
+        return;
+    }
+    rt.errTop = ef.prev;
+    rt.alsContext = context;
+    br.dispatch_depth = depth;
+}
+
+void publish_uncaught_error(JSRuntime& rt, DomBridge* br, JSVal err_val);
+
 [[gnu::noinline]] void report_uncaught_error(JSRuntime& rt, JSVal err_val) {
     DomBridge* br = get_bridge(&rt);
     if (!br || br->detached || br->reporting_error) return;
@@ -2939,7 +2967,10 @@ bool near_stack_limit(const JSRuntime& rt) {
         return;
     }
     BoolFlagGuard guard(br->reporting_error);
+    run_guarded(rt, *br, [&] { publish_uncaught_error(rt, br, err_val); });
+}
 
+void publish_uncaught_error(JSRuntime& rt, DomBridge* br, JSVal err_val) {
     JSVal roots[3] = { err_val, JS_UNDEF, JS_UNDEF }; // err, msg, ev
     GcFrame gf{rt.gcTop, roots, 3};
     rt.gcTop = &gf;
@@ -3008,17 +3039,19 @@ bool near_stack_limit(const JSRuntime& rt) {
 
     // Dispatch 'error' event to window addEventListener('error', ...) listeners
     if (!br->detached) {
-        std::vector<JSVal> fns;
+        std::vector<JSVal> fns; // function and context in turn
         if (auto mit = br->listeners_by_node.find(kWinNodeId); mit != br->listeners_by_node.end()) {
             for (const auto& l : mit->second) {
-                if (l->type == "error") fns.push_back(l->fn);
+                if (l->type == "error") fns.insert(fns.end(), {l->fn, l->als});
             }
         }
         if (!fns.empty()) {
             GcFrame gf_fns{rt.gcTop, fns.data(), fns.size()};
             rt.gcTop = &gf_fns;
-            for (JSVal fn : fns) {
+            for (size_t i = 0; i < fns.size(); i += 2) {
+                const JSVal fn = fns[i];
                 if (br->detached || isTruthy(rt.getObjProp(ev, rt.internProp("__stopImm")))) break;
+                ContextScope context(rt, fns[i + 1]);
                 ErrFrame ef;
                 rt.pushErrFrame(ef);
                 if (setjmp(ef.env) == 0) {
@@ -3055,11 +3088,16 @@ bool near_stack_limit(const JSRuntime& rt) {
     rt.gcTop = gf.prev;
 }
 
+void publish_unhandled_rejection(JSRuntime* rt, DomBridge* br, JSObject* pObj, JSVal reason);
+
 void report_unhandled_rejection(JSRuntime* rt, JSObject* pObj, JSVal reason, void* userdata) {
     auto* br = static_cast<DomBridge*>(userdata);
     if (!rt || !br || br->detached || br->reporting_error) return;
     BoolFlagGuard guard(br->reporting_error);
+    run_guarded(*rt, *br, [&] { publish_unhandled_rejection(rt, br, pObj, reason); });
+}
 
+void publish_unhandled_rejection(JSRuntime* rt, DomBridge* br, JSObject* pObj, JSVal reason) {
     JSVal roots[3] = { pObj ? fromPtr(TAG_OBJ, pObj) : JS_NULL, reason, JS_UNDEF };
     GcFrame gf{rt->gcTop, roots, 3};
     rt->gcTop = &gf;
@@ -3264,16 +3302,6 @@ JSVal document_context(const DomBridge* b, const Document* doc) {
     if (!doc || !doc->root || doc == b->doc) return JS_UNDEF;
     return fromNum(static_cast<double>(static_cast<uint32_t>(doc->root->id)));
 }
-
-// Enters a document_context(). JS errors must not unwind past it.
-struct ContextScope {
-    JSRuntime& rt;
-    JSVal prev;
-    ContextScope(JSRuntime& r, JSVal context) : rt(r), prev(r.alsContext) { r.alsContext = context; }
-    ~ContextScope() { rt.alsContext = prev; }
-    ContextScope(const ContextScope&) = delete;
-    ContextScope& operator=(const ContextScope&) = delete;
-};
 
 // A blank document made by a script belongs to the document that created it
 uint32_t responsible_document_id(const DomBridge* b, uint32_t id) {
@@ -22864,14 +22892,6 @@ bool JsEngine::eval_module(std::string_view code, std::string_view module_url,
     }
 }
 
-void JsEngine::set_current_script(Node* script_node) {
-    auto state = _impl->active;
-    if (!state || !state->rt || !state->bridge.doc_obj) return;
-    JSRuntime& rt = *state->rt;
-    JSVal v = script_node ? wrap_node(&state->bridge, script_node) : JS_NULL;
-    rt.setObjProp(state->bridge.doc_obj, rt.internProp("_currentScript"), v);
-}
-
 void JsEngine::notify_node_destroyed(const Node* n) {
     if (!n || n->id == 0) return;
     auto state = _impl->active;
@@ -23682,24 +23702,21 @@ constexpr double kHandlerBudgetMs = 60000.0; // as for a timer
 template <typename State, typename F>
 bool host_call(const std::shared_ptr<State> state, double budget_ms, bool fallback, F&& fn) {
     if (!state || !state->rt || !state->bridge.doc || state->bridge.detached) return fallback;
-    JSRuntime* const rt = state->rt.get();
-    const JSVal context = rt->alsContext;
-    const int depth = state->bridge.dispatch_depth;
-    ScopedExecDeadline deadline_guard(*rt, budget_ms);
-    ErrFrame ef;
-    rt->pushErrFrame(ef);
-    if (setjmp(ef.env) == 0) {
-        const bool res = fn(state->bridge, *rt);
-        rt->errTop = ef.prev;
-        return res;
-    }
-    rt->errTop = ef.prev;
-    rt->alsContext = context;
-    state->bridge.dispatch_depth = depth;
-    return fallback;
+    JSRuntime& rt = *state->rt;
+    ScopedExecDeadline deadline_guard(rt, budget_ms);
+    bool res = fallback;
+    run_guarded(rt, state->bridge, [&] { res = fn(state->bridge, rt); });
+    return res;
 }
 
 } // namespace
+
+void JsEngine::set_current_script(Node* script_node) {
+    host_call(_impl->active, 3000.0, false, [&](DomBridge& br, JSRuntime& rt) {
+        if (br.doc_obj) rt.setObjProp(br.doc_obj, rt.internProp("_currentScript"), script_node ? wrap_node(&br, script_node) : JS_NULL);
+        return true;
+    });
+}
 
 bool JsEngine::dispatch_event(Node* target, std::string_view event_type, bool* out_default_prevented) {
     if (out_default_prevented) *out_default_prevented = false;

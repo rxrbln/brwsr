@@ -648,6 +648,32 @@ void test_callback_errors() {
     CHECK(p.expect("log = []; for (const T of [MutationObserver, ResizeObserver, IntersectionObserver]) try { new T(1); } catch (e) { log.push(e.name); } log.join()", "TypeError,TypeError,TypeError"));
 }
 
+// A page that breaks the reporting of errors neither ends the process nor stops later reports
+void test_hostile_error_reports() {
+    Page p("<html><body></body></html>", false);
+    auto throws = [&] { p.eval("setTimeout(() => { throw 'late'; }, 0); Promise.reject('job')"); p.js.tick_timers(0.0); };
+    p.eval("var log = [], real = [window.ErrorEvent, window.PromiseRejectionEvent];"
+           "const bad = () => Object.defineProperty(() => {}, 'prototype', { get() { log.push('getter'); throw 1; } });"
+           "window.ErrorEvent = bad(); window.PromiseRejectionEvent = bad()");
+    throws();
+    CHECK(p.expect("log.sort().join()", "getter,getter"));
+    p.eval("log = []; [window.ErrorEvent, window.PromiseRejectionEvent] = real;"
+           "Object.defineProperty(window, 'onerror', { configurable: true, get() { log.push('onerror'); throw 1; } })");
+    throws();
+    CHECK(p.expect("log.join()", "onerror"));
+    p.eval("log = []; delete window.onerror; window.addEventListener('error', e => { log.push(e.error); e.preventDefault(); });"
+           "window.addEventListener('unhandledrejection', e => { log.push(e.reason); e.preventDefault(); })");
+    throws();
+    CHECK(p.expect("log.sort().join()", "job,late"));
+
+    // The browser sets document.currentScript around each script
+    brwsr::Browser b(800, 600, true);
+    CHECK(b.load_html("<body><script>var n = 0; Object.defineProperty(document, '_currentScript', { set() { ++n; throw 1; } })</script><script>var after = 1</script></body>",
+                      brwsr::Url::parse("http://127.0.0.1:1/")));
+    std::string got;
+    CHECK(b.js_engine().eval("n > 1 && after", &got) && got == "1");
+}
+
 // Every callback runs as the document whose script registered it, whoever causes the event
 void test_callback_contexts() {
     // Page, frame of its origin and sandboxed frame run the same script and fire the events of all three
@@ -671,6 +697,7 @@ a.signal.addEventListener('abort', gone); a.signal.removeEventListener('abort', 
 d.addEventListener('ping', () => { ask('node'); throw 1; });
 d.addEventListener('ping', () => ask('node2'));
 window.addEventListener('ping', () => { ask('window'); throw 1; });
+if ('NAME' === 'p') window.addEventListener('error', () => ask('onerror'));
 const w = window;
 (Array.fire = Array.fire || []).push(() => {
   d.style.cssText = 'width:60px;height:20px;margin-top:5000px'; d.setAttribute('x', Math.random()); d.dispatchEvent(new Event('ping')); w.dispatchEvent(new Event('ping'));
@@ -720,7 +747,7 @@ Array.all = Array.all || {}; Array.all.NAME = () => { for (const f of Array.fire
         id[name] = after.empty() ? ~0u : *after.begin();
     }
     CHECK(id["p"] == 0 && id["s"] != 0 && id["x"] != 0 && id["s"] != id["x"]);
-    std::vector<std::string> want = {"p-onframe", "p-onframewindow", "s-onpage"};
+    std::vector<std::string> want = {"p-onframe", "p-onframewindow", "s-onpage", "p-onerror"};
     for (const char* name : {"p", "s", "x"})
         for (const char* k : {"mutation", "resize", "intersection", "port", "channel", "target", "object", "abort", "node", "node2", "window"})
             want.push_back(std::string(name) + "-" + k);
@@ -840,6 +867,7 @@ void run_jsrt_tests() {
     test_deep_insertion_cost();
     test_template_markup();
     test_callback_errors();
+    test_hostile_error_reports();
     test_callback_contexts();
     test_websocket_context();
 }
