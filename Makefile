@@ -183,3 +183,20 @@ clean:
 	rm -rf $(BUILD)
 
 -include $(HOST_OBJ:.o=.d) $(MAIN_OBJ:.o=.d) $(TEST_OBJ:.o=.d) $(KRNL_OBJ:.o=.d)
+
+# Standalone conformance probe. Keep token tracing out of normal browser builds.
+PROBE_OBJ := $(BUILD)/host/tests/compliance/probe.o $(BUILD)/host/tests/compliance/parser.o
+$(BUILD)/host/tests/compliance/parser.o: src/html/parser.cc
+	@mkdir -p $(dir $@)
+	$(CXX) $(HOST_CXXFLAGS) -DBRWSR_TEST_TOKENIZER -c -o $@ $<
+
+$(BUILD)/compliance-probe: $(PROBE_OBJ) $(BUILD)/host/src/core/url.o $(BUILD)/host/src/html/dom.o
+	$(CXX) $(BITS_FLAG) -o $@ $^
+
+-include $(PROBE_OBJ:.o=.d)
+
+.PHONY: test-compliance test-url test-html test-css
+test-compliance test-url test-html: $(BUILD)/compliance-probe
+test-compliance test-css: $(BUILD)/brwsr
+test-compliance test-url test-html test-css:
+	python3 -B tests/compliance/run.py --build $(BUILD) $(@:test-%=%) $(COMPLIANCE_ARGS)

@@ -40,6 +40,9 @@ make test         # Build and run automated unit, layout, PNG, JS/DOM, and rende
 make krnl         # Cross-build native krnl user-space binary (build/krnl/x86_64/brwsr.elf)
 ```
 
+Run `make test-compliance` for the optional [Stage 1 standards tests and baseline](tests/compliance/README.md).
+The first run downloads pinned WPT and html5lib fixtures into the build directory.
+
 ### Pure Dependency-Free Linux Build
 
 ```sh
