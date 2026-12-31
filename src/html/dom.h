@@ -154,7 +154,8 @@ struct FormControlState {
     std::string value;
     bool value_dirty = false;
     bool checked_dirty = false;
-    bool checked = false;
+    bool checked = false; // of an <option>: its selectedness, value_dirty is its dirtiness
+    size_t none_of = 0;   // of a <select>: the options that were there when a script selected none
 };
 
 // For Node::img_announced, never 0
@@ -281,9 +282,12 @@ struct Node {
     void set_checked(bool c);
     void reset_control();
     Node* selected_option() const;
+    bool option_selected() const;
+    void set_option_selected(bool on);
     int selected_option_index() const;
-    void select_option_index(int idx);
+    void select_option_index(int idx); // none if there is no such option
     std::string selected_option_label() const;
+    std::vector<std::string> selected_values() const; // that a form sends
     std::vector<std::string> option_labels() const;
     bool can_be_disabled() const;
     bool is_disabled() const; // HTML 4.10.18.5, 4.10.10.1: by its own attribute, or that of a fieldset or optgroup

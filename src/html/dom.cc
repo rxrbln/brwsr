@@ -267,6 +267,8 @@ static void note_script(Node* n) {
     if (is_module || !n->has_attr("nomodule")) n->owner_doc->inserted_scripts.push_back({NodeRef(n), is_module, has_src, std::string(n->attr("src"))});
 }
 
+static void selected_attr_changed(Node& option, bool on);
+
 void Node::set_attr(std::string_view name, std::string_view value) {
     char stack_buf[64];
     std::string lower_buf;
@@ -311,6 +313,7 @@ void Node::set_attr(std::string_view name, std::string_view value) {
     }
     attrs.emplace_back(std::string(key), std::string(value));
     if (key == "src") note_script(this);
+    if (tag == "option" && key == "selected") selected_attr_changed(*this, true);
     if (is_id && owner_doc) owner_doc->_on_id_changed(this, {}, attrs.back().second);
     if (auto* deps = style_deps(this)) deps->attr_changed(*this, key, nullptr, &attrs.back().second);
 }
@@ -318,6 +321,7 @@ void Node::set_attr(std::string_view name, std::string_view value) {
 void Node::remove_attr(std::string_view name) {
     const bool is_id = ascii_ieq(name, "id");
     if (owner_doc && connected && (is_id || ascii_ieq(name, "name"))) ++owner_doc->_names_gen;
+    const bool is_selected = tag == "option" && ascii_ieq(name, "selected");
     if (owner_doc && tag == "base") owner_doc->_base_known = false;
     if (owner_doc && connected) {
         if (is_stylesheet_node(this)) owner_doc->stylesheets_dirty = true;
@@ -329,6 +333,7 @@ void Node::remove_attr(std::string_view name) {
         if (ascii_ieq(it->first, name)) {
             const auto [key, old] = std::move(*it);
             attrs.erase(it);
+            if (is_selected) selected_attr_changed(*this, false);
             if (is_id && owner_doc && !old.empty()) owner_doc->_on_id_changed(this, old, {});
             if (auto* deps = style_deps(this)) deps->attr_changed(*this, key, &old, nullptr);
             return;
@@ -599,39 +604,115 @@ void collect_select_options(const Node* sel, std::vector<Node*>& out) {
 }
 } // namespace
 
+// Selectedness of the options of a <select> (HTML 4.10.7 and 4.10.10)
+namespace {
+bool own_selectedness(const Node& option) {
+    return option._form_state && option._form_state->checked_dirty ? option._form_state->checked : option.has_attr_lower("selected");
+}
+
+Node* select_of(const Node& option) {
+    Node* p = option.parent;
+    if (p && p->tag == "optgroup") p = p->parent;
+    return p && p->tag == "select" ? p : nullptr;
+}
+
+void store_selectedness(Node& option, bool on) {
+    const bool was = own_selectedness(option);
+    if (!option._form_state) option._form_state = std::make_unique<FormControlState>();
+    option._form_state->checked = on;
+    option._form_state->checked_dirty = true;
+    if (was == on) return;
+    if (auto* deps = style_deps(&option)) deps->state_changed(option, StyleState::Checked);
+}
+
+size_t options_key(const std::vector<Node*>& opts) {
+    size_t key = 1469598103934665603ull;
+    for (const Node* o : opts) key = (key ^ static_cast<size_t>(o->id)) * 1099511628211ull;
+    return key | 1;
+}
+} // namespace
+
+// The attribute changed: it counts until a script or the user has set the state
+static void selected_attr_changed(Node& option, bool on) {
+    if (option._form_state && option._form_state->value_dirty) return;
+    option._form_state.reset();
+    Node* sel = on ? select_of(option) : nullptr;
+    if (!sel || sel->has_attr_lower("multiple")) return;
+    std::vector<Node*> opts;
+    collect_select_options(sel, opts);
+    for (Node* o : opts) if (o != &option && own_selectedness(*o)) store_selectedness(*o, false);
+}
+
 Node* Node::selected_option() const {
     if (!is_element() || tag != "select") return nullptr;
     std::vector<Node*> opts;
     collect_select_options(this, opts);
-    if (opts.empty()) return nullptr;
-    for (Node* o : opts) {
-        if (o->has_attr_lower("selected")) return o;
+    if (has_attr_lower("multiple")) {
+        for (Node* o : opts) if (own_selectedness(*o)) return o;
+        return nullptr;
     }
-    return opts[0];
+    for (size_t i = opts.size(); i-- > 0;) if (own_selectedness(*opts[i])) return opts[i];
+    int lines = 0; // a list box can have none
+    if (parse_int(attr_lower("size"), lines) && lines > 1) return nullptr;
+    if (_form_state && _form_state->none_of && _form_state->none_of == options_key(opts)) return nullptr;
+    for (Node* o : opts)
+        if (!o->has_attr_lower("disabled") && !(o->parent->tag == "optgroup" && o->parent->has_attr_lower("disabled"))) return o;
+    return nullptr;
 }
 
 int Node::selected_option_index() const {
-    if (!is_element() || tag != "select") return -1;
+    const Node* selected = selected_option();
+    if (!selected) return -1;
     std::vector<Node*> opts;
     collect_select_options(this, opts);
-    if (opts.empty()) return -1;
-    for (size_t i = 0; i < opts.size(); ++i) {
-        if (opts[i]->has_attr_lower("selected")) return static_cast<int>(i);
-    }
-    return 0;
+    return static_cast<int>(std::find(opts.begin(), opts.end(), selected) - opts.begin());
+}
+
+bool Node::option_selected() const {
+    if (!is_element() || tag != "option") return false;
+    const Node* sel = select_of(*this);
+    return sel && !sel->has_attr_lower("multiple") ? sel->selected_option() == this : own_selectedness(*this);
+}
+
+void Node::set_option_selected(bool on) {
+    if (!is_element() || tag != "option") return;
+    store_selectedness(*this, on);
+    _form_state->value_dirty = true;
+    Node* sel = select_of(*this);
+    if (!sel) return;
+    if (auto* deps = style_deps(sel)) deps->state_changed(*sel, StyleState::Value);
+    if (sel->_form_state) sel->_form_state->none_of = 0;
+    if (!on || sel->has_attr_lower("multiple")) return;
+    std::vector<Node*> opts;
+    collect_select_options(sel, opts);
+    for (Node* o : opts) if (o != this && own_selectedness(*o)) store_selectedness(*o, false);
 }
 
 void Node::select_option_index(int idx) {
     if (!is_element() || tag != "select") return;
     std::vector<Node*> opts;
     collect_select_options(this, opts);
-    if (opts.empty()) return;
-    if (idx < 0) idx = 0;
-    if (idx >= static_cast<int>(opts.size())) idx = static_cast<int>(opts.size()) - 1;
-    for (size_t i = 0; i < opts.size(); ++i) {
-        if (static_cast<int>(i) == idx) opts[i]->set_attr("selected", "");
-        else opts[i]->remove_attr("selected");
+    for (Node* o : opts) if (own_selectedness(*o)) store_selectedness(*o, false);
+    if (!_form_state) _form_state = std::make_unique<FormControlState>();
+    _form_state->none_of = options_key(opts);
+    if (idx >= 0 && idx < static_cast<int>(opts.size())) opts[static_cast<size_t>(idx)]->set_option_selected(true);
+    else if (auto* deps = style_deps(this)) deps->state_changed(*this, StyleState::Value);
+}
+
+static std::string option_value(const Node& opt) {
+    return opt.has_attr_lower("value") ? std::string(opt.attr_lower("value")) : std::string(trim_view(opt.text_content()));
+}
+
+std::vector<std::string> Node::selected_values() const {
+    std::vector<Node*> opts;
+    collect_select_options(this, opts);
+    const Node* one = has_attr_lower("multiple") ? nullptr : selected_option();
+    std::vector<std::string> values;
+    for (const Node* o : opts) {
+        const bool disabled = o->has_attr_lower("disabled") || (o->parent->tag == "optgroup" && o->parent->has_attr_lower("disabled"));
+        if (!disabled && (one ? o == one : own_selectedness(*o))) values.push_back(option_value(*o));
     }
+    return values;
 }
 
 static std::string option_label(const Node& opt) {
@@ -877,10 +958,8 @@ void step_iso_time(int& hour, int& minute, int segment, int delta) {
 std::string Node::get_control_value() const {
     if (!is_element()) return {};
     if (tag == "select") {
-        Node* opt = selected_option();
-        if (!opt) return {};
-        if (opt->has_attr_lower("value")) return std::string(opt->attr_lower("value"));
-        return std::string(trim_view(opt->text_content()));
+        const Node* opt = selected_option();
+        return opt ? option_value(*opt) : std::string();
     }
     std::string raw;
     if (_form_state && _form_state->value_dirty) raw = _form_state->value;
@@ -912,14 +991,12 @@ void Node::set_control_value(std::string_view v) {
         std::vector<Node*> opts;
         collect_select_options(this, opts);
         for (size_t i = 0; i < opts.size(); ++i) {
-            std::string ov = opts[i]->has_attr_lower("value")
-                ? std::string(opts[i]->attr_lower("value"))
-                : std::string(trim_view(opts[i]->text_content()));
-            if (ov == v) {
+            if (option_value(*opts[i]) == v) {
                 select_option_index(static_cast<int>(i));
                 return;
             }
         }
+        select_option_index(-1);
         return;
     }
     std::string sanitized(v.data(), v.size());
@@ -957,6 +1034,11 @@ void Node::set_checked(bool c) {
 }
 
 void Node::reset_control() {
+    if (tag == "select") {
+        std::vector<Node*> opts;
+        collect_select_options(this, opts);
+        for (Node* o : opts) o->_form_state.reset();
+    }
     _form_state.reset();
     caret_pos = 0;
     if (auto* deps = style_deps(this)) {

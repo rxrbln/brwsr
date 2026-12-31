@@ -2338,7 +2338,7 @@ bool match_simple(const Node* node, const SimpleSelector& ss, PseudoElement expe
         case ParsedPseudo::Kind::Visited:
             return false;
         case ParsedPseudo::Kind::Checked:
-            if (!(node->is_checked() || (node->tag == "option" && node->has_attr_lower("selected")))) return false;
+            if (!(node->is_checked() || node->option_selected())) return false;
             break;
         case ParsedPseudo::Kind::Disabled:
             if (!node->is_disabled()) return false;

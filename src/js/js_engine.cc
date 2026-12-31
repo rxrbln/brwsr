@@ -5406,21 +5406,14 @@ constexpr const char* kWebApiPrelude = R"JS(
   class HTMLSelectElement extends HTMLElement {
     get options() { return this.querySelectorAll('option'); }
     get length() { return this.options.length; }
-    get selectedIndex() {
-      const opts = this.options;
-      for (let i = 0; i < opts.length; i++) if (opts[i].selected) return i;
-      return opts.length > 0 ? 0 : -1;
-    }
-    set selectedIndex(v) {
-      const opts = this.options;
-      const idx = Number(v) | 0;
-      for (let i = 0; i < opts.length; i++) opts[i].selected = (i === idx);
-    }
+    get type() { return _hasAttribute(this, 'multiple') ? 'select-multiple' : 'select-one'; }
+    get selectedIndex() { return _H.__brwsr_selected_index(this); }
+    set selectedIndex(v) { _H.__brwsr_selected_index(this, v | 0); }
     get selectedOptions() { return this.options.filter(o => o.selected); }
   }
   class HTMLOptionElement extends HTMLElement {
-    get selected() { return _hasAttribute(this, 'selected'); }
-    set selected(v) { if (v) _setAttribute(this, 'selected', ''); else _removeAttribute(this, 'selected'); }
+    get selected() { return _H.__brwsr_option_selected(this); }
+    set selected(v) { _H.__brwsr_option_selected(this, !!v); }
     get defaultSelected() { return _hasAttribute(this, 'selected'); }
     set defaultSelected(v) { if (v) _setAttribute(this, 'selected', ''); else _removeAttribute(this, 'selected'); }
     get text() { return this.textContent || ''; }
@@ -11185,6 +11178,7 @@ R"JS(
               continue;
             }
           }
+          if (el.localName === 'select') { for (const v of _H.__brwsr_selected_values(el)) this.append(nm, v); continue; }
           this.append(nm, el.value !== undefined ? el.value : '');
         }
       }
@@ -18778,7 +18772,6 @@ void install_native_dom_prototypes(DomBridge* b, JSObject* node_proto, JSObject*
     DEF_BOOL_ATTR(html_proto, "readOnly", "readonly");
     DEF_BOOL_ATTR(html_proto, "required", "required");
     DEF_BOOL_ATTR(html_proto, "multiple", "multiple");
-    DEF_BOOL_ATTR(html_proto, "selected", "selected");
     DEF_BOOL_ATTR(html_proto, "open", "open");
 #undef DEF_BOOL_ATTR
 
@@ -20775,6 +20768,34 @@ void init_dom_bindings(DomBridge* b) {
         return n ? fromPtr(TAG_STR, r->newString(n->attr("href"))) : JS_NULL;
     }, "__brwsr_base_href"));
 
+    // (select[, index]), (option[, selected])
+    set_hook(b, rt, "__brwsr_selected_index", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        Node* n = argc ? unwrap_node(r, a[0]) : nullptr;
+        if (!n || argc == 1) return fromNum(n ? n->selected_option_index() : -1);
+        n->select_option_index(static_cast<int>(toNumber(a[1])));
+        mark_dom_mutated(get_bridge(r)->doc, n, true, true);
+        return JS_UNDEF;
+    }, "__brwsr_selected_index"));
+    set_hook(b, rt, "__brwsr_selected_values", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        const Node* n = argc ? unwrap_node(r, a[0]) : nullptr;
+        std::vector<std::string> values;
+        if (n) values = n->selected_values();
+        JSArray* arr = r->newArray(0);
+        JSVal arr_v = fromPtr(TAG_ARR, arr);
+        GcFrame gf{r->gcTop, &arr_v, 1};
+        r->gcTop = &gf;
+        r->arrEnsure(arr, static_cast<u32>(values.size()));
+        for (const std::string& v : values) r->arrAppend(arr, fromPtr(TAG_STR, r->newString(v)));
+        r->gcTop = gf.prev;
+        return arr_v;
+    }, "__brwsr_selected_values"));
+    set_hook(b, rt, "__brwsr_option_selected", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        Node* n = argc ? unwrap_node(r, a[0]) : nullptr;
+        if (!n || argc == 1) return n && n->option_selected() ? JS_TRUE : JS_FALSE;
+        n->set_option_selected(a[1] == JS_TRUE);
+        mark_dom_mutated(get_bridge(r)->doc, n, true, true);
+        return JS_UNDEF;
+    }, "__brwsr_option_selected"));
     set_hook(b, rt, "__brwsr_reset_form", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
         auto* br = get_bridge(r);
         NodeRef form_ref((argc > 0) ? unwrap_node(r, a[0]) : nullptr);

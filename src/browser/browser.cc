@@ -10463,7 +10463,9 @@ void Browser::submit_form(NodeRef form, NodeRef submitter, bool fire_event, bool
                     } else if (!ascii_ieq(t, "file")) {
                         pairs.emplace_back(std::string(name), n->get_control_value());
                     }
-                } else if (n->tag == "textarea" || n->tag == "select") {
+                } else if (n->tag == "select") {
+                    for (const std::string& v : n->selected_values()) pairs.emplace_back(std::string(name), v);
+                } else if (n->tag == "textarea") {
                     pairs.emplace_back(std::string(name), n->get_control_value());
                 } else if (n->tag == "button" && n == submitter) {
                     pairs.emplace_back(std::string(name), std::string(n->attr("value")));

@@ -309,6 +309,23 @@ void test_interface_tags() {
                    "  return [get.call(new Uint8Array(1)), get.call(new Float64Array(1)), get.call([]), new Uint8Array(1)[Symbol.toStringTag]].join(); })()", "Uint8Array,Float64Array,,Uint8Array"));
 }
 
+// HTML 4.10.7 and 4.10.10: selectedness is a state of the option, the attribute only its default
+void test_select() {
+    Page p("<html><body><form id=f><select id=s name=s><option disabled>x</option><option value=a>A</option><optgroup><option value=b>B</option></optgroup></select>"
+           "<select id=m name=m multiple><option selected>1</option><option>2</option><option selected>3</option></select>"
+           "<select id=l size=4><option>1</option></select><select id=e></select></form></body></html>");
+    CHECK(p.expect("[s.type, m.type, l.type].join()", "select-one,select-multiple,select-one"));
+    CHECK(p.expect("[s.selectedIndex, s.options[0].selected, s.options[1].selected, s.value, m.selectedIndex, l.selectedIndex, e.selectedIndex].join()", "1,false,true,a,0,-1,-1"));
+    CHECK(p.expect("s.selectedIndex = 2; [s.value, s.options[1].selected, s.options[2].selected, s.options[2].hasAttribute('selected'), s.querySelector(':checked').value].join()", "b,false,true,false,b"));
+    CHECK(p.expect("s.options[1].selected = true; [s.selectedIndex, s.options[2].selected].join()", "1,false"));
+    CHECK(p.expect("s.value = 'none'; [s.selectedIndex, s.value, s.selectedOptions.length].join()", "-1,,0"));
+    CHECK(p.expect("s.options[2].setAttribute('selected', ''); s.selectedIndex", "-1"));
+    CHECK(p.expect("f.reset(); s.value", "b"));
+    CHECK(p.expect("s.options[2].removeAttribute('selected'); s.value", "a"));
+    CHECK(p.expect("m.options[1].selected = true; m.options[0].selected = false; [...m.selectedOptions].map(o => o.text).join()", "2,3"));
+    CHECK(p.expect("JSON.stringify([...new FormData(f)])", "[[\"s\",\"a\"],[\"m\",\"2\"],[\"m\",\"3\"]]"));
+}
+
 } // namespace
 
 void run_web_api_tests() {
@@ -328,4 +345,5 @@ void run_web_api_tests() {
     test_replaced_timers();
     test_navigator();
     test_interface_tags();
+    test_select();
 }
