@@ -226,8 +226,10 @@ struct Image {
         return valid_unlocked();
     }
     bool has_content() const {
-        if (has_deferred_svg.load(std::memory_order_acquire) && width > 0 && height > 0) return true;
-        return valid();
+#ifndef BRWSR_KRNL
+        std::lock_guard<std::mutex> lk(pixels_mu);
+#endif
+        return (has_deferred_svg.load(std::memory_order_acquire) && width > 0 && height > 0) || valid_unlocked();
     }
     bool is_animated() const { return frames.size() > 1u; }
     // Lock-free concurrent-safe pixel snapshot: static images incur zero atomic overhead;
