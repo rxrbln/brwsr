@@ -321,7 +321,7 @@ struct ParsedPseudo {
         SlottedFn,
         DirLtr,
         DirRtl,
-        DirOther,
+        Never, // valid, but matches nothing here
         Lang,
         Has,
         Not,

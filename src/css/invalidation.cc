@@ -174,7 +174,6 @@ void SelectorDeps::add_compound(const SimpleSelector& ss, Reach reach, const Dep
         case K::Defined: state(StyleState::Defined); break;
         case K::DirLtr:
         case K::DirRtl:
-        case K::DirOther:
         case K::Lang: {
             // Decided by the nearest ancestor-or-self with the attribute
             Dep d = dep;

@@ -111,12 +111,49 @@ inline bool match_an_plus_b(int a, int b, int idx) {
     return (diff % a == 0) && (diff / a >= 0);
 }
 
+template <size_t N>
+bool one_of(std::string_view s, const std::string_view (&names)[N]) {
+    return std::find(std::begin(names), std::end(names), s) != std::end(names);
+}
+
+// Pseudo-classes that make a selector valid although no element is ever in that state here.
+bool is_unmatched_pseudo_class(std::string_view p) {
+    static constexpr std::string_view kNames[] = {
+        "valid", "invalid", "user-valid", "user-invalid", "in-range", "out-of-range", "autofill", "-webkit-autofill",
+        "fullscreen", "-webkit-full-screen", "modal", "open", "popover-open", "picture-in-picture", "playing", "paused",
+        "seeking", "buffering", "stalled", "muted", "volume-locked", "current", "past", "future", "target-current",
+        "target-within", "local-link", "active-view-transition", "host-context(", "state(", "active-view-transition-type(",
+        // Parts of ::-webkit-scrollbar
+        "horizontal", "vertical", "increment", "decrement", "start", "end", "double-button", "single-button", "no-button", "corner-present",
+        "window-inactive"};
+    const size_t open = p.find('(');
+    return one_of(p.substr(0, open == std::string_view::npos ? open : open + 1), kNames);
+}
+
+bool is_pseudo_element_name(std::string_view p) {
+    static constexpr std::string_view kNames[] = {
+        "first-line", "first-letter", "marker", "placeholder", "selection", "backdrop", "file-selector-button", "cue",
+        "target-text", "spelling-error", "grammar-error", "search-text", "details-content", "checkmark", "picker-icon",
+        "column", "scroll-marker", "scroll-marker-group", "view-transition", "cue(", "part(", "highlight(", "picker(",
+        "scroll-button(", "view-transition-group(", "view-transition-image-pair(", "view-transition-old(",
+        "view-transition-new("};
+    const size_t open = p.find('(');
+    return p.rfind("-webkit-", 0) == 0 || one_of(p.substr(0, open == std::string_view::npos ? open : open + 1), kNames);
+}
+
 ParsedPseudo parse_pseudo_entry(std::string_view p) {
     ParsedPseudo pp;
     if (p.empty()) return pp;
+    if (is_unmatched_pseudo_class(p)) {
+        pp.kind = ParsedPseudo::Kind::Never;
+        return pp;
+    }
     const bool has_paren = (p.back() == ')' && p.find('(') != std::string_view::npos);
     if (!has_paren) {
         switch (p[0]) {
+        case '-':
+            if (p == "-webkit-any-link") pp.kind = ParsedPseudo::Kind::Link;
+            break;
         case 'a':
             if (p == "active") pp.kind = ParsedPseudo::Kind::Active;
             else if (p == "any-link") pp.kind = ParsedPseudo::Kind::Link;
@@ -212,10 +249,10 @@ ParsedPseudo parse_pseudo_entry(std::string_view p) {
         std::string_view d = trim_view(p.substr(4, p.size() - 5));
         if (ascii_ieq(d, "rtl")) pp.kind = ParsedPseudo::Kind::DirRtl;
         else if (ascii_ieq(d, "ltr")) pp.kind = ParsedPseudo::Kind::DirLtr;
-        else pp.kind = ParsedPseudo::Kind::DirOther;
+        else if (!d.empty()) pp.kind = ParsedPseudo::Kind::Never;
     } else if (p.rfind("lang(", 0) == 0) {
-        pp.kind = ParsedPseudo::Kind::Lang;
         std::string_view raw_t = trim_view(p.substr(5, p.size() - 6));
+        if (!raw_t.empty()) pp.kind = ParsedPseudo::Kind::Lang;
         if (raw_t.size() >= 2 && (raw_t.front() == '"' || raw_t.front() == '\''))
             raw_t = raw_t.substr(1, raw_t.size() - 2);
         pp.arg = ascii_lower(raw_t);
@@ -234,10 +271,12 @@ constexpr size_t kMaxSelectorCacheEntries = 1024;
 constexpr size_t kMaxCachedSelectorLen = 2048;
 
 // `nest` is the selector list of the enclosing style rule, which `&` stands for (CSS Nesting L1).
-SelectorListPtr parse_selector_list_cached(std::string_view input, int depth = 0, const SelectorListPtr* nest = nullptr);
+// An invalid selector makes the whole list invalid (empty); a forgiving list only drops that selector.
+SelectorListPtr parse_selector_list_cached(std::string_view input, int depth = 0, const SelectorListPtr* nest = nullptr,
+                                           bool forgiving = false);
 bool has_nest_selector(std::string_view s);
 std::vector<ComplexSelector> parse_selector_list_uncached(std::string_view input, int depth = 0,
-                                                          const SelectorListPtr* nest = nullptr);
+                                                          const SelectorListPtr* nest = nullptr, bool forgiving = false);
 ComplexSelector parse_complex_selector(std::string_view raw, int depth = 0, const SelectorListPtr* nest = nullptr);
 
 std::string strip_comments(std::string_view css) {
@@ -306,26 +345,59 @@ std::string read_css_ident(std::string_view s, size_t& pos) {
     return out;
 }
 
+// As read_css_ident(), but false where the CSS syntax starts no identifier: `1a`, `-`, `-1`.
+bool read_ident_token(std::string_view s, size_t& pos, std::string& out) {
+    auto starts_name = [&](size_t i) {
+        return i < s.size() && (is_ascii_alpha(s[i]) || s[i] == '_' || static_cast<uint8_t>(s[i]) >= 0x80u ||
+                                (s[i] == '\\' && i + 1 < s.size()));
+    };
+    const bool dash = pos < s.size() && s[pos] == '-';
+    if (!starts_name(pos + dash) && !(dash && pos + 1 < s.size() && s[pos + 1] == '-')) return false;
+    out = read_css_ident(s, pos);
+    return !out.empty();
+}
+
+// `prefix|` before a type or attribute name: 0 = none, 1 = any or no namespace, 2 = a named one (not supported).
+int read_namespace_prefix(std::string_view s, size_t& pos) {
+    size_t p = pos;
+    std::string name;
+    const bool any = p < s.size() && s[p] == '*';
+    if (any) ++p;
+    else read_ident_token(s, p, name);
+    if (p >= s.size() || s[p] != '|' || (p + 1 < s.size() && (s[p + 1] == '=' || s[p + 1] == '|'))) return 0;
+    pos = p + 1;
+    return name.empty() ? 1 : 2;
+}
+
 constexpr std::string_view kNestPseudo = "is(&)";
 
+// False for an invalid compound selector.
 bool parse_simple_selector(std::string_view s, size_t& pos, SimpleSelector& out, bool nested) {
     size_t n = s.size();
     bool any = false;
 
+    auto never = [&out] {
+        out.parsed_pseudos.emplace_back().kind = ParsedPseudo::Kind::Never;
+        out.pseudos.emplace_back();
+    };
+    std::string name;
+    const int ns = read_namespace_prefix(s, pos);
+    if (ns == 2) never();
     if (pos < n && s[pos] == '*') {
         out.tag = "*";
         ++pos;
         any = true;
-    } else if (pos < n && (is_ascii_alpha(s[pos]) || s[pos] == '_' || s[pos] == '-' || s[pos] == '\\')) {
-        std::string id = read_css_ident(s, pos);
-        if (!id.empty()) {
-            out.tag = ascii_lower(id);
-            any = true;
-        }
+    } else if (read_ident_token(s, pos, name)) {
+        out.tag = ascii_lower(name);
+        any = true;
+    } else if (ns != 0) {
+        return false;
     }
 
     while (pos < n) {
         char c = s[pos];
+        // Only pseudo-classes and further pseudo-elements may follow a pseudo-element
+        if (out.pseudo_element != PseudoElement::None && (c == '&' || c == '#' || c == '.' || c == '[')) return false;
         if (c == '&') {
             ++pos;
             any = true;
@@ -336,20 +408,20 @@ bool parse_simple_selector(std::string_view s, size_t& pos, SimpleSelector& out,
             out.parsed_pseudos.push_back(parse_pseudo_entry(name));
             out.pseudos.emplace_back(name);
         } else if (c == '#') {
-            ++pos;
-            std::string id = read_css_ident(s, pos);
-            if (!id.empty()) { out.id = std::move(id); any = true; }
-            else break;
+            if (!read_ident_token(s, ++pos, name)) return false;
+            out.id = std::move(name);
+            any = true;
         } else if (c == '.') {
-            ++pos;
-            std::string cls = read_css_ident(s, pos);
-            if (!cls.empty()) { out.classes.push_back(std::move(cls)); any = true; }
-            else break;
+            if (!read_ident_token(s, ++pos, name)) return false;
+            out.classes.push_back(std::move(name));
+            any = true;
         } else if (c == '[') {
             ++pos;
             while (pos < n && is_ascii_space(s[pos])) ++pos;
             AttrMatcher am;
-            am.name = ascii_lower(read_css_ident(s, pos));
+            if (read_namespace_prefix(s, pos) == 2) never();
+            if (!read_ident_token(s, pos, name)) return false;
+            am.name = ascii_lower(name);
             while (pos < n && is_ascii_space(s[pos])) ++pos;
             if (pos < n && s[pos] != ']') {
                 if (s[pos] == '=') { am.op = AttrMatcher::Op::Equals; ++pos; }
@@ -359,7 +431,10 @@ bool parse_simple_selector(std::string_view s, size_t& pos, SimpleSelector& out,
                     else if (s[pos] == '$') am.op = AttrMatcher::Op::Suffix;
                     else if (s[pos] == '*') am.op = AttrMatcher::Op::Substring;
                     else if (s[pos] == '|') am.op = AttrMatcher::Op::DashMatch;
+                    else return false;
                     pos += 2;
+                } else {
+                    return false;
                 }
                 while (pos < n && is_ascii_space(s[pos])) ++pos;
                 if (pos < n && (s[pos] == '"' || s[pos] == '\'')) {
@@ -369,17 +444,16 @@ bool parse_simple_selector(std::string_view s, size_t& pos, SimpleSelector& out,
                         am.value.push_back(s[pos++]);
                     }
                     if (pos < n) ++pos;
-                } else {
-                    size_t vs = pos;
-                    while (pos < n && !is_ascii_space(s[pos]) && s[pos] != ']') ++pos;
-                    am.value = std::string(s.substr(vs, pos - vs));
+                } else if (!read_ident_token(s, pos, am.value)) {
+                    return false;
                 }
                 while (pos < n && is_ascii_space(s[pos])) ++pos;
                 if (pos < n && (s[pos] == 'i' || s[pos] == 'I')) { am.case_insensitive = true; ++pos; }
+                else if (pos < n && (s[pos] == 's' || s[pos] == 'S')) ++pos;
+                while (pos < n && is_ascii_space(s[pos])) ++pos;
             }
-            size_t close = s.find(']', pos);
-            pos = (close == std::string_view::npos) ? n : (close + 1);
-            if (!am.name.empty()) out.attrs.push_back(std::move(am));
+            if (pos < n && s[pos++] != ']') return false;
+            out.attrs.push_back(std::move(am));
             any = true;
         } else if (c == ':') {
             ++pos;
@@ -394,27 +468,33 @@ bool parse_simple_selector(std::string_view s, size_t& pos, SimpleSelector& out,
                 char q = 0;
                 while (pos < n && depth > 0) {
                     char ch = s[pos++];
-                    if (q) { if (ch == '\\' && pos < n) ++pos; else if (ch == q) q = 0; }
+                    if (ch == '\\' && pos < n) ++pos;
+                    else if (q) { if (ch == q) q = 0; }
                     else if (ch == '"' || ch == '\'') q = ch;
                     else if (ch == '(') ++depth;
                     else if (ch == ')') --depth;
                 }
                 pname.append(s.substr(open, pos - open));
+                if (depth > 0) pname.push_back(')'); // closed by the end of the input
+                if (!dbl && pname.rfind("-webkit-any(", 0) == 0) pname.replace(0, 11, "is");
             }
             if (pname == "before") {
                 out.pseudo_element = PseudoElement::Before;
             } else if (pname == "after") {
                 out.pseudo_element = PseudoElement::After;
-            } else if (pname.rfind("slotted(", 0) == 0 && pname.back() == ')') {
+            } else if (dbl && pname.rfind("slotted(", 0) == 0) {
                 out.pseudo_element = PseudoElement::Slotted;
                 ParsedPseudo pp = parse_pseudo_entry(pname);
                 out.parsed_pseudos.push_back(std::move(pp));
                 out.pseudos.push_back(std::move(pname));
-            } else if (dbl || pname == "placeholder" || pname == "selection" ||
-                       pname == "first-line" || pname == "first-letter" || pname == "marker") {
+            } else if (dbl || pname == "first-line" || pname == "first-letter") {
+                if (!is_pseudo_element_name(pname)) return false;
                 out.pseudo_element = PseudoElement::Other;
             } else {
                 ParsedPseudo pp = parse_pseudo_entry(pname);
+                if (pp.kind == ParsedPseudo::Kind::Unknown || pp.kind == ParsedPseudo::Kind::SlottedFn) return false;
+                if (pp.kind >= ParsedPseudo::Kind::NthChild && pp.kind <= ParsedPseudo::Kind::NthLastOfType && !pp.nth_valid)
+                    return false;
                 if (pp.kind == ParsedPseudo::Kind::Scope) out.has_scope_pseudo = true;
                 else if (pp.kind == ParsedPseudo::Kind::Host || pp.kind == ParsedPseudo::Kind::HostFn)
                     out.has_host_pseudo = out.host_only = true;
@@ -486,6 +566,29 @@ void note_inner_list(ComplexSelector& cs, ParsedPseudo& pp, const std::vector<Co
     }
 }
 
+// Calls f with each trimmed part between top-level commas until it returns false; returns whether all passed.
+template <class F>
+bool split_selector_list(std::string_view input, F&& f) {
+    int paren = 0, brack = 0;
+    char q = 0;
+    size_t start = 0;
+    for (size_t i = 0; i < input.size(); ++i) {
+        const char c = input[i];
+        if (c == '\\') ++i;
+        else if (q) { if (c == q) q = 0; }
+        else if (c == '"' || c == '\'') q = c;
+        else if (c == '(') ++paren;
+        else if (c == ')' && paren > 0) --paren;
+        else if (c == '[') ++brack;
+        else if (c == ']' && brack > 0) --brack;
+        else if (c == ',' && paren == 0 && brack == 0) {
+            if (!f(trim_view(input.substr(start, i - start)))) return false;
+            start = i + 1;
+        }
+    }
+    return f(trim_view(input.substr(start)));
+}
+
 Specificity max_specificity(const std::vector<ComplexSelector>& list) {
     Specificity best{};
     for (const auto& sel : list)
@@ -500,8 +603,10 @@ ComplexSelector parse_complex_selector(std::string_view raw, int depth, const Se
     size_t pos = 0, n = s.size();
     while (pos < n) {
         SimpleSelector ss;
-        if (!parse_simple_selector(s, pos, ss, nest != nullptr)) break;
-        if (cs.parts.size() >= kMaxCompounds) return {};
+        if (!parse_simple_selector(s, pos, ss, nest != nullptr) || cs.parts.size() >= kMaxCompounds) return {};
+        // Lists in a selector take no pseudo-elements, and nothing is below or beside one
+        if (ss.pseudo_element != PseudoElement::None && depth > 0) return {};
+        if (!cs.parts.empty() && cs.parts.back().pseudo_element != PseudoElement::None) return {};
         Specificity spec;
         if (!ss.id.empty()) spec.a = 1;
         if (!ss.tag.empty() && ss.tag != "*") spec.c = 1;
@@ -528,13 +633,16 @@ ComplexSelector parse_complex_selector(std::string_view raw, int depth, const Se
             }
             if (p.rfind("where(", 0) == 0 && p.back() == ')') {
                 // :where() has zero specificity; still pre-parse inner selector list once
-                ss.pseudo_selectors[pi] = parse_selector_list_cached(std::string_view(p).substr(6, p.size() - 7), depth + 1, nest);
+                ss.pseudo_selectors[pi] = parse_selector_list_cached(std::string_view(p).substr(6, p.size() - 7), depth + 1, nest, true);
                 if (ss.pseudo_selectors[pi]) note_inner_list(cs, ss.parsed_pseudos[pi], *ss.pseudo_selectors[pi]);
                 continue;
             }
             if ((p.rfind("not(", 0) == 0 || p.rfind("is(", 0) == 0) && p.back() == ')') {
-                size_t open = p.find('(');
-                if (auto inner = parse_selector_list_cached(std::string_view(p).substr(open + 1, p.size() - open - 2), depth + 1, nest)) {
+                const size_t open = p.find('(');
+                const bool forgiving = p[0] == 'i';
+                auto inner = parse_selector_list_cached(std::string_view(p).substr(open + 1, p.size() - open - 2), depth + 1, nest, forgiving);
+                if (!forgiving && (!inner || inner->empty())) return {};
+                if (inner) {
                     ss.pseudo_selectors[pi] = inner;
                     spec.add(max_specificity(*inner));
                     note_inner_list(cs, ss.parsed_pseudos[pi], *inner);
@@ -543,51 +651,38 @@ ComplexSelector parse_complex_selector(std::string_view raw, int depth, const Se
             }
             if (p.rfind("slotted(", 0) == 0 && p.back() == ')') {
                 // CSS Scoping L1 §3.2: ::slotted(S) has specificity of pseudo-element (0,0,1) + S
-                if (auto inner = parse_selector_list_cached(std::string_view(p).substr(8, p.size() - 9), depth + 1, nest)) {
-                    ss.pseudo_selectors[pi] = inner;
-                    spec.add(max_specificity(*inner));
-                }
+                auto inner = parse_selector_list_cached(std::string_view(p).substr(8, p.size() - 9), depth + 1, nest);
+                if (!inner || inner->size() != 1 || inner->front().parts.size() != 1) return {};
+                spec.add(inner->front().specificity);
+                ss.pseudo_selectors[pi] = std::move(inner);
                 spec.add({0, 0, 1});
                 continue;
             }
             if (p.rfind("host(", 0) == 0 && p.back() == ')') {
                 // CSS Scoping L1 §3.1: :host(S) has specificity of pseudo-class (0,1,0) + S
-                if (auto inner = parse_selector_list_cached(std::string_view(p).substr(5, p.size() - 6), depth + 1, nest)) {
-                    ss.pseudo_selectors[pi] = inner;
-                    spec.add(max_specificity(*inner));
-                }
+                auto inner = parse_selector_list_cached(std::string_view(p).substr(5, p.size() - 6), depth + 1, nest);
+                if (!inner || inner->size() != 1 || inner->front().parts.size() != 1) return {};
+                spec.add(inner->front().specificity);
+                ss.pseudo_selectors[pi] = std::move(inner);
                 spec.add({0, 1, 0});
                 continue;
             }
             if (p.rfind("has(", 0) == 0 && p.back() == ')') {
-                std::string_view raw_has = trim_view(std::string_view(p).substr(4, p.size() - 5));
                 std::vector<HasBranch> branches;
-                size_t seg_s = 0;
-                int par = 0, brk = 0;
-                for (size_t hi = 0; hi <= raw_has.size(); ++hi) {
-                    if (hi < raw_has.size()) {
-                        char hc = raw_has[hi];
-                        if (hc == '(') ++par; else if (hc == ')' && par > 0) --par;
-                        else if (hc == '[') ++brk; else if (hc == ']' && brk > 0) --brk;
-                    }
-                    if (hi == raw_has.size() || (raw_has[hi] == ',' && par == 0 && brk == 0)) {
-                        std::string_view rel = trim_view(raw_has.substr(seg_s, hi - seg_s));
-                        seg_s = hi + 1;
-                        if (rel.empty()) continue;
-                        Combinator lead = Combinator::Descendant;
-                        std::string_view sub_sel = rel;
-                        if (rel[0] == '>') { lead = Combinator::Child; sub_sel = trim_view(rel.substr(1)); }
-                        else if (rel[0] == '+') { lead = Combinator::Adjacent; sub_sel = trim_view(rel.substr(1)); }
-                        else if (rel[0] == '~') { lead = Combinator::Sibling; sub_sel = trim_view(rel.substr(1)); }
-                        if (auto inner = parse_selector_list_cached(sub_sel, depth + 1, nest)) {
-                            if (!inner->empty()) {
-                                HasBranch br{lead, inner, {}};
-                                for (const auto& rel_sel : *inner) br.anchored.push_back(make_anchored_selector(lead, rel_sel));
-                                branches.push_back(std::move(br));
-                            }
-                        }
-                    }
-                }
+                const bool valid = split_selector_list(std::string_view(p).substr(4, p.size() - 5), [&](std::string_view rel) {
+                    Combinator lead = Combinator::Descendant;
+                    if (rel.empty()) return false;
+                    if (rel[0] == '>') lead = Combinator::Child;
+                    else if (rel[0] == '+') lead = Combinator::Adjacent;
+                    else if (rel[0] == '~') lead = Combinator::Sibling;
+                    auto inner = parse_selector_list_cached(rel.substr(lead != Combinator::Descendant), depth + 1, nest);
+                    if (!inner || inner->empty()) return false;
+                    HasBranch br{lead, inner, {}};
+                    for (const auto& rel_sel : *inner) br.anchored.push_back(make_anchored_selector(lead, rel_sel));
+                    branches.push_back(std::move(br));
+                    return true;
+                });
+                if (!valid) return {};
                 if (ss.pseudo_has_branches.size() <= pi) ss.pseudo_has_branches.resize(ss.pseudos.size());
                 // Selectors L4 §17: :has() weighs as much as its most specific argument
                 Specificity best{};
@@ -602,7 +697,8 @@ ComplexSelector parse_complex_selector(std::string_view raw, int depth, const Se
             if (const auto& pp = ss.parsed_pseudos[pi]; (pp.kind == ParsedPseudo::Kind::NthChild ||
                                                          pp.kind == ParsedPseudo::Kind::NthLastChild) && !pp.arg.empty()) {
                 ss.pseudo_selectors[pi] = parse_selector_list_cached(pp.arg, depth + 1, nest);
-                if (ss.pseudo_selectors[pi]) spec.add(max_specificity(*ss.pseudo_selectors[pi]));
+                if (!ss.pseudo_selectors[pi] || ss.pseudo_selectors[pi]->empty()) return {};
+                spec.add(max_specificity(*ss.pseudo_selectors[pi]));
             }
             spec.add({0, 1, 0});
         }
@@ -617,16 +713,11 @@ ComplexSelector parse_complex_selector(std::string_view raw, int depth, const Se
         else if (s[pos] == '+') { comb = Combinator::Adjacent; ++pos; }
         else if (s[pos] == '~') { comb = Combinator::Sibling; ++pos; }
         else if (saw_ws) comb = Combinator::Descendant;
-        else break;
+        else return {};
         while (pos < n && is_ascii_space(s[pos])) ++pos;
-        if (pos < n) cs.combinators.push_back(comb);
+        cs.combinators.push_back(comb);
     }
-    if (pos < n || cs.combinators.size() + 1 != cs.parts.size()) {
-        cs.parts.clear();
-        cs.combinators.clear();
-        cs.ancestor_bloom = 0;
-        return cs;
-    }
+    if (cs.combinators.size() + 1 != cs.parts.size()) return {};
     // Precompute 64-bit bloom filter of mandatory strict-ancestor tags/IDs/classes.
     // Every compound `parts[i]` followed by Child ('>') or Descendant (' ') MUST match
     // a strict ancestor of the subject `parts.back()` (even if siblings follow later).
@@ -2155,8 +2246,6 @@ bool match_simple(const Node* node, const SimpleSelector& ss, PseudoElement expe
             if (pp.kind == ParsedPseudo::Kind::DirLtr && is_rtl) return false;
             break;
         }
-        case ParsedPseudo::Kind::DirOther:
-            break;
         case ParsedPseudo::Kind::Lang: {
             std::string_view doc_lang = "en";
             for (const Node* cur = node; cur; cur = cur->parent) {
@@ -2221,6 +2310,7 @@ bool match_simple(const Node* node, const SimpleSelector& ss, PseudoElement expe
             if (!match_an_plus_b(pp.nth_a, pp.nth_b, idx)) return false;
             break;
         }
+        case ParsedPseudo::Kind::Never:
         case ParsedPseudo::Kind::Unknown:
             return false;
         }
@@ -2265,43 +2355,31 @@ Match match_from(const Node* node, const ComplexSelector& sel, size_t idx, Pseud
     return Match::FailsCompletely;
 }
 
-std::vector<ComplexSelector> parse_selector_list_uncached(std::string_view input, int depth, const SelectorListPtr* nest) {
+std::vector<ComplexSelector> parse_selector_list_uncached(std::string_view input, int depth, const SelectorListPtr* nest,
+                                                          bool forgiving) {
     std::vector<ComplexSelector> out;
     if (depth > 16) return out;
-    size_t i = 0, n = input.size(), start = 0;
-    int paren = 0, brack = 0;
-    char q = 0;
-    while (i <= n) {
-        if (i < n) {
-            char c = input[i];
-            if (q) { if (c == '\\' && i + 1 < n) { i += 2; continue; } else if (c == q) q = 0; }
-            else if (c == '"' || c == '\'') q = c;
-            else if (c == '\\' && i + 1 < n) { i += 2; continue; }
-            else if (c == '(') ++paren;
-            else if (c == ')' && paren > 0) --paren;
-            else if (c == '[') ++brack;
-            else if (c == ']' && brack > 0) --brack;
-        }
-        if (i == n || (input[i] == ',' && paren == 0 && brack == 0 && !q)) {
-            auto cs = parse_complex_selector(input.substr(start, i - start), depth, nest);
-            if (!cs.parts.empty()) out.push_back(std::move(cs));
-            start = i + 1;
-        }
-        ++i;
-    }
+    const bool valid = split_selector_list(input, [&](std::string_view part) {
+        auto cs = parse_complex_selector(part, depth, nest);
+        if (cs.parts.empty()) return forgiving;
+        out.push_back(std::move(cs));
+        return true;
+    });
+    if (!valid) out.clear();
     return out;
 }
 
-SelectorListPtr parse_selector_list_cached(std::string_view input, int depth, const SelectorListPtr* nest) {
+SelectorListPtr parse_selector_list_cached(std::string_view input, int depth, const SelectorListPtr* nest, bool forgiving) {
     if (depth > 16) return {};
     std::string_view trimmed = trim_view(input);
     if (trimmed.empty()) return {};
     const bool uses_nest = nest && has_nest_selector(trimmed);
     if (uses_nest || trimmed.size() > kMaxCachedSelectorLen) {
         return std::make_shared<const std::vector<ComplexSelector>>(
-            parse_selector_list_uncached(trimmed, depth, nest));
+            parse_selector_list_uncached(trimmed, depth, nest, forgiving));
     }
-    std::string key(trimmed);
+    std::string key(1, forgiving ? 'f' : 's');
+    key.append(trimmed);
     {
 #ifndef BRWSR_KRNL
         std::lock_guard<std::mutex> lock(g_selector_cache_mu);
@@ -2313,7 +2391,7 @@ SelectorListPtr parse_selector_list_cached(std::string_view input, int depth, co
     }
     // Parse outside the lock so nested :is()/:not()/:where()/:has() calls cannot deadlock.
     auto parsed = std::make_shared<const std::vector<ComplexSelector>>(
-        parse_selector_list_uncached(trimmed, depth));
+        parse_selector_list_uncached(trimmed, depth, nullptr, forgiving));
     {
 #ifndef BRWSR_KRNL
         std::lock_guard<std::mutex> lock(g_selector_cache_mu);

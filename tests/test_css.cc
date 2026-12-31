@@ -1159,6 +1159,48 @@ void test_number_syntax() {
     CHECK(p["x"].line_height_px == 20.0f && p["x"].opacity == 0.5f && !p["x"].transforms.empty());
 }
 
+void test_selector_validity() {
+    const char* valid[] = {
+        "a", "*", "*|a", "*|*", "|a", "svg|a", "ä", "-a", "--a", ".-a", "#\\31 a", ".a\\,b", "a>b", "a + b", "a~b", "[a]", "[ a = b ]", "[a='1' i]",
+        "[a=b s]", "[*|a]", "[a|=b]", "[a=\"]\"]", ":is()", ":is(:nosuch)", ":where(:nosuch, .a)", ":not(.a", ":valid", ":invalid", ":fullscreen", ":autofill",
+        ":host-context(.a)", ":state(x)", ":-webkit-any(a, b)", ":-webkit-any-link", ":dir(foo)", "::-webkit-scrollbar", "::-webkit-scrollbar-button:single-button:vertical:decrement", "::-webkit-foo:hover", "::part(x)", "::cue",
+        "::marker", "a::before", "a:first-line", ":before", "::before:hover", ":has(> a, + b)", ":has([a=')'], [a=','])", ":nth-child(2n of a, b)", "::slotted(.a)::before",
+        ":host(.a) b", ":lang(\"en\")"};
+    const char* invalid[] = {
+        "", ",", "a,", ",a", "a,,b", "a:nosuch", "a, b:nosuch", "a::nosuch", "::-moz-foo", ":-ms-input-placeholder", ":-moz-focusring", ":", "::", "a:", ".", "#", "a.", "a#",
+        ".1a", "#1a", ".-", ".-1", "1", "a >", "> a", "a > > b", "a !", "a*", "a||b", "[", "[]", "[=a]", "[a=]", "[a=1]", "[a!=b]", "[a b]", "[a=b x]", "[a=b i x]", ":not()",
+        ":not(:nosuch)", ":not(a, :nosuch)", ":not", ":has()", ":has(:nosuch)", ":has(a,,b)", ":has(>)", ":hover()", ":nth-child(foo)", ":nth-child(2 of :nosuch)", ":nth-child()",
+        ":lang()", ":dir()", ":host()", ":host(a b)", ":slotted(a)", "::slotted(a b)", ":marker", ":selection", "::hover", "a::before b", "a::before > b", "::before.a",
+        ":not(::before)", ":contains(a)"};
+    for (const char* s : valid) {
+        const bool ok = !parse_selector_list(s).empty();
+        if (!ok) std::fprintf(stderr, "selector '%s' is valid\n", s);
+        CHECK(ok);
+    }
+    for (const char* s : invalid) {
+        const bool ok = parse_selector_list(s).empty();
+        if (!ok) std::fprintf(stderr, "selector '%s' is invalid\n", s);
+        CHECK(ok);
+    }
+
+    // An invalid selector drops the whole rule, except within :is() and :where()
+    Styled p(".a:nosuch, .b { color: red } .c::nosuch, .d { color: red } .e:valid, .f, .f::-webkit-x { color: red }"
+             ":is(.g:nosuch, .h) { color: red } .i { .x:nosuch, & { color: red } } @scope (.j:nosuch, .j) { .j { color: red } }"
+             "@supports selector(:nosuch) { .k { color: red } } @supports selector(:valid) { .l { color: red } } i:not(:valid) { color: red }"
+             ":is(.m) { color: red } @supports not selector(.m, ) { .n { color: red } }",
+             "<p id=b class=b></p><p id=d class=d></p><p id=f class=f></p><p id=h class=h></p><p id=i class=i></p><p id=j class=j></p>"
+             "<p id=k class=k></p><p id=l class=l></p><i id=n></i><p id=m class=m></p><p id=o class=n></p>");
+    for (const char* id : {"f", "h", "l", "n", "m", "o"}) CHECK(p.red(id));
+    for (const char* id : {"b", "d", "i", "j", "k"}) CHECK(!p.red(id));
+
+    // Namespaces: `*|` is any, a named one matches nothing
+    auto doc = parse_html("<!DOCTYPE html><p a=1></p>");
+    CHECK(query_selector(doc->root.get(), "*|p[*|a]") != nullptr);
+    CHECK(query_selector(doc->root.get(), "x|p") == nullptr && query_selector(doc->root.get(), "p[x|a]") == nullptr);
+    CHECK(query_selector(doc->root.get(), "x|q, p") != nullptr);
+    CHECK(query_selector(doc->root.get(), "p:not([a='1'") == nullptr && query_selector(doc->root.get(), "p:not([a='2'") != nullptr);
+}
+
 } // namespace
 
 void run_css_tests() {
@@ -1188,4 +1230,5 @@ void run_css_tests() {
     test_math_with_percentages();
     test_grid_auto_repeat();
     test_number_syntax();
+    test_selector_validity();
 }
