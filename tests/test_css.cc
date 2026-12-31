@@ -2033,6 +2033,130 @@ void test_floats_in_lines() {
     }
 }
 
+// CSS Grid 8.5 and 12: cells of the items and widths of columns; left, top and width as in the reference engine
+void test_grid_column_sizes() {
+    Browser b(1280, 800, true);
+    b.load_html(R"_(<!doctype html><style>body{margin:0;font-size:0}.g{display:grid;width:400px}u{display:inline-block;height:20px;width:40px}p{margin:0;height:20px}</style>
+        <div class=g style="grid-template-columns:100px auto"><p id=a1><u></u></p><p id=a2><u></u></p></div>
+        <div class=g style="grid-template-columns:auto auto"><p id=b1><u></u></p><p id=b2><u style="width:120px"></u></p></div>
+        <div class=g style="grid-template-columns:1fr 1fr"><p id=c1><u style="width:300px"></u></p><p id=c2><u></u></p></div>
+        <div class=g style="grid-template-columns:minmax(0,1fr) 1fr"><p id=d1><u style="width:300px"></u></p><p id=d2><u></u></p></div>
+        <div class=g style="grid-template-columns:1fr 1fr"><p id=e1 style="overflow:hidden"><u style="width:300px"></u></p><p id=e2></p></div>
+        <div class=g style="grid-template-columns:minmax(50px,100px) minmax(100px,1fr)"><p id=f1></p><p id=f2></p></div>
+        <div class=g style="grid-template-columns:max-content 1fr min-content"><p id=g1><u></u><u></u></p><p id=g2></p><p id=g3><u></u><u></u></p></div>
+        <div class=g style="grid-template-columns:auto 165px"><p id=h1 style="grid-column:span 2"><u style="width:300px"></u></p><p id=h2></p><p id=h3></p></div>
+        <div class=g style="grid-template-columns:auto auto;justify-content:start"><p id=i1><u></u></p><p id=i2><u></u><u></u></p></div>
+        <div class=g style="grid-template-columns:auto auto;justify-content:center"><p id=j1><u></u></p><p id=j2><u></u><u></u></p></div>
+        <div class=g style="grid-template-columns:auto auto auto"><p id=k1 style="grid-column:span 2"><u style="width:300px"></u></p><p id=k2><u></u></p><p id=k3><u></u></p><p id=k4></p><p id=k5></p></div>
+        <div class=g style="grid-template-columns:50px 1fr;width:200px"><p id=l1><u style="width:300px"></u></p><p id=l2><u style="width:300px"></u></p></div>
+        <div class=g style="grid-template-columns:auto 1fr;width:200px"><p id=m1><u></u><u></u><u></u></p><p id=m2><u></u><u></u><u></u><u></u></p></div>
+        <div class=g style="grid-template-columns:fit-content(100px) 1fr"><p id=n1><u></u><u></u><u></u></p><p id=n2></p></div>
+        <div class=g style="grid-template-columns:0.2fr 0.3fr"><p id=o1></p><p id=o2></p></div>
+        <div class=g style="grid-template-columns:50% 50%;column-gap:20px"><p id=q1></p><p id=q2></p></div>
+        <div class=g style="grid-template-columns:repeat(3,minmax(auto,120px))"><p id=r1></p><p id=r2></p><p id=r3></p></div>
+        <div style="display:inline-grid;grid-template-columns:1fr 1fr" id=s0><p id=s1><u></u></p><p id=s2><u></u><u></u></p></div>
+        <div class=g style="grid-template-columns:auto auto;width:100px"><p id=t1><u></u><u></u><u></u></p><p id=t2><u></u><u></u></p></div>
+        <div class=g style="grid-template-columns:1fr auto"><p id=u1></p><p id=u2 style="justify-self:end"><u></u></p></div>
+        <div class=g style="grid-template-columns:2fr 1fr"><p id=v1 style="grid-column:span 2"></p><p id=v2></p><p id=v3></p></div>
+        <div class=g style="grid-template-columns:minmax(min-content,200px) 100px minmax(100px,max-content)"><p id=w1><u></u></p><p id=w2></p><p id=w3><u></u><u></u><u></u></p></div>
+        <div class=g style="grid-auto-flow:column;grid-template-rows:20px 20px;grid-auto-columns:50px 1fr"><p id=x1></p><p id=x2></p><p id=x3></p><p id=x4></p><p id=x5 style="grid-row:span 2"></p></div>
+        <div class=g style="grid-template-columns:repeat(3,1fr);grid-auto-flow:dense"><p id=y1 style="grid-column:span 2"></p><p id=y2 style="grid-column:span 2"></p><p id=y3></p><p id=y4></p></div>
+        <div class=g style="grid-template-columns:repeat(3,1fr)"><p id=z1 style="order:2"></p><p id=z2></p><p id=z3 style="grid-column:1/-1"></p></div>
+        <div style="display:flex;width:400px"><div style="display:grid;grid-template-columns:repeat(2,minmax(60px,1fr));gap:10px" id=A0><p id=A1><u></u></p><p id=A2><u style="width:90px"></u></p></div><p id=A3></p></div>
+        <div style="width:min-content;display:grid;grid-template-columns:auto 1fr" id=B0><p id=B1><u></u><u></u></p><p id=B2><u></u><u></u></p></div>
+        <div class=g style="grid-template-columns:fit-content auto;width:100px"><p id=C1></p><p id=C2></p></div>
+        <div class=g style="grid-template-columns:1fr 1fr"><p id=D1 style="min-width:250px"></p><p id=D2></p></div>
+        <div class=g style="grid-template-columns:auto 1fr 1fr"><p id=E1 style="grid-column:span 2"><u style="width:300px"></u></p><p id=E2></p><p id=E3><u></u></p></div>
+        <div class=g style="justify-content:space-between;grid-template-columns:auto auto auto"><p id=F1><u></u></p><p id=F2><u></u></p><p id=F3><u></u></p></div>
+        <div class=g style="grid-template-columns:100px"><p id=G1 style="grid-column:3"><u></u></p></div>)_", Url::parse("https://columns.test/"));
+    b.update();
+    const struct { const char* id; float x, y, w; } want[] = {
+        {"a1", 0, 0, 100}, {"a2", 100, 0, 300}, {"b1", 0, 20, 160}, {"b2", 160, 20, 240}, {"c1", 0, 40, 300}, {"c2", 300, 40, 100}, {"d1", 0, 60, 200},
+        {"d2", 200, 60, 200}, {"e1", 0, 80, 200}, {"e2", 200, 80, 200}, {"f1", 0, 100, 100}, {"f2", 100, 100, 300}, {"g1", 0, 120, 80},
+        {"g2", 80, 120, 280}, {"g3", 360, 120, 40}, {"h1", 0, 140, 400}, {"h2", 0, 160, 235}, {"h3", 235, 160, 165}, {"i1", 0, 180, 40},
+        {"i2", 40, 180, 80}, {"j1", 140, 200, 40}, {"j2", 180, 200, 80}, {"k1", 0, 220, 340}, {"k2", 340, 220, 60}, {"k3", 0, 240, 190},
+        {"k4", 190, 240, 150}, {"k5", 340, 240, 60}, {"l1", 0, 260, 50}, {"l2", 50, 260, 300}, {"m1", 0, 280, 120}, {"m2", 120, 280, 80},
+        {"n1", 0, 300, 100}, {"n2", 100, 300, 300}, {"o1", 0, 320, 80}, {"o2", 80, 320, 120}, {"q1", 0, 340, 200}, {"q2", 220, 340, 200},
+        {"r1", 0, 360, 120}, {"r2", 120, 360, 120}, {"r3", 240, 360, 120}, {"s0", 0, 380, 160}, {"s1", 0, 380, 80}, {"s2", 80, 380, 80},
+        {"t1", 0, 400, 50}, {"t2", 50, 400, 50}, {"u1", 0, 420, 360}, {"u2", 360, 420, 40}, {"v1", 0, 440, 399.984}, {"v2", 0, 460, 266.656},
+        {"v3", 266.656, 460, 133.328}, {"w1", 0, 480, 180}, {"w2", 180, 480, 100}, {"w3", 280, 480, 120}, {"x1", 0, 500, 50}, {"x2", 0, 520, 50},
+        {"x3", 50, 500, 300}, {"x4", 50, 520, 300}, {"x5", 350, 500, 50}, {"y1", 0, 540, 266.656}, {"y2", 0, 560, 266.656},
+        {"y3", 266.656, 540, 133.328}, {"y4", 266.656, 560, 133.328}, {"z1", 0, 620, 133.328}, {"z2", 0, 580, 133.328}, {"z3", 0, 600, 400},
+        {"A0", 0, 640, 190}, {"A1", 0, 640, 90}, {"A2", 100, 640, 90}, {"A3", 190, 640, 0}, {"B0", 0, 660, 80}, {"B1", 0, 660, 40},
+        {"B2", 40, 660, 40}, {"C1", 0, 680, 100}, {"C2", 0, 700, 100}, {"D1", 0, 720, 250}, {"D2", 250, 720, 150}, {"E1", 0, 740, 220},
+        {"E2", 220, 740, 180}, {"E3", 0, 760, 40}, {"F1", 0, 780, 40}, {"F2", 180, 780, 40}, {"F3", 360, 780, 40}, {"G1", 230, 800, 170}};
+    for (const auto& w : want) {
+        const LayoutBox* box = b.layout_root()->find_box(b.document()->get_element_by_id(w.id));
+        const Rect r = box ? box->border_box : Rect{-1, -1, -1, -1};
+        const bool ok = std::fabs(r.x - w.x) < 0.6f && std::fabs(r.y - w.y) < 0.6f && std::fabs(r.w - w.w) < 0.6f;
+        if (!ok) std::fprintf(stderr, "column %s: %g %g %g, not %g %g %g\n", w.id, r.x, r.y, r.w, w.x, w.y, w.w);
+        CHECK(ok);
+    }
+    // Text in a grid is an item
+    b.load_html("<!doctype html><button style='display:grid;place-items:center;width:200px;height:50px'>Go<i>on</i></button>", Url::parse("https://columns.test/2"));
+    b.update();
+    std::string text;
+    std::vector<const LayoutBox*> work{b.layout_root()};
+    while (!work.empty()) {
+        const LayoutBox* box = work.back();
+        work.pop_back();
+        for (const InlineRun& r : box->inline_runs) text += r.text;
+        for (const auto& ch : box->children) work.push_back(ch.get());
+    }
+    CHECK(text == "Goon" || text == "onGo");
+}
+
+// CSS Grid 12: heights of rows; top and height of each box as in the reference engine
+void test_grid_row_sizes() {
+    Browser b(1280, 800, true);
+    b.load_html(R"_(<!doctype html><style>body{margin:0;font:16px/20px monospace}.g{display:grid;width:300px}i{display:block;height:20px}</style>
+        <div class=g id=a0 style="min-height:200px;grid-template-rows:auto 1fr auto"><i id=a1></i><i id=a2></i><i id=a3></i></div>
+        <div class=g id=b0 style="min-height:200px"><p id=b1 style="margin:0">x</p><p id=b2 style="margin:0">x</p></div>
+        <div class=g id=c0 style="height:200px"><p id=c1 style="margin:0">x</p><p id=c2 style="margin:0">x</p></div>
+        <div class=g id=d0 style="height:200px;align-content:start"><p id=d1 style="margin:0">x</p><p id=d2 style="margin:0">x</p></div>
+        <div class=g id=e0 style="height:200px;grid-template-rows:50px auto"><p id=e1 style="margin:0">x</p><p id=e2 style="margin:0">x</p></div>
+        <div class=g id=f0 style="grid-template-rows:1fr 1fr"><i id=f1></i><i id=f2 style="height:60px"></i></div>
+        <div class=g id=g0 style="grid-template-rows:1fr 2fr"><i id=g1></i><i id=g2 style="height:60px"></i></div>
+        <div class=g id=h0 style="grid-template-columns:100px 100px"><i id=h1 style="grid-row:span 3;height:120px"></i><i id=h2></i><i id=h3></i><i id=h4></i></div>
+        <div class=g id=i0 style="grid-template-columns:100px 100px;grid-template-rows:auto 1fr"><i id=i1 style="grid-row:span 2;height:120px"></i><i id=i2></i><i id=i3></i></div>
+        <div class=g id=j0 style="grid-template-rows:minmax(30px,50px) minmax(10px,auto)"><i id=j1 style="height:80px"></i><i id=j2></i></div>
+        <div class=g id=k0 style="height:200px;grid-template-rows:minmax(30px,50px) minmax(0,1fr)"><i id=k1></i><i id=k2 style="height:300px"></i></div>
+        <div class=g id=l0 style="height:200px;grid-template-rows:minmax(auto,100px) minmax(40px,100px)"><i id=l1></i><i id=l2></i></div>
+        <div class=g id=m0 style="height:100px;grid-template-rows:1fr 1fr"><i id=m1 style="height:80px"></i><i id=m2></i></div>
+        <div class=g id=n0 style="height:100px;grid-template-rows:0.2fr 0.3fr"><i id=n1></i><i id=n2></i></div>
+        <div class=g id=o0 style="grid-template-rows:repeat(2,40px);grid-template-columns:100px 100px"><i id=o1 style="grid-row:span 2;height:120px"></i><i id=o2></i><i id=o3></i><i id=o4></i></div>
+        <div class=g id=q0 style="height:0;grid-template-rows:0fr"><p id=q1 style="overflow:hidden;margin:0">x</p></div>
+        <div class=g id=r0 style="grid-template-rows:0fr"><p id=r1 style="overflow:hidden;margin:0;">x</p></div>
+        <div class=g id=s0 style="grid-template-rows:0fr"><p id=s1 style="margin:0">x</p></div>
+        <div class=g id=t0 style="grid-template-rows:50% auto"><i id=t1></i><i id=t2></i></div>
+        <div class=g id=u0 style="height:100px;grid-template-rows:20px"></div>
+        <div class=g id=v0 style="grid-template-rows:20px 30px;row-gap:10px"></div>
+        <div class=g id=w0 style="grid-template-rows:20px 30px 40px;row-gap:10px"><i id=w1></i></div>
+        <div class=g id=x0 style="min-height:100px;grid-template-rows:1fr;align-items:center"><i id=x1></i></div>
+        <div class=g id=y0 style="height:100px;grid-template-rows:min-content auto max-content"><p id=y1 style="margin:0">x</p><p id=y2 style="margin:0">x</p><p id=y3 style="margin:0">x</p></div>
+        <div class=g id=z0 style="max-height:50px;grid-template-rows:1fr"><i id=z1 style="height:80px"></i></div>
+        <div class=g id=A0 style="grid-template-rows:fit-content(30px) auto"><i id=A1 style="height:80px"></i><i id=A2></i></div>)_", Url::parse("https://rows.test/"));
+    b.update();
+    const struct { const char* id; float y, h; } want[] = {
+        {"a0", 0, 200}, {"a1", 0, 20}, {"a2", 20, 20}, {"a3", 180, 20}, {"b0", 200, 200}, {"b1", 200, 100}, {"b2", 300, 100}, {"c0", 400, 200},
+        {"c1", 400, 100}, {"c2", 500, 100}, {"d0", 600, 200}, {"d1", 600, 20}, {"d2", 620, 20}, {"e0", 800, 200}, {"e1", 800, 50}, {"e2", 850, 150},
+        {"f0", 1000, 120}, {"f1", 1000, 20}, {"f2", 1060, 60}, {"g0", 1120, 90}, {"g1", 1120, 20}, {"g2", 1150, 60}, {"h0", 1210, 120},
+        {"h1", 1210, 120}, {"h2", 1210, 20}, {"h3", 1250, 20}, {"h4", 1290, 20}, {"i0", 1330, 120}, {"i1", 1330, 120}, {"i2", 1330, 20},
+        {"i3", 1350, 20}, {"j0", 1450, 70}, {"j1", 1450, 80}, {"j2", 1500, 20}, {"k0", 1520, 200}, {"k1", 1520, 20}, {"k2", 1570, 300},
+        {"l0", 1720, 200}, {"l1", 1720, 20}, {"l2", 1820, 20}, {"m0", 1920, 100}, {"m1", 1920, 80}, {"m2", 2000, 20}, {"n0", 2020, 100},
+        {"n1", 2020, 20}, {"n2", 2040, 20}, {"o0", 2120, 100}, {"o1", 2120, 120}, {"o2", 2120, 20}, {"o3", 2160, 20}, {"o4", 2200, 20},
+        {"q0", 2220, 0}, {"q1", 2220, 0}, {"r0", 2220, 0}, {"r1", 2220, 0}, {"s0", 2220, 20}, {"s1", 2220, 20}, {"t0", 2240, 40}, {"t1", 2240, 20},
+        {"t2", 2260, 20}, {"u0", 2280, 100}, {"v0", 2380, 60}, {"w0", 2440, 110}, {"w1", 2440, 20}, {"x0", 2550, 100}, {"x1", 2590, 20},
+        {"y0", 2650, 100}, {"y1", 2650, 20}, {"y2", 2670, 60}, {"y3", 2730, 20}, {"z0", 2750, 50}, {"z1", 2750, 80}, {"A0", 2800, 100},
+        {"A1", 2800, 80}, {"A2", 2880, 20}};
+    for (const auto& w : want) {
+        const LayoutBox* box = b.layout_root()->find_box(b.document()->get_element_by_id(w.id));
+        const bool ok = box && std::fabs(box->border_box.y - w.y) < 0.6f && std::fabs(box->border_box.h - w.h) < 0.6f;
+        if (!ok) std::fprintf(stderr, "row %s: %g %g, not %g %g\n", w.id, box ? box->border_box.y : -1.0f, box ? box->border_box.h : -1.0f, w.y, w.h);
+        CHECK(ok);
+    }
+}
+
 // The lines of an element go through what is in it, but not into floats and inline-blocks; numbers of the reference engine
 void test_text_lines() {
     Browser b(800, 600, true);
@@ -2529,6 +2653,8 @@ void run_css_tests() {
     test_overflow_wrap();
     test_unknown_keywords();
     test_floats_in_lines();
+    test_grid_row_sizes();
+    test_grid_column_sizes();
     test_text_lines();
     test_replaced_gives_way();
     test_sticky();

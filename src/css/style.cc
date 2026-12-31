@@ -687,23 +687,18 @@ bool parse_grid_tracks(std::string_view raw, float font_px, float root_px, float
                 Length lo, hi;
                 bool ok_lo = parse_length(inner.substr(0, comma), lo, font_px, root_px, vw, vh);
                 bool ok_hi = parse_length(inner.substr(comma + 1), hi, font_px, root_px, vw, vh);
-                if (ok_lo && ok_hi) {
-                    tracks.push_back(GridTrack::minmax(lo, hi));
-                    lines.emplace_back();
-                    continue;
-                }
-                if (ok_hi) {
-                    tracks.push_back(GridTrack::single(hi));
-                    lines.emplace_back();
-                    continue;
-                }
+                if (!ok_lo || !ok_hi || lo.unit == Length::Unit::Fr || lo.unit == Length::Unit::FitContent || hi.unit == Length::Unit::FitContent) return false;
+                tracks.push_back(GridTrack::minmax(lo, hi));
+                lines.emplace_back();
+                continue;
             }
         }
         Length l;
-        if (parse_length(tok, l, font_px, root_px, vw, vh)) {
-            tracks.push_back(GridTrack::single(l));
-            lines.emplace_back();
-        }
+        const bool fit = ascii_istarts_with(tok, "fit-content(") && tok.back() == ')';
+        if (!parse_length(fit ? tok.substr(12, tok.size() - 13) : tok, l, font_px, root_px, vw, vh)) return false;
+        if (l.unit == Length::Unit::FitContent || (fit && (l.is_auto() || l.is_intrinsic() || l.unit == Length::Unit::Fr))) return false;
+        tracks.push_back(fit ? GridTrack::fit_content(l) : GridTrack::single(l));
+        lines.emplace_back();
     }
     if (has_auto_rep && repeat && auto_rep_after_line < lines.size()) {
         const auto& after_bucket = lines[auto_rep_after_line];
@@ -1517,16 +1512,16 @@ void apply_css_wide_keyword(ComputedStyle& st, const ComputedStyle* parent, Prop
         reset(&S::grid_rows, &S::grid_row_lines, &S::grid_rows_repeat, &S::grid_subgrid_rows);
         break;
     case PropId::GridTemplateAreas: reset(&S::grid_areas); break;
-    case PropId::GridAutoFlow: reset(&S::grid_auto_flow_col); break;
+    case PropId::GridAutoFlow: reset(&S::grid_auto_flow_col, &S::grid_auto_flow_dense); break;
     case PropId::GridAutoRows: reset(&S::grid_auto_rows); break;
     case PropId::Grid:
-        reset(&S::grid_auto_flow_col, &S::grid_auto_col, &S::grid_auto_rows);
+        reset(&S::grid_auto_flow_col, &S::grid_auto_flow_dense, &S::grid_auto_cols, &S::grid_auto_rows);
         [[fallthrough]];
     case PropId::GridTemplate:
         for (PropId part : {PropId::GridTemplateRows, PropId::GridTemplateColumns, PropId::GridTemplateAreas})
             apply_css_wide_keyword(st, parent, part, kw);
         break;
-    case PropId::GridAutoColumns: reset(&S::grid_auto_col); break;
+    case PropId::GridAutoColumns: reset(&S::grid_auto_cols); break;
     case PropId::GridColumn: reset(&S::grid_col_start, &S::grid_col_end); break;
     case PropId::GridColumnStart: reset(&S::grid_col_start); break;
     case PropId::GridColumnEnd: reset(&S::grid_col_end); break;
@@ -3763,7 +3758,7 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
             if (ascii_ieq(t, "space-between")) return JustifyContent::SpaceBetween;
             if (ascii_ieq(t, "space-around")) return JustifyContent::SpaceAround;
             if (ascii_ieq(t, "space-evenly")) return JustifyContent::SpaceEvenly;
-            return JustifyContent::FlexStart;
+            return ascii_ieq(t, "normal") || ascii_ieq(t, "stretch") ? JustifyContent::Stretch : JustifyContent::FlexStart;
         };
         if (pid == PropId::JustifyContent) st.justify_content = parse_jc(val);
         else if (pid == PropId::AlignContent) st.align_content = parse_jc(val);
@@ -3771,7 +3766,7 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
             auto toks = split_css_tokens(val);
             if (!toks.empty()) {
                 st.align_content = parse_jc(toks[0]);
-                st.justify_content = (toks.size() >= 2) ? parse_jc(toks[1]) : st.align_content;
+                st.justify_content = parse_jc(toks[toks.size() - 1]);
             }
         }
         break;
@@ -4155,10 +4150,11 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
     }
     case PropId::GridAutoFlow:
         st.grid_auto_flow_col = ascii_icontains(val, "column");
+        st.grid_auto_flow_dense = ascii_icontains(val, "dense");
         break;
     case PropId::GridAutoColumns: {
         std::vector<GridTrack> tracks;
-        if (parse_grid_tracks(val, fp, root_font, vw, vh, budget, tracks) && !tracks.empty()) st.grid_auto_col = tracks[0];
+        if (parse_grid_tracks(val, fp, root_font, vw, vh, budget, tracks) && !tracks.empty()) st.grid_auto_cols = std::move(tracks);
         break;
     }
     case PropId::GridColumn:

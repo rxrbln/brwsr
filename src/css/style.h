@@ -45,7 +45,7 @@ enum class ClearMode : uint8_t { None, Left, Right, Both };
 enum class BoxSizing : uint8_t { ContentBox, BorderBox };
 enum class FlexDir : uint8_t { Row, RowReverse, Column, ColumnReverse };
 enum class FlexWrap : uint8_t { NoWrap, Wrap };
-enum class JustifyContent : uint8_t { FlexStart, FlexEnd, Center, SpaceBetween, SpaceAround, SpaceEvenly };
+enum class JustifyContent : uint8_t { FlexStart, FlexEnd, Center, SpaceBetween, SpaceAround, SpaceEvenly, Stretch }; // Stretch: the initial value, `normal`; the start in flex boxes
 enum class AlignItems : uint8_t { Stretch, FlexStart, FlexEnd, Center, Auto };
 enum class TextAlign : uint8_t { Left, Center, Right };
 enum class BlockAlign : uint8_t { None, Left, Center, Right }; // of the children, from text-align: -webkit-*
@@ -253,6 +253,7 @@ struct GridTrack {
 
     static GridTrack single(Length l) { return {l, l, false}; }
     static GridTrack minmax(Length lo, Length hi) { return {lo, hi, true}; }
+    static GridTrack fit_content(Length limit) { return {limit, Length::fit_content(), false}; }
     bool operator==(const GridTrack&) const = default;
     bool is_auto() const { return !is_minmax && max_len.is_auto(); }
     bool is_intrinsic() const { return !is_minmax && max_len.is_intrinsic(); }
@@ -679,8 +680,8 @@ struct ComputedStyle {
     // Flexbox & Grid alignment
     FlexDir        flex_dir = FlexDir::Row;
     FlexWrap       flex_wrap = FlexWrap::NoWrap;
-    JustifyContent justify_content = JustifyContent::FlexStart;
-    JustifyContent align_content = JustifyContent::FlexStart;
+    JustifyContent justify_content = JustifyContent::Stretch;
+    JustifyContent align_content = JustifyContent::Stretch;
     AlignItems     justify_items = AlignItems::Stretch;
     AlignItems     align_items = AlignItems::Stretch;
     AlignItems     align_self = AlignItems::Auto;
@@ -714,7 +715,8 @@ struct ComputedStyle {
     GridAreas grid_areas;
     std::string grid_area_name;
     bool     grid_auto_flow_col = false;
-    GridTrack grid_auto_col = GridTrack::single(Length::auto_len());
+    bool     grid_auto_flow_dense = false;
+    std::vector<GridTrack> grid_auto_cols;
     std::vector<GridTrack> grid_auto_rows;
     GridLine grid_col_start;
     GridLine grid_col_end;

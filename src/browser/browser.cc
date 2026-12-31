@@ -1997,8 +1997,9 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
             return true;
         }
         if (prop == "flex-wrap") { out = (st.flex_wrap == FlexWrap::Wrap) ? "wrap" : "nowrap"; return true; }
-        if (prop == "justify-content") {
-            switch (st.justify_content) {
+        if (prop == "justify-content" || prop == "align-content") {
+            switch (prop == "align-content" ? st.align_content : st.justify_content) {
+            case JustifyContent::Stretch:      out = "normal"; break;
             case JustifyContent::FlexStart:    out = "flex-start"; break;
             case JustifyContent::FlexEnd:      out = "flex-end"; break;
             case JustifyContent::Center:       out = "center"; break;
