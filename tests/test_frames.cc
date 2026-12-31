@@ -615,6 +615,12 @@ void test_body_handlers() {
     CHECK(p.expect("window.dispatchEvent(new Event('message')); seen.join()", "window,true"));
 }
 
+// frames[i] is the window of the element, also before the frame has loaded anything
+void test_first_window() {
+    Page p("<html><body><iframe id=f></iframe></body></html>");
+    CHECK(p.expect("{ const w = frames[0]; [w === document.getElementById('f').contentWindow, w === frames[0], typeof w.document].join() }", "true,true,object"));
+}
+
 void test_text_decoder() {
     Page p("<body></body>");
     const std::string codes = "var codes = s => [...s].map(c => c.codePointAt(0).toString(16)).join('+'), bytes = (...b) => new Uint8Array(b); ";
@@ -998,6 +1004,7 @@ void run_frame_tests() {
     test_idb_transactions();
     test_idb_files();
     test_body_handlers();
+    test_first_window();
     test_text_decoder();
     test_clone_values();
     test_clone_robustness();

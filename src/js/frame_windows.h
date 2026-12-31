@@ -160,6 +160,8 @@ void init_frame_windows(DomBridge* b) {
         if (!br || w == ~0u) return JS_UNDEF;
         if (w == br->window) return JS_TRUE;
         Node* frame = window_element(*br->engine, w);
+        if (frame && !frame->iframe_doc && in_runtime(br, static_cast<const Document*>(frame->owner_doc)))
+            get_or_create_iframe_doc_obj(br, r, frame); // makes the first document
         return frame && frame->iframe_doc && in_runtime(br, static_cast<const Document*>(frame->owner_doc)) && in_runtime(br, frame->iframe_doc.get())
                    ? wrap_node(br, frame) : JS_UNDEF;
     });
