@@ -6040,7 +6040,7 @@ size_t Browser::run_iframe_scripts(uint32_t iframe_nid, int64_t deadline_ms, boo
             if (raw_src.empty() || ascii_istarts_with(raw_src, "blob:")) continue;
             Url su = Url::resolve(iframe_base_url, raw_src);
             if (!allow_remote && (su.scheme == "http" || su.scheme == "https")) continue;
-            if (is_url_allowed_from(client, su) && !is_tracker_host(su.host) && sc_reqs.size() < 64) {
+            if (is_url_allowed_from(client, su) && !is_tracker_host(su.host)) {
                 HttpRequest req = page_request(su, RequestDestination::Script, s.is_module ? RequestMode::Cors : RequestMode::NoCors, client,
                                                client_referrer_policy(client_id));
                 if (sit0->second.page_csp && !csp_admits(req, *sc)) continue;
