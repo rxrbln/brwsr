@@ -3396,6 +3396,35 @@ void test_clip() {
     CHECK(at(160, 10) == "d" && at(210, 10) != "d" && at(160, 30) != "d" && at(151, 51) != "e" && at(160, 110) != "f" && at(190, 110) == "f");
 }
 
+// CSS 2.1 9.4.3: position: relative moves a box from its place in every kind of layout; numbers of the reference engine
+void test_relative_places() {
+    Browser b(1280, 744, true);
+    b.load_html(R"_(<!DOCTYPE html><style>body{margin:0;font:16px/20px sans-serif}i{position:relative;left:10px;top:5px;width:20px;height:20px;display:block}.x{width:200px;height:40px}</style>
+<div class=x style="display:flex"><i></i></div><div class=x style="display:flex;flex-direction:column"><i></i><i style="left:auto;right:3px"></i></div><div class=x style="display:grid"><i></i></div><div class=x><i style="float:left"></i></div><div class=x><i style="display:inline-block"></i></div>
+<div class=x><i style="display:inline-flex"></i></div><div class=x style="display:flex;align-items:center;justify-content:center"><i style="top:10%"></i></div><div class=x><i style="display:table"></i></div><table class=x cellpadding=0 cellspacing=0><tr><td><i style="display:table-cell;width:auto"></i><tr><td style="position:relative;left:7px" class=t>x</table><div class=x><span><i style="float:left"></i></span></div><div class=x style="columns:2"><i></i><i></i></div>)_", Url::parse("https://relative.test/"));
+    b.update();
+    std::string r, e;
+    b.js_engine().eval("[...document.querySelectorAll('i,.t')].map(e=>{const r=e.getBoundingClientRect(),p=(e.closest('.x')).getBoundingClientRect();return [r.x-p.x,r.y-p.y].map(Math.round)}).join(' ')", &r, &e);
+    const char* const want = "10,5 10,5 -3,25 10,5 10,5 10,5 10,5 100,14 10,5 10,5 7,20 10,5 10,5 118,5";
+    CHECK(r == want);
+    if (r != want) std::fprintf(stderr, "  got:  %s\n  want: %s\n", r.c_str(), want);
+}
+
+// CSS Flexbox 9.4: also controls, images and tables are stretched in a column; numbers of the reference engine
+void test_column_stretch() {
+    Browser b(1280, 744, true);
+    b.load_html(R"_(<!DOCTYPE html><style>body{margin:0;font:16px/20px sans-serif}.f{display:flex;flex-direction:column;width:300px}.f>*{padding:0;border:0;min-height:0}button{width:auto}</style>
+        <div class=f><button>x</button><input><textarea rows=1></textarea><button style="max-width:100px">x</button><button style="margin:0 20px">x</button><button style="min-width:400px">x</button></div>
+        <div class=f><svg width=20 height=10></svg><svg viewBox="0 0 20 10"></svg><canvas width=30 height=10></canvas></div>
+        <div class=f style="height:100px"><button style="flex:1">x</button></div><div class=f><table><td>x</table></div><div class=f style="width:30px"><button style="align-self:start;padding:0 5px">xxxxxxxxxxxxxx</button></div>)_", Url::parse("https://stretch.test/"));
+    b.update();
+    std::string r, e;
+    b.js_engine().eval("[...document.querySelectorAll('.f>*')].map(e=>{const r=e.getBoundingClientRect();return e.tagName.slice(0,4)+[r.x,r.width].map(Math.round)}).join(' ') + ' ' + document.querySelector('canvas').offsetHeight", &r, &e);
+    const char* const want = "BUTT0,300 INPU0,300 TEXT0,300 BUTT0,100 BUTT20,260 BUTT0,400 svg0,20 svg0,300 CANV0,300 BUTT0,300 TABL0,300 BUTT0,103 100";
+    CHECK(r == want);
+    if (r != want) std::fprintf(stderr, "  got:  %s\n  want: %s\n", r.c_str(), want);
+}
+
 // CSSOM 9: elements without a box have computed styles, too; those outside of the document have none
 void test_hidden_computed_styles() {
     Browser b(800, 600, true);
@@ -3844,6 +3873,8 @@ void run_css_tests() {
     test_clip();
     test_element_from_point();
     test_hidden_computed_styles();
+    test_relative_places();
+    test_column_stretch();
     test_static_positions_and_svg();
     test_letter_spacing();
     test_floats_in_inline_elements();

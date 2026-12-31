@@ -895,6 +895,10 @@ struct LayoutCtx {
     // Without a width as wide as its content, also as a block
     static bool fits_content(const Node* n) { return is_control(n) || (n && n->is_element() && n->tag == "textarea"); }
 
+    static bool is_checkbox(const Node* n) {
+        return n && n->is_element() && n->tag == "input" && (ascii_ieq(n->attr("type"), "checkbox") || ascii_ieq(n->attr("type"), "radio"));
+    }
+
     static bool is_gauge(const Node* n) { return n && n->is_element() && (n->tag == "progress" || n->tag == "meter"); }
 
     // Room beside the text of a <select>: its inner padding and the arrow, or the scrollbar of a list
@@ -1251,13 +1255,13 @@ struct LayoutCtx {
         offset_tree(b, dx, dy);
     }
 
+    // Puts the border box at a place of the flow; position: relative moves it from there
+    void place_at(LayoutBox& b, float x, float y) const { offset_tree(b, x + b.rel_x - b.border_box.x, y + b.rel_y - b.border_box.y); }
+
     // CSS 2.1 10.8.1: how far vertical-align raises an inline box in its parent
     float baseline_shift(const ComputedStyle& st, const ComputedStyle& parent, float above, float below) const {
         switch (st.vertical_align) {
         case VerticalAlign::Sub: return -parent.font_size * 0.2f;
-    // Puts the border box at a place of the flow; position: relative moves it from there
-    void place_at(LayoutBox& b, float x, float y) const { offset_tree(b, x + b.rel_x - b.border_box.x, y + b.rel_y - b.border_box.y); }
-
         case VerticalAlign::Super: return parent.font_size / 3.0f;
         case VerticalAlign::Middle: return parent.font_size * 0.25f - (above - below) * 0.5f;
         case VerticalAlign::TextTop: return metrics_of(parent).ascent - above;
@@ -3025,6 +3029,9 @@ struct LayoutCtx {
                     ci.mar_r = ci.mar_r_auto ? 0.0f : len(cst.margin.right, content_w, cst.font_size);
                     ci.align = (cst.align_self != AlignItems::Auto) ? cst.align_self : st.align_items;
                     ci.shrink_x = ((several || ci.align != AlignItems::Stretch || ci.mar_l_auto || ci.mar_r_auto) && cst.width.is_auto());
+                    // Controls, images and tables would take the width of their content
+                    if (!ci.shrink_x && cst.width.is_auto() && (replaced(n) || cst.display == Display::Table || (fits_content(n) && !is_checkbox(n))))
+                        ci.forced_w = std::max(0.0f, content_w - ci.mar_l - ci.mar_r);
 
                     float vpb = std::max(0.0f, len(cst.padding.top, content_w, cst.font_size)) +
                                 std::max(0.0f, len(cst.padding.bottom, content_w, cst.font_size)) +
@@ -3056,7 +3063,7 @@ struct LayoutCtx {
                         auto* saved_fix = cur_pending_fixed;
                         cur_pending_abs = &ci.pending_abs;
                         cur_pending_fixed = &ci.pending_fixed;
-                        ci.laid = layout_element(n, content_w, content_h, 0.0f, 0.0f, ci.shrink_x);
+                        ci.laid = layout_element_impl(n, content_w, content_h, 0.0f, 0.0f, ci.shrink_x, ci.forced_w);
                         cur_pending_abs = saved_abs;
                         cur_pending_fixed = saved_fix;
                         const float h = ci.laid ? ci.laid->border_box.h : 0.0f;
@@ -6033,7 +6040,7 @@ struct LayoutCtx {
                     const float fx = content_x + static_cast<float>(col) * (col_w + mc_gap);
                     const float fy = seg_y + cy + gap;
                     if (f.child_box) {
-                        offset_tree(*f.child_box, fx, fy - f.child_box->border_box.y);
+                        offset_tree(*f.child_box, fx, fy + f.child_box->rel_y - f.child_box->border_box.y);
                         box->children.push_back(std::move(f.child_box));
                     } else {
                         for (auto& r : f.inline_runs) {
