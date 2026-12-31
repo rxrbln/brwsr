@@ -321,6 +321,8 @@ public:
     // Virtual time (default, headless): a tick moves the page clock by advance_ms without waiting. Timers and
     // animation frames run at their own times on it. Real time: advance_ms is ignored, only due timers fire.
     void set_virtual_time(bool on);
+    // Runs in each new window before its own scripts, to look into pages
+    void set_start_script(std::string code);
     // Ends a script that runs longer without a pause; 60 s by default
     void set_task_limit(double ms);
     // run_frames: also run animation frames which become due; callers of run_animation_frame() pass false.

@@ -25055,6 +25055,7 @@ void init_dom_bindings(DomBridge* b) {
 } // namespace
 
 struct JsEngine::Impl {
+    std::string start_script;
 
     EngineState state;
     FrameRouter<RuntimeState>& runtimes = state.runtimes;
@@ -25811,6 +25812,7 @@ void JsEngine::attach(Document* doc, const std::string& url, int vw, int vh,
     _impl->state.page = &st->bridge;
     const RunningScope running(st->bridge);
     init_dom_bindings(&st->bridge);
+    if (!_impl->start_script.empty()) Impl::eval(st, _impl->start_script, nullptr, nullptr, url);
 }
 
 std::shared_ptr<RuntimeState> JsEngine::Impl::start(Node* frame) {
@@ -25831,6 +25833,7 @@ std::shared_ptr<RuntimeState> JsEngine::Impl::start(Node* frame) {
     runtimes.start(realm, st);
     const RunningScope running(st->bridge);
     init_dom_bindings(&st->bridge);
+    if (!start_script.empty()) eval(st, start_script, nullptr, nullptr, st->bridge.url);
     return st;
 }
 
@@ -27560,6 +27563,7 @@ bool JsEngine::has_pending_work() const {
     return std::any_of(all.begin(), all.end(), [](const auto& st) { return runtime_has_work(*st->rt, st->bridge); });
 }
 
+void JsEngine::set_start_script(std::string code) { _impl->start_script = std::move(code); }
 void JsEngine::set_task_limit(double ms) { _impl->state.task_limit_ms = ms; }
 
 void JsEngine::set_virtual_time(bool on) {
@@ -27985,6 +27989,7 @@ void JsEngine::end_drag_session() {}
 bool JsEngine::dispatch_window_event(std::string_view) { return false; }
 void JsEngine::tick_timers(double, int64_t, bool) {}
 void JsEngine::set_virtual_time(bool) {}
+void JsEngine::set_start_script(std::string) {}
 void JsEngine::set_task_limit(double) {}
 void JsEngine::tree_changed_by_host() {}
 void JsEngine::run_animation_frame() {}

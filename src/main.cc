@@ -75,7 +75,7 @@ int main(int argc, char** argv) {
 #endif
     std::string url = "about:home";
     std::string dump_png, dump_ppm, dump_bmp;
-    std::string pre_eval_code, eval_code;
+    std::string start_code, pre_eval_code, eval_code;
     std::string stream_rtmp_url;
     int stream_frames = 0;
     int tick_frames = 0;
@@ -129,6 +129,9 @@ int main(int argc, char** argv) {
             if (parse_point(argv[++i], cx, cy)) clicks.emplace_back(cx, cy);
         } else if (std::strcmp(argv[i], "--tick-frames") == 0 && i + 1 < argc) {
             tick_frames = std::max(0, std::atoi(argv[++i]));
+        } else if (std::strcmp(argv[i], "--start-eval") == 0 && i + 1 < argc) { // before the scripts of the page
+            start_code = argv[++i];
+            headless = true;
         } else if (std::strcmp(argv[i], "--pre-eval") == 0 && i + 1 < argc) {
             pre_eval_code = argv[++i];
             headless = true;
@@ -156,7 +159,7 @@ int main(int argc, char** argv) {
             }
             custom_size = true;
         } else if (std::strcmp(argv[i], "-h") == 0 || std::strcmp(argv[i], "--help") == 0) {
-            std::printf("usage: brwsr [url] [--mobile|--tablet] [--no-mse] [--dpr F] [--zoom F] [--size WxH] [--width W] [--height H] [--scroll-x X] [--scroll-y Y] [--click X,Y] [--tick-frames N] [--eval JS] [--stream-rtmp rtmp(s)://...] [--stream-frames N] [--sw] [--headless] [--dump-png FILE] [--dump-ppm FILE] [--dump-bmp FILE] [--dump-layout]\n");
+            std::printf("usage: brwsr [url] [--mobile|--tablet] [--no-mse] [--dpr F] [--zoom F] [--size WxH] [--width W] [--height H] [--scroll-x X] [--scroll-y Y] [--click X,Y] [--tick-frames N] [--start-eval JS] [--eval JS] [--stream-rtmp rtmp(s)://...] [--stream-frames N] [--sw] [--headless] [--dump-png FILE] [--dump-ppm FILE] [--dump-bmp FILE] [--dump-layout]\n");
             return 0;
         } else if (argv[i][0] != '-') {
             url = argv[i];
@@ -168,6 +171,7 @@ int main(int argc, char** argv) {
     if (headless) {
         brwsr::Browser browser(width, height, true, profile);
         if (dpr_override > 0.0f) browser.set_dpr(dpr_override);
+        browser.js_engine().set_start_script(std::move(start_code));
         browser.navigate(url);
         if (zoom_override > 0.0f) browser.set_zoom(zoom_override, false);
         if (scroll_x > 0.0f) browser.set_scroll_x(scroll_x);
