@@ -81,7 +81,7 @@ endif
 
 RIVR_LIB :=
 RIVR_JS_CXXFLAGS := $(BITS_FLAG) $(OPT) -g -std=c++17 -Wall -Wextra -Werror -fno-exceptions -fno-rtti \
-	-Isrc -Ikrnl/include -Ikrnl/user -Ikrnl/lib -isystem rivr -isystem rivr/comp -MMD -MP $(EXTRA_CXXFLAGS)
+	-Isrc -Ikrnl/include -Ikrnl/user -Ikrnl/lib -isystem rivr -isystem rivr/comp -MD -MP $(EXTRA_CXXFLAGS)
 
 ifeq ($(USE_RIVR_JS),1)
 	HOST_MACHINE := $(shell $(CXX) $(BITS_FLAG) -dumpmachine 2>/dev/null)
