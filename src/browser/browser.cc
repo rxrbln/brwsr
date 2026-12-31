@@ -2073,6 +2073,7 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
         return true;
     });
     _js.set_user_agent(_http.user_agent());
+    if (!_tabs.empty()) _js.set_session(_tabs[static_cast<size_t>(_active_tab)].session);
     _js.attach(_doc.get(), _current_url.str(),
                static_cast<int>(std::round(_layout_w)),
                static_cast<int>(std::round(_layout_h)),

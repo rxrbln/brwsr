@@ -72,6 +72,7 @@ struct TabState {
     float scroll_y = 0.0f;
     float zoom = 1.0f;
     RequestPolicy nav_policy{}; // of the link that opened a tab that was not loaded yet
+    std::shared_ptr<SessionAreas> session = JsEngine::new_session();
 };
 
 struct FindMatch {

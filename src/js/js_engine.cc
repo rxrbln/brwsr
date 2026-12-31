@@ -36,6 +36,9 @@
 
 #include <optional>
 #include "common/image_png.h"
+#include "js/web_storage.h"
+#include "net/http.h"
+#include "net/public_suffix.h"
 
 // Embed rivr's ES6+ SSA JIT directly without duplicating its 45KLOC source.
 #if defined(__GNUC__) || defined(__clang__)
@@ -250,6 +253,8 @@ struct DomBridge {
     JsEngine::FullscreenHandler*       fullscreen_handler = nullptr;
     JsEngine::DocumentUrlHandler*      document_url = nullptr;
     JsEngine::CookieGetterHandler*     cookie_getter = nullptr;
+    WebStorage* storage = nullptr;           // of the tab
+    std::vector<StorageArea*> storage_areas; // by the number that the prelude has
     JsEngine::CookieSetterHandler*     cookie_setter = nullptr;
     std::string                        clipboard_fallback;
     bool                        has_top_layer_open = false;
@@ -445,20 +450,22 @@ static std::string webgl_encode_png_data_url(const Image* img) {
     return out;
 }
 
-static std::string storage_file_for_origin(const std::string& url, const char* kind) {
+static OriginPlace origin_place(const StorageKey& key, const char* kind) {
     const char* dir = std::getenv("BRWSR_STORAGE_DIR");
     if (!dir || !*dir) return {};
     ::mkdir(dir, 0755);
-    Url u = Url::parse(url);
-    std::string origin = u.valid ? (u.scheme + "://" + u.host + ":" + std::to_string(u.effective_port())) : "null";
-    std::vector<uint8_t> h;
-    webcrypto_digest("SHA-256", reinterpret_cast<const uint8_t*>(origin.data()), origin.size(), h);
-    char hex[65]{};
-    const size_t nbytes = std::min<size_t>(h.size(), 32u);
-    for (size_t i = 0; i < nbytes; ++i)
-        std::snprintf(hex + i * 2, 3, "%02x", h[i]);
-    hex[nbytes * 2] = '\0';
-    return std::string(dir) + "/" + kind + "_" + hex + ".dat";
+    const auto hash = [](const std::string& text) {
+        std::vector<uint8_t> h;
+        webcrypto_digest("SHA-256", reinterpret_cast<const uint8_t*>(text.data()), text.size(), h);
+        std::string hex;
+        for (const uint8_t b : h) hex += {"0123456789abcdef"[b >> 4], "0123456789abcdef"[b & 15]};
+        return hex;
+    };
+    const Url u = Url::parse(key.origin);
+    const std::string file = std::string(dir) + '/' + kind + '_' + hash(u.valid ? u.scheme + "://" + u.host + ":" + std::to_string(u.effective_port()) : "null");
+    if (key.site.empty()) return {file + ".dat", {}};
+    const std::string group = '_' + hash(key.site) + ".dat";
+    return {file + group, group};
 }
 
 struct ScopedExecDeadline {
@@ -3404,6 +3411,25 @@ std::string origin_key(const DomBridge* b, uint32_t id) {
     return origin == "null" ? "null " + std::to_string(id) : origin;
 }
 
+// Frames of another site have storage for each site of a page, so that no one is recognized across sites.
+// Empty for opaque origins; local files share theirs.
+StorageKey storage_key(const DomBridge* b, uint32_t id) {
+    std::string key = origin_key(b, id);
+    const Url page = Url::parse(b->url), url = Url::parse(id == ~0u ? std::string() : known_document_url(b, id));
+    if (key.empty() || key.starts_with("null")) return {url.valid && url.scheme == "file" ? "file:///" : "", {}};
+    if (id == 0 || urls_same_site(page, url.scheme == "blob" ? Url::parse(key) : url)) return {key, {}};
+    const std::string domain = registrable_domain(page.host);
+    return {key, page.scheme + "://" + (domain.empty() ? page.host : domain)};
+}
+
+double storage_area_number(DomBridge* b, StorageArea& area) {
+    auto& areas = b->storage_areas;
+    const auto it = std::find(areas.begin(), areas.end(), &area);
+    const auto n = it - areas.begin();
+    if (it == areas.end()) areas.push_back(&area);
+    return static_cast<double>(n);
+}
+
 // Scripts choose the URL they pass to the cookie functions: only the origin of the document that runs counts
 Url cookie_url(const JSRuntime* rt, const DomBridge* b, std::string_view wanted) {
     const Url client = Url::parse(document_url(b, context_document_id(rt, b)));
@@ -4101,8 +4127,8 @@ constexpr const char* kWebApiPrelude = R"JS(
     constructor(type, init) {
       super(type, init);
       const o = init || {};
-      this.key = o.key || null; this.oldValue = o.oldValue || null;
-      this.newValue = o.newValue || null; this.url = o.url || '';
+      this.key = o.key ?? null; this.oldValue = o.oldValue ?? null;
+      this.newValue = o.newValue ?? null; this.url = o.url || '';
       this.storageArea = o.storageArea || null;
     }
   }
@@ -7586,79 +7612,87 @@ constexpr const char* kWebApiPrelude = R"JS(
   G.customElements = new CustomElementRegistry(null);
   if (G.document) G.document.__brwsr_ce_registry = G.customElements;
 
-  // --- Storage (persistent localStorage / sessionStorage) ---
-  class Storage {}
-  function createStorage(persistent) {
-    const store = new Map();
-    if (persistent && typeof _H.__brwsr_storage_load === 'function') {
-      const pairs = _H.__brwsr_storage_load();
-      if (Array.isArray(pairs)) {
-        for (const p of pairs) if (Array.isArray(p) && p.length >= 2) store.set(String(p[0]), String(p[1]));
-      }
-    }
-    function persist() {
-      if (!persistent || typeof _H.__brwsr_storage_save !== 'function') return;
-      const arr = [];
-      for (const [k, v] of store.entries()) arr.push([k, v]);
-      _H.__brwsr_storage_save(arr);
-    }
-    const api = Object.create(Storage.prototype);
-    api.getItem = function(k) { const s = String(k); return store.has(s) ? store.get(s) : null; };
-    api.setItem = function(k, v) { store.set(String(k), String(v)); persist(); };
-    api.removeItem = function(k) { store.delete(String(k)); persist(); };
-    api.clear = function() { store.clear(); persist(); };
-    api.key = function(i) {
-      const idx = i | 0;
-      if (idx < 0 || idx >= store.size) return null;
-      let n = 0;
-      for (const k of store.keys()) { if (n++ === idx) return k; }
-      return null;
-    };
-    Object.defineProperty(api, 'length', { get() { return store.size; }, enumerable: true, configurable: true });
-    const builtins = new Set(['getItem','setItem','removeItem','clear','key','length']);
-    return new Proxy(api, {
-      get(t, p) {
-        if (typeof p === 'symbol' || builtins.has(p) || p in Object.prototype) return t[p];
-        const s = String(p);
-        return store.has(s) ? store.get(s) : undefined;
-      },
-      set(t, p, v) {
-        if (typeof p === 'symbol' || builtins.has(p)) { t[p] = v; return true; }
-        store.set(String(p), String(v));
-        persist();
-        return true;
-      },
-      defineProperty(t, p, desc) {
-        if (typeof p === 'symbol' || builtins.has(p)) {
-          Object.defineProperty(t, p, desc);
-          return true;
-        }
-        if (desc && 'value' in desc) {
-          store.set(String(p), String(desc.value));
-          persist();
-        }
-        return true;
-      },
-      deleteProperty(t, p) {
-        if (typeof p !== 'symbol' && !builtins.has(p)) { store.delete(String(p)); persist(); }
-        return true;
-      },
-      has(t, p) {
-        if (typeof p === 'symbol') return p in t;
-        return builtins.has(p) || store.has(String(p));
-      },
-      ownKeys() { return Array.from(store.keys()); },
-      getOwnPropertyDescriptor(t, p) {
-        if (typeof p !== 'symbol' && store.has(String(p))) {
-          return { value: store.get(String(p)), writable: true, enumerable: true, configurable: true };
-        }
-        return Object.getOwnPropertyDescriptor(t, p);
-      }
-    });
+  // --- Storage: the areas are native, one per origin (web_storage.h) ---
+  const _areaOf = new WeakMap(); // number of the area by Storage object
+  const _storageOp = _H.__brwsr_storage_op;
+  const _SIZE = 0, _KEY = 1, _GET = 2, _SET = 3, _REMOVE = 4, _CLEAR = 5;
+  function _area(storage) {
+    const area = _areaOf.get(storage);
+    if (area === undefined) throw new TypeError('Illegal invocation');
+    return area;
   }
+  function _store(area, k, v) {
+    if (!_storageOp(area, _SET, k, v))
+      throw new G.DOMException("Failed to execute 'setItem' on 'Storage': Setting the value of '" + k + "' exceeded the quota.", 'QuotaExceededError');
+  }
+  class Storage {
+    constructor() { throw new TypeError('Illegal constructor'); }
+    get length() { return _storageOp(_area(this), _SIZE); }
+    key(i) { return _storageOp(_area(this), _KEY, i >>> 0); }
+    getItem(k) { return _storageOp(_area(this), _GET, String(k)); }
+    setItem(k, v) { _store(_area(this), String(k), String(v)); }
+    removeItem(k) { _storageOp(_area(this), _REMOVE, String(k)); }
+    clear() { _storageOp(_area(this), _CLEAR); }
+  }
+  const _storageTraps = {
+    get(t, p) {
+      if (typeof p === 'symbol' || p in t) return t[p];
+      const v = _storageOp(_areaOf.get(t), _GET, p);
+      return v === null ? undefined : v;
+    },
+    set(t, p, v) {
+      if (typeof p === 'symbol') t[p] = v;
+      else _store(_areaOf.get(t), p, String(v));
+      return true;
+    },
+    defineProperty(t, p, desc) {
+      if (typeof p === 'symbol') return Reflect.defineProperty(t, p, desc);
+      if (!('value' in desc)) return false;
+      _store(_areaOf.get(t), p, String(desc.value));
+      return true;
+    },
+    deleteProperty(t, p) {
+      if (typeof p === 'symbol') return delete t[p];
+      _storageOp(_areaOf.get(t), _REMOVE, p);
+      return true;
+    },
+    has(t, p) { return p in t || (typeof p !== 'symbol' && _storageOp(_areaOf.get(t), _GET, p) !== null); },
+    ownKeys(t) {
+      const area = _areaOf.get(t), keys = [];
+      for (let i = 0, n = _storageOp(area, _SIZE); i < n; i++) keys.push(_storageOp(area, _KEY, i));
+      return keys.concat(Object.getOwnPropertySymbols(t));
+    },
+    getOwnPropertyDescriptor(t, p) {
+      if (typeof p === 'symbol') return Object.getOwnPropertyDescriptor(t, p);
+      const value = p in t ? null : _storageOp(_areaOf.get(t), _GET, p);
+      return value === null ? undefined : { value, writable: true, enumerable: true, configurable: true };
+    }
+  };
+  const _storages = new Map(); // by number of the area
+  function _storageOf(area) {
+    let storage = _storages.get(area);
+    if (!storage) {
+      const target = Object.create(Storage.prototype);
+      storage = new Proxy(target, _storageTraps);
+      _areaOf.set(target, area); _areaOf.set(storage, area);
+      _storages.set(area, storage);
+    }
+    return storage;
+  }
+  // For the document in a frame, or of the page: another document has changed the area
+  _H.__brwsr_storage_event = function(frame, area, key, oldValue, newValue, url) {
+    const state = frame ? _iframeState.get(frame) : null;
+    if (frame && !state) return; // no script has a window there
+    (frame ? state.win : G).dispatchEvent(new G.StorageEvent('storage', { key, oldValue, newValue, url, storageArea: _storageOf(area) }));
+  };
   G.Storage = Storage;
-  G.localStorage = createStorage(true);
-  G.sessionStorage = createStorage(false);
+  for (const name of ['localStorage', 'sessionStorage'])
+    Object.defineProperty(G, name, { enumerable: true, configurable: true, set: undefined, get() {
+      const area = _H.__brwsr_storage_open(name === 'localStorage'); // of the document that runs
+      if (area === undefined)
+        throw new G.DOMException("Failed to read the '" + name + "' property from 'Window': Access is denied for this document.", 'SecurityError');
+      return _storageOf(area);
+    } });
 
   // IndexedDB 2.0 lazy-loaded on first access via kLazyIndexedDB
 
@@ -8497,6 +8531,7 @@ R"JS(
     'HTMLSpanElement', 'HTMLScriptElement', 'HTMLStyleElement', 'HTMLLinkElement',
     'HTMLTemplateElement', 'HTMLMediaElement', 'HTMLVideoElement', 'HTMLAudioElement',
     'Range', 'Selection', 'TreeWalker', 'NodeFilter', 'ShadowRoot', 'CustomElementRegistry',
+    'localStorage', 'sessionStorage', 'Storage', 'StorageEvent',
     'CSSStyleSheet', 'CSSStyleDeclaration', 'History', 'Location', 'Window', 'Navigator'
   ]);
   const _XO_WIN_ALLOWED = new Set([
@@ -21144,133 +21179,39 @@ void init_dom_bindings(DomBridge* b) {
         return arr_root;
     }, "__brwsr_parse_sse"));
 
-    // --- Origin-keyed persistent localStorage & IndexedDB backing store ---
-    // Big-endian safe (explicit little-endian encoding), bounds-validated, quota-enforced.
-    set_hook(b, rt, "__brwsr_storage_load", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal*, u32) -> JSVal {
+    // --- Web storage by origin, and the file of IndexedDB ---
+    set_hook(b, rt, "__brwsr_storage_open", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
         auto* br = get_bridge(r);
-        if (!br) return fromPtr(TAG_ARR, r->newArray(0));
-        std::string path = storage_file_for_origin(br->url, "ls");
-        if (path.empty()) return fromPtr(TAG_ARR, r->newArray(0));
-        FILE* fp = std::fopen(path.c_str(), "rb");
-        if (!fp) return fromPtr(TAG_ARR, r->newArray(0));
-        std::fseek(fp, 0, SEEK_END);
-        long fsz = std::ftell(fp);
-        std::fseek(fp, 0, SEEK_SET);
-        constexpr size_t kLsQuotaBytes = 5u << 20;
-        constexpr size_t kLsMaxFileBytes = kLsQuotaBytes + (1u << 20);
-        std::vector<uint8_t> buf;
-        if (fsz >= 4 && static_cast<uint64_t>(fsz) <= kLsMaxFileBytes) {
-            buf.resize(static_cast<size_t>(fsz));
-            if (std::fread(buf.data(), 1, buf.size(), fp) != buf.size()) buf.clear();
-        }
-        std::fclose(fp);
-        std::vector<std::pair<std::string, std::string>> pairs;
-        if (buf.size() >= 4) {
-            size_t pos = 0;
-            const uint32_t count = abi::rd_le32(buf.data() + pos);
-            pos += 4;
-            const size_t max_entries = (buf.size() - pos) / 8u;
-            if (count <= max_entries) {
-                pairs.reserve(count);
-                size_t total_kv_bytes = 0;
-                for (uint32_t i = 0; i < count; ++i) {
-                    if (buf.size() - pos < 8u) { pairs.clear(); break; }
-                    const uint32_t kl = abi::rd_le32(buf.data() + pos);
-                    const uint32_t vl = abi::rd_le32(buf.data() + pos + 4);
-                    pos += 8u;
-                    const size_t rem = buf.size() - pos;
-                    if (kl > rem || vl > rem - kl) { pairs.clear(); break; }
-                    if (static_cast<uint64_t>(total_kv_bytes) + kl + vl > kLsQuotaBytes) { pairs.clear(); break; }
-                    std::string k(reinterpret_cast<const char*>(buf.data() + pos), kl);
-                    pos += kl;
-                    std::string v(reinterpret_cast<const char*>(buf.data() + pos), vl);
-                    pos += vl;
-                    total_kv_bytes += kl + vl;
-                    pairs.emplace_back(std::move(k), std::move(v));
-                }
-            }
-        }
-        JSArray* arr = r->newArray(static_cast<u32>(pairs.size()));
-        JSVal root = fromPtr(TAG_ARR, arr);
-        GcFrame gf{r->gcTop, &root, 1};
-        r->gcTop = &gf;
-        for (size_t i = 0; i < pairs.size(); ++i) {
-            JSArray* p = r->newArray(2);
-            JSVal pr = fromPtr(TAG_ARR, p);
-            GcFrame gf2{r->gcTop, &pr, 1};
-            r->gcTop = &gf2;
-            p->data[0] = fromPtr(TAG_STR, r->newString(pairs[i].first));
-            p->data[1] = fromPtr(TAG_STR, r->newString(pairs[i].second));
-            p->len = 2;
-            p->flags |= ARR_HAS_HEAP;
-            arr->data[i] = pr;
-            arr->flags |= ARR_HAS_HEAP;
-            r->gcTop = gf2.prev;
-        }
-        arr->len = static_cast<u32>(pairs.size());
-        r->gcTop = gf.prev;
-        return root;
-    }, "__brwsr_storage_load"));
+        const StorageKey key = br && br->storage ? storage_key(br, context_document_id(r, br)) : StorageKey();
+        if (key.empty()) return JS_UNDEF;
+        return fromNum(storage_area_number(br, argc && a[0] == JS_TRUE ? br->storage->local(key, origin_place(key, "ls")) : br->storage->session(key)));
+    }, "__brwsr_storage_open"));
 
-    set_hook(b, rt, "__brwsr_storage_save", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+    // (area, op, key or index, value) with op 0 size, 1 key, 2 get, 3 set, 4 remove, 5 clear
+    set_hook(b, rt, "__brwsr_storage_op", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
         auto* br = get_bridge(r);
-        if (!br || argc < 1 || !isTag(a[0], TAG_ARR)) return JS_UNDEF;
-        std::string path = storage_file_for_origin(br->url, "ls");
-        if (path.empty()) return JS_UNDEF;
-        JSVal arr_root = a[0];
-        GcFrame gf{r->gcTop, &arr_root, 1};
-        r->gcTop = &gf;
-        // Snapshot pairs safely across potential re-entrant toString() / GC
-        std::vector<std::pair<std::string, std::string>> items;
-        size_t total_bytes = 0;
-        constexpr size_t kQuotaBytes = 5u << 20;
-        for (u32 i = 0; ; ++i) {
-            JSArray* arr = asPtr<JSArray>(arr_root);
-            if (!arr || i >= arr->len) break;
-            JSVal entry = arr->data[i];
-            if (!isTag(entry, TAG_ARR)) continue;
-            JSVal eroot = entry;
-            GcFrame gf2{r->gcTop, &eroot, 1};
-            r->gcTop = &gf2;
-            JSArray* p = asPtr<JSArray>(eroot);
-            std::string k, v;
-            bool ok = false;
-            if (p && p->len >= 2) {
-                JSVal kv = p->data[0];
-                JSVal vv = p->data[1];
-                k = r->toString(kv);
-                v = r->toString(vv);
-                ok = true;
-            }
-            r->gcTop = gf2.prev;
-            if (ok && total_bytes + k.size() + v.size() <= kQuotaBytes) {
-                total_bytes += k.size() + v.size();
-                items.emplace_back(std::move(k), std::move(v));
-            }
+        if (!br || argc < 2 || !isNum(a[0]) || !isNum(a[1]) || asNum(a[0]) >= static_cast<double>(br->storage_areas.size())) return JS_UNDEF;
+        StorageArea& area = *br->storage_areas[static_cast<size_t>(asNum(a[0]))];
+        const auto text = [&](u32 i) { return i < argc && isTag(a[i], TAG_STR) ? strView(asPtr<JSString>(a[i])) : std::string_view(); };
+        const auto result = [&](const std::optional<std::string>& v) { return v ? fromPtr(TAG_STR, r->newString(*v)) : JS_NULL; };
+        const int op = static_cast<int>(asNum(a[1]));
+        const std::string url = op >= 3 ? document_url(br, context_document_id(r, br)) : std::string();
+        const StorageWriter by{br->storage, isNum(r->alsContext) ? static_cast<uint32_t>(asNum(r->alsContext)) : 0u, url};
+        switch (op) {
+        case 0: return fromNum(static_cast<double>(area.size()));
+        case 1: return argc > 2 && isNum(a[2]) ? result(area.key(static_cast<size_t>(asNum(a[2])))) : JS_NULL;
+        case 2: return result(area.get(text(2)));
+        case 3: return area.set(text(2), text(3), by) ? JS_TRUE : JS_FALSE;
+        case 4: area.remove(text(2), by); return JS_UNDEF;
+        case 5: area.clear(by); return JS_UNDEF;
+        default: return JS_UNDEF;
         }
-        r->gcTop = gf.prev;
-        FILE* fp = std::fopen(path.c_str(), "wb");
-        if (!fp) return JS_UNDEF;
-        uint8_t le[8];
-        abi::wr_le32(le, static_cast<uint32_t>(items.size()));
-        std::fwrite(le, 1, 4, fp);
-        for (const auto& kv : items) {
-            const uint32_t kl = static_cast<uint32_t>(kv.first.size());
-            const uint32_t vl = static_cast<uint32_t>(kv.second.size());
-            abi::wr_le32(le, kl);
-            abi::wr_le32(le + 4, vl);
-            std::fwrite(le, 1, 8, fp);
-            if (kl) std::fwrite(kv.first.data(), 1, kl, fp);
-            if (vl) std::fwrite(kv.second.data(), 1, vl, fp);
-        }
-        std::fclose(fp);
-        return JS_UNDEF;
-    }, "__brwsr_storage_save"));
+    }, "__brwsr_storage_op"));
 
     set_hook(b, rt, "__brwsr_idb_load", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal*, u32) -> JSVal {
         auto* br = get_bridge(r);
         if (!br) return JS_NULL;
-        std::string path = storage_file_for_origin(br->url, "idb");
+        std::string path = origin_place({br->url, {}}, "idb").path;
         if (path.empty()) return JS_NULL;
         FILE* fp = std::fopen(path.c_str(), "rb");
         if (!fp) return JS_NULL;
@@ -21307,7 +21248,7 @@ void init_dom_bindings(DomBridge* b) {
     set_hook(b, rt, "__brwsr_idb_save", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
         auto* br = get_bridge(r);
         if (!br || argc < 1) return JS_UNDEF;
-        std::string path = storage_file_for_origin(br->url, "idb");
+        std::string path = origin_place({br->url, {}}, "idb").path;
         if (path.empty()) return JS_UNDEF;
         std::string content = r->toString(a[0]);
         constexpr size_t kIdbQuotaBytes = 50u << 20;
@@ -22411,6 +22352,8 @@ struct JsEngine::Impl {
     JsEngine::FullscreenHandler       fullscreen_handler;
     JsEngine::DocumentUrlHandler      document_url;
     JsEngine::CookieGetterHandler     cookie_getter;
+    WebStorage                        storage;
+    std::shared_ptr<SessionAreas>     session; // of the tab, for the next page
     JsEngine::CookieSetterHandler     cookie_setter;
 
     void detach() {
@@ -22420,6 +22363,8 @@ struct JsEngine::Impl {
         if (b.http_transport)
             for (const auto& kv : b.fetch_waiters) b.http_transport->cancel(kv.first, kv.second.keepalive);
         b.fetch_waiters.clear();
+        storage.flush();
+        storage.close();
         b.doc = nullptr;
         b.node_ptrs.clear();
         b.iframe_root_to_el.clear();
@@ -22695,6 +22640,9 @@ void JsEngine::set_bootstrap_gc_mode(bool on) {
 
 void JsEngine::set_user_agent(std::string ua) { _impl->user_agent = std::move(ua); }
 
+std::shared_ptr<SessionAreas> JsEngine::new_session() { return std::make_shared<SessionAreas>(); }
+void JsEngine::set_session(std::shared_ptr<SessionAreas> session) { _impl->session = std::move(session); }
+
 void JsEngine::set_http_fetcher(HttpFetcher fn) {
     _impl->http_fetcher = std::move(fn);
     set_http_transport({});
@@ -22852,6 +22800,7 @@ void JsEngine::attach(Document* doc, const std::string& url, int vw, int vh,
                       float dpr, bool coarse_pointer,
                       std::shared_ptr<FontEngine> shared_fonts) {
     _impl->detach();
+    _impl->storage.open(_impl->session);
     auto st = std::make_shared<Impl::RuntimeState>();
     st->rt = std::make_unique<JSRuntime>();
     st->rt->jitEnabled = (std::getenv("BRWSR_NO_JIT") == nullptr);
@@ -22902,6 +22851,7 @@ void JsEngine::attach(Document* doc, const std::string& url, int vw, int vh,
     st->bridge.fullscreen_handler = &_impl->fullscreen_handler;
     st->bridge.document_url = &_impl->document_url;
     st->bridge.cookie_getter = &_impl->cookie_getter;
+    st->bridge.storage = &_impl->storage;
     st->bridge.cookie_setter = &_impl->cookie_setter;
     st->rt->hostMarkRoots = mark_dom_bridge_roots;
     st->rt->hostPostGcSweep = sweep_dom_bridge_weak_refs;
@@ -23926,6 +23876,42 @@ bool host_call(const std::shared_ptr<State> state, double budget_ms, bool fallba
     return res;
 }
 
+// Tells every document that has the area, except the one that made the change
+template <typename State> void dispatch_storage_events(const std::shared_ptr<State> state) {
+    DomBridge& b = state->bridge;
+    for (const WebStorage::Event& e : b.storage->take_events()) {
+        std::vector<uint32_t> documents{0};
+        for (const auto& kv : b.iframe_root_to_el) documents.push_back(kv.first);
+        for (const uint32_t id : documents) {
+            if (e.source == id) continue;
+            host_call(state, kHandlerBudgetMs, false, [&](DomBridge& br, JSRuntime& rt) {
+                Node* frame = nullptr;
+                if (id != 0) {
+                    const auto it = br.iframe_root_to_el.find(id);
+                    frame = it == br.iframe_root_to_el.end() ? nullptr : it->second;
+                    if (!frame || !frame->connected || !frame->iframe_doc || !frame->iframe_doc->root || frame->iframe_doc->root->id != id) return false;
+                }
+                {
+                    const StorageKey key = storage_key(&br, responsible_document_id(&br, id));
+                    if (key.empty() || !br.storage->has(key, *e.area)) return false;
+                }
+                const auto text = [&](const std::optional<std::string>& s) { return s ? fromPtr(TAG_STR, rt.newString(*s)) : JS_NULL; };
+                JSVal args[6] = {JS_NULL, fromNum(storage_area_number(&br, *e.area)), JS_NULL, JS_NULL, JS_NULL, JS_NULL};
+                GcFrame gf{rt.gcTop, args, 6};
+                rt.gcTop = &gf;
+                if (frame) args[0] = wrap_node(&br, frame);
+                args[2] = text(e.change->key);
+                args[3] = text(e.change->old_value);
+                args[4] = text(e.change->new_value);
+                args[5] = fromPtr(TAG_STR, rt.newString(e.change->url));
+                rt.call(get_hook(&br, &rt, "__brwsr_storage_event"), JS_UNDEF, args, 6);
+                rt.gcTop = gf.prev;
+                return true;
+            });
+        }
+    }
+}
+
 } // namespace
 
 void JsEngine::set_current_script(Node* script_node) {
@@ -24116,7 +24102,7 @@ bool JsEngine::has_pending_work() const {
     if (!state || !state->rt || state->bridge.detached) return false;
     const JSRuntime& rt = *state->rt;
     const DomBridge& br = state->bridge;
-    if (!rt.microtasks.empty() || !rt.nextTicks.empty()) return true;
+    if (!rt.microtasks.empty() || !rt.nextTicks.empty() || br.storage->has_events()) return true;
     if (rt.hasActiveTimers() || !br.frame_callbacks.empty()) return true;
     if (!br.websockets.empty() || !br.dirty_webgl_nodes.empty()) return true;
     if (rt.hasPendingWasmAsync()) return true;
@@ -24141,15 +24127,22 @@ double JsEngine::next_wakeup_ms() const {
     auto state = _impl->active;
     if (!state || !state->rt || state->bridge.detached) return -1.0;
     const JSRuntime& rt = *state->rt;
+    if (state->bridge.storage->has_events()) return 0.0;
     double due = std::numeric_limits<double>::infinity();
     if (!rt.timers.empty()) due = rt.timers.front().fireAtMs;
     if (!state->bridge.frame_callbacks.empty()) due = std::min(due, state->bridge.next_frame_ms);
+    if (const double retry = state->bridge.storage->retry_ms(); retry > 0.0) due = std::min(due, vmNowMs() + retry);
     return std::isfinite(due) ? std::max(0.0, due - vmNowMs()) : -1.0;
 }
 
 void JsEngine::tick_timers(double advance_ms, int64_t budget_ms, bool run_frames) {
     auto state = _impl->active;
     if (!state || !state->rt || state->bridge.detached) return;
+    _impl->storage.flush();
+    if (_impl->storage.has_events()) {
+        dispatch_storage_events(state);
+        if (state->bridge.detached) return;
+    }
     JSRuntime* volatile rt_ptr = state->rt.get();
     DomBridge& br = state->bridge;
 
@@ -24331,6 +24324,8 @@ void JsEngine::set_module_batch_prefetcher(ModuleBatchPrefetcher) {}
 void JsEngine::set_bootstrap_gc_mode(bool) {}
 void JsEngine::set_http_fetcher(HttpFetcher) {}
 void JsEngine::set_user_agent(std::string) {}
+std::shared_ptr<SessionAreas> JsEngine::new_session() { return nullptr; }
+void JsEngine::set_session(std::shared_ptr<SessionAreas>) {}
 void JsEngine::set_http_transport(JsHttpTransport) {}
 void JsEngine::set_focus_handler(FocusHandler) {}
 void JsEngine::set_submit_handler(SubmitHandler) {}

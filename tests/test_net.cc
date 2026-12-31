@@ -1774,6 +1774,79 @@ void test_post_message_origins() {
     if (seen != want) for (const std::string& l : want) if (!seen.count(l)) std::printf("missing: %s\n", l.c_str());
 }
 
+// Storage belongs to an origin, below pages of another site to that site as well; opaque origins have none
+void test_storage_origins() {
+    TestServer srv([](const std::string& req) {
+        const auto script = [](const std::string& who, const std::string& then = {}) {
+            return "<script>const kinds = ['localStorage', 'sessionStorage'], look = () => kinds.map(k => { try { return window[k].v || 'none'; } catch (e) { return e.name; } }).join();"
+                   "const heard = who => e => console.log(who + ' heard ' + [e.key, e.oldValue, e.newValue, new URL(e.url).pathname, e.storageArea === localStorage].join());"
+                   "console.log('" + who + " first ' + look()); for (const k of kinds) try { window[k].v = '" + who + "'; } catch (e) {} console.log('" + who + " then ' + look());" + then + "</script>";
+        };
+        const auto path = [&](const char* p) { return req.compare(0, 5 + std::strlen(p), "GET " + std::string(p) + " ") == 0; };
+        const std::string port = header_of(req, "Host").substr(header_of(req, "Host").find(':'));
+        if (path("/same")) return html(script("same", "addEventListener('storage', e => { heard('same')(e); if (e.key === 'ask') localStorage.answer = 'yes'; });"));
+        if (path("/cross")) return html(script("cross", "addEventListener('storage', heard('cross'));"));
+        if (path("/box")) return html(script("box", "addEventListener('storage', heard('box'));"));
+        if (path("/alone")) return html(script("alone"));
+        if (path("/last")) return html(script("last"));
+        return html(script("page") + "<iframe src='/same'></iframe><iframe src='http://localhost" + port + "/cross'></iframe><iframe sandbox='allow-scripts' src='/box'></iframe>"
+                    "<iframe src=\"data:text/html,<script>try { localStorage; console.log('data has it'); } catch (e) { console.log('data ' + e.name); }</script>\"></iframe>"
+                    "<iframe id=blank></iframe><script>let n = 0; for (const f of document.querySelectorAll('iframe[src]')) f.onload = async () => { if (++n < 4) return; console.log('page end ' + look());"
+                    "const wait = ms => new Promise(r => setTimeout(r, ms)); await wait(100); addEventListener('storage', heard('page')); document.getElementById('blank').contentWindow.addEventListener('storage', heard('blank'));"
+                    "localStorage.ask = 1; localStorage.ask = 1; await wait(200); console.log('silence'); sessionStorage.v = 'page'; await wait(100); console.log('finished'); };</script>");
+    });
+    Browser b(800, 600, true);
+    if (!b.js_engine().available()) return;
+    CHECK(b.navigate(srv.url("/page")));
+    const std::string got = console_until(b, "\nfinished\n");
+    for (const char* line : {"page first none,none", "page then page,page", "same first page,page", "cross first none,none", "cross then cross,cross", "box first SecurityError,SecurityError",
+                             "box then SecurityError,SecurityError", "data SecurityError", "page end same,same", "finished"})
+        CHECK(line_in(got, line));
+    // Each change once, in all documents of the origin but the one that made it
+    for (const char* line : {"same heard ask,,1,/page,true", "blank heard ask,,1,/page,true", "page heard answer,,yes,/same,true", "blank heard answer,,yes,/same,true", "same heard v,same,page,/page,false"}) CHECK(line_in(got, line));
+    size_t heard = 0;
+    for (size_t at = 0; (at = got.find(" heard ", at)) != std::string::npos; ++at) ++heard;
+    CHECK(heard == 6 && !has(got, "cross heard") && !has(got, "box heard") && !has(got, "page heard ask"));
+    // The next page of the tab has both, the foreign origin as a page of its own does not see what it stored as a frame
+    CHECK(b.navigate(srv.url("/last")));
+    CHECK(line_in(console_until(b, "\nlast then "), "last first same,page"));
+    CHECK(b.navigate(srv.url("/alone", "localhost")));
+    CHECK(line_in(console_until(b, "\nalone then "), "alone first none,none"));
+}
+
+// Each tab has a sessionStorage, which ends with it; localStorage is common to all
+void test_storage_of_tabs() {
+    TestServer srv([](const std::string&) {
+        return html("<script>const s = sessionStorage, l = localStorage; s.n = +(s.n || 0) + 1; l.n = +(l.n || 0) + 1; console.log('session ' + s.n + ' local ' + l.n + ' own ' + (s.own || 'none')); s.own = l.n;</script>");
+    });
+    Browser b(800, 600, true);
+    if (!b.js_engine().available()) return;
+    const auto line = [&](const char* want) {
+        const std::string got = console_until(b, " own ");
+        if (!has(got, want)) std::printf("missing \"%s\" in: %s\n", want, got.c_str());
+        return has(got, want);
+    };
+    CHECK(b.navigate(srv.url("/one")) && line("session 1 local 1 own none"));
+    CHECK(b.navigate(srv.url("/again")) && line("session 2 local 2 own 1"));
+    b.new_tab(srv.url("/two"), true);
+    CHECK(line("session 1 local 3 own none"));
+    b.switch_tab(static_cast<int>(b.tabs().size()) - 2);
+    CHECK(line("session 3 local 4 own 2"));
+    b.switch_tab(static_cast<int>(b.tabs().size()) - 1);
+    CHECK(line("session 2 local 5 own 3"));
+    // The closed tab takes its storage along, the page of the other tab comes back to its own
+    const std::weak_ptr<brwsr::SessionAreas> closed = b.tabs().back().session;
+    CHECK(!closed.expired());
+    b.close_tab();
+    CHECK(line("session 4 local 6 own 4") && closed.expired());
+    b.new_tab(srv.url("/three"), true);
+    CHECK(line("session 1 local 7 own none"));
+    // The last tab: closing it leaves a new one
+    while (b.tabs().size() > 1) b.close_tab(0);
+    b.close_tab();
+    CHECK(b.navigate(srv.url("/four")) && line("session 1 local 8 own none"));
+}
+
 // Internal functions of the engine have no name that a script could use, in the page, a frame or a worker
 void test_no_internal_names() {
     const std::string names = "const internal = () => [...new Set([...Object.getOwnPropertyNames(globalThis), ...Object.keys(globalThis),"
@@ -2434,6 +2507,8 @@ void run_net_tests() {
     test_no_internal_names();
     test_broadcast_channel_origins();
     test_post_message_origins();
+    test_storage_origins();
+    test_storage_of_tabs();
     test_node_identity();
     test_expando_survives_gc();
     test_frame_requests();

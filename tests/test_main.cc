@@ -422,7 +422,7 @@ void test_js_dom_integration() {
         std::printf("  (rivr JS engine disabled in this build, skipping JS tests)\n");
         return;
     }
-    js.attach(doc.get(), "about:test", 800, 600);
+    js.attach(doc.get(), "https://example.com/test", 800, 600); // about: pages have no storage
 
     std::string res, err;
     bool ok = js.eval(R"JS(
@@ -9730,6 +9730,7 @@ void record_test_result(bool ok, const char* file, int line, const char* expr) {
 
 void run_life_tests();
 void run_net_tests();
+void run_frame_tests();
 extern int g_net_pass, g_net_fail;
 void run_jsrt_tests();
 void run_css_tests();
@@ -9765,8 +9766,8 @@ void test_phase2_js_hooks_streams_webgl2_apis() {
           const directChecks = [
             typeof window.__brwsr_fetch === 'undefined',
             typeof window.__brwsr_ws_open === 'undefined',
-            typeof window.__brwsr_storage_save === 'undefined',
-            typeof window.__brwsr_storage_load === 'undefined',
+            typeof window.__brwsr_storage_open === 'undefined',
+            typeof window.__brwsr_storage_op === 'undefined',
             typeof window.__brwsr_idb_save === 'undefined',
             typeof window.__brwsr_idb_load === 'undefined',
             typeof window.__brwsr_cookie_get === 'undefined',
@@ -10076,6 +10077,7 @@ int main() {
     run_jsrt_tests();
     run_life_tests();
     run_net_tests();
+    run_frame_tests();
     g_pass += g_net_pass;
     g_fail += g_net_fail;
     run_gfx_tests();

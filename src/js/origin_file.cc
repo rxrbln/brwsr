@@ -1,0 +1,139 @@
+// A file with data of one origin, which other processes may read and replace at any time
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
+#include "js/origin_file.h"
+
+#include <dirent.h>
+#include <fcntl.h>
+#include <sys/file.h>
+#include <unistd.h>
+
+#include <cerrno>
+#include <cstdio>
+
+namespace brwsr {
+
+namespace {
+
+std::string directory_of(const std::string& path) {
+    const size_t slash = path.rfind('/');
+    return slash == std::string::npos ? "." : path.substr(0, slash + 1);
+}
+
+// The kernel drops the lock when its process ends. Without locks on the file system nobody has it.
+class DirectoryLock {
+public:
+    explicit DirectoryLock(const std::string& path) : _fd(::open(directory_of(path).c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC)) {
+        while (_fd >= 0 && !_held) {
+            if (::flock(_fd, LOCK_EX | LOCK_NB) == 0) _held = true;
+            else if (errno != EINTR) {
+                _busy = errno == EWOULDBLOCK;
+                break;
+            }
+        }
+    }
+    ~DirectoryLock() {
+        if (_fd >= 0) ::close(_fd);
+    }
+    DirectoryLock(const DirectoryLock&) = delete;
+    DirectoryLock& operator=(const DirectoryLock&) = delete;
+    bool held() const { return _held; }
+    bool busy() const { return _busy; } // somebody else has it
+
+private:
+    int _fd;
+    bool _held = false, _busy = false;
+};
+
+} // namespace
+
+bool OriginFile::changed() const {
+    struct stat now {};
+    if (::stat(_place.path.c_str(), &now) != 0) return _stamp.st_ino != 0;
+    return now.st_ino != _stamp.st_ino || now.st_dev != _stamp.st_dev || now.st_size != _stamp.st_size ||
+           now.st_mtim.tv_sec != _stamp.st_mtim.tv_sec || now.st_mtim.tv_nsec != _stamp.st_mtim.tv_nsec;
+}
+
+OriginFile::Read OriginFile::read(std::string& out) {
+    out.clear();
+    _stamp = {};
+    _damaged = false;
+    FILE* fp = std::fopen(_place.path.c_str(), "rb");
+    if (!fp) return errno == ENOENT ? Read::None : Read::Unreadable;
+    struct stat stamp {};
+    bool ok = ::fstat(::fileno(fp), &stamp) == 0;
+    if (ok) out.reserve(static_cast<size_t>(stamp.st_size));
+    char part[65536];
+    for (size_t n; ok && (n = std::fread(part, 1, sizeof part, fp)) > 0;) out.append(part, n);
+    ok = ok && !std::ferror(fp);
+    std::fclose(fp);
+    if (!ok) {
+        out.clear();
+        return Read::Unreadable;
+    }
+    _stamp = stamp;
+    return Read::Ok;
+}
+
+void OriginFile::damaged() { _damaged = true; }
+
+// Under the first name that is free: a copy that was kept before stays
+bool OriginFile::set_aside() const {
+    for (unsigned n = 0;; ++n) {
+        const std::string name = _place.path + ".damaged" + (n ? "-" + std::to_string(n) : "");
+        if (::link(_place.path.c_str(), name.c_str()) == 0) return true;
+        if (errno == EEXIST) continue;
+        // No hard links on this file system
+        struct stat st {};
+        if (::lstat(name.c_str(), &st) == 0) continue;
+        return std::rename(_place.path.c_str(), name.c_str()) == 0;
+    }
+}
+
+uint64_t OriginFile::group_bytes() const {
+    if (_place.group.empty()) return 0;
+    const std::string dir = directory_of(_place.path), own = _place.path.substr(_place.path.rfind('/') + 1);
+    DIR* d = ::opendir(dir.c_str());
+    if (!d) return 0;
+    uint64_t sum = 0;
+    while (const dirent* e = ::readdir(d)) {
+        const std::string_view name = e->d_name;
+        struct stat st {};
+        if (name != own && name.ends_with(_place.group) && ::fstatat(::dirfd(d), e->d_name, &st, AT_SYMLINK_NOFOLLOW) == 0)
+            sum += static_cast<uint64_t>(st.st_size);
+    }
+    ::closedir(d);
+    return sum;
+}
+
+OriginFile::Write OriginFile::replace(std::string_view bytes, bool last) {
+    const DirectoryLock lock(_place.path);
+    if (lock.busy() && !last) {
+        const auto now = std::chrono::steady_clock::now();
+        if (_busy_since == std::chrono::steady_clock::time_point{}) _busy_since = now;
+        if (now - _busy_since >= kPatience && !_reported) {
+            _reported = true;
+            std::fprintf(stderr, "[storage] another process keeps the lock, changes wait: %s\n", _place.path.c_str());
+        }
+        return Write::Busy;
+    }
+    _busy_since = {};
+    _reported = false;
+    if (changed()) return Write::Changed;
+    if (!_place.group.empty() && bytes.size() > static_cast<uint64_t>(_stamp.st_size) && group_bytes() + bytes.size() > kGroupBytes) return Write::Full;
+    if (_damaged && !set_aside()) return Write::Failed;
+    _damaged = false;
+    // The old file stays until the new one is complete. Without the lock another process may be using the usual name.
+    const std::string next = _place.path + ".new" + (lock.held() ? "" : "-" + std::to_string(::getpid()));
+    FILE* fp = std::fopen(next.c_str(), "wb");
+    if (!fp) return Write::Failed;
+    struct stat stamp {};
+    bool ok = std::fwrite(bytes.data(), 1, bytes.size(), fp) == bytes.size() && std::fflush(fp) == 0 && ::fstat(::fileno(fp), &stamp) == 0;
+    ok = std::fclose(fp) == 0 && ok && std::rename(next.c_str(), _place.path.c_str()) == 0;
+    if (ok) _stamp = stamp;
+    else std::remove(next.c_str());
+    return ok ? Write::Ok : Write::Failed;
+}
+
+} // namespace brwsr
