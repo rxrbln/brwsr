@@ -3277,7 +3277,7 @@ void test_wave13_legacy_and_layout_standards() {
         CHECK(li1 && li2 && li3 && std::fabs(li1->border_box.y - li2->border_box.y) < 1.0f &&
               li3->border_box.x >= li2->border_box.x + 79.0f);
         CHECK(fp && !fp->inline_runs.empty() && fp->inline_runs[0].rect.x >= 59.0f);
-        CHECK(op && op->inline_runs.size() == 1 && std::fabs(op->inline_runs[0].opacity - 0.5f) < 0.02f);
+        CHECK(op && op->children.size() == 1 && op->children[0]->inline_runs.size() == 1 && op->children[0]->style.opacity == 0.5f);
         CHECK(ctr && ctr->style.text_align == brwsr::TextAlign::Center);
         CHECK(fnt == nullptr || fnt->style.color.r == 255); // inline <font> is merged into inline_runs
         CHECK(ctr && !ctr->inline_runs.empty() && ctr->inline_runs[0].color.r == 255 && ctr->inline_runs[0].font_size == 24.0f);

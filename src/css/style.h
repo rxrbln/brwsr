@@ -34,6 +34,9 @@ enum class Display : uint8_t {
     TableRow,
     TableCell,
     ListItem,
+    TableRowGroup,
+    TableCaption,
+    TableColumn,
 };
 
 enum class Position : uint8_t { Static, Relative, Absolute, Fixed, Sticky };
@@ -45,6 +48,7 @@ enum class FlexWrap : uint8_t { NoWrap, Wrap };
 enum class JustifyContent : uint8_t { FlexStart, FlexEnd, Center, SpaceBetween, SpaceAround, SpaceEvenly };
 enum class AlignItems : uint8_t { Stretch, FlexStart, FlexEnd, Center, Auto };
 enum class TextAlign : uint8_t { Left, Center, Right };
+enum class BlockAlign : uint8_t { None, Left, Center, Right }; // of the children, from text-align: -webkit-*
 enum class TextTransform : uint8_t { None, Uppercase, Lowercase, Capitalize };
 enum class WhiteSpace : uint8_t { Normal, NoWrap, Pre, PreWrap, PreLine };
 enum class Overflow : uint8_t { Visible, Hidden, Clip, Scroll, Auto };
@@ -155,7 +159,9 @@ enum class BgRepeat : uint8_t { Repeat, NoRepeat, RepeatX, RepeatY };
 enum class WordBreak : uint8_t { Normal, BreakAll, BreakWord };
 enum class Direction : uint8_t { Ltr, Rtl };
 enum class WritingMode : uint8_t { HorizontalTb, VerticalRl, VerticalLr };
-enum class VerticalAlign : uint8_t { Baseline, Top, Middle, Bottom, Sub, Super };
+constexpr float kNormalLineHeight = -1.0f; // `normal`: the font decides
+
+enum class VerticalAlign : uint8_t { Baseline, Top, Middle, Bottom, Sub, Super, TextTop, TextBottom, Length };
 enum class BorderStyle : uint8_t { Solid, Dashed, Dotted, None };
 enum class BlendMode : uint8_t {
     Normal, Multiply, Screen, Overlay, Darken, Lighten,
@@ -439,6 +445,8 @@ struct ComputedStyle {
     bool  border_radius_br_pct = false;
     bool  border_radius_bl_pct = false;
     float border_spacing = 0.0f;
+    bool  border_collapse = false;
+    bool  table_layout_fixed = false;
 
     void set_border_radius_uniform(float v, bool pct = false) {
         border_radius = border_radius_tl = border_radius_tr = border_radius_br = border_radius_bl = v;
@@ -611,12 +619,15 @@ struct ComputedStyle {
     float         font_size = 16.0f;
     int           font_weight = 400;
     bool          font_italic = false;
-    FontFamily    font_family = FontFamily::Sans;
+    bool          font_size_absolute = false; // given as a length that does not depend on a font
+    bool          font_mono_only = false;     // font-family is `monospace` alone, which has a smaller default size
+    FontFamily    font_family = FontFamily::Serif;
     std::shared_ptr<const FontFamilyList> font_families;
-    float         line_height = 1.35f;    // multiple of font_size
+    float         line_height = kNormalLineHeight; // multiple of font_size
     float         line_height_px = -1.0f; // a line-height given as a length, which descendants inherit; < 0 for a number
     TextAlign     text_align = TextAlign::Left;
     bool          text_align_set = false;
+    BlockAlign    block_align = BlockAlign::None;
     TextTransform text_transform = TextTransform::None;
     Length        text_indent = Length::px(0);
     bool          underline = false;
@@ -629,6 +640,7 @@ struct ComputedStyle {
     Direction     direction = Direction::Ltr;
     WritingMode   writing_mode = WritingMode::HorizontalTb;
     VerticalAlign vertical_align = VerticalAlign::Baseline;
+    Length vertical_align_len = Length::px(0); // with VerticalAlign::Length
 
     // Flexbox & Grid alignment
     FlexDir        flex_dir = FlexDir::Row;
@@ -669,6 +681,7 @@ struct ComputedStyle {
     std::string grid_area_name;
     bool     grid_auto_flow_col = false;
     GridTrack grid_auto_col = GridTrack::single(Length::auto_len());
+    std::vector<GridTrack> grid_auto_rows;
     GridLine grid_col_start;
     GridLine grid_col_end;
     GridLine grid_row_start;

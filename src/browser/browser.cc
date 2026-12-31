@@ -1728,11 +1728,11 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
             flush_iframe_layout_if_dirty(n);
             for (const auto& kv : _iframes) {
                 if (kv.second.doc_keepalive.get() == n->owner_doc && kv.second.layout) {
-                    if (const LayoutBox* box = kv.second.layout->find_box(n)) {
-                        x = box->border_box.x;
-                        y = box->border_box.y - kv.second.scroll_y;
-                        w = box->border_box.w;
-                        h = box->border_box.h;
+                    if (Rect r; kv.second.layout->node_rect(n, r)) {
+                        x = r.x;
+                        y = r.y - kv.second.scroll_y;
+                        w = r.w;
+                        h = r.h;
                         return true;
                     }
                     break;
@@ -1741,21 +1741,21 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
             return false;
         }
         if (_layout) {
-            if (const LayoutBox* box = _layout->find_box(n)) {
-                x = box->border_box.x - _scroll_x;
-                y = box->border_box.y - _scroll_y;
-                w = box->border_box.w;
-                h = box->border_box.h;
+            if (Rect r; _layout->node_rect(n, r)) {
+                x = r.x - _scroll_x;
+                y = r.y - _scroll_y;
+                w = r.w;
+                h = r.h;
                 return true;
             }
         }
         for (const auto& kv : _iframes) {
             if (kv.second.layout) {
-                if (const LayoutBox* box = kv.second.layout->find_box(n)) {
-                    x = box->border_box.x;
-                    y = box->border_box.y;
-                    w = box->border_box.w;
-                    h = box->border_box.h;
+                if (Rect r; kv.second.layout->node_rect(n, r)) {
+                    x = r.x;
+                    y = r.y;
+                    w = r.w;
+                    h = r.h;
                     return true;
                 }
             }
@@ -1896,6 +1896,9 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
             case Display::Table:       out = "table"; break;
             case Display::TableRow:    out = "table-row"; break;
             case Display::TableCell:   out = "table-cell"; break;
+            case Display::TableRowGroup: out = "table-row-group"; break;
+            case Display::TableCaption: out = "table-caption"; break;
+            case Display::TableColumn: out = "table-column"; break;
             case Display::ListItem:    out = "list-item"; break;
             }
             return true;
@@ -1927,7 +1930,7 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
             }
             return true;
         }
-        if (prop == "line-height") { out = fmt_px(st.font_size * st.line_height); return true; }
+        if (prop == "line-height") { out = st.line_height < 0.0f ? "normal" : fmt_px(st.font_size * st.line_height); return true; }
         if (prop == "overflow") {
             const char* ox = overflow_str(st.overflow_x);
             const char* oy = overflow_str(st.overflow_y);
@@ -4886,12 +4889,13 @@ bool Browser::can_keep_layout(const Node* n, const ComputedStyle& old_style, con
     if (new_style.display == Display::ListItem && new_style.list_style != ListStyle::None &&
         (!new_style.background.transparent() || new_style.underline || new_style.line_through)) return false;
     if (background && new_style.writing_mode != WritingMode::HorizontalTb) return false;
-    if (text && (new_style.before_style || new_style.after_style || n->shadow_root)) return false;
-    if (!_layout->find_box(n)) {
-        // Inline text: the runs have a copy of the color, background and decoration only
+    if ((text || new_style.underline || new_style.line_through) && (new_style.before_style || new_style.after_style || n->shadow_root)) return false;
+    const LayoutBox* box = _layout->find_box(n);
+    if (box && box->inline_fragment && (new_style.before_style || new_style.after_style || !needs_inline_box(new_style))) return false;
+    if (!box) {
+        // Inline text: the runs have a copy of the color and decoration only
         ComputedStyle rest = old_style;
         rest.color = new_style.color;
-        rest.background = new_style.background;
         rest.underline = new_style.underline;
         rest.line_through = new_style.line_through;
         if (new_style.before_style || new_style.after_style || compare_styles(rest, new_style) != StyleChange::None) return false;
@@ -4905,12 +4909,37 @@ bool Browser::repaint_in_place(const std::vector<const Node*>& nodes) {
     std::unordered_map<const Node*, const ComputedStyle*> runs_of;
     std::unordered_set<LayoutBox*> boxes;
     auto box_of = [&](const Node* n) { return const_cast<LayoutBox*>(_layout->find_box(n)); };
+    // An inline element has a box on each line, inside the boxes of the inline elements around it
+    auto fragments_of = [&](const Node* n) {
+        std::vector<LayoutBox*> out, work;
+        LayoutBox* around = nullptr;
+        for (const Node* p = n->parent; p && (!around || around->inline_fragment); p = p->parent)
+            if (LayoutBox* b = box_of(p)) around = b;
+        if (around) work.push_back(around);
+        while (!work.empty()) {
+            LayoutBox* b = work.back();
+            work.pop_back();
+            for (const auto& ch : b->children) {
+                if (!ch->inline_fragment && ch->node && ch->node != around->node) continue; // the parts of an anonymous table have its node
+                if (ch->inline_fragment && ch->node == n) out.push_back(ch.get());
+                work.push_back(ch.get());
+            }
+        }
+        return out;
+    };
     for (const Node* n : nodes) {
         const auto it = _styles.find(n);
         if (it == _styles.end()) return false;
         const ComputedStyle& st = it->second;
         LayoutBox* box = box_of(n);
-        if (box) copy_paint_style(box->style, st);
+        if (box && box->inline_fragment) {
+            for (LayoutBox* f : fragments_of(n)) {
+                copy_paint_style(f->style, st);
+                boxes.insert(f);
+            }
+        } else if (box) {
+            copy_paint_style(box->style, st);
+        }
         bool has_text = false;
         for (const auto& ch : n->children) {
             if (!ch->is_text() || trim_view(ch->text).empty()) continue;
@@ -4935,7 +4964,6 @@ bool Browser::repaint_in_place(const std::vector<const Node*>& nodes) {
             const auto it = runs_of.find(run.node);
             if (it == runs_of.end()) continue;
             run.color = it->second->color;
-            run.background = it->second->background;
             run.underline = it->second->underline;
             run.line_through = it->second->line_through;
             found.insert(run.node);
@@ -5203,7 +5231,7 @@ bool Browser::show_animated_style(const Node* n, const ComputedStyle& old_style,
     if (can_keep_layout(n, old_style, st, repaint)) return true;
     auto* box = const_cast<LayoutBox*>(_layout->find_box(n));
     const bool marker = st.display == Display::ListItem && st.list_style != ListStyle::None;
-    if (!box || (marker && !color_eq(old_style.background, st.background))) return false;
+    if (!box || box->inline_fragment || (marker && !color_eq(old_style.background, st.background))) return false;
     box->style.opacity = st.opacity;
     box->style.background = st.background;
     return true;
@@ -7739,7 +7767,7 @@ bool Browser::compute_contenteditable_caret(Rect& out_rect, Color& out_color) co
         }
         if (fn->parent) {
             if (const LayoutBox* pbox = _layout->find_box(fn->parent)) {
-                float lh = std::max(12.0f, pbox->style.font_size * pbox->style.line_height);
+                float lh = std::max(12.0f, used_line_height(pbox->style, _fonts));
                 out_rect = {pbox->content_box.x, pbox->content_box.y + 1.0f, 1.5f, std::max(10.0f, lh - 2.0f)};
                 return true;
             }
@@ -7747,12 +7775,12 @@ bool Browser::compute_contenteditable_caret(Rect& out_rect, Color& out_color) co
     }
 
     if (const LayoutBox* fbox = _layout->find_box(fn->is_element() ? fn : host)) {
-        float lh = std::max(12.0f, fbox->style.font_size * fbox->style.line_height);
+        float lh = std::max(12.0f, used_line_height(fbox->style, _fonts));
         out_rect = {fbox->content_box.x, fbox->content_box.y + 1.0f, 1.5f, std::max(10.0f, lh - 2.0f)};
         return true;
     }
     if (host_box) {
-        float lh = std::max(12.0f, host_box->style.font_size * host_box->style.line_height);
+        float lh = std::max(12.0f, used_line_height(host_box->style, _fonts));
         out_rect = {host_box->content_box.x, host_box->content_box.y + 1.0f, 1.5f, std::max(10.0f, lh - 2.0f)};
         return true;
     }
@@ -9043,7 +9071,7 @@ void Browser::position_caret_at(Node* node, float doc_x, float doc_y) {
     const std::string val = node->get_control_value();
     const bool is_pw = (node->tag == "input" && ascii_ieq(node->attr("type"), "password"));
     const auto& st = box->style;
-    const float lh = st.font_size * st.line_height;
+    const float lh = used_line_height(st, _fonts);
     const float rel_x = std::max(0.0f, doc_x - box->content_box.x);
 
     size_t line_start = 0, line_end = val.size();

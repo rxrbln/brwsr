@@ -1009,7 +1009,8 @@ bool eval_supports_feature(std::string_view low) {
         if (val == "subgrid" || val == "masonry" || val == "ruby") return false;
         return val == "block" || val == "inline" || val == "inline-block" || val == "flex" ||
                val == "inline-flex" || val == "grid" || val == "inline-grid" || val == "table" ||
-               val == "table-row" || val == "table-cell" || val == "list-item" || val == "contents" ||
+               val == "table-row" || val == "table-cell" || val == "table-row-group" || val == "table-header-group" ||
+               val == "table-footer-group" || val == "table-caption" || val == "table-column" || val == "table-column-group" || val == "list-item" || val == "contents" ||
                val == "none" || val == "flow-root";
     }
     if (prop == "position")
@@ -2673,6 +2674,7 @@ PropId lookup_prop_id(std::string_view p) {
         if (p == "border-bottom-left-radius") return PropId::BorderBottomLeftRadius;
         if (p == "border-bottom-right-radius") return PropId::BorderBottomRightRadius;
         if (p == "border-spacing") return PropId::BorderSpacing;
+        if (p == "border-collapse") return PropId::BorderCollapse;
         if (p == "border-block") return PropId::BorderBlock;
         if (p == "border-inline") return PropId::BorderInline;
         if (p == "border-block-start") return PropId::BorderBlockStart;
@@ -2732,6 +2734,9 @@ PropId lookup_prop_id(std::string_view p) {
         if (p == "grid-template-columns") return PropId::GridTemplateColumns;
         if (p == "grid-template-rows") return PropId::GridTemplateRows;
         if (p == "grid-template-areas") return PropId::GridTemplateAreas;
+        if (p == "grid-template") return PropId::GridTemplate;
+        if (p == "grid") return PropId::Grid;
+        if (p == "grid-auto-rows") return PropId::GridAutoRows;
         if (p == "grid-column") return PropId::GridColumn;
         if (p == "grid-column-start") return PropId::GridColumnStart;
         if (p == "grid-column-end") return PropId::GridColumnEnd;
@@ -2840,6 +2845,7 @@ PropId lookup_prop_id(std::string_view p) {
         return PropId::Unknown;
     case 't':
         if (p == "top") return PropId::Top;
+        if (p == "table-layout") return PropId::TableLayout;
         if (p == "text-align") return PropId::TextAlign;
         if (p == "text-decoration") return PropId::TextDecoration;
         if (p == "text-decoration-line") return PropId::TextDecorationLine;

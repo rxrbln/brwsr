@@ -78,15 +78,20 @@ struct LayoutBox {
     Rect visual_bounds;
     bool children_need_sort = false;
     bool has_abs_children = false;
+    bool inline_fragment = false; // of an inline element, on one line
     std::unique_ptr<std::vector<uint32_t>> hit_order;
     std::unique_ptr<std::unordered_map<const Node*, const LayoutBox*>> box_index;
 
     const Node* hit_test(float px, float py, float scroll_x = 0.0f, float scroll_y = 0.0f) const;
     const LayoutBox* find_box(const Node* target) const;
     void attach_mask_images(const ImageCache& images);
+    bool node_rect(const Node* target, Rect& out) const; // border box, also of inline elements
 };
 
 void clear_svg_raster_cache();
+
+float used_line_height(const ComputedStyle& st, FontEngine& fonts); // in px
+bool needs_inline_box(const ComputedStyle& st); // an inline element paints more than its text
 
 std::unique_ptr<LayoutBox> compute_layout(const Document& doc,
                                           const StyleMap& styles,
