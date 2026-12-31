@@ -38,6 +38,9 @@ std::vector<uint32_t> bidi_reorder_visual(const std::vector<uint32_t>& logical,
 std::string bidi_reorder_utf8(std::string_view utf8_text,
                               TextDirection base_dir = TextDirection::Auto);
 
+// Sizes in which glyph() draws; the caller scales for others. Advances and metrics know no limit.
+constexpr float kMinGlyphPx = 1.0f, kMaxGlyphPx = 256.0f;
+
 struct GlyphBitmap {
     int width = 0;
     int height = 0;

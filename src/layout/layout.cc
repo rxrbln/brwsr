@@ -490,9 +490,19 @@ struct LayoutCtx {
 
     // 8-entry per-LayoutCtx MRU cache mapping (family, families, px_i, weight, italic) -> ASCII advance/kern snapshot.
     // Eliminates 10,000+ FontEngine shared_mutex acquisitions per layout pass.
-    struct FontMruEntry {
-        uint64_t key = 0xFFFFFFFFFFFFFFFFULL;
+    struct FontKey {
+        FontFamily fam = FontFamily::Sans;
+        float size_px = -1.0f;
+        int weight = 0;
+        bool italic = false;
         const FontFamilyList* families = nullptr;
+        bool operator==(const FontKey& o) const {
+            return size_px == o.size_px && weight == o.weight && fam == o.fam && italic == o.italic &&
+                   (families == o.families || (families && o.families && *families == *o.families));
+        }
+    };
+    struct FontMruEntry {
+        FontKey key;
         AsciiMetricsSnapshot snap;
     };
     mutable std::array<FontMruEntry, 8> font_mru{};
@@ -501,35 +511,17 @@ struct LayoutCtx {
 
     const AsciiMetricsSnapshot& get_font_snap(FontFamily fam, float size_px, int weight, bool italic,
                                               const FontFamilyList* families = nullptr) const {
-        const uint32_t fhash = families ? families->hash : 0u;
-        const uint32_t w = (fhash == 0u)
-            ? static_cast<uint32_t>(weight >= 600 ? 700 : 400)
-            : static_cast<uint32_t>(std::clamp(weight, 100, 900));
-        const int px = std::clamp(static_cast<int>(std::round(size_px)), 6, 128);
-        const uint64_t key = (static_cast<uint64_t>(fhash) << 32) |
-                             (static_cast<uint64_t>(static_cast<uint8_t>(fam)) << 20) |
-                             (static_cast<uint64_t>(w) << 9) |
-                             (static_cast<uint64_t>(italic ? 1u : 0u) << 8) |
-                             static_cast<uint64_t>(px & 0xFF);
-        auto same_stack = [](const FontFamilyList* a, const FontFamilyList* b) -> bool {
-            if (a == b) return true;
-            if (!a || !b) return false;
-            return *a == *b;
-        };
-        if (font_mru_count > 0 && font_mru[0].key == key && same_stack(font_mru[0].families, families))
+        const FontKey key{fam, size_px, weight, italic, families};
+        for (uint8_t i = 0; i < font_mru_count; ++i) {
+            if (!(font_mru[i].key == key)) continue;
+            if (i) std::swap(font_mru[0], font_mru[i]);
             return font_mru[0].snap;
-        for (uint8_t i = 1; i < font_mru_count; ++i) {
-            if (font_mru[i].key == key && same_stack(font_mru[i].families, families)) {
-                std::swap(font_mru[0], font_mru[i]);
-                return font_mru[0].snap;
-            }
         }
         const uint8_t target = (font_mru_count < 8) ? font_mru_count++ : uint8_t(7);
         for (uint8_t i = target; i > 0; --i) {
             font_mru[i] = std::move(font_mru[i - 1]);
         }
         font_mru[0].key = key;
-        font_mru[0].families = families;
         fonts.fill_ascii_snapshot(fam, size_px, weight, italic, font_mru[0].snap, families);
         return font_mru[0].snap;
     }

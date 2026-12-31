@@ -1065,7 +1065,7 @@ void paint_box_self(const LayoutBox& box, std::vector<DrawCmd>& out, float op, b
 
     // 6. Inline text runs
     for (const auto& run : box.inline_runs) {
-        if (!run.visible || run.opacity <= 0.0f) continue;
+        if (!run.visible || run.opacity <= 0.0f || run.font_size <= 0.0f) continue;
         const float rop = op * run.opacity;
         Rect rr = run.rect;
         if (!run.background.transparent()) {

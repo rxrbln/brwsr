@@ -3575,26 +3575,29 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
         break;
     }
     case PropId::FontSize: {
-        if (ascii_ieq(val, "x-small")) st.font_size = 11.0f;
-        else if (ascii_ieq(val, "small")) st.font_size = 13.0f;
-        else if (ascii_ieq(val, "medium")) st.font_size = 16.0f;
-        else if (ascii_ieq(val, "large")) st.font_size = 18.0f;
-        else if (ascii_ieq(val, "x-large")) st.font_size = 24.0f;
-        else if (ascii_ieq(val, "xx-large")) st.font_size = 32.0f;
-        else {
-            Length l;
-            if (parse_length(val, l, parent_font, root_font, vw, vh) && !l.is_auto()) {
-                float px = l.resolve(parent_font, parent_font, root_font, vw, vh);
-                if (px >= 1.0f && px <= 200.0f) st.font_size = px;
-            }
+        static constexpr std::pair<std::string_view, float> kSizes[] = {{"xx-small", 9.0f}, {"x-small", 10.0f}, {"small", 13.0f}, {"medium", 16.0f},
+            {"large", 18.0f}, {"x-large", 24.0f}, {"xx-large", 32.0f}, {"xxx-large", 48.0f}};
+        const auto named = std::find_if(std::begin(kSizes), std::end(kSizes), [&](const auto& k) { return ascii_ieq(val, k.first); });
+        Length l;
+        if (named != std::end(kSizes)) {
+            st.font_size = named->second;
+        } else if (ascii_ieq(val, "larger") || ascii_ieq(val, "smaller")) {
+            st.font_size = ascii_ieq(val, "larger") ? parent_font * 1.2f : parent_font / 1.2f;
+        } else if (parse_length(val, l, parent_font, root_font, vw, vh) && !l.is_auto()) {
+            const float px = l.resolve(parent_font, parent_font, root_font, vw, vh);
+            if (px >= 0.0f) st.font_size = std::min(px, 10000.0f);
         }
         break;
     }
-    case PropId::FontWeight:
-        if (ascii_ieq(val, "bold") || ascii_ieq(val, "bolder")) st.font_weight = 700;
-        else if (ascii_ieq(val, "normal") || ascii_ieq(val, "lighter")) st.font_weight = 400;
+    case PropId::FontWeight: {
+        const int parent_weight = parent ? parent->font_weight : 400;
+        if (ascii_ieq(val, "bold")) st.font_weight = 700;
+        else if (ascii_ieq(val, "normal")) st.font_weight = 400;
+        else if (ascii_ieq(val, "bolder")) st.font_weight = parent_weight < 350 ? 400 : parent_weight < 550 ? 700 : std::max(900, parent_weight);
+        else if (ascii_ieq(val, "lighter")) st.font_weight = parent_weight < 100 ? parent_weight : parent_weight < 550 ? 100 : parent_weight < 750 ? 400 : 700;
         else { int w = 400; if (parse_int(val, w)) st.font_weight = w; }
         break;
+    }
     case PropId::FontStyle:
         st.font_italic = ascii_ieq(val, "italic") || ascii_ieq(val, "oblique");
         break;

@@ -946,7 +946,7 @@ struct GlRenderer::Impl {
 
     const AtlasEntry& get_glyph(FontEngine& fonts, uint32_t cp, FontFamily fam, float sz, int weight, bool italic,
                                 const FontFamilyList* families = nullptr) {
-        int px = std::clamp(static_cast<int>(std::round(sz)), 6, 128);
+        const long px = std::lround(std::clamp(sz, kMinGlyphPx, kMaxGlyphPx) * 8.0f); // the steps of glyph()
         AtlasGlyphKey key{fonts.font_cache_key(fam, weight, italic, families), cp, static_cast<uint16_t>(px)};
         auto it = glyphs.find(key);
         if (it != glyphs.end()) return it->second;
@@ -1417,8 +1417,8 @@ struct GlRenderer::Impl {
         // Glyph pixels per mapped unit. Sizes the font engine does not have are drawn from the nearest one.
         float glyph_scale(float font_size) const {
             const float want = font_size * scale * stretch;
-            if (direct && (groups.empty() || (want >= 6.0f && want <= 128.0f))) return 1.0f;
-            return want > 0.0f ? std::clamp(want, 6.0f, 128.0f) / (font_size * scale) : 1.0f;
+            if (direct && want >= kMinGlyphPx && want <= kMaxGlyphPx) return 1.0f;
+            return want > 0.0f ? std::clamp(want, kMinGlyphPx, kMaxGlyphPx) / (font_size * scale) : 1.0f;
         }
     };
 

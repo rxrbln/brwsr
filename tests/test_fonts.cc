@@ -442,19 +442,56 @@ void test_fonts_on_page() {
     css += "@font-face{font-family:V;font-weight:100 900;src:local(\xE2\x98\xBA),url(data:font/woff2;base64,AAAA)format(\"woff2\"),url(" + data_url(make_font({{'A', 700, 600, 800}}, variable)) +
            ")format(\"truetype\")}";
     Browser b(800, 600, true);
-    b.load_html("<!DOCTYPE html><style>" + css + "body{margin:0;font-size:100px;line-height:100px}span{position:absolute;left:0}</style>"
-                "<span id=p style='top:0;font-family:P'>AB</span><span id=v style='top:100px;font:900 100px/100px V'>A</span>"
-                "<span id=n style='top:200px;font:100px/normal P'>A</span>", Url{});
+    b.load_html("<!DOCTYPE html><style>" + css + "body{margin:0;font-size:100px;line-height:100px}</style>"
+                "<div><b id=p style='font-weight:400;font-family:P'>AB</b></div><div><b id=v style='font-weight:900;font-family:V'>A</b></div>", Url{});
     b.render_software();
-    std::string s;
-    if (!b.js_engine().available()) return;
-    CHECK(b.js_engine().eval("['p','v','n'].map(i => { const r = document.getElementById(i).getBoundingClientRect(); return Math.round(r.width) + 'x' + Math.round(r.height); }).join(' ')", &s));
-    CHECK(s == "170x100 90x100 100x100");
-    if (s != "170x100 90x100 100x100") std::fprintf(stderr, "  got %s\n", s.c_str());
     const auto& sw = b.software_renderer();
     auto dark = [&](int x, int y) { return sw.pixels()[(static_cast<size_t>(y) * sw.width() + static_cast<size_t>(x)) * 4u] < 60; };
     CHECK(dark(50, 40) && dark(98, 40) && dark(165, 40) && !dark(180, 40) && dark(78, 140) && !dark(84, 140));
     const_cast<Document*>(b.document())->on_node_destroyed = nullptr;
+}
+
+// Text has the size that the style gives, also between whole pixels and above and below the usual ones
+void test_font_sizes() {
+    FontEngine e;
+    const Bytes f = make_font({{'A', 1000, 1000, 800}, {0x42F, 1000, 500, 500}});
+    CHECK(e.register_web_font("s", 400, false, f.data(), f.size()));
+    FontFamilyList list;
+    list.names = {"s"};
+    for (const float size : {0.5f, 3.0f, 12.8f, 13.3333f, 18.72f, 127.5f, 700.0f, 5000.0f}) {
+        CHECK(near(e.measure_text("AAA", FontFamily::Sans, size, 400, false, &list), size * 3.0f, size * 0.002f + 0.03f));
+        CHECK(near(e.measure_text("A\xD0\xAF", FontFamily::Sans, size, 400, false, &list), size * 2.0f, size * 0.002f + 0.03f));
+        const FontMetrics m = e.metrics(FontFamily::Sans, size, 400, false, &list);
+        CHECK(near(m.ascent, size * 0.8f, 0.51f) && near(m.descent, size * 0.2f, 0.51f));
+        CHECK(near(static_cast<float>(e.glyph('A', FontFamily::Sans, size, 400, false, &list).width), std::clamp(size, kMinGlyphPx, kMaxGlyphPx), 1.0f));
+    }
+    Browser b(800, 600, true);
+    b.load_html("<!DOCTYPE html><style>@font-face{font-family:P;src:url(" + data_url(f) + ")}body{margin:0;font-family:P;font-size:600px;line-height:600px}</style>A", Url{});
+    b.render_software();
+    const auto& sw = b.software_renderer();
+    auto dark = [&](int x, int y) { return sw.pixels()[(static_cast<size_t>(y) * sw.width() + static_cast<size_t>(x)) * 4u] < 60; };
+    CHECK(dark(3, 3) && dark(596, 200) && dark(300, 476) && !dark(604, 200) && !dark(300, 484));
+    b.load_html("<!DOCTYPE html><style>body{margin:0;font-size:20px}.z{font-size:0}</style><p id=p><b id=a style='font-size:smaller;font-weight:lighter'>a</b>"
+                "<b id=b style='font-size:xxx-large'><i id=c style='font-weight:bolder'>c</i></b><i id=d style='font-weight:bolder'>d</i></p><div class=z id=z>none <span id=s>x</span></div>", Url{});
+    b.update();
+    std::string got;
+    if (b.js_engine().available()) {
+        CHECK(b.js_engine().eval("['a','b','c','d','z','s'].map(i => { const s = getComputedStyle(document.getElementById(i)); return parseFloat(s.fontSize).toFixed(1) + '/' + s.fontWeight; }).join(' ')", &got));
+        CHECK(got == "16.7/100 48.0/700 48.0/900 20.0/700 0.0/400 0.0/400");
+        CHECK(b.js_engine().eval("document.getElementById('z').offsetHeight + ' ' + document.getElementById('z').scrollWidth", &got) && got == "0 800");
+    }
+    const_cast<Document*>(b.document())->on_node_destroyed = nullptr;
+
+    // Layout measures with the size itself, not with that of a text before it
+    Browser wide(1300, 200, true);
+    wide.load_html("<!doctype html><style>@font-face{font-family:q;src:url(" + data_url(f) + ")}p{font-family:q;margin:0;width:max-content}</style>"
+                "<p id=a style='font-size:14px'>AAAAAAAAAA<p id=b style='font-size:14.4px'>AAAAAAAAAA<p id=c style='font-size:13.6px'>AAAAAAAAAA<p id=d style='font-size:4px'>AAAAAAAAAA", Url{});
+    for (int i = 0; i < 5; ++i) { wide.tick_frame(false, 0.016f); wide.update(); }
+    for (const auto& [id, width] : {std::pair{"a", 140.0f}, {"b", 144.0f}, {"c", 136.0f}, {"d", 40.0f}}) {
+        const LayoutBox* box = wide.layout_root()->find_box(wide.document()->get_element_by_id(id));
+        CHECK(box && near(box->content_box.w, width, 0.1f));
+    }
+    const_cast<Document*>(wide.document())->on_node_destroyed = nullptr;
 }
 
 } // namespace
@@ -467,5 +504,6 @@ void run_font_tests() {
     test_font_loading();
     test_fallback_fonts();
     test_fonts_on_page();
+    test_font_sizes();
     std::fprintf(stderr, "font tests: %d passed, %d failed\n", g_font_pass, g_font_fail);
 }

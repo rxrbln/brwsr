@@ -655,6 +655,40 @@ void draw_border_rect(Surface& sf, const DrawCmd& cmd, Rect r, CornerRadii radii
     if (cr.max_radius() >= 0.5f) sf.rclips.pop_back();
 }
 
+// Draws a glyph `k` times as large, with its origin at (x, y).
+void draw_scaled_glyph(Surface& sf, const GlyphBitmap& g, float x, float y, float k, Color c, uint8_t text_a) {
+    const Rect r{x + static_cast<float>(g.bearing_x) * k, y - static_cast<float>(g.bearing_y) * k, static_cast<float>(g.width) * k,
+                 static_cast<float>(g.height) * k};
+    const IClip area = sf.clip().intersect(pixel_bounds(r));
+    if (area.empty() || g.alpha.empty()) return;
+    std::vector<uint8_t> pixels, row(static_cast<size_t>(area.x1 - area.x0) * 4u);
+    const uint8_t* src = g.color ? g.color->rgba.data() : nullptr;
+    if (!src) {
+        pixels.resize(g.alpha.size() * 4u);
+        for (size_t i = 0; i < g.alpha.size(); ++i) {
+            const uint8_t px[4] = {c.r, c.g, c.b, g.alpha[i]};
+            std::memcpy(pixels.data() + i * 4u, px, 4);
+        }
+        src = pixels.data();
+    }
+    ImageSampler sampler(src, g.width, g.height, false);
+    sampler.set_edges(ImageSampler::Edge::Transparent, ImageSampler::Edge::Transparent);
+    const double step = 1.0 / static_cast<double>(k);
+    RowClipper rc(area, sf.rclips);
+    for (int py = area.y0; py < area.y1; ++py) {
+        if (!rc.row(py)) continue;
+        sampler.row((rc.x0 + 0.5 - r.x) * step, (py + 0.5 - r.y) * step, step, 0.0, rc.x1 - rc.x0, row.data());
+        uint8_t* dst = sf.px_row(py) + static_cast<size_t>(rc.x0) * 4u;
+        const uint8_t* s = row.data();
+        for (int px = rc.x0; px < rc.x1; ++px, dst += 4, s += 4) {
+            const uint32_t cov = div255_round(static_cast<uint32_t>(text_a) * rc.cov(px));
+            if (!s[3] || !cov) continue;
+            const uint32_t rest = 255u - div255_round(s[3] * cov);
+            for (int i = 0; i < 4; ++i) dst[i] = static_cast<uint8_t>(std::min<uint32_t>(255u, div255_round(s[i] * cov) + div255_round(dst[i] * rest)));
+        }
+    }
+}
+
 void draw_text(Surface& sf, const DrawCmd& cmd, FontEngine& fonts, Rect r, float font_size) {
     const uint8_t text_a = clamp_u8(static_cast<float>(cmd.color.a) * cmd.opacity);
     if (text_a == 0 || cmd.text.empty()) return;
@@ -667,6 +701,7 @@ void draw_text(Surface& sf, const DrawCmd& cmd, FontEngine& fonts, Rect r, float
     const int baseline_i = static_cast<int>(snap_px(baseline));
     const bool has_rclip = !sf.rclips.empty();
     float spacing = 0.0f, span_w = 0.0f;
+    const float k = font_size / std::clamp(font_size, kMinGlyphPx, kMaxGlyphPx);
 
     for (const ShapedGlyph& sg : fonts.shape_text(cmd.text, cmd.font_family, font_size, cmd.font_weight, cmd.font_italic, cmd.font_families.get())) {
         const GlyphBitmap& g = fonts.glyph(sg.codepoint, cmd.font_family, font_size, cmd.font_weight, cmd.font_italic,
@@ -674,6 +709,10 @@ void draw_text(Surface& sf, const DrawCmd& cmd, FontEngine& fonts, Rect r, float
         const float pen_x = r.x + sg.x + spacing;
         span_w = std::max(0.0f, sg.x + spacing + sg.advance);
         spacing += letter_spacing;
+        if (k != 1.0f) {
+            draw_scaled_glyph(sf, g, snap_px(pen_x), static_cast<float>(baseline_i), k, cmd.color, text_a);
+            continue;
+        }
         const int gx = static_cast<int>(snap_px(pen_x)) + g.bearing_x;
         const int gy = baseline_i - g.bearing_y;
         const IClip area = clip.intersect({gx, gy, gx + g.width, gy + g.height});
@@ -819,8 +858,6 @@ private:
 
     // 256 MiB per command list. Groups that would exceed it are drawn at a lower resolution.
     static constexpr size_t kSurfaceBudgetPx = size_t{64} << 20;
-    // Sizes FontEngine rasterises; text outside this range is drawn within it and resampled.
-    static constexpr float  kMinGlyphPx = 6.0f, kMaxGlyphPx = 128.0f;
 
     Surface& top() { return _surfaces.back(); }
 

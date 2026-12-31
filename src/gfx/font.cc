@@ -848,12 +848,12 @@ struct FontEngine::Impl {
             const FontFile& base = *font->file;
             const float w = std::clamp(static_cast<float>(weight), std::min(decl.weight_min, decl.weight_max), std::max(decl.weight_min, decl.weight_max));
             const FontSynthesis synth{weight >= 600 && decl.weight_max < 600.0f, italic && !decl.italic};
-            const uint32_t size = base.has_axis("opsz") ? static_cast<uint32_t>(px) : 0u;
+            const uint32_t size = base.has_axis("opsz") ? std::min(static_cast<uint32_t>((px + 32) / 64), 8191u) : 0u;
             const uint64_t key = static_cast<uint64_t>(w * 16.0f) << 16 | size << 3 | (synth.bold ? 4u : 0u) | (synth.slant ? 2u : 0u) | (italic ? 1u : 0u);
             FaceRef& f = instances[key];
             if (!f) {
                 auto made = std::make_shared<Face>();
-                made->file = base.instance(w, italic && decl.italic, static_cast<float>(px));
+                made->file = base.instance(w, italic && decl.italic, static_cast<float>(px) / 64.0f);
                 if (!made->file) made->file = font->file;
                 made->kern = font->kern;
                 made->synth = synth;
@@ -906,14 +906,14 @@ struct FontEngine::Impl {
 
     struct FaceSizeKey {
         uint64_t stack_sig = 0;
-        uint32_t face_px = 0;
+        uint64_t face_px = 0;
         bool operator==(const FaceSizeKey& o) const noexcept {
             return face_px == o.face_px && stack_sig == o.stack_sig;
         }
     };
     struct FaceSizeKeyHash {
         size_t operator()(const FaceSizeKey& k) const noexcept {
-            uint64_t h = k.stack_sig ^ (static_cast<uint64_t>(k.face_px) * 0x9E3779B97F4A7C15ULL);
+            uint64_t h = k.stack_sig ^ (k.face_px * 0x9E3779B97F4A7C15ULL);
             h ^= h >> 33;
             h *= 0xFF51AFD7ED558CCDULL;
             h ^= h >> 33;
@@ -924,14 +924,14 @@ struct FontEngine::Impl {
     struct GlyphCacheKey {
         uint64_t stack_sig = 0;
         uint32_t cp = 0;
-        uint32_t face_px = 0;
+        uint64_t face_px = 0;
         bool operator==(const GlyphCacheKey& o) const noexcept {
             return cp == o.cp && face_px == o.face_px && stack_sig == o.stack_sig;
         }
     };
     struct GlyphCacheKeyHash {
         size_t operator()(const GlyphCacheKey& k) const noexcept {
-            uint64_t h = k.stack_sig ^ (static_cast<uint64_t>(k.cp) << 24) ^ k.face_px;
+            uint64_t h = k.stack_sig ^ static_cast<uint64_t>(k.cp) * 0x9E3779B97F4A7C15ULL ^ k.face_px * 0xC2B2AE3D27D4EB4FULL;
             h ^= h >> 33;
             h *= 0xFF51AFD7ED558CCDULL;
             h ^= h >> 33;
@@ -974,18 +974,20 @@ struct FontEngine::Impl {
 #endif
     }
 
-    static int to_px(float size_px) { return std::clamp(static_cast<int>(std::round(size_px)), 6, 128); }
+    // Font sizes are kept in 1/64 px
+    static int to_px(float size_px) { return static_cast<int>(std::lround(std::clamp(size_px, 1.0f / 64.0f, 200000.0f) * 64.0f)); }
+    static float em(int px) { return static_cast<float>(px) / 64.0f; }
+    // Glyphs come in steps of 1/8 px, so that a zoom does not fill the cache
+    static int to_glyph_px(float size_px) { return static_cast<int>(std::lround(std::clamp(size_px, kMinGlyphPx, kMaxGlyphPx) * 8.0f)) * 8; }
 
-    static uint32_t make_face_px(FontFamily fam, int px, int weight, bool italic, uint64_t stack_sig) {
+    static uint64_t make_face_px(FontFamily fam, int px, int weight, bool italic, uint64_t stack_sig) {
         // Collapse weight to 400/700 for generic system fonts (stack_sig == 0) to maximize cache hits;
         // preserve exact weight (1..1000) when web fonts are active in the stack.
         const uint32_t w = (stack_sig == 0)
             ? static_cast<uint32_t>(weight >= 600 ? 700 : 400)
             : static_cast<uint32_t>(std::clamp(weight, 1, 1000));
-        return (static_cast<uint32_t>(static_cast<uint8_t>(fam)) << 20) |
-               (w << 9) |
-               (static_cast<uint32_t>(italic ? 1u : 0u) << 8) |
-               static_cast<uint32_t>(px & 0xFF);
+        return static_cast<uint64_t>(static_cast<uint8_t>(fam)) << 36 | static_cast<uint64_t>(w) << 25 |
+               static_cast<uint64_t>(italic ? 1u : 0u) << 24 | static_cast<uint64_t>(px);
     }
 
     static const char* generic_name(FontFamily fam) {
@@ -1264,25 +1266,25 @@ struct FontEngine::Impl {
     static float face_advance(const Face& face, uint32_t gid, int px) {
 #ifdef BRWSR_HAS_FREETYPE
         if (face.ft) {
-            FT_Set_Pixel_Sizes(face.ft, 0, static_cast<FT_UInt>(px));
+            FT_Set_Char_Size(face.ft, 0, px, 72, 72);
             if (FT_Load_Glyph(face.ft, gid, FT_LOAD_DEFAULT) == 0) return static_cast<float>(face.ft->glyph->advance.x) / 64.0f;
         }
 #endif
-        return face.file->advance(gid, static_cast<float>(px));
+        return face.file->advance(gid, em(px));
     }
 
     // A glyph that is a picture, scaled to the size of the text
     static bool draw_picture(const Face& face, uint32_t gid, int px, GlyphBitmap& g) {
-        const FontFile::Picture pic = face.file->picture(gid, static_cast<float>(px));
+        const FontFile::Picture pic = face.file->picture(gid, em(px));
         Image src;
         if (!pic.png.n || !decode_image(pic.png.p, pic.png.n, src) || !src.valid()) return false;
-        const float k = static_cast<float>(px) / pic.ppem;
+        const float k = em(px) / pic.ppem;
         auto out = std::make_shared<Image>();
         out->width = g.width = std::max(1, static_cast<int>(std::lround(static_cast<float>(src.width) * k)));
         out->height = g.height = std::max(1, static_cast<int>(std::lround(static_cast<float>(src.height) * k)));
         g.bearing_x = static_cast<int>(std::lround(static_cast<float>(pic.bearing_x) * k));
         g.bearing_y = static_cast<int>(std::lround(static_cast<float>(pic.bearing_y) * k));
-        g.advance = face.file->advance(gid, static_cast<float>(px));
+        g.advance = face.file->advance(gid, em(px));
         out->rgba.resize(static_cast<size_t>(g.width) * static_cast<size_t>(g.height) * 4u);
         g.alpha.resize(static_cast<size_t>(g.width) * static_cast<size_t>(g.height));
         const float sx = static_cast<float>(src.width) / static_cast<float>(g.width), sy = static_cast<float>(src.height) / static_cast<float>(g.height);
@@ -1317,7 +1319,7 @@ struct FontEngine::Impl {
         if (draw_picture(face, gid, px, g)) return;
 #ifdef BRWSR_HAS_FREETYPE
         if (face.ft) {
-            FT_Set_Pixel_Sizes(face.ft, 0, static_cast<FT_UInt>(px));
+            FT_Set_Char_Size(face.ft, 0, px, 72, 72);
             if (FT_Load_Glyph(face.ft, gid, FT_LOAD_RENDER) == 0) {
                 const FT_GlyphSlot slot = face.ft->glyph;
                 g.width = static_cast<int>(slot->bitmap.width);
@@ -1341,7 +1343,7 @@ struct FontEngine::Impl {
             }
         }
 #endif
-        face.file->rasterize(gid, static_cast<float>(px), face.synth, g);
+        face.file->rasterize(gid, em(px), face.synth, g);
     }
 
     void store_glyph_locked(const GlyphCacheKey& key, std::shared_ptr<const GlyphBitmap> g) {
@@ -1353,7 +1355,7 @@ struct FontEngine::Impl {
     std::shared_ptr<const GlyphBitmap> get_glyph_locked(uint32_t cp, FontFamily fam,
                                                         float size_px, int weight, bool italic,
                                                         const FontFamilyList* families) {
-        const int px = to_px(size_px);
+        const int px = to_glyph_px(size_px);
         const uint64_t sig = compute_stack_sig_locked(fam, families);
         const GlyphCacheKey key{sig, cp, make_face_px(fam, px, weight, italic, sig)};
         auto it = cache.find(key);
@@ -1385,7 +1387,7 @@ struct FontEngine::Impl {
         auto it = ascii_tables.find(key);
         if (it != ascii_tables.end()) return it->second;
 
-        if (ascii_tables.size() >= 128u) ascii_tables.clear();
+        if (ascii_tables.size() >= 512u) ascii_tables.clear();
         auto& tbl = ascii_tables[key];
         const Face* faces[128]{};
         const Face* main = nullptr;
@@ -1400,7 +1402,7 @@ struct FontEngine::Impl {
         }
         if (!main || !main->kern || !main->kern->ascii_kern_fu) return tbl;
         for (uint32_t ch = 32; ch < 128u; ++ch) mixed |= faces[ch] != main;
-        tbl.kern_scale = main->file->scale(static_cast<float>(px));
+        tbl.kern_scale = main->file->scale(em(px));
         tbl.kern_fu = main->kern->ascii_kern_fu;
         if (!mixed) return tbl;
         // Characters of another font have no kerning with these
@@ -1446,7 +1448,7 @@ struct FontEngine::Impl {
         const Face* face = l.face->get();
         const Resolved r = resolve_locked(right_cp, fam, families, weight, italic, px, false);
         if (!r.gid || r.face->get() != face) return 0.0f;
-        return static_cast<float>(face->kern->table.lookup(l.gid, r.gid)) * face->file->scale(static_cast<float>(px));
+        return static_cast<float>(face->kern->table.lookup(l.gid, r.gid)) * face->file->scale(em(px));
     }
 
     std::vector<ShapedGlyph> layout_text_locked(std::string_view utf8_text, FontFamily fam,
@@ -1578,7 +1580,7 @@ FontMetrics FontEngine::metrics(FontFamily fam, float size_px, int weight, bool 
     if (it != _impl->metrics_cache.end()) return it->second;
 
     FontMetrics m;
-    const float fpx = static_cast<float>(px);
+    const float fpx = Impl::em(px);
     m.ascent = fpx * 0.8f;
     m.descent = fpx * 0.2f;
     m.line_height = fpx * 1.3f;
@@ -1599,7 +1601,7 @@ std::shared_ptr<const GlyphBitmap> FontEngine::glyph_shared(uint32_t cp, FontFam
                                                             float size_px, int weight, bool italic,
                                                             const FontFamilyList* families) {
 #ifndef BRWSR_KRNL
-    const int px = Impl::to_px(size_px);
+    const int px = Impl::to_glyph_px(size_px);
     {
         std::shared_lock<std::shared_mutex> slk(_impl->mu);
         const uint64_t sig = _impl->compute_stack_sig_locked(fam, families);
@@ -1821,7 +1823,7 @@ void FontEngine::prewarm_glyphs(const std::vector<PrewarmGlyphReq>& reqs) {
     if (reqs.empty()) return;
     auto key_of = [&](const PrewarmGlyphReq& r) {
         const uint64_t sig = _impl->compute_stack_sig_locked(r.family, r.families.get());
-        return Impl::GlyphCacheKey{sig, r.codepoint, Impl::make_face_px(r.family, Impl::to_px(r.size_px), r.weight, r.italic, sig)};
+        return Impl::GlyphCacheKey{sig, r.codepoint, Impl::make_face_px(r.family, Impl::to_glyph_px(r.size_px), r.weight, r.italic, sig)};
     };
     std::vector<const PrewarmGlyphReq*> missing;
     {
@@ -1845,14 +1847,14 @@ void FontEngine::prewarm_glyphs(const std::vector<PrewarmGlyphReq>& reqs) {
             std::unique_lock<std::shared_mutex> ulk(_impl->mu);
             for (size_t i = 0; i < missing.size(); ++i) {
                 const PrewarmGlyphReq& m = *missing[i];
-                const auto r = _impl->resolve_locked(m.codepoint, m.family, m.families.get(), m.weight, m.italic, Impl::to_px(m.size_px), true);
+                const auto r = _impl->resolve_locked(m.codepoint, m.family, m.families.get(), m.weight, m.italic, Impl::to_glyph_px(m.size_px), true);
                 jobs[i] = {key_of(m), r.face ? *r.face : nullptr, r.gid, std::make_shared<GlyphBitmap>()};
             }
         }
         global_thread_pool().parallel_for(jobs.size(), [&](size_t i) {
             const PrewarmGlyphReq& m = *missing[i];
             if (default_ignorable(m.codepoint)) return;
-            if (jobs[i].face) Impl::draw_glyph(*jobs[i].face, jobs[i].gid, Impl::to_px(m.size_px), *jobs[i].out);
+            if (jobs[i].face) Impl::draw_glyph(*jobs[i].face, jobs[i].gid, Impl::to_glyph_px(m.size_px), *jobs[i].out);
             else *jobs[i].out = rasterize_fallback(m.codepoint, m.size_px, m.weight >= 600);
         });
         std::unique_lock<std::shared_mutex> ulk(_impl->mu);

@@ -25,7 +25,7 @@ namespace {
 
 constexpr float kCanvasPi = 3.14159265358979323846f;
 constexpr float kCurveTolSq = 0.01f; // squared distance in px between a curve and its lines
-constexpr float kMinGlyphPx = 6.0f, kMaxGlyphPx = 128.0f; // sizes the font engine rasterises
+constexpr float kTracePx = 128.0f; // size of the bitmaps that become outlines
 
 bool all_finite(std::initializer_list<float> v) {
     return std::all_of(v.begin(), v.end(), [](float f) { return std::isfinite(f); });
@@ -793,7 +793,7 @@ struct Canvas2D::TextRun {
 
 Canvas2D::TextRun Canvas2D::layout(std::string_view text, FontEngine& fonts) const {
     TextRun run;
-    const float size = std::round(std::clamp(_state.font_size, kMinGlyphPx, kMaxGlyphPx));
+    const float size = std::clamp(_state.font_size, kMinGlyphPx, kMaxGlyphPx);
     run.unit = _state.font_size / size;
     run.glyphs = fonts.layout_text(text, _state.font_family, size, _state.font_weight, _state.font_italic, TextDirection::Auto, _state.font_families.get());
     for (const ShapedGlyph& g : run.glyphs) run.width = std::max(run.width, (g.x + g.advance) * run.unit);
@@ -817,7 +817,7 @@ CanvasTextMetrics Canvas2D::measure_text(std::string_view text, FontEngine& font
     m.font_descent = run.fm.descent + run.shift_y;
     bool any = false;
     float x0 = 0.0f, y0 = 0.0f, x1 = 0.0f, y1 = 0.0f;
-    const float size = std::round(std::clamp(_state.font_size, kMinGlyphPx, kMaxGlyphPx));
+    const float size = std::clamp(_state.font_size, kMinGlyphPx, kMaxGlyphPx);
     for (const ShapedGlyph& sg : run.glyphs) {
         const auto g = fonts.glyph_shared(sg.codepoint, _state.font_family, size, _state.font_weight, _state.font_italic, _state.font_families.get());
         if (!g || g->width <= 0 || g->height <= 0) continue;
@@ -840,13 +840,13 @@ std::vector<Subpath> Canvas2D::text_paths(const TextRun& run, float x, float y, 
     constexpr size_t kMaxCached = 4096;
     if (_glyph_paths.size() > kMaxCached) _glyph_paths.clear();
     const uint64_t font = fonts.font_cache_key(_state.font_family, _state.font_weight, _state.font_italic, _state.font_families.get());
-    const float k = _state.font_size / kMaxGlyphPx;
+    const float k = _state.font_size / kTracePx;
     std::vector<Subpath> out;
     for (const ShapedGlyph& g : run.glyphs) {
         auto& slot = _glyph_paths[font ^ (static_cast<uint64_t>(g.codepoint) * 0x9E3779B97F4A7C15ULL)];
         if (!slot) {
             // The largest bitmap gives the most exact outline, which then scales to any size.
-            const auto bmp = fonts.glyph_shared(g.codepoint, _state.font_family, kMaxGlyphPx, _state.font_weight, _state.font_italic, _state.font_families.get());
+            const auto bmp = fonts.glyph_shared(g.codepoint, _state.font_family, kTracePx, _state.font_weight, _state.font_italic, _state.font_families.get());
             slot = std::make_shared<const std::vector<Subpath>>(bmp && !bmp->color ? trace_glyph(*bmp) : std::vector<Subpath>{});
         }
         for (const Subpath& sp : *slot) {
@@ -859,7 +859,7 @@ std::vector<Subpath> Canvas2D::text_paths(const TextRun& run, float x, float y, 
 }
 
 void Canvas2D::draw_emoji(const TextRun& run, float x, float y, float squeeze, FontEngine& fonts) {
-    const float px = std::round(std::clamp(_state.font_size * _state.xf.max_scale(), kMinGlyphPx, kMaxGlyphPx));
+    const float px = std::clamp(_state.font_size * _state.xf.max_scale(), kMinGlyphPx, kMaxGlyphPx);
     const float k = _state.font_size / px;
     for (const ShapedGlyph& sg : run.glyphs) {
         if (sg.codepoint < 0x231Au) continue;
@@ -879,10 +879,10 @@ void Canvas2D::draw_text(std::string_view text, float x, float y, FontEngine& fo
     y += run.shift_y;
 
     const Affine& m = _state.xf;
-    const float size = _state.font_size * m.a, px = std::round(size);
+    const float px = _state.font_size * m.a;
     if (!stroked) draw_emoji(run, x, y, squeeze, fonts);
     const bool upright = !stroked && squeeze == 1.0f && axis_aligned(m) && m.a > 0.0f && std::fabs(m.a - m.d) < 1e-4f * m.a &&
-                         px >= kMinGlyphPx && px <= kMaxGlyphPx && std::fabs(size - px) <= 0.05f * px;
+                         px >= kMinGlyphPx && px <= kMaxGlyphPx;
     if (!upright) {
         auto polys = text_paths(run, x, y, squeeze, fonts);
         if (stroked) {
