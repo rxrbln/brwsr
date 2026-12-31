@@ -1654,10 +1654,6 @@ struct LayoutCtx {
                     b->pad_l = 0.0f;
                     b->style.border_left = 0.0f;
                 }
-                if (!st.background_image.empty()) {
-                    auto bit = images.find(st.background_image);
-                    if (bit != images.end() && bit->second && bit->second->valid()) b->bg_image = bit->second;
-                }
                 const float top = base - o.piece->shift - m.ascent;
                 b->content_box = {x, top, 0.0f, m.ascent + m.descent};
                 b->border_box = {x, top - b->pad_t - st.border_top, 0.0f, b->content_box.h + b->pad_t + b->pad_b + st.border_top + st.border_bottom};
@@ -2650,7 +2646,7 @@ struct LayoutCtx {
             tb->style.rotate_deg = 0.0f;
             tb->style.transforms.clear();
             tb->style.background = Color::clear();
-            tb->style.background_image.clear();
+            tb->style.bg = {};
             tb->style.shadow = {};
             tb->style.border_top = tb->style.border_right = tb->style.border_bottom = tb->style.border_left = 0;
             tb->border_box = {0, 0, avail_w, 0};
@@ -4197,8 +4193,7 @@ struct LayoutCtx {
         s = parent;
         s.display = d;
         s.background = Color::clear();
-        s.background_image.clear();
-        s.bg_gradient = CssGradient{};
+        s.bg = {};
         s.shadow = BoxShadow{};
         s.outline_width = 0.0f;
         s.opacity = 1.0f;
@@ -4358,10 +4353,6 @@ struct LayoutCtx {
             if (!st.border_collapse) b->style.border_top = b->style.border_right = b->style.border_bottom = b->style.border_left = 0.0f;
             b->dom_order = order_of(n);
             b->border_box = b->content_box = {row_x, top, row_w, h};
-            if (!b->style.background_image.empty()) {
-                auto bit = images.find(b->style.background_image);
-                if (bit != images.end() && bit->second && bit->second->valid()) b->bg_image = bit->second;
-            }
             return b;
         };
         size_t cell = 0;
@@ -4631,10 +4622,6 @@ struct LayoutCtx {
         pb->style = pst;
         pb->dom_order = ord;
         resolve_edges(*pb, containing_w);
-        if (!pst.background_image.empty()) {
-            auto bit = images.find(pst.background_image);
-            if (bit != images.end() && bit->second && bit->second->valid()) pb->bg_image = bit->second;
-        }
         const float hpb = pb->pad_l + pb->pad_r + pst.border_left + pst.border_right;
         const float vpb = pb->pad_t + pb->pad_b + pst.border_top + pst.border_bottom;
 
@@ -4708,10 +4695,6 @@ struct LayoutCtx {
         }
         resolve_edges(*box, containing_w);
 
-        if (!st.background_image.empty()) {
-            auto bit = images.find(st.background_image);
-            if (bit != images.end() && bit->second && bit->second->valid()) box->bg_image = bit->second;
-        }
 
         float border_w = 0.0f;
         const float horiz_pb = box->pad_l + box->pad_r + st.border_left + st.border_right;
@@ -5139,8 +5122,7 @@ struct LayoutCtx {
                     ab->style.scale_x = ab->style.scale_y = 1.0f;
                     ab->style.rotate_deg = 0.0f;
                     ab->style.background = Color::clear();
-                    ab->style.background_image.clear();
-                    ab->style.bg_gradient = {};
+                    ab->style.bg = {};
                     ab->style.shadow = {};
                     ab->style.border_top = ab->style.border_right = ab->style.border_bottom = ab->style.border_left = 0.0f;
                     ab->border_box = {0.0f, 0.0f, col_w, h};
@@ -5279,8 +5261,7 @@ struct LayoutCtx {
                         if (auto cbox = layout_element(ch, col_w, child_ch, 0.0f, 0.0f, false)) {
                             const bool splittable =
                                 !cst.break_inside_avoid && cbox->children.empty() && !cbox->inline_runs.empty() &&
-                                cst.background.transparent() && cst.bg_gradient.type == CssGradient::Type::None &&
-                                !cbox->bg_image && cst.border_top == 0.0f && cst.border_right == 0.0f &&
+                                cst.background.transparent() && !cst.bg && cst.border_top == 0.0f && cst.border_right == 0.0f &&
                                 cst.border_bottom == 0.0f && cst.border_left == 0.0f &&
                                 cbox->pad_t == 0.0f && cbox->pad_b == 0.0f && cbox->pad_l == 0.0f && cbox->pad_r == 0.0f &&
                                 !cst.shadow.present && cst.opacity >= 1.0f && !cst.filters &&
@@ -6202,7 +6183,7 @@ const Node* LayoutBox::hit_test(float px, float py, float scroll_x, float scroll
 bool needs_inline_box(const ComputedStyle& st) {
     for (const Length* pad : {&st.padding.top, &st.padding.right, &st.padding.bottom, &st.padding.left})
         if (pad->value != 0.0f || pad->calc_pct != 0.0f) return true;
-    return !st.background.transparent() || !st.background_image.empty() || !st.bg_gradient.stops.empty() ||
+    return !st.background.transparent() || st.bg || st.mask ||
            st.border_top > 0.0f || st.border_right > 0.0f || st.border_bottom > 0.0f || st.border_left > 0.0f ||
            st.outline_width > 0.0f || st.before_style || st.after_style || st.position != Position::Static || st.opacity < 1.0f || st.filters || !(st.shadow == BoxShadow{});
 }
@@ -6308,13 +6289,18 @@ bool materialize_deferred_svg(Image& img, FontEngine* fonts) {
     return img.valid_unlocked();
 }
 
-void LayoutBox::attach_mask_images(const ImageCache& images) {
-    if (!style.mask) return;
-    mask_images.assign(style.mask->images.size(), nullptr);
-    for (size_t i = 0; i < mask_images.size(); ++i) {
-        const auto it = images.find(style.mask->images[i].url);
-        if (it != images.end() && it->second && it->second->valid()) mask_images[i] = it->second;
-    }
+void LayoutBox::attach_fill_images(const ImageCache& images) {
+    auto attach = [&](const FillStyleRef& fill, std::vector<std::shared_ptr<Image>>& to) {
+        to.clear();
+        if (!fill) return;
+        to.resize(fill->images.size());
+        for (size_t i = 0; i < to.size(); ++i) {
+            const auto it = images.find(fill->images[i].url);
+            if (it != images.end() && it->second && it->second->valid()) to[i] = it->second;
+        }
+    };
+    attach(style.bg, bg_images);
+    attach(style.mask, mask_images);
 }
 
 std::unique_ptr<LayoutBox> compute_layout(const Document& doc,
@@ -6384,7 +6370,7 @@ std::unique_ptr<LayoutBox> compute_layout(const Document& doc,
 
         std::function<void(LayoutBox&, bool, bool)> finalize_box = [&](LayoutBox& b, bool collect_ext, bool is_doc_root) {
             if (b.node && bidx.find(b.node) == bidx.end()) bidx.emplace(b.node, &b);
-            b.attach_mask_images(images);
+            b.attach_fill_images(images);
             if (b.node && b.node->is_element() && b.node->tag == "svg" && !b.image &&
                 b.style.visible && !b.style.visually_hidden &&
                 b.content_box.w >= 1.0f && b.content_box.h >= 1.0f) {

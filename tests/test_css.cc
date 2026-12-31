@@ -355,9 +355,9 @@ void test_stylesheet_base_url_and_imports() {
     auto doc = parse_html("<!DOCTYPE html><html><body><div id=tux></div><div id=sh></div><div id=data></div></body></html>");
     std::vector<Stylesheet> sheets{std::move(sh)};
     StyleMap styles = compute_styles(*doc, sheets, 1280.0f, 800.0f);
-    CHECK(styles.at(doc->get_element_by_id("tux")).background_image == "https://www.kernel.org/theme/images/logos/tux.png");
-    CHECK(styles.at(doc->get_element_by_id("sh")).background_image == "https://www.kernel.org/theme/images/bg.png");
-    CHECK(styles.at(doc->get_element_by_id("data")).background_image == "data:image/png;base64,AAAA");
+    CHECK(styles.at(doc->get_element_by_id("tux")).bg->images[0].url == "https://www.kernel.org/theme/images/logos/tux.png");
+    CHECK(styles.at(doc->get_element_by_id("sh")).bg->images[0].url == "https://www.kernel.org/theme/images/bg.png");
+    CHECK(styles.at(doc->get_element_by_id("data")).bg->images[0].url == "data:image/png;base64,AAAA");
 }
 
 void test_border_shorthands_multivalue() {
@@ -1559,7 +1559,7 @@ std::string painted_text(const LayoutBox& root) {
         const ComputedStyle& s = b.style;
         std::snprintf(buf, sizeof buf, "%u [%g %g %g %g] op%g r%g,%g o%g sh%d,%g g%zu pe%d u%d", b.node ? b.node->id : 0u, b.border_box.x, b.border_box.y,
                       b.border_box.w, b.border_box.h, s.opacity, s.border_radius_tl, s.border_radius_br, s.outline_width, s.shadow.present, s.shadow.blur,
-                      s.bg_gradient.stops.size(), s.pointer_events_none, s.underline);
+                      s.bg ? s.bg->images[0].gradient.stops.size() : 0u, s.pointer_events_none, s.underline);
         out += buf;
         if (s.mask) for (const FillImage& i : s.mask->images) out += " " + i.url;
         for (Color c : {s.color, s.background, s.border_top_color, s.border_left_color, s.outline_color}) color(c);

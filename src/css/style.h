@@ -155,7 +155,6 @@ void parse_css_font_family(std::string_view val, FontFamily& out_generic,
                            std::shared_ptr<const FontFamilyList>& out_stack);
 enum class ObjectFit : uint8_t { Fill, Cover, Contain };
 enum class BgSize : uint8_t { Auto, Cover, Contain, Explicit };
-enum class BgRepeat : uint8_t { Repeat, NoRepeat, RepeatX, RepeatY };
 enum class WordBreak : uint8_t { Normal, BreakAll, BreakWord };
 enum class Direction : uint8_t { Ltr, Rtl };
 enum class WritingMode : uint8_t { HorizontalTb, VerticalRl, VerticalLr };
@@ -600,15 +599,7 @@ struct ComputedStyle {
     }
 
     Color       background = Color::clear();
-    std::string background_image; // resolved URL from background-image: url(...)
-    CssGradient bg_gradient;      // linear-gradient(...) / radial-gradient(...)
-    BgSize      bg_size = BgSize::Auto;
-    Length      bg_size_w = Length::auto_len();
-    Length      bg_size_h = Length::auto_len();
-    BgRepeat    bg_repeat = BgRepeat::Repeat;
-    bool        bg_clip_text = false; // background-clip: text / -webkit-background-clip: text
-    Length      bg_pos_x = Length::pct(0.0f);
-    Length      bg_pos_y = Length::pct(0.0f);
+    FillStyleRef bg; // background images
     Color       color = Color::rgb(17, 24, 39);
     Color       svg_fill = Color::black(); // CSS `fill` for SVG, clear for `none`
     bool        svg_fill_current = false;  // fill: currentColor

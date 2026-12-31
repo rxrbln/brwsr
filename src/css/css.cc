@@ -2648,6 +2648,7 @@ PropId lookup_prop_id(std::string_view p) {
         if (p == "background-position-y") return PropId::BackgroundPositionY;
         if (p == "background-repeat") return PropId::BackgroundRepeat;
         if (p == "background-clip") return PropId::BackgroundClip;
+        if (p == "background-origin") return PropId::BackgroundOrigin;
         if (p == "border") return PropId::Border;
         if (p == "border-radius") return PropId::BorderRadius;
         if (p == "border-color") return PropId::BorderColor;

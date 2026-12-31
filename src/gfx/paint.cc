@@ -527,14 +527,34 @@ Rect fill_box_rect(const LayoutBox& box, FillBox which) {
     return r;
 }
 
-// Paints one layer with its size, position and repetition (CSS Backgrounds 3 §3); `loaded` is its image.
-void paint_fill_layer(std::vector<DrawCmd>& out, const LayoutBox& box, const FillStyle& fs, size_t i,
-                      const std::shared_ptr<Image>& loaded, float op) {
-    const ComputedStyle& st = box.style;
+struct FillArea {
+    Rect border, padding, content;
+    float font_size = 16.0f;
+    CornerRadii radii; // of the border box
+
+    explicit FillArea(const LayoutBox& box)
+        : border(box.border_box), padding(fill_box_rect(box, FillBox::Padding)), content(box.content_box), font_size(box.style.font_size),
+          radii(box.style.resolve_border_radii(border.w, border.h)) {}
+    FillArea(const Rect& r, const CornerRadii& corners) : border(r), padding(r), content(r), radii(corners) {}
+
+    const Rect& rect(FillBox which) const { return which == FillBox::Padding ? padding : which == FillBox::Content ? content : border; }
+    // Corners of an inner box are rounder by its distance to the border box
+    CornerRadii corners(FillBox which) const {
+        const Rect& r = rect(which);
+        const float l = r.x - border.x, t = r.y - border.y, right = border.w - r.w - l, bottom = border.h - r.h - t;
+        auto inner = [](float radius, float a, float b) { return radius > 0.0f ? std::max(0.0f, radius - std::max(a, b)) : 0.0f; };
+        return {inner(radii.tl, l, t), inner(radii.tr, right, t), inner(radii.br, right, bottom), inner(radii.bl, l, bottom)};
+    }
+};
+
+// Paints one layer with its size, position and repetition (CSS Backgrounds 3 §3); `loaded` is its image. Without
+// `clip_all` its background-clip is the limit.
+void paint_fill_layer(std::vector<DrawCmd>& out, const FillArea& box, const FillStyle& fs, size_t i, const std::shared_ptr<Image>& loaded,
+                      float op, FillBox default_origin, const Rect* clip_all = nullptr) {
     const FillImage& fi = fs.images[i];
-    const Rect area = fill_box_rect(box, FillStyle::at(fs.origins, i, FillBox::Border));
+    const Rect area = box.rect(FillStyle::at(fs.origins, i, default_origin));
     const FillBox clip_to = FillStyle::at(fs.clips, i, FillBox::Border);
-    const Rect clip = clip_to == FillBox::None ? compute_subtree_bounds(box, false) : fill_box_rect(box, clip_to);
+    const Rect clip = clip_all ? *clip_all : box.rect(clip_to);
     const bool gradient = fi.gradient.stops.size() >= 2;
     if (clip.empty() || (!gradient && (!loaded || !loaded->has_content()))) return;
 
@@ -542,7 +562,7 @@ void paint_fill_layer(std::vector<DrawCmd>& out, const LayoutBox& box, const Fil
     const bool sized = !gradient && !loaded->svg_ratio_only;
     const float nw = gradient ? 0.0f : static_cast<float>(loaded->width), nh = gradient ? 0.0f : static_cast<float>(loaded->height);
     const FillSize size = FillStyle::at(fs.sizes, i, FillSize{});
-    auto length = [&](const Length& l, float ref) { return std::max(0.0f, l.resolve(ref, st.font_size, 16.0f, area.w, area.h)); };
+    auto length = [&](const Length& l, float ref) { return std::max(0.0f, l.resolve(ref, box.font_size, 16.0f, area.w, area.h)); };
     const bool has_w = size.kind == BgSize::Explicit && !size.w.is_auto(), has_h = size.kind == BgSize::Explicit && !size.h.is_auto();
     float w = area.w, h = area.h;
     if (has_w) w = length(size.w, area.w);
@@ -573,8 +593,8 @@ void paint_fill_layer(std::vector<DrawCmd>& out, const LayoutBox& box, const Fil
     }
     if (!(w >= 0.01f) || !(h >= 0.01f)) return;
     const Length px = FillStyle::at(fs.pos_x, i, Length::pct(0.0f)), py = FillStyle::at(fs.pos_y, i, Length::pct(0.0f));
-    float x = area.x + px.resolve(area.w - w, st.font_size, 16.0f, area.w, area.h);
-    float y = area.y + py.resolve(area.h - h, st.font_size, 16.0f, area.w, area.h);
+    float x = area.x + px.resolve(area.w - w, box.font_size, 16.0f, area.w, area.h);
+    float y = area.y + py.resolve(area.h - h, box.font_size, 16.0f, area.w, area.h);
     // Distance between two repetitions, 0 without repetition
     auto spacing = [](FillRepeat rep, float room, float tile, float& at, float origin) {
         if (rep == FillRepeat::NoRepeat) return 0.0f;
@@ -584,12 +604,14 @@ void paint_fill_layer(std::vector<DrawCmd>& out, const LayoutBox& box, const Fil
         at = origin;
         return tile + (room - n * tile) / (n - 1.0f);
     };
-    const float dx = spacing(rx, area.w, w, x, area.x), dy = spacing(ry, area.h, h, y, area.y);
+    float dx = spacing(rx, area.w, w, x, area.x), dy = spacing(ry, area.h, h, y, area.y);
     if (dx > 0.0f) x -= std::ceil((x - clip.x) / dx) * dx;
     if (dy > 0.0f) y -= std::ceil((y - clip.y) / dy) * dy;
-    const float nx = dx > 0.0f ? std::ceil((clip.x + clip.w - x) / dx) : 1.0f;
-    const float ny = dy > 0.0f ? std::ceil((clip.y + clip.h - y) / dy) : 1.0f;
+    const float nx = dx > 0.0f ? std::ceil((clip.x + clip.w - x) / dx - 1e-3f) : 1.0f;
+    const float ny = dy > 0.0f ? std::ceil((clip.y + clip.h - y) / dy - 1e-3f) : 1.0f;
     if (nx < 1.0f || ny < 1.0f) return;
+    if (nx < 2.0f) dx = 0.0f;
+    if (ny < 2.0f) dy = 0.0f;
 
     DrawCmd cmd;
     cmd.op = DrawOp::Image;
@@ -597,8 +619,13 @@ void paint_fill_layer(std::vector<DrawCmd>& out, const LayoutBox& box, const Fil
     constexpr float kMaxSingle = 64.0f; // more repetitions of a gradient are drawn from an image
     if (gradient) {
         cmd.op = DrawOp::Gradient;
-        cmd.gradient = build_gpu_gradient_params(fi.gradient, w, h, {}, op);
-        if (nx * ny > kMaxSingle) {
+        if (fi.gradient.stops.size() > static_cast<size_t>(kMaxGpuGradientStops)) {
+            cmd.op = DrawOp::Image;
+            cmd.image = rasterize_gradient_cached(fi.gradient, w, h);
+        } else {
+            cmd.gradient = build_gpu_gradient_params(fi.gradient, w, h, {}, op);
+        }
+        if (cmd.gradient && nx * ny > kMaxSingle) {
             DrawCmd full = cmd;
             full.opacity = 1.0f;
             full.gradient = build_gpu_gradient_params(fi.gradient, w, h, {}, 1.0f);
@@ -609,7 +636,16 @@ void paint_fill_layer(std::vector<DrawCmd>& out, const LayoutBox& box, const Fil
     } else {
         cmd.image = svg_at_size(loaded, w, h);
     }
-    DisplayList::push_clip_into(out, clip, clip_to == FillBox::Border ? st.resolve_border_radii(clip.w, clip.h) : CornerRadii{});
+    const CornerRadii corners = clip_all ? CornerRadii{} : box.corners(clip_to);
+    // A single one of just this size has the corners itself
+    if (dx == 0.0f && dy == 0.0f && std::fabs(x - clip.x) + std::fabs(y - clip.y) + std::fabs(w - clip.w) + std::fabs(h - clip.h) < 0.01f) {
+        cmd.rect = clip;
+        cmd.radii = corners;
+        if (cmd.gradient) cmd.gradient = build_gpu_gradient_params(fi.gradient, clip.w, clip.h, corners, op);
+        out.push_back(std::move(cmd));
+        return;
+    }
+    DisplayList::push_clip_into(out, clip, corners);
     const bool gaps = (dx > 0.0f && dx != w) || (dy > 0.0f && dy != h);
     if (cmd.op == DrawOp::Image && !gaps && (dx > 0.0f || dy > 0.0f)) {
         cmd.tile = {x, y, w, h};
@@ -631,6 +667,7 @@ void paint_fill_layer(std::vector<DrawCmd>& out, const LayoutBox& box, const Fil
 // Paints the mask of a box as a layer that keeps only the part of its group where the mask is.
 void paint_mask(const LayoutBox& box, std::vector<DrawCmd>& out) {
     const FillStyle& m = *box.style.mask;
+    const FillArea area(box);
     auto open = [&](LayerComposite how, bool luminance) {
         auto lp = std::make_shared<LayerParams>();
         lp->composite = how;
@@ -646,9 +683,63 @@ void paint_mask(const LayoutBox& box, std::vector<DrawCmd>& out) {
         if (own_layer)
             open(op == MaskComposite::Subtract ? LayerComposite::SrcOut : op == MaskComposite::Intersect ? LayerComposite::DstIn
                  : op == MaskComposite::Exclude ? LayerComposite::Xor : LayerComposite::SrcOver, luminance);
-        paint_fill_layer(out, box, m, i, i < box.mask_images.size() ? box.mask_images[i] : nullptr, 1.0f);
+        const Rect all = FillStyle::at(m.clips, i, FillBox::Border) == FillBox::None ? compute_subtree_bounds(box, false) : Rect{};
+        paint_fill_layer(out, area, m, i, i < box.mask_images.size() ? box.mask_images[i] : nullptr, 1.0f, FillBox::Border, all.empty() ? nullptr : &all);
         if (own_layer) DisplayList::pop_layer_into(out);
     }
+    DisplayList::pop_layer_into(out);
+}
+
+// The box whose background is that of the canvas (CSS Backgrounds 3 §2.11), while a list is built
+thread_local const LayoutBox* canvas_background = nullptr;
+
+void paint_fill_layers(std::vector<DrawCmd>& out, const FillArea& area, const FillStyleRef& bg, const std::vector<std::shared_ptr<Image>>& images,
+                       float op, const Rect* clip_all = nullptr) {
+    if (!bg || area.border.empty()) return;
+    for (size_t i = bg->images.size(); i-- > 0;)
+        paint_fill_layer(out, area, *bg, i, i < images.size() ? images[i] : nullptr, op, FillBox::Padding, clip_all);
+}
+
+DrawCmd text_cmd(const InlineRun& run) {
+    DrawCmd cmd;
+    cmd.op = DrawOp::Text;
+    cmd.rect = {run.rect.x + run.pad_x, run.rect.y + run.pad_y, run.rect.w - run.pad_x * 2.0f, run.rect.h - run.pad_y * 2.0f};
+    cmd.text = run.text;
+    cmd.color = run.color;
+    cmd.font_size = run.font_size;
+    cmd.font_weight = run.font_weight;
+    cmd.font_italic = run.font_italic;
+    cmd.font_family = run.font_family;
+    cmd.font_families = run.font_families;
+    cmd.letter_spacing = run.letter_spacing;
+    cmd.underline = run.underline;
+    cmd.line_through = run.line_through;
+    return cmd;
+}
+
+// All text in a box, opaque, as the shape of background-clip: text
+void paint_text_shape(const LayoutBox& box, std::vector<DrawCmd>& out) {
+    for (const InlineRun& run : box.inline_runs) {
+        if (!run.visible || run.opacity <= 0.0f) continue;
+        out.push_back(text_cmd(run));
+        out.back().color = Color::rgb(0, 0, 0);
+    }
+    for (const auto& ch : box.children) if (ch->style.visible) paint_text_shape(*ch, out);
+}
+
+// What `fill` paints, but only where `shape` does
+template <class Fill, class Shape>
+void paint_clipped(std::vector<DrawCmd>& out, Fill fill, Shape shape) {
+    auto layer = [&](LayerComposite how) {
+        auto lp = std::make_shared<LayerParams>();
+        lp->composite = how;
+        out.push_back(DisplayList::push_layer_cmd(std::move(lp)));
+    };
+    layer(LayerComposite::SrcOver);
+    fill();
+    layer(LayerComposite::DstIn);
+    shape();
+    DisplayList::pop_layer_into(out);
     DisplayList::pop_layer_into(out);
 }
 
@@ -680,87 +771,19 @@ void paint_box_self(const LayoutBox& box, std::vector<DrawCmd>& out, float op, b
             }
         }
 
-        // 2. Background color, CSS gradients & background-image (CSS Backgrounds L3)
-        if (!st.bg_clip_text && !st.background.transparent()) {
-            DisplayList::fill_rect_into(out, bb, st.background, radii, op);
-        }
-        if (!st.bg_clip_text && st.bg_gradient.type != CssGradient::Type::None && st.bg_gradient.stops.size() >= 2 && !bb.empty()) {
-            if (st.bg_gradient.stops.size() <= static_cast<size_t>(kMaxGpuGradientStops)) {
-                DrawCmd cmd;
-                cmd.op = DrawOp::Gradient;
-                cmd.rect = bb;
-                cmd.radii = radii;
-                cmd.opacity = op;
-                cmd.gradient = build_gpu_gradient_params(st.bg_gradient, bb.w, bb.h, radii, op);
-                out.push_back(std::move(cmd));
-            } else {
-                DrawCmd cmd;
-                cmd.op = DrawOp::Image;
-                cmd.rect = bb;
-                cmd.image = rasterize_gradient_cached(st.bg_gradient, bb.w, bb.h);
-                cmd.object_fit = ObjectFit::Fill;
-                cmd.opacity = op;
-                cmd.radii = radii;
-                out.push_back(std::move(cmd));
-            }
-        }
-        if (!st.bg_clip_text && box.bg_image && box.bg_image->valid() && !bb.empty()) {
-            if (st.bg_size == BgSize::Cover || st.bg_size == BgSize::Contain) {
-                DrawCmd cmd;
-                cmd.op = DrawOp::Image;
-                cmd.rect = bb;
-                cmd.image = box.bg_image;
-                cmd.object_fit = (st.bg_size == BgSize::Cover) ? ObjectFit::Cover : ObjectFit::Contain;
-                cmd.opacity = op;
-                cmd.radii = radii;
-                out.push_back(std::move(cmd));
-            } else {
-                float iw = static_cast<float>(box.bg_image->width);
-                float ih = static_cast<float>(box.bg_image->height);
-                if (st.bg_size == BgSize::Explicit) {
-                    bool has_w = !st.bg_size_w.is_auto();
-                    bool has_h = !st.bg_size_h.is_auto();
-                    float rw = has_w ? st.bg_size_w.resolve(bb.w, st.font_size, 16.0f, bb.w, bb.h) : 0.0f;
-                    float rh = has_h ? st.bg_size_h.resolve(bb.h, st.font_size, 16.0f, bb.w, bb.h) : 0.0f;
-                    if (has_w && has_h) { iw = rw; ih = rh; }
-                    else if (has_w && iw > 0.0f) { ih = rw * (ih / iw); iw = rw; }
-                    else if (has_h && ih > 0.0f) { iw = rh * (iw / ih); ih = rh; }
-                }
-                if (iw >= 1.0f && ih >= 1.0f) {
-                    auto resolve_pos = [&](const Length& l, float box_d, float img_d) -> float {
-                        if (l.unit == Length::Unit::Percent) return (box_d - img_d) * (l.value * 0.01f);
-                        return l.resolve(box_d, st.font_size, 16.0f, bb.w, bb.h);
-                    };
-                    float px = resolve_pos(st.bg_pos_x, bb.w, iw);
-                    float py = resolve_pos(st.bg_pos_y, bb.h, ih);
-
-                    DisplayList::push_clip_into(out, bb, radii);
-                    if (st.bg_repeat == BgRepeat::NoRepeat) {
-                        DrawCmd cmd;
-                        cmd.op = DrawOp::Image;
-                        cmd.rect = {bb.x + px, bb.y + py, iw, ih};
-                        cmd.image = box.bg_image;
-                        cmd.opacity = op;
-                        cmd.radius = 0.0f;
-                        out.push_back(std::move(cmd));
-                    } else {
-                        bool rx = (st.bg_repeat == BgRepeat::Repeat || st.bg_repeat == BgRepeat::RepeatX);
-                        bool ry = (st.bg_repeat == BgRepeat::Repeat || st.bg_repeat == BgRepeat::RepeatY);
-                        float sx = rx ? (px - std::ceil(px / iw) * iw) : px;
-                        float sy = ry ? (py - std::ceil(py / ih) * ih) : py;
-                        DrawCmd cmd;
-                        cmd.op = DrawOp::Image;
-                        cmd.tile = {bb.x + sx, bb.y + sy, iw, ih};
-                        cmd.rect = {rx ? bb.x : cmd.tile.x, ry ? bb.y : cmd.tile.y, rx ? bb.w : iw, ry ? bb.h : ih};
-                        cmd.repeat_x = rx;
-                        cmd.repeat_y = ry;
-                        cmd.image = box.bg_image;
-                        cmd.opacity = op;
-                        out.push_back(std::move(cmd));
-                    }
-                    DisplayList::pop_clip_into(out);
-                }
-            }
+        // 2. Background color and images
+        if (&box != canvas_background && (!st.background.transparent() || st.bg)) {
+            const FillArea area(box);
+            auto fill = [&] {
+                // The color goes as far as the image below all others
+                const FillBox clip = st.bg.p && !st.bg->clips.empty() ? FillStyle::at(st.bg->clips, std::max<size_t>(st.bg->images.size(), 1) - 1, FillBox::Border)
+                                                                       : FillBox::Border;
+                if (!st.background.transparent() && !area.rect(clip).empty())
+                    DisplayList::fill_rect_into(out, area.rect(clip), st.background, area.corners(clip), op);
+                paint_fill_layers(out, area, st.bg, box.bg_images, op);
+            };
+            if (st.bg.clips_to_text()) paint_clipped(out, fill, [&] { paint_text_shape(box, out); });
+            else fill();
         }
 
         // 2b. Inset box shadow (CSS Backgrounds & Borders L3 §7.1: inside padding box, above background, below borders)
@@ -917,32 +940,9 @@ void paint_box_self(const LayoutBox& box, std::vector<DrawCmd>& out, float op, b
     for (const auto& run : box.inline_runs) {
         if (!run.visible || run.opacity <= 0.0f || run.font_size <= 0.0f) continue;
         const float rop = op * run.opacity;
-        Rect rr = run.rect;
-        if (!run.background.transparent()) {
-            DisplayList::fill_rect_into(out, rr, run.background, run.border_radii, rop);
-        }
-        DrawCmd cmd;
-        cmd.op = DrawOp::Text;
-        cmd.rect = {rr.x + run.pad_x, rr.y + run.pad_y, rr.w - run.pad_x * 2.0f, rr.h - run.pad_y * 2.0f};
-        cmd.text = run.text;
-        cmd.color = run.color;
-        if (st.bg_clip_text && cmd.color.transparent()) {
-            if (!st.bg_gradient.stops.empty()) {
-                cmd.color = st.bg_gradient.stops[st.bg_gradient.stops.size() / 2].second;
-            } else if (!st.background.transparent()) {
-                cmd.color = st.background;
-            }
-        }
-        cmd.font_size = run.font_size;
-        cmd.font_weight = run.font_weight;
-        cmd.font_italic = run.font_italic;
-        cmd.font_family = run.font_family;
-        cmd.font_families = run.font_families;
-        cmd.letter_spacing = run.letter_spacing;
-        cmd.underline = run.underline;
-        cmd.line_through = run.line_through;
-        cmd.opacity = rop;
-        out.push_back(std::move(cmd));
+        if (!run.background.transparent()) DisplayList::fill_rect_into(out, run.rect, run.background, run.border_radii, rop);
+        out.push_back(text_cmd(run));
+        out.back().opacity = rop;
     }
 
     // 7. Focused text input / textarea caret
@@ -1487,15 +1487,14 @@ void build_display_list(const LayoutBox* root, DisplayList& out, bool transparen
         return;
     }
 
-    Color clear = root->style.background;
-    if (clear.transparent()) {
-        for (const auto& ch : root->children) {
-            if (ch->node && ch->node->tag == "body" && !ch->style.background.transparent()) {
-                clear = ch->style.background;
-                break;
-            }
-        }
-    }
+    // The canvas takes the background of the root element or else of the body, which then paint none
+    canvas_background = nullptr;
+    auto has_background = [](const ComputedStyle& st) { return !st.background.transparent() || st.bg; };
+    if (has_background(root->style)) canvas_background = root;
+    else
+        for (const auto& ch : root->children)
+            if (ch->node && ch->node->tag == "body") { if (has_background(ch->style)) canvas_background = ch.get(); break; }
+    Color clear = canvas_background ? canvas_background->style.background : Color::clear();
     if (!transparent_canvas) {
         if (clear.transparent()) {
             clear = Color::white();
@@ -1512,9 +1511,20 @@ void build_display_list(const LayoutBox* root, DisplayList& out, bool transparen
     out.clear_color = clear;
     out.content_height = std::max(root->border_box.h, root->scroll_h);
 
+    if (canvas_background && canvas_background->style.bg.clips_to_text()) canvas_background = nullptr;
+    if (canvas_background && canvas_background->style.bg) {
+        // Placed in the box of the root element, painted on all of the page and what is visible below it
+        constexpr float kBelow = 8192.0f;
+        const Rect all{0.0f, 0.0f, std::max(root->border_box.x + root->border_box.w, root->scroll_w), out.content_height + kBelow};
+        FillArea area(*root);
+        area.font_size = canvas_background->style.font_size;
+        paint_fill_layers(out.cmds, area, canvas_background->style.bg, canvas_background->bg_images, 1.0f, &all);
+    }
+
     PaintScratch scratch;
     std::vector<LayerPtr> effects;
     paint_stacking_context(*root, out.cmds, out.sticky_layers, out.fixed_cmds, 1.0f, false, false, true, scratch, effects, 0);
+    canvas_background = nullptr;
 }
 
 } // namespace brwsr

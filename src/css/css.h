@@ -161,6 +161,7 @@ enum class PropId : uint16_t {
     TransformOrigin,
     BackgroundImage,
     BackgroundClip,
+    BackgroundOrigin,
     WebkitBackgroundClip,
     WebkitTextFillColor,
     BackgroundRepeat,

@@ -69,8 +69,7 @@ struct LayoutBox {
     std::vector<ColumnRuleLine> column_rules;
     std::vector<std::unique_ptr<LayoutBox>> children;
     std::shared_ptr<Image> image;
-    std::shared_ptr<Image> bg_image;
-    std::vector<std::shared_ptr<Image>> mask_images; // of style.mask->images, null without a loaded one
+    std::vector<std::shared_ptr<Image>> bg_images, mask_images; // of style.bg and style.mask, null without a loaded one
     bool has_caret = false;
     Rect caret_rect;
 
@@ -84,7 +83,7 @@ struct LayoutBox {
 
     const Node* hit_test(float px, float py, float scroll_x = 0.0f, float scroll_y = 0.0f) const;
     const LayoutBox* find_box(const Node* target) const;
-    void attach_mask_images(const ImageCache& images);
+    void attach_fill_images(const ImageCache& images);
     bool node_rect(const Node* target, Rect& out) const; // border box, also of inline elements
 };
 

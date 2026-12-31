@@ -6916,8 +6916,8 @@ void test_class4_gfx_css_layout_regressions() {
             const Node* d = doc->get_element_by_id("d");
             CHECK(d != nullptr && sm.count(d) > 0);
             if (d && sm.count(d) > 0) {
-                CHECK(sm[d].background_image == "sprite.svg");
-                CHECK(sm[d].bg_gradient.type == CssGradient::Type::None);
+                CHECK(sm[d].bg && sm[d].bg->images.size() == 2 && sm[d].bg->images[1].url == "sprite.svg");
+                CHECK(sm[d].bg && sm[d].bg->images[0].gradient.type == CssGradient::Type::Linear);
             }
         }
     }

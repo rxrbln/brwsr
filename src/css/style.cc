@@ -64,6 +64,8 @@ struct SmallTokens {
     const std::string_view* end() const { return overflow.empty() ? (inline_buf + count) : (overflow.data() + overflow.size()); }
 };
 
+std::string_view background_part(PropId pid);
+void copy_mask_property(FillStyle& to, const FillStyle& from, std::string_view name);
 bool parse_length(std::string_view raw, Length& out, float font_px = 16.0f, float root_px = 16.0f, float vw = 1280.0f, float vh = 800.0f);
 
 // Evaluates CSS Values 4 calc() expressions (including nested calc(), parens, min/max/clamp)
@@ -1405,19 +1407,25 @@ void apply_css_wide_keyword(ComputedStyle& st, const ComputedStyle* parent, Prop
         reset(&S::transforms, &S::translate_x, &S::translate_y, &S::scale_x, &S::scale_y, &S::rotate_deg);
         break;
     case PropId::TransformOrigin: reset(&S::transform_origin_x, &S::transform_origin_y); break;
-    case PropId::BackgroundImage: reset(&S::background_image, &S::bg_gradient); break;
+    case PropId::BackgroundImage:
+    case PropId::BackgroundSize:
+    case PropId::BackgroundRepeat:
+    case PropId::BackgroundOrigin:
     case PropId::BackgroundClip:
-    case PropId::WebkitBackgroundClip: reset(&S::bg_clip_text); break;
-    case PropId::WebkitTextFillColor: inherit(&S::color); break;
-    case PropId::BackgroundRepeat: reset(&S::bg_repeat); break;
-    case PropId::BackgroundSize: reset(&S::bg_size, &S::bg_size_w, &S::bg_size_h); break;
-    case PropId::BackgroundPosition: reset(&S::bg_pos_x, &S::bg_pos_y); break;
-    case PropId::BackgroundPositionX: reset(&S::bg_pos_x); break;
-    case PropId::BackgroundPositionY: reset(&S::bg_pos_y); break;
-    case PropId::Background:
-        reset(&S::background, &S::background_image, &S::bg_gradient, &S::bg_size, &S::bg_size_w, &S::bg_size_h,
-              &S::bg_repeat, &S::bg_pos_x, &S::bg_pos_y);
+    case PropId::WebkitBackgroundClip:
+    case PropId::BackgroundPosition:
+    case PropId::BackgroundPositionX:
+    case PropId::BackgroundPositionY: {
+        static const FillStyle initial;
+        const FillStyle& from = kw == CssWideKw::Inherit && inh.bg.p ? *inh.bg.p : initial;
+        if (!st.bg.p && &from == &initial) break;
+        FillStyle b = st.bg.p ? *st.bg.p : initial;
+        copy_mask_property(b, from, "mask-" + std::string(background_part(pid)));
+        st.bg.p = std::make_shared<const FillStyle>(std::move(b));
         break;
+    }
+    case PropId::WebkitTextFillColor: inherit(&S::color); break;
+    case PropId::Background: reset(&S::background, &S::bg); break;
     case PropId::BackgroundColor: reset(&S::background); break;
     case PropId::Color: inherit(&S::color); break;
     case PropId::Fill: inherit(&S::svg_fill, &S::svg_fill_current); break;
@@ -1772,7 +1780,9 @@ bool parse_fill_image(std::string_view v, const ValueContext& cx, FillImage& out
     if (paren == std::string_view::npos) return false;
     if (ascii_icontains(v.substr(0, paren), "gradient")) return parse_gradient(v, cx, out.gradient);
     out.url = extract_css_url(v); // also the first one of an image-set()
-    return !out.url.empty();
+    if (out.url.empty()) return ascii_ieq(v.substr(0, paren), "url");
+    if (out.url[0] == '#') out.url.clear(); // an element of the page, such as an SVG <mask>, is not supported: no image
+    return true;
 }
 
 bool parse_fill_size(const std::vector<std::string_view>& toks, const ValueContext& cx, FillSize& out) {
@@ -1851,8 +1861,13 @@ constexpr std::pair<std::string_view, MaskComposite> kMaskComposites[] = {
     {"source-in", MaskComposite::Intersect}, {"xor", MaskComposite::Exclude}};
 constexpr std::pair<std::string_view, bool> kMaskModes[] = {{"alpha", false}, {"luminance", true}, {"match-source", false}};
 
-// One layer of the `mask` shorthand; appends to every list.
-bool parse_mask_layer(std::string_view layer, const ValueContext& cx, FillStyle& out) {
+struct LayerColor {
+    Color value = Color::clear();
+    bool set = false;
+};
+
+// One layer of the `mask` or, with `color`, of the `background` shorthand; appends to every list.
+bool parse_fill_layer(std::string_view layer, const ValueContext& cx, FillStyle& out, LayerColor* color = nullptr) {
     const std::vector<std::string_view> halves = split_top_level(layer, '/');
     if (halves.size() > 2) return false;
     FillImage image;
@@ -1875,9 +1890,13 @@ bool parse_mask_layer(std::string_view layer, const ValueContext& cx, FillStyle&
                 continue;
             }
             in_size = false;
+            Color c;
             if (parse_keyword(t, kFillBoxes, fb)) boxes.push_back(fb);
-            else if (ascii_ieq(t, "no-clip")) boxes.push_back(FillBox::None);
-            else if (parse_keyword(t, kMaskComposites, composite) || parse_keyword(t, kMaskModes, luminance)) continue;
+            else if (color && ascii_ieq(t, "text")) boxes.push_back(FillBox::Text);
+            else if (color && (ascii_ieq(t, "scroll") || ascii_ieq(t, "fixed") || ascii_ieq(t, "local"))) continue;
+            else if (color && !color->set && parse_color_or_current(t, cx.color, c)) *color = {c, true};
+            else if (!color && ascii_ieq(t, "no-clip")) boxes.push_back(FillBox::None);
+            else if (!color && (parse_keyword(t, kMaskComposites, composite) || parse_keyword(t, kMaskModes, luminance))) continue;
             else if (parse_fill_repeat({t}, r)) repeats.push_back(t);
             else if (ascii_ieq(t, "none") || t.find('(') != std::string_view::npos) {
                 if (parse_fill_image(t, cx, image)) continue;
@@ -1894,7 +1913,8 @@ bool parse_mask_layer(std::string_view layer, const ValueContext& cx, FillStyle&
     out.repeats.push_back(repeat);
     out.pos_x.push_back(x);
     out.pos_y.push_back(y);
-    out.origins.push_back(boxes.empty() || boxes[0] == FillBox::None ? FillBox::Border : boxes[0]);
+    const bool no_origin = boxes.empty() || boxes[0] == FillBox::None || boxes[0] == FillBox::Text;
+    out.origins.push_back(!no_origin ? boxes[0] : color ? FillBox::Padding : FillBox::Border);
     out.clips.push_back(boxes.empty() ? FillBox::Border : boxes.back());
     out.composites.push_back(composite);
     out.luminance.push_back(luminance);
@@ -1907,7 +1927,7 @@ bool parse_mask_property(FillStyle& m, std::string_view name, std::string_view v
     const bool all = name == "mask";
     for (std::string_view layer : split_top_level(val, ',')) {
         if (all) {
-            if (!parse_mask_layer(layer, cx, n)) return false;
+            if (!parse_fill_layer(layer, cx, n)) return false;
             continue;
         }
         const SmallTokens<8> st = split_css_tokens(layer);
@@ -1944,6 +1964,53 @@ bool parse_mask_property(FillStyle& m, std::string_view name, std::string_view v
     else if (name == "mask-composite") m.composites = std::move(n.composites);
     else if (name == "mask-mode") m.luminance = std::move(n.luminance);
     return true;
+}
+
+// Sets one longhand of `background`, all lists of `name` are replaced. False if the value is invalid.
+bool parse_background_property(FillStyle& b, std::string_view name, std::string_view val, const ValueContext& cx) {
+    FillStyle n;
+    for (std::string_view layer : split_top_level(val, ',')) {
+        const SmallTokens<8> st = split_css_tokens(layer);
+        const std::vector<std::string_view> toks(st.begin(), st.end());
+        if (toks.empty()) return false;
+        bool ok = false;
+        if (name == "image") ok = parse_fill_image(trim_view(layer), cx, n.images.emplace_back());
+        else if (name == "size") ok = parse_fill_size(toks, cx, n.sizes.emplace_back());
+        else if (name == "repeat") ok = parse_fill_repeat(toks, n.repeats.emplace_back());
+        else if (name.starts_with("position"))
+            ok = parse_fill_position(toks, cx, n.pos_x.emplace_back(), n.pos_y.emplace_back(), name.ends_with("-x") ? 1 : name.ends_with("-y") ? 2 : 0);
+        else if (name == "origin") ok = toks.size() == 1 && parse_keyword(toks[0], kFillBoxes, n.origins.emplace_back());
+        else if (name == "clip") {
+            FillBox& c = n.clips.emplace_back(FillBox::Text);
+            ok = toks.size() == 1 && (ascii_ieq(toks[0], "text") || parse_keyword(toks[0], kFillBoxes, c));
+        }
+        if (!ok) return false;
+    }
+    if (name == "image") b.images = std::move(n.images);
+    else if (name == "size") b.sizes = std::move(n.sizes);
+    else if (name == "repeat") b.repeats = std::move(n.repeats);
+    else if (name == "origin") b.origins = std::move(n.origins);
+    else if (name == "clip") b.clips = std::move(n.clips);
+    else {
+        if (name != "position-y") b.pos_x = std::move(n.pos_x);
+        if (name != "position-x") b.pos_y = std::move(n.pos_y);
+    }
+    return true;
+}
+
+// The longhand's name behind `background-`
+std::string_view background_part(PropId pid) {
+    switch (pid) {
+    case PropId::BackgroundImage: return "image";
+    case PropId::BackgroundSize: return "size";
+    case PropId::BackgroundRepeat: return "repeat";
+    case PropId::BackgroundOrigin: return "origin";
+    case PropId::BackgroundClip:
+    case PropId::WebkitBackgroundClip: return "clip";
+    case PropId::BackgroundPositionX: return "position-x";
+    case PropId::BackgroundPositionY: return "position-y";
+    default: return "position";
+    }
 }
 
 // Copies one mask property, or all of them for "mask".
@@ -3246,205 +3313,44 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
         }
         break;
     }
-    case PropId::BackgroundImage: {
-        if (ascii_ieq(val, "none") || ascii_ieq(val, "initial") || ascii_ieq(val, "unset") ||
-            ascii_ieq(val, "revert") || ascii_ieq(val, "revert-layer")) {
-            st.background_image.clear();
-            st.bg_gradient = CssGradient{};
-        } else {
-            // Support multi-layer comma-separated background-image (e.g.
-            // `linear-gradient(transparent, transparent), url(sprite.svg)` used by Wikipedia).
-            std::string found_url;
-            CssGradient found_grad;
-            bool has_grad = false;
-            size_t seg_start = 0;
-            int paren = 0;
-            char quote = 0;
-            for (size_t i = 0; i <= val.size(); ++i) {
-                if (i < val.size()) {
-                    char c = val[i];
-                    if (quote) {
-                        if (c == '\\' && i + 1 < val.size()) { ++i; continue; }
-                        if (c == quote) quote = 0;
-                        continue;
-                    }
-                    if (c == '"' || c == '\'') { quote = c; continue; }
-                    if (c == '(') { ++paren; continue; }
-                    if (c == ')' && paren > 0) { --paren; continue; }
-                }
-                if (i == val.size() || (val[i] == ',' && paren == 0 && quote == 0)) {
-                    std::string_view layer = trim_view(val.substr(seg_start, i - seg_start));
-                    seg_start = i + 1;
-                    if (layer.empty() || ascii_ieq(layer, "none")) continue;
-                    CssGradient g;
-                    if (parse_gradient(layer, {st.color, fp, root_font, vw, vh}, g)) {
-                        bool any_opaque = false;
-                        for (const auto& stp : g.stops) {
-                            if (!stp.second.transparent()) { any_opaque = true; break; }
-                        }
-                        if (any_opaque && !has_grad) {
-                            found_grad = std::move(g);
-                            has_grad = true;
-                        }
-                    } else if (found_url.empty()) {
-                        std::string u = extract_css_url(layer);
-                        if (!u.empty()) found_url = std::move(u);
-                    }
-                }
-            }
-            if (!found_url.empty() || has_grad) {
-                st.background_image = std::move(found_url);
-                st.bg_gradient = has_grad ? std::move(found_grad) : CssGradient{};
-            }
-        }
-        break;
-    }
+    case PropId::BackgroundImage:
+    case PropId::BackgroundSize:
+    case PropId::BackgroundRepeat:
+    case PropId::BackgroundOrigin:
     case PropId::BackgroundClip:
     case PropId::WebkitBackgroundClip:
-        st.bg_clip_text = ascii_ieq(trim_view(val), "text");
+    case PropId::BackgroundPosition:
+    case PropId::BackgroundPositionX:
+    case PropId::BackgroundPositionY: {
+        FillStyle b = st.bg.p ? *st.bg.p : FillStyle{};
+        if (parse_background_property(b, background_part(pid), val, {st.color, fp, root_font, vw, vh}))
+            st.bg.p = std::make_shared<const FillStyle>(std::move(b));
         break;
+    }
     case PropId::WebkitTextFillColor: {
         Color c;
         if (parse_css_color(val, c)) st.color = c;
         break;
     }
-    case PropId::BackgroundRepeat:
-        if (ascii_ieq(val, "no-repeat")) st.bg_repeat = BgRepeat::NoRepeat;
-        else if (ascii_ieq(val, "repeat-x")) st.bg_repeat = BgRepeat::RepeatX;
-        else if (ascii_ieq(val, "repeat-y")) st.bg_repeat = BgRepeat::RepeatY;
-        else st.bg_repeat = BgRepeat::Repeat;
-        break;
-    case PropId::BackgroundSize: {
-        auto toks = split_css_tokens(val);
-        if (!toks.empty()) {
-            if (ascii_ieq(toks[0], "cover")) st.bg_size = BgSize::Cover;
-            else if (ascii_ieq(toks[0], "contain")) st.bg_size = BgSize::Contain;
-            else if (ascii_ieq(toks[0], "auto") && (toks.size() == 1 || ascii_ieq(toks[1], "auto"))) {
-                st.bg_size = BgSize::Auto;
-            } else {
-                st.bg_size = BgSize::Explicit;
-                st.bg_size_w = Length::auto_len();
-                st.bg_size_h = Length::auto_len();
-                parse_length(toks[0], st.bg_size_w, fp, root_font, vw, vh);
-                if (toks.size() >= 2) parse_length(toks[1], st.bg_size_h, fp, root_font, vw, vh);
-            }
-        }
-        break;
-    }
-    case PropId::BackgroundPosition:
-    case PropId::BackgroundPositionX:
-    case PropId::BackgroundPositionY: {
-        auto parse_pos_tok = [&](std::string_view t, bool is_y, Length& dst) -> bool {
-            if (ascii_ieq(t, "center")) { dst = Length::pct(50.0f); return true; }
-            if (!is_y && ascii_ieq(t, "left")) { dst = Length::pct(0.0f); return true; }
-            if (!is_y && ascii_ieq(t, "right")) { dst = Length::pct(100.0f); return true; }
-            if (is_y && ascii_ieq(t, "top")) { dst = Length::pct(0.0f); return true; }
-            if (is_y && ascii_ieq(t, "bottom")) { dst = Length::pct(100.0f); return true; }
-            return parse_length(t, dst, fp, root_font, vw, vh);
-        };
-        auto toks = split_css_tokens(val);
-        if (pid == PropId::BackgroundPositionX && !toks.empty()) {
-            parse_pos_tok(toks[0], false, st.bg_pos_x);
-        } else if (pid == PropId::BackgroundPositionY && !toks.empty()) {
-            parse_pos_tok(toks[0], true, st.bg_pos_y);
-        } else if (!toks.empty()) {
-            if (toks.size() == 1) {
-                if (ascii_ieq(toks[0], "top") || ascii_ieq(toks[0], "bottom")) {
-                    st.bg_pos_x = Length::pct(50.0f);
-                    parse_pos_tok(toks[0], true, st.bg_pos_y);
-                } else {
-                    parse_pos_tok(toks[0], false, st.bg_pos_x);
-                    st.bg_pos_y = Length::pct(50.0f);
-                }
-            } else {
-                parse_pos_tok(toks[0], false, st.bg_pos_x);
-                parse_pos_tok(toks[1], true, st.bg_pos_y);
-            }
-        }
-        break;
-    }
     case PropId::Background: {
-        st.background = Color::clear();
-        st.background_image.clear();
-        st.bg_gradient = CssGradient{};
-        st.bg_size = BgSize::Auto;
-        st.bg_size_w = Length::auto_len();
-        st.bg_size_h = Length::auto_len();
-        st.bg_repeat = BgRepeat::Repeat;
-        st.bg_pos_x = Length::pct(0.0f);
-        st.bg_pos_y = Length::pct(0.0f);
         Color c;
         if (parse_color_or_current(val, st.color, c)) {
             st.background = c;
-        } else {
-            if (ascii_icontains(val, "gradient(")) {
-                apply_decl(st, parent, PropId::BackgroundImage, val, parent_font, root_font, vw, vh);
-            }
-            std::string u = extract_css_url(val);
-            if (!u.empty()) st.background_image = std::move(u);
-            // Collect position tokens (supporting CSS Backgrounds L3 1/2/3/4-value syntax,
-            // e.g. `top 64px center/100%` or `center 70px`).
-            bool has_x = false, has_y = false;
-            int last_axis = 0; // 1 = X edge keyword, 2 = Y edge keyword (accepts following offset)
-            bool next_is_size = false;
-            for (auto t : split_css_tokens(val)) {
-                if (t == "/") { next_is_size = true; continue; }
-                size_t sl = (t.find("url(") == std::string_view::npos && t.find("URL(") == std::string_view::npos)
-                    ? t.find('/') : std::string_view::npos;
-                std::string_view ppart = (sl != std::string_view::npos) ? t.substr(0, sl) : t;
-                std::string_view spart = (sl != std::string_view::npos) ? t.substr(sl + 1) : std::string_view{};
-
-                if (next_is_size) {
-                    next_is_size = false;
-                    if (ascii_ieq(ppart, "cover")) st.bg_size = BgSize::Cover;
-                    else if (ascii_ieq(ppart, "contain")) st.bg_size = BgSize::Contain;
-                    else if (parse_length(ppart, st.bg_size_w, fp, root_font, vw, vh)) st.bg_size = BgSize::Explicit;
-                    continue;
-                }
-                if (ascii_ieq(ppart, "no-repeat")) { st.bg_repeat = BgRepeat::NoRepeat; continue; }
-                if (ascii_ieq(ppart, "repeat-x")) { st.bg_repeat = BgRepeat::RepeatX; continue; }
-                if (ascii_ieq(ppart, "repeat-y")) { st.bg_repeat = BgRepeat::RepeatY; continue; }
-                if (ascii_ieq(ppart, "repeat")) { st.bg_repeat = BgRepeat::Repeat; continue; }
-                if (st.background.transparent() && parse_color_or_current(ppart, st.color, c)) { st.background = c; }
-                else if (ppart.find("url(") == std::string_view::npos && ppart.find("URL(") == std::string_view::npos &&
-                         ppart.find("gradient(") == std::string_view::npos) {
-                    Length pl;
-                    if (ascii_ieq(ppart, "left")) {
-                        st.bg_pos_x = Length::pct(0.0f); has_x = true; last_axis = 1;
-                        if (!has_y) st.bg_pos_y = Length::pct(50.0f);
-                    } else if (ascii_ieq(ppart, "right")) {
-                        st.bg_pos_x = Length::pct(100.0f); has_x = true; last_axis = 1;
-                        if (!has_y) st.bg_pos_y = Length::pct(50.0f);
-                    } else if (ascii_ieq(ppart, "top")) {
-                        st.bg_pos_y = Length::pct(0.0f); has_y = true; last_axis = 2;
-                        if (!has_x) st.bg_pos_x = Length::pct(50.0f);
-                    } else if (ascii_ieq(ppart, "bottom")) {
-                        st.bg_pos_y = Length::pct(100.0f); has_y = true; last_axis = 2;
-                        if (!has_x) st.bg_pos_x = Length::pct(50.0f);
-                    } else if (ascii_ieq(ppart, "center")) {
-                        if (!has_x) { st.bg_pos_x = Length::pct(50.0f); has_x = true; if (!has_y) st.bg_pos_y = Length::pct(50.0f); }
-                        else if (!has_y) { st.bg_pos_y = Length::pct(50.0f); has_y = true; }
-                        last_axis = 0;
-                    } else if (parse_length(ppart, pl, fp, root_font, vw, vh)) {
-                        if (last_axis == 1) {
-                            st.bg_pos_x = pl; last_axis = 0;
-                        } else if (last_axis == 2) {
-                            st.bg_pos_y = pl; last_axis = 0;
-                        } else if (!has_x) {
-                            st.bg_pos_x = pl; has_x = true;
-                            if (!has_y) st.bg_pos_y = Length::pct(50.0f);
-                        } else if (!has_y) {
-                            st.bg_pos_y = pl; has_y = true;
-                        }
-                    }
-                }
-                if (!spart.empty()) {
-                    if (ascii_ieq(spart, "cover")) st.bg_size = BgSize::Cover;
-                    else if (ascii_ieq(spart, "contain")) st.bg_size = BgSize::Contain;
-                    else if (parse_length(spart, st.bg_size_w, fp, root_font, vw, vh)) st.bg_size = BgSize::Explicit;
-                }
-            }
+            st.bg = {};
+            break;
         }
+        FillStyle b;
+        LayerColor color;
+        bool ok = true;
+        for (std::string_view layer : split_top_level(val, ',')) {
+            // A color is allowed in the last layer only
+            ok = ok && !color.set && parse_fill_layer(layer, {st.color, fp, root_font, vw, vh}, b, &color);
+        }
+        if (!ok) break;
+        st.background = color.value;
+        st.bg = {};
+        const bool clips = std::any_of(b.clips.begin(), b.clips.end(), [](FillBox f) { return f != FillBox::Border; });
+        if (b.any() || clips) st.bg.p = std::make_shared<const FillStyle>(std::move(b));
         break;
     }
     case PropId::BackgroundColor: {
@@ -6072,14 +5978,8 @@ void copy_paint_style(ComputedStyle& to, const ComputedStyle& from) {
     to.opacity = from.opacity;
     to.shadow = from.shadow;
     to.background = from.background;
-    to.bg_gradient = from.bg_gradient;
-    to.bg_size = from.bg_size;
-    to.bg_size_w = from.bg_size_w;
-    to.bg_size_h = from.bg_size_h;
-    to.bg_repeat = from.bg_repeat;
-    to.bg_clip_text = from.bg_clip_text;
-    to.bg_pos_x = from.bg_pos_x;
-    to.bg_pos_y = from.bg_pos_y;
+    to.bg = from.bg;
+    to.mask = from.mask;
     to.border_top_color = from.border_top_color;
     to.border_right_color = from.border_right_color;
     to.border_bottom_color = from.border_bottom_color;

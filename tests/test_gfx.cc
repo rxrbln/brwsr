@@ -1628,12 +1628,13 @@ void test_css_masks() {
     };
     const std::string fade = "linear-gradient(90deg,#000 50%,transparent 50%)", down = "linear-gradient(#000 50%,transparent 50%)";
     // The whole box with children and overflowing content is masked, and a box without an image is gone
-    Page p(boxes({"-webkit-mask-image:" + fade, "mask:" + down + ";background:none", "mask-image:url(nothing.png)", "mask:none"},
+    Page p(boxes({"-webkit-mask-image:" + fade, "mask:" + down + ";background:none", "mask-image:url(nothing.png)", "mask:none", "mask:url(#shape)"},
                  "<p style='margin:0 0 0 -10px;width:60px;height:20px;background:#f00'></p>"), 200, 300);
     CHECK(p.is(10, 10, 255, 0, 0) && p.is(10, 30, 0, 0, 255) && p.is(30, 10, 255, 255, 255) && p.is(30, 30, 255, 255, 255));
     CHECK(p.is(10, 60, 255, 0, 0) && p.is(35, 60, 255, 0, 0) && p.is(45, 60, 255, 255, 255) && p.is(10, 80, 255, 255, 255));
     CHECK(p.is(10, 110, 255, 255, 255) && p.is(10, 130, 255, 255, 255));
     CHECK(p.is(45, 160, 255, 0, 0) && p.is(10, 180, 0, 0, 255));
+    CHECK(p.is(45, 210, 255, 0, 0) && p.is(10, 230, 0, 0, 255)); // <mask> elements are not supported
 
     // Size, position, repetition, origin and clip; the image is given in quotes, so the style is a rule
     std::string rules = "<style>div{width:40px;height:40px;background:#00f;margin-bottom:10px}";
@@ -2179,6 +2180,52 @@ constexpr const char* kH264Mp4 =
     "AAAAAAABAAAAAQAAAAEAAAABAAAAFHN0c3oAAAAAAAAAHwAAAAEAAAAUc3RjbwAAAAAAAAABAAADJwAAAD11ZHRhAAAANW1ldGEAAAAAAAAAIWhk"
     "bHIAAAAAAAAAAG1kaXJhcHBsAAAAAAAAAAAAAAAACGlsc3QAAAAIZnJlZQAAACdtZGF0AAAAG2WIgQAFf/7ugr4FNDPd8IhRCx7+Fc+OT1xH/Q==";
 
+// All layers of a background, each with its size, position, repetition and boxes (CSS Backgrounds 3)
+void test_background_layers() {
+    auto fill = [](const char* color) { return std::string("linear-gradient(") + color + "," + color + ")"; };
+    const std::string svg = "url(\"data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='20' height='20'%3E%3Crect width='20' height='20' fill='blue'/%3E%3C/svg%3E\")";
+    std::string css = "<style>div{position:absolute;width:100px;height:100px}</style>";
+    int n = 0;
+    auto box = [&](const std::string& style, const char* text = "") {
+        css += "<div style='left:" + std::to_string(n++ * 120) + "px;top:0;" + style + "'>" + text + "</div>";
+    };
+    auto quoted = [&](std::string s) { // for the style attribute
+        std::string out;
+        for (char c : s) out += c == '\'' ? std::string("&#39;") : std::string(1, c);
+        return out;
+    };
+    box(quoted("background:" + fill("red") + " 10px 10px/20px 20px no-repeat," + svg + " right 10px bottom 10px no-repeat," + fill("lime") + " 0 0/50px 100% no-repeat #ff0"));
+    box("background:" + fill("red") + ";background-size:20px 20px;background-position:center;background-repeat:no-repeat;background-color:#0f0");
+    box("box-sizing:border-box;border:20px solid transparent;padding:10px;background:" + fill("red") + " content-box, #00f padding-box");
+    box("background:" + fill("red") + " 0 0/40px 40px space;background-color:#fff");
+    box("font:100px/100px sans-serif;color:transparent;background:" + fill("red") + ";-webkit-background-clip:text", "\xE2\x96\x88");
+    box("background:url(");
+    box(quoted("background:#0f0;background:nonsense(1) red;background-image:" + svg + ";background-repeat:repeat-y"));
+    Page p(css + "<div style='position:static;font:100px/100px sans-serif;margin-top:150px;width:900px'><span style='color:transparent;background:" + fill("red") +
+           ";background-clip:text'>\xE2\x96\x88</span></div>", 1000, 400);
+    CHECK(p.is(20, 20, 255, 0, 0) && p.is(5, 5, 0, 255, 0) && p.is(40, 60, 0, 255, 0) && p.is(60, 50, 255, 255, 0));
+    CHECK(p.is(80, 80, 0, 0, 255) && p.is(95, 95, 255, 255, 0));
+    CHECK(p.is(170, 50, 255, 0, 0) && p.is(150, 50, 0, 255, 0) && p.is(170, 65, 0, 255, 0));
+    CHECK(p.is(245, 5, 255, 255, 255) && p.is(265, 50, 0, 0, 255) && p.is(290, 50, 255, 0, 0));
+    CHECK(p.is(370, 10, 255, 0, 0) && p.is(410, 10, 255, 255, 255) && p.is(450, 90, 255, 0, 0));
+    CHECK(p.is(505, 50, 255, 0, 0) && p.is(575, 50, 255, 255, 255)); // the glyph is not as wide as the box
+    CHECK(p.is(730, 50, 0, 0, 255) && p.is(760, 50, 0, 255, 0));
+    CHECK(p.is(25, 200, 255, 0, 0) && p.is(500, 200, 255, 255, 255));
+
+    // That of the body is painted on the whole canvas
+    Page canvas("<style>body{background:" + fill("#123456") + " 0 0/50px 50px !important;height:40px}</style>", 300, 300);
+    CHECK(canvas.is(150, 20, 0x12, 0x34, 0x56) && canvas.is(290, 290, 0x12, 0x34, 0x56));
+    // and so lies below boxes with a negative z-index, and counts once
+    auto below = [](const char* color) {
+        return std::string("<style>body{position:relative;height:100px;background:") + color + " !important}</style>"
+               "<p style='position:absolute;z-index:-1;left:0;top:0;margin:0;width:50px;height:50px;background:#f00'></p>";
+    };
+    Page plain(below("#0f0"), 200, 200);
+    CHECK(plain.is(20, 20, 255, 0, 0) && plain.is(100, 50, 0, 255, 0) && plain.is(100, 190, 0, 255, 0));
+    Page half(below("rgba(0,0,255,.5)"), 200, 200);
+    CHECK(half.is(20, 20, 255, 0, 0) && half.is(100, 50, 127, 127, 255) && half.is(100, 190, 127, 127, 255));
+}
+
 // Opposite insets do not stretch a picture (CSS 2.1 10.3.8)
 void test_absolute_replaced() {
     Page p("<style>div{position:relative;width:200px;height:100px}img{position:absolute;left:0;top:0;right:0;bottom:0}</style>"
@@ -2334,6 +2381,7 @@ void run_gfx_tests() {
     test_media_sources();
     test_image_events();
     test_absolute_replaced();
+    test_background_layers();
     {
         Browser probe(64, 64, true);
         if (probe.js_engine().available()) {

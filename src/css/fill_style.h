@@ -12,7 +12,7 @@
 namespace brwsr {
 
 enum class FillRepeat : uint8_t { Repeat, NoRepeat, Space, Round };
-enum class FillBox : uint8_t { Border, Padding, Content, None };
+enum class FillBox : uint8_t { Border, Padding, Content, None, Text };
 enum class MaskComposite : uint8_t { Add, Subtract, Intersect, Exclude };
 
 struct FillImage {
@@ -56,6 +56,11 @@ struct FillStyleRef {
     std::shared_ptr<const FillStyle> p;
 
     explicit operator bool() const { return p && p->any(); }
+    // background-clip: text
+    bool clips_to_text() const {
+        if (p) for (const FillBox c : p->clips) if (c == FillBox::Text) return true;
+        return false;
+    }
     const FillStyle* operator->() const { return p.get(); }
     const FillStyle& operator*() const { return *p; }
     bool operator==(const FillStyleRef& o) const { return p == o.p || (p ? *p : FillStyle{}) == (o.p ? *o.p : FillStyle{}); }

@@ -3535,9 +3535,9 @@ void Browser::collect_visible_images() {
         else if (mask) apply_crossorigin(req.policy, true, "");
         img_reqs.emplace_back(raw, std::move(req));
     };
-    auto queue_masks = [&](const ComputedStyle& st) {
-        if (!st.mask) return;
-        for (const FillImage& i : st.mask->images) if (!i.url.empty()) queue_img(i.url, true, nullptr, true);
+    auto queue_fills = [&](const ComputedStyle& st) {
+        if (st.bg) for (const FillImage& i : st.bg->images) if (!i.url.empty()) queue_img(i.url, true);
+        if (st.mask) for (const FillImage& i : st.mask->images) if (!i.url.empty()) queue_img(i.url, true, nullptr, true);
     };
 
     walk_nodes(_doc->root.get(), true, [&](Node* node) {
@@ -3546,17 +3546,9 @@ void Browser::collect_visible_images() {
             auto sit = _styles.find(node);
             if (sit != _styles.end()) {
                 if (sit->second.display == Display::None) return false;
-                if (!sit->second.background_image.empty())
-                    queue_img(sit->second.background_image, true);
-                queue_masks(sit->second);
-                if (sit->second.before_style && sit->second.before_style->display != Display::None &&
-                    !sit->second.before_style->background_image.empty())
-                    queue_img(sit->second.before_style->background_image, true);
-                if (sit->second.before_style && sit->second.before_style->display != Display::None) queue_masks(*sit->second.before_style);
-                if (sit->second.after_style && sit->second.after_style->display != Display::None &&
-                    !sit->second.after_style->background_image.empty())
-                    queue_img(sit->second.after_style->background_image, true);
-                if (sit->second.after_style && sit->second.after_style->display != Display::None) queue_masks(*sit->second.after_style);
+                queue_fills(sit->second);
+                for (const auto& pseudo : {sit->second.before_style, sit->second.after_style})
+                    if (pseudo && pseudo->display != Display::None) queue_fills(*pseudo);
             }
             if (node->tag == "img" || node->tag == "a-img") {
                 const SrcsetPick pick = select_source(node);
@@ -3971,14 +3963,7 @@ bool Browser::drain_async_fetches() {
             if (!need_relayout && _layout) {
                 std::function<void(LayoutBox*)> patch_boxes = [&](LayoutBox* box) {
                     if (!box) return;
-                    if (!box->style.background_image.empty() &&
-                        new_img_keys.find(box->style.background_image) != new_img_keys.end()) {
-                        auto bit = _images.find(box->style.background_image);
-                        if (bit != _images.end() && bit->second && bit->second->valid()) {
-                            box->bg_image = bit->second;
-                        }
-                    }
-                    box->attach_mask_images(_images);
+                    box->attach_fill_images(_images);
                     if (box->node && box->node->is_element()) {
                         if (box->node->tag == "img") {
                             if (box->node->media_image && box->node->media_image->valid()) {
@@ -4891,6 +4876,9 @@ bool Browser::can_keep_layout(const Node* n, const ComputedStyle& old_style, con
     const bool background = old_style.background != new_style.background;
     if (new_style.display == Display::ListItem && new_style.list_style != ListStyle::None &&
         (!new_style.background.transparent() || new_style.underline || new_style.line_through)) return false;
+    // Images that are not there have to be loaded first
+    for (const FillStyleRef* fill : {&new_style.bg, &new_style.mask})
+        if (*fill) for (const FillImage& i : (*fill)->images) if (!i.url.empty() && !_images.count(i.url)) return false;
     if (background && new_style.writing_mode != WritingMode::HorizontalTb) return false;
     if ((text || new_style.underline || new_style.line_through) && (new_style.before_style || new_style.after_style || n->shadow_root)) return false;
     const LayoutBox* box = _layout->find_box(n);
@@ -4938,10 +4926,12 @@ bool Browser::repaint_in_place(const std::vector<const Node*>& nodes) {
         if (box && box->inline_fragment) {
             for (LayoutBox* f : fragments_of(n)) {
                 copy_paint_style(f->style, st);
+                f->attach_fill_images(_images);
                 boxes.insert(f);
             }
         } else if (box) {
             copy_paint_style(box->style, st);
+            box->attach_fill_images(_images);
         }
         bool has_text = false;
         for (const auto& ch : n->children) {
@@ -4952,6 +4942,7 @@ bool Browser::repaint_in_place(const std::vector<const Node*>& nodes) {
                 ComputedStyle own = tb->style;
                 copy_paint_style(tb->style, st);
                 tb->style.background = own.background;
+                tb->style.bg = own.bg;
                 tb->style.shadow = own.shadow;
                 tb->style.opacity = own.opacity;
                 boxes.insert(tb);
