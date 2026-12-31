@@ -3490,6 +3490,8 @@ constexpr const char* kWebApiPrelude = R"JS(
   const _markNodeDefinedNative = _H.__brwsr_mark_node_defined;
   const _registerCeHooksNative = _H.__brwsr_register_ce_hooks;
   const _nodeId = _H.__brwsr_node_id;
+  const _shadowOf = _H.__brwsr_shadow_of;
+  const _shadowHosts = new WeakMap(); // a shadow root keeps the wrapper of its host
   const _collectCeNodesNative = _H.__brwsr_collect_ce_nodes;
   const _registerSlotHookNative = _H.__brwsr_register_slot_hook;
   const _mainDoc = G.document || null;
@@ -5328,9 +5330,8 @@ constexpr const char* kWebApiPrelude = R"JS(
         _enqueueSlotSignal(slot);
         // Propagate to nested shadow trees if this slot is itself slotted into an inner host
         const sp = slot.parentNode;
-        if (sp && sp.__brwsr_shadowRoot && sp.__brwsr_shadowRoot !== sr) {
-          _scheduleSlotChange(sp.__brwsr_shadowRoot);
-        }
+        const outer = _shadowOf(sp);
+        if (outer && outer !== sr) _scheduleSlotChange(outer);
       }
     }
   }
@@ -5393,7 +5394,7 @@ constexpr const char* kWebApiPrelude = R"JS(
   });
   function _findAssignedSlot(node) {
     const p = node && node.parentNode;
-    const sr = p && p.__brwsr_shadowRoot;
+    const sr = _shadowOf(p);
     if (!sr || sr.mode !== 'open') return null;
     const sname = (node.nodeType === 1) ? (node.getAttribute('slot') || '') : '';
     const slots = sr.querySelectorAll('slot');
@@ -5420,13 +5421,14 @@ constexpr const char* kWebApiPrelude = R"JS(
 
   Object.defineProperty(Element.prototype, 'shadowRoot', {
     get() {
-      const sr = this.__brwsr_shadowRoot;
+      const sr = _shadowOf(this);
       return (sr && sr.mode === 'open') ? sr : null;
     },
     configurable: true
   });
   Element.prototype.attachShadow = function(init) {
-    if (this.__brwsr_shadowRoot) return this.__brwsr_shadowRoot;
+    const attached = _shadowOf(this);
+    if (attached && _shadowHosts.has(attached)) return attached;
     const sr = (typeof _H.__brwsr_attach_shadow === 'function')
       ? _H.__brwsr_attach_shadow(this)
       : G.document.createDocumentFragment();
@@ -5477,7 +5479,7 @@ constexpr const char* kWebApiPrelude = R"JS(
     sr.getElementById = function(id) {
       return sr.querySelector('[id="' + String(id).replace(/"/g, '\\"') + '"]');
     };
-    this.__brwsr_shadowRoot = sr;
+    _shadowHosts.set(sr, this);
     return sr;
   };
 
@@ -7006,9 +7008,8 @@ constexpr const char* kWebApiPrelude = R"JS(
             }
           }
         }
-        if (node.__brwsr_shadowRoot) {
-          _upgradeSubtree(node.__brwsr_shadowRoot, callConnected, onlyTag, reg);
-        }
+        const shadow = _shadowOf(node);
+        if (shadow) _upgradeSubtree(shadow, callConnected, onlyTag, reg);
       }
       const els = [];
       if (node.nodeType === 9) {
@@ -7051,9 +7052,8 @@ constexpr const char* kWebApiPrelude = R"JS(
           try { node.disconnectedCallback(); } catch (_) {}
         }
       }
-      if (node.__brwsr_shadowRoot) {
-        _disconnectSubtree(node.__brwsr_shadowRoot);
-      }
+      const shadow = _shadowOf(node);
+      if (shadow) _disconnectSubtree(shadow);
     }
     const els = [];
     if (node.nodeType === 9) {
@@ -18051,6 +18051,11 @@ void init_dom_bindings(DomBridge* b) {
         }
         return wrap_node(br, host->shadow_root.get());
     }, "__brwsr_attach_shadow"));
+    set_hook(b, rt, "__brwsr_shadow_of", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        auto* br = get_bridge(r);
+        Node* host = br && argc > 0 ? unwrap_node(r, a[0]) : nullptr;
+        return host && host->shadow_root ? wrap_node(br, host->shadow_root.get()) : JS_NULL;
+    }, "__brwsr_shadow_of"));
     set_hook(b, rt, "__brwsr_set_shadow_css", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
         auto* br = get_bridge(r);
         Node* sr = (argc > 0) ? unwrap_node(r, a[0]) : nullptr;

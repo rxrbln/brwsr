@@ -1448,6 +1448,30 @@ void test_expando_survives_gc() {
     CHECK(line_in(console_until(b, "\nfinished\n"), "expando kept"));
 }
 
+// A closed shadow root is nowhere on its host; it and the host's class last as long as the root is in use
+void test_closed_shadow_root() {
+    TestServer srv([](const std::string&) {
+        return html("<div id=o></div><div id=c></div><script>const o = document.getElementById('o'), c = document.getElementById('c');"
+                    "const sro = o.attachShadow({ mode: 'open' }), src = c.attachShadow({ mode: 'closed' }); src.innerHTML = '<b>hidden</b>';"
+                    "const seen = []; for (let x = c; x; x = Object.getPrototypeOf(x)) for (const k of Reflect.ownKeys(x)) {"
+                    "let v; try { v = c[k]; } catch (_) {} if (v === src || v instanceof ShadowRoot) seen.push(String(k)); }"
+                    "console.log('closed ' + [c.shadowRoot, c.__brwsr_shadowRoot, seen.length]);"
+                    "console.log('open ' + [o.shadowRoot === sro, sro.host === o, src.host === c, o.attachShadow({ mode: 'open' }) === sro]);"
+                    "c.__brwsr_shadowRoot = sro; console.log('set ' + (c.shadowRoot === null)); delete c.__brwsr_shadowRoot;"
+                    "let ends = 0; class H extends HTMLElement { constructor() { super(); } hi() { return 'class'; } } customElements.define('h-h', H);"
+                    "class I extends HTMLElement { connectedCallback() { ++ends; } disconnectedCallback() { ++ends; } } customElements.define('i-i', I);"
+                    "src.appendChild(document.createElement('i-i')); c.remove(); console.log('inner ' + ends);"
+                    "const root = document.createElement('h-h').attachShadow({ mode: 'closed' });"
+                    "let n = 0; const churn = () => { for (let i = 0; i < 60000; ++i) ({ a: [i], b: {} }); if (++n < 20) setTimeout(churn, 1);"
+                    "else { console.log('host ' + root.host.hi()); console.log('finished'); } }; churn();</script>");
+    });
+    Browser b(800, 600, true);
+    if (!b.js_engine().available()) return;
+    CHECK(b.navigate(srv.url("/page")));
+    const std::string got = console_until(b, "\nfinished\n");
+    for (const char* line : {"closed ,,0", "open true,true,true,true", "set true", "inner 2", "host class"}) CHECK(line_in(got, line));
+}
+
 // The document that is still loaded counts, not the attributes that the page changes around it
 void test_frame_keeps_origin() {
     std::string other_url;
@@ -1550,6 +1574,7 @@ void run_net_tests() {
     test_node_identity();
     test_node_identity_after_gc();
     test_expando_survives_gc();
+    test_closed_shadow_root();
     std::printf("net tests: %d passed, %d failed\n", g_net_pass, g_net_fail);
     std::fflush(stdout);
 }
