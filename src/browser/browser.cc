@@ -2209,10 +2209,10 @@ void Browser::collect_resources(Node* root) {
             std::string_view head_trim = trim_view(body_txt);
             // Defensive guard: never splice a full HTML document (e.g. redirect/fallback page) inside a fragment host
             if (ascii_istarts_with(head_trim, "<!doctype") || ascii_istarts_with(head_trim, "<html")) continue;
-            auto fdoc = parse_html(body_txt);
-            Node* fbody = fdoc ? fdoc->body() : nullptr;
-            // An outer fragment replaces the ones nested in it
-            if (!fr.first || !fbody || fbody->children.empty()) continue;
+            if (!fr.first) continue; // an outer fragment replaces the ones nested in it
+            auto fbody = _doc->create_element("body");
+            parse_html_fragment(*_doc, fbody.get(), body_txt);
+            if (fbody->children.empty()) continue;
             fr.first->clear_children();
             fr.first->insert_children_before(0, fbody->children.take_all());
         }

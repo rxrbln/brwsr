@@ -5,6 +5,7 @@
 #include "html/parser.h"
 #include "core/str.h"
 
+#include <algorithm>
 #include <vector>
 
 namespace brwsr {
@@ -38,6 +39,15 @@ bool is_rawtext_tag(std::string_view tag) {
     case 'x': return tag == "xmp";
     default:  return false;
     }
+}
+
+bool is_head_content_tag(std::string_view tag) {
+    return tag == "base" || tag == "basefont" || tag == "bgsound" || tag == "link" || tag == "meta" || tag == "noframes" ||
+           tag == "script" || tag == "style" || tag == "template" || tag == "title";
+}
+
+bool is_blank(std::string_view text) {
+    return std::all_of(text.begin(), text.end(), is_ascii_space);
 }
 
 bool is_heading_tag(std::string_view tag) {
@@ -119,11 +129,17 @@ uint32_t lookup_named_entity(std::string_view name) {
     return 0;
 }
 
+void merge_attributes(Node* into, const Node& from) {
+    for (const auto& kv : from.attrs)
+        if (!into->has_attr_lower(kv.first)) into->set_attr(kv.first, kv.second);
+}
+
 struct HtmlParser {
     Document& doc;
     std::string_view src;
     size_t pos = 0;
     std::vector<Node*> stack;
+    std::unique_ptr<Node> late_html{}, late_body{}; // tags inside other content: only their attributes count
 
     void parse_into(Node* container) {
         stack.clear();
@@ -168,6 +184,7 @@ struct HtmlParser {
 
     void append_text(std::string_view txt) {
         if (txt.empty() || stack.empty()) return;
+        if (stack.size() > 1 && stack.back()->tag == "head" && !is_blank(txt)) stack.pop_back();
         Node* cur = current_target();
         if (!cur->children.empty() && cur->children.back()->is_text()) {
             cur->children.back()->text.append(txt);
@@ -267,11 +284,16 @@ struct HtmlParser {
         if (tag == "html" || tag == "body") {
             for (Node* open : stack) {
                 if (open->is_element() && open->tag == tag) {
-                    for (const auto& kv : elem->attrs) {
-                        if (!open->has_attr_lower(kv.first)) open->set_attr(kv.first, kv.second);
-                    }
+                    merge_attributes(open, *elem);
                     return;
                 }
+            }
+            if (stack.size() > 1 && stack.back()->tag != "html" && stack.back()->tag != "head") {
+                if (std::any_of(stack.begin(), stack.end(), [](const Node* n) { return n->tag == "template"; })) return;
+                auto& late = tag == "html" ? late_html : late_body;
+                if (late) merge_attributes(late.get(), *elem);
+                else late = std::move(elem);
+                return;
             }
         }
 
@@ -329,6 +351,7 @@ struct HtmlParser {
             else if ((cur_tag == "dt" || cur_tag == "dd") && (tag == "dt" || tag == "dd")) stack.pop_back();
             else if (cur_tag == "option" && (tag == "option" || tag == "optgroup")) stack.pop_back();
             else if (is_heading_tag(cur_tag) && is_heading_tag(tag)) stack.pop_back();
+            else if (cur_tag == "head" && !is_head_content_tag(tag) && tag != "noscript") stack.pop_back(); // </head> is optional
         }
 
         Node* inserted = current_target()->append_child(std::move(elem));
@@ -423,45 +446,82 @@ struct HtmlParser {
     }
 };
 
+// The tags of <html>, <head> and <body> are optional: gives every document one of each, with the content where the
+// "before html" to "after after body" insertion modes of the HTML standard put it.
 void ensure_html_structure(Document& doc) {
-    // Wrap loose content in <html><body> if no <html> exists
-    Node* html = nullptr;
-    for (const auto& ch : doc.root->children) {
-        if (ch->is_element() && ch->tag == "html") {
-            html = ch.get();
-            break;
+    auto is_tag = [](const Node* n, std::string_view tag) { return n->is_element() && n->tag == tag; };
+    auto is_filler = [](const Node* n) { return n->type == NodeType::Comment || (n->is_text() && is_blank(n->text)); };
+    Node* root = doc.root.get();
+
+    int stage = 0; // html, head and body in this order and nothing else: a complete page stays as it is
+    for (const auto& ch : root->children) {
+        if (stage == 0 && is_tag(ch.get(), "html")) {
+            stage = 1;
+            for (const auto& c : ch->children) {
+                if (is_tag(c.get(), stage == 1 ? "head" : "body") && stage < 3) ++stage;
+                else if (!is_filler(c.get())) stage = 4;
+            }
+        } else if (!is_filler(ch.get())) {
+            stage = 4;
         }
     }
-    if (!html) {
-        auto h = doc.create_element("html");
-        auto b = doc.create_element("body");
-        for (auto& ch : doc.root->children) {
-            b->append_child(std::move(ch));
+    if (stage == 3) return;
+
+    struct Item { std::unique_ptr<Node> node; bool in_html; bool after_html; };
+    std::vector<Item> items;
+    std::unique_ptr<Node> first_html;
+    for (auto& ch : root->children.take_all()) {
+        if (!is_tag(ch.get(), "html")) {
+            items.push_back({std::move(ch), false, first_html != nullptr});
+            continue;
         }
-        doc.root->children.clear();
-        h->append_child(std::move(b));
-        doc.root->append_child(std::move(h));
-        return;
+        for (auto& c : ch->children.take_all()) items.push_back({std::move(c), true, false});
+        if (first_html) merge_attributes(first_html.get(), *ch);
+        else first_html = std::move(ch);
     }
 
-    // Ensure <body> exists inside <html>
-    bool has_body = false;
-    for (const auto& ch : html->children)
-        if (ch->is_element() && ch->tag == "body") has_body = true;
-    if (!has_body) {
-        auto b = doc.create_element("body");
-        std::vector<std::unique_ptr<Node>> keep;
-        for (auto& ch : html->children) {
-            if (ch->is_element() && ch->tag == "head") {
-                keep.push_back(std::move(ch));
+    Node *html = nullptr, *head = nullptr, *body = nullptr;
+    bool head_open = false; // an implied <head> ends with the first other content
+    bool body_open = false; // false after </body> or </html>, until more content follows
+    bool ended = false;     // </html> was seen
+    auto need_html = [&] { if (!html) html = root->append_child(first_html ? std::move(first_html) : doc.create_element("html")); };
+    auto need_head = [&] { need_html(); if (!head) head = html->append_child(doc.create_element("head")), head_open = true; };
+    auto need_body = [&] { need_head(); if (!body) body = html->append_child(doc.create_element("body")); };
+    auto move_children = [](Node* from, Node* to) { for (auto& c : from->children.take_all()) to->append_child(std::move(c)); };
+    for (auto& it : items) {
+        Node* n = it.node.get();
+        if (it.in_html) need_html();
+        if (it.after_html && !ended) ended = true, body_open = false;
+        if (n->type == NodeType::Comment) {
+            Node* to = body ? (body_open ? body : it.after_html ? root : html) : head_open ? head : html ? html : root;
+            to->append_child(std::move(it.node));
+        } else if (!body && n->is_text() && is_blank(n->text)) {
+            if (head) (head_open ? head : html)->append_child(std::move(it.node));
+        } else if (is_tag(n, "head")) {
+            need_html();
+            if (!head && !body) head = html->append_child(std::move(it.node));
+            else move_children(n, body ? body : head);
+        } else if (is_tag(n, "body")) {
+            need_head();
+            if (!body) {
+                body = html->append_child(std::move(it.node));
             } else {
-                b->append_child(std::move(ch));
+                merge_attributes(body, *n);
+                move_children(n, body);
             }
+        } else if (!body && n->is_element() && (is_head_content_tag(n->tag) || (n->tag == "noscript" && (!head || head_open)))) {
+            need_head();
+            head->append_child(std::move(it.node));
+        } else {
+            if (!body && n->is_text())
+                n->text.erase(0, static_cast<size_t>(std::find_if_not(n->text.begin(), n->text.end(), is_ascii_space) - n->text.begin()));
+            need_body();
+            if (!n->is_text() || !is_blank(n->text)) body_open = true;
+            if (n->is_text() && !body->children.empty() && body->children.back()->is_text()) body->children.back()->text += n->text;
+            else body->append_child(std::move(it.node));
         }
-        html->children = std::move(keep);
-        html->relink_children();
-        html->append_child(std::move(b));
     }
+    need_body();
 }
 
 } // namespace
@@ -526,6 +586,10 @@ std::unique_ptr<Document> parse_html(std::string_view html) {
     HtmlParser parser{*doc, html, 0, {}};
     parser.parse_into(doc->root.get());
     ensure_html_structure(*doc);
+    if (Node* body = doc->body()) {
+        if (parser.late_html) merge_attributes(body->parent, *parser.late_html);
+        if (parser.late_body) merge_attributes(body, *parser.late_body);
+    }
     return doc;
 }
 
