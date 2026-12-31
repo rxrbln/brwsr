@@ -3389,10 +3389,17 @@ bool caller_can_access_frame(const JSRuntime* rt, const DomBridge* b, const Node
     return !other.empty() && same_origin(url, other);
 }
 
+// An engine without a browser has only the address in the element to go by
+std::string known_document_url(const DomBridge* b, uint32_t id) {
+    if (id == 0 || (b->document_url && *b->document_url)) return document_url(b, id);
+    const auto it = b->iframe_root_to_el.find(id);
+    return it != b->iframe_root_to_el.end() && it->second && iframe_sandbox_allows_same_origin(it->second) ? iframe_effective_url(b, it->second) : std::string();
+}
+
 // Equal for documents of one origin; an opaque origin belongs to its document alone. Empty for unknown documents.
 std::string origin_key(const DomBridge* b, uint32_t id) {
     if (id == ~0u) return {};
-    const std::string url = document_url(b, id);
+    const std::string url = known_document_url(b, id);
     const std::string origin = Url::parse(ascii_istarts_with(url, "blob:") ? url.substr(5) : url).origin();
     return origin == "null" ? "null " + std::to_string(id) : origin;
 }
@@ -8083,26 +8090,37 @@ R"JS(
   G.location = locationObj;
   G.origin = locationObj.origin;
 
-  G.postMessage = function(message, targetOrigin, transfer) {
-    let originArg = '*';
+  // window.postMessage() of the document that runs. receiver() returns [window, its origin, the sender as that window
+  // sees it] for the document that is shown now, or null: a message never reaches the next document of a frame
+  const _originKey = _H.__brwsr_origin_key, _urlOrigin = _H.__brwsr_url_origin;
+  function _postWindowMessage(data, target, transfer, receiver) {
     let ports = [];
-    if (targetOrigin && typeof targetOrigin === 'object') {
-      originArg = targetOrigin.targetOrigin !== undefined ? String(targetOrigin.targetOrigin) : '/';
-      if (Array.isArray(targetOrigin.transfer)) ports = targetOrigin.transfer.slice();
-    } else {
-      if (targetOrigin !== undefined) originArg = String(targetOrigin);
-      if (Array.isArray(transfer)) ports = transfer.slice();
+    if (target === undefined || target === null || typeof target === 'object') {
+      if (target && Array.isArray(target.transfer)) ports = target.transfer.slice();
+      target = target && target.targetOrigin !== undefined ? target.targetOrigin : '/';
+    } else if (Array.isArray(transfer)) ports = transfer.slice();
+    const sender = _originKey();
+    let wanted = String(target);
+    if (wanted === '/') wanted = sender;
+    else if (wanted !== '*') {
+      wanted = _urlOrigin(wanted);
+      if (wanted === undefined)
+        throw new G.DOMException("Failed to execute 'postMessage' on 'Window': Invalid target origin '" + target + "' in a call to 'postMessage'.", 'SyntaxError');
     }
-    if (originArg !== '*' && originArg !== '/' && originArg !== _loc.origin) return;
-    let cloned = message;
-    try { if (typeof G.structuredClone === 'function') cloned = G.structuredClone(message); } catch (_) {}
-    const targetWin = (this && typeof this.dispatchEvent === 'function') ? this : G;
+    let cloned = data;
+    try { if (typeof G.structuredClone === 'function') cloned = G.structuredClone(data); } catch (_) {}
+    const at = receiver();
+    if (!at) return;
     G.setTimeout(() => {
-      try {
-        const ev = new G.MessageEvent('message', { data: cloned, origin: _loc.origin, source: G, ports });
-        targetWin.dispatchEvent(ev);
-      } catch (_) {}
+      const r = receiver();
+      if (!r || r[0] !== at[0] || (wanted !== '*' && (!wanted || wanted !== r[1]))) return;
+      r[0].dispatchEvent(new G.MessageEvent('message', { data: cloned, origin: sender.startsWith('null') ? 'null' : sender, source: r[2], ports }));
     }, 0);
+  }
+  const _pageOrigin = _originKey();
+  G.postMessage = function(message, targetOrigin, transfer) {
+    const targetWin = (this && typeof this.dispatchEvent === 'function') ? this : G;
+    _postWindowMessage(message, targetOrigin, transfer, () => [targetWin, _pageOrigin, G]);
   };
   if (G.Window && G.Window.prototype) {
     G.Window.prototype.postMessage = G.postMessage;
@@ -8565,34 +8583,11 @@ R"JS(
       if (st && st.loc) st.loc.href = String(u);
       try { iframe.setAttribute('src', String(u)); _H.__brwsr_frame_navigated(iframe); } catch (_) {}
     };
-    const postMessageFn = function(data, targetOrigin, transfer) {
-      let originArg = '*';
-      let ports = [];
-      if (targetOrigin && typeof targetOrigin === 'object') {
-        originArg = targetOrigin.targetOrigin !== undefined ? String(targetOrigin.targetOrigin) : '/';
-        if (Array.isArray(targetOrigin.transfer)) ports = targetOrigin.transfer.slice();
-      } else {
-        if (targetOrigin !== undefined) originArg = String(targetOrigin);
-        if (Array.isArray(transfer)) ports = transfer.slice();
-      }
-      const st = _iframeState.get(iframe);
-      const targetOrg = (st && st.loc && st.loc.origin) ? st.loc.origin : 'null';
-      if (originArg !== '*' && originArg !== '/' && targetOrg !== 'null' && originArg !== targetOrg) return;
-      let cloned = data;
-      try { if (typeof G.structuredClone === 'function') cloned = G.structuredClone(data); } catch (_) {}
-      G.setTimeout(() => {
-        const cur = _iframeState.get(iframe);
-        if (cur && cur.win) {
-          const ev = new G.MessageEvent('message', {
-            data: cloned,
-            origin: _loc.origin,
-            source: cur.hostMembrane || G,
-            ports
-          });
-          cur.win.dispatchEvent(ev);
-        }
-      }, 0);
-    };
+    const postMessageFn = (data, targetOrigin, transfer) => _postWindowMessage(data, targetOrigin, transfer, () => {
+      const cur = _iframeState.get(iframe);
+      const origin = cur ? _originKey(iframe, cur.doc) : '';
+      return origin ? [cur.win, origin, cur.hostMembrane || G] : null;
+    });
     xo = _makeCrossOriginWindowProxy({
       callerOrigin: _loc.origin,
       postMessageFn,
@@ -8663,27 +8658,7 @@ R"JS(
       hostMembrane = _makeCrossOriginWindowProxy({
         callerOrigin: ilocObj.origin,
         postMessageFn(data, targetOrigin, transfer) {
-          let originArg = '*';
-          let ports = [];
-          if (targetOrigin && typeof targetOrigin === 'object') {
-            originArg = targetOrigin.targetOrigin !== undefined ? String(targetOrigin.targetOrigin) : '/';
-            if (Array.isArray(targetOrigin.transfer)) ports = targetOrigin.transfer.slice();
-          } else {
-            if (targetOrigin !== undefined) originArg = String(targetOrigin);
-            if (Array.isArray(transfer)) ports = transfer.slice();
-          }
-          if (originArg !== '*' && originArg !== '/' && originArg !== _loc.origin) return;
-          let cloned = data;
-          try { if (typeof G.structuredClone === 'function') cloned = G.structuredClone(data); } catch (_) {}
-          G.setTimeout(() => {
-            const ev = new G.MessageEvent('message', {
-              data: cloned,
-              origin: ilocObj.origin,
-              source: _getOrCreateXoIframeWin(iframe),
-              ports
-            });
-            G.dispatchEvent(ev);
-          }, 0);
+          _postWindowMessage(data, targetOrigin, transfer, () => [G, _pageOrigin, _getOrCreateXoIframeWin(iframe)]);
         },
         navigateFn(u) { _navTo(String(u), false); },
         getParent: () => hostMembrane,
@@ -8842,22 +8817,11 @@ R"JS(
         return !ev.defaultPrevented;
       },
       postMessage(data, targetOrigin, transfer) {
-        let originArg = '*';
-        let ports = [];
-        if (targetOrigin && typeof targetOrigin === 'object') {
-          originArg = targetOrigin.targetOrigin !== undefined ? String(targetOrigin.targetOrigin) : '/';
-          if (Array.isArray(targetOrigin.transfer)) ports = targetOrigin.transfer.slice();
-        } else {
-          if (targetOrigin !== undefined) originArg = String(targetOrigin);
-          if (Array.isArray(transfer)) ports = transfer.slice();
-        }
-        if (originArg !== '*' && originArg !== '/' && ilocObj.origin && ilocObj.origin !== 'null' && originArg !== ilocObj.origin) return;
-        let cloned = data;
-        try { if (typeof G.structuredClone === 'function') cloned = G.structuredClone(data); } catch (_) {}
-        G.setTimeout(() => {
-          const ev = new G.MessageEvent('message', { data: cloned, origin: xoFlag ? ilocObj.origin : _loc.origin, source: xoFlag ? iwinProxy : G, ports });
-          iwinProxy.dispatchEvent(ev);
-        }, 0);
+        _postWindowMessage(data, targetOrigin, transfer, () => {
+          const cur = _iframeState.get(iframe);
+          const origin = cur ? _originKey(iframe, cur.doc) : '';
+          return origin ? [cur.win, origin, cur.isCrossOrigin ? cur.win : G] : null;
+        });
       }
     };
     own._brwsr_own = own;
@@ -18623,10 +18587,27 @@ void init_dom_bindings(DomBridge* b) {
         return JS_UNDEF;
     }, "__brwsr_frame_navigated"));
 
-    set_hook(b, rt, "__brwsr_origin_key", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal*, u32) -> JSVal {
+    // Of the document that runs; with an iframe and a document of the frame that is shown, empty if it shows another
+    set_hook(b, rt, "__brwsr_origin_key", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
         auto* br = get_bridge(r);
-        return fromPtr(TAG_STR, r->newString(br ? origin_key(br, context_document_id(r, br)) : std::string()));
+        std::string key;
+        if (br && argc < 2) key = origin_key(br, context_document_id(r, br));
+        else if (br) {
+            const Node* frame = unwrap_node(r, a[0]);
+            const Node* root = unwrap_node(r, a[1]);
+            if (frame && root && frame->connected && frame->iframe_doc && frame->iframe_doc->root.get() == root)
+                key = origin_key(br, responsible_document_id(br, root->id));
+        }
+        return fromPtr(TAG_STR, r->newString(key));
     }, "__brwsr_origin_key"));
+
+    // Origin of an absolute URL, undefined if it is none
+    set_hook(b, rt, "__brwsr_url_origin", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        const std::string text = argc ? r->toString(a[0]) : std::string();
+        const Url u = Url::parse(text);
+        if (!u.valid || trim_view(text).front() == '/') return JS_UNDEF;
+        return fromPtr(TAG_STR, r->newString(u.origin()));
+    }, "__brwsr_url_origin"));
 
     set_hook(b, rt, "__brwsr_iframe_is_same_origin", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
         auto* br = get_bridge(r);

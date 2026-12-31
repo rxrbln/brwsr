@@ -16,10 +16,13 @@
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <functional>
 #include <mutex>
 #include <netinet/in.h>
 #include <poll.h>
+#include <set>
+#include <sstream>
 #include <string>
 #include <sys/socket.h>
 #include <thread>
@@ -1717,6 +1720,60 @@ void test_broadcast_channel_origins() {
     for (const char* who : {"same", "cross", "box1", "box2"}) CHECK(line_in(got, std::string(who) + " twin"));
 }
 
+// targetOrigin names the receiver's origin, "/" the sender's; a message never reaches the next document of a frame
+void test_post_message_origins() {
+    std::string page_url, other_url;
+    const auto listen = [](const std::string& who) {
+        return "<script>addEventListener('message', e => console.log('" + who + " got ' + e.data + ' from ' + e.origin));</script>";
+    };
+    TestServer srv([&](const std::string& req) {
+        if (req.compare(0, 10, "GET /same ") == 0)
+            return html(listen("same") + "<script>parent.postMessage('same-slash', '/'); parent.postMessage('same-default');</script>");
+        if (req.compare(0, 11, "GET /cross ") == 0)
+            return html(listen("cross") + "<script>parent.postMessage('cross-slash', '/'); parent.postMessage('cross-default');"
+                        "parent.postMessage('cross-own', '" + other_url + "'); parent.postMessage('cross-named', '" + page_url + "/any/path');"
+                        "window.postMessage('cross-self', '/');</script>");
+        if (req.compare(0, 9, "GET /box ") == 0)
+            return html(listen("box") + "<script>parent.postMessage('box-slash', '/'); parent.postMessage('box-named', '" + page_url + "'); window.postMessage('box-self', '/');</script>");
+        if (req.compare(0, 11, "GET /empty ") == 0) return html("<p>x</p>");
+        if (req.compare(0, 10, "GET /next ") == 0) return html(listen("next"));
+        return html(listen("page") + "<iframe id=s src='/same'></iframe><iframe id=x src='" + other_url + "/cross'></iframe><iframe id=b sandbox='allow-scripts' src='/box'></iframe>"
+                    "<script>const id = i => document.getElementById(i), loaded = f => new Promise(r => f.onload = r), later = () => new Promise(r => setTimeout(r, 100));"
+                    "Promise.all(['s', 'x', 'b'].map(i => loaded(id(i)))).then(async () => {"
+                    "for (const [f, n] of [['s', 'S'], ['x', 'X'], ['b', 'B']]) { const w = id(f).contentWindow; w.postMessage(n + 'star', '*'); w.postMessage(n + 'slash', '/');"
+                    "w.postMessage(n + 'default'); w.postMessage(n + 'options', { targetOrigin: '/' }); w.postMessage(n + 'page', '" + page_url + "'); w.postMessage(n + 'other', '" + other_url + "/p?q'); }"
+                    "for (const bad of ['null', 'x', '/path', '']) try { id('x').contentWindow.postMessage('bad', bad); } catch (e) { console.log('refused ' + bad + ' ' + e.name); }"
+                    "await later(); const x = id('x'), s = id('s');"
+                    // The message is under way while the other frame gets its next document
+                    "s.onload = () => { x.contentWindow.postMessage('old-star', '*'); x.contentWindow.postMessage('old-other', '" + other_url + "'); };"
+                    "const done = loaded(x); s.src = '/empty'; x.src = '/next'; await done; await later();"
+                    "x.contentWindow.postMessage('new', '/'); await later(); console.log('finished'); });</script>");
+    });
+    page_url = srv.url("");
+    other_url = srv.url("", "localhost");
+    Browser b(800, 600, true);
+    if (!b.js_engine().available()) return;
+    CHECK(b.navigate(page_url + "/page"));
+    const std::string got = console_until(b, "\nfinished\n");
+    std::set<std::string> seen;
+    std::istringstream lines(got);
+    for (std::string l; std::getline(lines, l);) if (has(l, " got ") || has(l, "refused ")) seen.insert(l);
+    std::set<std::string> want;
+    for (const char* m : {"same-slash", "same-default"}) want.insert("page got " + std::string(m) + " from " + page_url);
+    for (const char* m : {"Sstar", "Sslash", "Sdefault", "Soptions", "Spage"}) want.insert("same got " + std::string(m) + " from " + page_url);
+    for (const char* m : {"Xstar", "Xother"}) want.insert("cross got " + std::string(m) + " from " + page_url);
+    want.insert("page got cross-named from " + other_url);
+    want.insert("cross got cross-self from " + other_url);
+    want.insert("page got box-named from null");
+    want.insert("box got box-self from null");
+    want.insert("box got Bstar from " + page_url);
+    want.insert("next got new from " + page_url);
+    for (const char* bad : {"null", "x", "/path", ""}) want.insert("refused " + std::string(bad) + " SyntaxError");
+    CHECK(line_in(got, "finished") && seen == want);
+    if (seen != want) for (const std::string& l : seen) if (!want.count(l)) std::printf("unexpected: %s\n", l.c_str());
+    if (seen != want) for (const std::string& l : want) if (!seen.count(l)) std::printf("missing: %s\n", l.c_str());
+}
+
 // Internal functions of the engine have no name that a script could use, in the page, a frame or a worker
 void test_no_internal_names() {
     const std::string names = "const internal = () => [...new Set([...Object.getOwnPropertyNames(globalThis), ...Object.keys(globalThis),"
@@ -2376,6 +2433,7 @@ void run_net_tests() {
     test_frame_keeps_origin();
     test_no_internal_names();
     test_broadcast_channel_origins();
+    test_post_message_origins();
     test_node_identity();
     test_expando_survives_gc();
     test_frame_requests();
