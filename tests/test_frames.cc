@@ -1093,6 +1093,33 @@ void test_frame_leaves_nothing() {
     CHECK(p.expect(p.eval("[ready, x.contentWindow === frames[0], frames.length].join()"), "1,true,1"));
 }
 
+// Also frames that share the runtime of the page are collected, unless a script still has something of them
+void test_shared_frames_are_collected() {
+    for (const char* inner : {"<p>x</p>", "<script>var a = 1; window.kept = document; document.body.expando = window</script>", "<script>window.onmessage = () => {}; document.addEventListener('click', () => {})</script>",
+                              "<script>const c = new MessageChannel(); c.port1.onmessage = () => {}; parent.postMessage(1, '*', [c.port2])</script>", "<iframe srcdoc='<script>var deep = parent.document</script>'></iframe>"})
+        for (const char* use : {"", "f.contentWindow.seen = f", "f.contentDocument.body.append('text')"}) {
+            Framed p("<div id=box></div><script>var refs = [];</script>");
+            p.eval("for (let i = 0; i < 4; i++) box.insertAdjacentHTML('beforeend', " + quoted(Framed::box("f", "", inner)) + "); refs.push(...[...box.children].map(f => new WeakRef(f))); 0");
+            p.settle();
+            p.eval("for (const f of box.children) { " + std::string(use) + "; } 0");
+            CHECK(p.browser.js_engine().runtimes_are_separate() && p.expect(p.eval("refs.filter(r => r.deref()).length"), "4"));
+            p.eval("box.textContent = ''; 0");
+            p.settle();
+            for (int i = 0; i < 2; ++i) CHECK(p.browser.js_engine().runtimes_are_separate());
+            const std::string left = p.eval("refs.filter(r => r.deref()).length");
+            if (left != "0") std::fprintf(stderr, "  %s with %s\n", inner, use);
+            CHECK(p.expect(left, "0"));
+        }
+    Framed p(Framed::box("f", "", "<p id=p>text</p>"));
+    p.eval("var f = document.getElementById('f'), node = f.contentDocument.getElementById('p'), doc = f.contentDocument; doc.expando = 5; f.remove(); f = null; 0");
+    p.settle();
+    CHECK(p.browser.js_engine().runtimes_are_separate());
+    CHECK(p.expect(p.eval("[node.textContent, node.ownerDocument === doc, doc.expando, doc.getElementById('p') === node].join()"), "text,true,5,true"));
+    p.eval("doc = null; 0");
+    CHECK(p.browser.js_engine().runtimes_are_separate());
+    CHECK(p.expect(p.eval("[node.textContent, node.ownerDocument.nodeType, node.ownerDocument.getElementById('p') === node, node.parentNode.localName].join()"), "text,9,true,body"));
+}
+
 // Removed at an awkward moment
 void test_frame_removal_cases() {
     const std::string head = "<div id=box></div><script>var log = [], ports = [], on = null; onmessage = e => { ports.push(...e.ports); if (on) on(e); else log.push(e.data); };"
@@ -1213,6 +1240,7 @@ void run_frame_tests() {
     test_frame_messages();
     test_frame_drag();
     test_frame_leaves_nothing();
+    test_shared_frames_are_collected();
     test_frame_removal_cases();
     test_frame_lifetime();
 }

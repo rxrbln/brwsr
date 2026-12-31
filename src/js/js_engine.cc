@@ -2887,6 +2887,7 @@ JSVal live_list(DomBridge* b, Node* root, LiveList::Kind kind, std::string arg =
 }
 
 bool in_runtime(const DomBridge* b, const Document* doc);
+static JSVal get_or_create_iframe_doc_obj(DomBridge* br, JSRuntime* r, Node* n);
 
 JSVal wrap_node(DomBridge* b, Node* n) {
     if (!b || !n) return JS_NULL;
@@ -2903,6 +2904,8 @@ JSVal wrap_node(DomBridge* b, Node* n) {
         auto dit = b->iframe_doc_wrappers.find(n->id);
         if (dit != b->iframe_doc_wrappers.end() && dit->second)
             return fromPtr(TAG_OBJ, dit->second);
+        if (auto frame = b->iframe_root_to_el.find(n->id); frame != b->iframe_root_to_el.end() && frame->second && frame->second->iframe_doc && frame->second->iframe_doc->root.get() == n)
+            return get_or_create_iframe_doc_obj(b, b->rt, frame->second);
     }
 
     auto it = b->node_wrappers.find(n->id);
@@ -23835,8 +23838,10 @@ void mark_dom_bridge_roots(JSRuntime* rt, void* userdata) {
             rt->markObj(obj);
         }
     }
-    for (const auto& kv : b->iframe_doc_wrappers) {
-        if (kv.second) rt->markObj(kv.second);
+    // Those of removed frames live as long as a script has them; each leads to its window and its <iframe>
+    for (const Document* doc : live_iframe_docs) {
+        const auto it = b->iframe_doc_wrappers.find(doc->root->id);
+        if (it != b->iframe_doc_wrappers.end() && it->second) rt->markObj(it->second);
     }
     for (const auto& kv : b->listeners_by_node) {
         for (const auto& l : kv.second) {
@@ -23875,6 +23880,11 @@ void sweep_dom_bridge_weak_refs(JSRuntime* rt, void* userdata) {
     }
     std::vector<uint32_t> dead_detached_roots;
     std::vector<uint32_t> swept_non_root_nids;
+    std::erase_if(b->iframe_doc_wrappers, [&](const auto& kv) {
+        const bool dead = !kv.second || (!(kv.second->flags & GC_PIN) && !ObjSlabPool::isMarkedBit(kv.second));
+        if (dead) swept_non_root_nids.push_back(kv.first);
+        return dead;
+    });
     for (auto it = b->node_wrappers.begin(); it != b->node_wrappers.end(); ) {
         JSObject* obj = it->second;
         if (!obj || (!(obj->flags & GC_PIN) && !ObjSlabPool::isMarkedBit(obj))) {
