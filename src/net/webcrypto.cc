@@ -267,6 +267,7 @@ bool webcrypto_aes_ctr_crypt(const uint8_t* key, size_t key_len,
                              std::vector<uint8_t>& out) {
     if (!key || (key_len != 16 && key_len != 32) || !counter16) return false;
     if (counter_bits == 0 || counter_bits > 128) return false;
+    if (len > 0 && !in) return false;
     crypto::Aes aes(key, key_len);
     uint8_t ctr[16];
     std::memcpy(ctr, counter16, 16);

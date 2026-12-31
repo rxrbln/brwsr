@@ -160,6 +160,7 @@ public:
 
     bool is_usable() const;
     bool has_capacity() const;
+    bool has_pending_work() const;
     uint32_t max_concurrent_streams() const;
     size_t active_streams() const;
     int64_t last_active_ms() const;

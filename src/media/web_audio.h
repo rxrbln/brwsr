@@ -227,13 +227,16 @@ private:
     const NodeState* find_node(uint32_t id) const;
     uint32_t alloc_node(AudioNodeType type, uint32_t num_inputs, uint32_t num_outputs);
 
-    void pull_node(NodeState& node, uint64_t quantum_id, double block_t0);
+    static constexpr uint32_t kMaxGraphDepth = 256;
+
+    void pull_node(NodeState& node, uint64_t quantum_id, double block_t0, uint32_t depth = 0);
     void gather_input(const NodeState& node, uint32_t input_port, uint64_t quantum_id, double block_t0,
                       uint32_t target_channels, bool discrete_input, std::vector<float>& dst,
-                      uint32_t& out_channels, bool& out_silent);
+                      uint32_t& out_channels, bool& out_silent, uint32_t depth);
     void eval_param_with_mod(const NodeState& node, AudioParamId pid, const WebAudioParam& param,
-                             uint64_t quantum_id, double block_t0, float out[kWebAudioRenderQuantum]);
-    void process_node(NodeState& node, uint64_t quantum_id, double block_t0);
+                             uint64_t quantum_id, double block_t0, float out[kWebAudioRenderQuantum],
+                             uint32_t depth);
+    void process_node(NodeState& node, uint64_t quantum_id, double block_t0, uint32_t depth);
 
     uint32_t _sample_rate = 48000;
     uint32_t _output_channels = 2;

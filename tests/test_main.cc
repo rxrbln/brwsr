@@ -11084,6 +11084,131 @@ void test_stacking_hit_test_and_flex_modal_regressions() {
     }
 }
 
+static void test_crash_oob_uaf_safety_regressions() {
+    using namespace brwsr;
+    // 1. WebGL parameter whitelist, negative drawArrays `first`, pack row-length readPixels,
+    //    and unknown/0x8DAD pixel format handling.
+    {
+        WebGLContext gl(16, 16, true);
+        int iv[4] = {};
+        int cnt = 0;
+        CHECK(!gl.get_int_param(0x86A3u, iv, cnt)); // GL_COMPRESSED_TEXTURE_FORMATS rejected
+        CHECK(gl.get_error() == 0x0500u);            // GL_INVALID_ENUM
+        float fv[4] = {};
+        CHECK(!gl.get_float_param(0x86A3u, fv, cnt));
+        CHECK(gl.get_error() == 0x0500u);
+
+        gl.draw_arrays(0x0004u, -1, 3);
+        CHECK(gl.get_error() == 0x0501u); // GL_INVALID_VALUE
+
+        gl.pixel_store_i(0x0D02u, 1024); // GL_PACK_ROW_LENGTH
+        gl.pixel_store_i(0x0D03u, 64);   // GL_PACK_SKIP_ROWS
+        gl.pixel_store_i(0x0D04u, 64);   // GL_PACK_SKIP_PIXELS
+        std::vector<uint8_t> px;
+        gl.read_pixels(0, 0, 16, 16, px);
+        CHECK(px.size() == 16u * 16u * 4u);
+        CHECK(gl.get_error() == 0u);
+    }
+
+    // 2. CSS color parser deeply nested parentheses must not stack-overflow.
+    {
+        std::string deep = "rgb(calc(";
+        for (int i = 0; i < 400; ++i) deep += "(";
+        deep += "100";
+        for (int i = 0; i < 400; ++i) deep += ")";
+        deep += ") 0 0)";
+        Color c{};
+        CHECK(!parse_css_color(deep, c));
+    }
+
+    // 3. CSS Grid auto-placement overflow (col + span > ncols) & huge INT_MAX grid-row clamp.
+    {
+        Browser b(400, 300, true);
+        CHECK(b.load_html(
+            "<!doctype html><html><body style='margin:0'>"
+            "<div style='display:grid;grid-template-columns:50px 50px'>"
+            "  <div style='grid-column:2 / span 2;height:20px'>A</div>"
+            "  <div id='auto' style='height:20px'>B</div>"
+            "</div>"
+            "<div style='display:grid;grid-template-columns:50px'>"
+            "  <div id='huge' style='grid-row:2147483647 / span 2147483647;height:10px'>C</div>"
+            "</div>"
+            "</body></html>",
+            Url::parse("https://example.test/")));
+        b.update();
+        CHECK(b.layout_root() != nullptr);
+        CHECK(b.layout_root()->find_box(b.document()->get_element_by_id("auto")) != nullptr);
+        CHECK(b.layout_root()->find_box(b.document()->get_element_by_id("huge")) != nullptr);
+    }
+
+    // 4. WebCrypto AES-CTR null input guard when len > 0.
+    {
+        const uint8_t key[16] = {};
+        const uint8_t ctr[16] = {};
+        std::vector<uint8_t> out;
+        CHECK(!webcrypto_aes_ctr_crypt(key, sizeof(key), ctr, 64, nullptr, 16, out));
+        CHECK(webcrypto_aes_ctr_crypt(key, sizeof(key), ctr, 64, nullptr, 0, out));
+    }
+
+    // 5. JS DOM & WebAudio/Canvas/Worker/ResizeObserver UAF & OOB regressions:
+    //    - classList.forEach mutating className mid-iteration (dangling string_view UAF)
+    //    - sparse JSArray in Canvas2D setLineDash (direct arr->data OOB)
+    //    - detached ArrayBuffer in WebAudio copyToChannel / AnalyserNode
+    //    - ResizeObserver removing its observed element during Browser::update()
+    //    - Worker throwing Symbol() (previously unguarded toString -> exit(1))
+    {
+        Browser b(640, 480, true);
+        CHECK(b.load_html(
+            "<!doctype html><html><body>"
+            "<div id='t' class='alpha beta gamma'>hi</div>"
+            "<div id='obs' style='width:100px;height:40px'>obs</div>"
+            "<canvas id='c' width='16' height='16'></canvas>"
+            "<script>"
+            "window.__safety = { cl: 0, dash: false, ro: false, wa: false };"
+            "var el = document.getElementById('t');"
+            "el.classList.forEach(function(tok) {"
+            "  window.__safety.cl++;"
+            "  el.className = 'x'.repeat(4096);"
+            "});"
+            "var ctx = document.getElementById('c').getContext('2d');"
+            "var sparse = []; sparse[50000] = 2;"
+            "ctx.setLineDash(sparse);"
+            "window.__safety.dash = true;"
+            "try {"
+            "  var ac = new OfflineAudioContext(1, 128, 44100);"
+            "  var buf = ac.createBuffer(1, 128, 44100);"
+            "  var ab = new ArrayBuffer(128 * 4);"
+            "  var f32 = new Float32Array(ab);"
+            "  if (typeof structuredClone === 'function') {"
+            "    try { structuredClone(ab, { transfer: [ab] }); } catch (e) {}"
+            "  }"
+            "  try { buf.copyToChannel(f32, 0); } catch (e) {}"
+            "  var an = ac.createAnalyser();"
+            "  try { an.getFloatFrequencyData(f32); } catch (e) {}"
+            "  window.__safety.wa = true;"
+            "} catch (e) { window.__safety.wa = true; }"
+            "var obsEl = document.getElementById('obs');"
+            "var ro = new ResizeObserver(function() {"
+            "  if (obsEl.parentNode) obsEl.parentNode.removeChild(obsEl);"
+            "  window.__safety.ro = true;"
+            "});"
+            "ro.observe(obsEl);"
+            "var w = new Worker('data:application/javascript,throw Symbol(\"boom\");');"
+            "w.onerror = function() { window.__safety.werr = true; };"
+            "</script></body></html>",
+            Url::parse("https://example.test/")));
+        b.update();
+        b.tick_frame(false, 0.05f);
+        b.update();
+        std::string res;
+        CHECK(b.js_engine().eval("JSON.stringify(window.__safety)", &res));
+        CHECK(res.find("\"cl\":3") != std::string::npos);
+        CHECK(res.find("\"dash\":true") != std::string::npos);
+        CHECK(res.find("\"wa\":true") != std::string::npos);
+        CHECK(res.find("\"ro\":true") != std::string::npos);
+    }
+}
+
 int main(int argc, char** argv) {
 #ifdef _WIN32
     prime_windows_rivr_tls();
@@ -11167,6 +11292,7 @@ int main(int argc, char** argv) {
     test_golem_iframe_location_and_click();
     test_web_audio_dsp_and_mse_streaming();
     test_stacking_hit_test_and_flex_modal_regressions();
+    test_crash_oob_uaf_safety_regressions();
 
     std::printf("brwsr tests: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

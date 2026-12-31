@@ -1610,10 +1610,16 @@ struct LayoutCtx {
             }
         }
 
+        static constexpr int kMaxGridLine = 10000;
+
+        static int clamp_grid_line(int64_t v) {
+            return static_cast<int>(std::clamp<int64_t>(v, 1, kMaxGridLine));
+        }
+
         int resolve_line(const GridLine& gl, bool is_end) const {
             if (gl.name.empty()) {
-                if (gl.line > 0) return gl.line;
-                if (gl.line < 0) return std::max(1, explicit_tracks + 2 + gl.line);
+                if (gl.line > 0) return clamp_grid_line(gl.line);
+                if (gl.line < 0) return clamp_grid_line(static_cast<int64_t>(explicit_tracks) + 2 + static_cast<int64_t>(gl.line));
                 return 0;
             }
             std::vector<int> matches;
@@ -1629,35 +1635,40 @@ struct LayoutCtx {
             if (gl.line > 0) {
                 const size_t idx = static_cast<size_t>(gl.line - 1);
                 if (idx < matches.size()) return matches[idx];
-                return (explicit_tracks + 1) + (gl.line - static_cast<int>(matches.size()));
+                return clamp_grid_line(static_cast<int64_t>(explicit_tracks) + 1 +
+                                       (static_cast<int64_t>(gl.line) - static_cast<int64_t>(matches.size())));
             }
-            const size_t k = static_cast<size_t>(-gl.line);
-            if (k <= matches.size()) return matches[matches.size() - k];
+            const uint64_t k = static_cast<uint64_t>(-static_cast<int64_t>(gl.line));
+            if (k <= matches.size()) return matches[matches.size() - static_cast<size_t>(k)];
             return 1;
         }
 
         int span_forward(int start_line, int count, std::string_view name) const {
-            count = std::max(1, count);
-            if (name.empty()) return start_line + count;
-            int found = 0;
-            const int max_line = explicit_tracks + 1;
-            for (int l = start_line + 1; l <= max_line; ++l) {
+            const int64_t cnt = std::clamp<int64_t>(count, 1, kMaxGridLine);
+            const int64_t start64 = std::clamp<int64_t>(start_line, 1, kMaxGridLine);
+            if (name.empty()) return clamp_grid_line(start64 + cnt);
+            int64_t found = 0;
+            const int max_line = std::min(explicit_tracks + 1, kMaxGridLine);
+            for (int l = static_cast<int>(start64) + 1; l <= max_line; ++l) {
                 if (line_has_name(l, name)) {
                     ++found;
-                    if (found == count) return l;
+                    if (found == cnt) return l;
                 }
             }
-            return std::max(start_line, max_line) + (count - found);
+            return clamp_grid_line(std::max<int64_t>(start64, max_line) + (cnt - found));
         }
 
         int span_backward(int end_line, int count, std::string_view name) const {
-            count = std::max(1, count);
-            if (name.empty()) return end_line - count;
-            int found = 0;
-            for (int l = end_line - 1; l >= 1; --l) {
+            const int64_t cnt = std::clamp<int64_t>(count, 1, kMaxGridLine);
+            const int64_t end64 = std::clamp<int64_t>(end_line, 1, kMaxGridLine);
+            if (name.empty()) {
+                return static_cast<int>(std::clamp<int64_t>(end64 - cnt, -kMaxGridLine, kMaxGridLine));
+            }
+            int64_t found = 0;
+            for (int l = static_cast<int>(end64) - 1; l >= 1; --l) {
                 if (line_has_name(l, name)) {
                     ++found;
-                    if (found == count) return l;
+                    if (found == cnt) return l;
                 }
             }
             return 1;
@@ -2982,7 +2993,7 @@ struct LayoutCtx {
                 resolve_grid_axis(cst.grid_col_start, cst.grid_col_end, base_col_axis, cs, csp);
                 if (cs > 0 && cs <= 24) {
                     explicit_col_max = std::max(explicit_col_max,
-                        static_cast<size_t>(cs + std::max(1, csp) - 1));
+                        static_cast<size_t>(cs + std::clamp(csp, 1, 24) - 1));
                 } else if (cs == 0 && csp > 1 && base_explicit_cols == 0 && csp <= 24) {
                     explicit_col_max = std::max(explicit_col_max, static_cast<size_t>(csp));
                 }
@@ -3011,10 +3022,16 @@ struct LayoutCtx {
             std::vector<PendingOof> pending_abs;
             std::vector<PendingOof> pending_fixed;
         };
+        constexpr size_t kMaxGridRows = 10000;
+        constexpr size_t kMaxGridOccCells = 4u * 1024u * 1024u;
+        const size_t max_grid_rows = std::min<size_t>(kMaxGridRows,
+            std::max<size_t>(1u, kMaxGridOccCells / std::max<size_t>(1u, ncols)));
+
         std::vector<Placed> placed(items.size());
         std::vector<uint8_t> occ;
         size_t occ_rows = 0;
         auto ensure_rows = [&](size_t r) {
+            if (r >= max_grid_rows) r = max_grid_rows - 1;
             if (r >= occ_rows) {
                 occ_rows = r + 1;
                 occ.resize(occ_rows * ncols, 0u);
@@ -3022,8 +3039,8 @@ struct LayoutCtx {
         };
         auto fits = [&](size_t r, size_t c, size_t rs, size_t cs) -> bool {
             if (c + cs > ncols) return false;
-            for (size_t rr = r; rr < r + rs; ++rr) {
-                if (rr >= occ_rows) continue;
+            const size_t end_r = std::min(occ_rows, r + rs);
+            for (size_t rr = r; rr < end_r; ++rr) {
                 const uint8_t* row_ptr = occ.data() + rr * ncols;
                 for (size_t cc = c; cc < c + cs; ++cc)
                     if (row_ptr[cc]) return false;
@@ -3031,8 +3048,10 @@ struct LayoutCtx {
             return true;
         };
         auto mark = [&](size_t r, size_t c, size_t rs, size_t cs) {
-            ensure_rows(r + rs - 1);
-            for (size_t rr = r; rr < r + rs; ++rr) {
+            if (r >= max_grid_rows || rs == 0) return;
+            const size_t end_r = std::min(max_grid_rows, r + rs);
+            ensure_rows(end_r - 1);
+            for (size_t rr = r; rr < end_r; ++rr) {
                 uint8_t* row_ptr = occ.data() + rr * ncols;
                 for (size_t cc = c; cc < c + cs && cc < ncols; ++cc)
                     row_ptr[cc] = 1u;
@@ -3046,7 +3065,8 @@ struct LayoutCtx {
             int r_start = 0, r_span = 1, c_start = 0, c_span = 1;
             resolve_grid_axis(cst.grid_row_start, cst.grid_row_end, row_axis, r_start, r_span);
             resolve_grid_axis(cst.grid_col_start, cst.grid_col_end, col_axis, c_start, c_span);
-            specs[idx] = {r_start, std::max(1, r_span), c_start, std::max(1, c_span)};
+            specs[idx] = {r_start, std::clamp(r_span, 1, static_cast<int>(max_grid_rows)),
+                          c_start, std::max(1, c_span)};
         }
 
         size_t max_row = 0;
@@ -3054,10 +3074,10 @@ struct LayoutCtx {
         for (size_t idx = 0; idx < items.size(); ++idx) {
             const auto& sp = specs[idx];
             if (sp.r_start > 0 && sp.c_start > 0) {
-                size_t row = static_cast<size_t>(sp.r_start - 1);
+                size_t row = std::min(static_cast<size_t>(sp.r_start - 1), max_grid_rows - 1);
                 size_t col = std::min(static_cast<size_t>(sp.c_start - 1), ncols - 1);
                 size_t span = std::clamp(static_cast<size_t>(sp.c_span), size_t{1}, ncols - col);
-                size_t rspan = static_cast<size_t>(sp.r_span);
+                size_t rspan = std::clamp(static_cast<size_t>(sp.r_span), size_t{1}, max_grid_rows - row);
                 placed[idx] = {items[idx], col, span, row, rspan, nullptr, false, {}, {}, {}};
                 mark(row, col, rspan, span);
                 max_row = std::max(max_row, row + rspan - 1);
@@ -3067,9 +3087,9 @@ struct LayoutCtx {
         for (size_t idx = 0; idx < items.size(); ++idx) {
             const auto& sp = specs[idx];
             if (sp.r_start > 0 && sp.c_start == 0) {
-                size_t row = static_cast<size_t>(sp.r_start - 1);
+                size_t row = std::min(static_cast<size_t>(sp.r_start - 1), max_grid_rows - 1);
                 size_t span = std::clamp(static_cast<size_t>(sp.c_span), size_t{1}, ncols);
-                size_t rspan = static_cast<size_t>(sp.r_span);
+                size_t rspan = std::clamp(static_cast<size_t>(sp.r_span), size_t{1}, max_grid_rows - row);
                 size_t col = 0;
                 while (col + span <= ncols && !fits(row, col, rspan, span)) ++col;
                 if (col + span > ncols) col = 0;
@@ -3083,32 +3103,37 @@ struct LayoutCtx {
         for (size_t idx = 0; idx < items.size(); ++idx) {
             const auto& sp = specs[idx];
             if (sp.r_start > 0) continue;
-            size_t rspan = static_cast<size_t>(sp.r_span);
+            size_t rspan = std::clamp(static_cast<size_t>(sp.r_span), size_t{1}, max_grid_rows);
             if (sp.c_start > 0) {
                 size_t col = std::min(static_cast<size_t>(sp.c_start - 1), ncols - 1);
                 size_t span = std::clamp(static_cast<size_t>(sp.c_span), size_t{1}, ncols - col);
                 size_t row = (col < cur_col) ? (cur_row + 1) : cur_row;
-                while (!fits(row, col, rspan, span)) ++row;
+                while (row + 1 < max_grid_rows && !fits(row, col, rspan, span)) ++row;
+                if (row >= max_grid_rows) row = max_grid_rows - 1;
+                rspan = std::clamp(rspan, size_t{1}, max_grid_rows - row);
                 placed[idx] = {items[idx], col, span, row, rspan, nullptr, false, {}, {}, {}};
                 mark(row, col, rspan, span);
                 max_row = std::max(max_row, row + rspan - 1);
                 cur_row = row;
                 cur_col = col + span;
-                if (cur_col >= ncols) { cur_col = 0; ++cur_row; }
+                if (cur_col >= ncols) { cur_col = 0; if (cur_row + 1 < max_grid_rows) ++cur_row; }
             } else {
                 size_t span = std::clamp(static_cast<size_t>(sp.c_span), size_t{1}, ncols);
                 size_t row = cur_row, col = cur_col;
                 for (int guard = 0; guard < 10000; ++guard) {
                     if (col + span > ncols) { col = 0; ++row; }
-                    if (fits(row, col, rspan, span)) break;
+                    if (row + 1 >= max_grid_rows || fits(row, col, rspan, span)) break;
                     ++col;
                 }
+                if (col + span > ncols) { col = 0; ++row; }
+                if (row >= max_grid_rows) row = max_grid_rows - 1;
+                rspan = std::clamp(rspan, size_t{1}, max_grid_rows - row);
                 placed[idx] = {items[idx], col, span, row, rspan, nullptr, false, {}, {}, {}};
                 mark(row, col, rspan, span);
                 max_row = std::max(max_row, row + rspan - 1);
                 cur_row = row;
                 cur_col = col + span;
-                if (cur_col >= ncols) { cur_col = 0; ++cur_row; }
+                if (cur_col >= ncols) { cur_col = 0; if (cur_row + 1 < max_grid_rows) ++cur_row; }
             }
         }
 
@@ -3301,7 +3326,13 @@ struct LayoutCtx {
             }
         }
 
-        size_t nrows = placed.empty() ? 0 : (max_row + 1);
+        size_t nrows = placed.empty() ? 0 : std::min(max_row + 1, max_grid_rows);
+        if (nrows > 0) {
+            for (auto& pl : placed) {
+                if (pl.row >= nrows) pl.row = nrows - 1;
+                if (pl.row + pl.row_span > nrows) pl.row_span = nrows - pl.row;
+            }
+        }
         std::vector<float> row_h(nrows, 0.0f);
         std::vector<bool> row_explicit_fixed(nrows, false);
         if (sg_rows) {

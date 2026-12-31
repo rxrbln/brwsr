@@ -10,14 +10,34 @@
 
 #include <algorithm>
 #include <atomic>
+#include <mutex>
+#include <thread>
 #include <unistd.h>
 
 namespace brwsr {
 
 namespace {
+std::mutex  g_clipboard_mu;
+std::string g_fallback_clipboard;
 #ifdef BRWSR_HAS_SDL2
 std::atomic<uint32_t> g_wake_event_type{0};
 std::atomic<bool>     g_wake_pending{false};
+bool                  g_has_sdl_main_thread = false;
+std::thread::id       g_sdl_main_thread;
+bool                  g_clipboard_pending_sdl_sync = false;
+
+void flush_pending_clipboard_to_sdl_on_main_thread() {
+    std::string to_set;
+    {
+        std::lock_guard<std::mutex> lk(g_clipboard_mu);
+        if (!g_clipboard_pending_sdl_sync) return;
+        to_set = g_fallback_clipboard;
+        g_clipboard_pending_sdl_sync = false;
+    }
+    if (SDL_WasInit(SDL_INIT_VIDEO)) {
+        SDL_SetClipboardText(to_set.c_str());
+    }
+}
 #endif
 } // namespace
 
@@ -89,6 +109,11 @@ bool PlatformWindow::create(const std::string& title, int width, int height, boo
         }
     }
     g_wake_pending.store(false, std::memory_order_release);
+    {
+        std::lock_guard<std::mutex> lk(g_clipboard_mu);
+        g_sdl_main_thread = std::this_thread::get_id();
+        g_has_sdl_main_thread = true;
+    }
     SDL_StartTextInput();
     return true;
 #else
@@ -99,6 +124,11 @@ bool PlatformWindow::create(const std::string& title, int width, int height, boo
 
 void PlatformWindow::destroy() {
 #ifdef BRWSR_HAS_SDL2
+    {
+        std::lock_guard<std::mutex> lk(g_clipboard_mu);
+        g_has_sdl_main_thread = false;
+        g_clipboard_pending_sdl_sync = false;
+    }
     g_wake_event_type.store(0, std::memory_order_release);
     g_wake_pending.store(false, std::memory_order_release);
     if (_impl->tex) { SDL_DestroyTexture(_impl->tex); _impl->tex = nullptr; }
@@ -315,6 +345,18 @@ void translate_sdl_event(const SDL_Event& ev, int& win_w, int& win_h, std::vecto
         out.push_back(ie);
         break;
     }
+    case SDL_CLIPBOARDUPDATE: {
+        std::string cur;
+        if (SDL_HasClipboardText()) {
+            if (char* s = SDL_GetClipboardText()) {
+                cur.assign(s);
+                SDL_free(s);
+            }
+        }
+        std::lock_guard<std::mutex> lk(g_clipboard_mu);
+        if (!g_clipboard_pending_sdl_sync) g_fallback_clipboard = std::move(cur);
+        break;
+    }
     default: break;
     }
 }
@@ -323,6 +365,7 @@ void translate_sdl_event(const SDL_Event& ev, int& win_w, int& win_h, std::vecto
 
 void PlatformWindow::poll_events(std::vector<InputEvent>& out) {
 #ifdef BRWSR_HAS_SDL2
+    flush_pending_clipboard_to_sdl_on_main_thread();
     SDL_Event ev;
     while (SDL_PollEvent(&ev)) {
         translate_sdl_event(ev, _impl->w, _impl->h, out);
@@ -334,6 +377,7 @@ void PlatformWindow::poll_events(std::vector<InputEvent>& out) {
 
 void PlatformWindow::wait_events(std::vector<InputEvent>& out, int timeout_ms) {
 #ifdef BRWSR_HAS_SDL2
+    flush_pending_clipboard_to_sdl_on_main_thread();
     SDL_Event ev;
     if (SDL_PollEvent(&ev)) {
         translate_sdl_event(ev, _impl->w, _impl->h, out);
@@ -348,6 +392,7 @@ void PlatformWindow::wait_events(std::vector<InputEvent>& out, int timeout_ms) {
             translate_sdl_event(ev, _impl->w, _impl->h, out);
         }
     }
+    flush_pending_clipboard_to_sdl_on_main_thread();
 #else
     (void)out;
     if (timeout_ms > 0) sleep_ms(std::min(timeout_ms, 16));
@@ -401,30 +446,74 @@ void PlatformWindow::sleep_ms(int ms) {
 #endif
 }
 
-namespace {
-std::string g_fallback_clipboard;
-}
-
 std::string PlatformWindow::get_clipboard_text() {
 #ifdef BRWSR_HAS_SDL2
+    bool on_main = false;
+    bool has_pending = false;
+    std::string pending_sync;
+    {
+        std::lock_guard<std::mutex> lk(g_clipboard_mu);
+        on_main = g_has_sdl_main_thread && (std::this_thread::get_id() == g_sdl_main_thread);
+        if (!on_main) {
+            return g_fallback_clipboard;
+        }
+        if (g_clipboard_pending_sdl_sync) {
+            pending_sync = g_fallback_clipboard;
+            g_clipboard_pending_sdl_sync = false;
+            has_pending = true;
+        }
+    }
     if (SDL_WasInit(SDL_INIT_VIDEO)) {
+        if (has_pending) {
+            SDL_SetClipboardText(pending_sync.c_str());
+        }
         // An empty system clipboard must not paste a previous copy.
-        if (!SDL_HasClipboardText()) return {};
+        if (!SDL_HasClipboardText()) {
+            std::lock_guard<std::mutex> lk(g_clipboard_mu);
+            if (!g_clipboard_pending_sdl_sync) g_fallback_clipboard.clear();
+            return {};
+        }
         char* s = SDL_GetClipboardText();
         if (s) {
             std::string out(s);
             SDL_free(s);
+            std::lock_guard<std::mutex> lk(g_clipboard_mu);
+            if (!g_clipboard_pending_sdl_sync) g_fallback_clipboard = out;
             return out;
         }
     }
 #endif
+    std::lock_guard<std::mutex> lk(g_clipboard_mu);
     return g_fallback_clipboard;
 }
 
 void PlatformWindow::set_clipboard_text(std::string_view text) {
-    g_fallback_clipboard.assign(text.data(), text.size());
 #ifdef BRWSR_HAS_SDL2
-    if (SDL_WasInit(SDL_INIT_VIDEO)) SDL_SetClipboardText(g_fallback_clipboard.c_str());
+    bool call_sdl = false;
+    bool need_wake = false;
+    std::string copy;
+    {
+        std::lock_guard<std::mutex> lk(g_clipboard_mu);
+        g_fallback_clipboard.assign(text.data(), text.size());
+        if (g_has_sdl_main_thread) {
+            if (std::this_thread::get_id() == g_sdl_main_thread) {
+                g_clipboard_pending_sdl_sync = false;
+                call_sdl = true;
+                copy = g_fallback_clipboard;
+            } else {
+                g_clipboard_pending_sdl_sync = true;
+                need_wake = true;
+            }
+        }
+    }
+    if (call_sdl && SDL_WasInit(SDL_INIT_VIDEO)) {
+        SDL_SetClipboardText(copy.c_str());
+    } else if (need_wake) {
+        wake_event_loop();
+    }
+#else
+    std::lock_guard<std::mutex> lk(g_clipboard_mu);
+    g_fallback_clipboard.assign(text.data(), text.size());
 #endif
 }
 

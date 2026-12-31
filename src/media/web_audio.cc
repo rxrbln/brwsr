@@ -178,12 +178,16 @@ bool decode_web_audio_data(const uint8_t* data, size_t len, WebAudioBuffer& out)
     if (!decode_audio_bytes(data, len, rate, ch, pcm) || pcm.empty() || rate == 0 || ch == 0) {
         return false;
     }
-    const uint32_t frames = static_cast<uint32_t>(pcm.size() / ch);
-    if (frames == 0) return false;
+    const size_t raw_frames = pcm.size() / ch;
+    if (raw_frames == 0) return false;
+    const uint32_t frames = static_cast<uint32_t>(std::min<size_t>(raw_frames, std::numeric_limits<uint32_t>::max()));
     out.allocate(ch, frames, rate);
-    for (uint32_t c = 0; c < out.channels; ++c) {
+    const uint32_t copy_ch = std::min(out.channels, ch);
+    const uint32_t copy_frames = std::min(out.length, frames);
+    for (uint32_t c = 0; c < copy_ch; ++c) {
         float* dst = out.channel(c);
-        for (uint32_t i = 0; i < frames; ++i) {
+        if (!dst) continue;
+        for (uint32_t i = 0; i < copy_frames; ++i) {
             dst[i] = pcm[static_cast<size_t>(i) * ch + c];
         }
     }
@@ -944,22 +948,35 @@ float WebAudioContext::get_compressor_reduction(uint32_t node_id) const {
 // Graph Pull & Node DSP Processing
 // ============================================================================
 
-void WebAudioContext::pull_node(NodeState& node, uint64_t quantum_id, double block_t0) {
+void WebAudioContext::pull_node(NodeState& node, uint64_t quantum_id, double block_t0, uint32_t depth) {
     if (node.rendered_quantum == quantum_id) return;
+    if (depth >= kMaxGraphDepth) {
+        for (uint32_t p = 0; p < node.num_outputs; ++p) {
+            node.zero_port(p, node.port_channels[p] ? node.port_channels[p] : 1u);
+        }
+        return;
+    }
     if (node.visiting) {
         // Cycle detected: DelayNode naturally serves its previously written delayed output;
         // any other cycle breaks cleanly with its existing/silent output buffer.
         return;
     }
     node.visiting = true;
-    process_node(node, quantum_id, block_t0);
+    process_node(node, quantum_id, block_t0, depth);
     node.visiting = false;
     node.rendered_quantum = quantum_id;
 }
 
 void WebAudioContext::gather_input(const NodeState& node, uint32_t input_port, uint64_t quantum_id,
                                    double block_t0, uint32_t target_channels, bool discrete_input,
-                                   std::vector<float>& dst, uint32_t& out_channels, bool& out_silent) {
+                                   std::vector<float>& dst, uint32_t& out_channels, bool& out_silent,
+                                   uint32_t depth) {
+    if (depth >= kMaxGraphDepth) {
+        out_channels = std::clamp<uint32_t>(target_channels ? target_channels : 1u, 1u, kWebAudioMaxChannels);
+        dst.assign(static_cast<size_t>(out_channels) * kWebAudioRenderQuantum, 0.0f);
+        out_silent = true;
+        return;
+    }
     // First pull all upstream sources connected to (node.id, input_port) and determine channel count
     uint32_t max_in_ch = target_channels;
     bool any_conn = false;
@@ -969,7 +986,7 @@ void WebAudioContext::gather_input(const NodeState& node, uint32_t input_port, u
         if (c.dst_id != node.id || c.dst_input != input_port) continue;
         NodeState* src = find_node(c.src_id);
         if (!src || c.src_output >= src->num_outputs) continue;
-        pull_node(*src, quantum_id, block_t0);
+        pull_node(*src, quantum_id, block_t0, depth + 1u);
         any_conn = true;
         if (!src->port_silent[c.src_output]) {
             any_non_silent = true;
@@ -1033,16 +1050,17 @@ void WebAudioContext::gather_input(const NodeState& node, uint32_t input_port, u
 
 void WebAudioContext::eval_param_with_mod(const NodeState& node, AudioParamId pid, const WebAudioParam& param,
                                           uint64_t quantum_id, double block_t0,
-                                          float out[kWebAudioRenderQuantum]) {
+                                          float out[kWebAudioRenderQuantum], uint32_t depth) {
     const double inv_sr = 1.0 / static_cast<double>(_sample_rate);
     param.evaluate_block(block_t0, inv_sr, out);
+    if (depth >= kMaxGraphDepth) return;
 
     // Sum any audio-rate node outputs connected directly to this AudioParam
     for (const auto& pc : _param_conns) {
         if (pc.dst_id != node.id || pc.param_id != pid) continue;
         NodeState* src = find_node(pc.src_id);
         if (!src || pc.src_output >= src->num_outputs) continue;
-        pull_node(*src, quantum_id, block_t0);
+        pull_node(*src, quantum_id, block_t0, depth + 1u);
         if (src->port_silent[pc.src_output]) continue;
         const uint32_t sch = src->port_channels[pc.src_output];
         const float* sdata = src->port_out[pc.src_output].data();
@@ -1061,7 +1079,13 @@ void WebAudioContext::eval_param_with_mod(const NodeState& node, AudioParamId pi
     }
 }
 
-void WebAudioContext::process_node(NodeState& node, uint64_t quantum_id, double block_t0) {
+void WebAudioContext::process_node(NodeState& node, uint64_t quantum_id, double block_t0, uint32_t depth) {
+    if (depth >= kMaxGraphDepth) {
+        for (uint32_t p = 0; p < node.num_outputs; ++p) {
+            node.zero_port(p, node.port_channels[p] ? node.port_channels[p] : 1u);
+        }
+        return;
+    }
     const double sr = static_cast<double>(_sample_rate);
     const double inv_sr = 1.0 / sr;
 
@@ -1069,7 +1093,7 @@ void WebAudioContext::process_node(NodeState& node, uint64_t quantum_id, double 
     case AudioNodeType::Destination: {
         uint32_t ch = _output_channels;
         bool silent = true;
-        gather_input(node, 0, quantum_id, block_t0, _output_channels, false, node.in_scratch, ch, silent);
+        gather_input(node, 0, quantum_id, block_t0, _output_channels, false, node.in_scratch, ch, silent, depth);
         node.ensure_port(0, _output_channels);
         if (silent) {
             node.zero_port(0, _output_channels);
@@ -1083,13 +1107,13 @@ void WebAudioContext::process_node(NodeState& node, uint64_t quantum_id, double 
     case AudioNodeType::Gain: {
         uint32_t ch = 0;
         bool silent = true;
-        gather_input(node, 0, quantum_id, block_t0, 0, false, node.in_scratch, ch, silent);
+        gather_input(node, 0, quantum_id, block_t0, 0, false, node.in_scratch, ch, silent, depth);
         if (silent) {
             node.zero_port(0, ch);
             break;
         }
         float g[kWebAudioRenderQuantum];
-        eval_param_with_mod(node, AudioParamId::Gain, node.gain, quantum_id, block_t0, g);
+        eval_param_with_mod(node, AudioParamId::Gain, node.gain, quantum_id, block_t0, g, depth);
         node.ensure_port(0, ch);
         float* out = node.port_out[0].data();
         const float* in = node.in_scratch.data();
@@ -1115,8 +1139,8 @@ void WebAudioContext::process_node(NodeState& node, uint64_t quantum_id, double 
         }
         float freq[kWebAudioRenderQuantum];
         float detune[kWebAudioRenderQuantum];
-        eval_param_with_mod(node, AudioParamId::Frequency, node.frequency, quantum_id, block_t0, freq);
-        eval_param_with_mod(node, AudioParamId::Detune, node.detune, quantum_id, block_t0, detune);
+        eval_param_with_mod(node, AudioParamId::Frequency, node.frequency, quantum_id, block_t0, freq, depth);
+        eval_param_with_mod(node, AudioParamId::Detune, node.detune, quantum_id, block_t0, detune, depth);
 
         node.ensure_port(0, 1u);
         float* out = node.port_out[0].data();
@@ -1181,20 +1205,24 @@ void WebAudioContext::process_node(NodeState& node, uint64_t quantum_id, double 
             break;
         }
         if (!node.buf_pos_initialized) {
-            node.buf_play_pos = std::clamp(node.buf_offset_sec * buf_sr, 0.0, buf_len);
+            const double init_pos = node.buf_offset_sec * buf_sr;
+            node.buf_play_pos = std::isfinite(init_pos) ? std::clamp(init_pos, 0.0, buf_len) : 0.0;
             node.buf_pos_initialized = true;
         }
 
-        double loop_s = std::clamp(node.buf_loop_start * buf_sr, 0.0, buf_len);
-        double loop_e = (node.buf_loop_end > node.buf_loop_start && node.buf_loop_end > 0.0)
-            ? std::clamp(node.buf_loop_end * buf_sr, loop_s, buf_len)
+        const double raw_loop_s = node.buf_loop_start * buf_sr;
+        const double raw_loop_e = node.buf_loop_end * buf_sr;
+        double loop_s = std::isfinite(raw_loop_s) ? std::clamp(raw_loop_s, 0.0, buf_len) : 0.0;
+        double loop_e = (std::isfinite(raw_loop_e) && node.buf_loop_end > node.buf_loop_start && node.buf_loop_end > 0.0)
+            ? std::clamp(raw_loop_e, loop_s, buf_len)
             : buf_len;
-        const bool can_loop = node.buf_loop && (loop_e > loop_s + 1.0e-6);
+        const double loop_span = loop_e - loop_s;
+        const bool can_loop = node.buf_loop && std::isfinite(loop_span) && (loop_span > 1.0e-6);
 
         float rate[kWebAudioRenderQuantum];
         float detune[kWebAudioRenderQuantum];
-        eval_param_with_mod(node, AudioParamId::PlaybackRate, node.playback_rate, quantum_id, block_t0, rate);
-        eval_param_with_mod(node, AudioParamId::Detune, node.detune, quantum_id, block_t0, detune);
+        eval_param_with_mod(node, AudioParamId::PlaybackRate, node.playback_rate, quantum_id, block_t0, rate, depth);
+        eval_param_with_mod(node, AudioParamId::Detune, node.detune, quantum_id, block_t0, detune, depth);
 
         node.ensure_port(0, ch);
         float* out = node.port_out[0].data();
@@ -1205,9 +1233,22 @@ void WebAudioContext::process_node(NodeState& node, uint64_t quantum_id, double 
         for (uint32_t i = 0; i < kWebAudioRenderQuantum; ++i) {
             const double t = block_t0 + static_cast<double>(i) * inv_sr;
             if (t < node.source_start_time || t >= node.source_stop_time) continue;
+            if (!std::isfinite(node.buf_play_pos)) {
+                if (!node.source_ended) {
+                    node.source_ended = true;
+                    _ended_queue.push_back(node.id);
+                }
+                break;
+            }
             if (can_loop) {
-                while (node.buf_play_pos >= loop_e) node.buf_play_pos -= (loop_e - loop_s);
-                while (node.buf_play_pos < loop_s) node.buf_play_pos += (loop_e - loop_s);
+                if (node.buf_play_pos >= loop_e || node.buf_play_pos < loop_s) {
+                    double rel = std::fmod(node.buf_play_pos - loop_s, loop_span);
+                    if (rel < 0.0) rel += loop_span;
+                    node.buf_play_pos = loop_s + rel;
+                    if (!std::isfinite(node.buf_play_pos) || node.buf_play_pos < loop_s || node.buf_play_pos >= loop_e) {
+                        node.buf_play_pos = loop_s;
+                    }
+                }
             } else if (node.buf_play_pos < 0.0 || node.buf_play_pos >= buf_len) {
                 if (!node.source_ended) {
                     node.source_ended = true;
@@ -1216,20 +1257,28 @@ void WebAudioContext::process_node(NodeState& node, uint64_t quantum_id, double 
                 break;
             }
             any_active = true;
-            const uint32_t i0 = std::min<uint32_t>(buf.length - 1u, static_cast<uint32_t>(node.buf_play_pos));
+            const double pos_clamped = std::clamp(node.buf_play_pos, 0.0, buf_len - 1.0);
+            const uint32_t i0 = std::min<uint32_t>(buf.length - 1u, static_cast<uint32_t>(pos_clamped));
             uint32_t i1 = i0 + 1u;
             if (can_loop && static_cast<double>(i1) >= loop_e) {
                 i1 = std::min<uint32_t>(buf.length - 1u, static_cast<uint32_t>(loop_s));
             } else if (i1 >= buf.length) {
                 i1 = buf.length - 1u;
             }
-            const float frac = static_cast<float>(node.buf_play_pos - static_cast<double>(i0));
+            const float frac = static_cast<float>(std::clamp(node.buf_play_pos - static_cast<double>(i0), 0.0, 1.0));
             for (uint32_t c = 0; c < ch; ++c) {
                 const float* src = buf.channel_data[c].data();
                 out[static_cast<size_t>(c) * kWebAudioRenderQuantum + i] = src[i0] + (src[i1] - src[i0]) * frac;
             }
             double step = static_cast<double>(rate[i]) * sr_ratio;
             if (detune[i] != 0.0f) step *= std::pow(2.0, static_cast<double>(detune[i]) / 1200.0);
+            if (!std::isfinite(step)) {
+                if (!node.source_ended) {
+                    node.source_ended = true;
+                    _ended_queue.push_back(node.id);
+                }
+                break;
+            }
             node.buf_play_pos += step;
         }
         node.port_silent[0] = !any_active;
@@ -1243,7 +1292,7 @@ void WebAudioContext::process_node(NodeState& node, uint64_t quantum_id, double 
     case AudioNodeType::BiquadFilter: {
         uint32_t ch = 0;
         bool silent = true;
-        gather_input(node, 0, quantum_id, block_t0, 0, false, node.in_scratch, ch, silent);
+        gather_input(node, 0, quantum_id, block_t0, 0, false, node.in_scratch, ch, silent, depth);
         if (node.biquad_z1.size() < ch) {
             node.biquad_z1.resize(ch, 0.0);
             node.biquad_z2.resize(ch, 0.0);
@@ -1265,10 +1314,10 @@ void WebAudioContext::process_node(NodeState& node, uint64_t quantum_id, double 
         float detune[kWebAudioRenderQuantum];
         float q[kWebAudioRenderQuantum];
         float gain[kWebAudioRenderQuantum];
-        eval_param_with_mod(node, AudioParamId::Frequency, node.frequency, quantum_id, block_t0, freq);
-        eval_param_with_mod(node, AudioParamId::Detune, node.detune, quantum_id, block_t0, detune);
-        eval_param_with_mod(node, AudioParamId::Q, node.biquad_q, quantum_id, block_t0, q);
-        eval_param_with_mod(node, AudioParamId::Gain, node.biquad_gain, quantum_id, block_t0, gain);
+        eval_param_with_mod(node, AudioParamId::Frequency, node.frequency, quantum_id, block_t0, freq, depth);
+        eval_param_with_mod(node, AudioParamId::Detune, node.detune, quantum_id, block_t0, detune, depth);
+        eval_param_with_mod(node, AudioParamId::Q, node.biquad_q, quantum_id, block_t0, q, depth);
+        eval_param_with_mod(node, AudioParamId::Gain, node.biquad_gain, quantum_id, block_t0, gain, depth);
 
         const bool varying = node.frequency.has_automation() || node.detune.has_automation() ||
                              node.biquad_q.has_automation() || node.biquad_gain.has_automation();
@@ -1319,13 +1368,13 @@ void WebAudioContext::process_node(NodeState& node, uint64_t quantum_id, double 
     case AudioNodeType::StereoPanner: {
         uint32_t ch = 0;
         bool silent = true;
-        gather_input(node, 0, quantum_id, block_t0, 0, false, node.in_scratch, ch, silent);
+        gather_input(node, 0, quantum_id, block_t0, 0, false, node.in_scratch, ch, silent, depth);
         if (silent) {
             node.zero_port(0, 2u);
             break;
         }
         float pan[kWebAudioRenderQuantum];
-        eval_param_with_mod(node, AudioParamId::Pan, node.pan, quantum_id, block_t0, pan);
+        eval_param_with_mod(node, AudioParamId::Pan, node.pan, quantum_id, block_t0, pan, depth);
         node.ensure_port(0, 2u);
         float* outL = node.port_out[0].data();
         float* outR = node.port_out[0].data() + kWebAudioRenderQuantum;
@@ -1363,7 +1412,7 @@ void WebAudioContext::process_node(NodeState& node, uint64_t quantum_id, double 
     case AudioNodeType::Delay: {
         uint32_t ch = 0;
         bool silent = true;
-        gather_input(node, 0, quantum_id, block_t0, 0, false, node.in_scratch, ch, silent);
+        gather_input(node, 0, quantum_id, block_t0, 0, false, node.in_scratch, ch, silent, depth);
         const size_t ring_len = node.delay_ring.empty()
             ? (static_cast<size_t>(std::ceil(node.max_delay_time * sr)) + kWebAudioRenderQuantum + 8u)
             : node.delay_ring[0].size();
@@ -1371,7 +1420,7 @@ void WebAudioContext::process_node(NodeState& node, uint64_t quantum_id, double 
             node.delay_ring.resize(ch, std::vector<float>(ring_len, 0.0f));
         }
         float dt[kWebAudioRenderQuantum];
-        eval_param_with_mod(node, AudioParamId::DelayTime, node.delay_time, quantum_id, block_t0, dt);
+        eval_param_with_mod(node, AudioParamId::DelayTime, node.delay_time, quantum_id, block_t0, dt, depth);
 
         node.ensure_port(0, ch);
         float* out = node.port_out[0].data();
@@ -1405,7 +1454,7 @@ void WebAudioContext::process_node(NodeState& node, uint64_t quantum_id, double 
     case AudioNodeType::Analyser: {
         uint32_t ch = 0;
         bool silent = true;
-        gather_input(node, 0, quantum_id, block_t0, 0, false, node.in_scratch, ch, silent);
+        gather_input(node, 0, quantum_id, block_t0, 0, false, node.in_scratch, ch, silent, depth);
         if (node.analyser_ring.size() != kAnalyserRingSize) {
             node.analyser_ring.assign(kAnalyserRingSize, 0.0f);
         }
@@ -1435,7 +1484,7 @@ void WebAudioContext::process_node(NodeState& node, uint64_t quantum_id, double 
     case AudioNodeType::DynamicsCompressor: {
         uint32_t ch = 0;
         bool silent = true;
-        gather_input(node, 0, quantum_id, block_t0, 0, false, node.in_scratch, ch, silent);
+        gather_input(node, 0, quantum_id, block_t0, 0, false, node.in_scratch, ch, silent, depth);
         if (silent) {
             node.zero_port(0, ch);
             node.comp_env_db *= 0.9;
@@ -1447,11 +1496,11 @@ void WebAudioContext::process_node(NodeState& node, uint64_t quantum_id, double 
         float ratio[kWebAudioRenderQuantum];
         float attack[kWebAudioRenderQuantum];
         float release[kWebAudioRenderQuantum];
-        eval_param_with_mod(node, AudioParamId::Threshold, node.comp_threshold, quantum_id, block_t0, thresh);
-        eval_param_with_mod(node, AudioParamId::Knee, node.comp_knee, quantum_id, block_t0, knee);
-        eval_param_with_mod(node, AudioParamId::Ratio, node.comp_ratio, quantum_id, block_t0, ratio);
-        eval_param_with_mod(node, AudioParamId::Attack, node.comp_attack, quantum_id, block_t0, attack);
-        eval_param_with_mod(node, AudioParamId::Release, node.comp_release, quantum_id, block_t0, release);
+        eval_param_with_mod(node, AudioParamId::Threshold, node.comp_threshold, quantum_id, block_t0, thresh, depth);
+        eval_param_with_mod(node, AudioParamId::Knee, node.comp_knee, quantum_id, block_t0, knee, depth);
+        eval_param_with_mod(node, AudioParamId::Ratio, node.comp_ratio, quantum_id, block_t0, ratio, depth);
+        eval_param_with_mod(node, AudioParamId::Attack, node.comp_attack, quantum_id, block_t0, attack, depth);
+        eval_param_with_mod(node, AudioParamId::Release, node.comp_release, quantum_id, block_t0, release, depth);
 
         node.ensure_port(0, ch);
         float* out = node.port_out[0].data();
@@ -1498,7 +1547,7 @@ void WebAudioContext::process_node(NodeState& node, uint64_t quantum_id, double 
     case AudioNodeType::ChannelSplitter: {
         uint32_t ch = 0;
         bool silent = true;
-        gather_input(node, 0, quantum_id, block_t0, 0, false, node.in_scratch, ch, silent);
+        gather_input(node, 0, quantum_id, block_t0, 0, false, node.in_scratch, ch, silent, depth);
         for (uint32_t p = 0; p < node.num_outputs; ++p) {
             if (silent || p >= ch) {
                 node.zero_port(p, 1u);
@@ -1521,7 +1570,7 @@ void WebAudioContext::process_node(NodeState& node, uint64_t quantum_id, double 
         for (uint32_t p = 0; p < out_ch; ++p) {
             uint32_t ich = 1u;
             bool isilent = true;
-            gather_input(node, p, quantum_id, block_t0, 1u, true, node.in_scratch, ich, isilent);
+            gather_input(node, p, quantum_id, block_t0, 1u, true, node.in_scratch, ich, isilent, depth);
             float* dst_ch = out + static_cast<size_t>(p) * kWebAudioRenderQuantum;
             if (isilent) {
                 std::memset(dst_ch, 0, kWebAudioRenderQuantum * sizeof(float));

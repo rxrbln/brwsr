@@ -86,7 +86,7 @@ OriginFile::Read OriginFile::read(std::string& out) {
     if (!fp) return errno == ENOENT ? Read::None : Read::Unreadable;
     struct stat stamp {};
     bool ok = ::fstat(::fileno(fp), &stamp) == 0;
-    if (ok) out.reserve(static_cast<size_t>(stamp.st_size));
+    if (ok && stamp.st_size > 0) out.reserve(static_cast<size_t>(stamp.st_size));
     char part[65536];
     for (size_t n; ok && (n = std::fread(part, 1, sizeof part, fp)) > 0;) out.append(part, n);
     ok = ok && !std::ferror(fp);

@@ -634,6 +634,7 @@ bool WasmInstance::call_func_index(uint32_t func_idx,
 
 bool WasmInstance::exec_func(uint32_t func_idx, const std::vector<WasmVal>& args,
                              std::vector<WasmVal>& results, int depth, std::string& err) {
+    if (!_mod) { err = "Wasm instance not initialized"; return false; }
     if (depth > 128) { err = "Wasm call stack overflow"; return false; }
 
     if (func_idx < _imported_funcs.size()) {

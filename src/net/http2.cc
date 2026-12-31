@@ -258,7 +258,7 @@ bool decode_string(const uint8_t* data, size_t len, size_t& pos, std::string& ou
     const bool huff = (data[pos] & 0x80u) != 0;
     uint32_t slen = 0;
     if (!decode_int(data, len, pos, 7, slen)) return false;
-    if (pos + slen > len) return false;
+    if (slen > len - pos) return false;
     if (huff) {
         if (!hpack_huffman_decode(data + pos, slen, out)) return false;
     } else {
@@ -872,6 +872,7 @@ struct H2Session::Impl {
     std::atomic<bool> wake_pending{false};
 
     mutable std::mutex mu;
+    std::mutex shutdown_mu;
     std::deque<std::shared_ptr<StreamState>> submit_queue;
     std::vector<uint32_t> cancel_ids;
     std::atomic<bool> stop{false};
@@ -908,6 +909,15 @@ struct H2Session::Impl {
     size_t cont_frame_count = 0;
     bool cont_end_stream = false;
     std::vector<uint8_t> cont_hdr_block;
+
+    ~Impl() {
+        for (int i = 0; i < 2; ++i) {
+            if (wake_fds[i] >= 0) {
+                sockets::close(wake_fds[i]);
+                wake_fds[i] = -1;
+            }
+        }
+    }
 
     void wake_io() {
         if (wake_fds[1] >= 0 && !wake_pending.exchange(true, std::memory_order_seq_cst)) {
@@ -1527,7 +1537,6 @@ std::shared_ptr<H2Session> H2Session::create(int sock_fd, std::unique_ptr<TlsStr
     int flags = sockets::get_flags(sock_fd);
     if (flags >= 0 && (flags & sockets::kNonblocking) == 0 &&
         !sockets::set_flags(sock_fd, flags | sockets::kNonblocking)) {
-        for (int fd : impl->wake_fds) sockets::close(fd);
         return nullptr;
     }
 
@@ -1545,16 +1554,11 @@ H2Session::~H2Session() {
 
 void H2Session::shutdown() {
     if (!_impl) return;
+    std::lock_guard<std::mutex> slk(_impl->shutdown_mu);
     _impl->stop.store(true, std::memory_order_release);
     _impl->wake_io();
     if (_impl->io_thread.joinable()) {
         _impl->io_thread.join();
-    }
-    for (int i = 0; i < 2; ++i) {
-        if (_impl->wake_fds[i] >= 0) {
-            sockets::close(_impl->wake_fds[i]);
-            _impl->wake_fds[i] = -1;
-        }
     }
 }
 
@@ -1570,6 +1574,13 @@ bool H2Session::has_capacity() const {
     if (!is_usable()) return false;
     return _impl->active_count.load(std::memory_order_acquire) <
            _impl->peer_max_concurrent.load(std::memory_order_relaxed);
+}
+
+bool H2Session::has_pending_work() const {
+    if (!_impl) return false;
+    if (_impl->active_count.load(std::memory_order_acquire) > 0) return true;
+    std::lock_guard<std::mutex> lk(_impl->mu);
+    return !_impl->submit_queue.empty();
 }
 
 size_t H2Session::active_streams() const {

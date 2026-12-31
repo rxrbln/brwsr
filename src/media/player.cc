@@ -1521,7 +1521,7 @@ private:
                     else if (fmt_tag == 6u) si.codec = media::CodecId::PcmAlaw;
                     else if (fmt_tag == 7u) si.codec = media::CodecId::PcmMulaw;
                     auto dec = std::make_unique<media::PcmAudioDecoder>();
-                    if (dec->open(si)) {
+                    if (sr >= 1000u && sr <= 768000u && dec->open(si)) {
                         wav_dec_ = std::move(dec);
                         wav_block_align_ = std::max<size_t>(1u, block_align ? block_align : (ch * std::max<uint16_t>(1u, bps / 8u)));
                     }

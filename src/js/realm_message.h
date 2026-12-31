@@ -276,7 +276,9 @@ private:
             num(0);
             return;
         }
-        _roots.push(fromPtr(TAG_STR, rt.newString(isTag(s, TAG_STR) ? strView(asPtr<JSString>(s)) : std::string_view(_text = rt.toString(s)))));
+        _roots.push(s);
+        const std::string_view sv = isTag(s, TAG_STR) ? strView(asPtr<JSString>(s)) : std::string_view(_text = rt.toString(s));
+        _roots.push(fromPtr(TAG_STR, rt.newString(sv)));
         num(1);
         str(strView(asPtr<JSString>(_roots.vals.back())));
     }

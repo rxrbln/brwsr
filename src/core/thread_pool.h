@@ -51,16 +51,17 @@ public:
 
     void shutdown() {
 #ifndef BRWSR_KRNL
+        std::vector<std::thread> to_join;
         {
             std::lock_guard<std::mutex> lk(_mu);
             if (_stopping && _workers.empty()) return;
             _stopping = true;
+            to_join.swap(_workers);
         }
         _cv.notify_all();
-        for (auto& t : _workers) {
+        for (auto& t : to_join) {
             if (t.joinable()) t.join();
         }
-        _workers.clear();
 #endif
     }
 

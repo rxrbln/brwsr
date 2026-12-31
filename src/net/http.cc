@@ -2592,7 +2592,7 @@ struct HttpClient::ConnPool {
                     for (const auto& kv : h2_sessions) {
                         for (size_t i = 0; i < kv.second.size(); ++i) {
                             const auto& s = kv.second[i];
-                            if (s && s->active_streams() == 0 && s->last_active_ms() < oldest_ms) {
+                            if (s && s.use_count() <= 1 && !s->has_pending_work() && s->last_active_ms() < oldest_ms) {
                                 oldest_ms = s->last_active_ms();
                                 victim_origin = kv.first;
                                 victim_idx = i;

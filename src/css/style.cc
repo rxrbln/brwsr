@@ -783,15 +783,16 @@ bool parse_single_grid_line(std::string_view raw, GridLine& out) {
             }
         }
     }
+    constexpr int kMaxGridLine = 10000;
     if (has_span) {
         if (!has_num && name.empty()) return false;
         if (has_num && num <= 0) return false;
-        out.span = has_num ? num : 1;
+        out.span = has_num ? std::clamp(num, 1, kMaxGridLine) : 1;
         out.name = std::move(name);
         return true;
     }
     if (!has_num && name.empty()) return false;
-    out.line = has_num ? num : 0;
+    out.line = has_num ? std::clamp(num, -kMaxGridLine, kMaxGridLine) : 0;
     out.name = std::move(name);
     return true;
 }

@@ -287,6 +287,7 @@ inline bool eval_color_math(std::string_view expr, float& out_val, bool& out_pct
         size_t p = 0;
         int depth = 0;
         const decltype(eval_list_fn)& list_fn;
+        int expr_depth = 0;
 
         void skip_ws() { while (p < s.size() && is_ascii_space(s[p])) ++p; }
         bool parse_expr(float& v, bool& pct) {
@@ -320,16 +321,26 @@ inline bool eval_color_math(std::string_view expr, float& out_val, bool& out_pct
             return std::isfinite(v);
         }
         bool parse_factor(float& v, bool& pct) {
-            skip_ws();
-            if (p >= s.size()) return false;
-            if (s[p] == '+') { ++p; return parse_factor(v, pct); }
-            if (s[p] == '-') { ++p; if (!parse_factor(v, pct)) return false; v = -v; return true; }
+            bool neg = false;
+            for (;;) {
+                skip_ws();
+                if (p >= s.size()) return false;
+                if (s[p] == '+') { ++p; continue; }
+                if (s[p] == '-') { ++p; neg = !neg; continue; }
+                break;
+            }
             if (s[p] == '(') {
+                constexpr int kMaxExprDepth = 32;
+                if (expr_depth >= kMaxExprDepth) return false;
+                ++expr_depth;
                 ++p;
-                if (!parse_expr(v, pct)) return false;
+                const bool ok = parse_expr(v, pct);
+                --expr_depth;
+                if (!ok) return false;
                 skip_ws();
                 if (p >= s.size() || s[p] != ')') return false;
                 ++p;
+                if (neg) v = -v;
                 return true;
             }
             // Nested calc()/min()/max()/clamp()
@@ -347,11 +358,14 @@ inline bool eval_color_math(std::string_view expr, float& out_val, bool& out_pct
                 }
                 if (pd != 0) return false;
                 std::string_view inner = s.substr(body_st, p - body_st - 1);
-                if (ascii_ieq(fn, "calc")) return eval_color_math(inner, v, pct, depth + 1);
-                if (ascii_ieq(fn, "min")) return list_fn(inner, 0, v, pct);
-                if (ascii_ieq(fn, "max")) return list_fn(inner, 1, v, pct);
-                if (ascii_ieq(fn, "clamp")) return list_fn(inner, 2, v, pct);
-                return false;
+                bool ok = false;
+                if (ascii_ieq(fn, "calc")) ok = eval_color_math(inner, v, pct, depth + 1);
+                else if (ascii_ieq(fn, "min")) ok = list_fn(inner, 0, v, pct);
+                else if (ascii_ieq(fn, "max")) ok = list_fn(inner, 1, v, pct);
+                else if (ascii_ieq(fn, "clamp")) ok = list_fn(inner, 2, v, pct);
+                if (!ok) return false;
+                if (neg) v = -v;
+                return true;
             }
             size_t num_st = p;
             bool has_digit = false;
@@ -385,6 +399,7 @@ inline bool eval_color_math(std::string_view expr, float& out_val, bool& out_pct
                     else return false;
                 }
             }
+            if (neg) v = -v;
             return true;
         }
     };

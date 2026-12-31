@@ -716,6 +716,7 @@ private:
         std::atomic<int> active_count{0};
 #ifndef BRWSR_KRNL
         std::mutex mu;
+        std::condition_variable cv;
 #endif
         std::vector<DownloadRecord> completed;
         AsyncWakeupCallback wakeup_cb;

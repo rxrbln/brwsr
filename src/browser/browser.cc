@@ -21,6 +21,7 @@
 #include <unordered_set>
 #ifndef BRWSR_KRNL
 #include <atomic>
+#include <chrono>
 #include <cstdlib>
 #include <errno.h>
 #include <sys/stat.h>
@@ -459,9 +460,14 @@ Browser::~Browser() {
     if (_bg_downloads) {
         _bg_downloads->cancel_gen.fetch_add(1, std::memory_order_release);
 #ifndef BRWSR_KRNL
-        std::lock_guard<std::mutex> lk(_bg_downloads->mu);
-#endif
+        std::unique_lock<std::mutex> lk(_bg_downloads->mu);
         _bg_downloads->wakeup_cb = nullptr;
+        _bg_downloads->cv.wait_for(lk, std::chrono::seconds(2), [this]() {
+            return _bg_downloads->active_count.load(std::memory_order_acquire) == 0;
+        });
+#else
+        _bg_downloads->wakeup_cb = nullptr;
+#endif
     }
 #ifndef BRWSR_KRNL
     if (_bg_history) {
@@ -1235,10 +1241,19 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
         if (_dnd.source.get() == n) { _dnd.source = nullptr; _dnd.active = false; }
         if (_dnd.current_target.get() == n) { _dnd.current_target = nullptr; _dnd.drop_accepted = false; }
         _active_transitions.erase(n);
+        if (n->owner_doc && n->owner_doc != _doc.get()) {
+            for (auto& kv : _iframes) {
+                if (kv.second.doc_keepalive.get() == n->owner_doc) {
+                    kv.second.styles.erase(n);
+                    break;
+                }
+            }
+            n->owner_doc->dirty_layout = true;
+        }
         if (_styles.erase(n) > 0) {
             _layout_node_died = true;
             _doc->dirty_layout = true;
-        } else if (!n->is_element()) {
+        } else if (!n->is_element() && (!n->owner_doc || n->owner_doc == _doc.get())) {
             _layout_node_died = true;
         }
         _js.notify_node_destroyed(n);
@@ -3008,7 +3023,7 @@ bool Browser::scroll_from(Node* cur, float dx, float dy, float least) {
 void Browser::sync_scroll_regions() {
     if (!_regions_dirty && _js.scroll_listeners_version() == _regions_listeners) return;
     // With a layout to come, the boxes may name dead nodes: update() makes new regions then
-    if (_layout && _doc && !_doc->dirty_layout && !_doc->needs_style_recompute()) rebuild_scrollable_regions();
+    if (_layout && _doc && !_layout_node_died && !_doc->dirty_layout && !_doc->needs_style_recompute()) rebuild_scrollable_regions();
 }
 
 bool Browser::send_wheel(const InputEvent& ev, bool cancelable) {
@@ -4851,7 +4866,7 @@ void Browser::recompute_styles() {
     }
     // Subtree-only restyle (e.g. range slider drag / single-node mutation) or the whole document
     const bool subtrees = !_doc->dirty_style && _doc->has_subtree_dirty_style && !_styles.empty();
-    bool need_layout = !subtrees || _doc->dirty_layout || !_layout;
+    bool need_layout = !subtrees || _doc->dirty_layout || !_layout || _layout_node_died;
     std::vector<Node*> dirty_roots;
     std::vector<const Node*> repaint; // changed, but not in a way that moves anything
 
@@ -5110,7 +5125,7 @@ bool Browser::tick_css_transitions(float dt_sec) {
     if (!_doc || _active_transitions.empty()) return false;
     bool any_changed = false;
     bool any_transform_changed = false;
-    bool keep_layout = _layout != nullptr;
+    bool keep_layout = (_layout != nullptr) && !_layout_node_died && !_doc->dirty_layout;
     std::vector<const Node*> repaint;
     Recolored recolored;
     std::vector<NodeRef> finished_nodes;
@@ -5221,14 +5236,14 @@ void Browser::update_page(bool load_page_iframes) {
     }
     if (_retry_truncated_layout) _doc->dirty_layout = true;
     _retry_truncated_layout = false;
-    if (_doc->dirty_layout || !_layout || !_layout_notified || _doc->resources_dirty || !_fonts_synced) {
+    if (_doc->dirty_layout || !_layout || _layout_node_died || !_layout_notified || _doc->resources_dirty || !_fonts_synced) {
         if (_doc->resources_dirty || !_fonts_synced) {
             load_web_fonts();
             collect_visible_images();
             _fonts_synced = true;
             _doc->resources_dirty = false;
         }
-        if (_doc->dirty_layout || !_layout) {
+        if (_doc->dirty_layout || !_layout || _layout_node_died) {
             _layout = compute_layout(*_doc, _styles, _fonts, _images, _layout_w, _layout_h);
             _layout_node_died = false;
             report_truncated_layout(_layout.get());
@@ -5254,6 +5269,28 @@ void Browser::update_page(bool load_page_iframes) {
         _js.notify_layout_and_scroll(_scroll_x, _scroll_y,
                                      static_cast<float>(_w) / std::max(0.1f, _zoom),
                                      std::max(1.0f, static_cast<float>(_h) - chrome_height()) / std::max(0.1f, _zoom));
+        if (!_doc) return;
+        for (int pass = 0; pass < 2 && (_doc->needs_style_recompute() || _doc->dirty_layout || _layout_node_died || layout_has_dead_nodes()); ++pass) {
+            if (_layout_node_died) _doc->dirty_layout = true;
+            if (_doc->needs_style_recompute()) recompute_styles();
+            if (_doc->dirty_layout || !_layout || _layout_node_died) {
+                _layout = compute_layout(*_doc, _styles, _fonts, _images, _layout_w, _layout_h);
+                _layout_node_died = false;
+                report_truncated_layout(_layout.get());
+                _doc->dirty_layout = false;
+                _doc->dirty_paint = true;
+                if (!_iframes.empty()) {
+                    render_dirty_iframes();
+                }
+            }
+            rebuild_scrollable_regions();
+            _content_w = _layout ? std::max(_layout->border_box.w, _layout->scroll_w) : _layout_w;
+            _content_h = _layout ? std::max(_layout->border_box.h, _layout->scroll_h) : _layout_h;
+            clamp_scroll();
+            if (_find_open && !_find_query.empty()) {
+                update_find_matches(false);
+            }
+        }
     }
     sync_scroll_regions();
     if (_restore_scroll_y >= 0.0f) scroll_view_to(std::exchange(_restore_scroll_y, -1.0f));
@@ -6206,7 +6243,7 @@ void Browser::render_dirty_iframes() {
                 report_truncated_layout(it->second.layout.get());
             }
             IframeState& st = it->second;
-            if (st.scroll_to_fragment && find_fragment(*sdoc, *st.layout, st.scroll_y)) st.scroll_to_fragment = false;
+            if (st.scroll_to_fragment && st.layout && find_fragment(*sdoc, *st.layout, st.scroll_y)) st.scroll_to_fragment = false;
             st.scroll_y = std::clamp(st.scroll_y, 0.0f, st.max_scroll_y());
             if (st.scroll_y != st.window_scroll_y) {
                 st.window_scroll_y = st.scroll_y;
@@ -6517,7 +6554,7 @@ bool Browser::tick_css_animations(float dt_sec) {
     bool any_changed = false;
     bool any_transform_changed = false;
     bool any_still_running = false;
-    bool keep_layout = _layout != nullptr;
+    bool keep_layout = (_layout != nullptr) && !_layout_node_died && !_doc->dirty_layout;
     std::vector<const Node*> repaint;
     Recolored recolored;
     for (const Node* anim_node : _animated_nodes) {
@@ -11933,7 +11970,8 @@ bool Browser::start_download(const Url& url, std::string_view suggested_name, co
                     {
                         std::lock_guard<std::mutex> lk(state->mu);
                         state->completed.push_back(std::move(rec));
-                        state->active_count.fetch_sub(1, std::memory_order_relaxed);
+                        state->active_count.fetch_sub(1, std::memory_order_release);
+                        state->cv.notify_all();
                         if (state->wakeup_cb) state->wakeup_cb();
                     }
                 });

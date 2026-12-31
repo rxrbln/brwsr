@@ -294,8 +294,8 @@ private:
     void resize_hw_fbo(int w, int h);
 
     // Software fallback helpers
-    Vertex fetch_vertex(const Program& prog, int index) const;
-    void read_attrib_vec4(int loc, int index, float out[4]) const;
+    Vertex fetch_vertex(const Program& prog, uint32_t index) const;
+    void read_attrib_vec4(int loc, uint32_t index, float out[4]) const;
     void plot_fragment(int px, int py, float z, float r, float g, float b, float a);
     void raster_triangle(const Vertex& v0, const Vertex& v1, const Vertex& v2, const Texture* tex);
     void raster_line(const Vertex& v0, const Vertex& v1, const Texture* tex);
@@ -367,7 +367,7 @@ private:
     uint32_t _bound_read_fbo = 0;
     uint32_t _bound_rbo = 0;
     uint32_t _active_tex_unit = 0;
-    uint32_t _sw_error = 0;
+    mutable uint32_t _sw_error = 0;
 
     // Software fallback object stores
     std::unordered_map<uint32_t, Buffer> _buffers;
