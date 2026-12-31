@@ -44,7 +44,7 @@ struct Url {
     static std::string percent_decode(std::string_view input);
 };
 
-// Type and content of a data: URL from what follows the scheme; false without a comma.
+// Type and content of a data: URL from what follows the scheme; false without a comma or with wrong base64.
 bool decode_data_url(std::string_view path, std::string& type, std::vector<uint8_t>& body);
 // An address as people read it; anything else as it is
 std::string shown_address(std::string_view url);

@@ -152,41 +152,40 @@ Url Url::resolve(const Url& base, std::string_view relative) {
     return parse_with(relative, &from, base.query_encoding);
 }
 
-static void decode_base64(std::string_view in, std::vector<uint8_t>& out) {
-    auto val = [](char c) -> int {
-        if (c >= 'A' && c <= 'Z') return c - 'A';
-        if (c >= 'a' && c <= 'z') return c - 'a' + 26;
-        if (c >= '0' && c <= '9') return c - '0' + 52;
-        if (c == '+') return 62;
-        if (c == '/') return 63;
-        return -1;
-    };
+// "Forgiving-base64 decode" of the Infra Standard
+static bool decode_base64(std::string text, std::vector<uint8_t>& out) {
+    text.erase(std::remove_if(text.begin(), text.end(), is_ascii_space), text.end());
+    if (text.size() % 4 == 0)
+        for (int i = 0; i < 2 && text.ends_with("="); ++i) text.pop_back();
+    if (text.size() % 4 == 1) return false;
     uint32_t acc = 0;
     int bits = 0;
-    for (char c : in) {
-        if (c == '=' || is_ascii_space(c)) continue;
-        int v = val(c);
-        if (v < 0) continue;
-        acc = (acc << 6) | static_cast<uint32_t>(v);
-        bits += 6;
-        if (bits >= 8) {
-            bits -= 8;
-            out.push_back(static_cast<uint8_t>((acc >> bits) & 0xFF));
-        }
+    out.reserve(text.size() / 4 * 3 + 2);
+    for (const char c : text) {
+        const int v = c >= 'A' && c <= 'Z' ? c - 'A' : c >= 'a' && c <= 'z' ? c - 'a' + 26 : c >= '0' && c <= '9' ? c - '0' + 52 : c == '+' ? 62 : c == '/' ? 63 : -1;
+        if (v < 0) return false;
+        acc = acc << 6 | static_cast<uint32_t>(v);
+        if ((bits += 6) >= 8) out.push_back(static_cast<uint8_t>(acc >> (bits -= 8)));
     }
+    return true;
 }
 
 bool decode_data_url(std::string_view path, std::string& type, std::vector<uint8_t>& body) {
+    path = path.substr(0, path.find('#'));
     const size_t comma = path.find(',');
     if (comma == std::string_view::npos) return false;
-    std::string_view meta = path.substr(0, comma);
-    const std::string_view data = path.substr(comma + 1);
-    const bool is_b64 = meta.size() >= 7 && ascii_ieq(meta.substr(meta.size() - 7), ";base64");
-    if (is_b64) meta.remove_suffix(7);
+    std::string_view meta = trim_view(path.substr(0, comma));
+    bool is_b64 = false;
+    if (meta.size() >= 7 && ascii_ieq(meta.substr(meta.size() - 6), "base64")) {
+        std::string_view rest = meta.substr(0, meta.size() - 6);
+        while (rest.ends_with(" ")) rest.remove_suffix(1);
+        if ((is_b64 = rest.ends_with(";"))) meta = rest.substr(0, rest.size() - 1);
+    }
     type = meta.empty() ? "text/plain;charset=US-ASCII" : (meta[0] == ';' ? "text/plain" : "") + std::string(meta);
-    const std::string text = Url::percent_decode(data);
-    if (is_b64) decode_base64(text, body);
-    else body.assign(text.begin(), text.end());
+    std::string text = Url::percent_decode(path.substr(comma + 1));
+    body.clear();
+    if (is_b64) return decode_base64(std::move(text), body);
+    body.assign(text.begin(), text.end());
     return true;
 }
 

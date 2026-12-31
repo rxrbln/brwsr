@@ -11821,40 +11821,12 @@ R"JS(
     };
   }
 
+  const _dataUrl = _H.__brwsr_data_url;
   function _decodeDataUrl(url) {
-    const comma = url.indexOf(',');
-    if (comma < 5) return null;
-    const meta = url.slice(5, comma);
-    const dataPart = url.slice(comma + 1);
-    const isB64 = /;base64$/i.test(meta);
-    const mime = (isB64 ? meta.slice(0, -7) : meta).trim() || 'text/plain;charset=US-ASCII';
-    let u8;
-    const raw = _utf8ToBytes(dataPart);
-    let n = 0;
-    for (let i = 0; i < raw.length; i++) {
-      const hex = raw[i] === 0x25 ? String.fromCharCode(raw[i + 1], raw[i + 2]) : '';
-      if (/^[0-9a-f]{2}$/i.test(hex)) { raw[n++] = parseInt(hex, 16); i += 2; }
-      else raw[n++] = raw[i];
-    }
-    u8 = raw.slice(0, n);
-    if (isB64) {
-      try {
-        const bin = G.atob(_bytesToUtf8(u8).replace(/\s+/g, ''));
-        u8 = new Uint8Array(bin.length);
-        for (let i = 0; i < bin.length; i++) u8[i] = bin.charCodeAt(i) & 0xFF;
-      } catch (_) {
-        return null;
-      }
-    }
-    const ab = (typeof _H.__brwsr_crypto_copy_ab === 'function') ? _H.__brwsr_crypto_copy_ab(u8) : u8.buffer;
-    return {
-      status: 200,
-      statusText: 'OK',
-      url: url,
-      headers: [['content-type', mime]],
-      body: _bytesToUtf8(u8),
-      bodyBuffer: ab
-    };
+    const got = _dataUrl(url);
+    if (!got) return null;
+    const [type, bytes] = got;
+    return { status: 200, statusText: 'OK', url, headers: [['content-type', type]], body: _bytesToUtf8(new Uint8Array(bytes)), bodyBuffer: bytes };
   }
 
   // What blob: and data: addresses stand for, null if nothing; undefined for all others
@@ -20520,6 +20492,22 @@ void init_dom_bindings(DomBridge* b) {
     // (text, unit, the node with the rest)
     set_hook(b, rt, "__brwsr_points_split", make_native_fn(rt, points_hook<&LivePoints::split>, "__brwsr_points_split"));
     set_hook(b, rt, "__brwsr_points_join", make_native_fn(rt, points_hook<&LivePoints::join>, "__brwsr_points_join"));
+    // [type, ArrayBuffer] of a data: URL, undefined if it is wrong
+    set_hook(b, rt, "__brwsr_data_url", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        const Url u = argc ? Url::parse(r->toString(a[0])) : Url{};
+        std::string type;
+        std::vector<uint8_t> body;
+        if (u.scheme != "data" || !decode_data_url(u.path, type, body)) return JS_UNDEF;
+        JSArray* arr = r->newArray(0);
+        JSVal out = fromPtr(TAG_ARR, arr);
+        GcFrame gf{r->gcTop, &out, 1};
+        r->gcTop = &gf;
+        r->arrEnsure(arr, 2);
+        r->arrAppend(arr, fromPtr(TAG_STR, r->newString(type)));
+        r->arrAppend(arr, make_array_buffer(r, body.data(), body.size()));
+        r->gcTop = gf.prev;
+        return out;
+    }, "__brwsr_data_url"));
 
     set_hook(b, rt, "__brwsr_cookie_get", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
         auto* br = get_bridge(r);

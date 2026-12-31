@@ -273,6 +273,9 @@ void test_scripts_apis() {
     js(__LINE__, "fetch('/w').then((r) => r.text())", "\uFFFD\uFFFD"); // always UTF-8
     js(__LINE__, "fetch('/n').then((r) => r.text())", "é\uFFFD");
     js(__LINE__, "fetch('data:text/plain;base64,4p%2BA').then((r) => r.arrayBuffer()).then((a) => [...new Uint8Array(a)].join())", "226,159,128");
+    js(__LINE__, "Promise.all(['a/b; base64,4p+A#x', ';BASE64, 4 p%0A+ A ', ';charset=x;base64,4p8=', ',é', 'a/b;base64,4p+A=', ';base64,4p+!A', ';base64,4', 'a/b'].map((u) => "
+                 "fetch('data:' + u).then(async (r) => r.headers.get('content-type') + ':' + [...new Uint8Array(await r.arrayBuffer())], (e) => e.name))).then((a) => a.join('|'))",
+       "a/b:226,159,128|text/plain;charset=US-ASCII:226,159,128|text/plain;charset=x:226,159|text/plain;charset=US-ASCII:195,169|TypeError|TypeError|TypeError|TypeError");
     js(__LINE__, "fetch('data:text/plain,%C3%A9%ff%zz').then((r) => r.arrayBuffer()).then((a) => [...new Uint8Array(a)].join())", "195,169,255,37,122,122");
     js(__LINE__, "new Promise((ok) => { const w = new Worker('/worker'); w.onmessage = (e) => ok(e.data); w.onerror = (e) => ok(e.message); })", "Прé");
     js(__LINE__, "[document.charset, document.inputEncoding, new DOMParser().parseFromString('x', 'text/html').characterSet].join()", "KOI8-R,KOI8-R,UTF-8");
