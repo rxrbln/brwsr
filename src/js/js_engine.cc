@@ -26438,6 +26438,9 @@ static void tick_runtime(DomBridge& br, double advance_ms, int64_t budget_ms, bo
             if (it == br.websockets.end() || !it->second) continue;
             std::vector<WsEvent> evs;
             it->second->poll(evs);
+            for (WsEvent& ev : evs)
+                for (std::string* s : {&ev.text, &ev.close_reason})
+                    if (!is_valid_utf8(*s)) *s = decode_text(*s, Encoding::Utf8);
             bool closed = (it->second->state() == WebSocketClient::State::Closed);
             if (isTag(disp_vol, TAG_FUNC)) {
                 for (const auto& ev : evs) {
