@@ -1613,8 +1613,9 @@ void test_repaint_without_layout() {
 void test_animated_text_color() {
     const std::string page =
         "<!doctype html><style>#t, #t2 { color: #000; transition: color .4s } .g { color: #f00 !important } i { color: #00f }"
+        "#t::after { content: 'arrow'; position: absolute } #t2::before { content: 'pre'; display: block } #t2::after { content: 'post'; display: block; color: #00f }"
         "@keyframes k { from { color: #000 } to { color: #f00 } } .k { animation: k .4s 1 }</style>"
-        "<p id=o>out <a id=t>link <b id=b>bold</b> <i>own</i></a></p><div id=t2>block <b>bold</b> <i>own</i><p>inner</p></div>";
+        "<p id=o>out <a id=t>link <b id=b>bold</b> <i>own</i></a></p><div id=t2>block <b>bold</b> <i>own</i><p>inner</p><table><tr><td>cell</table></div>";
     Browser b(320, 200, true);
     b.load_html(page, Url::parse("https://trans.test/"));
     b.update();
@@ -1633,11 +1634,15 @@ void test_animated_text_color() {
         return red;
     };
     auto run = [&](const char* js) { CHECK(b.js_engine().eval(js)); b.update(); };
-    auto ticks = [&](int n) { while (n--) { b.tick_frame(false, 0.05f); b.update(); } };
+    auto ticks = [&](int n) { 
+        const LayoutBox* before = b.layout_root();
+        while (n--) { b.tick_frame(false, 0.05f); b.update(); }
+        CHECK(b.layout_root() == before); // no layout per frame
+    };
     auto all = [&](bool block, auto ok) {
         auto c = colors();
         CHECK(c["own"] == -1 && c["out"] == 0);
-        CHECK(ok(c[block ? "block" : "link"]) && ok(c["bold"]) && (!block || ok(c["inner"])));
+        CHECK(ok(c[block ? "block" : "link"]) && ok(c["bold"]) && (block ? ok(c["inner"]) && ok(c["cell"]) && ok(c["pre"]) && c["post"] == -1 : ok(c["arrow"])));
     };
     auto black = [](int r) { return r == 0; };
     auto red = [](int r) { return r == 255; };
