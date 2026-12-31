@@ -6,6 +6,7 @@
 
 #include "abi/endian.h"
 
+#include <algorithm>
 #include <thread>
 #include <unordered_set>
 
@@ -174,14 +175,14 @@ std::string StorageArea::bytes() const {
 // The changes made here are the later ones
 void StorageArea::merge(std::vector<Pair> pairs) {
     auto mine = _pending;
-    std::erase_if(pairs, [&](Pair& p) {
+    pairs.erase(std::remove_if(pairs.begin(), pairs.end(), [&](Pair& p) {
         const auto it = mine.find(p.first);
         if (it == mine.end()) return false;
         const bool gone = !it->second;
         if (!gone) p.second = *it->second;
         mine.erase(it);
         return gone;
-    });
+    }), pairs.end());
     for (const auto& [age, pair] : _pairs) // in the order in which they were added
         if (mine.count(pair.first)) pairs.push_back(pair);
     adopt(pairs);
@@ -221,7 +222,7 @@ void StorageArea::subscribe(WebStorage& tab) {
 
 void StorageArea::unsubscribe(const WebStorage& tab) {
     const std::lock_guard<std::mutex> hold(_lock);
-    std::erase(_tabs, &tab);
+    _tabs.erase(std::remove(_tabs.begin(), _tabs.end(), &tab), _tabs.end());
 }
 
 StorageArea& SessionAreas::area(const StorageKey& key) {
@@ -235,7 +236,7 @@ WebStorage::WebStorage() : _session(std::make_shared<SessionAreas>()) {}
 WebStorage::~WebStorage() {
     flush(); // before another tab can read the file again
     // One second for all areas that end now
-    for (const auto until = std::chrono::steady_clock::now() + OriginFile::kPatience; std::chrono::steady_clock::now() < until;) {
+    for (const auto start = std::chrono::steady_clock::now(); std::chrono::steady_clock::now() - start < OriginFile::kPatience;) {
         bool busy = false;
         for (const auto& kv : _local) busy = (kv.second.use_count() == 1 && !kv.second->flush()) || busy;
         if (!busy) break;
@@ -269,7 +270,8 @@ StorageArea& WebStorage::local(const StorageKey& key, const OriginPlace& place) 
     std::shared_ptr<StorageArea>& mine = _local[name];
     if (!mine) {
         const std::lock_guard<std::mutex> hold(lock);
-        std::erase_if(all, [](const auto& kv) { return kv.second.expired(); });
+        for (auto it = all.begin(); it != all.end(); )
+            it = it->second.expired() ? all.erase(it) : std::next(it);
         std::weak_ptr<StorageArea>& shared = all[name];
         mine = shared.lock();
         if (!mine) shared = mine = std::make_shared<StorageArea>(place);

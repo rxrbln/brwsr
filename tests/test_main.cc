@@ -123,7 +123,122 @@ void test_color() {
     CHECK(brwsr::parse_css_color("rebeccapurple", c) && c == Color::rgb(102, 51, 153));
 }
 
+void test_html_tokenization() {
+    using brwsr::decode_html_entities;
+    using brwsr::parse_html;
+    CHECK(decode_html_entities("&#65&#X42; &#x43! &#13;") == "AB C! \r");
+    CHECK(decode_html_entities("&#; &#x; &#Xg &#") == "&#; &#x; &#Xg &#");
+    CHECK(decode_html_entities("&#128;&#x9f;&#129;") == "\xE2\x82\xAC\xC5\xB8\xC2\x81");
+    const std::string replacement = "\xEF\xBF\xBD";
+    CHECK(decode_html_entities("&#0;&#xD800;&#1114112;") == replacement + replacement + replacement);
+    CHECK(decode_html_entities("&#" + std::string(4096, '0') + "65;") == "A");
+    CHECK(decode_html_entities("&#x" + std::string(4096, 'f') + "!") == replacement + "!");
+
+    for (size_t len : {255u, 256u, 257u, 319u, 320u, 321u, 4096u}) {
+        std::string prefix(len, 'x');
+        auto long_text = parse_html("<p>" + prefix + "&amp;&#13;\r\n" + prefix + "</p>");
+        CHECK(long_text->body()->text_content() == prefix + "&\r\n" + prefix);
+    }
+    auto mixed = parse_html("<!doctype html SYSTEM 'x\r\ny'><script>a\rb</script>"
+                            "<body><!--c\r\nd--><textarea>e\r&#13;</textarea>");
+    CHECK(mixed->doctype() && mixed->doctype()->system_id() == "x\ny");
+    CHECK(mixed->head()->text_content() == "a\nb");
+    CHECK(mixed->body()->children.front()->text == "c\nd");
+    CHECK(mixed->body()->text_content() == "e\n\r");
+    std::string large_tag = "<span";
+    for (int i = 0; i < 128; ++i)
+        large_tag += " data-" + std::to_string(i) + "=first";
+    large_tag += " DATA-0=last DATA-63=last DATA-127=last></span>";
+    auto repeated = parse_html(large_tag + large_tag);
+    auto spans = repeated->get_elements_by_tag("span");
+    CHECK(spans.size() == 2);
+    for (auto* span : spans)
+        CHECK(span->attrs.size() == 128 && span->attr("data-0") == "first" &&
+              span->attr("data-63") == "first" && span->attr("data-127") == "first");
+
+    auto comments = parse_html("<div><!--a>b--!><!bogus></1><!--><!--x--");
+    auto* div = comments->body()->first_element_child();
+    CHECK(div && div->children.size() == 5);
+    if (div && div->children.size() == 5) {
+        CHECK(div->children[0]->text == "a>b" && div->children[1]->text == "bogus");
+        CHECK(div->children[2]->text == "1" && div->children[3]->text.empty());
+        CHECK(div->children[4]->text == "x");
+    }
+    auto attrs = parse_html("<p ID=first id=last =foo a b c d e f g h I='&#65' i=ignored>"
+                            "one</p title='>'>two<em title='unfinished");
+    auto* p = attrs->get_element_by_id("first");
+    CHECK(p && !attrs->get_element_by_id("last") && p->has_attr("=foo") && p->attr("i") == "A");
+    CHECK(p && p->text_content() == "one" && attrs->body()->text_content() == "onetwo");
+    CHECK(attrs->get_elements_by_tag("em").empty());
+    auto lines = parse_html("<title>T</title x='>'><p a='x\r\ny'>a\rb&#13;c");
+    CHECK(lines->body()->text_content() == "a\nb\rc");
+    CHECK(lines->body()->first_element_child()->attr("a") == "x\ny");
+    auto escaped = parse_html("<script><!--<ScRiPt </script/>still text--></script><p>after");
+    CHECK(escaped->head()->text_content() == "<!--<ScRiPt </script/>still text-->");
+    CHECK(escaped->body()->text_content() == "after");
+    const char nul[] = "<p x='a\0b'><!--a\0b-->";
+    auto nulls = parse_html(std::string_view(nul, sizeof(nul) - 1));
+    auto* node = nulls->body()->first_element_child();
+    CHECK(node && node->attr("x") == "a" + replacement + "b");
+    CHECK(node && !node->children.empty() && node->children.front()->text == node->attr("x"));
+}
+
 void test_html_dom() {
+    {
+        auto doc = brwsr::parse_html("<body>");
+        auto* body = doc->body();
+        doc->stylesheets_dirty = doc->resources_dirty = false;
+        body->append_child(doc->create_element("section"));
+        CHECK(!doc->stylesheets_dirty && !doc->resources_dirty);
+        auto* style = body->append_child(doc->create_element("style"));
+        CHECK(doc->stylesheets_dirty && !doc->resources_dirty);
+        body->append_child(doc->create_element("img"));
+        CHECK(doc->stylesheets_dirty && doc->resources_dirty);
+        doc->stylesheets_dirty = false;
+        style->append_child(doc->create_text("p { color: red }"));
+        CHECK(doc->stylesheets_dirty && doc->resources_dirty);
+    }
+    {
+        auto doc = brwsr::parse_html(" <!--before--><!DoCtYpE HTML PUBLIC 'Pub' \"Sys\">"
+                                     "<!doctype second><p>hello<!doctype late>");
+        auto* dt = doc->doctype();
+        CHECK(dt && dt->type == brwsr::NodeType::DocumentType && dt->tag == "html");
+        CHECK(dt && dt->public_id() == "Pub" && dt->system_id() == "Sys");
+        CHECK(dt && dt->parent == doc->root.get() && dt->next_sibling == doc->document_element());
+        CHECK(doc->root->children.size() == 3 && doc->body()->text_content() == "hello");
+        auto late = brwsr::parse_html("<html><!doctype html><body>");
+        CHECK(!late->doctype());
+        brwsr::parse_html_fragment(*late, late->body(), "<!doctype html><p>x");
+        CHECK(!late->doctype() && late->body()->children.size() == 1);
+        auto malformed = brwsr::parse_html("<!DOCTYPEhtml SYSTEM 'partial><p>visible");
+        CHECK(malformed->doctype() && malformed->doctype()->system_id() == "partial" &&
+              malformed->body()->text_content() == "visible");
+    }
+    {
+        auto empty = brwsr::parse_html("");
+        CHECK(empty->head() && empty->head()->next_element_sibling() == empty->body());
+        auto implicit = brwsr::parse_html("  <!--before--><title>Page</title><meta charset=utf-8><p>Hello");
+        CHECK(implicit->root->children.front()->type == brwsr::NodeType::Comment);
+        CHECK(implicit->head() && implicit->head()->children.size() == 2 &&
+              implicit->head()->first_element_child()->tag == "title");
+        CHECK(implicit->body()->text_content() == "Hello");
+        auto explicit_body = brwsr::parse_html("<body id=b><p>Hi<head><meta name=x>");
+        CHECK(explicit_body->get_elements_by_tag("head").size() == 1);
+        CHECK(explicit_body->body()->id_attr() == "b" && explicit_body->body()->parent == explicit_body->document_element());
+        auto omitted_end = brwsr::parse_html("<html><head id=h><style>p{}</style>  Text");
+        CHECK(omitted_end->head() && omitted_end->head()->id_attr() == "h" &&
+              omitted_end->head()->text_content() == "p{}  ");
+        CHECK(omitted_end->body()->text_content() == "Text");
+        brwsr::parse_html_fragment(*empty, empty->body(), "<span>fragment</span>");
+        CHECK(empty->body()->first_element_child() && empty->body()->first_element_child()->tag == "span");
+    }
+    {
+        CHECK(brwsr::decode_html_entities("&CounterClockwiseContourIntegral;") == "\xE2\x88\xB3");
+        CHECK(brwsr::decode_html_entities("&NotEqualTilde;") == "\xE2\x89\x82\xCC\xB8");
+        CHECK(brwsr::decode_html_entities("&notit; &copy= &unknown;") == "\xC2\xACit; \xC2\xA9= &unknown;");
+        auto refs = brwsr::parse_html("<p title='&notit; &copy= &copy! &amp;copy;'>");
+        CHECK(refs->body()->first_element_child()->attr("title") == "&notit; &copy= \xC2\xA9! &copy;");
+    }
     auto doc = brwsr::parse_html(
         "<!doctype html><html><head><title>Gr&ouml;&szlig;e &euro;</title></head>"
         "<body><div id='main' class='a b'><p>One &amp; Two<p>Three<ul><li>X<li>Y</ul></div></body></html>");
@@ -417,6 +532,7 @@ void test_ttf_font() {
 
 void test_js_dom_integration() {
     auto doc = brwsr::parse_html(
+        "<!DOCTYPE html PUBLIC 'pub' 'sys'>"
         "<html><body><div id='out'>before</div><button id='btn'>Click</button></body></html>");
     brwsr::JsEngine js;
     if (!js.available()) {
@@ -426,6 +542,13 @@ void test_js_dom_integration() {
     js.attach(doc.get(), "https://example.com/test", 800, 600); // about: pages have no storage
 
     std::string res, err;
+    CHECK(js.eval("document.doctype instanceof DocumentType && document.doctype.nodeType === 10 && "
+                  "document.firstChild === document.doctype && document.childNodes[0] === document.doctype && "
+                  "document.firstElementChild === document.documentElement && "
+                  "document.doctype.name === 'html' && document.doctype.nodeName === 'html' && "
+                  "document.doctype.publicId === 'pub' && document.doctype.systemId === 'sys' && "
+                  "document.doctype.textContent === null && document.doctype.parentNode === document",
+                  &res, &err) && res == "true");
     bool ok = js.eval(R"JS(
         const out = document.getElementById('out');
         out.textContent = 'updated:' + (6 * 7);
@@ -10795,6 +10918,7 @@ int main(int argc, char** argv) {
     test_address_bar();
     test_color();
     test_html_dom();
+    test_html_tokenization();
     test_css_cascade();
     test_layout_flex_grid();
     test_modern_css_layout_quirks();

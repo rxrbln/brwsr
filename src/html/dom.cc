@@ -456,8 +456,9 @@ Node* Node::append_child(std::unique_ptr<Node> child) {
     adopt_inserted(this, raw);
     raw->set_connected_recursive(connected);
     if (owner_doc && connected) {
-        if (is_stylesheet_node(raw) || is_stylesheet_node(this)) owner_doc->stylesheets_dirty = true;
-        if (is_resource_node(raw)) owner_doc->resources_dirty = true;
+        if (!owner_doc->stylesheets_dirty && (is_stylesheet_node(raw) || is_stylesheet_node(this)))
+            owner_doc->stylesheets_dirty = true;
+        if (!owner_doc->resources_dirty && is_resource_node(raw)) owner_doc->resources_dirty = true;
         if (owner_doc->_id_map_valid && (raw->is_element() || !raw->children.empty())) {
             owner_doc->_on_subtree_attached(raw);
         }
@@ -1246,6 +1247,23 @@ std::unique_ptr<Node> Document::create_comment(std::string_view text) {
     n->text = std::string(text);
     adopt_one(n.get());
     return n;
+}
+
+std::unique_ptr<Node> Document::create_doctype(std::string_view name, std::string_view public_id,
+                                               std::string_view system_id) {
+    auto n = std::make_unique<Node>();
+    n->type = NodeType::DocumentType;
+    n->tag = name;
+    if (!public_id.empty()) n->attrs.emplace_back("public", public_id);
+    if (!system_id.empty()) n->attrs.emplace_back("system", system_id);
+    adopt_one(n.get());
+    return n;
+}
+
+Node* Document::doctype() const {
+    for (const auto& child : root->children)
+        if (child->type == NodeType::DocumentType) return child.get();
+    return nullptr;
 }
 
 Node* Document::document_element() const {

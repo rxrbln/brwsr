@@ -39,10 +39,20 @@ public:
     MathRef(const MathRef& o) { set(o.id()); if (*this) retain(); }
     MathRef(MathRef&& o) noexcept { set(o.id()); o.set(0); }
     ~MathRef() { if (*this) release(); }
-    MathRef& operator=(MathRef o) noexcept {
-        const uint32_t mine = id();
-        set(o.id());
-        o.set(mine);
+    MathRef& operator=(const MathRef& other) noexcept {
+        const uint32_t next = other.id();
+        if (id() == next) return *this;
+        if (*this) release();
+        set(next);
+        if (*this) retain();
+        return *this;
+    }
+    MathRef& operator=(MathRef&& other) noexcept {
+        if (this != &other) {
+            if (*this) release();
+            set(other.id());
+            other.set(0);
+        }
         return *this;
     }
     explicit operator bool() const { return id() != 0; }

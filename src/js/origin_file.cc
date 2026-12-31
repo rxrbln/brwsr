@@ -6,7 +6,9 @@
 
 #include <dirent.h>
 #include <fcntl.h>
+#ifndef BRWSR_KRNL
 #include <sys/file.h>
+#endif
 #include <unistd.h>
 
 #include <cerrno>
@@ -24,6 +26,12 @@ std::string directory_of(const std::string& path) {
 // The kernel drops the lock when its process ends. Without locks on the file system nobody has it.
 class DirectoryLock {
 public:
+#ifdef BRWSR_KRNL
+    explicit DirectoryLock(const std::string&) {}
+    ~DirectoryLock() = default;
+    bool held() const { return true; }
+    bool busy() const { return false; }
+#else
     explicit DirectoryLock(const std::string& path) : _fd(::open(directory_of(path).c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC)) {
         while (_fd >= 0 && !_held) {
             if (::flock(_fd, LOCK_EX | LOCK_NB) == 0) _held = true;
@@ -36,14 +44,17 @@ public:
     ~DirectoryLock() {
         if (_fd >= 0) ::close(_fd);
     }
-    DirectoryLock(const DirectoryLock&) = delete;
-    DirectoryLock& operator=(const DirectoryLock&) = delete;
     bool held() const { return _held; }
     bool busy() const { return _busy; } // somebody else has it
+#endif
+    DirectoryLock(const DirectoryLock&) = delete;
+    DirectoryLock& operator=(const DirectoryLock&) = delete;
 
+#ifndef BRWSR_KRNL
 private:
     int _fd;
     bool _held = false, _busy = false;
+#endif
 };
 
 } // namespace
@@ -100,7 +111,12 @@ uint64_t OriginFile::group_bytes() const {
     while (const dirent* e = ::readdir(d)) {
         const std::string_view name = e->d_name;
         struct stat st {};
+#ifdef BRWSR_KRNL
+        const std::string full = (dir.back() == '/' ? dir : dir + "/") + e->d_name;
+        if (name != own && name.ends_with(_place.group) && ::lstat(full.c_str(), &st) == 0)
+#else
         if (name != own && name.ends_with(_place.group) && ::fstatat(::dirfd(d), e->d_name, &st, AT_SYMLINK_NOFOLLOW) == 0)
+#endif
             sum += static_cast<uint64_t>(st.st_size);
     }
     ::closedir(d);
@@ -141,6 +157,11 @@ OriginLock::State OriginLock::acquire() {
     if (_path.empty()) return State::Failed;
     const int fd = ::open(_path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0644);
     if (fd < 0) return State::Failed;
+#ifdef BRWSR_KRNL
+    _fd = fd;
+    _since = {};
+    return State::Held;
+#else
     int res;
     while ((res = ::flock(fd, LOCK_EX | LOCK_NB)) != 0 && errno == EINTR) {}
     if (res == 0 || errno != EWOULDBLOCK) { // without locks on the file system nobody has it
@@ -154,6 +175,7 @@ OriginLock::State OriginLock::acquire() {
     if (now - _since < kPatience) return State::Busy;
     _since = {};
     return State::Failed;
+#endif
 }
 
 void OriginLock::release() {

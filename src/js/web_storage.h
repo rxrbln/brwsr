@@ -7,18 +7,164 @@
 #include "js/origin_file.h"
 
 #include <chrono>
-#include <compare>
 #include <cstddef>
 #include <cstdint>
 #include <map>
 #include <memory>
 #include <mutex>
+#if __has_include(<optional>)
 #include <optional>
+#else
+#include <new>
+#include <type_traits>
+#endif
 #include <string>
 #include <string_view>
 #include <unordered_map>
 #include <utility>
 #include <vector>
+
+#if !__has_include(<optional>)
+namespace std {
+
+struct nullopt_t {
+    explicit constexpr nullopt_t(int) noexcept {}
+};
+inline constexpr nullopt_t nullopt{0};
+
+template <typename T>
+class optional {
+public:
+    using value_type = T;
+    constexpr optional() noexcept = default;
+    constexpr optional(nullopt_t) noexcept {}
+    optional(const optional& o) {
+        if (o._has) emplace(*o);
+    }
+    optional(optional&& o) noexcept {
+        if (o._has) emplace(std::move(*o));
+    }
+    optional(const T& v) { emplace(v); }
+    optional(T&& v) noexcept { emplace(std::move(v)); }
+    template <typename U,
+              typename = std::enable_if_t<std::is_constructible_v<T, U&&> &&
+                                          !std::is_same_v<std::decay_t<U>, optional> &&
+                                          !std::is_same_v<std::decay_t<U>, nullopt_t> &&
+                                          !std::is_same_v<std::decay_t<U>, T>>>
+    optional(U&& u) {
+        emplace(std::forward<U>(u));
+    }
+    ~optional() { reset(); }
+
+    optional& operator=(nullopt_t) noexcept {
+        reset();
+        return *this;
+    }
+    optional& operator=(const optional& o) {
+        if (this != &o) {
+            if (o._has) {
+                if (_has) *ptr() = *o;
+                else emplace(*o);
+            } else {
+                reset();
+            }
+        }
+        return *this;
+    }
+    optional& operator=(optional&& o) noexcept {
+        if (this != &o) {
+            if (o._has) {
+                if (_has) *ptr() = std::move(*o);
+                else emplace(std::move(*o));
+            } else {
+                reset();
+            }
+        }
+        return *this;
+    }
+    optional& operator=(const T& v) {
+        if (_has) *ptr() = v;
+        else emplace(v);
+        return *this;
+    }
+    optional& operator=(T&& v) noexcept {
+        if (_has) *ptr() = std::move(v);
+        else emplace(std::move(v));
+        return *this;
+    }
+    template <typename U,
+              typename = std::enable_if_t<std::is_constructible_v<T, U&&> &&
+                                          !std::is_same_v<std::decay_t<U>, optional> &&
+                                          !std::is_same_v<std::decay_t<U>, nullopt_t> &&
+                                          !std::is_same_v<std::decay_t<U>, T>>>
+    optional& operator=(U&& u) {
+        if (_has) *ptr() = std::forward<U>(u);
+        else emplace(std::forward<U>(u));
+        return *this;
+    }
+
+    template <typename... Args>
+    T& emplace(Args&&... args) {
+        reset();
+        ::new (static_cast<void*>(_buf)) T(std::forward<Args>(args)...);
+        _has = true;
+        return *ptr();
+    }
+    void reset() noexcept {
+        if (_has) {
+            ptr()->~T();
+            _has = false;
+        }
+    }
+
+    bool has_value() const noexcept { return _has; }
+    explicit operator bool() const noexcept { return _has; }
+    T& operator*() noexcept { return *ptr(); }
+    const T& operator*() const noexcept { return *ptr(); }
+    T* operator->() noexcept { return ptr(); }
+    const T* operator->() const noexcept { return ptr(); }
+    T& value() noexcept { return *ptr(); }
+    const T& value() const noexcept { return *ptr(); }
+
+private:
+    T* ptr() noexcept { return reinterpret_cast<T*>(_buf); }
+    const T* ptr() const noexcept { return reinterpret_cast<const T*>(_buf); }
+
+    alignas(T) unsigned char _buf[sizeof(T)]{};
+    bool _has = false;
+};
+
+template <typename T>
+inline bool operator==(const optional<T>& a, const optional<T>& b) {
+    return a.has_value() == b.has_value() && (!a.has_value() || *a == *b);
+}
+template <typename T>
+inline bool operator!=(const optional<T>& a, const optional<T>& b) {
+    return !(a == b);
+}
+template <typename T>
+inline bool operator==(const optional<T>& a, nullopt_t) noexcept {
+    return !a.has_value();
+}
+template <typename T>
+inline bool operator!=(const optional<T>& a, nullopt_t) noexcept {
+    return a.has_value();
+}
+template <typename T, typename U,
+          typename = std::enable_if_t<!std::is_same_v<std::decay_t<U>, optional<T>> &&
+                                      !std::is_same_v<std::decay_t<U>, nullopt_t>>>
+inline bool operator==(const optional<T>& a, const U& b) {
+    return a.has_value() && *a == b;
+}
+template <typename T, typename U,
+          typename = std::enable_if_t<!std::is_same_v<std::decay_t<U>, optional<T>> &&
+                                      !std::is_same_v<std::decay_t<U>, nullopt_t>>>
+inline bool operator!=(const optional<T>& a, const U& b) {
+    return !(a == b);
+}
+
+} // namespace std
+#endif
 
 namespace brwsr {
 
@@ -42,7 +188,9 @@ struct StorageWriter {
 struct StorageKey {
     std::string origin{}, site{};
     bool empty() const { return origin.empty(); } // an opaque origin has no storage
-    auto operator<=>(const StorageKey&) const = default;
+    bool operator==(const StorageKey& o) const { return origin == o.origin && site == o.site; }
+    bool operator!=(const StorageKey& o) const { return !(*this == o); }
+    bool operator<(const StorageKey& o) const { return origin != o.origin ? origin < o.origin : site < o.site; }
 };
 
 // Pairs in the order in which their keys were added. Every function may be called from any thread.

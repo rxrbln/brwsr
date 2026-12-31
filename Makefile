@@ -159,17 +159,28 @@ test-tsan:
 # Native krnl user-space build (freestanding C++20 over wm-srv, libGL, /net)
 # ---------------------------------------------------------------------------
 ARCH ?= x86_64
-KRNL_DIR := $(BUILD)/krnl/$(ARCH)
+KRNL_JS ?= 0
+ifeq ($(KRNL_JS),1)
+ifneq ($(ARCH),x86_64)
+$(error KRNL_JS=1 requires ARCH=x86_64)
+endif
+KRNL_JS_FLAGS := -DBRWSR_HAS_RIVR_JS -DRIVR_BACKEND_X86 -isystem krnl/rivr -isystem krnl/rivr/comp -isystem krnl/rivr/examples/vm
+endif
+KRNL_DIR := $(BUILD)/krnl$(if $(filter 1,$(KRNL_JS)),-js)/$(ARCH)
 # krnl's kit for programs outside its tree: compiler, flags and libraries of the architecture
 KRNL_SDK := krnl/build/$(ARCH)/sdk.mk
-ifneq ($(filter krnl-link $(KRNL_DIR)/%,$(MAKECMDGOALS)),)
+ifneq ($(filter krnl-link krnl-rivr-build krnl-rivr-guest-link $(KRNL_DIR)/%,$(MAKECMDGOALS)),)
 include $(KRNL_SDK)
 endif
 KRNL_APP_CXXFLAGS = -isystem krnl/include/c++ $(KRNL_CXXFLAGS) -O2 -Wall -Wextra -Werror -DBRWSR_HAS_GL -DBRWSR_KRNL \
 	-Isrc -isystem krnl/lib -MMD -MP
 
-KRNL_SRC := $(CORE_SRC) src/js/js_engine.cc src/media/jit_dsp.cc src/platform/platform_krnl.cc src/main.cc
+KRNL_SRC := $(CORE_SRC) src/js/js_engine.cc $(if $(filter 1,$(KRNL_JS)),src/js/origin_file.cc src/js/web_storage.cc) src/media/jit_dsp.cc src/platform/platform_krnl.cc src/main.cc
 KRNL_OBJ := $(KRNL_SRC:%.cc=$(KRNL_DIR)/%.o)
+
+ifeq ($(KRNL_JS),1)
+$(KRNL_DIR)/src/js/js_engine.o: KRNL_APP_CXXFLAGS += $(KRNL_JS_FLAGS) -Wno-unknown-warning-option -Wno-deprecated-volatile -Wno-unused-function
+endif
 
 $(KRNL_DIR)/src/net/public_suffix.o: src/net/public_suffix_list.dat
 
@@ -179,12 +190,68 @@ $(KRNL_DIR)/%.o: %.cc
 
 krnl:
 	$(MAKE) -C krnl ARCH=$(ARCH) sdk
-	$(MAKE) ARCH=$(ARCH) krnl-link
+	$(MAKE) ARCH=$(ARCH) KRNL_JS=$(KRNL_JS) krnl-link
 
 krnl-link: $(KRNL_OBJ)
 	$(KRNL_LD) $(KRNL_LDFLAGS) -o $(KRNL_DIR)/brwsr.elf $(KRNL_OBJ) $(KRNL_LIBS)
+
+# The same sources and flags for a host compiler and /bin/rivr on krnl.
+KRNL_RIVR ?= rivr
+KRNL_RIVR_DIR := $(BUILD)/krnl-rivr$(if $(filter 1,$(KRNL_JS)),-js)/$(ARCH)
+KRNL_RIVR_FLAGS := --target x86-64-krnl -ffreestanding -std=c++20 -O2 -fno-exceptions -DBRWSR_HAS_GL -DBRWSR_KRNL \
+	-Isrc -isystem krnl/include/c++ -isystem krnl/include/libc -isystem krnl/include -isystem krnl/user -isystem krnl/lib
+KRNL_RIVR_OBJ := $(KRNL_SRC:%.cc=$(KRNL_RIVR_DIR)/%.o)
+KRNL_GUEST_DIR ?= obj$(if $(filter 1,$(KRNL_JS)),-js)
+krnl_rivr_flags = $(KRNL_RIVR_FLAGS) $(if $(filter src/js/js_engine.cc,$(1)),$(KRNL_JS_FLAGS))
+guest_obj = $(KRNL_GUEST_DIR)/$(subst /,_,$(1)).o
+
+ifneq ($(ARCH),x86_64)
+ifneq ($(filter krnl-rivr%,$(MAKECMDGOALS)),)
+$(error The rivr build currently targets ARCH=x86_64)
+endif
+endif
+
+# rivr does not emit dependency files. Recompile every source on each build.
+.PHONY: force-rivr
+force-rivr:
+$(KRNL_RIVR_DIR)/%.o: %.cc force-rivr
+	@mkdir -p $(@D)
+	$(KRNL_RIVR) $(call krnl_rivr_flags,$<) -isystem krnl/rivr/lib/c -c $< -o $@
+
+.PHONY: krnl-rivr krnl-rivr-build krnl-rivr-script krnl-rivr-link krnl-rivr-guest-link
+krnl-rivr krnl-rivr-link:
+	$(MAKE) -C krnl ARCH=$(ARCH) sdk
+	$(MAKE) ARCH=$(ARCH) KRNL_JS=$(KRNL_JS) $(if $(filter krnl-rivr,$@),krnl-rivr-build,krnl-rivr-guest-link)
+
+krnl-rivr-build: $(KRNL_RIVR_OBJ)
+	$(KRNL_LD) $(KRNL_LDFLAGS) -o $(KRNL_RIVR_DIR)/brwsr.elf $(KRNL_RIVR_OBJ) $(KRNL_LIBS)
+
+krnl-rivr-script:
+	@echo 'mkdir -p $(KRNL_GUEST_DIR) || exit 1'
+	@$(foreach src,$(KRNL_SRC),echo 'rivr $(call krnl_rivr_flags,$(src)) -isystem /lib/rivr/c -c $(src) -o $(call guest_obj,$(src)) || exit 1';)
+
+krnl-rivr-guest-link:
+	@mkdir -p $(KRNL_RIVR_DIR)
+	$(KRNL_LD) $(KRNL_LDFLAGS) -o $(KRNL_RIVR_DIR)/brwsr-native.elf $(foreach src,$(KRNL_SRC),$(call guest_obj,$(src))) $(KRNL_LIBS)
 
 clean:
 	rm -rf $(BUILD)
 
 -include $(HOST_OBJ:.o=.d) $(MAIN_OBJ:.o=.d) $(TEST_OBJ:.o=.d) $(KRNL_OBJ:.o=.d)
+
+# Standalone conformance probe. Keep token tracing out of normal browser builds.
+PROBE_OBJ := $(BUILD)/host/tests/compliance/probe.o $(BUILD)/host/tests/compliance/parser.o
+$(BUILD)/host/tests/compliance/parser.o: src/html/parser.cc
+	@mkdir -p $(dir $@)
+	$(CXX) $(HOST_CXXFLAGS) -DBRWSR_TEST_TOKENIZER -c -o $@ $<
+
+$(BUILD)/compliance-probe: $(PROBE_OBJ) $(BUILD)/host/src/core/url.o $(BUILD)/host/src/html/dom.o $(BUILD)/host/src/css/invalidation.o
+	$(CXX) $(BITS_FLAG) -o $@ $^ $(EXTRA_LDFLAGS)
+
+-include $(PROBE_OBJ:.o=.d)
+
+.PHONY: test-compliance test-url test-html test-css
+test-compliance test-url test-html: $(BUILD)/compliance-probe
+test-compliance test-css: $(BUILD)/brwsr
+test-compliance test-url test-html test-css:
+	python3 -B tests/compliance/run.py --build $(BUILD) $(@:test-%=%) $(COMPLIANCE_ARGS)

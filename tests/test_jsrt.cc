@@ -552,12 +552,12 @@ void test_document_structure() {
     const auto& top = q.doc->root->children;
     CHECK(top.size() == 2 && top[0]->type == brwsr::NodeType::Comment && top[1]->tag == "html");
     CHECK(q.expect("document.body.innerHTML", "<p>x</p><!--b-->"));
-    // The document's own children, as a live list
+    // The document's own children, as a live list (including DocumentType)
     Page d("<!--a-->\n<!doctype html>\n<html><head></head><body></body></html>\n<!--z-->\n");
-    CHECK(d.expect("var l = document.childNodes, k = document.children, names = () => [...l].map(n => n.nodeName).join(); [names(), k.length, k[0] === document.documentElement].join()",
-                   "#comment,HTML,#comment,1,true"));
-    CHECK(d.expect("[document.firstChild === l[0], document.lastChild === l[2], l === document.childNodes, k === document.children].join()", "true,true,true,true"));
-    CHECK(d.expect("document.firstChild.remove(); [names(), document.firstChild === document.documentElement].join()", "HTML,#comment,true"));
+    CHECK(d.expect("var l = document.childNodes, k = document.children, names = () => [...l].map(n => n.nodeName).join(); [names(), k.length, k[0] === document.documentElement, l[1] === document.doctype].join()",
+                   "#comment,html,HTML,#comment,1,true,true"));
+    CHECK(d.expect("[document.firstChild === l[0], document.lastChild === l[3], l === document.childNodes, k === document.children].join()", "true,true,true,true"));
+    CHECK(d.expect("document.firstChild.remove(); document.firstChild.remove(); [names(), document.firstChild === document.documentElement].join()", "HTML,#comment,true"));
 
     brwsr::Browser b(800, 600, true);
     CHECK(b.load_html("<body style='margin:0'><iframe id=f style='border:0;width:400px' srcdoc='<body style=\"margin:0\"><div id=g>x</div>'></iframe>",
