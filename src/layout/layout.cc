@@ -4549,14 +4549,22 @@ struct LayoutCtx {
             cur_pending_fixed = saved_fixed;
         };
         std::vector<size_t> tall;
+        std::vector<float> base(nrows, 0.0f); // the common baseline of the cells of a row
+        auto by_line = [&](size_t i) { return g.cells[i].is_explicit && laid[i].box && laid[i].box->style.vertical_align == VerticalAlign::Baseline; };
         for (size_t i = 0; i < g.cells.size(); ++i) {
             const TableCell& c = g.cells[i];
             for (size_t k = 0; k < c.colspan; ++k) laid[i].w += col_w[c.col + k] + (k ? t.gap_x[c.col + k] : 0.0f);
             laid[i].w = std::max(0.0f, laid[i].w);
             lay_cell(i, -1.0f);
             if (!laid[i].box) continue;
-            if (c.rowspan > 1) tall.push_back(i);
-            else row_h[c.row] = std::max(row_h[c.row], laid[i].box->border_box.h);
+            if (by_line(i)) base[c.row] = std::max(base[c.row], item_baseline(*laid[i].box));
+        }
+        for (size_t i = 0; i < g.cells.size(); ++i) {
+            const TableCell& c = g.cells[i];
+            if (!laid[i].box) continue;
+            if (c.rowspan > 1) { tall.push_back(i); continue; }
+            if (c.is_explicit && has_definite_h(laid[i].box->style.height, -1.0f) && len(laid[i].box->style.height, 0.0f, 16.0f) > 0.0f) row_set[c.row] = true;
+            row_h[c.row] = std::max(row_h[c.row], laid[i].box->border_box.h + (by_line(i) ? std::max(0.0f, base[c.row] - item_baseline(*laid[i].box)) : 0.0f));
         }
         // Adds `extra` to rows [first, end): to those without a height of their own, by their heights
         auto raise_rows = [&](size_t first, size_t end, float extra) {
@@ -4629,9 +4637,12 @@ struct LayoutCtx {
                 if (extra > 0.0f) {
                     if (c.is_explicit && (l.box->has_abs_children || has_pct_height_descendant(*l.box))) lay_cell(cell, h);
                     else { l.box->border_box.h += extra; l.box->content_box.h += extra; }
-                    const VerticalAlign va = c.is_explicit ? l.box->style.vertical_align : VerticalAlign::Top;
-                    if (va == VerticalAlign::Middle || va == VerticalAlign::Bottom) {
-                        const float dy = va == VerticalAlign::Middle ? extra * 0.5f : extra;
+                }
+                if (c.is_explicit) {
+                    const VerticalAlign va = l.box->style.vertical_align;
+                    const float room = l.box->content_box.h - l.box->flow_h;
+                    const float dy = va == VerticalAlign::Middle ? room * 0.5f : va == VerticalAlign::Bottom ? room : by_line(cell) ? base[r] - item_baseline(*l.box) : 0.0f;
+                    if (dy > 0.0f) {
                         for (auto& run : l.box->inline_runs) run.rect.y += dy;
                         for (auto& ch : l.box->children)
                             if (!is_out_of_flow(ch->style)) offset_tree(*ch, 0.0f, dy);
@@ -5865,6 +5876,7 @@ struct LayoutCtx {
         }
 
         const float natural_h = box->content_box.h;
+        box->flow_h = natural_h;
         // CSS Box Sizing L4 §6: aspect-ratio applies to all formatting contexts (Block, Flex, Grid, Table)
         if (st.aspect_ratio > 0.0f && content_w > 0.0f && !has_definite_h(st.height, containing_h)) {
             box->content_box.h = std::max(box->content_box.h, content_w / st.aspect_ratio);
@@ -5875,7 +5887,7 @@ struct LayoutCtx {
         } else if (has_definite_h(st.height, containing_h)) {
             float h = len(st.height, std::max(0.0f, containing_h), st.font_size);
             if (st.box_sizing == BoxSizing::BorderBox) h = std::max(0.0f, h - vert_pb);
-            box->content_box.h = st.display == Display::Table ? std::max(h, box->content_box.h) : h;
+            box->content_box.h = st.display == Display::Table || st.display == Display::TableCell ? std::max(h, box->content_box.h) : h; // CSS 2.1 17.5.3
         }
         if (has_definite_h(st.min_height, containing_h)) {
             float mh = len(st.min_height, std::max(0.0f, containing_h), st.font_size);

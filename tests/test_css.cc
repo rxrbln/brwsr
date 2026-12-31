@@ -2060,6 +2060,30 @@ void test_flex_column_lines() {
     }
 }
 
+// CSS 2.1 17.5.3: content of cells that are taller than it; numbers of the reference engine
+void test_cell_alignment() {
+    Browser b(1280, 800, true);
+    b.load_html(R"_(<!doctype html><style>body{margin:0;font-size:0;line-height:0}table{border-spacing:0}td{padding:0}u{display:inline-block;height:20px;width:20px}</style>
+        <div style="display:table;width:200px" id=a0><div id=a1 style="display:table-cell;width:50px"><u></u></div><div id=a2 style="display:table-cell;vertical-align:middle;height:50px"><u id=a3></u></div></div>
+        <table id=b0><tr><td id=b1 height=60><u id=b2></u><td id=b3 valign=top><u id=b4></u><td id=b5 valign=bottom style="height:10px"><u id=b6></u></table>
+        <table id=c0><tr style="vertical-align:baseline"><td id=c1 style="padding-top:20px"><u id=c2></u><td id=c3><u id=c4></u><td id=c5 style="padding-bottom:30px"><u id=c6></u></table>
+        <table id=d0><tr><td id=d1 style="height:10px"><u id=d2></u><u id=d3 style="height:30px"></u></table>
+        <table id=e0 height=100><tr><td id=e1><u id=e2></u><tr><td id=e3 style="height:20px"><u id=e4></u></table>)_", Url::parse("https://cell-alignment.test/"));
+    b.update();
+    const struct { const char* id; float x, y, h; } want[] = {
+        {"a0", 0, 0, 50}, {"a1", 0, 0, 50}, {"a2", 50, 0, 50}, {"a3", 50, 15, 20}, {"b0", 0, 50, 60}, {"b1", 0, 50, 60}, {"b2", 0, 70, 20},
+        {"b3", 20, 50, 60}, {"b4", 20, 50, 20}, {"b5", 40, 50, 60}, {"b6", 40, 90, 20}, {"c0", 0, 110, 70}, {"c1", 0, 110, 70}, {"c2", 0, 130, 20},
+        {"c3", 20, 110, 70}, {"c4", 20, 130, 20}, {"c5", 40, 110, 70}, {"c6", 40, 130, 20}, {"d0", 0, 180, 30}, {"d1", 0, 180, 30}, {"d2", 0, 190, 20},
+        {"d3", 20, 180, 30}, {"e0", 0, 210, 100}, {"e1", 0, 210, 80}, {"e2", 0, 240, 20}, {"e3", 0, 290, 20}, {"e4", 0, 290, 20}};
+    for (const auto& w : want) {
+        const LayoutBox* box = b.layout_root()->find_box(b.document()->get_element_by_id(w.id));
+        const Rect r = box ? box->border_box : Rect{-1, -1, -1, -1};
+        const bool ok = std::fabs(r.x - w.x) < 0.6f && std::fabs(r.y - w.y) < 0.6f && std::fabs(r.h - w.h) < 0.6f;
+        if (!ok) std::fprintf(stderr, "cell_alignment %s: %g %g %g, not %g %g %g\n", w.id, r.x, r.y, r.h, w.x, w.y, w.h);
+        CHECK(ok);
+    }
+}
+
 // CSS 2.1 8.3.1 and 9.5: margins of blocks, floats and clear; numbers of the reference engine
 void test_margins_collapse() {
     Browser b(1280, 800, true);
@@ -2794,6 +2818,7 @@ void run_css_tests() {
     test_unknown_keywords();
     test_floats_in_lines();
     test_flex_column_lines();
+    test_cell_alignment();
     test_margins_collapse();
     test_item_baselines();
     test_flex_lines();

@@ -61,6 +61,7 @@ struct LayoutBox {
     float mar_t = 0, mar_r = 0, mar_b = 0, mar_l = 0;
     MarginSet top_mar, bot_mar; // with those of the children that meet them
     bool  collapses = false; // nothing is between the two
+    float flow_h = 0.0f;     // height of the content, whatever the height of the box
 
     bool  is_sticky = false; // it moves with the scrolling of the page, not of a box in it
     StickyRange sticky;
