@@ -1267,6 +1267,10 @@ void test_selector_validity() {
 
 // The query functions throw for what the parser rejects; libraries then use their own engine
 void test_selector_errors() {
+    // The invalid nested use must not stay in the cache for the valid one
+    CHECK(parse_selector_list(":not(q::after)").empty() && parse_selector_list("q::after").size() == 1);
+    CHECK(parse_selector_list("q::before").size() == 1 && parse_selector_list(":not(q::before)").empty());
+
     Browser b(400, 300, true);
     b.load_html("<!doctype html><table id=t><tr id=r1 style='display:none'><td>a</td></tr><tr id=r2><td>b</td></tr></table><ul><li id=l1><li id=l2></ul>",
                 Url::parse("http://127.0.0.1:1/"));
@@ -1305,7 +1309,7 @@ void test_selector_errors() {
         const find = sel => {
             try { return [...document.querySelectorAll(sel)]; } catch (e) {}
             const m = /^(\w+):(visible|first)$/.exec(sel), all = [...document.getElementsByTagName(m[1])];
-            return m[2] === 'first' ? all.slice(0, 1) : all.filter(n => n.getClientRects().length);
+            return m[2] === 'first' ? all.slice(0, 1) : all.filter(n => getComputedStyle(n).display !== 'none');
         };
         return ['tr:visible', 'li:first', 'li'].map(s => find(s).map(n => n.id)).join(';');
     })())js") == "r2;l1;l1,l2");

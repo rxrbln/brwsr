@@ -2380,7 +2380,8 @@ SelectorListPtr parse_selector_list_cached(std::string_view input, int depth, co
         return std::make_shared<const std::vector<ComplexSelector>>(
             parse_selector_list_uncached(trimmed, depth, nest, forgiving));
     }
-    std::string key(1, forgiving ? 'f' : 's');
+    // Nested lists follow other rules: pseudo-elements are invalid there
+    std::string key(1, static_cast<char>('0' + (depth > 0 ? 2 : 0) + (forgiving ? 1 : 0)));
     key.append(trimmed);
     {
 #ifndef BRWSR_KRNL
