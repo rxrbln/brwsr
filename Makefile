@@ -113,9 +113,16 @@ rivr/$(RIVR_BUILD)/librivr-host.a: FORCE
 rivr/$(RIVR_BUILD)/libwasmjit.a: rivr/$(RIVR_BUILD)/librivr-host.a FORCE
 	$(MAKE) -C rivr BUILD=$(RIVR_BUILD) CXX="$(CXX)" CXXFLAGS="$(if $(filter 32,$(BITS)),-m32 )$(OPT) -g" HOST_BACKEND=$(shell echo $(HOST_BACKEND) | tr A-Z a-z) libwasmjit
 
-$(BUILD)/host/generated/examples/vm/jsjit.cc: rivr/examples/vm/jsjit.cc tools/js_crash_hooks.py
+# This generator runs on the build host, even for MinGW and krnl.
+HOSTCXX ?= c++
+CRASH_CONTEXT := $(wildcard tools/js_crash_context.cc)
+$(BUILD)/tools/js_crash_hooks: tools/js_crash_hooks.cc tools/js_crash_hooks.h $(CRASH_CONTEXT) tools
 	@mkdir -p $(dir $@)
-	@python3 tools/js_crash_hooks.py $< $@
+	$(HOSTCXX) -std=c++17 -O2 $(if $(CRASH_CONTEXT),-DBRWSR_CRASH_CONTEXT) $(filter %.cc,$^) -o $@
+
+$(BUILD)/host/generated/examples/vm/jsjit.cc: rivr/examples/vm/jsjit.cc $(BUILD)/tools/js_crash_hooks
+	@mkdir -p $(dir $@)
+	@$(BUILD)/tools/js_crash_hooks < $< > $@.tmp && mv $@.tmp $@
 
 $(BUILD)/host/src/js/js_engine.o: src/js/js_engine.cc $(RIVR_LIB) $(if $(filter 1,$(USE_RIVR_JS)),$(BUILD)/host/generated/examples/vm/jsjit.cc)
 	@mkdir -p $(dir $@)
@@ -184,9 +191,9 @@ KRNL_OBJ := $(KRNL_SRC:%.cc=$(KRNL_DIR)/%.o)
 
 ifeq ($(KRNL_JS),1)
 $(KRNL_DIR)/src/js/js_engine.o: $(BUILD)/krnl-generated/examples/vm/jsjit.cc
-$(BUILD)/krnl-generated/examples/vm/jsjit.cc: krnl/rivr/examples/vm/jsjit.cc tools/js_crash_hooks.py
+$(BUILD)/krnl-generated/examples/vm/jsjit.cc: krnl/rivr/examples/vm/jsjit.cc $(BUILD)/tools/js_crash_hooks
 	@mkdir -p $(dir $@)
-	@python3 tools/js_crash_hooks.py $< $@
+	@$(BUILD)/tools/js_crash_hooks < $< > $@.tmp && mv $@.tmp $@
 $(KRNL_DIR)/src/js/js_engine.o: KRNL_APP_CXXFLAGS += $(KRNL_JS_FLAGS) -Wno-unknown-warning-option -Wno-deprecated-volatile -Wno-unused-function
 endif
 

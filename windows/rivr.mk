@@ -41,7 +41,8 @@ $(OUT)/js_engine.o: src/js/js_engine.cc windows/rivr.mk $(VM)/jsjit.cc
 	@mkdir -p $(OUT)
 	$(CXX) $(JIT_FLAGS) -MMD -MP -c $< -o $@
 
-$(VM)/jsjit.cc: tools/js_crash_hooks.py
+export BRWSR_CRASH_HOOKS = $(BUILD)/tools/js_crash_hooks
+$(VM)/jsjit.cc: $(BUILD)/tools/js_crash_hooks
 
 $(OUT)/jit_dsp.o: src/media/jit_dsp.cc windows/rivr.mk
 	@mkdir -p $(OUT)

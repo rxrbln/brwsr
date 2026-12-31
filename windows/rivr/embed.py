@@ -2,10 +2,9 @@
 # SPDX-License-Identifier: GPL-2.0-only
 """Select brwsr's embedded VM without rivr's POSIX Node.js CLI and reactor."""
 from pathlib import Path
+import os
+import subprocess
 import sys
-
-sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools"))
-from js_crash_hooks import add_crash_hooks
 
 vm = Path('rivr/examples/vm')
 js = (vm / 'jsjit.cc').read_text()
@@ -62,7 +61,8 @@ js = replace_once(js, posix_cleanup, 'void JSRuntime::safeCleanupTier1() {}\n\n'
 if 'localtime_r(&tt, &lt)' in js:
     js = js.replace('localtime_r(&tt, &lt)', 'localtime_s(&lt, &tt) == 0')
 js = js[:js.index('// --- Built-in Verification Suite')]
-js = add_crash_hooks(js)
+js = subprocess.run([os.environ["BRWSR_CRASH_HOOKS"]], input=js, text=True,
+                    stdout=subprocess.PIPE, check=True).stdout
 
 # Trace the first completed native invocation when BRWSR_JIT_STATS=1 is set so
 # code generation and execution are independently observable.
