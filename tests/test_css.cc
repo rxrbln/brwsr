@@ -175,7 +175,7 @@ void test_deep_dom() {
     Styled p("div div > p { color: red }", "<div id=r></div>");
     std::vector<Node*> chain;
     Node* cur = p.doc->get_element_by_id("r");
-    for (int i = 0; i < 20000; ++i) {
+    for (int i = 0; i < 50000; ++i) {
         cur = cur->append_child(p.doc->create_element("div"));
         chain.push_back(cur);
     }
@@ -183,6 +183,10 @@ void test_deep_dom() {
     chain.push_back(cur);
     p.styles = compute_styles(*p.doc, p.sheets, 1280.0f, 800.0f);
     CHECK(p.styles.count(cur) == 1 && p.styles.at(cur).color.r == 255);
+
+    Node* root = p.doc->root.get();
+    for (const char* sel : {"p", "div div > p", "p:not(.a)"}) CHECK(query_selector(root, sel) == cur && query_selector_all(root, sel).size() == 1);
+    CHECK(query_selector(root, ".none") == nullptr && query_selector_all(root, "div div").size() == 50000);
 
     p.doc->dirty_style = false;
     p.doc->mark_style_dirty(chain[1]);
