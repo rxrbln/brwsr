@@ -320,6 +320,7 @@ private:
     void run_scripts(Node* node);
     int64_t initial_load_elapsed_ms() const;
     int64_t initial_load_remaining_ms() const;
+    void update_page(bool load_page_iframes);
     void recompute_styles();
     void paint_chrome(std::vector<DrawCmd>& dst);
     const Stylesheet* sheet_cache_get(const std::string& key);

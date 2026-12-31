@@ -900,7 +900,8 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
     // BEFORE heavy JS bundles execute so the user can read and scroll at 120 FPS right away.
     if (_on_progress) {
         _doc->mark_dirty();
-        update();
+        // Loading srcdoc now would cache the frame before its scripts can run.
+        update_page(/*load_page_iframes=*/false);
         _on_progress(0.48f, true);
         if (_is_cancelled && _is_cancelled()) return false;
     }
@@ -1762,6 +1763,8 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
                static_cast<int>(std::round(_layout_w)),
                static_cast<int>(std::round(_layout_h)),
                _dpr, is_touch_device(), _fonts_holder);
+    // The initial paint could not notify the newly attached runtime.
+    _layout_notified = false;
     sync_js_visual_viewport();
     load_iframes(false);
     collect_media_elements(false);
@@ -4190,9 +4193,13 @@ bool Browser::tick_css_transitions(float dt_sec) {
 }
 
 void Browser::update() {
+    update_page(/*load_page_iframes=*/true);
+}
+
+void Browser::update_page(bool load_page_iframes) {
     drain_async_fetches();
     if (!_doc) return;
-    if (_doc->resources_dirty || _headless) {
+    if (load_page_iframes && (_doc->resources_dirty || _headless)) {
         load_iframes();
     }
     render_dirty_iframes();

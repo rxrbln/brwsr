@@ -465,6 +465,34 @@ void test_js_dom_integration() {
     CHECK(web_res == "v1|hello|true|true|true|true|AB");
 }
 
+void test_navigation_first_paint() {
+    brwsr::Browser browser(640, 480, true);
+    auto& js = browser.js_engine();
+    if (!js.available()) return;
+
+    CHECK(browser.load_html("<p>Home</p>", brwsr::Url::parse("https://example.com/")));
+    CHECK(js.eval("1 + 1"));
+
+    bool painted = false;
+    browser.set_progress_callback([&](float, bool has_content) {
+        if (!has_content || painted) return;
+        painted = true;
+        const auto page = browser.page_display_list_snapshot();
+        CHECK(page && !page->cmds.empty());
+        CHECK(!js.eval("1 + 1"));
+        const auto* frame = browser.document()->get_element_by_id("frame");
+        CHECK(frame && !frame->iframe_doc);
+    });
+    CHECK(browser.load_html(
+        "<p>Next page</p>"
+        "<iframe id='frame' srcdoc=\"<script>window.value = 42;</script>\"></iframe>"
+        "<script>window.frameValue = document.getElementById('frame').contentWindow.value;</script>",
+        brwsr::Url::parse("https://example.com/next")));
+    CHECK(painted);
+    std::string result;
+    CHECK(js.eval("window.frameValue", &result) && result == "42");
+}
+
 void test_headless_browser_render() {
     brwsr::Browser b(800, 500, true);
     CHECK(b.navigate("about:home"));
@@ -9407,6 +9435,7 @@ int main() {
     test_jxl_decoder();
     test_ttf_font();
     test_js_dom_integration();
+    test_navigation_first_paint();
     test_headless_browser_render();
     test_tiled_scroll_and_blending();
     test_modern_web_standards();
