@@ -229,7 +229,7 @@ void test_style_names() {
 }
 
 void test_document_members() {
-    Page p("<html><body><a name='n'></a><embed></body></html>");
+    Page p("<!doctype html><html><body><a name='n'></a><embed></body></html>");
     CHECK(p.expect("[document.scrollingElement === document.documentElement, document.anchors.length, document.embeds.length, document.children[0].localName, document.contentType, document.prerendering].join()",
                    "true,1,1,html,text/html,false"));
     CHECK(p.expect("document.dir = 'rtl'; document.documentElement.getAttribute('dir') + document.dir", "rtlrtl"));
@@ -1069,6 +1069,17 @@ void test_media_query_lists() {
     CHECK(run("m.matches + ' ' + got.join()") == "true on true,(min-width: 700px),change,true,true");
 }
 
+void test_document_mode_and_pageshow() {
+    for (const char* doctype : {"", "<!doctype html>"}) {
+        brwsr::Browser b(600, 400, true);
+        b.load_html(std::string(doctype) + "<html><body><script>var got = []; for (const t of ['load', 'pageshow']) addEventListener(t, (e) => got.push(e.type, e.persisted, e instanceof PageTransitionEvent));</script></body></html>",
+                    brwsr::Url::parse("https://example.com/"));
+        std::string out;
+        b.js_engine().eval("document.compatMode + ' ' + got.join()", &out);
+        CHECK(out == std::string(*doctype ? "CSS1Compat" : "BackCompat") + " load,,false,pageshow,false,true");
+    }
+}
+
 } // namespace
 
 void run_web_api_tests() {
@@ -1119,4 +1130,5 @@ void run_web_api_tests() {
     test_geometry();
     test_element_namespaces();
     test_media_query_lists();
+    test_document_mode_and_pageshow();
 }

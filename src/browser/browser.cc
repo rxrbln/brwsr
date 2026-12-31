@@ -2747,6 +2747,7 @@ void Browser::finish_document_load() {
     _js.page_step("loadEventStart");
     _js.dispatch_window_event("load");
     _js.page_step("loadEventEnd");
+    _js.dispatch_window_event("pageshow");
 }
 
 void Browser::collect_resources(Node* root) {

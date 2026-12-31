@@ -9982,7 +9982,6 @@ R"JS(
       d.URL = ilocObj.href;
       d.documentURI = ilocObj.href;
       if (!d.readyState) d.readyState = 'interactive';
-      if (!d.compatMode) d.compatMode = 'CSS1Compat';
       if (!d.visibilityState) d.visibilityState = 'visible';
       if (d.hidden === undefined) d.hidden = false;
       if (d._cookie === undefined) d._cookie = '';
@@ -12362,7 +12361,6 @@ R"JS(
     doc._readyState = 'interactive';
     doc.visibilityState = 'visible';
     doc.hidden = false;
-    doc.compatMode = 'CSS1Compat';
     doc.contentType = 'text/html';
     doc._defaultView = G;
     doc._xmlVersion = null;
@@ -12535,6 +12533,7 @@ R"JS(
       characterSet: _docConstant('characterSet', (d) => _H.__brwsr_doc_encoding(d)),
       charset: _docConstant('charset', (d) => _H.__brwsr_doc_encoding(d)),
       inputEncoding: _docConstant('inputEncoding', (d) => _H.__brwsr_doc_encoding(d)),
+      compatMode: _docConstant('compatMode', (d) => _H.__brwsr_doc_quirks(d) ? 'BackCompat' : 'CSS1Compat'),
       contentType: _docConstant('contentType', (d) => d instanceof HTMLDocument ? 'text/html' : 'application/xml'),
       prerendering: { get() { return false; }, enumerable: true, configurable: true },
       wasDiscarded: { get() { return false; }, enumerable: true, configurable: true },
@@ -20217,7 +20216,6 @@ static JSVal get_or_create_iframe_doc_obj(DomBridge* br, JSRuntime* r, Node* n) 
         return JS_TRUE;
     }, "hasFocus"));
     r->setObjProp(dobj, r->internProp("readyState"), fromPtr(TAG_STR, r->newString("complete")));
-    r->setObjProp(dobj, r->internProp("compatMode"), fromPtr(TAG_STR, r->newString("CSS1Compat")));
     r->setObjProp(dobj, r->internProp("visibilityState"), fromPtr(TAG_STR, r->newString("visible")));
     r->setObjProp(dobj, r->internProp("hidden"), JS_FALSE);
     r->gcTop = gf.prev;
@@ -24443,6 +24441,11 @@ void init_dom_bindings(DomBridge* b) {
         return fromPtr(TAG_STR, r->newString(encoding_name(loaded ? n->owner_doc->encoding : Encoding::Utf8)));
     }, "__brwsr_doc_encoding"));
 
+    set_hook(b, rt, "__brwsr_doc_quirks", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        const Node* n = argc ? unwrap_node(r, a[0]) : nullptr;
+        return n && n->owner_doc && n == n->owner_doc->root.get() && n->owner_doc->quirks ? JS_TRUE : JS_FALSE;
+    }, "__brwsr_doc_quirks"));
+
     set_hook(b, rt, "__brwsr_iframe_doc", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
         auto* br = get_bridge(r);
         if (!br || !br->doc || argc < 1) return JS_NULL;
@@ -27030,13 +27033,16 @@ bool JsEngine::send_iframe_window(Node* iframe, std::string_view event_type, std
         }
         JSVal disp = event_type.empty() ? JS_UNDEF : rt.getProp(roots[1], rt.internProp("dispatchEvent"));
         if (isTag(disp, TAG_FUNC)) {
-            JSObject* ev = new_event(*b, new_url.empty() ? nullptr : event_proto(*b, "HashChangeEvent"), event_type, 0);
-            roots[2] = fromPtr(TAG_OBJ, ev);
-            if (!new_url.empty()) {
-                rt.setObjProp(ev, event_key(b, "oldURL"), fromPtr(TAG_STR, rt.newString(old_url)));
-                rt.setObjProp(ev, event_key(b, "newURL"), fromPtr(TAG_STR, rt.newString(new_url)));
+            for (const std::string_view type : {event_type, std::string_view(event_type == "load" ? "pageshow" : "")}) {
+                if (type.empty()) break;
+                JSObject* ev = new_event(*b, event_proto(*b, !new_url.empty() ? "HashChangeEvent" : type == "pageshow" ? "PageTransitionEvent" : "Event"), type, 0);
+                roots[2] = fromPtr(TAG_OBJ, ev);
+                if (!new_url.empty()) {
+                    rt.setObjProp(ev, event_key(b, "oldURL"), fromPtr(TAG_STR, rt.newString(old_url)));
+                    rt.setObjProp(ev, event_key(b, "newURL"), fromPtr(TAG_STR, rt.newString(new_url)));
+                }
+                rt.call(disp, roots[1], &roots[2], 1);
             }
-            rt.call(disp, roots[1], &roots[2], 1);
             rt.drainMicrotasks();
         }
         rt.errTop = ef.prev;
@@ -27403,7 +27409,7 @@ bool fire_touch_event(DomBridge& br, JSRuntime& rt, std::string_view event_type,
 }
 
 bool fire_window_event(DomBridge& br, JSRuntime& rt, std::string_view event_type) {
-    JSObject* ev = new_event(br, nullptr, event_type, 0);
+    JSObject* ev = new_event(br, event_type == "pageshow" ? event_proto(br, "PageTransitionEvent") : nullptr, event_type, 0);
     JSVal ev_root = fromPtr(TAG_OBJ, ev);
     GcFrame gf{rt.gcTop, &ev_root, 1};
     rt.gcTop = &gf;
