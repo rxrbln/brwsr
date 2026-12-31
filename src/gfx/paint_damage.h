@@ -45,6 +45,12 @@ struct PaintSnapshot {
         int  margin = 0; // distance over which it spreads what is below
     };
 
+    struct Layer {
+        size_t item = 0;     // of the group, for its bounds
+        float  reach = 0.0f; // distance over which it and the layers around it spread content
+        int    parent = -1;
+    };
+
     PaintSnapshot(const DisplayList& dl, float raster_scale);
 
     uint64_t generation = 0;
@@ -52,6 +58,7 @@ struct PaintSnapshot {
     Color    clear_color;
     std::vector<PaintItem> items;
     std::vector<Backdrop>  backdrops; // in paint order
+    std::vector<Layer>     layers;    // every layer after its parent
 };
 
 // Adds the bounds of everything that `a` and `b` do not paint the same way and in the same order.
@@ -62,5 +69,8 @@ PixelRegion damage_within(const PaintSnapshot& now, const std::vector<Rect>& cha
 
 // The area that has to be painted to get the right pixels in `area`, larger if a backdrop blur reads beyond it.
 PixelRect raster_input(const PaintSnapshot& snap, const PixelRect& area);
+
+// Pixels of the layer surfaces that exist at the same time while `area` is painted.
+int64_t layer_pixels(const PaintSnapshot& snap, const PixelRect& area);
 
 } // namespace brwsr

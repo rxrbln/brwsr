@@ -77,10 +77,14 @@ public:
     // Clear all cached tiles (queuing any GL textures for deletion).
     void clear();
 
+    // Tiles are painted at the same time while their layer surfaces stay below this; 0 takes it from the memory profile.
+    void set_surface_limit(size_t bytes) { _surface_limit = bytes; }
+
     // Diagnostics / telemetry
     uint64_t cache_hits() const { return _hits; }
     uint64_t cache_misses() const { return _misses; }
     uint64_t painted_pixels() const { return _painted_px; }
+    uint64_t shared_passes() const { return _shared_passes; }
     size_t   tile_count() const { return _tiles.size(); }
     size_t   max_tiles() const { return _max_tiles; }
 
@@ -118,6 +122,8 @@ private:
     uint64_t _hits = 0;
     uint64_t _misses = 0;
     uint64_t _painted_px = 0;
+    uint64_t _shared_passes = 0;
+    size_t   _surface_limit = 0;
 };
 
 } // namespace brwsr

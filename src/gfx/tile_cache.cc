@@ -389,13 +389,14 @@ void TileCache::run_jobs(const DisplayList& dl, FontEngine& fonts, const std::ve
     prewarm_areas(dl, *_snapshot, fonts, input);
     const DisplayIndex index(dl.cmds);
 
-    auto run = [&](size_t j) {
-        SurfaceTile& slot = _tiles[jobs[j].slot];
-        const PixelRect& a = jobs[j].area;
-        const PixelRect& in = input[j];
-        const int top = slot.index * kTileHeight;
-        if (in.x0 == a.x0 && in.x1 == a.x1 && in.y0 == a.y0 + top && in.y1 == a.y1 + top) {
-            SoftwareRenderer::render_area(dl, index, fonts, slot.rgba.data(), slot.width, a, 0.0f, static_cast<float>(-top), scale);
+    // Paints the area `in` once for the jobs [first, last), whose input it contains.
+    auto paint = [&](const PixelRect& in, size_t first, size_t last) {
+        const SurfaceTile& only = _tiles[jobs[first].slot];
+        const int only_top = only.index * kTileHeight;
+        const PixelRect& o = jobs[first].area;
+        if (last - first == 1 && in.x0 == o.x0 && in.x1 == o.x1 && in.y0 == o.y0 + only_top && in.y1 == o.y1 + only_top) {
+            SoftwareRenderer::render_area(dl, index, fonts, _tiles[jobs[first].slot].rgba.data(), only.width, o, 0.0f,
+                                          static_cast<float>(-only_top), scale);
             return;
         }
         // A backdrop blur reads beyond the area, so that part is painted too, but not kept.
@@ -403,11 +404,39 @@ void TileCache::run_jobs(const DisplayList& dl, FontEngine& fonts, const std::ve
         std::vector<uint8_t> tmp(static_cast<size_t>(w) * static_cast<size_t>(h) * 4u);
         SoftwareRenderer::render_area(dl, index, fonts, tmp.data(), w, {0, 0, w, h},
                                       static_cast<float>(-in.x0), static_cast<float>(-in.y0), scale);
-        for (int y = a.y0; y < a.y1; ++y)
-            std::memcpy(slot.rgba.data() + (static_cast<size_t>(y) * static_cast<size_t>(slot.width) + static_cast<size_t>(a.x0)) * 4u,
-                        tmp.data() + (static_cast<size_t>(y + top - in.y0) * static_cast<size_t>(w) + static_cast<size_t>(a.x0 - in.x0)) * 4u,
-                        static_cast<size_t>(a.x1 - a.x0) * 4u);
+        for (size_t j = first; j < last; ++j) {
+            SurfaceTile& slot = _tiles[jobs[j].slot];
+            const PixelRect& a = jobs[j].area;
+            const int top = slot.index * kTileHeight;
+            for (int y = a.y0; y < a.y1; ++y)
+                std::memcpy(slot.rgba.data() + (static_cast<size_t>(y) * static_cast<size_t>(slot.width) + static_cast<size_t>(a.x0)) * 4u,
+                            tmp.data() + (static_cast<size_t>(y + top - in.y0) * static_cast<size_t>(w) + static_cast<size_t>(a.x0 - in.x0)) * 4u,
+                            static_cast<size_t>(a.x1 - a.x0) * 4u);
+        }
     };
+    auto run = [&](size_t j) { paint(input[j], j, j + 1); };
+
+    // Wide blurs make every tile paint nearly the whole stack of layers. If that needs too much memory at the same
+    // time, neighbouring tiles share one pass, and the passes follow each other.
+    const int64_t limit = static_cast<int64_t>(_surface_limit ? _surface_limit : active_memory_profile().tile_cache_max_bytes * 2u) / 4;
+    int64_t surfaces = 0;
+    if (jobs.size() > 1) for (const PixelRect& in : input) surfaces += layer_pixels(*_snapshot, in);
+    if (surfaces > limit) {
+        for (size_t first = 0; first < jobs.size();) {
+            PixelRect in = input[first];
+            size_t last = first + 1;
+            for (; last < jobs.size(); ++last) {
+                const PixelRect& n = input[last];
+                const PixelRect u{std::min(in.x0, n.x0), std::min(in.y0, n.y0), std::max(in.x1, n.x1), std::max(in.y1, n.y1)};
+                if (static_cast<int64_t>(u.x1 - u.x0) * (u.y1 - u.y0) > limit) break;
+                in = u;
+            }
+            paint(in, first, last);
+            ++_shared_passes;
+            first = last;
+        }
+        return;
+    }
     constexpr int64_t kSerialPixels = 128 * 1024; // less than this is done before other threads have started
     if (jobs.size() == 1 || total <= kSerialPixels) {
         for (size_t j = 0; j < jobs.size(); ++j) run(j);

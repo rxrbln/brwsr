@@ -989,6 +989,47 @@ void test_damage_size() {
 }
 
 // The blur of an element across the border of two tiles sees the pixels on both sides.
+// Tiles that share a pass because of their wide layers look like tiles painted one by one.
+void test_shared_layers() {
+    constexpr int W = 320;
+    FontEngine fonts;
+    const auto img = make_image(8, 8, [](int x, int y) { return Color::rgb(static_cast<uint8_t>(x * 30), static_cast<uint8_t>(y * 30), 90); });
+    int worst = 0;
+    for (uint32_t seed = 1; seed <= 20; ++seed) {
+        Rng g{seed * 104729u};
+        DisplayList dl;
+        dl.content_height = 1500;
+        dl.generation = 1;
+        random_commands(g, dl.cmds, 4, 1, img);
+        for (int i = 0; i < 3; ++i) {
+            auto l = std::make_shared<LayerParams>();
+            l->filters.push_back({FilterOp::Kind::Blur, g.real(20, 400), 0, 0, Color()});
+            dl.cmds.push_back(DisplayList::push_layer_cmd(l));
+        }
+        dl.fill_rect({0, 0, W, 1500}, Color::rgb(20, 60, 200));
+        random_commands(g, dl.cmds, 6, 1, img);
+        for (int i = 0; i < 3; ++i) DisplayList::pop_layer_into(dl.cmds);
+        random_commands(g, dl.cmds, 4, 1, img);
+        TileCache apart, shared, bands;
+        apart.set_surface_limit(size_t{1} << 40);
+        shared.set_surface_limit(W * (1536 + 2 * 512) * 4); // a backdrop blur can read up to 512 px beyond the tiles
+        bands.set_surface_limit(W * 1100 * 4);
+        for (TileCache* tc : {&apart, &shared, &bands}) tc->prepare(dl, fonts, W, 0, 1500, 1, 0);
+        if (shared.shared_passes() != 1 || bands.shared_passes() < 2)
+            std::fprintf(stderr, "  seed %u: %d shared and %d band passes\n", seed, static_cast<int>(shared.shared_passes()), static_cast<int>(bands.shared_passes()));
+        CHECK(apart.shared_passes() == 0 && shared.shared_passes() == 1 && bands.shared_passes() > 1);
+        for (const TileCache* tc : {&shared, &bands}) {
+            for (int t = 0; t < 3; ++t) {
+                const SurfaceTile* a = apart.find_tile(t, 1, W);
+                const SurfaceTile* b = tc->find_tile(t, 1, W);
+                if (!a || !b || a->rgba.size() != b->rgba.size()) { worst = 255; continue; }
+                for (size_t i = 0; i < a->rgba.size(); ++i) worst = std::max(worst, std::abs(a->rgba[i] - b->rgba[i]));
+            }
+        }
+    }
+    CHECK(worst <= 2);
+}
+
 // A change is carried into the next tile by two backdrops, the first of which lies completely outside of that tile.
 void test_backdrop_chain() {
     FontEngine fonts;
@@ -1681,6 +1722,7 @@ void run_gfx_tests() {
     test_partial_raster();
     test_damage_size();
     test_half_pixels();
+    test_shared_layers();
     test_backdrop_chain();
     test_backdrop_band_seam();
     test_svg_clip_from_style();

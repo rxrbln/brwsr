@@ -96,6 +96,7 @@ PaintSnapshot::PaintSnapshot(const DisplayList& dl, float raster_scale)
         float  spread;
         size_t item;
         Rect   bounds;
+        int    layer;
     };
     State st;
     float m[6] = {raster_scale, 0.0f, 0.0f, raster_scale, 0.0f, 0.0f};
@@ -103,6 +104,7 @@ PaintSnapshot::PaintSnapshot(const DisplayList& dl, float raster_scale)
     float spread = 0.0f;       // how far the filters of the open layers carry content, in pixels
     std::vector<State> clips;
     std::vector<Group> groups;
+    int layer = -1; // innermost open one
     items.reserve(dl.cmds.size());
 
     auto extent = [&](const Rect& r) -> Rect {
@@ -118,6 +120,7 @@ PaintSnapshot::PaintSnapshot(const DisplayList& dl, float raster_scale)
         std::copy(g.m, g.m + 6, m);
         unit = g.scale;
         spread = g.spread;
+        layer = g.layer;
         items[g.item].bounds = g.bounds;
         // The end is an item too, so that joining or splitting groups counts as a change.
         items.push_back({mix(items[g.item].hash, 1), g.bounds, items[g.item].cmd, unit});
@@ -140,13 +143,15 @@ PaintSnapshot::PaintSnapshot(const DisplayList& dl, float raster_scale)
             continue;
         case DrawOp::PushTransform:
         case DrawOp::PushLayer: {
-            Group g{st, clips.size(), {}, unit, spread, items.size(), {}};
+            Group g{st, clips.size(), {}, unit, spread, items.size(), {}, layer};
             std::copy(m, m + 6, g.m);
             groups.push_back(g);
             st.context = hash_draw_cmd(st.context, cmd);
             items.push_back({st.context, {}, static_cast<uint32_t>(i), unit});
             if (cmd.op == DrawOp::PushLayer) {
                 if (cmd.layer) spread += filter_outset(cmd.layer->filters) * unit;
+                layers.push_back({items.size() - 1, spread, layer});
+                layer = static_cast<int>(layers.size()) - 1;
                 continue;
             }
             const float* t = cmd.transform;
@@ -246,6 +251,19 @@ PixelRect raster_input(const PaintSnapshot& snap, const PixelRect& area) {
         if (!hit.empty()) need = join(need, grow(hit, b.margin).intersect(to_pixels(b.source, 0.0f))).intersect(limit);
     }
     return need;
+}
+
+int64_t layer_pixels(const PaintSnapshot& snap, const PixelRect& area) {
+    std::vector<int64_t> sum(snap.layers.size());
+    int64_t most = 0;
+    for (size_t i = 0; i < sum.size(); ++i) {
+        const PaintSnapshot::Layer& l = snap.layers[i];
+        const int reach = static_cast<int>(std::min(std::ceil(l.reach), 1e8f));
+        sum[i] = area_of(to_pixels(snap.items[l.item].bounds, 0.0f).intersect(grow(area, reach)));
+        if (sum[i] > 0 && l.parent >= 0) sum[i] += sum[static_cast<size_t>(l.parent)];
+        most = std::max(most, sum[i]);
+    }
+    return most;
 }
 
 } // namespace brwsr
