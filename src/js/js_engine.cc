@@ -356,6 +356,7 @@ struct DomBridge {
     std::unordered_map<uint32_t, std::unique_ptr<Node>> detached_nodes;
     // Roots of the documents without a window (DOMParser, DOMImplementation); true for XML
     std::unordered_map<uint32_t, bool> inert_documents;
+    std::unordered_map<uint32_t, uint32_t> made_by; // nodes that such a document created, with its root
     uint64_t win_name_gen = 0;
     std::unordered_map<std::string, std::vector<Node*>> win_name_map;
     std::unordered_map<uint32_t, std::string> crypto_nonces;
@@ -1011,6 +1012,16 @@ Node* document_root(JSRuntime* rt, DomBridge* b, JSVal v) {
 Node* inert_root(JSRuntime* rt, DomBridge* b, JSVal v) {
     if (!b || !isTag(v, TAG_OBJ) || asPtr<JSObject>(v) == b->doc_obj) return nullptr;
     return unwrap_node(rt, v);
+}
+
+JSVal wrap_node(DomBridge* b, Node* n);
+
+// A node that a method of the document `th` made
+JSVal wrap_new_node(JSRuntime* rt, DomBridge* b, JSVal th, std::unique_ptr<Node> made) {
+    Node* n = made.get();
+    b->detached_nodes[n->id] = std::move(made);
+    if (const Node* root = document_root(rt, b, th); is_inert_document(b, root)) b->made_by[n->id] = root->id;
+    return wrap_node(b, n);
 }
 
 Node* child_of_html(Node* root, std::initializer_list<std::string_view> tags) {
@@ -11771,8 +11782,12 @@ R"JS(
     doc._defaultView = G;
     doc._currentScript = null;
     doc._xmlVersion = null;
-    for (const name of ['characterSet', 'charset', 'inputEncoding'])
-      Object.defineProperty(Document.prototype, name, { get() { return _H.__brwsr_doc_encoding(this); }, enumerable: true, configurable: true });
+    // The page and frames set theirs by assignment
+    const _docConstant = (name, get) => ({
+      get() { return get(this); },
+      set(value) { Object.defineProperty(this, name, { value, writable: true, enumerable: true, configurable: true }); },
+      enumerable: true, configurable: true
+    });
     Object.defineProperties(Document.prototype, {
       readyState: {
         get() { return this._readyState !== undefined ? this._readyState : 'complete'; },
@@ -11911,7 +11926,32 @@ R"JS(
       scripts: { get() { return this.getElementsByTagName('script'); }, enumerable: true, configurable: true },
       links: { get() { return this.querySelectorAll('a[href]'); }, enumerable: true, configurable: true },
       images: { get() { return this.getElementsByTagName('img'); }, enumerable: true, configurable: true },
-      forms: { get() { return this.getElementsByTagName('form'); }, enumerable: true, configurable: true }
+      forms: { get() { return this.getElementsByTagName('form'); }, enumerable: true, configurable: true },
+      embeds: { get() { return this.getElementsByTagName('embed'); }, enumerable: true, configurable: true },
+      plugins: { get() { return this.embeds; }, enumerable: true, configurable: true },
+      anchors: { get() { return this.querySelectorAll('a[name]'); }, enumerable: true, configurable: true },
+      children: {
+        get() { const c = new HTMLCollection(), root = this.documentElement; if (root) c.push(root); return c; },
+        enumerable: true, configurable: true
+      },
+      // CSSOM View 5: in quirks mode the body, null while it scrolls by itself
+      scrollingElement: {
+        get() { return this.compatMode === 'BackCompat' ? this.body : this.documentElement; },
+        enumerable: true, configurable: true
+      },
+      dir: {
+        get() { const root = this.documentElement; return root && root.localName === 'html' ? root.dir : ''; },
+        set(v) { const root = this.documentElement; if (root && root.localName === 'html') root.dir = v; },
+        enumerable: true, configurable: true
+      },
+      characterSet: _docConstant('characterSet', (d) => _H.__brwsr_doc_encoding(d)),
+      charset: _docConstant('charset', (d) => _H.__brwsr_doc_encoding(d)),
+      inputEncoding: _docConstant('inputEncoding', (d) => _H.__brwsr_doc_encoding(d)),
+      contentType: _docConstant('contentType', (d) => d instanceof XMLDocument ? 'application/xml' : 'text/html'),
+      prerendering: { get() { return false; }, enumerable: true, configurable: true },
+      wasDiscarded: { get() { return false; }, enumerable: true, configurable: true },
+      webkitHidden: { get() { return this.hidden; }, enumerable: true, configurable: true },
+      webkitVisibilityState: { get() { return this.visibilityState; }, enumerable: true, configurable: true }
     });
     const _collectStyleSheets = () => {
       const out = [];
@@ -18540,6 +18580,8 @@ void install_native_dom_prototypes(DomBridge* b, JSObject* node_proto, JSObject*
                     Node* top = n;
                     while (top->parent || top->shadow_host) top = top->parent ? top->parent : top->shadow_host;
                     if (is_inert_document(br, top)) return wrap_node(br, top);
+                    if (const auto made = br->made_by.find(top->id); made != br->made_by.end())
+                        if (const auto doc = br->node_ptrs.find(made->second); doc != br->node_ptrs.end()) return wrap_node(br, doc->second);
                 }
                 if (n->owner_doc && n->owner_doc->root) return wrap_node(br, n->owner_doc->root.get());
             }
@@ -20205,59 +20247,44 @@ void init_dom_bindings(DomBridge* b) {
         return live_list(br, document_root(r, br, th), LiveList::Kind::Class, name, true);
     }, "getElementsByClassName"));
 
-    rt->setObjProp(b->doc_obj, rt->internProp("createElement"), make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+    rt->setObjProp(b->doc_obj, rt->internProp("createElement"), make_native_fn(rt, [](JSRuntime* r, JSVal th, const JSVal* a, u32 argc) -> JSVal {
         auto* br = get_bridge(r);
         Document* doc = br ? br->doc : nullptr;
         if (!doc || argc == 0) return JS_NULL;
         auto el = doc->create_element(r->toString(a[0]));
-        Node* raw = el.get();
-        uint32_t nid = raw->id;
-        br->detached_nodes[nid] = std::move(el);
-        return wrap_node(br, raw);
+        return wrap_new_node(r, br, th, std::move(el));
     }, "createElement"));
 
-    rt->setObjProp(b->doc_obj, rt->internProp("createElementNS"), make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+    rt->setObjProp(b->doc_obj, rt->internProp("createElementNS"), make_native_fn(rt, [](JSRuntime* r, JSVal th, const JSVal* a, u32 argc) -> JSVal {
         auto* br = get_bridge(r);
         Document* doc = br ? br->doc : nullptr;
         if (!doc || argc < 2) return JS_NULL;
         auto el = doc->create_element(r->toString(a[1]));
-        Node* raw = el.get();
-        uint32_t nid = raw->id;
-        br->detached_nodes[nid] = std::move(el);
-        return wrap_node(br, raw);
+        return wrap_new_node(r, br, th, std::move(el));
     }, "createElementNS"));
 
-    rt->setObjProp(b->doc_obj, rt->internProp("createTextNode"), make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+    rt->setObjProp(b->doc_obj, rt->internProp("createTextNode"), make_native_fn(rt, [](JSRuntime* r, JSVal th, const JSVal* a, u32 argc) -> JSVal {
         auto* br = get_bridge(r);
         Document* doc = br ? br->doc : nullptr;
         if (!doc) return JS_NULL;
         auto tn = doc->create_text(argc > 0 ? r->toString(a[0]) : std::string{});
-        Node* raw = tn.get();
-        uint32_t nid = raw->id;
-        br->detached_nodes[nid] = std::move(tn);
-        return wrap_node(br, raw);
+        return wrap_new_node(r, br, th, std::move(tn));
     }, "createTextNode"));
 
-    rt->setObjProp(b->doc_obj, rt->internProp("createComment"), make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+    rt->setObjProp(b->doc_obj, rt->internProp("createComment"), make_native_fn(rt, [](JSRuntime* r, JSVal th, const JSVal* a, u32 argc) -> JSVal {
         auto* br = get_bridge(r);
         Document* doc = br ? br->doc : nullptr;
         if (!doc) return JS_NULL;
         auto cn = doc->create_comment(argc > 0 ? r->toString(a[0]) : std::string{});
-        Node* raw = cn.get();
-        uint32_t nid = raw->id;
-        br->detached_nodes[nid] = std::move(cn);
-        return wrap_node(br, raw);
+        return wrap_new_node(r, br, th, std::move(cn));
     }, "createComment"));
 
-    rt->setObjProp(b->doc_obj, rt->internProp("createDocumentFragment"), make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal*, u32) -> JSVal {
+    rt->setObjProp(b->doc_obj, rt->internProp("createDocumentFragment"), make_native_fn(rt, [](JSRuntime* r, JSVal th, const JSVal*, u32) -> JSVal {
         auto* br = get_bridge(r);
         Document* doc = br ? br->doc : nullptr;
         if (!doc) return JS_NULL;
         auto frag = doc->create_element("#document-fragment");
-        Node* raw = frag.get();
-        uint32_t nid = raw->id;
-        br->detached_nodes[nid] = std::move(frag);
-        return wrap_node(br, raw);
+        return wrap_new_node(r, br, th, std::move(frag));
     }, "createDocumentFragment"));
 
     rt->setObjProp(b->doc_obj, rt->internProp("contains"), make_native_fn(rt, [](JSRuntime* r, JSVal th, const JSVal* a, u32 argc) -> JSVal {
@@ -24551,6 +24578,7 @@ struct JsEngine::Impl {
         b.frame_navigators.clear();
         b.detached_nodes.clear();
         b.inert_documents.clear();
+        b.made_by.clear();
     }
 
     void detach() {
@@ -24631,6 +24659,7 @@ void cleanup_reclaimed_subtree(DomBridge* b, Node* top) {
             b->iframe_doc_wrappers.erase(id);
             b->iframe_root_to_el.erase(id);
             b->inert_documents.erase(id);
+            b->made_by.erase(id);
             b->iframe_doc_urls.erase(id);
         });
     }

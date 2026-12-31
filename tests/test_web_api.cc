@@ -222,6 +222,18 @@ void test_style_names() {
     CHECK(p.expect("try { getComputedStyle({}); } catch (e) { e.name }", "TypeError"));
 }
 
+void test_document_members() {
+    Page p("<html><body><a name='n'></a><embed></body></html>");
+    CHECK(p.expect("[document.scrollingElement === document.documentElement, document.anchors.length, document.embeds.length, document.children[0].localName, document.contentType, document.prerendering].join()",
+                   "true,1,1,html,text/html,false"));
+    CHECK(p.expect("document.dir = 'rtl'; document.documentElement.getAttribute('dir') + document.dir", "rtlrtl"));
+    CHECK(p.expect("const d = document.implementation.createHTMLDocument('x'), x = new DOMParser().parseFromString('<r/>', 'text/xml');"
+                   " [d.scrollingElement === d.documentElement, d.children.length, d.charset, d.contentType, x.contentType].join()", "true,1,UTF-8,text/html,application/xml"));
+    CHECK(p.expect("['createElement', 'createTextNode', 'createComment'].map(f => d[f]('i').ownerDocument === d).join() + (d.createDocumentFragment().ownerDocument === d)"
+                   " + (d.createElement('b').appendChild(d.createTextNode('t')).ownerDocument === d) + (document.createElement('i').ownerDocument === document)", "true,true,truetruetruetrue"));
+    CHECK(p.expect("document.body.appendChild(d.createElement('i')).ownerDocument === document", "true"));
+}
+
 } // namespace
 
 void run_web_api_tests() {
@@ -233,4 +245,5 @@ void run_web_api_tests() {
     test_element_interfaces();
     test_fetch_body();
     test_style_names();
+    test_document_members();
 }
