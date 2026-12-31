@@ -1132,6 +1132,30 @@ void test_frame_fragment_navigation() {
     }
 }
 
+void test_document_scroll_reset() {
+    Browser b(400, 300, true);
+    const std::string html = "<body style='margin:0'><div style='height:2000px'></div>"
+                             "<div id=target style='height:2000px'></div>";
+    const std::string page = "data:text/html," + html;
+    CHECK(b.navigate(page));
+    b.set_scroll_y(768);
+    const auto before = b.scroll_requests();
+    // Loading notifications can reach the window before the new document does.
+    bool saw_old_view = false;
+    b.set_progress_callback([&](float, bool painted) {
+        if (!painted && b.scroll_y() == 768) saw_old_view = true;
+    });
+    CHECK(b.navigate(page + "<p>next</p>"));
+    CHECK(saw_old_view && b.scroll_requests() != before && b.scroll_y() == 0);
+    b.set_scroll_y(320);
+    b.go_back();
+    CHECK(b.scroll_y() == 768);
+    b.go_forward();
+    CHECK(b.scroll_y() == 320);
+    CHECK(b.load_html(html, Url::parse("https://example.test/page#target")));
+    CHECK(b.scroll_y() == 2000);
+}
+
 // history.back(), forward() and go() of a page: popstate inside the document, a load across documents.
 void test_history_traversal() {
     Browser b(400, 300, true);
@@ -2329,6 +2353,7 @@ void run_life_tests() {
     test_fragment_navigation();
     test_frame_fragment_navigation();
     test_frame_location_changes();
+    test_document_scroll_reset();
     test_history_traversal();
     test_script_clicks_follow_links();
     test_refused_address_changes();
