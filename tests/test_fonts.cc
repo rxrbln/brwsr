@@ -7,6 +7,8 @@
 #include "css/css.h"
 #include "gfx/font.h"
 #include "gfx/font_file.h"
+#include "gfx/image.h"
+#include "gfx/system_fonts.h"
 
 #include <cmath>
 #include <cstdio>
@@ -369,6 +371,64 @@ void test_font_loading() {
     }
 }
 
+// Text whose characters are in fonts that no rule names, only if the computer has such fonts
+void test_fallback_fonts() {
+    FontEngine e;
+    {
+        // An installed family is used by its name, and the usual names stand for fonts with the same widths
+        SystemFont a, b;
+        a.families = {"liberation sans"};
+        b.families = {"arimo", "times"};
+        const std::vector<SystemFont> fonts{a, b};
+        const FontFamilies f = font_families(fonts);
+        CHECK(f.at("arial").front() == &fonts[0] && f.at("helvetica").front() == &fonts[0] && f.at("times").front() == &fonts[1]);
+        CHECK(!f.count("courier") && !f.count("inter"));
+    }
+    for (const SystemFont& f : system_fonts()) {
+        if (!f.mono || f.italic || f.families.empty() || !f.has('i') || !f.has('W')) continue;
+        const auto list = make_font_family_list({"no such font", f.families[0]});
+        CHECK(near(e.measure_text("iiii", FontFamily::Sans, 50.0f, f.weight, false, list.get()), e.measure_text("WWWW", FontFamily::Sans, 50.0f, f.weight, false, list.get())));
+        break;
+    }
+    auto shape = [&](const char* text) { return e.shape_text(text, FontFamily::Sans, 32.0f, 400, false); };
+    auto glyph = [&](const ShapedGlyph& g) { return e.glyph_shared(g.codepoint, FontFamily::Sans, 32.0f, 400, false); };
+    const SystemFont* cjk = find_system_font(system_fonts(), 0x4E2D, 400, false, false);
+    if (cjk) {
+        CHECK(cjk->has(0x4E2D) && !cjk->color);
+        const auto a = shape("\u4E2D\u6587"); // two different pictures, one em wide
+        CHECK(a.size() == 2 && near(a[1].x, 32.0f, 0.1f) && glyph(a[0])->alpha != glyph(a[1])->alpha && ink(*glyph(a[0])) > 50.0f);
+    }
+    if (!find_system_font(system_fonts(), 0x1F600, 400, false, true)) return;
+    const auto face = shape("\U0001F600");
+    CHECK(face.size() == 1);
+    const auto g = glyph(face[0]);
+    CHECK(g->color && g->color->width == g->width && g->width > 28 && g->width < 48);
+    if (g->color) {
+        const uint8_t* mid = g->color->rgba.data() + (static_cast<size_t>(g->height / 4) * static_cast<size_t>(g->width) + static_cast<size_t>(g->width / 2)) * 4u;
+        CHECK(mid[0] > 200 && mid[1] > 130 && mid[2] < 140 && mid[3] == 255); // yellow
+    }
+    // One picture each: flag, family, skin colour, key, heart in emoji style
+    const char* joined[] = {"\U0001F1E9\U0001F1EA", "\U0001F468\u200D\U0001F469\u200D\U0001F467", "\U0001F44D\U0001F3FD", "1\uFE0F\u20E3", "\u2764\uFE0F"};
+    for (const char* s : joined) {
+        const auto t = shape((std::string("a") + s + "b").c_str());
+        CHECK(t.size() == 3 && glyph(t[1])->color && near(t[1].advance, face[0].advance));
+        CHECK(near(e.measure_text(s, FontFamily::Sans, 32.0f, 400, false), face[0].advance));
+    }
+    CHECK(glyph(shape(joined[0])[0])->alpha != glyph(shape("\U0001F1EB\U0001F1F7")[0])->alpha || shape(joined[0])[0].codepoint != shape("\U0001F1EB\U0001F1F7")[0].codepoint);
+    // Text style, and parts that do not belong together
+    CHECK(!glyph(shape("\u231A\uFE0E")[0])->color && glyph(shape("\u231A")[0])->color && !glyph(shape("\u2764")[0])->color);
+    const auto apart = shape("\U0001F600\u200D\U0001F600");
+    CHECK(apart.size() == 3 && near(apart[1].advance, 0.0f) && glyph(apart[1])->alpha.empty() && near(apart[2].x, face[0].advance));
+
+    Browser b(200, 200, true);
+    b.load_html("<!DOCTYPE html><body style='margin:0;font:100px/120px sans-serif;color:#00f'>\U0001F7E5", Url{});
+    b.render_software();
+    const auto& sw = b.software_renderer();
+    const uint8_t* p = sw.pixels() + (static_cast<size_t>(60) * sw.width() + 60u) * 4u;
+    CHECK(p[0] > 180 && p[1] < 100 && p[2] < 100); // a red square, not blue
+    const_cast<Document*>(b.document())->on_node_destroyed = nullptr;
+}
+
 void test_fonts_on_page() {
     const std::vector<Glyph> box = {{'A', 1000, 1000, 800}, {'B', 300, 300, 800}};
     FontOptions variable;
@@ -405,6 +465,7 @@ void run_font_tests() {
     test_damaged_fonts();
     test_font_face_rules();
     test_font_loading();
+    test_fallback_fonts();
     test_fonts_on_page();
     std::fprintf(stderr, "font tests: %d passed, %d failed\n", g_font_pass, g_font_fail);
 }

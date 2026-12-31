@@ -7,6 +7,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <utility>
 #include <vector>
 
 namespace brwsr {
@@ -29,6 +30,9 @@ struct FontBytes {
     }
 };
 
+// The characters of a cmap table, sorted
+std::vector<std::pair<uint32_t, uint32_t>> cmap_coverage(const std::vector<uint8_t>& cmap);
+
 // Changes to the outline for a style that the font does not have.
 struct FontSynthesis {
     bool bold = false;
@@ -42,6 +46,7 @@ public:
     // Null if the data has no usable font; `index` selects one of a collection.
     static std::shared_ptr<const FontFile> load(std::vector<uint8_t> bytes, uint32_t index = 0);
     ~FontFile();
+    static std::vector<std::pair<uint32_t, uint32_t>> coverage_of(FontBytes cmap);
 
     bool has_axis(const char (&name)[5]) const;
     // The instance of a variable font for this style, null if the font is not variable.
@@ -53,6 +58,16 @@ public:
     uint32_t glyph_index(uint32_t cp) const;
     float advance(uint32_t gid, float em_px) const;
     void rasterize(uint32_t gid, float em_px, FontSynthesis synth, GlyphBitmap& out) const;
+
+    // The glyph that the font makes of these, 0 if it has none for all of them.
+    uint32_t ligature(std::vector<uint32_t> gids) const;
+    // The picture of a glyph (PNG) in the size that fits best, for `ppem` pixels per em. Empty without one.
+    struct Picture {
+        FontBytes png;
+        float ppem = 0.0f;
+        int bearing_x = 0, bearing_y = 0;
+    };
+    Picture picture(uint32_t gid, float em_px) const;
 
 private:
     struct Tables;

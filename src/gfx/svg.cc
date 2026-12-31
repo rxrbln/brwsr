@@ -1549,10 +1549,9 @@ void render_svg_rec(const Node* n, const Mat2D& xf, SvgStyle st, SvgContext& ctx
                 else if (ascii_ieq(anchor, "end")) pen_x -= tw;
                 float pen_y = pos.second;
                 float eff_op = std::clamp(st.opacity * st.fill_opacity, 0.0f, 1.0f);
-                utf8::decode(txt.data(), txt.size(), [&](uint32_t cp) {
-                    if (cp == utf8::kInvalid) cp = utf8::kReplacement;
-                    const GlyphBitmap& g = ctx.fonts->glyph(cp, FontFamily::Sans, fsz, fw, false);
-                    int gx = static_cast<int>(std::round(pen_x)) + g.bearing_x;
+                for (const ShapedGlyph& sg : ctx.fonts->shape_text(txt, FontFamily::Sans, fsz, fw, false)) {
+                    const GlyphBitmap& g = ctx.fonts->glyph(sg.codepoint, FontFamily::Sans, fsz, fw, false);
+                    int gx = static_cast<int>(std::round(pen_x + sg.x)) + g.bearing_x;
                     int gy = static_cast<int>(std::round(pen_y)) - g.bearing_y;
                     for (int row = 0; row < g.height; ++row) {
                         int py = gy + row;
@@ -1560,7 +1559,8 @@ void render_svg_rec(const Node* n, const Mat2D& xf, SvgStyle st, SvgContext& ctx
                         for (int col = 0; col < g.width; ++col) {
                             int px = gx + col;
                             if (px < 0 || px >= w) continue;
-                            uint8_t ga = g.alpha[static_cast<size_t>(row) * g.width + static_cast<size_t>(col)];
+                            const size_t at = static_cast<size_t>(row) * static_cast<size_t>(g.width) + static_cast<size_t>(col);
+                            uint8_t ga = g.alpha[at];
                             if (ga == 0) continue;
                             uint32_t sa = static_cast<uint32_t>(std::round(
                                 (static_cast<float>(st.fill.a) * static_cast<float>(ga) * eff_op) / 255.0f));
@@ -1570,6 +1570,7 @@ void render_svg_rec(const Node* n, const Mat2D& xf, SvgStyle st, SvgContext& ctx
                             uint32_t oa = sa + (da * inv_sa + 127u) / 255u;
                             if (oa == 0) continue;
                             uint8_t sc[3] = {st.fill.r, st.fill.g, st.fill.b};
+                            if (g.color) std::copy_n(g.color->rgba.data() + at * 4u, 3, sc);
                             for (int c = 0; c < 3; ++c) {
                                 uint32_t pm = sc[c] * sa + (dst[c] * da * inv_sa + 127u) / 255u;
                                 dst[c] = static_cast<uint8_t>(std::min<uint32_t>(255u, (pm + oa / 2u) / oa));
@@ -1577,8 +1578,7 @@ void render_svg_rec(const Node* n, const Mat2D& xf, SvgStyle st, SvgContext& ctx
                             dst[3] = static_cast<uint8_t>(std::min<uint32_t>(255u, oa));
                         }
                     }
-                    pen_x += g.advance;
-                });
+                }
             }
             return;
         }

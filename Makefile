@@ -37,6 +37,7 @@ CORE_SRC := \
 	src/layout/layout.cc \
 	src/gfx/font.cc \
 	src/gfx/font_file.cc \
+	src/gfx/system_fonts.cc \
 	src/gfx/image.cc \
 	src/gfx/canvas.cc \
 	src/gfx/webgl.cc \

@@ -430,7 +430,7 @@ struct FontFile::Tables {
     struct Axis { uint32_t tag; float min, def, max; };
 
     std::vector<uint8_t> bytes;
-    FontBytes head, hhea, hmtx, maxp, cmap, glyf, loca, os2, gvar, avar, hvar;
+    FontBytes head, hhea, hmtx, maxp, cmap, glyf, loca, os2, gvar, avar, hvar, gsub, cblc, cbdt;
     std::vector<Axis> axes;
     Cff cff;
     bool has_cff = false, symbol = false;
@@ -449,7 +449,7 @@ struct FontFile::Tables {
         const struct { uint32_t name; FontBytes* to; } wanted[] = {
             {tag("head"), &head}, {tag("hhea"), &hhea}, {tag("hmtx"), &hmtx}, {tag("maxp"), &maxp}, {tag("cmap"), &cmap},
             {tag("glyf"), &glyf}, {tag("loca"), &loca}, {tag("OS/2"), &os2}, {tag("gvar"), &gvar}, {tag("avar"), &avar},
-            {tag("HVAR"), &hvar}, {tag("fvar"), &fvar}, {tag("CFF "), &cff1}, {tag("CFF2"), &cff2}};
+            {tag("HVAR"), &hvar}, {tag("GSUB"), &gsub}, {tag("CBLC"), &cblc}, {tag("CBDT"), &cbdt}, {tag("fvar"), &fvar}, {tag("CFF "), &cff1}, {tag("CFF2"), &cff2}};
         const uint32_t count = all.u16(dir + 4);
         for (uint32_t i = 0; i < count; ++i) {
             const size_t e = dir + 12 + size_t{i} * 16;
@@ -518,6 +518,70 @@ struct FontFile::Tables {
         if (range == 0) return (cp + delta) & 0xFFFFu;
         const uint32_t g = m.u16(ranges + size_t{lo} * 2 + range + size_t{cp - m.u16(starts + size_t{lo} * 2)} * 2);
         return g ? (g + delta) & 0xFFFFu : 0;
+    }
+
+    std::vector<std::pair<uint32_t, uint32_t>> coverage() const {
+        std::vector<std::pair<uint32_t, uint32_t>> out;
+        auto add = [&](uint32_t first, uint32_t last) {
+            if (!out.empty() && first <= out.back().second + 1 && first >= out.back().first) out.back().second = std::max(out.back().second, last);
+            else out.emplace_back(first, last);
+        };
+        const FontBytes m = cmap.sub(map);
+        if (!map) return out;
+        if (map_format == 12) {
+            const size_t groups = std::min<size_t>(m.u32(12), m.n / 12);
+            for (size_t i = 0; i < groups; ++i) {
+                const uint32_t first = m.u32(16 + i * 12), last = std::min(m.u32(20 + i * 12), 0x10FFFFu);
+                if (first <= last) add(first, last);
+            }
+        } else if (map_format == 4) {
+            const uint32_t segs = m.u16(6) / 2;
+            for (uint32_t i = 0; i < segs; ++i) {
+                const uint32_t first = m.u16(16 + size_t{segs} * 2 + size_t{i} * 2), last = m.u16(14 + size_t{i} * 2);
+                for (uint32_t cp = first; cp <= last && cp < 0xFFFFu; ++cp) if (lookup(cp)) add(cp, cp);
+            }
+        } else {
+            for (uint32_t cp = 0; cp < 0x10000u; ++cp) if (lookup(cp)) add(cp, cp);
+        }
+        std::sort(out.begin(), out.end());
+        return out;
+    }
+
+    // Position of a glyph in a coverage table, -1 if it is not in there
+    static int64_t coverage_index(FontBytes c, uint32_t gid) {
+        const uint32_t n = c.u16(2);
+        const size_t entry = c.u16(0) == 1 ? 2 : 6;
+        uint32_t lo = 0, hi = n;
+        while (lo < hi) {
+            const uint32_t mid = lo + (hi - lo) / 2;
+            const size_t e = 4 + mid * entry;
+            const uint32_t first = c.u16(e), last = entry == 2 ? first : c.u16(e + 2);
+            if (gid < first) hi = mid;
+            else if (gid > last) lo = mid + 1;
+            else return entry == 2 ? mid : static_cast<int64_t>(c.u16(e + 4)) + gid - first;
+        }
+        return -1;
+    }
+
+    // Applies one ligature subtable to the glyphs.
+    static void ligate(FontBytes t, std::vector<uint32_t>& gids) {
+        if (t.u16(0) != 1) return;
+        for (size_t at = 0; at < gids.size(); ++at) {
+            const int64_t set_index = coverage_index(t.sub(t.u16(2)), gids[at]);
+            if (set_index < 0 || set_index >= t.u16(4)) continue;
+            const FontBytes set = t.sub(t.u16(6 + static_cast<size_t>(set_index) * 2));
+            for (uint32_t i = 0; i < set.u16(0); ++i) {
+                const FontBytes lig = set.sub(set.u16(2 + size_t{i} * 2));
+                const uint32_t parts = lig.u16(2);
+                if (parts < 1 || at + parts > gids.size()) continue;
+                bool same = true;
+                for (uint32_t k = 1; k < parts && same; ++k) same = lig.u16(4 + size_t{k - 1} * 2) == gids[at + k];
+                if (!same) continue;
+                gids[at] = lig.u16(0);
+                gids.erase(gids.begin() + static_cast<ptrdiff_t>(at) + 1, gids.begin() + static_cast<ptrdiff_t>(at + parts));
+                break;
+            }
+        }
     }
 
     FontBytes glyph_data(uint32_t gid) const {
@@ -696,6 +760,15 @@ struct FontFile::Tables {
     }
 };
 
+std::vector<std::pair<uint32_t, uint32_t>> cmap_coverage(const std::vector<uint8_t>& cmap) { return FontFile::coverage_of({cmap.data(), cmap.size()}); }
+
+std::vector<std::pair<uint32_t, uint32_t>> FontFile::coverage_of(FontBytes cmap) {
+    Tables t;
+    t.cmap = cmap;
+    t.choose_map();
+    return t.coverage();
+}
+
 FontFile::~FontFile() = default;
 
 std::shared_ptr<const FontFile> FontFile::load(std::vector<uint8_t> bytes, uint32_t index) {
@@ -768,6 +841,74 @@ uint32_t FontFile::glyph_index(uint32_t cp) const {
 float FontFile::advance(uint32_t gid, float em_px) const {
     const uint32_t row = std::min(gid, _t->hhea.u16(34) - 1u);
     return std::max(0.0f, static_cast<float>(_t->hmtx.u16(size_t{row} * 4)) + _t->advance_change(gid, _coords)) * scale(em_px);
+}
+
+uint32_t FontFile::ligature(std::vector<uint32_t> gids) const {
+    const FontBytes lookups = _t->gsub.sub(_t->gsub.u16(8));
+    if (!_t->gsub.n) return 0;
+    for (uint32_t i = 0; i < lookups.u16(0) && gids.size() > 1; ++i) {
+        const FontBytes l = lookups.sub(lookups.u16(2 + size_t{i} * 2));
+        for (uint32_t k = 0; k < l.u16(4); ++k) {
+            FontBytes sub = l.sub(l.u16(6 + size_t{k} * 2));
+            uint32_t type = l.u16(0);
+            if (type == 7) { // extension
+                type = sub.u16(2);
+                sub = sub.sub(sub.u32(4));
+            }
+            if (type == 4) Tables::ligate(sub, gids);
+        }
+    }
+    return gids.size() == 1 && gids[0] < _t->glyphs ? gids[0] : 0;
+}
+
+FontFile::Picture FontFile::picture(uint32_t gid, float em_px) const {
+    Picture out;
+    const FontBytes loc = _t->cblc, dat = _t->cbdt;
+    if (!dat.n) return out;
+    size_t strike = 0;
+    for (uint32_t i = 0; i < loc.u32(4) && 8 + (size_t{i} + 1) * 48 <= loc.n; ++i) {
+        const size_t s = 8 + size_t{i} * 48;
+        const float ppem = static_cast<float>(loc.u8(s + 44));
+        if (gid < loc.u16(s + 40) || gid > loc.u16(s + 42) || ppem == 0.0f) continue;
+        // The smallest one that does not have to be enlarged, else the largest
+        if (strike && (out.ppem >= em_px ? ppem < em_px || ppem >= out.ppem : ppem <= out.ppem)) continue;
+        strike = s;
+        out.ppem = ppem;
+    }
+    if (!strike) return {};
+    const FontBytes list = loc.sub(loc.u32(strike));
+    for (uint32_t i = 0; i < loc.u32(strike + 8) && size_t{i} * 8 < list.n; ++i) {
+        const uint32_t first = list.u16(size_t{i} * 8), last = list.u16(size_t{i} * 8 + 2);
+        if (gid < first || gid > last) continue;
+        const FontBytes t = list.sub(list.u32(size_t{i} * 8 + 4));
+        const uint32_t format = t.u16(0), image = t.u16(2), n = gid - first;
+        size_t off = 0;
+        FontBytes metrics;
+        if (format == 1) off = t.u32(8 + size_t{n} * 4);
+        else if (format == 3) off = t.u16(8 + size_t{n} * 2);
+        else if (format == 2) { off = size_t{n} * t.u32(8); metrics = t.sub(12); }
+        else if (format == 4 || format == 5) {
+            const size_t ids = format == 4 ? 12 : 24, entry = format == 4 ? 4 : 2;
+            uint32_t lo = 0, hi = t.u32(format == 4 ? 8 : 20);
+            while (lo < hi) {
+                const uint32_t mid = lo + (hi - lo) / 2;
+                if (t.u16(ids + mid * entry) < gid) lo = mid + 1;
+                else hi = mid;
+            }
+            if (t.u16(ids + lo * entry) != gid) return {};
+            off = format == 4 ? t.u16(ids + lo * entry + 2) : size_t{lo} * t.u32(8);
+            if (format == 5) metrics = t.sub(12);
+        }
+        const FontBytes g = dat.sub(size_t{t.u32(4)} + off);
+        const size_t head = image == 17 ? 5 : image == 18 ? 8 : 0;
+        if (head) metrics = g;
+        else if (image != 19) return {};
+        out.bearing_x = static_cast<int8_t>(metrics.u8(2));
+        out.bearing_y = static_cast<int8_t>(metrics.u8(3));
+        out.png = g.sub(head + 4, g.u32(head));
+        return out;
+    }
+    return {};
 }
 
 bool FontFile::outline(uint32_t gid, float em_px, FontSynthesis synth, Outline& out) const {

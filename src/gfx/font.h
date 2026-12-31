@@ -16,6 +16,8 @@
 
 namespace brwsr {
 
+struct Image;
+
 enum class TextDirection : uint8_t {
     Auto = 0,
     Ltr,
@@ -23,7 +25,7 @@ enum class TextDirection : uint8_t {
 };
 
 struct ShapedGlyph {
-    uint32_t codepoint = 0;
+    uint32_t codepoint = 0; // above U+10FFFF the number of an emoji sequence, for glyph() of the same engine
     float x = 0.0f;
     float advance = 0.0f;
     bool rtl = false;
@@ -43,6 +45,7 @@ struct GlyphBitmap {
     int bearing_y = 0;
     float advance = 0.0f;
     std::vector<uint8_t> alpha; // width * height coverage bytes (0..255)
+    std::shared_ptr<const Image> color; // of the same size, for emoji: drawn in its own colours
 };
 
 struct FontMetrics {
@@ -104,6 +107,9 @@ public:
     std::vector<ShapedGlyph> layout_text(std::string_view utf8_text, FontFamily family, float size_px,
                                          int weight, bool italic, TextDirection base_dir = TextDirection::Auto,
                                          const FontFamilyList* families = nullptr);
+    // Like layout_text() for text that is in visual order already.
+    std::vector<ShapedGlyph> shape_text(std::string_view visual_utf8, FontFamily family, float size_px, int weight, bool italic,
+                                        const FontFamilyList* families = nullptr);
     void fill_ascii_snapshot(FontFamily family, float size_px, int weight, bool italic,
                              AsciiMetricsSnapshot& out,
                              const FontFamilyList* families = nullptr);

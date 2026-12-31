@@ -663,51 +663,41 @@ void draw_text(Surface& sf, const DrawCmd& cmd, FontEngine& fonts, Rect r, float
 
     const FontMetrics fm = fonts.metrics(cmd.font_family, font_size, cmd.font_weight, cmd.font_italic,
                                          cmd.font_families.get());
-    float pen_x = r.x;
     const float baseline = r.y + (r.h - (fm.ascent + fm.descent)) * 0.5f + fm.ascent;
     const int baseline_i = static_cast<int>(snap_px(baseline));
     const bool has_rclip = !sf.rclips.empty();
-    int glyphs_drawn = 0;
+    float spacing = 0.0f, span_w = 0.0f;
 
-    utf8::decode(cmd.text.data(), cmd.text.size(), [&](uint32_t cp) {
-        if (cp == utf8::kInvalid) cp = utf8::kReplacement;
-        const GlyphBitmap& g = fonts.glyph(cp, cmd.font_family, font_size, cmd.font_weight, cmd.font_italic,
+    for (const ShapedGlyph& sg : fonts.shape_text(cmd.text, cmd.font_family, font_size, cmd.font_weight, cmd.font_italic, cmd.font_families.get())) {
+        const GlyphBitmap& g = fonts.glyph(sg.codepoint, cmd.font_family, font_size, cmd.font_weight, cmd.font_italic,
                                            cmd.font_families.get());
+        const float pen_x = r.x + sg.x + spacing;
+        span_w = std::max(0.0f, sg.x + spacing + sg.advance);
+        spacing += letter_spacing;
         const int gx = static_cast<int>(snap_px(pen_x)) + g.bearing_x;
         const int gy = baseline_i - g.bearing_y;
         const IClip area = clip.intersect({gx, gy, gx + g.width, gy + g.height});
+        if (area.empty() || g.alpha.empty()) continue;
 
-        if (!area.empty() && !g.alpha.empty()) {
-            auto glyph_row = [&](int y) { return g.alpha.data() + static_cast<size_t>(y - gy) * g.width + (area.x0 - gx); };
-            if (!has_rclip) {
-                for (int y = area.y0; y < area.y1; ++y) {
-                    const uint8_t* src = glyph_row(y);
-                    uint8_t* dst = sf.px_row(y) + static_cast<size_t>(area.x0) * 4u;
-                    for (int x = area.x0; x < area.x1; ++x, ++src, dst += 4) {
-                        if (!*src) continue;
-                        blend_px(dst, cmd.color.r, cmd.color.g, cmd.color.b,
-                                 text_a == 255 ? *src : div255_round(static_cast<uint32_t>(*src) * text_a));
-                    }
-                }
-            } else {
-                RowClipper rc(area, sf.rclips);
-                for (int y = area.y0; y < area.y1; ++y) {
-                    if (!rc.row(y)) continue;
-                    const uint8_t* src = glyph_row(y);
-                    uint8_t* dst = sf.px_row(y);
-                    for (int x = rc.x0; x < rc.x1; ++x) {
-                        const uint32_t a = div255_round(static_cast<uint32_t>(src[x - area.x0]) * text_a);
-                        if (a) blend_px(dst + static_cast<size_t>(x) * 4u, cmd.color.r, cmd.color.g, cmd.color.b,
-                                        div255_round(a * rc.cov(x)));
-                    }
-                }
+        RowClipper rc(area, sf.rclips);
+        for (int y = area.y0; y < area.y1; ++y) {
+            if (!rc.row(y)) continue;
+            const size_t row = static_cast<size_t>(y - gy) * static_cast<size_t>(g.width);
+            uint8_t* dst = sf.px_row(y) + static_cast<size_t>(rc.x0) * 4u;
+            for (int x = rc.x0; x < rc.x1; ++x, dst += 4) {
+                const size_t i = row + static_cast<size_t>(x - gx);
+                uint32_t a = g.alpha[i];
+                if (!a) continue;
+                if (text_a != 255) a = div255_round(a * text_a);
+                if (has_rclip) a = div255_round(a * rc.cov(x));
+                if (!a) continue;
+                const uint8_t* own = g.color ? g.color->rgba.data() + i * 4u : nullptr;
+                if (own) blend_px(dst, own[0], own[1], own[2], a);
+                else blend_px(dst, cmd.color.r, cmd.color.g, cmd.color.b, a);
             }
         }
-        pen_x += g.advance + letter_spacing;
-        ++glyphs_drawn;
-    });
+    }
 
-    const float span_w = std::max(0.0f, pen_x - r.x - (glyphs_drawn > 0 ? letter_spacing : 0.0f));
     const float line_h = std::max(1.0f, std::round(sf.scale));
     if (cmd.underline)
         draw_fill_rect(sf, {r.x, snap_px(baseline + 2.0f * sf.scale), span_w, line_h}, cmd.color, CornerRadii::zero(), cmd.opacity);
