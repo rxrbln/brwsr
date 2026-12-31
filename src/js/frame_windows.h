@@ -171,8 +171,9 @@ void init_frame_windows(DomBridge* b) {
     hook("__brwsr_window_beyond", [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
         auto* br = get_bridge(r);
         Node* frame = br && argc ? unwrap_node(r, a[0]) : nullptr;
-        if (frame) get_or_create_iframe_doc_obj(br, r, frame); // makes the first document
-        if (!frame || !frame->iframe_doc) return JS_UNDEF;
+        if (!frame || !frame->connected) return JS_UNDEF;
+        get_or_create_iframe_doc_obj(br, r, frame); // makes the first document
+        if (!frame->iframe_doc) return JS_UNDEF;
         return in_runtime(br, frame->iframe_doc.get()) && is_iframe_same_origin(br, frame) ? JS_UNDEF : fromNum(enter_window(*br->engine, frame));
     });
     // (window, url, replace)

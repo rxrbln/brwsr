@@ -22257,7 +22257,7 @@ void init_dom_bindings(DomBridge* b) {
         auto* br = get_bridge(r);
         if (!br || !br->doc || argc < 1) return JS_NULL;
         Node* n = unwrap_node(r, a[0]);
-        if (!n) return JS_NULL;
+        if (!n || !n->connected) return JS_NULL; // no window, no document
         // Same-Origin Policy (HTML5 §7.2.3): block cross-origin contentDocument access
         if (!caller_can_access_frame(r, br, n)) return JS_NULL;
         return get_or_create_iframe_doc_obj(br, r, n);
