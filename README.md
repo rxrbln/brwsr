@@ -46,6 +46,26 @@ make krnl         # Cross-build native krnl user-space binary (build/krnl/x86_64
 make USE_SDL2=0 USE_GL=0 USE_FREETYPE=0 USE_OPENSSL=0 USE_RIVR_JS=0
 ```
 
+### HTTPS on krnl
+
+The krnl build uses [BearSSL](third_party/bearssl/README.md) to verify
+P-384 certificate issuers.
+
+For a live HTTPS smoke test on krnl, copy `tests/krnl-https.sh` to the guest and run
+`sh krnl-https.sh /path/to/brwsr` with a JavaScript-enabled build. This checks
+example.com and BadSSL, including expired, self-signed and wrong-host certificates.
+
+brwsr reads a PEM root store from `/etc/ssl/certs/ca-certificates.crt` or
+`/ext2/etc/ssl/certs/ca-certificates.crt`, in that order. Only when both paths
+are absent does it use the embedded Mozilla roots. An empty installed store
+disables the fallback. Restart brwsr after replacing the system bundle.
+
+The standalone snapshot comes from [curl's Mozilla CA extract](https://curl.se/docs/caextract.html)
+dated 2026-12-03, SHA-256 `e356a5219f234da64b8589947e3a6f1ed9fc0906358c8d354d804bf3c0ff2f12`.
+To update, verify the new PEM against curl's published checksum, run
+`python3 scripts/update-krnl-roots.py path/to/cacert.pem`, update the date and
+digest here, and rebuild. The system and embedded stores are never combined.
+
 ### Usage
 
 ```sh

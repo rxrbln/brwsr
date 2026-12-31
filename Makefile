@@ -160,10 +160,19 @@ ifneq ($(filter krnl-link $(KRNL_DIR)/%,$(MAKECMDGOALS)),)
 include $(KRNL_SDK)
 endif
 KRNL_APP_CXXFLAGS = -isystem krnl/include/c++ $(KRNL_CXXFLAGS) -O2 -Wall -Wextra -Werror -DBRWSR_HAS_GL -DBRWSR_KRNL \
-	-Isrc -isystem krnl/lib -MMD -MP
+	-Isrc -isystem krnl/lib $(KRNL_EXTRA_INCLUDES) -MMD -MP
+
+BEARSSL := third_party/bearssl
+KRNL_C_SRC := $(sort $(wildcard $(BEARSSL)/src/*/*.c))
+KRNL_C_FLAGS := -ffreestanding -O2 -Ikrnl/include/libc -Ikrnl/include -I$(BEARSSL)/inc -I$(BEARSSL)/src
+KRNL_EXTRA_INCLUDES := -I$(BEARSSL)/inc
 
 KRNL_SRC := $(CORE_SRC) src/js/js_engine.cc src/media/jit_dsp.cc src/platform/platform_krnl.cc src/main.cc
-KRNL_OBJ := $(KRNL_SRC:%.cc=$(KRNL_DIR)/%.o)
+KRNL_OBJ := $(KRNL_SRC:%.cc=$(KRNL_DIR)/%.o) $(KRNL_C_SRC:%.c=$(KRNL_DIR)/%.o)
+
+$(KRNL_DIR)/%.o: %.c
+	@mkdir -p $(dir $@)
+	$(KRNL_CC) $(KRNL_CFLAGS) $(KRNL_C_FLAGS) -MMD -MP -c -o $@ $<
 
 $(KRNL_DIR)/src/net/public_suffix.o: src/net/public_suffix_list.dat
 

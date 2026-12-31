@@ -34,6 +34,8 @@
 #ifndef BRWSR_KRNL
 #include <mutex>
 #include <sys/random.h>
+#else
+#include "bearssl_ec.h"
 #endif
 
 #ifdef BRWSR_HAS_OPENSSL
@@ -748,7 +750,7 @@ bool parse_alg_identifier(DerSlice& s, CertSigAlg& out) {
 }
 
 struct ParsedX509 {
-    enum class KeyType : uint8_t { Unknown = 0, Rsa, EcP256 };
+    enum class KeyType : uint8_t { Unknown = 0, Rsa, EcP256, EcP384 };
 
     std::vector<uint8_t> raw_der;
     std::vector<uint8_t> tbs_der;
@@ -764,7 +766,7 @@ struct ParsedX509 {
     KeyType key_type = KeyType::Unknown;
     std::vector<uint8_t> rsa_n;
     std::vector<uint8_t> rsa_e;
-    uint8_t ec_p256_pub[65]{};
+    uint8_t ec_pub[97]{};
 
     std::string subject_cn;
     bool has_san = false;
@@ -886,10 +888,16 @@ bool parse_x509_der(const uint8_t* der, size_t len, ParsedX509& out) {
     } else if (oid_eq(spki_oid, kOidEcPubKey, sizeof(kOidEcPubKey))) {
         DerSlice curve_oid;
         if (!spki_alg.empty() && der_read_tlv(spki_alg, tag, curve_oid) && tag == 0x06u &&
-            oid_eq(curve_oid, kOidSecp256r1, sizeof(kOidSecp256r1)) &&
-            pk_bytes.rem() == 65u && pk_bytes.p[0] == 0x04u) {
-            out.key_type = ParsedX509::KeyType::EcP256;
-            std::memcpy(out.ec_p256_pub, pk_bytes.p, 65u);
+            spki_alg.empty() && pk_bytes.rem() && pk_bytes.p[0] == 0x04u) {
+            if (oid_eq(curve_oid, kOidSecp256r1, sizeof(kOidSecp256r1)) && pk_bytes.rem() == 65u)
+                out.key_type = ParsedX509::KeyType::EcP256;
+#ifdef BRWSR_KRNL
+            static constexpr uint8_t kOidSecp384r1[] = {0x2b, 0x81, 0x04, 0x00, 0x22};
+            if (oid_eq(curve_oid, kOidSecp384r1, sizeof(kOidSecp384r1)) && pk_bytes.rem() == 97u)
+                out.key_type = ParsedX509::KeyType::EcP384;
+#endif
+            if (out.key_type != ParsedX509::KeyType::Unknown)
+                std::memcpy(out.ec_pub, pk_bytes.p, pk_bytes.rem());
         }
     }
 
@@ -968,6 +976,25 @@ bool parse_x509_der(const uint8_t* der, size_t len, ParsedX509& out) {
 bool verify_pub_signature(const ParsedX509& signer, const CertSigAlg& alg,
                           const uint8_t* msg, size_t msg_len,
                           const uint8_t* sig, size_t sig_len) {
+#ifdef BRWSR_KRNL
+    if (signer.key_type == ParsedX509::KeyType::EcP384 &&
+        (alg.kind == CertSigKind::EcdsaSha384 || alg.kind == CertSigKind::EcdsaSha256)) {
+        DerSlice der{sig, sig + sig_len}, seq;
+        uint8_t tag = 0;
+        std::vector<uint8_t> r, s;
+        if (!der_read_tlv(der, tag, seq) || tag != 0x30 || !der.empty() ||
+            !der_read_unsigned_int(seq, r) || !der_read_unsigned_int(seq, s) ||
+            !seq.empty() || r.size() > 48 || s.size() > 48) return false;
+        uint8_t raw[96]{}, digest[64]{}, point[97];
+        std::memcpy(raw + 48 - r.size(), r.data(), r.size());
+        std::memcpy(raw + 96 - s.size(), s.data(), s.size());
+        std::memcpy(point, signer.ec_pub, sizeof(point));
+        const br_ec_public_key pk{BR_EC_secp384r1, point, sizeof(point)};
+        const HashAlg hash = alg.kind == CertSigKind::EcdsaSha384 ? HashAlg::Sha384 : HashAlg::Sha256;
+        return compute_hash(hash, msg, msg_len, digest) &&
+               br_ecdsa_i31_vrfy_raw(&br_ec_prime_i31, digest, hash_digest_len(hash), &pk, raw, sizeof(raw)) == 1;
+    }
+#endif
     switch (alg.kind) {
     case CertSigKind::RsaPkcs1Sha256:
         return signer.key_type == ParsedX509::KeyType::Rsa &&
@@ -984,14 +1011,14 @@ bool verify_pub_signature(const ParsedX509& signer, const CertSigAlg& alg,
     case CertSigKind::EcdsaSha256:
 #ifdef BRWSR_HAS_P256
         return signer.key_type == ParsedX509::KeyType::EcP256 &&
-               ecdsa_p256_verify(signer.ec_p256_pub, HashAlg::Sha256, msg, msg_len, sig, sig_len);
+               ecdsa_p256_verify(signer.ec_pub, HashAlg::Sha256, msg, msg_len, sig, sig_len);
 #else
         return false;
 #endif
     case CertSigKind::EcdsaSha384:
 #ifdef BRWSR_HAS_P256
         return signer.key_type == ParsedX509::KeyType::EcP256 &&
-               ecdsa_p256_verify(signer.ec_p256_pub, HashAlg::Sha384, msg, msg_len, sig, sig_len);
+               ecdsa_p256_verify(signer.ec_pub, HashAlg::Sha384, msg, msg_len, sig, sig_len);
 #else
         return false;
 #endif
@@ -1003,6 +1030,8 @@ bool verify_pub_signature(const ParsedX509& signer, const CertSigAlg& alg,
 bool verify_tls_sig_scheme(const ParsedX509& leaf, uint16_t sig_scheme,
                            const uint8_t* msg, size_t msg_len,
                            const uint8_t* sig, size_t sig_len) {
+    // Certificate issuers may use P-384, but our ClientHello only offers P-256 ECDSA.
+    if (leaf.key_type == ParsedX509::KeyType::EcP384) return false;
     CertSigAlg alg;
     switch (sig_scheme) {
     case 0x0401u: alg.kind = CertSigKind::RsaPkcs1Sha256; break;
@@ -1136,23 +1165,43 @@ struct RootCaStore {
     void ensure_system_loaded_locked() {
         if (system_loaded) return;
         system_loaded = true;
-#ifndef BRWSR_KRNL
         static constexpr const char* kPaths[] = {
             "/etc/ssl/certs/ca-certificates.crt",
+#ifdef BRWSR_KRNL
+            "/ext2/etc/ssl/certs/ca-certificates.crt",
+#else
             "/etc/pki/tls/certs/ca-bundle.crt",
             "/etc/ssl/ca-bundle.pem",
             "/etc/ssl/cert.pem",
+#endif
         };
         for (const char* path : kPaths) {
             FILE* fp = std::fopen(path, "rb");
-            if (!fp) continue;
+            if (!fp) {
+#ifdef BRWSR_KRNL
+                // Never override an installed policy on access or I/O errors.
+                if (errno != ENOENT) return;
+#endif
+                continue;
+            }
             std::string pem;
             char buf[16384];
             for (size_t n; (n = std::fread(buf, 1, sizeof(buf), fp)) > 0;) pem.append(buf, n);
+            const bool failed = std::ferror(fp);
             std::fclose(fp);
+            if (failed) return;
             parse_pem_into(pem, system_roots);
+#ifdef BRWSR_KRNL
+            return; // An empty system store deliberately trusts no public roots.
+#else
             if (!system_roots.empty()) break;
+#endif
         }
+#ifdef BRWSR_KRNL
+        static constexpr char bundled[] =
+#include "net/mozilla_roots.inc"
+        ;
+        parse_pem_into(std::string_view(bundled, sizeof(bundled) - 1), system_roots);
 #endif
     }
 };
