@@ -331,7 +331,7 @@ bool push_clip_path_if_any(const LayoutBox& box, std::vector<DrawCmd>& out) {
 
 void paint_box_scrollbars(const LayoutBox& box, std::vector<DrawCmd>& out, float op) {
     const auto& st = box.style;
-    if (!st.visible || op <= 0.001f) return;
+    if (!st.visible || op <= 0.001f || st.scrollbar_width == ScrollbarWidth::None || st.scrollbar_hidden) return;
     if (!box.node || !box.node->is_element()) return;
     const std::string& tag = box.node->tag;
     if (tag == "html" || tag == "body" || tag == "input" || tag == "select") return;

@@ -5741,7 +5741,12 @@ struct LayoutCtx {
                     disp_val.assign(cp, '*');
                 }
                 float lh = line_height_of(st);
-                Color text_col = showing_placeholder ? Color::rgb(117, 117, 117) : st.color;
+                Color text_col = st.color;
+                if (showing_placeholder) {
+                    const ComputedStyle* own = st.placeholder_style.get();
+                    text_col = own ? own->color : kPlaceholderColor;
+                    if (own) text_col.a = static_cast<uint8_t>(std::lround(static_cast<float>(text_col.a) * (own->visible ? own->opacity : 0.0f)));
+                }
                 if (node->tag == "textarea") {
                     // Split multi-line textarea content on '\n'
                     size_t start = 0;

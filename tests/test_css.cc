@@ -3396,6 +3396,30 @@ void test_clip() {
     CHECK(at(160, 10) == "d" && at(210, 10) != "d" && at(160, 30) != "d" && at(151, 51) != "e" && at(160, 110) != "f" && at(190, 110) == "f");
 }
 
+// ::placeholder, scrollbar-width and ::-webkit-scrollbar
+void test_placeholder_and_scrollbars() {
+    Browser b(400, 300, true);
+    b.load_html(R"_(<!DOCTYPE html><style>.a::placeholder{color:red;opacity:.5}.b::-webkit-input-placeholder{color:blue}div{width:50px;height:50px;overflow:auto}p{height:200px}
+        .n{scrollbar-width:none}.w::-webkit-scrollbar{display:none}.z::-webkit-scrollbar{width:0}.t{scrollbar-width:thin}.k::-webkit-scrollbar{width:8px}</style>
+        <input class=a placeholder=x><input class=b placeholder=x><input class=c placeholder=x><input class=a value=v><div class=n><p></p></div><div class=w><p></p></div><div class=z><p></p></div><div class=t><p></p></div><div class=k><p></p></div>)_", Url::parse("https://bars.test/"));
+    b.update();
+    std::string colors, bars;
+    const std::function<void(const LayoutBox&)> walk = [&](const LayoutBox& box) {
+        char c[16];
+        for (const auto& run : box.inline_runs) {
+            std::snprintf(c, sizeof c, "%02x%02x%02x%02x ", run.color.r, run.color.g, run.color.b, run.color.a);
+            if (!box.node->attr("class").empty()) colors += c;
+        }
+        if (box.node && box.node->tag == "div") bars += box.style.scrollbar_width == ScrollbarWidth::None || box.style.scrollbar_hidden ? "- " : "bar ";
+        for (const auto& ch : box.children) walk(*ch);
+    };
+    walk(*b.layout_root());
+    CHECK(colors == "ff000080 0000ffff 757575ff 000000ff " && bars == "- - - bar bar ");
+    if (colors != "ff000080 0000ffff 757575ff 000000ff ") std::fprintf(stderr, "  %s\n", colors.c_str());
+    std::string r, e;
+    CHECK(b.js_engine().eval("[...document.querySelectorAll('div')].map(d => getComputedStyle(d).scrollbarWidth).join() + CSS.supports('scrollbar-width: wide') + CSS.supports('selector(::-webkit-scrollbar)')", &r, &e) && r == "none,auto,auto,thin,autofalsetrue");
+}
+
 // CSS 2.1 9.4.3: position: relative moves a box from its place in every kind of layout; numbers of the reference engine
 void test_relative_places() {
     Browser b(1280, 744, true);
@@ -3873,6 +3897,7 @@ void run_css_tests() {
     test_clip();
     test_element_from_point();
     test_hidden_computed_styles();
+    test_placeholder_and_scrollbars();
     test_relative_places();
     test_column_stretch();
     test_static_positions_and_svg();

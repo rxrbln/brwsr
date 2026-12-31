@@ -518,6 +518,10 @@ bool parse_simple_selector(std::string_view s, size_t& pos, SimpleSelector& out,
                 out.pseudo_element = PseudoElement::Before;
             } else if (pname == "after") {
                 out.pseudo_element = PseudoElement::After;
+            } else if (dbl && (pname == "placeholder" || pname == "-webkit-input-placeholder")) {
+                out.pseudo_element = PseudoElement::Placeholder;
+            } else if (dbl && pname == "-webkit-scrollbar") {
+                out.pseudo_element = PseudoElement::Scrollbar;
             } else if (dbl && pname.rfind("slotted(", 0) == 0) {
                 out.pseudo_element = PseudoElement::Slotted;
                 ParsedPseudo pp = parse_pseudo_entry(pname);
@@ -2926,6 +2930,7 @@ PropId lookup_prop_id(std::string_view p) {
     case 's':
         if (p == "scale") return PropId::Scale;
         if (p == "scroll-behavior") return PropId::ScrollBehavior;
+        if (p == "scrollbar-width") return PropId::ScrollbarWidth;
         if (p.starts_with("scroll-padding") || p.starts_with("scroll-margin")) {
             static constexpr std::string_view kEdges[] = {"", "-top", "-right", "-bottom", "-left", "-block", "-inline",
                                                           "-block-start", "-inline-end", "-block-end", "-inline-start"};

@@ -2057,6 +2057,7 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
             if (st.container_names) for (const std::string& name : *st.container_names) out += (out.empty() ? "" : " ") + name;
             return true;
         }
+        if (prop == "scrollbar-width") { out = st.scrollbar_width == ScrollbarWidth::None ? "none" : st.scrollbar_width == ScrollbarWidth::Thin ? "thin" : "auto"; return true; }
         if (prop == "scroll-behavior") { out = st.scroll && st.scroll->smooth ? "smooth" : "auto"; return true; }
         if (prop.starts_with("scroll-padding-") || prop.starts_with("scroll-margin-")) {
             const ScrollStyle s = st.scroll ? *st.scroll : ScrollStyle{};

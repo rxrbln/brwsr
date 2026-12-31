@@ -1730,6 +1730,7 @@ void apply_css_wide_keyword(ComputedStyle& st, const ComputedStyle* parent, Prop
     case PropId::ColumnRuleColor: reset(&S::column_rule_color, &S::column_rule_color_set); break;
     case PropId::ColumnSpan: reset(&S::column_span_all); break;
     case PropId::BreakInside: reset(&S::break_inside_avoid); break;
+    case PropId::ScrollbarWidth: reset(&S::scrollbar_width); break;
     case PropId::ScrollBehavior: {
         ScrollStyle s = st.scroll ? *st.scroll : ScrollStyle{};
         s.smooth = reset_src.scroll && reset_src.scroll->smooth;
@@ -2544,6 +2545,7 @@ bool known_keyword(PropId pid, std::string_view val) {
     case PropId::WordWrap: return any({"normal", "break-word", "anywhere"});
     case PropId::FlexDirection: return any({"row", "row-reverse", "column", "column-reverse"});
     case PropId::ScrollBehavior: return any({"auto", "smooth"});
+    case PropId::ScrollbarWidth: return any({"auto", "thin", "none"});
     case PropId::ContainerType: return any({"normal", "size", "inline-size", "scroll-state", "size scroll-state", "inline-size scroll-state", "scroll-state size", "scroll-state inline-size"});
     case PropId::FlexWrap: return any({"nowrap", "wrap", "wrap-reverse"});
     default: return true;
@@ -4264,6 +4266,9 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
         if (ascii_ieq(val, "all")) st.column_span_all = true;
         else if (ascii_ieq(val, "none")) st.column_span_all = false;
         break;
+    case PropId::ScrollbarWidth:
+        st.scrollbar_width = ascii_ieq(val, "none") ? ScrollbarWidth::None : ascii_ieq(val, "thin") ? ScrollbarWidth::Thin : ScrollbarWidth::Auto;
+        break;
     case PropId::ScrollBehavior: {
         ScrollStyle s = st.scroll ? *st.scroll : ScrollStyle{};
         s.smooth = ascii_ieq(val, "smooth");
@@ -4799,7 +4804,7 @@ struct RuleIndex {
     RuleBucketMap by_attr;
     uint64_t by_attr_bloom = 0; // 64-bit fast-reject mask for attribute names present in by_attr
     std::vector<RuleEntry> universal_elem;   // pe == PseudoElement::None
-    std::vector<RuleEntry> universal_pseudo; // pe == PseudoElement::Before || After
+    std::vector<RuleEntry> universal_pseudo; // pe != PseudoElement::None
     bool has_nth_of_type = false;
     bool has_counters = false;
 };
@@ -4826,13 +4831,16 @@ struct ShadowCompiled {
 // Entries are heap-allocated: walk frames keep pointers into them while the cache grows.
 using ShadowRuleCache = std::unordered_map<uint64_t, std::vector<std::unique_ptr<ShadowCompiled>>>;
 
+// The pseudo-elements with a style of their own
+constexpr size_t pseudo_index(PseudoElement pe) { return static_cast<size_t>(pe) - static_cast<size_t>(PseudoElement::Before); }
+constexpr size_t kStyledPseudos = pseudo_index(PseudoElement::Scrollbar) + 1;
+constexpr bool is_styled_pseudo(PseudoElement pe) { return pe != PseudoElement::None && pseudo_index(pe) < kStyledPseudos; }
+
 struct StyleScratch {
     std::vector<RuleHit> hits_none;
-    std::vector<RuleHit> hits_before;
-    std::vector<RuleHit> hits_after;
+    std::vector<RuleHit> hits_pseudo[kStyledPseudos];
     std::vector<MatchedDecl> matched;
-    std::vector<MatchedDecl> matched_before;
-    std::vector<MatchedDecl> matched_after;
+    std::vector<MatchedDecl> matched_pseudo[kStyledPseudos];
 };
 
 // Bucket each selector by its rightmost SimpleSelector (#id > .class > tag > :root > :is/:where > [attr] > universal)
@@ -4922,7 +4930,7 @@ RuleIndex build_rule_index(const std::vector<const Stylesheet*>& sheets) {
                 if (sel.parts.empty()) continue;
                 const SimpleSelector& back = sel.parts.back();
                 const PseudoElement pe = back.pseudo_element;
-                if (pe != PseudoElement::None && pe != PseudoElement::Before && pe != PseudoElement::After)
+                if (pe != PseudoElement::None && !is_styled_pseudo(pe))
                     continue;
                 // :host / :host(...) on the rightmost compound only matches the shadow host itself
                 // (handled separately in the own_shadow_sheets loop), never light/shadow descendants.
@@ -5197,11 +5205,9 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
     const ContainerUnitsScope use_units(node->is_element() ? &unit_scope : nullptr);
     if (node->is_element()) {
         auto& matched = scratch.matched;
-        auto& matched_before = scratch.matched_before;
-        auto& matched_after = scratch.matched_after;
+        auto& matched_pseudo = scratch.matched_pseudo;
         matched.clear();
-        matched_before.clear();
-        matched_after.clear();
+        for (auto& m : matched_pseudo) m.clear();
 
         // CSS Scoping L1 §3.1: `:host` / `:host(...)` rules inside the element's own shadow tree
         // apply at author origin with lower cascade precedence than outer document author rules.
@@ -5252,8 +5258,7 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
         }
 
         scratch.hits_none.clear();
-        scratch.hits_before.clear();
-        scratch.hits_after.clear();
+        for (auto& hits : scratch.hits_pseudo) hits.clear();
 
         const uint64_t own_bits = node_bloom_bits(node);
         auto eval_bucket = [&](const std::vector<RuleEntry>& bucket) {
@@ -5278,10 +5283,8 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
                 if (e.pe == PseudoElement::None && !in_containers(node, nullptr, rule.containers, root_font)) continue;
                 if (e.pe == PseudoElement::None)
                     scratch.hits_none.push_back({e.sheet_idx, e.rule_idx, e.specificity, scope_prox});
-                else if (e.pe == PseudoElement::Before)
-                    scratch.hits_before.push_back({e.sheet_idx, e.rule_idx, e.specificity, scope_prox});
-                else if (e.pe == PseudoElement::After)
-                    scratch.hits_after.push_back({e.sheet_idx, e.rule_idx, e.specificity, scope_prox});
+                else
+                    scratch.hits_pseudo[pseudo_index(e.pe)].push_back({e.sheet_idx, e.rule_idx, e.specificity, scope_prox});
             }
         };
 
@@ -5394,7 +5397,7 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
             if (!inherit) s.min_width = s.min_height = Length::auto_len();
             s.custom_props = std::move(custom);
             s.direction = direction;
-            s.before_style = s.after_style = nullptr;
+            s.before_style = s.after_style = s.placeholder_style = nullptr;
             s.has_content = false;
             s.content.clear();
         };
@@ -5712,19 +5715,21 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
             if (!rule_index.universal_pseudo.empty()) eval_bucket(rule_index.universal_pseudo);
             // The element itself is a container for them
             unit_scope.own = &st;
-            for (auto* hits : {&scratch.hits_before, &scratch.hits_after})
-                hits->erase(std::remove_if(hits->begin(), hits->end(), [&](const auto& h) { return !in_containers(node, &st, sheets[h.sheet_idx]->rules[h.rule_idx].containers, root_font); }), hits->end());
-            emit_hits(scratch.hits_before, matched_before);
-            emit_hits(scratch.hits_after, matched_after);
+            for (size_t i = 0; i < kStyledPseudos; ++i) {
+                auto& hits = scratch.hits_pseudo[i];
+                hits.erase(std::remove_if(hits.begin(), hits.end(), [&](const auto& h) { return !in_containers(node, &st, sheets[h.sheet_idx]->rules[h.rule_idx].containers, root_font); }), hits.end());
+                emit_hits(hits, matched_pseudo[i]);
+            }
 
-            auto build_pseudo = [&](std::vector<MatchedDecl>& pdecls) -> std::shared_ptr<ComputedStyle> {
+            auto build_pseudo = [&](PseudoElement pe) -> std::shared_ptr<ComputedStyle> {
+                auto& pdecls = matched_pseudo[pseudo_index(pe)];
                 if (pdecls.empty()) return nullptr;
                 sort_decls(pdecls);
                 const std::string_view pseudo_reset = undo_reverted(pdecls);
                 auto ps = std::make_shared<ComputedStyle>();
                 ps->min_width = Length::auto_len();
                 ps->min_height = Length::auto_len();
-                ps->color = st.color;
+                ps->color = pe == PseudoElement::Placeholder ? kPlaceholderColor : st.color;
                 ps->font_size = st.font_size;
                 ps->font_size_absolute = st.font_size_absolute;
                 ps->font_mono_only = st.font_mono_only;
@@ -5762,6 +5767,7 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
                 finalize_clip(*ps);
                 finalize_font_list(*ps, env);
                 finalize_ratio(*ps);
+                if (pe != PseudoElement::Before && pe != PseudoElement::After) return ps;
                 if (ps->display == Display::None) return nullptr;
                 if (rule_index.has_counters || !ps->counter_reset.empty() || !ps->counter_increment.empty()) {
                     std::vector<CounterSave> pseudo_saves;
@@ -5775,14 +5781,18 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
                 if (!ps->has_content) return nullptr;
                 return ps;
             };
-            st.before_style = build_pseudo(matched_before);
+            if (node->tag == "input" || node->tag == "textarea") st.placeholder_style = build_pseudo(PseudoElement::Placeholder);
+            if (const auto bar = build_pseudo(PseudoElement::Scrollbar)) {
+                const auto none = [](const Length& l) { return !l.is_auto() && l.value == 0.0f; };
+                st.scrollbar_hidden = bar->display == Display::None || none(bar->width) || none(bar->height);
+            }
+            st.before_style = build_pseudo(PseudoElement::Before);
             const int inside = counters.quotes;
-            st.after_style = build_pseudo(matched_after);
+            st.after_style = build_pseudo(PseudoElement::After);
             quotes_after = std::exchange(counters.quotes, inside);
         }
         matched.clear();
-        matched_before.clear();
-        matched_after.clear();
+        for (auto& m : matched_pseudo) m.clear();
     } else if (node->is_document()) {
         st.display = Display::Block;
     }
@@ -6657,6 +6667,9 @@ StyleChange compare_styles(const ComputedStyle& a, const ComputedStyle& b) {
     };
     if (same(a.before_style, b.before_style)) t.before_style = b.before_style;
     if (same(a.after_style, b.after_style)) t.after_style = b.after_style;
+    if (same(a.placeholder_style, b.placeholder_style)) t.placeholder_style = b.placeholder_style;
+    t.scrollbar_width = b.scrollbar_width;
+    t.scrollbar_hidden = b.scrollbar_hidden;
     if (t == b) return StyleChange::None;
     copy_paint_style(t, b);
     return t == b ? StyleChange::Paint : StyleChange::Layout;

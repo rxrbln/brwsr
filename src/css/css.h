@@ -266,6 +266,7 @@ enum class PropId : uint16_t {
     ContainerName,
     ContainerShorthand,
     ScrollBehavior,
+    ScrollbarWidth,
     ScrollPadding, // each group in this order: all, top, right, bottom, left, block, inline
     ScrollPaddingTop,
     ScrollPaddingRight,
@@ -321,6 +322,8 @@ enum class PseudoElement : uint8_t {
     None,
     Before,
     After,
+    Placeholder,
+    Scrollbar, // ::-webkit-scrollbar
     Slotted,
     Other,
 };

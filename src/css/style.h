@@ -282,6 +282,8 @@ struct Edges {
 
 enum class ContainerType : uint8_t { Normal, InlineSize, Size };
 
+enum class ScrollbarWidth : uint8_t { Auto, Thin, None };
+
 // scroll-behavior, scroll-padding, scroll-margin
 struct ScrollStyle {
     bool  smooth = false;
@@ -696,6 +698,10 @@ struct ComputedStyle {
     // Generated pseudo-element styles (::before / ::after when content is set)
     std::shared_ptr<ComputedStyle> before_style;
     std::shared_ptr<ComputedStyle> after_style;
+    std::shared_ptr<ComputedStyle> placeholder_style; // when a rule is for it
+
+    ScrollbarWidth scrollbar_width = ScrollbarWidth::Auto;
+    bool scrollbar_hidden = false; // by ::-webkit-scrollbar
 
     bool operator==(const ComputedStyle&) const = default;
 };
@@ -709,6 +715,8 @@ bool painted_property_text(const ComputedStyle& st, std::string_view prop, float
                            const std::function<std::string(std::string_view)>& absolute, std::string& out);
 void apply_declarations(ComputedStyle& st, const ComputedStyle* parent, const std::vector<const Declaration*>& decls, float root_font, const MediaEnv& env);
 bool replace_vars(std::string_view val, const CustomPropMap* props, std::string& out);
+
+inline constexpr Color kPlaceholderColor = Color::rgb(117, 117, 117);
 
 using StyleMap = std::unordered_map<const Node*, ComputedStyle>;
 
