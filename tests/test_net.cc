@@ -1826,34 +1826,96 @@ void test_page_requests() {
     CHECK(kind("/m.js") == "cross-site cors script " + self + " " + self + "/");
 }
 
-// Subresources of a frame are requests of the frame, never of the page around it
-void test_frame_requests() {
-    std::string page_url, frame_url;
-    TestServer srv([&](const std::string& req) {
-        const auto is = [&](const char* path) { return req.compare(0, std::strlen(path), path) == 0; };
-        if (is("GET /page ")) return html("<iframe src='" + frame_url + "/frame'></iframe><iframe sandbox='allow-scripts' src='" + page_url + "/box'></iframe>");
-        if (is("GET /frame "))
-            return html("<link rel=stylesheet href='" + page_url + "/f.css'><script src='" + page_url + "/f.js'></script><script src='/own.js'></script>");
-        if (is("GET /box ")) return html("<script src='" + page_url + "/box.js'></script>");
-        if (is("GET /f.css ")) return http_ok("b { color: red }", "Content-Type: text/css\r\n");
-        if (has(req.substr(0, req.find('\r')), ".js "))
-            return http_ok("console.log('ran " + req.substr(5, req.find(' ', 5) - 5) + "')", "Content-Type: text/javascript\r\n");
-        return html("first", "Set-Cookie: st=1; Path=/; SameSite=Strict\r\nSet-Cookie: lx=1; Path=/\r\n");
+// Navigations, frames and forms between two sites
+void click_at(Browser& b, int x, int y) {
+    InputEvent e{};
+    e.type = EventType::MouseDown;
+    e.x = x;
+    e.y = static_cast<int>(b.chrome_height()) + y;
+    e.buttons_mask = 1;
+    b.handle_event(e);
+    e.type = EventType::MouseUp;
+    e.buttons_mask = 0;
+    b.handle_event(e);
+}
+
+void test_page_navigations() {
+    TestServer other([](const std::string&) { return html("other"); });
+    const std::string o = other.url("", "localhost");
+    TestServer page([&](const std::string& req) {
+        if (req.compare(0, 10, "GET /page ") == 0)
+            return html("<iframe src='" + o + "/frame'></iframe><script>document.querySelector('iframe').onload = () => console.log('finished')</script>",
+                        "Set-Cookie: st=1; Path=/; SameSite=Strict\r\nSet-Cookie: lx=1; Path=/; SameSite=Lax\r\n");
+        return html("<form id=f method=post action='/posted'><input name=a value=1></form>"
+                    "<form id=g method=post action='" + o + "/posted'><input name=a value=1></form>");
     });
-    page_url = srv.url("");
-    frame_url = srv.url("", "localhost");
+    const std::string self = Url::parse(page.url("/")).origin();
     Browser b(800, 600, true);
     if (!b.js_engine().available()) return;
-    CHECK(b.navigate(frame_url + "/first") && b.navigate(page_url + "/first") && b.navigate(page_url + "/page"));
-    for (const char* line : {"\nran f.js\n", "\nran own.js\n", "\nran box.js\n"}) CHECK(has(console_until(b, line), line));
-    const auto kind = [&](const std::string& path) {
-        const std::string q = srv.last("GET " + path + " ");
-        return header_of(q, "Sec-Fetch-Site") + " " + header_of(q, "Sec-Fetch-Dest") + " " + header_of(q, "Referer") + " " + header_of(q, "Cookie");
+    CHECK(b.navigate(page.url("/page")));
+    CHECK(line_in(console_until(b, "\nfinished\n"), "finished"));
+    const auto about = [](const std::string& q) {
+        return header_of(q, "Sec-Fetch-Site") + " " + header_of(q, "Origin") + " " + header_of(q, "Referer") + " " + header_of(q, "Cookie");
     };
-    CHECK(kind("/f.js") == "cross-site script " + frame_url + "/ (none)");
-    CHECK(kind("/f.css") == "cross-site style " + frame_url + "/ (none)");
-    CHECK(kind("/own.js") == "same-origin script " + frame_url + "/frame (none)");
-    CHECK(kind("/box.js") == "cross-site script (none) (none)");
+    CHECK(about(other.last("GET /frame ")) == "cross-site (none) " + self + "/ (none)");
+    CHECK(header_of(other.last("GET /frame "), "Sec-Fetch-Dest") == "iframe");
+
+    const auto submit = [&](const char* id, TestServer& to) {
+        CHECK(b.navigate(page.url("/forms")));
+        b.js_engine().eval("document.getElementById('" + std::string(id) + "').submit()");
+        b.flush_pending_navigation();
+        const std::string q = to.last("POST /posted ");
+        return about(q) + " " + q.substr(std::min(q.size(), q.find("\r\n\r\n") + 4));
+    };
+    CHECK(submit("f", page) == "same-origin " + self + " " + self + "/forms st=1; lx=1 a=1");
+    CHECK(submit("g", other) == "cross-site " + self + " " + self + "/ (none) a=1");
+
+    // From another site a strict cookie stays at home, from the address bar it is sent
+    const auto from_other = [&](const std::string& script, const std::string& path) {
+        CHECK(b.navigate(o + "/start"));
+        b.js_engine().eval(script);
+        b.flush_pending_navigation();
+        return about(page.last(path));
+    };
+    CHECK(from_other("location.href = '" + page.url("/nav") + "'", "GET /nav ") == "cross-site (none) " + o + "/ lx=1");
+    const auto click_link = [&] {
+        CHECK(b.load_html("<body style='margin:0'><a href='" + page.url("/link") + "' style='display:block;height:60px'>link</a>", Url::parse(o + "/start")));
+        b.render_software();
+        click_at(b, 20, 20);
+        return about(page.last("GET /link "));
+    };
+    CHECK(click_link() == "cross-site (none) " + o + "/ lx=1");
+    CHECK(from_other("document.body.innerHTML = \"<form method=post action='" + page.url("/xpost") + "'></form>\"; document.forms[0].submit()",
+                     "POST /xpost ") == "cross-site " + o + " " + o + "/ (none)");
+    CHECK(b.navigate(page.url("/typed")));
+    CHECK(about(page.last("GET /typed ")) == "none (none) (none) st=1; lx=1");
+}
+
+// about:blank belongs to the document that navigates the frame there, not to the page around it
+void test_blank_navigation_owner() {
+    std::string page_url, other_url;
+    TestServer srv([&](const std::string& req) {
+        if (req.compare(0, 11, "GET /other ") == 0)
+            return html("<script>addEventListener('message', () => { Array.shared.location = 'about:blank'; console.log('navigated'); });</script>");
+        if (req.compare(0, 11, "GET /plain ") == 0) return html("plain");
+        return html("<iframe id=a src='" + other_url + "/plain'></iframe><iframe id=b src='" + other_url + "/plain'></iframe>"
+                    "<iframe id=c src='" + other_url + "/other'></iframe><script>"
+                    "const [a, b, c] = ['a', 'b', 'c'].map(i => document.getElementById(i)), loaded = f => new Promise(r => f.onload = r);"
+                    "const see = f => { try { return !!f.contentDocument.body; } catch (_) { return false; } };"
+                    "Promise.all([a, b, c].map(loaded)).then(async () => {"
+                    "console.log('before ' + see(a) + ' ' + see(b));"
+                    "a.contentWindow.location = 'about:blank'; await loaded(a); console.log('by page ' + see(a) + ' ' + a.contentDocument.cookie);"
+                    "Array.shared = b.contentWindow; c.contentWindow.postMessage('go', '*'); await loaded(b); console.log('by other ' + see(b));"
+                    "console.log('finished'); });</script>",
+                    "Set-Cookie: own=1; Path=/\r\n");
+    });
+    page_url = srv.url("");
+    other_url = srv.url("", "localhost");
+    Browser b(800, 600, true);
+    if (!b.js_engine().available()) return;
+    CHECK(b.navigate(page_url + "/page"));
+    const std::string got = console_until(b, "\nfinished\n");
+    for (const char* line : {"before false false", "by page true own=1", "navigated", "by other false"}) CHECK(line_in(got, line));
 }
 
 // The document that is still loaded counts, not the attributes that the page changes around it
@@ -1885,37 +1947,72 @@ void test_frame_keeps_origin() {
     for (const char* line : {"foreign refused,refused,refused,refused,refused,refused", "own true", "after true", "sees page false,false,false,false", "sees page true,true,true,true", "finished"}) CHECK(line_in(got, line));
 }
 
-// The address of a collected wrapper may go to any new object: that one must not stand for the node
-void test_node_identity_after_gc() {
-    TestServer srv([](const std::string&) {
-        return html(R"JS(<script>
-const text = Object.getOwnPropertyDescriptor(Node.prototype, 'textContent').get, refs = [], plain = [];
-const is = o => { try { return text.call(o) === 'node'; } catch (_) { return false; } };
-// The parent keeps these nodes, but nobody keeps their wrappers
-const home = document.createElement('div');
-let live = document.createElement('p'), round = 0, wrong = 0; live.textContent = 'node';
-const step = () => {
-  for (let i = 0; i < 5000; ++i) {
-    const e = document.createElement('i'); e.textContent = 'node'; e.style.color = 'red'; e.classList.add('x'); e.dataset.k = 'v';
-    home.appendChild(e);
-    if (i % 50 === 0) refs.push(new WeakRef(e));
-  }
-  for (let i = 0; i < 60000; ++i) ({ a: [i], b: {} });
-  for (let i = 0; i < 20000; ++i) { const o = i % 2 ? {} : { x: i }; plain.push(o); }
-  if (++round < 12) return setTimeout(step, 1);
-  for (const o of plain) if (is(o)) ++wrong;
-  console.log('collected ' + (refs.filter(r => !r.deref()).length > 0));
-  console.log('wrong ' + wrong + ' live ' + is(live)); console.log('nodes ' + (home.childNodes.length === 60000 && is(home.lastChild)));
-  console.log('finished');
-};
-step();
-</script>)JS");
+// A click or a form in a frame navigates that frame, unless its target says otherwise and the sandbox lets it
+void test_frame_navigation_targets() {
+    std::string page_url, frame_url;
+    const std::string link = "<body style='margin:0'><a style='display:block;height:60px' ";
+    TestServer srv([&](const std::string& req) {
+        const auto is = [&](const char* path) { return req.compare(0, std::strlen(path), path) == 0; };
+        if (is("GET /self ")) return html(link + "href='next?by=self'>go</a>");
+        if (is("GET /top ")) return html(link + "target=_top href='/next?by=top'>go</a>");
+        if (is("GET /parent ")) return html(link + "target=_parent href='/next?by=parent'>go</a>");
+        if (is("GET /base ")) return html("<base target=_top>" + link + "href='/next?by=base'>go</a>");
+        if (is("GET /other ")) return html(link + "target=side href='/next?by=other'>go</a>");
+        if (is("GET /form ")) return html("<form method=post action='" + page_url + "/posted'><input name=a value=1></form><script>document.forms[0].submit()</script>");
+        if (is("GET /ownform ")) return html("<form method=post action='posted'></form><script>document.forms[0].submit()</script>");
+        if (is("GET /button ")) return html("<body style='margin:0'><form action='/wrong' target=_top><button style='display:block;width:200px;height:60px' "
+                                            "formaction='/posted' formmethod=post formtarget=_self>go</button></form>");
+        if (is("GET /script ")) return html("<script>top.location = '/next?by=script'</script>");
+        if (is("GET /next") || is("POST /posted ")) return html("<script>console.log('arrived')</script>");
+        return html("page", "Set-Cookie: st=1; Path=/; SameSite=Strict\r\nSet-Cookie: lx=1; Path=/\r\n");
     });
+    page_url = srv.url("");
+    frame_url = srv.url("", "localhost");
     Browser b(800, 600, true);
     if (!b.js_engine().available()) return;
-    CHECK(b.navigate(srv.url("/page")));
-    const std::string got = console_until(b, "\nfinished\n");
-    for (const char* line : {"collected true", "wrong 0 live true", "nodes true", "finished"}) CHECK(line_in(got, line));
+    // Loads a page with this frame, clicks into it and tells where the page is and what the frame asked for
+    const auto run = [&](const std::string& path, const std::string& attrs, const std::string& want, const std::string& more = "") {
+        CHECK(b.navigate(page_url + "/start"));
+        const size_t before = srv.requests(want).size();
+        CHECK(b.load_html("<body style='margin:0'><iframe id=f " + attrs + " style='display:block;border:0;width:300px;height:100px' src='" +
+                          frame_url + path + "'></iframe>" + more, Url::parse(page_url + "/start")));
+        b.render_software();
+        click_at(b, 20, 20);
+        for (int i = 0; i < 30; ++i) {
+            b.tick_frame();
+            ::usleep(2000);
+        }
+        const auto all = srv.requests(want);
+        const std::string where = b.current_url().path == "/start" ? "stays " : "leaves ";
+        if (all.size() == before) return where + "blocked";
+        const std::string& q = all.back();
+        return where + std::to_string(all.size() - before) + " " + header_of(q, "Sec-Fetch-Dest") + " " + header_of(q, "Origin") + " " +
+               header_of(q, "Referer") + " " + header_of(q, "Cookie");
+    };
+    const std::string from = " " + frame_url;
+    CHECK(run("/self", "", "GET /next?by=self ") == "stays 1 iframe (none)" + from + "/self (none)");
+    CHECK(run("/self", "sandbox", "GET /next?by=self ") == "stays 1 iframe (none) (none) (none)");
+    CHECK(run("/top", "", "GET /next?by=top ") == "leaves 1 document (none)" + from + "/top (none)");
+    CHECK(run("/parent", "", "GET /next?by=parent ") == "leaves 1 document (none)" + from + "/parent (none)");
+    CHECK(run("/base", "", "GET /next?by=base ") == "leaves 1 document (none)" + from + "/base (none)");
+    for (const char* path : {"/top", "/parent", "/base"})
+        CHECK(run(path, "sandbox='allow-scripts allow-same-origin'", "GET /next?by=" + std::string(path + 1) + " ") == "stays blocked");
+    for (const char* flag : {"allow-top-navigation", "allow-top-navigation-by-user-activation"})
+        CHECK(run("/top", "sandbox='" + std::string(flag) + "'", "GET /next?by=top ") == "leaves 1 document (none) (none) (none)");
+    // Without a click only the full permission counts
+    CHECK(run("/script", "sandbox='allow-scripts allow-top-navigation-by-user-activation'", "GET /next?by=script ") == "stays blocked");
+    // The sandbox of the loaded document counts, not what the attribute says later
+    CHECK(run("/top", "sandbox='allow-scripts'", "GET /next?by=top ", "<script>f.onload = () => f.removeAttribute('sandbox')</script>") == "stays blocked");
+    CHECK(run("/top", "", "GET /next?by=top ", "<script>f.onload = () => f.setAttribute('sandbox', '')</script>") ==
+          "leaves 1 document (none)" + from + "/top (none)");
+    // A frame must not steer another frame of the page
+    CHECK(run("/other", "sandbox", "GET /next?by=other ", "<iframe name=side src='/plain'></iframe>") == "stays blocked");
+    // Forms: the origin of the frame, "null" when it is sandboxed, never the page's
+    CHECK(run("/form", "", "POST /posted ") == "stays 1 iframe" + from + from + "/ (none)");
+    CHECK(run("/form", "sandbox='allow-scripts allow-forms'", "POST /posted ") == "stays 1 iframe null (none) (none)");
+    CHECK(run("/form", "sandbox='allow-scripts'", "POST /posted ") == "stays blocked");
+    CHECK(run("/button", "", "POST /posted ") == "stays 1 iframe" + from + from + "/button (none)");
+    CHECK(run("/ownform", "", "POST /posted ") == "stays 1 iframe" + from + from + "/ownform (none)");
 }
 
 // Audio and video obey media-src like images obey img-src
@@ -1963,6 +2060,69 @@ void test_closed_shadow_root() {
     for (const char* line : {"closed ,,0", "open true,true,true,true", "set true", "inner 2", "host class"}) CHECK(line_in(got, line));
 }
 
+// The address of a collected wrapper may go to any new object: that one must not stand for the node
+void test_node_identity_after_gc() {
+    TestServer srv([](const std::string&) {
+        return html(R"JS(<script>
+const text = Object.getOwnPropertyDescriptor(Node.prototype, 'textContent').get, refs = [], plain = [];
+const is = o => { try { return text.call(o) === 'node'; } catch (_) { return false; } };
+// The parent keeps these nodes, but nobody keeps their wrappers
+const home = document.createElement('div');
+let live = document.createElement('p'), round = 0, wrong = 0; live.textContent = 'node';
+const step = () => {
+  for (let i = 0; i < 5000; ++i) {
+    const e = document.createElement('i'); e.textContent = 'node'; e.style.color = 'red'; e.classList.add('x'); e.dataset.k = 'v';
+    home.appendChild(e);
+    if (i % 50 === 0) refs.push(new WeakRef(e));
+  }
+  for (let i = 0; i < 60000; ++i) ({ a: [i], b: {} });
+  for (let i = 0; i < 20000; ++i) { const o = i % 2 ? {} : { x: i }; plain.push(o); }
+  if (++round < 12) return setTimeout(step, 1);
+  for (const o of plain) if (is(o)) ++wrong;
+  console.log('collected ' + (refs.filter(r => !r.deref()).length > 0));
+  console.log('wrong ' + wrong + ' live ' + is(live)); console.log('nodes ' + (home.childNodes.length === 60000 && is(home.lastChild)));
+  console.log('finished');
+};
+step();
+</script>)JS");
+    });
+    Browser b(800, 600, true);
+    if (!b.js_engine().available()) return;
+    CHECK(b.navigate(srv.url("/page")));
+    const std::string got = console_until(b, "\nfinished\n");
+    for (const char* line : {"collected true", "wrong 0 live true", "nodes true", "finished"}) CHECK(line_in(got, line));
+}
+
+// Subresources of a frame are requests of the frame, never of the page around it
+void test_frame_requests() {
+    std::string page_url, frame_url;
+    TestServer srv([&](const std::string& req) {
+        const auto is = [&](const char* path) { return req.compare(0, std::strlen(path), path) == 0; };
+        if (is("GET /page ")) return html("<iframe src='" + frame_url + "/frame'></iframe><iframe sandbox='allow-scripts' src='" + page_url + "/box'></iframe>");
+        if (is("GET /frame "))
+            return html("<link rel=stylesheet href='" + page_url + "/f.css'><script src='" + page_url + "/f.js'></script><script src='/own.js'></script>");
+        if (is("GET /box ")) return html("<script src='" + page_url + "/box.js'></script>");
+        if (is("GET /f.css ")) return http_ok("b { color: red }", "Content-Type: text/css\r\n");
+        if (has(req.substr(0, req.find('\r')), ".js "))
+            return http_ok("console.log('ran " + req.substr(5, req.find(' ', 5) - 5) + "')", "Content-Type: text/javascript\r\n");
+        return html("first", "Set-Cookie: st=1; Path=/; SameSite=Strict\r\nSet-Cookie: lx=1; Path=/\r\n");
+    });
+    page_url = srv.url("");
+    frame_url = srv.url("", "localhost");
+    Browser b(800, 600, true);
+    if (!b.js_engine().available()) return;
+    CHECK(b.navigate(frame_url + "/first") && b.navigate(page_url + "/first") && b.navigate(page_url + "/page"));
+    for (const char* line : {"\nran f.js\n", "\nran own.js\n", "\nran box.js\n"}) CHECK(has(console_until(b, line), line));
+    const auto kind = [&](const std::string& path) {
+        const std::string q = srv.last("GET " + path + " ");
+        return header_of(q, "Sec-Fetch-Site") + " " + header_of(q, "Sec-Fetch-Dest") + " " + header_of(q, "Referer") + " " + header_of(q, "Cookie");
+    };
+    CHECK(kind("/f.js") == "cross-site script " + frame_url + "/ (none)");
+    CHECK(kind("/f.css") == "cross-site style " + frame_url + "/ (none)");
+    CHECK(kind("/own.js") == "same-origin script " + frame_url + "/frame (none)");
+    CHECK(kind("/box.js") == "cross-site script (none) (none)");
+}
+
 volatile std::sig_atomic_t g_sigpipes = 0;
 
 void test_no_sigpipe() {
@@ -2008,15 +2168,18 @@ void run_net_tests() {
     test_frame_origin();
     test_frame_access_by_caller();
     test_nested_frames();
-    test_node_identity_after_gc();
     test_frame_keeps_origin();
     test_no_internal_names();
     test_node_identity();
     test_expando_survives_gc();
-    test_closed_shadow_root();
-    test_page_requests();
     test_frame_requests();
+    test_node_identity_after_gc();
+    test_closed_shadow_root();
     test_media_src();
+    test_page_requests();
+    test_page_navigations();
+    test_frame_navigation_targets();
+    test_blank_navigation_owner();
     std::printf("net tests: %d passed, %d failed\n", g_net_pass, g_net_fail);
     std::fflush(stdout);
 }

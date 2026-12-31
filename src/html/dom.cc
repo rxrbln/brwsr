@@ -735,12 +735,16 @@ void Document::mark_resources_dirty() {
     dirty_paint = true;
 }
 
-bool sandbox_allows(const Node& frame, std::string_view token) {
-    if (!frame.has_attr("sandbox")) return true;
-    for (std::string_view t : split_ws(frame.attr("sandbox")))
+bool Sandbox::allows(std::string_view token) const {
+    if (!active) return true;
+    for (std::string_view t : split_ws(tokens))
         if (ascii_ieq(t, token)) return true;
     return false;
 }
+
+Sandbox sandbox_of(const Node& frame) { return {frame.has_attr("sandbox"), std::string(frame.attr("sandbox"))}; }
+
+bool sandbox_allows(const Node& frame, std::string_view token) { return sandbox_of(frame).allows(token); }
 
 void mark_dom_mutated(Document* doc, Node* target, bool affects_style, bool affects_layout) {
     if (!doc) return;

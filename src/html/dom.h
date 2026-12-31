@@ -263,6 +263,13 @@ struct Node {
     std::string selected_option_label() const;
 };
 
+// The sandbox attribute of a frame
+struct Sandbox {
+    bool active = false;
+    std::string tokens;
+    bool allows(std::string_view token) const;
+};
+
 struct Document {
     // Element-id index declared before `root` so `root` tears down first
     mutable uint64_t _dom_gen = 1;
@@ -279,7 +286,7 @@ struct Document {
     bool stylesheets_dirty = true;
     bool resources_dirty = true;
     bool has_subtree_dirty_style = false;
-    bool allows_scripts = true;           // sandbox of its frame when it was loaded
+    Sandbox sandbox;                      // of its frame when it was loaded
     Node* focused_node = nullptr;
     std::function<void(Node*)> on_node_destroyed; // on the page's document; covers its frames too
     std::unordered_set<std::string> defined_custom_elements;
@@ -363,6 +370,7 @@ void walk_nodes(N* start, bool deep, F&& f) {
     }
 }
 
+Sandbox sandbox_of(const Node& frame);
 // True without a sandbox attribute or if it has this token, e.g. "allow-scripts".
 bool sandbox_allows(const Node& frame, std::string_view token);
 

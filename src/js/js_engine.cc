@@ -248,6 +248,11 @@ struct DomBridge {
     };
     std::unordered_map<uint32_t, IframeDocUrlEntry> iframe_doc_urls;
     std::unordered_map<uint32_t, uint32_t>  blank_doc_creator; // root ids of blank documents made by scripts
+    struct FrameNavigator {
+        uint32_t nav_gen = 0;
+        uint32_t document = 0;
+    };
+    std::unordered_map<uint32_t, FrameNavigator> frame_navigators; // by iframe id: navigated through its window, by this document
     std::unordered_map<uint32_t, Node*>     node_ptrs;
     std::unordered_map<uint32_t, ListenerList> listeners_by_node;
     std::unordered_map<std::string, JSProto*> inline_protos; // compiled on<type> attributes by source; rt never frees a proto
@@ -605,6 +610,7 @@ void untrack_subtree_all(DomBridge* b, Node* root) {
             b->iframe_doc_wrappers.erase(id);
             b->iframe_root_to_el.erase(id);
             b->iframe_doc_urls.erase(id);
+            b->frame_navigators.erase(id);
             b->crypto_nonces.erase(id);
             b->canvases.erase(id);
             b->webgl_contexts.erase(id);
@@ -2887,7 +2893,7 @@ JSVal inline_handler(DomBridge* b, Node* n, const std::string& attr, const std::
     JSRuntime* rt = b->rt;
     const Document* doc = n->owner_doc;
     const bool frame = doc && doc != b->doc;
-    if (frame && (!doc->allows_scripts || !doc->root || !b->iframe_root_to_el.count(doc->root->id))) return JS_NULL;
+    if (frame && (!doc->sandbox.allows("allow-scripts") || !doc->root || !b->iframe_root_to_el.count(doc->root->id))) return JS_NULL;
     JSVal roots[4] = { wrap_node(b, n), JS_UNDEF, JS_UNDEF, JS_UNDEF }; // wrapper, {attr: [code, fn, doc]}, entry, window
     if (!isTag(roots[0], TAG_OBJ)) return JS_UNDEF;
     GcFrame gf{rt->gcTop, roots, 4};
@@ -2986,6 +2992,9 @@ uint32_t embedding_document_id(const DomBridge* b, const Node* iframe) {
 
 // The document whose origin a frame without a URL of its own has
 static uint32_t blank_document_owner(const DomBridge* b, const Node* iframe) {
+    if (auto it = b->frame_navigators.find(iframe->id);
+        it != b->frame_navigators.end() && it->second.nav_gen == iframe->iframe_nav_gen && !iframe->has_attr_lower("srcdoc"))
+        return it->second.document;
     const Document* doc = iframe->iframe_doc.get();
     if (doc && doc->root && b->blank_doc_creator.count(doc->root->id)) return responsible_document_id(b, doc->root->id);
     return embedding_document_id(b, iframe);
@@ -8106,7 +8115,7 @@ R"JS(
     const navigateFn = (u) => {
       const st = _iframeState.get(iframe);
       if (st && st.loc) st.loc.href = String(u);
-      try { iframe.setAttribute('src', String(u)); } catch (_) {}
+      try { iframe.setAttribute('src', String(u)); _H.__brwsr_frame_navigated(iframe); } catch (_) {}
     };
     const postMessageFn = function(data, targetOrigin, transfer) {
       let originArg = '*';
@@ -17481,7 +17490,7 @@ static JSVal get_or_create_iframe_doc_obj(DomBridge* br, JSRuntime* r, Node* n) 
             blank->join_page(*br->doc);
             // A sandboxed frame stays unknown to the browser, which gives it an opaque origin
             if (iframe_sandbox_allows_same_origin(n)) br->blank_doc_creator[blank->root->id] = embedding_document_id(br, n);
-            blank->allows_scripts = sandbox_allows(*n, "allow-scripts");
+            blank->sandbox = sandbox_of(*n);
             n->iframe_doc = std::shared_ptr<Document>(std::move(blank));
         }
     }
@@ -18006,6 +18015,14 @@ void init_dom_bindings(DomBridge* b) {
         }
         return JS_UNDEF;
     }, "__brwsr_register_iframe_factory"));
+
+    // about:blank gets the origin of the document that navigates the frame there
+    set_hook(b, rt, "__brwsr_frame_navigated", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        auto* br = get_bridge(r);
+        const Node* n = br && argc >= 1 ? unwrap_node(r, a[0]) : nullptr;
+        if (n) br->frame_navigators[n->id] = {n->iframe_nav_gen, context_document_id(r, br)};
+        return JS_UNDEF;
+    }, "__brwsr_frame_navigated"));
 
     set_hook(b, rt, "__brwsr_iframe_is_same_origin", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
         auto* br = get_bridge(r);
@@ -20397,7 +20414,7 @@ void init_dom_bindings(DomBridge* b) {
         sdoc->mark_dirty();
         br->doc->mark_dirty();
 
-        if (!sdoc->allows_scripts) return JS_UNDEF;
+        if (!sdoc->sandbox.allows("allow-scripts")) return JS_UNDEF;
 
         // Collect & execute <script> tags written via document.write() inside the iframe realm
         std::vector<uint32_t> scripts;
@@ -21828,6 +21845,7 @@ struct JsEngine::Impl {
         b.iframe_root_to_el.clear();
         b.iframe_doc_urls.clear();
         b.blank_doc_creator.clear();
+        b.frame_navigators.clear();
         b.detached_nodes.clear();
         active.reset();
     }
@@ -22039,6 +22057,18 @@ bool JsEngine::available() const { return true; }
 uint32_t JsEngine::active_document_id() const {
     const auto& st = _impl->active;
     return st && st->rt ? context_document_id(st->rt.get(), &st->bridge) : 0u;
+}
+
+Node* JsEngine::frame_element(const Document& doc) const {
+    const auto& st = _impl->active;
+    if (!st || !doc.root) return nullptr;
+    const auto it = st->bridge.iframe_root_to_el.find(doc.root->id);
+    return it != st->bridge.iframe_root_to_el.end() && it->second && it->second->iframe_doc.get() == &doc ? it->second : nullptr;
+}
+
+uint32_t JsEngine::blank_frame_owner(const Node& iframe) const {
+    const auto& st = _impl->active;
+    return st && st->bridge.doc ? blank_document_owner(&st->bridge, &iframe) : 0;
 }
 
 uint32_t JsEngine::responsible_document_id(const Document& doc) const {
@@ -23536,6 +23566,8 @@ JsEngine::JsEngine() : _impl(std::make_unique<Impl>()) {}
 JsEngine::~JsEngine() = default;
 bool JsEngine::available() const { return false; }
 uint32_t JsEngine::active_document_id() const { return 0; }
+uint32_t JsEngine::blank_frame_owner(const Node&) const { return 0; }
+Node* JsEngine::frame_element(const Document&) const { return nullptr; }
 uint32_t JsEngine::responsible_document_id(const Document& doc) const { return doc.root ? static_cast<uint32_t>(doc.root->id) : 0u; }
 void JsEngine::detach() {}
 void JsEngine::set_module_fetcher(ModuleFetcher) {}

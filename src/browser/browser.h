@@ -61,6 +61,7 @@ struct TabState {
     float scroll_x = 0.0f;
     float scroll_y = 0.0f;
     float zoom = 1.0f;
+    RequestPolicy nav_policy{}; // of the link that opened a tab that was not loaded yet
 };
 
 struct FindMatch {
@@ -149,7 +150,8 @@ public:
     }
     MediaEnv media_env() const;
 
-    bool navigate(std::string_view url_str, bool push_history = true);
+    // The default policy is a navigation by the browser UI; pages navigate with navigation_policy().
+    bool navigate(std::string_view url_str, bool push_history = true, const RequestPolicy& policy = {});
     bool load_html(std::string_view html, const Url& base_url, std::string_view csp_header = {});
     const CspPolicy& csp_policy() const { return _csp; }
     void go_back();
@@ -218,7 +220,7 @@ public:
     size_t tab_count() const { return _tabs.size(); }
     int active_tab_index() const { return _active_tab; }
     const std::vector<TabState>& tabs() const { return _tabs; }
-    int new_tab(std::string_view url = "about:home", bool switch_to = true);
+    int new_tab(std::string_view url = "about:home", bool switch_to = true, const RequestPolicy& policy = {});
     void close_tab(int index = -1);
     void switch_tab(int index);
     void cycle_tab(bool backwards = false);
@@ -263,7 +265,7 @@ public:
     // Download Manager & Status Banner
     void set_download_dir(std::string_view dir);
     const std::string& download_dir() const { return _download_dir; }
-    bool start_download(const Url& url, std::string_view suggested_name = {});
+    bool start_download(const Url& url, std::string_view suggested_name = {}, const RequestPolicy& policy = {});
     const std::vector<DownloadRecord>& downloads() const { return _downloads; }
     const std::string& status_banner() const { return _banner_text; }
 
@@ -437,6 +439,26 @@ private:
     HttpRequest page_request(const Url& url, RequestDestination dest, RequestMode mode = RequestMode::NoCors) const {
         return page_request(url, dest, mode, _current_url);
     }
+    static RequestPolicy navigation_policy(const Url& client);
+    uint32_t node_document_id(const Node& n) const;
+    void set_pending_nav_client(uint32_t document_id);
+    // A link or form that navigates a frame: replaces the src of the element until that is set again
+    struct FrameNavigation {
+        uint32_t nav_gen = 0;
+        uint32_t client_document = 0;
+        HttpRequest req;
+    };
+    std::unordered_map<uint32_t, FrameNavigation> _frame_navs; // by iframe id
+    struct PendingNavigation;
+    enum class Navigable { Page, Frame, NewTab, Blocked };
+    Node* containing_frame(const Document* doc) const;
+    bool frame_allows(const Node* frame, std::string_view token) const; // its sandbox and those around it
+    bool may_navigate_top(const Node* frame) const;
+    const Url& document_base(const Node& n) const;
+    Navigable choose_navigable(const Node& from, std::string_view target, Node*& frame) const;
+    void start_navigation(PendingNavigation nav, const Node& from, std::string_view target);
+    void navigate_frame(Node& frame, const PendingNavigation& nav, uint32_t client_document);
+    bool _user_activation = false; // while a click runs
     using FetchedMap = std::unordered_map<std::string, std::shared_ptr<const HttpResponse>>; // by URL
     FetchedMap fetch_resources(const std::vector<HttpRequest>& reqs, int max_concurrent);
     std::unordered_map<uint32_t, IframeState> _iframes;
@@ -650,6 +672,9 @@ private:
         std::string body;
         std::string content_type;
         bool push_history = true;
+        bool new_tab = false;
+        bool in_frame = false; // `client` is the URL of the frame document that navigates, maybe invalid
+        Url client;
     };
     PendingNavigation _pending_nav;
     int _pending_nav_depth = 0;
