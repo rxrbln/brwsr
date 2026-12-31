@@ -3161,6 +3161,27 @@ void test_static_positions_and_svg() {
     if (red.find("48") == std::string::npos) std::fprintf(stderr, "%s\n", red.c_str());
 }
 
+// CSS Conditional 3: sheets and scripts get the same answer, and only what is known is supported
+void test_supports() {
+    Browser b(800, 600, true);
+    b.load_html("<!DOCTYPE html><p>x</p>", Url::parse("https://supports.test/"));
+    const auto eval = [&](const std::string& code) {
+        std::string r, e;
+        return b.js_engine().eval(code, &r, &e) ? r : "error: " + e;
+    };
+    for (const char* yes : {"display: grid", "width: 100dvh", "width: fit-content", "color: color-mix(in lab, red, red)", "--x: 1", "float: inherit", "width: var(--x)", "-webkit-line-clamp: 2",
+                            "grid-template-rows: subgrid", "text-wrap: balance", "container-type: size", "font: 1px a"}) {
+        CHECK(eval_supports_condition("(" + std::string(yes) + ")"));
+        CHECK(eval("CSS.supports('" + std::string(yes) + "') && CSS.supports('(" + yes + ")') && CSS.supports(...'" + yes + "'.split(': '))") == "true");
+    }
+    for (const char* no : {"color: nonsense", "float: sideways", "width: 1foo", "display: masonry", "anchor-scope: --a", "margin-trim: inline", "-webkit-hyphens: none", "-moz-orient: inline",
+                           "top: anchor(bottom)", "font: -apple-system-body", "position: -webkit-sticky", "grid-template-rows: masonry", "nonsense: 1"}) {
+        CHECK(!eval_supports_condition("(" + std::string(no) + ")") && eval_supports_condition("not (" + std::string(no) + ")"));
+        CHECK(eval("CSS.supports('" + std::string(no) + "')") == "false");
+    }
+    CHECK(eval("[CSS.supports('(display: grid) and (not (display: masonry))'), CSS.supports('selector(:has(a))'), CSS.supports('selector(:nonsense)'), CSS.supports('')].join()") == "true,true,false,false");
+}
+
 // CSS Namespaces 3: an undeclared prefix makes the selector invalid; a namespace weighs nothing
 void test_namespaces() {
     Browser b(800, 600, true);
@@ -3481,6 +3502,7 @@ void run_css_tests() {
     test_text_balance();
     test_focusable();
     test_namespaces();
+    test_supports();
     test_static_positions_and_svg();
     test_letter_spacing();
     test_floats_in_inline_elements();

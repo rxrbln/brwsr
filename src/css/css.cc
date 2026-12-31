@@ -1035,38 +1035,11 @@ bool eval_supports_feature(std::string_view low) {
         return sels && !sels->empty();
     }
 
-    size_t colon = low.find(':');
-    if (colon == std::string_view::npos) return false;
-    std::string_view prop = trim_view(low.substr(0, colon));
-    std::string_view val = trim_view(low.substr(colon + 1));
-    if (prop.empty() || val.empty()) return false;
-    if (prop.size() >= 2 && prop[0] == '-' && prop[1] == '-') return true;
-    if (prop.rfind("-webkit-", 0) == 0 || prop.rfind("-moz-", 0) == 0 || prop.rfind("-ms-", 0) == 0)
-        return false;
-    if (prop == "display") {
-        if (val == "subgrid" || val == "masonry" || val == "ruby") return false;
-        return val == "block" || val == "inline" || val == "inline-block" || val == "flex" ||
-               val == "inline-flex" || val == "grid" || val == "inline-grid" || val == "table" ||
-               val == "table-row" || val == "table-cell" || val == "table-row-group" || val == "table-header-group" ||
-               val == "table-footer-group" || val == "table-caption" || val == "table-column" || val == "table-column-group" || val == "list-item" || val == "contents" ||
-               val == "none" || val == "flow-root";
-    }
-    if (prop == "position")
-        return val == "static" || val == "relative" || val == "absolute" || val == "fixed" || val == "sticky";
-    if (prop == "grid-template-columns" || prop == "grid-template-rows") {
-        if (val == "subgrid" || val.rfind("subgrid ", 0) == 0) return true;
-    }
-    if (prop == "animation-timeline" || prop == "anchor-name" ||
-        prop == "position-anchor" ||
-        prop == "overflow-clip-margin" || prop == "field-sizing")
-        return false;
-    if (prop == "text-wrap") return val == "wrap" || val == "nowrap" || val == "balance";
-    if (val.find("subgrid") != std::string_view::npos || val.find("anchor(") != std::string_view::npos)
-        return false;
-    return true;
+    const size_t colon = low.find(':');
+    return colon != std::string_view::npos && supports_declaration(trim_view(low.substr(0, colon)), trim_view(low.substr(colon + 1)));
 }
 
-bool eval_supports_condition(std::string_view cond) {
+bool eval_supports(std::string_view cond) {
     const std::string low = ascii_lower(trim_view(cond));
     auto leaf = [](std::string_view f) { return eval_supports_feature(f); };
     ConditionParser<decltype(leaf)> p{low, leaf};
@@ -1537,7 +1510,7 @@ void parse_style_block(std::string_view sel_text, const SelectorListPtr& nest, s
                     if (eval_media_query(nsel.substr(6), env))
                         nested_rules.push_back({{}, nbody});
                 } else if (ascii_istarts_with(nsel, "@supports")) {
-                    if (eval_supports_condition(nsel.substr(9)))
+                    if (eval_supports(nsel.substr(9)))
                         nested_rules.push_back({{}, nbody});
                 } else if (ascii_istarts_with(nsel, "@container")) {
                     nested_rules.push_back({{}, nbody, parse_container_condition(nsel.substr(10))});
@@ -1701,7 +1674,7 @@ void parse_rules_into(std::string_view s, Stylesheet& sheet, uint32_t& order, co
                                     wrapped = "(" + std::string(sup) + ")";
                                     sup = wrapped;
                                 }
-                                cond_ok = eval_supports_condition(sup);
+                                cond_ok = eval_supports(sup);
                                 tail = trim_view(tail.substr(p));
                             }
                         }
@@ -1768,7 +1741,7 @@ void parse_rules_into(std::string_view s, Stylesheet& sheet, uint32_t& order, co
                     }
                 }
             } else if (ascii_istarts_with(prelude, "@supports")) {
-                if (eval_supports_condition(prelude.substr(9)))
+                if (eval_supports(prelude.substr(9)))
                     parse_rules_into(body, sheet, order, env, depth + 1, cur_layer, anon_layer_id, cur_scopes, cur_containers, base);
             } else if (ascii_istarts_with(prelude, "@container")) {
                 ContainerConditions within = cur_containers;
@@ -2641,6 +2614,8 @@ ScopedMatchMemo::ScopedMatchMemo() : memo(std::make_unique<MatchMemo>()), prev(g
 ScopedMatchMemo::~ScopedMatchMemo() {
     g_match_memo = prev;
 }
+
+bool eval_supports_condition(std::string_view cond) { return eval_supports(cond); }
 
 bool eval_container_condition(const ContainerCondition& c, const MediaEnv& size, const std::function<const std::string*(std::string_view)>& custom) {
     if (c.query.empty()) return !c.name.empty();

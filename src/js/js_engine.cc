@@ -11885,59 +11885,9 @@ R"JS(
     if (value !== undefined) o.setAttribute('value', String(value));
     return o;
   };
-  const _cssDisplayVals = new Set([
-    'block','inline','inline-block','flex','inline-flex','grid','inline-grid',
-    'table','inline-table','table-row','table-cell','table-row-group','table-header-group',
-    'table-footer-group','table-column','table-column-group','table-caption','list-item',
-    'flow-root','contents','none','inherit','initial','unset','revert'
-  ]);
-  const _cssPosVals = new Set(['static','relative','absolute','fixed','sticky','inherit','initial','unset','revert']);
-  function _cssSupportsPair(prop, val) {
-    const p = String(prop || '').trim().toLowerCase();
-    const v = String(val || '').trim();
-    if (!p || !v) return false;
-    if (p.startsWith('--')) return true;
-    if (!_H.__brwsr_css_property(p)) return false;
-    const vl = v.toLowerCase();
-    if (p === 'display') return _cssDisplayVals.has(vl);
-    if (p === 'position') return _cssPosVals.has(vl);
-    return true;
-  }
-  function _cssSupportsCond(cond) {
-    let s = String(cond || '').trim();
-    while (s.startsWith('(') && s.endsWith(')')) {
-      let d = 0, wraps = true;
-      for (let i = 0; i < s.length - 1; i++) {
-        if (s[i] === '(') d++;
-        else if (s[i] === ')') { d--; if (d === 0) { wraps = false; break; } }
-      }
-      if (!wraps) break;
-      s = s.slice(1, -1).trim();
-    }
-    if (/^not\s+/i.test(s)) return !_cssSupportsCond(s.slice(4));
-    let d = 0;
-    for (let i = 0; i < s.length; i++) {
-      if (s[i] === '(') d++;
-      else if (s[i] === ')') d--;
-      else if (d === 0) {
-        if (/^\s+or\s+/i.test(s.slice(i))) {
-          const m = s.slice(i).match(/^\s+or\s+/i);
-          return _cssSupportsCond(s.slice(0, i)) || _cssSupportsCond(s.slice(i + m[0].length));
-        }
-        if (/^\s+and\s+/i.test(s.slice(i))) {
-          const m = s.slice(i).match(/^\s+and\s+/i);
-          return _cssSupportsCond(s.slice(0, i)) && _cssSupportsCond(s.slice(i + m[0].length));
-        }
-      }
-    }
-    const colon = s.indexOf(':');
-    if (colon <= 0) return false;
-    return _cssSupportsPair(s.slice(0, colon), s.slice(colon + 1));
-  }
   G.CSS = {
     supports(a, b) {
-      if (arguments.length >= 2) return _cssSupportsPair(a, b);
-      return _cssSupportsCond(a);
+      return arguments.length >= 2 ? _H.__brwsr_css_supports(`(${a}:${b})`) : _H.__brwsr_css_supports(String(a)) || _H.__brwsr_css_supports(`(${a})`);
     },
     escape(value) {
       const s = String(value);
@@ -20442,6 +20392,9 @@ void init_dom_bindings(DomBridge* b) {
         mark_dom_mutated(br->doc, host, true, true);
         return JS_UNDEF;
     }, "__brwsr_set_shadow_css"));
+    set_hook(b, rt, "__brwsr_css_supports", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        return argc > 0 && eval_supports_condition(r->toString(a[0])) ? JS_TRUE : JS_FALSE;
+    }, "__brwsr_css_supports"));
     set_hook(b, rt, "__brwsr_set_doc_css", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
         auto* br = get_bridge(r);
         if (!br || !br->doc) return JS_UNDEF;

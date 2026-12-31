@@ -6659,6 +6659,51 @@ void parse_css_font_family(std::string_view val, FontFamily& out_generic,
     }
 }
 
+bool supports_declaration(std::string_view prop, std::string_view val) {
+    if (prop.empty() || val.empty()) return false;
+    if (prop.starts_with("--")) return true;
+    const PropId pid = lookup_prop_id(prop);
+    if (pid == PropId::Unknown || prop.starts_with("-moz-") || prop.starts_with("-ms-")) return false;
+    const auto one_of = [&](std::initializer_list<std::string_view> words) { return std::find(words.begin(), words.end(), val) != words.end(); };
+    if (one_of({"inherit", "initial", "unset", "revert", "revert-layer"}) || val.find("var(") != std::string_view::npos) return true;
+    const auto color = [&] {
+        Color c;
+        return val == "currentcolor" || parse_css_color(val, c);
+    };
+    const auto size = [&] {
+        Length l;
+        return one_of({"auto", "none", "min-content", "max-content", "fit-content", "stretch", "-webkit-fill-available"}) || val.starts_with("fit-content(") || parse_length(val, l);
+    };
+    switch (pid) {
+    case PropId::Display:
+        return one_of({"block", "inline", "inline-block", "flex", "inline-flex", "grid", "inline-grid", "table", "inline-table", "table-row", "table-cell", "table-row-group",
+                       "table-header-group", "table-footer-group", "table-column", "table-column-group", "table-caption", "list-item", "flow-root", "contents", "none"});
+    case PropId::Position: return one_of({"static", "relative", "absolute", "fixed", "sticky"});
+    case PropId::TextWrap: return one_of({"wrap", "nowrap", "balance"});
+    case PropId::GridTemplateColumns:
+    case PropId::GridTemplateRows: return val.find("masonry") == std::string_view::npos;
+    case PropId::Font: return val.find(' ') != std::string_view::npos || one_of({"caption", "icon", "menu", "message-box", "small-caption", "status-bar"});
+    case PropId::Color:
+    case PropId::BackgroundColor:
+    case PropId::OutlineColor:
+    case PropId::BorderTopColor:
+    case PropId::BorderRightColor:
+    case PropId::BorderBottomColor:
+    case PropId::BorderLeftColor: return color();
+    case PropId::Width:
+    case PropId::Height:
+    case PropId::MinWidth:
+    case PropId::MinHeight:
+    case PropId::MaxWidth:
+    case PropId::MaxHeight:
+    case PropId::Top:
+    case PropId::Right:
+    case PropId::Bottom:
+    case PropId::Left: return size();
+    default: return known_keyword(pid, val);
+    }
+}
+
 bool media_length(std::string_view s, const MediaEnv& env, float& px) {
     Length len;
     if (!parse_length(s, len, env.em, env.rem, env.vw, env.vh) || !is_fixed_size(len) || len.unit == Length::Unit::Percent) return false;
