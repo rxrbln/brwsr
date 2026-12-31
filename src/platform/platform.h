@@ -113,6 +113,10 @@ public:
     bool is_fullscreen() const;
 
     bool has_gl() const;
+#ifdef BRWSR_HAS_METAL
+    // CAMetalLayer of a window created with want_gpu, or null.
+    void* metal_layer() const;
+#endif
     bool has_vsync() const;
     int  width() const;
     int  height() const;

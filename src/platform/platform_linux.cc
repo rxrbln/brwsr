@@ -86,6 +86,10 @@ struct PlatformWindow::Impl {
     SDL_Texture*  tex = nullptr;
     int           tex_w = 0, tex_h = 0;
     std::map<SDL_SystemCursor, SDL_Cursor*> cursors;
+#ifdef BRWSR_HAS_METAL
+    SDL_MetalView metal_view = nullptr;
+    void*         metal_layer = nullptr;
+#endif
 #endif
 };
 
@@ -102,6 +106,20 @@ bool PlatformWindow::create(const std::string& title, int width, int height, boo
     SDL_SetHint(SDL_HINT_TOUCH_MOUSE_EVENTS, "0"); // taps become clicks here, not twice
     if (SDL_Init(SDL_INIT_VIDEO) != 0) return false;
     uint32_t flags = SDL_WINDOW_RESIZABLE | SDL_WINDOW_SHOWN;
+#ifdef BRWSR_HAS_METAL
+    // macOS composites with Metal; GL there is a translation layer on top of it
+    if (want_gl) flags |= SDL_WINDOW_METAL | SDL_WINDOW_ALLOW_HIGHDPI;
+    _impl->win = SDL_CreateWindow(title.c_str(), SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
+                                  width, height, flags);
+    if (_impl->win && want_gl) {
+        _impl->metal_view = SDL_Metal_CreateView(_impl->win);
+        if (_impl->metal_view) {
+            _impl->metal_layer = SDL_Metal_GetLayer(_impl->metal_view);
+            _impl->vsync_ok = _impl->metal_layer != nullptr;
+        }
+    }
+    want_gl = false;
+#else
     if (want_gl) {
         SDL_GL_SetAttribute(SDL_GL_DOUBLEBUFFER, 1);
         SDL_GL_SetAttribute(SDL_GL_RED_SIZE, 8);
@@ -118,6 +136,7 @@ bool PlatformWindow::create(const std::string& title, int width, int height, boo
                                       width, height, flags);
         want_gl = false;
     }
+#endif
     if (!_impl->win) return false;
 
     if (want_gl) {
@@ -127,7 +146,11 @@ bool PlatformWindow::create(const std::string& title, int width, int height, boo
             _impl->gl_ok = true;
         }
     }
+#ifdef BRWSR_HAS_METAL
+    if (!_impl->gl_ok && !_impl->metal_layer) {
+#else
     if (!_impl->gl_ok) {
+#endif
         _impl->ren = SDL_CreateRenderer(_impl->win, -1, SDL_RENDERER_ACCELERATED | SDL_RENDERER_PRESENTVSYNC);
         if (_impl->ren) {
             _impl->vsync_ok = true;
@@ -171,6 +194,10 @@ void PlatformWindow::destroy() {
     if (_impl->tex) { SDL_DestroyTexture(_impl->tex); _impl->tex = nullptr; }
     if (_impl->ren) { SDL_DestroyRenderer(_impl->ren); _impl->ren = nullptr; }
     if (_impl->gl_ctx) { SDL_GL_DeleteContext(_impl->gl_ctx); _impl->gl_ctx = nullptr; }
+#ifdef BRWSR_HAS_METAL
+    if (_impl->metal_view) { SDL_Metal_DestroyView(_impl->metal_view); _impl->metal_view = nullptr; }
+    _impl->metal_layer = nullptr;
+#endif
     if (_impl->win) { SDL_DestroyWindow(_impl->win); _impl->win = nullptr; }
     SDL_Quit();
     std::lock_guard lock(g_display_mu);
@@ -224,6 +251,15 @@ void PlatformWindow::set_fullscreen(bool fullscreen) {
 bool PlatformWindow::is_fullscreen() const { return _impl->fullscreen; }
 
 bool PlatformWindow::has_gl() const { return _impl->gl_ok; }
+#ifdef BRWSR_HAS_METAL
+void* PlatformWindow::metal_layer() const {
+#ifdef BRWSR_HAS_SDL2
+    return _impl->metal_layer;
+#else
+    return nullptr;
+#endif
+}
+#endif
 bool PlatformWindow::has_vsync() const { return _impl->vsync_ok; }
 int  PlatformWindow::width() const { return _impl->w; }
 int  PlatformWindow::height() const { return _impl->h; }
@@ -494,6 +530,12 @@ void PlatformWindow::swap_gl() {
 
 void PlatformWindow::present_rgba(const uint8_t* rgba, int w, int h) {
 #ifdef BRWSR_HAS_SDL2
+#ifdef BRWSR_HAS_METAL
+    // The window has a Metal layer, but the compositor could not use it
+    if (!_impl->ren && _impl->win) {
+        _impl->ren = SDL_CreateRenderer(_impl->win, -1, SDL_RENDERER_ACCELERATED | SDL_RENDERER_PRESENTVSYNC);
+    }
+#endif
     if (!_impl->ren || !rgba || w <= 0 || h <= 0) return;
     if (!_impl->tex || _impl->tex_w != w || _impl->tex_h != h) {
         if (_impl->tex) SDL_DestroyTexture(_impl->tex);

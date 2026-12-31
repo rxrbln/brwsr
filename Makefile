@@ -15,8 +15,9 @@ HOST_OS  := $(shell uname -s)
 
 # Feature toggles for Linux host builds (set =0 for pure dependency-free builds)
 ifeq ($(HOST_OS),Darwin)
-# macOS has no GLX/EGL to load GL entry points from: composite with the software rasterizer
+# macOS composites with Metal; its OpenGL is deprecated and runs on top of Metal
 USE_GL       ?= 0
+USE_METAL    ?= 1
 endif
 USE_SDL2     ?= 1
 USE_GL       ?= 1
@@ -97,6 +98,11 @@ ifeq ($(USE_GL),1)
 	HOST_CXXFLAGS += -DBRWSR_HAS_GL
 	HOST_LDFLAGS  += -lGL
 endif
+ifeq ($(USE_METAL),1)
+	HOST_CXXFLAGS += -DBRWSR_HAS_METAL
+	HOST_LDFLAGS  += -framework Metal -framework QuartzCore -framework CoreGraphics -framework Foundation
+	METAL_OBJ     := $(BUILD)/host/src/gfx/metal_renderer.o
+endif
 ifeq ($(USE_FREETYPE),1)
 	HOST_CXXFLAGS += -DBRWSR_HAS_FREETYPE -I/usr/include/freetype2
 	HOST_LDFLAGS  += -lfreetype
@@ -133,7 +139,7 @@ ifeq ($(USE_RIVR_JS),1)
 endif
 
 CORE_OBJ := $(CORE_SRC:%.cc=$(BUILD)/host/%.o)
-HOST_OBJ := $(BUILD)/host/src/platform/crash_report.o $(CORE_OBJ) $(BUILD)/host/src/browser/async_host.o $(BUILD)/host/src/js/js_engine.o $(BUILD)/host/src/js/origin_file.o $(BUILD)/host/src/js/web_storage.o $(BUILD)/host/src/media/jit_dsp.o $(BUILD)/host/src/platform/platform_linux.o
+HOST_OBJ := $(BUILD)/host/src/platform/crash_report.o $(CORE_OBJ) $(METAL_OBJ) $(BUILD)/host/src/browser/async_host.o $(BUILD)/host/src/js/js_engine.o $(BUILD)/host/src/js/origin_file.o $(BUILD)/host/src/js/web_storage.o $(BUILD)/host/src/media/jit_dsp.o $(BUILD)/host/src/platform/platform_linux.o
 MAIN_OBJ := $(BUILD)/host/src/main.o
 TEST_OBJ := $(patsubst %.cc,$(BUILD)/host/%.o,$(sort $(wildcard tests/test_*.cc)))
 ifeq ($(USE_RIVR_JS),1)
@@ -184,6 +190,10 @@ $(PIXEL_OBJ:%=$(BUILD)/host/%): HOST_CXXFLAGS += -I$(BUILD)/gen
 $(BUILD)/host/%.o: %.cc
 	@mkdir -p $(dir $@)
 	$(CXX) $(HOST_CXXFLAGS) -c -o $@ $<
+
+$(BUILD)/host/%.o: %.mm
+	@mkdir -p $(dir $@)
+	$(CXX) $(HOST_CXXFLAGS) -fobjc-arc -c -o $@ $<
 
 $(BUILD)/brwsr: $(HOST_OBJ) $(MAIN_OBJ) $(RIVR_LIB)
 	@mkdir -p $(dir $@)

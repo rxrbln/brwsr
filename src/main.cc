@@ -279,6 +279,10 @@ int main(int argc, char** argv) {
 
     brwsr::GlRenderer gl;
     const bool use_gl = !force_sw && win.has_gl() && gl.init();
+#ifdef BRWSR_HAS_METAL
+    brwsr::MetalRenderer metal;
+    const bool use_metal = !force_sw && metal.init(win.metal_layer());
+#endif
 
 #ifndef BRWSR_KRNL
     // Multi-threaded interactive mode: Main Thread handles OS events, 120 FPS smooth scrolling,
@@ -286,6 +290,9 @@ int main(int argc, char** argv) {
     brwsr::AsyncBrowserHost host(win.width(), win.height(), profile);
     if (dpr_override > 0.0f) host.set_dpr(dpr_override);
     if (zoom_override > 0.0f) host.set_initial_zoom(zoom_override);
+#ifdef BRWSR_HAS_METAL
+    if (use_metal) host.set_pixel_scale(metal.pixel_scale());
+#endif
     host.navigate(url);
     win.set_title(host.window_title());
 
@@ -360,6 +367,12 @@ int main(int argc, char** argv) {
                 win.set_cursor(cursor);
                 last_cursor = std::move(cursor);
             }
+#ifdef BRWSR_HAS_METAL
+            if (use_metal) {
+                host.set_pixel_scale(metal.pixel_scale());
+                host.render_metal(metal);
+            } else
+#endif
             if (use_gl) {
                 host.render_gl(gl);
                 win.swap_gl();
@@ -368,7 +381,7 @@ int main(int argc, char** argv) {
                 const auto& sw = host.software_renderer();
                 win.present_rgba(sw.pixels(), sw.width(), sw.height());
             }
-            // With VSync active, swap_gl()/present_rgba() paces the loop at full 60/120 Hz.
+            // With VSync active, swap_gl()/present_rgba()/Metal's drawable queue pace the loop at full 60/120 Hz.
             // Never sleep_ms(8) after a VSync present (that drops 60 Hz down to 30 FPS!).
             if (!win.has_vsync()) {
                 win.sleep_ms(4);
@@ -454,6 +467,9 @@ int main(int argc, char** argv) {
             wait_next = true;
         }
     }
+#endif
+#ifdef BRWSR_HAS_METAL
+    metal.shutdown();
 #endif
     gl.shutdown();
     win.destroy();

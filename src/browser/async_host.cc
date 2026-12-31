@@ -824,7 +824,7 @@ ViewTransform AsyncBrowserHost::view_transform() const {
     vt.scroll_x = _scroll_x;
     vt.scroll_y = _scroll_y;
     vt.zoom = _zoom;
-    vt.tile_scale = _tile_scale;
+    vt.tile_scale = _tile_scale * _px_scale;
     vt.overscroll_x = _overscroll_x;
     vt.overscroll_y = _overscroll_y;
     vt.chrome_y = chrome_height();
@@ -2023,10 +2023,11 @@ bool AsyncBrowserHost::tick_compositor(bool allow_idle_prerender, float dt_sec) 
     if (allow_idle_prerender && _active_page_dl && _active_page_dl->generation > 0) {
         const float layout_w = _active_snap ? _active_snap->layout_w : static_cast<float>(_w);
         const float page_h = std::max(1.0f, static_cast<float>(_h) - chrome_height());
-        const int tile_w = std::max(1, static_cast<int>(std::ceil(layout_w * _tile_scale)));
+        const float raster_scale = _tile_scale * _px_scale;
+        const int tile_w = std::max(1, static_cast<int>(std::ceil(layout_w * raster_scale)));
         _did_idle_prerender = _tiles.prerender_one_overscan(
             *_active_page_dl, *_fonts, tile_w, _scroll_y,
-            page_h / std::max(0.1f, _zoom), _scroll_dir, _tile_scale);
+            page_h / std::max(0.1f, _zoom), _scroll_dir, raster_scale);
     }
     return false;
 }
@@ -2054,6 +2055,25 @@ void AsyncBrowserHost::render_gl(GlRenderer& gl) {
     const DisplayList& page_dl = _active_page_dl ? *_active_page_dl : _empty_dl;
     gl.render_tiled(_tiles, page_dl, *_fonts, view_transform(), _w, _h, &_chrome_cmds);
     _dirty_present = false;
+}
+
+#ifdef BRWSR_HAS_METAL
+void AsyncBrowserHost::render_metal(MetalRenderer& metal) {
+    if (_dirty_chrome || _chrome_cmds.empty()) {
+        paint_chrome_into(_chrome_cmds);
+        _dirty_chrome = false;
+    }
+    const DisplayList& page_dl = _active_page_dl ? *_active_page_dl : _empty_dl;
+    metal.render_tiled(_tiles, page_dl, *_fonts, view_transform(), _w, _h, &_chrome_cmds);
+    _dirty_present = false;
+}
+#endif
+
+void AsyncBrowserHost::set_pixel_scale(float scale) {
+    scale = std::clamp(scale, 1.0f, 4.0f);
+    if (scale == _px_scale) return;
+    _px_scale = scale;
+    _dirty_present = true;
 }
 
 void AsyncBrowserHost::render_software() {

@@ -10,6 +10,9 @@
 #include "browser/dialog.h"
 #include "gfx/font.h"
 #include "gfx/gl_renderer.h"
+#ifdef BRWSR_HAS_METAL
+#include "gfx/metal_renderer.h"
+#endif
 #include "gfx/sw_raster.h"
 #include "gfx/tile_cache.h"
 #include "platform/platform.h"
@@ -99,7 +102,12 @@ public:
     bool tick_compositor(bool allow_idle_prerender = true, float dt_sec = 1.0f / 60.0f);
     int  idle_wait_ms() const;
     void render_gl(GlRenderer& gl);
+#ifdef BRWSR_HAS_METAL
+    void render_metal(MetalRenderer& metal);
+#endif
     void render_software();
+    // Device pixels per window unit: tiles are rasterized this much finer.
+    void set_pixel_scale(float scale);
     const SoftwareRenderer& software_renderer() const { return _sw; }
     std::string window_title() const;
     bool fills_window() const { return _active_snap && _active_snap->fills_window; }
@@ -270,6 +278,7 @@ private:
     float _base_zoom = 1.0f;
     float _zoom = 1.0f, _target_zoom = 1.0f;
     float _tile_scale = 1.0f;
+    float _px_scale = 1.0f;
     float _zoom_min = 0.25f, _zoom_max = 5.0f;
     bool  _user_scalable = true;
     float _zoom_anchor_x = 0.0f, _zoom_anchor_y = 0.0f;
