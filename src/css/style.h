@@ -450,7 +450,8 @@ struct ComputedStyle {
     Length    object_x = Length::pct(50.0f), object_y = Length::pct(50.0f); // object-position
     bool      visible = true;      // visibility: visible vs hidden
     bool      pointer_events_none = false; // pointer-events: none (inherited)
-    bool      visually_hidden = false; // clip: rect(0,0,0,0) / sr-only
+    bool      visually_hidden = false; // clip or clip-path leave nothing of the box
+    std::shared_ptr<const ClipPath> clip; // clip: rect(), for boxes out of flow only
     ClipPath  clip_path;               // geometric clip-path: inset/circle/ellipse/polygon
     std::shared_ptr<const FilterList> filters; // CSS filter functions in order, null for none
     std::shared_ptr<const ScrollStyle> scroll; // null for the initial values

@@ -3378,6 +3378,24 @@ void test_unitless_lengths() {
     }
 }
 
+// Clipping hides what is outside and takes no room away; clip is for boxes out of flow only
+void test_clip() {
+    Browser b(300, 300, true);
+    b.load_html("<!DOCTYPE html><style>body{margin:0}div{width:100px;height:40px;background:red}.a{position:absolute;left:150px}</style>"
+                "<div id=a style='clip-path:inset(100%)'></div><div id=b style='clip-path:inset(0 99% 0 0)'></div><div id=c style='clip:rect(0,0,0,0)'></div>"
+                "<div id=d class=a style='top:0;clip:rect(0 50px 20px 0)'></div><div id=e class=a style='top:50px;clip:rect(1px,1px,1px,1px)'></div><div id=f class=a style='top:100px;clip:rect(auto,auto,auto,30px)'></div>", Url::parse("https://clip.test/"));
+    b.update();
+    std::string r, e;
+    CHECK(b.js_engine().eval("[a, b, c, d, e].map(x => x.offsetWidth + 'x' + x.offsetHeight + '@' + x.offsetTop).join()", &r, &e));
+    CHECK(r == "100x40@0,100x40@40,100x40@80,100x40@0,100x40@50");
+    const auto at = [&](float x, float y) {
+        const Node* n = b.layout_root()->hit_test(x, y);
+        return n && n->is_element() ? std::string(n->id_attr()) : std::string();
+    };
+    CHECK(at(50, 20) != "a" && at(50, 100) == "c");
+    CHECK(at(160, 10) == "d" && at(210, 10) != "d" && at(160, 30) != "d" && at(151, 51) != "e" && at(160, 110) != "f" && at(190, 110) == "f");
+}
+
 // CSSOM View 6: one rectangle for each line, none without a box; jQuery's :visible asks for them
 void test_client_rects() {
     Browser b(800, 600, true);
@@ -3789,6 +3807,7 @@ void run_css_tests() {
     test_unitless_lengths();
     test_declaration_text();
     test_client_rects();
+    test_clip();
     test_static_positions_and_svg();
     test_letter_spacing();
     test_floats_in_inline_elements();

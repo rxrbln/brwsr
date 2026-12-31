@@ -2360,7 +2360,7 @@ struct LayoutCtx {
 
     float compute_min_content_width_uncached(const Node* node, float max_w, int depth, bool ignore_own_width) {
         const auto& st = style_of(node);
-        if (st.display == Display::None || st.visually_hidden) return 0.0f;
+        if (st.display == Display::None) return 0.0f;
         float pad = std::max(0.0f, len(st.padding.left, max_w, st.font_size)) +
                     std::max(0.0f, len(st.padding.right, max_w, st.font_size)) +
                     st.border_left + st.border_right;
@@ -2454,7 +2454,7 @@ struct LayoutCtx {
             }
             if (!n->is_element()) return;
             const auto& nst = style_of(n);
-            if (nst.display == Display::None || nst.visually_hidden || is_out_of_flow(nst)) return;
+            if (nst.display == Display::None || is_out_of_flow(nst)) return;
             if (n->tag == "br") { flush_word(); return; }
             float nmar = (nst.margin.left.is_auto() ? 0.0f : std::max(0.0f, len(nst.margin.left, inner_max, nst.font_size))) +
                          (nst.margin.right.is_auto() ? 0.0f : std::max(0.0f, len(nst.margin.right, inner_max, nst.font_size)));
@@ -2515,7 +2515,7 @@ struct LayoutCtx {
 
     float compute_intrinsic_width_uncached(const Node* node, float max_w, int depth, bool unconstrained, bool& indep) {
         const auto& st = style_of(node);
-        if (st.display == Display::None || st.visually_hidden) return 0.0f;
+        if (st.display == Display::None) return 0.0f;
         if (is_pct_len(st.padding.left) || is_pct_len(st.padding.right) ||
             is_pct_len(st.width) || is_pct_len(st.min_width) || is_pct_len(st.max_width)) {
             indep = false;
@@ -2728,7 +2728,7 @@ struct LayoutCtx {
             }
             if (!n->is_element()) return;
             const auto& nst = style_of(n);
-            if (nst.display == Display::None || nst.visually_hidden || is_out_of_flow(nst)) return;
+            if (nst.display == Display::None || is_out_of_flow(nst)) return;
             if (n->tag == "br") { flush_line(); return; }
 
             if (is_pct_len(nst.margin.left) || is_pct_len(nst.margin.right) ||
@@ -5485,13 +5485,6 @@ struct LayoutCtx {
         box->node = node;
         box->style = st;
         box->dom_order = order_of(node);
-        if (st.visually_hidden) {
-            box->style.visible = false;
-            box->border_box = {x, y, 0.0f, 0.0f};
-            box->content_box = {x, y, 0.0f, 0.0f};
-            box->collapses = true;
-            return box;
-        }
         resolve_edges(*box, containing_w);
 
 
@@ -7028,7 +7021,7 @@ namespace {
 void update_bounds(LayoutBox& b) {
     constexpr float kNone = std::numeric_limits<float>::lowest();
     const bool root = !b.parent;
-    const bool counts = !b.style.visually_hidden && (root || b.style.position != Position::Fixed);
+    const bool counts = root || b.style.position != Position::Fixed;
     const bool root_or_body = root || (b.node && b.node->is_element() && (b.node->tag == "html" || b.node->tag == "body"));
     const bool clips_y = !root_or_body && (b.style.overflow_y != Overflow::Visible || b.style.overflow != Overflow::Visible);
     b.reach_r = b.reach_b = kNone;

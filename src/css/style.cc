@@ -1456,7 +1456,7 @@ void apply_css_wide_keyword(ComputedStyle& st, const ComputedStyle* parent, Prop
     case PropId::ObjectFit: reset(&S::object_fit); break;
     case PropId::ObjectPosition: reset(&S::object_x, &S::object_y); break;
     case PropId::AspectRatio: reset(&S::aspect_ratio); break;
-    case PropId::Clip: reset(&S::visually_hidden); break;
+    case PropId::Clip: reset(&S::clip); break;
     case PropId::ClipPath: reset(&S::clip_path); break;
     case PropId::Filter:
         reset(&S::filters);
@@ -2365,6 +2365,17 @@ void apply_mask_decl(ComputedStyle& st, const ComputedStyle* parent, std::string
     st.mask.p = std::make_shared<const FillStyle>(std::move(m));
 }
 
+// Whether an inset() covers the whole box, whatever its size
+void finalize_clip(ComputedStyle& s) {
+    if (s.clip && s.clip_path.kind == ClipPath::Kind::None && (s.position == Position::Absolute || s.position == Position::Fixed)) s.clip_path = *s.clip;
+    const auto covers = [](const Length& a, const Length& b) {
+        const auto pct = [](const Length& l) { return l.unit == Length::Unit::Percent ? l.value : l.unit == Length::Unit::Px && l.value >= 0.0f ? 0.0f : -100.0f; };
+        return pct(a) + pct(b) >= 100.0f;
+    };
+    const ClipPath& c = s.clip_path;
+    s.visually_hidden = c.kind == ClipPath::Kind::Inset && (covers(c.inset_t, c.inset_b) || covers(c.inset_l, c.inset_r));
+}
+
 // Whether no number in the value has a unit, also inside of calc()
 bool is_unitless(std::string_view v) {
     for (size_t i = 0; i < v.size();) {
@@ -2713,19 +2724,39 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
         break;
     }
     case PropId::Clip: {
-        if (ascii_ieq(val, "auto")) st.visually_hidden = false;
-        else if (ascii_icontains(val, "rect(0") || ascii_icontains(val, "rect(1px"))
-            st.visually_hidden = true;
+        // CSS Masking 1, 7.1: offsets from the top and left edge, also those of the right and bottom one
+        if (ascii_ieq(val, "auto")) {
+            st.clip.reset();
+        } else if (ascii_istarts_with(val, "rect(") && val.back() == ')') {
+            std::string args(val.substr(5, val.size() - 6));
+            std::replace(args.begin(), args.end(), ',', ' ');
+            const auto toks = split_css_tokens(args);
+            if (toks.size() != 4) break;
+            ClipPath cp;
+            cp.kind = ClipPath::Kind::Inset;
+            Length* const to[] = {&cp.inset_t, &cp.inset_r, &cp.inset_b, &cp.inset_l};
+            float edge[4] = {0.0f, std::numeric_limits<float>::infinity(), std::numeric_limits<float>::infinity(), 0.0f};
+            bool ok = true;
+            for (size_t i = 0; i < 4 && ok; ++i) {
+                Length l;
+                if (ascii_ieq(toks[i], "auto")) continue;
+                ok = parse_length(toks[i], l, fp, root_font, vw, vh) && is_fixed_size(l) && l.unit != Length::Unit::Percent;
+                if (!ok) break;
+                edge[i] = l.resolve(0.0f, fp, root_font, vw, vh);
+                *to[i] = i == 1 || i == 2 ? Length::calc(100.0f, -edge[i]) : Length::px(edge[i]);
+            }
+            if (!ok) break;
+            if (edge[1] <= edge[3] || edge[2] <= edge[0]) {
+                cp.inset_t = Length::pct(100.0f);
+                cp.inset_b = Length::px(0.0f);
+            }
+            st.clip = std::make_shared<const ClipPath>(std::move(cp));
+        }
         break;
     }
     case PropId::ClipPath: {
         std::string low = ascii_lower(val);
         if (low == "none") {
-            st.visually_hidden = false;
-            st.clip_path = ClipPath{};
-        } else if (low.find("inset(50%)") != std::string::npos || low.find("inset(100%)") != std::string::npos ||
-                   low.find("99.9%") != std::string::npos || low.find("99%") != std::string::npos) {
-            st.visually_hidden = true;
             st.clip_path = ClipPath{};
         } else {
             auto parse_pos_xy = [&](const std::vector<std::string_view>& ptoks, Length& out_x, Length& out_y) {
@@ -2802,7 +2833,6 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
                 else if (nins == 3) { cp.inset_t = ins[0]; cp.inset_r = cp.inset_l = ins[1]; cp.inset_b = ins[2]; }
                 else if (nins >= 4) { cp.inset_t = ins[0]; cp.inset_r = ins[1]; cp.inset_b = ins[2]; cp.inset_l = ins[3]; }
                 if (nins > 0) {
-                    st.visually_hidden = false;
                     st.clip_path = std::move(cp);
                 }
             } else if (extract_fn("circle(", inner)) {
@@ -2822,7 +2852,6 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
                     }
                 }
                 parse_pos_xy(pos_toks, cp.cx, cp.cy);
-                st.visually_hidden = false;
                 st.clip_path = std::move(cp);
             } else if (extract_fn("ellipse(", inner)) {
                 ClipPath cp;
@@ -2845,7 +2874,6 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
                     }
                 }
                 parse_pos_xy(pos_toks, cp.cx, cp.cy);
-                st.visually_hidden = false;
                 st.clip_path = std::move(cp);
             } else if (extract_fn("polygon(", inner)) {
                 ClipPath cp;
@@ -2879,7 +2907,6 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
                     }
                 }
                 if (cp.points.size() >= 3) {
-                    st.visually_hidden = false;
                     st.clip_path = std::move(cp);
                 }
             }
@@ -5672,6 +5699,7 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
         };
         finalize_overflow(st);
         finalize_line_height(st);
+        finalize_clip(st);
         finalize_font_list(st, env);
         if (const std::string& t = node->tag; t != "img" && t != "video" && t != "canvas" && t != "iframe" && t != "svg" && t != "input") finalize_ratio(st);
         if (st.display != Display::None && !sprites) {
@@ -5730,6 +5758,7 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
                 }
                 finalize_overflow(*ps);
                 finalize_line_height(*ps);
+                finalize_clip(*ps);
                 finalize_font_list(*ps, env);
                 finalize_ratio(*ps);
                 if (ps->display == Display::None) return nullptr;
