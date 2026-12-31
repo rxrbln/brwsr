@@ -192,6 +192,7 @@ struct Node {
     bool dirty_style_listed : 1; // in the list of its document
     bool connected : 1;
     bool script_started : 1; // HTML "already started": does not run (again)
+    bool force_async : 1;     // of a <script>, see HTML 4.12.1; not if a parser made it
     bool parser_inserted : 1; // by the page's markup or document.write(); CSP 'strict-dynamic' asks
     enum class Ns : uint8_t { Unknown, Html, Svg, MathMl };
     mutable Ns ns = Ns::Unknown; // of an element: fixed when it is made, or taken from its place at the first use
@@ -249,7 +250,7 @@ struct Node {
 
     Node()
         : hovered(false), active(false), focused(false), focus_within(false), focus_visible(false), top_layer(false),
-          custom_defined(false), dirty_style_subtree(false), dirty_style_listed(false), connected(false), script_started(false), parser_inserted(false) {}
+          custom_defined(false), dirty_style_subtree(false), dirty_style_listed(false), connected(false), script_started(false), force_async(true), parser_inserted(false) {}
 
     // Only doctypes with identifiers need storage. Reuse the otherwise empty
     // attribute vector without adding fields to every node.

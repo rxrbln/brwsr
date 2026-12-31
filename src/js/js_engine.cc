@@ -462,6 +462,8 @@ struct DomBridge {
     };
     std::unordered_map<uint32_t, NamedElements> window_names;
     std::unordered_map<uint32_t, NamedElements> form_names; // of forms in the document, by their node id
+    std::vector<std::vector<const JSObject*>> reflect_protos; // the interfaces of each attribute in the table of reflect.h
+    std::vector<u32> token_list_pids; // private property of a wrapper with its relList and so on, by attribute
     std::unordered_map<uint32_t, std::string> crypto_nonces;
     std::unordered_map<uint32_t, std::unique_ptr<Canvas2D>> canvases;
     std::unordered_map<uint32_t, std::unique_ptr<WebGLContext>> webgl_contexts;
@@ -2035,7 +2037,10 @@ void write_attribute(DomBridge* br, Node* n, std::string_view name, const std::s
         if (value) n->set_attr(name, *value);
         else n->remove_attr(name);
         if (!br->live_lists.empty()) live_lists_attribute(br, n, name, before);
-        if (n->tag == "script") br->import_maps_stale = true;
+        if (n->tag == "script") {
+            br->import_maps_stale = true;
+            if (value && ascii_ieq(name, "async")) n->force_async = false;
+        }
         if (n->tag == "canvas" && (ascii_ieq(name, "width") || ascii_ieq(name, "height"))) resize_webgl_canvas(br, n);
         mark_attr_mutated(br->doc, n, name);
         if (ascii_istarts_with(name, "on") && is_scroll_input(name.substr(2))) scroll_listeners_changed(br);
@@ -3314,6 +3319,24 @@ JSVal live_list(DomBridge* b, Node* root, LiveList::Kind kind, std::string arg =
 bool in_runtime(const DomBridge* b, const Document* doc);
 static JSVal get_or_create_iframe_doc_obj(DomBridge* br, JSRuntime* r, Node* n);
 
+// Prototype of the interface of an element
+JSObject* interface_of(const DomBridge* b, const Node* n) {
+    const Node::Ns ns = namespace_of(n);
+    const auto find = [&](const std::string& key) {
+        const auto it = b->tag_protos.find(key);
+        return it == b->tag_protos.end() ? nullptr : it->second;
+    };
+    JSObject* proto = nullptr;
+    if (ns == Node::Ns::Svg) {
+        proto = find("svg " + n->tag);
+        if (!proto) proto = find(n->tag);
+        if (!proto) proto = b->svg_elem_proto;
+    } else {
+        proto = find(ns == Node::Ns::MathMl ? "math" : n->tag);
+    }
+    return proto ? proto : b->elem_proto;
+}
+
 JSVal wrap_node(DomBridge* b, Node* n) {
     if (!b || !n) return JS_NULL;
     if (b->doc && n == b->doc->root.get() && b->doc_obj)
@@ -3351,18 +3374,7 @@ JSVal wrap_node(DomBridge* b, Node* n) {
         if (is_shadow && b->shadow_root_proto) proto = b->shadow_root_proto;
         else if (b->fragment_proto) proto = b->fragment_proto;
     } else if (n->type == NodeType::Element) {
-        const Node::Ns ns = namespace_of(n);
-        const auto pit = b->tag_protos.find(n->tag);
-        if (ns == Node::Ns::Svg) {
-            const auto sit = b->tag_protos.find("svg " + n->tag);
-            if (sit != b->tag_protos.end()) proto = sit->second;
-            else if (pit != b->tag_protos.end()) proto = pit->second;
-            else if (b->svg_elem_proto) proto = b->svg_elem_proto;
-        } else if (ns == Node::Ns::MathMl) {
-            if (const auto mit = b->tag_protos.find("math"); mit != b->tag_protos.end()) proto = mit->second;
-        } else if (pit != b->tag_protos.end()) {
-            proto = pit->second;
-        }
+        proto = interface_of(b, n);
     }
     uint32_t prev_wrapping = b->wrapping_node_id;
     b->wrapping_node_id = n->id;
@@ -3887,18 +3899,6 @@ JSVal get_idl_handler(DomBridge* b, JSObject* wrapper, u32 pid_idl) {
 
 // The function of an on<type> content attribute: one per element and attribute until the source or the
 // document changes. It runs in the window of the node's document, if that has one and allows scripts.
-// The property `type`: of the controls of a form limited to what there is, none for elements that have no such attribute
-std::optional<std::string_view> type_property(const Node& n) {
-    const std::string_view type = n.attr("type");
-    if (n.tag == "input") return name_of(input_type(n));
-    if (n.tag == "button") return ascii_ieq(type, "reset") ? "reset" : ascii_ieq(type, "button") ? "button" : "submit";
-    if (n.tag == "textarea" || n.tag == "fieldset" || n.tag == "output") return n.tag;
-    if (n.tag == "select") return n.has_attr("multiple") ? "select-multiple" : "select-one";
-    static constexpr std::string_view kTyped[] = {"a", "embed", "li", "link", "menu", "object", "ol", "param", "script", "source", "style", "ul"};
-    if (!n.has_attr("type") && std::find(std::begin(kTyped), std::end(kTyped), n.tag) == std::end(kTyped)) return std::nullopt;
-    return type;
-}
-
 JSVal inline_handler(DomBridge* b, Node* n, const std::string& attr, const std::string& code) {
     JSRuntime* rt = b->rt;
     const Document* doc = n->owner_doc;
@@ -5180,15 +5180,7 @@ constexpr const char* kWebApiPrelude = R"JS(
   }
   class HTMLScriptElement extends HTMLElement {
     get text() { return this.textContent || ''; }
-    set text(v) { this.textContent = (v === null || v === undefined) ? '' : String(v); }
-    get noModule() { return _hasAttribute(this, 'nomodule'); }
-    set noModule(v) { if (v) _setAttribute(this, 'nomodule', ''); else _removeAttribute(this, 'nomodule'); }
-    get crossOrigin() { return _getAttribute(this, 'crossorigin'); }
-    set crossOrigin(v) { if (v === null || v === undefined) _removeAttribute(this, 'crossorigin'); else _setAttribute(this, 'crossorigin', String(v)); }
-    get integrity() { return _getAttribute(this, 'integrity') || ''; }
-    set integrity(v) { _setAttribute(this, 'integrity', String(v || '')); }
-    get referrerPolicy() { return _getAttribute(this, 'referrerpolicy') || ''; }
-    set referrerPolicy(v) { _setAttribute(this, 'referrerpolicy', String(v || '')); }
+    set text(v) { this.textContent = String(v); }
   }
   HTMLScriptElement.supports = function(type) {
     const t = String(type || '').toLowerCase();
@@ -5197,38 +5189,27 @@ constexpr const char* kWebApiPrelude = R"JS(
   class HTMLDivElement extends HTMLElement {}
   class HTMLSpanElement extends HTMLElement {}
   class HTMLAnchorElement extends HTMLElement {
-    _urlObj() {
-      const h = this.href;
-      if (!h) return null;
-      try { return new G.URL(h, (G.document && G.document.baseURI) || G.location.href); } catch (_) { return null; }
-    }
-    get origin() { const u = this._urlObj(); return u ? u.origin : ''; }
-    get protocol() { const u = this._urlObj(); return u ? u.protocol : ':'; }
-    set protocol(v) { const u = this._urlObj(); if (u) { u.protocol = String(v); this.href = u.href; } }
-    get host() { const u = this._urlObj(); return u ? u.host : ''; }
-    set host(v) { const u = this._urlObj(); if (u) { u.host = String(v); this.href = u.href; } }
-    get hostname() { const u = this._urlObj(); return u ? u.hostname : ''; }
-    set hostname(v) { const u = this._urlObj(); if (u) { u.hostname = String(v); this.href = u.href; } }
-    get port() { const u = this._urlObj(); return u ? u.port : ''; }
-    set port(v) { const u = this._urlObj(); if (u) { u.port = String(v); this.href = u.href; } }
-    get pathname() { const u = this._urlObj(); return u ? u.pathname : ''; }
-    set pathname(v) { const u = this._urlObj(); if (u) { u.pathname = String(v); this.href = u.href; } }
-    get search() { const u = this._urlObj(); return u ? u.search : ''; }
-    set search(v) { const u = this._urlObj(); if (u) { u.search = String(v); this.href = u.href; } }
-    get hash() { const u = this._urlObj(); return u ? u.hash : ''; }
-    set hash(v) { const u = this._urlObj(); if (u) { u.hash = String(v); this.href = u.href; } }
-    get username() { const u = this._urlObj(); return u ? (u.username || '') : ''; }
-    get password() { const u = this._urlObj(); return u ? (u.password || '') : ''; }
-    get download() { return _getAttribute(this, 'download') || ''; }
-    set download(v) { _setAttribute(this, 'download', String(v || '')); }
-    get ping() { return _getAttribute(this, 'ping') || ''; }
-    set ping(v) { _setAttribute(this, 'ping', String(v || '')); }
-    toString() { return this.href || ''; }
+    get text() { return this.textContent || ''; }
+    set text(v) { this.textContent = String(v); }
   }
-  class HTMLBaseElement extends HTMLElement {
-    get target() { return _getAttribute(this, 'target') || ''; }
-    set target(v) { _setAttribute(this, 'target', String(v || '')); }
+  class HTMLAreaElement extends HTMLElement {}
+  G.HTMLAreaElement = HTMLAreaElement;
+  // HTMLHyperlinkElementUtils. The link is read and written past what a page has put in place of `href`
+  {
+    const URL = G.URL;
+    const parsed = (el) => { try { return _hasAttribute(el, 'href') ? new URL(_H.__brwsr_link_url(el, 'href')) : null; } catch (_) { return null; } };
+    const members = {};
+    for (const part of ['protocol', 'username', 'password', 'host', 'hostname', 'port', 'pathname', 'search', 'hash'])
+      Object.defineProperty(members, part, {
+        get() { const u = parsed(this); return u ? u[part] : part === 'protocol' ? ':' : ''; },
+        set(v) { const u = parsed(this); if (u) { u[part] = String(v); _setAttribute(this, 'href', u.href); } }, enumerable: true, configurable: true
+      });
+    Object.defineProperty(members, 'origin', { get() { const u = parsed(this); return u ? u.origin : ''; }, enumerable: true, configurable: true });
+    Object.defineProperty(members, 'toString', { value: function toString() { return _urlOf(this, 'href'); }, writable: true, enumerable: true, configurable: true });
+    for (const C of [HTMLAnchorElement, HTMLAreaElement]) Object.defineProperties(C.prototype, Object.getOwnPropertyDescriptors(members));
   }
+  class HTMLBaseElement extends HTMLElement {}
+  const _value = (el) => _H.__brwsr_value(el), _setValue = (el, v) => { _H.__brwsr_value(el, v); };
   const _validityFlags = ['valueMissing', 'typeMismatch', 'patternMismatch', 'tooLong', 'tooShort', 'rangeUnderflow', 'rangeOverflow', 'stepMismatch', 'badInput', 'customError'];
   const _validityOf = new WeakMap(); // the element, or the state of a custom one
   class ValidityState {
@@ -5258,12 +5239,8 @@ constexpr const char* kWebApiPrelude = R"JS(
     }
   }
   function _getPopoverTargetAction(invoker) {
-    const raw = String(invoker.getAttribute('popovertargetaction') || '').toLowerCase();
-    if (raw === 'show' || raw === 'hide') return raw;
-    return 'toggle';
-  }
-  function _setPopoverTargetAction(invoker, v) {
-    invoker.setAttribute('popovertargetaction', String(v));
+    const raw = String(_getAttribute(invoker, 'popovertargetaction') || '').toLowerCase();
+    return raw === 'show' || raw === 'hide' ? raw : 'toggle';
   }
   class HTMLInputElement extends HTMLElement {
     get files() {
@@ -5275,16 +5252,8 @@ constexpr const char* kWebApiPrelude = R"JS(
       this._files = v;
       _H.__brwsr_files(this, v.length ? String(v[0].name) : null);
     }
-    get formAction() {
-      const a = _getAttribute(this, 'formaction');
-      if (!a) return (G.location && G.location.href) || '';
-      try { return new G.URL(a, (G.document && G.document.baseURI) || G.location.href).href; } catch (_) { return a; }
-    }
-    set formAction(v) { _setAttribute(this, 'formaction', String(v || '')); }
     get popoverTargetElement() { return _getPopoverTargetEl(this); }
     set popoverTargetElement(v) { _setPopoverTargetEl(this, v); }
-    get popoverTargetAction() { return _getPopoverTargetAction(this); }
-    set popoverTargetAction(v) { _setPopoverTargetAction(this, v); }
     get list() {
       const id = _getAttribute(this, 'list');
       if (!id || !G.document) return null;
@@ -5293,16 +5262,8 @@ constexpr const char* kWebApiPrelude = R"JS(
     }
   }
   class HTMLButtonElement extends HTMLElement {
-    get formAction() {
-      const a = _getAttribute(this, 'formaction');
-      if (!a) return (G.location && G.location.href) || '';
-      try { return new G.URL(a, (G.document && G.document.baseURI) || G.location.href).href; } catch (_) { return a; }
-    }
-    set formAction(v) { _setAttribute(this, 'formaction', String(v || '')); }
     get popoverTargetElement() { return _getPopoverTargetEl(this); }
     set popoverTargetElement(v) { _setPopoverTargetEl(this, v); }
-    get popoverTargetAction() { return _getPopoverTargetAction(this); }
-    set popoverTargetAction(v) { _setPopoverTargetAction(this, v); }
   }
   const _modalDialogs = [];
   const _openPopovers = [];
@@ -5375,12 +5336,9 @@ constexpr const char* kWebApiPrelude = R"JS(
       if (!ev.defaultPrevented) this.close(returnValue);
     }
   }
+  const _urlOf = (el, name) => _hasAttribute(el, name) ? _H.__brwsr_link_url(el, name) : '';
   class HTMLImageElement extends HTMLElement {
-    get src() {
-      const raw = _getAttribute(this, 'src');
-      if (!raw) return '';
-      try { return new G.URL(raw, (G.document && G.document.baseURI) || G.location.href).href; } catch (_) { return raw; }
-    }
+    get src() { return _urlOf(this, 'src'); }
     set src(v) {
       const s = (v === null || v === undefined) ? '' : String(v);
       _setAttribute(this, 'src', s);
@@ -5456,15 +5414,7 @@ constexpr const char* kWebApiPrelude = R"JS(
       return this.naturalHeight;
     }
     set height(v) { _setAttribute(this, 'height', String(Math.max(0, v | 0))); }
-    get currentSrc() { return this.src; }
-    get srcset() { return _getAttribute(this, 'srcset') || ''; }
-    set srcset(v) { _setAttribute(this, 'srcset', String(v || '')); }
-    get sizes() { return _getAttribute(this, 'sizes') || ''; }
-    set sizes(v) { _setAttribute(this, 'sizes', String(v || '')); }
-    get crossOrigin() { return _getAttribute(this, 'crossorigin'); }
-    set crossOrigin(v) { if (v === null || v === undefined) _removeAttribute(this, 'crossorigin'); else _setAttribute(this, 'crossorigin', String(v)); }
-    get decoding() { return _getAttribute(this, 'decoding') || 'auto'; }
-    set decoding(v) { _setAttribute(this, 'decoding', String(v || 'auto')); }
+    get currentSrc() { return _urlOf(this, 'src'); }
     decode() { return Promise.resolve(); }
   }
   // A control can have the name of any member of its form, so these are not read from the form here
@@ -5493,28 +5443,14 @@ constexpr const char* kWebApiPrelude = R"JS(
   }
   class HTMLTemplateElement extends HTMLElement {}
   class HTMLStyleElement extends HTMLElement {
-    get media() { return _getAttribute(this, 'media') || ''; }
-    set media(v) { _setAttribute(this, 'media', String(v == null ? '' : v)); }
+    get disabled() { const s = this.sheet; return !!s && !!s.disabled; }
+    set disabled(v) { const s = this.sheet; if (s) s.disabled = !!v; }
   }
-  class HTMLLinkElement extends HTMLElement {
-    get media() { return _getAttribute(this, 'media') || ''; }
-    set media(v) { _setAttribute(this, 'media', String(v == null ? '' : v)); }
-  }
-  class HTMLSourceElement extends HTMLElement {
-    get media() { return _getAttribute(this, 'media') || ''; }
-    set media(v) { _setAttribute(this, 'media', String(v == null ? '' : v)); }
-    get srcset() { return _getAttribute(this, 'srcset') || ''; }
-    set srcset(v) { _setAttribute(this, 'srcset', String(v == null ? '' : v)); }
-    get sizes() { return _getAttribute(this, 'sizes') || ''; }
-    set sizes(v) { _setAttribute(this, 'sizes', String(v == null ? '' : v)); }
-  }
+  class HTMLLinkElement extends HTMLElement {}
+  class HTMLSourceElement extends HTMLElement {}
   class HTMLIFrameElement extends HTMLElement {
-    get srcdoc() { return _getAttribute(this, 'srcdoc') || ''; }
-    set srcdoc(v) { _setAttribute(this, 'srcdoc', String(v || '')); }
     get credentialless() { return _hasAttribute(this, 'credentialless'); }
     set credentialless(v) { if (v) _setAttribute(this, 'credentialless', ''); else _removeAttribute(this, 'credentialless'); }
-    get allow() { return _getAttribute(this, 'allow') || ''; }
-    set allow(v) { _setAttribute(this, 'allow', String(v || '')); }
     get contentDocument() {
       const d = (typeof _H.__brwsr_iframe_doc === 'function') ? _H.__brwsr_iframe_doc(this) : null;
       if (d && !d.defaultView) _H.__brwsr_iframe_window(this); // completes a new blank document
@@ -5537,18 +5473,13 @@ constexpr const char* kWebApiPrelude = R"JS(
   class HTMLSelectElement extends HTMLElement {
     get options() { return this.getElementsByTagName('option'); }
     get length() { return this.options.length; }
-    get type() { return _hasAttribute(this, 'multiple') ? 'select-multiple' : 'select-one'; }
     get selectedIndex() { return _H.__brwsr_selected_index(this); }
     set selectedIndex(v) { _H.__brwsr_selected_index(this, v | 0); }
     get selectedOptions() { return Array.prototype.filter.call(this.options, (o) => o.selected); }
   }
   class HTMLOptionElement extends HTMLElement {
-    get selected() { return _H.__brwsr_option_selected(this); }
-    set selected(v) { _H.__brwsr_option_selected(this, !!v); }
-    get defaultSelected() { return _hasAttribute(this, 'selected'); }
-    set defaultSelected(v) { if (v) _setAttribute(this, 'selected', ''); else _removeAttribute(this, 'selected'); }
-    get text() { return this.textContent || ''; }
-    set text(v) { this.textContent = String(v); }
+    get form() { const list = this.closest('select'); return list ? list.form : null; }
+    get index() { const list = this.closest('select'); return list ? Array.prototype.indexOf.call(list.options, this) : 0; }
   }
   class HTMLTextAreaElement extends HTMLElement {}
   class HTMLMediaElement extends HTMLElement {
@@ -5574,7 +5505,7 @@ constexpr const char* kWebApiPrelude = R"JS(
     canPlayType(mime) {
       return typeof _H.__brwsr_can_play_type === 'function' ? _H.__brwsr_can_play_type(String(mime ?? '')) : '';
     }
-    get src() { return _getAttribute(this, 'src') || ''; }
+    get src() { return _urlOf(this, 'src'); }
     set src(v) {
       const s = String(v || '');
       _setAttribute(this, 'src', s);
@@ -5598,7 +5529,7 @@ constexpr const char* kWebApiPrelude = R"JS(
         _H.__brwsr_attach_stream(this, v.id || '');
       }
     }
-    get currentSrc() { return this._mop('currentSrc') || this.src; }
+    get currentSrc() { return this._mop('currentSrc') || _urlOf(this, 'src'); }
     get currentTime() { return parseFloat(this._mop('getCurrentTime')) || 0; }
     set currentTime(v) { this._mop('setCurrentTime', +v || 0); }
     get duration() { const d = parseFloat(this._mop('getDuration')); return (d === Infinity || (isFinite(d) && d > 0)) ? d : NaN; }
@@ -5615,16 +5546,8 @@ constexpr const char* kWebApiPrelude = R"JS(
     set playbackRate(v) { this._mop('setPlaybackRate', +v || 1); }
     get defaultPlaybackRate() { return this._defPlaybackRate !== undefined ? this._defPlaybackRate : 1; }
     set defaultPlaybackRate(v) { this._defPlaybackRate = +v || 1; }
-    get preload() { return _getAttribute(this, 'preload') || 'auto'; }
-    set preload(v) { _setAttribute(this, 'preload', String(v || '')); }
-    get crossOrigin() { return _getAttribute(this, 'crossorigin'); }
-    set crossOrigin(v) { if (v === null || v === undefined) _removeAttribute(this, 'crossorigin'); else _setAttribute(this, 'crossorigin', String(v)); }
     get loop() { return _hasAttribute(this, 'loop'); }
     set loop(v) { if (v) _setAttribute(this, 'loop', ''); else _removeAttribute(this, 'loop'); this._mop('setLoop', v ? '1' : '0'); }
-    get autoplay() { return _hasAttribute(this, 'autoplay'); }
-    set autoplay(v) { if (v) _setAttribute(this, 'autoplay', ''); else _removeAttribute(this, 'autoplay'); }
-    get controls() { return _hasAttribute(this, 'controls'); }
-    set controls(v) { if (v) _setAttribute(this, 'controls', ''); else _removeAttribute(this, 'controls'); }
     get readyState() { return parseInt(this._mop('getReadyState'), 10) || 0; }
     get networkState() { return parseInt(this._mop('getNetworkState'), 10) || 0; }
     get error() { return null; }
@@ -5708,8 +5631,6 @@ constexpr const char* kWebApiPrelude = R"JS(
   class HTMLVideoElement extends HTMLMediaElement {
     get videoWidth() { return parseInt(this._mop('getVideoWidth'), 10) || 0; }
     get videoHeight() { return parseInt(this._mop('getVideoHeight'), 10) || 0; }
-    get playsInline() { return _hasAttribute(this, 'playsinline'); }
-    set playsInline(v) { if (v) _setAttribute(this, 'playsinline', ''); else _removeAttribute(this, 'playsinline'); }
     get disablePictureInPicture() { return _hasAttribute(this, 'disablepictureinpicture'); }
     set disablePictureInPicture(v) { if (v) _setAttribute(this, 'disablepictureinpicture', ''); else _removeAttribute(this, 'disablepictureinpicture'); }
     requestPictureInPicture() {
@@ -5980,7 +5901,7 @@ constexpr const char* kWebApiPrelude = R"JS(
     get value() {
       for (let i = 0; i < this.length; i++) {
         const el = this[i];
-        if (el && el.localName === 'input' && String(el.getAttribute('type') || '').toLowerCase() === 'radio' && el.checked) {
+        if (el && el.localName === 'input' && String(el.getAttribute('type') || '').toLowerCase() === 'radio' && _H.__brwsr_checked(el)) {
           return el.hasAttribute('value') ? el.getAttribute('value') : 'on';
         }
       }
@@ -6409,7 +6330,6 @@ constexpr const char* kWebApiPrelude = R"JS(
     this.insertAdjacentElement(pos, _H.__brwsr_parse_fragment(/^(?:afterbegin|beforeend)$/i.test(pos) ? this : this.parentNode, String(html)));
   };
   Element.prototype.webkitMatchesSelector = function(sel) { return this.matches(sel); };
-  Element.prototype.msMatchesSelector = function(sel) { return this.matches(sel); };
   Element.prototype.getBoundingClientRect = function() {
     if (typeof _H.__brwsr_layout_rect === 'function') {
       const r = _H.__brwsr_layout_rect(this, true);
@@ -6727,8 +6647,6 @@ constexpr const char* kWebApiPrelude = R"JS(
     }
     return out;
   }
-  Element.prototype.assignedNodes = function(opts) { return _slotAssignedNodes(this, opts); };
-  Element.prototype.assignedElements = function(opts) { return _slotAssignedElements(this, opts); };
   Object.defineProperty(Element.prototype, 'slot', {
     get() { return _getAttribute(this, 'slot') || ''; },
     set(v) { _setAttribute(this, 'slot', String(v)); },
@@ -6754,8 +6672,6 @@ constexpr const char* kWebApiPrelude = R"JS(
     configurable: true
   });
   class HTMLSlotElement extends HTMLElement {
-    get name() { return _getAttribute(this, 'name') || ''; }
-    set name(v) { _setAttribute(this, 'name', String(v)); }
     assignedNodes(opts) { return _slotAssignedNodes(this, opts); }
     assignedElements(opts) { return _slotAssignedElements(this, opts); }
   }
@@ -6899,14 +6815,14 @@ constexpr const char* kWebApiPrelude = R"JS(
     }
     return out;
   }
-  Object.defineProperty(Element.prototype, 'sheet', {
+  for (const C of [HTMLStyleElement, HTMLLinkElement]) Object.defineProperty(C.prototype, 'sheet', {
     get() {
       const tag = this.localName;
       const isStyle = tag === 'style';
       const isStylesheetLink = tag === 'link' &&
-        String(this.rel || '').toLowerCase().split(/\s+/).indexOf('stylesheet') !== -1;
+        String(_getAttribute(this, 'rel') || '').toLowerCase().split(/\s+/).indexOf('stylesheet') !== -1;
       if (!isStyle && !isStylesheetLink) return null;
-      const curHref = isStylesheetLink ? (this.href || '') : '';
+      const curHref = isStylesheetLink ? _urlOf(this, 'href') : '';
       if (this.__brwsr_sheet && (!isStylesheetLink || this.__brwsr_sheet_href === curHref)) {
         return this.__brwsr_sheet;
       }
@@ -6921,11 +6837,11 @@ constexpr const char* kWebApiPrelude = R"JS(
         el.textContent = parts.join('\n');
       };
       const mediaObj = {
-        get mediaText() { return el.media || ''; },
-        set mediaText(v) { el.media = String(v || ''); },
+        get mediaText() { return _getAttribute(el, 'media') || ''; },
+        set mediaText(v) { _setAttribute(el, 'media', String(v || '')); },
         appendMedium() {},
         deleteMedium() {},
-        toString() { return el.media || ''; }
+        toString() { return _getAttribute(el, 'media') || ''; }
       };
       const sheetObj = {
         cssRules: rules,
@@ -6937,7 +6853,7 @@ constexpr const char* kWebApiPrelude = R"JS(
         },
         ownerNode: el,
         type: 'text/css',
-        get href() { return isStylesheetLink ? (el.href || null) : null; },
+        get href() { return isStylesheetLink ? (_urlOf(el, 'href') || null) : null; },
         get title() { return el.getAttribute('title') || null; },
         media: mediaObj,
         insertRule(rule, index) {
@@ -7140,8 +7056,7 @@ constexpr const char* kWebApiPrelude = R"JS(
   });
 
   // Canvas2D & OffscreenCanvas lazy-loaded on first access via kLazyCanvas2D
-  HTMLElement.prototype.transferControlToOffscreen = function() {
-    if (this.localName !== 'canvas') throw new G.DOMException('Not a canvas', 'InvalidStateError');
+  HTMLCanvasElement.prototype.transferControlToOffscreen = function() {
     if (this.__brwsr_transferred) throw new G.DOMException('Already transferred', 'InvalidStateError');
     this.__brwsr_transferred = true;
     const w = parseInt(_getAttribute(this, 'width') || '300', 10) || 300;
@@ -7518,8 +7433,7 @@ constexpr const char* kWebApiPrelude = R"JS(
   };
 
   // WebGL 1.0 & 2.0 lazy-loaded on first access via kLazyWebGL
-  HTMLElement.prototype.getContext = function(type, attrs) {
-    if (this.localName !== 'canvas') return null;
+  HTMLCanvasElement.prototype.getContext = function(type, attrs) {
     const t = String(type || '').toLowerCase();
     if (t === '2d') {
       if (this.__brwsr_ctx_type && this.__brwsr_ctx_type !== '2d') return null;
@@ -7547,39 +7461,29 @@ constexpr const char* kWebApiPrelude = R"JS(
     }
     return null;
   };
-  HTMLElement.prototype.toDataURL = function() {
-    if (this.localName === 'canvas' && typeof _H.__brwsr_canvas_op === 'function') {
+  HTMLCanvasElement.prototype.toDataURL = function() {
+    if (typeof _H.__brwsr_canvas_op === 'function') {
       const u = _H.__brwsr_canvas_op(this, 'toDataURL');
       if (typeof u === 'string') return u;
     }
     return 'data:image/png;base64,';
   };
-  Object.defineProperty(HTMLElement.prototype, 'width', {
-    get() {
-      const a = _getAttribute(this, 'width');
-      if (a !== null && a !== '') { const n = Number(a); return isFinite(n) && n >= 0 ? (n | 0) : 0; }
-      if (this.localName === 'img') return this.naturalWidth || 0;
-      return this.localName === 'canvas' ? 300 : 0;
-    },
-    set(v) {
-      _setAttribute(this, 'width', String(Math.max(0, v | 0)));
-      if (this.__brwsr_ctx2d) this.__brwsr_ctx2d.reset(); // also for the same size
-    },
-    configurable: true
-  });
-  Object.defineProperty(HTMLElement.prototype, 'height', {
-    get() {
-      const a = _getAttribute(this, 'height');
-      if (a !== null && a !== '') { const n = Number(a); return isFinite(n) && n >= 0 ? (n | 0) : 0; }
-      if (this.localName === 'img') return this.naturalHeight || 0;
-      return this.localName === 'canvas' ? 150 : 0;
-    },
-    set(v) {
-      _setAttribute(this, 'height', String(Math.max(0, v | 0)));
-      if (this.__brwsr_ctx2d) this.__brwsr_ctx2d.reset(); // also for the same size
-    },
-    configurable: true
-  });
+  for (const [name, initial] of [['width', 300], ['height', 150]]) {
+    const read = (el) => { const m = /^[\t\n\f\r ]*\+?(\d+)/.exec(_getAttribute(el, name) || ''); return m && +m[1] <= 2147483647 ? +m[1] : null; };
+    const write = (el, v) => { v >>>= 0; _setAttribute(el, name, String(v > 2147483647 ? initial : v)); };
+    Object.defineProperty(HTMLCanvasElement.prototype, name, {
+      get() { return read(this) ?? initial; },
+      set(v) {
+        write(this, v);
+        if (this.__brwsr_ctx2d) this.__brwsr_ctx2d.reset(); // also for the same size
+      }, enumerable: true, configurable: true
+    });
+    // <input type=image> alone has a size
+    Object.defineProperty(HTMLInputElement.prototype, name, {
+      get() { return /^image$/i.test(_getAttribute(this, 'type') || '') ? Math.round(this.getBoundingClientRect()[name]) || read(this) || 0 : 0; },
+      set(v) { write(this, v); }, enumerable: true, configurable: true
+    });
+  }
 
   HTMLElement.prototype.focus = function(options) {
     if (typeof _H.__brwsr_focus === 'function') _H.__brwsr_focus(this);
@@ -7632,6 +7536,7 @@ constexpr const char* kWebApiPrelude = R"JS(
     }
   }
   Object.defineProperty(HTMLElement.prototype, 'popover', {
+    enumerable: true,
     get() {
       if (!_hasAttribute(this, 'popover')) return null;
       const v = String(_getAttribute(this, 'popover') || '').toLowerCase();
@@ -7710,7 +7615,7 @@ constexpr const char* kWebApiPrelude = R"JS(
     let invoker = null;
     for (let cur = target; cur && cur.nodeType === 1; cur = cur.parentNode) {
       if ((cur.localName === 'button' || cur.localName === 'input') &&
-          !cur.disabled && (cur.hasAttribute('popovertarget') || cur._popoverTargetEl)) {
+          !_hasAttribute(cur, 'disabled') && (cur.hasAttribute('popovertarget') || cur._popoverTargetEl)) {
         invoker = cur;
         break;
       }
@@ -7754,6 +7659,7 @@ constexpr const char* kWebApiPrelude = R"JS(
 
   // --- contentEditable, isContentEditable & draggable (HTML §6.6, §6.11) ---
   Object.defineProperty(HTMLElement.prototype, 'contentEditable', {
+    enumerable: true,
     get() {
       if (!_hasAttribute(this, 'contenteditable')) return 'inherit';
       const v = String(_getAttribute(this, 'contenteditable') || '').toLowerCase();
@@ -7773,6 +7679,7 @@ constexpr const char* kWebApiPrelude = R"JS(
     configurable: true
   });
   Object.defineProperty(HTMLElement.prototype, 'isContentEditable', {
+    enumerable: true,
     get() {
       if (G.document && G.document.designMode === 'on') return true;
       for (let cur = this; cur && cur.nodeType === 1; cur = cur.parentNode) {
@@ -7785,6 +7692,7 @@ constexpr const char* kWebApiPrelude = R"JS(
     configurable: true
   });
   Object.defineProperty(HTMLElement.prototype, 'draggable', {
+    enumerable: true,
     get() {
       if (_hasAttribute(this, 'draggable')) {
         const v = String(_getAttribute(this, 'draggable') || '').toLowerCase();
@@ -7956,7 +7864,7 @@ constexpr const char* kWebApiPrelude = R"JS(
     'HTMLMeterElement','HTMLOutputElement','HTMLDListElement','HTMLModElement','HTMLQuoteElement',
     'HTMLTimeElement','HTMLDataElement','HTMLDataListElement','HTMLOptGroupElement','HTMLTitleElement',
     'HTMLBaseElement','HTMLObjectElement','HTMLEmbedElement','HTMLMenuElement','HTMLTableCaptionElement',
-    'HTMLTableColElement','HTMLLegendElement']) {
+    'HTMLTableColElement','HTMLLegendElement','HTMLFontElement','HTMLParamElement','HTMLDirectoryElement','HTMLFrameSetElement']) {
     if (!G[nm]) Object.defineProperty(G[nm] = class extends HTMLElement {}, 'name', { value: nm, configurable: true });
   }
   for (const [base, names] of [
@@ -7965,70 +7873,15 @@ constexpr const char* kWebApiPrelude = R"JS(
     ['SVGGradientElement', 'SVGLinearGradientElement SVGRadialGradientElement'],
     ['SVGGeometryElement', 'SVGPathElement SVGRectElement SVGCircleElement SVGEllipseElement SVGLineElement SVGPolygonElement SVGPolylineElement']])
     for (const nm of names.split(' ')) if (!G[nm]) Object.defineProperty(G[nm] = class extends G[base] {}, 'name', { value: nm, configurable: true });
-  // Attributes as properties (HTML 2.6.1): name[:attribute] of strings (s), nullable strings (n), booleans (b),
-  // numbers (u, with a default) and token lists (t). What is there already stays.
+  // What reflect.h has no kind for
   {
-    const tokenLists = new WeakMap();
-    const tokens = (el, attr) => {
-      let of = tokenLists.get(el);
-      if (!of) tokenLists.set(el, of = Object.create(null));
-      return of[attr] || (of[attr] = _H.__brwsr_token_list(el, attr));
-    };
-    const put = (el, attr, v) => { el.setAttribute(attr, String(v)); };
-    const kinds = {
-      s: (a) => [function() { return _getAttribute(this, a) || ''; }, function(v) { put(this, a, v); }],
-      n: (a) => [function() { return _getAttribute(this, a); }, function(v) { if (v === null || v === undefined) _removeAttribute(this, a); else put(this, a, v); }],
-      b: (a) => [function() { return _hasAttribute(this, a); }, function(v) { if (v) _setAttribute(this, a, ''); else _removeAttribute(this, a); }],
-      u: (a, def) => [function() { const m = /^[\t\n\f\r ]*\+?(\d+)/.exec(_getAttribute(this, a) || ''); return m && +m[1] <= 2147483647 && (+m[1] || def <= 0) ? +m[1] : def; },
-        function(v) { v = Math.trunc(+v) || 0; if (v < 0 && def < 0) throw new G.DOMException('The value provided (' + v + ') is negative.', 'IndexSizeError'); put(this, a, v < 0 || v > 2147483647 ? Math.max(def, 0) : v); }],
-      t: (a) => [function() { return tokens(this, a); }, function(v) { put(this, a, v); }],
-    };
+    const put = (el, attr, v) => { _setAttribute(el, attr, String(v)); };
     const accessor = (proto, name, get, set) => {
       if (name in proto) return;
       Object.defineProperty(get, 'name', { value: 'get ' + name });
       Object.defineProperty(proto, name, { get, set, enumerable: true, configurable: true });
     };
     const method = (proto, name, value) => { if (!(name in proto)) Object.defineProperty(proto, name, { value, writable: true, enumerable: true, configurable: true }); };
-    const reflect = (ctors, kind, list, def) => {
-      for (const c of ctors.split(' ')) for (const item of list.split(' ')) {
-        const [name, attr] = item.split(':');
-        const f = kinds[kind](attr || name.toLowerCase(), def);
-        accessor((c === 'Element' ? Element : G['HTML' + c + 'Element'] || HTMLElement).prototype, name, f[0], f[1]);
-      }
-    };
-    reflect('Element', 'n', 'role ' + ['Atomic', 'AutoComplete', 'BrailleLabel', 'BrailleRoleDescription', 'Busy', 'Checked', 'ColCount', 'ColIndex', 'ColIndexText',
-      'ColSpan', 'Current', 'Description', 'Disabled', 'Expanded', 'HasPopup', 'Hidden', 'Invalid', 'KeyShortcuts', 'Label', 'Level', 'Live', 'Modal', 'MultiLine',
-      'MultiSelectable', 'Orientation', 'Placeholder', 'PosInSet', 'Pressed', 'ReadOnly', 'Relevant', 'Required', 'RoleDescription', 'RowCount', 'RowIndex', 'RowIndexText',
-      'RowSpan', 'Selected', 'SetSize', 'Sort', 'ValueMax', 'ValueMin', 'ValueNow', 'ValueText'].map((n) => 'aria' + n + ':aria-' + n.toLowerCase()).join(' '));
-    reflect('Element', 't', 'part');
-    reflect('', 's', 'accessKey enterKeyHint inputMode');
-    reflect('', 'b', 'autofocus');
-    reflect('Anchor Area Link Form', 't', 'relList:rel');
-    reflect('Anchor Area Link IFrame Image', 's', 'referrerPolicy');
-    reflect('Anchor Link', 's', 'hreflang');
-    reflect('Link', 's', 'as imageSizes imageSrcset integrity');
-    reflect('Link', 't', 'sizes');
-    reflect('Link', 'n', 'crossOrigin');
-    reflect('Output', 't', 'htmlFor:for');
-    reflect('Label', 's', 'htmlFor:for');
-    reflect('Image', 's', 'useMap align border');
-    reflect('Image', 'b', 'isMap');
-    reflect('Meta', 's', 'httpEquiv:http-equiv name media');
-    reflect('Input', 's', 'accept max min pattern step');
-    reflect('Input TextArea', 'u', 'maxLength minLength', -1);
-    reflect('Input', 'u', 'size', 20);
-    reflect('Input Button', 'b', 'formNoValidate');
-    reflect('Input Button', 's', 'formTarget');
-    reflect('Input Select TextArea Form', 's', 'autocomplete');
-    reflect('Form', 's', 'acceptCharset:accept-charset');
-    reflect('Form', 'b', 'noValidate');
-    reflect('Select', 'u', 'size', 0);
-    reflect('TextArea', 'u', 'cols', 20);
-    reflect('TextArea', 'u', 'rows', 2);
-    reflect('TextArea', 's', 'wrap');
-    accessor(HTMLAnchorElement.prototype, 'text', function() { return this.textContent; }, function(v) { this.textContent = v; });
-    for (const c of ['Image', 'IFrame'])
-      accessor(G['HTML' + c + 'Element'].prototype, 'loading', function() { return String(_getAttribute(this, 'loading')).toLowerCase() === 'lazy' ? 'lazy' : 'eager'; }, function(v) { put(this, 'loading', v); });
     for (const n of ['x', 'y'])
       accessor(HTMLImageElement.prototype, n, function() { const r = this.getBoundingClientRect(); return Math.round(n === 'x' ? r.left + (G.scrollX || 0) : r.top + (G.scrollY || 0)); }, undefined);
     const spell = (el) => { for (let e = el; e; e = e.parentElement) { const v = e.getAttribute('spellcheck'); if (v !== null) return v.toLowerCase() !== 'false'; } return true; };
@@ -8103,18 +7956,34 @@ constexpr const char* kWebApiPrelude = R"JS(
         const bodies = this.tBodies, last = bodies[bodies.length - 1];
         return this.insertBefore(make(this, 'tbody'), last ? last.nextSibling : null);
       });
-      const span = (proto, name, low, high) => accessor(proto, name, function() {
-        const m = /^[\t\n\f\r ]*\+?(\d+)/.exec(_getAttribute(this, name.toLowerCase()) || '');
-        return m ? Math.min(high, Math.max(low, +m[1])) : 1;
-      }, function(v) { v >>>= 0; put(this, name.toLowerCase(), v > 2147483647 ? 1 : v); });
-      span(Cell, 'colSpan', 1, 1000);
-      span(Cell, 'rowSpan', 0, 65534);
-      span(G.HTMLTableColElement.prototype, 'span', 1, 1000);
-      reflect('TableCell', 's', 'headers abbr');
-      accessor(Cell, 'scope', function() { const v = (_getAttribute(this, 'scope') || '').toLowerCase(); return /^(row|col|rowgroup|colgroup)$/.test(v) ? v : ''; }, function(v) { put(this, 'scope', v); });
     }
 
     // Forms
+    const constant = (names, name, get) => { for (const c of names.split(' ')) accessor(G['HTML' + c + 'Element'].prototype, name, get, undefined); };
+    constant('Select', 'type', function() { return _hasAttribute(this, 'multiple') ? 'select-multiple' : 'select-one'; });
+    constant('TextArea', 'type', () => 'textarea');
+    constant('Output', 'type', () => 'output');
+    constant('FieldSet', 'type', () => 'fieldset');
+    const outputs = new WeakMap(); // the default value of an <output> whose value was set
+    accessor(HTMLOutputElement.prototype, 'defaultValue', function() { return outputs.get(this) ?? this.textContent; },
+      function(v) { if (outputs.has(this)) outputs.set(this, String(v)); else this.textContent = String(v); });
+    accessor(HTMLOutputElement.prototype, 'value', function() { return this.textContent; },
+      function(v) { v = String(v); if (!outputs.has(this)) outputs.set(this, this.textContent); this.textContent = v; });
+    const real = (el, name, def) => { const v = parseFloat(_getAttribute(el, name)); return isFinite(v) ? v : def; };
+    const number = (C, name, get) => accessor(C.prototype, name, function() { return get(this); }, function(v) {
+      v = +v;
+      if (!isFinite(v)) throw new TypeError('The provided double value is non-finite.');
+      put(this, name, v);
+    });
+    const within = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
+    const progressMax = (el) => { const v = real(el, 'max', 1); return v > 0 ? v : 1; };
+    number(HTMLProgressElement, 'value', (el) => within(real(el, 'value', 0), 0, progressMax(el)));
+    accessor(HTMLProgressElement.prototype, 'position', function() { return _hasAttribute(this, 'value') ? within(real(this, 'value', 0), 0, progressMax(this)) / progressMax(this) : -1; }, undefined);
+    const meter = { min: (el) => real(el, 'min', 0), max: (el) => Math.max(meter.min(el), real(el, 'max', 1)), value: (el) => within(real(el, 'value', 0), meter.min(el), meter.max(el)),
+      low: (el) => within(real(el, 'low', meter.min(el)), meter.min(el), meter.max(el)), high: (el) => within(real(el, 'high', meter.max(el)), meter.low(el), meter.max(el)),
+      optimum: (el) => within(real(el, 'optimum', (meter.min(el) + meter.max(el)) / 2), meter.min(el), meter.max(el)) };
+    for (const name in meter) number(HTMLMeterElement, name, meter[name]);
+
     const labels = function() { return _labelsOf(this); };
     const labelable = 'button,input:not([type=hidden]),meter,output,progress,select,textarea';
     const takesLabel = (el) => _faces.has(el) || el.matches(labelable);
@@ -8155,7 +8024,7 @@ constexpr const char* kWebApiPrelude = R"JS(
       });
       method(P, 'select', function() { selectText(this, 0, 4294967295, false); });
       method(P, 'setRangeText', function(text, start, end, mode = 'preserve') {
-        const sel = selectionOf(this, "execute 'setRangeText'"), v = String(this.value), n = v.length;
+        const sel = selectionOf(this, "execute 'setRangeText'"), v = _value(this), n = v.length;
         if (!['select', 'start', 'end', 'preserve'].includes(mode = String(mode))) throw new TypeError("Failed to execute 'setRangeText' on '" + C.name + "': The provided value '" + mode + "' is not a valid enum value of type SelectionMode.");
         if (arguments.length === 1) [start, end] = sel;
         start >>>= 0;
@@ -8165,33 +8034,34 @@ constexpr const char* kWebApiPrelude = R"JS(
         end = Math.min(end, n);
         text = String(text);
         const last = start + text.length, moved = text.length - (end - start);
-        this.value = v.slice(0, start) + text + v.slice(end);
+        _setValue(this, v.slice(0, start) + text + v.slice(end));
         if (mode === 'select') selectText(this, start, last);
         else if (mode !== 'preserve') selectText(this, mode === 'start' ? start : last, mode === 'start' ? start : last);
         else selectText(this, sel[0] > end ? sel[0] + moved : sel[0] > start ? start : sel[0], sel[1] > end ? sel[1] + moved : sel[1] > start ? last : sel[1]);
       });
     }
-    accessor(HTMLTextAreaElement.prototype, 'textLength', function() { return String(this.value).length; }, undefined);
+    accessor(HTMLTextAreaElement.prototype, 'textLength', function() { return _value(this).length; }, undefined);
     accessor(HTMLInputElement.prototype, 'valueAsNumber', function() { return _H.__brwsr_value_number(this); }, function(v) {
       v = +v;
       if (v === Infinity || v === -Infinity) throw new TypeError('The value provided is infinite.');
       const s = _H.__brwsr_number_value(this, v);
       if (s === undefined) throw new G.DOMException("This input element does not support Number values.", 'InvalidStateError');
-      this.value = s;
+      _setValue(this, s);
     });
-    const dated = /^(date|month|week|time)$/;
+    const dated = (el) => { const t = _H.__brwsr_input_type(el); return /^(date|month|week|time)$/.test(t) ? t : ''; };
     accessor(HTMLInputElement.prototype, 'valueAsDate', function() {
-      const n = dated.test(this.type) ? this.valueAsNumber : NaN;
-      return n !== n ? null : new Date(this.type === 'month' ? Date.UTC(1970, n) : n);
+      const t = dated(this), n = t ? _H.__brwsr_value_number(this) : NaN;
+      return n !== n ? null : new Date(t === 'month' ? Date.UTC(1970, n) : n);
     }, function(v) {
-      if (!dated.test(this.type)) throw new G.DOMException("This input element does not support Date values.", 'InvalidStateError');
-      this.valueAsNumber = v === null ? NaN : this.type === 'month' ? (v.getUTCFullYear() - 1970) * 12 + v.getUTCMonth() : v.getTime();
+      const t = dated(this);
+      if (!t) throw new G.DOMException("This input element does not support Date values.", 'InvalidStateError');
+      this.valueAsNumber = v === null ? NaN : t === 'month' ? (v.getUTCFullYear() - 1970) * 12 + v.getUTCMonth() : v.getTime();
     });
     const stepBy = (el, n) => {
       const r = _H.__brwsr_step_value(el, n);
       if (r === 1) throw new G.DOMException('This form element is not steppable.', 'InvalidStateError');
       if (r === 2) throw new G.DOMException('This form element does not have an allowed value step.', 'InvalidStateError');
-      el.value = r;
+      _setValue(el, r);
     };
     method(HTMLInputElement.prototype, 'stepUp', function(n) { stepBy(this, n === undefined ? 1 : n | 0); });
     method(HTMLInputElement.prototype, 'stepDown', function(n) { stepBy(this, -(n === undefined ? 1 : n | 0)); });
@@ -8207,8 +8077,6 @@ constexpr const char* kWebApiPrelude = R"JS(
     }
     method(HTMLFormElement.prototype, 'checkValidity', function() { return _H.__brwsr_validate(this, false); });
     method(HTMLFormElement.prototype, 'reportValidity', function() { return _H.__brwsr_validate(this, true); });
-    for (const n of ['enctype', 'encoding'])
-      accessor(HTMLFormElement.prototype, n, function() { const v = String(_getAttribute(this, 'enctype')).toLowerCase(); return v === 'multipart/form-data' || v === 'text/plain' ? v : 'application/x-www-form-urlencoded'; }, function(v) { put(this, 'enctype', v); });
     method(HTMLSelectElement.prototype, 'item', function(i) { return this.options[i >>> 0] || null; });
     method(HTMLSelectElement.prototype, 'namedItem', function(n) { return Array.prototype.find.call(this.options, (o) => o.id === String(n) || o.getAttribute('name') === String(n)) || null; });
     method(HTMLSelectElement.prototype, 'add', function(el, before) {
@@ -8659,7 +8527,7 @@ constexpr const char* kWebApiPrelude = R"JS(
     }
     toString() {
       const el = G.document && G.document.activeElement, s = _fieldSelection();
-      return s ? (el.type === 'password' ? '' : el.value.slice(s[0], s[1])) : this._ranges.map(r => r.toString()).join('');
+      return s ? (_H.__brwsr_input_type(el) === 'password' ? '' : _value(el).slice(s[0], s[1])) : this._ranges.map(r => r.toString()).join('');
     }
   }
   const _windowSelection = new Selection();
@@ -13538,7 +13406,7 @@ R"JS(
       const isFormText = ae && (ae.localName === 'input' || ae.localName === 'textarea');
       if (cmd === 'selectall') {
         if (isFormText) {
-          const len = (ae.value || '').length;
+          const len = _value(ae).length;
           if (typeof ae.setSelectionRange === 'function') ae.setSelectionRange(0, len);
           return true;
         }
@@ -13554,7 +13422,7 @@ R"JS(
       if (cmd === 'copy' || cmd === 'cut') {
         let selected = '';
         if (isFormText) {
-          const v = String(ae.value || '');
+          const v = _value(ae);
           const s0 = Math.min(ae.selectionStart || 0, ae.selectionEnd || 0);
           const s1 = Math.max(ae.selectionStart || 0, ae.selectionEnd || 0);
           selected = v.slice(s0, s1);
@@ -13570,11 +13438,11 @@ R"JS(
           if (typeof _H.__brwsr_clipboard_write === 'function') _H.__brwsr_clipboard_write(textToWrite);
           if (cmd === 'cut') {
             if (isFormText) {
-              const v = String(ae.value || '');
+              const v = _value(ae);
               const s0 = Math.min(ae.selectionStart || 0, ae.selectionEnd || 0);
               const s1 = Math.max(ae.selectionStart || 0, ae.selectionEnd || 0);
               if (s1 > s0) {
-                ae.value = v.slice(0, s0) + v.slice(s1);
+                _setValue(ae, v.slice(0, s0) + v.slice(s1));
                 ae.setSelectionRange(s0, s0);
               }
             } else {
@@ -13588,9 +13456,9 @@ R"JS(
       if (cmd === 'inserttext') {
         const text = (value !== undefined && value !== null) ? String(value) : '';
         if (isFormText) {
-          const v = String(ae.value || '');
+          const v = _value(ae);
           const pos = Math.min(v.length, ae.selectionStart || 0);
-          ae.value = v.slice(0, pos) + text + v.slice(pos);
+          _setValue(ae, v.slice(0, pos) + text + v.slice(pos));
           if (typeof ae.setSelectionRange === 'function') ae.setSelectionRange(pos + text.length, pos + text.length);
           ae.dispatchEvent(new InputEvent('input', { bubbles: true, data: text, inputType: 'insertText' }));
           return true;
@@ -13616,13 +13484,13 @@ R"JS(
       }
       if (cmd === 'delete' || cmd === 'forwarddelete') {
         if (isFormText) {
-          const v = String(ae.value || '');
+          const v = _value(ae);
           const pos = Math.min(v.length, ae.selectionStart || 0);
           if (cmd === 'delete' && pos > 0) {
-            ae.value = v.slice(0, pos - 1) + v.slice(pos);
+            _setValue(ae, v.slice(0, pos - 1) + v.slice(pos));
             ae.setSelectionRange(pos - 1, pos - 1);
           } else if (cmd === 'forwarddelete' && pos < v.length) {
-            ae.value = v.slice(0, pos) + v.slice(pos + 1);
+            _setValue(ae, v.slice(0, pos) + v.slice(pos + 1));
             ae.setSelectionRange(pos, pos);
           }
           ae.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: cmd === 'delete' ? 'deleteContentBackward' : 'deleteContentForward' }));
@@ -19103,7 +18971,7 @@ JSVal wrap_module_namespace(JSRuntime* rt, JSVal m) {
             rt->gcTop = &gf;
             for (u32 pid : rt->objOwnKeys(mo)) {
                 JSVal mv = JS_UNDEF;
-                if (rt->propIsSym[pid] != 2 && rt->isPropEnumerable(mo, pid) && rt->objGetOwn(mo, pid, mv))
+                if (rt->propIsSym[pid] < 2 && rt->isPropEnumerable(mo, pid) && rt->objGetOwn(mo, pid, mv))
                     rt->setObjProp(ns, pid, mv);
             }
             rt->setObjProp(ns, rt->propDefault, m);
@@ -19255,29 +19123,6 @@ static std::string collect_inner_text(const Node* root) {
     return out;
 }
 
-static std::string resolve_doc_url(DomBridge* br, std::string_view raw) {
-    if (raw.empty()) return {};
-    // Preserve non-hierarchical / opaque schemes (blob:, data:, javascript:, mailto:, tel:, about:) verbatim
-    size_t colon = raw.find(':');
-    if (colon != std::string_view::npos && colon > 0) {
-        bool valid_scheme = (raw[0] >= 'a' && raw[0] <= 'z') || (raw[0] >= 'A' && raw[0] <= 'Z');
-        for (size_t i = 1; valid_scheme && i < colon; ++i) {
-            char c = raw[i];
-            valid_scheme = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
-                           (c >= '0' && c <= '9') || c == '+' || c == '-' || c == '.';
-        }
-        if (valid_scheme) {
-            Url parsed = Url::parse(raw);
-            return parsed.valid ? parsed.str() : std::string(raw);
-        }
-    }
-    if (!br) return std::string(raw);
-    const Url base = document_base_url(*br);
-    if (!base.valid) return std::string(raw);
-    Url resolved = Url::resolve(base, raw);
-    return resolved.valid ? resolved.str() : std::string(raw);
-}
-
 std::vector<Node*> resolve_live_nodes(DomBridge* br, const std::vector<uint32_t>& ids) {
     std::vector<Node*> out;
     if (!br || ids.empty()) return out;
@@ -19317,8 +19162,21 @@ void replace_children_with_text(DomBridge* br, Node* n, const std::string& text)
     if (had_slot && enc_sr_id) notify_slot_change_by_id(br, r, enc_sr_id);
 }
 
-void install_native_dom_prototypes(DomBridge* b, JSObject* node_proto, JSObject* el_proto, JSObject* html_proto, JSObject* data_proto) {
+#include "js/reflect.h"
+
+// The element that an accessor of its interface is called on
+Node* this_control(JSRuntime* r, JSVal th) {
+    Node* n = get_bridge(r) ? unwrap_node(r, th) : nullptr;
+    if (!is_real_element(n)) r->throwTypeError("Illegal invocation");
+    return n;
+}
+
+template <typename ProtoOf>
+void install_native_dom_prototypes(DomBridge* b, JSObject* node_proto, JSObject* el_proto, JSObject* html_proto, JSObject* data_proto, const ProtoOf& proto_of) {
     JSRuntime* rt = b->rt;
+    const auto on_interfaces = [&](const char* on, const char* name, JSNativeFn get_fn, JSNativeFn set_fn) {
+        define_on_interfaces(rt, proto_of, on, name, get_fn, set_fn);
+    };
     auto def_acc = [&](JSObject* obj, const char* name, JSNativeFn get_fn, JSNativeFn set_fn) {
         u32 pid = rt->internProp(name);
         if (get_fn) rt->defineAccessor(obj, pid, make_native_fn(rt, get_fn, name), false);
@@ -19402,7 +19260,7 @@ void install_native_dom_prototypes(DomBridge* b, JSObject* node_proto, JSObject*
     def_acc(node_proto, "nodeValue", get_node_val, set_node_val);
 
     // Lazy cached style / classList / dataset accessors (CSSOM / HTMLOrSVGElement)
-    def_acc(el_proto, "style",
+    on_interfaces("HTML SVG MathML", "style",
         [](JSRuntime* r, JSVal th, const JSVal*, u32) -> JSVal {
             auto* br = get_bridge(r);
             if (!br || !isTag(th, TAG_OBJ)) return JS_UNDEF;
@@ -19451,7 +19309,7 @@ void install_native_dom_prototypes(DomBridge* b, JSObject* node_proto, JSObject*
             return JS_NULL;
         }, nullptr);
 
-    def_acc(el_proto, "dataset",
+    on_interfaces("HTML SVG MathML", "dataset",
         [](JSRuntime* r, JSVal th, const JSVal*, u32) -> JSVal {
             auto* br = get_bridge(r);
             if (!br || !isTag(th, TAG_OBJ)) return JS_UNDEF;
@@ -19590,12 +19448,12 @@ void install_native_dom_prototypes(DomBridge* b, JSObject* node_proto, JSObject*
             return JS_UNDEF;
         });
 
-    def_acc(html_proto, "content",
+    on_interfaces("Template", "content",
         [](JSRuntime* r, JSVal th, const JSVal*, u32) -> JSVal {
             auto* br = get_bridge(r);
             Node* n = unwrap_node(r, th);
             if (!br || !br->doc || !n || !n->is_element()) return JS_UNDEF;
-            if (n->tag == "template") {
+            {
                 if (!n->template_content) {
                     Document* target_doc = n->owner_doc ? static_cast<Document*>(n->owner_doc) : br->doc;
                     n->template_content = target_doc->create_element("#document-fragment");
@@ -19607,20 +19465,7 @@ void install_native_dom_prototypes(DomBridge* b, JSObject* node_proto, JSObject*
                 }
                 return wrap_node(br, n->template_content.get());
             }
-            // HTML §4.2.5: HTMLMetaElement.content reflects the "content" attribute
-            return fromPtr(TAG_STR, r->newString(n->attr("content")));
-        },
-        [](JSRuntime* r, JSVal th, const JSVal* a, u32 argc) -> JSVal {
-            auto* br = get_bridge(r);
-            Node* n0 = unwrap_node(r, th);
-            if (!br || !n0 || !n0->is_element() || n0->tag == "template" || argc == 0) return JS_UNDEF;
-            const uint32_t nid = n0->id;
-            std::string val = r->toString(a[0]);
-            Node* n = find_node(br, nid);
-            if (!n || !n->is_element() || n->tag == "template") return JS_UNDEF;
-            change_attribute(br, n, "content", val);
-            return JS_UNDEF;
-        });
+        }, nullptr);
 
     def_acc(el_proto, "outerHTML",
         [](JSRuntime* r, JSVal th, const JSVal*, u32) -> JSVal {
@@ -19678,210 +19523,173 @@ void install_native_dom_prototypes(DomBridge* b, JSObject* node_proto, JSObject*
             return JS_UNDEF;
         });
 
-    // Reflected string attributes commonly accessed on DOM elements
-#define DEF_STR_ATTR(OBJ, PROP, ATTR)                                                                  \
-    def_acc(OBJ, PROP,                                                                                 \
-        [](JSRuntime* r, JSVal th, const JSVal*, u32) -> JSVal {                                       \
-            Node* n = unwrap_node(r, th);                                                              \
-            return fromPtr(TAG_STR, n ? r->newString(n->attr(ATTR)) : r->emptyStr);                    \
-        },                                                                                             \
-        [](JSRuntime* r, JSVal th, const JSVal* a, u32 argc) -> JSVal {                                \
-            auto* br = get_bridge(r);                                                                  \
-            if (Node* n0 = unwrap_node(r, th); br && n0 && argc > 0) {                                 \
-                const uint32_t nid = n0->id;                                                           \
-                std::string val = r->toString(a[0]);                                                   \
-                if (Node* n = find_node(br, nid)) change_attribute(br, n, ATTR, val);                  \
-            }                                                                                          \
-            return JS_UNDEF;                                                                           \
-        })
-
-    def_acc(html_proto, "value",
+    // Form controls
+    on_interfaces("Input TextArea Select", "value",
         [](JSRuntime* r, JSVal th, const JSVal*, u32) -> JSVal {
-            Node* n = unwrap_node(r, th);
-            if (!n) return fromPtr(TAG_STR, r->newString(""));
-            if (n->tag == "input" || n->tag == "textarea" || n->tag == "select")
-                return fromPtr(TAG_STR, r->newString(script_value(*n)));
-            static const std::unordered_set<std::string_view> kValued = {"button", "option", "li", "meter", "progress", "output", "data", "param"};
-            if (!kValued.contains(n->tag)) return JS_UNDEF;
-            return fromPtr(TAG_STR, r->newString(n->attr("value")));
+            return fromPtr(TAG_STR, r->newString(script_value(*this_control(r, th))));
         },
         [](JSRuntime* r, JSVal th, const JSVal* a, u32 argc) -> JSVal {
+            const bool can_be_empty = this_control(r, th)->tag != "select";
+            const std::string s = argc == 0 || (can_be_empty && a[0] == JS_NULL) ? std::string() : r->toString(a[0]);
+            Node* n = unwrap_node(r, th);
             auto* br = get_bridge(r);
-            NodeRef n_ref(unwrap_node(r, th));
-            if (br && n_ref.get() && argc > 0) {
-                Node* n = n_ref.get();
-                std::string s = a[0] == JS_NULL && (n->tag == "input" || n->tag == "textarea") ? std::string() : r->toString(a[0]);
-                n = n_ref.get();
-                if (n) {
-                    if (n->tag == "input" && value_is_attribute(input_type(*n))) {
-                        change_attribute(br, n, "value", s);
-                    } else if (n->tag == "input" && input_type(*n) == InputType::File) {
-                        if (s.empty()) n->set_control_value(s);
-                    } else if (n->tag == "input" || n->tag == "textarea" || n->tag == "select") {
-                        const bool same = n->tag != "select" && n->get_control_value() == s;
-                        n->set_control_value(s);
-                        if (!same && br->doc) mark_dom_mutated(br->doc, n, true, true);
-                    } else {
-                        change_attribute(br, n, "value", s);
-                    }
-                }
+            if (!n || !br->doc) return JS_UNDEF;
+            if (n->tag == "input" && value_is_attribute(input_type(*n))) {
+                change_attribute(br, n, "value", s);
+            } else if (n->tag == "input" && input_type(*n) == InputType::File) {
+                if (s.empty()) n->set_control_value(s);
+            } else {
+                const bool same = n->tag != "select" && n->get_control_value() == s;
+                n->set_control_value(s);
+                if (!same) mark_dom_mutated(br->doc, n, true, true);
             }
             return JS_UNDEF;
         });
-
-    def_acc(html_proto, "defaultValue",
+    on_interfaces("TextArea", "defaultValue",
         [](JSRuntime* r, JSVal th, const JSVal*, u32) -> JSVal {
-            Node* n = unwrap_node(r, th);
-            if (!n) return fromPtr(TAG_STR, r->newString(""));
-            if (n->tag == "textarea") return fromPtr(TAG_STR, r->newString(n->text_content()));
-            return fromPtr(TAG_STR, r->newString(n->attr("value")));
+            return fromPtr(TAG_STR, r->newString(this_control(r, th)->text_content()));
         },
         [](JSRuntime* r, JSVal th, const JSVal* a, u32 argc) -> JSVal {
-            auto* br = get_bridge(r);
-            NodeRef n_ref(unwrap_node(r, th));
-            if (br && n_ref.get() && argc > 0) {
-                std::string s = r->toString(a[0]);
-                if (Node* n = n_ref.get()) {
-                    if (n->tag == "textarea") replace_children_with_text(br, n, s);
-                    else change_attribute(br, n, "value", s);
-                }
-            }
+            this_control(r, th);
+            const std::string s = argc ? r->toString(a[0]) : std::string();
+            if (Node* n = unwrap_node(r, th)) replace_children_with_text(get_bridge(r), n, s);
             return JS_UNDEF;
         });
-
-    def_acc(html_proto, "form",
+    on_interfaces("Button FieldSet Input Object Output Select TextArea", "form",
         [](JSRuntime* r, JSVal th, const JSVal*, u32) -> JSVal {
-            auto* br = get_bridge(r);
-            Node* n = unwrap_node(r, th);
-            if (!br || !n) return JS_NULL;
-            Node* form = form_owner(n);
-            return form ? wrap_node(br, form) : JS_NULL;
+            Node* form = form_owner(this_control(r, th));
+            return form ? wrap_node(get_bridge(r), form) : JS_NULL;
         }, nullptr);
+    on_interfaces("Legend", "form",
+        [](JSRuntime* r, JSVal th, const JSVal*, u32) -> JSVal {
+            const Node* set = this_control(r, th)->parent;
+            Node* form = set && set->tag == "fieldset" ? form_owner(set) : nullptr;
+            return form ? wrap_node(get_bridge(r), form) : JS_NULL;
+        }, nullptr);
+    on_interfaces("Input", "checked",
+        [](JSRuntime* r, JSVal th, const JSVal*, u32) -> JSVal { return this_control(r, th)->is_checked() ? JS_TRUE : JS_FALSE; },
+        [](JSRuntime* r, JSVal th, const JSVal* a, u32 argc) -> JSVal {
+            Node* n = this_control(r, th);
+            const bool before = n->is_checked();
+            n->set_checked(argc && isTruthy(a[0]));
+            if (n->is_checked() != before) mark_dom_mutated(get_bridge(r)->doc, n, true, true);
+            return JS_UNDEF;
+        });
+    on_interfaces("Input", "indeterminate",
+        [](JSRuntime* r, JSVal th, const JSVal*, u32) -> JSVal { return this_control(r, th)->is_indeterminate() ? JS_TRUE : JS_FALSE; },
+        [](JSRuntime* r, JSVal th, const JSVal* a, u32 argc) -> JSVal {
+            Node* n = this_control(r, th);
+            const bool before = n->is_indeterminate();
+            n->set_indeterminate(argc && isTruthy(a[0]));
+            if (n->is_indeterminate() != before) mark_dom_mutated(get_bridge(r)->doc, n, true, true);
+            return JS_UNDEF;
+        });
+    on_interfaces("Option", "selected",
+        [](JSRuntime* r, JSVal th, const JSVal*, u32) -> JSVal { return this_control(r, th)->option_selected() ? JS_TRUE : JS_FALSE; },
+        [](JSRuntime* r, JSVal th, const JSVal* a, u32 argc) -> JSVal {
+            Node* n = this_control(r, th);
+            n->set_option_selected(argc && isTruthy(a[0]));
+            mark_dom_mutated(get_bridge(r)->doc, n, true, true);
+            return JS_UNDEF;
+        });
+    // An option without these attributes has its text as label and value
+    static const auto option_text = [](const Node* n) {
+        const std::string raw = n->text_content();
+        std::string out;
+        for (const std::string_view word : split_ws(raw)) (out += out.empty() ? "" : " ") += word;
+        return out;
+    };
+    on_interfaces("Option", "value",
+        [](JSRuntime* r, JSVal th, const JSVal*, u32) -> JSVal {
+            const Node* n = this_control(r, th);
+            return fromPtr(TAG_STR, r->newString(n->has_attr("value") ? std::string(n->attr("value")) : option_text(n)));
+        },
+        [](JSRuntime* r, JSVal th, const JSVal* a, u32 argc) -> JSVal {
+            this_control(r, th);
+            const std::string s = argc ? r->toString(a[0]) : std::string();
+            if (Node* n = unwrap_node(r, th)) change_attribute(get_bridge(r), n, "value", s);
+            return JS_UNDEF;
+        });
+    on_interfaces("Option", "label",
+        [](JSRuntime* r, JSVal th, const JSVal*, u32) -> JSVal {
+            const Node* n = this_control(r, th);
+            return fromPtr(TAG_STR, r->newString(!n->attr("label").empty() ? std::string(n->attr("label")) : option_text(n)));
+        },
+        [](JSRuntime* r, JSVal th, const JSVal* a, u32 argc) -> JSVal {
+            this_control(r, th);
+            const std::string s = argc ? r->toString(a[0]) : std::string();
+            if (Node* n = unwrap_node(r, th)) change_attribute(get_bridge(r), n, "label", s);
+            return JS_UNDEF;
+        });
+    on_interfaces("Option", "text",
+        [](JSRuntime* r, JSVal th, const JSVal*, u32) -> JSVal { return fromPtr(TAG_STR, r->newString(option_text(this_control(r, th)))); },
+        [](JSRuntime* r, JSVal th, const JSVal* a, u32 argc) -> JSVal {
+            this_control(r, th);
+            const std::string s = argc ? r->toString(a[0]) : std::string();
+            if (Node* n = unwrap_node(r, th)) replace_children_with_text(get_bridge(r), n, s);
+            return JS_UNDEF;
+        });
 
-#define DEF_URL_ATTR(OBJ, PROP, ATTR)                                                                  \
-    def_acc(OBJ, PROP,                                                                                 \
-        [](JSRuntime* r, JSVal th, const JSVal*, u32) -> JSVal {                                       \
-            Node* n = unwrap_node(r, th);                                                              \
-            if (!n || !n->has_attr(ATTR)) return fromPtr(TAG_STR, r->emptyStr);                        \
-            std::string_view raw = n->attr(ATTR);                                                      \
-            if (raw.empty()) return fromPtr(TAG_STR, r->emptyStr);                                     \
-            return fromPtr(TAG_STR, r->newString(resolve_doc_url(get_bridge(r), raw)));                \
-        },                                                                                             \
-        [](JSRuntime* r, JSVal th, const JSVal* a, u32 argc) -> JSVal {                                \
-            auto* br = get_bridge(r);                                                                  \
-            if (Node* n0 = unwrap_node(r, th); br && n0 && argc > 0) {                                 \
-                const uint32_t nid = n0->id;                                                           \
-                std::string val = r->toString(a[0]);                                                   \
-                if (Node* n = find_node(br, nid)) change_attribute(br, n, ATTR, val);                  \
-            }                                                                                          \
-            return JS_UNDEF;                                                                           \
-        })
+    // A script that no parser made is asynchronous until a page says otherwise (HTML 4.12.1, "force async")
+    on_interfaces("Script", "async",
+        [](JSRuntime* r, JSVal th, const JSVal*, u32) -> JSVal {
+            const Node* n = this_control(r, th);
+            return n->force_async || n->has_attr("async") ? JS_TRUE : JS_FALSE;
+        },
+        [](JSRuntime* r, JSVal th, const JSVal* a, u32 argc) -> JSVal {
+            Node* n = this_control(r, th);
+            n->force_async = false;
+            if (argc && isTruthy(a[0])) change_attribute(get_bridge(r), n, "async", "");
+            else remove_attribute(get_bridge(r), n, "async");
+            return JS_UNDEF;
+        });
 
-    DEF_URL_ATTR(html_proto, "href", "href");
-    DEF_URL_ATTR(html_proto, "src", "src");
-    DEF_STR_ATTR(html_proto, "type", "type");
-    def_acc(html_proto, "type", [](JSRuntime* r, JSVal th, const JSVal*, u32) -> JSVal {
-        const Node* n = unwrap_node(r, th);
-        const auto type = n ? type_property(*n) : std::nullopt;
-        return type ? fromPtr(TAG_STR, r->newString(*type)) : JS_UNDEF;
-    }, nullptr);
-    DEF_STR_ATTR(html_proto, "name", "name");
-    DEF_STR_ATTR(html_proto, "title", "title");
-    DEF_STR_ATTR(html_proto, "rel", "rel");
-    DEF_STR_ATTR(html_proto, "target", "target");
-    DEF_STR_ATTR(html_proto, "alt", "alt");
-    DEF_STR_ATTR(html_proto, "placeholder", "placeholder");
-    DEF_URL_ATTR(html_proto, "action", "action");
-    DEF_STR_ATTR(html_proto, "method", "method");
     // HTML §3.2.6.8 Cryptographic nonces: [[CryptographicNonce]] internal slot.
     // Setting the IDL `nonce` property updates ONLY [[CryptographicNonce]] (never the content attribute),
     // while setAttribute/removeAttribute("nonce", ...) syncs [[CryptographicNonce]].
-    def_acc(html_proto, "nonce",
+    on_interfaces("HTML SVG MathML", "nonce",
         [](JSRuntime* r, JSVal th, const JSVal*, u32) -> JSVal {
-            Node* n = unwrap_node(r, th);
-            auto* br = get_bridge(r);
-            return fromPtr(TAG_STR, n && br ? r->newString(nonce_of(*br, *n)) : r->emptyStr);
+            return fromPtr(TAG_STR, r->newString(nonce_of(*get_bridge(r), *this_control(r, th))));
         },
         [](JSRuntime* r, JSVal th, const JSVal* a, u32 argc) -> JSVal {
-            Node* n = unwrap_node(r, th);
-            if (auto* br = get_bridge(r); br && n && argc > 0) {
-                const uint32_t nid = n->id;
-                std::string val = r->toString(a[0]);
-                if (find_node(br, nid)) br->crypto_nonces[nid] = std::move(val);
-            }
+            this_control(r, th);
+            std::string val = argc ? r->toString(a[0]) : std::string();
+            if (Node* n = unwrap_node(r, th)) get_bridge(r)->crypto_nonces[n->id] = std::move(val);
             return JS_UNDEF;
         });
-    DEF_STR_ATTR(html_proto, "role", "role");
-    DEF_STR_ATTR(el_proto, "slot", "slot");
-    DEF_STR_ATTR(html_proto, "dir", "dir");
-    DEF_STR_ATTR(html_proto, "lang", "lang");
-#undef DEF_URL_ATTR
-#undef DEF_STR_ATTR
-
-#define DEF_BOOL_ATTR(OBJ, PROP, ATTR)                                                                 \
-    def_acc(OBJ, PROP,                                                                                 \
-        [](JSRuntime* r, JSVal th, const JSVal*, u32) -> JSVal {                                       \
-            Node* n = unwrap_node(r, th);                                                              \
-            return (n && n->has_attr(ATTR)) ? JS_TRUE : JS_FALSE;                                      \
-        },                                                                                             \
-        [](JSRuntime* r, JSVal th, const JSVal* a, u32 argc) -> JSVal {                                \
-            Node* n = unwrap_node(r, th);                                                              \
-            if (!n || argc == 0) return JS_UNDEF;                                                      \
-            if (isTruthy(a[0])) change_attribute(get_bridge(r), n, ATTR, "");                          \
-            else remove_attribute(get_bridge(r), n, ATTR);                                             \
-            return JS_UNDEF;                                                                           \
-        })
-
-    DEF_BOOL_ATTR(html_proto, "disabled", "disabled");
-    def_acc(html_proto, "checked",
+    on_interfaces("HTML", "hidden",
         [](JSRuntime* r, JSVal th, const JSVal*, u32) -> JSVal {
-            Node* n = unwrap_node(r, th);
-            return (n && n->is_checked()) ? JS_TRUE : JS_FALSE;
+            const Node* n = this_control(r, th);
+            if (n->has_attr("hidden") && ascii_ieq(n->attr("hidden"), "until-found")) return fromPtr(TAG_STR, r->newString("until-found"));
+            return n->has_attr("hidden") ? JS_TRUE : JS_FALSE;
         },
         [](JSRuntime* r, JSVal th, const JSVal* a, u32 argc) -> JSVal {
-            if (Node* n = unwrap_node(r, th); n && argc > 0) {
-                const bool before = n->is_checked();
-                n->set_checked(isTruthy(a[0]));
-                if (n->is_checked() != before) mark_dom_mutated(get_bridge(r)->doc, n, true, true);
-            }
-            return JS_UNDEF;
-        });
-    def_acc(html_proto, "indeterminate",
-        [](JSRuntime* r, JSVal th, const JSVal*, u32) -> JSVal {
-            const Node* n = unwrap_node(r, th);
-            return n && n->is_indeterminate() ? JS_TRUE : JS_FALSE;
-        },
-        [](JSRuntime* r, JSVal th, const JSVal* a, u32 argc) -> JSVal {
-            if (Node* n = unwrap_node(r, th); n && argc > 0) {
-                const bool before = n->is_indeterminate();
-                n->set_indeterminate(isTruthy(a[0]));
-                if (n->is_indeterminate() != before) mark_dom_mutated(get_bridge(r)->doc, n, true, true);
-            }
-            return JS_UNDEF;
-        });
-    DEF_BOOL_ATTR(html_proto, "defaultChecked", "checked");
-    DEF_BOOL_ATTR(html_proto, "hidden", "hidden");
-    DEF_BOOL_ATTR(html_proto, "async", "async");
-    DEF_BOOL_ATTR(html_proto, "defer", "defer");
-    DEF_BOOL_ATTR(html_proto, "readOnly", "readonly");
-    DEF_BOOL_ATTR(html_proto, "required", "required");
-    DEF_BOOL_ATTR(html_proto, "multiple", "multiple");
-    DEF_BOOL_ATTR(html_proto, "open", "open");
-#undef DEF_BOOL_ATTR
-
-    def_acc(html_proto, "tabIndex",
-        [](JSRuntime* r, JSVal th, const JSVal*, u32) -> JSVal {
+            this_control(r, th);
+            const bool on = argc && isTruthy(a[0]);
+            const bool until_found = on && isTag(a[0], TAG_STR) && ascii_ieq(strView(asPtr<JSString>(a[0])), "until-found");
             Node* n = unwrap_node(r, th);
-            if (!n || !n->has_attr("tabindex")) return fromNum(-1.0);
-            float v = -1.0f;
-            return parse_float(n->attr("tabindex"), v) ? fromNum(static_cast<double>(static_cast<int>(v))) : fromNum(-1.0);
-        },
-        [](JSRuntime* r, JSVal th, const JSVal* a, u32 argc) -> JSVal {
-            if (Node* n = unwrap_node(r, th); n && argc > 0) {
-                change_attribute(get_bridge(r), n, "tabindex", std::to_string(static_cast<int>(toNumber(a[0]))));
-            }
+            if (on) change_attribute(get_bridge(r), n, "hidden", until_found ? "until-found" : "");
+            else remove_attribute(get_bridge(r), n, "hidden");
             return JS_UNDEF;
         });
+    on_interfaces("HTML SVG MathML", "tabIndex",
+        [](JSRuntime* r, JSVal th, const JSVal*, u32) -> JSVal {
+            const Node* n = this_control(r, th);
+            double v = 0;
+            if (n->has_attr("tabindex") && parse_html_integer(n->attr("tabindex"), v) && std::fabs(v) <= 2147483647) return fromNum(v);
+            const std::string& t = n->tag;
+            const bool focusable = ((t == "a" || t == "area") && n->has_attr("href")) || t == "button" || t == "iframe" || t == "input" || t == "object" ||
+                                   t == "select" || t == "textarea" || (t == "summary" && n->parent && n->parent->tag == "details") ||
+                                   (n->has_attr("contenteditable") && !ascii_ieq(n->attr("contenteditable"), "false"));
+            return fromNum(focusable ? 0.0 : -1.0);
+        },
+        [](JSRuntime* r, JSVal th, const JSVal* a, u32 argc) -> JSVal {
+            this_control(r, th);
+            const int32_t v = argc ? vmToInt32(r->toNumberVal(a[0])) : 0;
+            if (Node* n = unwrap_node(r, th)) change_attribute(get_bridge(r), n, "tabindex", std::to_string(v));
+            return JS_UNDEF;
+        });
+    install_reflected_attributes(rt, proto_of);
 
     def_acc(node_proto, "ownerDocument",
         [](JSRuntime* r, JSVal th, const JSVal*, u32) -> JSVal {
@@ -22092,13 +21900,6 @@ void init_dom_bindings(DomBridge* b) {
         r->gcTop = gf.prev;
         return arr_v;
     }, "__brwsr_selected_values"));
-    set_hook(b, rt, "__brwsr_option_selected", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
-        Node* n = argc ? unwrap_node(r, a[0]) : nullptr;
-        if (!n || argc == 1) return n && n->option_selected() ? JS_TRUE : JS_FALSE;
-        n->set_option_selected(a[1] == JS_TRUE);
-        mark_dom_mutated(get_bridge(r)->doc, n, true, true);
-        return JS_UNDEF;
-    }, "__brwsr_option_selected"));
     set_hook(b, rt, "__brwsr_reset_form", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
         auto* br = get_bridge(r);
         NodeRef form_ref((argc > 0) ? unwrap_node(r, a[0]) : nullptr);
@@ -24204,6 +24005,10 @@ void init_dom_bindings(DomBridge* b) {
         const Node* n = argc ? unwrap_node(r, a[0]) : nullptr;
         return fromNum(n && n->tag == "input" ? value_number(input_type(*n), n->control_value()).value_or(std::nan("")) : std::nan(""));
     }, "__brwsr_value_number"));
+    set_hook(b, rt, "__brwsr_input_type", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        const Node* n = argc ? unwrap_node(r, a[0]) : nullptr;
+        return fromPtr(TAG_STR, r->newString(n && n->tag == "input" ? name_of(input_type(*n)) : std::string_view()));
+    }, "__brwsr_input_type"));
     // undefined if its type has no numbers
     set_hook(b, rt, "__brwsr_number_value", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
         const Node* n = argc > 1 ? unwrap_node(r, a[0]) : nullptr;
@@ -24925,14 +24730,30 @@ void init_dom_bindings(DomBridge* b) {
         return JS_UNDEF;
     }, "__brwsr_scroll_into_view"));
 
-    set_hook(b, rt, "__brwsr_token_list", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+    // (element, attribute): the URL in it
+    set_hook(b, rt, "__brwsr_link_url", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
         auto* br = get_bridge(r);
-        const uint32_t id = br && argc > 1 ? bound_id(br, a[0], DomBridge::Bound::Node) : 0;
-        if (!id) return JS_NULL;
+        if (!br || argc < 2) return JS_UNDEF;
         const std::string name = r->toString(a[1]);
-        for (const char* attr : {"rel", "part", "sizes", "for"}) if (name == attr) return make_token_list(br, id, attr);
-        return JS_NULL;
-    }, "__brwsr_token_list"));
+        const Node* n = unwrap_node(r, a[0]);
+        return is_real_element(n) ? fromPtr(TAG_STR, r->newString(reflected_url(br, n, n->attr(name)))) : JS_UNDEF;
+    }, "__brwsr_link_url"));
+    // (control[, value]): reads or writes the value past an accessor of the page
+    set_hook(b, rt, "__brwsr_value", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        auto* br = get_bridge(r);
+        if (!br || argc == 0) return JS_UNDEF;
+        const std::string s = argc > 1 ? r->toString(a[1]) : std::string();
+        Node* n = unwrap_node(r, a[0]);
+        if (!is_real_element(n)) return JS_UNDEF;
+        if (argc == 1) return fromPtr(TAG_STR, r->newString(n->get_control_value()));
+        n->set_control_value(s);
+        mark_dom_mutated(br->doc, n, true, true);
+        return JS_UNDEF;
+    }, "__brwsr_value"));
+    set_hook(b, rt, "__brwsr_checked", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        const Node* n = argc ? unwrap_node(r, a[0]) : nullptr;
+        return n && n->is_checked() ? JS_TRUE : JS_FALSE;
+    }, "__brwsr_checked"));
     set_hook(b, rt, "__brwsr_foreign_proto", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
         auto* br = get_bridge(r);
         if (!br || argc < 2) return JS_NULL;
@@ -26331,7 +26152,7 @@ void init_dom_bindings(DomBridge* b) {
 
     // Install native DOM accessors & methods directly onto Node.prototype, Element.prototype,
     // and HTMLElement.prototype so standard prototype inspection & descriptor patching work cleanly.
-    install_native_dom_prototypes(b, node_proto, el_proto, html_proto, data_proto ? data_proto : el_proto);
+    install_native_dom_prototypes(b, node_proto, el_proto, html_proto, data_proto ? data_proto : el_proto, get_ctor_proto);
     // Capture unpatched native DOM mutators in private internal_hooks so Document.prototype.write,
     // DOMParser, insertAdjacentHTML and createContextualFragment never re-enter
     // page-patched Element.prototype.innerHTML / Node.prototype.appendChild interceptors (e.g. airgap.js).
@@ -26394,11 +26215,6 @@ void init_dom_bindings(DomBridge* b) {
                                "lastElementChild", "childElementCount"}) {
             copy_prop(b->fragment_proto, el_proto, nm);
         }
-        if (b->svg_elem_proto) {
-            copy_prop(b->svg_elem_proto, html_proto, "nonce");
-            copy_prop(b->svg_elem_proto, el_proto, "dataset");
-        }
-        copy_prop(html_proto, el_proto, "dataset");
         if (b->shadow_root_proto) {
             copy_prop(b->shadow_root_proto, el_proto, "innerHTML");
             rt->defineAccessor(b->shadow_root_proto, rt->internProp("host"),
@@ -26408,15 +26224,6 @@ void init_dom_bindings(DomBridge* b) {
                     return (br && sr && sr->shadow_host) ? wrap_node(br, sr->shadow_host) : JS_NULL;
                 }, "host"), false);
         }
-        // Standard WebIDL prototype descriptors on HTML element subclasses
-        if (JSObject* sp = get_ctor_proto("HTMLScriptElement")) copy_prop(sp, html_proto, "src");
-        if (JSObject* ip = get_ctor_proto("HTMLIFrameElement")) copy_prop(ip, html_proto, "src");
-        if (JSObject* ap = get_ctor_proto("HTMLAnchorElement")) copy_prop(ap, html_proto, "href");
-        if (JSObject* bp = get_ctor_proto("HTMLBaseElement")) copy_prop(bp, html_proto, "href");
-        if (JSObject* lp = get_ctor_proto("HTMLLinkElement")) copy_prop(lp, html_proto, "href");
-        if (JSObject* inp = get_ctor_proto("HTMLInputElement")) copy_prop(inp, html_proto, "value");
-        if (JSObject* tap = get_ctor_proto("HTMLTextAreaElement")) copy_prop(tap, html_proto, "value");
-        if (JSObject* selp = get_ctor_proto("HTMLSelectElement")) copy_prop(selp, html_proto, "value");
         // Standard WebIDL accessors & methods on Document.prototype (supporting both
         // the primary document and subdocuments from DOMParser/DOMImplementation/iframes)
         if (JSObject* doc_proto = get_ctor_proto("Document")) {
@@ -26527,7 +26334,8 @@ void init_dom_bindings(DomBridge* b) {
         {"dl", "HTMLDListElement"}, {"ins", "HTMLModElement"}, {"del", "HTMLModElement"}, {"blockquote", "HTMLQuoteElement"},
         {"q", "HTMLQuoteElement"}, {"time", "HTMLTimeElement"}, {"data", "HTMLDataElement"}, {"datalist", "HTMLDataListElement"},
         {"optgroup", "HTMLOptGroupElement"}, {"title", "HTMLTitleElement"}, {"object", "HTMLObjectElement"}, {"embed", "HTMLEmbedElement"},
-        {"menu", "HTMLMenuElement"}, {"math", "MathMLElement"},
+        {"menu", "HTMLMenuElement"}, {"font", "HTMLFontElement"}, {"param", "HTMLParamElement"}, {"dir", "HTMLDirectoryElement"},
+        {"frameset", "HTMLFrameSetElement"}, {"math", "MathMLElement"},
         {"svg path", "SVGPathElement"}, {"svg g", "SVGGElement"}, {"svg rect", "SVGRectElement"}, {"svg circle", "SVGCircleElement"},
         {"svg ellipse", "SVGEllipseElement"}, {"svg line", "SVGLineElement"}, {"svg polygon", "SVGPolygonElement"},
         {"svg polyline", "SVGPolylineElement"}, {"svg text", "SVGTextElement"}, {"svg use", "SVGUseElement"}, {"svg defs", "SVGDefsElement"},

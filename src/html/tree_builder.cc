@@ -370,6 +370,7 @@ Node* TreeBuilder::insert_at(const Place& p, std::unique_ptr<Node> n) {
 Node* TreeBuilder::insert(std::unique_ptr<Node> element, Tag tag, Node::Ns ns) {
     element->ns = ns;
     element->script_started = fragment;
+    element->force_async = false;
     element->parser_inserted = !fragment;
     if (tag == Tag::template_) element->template_content = doc.create_element("#document-fragment");
     Place p = open.empty() ? Place{doc.root.get(), nullptr} : place(current());

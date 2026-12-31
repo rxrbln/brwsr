@@ -855,7 +855,11 @@ void Node::select_option_index(int idx) {
 }
 
 static std::string option_value(const Node& opt) {
-    return opt.has_attr_lower("value") ? std::string(opt.attr_lower("value")) : std::string(trim_view(opt.text_content()));
+    if (opt.has_attr_lower("value")) return std::string(opt.attr_lower("value"));
+    const std::string raw = opt.text_content();
+    std::string text;
+    for (const std::string_view word : split_ws(raw)) (text += text.empty() ? "" : " ") += word;
+    return text;
 }
 
 std::vector<std::string> Node::selected_values() const {

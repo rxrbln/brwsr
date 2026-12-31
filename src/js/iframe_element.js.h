@@ -57,13 +57,6 @@ R"JS(
   const _sandboxTokens = ['allow-downloads', 'allow-forms', 'allow-modals', 'allow-popups', 'allow-popups-to-escape-sandbox',
     'allow-same-origin', 'allow-scripts', 'allow-top-navigation', 'allow-top-navigation-by-user-activation'];
   const _sandboxLists = new WeakMap();
-  const _reflected = (name, known, other) => ({
-    get() {
-      const v = (_getAttribute(this, name) || '').toLowerCase();
-      return known.includes(v) ? v : other;
-    },
-    set(v) { _setAttribute(this, name, String(v)); }, enumerable: true, configurable: true
-  });
   Object.defineProperties(G.HTMLIFrameElement.prototype, {
     sandbox: {
       get() {
@@ -83,13 +76,6 @@ R"JS(
         return list;
       },
       set(v) { _setAttribute(this, 'sandbox', String(v)); }, enumerable: true, configurable: true
-    },
-    referrerPolicy: _reflected('referrerpolicy', ['no-referrer', 'no-referrer-when-downgrade', 'same-origin', 'origin', 'strict-origin',
-      'origin-when-cross-origin', 'strict-origin-when-cross-origin', 'unsafe-url'], ''),
-    loading: _reflected('loading', ['lazy'], 'eager'),
-    allowFullscreen: {
-      get() { return _hasAttribute(this, 'allowfullscreen'); },
-      set(v) { if (v) _setAttribute(this, 'allowfullscreen', ''); else _removeAttribute(this, 'allowfullscreen'); }, enumerable: true, configurable: true
     }
   });
 )JS"

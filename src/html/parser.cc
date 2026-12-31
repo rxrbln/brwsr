@@ -533,6 +533,7 @@ struct HtmlParser {
 #endif
         if (xml) {
             elem->script_started = true;
+            elem->force_async = false;
             Node* inserted = open[std::min(open.size(), kMaxXmlDepth) - 1]->append_child(std::move(elem));
             if (!self_closing) open.push_back(inserted);
             return;
