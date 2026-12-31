@@ -608,8 +608,7 @@ DrawCmd text_cmd(const InlineRun& run) {
     cmd.font_family = run.font_family;
     cmd.font_families = run.font_families;
     cmd.letter_spacing = run.letter_spacing;
-    cmd.underline = run.underline;
-    cmd.line_through = run.line_through;
+    cmd.lines = run.lines;
     return cmd;
 }
 

@@ -2031,6 +2031,12 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
             out = st.underline && st.line_through ? "underline line-through" : st.underline ? "underline" : st.line_through ? "line-through" : "none";
             return true;
         }
+        if (prop == "text-decoration-color") { out = fmt_color(st.decoration_color_set ? st.decoration_color : st.color); return true; }
+        if (prop == "text-decoration-thickness" || prop == "text-underline-offset") {
+            const float v = prop == "text-underline-offset" ? st.underline_offset : st.decoration_thickness;
+            out = v == TextLines::kAuto ? "auto" : fmt_px(v);
+            return true;
+        }
         if (prop == "text-transform") {
             static constexpr const char* kNames[] = {"none", "uppercase", "lowercase", "capitalize"};
             out = kNames[static_cast<size_t>(st.text_transform)];
@@ -5035,17 +5041,34 @@ bool Browser::can_keep_layout(const Node* n, const ComputedStyle& old_style, con
     const std::string& t = n->tag;
     // Layout gives these boxes or their contents a style of their own
     if (t == "input" || t == "select" || t == "textarea" || t == "svg" || new_style.display == Display::Table) return false;
-    const bool text = old_style.color != new_style.color || old_style.underline != new_style.underline ||
-                      old_style.line_through != new_style.line_through;
+    const bool lines = old_style.underline || old_style.line_through || new_style.underline || new_style.line_through;
+    const bool text = old_style.color != new_style.color || lines;
     // List markers have the color only, vertical text has no background
     const bool background = old_style.background != new_style.background;
     if (new_style.display == Display::ListItem && new_style.list_style != ListStyle::None &&
-        (!new_style.background.transparent() || new_style.underline || new_style.line_through)) return false;
+        (!new_style.background.transparent() || text_lines(_styles, n, &new_style).any())) return false;
     // Images that are not there have to be loaded first
     for (const FillStyleRef* fill : {&new_style.bg, &new_style.mask})
         if (*fill) for (const FillImage& i : (*fill)->images) if (!i.url.empty() && !_images.count(i.url)) return false;
     if (background && new_style.writing_mode != WritingMode::HorizontalTb) return false;
-    if ((text || new_style.underline || new_style.line_through) && (new_style.before_style || new_style.after_style || n->shadow_root)) return false;
+    if (text && (new_style.before_style || new_style.after_style || n->shadow_root)) return false;
+    // The lines go on in the elements inside, which are repainted along
+    std::vector<const Node*> inside;
+    if (lines) inside.push_back(n);
+    for (size_t i = 0; i < inside.size(); ++i) {
+        for (const auto& ch : inside[i]->children) {
+            if (!ch->is_element()) continue;
+            const auto it = _styles.find(ch.get());
+            if (it == _styles.end() || it->second.display == Display::None) continue;
+            const ComputedStyle& st = it->second;
+            if (st.float_mode != FloatMode::None || st.position == Position::Absolute || st.position == Position::Fixed || st.display == Display::InlineBlock ||
+                st.display == Display::InlineFlex || st.display == Display::InlineGrid) continue;
+            const std::string& ct = ch->tag;
+            if (st.display == Display::Table || st.display == Display::ListItem || st.before_style || st.after_style || ch->shadow_root ||
+                ct == "slot" || ct == "input" || ct == "select" || ct == "textarea") return false;
+            inside.push_back(ch.get());
+        }
+    }
     const LayoutBox* box = _layout->find_box(n);
     if (box && box->inline_fragment && (new_style.before_style || new_style.after_style || !needs_inline_box(new_style))) return false;
     if (!box) {
@@ -5054,9 +5077,14 @@ bool Browser::can_keep_layout(const Node* n, const ComputedStyle& old_style, con
         rest.color = new_style.color;
         rest.underline = new_style.underline;
         rest.line_through = new_style.line_through;
+        rest.decoration_color_set = new_style.decoration_color_set;
+        rest.decoration_color = new_style.decoration_color;
+        rest.decoration_thickness = new_style.decoration_thickness;
+        rest.underline_offset = new_style.underline_offset;
         if (new_style.before_style || new_style.after_style || compare_styles(rest, new_style) != StyleChange::None) return false;
     }
     repaint.push_back(n);
+    if (inside.size() > 1) repaint.insert(repaint.end(), inside.begin() + 1, inside.end());
     return true;
 }
 
@@ -5123,8 +5151,7 @@ bool Browser::repaint_in_place(const std::vector<const Node*>& nodes) {
             const auto it = runs_of.find(run.node);
             if (it == runs_of.end()) continue;
             run.color = it->second->color;
-            run.underline = it->second->underline;
-            run.line_through = it->second->line_through;
+            run.lines = text_lines(_styles, run.node);
             found.insert(run.node);
         }
     }
@@ -5378,7 +5405,11 @@ bool Browser::recolor_boxes(const Recolored& changed) {
             if (const auto it = changed.find(n); it != changed.end() && color_eq(c, it->second.first)) c = it->second.second;
         };
         move(box->node, box->style.color);
-        for (InlineRun& run : box->inline_runs) move(run.node, run.color);
+        for (InlineRun& run : box->inline_runs) {
+            move(run.node, run.color);
+            move(run.lines.under_from, run.lines.under_color);
+            move(run.lines.through_from, run.lines.through_color);
+        }
         for (const auto& ch : box->children) todo.push_back(ch.get());
     }
     return true;

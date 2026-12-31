@@ -1468,7 +1468,12 @@ void apply_css_wide_keyword(ComputedStyle& st, const ComputedStyle* parent, Prop
     case PropId::TextTransform: inherit(&S::text_transform); break;
     case PropId::TextIndent: inherit(&S::text_indent); break;
     case PropId::TextDecoration:
+        reset(&S::underline, &S::line_through, &S::decoration_color_set, &S::decoration_color, &S::decoration_thickness);
+        break;
     case PropId::TextDecorationLine: reset(&S::underline, &S::line_through); break;
+    case PropId::TextDecorationColor: reset(&S::decoration_color_set, &S::decoration_color); break;
+    case PropId::TextDecorationThickness: reset(&S::decoration_thickness); break;
+    case PropId::TextUnderlineOffset: inherit(&S::underline_offset); break;
     case PropId::WhiteSpace:
     case PropId::TextWrap: inherit(&S::white_space); break;
     case PropId::FlexDirection: reset(&S::flex_dir); break;
@@ -3660,8 +3665,43 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
         break;
     case PropId::TextDecoration:
     case PropId::TextDecorationLine: {
-        st.underline = ascii_icontains(val, "underline");
-        st.line_through = ascii_icontains(val, "line-through");
+        bool under = false, through = false, current = true;
+        Color c;
+        float thick = TextLines::kAuto;
+        for (std::string_view tok : split_css_tokens(val)) {
+            Length l;
+            if (ascii_ieq(tok, "underline")) under = true;
+            else if (ascii_ieq(tok, "line-through")) through = true;
+            else if (ascii_ieq(tok, "none") || ascii_ieq(tok, "overline") || ascii_ieq(tok, "blink")) continue;
+            else if (pid == PropId::TextDecorationLine) return;
+            else if (ascii_ieq(tok, "solid") || ascii_ieq(tok, "double") || ascii_ieq(tok, "dotted") || ascii_ieq(tok, "dashed") || ascii_ieq(tok, "wavy") ||
+                     ascii_ieq(tok, "auto") || ascii_ieq(tok, "from-font") || ascii_ieq(tok, "currentcolor")) continue;
+            else if (parse_css_color(tok, c)) current = false;
+            else if (parse_length(tok, l, fp, root_font, vw, vh) && !l.is_auto() && !l.is_intrinsic()) thick = std::max(0.0f, l.resolve(fp, fp, root_font, vw, vh));
+            else return;
+        }
+        st.underline = under;
+        st.line_through = through;
+        if (pid == PropId::TextDecorationLine) break;
+        st.decoration_color_set = !current;
+        st.decoration_color = c;
+        st.decoration_thickness = thick;
+        break;
+    }
+    case PropId::TextDecorationColor: {
+        Color c;
+        const bool current = ascii_ieq(val, "currentcolor");
+        if (!current && !parse_css_color(val, c)) return;
+        st.decoration_color_set = !current;
+        st.decoration_color = c;
+        break;
+    }
+    case PropId::TextDecorationThickness:
+    case PropId::TextUnderlineOffset: {
+        float& to = pid == PropId::TextUnderlineOffset ? st.underline_offset : st.decoration_thickness;
+        Length l;
+        if (ascii_ieq(val, "auto") || (ascii_ieq(val, "from-font") && pid == PropId::TextDecorationThickness)) to = TextLines::kAuto;
+        else if (parse_length(val, l, fp, root_font, vw, vh) && !l.is_auto() && !l.is_intrinsic()) to = l.resolve(fp, fp, root_font, vw, vh);
         break;
     }
     case PropId::WhiteSpace:
@@ -4761,6 +4801,7 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
         st.border_collapse = parent->border_collapse;
         st.text_transform = parent->text_transform;
         st.text_indent = parent->text_indent;
+        st.underline_offset = parent->underline_offset;
         st.white_space = parent->white_space;
         st.letter_spacing = parent->letter_spacing;
         st.no_ligatures = parent->no_ligatures;
@@ -6035,6 +6076,36 @@ void fit_grid_repeat(std::vector<GridTrack>& tracks, GridAutoRepeat& rep, float 
     rep.count = count;
 }
 
+TextLines text_lines(const StyleMap& styles, const Node* node, const ComputedStyle* own) {
+    TextLines out;
+    // CSS Text Decoration 3 §2: boxes that are out of the flow or atomic in a line are not reached from outside
+    auto add = [&](const Node* from, const ComputedStyle& st) {
+        if (st.decoration_color_set) from = nullptr;
+        const Color c = st.decoration_color_set ? st.decoration_color : st.color;
+        if (st.underline && !out.under) {
+            out.under = true;
+            out.under_color = c;
+            out.under_from = from;
+            out.thickness = st.decoration_thickness;
+            out.offset = st.underline_offset;
+        }
+        if (st.line_through && !out.through) {
+            if (!out.any()) out.thickness = st.decoration_thickness;
+            out.through = true;
+            out.through_color = c;
+            out.through_from = from;
+        }
+        return st.float_mode == FloatMode::None && st.position != Position::Absolute && st.position != Position::Fixed &&
+               st.display != Display::InlineBlock && st.display != Display::InlineFlex && st.display != Display::InlineGrid;
+    };
+    if (own && !add(node, *own)) return out;
+    for (const Node* n = node; n; n = style_parent(n)) {
+        const auto it = styles.find(n);
+        if (it != styles.end() && !add(n, it->second)) break;
+    }
+    return out;
+}
+
 void copy_paint_style(ComputedStyle& to, const ComputedStyle& from) {
     to.custom_props = from.custom_props;
     to.color = from.color;
@@ -6042,6 +6113,10 @@ void copy_paint_style(ComputedStyle& to, const ComputedStyle& from) {
     to.svg_fill_current = from.svg_fill_current;
     to.underline = from.underline;
     to.line_through = from.line_through;
+    to.decoration_color_set = from.decoration_color_set;
+    to.decoration_color = from.decoration_color;
+    to.decoration_thickness = from.decoration_thickness;
+    to.underline_offset = from.underline_offset;
     to.opacity = from.opacity;
     to.shadows = from.shadows;
     to.background = from.background;

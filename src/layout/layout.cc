@@ -722,8 +722,15 @@ struct LayoutCtx {
     std::unordered_map<const Node*, int> list_ordinals{};
 
     std::vector<std::unique_ptr<ComputedStyle>> marker_styles{};
+    std::unordered_map<const void*, TextLines> text_lines_of{}; // by node or style of generated content
 
     // The marker of a list item as generated content at the start of its text
+    const TextLines& lines_of(const Node* n, const ComputedStyle* pseudo) {
+        const void* key = pseudo ? static_cast<const void*>(pseudo) : n;
+        if (auto it = text_lines_of.find(key); it != text_lines_of.end()) return it->second;
+        return text_lines_of.emplace(key, text_lines(styles, n, pseudo)).first->second;
+    }
+
     const ComputedStyle* inside_marker(const Node* item) {
         const ComputedStyle& st = style_of(item);
         if (st.display != Display::ListItem || st.list_style == ListStyle::None) return nullptr;
@@ -738,6 +745,7 @@ struct LayoutCtx {
         m->white_space = WhiteSpace::Pre;
         m->has_content = true;
         m->content = list_marker_text(list_ordinal(item), st.list_style) + (st.list_style < ListStyle::Decimal ? " " : "");
+        text_lines_of.emplace(m.get(), TextLines{}); // markers have none
         marker_styles.push_back(std::move(m));
         return marker_styles.back().get();
     }
@@ -1590,8 +1598,7 @@ struct LayoutCtx {
             run.font_family = st.font_family;
             run.font_families = st.font_families;
             run.letter_spacing = st.letter_spacing;
-            run.underline = st.underline;
-            run.line_through = st.line_through;
+            run.lines = lines_of(p.node, p.pseudo);
             run.visible = st.visible;
         };
 
@@ -4794,6 +4801,7 @@ struct LayoutCtx {
             run.font_italic = pst.font_italic;
             run.font_family = pst.font_family;
             run.font_families = pst.font_families;
+            run.lines = lines_of(owner, &pst);
             run.visible = pst.visible;
             pb->inline_runs.push_back(std::move(run));
             ch = lh;
@@ -5474,8 +5482,7 @@ struct LayoutCtx {
                     r.font_italic = tst.font_italic;
                     r.font_family = tst.font_family;
                     r.font_families = tst.font_families;
-                    r.underline = tst.underline;
-                    r.line_through = tst.line_through;
+                    r.lines = lines_of(tnode, nullptr);
                     r.visible = tst.visible;
                     box->inline_runs.push_back(std::move(r));
                     cy += char_h_step;

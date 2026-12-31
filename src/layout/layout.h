@@ -32,8 +32,7 @@ struct InlineRun {
     FontFamily  font_family = FontFamily::Sans;
     std::shared_ptr<const FontFamilyList> font_families;
     float       letter_spacing = 0.0f;
-    bool        underline = false;
-    bool        line_through = false;
+    TextLines   lines;
     bool        visible = true;
 };
 

@@ -2861,6 +2861,9 @@ PropId lookup_prop_id(std::string_view p) {
         if (p == "text-align") return PropId::TextAlign;
         if (p == "text-decoration") return PropId::TextDecoration;
         if (p == "text-decoration-line") return PropId::TextDecorationLine;
+        if (p == "text-decoration-color") return PropId::TextDecorationColor;
+        if (p == "text-decoration-thickness") return PropId::TextDecorationThickness;
+        if (p == "text-underline-offset") return PropId::TextUnderlineOffset;
         if (p == "text-transform") return PropId::TextTransform;
         if (p == "text-wrap" || p == "text-wrap-mode") return PropId::TextWrap;
         if (p == "text-overflow") return PropId::TextOverflow;

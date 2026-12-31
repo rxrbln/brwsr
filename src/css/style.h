@@ -401,6 +401,23 @@ enum class ListStyle : uint8_t {
     Decimal, DecimalLeadingZero, LowerAlpha, UpperAlpha, LowerRoman, UpperRoman, LowerGreek
 };
 
+// The lines that text shows, its own and those of the elements around it
+struct TextLines {
+    static constexpr float kAuto = -1e9f;
+    bool  under = false, through = false;
+    Color under_color, through_color;
+    const Node* under_from = nullptr; // whose text color it is, if none was given
+    const Node* through_from = nullptr;
+    float thickness = kAuto, offset = kAuto; // px
+
+    bool operator==(const TextLines&) const = default;
+    bool any() const { return under || through; }
+    // From the baseline down; CSS leaves the automatic values to the browser
+    float used_thickness(float font_size) const { return std::max(1.0f, std::floor(thickness == kAuto ? font_size * 0.1f : thickness + 0.5f)); }
+    float under_y(float font_size) const { return offset != kAuto ? offset : std::max(1.0f, std::ceil((thickness == kAuto ? font_size * 0.1f : thickness) * 0.5f)); }
+    static float through_y(float ascent, float thick) { return -ascent / 3.0f - thick * 0.5f; }
+};
+
 struct ComputedStyle {
     Display   display = Display::Inline;
     Position  position = Position::Static;
@@ -643,6 +660,10 @@ struct ComputedStyle {
     Length        text_indent = Length::px(0);
     bool          underline = false;
     bool          line_through = false;
+    bool          decoration_color_set = false; // else it is `color`
+    Color         decoration_color;
+    float         decoration_thickness = TextLines::kAuto;
+    float         underline_offset = TextLines::kAuto;
     WhiteSpace    white_space = WhiteSpace::Normal;
     bool          text_ellipsis = false;
     int           line_clamp = 0;
@@ -733,6 +754,9 @@ bool painted_property_text(const ComputedStyle& st, std::string_view prop, float
 bool replace_vars(std::string_view val, const CustomPropMap* props, std::string& out);
 
 using StyleMap = std::unordered_map<const Node*, ComputedStyle>;
+
+// Lines of the text of `node`; `own` instead of the style of the node, for generated content in it
+TextLines text_lines(const StyleMap& styles, const Node* node, const ComputedStyle* own = nullptr);
 
 struct CompiledRuleSet;
 

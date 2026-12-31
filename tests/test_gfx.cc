@@ -794,7 +794,8 @@ void test_half_pixels() {
         c.op = DrawOp::Text;
         c.text = "half";
         c.font_size = 14;
-        c.underline = true;
+        c.lines.under = true;
+        c.lines.under_color = c.color;
         c.rect = {120.5f, 10.0f + static_cast<float>(i) * 17.125f, 40, 17};
         dl.cmds.push_back(c);
     }
@@ -1518,7 +1519,8 @@ void test_gl_same_shapes(Both& t) {
         c.font_size = 15;
         c.rect = {20, 180, 120, 18};
         z.cmds.push_back(c);
-        c.underline = c.line_through = true;
+        c.lines.under = c.lines.through = true;
+        c.lines.under_color = c.lines.through_color = c.color;
         c.rect.x = 160.4f;
         z.cmds.push_back(c);
         DisplayList::pop_transform_into(z.cmds);

@@ -252,11 +252,17 @@ uint64_t hash_draw_cmd(uint64_t h, const DrawCmd& cmd) {
         fnv_mix_float(h, cmd.font_size);
         fnv_mix_u32(h, static_cast<uint32_t>(cmd.font_weight));
         fnv_mix_u32(h, (cmd.font_italic ? 1u : 0u) |
-                       (cmd.underline ? 2u : 0u) |
-                       (cmd.line_through ? 4u : 0u) |
+                       (cmd.lines.under ? 2u : 0u) |
+                       (cmd.lines.through ? 4u : 0u) |
                        (static_cast<uint32_t>(cmd.font_family) << 3));
         fnv_mix_u32(h, cmd.font_families ? cmd.font_families->hash : 0u);
         fnv_mix_float(h, cmd.letter_spacing);
+        if (cmd.lines.any()) {
+            fnv_mix_u32(h, cmd.lines.under_color.to_rgba32());
+            fnv_mix_u32(h, cmd.lines.through_color.to_rgba32());
+            fnv_mix_float(h, cmd.lines.thickness);
+            fnv_mix_float(h, cmd.lines.offset);
+        }
         fnv_mix_u64(h, cmd.text.size());
         if (!cmd.text.empty()) fnv_mix_bytes(h, cmd.text.data(), cmd.text.size());
         break;

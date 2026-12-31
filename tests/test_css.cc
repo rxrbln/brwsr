@@ -1519,7 +1519,7 @@ std::string display_text(const LayoutBox& root) {
     auto dump = [&](const std::vector<DrawCmd>& cmds) {
         for (const DrawCmd& c : cmds) {
             num(static_cast<int>(c.op), c.radius, c.opacity, c.bt, c.br, c.bb, c.bl, static_cast<int>(c.border_style), c.blur, c.shadow_dx, c.shadow_dy,
-                c.shadow_spread, c.shadow_inset, c.font_size, c.font_weight, c.font_italic, c.letter_spacing, c.underline, c.line_through, c.repeat_x, c.repeat_y);
+                c.shadow_spread, c.shadow_inset, c.font_size, c.font_weight, c.font_italic, c.letter_spacing, c.lines.under, c.lines.through, c.repeat_x, c.repeat_y);
             rect(c.rect);
             rect(c.tile);
             radii(c.radii);
@@ -1566,8 +1566,10 @@ std::string painted_text(const LayoutBox& root) {
         for (Color c : {s.color, s.background, s.border_top_color, s.border_left_color, s.outline_color}) color(c);
         for (const InlineRun& r : b.inline_runs) {
             std::snprintf(buf, sizeof buf, "\n  run %u [%g %g %g %g] op%g r%g u%d l%d ", r.node ? r.node->id : 0u, r.rect.x, r.rect.y, r.rect.w, r.rect.h,
-                          r.opacity, r.border_radii.tl, r.underline, r.line_through);
+                          r.opacity, r.border_radii.tl, r.lines.under, r.lines.through);
             out += buf + r.text;
+            color(r.lines.under_color);
+            color(r.lines.through_color);
             color(r.color);
             color(r.background);
         }
@@ -2029,6 +2031,34 @@ void test_floats_in_lines() {
         if (!ok) std::fprintf(stderr, "float %s: %g %g, not %g %g\n", w.id, r.x, r.y, w.x, w.y);
         CHECK(ok);
     }
+}
+
+// The lines of an element go through what is in it, but not into floats and inline-blocks; numbers of the reference engine
+void test_text_lines() {
+    Browser b(800, 600, true);
+    b.load_html(R"(<!doctype html><style>a{color:#f00;text-decoration:underline}s{text-decoration-color:#0f0}#x::before{content:'pre'}span{color:#00f}</style>
+        <a id=x><span id=in>one <b id=deep style="text-decoration:none">two</b></span></a> <a><span id=ib style="display:inline-block">three</span><span style="float:left">four</span></a>
+        <s><i id=th style="text-decoration:underline #123456 3px;text-underline-offset:5px">five</i></s><div style="text-decoration:underline"><p>six</p></div><ul><li style="text-decoration:underline;list-style:inside decimal">seven</ul>)", Url::parse("https://lines.test/"));
+    b.update();
+    std::unordered_map<std::string, TextLines> got;
+    std::vector<const LayoutBox*> work{b.layout_root()};
+    while (!work.empty()) {
+        const LayoutBox* box = work.back();
+        work.pop_back();
+        for (const InlineRun& r : box->inline_runs) got[std::string(trim_view(r.text))] = r.lines;
+        for (const auto& ch : box->children) work.push_back(ch.get());
+    }
+    const Color red = Color::rgb(255, 0, 0);
+    for (const char* t : {"pre", "one", "two"}) CHECK(got[t].under && got[t].under_color == red && !got[t].through);
+    for (const char* t : {"three", "four", "1."}) CHECK(got.count(t) && !got[t].any());
+    CHECK(got["five"].under && got["five"].through && got["five"].under_color == Color::rgb(0x12, 0x34, 0x56) && got["five"].through_color == Color::rgb(0, 255, 0));
+    CHECK(got["five"].thickness == 3.0f && got["five"].offset == 5.0f && got["six"].under && got["seven"].under);
+    const TextLines plain;
+    CHECK(plain.used_thickness(16) == 1.0f && plain.used_thickness(24) == 2.0f && plain.used_thickness(32) == 3.0f);
+    CHECK(plain.under_y(16) == 1.0f && plain.under_y(24) == 2.0f && plain.under_y(32) == 2.0f);
+    std::string out, err;
+    CHECK(b.js_engine().eval("(s=>[s.textDecorationLine,s.textDecorationColor,s.textDecorationThickness,s.textUnderlineOffset].join('|'))(getComputedStyle(document.getElementById('th')))", &out, &err) &&
+          out == "underline|rgb(18, 52, 86)|3px|5px");
 }
 
 // CSS Sizing 3 5.2.2: images whose width depends on the container do not make it wider
@@ -2499,6 +2529,7 @@ void run_css_tests() {
     test_overflow_wrap();
     test_unknown_keywords();
     test_floats_in_lines();
+    test_text_lines();
     test_replaced_gives_way();
     test_sticky();
     test_containing_block();

@@ -760,11 +760,11 @@ void draw_text(Surface& sf, const DrawCmd& cmd, FontEngine& fonts, Rect r, float
         }
     }
 
-    const float line_h = std::max(1.0f, std::round(sf.scale));
-    if (cmd.underline)
-        draw_fill_rect(sf, {r.x, snap_px(baseline + 2.0f * sf.scale), span_w, line_h}, cmd.color, CornerRadii::zero(), cmd.opacity);
-    if (cmd.line_through)
-        draw_fill_rect(sf, {r.x, snap_px(baseline - fm.ascent * 0.35f), span_w, line_h}, cmd.color, CornerRadii::zero(), cmd.opacity);
+    const float thick = cmd.lines.used_thickness(cmd.font_size) * sf.scale, line_h = std::max(1.0f, std::round(thick));
+    if (cmd.lines.under)
+        draw_fill_rect(sf, {r.x, snap_px(baseline + cmd.lines.under_y(cmd.font_size) * sf.scale), span_w, line_h}, cmd.lines.under_color, CornerRadii::zero(), cmd.opacity);
+    if (cmd.lines.through)
+        draw_fill_rect(sf, {r.x, snap_px(baseline + TextLines::through_y(fm.ascent, thick)), span_w, line_h}, cmd.lines.through_color, CornerRadii::zero(), cmd.opacity);
 }
 
 // Applies the per-image colour filters to premultiplied pixels.
