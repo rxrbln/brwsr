@@ -677,6 +677,35 @@ void random_commands(Rng& g, std::vector<DrawCmd>& out, int count, int depth, co
     }
 }
 
+// Page tiles whose textures are updated in part show the same as tiles uploaded completely.
+void test_gl_partial_upload(Both& t) {
+#ifdef BRWSR_HAS_GL
+    DisplayList dl;
+    dl.content_height = 700;
+    dl.generation = 1;
+    for (int i = 0; i < 12; ++i)
+        dl.fill_rect({i * 40.0f, 0, 40, 700}, Color::rgb(static_cast<uint8_t>(i * 20), 90, static_cast<uint8_t>(255 - i * 20)));
+    auto read = [&](TileCache& cache) {
+        t.gl.render_tiled(cache, dl, t.fonts, 0, 0, 1, kGlW, kGlH);
+        std::vector<uint8_t> px(static_cast<size_t>(kGlW) * kGlH * 4u);
+        glReadPixels(0, 0, kGlW, kGlH, GL_RGBA, GL_UNSIGNED_BYTE, px.data());
+        return px;
+    };
+    TileCache kept;
+    const auto first = read(kept);
+    CHECK(!kept.find_tile(0, 1, kGlW)->gl_dirty);
+    dl.fill_rect({33, 21, 7, 9}, Color::black());
+    dl.fill_rect({static_cast<float>(kGlW) - 5.0f, 60, 5, 30}, Color::white());
+    ++dl.generation;
+    const auto part = read(kept);
+    CHECK(!kept.find_tile(0, 2, kGlW)->gl_dirty && kept.find_tile(0, 2, kGlW)->gl_damage.empty());
+    TileCache fresh;
+    CHECK(part == read(fresh) && part != first);
+#else
+    (void)t;
+#endif
+}
+
 // Backdrops close to the border between the first two tiles, with something below them to blur.
 void border_commands(Rng& g, std::vector<DrawCmd>& out) {
     for (int i = 0; i < 9; ++i) {
@@ -817,6 +846,7 @@ void test_damage_size() {
     dl.fill_rect({200, 200, 20, 20}, Color::black());
     DisplayList::pop_transform_into(dl.cmds);
     CHECK(step() < 2500);
+    CHECK(tc.find_tile(0, dl.generation, 800)->gl_dirty); // never uploaded, so the whole tile still has to be
 }
 
 // The blur of an element across the border of two tiles sees the pixels on both sides.
@@ -1351,6 +1381,7 @@ void run_gfx_tests() {
         test_gl_huge_blur(t);
         test_gl_layers(t);
         test_gl_per_corner_radii(t);
+        test_gl_partial_upload(t);
     });
     test_gradient_page();
     test_transforms();

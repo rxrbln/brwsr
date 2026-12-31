@@ -353,9 +353,9 @@ void TileCache::refresh_tile(const DisplayList& dl, int tile_index, int tile_w, 
             return;
         }
         ++_misses;
-        slot.gl_dirty = true;
         for (const PixelRect& r : damage.rects()) {
             const PixelRect local{r.x0, r.y0 - top, r.x1, r.y1 - top};
+            if (!slot.gl_dirty) slot.gl_damage.add(local);
             jobs.push_back({slot_idx, local});
         }
         return;
@@ -368,6 +368,7 @@ void TileCache::refresh_tile(const DisplayList& dl, int tile_index, int tile_w, 
     slot.scale_key = to_scale_key(scale);
     slot.painted = _snapshot;
     slot.gl_dirty = true;
+    slot.gl_damage.clear();
     slot.rgba.resize(static_cast<size_t>(tile_w) * static_cast<size_t>(th) * 4u);
     jobs.push_back({slot_idx, {0, 0, tile_w, th}});
 }

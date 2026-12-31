@@ -39,7 +39,8 @@ struct SurfaceTile {
     uint32_t gl_tex_id = 0;         // optional GL texture ID managed by GlRenderer
     int      gl_tex_w = 0;
     int      gl_tex_h = 0;
-    bool     gl_dirty = true;       // needs GPU texture upload
+    bool     gl_dirty = true;       // the whole texture needs an upload
+    PixelRegion gl_damage;          // parts to upload if it does not
 };
 
 // Continues hash `h` with everything about a command that affects its pixels.

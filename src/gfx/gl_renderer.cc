@@ -2164,7 +2164,18 @@ void GlRenderer::render_tiled(TileCache& cache, const DisplayList& dl, FontEngin
             }
             if (use_gpu) _impl->gpu_accel.invalidate_tex0();
             tile->gl_dirty = false;
+        } else if (!tile->gl_damage.empty()) {
+            glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(tile->gl_tex_id));
+            glPixelStorei(GL_UNPACK_ROW_LENGTH, tile->width);
+            for (const PixelRect& r : tile->gl_damage.rects()) {
+                const size_t at = (static_cast<size_t>(r.y0) * static_cast<size_t>(tile->width) + static_cast<size_t>(r.x0)) * 4u;
+                glTexSubImage2D(GL_TEXTURE_2D, 0, r.x0, r.y0, r.x1 - r.x0, r.y1 - r.y0,
+                                GL_RGBA, GL_UNSIGNED_BYTE, tile->rgba.data() + at);
+            }
+            glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+            if (use_gpu) _impl->gpu_accel.invalidate_tex0();
         }
+        tile->gl_damage.clear();
 
         if (use_gpu) {
             _impl->gpu_accel.draw_textured_quad(tile->gl_tex_id, {tx0, ty, tw, th},
