@@ -36,6 +36,12 @@ namespace {
 
 #define CHECK(cond) record_test_result((cond), __FILE__, __LINE__, #cond)
 
+double thread_cpu_ms() {
+    timespec t{};
+    clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t);
+    return static_cast<double>(t.tv_sec) * 1e3 + static_cast<double>(t.tv_nsec) / 1e6;
+}
+
 struct Page {
     std::unique_ptr<brwsr::Document> doc;
     brwsr::JsEngine js;
@@ -184,10 +190,19 @@ void test_event_dispatch() {
                    "false,false,true,X,Y,false,"));
     CHECK(p.expect("(() => { let r = ''; s.addEventListener('again', e => { try { s.dispatchEvent(e); } catch (x) { r += x.name; } });"
                    "const e = new Event('again'); s.dispatchEvent(e); s.dispatchEvent(e); return r; })()", "InvalidStateErrorInvalidStateError"));
-    // Compiled once; another process may take the CPU during a round, so one of five has to be fast
-    CHECK(p.expect("(() => { s.setAttribute('ondblclick', 'window.zz=1;' + 'if(window.nope){f(1,2,\"abc\");g({a:1,b:[1,2,3]});}'.repeat(40));"
-                   "const run = n => { const t = performance.now(); for (let i = 0; i < n; i++) s.dispatchEvent(new Event('dblclick')); return performance.now() - t; };"
-                   "const first = run(1); return [1, 2, 3, 4, 5].some(() => run(200) < first * 100); })()", "true"));
+    // Compiled once: 200 events with one source take much less CPU time than with a new source for each
+    const auto events_ms = [&](bool new_source) {
+        const std::string code = std::string("for (let i = 0; i < 200; i++) { s.setAttribute('ondblclick', 'window.zz=' + ") + (new_source ? "Math.random()" : "1") +
+                                 " + ';' + 'if(window.nope){f(1,2,\"abc\");g({a:1,b:[1,2,3]});}'.repeat(40)); s.dispatchEvent(new Event('dblclick')); }";
+        double best = 1e9;
+        for (int i = 0; i < 3; ++i) {
+            const double t0 = thread_cpu_ms();
+            p.eval(code.c_str());
+            best = std::min(best, thread_cpu_ms() - t0);
+        }
+        return best;
+    };
+    CHECK(events_ms(false) * 3 < events_ms(true));
 }
 
 void test_dom_writes() {
