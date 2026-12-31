@@ -5402,9 +5402,22 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
             }
             s.overflow = (s.overflow_x != Overflow::Visible) ? s.overflow_x : s.overflow_y;
         };
+        // CSS Sizing 4: a height and the ratio give the width; layout does it for heights that depend on something else
+        auto finalize_ratio = [&](ComputedStyle& s) {
+            const auto fixed = [](const Length& l) {
+                return !l.is_auto() && !l.is_intrinsic() && l.unit != Length::Unit::Percent && l.calc_pct == 0.0f && !l.math;
+            };
+            if (s.aspect_ratio <= 0.0f || !s.width.is_auto() || !fixed(s.height)) return;
+            const auto px = [&](const Length& l) { return l.resolve(0.0f, s.font_size, root_font, vw, vh); };
+            float h = px(s.height);
+            if (fixed(s.max_height)) h = std::min(h, px(s.max_height));
+            if (fixed(s.min_height)) h = std::max(h, px(s.min_height));
+            s.width = Length::px(h * s.aspect_ratio);
+        };
         finalize_overflow(st);
         finalize_line_height(st);
         finalize_font_list(st, env);
+        if (const std::string& t = node->tag; t != "img" && t != "video" && t != "canvas" && t != "iframe" && t != "svg" && t != "input") finalize_ratio(st);
         if (st.display != Display::None && !sprites) {
             if (rule_index.has_counters || !st.counter_reset.empty() || !st.counter_increment.empty())
                 apply_counters(st, counters, parent_saves);
@@ -5457,6 +5470,7 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
                 finalize_overflow(*ps);
                 finalize_line_height(*ps);
                 finalize_font_list(*ps, env);
+                finalize_ratio(*ps);
                 if (ps->display == Display::None) return nullptr;
                 if (rule_index.has_counters || !ps->counter_reset.empty() || !ps->counter_increment.empty()) {
                     std::vector<CounterSave> pseudo_saves;

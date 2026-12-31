@@ -3087,7 +3087,14 @@ struct LayoutCtx {
                     fi.max_w = len(cst.max_width, content_w, cst.font_size);
                     if (cst.box_sizing == BoxSizing::ContentBox) fi.max_w += hpb;
                 }
-                float by_ratio = -1.0f; // width of a stretched image from its height
+                float by_ratio = -1.0f, ratio_w = -1.0f; // width of a stretched image from its height, and of a box with aspect-ratio
+                if (cst.aspect_ratio > 0.0f && cst.width.is_auto() && !replaced(n)) {
+                    const float vpb = cst.box_sizing == BoxSizing::BorderBox ? 0.0f : std::max(0.0f, len(cst.padding.top, content_w, cst.font_size)) +
+                                      std::max(0.0f, len(cst.padding.bottom, content_w, cst.font_size)) + cst.border_top + cst.border_bottom;
+                    const float h = content_h > 0.0f && has_definite_h(cst.height, content_h) ? len(cst.height, content_h, cst.font_size)
+                                  : st.flex_wrap == FlexWrap::NoWrap ? stretched_h(cst) - vpb : -1.0f;
+                    if (h >= 0.0f) ratio_w = h * cst.aspect_ratio + (cst.box_sizing == BoxSizing::BorderBox ? 0.0f : hpb);
+                }
                 if (n->tag == "img" && st.flex_wrap == FlexWrap::NoWrap) {
                     const float h = stretched_h(cst);
                     if (auto img = h >= 0.0f ? find_img_for(n) : nullptr; img && img->width > 0 && img->height > 0) {
@@ -3140,7 +3147,7 @@ struct LayoutCtx {
                 } else if (cst.width.unit == Length::Unit::MinContent) {
                     fi.basis = compute_min_content_width(n, content_w);
                 } else {
-                    fi.basis = by_ratio >= 0.0f ? by_ratio : compute_intrinsic_width(n, content_w, 0, unc_basis);
+                    fi.basis = by_ratio >= 0.0f ? by_ratio : ratio_w >= 0.0f ? ratio_w : compute_intrinsic_width(n, content_w, 0, unc_basis);
                 }
                 fi.basis = std::max(0.0f, fi.basis);
                 fi.hypo = std::clamp(fi.basis, fi.min_w, fi.max_w);
@@ -5011,6 +5018,11 @@ struct LayoutCtx {
         } else if (!st.width.is_auto()) {
             float w = len(st.width, containing_w, st.font_size);
             border_w = (st.box_sizing == BoxSizing::BorderBox) ? w : (w + horiz_pb);
+        } else if (const bool pinned = forced_border_h >= 0.0f && (st.position == Position::Absolute || st.position == Position::Fixed);
+                   st.aspect_ratio > 0.0f && !is_replaced && (pinned || has_definite_h(st.height, containing_h))) {
+            const bool whole = st.box_sizing == BoxSizing::BorderBox; // the ratio is that of the box which height is for
+            const float h = pinned ? forced_border_h - (whole ? 0.0f : vert_pb) : len(st.height, containing_h, st.font_size);
+            border_w = std::max(0.0f, h) * st.aspect_ratio + (whole ? 0.0f : horiz_pb);
         } else if (is_replaced) {
             // CSS 2.1 §10.3.4 / CSS Images L3 §5.3: replaced elements with `width: auto`
             // use intrinsic width (or height * aspect ratio), while viewBox-only <svg>
@@ -5949,7 +5961,8 @@ struct LayoutCtx {
         box->flow_h = natural_h;
         // CSS Box Sizing L4 §6: aspect-ratio applies to all formatting contexts (Block, Flex, Grid, Table)
         if (st.aspect_ratio > 0.0f && content_w > 0.0f && !has_definite_h(st.height, containing_h)) {
-            box->content_box.h = std::max(box->content_box.h, content_w / st.aspect_ratio);
+            const float h = st.box_sizing == BoxSizing::BorderBox ? box->border_box.w / st.aspect_ratio - vert_pb : content_w / st.aspect_ratio;
+            box->content_box.h = std::max(box->content_box.h, h);
         }
 
         if (forced_border_h >= 0.0f) {

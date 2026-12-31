@@ -3107,6 +3107,39 @@ void test_offsets() {
     for (const char* w : want) if (r.find(w) == std::string::npos) return void(std::fprintf(stderr, "%s\nnot in %s\n", w, r.c_str()));
 }
 
+// Values of the reference engine
+void test_width_by_ratio() {
+    Browser b(1280, 800, true);
+    b.load_html(R"_(<!DOCTYPE html><style>body{margin:0;width:600px}div{margin-bottom:4px}.r{aspect-ratio:2/1;height:24px;background:red}</style>
+        <div id=b1 class=r></div>
+        <div id=b2 class=r style="padding:5px;box-sizing:border-box"></div>
+        <div id=b3 class=r style="padding:5px"></div>
+        <div><span id=ib class=r style="display:inline-block"></span><span id=ib2 class=r style="display:inline-block;padding:3px;border:1px solid">x</span></div>
+        <div id=fl style="float:left" class=r></div><div style="clear:both"></div>
+        <div style="display:flex"><a id=fa style="display:flex"><span id=f1 class=r></span></a><span id=f2 class=r></span><span id=f3 style="aspect-ratio:3;height:auto;width:30px"></span></div>
+        <div style="display:flex;height:40px"><span id=f4 style="aspect-ratio:2"></span><span id=f5 style="aspect-ratio:2;height:50%"></span><span id=f6 class=r style="flex:1"></span></div>
+        <div style="display:grid;grid-template-columns:200px 200px"><span id=g1 class=r></span><span id=g2 class=r style="justify-self:start"></span></div>
+        <div style="display:grid;grid-template-columns:auto auto;justify-content:start"><span id=g3 class=r></span><span id=g4>xx</span></div>
+        <div style="position:relative;height:50px"><i id=p1 class=r style="position:absolute;left:10px"></i><i id=p2 style="position:absolute;left:100px;top:5px;bottom:5px;aspect-ratio:2"></i></div>
+        <div id=m1 class=r style="max-width:30px"></div>
+        <div id=m2 class=r style="min-width:80px"></div>
+        <div id=m3 style="aspect-ratio:2;height:50px;max-height:20px"></div>
+        <div style="width:max-content"><div id=w1 class=r></div></div>
+        <div id=w2 style="aspect-ratio:2;height:20px"><div style="width:90px;height:4px"></div></div>
+        <div style="height:60px"><div id=w3 style="aspect-ratio:2;height:50%"></div></div>)_", Url::parse("https://ratio.test/"));
+    b.update();
+    const struct { const char* id; float w, h; } want[] = {
+        {"b1", 48, 24}, {"b2", 48, 24}, {"b3", 58, 34}, {"fl", 48, 24}, {"f1", 48, 24}, {"f2", 48, 24}, {"f3", 30, 24},
+        {"f4", 80, 40}, {"f5", 40, 20}, {"f6", 480, 24}, {"g1", 48, 24}, {"g2", 48, 24}, {"g3", 48, 24}, {"p1", 48, 24}, {"p2", 80, 40},
+        {"m1", 30, 24}, {"m2", 80, 24}, {"m3", 40, 20}, {"w1", 48, 24}, {"w3", 60, 30}};
+    for (const auto& w : want) {
+        const LayoutBox* box = b.layout_root()->find_box(b.document()->get_element_by_id(w.id));
+        const Rect r = box ? box->border_box : Rect{};
+        CHECK(std::fabs(r.w - w.w) < 0.6f && std::fabs(r.h - w.h) < 0.6f);
+        if (std::fabs(r.w - w.w) >= 0.6f || std::fabs(r.h - w.h) >= 0.6f) std::fprintf(stderr, "%s: %g %g, not %g %g\n", w.id, r.w, r.h, w.w, w.h);
+    }
+}
+
 // Media queries of a frame follow its size
 void test_frame_media_queries() {
     Browser b(1600, 700, true);
@@ -3207,6 +3240,7 @@ void run_css_tests() {
     test_hover_events();
     test_repaint_without_layout();
     test_frame_media_queries();
+    test_width_by_ratio();
     test_scroll_positions();
     test_scroll_events();
     test_scroll_styles();
