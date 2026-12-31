@@ -467,6 +467,7 @@ struct MediaEnv {
     float vh = 800.0f;
     float dpr = 1.0f;
     bool  coarse_pointer = false; // smartphones & tablets (pointer: coarse, hover: none)
+    uint32_t frame = 0;           // the <iframe> of the document, 0 for the page
 };
 
 bool eval_media_query(std::string_view mq, const MediaEnv& env);

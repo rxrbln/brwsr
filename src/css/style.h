@@ -82,10 +82,11 @@ struct FontFamilyList {
     bool generic = false;           // a generic family follows them
     uint32_t hash = 0;              // non-zero FNV-1a hash of `names`
     bool ligatures = true;          // off for spaced letters, so that each keeps its place
+    uint32_t scope = 0;             // the <iframe> whose @font-face rules count, 0 for the page
 
     bool empty() const noexcept { return names.empty(); }
     bool operator==(const FontFamilyList& o) const noexcept {
-        return hash == o.hash && ligatures == o.ligatures && names == o.names;
+        return hash == o.hash && ligatures == o.ligatures && scope == o.scope && names == o.names;
     }
     bool operator!=(const FontFamilyList& o) const noexcept { return !(*this == o); }
 };

@@ -83,6 +83,7 @@ struct PrewarmGlyphReq {
 // A CSS @font-face rule
 struct FontFaceDecl {
     std::string family; // normalized
+    uint32_t scope = 0; // the <iframe> that declares it, 0 for the page
     float weight_min = 400.0f, weight_max = 400.0f;
     float stretch_min = 100.0f, stretch_max = 100.0f; // percent
     bool italic = false, upright = true;

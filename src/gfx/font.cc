@@ -1047,6 +1047,13 @@ struct FontEngine::Impl {
         return names[std::clamp(static_cast<int>(fam), 0, 2)];
     }
 
+    // Families of frames have the number of the frame behind their name
+    static std::string family_key(const std::string& name, uint32_t scope) { return scope ? name + '\x01' + std::to_string(scope) : name; }
+    const WebFamily* web_family(const std::string& name, const FontFamilyList* families) const {
+        const auto it = web_families.find(families && families->scope ? family_key(name, families->scope) : name);
+        return it == web_families.end() ? nullptr : &it->second;
+    }
+
     uint64_t compute_stack_sig_locked(FontFamily fam, const FontFamilyList* families) const {
         if (web_families.empty() && !families) return 0;
         uint64_t sig = 0;
@@ -1061,12 +1068,12 @@ struct FontEngine::Impl {
         auto mix_family = [&](const WebFamily& f) { mix_tag(static_cast<uint64_t>(f.id) << 32 | f.version); };
         if (families) {
             for (const auto& name : families->names) {
-                if (auto it = web_families.find(name); it != web_families.end()) mix_family(it->second);
+                if (const WebFamily* web = web_family(name, families)) mix_family(*web);
                 else if (auto f = installed.find(name); f != installed.end()) mix_tag(reinterpret_cast<uintptr_t>(f->second.front()) | 1ull << 63);
             }
         }
         // An @font-face may replace a generic family
-        if (auto it = web_families.find(generic_name(fam)); it != web_families.end()) mix_family(it->second);
+        if (const WebFamily* web = web_family(generic_name(fam), families)) mix_family(*web);
         if (sig && joins(families) && !(sig ^= 0x5851F42D4C957F2Dull)) sig = 1;
         return sig;
     }
@@ -1212,11 +1219,11 @@ struct FontEngine::Impl {
             }
         }
         auto try_family = [&](const std::string& name) {
-            const auto it = web_families.find(name);
-            if (it == web_families.end()) return false;
-            const WebFace* style = match_style(it->second, weight, italic);
+            const WebFamily* web = web_family(name, families);
+            if (!web) return false;
+            const WebFace* style = match_style(*web, weight, italic);
             // The last rule wins where ranges overlap
-            for (auto f = it->second.faces.rbegin(); f != it->second.faces.rend(); ++f) {
+            for (auto f = web->faces.rbegin(); f != web->faces.rend(); ++f) {
                 WebFace& face = **f;
                 if (face.state == WebFace::State::Failed || !face.same_style(*style) || !face.in_range(cp)) continue;
                 if (!face.font) {
@@ -1238,7 +1245,7 @@ struct FontEngine::Impl {
         if (families) {
             for (const auto& name : families->names) {
                 if (try_family(name)) return out;
-                WebFace* face = web_families.count(name) ? nullptr : installed_locked(name, weight, italic);
+                WebFace* face = web_family(name, families) ? nullptr : installed_locked(name, weight, italic);
                 if (!face) continue;
                 if (const uint32_t gid = face->font->file->glyph_index(cp)) {
                     out.face = &face->instance(weight, italic, px);
@@ -1274,17 +1281,17 @@ struct FontEngine::Impl {
     // The first available font gives the height of a line.
     const FaceRef& primary_face_locked(FontFamily fam, const FontFamilyList* families, int weight, bool italic, int px) {
         auto of_family = [&](const std::string& name) -> const FaceRef* {
-            const auto it = web_families.find(name);
-            if (it == web_families.end()) return nullptr;
-            const WebFace* style = match_style(it->second, weight, italic);
-            for (auto f = it->second.faces.rbegin(); f != it->second.faces.rend(); ++f)
+            const WebFamily* web = web_family(name, families);
+            if (!web) return nullptr;
+            const WebFace* style = match_style(*web, weight, italic);
+            for (auto f = web->faces.rbegin(); f != web->faces.rend(); ++f)
                 if ((*f)->font && (*f)->same_style(*style) && (*f)->in_range(' ')) return &(*f)->instance(weight, italic, px);
             return nullptr;
         };
         if (families) {
             for (const auto& name : families->names) {
                 if (const FaceRef* f = of_family(name)) return *f;
-                WebFace* face = web_families.count(name) ? nullptr : installed_locked(name, weight, italic);
+                WebFace* face = web_family(name, families) ? nullptr : installed_locked(name, weight, italic);
                 if (face) return face->instance(weight, italic, px);
             }
         }
@@ -2023,7 +2030,7 @@ bool FontEngine::declare_fonts(std::vector<FontFaceDecl> decls) {
         auto face = std::make_shared<WebFace>();
         face->decl = d;
         face->declared = true;
-        auto& fam = _impl->web_families[d.family];
+        auto& fam = _impl->web_families[Impl::family_key(d.family, d.scope)];
         if (!fam.id) fam.id = _impl->next_family_id++;
         else ++fam.version;
         fam.faces.push_back(face);
@@ -2097,7 +2104,7 @@ bool FontEngine::load_font_memory(std::string_view family_name, const uint8_t* d
 #ifndef BRWSR_KRNL
     std::unique_lock<std::shared_mutex> lk(_impl->mu);
 #endif
-    auto& fam = _impl->web_families[face->decl.family];
+    auto& fam = _impl->web_families[Impl::family_key(face->decl.family, face->decl.scope)];
     if (!fam.id) fam.id = _impl->next_family_id++;
     // A second one of the same style replaces the first
     const auto same = std::find_if(fam.faces.begin(), fam.faces.end(), [&](const auto& f) { return !f->declared && f->same_style(*face); });

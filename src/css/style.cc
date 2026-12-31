@@ -2054,11 +2054,12 @@ bool set_line_height(ComputedStyle& st, std::string_view val, float font_px, flo
 }
 
 // CSS Text 3 §8.2: no common ligatures between spaced letters
-void finalize_ligatures(ComputedStyle& s) {
+void finalize_font_list(ComputedStyle& s, const MediaEnv& env) {
     const bool on = s.no_ligatures == 0 && s.letter_spacing == 0.0f;
-    if (!s.font_families || s.font_families->ligatures == on) return;
+    if (!s.font_families || (s.font_families->ligatures == on && s.font_families->scope == env.frame)) return;
     auto list = std::make_shared<FontFamilyList>(*s.font_families);
     list->ligatures = on;
+    list->scope = env.frame;
     s.font_families = std::move(list);
 }
 
@@ -5232,7 +5233,7 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
         };
         finalize_overflow(st);
         finalize_line_height(st);
-        finalize_ligatures(st);
+        finalize_font_list(st, env);
         if (st.display != Display::None && !sprites) {
             if (rule_index.has_counters || !st.counter_reset.empty() || !st.counter_increment.empty())
                 apply_counters(st, counters, parent_saves);
@@ -5282,7 +5283,7 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
                 }
                 finalize_overflow(*ps);
                 finalize_line_height(*ps);
-                finalize_ligatures(*ps);
+                finalize_font_list(*ps, env);
                 if (ps->display == Display::None) return nullptr;
                 if (rule_index.has_counters || !ps->counter_reset.empty() || !ps->counter_increment.empty()) {
                     std::vector<CounterSave> pseudo_saves;

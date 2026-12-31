@@ -385,8 +385,8 @@ private:
     void render_dirty_iframes();
     size_t run_iframe_scripts(uint32_t iframe_nid, int64_t deadline_ms, bool allow_remote);
     void flush_iframe_layout_if_dirty(Node* target_node);
-    // A document that shows images: the page, or that of a frame
-    struct ImageScope {
+    // A document that shows images and has fonts: the page, or that of a frame
+    struct ResourceScope {
         Document* doc = nullptr;
         StyleMap* styles = nullptr;
         ImageCache* images = nullptr;
@@ -397,12 +397,13 @@ private:
         MediaEnv env;
         bool page_csp = true;
     };
-    ImageScope image_scope(uint32_t frame);
-    ImageScope image_scope(const Node* node);
-    std::vector<ImageScope> image_scopes();
-    bool image_request(const ImageScope& scope, std::string_view raw, const Node* img, bool mask, HttpRequest& req);
-    void attach_images(const ImageScope& scope);
-    void collect_images(const ImageScope& scope);
+    ResourceScope resource_scope(uint32_t frame);
+    ResourceScope resource_scope(const Node* node);
+    std::vector<ResourceScope> resource_scopes();
+    bool scoped_request(const ResourceScope& scope, Url url, RequestDestination dest, RequestMode mode, HttpRequest& req);
+    bool image_request(const ResourceScope& scope, std::string_view raw, const Node* img, bool mask, HttpRequest& req);
+    void attach_images(const ResourceScope& scope);
+    void collect_images(const ResourceScope& scope);
     void collect_visible_images();
     bool wants_update() const;
     void trim_images();
@@ -764,6 +765,7 @@ private:
     std::unordered_set<std::string> _failed_sheet_urls;
     std::unordered_set<std::string> _prefetched_modulepreload_urls;
     std::unordered_set<std::string> _attempted_image_keys;
+    std::unordered_map<std::string, uint32_t> _font_scopes; // the <iframe> that declares a font first, 0 for the page
     std::unordered_set<std::string> _failed_image_urls;
     std::unordered_set<std::string> _failed_iframe_keys;
     // URL of the document that causes a request: 0 = the page, else the root node id of a frame's document.

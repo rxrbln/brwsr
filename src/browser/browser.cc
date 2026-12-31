@@ -586,7 +586,7 @@ void Browser::trim_images() {
     const size_t budget = active_memory_profile().image_cache_bytes;
     if (Image::droppable_bytes.load(std::memory_order_relaxed) <= budget) return;
     std::vector<std::pair<uint32_t, Image*>> old;
-    for (const ImageScope& scope : image_scopes()) for (const auto& [url, img] : *scope.images) {
+    for (const ResourceScope& scope : resource_scopes()) for (const auto& [url, img] : *scope.images) {
         if (!img) continue;
         const uint32_t age = now - img->last_paint.load(std::memory_order_relaxed);
         if (age > 2u) old.emplace_back(age, img.get());
@@ -2243,7 +2243,7 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
         std::string_view trimmed = trim_view(raw_url);
         if (trimmed.empty()) return false;
         std::string key(trimmed);
-        const ImageScope scope = image_scope(img_node);
+        const ResourceScope scope = resource_scope(img_node);
         ImageCache& images = *scope.images;
         auto it = images.find(key);
         if (it != images.end() && it->second && it->second->has_content()) {
@@ -3334,57 +3334,61 @@ bool Browser::sync_stylesheets() {
     return true;
 }
 
-Browser::ImageScope Browser::image_scope(uint32_t frame) {
+Browser::ResourceScope Browser::resource_scope(uint32_t frame) {
     if (!frame) return {_doc.get(), &_styles, &_images, &_attempted_image_keys, 0, 0, base_url(), media_env(), true};
     const auto it = _iframes.find(frame);
     if (it == _iframes.end() || !it->second.doc_keepalive || !it->second.doc_keepalive->root) return {};
     IframeState& st = it->second;
     const uint32_t client = _js.responsible_document_id(*st.doc_keepalive);
     return {st.doc_keepalive.get(), &st.styles, &st.images, &st.attempted_images, frame, client, st.base_url,
-            {static_cast<float>(st.width), static_cast<float>(st.height), _dpr, is_touch_device()}, st.page_csp};
+            {static_cast<float>(st.width), static_cast<float>(st.height), _dpr, is_touch_device(), frame}, st.page_csp};
 }
 
 // Of the document that the node belongs to
-Browser::ImageScope Browser::image_scope(const Node* node) {
+Browser::ResourceScope Browser::resource_scope(const Node* node) {
     if (node && _doc && node->owner_doc != _doc.get())
-        for (const auto& [id, st] : _iframes) if (st.doc_keepalive && st.doc_keepalive.get() == node->owner_doc) return image_scope(id);
-    return image_scope(0u);
+        for (const auto& [id, st] : _iframes) if (st.doc_keepalive && st.doc_keepalive.get() == node->owner_doc) return resource_scope(id);
+    return resource_scope(0u);
 }
 
-std::vector<Browser::ImageScope> Browser::image_scopes() {
-    std::vector<ImageScope> out;
+std::vector<Browser::ResourceScope> Browser::resource_scopes() {
+    std::vector<ResourceScope> out;
     if (!_doc || !_doc->root) return out;
-    out.push_back(image_scope(0u));
-    for (const auto& [id, st] : _iframes) if (ImageScope scope = image_scope(id); scope.doc) out.push_back(std::move(scope));
+    out.push_back(resource_scope(0u));
+    for (const auto& [id, st] : _iframes) if (ResourceScope scope = resource_scope(id); scope.doc) out.push_back(std::move(scope));
     return out;
 }
 
-// The request for an image, false if the document may not load it
-bool Browser::image_request(const ImageScope& scope, std::string_view raw, const Node* img, bool mask, HttpRequest& req) {
+// The request of a document for an image or font, false if it may not load it
+bool Browser::scoped_request(const ResourceScope& scope, Url url, RequestDestination dest, RequestMode mode, HttpRequest& req) {
     const Url& client = scope.frame ? client_url(scope.client) : _current_url;
-    Url url = Url::resolve(scope.base, raw);
+    const char* directive = csp_directive(dest);
     if (scope.page_csp && _csp.upgrade_insecure_requests() && url.valid && url.scheme == "http") {
         url.scheme = "https";
         if (url.port == 80) url.port = 0;
     }
     if (!is_url_allowed_from(client, url) || !is_pna_allowed(client, url) || is_tracker_host(url.host)) return false;
-    if (scope.page_csp && _csp.active() && !_csp.allows("img-src", url.str(), _current_url.origin())) {
-        log_console("[security] Blocked image by CSP img-src: " + url.str());
+    if (scope.page_csp && _csp.active() && !_csp.allows(directive, url.str(), _current_url.origin())) {
+        log_console(std::string("[security] Blocked by CSP ") + directive + ": " + url.str().substr(0, 200));
         return false;
     }
-    req = scope.frame ? page_request(url, RequestDestination::Image, RequestMode::NoCors, client, client_referrer_policy(scope.client))
-                      : page_request(url, RequestDestination::Image);
+    req = scope.frame ? page_request(url, dest, mode, client, client_referrer_policy(scope.client)) : page_request(url, dest, mode);
     if (scope.frame && scope.page_csp && _csp.active()) { // also for redirects
         if (!_shared_csp) _shared_csp = std::make_shared<const CspPolicy>(_csp);
-        req.policy.csp = {_shared_csp, "img-src", _current_url.origin(), {}, true};
+        req.policy.csp = {_shared_csp, directive, _current_url.origin(), {}, true};
     }
+    return true;
+}
+
+bool Browser::image_request(const ResourceScope& scope, std::string_view raw, const Node* img, bool mask, HttpRequest& req) {
+    if (!scoped_request(scope, Url::resolve(scope.base, raw), RequestDestination::Image, RequestMode::NoCors, req)) return false;
     if (img) apply_crossorigin(req.policy, img->has_attr("crossorigin"), img->attr("crossorigin"));
     else if (mask) apply_crossorigin(req.policy, true, "");
     return true;
 }
 
 // Gives decoded images to the <img> nodes, for layout and drawImage()
-void Browser::attach_images(const ImageScope& scope) {
+void Browser::attach_images(const ResourceScope& scope) {
     walk_nodes(scope.doc->root.get(), true, [&](Node* node) {
         if (!node->is_element() || node->tag != "img") return true;
         for (const char* name : {"data-resolved-src", "src", "data-src"}) {
@@ -3398,10 +3402,10 @@ void Browser::attach_images(const ImageScope& scope) {
 }
 
 void Browser::collect_visible_images() {
-    if (_doc && _doc->root) collect_images(image_scope(0u));
+    if (_doc && _doc->root) collect_images(resource_scope(0u));
 }
 
-void Browser::collect_images(const ImageScope& scope) {
+void Browser::collect_images(const ResourceScope& scope) {
     ImageCache& images = *scope.images;
     std::unordered_set<std::string>& attempted = *scope.attempted;
     const MediaEnv menv = scope.env;
@@ -3890,6 +3894,7 @@ bool Browser::drain_async_fetches() {
     };
     if (font_jobs.size() > 1) global_thread_pool().parallel_for(font_jobs.size(), prepare, 4);
     else if (!font_jobs.empty()) prepare(0);
+    if (!font_jobs.empty()) for (auto& [id, st] : _iframes) if (st.doc_keepalive) st.doc_keepalive->dirty_layout = true;
     for (auto& fj : font_jobs) {
         if (!fj.prepared) log_console("[fonts] Not loaded: " + fj.url.substr(0, 200));
         any_font_loaded |= fj.prepared != nullptr;
@@ -3913,7 +3918,7 @@ bool Browser::drain_async_fetches() {
     std::unordered_set<std::string> new_img_keys;
     std::unordered_set<uint32_t> new_in_frames;
     for (auto& j : jobs) {
-        const ImageScope scope = image_scope(j.frame);
+        const ResourceScope scope = resource_scope(j.frame);
         if (!scope.doc) continue; // the frame is gone
         if (j.decoded && j.frame) {
             if (j.decoded->is_animated()) _has_animated_images = true;
@@ -3946,7 +3951,7 @@ bool Browser::drain_async_fetches() {
         _js.notify_image_loaded(fj.node_id, fj.raw_key, nullptr, false);
     }
     for (const uint32_t frame : new_in_frames) {
-        const ImageScope scope = image_scope(frame);
+        const ResourceScope scope = resource_scope(frame);
         if (!scope.doc || !_doc) continue;
         attach_images(scope);
         scope.doc->dirty_layout = _doc->dirty_paint = true;
@@ -5405,7 +5410,7 @@ bool Browser::tick_css_transitions(float dt_sec) {
 void Browser::finish_initial_load() {
     _initial_load_done = true;
     if (!std::exchange(_images_left_out, false)) return;
-    for (const ImageScope& scope : image_scopes()) scope.doc->resources_dirty = true;
+    for (const ResourceScope& scope : resource_scopes()) scope.doc->resources_dirty = true;
 }
 
 void Browser::update() {
@@ -5422,7 +5427,7 @@ bool Browser::fire_image_events() {
     for (const auto& [id, fetch] : _pending_async_images) pending.emplace(fetch.frame, fetch.raw_key);
     struct Event { NodeRef node; std::shared_ptr<Image> image; };
     std::vector<Event> events;
-    for (const ImageScope& scope : image_scopes()) {
+    for (const ResourceScope& scope : resource_scopes()) {
         walk_nodes(scope.doc->root.get(), true, [&](Node* node) {
             if (!node->is_element() || node->tag != "img") return true;
             std::string_view url = node->attr("data-resolved-src");
@@ -5791,32 +5796,40 @@ void Browser::paint_chrome(std::vector<DrawCmd>& dst) {
 
 void Browser::declare_web_fonts() {
     std::vector<FontFaceDecl> decls;
-    for (const auto& sheet : _author_sheets) {
-        const Url sbase = sheet.base_url.empty() ? base_url() : Url::parse(sheet.base_url);
-        const Url& font_base = sbase.valid ? sbase : base_url();
-        for (const auto& ff : sheet.font_faces) {
-            FontFaceDecl d;
-            for (const auto& src : ff.srcs) {
-                Url u = Url::resolve(font_base, src);
-                if (_csp.upgrade_insecure_requests() && u.valid && u.scheme == "http") {
-                    u.scheme = "https";
-                    if (u.port == 80) u.port = 0;
+    _font_scopes.clear();
+    auto declare = [&](const std::vector<Stylesheet>& sheets, const Url& doc_base, bool page_csp, uint32_t frame) {
+        for (const auto& sheet : sheets) {
+            const Url sbase = sheet.base_url.empty() ? doc_base : Url::parse(sheet.base_url);
+            const Url& font_base = sbase.valid ? sbase : doc_base;
+            for (const auto& ff : sheet.font_faces) {
+                FontFaceDecl d;
+                for (const auto& src : ff.srcs) {
+                    Url u = Url::resolve(font_base, src);
+                    if (page_csp && _csp.upgrade_insecure_requests() && u.valid && u.scheme == "http") {
+                        u.scheme = "https";
+                        if (u.port == 80) u.port = 0;
+                    }
+                    if (u.valid) d.urls.push_back(u.str());
                 }
-                if (u.valid) d.urls.push_back(u.str());
+                if (ff.family.empty() || d.urls.empty()) continue;
+                for (const std::string& url : d.urls) _font_scopes.emplace(url, frame);
+                d.family = ff.family;
+                d.scope = frame;
+                d.weight_min = ff.weight_min;
+                d.weight_max = ff.weight_max;
+                d.stretch_min = ff.stretch_min;
+                d.stretch_max = ff.stretch_max;
+                d.italic = ff.italic;
+                d.upright = ff.upright;
+                d.ranges = ff.ranges;
+                decls.push_back(std::move(d));
             }
-            if (ff.family.empty() || d.urls.empty()) continue;
-            d.family = ff.family;
-            d.weight_min = ff.weight_min;
-            d.weight_max = ff.weight_max;
-            d.stretch_min = ff.stretch_min;
-            d.stretch_max = ff.stretch_max;
-            d.italic = ff.italic;
-            d.upright = ff.upright;
-            d.ranges = ff.ranges;
-            decls.push_back(std::move(d));
         }
-    }
-    if (_fonts.declare_fonts(std::move(decls))) _doc->dirty_layout = true;
+    };
+    declare(_author_sheets, base_url(), true, 0);
+    for (const auto& [id, st] : _iframes) declare(st.sheets, st.base_url.valid ? st.base_url : st.url, st.page_csp, id);
+    if (!_fonts.declare_fonts(std::move(decls))) return;
+    for (const ResourceScope& scope : resource_scopes()) scope.doc->dirty_layout = true;
 }
 
 bool Browser::load_wanted_fonts() {
@@ -5825,15 +5838,15 @@ bool Browser::load_wanted_fonts() {
     std::vector<HttpRequest> reqs;
     while (_fonts.wants_fonts()) { // a refused one is replaced by the next of its rule
         for (std::string& key : _fonts.take_wanted_fonts()) {
-            const Url u = Url::parse(key);
-            if (_csp.active() && !_csp.allows("font-src", key, _current_url.origin())) {
-                log_console("[security] Blocked web font by CSP font-src: " + key.substr(0, 200));
-            } else if (is_url_allowed_from(_current_url, u) && is_pna_allowed(_current_url, u) && !is_tracker_host(u.host)) {
-                reqs.push_back(page_request(u, RequestDestination::Font, RequestMode::Cors));
+            const auto of = _font_scopes.find(key);
+            const ResourceScope scope = resource_scope(of == _font_scopes.end() ? 0u : of->second);
+            HttpRequest req;
+            if (scope.doc && scoped_request(scope, Url::parse(key), RequestDestination::Font, RequestMode::Cors, req)) {
+                reqs.push_back(std::move(req));
                 urls.push_back(std::move(key));
-                continue;
+            } else {
+                _fonts.finish_font(key, nullptr);
             }
-            _fonts.finish_font(key, nullptr);
         }
     }
     if (!_headless) {
@@ -5953,6 +5966,7 @@ bool Browser::sync_iframe_stylesheets(Node* iframe_node, IframeState& st, int64_
     sdoc->dirty_style = true;
     sdoc->dirty_layout = true;
     sdoc->dirty_paint = true;
+    declare_web_fonts();
     return true;
 }
 
@@ -6120,12 +6134,12 @@ void Browser::flush_iframe_layout_if_dirty(Node* target_node) {
             sync_iframe_stylesheets(iframe_node, st, mono_ms() + 2000);
         }
         if (!st.layout || st.styles.empty() || target_doc->needs_style_recompute() || target_doc->dirty_layout) {
-            MediaEnv menv{static_cast<float>(st.width), static_cast<float>(st.height), _dpr, is_touch_device()};
+            MediaEnv menv{static_cast<float>(st.width), static_cast<float>(st.height), _dpr, is_touch_device(), iframe_node->id};
             if (st.styles.empty() || target_doc->needs_style_recompute()) {
                 st.styles = compute_styles(*target_doc, st.sheets, menv, &st.rule_cache);
                 target_doc->dirty_style = false;
                 target_doc->has_subtree_dirty_style = false;
-                target_doc->dirty_layout = true;
+                target_doc->dirty_layout = target_doc->resources_dirty = true;
             }
             if (!st.layout || target_doc->dirty_layout) {
                 st.layout = compute_layout(*target_doc, st.styles, _fonts, st.images,
@@ -6383,7 +6397,7 @@ void Browser::load_iframes(bool allow_remote) {
         auto& saved = (_iframes[iframe_nid] = std::move(st));
         sync_iframe_stylesheets(n, saved, iframe_deadline_ms);
         {
-            MediaEnv menv{static_cast<float>(saved.width), static_cast<float>(saved.height), _dpr, is_touch_device()};
+            MediaEnv menv{static_cast<float>(saved.width), static_cast<float>(saved.height), _dpr, is_touch_device(), iframe_nid};
             saved.styles = compute_styles(*n->iframe_doc, saved.sheets, menv, &saved.rule_cache);
             saved.layout = compute_layout(*n->iframe_doc, saved.styles, _fonts, saved.images,
                                           static_cast<float>(saved.width), static_cast<float>(saved.height));
@@ -6462,7 +6476,7 @@ void Browser::render_dirty_iframes() {
         if (it->second.retry_truncated_layout) sdoc->dirty_layout = true;
         it->second.retry_truncated_layout = false;
         if (!n->media_image || !it->second.layout || size_changed || sdoc->needs_style_recompute() || sdoc->dirty_layout || sdoc->dirty_paint || sdoc->resources_dirty) {
-            MediaEnv menv{static_cast<float>(iw), static_cast<float>(ih), _dpr, is_touch_device()};
+            MediaEnv menv{static_cast<float>(iw), static_cast<float>(ih), _dpr, is_touch_device(), it->first};
             if (it->second.styles.empty() || size_changed || sdoc->needs_style_recompute()) {
                 if (!it->second.styles.empty() && !size_changed && !sdoc->dirty_style && sdoc->has_subtree_dirty_style) {
                     update_styles(*sdoc, it->second.sheets, menv, it->second.styles, &it->second.rule_cache);
@@ -6473,10 +6487,12 @@ void Browser::render_dirty_iframes() {
                 }
                 sdoc->dirty_layout = sdoc->resources_dirty = true;
             }
-            if (std::exchange(sdoc->resources_dirty, false)) collect_images(image_scope(it->first));
+            if (std::exchange(sdoc->resources_dirty, false)) collect_images(resource_scope(it->first));
             if (!it->second.layout || size_changed || sdoc->dirty_layout) {
-                it->second.layout = compute_layout(*sdoc, it->second.styles, _fonts, it->second.images,
-                                                   static_cast<float>(iw), static_cast<float>(ih));
+                do {
+                    it->second.layout = compute_layout(*sdoc, it->second.styles, _fonts, it->second.images,
+                                                       static_cast<float>(iw), static_cast<float>(ih));
+                } while (load_wanted_fonts());
                 sdoc->dirty_layout = false;
                 report_truncated_layout(it->second.layout.get());
             }
@@ -6757,7 +6773,7 @@ bool Browser::tick_animated_images(float dt_sec) {
     bool any_changed = false;
     bool any_still_playing = false;
     std::unordered_map<Image*, bool> seen; // whether it shows another picture now
-    for (const ImageScope& scope : image_scopes()) {
+    for (const ResourceScope& scope : resource_scopes()) {
         for (const auto& [url, image] : *scope.images) {
             Image* img = image.get();
             if (!img || !img->is_animated()) continue;

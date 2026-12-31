@@ -479,6 +479,24 @@ void test_kerning() {
     CHECK(near(e.measure_text("AB\xD0\xAF", FontFamily::Sans, 100.0f, 400, false, &list), 146.0f));
 }
 
+// A frame has the @font-face rules of its own document only
+void test_frame_fonts() {
+    auto face = [](const char* family, int advance) {
+        return std::string("@font-face{font-family:") + family + ";src:url(" + data_url(make_font({{'A', advance, advance, 800}})) + ")}";
+    };
+    Browser b(800, 600, true);
+    b.load_html("<!DOCTYPE html><style>" + face("F", 700) + face("P", 300) + "span{font:100px F}</style><span id=a>A</span><iframe id=f srcdoc=\"<style>" + face("F", 500) +
+                "</style><span id=a style='font:100px F'>A</span><span id=p style='font:100px P,F'>A</span>\"></iframe>", Url::parse("https://font.test/"));
+    for (int i = 0; i < 4; ++i) { b.tick_frame(true, 0.016f); b.update(); }
+    std::string res, err;
+    CHECK(b.js_engine().eval("document.getElementById('a').getBoundingClientRect().width", &res) && near(static_cast<float>(std::atof(res.c_str())), 70.0f));
+    Node* f = b.document()->get_element_by_id("f");
+    CHECK(f && b.js_engine().eval_in_iframe(f, "document.documentElement.title = ['a','p'].map(i => Math.round(document.getElementById(i).getBoundingClientRect().width)).join()", "", &err));
+    CHECK(f && f->iframe_doc && f->iframe_doc->document_element()->attr("title") == "50,50");
+    if (f && f->iframe_doc) std::fprintf(stderr, "  frame fonts: %s %s\n", std::string(f->iframe_doc->document_element()->attr("title")).c_str(), err.c_str());
+    const_cast<Document*>(b.document())->on_node_destroyed = nullptr;
+}
+
 // Text has the size that the style gives, also between whole pixels and above and below the usual ones
 void test_font_sizes() {
     FontEngine e;
@@ -589,6 +607,7 @@ void run_font_tests() {
     test_fonts_on_page();
     test_early_layout();
     test_font_sizes();
+    test_frame_fonts();
     test_kerning();
     std::fprintf(stderr, "font tests: %d passed, %d failed\n", g_font_pass, g_font_fail);
 }
