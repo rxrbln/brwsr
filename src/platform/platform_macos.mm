@@ -673,13 +673,21 @@ void PlatformWindow::sleep_ms(int ms) {
     ::usleep(static_cast<useconds_t>(std::max(0, ms)) * 1000u);
 }
 
+// Without a window (headless runs, tests) the system pasteboard is left alone, as SDL does
+namespace {
+std::string g_fallback_clipboard;
+}
+
 std::string PlatformWindow::get_clipboard_text() {
+    if (!g_app_ready.load(std::memory_order_acquire)) return g_fallback_clipboard;
     @autoreleasepool {
         return utf8([[NSPasteboard generalPasteboard] stringForType:NSPasteboardTypeString]);
     }
 }
 
 void PlatformWindow::set_clipboard_text(std::string_view text) {
+    g_fallback_clipboard.assign(text.data(), text.size());
+    if (!g_app_ready.load(std::memory_order_acquire)) return;
     @autoreleasepool {
         NSString* s = [[NSString alloc] initWithBytes:text.data() length:text.size() encoding:NSUTF8StringEncoding];
         if (!s) return;
