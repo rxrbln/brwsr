@@ -470,7 +470,7 @@ static bool extract_bytes_val(JSRuntime* r, JSVal v, std::vector<uint8_t>& out) 
         JSArray* arr = asPtr<JSArray>(v);
         out.resize(arr->len);
         for (u32 i = 0; i < arr->len; ++i)
-            out[i] = static_cast<uint8_t>(std::clamp(static_cast<int>(toNumber(arr->data[i])), 0, 255));
+            out[i] = static_cast<uint8_t>(std::clamp(static_cast<int>(toNumber(r->arrGetAt(arr, i))), 0, 255));
         return true;
     }
     if (isTag(v, TAG_STR)) {
