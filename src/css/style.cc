@@ -1397,13 +1397,13 @@ void apply_css_wide_keyword(ComputedStyle& st, const ComputedStyle* parent, Prop
     case PropId::Opacity: reset(&S::opacity); break;
     case PropId::BoxShadow: reset(&S::shadow); break;
     case PropId::Font:
-        inherit(&S::font_weight, &S::font_italic, &S::font_size, &S::line_height, &S::font_family, &S::font_families);
+        inherit(&S::font_weight, &S::font_italic, &S::font_size, &S::line_height, &S::line_height_px, &S::font_family, &S::font_families);
         break;
     case PropId::FontSize: inherit(&S::font_size); break;
     case PropId::FontWeight: inherit(&S::font_weight); break;
     case PropId::FontStyle: inherit(&S::font_italic); break;
     case PropId::FontFamily: inherit(&S::font_family, &S::font_families); break;
-    case PropId::LineHeight: inherit(&S::line_height); break;
+    case PropId::LineHeight: inherit(&S::line_height, &S::line_height_px); break;
     case PropId::TextAlign: inherit(&S::text_align, &S::text_align_set); break;
     case PropId::Direction: inherit(&S::direction); break;
     case PropId::WritingMode: inherit(&S::writing_mode); break;
@@ -1638,6 +1638,39 @@ void apply_mask_decl(ComputedStyle& st, const ComputedStyle* parent, std::string
     }
     if (!pos_str.empty()) set_local_non_inheriting_prop(st, "-brwsr-mask-position", pos_str);
     if (!size_str.empty()) set_local_non_inheriting_prop(st, "-brwsr-mask-size", size_str);
+}
+
+// Whether no number in the value has a unit, also inside of calc()
+bool is_unitless(std::string_view v) {
+    auto digit = [&](size_t i) { return i < v.size() && is_ascii_digit(v[i]); };
+    for (size_t i = 0; i < v.size(); ++i) {
+        if (!digit(i)) continue;
+        while (digit(i) || (i < v.size() && v[i] == '.')) ++i;
+        if (i < v.size() && (v[i] == 'e' || v[i] == 'E') && (digit(i + 1) || (i + 1 < v.size() && (v[i + 1] == '-' || v[i + 1] == '+') && digit(i + 2))))
+            for (i += 2; digit(i);) ++i;
+        if (i < v.size() && (v[i] == '%' || is_ascii_alpha(v[i]))) return false;
+    }
+    return true;
+}
+
+// A number stays a multiple of each inheriting element's font size; a length or percentage is computed here once.
+bool set_line_height(ComputedStyle& st, std::string_view val, float font_px, float root_px, float vw, float vh) {
+    Length l;
+    if (ascii_ieq(val, "normal")) {
+        st.line_height = 1.35f;
+        st.line_height_px = -1.0f;
+        return true;
+    }
+    if (!parse_length(val, l, font_px, root_px, vw, vh) || l.is_auto()) return false;
+    const float v = l.resolve(font_px, font_px, root_px, vw, vh);
+    if (!(v >= 0.0f) || !std::isfinite(v)) return false;
+    if (is_unitless(val)) {
+        st.line_height = v;
+        st.line_height_px = -1.0f;
+    } else {
+        st.line_height_px = v; // the multiple follows when the font size is final
+    }
+    return true;
 }
 
 // Applies every declaration but custom properties, which resolve_custom_props() handles beforehand.
@@ -3405,7 +3438,7 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
         int parsed_weight = 400;
         bool parsed_italic = false;
         float parsed_size = 0.0f;
-        float parsed_lh = -1.0f;
+        std::string_view line_height = "normal";
         size_t family_pos = n;
 
         while (pos < n) {
@@ -3444,20 +3477,7 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
                         parsed_size = px;
                         found_size = true;
                         if (sl != std::string_view::npos) {
-                            std::string_view lh_part = t.substr(sl + 1);
-                            if (ascii_ieq(lh_part, "normal")) {
-                                parsed_lh = 1.35f;
-                            } else {
-                                Length ll;
-                                if (parse_length(lh_part, ll, px, root_font, vw, vh) && !ll.is_auto()) {
-                                    if (ll.unit == Length::Unit::Px && lh_part.find("px") == std::string_view::npos && lh_part.find("pt") == std::string_view::npos) {
-                                        if (ll.value > 0.1f && ll.value < 10.0f) parsed_lh = ll.value;
-                                    } else {
-                                        float lpx = ll.resolve(px, px, root_font, vw, vh);
-                                        if (lpx > 1.0f) parsed_lh = std::clamp(lpx / std::max(1.0f, px), 0.8f, 6.0f);
-                                    }
-                                }
-                            }
+                            line_height = t.substr(sl + 1);
                         }
                         family_pos = pos;
                         break;
@@ -3469,7 +3489,7 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
             st.font_weight = parsed_weight;
             st.font_italic = parsed_italic;
             st.font_size = parsed_size;
-            st.line_height = (parsed_lh > 0.0f) ? parsed_lh : 1.35f;
+            if (!set_line_height(st, line_height, parsed_size, root_font, vw, vh)) set_line_height(st, "normal", parsed_size, root_font, vw, vh);
             if (family_pos < n) {
                 std::string_view fam_sv = trim_view(val.substr(family_pos));
                 if (!fam_sv.empty()) {
@@ -3514,19 +3534,7 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
         break;
     }
     case PropId::LineHeight: {
-        if (ascii_ieq(val, "normal")) {
-            st.line_height = 1.35f;
-        } else {
-            Length l;
-            if (parse_length(val, l, fp, root_font, vw, vh) && !l.is_auto()) {
-                if (l.unit == Length::Unit::Px && val.find("px") == std::string_view::npos && val.find("pt") == std::string_view::npos) {
-                    if (l.value > 0.1f && l.value < 10.0f) st.line_height = l.value;
-                } else {
-                    float px = l.resolve(fp, fp, root_font, vw, vh);
-                    if (px > 1.0f) st.line_height = std::clamp(px / std::max(1.0f, fp), 0.8f, 6.0f);
-                }
-            }
-        }
+        set_line_height(st, val, fp, root_font, vw, vh);
         break;
     }
     case PropId::TextAlign:
@@ -4471,6 +4479,7 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
         st.font_family = parent->font_family;
         st.font_families = parent->font_families;
         st.line_height = parent->line_height;
+        st.line_height_px = parent->line_height_px;
         st.text_align = parent->text_align;
         st.text_align_set = parent->text_align_set;
         st.text_transform = parent->text_transform;
@@ -4905,6 +4914,9 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
                 apply_decl(st, parent, m.decl->prop_id, m.decl->value, pfont, root_font, vw, vh, &content_expr, &budget);
         }
         // CSS Overflow L3 §3.1: computed values of overflow-x/overflow-y.
+        auto finalize_line_height = [](ComputedStyle& s) {
+            if (s.line_height_px >= 0.0f) s.line_height = s.line_height_px / std::max(1e-3f, s.font_size);
+        };
         auto finalize_overflow = [](ComputedStyle& s) {
             auto is_scroll_val = [](Overflow ov) {
                 return ov == Overflow::Hidden || ov == Overflow::Scroll || ov == Overflow::Auto;
@@ -4918,6 +4930,7 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
             s.overflow = (s.overflow_x != Overflow::Visible) ? s.overflow_x : s.overflow_y;
         };
         finalize_overflow(st);
+        finalize_line_height(st);
         if (st.display != Display::None) {
             if (rule_index.has_counters || !st.counter_reset.empty() || !st.counter_increment.empty())
                 apply_counters(st, counters, parent_saves);
@@ -4941,6 +4954,7 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
                 ps->font_family = st.font_family;
                 ps->font_families = st.font_families;
                 ps->line_height = st.line_height;
+                ps->line_height_px = st.line_height_px;
                 ps->text_align = st.text_align;
                 ps->text_transform = st.text_transform;
                 ps->white_space = st.white_space;
@@ -4961,6 +4975,7 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
                         apply_decl(*ps, &st, m.decl->prop_id, m.decl->value, st.font_size, root_font, vw, vh, &pcontent_expr, &budget);
                 }
                 finalize_overflow(*ps);
+                finalize_line_height(*ps);
                 if (ps->display == Display::None) return nullptr;
                 if (rule_index.has_counters || !ps->counter_reset.empty() || !ps->counter_increment.empty()) {
                     std::vector<CounterSave> pseudo_saves;

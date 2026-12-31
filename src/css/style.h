@@ -553,7 +553,8 @@ struct ComputedStyle {
     bool          font_italic = false;
     FontFamily    font_family = FontFamily::Sans;
     std::shared_ptr<const FontFamilyList> font_families;
-    float         line_height = 1.35f;
+    float         line_height = 1.35f;    // multiple of font_size
+    float         line_height_px = -1.0f; // a line-height given as a length, which descendants inherit; < 0 for a number
     TextAlign     text_align = TextAlign::Left;
     bool          text_align_set = false;
     TextTransform text_transform = TextTransform::None;

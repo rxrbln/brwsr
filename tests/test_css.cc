@@ -1018,6 +1018,33 @@ void test_invalidation_cost() {
     CHECK(ms < 4000);
 }
 
+// A length is inherited as it is, a number follows the font size of each element
+void test_line_height_inheritance() {
+    Styled p(".o { font-size: 20px } .o > i { font-size: 10px } #px { line-height: 30px } #em { line-height: 1.5em } #pc { line-height: 150% }"
+             "#num { line-height: 1.5 } #calc { line-height: calc(1 + .5) } #calcpx { line-height: calc(1em + 10px) } #zero { line-height: 0 }"
+             "#big { line-height: 400px } #bad { line-height: 30px; line-height: -1px; line-height: nope } #sh { font: 20px/30px serif }"
+             "#shn { font: 20px/1.5 serif } #shd { line-height: 30px; font: 20px serif } #back { line-height: 30px } #back > i { line-height: normal }"
+             "#late { line-height: 2em; font-size: 40px } #ps { line-height: 30px } #ps::before { content: 'x'; font-size: 10px }"
+             "#inh { line-height: 30px } #inh > i { line-height: 3; line-height: inherit }",
+             [] {
+                 std::string body;
+                 for (const char* id : {"px", "em", "pc", "num", "calc", "calcpx", "zero", "big", "bad", "sh", "shn", "shd", "back", "late", "ps", "inh"})
+                     body += std::string("<div class=o id=") + id + "><i id=" + id + "-i></i></div>";
+                 return body;
+             }());
+    auto height = [](const ComputedStyle& s) { return s.font_size * s.line_height; };
+    const struct { const char* id; float own, child; } cases[] = {
+        {"px", 30, 30}, {"em", 30, 30}, {"pc", 30, 30}, {"num", 30, 15}, {"calc", 30, 15}, {"calcpx", 30, 30}, {"zero", 0, 0}, {"big", 400, 400},
+        {"bad", 30, 30}, {"sh", 30, 30}, {"shn", 30, 15}, {"shd", 27, 13.5f}, {"back", 30, 13.5f}, {"late", 80, 80}, {"ps", 30, 30}, {"inh", 30, 30}};
+    for (const auto& c : cases) {
+        const float own = height(p[c.id]), child = height(p[(std::string(c.id) + "-i").c_str()]);
+        const bool ok = std::fabs(own - c.own) < 0.01f && std::fabs(child - c.child) < 0.01f;
+        if (!ok) std::fprintf(stderr, "line-height: #%s is %g, its child %g\n", c.id, own, child);
+        CHECK(ok);
+    }
+    CHECK(p["ps"].before_style && std::fabs(height(*p["ps"].before_style) - 30.0f) < 0.01f);
+}
+
 } // namespace
 
 void run_css_tests() {
@@ -1043,4 +1070,5 @@ void run_css_tests() {
     test_invalidation_scope();
     test_invalidation_in_shadow_trees();
     test_invalidation_cost();
+    test_line_height_inheritance();
 }
