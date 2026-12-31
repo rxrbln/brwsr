@@ -1042,8 +1042,8 @@ struct LayoutCtx {
                     if (!ch->is_element()) continue;
                     const auto& cst = style_of(ch);
                     if (cst.display == Display::None) continue;
-                    if (is_out_of_flow(cst)) continue;
-                    if (is_block_level(cst.display) || cst.float_mode != FloatMode::None) {
+                    if (is_out_of_flow(cst) || cst.float_mode != FloatMode::None) continue;
+                    if (is_block_level(cst.display)) {
                         result = true;
                         break;
                     }
@@ -1278,6 +1278,10 @@ struct LayoutCtx {
         if (edges) add(InlinePiece::Kind::Close).w = right;
     }
 
+    // Places the floats that are found in inline elements while the pieces of their block are collected
+    struct FloatSink { const std::vector<InlinePiece>* pieces; std::function<void(const Node*)> place; };
+    FloatSink* float_sink = nullptr;
+
     void collect_inline_pieces(const Node* node, std::vector<InlinePiece>& out, float avail_w, float containing_h,
                                float shift = 0.0f, VerticalAlign valign = VerticalAlign::Baseline, float opacity = 1.0f) {
         if (!node) return;
@@ -1309,6 +1313,10 @@ struct LayoutCtx {
         const ComputedStyle& parent = node->parent ? style_of(node->parent) : st;
         if (is_out_of_flow(st)) {
             add(InlinePiece::Kind::Oof, node, st);
+            return;
+        }
+        if (st.float_mode != FloatMode::None && float_sink && float_sink->pieces == &out) {
+            float_sink->place(node);
             return;
         }
         if (node->tag == "br" || node->tag == "wbr") {
@@ -5818,6 +5826,7 @@ struct LayoutCtx {
             };
 
             std::vector<InlinePiece> pieces; // of the batch, before floats in it
+            FloatSink sink{&pieces, {}};
             auto flush_inlines = [&](LineEnd* end_of = nullptr) {
                 if (inline_batch.empty() && pieces.empty()) return;
                 float start_y = cur_y + pending_mar();
@@ -5825,9 +5834,11 @@ struct LayoutCtx {
                 active_bounds(start_y, lx, rx);
                 float avail = std::max(1.0f, rx - lx);
                 size_t runs_before = box->inline_runs.size();
-                float h = layout_inline_group(*box, inline_batch, lx, start_y, avail, child_ch,
+                const std::vector<InlineNode> batch = std::exchange(inline_batch, {});
+                FloatSink* const outer_sink = std::exchange(float_sink, &sink);
+                float h = layout_inline_group(*box, batch, lx, start_y, avail, child_ch,
                                               &floats, content_x, content_x + content_w, &pieces, end_of);
-                inline_batch.clear();
+                float_sink = outer_sink;
                 if (end_of) return;
                 pieces.clear();
                 if (h > 0.0f || box->inline_runs.size() != runs_before) {
@@ -5835,6 +5846,40 @@ struct LayoutCtx {
                     cur_y = start_y + h;
                 }
             };
+            auto place_float = [&](const Node* ch) {
+                const auto& cst = style_of(ch);
+                // CSS 2.1 9.5: beside the current line if there is room, else below it, and not above an earlier float
+                LineEnd line;
+                flush_inlines(&line);
+                float fy = clear_y(cst.clear_mode, line.content ? line.y : cur_y + pending_mar());
+                for (const auto& fl : floats) fy = std::max(fy, fl.y);
+                auto fbox = layout_element(ch, content_w, -1.0f, 0.0f, 0.0f, cst.width.is_auto());
+                if (!fbox) return;
+                float fw = fbox->border_box.w + fbox->mar_l + fbox->mar_r;
+                float fh = fbox->border_box.h + fbox->mar_t + fbox->mar_b;
+
+                // Find first vertical slot where float fits between existing floats
+                float lx = content_x, rx = content_x + content_w;
+                while (true) {
+                    active_bounds(fy, lx, rx);
+                    if (line.content && fy < line.y + line.h) {
+                        if (rx - lx - line.used >= fw - 0.5f) break;
+                        fy = line.y + line.h;
+                        continue;
+                    }
+                    if (rx - lx >= fw - 0.5f || (lx == content_x && rx == content_x + content_w)) break;
+                    float next_y = 1e9f;
+                    for (const auto& fl : floats)
+                        if (fl.y + fl.h > fy) next_y = std::min(next_y, fl.y + fl.h);
+                    if (next_y >= 1e8f) break;
+                    fy = next_y;
+                }
+                float fx = (cst.float_mode == FloatMode::Left) ? lx : std::max(lx, rx - fw);
+                offset_tree(*fbox, (fx + fbox->mar_l) - fbox->border_box.x, (fy + fbox->mar_t) - fbox->border_box.y);
+                floats.push_back({fx, fy, fw, fh, cst.float_mode});
+                box->children.push_back(std::move(fbox));
+            };
+            sink.place = place_float;
             // Puts a block that was laid out with its border at `top` where its margins want it; `cleared`: it stays
             auto add_block = [&](std::unique_ptr<LayoutBox> cbox, float own, float top, bool cleared, size_t floats_before) {
                 if (cleared) {
@@ -5902,36 +5947,7 @@ struct LayoutCtx {
                         continue;
                     }
                     if (cst.float_mode != FloatMode::None) {
-                        // CSS 2.1 9.5: beside the current line if there is room, else below it, and not above an earlier float
-                        LineEnd line;
-                        flush_inlines(&line);
-                        float fy = clear_y(cst.clear_mode, line.content ? line.y : cur_y + pending_mar());
-                        for (const auto& fl : floats) fy = std::max(fy, fl.y);
-                        auto fbox = layout_element(ch, content_w, -1.0f, 0.0f, 0.0f, cst.width.is_auto());
-                        if (!fbox) continue;
-                        float fw = fbox->border_box.w + fbox->mar_l + fbox->mar_r;
-                        float fh = fbox->border_box.h + fbox->mar_t + fbox->mar_b;
-
-                        // Find first vertical slot where float fits between existing floats
-                        float lx = content_x, rx = content_x + content_w;
-                        while (true) {
-                            active_bounds(fy, lx, rx);
-                            if (line.content && fy < line.y + line.h) {
-                                if (rx - lx - line.used >= fw - 0.5f) break;
-                                fy = line.y + line.h;
-                                continue;
-                            }
-                            if (rx - lx >= fw - 0.5f || (lx == content_x && rx == content_x + content_w)) break;
-                            float next_y = 1e9f;
-                            for (const auto& fl : floats)
-                                if (fl.y + fl.h > fy) next_y = std::min(next_y, fl.y + fl.h);
-                            if (next_y >= 1e8f) break;
-                            fy = next_y;
-                        }
-                        float fx = (cst.float_mode == FloatMode::Left) ? lx : std::max(lx, rx - fw);
-                        offset_tree(*fbox, (fx + fbox->mar_l) - fbox->border_box.x, (fy + fbox->mar_t) - fbox->border_box.y);
-                        floats.push_back({fx, fy, fw, fh, cst.float_mode});
-                        box->children.push_back(std::move(fbox));
+                        place_float(ch);
                         continue;
                     }
                     if (is_block_level(cst.display) || inline_has_block_descendant(ch)) {

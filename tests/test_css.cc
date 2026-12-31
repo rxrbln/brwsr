@@ -3085,6 +3085,28 @@ void test_scroll_styles() {
     CHECK(eval("scrollTo(0, 0); document.getElementById('i').focus({preventScroll: true}); const y = scrollY; document.getElementById('i').blur(); document.getElementById('i').focus(); y + ' ' + (scrollY > 1000)") == "0 true");
 }
 
+// CSS 2.1 9.5: floats in inline elements stand side by side and do not break the line; numbers of the reference engine
+void test_floats_in_inline_elements() {
+    Browser b(1280, 800, true);
+    b.load_html(R"_(<!doctype html><style>body{margin:0;font:16px/20px sans-serif}.o{float:left;clear:both}.i{float:left;width:80px;height:30px;margin:0 12px 0 0}.b{display:inline-block;width:20px;height:10px}</style>
+        <div class=o id=a><div id=a1 style="width:50px;height:5px"></div><a><img class=i id=a2></a><a><img class=i id=a3></a></div>
+        <div class=o id=b><span><i class=i></i><i class=i></i></span></div>
+        <div class=o id=c><i class=b></i><span><i class=i></i></span><i class=b></i></div>
+        <div class=o id=d><span><i class=i></i></span><p style="margin:0;width:100px;height:3px"></p><span><i class=i></i></span></div>
+        <div class=o id=e><span><i class=i></i></span><span><i class=i style="clear:left;width:100px"></i></span></div>
+        <div class=o id=f><span><i class=i></i><b class=b></b><br><i class=i></i></span></div>)_", Url::parse("https://floats-in-inlines.test/"));
+    b.update();
+    const struct { const char* id; Rect r; } want[] = {{"a", {0, 0, 184, 35}}, {"a2", {0, 5, 80, 30}}, {"a3", {92, 5, 80, 30}}, {"b", {0, 35, 184, 30}},
+        {"c", {0, 65, 132, 30}}, {"d", {0, 95, 100, 60}}, {"e", {0, 155, 112, 60}}, {"f", {0, 215, 112, 60}}};
+    for (const auto& w : want) {
+        Rect r{-1, -1, -1, -1};
+        b.layout_root()->node_rect(b.document()->get_element_by_id(w.id), r);
+        const bool ok = r.x == w.r.x && r.y == w.r.y && r.w == w.r.w && r.h == w.r.h;
+        if (!ok) std::fprintf(stderr, "floats_in_inline_elements %s: %g %g %g %g\n", w.id, r.x, r.y, r.w, r.h);
+        CHECK(ok);
+    }
+}
+
 // HTML 6.6.7: the first element with a box gets the focus and is shown, but not if the address points into the page
 void test_autofocus() {
     const char* page = "<!DOCTYPE html><style>body{margin:0}p{height:1000px;margin:0}</style><input id=a autofocus style='display:none'><p id=t></p><input id=b autofocus><input id=c autofocus>"
@@ -3291,5 +3313,6 @@ void run_css_tests() {
     test_scroll_events();
     test_scroll_styles();
     test_autofocus();
+    test_floats_in_inline_elements();
     test_offsets();
 }
