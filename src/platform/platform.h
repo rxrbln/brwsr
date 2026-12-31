@@ -86,6 +86,7 @@ struct InputEvent {
     std::string key_name;       // W3C KeyboardEvent.key (e.g. "Enter", "a", "ArrowDown")
     std::string key_code;       // W3C KeyboardEvent.code (e.g. "Enter", "KeyA", "ArrowDown")
     std::string text;
+    uint8_t   clicks = 1;       // Consecutive mouse clicks reported by the platform
 };
 
 using PlatformEvent = InputEvent;

@@ -4,6 +4,8 @@
 
 #pragma once
 
+#include "browser/address_bar.h"
+
 #include "core/url.h"
 #include "css/css.h"
 #include "css/style.h"
@@ -600,7 +602,7 @@ private:
     bool  _dirty_chrome = true;
     bool  _dirty_present = true;
     bool  _url_focused = false;
-    std::string _url_input;
+    AddressBar _address;
     Node* _hovered_node = nullptr;
     Node* _active_node = nullptr;
     Node* _mousedown_node = nullptr;

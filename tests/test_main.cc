@@ -76,6 +76,171 @@ int g_pass = 0, g_fail = 0;
     else { ++g_fail; std::fprintf(stderr, "FAIL [%s:%d]: %s\n", __FILE__, __LINE__, #cond); } \
 } while (0)
 
+void test_address_bar() {
+    using namespace brwsr;
+    AddressBar bar;
+    auto key = [&](KeyCode code, bool ctrl = false, bool shift = false) {
+        InputEvent ev{};
+        ev.key = code;
+        ev.ctrl = ctrl;
+        ev.shift = shift;
+        bar.handle_key(ev);
+    };
+    bar.set("about:home");
+    bar.select_all();
+    key(KeyCode::CharC, true);
+    CHECK(PlatformWindow::get_clipboard_text() == "about:home");
+    PlatformWindow::set_clipboard_text("  https://example.com/abc  \r\nignored");
+    key(KeyCode::CharV, true);
+    CHECK(bar.text() == "https://example.com/abc");
+    key(KeyCode::Left);
+    key(KeyCode::Backspace);
+    CHECK(bar.text() == "https://example.com/ac");
+    key(KeyCode::Delete);
+    CHECK(bar.text() == "https://example.com/a");
+    key(KeyCode::Home);
+    key(KeyCode::Right, false, true);
+    key(KeyCode::CharX, true);
+    CHECK(bar.text() == "ttps://example.com/a");
+    CHECK(PlatformWindow::get_clipboard_text() == "h");
+    key(KeyCode::CharV, true);
+    key(KeyCode::End);
+    bar.insert("éX");
+    key(KeyCode::Left);
+    key(KeyCode::Backspace);
+    CHECK(bar.text() == "https://example.com/aX");
+    key(KeyCode::Home, false, true);
+    bar.insert("Y");
+    CHECK(bar.text() == "YX");
+    key(KeyCode::End, false, true);
+    key(KeyCode::Delete);
+    CHECK(bar.text() == "Y");
+    key(KeyCode::CharA, true);
+    CHECK(bar.text() == "Y");
+    bar.insert("new");
+    CHECK(bar.text() == "new");
+    FontEngine fonts;
+    std::vector<DrawCmd> draw;
+    bar.paint(draw, fonts, {124, 8, 300, 28}, true);
+    auto xpos = [&](std::string_view prefix) {
+        return 124 + int(std::round(fonts.measure_text(prefix, FontFamily::Mono, 13, 400, false)));
+    };
+    auto drag = [&](int from, int to, bool focused) {
+        InputEvent ev{};
+        ev.type = EventType::MouseDown;
+        ev.x = from;
+        ev.button = 0;
+        bar.press(fonts, ev, focused);
+        ev.type = EventType::MouseMove;
+        ev.buttons_mask = 1;
+        ev.x = to;
+        ev.y = 150;
+        CHECK(bar.handle_drag(fonts, ev));
+        ev.type = EventType::MouseUp;
+        ev.buttons_mask = 0;
+        CHECK(bar.handle_drag(fonts, ev));
+        ev.type = EventType::MouseMove;
+        CHECK(!bar.handle_drag(fonts, ev));
+    };
+    drag(xpos("n"), xpos("n"), true);
+    key(KeyCode::Delete);
+    CHECK(bar.text() == "nw");
+    bar.set("abédef");
+    drag(xpos("a"), xpos("abéd"), false);
+    key(KeyCode::CharC, true);
+    CHECK(PlatformWindow::get_clipboard_text() == "béd");
+    drag(xpos("abéde"), xpos("ab"), true);
+    bar.insert("X");
+    CHECK(bar.text() == "abXf");
+    drag(xpos("a"), xpos("a") + 1, false);
+    key(KeyCode::Delete);
+    CHECK(bar.text().empty());
+
+    auto click_and_copy = [&](std::string_view prefix, uint8_t clicks = 2) {
+        InputEvent ev{};
+        ev.type = EventType::MouseDown;
+        ev.x = xpos(prefix) + 2;
+        ev.clicks = clicks;
+        bar.press(fonts, ev, true);
+        ev.type = EventType::MouseUp;
+        CHECK(bar.handle_drag(fonts, ev));
+        key(KeyCode::CharC, true);
+        return PlatformWindow::get_clipboard_text();
+    };
+    bar.set("https://example.org/café-42?q=a_b");
+    CHECK(click_and_copy("https://exa") == "example");
+    CHECK(click_and_copy("https://example") == ".");
+    CHECK(click_and_copy("https://example.org/caf") == "café");
+    CHECK(click_and_copy("https://example.org/café-4") == "42");
+    CHECK(click_and_copy("https://example.org/café-42?q=a") == "a_b");
+    bar.insert("new");
+    CHECK(bar.text() == "https://example.org/café-42?q=new");
+
+    // A first click must not scroll a long address before the second press.
+    bar.set("https://example.org/" + std::string(200, 'a'));
+    drag(xpos("https://ex"), xpos("https://ex"), false);
+    draw.clear();
+    bar.paint(draw, fonts, {124, 8, 300, 28}, true);
+    CHECK(click_and_copy("https://ex") == "example");
+
+    CHECK(click_and_copy("https://ex", 3) == bar.text());
+    // Copy also works with a collapsed caret, so verify actual replacement.
+    bar.insert("about:home");
+    CHECK(bar.text() == "about:home");
+
+    // Right-click from an unfocused bar selects the URL. Subsequent menu
+    // operations preserve the current selection and consume both mouse events.
+    using Result = AddressBar::MenuResult;
+    draw.clear();
+    bar.paint(draw, fonts, {124, 8, 300, 28}, false);
+    auto menu_click = [&](int button, int x, int y, bool focused) {
+        InputEvent ev{};
+        ev.type = EventType::MouseDown;
+        ev.button = button;
+        ev.x = x;
+        ev.y = y;
+        auto result = bar.handle_menu(ev, focused, 500, 300);
+        ev.type = EventType::MouseUp;
+        CHECK(bar.handle_menu(ev, focused, 500, 300) == Result::Consumed);
+        return result;
+    };
+    auto choose = [&](const char* label, bool focused = true) {
+        CHECK(menu_click(2, 410, 20, focused) == Result::Opened);
+        draw.clear();
+        bar.paint_menu(draw);
+        for (const auto& cmd : draw) {
+            if (cmd.text == label) {
+                CHECK(cmd.rect.x + cmd.rect.w <= 500);
+                return menu_click(0, int(cmd.rect.x + 2), int(cmd.rect.y + 4), true);
+            }
+        }
+        return Result::Pass;
+    };
+    bar.set("https://example.com/");
+    PlatformWindow::set_clipboard_text("https://example.org/");
+    CHECK(choose("Paste", false) == Result::Edited);
+    CHECK(bar.text() == "https://example.org/");
+    key(KeyCode::Left, false, true);
+    CHECK(choose("Copy") == Result::Changed);
+    CHECK(PlatformWindow::get_clipboard_text() == "/");
+    CHECK(choose("Cut") == Result::Edited);
+    CHECK(bar.text() == "https://example.org");
+    CHECK(choose("Select All") == Result::Changed);
+    CHECK(choose("Copy") == Result::Changed);
+    CHECK(PlatformWindow::get_clipboard_text() == bar.text());
+    PlatformWindow::set_clipboard_text("");
+    CHECK(choose("Paste") == Result::Changed);
+    CHECK(bar.text() == "https://example.org");
+    CHECK(menu_click(2, 200, 20, true) == Result::Opened);
+    InputEvent escape{};
+    escape.type = EventType::KeyDown;
+    escape.key = KeyCode::Escape;
+    CHECK(bar.handle_menu(escape, true, 500, 300) == Result::Changed);
+    draw.clear();
+    bar.paint_menu(draw);
+    CHECK(draw.empty());
+}
+
 void test_url() {
     using brwsr::Url;
     Url u = Url::parse("https://Example.COM:8443/a/b/../c?x=1#sec");
@@ -9396,6 +9561,7 @@ int main() {
     g_fail += g_gfx_fail;
     run_css_tests();
     test_url();
+    test_address_bar();
     test_color();
     test_html_dom();
     test_css_cascade();

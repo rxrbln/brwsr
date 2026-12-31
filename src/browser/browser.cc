@@ -768,7 +768,7 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
     _base_url = base_url;
     _csp = CspPolicy{};
     if (!csp_header.empty()) _csp.append(csp_header);
-    _url_input = base_url.str();
+    _address.set(base_url.str());
     _scroll_x = _target_scroll_x = 0.0f;
     _scroll_y = _target_scroll_y = 0.0f;
     _vel_x = _vel_y = 0.0f;
@@ -3734,6 +3734,7 @@ bool Browser::needs_redraw() const {
 
 bool Browser::tick_frame(bool allow_idle_prerender, float dt_sec) {
     const float dt = std::clamp(dt_sec, 0.001f, 0.05f);
+    if (_address.tick_drag(dt)) _dirty_chrome = _dirty_present = true;
     bool moved = false;
 
     // 1. Smooth animated zoom (double-tap / keyboard zoom) anchored at focal point
@@ -4387,16 +4388,7 @@ void Browser::paint_chrome(std::vector<DrawCmd>& dst) {
         dst.push_back(std::move(b));
     }
 
-    DisplayList::push_clip_into(dst, {bar_x + 8, pad_y, bar_w - 16, 28});
-    DrawCmd ut;
-    ut.op = DrawOp::Text;
-    ut.rect = {bar_x + 10, pad_y, bar_w - 20, 28};
-    ut.text = _url_focused ? (_url_input + "|") : _url_input;
-    ut.color = Color::rgb(241, 245, 249);
-    ut.font_size = 13.0f;
-    ut.font_family = FontFamily::Mono;
-    dst.push_back(std::move(ut));
-    DisplayList::pop_clip_into(dst);
+    _address.paint(dst, _fonts, {bar_x + 10, pad_y, bar_w - 20, 28}, _url_focused);
 
     float rx = bar_x + bar_w + 6.0f;
     if (show_star) {
@@ -5731,6 +5723,7 @@ void Browser::paint_overlays(std::vector<DrawCmd>& dst) const {
     paint_devtools_drawer(dst);
     paint_status_banner(dst);
     paint_context_menu(dst);
+    _address.paint_menu(dst);
 }
 
 void Browser::copy_overlay_cmds(std::vector<DrawCmd>& out) const {
@@ -6381,6 +6374,9 @@ void Browser::handle_mouse_down(const InputEvent& ev) {
                 return;
             }
             if (ev.x >= 114) {
+                _address.press(_fonts, ev, _url_focused);
+                _autocomplete_idx = -1;
+                _find_focused = false;
                 _url_focused = true;
                 update_autocomplete();
                 _dirty_chrome = true;
@@ -6938,7 +6934,8 @@ void Browser::handle_text_input(const InputEvent& ev) {
         return;
     }
     if (_url_focused) {
-        _url_input += ev.text;
+        _address.insert(ev.text);
+        _autocomplete_idx = -1;
         update_autocomplete();
         _dirty_chrome = true;
         return;
@@ -7000,6 +6997,8 @@ void Browser::handle_key_event(const InputEvent& ev, bool is_down) {
             return;
         }
         if (ev.ctrl && ev.key == KeyCode::CharL) {
+            _address.select_all();
+            _autocomplete_idx = -1;
             _url_focused = true;
             _find_focused = false;
             update_autocomplete();
@@ -7033,14 +7032,8 @@ void Browser::handle_key_event(const InputEvent& ev, bool is_down) {
         }
 
         if (_url_focused) {
-            if (ev.ctrl && ev.key == KeyCode::CharC) {
-                PlatformWindow::set_clipboard_text(_url_input);
-            } else if (ev.ctrl && ev.key == KeyCode::CharV) {
-                _url_input += PlatformWindow::get_clipboard_text();
-                update_autocomplete();
-                _dirty_chrome = true;
-            } else if (ev.ctrl && ev.key == KeyCode::CharA) {
-                _url_input.clear();
+            if (_address.handle_key(ev)) {
+                _autocomplete_idx = -1;
                 update_autocomplete();
                 _dirty_chrome = true;
             } else if (ev.key == KeyCode::Down && !_autocomplete_items.empty()) {
@@ -7050,12 +7043,8 @@ void Browser::handle_key_event(const InputEvent& ev, bool is_down) {
                 _autocomplete_idx = (_autocomplete_idx <= 0)
                     ? static_cast<int>(_autocomplete_items.size()) - 1 : (_autocomplete_idx - 1);
                 _dirty_chrome = true;
-            } else if (ev.key == KeyCode::Backspace && !_url_input.empty()) {
-                _url_input.resize(utf8_prev_char(_url_input, _url_input.size()));
-                update_autocomplete();
-                _dirty_chrome = true;
             } else if (ev.key == KeyCode::Return) {
-                std::string target_url = _url_input;
+                std::string target_url = _address.text();
                 if (_autocomplete_idx >= 0 && _autocomplete_idx < static_cast<int>(_autocomplete_items.size())) {
                     target_url = _autocomplete_items[static_cast<size_t>(_autocomplete_idx)].url;
                 }
@@ -7068,7 +7057,7 @@ void Browser::handle_key_event(const InputEvent& ev, bool is_down) {
                 _url_focused = false;
                 _autocomplete_items.clear();
                 _autocomplete_idx = -1;
-                _url_input = _current_url.str();
+                _address.set(_current_url.str());
                 _dirty_chrome = true;
             }
             return;
@@ -7521,6 +7510,27 @@ void Browser::handle_touch_up(const InputEvent& ev, bool cancelled) {
 }
 
 bool Browser::handle_event(const InputEvent& ev) {
+    if (_address.handle_drag(_fonts, ev)) {
+        _dirty_chrome = _dirty_present = true;
+        return true;
+    }
+    const auto result = _address.handle_menu(ev, _url_focused, _w, _h);
+    if (result == AddressBar::MenuResult::Dismissed) {
+        _dirty_chrome = _dirty_present = true;
+    } else if (result != AddressBar::MenuResult::Pass) {
+        if (result == AddressBar::MenuResult::Consumed) return true;
+        if (result == AddressBar::MenuResult::Opened) {
+            _url_focused = true;
+            _find_focused = false;
+            _autocomplete_idx = -1;
+            _autocomplete_items.clear();
+        } else if (result == AddressBar::MenuResult::Edited) {
+            _autocomplete_idx = -1;
+            update_autocomplete();
+        }
+        _dirty_chrome = _dirty_present = true;
+        return true;
+    }
     switch (ev.type) {
     case EventType::Quit:
         return false;
@@ -8155,7 +8165,7 @@ void Browser::update_autocomplete() {
         _autocomplete_idx = -1;
         return;
     }
-    _autocomplete_items = autocomplete_suggestions(_url_input, 6);
+    _autocomplete_items = autocomplete_suggestions(_address.text(), 6);
     if (_autocomplete_idx >= static_cast<int>(_autocomplete_items.size())) {
         _autocomplete_idx = -1;
     }
