@@ -819,6 +819,16 @@ struct LayoutCtx {
         return n && n->is_element() && (n->tag == "button" || n->tag == "input" || n->tag == "select");
     }
 
+    // Without a width as wide as its content, also as a block
+    static bool fits_content(const Node* n) { return is_control(n) || (n && n->is_element() && n->tag == "textarea"); }
+
+    static bool is_gauge(const Node* n) { return n && n->is_element() && (n->tag == "progress" || n->tag == "meter"); }
+
+    // Room beside the text of a <select>: its inner padding and the arrow, or the scrollbar of a list
+    static float select_room(const Node* n, const ComputedStyle& st) {
+        return n->list_rows() > 0 ? 19.0f : st.appearance_none ? 0.0f : 20.0f;
+    }
+
     static bool is_flex_or_grid(Display d) {
         return d == Display::Flex || d == Display::InlineFlex || d == Display::Grid || d == Display::InlineGrid;
     }
@@ -2157,10 +2167,11 @@ struct LayoutCtx {
                     std::max(0.0f, len(st.padding.right, max_w, st.font_size)) +
                     st.border_left + st.border_right;
         // CSS Sizing 3 5.2.2: a replaced element gives way when its width depends on the container
-        const bool replaced = node->is_element() && (node->tag == "img" || node->tag == "video" || node->tag == "canvas" ||
-                                                     node->tag == "iframe" || node->tag == "svg" || node->tag == "input" || node->tag == "select");
+        const bool field = node->is_element() && (node->tag == "input" || node->tag == "select" || node->tag == "textarea");
+        const bool atomic = field || replaced(node);
         const auto relative = [](const Length& l) { return l.unit == Length::Unit::Percent || l.unit == Length::Unit::Calc; };
-        if (replaced && !ignore_own_width && (relative(st.width) || relative(st.max_width))) return clamp_intrinsic_w(st, pad, pad, max_w, true);
+        if (atomic && !ignore_own_width && (relative(st.width) || relative(st.max_width))) return clamp_intrinsic_w(st, pad, pad, max_w, true);
+        if (field && relative(st.width)) return pad;
         // CSS Sizing L3 §5.2.1: percentage widths behave as `auto` for min-content contributions.
         if (!ignore_own_width && !st.width.is_auto() && !st.width.is_intrinsic() &&
             st.width.unit != Length::Unit::Percent && st.width.unit != Length::Unit::Calc) {
@@ -2168,7 +2179,7 @@ struct LayoutCtx {
             if (st.box_sizing == BoxSizing::ContentBox) w += pad;
             return clamp_intrinsic_w(st, w, pad, max_w, true);
         }
-        if (replaced) return compute_intrinsic_width(node, max_w, depth + 1);
+        if (atomic) return compute_intrinsic_width(node, max_w, depth + 1, true);
         float inner_max = std::max(0.0f, max_w - pad);
         if (st.display == Display::Table) return measure_table(build_table(node), st, inner_max).min_sum + pad;
         if (st.display == Display::Grid || st.display == Display::InlineGrid)
@@ -2371,11 +2382,16 @@ struct LayoutCtx {
             if (node->tag == "select") {
                 float w = 0.0f;
                 for (const std::string& label : node->option_labels()) w = std::max(w, measure_text_spaced(label, st));
-                return clamp_intrinsic_w(st, std::max(10.0f, w) + 16.0f + pad, pad, max_w, unconstrained);
+                return clamp_intrinsic_w(st, w + select_room(node, st) + pad, pad, max_w, unconstrained);
             }
             float cols = 20.0f;
             if (node->has_attr("size") && (!parse_float(node->attr("size"), cols) || cols < 1.0f)) cols = 20.0f;
             return clamp_intrinsic_w(st, std::floor(cols) * st.font_size * 0.55f + pad, pad, max_w, unconstrained);
+        }
+        if (node->is_element() && node->tag == "textarea") {
+            float cols = 20.0f;
+            if (!parse_float(node->attr("cols"), cols) || cols < 1.0f) cols = 20.0f;
+            return clamp_intrinsic_w(st, std::floor(cols) * measure_text_spaced("0", st) + pad, pad, max_w, unconstrained);
         }
 
         const float inner_max = std::max(0.0f, max_w - pad);
@@ -3034,6 +3050,19 @@ struct LayoutCtx {
             std::vector<PendingOof> pending_abs;
             std::vector<PendingOof> pending_fixed;
         };
+        // Border box height of an item that is stretched to a height known before, or -1 (CSS Flexbox 9.8)
+        auto stretched_h = [&](const ComputedStyle& cst) {
+            const AlignItems al = (cst.align_self != AlignItems::Auto) ? cst.align_self : st.align_items;
+            if (content_h <= 0.0f || al != AlignItems::Stretch || (st.flex_wrap != FlexWrap::NoWrap && st.align_content != JustifyContent::Stretch) ||
+                !cst.height.is_auto() || cst.margin.top.is_auto() || cst.margin.bottom.is_auto()) return -1.0f;
+            float h = std::max(0.0f, content_h - len(cst.margin.top, content_w, cst.font_size) - len(cst.margin.bottom, content_w, cst.font_size));
+            const float vpb = std::max(0.0f, len(cst.padding.top, content_w, cst.font_size)) +
+                              std::max(0.0f, len(cst.padding.bottom, content_w, cst.font_size)) + cst.border_top + cst.border_bottom;
+            const float more = cst.box_sizing == BoxSizing::ContentBox ? vpb : 0.0f;
+            if (has_definite_h(cst.min_height, content_h)) h = std::max(h, len(cst.min_height, content_h, cst.font_size) + more);
+            if (has_definite_h(cst.max_height, content_h)) h = std::min(h, len(cst.max_height, content_h, cst.font_size) + more);
+            return h;
+        };
         std::vector<std::vector<FlexItem>> lines(1);
         float line_used = 0.0f;
         for (const Node* n : items) {
@@ -3058,6 +3087,15 @@ struct LayoutCtx {
                     fi.max_w = len(cst.max_width, content_w, cst.font_size);
                     if (cst.box_sizing == BoxSizing::ContentBox) fi.max_w += hpb;
                 }
+                float by_ratio = -1.0f; // width of a stretched image from its height
+                if (n->tag == "img" && st.flex_wrap == FlexWrap::NoWrap) {
+                    const float h = stretched_h(cst);
+                    if (auto img = h >= 0.0f ? find_img_for(n) : nullptr; img && img->width > 0 && img->height > 0) {
+                        const float vpb = std::max(0.0f, len(cst.padding.top, content_w, cst.font_size)) +
+                                          std::max(0.0f, len(cst.padding.bottom, content_w, cst.font_size)) + cst.border_top + cst.border_bottom;
+                        by_ratio = hpb + std::max(0.0f, h - vpb) * static_cast<float>(img->width) / static_cast<float>(img->height);
+                    }
+                }
                 if (!cst.min_width.is_auto()) {
                     if (cst.min_width.unit == Length::Unit::MinContent) {
                         fi.min_w = compute_min_content_width(n, content_w);
@@ -3075,7 +3113,7 @@ struct LayoutCtx {
                         (cst.overflow_x != Overflow::Visible && cst.overflow_x != Overflow::Clip) ||
                         (cst.overflow_y != Overflow::Visible && cst.overflow_y != Overflow::Clip);
                     if (!is_scroll_container) {
-                        float auto_min = compute_content_min_width(n, content_w);
+                        float auto_min = by_ratio >= 0.0f ? by_ratio : compute_content_min_width(n, content_w);
                         if (!cst.width.is_auto() && !cst.width.is_intrinsic()) {
                             float spec_w = len(cst.width, content_w, cst.font_size);
                             if (cst.box_sizing == BoxSizing::ContentBox) spec_w += hpb;
@@ -3102,7 +3140,7 @@ struct LayoutCtx {
                 } else if (cst.width.unit == Length::Unit::MinContent) {
                     fi.basis = compute_min_content_width(n, content_w);
                 } else {
-                    fi.basis = compute_intrinsic_width(n, content_w, 0, unc_basis);
+                    fi.basis = by_ratio >= 0.0f ? by_ratio : compute_intrinsic_width(n, content_w, 0, unc_basis);
                 }
                 fi.basis = std::max(0.0f, fi.basis);
                 fi.hypo = std::clamp(fi.basis, fi.min_w, fi.max_w);
@@ -3139,27 +3177,7 @@ struct LayoutCtx {
                     // CSS Flexbox L1 §9.8: single-line flex container with definite cross size gives
                     // stretched auto-height items a definite cross size before laying out their children.
                     const auto& cst = style_of(fi.node);
-                    AlignItems al = (cst.align_self != AlignItems::Auto) ? cst.align_self : st.align_items;
-                    float forced_h = -1.0f;
-                    if (lines.size() == 1 && content_h > 0.0f && al == AlignItems::Stretch && (st.flex_wrap == FlexWrap::NoWrap || st.align_content == JustifyContent::Stretch) &&
-                        cst.height.is_auto() && !cst.margin.top.is_auto() && !cst.margin.bottom.is_auto()) {
-                        float mt = len(cst.margin.top, content_w, cst.font_size);
-                        float mb = len(cst.margin.bottom, content_w, cst.font_size);
-                        forced_h = std::max(0.0f, content_h - mt - mb);
-                        float vpb = std::max(0.0f, len(cst.padding.top, content_w, cst.font_size)) +
-                                    std::max(0.0f, len(cst.padding.bottom, content_w, cst.font_size)) +
-                                    cst.border_top + cst.border_bottom;
-                        if (has_definite_h(cst.min_height, content_h)) {
-                            float mh = len(cst.min_height, content_h, cst.font_size);
-                            if (cst.box_sizing == BoxSizing::ContentBox) mh += vpb;
-                            forced_h = std::max(forced_h, mh);
-                        }
-                        if (has_definite_h(cst.max_height, content_h)) {
-                            float mh = len(cst.max_height, content_h, cst.font_size);
-                            if (cst.box_sizing == BoxSizing::ContentBox) mh += vpb;
-                            forced_h = std::min(forced_h, mh);
-                        }
-                    }
+                    const float forced_h = lines.size() == 1 ? stretched_h(cst) : -1.0f;
                     auto* saved_a = cur_pending_abs;
                     auto* saved_f = cur_pending_fixed;
                     cur_pending_abs = &fi.pending_abs;
@@ -3334,10 +3352,10 @@ struct LayoutCtx {
     static bool is_bfc_root(const Node* n, const ComputedStyle& st) {
         return (st.display != Display::Block && st.display != Display::ListItem && st.display != Display::Inline) || st.flow_root || st.contain_layout || has_scroll_overflow(st) ||
                st.column_count > 0 || !st.column_width.is_auto() || st.float_mode != FloatMode::None || st.position == Position::Absolute ||
-               st.position == Position::Fixed || n->tag == "html" || n->tag == "fieldset" || is_control(n) || replaced(n);
+               st.position == Position::Fixed || n->tag == "html" || n->tag == "fieldset" || fits_content(n) || replaced(n);
     }
 
-    static bool has_forced_width(const Node* n, const ComputedStyle& st) { return !st.width.is_auto() || replaced(n) || is_control(n); }
+    static bool has_forced_width(const Node* n, const ComputedStyle& st) { return !st.width.is_auto() || replaced(n) || fits_content(n); }
 
     // The margins that meet at the top of a block, as far as its first children show it (CSS 2.1 8.3.1)
     MarginSet top_margins(const Node* n, float w) {
@@ -5023,7 +5041,7 @@ struct LayoutCtx {
             }
             border_w = (iw > 0.0f) ? (iw + horiz_pb)
                                    : (shrink_to_fit ? 0.0f : std::max(0.0f, containing_w - box->mar_l - box->mar_r));
-        } else if (shrink_to_fit || is_control(node) || st.display == Display::Table) {
+        } else if (shrink_to_fit || fits_content(node) || st.display == Display::Table) {
             border_w = compute_intrinsic_width(node, std::max(0.0f, containing_w - box->mar_l - box->mar_r));
         } else {
             border_w = std::max(0.0f, containing_w - box->mar_l - box->mar_r);
@@ -5170,13 +5188,23 @@ struct LayoutCtx {
                 // HTML5 §4.10.5.1.13 Range state: track + thumb painted in paint.cc; no text runs
                 box->content_box.h = 16.0f;
             } else if (node->tag == "select") {
-                float lh = line_height_of(st);
-                std::string label = node->selected_option_label();
-                if (!label.empty()) {
+                const int rows = node->list_rows();
+                const bool menu = rows == 0 && !st.appearance_none;
+                const float lh = menu || rows > 0 ? normal_line_height(st, fonts) : line_height_of(st);
+                const float row_h = rows > 0 ? lh + 1.0f : lh;
+                const float inset = rows > 0 ? 2.0f : menu ? 4.0f : 0.0f;
+                std::vector<std::string> labels;
+                if (rows > 0) labels = node->option_labels();
+                else labels.push_back(node->selected_option_label());
+                if (rows > 0 && labels.size() > static_cast<size_t>(rows)) labels.resize(static_cast<size_t>(rows));
+                float label_y = content_y + (menu ? 1.0f : 0.0f);
+                for (std::string& label : labels) {
                     InlineRun r;
                     r.node = node;
                     r.text = std::move(label);
-                    r.rect = {content_x, content_y, std::max(10.0f, content_w - 16.0f), lh};
+                    r.rect = {content_x + inset, label_y, std::max(0.0f, content_w - select_room(node, st)), lh};
+                    label_y += row_h;
+                    if (r.text.empty()) continue;
                     r.color = st.color;
                     r.font_size = st.font_size;
                     r.font_family = st.font_family;
@@ -5184,7 +5212,7 @@ struct LayoutCtx {
                     r.visible = st.visible;
                     box->inline_runs.push_back(std::move(r));
                 }
-                box->content_box.h = lh;
+                box->content_box.h = rows > 0 ? row_h * static_cast<float>(rows) : lh + (menu ? 2.0f : 0.0f);
             } else {
                 const bool is_btn = (node->tag == "input" &&
                                      (ascii_ieq(type, "submit") || ascii_ieq(type, "button") || ascii_ieq(type, "reset")));
@@ -5237,7 +5265,7 @@ struct LayoutCtx {
                         box->caret_rect = {caret_x, caret_y + 1.0f, 1.5f, std::max(10.0f, lh - 2.0f)};
                     }
                     // HTML §4.10.11: honor explicit <textarea rows="N"> attribute (e.g. rows="1" on search boxes).
-                    int ta_rows = 3;
+                    int ta_rows = 2;
                     if (node->has_attr("rows")) {
                         float parsed_rows = 0.0f;
                         if (parse_float(node->attr("rows"), parsed_rows) && parsed_rows >= 1.0f) {
@@ -5277,6 +5305,8 @@ struct LayoutCtx {
                 }
             }
             }();
+        } else if (is_gauge(node)) {
+            // its content is only for browsers that do not know it
         } else if (stack_low()) {
             truncated = true; // the box stays, without its content
         } else if (st.display == Display::Flex || st.display == Display::InlineFlex) {
@@ -6511,6 +6541,10 @@ bool needs_inline_box(const ComputedStyle& st) {
 float used_line_height(const ComputedStyle& st, FontEngine& fonts) {
     if (st.line_height_px >= 0.0f) return st.line_height_px;
     if (st.line_height >= 0.0f) return st.font_size * st.line_height;
+    return normal_line_height(st, fonts);
+}
+
+float normal_line_height(const ComputedStyle& st, FontEngine& fonts) {
     if (st.font_size <= 0.0f) return 0.0f;
     const FontMetrics m = fonts.metrics(st.font_family, st.font_size, st.font_weight, st.font_italic, st.font_families.get());
     return std::round(m.ascent) + std::round(m.descent) + std::max(0.0f, m.line_height - m.ascent - m.descent);

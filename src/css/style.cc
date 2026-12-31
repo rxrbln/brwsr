@@ -5752,7 +5752,9 @@ constexpr std::string_view kUaCss = R"CSS(
         hr { color: gray; border: 1px solid #9a9a9a; border-bottom-color: #eeeeee; border-right-color: #eeeeee; margin: .5em auto; overflow: hidden; }
         fieldset { margin: 0 2px; border: 2px solid #c0c0c0; padding: .35em .75em .625em; }
         legend { padding: 0 2px; }
-        img, svg, video, canvas, iframe { display: inline-block; }
+        img, svg, video, canvas, iframe, progress, meter { display: inline-block; }
+        progress, meter { box-sizing: border-box; width: 10em; height: 1em; vertical-align: -.2em; }
+        meter { width: 5em; }
         video { object-fit: contain; }
         iframe { border: 2px solid #9a9a9a; }
         audio[controls] { display: inline-block; width: 300px; height: 36px; background-color: #0f172a; border-radius: 6px; }

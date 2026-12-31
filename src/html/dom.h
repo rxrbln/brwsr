@@ -285,6 +285,7 @@ struct Node {
     void select_option_index(int idx);
     std::string selected_option_label() const;
     std::vector<std::string> option_labels() const;
+    int list_rows() const; // a <select> that is a list shows this many options, 0 = a menu
 };
 
 // The sandbox attribute of a frame

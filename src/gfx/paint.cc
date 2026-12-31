@@ -851,12 +851,23 @@ void paint_box_self(const LayoutBox& box, std::vector<DrawCmd>& out, float op, b
                 DisplayList::fill_rect_into(out, {cx, cy + bb.h * 0.22f, bb.w * 0.22f, bb.h * 0.24f}, Color::white(), 1.0f, op);
                 DisplayList::fill_rect_into(out, {cx + bb.w * 0.18f, cy + bb.h * 0.04f, bb.w * 0.36f, bb.h * 0.42f}, Color::white(), 1.0f, op);
             }
-        } else if (box.node->tag == "select" && bb.w > 20.0f) {
+        } else if ((box.node->tag == "progress" || box.node->tag == "meter") && bb.w > 0.0f && bb.h > 0.0f) {
+            const bool meter = box.node->tag == "meter";
+            float lo = 0.0f, hi = 1.0f, val = 0.0f;
+            if (meter) parse_float(box.node->attr("min"), lo);
+            if (!parse_float(box.node->attr("max"), hi) || hi <= lo) hi = lo + 1.0f;
+            const float r = st.appearance_none ? 0.0f : bb.h * 0.5f;
+            DisplayList::fill_rect_into(out, bb, st.appearance_none ? Color::rgb(128, 128, 128) : Color::rgb(239, 239, 239), r, op);
+            if (parse_float(box.node->attr("value"), val) && val > lo) {
+                const Color fill = meter ? Color::rgb(16, 124, 16) : st.appearance_none ? Color::rgb(0, 128, 0) : Color::rgb(0, 117, 255);
+                DisplayList::fill_rect_into(out, {bb.x, bb.y, bb.w * std::min(1.0f, (val - lo) / (hi - lo)), bb.h}, fill, r, op);
+            }
+        } else if (box.node->tag == "select" && bb.w > 20.0f && !st.appearance_none && box.node->list_rows() == 0) {
             float sx = bb.x + bb.w - 14.0f;
             float sy = bb.y + bb.h * 0.5f - 2.0f;
-            DisplayList::fill_rect_into(out, {sx, sy, 8.0f, 1.5f}, Color::rgb(71, 85, 105), 0.5f, op);
-            DisplayList::fill_rect_into(out, {sx + 1.5f, sy + 2.0f, 5.0f, 1.5f}, Color::rgb(71, 85, 105), 0.5f, op);
-            DisplayList::fill_rect_into(out, {sx + 3.0f, sy + 4.0f, 2.0f, 1.5f}, Color::rgb(71, 85, 105), 0.5f, op);
+            DisplayList::fill_rect_into(out, {sx, sy, 8.0f, 1.5f}, st.color, 0.5f, op);
+            DisplayList::fill_rect_into(out, {sx + 1.5f, sy + 2.0f, 5.0f, 1.5f}, st.color, 0.5f, op);
+            DisplayList::fill_rect_into(out, {sx + 3.0f, sy + 4.0f, 2.0f, 1.5f}, st.color, 0.5f, op);
         }
     }
 

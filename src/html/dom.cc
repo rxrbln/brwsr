@@ -649,6 +649,13 @@ std::vector<std::string> Node::option_labels() const {
     return labels;
 }
 
+int Node::list_rows() const {
+    float size = 0.0f;
+    if (!parse_float(attr("size"), size) || size < 1.0f) size = 0.0f;
+    if (has_attr("multiple")) return size > 0.0f ? static_cast<int>(size) : 4;
+    return size >= 2.0f ? static_cast<int>(size) : 0;
+}
+
 bool is_text_editable_input(const Node* n) {
     if (!n || !n->is_element()) return false;
     if (n->tag == "textarea") return true;

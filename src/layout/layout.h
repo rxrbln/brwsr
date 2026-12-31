@@ -99,6 +99,7 @@ struct LayoutBox {
 void clear_svg_raster_cache();
 
 float used_line_height(const ComputedStyle& st, FontEngine& fonts); // in px
+float normal_line_height(const ComputedStyle& st, FontEngine& fonts);
 bool needs_inline_box(const ComputedStyle& st); // an inline element paints more than its text
 
 std::unique_ptr<LayoutBox> compute_layout(const Document& doc,

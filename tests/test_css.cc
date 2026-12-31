@@ -2110,6 +2110,51 @@ void test_flex_column_lines() {
     }
 }
 
+// CSS Flexbox 4.5, CSS Sizing 5.2.2: what gives way in a row; numbers of the reference engine
+void test_controls_in_a_row() {
+    Browser b(1280, 800, true);
+    b.load_html(R"_(<!doctype html><style>body{margin:0}.x{display:flex;width:168px;height:20px}.x>b{width:36px;flex:none}input,select{border:0;margin:0;box-sizing:border-box}</style>
+        <div class=x><b></b><input id=a style="width:100%"></div><div class=x><b></b><input id=b style="width:calc(100% - 1px);padding:0 5px"></div>
+        <div class=x><b></b><select id=c style="width:100%"><option>a long option of this select field</select></div>
+        <div class=x><b></b><input id=d type=range style="width:100%"></div><div class=x><b></b><textarea id=e></textarea></div>
+        <div class=x><b></b><textarea id=f style="max-width:100%"></textarea></div><div class=x><b></b><iframe id=g style="width:100%"></iframe></div>
+        <div class=x><b></b><iframe id=h></iframe></div><div class=x><b></b><img id=i style="width:100%" src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='300' height='40'/%3E"></div>
+        <div><progress id=j value=.5>text</progress></div><div><meter id=k value=.5>text</meter></div><div><progress id=l style="width:100%;height:8px"></progress></div>
+        <div class=x><img id=m style="padding:2px" src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='300' height='40'/%3E"></div><div class=x style="width:60px"><img id=n style="min-width:0" src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='300' height='40'/%3E"></div>
+        <div class=x style="width:400px;align-items:center"><img id=o src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='300' height='40'/%3E"></div>)_", Url::parse("https://controls-in-a-row.test/"));
+    b.update();
+    const struct { const char* id; float x, w; } want[] = {
+        {"a", 36, 132}, {"b", 36, 132}, {"c", 36, 132}, {"d", 36, 132}, {"e", 36, 132}, {"f", 36, 132}, {"g", 36, 172}, {"h", 36, 304}, {"i", 36, 150},
+        {"j", 0, 160}, {"k", 0, 80}, {"l", 0, 1280}, {"m", 0, 124}, {"n", 0, 60}, {"o", 0, 300}};
+    for (const auto& w : want) {
+        const LayoutBox* box = b.layout_root()->find_box(b.document()->get_element_by_id(w.id));
+        const Rect r = box ? box->border_box : Rect{-1, -1, -1, -1};
+        const bool ok = std::fabs(r.x - w.x) < 0.6f && std::fabs(r.w - w.w) < 0.6f;
+        if (!ok) std::fprintf(stderr, "controls_in_a_row %s: %g %g, not %g %g\n", w.id, r.x, r.w, w.x, w.w);
+        CHECK(ok);
+    }
+}
+
+// HTML 15.5: controls without a width of their own
+void test_control_sizes() {
+    Browser b(1280, 800, true);
+    b.load_html(R"_(<!doctype html><style>body{margin:0}textarea,select{border:0;padding:0}</style>
+        <div><textarea id=t></textarea></div><div><textarea id=t2 cols=40 rows=4></textarea></div><div><textarea id=t3 style="display:block"></textarea></div>
+        <div><select id=s><option>abc</select></div><div><select id=s2 style="appearance:none"><option>abc</select></div>
+        <div><select id=l multiple><option>abc<option>de</select></div><div><select id=l2 size=2><option>abc<option>de<option>f</select></div>
+        <div><select id=l3 multiple size=1><option>abc</select></div>)_", Url::parse("https://controls.test/"));
+    b.update();
+    auto box = [&](const char* id) { return b.layout_root()->find_box(b.document()->get_element_by_id(id)); };
+    auto size = [&](const char* id) { return box(id)->border_box; };
+    auto near = [](float a, float c) { return std::fabs(a - c) < 0.6f; };
+    CHECK(size("t").w > 100.0f && near(size("t2").w, size("t").w * 2.0f) && near(size("t2").h, size("t").h * 2.0f));
+    CHECK(near(size("t3").w, size("t").w));
+    CHECK(size("s2").w > 10.0f && near(size("s").w, size("s2").w + 20.0f) && near(size("s").h, size("s2").h + 2.0f));
+    CHECK(near(size("l").w, size("s2").w + 19.0f));
+    CHECK(near(size("l").h, size("l3").h * 4.0f) && near(size("l2").h, size("l3").h * 2.0f));
+    CHECK(box("l")->inline_runs.size() == 2 && box("l2")->inline_runs.size() == 2 && box("s")->inline_runs.size() == 1);
+}
+
 // Quirks Mode 3.5 to 3.7: percentage heights, html and body fill the window; numbers of the reference engine
 void test_heights_in_quirks_mode() {
     Browser b(1280, 744, true);
@@ -3013,6 +3058,8 @@ void run_css_tests() {
     test_unknown_keywords();
     test_floats_in_lines();
     test_flex_column_lines();
+    test_controls_in_a_row();
+    test_control_sizes();
     test_heights_in_quirks_mode();
     test_absolute_in_grid();
     test_line_without_font_size();
