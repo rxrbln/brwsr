@@ -63,6 +63,18 @@ bool is_javascript_url(std::string_view s) {
     return false;
 }
 
+std::string document_origin(const Url& u) {
+    if (u.scheme == "http" || u.scheme == "https") return u.origin();
+    return u.scheme == "file" ? kFileOrigin : "null";
+}
+
+// HTML "crossorigin" attribute: the element's request becomes a CORS request
+void apply_crossorigin(RequestPolicy& policy, bool present, std::string_view value) {
+    if (!present) return;
+    policy.mode = RequestMode::Cors;
+    policy.credentials = ascii_ieq(trim_view(value), "use-credentials") ? CredentialsMode::Include : CredentialsMode::SameOrigin;
+}
+
 std::string html_escape(std::string_view s) {
     std::string out;
     out.reserve(s.size());
@@ -707,6 +719,28 @@ const Url& Browser::client_url(uint32_t document_id) const {
     return it == _frame_urls.end() ? kUnknown : it->second;
 }
 
+HttpRequest Browser::page_request(const Url& url, RequestDestination dest, RequestMode mode, const Url& client) const {
+    HttpRequest req;
+    req.url = url;
+    RequestPolicy& pol = req.policy;
+    pol.origin = document_origin(client);
+    // Cookies of a frame are first-party only while the frame belongs to the site in the address bar
+    pol.site_for_cookies = pol.origin == document_origin(_current_url) || urls_same_site(_current_url, client)
+                               ? document_origin(_current_url) : "null";
+    pol.referrer = client.str();
+    pol.mode = mode;
+    pol.credentials = mode == RequestMode::Cors ? CredentialsMode::SameOrigin : CredentialsMode::Include;
+    pol.destination = dest;
+    return req;
+}
+
+Browser::FetchedMap Browser::fetch_resources(const std::vector<HttpRequest>& reqs, int max_concurrent) {
+    FetchedMap out;
+    auto results = _http.fetch_batch_shared(reqs, max_concurrent);
+    for (size_t i = 0; i < reqs.size(); ++i) out.emplace(reqs[i].url.str(), std::move(results[i]));
+    return out;
+}
+
 bool Browser::navigate(std::string_view url_str, bool push_history) {
     std::string trimmed = trim(url_str);
     if (trimmed.empty()) return false;
@@ -945,13 +979,14 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
         if (!_initial_load_done && initial_load_elapsed_ms() >= kInitialLoadScriptBudgetMs) return false;
         Url u = Url::parse(url_str);
         upgrade_if_csp(u);
-        if (!is_url_allowed_from(_current_url, u) || !is_pna_allowed(_current_url, u) || is_tracker_host(u.host)) return false;
+        const Url& client = client_url(_js.active_document_id());
+        if (!is_url_allowed_from(client, u) || !is_pna_allowed(_current_url, u) || is_tracker_host(u.host)) return false;
         // Module imports are initiated by an already-authorized module script (non-parser-inserted for 'strict-dynamic').
         if (_csp.active() && !_csp.allows("script-src-elem", u.str(), _current_url.origin(), {}, false)) {
             log_console(std::string("[security] Blocked module script by CSP: ") + u.str());
             return false;
         }
-        auto res = _http.fetch_shared(u);
+        auto res = _http.fetch_shared(page_request(u, RequestDestination::Script, RequestMode::Cors, client));
         if (!res || !res->ok() || res->body.empty()) return false;
         out_code = res->body_text();
         return true;
@@ -959,15 +994,16 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
     _js.set_module_batch_prefetcher([this, upgrade_if_csp](const std::vector<std::string>& urls) {
         if (urls.empty()) return;
         if (!_initial_load_done && initial_load_elapsed_ms() >= kInitialLoadScriptBudgetMs) return;
-        std::vector<Url> to_fetch;
+        const Url& client = client_url(_js.active_document_id());
+        std::vector<HttpRequest> to_fetch;
         to_fetch.reserve(urls.size());
         for (const auto& ustr : urls) {
             Url u = Url::parse(ustr);
             upgrade_if_csp(u);
-            if (!is_url_allowed_from(_current_url, u) || !is_pna_allowed(_current_url, u) || is_tracker_host(u.host)) continue;
+            if (!is_url_allowed_from(client, u) || !is_pna_allowed(_current_url, u) || is_tracker_host(u.host)) continue;
             if (_csp.active() && !_csp.allows("script-src-elem", u.str(), _current_url.origin(), {}, false)) continue;
             if (u.scheme == "http" || u.scheme == "https" || u.scheme == "file" || u.scheme == "data") {
-                to_fetch.push_back(std::move(u));
+                to_fetch.push_back(page_request(u, RequestDestination::Script, RequestMode::Cors, client));
             }
         }
         if (!to_fetch.empty()) {
@@ -977,9 +1013,9 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
     _js.set_virtual_time(_headless);
     _js.set_http_fetcher([this, upgrade_if_csp](const JsHttpRequest& req, JsHttpResponse& out_res) -> bool {
         if (!_initial_load_done && initial_load_elapsed_ms() >= kInitialLoadTotalBudgetMs) return false;
+        const Url& client = client_url(req.client_document);
         Url u = Url::resolve(this->base_url(), trim_view(req.url));
         upgrade_if_csp(u);
-        const Url client = client_url(req.client_document);
         if (!is_url_allowed_from(client, u) || !is_pna_allowed(_current_url, u) || !is_pna_allowed(client, u) || is_tracker_host(u.host)) return false;
         if (_csp.active() && !_csp.allows("connect-src", u.str(), _current_url.origin())) {
             log_console(std::string("[security] Blocked fetch/XHR by CSP connect-src: ") + u.str());
@@ -1017,14 +1053,13 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
                 if (is_mp_target) {
                     for (const auto& s : mp_siblings) {
                         if (_prefetched_modulepreload_urls.insert(s).second && s != req_ustr) {
-                            _http.prefetch(s);
+                            _http.prefetch(page_request(Url::parse(s), RequestDestination::Script, RequestMode::Cors));
                         }
                     }
                 }
             }
         }
-        HttpRequest hreq;
-        hreq.url = u;
+        HttpRequest hreq = page_request(u, RequestDestination::Empty, RequestMode::Cors, client);
         hreq.method = req.method;
         hreq.headers.reserve(req.headers.size());
         for (const auto& kv : req.headers) {
@@ -1032,14 +1067,6 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
         }
         hreq.body = req.body;
         hreq.xhr = true;
-        hreq.policy.origin = client.scheme == "file" ? kFileOrigin : client.origin();
-        // The cookies of a frame are first-party only while it belongs to the site of the page
-        const std::string page_origin = _current_url.scheme == "file" ? kFileOrigin : _current_url.origin();
-        hreq.policy.site_for_cookies = hreq.policy.origin == page_origin || urls_same_site(_current_url, client) ? page_origin : "null";
-        hreq.policy.referrer = client.valid ? client.str() : std::string();
-        hreq.policy.mode = RequestMode::Cors;
-        hreq.policy.credentials = CredentialsMode::SameOrigin;
-        hreq.policy.destination = RequestDestination::Empty;
         HttpResponse res = _http.fetch_for_page(hreq);
         if (std::getenv("BRWSR_TRACE")) {
             auto ceit = res.headers.find("content-encoding");
@@ -1781,7 +1808,9 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
             if (_images.size() >= 512) return false;
             if (!_initial_load_done && initial_load_elapsed_ms() >= kInitialLoadTotalBudgetMs) return false;
         }
-        auto res = _http.fetch_shared(u);
+        HttpRequest img_req = page_request(u, RequestDestination::Image);
+        if (img_node) apply_crossorigin(img_req.policy, img_node->has_attr("crossorigin"), img_node->attr("crossorigin"));
+        auto res = _http.fetch_shared(img_req);
         if (!res || !res->ok() || res->body.empty()) {
             if (!is_local) _failed_image_urls.insert(ukey);
             return false;
@@ -2000,9 +2029,12 @@ void Browser::collect_resources(Node* root) {
     walk(root);
 
     if (!fragment_reqs.empty() && (_initial_load_done || initial_load_elapsed_ms() < kInitialLoadTotalBudgetMs)) {
-        std::vector<Url> furls;
-        for (const auto& fr : fragment_reqs) furls.push_back(fr.second);
-        auto fres = _http.fetch_batch_shared(furls, 4, {}, 8000, true);
+        std::vector<HttpRequest> freqs;
+        for (const auto& fr : fragment_reqs) {
+            freqs.push_back(page_request(fr.second, RequestDestination::Empty, RequestMode::SameOrigin));
+            freqs.back().xhr = true;
+        }
+        auto fres = fetch_resources(freqs, 4);
         for (const auto& fr : fragment_reqs) {
             auto it = fres.find(fr.second.str());
             if (it == fres.end() || !it->second || !it->second->ok() || it->second->body.empty()) continue;
@@ -2165,7 +2197,8 @@ void Browser::preload_html_subresources(std::string_view html) {
     std::unordered_set<std::string> seen_preconnect;
     std::unordered_set<std::string> seen_dns;
 
-    auto try_prefetch_url = [&](std::string_view raw_url, std::string_view csp_dir) -> bool {
+    auto try_prefetch_url = [&](std::string_view raw_url, RequestDestination dest, bool cors,
+                                std::string_view attrs) -> bool {
         raw_url = trim_view(raw_url);
         if (raw_url.empty() || queued >= kMaxPreload) return false;
         if (ascii_istarts_with(raw_url, "data:") || ascii_istarts_with(raw_url, "blob:") ||
@@ -2173,10 +2206,17 @@ void Browser::preload_html_subresources(std::string_view html) {
         Url u = Url::resolve(scan_base, raw_url);
         if (!u.valid || (u.scheme != "http" && u.scheme != "https")) return false;
         if (!is_url_allowed_from(_current_url, u) || !is_pna_allowed(_current_url, u) || is_tracker_host(u.host)) return false;
+        const std::string_view csp_dir = dest == RequestDestination::Script  ? "script-src-elem"
+                                         : dest == RequestDestination::Style ? "style-src-elem"
+                                         : dest == RequestDestination::Image ? "img-src" : "";
         if (_csp.active() && !csp_dir.empty() && !_csp.allows(csp_dir, u.str(), _current_url.origin())) return false;
         std::string k = u.str();
         if (!seen_res.insert(k).second) return false;
-        _http.prefetch(k);
+        HttpRequest req = page_request(u, dest, cors ? RequestMode::Cors : RequestMode::NoCors);
+        bool has_crossorigin = false;
+        const std::string_view crossorigin = extract_attr(attrs, "crossorigin", &has_crossorigin);
+        apply_crossorigin(req.policy, has_crossorigin, crossorigin);
+        _http.prefetch(std::move(req));
         ++queued;
         return true;
     };
@@ -2231,7 +2271,8 @@ void Browser::preload_html_subresources(std::string_view html) {
                 const bool is_js = type.empty() || ascii_ieq(type, "module") || is_js_mime_type(type);
                 if (is_js) {
                     std::string_view src = extract_attr(rest, "src");
-                    if (!src.empty()) try_prefetch_url(src, "script-src-elem");
+                    if (!src.empty())
+                        try_prefetch_url(src, RequestDestination::Script, ascii_ieq(type, "module"), rest);
                 }
             }
             pos = find_close_tag_icase(pos, "script");
@@ -2244,14 +2285,12 @@ void Browser::preload_html_subresources(std::string_view html) {
             if (rel.empty() || href.empty()) continue;
             bool is_preconnect = false;
             bool is_dns_prefetch = false;
-            bool is_stylesheet = false;
-            bool is_modulepreload = false;
             bool is_subresource = false;
             for (auto tok : split_ws(rel)) {
                 if (ascii_ieq(tok, "preconnect")) is_preconnect = true;
                 else if (ascii_ieq(tok, "dns-prefetch")) is_dns_prefetch = true;
-                else if (ascii_ieq(tok, "stylesheet")) { is_stylesheet = true; is_subresource = true; }
-                else if (ascii_ieq(tok, "modulepreload")) { is_modulepreload = true; is_subresource = true; }
+                else if (ascii_ieq(tok, "stylesheet")) is_subresource = true;
+                else if (ascii_ieq(tok, "modulepreload")) is_subresource = true;
                 else if (ascii_ieq(tok, "preload")) is_subresource = true;
             }
             if (is_preconnect || is_dns_prefetch) {
@@ -2275,8 +2314,16 @@ void Browser::preload_html_subresources(std::string_view html) {
                 }
             }
             if (is_subresource) {
-                std::string_view csp_dir = is_stylesheet ? "style-src-elem" : (is_modulepreload ? "script-src-elem" : "");
-                try_prefetch_url(href, csp_dir);
+                const std::string_view as = trim_view(extract_attr(rest, "as"));
+                bool module = false;
+                for (auto tok : split_ws(rel)) module = module || ascii_ieq(tok, "modulepreload");
+                const bool font = ascii_ieq(as, "font");
+                RequestDestination dest = RequestDestination::Empty;
+                if (module || ascii_ieq(as, "script")) dest = RequestDestination::Script;
+                else if (font) dest = RequestDestination::Font;
+                else if (ascii_ieq(as, "image")) dest = RequestDestination::Image;
+                else if (as.empty() || ascii_ieq(as, "style")) dest = RequestDestination::Style;
+                try_prefetch_url(href, dest, module || font, rest);
             }
             continue;
         }
@@ -2285,7 +2332,7 @@ void Browser::preload_html_subresources(std::string_view html) {
             std::string_view loading = trim_view(extract_attr(rest, "loading"));
             if (ascii_ieq(loading, "lazy")) continue;
             std::string_view src = extract_attr(rest, "src");
-            if (!src.empty() && try_prefetch_url(src, "img-src")) {
+            if (!src.empty() && try_prefetch_url(src, RequestDestination::Image, false, rest)) {
                 ++img_queued;
             }
         }
@@ -2347,7 +2394,7 @@ bool Browser::sync_stylesheets() {
 
     struct SheetSlot { bool is_inline = false; std::string text_or_url; std::string key; };
     std::vector<SheetSlot> sheet_slots;
-    std::vector<Url> css_urls;
+    std::unordered_map<std::string, HttpRequest> css_reqs;
 
     std::function<void(Node*)> walk = [&](Node* node) {
         if (!node) return;
@@ -2381,7 +2428,9 @@ bool Browser::sync_stylesheets() {
                             log_console(std::string("[security] Blocked stylesheet by CSP style-src: ") + ustr);
                         } else {
                             sheet_slots.push_back({false, ustr, "link:" + ustr});
-                            css_urls.push_back(cu);
+                            HttpRequest req = page_request(cu, RequestDestination::Style);
+                            apply_crossorigin(req.policy, node->has_attr("crossorigin"), node->attr("crossorigin"));
+                            css_reqs.emplace(ustr, std::move(req));
                         }
                     }
                 }
@@ -2405,21 +2454,19 @@ bool Browser::sync_stylesheets() {
     new_keys.reserve(sheet_slots.size());
     for (const auto& s : sheet_slots) new_keys.push_back(s.key);
     if (new_keys == _loaded_sheet_keys) return false;
-    if (!_initial_load_done && !css_urls.empty() && initial_load_elapsed_ms() >= kInitialLoadTotalBudgetMs)
+    if (!_initial_load_done && !css_reqs.empty() && initial_load_elapsed_ms() >= kInitialLoadTotalBudgetMs)
         return false;
     _loaded_sheet_keys = std::move(new_keys);
 
     _author_sheets.clear();
     _author_sheets.reserve(sheet_slots.size());
-    std::vector<Url> missing_css_urls;
+    std::vector<HttpRequest> missing_css;
     for (const auto& slot : sheet_slots) {
         if (!slot.is_inline && _parsed_sheet_cache.find(slot.key) == _parsed_sheet_cache.end()) {
-            Url u = Url::parse(slot.text_or_url);
-            if (u.valid) missing_css_urls.push_back(std::move(u));
+            if (auto rit = css_reqs.find(slot.text_or_url); rit != css_reqs.end()) missing_css.push_back(rit->second);
         }
     }
-    auto css_res = missing_css_urls.empty() ? std::unordered_map<std::string, std::shared_ptr<const HttpResponse>>{}
-                                            : _http.fetch_batch_shared(missing_css_urls, 8);
+    auto css_res = missing_css.empty() ? FetchedMap{} : fetch_resources(missing_css, 8);
 
     // Collect uncached external stylesheets (deduplicated by key) for parallel CSS parsing
     struct ParseJob {
@@ -2477,13 +2524,13 @@ bool Browser::sync_stylesheets() {
     }
     size_t total_imports_fetched = 0;
     for (int depth = 0; depth < kMaxImportDepth && !frontier_keys.empty() && total_imports_fetched < kMaxTotalImports; ++depth) {
-        std::vector<Url> imp_urls;
+        std::vector<HttpRequest> imp_reqs;
         std::vector<std::string> next_frontier;
         for (const auto& skey : frontier_keys) {
             const Stylesheet* sh = sheet_cache_get(skey);
             if (!sh || sh->imports.empty()) continue;
             for (const auto& raw_imp : sh->imports) {
-                if (total_imports_fetched + imp_urls.size() >= kMaxTotalImports) break;
+                if (total_imports_fetched + imp_reqs.size() >= kMaxTotalImports) break;
                 Url iu = Url::parse(raw_imp);
                 if (!iu.valid) {
                     Url sb = sh->base_url.empty() ? base_url() : Url::parse(sh->base_url);
@@ -2503,16 +2550,17 @@ bool Browser::sync_stylesheets() {
                 if (!seen_import_urls.insert(ustr).second) continue;
                 next_frontier.push_back(ikey);
                 if (!sheet_cache_get(ikey) && _failed_sheet_urls.find(ustr) == _failed_sheet_urls.end()) {
-                    imp_urls.push_back(std::move(iu));
+                    imp_reqs.push_back(page_request(iu, RequestDestination::Style));
+                    if (!sh->base_url.empty()) imp_reqs.back().policy.referrer = sh->base_url;
                 }
             }
         }
-        if (!imp_urls.empty()) {
-            total_imports_fetched += imp_urls.size();
-            auto imp_res = _http.fetch_batch_shared(imp_urls, 8);
+        if (!imp_reqs.empty()) {
+            total_imports_fetched += imp_reqs.size();
+            auto imp_res = fetch_resources(imp_reqs, 8);
             std::vector<ParseJob> imp_jobs;
-            for (const auto& iu : imp_urls) {
-                std::string ustr = iu.str();
+            for (const auto& req : imp_reqs) {
+                std::string ustr = req.url.str();
                 std::string ikey = "link:" + ustr;
                 auto it = imp_res.find(ustr);
                 if (it != imp_res.end() && it->second && it->second->ok()) {
@@ -2725,7 +2773,7 @@ void Browser::collect_visible_images() {
         return {};
     };
 
-    std::vector<std::pair<std::string, Url>> img_reqs;
+    std::vector<std::pair<std::string, HttpRequest>> img_reqs;
     std::unordered_set<std::string> seen_keys;
     const size_t total_budget = 256;
     const bool allow_remote_imgs = _initial_load_done || (initial_load_elapsed_ms() < kInitialLoadTotalBudgetMs);
@@ -2737,7 +2785,7 @@ void Browser::collect_visible_images() {
     bool any_deferred_lazy = false;
     _last_lazy_check_scroll_y = _scroll_y;
 
-    auto queue_img = [&](const std::string& raw, bool eager) {
+    auto queue_img = [&](const std::string& raw, bool eager, const Node* img = nullptr) {
         if (raw.empty() || _images.find(raw) != _images.end()) return;
         Url iu = Url::resolve(base_url(), raw);
         if (_csp.upgrade_insecure_requests() && iu.valid && iu.scheme == "http") {
@@ -2765,7 +2813,9 @@ void Browser::collect_visible_images() {
         if (!seen_keys.insert(raw).second) return;
         if (_images.size() + _pending_async_images.size() + img_reqs.size() >= total_budget) return;
         if (!ascii_istarts_with(raw, "data:") && img_reqs.size() >= (eager ? 128u : 96u)) return;
-        img_reqs.emplace_back(raw, std::move(iu));
+        HttpRequest req = page_request(iu, RequestDestination::Image);
+        if (img) apply_crossorigin(req.policy, img->has_attr("crossorigin"), img->attr("crossorigin"));
+        img_reqs.emplace_back(raw, std::move(req));
     };
 
     std::function<void(Node*)> walk = [&](Node* node) {
@@ -2817,13 +2867,13 @@ void Browser::collect_visible_images() {
                             if (by1 < lazy_min_y || by0 > lazy_max_y) {
                                 any_deferred_lazy = true;
                             } else {
-                                queue_img(pick.url, false);
+                                queue_img(pick.url, false, node);
                             }
                         } else {
-                            queue_img(pick.url, false);
+                            queue_img(pick.url, false, node);
                         }
                     } else {
-                        queue_img(pick.url, !lazy);
+                        queue_img(pick.url, !lazy, node);
                     }
                 }
             } else if (node->tag == "video" && node->has_attr("poster")) {
@@ -2842,12 +2892,12 @@ void Browser::collect_visible_images() {
 
         // In interactive mode, ALWAYS fetch remote images asynchronously via zero-copy shared
         // responses on background HTTP workers so FCP and layouts never block on image I/O.
-        std::vector<std::pair<std::string, Url>> sync_reqs;
+        std::vector<std::pair<std::string, HttpRequest>> sync_reqs;
         if (!_headless) {
             for (auto& kv : img_reqs) {
-                if (kv.second.scheme == "http" || kv.second.scheme == "https") {
-                    std::string resolved = kv.second.str();
-                    uint64_t fid = _http.fetch_async_shared(kv.second, 6, false);
+                if (kv.second.url.scheme == "http" || kv.second.url.scheme == "https") {
+                    std::string resolved = kv.second.url.str();
+                    uint64_t fid = _http.fetch_async_shared(kv.second, 6);
                     _pending_async_images[fid] = PendingImageFetch{kv.first, std::move(resolved)};
                 } else {
                     sync_reqs.push_back(std::move(kv));
@@ -2858,14 +2908,14 @@ void Browser::collect_visible_images() {
         }
 
         if (!sync_reqs.empty()) {
-            std::vector<Url> img_urls;
-            img_urls.reserve(sync_reqs.size());
-            for (const auto& kv : sync_reqs) img_urls.push_back(kv.second);
-            auto img_res = _http.fetch_batch_shared(img_urls, 8);
+            std::vector<HttpRequest> reqs;
+            reqs.reserve(sync_reqs.size());
+            for (const auto& kv : sync_reqs) reqs.push_back(kv.second);
+            auto img_res = fetch_resources(reqs, 8);
             std::vector<std::shared_ptr<Image>> decoded(sync_reqs.size());
             global_thread_pool().parallel_for(sync_reqs.size(), [&](size_t i) {
                 if (!_initial_load_done && initial_load_elapsed_ms() >= kInitialLoadTotalBudgetMs + 2000) return;
-                auto it = img_res.find(sync_reqs[i].second.str());
+                auto it = img_res.find(sync_reqs[i].second.url.str());
                 if (it != img_res.end() && it->second && it->second->ok() && !it->second->body.empty()) {
                     auto img = std::make_shared<Image>();
                     if (decode_image(it->second->body.data(), it->second->body.size(), *img))
@@ -2875,7 +2925,7 @@ void Browser::collect_visible_images() {
             for (size_t i = 0; i < sync_reqs.size(); ++i) {
                 if (decoded[i]) {
                     if (decoded[i]->is_animated()) _has_animated_images = true;
-                    cross_nav_img_put(sync_reqs[i].second.str(), decoded[i]);
+                    cross_nav_img_put(sync_reqs[i].second.url.str(), decoded[i]);
                     _images[sync_reqs[i].first] = std::move(decoded[i]);
                 }
             }
@@ -3315,9 +3365,9 @@ void Browser::run_scripts(Node* root) {
 
     auto run_round = [&]() -> RoundResult {
         std::vector<ScriptSlot> slots;
-        std::vector<Url> phase0_urls;
-        std::vector<Url> phase1_urls;
-        std::vector<Url> phase2_urls;
+        std::vector<HttpRequest> phase0_reqs;
+        std::vector<HttpRequest> phase1_reqs;
+        std::vector<HttpRequest> phase2_reqs;
         size_t ext_count = 0;
         std::vector<Node*> onload_links;
         bool hit_batch_limit = false;
@@ -3391,6 +3441,9 @@ void Browser::run_scripts(Node* root) {
                                 } else {
                                     _executed_scripts.insert(node->id);
                                     std::string ustr = su_str;
+                                    HttpRequest sreq = page_request(su, RequestDestination::Script,
+                                                                    is_mod ? RequestMode::Cors : RequestMode::NoCors);
+                                    apply_crossorigin(sreq.policy, node->has_attr("crossorigin"), node->attr("crossorigin"));
                                     // HTML5 §4.12.1.1 Module Map: deduplicate module script URLs
                                     if (!is_mod || _seen_module_urls.insert(ustr).second) {
                                         ++_total_ext_scripts;
@@ -3398,13 +3451,13 @@ void Browser::run_scripts(Node* root) {
                                             (su.scheme == "http" || su.scheme == "https")) {
                                             // Non-blocking <script async> in interactive mode:
                                             // fetch asynchronously and execute upon arrival in drain_async_fetches()!
-                                            uint64_t fid = _http.fetch_async_shared(su, 6, false, AsyncCancelGroup::Navigation);
+                                            uint64_t fid = _http.fetch_async_shared(sreq, 6);
                                             _pending_async_scripts[fid] = PendingScriptFetch{node->id, is_mod, std::move(ustr)};
                                         } else {
                                             slots.push_back({node, node->id, false, is_mod, phase, false, ustr, ustr});
-                                            if (phase == 0u) phase0_urls.push_back(su);
-                                            else if (phase == 1u) phase1_urls.push_back(su);
-                                            else phase2_urls.push_back(su);
+                                            if (phase == 0u) phase0_reqs.push_back(std::move(sreq));
+                                            else if (phase == 1u) phase1_reqs.push_back(std::move(sreq));
+                                            else phase2_reqs.push_back(std::move(sreq));
                                             ++ext_count;
                                         }
                                     }
@@ -3464,17 +3517,10 @@ void Browser::run_scripts(Node* root) {
         // Start speculative background prefetches for defer/module (phase 1) scripts while
         // classic (phase 0) scripts fetch and execute — so slow defer bundles never head-of-line
         // block classic/inline scripts yet start downloading immediately!
-        if (!phase1_urls.empty()) {
-            const size_t pf_lim = std::min<size_t>(phase1_urls.size(), 16u);
-            for (size_t i = 0; i < pf_lim; ++i) {
-                if (phase1_urls[i].scheme == "http" || phase1_urls[i].scheme == "https") {
-                    _http.prefetch(phase1_urls[i].str());
-                }
-            }
-        }
+        for (size_t i = 0; i < std::min<size_t>(phase1_reqs.size(), 16u); ++i) _http.prefetch(phase1_reqs[i]);
 
         size_t ran = 0;
-        auto exec_phase = [&](uint8_t ph, const std::vector<Url>& urls) {
+        auto exec_phase = [&](uint8_t ph, const std::vector<HttpRequest>& reqs) {
             bool has_phase_slot = false;
             for (const auto& s : slots) {
                 if (s.phase == ph) { has_phase_slot = true; break; }
@@ -3483,9 +3529,7 @@ void Browser::run_scripts(Node* root) {
             if ((_is_cancelled && _is_cancelled()) || has_pending_navigation()) return;
             if (!_initial_load_done && initial_load_elapsed_ms() >= kInitialLoadScriptBudgetMs) return;
 
-            auto fetched = urls.empty()
-                ? std::unordered_map<std::string, std::shared_ptr<const HttpResponse>>{}
-                : _http.fetch_batch_shared(urls, 8);
+            auto fetched = reqs.empty() ? FetchedMap{} : fetch_resources(reqs, 8);
             for (const auto& slot : slots) {
                 if (slot.phase != ph) continue;
                 if ((_is_cancelled && _is_cancelled()) || has_pending_navigation()) break;
@@ -3554,9 +3598,9 @@ void Browser::run_scripts(Node* root) {
             }
         };
 
-        exec_phase(0u, phase0_urls);
-        exec_phase(1u, phase1_urls);
-        exec_phase(2u, phase2_urls);
+        exec_phase(0u, phase0_reqs);
+        exec_phase(1u, phase1_reqs);
+        exec_phase(2u, phase2_reqs);
         return RoundResult{ran + onload_links.size(), hit_batch_limit};
     };
 
@@ -4541,7 +4585,7 @@ void Browser::load_web_fonts() {
         Url url;
     };
     std::vector<FontReq> reqs;
-    std::vector<Url> urls;
+    std::vector<HttpRequest> font_reqs;
     for (const auto& sheet : _author_sheets) {
         const Url sbase = sheet.base_url.empty() ? base_url() : Url::parse(sheet.base_url);
         const Url& font_base = sbase.valid ? sbase : base_url();
@@ -4560,7 +4604,7 @@ void Browser::load_web_fonts() {
                 continue;
             }
             if (!_loaded_font_urls.insert(key).second) continue;
-            urls.push_back(fu);
+            font_reqs.push_back(page_request(fu, RequestDestination::Font, RequestMode::Cors));
             reqs.push_back({ff.family, ff.weight, ff.italic, std::move(fu)});
         }
         if (_loaded_font_urls.size() >= 8) break;
@@ -4568,13 +4612,14 @@ void Browser::load_web_fonts() {
     if (reqs.empty()) return;
     if (!_headless) {
         // Non-blocking font-display: swap in interactive mode (never stalls FCP!)
-        for (const auto& rq : reqs) {
-            uint64_t fid = _http.fetch_async_shared(rq.url, 6, false, AsyncCancelGroup::Navigation);
+        for (size_t i = 0; i < reqs.size(); ++i) {
+            const FontReq& rq = reqs[i];
+            uint64_t fid = _http.fetch_async_shared(font_reqs[i], 6);
             _pending_async_fonts[fid] = PendingFontFetch{rq.family, rq.weight, rq.italic};
         }
         return;
     }
-    auto fetched = _http.fetch_batch_shared(urls, 8);
+    auto fetched = fetch_resources(font_reqs, 8);
     std::vector<std::shared_ptr<void>> prepared(reqs.size());
     if (reqs.size() > 1) {
         global_thread_pool().parallel_for(reqs.size(), [&](size_t i) {
@@ -4625,7 +4670,8 @@ bool Browser::sync_iframe_stylesheets(Node* iframe_node, IframeState& st, int64_
 
     struct SheetSlot { bool is_inline = false; std::string text_or_url; std::string key; };
     std::vector<SheetSlot> slots;
-    std::vector<Url> css_urls;
+    std::vector<HttpRequest> css_reqs;
+    const Url client = client_url(_js.responsible_document_id(*iframe_node->iframe_doc));
 
     std::function<void(Node*)> walk = [&](Node* node) {
         if (!node) return;
@@ -4643,10 +4689,11 @@ bool Browser::sync_iframe_stylesheets(Node* iframe_node, IframeState& st, int64_
                 for (auto tok : split_ws(rel)) if (tok == "stylesheet") { is_css = true; break; }
                 if (is_css && (!node->has_attr("media") || eval_media_query(node->attr("media"), menv))) {
                     Url cu = Url::resolve(ibase, node->attr("href"));
-                    if (is_url_allowed_from(_current_url, cu) && !is_tracker_host(cu.host) && css_urls.size() < 24) {
+                    if (is_url_allowed_from(client, cu) && !is_tracker_host(cu.host) && css_reqs.size() < 24) {
                         std::string ustr = cu.str();
                         slots.push_back({false, ustr, "link:" + ustr});
-                        css_urls.push_back(std::move(cu));
+                        css_reqs.push_back(page_request(cu, RequestDestination::Style, RequestMode::NoCors, client));
+                        apply_crossorigin(css_reqs.back().policy, node->has_attr("crossorigin"), node->attr("crossorigin"));
                     }
                 }
             }
@@ -4671,9 +4718,8 @@ bool Browser::sync_iframe_stylesheets(Node* iframe_node, IframeState& st, int64_
 
     st.sheets.clear();
     st.sheets.reserve(slots.size());
-    auto css_res = (css_urls.empty() || (deadline_ms > 0 && mono_ms() >= deadline_ms))
-        ? std::unordered_map<std::string, std::shared_ptr<const HttpResponse>>{}
-        : _http.fetch_batch_shared(css_urls, 6);
+    auto css_res = (css_reqs.empty() || (deadline_ms > 0 && mono_ms() >= deadline_ms))
+        ? FetchedMap{} : fetch_resources(css_reqs, 6);
     const std::string ibase_str = ibase.str();
     for (const auto& slot : slots) {
         if (slot.is_inline) {
@@ -4739,7 +4785,8 @@ size_t Browser::run_iframe_scripts(uint32_t iframe_nid, int64_t deadline_ms, boo
         });
 
         // Batch-fetch all non-tracker external scripts in parallel
-        std::vector<Url> sc_urls;
+        std::vector<HttpRequest> sc_reqs;
+        const Url client = client_url(_js.responsible_document_id(*cur_n->iframe_doc));
         std::vector<uint32_t> script_ids;
         script_ids.reserve(scripts.size());
         for (Node* sc : scripts) {
@@ -4749,13 +4796,15 @@ size_t Browser::run_iframe_scripts(uint32_t iframe_nid, int64_t deadline_ms, boo
             if (raw_src.empty() || ascii_istarts_with(raw_src, "blob:")) continue;
             Url su = Url::resolve(iframe_base_url, raw_src);
             if (!allow_remote && (su.scheme == "http" || su.scheme == "https")) continue;
-            if (is_url_allowed_from(_current_url, su) && !is_tracker_host(su.host) && sc_urls.size() < 64) {
-                sc_urls.push_back(su);
+            if (is_url_allowed_from(client, su) && !is_tracker_host(su.host) && sc_reqs.size() < 64) {
+                const bool is_module = ascii_ieq(trim_view(sc->attr("type")), "module");
+                sc_reqs.push_back(page_request(su, RequestDestination::Script,
+                                               is_module ? RequestMode::Cors : RequestMode::NoCors, client));
+                apply_crossorigin(sc_reqs.back().policy, sc->has_attr("crossorigin"), sc->attr("crossorigin"));
             }
         }
-        auto sc_res = (sc_urls.empty() || (deadline_ms > 0 && mono_ms() >= deadline_ms))
-            ? std::unordered_map<std::string, std::shared_ptr<const HttpResponse>>{}
-            : _http.fetch_batch_shared(sc_urls, 8);
+        auto sc_res = (sc_reqs.empty() || (deadline_ms > 0 && mono_ms() >= deadline_ms))
+            ? FetchedMap{} : fetch_resources(sc_reqs, 8);
 
         size_t ran_in_round = 0;
         for (uint32_t sc_id : script_ids) {
@@ -4795,11 +4844,13 @@ size_t Browser::run_iframe_scripts(uint32_t iframe_nid, int64_t deadline_ms, boo
                     if (!_js.resolve_blob_url(raw_src, code)) fetch_failed = true;
                 } else {
                     Url su = Url::resolve(iframe_base_url, raw_src);
-                    if (!is_url_allowed_from(_current_url, su) || is_tracker_host(su.host)) {
+                    if (!is_url_allowed_from(client, su) || is_tracker_host(su.host)) {
                         fetch_failed = true;
                     } else {
                         auto it = sc_res.find(su.str());
-                        if (it == sc_res.end() || !it->second || !it->second->ok()) {
+                        if (it == sc_res.end() || !it->second || !it->second->ok() ||
+                            (sc->has_attr("integrity") &&
+                             !verify_sri(sc->attr("integrity"), it->second->body.data(), it->second->body.size()))) {
                             fetch_failed = true;
                         } else {
                             sc_url = it->second->final_url.valid ? it->second->final_url : su;
@@ -5231,6 +5282,8 @@ void Browser::load_media_element(Node* node, std::string_view override_src, bool
     if (raw.empty() || ascii_istarts_with(raw, "blob:")) return;
     Url u = Url::resolve(base_url(), raw);
     if (!is_url_allowed_from(_current_url, u) || is_tracker_host(u.host)) return;
+    if (_csp.active() && !_csp.allows("media-src", u.str(), _current_url.origin()))
+        return log_console("[security] Blocked media by CSP media-src: " + u.str());
     const bool is_remote = (u.scheme == "http" || u.scheme == "https");
     if (!allow_remote && is_remote) return;
     const std::string ustr = u.str();
@@ -5244,6 +5297,8 @@ void Browser::load_media_element(Node* node, std::string_view override_src, bool
         if (!_headless) _audio.clear();
     }
     mp->current_src = ustr;
+    HttpRequest req = page_request(u, node->tag == "audio" ? RequestDestination::Audio : RequestDestination::Video);
+    apply_crossorigin(req.policy, node->has_attr("crossorigin"), node->attr("crossorigin"));
 #ifndef BRWSR_KRNL
     if (is_remote && node->tag == "audio") {
         // Use bounded incremental live HTTP streaming for remote <audio> streams
@@ -5261,7 +5316,7 @@ void Browser::load_media_element(Node* node, std::string_view override_src, bool
             m_low.find("mp4") != std::string::npos || m_low.find("webm") != std::string::npos ||
             m_low.find("mpegurl") != std::string::npos;
         if (!needs_container_demux) {
-            if (mp->start_live_stream(_http, u, node, mime_hint)) {
+            if (mp->start_live_stream(_http, u, node, mime_hint, &req.policy)) {
                 if (node->has_attr("autoplay")) {
                     if (!_headless && !_audio.is_open()) _audio.open(48000, 2);
                     mp->play();
@@ -5279,7 +5334,7 @@ void Browser::load_media_element(Node* node, std::string_view override_src, bool
             if (kv.second.node_id == node->id && kv.second.url == ustr) return;
         }
         mp->network_state = 2;
-        uint64_t fid = _http.fetch_async_shared(u, 6, false, AsyncCancelGroup::Navigation);
+        uint64_t fid = _http.fetch_async_shared(req, 6);
         _pending_async_media[fid] = PendingMediaFetch{node->id, ustr};
         return;
     }
@@ -5294,7 +5349,7 @@ void Browser::load_media_element(Node* node, std::string_view override_src, bool
         const int64_t media_deadline = mono_ms() + 4000;
         bool head_ok = false;
         HttpStreamResult sr = _http.fetch_stream(
-            u,
+            req,
             [&](const HttpStreamHead& head) -> bool {
                 head_ok = (head.status >= 200 && head.status < 300);
                 if (!head_ok) return false;
@@ -5320,7 +5375,7 @@ void Browser::load_media_element(Node* node, std::string_view override_src, bool
         media_data = streamed_bytes.data();
         media_size = streamed_bytes.size();
     } else {
-        res = _http.fetch_shared(u);
+        res = _http.fetch_shared(req);
         if (!res || !res->ok() || res->body.empty()) {
             mp->network_state = 3;
             return;

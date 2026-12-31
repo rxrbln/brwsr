@@ -2898,7 +2898,8 @@ void MediaElementPlayer::harvest_live_stream() {
 }
 
 bool MediaElementPlayer::start_live_stream(const HttpClient& http_template, const Url& url,
-                                           Node* target_node, std::string_view mime_hint) {
+                                           Node* target_node, std::string_view mime_hint,
+                                           const RequestPolicy* policy) {
     if (!url.valid) return false;
     clear();
     _live_mode = true;
@@ -2923,7 +2924,7 @@ bool MediaElementPlayer::start_live_stream(const HttpClient& http_template, cons
     const Url target_url = url;
     std::shared_ptr<LiveStreamState> state = _live;
 
-    _live->reader_thread = std::thread([state, ua, h3, target_url]() {
+    _live->reader_thread = std::thread([state, ua, h3, target_url, req_policy = policy ? *policy : RequestPolicy{}]() {
         HttpClient client;
         client.set_user_agent(ua);
         client.set_h3_probe_enabled(h3);
@@ -2931,6 +2932,7 @@ bool MediaElementPlayer::start_live_stream(const HttpClient& http_template, cons
         HttpRequest req;
         req.url = target_url;
         req.method = "GET";
+        req.policy = req_policy;
         req.headers.push_back({"Icy-MetaData", "0"});
 
         const CancelToken cancel = CancelToken::from(state->cancel_gen);
@@ -3008,6 +3010,7 @@ bool MediaElementPlayer::start_live_stream(const HttpClient& http_template, cons
     return true;
 #else
     (void)http_template;
+    (void)policy;
     return false;
 #endif
 }

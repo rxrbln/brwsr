@@ -431,6 +431,14 @@ private:
         std::unordered_set<uint32_t> executed_scripts;
     };
     bool sync_iframe_stylesheets(Node* iframe_node, IframeState& st, int64_t deadline_ms);
+
+    // `client` is the URL of the document that causes the request
+    HttpRequest page_request(const Url& url, RequestDestination dest, RequestMode mode, const Url& client) const;
+    HttpRequest page_request(const Url& url, RequestDestination dest, RequestMode mode = RequestMode::NoCors) const {
+        return page_request(url, dest, mode, _current_url);
+    }
+    using FetchedMap = std::unordered_map<std::string, std::shared_ptr<const HttpResponse>>; // by URL
+    FetchedMap fetch_resources(const std::vector<HttpRequest>& reqs, int max_concurrent);
     std::unordered_map<uint32_t, IframeState> _iframes;
 
     Url _current_url;

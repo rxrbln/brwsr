@@ -231,11 +231,6 @@ public:
     void prefetch_dns(const std::string& host);
     void preconnect(const std::string& url);
     void prefetch(HttpRequest req);
-    void prefetch(const std::string& url) {
-        HttpRequest req;
-        req.url = Url::parse(url);
-        prefetch(std::move(req));
-    }
     void set_async_complete_callback(std::function<void()> cb);
 
     // Persistent disk HTTP cache configuration (SHA-256 hashed filenames, conditional revalidation).

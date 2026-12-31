@@ -22041,6 +22041,12 @@ uint32_t JsEngine::active_document_id() const {
     return st && st->rt ? context_document_id(st->rt.get(), &st->bridge) : 0u;
 }
 
+uint32_t JsEngine::responsible_document_id(const Document& doc) const {
+    const auto& st = _impl->active;
+    if (!doc.root || (st && &doc == st->bridge.doc)) return 0;
+    return st ? ::brwsr::responsible_document_id(&st->bridge, doc.root->id) : static_cast<uint32_t>(doc.root->id);
+}
+
 void JsEngine::detach() { _impl->detach(); }
 
 void JsEngine::set_module_fetcher(ModuleFetcher fn) {
@@ -23530,6 +23536,7 @@ JsEngine::JsEngine() : _impl(std::make_unique<Impl>()) {}
 JsEngine::~JsEngine() = default;
 bool JsEngine::available() const { return false; }
 uint32_t JsEngine::active_document_id() const { return 0; }
+uint32_t JsEngine::responsible_document_id(const Document& doc) const { return doc.root ? static_cast<uint32_t>(doc.root->id) : 0u; }
 void JsEngine::detach() {}
 void JsEngine::set_module_fetcher(ModuleFetcher) {}
 void JsEngine::set_module_batch_prefetcher(ModuleBatchPrefetcher) {}

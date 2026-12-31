@@ -1785,6 +1785,77 @@ void test_expando_survives_gc() {
     CHECK(line_in(console_until(b, "\nfinished\n"), "expando kept"));
 }
 
+// Ordinary subresources from another site
+void test_page_requests() {
+    TestServer other([](const std::string& req) {
+        if (req.compare(0, 7, "GET /s.") == 0) return http_ok("console.log('script ran')", "Content-Type: text/javascript\r\n");
+        if (req.compare(0, 7, "GET /m.") == 0) return http_ok("console.log('module ran')", "Content-Type: text/javascript\r\n");
+        if (req.compare(0, 7, "GET /c.") == 0) return http_ok("@import '/d.css'; #t { width: 123px }", "Content-Type: text/css\r\n");
+        if (req.compare(0, 7, "GET /d.") == 0) return http_ok("#t { height: 45px }", "Content-Type: text/css\r\n");
+        if (req.compare(0, 7, "GET /i.") == 0)
+            return http_ok("<svg xmlns='http://www.w3.org/2000/svg' width='7' height='5'></svg>", "Content-Type: image/svg+xml\r\n");
+        return html("other", "Set-Cookie: st=1; Path=/; SameSite=Strict\r\nSet-Cookie: lx=1; Path=/\r\n");
+    });
+    const std::string o = other.url("", "localhost");
+    TestServer page([&](const std::string& req) {
+        if (req.compare(0, 10, "GET /page ") == 0)
+            return html("<link rel=stylesheet href='" + o + "/c.css'><div id=t></div><img id=i src='" + o + "/i.svg'>"
+                        "<script src='" + o + "/s.js'></script>"
+                        "<script type=module src='" + o + "/m.js'></script>"
+                        "<script>const im = new Image(); im.onload = () => console.log('img ' + im.width); im.src = '" + o + "/i.svg';"
+                        "onload = () => setTimeout(() => { const c = getComputedStyle(document.getElementById('t')); console.log(c.width + ' ' + c.height);"
+                        "console.log('finished'); }, 200)</script>");
+        return html("page");
+    });
+    Browser b(800, 600, true);
+    if (!b.js_engine().available()) return;
+    CHECK(b.navigate(o + "/first") && b.navigate(page.url("/page")));
+    const std::string got = console_until(b, "\nfinished\n");
+    CHECK(line_in(got, "script ran") && line_in(got, "123px 45px") && line_in(got, "img 7"));
+    CHECK(got.find("module ran") == std::string::npos); // needs CORS headers
+    const auto kind = [&](const std::string& path) {
+        const std::string q = other.last("GET " + path);
+        return header_of(q, "Sec-Fetch-Site") + " " + header_of(q, "Sec-Fetch-Mode") + " " + header_of(q, "Sec-Fetch-Dest") +
+               " " + header_of(q, "Origin") + " " + header_of(q, "Referer") + (has(q, "Cookie: ") ? " cookie" : "");
+    };
+    const std::string self = Url::parse(page.url("/")).origin();
+    CHECK(kind("/s.js") == "cross-site no-cors script (none) " + self + "/");
+    CHECK(kind("/c.css") == "cross-site no-cors style (none) " + self + "/");
+    CHECK(kind("/d.css") == "cross-site no-cors style (none) " + o + "/c.css");
+    CHECK(kind("/i.svg") == "cross-site no-cors image (none) " + self + "/");
+    CHECK(kind("/m.js") == "cross-site cors script " + self + " " + self + "/");
+}
+
+// Subresources of a frame are requests of the frame, never of the page around it
+void test_frame_requests() {
+    std::string page_url, frame_url;
+    TestServer srv([&](const std::string& req) {
+        const auto is = [&](const char* path) { return req.compare(0, std::strlen(path), path) == 0; };
+        if (is("GET /page ")) return html("<iframe src='" + frame_url + "/frame'></iframe><iframe sandbox='allow-scripts' src='" + page_url + "/box'></iframe>");
+        if (is("GET /frame "))
+            return html("<link rel=stylesheet href='" + page_url + "/f.css'><script src='" + page_url + "/f.js'></script><script src='/own.js'></script>");
+        if (is("GET /box ")) return html("<script src='" + page_url + "/box.js'></script>");
+        if (is("GET /f.css ")) return http_ok("b { color: red }", "Content-Type: text/css\r\n");
+        if (has(req.substr(0, req.find('\r')), ".js "))
+            return http_ok("console.log('ran " + req.substr(5, req.find(' ', 5) - 5) + "')", "Content-Type: text/javascript\r\n");
+        return html("first", "Set-Cookie: st=1; Path=/; SameSite=Strict\r\nSet-Cookie: lx=1; Path=/\r\n");
+    });
+    page_url = srv.url("");
+    frame_url = srv.url("", "localhost");
+    Browser b(800, 600, true);
+    if (!b.js_engine().available()) return;
+    CHECK(b.navigate(frame_url + "/first") && b.navigate(page_url + "/first") && b.navigate(page_url + "/page"));
+    for (const char* line : {"\nran f.js\n", "\nran own.js\n", "\nran box.js\n"}) CHECK(has(console_until(b, line), line));
+    const auto kind = [&](const std::string& path) {
+        const std::string q = srv.last("GET " + path + " ");
+        return header_of(q, "Sec-Fetch-Site") + " " + header_of(q, "Sec-Fetch-Dest") + " " + header_of(q, "Referer") + " " + header_of(q, "Cookie");
+    };
+    CHECK(kind("/f.js") == "cross-site script " + frame_url + "/ (none)");
+    CHECK(kind("/f.css") == "cross-site style " + frame_url + "/ (none)");
+    CHECK(kind("/own.js") == "same-origin script " + frame_url + "/frame (none)");
+    CHECK(kind("/box.js") == "cross-site script (none) (none)");
+}
+
 // The document that is still loaded counts, not the attributes that the page changes around it
 void test_frame_keeps_origin() {
     std::string other_url;
@@ -1845,6 +1916,27 @@ step();
     CHECK(b.navigate(srv.url("/page")));
     const std::string got = console_until(b, "\nfinished\n");
     for (const char* line : {"collected true", "wrong 0 live true", "nodes true", "finished"}) CHECK(line_in(got, line));
+}
+
+// Audio and video obey media-src like images obey img-src
+void test_media_src() {
+    TestServer other([](const std::string&) { return http_ok("x", "Content-Type: audio/wav\r\n"); });
+    TestServer page([&](const std::string& req) {
+        if (req.compare(0, 10, "GET /page ") != 0) return http_ok("x", "Content-Type: audio/wav\r\n");
+        return html("<audio src='" + other.url("/foreign.wav", "localhost") + "'></audio>"
+                    "<video src='" + other.url("/foreign.mp4", "localhost") + "'></video><audio src='/own.wav'></audio>",
+                    "Content-Security-Policy: media-src 'self'\r\n");
+    });
+    Browser b(800, 600, true);
+    CHECK(b.navigate(page.url("/page")));
+    // Audio is fetched by a thread of its own; what the page allows comes last
+    for (int i = 0; i < 500 && page.requests("GET /own.wav ").empty(); ++i) {
+        b.tick_frame();
+        ::usleep(10000);
+    }
+    CHECK(!page.requests("GET /own.wav ").empty());
+    ::usleep(200000);
+    CHECK(other.requests("GET ").empty());
 }
 
 // A closed shadow root is nowhere on its host; it and the host's class last as long as the root is in use
@@ -1922,6 +2014,9 @@ void run_net_tests() {
     test_node_identity();
     test_expando_survives_gc();
     test_closed_shadow_root();
+    test_page_requests();
+    test_frame_requests();
+    test_media_src();
     std::printf("net tests: %d passed, %d failed\n", g_net_pass, g_net_fail);
     std::fflush(stdout);
 }

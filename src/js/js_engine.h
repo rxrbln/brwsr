@@ -134,6 +134,7 @@ public:
                      std::string* out_result = nullptr, std::string* out_error = nullptr);
     // Root node id of the frame document that runs now, also in its timers and promise jobs; 0 = the page
     uint32_t active_document_id() const;
+    uint32_t responsible_document_id(const Document& doc) const;
     bool eval_in_iframe(Node* iframe, std::string_view code, std::string_view base_url,
                         std::string* out_error = nullptr, bool is_module = false);
     bool dispatch_iframe_window_event(Node* iframe, std::string_view event_type);

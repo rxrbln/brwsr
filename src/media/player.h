@@ -22,6 +22,7 @@ class MediaPipeline;
 namespace brwsr {
 
 class HttpClient;
+struct RequestPolicy;
 struct Url;
 
 class MediaElementPlayer {
@@ -39,7 +40,7 @@ public:
     // Also exposes a synchronous chunk-push API `push_live_chunk(const uint8_t* data, size_t len, std::string_view mime)`
     // so both live HTTP streaming and freestanding `krnl` / deterministic unit tests work cleanly!
     bool start_live_stream(const HttpClient& http_template, const Url& url, Node* target_node,
-                           std::string_view mime_hint = {});
+                           std::string_view mime_hint = {}, const RequestPolicy* policy = nullptr);
     void stop_live_stream();
     bool is_live_stream() const;
     bool push_live_chunk(const uint8_t* data, size_t len, std::string_view mime_hint = {});
