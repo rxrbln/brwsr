@@ -1963,6 +1963,20 @@ void test_grid_item_percentages() {
     CHECK(rect("c").w == 30.0f && rect("c1").y + 5.0f == rect("c").y + rect("c").h);
 }
 
+// word-break and overflow-wrap are apart; only `anywhere` and word-break make the smallest width of a box smaller
+void test_overflow_wrap() {
+    Browser b(800, 600, true);
+    b.load_html(R"(<!doctype html><style>body { margin: 0; font: 20px/20px sans-serif } p { margin: 0; width: 100px } .f { display: flex; width: 100px } .f div { flex: none; width: min-content }</style>
+        <p id=a style="overflow-wrap:break-word;word-break:normal">aaaaaaaaaaaaaaaaaaaa</p><p id=b>aaaaaaaaaaaaaaaaaaaa</p>
+        <p id=c style="word-break:break-all;overflow-wrap:normal">aaa aaaaaaaaaaaaaaaaaaaa</p>
+        <div class=f><div id=d style="overflow-wrap:break-word">aaaaaaaaaaaaaaaaaaaa</div></div><div class=f><div id=e style="overflow-wrap:anywhere">aaaaaaaaaaaaaaaaaaaa</div></div>
+        <div style="display:flex;width:100px"><div id=g style="word-break:break-word">aaaaaaaaaaaaaaaaaaaa</div></div>)", Url::parse("https://wrap.test/"));
+    b.update();
+    auto rect = [&](const char* id) { return b.layout_root()->find_box(b.document()->get_element_by_id(id))->border_box; };
+    CHECK(rect("a").h > 20.0f && rect("b").h == 20.0f && rect("c").h > 20.0f);
+    CHECK(rect("d").w > 100.0f && rect("d").h == 20.0f && rect("e").w < 20.0f && rect("g").w <= 100.0f && rect("g").h > 20.0f);
+}
+
 // getComputedStyle() answers for the text, list, table and border properties
 void test_computed_answers() {
     Browser b(800, 600, true);
@@ -2332,6 +2346,7 @@ void run_css_tests() {
     test_computed_answers();
     test_builtin_sheet();
     test_generated_items();
+    test_overflow_wrap();
     test_grid_item_percentages();
     test_open_functions();
     test_inline_priority();

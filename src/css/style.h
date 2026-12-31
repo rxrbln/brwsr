@@ -160,6 +160,7 @@ void parse_css_font_family(std::string_view val, FontFamily& out_generic,
 enum class ObjectFit : uint8_t { Fill, Cover, Contain, None, ScaleDown };
 enum class BgSize : uint8_t { Auto, Cover, Contain, Explicit };
 enum class WordBreak : uint8_t { Normal, BreakAll, BreakWord };
+enum class OverflowWrap : uint8_t { Normal, BreakWord, Anywhere };
 enum class Direction : uint8_t { Ltr, Rtl };
 enum class WritingMode : uint8_t { HorizontalTb, VerticalRl, VerticalLr };
 constexpr float kNormalLineHeight = -1.0f; // `normal`: the font decides
@@ -648,6 +649,7 @@ struct ComputedStyle {
     float         letter_spacing = 0.0f;
     uint8_t       no_ligatures = 0; // 1 by font-variant-ligatures, 2 by font-feature-settings
     WordBreak     word_break = WordBreak::Normal;
+    OverflowWrap  overflow_wrap = OverflowWrap::Normal;
     Direction     direction = Direction::Ltr;
     WritingMode   writing_mode = WritingMode::HorizontalTb;
     VerticalAlign vertical_align = VerticalAlign::Baseline;

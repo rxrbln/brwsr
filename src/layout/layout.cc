@@ -1666,7 +1666,8 @@ struct LayoutCtx {
                 if (!content && t.space && collapses_spaces(st)) continue;
                 const bool wrap = st.white_space != WhiteSpace::NoWrap && st.white_space != WhiteSpace::Pre;
                 const float full = lines.back().avail + kFitTolerance;
-                if (!wrap || t.space || st.word_break == WordBreak::Normal || (st.word_break == WordBreak::BreakAll ? cur_x + t.w <= full : t.w <= full)) {
+                if (!wrap || t.space || (st.word_break == WordBreak::Normal && st.overflow_wrap == OverflowWrap::Normal) ||
+                    (st.word_break == WordBreak::BreakAll ? cur_x + t.w <= full : t.w <= full)) {
                     place_text(p, t.word, t.w, t.space_w);
                     continue;
                 }
@@ -2188,7 +2189,7 @@ struct LayoutCtx {
                     size_t ws = pos;
                     while (pos < tn && t[pos] != ' ') ++pos;
                     std::string_view w(t.data() + ws, pos - ws);
-                    if (pst.word_break == WordBreak::BreakAll) {
+                    if (pst.word_break != WordBreak::Normal || pst.overflow_wrap == OverflowWrap::Anywhere) {
                         best = std::max(best, widest_character(w, pst));
                         continue;
                     }

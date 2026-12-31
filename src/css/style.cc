@@ -1447,9 +1447,9 @@ void apply_css_wide_keyword(ComputedStyle& st, const ComputedStyle* parent, Prop
     case PropId::LetterSpacing: inherit(&S::letter_spacing); break;
     case PropId::FontVariant:
     case PropId::FontFeatureSettings: inherit(&S::no_ligatures); break;
-    case PropId::WordBreak:
+    case PropId::WordBreak: inherit(&S::word_break); break;
     case PropId::OverflowWrap:
-    case PropId::WordWrap: inherit(&S::word_break); break;
+    case PropId::WordWrap: inherit(&S::overflow_wrap); break;
     case PropId::VerticalAlign: reset(&S::vertical_align, &S::vertical_align_len); break;
     case PropId::TextTransform: inherit(&S::text_transform); break;
     case PropId::TextIndent: inherit(&S::text_indent); break;
@@ -3602,8 +3602,7 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
         break;
     case PropId::OverflowWrap:
     case PropId::WordWrap:
-        if (ascii_ieq(val, "break-word") || ascii_ieq(val, "anywhere")) st.word_break = WordBreak::BreakWord;
-        else st.word_break = WordBreak::Normal;
+        st.overflow_wrap = ascii_ieq(val, "anywhere") ? OverflowWrap::Anywhere : ascii_ieq(val, "break-word") ? OverflowWrap::BreakWord : OverflowWrap::Normal;
         break;
     case PropId::VerticalAlign:
         if (ascii_ieq(val, "top")) st.vertical_align = VerticalAlign::Top;
@@ -4735,6 +4734,7 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
         st.letter_spacing = parent->letter_spacing;
         st.no_ligatures = parent->no_ligatures;
         st.word_break = parent->word_break;
+        st.overflow_wrap = parent->overflow_wrap;
         st.direction = parent->direction;
         st.writing_mode = parent->writing_mode;
         st.visible = parent->visible;
