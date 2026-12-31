@@ -22,6 +22,9 @@ struct LayerBitmap {
     std::vector<uint8_t> rgba;
 };
 
+// The gradient of a DrawOp::Gradient command as an image of its own.
+std::shared_ptr<Image> rasterize_gradient(const DrawCmd& cmd, int w, int h);
+
 class SoftwareRenderer {
 public:
     void resize(int width, int height);

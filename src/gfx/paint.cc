@@ -9,6 +9,8 @@
 #include "gfx/display_index.h"
 #include "gfx/gl_tex_retire.h"
 #include "gfx/svg.h"
+#include "gfx/sw_raster.h"
+#include "gfx/tile_cache.h"
 
 #include <algorithm>
 #include <cmath>
@@ -39,7 +41,7 @@ bool establishes_stacking_context(const LayoutBox& box, bool is_root, bool paren
     // Note: overflow: hidden/scroll/auto does NOT establish a stacking context (CSS 2.1 §9.9.1).
     if (st.opacity < 1.0f || st.isolate || st.mix_blend_mode != BlendMode::Normal ||
         st.backdrop_blur > 0.0f || st.clip_path.kind != ClipPath::Kind::None ||
-        st.filters)
+        st.filters || st.mask)
         return true;
     if (st.has_any_transform()) return true;
     return false;
@@ -179,178 +181,6 @@ struct GradCacheKeyHash {
 std::mutex g_grad_cache_mu;
 #endif
 std::unordered_map<GradCacheKey, std::shared_ptr<Image>, GradCacheKeyHash> g_grad_cache;
-
-// Decodes a `data:image/svg+xml` URL (both `;base64,` and `;utf8,` / percent-encoded forms).
-bool decode_svg_data_url(std::string_view url, std::string& out_xml) {
-    if (!ascii_istarts_with(url, "data:")) return false;
-    size_t comma = url.find(',');
-    if (comma == std::string_view::npos) return false;
-    std::string_view meta = url.substr(5, comma - 5);
-    std::string_view payload = url.substr(comma + 1);
-    if (!ascii_istarts_with(meta, "image/svg+xml")) return false;
-
-    bool is_b64 = false;
-    size_t pos = 0;
-    while (pos < meta.size()) {
-        size_t semi = meta.find(';', pos);
-        std::string_view part = trim_view(meta.substr(pos, semi == std::string_view::npos ? meta.size() - pos : semi - pos));
-        if (ascii_ieq(part, "base64")) is_b64 = true;
-        if (semi == std::string_view::npos) break;
-        pos = semi + 1;
-    }
-
-    if (is_b64) {
-        static constexpr int8_t kDec[128] = {
-            -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
-            -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
-            -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,62,-1,-1,-1,63,
-            52,53,54,55,56,57,58,59,60,61,-1,-1,-1,-1,-1,-1,
-            -1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9,10,11,12,13,14,
-            15,16,17,18,19,20,21,22,23,24,25,-1,-1,-1,-1,-1,
-            -1,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,
-            41,42,43,44,45,46,47,48,49,50,51,-1,-1,-1,-1,-1,
-        };
-        out_xml.clear();
-        out_xml.reserve((payload.size() * 3u) / 4u + 4u);
-        uint32_t acc = 0;
-        int bits = 0;
-        for (unsigned char ch : payload) {
-            if (ch == '=') break;
-            if (ch >= 128) continue;
-            int8_t v = kDec[ch];
-            if (v < 0) continue;
-            acc = (acc << 6) | static_cast<uint32_t>(v);
-            bits += 6;
-            if (bits >= 8) {
-                bits -= 8;
-                out_xml.push_back(static_cast<char>((acc >> bits) & 0xFFu));
-            }
-        }
-        return !out_xml.empty();
-    }
-
-    out_xml = Url::percent_decode(payload);
-    return !out_xml.empty();
-}
-
-struct MaskCacheKey {
-    uint64_t url_h1 = 0;
-    uint64_t url_h2 = 0;
-    uint32_t url_len = 0;
-    uint32_t rgba = 0;
-    uint16_t w = 0;
-    uint16_t h = 0;
-    bool operator==(const MaskCacheKey& o) const noexcept {
-        return url_h1 == o.url_h1 && url_h2 == o.url_h2 && url_len == o.url_len &&
-               rgba == o.rgba && w == o.w && h == o.h;
-    }
-};
-
-struct MaskCacheKeyHash {
-    size_t operator()(const MaskCacheKey& k) const noexcept {
-        uint64_t x = k.url_h1 ^ (k.url_h2 * 0x9E3779B97F4A7C15ULL) ^
-                     (static_cast<uint64_t>(k.rgba) << 32) ^
-                     (static_cast<uint64_t>(k.w) << 16) ^ k.h ^ k.url_len;
-        return static_cast<size_t>(x ^ (x >> 32));
-    }
-};
-
-#ifndef BRWSR_KRNL
-std::mutex g_mask_cache_mu;
-#endif
-std::unordered_map<MaskCacheKey, std::shared_ptr<Image>, MaskCacheKeyHash> g_mask_cache;
-
-// Rasterizes a `data:image/svg+xml` alpha mask and tints it with `fill_color` (cached).
-std::shared_ptr<Image> rasterize_svg_mask_tinted_cached(std::string_view mask_url, int rw, int rh, Color fill_color) {
-    rw = std::clamp(rw, 1, 512);
-    rh = std::clamp(rh, 1, 512);
-    MaskCacheKey key;
-    key.url_h1 = 14695981039346656037ULL;
-    key.url_h2 = 0x243F6A8885A308D3ULL;
-    for (unsigned char c : mask_url) {
-        key.url_h1 ^= c;
-        key.url_h1 *= 1099511628211ULL;
-        key.url_h2 ^= static_cast<uint64_t>(c) + 0x9E3779B97F4A7C15ULL + (key.url_h2 << 6) + (key.url_h2 >> 2);
-        key.url_h2 *= 0xBF58476D1CE4E5B9ULL;
-    }
-    key.url_len = static_cast<uint32_t>(mask_url.size());
-    key.rgba = (static_cast<uint32_t>(fill_color.r) << 24) |
-               (static_cast<uint32_t>(fill_color.g) << 16) |
-               (static_cast<uint32_t>(fill_color.b) << 8) |
-               static_cast<uint32_t>(fill_color.a);
-    key.w = static_cast<uint16_t>(rw);
-    key.h = static_cast<uint16_t>(rh);
-
-    {
-#ifndef BRWSR_KRNL
-        std::lock_guard<std::mutex> lk(g_mask_cache_mu);
-#endif
-        if (auto it = g_mask_cache.find(key); it != g_mask_cache.end()) {
-            return it->second;
-        }
-    }
-
-    std::string svg_xml;
-    if (!decode_svg_data_url(mask_url, svg_xml)) return nullptr;
-
-    auto img = std::make_shared<Image>();
-    if (!decode_svg(svg_xml, rw, rh, Color::rgb(255, 255, 255), *img) || !img->valid()) return nullptr;
-
-    const size_t npx = static_cast<size_t>(img->width) * static_cast<size_t>(img->height);
-    for (size_t i = 0; i < npx; ++i) {
-        uint8_t* p = img->rgba.data() + i * 4u;
-        uint32_t ma = p[3];
-        if (ma == 0) {
-            p[0] = p[1] = p[2] = p[3] = 0;
-        } else {
-            p[0] = fill_color.r;
-            p[1] = fill_color.g;
-            p[2] = fill_color.b;
-            p[3] = static_cast<uint8_t>((static_cast<uint32_t>(fill_color.a) * ma + 127u) / 255u);
-        }
-    }
-
-    {
-#ifndef BRWSR_KRNL
-        std::lock_guard<std::mutex> lk(g_mask_cache_mu);
-#endif
-        if (g_mask_cache.size() >= 256) {
-            for (auto& kv : g_mask_cache) {
-                if (kv.second && kv.second.use_count() == 1 && kv.second->gl_tex_id != 0) {
-                    retire_gl_texture(kv.second->gl_tex_id);
-                    kv.second->gl_tex_id = 0;
-                }
-            }
-            g_mask_cache.clear();
-        }
-        g_mask_cache.emplace(key, img);
-    }
-    return img;
-}
-
-bool parse_mask_dim(std::string_view tok, float ref_px, float font_px, float& out) {
-    tok = trim_view(tok);
-    if (tok.empty() || ascii_ieq(tok, "auto")) return false;
-    bool is_pct = false, is_em = false, is_rem = false;
-    std::string_view num = tok;
-    if (num.ends_with("%")) { is_pct = true; num.remove_suffix(1); }
-    else if (num.ends_with("px") || num.ends_with("PX")) { num.remove_suffix(2); }
-    else if (num.ends_with("rem") || num.ends_with("REM")) { is_rem = true; num.remove_suffix(3); }
-    else if (num.ends_with("em") || num.ends_with("EM")) { is_em = true; num.remove_suffix(2); }
-    float v = 0.0f;
-    if (!parse_float(num, v)) return false;
-    if (is_pct) out = ref_px * (v * 0.01f);
-    else if (is_em) out = v * font_px;
-    else if (is_rem) out = v * 16.0f;
-    else out = v;
-    return true;
-}
-
-const std::string* find_local_mask_prop(const ComputedStyle& st, std::string_view key) {
-    if (!st.custom_props) return nullptr;
-    const auto* e = st.custom_props->find_local(key);
-    return (e && !e->removed && !e->kv.second.empty()) ? &e->kv.second : nullptr;
-}
 
 std::shared_ptr<Image> rasterize_gradient_cached(const CssGradient& grad, float box_w, float box_h) {
     const float rad = (grad.angle_deg - 90.0f) * 0.017453292519943295f;
@@ -671,6 +501,157 @@ void intersect_clip_rect(bool& has_clip, Rect& clip_rect, const Rect& r) {
     }
 }
 
+// The gradient as an image, for areas with many repetitions; the same one as long as something shows it.
+std::shared_ptr<Image> gradient_tile(const DrawCmd& cmd, int w, int h) {
+#ifndef BRWSR_KRNL
+    static std::mutex mu;
+    std::lock_guard<std::mutex> lk(mu);
+#endif
+    static std::unordered_map<uint64_t, std::shared_ptr<Image>> tiles;
+    DrawCmd sized = cmd;
+    sized.rect = {0.0f, 0.0f, static_cast<float>(w), static_cast<float>(h)};
+    const uint64_t key = hash_draw_cmd(14695981039346656037ULL, sized);
+    if (const auto it = tiles.find(key); it != tiles.end()) return it->second;
+    if (tiles.size() >= 256) for (auto it = tiles.begin(); it != tiles.end();) it = it->second.use_count() == 1 ? tiles.erase(it) : std::next(it);
+    return tiles.emplace(key, rasterize_gradient(sized, w, h)).first->second;
+}
+
+// The edge of a box that a layer is clipped to or positioned in.
+Rect fill_box_rect(const LayoutBox& box, FillBox which) {
+    const auto& st = box.style;
+    Rect r = box.border_box;
+    if (which == FillBox::Content) return box.content_box;
+    if (which == FillBox::Padding)
+        r = {r.x + st.border_left, r.y + st.border_top, std::max(0.0f, r.w - st.border_left - st.border_right),
+             std::max(0.0f, r.h - st.border_top - st.border_bottom)};
+    return r;
+}
+
+// Paints one layer with its size, position and repetition (CSS Backgrounds 3 §3); `loaded` is its image.
+void paint_fill_layer(std::vector<DrawCmd>& out, const LayoutBox& box, const FillStyle& fs, size_t i,
+                      const std::shared_ptr<Image>& loaded, float op) {
+    const ComputedStyle& st = box.style;
+    const FillImage& fi = fs.images[i];
+    const Rect area = fill_box_rect(box, FillStyle::at(fs.origins, i, FillBox::Border));
+    const FillBox clip_to = FillStyle::at(fs.clips, i, FillBox::Border);
+    const Rect clip = clip_to == FillBox::None ? compute_subtree_bounds(box, false) : fill_box_rect(box, clip_to);
+    const bool gradient = fi.gradient.stops.size() >= 2;
+    if (clip.empty() || (!gradient && (!loaded || !loaded->has_content()))) return;
+
+    // Natural size and ratio; an SVG with nothing but a viewBox has only the ratio
+    const bool sized = !gradient && !loaded->svg_ratio_only;
+    const float nw = gradient ? 0.0f : static_cast<float>(loaded->width), nh = gradient ? 0.0f : static_cast<float>(loaded->height);
+    const FillSize size = FillStyle::at(fs.sizes, i, FillSize{});
+    auto length = [&](const Length& l, float ref) { return std::max(0.0f, l.resolve(ref, st.font_size, 16.0f, area.w, area.h)); };
+    const bool has_w = size.kind == BgSize::Explicit && !size.w.is_auto(), has_h = size.kind == BgSize::Explicit && !size.h.is_auto();
+    float w = area.w, h = area.h;
+    if (has_w) w = length(size.w, area.w);
+    if (has_h) h = length(size.h, area.h);
+    if (!gradient) {
+        const float sx = area.w / nw, sy = area.h / nh;
+        if (has_w && !has_h) h = w * nh / nw;
+        else if (has_h && !has_w) w = h * nw / nh;
+        else if (!has_w) {
+            const float k = size.kind == BgSize::Cover ? std::max(sx, sy)
+                          : size.kind == BgSize::Contain || !sized ? std::min(sx, sy) : 1.0f;
+            w = nw * k;
+            h = nh * k;
+        }
+    }
+    auto [rx, ry] = FillStyle::at(fs.repeats, i, std::pair{FillRepeat::Repeat, FillRepeat::Repeat});
+    auto rounded = [](float room, float tile) { return room / std::max(1.0f, std::round(room / tile)); };
+    if (!(w > 0.0f) || !(h > 0.0f)) return;
+    if (rx == FillRepeat::Round) {
+        const float to = rounded(area.w, w);
+        if (!has_h && ry != FillRepeat::Round && !gradient) h *= to / w;
+        w = to;
+    }
+    if (ry == FillRepeat::Round) {
+        const float to = rounded(area.h, h);
+        if (!has_w && rx != FillRepeat::Round && !gradient) w *= to / h;
+        h = to;
+    }
+    if (!(w >= 0.01f) || !(h >= 0.01f)) return;
+    const Length px = FillStyle::at(fs.pos_x, i, Length::pct(0.0f)), py = FillStyle::at(fs.pos_y, i, Length::pct(0.0f));
+    float x = area.x + px.resolve(area.w - w, st.font_size, 16.0f, area.w, area.h);
+    float y = area.y + py.resolve(area.h - h, st.font_size, 16.0f, area.w, area.h);
+    // Distance between two repetitions, 0 without repetition
+    auto spacing = [](FillRepeat rep, float room, float tile, float& at, float origin) {
+        if (rep == FillRepeat::NoRepeat) return 0.0f;
+        if (rep != FillRepeat::Space) return tile;
+        const float n = std::floor(room / tile + 1e-3f);
+        if (n < 2.0f) return 0.0f;
+        at = origin;
+        return tile + (room - n * tile) / (n - 1.0f);
+    };
+    const float dx = spacing(rx, area.w, w, x, area.x), dy = spacing(ry, area.h, h, y, area.y);
+    if (dx > 0.0f) x -= std::ceil((x - clip.x) / dx) * dx;
+    if (dy > 0.0f) y -= std::ceil((y - clip.y) / dy) * dy;
+    const float nx = dx > 0.0f ? std::ceil((clip.x + clip.w - x) / dx) : 1.0f;
+    const float ny = dy > 0.0f ? std::ceil((clip.y + clip.h - y) / dy) : 1.0f;
+    if (nx < 1.0f || ny < 1.0f) return;
+
+    DrawCmd cmd;
+    cmd.op = DrawOp::Image;
+    cmd.opacity = op;
+    constexpr float kMaxSingle = 64.0f; // more repetitions of a gradient are drawn from an image
+    if (gradient) {
+        cmd.op = DrawOp::Gradient;
+        cmd.gradient = build_gpu_gradient_params(fi.gradient, w, h, {}, op);
+        if (nx * ny > kMaxSingle) {
+            DrawCmd full = cmd;
+            full.opacity = 1.0f;
+            full.gradient = build_gpu_gradient_params(fi.gradient, w, h, {}, 1.0f);
+            cmd.image = gradient_tile(full, static_cast<int>(std::ceil(w)), static_cast<int>(std::ceil(h)));
+            cmd.gradient.reset();
+            cmd.op = DrawOp::Image;
+        }
+    } else {
+        cmd.image = svg_at_size(loaded, w, h);
+    }
+    DisplayList::push_clip_into(out, clip, clip_to == FillBox::Border ? st.resolve_border_radii(clip.w, clip.h) : CornerRadii{});
+    const bool gaps = (dx > 0.0f && dx != w) || (dy > 0.0f && dy != h);
+    if (cmd.op == DrawOp::Image && !gaps && (dx > 0.0f || dy > 0.0f)) {
+        cmd.tile = {x, y, w, h};
+        cmd.repeat_x = dx > 0.0f;
+        cmd.repeat_y = dy > 0.0f;
+        cmd.rect = {cmd.repeat_x ? clip.x : x, cmd.repeat_y ? clip.y : y, cmd.repeat_x ? clip.w : w, cmd.repeat_y ? clip.h : h};
+        out.push_back(std::move(cmd));
+    } else {
+        for (float row = 0.0f; row < ny; row += 1.0f) {
+            for (float col = 0.0f; col < nx; col += 1.0f) {
+                cmd.rect = {x + col * dx, y + row * dy, w, h};
+                out.push_back(cmd);
+            }
+        }
+    }
+    DisplayList::pop_clip_into(out);
+}
+
+// Paints the mask of a box as a layer that keeps only the part of its group where the mask is.
+void paint_mask(const LayoutBox& box, std::vector<DrawCmd>& out) {
+    const FillStyle& m = *box.style.mask;
+    auto open = [&](LayerComposite how, bool luminance) {
+        auto lp = std::make_shared<LayerParams>();
+        lp->composite = how;
+        lp->luminance = luminance;
+        out.push_back(DisplayList::push_layer_cmd(std::move(lp)));
+    };
+    open(LayerComposite::DstIn, false);
+    for (size_t i = m.images.size(); i-- > 0;) {
+        // The operator of a layer combines it with those below; there are none below the last one
+        const MaskComposite op = i + 1 < m.images.size() ? FillStyle::at(m.composites, i, MaskComposite::Add) : MaskComposite::Add;
+        const bool luminance = FillStyle::at(m.luminance, i, false);
+        const bool own_layer = op != MaskComposite::Add || luminance;
+        if (own_layer)
+            open(op == MaskComposite::Subtract ? LayerComposite::SrcOut : op == MaskComposite::Intersect ? LayerComposite::DstIn
+                 : op == MaskComposite::Exclude ? LayerComposite::Xor : LayerComposite::SrcOver, luminance);
+        paint_fill_layer(out, box, m, i, i < box.mask_images.size() ? box.mask_images[i] : nullptr, 1.0f);
+        if (own_layer) DisplayList::pop_layer_into(out);
+    }
+    DisplayList::pop_layer_into(out);
+}
+
 void paint_box_self(const LayoutBox& box, std::vector<DrawCmd>& out, float op, bool& pushed_clip) {
     const auto& st = box.style;
     if (op <= 0.001f) return;
@@ -699,142 +680,11 @@ void paint_box_self(const LayoutBox& box, std::vector<DrawCmd>& out, float op, b
             }
         }
 
-        // 2. Background color, CSS gradients, CSS mask-image, & background-image (CSS Backgrounds & Masking L1)
-        const std::string* mask_url = find_local_mask_prop(st, "-brwsr-mask-image");
-        bool painted_masked_bg = false;
-        if (mask_url && !bb.empty() && !st.bg_clip_text &&
-            (!st.background.transparent() ||
-             (st.bg_gradient.type != CssGradient::Type::None && st.bg_gradient.stops.size() >= 2))) {
-            // Resolve mask-size (default: fill box for SVG masks with 100% / contain / cover / explicit sizes)
-            float mw = bb.w, mh = bb.h;
-            ObjectFit mfit = ObjectFit::Fill;
-            bool stretch_box = true;
-            if (const std::string* ms = find_local_mask_prop(st, "-brwsr-mask-size")) {
-                std::vector<std::string_view> stoks;
-                size_t si = 0;
-                while (si < ms->size()) {
-                    while (si < ms->size() && is_ascii_space((*ms)[si])) ++si;
-                    size_t ss = si;
-                    while (si < ms->size() && !is_ascii_space((*ms)[si])) ++si;
-                    if (si > ss) stoks.emplace_back(ms->data() + ss, si - ss);
-                }
-                if (!stoks.empty()) {
-                    if (ascii_ieq(stoks[0], "contain")) {
-                        mfit = ObjectFit::Contain;
-                    } else if (ascii_ieq(stoks[0], "cover")) {
-                        mfit = ObjectFit::Cover;
-                    } else if (!ascii_ieq(stoks[0], "auto")) {
-                        float rw = 0.0f, rh = 0.0f;
-                        bool hw = parse_mask_dim(stoks[0], bb.w, st.font_size, rw);
-                        bool hh = (stoks.size() >= 2) ? parse_mask_dim(stoks[1], bb.h, st.font_size, rh) : false;
-                        if (hw && hh) { mw = rw; mh = rh; stretch_box = false; }
-                        else if (hw) { mw = rw; mh = (stoks.size() >= 2 && ascii_ieq(stoks[1], "auto")) ? rw : rw; stretch_box = false; }
-                    }
-                }
-            }
-            int rw = std::clamp(static_cast<int>(std::lround(mw)), 1, 512);
-            int rh = std::clamp(static_cast<int>(std::lround(mh)), 1, 512);
-            std::shared_ptr<Image> masked_img;
-            if (!st.background.transparent() && st.bg_gradient.type == CssGradient::Type::None) {
-                masked_img = rasterize_svg_mask_tinted_cached(*mask_url, rw, rh, st.background);
-            } else if (st.bg_gradient.type != CssGradient::Type::None && st.bg_gradient.stops.size() >= 2) {
-                auto alpha_mask = rasterize_svg_mask_tinted_cached(*mask_url, rw, rh, Color::rgb(255, 255, 255));
-                auto grad_img = rasterize_gradient_cached(st.bg_gradient, mw, mh);
-                if (alpha_mask && alpha_mask->valid() && grad_img && grad_img->valid()) {
-                    auto combined = std::make_shared<Image>();
-                    combined->width = alpha_mask->width;
-                    combined->height = alpha_mask->height;
-                    combined->rgba.resize(static_cast<size_t>(combined->width) * static_cast<size_t>(combined->height) * 4u);
-                    for (int y = 0; y < combined->height; ++y) {
-                        int gy = std::clamp(y * grad_img->height / std::max(1, combined->height), 0, grad_img->height - 1);
-                        for (int x = 0; x < combined->width; ++x) {
-                            int gx = std::clamp(x * grad_img->width / std::max(1, combined->width), 0, grad_img->width - 1);
-                            const uint8_t* gp = grad_img->rgba.data() + (static_cast<size_t>(gy) * grad_img->width + gx) * 4u;
-                            const uint8_t* mp = alpha_mask->rgba.data() + (static_cast<size_t>(y) * combined->width + x) * 4u;
-                            uint8_t* dp = combined->rgba.data() + (static_cast<size_t>(y) * combined->width + x) * 4u;
-                            uint32_t ma = mp[3];
-                            dp[0] = gp[0];
-                            dp[1] = gp[1];
-                            dp[2] = gp[2];
-                            dp[3] = static_cast<uint8_t>((static_cast<uint32_t>(gp[3]) * ma + 127u) / 255u);
-                        }
-                    }
-                    masked_img = std::move(combined);
-                }
-            }
-            if (masked_img && masked_img->valid() && mw >= 1.0f && mh >= 1.0f) {
-                // Resolve mask-position (default 0% 0%)
-                float mx = 0.0f, my = 0.0f;
-                if (!stretch_box) {
-                    if (const std::string* mpos = find_local_mask_prop(st, "-brwsr-mask-position")) {
-                        std::vector<std::string_view> ptoks;
-                        size_t pi = 0;
-                        while (pi < mpos->size()) {
-                            while (pi < mpos->size() && is_ascii_space((*mpos)[pi])) ++pi;
-                            size_t ps = pi;
-                            while (pi < mpos->size() && !is_ascii_space((*mpos)[pi])) ++pi;
-                            if (pi > ps) ptoks.emplace_back(mpos->data() + ps, pi - ps);
-                        }
-                        auto resolve_mpos = [&](std::string_view t, float box_d, float img_d) -> float {
-                            if (ascii_ieq(t, "center")) return (box_d - img_d) * 0.5f;
-                            if (ascii_ieq(t, "left") || ascii_ieq(t, "top")) return 0.0f;
-                            if (ascii_ieq(t, "right") || ascii_ieq(t, "bottom")) return box_d - img_d;
-                            if (t.ends_with("%")) {
-                                float p = 0.0f;
-                                if (parse_float(t.substr(0, t.size() - 1), p)) return (box_d - img_d) * (p * 0.01f);
-                            }
-                            float v = 0.0f;
-                            if (parse_mask_dim(t, box_d, st.font_size, v)) return v;
-                            return 0.0f;
-                        };
-                        if (ptoks.size() == 1) {
-                            mx = resolve_mpos(ptoks[0], bb.w, mw);
-                            my = (bb.h - mh) * 0.5f;
-                        } else if (ptoks.size() >= 2) {
-                            mx = resolve_mpos(ptoks[0], bb.w, mw);
-                            my = resolve_mpos(ptoks[1], bb.h, mh);
-                        }
-                    }
-                }
-                BgRepeat mrep = BgRepeat::Repeat;
-                if (const std::string* mr = find_local_mask_prop(st, "-brwsr-mask-repeat")) {
-                    if (ascii_ieq(*mr, "no-repeat")) mrep = BgRepeat::NoRepeat;
-                    else if (ascii_ieq(*mr, "repeat-x")) mrep = BgRepeat::RepeatX;
-                    else if (ascii_ieq(*mr, "repeat-y")) mrep = BgRepeat::RepeatY;
-                }
-                if (stretch_box || mrep == BgRepeat::NoRepeat || (mw >= bb.w - 0.5f && mh >= bb.h - 0.5f)) {
-                    DrawCmd cmd;
-                    cmd.op = DrawOp::Image;
-                    cmd.rect = {bb.x + mx, bb.y + my, mw, mh};
-                    cmd.image = std::move(masked_img);
-                    cmd.object_fit = mfit;
-                    cmd.opacity = op;
-                    cmd.radii = radii;
-                    out.push_back(std::move(cmd));
-                } else {
-                    DisplayList::push_clip_into(out, bb, radii);
-                    bool rx = (mrep == BgRepeat::Repeat || mrep == BgRepeat::RepeatX);
-                    bool ry = (mrep == BgRepeat::Repeat || mrep == BgRepeat::RepeatY);
-                    float sx = rx ? (mx - std::ceil(mx / mw) * mw) : mx;
-                    float sy = ry ? (my - std::ceil(my / mh) * mh) : my;
-                    DrawCmd cmd;
-                    cmd.op = DrawOp::Image;
-                    cmd.tile = {bb.x + sx, bb.y + sy, mw, mh};
-                    cmd.rect = {rx ? bb.x : cmd.tile.x, ry ? bb.y : cmd.tile.y, rx ? bb.w : mw, ry ? bb.h : mh};
-                    cmd.repeat_x = rx;
-                    cmd.repeat_y = ry;
-                    cmd.image = std::move(masked_img);
-                    cmd.opacity = op;
-                    out.push_back(std::move(cmd));
-                    DisplayList::pop_clip_into(out);
-                }
-                painted_masked_bg = true;
-            }
-        }
-        if (!painted_masked_bg && !st.bg_clip_text && !st.background.transparent()) {
+        // 2. Background color, CSS gradients & background-image (CSS Backgrounds L3)
+        if (!st.bg_clip_text && !st.background.transparent()) {
             DisplayList::fill_rect_into(out, bb, st.background, radii, op);
         }
-        if (!painted_masked_bg && !st.bg_clip_text && st.bg_gradient.type != CssGradient::Type::None && st.bg_gradient.stops.size() >= 2 && !bb.empty()) {
+        if (!st.bg_clip_text && st.bg_gradient.type != CssGradient::Type::None && st.bg_gradient.stops.size() >= 2 && !bb.empty()) {
             if (st.bg_gradient.stops.size() <= static_cast<size_t>(kMaxGpuGradientStops)) {
                 DrawCmd cmd;
                 cmd.op = DrawOp::Gradient;
@@ -1151,13 +1001,34 @@ using LayerPtr = std::shared_ptr<const LayerParams>;
 
 // Opacity, filters and blending of a stacking context, or null if it has none.
 LayerPtr layer_params_for(const ComputedStyle& st) {
-    if (st.opacity >= 1.0f && !st.filters && st.mix_blend_mode == BlendMode::Normal) return nullptr;
+    if (st.opacity >= 1.0f && !st.filters && st.mix_blend_mode == BlendMode::Normal && !st.mask) return nullptr;
     auto lp = std::make_shared<LayerParams>();
     lp->opacity = st.opacity;
     lp->blend = st.mix_blend_mode;
     if (st.filters) lp->filters = *st.filters;
     for (FilterOp& f : lp->filters) if (f.current_color) f.color = st.color;
     return lp;
+}
+
+// Opens the layer of a box. A mask comes after the filters, which then get a layer of their own.
+void open_layer(std::vector<DrawCmd>& out, const LayoutBox& box, const LayerPtr& layer) {
+    if (!box.style.mask || layer->filters.empty()) { out.push_back(DisplayList::push_layer_cmd(layer)); return; }
+    auto outer = std::make_shared<LayerParams>(*layer), inner = std::make_shared<LayerParams>();
+    std::swap(outer->filters, inner->filters);
+    out.push_back(DisplayList::push_layer_cmd(std::move(outer)));
+    out.push_back(DisplayList::push_layer_cmd(std::move(inner)));
+}
+
+void close_layer(std::vector<DrawCmd>& out, size_t start);
+
+// Masks what the box has painted since open_layer() and closes its layer.
+void close_box_layer(std::vector<DrawCmd>& out, size_t start, const LayoutBox& box) {
+    if (!box.style.mask) { close_layer(out, start); return; }
+    const size_t head = box.style.filters && !box.style.filters->empty() ? 2 : 1;
+    if (out.size() == start + head) { out.resize(start); return; }
+    if (head == 2) DisplayList::pop_layer_into(out);
+    paint_mask(box, out);
+    DisplayList::pop_layer_into(out);
 }
 
 // Closes the layer opened at `start`. If its commands do not overlap, a plain opacity is the same
@@ -1360,7 +1231,7 @@ void paint_stacking_context(const LayoutBox& box, std::vector<DrawCmd>& target,
 
     LayerPtr layer = layer_params_for(st);
     const size_t layer_at = out.size();
-    if (layer) out.push_back(DisplayList::push_layer_cmd(layer));
+    if (layer) open_layer(out, box, layer);
 
     bool clip = false;
     paint_box_self(box, out, op, clip);
@@ -1368,7 +1239,7 @@ void paint_stacking_context(const LayoutBox& box, std::vector<DrawCmd>& target,
     if (box.children.empty()) {
         paint_box_scrollbars(box, out, op);
         if (clip) DisplayList::pop_clip_into(out);
-        if (layer) close_layer(out, layer_at);
+        if (layer) close_box_layer(out, layer_at, box);
         if (pushed_clip_path) DisplayList::pop_clip_into(out);
         if (pushed_transform) DisplayList::pop_transform_into(out);
         return;
@@ -1566,7 +1437,7 @@ void paint_stacking_context(const LayoutBox& box, std::vector<DrawCmd>& target,
 
     paint_box_scrollbars(box, out, op);
     if (clip) DisplayList::pop_clip_into(out);
-    if (layer) close_layer(out, layer_at);
+    if (layer) close_box_layer(out, layer_at, box);
     if (pushed_clip_path) DisplayList::pop_clip_into(out);
     if (pushed_transform) DisplayList::pop_transform_into(out);
 

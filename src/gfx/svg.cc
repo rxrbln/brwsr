@@ -1712,4 +1712,24 @@ bool decode_svg(std::string_view svg_xml, int target_w, int target_h, Color curr
     return rasterize_svg_node(svgs[0], target_w, target_h, {.current = current_color}, out, fonts);
 }
 
+std::shared_ptr<Image> svg_at_size(const std::shared_ptr<Image>& img, float w, float h) {
+    if (!img || !img->svg_doc || !(w > 0.0f) || !(h > 0.0f)) return img;
+    // Larger ones are scaled
+    const float k = std::min(1.0f, 2048.0f / std::max(w, h));
+    const int tw = std::max(1, static_cast<int>(std::lround(w * k))), th = std::max(1, static_cast<int>(std::lround(h * k)));
+    if (tw == img->width && th == img->height) return img;
+    const SvgDocument& doc = *img->svg_doc;
+#ifndef BRWSR_KRNL
+    std::lock_guard<std::mutex> lk(doc.mu);
+#endif
+    for (const auto& s : doc.sizes) if (s->width == tw && s->height == th) return s;
+    auto out = std::make_shared<Image>();
+    if (!decode_svg(doc.xml, tw, th, Color::rgb(17, 24, 39), *out) || !out->valid()) return img;
+    // Sizes that nothing shows any more go first
+    if (doc.sizes.size() >= 8)
+        doc.sizes.erase(std::remove_if(doc.sizes.begin(), doc.sizes.end(), [](const auto& s) { return s.use_count() == 1; }), doc.sizes.end());
+    doc.sizes.push_back(out);
+    return out;
+}
+
 } // namespace brwsr

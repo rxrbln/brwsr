@@ -796,6 +796,33 @@ void draw_image(Surface& sf, const DrawCmd& cmd, Rect dst, CornerRadii radii) {
     }
 }
 
+void luminance_to_alpha(uint8_t* px, size_t n) {
+    for (size_t i = 0; i < n; ++i, px += 4) {
+        const uint32_t y = (px[0] * 13933u + px[1] * 46871u + px[2] * 4732u + 32768u) >> 16;
+        px[0] = px[1] = px[2] = 0;
+        px[3] = static_cast<uint8_t>(std::min(y, 255u));
+    }
+}
+
+// Porter-Duff operators for a premultiplied row; partly covered pixels keep a part of what they were.
+void composite_row(uint8_t* row, const RowClipper& rc, const uint8_t* src, uint32_t opacity, LayerComposite op) {
+    for (int x = rc.x0; x < rc.x1; ++x) {
+        const uint32_t cov = rc.cov(x);
+        if (cov == 0) continue;
+        const uint8_t* s = src + static_cast<size_t>(x - rc.x0) * 4u;
+        uint8_t* d = row + static_cast<size_t>(x) * 4u;
+        const uint32_t sa = div255_round(s[3] * opacity), inv_da = 255u - d[3];
+        for (int c = 0; c < 4; ++c) {
+            const uint32_t sc = div255_round(s[c] * opacity);
+            uint32_t v = 0;
+            if (op != LayerComposite::DstIn) v = div255_round(sc * inv_da);
+            if (op == LayerComposite::DstIn) v = div255_round(d[c] * sa);
+            else if (op == LayerComposite::Xor) v = std::min(255u, v + div255_round(d[c] * (255u - sa)));
+            d[c] = static_cast<uint8_t>(cov == 255u ? v : div255_round(v * cov + d[c] * (255u - cov)));
+        }
+    }
+}
+
 // Rasterises command lists. Offscreen groups live on a heap stack, so nesting depth is unlimited.
 class Interpreter {
 public:
@@ -960,7 +987,9 @@ private:
     // Opens a surface with the visible content of a layer and the part of its effect that is visible.
     bool push_layer(const DrawCmd& cmd, const GroupInfo& g) {
         Surface& sf = top();
-        if (!cmd.layer || cmd.layer->opacity <= 0.0f || g.content.empty() || sf.clip().empty()) return false;
+        if (!cmd.layer || sf.clip().empty()) return false;
+        if (cmd.layer->covers_group()) return push_covering_layer(cmd, g);
+        if (cmd.layer->opacity <= 0.0f || g.content.empty()) return false;
         const float o = filter_outset(cmd.layer->filters) * sf.scale;
         const Rect c = sf.map(g.content);
         const IClip content = pixel_bounds({c.x - 1.0f, c.y - 1.0f, c.w + 2.0f, c.h + 2.0f});
@@ -995,6 +1024,28 @@ private:
         off.target = target;
         off.layer = cmd.layer;
         const double inv[6] = {k, 0, 0, k, -ox, -oy};
+        std::copy(inv, inv + 6, off.inv);
+        push_surface(std::move(off));
+        return true;
+    }
+
+    // Like push_layer(), for a layer that also acts on the visible part of its group outside of its content.
+    bool push_covering_layer(const DrawCmd& cmd, const GroupInfo& g) {
+        Surface& sf = top();
+        const Rect c = sf.map(g.content);
+        IClip area = sf.clip().intersect(pixel_bounds({c.x - 1.0f, c.y - 1.0f, c.w + 2.0f, c.h + 2.0f}));
+        if (g.content.empty() || area.empty()) area = {sf.clip().x0, sf.clip().y0, sf.clip().x0 + 1, sf.clip().y0 + 1};
+        const double want = static_cast<double>(area.x1 - area.x0) * (area.y1 - area.y0);
+        const double k = want > surface_room() ? std::sqrt(surface_room() / want) : 1.0;
+        Surface off;
+        off.scale = static_cast<float>(sf.scale * k);
+        off.w = std::max(1, static_cast<int>(std::ceil((area.x1 - area.x0) * k)));
+        off.h = std::max(1, static_cast<int>(std::ceil((area.y1 - area.y0) * k)));
+        off.shift_x = static_cast<float>((sf.shift_x - area.x0) * k);
+        off.shift_y = static_cast<float>((sf.shift_y - area.y0) * k);
+        off.target = sf.clip();
+        off.layer = cmd.layer;
+        const double inv[6] = {k, 0, 0, k, -area.x0 * k, -area.y0 * k};
         std::copy(inv, inv + 6, off.inv);
         push_surface(std::move(off));
         return true;
@@ -1048,6 +1099,8 @@ private:
                 blend = off.layer->blend;
             }
         }
+        if (off.layer && off.layer->luminance) luminance_to_alpha(off.own.data(), off.own.size() / 4u);
+        const LayerComposite composite = off.layer ? off.layer->composite : LayerComposite::SrcOver;
         std::vector<uint8_t> line(static_cast<size_t>(off.target.x1 - off.target.x0) * 4u);
         std::vector<uint8_t> cov(blend != BlendMode::Normal ? line.size() / 4u : 0u);
         for (int y = off.target.y0; y < off.target.y1; ++y) {
@@ -1056,6 +1109,10 @@ private:
             const bool opaque = smp.row(off.inv[0] * px + off.inv[2] * py + off.inv[4],
                                         off.inv[1] * px + off.inv[3] * py + off.inv[5],
                                         off.inv[0], off.inv[1], rc.x1 - rc.x0, line.data());
+            if (composite != LayerComposite::SrcOver) {
+                composite_row(sf.px_row(y), rc, line.data(), opacity, composite);
+                continue;
+            }
             if (blend == BlendMode::Normal) {
                 premul_row(sf.px_row(y), rc, line.data(), opacity, opaque);
                 continue;
@@ -1225,6 +1282,26 @@ bool SoftwareRenderer::render_layer(const std::vector<DrawCmd>& cmds, const Disp
     in.run(out.rgba.data(), out.w, out.h, {0, 0, out.w, out.h}, scale,
            static_cast<float>(-px.x0), static_cast<float>(-px.y0), push, g->end + 1);
     return true;
+}
+
+std::shared_ptr<Image> rasterize_gradient(const DrawCmd& cmd, int w, int h) {
+    auto img = std::make_shared<Image>();
+    img->width = w;
+    img->height = h;
+    img->rgba.assign(static_cast<size_t>(w) * static_cast<size_t>(h) * 4u, 0);
+    Surface sf;
+    sf.fb = img->rgba.data();
+    sf.w = w;
+    sf.h = h;
+    sf.clips.push_back({0, 0, w, h});
+    sf.clip_has_rc.push_back(false);
+    draw_gradient(sf, cmd, {0.0f, 0.0f, static_cast<float>(w), static_cast<float>(h)}, {});
+    for (size_t i = 0; i < img->rgba.size(); i += 4) {
+        uint8_t* p = img->rgba.data() + i;
+        if (p[3] == 0 || p[3] == 255) continue;
+        for (int c = 0; c < 3; ++c) p[c] = static_cast<uint8_t>(std::min(255u, (p[c] * 255u + p[3] / 2u) / p[3]));
+    }
+    return img;
 }
 
 void SoftwareRenderer::render(const DisplayList& dl, FontEngine& fonts, float scroll_y) {

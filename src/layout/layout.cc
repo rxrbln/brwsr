@@ -2376,6 +2376,7 @@ struct LayoutCtx {
             tb->style.filters.reset();
             tb->style.backdrop_blur = 0.0f;
             tb->style.mix_blend_mode = BlendMode::Normal;
+            tb->style.mask = {};
             tb->style.isolate = false;
             tb->style.column_count = 0;
             tb->style.column_width = Length::auto_len();
@@ -3896,6 +3897,7 @@ struct LayoutCtx {
                     cell->style.shadow = BoxShadow{};
                     cell->style.outline_width = 0.0f;
                     cell->style.opacity = 1.0f;
+                    cell->style.mask = {};
                     cell->style.transforms.clear();
                     cell->style.translate_x = cell->style.translate_y = Length::px(0.0f);
                     cell->style.scale_x = cell->style.scale_y = 1.0f;
@@ -4633,6 +4635,7 @@ struct LayoutCtx {
                     ab->style.filters.reset();
                     ab->style.backdrop_blur = 0.0f;
                     ab->style.mix_blend_mode = BlendMode::Normal;
+                    ab->style.mask = {};
                     ab->style.isolate = false;
                     ab->style.column_count = 0;
                     ab->style.column_width = Length::auto_len();
@@ -4791,7 +4794,7 @@ struct LayoutCtx {
                                 cst.border_bottom == 0.0f && cst.border_left == 0.0f &&
                                 cbox->pad_t == 0.0f && cbox->pad_b == 0.0f && cbox->pad_l == 0.0f && cbox->pad_r == 0.0f &&
                                 !cst.shadow.present && cst.opacity >= 1.0f && !cst.filters &&
-                                cst.mix_blend_mode == BlendMode::Normal && !cst.has_any_transform() &&
+                                cst.mix_blend_mode == BlendMode::Normal && !cst.mask && !cst.has_any_transform() &&
                                 cst.position == Position::Static && cst.height.is_auto();
                             if (splittable) {
                                 append_inline_lines(cbox->inline_runs, cbox->mar_t, cbox->mar_b, seg_frags);
@@ -5400,7 +5403,7 @@ bool hit_establishes_stacking_context(const LayoutBox& box, bool is_root, bool p
     if (!st.z_index_auto && (st.position != Position::Static || parent_flex_or_grid)) return true;
     if (st.opacity < 1.0f || st.isolate || st.mix_blend_mode != BlendMode::Normal ||
         st.backdrop_blur > 0.0f || st.clip_path.kind != ClipPath::Kind::None ||
-        st.filters)
+        st.filters || st.mask)
         return true;
     if (st.has_any_transform()) return true;
     return false;
@@ -5749,6 +5752,15 @@ bool materialize_deferred_svg(Image& img, FontEngine* fonts) {
     return img.valid_unlocked();
 }
 
+void LayoutBox::attach_mask_images(const ImageCache& images) {
+    if (!style.mask) return;
+    mask_images.assign(style.mask->images.size(), nullptr);
+    for (size_t i = 0; i < mask_images.size(); ++i) {
+        const auto it = images.find(style.mask->images[i].url);
+        if (it != images.end() && it->second && it->second->valid()) mask_images[i] = it->second;
+    }
+}
+
 std::unique_ptr<LayoutBox> compute_layout(const Document& doc,
                                           const StyleMap& styles,
                                           FontEngine& fonts,
@@ -5816,6 +5828,7 @@ std::unique_ptr<LayoutBox> compute_layout(const Document& doc,
 
         std::function<void(LayoutBox&, bool, bool)> finalize_box = [&](LayoutBox& b, bool collect_ext, bool is_doc_root) {
             if (b.node && bidx.find(b.node) == bidx.end()) bidx.emplace(b.node, &b);
+            b.attach_mask_images(images);
             if (b.node && b.node->is_element() && b.node->tag == "svg" && !b.image &&
                 b.style.visible && !b.style.visually_hidden &&
                 b.content_box.w >= 1.0f && b.content_box.h >= 1.0f) {

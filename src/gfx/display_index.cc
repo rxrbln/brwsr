@@ -87,7 +87,7 @@ void DisplayIndex::build(const std::vector<DrawCmd>& cmds) {
         g.end = end;
         clips.resize(clip_base);
         clip_base = o.clip_base;
-        if (open.empty()) return;
+        if (open.empty() || (cmds[g.start].layer && cmds[g.start].layer->composite == LayerComposite::DstIn)) return;
         const float* m = cmds[g.start].transform; // identity for layers
         Rect r = rect_transform(m, g.content);
         if (cmds[g.start].layer && !r.empty()) {

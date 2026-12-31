@@ -414,14 +414,10 @@ void test_css_mask_non_inheriting() {
         <span id="icon" class="i-mdi:download"><span id="child"></span></span>
         <span id="none" class="i-mdi:download cleared"></span>
     )HTML");
-    const auto* icon_entry = s["icon"].custom_props ? s["icon"].custom_props->find_local("-brwsr-mask-image") : nullptr;
-    CHECK(icon_entry != nullptr && !icon_entry->removed && icon_entry->kv.second.rfind("data:image/svg+xml", 0) == 0);
-    const auto* size_entry = s["icon"].custom_props ? s["icon"].custom_props->find_local("-brwsr-mask-size") : nullptr;
-    CHECK(size_entry != nullptr && !size_entry->removed && size_entry->kv.second == "100% 100%");
-    const auto* child_entry = s["child"].custom_props ? s["child"].custom_props->find_local("-brwsr-mask-image") : nullptr;
-    CHECK(child_entry == nullptr || child_entry->removed);
-    const auto* none_entry = s["none"].custom_props ? s["none"].custom_props->find_local("-brwsr-mask-image") : nullptr;
-    CHECK(none_entry == nullptr || none_entry->removed);
+    const FillStyleRef& icon = s["icon"].mask;
+    CHECK(icon && icon->images.size() == 1 && icon->images[0].url.rfind("data:image/svg+xml", 0) == 0);
+    CHECK(icon && icon->sizes.size() == 1 && icon->sizes[0].w == Length::pct(100.0f) && icon->sizes[0].h == Length::pct(100.0f));
+    CHECK(!s["child"].mask && !s["none"].mask);
 }
 
 // A random selector with a predicate that decides it by exhaustive search, independent of the matcher.
@@ -771,8 +767,8 @@ std::string style_text(const StyleMap& styles, const Node* n, size_t n_props) {
         const std::string* v = it->second.custom_props ? it->second.custom_props->lookup("--m" + std::to_string(k)) : nullptr;
         out += v ? "1" : "0";
     }
-    const auto* mask = it->second.custom_props ? it->second.custom_props->find_local("-brwsr-mask-image") : nullptr;
-    return mask && !mask->removed ? out + mask->kv.second : out;
+    if (it->second.mask) for (const FillImage& i : it->second.mask->images) out += i.url;
+    return out;
 }
 
 // Applies pending changes and compares every visible element with a complete computation.
@@ -916,7 +912,7 @@ void test_invalidation_cases() {
         CHECK(ok);
     }
 
-    // Masks are kept in the element's own custom properties
+    // Masks are not inherited
     Styled m(".on > #x, .on + #y { mask-image: url(m.svg) }", "<div id=c><p id=x><b id=z></b></p></div><p id=y></p>");
     update_styles(*m.doc, m.sheets, MediaEnv{}, m.styles);
     m.doc->dirty_style = false;
@@ -1544,7 +1540,7 @@ std::string painted_text(const LayoutBox& root) {
                       b.border_box.w, b.border_box.h, s.opacity, s.border_radius_tl, s.border_radius_br, s.outline_width, s.shadow.present, s.shadow.blur,
                       s.bg_gradient.stops.size(), s.pointer_events_none, s.underline);
         out += buf;
-        if (const auto* mask = s.custom_props ? s.custom_props->find_local("-brwsr-mask-image") : nullptr; mask && !mask->removed) out += " " + mask->kv.second;
+        if (s.mask) for (const FillImage& i : s.mask->images) out += " " + i.url;
         for (Color c : {s.color, s.background, s.border_top_color, s.border_left_color, s.outline_color}) color(c);
         for (const InlineRun& r : b.inline_runs) {
             std::snprintf(buf, sizeof buf, "\n  run %u [%g %g %g %g] op%g r%g u%d l%d ", r.node ? r.node->id : 0u, r.rect.x, r.rect.y, r.rect.w, r.rect.h,

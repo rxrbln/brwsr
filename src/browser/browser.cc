@@ -3482,7 +3482,7 @@ void Browser::collect_visible_images() {
     bool any_deferred_lazy = false;
     _last_lazy_check_scroll_y = _scroll_y;
 
-    auto queue_img = [&](const std::string& raw, bool eager, const Node* img = nullptr) {
+    auto queue_img = [&](const std::string& raw, bool eager, const Node* img = nullptr, bool mask = false) {
         if (raw.empty() || _images.find(raw) != _images.end()) return;
         Url iu = Url::resolve(base_url(), raw);
         if (_csp.upgrade_insecure_requests() && iu.valid && iu.scheme == "http") {
@@ -3512,7 +3512,12 @@ void Browser::collect_visible_images() {
         if (!ascii_istarts_with(raw, "data:") && img_reqs.size() >= (eager ? 128u : 96u)) return;
         HttpRequest req = page_request(iu, RequestDestination::Image);
         if (img) apply_crossorigin(req.policy, img->has_attr("crossorigin"), img->attr("crossorigin"));
+        else if (mask) apply_crossorigin(req.policy, true, "");
         img_reqs.emplace_back(raw, std::move(req));
+    };
+    auto queue_masks = [&](const ComputedStyle& st) {
+        if (!st.mask) return;
+        for (const FillImage& i : st.mask->images) if (!i.url.empty()) queue_img(i.url, true, nullptr, true);
     };
 
     walk_nodes(_doc->root.get(), true, [&](Node* node) {
@@ -3523,12 +3528,15 @@ void Browser::collect_visible_images() {
                 if (sit->second.display == Display::None) return false;
                 if (!sit->second.background_image.empty())
                     queue_img(sit->second.background_image, true);
+                queue_masks(sit->second);
                 if (sit->second.before_style && sit->second.before_style->display != Display::None &&
                     !sit->second.before_style->background_image.empty())
                     queue_img(sit->second.before_style->background_image, true);
+                if (sit->second.before_style && sit->second.before_style->display != Display::None) queue_masks(*sit->second.before_style);
                 if (sit->second.after_style && sit->second.after_style->display != Display::None &&
                     !sit->second.after_style->background_image.empty())
                     queue_img(sit->second.after_style->background_image, true);
+                if (sit->second.after_style && sit->second.after_style->display != Display::None) queue_masks(*sit->second.after_style);
             }
             if (node->tag == "img" || node->tag == "a-img") {
                 const SrcsetPick pick = select_source(node);
@@ -3949,6 +3957,7 @@ bool Browser::drain_async_fetches() {
                             box->bg_image = bit->second;
                         }
                     }
+                    box->attach_mask_images(_images);
                     if (box->node && box->node->is_element()) {
                         if (box->node->tag == "img") {
                             if (box->node->media_image && box->node->media_image->valid()) {

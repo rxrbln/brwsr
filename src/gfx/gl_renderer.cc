@@ -750,7 +750,7 @@ struct GlRenderer::Impl {
         uint64_t key = 14695981039346656037ULL;
         // Opacity and blending apply when the texture is drawn and are left out of the key.
         DrawCmd head = DisplayList::push_layer_cmd(std::make_shared<LayerParams>(
-            LayerParams{1.0f, BlendMode::Normal, cmds[push].layer->filters}));
+            LayerParams{1.0f, BlendMode::Normal, cmds[push].layer->filters, LayerComposite::SrcOver, false}));
         head.rect = visible;
         head.blur = scale;
         head.radius = scale;

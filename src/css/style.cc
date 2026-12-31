@@ -914,8 +914,7 @@ std::shared_ptr<CustomPropMap> make_child_custom_layer(const std::shared_ptr<con
     for (size_t i = chain.size(); i-- > 0;) {
         const CustomPropMap* layer = chain[i];
         auto apply_entry = [&](const CustomPropMap::Entry& e) {
-            // Skip internal non-inheriting entries (e.g. CSS mask metadata) and non-inheriting @property entries
-            if (e.kv.first.rfind("-brwsr-", 0) == 0) return;
+            // Skip non-inheriting @property entries
             if (m->non_inheriting_defaults &&
                 m->non_inheriting_defaults->find(e.kv.first) != m->non_inheriting_defaults->end()) {
                 return;
@@ -959,44 +958,6 @@ void set_custom_prop(ComputedStyle& st, std::string_view prop, std::string_view 
     }
     auto m = make_child_custom_layer(st.custom_props);
     m->set_local(prop, value);
-    st.custom_props = std::move(m);
-}
-
-// Stores an internal non-inheriting property (prefixed with "-brwsr-") strictly on this element's own layer.
-void set_local_non_inheriting_prop(ComputedStyle& st, std::string_view key, std::string_view value) {
-    if (!st.custom_props) {
-        auto m = std::make_shared<CustomPropMap>();
-        m->set_local(key, value);
-        m->has_non_inheriting_local = true;
-        st.custom_props = std::move(m);
-        return;
-    }
-    if (const auto* cur = st.custom_props->find_local(key); cur && !cur->removed && cur->kv.second == value) {
-        if (st.custom_props->has_non_inheriting_local) return;
-    }
-    if (st.custom_props.use_count() == 1) {
-        auto* m = const_cast<CustomPropMap*>(st.custom_props.get());
-        m->set_local(key, value);
-        m->has_non_inheriting_local = true;
-        return;
-    }
-    auto m = make_child_custom_layer(st.custom_props);
-    m->set_local(key, value);
-    m->has_non_inheriting_local = true;
-    st.custom_props = std::move(m);
-}
-
-void clear_local_non_inheriting_prop(ComputedStyle& st, std::string_view key) {
-    if (!st.custom_props) return;
-    const auto* cur = st.custom_props->find_local(key);
-    if (!cur || cur->removed) return;
-    if (st.custom_props.use_count() == 1) {
-        auto* m = const_cast<CustomPropMap*>(st.custom_props.get());
-        m->erase_local(key);
-        return;
-    }
-    auto m = make_child_custom_layer(st.custom_props);
-    m->erase_local(key);
     st.custom_props = std::move(m);
 }
 
@@ -1541,176 +1502,463 @@ void unset_property(ComputedStyle& st, const ComputedStyle* parent, PropId pid) 
     apply_css_wide_keyword(st, parent, pid, CssWideKw::Unset);
 }
 
-// Applies CSS Masking L1 properties (`mask`, `mask-image`, `mask-size`, `mask-repeat`, `mask-position`,
-// and their `-webkit-` aliases) into element-local non-inheriting metadata consumed by paint.cc.
-void apply_mask_decl(ComputedStyle& st, const ComputedStyle* parent, std::string_view prop,
-                     std::string_view raw_val, ExpansionBudget* budget) {
-    auto is_mask_shorthand = [](std::string_view p) {
-        return p == "mask" || p == "-webkit-mask";
-    };
-    auto is_mask_image = [](std::string_view p) {
-        return p == "mask-image" || p == "-webkit-mask-image";
-    };
-    auto is_mask_size = [](std::string_view p) {
-        return p == "mask-size" || p == "-webkit-mask-size";
-    };
-    auto is_mask_repeat = [](std::string_view p) {
-        return p == "mask-repeat" || p == "-webkit-mask-repeat";
-    };
-    auto is_mask_pos = [](std::string_view p) {
-        return p == "mask-position" || p == "-webkit-mask-position";
-    };
-    const bool sh = is_mask_shorthand(prop);
-    const bool mi = is_mask_image(prop);
-    const bool ms = is_mask_size(prop);
-    const bool mr = is_mask_repeat(prop);
-    const bool mp = is_mask_pos(prop);
-    if (!sh && !mi && !ms && !mr && !mp) return;
+// What lengths and colours in a value refer to
+struct ValueContext {
+    Color color;
+    float font, root_font, vw, vh;
+};
 
-    auto reset_key = [&](std::string_view k) { clear_local_non_inheriting_prop(st, k); };
-    auto inherit_key = [&](std::string_view k) {
-        if (parent && parent->custom_props) {
-            if (const auto* e = parent->custom_props->find_local(k); e && !e->removed) {
-                set_local_non_inheriting_prop(st, k, e->kv.second);
-                return;
+bool parse_gradient(std::string_view s, const ValueContext& cx, CssGradient& out) {
+    std::string low = ascii_lower(s);
+    struct GradSpec { const char* name; CssGradient::Type type; bool repeating; };
+    static constexpr GradSpec kSpecs[] = {
+        {"repeating-linear-gradient(", CssGradient::Type::Linear, true},
+        {"repeating-radial-gradient(", CssGradient::Type::Radial, true},
+        {"repeating-conic-gradient(",  CssGradient::Type::Conic,  true},
+        {"linear-gradient(",           CssGradient::Type::Linear, false},
+        {"radial-gradient(",           CssGradient::Type::Radial, false},
+        {"conic-gradient(",            CssGradient::Type::Conic,  false},
+    };
+    size_t best_pos = std::string::npos;
+    const GradSpec* best_spec = nullptr;
+    for (const auto& sp : kSpecs) {
+        size_t p = low.find(sp.name);
+        if (p != std::string::npos && (best_pos == std::string::npos || p < best_pos)) {
+            best_pos = p;
+            best_spec = &sp;
+        }
+    }
+    if (!best_spec) return false;
+    size_t open = best_pos + std::string_view(best_spec->name).size() - 1;
+    int d = 0; size_t end = open;
+    for (; end < s.size(); ++end) {
+        if (s[end] == '(') ++d;
+        else if (s[end] == ')') { if (--d == 0) break; }
+    }
+    if (end >= s.size() || end <= open + 1) return false;
+    std::string_view body = s.substr(open + 1, end - open - 1);
+    std::vector<std::string_view> args;
+    size_t a0 = 0; int pd = 0;
+    for (size_t i = 0; i <= body.size(); ++i) {
+        if (i < body.size()) {
+            if (body[i] == '(') ++pd;
+            else if (body[i] == ')') --pd;
+        }
+        if (i == body.size() || (body[i] == ',' && pd == 0)) {
+            args.push_back(trim_view(body.substr(a0, i - a0)));
+            a0 = i + 1;
+        }
+    }
+    if (args[0].empty()) return false;
+
+    auto parse_angle_deg = [](std::string_view tok, float& deg_out) -> bool {
+        tok = trim_view(tok);
+        float v = 0.0f;
+        const size_t u = scan_css_number(tok, v);
+        if (u == 0) return false;
+        std::string_view unit = trim_view(tok.substr(u));
+        if (ascii_ieq(unit, "deg")) { deg_out = v; return true; }
+        if (ascii_ieq(unit, "rad")) { deg_out = v * (180.0f / 3.14159265358979323846f); return true; }
+        if (ascii_ieq(unit, "grad")) { deg_out = v * 0.9f; return true; }
+        if (ascii_ieq(unit, "turn")) { deg_out = v * 360.0f; return true; }
+        if (unit.empty() && v == 0.0f) { deg_out = 0.0f; return true; }
+        return false;
+    };
+    auto parse_at_pos = [&](const SmallTokens<8>& toks, size_t at_idx, float& cx, float& cy) {
+        auto one = [](std::string_view t, float& out, int& ax) -> bool {
+            ax = 0;
+            if (ascii_ieq(t, "left")) { out = 0.0f; ax = 1; return true; }
+            if (ascii_ieq(t, "right")) { out = 1.0f; ax = 1; return true; }
+            if (ascii_ieq(t, "top")) { out = 0.0f; ax = 2; return true; }
+            if (ascii_ieq(t, "bottom")) { out = 1.0f; ax = 2; return true; }
+            if (ascii_ieq(t, "center")) { out = 0.5f; ax = 0; return true; }
+            if (!t.empty() && t.back() == '%') {
+                float pct = 50.0f;
+                if (parse_float(t.substr(0, t.size() - 1), pct)) { out = pct * 0.01f; return true; }
+            }
+            return false;
+        };
+        if (at_idx + 1 >= toks.size()) return;
+        float v0 = 0.5f, v1 = 0.5f; int ax0 = 0, ax1 = 0;
+        if (one(toks[at_idx + 1], v0, ax0)) {
+            if (at_idx + 2 < toks.size() && one(toks[at_idx + 2], v1, ax1)) {
+                if (ax0 == 2 || ax1 == 1) { cx = v1; cy = v0; }
+                else { cx = v0; cy = v1; }
+            } else {
+                if (ax0 == 2) cy = v0;
+                else cx = v0;
             }
         }
-        clear_local_non_inheriting_prop(st, k);
     };
 
-    std::string resolved_buf;
-    std::string_view val = trim_view(raw_val);
-    if (contains_var(raw_val)) {
-        if (sh) {
-            reset_key("-brwsr-mask-image");
-            reset_key("-brwsr-mask-size");
-            reset_key("-brwsr-mask-repeat");
-            reset_key("-brwsr-mask-position");
-        } else if (mi) reset_key("-brwsr-mask-image");
-        else if (ms) reset_key("-brwsr-mask-size");
-        else if (mr) reset_key("-brwsr-mask-repeat");
-        else if (mp) reset_key("-brwsr-mask-position");
-        if (!substitute_vars(raw_val, st.custom_props.get(), resolved_buf)) return;
-        if (resolved_buf.size() > 4096 && budget && !budget->take(resolved_buf.size())) return;
-        val = trim_view(resolved_buf);
-    }
-    if (val.empty()) return;
+    CssGradient g;
+    g.type = best_spec->type;
+    g.repeating = best_spec->repeating;
+    g.angle_deg = (g.type == CssGradient::Type::Conic) ? 0.0f : 180.0f;
+    size_t stop_start = 0;
 
-    if (ascii_ieq(val, "inherit")) {
-        if (sh) {
-            inherit_key("-brwsr-mask-image");
-            inherit_key("-brwsr-mask-size");
-            inherit_key("-brwsr-mask-repeat");
-            inherit_key("-brwsr-mask-position");
-        } else if (mi) inherit_key("-brwsr-mask-image");
-        else if (ms) inherit_key("-brwsr-mask-size");
-        else if (mr) inherit_key("-brwsr-mask-repeat");
-        else if (mp) inherit_key("-brwsr-mask-position");
-        return;
-    }
-    if (ascii_ieq(val, "initial") || ascii_ieq(val, "unset") || ascii_ieq(val, "revert") || ascii_ieq(val, "revert-layer")) {
-        if (sh) {
-            reset_key("-brwsr-mask-image");
-            reset_key("-brwsr-mask-size");
-            reset_key("-brwsr-mask-repeat");
-            reset_key("-brwsr-mask-position");
-        } else if (mi) reset_key("-brwsr-mask-image");
-        else if (ms) reset_key("-brwsr-mask-size");
-        else if (mr) reset_key("-brwsr-mask-repeat");
-        else if (mp) reset_key("-brwsr-mask-position");
-        return;
+    if (g.type == CssGradient::Type::Linear) {
+        std::string a0l = ascii_lower(args[0]);
+        float deg = 180.0f;
+        if (a0l == "to right") { g.angle_deg = 90.0f; stop_start = 1; }
+        else if (a0l == "to left") { g.angle_deg = 270.0f; stop_start = 1; }
+        else if (a0l == "to top") { g.angle_deg = 0.0f; stop_start = 1; }
+        else if (a0l == "to bottom") { g.angle_deg = 180.0f; stop_start = 1; }
+        else if (a0l == "to bottom right" || a0l == "to right bottom") { g.angle_deg = 135.0f; stop_start = 1; }
+        else if (a0l == "to top right" || a0l == "to right top") { g.angle_deg = 45.0f; stop_start = 1; }
+        else if (a0l == "to bottom left" || a0l == "to left bottom") { g.angle_deg = 225.0f; stop_start = 1; }
+        else if (a0l == "to top left" || a0l == "to left top") { g.angle_deg = 315.0f; stop_start = 1; }
+        else if (parse_angle_deg(a0l, deg)) { g.angle_deg = deg; stop_start = 1; }
+    } else if (g.type == CssGradient::Type::Radial) {
+        std::string a0l = ascii_lower(args[0]);
+        auto toks0 = split_css_tokens(args[0]);
+        Color dummy;
+        if (!toks0.empty() && !parse_color_or_current(toks0[0], cx.color, dummy) &&
+            (a0l.find("circle") != std::string::npos || a0l.find("ellipse") != std::string::npos ||
+             a0l.find("at ") != std::string::npos || a0l.find("closest-") != std::string::npos ||
+             a0l.find("farthest-") != std::string::npos)) {
+            for (size_t ti = 0; ti < toks0.size(); ++ti) {
+                if (ascii_ieq(toks0[ti], "at")) { parse_at_pos(toks0, ti, g.center_x, g.center_y); break; }
+            }
+            stop_start = 1;
+        }
+    } else if (g.type == CssGradient::Type::Conic) {
+        auto toks0 = split_css_tokens(args[0]);
+        Color dummy;
+        if (!toks0.empty() && !parse_color_or_current(toks0[0], cx.color, dummy) &&
+            (ascii_ieq(toks0[0], "from") || ascii_ieq(toks0[0], "at"))) {
+            for (size_t ti = 0; ti < toks0.size(); ++ti) {
+                if (ascii_ieq(toks0[ti], "from") && ti + 1 < toks0.size()) {
+                    float deg = 0.0f;
+                    if (parse_angle_deg(toks0[ti + 1], deg)) g.angle_deg = deg;
+                    ++ti;
+                } else if (ascii_ieq(toks0[ti], "at")) {
+                    parse_at_pos(toks0, ti, g.center_x, g.center_y);
+                    break;
+                }
+            }
+            stop_start = 1;
+        }
     }
 
-    if (mi) {
-        if (ascii_ieq(val, "none")) {
-            reset_key("-brwsr-mask-image");
+    auto parse_stop_pos = [&](std::string_view ptok, float& out_pos, bool& is_px) -> bool {
+        is_px = false;
+        if (ptok.empty()) return false;
+        if (ptok.back() == '%') {
+            float pct = 0.0f;
+            if (!parse_float(ptok.substr(0, ptok.size() - 1), pct)) return false;
+            out_pos = pct * 0.01f;
+            return true;
+        }
+        if (g.type == CssGradient::Type::Conic) {
+            float deg = 0.0f;
+            if (parse_angle_deg(ptok, deg)) { out_pos = deg / 360.0f; return true; }
+        }
+        Length l;
+        if (parse_length(ptok, l, cx.font, cx.root_font, cx.vw, cx.vh) && !l.is_auto() && !l.is_intrinsic()) {
+            out_pos = l.resolve(0.0f, cx.font, cx.root_font, cx.vw, cx.vh);
+            is_px = true;
+            return true;
+        }
+        return false;
+    };
+
+    struct RawStop { Color col; float pos; bool has_pos; bool is_px; };
+    std::vector<RawStop> raw_stops;
+    for (size_t i = stop_start; i < args.size(); ++i) {
+        auto stoks = split_css_tokens(args[i]);
+        if (stoks.empty()) continue;
+        Color sc;
+        if (!parse_color_or_current(stoks[0], cx.color, sc)) continue;
+        if (stoks.size() == 1) {
+            raw_stops.push_back({sc, 0.0f, false, false});
         } else {
-            std::string u = extract_css_url(val);
-            if (!u.empty()) set_local_non_inheriting_prop(st, "-brwsr-mask-image", u);
+            bool added = false;
+            for (size_t k = 1; k < stoks.size() && k <= 2; ++k) {
+                float pos = 0.0f; bool is_px = false;
+                if (parse_stop_pos(stoks[k], pos, is_px)) {
+                    raw_stops.push_back({sc, pos, true, is_px});
+                    if (is_px) g.has_px_stops = true;
+                    added = true;
+                }
+            }
+            if (!added) raw_stops.push_back({sc, 0.0f, false, false});
         }
-        return;
     }
-    if (ms) {
-        set_local_non_inheriting_prop(st, "-brwsr-mask-size", val);
-        return;
-    }
-    if (mr) {
-        set_local_non_inheriting_prop(st, "-brwsr-mask-repeat", val);
-        return;
-    }
-    if (mp) {
-        set_local_non_inheriting_prop(st, "-brwsr-mask-position", val);
-        return;
-    }
-
-    // `mask` / `-webkit-mask` shorthand: reset sub-properties, then parse url(), repeat, pos / size.
-    reset_key("-brwsr-mask-image");
-    reset_key("-brwsr-mask-size");
-    reset_key("-brwsr-mask-repeat");
-    reset_key("-brwsr-mask-position");
-    if (ascii_ieq(val, "none")) return;
-
-    std::string u = extract_css_url(val);
-    if (!u.empty()) set_local_non_inheriting_prop(st, "-brwsr-mask-image", u);
-
-    // Tokenize top-level components outside parentheses/quotes (taking first comma layer if multi-layered)
-    std::vector<std::string_view> toks;
-    size_t i = 0, n = val.size();
-    while (i < n) {
-        while (i < n && is_ascii_space(val[i])) ++i;
-        if (i >= n || val[i] == ',') break;
-        if (val[i] == '/') {
-            toks.emplace_back(val.data() + i, 1);
-            ++i;
-            continue;
+    if (raw_stops.size() < 2) return false;
+    if (!raw_stops.front().has_pos) { raw_stops.front().pos = 0.0f; raw_stops.front().has_pos = true; }
+    if (!raw_stops.back().has_pos) { raw_stops.back().pos = 1.0f; raw_stops.back().has_pos = true; }
+    // Linearly distribute any unpositioned intermediate stops between nearest positioned neighbors
+    for (size_t i = 0; i < raw_stops.size(); ++i) {
+        if (raw_stops[i].has_pos) continue;
+        size_t j = i + 1;
+        while (j < raw_stops.size() && !raw_stops[j].has_pos) ++j;
+        float p0 = raw_stops[i - 1].pos;
+        float p1 = raw_stops[j].pos;
+        size_t span = j - (i - 1);
+        for (size_t k = i; k < j; ++k) {
+            raw_stops[k].pos = p0 + (p1 - p0) * (static_cast<float>(k - (i - 1)) / static_cast<float>(span));
+            raw_stops[k].is_px = raw_stops[i - 1].is_px && raw_stops[j].is_px;
+            raw_stops[k].has_pos = true;
         }
-        size_t s = i;
-        int paren = 0;
-        char quote = 0;
-        while (i < n) {
-            char c = val[i];
-            if (quote) {
-                if (c == '\\' && i + 1 < n) { i += 2; continue; }
-                if (c == quote) quote = 0;
-                ++i;
+        i = j;
+    }
+    g.stops.reserve(raw_stops.size());
+    g.stop_is_px.reserve(raw_stops.size());
+    for (const auto& rs : raw_stops) {
+        g.stops.emplace_back(rs.pos, rs.col);
+        g.stop_is_px.push_back(rs.is_px ? 1u : 0u);
+    }
+    out = std::move(g);
+    return true;
+}
+
+// Splits at a separator that is not inside of brackets or quotes.
+std::vector<std::string_view> split_top_level(std::string_view s, char sep) {
+    std::vector<std::string_view> out;
+    size_t start = 0;
+    int depth = 0;
+    char quote = 0;
+    for (size_t i = 0; i < s.size(); ++i) {
+        const char c = s[i];
+        if (c == '\\') ++i;
+        else if (quote) { if (c == quote) quote = 0; }
+        else if (c == '"' || c == '\'') quote = c;
+        else if (c == '(') ++depth;
+        else if (c == ')') depth -= depth > 0;
+        else if (c == sep && depth == 0) { out.push_back(trim_view(s.substr(start, i - start))); start = i + 1; }
+    }
+    out.push_back(trim_view(s.substr(start)));
+    return out;
+}
+
+template <typename T, size_t N>
+bool parse_keyword(std::string_view tok, const std::pair<std::string_view, T> (&names)[N], T& out) {
+    for (const auto& n : names) if (ascii_ieq(tok, n.first)) { out = n.second; return true; }
+    return false;
+}
+
+bool parse_fill_image(std::string_view v, const ValueContext& cx, FillImage& out) {
+    out = {};
+    if (ascii_ieq(v, "none")) return true;
+    const size_t paren = v.find('(');
+    if (paren == std::string_view::npos) return false;
+    if (ascii_icontains(v.substr(0, paren), "gradient")) return parse_gradient(v, cx, out.gradient);
+    out.url = extract_css_url(v); // also the first one of an image-set()
+    return !out.url.empty();
+}
+
+bool parse_fill_size(const std::vector<std::string_view>& toks, const ValueContext& cx, FillSize& out) {
+    out = {};
+    if (toks.empty() || toks.size() > 2) return false;
+    if (toks.size() == 1 && ascii_ieq(toks[0], "cover")) { out.kind = BgSize::Cover; return true; }
+    if (toks.size() == 1 && ascii_ieq(toks[0], "contain")) { out.kind = BgSize::Contain; return true; }
+    Length* side[] = {&out.w, &out.h};
+    for (size_t i = 0; i < toks.size(); ++i)
+        if (!parse_length(toks[i], *side[i], cx.font, cx.root_font, cx.vw, cx.vh) || side[i]->is_intrinsic()) return false;
+    if (!out.w.is_auto() || !out.h.is_auto()) out.kind = BgSize::Explicit;
+    return true;
+}
+
+bool parse_fill_repeat(const std::vector<std::string_view>& toks, std::pair<FillRepeat, FillRepeat>& out) {
+    static constexpr std::pair<std::string_view, FillRepeat> kNames[] = {
+        {"repeat", FillRepeat::Repeat}, {"no-repeat", FillRepeat::NoRepeat}, {"space", FillRepeat::Space}, {"round", FillRepeat::Round}};
+    if (toks.empty() || toks.size() > 2) return false;
+    if (toks.size() == 1 && ascii_ieq(toks[0], "repeat-x")) { out = {FillRepeat::Repeat, FillRepeat::NoRepeat}; return true; }
+    if (toks.size() == 1 && ascii_ieq(toks[0], "repeat-y")) { out = {FillRepeat::NoRepeat, FillRepeat::Repeat}; return true; }
+    if (!parse_keyword(toks[0], kNames, out.first)) return false;
+    out.second = out.first;
+    return toks.size() == 1 || parse_keyword(toks[1], kNames, out.second);
+}
+
+// <position> with one to four parts; `axis` 1 or 2 is for the properties of one axis.
+bool parse_fill_position(const std::vector<std::string_view>& toks, const ValueContext& cx, Length& x, Length& y, int axis = 0) {
+    struct Part { int axis = 0; bool edge = false; Length at; };
+    std::vector<Part> parts;
+    for (size_t i = 0; i < toks.size(); ++i) {
+        const std::string_view t = toks[i];
+        Part p;
+        float pct = 0.0f;
+        if (ascii_ieq(t, "center")) pct = 50.0f;
+        else if (ascii_ieq(t, "left")) p.axis = 1;
+        else if (ascii_ieq(t, "right")) { p.axis = 1; pct = 100.0f; }
+        else if (ascii_ieq(t, "top")) p.axis = 2;
+        else if (ascii_ieq(t, "bottom")) { p.axis = 2; pct = 100.0f; }
+        else {
+            if (!parse_length(t, p.at, cx.font, cx.root_font, cx.vw, cx.vh) || p.at.is_auto() || p.at.is_intrinsic()) return false;
+            // An offset belongs to the edge before it, when there are more parts than axes
+            if (!parts.empty() && parts.back().edge && (toks.size() > 2 || axis)) {
+                const std::string from_edge = (parts.back().at.value > 0.0f ? "calc(100% - (" : "calc(0% + (") + std::string(t) + "))";
+                if (!parse_length(from_edge, parts.back().at, cx.font, cx.root_font, cx.vw, cx.vh)) return false;
+                parts.back().edge = false;
                 continue;
             }
-            if (c == '"' || c == '\'') { quote = c; ++i; continue; }
-            if (c == '(') { ++paren; ++i; continue; }
-            if (c == ')' && paren > 0) { --paren; ++i; continue; }
-            if (paren == 0 && (is_ascii_space(c) || c == '/' || c == ',')) break;
-            ++i;
+            parts.push_back(std::move(p));
+            continue;
         }
-        if (i > s) toks.emplace_back(val.data() + s, i - s);
+        p.edge = p.axis != 0;
+        p.at = Length::pct(pct);
+        parts.push_back(std::move(p));
     }
+    if (axis) {
+        if (parts.size() != 1 || (parts[0].axis && parts[0].axis != axis)) return false;
+        (axis == 1 ? x : y) = parts[0].at;
+        return true;
+    }
+    if (parts.empty() || parts.size() > 2) return false;
+    if (parts.size() == 1) parts.push_back({0, false, Length::pct(50.0f)});
+    if (parts[0].axis == 2 || parts[1].axis == 1) std::swap(parts[0], parts[1]);
+    if (parts[0].axis == 2 || parts[1].axis == 1) return false;
+    x = parts[0].at;
+    y = parts[1].at;
+    return true;
+}
 
-    std::string pos_str, size_str;
-    bool after_slash = false;
-    for (std::string_view t : toks) {
-        if (t == "/") { after_slash = true; continue; }
-        if (ascii_istarts_with(t, "url(") || ascii_ieq(t, "none")) continue;
-        if (ascii_ieq(t, "no-repeat") || ascii_ieq(t, "repeat-x") || ascii_ieq(t, "repeat-y") || ascii_ieq(t, "repeat")) {
-            set_local_non_inheriting_prop(st, "-brwsr-mask-repeat", t);
-            after_slash = false;
-            continue;
-        }
-        if (ascii_ieq(t, "border-box") || ascii_ieq(t, "padding-box") || ascii_ieq(t, "content-box") ||
-            ascii_ieq(t, "no-clip") || ascii_ieq(t, "alpha") || ascii_ieq(t, "luminance") ||
-            ascii_ieq(t, "match-source") || ascii_ieq(t, "add") || ascii_ieq(t, "subtract") ||
-            ascii_ieq(t, "intersect") || ascii_ieq(t, "exclude")) {
-            after_slash = false;
-            continue;
-        }
-        if (after_slash) {
-            if (!size_str.empty()) size_str.push_back(' ');
-            size_str.append(t);
-        } else {
-            if (!pos_str.empty()) pos_str.push_back(' ');
-            pos_str.append(t);
+constexpr std::pair<std::string_view, FillBox> kFillBoxes[] = {
+    {"border-box", FillBox::Border}, {"padding-box", FillBox::Padding}, {"content-box", FillBox::Content},
+    {"fill-box", FillBox::Content}, {"stroke-box", FillBox::Border}, {"view-box", FillBox::Border}};
+// With the names of -webkit-mask-composite
+constexpr std::pair<std::string_view, MaskComposite> kMaskComposites[] = {
+    {"add", MaskComposite::Add}, {"subtract", MaskComposite::Subtract}, {"intersect", MaskComposite::Intersect},
+    {"exclude", MaskComposite::Exclude}, {"source-over", MaskComposite::Add}, {"source-out", MaskComposite::Subtract},
+    {"source-in", MaskComposite::Intersect}, {"xor", MaskComposite::Exclude}};
+constexpr std::pair<std::string_view, bool> kMaskModes[] = {{"alpha", false}, {"luminance", true}, {"match-source", false}};
+
+// One layer of the `mask` shorthand; appends to every list.
+bool parse_mask_layer(std::string_view layer, const ValueContext& cx, FillStyle& out) {
+    const std::vector<std::string_view> halves = split_top_level(layer, '/');
+    if (halves.size() > 2) return false;
+    FillImage image;
+    FillSize size;
+    std::pair<FillRepeat, FillRepeat> repeat{FillRepeat::Repeat, FillRepeat::Repeat};
+    Length x = Length::pct(0.0f), y = Length::pct(0.0f);
+    std::vector<FillBox> boxes;
+    MaskComposite composite = MaskComposite::Add;
+    bool luminance = false;
+    std::vector<std::string_view> repeats, position, sizes;
+    for (size_t h = 0; h < halves.size(); ++h) {
+        bool in_size = h == 1; // the size comes first behind the slash
+        for (std::string_view t : split_css_tokens(halves[h])) {
+            FillBox fb;
+            std::pair<FillRepeat, FillRepeat> r;
+            Length l;
+            if (in_size && sizes.size() < 2 && (ascii_ieq(t, "cover") || ascii_ieq(t, "contain") ||
+                                                parse_length(t, l, cx.font, cx.root_font, cx.vw, cx.vh))) {
+                sizes.push_back(t);
+                continue;
+            }
+            in_size = false;
+            if (parse_keyword(t, kFillBoxes, fb)) boxes.push_back(fb);
+            else if (ascii_ieq(t, "no-clip")) boxes.push_back(FillBox::None);
+            else if (parse_keyword(t, kMaskComposites, composite) || parse_keyword(t, kMaskModes, luminance)) continue;
+            else if (parse_fill_repeat({t}, r)) repeats.push_back(t);
+            else if (ascii_ieq(t, "none") || t.find('(') != std::string_view::npos) {
+                if (parse_fill_image(t, cx, image)) continue;
+                position.push_back(t); // calc()
+            } else position.push_back(t);
         }
     }
-    if (!pos_str.empty()) set_local_non_inheriting_prop(st, "-brwsr-mask-position", pos_str);
-    if (!size_str.empty()) set_local_non_inheriting_prop(st, "-brwsr-mask-size", size_str);
+    if (halves.size() == 2 && !parse_fill_size(sizes, cx, size)) return false;
+    if (!repeats.empty() && !parse_fill_repeat(repeats, repeat)) return false;
+    if (!position.empty() && !parse_fill_position(position, cx, x, y)) return false;
+    if (boxes.size() > 2) return false;
+    out.images.push_back(std::move(image));
+    out.sizes.push_back(size);
+    out.repeats.push_back(repeat);
+    out.pos_x.push_back(x);
+    out.pos_y.push_back(y);
+    out.origins.push_back(boxes.empty() || boxes[0] == FillBox::None ? FillBox::Border : boxes[0]);
+    out.clips.push_back(boxes.empty() ? FillBox::Border : boxes.back());
+    out.composites.push_back(composite);
+    out.luminance.push_back(luminance);
+    return true;
+}
+
+// Sets one mask longhand (`name` without the prefix) or all of them for "mask". False if the value is invalid.
+bool parse_mask_property(FillStyle& m, std::string_view name, std::string_view val, const ValueContext& cx) {
+    FillStyle n;
+    const bool all = name == "mask";
+    for (std::string_view layer : split_top_level(val, ',')) {
+        if (all) {
+            if (!parse_mask_layer(layer, cx, n)) return false;
+            continue;
+        }
+        const SmallTokens<8> st = split_css_tokens(layer);
+        const std::vector<std::string_view> toks(st.begin(), st.end());
+        if (toks.empty()) return false;
+        const bool one = toks.size() == 1;
+        bool ok = false;
+        if (name == "mask-image") ok = parse_fill_image(layer, cx, n.images.emplace_back());
+        else if (name == "mask-size") ok = parse_fill_size(toks, cx, n.sizes.emplace_back());
+        else if (name == "mask-repeat") ok = parse_fill_repeat(toks, n.repeats.emplace_back());
+        else if (name.starts_with("mask-position"))
+            ok = parse_fill_position(toks, cx, n.pos_x.emplace_back(), n.pos_y.emplace_back(), name.ends_with("-x") ? 1 : name.ends_with("-y") ? 2 : 0);
+        else if (name == "mask-origin") ok = one && parse_keyword(toks[0], kFillBoxes, n.origins.emplace_back());
+        else if (name == "mask-clip") {
+            FillBox& c = n.clips.emplace_back(FillBox::None);
+            ok = one && (ascii_ieq(toks[0], "no-clip") || parse_keyword(toks[0], kFillBoxes, c));
+        } else if (name == "mask-composite") ok = one && parse_keyword(toks[0], kMaskComposites, n.composites.emplace_back());
+        else if (name == "mask-mode") {
+            bool lum = false;
+            ok = one && parse_keyword(toks[0], kMaskModes, lum);
+            n.luminance.push_back(lum);
+        }
+        if (!ok) return false;
+    }
+    if (all) m = std::move(n);
+    else if (name == "mask-image") m.images = std::move(n.images);
+    else if (name == "mask-size") m.sizes = std::move(n.sizes);
+    else if (name == "mask-repeat") m.repeats = std::move(n.repeats);
+    else if (name == "mask-position") { m.pos_x = std::move(n.pos_x); m.pos_y = std::move(n.pos_y); }
+    else if (name == "mask-position-x") m.pos_x = std::move(n.pos_x);
+    else if (name == "mask-position-y") m.pos_y = std::move(n.pos_y);
+    else if (name == "mask-origin") m.origins = std::move(n.origins);
+    else if (name == "mask-clip") m.clips = std::move(n.clips);
+    else if (name == "mask-composite") m.composites = std::move(n.composites);
+    else if (name == "mask-mode") m.luminance = std::move(n.luminance);
+    return true;
+}
+
+// Copies one mask property, or all of them for "mask".
+void copy_mask_property(FillStyle& to, const FillStyle& from, std::string_view name) {
+    const bool all = name == "mask";
+    if (all || name == "mask-image") to.images = from.images;
+    if (all || name == "mask-size") to.sizes = from.sizes;
+    if (all || name == "mask-repeat") to.repeats = from.repeats;
+    if (all || name == "mask-position" || name == "mask-position-x") to.pos_x = from.pos_x;
+    if (all || name == "mask-position" || name == "mask-position-y") to.pos_y = from.pos_y;
+    if (all || name == "mask-origin") to.origins = from.origins;
+    if (all || name == "mask-clip") to.clips = from.clips;
+    if (all || name == "mask-composite") to.composites = from.composites;
+    if (all || name == "mask-mode") to.luminance = from.luminance;
+}
+
+// Applies the properties of CSS Masking 1 with their -webkit- names.
+void apply_mask_decl(ComputedStyle& st, const ComputedStyle* parent, std::string_view prop,
+                     std::string_view raw_val, float root_font, float vw, float vh, ExpansionBudget* budget) {
+    if (ascii_istarts_with(prop, "-webkit-")) prop.remove_prefix(8);
+    if (!prop.starts_with("mask")) return; // SVG properties
+    static const FillStyle initial;
+    FillStyle m = st.mask.p ? *st.mask.p : initial;
+    std::string resolved;
+    std::string_view val = trim_view(raw_val);
+    if (contains_var(raw_val)) {
+        val = {}; // invalid at computed-value time: unset
+        if (substitute_vars(raw_val, st.custom_props.get(), resolved) &&
+            (resolved.size() <= 4096 || !budget || budget->take(resolved.size())))
+            val = trim_view(resolved);
+        if (val.empty()) val = "unset";
+    }
+    if (val.empty()) return;
+    if (ascii_ieq(val, "inherit")) {
+        copy_mask_property(m, parent && parent->mask.p ? *parent->mask.p : initial, prop);
+    } else if (ascii_ieq(val, "initial") || ascii_ieq(val, "unset") || ascii_ieq(val, "revert") || ascii_ieq(val, "revert-layer")) {
+        copy_mask_property(m, initial, prop);
+    } else if (!parse_mask_property(m, prop, val, {st.color, st.font_size, root_font, vw, vh})) {
+        if (resolved.empty()) return;
+        copy_mask_property(m, initial, prop);
+    }
+    st.mask.p = std::make_shared<const FillStyle>(std::move(m));
 }
 
 // Whether no number in the value has a unit, also inside of calc()
@@ -2941,212 +3189,6 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
         break;
     }
     case PropId::BackgroundImage: {
-        auto try_parse_grad = [&](std::string_view s, CssGradient& out) -> bool {
-            std::string low = ascii_lower(s);
-            struct GradSpec { const char* name; CssGradient::Type type; bool repeating; };
-            static constexpr GradSpec kSpecs[] = {
-                {"repeating-linear-gradient(", CssGradient::Type::Linear, true},
-                {"repeating-radial-gradient(", CssGradient::Type::Radial, true},
-                {"repeating-conic-gradient(",  CssGradient::Type::Conic,  true},
-                {"linear-gradient(",           CssGradient::Type::Linear, false},
-                {"radial-gradient(",           CssGradient::Type::Radial, false},
-                {"conic-gradient(",            CssGradient::Type::Conic,  false},
-            };
-            size_t best_pos = std::string::npos;
-            const GradSpec* best_spec = nullptr;
-            for (const auto& sp : kSpecs) {
-                size_t p = low.find(sp.name);
-                if (p != std::string::npos && (best_pos == std::string::npos || p < best_pos)) {
-                    best_pos = p;
-                    best_spec = &sp;
-                }
-            }
-            if (!best_spec) return false;
-            size_t open = best_pos + std::string_view(best_spec->name).size() - 1;
-            int d = 0; size_t end = open;
-            for (; end < s.size(); ++end) {
-                if (s[end] == '(') ++d;
-                else if (s[end] == ')') { if (--d == 0) break; }
-            }
-            if (end >= s.size() || end <= open + 1) return false;
-            std::string_view body = s.substr(open + 1, end - open - 1);
-            std::vector<std::string_view> args;
-            size_t a0 = 0; int pd = 0;
-            for (size_t i = 0; i <= body.size(); ++i) {
-                if (i < body.size()) {
-                    if (body[i] == '(') ++pd;
-                    else if (body[i] == ')') --pd;
-                }
-                if (i == body.size() || (body[i] == ',' && pd == 0)) {
-                    args.push_back(trim_view(body.substr(a0, i - a0)));
-                    a0 = i + 1;
-                }
-            }
-            if (args.size() < 2) return false;
-
-            auto parse_angle_deg = [](std::string_view tok, float& deg_out) -> bool {
-                tok = trim_view(tok);
-                float v = 0.0f;
-                const size_t u = scan_css_number(tok, v);
-                if (u == 0) return false;
-                std::string_view unit = trim_view(tok.substr(u));
-                if (ascii_ieq(unit, "deg")) { deg_out = v; return true; }
-                if (ascii_ieq(unit, "rad")) { deg_out = v * (180.0f / 3.14159265358979323846f); return true; }
-                if (ascii_ieq(unit, "grad")) { deg_out = v * 0.9f; return true; }
-                if (ascii_ieq(unit, "turn")) { deg_out = v * 360.0f; return true; }
-                if (unit.empty() && v == 0.0f) { deg_out = 0.0f; return true; }
-                return false;
-            };
-            auto parse_at_pos = [&](const SmallTokens<8>& toks, size_t at_idx, float& cx, float& cy) {
-                auto one = [](std::string_view t, float& out, int& ax) -> bool {
-                    ax = 0;
-                    if (ascii_ieq(t, "left")) { out = 0.0f; ax = 1; return true; }
-                    if (ascii_ieq(t, "right")) { out = 1.0f; ax = 1; return true; }
-                    if (ascii_ieq(t, "top")) { out = 0.0f; ax = 2; return true; }
-                    if (ascii_ieq(t, "bottom")) { out = 1.0f; ax = 2; return true; }
-                    if (ascii_ieq(t, "center")) { out = 0.5f; ax = 0; return true; }
-                    if (!t.empty() && t.back() == '%') {
-                        float pct = 50.0f;
-                        if (parse_float(t.substr(0, t.size() - 1), pct)) { out = pct * 0.01f; return true; }
-                    }
-                    return false;
-                };
-                if (at_idx + 1 >= toks.size()) return;
-                float v0 = 0.5f, v1 = 0.5f; int ax0 = 0, ax1 = 0;
-                if (one(toks[at_idx + 1], v0, ax0)) {
-                    if (at_idx + 2 < toks.size() && one(toks[at_idx + 2], v1, ax1)) {
-                        if (ax0 == 2 || ax1 == 1) { cx = v1; cy = v0; }
-                        else { cx = v0; cy = v1; }
-                    } else {
-                        if (ax0 == 2) cy = v0;
-                        else cx = v0;
-                    }
-                }
-            };
-
-            CssGradient g;
-            g.type = best_spec->type;
-            g.repeating = best_spec->repeating;
-            g.angle_deg = (g.type == CssGradient::Type::Conic) ? 0.0f : 180.0f;
-            size_t stop_start = 0;
-
-            if (g.type == CssGradient::Type::Linear) {
-                std::string a0l = ascii_lower(args[0]);
-                float deg = 180.0f;
-                if (a0l == "to right") { g.angle_deg = 90.0f; stop_start = 1; }
-                else if (a0l == "to left") { g.angle_deg = 270.0f; stop_start = 1; }
-                else if (a0l == "to top") { g.angle_deg = 0.0f; stop_start = 1; }
-                else if (a0l == "to bottom") { g.angle_deg = 180.0f; stop_start = 1; }
-                else if (a0l == "to bottom right" || a0l == "to right bottom") { g.angle_deg = 135.0f; stop_start = 1; }
-                else if (a0l == "to top right" || a0l == "to right top") { g.angle_deg = 45.0f; stop_start = 1; }
-                else if (a0l == "to bottom left" || a0l == "to left bottom") { g.angle_deg = 225.0f; stop_start = 1; }
-                else if (a0l == "to top left" || a0l == "to left top") { g.angle_deg = 315.0f; stop_start = 1; }
-                else if (parse_angle_deg(a0l, deg)) { g.angle_deg = deg; stop_start = 1; }
-            } else if (g.type == CssGradient::Type::Radial) {
-                std::string a0l = ascii_lower(args[0]);
-                auto toks0 = split_css_tokens(args[0]);
-                Color dummy;
-                if (!toks0.empty() && !parse_color_or_current(toks0[0], st.color, dummy) &&
-                    (a0l.find("circle") != std::string::npos || a0l.find("ellipse") != std::string::npos ||
-                     a0l.find("at ") != std::string::npos || a0l.find("closest-") != std::string::npos ||
-                     a0l.find("farthest-") != std::string::npos)) {
-                    for (size_t ti = 0; ti < toks0.size(); ++ti) {
-                        if (ascii_ieq(toks0[ti], "at")) { parse_at_pos(toks0, ti, g.center_x, g.center_y); break; }
-                    }
-                    stop_start = 1;
-                }
-            } else if (g.type == CssGradient::Type::Conic) {
-                auto toks0 = split_css_tokens(args[0]);
-                Color dummy;
-                if (!toks0.empty() && !parse_color_or_current(toks0[0], st.color, dummy) &&
-                    (ascii_ieq(toks0[0], "from") || ascii_ieq(toks0[0], "at"))) {
-                    for (size_t ti = 0; ti < toks0.size(); ++ti) {
-                        if (ascii_ieq(toks0[ti], "from") && ti + 1 < toks0.size()) {
-                            float deg = 0.0f;
-                            if (parse_angle_deg(toks0[ti + 1], deg)) g.angle_deg = deg;
-                            ++ti;
-                        } else if (ascii_ieq(toks0[ti], "at")) {
-                            parse_at_pos(toks0, ti, g.center_x, g.center_y);
-                            break;
-                        }
-                    }
-                    stop_start = 1;
-                }
-            }
-
-            size_t nstops = (args.size() > stop_start) ? (args.size() - stop_start) : 0;
-            if (nstops < 2) return false;
-            auto parse_stop_pos = [&](std::string_view ptok, float& out_pos, bool& is_px) -> bool {
-                is_px = false;
-                if (ptok.empty()) return false;
-                if (ptok.back() == '%') {
-                    float pct = 0.0f;
-                    if (!parse_float(ptok.substr(0, ptok.size() - 1), pct)) return false;
-                    out_pos = pct * 0.01f;
-                    return true;
-                }
-                if (g.type == CssGradient::Type::Conic) {
-                    float deg = 0.0f;
-                    if (parse_angle_deg(ptok, deg)) { out_pos = deg / 360.0f; return true; }
-                }
-                Length l;
-                if (parse_length(ptok, l, fp, root_font, vw, vh) && !l.is_auto() && !l.is_intrinsic()) {
-                    out_pos = l.resolve(0.0f, fp, root_font, vw, vh);
-                    is_px = true;
-                    return true;
-                }
-                return false;
-            };
-
-            struct RawStop { Color col; float pos; bool has_pos; bool is_px; };
-            std::vector<RawStop> raw_stops;
-            for (size_t i = stop_start; i < args.size(); ++i) {
-                auto stoks = split_css_tokens(args[i]);
-                if (stoks.empty()) continue;
-                Color sc;
-                if (!parse_color_or_current(stoks[0], st.color, sc)) continue;
-                if (stoks.size() == 1) {
-                    raw_stops.push_back({sc, 0.0f, false, false});
-                } else {
-                    bool added = false;
-                    for (size_t k = 1; k < stoks.size() && k <= 2; ++k) {
-                        float pos = 0.0f; bool is_px = false;
-                        if (parse_stop_pos(stoks[k], pos, is_px)) {
-                            raw_stops.push_back({sc, pos, true, is_px});
-                            if (is_px) g.has_px_stops = true;
-                            added = true;
-                        }
-                    }
-                    if (!added) raw_stops.push_back({sc, 0.0f, false, false});
-                }
-            }
-            if (raw_stops.size() < 2) return false;
-            if (!raw_stops.front().has_pos) { raw_stops.front().pos = 0.0f; raw_stops.front().has_pos = true; }
-            if (!raw_stops.back().has_pos) { raw_stops.back().pos = 1.0f; raw_stops.back().has_pos = true; }
-            // Linearly distribute any unpositioned intermediate stops between nearest positioned neighbors
-            for (size_t i = 0; i < raw_stops.size(); ++i) {
-                if (raw_stops[i].has_pos) continue;
-                size_t j = i + 1;
-                while (j < raw_stops.size() && !raw_stops[j].has_pos) ++j;
-                float p0 = raw_stops[i - 1].pos;
-                float p1 = raw_stops[j].pos;
-                size_t span = j - (i - 1);
-                for (size_t k = i; k < j; ++k) {
-                    raw_stops[k].pos = p0 + (p1 - p0) * (static_cast<float>(k - (i - 1)) / static_cast<float>(span));
-                    raw_stops[k].is_px = raw_stops[i - 1].is_px && raw_stops[j].is_px;
-                    raw_stops[k].has_pos = true;
-                }
-                i = j;
-            }
-            g.stops.reserve(raw_stops.size());
-            g.stop_is_px.reserve(raw_stops.size());
-            for (const auto& rs : raw_stops) {
-                g.stops.emplace_back(rs.pos, rs.col);
-                g.stop_is_px.push_back(rs.is_px ? 1u : 0u);
-            }
-            out = std::move(g);
-            return true;
-        };
         if (ascii_ieq(val, "none") || ascii_ieq(val, "initial") || ascii_ieq(val, "unset") ||
             ascii_ieq(val, "revert") || ascii_ieq(val, "revert-layer")) {
             st.background_image.clear();
@@ -3177,7 +3219,7 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
                     seg_start = i + 1;
                     if (layer.empty() || ascii_ieq(layer, "none")) continue;
                     CssGradient g;
-                    if (try_parse_grad(layer, g)) {
+                    if (parse_gradient(layer, {st.color, fp, root_font, vw, vh}, g)) {
                         bool any_opaque = false;
                         for (const auto& stp : g.stops) {
                             if (!stp.second.transparent()) { any_opaque = true; break; }
@@ -4995,7 +5037,7 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
             if (m.decl->important || m.origin != 0) continue;
             if (is_pass1(m.decl->prop_id)) continue;
             if (m.decl->prop_id == PropId::SvgStyle)
-                apply_mask_decl(st, parent, m.decl->property, m.decl->value, &budget);
+                apply_mask_decl(st, parent, m.decl->property, m.decl->value, root_font, vw, vh, &budget);
             else
                 apply_decl(st, parent, m.decl->prop_id, m.decl->value, pfont, root_font, vw, vh, &content_expr, &budget);
         }
@@ -5144,7 +5186,7 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
             if (!m.decl->important && m.origin == 0) continue;
             if (is_pass1(m.decl->prop_id)) continue;
             if (m.decl->prop_id == PropId::SvgStyle)
-                apply_mask_decl(st, parent, m.decl->property, m.decl->value, &budget);
+                apply_mask_decl(st, parent, m.decl->property, m.decl->value, root_font, vw, vh, &budget);
             else
                 apply_decl(st, parent, m.decl->prop_id, m.decl->value, pfont, root_font, vw, vh, &content_expr, &budget);
         }
@@ -5205,7 +5247,7 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
                 for (const auto& m : pdecls) {
                     if (is_pass1(m.decl->prop_id)) continue;
                     if (m.decl->prop_id == PropId::SvgStyle)
-                        apply_mask_decl(*ps, &st, m.decl->property, m.decl->value, &budget);
+                        apply_mask_decl(*ps, &st, m.decl->property, m.decl->value, root_font, vw, vh, &budget);
                     else
                         apply_decl(*ps, &st, m.decl->prop_id, m.decl->value, st.font_size, root_font, vw, vh, &pcontent_expr, &budget);
                 }
@@ -5878,19 +5920,6 @@ void copy_paint_style(ComputedStyle& to, const ComputedStyle& from) {
     to.pointer_events_none = from.pointer_events_none;
 }
 
-static bool same_masks(const CustomPropMap* a, const CustomPropMap* b) {
-    if (a == b) return true;
-    for (std::string_view key : {"-brwsr-mask-image", "-brwsr-mask-size", "-brwsr-mask-repeat", "-brwsr-mask-position"}) {
-        auto value = [key](const CustomPropMap* m) {
-            const auto* e = m ? m->find_local(key) : nullptr;
-            return e && !e->removed ? &e->kv.second : nullptr;
-        };
-        const std::string *x = value(a), *y = value(b);
-        if ((x == nullptr) != (y == nullptr) || (x && *x != *y)) return false;
-    }
-    return true;
-}
-
 std::string format_counter(int value, ListStyle style) {
     // Digits without a zero: 26 letters give a..z, aa..
     auto alphabetic = [value](unsigned first, unsigned n, unsigned gap) {
@@ -5935,8 +5964,8 @@ std::string list_marker_text(int ordinal, ListStyle style) {
 
 StyleChange compare_styles(const ComputedStyle& a, const ComputedStyle& b) {
     ComputedStyle t = a;
-    // Neither layout nor paint reads these; the painter finds masks in the element's own custom properties
-    if (same_masks(a.custom_props.get(), b.custom_props.get())) t.custom_props = b.custom_props;
+    // Neither layout nor paint reads these
+    t.custom_props = b.custom_props;
     t.animation_name = b.animation_name;
     t.animation_duration = b.animation_duration;
     t.animation_delay = b.animation_delay;

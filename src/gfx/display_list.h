@@ -82,11 +82,18 @@ struct ClipGeo {
     bool even_odd = false;
 };
 
+// How a layer meets what its group has painted so far. DstIn and SrcOut also act where the layer is empty.
+enum class LayerComposite : uint8_t { SrcOver, DstIn, SrcOut, Xor };
+
 // Effects applied to the content between PushLayer and PopLayer as a whole.
 struct LayerParams {
     float      opacity = 1.0f;
     BlendMode  blend = BlendMode::Normal;
     FilterList filters; // run before opacity and blending
+    LayerComposite composite = LayerComposite::SrcOver; // others only inside of another layer
+    bool       luminance = false; // the brightness becomes the alpha
+
+    bool covers_group() const { return composite == LayerComposite::DstIn || composite == LayerComposite::SrcOut; }
 };
 
 struct DrawCmd {
