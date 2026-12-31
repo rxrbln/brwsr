@@ -74,6 +74,7 @@ struct LayoutBox {
     float scroll_h = 0.0f;
     float scroll_left = 0.0f;
     float scroll_top = 0.0f;
+    float rel_x = 0.0f, rel_y = 0.0f; // how far position: relative has moved it
 
     std::vector<InlineRun> inline_runs;
     std::vector<ColumnRuleLine> column_rules;

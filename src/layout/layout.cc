@@ -1246,13 +1246,18 @@ struct LayoutCtx {
         const float dx = !st.left.is_auto() ? len(st.left, containing_w, st.font_size) : !st.right.is_auto() ? -len(st.right, containing_w, st.font_size) : 0.0f;
         const float dy = has_definite_h(st.top, containing_h) ? len(st.top, containing_h, st.font_size)
                        : has_definite_h(st.bottom, containing_h) ? -len(st.bottom, containing_h, st.font_size) : 0.0f;
-        if (dx != 0.0f || dy != 0.0f) offset_tree(b, dx, dy);
+        b.rel_x = dx;
+        b.rel_y = dy;
+        offset_tree(b, dx, dy);
     }
 
     // CSS 2.1 10.8.1: how far vertical-align raises an inline box in its parent
     float baseline_shift(const ComputedStyle& st, const ComputedStyle& parent, float above, float below) const {
         switch (st.vertical_align) {
         case VerticalAlign::Sub: return -parent.font_size * 0.2f;
+    // Puts the border box at a place of the flow; position: relative moves it from there
+    void place_at(LayoutBox& b, float x, float y) const { offset_tree(b, x + b.rel_x - b.border_box.x, y + b.rel_y - b.border_box.y); }
+
         case VerticalAlign::Super: return parent.font_size / 3.0f;
         case VerticalAlign::Middle: return parent.font_size * 0.25f - (above - below) * 0.5f;
         case VerticalAlign::TextTop: return metrics_of(parent).ascent - above;
@@ -2096,7 +2101,7 @@ struct LayoutCtx {
                         open.pop_back();
                     }
                 } else if (it.kind == Kind::Box) {
-                    offset_tree(*p.box, x + p.box->mar_l - p.box->border_box.x, top + p.box->mar_t - p.box->border_box.y);
+                    place_at(*p.box, x + p.box->mar_l, top + p.box->mar_t);
                     into.children.push_back(std::move(p.box));
                 } else if (it.kind == Kind::Oof) {
                     auto* list = p.style->position == Position::Fixed ? cur_pending_fixed : cur_pending_abs;
@@ -3192,7 +3197,7 @@ struct LayoutCtx {
                         ix = line_x + (line_w - item_w) + ci.mar_l;
                     }
                     float iy = y + mt;
-                    offset_tree(*ci.laid, ix - ci.laid->border_box.x, iy - ci.laid->border_box.y);
+                    place_at(*ci.laid, ix, iy);
                     y += mt + ci.laid->border_box.h + mb;
                     if (i + 1 < citems.size()) y += st.row_gap + extra_gap;
                     if (cur_pending_abs && !ci.pending_abs.empty())
@@ -3531,7 +3536,7 @@ struct LayoutCtx {
                 if (mirrored) std::swap(ml, mr);
                 float ix = x + ml;
                 if (mirrored) ix = content_x + content_w - (ix - content_x) - fi.laid->border_box.w;
-                offset_tree(*fi.laid, ix - fi.laid->border_box.x, iy - fi.laid->border_box.y);
+                place_at(*fi.laid, ix, iy);
                 x += ml + fi.laid->border_box.w + mr;
                 if (i + 1 < line.size()) x += st.col_gap + extra_gap;
                 if (cur_pending_abs && !fi.pending_abs.empty())
@@ -4390,7 +4395,7 @@ struct LayoutCtx {
                     }
                 }
             }
-            offset_tree(*pl.box, ix - pl.box->border_box.x, iy - pl.box->border_box.y);
+            place_at(*pl.box, ix, iy);
             if (cur_pending_abs && !pl.pending_abs.empty())
                 cur_pending_abs->insert(cur_pending_abs->end(), pl.pending_abs.begin(), pl.pending_abs.end());
             if (cur_pending_fixed && !pl.pending_fixed.empty())
@@ -4898,7 +4903,7 @@ struct LayoutCtx {
                             if (!is_out_of_flow(ch->style)) offset_tree(*ch, 0.0f, dy);
                     }
                 }
-                offset_tree(*l.box, col_x[c.col] - l.box->border_box.x, row_y[r] - l.box->border_box.y);
+                place_at(*l.box, col_x[c.col], row_y[r]);
                 if (cur_pending_abs) cur_pending_abs->insert(cur_pending_abs->end(), l.abs.begin(), l.abs.end());
                 if (cur_pending_fixed) cur_pending_fixed->insert(cur_pending_fixed->end(), l.fixed.begin(), l.fixed.end());
                 parent->children.push_back(std::move(l.box));
@@ -4982,7 +4987,7 @@ struct LayoutCtx {
         if (!lb) return *it;
         const float free_w = in.w - lb->border_box.w - lb->mar_l - lb->mar_r;
         const float lx = in.x + lb->mar_l + (!ls.margin.left.is_auto() ? 0.0f : ls.margin.right.is_auto() ? free_w * 0.5f : free_w);
-        offset_tree(*lb, lx - lb->border_box.x, box.border_box.y + std::max(0.0f, (border - lb->border_box.h) * 0.5f) - lb->border_box.y);
+        place_at(*lb, lx, box.border_box.y + std::max(0.0f, (border - lb->border_box.h) * 0.5f));
         box.frame_top = std::max(0.0f, (lb->border_box.h - border) * 0.5f);
         box.frame_gap_x = lx - box.border_box.x;
         box.frame_gap_w = lb->border_box.w;
@@ -5129,7 +5134,7 @@ struct LayoutCtx {
                 fy = below;
             }
             const float fx = cst.float_mode == FloatMode::Left ? lx : std::max(lx, rx - fw);
-            ctx.offset_tree(*fbox, fx + fbox->mar_l - fbox->border_box.x, fy + fbox->mar_t - fbox->border_box.y);
+            ctx.place_at(*fbox, fx + fbox->mar_l, fy + fbox->mar_t);
             floats.add({fx, fy, fw, fh, cst.float_mode});
             box.children.push_back(std::move(fbox));
         }
@@ -6181,7 +6186,7 @@ struct LayoutCtx {
                             float cw = cbox->border_box.w + cbox->mar_l + cbox->mar_r;
                             float bx_pos = is_rl ? (cursor_x - cw + cbox->mar_l) : (cursor_x + cbox->mar_l);
                             float by_pos = content_y + cbox->mar_t;
-                            offset_tree(*cbox, bx_pos - cbox->border_box.x, by_pos - cbox->border_box.y);
+                            place_at(*cbox, bx_pos, by_pos);
                             cursor_x += is_rl ? -cw : cw;
                             total_used_w += cw;
                             max_used_h = std::max(max_used_h, cbox->border_box.h + cbox->mar_t + cbox->mar_b);
