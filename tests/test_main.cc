@@ -10992,6 +10992,97 @@ void test_navigation_first_paint() {
     CHECK(js.eval("window.frameValue", &result) && result == "42");
 }
 
+void test_stacking_hit_test_and_flex_modal_regressions() {
+    using namespace brwsr;
+    // 1. CSS 2.1 Appendix E stacking-context hit-testing: a position:fixed modal (z-index:2202)
+    // nested inside a non-stacking-context ancestor (position:absolute; z-index:auto) must beat
+    // a later sibling position:fixed backdrop (z-index:2201) on both hit_test() and mouse clicks.
+    {
+        Browser b(800, 600, true);
+        CHECK(b.load_html(
+            "<!doctype html><html><body style='margin:0;height:0;overflow-y:scroll'>"
+            "<div id='app' style='position:absolute;left:0;top:0;width:800px;height:600px'>"
+            "  <div id='lightbox'>"
+            "    <div id='dialog' style='position:fixed;left:100px;top:100px;width:400px;height:300px;z-index:2202;background:#fff'>"
+            "      <button id='accept' style='margin:40px;width:120px;height:40px' onclick='window.__clicked=1'>Accept</button>"
+            "    </div>"
+            "  </div>"
+            "</div>"
+            "<div id='backdrop' style='position:fixed;left:0;top:0;width:800px;height:600px;z-index:2201;background:rgba(0,0,0,0.3)'></div>"
+            "</body></html>",
+            Url::parse("https://example.test/")));
+        b.update();
+        const Node* btn = b.document()->get_element_by_id("accept");
+        const LayoutBox* btn_box = b.layout_root() ? b.layout_root()->find_box(btn) : nullptr;
+        CHECK(btn && btn_box);
+        if (btn && btn_box) {
+            const float cx = btn_box->border_box.x + btn_box->border_box.w * 0.5f;
+            const float cy = btn_box->border_box.y + btn_box->border_box.h * 0.5f;
+            const Node* hit = b.layout_root()->hit_test(cx, cy);
+            CHECK(hit && (hit == btn || hit->parent == btn));
+            // Real mouse click must dispatch to the button, not the backdrop behind it.
+            InputEvent dn{};
+            dn.type = EventType::MouseDown;
+            dn.x = static_cast<int>(cx);
+            dn.y = static_cast<int>(cy + b.chrome_height());
+            dn.button = 0;
+            dn.buttons_mask = 1;
+            InputEvent up = dn;
+            up.type = EventType::MouseUp;
+            up.buttons_mask = 0;
+            b.handle_event(dn);
+            b.handle_event(up);
+            std::string clicked;
+            CHECK(b.js_engine().eval("String(window.__clicked || 0)", &clicked) && clicked == "1");
+        }
+        // Outside the dialog, hit_test still lands on the backdrop.
+        CHECK(b.layout_root()->hit_test(20.0f, 20.0f) == b.document()->get_element_by_id("backdrop"));
+    }
+
+    // 2. Flex-column height:auto with definite max-height shrinks overflow:auto child so it scrolls
+    // inside the dialog instead of overflowing past the viewport.
+    {
+        Browser b(800, 400, true);
+        CHECK(b.load_html(
+            "<!doctype html><html><body style='margin:0'>"
+            "<div id='dlg' style='position:fixed;top:0;left:0;width:400px;max-height:300px;display:flex;flex-direction:column;box-sizing:border-box'>"
+            "  <div id='hdr' style='height:40px;flex-shrink:0'>Header</div>"
+            "  <div id='content' style='overflow:auto;flex-shrink:1'>"
+            "    <div style='height:500px'>Tall body</div>"
+            "  </div>"
+            "</div></body></html>",
+            Url::parse("https://example.test/")));
+        b.update();
+        const LayoutBox* dlg_box = b.layout_root()->find_box(b.document()->get_element_by_id("dlg"));
+        const LayoutBox* content_box = b.layout_root()->find_box(b.document()->get_element_by_id("content"));
+        CHECK(dlg_box && dlg_box->border_box.h <= 300.5f);
+        CHECK(content_box && content_box->border_box.h <= 260.5f && content_box->border_box.h >= 259.5f);
+        CHECK(content_box && content_box->scroll_h >= 499.0f);
+    }
+
+    // 3. <textarea rows="1"> honors explicit rows="1" height, and a descendant width:100% inside
+    // an auto-width flex item does not inflate its intrinsic flex-basis to crush siblings.
+    {
+        Browser b(800, 400, true);
+        CHECK(b.load_html(
+            "<!doctype html><html><body style='margin:0'>"
+            "<div style='display:flex;width:800px;font-size:14px'>"
+            "  <a id='about' style='display:inline-block;padding:5px'>About Google</a>"
+            "  <div style='flex-grow:1'><div style='width:100%;height:30px'>Right</div></div>"
+            "</div>"
+            "<textarea id='q' rows='1' style='font-size:16px;line-height:22px;padding:0;border:0'></textarea>"
+            "</body></html>",
+            Url::parse("https://example.test/")));
+        b.update();
+        const LayoutBox* about_box = b.layout_root()->find_box(b.document()->get_element_by_id("about"));
+        const LayoutBox* q_box = b.layout_root()->find_box(b.document()->get_element_by_id("q"));
+        // Single-line "About Google" (~26px with 5px padding), not wrapped onto 2 lines (~44px).
+        CHECK(about_box && about_box->border_box.h < 35.0f);
+        // Single-row textarea (22px), not hardcoded 3-row 66px.
+        CHECK(q_box && q_box->border_box.h >= 20.0f && q_box->border_box.h <= 26.0f);
+    }
+}
+
 int main(int argc, char** argv) {
 #ifdef _WIN32
     prime_windows_rivr_tls();
@@ -11073,6 +11164,7 @@ int main(int argc, char** argv) {
     test_phase2_js_hooks_streams_webgl2_apis();
     test_golem_iframe_location_and_click();
     test_web_audio_dsp_and_mse_streaming();
+    test_stacking_hit_test_and_flex_modal_regressions();
 
     std::printf("brwsr tests: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

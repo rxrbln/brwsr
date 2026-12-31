@@ -80,7 +80,7 @@ struct LayoutBox {
     std::unique_ptr<std::vector<uint32_t>> hit_order;
     std::unique_ptr<std::unordered_map<const Node*, const LayoutBox*>> box_index;
 
-    const Node* hit_test(float px, float py) const;
+    const Node* hit_test(float px, float py, float scroll_x = 0.0f, float scroll_y = 0.0f) const;
     const LayoutBox* find_box(const Node* target) const;
 };
 

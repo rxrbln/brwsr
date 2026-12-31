@@ -2808,11 +2808,11 @@ void Browser::report_truncated_layout(const LayoutBox* root) {
 
 Node* Browser::hit_node(float doc_x, float doc_y) {
     if (layout_has_dead_nodes()) flush_layout();
-    const Node* hit = _layout ? _layout->hit_test(doc_x, doc_y) : nullptr;
+    const Node* hit = _layout ? _layout->hit_test(doc_x, doc_y, _scroll_x, _scroll_y) : nullptr;
     if (hit && !hit->connected) {
         // Removed since the last layout, but still alive
         flush_layout();
-        hit = _layout ? _layout->hit_test(doc_x, doc_y) : nullptr;
+        hit = _layout ? _layout->hit_test(doc_x, doc_y, _scroll_x, _scroll_y) : nullptr;
     }
     return const_cast<Node*>(hit);
 }

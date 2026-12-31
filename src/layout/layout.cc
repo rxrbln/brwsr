@@ -1861,7 +1861,11 @@ struct LayoutCtx {
                     std::max(0.0f, len(st.padding.right, max_w, st.font_size)) +
                     st.border_left + st.border_right;
         if (!st.width.is_auto() && !st.width.is_intrinsic()) {
-            if (!unconstrained || (st.width.unit != Length::Unit::Percent && st.width.unit != Length::Unit::Calc)) {
+            const bool pct_or_calc = (st.width.unit == Length::Unit::Percent || st.width.unit == Length::Unit::Calc);
+            // CSS Sizing L3 §5.2: percentage/calc widths on descendants (depth > 0) of an
+            // intrinsically sized (auto-width) ancestor resolve against an indefinite containing
+            // block and behave as auto rather than inflating the ancestor to 100% of max_w.
+            if ((!unconstrained && depth == 0) || !pct_or_calc) {
                 float w = len(st.width, max_w, st.font_size);
                 if (st.box_sizing == BoxSizing::ContentBox) w += pad;
                 return clamp_intrinsic_w(st, w, pad, max_w, unconstrained);
@@ -2289,7 +2293,7 @@ struct LayoutCtx {
     }
 
     void layout_flex(LayoutBox& box, float content_x, float content_y, float content_w, float content_h,
-                     std::vector<DeferredOof>& out_of_flow) {
+                     std::vector<DeferredOof>& out_of_flow, float container_containing_h = -1.0f) {
         const auto& st = box.style;
         const bool is_row = (st.flex_dir == FlexDir::Row || st.flex_dir == FlexDir::RowReverse);
         const bool reversed = (st.flex_dir == FlexDir::RowReverse || st.flex_dir == FlexDir::ColumnReverse);
@@ -2492,9 +2496,35 @@ struct LayoutCtx {
             }
 
             float total_gap = (citems.size() > 1) ? st.row_gap * static_cast<float>(citems.size() - 1) : 0.0f;
+            // CSS Flexbox L1 §9.4 / §9.7: an auto-height column flex container with a definite
+            // max-height (or min-height) must still clamp its inner main size and resolve flexible
+            // lengths (e.g. shrinking overflow:auto flex items inside a max-height modal dialog).
+            float eff_main_h = content_h;
+            if (eff_main_h <= 0.0f) {
+                float sum_hypo = total_gap;
+                for (const auto& ci : citems) {
+                    float h = std::clamp(ci.raw_basis, ci.min_h, std::max(ci.min_h, ci.max_h));
+                    sum_hypo += h + ci.mar_t + ci.mar_b;
+                }
+                const float vpb = box.pad_t + box.pad_b + st.border_top + st.border_bottom;
+                float clamped_h = -1.0f;
+                if (has_definite_h(st.max_height, container_containing_h)) {
+                    float mh = len(st.max_height, std::max(0.0f, container_containing_h), st.font_size);
+                    if (st.box_sizing == BoxSizing::BorderBox) mh = std::max(0.0f, mh - vpb);
+                    if (sum_hypo > mh + 0.5f) clamped_h = mh;
+                }
+                if (has_definite_h(st.min_height, container_containing_h)) {
+                    float minh = len(st.min_height, std::max(0.0f, container_containing_h), st.font_size);
+                    if (st.box_sizing == BoxSizing::BorderBox) minh = std::max(0.0f, minh - vpb);
+                    if (clamped_h >= 0.0f) clamped_h = std::max(clamped_h, minh);
+                    else if (sum_hypo < minh - 0.5f) clamped_h = minh;
+                }
+                if (clamped_h >= 0.0f) eff_main_h = clamped_h;
+            }
+            const bool has_main_h = (eff_main_h >= 0.0f);
             std::vector<float> target_h(citems.size(), 0.0f);
-            if (content_h > 0.0f) {
-                target_h = resolve_flex_lengths(solve_items, content_h, total_gap);
+            if (has_main_h) {
+                target_h = resolve_flex_lengths(solve_items, eff_main_h, total_gap);
             } else {
                 for (size_t i = 0; i < citems.size(); ++i) {
                     target_h[i] = std::clamp(citems[i].raw_basis, citems[i].min_h, std::max(citems[i].min_h, citems[i].max_h));
@@ -2507,7 +2537,7 @@ struct LayoutCtx {
                 // When inflexible (grow==0 && shrink==0) and already laid out at natural height,
                 // skip any redundant forced-height pass.
                 if (ci.laid && !ci.has_def_basis && ci.grow == 0.0f && ci.shrink == 0.0f) continue;
-                bool needs_forced = (content_h > 0.0f || ci.has_def_basis) &&
+                bool needs_forced = (has_main_h || ci.has_def_basis) &&
                                     (!ci.laid || std::fabs(target_h[i] - ci.laid->border_box.h) > 0.5f);
                 if (needs_forced) {
                     if (ci.laid && target_h[i] >= ci.laid->border_box.h && !box_depends_on_forced_h(*ci.laid)) {
@@ -2522,7 +2552,7 @@ struct LayoutCtx {
                         auto* saved_fix = cur_pending_fixed;
                         cur_pending_abs = &ci.pending_abs;
                         cur_pending_fixed = &ci.pending_fixed;
-                        ci.laid = layout_element_impl(ci.node, content_w, content_h, 0.0f, 0.0f,
+                        ci.laid = layout_element_impl(ci.node, content_w, has_main_h ? eff_main_h : content_h, 0.0f, 0.0f,
                                                       ci.shrink_x, -1.0f, nullptr, std::max(0.0f, target_h[i]));
                         cur_pending_abs = saved_abs;
                         cur_pending_fixed = saved_fix;
@@ -2545,7 +2575,7 @@ struct LayoutCtx {
                 if (ci.mar_t_auto) ++auto_margins;
                 if (ci.mar_b_auto) ++auto_margins;
             }
-            float rem = (content_h > 0.0f) ? std::max(0.0f, content_h - used_h) : 0.0f;
+            float rem = (eff_main_h > 0.0f) ? std::max(0.0f, eff_main_h - used_h) : 0.0f;
             float auto_m_share = (auto_margins > 0) ? (rem / static_cast<float>(auto_margins)) : 0.0f;
 
             float y = content_y;
@@ -4422,7 +4452,15 @@ struct LayoutCtx {
                         box->has_caret = true;
                         box->caret_rect = {caret_x, caret_y + 1.0f, 1.5f, std::max(10.0f, lh - 2.0f)};
                     }
-                    box->content_box.h = std::max(lh * 3.0f, static_cast<float>(line_idx + 1) * lh);
+                    // HTML §4.10.11: honor explicit <textarea rows="N"> attribute (e.g. rows="1" on search boxes).
+                    int ta_rows = 3;
+                    if (node->has_attr("rows")) {
+                        float parsed_rows = 0.0f;
+                        if (parse_float(node->attr("rows"), parsed_rows) && parsed_rows >= 1.0f) {
+                            ta_rows = std::clamp(static_cast<int>(parsed_rows), 1, 200);
+                        }
+                    }
+                    box->content_box.h = std::max(lh * static_cast<float>(ta_rows), static_cast<float>(line_idx + 1) * lh);
                 } else {
                     if (!disp_val.empty()) {
                         InlineRun r;
@@ -4458,7 +4496,7 @@ struct LayoutCtx {
         } else if (stack_low()) {
             truncated = true; // the box stays, without its content
         } else if (st.display == Display::Flex || st.display == Display::InlineFlex) {
-            layout_flex(*box, content_x, content_y, content_w, child_ch, deferred_out_of_flow);
+            layout_flex(*box, content_x, content_y, content_w, child_ch, deferred_out_of_flow, containing_h);
         } else if (st.display == Display::Grid || st.display == Display::InlineGrid) {
             layout_grid(*box, content_x, content_y, content_w, child_ch, deferred_out_of_flow, subgrid);
         } else if (st.display == Display::Table) {
@@ -5317,10 +5355,228 @@ bool point_in_clip_path(float px, float py, const Rect& bb, const ComputedStyle&
 
 } // namespace
 
-const Node* LayoutBox::hit_test(float px, float py) const {
-    if (style.visually_hidden) return nullptr;
+namespace {
+
+bool hit_is_flex_or_grid(const LayoutBox& box) {
+    Display d = box.style.display;
+    return d == Display::Flex || d == Display::InlineFlex ||
+           d == Display::Grid || d == Display::InlineGrid;
+}
+
+// Mirrors src/gfx/paint.cc establishes_stacking_context() so hit-testing matches CSS 2.1 Appendix E paint order.
+bool hit_establishes_stacking_context(const LayoutBox& box, bool is_root, bool parent_flex_or_grid) {
+    if (is_root) return true;
+    const auto& st = box.style;
+    if (st.position == Position::Fixed || box.is_sticky) return true;
+    if (!st.z_index_auto && (st.position != Position::Static || parent_flex_or_grid)) return true;
+    if (st.opacity < 1.0f || st.isolate || st.mix_blend_mode != BlendMode::Normal ||
+        st.backdrop_blur > 0.0f || st.clip_path.kind != ClipPath::Kind::None ||
+        st.filters)
+        return true;
+    if (st.has_any_transform()) return true;
+    return false;
+}
+
+struct HitClip {
+    Rect rect;
+    bool clip_x = false;
+    bool clip_y = false;
+    bool applies_to_abs = false;
+};
+
+bool hit_clipped_by(const HitClip& c, float px, float py) {
+    if (c.clip_x && (px < c.rect.x || px > c.rect.x + c.rect.w)) return true;
+    if (c.clip_y && (py < c.rect.y || py > c.rect.y + c.rect.h)) return true;
+    return false;
+}
+
+bool hit_box_clip(const LayoutBox& b, HitClip& out, bool is_pos) {
+    const bool is_root_or_body = (b.node && b.node->is_element() &&
+                                  (b.node->tag == "html" || b.node->tag == "body"));
+    const bool fallback_both = (b.style.overflow_x == Overflow::Visible && b.style.overflow_y == Overflow::Visible &&
+                                b.style.overflow != Overflow::Visible);
+    out.clip_x = fallback_both || (b.style.overflow_x != Overflow::Visible);
+    // CSS Overflow L3 §3.2: overflow on <html>/<body> propagates to the viewport rather than
+    // clipping document content (e.g. YouTube's `body { height: 0; overflow-y: scroll }`).
+    out.clip_y = !is_root_or_body && (fallback_both || (b.style.overflow_y != Overflow::Visible));
+    if (!out.clip_x && !out.clip_y) return false;
+    out.rect = b.border_box;
+    out.applies_to_abs = is_pos;
+    return true;
+}
+
+bool hit_point_blocked_by_clips(const std::vector<HitClip>& clips, Position pos, float px, float py) {
+    if (pos == Position::Fixed) return false;
+    for (const auto& c : clips) {
+        if (pos == Position::Absolute && !c.applies_to_abs) continue;
+        if (hit_clipped_by(c, px, py)) return true;
+    }
+    return false;
+}
+
+bool hit_visual_bounds_may_hit(const LayoutBox& b, float px, float py, float sx, float sy, bool in_fixed) {
+    if (b.style.has_any_transform()) return true;
+    const Rect& vb = b.visual_bounds;
+    if (px >= vb.x && px <= vb.x + vb.w && py >= vb.y && py <= vb.y + vb.h) return true;
+    if (!in_fixed && (sx != 0.0f || sy != 0.0f)) {
+        const float fx = px - sx;
+        const float fy = py - sy;
+        if (fx >= vb.x && fx <= vb.x + vb.w && fy >= vb.y && fy <= vb.y + vb.h) return true;
+    }
+    return false;
+}
+
+template <typename Fn>
+void hit_for_each_paint_child(const LayoutBox& box, Fn&& fn) {
+    if (box.children_need_sort && box.hit_order && box.hit_order->size() == box.children.size()) {
+        for (size_t i = box.hit_order->size(); i-- > 0;) {
+            fn(box.children[(*box.hit_order)[i]].get());
+        }
+    } else {
+        for (const auto& ch : box.children) fn(ch.get());
+    }
+}
+
+template <typename Fn>
+void hit_for_each_reverse_paint_child(const LayoutBox& box, Fn&& fn) {
+    if (box.children_need_sort && box.hit_order && box.hit_order->size() == box.children.size()) {
+        for (uint32_t idx : *box.hit_order) {
+            if (fn(box.children[idx].get())) return;
+        }
+    } else {
+        for (size_t i = box.children.size(); i-- > 0;) {
+            if (fn(box.children[i].get())) return;
+        }
+    }
+}
+
+struct HitLayer {
+    const LayoutBox* box = nullptr;
+    int z_index = 0;
+    uint32_t seq = 0;
+    bool is_sc = false;
+    bool enter_fixed = false;
+};
+
+void collect_hit_layers(const LayoutBox& parent, float px, float py, float sx, float sy,
+                        bool in_fixed, bool parent_is_root_sc,
+                        std::vector<HitClip>& active_clips, uint32_t& seq,
+                        std::vector<HitLayer>& neg_sc, std::vector<HitLayer>& zero_pos,
+                        std::vector<HitLayer>& pos_sc) {
+    if (stack_low()) return;
+    const bool pfg = hit_is_flex_or_grid(parent);
+    hit_for_each_paint_child(parent, [&](const LayoutBox* ch) {
+        if (!ch || ch->style.visually_hidden) return;
+        if (!hit_visual_bounds_may_hit(*ch, px, py, sx, sy, in_fixed)) return;
+
+        const auto& cst = ch->style;
+        const uint32_t cur_seq = seq++;
+        const bool is_root_fixed = (!in_fixed && parent_is_root_sc && cst.position == Position::Fixed);
+        const float test_x = is_root_fixed ? (px - sx) : px;
+        const float test_y = is_root_fixed ? (py - sy) : py;
+
+        if (is_root_fixed) {
+            int z = cst.z_index_auto ? 0 : cst.z_index;
+            HitLayer item{ch, z, cur_seq, true, true};
+            if (z < 0) neg_sc.push_back(item);
+            else if (z > 0) pos_sc.push_back(item);
+            else zero_pos.push_back(item);
+            return;
+        }
+        if (hit_establishes_stacking_context(*ch, false, pfg)) {
+            if (hit_point_blocked_by_clips(active_clips, cst.position, test_x, test_y)) return;
+            int z = cst.z_index_auto ? 0 : cst.z_index;
+            HitLayer item{ch, z, cur_seq, true, false};
+            if (z < 0) neg_sc.push_back(item);
+            else if (z > 0) pos_sc.push_back(item);
+            else zero_pos.push_back(item);
+            return;
+        }
+        if (cst.position != Position::Static) {
+            if (!hit_point_blocked_by_clips(active_clips, cst.position, test_x, test_y)) {
+                zero_pos.push_back({ch, 0, cur_seq, false, false});
+            }
+        }
+
+        // Propagate overflow clips in-place (mirroring paint.cc collect_sc_layers)
+        const bool ch_pos = (cst.position != Position::Static);
+        const size_t prev_clip_count = active_clips.size();
+        uint64_t cleared_abs_mask = 0;
+        std::vector<size_t> cleared_abs_overflow;
+        if (ch_pos && prev_clip_count > 0) {
+            for (size_t ci = 0; ci < prev_clip_count; ++ci) {
+                if (!active_clips[ci].applies_to_abs) {
+                    active_clips[ci].applies_to_abs = true;
+                    if (ci < 64) cleared_abs_mask |= (uint64_t(1) << ci);
+                    else cleared_abs_overflow.push_back(ci);
+                }
+            }
+        }
+        HitClip self_clip{};
+        const bool ch_clips = hit_box_clip(*ch, self_clip, ch_pos);
+        if (ch_clips) active_clips.push_back(self_clip);
+
+        collect_hit_layers(*ch, px, py, sx, sy, in_fixed, parent_is_root_sc,
+                           active_clips, seq, neg_sc, zero_pos, pos_sc);
+
+        if (ch_clips) active_clips.pop_back();
+        if (cleared_abs_mask != 0) {
+            for (size_t ci = 0; ci < prev_clip_count && ci < 64; ++ci) {
+                if (cleared_abs_mask & (uint64_t(1) << ci)) active_clips[ci].applies_to_abs = false;
+            }
+        }
+        for (size_t ci : cleared_abs_overflow) active_clips[ci].applies_to_abs = false;
+    });
+}
+
+const Node* hit_test_self_runs(const LayoutBox& box, float px, float py) {
+    if (!box.style.visible || box.style.pointer_events_none) return nullptr;
+    for (size_t i = box.inline_runs.size(); i-- > 0;) {
+        if (box.inline_runs[i].rect.contains(px, py)) return box.inline_runs[i].node;
+    }
+    return nullptr;
+}
+
+const Node* hit_test_self_box(const LayoutBox& box, float px, float py) {
+    if (!box.style.visible || box.style.pointer_events_none) return nullptr;
+    if (box.border_box.contains(px, py)) return box.node;
+    return nullptr;
+}
+
+const Node* hit_test_normal_flow_children(const LayoutBox& parent, float px, float py) {
+    if (stack_low()) return nullptr;
+    const bool pfg = hit_is_flex_or_grid(parent);
+    const Node* found = nullptr;
+    hit_for_each_reverse_paint_child(parent, [&](const LayoutBox* ch) -> bool {
+        if (!ch || ch->style.visually_hidden) return false;
+        const auto& cst = ch->style;
+        if (cst.position != Position::Static || hit_establishes_stacking_context(*ch, false, pfg)) return false;
+        if (!hit_visual_bounds_may_hit(*ch, px, py, 0.0f, 0.0f, true)) return false;
+        if (cst.clip_path.kind != ClipPath::Kind::None && !point_in_clip_path(px, py, ch->border_box, cst))
+            return false;
+        HitClip hc{};
+        if (hit_box_clip(*ch, hc, false) && hit_clipped_by(hc, px, py)) return false;
+
+        if (const Node* hit = hit_test_normal_flow_children(*ch, px, py)) { found = hit; return true; }
+        if (const Node* hit = hit_test_self_runs(*ch, px, py)) { found = hit; return true; }
+        if (const Node* hit = hit_test_self_box(*ch, px, py)) { found = hit; return true; }
+        return false;
+    });
+    return found;
+}
+
+const Node* hit_test_sc(const LayoutBox& box, float px, float py, float sx, float sy,
+                        bool in_fixed, bool is_root) {
+    if (box.style.visually_hidden || stack_low()) return nullptr;
+    const bool enter_fixed = (!in_fixed && is_root && box.style.position == Position::Fixed);
+    if (enter_fixed) {
+        px -= sx;
+        py -= sy;
+        in_fixed = true;
+    }
     float m[6];
-    if (style.compute_transform_matrix(border_box.x, border_box.y, border_box.w, border_box.h, m) &&
+    if (box.style.compute_transform_matrix(box.border_box.x, box.border_box.y,
+                                           box.border_box.w, box.border_box.h, m) &&
         !ComputedStyle::is_pure_translation(m)) {
         float det = m[0] * m[3] - m[1] * m[2];
         if (std::fabs(det) < 1e-6f) return nullptr;
@@ -5330,45 +5586,80 @@ const Node* LayoutBox::hit_test(float px, float py) const {
         px = ( m[3] * dx - m[2] * dy) * inv_det;
         py = (-m[1] * dx + m[0] * dy) * inv_det;
     }
-    if (style.clip_path.kind != ClipPath::Kind::None && !point_in_clip_path(px, py, border_box, style))
+    if (box.style.clip_path.kind != ClipPath::Kind::None &&
+        !point_in_clip_path(px, py, box.border_box, box.style))
         return nullptr;
-    // Quick subtree visual-bounds cull when box has no local 2D transform
-    if (!style.has_any_transform() &&
-        (px < visual_bounds.x || px > visual_bounds.x + visual_bounds.w ||
-         py < visual_bounds.y || py > visual_bounds.y + visual_bounds.h)) {
-        return nullptr;
-    }
-    // Respect per-axis overflow clipping (CSS Overflow L3 §3.1): descendants outside a clipped
-    // axis cannot receive pointer hits, while an unclipped axis (e.g. overflow-x: clip; overflow-y: visible) stays open.
-    const bool fallback_both = (style.overflow_x == Overflow::Visible && style.overflow_y == Overflow::Visible &&
-                                style.overflow != Overflow::Visible);
-    const bool clip_x = fallback_both || (style.overflow_x != Overflow::Visible);
-    const bool clip_y = fallback_both || (style.overflow_y != Overflow::Visible);
-    if (clip_x && (px < border_box.x || px > border_box.x + border_box.w)) return nullptr;
-    if (clip_y && (py < border_box.y || py > border_box.y + border_box.h)) return nullptr;
+    if (!hit_visual_bounds_may_hit(box, px, py, sx, sy, in_fixed)) return nullptr;
 
-    // Zero-allocation hit-test: iterate in reverse when already in paint order,
-    // or use precomputed hit_order built once in compute_layout().
-    if (!children_need_sort) {
-        for (size_t i = children.size(); i-- > 0;) {
-            if (const Node* hit = children[i]->hit_test(px, py)) return hit;
+    HitClip self_clip{};
+    const bool has_self_clip = hit_box_clip(box, self_clip, box.style.position != Position::Static);
+    const bool self_clipped = has_self_clip && hit_clipped_by(self_clip, px, py);
+
+    // If clipped and not root SC (where fixed descendants escape non-transform clips), stop early.
+    const bool is_fixed_cb = box.style.has_any_transform() || box.style.backdrop_blur > 0.0f ||
+                             box.style.filters || box.style.isolate;
+    if (self_clipped && (!is_root || is_fixed_cb)) return nullptr;
+
+    if (!box.children.empty()) {
+        std::vector<HitClip> active_clips;
+        if (has_self_clip) active_clips.push_back(self_clip);
+        std::vector<HitLayer> neg_sc, zero_pos, pos_sc;
+        uint32_t seq = 0;
+        collect_hit_layers(box, px, py, sx, sy, in_fixed, is_root && !is_fixed_cb,
+                           active_clips, seq, neg_sc, zero_pos, pos_sc);
+
+        auto by_z_desc = [](const HitLayer& a, const HitLayer& b) {
+            if (a.z_index != b.z_index) return a.z_index > b.z_index;
+            return a.seq > b.seq;
+        };
+        auto test_layer = [&](const HitLayer& l) -> const Node* {
+            const float lx = l.enter_fixed ? (px - sx) : px;
+            const float ly = l.enter_fixed ? (py - sy) : py;
+            const bool lfixed = in_fixed || l.enter_fixed;
+            if (l.is_sc) {
+                return hit_test_sc(*l.box, lx, ly, sx, sy, lfixed, false);
+            }
+            // Non-stacking-context positioned element (e.g. position: relative/absolute; z-index: auto):
+            // its stacking-context descendants were already hoisted into this SC; test normal flow + self.
+            HitClip lc{};
+            if (hit_box_clip(*l.box, lc, true) && hit_clipped_by(lc, lx, ly)) return nullptr;
+            if (const Node* hit = hit_test_normal_flow_children(*l.box, lx, ly)) return hit;
+            if (const Node* hit = hit_test_self_runs(*l.box, lx, ly)) return hit;
+            return hit_test_self_box(*l.box, lx, ly);
+        };
+
+        // 1. Positive z-index stacking contexts (highest z, latest paint order first)
+        if (pos_sc.size() > 1) std::stable_sort(pos_sc.begin(), pos_sc.end(), by_z_desc);
+        for (const auto& l : pos_sc) {
+            if (const Node* hit = test_layer(l)) return hit;
         }
-    } else if (hit_order && hit_order->size() == children.size()) {
-        for (uint32_t idx : *hit_order) {
-            if (const Node* hit = children[idx]->hit_test(px, py)) return hit;
+        // 2. z-index: 0 / auto positioned elements & stacking contexts (latest paint order first)
+        for (size_t i = zero_pos.size(); i-- > 0;) {
+            if (const Node* hit = test_layer(zero_pos[i])) return hit;
         }
-    } else {
-        for (size_t i = children.size(); i-- > 0;) {
-            if (const Node* hit = children[i]->hit_test(px, py)) return hit;
+        // 3. Normal-flow descendants & own inline runs (skipped if self overflow clips point)
+        if (!self_clipped) {
+            if (const Node* hit = hit_test_normal_flow_children(box, px, py)) return hit;
+            if (const Node* hit = hit_test_self_runs(box, px, py)) return hit;
         }
+        // 4. Negative z-index stacking contexts (highest z e.g. -1 before -2, latest paint order first)
+        if (neg_sc.size() > 1) std::stable_sort(neg_sc.begin(), neg_sc.end(), by_z_desc);
+        for (const auto& l : neg_sc) {
+            if (const Node* hit = test_layer(l)) return hit;
+        }
+    } else if (!self_clipped) {
+        if (const Node* hit = hit_test_self_runs(box, px, py)) return hit;
     }
 
-    if (!style.visible || style.pointer_events_none) return nullptr;
-    for (size_t i = inline_runs.size(); i-- > 0;) {
-        if (inline_runs[i].rect.contains(px, py)) return inline_runs[i].node;
-    }
-    if (border_box.contains(px, py)) return node;
+    // 5. Own border box (background/border sits behind negative-z children in Appendix E)
+    if (!self_clipped) return hit_test_self_box(box, px, py);
     return nullptr;
+}
+
+} // namespace
+
+const Node* LayoutBox::hit_test(float px, float py, float scroll_x, float scroll_y) const {
+    return hit_test_sc(*this, px, py, scroll_x, scroll_y, false, true);
 }
 
 const LayoutBox* LayoutBox::find_box(const Node* target) const {
