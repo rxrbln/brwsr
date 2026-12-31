@@ -1647,10 +1647,13 @@ void test_css_masks() {
     CHECK(p.is(10, 110, 255, 255, 255) && p.is(10, 130, 255, 255, 255));
     CHECK(p.is(45, 160, 255, 0, 0) && p.is(10, 180, 0, 0, 255));
     CHECK(p.is(45, 210, 255, 0, 0) && p.is(10, 230, 0, 0, 255)); // <mask> elements are not supported
-    // Minified: no space after url(), escapes and brackets in it, calc() in calc() for the size
-    Page small(boxes({"mask:url(data:image/svg+xml,%3Csvg\\ xmlns=%27http://www.w3.org/2000/svg%27\\ viewBox=%270\\ 0\\ 9\\ 9%27%3E%3Cg\\ transform=%27translate\\(0\\)%27%3E%3Cpath\\ d=%27M0\\ 0h9v9H0z%27/%3E%3C/g%3E%3C/svg%3E)"
-                      "no-repeat center/calc(20px - calc(6px + 4px))"}), 100, 60);
-    CHECK(small.is(20, 20, 0, 0, 255) && small.is(17, 17, 0, 0, 255) && small.is(5, 5, 255, 255, 255) && small.is(20, 30, 255, 255, 255) && small.is(30, 20, 255, 255, 255));
+    // Minified: no space after url(), escapes and brackets in it, calc() in calc() for the size; in `style` and in a sheet
+    const std::string min = "mask:url(data:image/svg+xml,%3Csvg\\ xmlns=%27http://www.w3.org/2000/svg%27\\ viewBox=%270\\ 0\\ 9\\ 9%27%3E%3Cg\\ transform=%27translate\\(0\\)%27%3E%3Cpath\\ d=%27M0\\ 0h9v9H0z%27/%3E%3C/g%3E%3C/svg%3E)"
+                            "no-repeat center/calc(20px - calc(6px + 4px))";
+    for (const std::string& page : {boxes({min}), "<style>#m{" + min + "}</style>" + boxes({"'id='m"})}) {
+        Page small(page, 100, 60);
+        CHECK(small.is(20, 20, 0, 0, 255) && small.is(17, 17, 0, 0, 255) && small.is(5, 5, 255, 255, 255) && small.is(20, 30, 255, 255, 255) && small.is(30, 20, 255, 255, 255));
+    }
 
     // Size, position, repetition, origin and clip; the image is given in quotes, so the style is a rule
     std::string rules = "<style>div{width:40px;height:40px;background:#00f;margin-bottom:10px}";

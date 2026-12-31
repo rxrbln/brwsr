@@ -515,4 +515,9 @@ bool matches_selector_list(const Node* node, const std::vector<ComplexSelector>&
 Node* query_selector(Node* root, std::string_view selector);
 std::vector<Node*> query_selector_all(Node* root, std::string_view selector);
 
+// The place of the first `stop` without a backslash before it, or the size
+size_t find_unescaped(std::string_view s, char stop, size_t from);
+// Resolves the escapes of a string or an url()
+std::string unescape_css_string(std::string_view s);
+
 } // namespace brwsr

@@ -510,35 +510,6 @@ void parse_border_side(std::string_view val, float& w, Color& c, float font_px, 
     if (!got_c && c.transparent()) c = current_color;
 }
 
-std::string unescape_css_string(std::string_view s) {
-    if (s.find('\\') == std::string_view::npos) return std::string(s);
-    std::string out;
-    out.reserve(s.size());
-    size_t i = 0, n = s.size();
-    while (i < n) {
-        if (s[i] == '\\' && i + 1 < n) {
-            ++i;
-            if (s[i] == '\n') { // the string goes on in the next line
-                ++i;
-            } else if (is_ascii_hex(s[i])) {
-                uint32_t cp = 0;
-                int digits = 0;
-                while (i < n && digits < 6 && is_ascii_hex(s[i])) {
-                    cp = (cp << 4) | static_cast<uint32_t>(hex_val(s[i++]));
-                    ++digits;
-                }
-                if (i < n && is_ascii_space(s[i])) ++i;
-                append_utf8(out, cp == 0 || cp > 0x10FFFFu || (cp >= 0xD800u && cp <= 0xDFFFu) ? 0xFFFDu : cp);
-            } else {
-                out.push_back(s[i++]);
-            }
-        } else {
-            out.push_back(s[i++]);
-        }
-    }
-    return out;
-}
-
 std::string extract_css_url(std::string_view val) {
     size_t p = val.find("url(");
     if (p == std::string_view::npos) p = val.find("URL(");
@@ -547,15 +518,11 @@ std::string extract_css_url(std::string_view val) {
     while (s < val.size() && is_ascii_space(val[s])) ++s;
     if (s < val.size() && (val[s] == '"' || val[s] == '\'')) {
         char q = val[s++];
-        size_t e = s;
-        while (e < val.size() && val[e] != q) {
-            if (val[e] == '\\' && e + 1 < val.size()) ++e;
-            ++e;
-        }
+        const size_t e = find_unescaped(val, q, s);
         return unescape_css_string(val.substr(s, e - s));
     }
-    size_t e = val.find(')', s);
-    if (e == std::string_view::npos) return {};
+    const size_t e = find_unescaped(val, ')', s);
+    if (e >= val.size()) return {};
     return unescape_css_string(trim_view(val.substr(s, e - s)));
 }
 

@@ -1388,24 +1388,13 @@ void rewrite_css_urls(std::string& val, const Url& base) {
         while (s < n && is_ascii_space(val[s])) ++s;
         std::string raw_url;
         size_t close = std::string::npos;
-        if (s < n && (val[s] == '"' || val[s] == '\'')) {
-            char q = val[s++];
-            size_t e = s;
-            while (e < n && val[e] != q) {
-                if (val[e] == '\\' && e + 1 < n) { ++e; }
-                raw_url.push_back(val[e++]);
-            }
-            if (e < n) ++e;
-            while (e < n && is_ascii_space(val[e])) ++e;
-            if (e < n && val[e] == ')') close = e;
-        } else {
-            size_t e = s;
-            while (e < n && val[e] != ')') ++e;
-            if (e < n && val[e] == ')') {
-                close = e;
-                raw_url.assign(trim_view(std::string_view(val).substr(s, e - s)));
-            }
-        }
+        const bool quoted = s < n && (val[s] == '"' || val[s] == '\'');
+        const char stop = quoted ? val[s++] : ')';
+        size_t e = find_unescaped(val, stop, s);
+        const std::string_view inner = std::string_view(val).substr(s, e - s);
+        raw_url = unescape_css_string(quoted ? inner : trim_view(inner));
+        if (quoted) for (e += e < n; e < n && is_ascii_space(val[e]); ++e) {}
+        if (e < n && val[e] == ')') close = e;
         if (close == std::string::npos) {
             out.append(val, u, n - u);
             pos = n;
@@ -3215,6 +3204,40 @@ std::vector<Node*> query_selector_all(Node* root, std::string_view selector) {
     if (!sels || sels->empty()) return out;
     ScopedMatchMemo memo;
     collect_in_tree(root, out, [&](const Node* n) { return matches_selector_list(n, *sels); });
+    return out;
+}
+
+size_t find_unescaped(std::string_view s, char stop, size_t from) {
+    while (from < s.size() && s[from] != stop) from += s[from] == '\\' ? 2 : 1;
+    return std::min(from, s.size());
+}
+
+std::string unescape_css_string(std::string_view s) {
+    if (s.find('\\') == std::string_view::npos) return std::string(s);
+    std::string out;
+    out.reserve(s.size());
+    size_t i = 0, n = s.size();
+    while (i < n) {
+        if (s[i] == '\\' && i + 1 < n) {
+            ++i;
+            if (s[i] == '\n') { // the string goes on in the next line
+                ++i;
+            } else if (is_ascii_hex(s[i])) {
+                uint32_t cp = 0;
+                int digits = 0;
+                while (i < n && digits < 6 && is_ascii_hex(s[i])) {
+                    cp = (cp << 4) | static_cast<uint32_t>(hex_val(s[i++]));
+                    ++digits;
+                }
+                if (i < n && is_ascii_space(s[i])) ++i;
+                append_utf8(out, cp == 0 || cp > 0x10FFFFu || (cp >= 0xD800u && cp <= 0xDFFFu) ? 0xFFFDu : cp);
+            } else {
+                out.push_back(s[i++]);
+            }
+        } else {
+            out.push_back(s[i++]);
+        }
+    }
     return out;
 }
 
