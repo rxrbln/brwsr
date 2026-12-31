@@ -655,10 +655,10 @@ void parse_dasharray(std::string_view v, std::vector<float>& out) {
 }
 
 void apply_svg_style(const Node* node, SvgStyle& st, SvgContext& ctx,
-                     bool& display_none, float& elem_opacity, std::string_view& clip_path_id) {
+                     bool& display_none, float& elem_opacity, std::string& clip_path_id) {
     display_none = false;
     elem_opacity = 1.0f;
-    clip_path_id = {};
+    clip_path_id.clear();
 
     // Collect declarations in CSS cascade priority order:
     // 0: presentation attributes, 1: <style> normal, 2: inline normal,
@@ -764,7 +764,7 @@ void apply_svg_style(const Node* node, SvgStyle& st, SvgContext& ctx,
             float d = 0.0f;
             if (!ascii_ieq(v, "inherit") && parse_float(v, d)) st.line.dash_offset = d;
         } else if (ascii_ieq(k, "clip-path")) {
-            if (ascii_ieq(v, "none")) clip_path_id = {};
+            if (ascii_ieq(v, "none")) clip_path_id.clear();
             else clip_path_id = extract_url_or_ref_id(v);
         } else if (ascii_ieq(k, "display")) {
             display_none = ascii_ieq(v, "none");
@@ -985,7 +985,7 @@ void render_svg_rec(const Node* n, const Mat2D& xf, SvgStyle st, SvgContext& ctx
     const SvgStyle orig_st = st;
     bool display_none = false;
     float elem_opacity = 1.0f;
-    std::string_view clip_path_id;
+    std::string clip_path_id;
     apply_svg_style(n, st, ctx, display_none, elem_opacity, clip_path_id);
     if (display_none || elem_opacity <= 0.001f) return;
 

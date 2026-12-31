@@ -523,6 +523,17 @@ void test_tiled_background() {
     CHECK(p.is(589, 490, 255, 0, 0) && p.is(598, 490, 0, 0, 255));
 }
 
+// Clip paths set by a style attribute; the long ID does not fit into a short string.
+void test_svg_clip_from_style() {
+    Page p("<svg width=300 height=100 style=\"display:block\">"
+           "<clipPath id=\"identifier-too-long-for-a-short-string\"><rect width=50 height=100 /></clipPath>"
+           "<rect width=100 height=100 fill=blue style=\"clip-path:url(#identifier-too-long-for-a-short-string)\"/>"
+           "<clipPath id=c><rect x=100 width=50 height=100 /></clipPath>"
+           "<rect x=100 width=100 height=100 fill=red style=\"clip-path:url(#c)\"/></svg>");
+    CHECK(p.is(25, 50, 0, 0, 255) && p.is(75, 50, 255, 255, 255));
+    CHECK(p.is(125, 50, 255, 0, 0) && p.is(175, 50, 255, 255, 255));
+}
+
 void test_canvas_size() {
     Page p(R"HTML(<canvas id=w width=2560 height=20 style="display:block"></canvas>
         <canvas id=h width=10 height=5000 style="display:block"></canvas><script>
@@ -1018,6 +1029,7 @@ void run_gfx_tests() {
     test_layers();
     test_huge_filters();
     test_tiled_background();
+    test_svg_clip_from_style();
     test_canvas_size();
     {
         Browser probe(64, 64, true);
