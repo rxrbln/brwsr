@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #pragma once
 
+#include "core/segment.h"
 #include "core/str.h"
 #include "gfx/display_list.h"
 #include "gfx/font.h"
@@ -13,7 +14,7 @@
 namespace brwsr {
 
 // Shared by the threaded desktop host and the single-threaded browser.
-// Both endpoints are byte offsets at UTF-8 character boundaries.
+// Both endpoints are byte offsets at the ends of grapheme clusters.
 class AddressBar {
 public:
     const std::string& text() const { return value; }
@@ -297,17 +298,8 @@ private:
         return pos;
     }
 
-    bool continuation(size_t i) const { return (static_cast<unsigned char>(value[i]) & 0xc0) == 0x80; }
-    size_t previous(size_t i) const {
-        if (i) --i;
-        while (i && continuation(i)) --i;
-        return i;
-    }
-    size_t next(size_t i) const {
-        if (i < value.size()) ++i;
-        while (i < value.size() && continuation(i)) ++i;
-        return i;
-    }
+    size_t previous(size_t i) const { return previous_grapheme(value, i); }
+    size_t next(size_t i) const { return next_grapheme(value, i); }
     float measure(FontEngine& fonts, size_t pos) const {
         return fonts.measure_text(std::string_view(value).substr(0, pos), FontFamily::Mono, font_size, 400, false);
     }

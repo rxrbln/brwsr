@@ -4,6 +4,7 @@
 
 #include "browser/browser.h"
 #include "core/memory_profile.h"
+#include "core/segment.h"
 #include "core/str.h"
 #include "core/thread_pool.h"
 #include "gfx/paint.h"
@@ -7186,9 +7187,12 @@ void collect_editable_text_nodes(Node* host, std::vector<Node*>& out) {
     });
 }
 
-bool is_word_char(unsigned char c) {
-    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
-           (c >= '0' && c <= '9') || c == '_' || c >= 0x80;
+// What a double click at `pos` selects: a word also when it is hit at its end
+WordSpan clicked_word(std::string_view text, size_t pos) {
+    const WordSpan word = word_at(text, pos);
+    if (word.letters || word.from != pos || pos == 0) return word;
+    const WordSpan before = word_at(text, pos - 1);
+    return before.letters ? before : word;
 }
 
 Node* owning_form(Node* n) {
@@ -7229,20 +7233,6 @@ std::string url_encode_component(std::string_view s) {
         }
     }
     return out;
-}
-
-size_t utf8_prev_char(const std::string& s, size_t pos) {
-    if (pos == 0) return 0;
-    size_t i = std::min(pos, s.size()) - 1;
-    while (i > 0 && (static_cast<unsigned char>(s[i]) & 0xC0) == 0x80) --i;
-    return i;
-}
-
-size_t utf8_next_char(const std::string& s, size_t pos) {
-    if (pos >= s.size()) return s.size();
-    size_t i = pos + 1;
-    while (i < s.size() && (static_cast<unsigned char>(s[i]) & 0xC0) == 0x80) ++i;
-    return i;
 }
 
 void collect_select_opts(Node* sel, std::vector<Node*>& out) {
@@ -7457,7 +7447,7 @@ bool Browser::hit_test_text_point(float doc_x, float doc_y, DomPoint& out, const
     float best_dist = rel_x;
     size_t cur = 0;
     while (cur < slice.size()) {
-        size_t next = utf8_next_char(slice, cur);
+        size_t next = next_grapheme(slice, cur);
         float w = _fonts.measure_text(std::string_view(slice).substr(0, next),
                                       r.font_family, r.font_size, r.font_weight, r.font_italic, r.font_families.get());
         float d = std::fabs(w - rel_x);
@@ -7718,7 +7708,7 @@ void Browser::move_contenteditable_caret(Node* host, KeyCode key, bool extend_se
     if (key == KeyCode::Left) {
         if (cur.node && cur.node->is_text()) {
             if (cur.offset > 0) {
-                cur.offset = utf8_prev_char(cur.node->text, cur.offset);
+                cur.offset = previous_grapheme(cur.node->text, cur.offset);
             } else {
                 int idx = find_tidx(cur.node.get());
                 if (idx > 0) {
@@ -7728,7 +7718,7 @@ void Browser::move_contenteditable_caret(Node* host, KeyCode key, bool extend_se
                     // If moving between adjacent inline text nodes with no <br>/block break, step 1 char left
                     if (!prev->text.empty() && prev->parent == _selection.focus.node->parent &&
                         prev->next_sibling == _selection.focus.node.get()) {
-                        cur.offset = utf8_prev_char(prev->text, prev->text.size());
+                        cur.offset = previous_grapheme(prev->text, prev->text.size());
                     }
                 }
             }
@@ -7738,7 +7728,7 @@ void Browser::move_contenteditable_caret(Node* host, KeyCode key, bool extend_se
     } else if (key == KeyCode::Right) {
         if (cur.node && cur.node->is_text()) {
             if (cur.offset < cur.node->text.size()) {
-                cur.offset = utf8_next_char(cur.node->text, cur.offset);
+                cur.offset = next_grapheme(cur.node->text, cur.offset);
             } else {
                 int idx = find_tidx(cur.node.get());
                 if (idx >= 0 && static_cast<size_t>(idx + 1) < tnodes.size()) {
@@ -7747,7 +7737,7 @@ void Browser::move_contenteditable_caret(Node* host, KeyCode key, bool extend_se
                     cur.offset = 0;
                     if (!next->text.empty() && next->parent == _selection.focus.node->parent &&
                         _selection.focus.node->next_sibling == next) {
-                        cur.offset = utf8_next_char(next->text, 0);
+                        cur.offset = next_grapheme(next->text, 0);
                     }
                 }
             }
@@ -7976,7 +7966,7 @@ bool Browser::handle_contenteditable_key(NodeRef host, const InputEvent& ev) {
             if (fn->is_text()) {
                 size_t off = std::min(_selection.focus.offset, fn->text.size());
                 if (off > 0) {
-                    size_t prev = utf8_prev_char(fn->text, off);
+                    size_t prev = previous_grapheme(fn->text, off);
                     fn->text.erase(prev, off - prev);
                     _selection.anchor = {fn, prev};
                     _selection.focus = _selection.anchor;
@@ -8024,7 +8014,7 @@ bool Browser::handle_contenteditable_key(NodeRef host, const InputEvent& ev) {
                             if (tnodes[i] == fn) {
                                 Node* prev = tnodes[i - 1];
                                 if (!prev->text.empty()) {
-                                    size_t p = utf8_prev_char(prev->text, prev->text.size());
+                                    size_t p = previous_grapheme(prev->text, prev->text.size());
                                     prev->text.erase(p);
                                     _selection.anchor = {prev, p};
                                     _selection.focus = _selection.anchor;
@@ -8059,7 +8049,7 @@ bool Browser::handle_contenteditable_key(NodeRef host, const InputEvent& ev) {
             if (fn->is_text()) {
                 size_t off = std::min(_selection.focus.offset, fn->text.size());
                 if (off < fn->text.size()) {
-                    size_t next = utf8_next_char(fn->text, off);
+                    size_t next = next_grapheme(fn->text, off);
                     fn->text.erase(off, next - off);
                     _selection.anchor = {fn, off};
                     _selection.focus = _selection.anchor;
@@ -8091,7 +8081,7 @@ bool Browser::handle_contenteditable_key(NodeRef host, const InputEvent& ev) {
                         if (tnodes[i] == fn) {
                             Node* next = tnodes[i + 1];
                             if (!next->text.empty()) {
-                                size_t n1 = utf8_next_char(next->text, 0);
+                                size_t n1 = next_grapheme(next->text, 0);
                                 next->text.erase(0, n1);
                                 changed = true;
                             }
@@ -8977,7 +8967,7 @@ void Browser::position_caret_at(Node* node, float doc_x, float doc_y) {
     size_t cur = line_start;
     size_t cp_count = 0;
     while (cur < line_end) {
-        size_t next = utf8_next_char(val, cur);
+        size_t next = next_grapheme(val, cur);
         ++cp_count;
         std::string prefix = is_pw ? std::string(cp_count, '*') : val.substr(line_start, next - line_start);
         float w = _fonts.measure_text(prefix, st.font_family, st.font_size, st.font_weight, st.font_italic);
@@ -9531,13 +9521,9 @@ void Browser::handle_mouse_down(const InputEvent& ev) {
                     node_contains(host, _selection.anchor.node.get())) {
                     _selection.focus = pt;
                 } else if (_click_detail == 2 && pt.node && pt.node->is_text()) {
-                    const std::string& t = pt.node->text;
-                    size_t s0 = std::min(pt.offset, t.size());
-                    size_t s1 = s0;
-                    while (s0 > 0 && is_word_char(static_cast<unsigned char>(t[s0 - 1]))) --s0;
-                    while (s1 < t.size() && is_word_char(static_cast<unsigned char>(t[s1]))) ++s1;
-                    _selection.anchor = {pt.node, s0};
-                    _selection.focus = {pt.node, s1};
+                    const WordSpan word = clicked_word(pt.node->text, pt.offset);
+                    _selection.anchor = {pt.node, word.from};
+                    _selection.focus = {pt.node, word.to};
                 } else {
                     _selection.anchor = pt;
                     _selection.focus = pt;
@@ -9564,13 +9550,9 @@ void Browser::handle_mouse_down(const InputEvent& ev) {
                     if (ev.shift && _selection.active && _selection.anchor.node) {
                         _selection.focus = pt;
                     } else if (_click_detail == 2 && pt.node && pt.node->is_text()) {
-                        const std::string& t = pt.node->text;
-                        size_t s0 = std::min(pt.offset, t.size());
-                        size_t s1 = s0;
-                        while (s0 > 0 && is_word_char(static_cast<unsigned char>(t[s0 - 1]))) --s0;
-                        while (s1 < t.size() && is_word_char(static_cast<unsigned char>(t[s1]))) ++s1;
-                        _selection.anchor = {pt.node, s0};
-                        _selection.focus = {pt.node, s1};
+                        const WordSpan word = clicked_word(pt.node->text, pt.offset);
+                        _selection.anchor = {pt.node, word.from};
+                        _selection.focus = {pt.node, word.to};
                     } else {
                         _selection.anchor = pt;
                         _selection.focus = pt;
@@ -10342,7 +10324,7 @@ void Browser::handle_key_event(const InputEvent& ev, bool is_down) {
                 find_next(ev.shift);
             } else if (ev.key == KeyCode::Backspace && !_find_query.empty()) {
                 std::string q = _find_query;
-                q.resize(utf8_prev_char(q, q.size()));
+                q.resize(previous_grapheme(q, q.size()));
                 set_find_query(q);
             } else if (ev.ctrl && ev.key == KeyCode::CharC) {
                 PlatformWindow::set_clipboard_text(_find_query);
@@ -10532,7 +10514,7 @@ void Browser::handle_key_event(const InputEvent& ev, bool is_down) {
             }
             if (ev.key == KeyCode::Backspace && editable) {
                 if (pos > 0 && _js.dispatch_input_event(foc, "beforeinput", DomInputEvent{"", "deleteContentBackward"}) && foc) {
-                    size_t prev = utf8_prev_char(val, pos);
+                    size_t prev = previous_grapheme(val, pos);
                     val.erase(prev, pos - prev);
                     foc->caret_pos = prev;
                     foc->set_control_value(val);
@@ -10544,7 +10526,7 @@ void Browser::handle_key_event(const InputEvent& ev, bool is_down) {
             }
             if (ev.key == KeyCode::Delete && editable) {
                 if (pos < val.size() && _js.dispatch_input_event(foc, "beforeinput", DomInputEvent{"", "deleteContentForward"}) && foc) {
-                    size_t next = utf8_next_char(val, pos);
+                    size_t next = next_grapheme(val, pos);
                     val.erase(pos, next - pos);
                     foc->caret_pos = pos;
                     foc->set_control_value(val);
@@ -10555,12 +10537,12 @@ void Browser::handle_key_event(const InputEvent& ev, bool is_down) {
                 return;
             }
             if (ev.key == KeyCode::Left) {
-                foc->caret_pos = utf8_prev_char(val, pos);
+                foc->caret_pos = previous_grapheme(val, pos);
                 foc->owner_doc->dirty_layout = true;
                 return;
             }
             if (ev.key == KeyCode::Right) {
-                foc->caret_pos = utf8_next_char(val, pos);
+                foc->caret_pos = next_grapheme(val, pos);
                 foc->owner_doc->dirty_layout = true;
                 return;
             }
