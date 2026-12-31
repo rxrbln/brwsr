@@ -162,6 +162,7 @@ struct Node {
     bool custom_defined : 1;
     bool dirty_style_subtree : 1;
     bool connected : 1;
+    bool script_started : 1; // ran as part of document.write()
     // HTML5 §4.8.4.3.1: density descriptor (e.g. 2.0 for 2x srcset candidate) for intrinsic sizing
     float img_density = 1.0f;
 
@@ -205,7 +206,7 @@ struct Node {
 
     Node()
         : hovered(false), active(false), focused(false), focus_within(false),
-          custom_defined(false), dirty_style_subtree(false), connected(false) {}
+          custom_defined(false), dirty_style_subtree(false), connected(false), script_started(false) {}
 
     bool is_element() const { return type == NodeType::Element; }
     bool is_text() const { return type == NodeType::Text; }
@@ -278,6 +279,7 @@ struct Document {
     bool stylesheets_dirty = true;
     bool resources_dirty = true;
     bool has_subtree_dirty_style = false;
+    bool allows_scripts = true;           // sandbox of its frame when it was loaded
     Node* focused_node = nullptr;
     std::function<void(Node*)> on_node_destroyed; // on the page's document; covers its frames too
     std::unordered_set<std::string> defined_custom_elements;
@@ -360,6 +362,9 @@ void walk_nodes(N* start, bool deep, F&& f) {
         work.pop_back();
     }
 }
+
+// True without a sandbox attribute or if it has this token, e.g. "allow-scripts".
+bool sandbox_allows(const Node& frame, std::string_view token);
 
 void mark_dom_mutated(Document* doc, Node* target, bool affects_style = true, bool affects_layout = true);
 

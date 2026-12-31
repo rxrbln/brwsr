@@ -7,11 +7,19 @@
 #include "js/js_engine.h"
 
 #include <algorithm>
+#include <arpa/inet.h>
+#include <atomic>
 #include <ctime>
 #include <cstdio>
 #include <memory>
+#include <mutex>
+#include <netinet/in.h>
+#include <poll.h>
 #include <string>
+#include <sys/socket.h>
+#include <thread>
 #include <type_traits>
+#include <unistd.h>
 #include <vector>
 
 void record_test_result(bool ok, const char* file, int line, const char* expr);
@@ -397,6 +405,212 @@ void test_meta_refresh_javascript() {
     }
 }
 
+// HTTP server on a loopback port: every request gets `body`, and the requests are kept.
+class PageServer {
+public:
+    explicit PageServer(std::string body) : _body(std::move(body)) {
+        _fd = ::socket(AF_INET, SOCK_STREAM, 0);
+        sockaddr_in a{};
+        a.sin_family = AF_INET;
+        a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        socklen_t len = sizeof(a);
+        ::bind(_fd, reinterpret_cast<sockaddr*>(&a), sizeof(a));
+        ::listen(_fd, 8);
+        ::getsockname(_fd, reinterpret_cast<sockaddr*>(&a), &len);
+        port = std::to_string(ntohs(a.sin_port));
+        _thread = std::thread([this]() {
+            while (!_stop) {
+                pollfd p{_fd, POLLIN, 0};
+                if (::poll(&p, 1, 20) <= 0) continue;
+                const int c = ::accept(_fd, nullptr, nullptr);
+                if (c < 0) continue;
+                std::string req;
+                char buf[4096];
+                while (req.find("\r\n\r\n") == std::string::npos) {
+                    const ssize_t n = ::recv(c, buf, sizeof(buf), 0);
+                    if (n <= 0) break;
+                    req.append(buf, static_cast<size_t>(n));
+                }
+                {
+                    std::lock_guard<std::mutex> lk(_mu);
+                    _log += req;
+                }
+                const std::string resp = "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nConnection: close\r\nContent-Length: " +
+                                         std::to_string(_body.size()) + "\r\n\r\n" + _body;
+                if (::send(c, resp.data(), resp.size(), MSG_NOSIGNAL) < 0) std::perror("send");
+                ::close(c);
+            }
+        });
+    }
+    ~PageServer() {
+        _stop = true;
+        _thread.join();
+        ::close(_fd);
+    }
+    std::string requests() {
+        std::lock_guard<std::mutex> lk(_mu);
+        return _log;
+    }
+    std::string port;
+
+private:
+    int _fd = -1;
+    std::string _body, _log;
+    std::mutex _mu;
+    std::atomic<bool> _stop{false};
+    std::thread _thread;
+};
+
+// A page with frame #f; M in its HTML counts a run in `mark` of the window and as "x" in the title of <html>.
+struct HandlerPage {
+    Browser b{800, 600, true};
+
+    explicit HandlerPage(const std::string& frame_attrs, const std::string& page = "") {
+        b.load_html("<html><body style='margin:0'><iframe id=f style='display:block;border:0;width:300px;height:200px' " + frame_attrs +
+                    "></iframe>" + fill(page) + "</body></html>", Url::parse("http://localhost:1/"));
+        ticks();
+    }
+    static std::string srcdoc(const std::string& html) {
+        return " srcdoc=\"<!doctype html><html><head></head>" + fill(html) + "</html>\"";
+    }
+    static std::string fill(std::string s) {
+        for (size_t i; (i = s.find("$M")) != s.npos;)
+            s.replace(i, 2, "window.mark=(window.mark||0)+1;document.documentElement.title+='x'");
+        return s;
+    }
+    void ticks() {
+        for (int i = 0; i < 4; ++i) b.tick_frame(true, 0.016f);
+        b.update();
+    }
+    void click(int x, int y) {
+        b.click_at(x, y);
+        ticks();
+    }
+    std::string eval(const std::string& code) {
+        std::string r, e;
+        return b.js_engine().eval("var f = document.getElementById('f'), d = f.contentDocument, w = f.contentWindow; " + fill(code), &r, &e) ? r : "error: " + e;
+    }
+    // Runs in the page and in the frame
+    int page() { return runs(b.document()); }
+    int frame() {
+        const Node* f = b.document()->get_element_by_id("f");
+        CHECK(f && f->iframe_doc);
+        return f && f->iframe_doc ? runs(f->iframe_doc.get()) : -1;
+    }
+    int runs(const Document* doc) {
+        const Node* html = doc->document_element();
+        const int n = html ? static_cast<int>(html->attr("title").size()) : -1;
+        if (doc == b.document()) CHECK(eval("window.mark || 0") == std::to_string(n));
+        return n;
+    }
+};
+
+// An on... attribute runs in the document its element is in, and only if that may run scripts.
+void test_frame_event_handlers() {
+    const std::string box = "style='display:block;width:200px;height:40px' ";
+    struct Case { const char* attrs; bool scripts, access; } const cases[] = {
+        {"", true, true}, {"sandbox=allow-scripts", true, false}, {"sandbox='allow-scripts allow-same-origin'", true, true},
+        {"sandbox", false, false}, {"sandbox=allow-same-origin", false, true}};
+    for (const Case& c : cases) {
+        const int once = c.scripts;
+        const std::string attrs = c.attrs;
+        for (const char* script : {"<script src='data:text/javascript,1' onload=\"$M\"></script>", "<script src='blob:none' onerror=\"$M\"></script>",
+                                   "<body onload=\"$M\">", "<body onload=\"if (this === window) {$M}\">"}) {
+            std::string html = script; // srcdoc is quoted already
+            for (size_t i; (i = html.find('"')) != html.npos;) html.replace(i, 1, "&quot;");
+            HandlerPage p(attrs + HandlerPage::srcdoc(html));
+            CHECK(p.frame() == once);
+            CHECK(p.page() == 0);
+        }
+        {
+            HandlerPage p(attrs + HandlerPage::srcdoc("<body style='margin:0' onmessage=&quot;$M&quot;><p " + box + "onclick=&quot;$M&quot;>x</p>"));
+            p.click(20, 20);
+            CHECK(p.frame() == once && p.page() == 0);
+            p.eval("w.postMessage('x', '*'); 0");
+            p.ticks();
+            CHECK(p.frame() == 2 * once && p.page() == 0);
+        }
+        {   // one click reaches the attribute of <body> once
+            HandlerPage p(attrs + HandlerPage::srcdoc("<body style='margin:0' onclick=&quot;$M&quot;><p " + box + ">x</p>"));
+            p.click(20, 20);
+            CHECK(p.frame() == once && p.page() == 0);
+        }
+        {
+            HandlerPage p(attrs + HandlerPage::srcdoc("<body style='margin:0'><p id=p " + box + ">x</p><p id=q " + box + ">y</p><script>"
+                          "document.getElementById('p').setAttribute('onclick', `$M`); var q = document.getElementById('q');"
+                          "q.onclick = `$M`; if (q.onclick !== null) document.documentElement.title = 'bad';</script>"));
+            p.click(20, 30);
+            p.click(20, 90);
+            CHECK(p.frame() == once && p.page() == 0);
+        }
+        for (const char* el : {"document.createElement('img')", "new Image()", "new Image().cloneNode()", "document.getElementById('p').cloneNode(true)"}) {
+            // not inserted yet
+            HandlerPage p(attrs + HandlerPage::srcdoc("<body><p id=p></p><script>var i = " + std::string(el) + "; i.setAttribute('onload', `$M`);"
+                          "i.dispatchEvent(new Event('load')); Promise.resolve().then(function() { i.cloneNode().dispatchEvent(new Event('load')) })</script>"));
+            CHECK(p.frame() == 2 * once && p.page() == 0);
+        }
+        {   // source that ends the handler early is no way into the page
+            HandlerPage p(attrs + HandlerPage::srcdoc("<body style='margin:0'><p " + box + "onclick=&quot;}); window.mark = 1; (function() {&quot;>x</p>"));
+            p.click(20, 20);
+            CHECK(p.frame() == 0 && p.page() == 0);
+        }
+        if (!c.access) continue;
+        {   // the document at the time of the event decides, also for a function that ran before
+            HandlerPage p(attrs + HandlerPage::srcdoc("<body><p>x</p>"), "<p id=m onclick=\"$M\">y</p>");
+            const std::string click = "m.dispatchEvent(new Event('click')); 0";
+            p.eval("window.m = document.getElementById('m'); " + click);
+            CHECK(p.page() == 1 && p.frame() == 0);
+            p.eval("d.body.appendChild(m); " + click);
+            CHECK(p.page() == 1 && p.frame() == once);
+            CHECK(p.eval("m.onclick === null") == (c.scripts ? "false" : "true"));
+            p.eval("document.body.appendChild(m); " + click);
+            CHECK(p.page() == 2 && p.frame() == once);
+        }
+        {   // the same source in both documents
+            HandlerPage p(attrs + HandlerPage::srcdoc("<body><p onclick=&quot;$M&quot;>x</p>"), "<p id=m onclick=\"$M\">y</p>");
+            const std::string both = "d.querySelector('p').dispatchEvent(new Event('click')); document.getElementById('m').dispatchEvent(new Event('click')); 0";
+            p.eval(both);
+            p.eval(both);
+            CHECK(p.page() == 2 && p.frame() == 2 * once);
+        }
+        {   // document.write() by the page
+            HandlerPage p(attrs + HandlerPage::srcdoc("<body>x"));
+            p.eval("d.open(); d.write(`<html><body><script id=a>$M;document.getElementById('b').remove()</scr` + `ipt><script id=b>$M</scr` + `ipt>`); d.close(); 0");
+            p.ticks();
+            CHECK(p.frame() == once && p.page() == 0);
+        }
+    }
+    {   // names of the frame's scripts, and variables of the handler
+        HandlerPage p(HandlerPage::srcdoc("<body style='margin:0'><script>var count = 1; function add(n) { return n + 6 }</script><p " + box +
+                      "onclick=&quot;var own = 1; let mine = 2; count = add(count + own - 1); fresh = this.tagName + event.type; own++; mine++&quot;>x</p>"));
+        p.click(20, 20);
+        CHECK(p.eval("[w.count, w.fresh, w.own, w.mine, window.count, window.fresh, window.own].join()") == "7,Pclick,,,,,");
+    }
+    {   // the page's own handlers
+        HandlerPage p(HandlerPage::srcdoc("<body>x"), "<p id=m style='margin:0;height:40px' onclick=\"let k = 2; total = (window.total || 0) + k; return false\">y</p>");
+        p.click(20, 220);
+        CHECK(p.eval("typeof k + total") == "undefined2");
+        CHECK(p.eval("var m = document.getElementById('m'); m.onclick === m.onclick && !m.dispatchEvent(new Event('click', {cancelable: true}))") == "true");
+    }
+}
+
+// The same for a frame of another site, whose requests are made as the frame.
+void test_cross_site_frame_event_handlers() {
+    PageServer api("ok");
+    PageServer site(HandlerPage::fill("<!doctype html><html><head></head><body style='margin:0' onload=\"$M\"><script src='data:text/javascript,1' onload=\"$M\"></script>"
+                    "<p style='display:block;width:200px;height:40px' onclick=\"$M;document.body.id='c'+document.cookie;"
+                    "fetch('http://127.0.0.1:" + api.port + "/')\">x</p></body></html>"));
+    HandlerPage p("src='http://127.0.0.1:" + site.port + "/'", "<script>document.cookie = 'secret=1'</script>");
+    CHECK(p.frame() == 2 && p.page() == 0);
+    p.click(20, 30);
+    for (int i = 0; i < 100 && api.requests().empty(); ++i) p.b.tick_frame(true, 0.016f);
+    CHECK(p.frame() == 3 && p.page() == 0);
+    CHECK(p.eval("document.cookie") == "secret=1");
+    const Node* f = p.b.document()->get_element_by_id("f");
+    CHECK(f && f->iframe_doc && f->iframe_doc->body() && f->iframe_doc->body()->id_attr() == "c");
+    CHECK(ascii_lower(api.requests()).find("\r\norigin: http://127.0.0.1:" + site.port + "\r\n") != std::string::npos);
+}
+
 } // namespace
 
 void run_life_tests() {
@@ -412,4 +626,6 @@ void run_life_tests() {
     test_frame_javascript_urls();
     test_frame_sandbox_scripts();
     test_meta_refresh_javascript();
+    test_frame_event_handlers();
+    test_cross_site_frame_event_handlers();
 }

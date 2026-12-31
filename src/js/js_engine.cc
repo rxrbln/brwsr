@@ -518,12 +518,7 @@ static bool same_origin(std::string_view a, std::string_view b) {
 }
 
 static bool iframe_sandbox_allows_same_origin(const Node* iframe) {
-    if (!iframe || !iframe->has_attr_lower("sandbox")) return true;
-    auto tokens = split_ws(iframe->attr_lower("sandbox"));
-    for (std::string_view tok : tokens) {
-        if (ascii_ieq(tok, "allow-same-origin")) return true;
-    }
-    return false;
+    return !iframe || sandbox_allows(*iframe, "allow-same-origin");
 }
 
 static std::string iframe_effective_url(const DomBridge* b, const Node* iframe, std::string_view url_override = {}) {
@@ -2844,16 +2839,49 @@ void report_unhandled_rejection(JSRuntime* rt, JSObject* pObj, JSVal reason, voi
     }
 }
 
-JSProto* compile_inline_handler(DomBridge* b, const std::string& code) {
-    if (auto it = b->inline_protos.find(code); it != b->inline_protos.end()) return it->second;
+JSVal document_context(const DomBridge* b, const Document* doc);
+
+// Names of `event` handler source that resolve in the window of a frame
+std::vector<std::string> free_names(const Parser& parser) {
+    std::vector<std::string> names;
+    std::unordered_set<std::string_view> seen = {"event", "arguments", "eval", "undefined", "let"};
+    for (const Ast& nd : parser.pool) {
+        bool ident = nd.kind == AstKind::Ident && !nd.str.empty() && !(nd.str[0] >= '0' && nd.str[0] <= '9');
+        for (char c : nd.str) ident = ident && (is_js_ident_part(c) || static_cast<unsigned char>(c) >= 0x80);
+        if (ident && seen.insert(nd.str).second) names.push_back(nd.str);
+    }
+    return names;
+}
+
+// With `frame`, evaluates to function(window) that returns the handler: its names are read from that
+// window at each call, and what it assigned goes back there.
+JSProto* compile_inline_handler(DomBridge* b, const std::string& code, bool frame) {
+    const std::string key = (frame ? 'f' : 'p') + code;
+    if (auto it = b->inline_protos.find(key); it != b->inline_protos.end()) return it->second;
     JSRuntime* rt = b->rt;
     std::string wrapped = "(function(event){\n" + code + "\n})";
     Parser parser(wrapped, rt);
     Ast* prog = parser.parseProgram();
-    for (size_t pi = 0, pn = parser.pool.size(); pi < pn; ++pi) {
-        Ast& nd = parser.pool[pi];
+    if (prog->list.size() != 1 || prog->list[0]->kind != AstKind::ExprStmt || !prog->list[0]->a ||
+        prog->list[0]->a->kind != AstKind::Func)
+        rt->throwSyntaxError("Event handler is not a function body");
+    std::optional<Parser> frame_parser;
+    if (frame) {
+        const std::vector<std::string> names = free_names(parser);
+        std::string head = "(function(__brwsr_w){return function(event){\nvar __brwsr_o={}", tail;
+        for (const std::string& nm : names) {
+            head += "," + nm + "=__brwsr_o." + nm + "=__brwsr_w." + nm;
+            tail += "if(" + nm + "!==__brwsr_o." + nm + ")__brwsr_w." + nm + "=" + nm + ";";
+        }
+        wrapped = head + ";\ntry{return " + wrapped + ".apply(this,arguments)}finally{" + tail + "}}})";
+        frame_parser.emplace(wrapped, rt);
+        prog = frame_parser->parseProgram();
+    }
+    Parser& used = frame ? *frame_parser : parser;
+    for (size_t pi = 0, pn = used.pool.size(); pi < pn; ++pi) {
+        Ast& nd = used.pool[pi];
         if (nd.kind == AstKind::DynImport) {
-            Ast* callee = parser.mk(AstKind::Ident);
+            Ast* callee = used.mk(AstKind::Ident);
             callee->str = "__rv_dyn_import";
             Ast* spec = nd.a;
             nd.kind = AstKind::Call;
@@ -2867,7 +2895,7 @@ JSProto* compile_inline_handler(DomBridge* b, const std::string& code) {
     }
     Compiler comp(*rt);
     JSProto* p = comp.compileProgram(prog, true);
-    b->inline_protos.emplace(code, p);
+    b->inline_protos.emplace(key, p);
     return p;
 }
 
@@ -2890,12 +2918,16 @@ JSVal get_idl_handler(DomBridge* b, JSObject* wrapper, u32 pid_idl) {
     return v;
 }
 
-// The function of an on<type> content attribute: one per element and attribute until the source changes.
+// The function of an on<type> content attribute: one per element and attribute until the source or the
+// document changes. It runs in the window of the node's document, if that has one and allows scripts.
 JSVal inline_handler(DomBridge* b, Node* n, const std::string& attr, const std::string& code) {
     JSRuntime* rt = b->rt;
-    JSVal roots[3] = { wrap_node(b, n), JS_UNDEF, JS_UNDEF }; // wrapper, {attr: [code, fn]}, entry
+    const Document* doc = n->owner_doc;
+    const bool frame = doc && doc != b->doc;
+    if (frame && (!doc->allows_scripts || !doc->root || !b->iframe_root_to_el.count(doc->root->id))) return JS_NULL;
+    JSVal roots[4] = { wrap_node(b, n), JS_UNDEF, JS_UNDEF, JS_UNDEF }; // wrapper, {attr: [code, fn, doc]}, entry, window
     if (!isTag(roots[0], TAG_OBJ)) return JS_UNDEF;
-    GcFrame gf{rt->gcTop, roots, 3};
+    GcFrame gf{rt->gcTop, roots, 4};
     rt->gcTop = &gf;
     const u32 pid = rt->internProp(attr);
     roots[1] = rt->getObjProp(asPtr<JSObject>(roots[0]), b->pid_inline);
@@ -2904,11 +2936,21 @@ JSVal inline_handler(DomBridge* b, Node* n, const std::string& attr, const std::
         rt->setObjProp(asPtr<JSObject>(roots[0]), b->pid_inline, roots[1]);
     }
     roots[2] = rt->getObjProp(asPtr<JSObject>(roots[1]), pid);
-    if (!isTag(roots[2], TAG_ARR) || rt->toString(rt->arrGetAt(asPtr<JSArray>(roots[2]), 0)) != code) {
-        JSProto* p = compile_inline_handler(b, code);
+    const JSVal doc_key = document_context(b, doc);
+    if (!isTag(roots[2], TAG_ARR) || rt->arrGetAt(asPtr<JSArray>(roots[2]), 2) != doc_key ||
+        rt->toString(rt->arrGetAt(asPtr<JSArray>(roots[2]), 0)) != code) {
+        if (frame) {
+            roots[3] = wrap_node(b, doc->root.get());
+            if (isTag(roots[3], TAG_OBJ)) roots[3] = rt->getProp(roots[3], rt->internProp("defaultView"));
+            if (!isTag(roots[3], TAG_OBJ)) { rt->gcTop = gf.prev; return JS_NULL; }
+        }
+        JSProto* p = compile_inline_handler(b, code, frame);
         roots[2] = fromPtr(TAG_ARR, rt->newArray(0));
         rt->arrAppend(asPtr<JSArray>(roots[2]), fromPtr(TAG_STR, rt->newString(code)));
-        rt->arrAppend(asPtr<JSArray>(roots[2]), rt->runFunc(rt->newClosure(p), rt->globalThisVal, nullptr, 0));
+        JSVal fn = rt->runFunc(rt->newClosure(p), rt->globalThisVal, nullptr, 0);
+        if (frame) fn = rt->call(fn, JS_UNDEF, &roots[3], 1);
+        rt->arrAppend(asPtr<JSArray>(roots[2]), fn);
+        rt->arrAppend(asPtr<JSArray>(roots[2]), doc_key);
         rt->setObjProp(asPtr<JSObject>(roots[1]), pid, roots[2]);
     }
     JSVal fn = rt->arrGetAt(asPtr<JSArray>(roots[2]), 1);
@@ -2991,6 +3033,21 @@ static std::string document_url(const DomBridge* b, uint32_t id) {
     if (id == 0) return b->url;
     std::string url = b->document_url && *b->document_url ? (*b->document_url)(id) : std::string();
     return url == "null" ? std::string() : url;
+}
+
+// Owner of the nodes a script creates through the page's document object: a frame of another origin
+// that got hold of it stays within its own document. Null if its frame is gone.
+Document* creating_document(DomBridge* b) {
+    if (!b || !b->doc || b->rt->alsContext == JS_UNDEF) return b ? b->doc : nullptr;
+    const uint32_t caller = context_document_id(b->rt, b);
+    const std::string url = document_url(b, caller);
+    if (caller == 0 || (!url.empty() && same_origin(b->url, url))) return b->doc;
+    if (!isNum(b->rt->alsContext)) return nullptr;
+    const uint32_t root_id = static_cast<uint32_t>(toNumber(b->rt->alsContext));
+    auto it = b->iframe_root_to_el.find(root_id);
+    if (it == b->iframe_root_to_el.end() || !it->second || !it->second->iframe_doc) return nullptr;
+    Document* doc = it->second->iframe_doc.get();
+    return doc->root && doc->root->id == root_id ? doc : nullptr;
 }
 
 // Whether the script that runs may touch the document in `iframe`
@@ -8129,6 +8186,10 @@ R"JS(
     _iframeXoWin.set(iframe, xo);
     return xo;
   }
+  // Handlers on <body> that belong to the window
+  const _bodyWindowEvents = new Set(['blur','error','focus','load','resize','scroll','afterprint','beforeprint',
+    'beforeunload','hashchange','languagechange','message','messageerror','offline','online','pagehide','pageshow',
+    'popstate','rejectionhandled','storage','unhandledrejection','unload']);
   function _getOrCreateIframeWin(iframe, urlOverride, docOverride, isCrossOrigin) {
     if (!iframe) return null;
     const d = docOverride || ((typeof _H.__brwsr_iframe_doc === 'function') ? _H.__brwsr_iframe_doc(iframe) : null);
@@ -8332,7 +8393,13 @@ R"JS(
         const prevCtx = _setDocument(docId);
         _H.__brwsr_active_iframe_own = own;
         try {
-          const onProp = own['on' + k];
+          let onProp = own['on' + k];
+          const body = onProp === undefined && _bodyWindowEvents.has(k) ? d.body : null;
+          if (body) {
+            onProp = body['on' + k];
+            const code = onProp === undefined ? body.getAttribute('on' + k) : null;
+            if (code !== null) onProp = _H.__brwsr_inline_handler(body, 'on' + k, code);
+          }
           if (typeof onProp === 'function') {
             try { onProp.call(iwinProxy, ev); } catch (_) {}
           }
@@ -10571,19 +10638,20 @@ R"JS(
     }
   }
   G.XMLSerializer = XMLSerializer;
+  const _ownDocument = () => (_H.__brwsr_active_iframe_own || G).document;
   G.Image = function(w, h) {
-    const img = G.document.createElement('img');
+    const img = _ownDocument().createElement('img');
     if (w !== undefined) img.setAttribute('width', String(w));
     if (h !== undefined) img.setAttribute('height', String(h));
     return img;
   };
   G.Audio = function(src) {
-    const a = G.document.createElement('audio');
+    const a = _ownDocument().createElement('audio');
     if (src !== undefined) a.setAttribute('src', String(src));
     return a;
   };
   G.Option = function(text, value) {
-    const o = G.document.createElement('option');
+    const o = _ownDocument().createElement('option');
     if (text !== undefined) o.textContent = String(text);
     if (value !== undefined) o.setAttribute('value', String(value));
     return o;
@@ -17290,7 +17358,7 @@ void install_native_dom_prototypes(DomBridge* b, JSObject* node_proto, JSObject*
         Node* n = unwrap_node(r, th);
         if (!br || !br->doc || !n) return JS_NULL;
         bool deep = (argc > 0) && isTruthy(a[0]);
-        auto copy = clone_node_rec(br, br->doc, n, deep);
+        auto copy = clone_node_rec(br, n->owner_doc ? static_cast<Document*>(n->owner_doc) : br->doc, n, deep);
         if (!copy) return JS_NULL;
         Node* raw = copy.get();
         uint32_t nid = raw->id;
@@ -17449,6 +17517,7 @@ static JSVal get_or_create_iframe_doc_obj(DomBridge* br, JSRuntime* r, Node* n) 
             blank->join_page(*br->doc);
             // A sandboxed frame stays unknown to the browser, which gives it an opaque origin
             if (iframe_sandbox_allows_same_origin(n)) br->blank_doc_creator[blank->root->id] = embedding_document_id(br, n);
+            blank->allows_scripts = sandbox_allows(*n, "allow-scripts");
             n->iframe_doc = std::shared_ptr<Document>(std::move(blank));
         }
     }
@@ -18151,8 +18220,9 @@ void init_dom_bindings(DomBridge* b) {
 
     rt->setObjProp(b->doc_obj, rt->internProp("createElement"), make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
         auto* br = get_bridge(r);
-        if (!br || !br->doc || argc == 0) return JS_NULL;
-        auto el = br->doc->create_element(r->toString(a[0]));
+        Document* doc = creating_document(br);
+        if (!doc || argc == 0) return JS_NULL;
+        auto el = doc->create_element(r->toString(a[0]));
         Node* raw = el.get();
         uint32_t nid = raw->id;
         br->detached_nodes[nid] = std::move(el);
@@ -18161,8 +18231,9 @@ void init_dom_bindings(DomBridge* b) {
 
     rt->setObjProp(b->doc_obj, rt->internProp("createElementNS"), make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
         auto* br = get_bridge(r);
-        if (!br || !br->doc || argc < 2) return JS_NULL;
-        auto el = br->doc->create_element(r->toString(a[1]));
+        Document* doc = creating_document(br);
+        if (!doc || argc < 2) return JS_NULL;
+        auto el = doc->create_element(r->toString(a[1]));
         Node* raw = el.get();
         uint32_t nid = raw->id;
         br->detached_nodes[nid] = std::move(el);
@@ -18171,8 +18242,9 @@ void init_dom_bindings(DomBridge* b) {
 
     rt->setObjProp(b->doc_obj, rt->internProp("createTextNode"), make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
         auto* br = get_bridge(r);
-        if (!br || !br->doc) return JS_NULL;
-        auto tn = br->doc->create_text(argc > 0 ? r->toString(a[0]) : std::string{});
+        Document* doc = creating_document(br);
+        if (!doc) return JS_NULL;
+        auto tn = doc->create_text(argc > 0 ? r->toString(a[0]) : std::string{});
         Node* raw = tn.get();
         uint32_t nid = raw->id;
         br->detached_nodes[nid] = std::move(tn);
@@ -18181,8 +18253,9 @@ void init_dom_bindings(DomBridge* b) {
 
     rt->setObjProp(b->doc_obj, rt->internProp("createComment"), make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
         auto* br = get_bridge(r);
-        if (!br || !br->doc) return JS_NULL;
-        auto cn = br->doc->create_comment(argc > 0 ? r->toString(a[0]) : std::string{});
+        Document* doc = creating_document(br);
+        if (!doc) return JS_NULL;
+        auto cn = doc->create_comment(argc > 0 ? r->toString(a[0]) : std::string{});
         Node* raw = cn.get();
         uint32_t nid = raw->id;
         br->detached_nodes[nid] = std::move(cn);
@@ -18191,8 +18264,9 @@ void init_dom_bindings(DomBridge* b) {
 
     rt->setObjProp(b->doc_obj, rt->internProp("createDocumentFragment"), make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal*, u32) -> JSVal {
         auto* br = get_bridge(r);
-        if (!br || !br->doc) return JS_NULL;
-        auto frag = br->doc->create_element("#document-fragment");
+        Document* doc = creating_document(br);
+        if (!doc) return JS_NULL;
+        auto frag = doc->create_element("#document-fragment");
         Node* raw = frag.get();
         uint32_t nid = raw->id;
         br->detached_nodes[nid] = std::move(frag);
@@ -20349,11 +20423,13 @@ void init_dom_bindings(DomBridge* b) {
         sdoc->mark_dirty();
         br->doc->mark_dirty();
 
+        if (!sdoc->allows_scripts) return JS_UNDEF;
+
         // Collect & execute <script> tags written via document.write() inside the iframe realm
-        std::vector<Node*> scripts;
+        std::vector<uint32_t> scripts;
         std::function<void(Node*)> collect_sc = [&](Node* sn) {
             if (!sn) return;
-            if (sn->is_element() && sn->tag == "script") scripts.push_back(sn);
+            if (sn->is_element() && sn->tag == "script") scripts.push_back(sn->id);
             for (const auto& ch : sn->children) collect_sc(ch.get());
         };
         collect_sc(sdoc->root.get());
@@ -20386,11 +20462,17 @@ void init_dom_bindings(DomBridge* b) {
         JSVal ihist = r->getProp(iwin, r->internProp("history"));
         JSVal iown = r->getProp(iwin, r->internProp("_brwsr_own"));
 
-        for (Node* sc : scripts) {
-            if (sc->has_attr("nomodule")) continue;
+        const std::shared_ptr<Document> written = iframe_el->iframe_doc;
+        const uint32_t frame_id = iframe_el->id;
+        for (uint32_t script_id : scripts) {
+            // The scripts before may have removed this one or the frame
+            Node* fr = br->doc ? br->doc->find_by_node_id(frame_id) : nullptr;
+            Node* sc = fr && fr->iframe_doc == written ? written->find_by_node_id(script_id) : nullptr;
+            if (!sc || sc->script_started || sc->has_attr("nomodule") || !sc->connected) continue;
             std::string type = ascii_lower(trim(sc->attr("type")));
             if (!type.empty() && type != "module" && type != "text/javascript" &&
                 type != "application/javascript" && type != "application/x-javascript") continue;
+            sc->script_started = true;
             std::string code;
             if (sc->has_attr("src")) {
                 std::string raw_src(sc->attr("src"));
@@ -20403,7 +20485,7 @@ void init_dom_bindings(DomBridge* b) {
                     if (su.valid) {
                         JsHttpRequest hreq;
                         hreq.url = su.str();
-                        hreq.client_document = responsible_document_id(br, iframe_el->iframe_doc->root->id);
+                        hreq.client_document = responsible_document_id(br, written->root->id);
                         JsHttpResponse hres;
                         const double t_io0 = vmNowMs();
                         const bool hok = (*br->http_fetcher)(hreq, hres);
@@ -20420,7 +20502,7 @@ void init_dom_bindings(DomBridge* b) {
             if (code.empty()) continue;
 
             // Execute inside the iframe's Window/Document realm
-            ContextScope context(*r, document_context(br, iframe_el->iframe_doc.get()));
+            ContextScope context(*r, document_context(br, written.get()));
             eval_iframe_write_script_safe(r, iwin, idoc, iloc, ihist, iown, code);
         }
         return JS_UNDEF;

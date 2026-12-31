@@ -415,7 +415,6 @@ private:
     struct IframeState {
         std::string loaded_key;
         uint32_t loaded_nav_gen = 0;
-        bool allows_scripts = true; // sandbox flag when the document was loaded
         Url url;
         Url base_url;
         int width = 300;

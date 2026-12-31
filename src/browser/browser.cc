@@ -63,22 +63,6 @@ bool is_javascript_url(std::string_view s) {
     return false;
 }
 
-bool frame_allows_scripts(const Node& frame) {
-    if (!frame.has_attr("sandbox")) return true;
-    const std::string tokens = " " + ascii_lower(frame.attr("sandbox")) + " ";
-    for (size_t i = tokens.find("allow-scripts"); i != std::string::npos; i = tokens.find("allow-scripts", i + 1)) {
-        if (is_ascii_space(tokens[i - 1]) && is_ascii_space(tokens[i + 13])) return true;
-    }
-    return false;
-}
-
-bool is_sandboxed_origin(const Node& frame) {
-    if (!frame.has_attr("sandbox")) return false;
-    for (auto tok : split_ws(frame.attr("sandbox")))
-        if (ascii_ieq(tok, "allow-same-origin")) return false;
-    return true;
-}
-
 std::string html_escape(std::string_view s) {
     std::string out;
     out.reserve(s.size());
@@ -699,7 +683,7 @@ bool Browser::execute_javascript_url(std::string_view href, const Node* source) 
         for (const auto& [id, st] : _iframes) {
             if (st.doc_keepalive.get() != source->owner_doc) continue;
             Node* el = _doc->find_by_node_id(id);
-            if (el && el->iframe_doc == st.doc_keepalive && st.allows_scripts && _js.available())
+            if (el && el->iframe_doc == st.doc_keepalive && el->iframe_doc->allows_scripts && _js.available())
                 _js.eval_in_iframe(el, code, std::string(st.url.str()));
             break;
         }
@@ -4729,9 +4713,9 @@ size_t Browser::run_iframe_scripts(uint32_t iframe_nid, int64_t deadline_ms, boo
             break;
         }
         Node* cur_n = _doc ? _doc->find_by_node_id(iframe_nid) : nullptr;
-        if (!cur_n || !cur_n->iframe_doc || !cur_n->iframe_doc->root) break;
+        if (!cur_n || !cur_n->iframe_doc || !cur_n->iframe_doc->root || !cur_n->iframe_doc->allows_scripts) break;
         auto sit0 = _iframes.find(iframe_nid);
-        if (sit0 == _iframes.end() || !sit0->second.allows_scripts) break;
+        if (sit0 == _iframes.end()) break;
         const Url iframe_base_url = sit0->second.base_url.valid ? sit0->second.base_url : sit0->second.url;
 
         std::vector<Node*> scripts;
@@ -4739,7 +4723,7 @@ size_t Browser::run_iframe_scripts(uint32_t iframe_nid, int64_t deadline_ms, boo
             if (!sn) return;
             if (sn->is_element() && (sn->tag == "noscript" || sn->tag == "template")) return;
             if (sn->is_element() && sn->tag == "script") {
-                if (!sit0->second.executed_scripts.count(sn->id)) scripts.push_back(sn);
+                if (!sn->script_started && !sit0->second.executed_scripts.count(sn->id)) scripts.push_back(sn);
             }
             for (const auto& ch : sn->children) collect_scripts(ch.get());
         };
@@ -4784,12 +4768,12 @@ size_t Browser::run_iframe_scripts(uint32_t iframe_nid, int64_t deadline_ms, boo
             auto sit = _iframes.find(iframe_nid);
             if (sit == _iframes.end()) break;
             Node* sc = rn->iframe_doc->find_by_node_id(sc_id);
-            if (!sc || !sc->is_element() || sc->tag != "script") continue;
+            if (!sc || !sc->is_element() || sc->tag != "script" || !sc->connected) continue;
             if (sc->has_attr("nomodule")) {
                 sit->second.executed_scripts.insert(sc_id);
                 continue;
             }
-            if (sit->second.executed_scripts.count(sc_id)) continue;
+            if (sc->script_started || sit->second.executed_scripts.count(sc_id)) continue;
             sit->second.executed_scripts.insert(sc_id);
             std::string_view type = sc->attr("type");
             const bool is_module = ascii_ieq(trim_view(type), "module");
@@ -5009,7 +4993,7 @@ void Browser::load_iframes(bool allow_remote) {
                     }
                 }
                 int prio = same_origin ? 0 : (hidden ? (same_site ? 1 : 2) : (same_site ? 0 : 1));
-                pending.push_back(PendingIframe{n, std::move(key), n->iframe_nav_gen, std::move(sub_html), sub_url, need_fetch, prio, iw, ih, frame_allows_scripts(*n)});
+                pending.push_back(PendingIframe{n, std::move(key), n->iframe_nav_gen, std::move(sub_html), sub_url, need_fetch, prio, iw, ih, sandbox_allows(*n, "allow-scripts")});
             }
         }
         for (const auto& ch : n->children) walk(ch.get());
@@ -5073,7 +5057,7 @@ void Browser::load_iframes(bool allow_remote) {
         IframeState st;
         st.loaded_key = std::move(item.key);
         st.loaded_nav_gen = item.nav_gen;
-        st.allows_scripts = item.allows_scripts;
+        sdoc->allows_scripts = item.allows_scripts;
         st.url = item.sub_url;
         st.base_url = item.sub_url;
         if (std::string_view ibh = find_first_base_href(sdoc->root.get()); !ibh.empty()) {
@@ -5096,7 +5080,7 @@ void Browser::load_iframes(bool allow_remote) {
         n->iframe_doc = std::shared_ptr<Document>(std::move(sdoc));
         st.doc_keepalive = n->iframe_doc;
         // about:blank and about:srcdoc have the origin of the embedding page, a sandboxed frame an opaque one
-        _frame_urls[n->iframe_doc->root->id] = is_sandboxed_origin(*n) ? Url{}
+        _frame_urls[n->iframe_doc->root->id] = !sandbox_allows(*n, "allow-same-origin") ? Url{}
                                                : st.url.scheme == "about" ? _current_url : st.url;
         auto& saved = (_iframes[iframe_nid] = std::move(st));
         sync_iframe_stylesheets(n, saved, iframe_deadline_ms);
