@@ -668,7 +668,7 @@ const char* fetch_mode_name(RequestMode m) {
 
 const char* fetch_destination_name(RequestDestination d) {
     static constexpr const char* kNames[] = {"document", "iframe", "empty", "script", "style",
-                                             "image",    "font",   "audio", "video"};
+                                             "image",    "font",   "audio", "video",  "worker"};
     return kNames[static_cast<size_t>(d)];
 }
 
@@ -3377,6 +3377,7 @@ bool has_redirect_location(const HttpResponse& resp) {
 
 // The per-request state of the Fetch Standard's main fetch, updated for every URL of the redirect chain.
 struct HttpClient::FetchState {
+    const HttpClient* client = nullptr;
     RequestPolicy policy;
     HttpHeaderList headers; // as given by the caller
     std::string origin;     // serialized for the Origin header; "null" once a redirect tainted it
@@ -3389,8 +3390,8 @@ struct HttpClient::FetchState {
     std::string error;
     Hop hop;
 
-    FetchState(const HttpRequest& req, int max_redirects)
-        : policy(req.policy), headers(req.headers), redirects_left(max_redirects),
+    FetchState(const HttpRequest& req, int max_redirects, const HttpClient* http_client = nullptr)
+        : client(http_client), policy(req.policy), headers(req.headers), redirects_left(max_redirects),
           follow(max_redirects > 0 && req.policy.redirect != RedirectMode::Manual) {
         origin = policy.origin.empty() || policy.origin.starts_with("http") ? policy.origin : "null";
         hop.url = req.url;
@@ -3415,8 +3416,20 @@ struct HttpClient::FetchState {
 
     // Applies the policy to hop.url; false (with `error`) if this URL may not be requested.
     bool enter() {
+        if (!hop.url.valid) return fail("Invalid URL");
+        // Apply HSTS (RFC 6797) and CSP upgrade-insecure-requests BEFORE Mixed Content / network checks.
+        if (hop.url.scheme == "http") {
+            if (client && client->hsts_upgrade_url(hop.url)) {
+                // upgraded via HSTS
+            } else if (policy.csp.policy && policy.csp.policy->upgrade_insecure_requests()) {
+                hop.url.scheme = "https";
+                if (hop.url.port == 80) hop.url.port = 0;
+            }
+        }
         const Url& url = hop.url;
-        if (!url.valid) return fail("Invalid URL");
+        if (is_http_url(url) && is_bad_port(url.effective_port(), url.scheme))
+            return fail("Blocked request to restricted port");
+
         hop.headers = headers;
         if (policy.origin.empty()) {
             hop.credentials = policy.credentials != CredentialsMode::Omit;
@@ -3424,8 +3437,11 @@ struct HttpClient::FetchState {
         }
         if (url.scheme == "file" && policy.origin != kFileOrigin) return fail("Not allowed to load local resource");
         const bool top_level = policy.mode == RequestMode::Navigate && policy.destination == RequestDestination::Document;
-        if (!top_level && !is_pna_allowed(Url::parse(policy.origin), url))
+        const Url init_url = Url::parse(policy.origin);
+        if (!top_level && !is_pna_allowed(init_url, url))
             return fail("Blocked by Private Network Access policy");
+        if (!top_level && is_mixed_content_blocked(init_url, url, policy.destination))
+            return fail("Blocked active mixed content");
 
         const bool http = is_http_url(url);
         const bool same_origin = http && url.origin() == policy.origin;
@@ -3439,7 +3455,7 @@ struct HttpClient::FetchState {
                           (policy.credentials == CredentialsMode::SameOrigin && tainting == ResponseType::Basic);
         hop.same_site = policy.site_for_cookies.empty() || urls_same_site(Url::parse(policy.site_for_cookies), url);
         cross_origin = cross_origin || !same_origin;
-        cross_site = cross_site || (!same_origin && !urls_same_site(Url::parse(policy.origin), url));
+        cross_site = cross_site || (!same_origin && !urls_same_site(init_url, url));
         hop.fetch_site = cross_site ? "cross-site" : (cross_origin ? "same-site" : "same-origin");
 
         drop_headers(hop.headers, [](const auto& kv) { return ascii_ieq(kv.first, "origin"); });
@@ -3453,13 +3469,11 @@ struct HttpClient::FetchState {
         return true;
     }
 
-    // Referrer policy strict-origin-when-cross-origin, the default of the Referrer Policy standard.
+    // Computes sanitized Referer header per W3C Referrer Policy (default: strict-origin-when-cross-origin).
     void add_referrer() {
-        Url ref = Url::parse(policy.referrer);
-        if (!ref.valid || !is_http_url(ref) || !is_http_url(hop.url)) return;
-        if (ref.scheme == "https" && hop.url.scheme != "https") return;
-        ref.fragment.clear();
-        hop.headers.emplace_back("Referer", ref.origin() == hop.url.origin() ? ref.str() : ref.origin() + "/");
+        drop_headers(hop.headers, [](const auto& kv) { return ascii_ieq(kv.first, "referer"); });
+        std::string ref = compute_referer(policy.referrer, hop.url, policy.referrer_policy);
+        if (!ref.empty()) hop.headers.emplace_back("Referer", std::move(ref));
     }
 
     bool needs_preflight() const {
@@ -4031,7 +4045,7 @@ std::shared_ptr<const HttpResponse> HttpClient::fetch_shared(const Url& url, int
 
 std::shared_ptr<const HttpResponse> HttpClient::fetch_shared(const HttpRequest& req, int max_redirects,
                                                              CancelToken cancel) {
-    FetchState st(req, max_redirects);
+    FetchState st(req, max_redirects, this);
     return run_request(st, effective_cancel(cancel));
 }
 
@@ -4052,7 +4066,20 @@ std::shared_ptr<const HttpResponse> HttpClient::run_request(FetchState& st, cons
             if (!st.cors_ok(resp->headers))
                 return failed_response(st.hop.url, "CORS blocked: Access-Control-Allow-Origin check failed");
         }
-        if (!st.follow || !has_redirect_location(*resp)) return resp;
+        if (resp->error.empty() && !is_corp_allowed(resp->headers, st.policy.origin, st.hop.url, st.policy.mode))
+            return failed_response(st.hop.url, "Blocked by Cross-Origin-Resource-Policy");
+        if (!st.follow || !has_redirect_location(*resp)) {
+            if (resp->error.empty() && !is_redirect_status(resp->status) &&
+                resp->status != 204 && resp->status != 304 &&
+                is_nosniff_blocked(resp->headers, st.hop.destination)) {
+                return failed_response(st.hop.url, "Blocked by X-Content-Type-Options: nosniff");
+            }
+            return resp;
+        }
+        if (auto rpit = resp->headers.find("referrer-policy"); rpit != resp->headers.end()) {
+            ReferrerPolicy rp{};
+            if (parse_referrer_policy(rpit->second, rp)) st.policy.referrer_policy = rp;
+        }
         if (!st.advance(resp->status, resp->headers.at("location"))) return failed_response(st.hop.url, st.error);
     }
 }
@@ -4231,7 +4258,7 @@ HttpResponse HttpClient::fetch_for_page(const HttpRequest& page_req, int max_red
         return is_fetch_forbidden_header(kv.first, kv.second) || (no_cors && !cors_is_simple_header(kv.first, kv.second));
     });
 
-    FetchState st(req, max_redirects);
+    FetchState st(req, max_redirects, this);
     const auto resp = run_request(st, effective_cancel(cancel));
     if (!resp->error.empty()) {
         out.error = resp->error;
@@ -4315,13 +4342,19 @@ std::vector<std::shared_ptr<const HttpResponse>> HttpClient::fetch_batch_shared(
         } else if (!st.cors_ok(resp->headers)) {
             if (from_cache) return false;
             resp = failed_response(st.hop.url, "CORS blocked: Access-Control-Allow-Origin check failed");
+        } else if (resp->error.empty() && !is_corp_allowed(resp->headers, st.policy.origin, st.hop.url, st.policy.mode)) {
+            resp = failed_response(st.hop.url, "Blocked by Cross-Origin-Resource-Policy");
+        } else if (resp->error.empty() && !is_redirect_status(resp->status) &&
+                   resp->status != 204 && resp->status != 304 &&
+                   is_nosniff_blocked(resp->headers, st.hop.destination)) {
+            resp = failed_response(st.hop.url, "Blocked by X-Content-Type-Options: nosniff");
         }
         results[i] = std::move(resp);
         return true;
     };
 
     for (size_t i = 0; i < reqs.size(); ++i) {
-        items.push_back(Item{FetchState(reqs[i], kBatchRedirects), i, {}, {}});
+        items.push_back(Item{FetchState(reqs[i], kBatchRedirects, this), i, {}, {}});
         Item& it = items.back();
         if (!it.st.enter()) {
             results[i] = failed_response(reqs[i].url, it.st.error);
@@ -4335,7 +4368,10 @@ std::vector<std::shared_ptr<const HttpResponse>> HttpClient::fetch_batch_shared(
         it.key = hop_cache_key(hop, hop.xhr);
         const RequestPolicy& pol = reqs[i].policy;
         const std::string signature = it.key + '\n' + pol.origin + '\n' + fetch_mode_name(pol.mode) + '\n' +
-                                      std::to_string(static_cast<int>(pol.credentials)) + std::to_string(static_cast<int>(pol.redirect));
+                                      fetch_destination_name(pol.destination) + '\n' +
+                                      std::to_string(static_cast<int>(pol.credentials)) +
+                                      std::to_string(static_cast<int>(pol.redirect)) +
+                                      std::to_string(static_cast<int>(pol.referrer_policy));
         auto first = seen.emplace(signature, i);
         if (!first.second) {
             it.same_as = first.first->second;
@@ -5232,6 +5268,103 @@ size_t HttpClient::cookie_count() const {
 }
 
 // ---------------------------------------------------------------------------
+// RFC 6797 HSTS Store wrappers on HttpClient
+// ---------------------------------------------------------------------------
+
+bool HttpClient::record_hsts(const Url& url, std::string_view header) {
+#ifndef BRWSR_KRNL
+    std::lock_guard<std::mutex> lk(_hsts_mu);
+#endif
+    return _hsts.process_header(url, header, current_epoch_sec());
+}
+
+bool HttpClient::hsts_should_upgrade(std::string_view host) const {
+#ifndef BRWSR_KRNL
+    std::lock_guard<std::mutex> lk(_hsts_mu);
+#endif
+    return _hsts.should_upgrade(host, current_epoch_sec());
+}
+
+bool HttpClient::hsts_upgrade_url(Url& url) const {
+#ifndef BRWSR_KRNL
+    std::lock_guard<std::mutex> lk(_hsts_mu);
+#endif
+    return _hsts.upgrade_url(url, current_epoch_sec());
+}
+
+void HttpClient::clear_hsts() {
+#ifndef BRWSR_KRNL
+    std::lock_guard<std::mutex> lk(_hsts_mu);
+#endif
+    _hsts.clear();
+}
+
+size_t HttpClient::hsts_count() const {
+#ifndef BRWSR_KRNL
+    std::lock_guard<std::mutex> lk(_hsts_mu);
+#endif
+    return _hsts.size();
+}
+
+std::string HttpClient::serialize_hsts() const {
+#ifndef BRWSR_KRNL
+    std::lock_guard<std::mutex> lk(_hsts_mu);
+#endif
+    return _hsts.serialize(current_epoch_sec());
+}
+
+size_t HttpClient::deserialize_hsts(std::string_view data) {
+#ifndef BRWSR_KRNL
+    std::lock_guard<std::mutex> lk(_hsts_mu);
+#endif
+    return _hsts.deserialize(data, current_epoch_sec());
+}
+
+bool HttpClient::save_hsts(const std::string& path) const {
+#ifndef BRWSR_KRNL
+    if (path.empty()) return false;
+    const std::string data = serialize_hsts();
+    const std::string tmp = path + ".tmp";
+    FILE* fp = std::fopen(tmp.c_str(), "wb");
+    if (!fp) return false;
+    const bool ok = (data.empty() || std::fwrite(data.data(), 1, data.size(), fp) == data.size()) &&
+                    std::fflush(fp) == 0;
+    const int closed = std::fclose(fp);
+    if (!ok || closed != 0) {
+        std::remove(tmp.c_str());
+        return false;
+    }
+    return std::rename(tmp.c_str(), path.c_str()) == 0;
+#else
+    (void)path;
+    return false;
+#endif
+}
+
+bool HttpClient::load_hsts(const std::string& path) {
+#ifndef BRWSR_KRNL
+    if (path.empty()) return false;
+    FILE* fp = std::fopen(path.c_str(), "rb");
+    if (!fp) return false;
+    std::string data;
+    char buf[4096];
+    constexpr size_t kMaxHstsFileBytes = 1u << 20;
+    while (data.size() < kMaxHstsFileBytes) {
+        const size_t n = std::fread(buf, 1, sizeof(buf), fp);
+        if (n == 0) break;
+        const size_t keep = std::min(n, kMaxHstsFileBytes - data.size());
+        data.append(buf, keep);
+    }
+    std::fclose(fp);
+    deserialize_hsts(data);
+    return true;
+#else
+    (void)path;
+    return false;
+#endif
+}
+
+// ---------------------------------------------------------------------------
 // Core HTTP/1.1 + Multiplexed HTTP/2 + HTTP/3 Fetch Implementation
 // ---------------------------------------------------------------------------
 
@@ -5336,6 +5469,12 @@ bool HttpClient::absorb_response_headers(const Hop& hop, const HttpHeaderList& f
         if (!add_response_header(headers, name, kv.second)) {
             headers.clear();
             return false;
+        }
+    }
+    // RFC 6797 §8.1: process only the first Strict-Transport-Security header on HTTPS responses.
+    if (hop.url.scheme == "https") {
+        if (auto sts = headers.find("strict-transport-security"); sts != headers.end()) {
+            record_hsts(hop.url, sts->second);
         }
     }
     return true;
@@ -5746,7 +5885,7 @@ HttpStreamResult HttpClient::fetch_stream(const HttpRequest& req,
         return sr;
     }
 
-    FetchState st(req, max_redirects);
+    FetchState st(req, max_redirects, this);
     st.hop.stream = true;
     for (;;) {
         std::string location;
@@ -5759,6 +5898,10 @@ HttpStreamResult HttpClient::fetch_stream(const HttpRequest& req,
         } else {
             sr = fetch_stream_http(st, on_headers, on_chunk, eff_cancel, idle_timeout_ms > 0 ? idle_timeout_ms : 10000, location);
             if (location.empty()) return sr;
+            if (auto rpit = sr.headers.find("referrer-policy"); rpit != sr.headers.end()) {
+                ReferrerPolicy rp{};
+                if (parse_referrer_policy(rpit->second, rp)) st.policy.referrer_policy = rp;
+            }
             if (st.advance(sr.status, location)) continue;
             sr.error = st.error;
         }
@@ -5862,9 +6005,18 @@ HttpStreamResult HttpClient::fetch_stream_http(const FetchState& st, const HttpH
             sr.error = "CORS blocked: Access-Control-Allow-Origin check failed";
             return false;
         }
+        if (!is_corp_allowed(sr.headers, st.policy.origin, st.hop.url, st.policy.mode)) {
+            sr.error = "Blocked by Cross-Origin-Resource-Policy";
+            return false;
+        }
         if (is_redirect_status(status) && st.follow) {
             if (auto lit = sr.headers.find("location"); lit != sr.headers.end()) location = lit->second;
             if (!location.empty()) return false; // Abort redirect body immediately
+        }
+        if (!is_redirect_status(status) && status != 204 && status != 304 &&
+            is_nosniff_blocked(sr.headers, st.hop.destination)) {
+            sr.error = "Blocked by X-Content-Type-Options: nosniff";
+            return false;
         }
         if (auto ct = sr.headers.find("content-type"); ct != sr.headers.end()) sr.content_type = ct->second;
         parse_content_length(fields, sr.content_length);

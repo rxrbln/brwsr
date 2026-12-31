@@ -8,6 +8,7 @@
 #include "core/url.h"
 #include "crypto/wipe.h"
 #include "net/http.h"
+#include "net/public_suffix.h"
 #include "net/webcrypto.h"
 
 #include <algorithm>
@@ -354,6 +355,100 @@ bool CspPolicy::has_directive(std::string_view directive) const {
     const std::string ldir = ascii_lower(directive);
     return std::any_of(_policies.begin(), _policies.end(),
                        [&](const DirectiveMap& p) { return p.find(ldir) != p.end(); });
+}
+
+bool CspPolicy::allows_frame_ancestors(const Url& frame_url,
+                                       const std::vector<std::string>& ancestor_origins) const {
+    if (ancestor_origins.empty() || _policies.empty()) return true;
+
+    auto scheme_default_port = [](std::string_view sch) -> uint16_t {
+        if (ascii_ieq(sch, "http") || ascii_ieq(sch, "ws")) return 80;
+        if (ascii_ieq(sch, "https") || ascii_ieq(sch, "wss")) return 443;
+        return 0;
+    };
+
+    const uint16_t frame_def_port = frame_url.valid ? scheme_default_port(frame_url.scheme) : 0;
+    const uint16_t frame_port = frame_url.valid ? (frame_url.port ? frame_url.port : frame_def_port) : 0;
+
+    for (const auto& policy : _policies) {
+        auto it = policy.find("frame-ancestors");
+        if (it == policy.end()) continue; // frame-ancestors never falls back to default-src
+        const ParsedDirective& dir = it->second;
+        if (dir.sources.empty()) return false;
+
+        for (const std::string& raw_anc : ancestor_origins) {
+            const std::string_view anc = trim_view(raw_anc);
+            if (anc.empty() || ascii_ieq(anc, "null")) return false;
+            // Require an explicit scheme (never resolve relative to frame_url).
+            if (anc.find(':') == std::string_view::npos) return false;
+            const Url anc_url = Url::parse(anc);
+            if (!anc_url.valid) return false;
+
+            const std::string lanc_host = ascii_lower(anc_url.host);
+            const uint16_t anc_def_port = scheme_default_port(anc_url.scheme);
+            const uint16_t anc_port = anc_url.port ? anc_url.port : anc_def_port;
+
+            bool matched = false;
+            for (const auto& src : dir.sources) {
+                switch (src.kind) {
+                case ParsedSource::Kind::None:
+                case ParsedSource::Kind::UnsafeInline:
+                case ParsedSource::Kind::UnsafeEval:
+                case ParsedSource::Kind::Nonce:
+                case ParsedSource::Kind::Hash:
+                    break;
+                case ParsedSource::Kind::Self:
+                    if (frame_url.valid && !frame_url.host.empty() && ascii_ieq(anc_url.host, frame_url.host)) {
+                        const bool exact_scheme = ascii_ieq(anc_url.scheme, frame_url.scheme);
+                        const bool upgrade_scheme = ascii_ieq(frame_url.scheme, "http") && ascii_ieq(anc_url.scheme, "https");
+                        if (exact_scheme && anc_port == frame_port) {
+                            matched = true;
+                        } else if (upgrade_scheme &&
+                                   (anc_port == frame_port ||
+                                    (anc_def_port != 0 && anc_port == anc_def_port && frame_port == frame_def_port))) {
+                            matched = true;
+                        }
+                    }
+                    break;
+                case ParsedSource::Kind::WildcardAll:
+                    if (anc_url.scheme == "http" || anc_url.scheme == "https") matched = true;
+                    break;
+                case ParsedSource::Kind::Scheme:
+                    if (csp_scheme_matches(src.scheme, anc_url.scheme)) matched = true;
+                    break;
+                case ParsedSource::Kind::Host: {
+                    if (lanc_host.empty()) break;
+                    if (!src.scheme.empty()) {
+                        if (!csp_scheme_matches(src.scheme, anc_url.scheme)) break;
+                    } else if (frame_url.valid && !frame_url.scheme.empty()) {
+                        if (!csp_scheme_matches(frame_url.scheme, anc_url.scheme)) break;
+                    }
+                    if (!src.host_any) {
+                        if (src.wildcard_sub) {
+                            if (lanc_host.size() <= src.host.size() + 1) break;
+                            if (lanc_host[lanc_host.size() - src.host.size() - 1] != '.') break;
+                            if (lanc_host.compare(lanc_host.size() - src.host.size(), src.host.size(), src.host) != 0) break;
+                        } else {
+                            if (lanc_host != src.host) break;
+                        }
+                    }
+                    if (src.port > 0) {
+                        if (anc_port != static_cast<uint16_t>(src.port)) break;
+                    } else if (src.port < 0) {
+                        if (anc_def_port != 0 && anc_port != anc_def_port) {
+                            if (!frame_url.valid || anc_port != frame_port) break;
+                        }
+                    }
+                    matched = true;
+                    break;
+                }
+                }
+                if (matched) break;
+            }
+            if (!matched) return false;
+        }
+    }
+    return true;
 }
 
 const CspPolicy::ParsedDirective* CspPolicy::resolve_directive(const DirectiveMap& directives,
@@ -1071,6 +1166,652 @@ void CorsPreflightCache::clear() {
 
 size_t CorsPreflightCache::size() const {
     return _entries.size();
+}
+
+// ---------------------------------------------------------------------------
+// Internal helpers for HTTP security headers
+// ---------------------------------------------------------------------------
+
+namespace {
+
+const std::string* find_header_ci(const std::unordered_map<std::string, std::string>& headers,
+                                  std::string_view lower_name) {
+    auto it = headers.find(std::string(lower_name));
+    if (it != headers.end()) return &it->second;
+    for (const auto& kv : headers) {
+        if (ascii_ieq(kv.first, lower_name)) return &kv.second;
+    }
+    return nullptr;
+}
+
+bool is_rfc7230_tchar(char c) {
+    const unsigned char u = static_cast<unsigned char>(c);
+    if (u <= 0x20 || u >= 0x7F) return false;
+    switch (c) {
+    case '(': case ')': case '<': case '>': case '@': case ',': case ';':
+    case ':': case '\\': case '"': case '/': case '[': case ']': case '?':
+    case '=': case '{': case '}':
+        return false;
+    default:
+        return true;
+    }
+}
+
+bool is_rfc7230_token(std::string_view s) {
+    if (s.empty()) return false;
+    for (char c : s) {
+        if (!is_rfc7230_tchar(c)) return false;
+    }
+    return true;
+}
+
+bool parse_i64_strict(std::string_view s, int64_t& out) {
+    if (s.empty()) return false;
+    int64_t acc = 0;
+    for (char c : s) {
+        if (!is_ascii_digit(c)) return false;
+        const int64_t d = static_cast<int64_t>(c - '0');
+        if (acc > (INT64_MAX - d) / 10) return false;
+        acc = acc * 10 + d;
+    }
+    out = acc;
+    return true;
+}
+
+} // namespace
+
+// ---------------------------------------------------------------------------
+// RFC 6797 HTTP Strict Transport Security (HSTS)
+// ---------------------------------------------------------------------------
+
+bool parse_hsts_header(std::string_view header, HstsDirective& out) {
+    out = {};
+    bool seen_max_age = false;
+    bool seen_inc_sub = false;
+    constexpr int64_t kMaxHstsAgeSec = 3153600000LL; // 100 years; prevents epoch overflow
+
+    size_t pos = 0;
+    while (pos < header.size()) {
+        // Split by ';' outside quoted-strings
+        size_t semi = pos;
+        bool in_quote = false;
+        bool escape = false;
+        while (semi < header.size()) {
+            const char c = header[semi];
+            if (escape) {
+                escape = false;
+            } else if (in_quote) {
+                if (c == '\\') escape = true;
+                else if (c == '"') in_quote = false;
+            } else {
+                if (c == '"') in_quote = true;
+                else if (c == ';') break;
+            }
+            ++semi;
+        }
+        if (in_quote) {
+            out = {};
+            return false;
+        }
+        std::string_view seg = trim_view(header.substr(pos, semi - pos));
+        pos = (semi < header.size()) ? (semi + 1) : header.size();
+        if (seg.empty()) continue;
+
+        const size_t eq = seg.find('=');
+        const std::string_view name = trim_view(eq == std::string_view::npos ? seg : seg.substr(0, eq));
+        if (!is_rfc7230_token(name)) {
+            out = {};
+            return false;
+        }
+
+        const bool has_val = (eq != std::string_view::npos);
+        std::string unquoted;
+        if (has_val) {
+            std::string_view raw_val = trim_view(seg.substr(eq + 1));
+            if (raw_val.empty()) {
+                out = {};
+                return false;
+            }
+            if (raw_val.front() == '"') {
+                if (raw_val.size() < 2 || raw_val.back() != '"') {
+                    out = {};
+                    return false;
+                }
+                for (size_t i = 1; i + 1 < raw_val.size(); ++i) {
+                    char c = raw_val[i];
+                    if (c == '\\') {
+                        if (i + 2 >= raw_val.size()) { out = {}; return false; }
+                        unquoted.push_back(raw_val[++i]);
+                    } else if (c == '"') {
+                        out = {};
+                        return false;
+                    } else {
+                        unquoted.push_back(c);
+                    }
+                }
+            } else {
+                if (!is_rfc7230_token(raw_val)) {
+                    out = {};
+                    return false;
+                }
+                unquoted.assign(raw_val.data(), raw_val.size());
+            }
+        }
+
+        if (ascii_ieq(name, "max-age")) {
+            if (seen_max_age || !has_val || unquoted.empty()) {
+                out = {};
+                return false;
+            }
+            int64_t acc = 0;
+            for (char c : unquoted) {
+                if (!is_ascii_digit(c)) {
+                    out = {};
+                    return false;
+                }
+                const int64_t d = static_cast<int64_t>(c - '0');
+                if (acc > (kMaxHstsAgeSec - d) / 10) acc = kMaxHstsAgeSec;
+                else acc = acc * 10 + d;
+            }
+            out.max_age = acc;
+            seen_max_age = true;
+        } else if (ascii_ieq(name, "includesubdomains")) {
+            if (seen_inc_sub || has_val) {
+                out = {};
+                return false;
+            }
+            out.include_subdomains = true;
+            seen_inc_sub = true;
+        }
+    }
+
+    if (!seen_max_age) {
+        out = {};
+        return false;
+    }
+    out.valid = true;
+    return true;
+}
+
+std::string HstsStore::normalize_host(std::string_view host) {
+    std::string_view h = trim_view(host);
+    if (h.size() >= 2 && h.front() == '[' && h.back() == ']') {
+        h = h.substr(1, h.size() - 2);
+    }
+    while (!h.empty() && h.back() == '.') h.remove_suffix(1);
+    return ascii_lower(h);
+}
+
+bool HstsStore::process_header(const Url& url, std::string_view header, int64_t now_epoch) {
+    if (!url.valid || !ascii_ieq(url.scheme, "https")) return false;
+    const std::string host = normalize_host(url.host);
+    if (host.empty() || host_is_ip_literal(host)) return false;
+
+    HstsDirective d;
+    if (!parse_hsts_header(header, d)) return false;
+    if (d.max_age == 0) {
+        _entries.erase(host);
+        return true;
+    }
+    if (_entries.size() >= 4096 && _entries.find(host) == _entries.end()) {
+        for (auto it = _entries.begin(); it != _entries.end();) {
+            if (it->second.expires_epoch <= now_epoch) it = _entries.erase(it);
+            else ++it;
+        }
+        if (_entries.size() >= 4096) _entries.erase(_entries.begin());
+    }
+    const int64_t exp = (now_epoch > INT64_MAX - d.max_age) ? INT64_MAX : (now_epoch + d.max_age);
+    _entries[host] = HstsEntry{exp, d.include_subdomains};
+    return true;
+}
+
+bool HstsStore::should_upgrade(std::string_view host, int64_t now_epoch) const {
+    const std::string h = normalize_host(host);
+    if (h.empty() || host_is_ip_literal(h)) return false;
+
+    if (auto it = _entries.find(h); it != _entries.end()) {
+        if (it->second.expires_epoch > now_epoch) return true;
+        _entries.erase(it);
+    }
+    size_t dot = h.find('.');
+    while (dot != std::string::npos) {
+        const std::string parent = h.substr(dot + 1);
+        if (auto it = _entries.find(parent); it != _entries.end()) {
+            if (it->second.expires_epoch > now_epoch) {
+                if (it->second.include_subdomains) return true;
+            } else {
+                _entries.erase(it);
+            }
+        }
+        dot = h.find('.', dot + 1);
+    }
+    return false;
+}
+
+bool HstsStore::upgrade_url(Url& url, int64_t now_epoch) const {
+    if (!url.valid || !ascii_ieq(url.scheme, "http")) return false;
+    if (!should_upgrade(url.host, now_epoch)) return false;
+    url.scheme = "https";
+    if (url.port == 80) url.port = 0;
+    return true;
+}
+
+void HstsStore::remove(std::string_view host) {
+    const std::string h = normalize_host(host);
+    if (!h.empty()) _entries.erase(h);
+}
+
+void HstsStore::clear() {
+    _entries.clear();
+}
+
+size_t HstsStore::size() const {
+    return _entries.size();
+}
+
+std::string HstsStore::serialize(int64_t now_epoch) const {
+    std::vector<std::string> hosts;
+    hosts.reserve(_entries.size());
+    for (const auto& kv : _entries) {
+        if (now_epoch > 0 && kv.second.expires_epoch <= now_epoch) continue;
+        hosts.push_back(kv.first);
+    }
+    std::sort(hosts.begin(), hosts.end());
+    std::string out;
+    out.reserve(hosts.size() * 40);
+    for (const auto& h : hosts) {
+        const auto& e = _entries.at(h);
+        out += h;
+        out.push_back('\t');
+        out += std::to_string(e.expires_epoch);
+        out.push_back('\t');
+        out.push_back(e.include_subdomains ? '1' : '0');
+        out.push_back('\n');
+    }
+    return out;
+}
+
+size_t HstsStore::deserialize(std::string_view data, int64_t now_epoch) {
+    size_t loaded = 0;
+    size_t pos = 0;
+    while (pos < data.size()) {
+        size_t nl = data.find('\n', pos);
+        if (nl == std::string_view::npos) nl = data.size();
+        std::string_view line = data.substr(pos, nl - pos);
+        pos = nl + 1;
+        if (!line.empty() && line.back() == '\r') line.remove_suffix(1);
+        if (line.empty() || line[0] == '#') continue;
+
+        const size_t t1 = line.find('\t');
+        if (t1 == std::string_view::npos) continue;
+        const size_t t2 = line.find('\t', t1 + 1);
+        if (t2 == std::string_view::npos) continue;
+        if (line.find('\t', t2 + 1) != std::string_view::npos) continue;
+
+        const std::string host = normalize_host(line.substr(0, t1));
+        if (host.empty() || host_is_ip_literal(host)) continue;
+        int64_t exp = 0;
+        if (!parse_i64_strict(line.substr(t1 + 1, t2 - t1 - 1), exp) || exp <= 0) continue;
+        if (now_epoch > 0 && exp <= now_epoch) continue;
+        const std::string_view sub_s = line.substr(t2 + 1);
+        if (sub_s != "0" && sub_s != "1") continue;
+
+        if (_entries.size() >= 4096 && _entries.find(host) == _entries.end()) break;
+        _entries[host] = HstsEntry{exp, sub_s == "1"};
+        ++loaded;
+    }
+    return loaded;
+}
+
+// ---------------------------------------------------------------------------
+// X-Frame-Options & CSP frame-ancestors
+// ---------------------------------------------------------------------------
+
+XFrameOptions parse_x_frame_options(std::string_view header) {
+    bool has_deny = false;
+    bool has_sameorigin = false;
+    size_t pos = 0;
+    while (pos <= header.size()) {
+        size_t comma = header.find(',', pos);
+        if (comma == std::string_view::npos) comma = header.size();
+        std::string_view tok = trim_view(header.substr(pos, comma - pos));
+        if (ascii_ieq(tok, "deny")) has_deny = true;
+        else if (ascii_ieq(tok, "sameorigin")) has_sameorigin = true;
+        if (comma == header.size()) break;
+        pos = comma + 1;
+    }
+    if (has_deny) return XFrameOptions::Deny;
+    if (has_sameorigin) return XFrameOptions::SameOrigin;
+    return XFrameOptions::None;
+}
+
+bool is_framing_allowed(const std::unordered_map<std::string, std::string>& response_headers,
+                        const Url& frame_url,
+                        const std::vector<std::string>& ancestor_origins) {
+    if (ancestor_origins.empty()) return true;
+
+    // CSP3 §7.7.1: frame-ancestors obsoletes X-Frame-Options when present.
+    if (const std::string* csp_hdr = find_header_ci(response_headers, "content-security-policy")) {
+        const CspPolicy csp = CspPolicy::parse(*csp_hdr);
+        if (csp.has_directive("frame-ancestors")) {
+            return csp.allows_frame_ancestors(frame_url, ancestor_origins);
+        }
+    }
+
+    if (const std::string* xfo_hdr = find_header_ci(response_headers, "x-frame-options")) {
+        const XFrameOptions xfo = parse_x_frame_options(*xfo_hdr);
+        if (xfo == XFrameOptions::Deny) return false;
+        if (xfo == XFrameOptions::SameOrigin) {
+            if (!frame_url.valid) return false;
+            const std::string expected = frame_url.origin();
+            if (expected == "null") return false;
+            for (const std::string& raw_anc : ancestor_origins) {
+                const std::string_view anc = trim_view(raw_anc);
+                if (anc.empty() || ascii_ieq(anc, "null") || anc.find(':') == std::string_view::npos) return false;
+                const Url anc_url = Url::parse(anc);
+                if (!anc_url.valid || anc_url.origin() != expected) return false;
+            }
+        }
+    }
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+// X-Content-Type-Options: nosniff & Fetch MIME Validation
+// ---------------------------------------------------------------------------
+
+bool has_nosniff(const std::unordered_map<std::string, std::string>& headers) {
+    const std::string* val = find_header_ci(headers, "x-content-type-options");
+    if (!val) return false;
+    return header_list_contains(*val, "nosniff", true, false);
+}
+
+std::string extract_mime_essence(std::string_view content_type) {
+    const size_t semi = content_type.find(';');
+    std::string_view essence = trim_view(semi == std::string_view::npos ? content_type : content_type.substr(0, semi));
+    const size_t slash = essence.find('/');
+    if (slash == std::string_view::npos || slash == 0 || slash + 1 >= essence.size()) return {};
+    if (essence.find('/', slash + 1) != std::string_view::npos) return {};
+    const std::string_view type = essence.substr(0, slash);
+    const std::string_view subtype = essence.substr(slash + 1);
+    if (!is_rfc7230_token(type) || !is_rfc7230_token(subtype)) return {};
+    return ascii_lower(essence);
+}
+
+bool is_valid_script_mime(std::string_view content_type) {
+    // WHATWG MIME Sniffing Standard §4.6: exact JavaScript MIME type essence list.
+    static constexpr std::string_view kJsMimes[] = {
+        "application/ecmascript",
+        "application/javascript",
+        "application/x-ecmascript",
+        "application/x-javascript",
+        "text/ecmascript",
+        "text/javascript",
+        "text/javascript1.0",
+        "text/javascript1.1",
+        "text/javascript1.2",
+        "text/javascript1.3",
+        "text/javascript1.4",
+        "text/javascript1.5",
+        "text/jscript",
+        "text/livescript",
+        "text/x-ecmascript",
+        "text/x-javascript",
+    };
+    const std::string essence = extract_mime_essence(content_type);
+    if (essence.empty()) return false;
+    return std::find(std::begin(kJsMimes), std::end(kJsMimes), essence) != std::end(kJsMimes);
+}
+
+bool is_valid_style_mime(std::string_view content_type) {
+    return extract_mime_essence(content_type) == "text/css";
+}
+
+bool is_valid_image_mime(std::string_view content_type) {
+    const std::string essence = extract_mime_essence(content_type);
+    return essence.size() > 6 && essence.compare(0, 6, "image/") == 0;
+}
+
+bool is_nosniff_blocked(const std::unordered_map<std::string, std::string>& response_headers,
+                        RequestDestination destination) {
+    if (destination != RequestDestination::Script &&
+        destination != RequestDestination::Worker &&
+        destination != RequestDestination::Style) {
+        return false;
+    }
+    if (!has_nosniff(response_headers)) return false;
+    const std::string* ct = find_header_ci(response_headers, "content-type");
+    const std::string_view ct_val = ct ? std::string_view(*ct) : std::string_view{};
+    if (destination == RequestDestination::Script || destination == RequestDestination::Worker) {
+        return !is_valid_script_mime(ct_val);
+    }
+    return !is_valid_style_mime(ct_val);
+}
+
+// ---------------------------------------------------------------------------
+// W3C Referrer Policy
+// ---------------------------------------------------------------------------
+
+bool parse_referrer_policy(std::string_view header, ReferrerPolicy& out) {
+    out = ReferrerPolicy::StrictOriginWhenCrossOrigin;
+    bool found = false;
+    size_t pos = 0;
+    while (pos <= header.size()) {
+        size_t comma = header.find(',', pos);
+        if (comma == std::string_view::npos) comma = header.size();
+        const std::string_view tok = trim_view(header.substr(pos, comma - pos));
+        if (ascii_ieq(tok, "no-referrer")) {
+            out = ReferrerPolicy::NoReferrer; found = true;
+        } else if (ascii_ieq(tok, "no-referrer-when-downgrade")) {
+            out = ReferrerPolicy::NoReferrerWhenDowngrade; found = true;
+        } else if (ascii_ieq(tok, "origin")) {
+            out = ReferrerPolicy::Origin; found = true;
+        } else if (ascii_ieq(tok, "origin-when-cross-origin")) {
+            out = ReferrerPolicy::OriginWhenCrossOrigin; found = true;
+        } else if (ascii_ieq(tok, "same-origin")) {
+            out = ReferrerPolicy::SameOrigin; found = true;
+        } else if (ascii_ieq(tok, "strict-origin")) {
+            out = ReferrerPolicy::StrictOrigin; found = true;
+        } else if (ascii_ieq(tok, "strict-origin-when-cross-origin")) {
+            out = ReferrerPolicy::StrictOriginWhenCrossOrigin; found = true;
+        } else if (ascii_ieq(tok, "unsafe-url")) {
+            out = ReferrerPolicy::UnsafeUrl; found = true;
+        }
+        if (comma == header.size()) break;
+        pos = comma + 1;
+    }
+    return found;
+}
+
+ReferrerPolicy parse_referrer_policy(std::string_view header) {
+    ReferrerPolicy pol = ReferrerPolicy::StrictOriginWhenCrossOrigin;
+    parse_referrer_policy(header, pol);
+    return pol;
+}
+
+std::string compute_referer(std::string_view referrer_url,
+                            const Url& target_url,
+                            ReferrerPolicy policy) {
+    if (policy == ReferrerPolicy::NoReferrer) return {};
+    if (!target_url.valid || (target_url.scheme != "http" && target_url.scheme != "https")) return {};
+    Url ref = Url::parse(referrer_url);
+    if (!ref.valid || (ref.scheme != "http" && ref.scheme != "https")) return {};
+
+    // W3C Referrer Policy §8.4: strip fragment (userinfo is already stripped by Url::parse).
+    ref.fragment.clear();
+    const std::string origin_only = ref.origin() + "/";
+    std::string full = ref.str();
+    if (full.size() > 4096) full = origin_only;
+
+    const bool same_origin = (ref.origin() == target_url.origin());
+    const bool is_downgrade = (ref.scheme == "https" && target_url.scheme == "http");
+
+    switch (policy) {
+    case ReferrerPolicy::NoReferrer:
+        return {};
+    case ReferrerPolicy::NoReferrerWhenDowngrade:
+        return is_downgrade ? std::string{} : full;
+    case ReferrerPolicy::Origin:
+        return origin_only;
+    case ReferrerPolicy::OriginWhenCrossOrigin:
+        return same_origin ? full : origin_only;
+    case ReferrerPolicy::SameOrigin:
+        return same_origin ? full : std::string{};
+    case ReferrerPolicy::StrictOrigin:
+        return is_downgrade ? std::string{} : origin_only;
+    case ReferrerPolicy::StrictOriginWhenCrossOrigin:
+        if (same_origin) return full;
+        return is_downgrade ? std::string{} : origin_only;
+    case ReferrerPolicy::UnsafeUrl:
+        return full;
+    }
+    return {};
+}
+
+// ---------------------------------------------------------------------------
+// WHATWG Fetch Bad-Port Blocking & Active Mixed Content Blocking
+// ---------------------------------------------------------------------------
+
+bool is_bad_port(uint16_t port, std::string_view scheme) {
+    if (port == 0) return false;
+    // WHATWG Fetch Standard §2.9: ftp on port 21 is permitted.
+    if (port == 21 && ascii_ieq(scheme, "ftp")) return false;
+    static constexpr uint16_t kBadPorts[] = {
+        1, 7, 9, 11, 13, 15, 17, 19, 20, 21, 22, 23, 25, 37, 42, 43, 53, 69,
+        77, 79, 87, 95, 101, 102, 103, 104, 109, 110, 111, 113, 115, 117, 119,
+        123, 135, 137, 139, 143, 161, 179, 389, 427, 465, 512, 513, 514, 515,
+        526, 530, 531, 532, 540, 548, 554, 556, 563, 587, 601, 636, 989, 990,
+        993, 995, 1719, 1720, 1723, 2049, 3659, 4045, 4190, 5060, 5061, 6000,
+        6566, 6665, 6666, 6667, 6668, 6669, 6697, 10080,
+    };
+    return std::binary_search(std::begin(kBadPorts), std::end(kBadPorts), port);
+}
+
+bool is_loopback_host(std::string_view host) {
+    std::string_view h = trim_view(host);
+    if (h.size() >= 2 && h.front() == '[' && h.back() == ']') {
+        h = h.substr(1, h.size() - 2);
+    }
+    while (!h.empty() && h.back() == '.') h.remove_suffix(1);
+    if (h.empty()) return false;
+
+    const std::string lh = ascii_lower(h);
+    if (lh == "localhost" || (lh.size() > 10 && lh.ends_with(".localhost"))) return true;
+
+    uint8_t v4[4]{};
+    if (parse_ipv4_octets(lh, v4)) {
+        return v4[0] == 127u;
+    }
+    uint8_t v6[16]{};
+    if (lh.find(':') != std::string::npos && parse_ipv6_bytes(lh, v6)) {
+        bool all_zero_15 = true;
+        for (int i = 0; i < 15; ++i) {
+            if (v6[i] != 0) { all_zero_15 = false; break; }
+        }
+        if (all_zero_15 && v6[15] == 1u) return true; // ::1
+        bool is_v4_mapped = true;
+        for (int i = 0; i < 10; ++i) {
+            if (v6[i] != 0) { is_v4_mapped = false; break; }
+        }
+        if (is_v4_mapped && v6[10] == 0xFFu && v6[11] == 0xFFu) {
+            return v6[12] == 127u;
+        }
+    }
+    return false;
+}
+
+bool is_mixed_content_blocked(const Url& initiator_url,
+                              const Url& target_url,
+                              RequestDestination destination) {
+    if (!initiator_url.valid || !ascii_ieq(initiator_url.scheme, "https")) return false;
+    if (!target_url.valid) return false;
+    if (!ascii_ieq(target_url.scheme, "http") && !ascii_ieq(target_url.scheme, "ws")) return false;
+    // W3C Secure Contexts: loopback addresses are potentially trustworthy.
+    if (is_loopback_host(target_url.host)) return false;
+
+    switch (destination) {
+    case RequestDestination::Script:
+    case RequestDestination::Style:
+    case RequestDestination::Iframe:
+    case RequestDestination::Worker:
+    case RequestDestination::Font:
+    case RequestDestination::Empty:
+        return true;
+    case RequestDestination::Document:
+    case RequestDestination::Image:
+    case RequestDestination::Audio:
+    case RequestDestination::Video:
+        return false;
+    }
+    return false;
+}
+
+// ---------------------------------------------------------------------------
+// Cross-Origin-Resource-Policy (CORP) & COOP / COEP Cross-Origin Isolation
+// ---------------------------------------------------------------------------
+
+CorpPolicy parse_corp_header(std::string_view header) {
+    const std::string_view v = trim_view(header);
+    if (v == "same-origin") return CorpPolicy::SameOrigin;
+    if (v == "same-site") return CorpPolicy::SameSite;
+    if (v == "cross-origin") return CorpPolicy::CrossOrigin;
+    return CorpPolicy::None;
+}
+
+bool is_corp_allowed(const std::unordered_map<std::string, std::string>& response_headers,
+                     std::string_view initiator_origin,
+                     const Url& resource_url,
+                     RequestMode mode) {
+    if (initiator_origin.empty()) return true;
+    // Fetch Standard §4.11 step 1: CORP applies to no-cors subresource requests.
+    if (mode != RequestMode::NoCors) return true;
+
+    const std::string* hdr = find_header_ci(response_headers, "cross-origin-resource-policy");
+    if (!hdr) return true;
+    const CorpPolicy corp = parse_corp_header(*hdr);
+    if (corp == CorpPolicy::None || corp == CorpPolicy::CrossOrigin) return true;
+
+    const std::string_view orig = trim_view(initiator_origin);
+    if (orig == "null" || orig.find(':') == std::string_view::npos) return false;
+    const Url init_url = Url::parse(orig);
+    if (!init_url.valid || !resource_url.valid) return false;
+
+    if (init_url.origin() == resource_url.origin()) return true;
+    if (corp == CorpPolicy::SameOrigin) return false;
+
+    // Fetch Standard §4.11 step 8: same-site check (https initiator may not load http same-site resource).
+    if (ascii_ieq(init_url.scheme, "https") && !ascii_ieq(resource_url.scheme, "https")) return false;
+    if (ascii_ieq(init_url.host, resource_url.host)) return true;
+    const std::string site = registrable_domain(init_url.host);
+    return !site.empty() && site == registrable_domain(resource_url.host);
+}
+
+CoopPolicy parse_coop_header(std::string_view header) {
+    const size_t semi = header.find(';');
+    const std::string_view tok = trim_view(semi == std::string_view::npos ? header : header.substr(0, semi));
+    if (tok == "same-origin") return CoopPolicy::SameOrigin;
+    if (tok == "same-origin-allow-popups") return CoopPolicy::SameOriginAllowPopups;
+    return CoopPolicy::UnsafeNone;
+}
+
+CoepPolicy parse_coep_header(std::string_view header) {
+    const size_t semi = header.find(';');
+    const std::string_view tok = trim_view(semi == std::string_view::npos ? header : header.substr(0, semi));
+    if (tok == "require-corp") return CoepPolicy::RequireCorp;
+    if (tok == "credentialless") return CoepPolicy::Credentialless;
+    return CoepPolicy::UnsafeNone;
+}
+
+bool is_cross_origin_isolated(CoopPolicy coop, CoepPolicy coep) {
+    return coop == CoopPolicy::SameOrigin &&
+           (coep == CoepPolicy::RequireCorp || coep == CoepPolicy::Credentialless);
+}
+
+bool is_cross_origin_isolated(const std::unordered_map<std::string, std::string>& response_headers) {
+    const std::string* coop_hdr = find_header_ci(response_headers, "cross-origin-opener-policy");
+    const std::string* coep_hdr = find_header_ci(response_headers, "cross-origin-embedder-policy");
+    if (!coop_hdr || !coep_hdr) return false;
+    return is_cross_origin_isolated(parse_coop_header(*coop_hdr), parse_coep_header(*coep_hdr));
 }
 
 } // namespace brwsr

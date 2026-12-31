@@ -163,7 +163,8 @@ public:
 
     // The default policy is a navigation by the browser UI; pages navigate with navigation_policy().
     bool navigate(std::string_view url_str, bool push_history = true, const RequestPolicy& policy = {});
-    bool load_html(std::string_view html, const Url& base_url, std::string_view csp_header = {});
+    bool load_html(std::string_view html, const Url& base_url, std::string_view csp_header = {},
+                   ReferrerPolicy referrer_policy = ReferrerPolicy::StrictOriginWhenCrossOrigin);
     const CspPolicy& csp_policy() const { return _csp; }
     void go_back();
     void go_forward();
@@ -538,6 +539,7 @@ private:
     Url _base_url;
     CspPolicy _csp;
     mutable std::shared_ptr<const CspPolicy> _shared_csp; // copy for the requests of the page, made on demand
+    ReferrerPolicy _referrer_policy = ReferrerPolicy::StrictOriginWhenCrossOrigin;
     std::vector<SessionEntry> _history;
     int _history_idx = -1;
     uint64_t _last_document = 0;

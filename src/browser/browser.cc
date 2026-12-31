@@ -93,6 +93,7 @@ const char* csp_directive(RequestDestination dest) {
     case RequestDestination::Audio:
     case RequestDestination::Video: return "media-src";
     case RequestDestination::Iframe: return "frame-src";
+    case RequestDestination::Worker: return "worker-src";
     default: return "connect-src";
     }
 }
@@ -887,6 +888,7 @@ HttpRequest Browser::page_request(const Url& url, RequestDestination dest, Reque
     pol.site_for_cookies = pol.origin == document_origin(_current_url) || urls_same_site(_current_url, client)
                                ? document_origin(_current_url) : "null";
     pol.referrer = client.str();
+    pol.referrer_policy = _referrer_policy;
     pol.mode = mode;
     pol.credentials = mode == RequestMode::Cors ? CredentialsMode::SameOrigin : CredentialsMode::Include;
     pol.destination = dest;
@@ -1036,15 +1038,21 @@ bool Browser::navigate(std::string_view url_str, bool push_history, const Reques
     if (auto cit = res.headers.find("content-security-policy"); cit != res.headers.end()) {
         csp_hdr = cit->second;
     }
-    return load_html(html, final_u, csp_hdr);
+    ReferrerPolicy ref_pol = ReferrerPolicy::StrictOriginWhenCrossOrigin;
+    if (auto rit = res.headers.find("referrer-policy"); rit != res.headers.end()) {
+        ref_pol = parse_referrer_policy(rit->second);
+    }
+    return load_html(html, final_u, csp_hdr, ref_pol);
 }
 
-bool Browser::load_html(std::string_view html, const Url& base_url, std::string_view csp_header) {
+bool Browser::load_html(std::string_view html, const Url& base_url, std::string_view csp_header,
+                        ReferrerPolicy referrer_policy) {
     _pending_nav = {};
     _current_url = base_url;
     _base_url = base_url;
     _csp = CspPolicy{};
     _shared_csp.reset();
+    _referrer_policy = referrer_policy;
     if (!csp_header.empty()) _csp.append(csp_header);
     _url_input = base_url.str();
     _scroll_x = _target_scroll_x = 0.0f;
@@ -1154,6 +1162,10 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
                     if (ascii_ieq(n->attr("http-equiv"), "content-security-policy")) {
                         _csp.append(n->attr("content"));
                         _shared_csp.reset();
+                    }
+                    if (ascii_ieq(n->attr("name"), "referrer")) {
+                        ReferrerPolicy rp{};
+                        if (parse_referrer_policy(n->attr("content"), rp)) _referrer_policy = rp;
                     }
                     if (!meta_refresh_url.valid && ascii_ieq(n->attr("http-equiv"), "refresh")) {
                         int delay_sec = -1;
@@ -5705,6 +5717,11 @@ void Browser::load_iframes(bool allow_remote) {
                 continue;
             }
             if (it->second->final_url.valid) item.sub_url = it->second->final_url;
+            if (!is_framing_allowed(it->second->headers, item.sub_url, {document_origin(_current_url)})) {
+                log_console(std::string("[security] Blocked iframe by X-Frame-Options / CSP frame-ancestors: ") + item.sub_url.str());
+                _failed_iframe_keys.insert(item.key);
+                continue;
+            }
             item.sub_html = it->second->body_text();
         }
         if (item.sub_html.empty()) continue;

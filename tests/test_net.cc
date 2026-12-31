@@ -9,6 +9,7 @@
 #include "net/public_suffix.h"
 #include "net/security.h"
 #include "net/user_agent.h"
+#include "net/websocket.h"
 
 #include <algorithm>
 #include <arpa/inet.h>
@@ -2475,6 +2476,500 @@ void test_no_sigpipe() {
     CHECK(g_sigpipes == 0);
 }
 
+void test_hsts() {
+    // 1. RFC 6797 Strict-Transport-Security header parsing
+    HstsDirective d;
+    CHECK(parse_hsts_header("max-age=31536000", d) && d.valid && d.max_age == 31536000 && !d.include_subdomains);
+    CHECK(parse_hsts_header("max-age=31536000; includeSubDomains; preload", d) && d.valid &&
+          d.max_age == 31536000 && d.include_subdomains);
+    CHECK(parse_hsts_header("MAX-AGE=\"86400\" ; INCLUDESUBDOMAINS ;", d) && d.valid &&
+          d.max_age == 86400 && d.include_subdomains);
+    CHECK(parse_hsts_header("max-age=0", d) && d.valid && d.max_age == 0 && !d.include_subdomains);
+    CHECK(!parse_hsts_header("includeSubDomains", d));
+    CHECK(!parse_hsts_header("max-age=10; max-age=20", d));
+    CHECK(!parse_hsts_header("max-age=10; includeSubDomains; includeSubDomains", d));
+    CHECK(!parse_hsts_header("max-age=10; includeSubDomains=true", d));
+    CHECK(!parse_hsts_header("max-age=-1", d));
+    CHECK(!parse_hsts_header("max-age=abc", d));
+    CHECK(!parse_hsts_header("max-age=\"123", d));
+
+    // 2. HstsStore matching, includeSubDomains, expiry, max-age=0 removal, IP exclusion, serialization
+    HstsStore store;
+    const int64_t t0 = 1700000000LL;
+    // Ignored on plain HTTP and IP literals
+    CHECK(!store.process_header(Url::parse("http://example.com/"), "max-age=3600", t0));
+    CHECK(!store.process_header(Url::parse("https://127.0.0.1/"), "max-age=3600", t0));
+    CHECK(!store.process_header(Url::parse("https://[::1]/"), "max-age=3600", t0));
+    CHECK(store.size() == 0);
+
+    // Exact host without includeSubDomains
+    CHECK(store.process_header(Url::parse("https://example.com/"), "max-age=60", t0));
+    CHECK(store.should_upgrade("example.com", t0));
+    CHECK(store.should_upgrade("EXAMPLE.COM.", t0 + 59));
+    CHECK(!store.should_upgrade("sub.example.com", t0));
+    CHECK(!store.should_upgrade("example.com", t0 + 60)); // expired
+
+    // Parent host with includeSubDomains
+    CHECK(store.process_header(Url::parse("https://bank.example/"), "max-age=3600; includeSubDomains", t0));
+    CHECK(store.should_upgrade("bank.example", t0));
+    CHECK(store.should_upgrade("api.bank.example", t0));
+    CHECK(store.should_upgrade("deep.api.bank.example", t0));
+    CHECK(!store.should_upgrade("notbank.example", t0));
+
+    Url u1 = Url::parse("http://api.bank.example:80/login?x=1");
+    CHECK(store.upgrade_url(u1, t0));
+    CHECK(u1.scheme == "https" && u1.port == 0 && u1.str() == "https://api.bank.example/login?x=1");
+
+    Url u2 = Url::parse("http://api.bank.example:8080/v1");
+    CHECK(store.upgrade_url(u2, t0));
+    CHECK(u2.scheme == "https" && u2.port == 8080);
+
+    // Serialize / deserialize round-trip
+    const std::string dumped = store.serialize(t0);
+    HstsStore restored;
+    CHECK(restored.deserialize(dumped, t0) == 1);
+    CHECK(restored.should_upgrade("api.bank.example", t0));
+    HstsStore expired_restore;
+    CHECK(expired_restore.deserialize(dumped, t0 + 4000) == 0);
+
+    // max-age=0 removal
+    CHECK(store.process_header(Url::parse("https://bank.example/"), "max-age=0", t0 + 10));
+    CHECK(!store.should_upgrade("bank.example", t0 + 10));
+    CHECK(!store.should_upgrade("api.bank.example", t0 + 10));
+
+    // 3. HttpClient HSTS persistence + pre-send upgrade before Mixed Content check
+    HttpClient c;
+    CHECK(c.record_hsts(Url::parse("https://hsts.invalid/"), "max-age=3600; includeSubDomains"));
+    CHECK(c.hsts_should_upgrade("sub.hsts.invalid"));
+    TestDir td("hsts");
+    const std::string hsts_file = td.path + "/hsts_store.tsv";
+    CHECK(c.save_hsts(hsts_file));
+    HttpClient c2;
+    CHECK(c2.load_hsts(hsts_file));
+    CHECK(c2.hsts_should_upgrade("sub.hsts.invalid"));
+
+    // Without HSTS, http:// subresource from https:// is blocked as active mixed content immediately.
+    HttpRequest mix_req;
+    mix_req.url = Url::parse("http://sub.hsts.invalid:25/script.js");
+    mix_req.policy.origin = "https://site.invalid";
+    mix_req.policy.mode = RequestMode::NoCors;
+    mix_req.policy.destination = RequestDestination::Script;
+    // With HSTS in c2, http:// is upgraded to https:// before bad-port/mixed-content checks!
+    const HttpResponse upgraded = c2.send(mix_req, 0);
+    CHECK(upgraded.final_url.scheme == "https");
+    CHECK(has(upgraded.error, "port")); // upgraded to https://, then stopped cleanly by bad-port 25 (no DNS/network!)
+}
+
+void test_framing_policy() {
+    CHECK(parse_x_frame_options("DENY") == XFrameOptions::Deny);
+    CHECK(parse_x_frame_options("sameorigin") == XFrameOptions::SameOrigin);
+    CHECK(parse_x_frame_options("SAMEORIGIN, SAMEORIGIN") == XFrameOptions::SameOrigin);
+    CHECK(parse_x_frame_options("SAMEORIGIN, DENY") == XFrameOptions::Deny);
+    CHECK(parse_x_frame_options("ALLOWALL") == XFrameOptions::None);
+
+    const Url frame = Url::parse("https://frame.example/embed");
+    const std::unordered_map<std::string, std::string> deny_hdr{{"x-frame-options", "DENY"}};
+    const std::unordered_map<std::string, std::string> same_hdr{{"x-frame-options", "SAMEORIGIN"}};
+
+    // Top-level (empty ancestors) is always allowed
+    CHECK(is_framing_allowed(deny_hdr, frame, {}));
+    CHECK(!is_framing_allowed(deny_hdr, frame, {"https://frame.example"}));
+    CHECK(is_framing_allowed(same_hdr, frame, {"https://frame.example"}));
+    CHECK(!is_framing_allowed(same_hdr, frame, {"https://other.example"}));
+    CHECK(!is_framing_allowed(same_hdr, frame, {"https://frame.example", "https://other.example"}));
+    CHECK(!is_framing_allowed(same_hdr, frame, {"null"}));
+
+    // CSP frame-ancestors evaluation & precedence over X-Frame-Options
+    const std::unordered_map<std::string, std::string> csp_none{
+        {"content-security-policy", "frame-ancestors 'none'"}};
+    const std::unordered_map<std::string, std::string> csp_self{
+        {"content-security-policy", "frame-ancestors 'self'"}};
+    const std::unordered_map<std::string, std::string> csp_hosts{
+        {"content-security-policy", "frame-ancestors https://*.trusted.example https://partner.example:8443"}};
+    const std::unordered_map<std::string, std::string> csp_overrides_xfo{
+        {"x-frame-options", "DENY"},
+        {"content-security-policy", "frame-ancestors https://allowed.example"}};
+    const std::unordered_map<std::string, std::string> csp_default_only{
+        {"content-security-policy", "default-src 'none'"}};
+    const std::unordered_map<std::string, std::string> csp_multi{
+        {"content-security-policy", "frame-ancestors https://*.example, frame-ancestors https://a.example"}};
+
+    CHECK(!is_framing_allowed(csp_none, frame, {"https://frame.example"}));
+    CHECK(is_framing_allowed(csp_self, frame, {"https://frame.example"}));
+    CHECK(!is_framing_allowed(csp_self, frame, {"http://frame.example"}));
+    CHECK(!is_framing_allowed(csp_self, frame, {"null"}));
+    CHECK(is_framing_allowed(csp_hosts, frame, {"https://app.trusted.example"}));
+    CHECK(is_framing_allowed(csp_hosts, frame, {"https://partner.example:8443"}));
+    CHECK(!is_framing_allowed(csp_hosts, frame, {"https://trusted.example"}));
+    CHECK(!is_framing_allowed(csp_hosts, frame, {"http://app.trusted.example"}));
+    CHECK(!is_framing_allowed(csp_hosts, frame, {"https://evil.example"}));
+    // CSP frame-ancestors obsoletes X-Frame-Options: DENY
+    CHECK(is_framing_allowed(csp_overrides_xfo, frame, {"https://allowed.example"}));
+    CHECK(!is_framing_allowed(csp_overrides_xfo, frame, {"https://frame.example"}));
+    // default-src never falls back for frame-ancestors
+    CHECK(is_framing_allowed(csp_default_only, frame, {"https://other.example"}));
+    // Multi-policy intersection
+    CHECK(is_framing_allowed(csp_multi, frame, {"https://a.example"}));
+    CHECK(!is_framing_allowed(csp_multi, frame, {"https://b.example"}));
+
+    // Live Browser iframe enforcement test
+    std::string page_origin, other_origin;
+    TestServer srv([&](const std::string& req) {
+        const auto is = [&](const char* p) { return req.compare(0, std::strlen(p), p) == 0; };
+        if (is("GET /page ")) {
+            return html("<iframe src='/deny'></iframe>"
+                        "<iframe src='" + other_origin + "/same'></iframe>"
+                        "<iframe src='/same'></iframe>"
+                        "<iframe src='" + other_origin + "/csp_allow'></iframe>"
+                        "<iframe src='/csp_none'></iframe>"
+                        "<script>setTimeout(() => console.log('done'), 120);</script>");
+        }
+        if (is("GET /deny ")) return html("<script>console.log('ran deny')</script>", "X-Frame-Options: DENY\r\n");
+        if (is("GET /same ")) return html("<script>console.log('ran same ' + location.hostname)</script>", "X-Frame-Options: SAMEORIGIN\r\n");
+        if (is("GET /csp_allow ")) {
+            return html("<script>console.log('ran csp_allow')</script>",
+                        "X-Frame-Options: DENY\r\nContent-Security-Policy: frame-ancestors " + page_origin + "\r\n");
+        }
+        if (is("GET /csp_none ")) return html("<script>console.log('ran csp_none')</script>", "Content-Security-Policy: frame-ancestors 'none'\r\n");
+        return http_ok("ok");
+    });
+    page_origin = srv.url("");
+    other_origin = srv.url("", "localhost");
+    Browser b(800, 600, true);
+    if (b.js_engine().available()) {
+        CHECK(b.navigate(page_origin + "/page"));
+        for (const char* line : {"\nran same 127.0.0.1\n", "\nran csp_allow\n", "\ndone\n"}) {
+            CHECK(has(console_until(b, line), line));
+        }
+        const std::string got = console_until(b, "\ndone\n");
+        CHECK(!has(got, "\nran deny\n"));
+        CHECK(!has(got, "\nran same localhost\n"));
+        CHECK(!has(got, "\nran csp_none\n"));
+    }
+}
+
+void test_nosniff_and_mime() {
+    CHECK(has_nosniff({{"x-content-type-options", "nosniff"}}));
+    CHECK(has_nosniff({{"X-Content-Type-Options", "NOSNIFF"}}));
+    CHECK(has_nosniff({{"x-content-type-options", "other, nosniff"}}));
+    CHECK(!has_nosniff({{"x-content-type-options", "sniff"}}));
+    CHECK(!has_nosniff({}));
+
+    CHECK(is_valid_script_mime("text/javascript"));
+    CHECK(is_valid_script_mime("application/javascript; charset=utf-8"));
+    CHECK(is_valid_script_mime("TEXT/ECMASCRIPT"));
+    CHECK(!is_valid_script_mime("text/plain"));
+    CHECK(!is_valid_script_mime("text/html"));
+    CHECK(!is_valid_script_mime("application/json"));
+    CHECK(!is_valid_script_mime(""));
+
+    CHECK(is_valid_style_mime("text/css"));
+    CHECK(is_valid_style_mime("TEXT/CSS; charset=utf-8"));
+    CHECK(!is_valid_style_mime("text/plain"));
+
+    CHECK(is_valid_image_mime("image/png"));
+    CHECK(is_valid_image_mime("image/svg+xml; charset=utf-8"));
+    CHECK(is_valid_image_mime("image/webp"));
+    CHECK(!is_valid_image_mime("image/"));
+    CHECK(!is_valid_image_mime("text/plain"));
+
+    TestServer srv([](const std::string& req) {
+        const auto is = [&](const char* p) { return req.compare(0, std::strlen(p), p) == 0; };
+        if (is("GET /bad.js "))
+            return http_ok("alert(1)", "Content-Type: text/plain\r\nX-Content-Type-Options: nosniff\r\nCache-Control: max-age=60\r\n");
+        if (is("GET /ok.js "))
+            return http_ok("var x=1;", "Content-Type: text/javascript; charset=utf-8\r\nX-Content-Type-Options: nosniff\r\n");
+        if (is("GET /sniff.js "))
+            return http_ok("var y=2;", "Content-Type: text/plain\r\n");
+        if (is("GET /bad.css "))
+            return http_ok("body{}", "Content-Type: text/html\r\nX-Content-Type-Options: nosniff\r\n");
+        if (is("GET /ok.css "))
+            return http_ok("body{}", "Content-Type: text/css\r\nX-Content-Type-Options: nosniff\r\n");
+        return http_ok("ok");
+    });
+
+    HttpClient c;
+    auto make_req = [&](const char* path, RequestDestination dest) {
+        HttpRequest r;
+        r.url = Url::parse(srv.url(path));
+        r.policy.origin = srv.url("");
+        r.policy.mode = RequestMode::NoCors;
+        r.policy.destination = dest;
+        return r;
+    };
+
+    // Cached under Empty succeeds, then Script/Worker on same URL still blocked by nosniff!
+    CHECK(c.send(make_req("/bad.js", RequestDestination::Empty)).ok());
+    const HttpResponse r_script = c.send(make_req("/bad.js", RequestDestination::Script));
+    CHECK(!r_script.ok() && has(r_script.error, "nosniff"));
+    const HttpResponse r_worker = c.send(make_req("/bad.js", RequestDestination::Worker));
+    CHECK(!r_worker.ok() && has(r_worker.error, "nosniff"));
+    CHECK(c.send(make_req("/ok.js", RequestDestination::Script)).ok());
+    CHECK(c.send(make_req("/ok.js", RequestDestination::Worker)).ok());
+    CHECK(c.send(make_req("/sniff.js", RequestDestination::Script)).ok());
+    const HttpResponse r_css = c.send(make_req("/bad.css", RequestDestination::Style));
+    CHECK(!r_css.ok() && has(r_css.error, "nosniff"));
+    CHECK(c.send(make_req("/ok.css", RequestDestination::Style)).ok());
+
+    // Batch fetch also enforces nosniff per-destination even when sharing the HTTP cache
+    const auto batch = c.fetch_batch_shared(
+        {make_req("/bad.js", RequestDestination::Empty), make_req("/bad.js", RequestDestination::Script)});
+    CHECK(batch.size() == 2 && batch[0] && batch[0]->ok());
+    CHECK(batch[1] && !batch[1]->ok() && has(batch[1]->error, "nosniff"));
+}
+
+void test_referrer_policy() {
+    ReferrerPolicy rp{};
+    CHECK(parse_referrer_policy("no-referrer", rp) && rp == ReferrerPolicy::NoReferrer);
+    CHECK(parse_referrer_policy("no-referrer, strict-origin-when-cross-origin", rp) &&
+          rp == ReferrerPolicy::StrictOriginWhenCrossOrigin);
+    CHECK(parse_referrer_policy("origin, future-unknown-token", rp) && rp == ReferrerPolicy::Origin);
+    CHECK(!parse_referrer_policy("unknown-only", rp) && rp == ReferrerPolicy::StrictOriginWhenCrossOrigin);
+    CHECK(!parse_referrer_policy("", rp) && rp == ReferrerPolicy::StrictOriginWhenCrossOrigin);
+
+    const std::string ref_https = "https://alice:secret@a.example/dir/page?q=1#frag";
+    const std::string ref_clean = "https://a.example/dir/page?q=1";
+    const std::string ref_orig  = "https://a.example/";
+    const Url same_https  = Url::parse("https://a.example/other");
+    const Url cross_https = Url::parse("https://b.example/other");
+    const Url down_http   = Url::parse("http://b.example/other");
+
+    CHECK(compute_referer(ref_https, same_https, ReferrerPolicy::NoReferrer).empty());
+    CHECK(compute_referer(ref_https, same_https, ReferrerPolicy::NoReferrerWhenDowngrade) == ref_clean);
+    CHECK(compute_referer(ref_https, cross_https, ReferrerPolicy::NoReferrerWhenDowngrade) == ref_clean);
+    CHECK(compute_referer(ref_https, down_http, ReferrerPolicy::NoReferrerWhenDowngrade).empty());
+
+    CHECK(compute_referer(ref_https, same_https, ReferrerPolicy::Origin) == ref_orig);
+    CHECK(compute_referer(ref_https, down_http, ReferrerPolicy::Origin) == ref_orig);
+
+    CHECK(compute_referer(ref_https, same_https, ReferrerPolicy::OriginWhenCrossOrigin) == ref_clean);
+    CHECK(compute_referer(ref_https, cross_https, ReferrerPolicy::OriginWhenCrossOrigin) == ref_orig);
+    CHECK(compute_referer(ref_https, down_http, ReferrerPolicy::OriginWhenCrossOrigin) == ref_orig);
+
+    CHECK(compute_referer(ref_https, same_https, ReferrerPolicy::SameOrigin) == ref_clean);
+    CHECK(compute_referer(ref_https, cross_https, ReferrerPolicy::SameOrigin).empty());
+
+    CHECK(compute_referer(ref_https, same_https, ReferrerPolicy::StrictOrigin) == ref_orig);
+    CHECK(compute_referer(ref_https, down_http, ReferrerPolicy::StrictOrigin).empty());
+
+    CHECK(compute_referer(ref_https, same_https, ReferrerPolicy::StrictOriginWhenCrossOrigin) == ref_clean);
+    CHECK(compute_referer(ref_https, cross_https, ReferrerPolicy::StrictOriginWhenCrossOrigin) == ref_orig);
+    CHECK(compute_referer(ref_https, down_http, ReferrerPolicy::StrictOriginWhenCrossOrigin).empty());
+
+    CHECK(compute_referer(ref_https, same_https, ReferrerPolicy::UnsafeUrl) == ref_clean);
+    CHECK(compute_referer(ref_https, down_http, ReferrerPolicy::UnsafeUrl) == ref_clean);
+
+    // Live HttpClient wire Referer verification (including redirect Referrer-Policy override)
+    TestServer srv([](const std::string& req) {
+        if (req.compare(0, 10, "GET /redir") == 0) {
+            return http_ok("", "Location: /final\r\nReferrer-Policy: no-referrer\r\n", "302 Found");
+        }
+        return http_ok("ok");
+    });
+    HttpClient c;
+    auto send_with_rp = [&](const char* path, ReferrerPolicy pol) {
+        HttpRequest r;
+        r.url = Url::parse(srv.url(path));
+        r.policy.origin = srv.url("");
+        r.policy.referrer = srv.url("/doc/secret?k=1#hash");
+        r.policy.referrer_policy = pol;
+        r.policy.mode = RequestMode::NoCors;
+        r.policy.destination = RequestDestination::Empty;
+        CHECK(c.send(r).ok());
+        return header_of(srv.last(std::string("GET ") + path + " "), "Referer");
+    };
+    CHECK(send_with_rp("/a", ReferrerPolicy::NoReferrer) == "(none)");
+    CHECK(send_with_rp("/b", ReferrerPolicy::Origin) == srv.url("/"));
+    CHECK(send_with_rp("/c", ReferrerPolicy::SameOrigin) == srv.url("/doc/secret?k=1"));
+    // Redirect sets Referrer-Policy: no-referrer for /final hop
+    HttpRequest rred;
+    rred.url = Url::parse(srv.url("/redir"));
+    rred.policy.origin = srv.url("");
+    rred.policy.referrer = srv.url("/doc/page");
+    rred.policy.referrer_policy = ReferrerPolicy::UnsafeUrl;
+    rred.policy.mode = RequestMode::NoCors;
+    rred.policy.destination = RequestDestination::Empty;
+    CHECK(c.send(rred).ok());
+    CHECK(header_of(srv.last("GET /redir "), "Referer") == srv.url("/doc/page"));
+    CHECK(header_of(srv.last("GET /final "), "Referer") == "(none)");
+
+    // Browser Referrer-Policy header enforcement on subresource loads
+    TestServer bsrv([](const std::string& req) {
+        if (req.compare(0, 10, "GET /page ") == 0) {
+            return html("<script src='/sub.js'></script>", "Referrer-Policy: no-referrer\r\n");
+        }
+        if (req.compare(0, 12, "GET /sub.js ") == 0) {
+            return http_ok("console.log('sub_ran');", "Content-Type: text/javascript\r\n");
+        }
+        return http_ok("ok");
+    });
+    Browser b(800, 600, true);
+    if (b.js_engine().available()) {
+        CHECK(b.navigate(bsrv.url("/page")));
+        CHECK(line_in(console_until(b, "sub_ran"), "sub_ran"));
+        CHECK(header_of(bsrv.last("GET /sub.js "), "Referer") == "(none)");
+    }
+}
+
+void test_mixed_content_and_bad_ports() {
+    // WHATWG Fetch bad-port list
+    for (uint16_t p : {uint16_t(1), uint16_t(21), uint16_t(22), uint16_t(23), uint16_t(25),
+                       uint16_t(110), uint16_t(143), uint16_t(587), uint16_t(993), uint16_t(6000),
+                       uint16_t(6665), uint16_t(6666), uint16_t(6667), uint16_t(6668), uint16_t(6669),
+                       uint16_t(6697), uint16_t(10080)}) {
+        CHECK(is_bad_port(p, "http"));
+        CHECK(is_bad_port(p, "https"));
+        CHECK(is_bad_port(p, "ws"));
+    }
+    CHECK(!is_bad_port(21, "ftp"));
+    for (uint16_t p : {uint16_t(80), uint16_t(443), uint16_t(3000), uint16_t(8080), uint16_t(8443), uint16_t(45000)}) {
+        CHECK(!is_bad_port(p, "http"));
+    }
+
+    // HttpClient & WebSocketClient bad-port enforcement
+    HttpClient c;
+    const HttpResponse r25 = c.fetch("http://127.0.0.1:25/");
+    CHECK(!r25.ok() && has(r25.error, "port"));
+    const HttpResponse r22 = c.fetch("http://127.0.0.1:22/");
+    CHECK(!r22.ok() && has(r22.error, "port"));
+    const HttpResponse r_irc = c.fetch("http://127.0.0.1:6667/");
+    CHECK(!r_irc.ok() && has(r_irc.error, "port"));
+
+    WebSocketClient ws;
+    CHECK(!ws.connect(Url::parse("ws://127.0.0.1:25/"), "http://127.0.0.1:8080"));
+    CHECK(!ws.connect(Url::parse("ws://127.0.0.1:22/"), "http://127.0.0.1:8080"));
+
+    // Active Mixed Content blocking & loopback exemptions
+    const Url https_page = Url::parse("https://site.example/app");
+    const Url http_page  = Url::parse("http://site.example/app");
+    const Url http_cdn   = Url::parse("http://cdn.example/res");
+    const Url https_cdn  = Url::parse("https://cdn.example/res");
+
+    for (RequestDestination d : {RequestDestination::Script, RequestDestination::Style, RequestDestination::Iframe,
+                                 RequestDestination::Worker, RequestDestination::Font, RequestDestination::Empty}) {
+        CHECK(is_mixed_content_blocked(https_page, http_cdn, d));
+        CHECK(!is_mixed_content_blocked(https_page, https_cdn, d));
+        CHECK(!is_mixed_content_blocked(http_page, http_cdn, d));
+    }
+    // Top-level navigation and passive media are not blocked as active mixed content
+    for (RequestDestination d : {RequestDestination::Document, RequestDestination::Image,
+                                 RequestDestination::Audio, RequestDestination::Video}) {
+        CHECK(!is_mixed_content_blocked(https_page, http_cdn, d));
+    }
+    // Loopback exemptions (127.0.0.1, localhost, *.localhost, [::1])
+    for (const char* local_u : {"http://127.0.0.1:8080/a.js", "http://localhost:3000/a.js",
+                                "http://dev.localhost/a.js", "http://[::1]:8080/a.js"}) {
+        CHECK(!is_mixed_content_blocked(https_page, Url::parse(local_u), RequestDestination::Script));
+    }
+
+    // HttpClient active mixed content blocking + CSP upgrade-insecure-requests exemption
+    HttpRequest mreq;
+    mreq.url = Url::parse("http://cdn.invalid/app.js");
+    mreq.policy.origin = "https://site.invalid";
+    mreq.policy.mode = RequestMode::NoCors;
+    mreq.policy.destination = RequestDestination::Script;
+    const HttpResponse mres = c.send(mreq, 0);
+    CHECK(!mres.ok() && has(mres.error, "mixed content"));
+
+    // With CSP upgrade-insecure-requests, http:// upgrades to https:// before mixed content check
+    HttpRequest ureq = mreq;
+    ureq.url = Url::parse("http://cdn.invalid:25/app.js");
+    ureq.policy.csp.policy = std::make_shared<const CspPolicy>(CspPolicy::parse("upgrade-insecure-requests"));
+    const HttpResponse ures = c.send(ureq, 0);
+    CHECK(ures.final_url.scheme == "https");
+    CHECK(has(ures.error, "port")); // upgraded to https://, passed mixed-content, caught by bad-port 25
+}
+
+void test_corp_coop_coep() {
+    CHECK(parse_corp_header("same-origin") == CorpPolicy::SameOrigin);
+    CHECK(parse_corp_header("same-site") == CorpPolicy::SameSite);
+    CHECK(parse_corp_header("cross-origin") == CorpPolicy::CrossOrigin);
+    CHECK(parse_corp_header("invalid") == CorpPolicy::None);
+
+    const std::unordered_map<std::string, std::string> corp_so{{"cross-origin-resource-policy", "same-origin"}};
+    const std::unordered_map<std::string, std::string> corp_ss{{"cross-origin-resource-policy", "same-site"}};
+    const std::unordered_map<std::string, std::string> corp_co{{"cross-origin-resource-policy", "cross-origin"}};
+
+    const Url res_https = Url::parse("https://b.example.com/img.png");
+    const Url res_http  = Url::parse("http://b.example.com/img.png");
+    // Same-origin allowed
+    CHECK(is_corp_allowed(corp_so, "https://b.example.com", res_https, RequestMode::NoCors));
+    // Cross-origin same-site
+    CHECK(!is_corp_allowed(corp_so, "https://a.example.com", res_https, RequestMode::NoCors));
+    CHECK(is_corp_allowed(corp_ss, "https://a.example.com", res_https, RequestMode::NoCors));
+    CHECK(is_corp_allowed(corp_co, "https://a.example.com", res_https, RequestMode::NoCors));
+    // HTTPS initiator -> HTTP same-site blocked by same-site CORP
+    CHECK(!is_corp_allowed(corp_ss, "https://a.example.com", res_http, RequestMode::NoCors));
+    // Cross-site
+    CHECK(!is_corp_allowed(corp_so, "https://other.org", res_https, RequestMode::NoCors));
+    CHECK(!is_corp_allowed(corp_ss, "https://other.org", res_https, RequestMode::NoCors));
+    CHECK(is_corp_allowed(corp_co, "https://other.org", res_https, RequestMode::NoCors));
+    // Opaque initiator
+    CHECK(!is_corp_allowed(corp_so, "null", res_https, RequestMode::NoCors));
+    CHECK(!is_corp_allowed(corp_ss, "null", res_https, RequestMode::NoCors));
+    CHECK(is_corp_allowed(corp_co, "null", res_https, RequestMode::NoCors));
+    // CORS mode is governed by ACAO, not CORP
+    CHECK(is_corp_allowed(corp_so, "https://other.org", res_https, RequestMode::Cors));
+
+    // Live HttpClient per-hop CORP enforcement (127.0.0.1 vs localhost = cross-site)
+    std::string local_host_url;
+    TestServer srv([&](const std::string& req) {
+        const auto is = [&](const char* p) { return req.compare(0, std::strlen(p), p) == 0; };
+        if (is("GET /so ")) return http_ok("secret", "Cross-Origin-Resource-Policy: same-origin\r\n");
+        if (is("GET /ss ")) return http_ok("site", "Cross-Origin-Resource-Policy: same-site\r\n");
+        if (is("GET /co ")) return http_ok("public", "Cross-Origin-Resource-Policy: cross-origin\r\n");
+        if (is("GET /hop ")) return http_ok("", "Location: " + local_host_url + "/so\r\n", "302 Found");
+        return http_ok("ok");
+    });
+    local_host_url = srv.url("", "localhost");
+
+    HttpClient c;
+    auto fetch_nc = [&](const std::string& target, const std::string& origin) {
+        HttpRequest r;
+        r.url = Url::parse(target);
+        r.policy.origin = origin;
+        r.policy.mode = RequestMode::NoCors;
+        r.policy.destination = RequestDestination::Image;
+        return c.send(r);
+    };
+    const std::string orig_ip = srv.url("");
+    CHECK(fetch_nc(srv.url("/so"), orig_ip).ok());
+    const HttpResponse b_so = fetch_nc(local_host_url + "/so", orig_ip);
+    CHECK(!b_so.ok() && has(b_so.error, "Cross-Origin-Resource-Policy"));
+    const HttpResponse b_ss = fetch_nc(local_host_url + "/ss", orig_ip);
+    CHECK(!b_ss.ok() && has(b_ss.error, "Cross-Origin-Resource-Policy"));
+    CHECK(fetch_nc(local_host_url + "/co", orig_ip).ok());
+    // Cross-origin redirect target with CORP: same-origin is blocked
+    const HttpResponse b_hop = fetch_nc(srv.url("/hop"), orig_ip);
+    CHECK(!b_hop.ok() && has(b_hop.error, "Cross-Origin-Resource-Policy"));
+
+    // COOP / COEP parsing & cross-origin isolation
+    CHECK(parse_coop_header("same-origin") == CoopPolicy::SameOrigin);
+    CHECK(parse_coop_header("same-origin; report-to=\"default\"") == CoopPolicy::SameOrigin);
+    CHECK(parse_coop_header("same-origin-allow-popups") == CoopPolicy::SameOriginAllowPopups);
+    CHECK(parse_coop_header("unsafe-none") == CoopPolicy::UnsafeNone);
+    CHECK(parse_coop_header("bogus") == CoopPolicy::UnsafeNone);
+
+    CHECK(parse_coep_header("require-corp") == CoepPolicy::RequireCorp);
+    CHECK(parse_coep_header("require-corp; report-to=\"coep\"") == CoepPolicy::RequireCorp);
+    CHECK(parse_coep_header("credentialless") == CoepPolicy::Credentialless);
+    CHECK(parse_coep_header("unsafe-none") == CoepPolicy::UnsafeNone);
+
+    CHECK(is_cross_origin_isolated(CoopPolicy::SameOrigin, CoepPolicy::RequireCorp));
+    CHECK(is_cross_origin_isolated(CoopPolicy::SameOrigin, CoepPolicy::Credentialless));
+    CHECK(!is_cross_origin_isolated(CoopPolicy::SameOriginAllowPopups, CoepPolicy::RequireCorp));
+    CHECK(!is_cross_origin_isolated(CoopPolicy::SameOrigin, CoepPolicy::UnsafeNone));
+    CHECK(!is_cross_origin_isolated(CoopPolicy::UnsafeNone, CoepPolicy::RequireCorp));
+    CHECK(is_cross_origin_isolated({
+        {"Cross-Origin-Opener-Policy", "same-origin; report-to=\"g\""},
+        {"Cross-Origin-Embedder-Policy", "require-corp"},
+    }));
+    CHECK(!is_cross_origin_isolated({
+        {"Cross-Origin-Opener-Policy", "same-origin-allow-popups"},
+        {"Cross-Origin-Embedder-Policy", "require-corp"},
+    }));
+}
+
 } // namespace
 
 void run_net_tests() {
@@ -2524,6 +3019,12 @@ void run_net_tests() {
     test_fetch_omit_and_worker_origin();
     test_csp_after_redirects();
     test_one_user_agent();
+    test_hsts();
+    test_framing_policy();
+    test_nosniff_and_mime();
+    test_referrer_policy();
+    test_mixed_content_and_bad_ports();
+    test_corp_coop_coep();
     std::printf("net tests: %d passed, %d failed\n", g_net_pass, g_net_fail);
     std::fflush(stdout);
 }

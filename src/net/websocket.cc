@@ -364,10 +364,14 @@ bool WebSocketClient::connect(const Url& url, const std::string& origin, const s
 
     _url = url.str();
     _use_tls = (url.scheme == "wss");
+    const uint16_t port = url.port ? url.port : (_use_tls ? 443 : 80);
+    if (is_bad_port(port, url.scheme)) {
+        _state = State::Closed;
+        return false;
+    }
     _state = State::Connecting;
 
     const int64_t handshake_deadline_ms = ws_monotonic_ms() + kWsHandshakeDeadlineMs;
-    const uint16_t port = url.port ? url.port : (_use_tls ? 443 : 80);
     _fd = connect_tcp_timeout(url.host, port, 5);
     if (_fd < 0) {
         _state = State::Closed;

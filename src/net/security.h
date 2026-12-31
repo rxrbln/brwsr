@@ -17,6 +17,10 @@ namespace brwsr {
 struct HttpResponse;
 struct Url;
 
+// Fetch Standard request concepts (shared with http.h).
+enum class RequestMode : uint8_t { Navigate, SameOrigin, NoCors, Cors };
+enum class RequestDestination : uint8_t { Document, Iframe, Empty, Script, Style, Image, Font, Audio, Video, Worker };
+
 // ---------------------------------------------------------------------------
 // W3C Subresource Integrity (SRI)
 // ---------------------------------------------------------------------------
@@ -63,6 +67,9 @@ public:
     bool active() const { return !_policies.empty(); }
     bool has_directive(std::string_view directive) const;
     bool upgrade_insecure_requests() const { return _upgrade_insecure_requests; }
+
+    // Evaluate CSP3 frame-ancestors against every ancestor origin (empty ancestor_origins = top-level, allowed).
+    bool allows_frame_ancestors(const Url& frame_url, const std::vector<std::string>& ancestor_origins) const;
 
 private:
     struct ParsedSource {
@@ -186,6 +193,152 @@ private:
 
     mutable std::unordered_map<std::string, int64_t> _entries;
 };
+
+// ---------------------------------------------------------------------------
+// RFC 6797 HTTP Strict Transport Security (HSTS)
+// ---------------------------------------------------------------------------
+
+struct HstsDirective {
+    int64_t max_age = -1; // >= 0 when valid
+    bool include_subdomains = false;
+    bool valid = false;
+};
+
+struct HstsEntry {
+    int64_t expires_epoch = 0;
+    bool include_subdomains = false;
+};
+
+// Parse Strict-Transport-Security response header (RFC 6797 §6.1).
+bool parse_hsts_header(std::string_view header, HstsDirective& out);
+
+class HstsStore {
+public:
+    // Record/update/remove HSTS policy from an HTTPS response (ignores non-HTTPS & IP literals).
+    bool process_header(const Url& url, std::string_view header, int64_t now_epoch);
+
+    // True if `host` is covered by a non-expired HSTS policy (exact or parent includeSubDomains).
+    bool should_upgrade(std::string_view host, int64_t now_epoch) const;
+
+    // Upgrade `http://` URL in place to `https://` (port 80 -> default 443) if covered by HSTS.
+    bool upgrade_url(Url& url, int64_t now_epoch) const;
+
+    void remove(std::string_view host);
+    void clear();
+    size_t size() const;
+
+    // Deterministic line-oriented text serialization (host\texpires_epoch\tinclude_subdomains\n).
+    std::string serialize(int64_t now_epoch = 0) const;
+    size_t deserialize(std::string_view data, int64_t now_epoch = 0);
+
+private:
+    static std::string normalize_host(std::string_view host);
+    mutable std::unordered_map<std::string, HstsEntry> _entries;
+};
+
+// ---------------------------------------------------------------------------
+// X-Frame-Options & CSP frame-ancestors
+// ---------------------------------------------------------------------------
+
+enum class XFrameOptions : uint8_t {
+    None = 0,
+    Deny = 1,
+    SameOrigin = 2,
+};
+
+XFrameOptions parse_x_frame_options(std::string_view header);
+
+// Returns true if framing `frame_url` inside `ancestor_origins` is allowed by CSP frame-ancestors
+// (which obsoletes X-Frame-Options when present) or X-Frame-Options (DENY / SAMEORIGIN).
+bool is_framing_allowed(const std::unordered_map<std::string, std::string>& response_headers,
+                        const Url& frame_url,
+                        const std::vector<std::string>& ancestor_origins);
+
+// ---------------------------------------------------------------------------
+// X-Content-Type-Options: nosniff & Fetch MIME Validation
+// ---------------------------------------------------------------------------
+
+bool has_nosniff(const std::unordered_map<std::string, std::string>& headers);
+std::string extract_mime_essence(std::string_view content_type);
+bool is_valid_script_mime(std::string_view content_type);
+bool is_valid_style_mime(std::string_view content_type);
+bool is_valid_image_mime(std::string_view content_type);
+bool is_nosniff_blocked(const std::unordered_map<std::string, std::string>& response_headers,
+                        RequestDestination destination);
+
+// ---------------------------------------------------------------------------
+// W3C Referrer Policy
+// ---------------------------------------------------------------------------
+
+enum class ReferrerPolicy : uint8_t {
+    NoReferrer = 0,
+    NoReferrerWhenDowngrade,
+    Origin,
+    OriginWhenCrossOrigin,
+    SameOrigin,
+    StrictOrigin,
+    StrictOriginWhenCrossOrigin, // W3C default
+    UnsafeUrl,
+};
+
+// Parse Referrer-Policy header (comma-separated fallback tokens; last valid token wins).
+// Returns true if a valid token was found; otherwise sets `out` to StrictOriginWhenCrossOrigin.
+bool parse_referrer_policy(std::string_view header, ReferrerPolicy& out);
+ReferrerPolicy parse_referrer_policy(std::string_view header);
+
+// Compute the sanitized Referer header value (empty string = omit Referer header).
+std::string compute_referer(std::string_view referrer_url,
+                            const Url& target_url,
+                            ReferrerPolicy policy = ReferrerPolicy::StrictOriginWhenCrossOrigin);
+
+// ---------------------------------------------------------------------------
+// WHATWG Fetch Bad-Port Blocking & Active Mixed Content Blocking
+// ---------------------------------------------------------------------------
+
+// True if `port` is on the WHATWG Fetch Standard bad-port list for `scheme`.
+bool is_bad_port(uint16_t port, std::string_view scheme = {});
+
+// True for loopback hosts exempt from Mixed Content (127.0.0.0/8, ::1, localhost, *.localhost).
+bool is_loopback_host(std::string_view host);
+
+// True if loading `target_url` from `initiator_url` for `destination` is blocked as active mixed content.
+bool is_mixed_content_blocked(const Url& initiator_url,
+                              const Url& target_url,
+                              RequestDestination destination);
+
+// ---------------------------------------------------------------------------
+// Cross-Origin-Resource-Policy (CORP) & COOP / COEP Cross-Origin Isolation
+// ---------------------------------------------------------------------------
+
+enum class CorpPolicy : uint8_t {
+    None = 0,
+    SameOrigin = 1,
+    SameSite = 2,
+    CrossOrigin = 3,
+};
+
+CorpPolicy parse_corp_header(std::string_view header);
+bool is_corp_allowed(const std::unordered_map<std::string, std::string>& response_headers,
+                     std::string_view initiator_origin,
+                     const Url& resource_url,
+                     RequestMode mode);
+
+enum class CoopPolicy : uint8_t {
+    UnsafeNone = 0,
+    SameOriginAllowPopups = 1,
+    SameOrigin = 2,
+};
+
+enum class CoepPolicy : uint8_t {
+    UnsafeNone = 0,
+    RequireCorp = 1,
+    Credentialless = 2,
+};
+
+CoopPolicy parse_coop_header(std::string_view header);
+CoepPolicy parse_coep_header(std::string_view header);
+bool is_cross_origin_isolated(CoopPolicy coop, CoepPolicy coep);
+bool is_cross_origin_isolated(const std::unordered_map<std::string, std::string>& response_headers);
 
 // ---------------------------------------------------------------------------
 // Native TLS X.509 Certificate Verification & Fail-Closed CSPRNG (implemented in tls.cc)
