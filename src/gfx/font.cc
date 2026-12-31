@@ -31,9 +31,11 @@
 #include <atomic>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <map>
+#include <string>
 #include <tuple>
 #include <unordered_map>
 #include <unordered_set>
@@ -549,6 +551,22 @@ std::mutex g_sys_font_mu;
 ProcessSysFontCache* g_sys_font_cache = nullptr;
 
 const char* const* sys_font_paths(int fam, int style) {
+#ifdef __APPLE__
+    // Shipped with every macOS; Helvetica, Times and Menlo are collections with all their styles, "~/" is the user's own folder.
+    static const char* const kSansR[] = {"/System/Library/Fonts/Helvetica.ttc", "/System/Library/Fonts/Supplemental/Arial.ttf", "~/Library/Fonts/DejaVuSans.ttf", nullptr};
+    static const char* const kSansB[] = {"/System/Library/Fonts/Helvetica.ttc", "/System/Library/Fonts/Supplemental/Arial Bold.ttf", "~/Library/Fonts/DejaVuSans-Bold.ttf", nullptr};
+    static const char* const kSansI[] = {"/System/Library/Fonts/Helvetica.ttc", "/System/Library/Fonts/Supplemental/Arial Italic.ttf", "~/Library/Fonts/DejaVuSans-Oblique.ttf", nullptr};
+    static const char* const kSansBI[] = {"/System/Library/Fonts/Helvetica.ttc", "/System/Library/Fonts/Supplemental/Arial Bold Italic.ttf", "~/Library/Fonts/DejaVuSans-BoldOblique.ttf", nullptr};
+    static const char* const kSerR[] = {"/System/Library/Fonts/Times.ttc", "/System/Library/Fonts/Supplemental/Times New Roman.ttf", "~/Library/Fonts/DejaVuSerif.ttf", nullptr};
+    static const char* const kSerB[] = {"/System/Library/Fonts/Times.ttc", "/System/Library/Fonts/Supplemental/Times New Roman Bold.ttf", "~/Library/Fonts/DejaVuSerif-Bold.ttf", nullptr};
+    static const char* const kSerI[] = {"/System/Library/Fonts/Times.ttc", "/System/Library/Fonts/Supplemental/Times New Roman Italic.ttf", "~/Library/Fonts/DejaVuSerif-Italic.ttf", nullptr};
+    static const char* const kSerBI[] = {"/System/Library/Fonts/Times.ttc", "/System/Library/Fonts/Supplemental/Times New Roman Bold Italic.ttf", "~/Library/Fonts/DejaVuSerif-BoldItalic.ttf", nullptr};
+    static const char* const kMonR[] = {"/System/Library/Fonts/Menlo.ttc", "/System/Library/Fonts/Supplemental/Courier New.ttf", "~/Library/Fonts/DejaVuSansMono.ttf", nullptr};
+    static const char* const kMonB[] = {"/System/Library/Fonts/Menlo.ttc", "/System/Library/Fonts/Supplemental/Courier New Bold.ttf", "~/Library/Fonts/DejaVuSansMono-Bold.ttf", nullptr};
+    static const char* const kMonI[] = {"/System/Library/Fonts/Menlo.ttc", "/System/Library/Fonts/Supplemental/Courier New Italic.ttf", "~/Library/Fonts/DejaVuSansMono-Oblique.ttf", nullptr};
+    static const char* const kMonBI[] = {"/System/Library/Fonts/Menlo.ttc", "/System/Library/Fonts/Supplemental/Courier New Bold Italic.ttf", "~/Library/Fonts/DejaVuSansMono-BoldOblique.ttf", nullptr};
+    static const char* const kSansL[] = {"/System/Library/Fonts/Helvetica.ttc", "~/Library/Fonts/DejaVuSans-ExtraLight.ttf", nullptr};
+#else
     static const char* const kSansR[] = {"/usr/share/fonts/DejaVuSans.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", "/boot/fonts/DejaVuSans.ttf", nullptr};
     static const char* const kSansB[] = {"/usr/share/fonts/DejaVuSans-Bold.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", "/boot/fonts/DejaVuSans-Bold.ttf", nullptr};
     static const char* const kSansI[] = {"/usr/share/fonts/DejaVuSans-Oblique.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSans-Oblique.ttf", nullptr};
@@ -562,6 +580,7 @@ const char* const* sys_font_paths(int fam, int style) {
     static const char* const kMonI[] = {"/usr/share/fonts/DejaVuSansMono-Oblique.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSansMono-Oblique.ttf", nullptr};
     static const char* const kMonBI[] = {"/usr/share/fonts/DejaVuSansMono-BoldOblique.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSansMono-BoldOblique.ttf", nullptr};
     static const char* const kSansL[] = {"/usr/share/fonts/DejaVuSans-ExtraLight.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSans-ExtraLight.ttf", "/boot/fonts/DejaVuSans-ExtraLight.ttf", nullptr};
+#endif
     static const char* const kNone[] = {nullptr};
     static const char* const* const kTable[3][5] = {
         {kSansR, kSansB, kSansI, kSansBI, kSansL},
@@ -588,7 +607,26 @@ std::vector<uint8_t> read_file(const char* path) {
     return fp ? read_file(fp) : std::vector<uint8_t>{};
 }
 
-std::vector<uint8_t> read_sys_font(int fam, int style) {
+// The face of a collection for a style (0 regular, 1 bold, 2 italic, 3 bold italic, 4 light), 0 for a single font.
+uint32_t face_for_style(const std::string& path, const std::vector<uint8_t>& bytes, int style) {
+    if (bytes.size() < 12 || std::memcmp(bytes.data(), "ttcf", 4) != 0) return 0;
+    std::vector<SystemFont> faces;
+    read_system_font(path, faces);
+    const int weight = style == 4 ? 300 : (style & 1) ? 700 : 400;
+    const bool italic = (style & 2) != 0;
+    const SystemFont* best = nullptr;
+    int best_score = 0;
+    for (const SystemFont& f : faces) {
+        const int score = (f.italic != italic ? 2000 : 0) + std::abs(f.weight - weight);
+        if (best && score >= best_score) continue;
+        best = &f;
+        best_score = score;
+    }
+    return best ? best->index : 0;
+}
+
+std::vector<uint8_t> read_sys_font(int fam, int style, uint32_t& index) {
+    index = 0;
     const char* const* paths = sys_font_paths(fam, style);
 #ifdef _WIN32
     static constexpr const wchar_t* names[3][4] = {
@@ -608,7 +646,20 @@ std::vector<uint8_t> read_sys_font(int fam, int style) {
     FILE* native = nullptr;
 #endif
     if (native) return read_file(native);
-    for (; *paths; ++paths) if (std::vector<uint8_t> bytes = read_file(*paths); !bytes.empty()) return bytes;
+    for (; *paths; ++paths) {
+        std::string path = *paths;
+#if defined(__APPLE__) && !defined(BRWSR_KRNL)
+        if (path.starts_with("~/")) {
+            const char* home = std::getenv("HOME");
+            if (!home || !*home) continue;
+            path.replace(0, 1, home);
+        }
+#endif
+        if (std::vector<uint8_t> bytes = read_file(path.c_str()); !bytes.empty()) {
+            index = face_for_style(path, bytes, style);
+            return bytes;
+        }
+    }
     return {};
 }
 
@@ -620,8 +671,9 @@ std::shared_ptr<const PreparedFont> system_font(int fam, int style) {
     auto& slot = g_sys_font_cache->slots[fam][style];
     if (!slot.attempted) {
         slot.attempted = true;
-        std::vector<uint8_t> bytes = read_sys_font(fam, style);
-        if (!bytes.empty()) slot.font = make_prepared(std::move(bytes));
+        uint32_t index = 0;
+        std::vector<uint8_t> bytes = read_sys_font(fam, style, index);
+        if (!bytes.empty()) slot.font = make_prepared(std::move(bytes), index);
     }
     return slot.font;
 }

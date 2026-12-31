@@ -217,6 +217,9 @@ const std::vector<SystemFont>& system_fonts() {
     if (const UINT len = GetWindowsDirectoryA(windir, MAX_PATH); len && len < MAX_PATH) dirs.push_back(std::string(windir, len) + "/Fonts");
 #elif defined(BRWSR_KRNL)
     dirs = {"/boot/fonts", "/usr/share/fonts"};
+#elif defined(__APPLE__)
+    dirs = {"/System/Library/Fonts", "/Library/Fonts"};
+    if (const char* home = std::getenv("HOME"); home && *home) dirs.push_back(std::string(home) + "/Library/Fonts");
 #else
     const auto env = [](const char* name) { const char* v = std::getenv(name); return std::string(v ? v : ""); };
     std::string conf;
