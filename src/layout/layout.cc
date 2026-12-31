@@ -1130,8 +1130,9 @@ struct LayoutCtx {
         return fonts.metrics(st.font_family, st.font_size, st.font_weight, st.font_italic, st.font_families.get());
     }
 
+    // letter-spacing follows each character, also spaces and the last one
     float space_width(const ComputedStyle& st) const {
-        return st.font_size > 0.0f ? get_font_snap(st.font_family, st.font_size, st.font_weight, st.font_italic, st.font_families.get()).space_w : 0.0f;
+        return st.letter_spacing + (st.font_size > 0.0f ? get_font_snap(st.font_family, st.font_size, st.font_weight, st.font_italic, st.font_families.get()).space_w : 0.0f);
     }
     float line_height_of(const ComputedStyle& st) const { return used_line_height(st, fonts); }
 
@@ -1368,10 +1369,7 @@ struct LayoutCtx {
 
     float measure_text_spaced(std::string_view text, const ComputedStyle& st) const {
         float w = measure_text_fast(text, st.font_family, st.font_size, st.font_weight, st.font_italic, st.font_families.get());
-        if (st.letter_spacing != 0.0f) {
-            size_t ncp = utf8_codepoint_count(text);
-            if (ncp > 1) w = std::max(0.0f, w + st.letter_spacing * static_cast<float>(ncp - 1));
-        }
+        if (st.letter_spacing != 0.0f) w = std::max(0.0f, w + st.letter_spacing * static_cast<float>(utf8_codepoint_count(text)));
         return w;
     }
 
@@ -1442,7 +1440,7 @@ struct LayoutCtx {
             bool brk = false;
             const size_t end = next_token(text, i, st, brk, breaks);
             const std::string_view tok = text.substr(i, end - i);
-            w += (tok == " " ? space_w : measure_text_spaced(tok, st)) + (i ? st.letter_spacing : 0.0f);
+            w += tok == " " ? space_w : measure_text_spaced(tok, st);
             i = end;
         }
         return w;
@@ -1492,8 +1490,7 @@ struct LayoutCtx {
 
     float measure_run(std::string_view text, const InlineRun& run) const {
         float w = fonts.measure_text(text, run.font_family, run.font_size, run.font_weight, run.font_italic, run.font_families.get());
-        const size_t n = run.letter_spacing != 0.0f ? utf8_codepoint_count(text) : 0;
-        return n > 1 ? w + run.letter_spacing * static_cast<float>(n - 1) : w;
+        return run.letter_spacing != 0.0f ? w + run.letter_spacing * static_cast<float>(utf8_codepoint_count(text)) : w;
     }
 
     // Cuts a line that is too wide, or any line with `always`, and ends it with an ellipsis
@@ -1621,8 +1618,8 @@ struct LayoutCtx {
                 LineItem& prev = lines.back().items.back();
                 if (prev.is_text() && prev.piece->style == p.style && prev.piece->shift == p.shift && prev.piece->valign == p.valign && prev.piece->opacity == p.opacity) {
                     prev.run.text.append(word);
-                    prev.w += w + st.letter_spacing;
-                    cur_x += w + st.letter_spacing;
+                    prev.w += w;
+                    cur_x += w;
                     return;
                 }
             }
@@ -1651,7 +1648,7 @@ struct LayoutCtx {
             const auto last = std::find_if(items.rbegin(), items.rend(), [](const LineItem& it) { return it.is_content(); });
             if (last != items.rend() && last->is_text() && soft_hyphen(last->run.text)) {
                 last->run.text += '-';
-                last->w += measure_text_spaced("-", *last->piece->style) + last->run.letter_spacing;
+                last->w += measure_text_spaced("-", *last->piece->style);
             }
             flush_line();
         };
@@ -1712,15 +1709,9 @@ struct LayoutCtx {
             // Tokens up to the next break opportunity stay together
             size_t end = ti;
             float unit_w = 0.0f, fit_w = 0.0f; // spaces at the end hang
-            const LineItem* const before = lines.back().items.empty() ? nullptr : &lines.back().items.back();
-            const InlinePiece* last_text = before && before->is_text() ? before->piece : nullptr;
             do {
                 const Tok& t = toks[end];
                 unit_w += t.w;
-                if (t.piece->kind == Kind::Text) {
-                    if (last_text && last_text->style == t.piece->style) unit_w += t.piece->style->letter_spacing;
-                    last_text = t.piece;
-                }
                 if (!t.space && t.w != 0.0f) fit_w = unit_w;
                 ++end;
             } while (end < toks.size() && !toks[end].break_before);
@@ -1800,7 +1791,7 @@ struct LayoutCtx {
                 if (it.kind == Kind::Box) break;
                 if (!it.is_text()) continue;
                 if (it.run.text.back() == ' ' && collapses_spaces(*it.piece->style)) {
-                    it.w = std::max(0.0f, it.w - it.space_w - (it.run.text.size() > 1 ? it.run.letter_spacing : 0.0f));
+                    it.w = std::max(0.0f, it.w - it.space_w);
                     it.run.text.pop_back();
                     if (it.run.text.empty()) bl.items.erase(bl.items.begin() + static_cast<std::ptrdiff_t>(i));
                 }

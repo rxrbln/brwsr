@@ -3107,6 +3107,20 @@ void test_floats_in_inline_elements() {
     }
 }
 
+// CSS Text 8.2: letter-spacing follows each character, and a label fits into a box of its own width
+void test_letter_spacing() {
+    Browser b(1280, 800, true);
+    b.load_html(R"_(<!doctype html><style>span{letter-spacing:5px}</style><span id=a>ii</span><br><i id=a0>ii</i><br><b id=l>a b</b><br><b id=l5 style="letter-spacing:5px">a b</b><p id=p></p>)_", Url::parse("https://spacing.test/"));
+    b.update();
+    std::string out, err;
+    b.js_engine().eval(R"_(const p = document.getElementById('p'), w = i => document.getElementById(i).getBoundingClientRect().width, near = (a, b) => Math.abs(a - b) < 0.02;
+        for (const f of ['sans-serif', 'serif', 'monospace']) for (const ls of ['-0.32px', '0.5px', '-0.02em', '.017em']) for (let s = 10; s < 22; s += 1.5) {
+            const d = document.createElement('div'); d.style.cssText = `display:inline-flex;font:${s}px/20px ${f};letter-spacing:${ls}`; d.innerHTML = '<span>\n Go on now\n </span>'; p.append(d); }
+        [near(w('a') - w('a0'), 10), near(w('l5') - w('l'), 15), [...p.children].filter(d => d.getBoundingClientRect().height > 30).length].join())_", &out, &err);
+    CHECK(out == "true,true,0");
+    if (out != "true,true,0") std::fprintf(stderr, "letter_spacing: %s %s\n", out.c_str(), err.c_str());
+}
+
 // HTML 6.6.7: the first element with a box gets the focus and is shown, but not if the address points into the page
 void test_autofocus() {
     const char* page = "<!DOCTYPE html><style>body{margin:0}p{height:1000px;margin:0}</style><input id=a autofocus style='display:none'><p id=t></p><input id=b autofocus><input id=c autofocus>"
@@ -3313,6 +3327,7 @@ void run_css_tests() {
     test_scroll_events();
     test_scroll_styles();
     test_autofocus();
+    test_letter_spacing();
     test_floats_in_inline_elements();
     test_offsets();
 }
