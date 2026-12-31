@@ -18,6 +18,12 @@ ifeq ($(HOST_OS),Darwin)
 # macOS composites with Metal; its OpenGL is deprecated and runs on top of Metal
 USE_GL       ?= 0
 USE_METAL    ?= 1
+# The window, input and audio are native AppKit, Core Animation and Audio Unit code
+USE_COCOA    ?= 1
+endif
+USE_COCOA    ?= 0
+ifeq ($(USE_COCOA),1)
+USE_SDL2     ?= 0
 endif
 USE_SDL2     ?= 1
 USE_GL       ?= 1
@@ -138,8 +144,15 @@ ifeq ($(USE_RIVR_JS),1)
 	HOST_LDFLAGS += -ldl
 endif
 
+ifeq ($(USE_COCOA),1)
+	PLATFORM_OBJ := $(BUILD)/host/src/platform/platform_macos.o $(BUILD)/host/src/platform/macos_input.o
+	HOST_LDFLAGS += -framework AppKit -framework QuartzCore -framework IOSurface -framework Accelerate -framework AudioToolbox
+else
+	PLATFORM_OBJ := $(BUILD)/host/src/platform/platform_linux.o
+endif
+
 CORE_OBJ := $(CORE_SRC:%.cc=$(BUILD)/host/%.o)
-HOST_OBJ := $(BUILD)/host/src/platform/crash_report.o $(CORE_OBJ) $(METAL_OBJ) $(BUILD)/host/src/browser/async_host.o $(BUILD)/host/src/js/js_engine.o $(BUILD)/host/src/js/origin_file.o $(BUILD)/host/src/js/web_storage.o $(BUILD)/host/src/media/jit_dsp.o $(BUILD)/host/src/platform/platform_linux.o
+HOST_OBJ := $(BUILD)/host/src/platform/crash_report.o $(CORE_OBJ) $(METAL_OBJ) $(BUILD)/host/src/browser/async_host.o $(BUILD)/host/src/js/js_engine.o $(BUILD)/host/src/js/origin_file.o $(BUILD)/host/src/js/web_storage.o $(BUILD)/host/src/media/jit_dsp.o $(PLATFORM_OBJ)
 MAIN_OBJ := $(BUILD)/host/src/main.o
 TEST_OBJ := $(patsubst %.cc,$(BUILD)/host/%.o,$(sort $(wildcard tests/test_*.cc)))
 ifeq ($(USE_RIVR_JS),1)
