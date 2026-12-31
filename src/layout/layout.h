@@ -19,7 +19,8 @@ namespace brwsr {
 struct InlineRun {
     const Node* node = nullptr;
     std::string text;
-    Rect        rect;
+    Rect        rect;            // as high as the line height
+    float       text_h = 0.0f;   // of the font, in the middle of it; 0 = all
     Color       color;
     Color       background;
     CornerRadii border_radii{};

@@ -1627,8 +1627,10 @@ struct LayoutCtx {
             it.space_w = space_w;
             text_extent(st, it.above, it.below);
             InlineRun& run = it.run;
+            const FontMetrics m = metrics_of(st);
             run.node = p.node;
             run.text.assign(word);
+            run.text_h = std::round(m.ascent) + std::round(m.descent);
             run.color = st.color;
             run.opacity = p.opacity;
             run.font_size = st.font_size;
@@ -6616,7 +6618,12 @@ bool LayoutBox::node_rect(const Node* target, Rect& out) const {
     while (!todo.empty()) {
         const LayoutBox* b = todo.back();
         todo.pop_back();
-        if (!own) for (const InlineRun& run : b->inline_runs) if (inside(run.node)) add(run.rect);
+        if (!own) for (const InlineRun& run : b->inline_runs) {
+            if (!inside(run.node)) continue;
+            Rect r = run.rect;
+            if (run.text_h > 0.0f) r = {r.x, r.y + std::floor((r.h - run.text_h) * 0.5f), r.w, run.text_h};
+            add(r);
+        }
         for (const auto& ch : b->children) {
             if (own ? ch->inline_fragment && ch->node == target : ch->node != block->node && inside(ch->node)) add(ch->border_box);
             else if (ch->inline_fragment || ch->node == block->node) todo.push_back(ch.get());

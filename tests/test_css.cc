@@ -3121,6 +3121,18 @@ void test_letter_spacing() {
     if (out != "true,true,0") std::fprintf(stderr, "letter_spacing: %s %s\n", out.c_str(), err.c_str());
 }
 
+// The box of an inline element is as high as its font, whatever the line height is
+void test_inline_rects() {
+    Browser b(1280, 800, true);
+    b.load_html(R"_(<!doctype html><style>body{margin:0;font:16px/20px sans-serif}</style><span id=a>ii</span><br><span id=b style="line-height:40px">ii</span><div style="line-height:normal"><span id=c>ii</span></div>
+        <div style="line-height:0"><span id=d>ii</span></div>)_", Url::parse("https://inline-rects.test/"));
+    b.update();
+    Rect r[4];
+    for (size_t i = 0; i < 4; ++i) CHECK(b.layout_root()->node_rect(b.document()->get_element_by_id(std::string(1, static_cast<char>('a' + i))), r[i]));
+    CHECK(r[0].h == r[2].h && r[1].h == r[2].h && r[3].h == r[2].h && r[2].h > 16.0f && r[2].h < 24.0f);
+    CHECK(r[0].y == std::floor((20.0f - r[0].h) * 0.5f) && r[1].y == 20.0f + std::floor((40.0f - r[1].h) * 0.5f) && r[2].y == 60.0f);
+}
+
 // HTML 6.6.7: the first element with a box gets the focus and is shown, but not if the address points into the page
 void test_autofocus() {
     const char* page = "<!DOCTYPE html><style>body{margin:0}p{height:1000px;margin:0}</style><input id=a autofocus style='display:none'><p id=t></p><input id=b autofocus><input id=c autofocus>"
@@ -3327,6 +3339,7 @@ void run_css_tests() {
     test_scroll_events();
     test_scroll_styles();
     test_autofocus();
+    test_inline_rects();
     test_letter_spacing();
     test_floats_in_inline_elements();
     test_offsets();
