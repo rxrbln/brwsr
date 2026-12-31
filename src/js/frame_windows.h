@@ -413,11 +413,14 @@ void deliver_messages(DomBridge& b, double end_ms) {
         GcFrame gf{rt->gcTop, args, 2};
         rt->gcTop = &gf;
         args[1] = number_array(rt, m.ports);
+        const auto maker = b.port_contexts.find(port);
+        const ContextScope context(*rt, maker == b.port_contexts.end() ? rt->alsContext : maker->second);
         run_message_task(b, "__brwsr_port_message", args, 2);
         rt->gcTop = gf.prev;
     }
     if (b.detached) return;
     for (const uint32_t port : e.hub.take_ended(realm)) {
+        b.port_contexts.erase(port);
         JSVal arg = fromNum(port);
         run_message_task(b, "__brwsr_port_ended", &arg, 1);
     }

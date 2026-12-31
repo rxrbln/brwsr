@@ -1450,7 +1450,7 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
     auto admit_page_fetch = [this](const JsHttpRequest& req, HttpRequest& out) -> bool {
         if (!_initial_load_done && initial_load_elapsed_ms() >= kInitialLoadTotalBudgetMs) return false;
         const Url& client = client_url(req.client_document);
-        const bool blob = req.destination == "worker" && ascii_istarts_with(req.url, "blob:");
+        const bool blob = !req.destination.empty() && ascii_istarts_with(req.url, "blob:");
         Url u = req.worker ? Url::parse(req.url) : Url::resolve(this->base_url(), trim_view(req.url));
         if (blob) { // no address of the network, Url does not know it
             u = Url{};
@@ -1466,7 +1466,7 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
             log_console("[security] Blocked request of " + (u.valid ? u.str() : req.url) + ": " + refused);
             return false;
         }
-        const bool worker = req.destination == "worker", script = req.destination == "script" || req.destination == "importscripts";
+        const bool worker = req.destination == "worker", module = req.destination == "module", script = module || req.destination == "script" || req.destination == "importscripts";
         const RedirectCsp policy = redirect_csp(csp, worker ? RequestDestination::Worker : script ? RequestDestination::Script : RequestDestination::Empty, req.nonce, false);
         const std::string address = blob ? req.url : u.str();
         if (!csp.allows(policy.directive, address, req.nonce, false)) {
@@ -1474,7 +1474,7 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
             return false;
         }
         if (script || worker) {
-            out = page_request(u, worker ? RequestDestination::Worker : RequestDestination::Script, worker ? RequestMode::SameOrigin : RequestMode::NoCors,
+            out = page_request(u, worker ? RequestDestination::Worker : RequestDestination::Script, worker ? RequestMode::SameOrigin : module ? RequestMode::Cors : RequestMode::NoCors,
                                client, client_referrer_policy(req.client_document));
             if (worker) out.policy.credentials = CredentialsMode::SameOrigin;
             if (req.worker) apply_worker_client(*req.worker, out.policy);
@@ -1537,7 +1537,7 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
         HttpRequest hreq;
         if (!admit_page_fetch(req, hreq)) return false;
         if (!req.destination.empty()) {
-            if (req.destination == "worker" && hreq.url.scheme == "blob") return true; // the engine has the text itself
+            if (hreq.url.scheme == "blob") return true; // the engine has the text itself
             auto res = _http.fetch_shared(hreq);
             trace_fetch(hreq, *res);
             if (!res->ok()) return false;

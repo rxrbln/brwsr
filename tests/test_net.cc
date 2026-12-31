@@ -1862,7 +1862,6 @@ setTimeout(() => fetch("PAGE/NAME-late").catch(() => {}).then(() => console.log(
     CHECK(about("/same-frame") == page_url + " cross-site (none)");
     for (const char* path : {"/cross-page", "/cross-late"}) CHECK(about(path) == frame_url + " cross-site (none)");
     CHECK(about("/cross-frame") == "(none) same-origin (none)");
-    // Frames in the markup of a frame are not loaded yet; once they are, their requests belong in this test
     // Frames in the markup of these frames
     for (int i = 0; i < 2000 && srv.requests("GET /deep ").size() < 4; ++i) {
         b.tick_frame();
@@ -2751,12 +2750,12 @@ void test_worker_waits() {
         if (is("/long.js")) return http_ok("var late = 'late';", js);
         if (is("/w.js")) return http_ok("onmessage = e => { postMessage(e.data); }; fetch('/slow').then(r => r.text()).then(t => { postMessage('slow ' + t); fetch('/slow/2').then(() => postMessage('second')); });", js);
         if (is("/import.js")) return http_ok("importScripts('/long.js'); postMessage(late);", js);
-        if (is("/frame ")) return html("<script>const w = new Worker('/w.js'); w.onmessage = e => parent.console.log('frame ' + e.data); w.postMessage('up');</script>");
+        if (is("/frame ")) return html("<script>const w = new Worker('/w.js'); w.onmessage = e => { parent.console.log('frame ' + e.data); parent.heard(); }; w.postMessage('up');</script>");
         if (is("/page "))
             return html("<iframe id=f src='/frame'></iframe><script>const w = new Worker('/w.js'), gone = new Worker('/w.js');"
-                        "const log = (n, x) => x.onmessage = e => { console.log(n + ' ' + e.data); if (e.data === 'second') log('i', new Worker('/import.js')); if (n === 'i') console.log('finished'); }; log('w', w); log('gone', gone);"
-                        "w.postMessage('hello'); gone.postMessage('hello'); setTimeout(() => { console.log('page'); gone.terminate(); }, 0);"
-                        "f.onload = () => { f.remove(); console.log('removed'); };</script>");
+                        "const log = (n, x) => x.onmessage = e => { console.log(n + ' ' + e.data); if (e.data === 'second') log('i', new Worker('/import.js')); if (n === 'i') console.log('finished'); }; log('w', w); gone.onmessage = e => { console.log('gone ' + e.data); gone.terminate(); };"
+                        "w.postMessage('hello'); gone.postMessage('hello'); setTimeout(() => { console.log('page'); }, 0);"
+                        "var heard = () => { f.remove(); console.log('removed'); };</script>");
         return http_ok("x");
     });
     Browser b(800, 600, false);

@@ -167,7 +167,6 @@ struct FetchWaiter { // a request of the transport that is not finished
     std::string fail_key;
     double      start_ms = 0.0;
     bool        keepalive = false;
-    uint32_t    worker = 0; // number of the Worker that asked, it keeps the callbacks itself
 };
 // A live HTMLCollection or NodeList. Scripts read its array directly, so the engine updates it with every change of
 // the tree. The registry does not keep the array alive.
@@ -231,6 +230,19 @@ struct PointerCapture {
     NodeRef pending, current;
 };
 using PointerCaptures = std::unordered_map<int64_t, PointerCapture>;
+
+// What makes a runtime that of a Worker (worker_scope.h)
+struct WorkerScope {
+    std::string url, code, name; // of its script
+    bool module = false;
+    uint32_t document = 0;        // that made it
+    uint32_t client_document = 0; // whose origin and policy it has
+    JsWorkerClient client;
+    uint32_t port = 0, owner_port = 0;
+    bool started = false, closing = false;
+    std::unique_ptr<Document> doc;
+    std::function<bool(std::string_view, std::string&)> load_module;
+};
 
 struct DomBridge {
     Document*   doc = nullptr;
@@ -508,21 +520,8 @@ struct DomBridge {
     double   audio_last_step_ms = 0.0;
     std::vector<float> audio_step_scratch;
     MseRegistry mse;
-    struct WorkerState {
-        std::unique_ptr<JSRuntime> rt;
-        std::vector<std::string> outbox;
-        DomBridge* owner = nullptr;
-        uint32_t id = 0;
-        std::string url;              // of its script
-        uint32_t document = 0;        // that made it
-        uint32_t client_document = 0; // whose origin and policy it has
-        JSVal context = JS_UNDEF;     // of `document`, for its messages
-        JSVal settle = JS_UNDEF;      // function of the Worker that takes the answers of its requests
-        JsWorkerClient client;
-        bool terminated = false;
-    };
-    std::unordered_map<uint32_t, std::unique_ptr<WorkerState>> workers;
-    uint32_t next_worker_id = 1;
+    std::unique_ptr<WorkerScope> worker; // null for documents
+    std::unordered_map<uint32_t, JSVal> port_contexts; // alsContext of the frame that made a Worker, by its port
     double layout_grace_deadline_ms = 0.0;
     double layout_grace_used_ms = 0.0;
 #ifndef RIVR_JS_WASM
@@ -544,20 +543,11 @@ struct DomBridge {
     ImportMap import_map;
 };
 
-static std::unordered_map<JSRuntime*, DomBridge::WorkerState*>& worker_rt_map() {
-    static std::unordered_map<JSRuntime*, DomBridge::WorkerState*> m;
-    return m;
-}
-
 struct RuntimeState {
     std::unique_ptr<JSRuntime> rt;
     DomBridge bridge;
 
     ~RuntimeState() {
-        for (auto& kv : bridge.workers) {
-            if (kv.second && kv.second->rt) worker_rt_map().erase(kv.second->rt.get());
-        }
-        bridge.workers.clear();
         if (rt) {
             rt->hostMarkRoots = nullptr;
             rt->hostMarkStep = nullptr;
@@ -595,6 +585,8 @@ struct EngineState {
     std::unordered_map<uint32_t, FrameWindow> windows; // by number, which is never used twice
     std::unordered_map<uint32_t, uint32_t> window_number; // by the node id of the iframe element, while that is in a page
     uint32_t last_window = 0;
+    std::function<uint32_t(DomBridge& maker, std::unique_ptr<WorkerScope>)> start_worker; // number of the maker's port, 0 = failed
+    std::function<void(DomBridge& maker, uint32_t port)> end_worker;
     std::unordered_map<uint32_t, uint32_t> window_of;  // by the root node id of the document
 
     DomBridge* bridge_of(uint32_t document) const {
@@ -3785,8 +3777,18 @@ void publish_uncaught_error(JSRuntime& rt, DomBridge* br, JSVal err_val, const c
         }
     }
 
+    const bool handled = br->detached || isTruthy(rt.getObjProp(ev, br->pid_ev_defaultPrevented));
+    if (br->worker && !handled) { // goes on to the Worker object
+        JSVal args[4] = {roots[1], fromPtr(TAG_STR, rt.newString(source)), fromNum(0), fromNum(0)};
+        GcFrame gf_args{rt.gcTop, args, 4};
+        rt.gcTop = &gf_args;
+        const JSVal fn = get_hook(br, &rt, "__brwsr_worker_failed");
+        if (isTag(fn, TAG_FUNC)) rt.call(fn, rt.globalThisVal, args, 4);
+        rt.gcTop = gf_args.prev;
+    }
+
     // Record uncaught async/timer errors and report to stderr if not canceled by error listeners
-    if (!script_message && !br->detached && !isTruthy(rt.getObjProp(ev, rt.internProp("defaultPrevented")))) {
+    if (!br->worker && !script_message && !br->detached && !isTruthy(rt.getObjProp(ev, rt.internProp("defaultPrevented")))) {
         std::string stack_str;
         if (isTag(roots[0], TAG_OBJ)) {
             ErrFrame ef;
@@ -4042,6 +4044,7 @@ uint32_t responsible_document_id(const DomBridge* b, uint32_t id) {
 }
 
 uint32_t context_document_id(const JSRuntime* rt, const DomBridge* b) {
+    if (b->worker) return b->worker->client.opaque_origin ? ~0u : b->worker->client_document;
     if (rt->alsContext == JS_UNDEF) return b->root_document;
     if (!isNum(rt->alsContext)) return ~0u; // not one of ours: nobody's document, never the page
     return responsible_document_id(b, static_cast<uint32_t>(toNumber(rt->alsContext)));
@@ -4073,6 +4076,7 @@ static uint32_t blank_document_owner(const DomBridge* b, const Node* iframe) {
 
 // Empty for sandboxed and unknown documents: they share their origin with nobody
 static std::string document_url(const DomBridge* b, uint32_t id) {
+    if (b->worker && id == b->root_document) return b->worker->client.opaque_origin ? std::string() : document_url(b, b->worker->client_document);
     if (id && id == b->root_document && !(b->document_url && *b->document_url)) {
         const Sandbox& sandbox = b->doc->sandbox;
         return sandbox.active && !sandbox.allows("allow-same-origin") ? std::string() : b->url;
@@ -5597,7 +5601,12 @@ constexpr const char* kWebApiPrelude = R"JS(
       return w;
     }
   }
-  class HTMLCanvasElement extends HTMLElement {}
+  class HTMLCanvasElement extends HTMLElement {
+    toBlob(callback) { // always image/png, as the standard allows
+      if (typeof callback !== 'function') throw new TypeError("Failed to execute 'toBlob' on 'HTMLCanvasElement': parameter 1 is not of type 'Function'.");
+      _H.__brwsr_canvas_blob(this, this.width && this.height, callback);
+    }
+  }
   class HTMLMetaElement extends HTMLElement {}
   class HTMLHeadElement extends HTMLElement {}
   class HTMLBodyElement extends HTMLElement {}
@@ -9559,63 +9568,14 @@ constexpr const char* kWebApiPrelude = R"JS(
     subtle: _subtle
   };
 
-  // --- Dedicated Web Worker (isolated child JSRuntime) ---
+  _H.__brwsr_new_canvas = () => _rawCreateElement.call(_mainDoc, 'canvas');
+  _H.__brwsr_canvas_blob = (canvas, hasPixels, done) => {
+    const url = hasPixels ? _H.__brwsr_canvas_op(canvas, 'toDataURL') : null, text = typeof url === 'string' ? G.atob(url.slice(url.indexOf(',') + 1)) : '';
+    const bytes = Uint8Array.from(text, (c) => c.charCodeAt(0));
+    _sys.setTimeout(() => done(text ? new G.Blob([bytes], { type: 'image/png' }) : null), 0);
+  };
   _H.__brwsr_blob_urls = new Map();
   _H.__brwsr_blob_objs = new Map();
-  const _workers = new Map(); // those which run, by number
-  _H.__brwsr_worker_messages = (id, msgs) => { const w = _workers.get(id); if (w) w._deliver(msgs); };
-  class Worker extends G.EventTarget {
-    constructor(url, opts) {
-      super();
-      this.onmessage = null;
-      this.onerror = null;
-      this._id = 0;
-      let u;
-      try { u = new URL(String(url), G.location.href).href; } catch (_) { throw new G.DOMException("Failed to construct 'Worker': '" + url + "' is not a valid URL.", 'SyntaxError'); }
-      const res = _H.__brwsr_worker_create(u, _H.__brwsr_blob_urls.get(u.split('#')[0]));
-      if (res && res.id > 0) {
-        this._id = res.id;
-        _workers.set(this._id, this);
-        if (Array.isArray(res.messages) && res.messages.length > 0) _sys.queueMicrotask(() => this._deliver(res.messages));
-        return;
-      }
-      const errMsg = res && res.error ? String(res.error) : '';
-      _sys.queueMicrotask(() => {
-        const ev = typeof G.ErrorEvent === 'function'
-          ? new G.ErrorEvent('error', { message: errMsg || 'Worker script load failed', filename: u })
-          : new G.Event('error');
-        this.dispatchEvent(ev);
-        if (typeof this.onerror === 'function') this.onerror(ev);
-      });
-    }
-    _deliver(msgs) {
-      for (const data of msgs) {
-        if (!this._id) break;
-        const ev = new G.Event('message');
-        ev.data = data;
-        this.dispatchEvent(ev);
-        if (typeof this.onmessage === 'function') this.onmessage(ev);
-      }
-    }
-    postMessage(msg, transferOrOpts) {
-      if (!this._id || typeof _H.__brwsr_worker_post !== 'function') return;
-      let transfer = undefined;
-      if (Array.isArray(transferOrOpts)) transfer = transferOrOpts;
-      else if (transferOrOpts && Array.isArray(transferOrOpts.transfer)) transfer = transferOrOpts.transfer;
-      const out = _H.__brwsr_worker_post(this._id, msg, transfer);
-      if (Array.isArray(out) && out.length > 0) {
-        _sys.queueMicrotask(() => this._deliver(out));
-      }
-    }
-    terminate() {
-      if (this._id && typeof _H.__brwsr_worker_terminate === 'function') {
-        _H.__brwsr_worker_terminate(this._id);
-      }
-      _workers.delete(this._id);
-      this._id = 0;
-    }
-  }
-  G.Worker = Worker;
 )JS"
 #ifndef RIVR_JS_WASM
 R"JS(
@@ -9905,7 +9865,7 @@ R"JS(
   }
   // [PutForwards=href]: assigning an address opens it
   const _locationAccessor = { get() { return locationObj; }, set(v) { locationObj.href = v; }, enumerable: true, configurable: false };
-  Object.defineProperty(G, 'location', _locationAccessor);
+  Object.defineProperty(G, 'location', { ..._locationAccessor, configurable: !!_H.__brwsr_worker_port }); // a Worker gets its own
   {
     const own = _H.__brwsr_origin_key(); // not that of the address: a sandboxed frame has none
     G.origin = own.startsWith('http') ? own : 'null';
@@ -10751,6 +10711,7 @@ R"JS(
   G.isSecureContext = locationObj.protocol === 'https:';
 )JS"
 #include "frame_windows.js.h"
+#include "worker_scope.js.h"
 #include "iframe_element.js.h"
 R"JS(
   G.scroll = function scroll(x, y) { _H.__brwsr_scroll_call(G.document, arguments, false); };
@@ -12614,25 +12575,21 @@ R"JS(
     };
   }
 
+  // What blob: and data: addresses stand for, null if nothing; undefined for all others
+  function _localResource(url) {
+    if (/^data:/i.test(url)) return _decodeDataUrl(url) || null;
+    if (!/^blob:/i.test(url)) return undefined;
+    const b = _H.__brwsr_blob_objs.get(url.split('#')[0]), [buffer, type] = b ? [_H.__brwsr_crypto_copy_ab(b._u8), b.type] : _H.__brwsr_blob_elsewhere(url) || [null, ''];
+    return buffer && { status: 200, statusText: 'OK', url, headers: type ? [['content-type', type]] : [], body: _bytesToUtf8(new Uint8Array(buffer)), bodyBuffer: buffer };
+  }
   G.fetch = _sys.fetch = function(input, init) {
     let req;
     try { req = new Request(input, init); } catch (e) { return Promise.reject(e); }
     const url = req._url, signal = req._signal;
     const aborted = () => signal.reason || new G.DOMException('The operation was aborted.', 'AbortError');
     if (signal.aborted) return Promise.reject(aborted());
-    const found = (b, text, type) => Promise.resolve(_netResponse({
-      status: 200, statusText: 'OK', url, headers: type ? [['content-type', type]] : [], body: text,
-      bodyBuffer: b ? _H.__brwsr_crypto_copy_ab(b._u8) : null
-    }));
-    if (_H.__brwsr_blob_objs && _H.__brwsr_blob_objs.has(url)) {
-      const b = _H.__brwsr_blob_objs.get(url);
-      return found(b, null, b.type);
-    }
-    if (_H.__brwsr_blob_urls && _H.__brwsr_blob_urls.has(url)) return found(null, _H.__brwsr_blob_urls.get(url), '');
-    if (/^data:/i.test(url)) {
-      const d = _decodeDataUrl(url);
-      return d ? Promise.resolve(_netResponse(d)) : Promise.reject(new TypeError('Failed to fetch'));
-    }
+    const local = _localResource(url);
+    if (local !== undefined) return local ? Promise.resolve(_netResponse(local)) : Promise.reject(new TypeError('Failed to fetch'));
     return new Promise((resolve, reject) => {
       const hdrs = req._headers._list().map(([k, v]) => [req._headers._as.get(k), v]);
       let cancel = null, over = false;
@@ -12845,18 +12802,7 @@ R"JS(
       const id = ++x.id, stale = () => x.id !== id;
       x.uploading = data.length;
       x.sent = true;
-      const local = () => {
-        if (_H.__brwsr_blob_objs && _H.__brwsr_blob_objs.has(url)) {
-          const b = _H.__brwsr_blob_objs.get(url);
-          const bodyBuffer = (typeof _H.__brwsr_crypto_copy_ab === 'function') ? _H.__brwsr_crypto_copy_ab(b._u8) : b._ab;
-          return { status: 200, statusText: 'OK', url, headers: [['content-type', b.type || 'application/octet-stream']], body: b._text || '', bodyBuffer };
-        }
-        if (_H.__brwsr_blob_urls && _H.__brwsr_blob_urls.has(url)) {
-          const body = _H.__brwsr_blob_urls.get(url);
-          return { status: 200, statusText: 'OK', url, headers: [], body, bodyBuffer: (typeof _H.__brwsr_crypto_copy_ab === 'function') ? _H.__brwsr_crypto_copy_ab(body) : null };
-        }
-        return /^data:/i.test(url) ? _decodeDataUrl(url) : undefined;
-      };
+      const local = () => _localResource(url);
       const finish = (r) => {
         if (stale()) return;
         x.cancel = null;
@@ -14078,6 +14024,7 @@ R"JS(
     const regLazy = (chunkId, names) => {
       const hasOwn = Object.prototype.hasOwnProperty;
       const materialize = () => {
+        const known = _workerNames && new Set([...Object.getOwnPropertyNames(G), ...Object.getOwnPropertyNames(wp)]);
         for (let j = 0; j < names.length; j++) {
           const k = names[j];
           if (hasOwn.call(wp, k)) delete wp[k];
@@ -14085,6 +14032,7 @@ R"JS(
         }
         if (typeof _H.__brwsr_load_lazy === 'function') _H.__brwsr_load_lazy(chunkId);
         for (const k of names) if (typeof G[k] === 'function') _H.__brwsr_interface(G[k].prototype);
+        _trimWorkerScope(known);
       };
       for (let i = 0; i < names.length; i++) {
         const nm = names[i];
@@ -14145,7 +14093,7 @@ R"JS(
         return _mainDoc;
       },
       enumerable: true,
-      configurable: false
+      configurable: !!_H.__brwsr_worker_port
     });
   }
   // WebIDL 3.7.6: the interface prototype object names its interface. Lazy globals stay unread
@@ -14167,6 +14115,7 @@ R"JS(
   }
   for (const [o, name] of [[G, 'Window'], [G.document, 'HTMLDocument'], [G.navigator, 'Navigator'], [G.location, 'Location'], [G.history, 'History'], [G.screen, 'Screen'], [G.performance, 'Performance'], [G.crypto, 'Crypto']])
     if (o && o[Symbol.toStringTag] !== name) Object.defineProperty(o, Symbol.toStringTag, { value: name, configurable: true });
+  if (_H.__brwsr_worker_port) _enterWorkerScope();
 
 })(globalThis, this);
 )JS";
@@ -14592,8 +14541,7 @@ constexpr const char* kLazyCanvas2D = R"JS(
     constructor(w, h) {
       super();
       const cw = Math.max(0, w | 0), ch = Math.max(0, h | 0);
-      this.__brwsr_node = (G.document && typeof G.document.createElement === 'function')
-        ? G.document.createElement('canvas') : null;
+      this.__brwsr_node = _H.__brwsr_new_canvas();
       if (this.__brwsr_node) {
         this.__brwsr_node.setAttribute('width', String(cw));
         this.__brwsr_node.setAttribute('height', String(ch));
@@ -14642,7 +14590,10 @@ constexpr const char* kLazyCanvas2D = R"JS(
       }
       return null;
     }
-    convertToBlob() { return Promise.resolve(new G.Blob([], { type: 'image/png' })); }
+    convertToBlob() {
+      if (!this._w || !this._h) return Promise.reject(new G.DOMException('The canvas has no size', 'IndexSizeError'));
+      return new Promise((resolve) => _H.__brwsr_canvas_blob(this.__brwsr_node, true, resolve));
+    }
     transferToImageBitmap() {
       if (this.__brwsr_node && typeof _H.__brwsr_create_image_bitmap === 'function') {
         const res = _H.__brwsr_create_image_bitmap(this.__brwsr_node, false, 0, 0, 0, 0);
@@ -19137,6 +19088,8 @@ JSVal brwsr_esm_import_with_base(JSRuntime* rt, const std::string& base_override
     }
 }
 
+bool load_module_source(DomBridge* b, const std::string& url, std::string& src);
+
 JSVal brwsr_esm_import_with_base(JSRuntime* rt, const std::string& base_override, std::string_view spec, JSVal* out_eval_ret) {
     DomBridge* b = get_bridge(rt);
     std::string base_url = !base_override.empty() ? base_override
@@ -19161,9 +19114,7 @@ JSVal brwsr_esm_import_with_base(JSRuntime* rt, const std::string& base_override
     }
 
     std::string src;
-    if (b->module_load_count >= kMaxLoadedModules ||
-        !b->module_fetcher || !(*b->module_fetcher) ||
-        !(*b->module_fetcher)(resolved_url, src)) {
+    if (b->module_load_count >= kMaxLoadedModules || !load_module_source(b, resolved_url, src)) {
         rt->throwTypeError("Failed to fetch dynamically imported module: " + resolved_url);
     }
     ++b->module_load_count;
@@ -21070,29 +21021,6 @@ static JSVal get_or_create_iframe_doc_obj(DomBridge* br, JSRuntime* r, Node* n) 
     r_vol->gcTop = gf_base.prev;
 }
 
-[[gnu::noinline]] bool eval_worker_script_safe(JSRuntime* wrt, const std::string& full_src, std::string* out_err = nullptr) {
-    JSRuntime* volatile w_vol = wrt;
-    ScopedExecDeadline worker_deadline(*w_vol, 2000.0);
-    ErrFrame ef;
-    w_vol->pushErrFrame(ef);
-    if (setjmp(ef.env) == 0) {
-        Parser parser(full_src, w_vol);
-        Ast* prog = parser.parseProgram();
-        Compiler comp(*w_vol);
-        JSProto* p = comp.compileProgram(prog, false);
-        JSClosure* cl = w_vol->newClosure(p);
-        w_vol->runFunc(cl, w_vol->globalThisVal, nullptr, 0);
-        w_vol->drainMicrotasks();
-        w_vol->errTop = ef.prev;
-        if (w_vol->execTimedOut && out_err) *out_err = "Worker script execution timed out";
-        return !w_vol->execTimedOut;
-    } else {
-        w_vol->errTop = ef.prev;
-        if (out_err) describe_eval_error(*w_vol, {}, *out_err);
-        return false;
-    }
-}
-
 #ifndef RIVR_JS_WASM
 [[gnu::noinline]] bool wasm_call_host_fn(JSRuntime* r, JSClosure* cl, const WasmFuncType& ft,
                                          const std::vector<WasmVal>& wargs, std::vector<WasmVal>& wres,
@@ -21128,42 +21056,6 @@ static JSVal get_or_create_iframe_doc_obj(DomBridge* br, JSRuntime* r, Node* n) 
 }
 #endif
 
-[[gnu::noinline]] void deliver_worker_msg_safe(JSRuntime* wrt, JSVal fn, const std::string& payload) {
-    JSRuntime* volatile w_vol = wrt;
-    ScopedExecDeadline worker_deadline(*w_vol, 2000.0);
-    JSVal arg = JS_UNDEF;
-    if (!clone_read(*w_vol, payload, JS_UNDEF, arg)) return;
-    ErrFrame ef;
-    w_vol->pushErrFrame(ef);
-    if (setjmp(ef.env) == 0) {
-        GcFrame gf{w_vol->gcTop, &arg, 1};
-        w_vol->gcTop = &gf;
-        w_vol->runFunc(asPtr<JSClosure>(fn), w_vol->globalThisVal, &arg, 1);
-        w_vol->drainMicrotasks();
-        w_vol->gcTop = gf.prev;
-        w_vol->errTop = ef.prev;
-    } else {
-        w_vol->errTop = ef.prev;
-    }
-}
-
-JSVal unpack_worker_outbox(JSRuntime* r, const std::vector<std::string>& msgs) {
-    JSArray* arr = r->newArray(static_cast<u32>(msgs.size()));
-    JSVal root = fromPtr(TAG_ARR, arr);
-    GcFrame gf{r->gcTop, &root, 1};
-    r->gcTop = &gf;
-    for (size_t i = 0; i < msgs.size(); ++i) {
-        JSVal val = JS_UNDEF;
-        if (!clone_read(*r, msgs[i], JS_UNDEF, val)) val = JS_UNDEF;
-        arr->data[i] = val;
-        arr->flags |= arrValFlags(val);
-        JSRuntime::wbArrVal(arr, val);
-    }
-    arr->len = static_cast<u32>(msgs.size());
-    r->gcTop = gf.prev;
-    return root;
-}
-
 // Headers are byte strings for scripts: each byte is a character up to U+00FF
 std::string text_of_header(std::string_view bytes) {
     std::string out;
@@ -21184,8 +21076,9 @@ JsHttpRequest read_http_request(JSRuntime* r, const DomBridge* br, const JSVal* 
     JsHttpRequest req;
     req.method = r->toString(a[0]);
     req.url = r->toString(a[1]);
-    req.client_document = context_document_id(r, br);
-    req.document = running_document_id(r, br);
+    req.client_document = br->worker ? br->worker->client_document : context_document_id(r, br);
+    req.document = br->worker ? br->worker->document : running_document_id(r, br);
+    if (br->worker) req.worker = &br->worker->client;
     if (argc >= 3 && isTag(a[2], TAG_ARR)) {
         JSArray* ha = asPtr<JSArray>(a[2]);
         for (u32 i = 0; i < ha->len; ++i) {
@@ -21460,7 +21353,12 @@ void note_fetch_result(DomBridge* br, const std::string& key, bool ok) {
 }
 
 #include "frame_windows.h"
-#include "worker_requests.h"
+#include "worker_scope.h"
+
+bool load_module_source(DomBridge* b, const std::string& url, std::string& src) {
+    if (b->worker || ascii_istarts_with(url, "blob:")) return load_script_text(b, url, "module", src);
+    return b->module_fetcher && *b->module_fetcher && (*b->module_fetcher)(url, src);
+}
 
 // The <iframe> with the document of this root, nullptr for the page
 const Node* frame_of_document(const EngineState& e, uint32_t root_id) {
@@ -25654,333 +25552,7 @@ void init_dom_bindings(DomBridge* b) {
         return make_array_buffer(r, out.data(), out.size());
     }, "__brwsr_crypto_pbkdf2"));
 
-    // --- Dedicated Web Worker native hooks (isolated sandboxed child JSRuntime) ---
-    // (url, text of a blob: address)
-    set_hook(b, rt, "__brwsr_worker_create", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
-        auto* br = get_bridge(r);
-        if (!br || argc < 1) return JS_NULL;
-        const std::string url = r->toString(a[0]);
-        std::string code, blob;
-        const bool is_blob = argc > 1 && isTag(a[1], TAG_STR);
-        if (is_blob) blob = r->toString(a[1]);
-        auto ws = std::make_unique<DomBridge::WorkerState>();
-        ws->rt = std::make_unique<JSRuntime>();
-        ws->rt->jitEnabled = js_jit_enabled();
-        ws->owner = br;
-        ws->id = br->next_worker_id++;
-        if (!load_worker_script(r, br, url, is_blob ? &blob : nullptr, *ws, code)) return JS_NULL;
-        JSRuntime* wrt = ws->rt.get();
-        // Close Node.js RCE in Web Workers: disable host APIs & strip all Node globals
-        sandbox_js_runtime(wrt);
-        worker_rt_map()[wrt] = ws.get();
-
-        install_console(wrt);
-        install_timers(wrt);
-        wrt->globals[wrt->internGlobal("self")] = wrt->globalThisVal;
-        wrt->globals[wrt->internGlobal("__w_post")] = make_native_fn(wrt, [](JSRuntime* wr, JSVal, const JSVal* wa, u32 wac) -> JSVal {
-            auto it = worker_rt_map().find(wr);
-            if (it == worker_rt_map().end() || !it->second || wac < 1) return JS_UNDEF;
-            JSVal xfer = (wac >= 2 && isTag(wa[1], TAG_ARR)) ? wa[1] : JS_UNDEF;
-            if (xfer != JS_UNDEF) check_transfer(wr, xfer);
-            std::string bytes;
-            bool ok = clone_write(*wr, wa[0], JS_UNDEF, bytes);
-            if (!ok) {
-                bytes.clear();
-                bytes.shrink_to_fit();
-                wr->throwVal(wr->thrownVal);
-            }
-            if (xfer != JS_UNDEF) detach_transferred(wr, xfer);
-            it->second->outbox.push_back(std::move(bytes));
-            return JS_UNDEF;
-        }, "__w_post");
-
-        install_worker_requests(wrt);
-
-        wrt->globals[wrt->internGlobal("__w_crypto_random")] = make_native_fn(wrt, [](JSRuntime*, JSVal, const JSVal* wa, u32 wac) -> JSVal {
-            if (wac >= 1 && isTag(wa[0], TAG_TYPED)) {
-                uint8_t* p = nullptr; size_t n = 0;
-                if (ta_valid_bytes(asPtr<JSTypedArray>(wa[0]), p, n)) {
-                    if (n > 65536u) n = 65536u;
-                    webcrypto_random(p, n);
-                }
-            }
-            return JS_UNDEF;
-        }, "__w_crypto_random");
-
-        wrt->globals[wrt->internGlobal("__w_crypto_uuid")] = make_native_fn(wrt, [](JSRuntime* wr, JSVal, const JSVal*, u32) -> JSVal {
-            return fromPtr(TAG_STR, wr->newString(webcrypto_random_uuid()));
-        }, "__w_crypto_uuid");
-
-        wrt->globals[wrt->internGlobal("__w_crypto_digest")] = make_native_fn(wrt, [](JSRuntime* wr, JSVal, const JSVal* wa, u32 wac) -> JSVal {
-            if (wac < 2) return JS_NULL;
-            std::string alg = wr->toString(wa[0]);
-            std::vector<uint8_t> in, out;
-            if (!extract_bytes_val(wr, wa[1], in) || !webcrypto_digest(alg, in.data(), in.size(), out)) return JS_NULL;
-            return make_array_buffer(wr, out.data(), out.size());
-        }, "__w_crypto_digest");
-
-        wrt->globals[wrt->internGlobal("__w_crypto_aes_gcm")] = make_native_fn(wrt, [](JSRuntime* wr, JSVal, const JSVal* wa, u32 wac) -> JSVal {
-            if (wac < 5) return JS_NULL;
-            bool enc = isTruthy(wa[0]);
-            std::vector<uint8_t> key, iv, aad, data, out;
-            if (!extract_bytes_val(wr, wa[1], key) || !extract_bytes_val(wr, wa[2], iv) || !extract_bytes_val(wr, wa[4], data)) return JS_NULL;
-            if (wa[3] != JS_NULL && wa[3] != JS_UNDEF) extract_bytes_val(wr, wa[3], aad);
-            bool ok = enc
-                ? webcrypto_aes_gcm_encrypt(key.data(), key.size(), iv.data(), iv.size(), aad.data(), aad.size(), data.data(), data.size(), out)
-                : webcrypto_aes_gcm_decrypt(key.data(), key.size(), iv.data(), iv.size(), aad.data(), aad.size(), data.data(), data.size(), out);
-            return ok ? make_array_buffer(wr, out.data(), out.size()) : JS_NULL;
-        }, "__w_crypto_aes_gcm");
-
-        wrt->globals[wrt->internGlobal("__w_crypto_aes_ctr")] = make_native_fn(wrt, [](JSRuntime* wr, JSVal, const JSVal* wa, u32 wac) -> JSVal {
-            if (wac < 4) return JS_NULL;
-            std::vector<uint8_t> key, ctr, data, out;
-            if (!extract_bytes_val(wr, wa[0], key) || !extract_bytes_val(wr, wa[1], ctr) || ctr.size() != 16 || !extract_bytes_val(wr, wa[3], data)) return JS_NULL;
-            size_t bits = static_cast<size_t>(std::clamp(static_cast<int>(toNumber(wa[2])), 1, 128));
-            return webcrypto_aes_ctr_crypt(key.data(), key.size(), ctr.data(), bits, data.data(), data.size(), out)
-                ? make_array_buffer(wr, out.data(), out.size()) : JS_NULL;
-        }, "__w_crypto_aes_ctr");
-
-        wrt->globals[wrt->internGlobal("__w_crypto_hmac_sign")] = make_native_fn(wrt, [](JSRuntime* wr, JSVal, const JSVal* wa, u32 wac) -> JSVal {
-            if (wac < 3) return JS_NULL;
-            std::string hash = wr->toString(wa[0]);
-            std::vector<uint8_t> key, data, out;
-            if (!extract_bytes_val(wr, wa[1], key) || !extract_bytes_val(wr, wa[2], data)) return JS_NULL;
-            return webcrypto_hmac_sign(hash, key.data(), key.size(), data.data(), data.size(), out)
-                ? make_array_buffer(wr, out.data(), out.size()) : JS_NULL;
-        }, "__w_crypto_hmac_sign");
-
-        wrt->globals[wrt->internGlobal("__w_crypto_pbkdf2")] = make_native_fn(wrt, [](JSRuntime* wr, JSVal, const JSVal* wa, u32 wac) -> JSVal {
-            if (wac < 5) return JS_NULL;
-            std::string hash = wr->toString(wa[0]);
-            std::vector<uint8_t> pw, salt, out;
-            if (!extract_bytes_val(wr, wa[1], pw) || !extract_bytes_val(wr, wa[2], salt)) return JS_NULL;
-            uint32_t iters = static_cast<uint32_t>(std::max(1.0, toNumber(wa[3])));
-            size_t out_len = static_cast<size_t>(std::clamp(toNumber(wa[4]), 1.0, 4096.0));
-            return webcrypto_pbkdf2(hash, pw.data(), pw.size(), salt.data(), salt.size(), iters, out_len, out)
-                ? make_array_buffer(wr, out.data(), out.size()) : JS_NULL;
-        }, "__w_crypto_pbkdf2");
-
-        wrt->globals[wrt->internGlobal("__w_has_webgl2")] = make_native_fn(wrt, [](JSRuntime*, JSVal, const JSVal*, u32) -> JSVal {
-            return JS_TRUE;
-        }, "__w_has_webgl2");
-
-        wrt->globals[wrt->internGlobal("__w_ua")] = fromPtr(TAG_STR, wrt->newString(br->user_agent));
-        wrt->globals[wrt->internGlobal("__w_href")] = fromPtr(TAG_STR, wrt->newString(ws->url));
-        std::string prelude =
-            "(function(G){\n"
-            "  var _post = G.__w_post, _gl2 = G.__w_has_webgl2, _ua = G.__w_ua, _href = G.__w_href || 'about:blank';\n"
-            "  var _cRand = G.__w_crypto_random, _cUuid = G.__w_crypto_uuid, _cDig = G.__w_crypto_digest,\n"
-            "      _cGcm = G.__w_crypto_aes_gcm, _cCtr = G.__w_crypto_aes_ctr, _cHmac = G.__w_crypto_hmac_sign, _cPbk = G.__w_crypto_pbkdf2;\n"
-            "  delete G.__w_post; delete G.__w_has_webgl2; delete G.__w_ua; delete G.__w_href;\n"
-            "  delete G.__w_crypto_random; delete G.__w_crypto_uuid; delete G.__w_crypto_digest;\n"
-            "  delete G.__w_crypto_aes_gcm; delete G.__w_crypto_aes_ctr; delete G.__w_crypto_hmac_sign; delete G.__w_crypto_pbkdf2;\n"
-            "  G.self = G;\n"
-            "  G.postMessage = function(v, x){\n"
-            "    var t = Array.isArray(x) ? x : (x && Array.isArray(x.transfer) ? x.transfer : undefined);\n"
-            "    _post(v, t);\n"
-            "  };\n"
-            "  G.onmessage = null;\n"
-            "  G.onerror = null;\n"
-            "  G.close = function(){};\n"
-            "  if (typeof G.setTimeout !== 'function') {\n"
-            "    var _tid = 1;\n"
-            "    G.setTimeout = function(fn){ var id = _tid++; if (typeof fn === 'function') Promise.resolve().then(fn); return id; };\n"
-            "    G.clearTimeout = function(){};\n"
-            "    G.setInterval = function(){ return _tid++; };\n"
-            "    G.clearInterval = function(){};\n"
-            "  }\n"
-            "  if (typeof G.Event !== 'function') {\n"
-            "    G.Event = class Event { constructor(t, o) { this.type = String(t); this.bubbles = !!(o && o.bubbles); this.cancelable = !!(o && o.cancelable); this.defaultPrevented = false; } preventDefault() { if (this.cancelable) this.defaultPrevented = true; } };\n"
-            "  }\n"
-            "  if (typeof G.Headers !== 'function') {\n"
-            "    G.Headers = class Headers {\n"
-            "      constructor(init) {\n"
-            "        this._m = new Map();\n"
-            "        if (Array.isArray(init)) { for (var i = 0; i < init.length; i++) if (init[i] && init[i].length >= 2) this.append(init[i][0], init[i][1]); }\n"
-            "        else if (init && typeof init === 'object') { for (var k in init) if (Object.prototype.hasOwnProperty.call(init, k)) this.append(k, init[k]); }\n"
-            "      }\n"
-            "      append(k, v) { var lk = String(k).toLowerCase(); this._m.set(lk, this._m.has(lk) ? this._m.get(lk) + ', ' + String(v) : String(v)); }\n"
-            "      set(k, v) { this._m.set(String(k).toLowerCase(), String(v)); }\n"
-            "      get(k) { var lk = String(k).toLowerCase(); return this._m.has(lk) ? this._m.get(lk) : null; }\n"
-            "      has(k) { return this._m.has(String(k).toLowerCase()); }\n"
-            "      delete(k) { this._m.delete(String(k).toLowerCase()); }\n"
-            "      forEach(cb, th) { this._m.forEach(function(v, k){ cb.call(th, v, k, this); }, this); }\n"
-            "      entries() { return this._m.entries(); }\n"
-            "      [Symbol.iterator]() { return this._m.entries(); }\n"
-            "    };\n"
-            "  }\n"
-            "  if (typeof G.Response !== 'function') {\n"
-            "    G.Response = class Response {\n"
-            "      constructor(body, init) {\n"
-            "        init = init || {};\n"
-            "        this.status = init.status !== undefined ? (init.status | 0) : 200;\n"
-            "        this.statusText = init.statusText || '';\n"
-            "        this.ok = this.status >= 200 && this.status < 300;\n"
-            "        this.url = init.url || '';\n"
-            "        this.headers = init.headers instanceof G.Headers ? init.headers : new G.Headers(init.headers);\n"
-            "        this._body = typeof body === 'string' ? body : '';\n"
-            "        this._ab = init._ab || (body instanceof ArrayBuffer ? body : (ArrayBuffer.isView(body) ? body.buffer.slice(body.byteOffset, body.byteOffset + body.byteLength) : null));\n"
-            "      }\n"
-            "      text() { return Promise.resolve(this._body); }\n"
-            "      json() { try { return Promise.resolve(JSON.parse(this._body)); } catch (e) { return Promise.reject(e); } }\n"
-            "      arrayBuffer() {\n"
-            "        if (this._ab) return Promise.resolve(this._ab.slice(0));\n"
-            "        var u = new Uint8Array(this._body.length); for (var i = 0; i < this._body.length; i++) u[i] = this._body.charCodeAt(i) & 255;\n"
-            "        return Promise.resolve(u.buffer);\n"
-            "      }\n"
-            "      bytes() { return this.arrayBuffer().then(function(b){ return new Uint8Array(b); }); }\n"
-            "      clone() { return new G.Response(this._body, { status: this.status, statusText: this.statusText, url: this.url, headers: this.headers, _ab: this._ab }); }\n"
-            "    };\n"
-            "  }\n"
-            "  G.crypto = {\n"
-            "    getRandomValues: function(arr) { _cRand(arr); return arr; },\n"
-            "    randomUUID: function() { return _cUuid(); },\n"
-            "    subtle: {\n"
-            "      digest: function(alg, data) {\n"
-            "        var name = typeof alg === 'string' ? alg : (alg && alg.name ? String(alg.name) : 'SHA-256');\n"
-            "        var out = _cDig(name, data);\n"
-            "        return out ? Promise.resolve(out) : Promise.reject(new Error('digest failed'));\n"
-            "      },\n"
-            "      importKey: function(fmt, keyData, alg, ext, usages) {\n"
-            "        var raw = keyData instanceof ArrayBuffer ? new Uint8Array(keyData) : (ArrayBuffer.isView(keyData) ? new Uint8Array(keyData.buffer, keyData.byteOffset, keyData.byteLength) : new Uint8Array(0));\n"
-            "        return Promise.resolve({ type: 'secret', extractable: !!ext, algorithm: typeof alg === 'string' ? { name: alg } : Object.assign({}, alg), usages: usages || [], _raw: raw });\n"
-            "      },\n"
-            "      exportKey: function(fmt, key) { return Promise.resolve(key && key._raw ? key._raw.buffer.slice(key._raw.byteOffset, key._raw.byteOffset + key._raw.byteLength) : new ArrayBuffer(0)); },\n"
-            "      encrypt: function(alg, key, data) {\n"
-            "        var n = String((alg && alg.name) || alg || '').toUpperCase();\n"
-            "        var out = n === 'AES-GCM' ? _cGcm(true, key._raw, alg.iv, alg.additionalData || null, data) : (n === 'AES-CTR' ? _cCtr(key._raw, alg.counter, alg.length || 64, data) : null);\n"
-            "        return out ? Promise.resolve(out) : Promise.reject(new Error('encrypt failed'));\n"
-            "      },\n"
-            "      decrypt: function(alg, key, data) {\n"
-            "        var n = String((alg && alg.name) || alg || '').toUpperCase();\n"
-            "        var out = n === 'AES-GCM' ? _cGcm(false, key._raw, alg.iv, alg.additionalData || null, data) : (n === 'AES-CTR' ? _cCtr(key._raw, alg.counter, alg.length || 64, data) : null);\n"
-            "        return out ? Promise.resolve(out) : Promise.reject(new Error('decrypt failed'));\n"
-            "      },\n"
-            "      sign: function(alg, key, data) {\n"
-            "        var h = (key.algorithm && key.algorithm.hash && (key.algorithm.hash.name || key.algorithm.hash)) || 'SHA-256';\n"
-            "        var out = _cHmac(String(h), key._raw, data);\n"
-            "        return out ? Promise.resolve(out) : Promise.reject(new Error('sign failed'));\n"
-            "      },\n"
-            "      deriveBits: function(alg, key, len) {\n"
-            "        var h = (alg.hash && (alg.hash.name || alg.hash)) || 'SHA-256';\n"
-            "        var out = _cPbk(String(h), key._raw, alg.salt, alg.iterations || 1000, (len | 0) >> 3);\n"
-            "        return out ? Promise.resolve(out) : Promise.reject(new Error('deriveBits failed'));\n"
-            "      }\n"
-            "    }\n"
-            "  };\n"
-            "  var _listeners = Object.create(null);\n"
-            "  G.addEventListener = function(t, fn) {\n"
-            "    if (typeof fn !== 'function' && (!fn || typeof fn.handleEvent !== 'function')) return;\n"
-            "    var k = String(t); if (!_listeners[k]) _listeners[k] = [];\n"
-            "    if (_listeners[k].indexOf(fn) < 0) _listeners[k].push(fn);\n"
-            "  };\n"
-            "  G.removeEventListener = function(t, fn) {\n"
-            "    var arr = _listeners[String(t)];\n"
-            "    if (!arr) return; var i = arr.indexOf(fn); if (i >= 0) arr.splice(i, 1);\n"
-            "  };\n"
-            "  G.dispatchEvent = function(ev) {\n"
-            "    if (!ev || !ev.type) return true;\n"
-            "    var arr = (_listeners[String(ev.type)] || []).slice();\n"
-            "    for (var i = 0; i < arr.length; i++) {\n"
-            "      var fn = arr[i];\n"
-            "      if (typeof fn === 'function') fn.call(G, ev);\n"
-            "      else if (fn && typeof fn.handleEvent === 'function') fn.handleEvent(ev);\n"
-            "    }\n"
-            "    return !ev.defaultPrevented;\n"
-            "  };\n"
-            "  G.navigator = { userAgent: _ua, language: 'en-US', languages: ['en-US', 'en'], onLine: true, hardwareConcurrency: 4 };\n"
-            "  G.location = { href: _href, origin: 'null', protocol: 'https:', host: '', hostname: '', port: '', pathname: '/', search: '', hash: '' };\n"
-            "  try { var _lu = new URL(_href); G.location = { href: _lu.href, origin: _lu.origin, protocol: _lu.protocol, host: _lu.host, hostname: _lu.hostname, port: _lu.port, pathname: _lu.pathname, search: _lu.search, hash: _lu.hash }; } catch (_) {}\n"
-            "  if (!G.performance) G.performance = { timeOrigin: Date.now(), now: function(){ return Date.now() - this.timeOrigin; } };\n"
-            "  G.OffscreenCanvas = class OffscreenCanvas {\n"
-            "    constructor(w, h) { this.width = Math.max(0, w | 0); this.height = Math.max(0, h | 0); }\n"
-            "    getContext(type) {\n"
-            "      var t = String(type || '').toLowerCase();\n"
-            "      if (t === 'webgl2') return _gl2() ? { canvas: this, VERSION: 0x1F02, MAX_TEXTURE_SIZE: 0x0D33, getParameter: function(p){ return p === 0x0D33 ? 4096 : 'WebGL 2.0'; }, getSupportedExtensions: function(){ return ['EXT_color_buffer_float', 'WEBGL_debug_renderer_info']; }, getContextAttributes: function(){ return { alpha: true, depth: true, stencil: false, antialias: true }; } } : null;\n"
-            "      if (t === 'webgl' || t === 'experimental-webgl') return { canvas: this, VERSION: 0x1F02, MAX_TEXTURE_SIZE: 0x0D33, getParameter: function(p){ return p === 0x0D33 ? 4096 : 'WebGL 1.0'; }, getSupportedExtensions: function(){ return ['WEBGL_debug_renderer_info']; }, getContextAttributes: function(){ return { alpha: true, depth: true, stencil: false, antialias: true }; } };\n"
-            "      if (t === '2d') return { canvas: this };\n"
-            "      return null;\n"
-            "    }\n"
-            "  };\n"
-            "  G.__w_deliver = function(d){\n"
-            "    var ev = { type: 'message', data: d, target: G, currentTarget: G };\n"
-            "    G.dispatchEvent(ev);\n"
-            "    if (typeof G.onmessage === 'function') G.onmessage(ev);\n"
-            "  };\n"
-            "})(globalThis);\n";
-        std::string full_src = prelude + kWorkerRequests + code;
-        std::string worker_err;
-        bool ok = eval_worker_script_safe(wrt, full_src, &worker_err);
-        if (!ok) {
-            drop_worker(*br, ws->id); // its requests
-            worker_rt_map().erase(wrt);
-            if (!worker_err.empty()) {
-                if (br->engine) {
-                    if (br->engine->console.size() >= DomBridge::kMaxConsoleRing) br->engine->console.pop_front();
-                    br->engine->console.push_back("[worker] " + worker_err);
-                }
-                JSObject* eo = r->newObject(0, r->objProto);
-                JSVal ev = fromPtr(TAG_OBJ, eo);
-                GcFrame egf{r->gcTop, &ev, 1};
-                r->gcTop = &egf;
-                r->setObjProp(eo, r->internProp("id"), fromNum(0.0));
-                r->setObjProp(eo, r->internProp("error"), fromPtr(TAG_STR, r->newString(worker_err)));
-                r->gcTop = egf.prev;
-                return ev;
-            }
-            return JS_NULL;
-        }
-
-        const uint32_t id = ws->id;
-        std::vector<std::string> msgs = std::move(ws->outbox);
-        ws->outbox.clear();
-        br->workers[id] = std::move(ws);
-
-        JSObject* o = r->newObject(0, r->objProto);
-        JSVal roots[2] = { fromPtr(TAG_OBJ, o), JS_UNDEF };
-        GcFrame gf{r->gcTop, roots, 2};
-        r->gcTop = &gf;
-        roots[1] = unpack_worker_outbox(r, msgs);
-        r->setObjProp(o, r->internProp("id"), fromNum(static_cast<double>(id)));
-        r->setObjProp(o, r->internProp("messages"), roots[1]);
-        r->gcTop = gf.prev;
-        return roots[0];
-    }, "__brwsr_worker_create"));
-
-    set_hook(b, rt, "__brwsr_worker_post", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
-        auto* br = get_bridge(r);
-        if (!br || argc < 2) return fromPtr(TAG_ARR, r->newArray(0));
-        uint32_t id = static_cast<uint32_t>(toNumber(a[0]));
-        auto it = br->workers.find(id);
-        if (it == br->workers.end() || !it->second || !it->second->rt || it->second->terminated)
-            return fromPtr(TAG_ARR, r->newArray(0));
-        JSVal xfer = (argc >= 3 && isTag(a[2], TAG_ARR)) ? a[2] : JS_UNDEF;
-        if (xfer != JS_UNDEF) check_transfer(r, xfer);
-        auto* ws = it->second.get();
-        JSRuntime* wrt = ws->rt.get();
-        std::string payload;
-        if (!clone_write(*r, a[1], JS_UNDEF, payload)) {
-            payload.clear();
-            payload.shrink_to_fit();
-            r->throwVal(r->thrownVal);
-        }
-        if (xfer != JS_UNDEF) detach_transferred(r, xfer);
-        JSVal fn = wrt->globals[wrt->internGlobal("__w_deliver")];
-        if (isTag(fn, TAG_FUNC)) {
-            deliver_worker_msg_safe(wrt, fn, payload);
-        }
-        std::vector<std::string> msgs = std::move(ws->outbox);
-        ws->outbox.clear();
-        return unpack_worker_outbox(r, msgs);
-    }, "__brwsr_worker_post"));
-
-    set_hook(b, rt, "__brwsr_worker_terminate", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
-        auto* br = get_bridge(r);
-        if (!br || argc < 1) return JS_UNDEF;
-        uint32_t id = static_cast<uint32_t>(toNumber(a[0]));
-        drop_worker(*br, id);
-        return JS_UNDEF;
-    }, "__brwsr_worker_terminate"));
+    init_worker_hooks(b);
 
 #ifndef RIVR_JS_WASM
     // --- Fallback WebAssembly 1.0 interpreter hooks (superseded by rivr Wasm 2.0 JIT when RIVR_JS_WASM is enabled) ---
@@ -26858,15 +26430,15 @@ struct JsEngine::Impl {
         const uint32_t realm = runtimes.realm_of(document);
         const auto ended = runtimes.leave(document);
         state.window_of.erase(document);
-        runtimes.each([&](RuntimeState& st) {
-            std::vector<uint32_t> workers;
-            for (const auto& [id, w] : st.bridge.workers)
-                if (w->document == document) workers.push_back(id);
-            for (const uint32_t id : workers) drop_worker(st.bridge, id);
+        if (ended) {
+            end(*ended);
+            state.hub.drop(realm);
+        }
+        std::vector<uint32_t> workers; // that it made
+        runtimes.each([&](const RuntimeState& st) {
+            if (st.bridge.worker && st.bridge.worker->document == document) workers.push_back(st.bridge.root_document);
         });
-        if (!ended) return;
-        end(*ended);
-        state.hub.drop(realm);
+        for (const uint32_t id : workers) leave(id);
     }
     void leave_closed();
     void tick(double advance_ms, int64_t budget_ms, bool run_frames);
@@ -26910,6 +26482,38 @@ struct JsEngine::Impl {
         state.page = nullptr;
     }
 
+    // Its script runs with the next tick
+    uint32_t start_worker(DomBridge& maker, std::unique_ptr<WorkerScope> scope) {
+        scope->doc = std::make_unique<Document>();
+        if (maker.engine->page && maker.engine->page->doc) scope->doc->join_page(*maker.engine->page->doc); // its number is its own
+        Document* doc = scope->doc.get();
+        const uint32_t id = static_cast<uint32_t>(doc->root->id);
+        auto st = create(doc, scope->url, 0, 0, maker.dpr, maker.coarse_pointer, maker.canvas_fonts);
+        st->bridge.root_document = id;
+        st->bridge.window = ++state.last_window; // never open
+        st->bridge.module_batch_prefetcher = nullptr; // it asks for the page
+        st->bridge.realm = runtimes.add(id, st);
+        const auto [mine, theirs] = state.hub.open(maker.realm, st->bridge.realm);
+        scope->owner_port = mine;
+        scope->port = theirs;
+        st->bridge.worker = std::move(scope);
+        const RunningScope running(st->bridge);
+        init_dom_bindings(&st->bridge);
+        return mine;
+    }
+    void end_worker(const DomBridge& maker, uint32_t port) {
+        uint32_t document = 0;
+        if (state.hub.owns(maker.realm, port)) runtimes.each([&](const RuntimeState& st) {
+            if (st.bridge.worker && st.bridge.worker->owner_port == port) document = st.bridge.root_document;
+        });
+        if (document) leave(document);
+    }
+    void run_worker_script(const std::shared_ptr<RuntimeState>& st);
+
+    Impl() {
+        state.start_worker = [this](DomBridge& maker, std::unique_ptr<WorkerScope> scope) { return start_worker(maker, std::move(scope)); };
+        state.end_worker = [this](DomBridge& maker, uint32_t port) { end_worker(maker, port); };
+    }
     ~Impl() { detach(); }
 };
 
@@ -28173,57 +27777,6 @@ bool JsEngine::send_iframe_window(Node* iframe, std::string_view event_type, std
     }
 }
 
-static bool blob_of_runtime(DomBridge* b, std::string_view url, std::string& out_data) {
-    if (b->detached) return false;
-    JSRuntime* volatile rt_ptr = b->rt;
-    const RunningScope running(*b);
-    ErrFrame ef;
-    rt_ptr->pushErrFrame(ef);
-    if (setjmp(ef.env) == 0) {
-        JSRuntime& rt = *rt_ptr;
-        JSVal roots[4] = { JS_UNDEF, JS_UNDEF, JS_UNDEF, JS_UNDEF }; // map, get_fn, key, val/bobj
-        GcFrame gf{rt.gcTop, roots, 4};
-        rt.gcTop = &gf;
-        roots[0] = get_hook(b, &rt, "__brwsr_blob_objs");
-        if (isTag(roots[0], TAG_OBJ)) {
-            roots[1] = rt.getProp(roots[0], rt.internProp("get"));
-            if (isTag(roots[1], TAG_FUNC)) {
-                roots[2] = fromPtr(TAG_STR, rt.newString(url));
-                roots[3] = rt.call(roots[1], roots[0], &roots[2], 1);
-                if (isTag(roots[3], TAG_OBJ)) {
-                    JSVal u8 = rt.getProp(roots[3], rt.internProp("_u8"));
-                    std::vector<uint8_t> bytes;
-                    if (extract_bytes_val(&rt, u8, bytes)) {
-                        out_data.assign(reinterpret_cast<const char*>(bytes.data()), bytes.size());
-                        rt.gcTop = gf.prev;
-                        rt.errTop = ef.prev;
-                        return true;
-                    }
-                }
-            }
-        }
-        roots[0] = get_hook(b, &rt, "__brwsr_blob_urls");
-        if (isTag(roots[0], TAG_OBJ)) {
-            roots[1] = rt.getProp(roots[0], rt.internProp("get"));
-            if (isTag(roots[1], TAG_FUNC)) {
-                if (!isTag(roots[2], TAG_STR)) roots[2] = fromPtr(TAG_STR, rt.newString(url));
-                roots[3] = rt.call(roots[1], roots[0], &roots[2], 1);
-                if (isTag(roots[3], TAG_STR)) {
-                    out_data = rt.toString(roots[3]);
-                    rt.gcTop = gf.prev;
-                    rt.errTop = ef.prev;
-                    return true;
-                }
-            }
-        }
-        rt.gcTop = gf.prev;
-        rt.errTop = ef.prev;
-    } else {
-        rt_ptr->errTop = ef.prev;
-    }
-    return false;
-}
-
 bool JsEngine::resolve_blob_url(std::string_view url, std::string& out_data) {
     if (!ascii_istarts_with(url, "blob:")) return false;
     for (const auto& state : _impl->runtimes.all())
@@ -29484,10 +29037,6 @@ bool poll_fetches(JSRuntime& rt, DomBridge& br, int wait_ms) {
         const FetchWaiter w = std::move(it->second);
         br.fetch_waiters.erase(it);
         note_fetch_result(&br, w.fail_key, c.ok);
-        if (w.worker) {
-            settle_worker_fetch(rt, br, w.worker, c);
-            continue;
-        }
         JSVal v[4] = { w.done, JS_NULL, w.als, rt.alsContext };
         GcFrame gf{rt.gcTop, v, 4};
         rt.gcTop = &gf;
@@ -29531,6 +29080,7 @@ void JsEngine::tree_changed_by_host() {
 
 static bool runtime_has_work(const JSRuntime& rt, const DomBridge& br) {
     if (br.detached) return false;
+    if (br.worker && !br.worker->started) return true;
     if (!rt.microtasks.empty() || !rt.nextTicks.empty()) return true;
     if (rt.hasActiveTimers() || frame_is_due(br)) return true;
     if (!br.websockets.empty() || !br.dirty_webgl_nodes.empty()) return true;
@@ -29606,7 +29156,7 @@ double JsEngine::next_wakeup_ms() const {
     double due = std::numeric_limits<double>::infinity();
     for (const auto& state : all) {
         if (state->bridge.detached) continue;
-        if (state->bridge.resized) return 0.0;
+        if (state->bridge.resized || (state->bridge.worker && !state->bridge.worker->started)) return 0.0;
         if (!state->rt->timers.empty()) due = std::min(due, state->rt->timers.front().fireAtMs);
         if (frame_is_due(state->bridge)) due = std::min(due, state->bridge.next_frame_ms);
         const auto& audio = state->bridge.audio_contexts;
@@ -29771,7 +29321,7 @@ static void tick_runtime(DomBridge& br, double advance_ms, int64_t budget_ms, bo
         double remaining = advance;
         for (int fired = 0; fired < kMaxTimersPerTick; ++fired) {
             const double now_ms = vmNowMs();
-            if (br.detached || now_ms >= loop_deadline) break;
+            if (br.detached || (br.worker && br.worker->closing) || now_ms >= loop_deadline) break;
             if (br.before_task && *br.before_task) (*br.before_task)();
             if (br.detached) break;
             const double fetch_wait = br.virtual_time ? fetch_wait_ms(br, now_ms) : 0.0;
@@ -29865,6 +29415,7 @@ void JsEngine::Impl::tick(double advance_ms, int64_t budget_ms, bool run_frames)
     }
     // The page first, then its frames in turn with what is left of the budget: the first of them always gets a little
     const double end = vmNowMs() + static_cast<double>(budget_ms);
+    bool workers = false;
     for (size_t i = 0; i < all.size(); ++i) {
         const auto left = budget_ms > 0 && i > 0 ? static_cast<int64_t>(end - vmNowMs()) : budget_ms;
         if (budget_ms > 0 && i > 1 && left < 1) {
@@ -29872,12 +29423,34 @@ void JsEngine::Impl::tick(double advance_ms, int64_t budget_ms, bool run_frames)
             continue;
         }
         const int64_t mine = budget_ms > 0 ? std::max<int64_t>(left, 1) : budget_ms;
-        {
+        if (all[i]->bridge.worker && !all[i]->bridge.worker->started) run_worker_script(all[i]);
+        const auto closing = [&]() { const auto& w = all[i]->bridge.worker; return w && w->closing; }; // no more tasks for it
+        if (!closing()) {
             const RunningScope running(all[i]->bridge);
             deliver_messages(all[i]->bridge, mine > 0 ? vmNowMs() + static_cast<double>(mine) : std::numeric_limits<double>::infinity());
         }
-        tick_runtime(all[i]->bridge, advance_ms, mine, run_frames);
+        if (!closing()) tick_runtime(all[i]->bridge, advance_ms, mine, run_frames);
+        workers = workers || all[i]->bridge.worker;
+        if (closing()) leave(all[i]->bridge.root_document);
     }
+    // What the Workers answered
+    for (size_t i = 0; workers && i < all.size() && (budget_ms <= 0 || vmNowMs() < end) && !state.hub.idle(); ++i) {
+        if (all[i]->bridge.detached) continue;
+        const RunningScope running(all[i]->bridge);
+        deliver_messages(all[i]->bridge, budget_ms > 0 ? end : std::numeric_limits<double>::infinity());
+    }
+}
+
+void JsEngine::Impl::run_worker_script(const std::shared_ptr<RuntimeState>& st) {
+    DomBridge& b = st->bridge;
+    b.worker->started = true;
+    const std::string code = std::exchange(b.worker->code, {});
+    std::string error;
+    const bool ok = b.worker->module ? eval_module(st, code, b.worker->url, nullptr, &error) : eval(st, code, nullptr, &error, b.worker->url);
+    if (b.detached) return;
+    const RunningScope running(b);
+    if (!ok) report_uncaught_error(*st->rt, st->rt->thrownVal);
+    run_message_task(b, "__brwsr_worker_ready", nullptr, 0);
 }
 
 } // namespace brwsr

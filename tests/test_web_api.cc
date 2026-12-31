@@ -755,6 +755,57 @@ void test_form_named_properties() {
     CHECK(res == want);
 }
 
+// Web IDL: the options are converted in the order of their names, then the address is parsed
+void test_worker_options() {
+    Page p("<html><body></body></html>");
+    p.eval("var log = [], spy = (o) => new Proxy(o, { get(t, k) { log.push(k); return t[k]; } }), fails = (...a) => { try { new Worker(...a); return 'none'; } catch (e) { return e.name + (e instanceof DOMException ? '!' : ''); } }; 0");
+    CHECK(p.expect("fails('http://[', spy({})) + ' ' + log.splice(0).join()", "SyntaxError! credentials,name,type"));
+    CHECK(p.expect("fails('http://[', spy({ type: 'x' })) + ' ' + log.splice(0).join()", "TypeError credentials,name,type"));
+    CHECK(p.expect("fails('http://[', spy({ credentials: 'x' })) + ' ' + log.splice(0).join()", "TypeError credentials"));
+    CHECK(p.expect("var tested = false; fails('http://[', { get type() { tested = true; return 'module'; } }) + tested", "SyntaxError!true"));
+    CHECK(p.expect("[fails(), fails('http://[', 5), fails('http://[', null), fails('http://[', { name: Symbol() }), fails(Symbol()), fails('http://[', { type: { toString: () => 'classic' }, credentials: 'omit' }),"
+                   "fails({ toString() { throw new RangeError(); } }, spy({})), log.length].join()",
+                   "TypeError,TypeError,SyntaxError!,TypeError,TypeError,SyntaxError!,RangeError,0"));
+}
+
+// Scripts of Workers as blob: addresses; what they send comes into `got`
+void test_worker_scope() {
+    Page p("<html><body></body></html>");
+    p.eval("var got = [], blob = (s) => URL.createObjectURL(new Blob([s], { type: 'text/javascript' })), run = (s, o) => { const w = new Worker(blob(s), o); w.onmessage = (e) => got.push(e.data);"
+           "w.onerror = (e) => { got.push('error ' + e.message); e.preventDefault(); }; return w; };");
+    const auto result = [&](const char* start, const char* want) {
+        p.eval("got.length = 0");
+        p.eval(start);
+        for (int i = 0; i < 12; ++i) p.js.tick_timers(20.0);
+        return p.expect("got.join('|')", want);
+    };
+    CHECK(result("run('const has = (l) => l.split(\" \").filter((n) => n in self).join(); postMessage(has(\"window document parent top localStorage HTMLElement Element Node Window alert history screen DOMParser MediaSource CSS\"));"
+                 "var mine = 1; createImageBitmap; WebGLRenderingContext; indexedDB; ReadableStream; if (mine !== 1 || typeof has !== \"function\") postMessage(\"lost\"); postMessage(has(\"CanvasRenderingContext2D HTMLElement MediaSource\"));"
+                 "postMessage(\"XMLHttpRequest OffscreenCanvas indexedDB caches TextDecoder FileReader ImageData WebSocket BroadcastChannel MessageChannel Worker crypto structuredClone performance onmessage importScripts\".split(\" \").filter((n) => !(n in self)).join())')",
+                 "||"));
+    CHECK(result("run('postMessage([self instanceof DedicatedWorkerGlobalScope, String(self), self === globalThis, name, typeof navigator.userAgent, String(navigator), location.protocol, self.origin].join())', { name: 'n1' })",
+                 "true,[object DedicatedWorkerGlobalScope],true,n1,string,[object WorkerNavigator],blob:,https://example.com"));
+    CHECK(result("run('indexedDB; postMessage(Object.keys(self).filter((n) => n[0] < \"a\").join() + crossOriginIsolated + (typeof Blob))')", "falsefunction"));
+    CHECK(result("run('setTimeout(() => postMessage(\"timer\"), 30); Promise.resolve().then(() => postMessage(\"micro\")); postMessage(\"script\")')", "script|micro|timer"));
+    CHECK(result("run('importScripts(\"' + blob('var a = 1; function f() { return a + 1; }') + '\"); postMessage(f()); try { importScripts(\"blob:x\"); } catch (e) { postMessage(e.name); }')", "2|NetworkError"));
+    CHECK(result("run('onmessage = (e) => { e.ports[0].postMessage(e.data + 1); }').postMessage(1, [(() => { const c = new MessageChannel(); c.port1.onmessage = (e) => got.push('port ' + e.data); return c.port2; })()])", "port 2"));
+    CHECK(result("run('const w = new Worker(URL.createObjectURL(new Blob([\"postMessage(7)\"]))); w.onmessage = (e) => postMessage(e.data + 1);')", "8"));
+    CHECK(result("run('postMessage(1); close(); postMessage(2); setTimeout(() => postMessage(3), 0)')", "1|2"));
+    CHECK(result("run('postMessage(1); throw new Error(\"bad\")'); run('self.onerror = () => true; throw 1'); run('onmessage = () => x.y').postMessage(0); new Worker('blob:none').onerror = (e) => { got.push(e.constructor.name); setTimeout(() => got.sort(), 100); }",
+                 "1|Event|error Uncaught Error: bad|error Uncaught ReferenceError: x is not defined"));
+    CHECK(result("const w = run('onmessage = () => postMessage(1)'); w.postMessage(0); w.terminate(); w.postMessage(0)", ""));
+    CHECK(result("run('const c = new OffscreenCanvas(2, 2), x = c.getContext(\"2d\"); x.fillStyle = \"#102030\"; x.fillRect(0, 0, 2, 2); postMessage(x.getImageData(1, 1, 1, 1).data.join()); c.convertToBlob().then((b) => postMessage(b.type + (b.size > 50)))')",
+                 "16,32,48,255|image/pngtrue"));
+    CHECK(result("run('fetch(\"' + blob('text') + '\").then((r) => r.text()).then((t) => { postMessage(t); const x = new XMLHttpRequest(); x.open(\"GET\", \"data:,xhr\"); x.onload = () => postMessage(x.responseText); x.send(); })')", "text|xhr"));
+}
+
+void test_canvas_to_blob() {
+    Page p("<html><body><canvas id=c width=3 height=2></canvas></body></html>");
+    p.eval("var o = []; c.toBlob((b) => o.push(b.type, b.size > 50)); document.createElement('canvas').toBlob((b) => o.push(b && b.type)); const z = document.createElement('canvas'); z.width = 0; z.toBlob((b) => o.push(b));");
+    p.js.tick_timers(20.0);
+    CHECK(p.expect("o.join()", "image/png,true,image/png,"));
+}
+
 } // namespace
 
 void run_web_api_tests() {
@@ -788,4 +839,7 @@ void run_web_api_tests() {
     test_restyle_inside_changed_host();
     test_form_named_properties();
     test_type_property();
+    test_worker_options();
+    test_worker_scope();
+    test_canvas_to_blob();
 }
