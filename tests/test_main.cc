@@ -2921,9 +2921,12 @@ void test_wave12_standards() {
 
                   let repOk = false;
                   if (typeof reportError === 'function') {
+                    let caughtMsg = '';
+                    const onErr = e => { caughtMsg = e && e.message ? e.message : ''; };
+                    window.addEventListener('error', onErr);
                     reportError(new Error('w12-test'));
-                    repOk = Array.isArray(globalThis.__brwsr_reported_errors) &&
-                            globalThis.__brwsr_reported_errors.length >= 1;
+                    window.removeEventListener('error', onErr);
+                    repOk = (caughtMsg === 'w12-test');
                   }
 
                   class C {
@@ -8276,12 +8279,31 @@ void test_phase1_js_sop_dom_wasm_security() {
         js.attach(doc.get(), origin_url, 320, 200);
         if (js.available()) {
             std::string res, err;
-            // Must fail gracefully (return null / empty) without OOB read or OOM
+            // Must fail gracefully (return empty) without OOB read or OOM, and hide internal hooks
             CHECK(js.eval("localStorage.length", &res, &err) && res == "0");
-            CHECK(js.eval("__brwsr_idb_load() === null", &res, &err) && res == "true");
-            // Valid round-trip save & load using explicit LE format
-            CHECK(js.eval("localStorage.setItem('k1', 'v1'); __brwsr_idb_save('{\"db\":1}');", &res, &err));
-            CHECK(js.eval("__brwsr_idb_load()", &res, &err) && res == "{\"db\":1}");
+            CHECK(js.eval("typeof window.__brwsr_idb_load === 'undefined' && typeof window.__brwsr_idb_save === 'undefined'", &res, &err) && res == "true");
+            // Valid round-trip save & load via standard localStorage and indexedDB APIs
+            CHECK(js.eval("localStorage.setItem('k1', 'v1'); localStorage.getItem('k1')", &res, &err) && res == "v1");
+            CHECK(js.eval(R"JS(
+                (() => {
+                  window.__idb_done = '';
+                  const req = indexedDB.open('sec_test_db', 1);
+                  req.onupgradeneeded = e => { e.target.result.createObjectStore('kv'); };
+                  req.onsuccess = e => {
+                    const db = e.target.result;
+                    const tx = db.transaction('kv', 'readwrite');
+                    tx.objectStore('kv').put('val1', 'k1');
+                    tx.oncomplete = () => {
+                      const tx2 = db.transaction('kv', 'readonly');
+                      const gr = tx2.objectStore('kv').get('k1');
+                      gr.onsuccess = () => { window.__idb_done = String(gr.result); };
+                    };
+                  };
+                  return 'started';
+                })()
+            )JS", &res, &err) && res == "started");
+            js.tick_timers(100.0);
+            CHECK(js.eval("window.__idb_done", &res, &err) && res == "val1");
         }
         js.detach();
         unsetenv("BRWSR_STORAGE_DIR");
@@ -9696,6 +9718,299 @@ extern int g_net_pass, g_net_fail;
 void run_jsrt_tests();
 void run_css_tests();
 
+void test_phase2_js_hooks_streams_webgl2_apis() {
+    using namespace brwsr;
+    Browser b(800, 600, true);
+    if (!b.js_engine().available()) return;
+
+    const char* html = R"HTML(<!doctype html><html><head><style>
+      body { margin: 0; }
+      #rel { position: relative; width: 200px; height: 100px; }
+      #inner { width: 50px; height: 20px; }
+      #fix { position: fixed; top: 0; left: 0; width: 40px; height: 20px; }
+      #hid { display: none; width: 40px; height: 20px; }
+      #norm { width: 100px; height: 30px; }
+    </style></head><body>
+      <div id="norm">n</div>
+      <div id="rel"><span id="inner">i</span></div>
+      <div id="fix">f</div>
+      <div id="hid">h</div>
+      <canvas id="c2d" width="16" height="16"></canvas>
+      <canvas id="cgl2" width="32" height="32"></canvas>
+      <iframe id="ifr"></iframe>
+    </body></html>)HTML";
+    CHECK(b.load_html(html, Url::parse("https://example.test/app/")));
+
+    std::string res, err;
+
+    // 1. Security M-2: Zero __brwsr_* host hooks exposed on window / globalThis
+    CHECK(b.js_engine().eval(R"JS(
+        (() => {
+          const directChecks = [
+            typeof window.__brwsr_fetch === 'undefined',
+            typeof window.__brwsr_ws_open === 'undefined',
+            typeof window.__brwsr_storage_save === 'undefined',
+            typeof window.__brwsr_storage_load === 'undefined',
+            typeof window.__brwsr_idb_save === 'undefined',
+            typeof window.__brwsr_idb_load === 'undefined',
+            typeof window.__brwsr_cookie_get === 'undefined',
+            typeof window.__brwsr_cookie_set === 'undefined',
+            typeof window.__brwsr_clipboard_read === 'undefined',
+            typeof window.__brwsr_clipboard_write === 'undefined',
+            typeof window.__brwsr_worker_create === 'undefined',
+            typeof window.__brwsr_canvas_op === 'undefined',
+            typeof window.__brwsr_webgl_op === 'undefined',
+            typeof window.__brwsr_load_lazy === 'undefined',
+            typeof globalThis.__brwsr_reported_errors === 'undefined',
+          ];
+          const enumKeys = Object.keys(window).filter(k => k.startsWith('__brwsr_'));
+          const ownNames = Object.getOwnPropertyNames(window).filter(k => k.startsWith('__brwsr_'));
+          let undefErr = false;
+          try { void __brwsr_fetch; } catch (e) { undefErr = (e instanceof ReferenceError); }
+          return JSON.stringify({
+            allUndef: directChecks.every(Boolean),
+            enumLen: enumKeys.length,
+            ownLen: ownNames.length,
+            undefErr
+          });
+        })()
+    )JS", &res, &err) && res == "{\"allUndef\":true,\"enumLen\":0,\"ownLen\":0,\"undefErr\":true}");
+
+    // 2. M-2 functional verification: localStorage, cookie, Worker, Canvas2D, lazy APIs all work
+    CHECK(b.js_engine().eval(R"JS(
+        (() => {
+          localStorage.setItem('m2_k', 'm2_v');
+          const lsOk = localStorage.getItem('m2_k') === 'm2_v';
+          document.cookie = 'm2c=42; path=/';
+          const ckOk = document.cookie.indexOf('m2c=42') >= 0;
+          const ctx2d = document.getElementById('c2d').getContext('2d');
+          ctx2d.fillStyle = '#ff0000';
+          ctx2d.fillRect(0, 0, 16, 16);
+          const px = ctx2d.getImageData(4, 4, 1, 1).data;
+          const c2dOk = (px[0] === 255 && px[1] === 0 && px[2] === 0 && px[3] === 255);
+          const w = new Worker('data:text/javascript,postMessage("pong")');
+          let workerMsg = '';
+          w.onmessage = e => { workerMsg = String(e.data); };
+          // Also verify lazy chunks did not leak any __brwsr_* onto window!
+          const afterLazy = Object.getOwnPropertyNames(window).filter(k => k.startsWith('__brwsr_')).length;
+          window.__m2_state = () => JSON.stringify({ lsOk, ckOk, c2dOk, workerMsg, afterLazy });
+          return 'ok';
+        })()
+    )JS", &res, &err) && res == "ok");
+    b.js_engine().tick_timers(50.0);
+    CHECK(b.js_engine().eval("window.__m2_state()", &res, &err) &&
+          res == "{\"lsOk\":true,\"ckOk\":true,\"c2dOk\":true,\"workerMsg\":\"pong\",\"afterLazy\":0}");
+
+    // 3. WritableStream & CompressionStream/DecompressionStream round-trip (atlassian.com Statsig fix)
+    CHECK(b.js_engine().eval(R"JS(
+        (() => {
+          window.__stream_res = '';
+          (async () => {
+            try {
+              // Pattern A: un-awaited write() followed immediately by close() (Statsig bug!)
+              const cs = new CompressionStream('gzip');
+              const writer = cs.writable.getWriter();
+              const enc = new TextEncoder().encode('hello statsig gzip stream payload!');
+              const wp = writer.write(enc);
+              const cp = writer.close();
+              await Promise.all([wp, cp]);
+              const compBuf = await new Response(cs.readable).arrayBuffer();
+              const compU8 = new Uint8Array(compBuf);
+              const gzipMagic = (compU8[0] === 0x1F && compU8[1] === 0x8B);
+
+              // Decompress back via DecompressionStream('gzip')
+              const ds = new DecompressionStream('gzip');
+              const dw = ds.writable.getWriter();
+              const dwp = dw.write(compU8);
+              const dcp = dw.close();
+              await Promise.all([dwp, dcp]);
+              const outText = await new Response(ds.readable).text();
+
+              // Pattern B: pipeThrough(new CompressionStream('gzip')) -> pipeThrough(new DecompressionStream('gzip'))
+              const piped = new Blob(['pipeThrough works!']).stream()
+                .pipeThrough(new CompressionStream('gzip'))
+                .pipeThrough(new DecompressionStream('gzip'));
+              const pipedText = await new Response(piped).text();
+
+              window.__stream_res = JSON.stringify({
+                gzipMagic,
+                roundTrip: outText === 'hello statsig gzip stream payload!',
+                pipedOk: pipedText === 'pipeThrough works!'
+              });
+            } catch (e) {
+              window.__stream_res = 'ERR:' + e;
+            }
+          })();
+          return 'ok';
+        })()
+    )JS", &res, &err) && res == "ok");
+    b.js_engine().tick_timers(50.0);
+    CHECK(b.js_engine().eval("window.__stream_res", &res, &err) &&
+          res == "{\"gzipMagic\":true,\"roundTrip\":true,\"pipedOk\":true}");
+
+    // 4. WebGL2 feature detection (flightradar24.com fix)
+    CHECK(b.js_engine().eval(R"JS(
+        (() => {
+          const c = document.getElementById('cgl2');
+          const gl = c.getContext('webgl2', { antialias: true, alpha: true });
+          const attrs = gl ? gl.getContextAttributes() : null;
+          const exts = gl ? gl.getSupportedExtensions() : null;
+          const ver = gl ? gl.getParameter(gl.VERSION) : '';
+          const maxTex = gl ? gl.getParameter(gl.MAX_TEXTURE_SIZE) : 0;
+          return JSON.stringify({
+            hasGl: !!gl,
+            isInst: gl instanceof WebGL2RenderingContext,
+            hasAttrs: !!(attrs && attrs.alpha === true),
+            hasExts: Array.isArray(exts) && exts.length > 0,
+            verOk: typeof ver === 'string' && ver.startsWith('WebGL 2.0'),
+            maxTexOk: maxTex >= 4096
+          });
+        })()
+    )JS", &res, &err) &&
+          res == "{\"hasGl\":true,\"isInst\":true,\"hasAttrs\":true,\"hasExts\":true,\"verOk\":true,\"maxTexOk\":true}");
+
+    // 5. airgap.js fix: window.document is an [Unforgeable] own getter accessor,
+    //    plus Node.prototype.lookupNamespaceURI & NamedNodeMap.prototype.setNamedItem
+    CHECK(b.js_engine().eval(R"JS(
+        (() => {
+          const desc = Object.getOwnPropertyDescriptor(window, 'document');
+          const ifr = document.getElementById('ifr');
+          const getDoc = desc && desc.get;
+          const nsOk = (typeof Node.prototype.lookupNamespaceURI === 'function' &&
+                        document.body.lookupNamespaceURI(null) === 'http://www.w3.org/1999/xhtml');
+          const nnmOk = (typeof NamedNodeMap.prototype.setNamedItem === 'function' &&
+                         typeof NamedNodeMap.prototype.setNamedItemNS === 'function');
+          return JSON.stringify({
+            hasGetter: typeof getDoc === 'function',
+            unforgeable: !!(desc && desc.configurable === false && desc.enumerable === true),
+            selfOk: getDoc && getDoc.call(window) === document,
+            iframeOk: getDoc && getDoc.call(ifr.contentWindow) === ifr.contentDocument,
+            nsOk,
+            nnmOk
+          });
+        })()
+    )JS", &res, &err) &&
+          res == "{\"hasGetter\":true,\"unforgeable\":true,\"selfOk\":true,\"iframeOk\":true,\"nsOk\":true,\"nnmOk\":true}");
+
+    // 6. CSSOM View §7.1 HTMLElement.prototype.offsetParent (radioeins.de fix)
+    CHECK(b.js_engine().eval(R"JS(
+        (() => {
+          const norm = document.getElementById('norm');
+          const rel = document.getElementById('rel');
+          const inner = document.getElementById('inner');
+          const fix = document.getElementById('fix');
+          const hid = document.getElementById('hid');
+          const detached = document.createElement('div');
+          return JSON.stringify({
+            normOk: norm.offsetParent === document.body,
+            innerOk: inner.offsetParent === rel,
+            fixOk: fix.offsetParent === null,
+            hidOk: hid.offsetParent === null,
+            detOk: detached.offsetParent === null,
+            bodyOk: document.body.offsetParent === null,
+            htmlOk: document.documentElement.offsetParent === null
+          });
+        })()
+    )JS", &res, &err) &&
+          res == "{\"normOk\":true,\"innerOk\":true,\"fixOk\":true,\"hidOk\":true,\"detOk\":true,\"bodyOk\":true,\"htmlOk\":true}");
+
+    // 7. Document/Element getElementsByTagNameNS + DOMParser XML (crates.io Atom feed fix)
+    CHECK(b.js_engine().eval(R"JS(
+        (() => {
+          const xml = '<?xml version="1.0" encoding="utf-8"?>' +
+            '<feed xmlns="http://www.w3.org/2005/Atom">' +
+            '  <title>crates.io blog</title>' +
+            '  <entry><title>Post 1</title><link href="https://blog.rust-lang.org/1"/></entry>' +
+            '  <entry><title>Post 2</title><link href="https://blog.rust-lang.org/2"/></entry>' +
+            '</feed>';
+          const xdoc = new DOMParser().parseFromString(xml, 'application/xml');
+          const entries = xdoc.getElementsByTagNameNS('http://www.w3.org/2005/Atom', 'entry');
+          const wildEntries = xdoc.getElementsByTagNameNS('*', 'entry');
+          const t0 = entries[0] ? entries[0].getElementsByTagNameNS('http://www.w3.org/2005/Atom', 'title')[0] : null;
+          const docDivs = document.getElementsByTagNameNS('http://www.w3.org/1999/xhtml', 'div');
+          return JSON.stringify({
+            entriesLen: entries.length,
+            wildLen: wildEntries.length,
+            firstTitle: t0 ? t0.textContent : '',
+            docDivsOk: docDivs.length >= 4
+          });
+        })()
+    )JS", &res, &err) &&
+          res == "{\"entriesLen\":2,\"wildLen\":2,\"firstTitle\":\"Post 1\",\"docDivsOk\":true}");
+
+    // 8. airgap.js regression: Document.prototype.write / DOMParser must not re-enter a page-patched
+    // Element.prototype.innerHTML setter (infinite recursion on notion.so / vimeo.com / patreon.com).
+    CHECK(b.js_engine().eval(R"JS(
+        (() => {
+          const origDesc = Object.getOwnPropertyDescriptor(Element.prototype, 'innerHTML');
+          let calls = 0;
+          Object.defineProperty(Element.prototype, 'innerHTML', {
+            configurable: true,
+            enumerable: true,
+            get: origDesc.get,
+            set(val) {
+              calls++;
+              if (calls > 5) throw new Error('reentered');
+              const inert = document.implementation.createHTMLDocument('');
+              inert.open();
+              inert.write(String(val));
+              inert.close();
+              origDesc.set.call(this, inert.body.innerHTML);
+            }
+          });
+          try {
+            const box = document.createElement('div');
+            box.innerHTML = '<span>safe</span>';
+            const parsed = new DOMParser().parseFromString('<p>ok</p>', 'text/html');
+            return JSON.stringify({ calls, box: box.innerHTML, parsed: parsed.body.innerHTML });
+          } finally {
+            Object.defineProperty(Element.prototype, 'innerHTML', origDesc);
+          }
+        })()
+    )JS", &res, &err) &&
+          res == "{\"calls\":1,\"box\":\"<span>safe</span>\",\"parsed\":\"<p>ok</p>\"}");
+
+    // 9. Speedometer 3.0 Perf-Dashboard regressions: MouseEvent offsetX/offsetY/x/y &
+    // iframe ShadowRoot ownerDocument adoption + non-zero clientWidth/clientHeight.
+    CHECK(b.js_engine().eval(R"JS(
+        (() => {
+          const target = document.getElementById('norm');
+          let got = null;
+          target.addEventListener('mousemove', e => {
+            got = { ox: e.offsetX, oy: e.offsetY, x: e.x, y: e.y, px: e.pageX, py: e.pageY };
+          });
+          target.dispatchEvent(new MouseEvent('mousemove', { clientX: 118, clientY: 155, bubbles: true }));
+          // Polymorphic UIEvent subclass construction past JIT tier-up must keep MouseEvent.prototype & offsetX
+          let polyOk = true;
+          for (let i = 0; i < 700; i++) {
+            const ke = new KeyboardEvent('keydown', { key: 'a' });
+            const me = new MouseEvent('mousemove', { clientX: 50, clientY: 60 });
+            if (!(ke instanceof KeyboardEvent) || !(me instanceof MouseEvent) || me.offsetX !== 50 || me.offsetY !== 60) {
+              polyOk = false;
+              break;
+            }
+          }
+          const ifr = document.createElement('iframe');
+          ifr.width = '800';
+          ifr.height = '600';
+          document.body.appendChild(ifr);
+          const idoc = ifr.contentDocument;
+          const host = idoc.createElement('div');
+          idoc.body.appendChild(host);
+          const sr = host.attachShadow({ mode: 'closed' });
+          const chart = idoc.createElement('interactive-time-series-chart');
+          sr.appendChild(chart);
+          return JSON.stringify({
+            hasMouseOffsets: got !== null && typeof got.ox === 'number' && !isNaN(got.ox) && typeof got.oy === 'number' && !isNaN(got.oy) && got.x === 118 && got.y === 155,
+            polyOk,
+            srOwnerOk: sr.ownerDocument === idoc && chart.ownerDocument === idoc,
+            chartSized: chart.clientWidth > 0 && chart.clientHeight > 0
+          });
+        })()
+    )JS", &res, &err) &&
+          res == "{\"hasMouseOffsets\":true,\"polyOk\":true,\"srOwnerOk\":true,\"chartSized\":true}");
+}
+
 int main() {
     run_jsrt_tests();
     run_life_tests();
@@ -9761,6 +10076,7 @@ int main() {
     test_kernel_org_css_layout_paint_regressions();
     test_phase1_gfx_webgl_svg_avif_woff_security();
     test_wave3_live_http_audio_streaming();
+    test_phase2_js_hooks_streams_webgl2_apis();
 
     std::printf("brwsr tests: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

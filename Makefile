@@ -80,13 +80,13 @@ ifeq ($(USE_OPENSSL),1)
 endif
 
 RIVR_LIB :=
-RIVR_JS_CXXFLAGS := $(BITS_FLAG) $(OPT) -g -std=c++17 -fno-exceptions -fno-rtti \
-	-Isrc -Ikrnl/include -Ikrnl/user -Ikrnl/lib -Irivr -Irivr/comp -MMD -MP $(EXTRA_CXXFLAGS)
+RIVR_JS_CXXFLAGS := $(BITS_FLAG) $(OPT) -g -std=c++17 -Wall -Wextra -Werror -fno-exceptions -fno-rtti \
+	-Isrc -Ikrnl/include -Ikrnl/user -Ikrnl/lib -isystem rivr -isystem rivr/comp -MMD -MP $(EXTRA_CXXFLAGS)
 
 ifeq ($(USE_RIVR_JS),1)
 	HOST_MACHINE := $(shell $(CXX) $(BITS_FLAG) -dumpmachine 2>/dev/null)
 	HOST_BACKEND := $(if $(filter x86_64% i386% i486% i586% i686%,$(HOST_MACHINE)),X86,$(if $(filter aarch64% arm64%,$(HOST_MACHINE)),ARM,$(if $(filter arm%,$(HOST_MACHINE)),ARM32,$(if $(filter riscv%,$(HOST_MACHINE)),RISCV,$(if $(filter powerpc% ppc%,$(HOST_MACHINE)),PPC,$(if $(filter mips%,$(HOST_MACHINE)),MIPS,$(if $(filter sparc%,$(HOST_MACHINE)),SPARC,$(if $(filter alpha%,$(HOST_MACHINE)),ALPHA,$(if $(filter ia64%,$(HOST_MACHINE)),IA64,$(if $(filter m68k%,$(HOST_MACHINE)),M68K,$(if $(filter hppa%,$(HOST_MACHINE)),HPPA,$(if $(filter sh4% sh%,$(HOST_MACHINE)),SH,X86))))))))))))
-	RIVR_JS_CXXFLAGS += -DBRWSR_HAS_RIVR_JS -DRIVR_JS_WASM -Irivr/examples/vm -DRIVR_BACKEND_$(HOST_BACKEND)
+	RIVR_JS_CXXFLAGS += -DBRWSR_HAS_RIVR_JS -DRIVR_JS_WASM -isystem rivr/examples/vm -DRIVR_BACKEND_$(HOST_BACKEND)
 	RIVR_LIB := rivr/$(RIVR_BUILD)/libwasmjit.a rivr/$(RIVR_BUILD)/librivr-host.a
 	HOST_LDFLAGS += -ldl
 endif
@@ -110,7 +110,7 @@ rivr/$(RIVR_BUILD)/libwasmjit.a: rivr/$(RIVR_BUILD)/librivr-host.a FORCE
 
 $(BUILD)/host/src/js/js_engine.o: src/js/js_engine.cc $(RIVR_LIB)
 	@mkdir -p $(dir $@)
-	$(CXX) $(RIVR_JS_CXXFLAGS) -c -o $@ $<
+	$(CXX) $(RIVR_JS_CXXFLAGS) $(if $(filter 1,$(USE_RIVR_JS)),-Wno-clobbered,) -c -o $@ $<
 
 $(BUILD)/host/src/media/jit_dsp.o: src/media/jit_dsp.cc $(RIVR_LIB)
 	@mkdir -p $(dir $@)

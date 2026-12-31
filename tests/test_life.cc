@@ -161,6 +161,7 @@ void test_id_storage_follows_live_nodes() {
 
 void test_script_moves_between_documents() {
     Page p("<body><div id=d></div><iframe id=f></iframe></body>");
+    if (!p.js.available()) return;
     CHECK(p.eval("var f = document.getElementById('f'), fd = f.contentDocument, d = document.getElementById('d');"
                  "var e = fd.createElement('b'); e.textContent = 'one'; fd.body.appendChild(e);"
                  "var s = e.ownerDocument === fd; d.appendChild(e); s && e.ownerDocument === document && d.innerHTML") ==

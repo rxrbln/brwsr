@@ -333,6 +333,7 @@ void test_real_time_pacing() {
 } // namespace
 
 void run_jsrt_tests() {
+    if (!brwsr::JsEngine().available()) return;
     test_event_dispatch();
     test_dom_writes();
     test_inline_handler_gc();
