@@ -726,8 +726,12 @@ void filter_image_row(const DrawCmd& cmd, uint8_t* px, int n) {
 }
 
 void draw_image(Surface& sf, const DrawCmd& cmd, Rect dst, CornerRadii radii) {
-    if (!cmd.image || !cmd.image->valid() || dst.empty()) return;
+    if (!cmd.image || dst.empty()) return;
     const Image& img = *cmd.image;
+#ifndef BRWSR_KRNL
+    std::lock_guard<std::mutex> lk(img.pixels_mu);
+#endif
+    if (!img.valid_unlocked()) return;
     const uint32_t op = clamp_u8(std::clamp(cmd.opacity, 0.0f, 1.0f) * 255.0f);
     if (op == 0) return;
     const ImagePlacement pl = place_image(cmd, sf.map(cmd.tile), dst);
@@ -1093,7 +1097,7 @@ private:
             draw_text(sf, cmd, _fonts, r, std::max(1.0f, cmd.font_size * sf.scale));
             break;
         case DrawOp::Image:
-            if (cmd.image && !cmd.image->valid() && cmd.image->deferred_svg)
+            if (cmd.image && cmd.image->has_deferred_svg.load(std::memory_order_acquire))
                 materialize_deferred_svg(*cmd.image, &_fonts);
             draw_image(sf, cmd, r, cr);
             break;

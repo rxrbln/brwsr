@@ -27,6 +27,7 @@
 #include "core/url.h"
 #include "css/css.h"
 #include "css/style.h"
+#include "gfx/canvas.h"
 #include "gfx/font.h"
 #include "gfx/gl_gpu_accel.h"
 #include "gfx/gl_tex_retire.h"
@@ -35,6 +36,8 @@
 #include "gfx/image.h"
 #include "gfx/paint.h"
 #include "gfx/svg.h"
+#include "gfx/webgl.h"
+#include "abi/endian.h"
 #include "html/parser.h"
 #include "js/js_engine.h"
 #include "layout/layout.h"
@@ -9128,6 +9131,246 @@ void test_phase1_net_cors_csp_tls_security() {
     }
 }
 
+void test_phase1_gfx_webgl_svg_avif_woff_security() {
+    using namespace brwsr;
+    FontEngine fonts;
+
+    // 1. H-2: DeferredSvgSpec materializes cleanly AFTER the original Document / <svg> Node is destroyed
+    {
+        std::shared_ptr<Image> deferred_img;
+        {
+            auto doc = parse_html(R"HTML(<!doctype html><html><body style="margin:0">
+                <svg style="display:none"><defs><symbol id="ext-red-box" viewBox="0 0 32 32"><rect width="32" height="32" fill="#e11d48"/></symbol></defs></svg>
+                <div style="height:2400px"></div>
+                <svg id="below-fold" width="32" height="32" viewBox="0 0 32 32"><use href="#ext-red-box"/></svg>
+            </body></html>)HTML");
+            CHECK(doc != nullptr);
+            StyleMap styles = compute_styles(*doc, {}, 800.0f, 600.0f);
+            ImageCache images;
+            auto layout = compute_layout(*doc, styles, fonts, images, 800.0f, 600.0f);
+            CHECK(layout != nullptr);
+            Node* svg_node = doc->get_element_by_id("below-fold");
+            CHECK(svg_node != nullptr);
+            const LayoutBox* svg_box = layout->find_box(svg_node);
+            CHECK(svg_box != nullptr && svg_box->image != nullptr);
+            deferred_img = svg_box->image;
+            CHECK(deferred_img->has_deferred_svg.load(std::memory_order_acquire));
+            CHECK(!deferred_img->valid());
+            CHECK(deferred_img->deferred_svg != nullptr);
+            CHECK(deferred_img->deferred_svg->node != nullptr);
+            CHECK(deferred_img->deferred_svg->node->owner_doc == nullptr);
+        }
+        // Original Document, StyleMap, and LayoutBox are now completely destroyed!
+        CHECK(materialize_deferred_svg(*deferred_img, &fonts));
+        CHECK(deferred_img->valid());
+        CHECK(!deferred_img->has_deferred_svg.load(std::memory_order_acquire));
+        CHECK(deferred_img->width == 32 && deferred_img->height == 32);
+        const size_t mid = (16u * 32u + 16u) * 4u;
+        CHECK(deferred_img->rgba.size() == 32u * 32u * 4u);
+        CHECK(deferred_img->rgba[mid + 0] > 200 && deferred_img->rgba[mid + 1] < 60 && deferred_img->rgba[mid + 3] == 255);
+    }
+
+    // 2. Canvas2D concurrent resize/draw safety (no gl_tex_id mutation on engine thread, pixels_mu safe)
+    {
+        Canvas2D c(nullptr, 64, 64);
+        CHECK(c.image() != nullptr);
+        CHECK(c.image()->gl_tex_id == 0);
+        c.set_fill_color(Color::rgb(20, 180, 90));
+        c.fill_rect(0, 0, 64, 64);
+        c.resize(32, 48);
+        CHECK(c.image()->gl_tex_id == 0);
+        CHECK(c.image()->width == 32 && c.image()->height == 48 && c.image()->valid());
+#ifndef BRWSR_KRNL
+        std::atomic<bool> done{false};
+        std::shared_ptr<Image> img = c.image();
+        std::thread reader([&]() {
+            while (!done.load(std::memory_order_acquire)) {
+                (void)img->valid();
+                std::lock_guard<std::mutex> lk(img->pixels_mu);
+                if (img->valid_unlocked()) {
+                    const size_t expect = static_cast<size_t>(img->width) * static_cast<size_t>(img->height) * 4u;
+                    CHECK(img->active_rgba().size() == expect);
+                }
+            }
+        });
+        for (int i = 0; i < 64; ++i) {
+            c.resize(16 + (i % 7) * 8, 16 + (i % 5) * 8);
+            c.set_fill_color(Color::rgb(static_cast<uint8_t>(i * 3), 100, 200));
+            c.fill_rect(0, 0, 16, 16);
+        }
+        done.store(true, std::memory_order_release);
+        reader.join();
+#endif
+    }
+
+    // 3. H-3: WebGL rejects drawElements* with EBO=0 and out-of-bounds EBO offsets; readPixels rejects huge dims
+    {
+        WebGLContext gl(64, 64, false);
+        while (gl.get_error() != 0u) {}
+
+        // EBO == 0 MUST be rejected (never cast offset to raw CPU pointer!)
+        gl.draw_elements(0x0004u /* TRIANGLES */, 3, 0x1403u /* UNSIGNED_SHORT */, 0x123456);
+        CHECK(gl.get_error() != 0u);
+
+        gl.draw_elements_instanced(0x0004u, 3, 0x1403u, 0x1000, 2);
+        CHECK(gl.get_error() != 0u);
+
+        gl.draw_range_elements(0x0004u, 0, 2, 3, 0x1403u, 0x1000);
+        CHECK(gl.get_error() != 0u);
+
+        // Bind a 6-byte EBO (3 uint16 indices) and test OOB offset + overflowing count
+        uint32_t ebo = gl.create_buffer();
+        gl.bind_buffer(0x8893u /* ELEMENT_ARRAY_BUFFER */, ebo);
+        const uint8_t idx_bytes[6] = {0, 0, 1, 0, 2, 0};
+        gl.buffer_data(0x8893u, idx_bytes, sizeof(idx_bytes), 0x88E4u /* STATIC_DRAW */);
+        CHECK(gl.get_error() == 0u);
+
+        // offset 4 + 3*2 = 10 > 6 -> rejected
+        gl.draw_elements(0x0004u, 3, 0x1403u, 4);
+        CHECK(gl.get_error() != 0u);
+
+        // Overflowing index byte size -> rejected
+        gl.draw_elements(0x0004u, 1000000000, 0x1405u /* UNSIGNED_INT */, 0);
+        CHECK(gl.get_error() != 0u);
+
+        // OOB bufferSubData -> rejected
+        const uint8_t sub4[4] = {1, 2, 3, 4};
+        gl.buffer_sub_data(0x8893u, 4, sub4, sizeof(sub4));
+        CHECK(gl.get_error() != 0u);
+
+        // Huge / overflowing / negative readPixels dimensions -> rejected cleanly without allocation
+        std::vector<uint8_t> px;
+        gl.read_pixels(0, 0, 30000, 30000, px);
+        CHECK(px.empty());
+        gl.read_pixels(0, 0, 16384, 16384, px); // 1 GiB > 256 MiB cap
+        CHECK(px.empty());
+        gl.read_pixels(0, 0, -4, 4, px);
+        CHECK(px.empty());
+    }
+
+    // 4. H-7: Malformed WOFF1 cumulative decompression bomb & malformed AVIF grid tile/pixel bombs
+    {
+        // WOFF1 with 20 tables each claiming 16 MiB orig_len (320 MiB > 64 MiB cumulative cap)
+        const uint16_t num_tables = 20;
+        std::vector<uint8_t> woff(44u + static_cast<size_t>(num_tables) * 20u + 16u, 0);
+        std::memcpy(woff.data(), "wOFF", 4);
+        abi::wr_be32(woff.data() + 4, 0x00010000u); // TTF flavor
+        abi::wr_be32(woff.data() + 8, static_cast<uint32_t>(woff.size()));
+        abi::wr_be16(woff.data() + 12, num_tables);
+        const uint32_t payload_off = static_cast<uint32_t>(44u + static_cast<size_t>(num_tables) * 20u);
+        for (uint16_t i = 0; i < num_tables; ++i) {
+            uint8_t* ent = woff.data() + 44u + static_cast<size_t>(i) * 20u;
+            abi::wr_be32(ent + 0, 0x676C7966u + i);
+            abi::wr_be32(ent + 4, payload_off);
+            abi::wr_be32(ent + 8, 8u);             // comp_len
+            abi::wr_be32(ent + 12, 16u << 20);     // orig_len = 16 MiB each -> 320 MiB total
+            abi::wr_be32(ent + 16, 0u);
+        }
+        CHECK(!fonts.register_web_font("Woff1BombTest", 400, false, woff.data(), woff.size()));
+
+        // Helper to craft a minimal ISOBMFF AVIF container with a 'grid' primary item
+        auto make_avif_grid = [](uint8_t rows_m1, uint8_t cols_m1, uint32_t gw, uint32_t gh) {
+            auto mk_box = [](const char type[4], const std::vector<uint8_t>& body) {
+                std::vector<uint8_t> b(8u + body.size(), 0);
+                abi::wr_be32(b.data(), static_cast<uint32_t>(b.size()));
+                std::memcpy(b.data() + 4, type, 4);
+                if (!body.empty()) std::memcpy(b.data() + 8, body.data(), body.size());
+                return b;
+            };
+            // ftyp: major 'avif', minor 0, compat 'mif1'
+            std::vector<uint8_t> ftyp_body = {'a','v','i','f', 0,0,0,0, 'm','i','f','1'};
+            auto ftyp = mk_box("ftyp", ftyp_body);
+
+            // grid payload (version=0, flags=1 -> 32-bit width/height)
+            std::vector<uint8_t> grid_pay(12, 0);
+            grid_pay[0] = 0;
+            grid_pay[1] = 1; // field32
+            grid_pay[2] = rows_m1;
+            grid_pay[3] = cols_m1;
+            abi::wr_be32(grid_pay.data() + 4, gw);
+            abi::wr_be32(grid_pay.data() + 8, gh);
+            auto idat = mk_box("idat", grid_pay);
+
+            // pitm (version 0, item_id = 1)
+            std::vector<uint8_t> pitm_body = {0,0,0,0, 0,1};
+            auto pitm = mk_box("pitm", pitm_body);
+
+            // infe (version 2, item_id = 1, prot = 0, type = 'grid')
+            std::vector<uint8_t> infe_body = {2,0,0,0, 0,1, 0,0, 'g','r','i','d', 0};
+            auto infe = mk_box("infe", infe_body);
+            std::vector<uint8_t> iinf_body = {0,0,0,0, 0,1};
+            iinf_body.insert(iinf_body.end(), infe.begin(), infe.end());
+            auto iinf = mk_box("iinf", iinf_body);
+
+            // iloc (version 1, offset_size=4, length_size=4, base_offset_size=0, index_size=0,
+            //       item_count=1, item_id=1, construction_method=1 (idat), dref=0, ext_count=1, off=0, len=12)
+            std::vector<uint8_t> iloc_body = {
+                1,0,0,0,
+                0x44, 0x00,
+                0, 1,       // item_count = 1
+                0, 1,       // item_id = 1
+                0, 1,       // construction_method = 1 (idat)
+                0, 0,       // data_reference_index = 0
+                0, 1,       // extent_count = 1
+                0,0,0,0,    // extent_offset = 0
+                0,0,0,12    // extent_length = 12
+            };
+            auto iloc = mk_box("iloc", iloc_body);
+
+            std::vector<uint8_t> meta_body = {0,0,0,0}; // fullbox header
+            for (const auto& sub : {pitm, iinf, iloc, idat})
+                meta_body.insert(meta_body.end(), sub.begin(), sub.end());
+            auto meta = mk_box("meta", meta_body);
+
+            std::vector<uint8_t> file = ftyp;
+            file.insert(file.end(), meta.begin(), meta.end());
+            return file;
+        };
+
+        Image img;
+        auto avif_tile_bomb = make_avif_grid(255, 255, 1024, 1024); // 65,536 tiles -> rejected!
+        CHECK(!decode_image(avif_tile_bomb.data(), avif_tile_bomb.size(), img));
+        auto avif_dim_bomb = make_avif_grid(0, 0, 16384, 16384); // 256 MP (1 GiB) > 64 MP cap -> rejected!
+        CHECK(!decode_image(avif_dim_bomb.data(), avif_dim_bomb.size(), img));
+    }
+
+    // 5. M-4: Exponential SVG <use> bomb terminates promptly; 2,000-deep DOM completes style + layout safely
+    {
+        std::string svg_bomb = R"(<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64"><defs>)";
+        svg_bomb += R"(<g id="b0"><rect width="4" height="4" fill="#000"/></g>)";
+        for (int lvl = 1; lvl <= 8; ++lvl) {
+            svg_bomb += "<g id=\"b" + std::to_string(lvl) + "\">";
+            for (int k = 0; k < 10; ++k) {
+                svg_bomb += "<use href=\"#b" + std::to_string(lvl - 1) + "\"/>";
+            }
+            svg_bomb += "</g>";
+        }
+        svg_bomb += R"(</defs><use href="#b8"/></svg>)";
+        Image svg_out;
+        CHECK(decode_svg(svg_bomb, 64, 64, Color::black(), svg_out, &fonts));
+        CHECK(svg_out.valid());
+
+        // 2,000-deep nested <div> DOM tree (exceeds parser cap via programmatic construction)
+        Document deep_doc;
+        auto html_n = deep_doc.create_element("html");
+        auto body_n = deep_doc.create_element("body");
+        Node* cur = body_n.get();
+        for (int i = 0; i < 2000; ++i) {
+            auto d = deep_doc.create_element("div");
+            cur = cur->append_child(std::move(d));
+        }
+        cur->append_child(deep_doc.create_text("deep"));
+        html_n->append_child(std::move(body_n));
+        deep_doc.root->append_child(std::move(html_n));
+
+        StyleMap deep_styles = compute_styles(deep_doc, {}, 800.0f, 600.0f);
+        CHECK(!deep_styles.empty());
+        ImageCache empty_images;
+        auto deep_layout = compute_layout(deep_doc, deep_styles, fonts, empty_images, 800.0f, 600.0f);
+        CHECK(deep_layout != nullptr);
+    }
+}
+
 } // namespace
 
 void record_test_result(bool ok, const char* file, int line, const char* expr) {
@@ -9205,6 +9448,7 @@ int main() {
     test_phase1_js_sop_dom_wasm_security();
     test_phase1_net_cors_csp_tls_security();
     test_kernel_org_css_layout_paint_regressions();
+    test_phase1_gfx_webgl_svg_avif_woff_security();
 
     std::printf("brwsr tests: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

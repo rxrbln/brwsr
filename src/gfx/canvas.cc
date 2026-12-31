@@ -5,7 +5,6 @@
 #include "gfx/canvas.h"
 #include "core/str.h"
 #include "gfx/blur.h"
-#include "gfx/gl_tex_retire.h"
 #include "gfx/glyph_outline.h"
 #include "gfx/image_sampler.h"
 #include "gfx/layer_ops.h"
@@ -65,16 +64,16 @@ void Canvas2D::resize(int width, int height) {
         w = h = 0;
     }
     if (!_img) _img = std::make_shared<Image>();
-    if (_img->gl_tex_id != 0 && (_img->width != w || _img->height != h)) {
-        retire_gl_texture(_img->gl_tex_id);
-        _img->gl_tex_id = 0;
-        _img->gl_tex_version = 0;
+    {
+#ifndef BRWSR_KRNL
+        std::lock_guard<std::mutex> lk(_img->pixels_mu);
+#endif
+        _img->width = w;
+        _img->height = h;
+        _img->rgba.assign(static_cast<size_t>(w) * h * 4, 0);
+        _img->anim_version.fetch_add(1u, std::memory_order_release);
+        _img->content_version.fetch_add(1u, std::memory_order_release);
     }
-    _img->width = w;
-    _img->height = h;
-    _img->rgba.assign(static_cast<size_t>(w) * h * 4, 0);
-    ++_img->anim_version;
-    ++_img->content_version;
     _state = State{};
     _stack.clear();
     _unsaved = 0;
@@ -84,10 +83,9 @@ void Canvas2D::resize(int width, int height) {
 }
 
 void Canvas2D::mark_mutated() {
-    // Keep existing gl_tex_id alive so GlRenderer updates it in-place with glTexSubImage2D!
     if (_img) {
-        ++_img->anim_version;
-        ++_img->content_version;
+        _img->anim_version.fetch_add(1u, std::memory_order_release);
+        _img->content_version.fetch_add(1u, std::memory_order_release);
     }
 }
 
@@ -337,6 +335,7 @@ struct Canvas2D::PaintSource {
     Color color;
     const CanvasShader* shader = nullptr;
     GradientRamp ramp;
+    Image snap;
     ImageSampler sampler;
     Affine inv; // from canvas pixels to the gradient or image
 
@@ -348,8 +347,17 @@ struct Canvas2D::PaintSource {
         kind = Kind::Nothing;
         const CanvasShader& sh = *shader;
         if (sh.type == CanvasShader::Type::Pattern) {
-            if (!sh.image || !sh.image->valid() || !xf.mul(sh.pattern_xf).invert(inv)) return;
-            set_image(*sh.image, smoothing);
+            if (!sh.image || !xf.mul(sh.pattern_xf).invert(inv)) return;
+            {
+#ifndef BRWSR_KRNL
+                std::lock_guard<std::mutex> slk(sh.image->pixels_mu);
+#endif
+                if (!sh.image->valid_unlocked()) return;
+                snap.width = sh.image->width;
+                snap.height = sh.image->height;
+                snap.rgba = sh.image->active_rgba();
+            }
+            set_image(snap, smoothing);
             sampler.set_edges(sh.repeat_x ? ImageSampler::Edge::Repeat : ImageSampler::Edge::Transparent,
                               sh.repeat_y ? ImageSampler::Edge::Repeat : ImageSampler::Edge::Transparent);
             return;
@@ -521,43 +529,49 @@ void Canvas2D::composite(const Shape& shape, const PixelRect& area, const PaintS
 }
 
 void Canvas2D::paint(const Shape& shape, const PixelRect& bounds, const PaintSource& src) {
-    if (!_img || !_img->valid() || src.kind == PaintSource::Kind::Nothing) return;
-    const PixelRect box = clip_box();
-    const uint32_t alpha = clamp_u8(_state.global_alpha * 255.0f);
-    const CanvasComposite op = _state.composite;
-    if (box.empty()) return;
+    if (!_img || src.kind == PaintSource::Kind::Nothing) return;
+    {
+#ifndef BRWSR_KRNL
+        std::lock_guard<std::mutex> lk(_img->pixels_mu);
+#endif
+        if (!_img->valid_unlocked()) return;
+        const PixelRect box = clip_box();
+        const uint32_t alpha = clamp_u8(_state.global_alpha * 255.0f);
+        const CanvasComposite op = _state.composite;
+        if (box.empty()) return;
 
-    if (_state.shadow_color.a && (_state.shadow_blur > 0.0f || _state.shadow_x != 0.0f || _state.shadow_y != 0.0f)) {
-        const float sigma = _state.shadow_blur * 0.5f;
-        auto whole = [](float v) { return static_cast<int>(std::round(std::clamp(v, -1e8f, 1e8f))); };
-        const int dx = whole(_state.shadow_x), dy = whole(_state.shadow_y);
-        // Parts of the shape around the visible area reach into it, but not from arbitrarily far away.
-        constexpr int64_t kMaxShadowPixels = int64_t{1} << 26;
-        int m = std::min(blur_margin(sigma), std::max(_img->width, _img->height));
-        while (m > 0 && (static_cast<int64_t>(box.x1) - box.x0 + m * 2) * (static_cast<int64_t>(box.y1) - box.y0 + m * 2) > kMaxShadowPixels) m /= 2;
-        const PixelRect need{box.x0 - dx - m, box.y0 - dy - m, box.x1 - dx + m, box.y1 - dy + m};
-        const PixelRect r = need.intersect({bounds.x0 - m, bounds.y0 - m, bounds.x1 + m, bounds.y1 + m});
-        if (!r.empty()) {
-            const int rw = r.x1 - r.x0, rh = r.y1 - r.y0;
-            std::vector<uint8_t> a(static_cast<size_t>(rw) * static_cast<size_t>(rh)), line(static_cast<size_t>(rw) * 4u);
-            shape(r, [&](int y, int x0, int x1, const uint8_t* cov) {
-                uint8_t* o = a.data() + static_cast<size_t>(y - r.y0) * static_cast<size_t>(rw) + (x0 - r.x0);
-                src.row(y, x0, x1 - x0, line.data());
-                for (int i = 0; i < x1 - x0; ++i) o[i] = div255_round(static_cast<uint32_t>(cov[i]) * line[static_cast<size_t>(i) * 4u + 3u]);
-            });
-            gaussian_blur(a.data(), rw, rh, 1, sigma, sigma);
-            const Shape blurred = [&](const PixelRect& area, const CoverageRow& row) {
-                for (int y = area.y0; y < area.y1; ++y)
-                    row(y, area.x0, area.x1, a.data() + static_cast<size_t>(y - dy - r.y0) * static_cast<size_t>(rw) + (area.x0 - dx - r.x0));
-            };
-            const PixelRect at = box.intersect({r.x0 + dx, r.y0 + dy, r.x1 + dx, r.y1 + dy});
-            if (!covers_whole_clip(op)) composite(blurred, at, PaintSource(_state.shadow_color), alpha, op);
-            else if (op != CanvasComposite::Copy)
-                composite([&](const PixelRect& area, const CoverageRow& row) { if (!at.empty()) blurred(area.intersect(at), row); },
-                          box, PaintSource(_state.shadow_color), alpha, op);
+        if (_state.shadow_color.a && (_state.shadow_blur > 0.0f || _state.shadow_x != 0.0f || _state.shadow_y != 0.0f)) {
+            const float sigma = _state.shadow_blur * 0.5f;
+            auto whole = [](float v) { return static_cast<int>(std::round(std::clamp(v, -1e8f, 1e8f))); };
+            const int dx = whole(_state.shadow_x), dy = whole(_state.shadow_y);
+            // Parts of the shape around the visible area reach into it, but not from arbitrarily far away.
+            constexpr int64_t kMaxShadowPixels = int64_t{1} << 26;
+            int m = std::min(blur_margin(sigma), std::max(_img->width, _img->height));
+            while (m > 0 && (static_cast<int64_t>(box.x1) - box.x0 + m * 2) * (static_cast<int64_t>(box.y1) - box.y0 + m * 2) > kMaxShadowPixels) m /= 2;
+            const PixelRect need{box.x0 - dx - m, box.y0 - dy - m, box.x1 - dx + m, box.y1 - dy + m};
+            const PixelRect r = need.intersect({bounds.x0 - m, bounds.y0 - m, bounds.x1 + m, bounds.y1 + m});
+            if (!r.empty()) {
+                const int rw = r.x1 - r.x0, rh = r.y1 - r.y0;
+                std::vector<uint8_t> a(static_cast<size_t>(rw) * static_cast<size_t>(rh)), line(static_cast<size_t>(rw) * 4u);
+                shape(r, [&](int y, int x0, int x1, const uint8_t* cov) {
+                    uint8_t* o = a.data() + static_cast<size_t>(y - r.y0) * static_cast<size_t>(rw) + (x0 - r.x0);
+                    src.row(y, x0, x1 - x0, line.data());
+                    for (int i = 0; i < x1 - x0; ++i) o[i] = div255_round(static_cast<uint32_t>(cov[i]) * line[static_cast<size_t>(i) * 4u + 3u]);
+                });
+                gaussian_blur(a.data(), rw, rh, 1, sigma, sigma);
+                const Shape blurred = [&](const PixelRect& area, const CoverageRow& row) {
+                    for (int y = area.y0; y < area.y1; ++y)
+                        row(y, area.x0, area.x1, a.data() + static_cast<size_t>(y - dy - r.y0) * static_cast<size_t>(rw) + (area.x0 - dx - r.x0));
+                };
+                const PixelRect at = box.intersect({r.x0 + dx, r.y0 + dy, r.x1 + dx, r.y1 + dy});
+                if (!covers_whole_clip(op)) composite(blurred, at, PaintSource(_state.shadow_color), alpha, op);
+                else if (op != CanvasComposite::Copy)
+                    composite([&](const PixelRect& area, const CoverageRow& row) { if (!at.empty()) blurred(area.intersect(at), row); },
+                              box, PaintSource(_state.shadow_color), alpha, op);
+            }
         }
+        composite(shape, covers_whole_clip(op) ? box : box.intersect(bounds), src, alpha, op);
     }
-    composite(shape, covers_whole_clip(op) ? box : box.intersect(bounds), src, alpha, op);
     mark_mutated();
 }
 
@@ -571,17 +585,23 @@ std::vector<Subpath> Canvas2D::outline(const std::vector<Subpath>& polys) const 
 }
 
 void Canvas2D::clear_rect(float x, float y, float w, float h) {
-    if (!_img || !_img->valid() || !all_finite({x, y, w, h}) || w == 0.0f || h == 0.0f) return;
-    const PaintSource opaque(Color::black());
-    if (axis_aligned(_state.xf)) {
-        const auto r = map_rect(_state.xf, x, y, w, h);
-        composite([&](const PixelRect& area, const CoverageRow& row) { rect_rows(r[0], r[1], r[2], r[3], area, row); },
-                  clip_box(), opaque, 255u, CanvasComposite::DestinationOut);
-    } else {
-        std::vector<Subpath> polys{rect_path(x, y, w, h)};
-        transform_paths(polys, _state.xf);
-        composite([&](const PixelRect& area, const CoverageRow& row) { fill_path(polys, false, area, row); },
-                  clip_box(), opaque, 255u, CanvasComposite::DestinationOut);
+    if (!_img || !all_finite({x, y, w, h}) || w == 0.0f || h == 0.0f) return;
+    {
+#ifndef BRWSR_KRNL
+        std::lock_guard<std::mutex> lk(_img->pixels_mu);
+#endif
+        if (!_img->valid_unlocked()) return;
+        const PaintSource opaque(Color::black());
+        if (axis_aligned(_state.xf)) {
+            const auto r = map_rect(_state.xf, x, y, w, h);
+            composite([&](const PixelRect& area, const CoverageRow& row) { rect_rows(r[0], r[1], r[2], r[3], area, row); },
+                      clip_box(), opaque, 255u, CanvasComposite::DestinationOut);
+        } else {
+            std::vector<Subpath> polys{rect_path(x, y, w, h)};
+            transform_paths(polys, _state.xf);
+            composite([&](const PixelRect& area, const CoverageRow& row) { fill_path(polys, false, area, row); },
+                      clip_box(), opaque, 255u, CanvasComposite::DestinationOut);
+        }
     }
     mark_mutated();
 }
@@ -901,23 +921,33 @@ void Canvas2D::stroke_text(std::string_view text, float x, float y, FontEngine& 
 
 void Canvas2D::draw_image(const Image& src, float sx, float sy, float sw, float sh,
                           float dx, float dy, float dw, float dh) {
-    if (!_img || !src.valid() || !all_finite({sx, sy, sw, sh, dx, dy, dw, dh})) return;
+    if (!_img || !all_finite({sx, sy, sw, sh, dx, dy, dw, dh})) return;
     // Negative sizes name the opposite corner and do not mirror the image.
     if (sw < 0.0f) { sx += sw; sw = -sw; }
     if (sh < 0.0f) { sy += sh; sh = -sh; }
     if (dw < 0.0f) { dx += dw; dw = -dw; }
     if (dh < 0.0f) { dy += dh; dh = -dh; }
     if (!(sw > 0.0f && sh > 0.0f && dw > 0.0f && dh > 0.0f)) return;
+    Image src_snap;
+    {
+#ifndef BRWSR_KRNL
+        std::lock_guard<std::mutex> slk(src.pixels_mu);
+#endif
+        if (!src.valid_unlocked()) return;
+        src_snap.width = src.width;
+        src_snap.height = src.height;
+        src_snap.rgba = src.active_rgba();
+    }
     // Only the part of the source inside the image is drawn.
     const float kx = dw / sw, ky = dh / sh;
     const float cx0 = std::max(sx, 0.0f), cy0 = std::max(sy, 0.0f);
-    const float cx1 = std::min(sx + sw, static_cast<float>(src.width)), cy1 = std::min(sy + sh, static_cast<float>(src.height));
+    const float cx1 = std::min(sx + sw, static_cast<float>(src_snap.width)), cy1 = std::min(sy + sh, static_cast<float>(src_snap.height));
     if (!(cx1 > cx0 && cy1 > cy0)) return;
     const float x = dx + (cx0 - sx) * kx, y = dy + (cy0 - sy) * ky, w = (cx1 - cx0) * kx, h = (cy1 - cy0) * ky;
 
     PaintSource paint_src(Color::black());
     if (!_state.xf.mul({kx, 0, 0, ky, dx - sx * kx, dy - sy * ky}).invert(paint_src.inv)) return;
-    paint_src.set_image(src, _state.smoothing);
+    paint_src.set_image(src_snap, _state.smoothing);
     paint_src.sampler.set_bounds(cx0, cy0, cx1, cy1);
 
     std::vector<Subpath> polys{rect_path(x, y, w, h)};
@@ -933,7 +963,11 @@ void Canvas2D::draw_image(const Image& src, float sx, float sy, float sw, float 
 void Canvas2D::get_image_data(int x, int y, int w, int h, std::vector<uint8_t>& out_rgba) const {
     if (w <= 0 || h <= 0 || static_cast<int64_t>(w) * h > kMaxPixels) { out_rgba.clear(); return; }
     out_rgba.assign(static_cast<size_t>(w) * static_cast<size_t>(h) * 4u, 0);
-    if (!_img || !_img->valid()) return;
+    if (!_img) return;
+#ifndef BRWSR_KRNL
+    std::lock_guard<std::mutex> lk(_img->pixels_mu);
+#endif
+    if (!_img->valid_unlocked()) return;
     for (int row = 0; row < h; ++row) {
         int64_t sy = static_cast<int64_t>(y) + row;
         if (sy < 0 || sy >= _img->height) continue;
@@ -948,31 +982,38 @@ void Canvas2D::get_image_data(int x, int y, int w, int h, std::vector<uint8_t>& 
 }
 
 void Canvas2D::put_image_data(const uint8_t* rgba, int w, int h, int dx, int dy) {
-    if (!_img || !_img->valid() || !rgba || w <= 0 || h <= 0) return;
-    if (_img.use_count() > 1) {
-        _img = std::make_shared<Image>(*_img);
-        _img->gl_tex_id = 0;
-        _img->gl_tex_version = 0;
-    }
-    for (int row = 0; row < h; ++row) {
-        int64_t ty = static_cast<int64_t>(dy) + row;
-        if (ty < 0 || ty >= _img->height) continue;
-        for (int col = 0; col < w; ++col) {
-            int64_t tx = static_cast<int64_t>(dx) + col;
-            if (tx < 0 || tx >= _img->width) continue;
-            const uint8_t* sp = rgba + (static_cast<size_t>(row) * w + static_cast<size_t>(col)) * 4u;
-            uint8_t* dp = _img->rgba.data() + (static_cast<size_t>(ty) * _img->width + static_cast<size_t>(tx)) * 4u;
-            std::memcpy(dp, sp, 4);
+    if (!_img || !rgba || w <= 0 || h <= 0) return;
+    {
+#ifndef BRWSR_KRNL
+        std::lock_guard<std::mutex> lk(_img->pixels_mu);
+#endif
+        if (!_img->valid_unlocked()) return;
+        for (int row = 0; row < h; ++row) {
+            int64_t ty = static_cast<int64_t>(dy) + row;
+            if (ty < 0 || ty >= _img->height) continue;
+            for (int col = 0; col < w; ++col) {
+                int64_t tx = static_cast<int64_t>(dx) + col;
+                if (tx < 0 || tx >= _img->width) continue;
+                const uint8_t* sp = rgba + (static_cast<size_t>(row) * w + static_cast<size_t>(col)) * 4u;
+                uint8_t* dp = _img->rgba.data() + (static_cast<size_t>(ty) * _img->width + static_cast<size_t>(tx)) * 4u;
+                std::memcpy(dp, sp, 4);
+            }
         }
     }
     mark_mutated();
 }
 
 std::string Canvas2D::to_data_url_png() const {
-    if (!_img || !_img->valid()) return "data:image/png;base64,";
+    if (!_img) return "data:image/png;base64,";
     std::vector<uint8_t> png;
-    if (!usr::encode_png_rgba(_img->width, _img->height, _img->rgba.data(), png))
-        return "data:image/png;base64,";
+    {
+#ifndef BRWSR_KRNL
+        std::lock_guard<std::mutex> lk(_img->pixels_mu);
+#endif
+        if (!_img->valid_unlocked()) return "data:image/png;base64,";
+        if (!usr::encode_png_rgba(_img->width, _img->height, _img->rgba.data(), png))
+            return "data:image/png;base64,";
+    }
     return "data:image/png;base64," + base64_encode(png.data(), png.size());
 }
 

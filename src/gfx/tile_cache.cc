@@ -115,7 +115,7 @@ void prewarm_glyphs_for_range(const DisplayList& dl, FontEngine& fonts,
         if (cmd.op == DrawOp::PushTransform) { ++xform_depth; continue; }
         if (cmd.op == DrawOp::PopTransform) { if (xform_depth > 0) --xform_depth; continue; }
 
-        if (cmd.op == DrawOp::Image && cmd.image && cmd.image->deferred_svg && !cmd.image->valid()) {
+        if (cmd.op == DrawOp::Image && cmd.image && cmd.image->has_deferred_svg.load(std::memory_order_acquire)) {
             if (xform_depth != 0 || (cmd.rect.y + cmd.rect.h >= min_y0_css && cmd.rect.y <= max_y1_css)) {
                 materialize_deferred_svg(*cmd.image, &fonts);
             }
@@ -281,12 +281,19 @@ uint64_t hash_draw_cmd(uint64_t h, const DrawCmd& cmd) {
         fnv_mix_float(h, cmd.filter_brightness);
         fnv_mix_float(h, cmd.filter_grayscale);
         if (cmd.image) {
+            int iw = 0, ih = 0;
+            {
+#ifndef BRWSR_KRNL
+                std::lock_guard<std::mutex> lk(cmd.image->pixels_mu);
+#endif
+                iw = cmd.image->width;
+                ih = cmd.image->height;
+            }
             fnv_mix_u64(h, cmd.image->image_id);
-            fnv_mix_u32(h, static_cast<uint32_t>(cmd.image->width));
-            fnv_mix_u32(h, static_cast<uint32_t>(cmd.image->height));
-            fnv_mix_u32(h, cmd.image->content_version);
-            fnv_mix_u64(h, cmd.image->anim_version);
-            fnv_mix_u32(h, cmd.image->gl_tex_id);
+            fnv_mix_u32(h, static_cast<uint32_t>(iw));
+            fnv_mix_u32(h, static_cast<uint32_t>(ih));
+            fnv_mix_u32(h, cmd.image->content_version.load(std::memory_order_acquire));
+            fnv_mix_u64(h, cmd.image->anim_version.load(std::memory_order_acquire));
         }
         break;
     case DrawOp::PushLayer:

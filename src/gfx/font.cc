@@ -1684,11 +1684,30 @@ namespace {
 
 // Unpacks WOFF 1.0 ("wOFF", RFC/W3C WOFF File Format 1.0) into a standard SFNT/TTF byte buffer.
 bool unpack_woff1(const uint8_t* data, size_t len, std::vector<uint8_t>& out_sfnt) {
+    constexpr uint32_t kMaxWoff1TableBytes = 32u << 20;      // 32 MiB per table
+    constexpr uint64_t kMaxWoff1TotalSfntBytes = 64ULL << 20; // 64 MiB cumulative SFNT cap
     if (!data || len < 44 || std::memcmp(data, "wOFF", 4) != 0) return false;
     uint32_t flavor = abi::rd_be32(data + 4);
     uint16_t num_tables = abi::rd_be16(data + 12);
     if (num_tables == 0 || num_tables > 256) return false;
     if (44u + static_cast<size_t>(num_tables) * 20u > len) return false;
+
+    const size_t hdr_sz = 12u + static_cast<size_t>(num_tables) * 16u;
+    uint64_t planned_total = static_cast<uint64_t>(hdr_sz);
+    for (uint16_t i = 0; i < num_tables; ++i) {
+        const uint8_t* ent = data + 44u + static_cast<size_t>(i) * 20u;
+        const uint32_t off = abi::rd_be32(ent + 4);
+        const uint32_t comp_len = abi::rd_be32(ent + 8);
+        const uint32_t orig_len = abi::rd_be32(ent + 12);
+        if (comp_len > len || off > len - comp_len) return false;
+        if (comp_len > orig_len) return false;
+        if (orig_len > kMaxWoff1TableBytes) return false;
+        const uint64_t padded = (static_cast<uint64_t>(orig_len) + 3ULL) & ~3ULL;
+        if (padded > kMaxWoff1TotalSfntBytes || planned_total > kMaxWoff1TotalSfntBytes - padded) {
+            return false; // Guard against cumulative multi-table decompression bomb
+        }
+        planned_total += padded;
+    }
 
     uint16_t search_range = 1, entry_selector = 0;
     while (static_cast<uint32_t>(search_range) * 2u <= num_tables) {
@@ -1698,7 +1717,8 @@ bool unpack_woff1(const uint8_t* data, size_t len, std::vector<uint8_t>& out_sfn
     search_range = static_cast<uint16_t>(search_range * 16u);
     uint16_t range_shift = static_cast<uint16_t>(num_tables * 16u - search_range);
 
-    size_t hdr_sz = 12u + static_cast<size_t>(num_tables) * 16u;
+    out_sfnt.clear();
+    out_sfnt.reserve(static_cast<size_t>(planned_total));
     out_sfnt.assign(hdr_sz, 0);
     abi::wr_be32(out_sfnt.data() + 0, flavor);
     abi::wr_be16(out_sfnt.data() + 4, num_tables);
@@ -1714,18 +1734,27 @@ bool unpack_woff1(const uint8_t* data, size_t len, std::vector<uint8_t>& out_sfn
         uint32_t orig_len = abi::rd_be32(ent + 12);
         uint32_t orig_csum = abi::rd_be32(ent + 16);
         if (comp_len > len || off > len - comp_len) return false;
-        if (orig_len > (32u << 20)) return false; // Guard against malformed 4 GiB table length bomb
+        if (orig_len > kMaxWoff1TableBytes) return false;
+        const uint64_t padded = (static_cast<uint64_t>(orig_len) + 3ULL) & ~3ULL;
+        if (padded > kMaxWoff1TotalSfntBytes ||
+            static_cast<uint64_t>(out_sfnt.size()) > kMaxWoff1TotalSfntBytes - padded) {
+            out_sfnt.clear();
+            return false;
+        }
 
         std::vector<uint8_t> table_bytes;
         if (comp_len < orig_len) {
             table_bytes.resize(orig_len);
             size_t actual = 0;
             if (!usr::inflate_zlib(data + off, comp_len, table_bytes.data(), table_bytes.size(), &actual) ||
-                actual != orig_len)
+                actual != orig_len) {
+                out_sfnt.clear();
                 return false;
+            }
         } else if (comp_len == orig_len) {
             table_bytes.assign(data + off, data + off + orig_len);
         } else {
+            out_sfnt.clear();
             return false;
         }
 

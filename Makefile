@@ -54,10 +54,13 @@ CORE_SRC := \
 	src/media/live_stream.cc \
 	src/browser/browser.cc
 
+EXTRA_CXXFLAGS ?=
+EXTRA_LDFLAGS  ?=
+
 HOST_CXXFLAGS := $(BITS_FLAG) $(OPT) -g -std=c++20 -Wall -Wextra -Werror \
-	-fno-exceptions -fno-rtti -fno-threadsafe-statics \
-	-Isrc -Ikrnl/include -Ikrnl/user -Ikrnl/lib -MMD -MP
-HOST_LDFLAGS := $(BITS_FLAG) -lpthread -lm
+	-fno-exceptions -fno-rtti \
+	-Isrc -Ikrnl/include -Ikrnl/user -Ikrnl/lib -MMD -MP $(EXTRA_CXXFLAGS)
+HOST_LDFLAGS := $(BITS_FLAG) -lpthread -lm $(EXTRA_LDFLAGS)
 
 ifeq ($(USE_SDL2),1)
 	HOST_CXXFLAGS += -DBRWSR_HAS_SDL2
@@ -77,8 +80,8 @@ ifeq ($(USE_OPENSSL),1)
 endif
 
 RIVR_LIB :=
-RIVR_JS_CXXFLAGS := $(BITS_FLAG) $(OPT) -g -std=c++17 -fno-exceptions -fno-rtti -fno-threadsafe-statics \
-	-Isrc -Ikrnl/include -Ikrnl/user -Ikrnl/lib -Irivr -Irivr/comp -MMD -MP
+RIVR_JS_CXXFLAGS := $(BITS_FLAG) $(OPT) -g -std=c++17 -fno-exceptions -fno-rtti \
+	-Isrc -Ikrnl/include -Ikrnl/user -Ikrnl/lib -Irivr -Irivr/comp -MMD -MP $(EXTRA_CXXFLAGS)
 
 ifeq ($(USE_RIVR_JS),1)
 	HOST_MACHINE := $(shell $(CXX) $(BITS_FLAG) -dumpmachine 2>/dev/null)
@@ -93,7 +96,7 @@ HOST_OBJ := $(CORE_OBJ) $(BUILD)/host/src/browser/async_host.o $(BUILD)/host/src
 MAIN_OBJ := $(BUILD)/host/src/main.o
 TEST_OBJ := $(patsubst %.cc,$(BUILD)/host/%.o,$(sort $(wildcard tests/test_*.cc)))
 
-.PHONY: all test krnl clean
+.PHONY: all test test-asan test-tsan krnl clean
 
 all: $(BUILD)/brwsr
 
@@ -127,6 +130,18 @@ $(BUILD)/test_brwsr: $(HOST_OBJ) $(TEST_OBJ) $(RIVR_LIB)
 
 test: $(BUILD)/test_brwsr
 	$(BUILD)/test_brwsr
+
+test-asan:
+	$(MAKE) BUILD=build_asan OPT=-O1 \
+		EXTRA_CXXFLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer" \
+		EXTRA_LDFLAGS="-fsanitize=address,undefined" \
+		test
+
+test-tsan:
+	$(MAKE) BUILD=build_tsan OPT=-O1 \
+		EXTRA_CXXFLAGS="-fsanitize=thread -fno-omit-frame-pointer" \
+		EXTRA_LDFLAGS="-fsanitize=thread" \
+		test
 
 # ---------------------------------------------------------------------------
 # Native krnl user-space build (freestanding C++20 over wm-srv, libGL, /net)

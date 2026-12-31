@@ -29,6 +29,13 @@ namespace {
 
 // Common GL / WebGL constants (values identical across WebGL 1/2, GLES 2/3, OpenGL 3.3+)
 constexpr uint32_t kGlNoError               = 0x0000u;
+constexpr uint32_t kGlInvalidEnum           = 0x0500u;
+constexpr uint32_t kGlInvalidValue          = 0x0501u;
+constexpr uint32_t kGlInvalidOperation      = 0x0502u;
+constexpr uint32_t kGlOutOfMemory           = 0x0505u;
+
+constexpr uint64_t kMaxWebGlTexBytes        = 256ULL * 1024ULL * 1024ULL; // 256 MiB texture/readback cap
+constexpr uint64_t kMaxWebGlBufferBytes     = 256ULL * 1024ULL * 1024ULL; // 256 MiB buffer cap
 
 constexpr uint32_t kGlDepthBufferBit        = 0x00000100u;
 constexpr uint32_t kGlStencilBufferBit      = 0x00000400u;
@@ -304,33 +311,99 @@ inline uint32_t normalize_rbo_format(uint32_t internalformat) {
     return internalformat;
 }
 
+inline bool compute_pixel_transfer_bytes_2d(int w, int h, uint32_t format, uint32_t type,
+                                            int align_in, int row_len, int skip_rows, int skip_pixels,
+                                            uint64_t& out_bytes) {
+    out_bytes = 0;
+    if (w < 0 || h < 0 || w > 16384 || h > 16384) return false;
+    if (w == 0 || h == 0) return true;
+    const uint64_t bpp = static_cast<uint64_t>(pixel_bytes_per_pixel(format, type));
+    if (bpp == 0) return false;
+    const uint64_t align = static_cast<uint64_t>(std::clamp(align_in, 1, 8));
+    const uint64_t row_px = (row_len > 0) ? static_cast<uint64_t>(row_len) : static_cast<uint64_t>(w);
+    if (row_px > 65536ULL) return false;
+    const uint64_t unaligned = row_px * bpp;
+    const uint64_t stride = (unaligned + align - 1ULL) & ~(align - 1ULL);
+    const uint64_t skip_r = static_cast<uint64_t>(std::max(0, skip_rows));
+    const uint64_t skip_p = static_cast<uint64_t>(std::max(0, skip_pixels));
+    if (skip_r > 65536ULL || skip_p > 65536ULL) return false;
+    const uint64_t row_span = (skip_r + static_cast<uint64_t>(h - 1)) * stride;
+    const uint64_t last_row = (skip_p + static_cast<uint64_t>(w)) * bpp;
+    if (row_span > kMaxWebGlTexBytes || last_row > kMaxWebGlTexBytes - row_span) return false;
+    const uint64_t need = row_span + last_row;
+    if (need > static_cast<uint64_t>(std::numeric_limits<size_t>::max())) return false;
+    out_bytes = need;
+    return true;
+}
+
+inline bool compute_pixel_transfer_bytes_3d(int w, int h, int depth, uint32_t format, uint32_t type,
+                                            int align_in, int row_len, int img_height,
+                                            int skip_rows, int skip_pixels, int skip_images,
+                                            uint64_t& out_bytes) {
+    out_bytes = 0;
+    if (w < 0 || h < 0 || depth < 0 || w > 16384 || h > 16384 || depth > 2048) return false;
+    if (w == 0 || h == 0 || depth == 0) return true;
+    const uint64_t bpp = static_cast<uint64_t>(pixel_bytes_per_pixel(format, type));
+    if (bpp == 0) return false;
+    const uint64_t align = static_cast<uint64_t>(std::clamp(align_in, 1, 8));
+    const uint64_t row_px = (row_len > 0) ? static_cast<uint64_t>(row_len) : static_cast<uint64_t>(w);
+    const uint64_t img_h = (img_height > 0) ? static_cast<uint64_t>(img_height) : static_cast<uint64_t>(h);
+    if (row_px > 65536ULL || img_h > 65536ULL) return false;
+    const uint64_t unaligned = row_px * bpp;
+    const uint64_t stride = (unaligned + align - 1ULL) & ~(align - 1ULL);
+    const uint64_t img_bytes = stride * img_h;
+    if (img_bytes > kMaxWebGlTexBytes) return false;
+    const uint64_t skip_i = static_cast<uint64_t>(std::max(0, skip_images));
+    const uint64_t skip_r = static_cast<uint64_t>(std::max(0, skip_rows));
+    const uint64_t skip_p = static_cast<uint64_t>(std::max(0, skip_pixels));
+    if (skip_i > 65536ULL || skip_r > 65536ULL || skip_p > 65536ULL) return false;
+    const uint64_t images_before = skip_i + static_cast<uint64_t>(depth - 1);
+    if (img_bytes > 0 && images_before > kMaxWebGlTexBytes / img_bytes) return false;
+    const uint64_t slice_off = images_before * img_bytes;
+    const uint64_t row_span = (skip_r + static_cast<uint64_t>(h - 1)) * stride;
+    const uint64_t last_row = (skip_p + static_cast<uint64_t>(w)) * bpp;
+    if (row_span > kMaxWebGlTexBytes - slice_off) return false;
+    if (last_row > kMaxWebGlTexBytes - slice_off - row_span) return false;
+    const uint64_t need = slice_off + row_span + last_row;
+    if (need > static_cast<uint64_t>(std::numeric_limits<size_t>::max())) return false;
+    out_bytes = need;
+    return true;
+}
+
 inline bool prepare_unpacked_pixels_2d(int w, int h, uint32_t format, uint32_t type,
                                        const uint8_t* data, size_t len,
                                        bool flip_y, bool premul_alpha,
                                        int unpack_align, int row_len, int skip_rows, int skip_pixels,
                                        std::vector<uint8_t>& out) {
-    if (!data || w <= 0 || h <= 0) return false;
     if (!flip_y && !premul_alpha) return false;
     if (!data || len == 0 || w <= 0 || h <= 0 || w > 16384 || h > 16384) return false;
 
-    const size_t bpp = pixel_bytes_per_pixel(format, type);
-    const size_t align = static_cast<size_t>(std::max(1, unpack_align));
-    const size_t src_row_pixels = (row_len > 0) ? static_cast<size_t>(row_len) : static_cast<size_t>(w);
-    if (src_row_pixels > 65536u) return false;
-    const size_t unaligned = src_row_pixels * bpp;
-    const size_t src_stride = (unaligned + align - 1u) & ~(align - 1u);
-    const size_t dst_row_bytes = static_cast<size_t>(w) * bpp;
-    const size_t skip_r = static_cast<size_t>(std::max(0, skip_rows));
-    const size_t skip_p = static_cast<size_t>(std::max(0, skip_pixels));
-    if (skip_r > 65536u || skip_p > 65536u) return false;
+    const uint64_t bpp = static_cast<uint64_t>(pixel_bytes_per_pixel(format, type));
+    if (bpp == 0) return false;
+    const uint64_t align = static_cast<uint64_t>(std::clamp(unpack_align, 1, 8));
+    const uint64_t src_row_pixels = (row_len > 0) ? static_cast<uint64_t>(row_len) : static_cast<uint64_t>(w);
+    if (src_row_pixels > 65536ULL) return false;
+    const uint64_t unaligned = src_row_pixels * bpp;
+    const uint64_t src_stride = (unaligned + align - 1ULL) & ~(align - 1ULL);
+    const uint64_t dst_row_bytes64 = static_cast<uint64_t>(w) * bpp;
+    const uint64_t total_bytes64 = dst_row_bytes64 * static_cast<uint64_t>(h);
+    if (total_bytes64 == 0 || total_bytes64 > kMaxWebGlTexBytes ||
+        total_bytes64 > static_cast<uint64_t>(std::numeric_limits<size_t>::max())) {
+        return false;
+    }
+    const uint64_t skip_r = static_cast<uint64_t>(std::max(0, skip_rows));
+    const uint64_t skip_p = static_cast<uint64_t>(std::max(0, skip_pixels));
+    if (skip_r > 65536ULL || skip_p > 65536ULL) return false;
 
-    out.assign(dst_row_bytes * static_cast<size_t>(h), 0);
+    const size_t dst_row_bytes = static_cast<size_t>(dst_row_bytes64);
+    out.assign(static_cast<size_t>(total_bytes64), 0);
     for (int y = 0; y < h; ++y) {
-        const size_t src_y = flip_y ? static_cast<size_t>(h - 1 - y) : static_cast<size_t>(y);
-        const size_t src_off = (skip_r + src_y) * src_stride + skip_p * bpp;
+        const uint64_t src_y = flip_y ? static_cast<uint64_t>(h - 1 - y) : static_cast<uint64_t>(y);
+        const uint64_t src_off64 = (skip_r + src_y) * src_stride + skip_p * bpp;
         uint8_t* dst = out.data() + static_cast<size_t>(y) * dst_row_bytes;
-        if (src_off < len) {
-            size_t avail = len - src_off;
+        if (src_off64 < static_cast<uint64_t>(len)) {
+            const size_t src_off = static_cast<size_t>(src_off64);
+            const size_t avail = len - src_off;
             std::memcpy(dst, data + src_off, std::min(dst_row_bytes, avail));
         }
 
@@ -1331,6 +1404,9 @@ struct WebGLContext::HwState {
 
     // Handle tables (WebGL uint32_t handle -> real GL object ID)
     std::unordered_map<uint32_t, GLuint> buffers;
+    std::unordered_map<uint32_t, size_t> buffer_sizes;
+    std::unordered_map<uint32_t, uint32_t> vao_elem_buf;
+    std::unordered_map<uint32_t, uint32_t> bound_target_buf;
     std::unordered_map<uint32_t, GLuint> shaders;
     std::unordered_map<uint32_t, uint32_t> shader_types;
     std::unordered_map<uint32_t, GLuint> programs;
@@ -1679,10 +1755,6 @@ WebGLContext::WebGLContext(int w, int h, bool webgl2) {
 }
 
 WebGLContext::~WebGLContext() {
-    if (_img && _img.use_count() == 1 && _img->gl_tex_id != 0) {
-        retire_gl_texture(_img->gl_tex_id);
-        _img->gl_tex_id = 0;
-    }
     destroy_hw_backend();
 }
 
@@ -1917,10 +1989,6 @@ void WebGLContext::resize_hw_fbo(int w, int h) {
 void WebGLContext::resize(int w, int h) {
     _w = std::clamp(w, 1, 4096);
     _h = std::clamp(h, 1, 4096);
-    if (_img && _img.use_count() == 1 && _img->gl_tex_id != 0) {
-        retire_gl_texture(_img->gl_tex_id);
-        _img->gl_tex_id = 0;
-    }
     _img = std::make_shared<Image>();
     _img->width = _w;
     _img->height = _h;
@@ -1976,20 +2044,22 @@ void WebGLContext::sync_readback() const {
     if (_hw->readback_scratch.size() != total_bytes) _hw->readback_scratch.resize(total_bytes);
     g.ReadPixels(0, 0, _w, _h, kGlRgba, kGlUnsignedByte, _hw->readback_scratch.data());
 
-    if (_img->rgba.size() != total_bytes) _img->rgba.resize(total_bytes);
-    // Flip Y from OpenGL bottom-left origin to DOM top-left byte-order RGBA8 (big-endian safe)
-    for (int y = 0; y < _h; ++y) {
-        const uint8_t* src_row = _hw->readback_scratch.data() + static_cast<size_t>(_h - 1 - y) * row_bytes;
-        uint8_t* dst_row = _img->rgba.data() + static_cast<size_t>(y) * row_bytes;
-        std::memcpy(dst_row, src_row, row_bytes);
+    {
+#ifndef BRWSR_KRNL
+        std::lock_guard<std::mutex> lk(_img->pixels_mu);
+#endif
+        _img->width = _w;
+        _img->height = _h;
+        if (_img->rgba.size() != total_bytes) _img->rgba.resize(total_bytes);
+        // Flip Y from OpenGL bottom-left origin to DOM top-left byte-order RGBA8 (big-endian safe)
+        for (int y = 0; y < _h; ++y) {
+            const uint8_t* src_row = _hw->readback_scratch.data() + static_cast<size_t>(_h - 1 - y) * row_bytes;
+            uint8_t* dst_row = _img->rgba.data() + static_cast<size_t>(y) * row_bytes;
+            std::memcpy(dst_row, src_row, row_bytes);
+        }
+        _img->anim_version.fetch_add(1u, std::memory_order_release);
+        _img->content_version.fetch_add(1u, std::memory_order_release);
     }
-    if (_img->gl_tex_id != 0 && (_img->width != _w || _img->height != _h)) {
-        retire_gl_texture(_img->gl_tex_id);
-        _img->gl_tex_id = 0;
-        _img->gl_tex_version = 0;
-    }
-    ++_img->anim_version;
-    ++_img->content_version;
 
     // Restore pack state and read FBO
     g.PixelStorei(kGlPackAlignment, _pack_alignment);
@@ -2026,15 +2096,18 @@ void WebGLContext::end_batch() {
 // ============================================================================
 
 uint32_t WebGLContext::get_error() {
+    if (_sw_error != kGlNoError) {
+        uint32_t e = _sw_error;
+        _sw_error = kGlNoError;
+        return e;
+    }
 #if defined(BRWSR_HAS_GL) || defined(BRWSR_KRNL)
     if (_is_hw && _hw) {
         HwScope scope(this, _hw.get());
         if (scope.active && _hw->gl.GetError) return _hw->gl.GetError();
     }
 #endif
-    uint32_t e = _sw_error;
-    _sw_error = kGlNoError;
-    return e;
+    return kGlNoError;
 }
 
 std::vector<std::string> WebGLContext::get_supported_extensions() const {
@@ -2344,19 +2417,25 @@ void WebGLContext::clear(uint32_t mask) {
         y1 = std::clamp(bot, 0, _h);
     }
 
-    for (int y = y0; y < y1; ++y) {
-        for (int x = x0; x < x1; ++x) {
-            const size_t idx = static_cast<size_t>(y) * static_cast<size_t>(_w) + static_cast<size_t>(x);
-            if (mask & kGlColorBufferBit) {
-                uint8_t* p = _img->rgba.data() + idx * 4u;
-                p[0] = cr; p[1] = cg; p[2] = cb; p[3] = ca;
-            }
-            if (mask & kGlDepthBufferBit) {
-                _depth[idx] = _clear_depth;
+    {
+#ifndef BRWSR_KRNL
+        std::lock_guard<std::mutex> lk(_img->pixels_mu);
+#endif
+        for (int y = y0; y < y1; ++y) {
+            for (int x = x0; x < x1; ++x) {
+                const size_t idx = static_cast<size_t>(y) * static_cast<size_t>(_w) + static_cast<size_t>(x);
+                if (mask & kGlColorBufferBit) {
+                    uint8_t* p = _img->rgba.data() + idx * 4u;
+                    p[0] = cr; p[1] = cg; p[2] = cb; p[3] = ca;
+                }
+                if (mask & kGlDepthBufferBit) {
+                    _depth[idx] = _clear_depth;
+                }
             }
         }
+        _img->anim_version.fetch_add(1u, std::memory_order_release);
+        _img->content_version.fetch_add(1u, std::memory_order_release);
     }
-    if (_img) ++_img->anim_version;
 }
 
 void WebGLContext::clear_buffer_fv(uint32_t buffer, int drawbuffer, const float* values) {
@@ -2745,6 +2824,13 @@ void WebGLContext::delete_buffer(uint32_t id) {
     if (_bound_pixel_pack_buf == id) _bound_pixel_pack_buf = 0;
 #if defined(BRWSR_HAS_GL) || defined(BRWSR_KRNL)
     if (_is_hw && _hw) {
+        _hw->buffer_sizes.erase(id);
+        for (auto& kv : _hw->vao_elem_buf) {
+            if (kv.second == id) kv.second = 0;
+        }
+        for (auto& kv : _hw->bound_target_buf) {
+            if (kv.second == id) kv.second = 0;
+        }
         auto it = _hw->buffers.find(id);
         if (it != _hw->buffers.end()) {
             GLuint gl_id = it->second;
@@ -2767,6 +2853,8 @@ void WebGLContext::bind_buffer(uint32_t target, uint32_t id) {
     else if (target == kGlPixelPackBuffer) _bound_pixel_pack_buf = id;
 #if defined(BRWSR_HAS_GL) || defined(BRWSR_KRNL)
     if (_is_hw && _hw) {
+        _hw->bound_target_buf[target] = id;
+        if (target == kGlElemArrayBuf) _hw->vao_elem_buf[_bound_vao] = id;
         GLuint gl_id = _hw->lookup(_hw->buffers, id);
         if (target == kGlArrayBuffer) _hw->cur_array_buf = gl_id;
         else if (target == kGlElemArrayBuf) _hw->cur_elem_buf = gl_id;
@@ -2778,28 +2866,80 @@ void WebGLContext::bind_buffer(uint32_t target, uint32_t id) {
 }
 
 void WebGLContext::buffer_data(uint32_t target, const uint8_t* data, size_t len, uint32_t usage) {
+    if (static_cast<uint64_t>(len) > kMaxWebGlBufferBytes) {
+        if (_sw_error == kGlNoError) _sw_error = kGlOutOfMemory;
+        return;
+    }
+    auto target_buf_id = [&](uint32_t tgt) -> uint32_t {
+        if (tgt == kGlArrayBuffer) return _bound_array_buf;
+        if (tgt == kGlElemArrayBuf) return _bound_elem_buf;
+        if (tgt == kGlPixelUnpackBuffer) return _bound_pixel_unpack_buf;
+        if (tgt == kGlPixelPackBuffer) return _bound_pixel_pack_buf;
+#if defined(BRWSR_HAS_GL) || defined(BRWSR_KRNL)
+        if (_is_hw && _hw) {
+            auto it = _hw->bound_target_buf.find(tgt);
+            return (it != _hw->bound_target_buf.end()) ? it->second : 0u;
+        }
+#endif
+        return 0u;
+    };
 #if defined(BRWSR_HAS_GL) || defined(BRWSR_KRNL)
     if (_is_hw && _hw) {
+        const uint32_t bid = target_buf_id(target);
+        if (bid == 0 || _hw->buffers.find(bid) == _hw->buffers.end()) {
+            if (_sw_error == kGlNoError) _sw_error = kGlInvalidOperation;
+            return;
+        }
         HwScope scope(this, _hw.get());
         if (scope.active) {
             _hw->gl.BufferData(target, static_cast<GLsizeiptr>(len), data, usage);
+            _hw->buffer_sizes[bid] = len;
         }
         return;
     }
 #endif
     (void)usage;
-    uint32_t id = (target == kGlElemArrayBuf) ? _bound_elem_buf : _bound_array_buf;
+    const uint32_t id = target_buf_id(target);
     auto it = _buffers.find(id);
-    if (it == _buffers.end()) return;
+    if (it == _buffers.end()) {
+        if (_sw_error == kGlNoError) _sw_error = kGlInvalidOperation;
+        return;
+    }
     if (data && len > 0) it->second.data.assign(data, data + len);
     else if (len > 0) it->second.data.assign(len, 0);
     else it->second.data.clear();
 }
 
 void WebGLContext::buffer_sub_data(uint32_t target, int64_t offset, const uint8_t* data, size_t len) {
-    if (offset < 0 || !data || len == 0) return;
+    if (offset < 0) {
+        if (_sw_error == kGlNoError) _sw_error = kGlInvalidValue;
+        return;
+    }
+    if (!data || len == 0) return;
+    auto target_buf_id = [&](uint32_t tgt) -> uint32_t {
+        if (tgt == kGlArrayBuffer) return _bound_array_buf;
+        if (tgt == kGlElemArrayBuf) return _bound_elem_buf;
+        if (tgt == kGlPixelUnpackBuffer) return _bound_pixel_unpack_buf;
+        if (tgt == kGlPixelPackBuffer) return _bound_pixel_pack_buf;
+#if defined(BRWSR_HAS_GL) || defined(BRWSR_KRNL)
+        if (_is_hw && _hw) {
+            auto it = _hw->bound_target_buf.find(tgt);
+            return (it != _hw->bound_target_buf.end()) ? it->second : 0u;
+        }
+#endif
+        return 0u;
+    };
 #if defined(BRWSR_HAS_GL) || defined(BRWSR_KRNL)
     if (_is_hw && _hw) {
+        const uint32_t bid = target_buf_id(target);
+        auto sit = _hw->buffer_sizes.find(bid);
+        const uint64_t bsz = (sit != _hw->buffer_sizes.end()) ? static_cast<uint64_t>(sit->second) : 0ULL;
+        const uint64_t off64 = static_cast<uint64_t>(offset);
+        const uint64_t len64 = static_cast<uint64_t>(len);
+        if (bid == 0 || len64 > bsz || off64 > bsz - len64) {
+            if (_sw_error == kGlNoError) _sw_error = (bid == 0) ? kGlInvalidOperation : kGlInvalidValue;
+            return;
+        }
         HwScope scope(this, _hw.get());
         if (scope.active && _hw->gl.BufferSubData) {
             _hw->gl.BufferSubData(target, static_cast<GLintptr>(offset), static_cast<GLsizeiptr>(len), data);
@@ -2807,18 +2947,26 @@ void WebGLContext::buffer_sub_data(uint32_t target, int64_t offset, const uint8_
         return;
     }
 #endif
-    uint32_t id = (target == kGlElemArrayBuf) ? _bound_elem_buf : _bound_array_buf;
+    const uint32_t id = target_buf_id(target);
     auto it = _buffers.find(id);
-    if (it == _buffers.end()) return;
-    const size_t off = static_cast<size_t>(offset);
-    if (off + len <= it->second.data.size()) {
-        std::memcpy(it->second.data.data() + off, data, len);
+    if (it == _buffers.end()) {
+        if (_sw_error == kGlNoError) _sw_error = kGlInvalidOperation;
+        return;
     }
+    const uint64_t bsz = static_cast<uint64_t>(it->second.data.size());
+    const uint64_t off64 = static_cast<uint64_t>(offset);
+    const uint64_t len64 = static_cast<uint64_t>(len);
+    if (len64 > bsz || off64 > bsz - len64) {
+        if (_sw_error == kGlNoError) _sw_error = kGlInvalidValue;
+        return;
+    }
+    std::memcpy(it->second.data.data() + static_cast<size_t>(off64), data, len);
 }
 
 void WebGLContext::bind_buffer_base(uint32_t target, uint32_t index, uint32_t buffer) {
 #if defined(BRWSR_HAS_GL) || defined(BRWSR_KRNL)
     if (_is_hw && _hw) {
+        _hw->bound_target_buf[target] = buffer;
         GLuint gl_id = _hw->lookup(_hw->buffers, buffer);
         HwScope scope(this, _hw.get());
         if (scope.active && _hw->gl.BindBufferBase) _hw->gl.BindBufferBase(target, index, gl_id);
@@ -2829,8 +2977,13 @@ void WebGLContext::bind_buffer_base(uint32_t target, uint32_t index, uint32_t bu
 }
 
 void WebGLContext::bind_buffer_range(uint32_t target, uint32_t index, uint32_t buffer, int64_t offset, int64_t size) {
+    if (offset < 0 || size < 0) {
+        if (_sw_error == kGlNoError) _sw_error = kGlInvalidValue;
+        return;
+    }
 #if defined(BRWSR_HAS_GL) || defined(BRWSR_KRNL)
     if (_is_hw && _hw) {
+        _hw->bound_target_buf[target] = buffer;
         GLuint gl_id = _hw->lookup(_hw->buffers, buffer);
         HwScope scope(this, _hw.get());
         if (scope.active && _hw->gl.BindBufferRange) {
@@ -2844,8 +2997,33 @@ void WebGLContext::bind_buffer_range(uint32_t target, uint32_t index, uint32_t b
 
 void WebGLContext::copy_buffer_sub_data(uint32_t read_target, uint32_t write_target,
                                         int64_t read_offset, int64_t write_offset, int64_t size) {
+    if (read_offset < 0 || write_offset < 0 || size < 0) {
+        if (_sw_error == kGlNoError) _sw_error = kGlInvalidValue;
+        return;
+    }
 #if defined(BRWSR_HAS_GL) || defined(BRWSR_KRNL)
     if (_is_hw && _hw) {
+        auto lookup_tgt = [&](uint32_t tgt) -> uint32_t {
+            if (tgt == kGlArrayBuffer) return _bound_array_buf;
+            if (tgt == kGlElemArrayBuf) return _bound_elem_buf;
+            if (tgt == kGlPixelUnpackBuffer) return _bound_pixel_unpack_buf;
+            if (tgt == kGlPixelPackBuffer) return _bound_pixel_pack_buf;
+            auto it = _hw->bound_target_buf.find(tgt);
+            return (it != _hw->bound_target_buf.end()) ? it->second : 0u;
+        };
+        const uint32_t rbid = lookup_tgt(read_target);
+        const uint32_t wbid = lookup_tgt(write_target);
+        auto rit = _hw->buffer_sizes.find(rbid);
+        auto wit = _hw->buffer_sizes.find(wbid);
+        const uint64_t rsz = (rit != _hw->buffer_sizes.end()) ? static_cast<uint64_t>(rit->second) : 0ULL;
+        const uint64_t wsz = (wit != _hw->buffer_sizes.end()) ? static_cast<uint64_t>(wit->second) : 0ULL;
+        const uint64_t sz64 = static_cast<uint64_t>(size);
+        if (rbid == 0 || wbid == 0 ||
+            sz64 > rsz || static_cast<uint64_t>(read_offset) > rsz - sz64 ||
+            sz64 > wsz || static_cast<uint64_t>(write_offset) > wsz - sz64) {
+            if (_sw_error == kGlNoError) _sw_error = (rbid == 0 || wbid == 0) ? kGlInvalidOperation : kGlInvalidValue;
+            return;
+        }
         HwScope scope(this, _hw.get());
         if (scope.active && _hw->gl.CopyBufferSubData) {
             _hw->gl.CopyBufferSubData(read_target, write_target,
@@ -2876,9 +3054,16 @@ uint32_t WebGLContext::create_vertex_array() {
 }
 
 void WebGLContext::delete_vertex_array(uint32_t id) {
-    if (_bound_vao == id) _bound_vao = 0;
+    const bool was_bound = (_bound_vao == id);
+    if (was_bound) _bound_vao = 0;
 #if defined(BRWSR_HAS_GL) || defined(BRWSR_KRNL)
     if (_is_hw && _hw) {
+        _hw->vao_elem_buf.erase(id);
+        if (was_bound) {
+            auto eit = _hw->vao_elem_buf.find(0u);
+            _bound_elem_buf = (eit != _hw->vao_elem_buf.end()) ? eit->second : 0u;
+            _hw->cur_elem_buf = _hw->lookup(_hw->buffers, _bound_elem_buf);
+        }
         auto it = _hw->vaos.find(id);
         if (it != _hw->vaos.end()) {
             GLuint gl_id = it->second;
@@ -2896,6 +3081,9 @@ void WebGLContext::bind_vertex_array(uint32_t id) {
     _bound_vao = id;
 #if defined(BRWSR_HAS_GL) || defined(BRWSR_KRNL)
     if (_is_hw && _hw) {
+        auto eit = _hw->vao_elem_buf.find(id);
+        _bound_elem_buf = (eit != _hw->vao_elem_buf.end()) ? eit->second : 0u;
+        _hw->cur_elem_buf = _hw->lookup(_hw->buffers, _bound_elem_buf);
         GLuint gl_id = _hw->resolve_vao(id);
         _hw->cur_vao = gl_id;
         HwScope scope(this, _hw.get());
@@ -3457,14 +3645,25 @@ void WebGLContext::disable_vertex_attrib_array(int loc) {
 }
 
 void WebGLContext::vertex_attrib_pointer(int loc, int size, uint32_t type, bool normalized, int stride, int offset) {
-    if (loc < 0) return;
+    if (loc < 0 || stride < 0 || offset < 0) {
+        if (_sw_error == kGlNoError) _sw_error = kGlInvalidValue;
+        return;
+    }
+    if (_bound_array_buf == 0 && offset != 0) {
+        if (_sw_error == kGlNoError) _sw_error = kGlInvalidOperation;
+        return;
+    }
 #if defined(BRWSR_HAS_GL) || defined(BRWSR_KRNL)
     if (_is_hw && _hw) {
+        if (_bound_array_buf == 0) {
+            if (_sw_error == kGlNoError) _sw_error = kGlInvalidOperation;
+            return;
+        }
         HwScope scope(this, _hw.get());
         if (scope.active) {
             const uint32_t norm_type = (type == kGlHalfFloatOes && _hw->has_es3) ? kGlHalfFloat : type;
             _hw->gl.VertexAttribPointer(static_cast<GLuint>(loc), size, norm_type, normalized ? 1 : 0, stride,
-                                        reinterpret_cast<const void*>(static_cast<uintptr_t>(std::max(0, offset))));
+                                        reinterpret_cast<const void*>(static_cast<uintptr_t>(offset)));
         }
         return;
     }
@@ -3475,18 +3674,25 @@ void WebGLContext::vertex_attrib_pointer(int loc, int size, uint32_t type, bool 
     a.size = std::clamp(size, 1, 4);
     a.type = type;
     a.normalized = normalized;
-    a.stride = std::max(0, stride);
-    a.offset = std::max(0, offset);
+    a.stride = stride;
+    a.offset = offset;
 }
 
 void WebGLContext::vertex_attrib_i_pointer(int loc, int size, uint32_t type, int stride, int offset) {
-    if (loc < 0) return;
+    if (loc < 0 || stride < 0 || offset < 0) {
+        if (_sw_error == kGlNoError) _sw_error = kGlInvalidValue;
+        return;
+    }
+    if (_bound_array_buf == 0) {
+        if (_sw_error == kGlNoError) _sw_error = kGlInvalidOperation;
+        return;
+    }
 #if defined(BRWSR_HAS_GL) || defined(BRWSR_KRNL)
     if (_is_hw && _hw) {
         HwScope scope(this, _hw.get());
         if (scope.active && _hw->gl.VertexAttribIPointer) {
             _hw->gl.VertexAttribIPointer(static_cast<GLuint>(loc), size, type, stride,
-                                         reinterpret_cast<const void*>(static_cast<uintptr_t>(std::max(0, offset))));
+                                         reinterpret_cast<const void*>(static_cast<uintptr_t>(offset)));
         }
         return;
     }
@@ -3801,23 +4007,37 @@ void WebGLContext::tex_image_2d_full(uint32_t target, int level, uint32_t intern
         normalize_tex_format(internalformat, format, type, _hw->has_es3);
 
         if (_bound_pixel_unpack_buf != 0) {
+            auto pbit = _hw->buffer_sizes.find(_bound_pixel_unpack_buf);
+            if (pbit == _hw->buffer_sizes.end()) {
+                if (_sw_error == kGlNoError) _sw_error = kGlInvalidOperation;
+                return;
+            }
+            uint64_t need = 0;
+            if (!compute_pixel_transfer_bytes_2d(w, h, format, type, _unpack_alignment,
+                                                 _unpack_row_length, _unpack_skip_rows, _unpack_skip_pixels, need)) {
+                if (_sw_error == kGlNoError) _sw_error = kGlInvalidValue;
+                return;
+            }
+            const uint64_t pbo_off = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(data));
+            const uint64_t pbo_sz = static_cast<uint64_t>(pbit->second);
+            if (need > pbo_sz || pbo_off > pbo_sz - need) {
+                if (_sw_error == kGlNoError) _sw_error = kGlInvalidOperation;
+                return;
+            }
             g.TexImage2D(target, level, static_cast<GLint>(internalformat), w, h, border, format, type, data);
             return;
         }
 
         const uint8_t* src = (data && len == 0) ? nullptr : data;
         if (src) {
-            if (w <= 0 || h <= 0 || w > 16384 || h > 16384) return;
-            const size_t bpp = pixel_bytes_per_pixel(format, type);
-            const size_t align = static_cast<size_t>(std::max(1, _unpack_alignment));
-            const size_t row_px = (_unpack_row_length > 0) ? static_cast<size_t>(_unpack_row_length) : static_cast<size_t>(w);
-            if (row_px > 65536u) return;
-            const size_t stride = (row_px * bpp + align - 1u) & ~(align - 1u);
-            const size_t skip_r = static_cast<size_t>(std::max(0, _unpack_skip_rows));
-            const size_t skip_p = static_cast<size_t>(std::max(0, _unpack_skip_pixels));
-            if (skip_r > 65536u || skip_p > 65536u) return;
-            const size_t need = (skip_r + static_cast<size_t>(h - 1)) * stride + (skip_p + static_cast<size_t>(w)) * bpp;
-            if (len < need) return;
+            uint64_t need = 0;
+            if (w <= 0 || h <= 0 ||
+                !compute_pixel_transfer_bytes_2d(w, h, format, type, _unpack_alignment,
+                                                 _unpack_row_length, _unpack_skip_rows, _unpack_skip_pixels, need) ||
+                static_cast<uint64_t>(len) < need) {
+                if (_sw_error == kGlNoError) _sw_error = kGlInvalidOperation;
+                return;
+            }
         }
         std::vector<uint8_t> transformed;
         if (src && prepare_unpacked_pixels_2d(w, h, format, type, src, len,
@@ -3846,8 +4066,10 @@ void WebGLContext::tex_image_2d_full(uint32_t target, int level, uint32_t intern
 #endif
     (void)target; (void)level; (void)internalformat; (void)border;
     auto it = _textures.find(_bound_texture);
-    if (it == _textures.end() || w <= 0 || h <= 0) return;
-    const size_t need = static_cast<size_t>(w) * static_cast<size_t>(h) * 4u;
+    if (it == _textures.end() || w <= 0 || h <= 0 || w > 16384 || h > 16384) return;
+    const uint64_t need64 = static_cast<uint64_t>(w) * static_cast<uint64_t>(h) * 4ULL;
+    if (need64 > kMaxWebGlTexBytes || need64 > static_cast<uint64_t>(std::numeric_limits<size_t>::max())) return;
+    const size_t need = static_cast<size_t>(need64);
     it->second.w = w;
     it->second.h = h;
     it->second.rgba.assign(need, 255);
@@ -3876,21 +4098,35 @@ void WebGLContext::tex_sub_image_2d(uint32_t target, int level, int xoff, int yo
         if (type == kGlHalfFloatOes && _hw->has_es3) type = kGlHalfFloat;
 
         if (_bound_pixel_unpack_buf != 0) {
+            auto pbit = _hw->buffer_sizes.find(_bound_pixel_unpack_buf);
+            if (pbit == _hw->buffer_sizes.end()) {
+                if (_sw_error == kGlNoError) _sw_error = kGlInvalidOperation;
+                return;
+            }
+            uint64_t need = 0;
+            if (!compute_pixel_transfer_bytes_2d(w, h, format, type, _unpack_alignment,
+                                                 _unpack_row_length, _unpack_skip_rows, _unpack_skip_pixels, need)) {
+                if (_sw_error == kGlNoError) _sw_error = kGlInvalidValue;
+                return;
+            }
+            const uint64_t pbo_off = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(data));
+            const uint64_t pbo_sz = static_cast<uint64_t>(pbit->second);
+            if (need > pbo_sz || pbo_off > pbo_sz - need) {
+                if (_sw_error == kGlNoError) _sw_error = kGlInvalidOperation;
+                return;
+            }
             g.TexSubImage2D(target, level, xoff, yoff, w, h, format, type, data);
             return;
         }
         if (!data || len == 0 || w <= 0 || h <= 0 || w > 16384 || h > 16384) return;
         {
-            const size_t bpp = pixel_bytes_per_pixel(format, type);
-            const size_t align = static_cast<size_t>(std::max(1, _unpack_alignment));
-            const size_t row_px = (_unpack_row_length > 0) ? static_cast<size_t>(_unpack_row_length) : static_cast<size_t>(w);
-            if (row_px > 65536u) return;
-            const size_t stride = (row_px * bpp + align - 1u) & ~(align - 1u);
-            const size_t skip_r = static_cast<size_t>(std::max(0, _unpack_skip_rows));
-            const size_t skip_p = static_cast<size_t>(std::max(0, _unpack_skip_pixels));
-            if (skip_r > 65536u || skip_p > 65536u) return;
-            const size_t need = (skip_r + static_cast<size_t>(h - 1)) * stride + (skip_p + static_cast<size_t>(w)) * bpp;
-            if (len < need) return;
+            uint64_t need = 0;
+            if (!compute_pixel_transfer_bytes_2d(w, h, format, type, _unpack_alignment,
+                                                 _unpack_row_length, _unpack_skip_rows, _unpack_skip_pixels, need) ||
+                static_cast<uint64_t>(len) < need) {
+                if (_sw_error == kGlNoError) _sw_error = kGlInvalidOperation;
+                return;
+            }
         }
 
         std::vector<uint8_t> transformed;
@@ -3957,7 +4193,40 @@ void WebGLContext::tex_image_3d(uint32_t target, int level, uint32_t internalfor
         if (!scope.active || !_hw->gl.TexImage3D) return;
         _hw->gl.ActiveTexture(kGlTexture0 + _active_tex_unit);
         normalize_tex_format(internalformat, format, type, _hw->has_es3);
-        const uint8_t* src = (_bound_pixel_unpack_buf == 0 && data && len == 0) ? nullptr : data;
+        if (_bound_pixel_unpack_buf != 0) {
+            auto pbit = _hw->buffer_sizes.find(_bound_pixel_unpack_buf);
+            if (pbit == _hw->buffer_sizes.end()) {
+                if (_sw_error == kGlNoError) _sw_error = kGlInvalidOperation;
+                return;
+            }
+            uint64_t need = 0;
+            if (!compute_pixel_transfer_bytes_3d(w, h, depth, format, type, _unpack_alignment,
+                                                 _unpack_row_length, _unpack_image_height,
+                                                 _unpack_skip_rows, _unpack_skip_pixels, _unpack_skip_images, need)) {
+                if (_sw_error == kGlNoError) _sw_error = kGlInvalidValue;
+                return;
+            }
+            const uint64_t pbo_off = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(data));
+            const uint64_t pbo_sz = static_cast<uint64_t>(pbit->second);
+            if (need > pbo_sz || pbo_off > pbo_sz - need) {
+                if (_sw_error == kGlNoError) _sw_error = kGlInvalidOperation;
+                return;
+            }
+            _hw->gl.TexImage3D(target, level, static_cast<GLint>(internalformat), w, h, depth, border, format, type, data);
+            return;
+        }
+        const uint8_t* src = (data && len == 0) ? nullptr : data;
+        if (src) {
+            uint64_t need = 0;
+            if (w <= 0 || h <= 0 || depth <= 0 ||
+                !compute_pixel_transfer_bytes_3d(w, h, depth, format, type, _unpack_alignment,
+                                                 _unpack_row_length, _unpack_image_height,
+                                                 _unpack_skip_rows, _unpack_skip_pixels, _unpack_skip_images, need) ||
+                static_cast<uint64_t>(len) < need) {
+                if (_sw_error == kGlNoError) _sw_error = kGlInvalidOperation;
+                return;
+            }
+        }
         _hw->gl.TexImage3D(target, level, static_cast<GLint>(internalformat), w, h, depth, border, format, type, src);
     }
 #else
@@ -3974,7 +4243,37 @@ void WebGLContext::tex_sub_image_3d(uint32_t target, int level, int xoff, int yo
         if (!scope.active || !_hw->gl.TexSubImage3D) return;
         _hw->gl.ActiveTexture(kGlTexture0 + _active_tex_unit);
         if (type == kGlHalfFloatOes && _hw->has_es3) type = kGlHalfFloat;
-        (void)len;
+        if (_bound_pixel_unpack_buf != 0) {
+            auto pbit = _hw->buffer_sizes.find(_bound_pixel_unpack_buf);
+            if (pbit == _hw->buffer_sizes.end()) {
+                if (_sw_error == kGlNoError) _sw_error = kGlInvalidOperation;
+                return;
+            }
+            uint64_t need = 0;
+            if (!compute_pixel_transfer_bytes_3d(w, h, depth, format, type, _unpack_alignment,
+                                                 _unpack_row_length, _unpack_image_height,
+                                                 _unpack_skip_rows, _unpack_skip_pixels, _unpack_skip_images, need)) {
+                if (_sw_error == kGlNoError) _sw_error = kGlInvalidValue;
+                return;
+            }
+            const uint64_t pbo_off = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(data));
+            const uint64_t pbo_sz = static_cast<uint64_t>(pbit->second);
+            if (need > pbo_sz || pbo_off > pbo_sz - need) {
+                if (_sw_error == kGlNoError) _sw_error = kGlInvalidOperation;
+                return;
+            }
+            _hw->gl.TexSubImage3D(target, level, xoff, yoff, zoff, w, h, depth, format, type, data);
+            return;
+        }
+        uint64_t need = 0;
+        if (!data || len == 0 || w <= 0 || h <= 0 || depth <= 0 ||
+            !compute_pixel_transfer_bytes_3d(w, h, depth, format, type, _unpack_alignment,
+                                             _unpack_row_length, _unpack_image_height,
+                                             _unpack_skip_rows, _unpack_skip_pixels, _unpack_skip_images, need) ||
+            static_cast<uint64_t>(len) < need) {
+            if (_sw_error == kGlNoError) _sw_error = kGlInvalidOperation;
+            return;
+        }
         _hw->gl.TexSubImage3D(target, level, xoff, yoff, zoff, w, h, depth, format, type, data);
     }
 #else
@@ -3987,6 +4286,23 @@ void WebGLContext::compressed_tex_image_2d(uint32_t target, int level, uint32_t 
                                            int border, const uint8_t* data, size_t len) {
 #if defined(BRWSR_HAS_GL) || defined(BRWSR_KRNL)
     if (_is_hw && _hw) {
+        if (w < 0 || h < 0 || w > 16384 || h > 16384 || static_cast<uint64_t>(len) > kMaxWebGlTexBytes) {
+            if (_sw_error == kGlNoError) _sw_error = kGlInvalidValue;
+            return;
+        }
+        if (_bound_pixel_unpack_buf != 0) {
+            auto pbit = _hw->buffer_sizes.find(_bound_pixel_unpack_buf);
+            if (pbit == _hw->buffer_sizes.end()) {
+                if (_sw_error == kGlNoError) _sw_error = kGlInvalidOperation;
+                return;
+            }
+            const uint64_t pbo_off = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(data));
+            const uint64_t pbo_sz = static_cast<uint64_t>(pbit->second);
+            if (static_cast<uint64_t>(len) > pbo_sz || pbo_off > pbo_sz - static_cast<uint64_t>(len)) {
+                if (_sw_error == kGlNoError) _sw_error = kGlInvalidOperation;
+                return;
+            }
+        }
         HwScope scope(this, _hw.get());
         if (scope.active && _hw->gl.CompressedTexImage2D) {
             _hw->gl.ActiveTexture(kGlTexture0 + _active_tex_unit);
@@ -4435,43 +4751,82 @@ void WebGLContext::draw_arrays(uint32_t mode, int first, int count) {
     std::vector<Vertex> verts;
     verts.reserve(static_cast<size_t>(count));
     for (int i = 0; i < count; ++i) verts.push_back(fetch_vertex(pit->second, first + i));
-    draw_vertex_list(mode, verts);
-    if (_img) ++_img->anim_version;
+    if (_img) {
+#ifndef BRWSR_KRNL
+        std::lock_guard<std::mutex> lk(_img->pixels_mu);
+#endif
+        draw_vertex_list(mode, verts);
+        _img->anim_version.fetch_add(1u, std::memory_order_release);
+        _img->content_version.fetch_add(1u, std::memory_order_release);
+    }
 }
 
 void WebGLContext::draw_elements(uint32_t mode, int count, uint32_t type, int offset) {
-    if (count <= 0) return;
+    if (count < 0 || offset < 0) {
+        if (_sw_error == kGlNoError) _sw_error = kGlInvalidValue;
+        return;
+    }
+    if (count == 0) return;
+    uint64_t elem_sz = 0;
+    if (type == kGlUnsignedByte) elem_sz = 1u;
+    else if (type == kGlUnsignedShort) elem_sz = 2u;
+    else if (type == kGlUnsignedInt) elem_sz = 4u;
+    else {
+        if (_sw_error == kGlNoError) _sw_error = kGlInvalidEnum;
+        return;
+    }
+    if (_bound_elem_buf == 0 || (static_cast<uint64_t>(offset) % elem_sz) != 0) {
+        if (_sw_error == kGlNoError) _sw_error = kGlInvalidOperation;
+        return;
+    }
+    const uint64_t off64 = static_cast<uint64_t>(offset);
+    const uint64_t req_bytes = static_cast<uint64_t>(count) * elem_sz;
 #if defined(BRWSR_HAS_GL) || defined(BRWSR_KRNL)
     if (_is_hw && _hw) {
+        auto sit = _hw->buffer_sizes.find(_bound_elem_buf);
+        const uint64_t ebo_sz = (sit != _hw->buffer_sizes.end()) ? static_cast<uint64_t>(sit->second) : 0ULL;
+        if (_hw->cur_elem_buf == 0 || req_bytes > ebo_sz || off64 > ebo_sz - req_bytes) {
+            if (_sw_error == kGlNoError) _sw_error = kGlInvalidOperation;
+            return;
+        }
         HwScope scope(this, _hw.get());
         if (scope.active) {
             _hw->gl.Viewport(_vp_x, _vp_y, _vp_w, _vp_h);
             _hw->gl.Scissor(_sc_x, _sc_y, _sc_w, _sc_h);
             _hw->gl.DrawElements(mode, count, type,
-                                 reinterpret_cast<const void*>(static_cast<uintptr_t>(std::max(0, offset))));
+                                 reinterpret_cast<const void*>(static_cast<uintptr_t>(off64)));
             if (_bound_draw_fbo == 0) _dirty_readback = true;
         }
         return;
     }
 #endif
-    auto pit = _programs.find(_bound_program);
     auto bit = _buffers.find(_bound_elem_buf);
-    if (pit == _programs.end() || !pit->second.linked || bit == _buffers.end()) return;
+    const uint64_t ebo_sz = (bit != _buffers.end()) ? static_cast<uint64_t>(bit->second.data.size()) : 0ULL;
+    if (bit == _buffers.end() || req_bytes > ebo_sz || off64 > ebo_sz - req_bytes) {
+        if (_sw_error == kGlNoError) _sw_error = kGlInvalidOperation;
+        return;
+    }
+    auto pit = _programs.find(_bound_program);
+    if (pit == _programs.end() || !pit->second.linked) return;
     const auto& eb = bit->second.data;
-    size_t elem_sz = (type == kGlUnsignedByte) ? 1 : ((type == kGlUnsignedInt) ? 4 : 2);
     std::vector<Vertex> verts;
     verts.reserve(static_cast<size_t>(count));
     for (int i = 0; i < count; ++i) {
-        size_t off = static_cast<size_t>(std::max(0, offset)) + static_cast<size_t>(i) * elem_sz;
-        if (off + elem_sz > eb.size()) break;
+        const size_t off = static_cast<size_t>(off64 + static_cast<uint64_t>(i) * elem_sz);
         uint32_t idx = 0;
         if (elem_sz == 1) idx = eb[off];
         else if (elem_sz == 2) { uint16_t u16 = 0; std::memcpy(&u16, eb.data() + off, 2); idx = u16; }
         else std::memcpy(&idx, eb.data() + off, 4);
         verts.push_back(fetch_vertex(pit->second, static_cast<int>(idx)));
     }
-    draw_vertex_list(mode, verts);
-    if (_img) ++_img->anim_version;
+    if (_img) {
+#ifndef BRWSR_KRNL
+        std::lock_guard<std::mutex> lk(_img->pixels_mu);
+#endif
+        draw_vertex_list(mode, verts);
+        _img->anim_version.fetch_add(1u, std::memory_order_release);
+        _img->content_version.fetch_add(1u, std::memory_order_release);
+    }
 }
 
 void WebGLContext::draw_arrays_instanced(uint32_t mode, int first, int count, int instance_count) {
@@ -4492,15 +4847,39 @@ void WebGLContext::draw_arrays_instanced(uint32_t mode, int first, int count, in
 }
 
 void WebGLContext::draw_elements_instanced(uint32_t mode, int count, uint32_t type, int offset, int instance_count) {
-    if (count <= 0 || instance_count <= 0) return;
+    if (count < 0 || offset < 0 || instance_count < 0) {
+        if (_sw_error == kGlNoError) _sw_error = kGlInvalidValue;
+        return;
+    }
+    if (count == 0 || instance_count == 0) return;
+    uint64_t elem_sz = 0;
+    if (type == kGlUnsignedByte) elem_sz = 1u;
+    else if (type == kGlUnsignedShort) elem_sz = 2u;
+    else if (type == kGlUnsignedInt) elem_sz = 4u;
+    else {
+        if (_sw_error == kGlNoError) _sw_error = kGlInvalidEnum;
+        return;
+    }
+    if (_bound_elem_buf == 0 || (static_cast<uint64_t>(offset) % elem_sz) != 0) {
+        if (_sw_error == kGlNoError) _sw_error = kGlInvalidOperation;
+        return;
+    }
 #if defined(BRWSR_HAS_GL) || defined(BRWSR_KRNL)
     if (_is_hw && _hw) {
+        const uint64_t off64 = static_cast<uint64_t>(offset);
+        const uint64_t req_bytes = static_cast<uint64_t>(count) * elem_sz;
+        auto sit = _hw->buffer_sizes.find(_bound_elem_buf);
+        const uint64_t ebo_sz = (sit != _hw->buffer_sizes.end()) ? static_cast<uint64_t>(sit->second) : 0ULL;
+        if (_hw->cur_elem_buf == 0 || req_bytes > ebo_sz || off64 > ebo_sz - req_bytes) {
+            if (_sw_error == kGlNoError) _sw_error = kGlInvalidOperation;
+            return;
+        }
         HwScope scope(this, _hw.get());
         if (scope.active && _hw->gl.DrawElementsInstanced) {
             _hw->gl.Viewport(_vp_x, _vp_y, _vp_w, _vp_h);
             _hw->gl.Scissor(_sc_x, _sc_y, _sc_w, _sc_h);
             _hw->gl.DrawElementsInstanced(mode, count, type,
-                                          reinterpret_cast<const void*>(static_cast<uintptr_t>(std::max(0, offset))),
+                                          reinterpret_cast<const void*>(static_cast<uintptr_t>(off64)),
                                           instance_count);
             if (_bound_draw_fbo == 0) _dirty_readback = true;
         }
@@ -4512,14 +4891,38 @@ void WebGLContext::draw_elements_instanced(uint32_t mode, int count, uint32_t ty
 
 void WebGLContext::draw_range_elements(uint32_t mode, uint32_t start, uint32_t end,
                                        int count, uint32_t type, int offset) {
-    if (count <= 0) return;
+    if (count < 0 || offset < 0 || end < start) {
+        if (_sw_error == kGlNoError) _sw_error = kGlInvalidValue;
+        return;
+    }
+    if (count == 0) return;
+    uint64_t elem_sz = 0;
+    if (type == kGlUnsignedByte) elem_sz = 1u;
+    else if (type == kGlUnsignedShort) elem_sz = 2u;
+    else if (type == kGlUnsignedInt) elem_sz = 4u;
+    else {
+        if (_sw_error == kGlNoError) _sw_error = kGlInvalidEnum;
+        return;
+    }
+    if (_bound_elem_buf == 0 || (static_cast<uint64_t>(offset) % elem_sz) != 0) {
+        if (_sw_error == kGlNoError) _sw_error = kGlInvalidOperation;
+        return;
+    }
 #if defined(BRWSR_HAS_GL) || defined(BRWSR_KRNL)
     if (_is_hw && _hw) {
+        const uint64_t off64 = static_cast<uint64_t>(offset);
+        const uint64_t req_bytes = static_cast<uint64_t>(count) * elem_sz;
+        auto sit = _hw->buffer_sizes.find(_bound_elem_buf);
+        const uint64_t ebo_sz = (sit != _hw->buffer_sizes.end()) ? static_cast<uint64_t>(sit->second) : 0ULL;
+        if (_hw->cur_elem_buf == 0 || req_bytes > ebo_sz || off64 > ebo_sz - req_bytes) {
+            if (_sw_error == kGlNoError) _sw_error = kGlInvalidOperation;
+            return;
+        }
         HwScope scope(this, _hw.get());
         if (scope.active) {
             _hw->gl.Viewport(_vp_x, _vp_y, _vp_w, _vp_h);
             _hw->gl.Scissor(_sc_x, _sc_y, _sc_w, _sc_h);
-            const void* ptr = reinterpret_cast<const void*>(static_cast<uintptr_t>(std::max(0, offset)));
+            const void* ptr = reinterpret_cast<const void*>(static_cast<uintptr_t>(off64));
             if (_hw->gl.DrawRangeElements) _hw->gl.DrawRangeElements(mode, start, end, count, type, ptr);
             else _hw->gl.DrawElements(mode, count, type, ptr);
             if (_bound_draw_fbo == 0) _dirty_readback = true;
@@ -4532,8 +4935,17 @@ void WebGLContext::draw_range_elements(uint32_t mode, uint32_t start, uint32_t e
 }
 
 void WebGLContext::read_pixels(int x, int y, int w, int h, std::vector<uint8_t>& out_rgba) const {
-    if (w <= 0 || h <= 0) { out_rgba.clear(); return; }
-    out_rgba.assign(static_cast<size_t>(w) * static_cast<size_t>(h) * 4u, 0);
+    if (w <= 0 || h <= 0 || w > 16384 || h > 16384) {
+        out_rgba.clear();
+        return;
+    }
+    const uint64_t total_bytes64 = static_cast<uint64_t>(w) * static_cast<uint64_t>(h) * 4ULL;
+    if (total_bytes64 > kMaxWebGlTexBytes ||
+        total_bytes64 > static_cast<uint64_t>(std::numeric_limits<size_t>::max())) {
+        out_rgba.clear();
+        return;
+    }
+    out_rgba.assign(static_cast<size_t>(total_bytes64), 0);
 #if defined(BRWSR_HAS_GL) || defined(BRWSR_KRNL)
     if (_is_hw && _hw) {
         HwScope scope(this, _hw.get());
@@ -4549,6 +4961,11 @@ void WebGLContext::read_pixels(int x, int y, int w, int h, std::vector<uint8_t>&
         return;
     }
 #endif
+    if (!_img) return;
+#ifndef BRWSR_KRNL
+    std::lock_guard<std::mutex> lk(_img->pixels_mu);
+#endif
+    if (!_img->valid_unlocked()) return;
     for (int row = 0; row < h; ++row) {
         int src_y = _h - 1 - (y + row);
         if (src_y < 0 || src_y >= _h) continue;
@@ -4565,25 +4982,25 @@ void WebGLContext::read_pixels(int x, int y, int w, int h, std::vector<uint8_t>&
 void WebGLContext::read_pixels_full(int x, int y, int w, int h, uint32_t format, uint32_t type,
                                     uint8_t* out, size_t out_len) const {
     if (w <= 0 || h <= 0 || w > 16384 || h > 16384) return;
+    uint64_t need = 0;
+    if (!compute_pixel_transfer_bytes_2d(w, h, format, type, _pack_alignment,
+                                         _pack_row_length, _pack_skip_rows, _pack_skip_pixels, need)) {
+        return;
+    }
 #if defined(BRWSR_HAS_GL) || defined(BRWSR_KRNL)
     if (_is_hw && _hw) {
         HwScope scope(this, _hw.get());
         if (!scope.active) return;
         if (_bound_pixel_pack_buf != 0) {
+            auto pbit = _hw->buffer_sizes.find(_bound_pixel_pack_buf);
+            if (pbit == _hw->buffer_sizes.end()) return;
+            const uint64_t pbo_off = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(out));
+            const uint64_t pbo_sz = static_cast<uint64_t>(pbit->second);
+            if (need > pbo_sz || pbo_off > pbo_sz - need) return;
             _hw->gl.ReadPixels(x, y, w, h, format, type, out);
             return;
         }
-        if (!out || out_len == 0) return;
-        const size_t bpp = pixel_bytes_per_pixel(format, type);
-        const size_t align = static_cast<size_t>(std::max(1, _pack_alignment));
-        const size_t row_px = (_pack_row_length > 0) ? static_cast<size_t>(_pack_row_length) : static_cast<size_t>(w);
-        if (row_px > 65536u) return;
-        const size_t stride = (row_px * bpp + align - 1u) & ~(align - 1u);
-        const size_t skip_r = static_cast<size_t>(std::max(0, _pack_skip_rows));
-        const size_t skip_p = static_cast<size_t>(std::max(0, _pack_skip_pixels));
-        if (skip_r > 65536u || skip_p > 65536u) return;
-        const size_t need = (skip_r + static_cast<size_t>(h - 1)) * stride + (skip_p + static_cast<size_t>(w)) * bpp;
-        if (out_len < need) return;
+        if (!out || out_len == 0 || static_cast<uint64_t>(out_len) < need) return;
         _hw->gl.ReadPixels(x, y, w, h, format, type, out);
         return;
     }

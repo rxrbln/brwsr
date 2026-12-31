@@ -22,6 +22,24 @@ namespace brwsr {
 
 namespace {
 
+constexpr uint64_t kMaxDecodedImagePixels = 64ULL * 1024ULL * 1024ULL; // 64 MP = 256 MiB RGBA8
+constexpr uint32_t kMaxAvifGridDim = 64u;
+constexpr uint32_t kMaxAvifGridTiles = 256u;
+
+bool check_decoded_image_dims(uint32_t w, uint32_t h) {
+    if (w == 0 || h == 0 || w > 16384u || h > 16384u) return false;
+    const uint64_t pixels = static_cast<uint64_t>(w) * static_cast<uint64_t>(h);
+    if (pixels > kMaxDecodedImagePixels) return false;
+    const uint64_t bytes = pixels * 4ULL;
+    if (bytes > static_cast<uint64_t>(std::numeric_limits<size_t>::max())) return false;
+    return true;
+}
+
+#ifndef BRWSR_KRNL
+std::mutex g_retired_image_ids_mu;
+#endif
+std::vector<uint64_t>* g_retired_image_ids = nullptr;
+
 void reset_anim_state(Image& out);
 
 constexpr uint32_t fourcc(char a, char b, char c, char d) {
@@ -468,6 +486,10 @@ bool decode_avif_internal(const uint8_t* data, size_t len, Image& out) {
         const bool field32 = (gpay[1] & 1u) != 0u;
         const uint32_t rows = static_cast<uint32_t>(gpay[2]) + 1u;
         const uint32_t cols = static_cast<uint32_t>(gpay[3]) + 1u;
+        if (rows == 0 || cols == 0 || rows > kMaxAvifGridDim || cols > kMaxAvifGridDim ||
+            static_cast<uint64_t>(rows) * static_cast<uint64_t>(cols) > kMaxAvifGridTiles) {
+            return false;
+        }
         uint32_t gw = 0, gh = 0;
         if (field32) {
             if (gpay.size() < 12u) return false;
@@ -477,7 +499,7 @@ bool decode_avif_internal(const uint8_t* data, size_t len, Image& out) {
             gw = abi::rd_be16(gpay.data() + 4u);
             gh = abi::rd_be16(gpay.data() + 6u);
         }
-        if (gw == 0 || gh == 0 || gw > 16384u || gh > 16384u) return false;
+        if (!check_decoded_image_dims(gw, gh)) return false;
 
         std::vector<uint32_t> tile_ids;
         for (const auto& ir : item_refs) {
@@ -485,16 +507,18 @@ bool decode_avif_internal(const uint8_t* data, size_t len, Image& out) {
                 tile_ids.insert(tile_ids.end(), ir.to_ids.begin(), ir.to_ids.end());
             }
         }
-        if (tile_ids.size() != static_cast<size_t>(rows) * cols) return false;
+        const uint64_t expected_tiles = static_cast<uint64_t>(rows) * static_cast<uint64_t>(cols);
+        if (tile_ids.size() != static_cast<size_t>(expected_tiles)) return false;
 
         const ItemProps* gprops = nullptr;
         auto gpit = item_props.find(iid);
         if (gpit != item_props.end()) gprops = &gpit->second;
 
+        const uint64_t total_rgba_bytes = static_cast<uint64_t>(gw) * static_cast<uint64_t>(gh) * 4ULL;
         vf.width = gw;
         vf.height = gh;
         vf.format = media::PixelFormat::Rgba8;
-        vf.rgba.assign(static_cast<size_t>(gw) * gh * 4u, 0);
+        vf.rgba.assign(static_cast<size_t>(total_rgba_bytes), 0);
 
         const size_t ntiles = tile_ids.size();
         if (ntiles > 1u) {
@@ -510,30 +534,39 @@ bool decode_avif_internal(const uint8_t* data, size_t len, Image& out) {
 
             const uint32_t tile_w = decoded[0].width;
             const uint32_t tile_h = decoded[0].height;
+            if (tile_w == 0 || tile_h == 0) return false;
             for (uint32_t r = 0; r < rows; ++r) {
                 for (uint32_t c = 0; c < cols; ++c) {
                     const auto& tvf = decoded[static_cast<size_t>(r) * cols + c];
-                    const uint32_t dst_x0 = c * tile_w;
-                    const uint32_t dst_y0 = r * tile_h;
+                    const uint64_t tvf_need = static_cast<uint64_t>(tvf.width) * static_cast<uint64_t>(tvf.height) * 4ULL;
+                    if (tvf.width == 0 || tvf.height == 0 || tvf.rgba.size() < tvf_need) return false;
+                    const uint64_t dst_x0 = static_cast<uint64_t>(c) * static_cast<uint64_t>(tile_w);
+                    const uint64_t dst_y0 = static_cast<uint64_t>(r) * static_cast<uint64_t>(tile_h);
                     if (dst_x0 >= gw || dst_y0 >= gh) continue;
-                    const uint32_t copy_w = std::min(tvf.width, gw - dst_x0);
-                    const uint32_t copy_h = std::min(tvf.height, gh - dst_y0);
-                    for (uint32_t y = 0; y < copy_h; ++y) {
-                        std::memcpy(vf.rgba.data() + (static_cast<size_t>(dst_y0 + y) * gw + dst_x0) * 4u,
-                                    tvf.rgba.data() + static_cast<size_t>(y) * tvf.width * 4u,
-                                    static_cast<size_t>(copy_w) * 4u);
+                    const uint64_t copy_w = std::min<uint64_t>(tvf.width, static_cast<uint64_t>(gw) - dst_x0);
+                    const uint64_t copy_h = std::min<uint64_t>(tvf.height, static_cast<uint64_t>(gh) - dst_y0);
+                    const size_t row_bytes = static_cast<size_t>(copy_w * 4ULL);
+                    for (uint64_t y = 0; y < copy_h; ++y) {
+                        const size_t dst_off = static_cast<size_t>(((dst_y0 + y) * static_cast<uint64_t>(gw) + dst_x0) * 4ULL);
+                        const size_t src_off = static_cast<size_t>(y * static_cast<uint64_t>(tvf.width) * 4ULL);
+                        if (dst_off + row_bytes > vf.rgba.size() || src_off + row_bytes > tvf.rgba.size()) return false;
+                        std::memcpy(vf.rgba.data() + dst_off, tvf.rgba.data() + src_off, row_bytes);
                     }
                 }
             }
         } else {
             media::VideoFrame tvf;
             if (!decode_av1_item(tile_ids[0], tvf, gprops)) return false;
-            const uint32_t copy_w = std::min(tvf.width, gw);
-            const uint32_t copy_h = std::min(tvf.height, gh);
-            for (uint32_t y = 0; y < copy_h; ++y) {
-                std::memcpy(vf.rgba.data() + static_cast<size_t>(y) * gw * 4u,
-                            tvf.rgba.data() + static_cast<size_t>(y) * tvf.width * 4u,
-                            static_cast<size_t>(copy_w) * 4u);
+            const uint64_t tvf_need = static_cast<uint64_t>(tvf.width) * static_cast<uint64_t>(tvf.height) * 4ULL;
+            if (tvf.width == 0 || tvf.height == 0 || tvf.rgba.size() < tvf_need) return false;
+            const uint64_t copy_w = std::min<uint64_t>(tvf.width, gw);
+            const uint64_t copy_h = std::min<uint64_t>(tvf.height, gh);
+            const size_t row_bytes = static_cast<size_t>(copy_w * 4ULL);
+            for (uint64_t y = 0; y < copy_h; ++y) {
+                const size_t dst_off = static_cast<size_t>(y * static_cast<uint64_t>(gw) * 4ULL);
+                const size_t src_off = static_cast<size_t>(y * static_cast<uint64_t>(tvf.width) * 4ULL);
+                if (dst_off + row_bytes > vf.rgba.size() || src_off + row_bytes > tvf.rgba.size()) return false;
+                std::memcpy(vf.rgba.data() + dst_off, tvf.rgba.data() + src_off, row_bytes);
             }
         }
         return vf.valid();
@@ -541,6 +574,9 @@ bool decode_avif_internal(const uint8_t* data, size_t len, Image& out) {
 
     media::VideoFrame color_vf;
     if (!decode_item_frame(primary_id, color_vf)) return false;
+    if (!check_decoded_image_dims(color_vf.width, color_vf.height)) return false;
+    const uint64_t color_need = static_cast<uint64_t>(color_vf.width) * static_cast<uint64_t>(color_vf.height) * 4ULL;
+    if (color_vf.rgba.size() < color_need) return false;
 
     uint32_t out_w = color_vf.width;
     uint32_t out_h = color_vf.height;
@@ -550,6 +586,7 @@ bool decode_avif_internal(const uint8_t* data, size_t len, Image& out) {
         out_w = ppit->second.width;
         out_h = ppit->second.height;
     }
+    if (!check_decoded_image_dims(out_w, out_h)) return false;
 
     reset_anim_state(out);
     out.width = static_cast<int>(out_w);
@@ -586,26 +623,29 @@ bool decode_avif_internal(const uint8_t* data, size_t len, Image& out) {
     if (has_alpha) {
         media::VideoFrame alpha_vf;
         if (decode_item_frame(alpha_id, alpha_vf)) {
-            bool premul = false;
-            for (const auto& ir : item_refs) {
-                if (ir.type == fourcc('p','r','e','m') && ir.from_id == primary_id) {
-                    for (uint32_t tid : ir.to_ids) {
-                        if (tid == alpha_id) { premul = true; break; }
+            const uint64_t alpha_need = static_cast<uint64_t>(alpha_vf.width) * static_cast<uint64_t>(alpha_vf.height) * 4ULL;
+            if (alpha_vf.width > 0 && alpha_vf.height > 0 && alpha_vf.rgba.size() >= alpha_need) {
+                bool premul = false;
+                for (const auto& ir : item_refs) {
+                    if (ir.type == fourcc('p','r','e','m') && ir.from_id == primary_id) {
+                        for (uint32_t tid : ir.to_ids) {
+                            if (tid == alpha_id) { premul = true; break; }
+                        }
                     }
                 }
-            }
-            const uint32_t cw = std::min(out_w, alpha_vf.width);
-            const uint32_t ch = std::min(out_h, alpha_vf.height);
-            for (uint32_t y = 0; y < ch; ++y) {
-                uint8_t* dst = out.rgba.data() + static_cast<size_t>(y) * out_w * 4u;
-                const uint8_t* asrc = alpha_vf.rgba.data() + static_cast<size_t>(y) * alpha_vf.width * 4u;
-                for (uint32_t x = 0; x < cw; ++x) {
-                    uint8_t a = asrc[x * 4u];
-                    dst[x * 4u + 3u] = a;
-                    if (premul && a > 0 && a < 255) {
-                        dst[x * 4u + 0u] = static_cast<uint8_t>(std::min<uint32_t>(255u, (static_cast<uint32_t>(dst[x * 4u + 0u]) * 255u + a / 2u) / a));
-                        dst[x * 4u + 1u] = static_cast<uint8_t>(std::min<uint32_t>(255u, (static_cast<uint32_t>(dst[x * 4u + 1u]) * 255u + a / 2u) / a));
-                        dst[x * 4u + 2u] = static_cast<uint8_t>(std::min<uint32_t>(255u, (static_cast<uint32_t>(dst[x * 4u + 2u]) * 255u + a / 2u) / a));
+                const uint32_t cw = std::min(out_w, alpha_vf.width);
+                const uint32_t ch = std::min(out_h, alpha_vf.height);
+                for (uint32_t y = 0; y < ch; ++y) {
+                    uint8_t* dst = out.rgba.data() + static_cast<size_t>(y) * out_w * 4u;
+                    const uint8_t* asrc = alpha_vf.rgba.data() + static_cast<size_t>(y) * alpha_vf.width * 4u;
+                    for (uint32_t x = 0; x < cw; ++x) {
+                        uint8_t a = asrc[x * 4u];
+                        dst[x * 4u + 3u] = a;
+                        if (premul && a > 0 && a < 255) {
+                            dst[x * 4u + 0u] = static_cast<uint8_t>(std::min<uint32_t>(255u, (static_cast<uint32_t>(dst[x * 4u + 0u]) * 255u + a / 2u) / a));
+                            dst[x * 4u + 1u] = static_cast<uint8_t>(std::min<uint32_t>(255u, (static_cast<uint32_t>(dst[x * 4u + 1u]) * 255u + a / 2u) / a));
+                            dst[x * 4u + 2u] = static_cast<uint8_t>(std::min<uint32_t>(255u, (static_cast<uint32_t>(dst[x * 4u + 2u]) * 255u + a / 2u) / a));
+                        }
                     }
                 }
             }
@@ -655,6 +695,9 @@ bool decode_avif_internal(const uint8_t* data, size_t len, Image& out) {
 }
 
 void reset_anim_state(Image& out) {
+    if (out.image_id != 0) {
+        retire_image_id(out.image_id);
+    }
     if (out.gl_tex_id != 0) {
         retire_gl_texture(out.gl_tex_id);
         out.gl_tex_id = 0;
@@ -670,6 +713,8 @@ void reset_anim_state(Image& out) {
     out.anim_elapsed_ms = 0.0;
     out.anim_version.store(0u, std::memory_order_relaxed);
     out.gl_tex_version = 0;
+    out.gl_mip_version = 0;
+    out.has_deferred_svg.store(false, std::memory_order_relaxed);
     out.deferred_svg.reset();
 }
 
@@ -684,6 +729,7 @@ size_t compute_anim_frame_cap(uint32_t w, uint32_t h) {
 
 bool from_media_frame(media::ImageFrame&& src, Image& out) {
     if (!src.valid() || src.format != media::PixelFormat::Rgba8) return false;
+    if (!check_decoded_image_dims(src.width, src.height)) return false;
     reset_anim_state(out);
     out.width = static_cast<int>(src.width);
     out.height = static_cast<int>(src.height);
@@ -692,7 +738,8 @@ bool from_media_frame(media::ImageFrame&& src, Image& out) {
 }
 
 bool from_usr_rgba(usr::ImageRgba&& src, Image& out) {
-    if (!src.valid()) return false;
+    if (!src.valid() || src.width <= 0 || src.height <= 0) return false;
+    if (!check_decoded_image_dims(static_cast<uint32_t>(src.width), static_cast<uint32_t>(src.height))) return false;
     reset_anim_state(out);
     out.width = src.width;
     out.height = src.height;
@@ -702,10 +749,31 @@ bool from_usr_rgba(usr::ImageRgba&& src, Image& out) {
 
 } // namespace
 
+void retire_image_id(uint64_t image_id) {
+    if (image_id == 0) return;
+#ifndef BRWSR_KRNL
+    std::lock_guard<std::mutex> lk(g_retired_image_ids_mu);
+#endif
+    if (!g_retired_image_ids) g_retired_image_ids = new std::vector<uint64_t>();
+    g_retired_image_ids->push_back(image_id);
+}
+
+void drain_retired_image_ids(std::vector<uint64_t>& out) {
+#ifndef BRWSR_KRNL
+    std::lock_guard<std::mutex> lk(g_retired_image_ids_mu);
+#endif
+    if (!g_retired_image_ids || g_retired_image_ids->empty()) return;
+    out.insert(out.end(), g_retired_image_ids->begin(), g_retired_image_ids->end());
+    g_retired_image_ids->clear();
+}
+
 bool decode_png(const uint8_t* data, size_t len, Image& out) {
     size_t max_frames = 0u;
     if (data && len >= 24 && std::memcmp(data + 12, "IHDR", 4) == 0) {
-        max_frames = compute_anim_frame_cap(abi::rd_be32(data + 16), abi::rd_be32(data + 20));
+        const uint32_t pw = abi::rd_be32(data + 16);
+        const uint32_t ph = abi::rd_be32(data + 20);
+        if (!check_decoded_image_dims(pw, ph)) return false;
+        max_frames = compute_anim_frame_cap(pw, ph);
     }
     std::vector<usr::PngFrame> frames;
     uint32_t loop_count = 0;
@@ -747,10 +815,16 @@ bool decode_jxl(const uint8_t* data, size_t len, Image& out) {
     size_t max_frames = 0u;
     usr::JxlInfo jinfo;
     if (usr::probe_jxl(data, len, jinfo) && jinfo.width > 0 && jinfo.height > 0) {
+        if (!check_decoded_image_dims(jinfo.width, jinfo.height)) return false;
         max_frames = jinfo.has_animation ? compute_anim_frame_cap(jinfo.width, jinfo.height) : 1u;
     }
     std::vector<usr::JxlFrame> frames;
     if (!usr::decode_jxl_frames(data, len, frames, max_frames) || frames.empty() || !frames[0].image.valid()) {
+        return false;
+    }
+    if (frames[0].image.width <= 0 || frames[0].image.height <= 0 ||
+        !check_decoded_image_dims(static_cast<uint32_t>(frames[0].image.width),
+                                  static_cast<uint32_t>(frames[0].image.height))) {
         return false;
     }
     reset_anim_state(out);
@@ -782,11 +856,19 @@ bool decode_jxl(const uint8_t* data, size_t len, Image& out) {
 bool decode_gif(const uint8_t* data, size_t len, Image& out) {
     size_t max_frames = 0u;
     if (data && len >= 10) {
-        max_frames = compute_anim_frame_cap(abi::rd_le16(data + 6), abi::rd_le16(data + 8));
+        const uint32_t gw = abi::rd_le16(data + 6);
+        const uint32_t gh = abi::rd_le16(data + 8);
+        if (!check_decoded_image_dims(gw, gh)) return false;
+        max_frames = compute_anim_frame_cap(gw, gh);
     }
     std::vector<usr::GifFrame> frames;
     uint32_t loop_count = 0;
     if (!usr::decode_gif_frames(data, len, frames, loop_count, max_frames) || frames.empty() || !frames[0].image.valid()) {
+        return false;
+    }
+    if (frames[0].image.width <= 0 || frames[0].image.height <= 0 ||
+        !check_decoded_image_dims(static_cast<uint32_t>(frames[0].image.width),
+                                  static_cast<uint32_t>(frames[0].image.height))) {
         return false;
     }
     reset_anim_state(out);

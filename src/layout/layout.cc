@@ -287,6 +287,100 @@ std::shared_ptr<Image> rasterize_svg_cached(const Node* node, int tw, int th, Co
     }
 }
 
+void collect_svg_id_refs(std::string_view val, std::vector<std::string>& out_refs) {
+    size_t p = 0;
+    while (p < val.size()) {
+        size_t pos = val.find("url(", p);
+        if (pos == std::string_view::npos) break;
+        pos += 4;
+        while (pos < val.size() && (is_ascii_space(val[pos]) || val[pos] == '"' || val[pos] == '\'')) ++pos;
+        if (pos < val.size() && val[pos] == '#') {
+            ++pos;
+            size_t st = pos;
+            while (pos < val.size() && val[pos] != ')' && val[pos] != '"' && val[pos] != '\'' && !is_ascii_space(val[pos])) ++pos;
+            if (pos > st) out_refs.emplace_back(val.substr(st, pos - st));
+        }
+        p = pos;
+    }
+}
+
+std::unique_ptr<Node> clone_svg_node_rec(const Node* src, int depth, int& budget,
+                                         std::unordered_set<std::string>& local_ids,
+                                         std::vector<std::string>& ref_ids) {
+    if (!src || depth > 128 || budget <= 0) return nullptr;
+    --budget;
+    auto dst = std::make_unique<Node>();
+    dst->type = src->type;
+    dst->tag = src->tag;
+    dst->text = src->text;
+    dst->attrs = src->attrs;
+    // Intentionally leave dst->owner_doc == nullptr (zero raw pointers back into live Document!)
+    if (src->is_element()) {
+        std::string_view id = src->id_attr();
+        if (!id.empty()) local_ids.emplace(id);
+        for (const auto& [k, v] : src->attrs) {
+            if (ascii_ieq(k, "href") || ascii_ieq(k, "xlink:href")) {
+                std::string_view tv = trim_view(v);
+                if (!tv.empty() && tv[0] == '#') {
+                    std::string_view rid = tv.substr(1);
+                    if (!rid.empty()) ref_ids.emplace_back(rid);
+                }
+            } else if (v.find("url(") != std::string::npos) {
+                collect_svg_id_refs(v, ref_ids);
+            }
+        }
+    }
+    for (const auto& ch : src->children) {
+        if (budget <= 0) break;
+        if (auto c = clone_svg_node_rec(ch.get(), depth + 1, budget, local_ids, ref_ids)) {
+            c->parent = dst.get();
+            dst->children.push_back(std::move(c));
+        }
+    }
+    return dst;
+}
+
+std::shared_ptr<const Node> clone_svg_subtree_detached(const Node* svg_node) {
+    if (!svg_node || !svg_node->is_element()) return nullptr;
+    int budget = 20000;
+    std::unordered_set<std::string> local_ids;
+    std::vector<std::string> ref_ids;
+    auto root = clone_svg_node_rec(svg_node, 0, budget, local_ids, ref_ids);
+    if (!root) return nullptr;
+
+    // If the inline <svg> references external #id symbols/gradients/clipPaths in its Document,
+    // clone those referenced subtrees into a synthetic <defs> child so deferred rasterization
+    // remains completely self-contained even after the original Document is destroyed.
+    const Document* doc = svg_node->owner_doc;
+    if (doc && !ref_ids.empty() && budget > 0) {
+        std::unique_ptr<Node> ext_defs;
+        size_t ext_cloned = 0;
+        constexpr size_t kMaxExternalRefs = 64;
+        for (size_t i = 0; i < ref_ids.size() && ext_cloned < kMaxExternalRefs && budget > 0; ++i) {
+            const std::string& rid = ref_ids[i];
+            if (rid.empty() || local_ids.find(rid) != local_ids.end()) continue;
+            local_ids.insert(rid);
+            if (const Node* target = doc->get_element_by_id(rid)) {
+                if (auto tc = clone_svg_node_rec(target, 1, budget, local_ids, ref_ids)) {
+                    if (!ext_defs) {
+                        ext_defs = std::make_unique<Node>();
+                        ext_defs->type = NodeType::Element;
+                        ext_defs->tag = "defs";
+                        ext_defs->parent = root.get();
+                    }
+                    tc->parent = ext_defs.get();
+                    ext_defs->children.push_back(std::move(tc));
+                    ++ext_cloned;
+                }
+            }
+        }
+        if (ext_defs) {
+            root->children.push_back(std::move(ext_defs));
+        }
+    }
+    return std::shared_ptr<const Node>(std::move(root));
+}
+
 size_t utf8_codepoint_count(std::string_view s) {
     size_t cnt = 0;
     for (unsigned char c : s) if ((c & 0xC0u) != 0x80u) ++cnt;
@@ -400,6 +494,8 @@ struct LayoutCtx {
     };
     mutable std::array<FontMruEntry, 8> font_mru{};
     mutable uint8_t font_mru_count = 0;
+    int layout_depth = 0;
+    static constexpr int kMaxLayoutDepth = 512;
 
     const AsciiMetricsSnapshot& get_font_snap(FontFamily fam, float size_px, int weight, bool italic,
                                               const FontFamilyList* families = nullptr) const {
@@ -789,8 +885,8 @@ struct LayoutCtx {
     };
 
     void collect_inline_pieces(const Node* node, std::vector<InlinePiece>& out, float avail_w, float containing_h,
-                               float cur_opacity = 1.0f) {
-        if (!node) return;
+                               float cur_opacity = 1.0f, int depth = 0) {
+        if (!node || depth >= kMaxLayoutDepth) return;
         if (node->is_text()) {
             const Node* pnode = node->parent ? node->parent : node;
             const auto& pst = style_of(pnode);
@@ -860,7 +956,7 @@ struct LayoutCtx {
         std::vector<const Node*> chs;
         collect_flow_children(node, chs);
         for (const Node* ch : chs)
-            collect_inline_pieces(ch, out, avail_w, containing_h, next_opacity);
+            collect_inline_pieces(ch, out, avail_w, containing_h, next_opacity, depth + 1);
         if (styled_inline) {
             float px = len(st.padding.left, avail_w, st.font_size);
             float py = len(st.padding.top, avail_w, st.font_size);
@@ -3279,7 +3375,8 @@ struct LayoutCtx {
             if (!ar.cells.empty()) rows.push_back(std::move(ar));
             loose.clear();
         };
-        std::function<void(const Node*, const Node*)> walk = [&](const Node* n, const Node* cur_sec) {
+        std::function<void(const Node*, const Node*, int)> walk = [&](const Node* n, const Node* cur_sec, int depth) {
+            if (!n || depth >= kMaxLayoutDepth) return;
             for (const auto& ch : n->children) {
                 if (ch->is_element()) {
                     const auto& cst = style_of(ch.get());
@@ -3293,7 +3390,7 @@ struct LayoutCtx {
                         rows.push_back(std::move(rg));
                     } else if (ch->tag == "thead" || ch->tag == "tbody" || ch->tag == "tfoot") {
                         flush_loose(cur_sec);
-                        walk(ch.get(), ch.get());
+                        walk(ch.get(), ch.get(), depth + 1);
                     } else if (ch->tag == "colgroup" || ch->tag == "col" || ch->tag == "caption") {
                         continue;
                     } else {
@@ -3305,7 +3402,7 @@ struct LayoutCtx {
             }
             flush_loose(cur_sec);
         };
-        walk(tbl, nullptr);
+        walk(tbl, nullptr, 0);
         return rows;
     }
 
@@ -3809,7 +3906,12 @@ struct LayoutCtx {
                                                    std::vector<FloatRect>* bfc_floats = nullptr) {
         const SubgridTracks* subgrid = pending_subgrid;
         pending_subgrid = nullptr;
-        if (!node) return nullptr;
+        if (!node || layout_depth >= kMaxLayoutDepth) return nullptr;
+        struct DepthGuard {
+            int& d;
+            explicit DepthGuard(int& v) : d(v) { ++d; }
+            ~DepthGuard() { --d; }
+        } depth_guard{layout_depth};
         const auto& st = style_of(node);
         if (st.display == Display::None) return nullptr;
 
@@ -4747,21 +4849,41 @@ void clear_svg_raster_cache() {
 }
 
 bool materialize_deferred_svg(Image& img, FontEngine* fonts) {
-    if (img.valid()) return true;
-    auto spec = img.deferred_svg;
-    if (!spec || !spec->node || spec->target_w <= 0 || spec->target_h <= 0) return false;
-    auto rastered = rasterize_svg_cached(spec->node, spec->target_w, spec->target_h, spec->current_color, fonts);
+    if (!img.has_deferred_svg.load(std::memory_order_acquire)) {
+        return img.valid();
+    }
+    std::shared_ptr<const DeferredSvgSpec> spec;
+    {
+#ifndef BRWSR_KRNL
+        std::lock_guard<std::mutex> lk(img.pixels_mu);
+#endif
+        if (!img.has_deferred_svg.load(std::memory_order_relaxed)) {
+            return img.valid_unlocked();
+        }
+        spec = img.deferred_svg;
+    }
+    if (!spec || !spec->node || spec->target_w <= 0 || spec->target_h <= 0) {
+#ifndef BRWSR_KRNL
+        std::lock_guard<std::mutex> lk(img.pixels_mu);
+#endif
+        img.deferred_svg.reset();
+        img.has_deferred_svg.store(false, std::memory_order_release);
+        return img.valid_unlocked();
+    }
+    auto rastered = rasterize_svg_cached(spec->node.get(), spec->target_w, spec->target_h, spec->current_color, fonts);
     if (!rastered || !rastered->valid()) return false;
 #ifndef BRWSR_KRNL
-    std::lock_guard<std::mutex> lk(g_svg_cache_mu);
+    std::lock_guard<std::mutex> lk(img.pixels_mu);
 #endif
-    if (!img.valid()) {
+    if (img.has_deferred_svg.load(std::memory_order_relaxed)) {
         img.width = rastered->width;
         img.height = rastered->height;
         img.rgba = rastered->rgba;
         img.deferred_svg.reset();
+        img.content_version.fetch_add(1u, std::memory_order_release);
+        img.has_deferred_svg.store(false, std::memory_order_release);
     }
-    return img.valid();
+    return img.valid_unlocked();
 }
 
 std::unique_ptr<LayoutBox> compute_layout(const Document& doc,
@@ -4772,22 +4894,36 @@ std::unique_ptr<LayoutBox> compute_layout(const Document& doc,
                                           float viewport_h) {
     std::vector<PendingOof> root_pending_abs;
     std::vector<PendingOof> root_pending_fixed;
-    LayoutCtx ctx{styles, fonts, images, viewport_w, viewport_h, 16.0f, {}, {}, &root_pending_abs, &root_pending_fixed, nullptr, {}, {}, {}, {}, {}, {}, 0};
+    LayoutCtx ctx{styles, fonts, images, viewport_w, viewport_h, 16.0f, {}, {}, &root_pending_abs, &root_pending_fixed, nullptr, {}, {}, {}, {}, {}, {}, 0, 0};
     Node* root_elem = doc.document_element();
     if (!root_elem) return nullptr;
 
     uint32_t next_ord = 1;
-    std::function<void(const Node*)> assign_order = [&](const Node* n) {
-        if (!n) return;
-        const uint32_t nid = n->id;
-        ctx.dom_order.set(nid, next_ord++);
-        if (n->shadow_root) {
-            for (const auto& ch : n->shadow_root->children) assign_order(ch.get());
+    {
+        std::vector<std::pair<const Node*, bool>> ord_stack;
+        ord_stack.reserve(256);
+        ord_stack.emplace_back(root_elem, false);
+        while (!ord_stack.empty()) {
+            const auto [n, exiting] = ord_stack.back();
+            ord_stack.pop_back();
+            if (!n) continue;
+            const uint32_t nid = n->id;
+            if (exiting) {
+                ctx.dom_order_end.set(nid, next_ord++);
+                continue;
+            }
+            ctx.dom_order.set(nid, next_ord++);
+            ord_stack.emplace_back(n, true);
+            for (size_t i = n->children.size(); i-- > 0;) {
+                ord_stack.emplace_back(n->children[i].get(), false);
+            }
+            if (n->shadow_root) {
+                for (size_t i = n->shadow_root->children.size(); i-- > 0;) {
+                    ord_stack.emplace_back(n->shadow_root->children[i].get(), false);
+                }
+            }
         }
-        for (const auto& ch : n->children) assign_order(ch.get());
-        ctx.dom_order_end.set(nid, next_ord++);
-    };
-    assign_order(root_elem);
+    }
 
     ctx.root_font = ctx.style_of(root_elem).font_size;
     auto root_box = ctx.layout_element(root_elem, viewport_w, viewport_h, 0.0f, 0.0f, false);
@@ -4814,7 +4950,6 @@ std::unique_ptr<LayoutBox> compute_layout(const Document& doc,
         };
         float doc_max_r = root_box->border_box.x + root_box->border_box.w;
         float doc_max_b = root_box->border_box.y + root_box->border_box.h;
-        bool has_deferred_svg = false;
 
         std::function<void(LayoutBox&, bool, bool)> finalize_box = [&](LayoutBox& b, bool collect_ext, bool is_doc_root) {
             if (b.node && bidx.find(b.node) == bidx.end()) bidx.emplace(b.node, &b);
@@ -4832,18 +4967,18 @@ std::unique_ptr<LayoutBox> compute_layout(const Document& doc,
                                            b.is_sticky;
                     if (near_fold) {
                         b.image = rasterize_svg_cached(b.node, tw, th, svg_col, &fonts);
-                    } else {
+                    } else if (auto cloned = clone_svg_subtree_detached(b.node)) {
                         auto stub = std::make_shared<Image>();
                         stub->width = tw;
                         stub->height = th;
                         auto spec = std::make_shared<DeferredSvgSpec>();
-                        spec->node = b.node;
+                        spec->node = std::move(cloned);
                         spec->target_w = tw;
                         spec->target_h = th;
                         spec->current_color = svg_col;
                         stub->deferred_svg = std::move(spec);
+                        stub->has_deferred_svg.store(true, std::memory_order_release);
                         b.image = std::move(stub);
-                        has_deferred_svg = true;
                     }
                 }
             }
@@ -4935,11 +5070,6 @@ std::unique_ptr<LayoutBox> compute_layout(const Document& doc,
             b.visual_bounds = {x0, y0, std::max(0.0f, x1 - x0), std::max(0.0f, y1 - y0)};
         };
         finalize_box(*root_box, true, true);
-        if (has_deferred_svg) {
-            // Pre-build Document::_id_map once on the main thread so any on-demand SVG rasterization
-            // during paint or tile raster only performs read-only ID lookups.
-            (void)doc.is_unique_id("_");
-        }
         root_box->scroll_w = std::max(root_box->border_box.w, doc_max_r - root_box->border_box.x);
         root_box->scroll_h = std::max(root_box->border_box.h, doc_max_b - root_box->border_box.y);
     }

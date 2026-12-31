@@ -12,6 +12,9 @@
 #include <cstdint>
 #include <limits>
 #include <memory>
+#ifndef BRWSR_KRNL
+#include <mutex>
+#endif
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -21,8 +24,11 @@ namespace brwsr {
 
 struct Node;
 
+void retire_image_id(uint64_t image_id);
+void drain_retired_image_ids(std::vector<uint64_t>& out);
+
 struct DeferredSvgSpec {
-    const Node* node = nullptr;
+    std::shared_ptr<const Node> node; // deep-cloned detached <svg> subtree (owner_doc == nullptr)
     int         target_w = 0;
     int         target_h = 0;
     Color       current_color{};
@@ -52,11 +58,19 @@ struct Image {
     uint64_t gl_tex_version = 0;    // tracks GPU texture sync for glTexSubImage2D
     uint64_t gl_mip_version = 0;    // gl_tex_version + 1 for which the mip levels were built
     bool     svg_ratio_only = false; // true when decoded from SVG with viewBox only (no intrinsic width/height attrs)
-    std::shared_ptr<const DeferredSvgSpec> deferred_svg; // optional lazy on-demand SVG rasterization spec
+    std::atomic<bool> has_deferred_svg{false}; // true while deferred_svg awaits materialization
+    std::shared_ptr<const DeferredSvgSpec> deferred_svg; // guarded by pixels_mu when has_deferred_svg is set
+#ifndef BRWSR_KRNL
+    mutable std::mutex pixels_mu; // guards width/height/rgba/deferred_svg across engine & render threads
+#endif
 
     Image() = default;
 
     ~Image() {
+        if (image_id != 0) {
+            retire_image_id(image_id);
+            image_id = 0;
+        }
         if (gl_tex_id != 0) {
             retire_gl_texture(gl_tex_id);
             gl_tex_id = 0;
@@ -64,26 +78,36 @@ struct Image {
     }
 
     Image(const Image& o)
-        : width(o.width),
-          height(o.height),
-          rgba(o.rgba),
-          gl_tex_id(0),
-          external_gl_tex_id(o.external_gl_tex_id),
-          external_gl_flip_y(o.external_gl_flip_y),
-          image_id(next_unique_image_id()),
-          content_version(o.content_version.load(std::memory_order_acquire)),
-          frames(o.frames),
-          loop_count(o.loop_count),
-          current_frame(o.current_frame.load(std::memory_order_acquire)),
-          completed_loops(o.completed_loops),
-          anim_elapsed_ms(o.anim_elapsed_ms),
-          anim_version(o.anim_version.load(std::memory_order_acquire)),
-          gl_tex_version(0),
-          svg_ratio_only(o.svg_ratio_only),
-          deferred_svg(o.deferred_svg) {}
+        : image_id(next_unique_image_id()) {
+#ifndef BRWSR_KRNL
+        std::lock_guard<std::mutex> lk(o.pixels_mu);
+#endif
+        width = o.width;
+        height = o.height;
+        rgba = o.rgba;
+        gl_tex_id = 0;
+        external_gl_tex_id = o.external_gl_tex_id;
+        external_gl_flip_y = o.external_gl_flip_y;
+        content_version.store(o.content_version.load(std::memory_order_acquire), std::memory_order_relaxed);
+        frames = o.frames;
+        loop_count = o.loop_count;
+        current_frame.store(o.current_frame.load(std::memory_order_acquire), std::memory_order_relaxed);
+        completed_loops = o.completed_loops;
+        anim_elapsed_ms = o.anim_elapsed_ms;
+        anim_version.store(o.anim_version.load(std::memory_order_acquire), std::memory_order_relaxed);
+        gl_tex_version = 0;
+        gl_mip_version = 0;
+        svg_ratio_only = o.svg_ratio_only;
+        deferred_svg = o.deferred_svg;
+        has_deferred_svg.store(o.has_deferred_svg.load(std::memory_order_acquire), std::memory_order_relaxed);
+    }
 
     Image& operator=(const Image& o) {
         if (this == &o) return *this;
+#ifndef BRWSR_KRNL
+        std::scoped_lock lk(pixels_mu, o.pixels_mu);
+#endif
+        if (image_id != 0) retire_image_id(image_id);
         if (gl_tex_id != 0) {
             retire_gl_texture(gl_tex_id);
             gl_tex_id = 0;
@@ -102,8 +126,10 @@ struct Image {
         anim_elapsed_ms = o.anim_elapsed_ms;
         anim_version.store(o.anim_version.load(std::memory_order_acquire), std::memory_order_relaxed);
         gl_tex_version = 0;
+        gl_mip_version = 0;
         svg_ratio_only = o.svg_ratio_only;
         deferred_svg = o.deferred_svg;
+        has_deferred_svg.store(o.has_deferred_svg.load(std::memory_order_acquire), std::memory_order_relaxed);
         return *this;
     }
 
@@ -123,20 +149,26 @@ struct Image {
           anim_elapsed_ms(o.anim_elapsed_ms),
           anim_version(o.anim_version.load(std::memory_order_relaxed)),
           gl_tex_version(o.gl_tex_version),
+          gl_mip_version(o.gl_mip_version),
           svg_ratio_only(o.svg_ratio_only),
+          has_deferred_svg(o.has_deferred_svg.load(std::memory_order_relaxed)),
           deferred_svg(std::move(o.deferred_svg)) {
+        o.image_id = 0;
         o.gl_tex_id = 0;
         o.external_gl_tex_id = 0;
         o.external_gl_flip_y = false;
         o.gl_tex_version = 0;
+        o.gl_mip_version = 0;
         o.width = 0;
         o.height = 0;
         o.current_frame.store(0, std::memory_order_relaxed);
+        o.has_deferred_svg.store(false, std::memory_order_relaxed);
         o.deferred_svg.reset();
     }
 
     Image& operator=(Image&& o) noexcept {
         if (this == &o) return *this;
+        if (image_id != 0) retire_image_id(image_id);
         if (gl_tex_id != 0) {
             retire_gl_texture(gl_tex_id);
             gl_tex_id = 0;
@@ -156,24 +188,38 @@ struct Image {
         anim_elapsed_ms = o.anim_elapsed_ms;
         anim_version.store(o.anim_version.load(std::memory_order_relaxed), std::memory_order_relaxed);
         gl_tex_version = o.gl_tex_version;
+        gl_mip_version = o.gl_mip_version;
         svg_ratio_only = o.svg_ratio_only;
+        has_deferred_svg.store(o.has_deferred_svg.load(std::memory_order_relaxed), std::memory_order_relaxed);
         deferred_svg = std::move(o.deferred_svg);
+        o.image_id = 0;
         o.gl_tex_id = 0;
         o.external_gl_tex_id = 0;
         o.external_gl_flip_y = false;
         o.gl_tex_version = 0;
+        o.gl_mip_version = 0;
         o.width = 0;
         o.height = 0;
         o.current_frame.store(0, std::memory_order_relaxed);
+        o.has_deferred_svg.store(false, std::memory_order_relaxed);
         o.deferred_svg.reset();
         return *this;
     }
 
-    bool valid() const {
+    bool valid_unlocked() const {
         if (width <= 0 || height <= 0) return false;
         return active_rgba().size() == static_cast<size_t>(width) * static_cast<size_t>(height) * 4u;
     }
-    bool has_content() const { return valid() || (deferred_svg != nullptr && width > 0 && height > 0); }
+    bool valid() const {
+#ifndef BRWSR_KRNL
+        std::lock_guard<std::mutex> lk(pixels_mu);
+#endif
+        return valid_unlocked();
+    }
+    bool has_content() const {
+        if (has_deferred_svg.load(std::memory_order_acquire) && width > 0 && height > 0) return true;
+        return valid();
+    }
     bool is_animated() const { return frames.size() > 1u; }
     // Lock-free concurrent-safe pixel snapshot: static images incur zero atomic overhead;
     // animated images atomically index immutable per-frame storage so advance_animation()

@@ -128,16 +128,22 @@ struct SvgStyle {
 };
 
 struct SvgContext {
+    static constexpr int kMaxSvgElements = 20000;
+    static constexpr int kMaxSvgIndexVisits = 50000;
     const Node* svg_root = nullptr;
     const Node* doc_root = nullptr;
     FontEngine* fonts = nullptr;
     float vb_w = 24.0f;
     float vb_h = 24.0f;
+    int elem_visits = 0;
+    int bbox_visits = 0;
+    int index_visits = 0;
     std::vector<Stylesheet> sheets;
     std::unordered_map<std::string, const Node*, StringViewHash, StringViewEq> id_map;
 
-    void index_tree(const Node* n, bool collect_styles) {
-        if (!n) return;
+    void index_tree(const Node* n, bool collect_styles, int depth = 0) {
+        if (!n || depth > 128) return;
+        if (++index_visits > kMaxSvgIndexVisits) return;
         if (n->is_element()) {
             std::string_view id = n->id_attr();
             if (!id.empty() && id_map.find(id) == id_map.end()) {
@@ -148,7 +154,7 @@ struct SvgContext {
                 if (!css.empty()) sheets.push_back(parse_css(css));
             }
         }
-        for (const auto& ch : n->children) index_tree(ch.get(), collect_styles);
+        for (const auto& ch : n->children) index_tree(ch.get(), collect_styles, depth + 1);
     }
 
     const Node* find_by_id(std::string_view id) {
@@ -820,6 +826,10 @@ void estimate_svg_bbox_rec(const Node* n, const Mat2D& xf, SvgContext& ctx,
                            float inherited_sw, int use_depth = 0, bool is_ref_root = false,
                            int tree_depth = 0) {
     if (!bounded || !n || !n->is_element() || use_depth > 8 || tree_depth > 128) return;
+    if (++ctx.bbox_visits > SvgContext::kMaxSvgElements) {
+        bounded = false;
+        return;
+    }
     if (!is_ref_root) {
         if (n->tag == "defs" || n->tag == "symbol" || n->tag == "title" || n->tag == "desc" ||
             n->tag == "metadata" || n->tag == "lineargradient" || n->tag == "radialgradient" ||
@@ -962,6 +972,7 @@ void render_svg_rec(const Node* n, const Mat2D& xf, SvgStyle st, SvgContext& ctx
                     bool is_ref_root = false, bool skip_clip = false, bool skip_group_op = false,
                     int tree_depth = 0) {
     if (!n || !n->is_element() || use_depth > 8 || tree_depth > 128) return;
+    if (++ctx.elem_visits > SvgContext::kMaxSvgElements) return;
 
     if (!is_ref_root) {
         if (n->tag == "defs" || n->tag == "symbol" || n->tag == "title" || n->tag == "desc" ||
@@ -1009,8 +1020,8 @@ void render_svg_rec(const Node* n, const Mat2D& xf, SvgStyle st, SvgContext& ctx
             mst.opacity = 1.0f;
             mst.fill_opacity = 1.0f;
             const Mat2D shift{1.0f, 0.0f, 0.0f, 1.0f, -static_cast<float>(bx0), -static_cast<float>(by0)};
-            render_svg_rec(cp, shift.mul(clip_xf), mst, ctx, mask.data(), bw, bh, use_depth + 1, true, true, true);
-            render_svg_rec(n, shift.mul(xf), orig_st, ctx, layer.data(), bw, bh, use_depth + 1, is_ref_root, true, skip_group_op);
+            render_svg_rec(cp, shift.mul(clip_xf), mst, ctx, mask.data(), bw, bh, use_depth + 1, true, true, true, tree_depth + 1);
+            render_svg_rec(n, shift.mul(xf), orig_st, ctx, layer.data(), bw, bh, use_depth + 1, is_ref_root, true, skip_group_op, tree_depth + 1);
             composite_layer_rect(rgba, w, h, bx0, by0, layer.data(), bw, bh, 1.0f, mask.data());
             return;
         }
@@ -1028,7 +1039,7 @@ void render_svg_rec(const Node* n, const Mat2D& xf, SvgStyle st, SvgContext& ctx
             SvgStyle child_st = orig_st;
             child_st.opacity = 1.0f;
             const Mat2D shift{1.0f, 0.0f, 0.0f, 1.0f, -static_cast<float>(bx0), -static_cast<float>(by0)};
-            render_svg_rec(n, shift.mul(xf), child_st, ctx, gbuf.data(), bw, bh, use_depth + 1, is_ref_root, true, true);
+            render_svg_rec(n, shift.mul(xf), child_st, ctx, gbuf.data(), bw, bh, use_depth + 1, is_ref_root, true, true, tree_depth + 1);
             composite_layer_rect(rgba, w, h, bx0, by0, gbuf.data(), bw, bh, orig_st.opacity * elem_opacity);
             return;
         }
@@ -1068,7 +1079,7 @@ void render_svg_rec(const Node* n, const Mat2D& xf, SvgStyle st, SvgContext& ctx
                     }
                 }
             }
-            render_svg_rec(ref, um, st, ctx, rgba, w, h, use_depth + 1, true, false, false);
+            render_svg_rec(ref, um, st, ctx, rgba, w, h, use_depth + 1, true, false, false, tree_depth + 1);
         }
         return;
     }
