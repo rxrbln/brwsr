@@ -6,8 +6,10 @@
 
 #include "gfx/display_list.h"
 #include "gfx/font.h"
+#include "gfx/paint_damage.h"
 
 #include <cstdint>
+#include <memory>
 #include <vector>
 
 namespace brwsr {
@@ -31,7 +33,7 @@ struct SurfaceTile {
     int      scale_key = 100;       // round(tile_scale * 100)
     float    scale = 1.0f;
     uint64_t generation = 0;        // DisplayList::generation this tile matches
-    uint64_t content_hash = 0;      // Hash of DrawCmds intersecting this tile band
+    std::shared_ptr<const PaintSnapshot> painted; // what the pixels show
     uint64_t last_used = 0;         // LRU frame counter
     std::vector<uint8_t> rgba;      // byte-order RGBA8 backing buffer (big-endian safe)
     uint32_t gl_tex_id = 0;         // optional GL texture ID managed by GlRenderer
@@ -77,12 +79,26 @@ public:
     // Diagnostics / telemetry
     uint64_t cache_hits() const { return _hits; }
     uint64_t cache_misses() const { return _misses; }
+    uint64_t painted_pixels() const { return _painted_px; }
     size_t   tile_count() const { return _tiles.size(); }
     size_t   max_tiles() const { return _max_tiles; }
 
 private:
     static int to_scale_key(float scale);
-    static uint64_t compute_band_hash(const DisplayList& dl, int tile_index, int tile_h, float scale);
+    struct RasterJob {
+        size_t    slot = 0;
+        PixelRect area; // in the tile
+    };
+    struct Diff {
+        std::shared_ptr<const PaintSnapshot> from;
+        std::vector<Rect> changed;
+    };
+    void update_snapshot(const DisplayList& dl, float scale);
+    const std::vector<Rect>& changes_since(const std::shared_ptr<const PaintSnapshot>& from);
+    // Makes the slot of a tile current and appends what has to be painted for that.
+    void refresh_tile(const DisplayList& dl, int tile_index, int tile_w, float scale, uint64_t used_tick,
+                      std::vector<RasterJob>& jobs);
+    void run_jobs(const DisplayList& dl, FontEngine& fonts, const std::vector<RasterJob>& jobs, float scale);
     SurfaceTile* find_slot_any_gen(int tile_index, int tile_w, int scale_key);
     size_t acquire_slot(int tile_index, int tile_w, int scale_key);
     size_t compute_max_tiles(int tile_w, size_t visible_tiles) const;
@@ -92,13 +108,15 @@ private:
 
     std::vector<SurfaceTile> _tiles;
     std::vector<uint32_t>    _retired_gl_textures;
+    std::shared_ptr<const PaintSnapshot> _snapshot; // of the display list prepared last
+    std::vector<Diff>        _diffs;                // from older snapshots to it
     size_t   _max_tiles = kMinTiles;
     uint64_t _frame_tick = 0;
-    uint64_t _last_gen = 0;
     int      _last_w = 0;
     int      _last_scale_key = 100;
     uint64_t _hits = 0;
     uint64_t _misses = 0;
+    uint64_t _painted_px = 0;
 };
 
 } // namespace brwsr

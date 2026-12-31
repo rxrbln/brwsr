@@ -9,6 +9,7 @@
 #include "gfx/canvas.h"
 #include "gfx/gl_renderer.h"
 #include "gfx/image.h"
+#include "gfx/paint_damage.h"
 #include "gfx/sw_raster.h"
 #include "html/parser.h"
 
@@ -607,6 +608,279 @@ void test_canvas_size() {
     CHECK(!big.image()->valid());
 }
 
+// Small deterministic generator, so a failure can be repeated from its seed.
+struct Rng {
+    uint32_t s;
+    uint32_t next() { s ^= s << 13; s ^= s >> 17; s ^= s << 5; return s; }
+    int upto(int n) { return static_cast<int>(next() % static_cast<uint32_t>(n)); }
+    float real(float a, float b) { return a + (b - a) * static_cast<float>(next() % 10000u) / 10000.0f; }
+};
+
+// Random drawing commands, with balanced groups and clips `depth` levels deep.
+void random_commands(Rng& g, std::vector<DrawCmd>& out, int count, int depth, const std::shared_ptr<Image>& img) {
+    for (int i = 0; i < count; ++i) {
+        DrawCmd c;
+        c.rect = {g.real(-20, 280), g.real(-20, 1100), g.real(5, 120), g.real(5, 120)};
+        c.color = Color::rgba(static_cast<uint8_t>(g.upto(256)), static_cast<uint8_t>(g.upto(256)), static_cast<uint8_t>(g.upto(256)),
+                              g.upto(2) ? uint8_t{255} : uint8_t{140});
+        c.radius = g.upto(2) ? 0.0f : g.real(1, 20);
+        if (g.upto(4) == 0) c.radii = {g.real(0, 30), 0.0f, g.real(0, 30), 3.0f};
+        switch (depth > 0 ? g.upto(10) : g.upto(6)) {
+        case 0: c.op = DrawOp::FillRect; break;
+        case 1:
+            c.op = DrawOp::ShadowRect;
+            c.blur = g.real(0, 30);
+            c.shadow_inset = g.upto(3) == 0;
+            if (c.shadow_inset) { c.shadow_dx = g.real(-9, 9); c.shadow_spread = g.real(0, 6); }
+            break;
+        case 2:
+            c.op = DrawOp::BorderRect;
+            c.bt = c.br = c.bb = c.bl = 3.0f;
+            c.ct = c.cr = c.cb = c.cl = c.color;
+            break;
+        case 3:
+            c.op = DrawOp::Text;
+            c.text = "damage";
+            c.font_size = g.real(8, 30);
+            c.rect.w = c.font_size * 4.0f;
+            c.rect.h = c.font_size * 1.2f;
+            break;
+        case 4: c.op = DrawOp::Image; c.image = img; break;
+        case 5: c.op = DrawOp::BackdropBlur; c.blur = g.real(1, 24); break;
+        case 6:
+            DisplayList::push_clip_into(out, {c.rect.x, c.rect.y, 200, 300}, c.radius);
+            random_commands(g, out, 3, depth - 1, img);
+            DisplayList::pop_clip_into(out);
+            continue;
+        case 7: {
+            const float a = g.upto(3) ? 0.0f : g.real(-1, 1), k = g.real(0.5f, 1.6f);
+            const float m[6] = {k * std::cos(a), k * std::sin(a), -k * std::sin(a), k * std::cos(a), g.real(-50, 50), g.real(-200, 200)};
+            DisplayList::push_transform_into(out, m);
+            random_commands(g, out, 3, depth - 1, img);
+            DisplayList::pop_transform_into(out);
+            continue;
+        }
+        default: {
+            auto l = std::make_shared<LayerParams>();
+            l->opacity = g.real(0.3f, 1);
+            if (g.upto(3) == 0) l->blend = BlendMode::Multiply;
+            const int kind = g.upto(4);
+            if (kind == 0) l->filters.push_back({FilterOp::Kind::Blur, g.real(1, 20), 0, 0, Color()});
+            if (kind == 1) l->filters.push_back({FilterOp::Kind::DropShadow, g.real(0, 8), 9, -7, Color::black()});
+            out.push_back(DisplayList::push_layer_cmd(l));
+            random_commands(g, out, 3, depth - 1, img);
+            DisplayList::pop_layer_into(out);
+            continue;
+        }
+        }
+        out.push_back(std::move(c));
+    }
+}
+
+// Backdrops close to the border between the first two tiles, with something below them to blur.
+void border_commands(Rng& g, std::vector<DrawCmd>& out) {
+    for (int i = 0; i < 9; ++i) {
+        DrawCmd c;
+        c.rect = {g.real(-20, 150), g.real(400, 560), g.real(80, 250), g.real(20, 110)};
+        const bool blur = i % 3 != 0, clipped = blur && g.upto(3) == 0;
+        if (blur) {
+            c.op = DrawOp::BackdropBlur;
+            c.blur = g.real(10, 60);
+        } else {
+            c.color = Color::rgb(static_cast<uint8_t>(g.upto(256)), static_cast<uint8_t>(g.upto(256)), static_cast<uint8_t>(g.upto(256)));
+        }
+        if (clipped) DisplayList::push_clip_into(out, {c.rect.x, 400, 200, g.real(20, 112)}, 0.0f);
+        out.push_back(c);
+        if (clipped) DisplayList::pop_clip_into(out);
+    }
+}
+
+// True if a backdrop in one of the first two tiles reads another one that lies completely outside of that tile.
+bool has_backdrop_chain(const DisplayList& dl) {
+    const PaintSnapshot snap(dl, 1.0f);
+    for (const Rect& tile : {Rect{0, 0, 320, 512}, Rect{0, 512, 320, 512}}) {
+        for (size_t i = 0; i < snap.backdrops.size(); ++i) {
+            const auto& b = snap.backdrops[i];
+            const Rect seen = rect_intersect(b.rect, tile);
+            if (seen.empty()) continue;
+            const float m = static_cast<float>(b.margin);
+            const Rect read = rect_intersect({seen.x - m, seen.y - m, seen.w + 2 * m, seen.h + 2 * m}, b.source);
+            for (size_t j = 0; j < i; ++j) {
+                const Rect& below = snap.backdrops[j].rect;
+                if (rect_intersect(below, tile).empty() && !rect_intersect(below, read).empty()) return true;
+            }
+        }
+    }
+    return false;
+}
+
+// Tiles painted only where the page changed look like tiles painted from scratch.
+void test_partial_raster() {
+    constexpr int W = 320;
+    FontEngine fonts;
+    const auto img = make_image(8, 8, [](int x, int y) { return Color::rgb(static_cast<uint8_t>(x * 30), static_cast<uint8_t>(y * 30), 90); });
+    // Another image in the same place, as a changed CSS mask gives.
+    const auto masked = make_image(8, 8, [](int x, int y) { return Color::rgba(200, 40, 90, (x + y) & 1 ? 255 : 0); });
+    int worst = 0, partial = 0, full = 0, chains = 0;
+    for (uint32_t seed = 1; seed <= 120; ++seed) {
+        Rng g{seed * 7919u};
+        DisplayList dl;
+        dl.content_height = 1100;
+        dl.generation = 1;
+        if (seed <= 60) {
+            random_commands(g, dl.cmds, 14, 3, img);
+        } else {
+            random_commands(g, dl.cmds, 4, 1, img);
+            border_commands(g, dl.cmds);
+        }
+        TileCache kept;
+        kept.prepare(dl, fonts, W, 0, 1100, 1, 0);
+        for (int step = 0; step < 6; ++step) {
+            ++dl.generation;
+            std::vector<DrawCmd> extra;
+            switch (g.upto(3)) {
+            case 0: // something new, somewhere in the paint order and outside groups
+                random_commands(g, extra, 1, 2, img);
+                dl.cmds.insert(g.upto(2) ? dl.cmds.begin() : dl.cmds.end(), extra.begin(), extra.end());
+                break;
+            case 1: { // a command moves
+                DrawCmd& c = dl.cmds[static_cast<size_t>(g.upto(static_cast<int>(dl.cmds.size())))];
+                c.rect.x += 13.0f;
+                break;
+            }
+            default: { // a command changes its colour or image
+                DrawCmd& c = dl.cmds[static_cast<size_t>(g.upto(static_cast<int>(dl.cmds.size())))];
+                c.color.r = static_cast<uint8_t>(c.color.r ^ 0x80);
+                if (c.op == DrawOp::Image) c.image = c.image == img ? masked : img;
+                break;
+            }
+            }
+            const uint64_t before = kept.painted_pixels();
+            kept.prepare(dl, fonts, W, 0, 1100, 1, 0);
+            const uint64_t painted = kept.painted_pixels() - before;
+            TileCache fresh;
+            fresh.prepare(dl, fonts, W, 0, 1100, 1, 0);
+            if (painted >= fresh.painted_pixels()) ++full;
+            else if (painted > 0) ++partial;
+            if (has_backdrop_chain(dl)) ++chains;
+            for (int t = 0; t < 3; ++t) {
+                const SurfaceTile* a = kept.find_tile(t, dl.generation, W);
+                const SurfaceTile* b = fresh.find_tile(t, dl.generation, W);
+                if (!a || !b || a->rgba.size() != b->rgba.size()) { worst = 255; continue; }
+                for (size_t i = 0; i < a->rgba.size(); ++i) {
+                    const int d = std::abs(a->rgba[i] - b->rgba[i]);
+                    if (d <= std::max(worst, 2)) continue;
+                    worst = d;
+                    std::fprintf(stderr, "  seed %u step %d: (%d,%d) in tile %d is %d instead of %d\n", seed, step,
+                                 static_cast<int>(i / 4 % W), static_cast<int>(i / 4 / W), t, a->rgba[i], b->rgba[i]);
+                }
+            }
+        }
+    }
+    CHECK(worst <= 2);
+    CHECK(partial > 4 * full && chains >= 100); // otherwise the comparison shows little
+}
+
+void test_damage_size() {
+    FontEngine fonts;
+    DisplayList dl;
+    dl.content_height = 1000;
+    for (int i = 0; i < 40; ++i) dl.fill_rect({10, i * 25.0f, 700, 20}, Color::rgb(200, 220, 240));
+    dl.generation = 1;
+    TileCache tc;
+    tc.prepare(dl, fonts, 800, 0, 1000, 1, 0);
+    CHECK(tc.painted_pixels() == 800u * 1000u);
+    auto step = [&]() {
+        const uint64_t before = tc.painted_pixels();
+        ++dl.generation;
+        tc.prepare(dl, fonts, 800, 0, 1000, 1, 0);
+        return tc.painted_pixels() - before;
+    };
+    CHECK(step() == 0); // nothing changed
+    dl.fill_rect({100, 100, 1, 16}, Color::black());
+    CHECK(step() < 300);
+    dl.cmds.pop_back();
+    CHECK(step() < 300);
+    // Two small changes far apart do not repaint what is between them.
+    dl.fill_rect({5, 5, 10, 10}, Color::black());
+    dl.fill_rect({700, 900, 10, 10}, Color::black());
+    CHECK(step() < 1000);
+    // An image is exchanged for one of the same size.
+    dl.cmds.push_back(image_cmd({300, 500, 16, 16}, make_image(16, 16, [](int, int) { return Color::black(); })));
+    CHECK(step() < 600);
+    dl.cmds.back().image = make_image(16, 16, [](int, int) { return Color::white(); });
+    const uint64_t swapped = step();
+    CHECK(swapped >= 256 && swapped < 600);
+    // A turning element only touches its surroundings.
+    const float m[6] = {0.8f, 0.6f, -0.6f, 0.8f, 200, -60};
+    DisplayList::push_transform_into(dl.cmds, m);
+    dl.fill_rect({200, 200, 20, 20}, Color::black());
+    DisplayList::pop_transform_into(dl.cmds);
+    CHECK(step() < 2500);
+}
+
+// The blur of an element across the border of two tiles sees the pixels on both sides.
+// A change is carried into the next tile by two backdrops, the first of which lies completely outside of that tile.
+void test_backdrop_chain() {
+    FontEngine fonts;
+    auto tile_matches = [&](const Rect& second, bool clipped, bool reaches) {
+        DisplayList dl;
+        dl.content_height = 1024;
+        dl.generation = 1;
+        dl.fill_rect({0, 540, 100, 60}, Color::white());
+        DrawCmd c;
+        c.op = DrawOp::BackdropBlur;
+        c.rect = {0, 513, 100, 87};
+        c.blur = 39;
+        dl.cmds.push_back(c);
+        if (clipped) DisplayList::push_clip_into(dl.cmds, {0, 400, 100, 110}, 0.0f);
+        c.rect = second;
+        c.blur = 12;
+        dl.cmds.push_back(c);
+        if (clipped) DisplayList::pop_clip_into(dl.cmds);
+        TileCache kept, fresh;
+        kept.prepare(dl, fonts, 100, 0, 1024, 1, 0);
+        const std::vector<uint8_t> before = kept.find_tile(0, 1, 100)->rgba;
+        dl.cmds[0].color = Color::black();
+        ++dl.generation;
+        kept.prepare(dl, fonts, 100, 0, 1024, 1, 0);
+        fresh.prepare(dl, fonts, 100, 0, 1024, 1, 0);
+        const SurfaceTile* want = fresh.find_tile(0, 2, 100);
+        int changed = 0;
+        for (size_t i = 0; i < before.size(); ++i) changed = std::max(changed, std::abs(before[i] - want->rgba[i]));
+        CHECK(reaches ? changed > 6 : changed == 0);
+        int wrong = 0;
+        const std::vector<uint8_t>& got = kept.find_tile(0, 2, 100)->rgba;
+        for (size_t i = 0; i < got.size(); ++i) wrong = std::max(wrong, std::abs(got[i] - want->rgba[i]));
+        return wrong <= 2;
+    };
+    CHECK(tile_matches({0, 400, 100, 200}, false, true));  // the second one crosses the border
+    CHECK(tile_matches({0, 400, 100, 200}, true, true));   // only its visible part ends before the border
+    CHECK(tile_matches({0, 400, 100, 110}, false, false)); // it ends before the border and reads nothing below it
+}
+
+void test_backdrop_band_seam() {
+    FontEngine fonts;
+    DisplayList dl;
+    dl.content_height = 1024;
+    dl.generation = 1;
+    dl.fill_rect({0, 0, 100, 516}, Color::black());
+    DrawCmd c;
+    c.op = DrawOp::BackdropBlur;
+    c.rect = {0, 460, 100, 100};
+    c.blur = 20;
+    dl.cmds.push_back(c);
+    TileCache tc;
+    tc.prepare(dl, fonts, 100, 0, 1024, 1, 0);
+    const SurfaceTile* a = tc.find_tile(0, 1, 100);
+    const SurfaceTile* b = tc.find_tile(1, 1, 100);
+    CHECK(a && b);
+    if (!a || !b) return;
+    auto row = [](const SurfaceTile* t, int y) { return static_cast<int>(t->rgba[(static_cast<size_t>(y) * 100u + 50u) * 4u]); };
+    CHECK(std::abs(row(a, 511) - row(b, 0)) <= 12);
+    CHECK(row(a, 511) > 60 && row(b, 3) > 110 && row(b, 3) < 145); // half dark at the edge at 516
+}
+
 // Canvas #c of 200x200 px that a script has drawn to; `at` reads its straight RGBA pixels.
 struct Canvas {
     Page p;
@@ -1091,6 +1365,10 @@ void run_gfx_tests() {
     test_huge_filters();
     test_band_independence();
     test_tiled_background();
+    test_partial_raster();
+    test_damage_size();
+    test_backdrop_chain();
+    test_backdrop_band_seam();
     test_svg_clip_from_style();
     test_canvas_size();
     {

@@ -8,8 +8,6 @@
 #include "core/thread_pool.h"
 #include "gfx/display_index.h"
 #include "gfx/gl_tex_retire.h"
-#include "gfx/layer_ops.h"
-#include "gfx/shape_math.h"
 #include "gfx/svg.h"
 #include "gfx/sw_raster.h"
 
@@ -75,10 +73,16 @@ inline void fnv_mix_bytes(uint64_t& h, const void* data, size_t len) {
     }
 }
 
-void prewarm_glyphs_for_range(const DisplayList& dl, FontEngine& fonts,
-                              float min_y0_css, float max_y1_css, float scale) {
-    int xform_depth = 0;
-    int culled_clip_depth = 0;
+// Loads the glyphs and images of all items in the areas (document pixels), before threads need them.
+void prewarm_areas(const DisplayList& dl, const PaintSnapshot& snap, FontEngine& fonts,
+                   const std::vector<PixelRect>& areas) {
+    PixelRect all = areas.front();
+    for (const PixelRect& a : areas)
+        all = {std::min(all.x0, a.x0), std::min(all.y0, a.y0), std::max(all.x1, a.x1), std::max(all.y1, a.y1)};
+    auto touches = [](const Rect& r, const PixelRect& a) {
+        return r.x - 2.0f < static_cast<float>(a.x1) && r.x + r.w + 2.0f > static_cast<float>(a.x0) &&
+               r.y - 2.0f < static_cast<float>(a.y1) && r.y + r.h + 2.0f > static_cast<float>(a.y0);
+    };
     std::unordered_set<uint64_t> seen_metrics;
     struct SeenGlyphKey {
         uint64_t fkey;
@@ -97,38 +101,19 @@ void prewarm_glyphs_for_range(const DisplayList& dl, FontEngine& fonts,
     };
     std::unordered_set<SeenGlyphKey, SeenGlyphHash> seen_glyphs;
     std::vector<PrewarmGlyphReq> uniq_reqs;
-    uniq_reqs.reserve(128);
 
-    for (const auto& cmd : dl.cmds) {
-        if (cmd.op == DrawOp::PushClip) {
-            if (culled_clip_depth > 0) { ++culled_clip_depth; continue; }
-            if (xform_depth == 0 && (cmd.rect.y + cmd.rect.h <= min_y0_css || cmd.rect.y >= max_y1_css)) {
-                culled_clip_depth = 1;
-                continue;
-            }
+    for (const PaintItem& item : snap.items) {
+        if (item.cmd >= dl.cmds.size() || !touches(item.bounds, all)) continue;
+        const DrawCmd& cmd = dl.cmds[item.cmd];
+        const bool svg = cmd.op == DrawOp::Image && cmd.image && cmd.image->has_deferred_svg.load(std::memory_order_acquire);
+        if (!svg && (cmd.op != DrawOp::Text || cmd.text.empty())) continue;
+        if (std::none_of(areas.begin(), areas.end(), [&](const PixelRect& a) { return touches(item.bounds, a); })) continue;
+        if (svg) {
+            materialize_deferred_svg(*cmd.image, &fonts);
             continue;
         }
-        if (cmd.op == DrawOp::PopClip) {
-            if (culled_clip_depth > 0) --culled_clip_depth;
-            continue;
-        }
-        if (culled_clip_depth > 0) continue;
-        if (cmd.op == DrawOp::PushTransform) { ++xform_depth; continue; }
-        if (cmd.op == DrawOp::PopTransform) { if (xform_depth > 0) --xform_depth; continue; }
-
-        if (cmd.op == DrawOp::Image && cmd.image && cmd.image->has_deferred_svg.load(std::memory_order_acquire)) {
-            if (xform_depth != 0 || (cmd.rect.y + cmd.rect.h >= min_y0_css && cmd.rect.y <= max_y1_css)) {
-                materialize_deferred_svg(*cmd.image, &fonts);
-            }
-            continue;
-        }
-        if (cmd.op != DrawOp::Text || cmd.text.empty()) continue;
-        if (xform_depth == 0) {
-            const float pad = std::max(8.0f, cmd.font_size * 0.75f) + 8.0f;
-            if (cmd.rect.y + cmd.rect.h + pad < min_y0_css || cmd.rect.y - pad > max_y1_css) continue;
-        }
-        const float fsz = std::max(4.0f, cmd.font_size * scale);
-        const int px = std::clamp(static_cast<int>(std::round(fsz)), 6, 128);
+        const float fsz = std::max(1.0f, cmd.font_size * item.scale);
+        const int px = static_cast<int>(std::round(std::clamp(fsz, 6.0f, 128.0f)));
         const uint64_t fkey = fonts.font_cache_key(cmd.font_family, cmd.font_weight, cmd.font_italic,
                                                    cmd.font_families.get());
         const uint64_t mkey = fkey ^ (static_cast<uint64_t>(px) * 0x9E3779B97F4A7C15ULL);
@@ -333,87 +318,101 @@ uint64_t hash_draw_cmd(uint64_t h, const DrawCmd& cmd) {
     return h;
 }
 
-uint64_t TileCache::compute_band_hash(const DisplayList& dl, int tile_index, int tile_h, float scale) {
-    uint64_t h = 14695981039346656037ULL;
-    fnv_mix_color(h, dl.clear_color);
-    fnv_mix_u32(h, static_cast<uint32_t>(tile_index));
-    fnv_mix_u32(h, static_cast<uint32_t>(tile_h));
-    fnv_mix_u32(h, static_cast<uint32_t>(to_scale_key(scale)));
+void TileCache::update_snapshot(const DisplayList& dl, float scale) {
+    if (_snapshot && _snapshot->generation == dl.generation && _snapshot->scale == scale) return;
+    _snapshot = std::make_shared<const PaintSnapshot>(dl, scale);
+    _diffs.clear();
+}
 
-    const float y0_css = static_cast<float>(tile_index * kTileHeight) / scale;
-    const float y1_css = static_cast<float>(tile_index * kTileHeight + tile_h) / scale;
+const std::vector<Rect>& TileCache::changes_since(const std::shared_ptr<const PaintSnapshot>& from) {
+    for (const Diff& d : _diffs) if (d.from == from) return d.changed;
+    _diffs.push_back({from, {}});
+    diff_snapshots(*from, *_snapshot, _diffs.back().changed);
+    return _diffs.back().changed;
+}
 
-    int xform_depth = 0;
-    int culled_clip_depth = 0;
-    float layer_pad = 0.0f; // how far the filters of the open layers spread content
-    std::vector<float> layer_outsets;
-
-    for (const auto& cmd : dl.cmds) {
-        if (cmd.op == DrawOp::PushClip) {
-            if (culled_clip_depth > 0) {
-                ++culled_clip_depth;
-                continue;
-            }
-            if (xform_depth == 0 && (cmd.rect.y + cmd.rect.h + 1.0f + layer_pad <= y0_css || cmd.rect.y - 1.0f - layer_pad >= y1_css)) {
-                culled_clip_depth = 1;
-                continue;
-            }
-            h = hash_draw_cmd(h, cmd);
-            continue;
-        }
-        if (cmd.op == DrawOp::PopClip) {
-            if (culled_clip_depth > 0) {
-                --culled_clip_depth;
-                continue;
-            }
-            h = hash_draw_cmd(h, cmd);
-            continue;
-        }
-        if (culled_clip_depth > 0) continue;
-
-        if (cmd.op == DrawOp::PushTransform) {
-            ++xform_depth;
-            h = hash_draw_cmd(h, cmd);
-            continue;
-        }
-        if (cmd.op == DrawOp::PopTransform) {
-            if (xform_depth > 0) --xform_depth;
-            h = hash_draw_cmd(h, cmd);
-            continue;
-        }
-
-        if (cmd.op == DrawOp::PushLayer) {
-            const float o = cmd.layer ? filter_outset(cmd.layer->filters) : 0.0f;
-            layer_outsets.push_back(o);
-            layer_pad += o;
-            h = hash_draw_cmd(h, cmd);
-            continue;
-        }
-        if (cmd.op == DrawOp::PopLayer) {
-            if (!layer_outsets.empty()) {
-                layer_pad -= layer_outsets.back();
-                layer_outsets.pop_back();
-            }
-            h = hash_draw_cmd(h, cmd);
-            continue;
-        }
-
-        if (xform_depth == 0) {
-            float pad = 2.0f;
-            if (cmd.op == DrawOp::ShadowRect) {
-                pad = cmd.shadow_inset ? 2.0f : (shadow_extent(cmd.blur) + 2.0f);
-            } else if (cmd.op == DrawOp::Text) {
-                pad = std::max(8.0f, cmd.font_size * 0.75f) + 4.0f;
-            } else if (cmd.op == DrawOp::BackdropBlur) {
-                pad = std::clamp(std::ceil(cmd.blur), 1.0f, 32.0f) + 2.0f;
-            }
-            pad += layer_pad;
-            if (cmd.rect.y + cmd.rect.h + pad < y0_css || cmd.rect.y - pad > y1_css) continue;
-        }
-
-        h = hash_draw_cmd(h, cmd);
+void TileCache::refresh_tile(const DisplayList& dl, int tile_index, int tile_w, float scale, uint64_t used_tick,
+                             std::vector<RasterJob>& jobs) {
+    const int th = tile_height_for(dl, tile_index, scale);
+    const size_t slot_idx = acquire_slot(tile_index, tile_w, to_scale_key(scale));
+    SurfaceTile& slot = _tiles[slot_idx];
+    const bool same = slot.painted && slot.index == tile_index && slot.width == tile_w && slot.scale == scale &&
+                      slot.height == th;
+    slot.last_used = used_tick;
+    if (same && slot.generation == dl.generation) {
+        ++_hits;
+        return;
     }
-    return h;
+    slot.generation = dl.generation;
+    if (same) {
+        const int top = tile_index * kTileHeight;
+        const PixelRegion damage = damage_within(*_snapshot, changes_since(slot.painted), {0, top, tile_w, top + th});
+        slot.painted = _snapshot;
+        if (damage.empty()) {
+            ++_hits;
+            return;
+        }
+        ++_misses;
+        slot.gl_dirty = true;
+        for (const PixelRect& r : damage.rects()) {
+            const PixelRect local{r.x0, r.y0 - top, r.x1, r.y1 - top};
+            jobs.push_back({slot_idx, local});
+        }
+        return;
+    }
+    ++_misses;
+    slot.index = tile_index;
+    slot.width = tile_w;
+    slot.height = th;
+    slot.scale = scale;
+    slot.scale_key = to_scale_key(scale);
+    slot.painted = _snapshot;
+    slot.gl_dirty = true;
+    slot.rgba.resize(static_cast<size_t>(tile_w) * static_cast<size_t>(th) * 4u);
+    jobs.push_back({slot_idx, {0, 0, tile_w, th}});
+}
+
+void TileCache::run_jobs(const DisplayList& dl, FontEngine& fonts, const std::vector<RasterJob>& jobs, float scale) {
+    if (jobs.empty()) return;
+    std::vector<PixelRect> input; // in document pixels
+    input.reserve(jobs.size());
+    int64_t total = 0;
+    for (const RasterJob& job : jobs) {
+        const int top = _tiles[job.slot].index * kTileHeight;
+        const PixelRect& a = job.area;
+        PixelRect in = raster_input(*_snapshot, {a.x0, a.y0 + top, a.x1, a.y1 + top});
+        input.push_back(in.intersect({0, 0, _tiles[job.slot].width, INT32_MAX}));
+        total += static_cast<int64_t>(a.x1 - a.x0) * (a.y1 - a.y0);
+    }
+    _painted_px += static_cast<uint64_t>(total);
+    prewarm_areas(dl, *_snapshot, fonts, input);
+    const DisplayIndex index(dl.cmds);
+
+    auto run = [&](size_t j) {
+        SurfaceTile& slot = _tiles[jobs[j].slot];
+        const PixelRect& a = jobs[j].area;
+        const PixelRect& in = input[j];
+        const int top = slot.index * kTileHeight;
+        if (in.x0 == a.x0 && in.x1 == a.x1 && in.y0 == a.y0 + top && in.y1 == a.y1 + top) {
+            SoftwareRenderer::render_area(dl, index, fonts, slot.rgba.data(), slot.width, a, 0.0f, static_cast<float>(-top), scale);
+            return;
+        }
+        // A backdrop blur reads beyond the area, so that part is painted too, but not kept.
+        const int w = in.x1 - in.x0, h = in.y1 - in.y0;
+        std::vector<uint8_t> tmp(static_cast<size_t>(w) * static_cast<size_t>(h) * 4u);
+        SoftwareRenderer::render_area(dl, index, fonts, tmp.data(), w, {0, 0, w, h},
+                                      static_cast<float>(-in.x0), static_cast<float>(-in.y0), scale);
+        for (int y = a.y0; y < a.y1; ++y)
+            std::memcpy(slot.rgba.data() + (static_cast<size_t>(y) * static_cast<size_t>(slot.width) + static_cast<size_t>(a.x0)) * 4u,
+                        tmp.data() + (static_cast<size_t>(y + top - in.y0) * static_cast<size_t>(w) + static_cast<size_t>(a.x0 - in.x0)) * 4u,
+                        static_cast<size_t>(a.x1 - a.x0) * 4u);
+    };
+    constexpr int64_t kSerialPixels = 128 * 1024; // less than this is done before other threads have started
+    if (jobs.size() == 1 || total <= kSerialPixels) {
+        for (size_t j = 0; j < jobs.size(); ++j) run(j);
+        return;
+    }
+    global_thread_pool().parallel_for(jobs.size(), run);
 }
 
 SurfaceTile* TileCache::find_slot_any_gen(int tile_index, int tile_w, int scale_key) {
@@ -483,6 +482,8 @@ void TileCache::clear() {
         }
     }
     _tiles.clear();
+    _snapshot.reset();
+    _diffs.clear();
     _last_w = 0;
 }
 
@@ -494,13 +495,13 @@ void TileCache::prepare(const DisplayList& dl, FontEngine& fonts, int tile_w,
     const int sk = to_scale_key(s);
 
     // Only drop all tiles when tile geometry or scale changes; when only dl.generation
-    // bumps, keep cached tiles and validate each band via content_hash!
+    // bumps, keep cached tiles and repaint what differs!
     if (tile_w != _last_w || sk != _last_scale_key) {
         clear();
         _last_w = tile_w;
         _last_scale_key = sk;
     }
-    _last_gen = dl.generation;
+    update_snapshot(dl, s);
 
     // Advance tick by 2 so visible tiles (_frame_tick) strictly outrank
     // same-frame overscan tiles (_frame_tick - 1) during LRU eviction.
@@ -514,79 +515,14 @@ void TileCache::prepare(const DisplayList& dl, FontEngine& fonts, int tile_w,
     const size_t visible_tiles = static_cast<size_t>(last_tile - first_tile + 1);
     _max_tiles = compute_max_tiles(tile_w, visible_tiles);
 
-    struct PrecomputedBand {
-        int      th = 0;
-        uint64_t hash = 0;
-        bool     valid = false;
-    };
-    std::vector<PrecomputedBand> vis_bands(visible_tiles);
-
-    // Protect all already-cached visible tiles (same gen OR matching band hash) before eviction,
-    // caching (th, band_hash) so schedule_tile() never scans the DisplayList a second time.
-    for (int idx = first_tile; idx <= last_tile; ++idx) {
-        if (SurfaceTile* t = find_slot_any_gen(idx, tile_w, sk)) {
-            if (t->generation == dl.generation) {
-                t->last_used = _frame_tick;
-            } else {
-                const int th = tile_height_for(dl, idx, s);
-                const uint64_t bh = compute_band_hash(dl, idx, th, s);
-                vis_bands[static_cast<size_t>(idx - first_tile)] = {th, bh, true};
-                if (t->height == th && t->content_hash == bh) {
-                    t->generation = dl.generation;
-                    t->last_used = _frame_tick;
-                }
-            }
-        }
-    }
-
+    // Keep the visible tiles that exist when others have to go.
+    for (int idx = first_tile; idx <= last_tile; ++idx)
+        if (SurfaceTile* t = find_slot_any_gen(idx, tile_w, sk)) t->last_used = _frame_tick;
     trim_to_max_tiles();
     _tiles.reserve(_max_tiles);
 
-    struct RasterJob {
-        size_t   slot_idx = 0;
-        int      tile_index = 0;
-        int      tile_h = 0;
-    };
     std::vector<RasterJob> jobs;
-    jobs.reserve(visible_tiles + static_cast<size_t>(std::max(0, overscan_budget)));
-
-    auto schedule_tile = [&](int idx, uint64_t used_tick, const PrecomputedBand* pre = nullptr) -> bool {
-        if (SurfaceTile* existing = find_tile(idx, dl.generation, tile_w, s)) {
-            existing->last_used = used_tick;
-            ++_hits;
-            return false;
-        }
-        const int th = (pre && pre->valid) ? pre->th : tile_height_for(dl, idx, s);
-        const uint64_t band_hash = (pre && pre->valid) ? pre->hash : compute_band_hash(dl, idx, th, s);
-        if (SurfaceTile* stale = find_slot_any_gen(idx, tile_w, sk)) {
-            if (stale->height == th && stale->content_hash == band_hash) {
-                stale->generation = dl.generation;
-                stale->last_used = used_tick;
-                ++_hits;
-                return false;
-            }
-        }
-
-        ++_misses;
-        const size_t slot_idx = acquire_slot(idx, tile_w, sk);
-        SurfaceTile& slot = _tiles[slot_idx];
-        slot.index = idx;
-        slot.width = tile_w;
-        slot.height = th;
-        slot.scale = s;
-        slot.scale_key = sk;
-        slot.generation = dl.generation;
-        slot.content_hash = band_hash;
-        slot.last_used = used_tick;
-        slot.gl_dirty = true;
-        slot.rgba.resize(static_cast<size_t>(tile_w) * static_cast<size_t>(th) * 4u);
-        jobs.push_back({slot_idx, idx, th});
-        return true;
-    };
-
-    for (int idx = first_tile; idx <= last_tile; ++idx) {
-        schedule_tile(idx, _frame_tick, &vis_bands[static_cast<size_t>(idx - first_tile)]);
-    }
+    for (int idx = first_tile; idx <= last_tile; ++idx) refresh_tile(dl, idx, tile_w, s, _frame_tick, jobs);
 
     if (overscan_budget > 0) {
         const std::array<int, 3> candidates = (scroll_dir >= 0)
@@ -597,33 +533,12 @@ void TileCache::prepare(const DisplayList& dl, FontEngine& fonts, int tile_w,
         for (int cand : candidates) {
             if (built >= overscan_budget) break;
             if (cand < 0 || cand > max_tile) continue;
-            if (schedule_tile(cand, _frame_tick - 1)) {
-                ++built;
-            }
+            const size_t before = jobs.size();
+            refresh_tile(dl, cand, tile_w, s, _frame_tick - 1, jobs);
+            if (jobs.size() > before) ++built;
         }
     }
-
-    if (jobs.empty()) return;
-
-    // Deduplicate & parallel-prewarm missing glyphs (and materialize any deferred SVGs) across all dirty bands.
-    float min_y0_css = static_cast<float>(jobs[0].tile_index * kTileHeight) / s;
-    float max_y1_css = static_cast<float>(jobs[0].tile_index * kTileHeight + jobs[0].tile_h) / s;
-    for (size_t i = 1; i < jobs.size(); ++i) {
-        float y0c = static_cast<float>(jobs[i].tile_index * kTileHeight) / s;
-        float y1c = static_cast<float>(jobs[i].tile_index * kTileHeight + jobs[i].tile_h) / s;
-        min_y0_css = std::min(min_y0_css, y0c);
-        max_y1_css = std::max(max_y1_css, y1c);
-    }
-    prewarm_glyphs_for_range(dl, fonts, min_y0_css, max_y1_css, s);
-
-    const DisplayIndex index(dl.cmds);
-    auto run = [&](size_t j) {
-        const auto& job = jobs[j];
-        SoftwareRenderer::render_area(dl, index, fonts, _tiles[job.slot_idx].rgba.data(), tile_w, {0, 0, tile_w, job.tile_h},
-                                      0.0f, static_cast<float>(-job.tile_index * kTileHeight), s);
-    };
-    if (jobs.size() == 1) run(0);
-    else global_thread_pool().parallel_for(jobs.size(), run);
+    run_jobs(dl, fonts, jobs, s);
 }
 
 bool TileCache::prerender_one_overscan(const DisplayList& dl, FontEngine& fonts, int tile_w,
@@ -638,7 +553,7 @@ bool TileCache::prerender_one_overscan(const DisplayList& dl, FontEngine& fonts,
         _last_w = tile_w;
         _last_scale_key = sk;
     }
-    _last_gen = dl.generation;
+    update_snapshot(dl, s);
 
     const int max_tile = max_tile_index(dl, s);
     const int y0 = std::max(0, static_cast<int>(std::floor(scroll_y * s)));
@@ -656,16 +571,6 @@ bool TileCache::prerender_one_overscan(const DisplayList& dl, FontEngine& fonts,
         if (cand < 0 || cand > max_tile) continue;
         if (find_tile(cand, dl.generation, tile_w, s)) continue;
 
-        const int th = tile_height_for(dl, cand, s);
-        const uint64_t band_hash = compute_band_hash(dl, cand, th, s);
-        if (SurfaceTile* stale = find_slot_any_gen(cand, tile_w, sk)) {
-            if (stale->height == th && stale->content_hash == band_hash) {
-                stale->generation = dl.generation;
-                ++_hits;
-                continue;
-            }
-        }
-
         _frame_tick += 2;
         for (int idx = first_tile; idx <= last_tile; ++idx) {
             if (SurfaceTile* t = find_tile(idx, dl.generation, tile_w, s)) {
@@ -674,22 +579,10 @@ bool TileCache::prerender_one_overscan(const DisplayList& dl, FontEngine& fonts,
         }
         trim_to_max_tiles();
 
-        ++_misses;
-        const size_t slot_idx = acquire_slot(cand, tile_w, sk);
-        SurfaceTile& slot = _tiles[slot_idx];
-        slot.index = cand;
-        slot.width = tile_w;
-        slot.height = th;
-        slot.scale = s;
-        slot.scale_key = sk;
-        slot.generation = dl.generation;
-        slot.content_hash = band_hash;
-        slot.last_used = _frame_tick - 1;
-        slot.gl_dirty = true;
-        slot.rgba.resize(static_cast<size_t>(tile_w) * static_cast<size_t>(th) * 4u);
-
-        const float origin_y_css = static_cast<float>(cand * kTileHeight) / s;
-        SoftwareRenderer::render_band(dl, fonts, slot.rgba.data(), tile_w, th, origin_y_css, s);
+        std::vector<RasterJob> jobs;
+        refresh_tile(dl, cand, tile_w, s, _frame_tick - 1, jobs);
+        if (jobs.empty()) continue;
+        run_jobs(dl, fonts, jobs, s);
         return true;
     }
 

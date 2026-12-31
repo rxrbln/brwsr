@@ -48,6 +48,7 @@ CORE_SRC := \
 	src/gfx/layer_ops.cc \
 	src/gfx/shape_math.cc \
 	src/gfx/tile_cache.cc \
+	src/gfx/paint_damage.cc \
 	src/gfx/gl_gpu_accel.cc \
 	src/gfx/gl_renderer.cc \
 	src/media/player.cc \
