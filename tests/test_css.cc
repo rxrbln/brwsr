@@ -2015,6 +2015,42 @@ void test_colors() {
     CHECK(!parse_css_color("color-mix(in foo, red, blue)", c) && !parse_css_color("color-mix(in lch shortest hue, red, blue)", c));
 }
 
+// getComputedStyle() tells what a box paints
+void test_painted_texts() {
+    const std::pair<const char*, const char*> cases[] = {
+        {"background-image:url(a.png),linear-gradient(red,#0000ff80 50%)|backgroundImage", "url(\"https://a.test/x/a.png\"), linear-gradient(rgb(255, 0, 0), rgba(0, 0, 255, 0.502) 50%)"},
+        {"background-image:radial-gradient(circle at 10px 20%,red,25%,blue)|background-image", "radial-gradient(circle at 10px 20%, rgb(255, 0, 0), 25%, rgb(0, 0, 255))"},
+        {"background-image:linear-gradient(to top left in oklab,red,blue)|backgroundImage", "linear-gradient(to top left in oklab, rgb(255, 0, 0), rgb(0, 0, 255))"},
+        {"|backgroundImage", "none"},
+        {"background:url(data:image/gif;base64,AAAA) 10px center/cover no-repeat|backgroundImage", "url(\"data:image/gif;base64,AAAA\")"},
+        {"background:url(b.png) 10px center/50% auto repeat-x|backgroundPosition", "10px 50%"},
+        {"background:url(b.png) right 10px top/50% auto repeat-x|backgroundPosition", "calc(100% - 10px) 0%"},
+        {"background:url(b.png) 0 0/50% auto repeat-x|backgroundSize", "50%"},
+        {"background:url(b.png) 0 0/50% 2em repeat-x|backgroundRepeat", "repeat-x"},
+        {"-webkit-mask-image:url(/m.svg)|webkitMaskImage", "url(\"https://a.test/m.svg\")"},
+        {"filter:blur(4px) drop-shadow(1px 2px 6px red)|filter", "blur(4px) drop-shadow(rgb(255, 0, 0) 1px 2px 6px)"},
+        {"|filter", "none"},
+        {"clip-path:inset(1px 2px)|clipPath", "inset(1px 2px)"},
+        {"clip-path:polygon(0 0,100% 0,50% 100%)|clipPath", "polygon(0px 0px, 100% 0px, 50% 100%)"},
+        {"object-fit:scale-down;object-position:right 1em|objectFit", "scale-down"},
+        {"object-position:right 1em|objectPosition", "100% 20px"},
+        {"transform-origin:left 25%|transformOrigin", "0px 10px"},
+        {"letter-spacing:.1em|letterSpacing", "2px"},
+        {"|letterSpacing", "normal"},
+        {"font-family:\\\"My Font\\\",arial,sans-serif|fontFamily", "\"my font\", arial, sans-serif"},
+    };
+    Browser b(400, 300, true);
+    b.load_html("<!doctype html><style>div{font:20px serif;width:100px;height:40px}</style><div id=d>x</div>", Url::parse("https://a.test/x/y"));
+    for (const auto& [test, want] : cases) {
+        const std::string_view t = test;
+        const size_t bar = t.find('|');
+        std::string got, err;
+        b.js_engine().eval("d.setAttribute('style',\"" + std::string(t.substr(0, bar)) + "\");getComputedStyle(d)['" + std::string(t.substr(bar + 1)) + "']", &got, &err);
+        CHECK(got == want);
+        if (got != want) std::fprintf(stderr, "  %s\n  got:  %s %s\n  want: %s\n", test, got.c_str(), err.c_str(), want);
+    }
+}
+
 } // namespace
 
 void run_css_tests() {
@@ -2059,6 +2095,7 @@ void run_css_tests() {
     test_many_style_sheets();
     test_animated_text_color();
     test_colors();
+    test_painted_texts();
     test_hover_events();
     test_repaint_without_layout();
 }

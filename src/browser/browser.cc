@@ -1858,20 +1858,7 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
             return s;
         };
         auto fmt_px = [&](float v) -> std::string { return fmt_num(v) + "px"; };
-        auto fmt_color = [](Color c) -> std::string {
-            if (c.a == 255) {
-                return "rgb(" + std::to_string(c.r) + ", " + std::to_string(c.g) + ", " + std::to_string(c.b) + ")";
-            }
-            if (c.a == 0) {
-                return "rgba(" + std::to_string(c.r) + ", " + std::to_string(c.g) + ", " + std::to_string(c.b) + ", 0)";
-            }
-            char buf[32];
-            std::snprintf(buf, sizeof(buf), "%.3f", static_cast<double>(c.a) / 255.0);
-            std::string as(buf);
-            while (as.size() > 1 && as.back() == '0') as.pop_back();
-            if (!as.empty() && as.back() == '.') as.pop_back();
-            return "rgba(" + std::to_string(c.r) + ", " + std::to_string(c.g) + ", " + std::to_string(c.b) + ", " + as + ")";
-        };
+        auto fmt_color = css_color_text;
         auto overflow_str = [](Overflow ov) -> const char* {
             switch (ov) {
             case Overflow::Hidden: return "hidden";
@@ -1917,27 +1904,13 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
         }
         if (prop == "z-index") { out = st.z_index_auto ? "auto" : std::to_string(st.z_index); return true; }
         if (prop == "color") { out = fmt_color(st.color); return true; }
-        if (prop == "box-shadow") {
-            out.clear();
-            for (const BoxShadow& s : st.shadows)
-                out += (out.empty() ? "" : ", ") + fmt_color(s.color) + " " + fmt_px(s.offset_x) + " " + fmt_px(s.offset_y) + " " + fmt_px(s.blur) + " " +
-                       fmt_px(s.spread) + (s.inset ? " inset" : "");
-            if (out.empty()) out = "none";
-            return true;
-        }
         if (prop == "background-color") { out = fmt_color(st.background); return true; }
         if (prop == "font-size") { out = fmt_px(st.font_size); return true; }
         if (prop == "font-weight") { out = std::to_string(st.font_weight); return true; }
         if (prop == "font-style") { out = st.font_italic ? "italic" : "normal"; return true; }
-        if (prop == "font-family") {
-            switch (st.font_family) {
-            case FontFamily::Serif: out = "serif"; break;
-            case FontFamily::Mono:  out = "monospace"; break;
-            case FontFamily::Sans:
-            default:                out = "sans-serif"; break;
-            }
-            return true;
-        }
+        const Rect whole = box ? box->border_box : Rect{};
+        auto absolute = [&](std::string_view url) { return ascii_ieq(url.substr(0, 5), "data:") ? std::string(url) : Url::resolve(this->base_url(), url).str(); };
+        if (painted_property_text(st, prop, whole.w, whole.h, absolute, out)) return true;
         if (prop == "line-height") { out = st.line_height < 0.0f ? "normal" : fmt_px(st.font_size * st.line_height); return true; }
         if (prop == "overflow") {
             const char* ox = overflow_str(st.overflow_x);

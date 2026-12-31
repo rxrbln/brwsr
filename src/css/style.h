@@ -79,6 +79,7 @@ struct CornerRadii {
 // Normalized CSS font-family fallback stack (copy-on-write shared across styles, runs, and draw cmds).
 struct FontFamilyList {
     std::vector<std::string> names; // lowercased, unquoted family names in CSS priority order
+    bool generic = false;           // a generic family follows them
     uint32_t hash = 0;              // non-zero FNV-1a hash of `names`
 
     bool empty() const noexcept { return names.empty(); }
@@ -135,11 +136,12 @@ inline uint32_t hash_font_family_list(const std::vector<std::string>& names) {
     return h ? h : 1u;
 }
 
-inline std::shared_ptr<const FontFamilyList> make_font_family_list(std::vector<std::string> names) {
+inline std::shared_ptr<const FontFamilyList> make_font_family_list(std::vector<std::string> names, bool generic = false) {
     if (names.empty()) return nullptr;
     auto lst = std::make_shared<FontFamilyList>();
     lst->hash = hash_font_family_list(names);
     lst->names = std::move(names);
+    lst->generic = generic;
     return lst;
 }
 
@@ -716,6 +718,11 @@ struct ComputedStyle {
 };
 
 // Appends `val` with every var() replaced by its value; false when that is invalid.
+
+// Values as getComputedStyle() gives them; `absolute` completes a URL. False for a property that is not painted.
+std::string css_color_text(Color c);
+bool painted_property_text(const ComputedStyle& st, std::string_view prop, float box_w, float box_h,
+                           const std::function<std::string(std::string_view)>& absolute, std::string& out);
 bool replace_vars(std::string_view val, const CustomPropMap* props, std::string& out);
 
 using StyleMap = std::unordered_map<const Node*, ComputedStyle>;

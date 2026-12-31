@@ -9724,7 +9724,7 @@ R"JS(
     'overflow': 'visible', 'overflow-x': 'visible', 'overflow-y': 'visible', 'box-sizing': 'content-box'
   };
   function _camelToKebab(k) {
-    return String(k).replace(/[A-Z]/g, m => '-' + m.toLowerCase());
+    return String(k).replace(/^webkit(?=[A-Z])/, '-webkit').replace(/[A-Z]/g, m => '-' + m.toLowerCase());
   }
   function _readComputedStyleProp(el, ps, rawName) {
     const name = String(rawName || '');

@@ -34,6 +34,7 @@ CORE_SRC := \
 	src/css/css.cc \
 	src/css/invalidation.cc src/css/length_math.cc \
 	src/css/style.cc \
+	src/css/computed_text.cc \
 	src/layout/layout.cc \
 	src/gfx/font.cc \
 	src/gfx/font_file.cc \

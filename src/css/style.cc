@@ -6252,7 +6252,7 @@ void parse_css_font_family(std::string_view val, FontFamily& out_generic,
     if (names.empty()) {
         out_stack.reset();
     } else {
-        out_stack = make_font_family_list(std::move(names));
+        out_stack = make_font_family_list(std::move(names), has_explicit_generic);
     }
 }
 

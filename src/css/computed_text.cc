@@ -1,0 +1,203 @@
+// Text of computed values for getComputedStyle(): what a box paints
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
+#include "css/style.h"
+
+#include <cstdio>
+
+namespace brwsr {
+
+namespace {
+
+std::string number(float v) {
+    char buf[40];
+    std::snprintf(buf, sizeof buf, "%.6g", std::fabs(v) < 1e-4f ? 0.0 : static_cast<double>(v));
+    return buf;
+}
+
+std::string px(float v) { return number(v) + "px"; }
+
+std::string length(const Length& l, float font) {
+    switch (l.unit) {
+    case Length::Unit::Auto: return "auto";
+    case Length::Unit::Percent: return number(l.value) + "%";
+    case Length::Unit::Calc: {
+        const float whole = l.resolve(0.0f, font, 16.0f, 0.0f, 0.0f), pct = l.resolve(100.0f, font, 16.0f, 0.0f, 0.0f) - whole;
+        return "calc(" + number(pct) + "% " + (whole < 0.0f ? "- " : "+ ") + px(std::fabs(whole)) + ")";
+    }
+    default: return px(l.resolve(0.0f, font, 16.0f, 0.0f, 0.0f));
+    }
+}
+
+std::string quoted(std::string_view s) {
+    std::string out = "\"";
+    for (const char c : s) {
+        if (c == '"' || c == '\\') out += '\\';
+        out += c;
+    }
+    return out + "\"";
+}
+
+template <typename T, typename F>
+std::string list(const std::vector<T>& items, std::string_view separator, F text) {
+    std::string out;
+    for (size_t i = 0; i < items.size(); ++i) {
+        if (i) out += separator;
+        out += text(items[i]);
+    }
+    return out;
+}
+
+std::string gradient(const CssGradient& g, float font) {
+    using Type = CssGradient::Type;
+    std::string out = g.repeating ? "repeating-" : "", line;
+    auto word = [&](const std::string& s) { line += (line.empty() ? "" : " ") + s; };
+    if (g.type == Type::Linear) {
+        out += "linear-gradient(";
+        if (g.corner_x) word(std::string("to ") + (g.corner_y < 0 ? "top " : "bottom ") + (g.corner_x < 0 ? "left" : "right"));
+        else if (g.angle_deg != 180.0f) word(number(g.angle_deg) + "deg");
+    } else {
+        out += g.type == Type::Radial ? "radial-gradient(" : "conic-gradient(";
+        if (g.type == Type::Conic && g.angle_deg != 0.0f) word("from " + number(g.angle_deg) + "deg");
+        if (g.type == Type::Radial && !g.rx.is_auto()) word(length(g.rx, font) + (g.circle ? "" : " " + length(g.ry, font)));
+        else if (g.type == Type::Radial) {
+            static constexpr const char* kExtents[] = {"closest-side", "farthest-side", "closest-corner", "farthest-corner"};
+            if (g.circle) word("circle");
+            if (g.extent != CssGradient::Extent::FarthestCorner) word(kExtents[static_cast<size_t>(g.extent)]);
+        }
+        if (g.center_x != Length::pct(50.0f) || g.center_y != Length::pct(50.0f)) word("at " + length(g.center_x, font) + " " + length(g.center_y, font));
+    }
+    static constexpr const char* kSpaces[] = {"srgb", "srgb-linear", "oklab", "oklch", "lab", "lch", "hsl", "hwb"};
+    static constexpr const char* kHues[] = {"", " longer hue", " increasing hue", " decreasing hue"};
+    if (g.space != color_detail::MixSpace::Srgb) word(std::string("in ") + kSpaces[static_cast<size_t>(g.space)] + kHues[static_cast<size_t>(g.hue)]);
+    if (!line.empty()) line += ", ";
+    return out + line + list(g.stops, ", ", [&](const CssGradient::Stop& s) {
+        const std::string at = s.at.is_auto() ? "" : length(s.at, font);
+        return s.hint ? at : css_color_text(s.color) + (at.empty() ? "" : " " + at);
+    }) + ")";
+}
+
+std::string image(const FillImage& i, float font, const std::function<std::string(std::string_view)>& absolute) {
+    if (i.gradient.type != CssGradient::Type::None) return gradient(i.gradient, font);
+    return i.url.empty() ? "none" : "url(" + quoted(absolute(i.url)) + ")";
+}
+
+std::string size(const FillSize& s, float font) {
+    if (s.kind == BgSize::Cover) return "cover";
+    if (s.kind == BgSize::Contain) return "contain";
+    return length(s.w, font) + (s.h.is_auto() ? "" : " " + length(s.h, font));
+}
+
+std::string repeat(const std::pair<FillRepeat, FillRepeat>& r) {
+    static constexpr const char* kNames[] = {"repeat", "no-repeat", "space", "round"};
+    const std::string x = kNames[static_cast<size_t>(r.first)], y = kNames[static_cast<size_t>(r.second)];
+    if (r.first == r.second) return x;
+    if (r.first == FillRepeat::Repeat && r.second == FillRepeat::NoRepeat) return "repeat-x";
+    if (r.first == FillRepeat::NoRepeat && r.second == FillRepeat::Repeat) return "repeat-y";
+    return x + " " + y;
+}
+
+std::string box(FillBox b) {
+    static constexpr const char* kNames[] = {"border-box", "padding-box", "content-box", "no-clip", "text"};
+    return kNames[static_cast<size_t>(b)];
+}
+
+// The longhands that background and mask have in common, by the name without its prefix
+bool fill_text(const FillStyleRef& ref, bool mask, std::string_view name, float font, const std::function<std::string(std::string_view)>& absolute, std::string& out) {
+    static const FillStyle none;
+    const FillStyle& f = ref.p ? *ref.p : none;
+    auto text = [&](const auto& items, const char* initial, auto fn) {
+        out = list(items, ", ", fn);
+        if (out.empty()) out = initial;
+        return true;
+    };
+    const char* origin = mask ? "border-box" : "padding-box";
+    if (name == "image") return text(f.images, "none", [&](const FillImage& i) { return image(i, font, absolute); });
+    if (name == "size") return text(f.sizes, "auto", [&](const FillSize& s) { return size(s, font); });
+    if (name == "repeat") return text(f.repeats, "repeat", repeat);
+    if (name == "origin") return text(f.origins, origin, box);
+    if (name == "clip") return text(f.clips, "border-box", box);
+    if (name == "position-x") return text(f.pos_x, "0%", [&](const Length& l) { return length(l, font); });
+    if (name == "position-y") return text(f.pos_y, "0%", [&](const Length& l) { return length(l, font); });
+    if (name != "position") return false;
+    out.clear();
+    for (size_t i = 0; i < std::max<size_t>(1, std::max(f.pos_x.size(), f.pos_y.size())); ++i)
+        out += (i ? ", " : "") + length(FillStyle::at(f.pos_x, i, Length::pct(0.0f)), font) + " " + length(FillStyle::at(f.pos_y, i, Length::pct(0.0f)), font);
+    return true;
+}
+
+std::string filter(const FilterOp& op, Color current) {
+    static constexpr const char* kNames[] = {"blur", "brightness", "contrast", "grayscale", "hue-rotate", "invert", "opacity", "saturate", "sepia", "drop-shadow"};
+    const std::string name = std::string(kNames[static_cast<size_t>(op.kind)]) + "(";
+    switch (op.kind) {
+    case FilterOp::Kind::Blur: return name + px(op.amount) + ")";
+    case FilterOp::Kind::HueRotate: return name + number(op.amount) + "deg)";
+    case FilterOp::Kind::DropShadow: // the blur is twice the sigma
+        return name + css_color_text(op.current_color ? current : op.color) + " " + px(op.dx) + " " + px(op.dy) + " " + px(op.amount * 2.0f) + ")";
+    default: return name + number(op.amount) + ")";
+    }
+}
+
+std::string clip_path(const ClipPath& c, float font) {
+    auto at = [&](const Length& l) { return length(l, font); };
+    auto radius = [&](const Length& r) { return r.is_auto() ? std::string(c.farthest_side ? "farthest-side" : "closest-side") : at(r); };
+    const std::string center = " at " + at(c.cx) + " " + at(c.cy) + ")";
+    switch (c.kind) {
+    case ClipPath::Kind::None: return "none";
+    case ClipPath::Kind::Inset: {
+        const std::string sides[] = {at(c.inset_t), at(c.inset_r), at(c.inset_b), at(c.inset_l)};
+        size_t n = 4;
+        if (sides[3] == sides[1]) n = sides[2] != sides[0] ? 3 : sides[1] != sides[0] ? 2 : 1;
+        std::string out = "inset(" + sides[0];
+        for (size_t i = 1; i < n; ++i) out += " " + sides[i];
+        return out + (c.inset_radius == Length::px(0) ? "" : " round " + at(c.inset_radius)) + ")";
+    }
+    case ClipPath::Kind::Circle: return "circle(" + radius(c.rx) + center;
+    case ClipPath::Kind::Ellipse: return "ellipse(" + radius(c.rx) + " " + radius(c.ry) + center;
+    case ClipPath::Kind::Polygon:
+        return std::string("polygon(") + (c.even_odd ? "evenodd, " : "") + list(c.points, ", ", [&](const auto& p) { return at(p.first) + " " + at(p.second); }) + ")";
+    }
+    return "none";
+}
+
+} // namespace
+
+std::string css_color_text(Color c) {
+    std::string out = (c.a == 255 ? "rgb(" : "rgba(") + std::to_string(c.r) + ", " + std::to_string(c.g) + ", " + std::to_string(c.b);
+    if (c.a == 255) return out + ")";
+    char buf[16];
+    std::snprintf(buf, sizeof buf, "%.3g", static_cast<double>(c.a) / 255.0);
+    return out + ", " + buf + ")";
+}
+
+bool painted_property_text(const ComputedStyle& st, std::string_view prop, float box_w, float box_h, const std::function<std::string(std::string_view)>& absolute, std::string& out) {
+    const float font = st.font_size;
+    for (std::string_view prefix : {"-webkit-", "-moz-"}) if (prop.substr(0, prefix.size()) == prefix) prop.remove_prefix(prefix.size());
+    if (prop.substr(0, 11) == "background-") return fill_text(st.bg, false, prop.substr(11), font, absolute, out);
+    if (prop.substr(0, 5) == "mask-") return fill_text(st.mask, true, prop.substr(5), font, absolute, out);
+    if (prop == "box-shadow") {
+        out = list(st.shadows, ", ", [](const BoxShadow& s) {
+            return css_color_text(s.color) + " " + px(s.offset_x) + " " + px(s.offset_y) + " " + px(s.blur) + " " + px(s.spread) + (s.inset ? " inset" : "");
+        });
+    } else if (prop == "filter") {
+        if (st.filters) out = list(*st.filters, " ", [&](const FilterOp& op) { return filter(op, st.color); });
+        else out.clear();
+    } else if (prop == "backdrop-filter") out = st.backdrop_blur > 0.0f ? "blur(" + px(st.backdrop_blur) + ")" : "";
+    else if (prop == "clip-path") out = clip_path(st.clip_path, font);
+    else if (prop == "object-fit") {
+        static constexpr const char* kNames[] = {"fill", "cover", "contain", "none", "scale-down"};
+        out = kNames[static_cast<size_t>(st.object_fit)];
+    } else if (prop == "object-position") out = length(st.object_x, font) + " " + length(st.object_y, font);
+    else if (prop == "transform-origin") out = px(st.transform_origin_x.resolve(box_w, font, 16.0f, box_w, box_h)) + " " + px(st.transform_origin_y.resolve(box_h, font, 16.0f, box_w, box_h));
+    else if (prop == "letter-spacing") out = st.letter_spacing == 0.0f ? "normal" : px(st.letter_spacing);
+    else if (prop == "font-family") {
+        const char* generic = st.font_family == FontFamily::Serif ? "serif" : st.font_family == FontFamily::Mono ? "monospace" : "sans-serif";
+        out = !st.font_families ? generic : list(st.font_families->names, ", ", [](const std::string& n) { return n.find(' ') == std::string::npos ? n : quoted(n); });
+        if (st.font_families && st.font_families->generic) out += std::string(", ") + generic;
+    } else return false;
+    if (out.empty()) out = "none";
+    return true;
+}
+
+} // namespace brwsr
