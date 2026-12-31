@@ -42,6 +42,14 @@ struct ColumnRuleLine {
     float h = 0.0f; // height of this column segment
 };
 
+// Margins that meet and count as one (CSS 2.1 8.3.1)
+struct MarginSet {
+    float pos = 0.0f, neg = 0.0f;
+    void add(float m) { (m > 0.0f ? pos : neg) = m > 0.0f ? std::max(pos, m) : std::min(neg, m); }
+    void add(const MarginSet& o) { pos = std::max(pos, o.pos); neg = std::min(neg, o.neg); }
+    float sum() const { return pos + neg; }
+};
+
 struct LayoutBox {
     const Node*   node = nullptr;
     ComputedStyle style;
@@ -51,6 +59,8 @@ struct LayoutBox {
     Rect content_box;
     float pad_t = 0, pad_r = 0, pad_b = 0, pad_l = 0;
     float mar_t = 0, mar_r = 0, mar_b = 0, mar_l = 0;
+    MarginSet top_mar, bot_mar; // with those of the children that meet them
+    bool  collapses = false; // nothing is between the two
 
     bool  is_sticky = false; // it moves with the scrolling of the page, not of a box in it
     StickyRange sticky;

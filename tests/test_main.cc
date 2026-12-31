@@ -705,8 +705,8 @@ void test_modern_css_layout_quirks() {
     CHECK(styles[doc->document_element()].visible == true);
     // .md:hidden survived the escaped quote selector before it
     CHECK(styles[doc->get_element_by_id("hid")].display == brwsr::Display::None);
-    // .clearfix::after detected
-    CHECK(styles[doc->get_element_by_id("cf")].has_clearfix == true);
+    const auto& clearfix = styles[doc->get_element_by_id("cf")].after_style;
+    CHECK(clearfix && clearfix->clear_mode == brwsr::ClearMode::Both);
     // .sr-only detected via clip: rect(0,0,0,0)
     CHECK(styles[doc->get_element_by_id("sr")].visually_hidden == true);
 

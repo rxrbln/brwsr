@@ -2060,6 +2060,56 @@ void test_flex_column_lines() {
     }
 }
 
+// CSS 2.1 8.3.1 and 9.5: margins of blocks, floats and clear; numbers of the reference engine
+void test_margins_collapse() {
+    Browser b(1280, 800, true);
+    b.load_html(R"_(<!doctype html><style>body{margin:8px;font-size:0;line-height:0}div,p,section{margin:0}u{display:inline-block;height:20px;width:20px}.l{float:left;width:30px;height:30px}.c::after{content:"";display:table;clear:both}.d::before,.d::after{content:"";display:block}</style>
+        <section id=a0 style="margin:20px 0"><p id=a1 style="margin:30px 0;height:10px"></p></section><p id=a2 style="height:5px"></p>
+        <div id=b0><div id=b1><p id=b2 style="margin:12px 0 -4px;height:10px"></p></div></div><p id=b3 style="height:5px;margin-top:9px"></p>
+        <div id=c0 style="padding-top:1px"><p id=c1 style="margin:12px 0;height:10px"></p></div><p id=c2 style="height:5px"></p>
+        <div id=d0 style="overflow:hidden;margin:10px 0"><p id=d1 style="margin:12px 0;height:10px"></p></div>
+        <div id=e0 class=c><i class=l></i><p id=e1 style="margin:14px 0;height:10px"></p></div><p id=e2 style="height:5px"></p>
+        <div id=f0 class=d><p id=f1 style="margin:14px 0;height:10px"></p></div><p id=f2 style="height:5px"></p>
+        <div id=g0 style="margin:15px 0"></div><p id=g1 style="height:5px;margin:10px 0"></p><div id=g2 style="margin:25px 0"><div style="margin:33px 0"></div></div><p id=g3 style="height:5px"></p>
+        <div id=h0 style="height:40px"><p id=h1 style="margin:16px 0;height:10px"></p></div><p id=h2 style="height:5px"></p>
+        <div id=i0 style="min-height:40px"><p id=i1 style="margin:16px 0;height:10px"></p></div><p id=i2 style="height:5px"></p>
+        <div id=j0><i class=l id=j1></i><p id=j2 style="clear:both;margin:50px 0 5px;height:10px"></p></div><p id=j3 style="height:5px"></p>
+        <div id=k0><i class=l id=k1></i><p id=k2 style="clear:both;margin:10px 0 5px;height:10px"></p></div><p id=k3 style="height:5px"></p>
+        <div id=l0><i class=l id=l1></i><p id=l2 style="margin:10px 0 5px"><u id=l3></u></p></div><p id=l4 style="height:5px;clear:both"></p>
+        <div id=m0 style="display:flow-root"><p id=m1 style="margin:10px 0;height:5px"></p></div>
+        <div id=n0 style="display:flex"><div id=n1><p id=n2 style="margin:10px 0;height:5px"></p></div></div>
+        <ul id=o0 style="margin:16px 0;padding:0"><li id=o1 style="list-style:none"><p id=o2 style="margin:11px 0;height:5px"></p></li><li id=o3 style="list-style:none"><ul id=o4 style="margin:18px 0;padding:0"><li id=o5 style="height:7px"></li></ul></li></ul>
+        <table id=q0 style="margin:13px 0;border-spacing:0"><tr><td id=q1 style="padding:0"><p id=q2 style="margin:10px 0;height:5px"></p></table><p id=q3 style="height:5px;margin-top:20px"></p>
+        <div id=r0><i class=l id=r1></i><div id=r2 style="overflow:hidden;height:10px"></div><div id=r3 style="overflow:hidden;width:1250px;height:10px"></div></div>
+        <div id=s0 style="clear:both"><i class=l id=s1></i><div id=s2 style="display:flex;margin:4px 6px 0 10px;height:8px"></div><div id=s3 style="display:flex;margin:4px 6px 0 40px;height:8px"></div></div>
+        <div id=t0 style="clear:both"><i class=l id=t1></i><div id=t2 style="clear:both"></div></div><p id=t3 style="height:5px"></p>
+        <div id=v0><div id=v1></div><p id=v2 style="margin:17px 0;height:5px"></p>text<p id=v3 style="margin:17px 0;height:5px"></p></div>
+        <div id=w0><i style="position:absolute" id=w1></i><p id=w2 style="margin:17px 0;height:5px"></p></div>
+        <section id=x0 style="margin-bottom:-10px"><p id=x1 style="margin-bottom:20px;height:5px"></p></section><p id=x2 style="height:5px"></p>
+        <table id=y0 style="margin:13px 0;border-spacing:0"><caption id=y1 style="height:9px"></caption><tr><td id=y2 style="padding:0;height:6px"></table><p id=y3 style="height:5px;margin-top:20px"></p>)_", Url::parse("https://margins-collapse.test/"));
+    b.update();
+    const struct { const char* id; float x, y, h; } want[] = {
+        {"a0", 8, 30, 10}, {"a1", 8, 30, 10}, {"a2", 8, 70, 5}, {"b0", 8, 87, 10}, {"b1", 8, 87, 10}, {"b2", 8, 87, 10}, {"b3", 8, 102, 5},
+        {"c0", 8, 107, 23}, {"c1", 8, 120, 10}, {"c2", 8, 142, 5}, {"d0", 8, 157, 34}, {"d1", 8, 169, 10}, {"e0", 8, 205, 30}, {"e1", 8, 205, 10},
+        {"e2", 8, 235, 5}, {"f0", 8, 254, 10}, {"f1", 8, 254, 10}, {"f2", 8, 278, 5}, {"g0", 8, 298, 0}, {"g1", 8, 298, 5}, {"g2", 8, 336, 0},
+        {"g3", 8, 336, 5}, {"h0", 8, 357, 40}, {"h1", 8, 357, 10}, {"h2", 8, 397, 5}, {"i0", 8, 418, 40}, {"i1", 8, 418, 10}, {"i2", 8, 458, 5},
+        {"j0", 8, 463, 40}, {"j1", 8, 463, 30}, {"j2", 8, 493, 10}, {"j3", 8, 508, 5}, {"k0", 8, 513, 40}, {"k1", 8, 513, 30}, {"k2", 8, 543, 10},
+        {"k3", 8, 558, 5}, {"l0", 8, 573, 20}, {"l1", 8, 573, 30}, {"l2", 8, 573, 20}, {"l3", 38, 573, 20}, {"l4", 8, 603, 5}, {"m0", 8, 608, 25},
+        {"m1", 8, 618, 5}, {"n0", 8, 633, 25}, {"n1", 8, 633, 25}, {"n2", 8, 643, 5}, {"o0", 8, 674, 30}, {"o1", 8, 674, 5}, {"o2", 8, 674, 5},
+        {"o3", 8, 697, 7}, {"o4", 8, 697, 7}, {"o5", 8, 697, 7}, {"q0", 8, 722, 25}, {"q1", 8, 722, 25}, {"q2", 8, 732, 5}, {"q3", 8, 767, 5},
+        {"r0", 8, 772, 40}, {"r1", 8, 772, 30}, {"r2", 38, 772, 10}, {"r3", 8, 802, 10}, {"s0", 8, 816, 20}, {"s1", 8, 816, 30}, {"s2", 38, 816, 8},
+        {"s3", 48, 828, 8}, {"t0", 8, 846, 30}, {"t1", 8, 846, 30}, {"t2", 8, 876, 0}, {"t3", 8, 876, 5}, {"v0", 8, 898, 44}, {"v1", 8, 898, 0},
+        {"v2", 8, 898, 5}, {"v3", 8, 937, 5}, {"w0", 8, 959, 5}, {"w1", 8, 959, 0}, {"w2", 8, 959, 5}, {"x0", 8, 981, 5}, {"x1", 8, 981, 5},
+        {"x2", 8, 996, 5}, {"y0", 8, 1014, 15}, {"y1", 8, 1014, 9}, {"y2", 8, 1023, 6}, {"y3", 8, 1049, 5}};
+    for (const auto& w : want) {
+        Rect r{-1, -1, -1, -1};
+        b.layout_root()->node_rect(b.document()->get_element_by_id(w.id), r);
+        const bool ok = std::fabs(r.x - w.x) < 0.6f && std::fabs(r.y - w.y) < 0.6f && std::fabs(r.h - w.h) < 0.6f;
+        if (!ok) std::fprintf(stderr, "margins_collapse %s: %g %g %g, not %g %g %g\n", w.id, r.x, r.y, r.h, w.x, w.y, w.h);
+        CHECK(ok);
+    }
+}
+
 // CSS Align 9: items of a flex line or grid row with a common baseline; numbers of the reference engine
 void test_item_baselines() {
     Browser b(1280, 800, true);
@@ -2744,6 +2794,7 @@ void run_css_tests() {
     test_unknown_keywords();
     test_floats_in_lines();
     test_flex_column_lines();
+    test_margins_collapse();
     test_item_baselines();
     test_flex_lines();
     test_grid_row_sizes();

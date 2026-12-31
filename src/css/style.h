@@ -439,7 +439,8 @@ struct ComputedStyle {
     BlendMode mix_blend_mode = BlendMode::Normal;
     FillStyleRef mask; // mask-image and its placement
     bool      isolate = false;         // isolation: isolate / contain: layout|paint / will-change
-    bool      has_clearfix = false;    // ::after { clear: both }
+    bool      flow_root = false;       // display: flow-root
+    bool      contain_layout = false;
     ListStyle list_style = ListStyle::Disc; // list-style-type
     bool list_style_inside = false;
     bool appearance_none = false;

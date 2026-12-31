@@ -1252,7 +1252,7 @@ void apply_css_wide_keyword(ComputedStyle& st, const ComputedStyle* parent, Prop
     using S = ComputedStyle;
 
     switch (pid) {
-    case PropId::Display: reset(&S::display); break;
+    case PropId::Display: reset(&S::display, &S::flow_root); break;
     case PropId::Position: reset(&S::position); break;
     case PropId::Float: reset(&S::float_mode); break;
     case PropId::Clear: reset(&S::clear_mode); break;
@@ -1278,8 +1278,8 @@ void apply_css_wide_keyword(ComputedStyle& st, const ComputedStyle* parent, Prop
     case PropId::WebkitBackdropFilter: reset(&S::backdrop_blur); break;
     case PropId::MixBlendMode: reset(&S::mix_blend_mode); break;
     case PropId::Isolation:
-    case PropId::Contain:
     case PropId::WillChange: reset(&S::isolate); break;
+    case PropId::Contain: reset(&S::isolate, &S::contain_layout); break;
     case PropId::ZIndex: reset(&S::z_index, &S::z_index_auto); break;
     case PropId::CounterReset: reset(&S::counter_reset); break;
     case PropId::CounterIncrement: reset(&S::counter_increment); break;
@@ -2216,6 +2216,7 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
 
     switch (pid) {
     case PropId::Display: {
+        st.flow_root = ascii_ieq(val, "flow-root");
         if (ascii_ieq(val, "inherit")) { if (parent) st.display = parent->display; }
         else if (ascii_ieq(val, "none")) st.display = Display::None;
         else if (ascii_ieq(val, "contents")) st.display = Display::Contents;
@@ -2565,13 +2566,14 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
         break;
     }
     case PropId::Contain: {
+        st.contain_layout = false;
         if (ascii_ieq(val, "none")) {
             st.isolate = false;
         } else {
             for (auto tok : split_css_tokens(val)) {
                 if (ascii_ieq(tok, "layout") || ascii_ieq(tok, "paint") ||
                     ascii_ieq(tok, "strict") || ascii_ieq(tok, "content")) {
-                    st.isolate = true;
+                    st.isolate = st.contain_layout = true;
                 }
             }
         }
@@ -4961,7 +4963,7 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
             }
         }
 
-        auto emit_hits = [&](std::vector<RuleHit>& hits, std::vector<MatchedDecl>& dst, bool check_clearfix) {
+        auto emit_hits = [&](std::vector<RuleHit>& hits, std::vector<MatchedDecl>& dst) {
             if (hits.empty()) return;
             if (hits.size() > 1) {
                 std::sort(hits.begin(), hits.end(), [](const RuleHit& a, const RuleHit& b) {
@@ -4981,13 +4983,11 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
                 const auto& rule = sheets[h.sheet_idx]->rules[h.rule_idx];
                 const uint32_t eff_sheet = h.sheet_idx + 1u;
                 for (const auto& d : rule.declarations) {
-                    if (check_clearfix && d.prop_id == PropId::Clear && !ascii_ieq(d.value, "none"))
-                        st.has_clearfix = true;
                     dst.push_back({&d, origin, lrank, h.specificity, h.scope_prox, eff_sheet, rule.order, static_cast<uint32_t>(dst.size())});
                 }
             }
         };
-        emit_hits(scratch.hits_none, matched, false);
+        emit_hits(scratch.hits_none, matched);
 
         std::vector<Declaration> inline_decls;
         if (const std::string* sval = node->find_attr_lower("style")) {
@@ -5295,8 +5295,8 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
                 eval_content_value(content_expr, counters, node, st.has_content, st.content);
 
             if (!rule_index.universal_pseudo.empty()) eval_bucket(rule_index.universal_pseudo);
-            emit_hits(scratch.hits_before, matched_before, false);
-            emit_hits(scratch.hits_after, matched_after, true);
+            emit_hits(scratch.hits_before, matched_before);
+            emit_hits(scratch.hits_after, matched_after);
 
             auto build_pseudo = [&](std::vector<MatchedDecl>& pdecls) -> std::shared_ptr<ComputedStyle> {
                 if (pdecls.empty()) return nullptr;
