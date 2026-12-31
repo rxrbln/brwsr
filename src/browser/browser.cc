@@ -1976,7 +1976,7 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
             out = names + out;
             return true;
         }
-        if (prop == "line-height") { out = st.line_height < 0.0f ? "normal" : fmt_px(st.font_size * st.line_height); return true; }
+        if (prop == "line-height") { out = st.line_height < 0.0f ? "normal" : fmt_px(used_line_height(st, _fonts)); return true; }
         if (prop == "overflow") {
             const char* ox = overflow_str(st.overflow_x);
             const char* oy = overflow_str(st.overflow_y);

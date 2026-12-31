@@ -2060,6 +2060,27 @@ void test_flex_column_lines() {
     }
 }
 
+// Lines keep a line-height in px when the font size is 0, and boxes in lines give the baseline; numbers of the reference engine
+void test_line_without_font_size() {
+    Browser b(1280, 800, true);
+    b.load_html(R"_(<!doctype html><style>body{margin:0;font-family:monospace;font-size:0}u{display:inline-block;height:20px;width:20px}div{width:200px}</style>
+        <div id=a0 style="line-height:30px"><u id=a1 style="vertical-align:middle"></u></div>
+        <div id=c0 style="line-height:30px"><u id=c1></u></div>
+        <div id=d0 style="line-height:2"><u id=d1></u></div>
+        <div id=e0 style="display:flex;align-items:baseline;line-height:0"><div id=e1 style="padding-bottom:9px"><u></u></div><div id=e2 style="padding-top:9px"><p style="margin:0"><u></u></p></div></div>)_", Url::parse("https://line-without-font-size.test/"));
+    b.update();
+    const struct { const char* id; float x, y, h; } want[] = {
+        {"a0", 0, 0, 30}, {"a1", 0, 5, 20}, {"c0", 0, 30, 35}, {"c1", 0, 30, 20}, {"d0", 0, 65, 20}, {"d1", 0, 65, 20}, {"e0", 0, 85, 38},
+        {"e1", 0, 94, 29}, {"e2", 100, 85, 29}};
+    for (const auto& w : want) {
+        const LayoutBox* box = b.layout_root()->find_box(b.document()->get_element_by_id(w.id));
+        const Rect r = box ? box->border_box : Rect{-1, -1, -1, -1};
+        const bool ok = std::fabs(r.x - w.x) < 0.6f && std::fabs(r.y - w.y) < 0.6f && std::fabs(r.h - w.h) < 0.6f;
+        if (!ok) std::fprintf(stderr, "line_without_font_size %s: %g %g %g, not %g %g %g\n", w.id, r.x, r.y, r.h, w.x, w.y, w.h);
+        CHECK(ok);
+    }
+}
+
 // HTML 15.3.13: the legend stands in the upper border; numbers of the reference engine
 void test_fieldset_legend() {
     Browser b(1280, 800, true);
@@ -2872,6 +2893,7 @@ void run_css_tests() {
     test_unknown_keywords();
     test_floats_in_lines();
     test_flex_column_lines();
+    test_line_without_font_size();
     test_fieldset_legend();
     test_reversed_rows();
     test_cell_alignment();

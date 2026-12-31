@@ -1118,6 +1118,7 @@ struct LayoutCtx {
     };
 
     FontMetrics metrics_of(const ComputedStyle& st) const {
+        if (st.font_size <= 0.0f) return {0.0f, 0.0f, 0.0f};
         return fonts.metrics(st.font_family, st.font_size, st.font_weight, st.font_italic, st.font_families.get());
     }
 
@@ -6485,6 +6486,7 @@ bool needs_inline_box(const ComputedStyle& st) {
 }
 
 float used_line_height(const ComputedStyle& st, FontEngine& fonts) {
+    if (st.line_height_px >= 0.0f) return st.line_height_px;
     if (st.line_height >= 0.0f) return st.font_size * st.line_height;
     if (st.font_size <= 0.0f) return 0.0f;
     const FontMetrics m = fonts.metrics(st.font_family, st.font_size, st.font_weight, st.font_italic, st.font_families.get());
