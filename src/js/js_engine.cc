@@ -9458,7 +9458,7 @@ R"JS(
   // WHATWG Encoding Standard TextDecoder supporting utf-8, utf-16le, utf-16be, and windows-1252
   (function() {
     let _NativeTD = null;
-    try { if (typeof TextDecoder === 'function') _NativeTD = TextDecoder; } catch (_) {}
+    if (typeof TextDecoder === 'function') _NativeTD = TextDecoder;
     const _w1252 = [
       0x20AC,0x0081,0x201A,0x0192,0x201E,0x2026,0x2020,0x2021,
       0x02C6,0x2030,0x0160,0x2039,0x0152,0x008D,0x017D,0x008F,
@@ -9488,7 +9488,7 @@ R"JS(
       }
       throw new TypeError('TextDecoder.decode requires a BufferSource');
     }
-    class TextDecoder {
+    const Decoder = class TextDecoder { // a declaration would hide the native one above
       constructor(label, options) {
         this._encoding = _normEncLabel(label);
         const o = options || {};
@@ -9632,8 +9632,8 @@ R"JS(
         }
         return res;
       }
-    }
-    G.TextDecoder = TextDecoder;
+    };
+    G.TextDecoder = Decoder;
   })();
   if (typeof G.DOMException !== 'function') {
     class DOMException extends Error {

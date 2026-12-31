@@ -606,6 +606,17 @@ void test_idb_files() {
     ::unsetenv("BRWSR_STORAGE_DIR");
 }
 
+void test_text_decoder() {
+    Page p("<body></body>");
+    const std::string codes = "var codes = s => [...s].map(c => c.codePointAt(0).toString(16)).join('+'), bytes = (...b) => new Uint8Array(b); ";
+    p.eval(codes);
+    CHECK(p.expect("[codes(new TextDecoder().decode(bytes(104, 226, 130, 172))), codes(new TextDecoder('utf8').decode(bytes(0xF0, 0x9F, 0x98, 0x80))), codes(new TextDecoder().decode(bytes(0xEF, 0xBB, 0xBF, 65))), codes(new TextDecoder().decode(bytes(65, 0xFF)))].join()",
+                   "68+20ac,1f600,41,41+fffd"));
+    CHECK(p.expect("{ let e = ''; try { new TextDecoder('utf-8', { fatal: true }).decode(bytes(0xFF)); } catch (x) { e = x.name; } e }", "TypeError"));
+    CHECK(p.expect("{ const d = new TextDecoder(); codes(d.decode(bytes(0xE2, 0x82), { stream: true }) + d.decode(bytes(0xAC, 66))) }", "20ac+42"));
+    CHECK(p.expect("[TextDecoder.name, new TextDecoder() instanceof TextDecoder].join()", "TextDecoder,true"));
+}
+
 void test_clone_values() {
     Page p("<body><p id=n>x</p></body>");
     p.eval("var C = v => structuredClone(v), kind = v => Object.prototype.toString.call(v), thrown = f => { try { f(); return 'nothing'; } catch (e) { return e.name; } };");
@@ -977,6 +988,7 @@ void run_frame_tests() {
     test_idb_place();
     test_idb_transactions();
     test_idb_files();
+    test_text_decoder();
     test_clone_values();
     test_clone_robustness();
     test_runtime_address();
