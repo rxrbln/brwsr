@@ -580,6 +580,58 @@ void test_svg_clip_from_style() {
     CHECK(p.is(125, 50, 255, 0, 0) && p.is(175, 50, 255, 255, 255));
 }
 
+// The body of an inline SVG of 300 x 100 px at the top left of a white page.
+Page svg_page(const std::string& body) {
+    return Page("<svg width=300 height=100 style=\"display:block\">" + body + "</svg>");
+}
+
+void test_svg_clip_box() {
+    Page p = svg_page("<clipPath id=b clipPathUnits=objectBoundingBox><rect x=0.5 width=0.5 height=1 /></clipPath>"
+                      "<rect x=100 width=100 height=100 fill=red clip-path=\"url(#b)\"/>");
+    CHECK(p.is(125, 50, 255, 255, 255) && p.is(175, 50, 255, 0, 0));
+}
+
+void test_svg_mask() {
+    Page p = svg_page("<defs><mask id=m><rect width=30 height=100 fill=white /><rect x=30 width=30 height=100 fill=#808080 />"
+                      "<rect x=60 width=20 height=100 fill=black /></mask>"
+                      "<mask id=a style=\"mask-type:alpha\"><rect x=100 width=50 height=100 fill=black /></mask>"
+                      "<mask id=u maskContentUnits=objectBoundingBox><rect width=0.5 height=1 fill=white /></mask>"
+                      "<mask id=self><rect width=300 height=100 fill=white mask=\"url(#self)\"/></mask></defs>"
+                      "<rect width=90 height=100 fill=blue mask=\"url(#m)\"/>"
+                      "<rect x=100 width=90 height=100 fill=red mask=\"url(#a)\"/>"
+                      "<g mask=\"url(#u)\"><rect x=200 width=40 height=100 fill=lime /></g>"
+                      "<rect x=250 width=40 height=100 mask=\"url(#self)\"/>");
+    CHECK(p.is(15, 50, 0, 0, 255) && p.is(45, 50, 127, 127, 255, 2));
+    CHECK(p.is(70, 50, 255, 255, 255) && p.is(85, 50, 255, 255, 255));
+    CHECK(p.is(125, 50, 255, 0, 0) && p.is(170, 50, 255, 255, 255));
+    CHECK(p.is(210, 50, 0, 255, 0) && p.is(230, 50, 255, 255, 255));
+    // An element and its child can use the same mask.
+    Page n = svg_page("<mask id=m maskUnits=userSpaceOnUse x=0 y=0 width=300 height=100><rect width=50 height=100 fill=white /></mask>"
+                      "<g mask=\"url(#m)\"><rect width=100 height=100 fill=blue mask=\"url(#m)\"/></g>");
+    CHECK(n.is(25, 50, 0, 0, 255) && n.is(75, 50, 255, 255, 255));
+    // The mask covers a tenth more than the shape and nothing beyond.
+    Page r = svg_page("<mask id=m><rect width=300 height=100 fill=white /></mask>"
+                      "<rect x=100 y=20 width=50 height=50 fill=blue stroke=blue stroke-width=20 mask=\"url(#m)\"/>");
+    CHECK(r.is(97, 50, 0, 0, 255) && r.is(92, 50, 255, 255, 255));
+}
+
+void test_svg_pattern() {
+    Page p = svg_page("<defs><pattern id=p width=10 height=10 patternUnits=userSpaceOnUse><rect width=5 height=10 fill=red /></pattern>"
+                      "<pattern id=q href=\"#p\" patternTransform=\"scale(2)\"/>"
+                      "<pattern id=o width=0.5 height=0.5><rect width=20 height=20 fill=blue /></pattern>"
+                      "<pattern id=v width=20 height=20 patternUnits=userSpaceOnUse viewBox=\"0 0 2 2\"><rect width=1 height=1 fill=lime /></pattern>"
+                      "<pattern id=self width=9 height=9 patternUnits=userSpaceOnUse><rect width=9 height=9 fill=\"url(#self)\"/></pattern></defs>"
+                      "<rect width=50 height=50 fill=\"url(#p)\"/><rect y=50 width=60 height=50 fill=\"url(#q)\"/>"
+                      "<rect x=100 width=80 height=80 fill=\"url(#o)\"/><rect x=200 width=40 height=40 fill=\"url(#v)\"/>"
+                      "<line x1=200 x2=300 y1=70 y2=70 stroke=\"url(#p)\" stroke-width=20 /><rect x=250 width=40 height=40 fill=\"url(#self)\"/>");
+    CHECK(p.is(2, 20, 255, 0, 0) && p.is(7, 20, 255, 255, 255) && p.is(42, 20, 255, 0, 0));
+    CHECK(p.is(5, 70, 255, 0, 0) && p.is(15, 70, 255, 255, 255) && p.is(25, 70, 255, 0, 0));
+    CHECK(p.is(110, 10, 0, 0, 255) && p.is(130, 10, 255, 255, 255) && p.is(150, 50, 0, 0, 255) && p.is(150, 30, 255, 255, 255));
+    CHECK(p.is(205, 5, 0, 255, 0) && p.is(215, 5, 255, 255, 255) && p.is(225, 25, 0, 255, 0));
+    CHECK(p.is(202, 70, 255, 0, 0) && p.is(207, 70, 255, 255, 255));
+    CHECK(p.is(270, 20, 255, 255, 255));
+}
+
 void test_canvas_size() {
     Page p(R"HTML(<canvas id=w width=2560 height=20 style="display:block"></canvas>
         <canvas id=h width=10 height=5000 style="display:block"></canvas><script>
@@ -1594,6 +1646,9 @@ void run_gfx_tests() {
     test_backdrop_chain();
     test_backdrop_band_seam();
     test_svg_clip_from_style();
+    test_svg_clip_box();
+    test_svg_mask();
+    test_svg_pattern();
     test_canvas_size();
     {
         Browser probe(64, 64, true);

@@ -7,6 +7,8 @@
 #include "core/stack.h"
 #include "core/str.h"
 #include "css/css.h"
+#include "gfx/display_index.h"
+#include "gfx/image_sampler.h"
 #include "gfx/path_raster.h"
 #include "gfx/pixel_ops.h"
 #include "html/parser.h"
@@ -128,6 +130,16 @@ struct SvgStyle {
     bool  visible = true;
 };
 
+// Effects of one element, which are not inherited.
+struct SvgEffects {
+    bool  display_none = false;
+    float opacity = 1.0f;
+    std::string clip_path, mask; // IDs
+};
+
+// Effects that a call of render_svg_rec leaves to its caller, from the outermost to the innermost.
+enum : uint8_t { kClipDone = 1, kMaskDone = 2, kOpacityDone = 4, kAllDone = 7 };
+
 struct SvgContext {
     static constexpr int kMaxSvgElements = 20000;
     static constexpr int kMaxSvgIndexVisits = 50000;
@@ -140,6 +152,9 @@ struct SvgContext {
     int bbox_visits = 0;
     int index_visits = 0;
     std::vector<Stylesheet> sheets;
+    std::vector<const Node*> active;  // masks and patterns being drawn
+    int layers = 0;                   // nested offscreen buffers
+    int64_t layer_px = 0;             // cost of all offscreen buffers so far, in pixels
     std::unordered_map<std::string, const Node*, StringViewHash, StringViewEq> id_map;
 
     void index_tree(const Node* n, bool collect_styles) {
@@ -173,6 +188,49 @@ struct SvgContext {
         }
         return nullptr;
     }
+};
+
+// Marks a referenced element as being drawn. Fails if it is already, which ends reference cycles.
+class ActiveRef {
+public:
+    ActiveRef(SvgContext& ctx, const Node* n) : _ctx(ctx) {
+        ok = std::find(ctx.active.begin(), ctx.active.end(), n) == ctx.active.end();
+        if (ok) ctx.active.push_back(n);
+    }
+    ~ActiveRef() { if (ok) _ctx.active.pop_back(); }
+    ActiveRef(const ActiveRef&) = delete;
+    ActiveRef& operator=(const ActiveRef&) = delete;
+    bool ok = false;
+
+private:
+    SvgContext& _ctx;
+};
+
+// Accounts for an offscreen buffer. Beyond the budget, effects and what they apply to are not drawn, because
+// a few elements that refer to each other could otherwise need any amount of memory and time.
+class LayerScope {
+public:
+    LayerScope(SvgContext& ctx, int w, int h, int cost = 1) : _ctx(ctx) {
+        ctx.layer_px += static_cast<int64_t>(w) * h * cost;
+        ok = ctx.layers < kMaxNested && ctx.layer_px <= kMaxPixels;
+        if (ok) ++ctx.layers;
+    }
+    ~LayerScope() { if (ok) --_ctx.layers; }
+    LayerScope(const LayerScope&) = delete;
+    LayerScope& operator=(const LayerScope&) = delete;
+    bool ok = false;
+
+private:
+    static constexpr int kMaxNested = 32;
+    static constexpr int64_t kMaxPixels = 1024ll << 20; // 1024 buffers of the largest picture
+    SvgContext& _ctx;
+};
+
+// One tile of a <pattern>, rendered for the scale at which it is used.
+struct PatternTile {
+    std::vector<uint8_t> rgba;
+    int w = 0, h = 0;
+    Mat2D px_to_tile;
 };
 
 void blend_px(uint8_t* dst, Color c, uint8_t sa) {
@@ -236,15 +294,35 @@ void composite_layer_rect(uint8_t* dst_rgba, int dst_w, int dst_h,
 void raster_polys(uint8_t* rgba, int w, int h,
                   const std::vector<Subpath>& polys,
                   Color color, float opacity, bool evenodd,
-                  const ResolvedGradient* grad = nullptr) {
+                  const ResolvedGradient* grad = nullptr, const PatternTile* tile = nullptr) {
     const float eff_op = std::clamp(opacity, 0.0f, 1.0f);
-    const uint32_t base_a = clamp_u8((grad ? 255.0f : static_cast<float>(color.a)) * eff_op);
+    const uint32_t base_a = clamp_u8((grad || tile ? 255.0f : static_cast<float>(color.a)) * eff_op);
     if (base_a == 0) return;
+    ImageSampler sampler;
+    std::vector<uint8_t> row;
+    if (tile) {
+        sampler = ImageSampler(tile->rgba.data(), tile->w, tile->h, false);
+        sampler.set_edges(ImageSampler::Edge::Repeat, ImageSampler::Edge::Repeat);
+    }
     fill_path(polys, evenodd, {0, 0, w, h}, [&](int y, int x0, int x1, const uint8_t* cov) {
         uint8_t* px = rgba + (static_cast<size_t>(y) * w + static_cast<size_t>(x0)) * 4u;
+        if (tile) {
+            const Mat2D& t = tile->px_to_tile;
+            const double cx = x0 + 0.5, cy = y + 0.5;
+            row.resize(static_cast<size_t>(x1 - x0) * 4u);
+            sampler.row(t.a * cx + t.c * cy + t.e, t.b * cx + t.d * cy + t.f, t.a, t.b, x1 - x0, row.data());
+        }
         for (int x = x0; x < x1; ++x, px += 4) {
             const uint32_t c = cov[x - x0];
             if (!c) continue;
+            if (tile) {
+                const uint8_t* p = row.data() + static_cast<size_t>(x - x0) * 4u;
+                const uint32_t a = p[3];
+                if (!a) continue;
+                auto straight = [a](uint32_t v) { return static_cast<uint8_t>(std::min(255u, (v * 255u + a / 2u) / a)); };
+                blend_px(px, {straight(p[0]), straight(p[1]), straight(p[2]), p[3]}, div255_round(div255_round(a * base_a) * c));
+                continue;
+            }
             if (grad) {
                 const Color gc = grad->sample(static_cast<float>(x) + 0.5f, static_cast<float>(y) + 0.5f);
                 blend_px(px, gc, div255_round(div255_round(gc.a * base_a) * c));
@@ -594,7 +672,7 @@ bool parse_svg_paint(std::string_view val, Color current_color, SvgContext& ctx,
             std::string_view rid = extract_ref_id(inside);
             if (!rid.empty()) {
                 if (const Node* ref = ctx.find_by_id(rid)) {
-                    if (ref->tag == "lineargradient" || ref->tag == "radialgradient") {
+                    if (ref->tag == "lineargradient" || ref->tag == "radialgradient" || ref->tag == "pattern") {
                         Color gc = current_color;
                         resolve_gradient_color(ref, current_color, ctx, gc);
                         out = gc;
@@ -655,11 +733,8 @@ void parse_dasharray(std::string_view v, std::vector<float>& out) {
     out = std::move(vals);
 }
 
-void apply_svg_style(const Node* node, SvgStyle& st, SvgContext& ctx,
-                     bool& display_none, float& elem_opacity, std::string& clip_path_id) {
-    display_none = false;
-    elem_opacity = 1.0f;
-    clip_path_id.clear();
+void apply_svg_style(const Node* node, SvgStyle& st, SvgContext& ctx, SvgEffects& fx) {
+    fx = {};
 
     // Collect declarations in CSS cascade priority order:
     // 0: presentation attributes, 1: <style> normal, 2: inline normal,
@@ -741,7 +816,7 @@ void apply_svg_style(const Node* node, SvgStyle& st, SvgContext& ctx,
             else if (ascii_ieq(v, "nonzero")) st.evenodd = false;
         } else if (ascii_ieq(k, "opacity")) {
             float o = 1.0f;
-            if (!ascii_ieq(v, "inherit") && parse_float(v, o)) elem_opacity = std::clamp(o, 0.0f, 1.0f);
+            if (!ascii_ieq(v, "inherit") && parse_float(v, o)) fx.opacity = std::clamp(o, 0.0f, 1.0f);
         } else if (ascii_ieq(k, "fill-opacity")) {
             float o = 1.0f;
             if (!ascii_ieq(v, "inherit") && parse_float(v, o)) st.fill_opacity = std::clamp(o, 0.0f, 1.0f);
@@ -765,10 +840,11 @@ void apply_svg_style(const Node* node, SvgStyle& st, SvgContext& ctx,
             float d = 0.0f;
             if (!ascii_ieq(v, "inherit") && parse_float(v, d)) st.line.dash_offset = d;
         } else if (ascii_ieq(k, "clip-path")) {
-            if (ascii_ieq(v, "none")) clip_path_id.clear();
-            else clip_path_id = extract_url_or_ref_id(v);
+            fx.clip_path = extract_url_or_ref_id(v);
+        } else if (ascii_ieq(k, "mask")) {
+            fx.mask = extract_url_or_ref_id(v);
         } else if (ascii_ieq(k, "display")) {
-            display_none = ascii_ieq(v, "none");
+            fx.display_none = ascii_ieq(v, "none");
         } else if (ascii_ieq(k, "visibility")) {
             if (ascii_ieq(v, "hidden") || ascii_ieq(v, "collapse")) st.visible = false;
             else if (ascii_ieq(v, "visible")) st.visible = true;
@@ -824,7 +900,8 @@ void build_rounded_rect(float x, float y, float rw, float rh, float rx, float ry
 void estimate_svg_bbox_rec(const Node* n, const Mat2D& xf, SvgContext& ctx,
                            bool& bounded, bool& has_any,
                            float& min_x, float& min_y, float& max_x, float& max_y,
-                           float inherited_sw, int use_depth = 0, bool is_ref_root = false) {
+                           float inherited_sw, int use_depth = 0, bool is_ref_root = false,
+                           float exact_scale = 0.0f) {
     if (!bounded || !n || !n->is_element() || use_depth > 8 || stack_low()) return;
     if (++ctx.bbox_visits > SvgContext::kMaxSvgElements) {
         bounded = false;
@@ -834,7 +911,7 @@ void estimate_svg_bbox_rec(const Node* n, const Mat2D& xf, SvgContext& ctx,
         if (n->tag == "defs" || n->tag == "symbol" || n->tag == "title" || n->tag == "desc" ||
             n->tag == "metadata" || n->tag == "lineargradient" || n->tag == "radialgradient" ||
             n->tag == "clippath" || n->tag == "mask" || n->tag == "filter" || n->tag == "style" ||
-            n->tag == "script")
+            n->tag == "script" || n->tag == "pattern" || n->tag == "marker")
             return;
     }
 
@@ -844,7 +921,8 @@ void estimate_svg_bbox_rec(const Node* n, const Mat2D& xf, SvgContext& ctx,
         float v = sw;
         if (parse_float(n->attr("stroke-width"), v) && v >= 0.0f) sw = v;
     }
-    const float pad = std::max(2.0f, sw * m.scale_factor() * 0.75f + 2.0f);
+    // With `exact_scale`, which converts to pixels, the box is that of the bare geometry.
+    const float pad = exact_scale > 0.0f ? 0.0f : std::max(2.0f, sw * m.scale_factor() * 0.75f + 2.0f);
 
     auto expand_pt = [&](float lx, float ly) {
         auto [px, py] = m.apply(lx, ly);
@@ -872,6 +950,18 @@ void estimate_svg_bbox_rec(const Node* n, const Mat2D& xf, SvgContext& ctx,
     };
 
     if (n->tag == "text") {
+        const std::string txt(trim_view(n->text_content()));
+        if (exact_scale > 0.0f && ctx.fonts && !txt.empty()) {
+            float fsz = 16.0f;
+            if (n->has_attr("font-size")) parse_svg_px_length(n->attr("font-size"), fsz);
+            const float k = std::clamp(fsz * exact_scale, 5.0f, 256.0f) / fsz; // the size it is drawn at
+            const FontMetrics fm = ctx.fonts->metrics(FontFamily::Sans, fsz * k, 400, false);
+            const float tw = ctx.fonts->measure_text(txt, FontFamily::Sans, fsz * k, 400, false) / k;
+            const std::string_view anchor = n->attr("text-anchor");
+            const float x = attr_f("x") + attr_f("dx") - (ascii_ieq(anchor, "middle") ? tw * 0.5f : ascii_ieq(anchor, "end") ? tw : 0.0f);
+            expand_local_rect(x, attr_f("y") + attr_f("dy") - fm.ascent / k, tw, (fm.ascent + fm.descent) / k);
+            return;
+        }
         bounded = false;
         return;
     } else if (n->tag == "use") {
@@ -895,7 +985,7 @@ void estimate_svg_bbox_rec(const Node* n, const Mat2D& xf, SvgContext& ctx,
                     }
                 }
             }
-            estimate_svg_bbox_rec(ref, um, ctx, bounded, has_any, min_x, min_y, max_x, max_y, sw, use_depth + 1, true);
+            estimate_svg_bbox_rec(ref, um, ctx, bounded, has_any, min_x, min_y, max_x, max_y, sw, use_depth + 1, true, exact_scale);
         }
         return;
     } else if (n->tag == "svg" && n != ctx.svg_root && !is_ref_root) {
@@ -933,13 +1023,13 @@ void estimate_svg_bbox_rec(const Node* n, const Mat2D& xf, SvgContext& ctx,
         while (next_f(px) && next_f(py)) expand_pt(px, py);
     } else if (n->tag == "path" && n->has_attr("d")) {
         std::vector<Subpath> tmp;
-        parse_path_d(n->attr("d"), std::max(0.25f, m.scale_factor()), tmp);
+        parse_path_d(n->attr("d"), std::max(0.25f, m.scale_factor() * (exact_scale > 0.0f ? exact_scale : 1.0f)), tmp);
         for (const auto& sp : tmp)
             for (const auto& pt : sp.pts) expand_pt(pt.first, pt.second);
     }
 
     for (const auto& ch : n->children) {
-        estimate_svg_bbox_rec(ch.get(), m, ctx, bounded, has_any, min_x, min_y, max_x, max_y, sw, use_depth, false);
+        estimate_svg_bbox_rec(ch.get(), m, ctx, bounded, has_any, min_x, min_y, max_x, max_y, sw, use_depth, false, exact_scale);
         if (!bounded) return;
     }
 }
@@ -969,7 +1059,152 @@ void compute_clipped_layer_box(const Node* n, const Mat2D& xf, SvgContext& ctx,
 
 void render_svg_rec(const Node* n, const Mat2D& xf, SvgStyle st, SvgContext& ctx,
                     uint8_t* rgba, int w, int h, int use_depth = 0,
-                    bool is_ref_root = false, bool skip_clip = false, bool skip_group_op = false) {
+                    bool is_ref_root = false, uint8_t done = 0);
+
+// Bounding box of an element without strokes, in its own user space; `m` maps that to pixels.
+Rect object_bbox(const Node* n, const Mat2D& m, SvgContext& ctx) {
+    Mat2D inv;
+    if (n->has_attr("transform") && !parse_transform(n->attr("transform")).invert(inv)) return {};
+    bool bounded = true, has_any = false;
+    float x0 = 0, y0 = 0, x1 = 0, y1 = 0;
+    estimate_svg_bbox_rec(n, inv, ctx, bounded, has_any, x0, y0, x1, y1, 0.0f, 0, false, std::max(1e-3f, m.max_scale()));
+    if (!bounded) return {0.0f, 0.0f, ctx.vb_w, ctx.vb_h};
+    return {x0, y0, x1 - x0, y1 - y0};
+}
+
+Mat2D box_units(const Rect& b) { return {b.w, 0.0f, 0.0f, b.h, b.x, b.y}; }
+
+// Attribute of a mask or pattern: a fraction of the box or user units.
+float region_length(std::string_view raw, bool user_space, float view, float box, float origin, float def) {
+    float v = def;
+    if (raw.empty() || !parse_grad_coord(raw, user_space, view, v)) return def * box + origin;
+    return user_space ? v : v * box + origin;
+}
+
+// Maps the viewBox of a pattern to a viewport of w x h at the origin.
+Mat2D viewbox_fit(const Node* n, float w, float h) {
+    float vx = 0, vy = 0, vw = 0, vh = 0;
+    if (!n->has_attr("viewbox") || !parse_viewbox(n->attr("viewbox"), vx, vy, vw, vh)) return {};
+    const float sx = w / vw, sy = h / vh;
+    if (ascii_ieq(trim_view(n->attr("preserveaspectratio")), "none")) return {sx, 0, 0, sy, -vx * sx, -vy * sy};
+    const float s = std::min(sx, sy);
+    return {s, 0, 0, s, (w - vw * s) * 0.5f - vx * s, (h - vh * s) * 0.5f - vy * s};
+}
+
+std::vector<Subpath> rect_poly(const Rect& r, const Mat2D& m) {
+    Subpath sp;
+    sp.closed = true;
+    sp.pts = {m.apply(r.x, r.y), m.apply(r.x + r.w, r.y), m.apply(r.x + r.w, r.y + r.h), m.apply(r.x, r.y + r.h)};
+    return {std::move(sp)};
+}
+
+// Draws element `n` through mask `mk`; `m` includes the transform of `n`, `xf` does not.
+void render_masked(const Node* n, const Mat2D& xf, const SvgStyle& st, SvgContext& ctx, uint8_t* rgba, int w, int h,
+                   int use_depth, bool is_ref_root, uint8_t done, const Node* mk, const Mat2D& m) {
+    const Rect box = object_bbox(n, m, ctx);
+    const bool user = ascii_ieq(trim_view(mk->attr("maskunits")), "userSpaceOnUse");
+    const Rect region{region_length(mk->attr("x"), user, ctx.vb_w, box.w, box.x, -0.1f),
+                      region_length(mk->attr("y"), user, ctx.vb_h, box.h, box.y, -0.1f),
+                      region_length(mk->attr("width"), user, ctx.vb_w, box.w, 0.0f, 1.2f),
+                      region_length(mk->attr("height"), user, ctx.vb_h, box.h, 0.0f, 1.2f)};
+    const PixelRect b = path_bounds(rect_poly(region, m)).intersect({0, 0, w, h});
+    if (b.empty()) return;
+    const int bw = b.x1 - b.x0, bh = b.y1 - b.y0;
+    const LayerScope scope(ctx, bw, bh);
+    if (!scope.ok) return;
+    const Mat2D shift{1.0f, 0.0f, 0.0f, 1.0f, -static_cast<float>(b.x0), -static_cast<float>(b.y0)};
+    std::vector<uint8_t> layer(static_cast<size_t>(bw) * static_cast<size_t>(bh) * 4u), mask(layer.size());
+    Mat2D content = m;
+    if (ascii_ieq(trim_view(mk->attr("maskcontentunits")), "objectBoundingBox")) content = m.mul(box_units(box));
+    SvgStyle mst;
+    mst.current_color = st.current_color;
+    {
+        const ActiveRef ref(ctx, mk); // only for the mask: the element may use it for its children again
+        if (!ref.ok) return;
+        render_svg_rec(mk, shift.mul(content), mst, ctx, mask.data(), bw, bh, use_depth + 1, true, kAllDone);
+    }
+
+    std::string type(mk->attr("mask-type"));
+    if (mk->has_attr("style"))
+        for (const Declaration& d : parse_inline_style(mk->attr("style")))
+            if (ascii_ieq(d.property, "mask-type")) type = d.value;
+    const bool alpha = ascii_ieq(trim_view(type), "alpha");
+    std::vector<uint8_t> cov(static_cast<size_t>(bw) * static_cast<size_t>(bh));
+    fill_path(rect_poly(region, shift.mul(m)), false, {0, 0, bw, bh}, [&](int y, int x0, int x1, const uint8_t* c) {
+        std::copy(c, c + (x1 - x0), cov.begin() + static_cast<ptrdiff_t>(y) * bw + x0);
+    });
+    for (size_t i = 0; i < cov.size(); ++i) {
+        uint8_t* p = mask.data() + i * 4u;
+        const uint32_t lum = alpha ? 255u : (54u * p[0] + 183u * p[1] + 19u * p[2] + 128u) >> 8;
+        p[3] = div255_round(div255_round(lum * p[3]) * cov[i]);
+    }
+    render_svg_rec(n, shift.mul(xf), st, ctx, layer.data(), bw, bh, use_depth, is_ref_root, done | kClipDone | kMaskDone);
+    composite_layer_rect(rgba, w, h, b.x0, b.y0, layer.data(), bw, bh, 1.0f, mask.data());
+}
+
+// Renders one tile of pattern `node` for a shape with bounding box `box`; `m` maps user space to pixels.
+bool resolve_pattern(const Node* node, const Mat2D& m, const Rect& box, SvgContext& ctx, Color current_color,
+                     int use_depth, PatternTile& out) {
+    std::vector<const Node*> chain;
+    for (const Node* p = node; p && p->tag == "pattern" && std::find(chain.begin(), chain.end(), p) == chain.end();) {
+        chain.push_back(p);
+        p = ctx.find_by_id(extract_ref_id(p->has_attr("href") ? p->attr("href") : p->attr("xlink:href")));
+    }
+    auto owner = [&](std::string_view name) -> const Node* {
+        for (const Node* p : chain) if (p->has_attr(name)) return p;
+        return node;
+    };
+    auto attr = [&](std::string_view name) { return owner(name)->attr(name); };
+    const Node* content = nullptr;
+    for (const Node* p : chain)
+        if (!content && std::any_of(p->children.begin(), p->children.end(), [](const auto& c) { return c->is_element(); })) content = p;
+    if (!content) return false;
+
+    const bool user = ascii_ieq(trim_view(attr("patternunits")), "userSpaceOnUse");
+    const Rect t{region_length(attr("x"), user, ctx.vb_w, box.w, box.x, 0.0f), region_length(attr("y"), user, ctx.vb_h, box.h, box.y, 0.0f),
+                 region_length(attr("width"), user, ctx.vb_w, box.w, 0.0f, 0.0f), region_length(attr("height"), user, ctx.vb_h, box.h, 0.0f, 0.0f)};
+    if (!(t.w > 0.0f) || !(t.h > 0.0f)) return false;
+    const Mat2D place = m.mul(parse_transform(attr("patterntransform"))).mul(Mat2D{1, 0, 0, 1, t.x, t.y});
+    Mat2D inv;
+    if (!place.invert(inv)) return false;
+    static constexpr float kMaxSide = 2048.0f; // twice the largest picture
+    auto pixels = [](float v) { return static_cast<int>(std::clamp(std::ceil(v - 0.01f), 1.0f, kMaxSide)); };
+    out.w = pixels(t.w * std::hypot(place.a, place.b));
+    out.h = pixels(t.h * std::hypot(place.c, place.d));
+    const Mat2D to_texel{static_cast<float>(out.w) / t.w, 0, 0, static_cast<float>(out.h) / t.h, 0, 0};
+    out.px_to_tile = to_texel.mul(inv);
+    out.rgba.assign(static_cast<size_t>(out.w) * static_cast<size_t>(out.h) * 4u, 0);
+
+    Mat2D inner;
+    if (const Node* vb = owner("viewbox"); vb->has_attr("viewbox")) inner = viewbox_fit(vb, t.w, t.h);
+    else if (ascii_ieq(trim_view(attr("patterncontentunits")), "objectBoundingBox")) inner = {box.w, 0, 0, box.h, 0, 0};
+    ActiveRef ref(ctx, content);
+    const LayerScope scope(ctx, out.w, out.h);
+    if (!ref.ok || !scope.ok) return false;
+    SvgStyle pst;
+    pst.current_color = current_color;
+    render_svg_rec(content, to_texel.mul(inner), pst, ctx, out.rgba.data(), out.w, out.h, use_depth + 1, true, kAllDone);
+    return true;
+}
+
+// Fills polygons with a colour, a gradient or a pattern.
+void paint_polys(uint8_t* rgba, int w, int h, const std::vector<Subpath>& polys, const Node* server, Color color,
+                 float opacity, bool evenodd, const Mat2D& m, const Rect& box, Color current_color, SvgContext& ctx,
+                 int use_depth) {
+    if (server && server->tag == "pattern") {
+        PatternTile tile;
+        if (resolve_pattern(server, m, box, ctx, current_color, use_depth, tile))
+            raster_polys(rgba, w, h, polys, color, opacity, evenodd, nullptr, &tile);
+        return;
+    }
+    ResolvedGradient g;
+    const bool has = server && resolve_gradient(server, m, box.x, box.y, box.x + box.w, box.y + box.h, current_color, ctx, g);
+    raster_polys(rgba, w, h, polys, color, opacity, evenodd, has ? &g : nullptr);
+}
+
+void render_svg_rec(const Node* n, const Mat2D& xf, SvgStyle st, SvgContext& ctx,
+                    uint8_t* rgba, int w, int h, int use_depth,
+                    bool is_ref_root, uint8_t done) {
     if (!n || !n->is_element() || use_depth > 8 || stack_low()) return;
     if (++ctx.elem_visits > SvgContext::kMaxSvgElements) return;
 
@@ -977,26 +1212,24 @@ void render_svg_rec(const Node* n, const Mat2D& xf, SvgStyle st, SvgContext& ctx
         if (n->tag == "defs" || n->tag == "symbol" || n->tag == "title" || n->tag == "desc" ||
             n->tag == "metadata" || n->tag == "lineargradient" || n->tag == "radialgradient" ||
             n->tag == "clippath" || n->tag == "mask" || n->tag == "filter" || n->tag == "style" ||
-            n->tag == "script")
+            n->tag == "script" || n->tag == "pattern" || n->tag == "marker")
             return;
     }
 
     const SvgStyle orig_st = st;
-    bool display_none = false;
-    float elem_opacity = 1.0f;
-    std::string clip_path_id;
-    apply_svg_style(n, st, ctx, display_none, elem_opacity, clip_path_id);
-    if (display_none || elem_opacity <= 0.001f) return;
+    SvgEffects fx;
+    apply_svg_style(n, st, ctx, fx);
+    if (fx.display_none || fx.opacity <= 0.001f) return;
 
     Mat2D m = n->has_attr("transform") ? xf.mul(parse_transform(n->attr("transform"))) : xf;
 
     // SVG <clipPath> masking: clip offscreen layer & mask buffers tightly to element/clipPath bounding box
-    if (!skip_clip && !clip_path_id.empty()) {
-        if (const Node* cp = ctx.find_by_id(clip_path_id); cp && cp->tag == "clippath") {
+    if (!(done & kClipDone) && !fx.clip_path.empty()) {
+        if (const Node* cp = ctx.find_by_id(fx.clip_path); cp && cp->tag == "clippath") {
             Mat2D clip_xf = m;
             if (cp->has_attr("clippathunits") &&
                 ascii_ieq(trim_view(cp->attr("clippathunits")), "objectBoundingBox")) {
-                clip_xf = m.mul(Mat2D{ctx.vb_w, 0.0f, 0.0f, ctx.vb_h, 0.0f, 0.0f});
+                clip_xf = m.mul(box_units(object_bbox(n, m, ctx)));
             }
             int cx0 = 0, cy0 = 0, cw = w, ch = h;
             compute_clipped_layer_box(cp, clip_xf, ctx, w, h, 1.0f, true, cx0, cy0, cw, ch);
@@ -1009,6 +1242,8 @@ void render_svg_rec(const Node* n, const Mat2D& xf, SvgStyle st, SvgContext& ctx
             const int bw = bx1 - bx0;
             const int bh = by1 - by0;
             if (bw <= 0 || bh <= 0) return;
+            const LayerScope scope(ctx, bw, bh);
+            if (!scope.ok) return;
 
             std::vector<uint8_t> layer(static_cast<size_t>(bw) * static_cast<size_t>(bh) * 4u, 0);
             std::vector<uint8_t> mask(static_cast<size_t>(bw) * static_cast<size_t>(bh) * 4u, 0);
@@ -1019,9 +1254,17 @@ void render_svg_rec(const Node* n, const Mat2D& xf, SvgStyle st, SvgContext& ctx
             mst.opacity = 1.0f;
             mst.fill_opacity = 1.0f;
             const Mat2D shift{1.0f, 0.0f, 0.0f, 1.0f, -static_cast<float>(bx0), -static_cast<float>(by0)};
-            render_svg_rec(cp, shift.mul(clip_xf), mst, ctx, mask.data(), bw, bh, use_depth + 1, true, true, true);
-            render_svg_rec(n, shift.mul(xf), orig_st, ctx, layer.data(), bw, bh, use_depth + 1, is_ref_root, true, skip_group_op);
+            render_svg_rec(cp, shift.mul(clip_xf), mst, ctx, mask.data(), bw, bh, use_depth + 1, true, kAllDone);
+            render_svg_rec(n, shift.mul(xf), orig_st, ctx, layer.data(), bw, bh, use_depth, is_ref_root, done | kClipDone);
             composite_layer_rect(rgba, w, h, bx0, by0, layer.data(), bw, bh, 1.0f, mask.data());
+            return;
+        }
+    }
+
+    if (!(done & kMaskDone) && !fx.mask.empty()) {
+        const Node* mk = ctx.find_by_id(fx.mask);
+        if (mk && mk->tag == "mask") {
+            render_masked(n, xf, orig_st, ctx, rgba, w, h, use_depth, is_ref_root, done, mk, m);
             return;
         }
     }
@@ -1029,20 +1272,23 @@ void render_svg_rec(const Node* n, const Mat2D& xf, SvgStyle st, SvgContext& ctx
     // SVG group / container opacity: clip offscreen buffer tightly to container bounding box
     const bool is_container = (n->tag == "g" || n->tag == "svg" || n->tag == "use" ||
                                n->tag == "symbol" || n->tag == "a" || !n->children.empty());
-    if (!skip_group_op && elem_opacity < 0.999f) {
+    if (!(done & kOpacityDone) && fx.opacity < 0.999f) {
         if (is_container) {
             int bx0 = 0, by0 = 0, bw = w, bh = h;
             compute_clipped_layer_box(n, xf, ctx, w, h, st.stroke_w, is_ref_root, bx0, by0, bw, bh);
             if (bw <= 0 || bh <= 0) return;
+            const LayerScope scope(ctx, bw, bh);
+            if (!scope.ok) return;
             std::vector<uint8_t> gbuf(static_cast<size_t>(bw) * static_cast<size_t>(bh) * 4u, 0);
             SvgStyle child_st = orig_st;
             child_st.opacity = 1.0f;
             const Mat2D shift{1.0f, 0.0f, 0.0f, 1.0f, -static_cast<float>(bx0), -static_cast<float>(by0)};
-            render_svg_rec(n, shift.mul(xf), child_st, ctx, gbuf.data(), bw, bh, use_depth + 1, is_ref_root, true, true);
-            composite_layer_rect(rgba, w, h, bx0, by0, gbuf.data(), bw, bh, orig_st.opacity * elem_opacity);
+            render_svg_rec(n, shift.mul(xf), child_st, ctx, gbuf.data(), bw, bh, use_depth, is_ref_root,
+                           done | kClipDone | kMaskDone | kOpacityDone);
+            composite_layer_rect(rgba, w, h, bx0, by0, gbuf.data(), bw, bh, orig_st.opacity * fx.opacity);
             return;
         }
-        st.opacity *= elem_opacity;
+        st.opacity *= fx.opacity;
     }
 
     auto attr_f = [&](std::string_view k, float def = 0.0f) {
@@ -1078,7 +1324,7 @@ void render_svg_rec(const Node* n, const Mat2D& xf, SvgStyle st, SvgContext& ctx
                     }
                 }
             }
-            render_svg_rec(ref, um, st, ctx, rgba, w, h, use_depth + 1, true, false, false);
+            render_svg_rec(ref, um, st, ctx, rgba, w, h, use_depth + 1, true, 0);
         }
         return;
     }
@@ -1223,26 +1469,18 @@ void render_svg_rec(const Node* n, const Mat2D& xf, SvgStyle st, SvgContext& ctx
                 for (auto& pt : sp.pts) pt = m.apply(pt.first, pt.second);
 
             if (st.has_fill && n->tag != "line") {
-                ResolvedGradient fill_g;
-                const ResolvedGradient* fg = nullptr;
-                if (st.fill_grad && resolve_gradient(st.fill_grad, m, bx0, by0, bx1, by1, st.current_color, ctx, fill_g)) {
-                    fg = &fill_g;
-                }
-                raster_polys(rgba, w, h, polys, st.fill, st.opacity * st.fill_opacity, st.evenodd, fg);
+                paint_polys(rgba, w, h, polys, st.fill_grad, st.fill, st.opacity * st.fill_opacity, st.evenodd,
+                            m, {bx0, by0, bx1 - bx0, by1 - by0}, st.current_color, ctx, use_depth);
             }
             if (st.has_stroke && st.stroke_w > 0.0f) {
-                ResolvedGradient stroke_g;
-                const ResolvedGradient* sg = nullptr;
-                if (st.stroke_grad && resolve_gradient(st.stroke_grad, m, bx0, by0, bx1, by1, st.current_color, ctx, stroke_g)) {
-                    sg = &stroke_g;
-                }
-                raster_polys(rgba, w, h, outline, st.stroke, st.opacity * st.stroke_opacity, false, sg);
+                paint_polys(rgba, w, h, outline, st.stroke_grad, st.stroke, st.opacity * st.stroke_opacity, false,
+                            m, {bx0, by0, bx1 - bx0, by1 - by0}, st.current_color, ctx, use_depth);
             }
         }
     }
 
     for (const auto& ch : n->children)
-        render_svg_rec(ch.get(), m, st, ctx, rgba, w, h, use_depth, false, false, false);
+        render_svg_rec(ch.get(), m, st, ctx, rgba, w, h, use_depth, false, 0);
 }
 
 } // namespace
