@@ -19586,6 +19586,7 @@ static JSVal get_or_create_iframe_doc_obj(DomBridge* br, JSRuntime* r, Node* n) 
         Node* droot = unwrap_node(rr, th);
         auto el = b2->doc->create_element(rr->toString(aa[0]));
         Node* raw = el.get();
+        raw->ns = Node::Ns::Html;
         if (droot && droot->owner_doc) droot->owner_doc->adopt(raw);
         b2->detached_nodes[raw->id] = std::move(el);
         return wrap_node(b2, raw);
@@ -20461,6 +20462,7 @@ void init_dom_bindings(DomBridge* b) {
         Document* doc = br ? br->doc : nullptr;
         if (!doc || argc == 0) return JS_NULL;
         auto el = doc->create_element(r->toString(a[0]));
+        el->ns = Node::Ns::Html;
         return wrap_new_node(r, br, th, std::move(el));
     }, "createElement"));
 
