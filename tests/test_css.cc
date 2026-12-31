@@ -1983,6 +1983,17 @@ void test_overflow_wrap() {
     CHECK(rect("u").w == rect("v").w && rect("u").h > 40.0f && rect("w").w == rect("x").w && rect("w").h == 60.0f && rect("y").h == 20.0f);
 }
 
+// A declaration with an unknown keyword is dropped, the one before it stays
+void test_unknown_keywords() {
+    Styled p("#a { white-space: pre-wrap; white-space: -moz-pre-wrap !important; float: right; float: middle; clear: both; clear: all; visibility: hidden; visibility: maybe }"
+             "#b { flex-direction: column; flex-direction: down; flex-wrap: wrap; flex-wrap: yes; object-fit: cover; object-fit: crop; text-align: right; text-align: middle }"
+             "#c { white-space: pre; white-space: normal; float: left; float: none; pointer-events: none; pointer-events: auto }",
+             "<div id=a></div><div id=b></div><div id=c></div>");
+    CHECK(p["a"].white_space == WhiteSpace::PreWrap && p["a"].float_mode == FloatMode::Right && p["a"].clear_mode == ClearMode::Both && !p["a"].visible);
+    CHECK(p["b"].flex_dir == FlexDir::Column && p["b"].flex_wrap == FlexWrap::Wrap && p["b"].object_fit == ObjectFit::Cover && p["b"].text_align == TextAlign::Right);
+    CHECK(p["c"].white_space == WhiteSpace::Normal && p["c"].float_mode == FloatMode::None && !p["c"].pointer_events_none);
+}
+
 // getComputedStyle() answers for the text, list, table and border properties
 void test_computed_answers() {
     Browser b(800, 600, true);
@@ -2363,6 +2374,7 @@ void run_css_tests() {
     test_builtin_sheet();
     test_generated_items();
     test_overflow_wrap();
+    test_unknown_keywords();
     test_grid_item_percentages();
     test_open_functions();
     test_inline_priority();

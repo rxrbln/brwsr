@@ -2126,6 +2126,29 @@ void parse_font(ComputedStyle& st, const ComputedStyle* parent, std::string_view
 }
 
 // Applies every declaration but custom properties, which resolve_custom_props() handles beforehand.
+// The keywords of properties that take nothing else; an unknown one makes the declaration invalid
+bool known_keyword(PropId pid, std::string_view val) {
+    auto any = [&](std::initializer_list<std::string_view> words) {
+        for (std::string_view w : words) if (ascii_ieq(val, w)) return true;
+        return false;
+    };
+    switch (pid) {
+    case PropId::Float: return any({"none", "left", "right", "inline-start", "inline-end"});
+    case PropId::Clear: return any({"none", "left", "right", "both", "inline-start", "inline-end"});
+    case PropId::Visibility: return any({"visible", "hidden", "collapse"});
+    case PropId::PointerEvents: return any({"auto", "none", "all", "bounding-box", "visible", "visiblepainted", "visiblefill", "visiblestroke", "painted", "fill", "stroke"});
+    case PropId::ObjectFit: return any({"fill", "contain", "cover", "none", "scale-down"});
+    case PropId::TextAlign: return any({"left", "right", "center", "justify", "start", "end", "match-parent", "-webkit-left", "-webkit-right", "-webkit-center",
+                                        "-webkit-match-parent", "-moz-left", "-moz-right", "-moz-center"});
+    case PropId::WordBreak: return any({"normal", "break-all", "keep-all", "break-word", "auto-phrase"});
+    case PropId::OverflowWrap:
+    case PropId::WordWrap: return any({"normal", "break-word", "anywhere"});
+    case PropId::FlexDirection: return any({"row", "row-reverse", "column", "column-reverse"});
+    case PropId::FlexWrap: return any({"nowrap", "wrap", "wrap-reverse"});
+    default: return true;
+    }
+}
+
 void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std::string_view raw_val,
                 float parent_font, float root_font, float vw, float vh, std::string* out_content_expr = nullptr,
                 ExpansionBudget* budget = nullptr) {
@@ -2161,6 +2184,7 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
         return;
     }
 
+    if (!known_keyword(pid, val)) return;
     const float fp = st.font_size;
 
     switch (pid) {
@@ -3627,7 +3651,8 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
         break;
     }
     case PropId::WhiteSpace:
-        if (ascii_ieq(val, "nowrap")) st.white_space = WhiteSpace::NoWrap;
+        if (ascii_ieq(val, "normal")) st.white_space = WhiteSpace::Normal;
+        else if (ascii_ieq(val, "nowrap")) st.white_space = WhiteSpace::NoWrap;
         else if (ascii_ieq(val, "pre")) st.white_space = WhiteSpace::Pre;
         else if (ascii_ieq(val, "pre-wrap")) st.white_space = WhiteSpace::PreWrap;
         else if (ascii_ieq(val, "pre-line")) st.white_space = WhiteSpace::PreLine;
@@ -3637,6 +3662,7 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
                 if (ascii_ieq(tok, "preserve") || ascii_ieq(tok, "break-spaces")) keep = true;
                 else if (ascii_ieq(tok, "preserve-breaks")) keep_nl = true;
                 else if (ascii_ieq(tok, "nowrap")) wrap = false;
+                else if (!ascii_ieq(tok, "wrap") && !ascii_ieq(tok, "collapse")) return;
             }
             st.white_space = keep ? (wrap ? WhiteSpace::PreWrap : WhiteSpace::Pre) : !wrap ? WhiteSpace::NoWrap
                            : keep_nl ? WhiteSpace::PreLine : WhiteSpace::Normal;
