@@ -429,6 +429,8 @@ private:
     void set_animated_color(const Node* n, Color color, Recolored& changed);
     bool recolor_boxes(const Recolored& changed);
     bool show_effects(const Node* n, const ComputedStyle& old, const ComputedStyle& st);
+    std::vector<BoxMove> _box_moves; // of this tick
+    void move_animated_boxes();
     ComputedStyle _old_effects; // kept for its memory
     bool show_animated_style(const Node* n, const ComputedStyle& old_style, std::vector<const Node*>& repaint);
     void paint_chrome(std::vector<DrawCmd>& dst);

@@ -5185,6 +5185,12 @@ bool Browser::recolor_boxes(const Recolored& changed) {
 // Shows an animated opacity or background; false when that needs a layout
 bool Browser::show_animated_style(const Node* n, const ComputedStyle& old_style, std::vector<const Node*>& repaint) {
     const ComputedStyle& st = _styles.find(n)->second;
+    if (!same_transform(old_style, st)) {
+        if (!show_effects(n, old_style, st)) return false;
+        ComputedStyle rest = old_style;
+        copy_effects(rest, st);
+        return show_animated_style(n, rest, repaint);
+    }
     if (can_keep_layout(n, old_style, st, repaint)) return true;
     auto* box = const_cast<LayoutBox*>(_layout->find_box(n));
     const bool marker = st.display == Display::ListItem && st.list_style != ListStyle::None;

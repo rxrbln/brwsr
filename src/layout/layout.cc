@@ -15,6 +15,7 @@
 #include <deque>
 #ifndef BRWSR_KRNL
 #include <mutex>
+#include <unordered_set>
 #endif
 
 namespace brwsr {
@@ -676,7 +677,7 @@ struct LayoutCtx {
         box.mar_l = st.margin.left.is_auto() ? 0.0f : len(st.margin.left, containing_w, st.font_size);
     }
 
-    void offset_tree(LayoutBox& box, float dx, float dy) const {
+    static void offset_tree(LayoutBox& box, float dx, float dy) {
         if (dx == 0.0f && dy == 0.0f) return;
         box.border_box.x += dx;
         box.border_box.y += dy;
@@ -5765,6 +5766,8 @@ struct LayoutCtx {
                                         box.border_box.w, box.border_box.h, m) &&
             ComputedStyle::is_pure_translation(m)) {
             offset_tree(box, m[4], m[5]);
+            box.moved_x = m[4];
+            box.moved_y = m[5];
         }
         for (auto& ch : box.children) apply_transforms(*ch);
     }
@@ -6303,6 +6306,76 @@ void LayoutBox::attach_fill_images(const ImageCache& images) {
     attach(style.mask, mask_images);
 }
 
+namespace {
+
+// visual_bounds and the reach of a box from its own and those of its children
+void update_bounds(LayoutBox& b) {
+    constexpr float kNone = std::numeric_limits<float>::lowest();
+    const bool root = !b.parent;
+    const bool counts = !b.style.visually_hidden && (root || b.style.position != Position::Fixed);
+    const bool root_or_body = root || (b.node && b.node->is_element() && (b.node->tag == "html" || b.node->tag == "body"));
+    const bool clips_y = !root_or_body && (b.style.overflow_y != Overflow::Visible || b.style.overflow != Overflow::Visible);
+    b.reach_r = b.reach_b = kNone;
+    auto reach = [&](float r, float bottom) {
+        b.reach_r = std::max(b.reach_r, r);
+        b.reach_b = std::max(b.reach_b, bottom);
+    };
+    float x0 = b.border_box.x, y0 = b.border_box.y;
+    float x1 = x0 + b.border_box.w, y1 = y0 + b.border_box.h;
+    if (counts && b.border_box.w > 0.0f && b.border_box.h > 0.0f) reach(x1, y1);
+    auto include = [&](float l, float t, float r, float bottom) {
+        x0 = std::min(x0, l);
+        y0 = std::min(y0, t);
+        x1 = std::max(x1, r);
+        y1 = std::max(y1, bottom);
+    };
+    for (const InlineRun& run : b.inline_runs) {
+        const Rect& r = run.rect;
+        include(r.x, r.y, r.x + r.w, r.y + r.h);
+        if (counts && run.visible) reach(r.x + r.w, r.y + r.h);
+    }
+    for (const auto& ch : b.children) {
+        const Rect& v = ch->visual_bounds;
+        // Conservative bounds when the child has a transform
+        const float more_w = ch->style.has_any_transform() ? v.w : 0.0f, more_h = ch->style.has_any_transform() ? v.h : 0.0f;
+        include(v.x - more_w, v.y - more_h, v.x + v.w + more_w, v.y + v.h + more_h);
+        if (counts && !clips_y) reach(ch->reach_r, ch->reach_b);
+    }
+    b.visual_bounds = {x0, y0, std::max(0.0f, x1 - x0), std::max(0.0f, y1 - y0)};
+    if (root) {
+        b.scroll_w = std::max(b.border_box.w, b.reach_r - b.border_box.x);
+        b.scroll_h = std::max(b.border_box.h, b.reach_b - b.border_box.y);
+    }
+}
+
+void shift_bounds(LayoutBox& b, float dx, float dy) {
+    b.visual_bounds.x += dx;
+    b.visual_bounds.y += dy;
+    b.reach_r += dx;
+    b.reach_b += dy;
+    b.sticky_min_y += dy;
+    b.sticky_max_y += dy;
+    for (auto& ch : b.children) shift_bounds(*ch, dx, dy);
+}
+
+} // namespace
+
+void move_boxes(const std::vector<BoxMove>& moves) {
+    std::vector<std::pair<size_t, LayoutBox*>> around; // with the depth
+    std::unordered_set<const LayoutBox*> seen;
+    for (const BoxMove& m : moves) {
+        LayoutCtx::offset_tree(*m.box, m.dx, m.dy);
+        shift_bounds(*m.box, m.dx, m.dy);
+        m.box->moved_x += m.dx;
+        m.box->moved_y += m.dy;
+        size_t depth = 0;
+        for (const LayoutBox* p = m.box->parent; p; p = p->parent) ++depth;
+        for (LayoutBox* p = m.box; p && seen.insert(p).second; p = p->parent) around.emplace_back(depth--, p);
+    }
+    std::sort(around.begin(), around.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+    for (const auto& [depth, box] : around) update_bounds(*box);
+}
+
 std::unique_ptr<LayoutBox> compute_layout(const Document& doc,
                                           const StyleMap& styles,
                                           FontEngine& fonts,
@@ -6365,10 +6438,7 @@ std::unique_ptr<LayoutBox> compute_layout(const Document& doc,
             if (pos && !b->style.z_index_auto) return (b->style.z_index < 0) ? -1 : 2;
             return pos ? 1 : 0;
         };
-        float doc_max_r = root_box->border_box.x + root_box->border_box.w;
-        float doc_max_b = root_box->border_box.y + root_box->border_box.h;
-
-        std::function<void(LayoutBox&, bool, bool)> finalize_box = [&](LayoutBox& b, bool collect_ext, bool is_doc_root) {
+        std::function<void(LayoutBox&)> finalize_box = [&](LayoutBox& b) {
             if (b.node && bidx.find(b.node) == bidx.end()) bidx.emplace(b.node, &b);
             b.attach_fill_images(images);
             if (b.node && b.node->is_element() && b.node->tag == "svg" && !b.image &&
@@ -6402,30 +6472,6 @@ std::unique_ptr<LayoutBox> compute_layout(const Document& doc,
                     }
                 }
             }
-            const bool ext_active = collect_ext && !b.style.visually_hidden &&
-                                    (is_doc_root || b.style.position != Position::Fixed);
-            if (ext_active && b.border_box.w > 0.0f && b.border_box.h > 0.0f) {
-                doc_max_r = std::max(doc_max_r, b.border_box.x + b.border_box.w);
-                doc_max_b = std::max(doc_max_b, b.border_box.y + b.border_box.h);
-            }
-            float x0 = b.border_box.x, y0 = b.border_box.y;
-            float x1 = b.border_box.x + b.border_box.w, y1 = b.border_box.y + b.border_box.h;
-            for (const auto& r : b.inline_runs) {
-                x0 = std::min(x0, r.rect.x);
-                y0 = std::min(y0, r.rect.y);
-                x1 = std::max(x1, r.rect.x + r.rect.w);
-                y1 = std::max(y1, r.rect.y + r.rect.h);
-                if (ext_active && r.visible) {
-                    doc_max_r = std::max(doc_max_r, r.rect.x + r.rect.w);
-                    doc_max_b = std::max(doc_max_b, r.rect.y + r.rect.h);
-                }
-            }
-            const bool is_root_or_body = is_doc_root || (b.node && b.node->is_element() &&
-                                                         (b.node->tag == "html" || b.node->tag == "body"));
-            const bool clips_y = !is_root_or_body &&
-                                 (b.style.overflow_y != Overflow::Visible || b.style.overflow != Overflow::Visible);
-            const bool child_collect_ext = ext_active && !clips_y;
-
             bool need_sort = false;
             const bool pfg = (b.style.display == Display::Flex || b.style.display == Display::InlineFlex ||
                               b.style.display == Display::Grid || b.style.display == Display::InlineGrid);
@@ -6433,19 +6479,8 @@ std::unique_ptr<LayoutBox> compute_layout(const Document& doc,
             uint32_t prev_dom = 0;
             for (size_t i = 0; i < b.children.size(); ++i) {
                 LayoutBox& ch = *b.children[i];
-                finalize_box(ch, child_collect_ext, false);
-                if (ch.style.has_any_transform()) {
-                    // Conservative bounds when child has local 2D transform
-                    x0 = std::min(x0, ch.visual_bounds.x - ch.visual_bounds.w);
-                    y0 = std::min(y0, ch.visual_bounds.y - ch.visual_bounds.h);
-                    x1 = std::max(x1, ch.visual_bounds.x + ch.visual_bounds.w * 2.0f);
-                    y1 = std::max(y1, ch.visual_bounds.y + ch.visual_bounds.h * 2.0f);
-                } else {
-                    x0 = std::min(x0, ch.visual_bounds.x);
-                    y0 = std::min(y0, ch.visual_bounds.y);
-                    x1 = std::max(x1, ch.visual_bounds.x + ch.visual_bounds.w);
-                    y1 = std::max(y1, ch.visual_bounds.y + ch.visual_bounds.h);
-                }
+                ch.parent = &b;
+                finalize_box(ch);
                 if (b.children.size() > 1 && !need_sort) {
                     int r = layer_rank(&ch);
                     int z = (r == 2 || r == -1) ? ch.style.z_index : 0;
@@ -6487,12 +6522,10 @@ std::unique_ptr<LayoutBox> compute_layout(const Document& doc,
                 });
                 b.hit_order = std::move(ho);
             }
-            b.visual_bounds = {x0, y0, std::max(0.0f, x1 - x0), std::max(0.0f, y1 - y0)};
+            update_bounds(b);
         };
-        finalize_box(*root_box, true, true);
+        finalize_box(*root_box);
         root_box->truncated = ctx.truncated;
-        root_box->scroll_w = std::max(root_box->border_box.w, doc_max_r - root_box->border_box.x);
-        root_box->scroll_h = std::max(root_box->border_box.h, doc_max_b - root_box->border_box.y);
     }
     return root_box;
 }

@@ -116,10 +116,46 @@ void test_effects_keep_layout() {
     const_cast<Document*>(p.b.document())->dirty_layout = true;
     p.b.update();
     CHECK(kept == picture());
-    // Layout places what is only moved
     p.eval("s.style.animation = 'slide 1s linear'");
     p.run(0.5);
     CHECK(near(static_cast<float>(std::atof(p.eval("s.getBoundingClientRect().left").c_str())), 28.0f + 40.0f, 2.0f));
+}
+
+// What is only moved keeps the layout too: rectangles, hits, observers and the size of the page are those of a new one
+void test_moves_keep_layout() {
+    Animated p("<style>body { margin: 0; height: 1000px } div { width: 40px; height: 20px } @keyframes slide { from { transform: translate(0) } to { transform: translate(80px, 6400px) } }"
+               "@keyframes drop { from { translate: 0 0; opacity: .5 } to { translate: 0 400%; opacity: 1 } } @keyframes grow { from { transform: translateX(16px) scale(2) } to { transform: translateX(16px) scale(1) } }"
+               "#a { animation: slide 1s steps(8) both } #b { animation: drop 1s steps(8) both; background: #0f0 } #c { animation: grow .25s steps(2) both; background: #f00 }"
+               "#e { translate: 0 0; background: #00f; transition: translate .4s steps(4), background-color .4s steps(4) } #e.o { translate: 160px 0; background: #ff0 } #w { width: 300px; height: 40px; overflow: hidden }</style>"
+               "<div id=a>a<div id=b>b<i id=f style='position: absolute; left: 200px'>f</i></div></div><div id=c>c</div><div id=w><div id=e>e</div></div>");
+    p.eval("var seen = []; new IntersectionObserver(l => l.forEach(x => seen.push(x.isIntersecting))).observe(b)");
+    const std::string places = "[a, b, c, e, f].map(x => { const r = x.getBoundingClientRect(); return [r.left, r.top, r.width, r.height].map(Math.round) }).join(' ')"
+                               " + ' ' + document.elementFromPoint(e.getBoundingClientRect().left + 5, e.getBoundingClientRect().top + 5).id";
+    p.run(0.02);
+    p.eval("e.className = 'o'");
+    p.run(0.02);
+    const LayoutBox* layout = p.b.layout_root();
+    std::string last = p.eval(places);
+    for (int i = 0; i < 4; ++i) {
+        p.run(0.13);
+        CHECK(p.b.layout_root() == layout);
+        const std::string kept = p.eval(places);
+        const float height = layout->scroll_h, bottom = layout->visual_bounds.h;
+        CHECK(kept != last && height > 800.0f);
+        last = kept;
+        p.b.render_software();
+        const auto& sw = p.b.software_renderer();
+        const size_t bytes = static_cast<size_t>(sw.width()) * sw.height() * 4u;
+        const std::vector<uint8_t> picture(sw.pixels(), sw.pixels() + bytes);
+        const_cast<Document*>(p.b.document())->dirty_layout = true;
+        p.b.update();
+        layout = p.b.layout_root();
+        CHECK(p.expect(p.eval(places), kept) && layout->scroll_h == height && layout->visual_bounds.h == bottom);
+        p.b.render_software();
+        CHECK(std::equal(picture.begin(), picture.end(), sw.pixels()));
+    }
+    p.run(0.7);
+    CHECK(p.b.layout_root() == layout && p.expect(p.eval("seen.join()"), "true,false") && near(layout->scroll_h, 6520.0f, 10.0f));
 }
 
 // Heights and other sizes change over time, and menus wait for the end
@@ -172,6 +208,7 @@ void run_animation_tests() {
     test_animation_start_times();
     test_animation_properties();
     test_effects_keep_layout();
+    test_moves_keep_layout();
     test_size_transitions();
     test_inherited_effects();
     test_loader_goes_away();

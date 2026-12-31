@@ -73,6 +73,10 @@ struct LayoutBox {
     bool has_caret = false;
     Rect caret_rect;
 
+    LayoutBox* parent = nullptr;
+    float moved_x = 0.0f, moved_y = 0.0f; // by a transform that only translates; part of all positions
+    float reach_r = 0.0f, reach_b = 0.0f; // right and bottom end of what this subtree adds to the page
+
     // Precomputed bottom-up hit-test acceleration & root O(1) Node->LayoutBox index
     Rect visual_bounds;
     bool children_need_sort = false;
@@ -87,6 +91,14 @@ struct LayoutBox {
     void attach_fill_images(const ImageCache& images);
     bool node_rect(const Node* target, Rect& out) const; // border box, also of inline elements
 };
+
+struct BoxMove {
+    LayoutBox* box = nullptr;
+    float dx = 0.0f, dy = 0.0f;
+};
+
+// Moves boxes of a finished layout with all that is in them
+void move_boxes(const std::vector<BoxMove>& moves);
 
 void clear_svg_raster_cache();
 

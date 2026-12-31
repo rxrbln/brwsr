@@ -187,19 +187,34 @@ void Browser::note_animation_progress(const Node* n, size_t part_index, const An
     r.told_iteration = m.iteration;
 }
 
-// Shows new opacity and transforms without layout, which places boxes that are only translated.
+// Shows new opacity and transforms without layout. Boxes that are only translated are moved by move_animated_boxes().
 bool Browser::show_effects(const Node* n, const ComputedStyle& old, const ComputedStyle& st) {
     LayoutBox* box = const_cast<LayoutBox*>(_layout->find_box(n));
     if (!box || box->inline_fragment || !same_transform(box->style, old)) return false;
     if (!same_transform(old, st)) {
         const Rect& r = box->border_box;
-        for (const ComputedStyle* s : std::initializer_list<const ComputedStyle*>{&box->style, &st}) {
-            float m[6];
-            if (!s->compute_transform_matrix(r.x, r.y, r.w, r.h, m) || ComputedStyle::is_pure_translation(m)) return false;
+        float to[6];
+        if (!box->style.has_any_transform() || !st.has_any_transform()) return false; // it contains fixed boxes, or not
+        st.compute_transform_matrix(r.x, r.y, r.w, r.h, to);
+        const bool moves = ComputedStyle::is_pure_translation(to);
+        // Steps of 1/64 px, which floats add without an error that grows from frame to frame
+        const float dx = std::round(((moves ? to[4] : 0.0f) - box->moved_x) * 64.0f) / 64.0f;
+        const float dy = std::round(((moves ? to[5] : 0.0f) - box->moved_y) * 64.0f) / 64.0f;
+        if (dx != 0.0f || dy != 0.0f) {
+            if (box->is_sticky) return false;
+            _box_moves.push_back({box, dx, dy});
         }
     }
     copy_effects(box->style, st);
     return true;
+}
+
+void Browser::move_animated_boxes() {
+    if (_box_moves.empty()) return;
+    move_boxes(_box_moves);
+    _content_w = std::max(_layout->border_box.w, _layout->scroll_w);
+    _content_h = std::max(_layout->border_box.h, _layout->scroll_h);
+    _layout_notified = false; // observers and regions that scroll go by the new places
 }
 
 bool Browser::tick_css_animations(float dt_sec) {
@@ -258,6 +273,8 @@ bool Browser::tick_css_animations(float dt_sec) {
     _has_active_animations = running;
     if (any_changed) {
         if (!keep_layout || !repaint_in_place(repaint) || !recolor_boxes(recolored)) _doc->dirty_layout = true;
+        else move_animated_boxes();
+        _box_moves.clear();
         _doc->dirty_paint = true;
     }
     return any_changed;
@@ -435,6 +452,8 @@ bool Browser::tick_css_transitions() {
     }
     if (any_changed) {
         if (!keep_layout || !repaint_in_place(repaint) || !recolor_boxes(recolored)) _doc->dirty_layout = true;
+        else move_animated_boxes();
+        _box_moves.clear();
         _doc->dirty_paint = true;
     }
     return any_changed;
