@@ -296,6 +296,8 @@ void test_parts_of_a_page() {
     sheet(__LINE__, {{"/c", {css, "@charset 'utf-8';" + rule}}}, "Пр"); // only double quotes count
     sheet(__LINE__, {{"/c", {css, "\xEF\xBB\xBF" + rule8}}}, "Пр");
     sheet(__LINE__, {{"/c", {css, "@import '/d';"}}, {"/d", {css, rule}}}, "Пр");
+    for (const std::string escape : {"\\D800 ", "\\0 ", "\\110000"}) // no characters
+        check_page(__LINE__, {{"/p", {"text/html; charset=utf-8", "<style>#a" + escape + "{ color: rgb(1, 2, 3) }</style><p id='a\uFFFD'>"}}}, "getComputedStyle(document.querySelector('p')).color", "rgb(1, 2, 3)");
     sheet(__LINE__, {{"/c", {css, "@charset \"utf-8\"; @import '/d';"}}, {"/d", {css, rule8}}}, "Пр");
 }
 

@@ -522,7 +522,7 @@ std::string unescape_css_string(std::string_view s) {
                     ++digits;
                 }
                 if (i < n && is_ascii_space(s[i])) ++i;
-                if (cp > 0 && cp <= 0x10FFFFu) append_utf8(out, cp);
+                append_utf8(out, cp == 0 || cp > 0x10FFFFu || (cp >= 0xD800u && cp <= 0xDFFFu) ? 0xFFFDu : cp);
             } else {
                 out.push_back(s[i++]);
             }

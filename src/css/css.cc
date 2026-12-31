@@ -329,7 +329,7 @@ std::string read_css_ident(std::string_view s, size_t& pos) {
                     ++digits;
                 }
                 if (pos < n && is_ascii_space(s[pos])) ++pos;
-                if (cp > 0 && cp <= 0x10FFFFu) append_utf8(out, cp);
+                append_utf8(out, cp == 0 || cp > 0x10FFFFu || (cp >= 0xD800u && cp <= 0xDFFFu) ? 0xFFFDu : cp);
             } else {
                 out.push_back(s[pos++]);
             }
