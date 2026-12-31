@@ -61,6 +61,30 @@ struct Styled {
     }
 };
 
+// CSS Cascade 5 7.3: `all`, revert and revert-layer; numbers of the reference engine
+void test_all_keyword() {
+    Browser b(800, 600, true);
+    b.load_html(R"_(<!doctype html><style>#w{color:#723ff5;font-size:20px} .a{color:red;background:lime;padding:5px;display:flex;font-size:30px;border:1px solid;font-weight:700;--v:1}
+        #b,#c,#d{all:unset} #b{color:blue!important} #c{color:green} b.r{font-weight:100;display:block;font-weight:revert;display:revert}
+        .z{all:unset;display:revert} @layer x{.l{color:red;width:5px}} @layer y{.l{color:blue;color:revert-layer}} #p{padding:3px 20px;margin:1px 2px 3px 4px;border:2px solid red}</style>
+        <div id=w><button class=a id=a>x</button><button class=a id=b>x</button><button class=a id=c>x</button><button class=a id=d>x</button><i class=a id=e style="all:initial">x</i>
+        <i class=a id=f style="all:revert">x</i><i class=a id=g style="all:inherit;padding:2px">x</i><b class=r id=h>x</b><p class=l id=i>x</p><p class="a z" id=j>x</p></div><div id=p>x</div>)_", Url::parse("https://all.test/"));
+    b.update();
+    std::string out, err;
+    CHECK(b.js_engine().eval(R"_([...'abcdefghij'].map(i=>{const c=getComputedStyle(document.getElementById(i));
+        return [c.color,c.backgroundColor,c.paddingLeft,c.display,c.fontSize,c.borderTopWidth,c.fontWeight,c.fontStyle,c.getPropertyValue('--v')].join('|')}).join('\n'))_", &out, &err));
+    const std::string_view want = "rgb(255, 0, 0)|rgb(0, 255, 0)|5px|flex|30px|1px|700|normal|1\n"
+                                  "rgb(0, 0, 255)|rgba(0, 0, 0, 0)|0px|inline|20px|0px|400|normal|1\nrgb(0, 128, 0)|rgba(0, 0, 0, 0)|0px|inline|20px|0px|400|normal|1\n"
+                                  "rgb(114, 63, 245)|rgba(0, 0, 0, 0)|0px|inline|20px|0px|400|normal|1\nrgb(0, 0, 0)|rgba(0, 0, 0, 0)|0px|inline|16px|0px|400|normal|1\n"
+                                  "rgb(114, 63, 245)|rgba(0, 0, 0, 0)|0px|inline|20px|0px|400|italic|1\nrgb(114, 63, 245)|rgba(0, 0, 0, 0)|2px|block|20px|0px|400|normal|1\n"
+                                  "rgb(114, 63, 245)|rgba(0, 0, 0, 0)|0px|inline|20px|0px|700|normal|\nrgb(255, 0, 0)|rgba(0, 0, 0, 0)|0px|block|20px|0px|400|normal|\n"
+                                  "rgb(114, 63, 245)|rgba(0, 0, 0, 0)|0px|block|20px|0px|400|normal|1";
+    CHECK(out == want);
+    if (out != want) std::fprintf(stderr, "%s\n", out.c_str());
+    CHECK(b.js_engine().eval("(c=>[c.padding,c.margin,c.border,c.borderTop,c.borderColor,c.inset,c.flexFlow,c.placeSelf].join('|'))(getComputedStyle(document.getElementById('p')))", &out, &err));
+    CHECK(out == "3px 20px|1px 2px 3px 4px|2px solid rgb(255, 0, 0)|2px solid rgb(255, 0, 0)|rgb(255, 0, 0)|auto|row nowrap|auto");
+}
+
 // CSS Generated Content: escapes, attributes and quotes; escapes of symbols are what icon fonts need
 void test_generated_text() {
     Browser b(800, 600, true);
@@ -2867,6 +2891,7 @@ void test_math_functions() {
 
 void run_css_tests() {
     test_math_functions();
+    test_all_keyword();
     test_generated_text();
     test_an_plus_b_range();
     test_condition_grammar();

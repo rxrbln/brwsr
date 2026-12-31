@@ -2179,7 +2179,7 @@ bool known_keyword(PropId pid, std::string_view val) {
 void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std::string_view raw_val,
                 float parent_font, float root_font, float vw, float vh, std::string* out_content_expr = nullptr,
                 ExpansionBudget* budget = nullptr) {
-    if (pid == PropId::Unknown || pid == PropId::SvgStyle || pid == PropId::Custom) return;
+    if (pid == PropId::Unknown || pid == PropId::SvgStyle || pid == PropId::Custom || pid == PropId::All) return;
 
     std::string resolved_buf;
     std::string_view val = trim_view(raw_val);
@@ -4215,6 +4215,7 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
         break;
     }
     case PropId::Unknown:
+    case PropId::All:
     case PropId::Custom:
     case PropId::SvgStyle:
         break;
@@ -4231,6 +4232,43 @@ struct MatchedDecl {
     uint32_t order;
     uint32_t decl_idx;   // monotonic insertion index for allocation-free std::sort tiebreaking
 };
+
+// CSS Cascade 5 7.3: takes out what `all`, `revert` and `revert-layer` undo. `decls` is in cascade order.
+// Returns the keyword of the last `all` that leaves nothing of the origins before it, or nothing
+std::string_view undo_reverted(std::vector<MatchedDecl>& decls) {
+    std::string_view reset;
+    std::vector<const MatchedDecl*> undone_by; // none: no such keyword so far
+    for (size_t k = 0; k < decls.size(); ++k) {
+        const MatchedDecl& by = decls[k];
+        const std::string_view v = trim_view(by.decl->value);
+        const bool all = by.decl->prop_id == PropId::All;
+        const bool layer = ascii_ieq(v, "revert-layer"), origin = ascii_ieq(v, "revert");
+        if (!all && !layer && !origin) continue;
+        const bool wide = ascii_ieq(v, "unset") || ascii_ieq(v, "initial") || ascii_ieq(v, "inherit");
+        if (all && !wide && !layer && !origin) continue;
+        if (undone_by.empty()) undone_by.resize(decls.size());
+        const uint8_t from = std::min<uint8_t>(by.origin, 1); // styles of the element are of the author
+        undone_by[k] = &by;
+        for (size_t i = 0; i < k; ++i) {
+            const MatchedDecl& m = decls[i];
+            if (all ? m.decl->prop_id == PropId::Custom || m.decl->prop_id == PropId::Direction || m.decl->prop_id == PropId::All
+                    : m.decl->prop_id != by.decl->prop_id || m.decl->property != by.decl->property) continue;
+            const bool same_layer = m.origin == by.origin && m.layer_rank == by.layer_rank;
+            if (wide || (origin && (by.origin == 0 || m.origin >= from)) || (layer && same_layer)) {
+                undone_by[i] = &by;
+            } else if (const MatchedDecl* was = undone_by[i]; was && was->decl != m.decl && (origin || (was->origin == by.origin && was->layer_rank == by.layer_rank))) {
+                undone_by[i] = nullptr; // what hid it is gone, too
+            }
+        }
+        if (all && (wide || origin)) reset = v;
+    }
+    if (undone_by.empty()) return reset;
+    size_t n = 0;
+    for (size_t i = 0; i < decls.size(); ++i)
+        if (!undone_by[i]) decls[n++] = decls[i];
+    decls.resize(n);
+    return reset;
+}
 
 // Computes the custom properties of one element from its declarations in cascade order (CSS Variables L1 §2.2-2.3).
 // Values are stored with every var() substituted, so descendants inherit what the declaring element saw.
@@ -5012,6 +5050,23 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
             });
         };
         sort_decls(matched);
+        // Starts over for all: initial and all: inherit; unset is what a style begins with
+        auto start_over = [](ComputedStyle& s, const ComputedStyle* par, std::string_view all) {
+            const bool inherit = ascii_ieq(all, "inherit") && par;
+            if (!inherit && !ascii_ieq(all, "initial")) return;
+            auto custom = std::move(s.custom_props);
+            const auto direction = s.direction;
+            s = inherit ? *par : ComputedStyle{};
+            if (!inherit) s.min_width = s.min_height = Length::auto_len();
+            s.custom_props = std::move(custom);
+            s.direction = direction;
+            s.before_style = s.after_style = nullptr;
+            s.has_content = false;
+            s.content.clear();
+        };
+        const std::string_view all_reset = undo_reverted(matched);
+        start_over(st, parent, all_reset);
+        const bool hints = all_reset.empty();
 
         float pfont = parent ? parent->font_size : 16.0f;
         resolve_custom_props(st, parent, matched, reg_props, root_font, vw, vh, budget);
@@ -5079,7 +5134,7 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
             }
             return false;
         };
-        if (node->tag == "font") {
+        if (node->tag == "font" && hints) {
             if (node->has_attr("size")) {
                 static constexpr float kFontSizes[7] = {10.0f, 13.0f, 16.0f, 18.0f, 24.0f, 32.0f, 48.0f};
                 std::string_view sv = trim_view(node->attr("size"));
@@ -5094,7 +5149,7 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
                 Color c;
                 if (parse_html_color_hint(node->attr("color"), c)) st.color = c;
             }
-        } else if (node->tag == "body" && node->has_attr("text")) {
+        } else if (node->tag == "body" && hints && node->has_attr("text")) {
             Color c;
             if (parse_html_color_hint(node->attr("text"), c)) st.color = c;
         }
@@ -5117,7 +5172,7 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
         }
 
         // Pass 2b: HTML5 §15 Rendering — Presentational Hints (specificity 0, start of author origin)
-        {
+        if (hints) {
             const std::string& tag = node->tag;
             auto parse_html_dim = [&](std::string_view raw, Length& out) {
                 raw = trim_view(raw);
@@ -5301,6 +5356,7 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
             auto build_pseudo = [&](std::vector<MatchedDecl>& pdecls) -> std::shared_ptr<ComputedStyle> {
                 if (pdecls.empty()) return nullptr;
                 sort_decls(pdecls);
+                const std::string_view pseudo_reset = undo_reverted(pdecls);
                 auto ps = std::make_shared<ComputedStyle>();
                 ps->min_width = Length::auto_len();
                 ps->min_height = Length::auto_len();
@@ -5320,6 +5376,7 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
                 ps->writing_mode = st.writing_mode;
                 ps->visible = st.visible;
                 ps->custom_props = inherit_custom_props(&st, root_custom_props);
+                start_over(*ps, &st, pseudo_reset);
                 resolve_custom_props(*ps, &st, pdecls, reg_props, root_font, vw, vh, budget);
                 float own_font = st.font_size;
                 select_mono(*ps, pdecls, own_font);

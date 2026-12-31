@@ -9750,11 +9750,37 @@ R"JS(
   function _camelToKebab(k) {
     return String(k).replace(/^webkit(?=[A-Z])/, '-webkit').replace(/[A-Z]/g, m => '-' + m.toLowerCase());
   }
+  // CSSOM 6.7.2: shorthands are made of their parts; sides are left out when they repeat
+  const _cssSides = ['top', 'right', 'bottom', 'left'];
+  const _cssShorthands = {
+    'padding': _cssSides.map(s => 'padding-' + s), 'margin': _cssSides.map(s => 'margin-' + s), 'inset': _cssSides,
+    'border-width': _cssSides.map(s => 'border-' + s + '-width'), 'border-style': _cssSides.map(s => 'border-' + s + '-style'),
+    'border-color': _cssSides.map(s => 'border-' + s + '-color'),
+    'outline': ['outline-color', 'outline-style', 'outline-width'], 'flex-flow': ['flex-direction', 'flex-wrap'],
+    'list-style': ['list-style-position', 'list-style-image', 'list-style-type'], 'columns': ['column-width', 'column-count'],
+    'place-content': ['align-content', 'justify-content'], 'place-items': ['align-items', 'justify-items'], 'place-self': ['align-self', 'justify-self']
+  };
+  for (const s of _cssSides) _cssShorthands['border-' + s] = ['width', 'style', 'color'].map(p => 'border-' + s + '-' + p);
+  function _readCssShorthand(el, ps, k) {
+    if (k === 'border') {
+      const v = _cssSides.map(s => _readCssShorthand(el, ps, 'border-' + s));
+      return v.every(x => x === v[0]) ? v[0] : '';
+    }
+    const parts = _cssShorthands[k].map(p => _readComputedStyleProp(el, ps, p));
+    if (parts.includes('')) return '';
+    if (parts.length === 4) {
+      if (parts[3] === parts[1]) parts.pop();
+      if (parts.length === 3 && parts[2] === parts[0]) parts.pop();
+      if (parts.length === 2 && parts[1] === parts[0]) parts.pop();
+    } else if (k.startsWith('place-') && parts[0] === parts[1]) parts.pop();
+    return parts.join(' ');
+  }
   function _readComputedStyleProp(el, ps, rawName) {
     const name = String(rawName || '');
     let k = name.startsWith('--') ? name : _camelToKebab(name);
     if (k === 'css-float') k = 'float';
     if (k.startsWith('webkit-')) k = '-' + k;
+    if (k === 'border' || Object.prototype.hasOwnProperty.call(_cssShorthands, k)) return _readCssShorthand(el, ps, k);
     let cv = '';
     if (el && typeof _H.__brwsr_computed_style === 'function') {
       const rawCv = _H.__brwsr_computed_style(el, k, ps);

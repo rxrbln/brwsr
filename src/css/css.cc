@@ -2633,6 +2633,7 @@ PropId lookup_prop_id(std::string_view p) {
         return PropId::Unknown;
     case 'a':
         if (p == "align-items") return PropId::AlignItems;
+        if (p == "all") return PropId::All;
         if (p == "appearance") return PropId::Appearance;
         if (p == "align-self") return PropId::AlignSelf;
         if (p == "align-content") return PropId::AlignContent;

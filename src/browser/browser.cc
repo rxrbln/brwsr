@@ -2009,14 +2009,14 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
             }
             return true;
         }
-        if (prop == "align-items") {
-            switch (st.align_items) {
+        if (prop == "align-items" || prop == "align-self" || prop == "justify-items" || prop == "justify-self") {
+            switch (prop == "align-self" ? st.align_self : prop == "justify-items" ? st.justify_items : prop == "justify-self" ? st.justify_self : st.align_items) {
             case AlignItems::Stretch:   out = "stretch"; break;
             case AlignItems::FlexStart: out = "flex-start"; break;
             case AlignItems::FlexEnd:   out = "flex-end"; break;
             case AlignItems::Center:    out = "center"; break;
             case AlignItems::Baseline:  out = "baseline"; break;
-            case AlignItems::Auto:      out = "normal"; break;
+            case AlignItems::Auto:      out = prop.ends_with("-self") ? "auto" : "normal"; break;
             }
             return true;
         }

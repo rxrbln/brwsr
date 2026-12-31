@@ -46,6 +46,7 @@ enum class PropId : uint16_t {
     Unknown = 0,
     Custom,
     SvgStyle,
+    All,
     Display,
     Position,
     Float,
