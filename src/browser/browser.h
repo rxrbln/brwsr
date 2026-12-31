@@ -803,6 +803,7 @@ private:
     bool _fonts_synced = false;
     bool _layout_notified = false;
     StyleMap _styles;
+    StyleMap _hidden_styles; // below display: none, for scripts that ask; until styles change
     StyleRuleCache _style_rule_cache;
     ImageCache _images;
     struct CachedImageEntry {

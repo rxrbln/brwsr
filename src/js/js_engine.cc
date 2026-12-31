@@ -9877,7 +9877,7 @@ R"JS(
     'margin': '0px', 'margin-top': '0px', 'margin-right': '0px', 'margin-bottom': '0px', 'margin-left': '0px',
     'border-top-width': '0px', 'border-right-width': '0px', 'border-bottom-width': '0px', 'border-left-width': '0px',
     'top': 'auto', 'right': 'auto', 'bottom': 'auto', 'left': 'auto',
-    'display': 'block', 'position': 'static', 'visibility': 'visible', 'opacity': '1',
+    'position': 'static', 'visibility': 'visible', 'opacity': '1',
     'background-color': 'rgba(0, 0, 0, 0)', 'color': 'rgb(0, 0, 0)',
     'font-size': '16px', 'line-height': 'normal', 'transform': 'none', 'z-index': 'auto',
     'overflow': 'visible', 'overflow-x': 'visible', 'overflow-y': 'visible', 'box-sizing': 'content-box'
@@ -9916,38 +9916,18 @@ R"JS(
     let k = name.startsWith('--') ? name : _camelToKebab(name);
     if (k === 'css-float') k = 'float';
     if (k.startsWith('webkit-')) k = '-' + k;
+    if (!el || !el.isConnected) return ''; // CSSOM View 9: no values outside of the document
     if (k === 'border' || Object.prototype.hasOwnProperty.call(_cssShorthands, k)) return _readCssShorthand(el, ps, k);
     let cv = '';
     if (el && typeof _H.__brwsr_computed_style === 'function') {
       const rawCv = _H.__brwsr_computed_style(el, k, ps);
       if (rawCv !== undefined && rawCv !== null) cv = String(rawCv);
     }
-    // CSSOM §4.2: resolved values for width/height on laid-out elements are used pixel lengths,
-    // never 'auto' or unresolved percentages (required by React-Stockcharts fitWidth, etc.).
-    if (!ps && (k === 'width' || k === 'height') && el &&
-        (cv === '' || cv === 'auto' || cv.endsWith('%'))) {
-      if (typeof _H.__brwsr_layout_rect === 'function') {
-        const r = _H.__brwsr_layout_rect(el);
-        if (r && (r[2] > 0 || r[3] > 0)) return (k === 'width' ? r[2] : r[3]) + 'px';
-        if (k === 'width' && el.isConnected) {
-          for (let p = el.parentElement; p; p = p.parentElement) {
-            const pr = _H.__brwsr_layout_rect(p);
-            if (pr && pr[2] > 0) return pr[2] + 'px';
-          }
-          const dv = el.ownerDocument && el.ownerDocument.defaultView;
-          return ((dv && dv.innerWidth) || G.innerWidth || _vw) + 'px';
-        }
-      }
-    }
     if (cv !== '') return cv;
     if (!ps && el && el.style) {
       const st = el.style;
       const v = st.getPropertyValue ? st.getPropertyValue(k) : st[rawName];
       if (v !== undefined && v !== null && v !== '') return String(v);
-    }
-    if (!ps && (k === 'width' || k === 'height') && el && typeof _H.__brwsr_layout_rect === 'function') {
-      const r = _H.__brwsr_layout_rect(el);
-      if (r) return Math.round(k === 'width' ? r[2] : r[3]) + 'px';
     }
     if (k in _cssInitialDefaults) return _cssInitialDefaults[k];
     return '';

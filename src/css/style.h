@@ -733,6 +733,9 @@ StyleMap compute_styles(const Document& doc, const std::vector<Stylesheet>& auth
 
 // Restyle ONLY `subtree_root` and its descendants in-place inside `styles`,
 // reusing cached RuleIndex and all StyleMap entries outside the dirty subtree.
+// The styles in the subtree of a display:none element around `n`, which are not in `styles`; empty if there is none
+StyleMap compute_hidden_styles(const Document& doc, const Node* n, const std::vector<Stylesheet>& author_sheets, const MediaEnv& env, const StyleMap& styles, StyleRuleCache* cache);
+
 void compute_styles_subtree(const Document& doc, const Node* subtree_root,
                             const std::vector<Stylesheet>& author_sheets,
                             const MediaEnv& env, StyleMap& styles,

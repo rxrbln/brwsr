@@ -5050,6 +5050,7 @@ struct StyleWalker {
     const StyleObserver* before_replace = nullptr;
     bool counters_touched = false; // counters of an element (or its old style) reach past its subtree
     bool sprites = false;          // styles only what <use> may refer to
+    bool hidden_too = false;       // goes on below display: none
     std::deque<ComputedStyle> sprite_styles = {};
 
     // Finds the rules for the parts of each <svg> with ids in a subtree that is not displayed.
@@ -5814,7 +5815,7 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
     }
     it->second = std::move(st);
     const ComputedStyle* self_st = &it->second;
-    if (self_st->display == Display::None) { // nothing below gets a style
+    if (self_st->display == Display::None && !hidden_too) { // nothing below gets a style
         style_sprites(node, root_font, rules);
         return;
     }
@@ -6360,6 +6361,22 @@ std::vector<Node*> collect_restyle_roots(Node* root) {
     }
 }
 
+// The rules for a tree that begins at `root`, in the document or in a shadow tree
+TreeRules rules_at(StyleWalker& walker, const Document& doc, const Node* root, const MediaEnv& env, const TreeRules& of_doc, uint64_t& ancestor_bloom) {
+    const Node* const host = enclosing_shadow_host(root);
+    for (const Node* p = style_parent(root); p; p = style_parent(p)) {
+        ancestor_bloom |= node_bloom_bits(p);
+        if (p == host) break;
+    }
+    walker.counters = {};
+    if (!host) return of_doc;
+    std::vector<const Stylesheet*> scoped{&default_ua_stylesheet(doc.quirks)};
+    collect_shadow_styles(host, walker.shadow_cache, env, scoped, walker.deps);
+    if (scoped.size() > 1) walker.host_sheets[host] = {scoped.begin() + 1, scoped.end()};
+    const ShadowCompiled& sc = get_or_build_shadow_compiled(scoped, walker.shadow_rule_cache);
+    return {&sc.key_sheets, &sc.ranks, &sc.index, host};
+}
+
 // Restyles the given subtrees; false when that takes a restyle of the whole document.
 bool restyle_subtrees(const Document& doc, const std::vector<Node*>& roots, const std::vector<Stylesheet>& author_sheets,
                       const MediaEnv& env, StyleMap& styles, StyleRuleCache* cache, const StyleObserver* before_replace) {
@@ -6394,20 +6411,7 @@ bool restyle_subtrees(const Document& doc, const std::vector<Node*>& roots, cons
         const bool hidden = pit == styles.end() || pit->second.display == Display::None;
 
         uint64_t anc_bloom = 0;
-        const Node* const host = enclosing_shadow_host(root);
-        for (const Node* p = style_parent(root); p; p = style_parent(p)) {
-            anc_bloom |= node_bloom_bits(p);
-            if (p == host) break;
-        }
-        walker.counters = {};
-        TreeRules rules{&all, &compiled->ranks, &compiled->rule_index, nullptr};
-        if (host) {
-            std::vector<const Stylesheet*> scoped{&default_ua_stylesheet(doc.quirks)};
-            collect_shadow_styles(host, walker.shadow_cache, env, scoped, walker.deps);
-            if (scoped.size() > 1) walker.host_sheets[host] = {scoped.begin() + 1, scoped.end()};
-            const ShadowCompiled& sc = get_or_build_shadow_compiled(scoped, walker.shadow_rule_cache);
-            rules = {&sc.key_sheets, &sc.ranks, &sc.index, host};
-        }
+        const TreeRules rules = rules_at(walker, doc, root, env, {&all, &compiled->ranks, &compiled->rule_index, nullptr}, anc_bloom);
         if (hidden) {
             clear_dirty_subtree_flags(root);
             walker.style_sprites(root, root_font, rules);
@@ -6420,6 +6424,31 @@ bool restyle_subtrees(const Document& doc, const std::vector<Node*>& roots, cons
 }
 
 } // namespace
+
+StyleMap compute_hidden_styles(const Document& doc, const Node* n, const std::vector<Stylesheet>& author_sheets, const MediaEnv& env, const StyleMap& styles, StyleRuleCache* cache) {
+    StyleMap out;
+    const Node* root = nullptr;
+    auto known = styles.end();
+    for (const Node* p = n; p && known == styles.end(); p = style_parent(p)) {
+        known = styles.find(p);
+        if (known == styles.end()) root = p;
+    }
+    if (known == styles.end() || !root || known->second.display != Display::None) return out;
+    std::vector<const Stylesheet*> all;
+    build_light_doc_sheets(doc, author_sheets, all);
+    const auto compiled = get_or_build_compiled(all, cache);
+    float root_font = 16.0f;
+    if (const auto it = styles.find(doc.document_element()); it != styles.end()) root_font = it->second.font_size;
+    ScopedMatchMemo match_memo;
+    const std::string target = target_id(doc);
+    StyleWalker walker{compiled->reg_props, compiled->default_root_custom_props, out, env, target,
+                       sync_selector_deps(doc, all, compiled, false), {}, {}, {}, {}, {}, {}, {}};
+    walker.hidden_too = true;
+    uint64_t bloom = 0;
+    const TreeRules rules = rules_at(walker, doc, root, env, {&all, &compiled->ranks, &compiled->rule_index, nullptr}, bloom);
+    walker.run(root, &known->second, root_font, rules, bloom, nullptr);
+    return out;
+}
 
 void compute_styles_subtree(const Document& doc, const Node* subtree_root,
                             const std::vector<Stylesheet>& author_sheets,

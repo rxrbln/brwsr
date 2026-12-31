@@ -1818,6 +1818,7 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
         }
         const ComputedStyle* base_st = nullptr;
         const LayoutBox* box = nullptr;
+        StyleMap hidden; // of a frame
         if (n->owner_doc && n->owner_doc != _doc.get()) {
             flush_iframe_layout_if_dirty(n);
             for (const auto& kv : _iframes) {
@@ -1827,6 +1828,10 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
                         base_st = &iit->second;
                     } else if (box) {
                         base_st = &box->style;
+                    } else {
+                        const MediaEnv env{static_cast<float>(kv.second.width), static_cast<float>(kv.second.height), _dpr, is_touch_device(), kv.first};
+                        hidden = compute_hidden_styles(*n->owner_doc, n, kv.second.sheets, env, kv.second.styles, nullptr);
+                        if (auto it = hidden.find(n); it != hidden.end()) base_st = &it->second;
                     }
                     break;
                 }
@@ -1836,15 +1841,9 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
             if (auto it = _styles.find(n); it != _styles.end()) {
                 base_st = &it->second;
             } else {
-                for (const auto& kv : _iframes) {
-                    if (kv.second.layout) {
-                        if (const LayoutBox* ibox = kv.second.layout->find_box(n)) {
-                            box = ibox;
-                            base_st = &ibox->style;
-                            break;
-                        }
-                    }
-                }
+                if (!_hidden_styles.count(n))
+                    for (auto& [node, style] : compute_hidden_styles(*_doc, n, _author_sheets, media_env(), _styles, &_style_rule_cache)) _hidden_styles[node] = std::move(style);
+                if (auto hit = _hidden_styles.find(n); hit != _hidden_styles.end()) base_st = &hit->second;
             }
         }
         if (!base_st) return false;
@@ -2122,6 +2121,15 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
             default:               out = "none"; break;
             }
             return true;
+        }
+        // CSSOM 9: the used size of a box, and the computed one without a box or in lines
+        if (prop == "width" || prop == "height") {
+            const Length& l = prop == "width" ? st.width : st.height;
+            if (l.unit == Length::Unit::Percent && !box) {
+                out = fmt_num(l.value) + "%";
+                return true;
+            }
+            if (st.display == Display::Inline || st.display == Display::Contents) box = nullptr;
         }
         if (prop == "width") {
             if (box) {
@@ -5528,6 +5536,7 @@ bool Browser::repaint_in_place(const std::vector<const Node*>& nodes) {
 }
 
 void Browser::recompute_styles() {
+    _hidden_styles.clear();
     if (!_doc) return;
     if (_doc->stylesheets_dirty || !_sheets_synced) {
         if (sync_stylesheets()) {

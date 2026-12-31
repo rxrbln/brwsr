@@ -3396,6 +3396,23 @@ void test_clip() {
     CHECK(at(160, 10) == "d" && at(210, 10) != "d" && at(160, 30) != "d" && at(151, 51) != "e" && at(160, 110) != "f" && at(190, 110) == "f");
 }
 
+// CSSOM 9: elements without a box have computed styles, too; those outside of the document have none
+void test_hidden_computed_styles() {
+    Browser b(800, 600, true);
+    b.load_html("<!DOCTYPE html><style>body{margin:0;width:400px}.h{display:none}.h i{color:red;width:50%}.h u{display:flex;width:50px;height:2em}b{width:77px}</style>"
+                "<div class=h id=h><i id=i>x<b id=b>y</b></i><u id=u><s id=s></s></u></div><span id=p>text</span><div id=d></div><div id=g style='width:50%'></div>"
+                "<p id=q style='display:none;width:25%;height:10%'></p>", Url::parse("https://hidden.test/"));
+    b.update();
+    std::string r, e;
+    const char* want = "inline rgb(255, 0, 0) 50%|inline rgb(255, 0, 0) 77px auto|flex 50px 32px|block auto|none|auto auto|auto auto|400px 0px|200px|25% 10%|[  ]|inline rgb(0, 0, 255)";
+    CHECK(b.js_engine().eval("(()=>{const c=(e,...p)=>p.map(k=>getComputedStyle(e)[k]).join(' '), n=document.createElement('div');n.style.color='red';"
+        "const o=[c(i,'display','color','width'),c(b,'display','color','width','height'),c(u,'display','width','height'),c(s,'display','width'),c(document.querySelector('style'),'display'),"
+        "c(h,'width','height'),c(p,'width','height'),c(d,'width','height'),c(g,'width'),c(q,'width','height'),'['+c(n,'color','display','width')+']'];"
+        "i.style.color='blue';o.push(c(b,'display','color'));return o.join('|')})()", &r, &e));
+    CHECK(r == want);
+    if (r != want) std::fprintf(stderr, "  got:  %s %s\n  want: %s\n", r.c_str(), e.c_str(), want);
+}
+
 // CSSOM View 5: the element that is drawn on top, not the last one in the tree
 void test_element_from_point() {
     Browser b(300, 300, true);
@@ -3826,6 +3843,7 @@ void run_css_tests() {
     test_client_rects();
     test_clip();
     test_element_from_point();
+    test_hidden_computed_styles();
     test_static_positions_and_svg();
     test_letter_spacing();
     test_floats_in_inline_elements();
