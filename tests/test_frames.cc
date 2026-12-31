@@ -1125,6 +1125,29 @@ void test_shared_frames_are_collected() {
     CHECK(p.expect(p.eval("[node.textContent, node.ownerDocument.nodeType, node.ownerDocument.getElementById('p') === node, node.parentNode.localName].join()"), "text,9,true,body"));
 }
 
+// A script can restrict a frame through its properties as well as through its attributes
+void test_iframe_properties() {
+    {
+        const std::string inner = quoted("<script>let r; try { r = 'reads ' + parent.secret; } catch (e) { r = e.name; } parent.postMessage(r, '*');</script>");
+        Framed p("<script>var log = [], secret = 'page'; onmessage = e => log.push(e.data + ' ' + (e.origin === 'null'));</script>");
+        p.eval("for (const set of [f => f.sandbox = 'allow-scripts', f => f.sandbox.add('allow-scripts'), f => f.sandbox.value = 'allow-scripts', f => f.setAttribute('sandbox', 'allow-scripts'), f => f.sandbox = ''])"
+               "{ const f = document.createElement('iframe'); set(f); f.srcdoc = " + inner + "; document.body.append(f); } 0");
+        p.settle(10);
+        CHECK(p.expect(p.eval("log.join()"), "SecurityError true,SecurityError true,SecurityError true,SecurityError true"));
+        CHECK(p.browser.js_engine().census().runtimes == 5); // the last one runs no script
+    }
+    Page p("<html><body></body></html>");
+    CHECK(p.expect("{ const f = document.createElement('iframe'), s = f.sandbox, seen = [s.length, s === f.sandbox, s instanceof DOMTokenList, f.hasAttribute('sandbox')];"
+                   "s.add('allow-forms', 'allow-scripts', 'allow-forms'); seen.push(f.getAttribute('sandbox'), s[1], s[2], s.item(0), s.contains('allow-scripts'));"
+                   "seen.push(s.toggle('allow-forms'), s.toggle('allow-popups', true), s.toggle('x', false), s.replace('allow-popups', 'allow-modals'), [...s].join('+'), String(s));"
+                   "s.remove('allow-modals', 'allow-scripts'); seen.push('<' + f.getAttribute('sandbox') + '>', s.supports('Allow-Scripts'), s.supports('no')); seen.join() }",
+                   "0,true,true,false,allow-forms allow-scripts,allow-scripts,,allow-forms,true,false,true,false,true,allow-scripts+allow-modals,allow-scripts allow-modals,<>,true,false"));
+    CHECK(p.expect("{ const s = document.createElement('iframe').sandbox, name = t => { try { s.add(t); return 'none'; } catch (e) { return e.name; } }; [name(''), name('a b'), s.length].join() }", "SyntaxError,InvalidCharacterError,0"));
+    CHECK(p.expect("{ const f = document.createElement('iframe'), before = [f.referrerPolicy, f.loading, f.allowFullscreen]; f.referrerPolicy = 'No-Referrer'; f.loading = 'lazy'; f.allowFullscreen = true;"
+                   "[...before, f.referrerPolicy, f.loading, f.allowFullscreen, f.outerHTML].join() }",
+                   ",eager,false,no-referrer,lazy,true,<iframe referrerpolicy=\"No-Referrer\" loading=\"lazy\" allowfullscreen=\"\"></iframe>"));
+}
+
 // Two collections, as the first one only frees the wrappers of some
 bool collected(Framed& p) {
     const bool first = p.browser.js_engine().runtimes_are_separate();
@@ -1292,6 +1315,7 @@ void run_frame_tests() {
     test_frame_drag();
     test_frame_leaves_nothing();
     test_shared_frames_are_collected();
+    test_iframe_properties();
     test_kept_parts_of_frames();
     test_frame_removal_cases();
     test_frame_lifetime();

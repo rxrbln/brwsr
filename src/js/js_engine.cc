@@ -9107,6 +9107,7 @@ R"JS(
   G.isSecureContext = locationObj.protocol === 'https:';
 )JS"
 #include "frame_windows.js.h"
+#include "iframe_element.js.h"
 R"JS(
   G.scroll = function() {}; G.scrollTo = function() {}; G.scrollBy = function() {};
   G.open = function() { return null; }; G.close = function() {};
