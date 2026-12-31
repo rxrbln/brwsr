@@ -450,6 +450,7 @@ struct FrameWindow {
 // What the runtimes of an engine have in common
 struct EngineState {
     std::deque<std::string> console;
+    uint32_t console_groups = 0; // the open console.group()s
     DomBridge* running = nullptr; // whose scripts run now
     DomBridge* page = nullptr;    // null between the pages
     double task_limit_ms = 60000.0;
@@ -5456,6 +5457,26 @@ constexpr const char* kWebApiPrelude = R"JS(
   _H.__brwsr_active_iframe_own = null;
   const _setDocument = _H.__brwsr_set_document;
   const _bindContext = _H.__brwsr_bind_context;
+  // Console Standard 1.1.10: a table where the data has rows, else a plain log
+  G.console.table = function table(data, columns) {
+    if (data === null || typeof data !== 'object') return G.console.log(...arguments);
+    const rows = [], heads = columns ? Array.from(columns, String) : [];
+    let single = false;
+    const add = (key, v) => {
+      const cells = {}, inner = v !== null && typeof v === 'object';
+      if (inner) for (const k of Object.keys(v)) { if (!columns && !heads.includes(k)) heads.push(k); cells[k] = v[k]; }
+      else single = true;
+      rows.push([String(key), cells, inner, v]);
+    };
+    if (data instanceof Map || data instanceof Set) { let i = 0; for (const v of data) add(i++, v); }
+    else for (const k of Object.keys(data)) add(k, data[k]);
+    const show = (v) => (typeof v === 'object' && v !== null) ? Object.prototype.toString.call(v) : String(v);
+    const lines = [['(index)', ...heads, ...(single ? ['Value'] : [])]];
+    for (const [key, cells, inner, v] of rows)
+      lines.push([key, ...heads.map((h) => Object.hasOwn(cells, h) ? show(cells[h]) : ''), ...(single ? [inner ? '' : show(v)] : [])]);
+    const width = lines[0].map((_, i) => lines.reduce((w, l) => Math.max(w, l[i].length), 0));
+    G.console.log(lines.map((l) => l.map((c, i) => c.padEnd(width[i])).join(' | ')).join('\n'));
+  };
   _H.__brwsr_set_timeout = G.setTimeout; // for parts that load after a page may have replaced it
   // HTML5 §7.3.3 WindowProperties named access on Window.prototype + active iframe realm global fallback
   if (typeof Proxy === 'function' && typeof Reflect === 'object') {
@@ -8946,6 +8967,8 @@ R"JS(
         finally { _H.__brwsr_active_iframe_own = prev; _setDocument(prevCtx); }
       };
     };
+    // The frame shares the runtime, so its source text finds its names through its window
+    const _frameSource = (text) => function() { new G.Function('__w', 'with (__w) {' + text + '\n}').call(iwinProxy, iwinProxy); };
     const own = {
       document: d,
       location: ilocObj,
@@ -8955,14 +8978,14 @@ R"JS(
       setTimeout(cb, delay) {
         const args = [];
         for (let i = 2; i < arguments.length; i++) args.push(arguments[i]);
-        const wrapped = (typeof cb === 'function') ? _withIframeOwn(cb) : cb;
+        const wrapped = _withIframeOwn(typeof cb === 'function' ? cb : _frameSource(String(cb)));
         return _H.__brwsr_frame_job(iframe, G.setTimeout.apply(G, [wrapped, delay].concat(args)), false);
       },
       clearTimeout(id) { return G.clearTimeout(id); },
       setInterval(cb, delay) {
         const args = [];
         for (let i = 2; i < arguments.length; i++) args.push(arguments[i]);
-        const wrapped = (typeof cb === 'function') ? _withIframeOwn(cb) : cb;
+        const wrapped = _withIframeOwn(typeof cb === 'function' ? cb : _frameSource(String(cb)));
         return _H.__brwsr_frame_job(iframe, G.setInterval.apply(G, [wrapped, delay].concat(args)), false);
       },
       clearInterval(id) { return G.clearInterval(id); },
@@ -18678,6 +18701,96 @@ void install_native_dom_prototypes(DomBridge* b, JSObject* node_proto, JSObject*
     }, "dispatchEvent"));
 }
 
+// --- Console and timers of a page or a Worker ---
+
+void console_print(JSRuntime* rt, const char* level, FILE* to, const JSVal* a, u32 argc, bool with_stack = false) {
+    std::string s = formatConsoleArgs(rt, a, argc, with_stack);
+    if (auto* br = get_bridge(rt)) {
+        EngineState& e = *br->engine;
+        for (uint32_t i = 0; i < e.console_groups; ++i) s.insert(0, "  ");
+        if (e.console.size() >= DomBridge::kMaxConsoleRing) e.console.pop_front();
+        e.console.push_back("[" + std::string(level) + "] " + s);
+    }
+    fwrite(s.data(), 1, s.size(), to);
+    fputc('\n', to);
+}
+
+JSVal console_group(JSRuntime* rt, JSVal, const JSVal* a, u32 argc) {
+    if (argc) console_print(rt, "log", stdout, a, argc);
+    if (auto* br = get_bridge(rt)) ++br->engine->console_groups;
+    return JS_UNDEF;
+}
+
+void install_console(JSRuntime* rt) {
+    if (!isTag(rt->consoleVal, TAG_OBJ)) return;
+    JSObject* con = asPtr<JSObject>(rt->consoleVal);
+    auto add = [&](const char* name, JSNativeFn fn) { rt->setObjProp(con, rt->internProp(name), make_native_fn(rt, fn, name)); };
+    const JSNativeFn log = [](JSRuntime* r, JSVal, const JSVal* a, u32 n) -> JSVal { console_print(r, "log", stdout, a, n); return JS_UNDEF; };
+    add("log", log);
+    add("debug", log);
+    add("dirxml", log);
+    add("info", [](JSRuntime* r, JSVal, const JSVal* a, u32 n) -> JSVal { console_print(r, "info", stdout, a, n); return JS_UNDEF; });
+    add("warn", [](JSRuntime* r, JSVal, const JSVal* a, u32 n) -> JSVal { console_print(r, "warn", stderr, a, n, true); return JS_UNDEF; });
+    add("error", [](JSRuntime* r, JSVal, const JSVal* a, u32 n) -> JSVal { console_print(r, "error", stderr, a, n, true); return JS_UNDEF; });
+    add("group", console_group);
+    add("groupCollapsed", console_group);
+    add("groupEnd", [](JSRuntime* r, JSVal, const JSVal*, u32) -> JSVal {
+        if (auto* br = get_bridge(r); br && br->engine->console_groups) --br->engine->console_groups;
+        return JS_UNDEF;
+    });
+    add("clear", [](JSRuntime* r, JSVal, const JSVal*, u32) -> JSVal {
+        if (auto* br = get_bridge(r)) { br->engine->console.clear(); br->engine->console_groups = 0; }
+        return JS_UNDEF;
+    });
+    add("trace", [](JSRuntime* r, JSVal, const JSVal* a, u32 n) -> JSVal {
+        std::string s = "Trace";
+        if (n) s += ": " + formatConsoleArgs(r, a, n, false);
+        const std::string stack = r->formatStack("", "");
+        JSVal text = fromPtr(TAG_STR, r->newString(s + stack));
+        GcFrame gf{r->gcTop, &text, 1};
+        r->gcTop = &gf;
+        console_print(r, "log", stdout, &text, 1);
+        r->gcTop = gf.prev;
+        return JS_UNDEF;
+    });
+}
+
+// HTML 8.7, "timer initialization steps": a handle is a number, a handler that is no function is source text
+JSVal start_timer(JSRuntime* rt, const JSVal* a, u32 argc, bool repeat) {
+    if (argc == 0) rt->throwTypeError("1 argument required, but only 0 present");
+    JSTimer tm;
+    tm.fn = a[0];
+    GcFrame gf{rt->gcTop, &tm.fn, 1};
+    rt->gcTop = &gf;
+    if (!isTag(a[0], TAG_FUNC)) {
+        tm.fn = fromPtr(TAG_STR, rt->newString(rt->toString(a[0])));
+        JSClosure* run = rt->newClosure(nullptr, [](JSRuntime* r, JSVal, const JSVal*, u32) -> JSVal {
+            const JSVal text = r->curNativeCl->upvals[0]->val;
+            return r->call(r->evalFnVal, JS_UNDEF, &text, 1);
+        }, 1);
+        run->upvals[0] = rt->newUpval(tm.fn);
+        tm.fn = fromPtr(TAG_FUNC, run);
+    }
+    const int32_t delay = argc > 1 ? vmToInt32(rt->toNumberVal(a[1])) : 0;
+    tm.delayMs = std::max(delay, repeat ? 1 : 0);
+    tm.id = rt->nextTimerId++;
+    tm.seq = rt->nextTimerSeq++;
+    tm.fireAtMs = vmNowMs() + tm.delayMs;
+    tm.isInterval = repeat;
+    if (repeat) tm.intervalMs = tm.delayMs;
+    tm.alsSnap = rt->alsContext;
+    for (u32 i = 2; i < argc; ++i) tm.args.push_back(a[i]);
+    const u32 id = tm.id;
+    rt->gcTop = gf.prev;
+    rt->pushTimer(std::move(tm));
+    return fromNum(id);
+}
+
+void install_timers(JSRuntime* rt) {
+    rt->globals[rt->internGlobal("setTimeout")] = make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 n) { return start_timer(r, a, n, false); }, "setTimeout");
+    rt->globals[rt->internGlobal("setInterval")] = make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 n) { return start_timer(r, a, n, true); }, "setInterval");
+}
+
 uint32_t enter_window(EngineState& e, Node* frame);
 JSVal own_frame_job(JSRuntime* r, JSVal, const JSVal* a, u32 argc);
 
@@ -19372,6 +19485,7 @@ void init_dom_bindings(DomBridge* b) {
     b->gid_proxy     = rt->internGlobal("Proxy");
     // Remove all Node.js host APIs and globals so untrusted web scripts cannot access host OS.
     sandbox_js_runtime(rt);
+    install_timers(rt);
     install_global_proxy_traps(rt);
 
     // Security M-2: Install all internal host hooks on a private GC-rooted null-prototype
@@ -22768,6 +22882,8 @@ void init_dom_bindings(DomBridge* b) {
         sandbox_js_runtime(wrt);
         worker_rt_map()[wrt] = ws.get();
 
+        install_console(wrt);
+        install_timers(wrt);
         wrt->globals[wrt->internGlobal("self")] = wrt->globalThisVal;
         wrt->globals[wrt->internGlobal("__w_post")] = make_native_fn(wrt, [](JSRuntime* wr, JSVal, const JSVal* wa, u32 wac) -> JSVal {
             auto it = worker_rt_map().find(wr);
@@ -23836,50 +23952,7 @@ void init_dom_bindings(DomBridge* b) {
         if (JSObject* tp = get_ctor_proto(tc.second)) b->tag_protos[tc.first] = tp;
     }
 
-    // Native C++ console.{log,warn,error,info} ring buffer hook (cap 256)
-    if (isTag(rt->consoleVal, TAG_OBJ)) {
-        JSObject* con = asPtr<JSObject>(rt->consoleVal);
-        rt->setObjProp(con, rt->internProp("log"), make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
-            std::string s = formatConsoleArgs(r, a, argc, false);
-            if (auto* br = get_bridge(r)) {
-                if (br->engine->console.size() >= DomBridge::kMaxConsoleRing) br->engine->console.pop_front();
-                br->engine->console.push_back("[log] " + s);
-            }
-            fwrite(s.data(), 1, s.size(), stdout);
-            fputc('\n', stdout);
-            return JS_UNDEF;
-        }, "log"));
-        rt->setObjProp(con, rt->internProp("info"), make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
-            std::string s = formatConsoleArgs(r, a, argc, false);
-            if (auto* br = get_bridge(r)) {
-                if (br->engine->console.size() >= DomBridge::kMaxConsoleRing) br->engine->console.pop_front();
-                br->engine->console.push_back("[info] " + s);
-            }
-            fwrite(s.data(), 1, s.size(), stdout);
-            fputc('\n', stdout);
-            return JS_UNDEF;
-        }, "info"));
-        rt->setObjProp(con, rt->internProp("warn"), make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
-            std::string s = formatConsoleArgs(r, a, argc, true);
-            if (auto* br = get_bridge(r)) {
-                if (br->engine->console.size() >= DomBridge::kMaxConsoleRing) br->engine->console.pop_front();
-                br->engine->console.push_back("[warn] " + s);
-            }
-            fwrite(s.data(), 1, s.size(), stderr);
-            fputc('\n', stderr);
-            return JS_UNDEF;
-        }, "warn"));
-        rt->setObjProp(con, rt->internProp("error"), make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
-            std::string s = formatConsoleArgs(r, a, argc, true);
-            if (auto* br = get_bridge(r)) {
-                if (br->engine->console.size() >= DomBridge::kMaxConsoleRing) br->engine->console.pop_front();
-                br->engine->console.push_back("[error] " + s);
-            }
-            fwrite(s.data(), 1, s.size(), stderr);
-            fputc('\n', stderr);
-            return JS_UNDEF;
-        }, "error"));
-    }
+    install_console(rt);
     // Recalibrate GC counters once after prelude bootstrap completes so permanent
     // Web API prototypes/closures don't trigger an immediate GC cycle on first page script.
     rt->allocSinceGC = 0;
@@ -24025,6 +24098,7 @@ struct JsEngine::Impl {
         state.window_number.clear();
         state.window_of.clear();
         state.console.clear();
+        state.console_groups = 0;
         state.page = nullptr;
     }
 
