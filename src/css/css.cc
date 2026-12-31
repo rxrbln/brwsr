@@ -2522,6 +2522,7 @@ PropId lookup_prop_id(std::string_view p) {
         if (p == "-webkit-background-clip") return PropId::WebkitBackgroundClip;
         if (p == "-webkit-line-clamp") return PropId::WebkitLineClamp;
         if (p == "-webkit-text-fill-color") return PropId::WebkitTextFillColor;
+        if (p == "-webkit-column-break-inside") return PropId::BreakInside;
         if (p == "-webkit-mask" || p == "-webkit-mask-image" || p == "-webkit-mask-size" ||
             p == "-webkit-mask-repeat" || p == "-webkit-mask-position") return PropId::SvgStyle;
         return PropId::Unknown;
@@ -2584,6 +2585,7 @@ PropId lookup_prop_id(std::string_view p) {
         if (p == "box-shadow") return PropId::BoxShadow;
         if (p == "block-size") return PropId::BlockSize;
         if (p == "backdrop-filter") return PropId::BackdropFilter;
+        if (p == "break-inside") return PropId::BreakInside;
         return PropId::Unknown;
     case 'c':
         if (p == "color") return PropId::Color;
@@ -2593,7 +2595,13 @@ PropId lookup_prop_id(std::string_view p) {
         if (p == "clip-path") return PropId::ClipPath;
         if (p == "column-gap") return PropId::ColumnGap;
         if (p == "column-count") return PropId::ColumnCount;
+        if (p == "column-width") return PropId::ColumnWidth;
         if (p == "columns") return PropId::Columns;
+        if (p == "column-rule") return PropId::ColumnRule;
+        if (p == "column-rule-width") return PropId::ColumnRuleWidth;
+        if (p == "column-rule-style") return PropId::ColumnRuleStyle;
+        if (p == "column-rule-color") return PropId::ColumnRuleColor;
+        if (p == "column-span") return PropId::ColumnSpan;
         if (p == "contain") return PropId::Contain;
         if (p == "counter-reset") return PropId::CounterReset;
         if (p == "counter-increment") return PropId::CounterIncrement;
@@ -2720,6 +2728,7 @@ PropId lookup_prop_id(std::string_view p) {
         if (p == "place-items") return PropId::PlaceItems;
         if (p == "place-content") return PropId::PlaceContent;
         if (p == "place-self") return PropId::PlaceSelf;
+        if (p == "page-break-inside") return PropId::BreakInside;
         return PropId::Unknown;
     case 'r':
         if (p == "right") return PropId::Right;

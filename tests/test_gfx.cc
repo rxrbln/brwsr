@@ -1757,6 +1757,311 @@ void test_golem_eula_gate_rendering() {
     const_cast<Document*>(b.document())->on_node_destroyed = nullptr;
 }
 
+void test_grid_named_lines() {
+    auto near_f = [](float a, float b, float tol = 1.5f) { return std::fabs(a - b) <= tol; };
+
+    // 1. golem.de-style named-line layout: [full-start] 1fr [content-start main-start] 400px [content-end main-end] 1fr [full-end]
+    {
+        Browser b(800, 300, true);
+        const char* html = R"HTML(<!doctype html><html><head><style>
+            * { margin: 0; padding: 0; box-sizing: border-box; }
+            .page {
+                display: grid;
+                width: 800px;
+                grid-template-columns: [full-start] 1fr [content-start main-start] 400px [content-end main-end] 1fr [full-end];
+            }
+            #hero    { grid-column: full-start / full-end; height: 40px; background: #e02020; }
+            #article { grid-column: content; height: 40px; background: #2040e0; }
+            #bleed   { grid-column: main-start / full-end; height: 40px; background: #20b040; }
+            #fulls   { grid-column: full; height: 40px; background: #c08010; }
+        </style></head><body>
+            <div class="page">
+                <div id="hero"></div>
+                <div id="article"></div>
+                <div id="bleed"></div>
+                <div id="fulls"></div>
+            </div>
+        </body></html>)HTML";
+        b.load_html(html, Url{});
+        b.render_software();
+        auto box_of = [&](const char* id) -> const LayoutBox* {
+            return b.layout_root() ? b.layout_root()->find_box(b.document()->get_element_by_id(id)) : nullptr;
+        };
+        const LayoutBox* hero = box_of("hero");
+        const LayoutBox* article = box_of("article");
+        const LayoutBox* bleed = box_of("bleed");
+        const LayoutBox* fulls = box_of("fulls");
+        CHECK(hero && near_f(hero->border_box.x, 0.0f) && near_f(hero->border_box.w, 800.0f));
+        CHECK(article && near_f(article->border_box.x, 200.0f) && near_f(article->border_box.w, 400.0f));
+        CHECK(bleed && near_f(bleed->border_box.x, 200.0f) && near_f(bleed->border_box.w, 600.0f));
+        CHECK(fulls && near_f(fulls->border_box.x, 0.0f) && near_f(fulls->border_box.w, 800.0f));
+
+        const auto& sw = b.software_renderer();
+        auto px = [&](int x, int y) { return sw.pixels() + (static_cast<size_t>(y) * sw.width() + x) * 4u; };
+        CHECK(near_px(px(50, 20), 224, 32, 32, 2, "hero_left", 50, 20));
+        CHECK(near_px(px(400, 20), 224, 32, 32, 2, "hero_mid", 400, 20));
+        CHECK(near_px(px(750, 20), 224, 32, 32, 2, "hero_right", 750, 20));
+        CHECK(near_px(px(100, 60), 255, 255, 255, 2, "article_margin_l", 100, 60));
+        CHECK(near_px(px(400, 60), 32, 64, 224, 2, "article_mid", 400, 60));
+        CHECK(near_px(px(700, 60), 255, 255, 255, 2, "article_margin_r", 700, 60));
+        CHECK(near_px(px(700, 100), 32, 176, 64, 2, "bleed_right", 700, 100));
+        const_cast<Document*>(b.document())->on_node_destroyed = nullptr;
+    }
+
+    // 2. Repeated named lines (fixed repeat & auto-fill), Nth named line, negative named line, and `span N name`
+    {
+        Browser b(440, 300, true);
+        const char* html = R"HTML(<!doctype html><html><head><style>
+            * { margin: 0; padding: 0; box-sizing: border-box; }
+            .rep { display: grid; width: 400px; grid-template-columns: repeat(4, [col-start] 100px [col-end]); }
+            #r1 { grid-column: col-start 2 / col-end 3; height: 20px; }
+            #r2 { grid-column: col-start 1 / span 2 col-end; height: 20px; }
+            #r3 { grid-column: span 2 col-start / col-end 4; height: 20px; }
+            #r4 { grid-column: col-start -1; height: 20px; }
+            .af { display: grid; width: 350px; grid-template-columns: repeat(auto-fill, [c-start] 100px [c-end]); }
+            #af1 { grid-column: c-start 2 / c-end 3; height: 20px; }
+        </style></head><body>
+            <div class="rep"><div id="r1"></div><div id="r2"></div><div id="r3"></div><div id="r4"></div></div>
+            <div class="af"><div id="af1"></div></div>
+        </body></html>)HTML";
+        b.load_html(html, Url{});
+        auto box_of = [&](const char* id) -> const LayoutBox* {
+            return b.layout_root() ? b.layout_root()->find_box(b.document()->get_element_by_id(id)) : nullptr;
+        };
+        const LayoutBox* r1 = box_of("r1");
+        const LayoutBox* r2 = box_of("r2");
+        const LayoutBox* r3 = box_of("r3");
+        const LayoutBox* r4 = box_of("r4");
+        const LayoutBox* af1 = box_of("af1");
+        CHECK(r1 && near_f(r1->border_box.x, 100.0f) && near_f(r1->border_box.w, 200.0f));
+        CHECK(r2 && near_f(r2->border_box.x, 0.0f) && near_f(r2->border_box.w, 200.0f));
+        CHECK(r3 && near_f(r3->border_box.x, 200.0f) && near_f(r3->border_box.w, 200.0f));
+        CHECK(r4 && near_f(r4->border_box.x, 300.0f) && near_f(r4->border_box.w, 100.0f));
+        CHECK(af1 && near_f(af1->border_box.x, 100.0f) && near_f(af1->border_box.w, 200.0f));
+        const_cast<Document*>(b.document())->on_node_destroyed = nullptr;
+    }
+
+    // 3. Implicit <area-name>-start / <area-name>-end from grid-template-areas + named row lines
+    {
+        Browser b(440, 200, true);
+        const char* html = R"HTML(<!doctype html><html><head><style>
+            * { margin: 0; padding: 0; box-sizing: border-box; }
+            .ag {
+                display: grid; width: 400px;
+                grid-template-columns: 100px 200px 100px;
+                grid-template-rows: [top] 40px [mid] 60px [bot];
+                grid-template-areas: "hdr hdr side" "nav main side";
+            }
+            #a1 { grid-column: hdr-start / main-end; grid-row: top / mid; }
+            #a2 { grid-area: side; }
+            #a3 { grid-column: nav-start / span side-end; grid-row: nav-start / bot; }
+        </style></head><body>
+            <div class="ag"><div id="a1"></div><div id="a2"></div><div id="a3"></div></div>
+        </body></html>)HTML";
+        b.load_html(html, Url{});
+        auto box_of = [&](const char* id) -> const LayoutBox* {
+            return b.layout_root() ? b.layout_root()->find_box(b.document()->get_element_by_id(id)) : nullptr;
+        };
+        const LayoutBox* a1 = box_of("a1");
+        const LayoutBox* a2 = box_of("a2");
+        const LayoutBox* a3 = box_of("a3");
+        CHECK(a1 && near_f(a1->border_box.x, 0.0f) && near_f(a1->border_box.w, 300.0f) &&
+              near_f(a1->border_box.y, 0.0f) && near_f(a1->border_box.h, 40.0f));
+        CHECK(a2 && near_f(a2->border_box.x, 300.0f) && near_f(a2->border_box.w, 100.0f) &&
+              near_f(a2->border_box.y, 0.0f) && near_f(a2->border_box.h, 100.0f));
+        CHECK(a3 && near_f(a3->border_box.x, 0.0f) && near_f(a3->border_box.w, 400.0f) &&
+              near_f(a3->border_box.y, 40.0f) && near_f(a3->border_box.h, 60.0f));
+        const_cast<Document*>(b.document())->on_node_destroyed = nullptr;
+    }
+}
+
+void test_multicol_layout() {
+    auto near_f = [](float a, float b, float tol = 1.5f) { return std::fabs(a - b) <= tol; };
+
+    // 1. Balanced 3-column layout + column-span: all + vertical column-rule rendering
+    {
+        Browser b(660, 260, true);
+        const char* html = R"HTML(<!doctype html><html><head><style>
+            * { margin: 0; padding: 0; box-sizing: border-box; }
+            #mc {
+                width: 640px;
+                column-count: 3;
+                column-gap: 20px;
+                column-rule: 4px solid #ff0000;
+            }
+            .blk { height: 40px; background: #2060e0; }
+            #spanner { column-span: all; height: 30px; background: #00aa00; }
+        </style></head><body>
+            <div id="mc">
+                <div id="s1a" class="blk"></div>
+                <div id="s1b" class="blk"></div>
+                <div id="spanner"></div>
+                <div id="s2a" class="blk"></div>
+                <div id="s2b" class="blk"></div>
+                <div id="s2c" class="blk"></div>
+            </div>
+        </body></html>)HTML";
+        b.load_html(html, Url{});
+        b.render_software();
+        auto box_of = [&](const char* id) -> const LayoutBox* {
+            return b.layout_root() ? b.layout_root()->find_box(b.document()->get_element_by_id(id)) : nullptr;
+        };
+        const LayoutBox* mc = box_of("mc");
+        const LayoutBox* s1a = box_of("s1a");
+        const LayoutBox* s1b = box_of("s1b");
+        const LayoutBox* sp = box_of("spanner");
+        const LayoutBox* s2a = box_of("s2a");
+        const LayoutBox* s2b = box_of("s2b");
+        const LayoutBox* s2c = box_of("s2c");
+
+        // Column width = (640 - 2*20) / 3 = 200px; gaps at [200..220] and [420..440]
+        CHECK(mc && near_f(mc->border_box.h, 110.0f));
+        CHECK(s1a && near_f(s1a->border_box.x, 0.0f) && near_f(s1a->border_box.w, 200.0f) && near_f(s1a->border_box.y, 0.0f));
+        CHECK(s1b && near_f(s1b->border_box.x, 220.0f) && near_f(s1b->border_box.w, 200.0f) && near_f(s1b->border_box.y, 0.0f));
+        CHECK(sp && near_f(sp->border_box.x, 0.0f) && near_f(sp->border_box.w, 640.0f) && near_f(sp->border_box.y, 40.0f));
+        CHECK(s2a && near_f(s2a->border_box.x, 0.0f) && near_f(s2a->border_box.y, 70.0f));
+        CHECK(s2b && near_f(s2b->border_box.x, 220.0f) && near_f(s2b->border_box.y, 70.0f));
+        CHECK(s2c && near_f(s2c->border_box.x, 440.0f) && near_f(s2c->border_box.y, 70.0f));
+
+        const auto& sw = b.software_renderer();
+        auto px = [&](int x, int y) { return sw.pixels() + (static_cast<size_t>(y) * sw.width() + x) * 4u; };
+        // Segment 1 has 2 populated columns -> rule at x=210 (red), NO rule at x=430 (white)
+        CHECK(near_px(px(210, 20), 255, 0, 0, 2, "mc_seg1_rule1", 210, 20));
+        CHECK(near_px(px(203, 20), 255, 255, 255, 2, "mc_seg1_gap_l", 203, 20));
+        CHECK(near_px(px(430, 20), 255, 255, 255, 2, "mc_seg1_no_rule2", 430, 20));
+        // Spanner spans full width: green across gap x=210 (no rule crossing spanner)
+        CHECK(near_px(px(210, 55), 0, 170, 0, 2, "mc_spanner_green", 210, 55));
+        // Segment 2 has 3 populated columns -> rules at both x=210 and x=430
+        CHECK(near_px(px(210, 90), 255, 0, 0, 2, "mc_seg2_rule1", 210, 90));
+        CHECK(near_px(px(430, 90), 255, 0, 0, 2, "mc_seg2_rule2", 430, 90));
+        const_cast<Document*>(b.document())->on_node_destroyed = nullptr;
+    }
+
+    // 2. `columns` shorthand (`column-width` + `column-count`), `break-inside: avoid`, and multi-column text flow
+    {
+        Browser b(440, 320, true);
+        const char* html = R"HTML(<!doctype html><html><head><style>
+            * { margin: 0; padding: 0; box-sizing: border-box; }
+            #mc2 { width: 420px; columns: 180px 3; column-gap: 20px; }
+            #k1, #k2 { height: 30px; }
+            #k3 { break-inside: avoid; height: 80px; }
+            #k4 { height: 20px; }
+            #txtcol { width: 320px; column-count: 2; column-gap: 20px; font-size: 16px; line-height: 20px; }
+        </style></head><body>
+            <div id="mc2">
+                <div id="k1"></div>
+                <div id="k2"></div>
+                <div id="k3"></div>
+                <div id="k4"></div>
+            </div>
+            <div id="txtcol">
+                <p>Alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi omicron pi rho sigma tau upsilon phi chi psi omega.</p>
+            </div>
+        </body></html>)HTML";
+        b.load_html(html, Url{});
+        auto box_of = [&](const char* id) -> const LayoutBox* {
+            return b.layout_root() ? b.layout_root()->find_box(b.document()->get_element_by_id(id)) : nullptr;
+        };
+        const LayoutBox* mc2 = box_of("mc2");
+        const LayoutBox* k1 = box_of("k1");
+        const LayoutBox* k2 = box_of("k2");
+        const LayoutBox* k3 = box_of("k3");
+        const LayoutBox* k4 = box_of("k4");
+        // floor((420 + 20) / (180 + 20)) = 2 => N = min(3, 2) = 2, W = 200px
+        CHECK(mc2 && near_f(mc2->border_box.h, 100.0f));
+        CHECK(k1 && near_f(k1->border_box.x, 0.0f) && near_f(k1->border_box.w, 200.0f) && near_f(k1->border_box.y, 0.0f));
+        CHECK(k2 && near_f(k2->border_box.x, 0.0f) && near_f(k2->border_box.y, 30.0f));
+        CHECK(k3 && near_f(k3->border_box.x, 220.0f) && near_f(k3->border_box.w, 200.0f) &&
+              near_f(k3->border_box.y, 0.0f) && near_f(k3->border_box.h, 80.0f));
+        CHECK(k4 && near_f(k4->border_box.x, 220.0f) && near_f(k4->border_box.y, 80.0f));
+
+        // Flowing paragraph text splits into both column 0 (x < 150) and column 1 (x >= 170)
+        const LayoutBox* txtcol = box_of("txtcol");
+        CHECK(txtcol != nullptr);
+        if (txtcol) {
+            bool has_col0 = false, has_col1 = false;
+            for (const auto& r : txtcol->inline_runs) {
+                if (r.rect.x < 150.0f) has_col0 = true;
+                if (r.rect.x >= 165.0f) has_col1 = true;
+            }
+            CHECK(has_col0 && has_col1);
+        }
+        const_cast<Document*>(b.document())->on_node_destroyed = nullptr;
+    }
+}
+
+void test_mix_blend_modes_and_isolation() {
+    // Verify exact W3C Compositing L1 separable & non-separable blend modes and isolation: isolate
+    const char* html = R"HTML(
+        <style>
+            .bg { position: absolute; width: 40px; height: 40px; background: rgb(200, 100, 50); }
+            .fg { width: 40px; height: 40px; background: rgb(50, 150, 200); }
+            .fg2 { width: 40px; height: 40px; background: rgb(50, 200, 100); }
+        </style>
+        <div class="bg" style="left:0;top:0"><div class="fg" style="mix-blend-mode:multiply"></div></div>
+        <div class="bg" style="left:50px;top:0"><div class="fg" style="mix-blend-mode:screen"></div></div>
+        <div class="bg" style="left:100px;top:0"><div class="fg" style="mix-blend-mode:overlay"></div></div>
+        <div class="bg" style="left:150px;top:0"><div class="fg" style="mix-blend-mode:darken"></div></div>
+        <div class="bg" style="left:200px;top:0"><div class="fg" style="mix-blend-mode:lighten"></div></div>
+        <div class="bg" style="left:250px;top:0"><div class="fg" style="mix-blend-mode:difference"></div></div>
+        <div class="bg" style="left:300px;top:0"><div class="fg" style="mix-blend-mode:exclusion"></div></div>
+        <div class="bg" style="left:350px;top:0"><div class="fg" style="mix-blend-mode:color-dodge"></div></div>
+        <div class="bg" style="left:400px;top:0"><div class="fg" style="mix-blend-mode:color-burn"></div></div>
+        <div class="bg" style="left:450px;top:0"><div class="fg" style="mix-blend-mode:hard-light"></div></div>
+        <div class="bg" style="left:500px;top:0"><div class="fg" style="mix-blend-mode:soft-light"></div></div>
+
+        <div class="bg" style="left:0;top:60px"><div class="fg2" style="mix-blend-mode:hue"></div></div>
+        <div class="bg" style="left:50px;top:60px"><div class="fg2" style="mix-blend-mode:saturation"></div></div>
+        <div class="bg" style="left:100px;top:60px"><div class="fg2" style="mix-blend-mode:color"></div></div>
+        <div class="bg" style="left:150px;top:60px"><div class="fg2" style="mix-blend-mode:luminosity"></div></div>
+
+        <div style="position:absolute;left:0;top:120px;width:40px;height:40px;background:#f00">
+            <div style="isolation:isolate;width:40px;height:40px;background:#00f">
+                <div style="mix-blend-mode:screen;width:40px;height:40px;background:#0f0"></div>
+            </div>
+        </div>
+        <div style="position:absolute;left:50px;top:120px;width:40px;height:40px;background:#f00">
+            <div style="isolation:isolate;width:40px;height:40px">
+                <div style="mix-blend-mode:multiply;width:40px;height:40px;background:#0f0"></div>
+            </div>
+        </div>
+        <div style="position:absolute;left:100px;top:120px;width:40px;height:40px;background:#f00">
+            <div style="width:40px;height:40px">
+                <div style="mix-blend-mode:multiply;width:40px;height:40px;background:#0f0"></div>
+            </div>
+        </div>
+    )HTML";
+    Page p(html, 560, 200);
+
+    // Separable modes over bg=(200,100,50) with fg=(50,150,200)
+    CHECK(p.is(20, 20, 39, 59, 39, 2));      // multiply
+    CHECK(p.is(70, 20, 211, 191, 211, 2));   // screen
+    CHECK(p.is(120, 20, 167, 118, 78, 2));   // overlay
+    CHECK(p.is(170, 20, 50, 100, 50, 2));    // darken
+    CHECK(p.is(220, 20, 200, 150, 200, 2));  // lighten
+    CHECK(p.is(270, 20, 150, 50, 150, 2));   // difference
+    CHECK(p.is(320, 20, 172, 132, 172, 2));  // exclusion
+    CHECK(p.is(370, 20, 249, 243, 232, 2));  // color-dodge
+    CHECK(p.is(420, 20, 0, 0, 0, 2));        // color-burn
+    CHECK(p.is(470, 20, 78, 127, 167, 2));   // hard-light
+    CHECK(p.is(520, 20, 174, 110, 86, 2));   // soft-light
+
+    // Non-separable modes over bg=(200,100,50) with fg2=(50,200,100)
+    // hue: SetLum(SetSat(fg2, sat(bg)), lum(bg)) -> (31, 181, 81)
+    CHECK(p.is(20, 80, 31, 181, 81, 2));
+    // saturation: SetLum(SetSat(bg, sat(fg2)), lum(bg)) -> bg & fg2 have equal sat (150/255) -> (200, 100, 50)
+    CHECK(p.is(70, 80, 200, 100, 50, 2));
+    // color: SetLum(fg2, lum(bg)) -> (31, 181, 81)
+    CHECK(p.is(120, 80, 31, 181, 81, 2));
+    // luminosity: SetLum(bg, lum(fg2)) -> (220, 120, 70)
+    CHECK(p.is(170, 80, 220, 120, 70, 2));
+
+    // isolation: isolate tests
+    CHECK(p.is(20, 140, 0, 255, 255, 2));    // screen(#0f0, #00f) inside isolated box = cyan (no red bleed)
+    CHECK(p.is(70, 140, 0, 255, 0, 2));      // multiply(#0f0, empty isolated group) = green (not black)
+    CHECK(p.is(120, 140, 0, 0, 0, 2));       // multiply(#0f0, #f00) without isolation = black
+}
+
 } // namespace
 
 void run_gfx_tests() {
@@ -1779,6 +2084,9 @@ void run_gfx_tests() {
     test_flex_auto_min_size_carousel();
     test_transparent_iframe_canvas();
     test_golem_eula_gate_rendering();
+    test_grid_named_lines();
+    test_multicol_layout();
+    test_mix_blend_modes_and_isolation();
     test_huge_blur();
     test_layers();
     test_huge_filters();

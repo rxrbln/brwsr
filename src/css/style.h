@@ -185,13 +185,16 @@ struct GridAreas : std::unordered_map<std::string, GridAreaRect> {
 };
 
 struct GridLine {
-    int line = 0; // >0: 1-based from start, <0: from explicit end (-1 = last), 0 = auto/span
-    int span = 0; // >0: explicit `span N`
-    bool is_auto() const { return line == 0 && span == 0; }
-    bool is_line() const { return line != 0; }
+    int line = 0;       // >0: 1-based from start (or Nth named line), <0: from explicit end (-1 = last), 0 = auto/default
+    int span = 0;       // >0: explicit `span N` (or `span N <name>`)
+    std::string name;   // optional <custom-ident> line name (empty if unnamed)
+    bool is_auto() const { return line == 0 && span == 0 && name.empty(); }
+    bool is_line() const { return span == 0 && (line != 0 || !name.empty()); }
     bool is_span() const { return span > 0; }
     bool operator==(const GridLine&) const = default;
 };
+
+using GridLineNameList = std::vector<std::vector<std::string>>;
 
 struct Length {
     enum class Unit : uint8_t { Auto, Px, Percent, Em, Rem, Vw, Vh, Fr, Calc, MaxContent, MinContent, FitContent };
@@ -247,10 +250,13 @@ struct GridTrack {
 
 // repeat(auto-fill | auto-fit, ...): layout sets the count when it knows the size of the grid
 struct GridAutoRepeat {
-    std::vector<GridTrack> tracks; // of one repetition; empty without such a repeat()
-    size_t at = 0;                 // where they are in the track list
-    size_t count = 1;              // how often they are there now
-    bool fit = false;              // auto-fit: no more tracks than the items need
+    std::vector<GridTrack> tracks;     // of one repetition; empty without such a repeat()
+    size_t at = 0;                     // where they are in the track list
+    size_t count = 1;                  // how often they are there now
+    bool fit = false;                  // auto-fit: no more tracks than the items need
+    GridLineNameList line_names = {};       // M + 1 line name buckets of one repetition, or empty if unnamed
+    std::vector<std::string> before_names = {}; // line names attached directly before repeat()
+    std::vector<std::string> after_names = {};  // line names attached directly after repeat()
 
     bool operator==(const GridAutoRepeat&) const = default;
 };
@@ -634,11 +640,20 @@ struct ComputedStyle {
     float          col_gap = 0.0f;
     bool           row_gap_explicit = false;
     bool           col_gap_explicit = false;
-    int            column_count = 0; // CSS multi-column: 0 = auto
+    int            column_count = 0;                      // CSS multi-column: 0 = auto
+    Length         column_width = Length::auto_len();     // CSS multi-column: auto or positive length
+    float          column_rule_width = 3.0f;              // CSS multi-column: medium = 3px (drawn when style != None)
+    BorderStyle    column_rule_style = BorderStyle::None;
+    Color          column_rule_color = Color::clear();    // unset => currentColor
+    bool           column_rule_color_set = false;
+    bool           column_span_all = false;               // column-span: all
+    bool           break_inside_avoid = false;            // break-inside: avoid / avoid-column
 
     // Grid
     std::vector<GridTrack> grid_cols;
     std::vector<GridTrack> grid_rows;
+    GridLineNameList grid_col_lines; // empty if unnamed, else grid_cols.size() + 1
+    GridLineNameList grid_row_lines; // empty if unnamed, else grid_rows.size() + 1
     GridAutoRepeat grid_cols_repeat;
     GridAutoRepeat grid_rows_repeat;
     bool     grid_subgrid_cols = false;
@@ -707,7 +722,7 @@ using StyleObserver = std::function<void(const Node*, const ComputedStyle* old_s
 // Repeats the auto-fill or auto-fit tracks in `tracks` as often as they fit into `size`, at least once; a size below 0
 // is not known. `needed` limits auto-fit: the number of tracks that the items take, 0 for no limit.
 void fit_grid_repeat(std::vector<GridTrack>& tracks, GridAutoRepeat& rep, float size, float gap, size_t needed,
-                     float font_px, float root_px, float vw, float vh);
+                     float font_px, float root_px, float vw, float vh, GridLineNameList* line_names = nullptr);
 
 // Counter value or symbol in a list style; a marker also has the separator behind a number.
 std::string format_counter(int value, ListStyle style);

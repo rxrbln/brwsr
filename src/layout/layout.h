@@ -37,6 +37,12 @@ struct InlineRun {
     bool        visible = true;
 };
 
+struct ColumnRuleLine {
+    float x = 0.0f; // horizontal center of the column rule in document coordinates
+    float y = 0.0f; // top Y of this column segment
+    float h = 0.0f; // height of this column segment
+};
+
 struct LayoutBox {
     const Node*   node = nullptr;
     ComputedStyle style;
@@ -60,6 +66,7 @@ struct LayoutBox {
     float scroll_top = 0.0f;
 
     std::vector<InlineRun> inline_runs;
+    std::vector<ColumnRuleLine> column_rules;
     std::vector<std::unique_ptr<LayoutBox>> children;
     std::shared_ptr<Image> image;
     std::shared_ptr<Image> bg_image;

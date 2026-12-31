@@ -964,6 +964,30 @@ void paint_box_self(const LayoutBox& box, std::vector<DrawCmd>& out, float op, b
         DisplayList::push_clip_into(out, pb, clip_radii);
     }
 
+    // 4b. CSS Multi-column vertical column-rule lines (inside overflow clip, below column content)
+    if (st.visible && !box.column_rules.empty() && st.column_rule_style != BorderStyle::None && st.column_rule_width > 0.0f) {
+        const Color rc = st.column_rule_color_set ? st.column_rule_color : st.color;
+        const float rw = st.column_rule_width;
+        if (!rc.transparent()) {
+            for (const ColumnRuleLine& rule : box.column_rules) {
+                if (rule.h <= 0.0f) continue;
+                const Rect rr{rule.x - rw * 0.5f, rule.y, rw, rule.h};
+                if (st.column_rule_style == BorderStyle::Solid) {
+                    DisplayList::fill_rect_into(out, rr, rc, 0.0f, op);
+                } else {
+                    DrawCmd cmd;
+                    cmd.op = DrawOp::BorderRect;
+                    cmd.rect = rr;
+                    cmd.opacity = op;
+                    cmd.bl = rw;
+                    cmd.cl = rc;
+                    cmd.border_style = st.column_rule_style;
+                    out.push_back(std::move(cmd));
+                }
+            }
+        }
+    }
+
     // 5. Image / inline SVG payload (including deferred below-the-fold SVGs and live iframe/canvas/video media_image)
     std::shared_ptr<Image> draw_img = box.image;
     if (box.node && box.node->is_element() &&
