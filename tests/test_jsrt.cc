@@ -16,7 +16,9 @@
 #include <chrono>
 #include <cstdio>
 #include <ctime>
+#include <map>
 #include <memory>
+#include <set>
 #include <string>
 #include <thread>
 #include <vector>
@@ -634,6 +636,105 @@ void test_template_markup() {
     CHECK(p.expect("a.appendChild(document.createElement('u')); [a.childNodes.length, a.outerHTML === m].join()", "1,true"));
 }
 
+// What a callback throws is reported: neither the other callbacks nor the caller notice it
+void test_callback_errors() {
+    Page p("<html><body><p id=a></p></body></html>", false);
+    p.eval("var log = [], a = document.getElementById('a'), c = new AbortController(); window.addEventListener('error', e => { log.push(e.error); e.preventDefault(); });"
+           "c.signal.addEventListener('abort', () => { throw 'abort'; }); c.signal.addEventListener('abort', () => log.push('second')); c.abort(); log.push('caller');"
+           "new MutationObserver(() => { throw 'observer'; }).observe(a, { attributes: true }); new MutationObserver(() => log.push('other')).observe(a, { attributes: true }); a.id = 'b'");
+    p.js.tick_timers(0.0);
+    CHECK(p.expect("log.join()", "abort,second,caller,observer,other"));
+    CHECK(p.expect("log = []; for (const T of [MutationObserver, ResizeObserver, IntersectionObserver]) try { new T(1); } catch (e) { log.push(e.name); } log.join()", "TypeError,TypeError,TypeError"));
+}
+
+// Every callback runs as the document whose script registered it, whoever causes the event
+void test_callback_contexts() {
+    // Page, frame of its origin and sandboxed frame run the same script and fire the events of all three
+    const std::string setup = R"JS((() => {
+const ask = k => { const x = new XMLHttpRequest(); x.open('GET', 'http://127.0.0.1:1/NAME-' + k, false); x.send(); };
+const d = document.getElementById('d'), t = new EventTarget(), c = new MessageChannel(), a = new AbortController(), late = new AbortController();
+new MutationObserver(() => { ask('mutation'); throw 1; }).observe(d, { attributes: true });
+new ResizeObserver(() => { ask('resize'); throw 1; }).observe(d);
+new IntersectionObserver(() => { ask('intersection'); throw 1; }).observe(d);
+const forged = new ResizeObserver(() => {}); forged._cb = forged['#cb'] = () => ask('forged'); forged.observe(d);
+c.port1.onmessage = () => { ask('port'); throw 1; };
+new BroadcastChannel('NAME').onmessage = () => ask('channel');
+const out = new BroadcastChannel('NAME');
+t.addEventListener('go', () => { ask('target'); throw 1; });
+t.addEventListener('go', { handleEvent() { ask('object'); } });
+const gone = () => ask('removed');
+t.addEventListener('go', gone); t.removeEventListener('go', gone);
+t.addEventListener('go', gone, { signal: late.signal }); late.abort();
+a.signal.addEventListener('abort', () => { ask('abort'); throw 1; });
+a.signal.addEventListener('abort', gone); a.signal.removeEventListener('abort', gone);
+d.addEventListener('ping', () => { ask('node'); throw 1; });
+d.addEventListener('ping', () => ask('node2'));
+window.addEventListener('ping', () => { ask('window'); throw 1; });
+const w = window;
+(Array.fire = Array.fire || []).push(() => {
+  d.style.cssText = 'width:60px;height:20px;margin-top:5000px'; d.setAttribute('x', Math.random()); d.dispatchEvent(new Event('ping')); w.dispatchEvent(new Event('ping'));
+  t.dispatchEvent(new Event('go')); c.port2.postMessage(1); out.postMessage(1); try { a.abort(); } catch (_) {}
+});
+Array.all = Array.all || {}; Array.all.NAME = () => { for (const f of Array.fire) { f(); ask('after'); } };
+})();)JS";
+    auto named = [](std::string t, const std::string& name) {
+        for (size_t p; (p = t.find("NAME")) != std::string::npos;) t.replace(p, 4, name);
+        return t;
+    };
+    const std::string box = "<div id=d style='width:50px;height:20px'></div>";
+    const std::string ask = "const ask = k => { const x = new XMLHttpRequest(); x.open('GET', 'http://127.0.0.1:1/NAME-' + k, false); x.send(); };";
+    brwsr::Browser b(800, 600, true);
+    CHECK(b.load_html("<body>" + box + "<iframe id=s srcdoc=\"" + box + "\"></iframe><iframe id=x sandbox='allow-scripts' srcdoc=\"" + box + "\"></iframe></body>",
+                      brwsr::Url::parse("http://127.0.0.1:1/")));
+    if (!b.js_engine().available()) return;
+    std::map<std::string, std::set<uint32_t>> seen;
+    b.js_engine().set_http_fetcher([&](const brwsr::JsHttpRequest& req, brwsr::JsHttpResponse& res) {
+        seen[req.url.substr(req.url.rfind('/') + 1)].insert(req.client_document);
+        res.status = 200;
+        return true;
+    });
+    const auto run = [&](const std::string& name, const std::string& code) {
+        if (name == "p") return b.js_engine().eval(code);
+        brwsr::Node* frame = const_cast<brwsr::Document*>(b.document())->get_element_by_id(name);
+        return frame && b.js_engine().eval_in_iframe(frame, code, "http://127.0.0.1:1/");
+    };
+    const auto settle = [&] {
+        for (int i = 0; i < 5; ++i) {
+            b.js_engine().tick_timers(20.0);
+            b.update();
+        }
+    };
+    for (const char* name : {"p", "s", "x"}) CHECK(run(name, named(setup, name)));
+    CHECK(run("p", named("{" + ask + "const f = document.getElementById('s'); f.contentDocument.getElementById('d').addEventListener('ping', () => ask('onframe'));"
+                         "f.contentWindow.addEventListener('ping', () => ask('onframewindow')); }", "p")));
+    CHECK(run("s", named("{" + ask + "parent.document.getElementById('d').addEventListener('ping', () => ask('onpage')); }", "s")));
+    settle();
+    seen.clear(); // the first entries of the observers were due to observe(), the next ones are due to the tick
+    for (const char* name : {"p", "s", "x"}) CHECK(run(name, "Array.all." + std::string(name) + "()"));
+    settle();
+    std::map<std::string, uint32_t> id;
+    for (const char* name : {"p", "s", "x"}) {
+        const auto& after = seen[std::string(name) + "-after"];
+        CHECK(after.size() == 1);
+        id[name] = after.empty() ? ~0u : *after.begin();
+    }
+    CHECK(id["p"] == 0 && id["s"] != 0 && id["x"] != 0 && id["s"] != id["x"]);
+    std::vector<std::string> want = {"p-onframe", "p-onframewindow", "s-onpage"};
+    for (const char* name : {"p", "s", "x"})
+        for (const char* k : {"mutation", "resize", "intersection", "port", "channel", "target", "object", "abort", "node", "node2", "window"})
+            want.push_back(std::string(name) + "-" + k);
+    for (const auto& k : want) {
+        const bool ok = seen[k] == std::set<uint32_t>{id[k.substr(0, 1)]};
+        CHECK(ok);
+        if (!ok) {
+            std::fprintf(stderr, "  %s:", k.c_str());
+            for (uint32_t v : seen[k]) std::fprintf(stderr, " %u", v);
+            std::fprintf(stderr, " (p 0, s %u, x %u)\n", id["s"], id["x"]);
+        }
+    }
+    for (const char* name : {"p", "s", "x"}) CHECK(!seen.count(std::string(name) + "-removed") && !seen.count(std::string(name) + "-forged"));
+}
+
 } // namespace
 
 void run_jsrt_tests() {
@@ -652,4 +753,6 @@ void run_jsrt_tests() {
     test_import_maps_after_changes();
     test_deep_insertion_cost();
     test_template_markup();
+    test_callback_errors();
+    test_callback_contexts();
 }

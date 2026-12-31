@@ -75,6 +75,7 @@ struct EventListener {
     uint64_t    seq = 0;
     std::string type;
     JSVal       fn = JS_UNDEF;
+    JSVal       als = JS_UNDEF; // rt->alsContext of the registration
     bool        once = false;
     bool        capture = false;
     bool        passive = false;
@@ -2830,6 +2831,7 @@ void add_listener(DomBridge* br, JSRuntime* r, uint32_t nid, const JSVal* a, u32
     auto l = std::make_shared<EventListener>();
     l->type = r->toString(a[0]);
     l->fn = a[1];
+    l->als = r->alsContext;
     JSVal passive = JS_UNDEF;
     if (argc >= 3) {
         if (isTag(a[2], TAG_OBJ) || isTag(a[2], TAG_FUNC)) {
@@ -3601,7 +3603,10 @@ bool dispatch_event_internal_impl(DomBridge* b, uint32_t start_nid, JSVal ev_val
             if (l->removed) continue;
             if (l->once) drop_listener(b, nid, l->seq);
             if (l->passive) rt->setObjProp(ev, b->pid_ev_inPassive, JS_TRUE);
-            invoke_listener_safe(rt, l->fn, this_val, roots[0], handled);
+            {
+                ContextScope context(*rt, l->als);
+                invoke_listener_safe(rt, l->fn, this_val, roots[0], handled);
+            }
             if (l->passive) rt->setObjProp(ev, b->pid_ev_inPassive, JS_FALSE);
         }
 
@@ -3646,6 +3651,61 @@ bool dispatch_event_internal_impl(DomBridge* b, uint32_t start_nid, JSVal ev_val
     return handled;
 }
 
+// A callback that runs in the context in which it was bound; what it throws is reported, not passed on
+JSVal call_in_context(JSRuntime* r, JSVal th, const JSVal* a, u32 argc) {
+    JSClosure* self = r->curNativeCl;
+    JSVal v[4] = { self->upvals[0]->val, self->upvals[1]->val, r->alsContext, JS_UNDEF };
+    GcFrame gf{r->gcTop, v, 4};
+    r->gcTop = &gf;
+    ErrFrame ef;
+    r->pushErrFrame(ef);
+    if (setjmp(ef.env) == 0) {
+        r->alsContext = v[1];
+        v[3] = r->call(v[0], th, a, argc);
+        r->errTop = ef.prev;
+    } else {
+        r->errTop = ef.prev;
+        report_uncaught_error(*r, r->thrownVal);
+        v[3] = JS_UNDEF;
+    }
+    r->alsContext = v[2];
+    r->gcTop = gf.prev;
+    return v[3];
+}
+
+JSVal bind_context(JSRuntime* r, JSVal fn) {
+    JSClosure* cl = r->newClosure(nullptr, call_in_context, 2);
+    JSVal root = fromPtr(TAG_FUNC, cl);
+    GcFrame gf{r->gcTop, &root, 1};
+    r->gcTop = &gf;
+    cl->upvals[0] = r->newUpval(fn);
+    cl->upvals[1] = r->newUpval(r->alsContext);
+    r->gcTop = gf.prev;
+    return root;
+}
+
+const JSClosure* as_context_bound(JSVal v) {
+    const JSClosure* cl = isTag(v, TAG_FUNC) ? asPtr<JSClosure>(v) : nullptr;
+    return cl && cl->native == call_in_context ? cl : nullptr;
+}
+
+// What the script has registered
+JSVal listener_function(JSVal stored) {
+    const JSClosure* cl = as_context_bound(stored);
+    return cl ? cl->upvals[0]->val : stored;
+}
+
+JSVal remove_target_listener(JSRuntime* r, JSVal th, const JSVal* a, u32 argc) {
+    JSEventTarget* et = argc < 2 ? nullptr : getEventTarget(r, th, false);
+    if (!et) return JS_UNDEF;
+    auto it = et->listeners.find(r->toString(a[0]));
+    if (it == et->listeners.end()) return JS_UNDEF;
+    auto& vec = it->second;
+    auto lit = std::find_if(vec.begin(), vec.end(), [&](const auto& l) { return listener_function(l.fn) == a[1]; });
+    if (lit != vec.end()) vec.erase(lit);
+    return JS_UNDEF;
+}
+
 // EventTargets which are not DOM nodes (XMLHttpRequest, MessagePort, AbortSignal, ...) use the runtime's native store.
 JSVal add_target_listener(JSRuntime* r, JSVal th, const JSVal* a, u32 argc) {
     if (argc < 2) return JS_UNDEF;
@@ -3654,22 +3714,27 @@ JSVal add_target_listener(JSRuntime* r, JSVal th, const JSVal* a, u32 argc) {
         JSVal signal = r->getProp(a[2], r->internProp("signal"));
         if (isTruthy(r->getProp(signal, r->internProp("aborted")))) return JS_UNDEF;
     }
-    if (isTag(a[1], TAG_OBJ) && !asNativeVal<JSAbortSignal, NK_ABORT_SIGNAL>(th)) {
-        const std::string type = r->toString(a[0]);
-        const bool once = argc >= 3 && isTag(a[2], TAG_OBJ) && isTruthy(r->getProp(a[2], r->internProp("once")));
-        JSEventTarget* et = getEventTarget(r, th, true);
-        if (!et) return JS_UNDEF;
-        auto& vec = et->listeners[type];
-        for (const auto& l : vec) if (l.fn == a[1]) return JS_UNDEF;
-        vec.push_back({a[1], once});
-    } else {
-        natEtAddListener(r, th, a, argc);
-    }
+    // The runtime calls the listeners of an AbortSignal itself: they are functions and always bound.
+    // Elsewhere an unbound listener belongs to the page.
+    const bool is_signal = asNativeVal<JSAbortSignal, NK_ABORT_SIGNAL>(th) != nullptr;
+    if (!isTag(a[1], TAG_FUNC) && (is_signal || !isTag(a[1], TAG_OBJ))) return JS_UNDEF;
+    const std::string type = r->toString(a[0]);
+    const bool once = argc >= 3 && isTag(a[2], TAG_OBJ) && isTruthy(r->getProp(a[2], r->internProp("once")));
+    JSEventTarget* et = getEventTarget(r, th, true);
+    if (!et) return JS_UNDEF;
+    const auto find_same = [&] {
+        for (const auto& l : et->listeners[type]) if (listener_function(l.fn) == a[1]) return true;
+        return false;
+    };
+    if (find_same()) return JS_UNDEF;
+    const JSVal stored = is_signal || r->alsContext != JS_UNDEF ? bind_context(r, a[1]) : a[1];
+    et->listeners[type].push_back({stored, once});
+    JSRuntime::wbObj(asPtr<JSObject>(th));
     if (!has_signal) return JS_UNDEF;
     JSClosure* cb = r->newClosure(nullptr, [](JSRuntime* rr, JSVal, const JSVal*, u32) -> JSVal {
         JSClosure* self = rr->curNativeCl;
         JSVal rm[2] = { self->upvals[1]->val, self->upvals[2]->val };
-        return natEtRemoveListener(rr, self->upvals[0]->val, rm, 2);
+        return remove_target_listener(rr, self->upvals[0]->val, rm, 2);
     }, 3);
     JSVal cb_root = fromPtr(TAG_FUNC, cb);
     GcFrame gf{r->gcTop, &cb_root, 1};
@@ -3706,7 +3771,9 @@ JSVal dispatch_target_event(JSRuntime* r, JSVal th, const JSVal* a, u32 argc) {
         auto lit = std::find_if(vec.begin(), vec.end(), [&](const auto& l) { return l.fn == roots[i]; });
         if (lit == vec.end()) continue; // removed by an earlier listener
         if (lit->once) vec.erase(lit);
-        invoke_listener_safe(r, roots[i], th, a[0], handled);
+        const JSClosure* bound = as_context_bound(roots[i]);
+        ContextScope context(*r, bound ? bound->upvals[1]->val : JS_UNDEF);
+        invoke_listener_safe(r, listener_function(roots[i]), th, a[0], handled);
     }
     r->setObjProp(ev, r->internProp("currentTarget"), JS_NULL);
     const bool prevented = isTruthy(r->getObjProp(ev, r->internProp("defaultPrevented")));
@@ -4957,6 +5024,7 @@ constexpr const char* kWebApiPrelude = R"JS(
   class Window extends G.EventTarget {}
   _H.__brwsr_active_iframe_own = null;
   const _setDocument = _H.__brwsr_set_document;
+  const _bindContext = _H.__brwsr_bind_context;
   // HTML5 §7.3.3 WindowProperties named access on Window.prototype + active iframe realm global fallback
   if (typeof Proxy === 'function' && typeof Reflect === 'object') {
     const _winPropsTarget = Object.create(G.EventTarget.prototype);
@@ -8622,7 +8690,8 @@ R"JS(
         const arr = iListeners.get(k);
         const signal = opts && opts.signal;
         if ((signal && signal.aborted) || arr.some(e => e.fn === fn)) return;
-        arr.push({ fn, once: !!(opts && opts.once), removed: false });
+        const call = _bindContext(typeof fn === 'function' ? fn : (ev) => fn.handleEvent(ev));
+        arr.push({ fn, call, once: !!(opts && opts.once), removed: false });
         if (signal) signal.addEventListener('abort', () => own.removeEventListener(k, fn));
       },
       removeEventListener(type, fn) {
@@ -8658,10 +8727,7 @@ R"JS(
               const entry = snap[i];
               if (entry.removed) continue;
               if (entry.once) own.removeEventListener(k, entry.fn);
-              try {
-                if (typeof entry.fn === 'function') entry.fn.call(iwinProxy, ev);
-                else if (entry.fn && typeof entry.fn.handleEvent === 'function') entry.fn.handleEvent(ev);
-              } catch (_) {}
+              entry.call.call(iwinProxy, ev);
             }
           }
         } finally {
@@ -9491,8 +9557,10 @@ R"JS(
   // --- RFC 6455 WebSocket & WHATWG Server-Sent Events (EventSource) ---
   const _wsRegistry = new Map();
   _H.__brwsr_ws_dispatch = function(id, kind, data, code, reason) {
-    const ws = _wsRegistry.get(id);
-    if (!ws) return;
+    const deliver = _wsRegistry.get(id);
+    if (deliver) deliver(id, kind, data, code, reason);
+  };
+  function _wsDeliver(ws, id, kind, data, code, reason) {
     if (kind === 'message') {
       const ev = new G.Event('message');
       ev.data = data;
@@ -9513,7 +9581,7 @@ R"JS(
       ws.dispatchEvent(ev);
       if (typeof ws.onerror === 'function') ws.onerror(ev);
     }
-  };
+  }
 
   class WebSocket extends G.EventTarget {
     constructor(url, protocols) {
@@ -9533,7 +9601,7 @@ R"JS(
         if (res && res.id > 0) {
           this._id = res.id;
           this.protocol = res.protocol || '';
-          _wsRegistry.set(this._id, this);
+          _wsRegistry.set(this._id, _bindContext((...ev) => _wsDeliver(this, ...ev)));
           G.queueMicrotask(() => {
             if (this.readyState === 0) {
               this.readyState = 1; // OPEN
@@ -9673,13 +9741,14 @@ R"JS(
   const _resizeObservers = new Set();
   const _intersectionObservers = new Set();
   let _moFlushScheduled = false;
+  let _callMo, _callRo, _callIo; // run the callback of an observer in the context that made it
 
   function _flushMutationObservers() {
     _moFlushScheduled = false;
     for (const obs of _mutationObservers) {
       if (obs._records.length > 0) {
         const batch = obs._records.splice(0, obs._records.length);
-        try { obs._cb(batch, obs); } catch (_e) {}
+        _callMo(obs, batch);
       }
     }
   }
@@ -9896,7 +9965,7 @@ R"JS(
       }
     }
     if (entries.length > 0) {
-      try { obs._cb(entries, obs); } catch (_e) {}
+      _callIo(obs, entries);
     }
   }
 
@@ -9922,7 +9991,7 @@ R"JS(
       }
     }
     if (entries.length > 0) {
-      try { obs._cb(entries, obs); } catch (_e) {}
+      _callRo(obs, entries);
     }
   }
 
@@ -9932,8 +10001,11 @@ R"JS(
   };
 
   class IntersectionObserver {
+    #cb;
+    static { _callIo = (obs, entries) => obs.#cb(entries, obs); }
     constructor(cb, opts) {
-      this._cb = cb;
+      if (typeof cb !== 'function') throw new TypeError('IntersectionObserver needs a callback function');
+      this.#cb = _bindContext(cb);
       this._targets = new Map();
       this.root = (opts && opts.root) || null;
       this.rootMargin = (opts && opts.rootMargin) ? String(opts.rootMargin) : '0px 0px 0px 0px';
@@ -9979,8 +10051,11 @@ R"JS(
     }
   }
   class MutationObserver {
+    #cb;
+    static { _callMo = (obs, entries) => obs.#cb(entries, obs); }
     constructor(cb) {
-      this._cb = cb;
+      if (typeof cb !== 'function') throw new TypeError('MutationObserver needs a callback function');
+      this.#cb = _bindContext(cb);
       this._targets = [];
       this._records = [];
     }
@@ -10015,8 +10090,11 @@ R"JS(
     takeRecords() { return this._records.splice(0, this._records.length); }
   }
   class ResizeObserver {
+    #cb;
+    static { _callRo = (obs, entries) => obs.#cb(entries, obs); }
     constructor(cb) {
-      this._cb = cb;
+      if (typeof cb !== 'function') throw new TypeError('ResizeObserver needs a callback function');
+      this.#cb = _bindContext(cb);
       this._targets = new Map();
     }
     observe(target) {
@@ -20305,6 +20383,11 @@ void init_dom_bindings(DomBridge* b) {
         return id ? fromNum(static_cast<double>(id)) : JS_UNDEF;
     }, "__brwsr_node_id"));
 
+    // The function in the context of the caller, whoever calls it later
+    set_hook(b, rt, "__brwsr_bind_context", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        return argc > 0 && isTag(a[0], TAG_FUNC) ? bind_context(r, a[0]) : JS_UNDEF;
+    }, "__brwsr_bind_context"));
+
     // Enters the context of a document (its root node id, undefined = the page) and returns the previous one
     set_hook(b, rt, "__brwsr_set_document", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
         const JSVal prev = r->alsContext;
@@ -21762,7 +21845,7 @@ void init_dom_bindings(DomBridge* b) {
                     return JS_UNDEF;
                 }
             }
-            return natEtRemoveListener(r, th, a, argc);
+            return remove_target_listener(r, th, a, argc);
         }, "removeEventListener"));
         rt->setObjProp(et_proto, rt->internProp("dispatchEvent"), make_native_fn(rt, [](JSRuntime* r, JSVal th, const JSVal* a, u32 argc) -> JSVal {
             if (auto* br = get_bridge(r)) {
@@ -22243,7 +22326,10 @@ void mark_dom_bridge_roots(JSRuntime* rt, void* userdata) {
         if (kv.second) rt->markObj(kv.second);
     }
     for (const auto& kv : b->listeners_by_node) {
-        for (const auto& l : kv.second) rt->markVal(l->fn);
+        for (const auto& l : kv.second) {
+            rt->markVal(l->fn);
+            rt->markVal(l->als);
+        }
     }
     for (JSVal v : b->deferred_errors) rt->markVal(v);
     for (const auto* list : {&b->frame_callbacks, &b->frame_running}) {
