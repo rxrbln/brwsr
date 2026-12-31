@@ -1983,6 +1983,29 @@ const xhr = (n, u, cred) => new Promise(done => {
     CHECK(other.requests("DELETE ").empty() && other.requests("OPTIONS /noPreflight").size() == 1);
 }
 
+// The same for a link: a frame that leaves for about:blank by itself does not become part of the page
+void test_blank_link_owner() {
+    std::string frame_url;
+    TestServer srv([&](const std::string& req) {
+        if (req.compare(0, 9, "GET /link") == 0) return html("<body style='margin:0'><a style='display:block;height:60px' href='about:blank'>go</a>");
+        return html("<body style='margin:0'><iframe style='display:block;border:0;width:300px;height:100px' src='" + frame_url + "/link'></iframe><script>"
+                    "const f = document.querySelector('iframe'); let n = 0;"
+                    "const see = () => { try { return !!f.contentDocument.body; } catch (_) { return false; } };"
+                    "f.onload = () => console.log('load ' + ++n + ' ' + see());</script>");
+    });
+    for (const char* host : {"localhost", "127.0.0.1"}) {
+        const std::string own = std::strcmp(host, "localhost") == 0 ? "false" : "true";
+        frame_url = srv.url("", host);
+        Browser b(800, 600, true);
+        if (!b.js_engine().available()) return;
+        CHECK(b.navigate(srv.url("/page")));
+        CHECK(line_in(console_until(b, "\nload 1 " + own + "\n"), "load 1 " + own));
+        b.render_software();
+        click_at(b, 20, 20);
+        CHECK(line_in(console_until(b, "\nload 2 "), "load 2 " + own));
+    }
+}
+
 // The document that is still loaded counts, not the attributes that the page changes around it
 void test_frame_keeps_origin() {
     std::string other_url;
@@ -2300,6 +2323,7 @@ void run_net_tests() {
     test_page_navigations();
     test_frame_navigation_targets();
     test_blank_navigation_owner();
+    test_blank_link_owner();
     test_page_fetch();
     test_csp_after_redirects();
     test_one_user_agent();
