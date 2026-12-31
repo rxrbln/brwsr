@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "css/css.h"
+#include "css/style.h"
 #include "core/str.h"
 #include "core/url.h"
 
@@ -1232,6 +1233,145 @@ size_t find_url_fn_ci(std::string_view s, size_t from) {
     return std::string_view::npos;
 }
 
+// Splits a descriptor at a separator outside of quotes and brackets.
+std::vector<std::string_view> split_descriptor(std::string_view v, char sep) {
+    std::vector<std::string_view> out;
+    size_t start = 0;
+    int depth = 0;
+    char quote = 0;
+    for (size_t i = 0; i <= v.size(); ++i) {
+        const char c = i < v.size() ? v[i] : sep;
+        if (i < v.size()) {
+            if (c == '\\') { i += i + 1 < v.size(); continue; }
+            if (quote) { if (c == quote) quote = 0; continue; }
+            if (c == '"' || c == '\'') { quote = c; continue; }
+            if (c == '(') ++depth;
+            else if (c == ')' && --depth == 0 && sep == ' ') { // functions need no space after them
+                out.push_back(trim_view(v.substr(start, i + 1 - start)));
+                start = i + 1;
+                continue;
+            }
+            if (depth > 0) continue;
+        }
+        const bool cut = sep == ' ' ? c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' : c == sep;
+        if (!cut) continue;
+        if (const auto item = trim_view(v.substr(start, i - start)); !item.empty()) out.push_back(item);
+        start = i + 1;
+    }
+    return out;
+}
+
+// One range of unicode-range: U+26, U+0-7F, U+4??
+bool parse_unicode_range(std::string_view v, std::pair<uint32_t, uint32_t>& out) {
+    if (v.size() < 3 || (v[0] != 'U' && v[0] != 'u') || v[1] != '+') return false;
+    v.remove_prefix(2);
+    uint32_t lo = 0, hi = 0;
+    size_t digits = 0, i = 0;
+    bool wild = false;
+    auto digit = [](char c) { return c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : c >= 'A' && c <= 'F' ? c - 'A' + 10 : -1; };
+    for (; i < v.size() && v[i] != '-'; ++i, ++digits) {
+        const int d = digit(v[i]);
+        if (digits == 6 || (v[i] != '?' && (d < 0 || wild))) return false;
+        wild |= v[i] == '?';
+        lo = lo << 4 | static_cast<uint32_t>(wild ? 0 : d);
+        hi = hi << 4 | static_cast<uint32_t>(wild ? 15 : d);
+    }
+    if (!digits) return false;
+    if (i < v.size()) {
+        if (wild || ++i == v.size() || v.size() - i > 6) return false;
+        for (hi = 0; i < v.size(); ++i) {
+            const int d = digit(v[i]);
+            if (d < 0) return false;
+            hi = hi << 4 | static_cast<uint32_t>(d);
+        }
+    }
+    out = {lo, std::min(hi, 0x10FFFFu)};
+    return lo <= out.second;
+}
+
+// The url() of one item of `src`, empty if the format cannot be used
+std::string font_source(std::string_view item, const Url& base) {
+    std::string url;
+    for (const std::string_view part : split_descriptor(item, ' ')) {
+        const size_t open = part.find('(');
+        if (open == std::string_view::npos || part.back() != ')') return {};
+        const std::string name = ascii_lower(part.substr(0, open));
+        std::string_view arg = trim_view(part.substr(open + 1, part.size() - open - 2));
+        if (arg.size() >= 2 && (arg.front() == '"' || arg.front() == '\'') && arg.back() == arg.front()) arg = arg.substr(1, arg.size() - 2);
+        if (name == "url") {
+            url = resolve_css_ref(arg, base);
+        } else if (name == "format") {
+            std::string f = ascii_lower(arg);
+            if (const size_t v = f.rfind("-variations"); v != std::string::npos) f.resize(v);
+            if (f != "woff2" && f != "woff" && f != "truetype" && f != "opentype" && f != "collection") return {};
+            return url;
+        } else if (name != "tech") {
+            return {};
+        }
+    }
+    // Without a format the name shows the types that are not supported
+    const std::string path = ascii_lower(std::string_view(url).substr(0, url.find_first_of("?#")));
+    const auto ends = [&](std::string_view e) { return path.size() >= e.size() && path.compare(path.size() - e.size(), e.size(), e) == 0; };
+    return ends(".eot") || ends(".svg") ? std::string() : url;
+}
+
+FontFaceRule parse_font_face(std::string_view body, const Url& base) {
+    FontFaceRule ff;
+    for (const auto& d : parse_inline_style(body)) {
+        const auto parts = split_descriptor(d.value, ' ');
+        if (parts.empty()) continue;
+        // One or two values, the second one is the end of a range
+        auto range = [&](size_t from, auto&& value, float& lo, float& hi) {
+            float a = 0.0f, b = 0.0f;
+            if (parts.size() <= from || parts.size() > from + 2 || !value(parts[from], a) || !value(parts.back(), b)) return;
+            lo = std::min(a, b);
+            hi = std::max(a, b);
+        };
+        if (d.property == "font-family") {
+            ff.family = normalize_font_family_name(d.value);
+        } else if (d.property == "font-weight") {
+            range(0, [](std::string_view v, float& out) {
+                if (ascii_ieq(v, "normal")) out = 400.0f;
+                else if (ascii_ieq(v, "bold")) out = 700.0f;
+                else return parse_float(v, out) && out >= 1.0f && out <= 1000.0f;
+                return true;
+            }, ff.weight_min, ff.weight_max);
+        } else if (d.property == "font-stretch" || d.property == "font-width") {
+            range(0, [](std::string_view v, float& out) {
+                static constexpr std::pair<std::string_view, float> names[] = {
+                    {"ultra-condensed", 50.0f}, {"extra-condensed", 62.5f}, {"condensed", 75.0f}, {"semi-condensed", 87.5f}, {"normal", 100.0f},
+                    {"semi-expanded", 112.5f}, {"expanded", 125.0f}, {"extra-expanded", 150.0f}, {"ultra-expanded", 200.0f}};
+                for (const auto& n : names) if (ascii_ieq(v, n.first)) { out = n.second; return true; }
+                return v.size() > 1 && v.back() == '%' && parse_float(v.substr(0, v.size() - 1), out) && out >= 0.0f;
+            }, ff.stretch_min, ff.stretch_max);
+        } else if (d.property == "font-style") {
+            ff.italic = ascii_ieq(parts[0], "italic") || ascii_ieq(parts[0], "oblique");
+            float lo = 14.0f, hi = 14.0f;
+            range(1, [](std::string_view v, float& out) {
+                return v.size() > 3 && ascii_ieq(v.substr(v.size() - 3), "deg") && parse_float(v.substr(0, v.size() - 3), out);
+            }, lo, hi);
+            ff.upright = !ff.italic || (lo <= 0.0f && hi >= 0.0f);
+            if (lo == 0.0f && hi == 0.0f) ff.italic = false;
+        } else if (d.property == "unicode-range") {
+            std::vector<std::pair<uint32_t, uint32_t>> ranges;
+            std::pair<uint32_t, uint32_t> r;
+            bool ok = true;
+            for (const auto item : split_descriptor(d.value, ',')) {
+                ok = ok && parse_unicode_range(item, r);
+                ranges.push_back(r);
+            }
+            if (ok) ff.ranges = std::move(ranges);
+        } else if (d.property == "src") {
+            std::vector<std::string> srcs;
+            for (const auto item : split_descriptor(d.value, ','))
+                if (std::string u = font_source(item, base); !u.empty()) srcs.push_back(std::move(u));
+            if (!srcs.empty()) ff.srcs = std::move(srcs);
+        }
+    }
+    if (!ff.srcs.empty()) ff.src_url = ff.srcs.front();
+    return ff;
+}
+
 void rewrite_css_urls(std::string& val, const Url& base) {
     if (!base.valid || val.size() < 5) return;
     size_t u = find_url_fn_ci(val, 0);
@@ -1654,62 +1794,7 @@ void parse_rules_into(std::string_view s, Stylesheet& sheet, uint32_t& order, co
                     if (!kr.stops.empty()) sheet.keyframes.push_back(std::move(kr));
                 }
             } else if (ascii_istarts_with(prelude, "@font-face")) {
-                FontFaceRule ff;
-                for (const auto& d : parse_inline_style(body)) {
-                    if (d.property == "font-family") {
-                        std::string_view fv = trim_view(d.value);
-                        if (fv.size() >= 2 && (fv.front() == '"' || fv.front() == '\''))
-                            fv = fv.substr(1, fv.size() - 2);
-                        ff.family = ascii_lower(fv);
-                    } else if (d.property == "font-weight") {
-                        int w = 400;
-                        if (ascii_ieq(d.value, "bold")) w = 700;
-                        else if (parse_int(d.value, w)) {}
-                        ff.weight = w;
-                    } else if (d.property == "font-style") {
-                        ff.italic = ascii_ieq(d.value, "italic") || ascii_ieq(d.value, "oblique");
-                    } else if (d.property == "src") {
-                        size_t u = find_url_fn_ci(d.value, 0);
-                        int best_rank = 0; // 0=none, 1=fallback, 2=woff/ttf/otf, 3=woff2
-                        while (u != std::string_view::npos) {
-                            size_t c = d.value.find(')', u + 4);
-                            if (c == std::string::npos) break;
-                            std::string_view raw = trim_view(std::string_view(d.value).substr(u + 4, c - u - 4));
-                            if (raw.size() >= 2 && (raw.front() == '"' || raw.front() == '\''))
-                                raw = raw.substr(1, raw.size() - 2);
-                            std::string low = ascii_lower(raw);
-                            size_t comma = d.value.find(',', c + 1);
-                            std::string tail = ascii_lower(std::string_view(d.value).substr(
-                                c + 1, (comma == std::string::npos ? d.value.size() : comma) - (c + 1)));
-                            // Reject unsupported legacy formats (embedded-opentype .eot, SVG fonts);
-                            // prefer WOFF2 > TTF/OTF/WOFF1.
-                            bool unsupported = (low.find(".eot") != std::string::npos ||
-                                                tail.find("embedded-opentype") != std::string::npos ||
-                                                low.find(".svg") != std::string::npos ||
-                                                tail.find("svg") != std::string::npos);
-                            int rank = 0;
-                            if (!unsupported) {
-                                if (low.find(".woff2") != std::string::npos || tail.find("woff2") != std::string::npos)
-                                    rank = 3;
-                                else if (low.find(".ttf") != std::string::npos ||
-                                         low.find(".otf") != std::string::npos ||
-                                         low.find(".woff") != std::string::npos ||
-                                         tail.find("truetype") != std::string::npos ||
-                                         tail.find("opentype") != std::string::npos ||
-                                         tail.find("woff") != std::string::npos)
-                                    rank = 2;
-                                else
-                                    rank = 1;
-                            }
-                            if (rank > best_rank) {
-                                best_rank = rank;
-                                ff.src_url = resolve_css_ref(raw, base);
-                            }
-                            if (best_rank == 3) break;
-                            u = find_url_fn_ci(d.value, c + 1);
-                        }
-                    }
-                }
+                FontFaceRule ff = parse_font_face(body, base);
                 if (!ff.family.empty() && !ff.src_url.empty()) sheet.font_faces.push_back(std::move(ff));
             }
             continue;

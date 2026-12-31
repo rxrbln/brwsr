@@ -432,9 +432,12 @@ struct KeyframesRule {
 
 struct FontFaceRule {
     std::string family;
-    std::string src_url;
-    int         weight = 400;
-    bool        italic = false;
+    std::string src_url;                               // the first of `srcs`
+    std::vector<std::string> srcs;                     // in the order to try them, formats that cannot be used are left out
+    float       weight_min = 400.0f, weight_max = 400.0f;
+    float       stretch_min = 100.0f, stretch_max = 100.0f; // percent
+    bool        italic = false, upright = true;
+    std::vector<std::pair<uint32_t, uint32_t>> ranges; // unicode-range, empty for all characters
 };
 
 struct Stylesheet {

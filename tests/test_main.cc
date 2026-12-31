@@ -71,6 +71,8 @@
 
 void run_gfx_tests();
 extern int g_gfx_pass, g_gfx_fail;
+void run_font_tests();
+extern int g_font_pass, g_font_fail;
 
 namespace {
 
@@ -11105,6 +11107,9 @@ int main(int argc, char** argv) {
     run_gfx_tests();
     g_pass += g_gfx_pass;
     g_fail += g_gfx_fail;
+    run_font_tests();
+    g_pass += g_font_pass;
+    g_fail += g_font_fail;
     run_css_tests();
     test_url();
     test_address_bar();

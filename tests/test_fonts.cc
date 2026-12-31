@@ -1,0 +1,410 @@
+// Tests for font files, @font-face matching and loading
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
+#include "browser/browser.h"
+#include "core/str.h"
+#include "css/css.h"
+#include "gfx/font.h"
+#include "gfx/font_file.h"
+
+#include <cmath>
+#include <cstdio>
+#include <string>
+#include <utility>
+#include <vector>
+
+void run_font_tests();
+extern int g_font_pass, g_font_fail;
+int g_font_pass = 0, g_font_fail = 0;
+
+namespace {
+
+using namespace brwsr;
+
+#define CHECK(cond) do { \
+    if (cond) { ++g_font_pass; } \
+    else { ++g_font_fail; std::fprintf(stderr, "FAIL [%s:%d]: %s\n", __FILE__, __LINE__, #cond); } \
+} while (0)
+
+using Bytes = std::vector<uint8_t>;
+
+void u8(Bytes& b, int v) { b.push_back(static_cast<uint8_t>(v)); }
+void u16(Bytes& b, int v) { u8(b, v >> 8); u8(b, v); }
+void u32(Bytes& b, uint32_t v) { u16(b, static_cast<int>(v >> 16)); u16(b, static_cast<int>(v & 0xFFFFu)); }
+void add(Bytes& b, const Bytes& o) { b.insert(b.end(), o.begin(), o.end()); }
+
+// A rectangle from the base line at the origin
+struct Glyph { uint32_t cp; int advance, width, height; };
+
+struct FontOptions {
+    int ascent = 800, descent = -200;
+    bool cff = false;
+    bool variable = false; // wght 100 to 900, the heaviest is 200 units wider
+    bool avar = false;     // half way to the heaviest is a quarter
+};
+
+Bytes cff_index(const std::vector<Bytes>& items) {
+    Bytes b;
+    u16(b, static_cast<int>(items.size()));
+    if (items.empty()) return b;
+    u8(b, 2);
+    int off = 1;
+    for (const Bytes& i : items) { u16(b, off); off += static_cast<int>(i.size()); }
+    u16(b, off);
+    for (const Bytes& i : items) add(b, i);
+    return b;
+}
+
+Bytes cff_table(const std::vector<Glyph>& glyphs) {
+    auto num = [](Bytes& b, int v) { u8(b, 28); u16(b, v); };
+    Bytes subr; // the rest of a rectangle: height, -width hlineto
+    u8(subr, 6);
+    u8(subr, 11);
+    std::vector<Bytes> chars;
+    for (size_t i = 0; i <= glyphs.size(); ++i) {
+        const Glyph g = i ? glyphs[i - 1] : Glyph{0, 0, 10, 10};
+        Bytes c;
+        num(c, g.advance); // width
+        num(c, 0);
+        u8(c, 22); // 0 hmoveto
+        num(c, g.width);
+        num(c, g.height);
+        num(c, -g.width);
+        num(c, -107);
+        u8(c, 29); // callgsubr 0
+        u8(c, 14);
+        chars.push_back(std::move(c));
+    }
+    Bytes head;
+    for (const int v : {1, 0, 4, 2}) u8(head, v);
+    add(head, cff_index({{'F'}}));
+    Bytes tail = cff_index({});
+    add(tail, cff_index({subr}));
+    const size_t dict_size = 5 + 1, at = head.size() + cff_index({Bytes(dict_size)}).size() + tail.size();
+    Bytes dict;
+    u8(dict, 29);
+    u32(dict, static_cast<uint32_t>(at));
+    u8(dict, 17);
+    add(head, cff_index({dict}));
+    add(head, tail);
+    add(head, cff_index(chars));
+    return head;
+}
+
+Bytes make_font(const std::vector<Glyph>& glyphs, const FontOptions& opt = {}) {
+    const int count = static_cast<int>(glyphs.size()) + 1;
+    Bytes head(54), hhea(36), hmtx, maxp, cmap, glyf, loca;
+    head[18] = 1000 >> 8;
+    head[19] = 1000 & 255;
+    head[51] = 1; // long offsets
+    auto put = [](Bytes& b, size_t at, int v) { b[at] = static_cast<uint8_t>(v >> 8); b[at + 1] = static_cast<uint8_t>(v); };
+    put(hhea, 4, opt.ascent);
+    put(hhea, 6, opt.descent);
+    put(hhea, 34, count);
+    u32(maxp, 0x00010000u);
+    u16(maxp, count);
+    maxp.resize(32);
+    u32(loca, 0);
+    u16(hmtx, 500);
+    u16(hmtx, 0);
+    u32(loca, 0);
+    for (const Glyph& g : glyphs) {
+        u16(hmtx, g.advance);
+        u16(hmtx, 0);
+        if (g.width) {
+            for (const int v : {1, 0, 0, g.width, g.height, 3, 0}) u16(glyf, v); // one contour, bounds, last point, no instructions
+            for (int i = 0; i < 4; ++i) u8(glyf, 1);
+            for (const int v : {0, g.width, 0, -g.width, 0, 0, g.height, 0}) u16(glyf, v);
+        }
+        u32(loca, static_cast<uint32_t>(glyf.size()));
+    }
+    for (const int v : {0, 1, 3, 10, 0, 12, 12, 0}) u16(cmap, v);
+    u32(cmap, static_cast<uint32_t>(16 + glyphs.size() * 12));
+    u32(cmap, 0);
+    u32(cmap, static_cast<uint32_t>(glyphs.size()));
+    for (size_t i = 0; i < glyphs.size(); ++i) { u32(cmap, glyphs[i].cp); u32(cmap, glyphs[i].cp); u32(cmap, static_cast<uint32_t>(i + 1)); }
+
+    std::vector<std::pair<std::string, Bytes>> tables = {{"cmap", cmap}, {"head", head}, {"hhea", hhea}, {"hmtx", hmtx}, {"maxp", maxp}};
+    if (opt.cff) {
+        tables.push_back({"CFF ", cff_table(glyphs)});
+    } else {
+        tables.push_back({"glyf", glyf});
+        tables.push_back({"loca", loca});
+    }
+    if (opt.variable) {
+        Bytes fvar, gvar, data;
+        for (const int v : {1, 0, 16, 2, 1, 20, 0, 8}) u16(fvar, v);
+        add(fvar, {'w', 'g', 'h', 't'});
+        for (const int v : {100, 0, 400, 0, 900, 0, 0, 256}) u16(fvar, v);
+        // The lower right corner and the advance move, the upper right corner follows
+        for (const int v : {1, 10, 14, 0xA000, 0x4000}) u16(data, v);
+        for (const int v : {3, 2, 0, 1, 4, 0x42, 0, 0, 0, 200, 0, 200, 0x82}) u8(data, v);
+        u8(data, 0);
+        for (const int v : {1, 0, 1, 0, 0, 0, count, 1}) u16(gvar, v);
+        u32(gvar, static_cast<uint32_t>(20 + (count + 1) * 4));
+        u32(gvar, 0);
+        for (int i = 0; i < count; ++i) u32(gvar, static_cast<uint32_t>(static_cast<size_t>(i) * data.size()));
+        for (int i = 1; i < count; ++i) add(gvar, data);
+        tables.push_back({"fvar", fvar});
+        tables.push_back({"gvar", gvar});
+    }
+    if (opt.avar) {
+        Bytes avar;
+        for (const int v : {1, 0, 0, 1, 4, -0x4000, -0x4000, 0, 0, 0x2000, 0x1000, 0x4000, 0x4000}) u16(avar, v);
+        tables.push_back({"avar", avar});
+    }
+    Bytes out;
+    u32(out, opt.cff ? 0x4F54544Fu : 0x00010000u);
+    u16(out, static_cast<int>(tables.size()));
+    out.resize(12);
+    size_t at = 12 + tables.size() * 16;
+    for (const auto& [name, t] : tables) {
+        out.insert(out.end(), name.begin(), name.end());
+        u32(out, 0);
+        u32(out, static_cast<uint32_t>(at));
+        u32(out, static_cast<uint32_t>(t.size()));
+        at += (t.size() + 3) & ~size_t{3};
+    }
+    for (const auto& [name, t] : tables) { add(out, t); out.resize((out.size() + 3) & ~size_t{3}); }
+    return out;
+}
+
+std::string data_url(const Bytes& b) {
+    static constexpr char kDigits[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    std::string s = "data:font/ttf;base64,";
+    for (size_t i = 0; i < b.size(); i += 3) {
+        const uint32_t v = static_cast<uint32_t>(b[i]) << 16 | (i + 1 < b.size() ? b[i + 1] : 0u) << 8 | (i + 2 < b.size() ? b[i + 2] : 0u);
+        for (size_t k = 0; k < 4; ++k) s += k <= b.size() - i ? kDigits[v >> (18 - 6 * k) & 63] : '=';
+    }
+    return s;
+}
+
+bool near(float a, float b, float tol = 0.02f) {
+    if (std::fabs(a - b) <= tol) return true;
+    std::fprintf(stderr, "  got %g want %g\n", static_cast<double>(a), static_cast<double>(b));
+    return false;
+}
+
+// Sum of the coverage in pixels
+float ink(const GlyphBitmap& g) {
+    float sum = 0.0f;
+    for (const uint8_t a : g.alpha) sum += static_cast<float>(a) / 255.0f;
+    return sum;
+}
+
+void test_font_file() {
+    const std::vector<Glyph> glyphs = {{'A', 700, 600, 800}, {'B', 500, 400, 400}, {0x1F600, 1000, 1000, 1000}, {' ', 300, 0, 0}};
+    for (const bool cff : {false, true}) {
+        FontOptions opt;
+        opt.cff = cff;
+        opt.ascent = 1200; // the size is that of the em, not of ascent and descent
+        opt.descent = -400;
+        const auto f = FontFile::load(make_font(glyphs, opt));
+        CHECK(f != nullptr);
+        if (!f) continue;
+        CHECK(f->glyph_index('A') == 1 && f->glyph_index(0x1F600) == 3 && f->glyph_index('C') == 0);
+        CHECK(near(f->advance(1, 20.0f), 14.0f) && near(f->advance(1, 14.4f), 10.08f));
+        CHECK(!f->instance(700.0f, false, 20.0f));
+        float a = 0.0f, d = 0.0f, gap = 1.0f;
+        f->vmetrics(20.0f, a, d, gap);
+        CHECK(near(a, 24.0f) && near(d, 8.0f) && near(gap, 0.0f));
+        GlyphBitmap g;
+        f->rasterize(1, 20.0f, {}, g);
+        CHECK(g.width == 12 && g.height == 16 && g.bearing_x == 0 && g.bearing_y == 16 && near(ink(g), 192.0f, 0.1f));
+        f->rasterize(1, 20.0f, {true, false}, g);
+        CHECK(g.advance == 14.0f && ink(g) > 200.0f && ink(g) < 240.0f); // bold
+        f->rasterize(1, 20.0f, {false, true}, g);
+        CHECK(g.width == 16 && near(ink(g), 192.0f, 1.0f)); // slanted by a quarter of the height
+        f->rasterize(4, 20.0f, {}, g);
+        CHECK(g.alpha.empty() && near(g.advance, 6.0f));
+        f->rasterize(9999, 20.0f, {}, g);
+        CHECK(g.alpha.empty());
+    }
+}
+
+void test_variable_font() {
+    FontOptions opt;
+    opt.variable = true;
+    const std::vector<Glyph> glyphs = {{'A', 700, 600, 800}};
+    const auto f = FontFile::load(make_font(glyphs, opt));
+    CHECK(f && f->has_axis("wght") && !f->has_axis("opsz"));
+    if (!f) return;
+    const struct { float weight, width; } steps[] = {{400, 60}, {900, 80}, {650, 70}, {100, 60}, {1000, 80}};
+    for (const auto& s : steps) {
+        const auto i = f->instance(s.weight, false, 100.0f);
+        CHECK(i != nullptr);
+        if (!i) continue;
+        GlyphBitmap g;
+        i->rasterize(1, 100.0f, {}, g);
+        CHECK(near(i->advance(1, 100.0f), s.width + 10.0f) && near(ink(g), s.width * 80.0f, 2.0f));
+    }
+    opt.avar = true;
+    const auto bent = FontFile::load(make_font(glyphs, opt));
+    const auto half = bent ? bent->instance(650.0f, false, 100.0f) : nullptr;
+    CHECK(half && near(half->advance(1, 100.0f), 75.0f));
+}
+
+// Whatever is broken in a file, it must be read safely.
+void test_damaged_fonts() {
+    uint32_t seed = 0x12345678u;
+    auto next = [&] { seed ^= seed << 13; seed ^= seed >> 17; seed ^= seed << 5; return seed; };
+    size_t loaded = 0;
+    for (const int kind : {0, 1, 2}) {
+        FontOptions opt;
+        opt.cff = kind == 1;
+        opt.variable = opt.avar = kind == 2;
+        const Bytes good = make_font({{'A', 700, 600, 800}, {'B', 500, 400, 400}}, opt);
+        for (size_t round = 0; round < 3000; ++round) {
+            Bytes bad = good;
+            if (round % 4 == 0) bad.resize(next() % bad.size());
+            else for (uint32_t k = next() % 4u + 1u; k; --k) bad[next() % bad.size()] = static_cast<uint8_t>(next());
+            auto f = FontFile::load(std::move(bad));
+            if (!f) continue;
+            ++loaded;
+            if (auto v = f->instance(800.0f, true, 20.0f)) f = v;
+            GlyphBitmap g;
+            for (const uint32_t gid : {0u, 1u, f->glyph_index('B'), 65535u}) f->rasterize(gid, 20.0f, {round % 2 == 0, round % 3 == 0}, g);
+        }
+    }
+    CHECK(loaded > 3000);
+}
+
+void test_font_face_rules() {
+    const auto sheet = parse_css(R"CSS(
+        @font-face { font-family: "Two  Words"; font-weight: 100 900; font-stretch: 75% 125%; font-style: oblique 0deg 12deg;
+                     unicode-range: U+0-7F, u+4??, U+1F600; src: local("X"), url(a.eot), url("b.svg#i") format("svg"), url('c,d.woff2') format("woff2-variations"), url(e.ttf); }
+        @font-face { font-family: b; font-weight: bold; font-style: italic; src: url(old.eot); src: url(x.bin) format('embedded-opentype'), url(y) format(woff), url(data:font/woff2;base64,AA,BB) }
+        @font-face { font-family: c; src: url(c); unicode-range: U+110000-2 }
+        @font-face { font-family: d; src: local(d) }
+    )CSS", 800, 600);
+    CHECK(sheet.font_faces.size() == 3);
+    if (sheet.font_faces.size() != 3) return;
+    const auto& a = sheet.font_faces[0];
+    CHECK(a.family == "two words" && a.weight_min == 100.0f && a.weight_max == 900.0f && a.stretch_min == 75.0f && a.stretch_max == 125.0f);
+    CHECK(a.italic && a.upright);
+    CHECK((a.ranges == std::vector<std::pair<uint32_t, uint32_t>>{{0, 0x7F}, {0x400, 0x4FF}, {0x1F600, 0x1F600}}));
+    CHECK((a.srcs == std::vector<std::string>{"c,d.woff2", "e.ttf"}));
+    const auto& b = sheet.font_faces[1];
+    CHECK(b.weight_min == 700.0f && b.weight_max == 700.0f && b.italic && !b.upright && b.ranges.empty());
+    CHECK((b.srcs == std::vector<std::string>{"y", "data:font/woff2;base64,AA,BB"}) && b.src_url == "y");
+    CHECK(sheet.font_faces[2].ranges.empty() && sheet.font_faces[2].weight_min == 400.0f);
+}
+
+FontFaceDecl decl(float weight, std::vector<std::string> urls, std::vector<std::pair<uint32_t, uint32_t>> ranges = {}, bool italic = false) {
+    FontFaceDecl d;
+    d.family = "f";
+    d.weight_min = d.weight_max = weight;
+    d.italic = italic;
+    d.upright = !italic;
+    d.urls = std::move(urls);
+    d.ranges = std::move(ranges);
+    return d;
+}
+
+void test_font_loading() {
+    const auto list = make_font_family_list({"f"});
+    auto width = [&](FontEngine& e, const char* text, int weight = 400, bool italic = false) {
+        return e.measure_text(text, FontFamily::Sans, 100.0f, weight, italic, list.get());
+    };
+    auto font = [](int advance) {
+        const Bytes b = make_font({{'A', advance, advance, 800}, {'B', advance, advance, 800}, {' ', advance, 0, 0}});
+        return FontEngine::prepare_font(b.data(), b.size());
+    };
+    using Urls = std::vector<std::string>;
+    {
+        FontEngine e;
+        const float system = width(e, "A");
+        e.declare_fonts({decl(400, {"latin"}, {{0x20, 0x41}}), decl(400, {"rest"}, {{0x42, 0xFFFF}}), decl(700, {"bold"})});
+        CHECK(!e.wants_fonts());
+        CHECK(near(width(e, "A"), system) && (e.take_wanted_fonts() == Urls{"latin"}));
+        CHECK(!e.wants_fonts() && !e.has_web_font("f"));
+        e.finish_font("latin", font(1000));
+        CHECK(near(width(e, "A"), 100.0f) && !e.wants_fonts() && e.has_web_font("f"));
+        // The second part has the same style and does not replace the first
+        width(e, "AB");
+        CHECK((e.take_wanted_fonts() == Urls{"rest"}));
+        e.finish_font("rest", font(500));
+        CHECK(near(width(e, "AB"), 150.0f) && near(width(e, "BAB"), 200.0f));
+        // Files that are loaded are kept when the sheets change
+        e.declare_fonts({decl(700, {"bold"}), decl(400, {"latin"})});
+        CHECK(near(width(e, "AB"), 200.0f) && !e.wants_fonts());
+        e.declare_fonts({});
+        CHECK(near(width(e, "A"), system) && !e.has_web_font("f"));
+    }
+    {
+        // Weights: 500 looks at 400 first, 600 upwards, 300 downwards
+        FontEngine e;
+        e.declare_fonts({decl(200, {"200"}), decl(400, {"400"}), decl(800, {"800"}), decl(400, {"400i"}, {}, true)});
+        const struct { int weight; bool italic; const char* url; int advance; } uses[] = {
+            {500, false, "400", 400}, {600, false, "800", 800}, {300, false, "200", 200}, {900, true, "400i", 450}, {450, false, "400", 400}, {700, false, "800", 800}};
+        for (const auto& u : uses) {
+            width(e, "A", u.weight, u.italic);
+            for (const std::string& url : e.take_wanted_fonts()) { CHECK(url == u.url); e.finish_font(url, font(u.advance)); }
+            CHECK(near(width(e, "A", u.weight, u.italic), static_cast<float>(u.advance) / 10.0f));
+        }
+        CHECK(e.loaded_web_font_count() == 4);
+    }
+    {
+        // The next source follows a broken one, and a failed face leaves the text to the next family
+        FontEngine e;
+        const float system = width(e, "A");
+        e.declare_fonts({decl(400, {"one", "two", "three"})});
+        width(e, "A");
+        CHECK((e.take_wanted_fonts() == Urls{"one"}));
+        e.finish_font("one", nullptr);
+        CHECK(e.wants_fonts() && (e.take_wanted_fonts() == Urls{"two"}));
+        e.finish_font("two", font(900));
+        CHECK(near(width(e, "A"), 90.0f));
+        e.declare_fonts({decl(400, {"x"})});
+        width(e, "A");
+        CHECK((e.take_wanted_fonts() == Urls{"x"}));
+        e.cancel_font_loads();
+        width(e, "A");
+        CHECK((e.take_wanted_fonts() == Urls{"x"}));
+        e.finish_font("x", nullptr);
+        CHECK(near(width(e, "A"), system) && !e.wants_fonts());
+        const Bytes junk(100, 7);
+        CHECK(!FontEngine::prepare_font(junk.data(), junk.size()));
+    }
+}
+
+void test_fonts_on_page() {
+    const std::vector<Glyph> box = {{'A', 1000, 1000, 800}, {'B', 300, 300, 800}};
+    FontOptions variable;
+    variable.variable = true;
+    std::string css;
+    // Rules that no text uses do not keep others from being loaded
+    for (int i = 0; i < 12; ++i)
+        css += "@font-face{font-family:U" + std::to_string(i) + ";src:url(" + data_url(make_font({{'A', 100 + i, 100, 100}})) + ")}";
+    css += "@font-face{font-family:P;unicode-range:U+41;src:url(" + data_url(make_font(box)) + ")}";
+    css += "@font-face{font-family:P;unicode-range:U+42-5A;src:url(" + data_url(make_font({{'A', 500, 500, 800}, {'B', 700, 700, 800}})) + ")}";
+    css += "@font-face{font-family:V;font-weight:100 900;src:local(\xE2\x98\xBA),url(data:font/woff2;base64,AAAA)format(\"woff2\"),url(" + data_url(make_font({{'A', 700, 600, 800}}, variable)) +
+           ")format(\"truetype\")}";
+    Browser b(800, 600, true);
+    b.load_html("<!DOCTYPE html><style>" + css + "body{margin:0;font-size:100px;line-height:100px}span{position:absolute;left:0}</style>"
+                "<span id=p style='top:0;font-family:P'>AB</span><span id=v style='top:100px;font:900 100px/100px V'>A</span>"
+                "<span id=n style='top:200px;font:100px/normal P'>A</span>", Url{});
+    b.render_software();
+    std::string s;
+    if (!b.js_engine().available()) return;
+    CHECK(b.js_engine().eval("['p','v','n'].map(i => { const r = document.getElementById(i).getBoundingClientRect(); return Math.round(r.width) + 'x' + Math.round(r.height); }).join(' ')", &s));
+    CHECK(s == "170x100 90x100 100x100");
+    if (s != "170x100 90x100 100x100") std::fprintf(stderr, "  got %s\n", s.c_str());
+    const auto& sw = b.software_renderer();
+    auto dark = [&](int x, int y) { return sw.pixels()[(static_cast<size_t>(y) * sw.width() + static_cast<size_t>(x)) * 4u] < 60; };
+    CHECK(dark(50, 40) && dark(98, 40) && dark(165, 40) && !dark(180, 40) && dark(78, 140) && !dark(84, 140));
+    const_cast<Document*>(b.document())->on_node_destroyed = nullptr;
+}
+
+} // namespace
+
+void run_font_tests() {
+    test_font_file();
+    test_variable_font();
+    test_damaged_fonts();
+    test_font_face_rules();
+    test_font_loading();
+    test_fonts_on_page();
+    std::fprintf(stderr, "font tests: %d passed, %d failed\n", g_font_pass, g_font_fail);
+}
