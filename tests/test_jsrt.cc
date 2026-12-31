@@ -7,6 +7,12 @@
 #include "html/parser.h"
 #include "js/js_engine.h"
 
+#include <netinet/in.h>
+#include <poll.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <memory>
@@ -37,6 +43,55 @@ struct Page {
         if (got != want) std::fprintf(stderr, "  got:  %s\n  want: %s\n", got.c_str(), want);
         return got == want;
     }
+};
+
+// Answers every request on a free loopback port with the same page
+class LoopbackServer {
+public:
+    explicit LoopbackServer(const std::string& body)
+        : _response("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nConnection: close\r\nContent-Length: " + std::to_string(body.size()) + "\r\n\r\n" + body) {
+        sockaddr_in a{};
+        a.sin_family = AF_INET;
+        a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        socklen_t len = sizeof(a);
+        _fd = ::socket(AF_INET, SOCK_STREAM, 0);
+        _ok = _fd >= 0 && ::bind(_fd, reinterpret_cast<sockaddr*>(&a), len) == 0 && ::listen(_fd, 8) == 0 &&
+              ::getsockname(_fd, reinterpret_cast<sockaddr*>(&a), &len) == 0;
+        _port = ntohs(a.sin_port);
+        if (_ok) _thread = std::thread([this] { run(); });
+    }
+    ~LoopbackServer() {
+        _stop = true;
+        if (_thread.joinable()) _thread.join();
+        if (_fd >= 0) ::close(_fd);
+    }
+    bool ok() const { return _ok; }
+    std::string url(const char* path) const { return "http://127.0.0.1:" + std::to_string(_port) + path; }
+
+private:
+    void run() {
+        while (!_stop) {
+            pollfd p{_fd, POLLIN, 0};
+            if (::poll(&p, 1, 20) <= 0) continue;
+            const int c = ::accept(_fd, nullptr, nullptr);
+            std::string req;
+            char buf[4096];
+            for (ssize_t n; req.find("\r\n\r\n") == std::string::npos && (n = ::recv(c, buf, sizeof(buf), 0)) > 0;) req.append(buf, static_cast<size_t>(n));
+            for (size_t off = 0; off < _response.size();) {
+                const ssize_t n = ::send(c, _response.data() + off, _response.size() - off, MSG_NOSIGNAL);
+                if (n <= 0) break;
+                off += static_cast<size_t>(n);
+            }
+            ::close(c);
+        }
+    }
+
+    std::string _response;
+    int _fd = -1;
+    uint16_t _port = 0;
+    bool _ok = false;
+    std::atomic<bool> _stop{false};
+    std::thread _thread;
 };
 
 void test_event_dispatch() {
@@ -500,6 +555,18 @@ void test_live_collections() {
                    "  if (a.children.length != [...a.childNodes].filter(x => x.nodeType == 1).length || a.childNodes[0] !== (a.firstChild || undefined)) bad++; } bad", "0"));
 }
 
+// The content of an <include-fragment> is not a page: nothing of it moves into a <head>
+void test_include_fragment() {
+    LoopbackServer server("<style>#a{height:13px}</style><p id=a>x</p>");
+    CHECK(server.ok());
+    brwsr::Browser b(800, 600, true);
+    CHECK(b.load_html("<body><include-fragment id=f src='/part'></include-fragment></body>", brwsr::Url::parse(server.url("/page"))));
+    b.update();
+    std::string got, err;
+    CHECK(b.js_engine().eval("document.getElementById('f').innerHTML + document.getElementById('a').offsetHeight", &got, &err));
+    CHECK(got == "<style>#a{height:13px}</style><p id=\"a\">x</p>13");
+}
+
 } // namespace
 
 void run_jsrt_tests() {
@@ -513,4 +580,5 @@ void run_jsrt_tests() {
     test_layout_reads();
     test_document_structure();
     test_live_collections();
+    test_include_fragment();
 }
