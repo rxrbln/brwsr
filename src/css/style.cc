@@ -3733,7 +3733,7 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
         else st.flex_dir = FlexDir::Row;
         break;
     case PropId::FlexWrap:
-        st.flex_wrap = (ascii_ieq(val, "wrap") || ascii_ieq(val, "wrap-reverse")) ? FlexWrap::Wrap : FlexWrap::NoWrap;
+        st.flex_wrap = ascii_ieq(val, "wrap") ? FlexWrap::Wrap : ascii_ieq(val, "wrap-reverse") ? FlexWrap::WrapReverse : FlexWrap::NoWrap;
         break;
     case PropId::FlexFlow: {
         // CSS Flexbox L1 §5.3: flex-flow shorthand resets both direction and wrap before applying tokens
@@ -3744,7 +3744,8 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
             else if (ascii_ieq(t, "column")) st.flex_dir = FlexDir::Column;
             else if (ascii_ieq(t, "row-reverse")) st.flex_dir = FlexDir::RowReverse;
             else if (ascii_ieq(t, "column-reverse")) st.flex_dir = FlexDir::ColumnReverse;
-            else if (ascii_ieq(t, "wrap") || ascii_ieq(t, "wrap-reverse")) st.flex_wrap = FlexWrap::Wrap;
+            else if (ascii_ieq(t, "wrap")) st.flex_wrap = FlexWrap::Wrap;
+            else if (ascii_ieq(t, "wrap-reverse")) st.flex_wrap = FlexWrap::WrapReverse;
             else if (ascii_ieq(t, "nowrap")) st.flex_wrap = FlexWrap::NoWrap;
         }
         break;

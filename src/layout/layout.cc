@@ -3034,7 +3034,7 @@ struct LayoutCtx {
                 fi.hypo = std::clamp(fi.basis, fi.min_w, fi.max_w);
             }
             float needed = fi.hypo + fi.mar_l + fi.mar_r + (lines.back().empty() ? 0.0f : st.col_gap);
-            if (st.flex_wrap == FlexWrap::Wrap && !lines.back().empty() && line_used + needed > content_w + 0.5f) {
+            if (st.flex_wrap != FlexWrap::NoWrap && !lines.back().empty() && line_used + needed > content_w + 0.5f) {
                 lines.emplace_back();
                 line_used = 0.0f;
                 needed = fi.hypo + fi.mar_l + fi.mar_r;
@@ -3043,7 +3043,8 @@ struct LayoutCtx {
             lines.back().push_back(std::move(fi));
         }
 
-        float cur_y = content_y;
+        struct LineSize { std::vector<float> target_w; float h = 0.0f, y = 0.0f; };
+        std::vector<LineSize> sizes(lines.size());
         for (size_t li = 0; li < lines.size(); ++li) {
             auto& line = lines[li];
             float total_gap = (line.size() > 1) ? st.col_gap * static_cast<float>(line.size() - 1) : 0.0f;
@@ -3066,7 +3067,7 @@ struct LayoutCtx {
                     const auto& cst = style_of(fi.node);
                     AlignItems al = (cst.align_self != AlignItems::Auto) ? cst.align_self : st.align_items;
                     float forced_h = -1.0f;
-                    if (lines.size() == 1 && content_h > 0.0f && al == AlignItems::Stretch &&
+                    if (lines.size() == 1 && content_h > 0.0f && al == AlignItems::Stretch && (st.flex_wrap == FlexWrap::NoWrap || st.align_content == JustifyContent::Stretch) &&
                         cst.height.is_auto() && !cst.margin.top.is_auto() && !cst.margin.bottom.is_auto()) {
                         float mt = len(cst.margin.top, content_w, cst.font_size);
                         float mb = len(cst.margin.bottom, content_w, cst.font_size);
@@ -3096,7 +3097,45 @@ struct LayoutCtx {
                 }
                 if (fi.laid) max_h = std::max(max_h, fi.laid->border_box.h + fi.laid->mar_t + fi.laid->mar_b);
             }
+            sizes[li] = {std::move(target_w), max_h, 0.0f};
+        }
 
+        // CSS Flexbox 9.4 step 8 and 9.6: the heights of the lines and where they are
+        const float vpb = st.box_sizing == BoxSizing::BorderBox ? box.pad_t + box.pad_b + st.border_top + st.border_bottom : 0.0f;
+        const float ch = std::max(0.0f, container_containing_h);
+        const bool known_h = content_h > 0.0f, back = st.flex_wrap == FlexWrap::WrapReverse;
+        float lines_h = st.row_gap * static_cast<float>(lines.size() - 1);
+        if (st.flex_wrap == FlexWrap::NoWrap) {
+            float& h = sizes[0].h;
+            if (known_h) h = content_h;
+            else {
+                if (has_definite_h(st.max_height, container_containing_h)) h = std::min(h, std::max(0.0f, len(st.max_height, ch, st.font_size) - vpb));
+                if (has_definite_h(st.min_height, container_containing_h)) h = std::max(h, len(st.min_height, ch, st.font_size) - vpb);
+            }
+            lines_h = h;
+        } else {
+            for (const LineSize& l : sizes) lines_h += l.h;
+            float inner_h = known_h ? content_h : lines_h, first = 0.0f, between = 0.0f;
+            if (!known_h && has_definite_h(st.max_height, container_containing_h)) inner_h = std::min(inner_h, std::max(0.0f, len(st.max_height, ch, st.font_size) - vpb));
+            if (!known_h && has_definite_h(st.min_height, container_containing_h)) inner_h = std::max(inner_h, len(st.min_height, ch, st.font_size) - vpb);
+            const float space = inner_h - lines_h;
+            if (st.align_content == JustifyContent::Stretch) {
+                for (LineSize& l : sizes) l.h += std::max(0.0f, space) / static_cast<float>(lines.size());
+            } else {
+                share_free_space(st.align_content, space, lines.size(), first, between);
+            }
+            float y = first;
+            for (LineSize& l : sizes) {
+                l.y = back ? inner_h - y - l.h : y;
+                y += l.h + st.row_gap + between;
+            }
+        }
+
+        for (size_t li = 0; li < lines.size(); ++li) {
+            auto& line = lines[li];
+            const std::vector<float>& target_w = sizes[li].target_w;
+            const float line_cross_h = sizes[li].h, cur_y = content_y + sizes[li].y;
+            const float total_gap = st.col_gap * static_cast<float>(line.size() - 1);
             float used_w = total_gap;
             int auto_margins = 0;
             for (const auto& fi : line) {
@@ -3123,17 +3162,6 @@ struct LayoutCtx {
                 }
             }
 
-            // CSS Flexbox L1 §9.4 step 8: single-line flex container with definite cross size
-            // uses the container's inner cross size for the flex line.
-            float line_cross_h = max_h;
-            if (lines.size() == 1 && content_h > 0.0f) {
-                line_cross_h = st.flex_wrap == FlexWrap::NoWrap ? content_h : std::max(max_h, content_h);
-            } else if (lines.size() == 1) {
-                const float vpb = st.box_sizing == BoxSizing::BorderBox ? box.pad_t + box.pad_b + st.border_top + st.border_bottom : 0.0f;
-                const float ch = std::max(0.0f, container_containing_h);
-                if (has_definite_h(st.max_height, container_containing_h)) line_cross_h = std::min(line_cross_h, std::max(0.0f, len(st.max_height, ch, st.font_size) - vpb));
-                if (has_definite_h(st.min_height, container_containing_h)) line_cross_h = std::max(line_cross_h, len(st.min_height, ch, st.font_size) - vpb);
-            }
             for (size_t i = 0; i < line.size(); ++i) {
                 auto& fi = line[i];
                 if (!fi.laid) continue;
@@ -3144,6 +3172,8 @@ struct LayoutCtx {
                 bool mb_auto = !fi.node->is_text() && fi.laid->style.margin.bottom.is_auto();
                 AlignItems al = (!fi.node->is_text() && fi.laid->style.align_self != AlignItems::Auto)
                     ? fi.laid->style.align_self : st.align_items;
+                if (back && al == AlignItems::FlexEnd) al = AlignItems::FlexStart;
+                else if (back && (al == AlignItems::FlexStart || (al == AlignItems::Stretch && !fi.node->is_text() && !fi.laid->style.height.is_auto()))) al = AlignItems::FlexEnd;
                 float iy = cur_y + fi.laid->mar_t;
                 if (mt_auto || mb_auto) {
                     float free_y = std::max(0.0f, line_cross_h - item_h);
@@ -3190,10 +3220,8 @@ struct LayoutCtx {
                     cur_pending_fixed->insert(cur_pending_fixed->end(), fi.pending_fixed.begin(), fi.pending_fixed.end());
                 box.children.push_back(std::move(fi.laid));
             }
-            cur_y += line_cross_h;
-            if (li + 1 < lines.size()) cur_y += st.row_gap;
         }
-        box.content_box.h = cur_y - content_y;
+        box.content_box.h = lines_h;
     }
 
     // repeat(auto-fill | auto-fit): as many tracks as fit; auto-fit drops the columns after those that the items need

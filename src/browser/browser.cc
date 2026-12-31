@@ -1996,7 +1996,7 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
             }
             return true;
         }
-        if (prop == "flex-wrap") { out = (st.flex_wrap == FlexWrap::Wrap) ? "wrap" : "nowrap"; return true; }
+        if (prop == "flex-wrap") { out = st.flex_wrap == FlexWrap::Wrap ? "wrap" : st.flex_wrap == FlexWrap::WrapReverse ? "wrap-reverse" : "nowrap"; return true; }
         if (prop == "justify-content" || prop == "align-content") {
             switch (prop == "align-content" ? st.align_content : st.justify_content) {
             case JustifyContent::Stretch:      out = "normal"; break;

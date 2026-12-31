@@ -2033,6 +2033,40 @@ void test_floats_in_lines() {
     }
 }
 
+// CSS Flexbox 9.4 to 9.6: heights of the lines and align-content; top and height as in the reference engine
+void test_flex_lines() {
+    Browser b(1280, 800, true);
+    b.load_html(R"_(<!doctype html><style>body{margin:0;font:16px/20px monospace}.g{display:flex;flex-wrap:wrap;width:100px;height:200px}.g>*{width:60px}i{display:block;height:20px}p{margin:0}</style>
+        <div class=g id=a0><i id=a1></i><i id=a2></i></div>
+        <div class=g id=b0><p id=b1>x</p><p id=b2>x</p></div>
+        <div class=g id=c0 style="align-content:flex-start"><p id=c1>x</p><p id=c2>x</p></div>
+        <div class=g id=d0 style="align-content:center"><p id=d1>x</p><p id=d2>x</p></div>
+        <div class=g id=e0 style="align-content:space-between"><p id=e1>x</p><p id=e2>x</p></div>
+        <div class=g id=f0 style="align-content:flex-end;align-items:center"><p id=f1>x</p><p id=f2>x</p></div>
+        <div class=g id=g0 style="align-items:center"><p id=g1>x</p><p id=g2>x</p></div>
+        <div class=g id=h0 style="height:auto;min-height:100px"><p id=h1>x</p><p id=h2>x</p></div>
+        <div class=g id=i0 style="align-items:center"><p id=i1>x</p></div>
+        <div class=g id=j0 style="align-content:center"><p id=j1>x</p></div>
+        <div class=g id=k0 style="flex-wrap:nowrap;align-content:center"><p id=k1>x</p></div>
+        <div class=g id=l0 style="flex-wrap:wrap-reverse"><p id=l1>x</p><p id=l2>x</p></div>
+        <div class=g id=m0 style="height:auto;flex-wrap:wrap-reverse"><p id=m1>x</p><p id=m2 style="height:40px">x</p></div>
+        <div class=g id=o0 style="height:10px;align-content:center"><p id=o1>x</p><p id=o2>x</p></div>
+        <div class=g id=q0 style="height:60px;align-content:space-around;row-gap:4px"><p id=q1>x</p><p id=q2>x</p></div>)_", Url::parse("https://lines.test/3"));
+    b.update();
+    const struct { const char* id; float y, h; } want[] = {
+        {"a1", 0, 20}, {"a2", 100, 20}, {"b1", 200, 100}, {"b2", 300, 100}, {"c1", 400, 20}, {"c2", 420, 20}, {"d1", 680, 20}, {"d2", 700, 20},
+        {"e1", 800, 20}, {"e2", 980, 20}, {"f1", 1160, 20}, {"f2", 1180, 20}, {"g1", 1240, 20}, {"g2", 1340, 20}, {"h1", 1400, 50}, {"h2", 1450, 50},
+        {"i1", 1590, 20}, {"j1", 1790, 20}, {"k1", 1900, 200}, {"l1", 2200, 100}, {"l2", 2100, 100}, {"m1", 2340, 20}, {"m2", 2300, 40},
+        {"o1", 2345, 20}, {"o2", 2365, 20}, {"q1", 2374, 20}, {"q2", 2406, 20}};
+    for (const auto& w : want) {
+        const LayoutBox* box = b.layout_root()->find_box(b.document()->get_element_by_id(w.id));
+        const Rect r = box ? box->border_box : Rect{-1, -1, -1, -1};
+        const bool ok = std::fabs(r.y - w.y) < 0.6f && std::fabs(r.h - w.h) < 0.6f;
+        if (!ok) std::fprintf(stderr, "line %s: %g %g, not %g %g\n", w.id, r.y, r.h, w.y, w.h);
+        CHECK(ok);
+    }
+}
+
 // CSS Grid 8.5 and 12: cells of the items and widths of columns; left, top and width as in the reference engine
 void test_grid_column_sizes() {
     Browser b(1280, 800, true);
@@ -2653,6 +2687,7 @@ void run_css_tests() {
     test_overflow_wrap();
     test_unknown_keywords();
     test_floats_in_lines();
+    test_flex_lines();
     test_grid_row_sizes();
     test_grid_column_sizes();
     test_text_lines();

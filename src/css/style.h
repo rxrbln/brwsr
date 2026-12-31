@@ -44,7 +44,7 @@ enum class FloatMode : uint8_t { None, Left, Right };
 enum class ClearMode : uint8_t { None, Left, Right, Both };
 enum class BoxSizing : uint8_t { ContentBox, BorderBox };
 enum class FlexDir : uint8_t { Row, RowReverse, Column, ColumnReverse };
-enum class FlexWrap : uint8_t { NoWrap, Wrap };
+enum class FlexWrap : uint8_t { NoWrap, Wrap, WrapReverse };
 enum class JustifyContent : uint8_t { FlexStart, FlexEnd, Center, SpaceBetween, SpaceAround, SpaceEvenly, Stretch }; // Stretch: the initial value, `normal`; the start in flex boxes
 enum class AlignItems : uint8_t { Stretch, FlexStart, FlexEnd, Center, Auto };
 enum class TextAlign : uint8_t { Left, Center, Right };
