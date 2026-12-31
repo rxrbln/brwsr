@@ -371,8 +371,10 @@ SmallTokens<8> split_css_tokens(std::string_view val) {
             char c = val[i++];
             if (q) { if (c == '\\' && i < n) ++i; else if (c == q) q = 0; }
             else if (c == '"' || c == '\'') q = c;
+            else if (c == '\\' && i < n) ++i;
             else if (c == '(') ++p;
-            else if (c == ')' && p > 0) --p;
+            // A function ends its token, also without a space: url(a)no-repeat
+            else if (c == ')' && p > 0 && --p == 0 && i < n && (is_ascii_alpha(val[i]) || is_ascii_digit(val[i]) || val[i] == '-' || val[i] == '#' || val[i] == '"' || val[i] == '\'')) break;
         }
         out.push_back(val.substr(start, i - start));
     }
