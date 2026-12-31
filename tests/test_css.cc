@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "browser/browser.h"
+#include "core/css_math.h"
 #include "css/css.h"
 #include "css/invalidation.h"
 #include "css/style.h"
@@ -2051,9 +2052,57 @@ void test_painted_texts() {
     }
 }
 
+// Math functions stand wherever a number, percentage, angle or time does (CSS Values 4, 10)
+void test_math_functions() {
+    auto text = [](const char* s) -> std::string {
+        CssNumber n;
+        if (!parse_css_number(s, n)) return "invalid";
+        const double v = std::fabs(n.value) > 1e30 ? std::copysign(1e30, n.value) : std::round(n.value * 1000.0) / 1000.0 + 0.0;
+        char buf[64];
+        std::snprintf(buf, sizeof(buf), "%g%s", v, n.type == CssNumber::Type::Percent ? "%" : n.type == CssNumber::Type::Angle ? "deg" : n.type == CssNumber::Type::Time ? "s" : "");
+        return buf;
+    };
+    const std::pair<const char*, const char*> cases[] = {
+        {" .5 ", "0.5"}, {"-1e2%", "-100%"}, {"0.5turn", "180deg"}, {"250MS", "0.25s"}, {"calc(1 + 2 * 3)", "7"}, {"calc((1 + 2) * 3 / 2)", "4.5"},
+        {"calc(1*-22deg + 0*-23deg)", "-22deg"}, {"calc(2 * (10% - 5%))", "10%"}, {"calc(1deg * 2deg / 1deg)", "2deg"}, {"calc(-1 * calc(1s - 200ms))", "-0.8s"},
+        {"min(3, 1, 2)", "1"}, {"MAX(10deg, 0.1turn)", "36deg"}, {"clamp(1, 5, 3)", "3"}, {"clamp(4, 5, 3)", "4"}, {"round(2.5)", "3"}, {"round(up, 11, 5)", "15"},
+        {"round(to-zero, -7deg, 5deg)", "-5deg"}, {"mod(-7, 5)", "3"}, {"rem(-7, 5)", "-2"}, {"sin(30deg)", "0.5"}, {"cos(pi)", "-1"}, {"atan2(1, 1)", "45deg"},
+        {"asin(1)", "90deg"}, {"pow(2, 10)", "1024"}, {"sqrt(hypot(3, 4) * 5)", "5"}, {"log(8, 2)", "3"}, {"exp(0)", "1"}, {"abs(-3s)", "3s"}, {"sign(-3deg)", "-1"},
+        {"calc(1 / 0)", "1e+30"}, {"calc(-infinity)", "-1e+30"}, {"calc(0 / 0)", "0"}, {"max(1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18)", "18"},
+        {"", "invalid"}, {"1 2", "invalid"}, {"1px", "invalid"}, {"(1)", "invalid"}, {"pi", "invalid"}, {"calc()", "invalid"}, {"calc(1 +2)", "invalid"}, {"calc(1+ 2)", "invalid"},
+        {"calc(1 + 2deg)", "invalid"}, {"calc(5% * 5%)", "invalid"}, {"calc(1 / 2deg)", "invalid"}, {"calc(1, 2)", "invalid"}, {"calc(1", "invalid"}, {"min(1, 2%)", "invalid"}, {"sin(1s)", "invalid"}, {"foo(1)", "invalid"},
+    };
+    for (const auto& [in, want] : cases) {
+        const std::string got = text(in);
+        if (got != want) std::fprintf(stderr, "  %s: %s, want %s\n", in, got.c_str(), want);
+        CHECK(got == want);
+    }
+    std::string deep = "calc(";
+    for (int i = 0; i < 100000; ++i) deep += '(';
+    CHECK(text(deep.c_str()) == "invalid");
+
+    Browser b(400, 300, true);
+    b.load_html("<style>:root{--s:1}</style><p id=t style='transform:skewX(calc(var(--s)*-45deg + 0*3deg)) scale(calc(1/2))'></p><p id=o style='opacity:calc(1 - var(--s)/4)'></p><p id=q style='opacity:40%'></p>"
+                "<p id=f style='filter:hue-rotate(calc(10deg*2)) brightness(calc(1/2))'></p><p id=g style='background:linear-gradient(calc(45deg*2),red,blue)'></p>"
+                "<div style='display:flex;width:300px'><i id=x style='flex:calc(var(--s) * 2) 1 0px'></i><i id=y style='flex-grow:calc(1/1)'></i></div><p id=n style='flex-grow:2;flex-grow:-1'></p>", Url{});
+    b.update();
+    std::string got;
+    const std::pair<const char*, const char*> styles[] = {
+        {"getComputedStyle(t).transform", "matrix(0.5, 0, -0.5, 0.5, 0, 0)"}, {"getComputedStyle(o).opacity + ' ' + getComputedStyle(q).opacity", "0.75 0.4"},
+        {"getComputedStyle(f).filter", "hue-rotate(20deg) brightness(0.5)"}, {"getComputedStyle(g).backgroundImage", "linear-gradient(90deg, rgb(255, 0, 0), rgb(0, 0, 255))"},
+        {"x.offsetWidth + ' ' + y.offsetWidth + ' ' + getComputedStyle(n).flexGrow", "200 100 2"},
+    };
+    for (const auto& [js, want] : styles) {
+        const bool ok = b.js_engine().eval(js, &got) && got == want;
+        if (!ok) std::fprintf(stderr, "  %s: %s, want %s\n", js, got.c_str(), want);
+        CHECK(ok);
+    }
+}
+
 } // namespace
 
 void run_css_tests() {
+    test_math_functions();
     test_generated_text();
     test_an_plus_b_range();
     test_condition_grammar();

@@ -436,10 +436,7 @@ bool parse_filter_list(std::string_view val, FilterList& out, Color current_colo
             if (!(op.amount >= 0.0f)) return false;
         } else if (ascii_ieq(name, "hue-rotate")) {
             op.kind = FilterOp::Kind::HueRotate;
-            if (!arg.empty() && !parse_float(arg, op.amount)) return false;
-            if (ascii_icontains(arg, "grad")) op.amount *= 0.9f;
-            else if (ascii_icontains(arg, "rad")) op.amount *= 57.29577951308232f;
-            else if (ascii_icontains(arg, "turn")) op.amount *= 360.0f;
+            if (!arg.empty() && !parse_degrees(arg, op.amount)) return false;
         } else if (ascii_ieq(name, "drop-shadow")) {
             op.kind = FilterOp::Kind::DropShadow;
             op.color = current_color;
@@ -469,10 +466,7 @@ bool parse_filter_list(std::string_view val, FilterList& out, Color current_colo
             if (!f) return false;
             op.kind = f->kind;
             op.amount = 1.0f;
-            if (!arg.empty()) {
-                if (!parse_float(arg, op.amount) || op.amount < 0.0f) return false;
-                if (arg.back() == '%') op.amount *= 0.01f;
-            }
+            if (!arg.empty() && (!parse_number_or_percent(arg, op.amount) || op.amount < 0.0f)) return false;
             if (f->capped) op.amount = std::min(op.amount, 1.0f);
         }
         out.push_back(op);
@@ -1539,18 +1533,9 @@ struct ValueContext {
 bool parse_fill_position(const std::vector<std::string_view>& toks, const ValueContext& cx, Length& x, Length& y, int axis = 0);
 std::vector<std::string_view> split_top_level(std::string_view s, char sep);
 bool parse_css_angle(std::string_view s, float& radians) {
-    s = trim_view(s);
-    float v = 0.0f;
-    const size_t u = scan_css_number(s, v);
-    if (u == 0) return false;
-    const std::string_view unit = trim_view(s.substr(u));
-    constexpr float kDegToRad = 0.017453292519943295f;
-    if (ascii_ieq(unit, "deg")) radians = v * kDegToRad;
-    else if (ascii_ieq(unit, "rad")) radians = v;
-    else if (ascii_ieq(unit, "grad")) radians = v * (kDegToRad * 0.9f);
-    else if (ascii_ieq(unit, "turn")) radians = v * (kDegToRad * 360.0f);
-    else if (unit.empty() && v == 0.0f) radians = 0.0f;
-    else return false;
+    float deg = 0.0f;
+    if (!parse_degrees(s, deg)) return false;
+    radians = deg * 0.017453292519943295f;
     return true;
 }
 
@@ -2208,13 +2193,14 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
         if (ascii_ieq(val, "auto")) {
             st.aspect_ratio = 0.0f;
         } else {
-            size_t sl = val.find('/');
+            size_t sl = 0;
+            for (int depth = 0; sl < val.size() && (val[sl] != '/' || depth > 0); ++sl) depth += (val[sl] == '(') - (val[sl] == ')');
+            if (sl == val.size()) sl = std::string_view::npos;
             float a = 0.0f, b = 1.0f;
             if (sl != std::string_view::npos) {
-                if (parse_float(trim_view(val.substr(0, sl)), a) &&
-                    parse_float(trim_view(val.substr(sl + 1)), b) && a > 0.0f && b > 0.0f)
+                if (parse_number(val.substr(0, sl), a) && parse_number(val.substr(sl + 1), b) && a > 0.0f && b > 0.0f)
                     st.aspect_ratio = a / b;
-            } else if (parse_float(val, a) && a > 0.0f) {
+            } else if (parse_number(val, a) && a > 0.0f) {
                 st.aspect_ratio = a;
             }
         }
@@ -3071,16 +3057,6 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
                 }
                 return args;
             };
-            auto parse_scale_num = [](std::string_view s, float& out_s) -> bool {
-                s = trim_view(s);
-                if (s.empty()) return false;
-                bool pct = (s.back() == '%');
-                float v = 0.0f;
-                if (!parse_float(pct ? s.substr(0, s.size() - 1) : s, v)) return false;
-                out_s = pct ? (v * 0.01f) : v;
-                return true;
-            };
-
             size_t pos = 0, n = val.size();
             while (pos < n) {
                 while (pos < n && is_ascii_space(val[pos])) ++pos;
@@ -3128,9 +3104,9 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
                     }
                 } else if (fn == "scale" || fn == "scale3d") {
                     float sx = 1.0f, sy = 1.0f;
-                    if (parse_scale_num(args[0], sx)) {
+                    if (parse_number_or_percent(args[0], sx)) {
                         sy = sx;
-                        if (args.size() >= 2) parse_scale_num(args[1], sy);
+                        if (args.size() >= 2) parse_number_or_percent(args[1], sy);
                         TransformOp op;
                         op.kind = TransformOp::Kind::Scale;
                         op.v[0] = sx; op.v[1] = sy;
@@ -3138,7 +3114,7 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
                     }
                 } else if (fn == "scalex") {
                     float sx = 1.0f;
-                    if (parse_scale_num(args[0], sx)) {
+                    if (parse_number_or_percent(args[0], sx)) {
                         TransformOp op;
                         op.kind = TransformOp::Kind::Scale;
                         op.v[0] = sx; op.v[1] = 1.0f;
@@ -3146,7 +3122,7 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
                     }
                 } else if (fn == "scaley") {
                     float sy = 1.0f;
-                    if (parse_scale_num(args[0], sy)) {
+                    if (parse_number_or_percent(args[0], sy)) {
                         TransformOp op;
                         op.kind = TransformOp::Kind::Scale;
                         op.v[0] = 1.0f; op.v[1] = sy;
@@ -3189,12 +3165,12 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
                     TransformOp op;
                     op.kind = TransformOp::Kind::Matrix;
                     bool ok = true;
-                    for (int k = 0; k < 6; ++k) ok = ok && parse_float(args[k], op.v[k]);
+                    for (int k = 0; k < 6; ++k) ok = ok && parse_number(args[k], op.v[k]);
                     if (ok) st.transforms.push_back(op);
                 } else if (fn == "matrix3d" && args.size() >= 16) {
                     float m16[16];
                     bool ok = true;
-                    for (int k = 0; k < 16; ++k) ok = ok && parse_float(args[k], m16[k]);
+                    for (int k = 0; k < 16; ++k) ok = ok && parse_number(args[k], m16[k]);
                     if (ok) {
                         TransformOp op;
                         op.kind = TransformOp::Kind::Matrix;
@@ -3402,7 +3378,7 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
     }
     case PropId::Opacity: {
         float o = 1.0f;
-        if (parse_float(val, o)) st.opacity = std::clamp(o, 0.0f, 1.0f);
+        if (parse_number_or_percent(val, o)) st.opacity = std::clamp(o, 0.0f, 1.0f);
         break;
     }
     case PropId::BoxShadow: {
@@ -3767,38 +3743,41 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
         break;
     case PropId::Flex: {
         auto toks = split_css_tokens(val);
+        auto factor = [](std::string_view t, float& to) {
+            float f = 0.0f;
+            if (!parse_number(t, f) || f < 0.0f) return false;
+            to = f;
+            return true;
+        };
         if (toks.size() == 1) {
             if (ascii_ieq(toks[0], "none")) { st.flex_grow = 0; st.flex_shrink = 0; st.flex_basis = Length::auto_len(); }
             else if (ascii_ieq(toks[0], "auto")) { st.flex_grow = 1; st.flex_shrink = 1; st.flex_basis = Length::auto_len(); }
             else {
                 float g = 0;
-                if (parse_float(toks[0], g)) { st.flex_grow = g; st.flex_shrink = 1; st.flex_basis = Length::px(0); }
+                if (factor(toks[0], g)) { st.flex_grow = g; st.flex_shrink = 1; st.flex_basis = Length::px(0); }
             }
         } else if (toks.size() == 2) {
-            parse_float(toks[0], st.flex_grow);
+            factor(toks[0], st.flex_grow);
             // CSS Flexbox L1 §7.1.1: 2nd token with length/percent/auto is flex-basis, unitless number is flex-shrink
-            bool is_unitless_num = !toks[1].empty() && (is_ascii_digit(toks[1][0]) || toks[1][0] == '.') &&
-                                   toks[1].find_first_not_of("0123456789.") == std::string_view::npos;
-            if (is_unitless_num) {
-                parse_float(toks[1], st.flex_shrink);
+            if (factor(toks[1], st.flex_shrink)) {
                 st.flex_basis = Length::px(0);
             } else {
                 st.flex_shrink = 1.0f;
                 parse_length(toks[1], st.flex_basis, fp, root_font, vw, vh);
             }
         } else if (toks.size() >= 3) {
-            parse_float(toks[0], st.flex_grow);
-            parse_float(toks[1], st.flex_shrink);
+            factor(toks[0], st.flex_grow);
+            factor(toks[1], st.flex_shrink);
             parse_length(toks[2], st.flex_basis, fp, root_font, vw, vh);
         }
         break;
     }
     case PropId::FlexGrow:
-        parse_float(val, st.flex_grow);
+    case PropId::FlexShrink: {
+        float f = 0.0f;
+        if (parse_number(val, f) && f >= 0.0f) (pid == PropId::FlexGrow ? st.flex_grow : st.flex_shrink) = f;
         break;
-    case PropId::FlexShrink:
-        parse_float(val, st.flex_shrink);
-        break;
+    }
     case PropId::FlexBasis:
         parse_length(val, st.flex_basis, fp, root_font, vw, vh);
         break;
