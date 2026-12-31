@@ -341,7 +341,7 @@ void flatten_arc(float x1, float y1, float rx, float ry, float rot_deg, bool lar
     }
 }
 
-void parse_path_d(std::string_view d, float scale, std::vector<Subpath>& polys) {
+void parse_path_d(std::string_view d, float scale, std::vector<Subpath>& polys, std::vector<std::vector<size_t>>* ends) {
     float tol = 0.25f / std::max(scale, 1e-3f);
     float tol_sq = tol * tol;
 
@@ -390,11 +390,14 @@ void parse_path_d(std::string_view d, float scale, std::vector<Subpath>& polys) 
     float cx = 0, cy = 0, sx = 0, sy = 0, px2 = 0, py2 = 0;
     char cmd = 0, prev_cmd = 0;
     Subpath cur;
+    std::vector<size_t> cur_ends;
     auto flush = [&](bool is_closed) {
         if (cur.pts.size() >= 2) {
             cur.closed = is_closed;
             polys.push_back(std::move(cur));
+            if (ends) ends->push_back(cur_ends);
         }
+        cur_ends.clear();
         cur.pts.clear();
         cur.closed = false;
     };
@@ -495,6 +498,10 @@ void parse_path_d(std::string_view d, float scale, std::vector<Subpath>& polys) 
             prev_cmd = 'A';
         } else {
             break;
+        }
+        if (ends) {
+            if (cur_ends.empty() && cur.pts.size() > 1) cur_ends.push_back(0);
+            cur_ends.push_back(cur.pts.size() - 1);
         }
     }
     flush(false);

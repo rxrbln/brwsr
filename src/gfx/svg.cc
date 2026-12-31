@@ -128,6 +128,7 @@ struct SvgStyle {
     StrokeStyle line{1.0f, LineCap::Butt, LineJoin::Miter, 4.0f, {}, 0.0f}; // the width is stroke_w
     float opacity = 1.0f;
     bool  visible = true;
+    const Node* markers[3] = {}; // start, mid, end
 };
 
 // Effects of one element, which are not inherited.
@@ -152,7 +153,8 @@ struct SvgContext {
     int bbox_visits = 0;
     int index_visits = 0;
     std::vector<Stylesheet> sheets;
-    std::vector<const Node*> active;  // masks and patterns being drawn
+    bool spreads = false;             // a marker may draw outside the shapes
+    std::vector<const Node*> active;  // masks, patterns and markers being drawn
     int layers = 0;                   // nested offscreen buffers
     int64_t layer_px = 0;             // cost of all offscreen buffers so far, in pixels
     std::unordered_map<std::string, const Node*, StringViewHash, StringViewEq> id_map;
@@ -165,6 +167,7 @@ struct SvgContext {
             if (!id.empty() && id_map.find(id) == id_map.end()) {
                 id_map.emplace(std::string(id), n);
             }
+            if (n->tag == "marker") spreads = true;
             if (collect_styles && n->tag == "style") {
                 std::string css = n->text_content();
                 if (!css.empty()) sheets.push_back(parse_css(css));
@@ -843,6 +846,13 @@ void apply_svg_style(const Node* node, SvgStyle& st, SvgContext& ctx, SvgEffects
             fx.clip_path = extract_url_or_ref_id(v);
         } else if (ascii_ieq(k, "mask")) {
             fx.mask = extract_url_or_ref_id(v);
+        } else if (ascii_istarts_with(k, "marker") && !ascii_ieq(v, "inherit")) {
+            const Node* mk = ctx.find_by_id(extract_url_or_ref_id(v));
+            if (mk && mk->tag != "marker") mk = nullptr;
+            const std::string_view which = k.substr(6);
+            if (which.empty() || ascii_ieq(which, "-start")) st.markers[0] = mk;
+            if (which.empty() || ascii_ieq(which, "-mid")) st.markers[1] = mk;
+            if (which.empty() || ascii_ieq(which, "-end")) st.markers[2] = mk;
         } else if (ascii_ieq(k, "display")) {
             fx.display_none = ascii_ieq(v, "none");
         } else if (ascii_ieq(k, "visibility")) {
@@ -1039,7 +1049,8 @@ void compute_clipped_layer_box(const Node* n, const Mat2D& xf, SvgContext& ctx,
                                int& bx0, int& by0, int& bw, int& bh) {
     bool bounded = true, has_any = false;
     float min_x = 0, min_y = 0, max_x = 0, max_y = 0;
-    estimate_svg_bbox_rec(n, xf, ctx, bounded, has_any, min_x, min_y, max_x, max_y, stroke_w, 0, is_ref_root);
+    if (ctx.spreads) bounded = false;
+    estimate_svg_bbox_rec(n, xf, ctx, bounded, has_any, min_x, min_y, max_x, max_y, stroke_w, 0, is_ref_root, 0);
     if (!bounded) {
         bx0 = 0; by0 = 0; bw = canvas_w; bh = canvas_h;
         return;
@@ -1081,7 +1092,7 @@ float region_length(std::string_view raw, bool user_space, float view, float box
     return user_space ? v : v * box + origin;
 }
 
-// Maps the viewBox of a pattern to a viewport of w x h at the origin.
+// Maps the viewBox of a marker or pattern to a viewport of w x h at the origin.
 Mat2D viewbox_fit(const Node* n, float w, float h) {
     float vx = 0, vy = 0, vw = 0, vh = 0;
     if (!n->has_attr("viewbox") || !parse_viewbox(n->attr("viewbox"), vx, vy, vw, vh)) return {};
@@ -1200,6 +1211,97 @@ void paint_polys(uint8_t* rgba, int w, int h, const std::vector<Subpath>& polys,
     ResolvedGradient g;
     const bool has = server && resolve_gradient(server, m, box.x, box.y, box.x + box.w, box.y + box.h, current_color, ctx, g);
     raster_polys(rgba, w, h, polys, color, opacity, evenodd, has ? &g : nullptr);
+}
+
+// Draws one marker at (x, y), turned so that its x axis points along the unit vector (dx, dy).
+void draw_marker(const Node* mk, float x, float y, float dx, float dy, const Mat2D& m, const SvgStyle& st,
+                 SvgContext& ctx, uint8_t* rgba, int w, int h, int use_depth) {
+    float mw = 3.0f, mh = 3.0f, rx = 0.0f, ry = 0.0f;
+    if (mk->has_attr("markerwidth")) parse_float(mk->attr("markerwidth"), mw);
+    if (mk->has_attr("markerheight")) parse_float(mk->attr("markerheight"), mh);
+    parse_float(mk->attr("refx"), rx);
+    parse_float(mk->attr("refy"), ry);
+    const float unit = ascii_ieq(trim_view(mk->attr("markerunits")), "userSpaceOnUse") ? 1.0f : st.stroke_w;
+    ActiveRef ref(ctx, mk);
+    if (!ref.ok || !(mw > 0.0f) || !(mh > 0.0f) || !(unit > 0.0f)) return;
+    const Mat2D fit = viewbox_fit(mk, mw, mh);
+    const auto at = fit.apply(rx, ry);
+    const Mat2D port = m.mul(Mat2D{dx * unit, dy * unit, -dy * unit, dx * unit, x, y}).mul(Mat2D{1, 0, 0, 1, -at.first, -at.second});
+    const std::string_view overflow = trim_view(mk->attr("overflow"));
+    const bool open = ascii_ieq(overflow, "visible") || ascii_ieq(overflow, "auto");
+    PixelRect b{0, 0, w, h};
+    if (!open) b = path_bounds(rect_poly({0, 0, mw, mh}, port)).intersect(b);
+    if (b.empty()) return;
+    const int bw = b.x1 - b.x0, bh = b.y1 - b.y0;
+    const LayerScope scope(ctx, bw, bh);
+    if (!scope.ok) return;
+    const Mat2D shift{1.0f, 0.0f, 0.0f, 1.0f, -static_cast<float>(b.x0), -static_cast<float>(b.y0)};
+    std::vector<uint8_t> layer(static_cast<size_t>(bw) * static_cast<size_t>(bh) * 4u), mask;
+    SvgStyle mst;
+    mst.current_color = st.current_color;
+    render_svg_rec(mk, shift.mul(port).mul(fit), mst, ctx, layer.data(), bw, bh, use_depth + 1, true, kAllDone);
+    if (!open) {
+        mask.resize(layer.size());
+        raster_polys(mask.data(), bw, bh, rect_poly({0, 0, mw, mh}, shift.mul(port)), Color::white(), 1.0f, false);
+    }
+    composite_layer_rect(rgba, w, h, b.x0, b.y0, layer.data(), bw, bh, st.opacity, open ? nullptr : mask.data());
+}
+
+void draw_markers(const Node* n, const Mat2D& m, const SvgStyle& st, SvgContext& ctx, uint8_t* rgba, int w, int h,
+                  int use_depth) {
+    std::vector<Subpath> polys;
+    std::vector<std::vector<size_t>> ends;
+    if (n->tag == "path") {
+        // Finely divided, so that the first and last piece of a curve point along its tangent.
+        parse_path_d(n->attr("d"), m.max_scale() * 64.0f, polys, &ends);
+    } else if (n->tag == "line") {
+        auto num = [&](std::string_view k) { float v = 0.0f; parse_float(n->attr(k), v); return v; };
+        polys.push_back({{{num("x1"), num("y1")}, {num("x2"), num("y2")}}, false});
+        ends = {{0, 1}};
+    } else if (n->tag == "polyline" || n->tag == "polygon") {
+        parse_path_d("M" + std::string(n->attr("points")) + (n->tag == "polygon" ? "Z" : ""), 1.0f, polys, &ends);
+    }
+    struct Vertex { float x, y; std::pair<float, float> in, out; };
+    std::vector<Vertex> vs;
+    for (size_t s = 0; s < polys.size(); ++s) {
+        const auto& pts = polys[s].pts;
+        const size_t cnt = pts.size();
+        const bool closed = polys[s].closed;
+        // Direction from or to the next different point, zero at an open end.
+        auto toward = [&](size_t from, bool forward) -> std::pair<float, float> {
+            for (size_t i = from, k = 1; k < cnt; ++k) {
+                if (!closed && i == (forward ? cnt - 1 : 0)) break;
+                i = forward ? (i + 1) % cnt : (i + cnt - 1) % cnt;
+                float dx = pts[i].first - pts[from].first, dy = pts[i].second - pts[from].second;
+                const float len = forward ? std::hypot(dx, dy) : -std::hypot(dx, dy);
+                if (len != 0.0f) return {dx / len, dy / len};
+            }
+            return {0.0f, 0.0f};
+        };
+        auto add = [&](size_t i) { vs.push_back({pts[i].first, pts[i].second, toward(i, false), toward(i, true)}); };
+        for (size_t i : ends[s]) add(i);
+        if (closed) add(0);
+    }
+    for (size_t i = 0; i < vs.size(); ++i) {
+        const Vertex& v = vs[i];
+        const Node* mk = st.markers[i == 0 ? 0 : i + 1 == vs.size() ? 2 : 1];
+        if (!mk) continue;
+        const std::string_view orient = trim_view(mk->attr("orient"));
+        float dx = 1.0f, dy = 0.0f, deg = 0.0f;
+        if (ascii_istarts_with(orient, "auto")) {
+            dx = v.in.first + v.out.first;
+            dy = v.in.second + v.out.second;
+            float len = std::hypot(dx, dy);
+            if (len < 1e-6f) { dx = v.in.first; dy = v.in.second; len = std::hypot(dx, dy); } // turns back on itself
+            if (len > 0.0f) { dx /= len; dy /= len; }
+            else dx = 1.0f;
+            if (i == 0 && ascii_ieq(orient, "auto-start-reverse")) { dx = -dx; dy = -dy; }
+        } else if (parse_float(orient, deg)) {
+            dx = std::cos(deg * kSvgPi / 180.0f);
+            dy = std::sin(deg * kSvgPi / 180.0f);
+        }
+        draw_marker(mk, v.x, v.y, dx, dy, m, st, ctx, rgba, w, h, use_depth);
+    }
 }
 
 void render_svg_rec(const Node* n, const Mat2D& xf, SvgStyle st, SvgContext& ctx,
@@ -1476,6 +1578,8 @@ void render_svg_rec(const Node* n, const Mat2D& xf, SvgStyle st, SvgContext& ctx
                 paint_polys(rgba, w, h, outline, st.stroke_grad, st.stroke, st.opacity * st.stroke_opacity, false,
                             m, {bx0, by0, bx1 - bx0, by1 - by0}, st.current_color, ctx, use_depth);
             }
+            if (st.markers[0] || st.markers[1] || st.markers[2])
+                draw_markers(n, m, st, ctx, rgba, w, h, use_depth);
         }
     }
 

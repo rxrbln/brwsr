@@ -632,6 +632,21 @@ void test_svg_pattern() {
     CHECK(p.is(270, 20, 255, 255, 255));
 }
 
+void test_svg_marker() {
+    Page p = svg_page("<defs><marker id=a markerWidth=6 markerHeight=6 refX=3 refY=3><rect width=6 height=6 fill=red /></marker>"
+                      "<marker id=t markerWidth=20 markerHeight=20 refX=0 refY=5 orient=auto markerUnits=userSpaceOnUse>"
+                      "<rect width=20 height=10 fill=blue /></marker>"
+                      "<marker id=r markerWidth=20 markerHeight=20 refY=5 orient=auto-start-reverse markerUnits=userSpaceOnUse>"
+                      "<rect width=20 height=10 fill=lime /></marker></defs>"
+                      "<path d=\"M20 50 L60 50 L60 90\" fill=none stroke=black stroke-width=2 marker-start=\"url(#a)\" marker-mid=\"url(#a)\"/>"
+                      "<path d=\"M120 20 L120 60\" stroke=black style=\"marker-end:url(#t)\"/>"
+                      "<line x1=200 y1=50 x2=240 y2=50 stroke=black marker-start=\"url(#r)\"/>");
+    CHECK(p.is(16, 46, 255, 0, 0) && p.is(56, 46, 255, 0, 0) && p.is(66, 46, 255, 255, 255)); // 6 x 6 times the stroke width
+    CHECK(p.is(56, 88, 255, 255, 255)); // no marker at the end
+    CHECK(p.is(117, 75, 0, 0, 255) && p.is(123, 75, 0, 0, 255) && p.is(130, 62, 255, 255, 255)); // turned down
+    CHECK(p.is(185, 47, 0, 255, 0) && p.is(205, 47, 255, 255, 255)); // points away from the line
+}
+
 void test_canvas_size() {
     Page p(R"HTML(<canvas id=w width=2560 height=20 style="display:block"></canvas>
         <canvas id=h width=10 height=5000 style="display:block"></canvas><script>
@@ -1649,6 +1664,7 @@ void run_gfx_tests() {
     test_svg_clip_box();
     test_svg_mask();
     test_svg_pattern();
+    test_svg_marker();
     test_canvas_size();
     {
         Browser probe(64, 64, true);

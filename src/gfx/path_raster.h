@@ -75,8 +75,8 @@ void flatten_arc(float x1, float y1, float rx, float ry, float rot_deg, bool lar
 // Steps for an arc of `sweep` radians with a radius of `r_px` pixels.
 int arc_segments(float r_px, float sweep);
 
-// Parses SVG path data up to the first error.
-void parse_path_d(std::string_view d, float scale, std::vector<Subpath>& polys);
+// Parses SVG path data up to the first error. `ends` receives the point indices of the segment ends of every subpath.
+void parse_path_d(std::string_view d, float scale, std::vector<Subpath>& polys, std::vector<std::vector<size_t>>* ends = nullptr);
 
 // Smallest pixel rectangle around the points.
 PixelRect path_bounds(const std::vector<Subpath>& polys);
