@@ -279,6 +279,19 @@ void test_names_of_new_elements() {
     CHECK(p.expect("add('p', 'id', 'first'); first.length", "2"));
 }
 
+// Schedulers put timers of their own into the window that wait for a message
+void test_replaced_timers() {
+    Page p("<html><body><iframe id='f'></iframe></body></html>");
+    p.eval("var o = [], calls = 0, wait = [], ch = new MessageChannel(); ch.port1.onmessage = () => { for (const f of wait.splice(0)) f(); };"
+           "window.setTimeout = window.setInterval = window.queueMicrotask = window.requestAnimationFrame = (f) => { calls++; wait.push(f); ch.port2.postMessage(0); return {}; };"
+           "window.clearTimeout = window.clearInterval = window.cancelAnimationFrame = window.fetch = () => { calls++; }");
+    p.eval("addEventListener('message', (e) => o.push(e.data)); postMessage('window', '*'); setTimeout(() => o.push('timer'), 0); AbortSignal.timeout(1).onabort = () => o.push('abort');"
+           "new MutationObserver(() => o.push('mutation')).observe(document.body, { attributes: true }); document.body.id = 'b'; const w = document.getElementById('f').contentWindow;"
+           "w.setTimeout(() => o.push('frame'), 0); w.clearTimeout(w.setTimeout(() => o.push('cleared'), 0)); requestIdleCallback(() => o.push('idle')); cancelIdleCallback(requestIdleCallback(() => o.push('cancelled')))");
+    for (int i = 0; i < 5; ++i) p.js.tick_timers(20.0);
+    CHECK(p.expect("o.sort().join() + ' ' + calls", "abort,frame,idle,mutation,timer,window 1"));
+}
+
 } // namespace
 
 void run_web_api_tests() {
@@ -295,4 +308,5 @@ void run_web_api_tests() {
     test_database_names();
     test_node_constructors();
     test_names_of_new_elements();
+    test_replaced_timers();
 }

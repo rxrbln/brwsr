@@ -183,7 +183,7 @@ R"JS(
     let data, type = 'message';
     try { data = _readMessage([]); } catch (_) { type = 'messageerror'; data = null; }
     for (const ch of [...set])
-      G.setTimeout(() => {
+      _sys.setTimeout(() => {
         if (!ch._closed) ch.dispatchEvent(new G.MessageEvent(type, { data: type === 'message' ? _cloneMessage(data)[0] : null, origin, source: null, ports: [] }));
       }, 0);
   };

@@ -4424,6 +4424,12 @@ constexpr const char* kWebApiPrelude = R"JS(
 (function(G, _H) {
   'use strict';
 
+  // For the prelude itself: a page may replace those of the window, and build them on postMessage
+  const _sys = _H.__brwsr_sys = {
+    setTimeout: G.setTimeout, clearTimeout: G.clearTimeout, setInterval: G.setInterval, clearInterval: G.clearInterval,
+    queueMicrotask: G.queueMicrotask
+  };
+
   // ES2019 §23.1.3.10-11: Array.prototype.flat / flatMap must support generic array-like `this`
   // (e.g. `arguments` in jQuery 3.6+ domManip: `[].flat.call(arguments)`).
   if (typeof Array.prototype.flat === 'function') {
@@ -5430,7 +5436,7 @@ constexpr const char* kWebApiPrelude = R"JS(
       const wasPaused = this.paused;
       const ok = this._mop('play');
       if (ok !== '1' || !wasPaused) return Promise.resolve();
-      return new Promise(resolve => G.setTimeout(() => {
+      return new Promise(resolve => _sys.setTimeout(() => {
         this.dispatchEvent(new G.Event('play'));
         if (!this.paused) this.dispatchEvent(new G.Event('playing'));
         resolve();
@@ -5439,7 +5445,7 @@ constexpr const char* kWebApiPrelude = R"JS(
     pause() {
       if (this.paused) return;
       this._mop('pause');
-      G.setTimeout(() => this.dispatchEvent(new G.Event('pause')), 0);
+      _sys.setTimeout(() => this.dispatchEvent(new G.Event('pause')), 0);
     }
     canPlayType(mime) {
       return typeof _H.__brwsr_can_play_type === 'function' ? _H.__brwsr_can_play_type(String(mime ?? '')) : '';
@@ -5757,7 +5763,6 @@ constexpr const char* kWebApiPrelude = R"JS(
     const width = lines[0].map((_, i) => lines.reduce((w, l) => Math.max(w, l[i].length), 0));
     G.console.log(lines.map((l) => l.map((c, i) => c.padEnd(width[i])).join(' | ')).join('\n'));
   };
-  _H.__brwsr_set_timeout = G.setTimeout; // for parts that load after a page may have replaced it
   // HTML5 §7.3.3 WindowProperties named access on Window.prototype + active iframe realm global fallback
   if (typeof Proxy === 'function' && typeof Reflect === 'object') {
     const _winPropsTarget = Object.create(G.EventTarget.prototype);
@@ -6440,8 +6445,7 @@ constexpr const char* kWebApiPrelude = R"JS(
     _signalSlots.add(slot);
     if (!_slotChangeScheduled) {
       _slotChangeScheduled = true;
-      const qm = typeof G.queueMicrotask === 'function' ? G.queueMicrotask : (cb => Promise.resolve().then(cb));
-      qm(_flushSlotChanges);
+      _sys.queueMicrotask(_flushSlotChanges);
     }
   }
   function _scheduleSlotChange(sr) {
@@ -8714,11 +8718,11 @@ constexpr const char* kWebApiPrelude = R"JS(
       if (res && res.id > 0) {
         this._id = res.id;
         _workers.set(this._id, this);
-        if (Array.isArray(res.messages) && res.messages.length > 0) G.queueMicrotask(() => this._deliver(res.messages));
+        if (Array.isArray(res.messages) && res.messages.length > 0) _sys.queueMicrotask(() => this._deliver(res.messages));
         return;
       }
       const errMsg = res && res.error ? String(res.error) : '';
-      G.queueMicrotask(() => {
+      _sys.queueMicrotask(() => {
         const ev = typeof G.ErrorEvent === 'function'
           ? new G.ErrorEvent('error', { message: errMsg || 'Worker script load failed', filename: u })
           : new G.Event('error');
@@ -8742,7 +8746,7 @@ constexpr const char* kWebApiPrelude = R"JS(
       else if (transferOrOpts && Array.isArray(transferOrOpts.transfer)) transfer = transferOrOpts.transfer;
       const out = _H.__brwsr_worker_post(this._id, msg, transfer);
       if (Array.isArray(out) && out.length > 0) {
-        G.queueMicrotask(() => this._deliver(out));
+        _sys.queueMicrotask(() => this._deliver(out));
       }
     }
     terminate() {
@@ -9068,7 +9072,7 @@ R"JS(
     const [cloned, ports] = _cloneMessage(data, transfer);
     const at = receiver();
     if (!at) return;
-    G.setTimeout(() => {
+    _sys.setTimeout(() => {
       const r = receiver();
       if (!r || r[0] !== at[0] || (wanted !== '*' && (!wanted || wanted !== r[1]))) return;
       r[0].dispatchEvent(new G.MessageEvent('message', { data: cloned, origin: sender.startsWith('null') ? 'null' : sender, source: r[2], ports }));
@@ -9530,18 +9534,18 @@ R"JS(
         const args = [];
         for (let i = 2; i < arguments.length; i++) args.push(arguments[i]);
         const wrapped = _withIframeOwn(typeof cb === 'function' ? cb : _frameSource(String(cb)));
-        return _H.__brwsr_frame_job(iframe, G.setTimeout.apply(G, [wrapped, delay].concat(args)), false);
+        return _H.__brwsr_frame_job(iframe, _sys.setTimeout.apply(G, [wrapped, delay].concat(args)), false);
       },
-      clearTimeout(id) { return G.clearTimeout(id); },
+      clearTimeout(id) { return _sys.clearTimeout(id); },
       setInterval(cb, delay) {
         const args = [];
         for (let i = 2; i < arguments.length; i++) args.push(arguments[i]);
         const wrapped = _withIframeOwn(typeof cb === 'function' ? cb : _frameSource(String(cb)));
-        return _H.__brwsr_frame_job(iframe, G.setInterval.apply(G, [wrapped, delay].concat(args)), false);
+        return _H.__brwsr_frame_job(iframe, _sys.setInterval.apply(G, [wrapped, delay].concat(args)), false);
       },
-      clearInterval(id) { return G.clearInterval(id); },
+      clearInterval(id) { return _sys.clearInterval(id); },
       queueMicrotask(cb) {
-        if (typeof cb === 'function') return G.queueMicrotask(_withIframeOwn(cb));
+        if (typeof cb === 'function') return _sys.queueMicrotask(_withIframeOwn(cb));
       },
       fetch: _withIframeOwn(function(input, init) {
         const base = ilocObj.href || _loc.href;
@@ -9551,15 +9555,15 @@ R"JS(
                    !/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(input.url) && base) {
           try { input = new G.Request(new G.URL(input.url, base).href, input); } catch (_) {}
         }
-        return G.fetch(input, init);
+        return _sys.fetch(input, init);
       }),
       requestAnimationFrame(cb) {
         if (typeof cb !== 'function') return 0;
         const wrapped = _withIframeOwn(cb);
-        const hostRaf = _H.__brwsr_host_raf || G.requestAnimationFrame;
+        const hostRaf = _H.__brwsr_host_raf;
         return _H.__brwsr_frame_job(iframe, hostRaf(() => wrapped(_iPerf.now())), true);
       },
-      cancelAnimationFrame(id) { return G.cancelAnimationFrame(id); },
+      cancelAnimationFrame(id) { return _sys.cancelAnimationFrame(id); },
       parent: G,
       top: G,
       frameElement: iframe,
@@ -10171,7 +10175,7 @@ R"JS(
         const n = Number(ms);
         if (!isFinite(n) || n < 0) throw new TypeError('AbortSignal.timeout requires a non-negative finite number');
         const s = new AbortSignal();
-        G.setTimeout(() => s._abort(new G.DOMException('The operation was aborted due to timeout', 'TimeoutError')), n);
+        _sys.setTimeout(() => s._abort(new G.DOMException('The operation was aborted due to timeout', 'TimeoutError')), n);
         return s;
       }
       static any(signals) {
@@ -10231,7 +10235,7 @@ R"JS(
     _schedule() {
       if (this._scheduled || this._closed || !this._started || this._queue.length === 0) return;
       this._scheduled = true;
-      G.setTimeout(() => {
+      _sys.setTimeout(() => {
         this._scheduled = false;
         if (this._closed || !this._started || this._queue.length === 0) return;
         // HTML5 §9.3.2: deliver one queued port message per task so microtasks
@@ -10315,7 +10319,7 @@ R"JS(
       for (const ch of set) if (ch !== this && !ch._closed) targets.push(ch);
       for (const dst of targets) {
         const [cloned] = _cloneMessage(msg);
-        G.setTimeout(() => {
+        _sys.setTimeout(() => {
           if (dst._closed) return;
           const ev = new MessageEvent('message', { data: cloned, origin, source: null, ports: [] });
           dst.dispatchEvent(ev);
@@ -10384,7 +10388,7 @@ R"JS(
           this._id = res.id;
           this.protocol = res.protocol || '';
           _wsRegistry.set(this._id, _bindContext((...ev) => _wsDeliver(this, ...ev)));
-          G.queueMicrotask(() => {
+          _sys.queueMicrotask(() => {
             if (this.readyState === 0) {
               this.readyState = 1; // OPEN
               const ev = new G.Event('open');
@@ -10395,7 +10399,7 @@ R"JS(
           return;
         }
       }
-      G.queueMicrotask(() => {
+      _sys.queueMicrotask(() => {
         this.readyState = 3; // CLOSED
         const e1 = new G.Event('error');
         this.dispatchEvent(e1);
@@ -10496,11 +10500,11 @@ R"JS(
     },
     enumerable: true, configurable: true
   });
-  G.cancelAnimationFrame = function(id) { _H.__brwsr_cancel_frame(id); };
+  G.cancelAnimationFrame = _sys.cancelAnimationFrame = function(id) { _H.__brwsr_cancel_frame(id); };
   G.requestIdleCallback = function(cb, _opts) {
     if (typeof cb !== 'function') return 0;
     const id = _nextAnimId++;
-    const h = G.setTimeout(() => {
+    const h = _sys.setTimeout(() => {
       _animHandles.delete(id);
       const start = _perf.now();
       cb({ didTimeout: false, timeRemaining() { return Math.max(0, 50 - (_perf.now() - start)); } });
@@ -10510,7 +10514,7 @@ R"JS(
   };
   G.cancelIdleCallback = function(id) {
     const h = _animHandles.get(id);
-    if (h !== undefined) { _animHandles.delete(id); G.clearTimeout(h); }
+    if (h !== undefined) { _animHandles.delete(id); _sys.clearTimeout(h); }
   };
   if (typeof G.queueMicrotask !== 'function') {
     G.queueMicrotask = function(cb) { Promise.resolve().then(cb); };
@@ -10576,7 +10580,7 @@ R"JS(
     }
     if (queued && !_moFlushScheduled) {
       _moFlushScheduled = true;
-      G.queueMicrotask(_flushMutationObservers);
+      _sys.queueMicrotask(_flushMutationObservers);
     }
   };
 
@@ -10800,7 +10804,7 @@ R"JS(
       if (this._targets.has(target)) return;
       this._targets.set(target, { had: false, isIntersecting: false, ratio: -1, thresholdIndex: -1 });
       _intersectionObservers.add(this);
-      G.queueMicrotask(() => _evalIntersection(this, G.innerWidth || 0, G.innerHeight || 0, false));
+      _sys.queueMicrotask(() => _evalIntersection(this, G.innerWidth || 0, G.innerHeight || 0, false));
     }
     unobserve(target) {
       this._targets.delete(target);
@@ -10883,7 +10887,7 @@ R"JS(
       if (this._targets.has(target)) return;
       this._targets.set(target, { had: false, w: -1, h: -1 });
       _resizeObservers.add(this);
-      G.queueMicrotask(() => _evalResize(this));
+      _sys.queueMicrotask(() => _evalResize(this));
     }
     unobserve(target) {
       this._targets.delete(target);
@@ -11579,7 +11583,7 @@ R"JS(
     };
   }
 
-  G.fetch = function(input, init) {
+  G.fetch = _sys.fetch = function(input, init) {
     let req;
     try { req = new Request(input, init); } catch (e) { return Promise.reject(e); }
     const url = req._url, signal = req._signal;
@@ -11674,14 +11678,14 @@ R"JS(
       if (typeof h === 'function') h.call(this, ev);
     }
     _armTimeout() {
-      if (this._timer) { G.clearTimeout(this._timer); this._timer = 0; }
+      if (this._timer) { _sys.clearTimeout(this._timer); this._timer = 0; }
       if (this._timeout > 0)
-        this._timer = G.setTimeout(() => this._fail('timeout'), Math.max(0, this._startMs + this._timeout - _perf.now()));
+        this._timer = _sys.setTimeout(() => this._fail('timeout'), Math.max(0, this._startMs + this._timeout - _perf.now()));
     }
     // Forgets the running request; nothing of it is reported any more
     _stop() {
       if (this._cancel) this._cancel();
-      if (this._timer) G.clearTimeout(this._timer);
+      if (this._timer) _sys.clearTimeout(this._timer);
       this._cancel = null; this._timer = 0; this._sent = false;
       return ++this._sendId;
     }
@@ -11741,7 +11745,7 @@ R"JS(
       const finish = (r) => {
         if (stale()) return;
         this._cancel = null;
-        if (this._timer) { G.clearTimeout(this._timer); this._timer = 0; }
+        if (this._timer) { _sys.clearTimeout(this._timer); this._timer = 0; }
         if (!r || r.status === 0) { this._fail('error'); return; }
         this.status = r.status;
         this.statusText = r.statusText || '';
@@ -14392,7 +14396,7 @@ constexpr const char* kLazyWebGL = R"JS(
 
 constexpr const char* kLazyServiceWorker = R"JS(
 (function(G, _H) {
-  const Request = G.Request, Response = G.Response;
+  const Request = G.Request, Response = G.Response, _sys = _H.__brwsr_sys;
   // --- Service Workers & Cache Storage API (W3C Service Workers) ---
   function _resolveCacheUrl(input) {
     const raw = (input && typeof input === 'object' && input.url !== undefined) ? String(input.url) : String(input || '');
@@ -14471,7 +14475,7 @@ constexpr const char* kLazyServiceWorker = R"JS(
     }
     addAll(requests) {
       const list = Array.from(requests || []);
-      return Promise.all(list.map(r => G.fetch(r).then(res => {
+      return Promise.all(list.map(r => _sys.fetch(r).then(res => {
         if (!res || !res.ok) throw new TypeError("Failed to execute 'addAll' on 'Cache': Request failed");
         return [r, res];
       }))).then(pairs => {
@@ -14718,7 +14722,7 @@ constexpr const char* kLazyIndexedDB = R"JS(
   // Its file holds the same as JSON. One transaction at a time writes; it holds a lock against other processes from the
   // moment it has read the file to the moment it has replaced it, so that both cannot generate the same key.
   const _idbAreas = new Map();
-  const _bind = _H.__brwsr_bind_context, _later = _H.__brwsr_set_timeout;
+  const _bind = _H.__brwsr_bind_context, _sys = _H.__brwsr_sys, _later = _sys.setTimeout;
   const _idbError = (name, text) => new G.DOMException(text, name);
   function _idbArea(what) {
     const id = _H.__brwsr_idb_area(); // of the document that runs
@@ -14734,7 +14738,7 @@ constexpr const char* kLazyIndexedDB = R"JS(
   function _idbSoon(area, fn) {
     area.todo.push(_bind(fn));
     _idbArm(area);
-    if (area.turn < _idbTurn) G.queueMicrotask(() => _idbDrain(area));
+    if (area.turn < _idbTurn) _sys.queueMicrotask(() => _idbDrain(area));
   }
   const _idbTurn = 100; // then the timers and events of the page have their turn, long transactions go on after them
   function _idbDrain(area) { while (area.turn < _idbTurn && area.todo.length) { area.turn++; area.todo.shift()(); } }
@@ -15227,7 +15231,7 @@ constexpr const char* kLazyIndexedDB = R"JS(
     _run() {
       if (this._running || this._state !== 'active') return;
       this._running = true;
-      G.queueMicrotask(this._step);
+      _sys.queueMicrotask(this._step);
       this._look();
     }
     _look() {
@@ -15244,7 +15248,7 @@ constexpr const char* kLazyIndexedDB = R"JS(
       if (error) op[0]._reject(error);
       else op[0]._resolve(result);
       this._busy = false;
-      if (!this._paused) G.queueMicrotask(this._step);
+      if (!this._paused) _sys.queueMicrotask(this._step);
     }
     // Ends the transaction when the scripts that ran have made no more requests
     _check() {
@@ -15257,7 +15261,7 @@ constexpr const char* kLazyIndexedDB = R"JS(
         return;
       }
       if (!this._running) { this._commit(); return; }
-      if (this._paused) { this._paused = false; G.queueMicrotask(this._step); }
+      if (this._paused) { this._paused = false; _sys.queueMicrotask(this._step); }
       this._seen = this._steps;
       this._look();
     }
@@ -15406,6 +15410,7 @@ constexpr const char* kLazyIndexedDB = R"JS(
 
 constexpr const char* kLazyMedia = R"JS(
 (function(G, _H) {
+  const _sys = _H.__brwsr_sys;
   // --- MediaSource Extensions (MSE) backed by native C++ MseRegistry & MediaElementPlayer ---
   function _fireEv(target, ev) {
     const h = target['on' + ev.type];
@@ -15479,7 +15484,7 @@ constexpr const char* kLazyMedia = R"JS(
         }
       }
       this.updating = true;
-      const _st = G.setTimeout;
+      const _st = _sys.setTimeout;
       let task = 0;
       task = _st(() => {
         if (!this.updating || this._pendingTask !== task) return;
@@ -15508,7 +15513,7 @@ constexpr const char* kLazyMedia = R"JS(
       if (!isFinite(s) || !isFinite(e) || s < 0 || e <= s) return;
       if (this.updating) throw new G.DOMException('SourceBuffer is updating', 'InvalidStateError');
       this.updating = true;
-      const _st = G.setTimeout;
+      const _st = _sys.setTimeout;
       let task = 0;
       task = _st(() => {
         if (!this.updating || this._pendingTask !== task) return;
@@ -15531,11 +15536,11 @@ constexpr const char* kLazyMedia = R"JS(
     abort() {
       if (!this.updating) return;
       if (this._pendingTask) {
-        G.clearTimeout(this._pendingTask);
+        _sys.clearTimeout(this._pendingTask);
         this._pendingTask = 0;
       }
       this.updating = false;
-      G.setTimeout(() => {
+      _sys.setTimeout(() => {
         _fireEv(this, new G.Event('abort'));
         _fireEv(this, new G.Event('updateend'));
       }, 0);
