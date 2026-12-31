@@ -913,10 +913,10 @@ void test_frame_window_proxy() {
     CHECK(p.expect(p.eval("(() => { const w = document.getElementById('x').contentWindow;" + members + "})()"), blocked + "0," + names));
     CHECK(p.expect(p.in_frame("x", "const w = parent;" + members), blocked + "0,1,2," + names));
     // Who is whose parent; frames of one page that do not know each other
-    CHECK(p.expect(p.eval("var w = x.contentWindow; [w === x.contentWindow, w === frames[1], w.parent === window, w.top === window, w.length, length, frames[3], x.contentDocument, frames[0] === plain.contentWindow].join()"),
-                   "true,true,true,true,1,3,,,true"));
-    CHECK(p.expect(p.in_frame("x", "return [parent === top, parent !== window, self === window, frameElement, length, frames[0].parent === window, parent[1] === window, parent[2] === parent.frames[2], parent[2].parent === parent, parent[3]].join()"),
-                   "true,true,true,,1,true,true,true,true,"));
+    CHECK(p.expect(p.eval("var w = x.contentWindow; [w === x.contentWindow, w === frames[1], w.parent === window, w.top === window, w.length, length, frames[3], x.contentDocument, frames[0] === document.getElementById('plain').contentWindow, plain === frames[0]].join()"),
+                   "true,true,true,true,1,3,,,true,true"));
+    CHECK(p.expect(p.in_frame("x", std::string(kTry) + "return [parent === top, parent !== window, self === window, frameElement, length, frames[0].parent === window, parent[1] === window, parent[2] === parent.frames[2], parent[2].parent === parent, t(() => parent[3])].join()"),
+                   "true,true,true,,1,true,true,true,true,SecurityError"));
     CHECK(p.expect(p.in_frame("x", std::string(kTry) + "return [t(() => parent[2].second), t(() => parent.plain), t(() => parent.boxed), t(() => parent.nothing), t(() => parent[0].document)].join()"),
                    "SecurityError,SecurityError,SecurityError,SecurityError,SecurityError"));
     // The window outlives its frame, closed
