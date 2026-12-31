@@ -603,6 +603,8 @@ struct ComputedStyle {
     Color       color = Color::rgb(17, 24, 39);
     Color       svg_fill = Color::black(); // CSS `fill` for SVG, clear for `none`
     bool        svg_fill_current = false;  // fill: currentColor
+    bool        in_svg = false;            // an <svg> or a part of it
+    uint64_t    svg_rules = 0;             // hash of Node::svg_css with its variables
     float       opacity = 1.0f;
     BoxShadow   shadow;
 
@@ -701,6 +703,9 @@ struct ComputedStyle {
 
     bool operator==(const ComputedStyle&) const = default;
 };
+
+// Appends `val` with every var() replaced by its value; false when that is invalid.
+bool replace_vars(std::string_view val, const CustomPropMap* props, std::string& out);
 
 using StyleMap = std::unordered_map<const Node*, ComputedStyle>;
 

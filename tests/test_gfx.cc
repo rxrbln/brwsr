@@ -2180,6 +2180,26 @@ constexpr const char* kH264Mp4 =
     "AAAAAAABAAAAAQAAAAEAAAABAAAAFHN0c3oAAAAAAAAAHwAAAAEAAAAUc3RjbwAAAAAAAAABAAADJwAAAD11ZHRhAAAANW1ldGEAAAAAAAAAIWhk"
     "bHIAAAAAAAAAAG1kaXJhcHBsAAAAAAAAAAAAAAAACGlsc3QAAAAIZnJlZQAAACdtZGF0AAAAG2WIgQAFf/7ugr4FNDPd8IhRCx7+Fc+OT1xH/Q==";
 
+// The rules of the page and its variables reach the parts of an inline <svg>, also those <use> refers to
+void test_svg_page_styles() {
+    const std::string css = "<style>:root{--a:#f00}svg{display:block;width:40px;height:40px}.g{fill:#0f0}.s{fill:none;stroke:var(--a);stroke-width:20}"
+                            ".in{--b:#00f}.v{fill:var(--b,#ff0)}.t{fill:url(#none) var(--a)}stop{stop-color:var(--a)}#hid{display:none}.spr{fill:var(--c,#0ff)}"
+                            ".use{--c:#f0f}</style>";
+    auto svg = [](const std::string& in, const char* attrs = "") { return "<svg viewBox='0 0 10 10' " + std::string(attrs) + ">" + in + "</svg>"; };
+    const std::string rect = "<rect width='10' height='10' ";
+    Page p(css + "<div id=hid><svg><symbol id=sym viewBox='0 0 10 10'>" + rect + "class=spr /></symbol></svg></div>" +
+           svg(rect + "class=g />") + svg(rect + "class=s />") + svg("<g class=in>" + rect + "class=v /></g>") + svg(rect + "class=v />") +
+           svg(rect + "fill='var(--a)'/>") + svg("<use href=#sym />") + svg("<use href=#sym />", "class=use") +
+           svg("<linearGradient id=lg><stop offset=0 /><stop offset=1 /></linearGradient>" + rect + "fill='url(#lg)'/>") +
+           svg(rect + "style='fill:var(--a)'/>", "style='opacity:.5'"), 200, 500);
+    const uint8_t want[][3] = {{0, 255, 0}, {255, 0, 0}, {0, 0, 255}, {255, 255, 0}, {255, 0, 0}, {0, 255, 255}, {255, 0, 255}, {255, 0, 0}, {255, 128, 128}};
+    int y = 20;
+    for (const auto& c : want) {
+        CHECK(p.is(20, y, c[0], c[1], c[2]));
+        y += 40;
+    }
+}
+
 // All layers of a background, each with its size, position, repetition and boxes (CSS Backgrounds 3)
 void test_background_layers() {
     auto fill = [](const char* color) { return std::string("linear-gradient(") + color + "," + color + ")"; };
@@ -2382,6 +2402,7 @@ void run_gfx_tests() {
     test_image_events();
     test_absolute_replaced();
     test_background_layers();
+    test_svg_page_styles();
     {
         Browser probe(64, 64, true);
         if (probe.js_engine().available()) {

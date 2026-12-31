@@ -23,6 +23,7 @@
 namespace brwsr {
 
 struct Node;
+struct CustomPropMap;
 
 void retire_image_id(uint64_t image_id);
 void drain_retired_image_ids(std::vector<uint64_t>& out);
@@ -40,6 +41,7 @@ struct DeferredSvgSpec {
     int         target_w = 0;
     int         target_h = 0;
     SvgColors   colors;
+    std::shared_ptr<const CustomPropMap> vars;
 };
 
 struct Image;

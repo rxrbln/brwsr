@@ -16,6 +16,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <deque>
 #include <cstdlib>
 #include <cstring>
 #include <string>
@@ -130,6 +131,7 @@ struct SvgStyle {
     float opacity = 1.0f;
     bool  visible = true;
     const Node* markers[3] = {}; // start, mid, end
+    std::shared_ptr<const CustomPropMap> vars;
 };
 
 // Effects of one element, which are not inherited.
@@ -148,6 +150,7 @@ struct SvgContext {
     const Node* svg_root = nullptr;
     const Node* doc_root = nullptr;
     FontEngine* fonts = nullptr;
+    std::shared_ptr<const CustomPropMap> vars; // of the root
     float vb_w = 24.0f;
     float vb_h = 24.0f;
     int elem_visits = 0;
@@ -486,7 +489,13 @@ void collect_gradient_stops(const Node* grad, Color current_color, SvgContext& c
 
         Color sc = Color::black();
         float so = 1.0f;
+        std::string resolved;
         auto check_kv = [&](std::string_view k, std::string_view v) {
+            if (v.find("var(") != std::string_view::npos) {
+                resolved.clear();
+                if (!replace_vars(v, ctx.vars.get(), resolved)) return;
+                v = resolved;
+            }
             v = trim_view(v);
             if (ascii_ieq(k, "stop-color")) {
                 if (ascii_ieq(v, "currentColor")) sc = current_color;
@@ -498,6 +507,12 @@ void collect_gradient_stops(const Node* grad, Color current_color, SvgContext& c
         };
         for (const auto& kv : ch->attrs) {
             if (!ascii_ieq(kv.first, "style")) check_kv(kv.first, kv.second);
+        }
+        if (ch->svg_css) {
+            for (const auto& kv : *ch->svg_css) check_kv(kv.first, kv.second);
+            sc.a = clamp_u8(static_cast<float>(sc.a) * so);
+            out.push_back({off, sc});
+            continue;
         }
         for (const auto& sheet : ctx.sheets) {
             for (const auto& rule : sheet.rules) {
@@ -743,6 +758,7 @@ void apply_svg_style(const Node* node, SvgStyle& st, SvgContext& ctx, SvgEffects
     // Collect declarations in CSS cascade priority order:
     // 0: presentation attributes, 1: <style> normal, 2: inline normal,
     // 3: <style> !important, 4: inline !important.
+    // The page's rules are in this order already and come with `style`.
     struct Entry {
         int tier;
         uint32_t spec;
@@ -758,7 +774,14 @@ void apply_svg_style(const Node* node, SvgStyle& st, SvgContext& ctx, SvgEffects
         entries.push_back({0, 0, seq++, kv.first, kv.second});
     }
 
-    for (const auto& sheet : ctx.sheets) {
+    if (node->svg_css) {
+        for (const auto& kv : *node->svg_css) {
+            // The box of the <svg> has these
+            if (node == ctx.svg_root && (kv.first == "opacity" || kv.first == "display" || kv.first == "visibility")) continue;
+            entries.push_back({1, 0, seq++, kv.first, kv.second});
+        }
+    }
+    if (!node->svg_css) for (const auto& sheet : ctx.sheets) {
         for (const auto& rule : sheet.rules) {
             uint32_t best_spec = 0;
             bool matched = false;
@@ -777,7 +800,7 @@ void apply_svg_style(const Node* node, SvgStyle& st, SvgContext& ctx, SvgEffects
     }
 
     std::vector<Declaration> inline_decls;
-    if (node->has_attr("style")) {
+    if (!node->svg_css && node->has_attr("style")) {
         inline_decls = parse_inline_style(node->attr("style"));
         uint32_t iseq = 0;
         for (const auto& d : inline_decls) {
@@ -790,6 +813,26 @@ void apply_svg_style(const Node* node, SvgStyle& st, SvgContext& ctx, SvgEffects
         if (a.spec != b.spec) return a.spec < b.spec;
         return a.order < b.order;
     });
+
+    std::shared_ptr<CustomPropMap> own_vars;
+    std::deque<std::string> resolved;
+    auto resolve = [&](std::string_view& v) {
+        if (v.find("var(") == std::string_view::npos) return true;
+        std::string& to = resolved.emplace_back();
+        if (!replace_vars(v, st.vars.get(), to)) return false;
+        v = to;
+        return true;
+    };
+    for (Entry& e : entries) {
+        if (!e.prop.starts_with("--") || e.tier == 0 || !resolve(e.val)) continue;
+        if (!own_vars) {
+            own_vars = std::make_shared<CustomPropMap>();
+            own_vars->parent = st.vars;
+        }
+        own_vars->set_local(e.prop, trim_view(e.val));
+    }
+    if (own_vars) st.vars = std::move(own_vars);
+    entries.erase(std::remove_if(entries.begin(), entries.end(), [&](Entry& e) { return e.prop.starts_with("--") || !resolve(e.val); }), entries.end());
 
     // Pass 1: resolve `color` first so `currentColor` on the same element sees it.
     for (const auto& e : entries) {
@@ -1618,7 +1661,7 @@ void render_svg_rec(const Node* n, const Mat2D& xf, SvgStyle st, SvgContext& ctx
 } // namespace
 
 bool rasterize_svg_node(const Node* svg_node, int target_w, int target_h, const SvgColors& colors,
-                        Image& out, FontEngine* fonts) {
+                        Image& out, FontEngine* fonts, const std::shared_ptr<const CustomPropMap>& vars) {
     if (!svg_node || !svg_node->is_element()) return false;
 
     float vbx = 0, vby = 0, vbw = 0, vbh = 0;
@@ -1687,6 +1730,7 @@ bool rasterize_svg_node(const Node* svg_node, int target_w, int target_h, const 
     SvgContext ctx;
     ctx.svg_root = svg_node;
     ctx.fonts = fonts;
+    ctx.vars = vars;
     ctx.vb_w = vbw;
     ctx.vb_h = vbh;
     const Node* dr = svg_node;
@@ -1695,6 +1739,7 @@ bool rasterize_svg_node(const Node* svg_node, int target_w, int target_h, const 
     ctx.index_tree(svg_node, true);
 
     SvgStyle root_st;
+    root_st.vars = vars;
     root_st.current_color = colors.current;
     root_st.fill = colors.fill_is_current ? colors.current : colors.fill;
     root_st.has_fill = !root_st.fill.transparent();

@@ -188,6 +188,8 @@ struct Node {
     Node* next_sibling = nullptr;
     NodeOwner owner_doc;
     ChildList children;
+    // In an <svg>: what the style sheets of the page and `style` say, in cascade order
+    mutable std::unique_ptr<std::vector<std::pair<std::string, std::string>>> svg_css;
 
     // Sub-container scroll offset (overflow: auto | scroll)
     float scroll_left = 0.0f;

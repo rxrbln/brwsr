@@ -904,6 +904,27 @@ bool substitute_vars(std::string_view val, const CustomPropMap* props, std::stri
     return out.size() <= kMaxSubstitutedBytes;
 }
 
+// Notes on an element of an <svg> what the page's rules say about its drawing. Returns their hash.
+template <class Matched>
+uint64_t note_svg_rules(const Node* node, const Matched& matched, const CustomPropMap* props) {
+    node->svg_css.reset();
+    uint64_t h = 0;
+    std::string value;
+    for (const auto& m : matched) {
+        const PropId id = m.decl->prop_id;
+        const bool drawing = id == PropId::Fill || id == PropId::Color || id == PropId::Opacity || id == PropId::Display || id == PropId::Visibility ||
+                             id == PropId::ClipPath || id == PropId::Filter || id == PropId::Custom || id == PropId::SvgStyle;
+        if (m.origin == 0 || !drawing) continue;
+        if (!node->svg_css) node->svg_css = std::make_unique<std::vector<std::pair<std::string, std::string>>>();
+        node->svg_css->emplace_back(m.decl->property, m.decl->value);
+        value.clear();
+        substitute_vars(m.decl->value, props, value);
+        h = (h ^ std::hash<std::string_view>{}(m.decl->property)) * 1099511628211ull;
+        h = (h ^ std::hash<std::string_view>{}(value)) * 1099511628211ull;
+    }
+    return h;
+}
+
 std::shared_ptr<CustomPropMap> make_child_custom_layer(const std::shared_ptr<const CustomPropMap>& base) {
     auto m = std::make_shared<CustomPropMap>();
     if (!base) return m;
@@ -4702,6 +4723,10 @@ struct TagCounters {
 };
 
 // Explicit stack entry for the children of one styled node, so DOM depth never uses the call stack.
+const Node* style_parent(const Node* n) {
+    return n->parent && n->parent->shadow_host ? n->parent->shadow_host : n->parent;
+}
+
 struct WalkFrame {
     const Node* node = nullptr;
     const ComputedStyle* style = nullptr;
@@ -4739,6 +4764,11 @@ struct StyleWalker {
     ExpansionBudget budget;
     const StyleObserver* before_replace = nullptr;
     bool counters_touched = false; // counters of an element (or its old style) reach past its subtree
+    bool sprites = false;          // styles only what <use> may refer to
+    std::deque<ComputedStyle> sprite_styles = {};
+
+    // Finds the rules for the parts of each <svg> with ids in a subtree that is not displayed.
+    void style_sprites(const Node* root, float root_font, const TreeRules& rules);
 
     // Styles `root` and all its descendants.
     void run(const Node* root, const ComputedStyle* parent, float root_font, const TreeRules& rules,
@@ -4796,6 +4826,7 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
         st.list_style = parent->list_style;
     }
     st.custom_props = inherit_custom_props(parent, root_custom_props);
+    st.in_svg = node->tag == "svg" || (parent && parent->in_svg && node->tag != "foreignobject");
     if (node->is_element()) {
         if (const std::string* dv = node->find_attr_lower("dir")) {
             if (ascii_ieq(*dv, "rtl")) {
@@ -5006,6 +5037,8 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
 
         float pfont = parent ? parent->font_size : 16.0f;
         resolve_custom_props(st, parent, matched, reg_props, root_font, vw, vh, budget);
+        if (st.in_svg) st.svg_rules = note_svg_rules(node, matched, st.custom_props.get());
+        else if (node->svg_css) node->svg_css.reset();
         auto is_pass1 = [](PropId pid) {
             return pid == PropId::FontSize || pid == PropId::Font || pid == PropId::WritingMode || pid == PropId::Color;
         };
@@ -5276,7 +5309,7 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
         };
         finalize_overflow(st);
         finalize_line_height(st);
-        if (st.display != Display::None) {
+        if (st.display != Display::None && !sprites) {
             if (rule_index.has_counters || !st.counter_reset.empty() || !st.counter_increment.empty())
                 apply_counters(st, counters, parent_saves);
             if (!content_expr.empty())
@@ -5350,6 +5383,13 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
         st.display = Display::Block;
     }
 
+    if (sprites) {
+        const ComputedStyle* own = &sprite_styles.emplace_back(std::move(st));
+        if (!node->children.empty())
+            push_children(node, own, node->children, rules, root_font, ancestor_bloom | node_bloom_bits(node), false);
+        return;
+    }
+
     const auto [it, fresh] = out.emplace(node, ComputedStyle{});
     if (before_replace && *before_replace) (*before_replace)(node, fresh ? nullptr : &it->second, &st);
     if (rule_index.has_counters && !counters_touched) {
@@ -5370,7 +5410,10 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
     }
     it->second = std::move(st);
     const ComputedStyle* self_st = &it->second;
-    if (self_st->display == Display::None) return; // skip subtree styling for display:none
+    if (self_st->display == Display::None) { // nothing below gets a style
+        style_sprites(node, root_font, rules);
+        return;
+    }
     const size_t outer_frames = stack.size();
 
     const uint64_t self_bloom = node_bloom_bits(node);
@@ -5410,6 +5453,35 @@ void StyleWalker::push_children(const Node* node, const ComputedStyle* st, const
             if (ch->is_element()) f.tag_counts->add_total(ch->tag);
     }
     stack.push_back(std::move(f));
+}
+
+void StyleWalker::style_sprites(const Node* root, float root_font, const TreeRules& rules) {
+    std::vector<const Node*> svgs;
+    walk_nodes(root, false, [&](const Node* n) {
+        if (n->tag != "svg" || !n->is_element()) return;
+        bool ids = false;
+        walk_nodes(n, false, [&](const Node* part) { ids = ids || (part != n && !part->id_attr().empty()); });
+        if (ids) svgs.push_back(n);
+    });
+    if (svgs.empty()) return;
+    std::vector<WalkFrame> outer = std::move(stack);
+    stack.clear();
+    const Node* done = nullptr;
+    for (const Node* svg : svgs) {
+        // One inside of another is styled already
+        bool nested = false;
+        for (const Node* p = svg->parent; p && !nested; p = p->parent) nested = p == done;
+        if (nested) continue;
+        done = svg;
+        uint64_t bloom = 0;
+        for (const Node* p = style_parent(svg); p && p != rules.shadow_host; p = style_parent(p)) bloom |= node_bloom_bits(p);
+        if (rules.shadow_host) bloom |= node_bloom_bits(rules.shadow_host);
+        sprites = true;
+        run(svg, nullptr, root_font, rules, bloom, nullptr);
+        sprites = false;
+        sprite_styles.clear();
+    }
+    stack = std::move(outer);
 }
 
 void StyleWalker::run(const Node* root, const ComputedStyle* parent, float root_font, const TreeRules& rules,
@@ -5471,6 +5543,10 @@ void StyleWalker::run(const Node* root, const ComputedStyle* parent, float root_
 }
 
 } // namespace
+
+bool replace_vars(std::string_view val, const CustomPropMap* props, std::string& out) {
+    return substitute_vars(val, props, out);
+}
 
 struct CompiledRuleSet {
     std::vector<SheetSig> sigs;
@@ -5783,9 +5859,6 @@ StyleMap compute_styles(const Document& doc, const std::vector<Stylesheet>& auth
 
 namespace {
 
-const Node* style_parent(const Node* n) {
-    return n->parent && n->parent->shadow_host ? n->parent->shadow_host : n->parent;
-}
 
 const Node* enclosing_shadow_host(const Node* n) {
     for (const Node* p = n->parent; p; p = p->parent)
@@ -5847,13 +5920,8 @@ bool restyle_subtrees(const Document& doc, const std::vector<Node*>& roots, cons
             for (const Node* p = parent; p && !hidden; p = style_parent(p))
                 if (auto it = styles.find(p); it != styles.end()) hidden = it->second.display == Display::None;
             if (!hidden) return false;
-            clear_dirty_subtree_flags(root);
-            continue;
         }
-        if (pit->second.display == Display::None) {
-            clear_dirty_subtree_flags(root);
-            continue;
-        }
+        const bool hidden = pit == styles.end() || pit->second.display == Display::None;
 
         uint64_t anc_bloom = 0;
         const Node* const host = enclosing_shadow_host(root);
@@ -5869,6 +5937,11 @@ bool restyle_subtrees(const Document& doc, const std::vector<Node*>& roots, cons
             if (scoped.size() > 1) walker.host_sheets[host] = {scoped.begin() + 1, scoped.end()};
             const ShadowCompiled& sc = get_or_build_shadow_compiled(scoped, walker.shadow_rule_cache);
             rules = {&sc.key_sheets, &sc.ranks, &sc.index, host};
+        }
+        if (hidden) {
+            clear_dirty_subtree_flags(root);
+            walker.style_sprites(root, root_font, rules);
+            continue;
         }
         walker.run(root, &pit->second, root_font, rules, anc_bloom, nullptr);
         if (walker.counters_touched) return false;
