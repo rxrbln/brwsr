@@ -1149,6 +1149,107 @@ void test_style_text_needs_cors() {
     CHECK(asked == 1);
 }
 
+std::string header_of(const std::string& raw, const std::string& name) {
+    const size_t p = raw.find("\r\n" + name + ": ");
+    if (p == std::string::npos) return "(none)";
+    const size_t v = p + name.size() + 4;
+    return raw.substr(v, raw.find("\r\n", v) - v);
+}
+
+// fetch() and XHR of a frame carry the frame's origin and no cookies of the page, whatever starts them
+void test_frame_origin() {
+    std::string page_url, frame_url;
+    auto fill = [&](std::string t) {
+        for (const auto& [k, v] : {std::pair<std::string, std::string>{"PAGE", page_url}, {"FRAME", frame_url}})
+            for (size_t p; (p = t.find(k)) != std::string::npos;) t.replace(p, k.size(), v);
+        return t;
+    };
+    TestServer page([&](const std::string& req) {
+        if (req.compare(0, 10, "GET /page ") == 0) return html(fill(R"JS(<script>
+const get = u => fetch('PAGE' + u).then(r => r.text());
+window.pageFn = u => fetch(u).then(r => r.text());
+addEventListener('message', e => {
+  get('/p-message');
+  try { document.getElementById('x').contentWindow.frameFn('PAGE/x-framefn'); } catch (_) {}
+  document.getElementById('same').contentWindow.innerFn();
+  if (e.data === 'swap') { document.getElementById('x').src = '/inner2'; setTimeout(() => console.log('finished'), 800); }
+});
+</script><iframe id="x" src="FRAME/frame"></iframe><iframe id="same" src="/inner"></iframe>
+<iframe srcdoc="<script>fetch('PAGE/p-srcdoc')</script>"></iframe>
+<iframe sandbox="allow-scripts" srcdoc="<script>fetch('PAGE/s-box')</script>"></iframe>
+<script>
+get('/p-sync'); setTimeout(() => get('/p-timer').then(() => get('/p-promise')), 30);
+const blank = document.body.appendChild(document.createElement('iframe'));
+blank.contentWindow.setTimeout(() => get('/p-blank'), 10);
+</script>)JS"), "Set-Cookie: st=1; Path=/; SameSite=Strict\r\nSet-Cookie: lx=1; Path=/; SameSite=Lax\r\n");
+        if (req.compare(0, 11, "GET /inner ") == 0)
+            return html(fill("<script>fetch('PAGE/p-inner'); window.innerFn = () => fetch('PAGE/p-innerfn');"
+                             "parent.pageFn('PAGE/p-pagefn')</script>"));
+        if (req.compare(0, 11, "GET /grant ") == 0) return http_ok("granted", "Access-Control-Allow-Origin: " + frame_url + "\r\n");
+        return http_ok("private");
+    });
+    TestServer frame([&](const std::string& req) {
+        if (req.compare(0, 11, "GET /frame ") != 0) return http_ok("own");
+        return html(fill(R"JS(<button id="k"></button><script>
+const leak = t => fetch('FRAME/leak-' + t);
+const get = u => fetch('PAGE' + u).then(r => r.text()).then(leak, () => {});
+const own = () => fetch('FRAME/own').then(r => r.text());
+fetch('PAGE/grant').then(r => r.text()).then(t => fetch('FRAME/got-' + t));
+get('/f-sync'); Promise.resolve().then(() => get('/f-job'));
+own().then(() => get('/f-promise'));
+setTimeout(() => { get('/f-timer'); own().then(() => get('/f-timer-promise')); }, 20);
+setTimeout(async () => { await own(); await null; get('/f-await'); }, 20);
+queueMicrotask(() => get('/f-microtask')); requestAnimationFrame(() => get('/f-raf'));
+(async () => { try { await fetch('PAGE/f-denied'); } catch (e) { get('/f-catch'); } })();
+const k = document.getElementById('k');
+k.addEventListener('click', () => own().then(() => get('/f-event'))); k.click();
+const x = new XMLHttpRequest(); x.open('GET', 'PAGE/f-xhr');
+x.onloadend = () => { if (x.responseText) leak('xhr'); get('/f-xhrend'); }; x.send();
+setTimeout(() => { const y = new XMLHttpRequest(); y.open('GET', 'PAGE/f-xhr-timer'); y.onload = () => leak('xhr'); y.send(); }, 20);
+const inner = document.body.appendChild(document.createElement('iframe'));
+inner.contentWindow.setTimeout(() => get('/f-inner'), 10);
+inner.contentDocument.write('<script>fetch("PAGE/f-inner-write").then(r => r.text()).then(t => fetch("FRAME/leak-" + t), () => {})<\/script>');
+window.frameFn = get;
+const attempt = f => { try { const p = f(); if (p && p.then) p.then(leak, () => {}); } catch (_) {} };
+attempt(() => parent.pageFn('PAGE/x-pagefn')); attempt(() => top.fetch('PAGE/x-top').then(r => r.text()));
+attempt(() => Function('return this')().fetch('PAGE/x-global').then(r => r.text()));
+attempt(() => (0, eval)('fetch')('PAGE/x-eval').then(r => r.text()));
+attempt(() => __brwsr_set_document());
+attempt(async () => new (await import('node:async_hooks')).AsyncLocalStorage().run(undefined, () => get('/x-als')));
+delete window.frameElement; get('/f-hide');
+setTimeout(() => parent.postMessage('swap', '*'), 200); setTimeout(() => get('/f-late'), 500);
+</script>)JS"));
+    });
+    page_url = page.url("");
+    frame_url = frame.url("", "localhost");
+    Browser b(800, 600, true);
+    if (!b.js_engine().available()) return;
+    CHECK(b.navigate(page.url("/page")));
+    CHECK(line_in(console_until(b, "\nfinished\n"), "finished"));
+    const auto origin_of = [&](const std::string& path) {
+        const auto all = page.requests("GET " + path + " ");
+        return all.empty() ? std::string("not requested")
+                           : header_of(all.back(), "Origin") + " " + header_of(all.back(), "Sec-Fetch-Site") + " " + header_of(all.back(), "Cookie");
+    };
+    const auto expect = [&](const std::string& want, bool required, std::initializer_list<const char*> paths) {
+        for (const char* path : paths) {
+            const std::string got = origin_of(path);
+            const bool ok = got == want || (!required && got == "not requested");
+            CHECK(ok);
+            if (!ok) std::fprintf(stderr, "  %s: %s\n", path, got.c_str());
+        }
+    };
+    const std::string from_frame = frame_url + " cross-site (none)";
+    expect(from_frame, true, {"/f-sync", "/f-job", "/f-promise", "/f-timer", "/f-timer-promise", "/f-await", "/f-microtask", "/f-raf",
+                              "/f-catch", "/f-event", "/f-xhr", "/f-xhrend", "/f-xhr-timer", "/f-hide", "/f-inner", "/f-inner-write", "/grant"});
+    // Ways into the page that may be closed, but never with the identity of the page
+    expect(from_frame, false, {"/f-late", "/x-pagefn", "/x-top", "/x-global", "/x-eval", "/x-als", "/x-framefn"});
+    expect("(none) same-origin st=1; lx=1", true, {"/p-sync", "/p-timer", "/p-promise", "/p-message", "/p-inner", "/p-srcdoc", "/p-blank",
+                                                   "/p-innerfn", "/p-pagefn"});
+    expect("null cross-site (none)", true, {"/s-box"});
+    CHECK(frame.requests("GET /leak-").empty() && frame.requests("GET /got-granted ").size() == 1);
+}
+
 volatile std::sig_atomic_t g_sigpipes = 0;
 
 void test_no_sigpipe() {
@@ -1185,6 +1286,7 @@ void run_net_tests() {
     test_js_cookie_bridge();
     test_script_cookies_stay_home();
     test_style_text_needs_cors();
+    test_frame_origin();
     std::printf("net tests: %d passed, %d failed\n", g_net_pass, g_net_fail);
     std::fflush(stdout);
 }

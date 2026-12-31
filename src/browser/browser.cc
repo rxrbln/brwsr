@@ -72,6 +72,13 @@ bool frame_allows_scripts(const Node& frame) {
     return false;
 }
 
+bool is_sandboxed_origin(const Node& frame) {
+    if (!frame.has_attr("sandbox")) return false;
+    for (auto tok : split_ws(frame.attr("sandbox")))
+        if (ascii_ieq(tok, "allow-same-origin")) return false;
+    return true;
+}
+
 std::string html_escape(std::string_view s) {
     std::string out;
     out.reserve(s.size());
@@ -468,6 +475,7 @@ void Browser::close_document() {
     _style_rule_cache.clear();
     clear_svg_raster_cache();
     _iframes.clear();
+    _frame_urls.clear();
     _doc.reset();
 }
 
@@ -706,6 +714,13 @@ bool Browser::execute_javascript_url(std::string_view href, const Node* source) 
         }
     }
     return true;
+}
+
+const Url& Browser::client_url(uint32_t document_id) const {
+    static const Url kUnknown;
+    if (document_id == 0) return _current_url;
+    auto it = _frame_urls.find(document_id);
+    return it == _frame_urls.end() ? kUnknown : it->second;
 }
 
 bool Browser::navigate(std::string_view url_str, bool push_history) {
@@ -980,7 +995,8 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
         if (!_initial_load_done && initial_load_elapsed_ms() >= kInitialLoadTotalBudgetMs) return false;
         Url u = Url::resolve(this->base_url(), trim_view(req.url));
         upgrade_if_csp(u);
-        if (!is_url_allowed_from(_current_url, u) || !is_pna_allowed(_current_url, u) || is_tracker_host(u.host)) return false;
+        const Url client = client_url(req.client_document);
+        if (!is_url_allowed_from(client, u) || !is_pna_allowed(_current_url, u) || !is_pna_allowed(client, u) || is_tracker_host(u.host)) return false;
         if (_csp.active() && !_csp.allows("connect-src", u.str(), _current_url.origin())) {
             log_console(std::string("[security] Blocked fetch/XHR by CSP connect-src: ") + u.str());
             return false;
@@ -1034,8 +1050,10 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
         }
         hreq.body = req.body;
         hreq.xhr = true;
-        HttpResponse res = _http.send_cors(hreq, _current_url.origin(), FetchMode::Cors,
-                                           FetchCredentials::SameOrigin, 6, {}, true);
+        // A frame of another site is third-party: its requests carry no cookies until they can tell SameSite=None
+        const bool first_party = req.client_document == 0 || client.origin() == _current_url.origin() || urls_same_site(_current_url, client);
+        HttpResponse res = _http.send_cors(hreq, client.origin(), FetchMode::Cors,
+                                           first_party ? FetchCredentials::SameOrigin : FetchCredentials::Omit, 6, {}, true);
         if (std::getenv("BRWSR_TRACE")) {
             auto ceit = res.headers.find("content-encoding");
             std::string ce = (ceit != res.headers.end()) ? ceit->second : "";
@@ -5071,6 +5089,9 @@ void Browser::load_iframes(bool allow_remote) {
         // Attach iframe_doc BEFORE executing scripts so contentDocument / contentWindow are live.
         n->iframe_doc = std::shared_ptr<Document>(std::move(sdoc));
         st.doc_keepalive = n->iframe_doc;
+        // about:blank and about:srcdoc have the origin of the embedding page, a sandboxed frame an opaque one
+        _frame_urls[n->iframe_doc->root->id] = is_sandboxed_origin(*n) ? Url{}
+                                               : st.url.scheme == "about" ? _current_url : st.url;
         auto& saved = (_iframes[iframe_nid] = std::move(st));
         sync_iframe_stylesheets(n, saved, iframe_deadline_ms);
         {

@@ -22,6 +22,7 @@ struct JsHttpRequest {
     std::string url;
     std::vector<std::pair<std::string, std::string>> headers;
     std::string body;
+    uint32_t client_document = 0; // root node id of the frame document that asks, 0 = the page
 };
 
 struct JsHttpResponse {
@@ -128,6 +129,8 @@ public:
               std::string_view script_url = {});
     bool eval_module(std::string_view code, std::string_view module_url,
                      std::string* out_result = nullptr, std::string* out_error = nullptr);
+    // Root node id of the frame document that runs now, also in its timers and promise jobs; 0 = the page
+    uint32_t active_document_id() const;
     bool eval_in_iframe(Node* iframe, std::string_view code, std::string_view base_url,
                         std::string* out_error = nullptr, bool is_module = false);
     bool dispatch_iframe_window_event(Node* iframe, std::string_view event_type);

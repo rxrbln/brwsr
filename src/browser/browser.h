@@ -521,6 +521,10 @@ private:
     std::unordered_set<std::string> _attempted_image_keys;
     std::unordered_set<std::string> _failed_image_urls;
     std::unordered_set<std::string> _failed_iframe_keys;
+    // URL of the document that causes a request: 0 = the page, else the root node id of a frame's document.
+    // Invalid, which means an opaque origin, for sandboxed and unknown documents.
+    const Url& client_url(uint32_t document_id) const;
+    std::unordered_map<uint32_t, Url> _frame_urls; // kept while timers of replaced documents run
     std::unordered_map<uint64_t, PendingImageFetch> _pending_async_images;
     std::unordered_map<uint64_t, PendingFontFetch> _pending_async_fonts;
     std::unordered_map<uint64_t, PendingScriptFetch> _pending_async_scripts;

@@ -243,6 +243,7 @@ struct DomBridge {
         std::string url;
     };
     std::unordered_map<uint32_t, IframeDocUrlEntry> iframe_doc_urls;
+    std::unordered_map<uint32_t, uint32_t>  blank_doc_creator; // root ids of blank documents made by scripts
     std::unordered_map<uint32_t, Node*>     node_ptrs;
     std::unordered_map<uint32_t, ListenerList> listeners_by_node;
     std::unordered_map<std::string, JSProto*> inline_protos; // compiled on<type> attributes by source; rt never frees a proto
@@ -2926,6 +2927,35 @@ bool dispatch_event_internal_impl(DomBridge* b, uint32_t start_nid, JSVal ev_val
     }
 }
 
+// The document that runs is kept in the async context, which promises, microtasks and timers capture
+// and restore: the root node id of a frame's document, or undefined for the page.
+JSVal document_context(const DomBridge* b, const Document* doc) {
+    if (!doc || !doc->root || doc == b->doc) return JS_UNDEF;
+    return fromNum(static_cast<double>(static_cast<uint32_t>(doc->root->id)));
+}
+
+// Enters a document_context(). JS errors must not unwind past it.
+struct ContextScope {
+    JSRuntime& rt;
+    JSVal prev;
+    ContextScope(JSRuntime& r, JSVal context) : rt(r), prev(r.alsContext) { r.alsContext = context; }
+    ~ContextScope() { rt.alsContext = prev; }
+    ContextScope(const ContextScope&) = delete;
+    ContextScope& operator=(const ContextScope&) = delete;
+};
+
+// A blank document made by a script belongs to the document that created it
+uint32_t responsible_document_id(const DomBridge* b, uint32_t id) {
+    for (auto it = b->blank_doc_creator.find(id); it != b->blank_doc_creator.end(); it = b->blank_doc_creator.find(id)) id = it->second;
+    return id;
+}
+
+uint32_t context_document_id(const JSRuntime* rt, const DomBridge* b) {
+    if (rt->alsContext == JS_UNDEF) return 0;
+    if (!isNum(rt->alsContext)) return ~0u; // not one of ours: nobody's document, never the page
+    return responsible_document_id(b, static_cast<uint32_t>(toNumber(rt->alsContext)));
+}
+
 bool dispatch_event_internal_impl(DomBridge* b, uint32_t start_nid, JSVal ev_val, bool bubbles) {
     if (!b || !b->rt || b->detached || !isTag(ev_val, TAG_OBJ)) return false;
     DispatchDepthGuard guard(b->dispatch_depth);
@@ -2940,7 +2970,9 @@ bool dispatch_event_internal_impl(DomBridge* b, uint32_t start_nid, JSVal ev_val
     GcFrame gf_ev{rt->gcTop, roots, 5};
     rt->gcTop = &gf_ev;
     rt->globals[gid_event] = ev_val;
+    const JSVal prev_context = rt->alsContext;
     auto pop_gf = [&]() {
+        rt->alsContext = prev_context;
         rt->globals[gid_event] = roots[2];
         set_hook_pid(b, rt, pid_active_iframe_own, roots[3]);
         rt->gcTop = gf_ev.prev;
@@ -2954,10 +2986,16 @@ bool dispatch_event_internal_impl(DomBridge* b, uint32_t start_nid, JSVal ev_val
     JSVal& target_val = roots[1];
     if (start_nid == kWinNodeId) {
         target_val = rt->globalThisVal;
+        rt->alsContext = JS_UNDEF;
     } else if (start_nid == kDocNodeId) {
         target_val = fromPtr(TAG_OBJ, b->doc_obj);
+        rt->alsContext = JS_UNDEF;
     } else {
         Node* n = find_node(b, start_nid);
+        // Documents without a window (DOMParser) keep the context of the caller
+        const Document* target_doc = n ? static_cast<const Document*>(n->owner_doc) : nullptr;
+        if (target_doc && target_doc->root && (target_doc == b->doc || b->iframe_root_to_el.count(target_doc->root->id)))
+            rt->alsContext = document_context(b, target_doc);
         target_val = (b->doc && n == b->doc->root.get()) ? fromPtr(TAG_OBJ, b->doc_obj) : wrap_node(b, n);
         if (n && n->owner_doc && n->owner_doc != b->doc && n->owner_doc->root) {
             is_iframe_event = true;
@@ -4541,6 +4579,7 @@ constexpr const char* kWebApiPrelude = R"JS(
   class XMLDocument extends Document {}
   class Window extends G.EventTarget {}
   _H.__brwsr_active_iframe_own = null;
+  const _setDocument = _H.__brwsr_set_document;
   // HTML5 §7.3.3 WindowProperties named access on Window.prototype + active iframe realm global fallback
   if (typeof Proxy === 'function' && typeof Reflect === 'object') {
     const _winPropsTarget = Object.create(G.EventTarget.prototype);
@@ -6837,6 +6876,8 @@ constexpr const char* kWebApiPrelude = R"JS(
     const prevIframeOwn = _H.__brwsr_active_iframe_own;
     const regDoc = reg && reg._doc;
     const regOwn = (regDoc && regDoc.defaultView && regDoc.defaultView._brwsr_own) ? regDoc.defaultView._brwsr_own : null;
+    const prevCtx = _setDocument();
+    _setDocument(regOwn ? regDoc.__brwsr_nid : prevCtx);
     if (regOwn) _H.__brwsr_active_iframe_own = regOwn;
     try {
       if (typeof _collectCeNodesNative === 'function') {
@@ -6891,6 +6932,7 @@ constexpr const char* kWebApiPrelude = R"JS(
       }
     } finally {
       _H.__brwsr_active_iframe_own = prevIframeOwn;
+      _setDocument(prevCtx);
     }
   }
   function _disconnectSubtree(node) {
@@ -8127,13 +8169,15 @@ R"JS(
     };
     const iCe = new CustomElementRegistry(d);
     d.__brwsr_ce_registry = iCe;
+    const docId = d.__brwsr_nid;
     const _withIframeOwn = (fn) => {
       if (typeof fn !== 'function') return fn;
       return function() {
         const prev = _H.__brwsr_active_iframe_own;
+        const prevCtx = _setDocument(docId);
         _H.__brwsr_active_iframe_own = own;
         try { return fn.apply(this, arguments); }
-        finally { _H.__brwsr_active_iframe_own = prev; }
+        finally { _H.__brwsr_active_iframe_own = prev; _setDocument(prevCtx); }
       };
     };
     const own = {
@@ -8159,7 +8203,7 @@ R"JS(
       queueMicrotask(cb) {
         if (typeof cb === 'function') return G.queueMicrotask(_withIframeOwn(cb));
       },
-      fetch(input, init) {
+      fetch: _withIframeOwn(function(input, init) {
         const base = ilocObj.href || _loc.href;
         if (typeof input === 'string' && !/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(input) && base) {
           try { input = new G.URL(input, base).href; } catch (_) {}
@@ -8168,7 +8212,7 @@ R"JS(
           try { input = new G.Request(new G.URL(input.url, base).href, input); } catch (_) {}
         }
         return G.fetch(input, init);
-      },
+      }),
       requestAnimationFrame(cb) {
         if (typeof cb !== 'function') return 0;
         const wrapped = _withIframeOwn(cb);
@@ -8217,6 +8261,7 @@ R"JS(
         ev.target = ev.target || iwinProxy;
         ev.currentTarget = iwinProxy;
         const prevOwn = _H.__brwsr_active_iframe_own;
+        const prevCtx = _setDocument(docId);
         _H.__brwsr_active_iframe_own = own;
         try {
           const onProp = own['on' + k];
@@ -8238,6 +8283,7 @@ R"JS(
           }
         } finally {
           _H.__brwsr_active_iframe_own = prevOwn;
+          _setDocument(prevCtx);
         }
         return !ev.defaultPrevented;
       },
@@ -17333,6 +17379,8 @@ static JSVal get_or_create_iframe_doc_obj(DomBridge* br, JSRuntime* r, Node* n) 
         auto blank = parse_html("<!doctype html><html><head></head><body></body></html>");
         if (blank && blank->root) {
             blank->join_page(*br->doc);
+            // A sandboxed frame stays unknown to the browser, which gives it an opaque origin
+            if (iframe_sandbox_allows_same_origin(n)) br->blank_doc_creator[blank->root->id] = context_document_id(r, br);
             n->iframe_doc = std::shared_ptr<Document>(std::move(blank));
         }
     }
@@ -19808,7 +19856,8 @@ void init_dom_bindings(DomBridge* b) {
         JsHttpRequest req;
         req.method = r->toString(a[0]);
         req.url = r->toString(a[1]);
-        std::string fail_key = req.method + " " + req.url;
+        req.client_document = context_document_id(r, br);
+        std::string fail_key = std::to_string(req.client_document) + " " + req.method + " " + req.url;
         double now_ms = vmNowMs();
         if (auto fit = br->fetch_failures.find(fail_key); fit != br->fetch_failures.end()) {
             if (fit->second.count >= 4 && (now_ms - fit->second.last_ms) < 5000.0) {
@@ -19874,6 +19923,13 @@ void init_dom_bindings(DomBridge* b) {
         r->gcTop = gf.prev;
         return roots[0];
     }, "__brwsr_fetch"));
+
+    // Enters the context of a document (its root node id, undefined = the page) and returns the previous one
+    set_hook(b, rt, "__brwsr_set_document", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        const JSVal prev = r->alsContext;
+        r->alsContext = argc > 0 && isNum(a[0]) ? a[0] : JS_UNDEF;
+        return prev;
+    }, "__brwsr_set_document"));
 
     set_hook(b, rt, "__brwsr_inline_handler", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
         auto* br = get_bridge(r);
@@ -20039,6 +20095,7 @@ void init_dom_bindings(DomBridge* b) {
             JsHttpRequest req;
             req.method = "GET";
             req.url = url;
+            req.client_document = context_document_id(r, br);
             JsHttpResponse res;
             const double t0 = vmNowMs();
             bool ok = (*br->http_fetcher)(req, res);
@@ -20275,6 +20332,7 @@ void init_dom_bindings(DomBridge* b) {
                     if (su.valid) {
                         JsHttpRequest hreq;
                         hreq.url = su.str();
+                        hreq.client_document = responsible_document_id(br, iframe_el->iframe_doc->root->id);
                         JsHttpResponse hres;
                         const double t_io0 = vmNowMs();
                         const bool hok = (*br->http_fetcher)(hreq, hres);
@@ -20291,6 +20349,7 @@ void init_dom_bindings(DomBridge* b) {
             if (code.empty()) continue;
 
             // Execute inside the iframe's Window/Document realm
+            ContextScope context(*r, document_context(br, iframe_el->iframe_doc.get()));
             eval_iframe_write_script_safe(r, iwin, idoc, iloc, ihist, iown, code);
         }
         return JS_UNDEF;
@@ -21640,6 +21699,7 @@ struct JsEngine::Impl {
         b.node_ptrs.clear();
         b.iframe_root_to_el.clear();
         b.iframe_doc_urls.clear();
+        b.blank_doc_creator.clear();
         b.detached_nodes.clear();
         active.reset();
     }
@@ -21845,6 +21905,10 @@ JsEngine::JsEngine() : _impl(std::make_unique<Impl>()) {}
 JsEngine::~JsEngine() = default;
 
 bool JsEngine::available() const { return true; }
+uint32_t JsEngine::active_document_id() const {
+    const auto& st = _impl->active;
+    return st && st->rt ? context_document_id(st->rt.get(), &st->bridge) : 0u;
+}
 
 void JsEngine::detach() { _impl->detach(); }
 
@@ -22338,6 +22402,7 @@ bool JsEngine::eval_in_iframe(Node* iframe, std::string_view code, std::string_v
     JSVal prev_active_raw = get_hook_pid(b, rt_ptr, pid_active_own);
     if (prev_active_raw == JS_UNDEF) prev_active_raw = JS_NULL;
     JSVal volatile prev_active_own = prev_active_raw;
+    ContextScope context(*rt_ptr, document_context(b, iframe->iframe_doc.get()));
     ErrFrame ef;
     rt_ptr->pushErrFrame(ef);
     if (setjmp(ef.env) == 0) {
@@ -23327,6 +23392,7 @@ struct JsEngine::Impl {};
 JsEngine::JsEngine() : _impl(std::make_unique<Impl>()) {}
 JsEngine::~JsEngine() = default;
 bool JsEngine::available() const { return false; }
+uint32_t JsEngine::active_document_id() const { return 0; }
 void JsEngine::detach() {}
 void JsEngine::set_module_fetcher(ModuleFetcher) {}
 void JsEngine::set_module_batch_prefetcher(ModuleBatchPrefetcher) {}
