@@ -1409,7 +1409,7 @@ void test_observers_webfonts_and_iframes() {
         "const io = new IntersectionObserver(es => { for (const e of es) window.__io.push(e.target.id + ':' + e.isIntersecting); });"
         "io.observe(below);"
         "const fr = document.getElementById('fr');"
-        "window.__ifText = (fr.contentDocument && fr.contentDocument.getElementById('inner')) ? fr.contentDocument.getElementById('inner').textContent : '';"
+        "window.addEventListener('load', () => { window.__ifText = (fr.contentDocument && fr.contentDocument.getElementById('inner')) ? fr.contentDocument.getElementById('inner').textContent : ''; });"
         "</script></body></html>",
         brwsr::Url::parse("https://example.com/obs"));
 

@@ -1125,6 +1125,19 @@ void test_shared_frames_are_collected() {
     CHECK(p.expect(p.eval("[node.textContent, node.ownerDocument.nodeType, node.ownerDocument.getElementById('p') === node, node.parentNode.localName].join()"), "text,9,true,body"));
 }
 
+// The scripts of a page run before those of the frames below them, and a frame is there with DOMContentLoaded
+void test_frame_after_scripts() {
+    const std::string frame = "<script>try { parent.log.push(ID + ' ' + typeof parent.above + ' ' + parent.eval('typeof lexical')); } catch (e) { } try { parent.postMessage(ID, '*'); } catch (e) { }</script>";
+    const auto with = [&](std::string id) { std::string s = frame; for (size_t at; (at = s.find("ID")) != std::string::npos;) s.replace(at, 2, "'" + id + "'"); return s; };
+    Framed p("<script>var log = [], got = [], above = 1; const lexical = 2; document.addEventListener('DOMContentLoaded', () => log.push('ready ' + document.getElementById('b').contentDocument.scripts.length));</script>" +
+             Framed::box("a", "onload=\"log.push('load a')\"", with("a")) + "<script>onmessage = e => got.push(e.data); log.push('second');</script>" +
+             Framed::box("b", "", with("b")) + Framed::box("c", "sandbox=allow-scripts", with("c")) + "<script>document.getElementById('b').onload = () => log.push('load b'); log.push('third');</script>");
+    p.settle(10);
+    CHECK(p.expect(p.eval("log.filter(x => !x.startsWith('load')).join()"), "second,third,a number number,b number number,ready 1"));
+    CHECK(p.expect(p.eval("log.filter(x => x.startsWith('load')).join()"), "load a,load b"));
+    CHECK(p.expect(p.eval("got.sort().join()"), "a,b,c"));
+}
+
 // A script can restrict a frame through its properties as well as through its attributes
 void test_iframe_properties() {
     {
@@ -1382,6 +1395,7 @@ void run_frame_tests() {
     test_frame_leaves_nothing();
     test_shared_frames_are_collected();
     test_iframe_properties();
+    test_frame_after_scripts();
     test_kept_parts_of_frames();
     test_frame_jobs_end();
     test_frame_removal_cases();

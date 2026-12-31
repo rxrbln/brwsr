@@ -2204,7 +2204,6 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
                static_cast<int>(std::round(_layout_h)),
                _dpr, is_touch_device(), _fonts_holder);
     sync_js_visual_viewport();
-    load_iframes(false);
     collect_media_elements(false);
 
     auto try_flush_initial_nav = [&]() -> bool {
@@ -2226,6 +2225,7 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
     run_scripts(_doc->root.get());
     if (_is_cancelled && _is_cancelled()) { _js.set_bootstrap_gc_mode(false); return false; }
     if (try_flush_initial_nav()) return true;
+    load_iframes(false); // a frame loads in a task of its own, after the scripts above it
     drain_async_fetches();
     if (try_flush_initial_nav()) return true;
     _js.dispatch_event(_doc->root.get(), "DOMContentLoaded");
