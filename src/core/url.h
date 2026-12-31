@@ -26,7 +26,10 @@ struct Url {
     uint16_t effective_port() const;
     std::string request_target() const;
     std::string str() const;
+    // For people: an international host name and the characters of path, query and fragment as such
+    std::string for_display() const;
     std::string origin() const;
+    std::string bracketed_host() const; // brackets only for IPv6
 
     static Url parse(std::string_view input, Encoding query_encoding = Encoding::Utf8);
     static Url resolve(const Url& base, std::string_view relative);

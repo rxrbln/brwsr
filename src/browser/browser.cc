@@ -1160,7 +1160,7 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
     _shared_csp.reset();
     _referrer_policy = referrer_policy;
     if (!csp_header.empty()) _csp.append(csp_header);
-    _address.set(base_url.str());
+    _address.set(base_url.for_display());
     _scroll_x = _target_scroll_x = 0.0f;
     _scroll_y = _target_scroll_y = 0.0f;
     _vel_x = _vel_y = 0.0f;
@@ -10346,7 +10346,7 @@ void Browser::handle_key_event(const InputEvent& ev, bool is_down) {
                 _url_focused = false;
                 _autocomplete_items.clear();
                 _autocomplete_idx = -1;
-                _address.set(_current_url.str());
+                _address.set(_current_url.for_display());
                 _dirty_chrome = true;
             }
             return;

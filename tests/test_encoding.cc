@@ -5,6 +5,7 @@
 #include "browser/browser.h"
 #include "core/encoding.h"
 #include "core/file_name.h"
+#include "core/idna.h"
 #include "core/str.h"
 #include "core/url.h"
 
@@ -18,6 +19,7 @@
 #include <string_view>
 #include <sys/socket.h>
 #include <thread>
+#include <tuple>
 #include <unistd.h>
 
 void record_test_result(bool ok, const char* file, int line, const char* expr);
@@ -389,6 +391,37 @@ void test_file_names() {
     CHECK(cut.size() == 250 + 4 - 250 % 3 && cut.ends_with("e\u0301.tar"));
 }
 
+// The complete IdnaTestV2.txt and NormalizationTest.txt of Unicode ran against this; these are samples of each rule
+void test_host_names() {
+    const std::tuple<std::string_view, std::string_view, std::string_view> hosts[] = {
+        {"EXAMPLE.com", "example.com", "example.com"},
+        {"a_b.de", "a_b.de", "a_b.de"},
+        {"Пример.рф", "xn--e1afmkfd.xn--p1ai", "пример.рф"},
+        {"faß.de", "xn--fa-hia.de", "faß.de"},
+        {"mu\u0308ller.de", "xn--mller-kva.de", "müller.de"},
+        {"１２３。例え.JP", "123.xn--r8jz45g.jp", "123.例え.jp"},
+        {"한국.kr", "xn--3e0b707e.kr", "한국.kr"},
+        {"ليبيا.com", "xn--mgbb7fyab.com", "ليبيا.com"},
+        {"XN--MLLER-kva.de", "xn--mller-kva.de", "müller.de"},
+        {"\u0430рр\u04CF\u0435.com", "xn--80ak6aa92e.com", "xn--80ak6aa92e.com"}, // looks like a Latin word
+        {"p\u0430ypal.com", "xn--pypal-4ve.com", "xn--pypal-4ve.com"},
+        {"a\u00ADb", "ab", "ab"},
+        {"", "", ""}, {"a b", "", ""}, {"a%b", "", ""}, {"a\xFF", "", ""}, {"xn--a", "", ""}, {"xn--abc-", "", ""}, {"\u0301a", "", ""},
+        {"a\u200Db", "", ""}, {"\uFDD0", "", ""}, {"اa.b", "", ""}, {"a\u2100b", "", ""},
+    };
+    for (const auto& [host, ascii, shown] : hosts) {
+        const std::string got = host_to_ascii(host), display = host_for_display(got);
+        if (got != ascii || display != shown) std::fprintf(stderr, "  got:  %s, %s\n", got.c_str(), display.c_str());
+        CHECK(got == ascii && display == shown);
+    }
+    const Url u = Url::parse("http://Пример.рф:81/п у/%20?ю=%CF%D0%9F#%E2%80%AEя");
+    CHECK(u.str() == "http://xn--e1afmkfd.xn--p1ai:81/%D0%BF%20%D1%83/%20?%D1%8E=%CF%D0%9F#%E2%80%AE%D1%8F");
+    CHECK(u.for_display() == "http://пример.рф:81/п%20у/%20?ю=%CFП#%E2%80%AEя" && Url::parse(u.for_display()).str() == u.str());
+    CHECK(Url::parse("http://ex%41mple.com/").host == "example.com" && !Url::parse("http://a%2Fb/").valid && !Url::parse("http://a b/").valid);
+    CHECK(Url::parse("http://[::1]:8080/a").str() == "http://[::1]:8080/a" && Url::parse("http://[::1]/").origin() == "http://[::1]");
+    CHECK(Url::parse("file:///a/b").str() == "file:///a/b" && Url::parse("about:blank").for_display() == "about:blank");
+}
+
 } // namespace
 
 void run_encoding_tests() {
@@ -402,4 +435,5 @@ void run_encoding_tests() {
     test_scripts_apis();
     test_addresses();
     test_file_names();
+    test_host_names();
 }

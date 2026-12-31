@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "core/url.h"
+#include "core/idna.h"
 #include "core/str.h"
 
 #include <utility>
@@ -59,9 +60,11 @@ std::string Url::request_target() const {
     return t;
 }
 
+std::string Url::bracketed_host() const { return host.find(':') == std::string::npos ? host : "[" + host + "]"; }
+
 std::string Url::origin() const {
     if (scheme != "http" && scheme != "https") return "null";
-    std::string o = scheme + "://" + host;
+    std::string o = scheme + "://" + bracketed_host();
     if (port && port != default_port(scheme)) o += ":" + std::to_string(port);
     return o;
 }
@@ -74,12 +77,53 @@ std::string Url::str() const {
         if (!fragment.empty()) { s.push_back('#'); s.append(fragment); }
         return s;
     }
-    std::string s = scheme + "://" + host;
+    std::string s = scheme + "://" + bracketed_host();
     if (port && port != default_port(scheme)) s += ":" + std::to_string(port);
     s += path.empty() ? "/" : path;
     if (!query.empty()) { s.push_back('?'); s.append(query); }
     if (!fragment.empty()) { s.push_back('#'); s.append(fragment); }
     return s;
+}
+
+// Spaces, marks of direction, private and invisible characters, which would hide what an address is
+static bool hides(uint32_t c) {
+    static constexpr std::pair<uint32_t, uint32_t> kRanges[] = {
+        {0x80, 0xA0}, {0xAD, 0xAD}, {0x34F, 0x34F}, {0x61C, 0x61C}, {0x115F, 0x1160}, {0x1680, 0x1680}, {0x17B4, 0x17B5}, {0x180B, 0x180F},
+        {0x2000, 0x200F}, {0x2028, 0x202F}, {0x205F, 0x206F}, {0x2800, 0x2800}, {0x3000, 0x3000}, {0x3164, 0x3164}, {0xE000, 0xF8FF},
+        {0xFE00, 0xFE0F}, {0xFEFF, 0xFEFF}, {0xFFA0, 0xFFA0}, {0xFFF0, 0xFFFF}, {0x1D173, 0x1D17A}, {0xE0000, 0x10FFFF},
+    };
+    for (const auto& [from, to] : kRanges)
+        if (c >= from && c <= to) return true;
+    return false;
+}
+
+std::string Url::for_display() const {
+    if (!valid || scheme == "about" || scheme == "data" || scheme == "javascript") return str();
+    Url shown = *this;
+    shown.host = host_for_display(host);
+    const std::string s = shown.str();
+    std::string out;
+    for (size_t i = 0; i < s.size();) {
+        size_t to = i;
+        std::string bytes;
+        while (to + 2 < s.size() && s[to] == '%' && hex_val(s[to + 1]) >= 8 && hex_val(s[to + 2]) >= 0) {
+            bytes.push_back(static_cast<char>(hex_val(s[to + 1]) << 4 | hex_val(s[to + 2])));
+            to += 3;
+        }
+        if (bytes.empty()) {
+            out.push_back(s[i++]);
+            continue;
+        }
+        for (const char *p = bytes.data(), *end = p + bytes.size(); p < end;) {
+            const char* from = p;
+            const uint32_t c = utf8::take(p, end);
+            const auto length = 3 * static_cast<size_t>(p - from);
+            if (c == utf8::kInvalid || hides(c)) out += s.substr(i, length);
+            else append_utf8(out, c);
+            i += length;
+        }
+    }
+    return out;
 }
 
 std::string Url::percent_decode(std::string_view input) {
@@ -197,15 +241,19 @@ Url Url::parse(std::string_view input, Encoding query_encoding) {
                 u.port = static_cast<uint16_t>(p);
             }
         } else {
+            std::string_view name;
             size_t pcolon = auth.rfind(':');
             if (pcolon != std::string_view::npos) {
-                u.host = ascii_lower(auth.substr(0, pcolon));
+                name = auth.substr(0, pcolon);
                 int p = 0;
                 if (!parse_int(auth.substr(pcolon + 1), p) || p < 1 || p > 65535) return u;
                 u.port = static_cast<uint16_t>(p);
             } else {
-                u.host = ascii_lower(auth);
+                name = auth;
             }
+            const bool special = u.scheme == "http" || u.scheme == "https" || u.scheme == "ws" || u.scheme == "wss" || u.scheme == "ftp" || u.scheme == "file";
+            u.host = special ? host_to_ascii(percent_decode(name)) : ascii_lower(name);
+            if (u.host.empty() && !name.empty()) return u;
         }
     }
 

@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "net/http.h"
+#include "core/idna.h"
 #include "core/memory_profile.h"
 #include "core/str.h"
 #include "core/thread_pool.h"
@@ -4877,7 +4878,8 @@ void HttpClient::store_set_cookie_impl(const Url& url, std::string_view set_cook
         if (ascii_ieq(aname, "domain") && !aval.empty()) {
             has_domain_attr = true;
             if (aval.front() == '.') aval.remove_prefix(1);
-            std::string d = ascii_lower(aval);
+            std::string d = host_to_ascii(aval);
+            if (d.empty()) d = ascii_lower(aval);
             if (!d.empty()) {
                 c.domain = req_host;
                 c.host_only = true;
@@ -5464,8 +5466,8 @@ HttpHeaderList HttpClient::build_request_headers(const Hop& hop) {
 
 static std::string url_authority(const Url& url) {
     const uint16_t port = url.effective_port();
-    if (port == (url.scheme == "https" ? 443 : 80)) return url.host;
-    return url.host + ":" + std::to_string(port);
+    if (port == (url.scheme == "https" ? 443 : 80)) return url.bracketed_host();
+    return url.bracketed_host() + ":" + std::to_string(port);
 }
 
 HttpHeaderList HttpClient::to_h2_headers(HttpHeaderList headers, const Hop& hop) {
