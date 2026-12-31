@@ -109,7 +109,7 @@ R"JS(
   // From the browser
   _H.__brwsr_frame_event = function(type, oldURL, newURL) {
     if (newURL) _loc = parseUrlParts(newURL);
-    _fireWindow(newURL ? new G.HashChangeEvent(type, { oldURL, newURL }) : new G.Event(type));
+    _fireWindow(newURL ? _own('HashChangeEvent', type, { oldURL, newURL }) : _own('Event', type));
   };
 
   _H.__brwsr_frame_resized = function(w, h) {
@@ -117,7 +117,7 @@ R"JS(
     G.innerHeight = G.outerHeight = h;
     G.visualViewport.width = w;
     G.visualViewport.height = h;
-    _fireWindow(new G.Event('resize'));
+    _fireWindow(_own('Event', 'resize'));
   };
 
   // What is dragged from one runtime to another
@@ -171,7 +171,7 @@ R"JS(
     const ports = ids.map(_importPort);
     let type = 'message', data = null;
     try { data = _readMessage(ports); } catch (_) { type = 'messageerror'; }
-    target.dispatchEvent(new G.MessageEvent(type, { data, origin, source, ports: type === 'message' ? ports : [] }));
+    target.dispatchEvent(_own('MessageEvent', type, { data, origin, source, ports: type === 'message' ? ports : [] }));
   }
   _H.__brwsr_window_message = function(origin, window, source, ids) {
     const target = _windowOf(window);
@@ -184,7 +184,7 @@ R"JS(
     try { data = _readMessage([]); } catch (_) { type = 'messageerror'; data = null; }
     for (const ch of [...set])
       _sys.setTimeout(() => {
-        if (!ch._closed) ch.dispatchEvent(new G.MessageEvent(type, { data: type === 'message' ? _cloneMessage(data)[0] : null, origin, source: null, ports: [] }));
+        if (!ch._closed) ch.dispatchEvent(_own('MessageEvent', type, { data: type === 'message' ? _cloneMessage(data)[0] : null, origin, source: null, ports: [] }));
       }, 0);
   };
 

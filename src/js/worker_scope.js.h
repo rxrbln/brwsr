@@ -6,7 +6,6 @@
 R"JS(
   // --- Dedicated Workers (HTML 10.2) ---
   // on<type> as an attribute of an interface: a listener that is called where the first handler was set
-  const _own = (name, type, init) => new G[name](type, init);
   function _handlerAttributes(proto, types) {
     for (const type of types) {
       const handlers = new WeakMap(), key = 'on' + type;

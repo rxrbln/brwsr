@@ -428,7 +428,7 @@ void test_script_clicks() {
     brwsr::Browser b(800, 600, true);
     CHECK(b.load_html(R"HTML(<!doctype html><form id=f action="#x"><input type=checkbox id=c><input type=checkbox id=c2><input type=radio name=r id=r1 checked><input type=radio name=r id=r2><button id=b>b</button><button id=bb type=button>b</button><input type=reset id=rs><input type=submit id=s><label id=l for=c>l</label><label id=l2>t<input type=checkbox id=c3></label><input id=tt value=a><label id=l3><button id=b3 type=button>x</button><span id=sp>s</span></label><input type=checkbox id=dis disabled><label id=l4 for=dis>d</label><button id=db disabled>q</button></form><details id=d><summary id=su>s</summary>x</details><a id=a href="#y"><i id=ai>i</i></a>
 <script>
-var R=[];const log=(e)=>{if(e.target.isConnected)R.push(e.type+':'+(e.target.id||e.target.localName)+(e.type=='click'&&e.target.type=='checkbox'?e.target.checked:''))};
+var R=[];const log=(e)=>R.push(e.type+':'+(e.target.id||e.target.localName)+(e.type=='click'&&e.target.type=='checkbox'?e.target.checked:'')+(e.isTrusted?'T':''));
 for(const k of ['click','input','change','submit','reset','toggle'])document.addEventListener(k,log,true);f.addEventListener('submit',e=>{R.push('by '+(e.submitter&&e.submitter.id));e.preventDefault()});
 const t=(n,fn)=>{R.push('['+n+']');try{fn()}catch(e){R.push(e.name)}};
 t('c',()=>{c.click();R.push(c.checked)});t('prevent',()=>{const p=e=>{R.push('in '+c2.checked);e.preventDefault()};c2.addEventListener('click',p);c2.click();R.push(c2.checked)});
@@ -445,25 +445,25 @@ var S=R.join(' ').replace(/ \[/g,'\n[');
 <details id=d1 name=n open><summary id=s1><b id=bo>s</b><a id=sa>t</a></summary>x</details><details id=d2 name=n><summary id=s2 style="display:block;height:20px;width:100px;margin:0">s</summary><p id=px>x</p></details></body>)HTML", brwsr::Url::parse("https://example.com/")));
     std::string res, err;
     CHECK(b.js_engine().eval("S", &res, &err));
-    const std::string want = R"([c] click:ctrue input:c change:c true
+    const std::string want = R"([c] click:ctrue input:cT change:cT true
 [prevent] click:c2true in true false
-[disp] click:cfalse input:c change:c false
+[disp] click:cfalse input:cT change:cT false
 [event] click:cfalse false
-[radio] click:r2 input:r2 change:r2 false true click:r2
+[radio] click:r2 input:r2T change:r2T false true click:r2
 [radioprev] click:r1 false true
-[submit] click:b submit:f by b
+[submit] click:b submit:fT by b
 [button] click:bb
-[inputsubmit] click:s submit:f by s
-[reset] click:rs reset:f a false
-[label] click:l click:ctrue input:c change:c true
-[label2] click:l2 click:c3true input:c3 change:c3 true
-[c3] click:c3false input:c3 change:c3 false
-[labelspan] click:sp click:b3
+[inputsubmit] click:s submit:fT by s
+[reset] click:rs reset:fT a false
+[label] click:l click:ctrueT input:cT change:cT true
+[label2] click:l2 click:c3trueT input:c3T change:c3T true
+[c3] click:c3false input:c3T change:c3T false
+[labelspan] click:sp click:b3T
 [labelbutton] click:b3
 [labelprev] click:l true
 [dis] click:l4 false
-[disd] click:distrue input:dis change:dis true
-[subdisp] click:b submit:f by b
+[disd] click:distrue input:disT change:disT true
+[subdisp] click:b submit:fT by b
 [details] click:su true
 [a] click:ai #y
 [detached] dctrue true
@@ -806,6 +806,46 @@ void test_canvas_to_blob() {
     CHECK(p.expect("o.join()", "image/png,true,image/png,"));
 }
 
+void test_event_fields() {
+    Page p("<html><body><div id=a><b id=b></b></div></body></html>");
+    CHECK(p.expect("JSON.stringify(new MouseEvent('click', { clientX: 3 })) + Object.keys(new Event('x'))", "{\"isTrusted\":false}isTrusted"));
+    CHECK(p.expect("const e = new PointerEvent('p', { clientX: 3.5, ctrlKey: 1, button: 2 }); [e.clientX, e.pageX, e.ctrlKey, e.which, e.width, e.pointerType, e.isPrimary, e.view, 'type' in e, String(e)].join()",
+                   "3.5,3.5,true,3,1,,false,,true,[object PointerEvent]"));
+    CHECK(p.expect("[() => new Event(), () => Event.prototype.type, () => document.dispatchEvent({ type: 'x' }), () => { const e = document.createEvent('Event'); document.dispatchEvent(e); }, () => document.createEvent('x')]"
+                   ".map((f) => { try { f(); return 'none'; } catch (e) { return e.name; } }).join()", "TypeError,TypeError,TypeError,InvalidStateError,NotSupportedError"));
+    CHECK(p.expect("var o = []; a.addEventListener('t', (e) => { o.push(e.eventPhase, e.target.id, e.currentTarget.id, e.composedPath().length > 3, e.isTrusted); e.target = 1; try { b.dispatchEvent(e); } catch (x) { o.push(x.name); }"
+                   "e.preventDefault(); e.stopPropagation(); o.push(e.cancelBubble); }); const t = document.createEvent('CustomEvent'); t.initCustomEvent('t', true, true, 5);"
+                   "o.push(b.dispatchEvent(t), t.eventPhase, t.currentTarget, t.target.id, t.cancelBubble, t.defaultPrevented, t.detail); o.join()",
+                   "3,b,a,true,false,InvalidStateError,true,false,0,,b,false,true,5"));
+    CHECK(p.expect("const m = document.createEvent('MouseEvents'); m.initMouseEvent('c', true, true, window, 1, 2, 3, 4, 5, false, true, false, false, 1, null); [m.type, m.view === window, m.screenY, m.clientY, m.altKey, m.button].join()",
+                   "c,true,3,5,true,1"));
+    p.eval("var got = []; document.addEventListener('click', (e) => got.push(e.isTrusted, e.constructor.name, e.composed)); b.click(); const x = new XMLHttpRequest(); x.onload = (e) => { got.push(e.isTrusted, JSON.stringify(e));"
+           "const y = new EventTarget(); y.addEventListener('load', (f) => got.push(f.isTrusted, f === e)); setTimeout(() => y.dispatchEvent(e)); }; x.open('GET', 'data:,a'); x.send();");
+    for (int i = 0; i < 5; ++i) p.js.tick_timers(20.0);
+    CHECK(p.expect("got.join()", "false,PointerEvent,true,true,{\"isTrusted\":true},false,true"));
+    p.eval("got = []; addEventListener('error', (e) => { got.push(e.isTrusted, e.message.includes('bad'), e.error.message, e instanceof ErrorEvent); e.preventDefault(); }); setTimeout(() => { throw new Error('bad'); });"
+           "const c = new AbortController(); c.signal.onabort = (e) => got.push(e.type, e instanceof Event); c.abort();");
+    for (int i = 0; i < 3; ++i) p.js.tick_timers(20.0);
+    CHECK(p.expect("got.join()", "abort,true,true,true,bad,true"));
+    // createEvent(): the values are those of Chromium
+    CHECK(p.expect("['KeyEvents', 'PointerEvent', 'InputEvent', 'TextEvent', 'SVGEvents', 'uievents', 'DeviceMotionEvent', 'constructor'].map((n) => { try { const e = document.createEvent(n);"
+                   " return e.constructor.name + e.type; } catch (x) { return x.name; } }).join()",
+                   "NotSupportedError,NotSupportedError,NotSupportedError,TextEvent,Event,UIEvent,DeviceMotionEvent,NotSupportedError"));
+    CHECK(p.expect("const te = document.createEvent('TextEvent'); te.initTextEvent('a', true, false, window, 'zz'); const ui = document.createEvent('UIEvents'); ui.initUIEvent('u', true, true, window, 3);"
+                   "[te.type, te.bubbles, te.data, te.view === window, ui.detail, ui.cancelable, ui.isTrusted].join()", "a,true,zz,true,3,true,false"));
+    CHECK(p.expect("const dm = new DeviceMotionEvent('m', { interval: 3, acceleration: { x: 1 } }), dorient = new DeviceOrientationEvent('o', { alpha: 1.5 });"
+                   "[dm.acceleration.x, dm.acceleration.y, String(dm.acceleration), dm.rotationRate, dm.interval, dorient.alpha, dorient.beta, dorient.absolute].join()",
+                   "1,,[object DeviceMotionEventAcceleration],,3,1.5,,false"));
+    // Only EventTarget has the three methods, and a page that replaces them there sees all targets
+    CHECK(p.expect("['addEventListener', 'removeEventListener', 'dispatchEvent'].map((k) => [Node.prototype, Document.prototype, Window.prototype, document, a, document.implementation.createHTMLDocument('')].filter((o) => Object.hasOwn(o, k)).length + '' + Object.hasOwn(EventTarget.prototype, k)).join()", "0true,0true,0true"));
+    CHECK(p.expect("{ const P = EventTarget.prototype, old = P.addEventListener, seen = []; P.addEventListener = function(t) { seen.push(this === window ? 'window' : this === document ? 'document' : this.nodeName || this.constructor.name); return old.apply(this, arguments); };"
+                   "for (const t of [window, document, a, new Text(''), new XMLHttpRequest(), new AbortController().signal]) t.addEventListener('zz', () => {}); P.addEventListener = old; seen.join() }",
+                   "window,document,DIV,#text,XMLHttpRequest,AbortSignal"));
+    // A node in no document has nothing around it
+    CHECK(p.expect("var up = []; for (const x of [document, window]) x.addEventListener('z', () => up.push(x)); const lone = document.createElement('p'), inner = lone.appendChild(document.createElement('i'));"
+                   "lone.addEventListener('z', (e) => up.push(e.composedPath().length)); inner.dispatchEvent(new Event('z', { bubbles: true })); up.join()", "2"));
+}
+
 } // namespace
 
 void run_web_api_tests() {
@@ -842,4 +882,5 @@ void run_web_api_tests() {
     test_worker_options();
     test_worker_scope();
     test_canvas_to_blob();
+    test_event_fields();
 }

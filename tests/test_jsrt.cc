@@ -770,7 +770,7 @@ void test_hostile_error_reports() {
            "const bad = () => Object.defineProperty(() => {}, 'prototype', { get() { log.push('getter'); throw 1; } });"
            "window.ErrorEvent = bad(); window.PromiseRejectionEvent = bad()");
     throws();
-    CHECK(p.expect("log.sort().join()", "getter,getter"));
+    CHECK(p.expect("log.sort().join()", "")); // the browser makes its events from its own classes
     p.eval("log = []; [window.ErrorEvent, window.PromiseRejectionEvent] = real;"
            "Object.defineProperty(window, 'onerror', { configurable: true, get() { log.push('onerror'); throw 1; } })");
     throws();
