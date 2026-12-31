@@ -7,6 +7,7 @@
 #include "unicode/graphemes.h"
 #include "unicode/host.h"
 #include "unicode/segments.h"
+#include "unicode/text.h"
 
 #include <string>
 #include <string_view>

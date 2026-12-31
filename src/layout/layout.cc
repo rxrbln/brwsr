@@ -5,7 +5,7 @@
 #include "layout/layout.h"
 #include "layout/field_text.h"
 #include "layout/space3d.h"
-#include "unicode/utf8.h"
+#include "unicode/text.h"
 #include "core/memory_profile.h"
 #include "core/stack.h"
 #include "core/str.h"
@@ -527,20 +527,12 @@ std::shared_ptr<const Node> clone_svg_subtree_detached(const Node* svg_node) {
 static bool is_img(const Node* n) { return n->shows_image || n->tag == "img"; }
 
 std::string apply_text_transform(std::string s, TextTransform tt) {
-    if (tt == TextTransform::None) return s;
-    bool word_start = true;
-    for (char& c : s) {
-        if (tt == TextTransform::Uppercase && c >= 'a' && c <= 'z') c = static_cast<char>(c - ('a' - 'A'));
-        else if (tt == TextTransform::Lowercase && c >= 'A' && c <= 'Z') c = static_cast<char>(c + ('a' - 'A'));
-        else if (tt == TextTransform::Capitalize) {
-            if (is_ascii_space(c)) word_start = true;
-            else if (word_start) {
-                if (c >= 'a' && c <= 'z') c = static_cast<char>(c - ('a' - 'A'));
-                word_start = false;
-            }
-        }
+    switch (tt) {
+    case TextTransform::Uppercase: return utf8::to_upper(s);
+    case TextTransform::Lowercase: return utf8::to_lower(s);
+    case TextTransform::Capitalize: return utf8::capitalized(s);
+    default: return s;
     }
-    return s;
 }
 
 namespace {

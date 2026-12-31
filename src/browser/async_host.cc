@@ -72,7 +72,7 @@ void AsyncBrowserHost::update_autocomplete() {
         _autocomplete_idx = -1;
         return;
     }
-    std::string q = ascii_lower(trim_view(_address.text()));
+    std::string q = utf8::folded(trim_view(_address.text()));
     if (q.empty()) {
         _autocomplete_idx = -1;
         return;
@@ -81,8 +81,8 @@ void AsyncBrowserHost::update_autocomplete() {
     auto push_if = [&](const std::string& url, const std::string& title, bool bm) {
         if (_autocomplete_items.size() >= 6) return;
         if (!seen.insert(url).second) return;
-        if (ascii_lower(url).find(q) != std::string::npos ||
-            ascii_lower(title).find(q) != std::string::npos) {
+        if (utf8::folded(url).find(q) != std::string::npos ||
+            utf8::folded(title).find(q) != std::string::npos) {
             _autocomplete_items.push_back(AutocompleteItem{url, title, bm});
         }
     };

@@ -90,10 +90,56 @@ void test_editing() {
     check(__LINE__, key(KeyCode::Delete), "x");
 }
 
+void test_case() {
+    check(__LINE__, utf8::to_upper("straße ﬁn ŉ привет ǆ ΐ ა 𐐨 aıi"), "STRASSE FIN ʼN ПРИВЕТ Ǆ \u0399\u0308\u0301 Ა 𐐀 AII");
+    check(__LINE__, utf8::to_lower("STRASSE ПРИВЕТ İ ΟΔΟΣ Σ ΑΣ. ΑΣΑ Σ\u0301Α 𐐀"), "strasse привет i\u0307 οδος σ ας. ασα σ\u0301α 𐐨");
+    check(__LINE__, utf8::capitalized("hello wORLD, don't élan ǆ ßa ﬁn (привет) 3d აბ"), "Hello WORLD, Don't Élan ǅ Ssa Fin (Привет) 3d აბ");
+    CHECK(utf8::to_upper("a\xED\xA0\x80z") == "A\xED\xA0\x80Z" && utf8::to_lower("").empty()); // half of a surrogate pair
+    CHECK(utf8::folded("Straße") == utf8::folded("STRASSE") && utf8::folded("ΟΔΟΣ") == utf8::folded("οδος") && utf8::folded("İ") == "i\u0307" && utf8::folded("ẞ") == "ss");
+    std::vector<size_t> places;
+    CHECK(utf8::folded("aßb", places) == "assb" && places == std::vector<size_t>({0, 1, 1, 3, 4}));
+}
+
+// What is drawn differs in length from the text of the page
+void test_case_in_page() {
+    Browser b(800, 600, true);
+    b.load_html("<body style='margin:0;font:20px sans-serif'><p style='margin:0'><span id=a style='text-transform:uppercase'>straße привет</span></p>"
+                "<p style='margin:0'>Гроßе Straße</p><p style='margin:0'>ГРОẞE STRASSE</p>", Url::parse("http://127.0.0.1:1/page"));
+    std::string text;
+    if (const LayoutBox* root = b.layout_root()) {
+        const auto walk = [&](const auto& self, const LayoutBox* box) -> void {
+            for (const InlineRun& run : box->inline_runs) text += run.text;
+            for (const auto& child : box->children) self(self, child.get());
+        };
+        walk(walk, root);
+    }
+    CHECK(text.find("STRASSE ПРИВЕТ") != std::string::npos);
+    b.set_find_query("straSSE");
+    CHECK(b.find_match_count() == 3);
+    b.set_find_query("ПРИвет");
+    CHECK(b.find_match_count() == 1);
+    if (b.find_match_count() == 1) { // a double click behind a word that has grown
+        const Rect r = b.find_matches()[0].rect;
+        for (int i = 0; i < 2; ++i)
+            for (const EventType type : {EventType::MouseDown, EventType::MouseUp}) {
+                InputEvent ev{};
+                ev.type = type;
+                ev.x = static_cast<int>(r.x + r.w / 2), ev.y = static_cast<int>(r.y + r.h / 2);
+                ev.buttons_mask = type == EventType::MouseDown;
+                b.handle_event(ev);
+            }
+        check(__LINE__, b.selected_text(), "привет");
+    }
+    b.set_find_query("s"); // ß counts once
+    check(__LINE__, std::to_string(b.find_match_count()), "10");
+}
+
 } // namespace
 
 void run_segment_tests() {
     test_graphemes();
     test_words();
     test_editing();
+    test_case();
+    test_case_in_page();
 }

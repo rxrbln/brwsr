@@ -8518,70 +8518,69 @@ bool parse_hex_rgb(std::string_view hex, Color& out) {
     return true;
 }
 
-char to_lower_char(char c) {
-    return (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c;
+size_t next_letter(std::string_view s, size_t pos) {
+    const char* p = s.data() + pos;
+    utf8::take_wtf(p, s.data() + s.size());
+    return static_cast<size_t>(p - s.data());
 }
 
-bool ascii_contains_ci(std::string_view haystack, std::string_view needle) {
-    if (needle.empty()) return true;
-    if (needle.size() > haystack.size()) return false;
-    for (size_t i = 0; i + needle.size() <= haystack.size(); ++i) {
-        bool ok = true;
-        for (size_t j = 0; j < needle.size(); ++j) {
-            if (to_lower_char(haystack[i + j]) != to_lower_char(needle[j])) { ok = false; break; }
-        }
-        if (ok) return true;
+// Bytes to go on in the text of a run and in the text it was made from; both 0 where they differ
+struct RunStep {
+    size_t run = 0, text = 0;
+};
+
+// The next character of `text`, which `run` has as it is or, after text-transform, as one or several letters
+RunStep same_letters(std::string_view run, size_t ri, std::string_view text, size_t ti) {
+    if (ri >= run.size() || ti >= text.size()) return {};
+    const auto rc = static_cast<uint8_t>(run[ri]), tc = static_cast<uint8_t>(text[ti]);
+    if (rc < 0x80 && tc < 0x80) return ascii_ieq(run.substr(ri, 1), text.substr(ti, 1)) ? RunStep{1, 1} : RunStep{};
+    const char *t = text.data() + ti, *r = run.data() + ri, *const end = run.data() + run.size();
+    utf8::take_wtf(t, text.data() + text.size());
+    const std::string_view one = text.substr(ti, static_cast<size_t>(t - text.data()) - ti);
+    if (run.substr(ri).starts_with(one)) return {one.size(), one.size()};
+    const std::string want = utf8::folded(one);
+    for (std::string got; r < end && got.size() < want.size();) {
+        const char* from = r;
+        utf8::take_wtf(r, end);
+        got += utf8::folded({from, static_cast<size_t>(r - from)});
+        if (got == want) return {static_cast<size_t>(r - run.data()) - ri, one.size()};
     }
-    return false;
+    return {};
+}
+
+RunStep same_text(std::string_view run, size_t ri, std::string_view text, size_t ti) {
+    if (const RunStep step = same_letters(run, ri, text, ti); step.run) return step;
+    if (run[ri] != ' ' || !is_ascii_space(text[ti])) return {};
+    size_t to = ti;
+    while (to < text.size() && is_ascii_space(text[to])) ++to;
+    return {1, to - ti};
+}
+
+// Goes through both texts until one has reached its place
+void walk_run(std::string_view run, std::string_view text, size_t& ri, size_t& ti, size_t run_to, size_t text_to) {
+    while (ri < run_to && ti < text_to) {
+        const RunStep step = same_text(run, ri, text, ti);
+        if (step.run) ri += step.run, ti += step.text;
+        else if (is_ascii_space(text[ti])) ++ti;
+        else ri = next_letter(run, ri), ti = next_letter(text, ti);
+    }
 }
 
 size_t map_run_byte_to_text_byte(std::string_view node_text, size_t text_start, size_t text_end,
                                  std::string_view run_slice, size_t target_run_byte) {
     if (target_run_byte == 0) return text_start;
     if (target_run_byte >= run_slice.size()) return text_end;
-    size_t ni = text_start;
-    size_t ri = 0;
-    while (ri < target_run_byte && ni < text_end) {
-        char rc = run_slice[ri];
-        char nc = node_text[ni];
-        if (rc == nc || to_lower_char(rc) == to_lower_char(nc)) {
-            ++ri;
-            ++ni;
-        } else if (rc == ' ' && is_ascii_space(nc)) {
-            ++ri;
-            while (ni < text_end && is_ascii_space(node_text[ni])) ++ni;
-        } else if (is_ascii_space(nc)) {
-            ++ni;
-        } else {
-            ++ri;
-            ++ni;
-        }
-    }
-    return std::min(ni, text_end);
+    size_t ri = 0, ti = text_start;
+    walk_run(run_slice, node_text, ri, ti, target_run_byte, text_end);
+    return std::min(ti, text_end);
 }
 
 size_t map_text_byte_to_run_byte(std::string_view node_text, size_t text_start, size_t text_end,
                                  std::string_view run_slice, size_t target_text_byte) {
     if (target_text_byte <= text_start) return 0;
     if (target_text_byte >= text_end) return run_slice.size();
-    size_t ni = text_start;
-    size_t ri = 0;
-    while (ni < target_text_byte && ri < run_slice.size()) {
-        char rc = run_slice[ri];
-        char nc = node_text[ni];
-        if (rc == nc || to_lower_char(rc) == to_lower_char(nc)) {
-            ++ri;
-            ++ni;
-        } else if (rc == ' ' && is_ascii_space(nc)) {
-            ++ri;
-            while (ni < text_end && is_ascii_space(node_text[ni])) ++ni;
-        } else if (is_ascii_space(nc)) {
-            ++ni;
-        } else {
-            ++ri;
-            ++ni;
-        }
-    }
+    size_t ri = 0, ti = text_start;
+    walk_run(run_slice, node_text, ri, ti, run_slice.size(), target_text_byte);
     return std::min(ri, run_slice.size());
 }
 
@@ -8710,10 +8709,8 @@ void Browser::collect_mapped_text_runs(std::vector<MappedTextRun>& out, const No
                             scan_bo = 0;
                             continue;
                         }
-                        char rc = run.text[run_pos];
-                        char nc = nt[try_bo];
                         // The space at the end of a line is not shown: this one is of the next text
-                        if (rc == ' ' && run_pos + 1 < run.text.size() && trim_view(std::string_view(nt).substr(try_bo)).empty()) {
+                        if (run.text[run_pos] == ' ' && run_pos + 1 < run.text.size() && trim_view(std::string_view(nt).substr(try_bo)).empty()) {
                             size_t next = scan_ci + 1;
                             while (next < nch && !(parent->children[next]->is_text() && !parent->children[next]->text.empty())) ++next;
                             if (next < nch && is_ascii_space(parent->children[next]->text[0])) {
@@ -8722,10 +8719,7 @@ void Browser::collect_mapped_text_runs(std::vector<MappedTextRun>& out, const No
                                 continue;
                             }
                         }
-                        const bool first_match = (rc == nc) ||
-                                                 (to_lower_char(rc) == to_lower_char(nc)) ||
-                                                 (rc == ' ' && is_ascii_space(nc));
-                        if (!first_match) {
+                        if (!same_text(run.text, run_pos, nt, try_bo).run) {
                             // Try skipping whitespace-only text node or advance to next text child
                             if (trim_view(std::string_view(nt).substr(scan_bo)).empty()) {
                                 ++scan_ci;
@@ -8740,19 +8734,9 @@ void Browser::collect_mapped_text_runs(std::vector<MappedTextRun>& out, const No
                         size_t r1 = r0;
                         size_t t1 = t0;
                         while (r1 < run.text.size() && t1 < nt.size()) {
-                            char rch = run.text[r1];
-                            char nch_c = nt[t1];
-                            if (rch == nch_c || to_lower_char(rch) == to_lower_char(nch_c)) {
-                                ++r1;
-                                ++t1;
-                            } else if (rch == ' ' && is_ascii_space(nch_c)) {
-                                ++r1;
-                                while (t1 < nt.size() && is_ascii_space(nt[t1])) ++t1;
-                            } else if (is_ascii_space(nch_c) && r1 > r0 && run.text[r1 - 1] == ' ') {
-                                ++t1;
-                            } else {
-                                break;
-                            }
+                            if (const RunStep step = same_text(run.text, r1, nt, t1); step.run) r1 += step.run, t1 += step.text;
+                            else if (is_ascii_space(nt[t1]) && r1 > r0 && run.text[r1 - 1] == ' ') ++t1;
+                            else break;
                         }
                         if (r1 > r0) {
                             std::string_view matched_sv = std::string_view(run.text).substr(r0, r1 - r0);
@@ -9617,14 +9601,14 @@ bool Browser::datalist_popup_rect(Rect& out_rect, std::vector<DatalistOption>& o
     Node* dl = _open_datalist->owner_doc->get_element_by_id(list_id);
     if (!dl || !dl->is_element() || dl->tag != "datalist") return false;
 
-    const std::string cur_val = _open_datalist->get_control_value();
+    const std::string typed = utf8::folded(_open_datalist->get_control_value());
     walk_nodes(dl, false, [&](Node* n) {
         if (n == dl) return true;
         if (n->is_element() && n->tag == "option" && !n->has_attr("disabled")) {
             std::string val = n->has_attr("value") ? std::string(n->attr("value")) : std::string(trim_view(n->text_content()));
             std::string lbl = n->has_attr("label") ? std::string(n->attr("label")) : std::string(trim_view(n->text_content()));
             if (lbl.empty()) lbl = val;
-            if (!val.empty() && (cur_val.empty() || ascii_contains_ci(val, cur_val) || ascii_contains_ci(lbl, cur_val))) {
+            if (!val.empty() && (typed.empty() || utf8::folded(val).find(typed) != std::string::npos || utf8::folded(lbl).find(typed) != std::string::npos)) {
                 out_opts.push_back({std::move(val), std::move(lbl)});
             }
         }
@@ -12863,7 +12847,8 @@ void Browser::update_find_matches(bool scroll_to_first) {
         return;
     }
 
-    const std::string needle = ascii_lower(_find_query);
+    const std::string needle = utf8::folded(_find_query);
+    std::vector<size_t> places;
     if (needle.empty()) {
         _find_active = -1;
         if (_doc) _doc->dirty_paint = true;
@@ -12875,17 +12860,21 @@ void Browser::update_find_matches(bool scroll_to_first) {
         if (box->style.display == Display::None || !box->style.visible) return;
         for (const auto& run : box->inline_runs) {
             if (!run.visible || run.text.empty()) continue;
-            std::string hay = ascii_lower(run.text);
+            const std::string hay = utf8::folded(run.text, places);
             size_t pos = 0;
             while ((pos = hay.find(needle, pos)) != std::string::npos) {
-                float x0 = (pos > 0)
-                    ? _fonts.measure_text(run.text.substr(0, pos), run.font_family, run.font_size,
+                const size_t from = places[pos], last = places[pos + needle.size() - 1];
+                pos += needle.size(); // to the end of the last character, of which a part may have matched
+                while (places[pos] == last) ++pos;
+                const size_t to = places[pos];
+                float x0 = (from > 0)
+                    ? _fonts.measure_text(run.text.substr(0, from), run.font_family, run.font_size,
                                           run.font_weight, run.font_italic)
                     : 0.0f;
-                float mw = _fonts.measure_text(run.text.substr(pos, needle.size()), run.font_family,
+                float mw = _fonts.measure_text(run.text.substr(from, to - from), run.font_family,
                                                run.font_size, run.font_weight, run.font_italic);
                 if (mw <= 0.0f && !run.text.empty()) {
-                    mw = run.rect.w * (static_cast<float>(needle.size()) / static_cast<float>(run.text.size()));
+                    mw = run.rect.w * (static_cast<float>(to - from) / static_cast<float>(run.text.size()));
                 }
                 x0 = std::clamp(x0, 0.0f, std::max(0.0f, run.rect.w));
                 mw = std::clamp(mw, 4.0f, std::max(4.0f, run.rect.w - x0));
@@ -12893,7 +12882,6 @@ void Browser::update_find_matches(bool scroll_to_first) {
                 fm.rect = {run.rect.x + x0, run.rect.y, mw, std::max(10.0f, run.rect.h)};
                 fm.node = run.node;
                 _find_matches.push_back(fm);
-                pos += needle.size();
             }
         }
         for (const auto& ch : box->children) walk(ch.get());
@@ -13129,7 +13117,7 @@ bool Browser::toggle_bookmark() {
 
 std::vector<AutocompleteItem> Browser::autocomplete_suggestions(std::string_view query, size_t limit) const {
     std::vector<AutocompleteItem> out;
-    std::string q = ascii_lower(trim_view(query));
+    std::string q = utf8::folded(trim_view(query));
     if (q.empty() || limit == 0) return out;
 
     struct Scored {
@@ -13141,8 +13129,8 @@ std::vector<AutocompleteItem> Browser::autocomplete_suggestions(std::string_view
 
     auto score_match = [&](const std::string& url, const std::string& title, bool is_bm) {
         if (!seen.insert(url).second) return;
-        std::string lu = ascii_lower(url);
-        std::string lt = ascii_lower(title);
+        std::string lu = utf8::folded(url);
+        std::string lt = utf8::folded(title);
         size_t upos = lu.find(q);
         size_t tpos = lt.find(q);
         if (upos == std::string::npos && tpos == std::string::npos) return;
