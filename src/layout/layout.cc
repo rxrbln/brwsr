@@ -1846,7 +1846,7 @@ struct LayoutCtx {
             }
         }
         if (end_of) {
-            *end_of = {cur_y, line_height(), cur_x, content || lines.size() > 1};
+            *end_of = {cur_y, line_height(), cur_x, content};
             const auto& items = lines.back().items;
             const auto text = std::find_if(items.rbegin(), items.rend(), [](const LineItem& it) { return it.is_content(); });
             if (text != items.rend() && text->is_text() && text->run.text.back() == ' ' && collapses_spaces(*text->piece->style)) end_of->used -= text->space_w;
@@ -5005,8 +5005,9 @@ struct LayoutCtx {
             const ComputedStyle& cst = ctx.style_of(ch);
             const Rect& in = box.content_box;
             LineEnd line;
+            line.y = cur_y + gap_with({});
             flush(&line);
-            float fy = clear_y(cst.clear_mode, line.content ? line.y : cur_y + gap_with({}));
+            float fy = clear_y(cst.clear_mode, line.y);
             for (const auto& fl : floats) fy = std::max(fy, fl.y);
             auto fbox = ctx.layout_element(ch, in.w, -1.0f, 0.0f, 0.0f, cst.width.is_auto());
             if (!fbox) return;
