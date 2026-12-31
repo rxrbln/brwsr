@@ -1358,6 +1358,7 @@ void test_wheel_in_frames() {
         return -1.0f;
     };
     CHECK(wait([&]() { return frame_top() == 0.0f; }));
+    host.tick_compositor(false, 0.005f); // shows it
     InputEvent ev{};
     ev.type = EventType::MouseWheel;
     ev.x = 20;
