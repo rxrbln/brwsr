@@ -7235,7 +7235,8 @@ void Browser::collect_mapped_text_runs(std::vector<MappedTextRun>& out, const No
     }
 }
 
-bool Browser::hit_test_text_point(float doc_x, float doc_y, DomPoint& out, const Node* scope) const {
+bool Browser::hit_test_text_point(float doc_x, float doc_y, DomPoint& out, const Node* scope) {
+    if (layout_has_dead_nodes()) flush_layout(); // a handler may have removed them
     std::vector<MappedTextRun> runs;
     collect_mapped_text_runs(runs, scope);
     if (runs.empty()) return false;
@@ -7575,6 +7576,7 @@ void Browser::move_contenteditable_caret(Node* host, KeyCode key, bool extend_se
         }
     } else if (key == KeyCode::Home || key == KeyCode::End) {
         // Jump to visual line start/end if mapped runs exist; otherwise start/end of editable host
+        if (layout_has_dead_nodes()) flush_layout();
         std::vector<MappedTextRun> runs;
         collect_mapped_text_runs(runs, host);
         Rect caret_r{};
