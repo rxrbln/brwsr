@@ -3476,6 +3476,29 @@ void test_inserted_media() {
     }
 }
 
+// Media that cannot be loaded sends one error event, for each source that was set
+void test_media_errors() {
+    TestServer srv([](const std::string& req) {
+        if (req.compare(0, 9, "GET /page") == 0)
+            return html("<body><video id=v src='/markup.mp4'></video><video id=s><source src='/child.webm'><source src='/second.webm'></video><script>const names = [];"
+                        "for (const el of [v, s, ...s.children]) el.addEventListener('error', () => console.log((el.id || el.getAttribute('src')) + ' ' + (el.error ? el.error.code + ' ' + (el.error === el.error) + ' ' + (el.error instanceof MediaError) : el.error)));"
+                        "const a = new Audio(), log = [], next = ['/broken.wav', '/broken.wav', 'http://blocked.test/x.wav']; a.src = '/gone.mp3'; log.push('later');"
+                        "a.onerror = () => { log.push(a.error.code + a.currentSrc.replace(/.*[/]/, ' ')); if (next.length) a.src = next.shift(); else { console.log(log.join('|')); setTimeout(() => console.log('finished'), 100); } };</script>",
+                        "Content-Security-Policy: media-src 'self'\r\n");
+        if (req.compare(0, 11, "GET /broken") == 0) return std::string("HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\nContent-Length: 4\r\n\r\nRIFF");
+        return std::string("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n");
+    });
+    for (const bool headless : {true, false}) {
+        Browser b(800, 600, headless);
+        if (!b.js_engine().available()) return;
+        CHECK(b.navigate(srv.url("/page")));
+        const std::string got = console_until(b, "\nfinished\n");
+        for (const char* line : {"v 4 true true", "/child.webm undefined", "/second.webm undefined", "later|4 gone.mp3|4 broken.wav|4 broken.wav|4 x.wav"}) CHECK(line_in(got, line));
+        CHECK(got.find("\ns ") == std::string::npos && got.find("v 4") == got.rfind("v 4") && got.find("/child.webm") == got.rfind("/child.webm"));
+        CHECK(got.find("/child.webm") < got.find("/second.webm") && got.find("/second.webm") == got.rfind("/second.webm"));
+    }
+}
+
 // The address of a collected wrapper may go to any new object: that one must not stand for the node
 void test_node_identity_after_gc() {
     TestServer srv([](const std::string&) {
@@ -4340,6 +4363,7 @@ void run_net_tests() {
     test_expando_survives_gc();
     test_frame_requests();
     test_node_identity_after_gc();
+    test_media_errors();
     test_script_removed_at_once();
     test_loading_elements_stay();
     test_inserted_media();

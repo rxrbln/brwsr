@@ -1823,7 +1823,6 @@ struct MediaElementPlayer::LiveStreamState {
     std::deque<float>       pending_pcm; // resampled 48kHz stereo float32 from HTTP reader
     bool                    has_audio = false;
     bool                    eof = false;
-    bool                    had_error = false;
 };
 
 struct MediaElementPlayer::MseRawAudioState {
@@ -2472,6 +2471,7 @@ void MediaElementPlayer::reset_video_window() {
 }
 
 void MediaElementPlayer::clear() {
+    error_sent = false;
     stop_live_stream();
     wait_audio_worker();
     wait_video_worker();
@@ -3192,6 +3192,12 @@ bool MediaElementPlayer::play() {
     return true;
 }
 
+bool MediaElementPlayer::note_failed_source() {
+    if (current_src.empty() || std::find(failed_sources.begin(), failed_sources.end(), current_src) != failed_sources.end()) return false;
+    failed_sources.push_back(current_src);
+    return true;
+}
+
 void MediaElementPlayer::pause() {
     paused = true;
 }
@@ -3300,13 +3306,11 @@ void MediaElementPlayer::harvest_live_stream() {
     std::vector<float> batch;
     bool has_audio = false;
     bool eof = false;
-    bool had_error = false;
 #ifndef BRWSR_KRNL
     {
         std::lock_guard<std::mutex> lk(_live->mu);
         has_audio = _live->has_audio;
         eof = _live->eof;
-        had_error = _live->had_error;
         if (!_live->pending_pcm.empty()) {
             const size_t cur_frames = buffered_audio_frames();
             const size_t room_frames = (cur_frames < kLiveMaxPcmFrames)
@@ -3326,7 +3330,6 @@ void MediaElementPlayer::harvest_live_stream() {
 #else
     has_audio = _live->has_audio;
     eof = _live->eof;
-    had_error = _live->had_error;
 #endif
     if (!batch.empty()) {
         append_live_pcm_bounded(batch.data(), batch.size());
@@ -3342,11 +3345,7 @@ void MediaElementPlayer::harvest_live_stream() {
     }
     if (eof) {
         _live_eof = true;
-        if (ready_state == 0 && had_error) {
-            network_state = 3; // NETWORK_NO_SOURCE
-        } else if (ready_state > 0) {
-            network_state = 1; // NETWORK_IDLE
-        }
+        network_state = ready_state > 0 ? 1 : 3; // NETWORK_IDLE, or NETWORK_NO_SOURCE: refused or nothing to play
     }
 }
 
@@ -3456,7 +3455,6 @@ bool MediaElementPlayer::start_live_stream(const HttpClient& http_template, cons
         {
             std::lock_guard<std::mutex> lk(state->mu);
             state->eof = true;
-            state->had_error = (!sr.ok() && !sr.aborted && !state->cancel.load(std::memory_order_acquire));
         }
         state->cv.notify_all();
     });

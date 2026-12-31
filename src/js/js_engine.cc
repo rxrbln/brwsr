@@ -5480,6 +5480,7 @@ R"JS(
     get index() { const list = this.closest('select'); return list ? Array.prototype.indexOf.call(list.options, this) : 0; }
   }
   class HTMLTextAreaElement extends HTMLElement {}
+  const _mediaErrors = new WeakMap();
   class HTMLMediaElement extends HTMLElement {
     _mop(op, arg) {
       return typeof _H.__brwsr_media_op === 'function' ? _H.__brwsr_media_op(this, op, arg === undefined ? '' : String(arg)) : '';
@@ -5548,7 +5549,11 @@ R"JS(
     set loop(v) { if (v) _setAttribute(this, 'loop', ''); else _removeAttribute(this, 'loop'); this._mop('setLoop', v ? '1' : '0'); }
     get readyState() { return parseInt(this._mop('getReadyState'), 10) || 0; }
     get networkState() { return parseInt(this._mop('getNetworkState'), 10) || 0; }
-    get error() { return null; }
+    get error() {
+      if (this.networkState !== 3 || !_hasAttribute(this, 'src')) { _mediaErrors.delete(this); return null; }
+      if (!_mediaErrors.has(this)) _mediaErrors.set(this, new MediaError(4, 'The media could not be loaded'));
+      return _mediaErrors.get(this);
+    }
     get buffered() {
       const raw = this._mop('getBuffered', '');
       const ranges = [];

@@ -130,6 +130,7 @@ public:
 
     bool   paused = true;
     bool   in_page = false; // when last looked at
+    bool   error_sent = false; // for this source
     bool   ended = false;
     bool   muted = false;
     bool   loop = false;
@@ -143,6 +144,8 @@ public:
     uint32_t video_height = 0;
     std::string current_src;
     std::vector<std::string> failed_sources; // <source> addresses that gave nothing to play
+    size_t sources_told = 0; // how many of them got their error event
+    bool   note_failed_source(); // the current address; false if it is known to have failed
 
     size_t decoded_audio_frames() const;
     size_t buffered_audio_frames() const;

@@ -1687,7 +1687,7 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
         MediaElementPlayer* mp = ensure_media_player(n);
         if (!mp) return {};
         if (op == "load") {
-            mp->failed_sources.clear();
+            mp->failed_sources.clear(), mp->sources_told = 0;
             load_media_element(n, arg);
             return "1";
         }
@@ -7936,11 +7936,24 @@ void Browser::load_media_element(NodeRef node, std::string_view override_src, bo
     const Url& client = client_url(client_id);
     HttpRequest req = page_request(Url::resolve(base, raw), node->tag == "audio" ? RequestDestination::Audio : RequestDestination::Video, RequestMode::NoCors,
                                    client, client_referrer_policy(client_id));
-    if (!is_url_allowed_from(client, req.url) || is_tracker_host(req.url.host) || !csp_admits(req, *node)) return;
     const Url& u = req.url;
+    const std::string ustr = u.str();
+    // HTML 4.8.11.5: a <source> that fails hands over to the next one
+    const auto failed = [&] {
+        mp->network_state = 3;
+        if (!from_list) return;
+        mp->failed_sources.push_back(ustr);
+        load_media_element(node, {}, allow_async, allow_remote);
+    };
+    if (!is_url_allowed_from(client, u) || is_tracker_host(u.host) || !csp_admits(req, *node)) {
+        if (mp->network_state == 3 && mp->current_src == ustr && override_src.empty()) return;
+        mp->pause();
+        mp->clear();
+        mp->current_src = ustr;
+        return failed();
+    }
     const bool is_remote = (u.scheme == "http" || u.scheme == "https");
     if (!allow_remote && is_remote) return;
-    const std::string ustr = u.str();
     if ((mp->ready_state > 0 || mp->is_live_stream() || (mp->network_state == 3 && override_src.empty())) && mp->current_src == ustr) return;
     if (!_initial_load_done && is_remote &&
         initial_load_elapsed_ms() >= kInitialLoadTotalBudgetMs) return;
@@ -7951,13 +7964,7 @@ void Browser::load_media_element(NodeRef node, std::string_view override_src, bo
         if (!_headless) _audio.clear();
     }
     mp->current_src = ustr;
-    // HTML 4.8.11.5: a <source> that fails hands over to the next one
-    auto failed = [&] {
-        mp->network_state = 3;
-        if (!from_list) return;
-        mp->failed_sources.push_back(ustr);
-        load_media_element(node, {}, allow_async, allow_remote);
-    };
+    mp->error_sent = false;
     apply_crossorigin(req.policy, node->has_attr("crossorigin"), node->attr("crossorigin"));
 #ifndef BRWSR_KRNL
     if (is_remote && node->tag == "audio") {
@@ -8142,6 +8149,17 @@ bool Browser::tick_media_players(float dt_sec) {
             any_dirty = true;
             if (!(player = player_of(n))) continue;
         }
+        // HTML 4.8.11.5: the element gets the error of its own address, each <source> that of its one
+        const bool from_list = !n->has_attr("src"), refused = from_list && player->network_state == 3 && player->note_failed_source();
+        if (!from_list && player->network_state == 3 && !std::exchange(player->error_sent, true)) _js.dispatch_event(n, "error");
+        while ((player = player_of(n)) && player->sources_told < player->failed_sources.size()) {
+            const std::string url = player->failed_sources[player->sources_told++];
+            const Url base = document_base(*n);
+            const auto source = std::find_if(n->children.begin(), n->children.end(), [&](const auto& c) { return c->tag == "source" && c->has_attr("src") && Url::resolve(base, c->attr("src")).str() == url; });
+            if (source != n->children.end()) _js.dispatch_event(source->get(), "error");
+        }
+        if (player && refused) load_media_element(n, {}, !_headless); // a stream: what it has is known late
+        if (!(player = player_of(n))) continue;
         const int prev_ready = player->ready_state;
         bool timeupdate = false, ended = false;
         if (player->tick(static_cast<double>(dt_sec), _headless ? nullptr : &_audio, n, timeupdate, ended)) {
