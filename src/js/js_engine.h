@@ -416,6 +416,7 @@ public:
     void markup_added(Document& doc, const ParsedNodes& parsed); // tells observers, lists and custom elements
     // Whether the policies of its document let a script run: one with an address, or one with this text
     void set_script_policy(std::function<bool(const Node& script, std::string_view url, std::string_view text)> allows);
+    void settle_play(Node* media, std::string_view error); // the promises of play(); without a name of an error they resolve
     std::string element_nonce(const Node& element) const; // its [[CryptographicNonce]]
     void notify_node_destroyed(const Node* n);
     bool dispatch_event(Node* target, std::string_view event_type, bool* out_default_prevented = nullptr);

@@ -131,6 +131,7 @@ public:
     bool   paused = true;
     bool   in_page = false; // when last looked at
     bool   error_sent = false; // for this source
+    bool   play_waiting = false; // play() was called before there was data
     bool   ended = false;
     bool   muted = false;
     bool   loop = false;

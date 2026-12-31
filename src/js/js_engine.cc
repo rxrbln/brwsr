@@ -5481,24 +5481,36 @@ R"JS(
   }
   class HTMLTextAreaElement extends HTMLElement {}
   const _mediaErrors = new WeakMap();
+  const _plays = new WeakMap(); // the promises of play() that wait for data
+  const _playError = (name) => new G.DOMException(name === 'AbortError' ? 'The play() request was interrupted' : 'The media could not be loaded', name);
+  const _settlePlay = _H.__brwsr_media_settle = (el, error) => {
+    const list = _plays.get(el) || [];
+    _plays.delete(el);
+    for (const [resolve, reject] of list) error ? reject(_playError(error)) : resolve();
+  };
   class HTMLMediaElement extends HTMLElement {
     _mop(op, arg) {
       return typeof _H.__brwsr_media_op === 'function' ? _H.__brwsr_media_op(this, op, arg === undefined ? '' : String(arg)) : '';
     }
-    load() { this._mop('load'); }
+    load() { this._mop('load'); _settlePlay(this, 'AbortError'); }
     play() {
-      const wasPaused = this.paused;
-      const ok = this._mop('play');
-      if (ok !== '1' || !wasPaused) return Promise.resolve();
-      return new Promise(resolve => _sys.setTimeout(() => {
+      const paused = this.paused, res = this._mop('play'), starts = res === '1';
+      if (res === 'failed') return Promise.reject(_playError('NotSupportedError'));
+      if (starts && !paused) return Promise.resolve();
+      if (!_plays.has(this)) _plays.set(this, []);
+      const played = new Promise((resolve, reject) => _plays.get(this).push([resolve, reject]));
+      if (paused) _sys.setTimeout(() => {
         this.dispatchEvent(_own('Event', 'play'));
-        if (!this.paused) this.dispatchEvent(_own('Event', 'playing'));
-        resolve();
-      }, 0));
+        if (this.paused) return;
+        this.dispatchEvent(_own('Event', starts ? 'playing' : 'waiting'));
+        if (starts) _settlePlay(this);
+      }, 0);
+      return played;
     }
     pause() {
       if (this.paused) return;
       this._mop('pause');
+      _settlePlay(this, 'AbortError');
       _sys.setTimeout(() => this.dispatchEvent(_own('Event', 'pause')), 0);
     }
     canPlayType(mime) {
@@ -5507,6 +5519,7 @@ R"JS(
     get src() { return _urlOf(this, 'src'); }
     set src(v) {
       const s = String(v || '');
+      _settlePlay(this, 'AbortError');
       _setAttribute(this, 'src', s);
       let ms = null;
       if (_H.__brwsr_media_sources && _H.__brwsr_media_sources.has(s)) {
@@ -26908,6 +26921,21 @@ std::string JsEngine::element_nonce(const Node& element) const {
     return r ? nonce_of(r->bridge, element) : std::string(element.attr("nonce"));
 }
 
+void JsEngine::settle_play(Node* media, std::string_view error) {
+    if (!media) return;
+    host_call(_impl->of(media), kHandlerBudgetMs, false, [&](DomBridge& br, JSRuntime& rt) {
+        JSVal roots[3] = {get_hook(&br, &rt, "__brwsr_media_settle"), wrap_node(&br, media), JS_UNDEF};
+        if (!isTag(roots[0], TAG_FUNC)) return false;
+        GcFrame gf{rt.gcTop, roots, 3};
+        rt.gcTop = &gf;
+        roots[2] = fromPtr(TAG_STR, rt.newString(error));
+        rt.call(roots[0], rt.globalThisVal, &roots[1], 2);
+        rt.drainMicrotasks();
+        rt.gcTop = gf.prev;
+        return true;
+    });
+}
+
 void JsEngine::set_markup_handlers(MarkupHandlers handlers) { _impl->state.markup = std::move(handlers); }
 
 void JsEngine::note_external_script(const Document* doc, bool runs) {
@@ -28117,6 +28145,7 @@ void JsEngine::note_external_script(const Document*, bool) {}
 void JsEngine::empty_document(Document& doc) { doc.root->clear_children(); }
 void JsEngine::markup_added(Document&, const ParsedNodes&) {}
 void JsEngine::set_script_policy(std::function<bool(const Node&, std::string_view, std::string_view)>) {}
+void JsEngine::settle_play(Node*, std::string_view) {}
 std::string JsEngine::element_nonce(const Node& element) const { return std::string(element.attr("nonce")); }
 void JsEngine::notify_node_destroyed(const Node*) {}
 bool JsEngine::dispatch_event(Node*, std::string_view, bool* out_dp) { if (out_dp) *out_dp = false; return false; }

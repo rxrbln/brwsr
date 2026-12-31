@@ -1688,16 +1688,21 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
         if (!mp) return {};
         if (op == "load") {
             mp->failed_sources.clear(), mp->sources_told = 0;
+            mp->play_waiting = false;
             load_media_element(n, arg);
             return "1";
         }
         if (op == "play") {
-            load_media_element(n);
+            const NodeRef ref(n);
+            load_media_element(n, {}, !_headless); // its events may drop the player
+            if (!ref || !(mp = ensure_media_player(n))) return {};
             if (!_headless && !_audio.is_open()) _audio.open(48000, 2);
-            bool ok = mp->play();
+            const bool ok = mp->play() && !mp->play_waiting;
+            const bool failed = !ok && mp->network_state == 3;
+            if (failed) mp->play_waiting = false;
             mp->sync_node_ui(n);
             if (_doc) _doc->dirty_paint = true;
-            return ok ? "1" : "0";
+            return ok ? "1" : failed ? "failed" : "waiting";
         }
         if (op == "pause") {
             mp->pause();
@@ -1727,7 +1732,7 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
             if (std::isinf(mp->duration)) return "Infinity";
             return std::to_string(mp->duration);
         }
-        if (op == "getPaused") return mp->paused ? "1" : "0";
+        if (op == "getPaused") return mp->paused && !mp->play_waiting ? "1" : "0";
         if (op == "getEnded") return mp->ended ? "1" : "0";
         if (op == "getMuted") return mp->muted ? "1" : "0";
         if (op == "getVolume") return std::to_string(mp->volume);
@@ -4935,7 +4940,7 @@ bool Browser::drain_async_fetches() {
                 mp->failed_sources.push_back(rm.meta.url);
                 load_media_element(mn, {}, !_headless);
             } else {
-                if (mn->has_attr("autoplay")) {
+                if (mn->has_attr("autoplay") && !mp->play_waiting) {
                     if (!_headless && !_audio.is_open()) _audio.open(48000, 2);
                     mp->play();
                 }
@@ -7892,7 +7897,7 @@ void Browser::busy_nodes(std::vector<uint32_t>& ids) const {
     for (const auto& kv : _pending_async_media) ids.push_back(kv.second.node_id);
     for (const auto& kv : _attached_streams) ids.push_back(kv.first);
     for (const auto& kv : _media_players)
-        if (kv.second && (!kv.second->paused || (kv.second->is_live_stream() && kv.second->ready_state == 0 && kv.second->network_state == 2))) ids.push_back(kv.first);
+        if (kv.second && (!kv.second->paused || kv.second->play_waiting || (kv.second->is_live_stream() && kv.second->ready_state == 0 && kv.second->network_state == 2))) ids.push_back(kv.first);
     for (const NodeRef& n : {_dnd.candidate, _dnd.source, _dnd.current_target}) add(n);
     for (const auto& t : _touches) add(t.target);
     for (const NodeRef& n : _script_links) add(n);
@@ -7947,8 +7952,10 @@ void Browser::load_media_element(NodeRef node, std::string_view override_src, bo
     };
     if (!is_url_allowed_from(client, u) || is_tracker_host(u.host) || !csp_admits(req, *node)) {
         if (mp->network_state == 3 && mp->current_src == ustr && override_src.empty()) return;
+        const bool waits = from_list && mp->play_waiting; // for the next one
         mp->pause();
         mp->clear();
+        mp->play_waiting = waits;
         mp->current_src = ustr;
         return failed();
     }
@@ -7986,7 +7993,7 @@ void Browser::load_media_element(NodeRef node, std::string_view override_src, bo
             if (mp->start_live_stream(_http, u, node, mime_hint, &req.policy)) {
                 if (node->has_attr("autoplay")) {
                     if (!_headless && !_audio.is_open()) _audio.open(48000, 2);
-                    mp->play();
+                    if (!mp->play_waiting) mp->play();
                     _js.dispatch_event(node, "play");
                 }
                 mp->sync_node_ui(node);
@@ -8047,7 +8054,7 @@ void Browser::load_media_element(NodeRef node, std::string_view override_src, bo
         media_size = res->body.size();
     }
     if (!mp->load_bytes(media_data, media_size, node)) return failed();
-    if (node->has_attr("autoplay")) {
+    if (node->has_attr("autoplay") && !mp->play_waiting) {
         if (!_headless && !_audio.is_open()) _audio.open(48000, 2);
         mp->play();
     }
@@ -8059,6 +8066,27 @@ void Browser::load_media_element(NodeRef node, std::string_view override_src, bo
         _js.dispatch_event(node, "play");
         _js.dispatch_event(node, "playing");
     }
+}
+
+// The user starts or pauses it
+void Browser::toggle_playback(NodeRef media) {
+    MediaElementPlayer* mp = ensure_media_player(media);
+    if (!mp) return;
+    const bool start = mp->paused && !mp->play_waiting;
+    if (start) {
+        if (mp->ready_state == 0) load_media_element(media, {}, !_headless); // its events may drop the player
+        if (!media || !(mp = ensure_media_player(media))) return;
+        if (!_headless && !_audio.is_open()) _audio.open(48000, 2);
+        if (!mp->play() && mp->network_state == 3) return mp->pause();
+    } else {
+        mp->pause();
+    }
+    const bool playing = start && !mp->play_waiting;
+    mp->sync_node_ui(media);
+    _doc->dirty_paint = true;
+    _js.dispatch_event(media, start ? "play" : "pause");
+    if (playing) _js.dispatch_event(media, "playing");
+    if (!start) _js.settle_play(media, "AbortError");
 }
 
 static void take_media(std::vector<NodeRef>& from, std::vector<NodeRef>& to) {
@@ -8079,10 +8107,11 @@ void Browser::pause_removed_media() {
         if (kv.second.doc_keepalive) take_media(kv.second.doc_keepalive->removed_media, removed);
     for (const NodeRef& n : removed) {
         const auto it = n && !n->connected ? _media_players.find(n->id) : _media_players.end();
-        if (it == _media_players.end() || !it->second || it->second->paused) continue;
+        if (it == _media_players.end() || !it->second || (it->second->paused && !it->second->play_waiting)) continue;
         it->second->pause();
         it->second->sync_node_ui(n);
         _js.dispatch_event(n, "pause");
+        _js.settle_play(n, "AbortError");
     }
 }
 
@@ -8141,17 +8170,22 @@ bool Browser::tick_media_players(float dt_sec) {
         if (!player) continue;
         // HTML 4.8.11.8: an element that leaves the page pauses; one that never was in it plays
         const bool left = std::exchange(player->in_page, in_page(*n)) && !player->in_page;
-        if (left && !player->paused) {
+        if (left && (!player->paused || player->play_waiting)) {
             player->pause();
             player->sync_node_ui(n);
             _js.dispatch_event(n, "timeupdate");
             _js.dispatch_event(n, "pause");
+            _js.settle_play(n, "AbortError");
             any_dirty = true;
             if (!(player = player_of(n))) continue;
         }
         // HTML 4.8.11.5: the element gets the error of its own address, each <source> that of its one
         const bool from_list = !n->has_attr("src"), refused = from_list && player->network_state == 3 && player->note_failed_source();
-        if (!from_list && player->network_state == 3 && !std::exchange(player->error_sent, true)) _js.dispatch_event(n, "error");
+        if (!from_list && player->network_state == 3 && !std::exchange(player->error_sent, true)) {
+            const bool waited = std::exchange(player->play_waiting, false);
+            _js.dispatch_event(n, "error");
+            if (waited) _js.settle_play(n, "NotSupportedError");
+        }
         while ((player = player_of(n)) && player->sources_told < player->failed_sources.size()) {
             const std::string url = player->failed_sources[player->sources_told++];
             const Url base = document_base(*n);
@@ -8159,10 +8193,18 @@ bool Browser::tick_media_players(float dt_sec) {
             if (source != n->children.end()) _js.dispatch_event(source->get(), "error");
         }
         if (player && refused) load_media_element(n, {}, !_headless); // a stream: what it has is known late
+        if ((player = player_of(n)) && from_list && player->network_state == 3 && std::exchange(player->play_waiting, false)) _js.settle_play(n, "NotSupportedError");
         if (!(player = player_of(n))) continue;
         const int prev_ready = player->ready_state;
         bool timeupdate = false, ended = false;
         if (player->tick(static_cast<double>(dt_sec), _headless ? nullptr : &_audio, n, timeupdate, ended)) {
+            any_dirty = true;
+        }
+        const bool starts = player->play_waiting && player->ready_state > 0;
+        if (starts) {
+            if (!_headless && !_audio.is_open()) _audio.open(48000, 2);
+            player->play();
+            player->sync_node_ui(n);
             any_dirty = true;
         }
         if (prev_ready == 0 && player->ready_state >= 3) {
@@ -8170,7 +8212,11 @@ bool Browser::tick_media_players(float dt_sec) {
             _js.dispatch_event(n, "canplay");
             _js.dispatch_event(n, "canplaythrough");
             player = player_of(n);
-            if (player && !player->paused) _js.dispatch_event(n, "playing");
+            if (player && !player->paused && !starts) _js.dispatch_event(n, "playing");
+        }
+        if (starts) {
+            _js.dispatch_event(n, "playing");
+            _js.settle_play(n, {});
         }
         if (timeupdate) _js.dispatch_event(n, "timeupdate");
         if (ended) _js.dispatch_event(n, "ended");
@@ -11654,21 +11700,7 @@ void Browser::open_control(NodeRef cur, float dx, float dy) {
                     _js.dispatch_event(cur, "seeked");
                     _js.dispatch_event(cur, "timeupdate");
                 } else {
-                    if (mp->paused) {
-                        if (mp->ready_state == 0) load_media_element(cur);
-                        if (!_headless && !_audio.is_open()) _audio.open(48000, 2);
-                        if (cur && mp->play()) {
-                            mp->sync_node_ui(cur);
-                            _doc->dirty_paint = true;
-                            _js.dispatch_event(cur, "play");
-                            _js.dispatch_event(cur, "playing");
-                        }
-                    } else {
-                        mp->pause();
-                        mp->sync_node_ui(cur);
-                        _doc->dirty_paint = true;
-                        _js.dispatch_event(cur, "pause");
-                    }
+                    toggle_playback(cur);
                 }
             }
         }
@@ -12176,22 +12208,7 @@ void Browser::handle_key_event(const InputEvent& ev, bool is_down) {
         if ((foc->tag == "video" || foc->tag == "audio") && foc->has_attr("controls")) {
             if (MediaElementPlayer* mp = ensure_media_player(foc)) {
                 if (ev.key == KeyCode::Space || ev.key == KeyCode::Return) {
-                    if (mp->paused) {
-                        if (mp->ready_state == 0) load_media_element(foc);
-                        if (!_headless && !_audio.is_open()) _audio.open(48000, 2);
-                        if (foc && mp->play()) {
-                            mp->sync_node_ui(foc);
-                            _doc->dirty_paint = true;
-                            _js.dispatch_event(foc, "play");
-                            _js.dispatch_event(foc, "playing");
-                        }
-                    } else {
-                        mp->pause();
-                        mp->sync_node_ui(foc);
-                        _doc->dirty_paint = true;
-                        _js.dispatch_event(foc, "pause");
-                    }
-                    return;
+                    return toggle_playback(foc);
                 }
                 if ((ev.key == KeyCode::Left || ev.key == KeyCode::Right) && mp->duration > 0.0) {
                     double delta = (ev.key == KeyCode::Right) ? 5.0 : -5.0;

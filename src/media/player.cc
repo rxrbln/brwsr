@@ -3177,9 +3177,11 @@ bool MediaElementPlayer::play() {
         harvest_live_stream();
         ended = false;
         paused = false;
+        play_waiting = ready_state == 0;
         return true;
     }
-    if (ready_state == 0) return false;
+    play_waiting = ready_state == 0;
+    if (play_waiting) return false;
     if (ended) {
         current_time = 0.0;
         ended = false;
@@ -3199,6 +3201,7 @@ bool MediaElementPlayer::note_failed_source() {
 }
 
 void MediaElementPlayer::pause() {
+    play_waiting = false;
     paused = true;
 }
 

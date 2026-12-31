@@ -714,6 +714,7 @@ private:
         LoadingNodes& operator=(const LoadingNodes&) = delete;
     };
     MediaElementPlayer* ensure_media_player(Node* node);
+    void toggle_playback(NodeRef media);
     void load_media_element(NodeRef node, std::string_view override_src = {}, bool allow_async = false,
                             bool allow_remote = true);
     void run_timers(double advance_ms, int64_t budget_ms, bool run_frames = true);
