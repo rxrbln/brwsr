@@ -1501,6 +1501,14 @@ void apply_css_wide_keyword(ComputedStyle& st, const ComputedStyle* parent, Prop
         break;
     case PropId::GridTemplateAreas: reset(&S::grid_areas); break;
     case PropId::GridAutoFlow: reset(&S::grid_auto_flow_col); break;
+    case PropId::GridAutoRows: reset(&S::grid_auto_rows); break;
+    case PropId::Grid:
+        reset(&S::grid_auto_flow_col, &S::grid_auto_col, &S::grid_auto_rows);
+        [[fallthrough]];
+    case PropId::GridTemplate:
+        for (PropId part : {PropId::GridTemplateRows, PropId::GridTemplateColumns, PropId::GridTemplateAreas})
+            apply_css_wide_keyword(st, parent, part, kw);
+        break;
     case PropId::GridAutoColumns: reset(&S::grid_auto_col); break;
     case PropId::GridColumn: reset(&S::grid_col_start, &S::grid_col_end); break;
     case PropId::GridColumnStart: reset(&S::grid_col_start); break;
@@ -4085,7 +4093,9 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
         break;
     case PropId::GridTemplateColumns: {
         auto toks = split_css_tokens(val);
-        if (!toks.empty() && ascii_ieq(toks[0], "subgrid")) {
+        if (ascii_ieq(val, "none")) {
+            apply_css_wide_keyword(st, parent, pid, CssWideKw::Initial);
+        } else if (!toks.empty() && ascii_ieq(toks[0], "subgrid")) {
             st.grid_subgrid_cols = true;
             st.grid_cols.clear();
             st.grid_col_lines.clear();
@@ -4105,7 +4115,9 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
     }
     case PropId::GridTemplateRows: {
         auto toks = split_css_tokens(val);
-        if (!toks.empty() && ascii_ieq(toks[0], "subgrid")) {
+        if (ascii_ieq(val, "none")) {
+            apply_css_wide_keyword(st, parent, pid, CssWideKw::Initial);
+        } else if (!toks.empty() && ascii_ieq(toks[0], "subgrid")) {
             st.grid_subgrid_rows = true;
             st.grid_rows.clear();
             st.grid_row_lines.clear();
@@ -4157,6 +4169,57 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
                 ++row;
             }
         }
+        break;
+    }
+    case PropId::Grid:
+    case PropId::GridTemplate: {
+        auto set = [&](PropId id, std::string_view v) { apply_decl(st, parent, id, v, parent_font, root_font, vw, vh, nullptr, budget); };
+        std::vector<std::string_view> toks;
+        for (size_t i = 0, n = val.size(); i < n;) {
+            const size_t start = i;
+            const char c = val[i++];
+            if (is_ascii_space(c)) continue;
+            if (c == '"' || c == '\'' || c == '[') {
+                while (i < n && val[i] != (c == '[' ? ']' : c)) ++i;
+                i = std::min(n, i + 1);
+            } else if (c != '/') {
+                int depth = c == '(';
+                for (; i < n && (depth || (!is_ascii_space(val[i]) && val[i] != '/' && val[i] != '[' && val[i] != '"' && val[i] != '\'')); ++i)
+                    depth += val[i] == '(' ? 1 : val[i] == ')' ? -1 : 0;
+            }
+            toks.push_back(val.substr(start, i - start));
+        }
+        std::string part[2], areas; // before and after the slash
+        int side = 0, flow = -1;
+        bool auto_size = false; // the size of the row before is still open
+        for (auto tok : toks) {
+            if (tok == "/") { side = 1; continue; }
+            if (tok.front() == '"' || tok.front() == '\'') {
+                if (auto_size) part[0] += "auto ";
+                areas.append(tok).append(" ");
+                auto_size = true;
+            } else if (pid == PropId::Grid && (ascii_ieq(tok, "auto-flow") || ascii_ieq(tok, "dense"))) {
+                flow = side;
+            } else {
+                if (auto_size && side == 0 && tok.front() == '[') part[0] += "auto ";
+                if (side == 0) auto_size = false;
+                part[side].append(tok).append(" ");
+            }
+        }
+        if (auto_size) part[0] += "auto";
+        if (side == 0 && areas.empty() && !ascii_ieq(val, "none")) break;
+        for (PropId id : {PropId::GridTemplateRows, PropId::GridTemplateColumns, PropId::GridTemplateAreas}) apply_css_wide_keyword(st, parent, id, CssWideKw::Initial);
+        if (pid == PropId::Grid)
+            for (PropId id : {PropId::GridAutoFlow, PropId::GridAutoColumns, PropId::GridAutoRows}) apply_css_wide_keyword(st, parent, id, CssWideKw::Initial);
+        if (flow == 1) set(PropId::GridAutoFlow, "column");
+        set(flow == 0 ? PropId::GridAutoRows : PropId::GridTemplateRows, part[0]);
+        set(flow == 1 ? PropId::GridAutoColumns : PropId::GridTemplateColumns, part[1]);
+        set(PropId::GridTemplateAreas, areas);
+        break;
+    }
+    case PropId::GridAutoRows: {
+        std::vector<GridTrack> tracks;
+        if (parse_grid_tracks(val, fp, root_font, vw, vh, budget, tracks) && !tracks.empty()) st.grid_auto_rows = std::move(tracks);
         break;
     }
     case PropId::GridAutoFlow:

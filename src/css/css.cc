@@ -2734,6 +2734,9 @@ PropId lookup_prop_id(std::string_view p) {
         if (p == "grid-template-columns") return PropId::GridTemplateColumns;
         if (p == "grid-template-rows") return PropId::GridTemplateRows;
         if (p == "grid-template-areas") return PropId::GridTemplateAreas;
+        if (p == "grid-template") return PropId::GridTemplate;
+        if (p == "grid") return PropId::Grid;
+        if (p == "grid-auto-rows") return PropId::GridAutoRows;
         if (p == "grid-column") return PropId::GridColumn;
         if (p == "grid-column-start") return PropId::GridColumnStart;
         if (p == "grid-column-end") return PropId::GridColumnEnd;

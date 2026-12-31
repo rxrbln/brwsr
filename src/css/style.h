@@ -676,6 +676,7 @@ struct ComputedStyle {
     std::string grid_area_name;
     bool     grid_auto_flow_col = false;
     GridTrack grid_auto_col = GridTrack::single(Length::auto_len());
+    std::vector<GridTrack> grid_auto_rows;
     GridLine grid_col_start;
     GridLine grid_col_end;
     GridLine grid_row_start;

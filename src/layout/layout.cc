@@ -3366,6 +3366,8 @@ struct LayoutCtx {
         }
 
         size_t nrows = placed.empty() ? 0 : (max_row + 1);
+        if (!st.grid_auto_rows.empty())
+            for (size_t r = st.grid_rows.size(), first = r; r < nrows; ++r) box.style.grid_rows.push_back(st.grid_auto_rows[(r - first) % st.grid_auto_rows.size()]);
         std::vector<float> row_h(nrows, 0.0f);
         std::vector<bool> row_explicit_fixed(nrows, false);
         if (sg_rows) {

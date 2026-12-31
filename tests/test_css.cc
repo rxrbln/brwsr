@@ -1787,6 +1787,29 @@ void test_tables() {
     CHECK(style("q").font_size == 30.0f && style("q").text_align == TextAlign::Center);
 }
 
+// The shorthands of the grid give the same tracks as the single properties
+void test_grid_shorthands() {
+    Browser b(800, 600, true);
+    b.load_html(R"(<!doctype html><style>body { margin: 0 } div { display: grid; width: 500px; font: 10px/10px sans-serif }
+        i { display: block } .n { grid-area: n } .s { grid-area: s } .c { grid-area: c }</style>
+        <div style="grid-template: 20px 1fr / 100px minmax(0, 1fr); grid-template-areas: 'n n' 's c'"><i class=n id=a1></i><i class=s id=a2></i><i class=c id=a3>x</i></div>
+        <div style="grid-template:[top a]'n n' 20px [mid]'s c'/100px 1fr"><i class=n id=b1></i><i class=s id=b2></i><i class=c id=b3>x</i></div>
+        <div style="grid-template: 'n n' 's c' 30px / auto 100px"><i class=n>x</i><i class=s id=c2></i><i class=c id=c3>x</i></div>
+        <div style="grid: auto-flow 15px 25px / 1fr 4fr"><i id=d1></i><i id=d2></i><i id=d3></i><i></i><i id=d5></i></div>
+        <div style="grid-auto-columns: 10px; grid: 40px / auto-flow 50px"><i></i><i id=e2></i><i id=e3></i></div>
+        <div style="grid-template-rows: 10px; grid-auto-rows: 20px"><i></i><i id=f2></i></div>
+        <div style="grid-template: 10px / 100px; grid-template: none"><i id=g1>x</i></div>
+        <div style="grid-template-columns: 100px; grid-template-columns: none"><i id=g2>x</i></div>)", Url::parse("https://grid.test/"));
+    b.update();
+    auto rect = [&](const char* id) { return b.layout_root()->find_box(b.document()->get_element_by_id(id))->border_box; };
+    CHECK(rect("a1").w == 500.0f && rect("a1").h == 20.0f && rect("a2").w == 100.0f && rect("a3").x == 100.0f && rect("a3").w == 400.0f);
+    CHECK(rect("b1").h == 20.0f && rect("b2").w == 100.0f && rect("b3").h == 10.0f && rect("b3").w == 400.0f);
+    CHECK(rect("c2").w == 400.0f && rect("c3").h == 30.0f);
+    CHECK(rect("d1").h == 15.0f && rect("d2").x == 100.0f && rect("d3").h == 25.0f && rect("d5").h == 15.0f);
+    CHECK(rect("e2").x == 50.0f && rect("e3").x == 100.0f && rect("e2").h == 40.0f);
+    CHECK(rect("f2").h == 20.0f && rect("g1").w == 500.0f && rect("g2").w == 500.0f);
+}
+
 // All sheets of a page apply, however many it has
 void test_many_style_sheets() {
     std::string page = "<!doctype html>";
@@ -1950,6 +1973,7 @@ void run_css_tests() {
     test_shrink_to_fit_labels();
     test_controls_and_stretching();
     test_tables();
+    test_grid_shorthands();
     test_many_style_sheets();
     test_animated_text_color();
     test_hover_events();
