@@ -62,7 +62,7 @@ CORE_SRC := \
 EXTRA_CXXFLAGS ?=
 EXTRA_LDFLAGS  ?=
 
-HOST_CXXFLAGS := $(BITS_FLAG) $(OPT) -g -std=c++20 -Wall -Wextra -Werror \
+HOST_CXXFLAGS := $(BITS_FLAG) $(OPT) -g -fno-omit-frame-pointer -std=c++20 -Wall -Wextra -Werror \
 	-fno-exceptions -fno-rtti \
 	-Isrc -Ikrnl/include -Ikrnl/user -Ikrnl/lib -MMD -MP $(EXTRA_CXXFLAGS)
 HOST_LDFLAGS := $(BITS_FLAG) -lpthread -lm $(EXTRA_LDFLAGS)
@@ -85,8 +85,8 @@ ifeq ($(USE_OPENSSL),1)
 endif
 
 RIVR_LIB :=
-RIVR_JS_CXXFLAGS := $(BITS_FLAG) $(OPT) -g -std=c++20 -Wall -Wextra -Werror -fno-exceptions -fno-rtti \
-	-Isrc -Ikrnl/include -Ikrnl/user -Ikrnl/lib -isystem rivr -isystem rivr/comp -MD -MP $(EXTRA_CXXFLAGS)
+RIVR_JS_CXXFLAGS := $(BITS_FLAG) $(OPT) -g -fno-omit-frame-pointer -std=c++20 -Wall -Wextra -Werror -fno-exceptions -fno-rtti \
+	-Isrc -Ikrnl/include -Ikrnl/user -Ikrnl/lib -isystem $(BUILD)/host/generated -isystem rivr -isystem rivr/comp -MD -MP $(EXTRA_CXXFLAGS)
 
 ifeq ($(USE_RIVR_JS),1)
 	HOST_MACHINE := $(shell $(CXX) $(BITS_FLAG) -dumpmachine 2>/dev/null)
@@ -97,7 +97,7 @@ ifeq ($(USE_RIVR_JS),1)
 endif
 
 CORE_OBJ := $(CORE_SRC:%.cc=$(BUILD)/host/%.o)
-HOST_OBJ := $(CORE_OBJ) $(BUILD)/host/src/browser/async_host.o $(BUILD)/host/src/js/js_engine.o $(BUILD)/host/src/js/origin_file.o $(BUILD)/host/src/js/web_storage.o $(BUILD)/host/src/media/jit_dsp.o $(BUILD)/host/src/platform/platform_linux.o
+HOST_OBJ := $(BUILD)/host/src/platform/crash_report.o $(CORE_OBJ) $(BUILD)/host/src/browser/async_host.o $(BUILD)/host/src/js/js_engine.o $(BUILD)/host/src/js/origin_file.o $(BUILD)/host/src/js/web_storage.o $(BUILD)/host/src/media/jit_dsp.o $(BUILD)/host/src/platform/platform_linux.o
 MAIN_OBJ := $(BUILD)/host/src/main.o
 TEST_OBJ := $(patsubst %.cc,$(BUILD)/host/%.o,$(sort $(wildcard tests/test_*.cc)))
 
@@ -113,7 +113,11 @@ rivr/$(RIVR_BUILD)/librivr-host.a: FORCE
 rivr/$(RIVR_BUILD)/libwasmjit.a: rivr/$(RIVR_BUILD)/librivr-host.a FORCE
 	$(MAKE) -C rivr BUILD=$(RIVR_BUILD) CXX="$(CXX)" CXXFLAGS="$(if $(filter 32,$(BITS)),-m32 )$(OPT) -g" HOST_BACKEND=$(shell echo $(HOST_BACKEND) | tr A-Z a-z) libwasmjit
 
-$(BUILD)/host/src/js/js_engine.o: src/js/js_engine.cc $(RIVR_LIB)
+$(BUILD)/host/generated/examples/vm/jsjit.cc: rivr/examples/vm/jsjit.cc tools/js_crash_hooks.py
+	@mkdir -p $(dir $@)
+	@python3 tools/js_crash_hooks.py $< $@
+
+$(BUILD)/host/src/js/js_engine.o: src/js/js_engine.cc $(RIVR_LIB) $(if $(filter 1,$(USE_RIVR_JS)),$(BUILD)/host/generated/examples/vm/jsjit.cc)
 	@mkdir -p $(dir $@)
 	$(CXX) $(RIVR_JS_CXXFLAGS) $(if $(filter 1,$(USE_RIVR_JS)),-Wno-clobbered,) -c -o $@ $<
 
@@ -164,7 +168,7 @@ ifeq ($(KRNL_JS),1)
 ifneq ($(ARCH),x86_64)
 $(error KRNL_JS=1 requires ARCH=x86_64)
 endif
-KRNL_JS_FLAGS := -DBRWSR_HAS_RIVR_JS -DRIVR_BACKEND_X86 -isystem krnl/rivr -isystem krnl/rivr/comp -isystem krnl/rivr/examples/vm
+KRNL_JS_FLAGS := -isystem $(BUILD)/krnl-generated -DBRWSR_HAS_RIVR_JS -DRIVR_BACKEND_X86 -isystem krnl/rivr -isystem krnl/rivr/comp -isystem krnl/rivr/examples/vm
 endif
 KRNL_DIR := $(BUILD)/krnl$(if $(filter 1,$(KRNL_JS)),-js)/$(ARCH)
 # krnl's kit for programs outside its tree: compiler, flags and libraries of the architecture
@@ -172,13 +176,17 @@ KRNL_SDK := krnl/build/$(ARCH)/sdk.mk
 ifneq ($(filter krnl-link krnl-rivr-build krnl-rivr-guest-link $(KRNL_DIR)/%,$(MAKECMDGOALS)),)
 include $(KRNL_SDK)
 endif
-KRNL_APP_CXXFLAGS = -isystem krnl/include/c++ $(KRNL_CXXFLAGS) -O2 -Wall -Wextra -Werror -DBRWSR_HAS_GL -DBRWSR_KRNL \
+KRNL_APP_CXXFLAGS = -isystem krnl/include/c++ $(KRNL_CXXFLAGS) -O2 -gline-tables-only -fno-omit-frame-pointer -Wall -Wextra -Werror -DBRWSR_HAS_GL -DBRWSR_KRNL \
 	-Isrc -isystem krnl/lib -MMD -MP
 
-KRNL_SRC := $(CORE_SRC) src/js/js_engine.cc $(if $(filter 1,$(KRNL_JS)),src/js/origin_file.cc src/js/web_storage.cc) src/media/jit_dsp.cc src/platform/platform_krnl.cc src/main.cc
+KRNL_SRC := src/platform/crash_report.cc $(CORE_SRC) src/js/js_engine.cc $(if $(filter 1,$(KRNL_JS)),src/js/origin_file.cc src/js/web_storage.cc) src/media/jit_dsp.cc src/platform/platform_krnl.cc src/main.cc
 KRNL_OBJ := $(KRNL_SRC:%.cc=$(KRNL_DIR)/%.o)
 
 ifeq ($(KRNL_JS),1)
+$(KRNL_DIR)/src/js/js_engine.o: $(BUILD)/krnl-generated/examples/vm/jsjit.cc
+$(BUILD)/krnl-generated/examples/vm/jsjit.cc: krnl/rivr/examples/vm/jsjit.cc tools/js_crash_hooks.py
+	@mkdir -p $(dir $@)
+	@python3 tools/js_crash_hooks.py $< $@
 $(KRNL_DIR)/src/js/js_engine.o: KRNL_APP_CXXFLAGS += $(KRNL_JS_FLAGS) -Wno-unknown-warning-option -Wno-deprecated-volatile -Wno-unused-function
 endif
 
@@ -198,6 +206,9 @@ krnl-link: $(KRNL_OBJ)
 # The same sources and flags for a host compiler and /bin/rivr on krnl.
 KRNL_RIVR ?= rivr
 KRNL_RIVR_DIR := $(BUILD)/krnl-rivr$(if $(filter 1,$(KRNL_JS)),-js)/$(ARCH)
+ifeq ($(KRNL_JS),1)
+$(KRNL_RIVR_DIR)/src/js/js_engine.o krnl-rivr-script: $(BUILD)/krnl-generated/examples/vm/jsjit.cc
+endif
 KRNL_RIVR_FLAGS := --target x86-64-krnl -ffreestanding -std=c++20 -O2 -fno-exceptions -DBRWSR_HAS_GL -DBRWSR_KRNL \
 	-Isrc -isystem krnl/include/c++ -isystem krnl/include/libc -isystem krnl/include -isystem krnl/user -isystem krnl/lib
 KRNL_RIVR_OBJ := $(KRNL_SRC:%.cc=$(KRNL_RIVR_DIR)/%.o)

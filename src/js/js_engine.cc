@@ -38,8 +38,8 @@
 #include <sys/stat.h>
 #ifdef _WIN32
 #include <direct.h>
-#include "platform/windows_runtime.h"
 #endif
+#include "platform/crash_report.h"
 
 #ifdef BRWSR_HAS_RIVR_JS
 
@@ -3300,9 +3300,7 @@ void publish_uncaught_error(JSRuntime& rt, DomBridge* br, JSVal err_val) {
                 rt.errTop = ef.prev;
             }
         }
-#ifdef _WIN32
-        report_windows_js_error(msg_str.c_str(), stack_str.c_str(), false);
-#endif
+        report_js_error(msg_str.c_str(), stack_str.c_str(), false);
         if (!stack_str.empty())
             std::fprintf(stderr, "[js-uncaught] %s | %s\n", msg_str.c_str(), stack_str.c_str());
         else
@@ -24862,7 +24860,7 @@ namespace {
 }
 } // namespace
 
-static void describe_eval_error(JSRuntime& rt, [[maybe_unused]] std::string_view source, std::string& error) {
+static void describe_eval_error(JSRuntime& rt, std::string_view source, std::string& error) {
     ErrFrame frame;
     rt.pushErrFrame(frame);
     if (setjmp(frame.env) != 0) {
@@ -24877,10 +24875,8 @@ static void describe_eval_error(JSRuntime& rt, [[maybe_unused]] std::string_view
         if (isTag(value, TAG_STR)) stack = rt.toString(value);
     }
     rt.errTop = frame.prev;
-#ifdef _WIN32
     std::string label = source.empty() ? "<eval>" : std::string(source);
-    report_windows_js_error(label.c_str(), stack.empty() ? message.c_str() : stack.c_str(), false);
-#endif
+    report_js_error(label.c_str(), stack.empty() ? message.c_str() : stack.c_str(), false);
     // Keep the console summary at two frames.
     size_t first = stack.find('\n');
     if (first != std::string::npos) {

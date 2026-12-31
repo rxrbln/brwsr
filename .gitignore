@@ -3,3 +3,4 @@ build/
 *.d
 *.ppm
 *.bmp
+/tools/__pycache__/
