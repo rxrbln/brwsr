@@ -515,6 +515,12 @@ static bool same_origin(std::string_view a, std::string_view b) {
     return eff_port(ua) == eff_port(ub);
 }
 
+// Scripts choose the URL they pass to the cookie functions: only the origin of the page counts
+static bool is_page_origin(const DomBridge* b, std::string_view url) {
+    const Url page = Url::parse(b->url), target = Url::parse(url);
+    return page.valid && target.valid && (target.scheme == "http" || target.scheme == "https") && target.origin() == page.origin();
+}
+
 static bool iframe_sandbox_allows_same_origin(const Node* iframe) {
     if (!iframe || !iframe->has_attr_lower("sandbox")) return true;
     auto tokens = split_ws(iframe->attr_lower("sandbox"));
@@ -17865,7 +17871,7 @@ void init_dom_bindings(DomBridge* b) {
         auto* br = get_bridge(r);
         if (!br || !br->cookie_getter || !(*br->cookie_getter)) return JS_UNDEF;
         std::string target_url = (argc > 0 && isTag(a[0], TAG_STR)) ? r->toString(a[0]) : br->url;
-        return fromPtr(TAG_STR, r->newString((*br->cookie_getter)(target_url)));
+        return fromPtr(TAG_STR, r->newString(is_page_origin(br, target_url) ? (*br->cookie_getter)(target_url) : std::string()));
     }, "__brwsr_cookie_get"));
 
     set_hook(b, rt, "__brwsr_cookie_set", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
@@ -17873,7 +17879,7 @@ void init_dom_bindings(DomBridge* b) {
         if (!br || !br->cookie_setter || !(*br->cookie_setter) || argc < 1) return JS_FALSE;
         std::string cookie_str = r->toString(a[0]);
         std::string target_url = (argc > 1 && isTag(a[1], TAG_STR)) ? r->toString(a[1]) : br->url;
-        (*br->cookie_setter)(target_url, cookie_str);
+        if (is_page_origin(br, target_url)) (*br->cookie_setter)(target_url, cookie_str);
         return JS_TRUE;
     }, "__brwsr_cookie_set"));
 

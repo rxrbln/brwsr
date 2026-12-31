@@ -1037,6 +1037,69 @@ void test_js_cookie_bridge() {
     CHECK(js_hdr.find("p=sub") < js_hdr.find("p=root"));
 }
 
+std::string html(const std::string& body, const std::string& headers = {}) {
+    return http_ok("<!doctype html><html><head></head><body>" + body + "</body></html>", "Content-Type: text/html\r\n" + headers);
+}
+
+// Runs the page until its console shows `last`; returns the console, one message per line
+std::string console_until(Browser& b, const std::string& last) {
+    std::string all;
+    for (int i = 0; i < 500 && all.find(last) == std::string::npos; ++i) {
+        b.tick_frame();
+        ::usleep(10000);
+        all = "\n";
+        for (const auto& m : b.console_messages()) all += m.substr(m.compare(0, 6, "[log] ") == 0 ? 6 : 0) + "\n";
+    }
+    return all;
+}
+
+bool line_in(const std::string& all, const std::string& line) {
+    if (all.find("\n" + line + "\n") != std::string::npos) return true;
+    std::fprintf(stderr, "missing \"%s\" in:%s\n", line.c_str(), all.c_str());
+    return false;
+}
+
+// document.cookie belongs to the origin of the page, also through the engine's own functions
+void test_script_cookies_stay_home() {
+    std::string page_url, other_url;
+    TestServer srv([&](const std::string& req) {
+        if (req.compare(0, 11, "GET /frame ") == 0)
+            return html("<script>let c; try { c = document.cookie; document.cookie = 'fr=1; Path=/'; } catch (e) { c = 'threw'; }"
+                        "console.log('frame ' + c);</script>");
+        if (req.compare(0, 10, "GET /same ") == 0)
+            return html("<script>document.cookie = 'in=1; Path=/'; console.log('inside ' + document.cookie);</script>");
+        if (req.compare(0, 10, "GET /page ") == 0)
+            return html("<script>const at = p => { let o = document; while (o && !(o = Object.getPrototypeOf(o)).hasOwnProperty(p)) {}"
+                        " return Object.getOwnPropertyDescriptor(o, p); };"
+                        "document.cookie = 'js=1; Path=/'; console.log('page ' + document.cookie);"
+                        "const other = {location: {href: '" + other_url + "/'}}, d = at('cookie');"
+                        "console.log('other ' + d.get.call(other)); d.set.call(other, 'evil=1; Path=/');"
+                        "console.log('names ' + typeof __brwsr_cookie_get + ' ' + typeof __brwsr_cookie_set);"
+                        "try { console.log('direct ' + __brwsr_cookie_get('" + other_url + "/')); } catch (_) {}"
+                        "try { __brwsr_cookie_set('evil=2; Path=/', '" + other_url + "/'); } catch (_) {}"
+                        "const w = new Worker('data:text/javascript,postMessage(typeof __brwsr_cookie_get)');"
+                        "w.onmessage = e => console.log('worker ' + e.data);</script>"
+                        "<iframe src='" + other_url + "/frame'></iframe><iframe id=s src='/same'></iframe>"
+                        "<script>Promise.all([...document.querySelectorAll('iframe')].map(f => new Promise(r => f.onload = r))).then(() => {"
+                        "const f = document.getElementById('s').contentDocument; f.cookie = 'same=1; Path=/';"
+                        "console.log('same ' + f.cookie); console.log('finished'); });</script>");
+        return html("", has(req, "Host: localhost") ? "Set-Cookie: secret=42; Path=/\r\n"
+                                                    : "Set-Cookie: own=1; Path=/\r\nSet-Cookie: hid=1; Path=/; HttpOnly\r\n");
+    });
+    page_url = srv.url("");
+    other_url = srv.url("", "localhost");
+    Browser b(800, 600, true);
+    if (!b.js_engine().available()) return;
+    CHECK(b.navigate(other_url + "/first") && b.navigate(page_url + "/first") && b.navigate(page_url + "/page"));
+    const std::string got = console_until(b, "\nfinished\n");
+    CHECK(line_in(got, "page own=1; js=1") && line_in(got, "inside own=1; js=1; in=1") && line_in(got, "same own=1; js=1; in=1; same=1"));
+    CHECK(line_in(got, "other ") && !has(got, "direct secret") && line_in(got, "names undefined undefined") && line_in(got, "worker undefined"));
+    CHECK(line_in(got, "frame ")); // refused in frames of other sites until a request knows its document
+    CHECK(b.navigate(other_url + "/last") && b.navigate(page_url + "/last"));
+    const auto last = srv.requests("GET /last ");
+    CHECK(last.size() == 2 && !has(last[0], "evil") && !has(last[0], "fr=1") && has(last[1], "js=1") && has(last[1], "same=1"));
+}
+
 volatile std::sig_atomic_t g_sigpipes = 0;
 
 void test_no_sigpipe() {
@@ -1071,6 +1134,7 @@ void run_net_tests() {
     test_cors_preflight_expose_and_redirects();
     test_csp_browser_report_only_and_strict_dynamic();
     test_js_cookie_bridge();
+    test_script_cookies_stay_home();
     std::printf("net tests: %d passed, %d failed\n", g_net_pass, g_net_fail);
     std::fflush(stdout);
 }
