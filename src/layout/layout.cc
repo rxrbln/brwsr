@@ -3393,6 +3393,8 @@ struct LayoutCtx {
             std::vector<float> pass1_row_h;
             std::vector<PendingOof> pending_abs;
             std::vector<PendingOof> pending_fixed;
+            float given_h = -1.0f; // of the area, as far as known before the rows were
+            float forced_w = -1.0f;
         };
         constexpr size_t kMaxGridRows = 10000;
         constexpr size_t kMaxGridOccCells = 4u * 1024u * 1024u;
@@ -3816,13 +3818,14 @@ struct LayoutCtx {
             cur_pending_abs = &pl.pending_abs;
             cur_pending_fixed = &pl.pending_fixed;
             if (stretch_x) {
-                float forced_w = std::max(0.0f, item_w - mar_l - mar_r);
-                pl.box = layout_element_impl(pl.node, item_w, cell_def_h, 0.0f, 0.0f, false, forced_w);
+                pl.forced_w = std::max(0.0f, item_w - mar_l - mar_r);
+                pl.box = layout_element_impl(pl.node, item_w, cell_def_h, 0.0f, 0.0f, false, pl.forced_w);
             } else {
                 pl.box = layout_element(pl.node, item_w, cell_def_h, 0.0f, 0.0f, cst.width.is_auto());
             }
             cur_pending_abs = saved_a;
             cur_pending_fixed = saved_f;
+            pl.given_h = cell_def_h;
             if (pl.needs_sg_row_pass2) pl.pass1_row_h = last_grid_row_h;
             pending_subgrid = nullptr;
 
@@ -3956,7 +3959,6 @@ struct LayoutCtx {
 
         for (auto& pl : placed) {
             if (!pl.box) continue;
-            auto& ch = *pl.box;
             float cell_w = 0.0f;
             for (size_t c = 0; c < pl.span; ++c) {
                 if (c > 0) cell_w += eff_col_gap + extra_cgap;
@@ -3967,6 +3969,20 @@ struct LayoutCtx {
                 if (k > 0) cell_h += eff_row_gap + extra_rgap;
                 cell_h += row_h[pl.row + k];
             }
+            // CSS Grid 6.2: percentages refer to the area once its height is known
+            const auto by_area = [](const Length& l) { return l.unit == Length::Unit::Percent || (l.unit == Length::Unit::Calc && l.calc_pct != 0.0f); };
+            const ComputedStyle& own = style_of(pl.node);
+            if (!pl.needs_sg_row_pass2 && std::fabs(pl.given_h - cell_h) > 0.5f && (by_area(own.height) || by_area(own.min_height) || by_area(own.max_height))) {
+                pl.pending_abs.clear();
+                pl.pending_fixed.clear();
+                auto* saved_a = std::exchange(cur_pending_abs, &pl.pending_abs);
+                auto* saved_f = std::exchange(cur_pending_fixed, &pl.pending_fixed);
+                auto relaid = layout_element_impl(pl.node, cell_w, cell_h, 0.0f, 0.0f, pl.forced_w < 0.0f && own.width.is_auto(), pl.forced_w);
+                cur_pending_abs = saved_a;
+                cur_pending_fixed = saved_f;
+                if (relaid) pl.box = std::move(relaid);
+            }
+            auto& ch = *pl.box;
             AlignItems jal = (ch.style.justify_self != AlignItems::Auto) ? ch.style.justify_self : st.justify_items;
             float ix = col_x[pl.col] + ch.mar_l;
             float iw = ch.border_box.w + ch.mar_l + ch.mar_r;

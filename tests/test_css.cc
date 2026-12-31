@@ -1951,6 +1951,18 @@ void test_generated_items() {
     CHECK(out == "f");
 }
 
+// Percentages of a grid item refer to the height of its area, also in rows that are sized by their content
+void test_grid_item_percentages() {
+    Browser b(800, 600, true);
+    b.load_html(R"(<!doctype html><style>body { margin: 0 } .g { display: grid; grid-template-columns: 100px 100px } .g > :first-child { height: 300px }</style>
+        <div class=g id=g><div></div><div id=a style="height:0;min-height:100%"><div id=a1 style="height:100%"></div></div></div>
+        <div class=g><div></div><div id=b style="height:50%"></div></div><div class=g><div></div><div id=c style="height:400px;max-height:calc(100% - 20px);width:30px;position:relative"><i id=c1 style="position:absolute;bottom:0;width:5px;height:5px"></i></div></div>)", Url::parse("https://grid.test/"));
+    b.update();
+    auto rect = [&](const char* id) { return b.layout_root()->find_box(b.document()->get_element_by_id(id))->border_box; };
+    CHECK(rect("g").h == 300.0f && rect("a").h == 300.0f && rect("a1").h == 300.0f && rect("b").h == 150.0f && rect("b").y == 300.0f);
+    CHECK(rect("c").w == 30.0f && rect("c1").y + 5.0f == rect("c").y + rect("c").h);
+}
+
 // getComputedStyle() answers for the text, list, table and border properties
 void test_computed_answers() {
     Browser b(800, 600, true);
@@ -2320,6 +2332,7 @@ void run_css_tests() {
     test_computed_answers();
     test_builtin_sheet();
     test_generated_items();
+    test_grid_item_percentages();
     test_open_functions();
     test_inline_priority();
     test_outline_and_focus();
