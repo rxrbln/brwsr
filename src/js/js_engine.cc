@@ -2520,9 +2520,10 @@ void live_list_collect(const LiveList& l, Node* n, std::vector<Node*>& out) {
         out.push_back(n);
         return;
     }
-    if (live_list_matches(l, n)) out.push_back(n);
-    if (l.kind == LiveList::Kind::Children) return;
-    for (const auto& ch : n->children) live_list_collect(l, ch.get(), out);
+    walk_nodes(n, false, [&](Node* c) {
+        if (live_list_matches(l, c)) out.push_back(c);
+        return l.kind != LiveList::Kind::Children;
+    });
 }
 
 // Tree order of two nodes with a common root
@@ -2594,16 +2595,25 @@ void live_list_insert(DomBridge* b, LiveList& l, size_t pos, const std::vector<N
     for (Node* x : nodes) live_list_add_names(b, l, x);
 }
 
-void live_list_erase(DomBridge* b, LiveList& l, uint32_t id, Node* n) {
-    auto it = std::find(l.ids.begin(), l.ids.end(), id);
-    if (it == l.ids.end()) return;
-    const size_t pos = static_cast<size_t>(it - l.ids.begin());
-    l.ids.erase(it);
-    std::memmove(l.arr->data + pos, l.arr->data + pos + 1, (l.ids.size() - pos) * sizeof(JSVal));
-    l.arr->len = static_cast<u32>(l.ids.size());
-    l.arr->data[l.arr->len] = JS_UNDEF;
-    if (l.named() && !l.names.empty() && is_real_element(n))
-        for (const char* attr : {"id", "name"}) live_list_drop_name(b, l, id, std::string(n->attr(attr)));
+// `gone` is in tree order, so what belongs to one subtree is one run of the list
+void live_list_erase(DomBridge* b, LiveList& l, const std::vector<Node*>& gone) {
+    for (size_t i = 0; i < gone.size();) {
+        const auto it = std::find(l.ids.begin(), l.ids.end(), gone[i]->id);
+        if (it == l.ids.end()) {
+            ++i;
+            continue;
+        }
+        const size_t pos = static_cast<size_t>(it - l.ids.begin()), old = l.ids.size();
+        size_t n = 1;
+        while (i + n < gone.size() && pos + n < old && l.ids[pos + n] == gone[i + n]->id) ++n;
+        l.ids.erase(it, it + static_cast<ptrdiff_t>(n));
+        std::memmove(l.arr->data + pos, l.arr->data + pos + n, (old - pos - n) * sizeof(JSVal));
+        l.arr->len = static_cast<u32>(old - n);
+        std::fill_n(l.arr->data + old - n, n, JS_UNDEF);
+        for (const size_t end = i + n; i < end; ++i)
+            if (l.named() && !l.names.empty() && is_real_element(gone[i]))
+                for (const char* attr : {"id", "name"}) live_list_drop_name(b, l, gone[i]->id, std::string(gone[i]->attr(attr)));
+    }
 }
 
 // Calls fn(list) for the lists of root with a rooted array. A GC in fn may drop other lists from the registry.
@@ -2654,7 +2664,7 @@ void live_lists_removed(DomBridge* b, Node* parent, const std::vector<Node*>& no
             LiveList any_ns; // a removed node has lost the ancestors that declare its namespace
             any_ns.kind = l.kind, any_ns.arg = l.arg, any_ns.ns = "*";
             for (Node* n : nodes) live_list_collect(any_ns, n, gone);
-            for (Node* n : gone) live_list_erase(b, l, n->id, n);
+            live_list_erase(b, l, gone);
         });
     }
 }
@@ -2668,7 +2678,7 @@ void live_lists_attribute(DomBridge* b, Node* n, std::string_view name, const st
             const bool member = std::find(l.ids.begin(), l.ids.end(), n->id) != l.ids.end();
             if ((is_class && l.kind == LiveList::Kind::Class) || (is_name && l.kind == LiveList::Kind::Name)) {
                 const bool match = live_list_matches(l, n);
-                if (member && !match) live_list_erase(b, l, n->id, n);
+                if (member && !match) live_list_erase(b, l, {n});
                 if (!member && match) {
                     size_t pos = 0;
                     while (pos < l.ids.size() && node_precedes(find_node(b, l.ids[pos]), n)) ++pos;

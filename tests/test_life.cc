@@ -629,6 +629,26 @@ void test_deep_script_tree() {
     CHECK(p.eval("a = c = s = null; for (var i = 0; i < 200; ++i) document.body.innerHTML = '<p>x</p>'; 1") == "1");
 }
 
+// A live list of a script follows a deep tree that is removed and inserted again.
+void test_deep_live_list() {
+    constexpr size_t kDepth = 200000;
+    Page p("<body></body>");
+    if (!p.js.available()) return;
+    std::unique_ptr<Node> top = p.doc->create_element("div");
+    for (size_t i = 1; i < kDepth; ++i) {
+        auto up = p.doc->create_element("div");
+        up->append_child(std::move(top));
+        top = std::move(up);
+    }
+    p.doc->body()->append_child(std::move(top));
+    const std::string all = std::to_string(kDepth);
+    CHECK(p.eval("var r = document.body.firstChild, l = document.getElementsByTagName('div'); l.length") == all);
+    CHECK(p.eval("r.remove(); l.length + ',' + l[0]") == "0,undefined");
+    CHECK(p.eval("document.body.appendChild(r); l.length") == all);
+    CHECK(p.eval("l[0] === r && l[1] === r.firstChild && document.body.children.length") == "1");
+    CHECK(p.eval("var s = document.createElement('div'); document.body.appendChild(s); r.remove(); l.length === 1 && l[0] === s") == "true");
+}
+
 void test_deep_tree_in_browser() {
     const Url u = Url::parse("http://127.0.0.1:1/");
     Browser b(800, 600, true);
@@ -953,6 +973,7 @@ void run_life_tests() {
     test_frame_event_handlers();
     test_cross_site_frame_event_handlers();
     test_deep_script_tree();
+    test_deep_live_list();
     test_deep_tree_in_browser();
     test_deep_layout();
     test_deep_frame_reads();
