@@ -3904,6 +3904,7 @@ struct LayoutCtx {
         }
 
         box.content_box.h = nrows ? (row_y.back() + row_h.back() - content_y) : 0.0f;
+        box.grid_tracks = std::make_unique<std::pair<std::vector<float>, std::vector<float>>>(col_w, row_h);
         last_grid_row_h = std::move(row_h);
     }
 

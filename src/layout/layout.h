@@ -79,6 +79,7 @@ struct LayoutBox {
     bool has_abs_children = false;
     bool inline_fragment = false; // of an inline element, on one line
     std::unique_ptr<std::vector<uint32_t>> hit_order;
+    std::unique_ptr<std::pair<std::vector<float>, std::vector<float>>> grid_tracks; // used columns and rows of a grid
     std::unique_ptr<std::unordered_map<const Node*, const LayoutBox*>> box_index;
 
     const Node* hit_test(float px, float py, float scroll_x = 0.0f, float scroll_y = 0.0f) const;

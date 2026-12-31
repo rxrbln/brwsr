@@ -2049,9 +2049,26 @@ void test_painted_texts() {
         {"letter-spacing:.1em|letterSpacing", "2px"},
         {"|letterSpacing", "normal"},
         {"font-family:\\\"My Font\\\",arial,sans-serif|fontFamily", "\"my font\", arial, sans-serif"},
+        {"outline:3px dotted #00f|outlineColor", "rgb(0, 0, 255)"},
+        {"outline:3px dotted #00f|outlineWidth", "3px"},
+        {"|outlineWidth", "0px"},
+        {"writing-mode:vertical-rl|writingMode", "vertical-rl"},
+        {"translate:calc(100% - 1px) 2px|translate", "calc(100% - 1px) 2px"},
+        {"translate:5px|translate", "5px"},
+        {"|translate", "none"},
+        {"rotate:90deg|rotate", "90deg"},
+        {"scale:.5 2|scale", "0.5 2"},
+        {"mix-blend-mode:plus-lighter|mixBlendMode", "plus-lighter"},
+        {"clear:both|clear", "both"},
+        {"aspect-ratio:16/8|aspectRatio", "2 / 1"},
+        {"column-count:3|columnCount", "3"},
+        {"color:red;fill:currentColor|fill", "rgb(255, 0, 0)"},
+        {"display:grid;grid-template-columns:repeat(2,1fr) 20px;column-gap:10px|gridTemplateColumns", "30px 30px 20px"},
+        {"display:grid;height:auto;grid-template-rows:35px|gridTemplateRows", "35px"},
+        {"|gridTemplateColumns", "none"},
     };
     Browser b(400, 300, true);
-    b.load_html("<!doctype html><style>div{font:20px serif;width:100px;height:40px}</style><div id=d>x</div>", Url::parse("https://a.test/x/y"));
+    b.load_html("<!doctype html><style>div{font:20px serif;width:100px;height:40px}</style><div id=d><i>x</i></div>", Url::parse("https://a.test/x/y"));
     for (const auto& [test, want] : cases) {
         const std::string_view t = test;
         const size_t bar = t.find('|');

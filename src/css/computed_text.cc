@@ -161,6 +161,50 @@ std::string clip_path(const ClipPath& c, float font) {
     return "none";
 }
 
+const char* style_name(BorderStyle s) {
+    static constexpr const char* kNames[] = {"solid", "dashed", "dotted", "none"};
+    return kNames[static_cast<size_t>(s)];
+}
+
+// Values that are one keyword, a number or a length of the style
+std::string plain_text(const ComputedStyle& st, std::string_view prop) {
+    const float font = st.font_size;
+    if (prop == "outline-style") return style_name(st.outline_style);
+    if (prop == "outline-width") return px(st.outline_style == BorderStyle::None ? 0.0f : st.outline_width);
+    if (prop == "outline-color") return css_color_text(st.outline_color.transparent() ? st.color : st.outline_color);
+    if (prop == "outline-offset") return px(st.outline_offset);
+    if (prop == "text-overflow") return st.text_ellipsis ? "ellipsis" : "clip";
+    if (prop == "writing-mode") {
+        static constexpr const char* kNames[] = {"horizontal-tb", "vertical-rl", "vertical-lr"};
+        return kNames[static_cast<size_t>(st.writing_mode)];
+    }
+    if (prop == "translate") {
+        if (st.own_translate.empty()) return "none";
+        const std::string y = length(st.own_translate[0].ty, font);
+        return length(st.own_translate[0].tx, font) + (y == "0px" ? "" : " " + y);
+    }
+    if (prop == "rotate") return st.own_rotate.empty() ? "none" : number(st.own_rotate[0].v[0] * 57.29577951308232f) + "deg";
+    if (prop == "scale") {
+        if (st.own_scale.empty()) return "none";
+        const float x = st.own_scale[0].v[0], y = st.own_scale[0].v[1];
+        return number(x) + (x == y ? "" : " " + number(y));
+    }
+    if (prop == "mix-blend-mode") {
+        static constexpr const char* kNames[] = {"normal", "multiply", "screen", "overlay", "darken", "lighten", "color-dodge", "color-burn", "hard-light",
+                                                 "soft-light", "difference", "exclusion", "hue", "saturation", "color", "luminosity", "plus-lighter"};
+        return kNames[static_cast<size_t>(st.mix_blend_mode)];
+    }
+    if (prop == "clear") {
+        static constexpr const char* kNames[] = {"none", "left", "right", "both"};
+        return kNames[static_cast<size_t>(st.clear_mode)];
+    }
+    if (prop == "aspect-ratio") return st.aspect_ratio > 0.0f ? number(st.aspect_ratio) + " / 1" : "auto";
+    if (prop == "table-layout") return st.table_layout_fixed ? "fixed" : "auto";
+    if (prop == "column-count") return st.column_count > 0 ? number(static_cast<float>(st.column_count)) : "auto";
+    if (prop == "fill") return st.svg_fill_current ? css_color_text(st.color) : st.svg_fill.transparent() ? "none" : css_color_text(st.svg_fill);
+    return {};
+}
+
 } // namespace
 
 std::string css_color_text(Color c) {
@@ -195,7 +239,10 @@ bool painted_property_text(const ComputedStyle& st, std::string_view prop, float
         const char* generic = st.font_family == FontFamily::Serif ? "serif" : st.font_family == FontFamily::Mono ? "monospace" : "sans-serif";
         out = !st.font_families ? generic : list(st.font_families->names, ", ", [](const std::string& n) { return n.find(' ') == std::string::npos ? n : quoted(n); });
         if (st.font_families && st.font_families->generic) out += std::string(", ") + generic;
-    } else return false;
+    } else {
+        out = plain_text(st, prop);
+        return !out.empty();
+    }
     if (out.empty()) out = "none";
     return true;
 }

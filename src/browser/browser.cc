@@ -1765,7 +1765,8 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
         // Disconnected elements have no rendered box or document style; never trigger a full restyle for them.
         if (!n->connected) return false;
         // The used width and height come from the layout box
-        if (prop == "width" || prop == "height") flush_layout();
+        const bool tracks = prop == "grid-template-columns" || prop == "grid-template-rows";
+        if (prop == "width" || prop == "height" || tracks) flush_layout();
         if (_doc->needs_style_recompute() || _styles.empty()) {
             recompute_styles();
             _doc->dirty_paint = true;
@@ -1910,6 +1911,13 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
         const Rect whole = box ? box->border_box : Rect{};
         auto absolute = [&](std::string_view url) { return ascii_ieq(url.substr(0, 5), "data:") ? std::string(url) : Url::resolve(this->base_url(), url).str(); };
         if (painted_property_text(st, prop, whole.w, whole.h, absolute, out)) return true;
+        if (tracks && box && box->grid_tracks) {
+            const std::vector<float>& sizes = prop == "grid-template-columns" ? box->grid_tracks->first : box->grid_tracks->second;
+            for (const float size : sizes) out += (out.empty() ? "" : " ") + fmt_px(size);
+            if (out.empty()) out = "none";
+            return true;
+        }
+        if (tracks && (prop == "grid-template-columns" ? st.grid_cols : st.grid_rows).empty()) { out = "none"; return true; }
         if (prop == "line-height") { out = st.line_height < 0.0f ? "normal" : fmt_px(st.font_size * st.line_height); return true; }
         if (prop == "overflow") {
             const char* ox = overflow_str(st.overflow_x);
