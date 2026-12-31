@@ -5,7 +5,8 @@
 // A document shares the runtime of the one that embeds it if both have the same origin. Every other document gets a
 // runtime of its own, so that no object of one is within reach of the other. Deviation from HTML: documents of one
 // origin with a document of another origin between them, or below different parents, cannot access each other
-// synchronously either. join() with any other document would put them into one runtime.
+// synchronously either. join() with any other document would put them into one runtime. A runtime ends with the
+// document it was made for, and is not started before that one has scripts.
 
 #pragma once
 
@@ -37,15 +38,16 @@ public:
     }
 
     // Documents enter once; document.open() keeps the document and its runtime
-    Realm add(uint32_t document, Ref runtime) {
-        _runtimes.emplace(++_last, Entry{std::move(runtime), 1});
+    Realm add(uint32_t document, Ref runtime = nullptr) {
+        _runtimes.emplace(++_last, Entry{std::move(runtime), document});
         _documents[document] = _last;
         return _last;
     }
     void join(uint32_t document, uint32_t with) {
-        const Realm realm = realm_of(with);
-        if (realm == kNone || !_documents.emplace(document, realm).second) return;
-        ++_runtimes.at(realm).documents;
+        if (const Realm realm = realm_of(with); realm != kNone) _documents.emplace(document, realm);
+    }
+    void start(Realm realm, Ref runtime) {
+        if (const auto it = _runtimes.find(realm); it != _runtimes.end() && !it->second.runtime) it->second.runtime = std::move(runtime);
     }
     // The document is gone. Returns its runtime if that has to end now; the page's lasts until the next page.
     Ref leave(uint32_t document) {
@@ -53,7 +55,8 @@ public:
         if (it == _documents.end()) return nullptr;
         const auto r = _runtimes.find(it->second);
         _documents.erase(it);
-        if (--r->second.documents || r->first == _page) return nullptr;
+        if (r->second.document != document || r->first == _page) return nullptr;
+        std::erase_if(_documents, [&](const auto& kv) { return kv.second == r->first; });
         Ref ended = std::move(r->second.runtime);
         _runtimes.erase(r);
         return ended;
@@ -72,7 +75,8 @@ public:
 
     // For what runs no scripts: those can open and end runtimes
     template <typename F> void each(F&& fn) const {
-        for (const auto& kv : _runtimes) fn(*kv.second.runtime);
+        for (const auto& kv : _runtimes)
+            if (kv.second.runtime) fn(*kv.second.runtime);
     }
     // The page's first
     std::vector<Ref> all() const {
@@ -81,7 +85,7 @@ public:
         if (Ref p = page()) out.push_back(std::move(p));
         const auto add = [&](auto it, auto end) {
             for (; it != end; ++it)
-                if (it->first != _page) out.push_back(it->second.runtime);
+                if (it->first != _page && it->second.runtime) out.push_back(it->second.runtime);
         };
         const auto split = _runtimes.upper_bound(_turn);
         add(split, _runtimes.end());
@@ -91,7 +95,10 @@ public:
     // The same, and at the next call the next frame is the first one behind the page
     std::vector<Ref> next_turn() {
         std::vector<Ref> out = all();
-        const auto frame = [&](auto it) { return it != _runtimes.end() && it->first == _page ? std::next(it) : it; };
+        const auto frame = [&](auto it) {
+            while (it != _runtimes.end() && (it->first == _page || !it->second.runtime)) ++it;
+            return it;
+        };
         auto it = frame(_runtimes.upper_bound(_turn));
         if (it == _runtimes.end()) it = frame(_runtimes.begin());
         _turn = it == _runtimes.end() ? kNone : it->first;
@@ -100,8 +107,8 @@ public:
 
 private:
     struct Entry {
-        Ref runtime;
-        size_t documents = 0;
+        Ref runtime;           // null until it is started
+        uint32_t document = 0; // the one it was made for
     };
 
     Realm _page = kNone, _last = kNone;

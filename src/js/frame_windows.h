@@ -1,0 +1,345 @@
+// What documents in different JavaScript runtimes know of each other: windows by number, messages, ports, channels
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+//
+// Included by js_engine.cc only, inside its unnamed namespace. The number of a window is the node id of its iframe
+// element, 0 is the page. No runtime ever calls into another one: all that crosses is a message in the queue of the
+// receiver (realm_hub.h). frame_windows.js.h has the script half.
+
+// The frame of a window; null for the page and when the element is gone
+Node* window_element(const EngineState& e, uint32_t window) {
+    const auto it = e.windows.find(window);
+    return it == e.windows.end() ? nullptr : it->second.element.get();
+}
+
+uint32_t enter_window(EngineState& e, Node* frame) {
+    e.windows[frame->id].element = frame;
+    return frame->id;
+}
+
+// The window that shows the document; false if none does
+bool window_of_document(const EngineState& e, const Document* doc, uint32_t& window) {
+    if (!doc || !doc->root || !e.page) return false;
+    if (doc == e.page->doc) {
+        window = 0;
+        return true;
+    }
+    const auto it = e.window_of.find(static_cast<uint32_t>(doc->root->id));
+    if (it == e.window_of.end()) return false;
+    const Node* frame = window_element(e, it->second);
+    window = it->second;
+    return frame && frame->iframe_doc.get() == doc;
+}
+
+// False if the element or a frame around it was removed or has another document now
+bool window_parent(const EngineState& e, uint32_t window, uint32_t& parent) {
+    const Node* frame = window_element(e, window);
+    return frame && frame->connected && window_of_document(e, static_cast<const Document*>(frame->owner_doc), parent);
+}
+
+bool window_open(const EngineState& e, uint32_t window) {
+    while (window)
+        if (!window_parent(e, window, window)) return false;
+    return e.page != nullptr;
+}
+
+// Null if the window is closed or shows nothing yet
+Document* window_document(const EngineState& e, uint32_t window) {
+    if (!window_open(e, window)) return nullptr;
+    Document* doc = window ? window_element(e, window)->iframe_doc.get() : e.page->doc;
+    return doc && doc->root ? doc : nullptr;
+}
+
+// Frames in shadow trees are not among them
+std::vector<Node*> child_frames(const Document* doc) {
+    std::vector<Node*> out;
+    if (doc && doc->_has_iframes)
+        walk_nodes(doc->root.get(), false, [&](Node* n) {
+            if (n->is_element() && n->tag == "iframe") out.push_back(n);
+        }, false);
+    return out;
+}
+
+// Empty for documents without a known address
+std::string origin_of_document(const EngineState& e, const Document* doc) {
+    if (!doc || !doc->root || !e.page) return {};
+    const uint32_t root = static_cast<uint32_t>(doc->root->id);
+    const DomBridge* b = e.bridge_of(root);
+    if (!b) b = e.page;
+    return origin_key(b, doc == b->doc ? b->root_document : responsible_document_id(b, root));
+}
+
+void navigate_window(DomBridge* b, uint32_t window, const std::string& url, bool replace, bool reload) {
+    if (window == 0) {
+        if (b->navigate_handler && *b->navigate_handler) (*b->navigate_handler)(url, replace, reload);
+    } else if (Node* frame = window_element(*b->engine, window); frame && b->frame_navigate_handler && *b->frame_navigate_handler) {
+        (*b->frame_navigate_handler)(*frame, url, replace, reload);
+    }
+}
+
+uint32_t window_argument(const JSVal* a, u32 argc) {
+    return argc && isNum(a[0]) ? static_cast<uint32_t>(asNum(a[0])) : ~0u;
+}
+
+std::vector<uint32_t> port_list(JSRuntime* r, JSVal v) {
+    std::vector<uint32_t> out;
+    if (!isTag(v, TAG_ARR)) return out;
+    JSArray* list = asPtr<JSArray>(v);
+    out.reserve(list->len);
+    for (u32 i = 0; i < list->len; ++i)
+        if (const JSVal p = r->arrGetAt(list, i); isNum(p)) out.push_back(static_cast<uint32_t>(asNum(p)));
+    return out;
+}
+
+JSVal number_array(JSRuntime* r, const std::vector<uint32_t>& numbers) {
+    JSArray* list = r->newArray(0);
+    r->arrEnsure(list, static_cast<u32>(numbers.size()));
+    for (const uint32_t n : numbers) r->arrAppend(list, fromNum(n));
+    return fromPtr(TAG_ARR, list);
+}
+
+// A message that moves a port writes those which wait there in between
+std::string take_outgoing(DomBridge* b) {
+    if (b->outgoing.empty()) return {};
+    std::string bytes = std::move(b->outgoing.back());
+    b->outgoing.pop_back();
+    return bytes;
+}
+
+template <typename F> void each_with_origin(DomBridge* b, F&& fn) {
+    const std::string origin = origin_key(b, context_document_id(b->rt, b));
+    if (origin.empty() || origin.starts_with("null")) return;
+    b->engine->runtimes.each([&](RuntimeState& state) {
+        DomBridge& other = state.bridge;
+        if (&other != b && !other.detached && other.realm && origin_key(&other, other.root_document) == origin) fn(other, origin);
+    });
+}
+
+void init_frame_windows(DomBridge* b) {
+    JSRuntime* rt = b->rt;
+    const auto hook = [&](const char* name, JSVal (*fn)(JSRuntime*, JSVal, const JSVal*, u32)) { set_hook(b, rt, name, make_native_fn(rt, fn, name)); };
+    set_hook(b, rt, "__brwsr_window", fromNum(b->window));
+    const Node* own = window_element(*b->engine, b->window);
+    set_hook(b, rt, "__brwsr_window_name", fromPtr(TAG_STR, rt->newString(own ? own->attr("name") : "")));
+
+    // Of a window: its parent, the page for the page; undefined once it is closed
+    hook("__brwsr_window_parent", [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        const auto* br = get_bridge(r);
+        uint32_t w = window_argument(a, argc);
+        if (!br || !window_open(*br->engine, w)) return JS_UNDEF;
+        if (w) window_parent(*br->engine, w, w);
+        return fromNum(w);
+    });
+    hook("__brwsr_window_length", [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        const auto* br = get_bridge(r);
+        const Document* doc = br ? window_document(*br->engine, window_argument(a, argc)) : nullptr;
+        return fromNum(static_cast<double>(child_frames(doc).size()));
+    });
+    // (window, index or name): number of a child. Names only of children with the origin of the window.
+    hook("__brwsr_window_child", [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        auto* br = get_bridge(r);
+        const Document* doc = br && argc >= 2 ? window_document(*br->engine, window_argument(a, argc)) : nullptr;
+        if (!doc) return JS_UNDEF;
+        const std::vector<Node*> frames = child_frames(doc);
+        if (isNum(a[1])) {
+            const double i = asNum(a[1]);
+            return i >= 0 && i < static_cast<double>(frames.size()) ? fromNum(enter_window(*br->engine, frames[static_cast<size_t>(i)])) : JS_UNDEF;
+        }
+        if (!isTag(a[1], TAG_STR)) return JS_UNDEF;
+        const std::string name = r->toString(a[1]), origin = origin_of_document(*br->engine, doc);
+        if (name.empty() || origin.empty()) return JS_UNDEF;
+        for (Node* f : frames)
+            if (f->attr("name") == name)
+                return origin_of_document(*br->engine, f->iframe_doc.get()) == origin ? fromNum(enter_window(*br->engine, f)) : JS_UNDEF;
+        return JS_UNDEF;
+    });
+    // The iframe of a window that scripts of this runtime may reach, true for the window of the runtime itself
+    hook("__brwsr_window_here", [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        auto* br = get_bridge(r);
+        const uint32_t w = window_argument(a, argc);
+        if (!br || w == ~0u) return JS_UNDEF;
+        if (w == br->window) return JS_TRUE;
+        Node* frame = window_element(*br->engine, w);
+        return frame && frame->iframe_doc && in_runtime(br, static_cast<const Document*>(frame->owner_doc)) && in_runtime(br, frame->iframe_doc.get())
+                   ? wrap_node(br, frame) : JS_UNDEF;
+    });
+    // The window of an iframe element; undefined if its document belongs to this runtime
+    hook("__brwsr_window_beyond", [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        auto* br = get_bridge(r);
+        Node* frame = br && argc ? unwrap_node(r, a[0]) : nullptr;
+        if (!frame || get_or_create_iframe_doc_obj(br, r, frame) != JS_NULL) return JS_UNDEF; // makes the first document
+        return in_runtime(br, frame->iframe_doc.get()) ? JS_UNDEF : fromNum(enter_window(*br->engine, frame));
+    });
+    // (window, url, replace)
+    hook("__brwsr_window_navigate", [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        auto* br = get_bridge(r);
+        if (!br || br->detached || argc < 2) return JS_UNDEF;
+        const uint32_t w = window_argument(a, argc);
+        const std::string url = r->toString(a[1]);
+        const bool replace = argc > 2 && isTruthy(a[2]);
+        if (!window_open(*br->engine, w)) return JS_UNDEF;
+        navigate_window(br, w, url, replace, false);
+        return JS_UNDEF;
+    });
+
+    // (value, buffers): serializes the message that the next post takes, and detaches the buffers
+    hook("__brwsr_message_write", [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        auto* br = get_bridge(r);
+        if (!br || argc < 1) return JS_UNDEF;
+        JSVal roots[2] = {a[0], argc > 1 ? a[1] : JS_UNDEF};
+        GcFrame gf{r->gcTop, roots, 2};
+        r->gcTop = &gf;
+        check_transfer(r, roots[1]);
+        bool ok;
+        {
+            std::string bytes;
+            ok = clone_write(*r, roots[0], get_hook(br, r, "__brwsr_clone_out"), bytes);
+            if (ok) br->outgoing.push_back(std::move(bytes));
+        }
+        if (!ok) r->throwVal(r->thrownVal);
+        detach_transferred(r, roots[1]);
+        r->gcTop = gf.prev;
+        return JS_UNDEF;
+    });
+    // The value of the message being delivered, once
+    hook("__brwsr_message_read", [](JSRuntime* r, JSVal, const JSVal*, u32) -> JSVal {
+        auto* br = get_bridge(r);
+        if (!br) return JS_UNDEF;
+        JSVal v = JS_UNDEF;
+        bool ok;
+        {
+            const std::string bytes = std::move(br->incoming);
+            br->incoming.clear();
+            ok = clone_read(*r, bytes, get_hook(br, r, "__brwsr_clone_in"), v);
+        }
+        if (!ok) r->throwVal(r->thrownVal);
+        return v;
+    });
+    // (window, target origin, ports)
+    hook("__brwsr_message_to_window", [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        auto* br = get_bridge(r);
+        if (!br || argc < 3) return JS_UNDEF;
+        EngineState& e = *br->engine;
+        const uint32_t sender = context_document_id(r, br);
+        WindowMessage m{{take_outgoing(br), port_list(r, a[2])}, origin_key(br, sender), r->toString(a[1]), br->window, 0};
+        if (sender != br->root_document && isNum(r->alsContext))
+            if (const auto it = e.window_of.find(static_cast<uint32_t>(asNum(r->alsContext))); it != e.window_of.end()) m.source = it->second;
+        const Document* doc = window_document(e, window_argument(a, argc));
+        if (!e.hub.release(br->realm, m.message.ports)) return JS_UNDEF;
+        m.document = doc ? static_cast<uint32_t>(doc->root->id) : 0u;
+        const DomBridge* to = doc ? e.bridge_of(m.document) : nullptr;
+        e.hub.post(to ? to->realm : 0u, std::move(m));
+        return JS_UNDEF;
+    });
+    // Whether another runtime has documents of this origin
+    hook("__brwsr_origin_elsewhere", [](JSRuntime* r, JSVal, const JSVal*, u32) -> JSVal {
+        bool found = false;
+        if (auto* br = get_bridge(r)) each_with_origin(br, [&](DomBridge&, const std::string&) { found = true; });
+        return found ? JS_TRUE : JS_FALSE;
+    });
+    // (channel name): to all of those
+    hook("__brwsr_message_to_channel", [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        auto* br = get_bridge(r);
+        if (!br || argc < 1) return JS_UNDEF;
+        const std::string bytes = take_outgoing(br), name = r->toString(a[0]);
+        each_with_origin(br, [&](DomBridge& to, const std::string& origin) {
+            br->engine->hub.post(to.realm, {{bytes, {}}, origin, "*", 0, 0, name});
+        });
+        return JS_UNDEF;
+    });
+
+    // Both ends of a new channel between runtimes, for a port that moves away
+    hook("__brwsr_port_open", [](JSRuntime* r, JSVal, const JSVal*, u32) -> JSVal {
+        auto* br = get_bridge(r);
+        if (!br) return JS_UNDEF;
+        const auto [mine, moving] = br->engine->hub.open(br->realm, br->realm);
+        return number_array(r, {mine, moving});
+    });
+    hook("__brwsr_port_send", [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        auto* br = get_bridge(r);
+        if (br && argc >= 2) br->engine->hub.send(br->realm, window_argument(a, argc), {take_outgoing(br), port_list(r, a[1])});
+        return JS_UNDEF;
+    });
+    hook("__brwsr_port_start", [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        if (auto* br = get_bridge(r)) br->engine->hub.start(br->realm, window_argument(a, argc));
+        return JS_UNDEF;
+    });
+    hook("__brwsr_port_close", [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        if (auto* br = get_bridge(r)) br->engine->hub.close(br->realm, window_argument(a, argc));
+        return JS_UNDEF;
+    });
+}
+
+// Runs one task of the runtime: a hook of the prelude and the microtasks after it
+void run_message_task(DomBridge& b, const char* hook, JSVal* args, u32 argc) {
+    JSRuntime& rt = *b.rt;
+    const ScopedExecDeadline deadline(rt, 10000.0);
+    GcFrame gf{rt.gcTop, args, argc};
+    rt.gcTop = &gf;
+    run_guarded(rt, b, [&] {
+        const JSVal fn = get_hook(&b, &rt, hook);
+        if (isTag(fn, TAG_FUNC)) rt.call(fn, rt.globalThisVal, args, argc);
+        if (!b.detached) rt.drainMicrotasks();
+    });
+    rt.gcTop = gf.prev;
+}
+
+// The target may have changed since it was sent
+bool still_wanted(const EngineState& e, const WindowMessage& m, const Document*& doc) {
+    if (!m.channel.empty()) return true;
+    const auto it = e.window_of.find(m.document);
+    const bool page = e.page && e.page->doc && e.page->doc->root && e.page->doc->root->id == m.document;
+    doc = page ? e.page->doc : it == e.window_of.end() ? nullptr : window_document(e, it->second);
+    if (!doc || doc->root->id != m.document) return false;
+    return m.wanted == "*" || (!m.wanted.empty() && m.wanted == origin_of_document(e, doc));
+}
+
+// The messages that wait now; those sent meanwhile come with the next tick. Stops when the time is over.
+void deliver_messages(DomBridge& b, double end_ms) {
+    EngineState& e = *b.engine;
+    JSRuntime* rt = b.rt;
+    const uint32_t realm = b.realm;
+    if (std::exchange(b.resized, false)) {
+        JSVal args[2] = {fromNum(b.vw), fromNum(b.vh)};
+        run_message_task(b, "__brwsr_frame_resized", args, 2);
+    }
+    for (size_t n = e.hub.waiting(realm); n && !b.detached && vmNowMs() < end_ms; --n) {
+        WindowMessage m;
+        if (!e.hub.fetch(realm, m)) break;
+        const Document* doc = nullptr;
+        if (!still_wanted(e, m, doc)) {
+            e.hub.discard(std::move(m.message));
+            continue;
+        }
+        e.hub.claim(realm, m.message.ports);
+        b.incoming = std::move(m.message.bytes);
+        const std::string origin = m.origin.starts_with("null") ? "null" : m.origin;
+        JSVal args[4] = {JS_UNDEF, JS_UNDEF, JS_UNDEF, JS_UNDEF};
+        GcFrame gf{rt->gcTop, args, 4};
+        rt->gcTop = &gf;
+        args[0] = fromPtr(TAG_STR, rt->newString(origin));
+        if (!m.channel.empty()) {
+            args[1] = fromPtr(TAG_STR, rt->newString(m.channel));
+        } else {
+            uint32_t window = 0;
+            window_of_document(e, doc, window);
+            args[1] = fromNum(window);
+            args[2] = fromNum(m.source);
+            args[3] = number_array(rt, m.message.ports);
+        }
+        run_message_task(b, m.channel.empty() ? "__brwsr_window_message" : "__brwsr_channel_message", args, 4);
+        rt->gcTop = gf.prev;
+    }
+    for (const uint32_t port : e.hub.ready(realm)) {
+        RealmMessage m;
+        if (b.detached || vmNowMs() >= end_ms) break;
+        if (!e.hub.receive(realm, port, m)) continue;
+        b.incoming = std::move(m.bytes);
+        JSVal args[2] = {fromNum(port), JS_UNDEF};
+        GcFrame gf{rt->gcTop, args, 2};
+        rt->gcTop = &gf;
+        args[1] = number_array(rt, m.ports);
+        run_message_task(b, "__brwsr_port_message", args, 2);
+        rt->gcTop = gf.prev;
+    }
+}

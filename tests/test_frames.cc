@@ -693,13 +693,13 @@ void test_realm_hub() {
     const auto [a, b] = hub.open(1, 2);
     // Messages wait for start() and arrive in order, only at their owner
     CHECK(hub.send(1, a, {"one", {}}) && hub.send(1, a, {"two", {}}));
-    CHECK(!hub.receive(2, b, m) && !hub.has_ready());
+    CHECK(!hub.receive(2, b, m) && hub.idle());
     hub.start(1, b);
-    CHECK(!hub.has_ready());
+    CHECK(hub.idle());
     hub.start(2, b);
     CHECK(hub.ready(2) == std::vector<uint32_t>{b} && hub.ready(1).empty());
     CHECK(!hub.receive(1, b, m) && !hub.receive(3, b, m) && !hub.receive(0, b, m));
-    CHECK(hub.receive(2, b, m) && m.bytes == "one" && hub.receive(2, b, m) && m.bytes == "two" && !hub.receive(2, b, m) && !hub.has_ready());
+    CHECK(hub.receive(2, b, m) && m.bytes == "one" && hub.receive(2, b, m) && m.bytes == "two" && !hub.receive(2, b, m) && hub.idle());
     CHECK(!hub.send(2, a, {"stolen", {}}) && !hub.send(1, 99, {"none", {}}));
     // A port moves with its queue and waits for the new owner to start it
     const auto [c, d] = hub.open(1, 1);
@@ -729,7 +729,23 @@ void test_realm_hub() {
     CHECK(hub.owns(3, e) && hub.owns(1, a));
     hub.drop(1);
     hub.discard({"x", {e}});
-    CHECK(hub.size() == 0 && !hub.has_ready());
+    CHECK(hub.size() == 0 && hub.idle());
+    // Those for windows arrive in order and end with the runtime, like their ports
+    const auto [i, j] = hub.open(1, 1);
+    const auto [k, l] = hub.open(1, 1);
+    CHECK(hub.release(1, {j}) && hub.release(1, {l}));
+    hub.post(2, {{"first", {j}}, "https://a.test", "*", 5, 7});
+    hub.post(2, {{"second", {l}}, "null", "https://b.test", 6, 8});
+    brwsr::WindowMessage w;
+    CHECK(!hub.idle() && hub.waiting(2) == 2 && hub.waiting(1) == 0 && !hub.fetch(1, w));
+    CHECK(hub.fetch(2, w) && w.message.bytes == "first" && w.origin == "https://a.test" && w.source == 5 && w.document == 7 && hub.waiting(2) == 1);
+    hub.claim(2, w.message.ports);
+    CHECK(hub.owns(2, j));
+    hub.drop(2);
+    CHECK(hub.idle() && !hub.fetch(2, w) && hub.size() == 2 && hub.owns(1, i) && hub.owns(1, k));
+    hub.release(1, {k});
+    hub.post(0, {{"nowhere", {k}}, "", "", 0, 0});
+    CHECK(hub.size() == 1 && hub.idle());
 }
 
 void test_frame_router() {
@@ -753,10 +769,20 @@ void test_frame_router() {
     int sum = 0;
     r.each([&](int v) { sum += v; });
     CHECK(sum == 10);
-    // A runtime ends with its last document, that of the page with the page
-    CHECK(!r.leave(3) && *r.of(5) == 2);
-    const auto ended = r.leave(5);
-    CHECK(ended && *ended == 2 && ended.use_count() == 1 && !r.find(f) && !r.leave(5) && text(r.all()).size() == 3);
+    // A runtime that was not started has a number, and no turn
+    const auto h = r.add(8);
+    CHECK(h > g && r.realm_of(8) == h && !r.of(8) && r.all().size() == 4 && r.next_turn().size() == 4);
+    r.start(h, rt(5));
+    r.start(h, rt(6));
+    r.start(99, rt(7));
+    CHECK(*r.of(8) == 5 && r.all().size() == 5 && *r.leave(8) == 5);
+    r.add(8);
+    CHECK(!r.leave(8) && r.realm_of(8) == r.kNone);
+    // A runtime ends with the document it was made for, that of the page with the page
+    r.join(6, 3);
+    CHECK(!r.leave(6) && *r.of(5) == 2);
+    const auto ended = r.leave(3);
+    CHECK(ended && *ended == 2 && ended.use_count() == 1 && !r.find(f) && !r.of(5) && !r.leave(5) && text(r.all()).size() == 3);
     CHECK(!r.leave(2) && !r.leave(1) && r.page() == page);
     const auto next = r.open_page(1, rt(9));
     CHECK(next > g && page.use_count() == 1 && text(r.all()) == "9" && !r.of(4) && !r.find(p));
@@ -777,6 +803,165 @@ void test_runtime_address() {
     }
 }
 
+// A page in the browser whose frames are written into it
+struct Framed {
+    brwsr::Browser browser{800, 600, true};
+
+    static std::string box(const std::string& id, const std::string& attrs, const std::string& html) {
+        std::string quoted;
+        for (const char c : html) quoted += c == '&' ? "&amp;" : c == '"' ? "&quot;" : std::string(1, c);
+        return "<iframe id=" + id + " " + attrs + " srcdoc=\"" + quoted + "\"></iframe>";
+    }
+    explicit Framed(const std::string& body) {
+        browser.load_html("<!doctype html><html><body>" + body + "</body></html>", brwsr::Url::parse("http://127.0.0.1:1/page"));
+        settle();
+    }
+    void settle(int frames = 6) { for (int i = 0; i < frames; ++i) browser.tick_frame(true, 0.016f); }
+    std::string eval(const std::string& code) {
+        std::string res, err;
+        return browser.js_engine().eval(code, &res, &err) ? res : "error: " + err;
+    }
+    std::string in_frame(const char* id, const std::string& code) {
+        std::string err;
+        brwsr::Node* f = browser.document()->get_element_by_id(id);
+        if (!f || !browser.js_engine().eval_in_iframe(f, "document.documentElement.title = String((() => {" + code + "})())", "", &err)) return "error: " + err;
+        return std::string(f->iframe_doc->document_element()->attr("title"));
+    }
+    bool expect(const std::string& got, const std::string& want) {
+        if (got != want) std::fprintf(stderr, "  got:  %s\n  want: %s\n", got.c_str(), want.c_str());
+        return got == want;
+    }
+};
+
+// Throws the error of the caller and nothing else
+const char* const kTry = "const t = f => { try { return String(f()); } catch (e) { return e instanceof DOMException ? e.name : 'foreign ' + e; } };";
+
+// Nothing of the page is within reach of a sandboxed frame, and the other way round
+void test_frame_reach() {
+    // Visits every object that can be got from the window, by properties, accessors, prototypes and collections
+    const std::string walk = R"JS(
+        const seen = new Set(), list = [globalThis]; let found = 0;
+        const add = v => { if (v !== null && (typeof v === 'object' || typeof v === 'function') && !seen.has(v)) { seen.add(v); list.push(v); } else if (typeof v === 'string' && v.includes(MARK)) found++; };
+        while (list.length) {
+            const o = list.pop();
+            try { add(Object.getPrototypeOf(o)); } catch (_) {}
+            let keys = []; try { keys = Reflect.ownKeys(o); } catch (_) {}
+            for (const k of keys) {
+                try { const d = Object.getOwnPropertyDescriptor(o, k); if (d) { add(d.get); add(d.set); add(d.value); } } catch (_) {}
+                try { add(o[k]); } catch (_) {}
+            }
+            try { if (o instanceof Map) for (const [k, v] of o) { add(k); add(v); } if (o instanceof Set) for (const v of o) add(v); } catch (_) {}
+        }
+        return (seen.size > 500) + ' ' + (found > 0);
+    )JS";
+    const auto mark = [&](const char* text) { return "const MARK = ['" + std::string(text) + "', 'mark'].join('-');" + walk; };
+    Framed p("<script>var secret = {deep: ['page-mark']}; document.body.expando = secret; Array.prototype.kept = secret; class Hidden extends HTMLElement {} Hidden.at = secret; customElements.define('x-hidden', Hidden)</script>"
+             + Framed::box("x", "sandbox=allow-scripts", "<p id=inner></p><script>var own = {deep: ['frame-mark']}; document.body.expando = own; Object.prototype.kept = own;</script>"));
+    CHECK(p.expect(p.eval("(() => {" + mark("page") + "})()"), "true true"));
+    CHECK(p.expect(p.in_frame("x", mark("frame")), "true true"));
+    CHECK(p.expect(p.in_frame("x", mark("page")), "true false"));
+    CHECK(p.expect(p.eval("(() => {" + mark("frame") + "})()"), "true false"));
+    CHECK(p.browser.js_engine().runtimes_are_separate());
+    // What one side does to its built-in objects stays there
+    p.in_frame("x", "Array.prototype.map = () => 'changed'; JSON.stringify = () => 'changed'; Promise.prototype.then = null; Node.prototype.appendChild = null; HTMLElement.prototype.click = null");
+    CHECK(p.expect(p.eval("[[1].map(x => x + 1), JSON.stringify([1]), typeof Promise.prototype.then, typeof Node.prototype.appendChild, typeof HTMLElement.prototype.click, 'kept' in {}].join()"),
+                   "2,[1],function,function,function,false"));
+    CHECK(p.expect(p.in_frame("x", "return ['kept' in [], [].kept === own, typeof secret, document.getElementById('inner').localName, document.querySelector('iframe')].join()"), "true,true,undefined,p,"));
+}
+
+void test_frame_window_proxy() {
+    Framed p("<iframe name=plain id=plain></iframe>" + Framed::box("x", "name=boxed sandbox=allow-scripts", "<iframe name=kid></iframe><script>var secret = 1</script>") +
+             Framed::box("y", "name=other sandbox=allow-scripts", "<script>var second = 1</script>"));
+    const std::string members = std::string(kTry) + R"JS(
+        const keys = Reflect.ownKeys(w).map(String).join();
+        return [t(() => w.document), t(() => w.secret), t(() => 'secret' in w), t(() => w.secret = 1), t(() => delete w.secret), t(() => w.eval), t(() => w.Array),
+                t(() => Object.defineProperty(w, 'a', {value: 1})), t(() => w.location.href), t(() => w.location.reload), t(() => w.location.toString()),
+                t(() => w.then), t(() => w[Symbol.toStringTag]), t(() => w.closed), t(() => w.window === w && w.self === w && w.frames === w), t(() => w.opener),
+                t(() => Object.getPrototypeOf(w)), t(() => Object.isExtensible(w)), t(() => Reflect.preventExtensions(w)),
+                t(() => w.postMessage.constructor === Function && w.postMessage === w.postMessage && w.focus.constructor === Function), t(() => Reflect.ownKeys(w.location).map(String).join()),
+                keys].join(' | ');
+    )JS";
+    const std::string blocked = "SecurityError | SecurityError | SecurityError | SecurityError | SecurityError | SecurityError | SecurityError | SecurityError | SecurityError | SecurityError | SecurityError"
+                                " | undefined | undefined | false | true | null | null | true | false | true | href,replace,then,Symbol(Symbol.toStringTag),Symbol(Symbol.hasInstance),Symbol(Symbol.isConcatSpreadable) | ";
+    const std::string names = "window,self,location,close,closed,focus,blur,frames,length,top,opener,parent,postMessage,then,Symbol(Symbol.toStringTag),Symbol(Symbol.hasInstance),Symbol(Symbol.isConcatSpreadable)";
+    CHECK(p.expect(p.eval("(() => { const w = document.getElementById('x').contentWindow;" + members + "})()"), blocked + "0," + names));
+    CHECK(p.expect(p.in_frame("x", "const w = parent;" + members), blocked + "0,1,2," + names));
+    // Who is whose parent; frames of one page that do not know each other
+    CHECK(p.expect(p.eval("var w = x.contentWindow; [w === x.contentWindow, w === frames[1], w.parent === window, w.top === window, w.length, length, frames[3], x.contentDocument, frames[0] === plain.contentWindow].join()"),
+                   "true,true,true,true,1,3,,,true"));
+    CHECK(p.expect(p.in_frame("x", "return [parent === top, parent !== window, self === window, frameElement, length, frames[0].parent === window, parent[1] === window, parent[2] === parent.frames[2], parent[2].parent === parent, parent[3]].join()"),
+                   "true,true,true,,1,true,true,true,true,"));
+    CHECK(p.expect(p.in_frame("x", std::string(kTry) + "return [t(() => parent[2].second), t(() => parent.plain), t(() => parent.boxed), t(() => parent.nothing), t(() => parent[0].document)].join()"),
+                   "SecurityError,SecurityError,SecurityError,SecurityError,SecurityError"));
+    // The window outlives its frame, closed
+    CHECK(p.expect(p.eval("x.remove(); [w.closed, w.length, w.parent, w.top].join()"), "true,0,,"));
+}
+
+void test_frame_messages() {
+    Framed p("<script>var got = []; addEventListener('message', e => { got.push(e); });</script>" +
+             Framed::box("x", "sandbox=allow-scripts", R"HTML(<script>
+                var got = [];
+                addEventListener('message', e => {
+                    got.push(e);
+                    if (e.data.ask) e.source.postMessage({answer: e.data.ask + 1, same: e.source === parent, origin: e.origin, own: e.data instanceof Object, map: e.data.map instanceof Map && e.data.map.get('k')}, '*');
+                    for (const port of e.ports) port.onmessage = m => port.postMessage([m.data, m.ports.length]);
+                });
+                parent.postMessage('hello', '*');
+             </script>)HTML") +
+             Framed::box("y", "sandbox=allow-scripts", "<script>var got = 0; onmessage = () => got++;</script>"));
+    CHECK(p.expect(p.eval("got.map(e => [e.data, e.origin, e.source === x.contentWindow, e instanceof MessageEvent]).join('|')"), "hello,null,true,true"));
+    p.eval("got = []; x.contentWindow.postMessage({ask: 41, map: new Map([['k', 'v']])}, '*'); x.contentWindow.postMessage({ask: 1}, 'http://127.0.0.1:1'); x.contentWindow.postMessage({ask: 1}, '/'); x.contentWindow.postMessage({ask: 1}); 0");
+    p.settle();
+    CHECK(p.expect(p.eval("JSON.stringify(got.map(e => e.data))"), "[{\"answer\":42,\"same\":true,\"origin\":\"http://127.0.0.1:1\",\"own\":true,\"map\":\"v\"}]"));
+    CHECK(p.expect(p.in_frame("y", "return got"), "0"));
+    // The page is named by its origin, not by another one
+    p.eval("got = []; 0");
+    p.in_frame("x", "parent.postMessage(1, 'http://127.0.0.1:1/any'); parent.postMessage(2, 'http://127.0.0.1:2'); parent.postMessage(3, '/')");
+    p.settle();
+    CHECK(p.expect(p.eval("got.map(e => e.data).join()"), "1"));
+    // Values that cannot be copied, and bad targets, fail at the sender with its own errors
+    CHECK(p.expect(p.in_frame("x", std::string(kTry) + "return [t(() => parent.postMessage(() => 1, '*')), t(() => parent.postMessage(document.body, '*')), t(() => parent.postMessage(1, 'no origin')), t(() => parent.postMessage(new SharedArrayBuffer(4), '*'))].join()"),
+                   "DataCloneError,DataCloneError,SyntaxError,DataCloneError"));
+    CHECK(p.expect(p.eval("var b = new ArrayBuffer(8); x.contentWindow.postMessage({b}, '*', [b]); b.byteLength"), "0"));
+    // A channel between both, with messages from before, and a port in a message of a port
+    p.eval("got = []; var c = new MessageChannel(); c.port1.onmessage = e => got.push(e); c.port1.postMessage('early'); x.contentWindow.postMessage('port', '*', [c.port2]); c.port1.postMessage('late');"
+           "var d = new MessageChannel(); c.port1.postMessage('nested', [d.port1]); 0");
+    p.settle();
+    CHECK(p.expect(p.eval("JSON.stringify(got.map(e => e.data))"), "[[\"early\",0],[\"late\",0],[\"nested\",1]]"));
+    CHECK(p.browser.js_engine().runtimes_are_separate());
+    CHECK(p.expect(p.eval(std::string("(() => {") + kTry + "return [t(() => x.contentWindow.postMessage(1, '*', [c.port2])), t(() => d.port2.postMessage(1, [d.port2]))].join(); })()"), "DataCloneError,DataCloneError"));
+    // Messages to a frame that goes away reach nobody, also not its next document
+    p.eval("got = []; c.port1.postMessage('gone'); x.contentWindow.postMessage({ask: 5}, '*'); x.srcdoc = '<script>onmessage = () => parent.postMessage(`wrong`, `*`); parent.postMessage(`next`, `*`)<\\/script>'; 0");
+    p.settle(12);
+    CHECK(p.expect(p.eval("got.filter(e => e.data !== 'next' && !Array.isArray(e.data) && !e.data.answer).length + ' ' + got.some(e => e.data === 'next')"), "0 true"));
+}
+
+// Frames end in the middle of something, and one that never ends does not keep the others from running
+void test_frame_lifetime() {
+    const std::string busy = "<script>setInterval(() => parent.postMessage('tick', '*'), 1); const c = new MessageChannel(); parent.postMessage('port', '*', [c.port2]); c.port1.onmessage = () => {}; "
+                             "requestAnimationFrame(function f() { requestAnimationFrame(f); }); new Promise(() => {}); document.body.onclick = () => {};</script><p>x</p>";
+    for (const char* end : {"x.remove()", "x.srcdoc = '<p>next</p>'", "x.parentNode.innerHTML = ''", "x.remove(); document.body.append(x)", "x.contentWindow.postMessage(1, '*'); x.remove()"}) {
+        Framed p("<script>var n = 0, ports = []; onmessage = e => { n++; ports.push(...e.ports); };</script><div>" + Framed::box("x", "sandbox=allow-scripts", busy) + "</div>");
+        CHECK(p.expect(p.eval("[n > 1, ports.length].join()"), "true,1"));
+        p.eval("var x = document.getElementById('x'); " + std::string(end) + "; ports[0].postMessage('late'); 0");
+        p.settle();
+        if (std::string(end).find("append") != std::string::npos) continue; // loads again
+        p.eval("n = 0; ports[0].postMessage('later'); 0");
+        p.settle();
+        CHECK(p.expect(p.eval("n"), "0"));
+    }
+    // From inside a handler of the page, while the frame has the message
+    Framed p("<script>var n = 0; onmessage = e => { n++; if (n === 3) document.getElementById('x').remove(); };</script>" + Framed::box("x", "sandbox=allow-scripts", busy) +
+             Framed::box("y", "sandbox=allow-scripts", "<script>var n = 0; setInterval(() => n++, 5)</script>"));
+    p.settle();
+    CHECK(p.expect(p.eval("n > 2 && !document.getElementById('x')"), "true"));
+    CHECK(p.in_frame("y", "return n > 2") == "true");
+    Framed q("<script>var n = 0; onmessage = () => n++;</script>" + Framed::box("x", "sandbox=allow-scripts", "<script>setTimeout(() => { const end = Date.now() + 300; while (Date.now() < end); parent.postMessage('done', '*') }, 1)</script>") +
+             Framed::box("y", "sandbox=allow-scripts", "<script>setTimeout(() => parent.postMessage('other', '*'), 1)</script>"));
+    q.settle(12);
+    CHECK(q.expect(q.eval("n"), "2"));
+}
+
 } // namespace
 
 void run_frame_tests() {
@@ -795,4 +980,8 @@ void run_frame_tests() {
     test_clone_values();
     test_clone_robustness();
     test_runtime_address();
+    test_frame_reach();
+    test_frame_window_proxy();
+    test_frame_messages();
+    test_frame_lifetime();
 }

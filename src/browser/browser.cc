@@ -794,6 +794,21 @@ bool Browser::script_may_navigate_page() const {
     return false;
 }
 
+// HTML "allowed by sandboxing to navigate"
+bool Browser::script_may_navigate_frame(uint32_t document_id, const Node& frame) const {
+    const Node* own = nullptr;
+    for (const auto& kv : _iframes) {
+        const Node* n = _doc->find_by_node_id(kv.first);
+        if (n && n->iframe_doc && n->iframe_doc->root && n->iframe_doc->root->id == document_id) own = n;
+    }
+    if (!own) return document_id == 0;
+    for (const Node* n = &frame; n; n = containing_frame(static_cast<const Document*>(n->owner_doc)))
+        if (n == own) return true;
+    for (const Node* n = own; n; n = containing_frame(static_cast<const Document*>(n->owner_doc)))
+        if (n == &frame) return true;
+    return !loaded_sandbox(*own).active;
+}
+
 Url Browser::document_base(const Node& n) const {
     const Document* doc = static_cast<const Document*>(n.owner_doc);
     if (!doc || doc == _doc.get()) {
@@ -1420,6 +1435,17 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
         }
         document_url_changed(url, replace, fragment, state_key);
         return true;
+    });
+    _js.set_frame_handlers([this](Node& frame, std::string_view url, bool, bool reload) {
+        const uint32_t client = _js.active_document_id();
+        if (!script_may_navigate_frame(client, frame)) return log_console("[security] Blocked navigation of a frame by another one");
+        PendingNavigation nav;
+        nav.kind = PendingNavigation::Kind::Get;
+        nav.url = Url::parse(url);
+        nav.fragment = !reload && !nav.url.fragment.empty();
+        if (nav.url.valid && !is_javascript_url(url)) navigate_frame(frame, nav, client);
+    }, [this](Node& frame, std::string_view url) {
+        if (auto it = _iframes.find(frame.id); it != _iframes.end()) it->second.url = Url::parse(url);
     });
     _js.set_link_handler([this](Node* link) { follow_link(link, true); });
     _js.set_frame_fragment_handler([this](Node& frame, const std::string& fragment) { show_in_frame(frame, fragment); });
@@ -5708,6 +5734,7 @@ void Browser::flush_iframe_layout_if_dirty(Node* target_node) {
         if (size_changed) {
             st.width = iw;
             st.height = ih;
+            _js.frame_resized(*iframe_node, iw, ih);
             st.sheets_synced = false;
             target_doc->dirty_style = true;
             target_doc->dirty_layout = true;
@@ -5969,7 +5996,8 @@ void Browser::load_iframes(bool allow_remote) {
             n->iframe_doc->dirty_layout = false;
         }
         const Url iframe_doc_url = saved.url;
-        _js.eval_in_iframe(n, "if (document) document.readyState = 'interactive';", iframe_doc_url.str());
+        _js.frame_loaded(n, iframe_doc_url.str(), saved.width, saved.height);
+        _js.set_ready_state(n, "interactive", iframe_doc_url.str());
 
         // Execute inline, external, and dynamically-inserted <script> tags inside this iframe's
         // Window/Document realm (bounded rounds + per-iframe budget).
@@ -5985,8 +6013,8 @@ void Browser::load_iframes(bool allow_remote) {
         run_iframe_scripts(iframe_nid, script_deadline, allow_remote_iframes || !item.need_fetch);
         cur_n = _doc ? _doc->find_by_node_id(iframe_nid) : nullptr;
         if (!cur_n) continue;
-        const auto shown = _iframes.find(iframe_nid); // scripts may have changed the fragment
-        _js.eval_in_iframe(cur_n, "if (document) document.readyState = 'complete';", (shown == _iframes.end() ? iframe_doc_url : shown->second.url).str());
+        const auto shown = _iframes.find(iframe_nid); // scripts may have changed the address
+        _js.set_ready_state(cur_n, "complete", (shown == _iframes.end() ? iframe_doc_url : shown->second.url).str());
         cur_n = _doc ? _doc->find_by_node_id(iframe_nid) : nullptr;
         if (!cur_n) continue;
         _js.dispatch_iframe_window_event(cur_n, "load");
@@ -6010,8 +6038,8 @@ void Browser::render_dirty_iframes() {
     if (!_doc || !_doc->root || _iframes.empty()) return;
     for (auto it = _iframes.begin(); it != _iframes.end();) {
         Node* n = _doc->find_by_node_id(it->first);
-        if (!n || !n->is_element() || n->tag != "iframe" || !n->iframe_doc || !n->iframe_doc->root) {
-            it = _iframes.erase(it);
+        if (!n || !n->is_element() || n->tag != "iframe" || !n->connected || !n->iframe_doc || !n->iframe_doc->root) {
+            it = _iframes.erase(it); // one that was removed loads again when it is inserted
             continue;
         }
         it->second.doc_keepalive = n->iframe_doc;
@@ -6028,6 +6056,7 @@ void Browser::render_dirty_iframes() {
         if (size_changed) {
             it->second.width = iw;
             it->second.height = ih;
+            _js.frame_resized(*n, iw, ih);
             it->second.sheets_synced = false;
         }
         if (sdoc->stylesheets_dirty || !it->second.sheets_synced) {

@@ -19,6 +19,16 @@ struct RealmMessage {
     std::vector<uint32_t> ports;
 };
 
+// postMessage() to a window or a BroadcastChannel of another runtime
+struct WindowMessage {
+    RealmMessage message;
+    std::string origin;    // of the sender
+    std::string wanted;    // the target origin, "*" for any
+    uint32_t source = 0;   // window of the sender
+    uint32_t document = 0; // the one shown when it was sent; the next one never gets the message
+    std::string channel{}; // the name of a BroadcastChannel instead of a window
+};
+
 // Two ends for every channel between runtimes. An end belongs to one runtime, or to none while a message carries it.
 // Channels within one runtime are not in here.
 class RealmHub {
@@ -93,6 +103,20 @@ public:
         if (owns(realm, port)) close_all({port});
     }
 
+    // The ports of the message were released before
+    void post(Realm to, WindowMessage msg) {
+        if (to == 0) discard(std::move(msg.message));
+        else _mail[to].push_back(std::move(msg));
+    }
+    bool fetch(Realm realm, WindowMessage& out) {
+        const auto it = _mail.find(realm);
+        if (it == _mail.end()) return false;
+        out = std::move(it->second.front());
+        it->second.pop_front();
+        if (it->second.empty()) _mail.erase(it);
+        return true;
+    }
+
     // A message is thrown away, with everything it carries
     void discard(RealmMessage msg) { close_all(std::move(msg.ports)); }
 
@@ -101,6 +125,10 @@ public:
         std::vector<uint32_t> ports;
         for (const auto& kv : _ends)
             if (realm != 0 && kv.second.realm == realm) ports.push_back(kv.first);
+        if (const auto it = _mail.find(realm); it != _mail.end()) {
+            for (const WindowMessage& m : it->second) ports.insert(ports.end(), m.message.ports.begin(), m.message.ports.end());
+            _mail.erase(it);
+        }
         close_all(std::move(ports));
         _ready.erase(realm);
     }
@@ -110,7 +138,11 @@ public:
         const auto it = _ready.find(realm);
         return it == _ready.end() ? std::vector<uint32_t>() : std::vector<uint32_t>(it->second.begin(), it->second.end());
     }
-    bool has_ready() const { return !_ready.empty(); }
+    size_t waiting(Realm realm) const {
+        const auto it = _mail.find(realm);
+        return it == _mail.end() ? 0 : it->second.size();
+    }
+    bool idle() const { return _ready.empty() && _mail.empty(); }
     size_t size() const { return _ends.size(); }
 
 private:
@@ -123,6 +155,7 @@ private:
 
     std::unordered_map<uint32_t, End> _ends;
     std::unordered_map<Realm, std::deque<uint32_t>> _ready;
+    std::unordered_map<Realm, std::deque<WindowMessage>> _mail;
     uint32_t _next = 1;
 
     uint32_t add(Realm realm) {

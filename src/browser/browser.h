@@ -627,6 +627,7 @@ private:
     Node* containing_frame(const Document* doc) const;
     bool frame_allows(const Node* frame, std::string_view token) const; // its sandbox and those around it
     bool may_navigate_top(const Node* frame) const;
+    bool script_may_navigate_frame(uint32_t document_id, const Node& frame) const;
     bool script_may_navigate_page() const; // the script that runs now
     Url document_base(const Node& n) const;
     Navigable choose_navigable(const Node& from, std::string_view target, Node*& frame) const;

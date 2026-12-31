@@ -1,0 +1,210 @@
+// The prelude's half of frame_windows.h: window proxies of other runtimes, and what arrives from there
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+// Part of kWebApiPrelude in js_engine.cc
+
+R"JS(
+  // --- Windows in other JavaScript runtimes, by number (HTML 7.2.1.3 and 7.2.3) ---
+  const _ownWindow = _H.__brwsr_window;
+  const _windowParent = _H.__brwsr_window_parent, _windowChild = _H.__brwsr_window_child, _windowLength = _H.__brwsr_window_length;
+  const _windowHere = _H.__brwsr_window_here, _windowBeyond = _H.__brwsr_window_beyond, _windowNavigate = _H.__brwsr_window_navigate;
+  const _farWindows = new Map(); // by number
+  const _farBlank = new Set(['then', Symbol.toStringTag, Symbol.hasInstance, Symbol.isConcatSpreadable]);
+  function _farError(what) {
+    const own = _originKey();
+    throw new G.DOMException('Failed to ' + what + ': Blocked a frame with origin "' +
+      (own && !own.startsWith('null') ? own : 'null') + '" from accessing a cross-origin frame.', 'SecurityError');
+  }
+  // members: descriptors by name. extra(prop) gives further ones, extraKeys() their names.
+  function _farObject(members, extra, extraKeys) {
+    const names = Reflect.ownKeys(members), call = Reflect.apply;
+    const find = (prop) => {
+      const more = extra && extra(prop);
+      if (more) return more;
+      if (Object.hasOwn(members, prop)) return { ...members[prop], enumerable: false, configurable: true };
+      if (_farBlank.has(prop)) return { value: undefined, writable: false, enumerable: false, configurable: true };
+      _farError("read a named property '" + String(prop) + "' from 'Window'");
+    };
+    const proxy = new Proxy(Object.create(null), {
+      getPrototypeOf() { return null; },
+      setPrototypeOf(_t, proto) { return proto === null; },
+      isExtensible() { return true; },
+      preventExtensions() { return false; },
+      getOwnPropertyDescriptor(_t, prop) { return find(prop); },
+      has(_t, prop) { return !!find(prop); },
+      get(_t, prop) {
+        const d = find(prop);
+        if ('value' in d) return d.value;
+        if (!d.get) _farError("read a named property '" + String(prop) + "' from 'Window'");
+        return call(d.get, proxy, []);
+      },
+      set(_t, prop, value) {
+        const d = !(extra && extra(prop)) && Object.hasOwn(members, prop) ? members[prop] : null;
+        if (!d || !d.set) _farError("set a named property '" + String(prop) + "' on 'Window'");
+        call(d.set, proxy, [value]);
+        return true;
+      },
+      deleteProperty(_t, prop) { _farError("delete the property '" + String(prop) + "' from 'Window'"); },
+      defineProperty(_t, prop) { _farError("define the property '" + String(prop) + "' on 'Window'"); },
+      ownKeys() { return [...(extraKeys ? extraKeys() : []), ...names, ..._farBlank]; }
+    });
+    return proxy;
+  }
+  function _navigateWindow(w, url, replace) {
+    let next;
+    try { next = new G.URL(String(url), (G.document && G.document.baseURI) || _loc.href); }
+    catch (_) { throw new G.DOMException("Failed to navigate: '" + url + "' is not a valid URL.", 'SyntaxError'); }
+    if (next.protocol !== 'javascript:') _windowNavigate(w, next.href, !!replace);
+  }
+  function _farWindow(w) {
+    let win = _farWindows.get(w);
+    if (win) return win;
+    const place = _farObject({
+      href: { get: undefined, set(url) { _navigateWindow(w, url, false); } },
+      replace: { value: function replace(url) { _navigateWindow(w, url, true); }, writable: false }
+    });
+    const self = { get() { return win; }, set: undefined };
+    const method = (value) => ({ value, writable: false });
+    win = _farObject({
+      window: self,
+      self: self,
+      location: { get() { return place; }, set(url) { _navigateWindow(w, url, false); } },
+      close: method(function close() {}), // only closes windows that a script opened
+      closed: { get() { return _windowParent(w) === undefined; }, set: undefined },
+      focus: method(function focus() {}),
+      blur: method(function blur() {}),
+      frames: self,
+      length: { get() { return _windowLength(w); }, set: undefined },
+      top: { get() { return _windowParent(w) === undefined ? null : _windowOf(0); }, set: undefined },
+      opener: { get() { return null; }, set: undefined },
+      parent: { get() { return _windowOf(_windowParent(w)); }, set: undefined },
+      postMessage: method(function postMessage(message, targetOrigin, transfer) { _postFar(w, message, targetOrigin, transfer); })
+    }, (prop) => {
+      if (typeof prop !== 'string') return null;
+      const index = /^(0|[1-9]\d*)$/.test(prop);
+      const child = _windowChild(w, index ? +prop : prop);
+      return child === undefined ? null : { value: _windowOf(child), writable: false, enumerable: index, configurable: true };
+    }, () => Array.from({ length: _windowLength(w) }, (_, i) => String(i)));
+    _farWindows.set(w, win);
+    return win;
+  }
+  // As the scripts of this runtime see it: the window itself, or a proxy if it belongs to another one
+  function _windowOf(w) {
+    if (w === undefined) return null;
+    const here = _windowHere(w);
+    if (here === true) return G;
+    return here ? _H.__brwsr_iframe_window(here) : _farWindow(w);
+  }
+  if (_ownWindow) { // the document of a frame; its place among the windows never changes
+    G.parent = _windowOf(_windowParent(_ownWindow));
+    G.top = _windowOf(0);
+    G.name = _H.__brwsr_window_name;
+  }
+
+  // From the browser; y below 0: no change
+  _H.__brwsr_frame_event = function(type, oldURL, newURL, y) {
+    if (newURL) _loc = parseUrlParts(newURL);
+    if (y >= 0) G.scrollY = G.pageYOffset = y;
+    _fireWindow(newURL ? new G.HashChangeEvent(type, { oldURL, newURL }) : new G.Event(type));
+  };
+
+  _H.__brwsr_frame_resized = function(w, h) {
+    G.innerWidth = G.outerWidth = w;
+    G.innerHeight = G.outerHeight = h;
+    G.visualViewport.width = w;
+    G.visualViewport.height = h;
+    _fireWindow(new G.Event('resize'));
+  };
+
+  // --- Messages between runtimes ---
+  function _wantedOrigin(target) {
+    if (target === '*') return target;
+    if (target === '/') return _originKey();
+    const origin = _urlOrigin(target);
+    if (origin === undefined)
+      throw new G.DOMException("Failed to execute 'postMessage' on 'Window': Invalid target origin '" + target + "' in a call to 'postMessage'.", 'SyntaxError');
+    return origin;
+  }
+  // Leaves the value with the engine, for the next message; returns the numbers of the ports that go with it
+  function _writeMessage(value, transfer) {
+    const { ports, buffers, others } = _sortTransfer(transfer), prev = _transferring;
+    _transferring = ports;
+    try { _H.__brwsr_message_write(value, buffers); }
+    finally { _transferring = prev; }
+    for (const t of others) _hostClasses.get(_protoOf(t)).release(t);
+    return ports.map(_exportPort);
+  }
+  function _readMessage(ports) {
+    const prev = _transferring;
+    _transferring = ports;
+    try { return _H.__brwsr_message_read(); }
+    finally { _transferring = prev; }
+  }
+  function _postFar(w, message, target, transfer) {
+    if (target === undefined || target === null || typeof target === 'object') {
+      transfer = target ? target.transfer : null;
+      target = target && target.targetOrigin !== undefined ? target.targetOrigin : '/';
+    }
+    const wanted = _wantedOrigin(String(target));
+    _H.__brwsr_message_to_window(w, wanted, _writeMessage(message, transfer));
+  }
+  // A message whose value cannot be rebuilt here arrives as messageerror
+  function _arrive(target, origin, source, ids) {
+    const ports = ids.map(_importPort);
+    let type = 'message', data = null;
+    try { data = _readMessage(ports); } catch (_) { type = 'messageerror'; }
+    target.dispatchEvent(new G.MessageEvent(type, { data, origin, source, ports: type === 'message' ? ports : [] }));
+  }
+  _H.__brwsr_window_message = function(origin, window, source, ids) {
+    const target = _windowOf(window);
+    if (target) _arrive(target, origin, _windowOf(source), ids);
+  };
+  _H.__brwsr_channel_message = function(origin, name) {
+    const set = _bcRegistry.get(origin + ' ' + name);
+    if (!set) return;
+    let data, type = 'message';
+    try { data = _readMessage([]); } catch (_) { type = 'messageerror'; data = null; }
+    for (const ch of [...set])
+      G.setTimeout(() => {
+        if (!ch._closed) ch.dispatchEvent(new G.MessageEvent(type, { data: type === 'message' ? _cloneMessage(data)[0] : null, origin, source: null, ports: [] }));
+      }, 0);
+  };
+
+  // --- Ports whose other end is in another runtime ---
+  const _farPorts = new Map(); // by number of this end
+  function _attachPort(port, id) {
+    port._far = id;
+    _farPorts.set(id, port);
+    if (port._started) _H.__brwsr_port_start(id);
+  }
+  function _importPort(id) {
+    const port = new MessagePort();
+    _attachPort(port, id);
+    return port;
+  }
+  // The port leaves this runtime with the messages it did not deliver
+  function _exportPort(port) {
+    let id = port._far;
+    if (id) {
+      _farPorts.delete(id);
+    } else {
+      const [stays, moves] = _H.__brwsr_port_open(), peer = port._peer;
+      for (const item of port._queue)
+        try { _H.__brwsr_port_send(stays, _writeMessage(item.data, item.ports)); } catch (_) {}
+      if (peer && !peer._closed) {
+        peer._peer = null;
+        _attachPort(peer, stays);
+      } else _H.__brwsr_port_close(stays);
+      id = moves;
+    }
+    port._far = 0;
+    port._peer = null;
+    port._queue = [];
+    port._closed = port._moved = true;
+    return id;
+  }
+  _H.__brwsr_port_message = function(id, ids) {
+    const port = _farPorts.get(id);
+    if (port) _arrive(port, '', null, ids);
+  };
+)JS"

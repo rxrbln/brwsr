@@ -1775,6 +1775,47 @@ void test_post_message_origins() {
     if (seen != want) for (const std::string& l : want) if (!seen.count(l)) std::printf("missing: %s\n", l.c_str());
 }
 
+// A frame in a sandbox goes to a new address by itself or by the page, and the page stays; its scripts know the address
+void test_sandboxed_frame_navigation() {
+    std::string page_url;
+    TestServer srv([&](const std::string& req) {
+        const std::string path = req.substr(4, req.find(' ', 4) - 4);
+        const std::string hello = "<script>parent.postMessage('at ' + location.pathname + location.search + ' ' + location.origin, '*');";
+        const auto steps = [&](const std::string& code) { return html(hello + "const p = location.pathname; " + code + "</script>"); };
+        if (path == "/page")
+            return html("<script>const seen = []; onmessage = e => { seen.push(e.data); console.log(e.data); if (e.data.startsWith('at /last'))"
+                        " { console.log(location.pathname + ' ' + (seen.length)); w = document.querySelector('iframe').contentWindow; w.location = '/by-page'; }"
+                        " if (e.data.startsWith('at /by-page')) { w.location.href = '/by-page?2#top'; if (location.pathname !== '/page') console.log('page left'); }"
+                        " if (e.data === 'hash #place') console.log('finished'); }; let w;</script>"
+                        "<iframe sandbox='allow-scripts' src='/start'></iframe>");
+        if (path == "/start") return steps("location = '/one';");
+        if (path == "/one") return steps("window.location = 'two';");
+        if (path == "/two") return steps("setTimeout(() => document.location = '/three?q=1#h', 1);");
+        if (path == "/three?q=1") return steps("location.assign('/four');");
+        if (path == "/four") return steps("location.replace('/kept');");
+        if (path == "/kept")
+            return steps("const own = location.href; location.hash = 'x'; parent.postMessage([location.hash, location.href === own + '#x', length].join(), '*');"
+                         "try { top.location = '/stolen'; } catch (e) { parent.postMessage(e.name, '*'); }"
+                         "history.pushState(null, '', '/pushed'); setTimeout(() => parent.postMessage('kept ' + location.pathname, '*'), 5);"
+                         "setTimeout(() => location = '/last', 30);");
+        if (path == "/by-page?2") return steps("onhashchange = () => parent.postMessage('hash ' + location.hash, '*'); setTimeout(() => location = '#place', 1);");
+        if (path == "/stolen") return html("<script>console.log('stolen')</script>");
+        return steps("");
+    });
+    page_url = srv.url("");
+    Browser b(800, 600, true);
+    if (!b.js_engine().available()) return;
+    CHECK(b.navigate(page_url + "/page"));
+    const std::string got = console_until(b, "\nfinished\n");
+    std::string moves;
+    std::istringstream lines(got);
+    for (std::string l; std::getline(lines, l);) if (!has(l, "[security]")) moves += l + "|";
+    const std::string want = "at /start null|at /one null|at /two null|at /three?q=1 null|at /four null|at /kept null|#x,true,0|kept /pushed|at /last null|/page 9|"
+                             "at /by-page null|at /by-page?2 null|hash #place|finished|";
+    CHECK(has(moves, want) && !has(got, "stolen\n") && b.current_url().str() == page_url + "/page");
+    if (!has(moves, want)) std::printf("got:  %s\nwant: %s\n", moves.c_str(), want.c_str());
+}
+
 // Storage belongs to an origin, below pages of another site to that site as well; opaque origins have none
 void test_storage_origins() {
     TestServer srv([](const std::string& req) {
@@ -3060,6 +3101,7 @@ void run_net_tests() {
     test_no_internal_names();
     test_broadcast_channel_origins();
     test_post_message_origins();
+    test_sandboxed_frame_navigation();
     test_storage_origins();
     test_storage_of_tabs();
     test_idb_origins();

@@ -115,6 +115,9 @@ public:
     // The page changed its address without a load; `fragment`: it went to a place in the page
     // Returns whether the browser accepts it; nothing changes otherwise
     using UrlHandler = std::function<bool(std::string_view url, bool replace, bool fragment, uint32_t state_key)>;
+    // A script gives the document in a frame another address: its own one, or one of another origin that sees the window
+    using FrameNavigateHandler = std::function<void(Node& frame, std::string_view url, bool replace, bool reload)>;
+    using FrameUrlHandler = std::function<void(Node& frame, std::string_view url)>; // history.pushState(), location.hash
     using LinkHandler = std::function<void(Node* link)>; // a script clicked it
     using FrameFragmentHandler = std::function<void(Node& frame, const std::string& fragment)>; // a script moved it inside of its document
     struct HistoryHandlers {
@@ -160,6 +163,8 @@ public:
     void set_submit_handler(SubmitHandler fn);
     void set_navigate_handler(NavigateHandler fn);
     void set_url_handler(UrlHandler fn);
+    // For frames with a runtime of their own
+    void set_frame_handlers(FrameNavigateHandler navigate, FrameUrlHandler url);
     void set_history_handlers(HistoryHandlers fns);
     void set_link_handler(LinkHandler fn);
     void set_frame_fragment_handler(FrameFragmentHandler fn);
@@ -206,6 +211,12 @@ public:
     uint32_t blank_frame_owner(const Node& iframe) const;
     // The iframe element whose document this is, nullptr if a script never saw it
     Node* frame_element(const Document& doc) const;
+    // The browser has put a document into the frame. Its first script comes after this.
+    void frame_loaded(Node* iframe, std::string_view url, int viewport_w, int viewport_h);
+    void frame_resized(const Node& iframe, int viewport_w, int viewport_h); // its scripts hear of it with the next tick
+    // For tests, slow: nothing that a runtime can reach belongs to another one
+    bool runtimes_are_separate();
+    void set_ready_state(Node* iframe, std::string_view state, std::string_view url);
     bool eval_in_iframe(Node* iframe, std::string_view code, std::string_view base_url,
                         std::string* out_error = nullptr, bool is_module = false);
     // The URLs are those of a hashchange; new_url becomes the location of the frame's window
