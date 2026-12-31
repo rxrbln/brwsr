@@ -521,9 +521,9 @@ std::string guess_mime(std::string_view path) {
     auto ends = [&](std::string_view ext) {
         return path.size() >= ext.size() && ascii_ieq(path.substr(path.size() - ext.size()), ext);
     };
-    if (ends(".html") || ends(".htm")) return "text/html; charset=utf-8";
-    if (ends(".css")) return "text/css; charset=utf-8";
-    if (ends(".js") || ends(".mjs")) return "application/javascript; charset=utf-8";
+    if (ends(".html") || ends(".htm")) return "text/html";
+    if (ends(".css")) return "text/css";
+    if (ends(".js") || ends(".mjs")) return "application/javascript";
     if (ends(".png")) return "image/png";
     if (ends(".jpg") || ends(".jpeg")) return "image/jpeg";
     if (ends(".avif")) return "image/avif";
@@ -535,7 +535,7 @@ std::string guess_mime(std::string_view path) {
     if (ends(".ppm")) return "image/x-portable-pixmap";
     if (ends(".svg")) return "image/svg+xml";
     if (ends(".json")) return "application/json";
-    return "text/plain; charset=utf-8";
+    return "text/plain";
 }
 
 // Streaming chunked Transfer-Encoding decoder (zero full-body RAM buffering).
@@ -4758,7 +4758,7 @@ HttpResponse HttpClient::fetch_data(const Url& url) {
     std::string_view data = std::string_view(url.path).substr(comma + 1);
     bool is_b64 = meta.size() >= 7 && ascii_ieq(meta.substr(meta.size() - 7), ";base64");
     if (is_b64) meta.remove_suffix(7);
-    r.content_type = meta.empty() ? "text/plain; charset=utf-8" : std::string(meta);
+    r.content_type = meta.empty() ? "text/plain;charset=US-ASCII" : (meta[0] == ';' ? "text/plain" : "") + std::string(meta);
     if (is_b64) {
         decode_base64(data, r.body);
     } else {

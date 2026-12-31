@@ -72,6 +72,55 @@ std::string document_origin(const Url& u) {
     return u.scheme == "file" ? kFileOrigin : "null";
 }
 
+std::string_view bytes_of(const HttpResponse& res) {
+    return {reinterpret_cast<const char*>(res.body.data()), res.body.size()};
+}
+
+// The text of a page. `encoding`, by the order of the HTML standard: byte order mark, Content-Type, <meta>, that of the
+// document around it if both have the same origin, windows-1252
+std::string page_text(const HttpResponse& res, const Url& url, Encoding& encoding, Encoding around = Encoding::None) {
+    const std::string_view bytes = bytes_of(res);
+    const std::string type = ascii_lower(std::string_view(res.content_type).substr(0, res.content_type.find(';')));
+    const bool xml = type.find("xml") != std::string::npos, html = !xml && (type.empty() || type.find("text/html") != std::string::npos);
+    size_t mark = 0;
+    Encoding e = type_encoding(res.content_type);
+    const bool certain = e != Encoding::None || byte_order_mark(bytes, mark) != Encoding::None;
+    if (!certain) e = xml ? xml_encoding(bytes) : html ? html_encoding(bytes) : Encoding::None;
+    const bool declared = certain || e != Encoding::None;
+    if (e == Encoding::None && (xml || type.find("json") != std::string::npos)) e = Encoding::Utf8;
+    if (e == Encoding::None && around != Encoding::Utf16le && around != Encoding::Utf16be) e = around;
+    // Files have no Content-Type that could tell
+    if (e == Encoding::None) e = url.scheme == "file" && is_valid_utf8(bytes) ? Encoding::Utf8 : Encoding::Windows1252;
+    std::string text = decode_text(bytes, e, &encoding);
+    // A <meta> behind the bytes that are searched for one still counts
+    if (html && !declared && bytes.size() > 1024 && ascii_lower(bytes).find("charset") != std::string::npos) {
+        if (const auto doc = parse_html(text)) {
+            for (const Node* meta : doc->get_elements_by_tag("meta")) {
+                e = meta_encoding(meta->attr("charset"), meta->attr("http-equiv"), meta->attr("content"));
+                if (e == Encoding::None) continue;
+                if (e != encoding) text = decode_text(bytes, e, &encoding);
+                break;
+            }
+        }
+    }
+    return text;
+}
+
+std::string script_text(const HttpResponse& res, const Node* script, const Document& doc, bool is_module) {
+    if (is_module) return decode_text(bytes_of(res), Encoding::Utf8);
+    return script_text(bytes_of(res), res.content_type, script ? script->attr("charset") : std::string_view(), doc.encoding);
+}
+
+// `around` is the encoding of the page or sheet that names it
+Stylesheet parse_sheet(const HttpResponse& res, Encoding around, const MediaEnv& env, std::string_view base) {
+    std::string text;
+    const Encoding declared = css_encoding(bytes_of(res), res.content_type, around);
+    Encoding encoding = Encoding::Utf8;
+    Stylesheet sheet = parse_css(decode_view(bytes_of(res), declared, text, &encoding), env, base);
+    sheet.encoding = encoding;
+    return sheet;
+}
+
 // <meta name=referrer>; an unknown value changes nothing
 void parse_referrer_meta(const Node& meta, ReferrerPolicy& policy) {
     if (ReferrerPolicy found{}; parse_referrer_policy(meta.attr("content"), found)) policy = found;
@@ -1107,19 +1156,20 @@ bool Browser::navigate(std::string_view url_str, bool push_history, const Reques
     }
 
     std::string html;
+    Encoding encoding = Encoding::None;
     if (ascii_lower(res.content_type).find("text/html") == std::string::npos &&
         ascii_lower(res.content_type).find("xhtml") == std::string::npos &&
         !res.content_type.empty() && final_u.scheme != "about") {
         html = "<!doctype html><html><head><title>" + html_escape(final_u.str()) + "</title></head><body><pre>";
-        for (uint8_t b : res.body) {
-            if (b == '<') html += "&lt;";
-            else if (b == '>') html += "&gt;";
-            else if (b == '&') html += "&amp;";
-            else html.push_back(static_cast<char>(b));
+        for (const char c : page_text(res, final_u, encoding)) {
+            if (c == '<') html += "&lt;";
+            else if (c == '>') html += "&gt;";
+            else if (c == '&') html += "&amp;";
+            else html.push_back(c);
         }
         html += "</pre></body></html>";
     } else {
-        html = res.body_text();
+        html = page_text(res, final_u, encoding);
     }
 
     std::string csp_hdr;
@@ -1130,11 +1180,11 @@ bool Browser::navigate(std::string_view url_str, bool push_history, const Reques
     if (auto rit = res.headers.find("referrer-policy"); rit != res.headers.end()) {
         ref_pol = parse_referrer_policy(rit->second);
     }
-    return load_html(html, final_u, csp_hdr, ref_pol);
+    return load_html(html, final_u, csp_hdr, ref_pol, encoding);
 }
 
 bool Browser::load_html(std::string_view html, const Url& base_url, std::string_view csp_header,
-                        ReferrerPolicy referrer_policy) {
+                        ReferrerPolicy referrer_policy, Encoding encoding) {
     _pending_nav = {};
     _current_url = base_url;
     _base_url = base_url;
@@ -1208,6 +1258,7 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
 
     _doc = parse_html(html);
     if (!_doc) return false;
+    _doc->encoding = encoding;
     _doc->url_hash = _current_url.fragment;
     _scroll_to_fragment = !_doc->url_hash.empty();
     _restore_scroll_y = -1.0f;
@@ -1325,7 +1376,7 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
         mreq.policy.csp.parser_inserted = false;
         auto res = _http.fetch_shared(mreq);
         if (!res || !res->ok() || res->body.empty()) return false;
-        out_code = res->body_text();
+        out_code = decode_text(bytes_of(*res), Encoding::Utf8);
         return true;
     });
     _js.set_module_batch_prefetcher([this, upgrade_if_csp](const std::vector<std::string>& urls) {
@@ -2483,7 +2534,7 @@ void Browser::collect_resources(Node* root) {
         for (const auto& fr : fragment_reqs) {
             auto it = fres.find(fr.second.str());
             if (it == fres.end() || !it->second || !it->second->ok() || it->second->body.empty()) continue;
-            std::string body_txt = it->second->body_text();
+            const std::string body_txt = decode_text(bytes_of(*it->second), Encoding::Utf8);
             std::string_view head_trim = trim_view(body_txt);
             // Defensive guard: never splice a full HTML document (e.g. redirect/fallback page) inside a fragment host
             if (ascii_istarts_with(head_trim, "<!doctype") || ascii_istarts_with(head_trim, "<html")) continue;
@@ -3061,6 +3112,10 @@ bool Browser::sync_stylesheets() {
     };
 
     struct SheetSlot { bool is_inline = false; std::string text_or_url; std::string key; };
+    // What says nothing about its encoding has the one of the page or sheet that names it
+    const auto link_key = [](const std::string& url, Encoding around) {
+        return "link:" + (around == Encoding::Utf8 ? std::string() : std::string(encoding_name(around)) + " ") + url;
+    };
     std::vector<SheetSlot> sheet_slots;
     std::unordered_map<std::string, HttpRequest> css_reqs;
 
@@ -3094,7 +3149,7 @@ bool Browser::sync_stylesheets() {
                             _failed_sheet_urls.insert(ustr);
                             log_console(std::string("[security] Blocked stylesheet by CSP style-src: ") + ustr);
                         } else {
-                            sheet_slots.push_back({false, ustr, "link:" + ustr});
+                            sheet_slots.push_back({false, ustr, link_key(ustr, _doc->encoding)});
                             HttpRequest req = page_request(cu, RequestDestination::Style);
                             req.policy.csp.nonce = _js.element_nonce(*node);
                             apply_crossorigin(req.policy, node->has_attr("crossorigin"), node->attr("crossorigin"));
@@ -3141,16 +3196,17 @@ bool Browser::sync_stylesheets() {
     struct ParseJob {
         std::string key;
         std::string base_url;
-        std::string_view text;
+        const HttpResponse* file;
+        Encoding around;
         Stylesheet parsed;
     };
     auto parse_jobs_batch = [&](std::vector<ParseJob>& jobs) {
         if (jobs.size() > 1) {
             global_thread_pool().parallel_for(jobs.size(), [&](size_t i) {
-                jobs[i].parsed = parse_css(jobs[i].text, menv, jobs[i].base_url);
+                jobs[i].parsed = parse_sheet(*jobs[i].file, jobs[i].around, menv, jobs[i].base_url);
             }, 8);
         } else if (jobs.size() == 1) {
-            jobs[0].parsed = parse_css(jobs[0].text, menv, jobs[0].base_url);
+            jobs[0].parsed = parse_sheet(*jobs[0].file, jobs[0].around, menv, jobs[0].base_url);
         }
         for (auto& pj : jobs) {
             sheet_cache_put(pj.key, std::move(pj.parsed));
@@ -3165,9 +3221,8 @@ bool Browser::sync_stylesheets() {
         auto it = css_res.find(slot.text_or_url);
         if (it != css_res.end() && it->second && it->second->ok()) {
             _failed_sheet_urls.erase(slot.text_or_url);
-            std::string_view sv(reinterpret_cast<const char*>(it->second->body.data()), it->second->body.size());
             std::string eff_base = it->second->final_url.valid ? it->second->final_url.str() : slot.text_or_url;
-            parse_jobs.push_back({slot.key, std::move(eff_base), sv, {}});
+            parse_jobs.push_back({slot.key, std::move(eff_base), it->second.get(), _doc->encoding, {}});
         } else if (it != css_res.end()) {
             _failed_sheet_urls.insert(slot.text_or_url);
         }
@@ -3187,11 +3242,12 @@ bool Browser::sync_stylesheets() {
     std::vector<std::string> frontier_keys;
     frontier_keys.reserve(sheet_slots.size());
     for (const auto& slot : sheet_slots) {
-        if (!slot.is_inline) seen_import_urls.insert(slot.text_or_url);
+        if (!slot.is_inline) seen_import_urls.insert(slot.key);
         frontier_keys.push_back(slot.key);
     }
     for (int depth = 0; depth < kMaxImportDepth && !frontier_keys.empty(); ++depth) {
         std::vector<HttpRequest> imp_reqs;
+        std::vector<std::pair<std::string, Encoding>> imp_keys;
         std::vector<std::string> next_frontier;
         for (const auto& skey : frontier_keys) {
             const Stylesheet* sh = sheet_cache_get(skey);
@@ -3212,10 +3268,12 @@ bool Browser::sync_stylesheets() {
                     log_console(std::string("[security] Blocked @import stylesheet by CSP style-src: ") + ustr);
                     continue;
                 }
-                std::string ikey = "link:" + ustr;
-                if (!seen_import_urls.insert(ustr).second) continue;
+                const Encoding around = sh->encoding == Encoding::None ? _doc->encoding : sh->encoding;
+                std::string ikey = link_key(ustr, around);
+                if (!seen_import_urls.insert(ikey).second) continue;
                 next_frontier.push_back(ikey);
                 if (!sheet_cache_get(ikey) && _failed_sheet_urls.find(ustr) == _failed_sheet_urls.end()) {
+                    imp_keys.emplace_back(ikey, around);
                     imp_reqs.push_back(page_request(iu, RequestDestination::Style));
                     if (!sh->base_url.empty()) imp_reqs.back().policy.referrer = sh->base_url;
                 }
@@ -3224,15 +3282,14 @@ bool Browser::sync_stylesheets() {
         if (!imp_reqs.empty()) {
             auto imp_res = fetch_resources(imp_reqs, 8);
             std::vector<ParseJob> imp_jobs;
-            for (const auto& req : imp_reqs) {
-                std::string ustr = req.url.str();
-                std::string ikey = "link:" + ustr;
+            for (size_t i = 0; i < imp_reqs.size(); ++i) {
+                std::string ustr = imp_reqs[i].url.str();
+                auto& [ikey, around] = imp_keys[i];
                 auto it = imp_res.find(ustr);
                 if (it != imp_res.end() && it->second && it->second->ok()) {
                     _failed_sheet_urls.erase(ustr);
-                    std::string_view sv(reinterpret_cast<const char*>(it->second->body.data()), it->second->body.size());
                     std::string eff_base = it->second->final_url.valid ? it->second->final_url.str() : ustr;
-                    imp_jobs.push_back({std::move(ikey), std::move(eff_base), sv, {}});
+                    imp_jobs.push_back({std::move(ikey), std::move(eff_base), it->second.get(), around, {}});
                 } else if (it != imp_res.end()) {
                     _failed_sheet_urls.insert(ustr);
                 }
@@ -3252,6 +3309,7 @@ bool Browser::sync_stylesheets() {
         // Copy imports list before recursing (sheet_cache_get pointer remains stable, but be safe)
         std::vector<std::string> imps = cached->imports;
         std::string sbase = cached->base_url;
+        const Encoding around = cached->encoding == Encoding::None ? _doc->encoding : cached->encoding;
         Stylesheet copy = *cached;
         for (const auto& raw_imp : imps) {
             Url iu = Url::parse(raw_imp);
@@ -3260,7 +3318,7 @@ bool Browser::sync_stylesheets() {
                 iu = Url::resolve(sb.valid ? sb : base_url(), raw_imp);
             }
             if (!iu.valid) continue;
-            emit_sheet("link:" + iu.str(), depth + 1);
+            emit_sheet(link_key(iu.str(), around), depth + 1);
         }
         _author_sheets.push_back(std::move(copy));
         active_import_stack.erase(skey);
@@ -3961,7 +4019,7 @@ bool Browser::drain_async_fetches() {
                     log_console(std::string("[security] Blocked script failing SRI: ") + rs.meta.url);
                     failed = true;
                 } else {
-                    code = eff.body_text();
+                    code = script_text(eff, cur_node, *_doc, rs.meta.is_module);
                 }
             }
             if (failed) {
@@ -4197,7 +4255,7 @@ void Browser::run_scripts(Node* root) {
                             log_console(std::string("[security] Blocked script failing SRI: ") + slot.url);
                             fetch_failed = true;
                         } else {
-                            code = it->second->body_text();
+                            code = script_text(*it->second, cur_node, *_doc, slot.is_module);
                         }
                     } else {
                         fetch_failed = true;
@@ -5674,9 +5732,8 @@ bool Browser::sync_iframe_stylesheets(Node* iframe_node, IframeState& st, int64_
         } else {
             auto it = css_res.find(slot.text_or_url);
             if (it != css_res.end() && it->second && it->second->ok() && !it->second->body.empty()) {
-                std::string_view sv(reinterpret_cast<const char*>(it->second->body.data()), it->second->body.size());
                 std::string eff_base = it->second->final_url.valid ? it->second->final_url.str() : slot.text_or_url;
-                st.sheets.push_back(parse_css(sv, menv, eff_base));
+                st.sheets.push_back(parse_sheet(*it->second, sdoc->encoding, menv, eff_base));
             }
         }
     }
@@ -5781,7 +5838,7 @@ size_t Browser::run_iframe_scripts(uint32_t iframe_nid, int64_t deadline_ms, boo
                             fetch_failed = true;
                         } else {
                             sc_url = it->second->final_url.valid ? it->second->final_url : su;
-                            code = it->second->body_text();
+                            code = script_text(*it->second, sc, *sc->owner_doc, is_module);
                         }
                     }
                 }
@@ -5897,6 +5954,7 @@ void Browser::load_iframes(bool allow_remote) {
         int ih = 150;
         Sandbox sandbox;
         ReferrerPolicy referrer_policy = ReferrerPolicy::StrictOriginWhenCrossOrigin;
+        Encoding encoding = Encoding::Utf8;
     };
     std::vector<PendingIframe> pending;
     walk_nodes(_doc->root.get(), false, [&](Node* n) {
@@ -6050,7 +6108,8 @@ void Browser::load_iframes(bool allow_remote) {
                 _failed_iframe_keys.insert(item.key);
                 continue;
             }
-            item.sub_html = it->second->body_text();
+            const bool same_origin = _current_url.valid && item.sandbox.allows("allow-same-origin") && item.sub_url.origin() == _current_url.origin();
+            item.sub_html = page_text(*it->second, item.sub_url, item.encoding, same_origin ? _doc->encoding : Encoding::None);
             if (auto rit = it->second->headers.find("referrer-policy"); rit != it->second->headers.end())
                 item.referrer_policy = parse_referrer_policy(rit->second);
         }
@@ -6060,6 +6119,7 @@ void Browser::load_iframes(bool allow_remote) {
         auto sdoc = parse_html(item.sub_html);
         if (!sdoc) continue;
         sdoc->url_hash = item.sub_url.fragment;
+        sdoc->encoding = item.encoding;
 
         sdoc->join_page(*_doc);
 
@@ -10172,7 +10232,9 @@ bool Browser::flush_pending_navigation() {
         if (auto cit = res.headers.find("content-security-policy"); cit != res.headers.end()) {
             post_csp = cit->second;
         }
-        load_html(res.body_text(), final_u, post_csp);
+        Encoding encoding = Encoding::None;
+        const std::string html = page_text(res, final_u, encoding);
+        load_html(html, final_u, post_csp, ReferrerPolicy::StrictOriginWhenCrossOrigin, encoding);
         return true;
     }
     return false;
@@ -11058,6 +11120,7 @@ void Browser::save_active_tab_state() {
     t.url = _current_url;
     t.title = tab_label(static_cast<size_t>(_active_tab));
     t.html_cache = _active_html_source;
+    t.encoding = _doc ? _doc->encoding : Encoding::Utf8;
     t.history = _history;
     t.history_idx = _history_idx;
     t.scroll_x = _scroll_x;
@@ -11076,6 +11139,7 @@ void Browser::sync_active_tab_meta() {
     t.url = _current_url;
     t.title = tab_label(static_cast<size_t>(_active_tab));
     t.html_cache = _active_html_source;
+    t.encoding = _doc ? _doc->encoding : Encoding::Utf8;
     t.history = _history;
     t.history_idx = _history_idx;
 }
@@ -11150,7 +11214,7 @@ void Browser::close_tab(int index) {
         _history = target.history;
         _history_idx = target.history_idx;
         if (!target.html_cache.empty()) {
-            load_html(target.html_cache, target.url.valid ? target.url : Url::parse("about:home"));
+            load_html(target.html_cache, target.url.valid ? target.url : Url::parse("about:home"), {}, ReferrerPolicy::StrictOriginWhenCrossOrigin, target.encoding);
         } else {
             navigate(target.url.valid ? target.url.str() : "about:home", false, target.nav_policy);
         }
@@ -11172,7 +11236,7 @@ void Browser::switch_tab(int index) {
     _history = target.history;
     _history_idx = target.history_idx;
     if (!target.html_cache.empty()) {
-        load_html(target.html_cache, target.url.valid ? target.url : Url::parse("about:home"));
+        load_html(target.html_cache, target.url.valid ? target.url : Url::parse("about:home"), {}, ReferrerPolicy::StrictOriginWhenCrossOrigin, target.encoding);
     } else {
         navigate(target.url.valid ? target.url.str() : "about:home", false, target.nav_policy);
     }
@@ -11666,6 +11730,7 @@ bool Browser::execute_context_action(ContextAction action) {
         std::string fname = _current_url.valid ? sanitize_filename(_current_url.path) : "page.html";
         if (fname == "download.bin" || fname.find('.') == std::string::npos) fname = "page.html";
         std::vector<uint8_t> bytes(_active_html_source.begin(), _active_html_source.end());
+        if (_doc && _doc->encoding != Encoding::Utf8) bytes.insert(bytes.begin(), {0xEF, 0xBB, 0xBF}); // wins over its <meta>
         return save_downloaded_bytes(_current_url.str(), fname, bytes);
     }
     case ContextAction::ToggleDevTools:

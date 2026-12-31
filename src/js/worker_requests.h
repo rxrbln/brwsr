@@ -5,6 +5,11 @@
 
 // Runs in the Worker after its other globals exist
 constexpr const char* kWorkerRequests = R"JS((function(G) {
+  const _decodeBytes = G.__w_decode, _encodingName = G.__w_encoding;
+  delete G.__w_decode; delete G.__w_encoding;
+)JS"
+#include "text_decoder.js.h"
+R"JS(
   const start = G.__w_fetch_start, cancel = G.__w_fetch_cancel, load = G.__w_load, run = G.__w_run, answers = G.__w_answers;
   delete G.__w_fetch_start; delete G.__w_fetch_cancel; delete G.__w_load; delete G.__w_run; delete G.__w_answers;
   const href = G.location.href, waiting = new Map();
@@ -122,7 +127,7 @@ bool load_worker_script(JSRuntime* r, DomBridge* br, const std::string& url, con
     ws.context = isNum(r->alsContext) ? r->alsContext : JS_UNDEF;
     ws.client_document = req.client_document;
     ws.url = blob_text || res.final_url.empty() ? url : res.final_url;
-    code = blob_text ? *blob_text : std::move(res.body);
+    code = blob_text ? *blob_text : decode_text(res.body, Encoding::Utf8);
     const Url loaded = Url::parse(ws.url);
     ws.client.opaque_origin = loaded.scheme == "data";
     if (blob_text || (loaded.scheme != "http" && loaded.scheme != "https")) return true;
@@ -209,8 +214,10 @@ void install_worker_requests(JSRuntime* wrt) {
         req.client_document = ws->client_document;
         req.worker = &ws->client;
         JsHttpResponse res;
-        return fetch_now(wr, ws->owner, req, res) ? fromPtr(TAG_STR, wr->newString(res.body)) : JS_NULL;
+        return fetch_now(wr, ws->owner, req, res) ? fromPtr(TAG_STR, wr->newString(decode_text(res.body, Encoding::Utf8))) : JS_NULL;
     });
+    add("__w_decode", js_decode_bytes);
+    add("__w_encoding", js_encoding_name);
     add("__w_run", [](JSRuntime* wr, JSVal, const JSVal* a, u32 argc) -> JSVal {
         if (argc < 1) return JS_UNDEF;
         bool ok = false;

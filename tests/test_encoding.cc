@@ -2,13 +2,21 @@
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
+#include "browser/browser.h"
 #include "core/encoding.h"
 #include "core/str.h"
 
+#include <arpa/inet.h>
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
+#include <initializer_list>
+#include <map>
 #include <string>
 #include <string_view>
+#include <sys/socket.h>
+#include <thread>
+#include <unistd.h>
 
 void record_test_result(bool ok, const char* file, int line, const char* expr);
 void run_encoding_tests();
@@ -147,6 +155,178 @@ void test_labels() {
     CHECK(encode_text("é😀\xED\xA0\x80", Encoding::Windows1252) == "\xE9&#128512;&#65533;");
 }
 
+struct File {
+    std::string type, body;
+};
+using Files = std::map<std::string, File>;
+
+// Serves the files on a port of its own; there is no Content-Type for an empty type
+class FileServer {
+public:
+    explicit FileServer(const Files& files) : _files(files), _fd(::socket(AF_INET, SOCK_STREAM, 0)) {
+        sockaddr_in a{};
+        a.sin_family = AF_INET;
+        a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        socklen_t len = sizeof(a);
+        ::bind(_fd, reinterpret_cast<sockaddr*>(&a), sizeof(a));
+        ::listen(_fd, 32);
+        ::getsockname(_fd, reinterpret_cast<sockaddr*>(&a), &len);
+        origin = "http://127.0.0.1:" + std::to_string(ntohs(a.sin_port));
+        _thread = std::thread([this] { run(); });
+    }
+    ~FileServer() {
+        _stop = true;
+        ::shutdown(_fd, SHUT_RDWR);
+        _thread.join();
+        ::close(_fd);
+    }
+    std::string origin;
+
+private:
+    void run() {
+        for (int c; (c = ::accept(_fd, nullptr, nullptr)) >= 0 && !_stop; ::close(c)) {
+            std::string req;
+            char buf[4096];
+            while (req.find("\r\n\r\n") == std::string::npos) {
+                const ssize_t n = ::read(c, buf, sizeof(buf));
+                if (n <= 0) break;
+                req.append(buf, static_cast<size_t>(n));
+            }
+            const size_t at = req.find(' ') + 1;
+            const auto f = _files.find(req.substr(at, req.find_first_of(" ?", at) - at));
+            const File none, &file = f == _files.end() ? none : f->second;
+            std::string res = std::string("HTTP/1.1 ") + (f == _files.end() ? "404 Not Found" : "200 OK") + "\r\nConnection: close\r\n";
+            if (!file.type.empty()) res += "Content-Type: " + file.type + "\r\n";
+            res += "Content-Length: " + std::to_string(file.body.size()) + "\r\n\r\n" + file.body;
+            for (size_t sent = 0; sent < res.size();) {
+                const ssize_t n = ::write(c, res.data() + sent, res.size() - sent);
+                if (n <= 0) break;
+                sent += static_cast<size_t>(n);
+            }
+        }
+    }
+
+    Files _files;
+    int _fd;
+    std::atomic<bool> _stop{false};
+    std::thread _thread;
+};
+
+// Opens /p of `files` and compares what `script` gives, which may be a promise
+void check_page(int line, const Files& files, const std::string& script, std::string_view want) {
+    FileServer server(files);
+    Browser b(800, 600, true);
+    b.navigate(server.origin + "/p");
+    std::string res, err;
+    b.js_engine().eval("var _r = 'pending'; Promise.resolve().then(() => { return " + script + "; }).then((r) => { _r = String(r); }, (e) => { _r = 'failed: ' + e; }); 0", &res, &err);
+    for (int i = 0; i < 100; ++i) {
+        b.tick_frame(true, 0.016f);
+        b.js_engine().eval("_r", &res);
+        if (res != "pending") break;
+        ::usleep(5000);
+    }
+    if (res != want) std::fprintf(stderr, "  %s %s\n  got:  %s %s\n  want: %.*s\n", files.at("/p").type.c_str(), script.c_str(), res.c_str(), err.c_str(), static_cast<int>(want.size()), want.data());
+    record_test_result(res == want, __FILE__, line, "text of a page");
+}
+
+const std::string kText = "document.characterSet + ' ' + document.body.textContent.trim()";
+
+void test_pages() {
+    const auto page = [](int line, const std::string& type, const std::string& body, std::string_view want) { check_page(line, {{"/p", {type, body}}}, kText, want); };
+    const std::string html = "text/html";
+    page(__LINE__, html + "; charset=utf-8", "\xC3\xA9", "UTF-8 é");
+    page(__LINE__, html, "\xE9\x80", "windows-1252 é€");
+    page(__LINE__, html, "\xC3\xA9", "windows-1252 Ã©");
+    page(__LINE__, html + ";charset=\"Shift_JIS\"", "\x82\xA0\x5C", "Shift_JIS あ\\");
+    page(__LINE__, html + "; charset=koi8-r", "<meta charset=utf-8>\xF0\xD2", "KOI8-R Пр");
+    page(__LINE__, html + "; charset=nonsense", "<meta charset=windows-1251>\xCF\xF0", "windows-1251 Пр");
+    page(__LINE__, html, "<!-- <meta charset=big5> --><META CharSet = 'gb2312' >\xC4\xE3", "GBK 你");
+    page(__LINE__, html, "<meta content='text/html; charset=euc-jp' http-equiv=Content-Type>\xA4\xA2", "EUC-JP あ");
+    page(__LINE__, html, "<meta content='text/html; charset=euc-jp'><meta charset=euc-kr>\xB0\xA1", "EUC-KR 가");
+    page(__LINE__, html, "<meta charset=utf-16le>\xC3\xA9", "UTF-8 é");
+    page(__LINE__, html, "<title a='<meta charset=big5>'>x</title><meta charset=iso-2022-jp>\x1B$B$\"\x1B(B", "ISO-2022-JP あ");
+    page(__LINE__, html + "; charset=big5", "\xEF\xBB\xBF\xC3\xA9", "UTF-8 é");
+    page(__LINE__, html, std::string("\xFF\xFE<\0p\0>\0\x42\x30", 10), "UTF-16LE あ");
+    page(__LINE__, html, std::string("\xFE\xFF\0<\0p\0>\x30\x42", 10), "UTF-16BE あ");
+    page(__LINE__, html, "<!--" + std::string(2000, ' ') + "--><meta charset=windows-1251>\xCF\xF0", "windows-1251 Пр"); // behind the first 1024 bytes
+    page(__LINE__, html + "; charset=utf-8", "a\xFF\xE2\x82z\xED\xA0\x80", "UTF-8 a\uFFFD\uFFFDz\uFFFD\uFFFD\uFFFD");
+    page(__LINE__, "text/plain", "\xE9<b>", "windows-1252 é<b>");
+    page(__LINE__, "text/plain; charset=utf-8", "\xC3\xA9", "UTF-8 é");
+    page(__LINE__, "application/json", "\"\xC3\xA9\"", "UTF-8 \"é\"");
+}
+
+// A frame, a script and a sheet take the encoding of the page if they say nothing
+void test_parts_of_a_page() {
+    const std::string head = "<meta charset=windows-1251>";
+    const std::string bytes = "\xCF\xF0", js = "text/javascript", css = "text/css";
+    const std::string in_frame = "(() => { const d = f.contentDocument; return d.characterSet + ' ' + d.body.textContent.trim(); })()";
+    const auto frame = [&](int line, const File& file, std::string_view want) {
+        check_page(line, {{"/p", {"text/html", head + "<iframe id=f src=/f></iframe>"}}, {"/f", file}}, in_frame, want);
+    };
+    frame(__LINE__, {"text/html", bytes}, "windows-1251 Пр");
+    frame(__LINE__, {"text/html; charset=windows-1252", bytes}, "windows-1252 Ïð");
+    frame(__LINE__, {"text/html", "<meta charset=koi8-r>\xF0\xD2"}, "KOI8-R Пр");
+    check_page(__LINE__, {{"/p", {"text/html", head + "<iframe id=f srcdoc='" + bytes + "'></iframe>"}}}, in_frame, "UTF-8 Пр");
+
+    const auto script = [&](int line, const std::string& attributes, const File& file, std::string_view want) {
+        check_page(line, {{"/p", {"text/html", head + "<body><script src=/s " + attributes + "></script>"}}, {"/s", file}}, "window.t", want);
+    };
+    const std::string code = "window.t = '" + bytes + "';", utf8 = "window.t = 'Пр';";
+    script(__LINE__, "", {js, code}, "Пр");
+    script(__LINE__, "charset=windows-1252", {js, code}, "Ïð");
+    script(__LINE__, "charset=windows-1252", {js + ";charset=windows-1251", code}, "Пр");
+    script(__LINE__, "", {js + "; charset=utf-8", utf8}, "Пр");
+    script(__LINE__, "", {js, "\xEF\xBB\xBF" + utf8}, "Пр");
+    script(__LINE__, "type=module", {js, utf8}, "Пр");
+    script(__LINE__, "async", {js, code}, "Пр");
+
+    const auto sheet = [&](int line, const Files& files, std::string_view want) {
+        Files all = files;
+        all["/p"] = {"text/html", head + "<link rel=stylesheet href=/c><p id=x>"};
+        check_page(line, all, "getComputedStyle(x).getPropertyValue('--t').trim()", want);
+    };
+    const std::string rule = "#x { --t: " + bytes + "; }", rule8 = "#x { --t: Пр; }";
+    sheet(__LINE__, {{"/c", {css, rule}}}, "Пр");
+    sheet(__LINE__, {{"/c", {css + "; charset=koi8-r", "#x { --t: \xF0\xD2; }"}}}, "Пр");
+    sheet(__LINE__, {{"/c", {css, "@charset \"utf-8\";" + rule8}}}, "Пр");
+    sheet(__LINE__, {{"/c", {css, "@charset 'utf-8';" + rule}}}, "Пр"); // only double quotes count
+    sheet(__LINE__, {{"/c", {css, "\xEF\xBB\xBF" + rule8}}}, "Пр");
+    sheet(__LINE__, {{"/c", {css, "@import '/d';"}}, {"/d", {css, rule}}}, "Пр");
+    sheet(__LINE__, {{"/c", {css, "@charset \"utf-8\"; @import '/d';"}}, {"/d", {css, rule8}}}, "Пр");
+}
+
+void test_scripts_apis() {
+    const auto js = [](int line, const std::string& script, std::string_view want) {
+        check_page(line, {{"/p", {"text/html; charset=koi8-r", "<p>x"}}, {"/w", {"text/plain; charset=windows-1251", "\xCF\xF0"}}, {"/n", {"text/plain", "\xC3\xA9\xFF"}},
+                          {"/h", {"text/html", "<meta charset=windows-1251><p>\xCF\xF0"}}, {"/worker", {"text/javascript", "postMessage(new TextDecoder('koi8-r').decode(new Uint8Array([0xF0, 0xD2])) + '\xC3\xA9')"}}}, script, want);
+    };
+    js(__LINE__, "[new TextDecoder().encoding, new TextDecoder(' Latin1 ').encoding, new TextDecoder('sjis').encoding, new TextDecoder('unicode').encoding].join()", "utf-8,windows-1252,shift_jis,utf-16le");
+    js(__LINE__, "['utf-7', 'replacement', 'hz-gb-2312', ''].map((l) => { try { new TextDecoder(l); return 'no'; } catch (e) { return e.name; } }).join()", "RangeError,RangeError,RangeError,RangeError");
+    js(__LINE__, "new TextDecoder('big5').decode(new Uint8Array([0xA7, 0x41, 0x41]).buffer) + new TextDecoder('latin1').decode(new Uint8Array([0x80, 0xE9]))", "你A€é");
+    js(__LINE__, "(() => { const d = new TextDecoder('gb18030'); let s = ''; for (const b of [0x94, 0x39, 0xDA, 0x33, 0x61]) s += d.decode(new Uint8Array([b]), { stream: true }) + '|'; return s + d.decode(); })()", "|||💩|a|");
+    js(__LINE__, "(() => { const d = new TextDecoder(); let s = ''; for (const b of [0xEF, 0xBB, 0xBF, 0xEF, 0xBB, 0xBF, 0xF0, 0x9F, 0x98, 0x80, 0xE2]) s += d.decode(new Uint8Array([b]), { stream: true }); return s + d.decode() + escape(d.decode(new Uint8Array([0xEF, 0xBB, 0xBF]))); })()", "\uFEFF😀\uFFFD");
+    js(__LINE__, "(() => { const d = new TextDecoder('utf-16'), u = new Uint8Array([0xFF, 0xFE, 0x3D, 0xD8, 0x00, 0xDE, 0x3D]); let s = ''; for (const b of u) s += d.decode(new Uint8Array([b]), { stream: true }); return s + d.decode(); })()", "😀\uFFFD");
+    js(__LINE__, "(() => { const d = new TextDecoder('iso-2022-jp'); let s = ''; for (const b of [0x1B, 0x24, 0x42, 0x24, 0x22, 0x1B, 0x28, 0x42, 0x61]) s += d.decode(new Uint8Array([b]), { stream: true }); return s + d.decode(); })()", "あa");
+    js(__LINE__, "(() => { const d = new TextDecoder('euc-jp'); let s = ''; for (const b of [0x8F, 0xB0, 0xA1, 0x8E, 0xB1]) s += d.decode(new Uint8Array([b]), { stream: true }); return s + d.decode(); })()", "丂ｱ");
+    js(__LINE__, "(() => { const d = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }); try { d.decode(new Uint8Array([0x61, 0xFF])); return 'no'; } catch (e) { return e.name + d.decode(new Uint8Array([0xEF, 0xBB, 0xBF, 0x62])).length; } })()", "TypeError2");
+    js(__LINE__, "new Promise((ok) => { const r = new FileReader(); r.onload = () => ok(r.result); r.readAsText(new Blob([new Uint8Array([0xCF, 0xF0])]), 'windows-1251'); })", "Пр");
+    js(__LINE__, "new Promise((ok) => { const r = new FileReader(); r.onload = () => ok(r.result); r.readAsText(new Blob([new Uint8Array([0xCF, 0xF0])], { type: 'text/plain;charset=windows-1251' }), 'nonsense'); })", "Пр");
+    const auto xhr = [&](int line, const std::string& url, const std::string& before, const std::string& result, std::string_view want) {
+        js(line, "new Promise((ok) => { const x = new XMLHttpRequest(); x.open('GET', '" + url + "'); " + before + " x.onload = () => ok(" + result + "); x.send(); })", want);
+    };
+    xhr(__LINE__, "/w", "", "x.responseText", "Пр");
+    xhr(__LINE__, "/n", "", "x.responseText", "é\uFFFD");
+    xhr(__LINE__, "/w", "x.overrideMimeType('text/plain; charset=koi8-r');", "x.responseText", "оП");
+    xhr(__LINE__, "/w", "x.overrideMimeType('text/plain; charset=x-user-defined');", "x.responseText.charCodeAt(0).toString(16)", "f7cf");
+    xhr(__LINE__, "/w", "x.overrideMimeType('text/html');", "x.responseText", "Пр");
+    xhr(__LINE__, "/h", "x.responseType = 'document';", "x.response.querySelector('p').textContent", "Пр");
+    js(__LINE__, "fetch('/w').then((r) => r.text())", "\uFFFD\uFFFD"); // always UTF-8
+    js(__LINE__, "fetch('/n').then((r) => r.text())", "é\uFFFD");
+    js(__LINE__, "fetch('data:text/plain,%C3%A9%ff%zz').then((r) => r.arrayBuffer()).then((a) => [...new Uint8Array(a)].join())", "195,169,255,37,122,122");
+    js(__LINE__, "new Promise((ok) => { const w = new Worker('/worker'); w.onmessage = (e) => ok(e.data); w.onerror = (e) => ok(e.message); })", "Прé");
+    js(__LINE__, "[document.charset, document.inputEncoding, new DOMParser().parseFromString('x', 'text/html').characterSet].join()", "KOI8-R,KOI8-R,UTF-8");
+}
+
 } // namespace
 
 void run_encoding_tests() {
@@ -155,4 +335,7 @@ void run_encoding_tests() {
     test_utf();
     test_iso_2022_jp();
     test_labels();
+    test_pages();
+    test_parts_of_a_page();
+    test_scripts_apis();
 }

@@ -9438,186 +9438,10 @@ R"JS(
     if (typeof DOMException === 'function' && !G.DOMException) G.DOMException = DOMException;
   } catch (_) {}
 
-  // WHATWG Encoding Standard TextDecoder supporting utf-8, utf-16le, utf-16be, and windows-1252
-  (function() {
-    let _NativeTD = null;
-    if (typeof TextDecoder === 'function') _NativeTD = TextDecoder;
-    const _w1252 = [
-      0x20AC,0x0081,0x201A,0x0192,0x201E,0x2026,0x2020,0x2021,
-      0x02C6,0x2030,0x0160,0x2039,0x0152,0x008D,0x017D,0x008F,
-      0x0090,0x2018,0x2019,0x201C,0x201D,0x2022,0x2013,0x2014,
-      0x02DC,0x2122,0x0161,0x203A,0x0153,0x009D,0x017E,0x0178
-    ];
-    function _normEncLabel(label) {
-      const s = (label === undefined ? 'utf-8' : String(label)).trim().toLowerCase();
-      if (s === 'utf-8' || s === 'utf8' || s === 'unicode-1-1-utf-8' || s === 'unicode11utf8' ||
-          s === 'unicode20utf8' || s === 'x-unicode20utf8') return 'utf-8';
-      if (s === 'utf-16le' || s === 'utf-16' || s === 'ucs-2' || s === 'unicode' ||
-          s === 'unicodefeff' || s === 'csunicode' || s === 'iso-10646-ucs-2') return 'utf-16le';
-      if (s === 'utf-16be' || s === 'unicodefffe') return 'utf-16be';
-      if (s === 'windows-1252' || s === 'cp1252' || s === 'x-cp1252' || s === 'latin1' ||
-          s === 'iso-8859-1' || s === 'iso8859-1' || s === 'iso88591' || s === 'iso_8859-1' ||
-          s === 'iso_8859-1:1987' || s === 'l1' || s === 'ascii' || s === 'us-ascii' ||
-          s === 'ansi_x3.4-1968' || s === 'ibm819' || s === 'cp819' || s === 'csisolatin1') return 'windows-1252';
-      throw new RangeError('Unsupported TextDecoder encoding: ' + s);
-    }
-    function _toU8(input) {
-      if (input === undefined) return new Uint8Array(0);
-      if (input instanceof ArrayBuffer || (typeof G.SharedArrayBuffer === 'function' && input instanceof G.SharedArrayBuffer)) {
-        return new Uint8Array(input);
-      }
-      if (ArrayBuffer.isView(input)) {
-        return new Uint8Array(input.buffer, input.byteOffset, input.byteLength);
-      }
-      throw new TypeError('TextDecoder.decode requires a BufferSource');
-    }
-    const Decoder = class TextDecoder { // a declaration would hide the native one above
-      constructor(label, options) {
-        this._encoding = _normEncLabel(label);
-        const o = options || {};
-        this._fatal = !!o.fatal;
-        this._ignoreBOM = !!o.ignoreBOM;
-        this._bomSeen = false;
-        this._pending = null;
-        this._leadSurrogate = 0;
-        this._native = (this._encoding === 'utf-8' && _NativeTD)
-          ? new _NativeTD('utf-8', { fatal: this._fatal, ignoreBOM: this._ignoreBOM })
-          : null;
-      }
-      get encoding() { return this._encoding; }
-      get fatal() { return this._fatal; }
-      get ignoreBOM() { return this._ignoreBOM; }
-      decode(input, options) {
-        const stream = !!(options && options.stream);
-        let u8 = _toU8(input);
-        const enc = this._encoding;
-        if (enc === 'utf-8' && !stream && !this._pending && this._native) {
-          if (this._bomSeen && !this._ignoreBOM) {
-            const tmp = new _NativeTD('utf-8', { fatal: this._fatal, ignoreBOM: true });
-            return tmp.decode(u8);
-          }
-          return this._native.decode(u8);
-        }
-        if (this._pending && this._pending.length > 0) {
-          const merged = new Uint8Array(this._pending.length + u8.length);
-          merged.set(this._pending, 0);
-          merged.set(u8, this._pending.length);
-          u8 = merged;
-          this._pending = null;
-        }
-        let res = '';
-        if (enc === 'windows-1252') {
-          const chunks = [];
-          for (let i = 0; i < u8.length; i++) {
-            const b = u8[i];
-            chunks.push(String.fromCharCode((b >= 0x80 && b <= 0x9F) ? _w1252[b - 0x80] : b));
-          }
-          res = chunks.join('');
-        } else if (enc === 'utf-16le' || enc === 'utf-16be') {
-          const le = (enc === 'utf-16le');
-          let len = u8.length;
-          if ((len & 1) !== 0) {
-            if (stream) {
-              this._pending = u8.slice(len - 1);
-              len -= 1;
-            } else {
-              len -= 1;
-              if (this._fatal) {
-                this._bomSeen = false; this._leadSurrogate = 0;
-                throw new TypeError('The encoded data was not valid for encoding ' + enc);
-              }
-            }
-          }
-          let i = 0;
-          if (!this._bomSeen && !this._ignoreBOM && len >= 2) {
-            const u0 = le ? (u8[0] | (u8[1] << 8)) : ((u8[0] << 8) | u8[1]);
-            if (u0 === 0xFEFF) i = 2;
-            this._bomSeen = true;
-          } else if (len >= 2) {
-            this._bomSeen = true;
-          }
-          const out = [];
-          let lead = this._leadSurrogate;
-          this._leadSurrogate = 0;
-          for (; i < len; i += 2) {
-            const cu = le ? (u8[i] | (u8[i + 1] << 8)) : ((u8[i] << 8) | u8[i + 1]);
-            if (lead) {
-              if (cu >= 0xDC00 && cu <= 0xDFFF) {
-                out.push(String.fromCharCode(lead, cu));
-                lead = 0;
-                continue;
-              }
-              if (this._fatal) {
-                this._bomSeen = false;
-                throw new TypeError('The encoded data was not valid for encoding ' + enc);
-              }
-              out.push('\uFFFD');
-              lead = 0;
-            }
-            if (cu >= 0xD800 && cu <= 0xDBFF) {
-              lead = cu;
-            } else if (cu >= 0xDC00 && cu <= 0xDFFF) {
-              if (this._fatal) {
-                this._bomSeen = false;
-                throw new TypeError('The encoded data was not valid for encoding ' + enc);
-              }
-              out.push('\uFFFD');
-            } else {
-              out.push(String.fromCharCode(cu));
-            }
-          }
-          if (lead) {
-            if (stream) {
-              this._leadSurrogate = lead;
-            } else if (this._fatal) {
-              this._bomSeen = false;
-              throw new TypeError('The encoded data was not valid for encoding ' + enc);
-            } else {
-              out.push('\uFFFD');
-            }
-          }
-          if (!stream && (u8.length & 1) !== 0) out.push('\uFFFD');
-          res = out.join('');
-        } else {
-          // utf-8 streaming / fallback path
-          let cut = u8.length;
-          if (stream && cut > 0) {
-            // Walk back up to 3 bytes to detect an incomplete multi-byte UTF-8 sequence
-            let back = 0;
-            while (back < 3 && back < cut && (u8[cut - 1 - back] & 0xC0) === 0x80) back++;
-            if (back < cut) {
-              const b0 = u8[cut - 1 - back];
-              let need = 1;
-              if ((b0 & 0xE0) === 0xC0) need = 2;
-              else if ((b0 & 0xF0) === 0xE0) need = 3;
-              else if ((b0 & 0xF8) === 0xF0) need = 4;
-              if (need > 1 && (back + 1) < need) {
-                cut -= (back + 1);
-                this._pending = u8.slice(cut);
-              }
-            }
-          }
-          const slice = (cut < u8.length) ? u8.subarray(0, cut) : u8;
-          if (this._native) {
-            const dec = (this._bomSeen && !this._ignoreBOM)
-              ? new _NativeTD('utf-8', { fatal: this._fatal, ignoreBOM: true })
-              : this._native;
-            res = dec.decode(slice);
-            if (slice.length > 0) this._bomSeen = true;
-          } else {
-            res = _bytesToUtf8(slice);
-          }
-        }
-        if (!stream) {
-          this._bomSeen = false;
-          this._pending = null;
-          this._leadSurrogate = 0;
-        }
-        return res;
-      }
-    };
-    G.TextDecoder = Decoder;
-  })();
+  const _decodeBytes = _H.__brwsr_decode_bytes, _encodingName = _H.__brwsr_encoding_name;
+)JS"
+#include "text_decoder.js.h"
+R"JS(
   if (typeof G.DOMException !== 'function') {
     class DOMException extends Error {
       constructor(message, name) {
@@ -10493,10 +10317,7 @@ R"JS(
   }
   function _bytesToUtf8(u8) {
     if (!u8 || u8.length === 0) return '';
-    try { return new G.TextDecoder().decode(u8); } catch (_) {}
-    let s = '';
-    for (let i = 0; i < u8.length; i++) s += String.fromCharCode(u8[i]);
-    return s;
+    return _H.__brwsr_decode_text(u8);
   }
   function _utf8ToBytes(str) {
     try { return new G.TextEncoder().encode(String(str)); } catch (_) {}
@@ -10606,8 +10427,7 @@ R"JS(
         try {
           let res;
           if (mode === 'text') {
-            const enc = encoding ? String(encoding) : 'utf-8';
-            try { res = new G.TextDecoder(enc).decode(u8); } catch (_) { res = _bytesToUtf8(u8); }
+            res = _H.__brwsr_decode_text(u8, '', encoding === undefined ? '' : String(encoding), blob.type);
           } else if (mode === 'dataURL') {
             const mime = blob.type || 'application/octet-stream';
             res = 'data:' + mime + ';base64,' + _u8ToBase64(u8);
@@ -10991,9 +10811,14 @@ R"JS(
         return null;
       }
     } else {
-      let decoded = dataPart;
-      try { decoded = decodeURIComponent(dataPart); } catch (_) {}
-      u8 = _utf8ToBytes(decoded);
+      const raw = _utf8ToBytes(dataPart);
+      let n = 0;
+      for (let i = 0; i < raw.length; i++) {
+        const hex = raw[i] === 0x25 ? String.fromCharCode(raw[i + 1], raw[i + 2]) : '';
+        if (/^[0-9a-f]{2}$/i.test(hex)) { raw[n++] = parseInt(hex, 16); i += 2; }
+        else raw[n++] = raw[i];
+      }
+      u8 = raw.slice(0, n);
     }
     const ab = (typeof _H.__brwsr_crypto_copy_ab === 'function') ? _H.__brwsr_crypto_copy_ab(u8) : u8.buffer;
     return {
@@ -11196,16 +11021,13 @@ R"JS(
         this._fire('readystatechange', false, 0, 0);
         if (stale()) return;
         const effectiveMime = this._overrideMimeType || (this._respHeaders ? (this._respHeaders.get('content-type') || '') : '');
-        const csMatch = /;\s*charset\s*=\s*(?:"([^"]*)"|'([^']*)'|([^;\s]*))/i.exec(effectiveMime);
-        const charset = csMatch ? (csMatch[1] || csMatch[2] || csMatch[3] || '').trim().toLowerCase() : '';
-        let decodedText = r.body || '';
-        if (r.bodyBuffer && (this.responseType === '' || this.responseType === 'text' || this.responseType === 'document') &&
-            (charset === 'x-user-defined' || charset === 'iso-8859-1' || charset === 'latin1' || charset === 'windows-1252' || charset === 'iso_8859-1' || charset === 'l1') &&
-            typeof _H.__brwsr_decode_bytes === 'function') {
-          const dec = _H.__brwsr_decode_bytes(r.bodyBuffer, charset);
-          if (typeof dec === 'string') decodedText = dec;
+        const isText = this.responseType === '' || this.responseType === 'text', isDoc = this.responseType === 'document';
+        this.responseText = r.body || '';
+        if (r.bodyBuffer && (isText || isDoc)) {
+          const isXml = /^\s*(text\/xml|application\/xml|[^;]*\+xml)\s*(;|$)/i.test(effectiveMime);
+          this.responseText = _H.__brwsr_decode_text(r.bodyBuffer, isXml && this.responseType !== 'text' ? 'xml' : isDoc ? 'html' : '', '',
+            this._overrideMimeType || '', this._respHeaders.get('content-type') || '');
         }
-        this.responseText = decodedText;
         const byteLen = (r.bodyBuffer && r.bodyBuffer.byteLength) ? r.bodyBuffer.byteLength : this.responseText.length;
         if (this.responseType === 'json') {
           try { this.response = JSON.parse(this.responseText); } catch (_) { this.response = null; }
@@ -11506,13 +11328,12 @@ R"JS(
     doc.hidden = false;
     doc.referrer = '';
     doc.compatMode = 'CSS1Compat';
-    doc.characterSet = 'UTF-8';
-    doc.charset = 'UTF-8';
-    doc.inputEncoding = 'UTF-8';
     doc.contentType = 'text/html';
     doc._defaultView = G;
     doc._currentScript = null;
     doc._xmlVersion = null;
+    for (const name of ['characterSet', 'charset', 'inputEncoding'])
+      Object.defineProperty(Document.prototype, name, { get() { return _H.__brwsr_doc_encoding(this); }, enumerable: true, configurable: true });
     Object.defineProperties(Document.prototype, {
       readyState: {
         get() { return this._readyState !== undefined ? this._readyState : 'complete'; },
@@ -16370,23 +16191,21 @@ constexpr const char* kLazyStreams = R"JS(
   class TextDecoderStream {
     constructor(label, options) {
       const opts = options || {};
-      this.encoding = String(label || 'utf-8').toLowerCase();
-      this.fatal = !!opts.fatal;
-      this.ignoreBOM = !!opts.ignoreBOM;
-      const dec = (typeof G.TextDecoder === 'function') ? new G.TextDecoder(this.encoding, opts) : null;
+      const dec = new G.TextDecoder(label, opts);
+      this.encoding = dec.encoding;
+      this.fatal = dec.fatal;
+      this.ignoreBOM = dec.ignoreBOM;
       const ts = new TransformStream({
         transform(chunk, controller) {
           const u8 = (chunk instanceof Uint8Array) ? chunk
             : (chunk instanceof ArrayBuffer ? new Uint8Array(chunk)
             : (ArrayBuffer.isView(chunk) ? new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength) : _utf8ToBytes(chunk)));
-          const s = dec ? dec.decode(u8, { stream: true }) : _bytesToUtf8(u8);
+          const s = dec.decode(u8, { stream: true });
           if (s.length > 0) controller.enqueue(s);
         },
         flush(controller) {
-          if (dec) {
-            const s = dec.decode(new Uint8Array(0), { stream: false });
-            if (s.length > 0) controller.enqueue(s);
-          }
+          const s = dec.decode();
+          if (s.length > 0) controller.enqueue(s);
         }
       });
       this.readable = ts.readable;
@@ -19349,6 +19168,64 @@ JsHttpRequest read_http_request(JSRuntime* r, const DomBridge* br, const JSVal* 
     return req;
 }
 
+std::string_view content_type_of(const JsHttpResponse& res) {
+    for (const auto& [name, value] : res.headers)
+        if (ascii_ieq(name, "content-type")) return value;
+    return {};
+}
+
+std::string_view byte_arg(const JSVal* a, u32 argc) {
+    uint8_t* p = nullptr;
+    size_t n = 0;
+    if (argc && isTag(a[0], TAG_TYPED)) {
+        if (!ta_valid_bytes(asPtr<JSTypedArray>(a[0]), p, n)) n = 0;
+    } else if (argc && isTag(a[0], TAG_OBJ)) {
+        if (const auto* ab = asNative<JSArrayBuffer, NK_ARRAYBUFFER>(asPtr<JSObject>(a[0])); ab && !ab->detached && ab->data) p = ab->data, n = ab->byteLen;
+    }
+    return {reinterpret_cast<const char*>(p), n};
+}
+
+// (bytes, name, flags, state): the text, null if it is fatal. Flags: 1 = fatal, 2 = keep a byte order mark, 4 = more follows
+JSVal js_decode_bytes(JSRuntime* r, JSVal, const JSVal* a, u32 argc) {
+    uint8_t* saved = nullptr;
+    size_t size = 0;
+    if (argc < 4 || !isTag(a[3], TAG_TYPED) || !ta_valid_bytes(asPtr<JSTypedArray>(a[3]), saved, size) || size != sizeof(double)) return JS_NULL;
+    double state = 0;
+    std::memcpy(&state, saved, sizeof(state));
+    const auto flags = static_cast<uint32_t>(toNumber(a[2]));
+    const bool stream = flags & 4;
+    StreamDecoder decoder(encoding_of_label(r->toString(a[1])), flags & 1);
+    bool begun = decoder.restore(state);
+    std::string_view bytes = byte_arg(a, argc);
+    std::string out;
+    const bool ok = decoder.decode(bytes, out, !stream);
+    if (!begun && !out.empty()) {
+        begun = true;
+        const Encoding e = decoder.encoding();
+        const bool marks = e == Encoding::Utf8 || e == Encoding::Utf16le || e == Encoding::Utf16be;
+        if (marks && !(flags & 2) && out.compare(0, 3, "\xEF\xBB\xBF") == 0) out.erase(0, 3);
+    }
+    state = ok && stream ? decoder.save(begun) : 0;
+    std::memcpy(saved, &state, sizeof(state));
+    return ok ? fromPtr(TAG_STR, r->newString(out)) : JS_NULL;
+}
+
+// (label): the name in small letters, "" for an unknown one
+JSVal js_encoding_name(JSRuntime* r, JSVal, const JSVal* a, u32 argc) {
+    return fromPtr(TAG_STR, r->newString(argc ? ascii_lower(encoding_name(encoding_of_label(r->toString(a[0])))) : std::string()));
+}
+
+// (bytes, "html" or "xml" to look into them, label, Content-Types...): "decode" of the standard, by the first that is known
+JSVal js_decode_text(JSRuntime* r, JSVal, const JSVal* a, u32 argc) {
+    const std::string_view bytes = byte_arg(a, argc);
+    Encoding e = argc > 2 ? encoding_of_label(r->toString(a[2])) : Encoding::None;
+    for (u32 i = 3; i < argc && e == Encoding::None; ++i) e = type_encoding(r->toString(a[i]));
+    if (const std::string kind = argc > 1 ? r->toString(a[1]) : std::string(); e == Encoding::None && !kind.empty())
+        e = kind == "xml" ? xml_encoding(bytes) : html_encoding(bytes);
+    std::string text;
+    return fromPtr(TAG_STR, r->newString(decode_view(bytes, e == Encoding::None ? Encoding::Utf8 : e, text)));
+}
+
 JSVal make_http_response(JSRuntime* r, const JsHttpResponse& res) {
     JSObject* obj = r->newObject(0, r->objProto);
     JSArray* hdrs = r->newArray(static_cast<u32>(res.headers.size()));
@@ -19374,7 +19251,8 @@ JSVal make_http_response(JSRuntime* r, const JsHttpResponse& res) {
     r->setObjProp(obj, r->internProp("url"), fromPtr(TAG_STR, r->newString(res.final_url)));
     r->setObjProp(obj, r->internProp("type"), fromPtr(TAG_STR, r->newString(res.type)));
     r->setObjProp(obj, r->internProp("redirected"), res.redirected ? JS_TRUE : JS_FALSE);
-    r->setObjProp(obj, r->internProp("body"), fromPtr(TAG_STR, r->newString(res.body)));
+    std::string text;
+    r->setObjProp(obj, r->internProp("body"), fromPtr(TAG_STR, r->newString(decode_view(res.body, Encoding::Utf8, text))));
     r->setObjProp(obj, r->internProp("bodyBuffer"),
                   make_array_buffer(r, reinterpret_cast<const uint8_t*>(res.body.data()), res.body.size()));
     r->setObjProp(obj, r->internProp("headers"), roots[1]);
@@ -22330,7 +22208,9 @@ void init_dom_bindings(DomBridge* b) {
             const double dt = vmNowMs() - t0;
             if (r->execDeadlineMs > 0.0 && dt > 5.0) r->execDeadlineMs += dt;
             if (ok && res.status >= 200 && res.status < 400 && !res.body.empty()) {
-                return fromPtr(TAG_STR, r->newString(res.body));
+                std::string text;
+                const Encoding around = br->doc ? br->doc->encoding : Encoding::Utf8;
+                return fromPtr(TAG_STR, r->newString(decode_view(res.body, css_encoding(res.body, content_type_of(res), around), text)));
             }
         }
         return JS_NULL;
@@ -22448,57 +22328,15 @@ void init_dom_bindings(DomBridge* b) {
         return fromPtr(TAG_STR, r->newString(val));
     }, "__brwsr_computed_style"));
 
-    set_hook(b, rt, "__brwsr_decode_bytes", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
-        if (argc < 2) return fromPtr(TAG_STR, r->emptyStr);
-        const uint8_t* data = nullptr;
-        size_t len = 0;
-        if (isTag(a[0], TAG_OBJ)) {
-            if (auto* ab = asNative<JSArrayBuffer, NK_ARRAYBUFFER>(asPtr<JSObject>(a[0])); ab && !ab->detached) {
-                data = ab->data;
-                len = ab->byteLen;
-            }
-        } else if (isTag(a[0], TAG_TYPED)) {
-            uint8_t* p = nullptr; size_t n = 0;
-            if (ta_valid_bytes(asPtr<JSTypedArray>(a[0]), p, n)) {
-                data = p;
-                len = n;
-            }
-        }
-        if (!data || len == 0) return fromPtr(TAG_STR, r->emptyStr);
-        std::string enc = ascii_lower(r->toString(a[1]));
-        std::string out;
-        if (enc == "x-user-defined") {
-            // WHATWG Encoding §14.2: b < 0x80 -> U+0000..U+007F; b >= 0x80 -> U+F780..U+F7FF
-            out.reserve(len + (len >> 1));
-            for (size_t i = 0; i < len; ++i) {
-                uint8_t b = data[i];
-                if (b < 0x80u) {
-                    out.push_back(static_cast<char>(b));
-                } else {
-                    uint32_t cp = 0xF700u + static_cast<uint32_t>(b);
-                    out.push_back(static_cast<char>(0xE0u | ((cp >> 12) & 0x0Fu)));
-                    out.push_back(static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu)));
-                    out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
-                }
-            }
-            return fromPtr(TAG_STR, r->newString(out));
-        }
-        if (enc == "iso-8859-1" || enc == "latin1" || enc == "windows-1252" || enc == "iso_8859-1" || enc == "l1") {
-            // 1:1 byte-to-codepoint decoding: 0x00..0xFF -> U+0000..U+00FF
-            out.reserve(len + (len >> 1));
-            for (size_t i = 0; i < len; ++i) {
-                uint8_t b = data[i];
-                if (b < 0x80u) {
-                    out.push_back(static_cast<char>(b));
-                } else {
-                    out.push_back(static_cast<char>(0xC0u | (b >> 6)));
-                    out.push_back(static_cast<char>(0x80u | (b & 0x3Fu)));
-                }
-            }
-            return fromPtr(TAG_STR, r->newString(out));
-        }
-        return JS_NULL;
-    }, "__brwsr_decode_bytes"));
+    set_hook(b, rt, "__brwsr_decode_bytes", make_native_fn(rt, js_decode_bytes, "__brwsr_decode_bytes"));
+    set_hook(b, rt, "__brwsr_encoding_name", make_native_fn(rt, js_encoding_name, "__brwsr_encoding_name"));
+    set_hook(b, rt, "__brwsr_decode_text", make_native_fn(rt, js_decode_text, "__brwsr_decode_text"));
+    set_hook(b, rt, "__brwsr_doc_encoding", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        const Node* n = argc ? unwrap_node(r, a[0]) : nullptr;
+        // The documents that scripts make are trees in the page, and have UTF-8
+        const bool loaded = n && n->owner_doc && n == n->owner_doc->root.get();
+        return fromPtr(TAG_STR, r->newString(encoding_name(loaded ? n->owner_doc->encoding : Encoding::Utf8)));
+    }, "__brwsr_doc_encoding"));
 
     set_hook(b, rt, "__brwsr_iframe_doc", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
         auto* br = get_bridge(r);
@@ -22595,7 +22433,7 @@ void init_dom_bindings(DomBridge* b) {
                         const double io_ms = vmNowMs() - t_io0;
                         if (r->execDeadlineMs > 0.0 && io_ms > 0.0) r->execDeadlineMs += io_ms;
                         if (hok && hres.status >= 200 && hres.status < 300) {
-                            code = std::move(hres.body);
+                            code = script_text(hres.body, content_type_of(hres), sc->attr("charset"), sdoc->encoding);
                         }
                     }
                 }

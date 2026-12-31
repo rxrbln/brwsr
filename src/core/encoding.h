@@ -34,6 +34,9 @@ public:
     // Appends to `out`, U+FFFD for what is not valid. False if it is fatal; the decoder is of no use then.
     bool decode(std::string_view bytes, std::string& out, bool last);
     Encoding encoding() const { return _encoding; }
+    // What lies between two pieces as a number, with a mark of the caller; 0 at the start. restore() returns the mark
+    double save(bool mark) const;
+    bool restore(double saved);
 
 private:
     friend struct DecoderSteps;
@@ -53,8 +56,19 @@ private:
 Encoding byte_order_mark(std::string_view bytes, size_t& length);
 // "Decode" of the standard: a byte order mark wins over `encoding`, and is no part of the text
 std::string decode_text(std::string_view bytes, Encoding encoding, Encoding* used = nullptr);
-// The same without a copy for what is UTF-8 already
+// The same without a copy for what is UTF-8 already; the view is of `bytes` or of `storage`
+std::string_view decode_view(std::string_view bytes, Encoding encoding, std::string& storage, Encoding* used = nullptr);
 void decode_in_place(std::string& bytes, Encoding encoding, Encoding* used = nullptr);
+
+// Which encoding text has before its bytes are looked at as text; None if nothing says so
+Encoding type_encoding(std::string_view content_type); // the charset of a Content-Type
+Encoding html_encoding(std::string_view bytes);        // of a <meta> or XML declaration in the first 1024 bytes
+Encoding meta_encoding(std::string_view charset, std::string_view http_equiv, std::string_view content); // of these attributes
+Encoding xml_encoding(std::string_view bytes);
+// By the Content-Type, by @charset, or else what the page or sheet around it has
+Encoding css_encoding(std::string_view bytes, std::string_view content_type, Encoding around);
+// A classic script; `charset` is the attribute of its element
+std::string script_text(std::string_view bytes, std::string_view content_type, std::string_view charset, Encoding around);
 
 // Makes bytes of characters
 class StreamEncoder {
