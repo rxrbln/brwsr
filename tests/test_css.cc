@@ -122,7 +122,7 @@ void test_condition_grammar() {
         CHECK(!eval_media_query(mq, env));
     CHECK(eval_media_query("(foo) or (min-width: 1px)", env) && eval_media_query("(foo), (min-width: 1px)", env));
     for (const char* mq : {"(display-mode: browser)", "(prefers-reduced-motion: no-preference)", "(min-color: 8)", "(color-gamut: srgb)", "(update: fast)",
-                           "(-webkit-min-device-pixel-ratio: 1)", "(min-width: calc(100px + 1em))", "(scripting: enabled)", "(prefers-reduced-motion)"})
+                           "(-webkit-min-device-pixel-ratio: 1)", "(horizontal-viewport-segments: 1)", "not (min-vertical-viewport-segments: 2)", "(min-width: calc(100px + 1em))", "(scripting: enabled)", "(prefers-reduced-motion)"})
         CHECK(eval_media_query(mq, env) == (std::string_view(mq) != "(prefers-reduced-motion)"));
     CHECK(source_size("(max-width: 200px) 10px, (min-width: 100px) calc(50vw - 40px), 7px", env) == env.vw * 0.5f - 40.0f);
     CHECK(source_size("(foo) 10px, 33px", env) == 33.0f && source_size("", env) == env.vw && source_size("50%, 25vw", env) == env.vw * 0.25f);

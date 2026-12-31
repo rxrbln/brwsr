@@ -880,6 +880,7 @@ Condition eval_media_feature(std::string_view cond, const MediaEnv& env) {
         if (name == "resolution") return range(parse_dppx(val, want), env.dpr, want, 0.05f);
         if (name == "color") return range(parse_float(val, want), 8.0f, want, 0.5f);
         if (name == "monochrome" || name == "color-index") return range(parse_float(val, want), 0.0f, want, 0.5f);
+        if (name == "horizontal-viewport-segments" || name == "vertical-viewport-segments") return range(parse_float(val, want), 1.0f, want, 0.5f);
         if (side) return Condition::Unknown;
 
         const bool touch = env.coarse_pointer;
@@ -956,7 +957,7 @@ Condition eval_media_feature(std::string_view cond, const MediaEnv& env) {
         for (const std::string_view on : {"color", "pointer", "any-pointer", "scripting", "width", "height", "device-width", "device-height", "inline-size",
                                           "block-size", "aspect-ratio", "device-aspect-ratio", "orientation", "resolution", "update", "overflow-block",
                                           "overflow-inline", "color-gamut", "dynamic-range", "video-dynamic-range", "display-mode",
-                                          "prefers-color-scheme", "scan", "-webkit-transform-3d", "-webkit-device-pixel-ratio"}) if (f == on) return Condition::True;
+                                          "prefers-color-scheme", "scan", "horizontal-viewport-segments", "vertical-viewport-segments", "-webkit-transform-3d", "-webkit-device-pixel-ratio"}) if (f == on) return Condition::True;
     }
     return Condition::Unknown;
 }
