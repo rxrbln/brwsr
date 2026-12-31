@@ -5,6 +5,7 @@
 #include "layout/layout.h"
 #include "abi/utf8.h"
 #include "core/memory_profile.h"
+#include "core/segment.h"
 #include "core/stack.h"
 #include "core/str.h"
 #include "gfx/svg.h"
@@ -91,17 +92,14 @@ void reorder_rtl_text_in_place(std::string& s) {
     s = std::move(out);
 }
 
-// Collect UTF-8 codepoint boundary offsets: out[0] = 0, out[k] = byte end of k-th codepoint.
-void collect_utf8_boundaries(std::string_view s, std::vector<size_t>& out) {
-    out.clear();
-    out.reserve(s.size() + 1);
-    out.push_back(0);
-    size_t i = 0, n = s.size();
-    while (i < n) {
-        ++i;
-        while (i < n && (static_cast<unsigned char>(s[i]) & 0xC0u) == 0x80u) ++i;
-        out.push_back(i);
-    }
+// Where characters as users see them begin: out[0] = 0, out[k] = end of the k-th one
+void collect_clusters(std::string_view s, std::vector<size_t>& out) {
+    out.assign(1, 0);
+    while (out.back() < s.size()) out.push_back(next_grapheme(s, out.back()));
+}
+
+bool is_ascii(std::string_view s) {
+    return std::all_of(s.begin(), s.end(), [](char c) { return static_cast<unsigned char>(c) < 0x80; });
 }
 
 // Content hash for <svg> rasterization caching across compute_layout() calls
@@ -1369,61 +1367,72 @@ struct LayoutCtx {
         return w;
     }
 
-    // End of the token at i: a space, a preserved newline, or text without a break opportunity (UAX #14, reduced)
-    static size_t next_token(std::string_view t, size_t i, const ComputedStyle& st, bool& break_after) {
+    // The breaks of UAX 14 in the text of a paragraph; none are looked up for ASCII, whose rules are in next_token()
+    struct TextBreaks {
+        std::vector<LineBreak> at;
+        size_t size = 0;
+        bool used = false;
+        explicit TextBreaks(std::string_view text) : size(text.size()), used(!is_ascii(text)) { if (used) line_breaks(text, at); }
+        // The first one behind `pos`
+        size_t behind(size_t pos) const {
+            const auto it = std::upper_bound(at.begin(), at.end(), pos, [](size_t p, const LineBreak& b) { return p < b.at; });
+            return it != at.end() ? it->at : std::string_view::npos;
+        }
+        bool has(size_t pos) const { return pos > 0 && behind(pos - 1) == pos; }
+    };
+
+    // word-break: keep-all has no break between letters, also not between those of Chinese and Japanese
+    static bool between_letters(std::string_view t, size_t pos) {
+        const auto letter = [](std::string_view c) {
+            const WordSpan w = word_at(c, 0);
+            return w.letters;
+        };
+        return pos > 0 && pos < t.size() && letter(t.substr(previous_grapheme(t, pos), pos - previous_grapheme(t, pos))) &&
+               letter(t.substr(pos, next_grapheme(t, pos) - pos));
+    }
+
+    // End of the token at i: a space, a preserved newline, or text without a break opportunity. t is at `base` in the text of the breaks
+    static size_t next_token(std::string_view t, size_t i, const ComputedStyle& st, bool& break_after, const TextBreaks& breaks, size_t base = 0) {
         const bool keep_nl = st.white_space != WhiteSpace::Normal && st.white_space != WhiteSpace::NoWrap;
         break_after = false;
         if (keep_nl && t[i] == '\n') return i + 1;
         if (st.white_space == WhiteSpace::NoWrap || st.white_space == WhiteSpace::Pre) return keep_nl ? std::min(t.find('\n', i), t.size()) : t.size();
         if (t[i] == ' ') {
-            break_after = true;
+            break_after = !breaks.used || base + i + 1 >= breaks.size || breaks.has(base + i + 1);
             return i + 1;
         }
-        auto ideograph = [](uint32_t c) {
-            return (c >= 0x2E80 && c <= 0x9FFF) || (c >= 0xAC00 && c <= 0xD7A3) || (c >= 0xF900 && c <= 0xFAFF) ||
-                   (c >= 0xFF00 && c <= 0xFFEF) || (c >= 0x20000 && c <= 0x3FFFF);
-        };
-        auto opens = [](uint32_t c) {
-            return c == '(' || c == '[' || c == '{' || c == 0x3008 || c == 0x300A || c == 0x300C || c == 0x300E || c == 0x3010 ||
-                   c == 0x3014 || c == 0xFF08 || c == 0xFF3B || c == 0xFF5B || c == 0x2018 || c == 0x201C;
-        };
-        auto never_first = [](uint32_t c) {
-            return c == 0x3001 || c == 0x3002 || c == 0x3009 || c == 0x300B || c == 0x300D || c == 0x300F || c == 0x3011 || c == 0x3015 ||
-                   c == 0x30FB || c == 0x30FC || c == 0xFF01 || c == 0xFF09 || c == 0xFF0C || c == 0xFF0E || c == 0xFF1A || c == 0xFF1B ||
-                   c == 0xFF1F || c == 0xFF3D || c == 0xFF5D || c == 0x2019 || c == 0x201D || c == 0x2026 ||
-                   (c < 0x80 && std::string_view("!),.:;?]}%").find(static_cast<char>(c)) != std::string_view::npos);
-        };
-        uint32_t prev = 0;
-        for (size_t p = i; p < t.size();) {
-            uint32_t c = static_cast<unsigned char>(t[p]);
-            size_t n = 1;
-            if (c >= 0x80) {
-                n = c >= 0xF0 ? 4 : c >= 0xE0 ? 3 : 2;
-                c &= 0x7Fu >> n;
-                for (size_t k = 1; k < n && p + k < t.size(); ++k) c = (c << 6) | (static_cast<unsigned char>(t[p + k]) & 0x3Fu);
-            }
+        if (breaks.used) {
+            const size_t space = std::min({t.find(' ', i), keep_nl ? t.find('\n', i) : std::string_view::npos, t.size()});
+            size_t end = breaks.behind(base + i);
+            while (st.word_break == WordBreak::KeepAll && end != std::string_view::npos && end - base < space && between_letters(t, end - base)) end = breaks.behind(end);
+            if (end == std::string_view::npos || end - base > space) return space;
+            break_after = end - base < space || space == t.size();
+            return end - base;
+        }
+        const auto never_first = [](char c) { return std::string_view("!),.:;?]}%").find(c) != std::string_view::npos; };
+        char prev = 0;
+        for (size_t p = i; p < t.size(); ++p) {
+            const char c = t[p];
             if (c == ' ' || (keep_nl && c == '\n')) return p;
-            if (p > i && !never_first(c) && !opens(prev)) {
-                const bool digit = c >= '0' && c <= '9';
-                if (ideograph(c) || ideograph(prev) || prev == 0x200B || prev == 0x2013 || prev == 0x2014 || (prev == '/' && !digit && c != '/') || (prev == '-' && p > i + 1 && !digit && c != '-')) {
-                    break_after = true;
-                    return p;
-                }
+            const bool digit = c >= '0' && c <= '9';
+            if (p > i && !never_first(c) && !digit && ((prev == '/' && c != '/') || (prev == '-' && p > i + 1 && c != '-'))) {
+                break_after = true;
+                return p;
             }
             prev = c;
-            p = std::min(p + n, t.size());
         }
-        break_after = prev == '-' || prev == 0x200B;
+        break_after = prev == '-';
         return t.size();
     }
 
     // Width of a line of text, as the sum of the tokens that the line builder places
     float measure_words(std::string_view text, const ComputedStyle& st) const {
         const float space_w = space_width(st);
+        const TextBreaks breaks(text);
         float w = 0.0f;
         for (size_t i = 0; i < text.size();) {
             bool brk = false;
-            const size_t end = next_token(text, i, st, brk);
+            const size_t end = next_token(text, i, st, brk, breaks);
             const std::string_view tok = text.substr(i, end - i);
             w += (tok == " " ? space_w : measure_text_spaced(tok, st)) + (i ? st.letter_spacing : 0.0f);
             i = end;
@@ -1492,7 +1501,7 @@ struct LayoutCtx {
             if (it.is_text()) {
                 const float budget = bl.avail - (bl.width() - it.w) - measure_run(ell, it.run);
                 std::vector<size_t> bounds;
-                collect_utf8_boundaries(it.run.text, bounds);
+                collect_clusters(it.run.text, bounds);
                 size_t lo = 0, hi = bounds.empty() ? 0 : bounds.size() - 1;
                 if (measure_run(it.run.text, it.run) <= budget) lo = hi;
                 while (lo < hi) {
@@ -1627,6 +1636,18 @@ struct LayoutCtx {
             run.visible = st.visible;
         };
 
+        const auto soft_hyphen = [](std::string_view word) { return word.ends_with("\xC2\xAD"); };
+        // A line that ends at a soft hyphen shows it
+        const auto wrap_line = [&]() {
+            auto& items = lines.back().items;
+            const auto last = std::find_if(items.rbegin(), items.rend(), [](const LineItem& it) { return it.is_content(); });
+            if (last != items.rend() && last->is_text() && soft_hyphen(last->run.text)) {
+                last->run.text += '-';
+                last->w += measure_text_spaced("-", *last->piece->style) + last->run.letter_spacing;
+            }
+            flush_line();
+        };
+
         struct Tok {
             InlinePiece* piece;
             std::string_view word;
@@ -1635,13 +1656,19 @@ struct LayoutCtx {
         };
         std::vector<Tok> toks;
         bool can_break = false; // before the next token
+        // Words go on through inline elements, so the breaks are those of the whole text
+        std::string all;
+        if (std::any_of(pieces.begin(), pieces.end(), [](const InlinePiece& p) { return p.kind == Kind::Text && !is_ascii(p.text); }))
+            for (const InlinePiece& p : pieces) all += p.kind == Kind::Text ? std::string_view(p.text) : p.kind == Kind::Box ? "\xEF\xBF\xBC" : p.kind == Kind::Br ? "\n" : "";
+        const TextBreaks breaks(all);
+        size_t base = 0;
         for (InlinePiece& p : pieces) {
             if (p.kind == Kind::Text) {
                 const ComputedStyle& st = *p.style;
                 const float space_w = space_width(st);
                 for (size_t i = 0; i < p.text.size();) {
                     bool after = false;
-                    const size_t end = next_token(p.text, i, st, after);
+                    const size_t end = next_token(p.text, i, st, after, breaks, base);
                     Tok t{&p, std::string_view(p.text).substr(i, end - i)};
                     t.space = t.word == " ";
                     t.newline = t.word == "\n" && st.white_space != WhiteSpace::Normal && st.white_space != WhiteSpace::NoWrap;
@@ -1652,8 +1679,10 @@ struct LayoutCtx {
                     toks.push_back(t);
                     i = end;
                 }
+                base += p.text.size();
                 continue;
             }
+            base += p.kind == Kind::Box ? 3 : p.kind == Kind::Br ? 1 : 0;
             Tok t{&p, {}};
             t.newline = p.kind == Kind::Br;
             t.w = p.kind == Kind::Box ? p.box->border_box.w + p.box->mar_l + p.box->mar_r : p.w;
@@ -1688,10 +1717,11 @@ struct LayoutCtx {
                 ++end;
             } while (end < toks.size() && !toks[end].break_before);
 
+            if (const Tok& last = toks[end - 1]; end < toks.size() && soft_hyphen(last.word)) fit_w += measure_text_spaced("-", *last.piece->style);
             const Tok& first = toks[ti];
             const bool collapsible = first.space && collapses_spaces(*first.piece->style);
             const bool breaks_all = first.piece->kind == Kind::Text && !first.space && first.piece->style->word_break == WordBreak::BreakAll;
-            if (content && !collapsible && !breaks_all && cur_x + fit_w > lines.back().avail + kFitTolerance) flush_line();
+            if (content && !collapsible && !breaks_all && cur_x + fit_w > lines.back().avail + kFitTolerance) wrap_line();
             // CSS 2.1 9.5: a line that is too short beside a float moves down
             while (use_floats && !content && !collapsible && fit_w > lines.back().avail + kFitTolerance) {
                 float next = 1e9f;
@@ -1719,14 +1749,14 @@ struct LayoutCtx {
                 if (!content && t.space && collapses_spaces(st)) continue;
                 const bool wrap = st.white_space != WhiteSpace::NoWrap && st.white_space != WhiteSpace::Pre;
                 const float full = lines.back().avail + kFitTolerance;
-                if (!wrap || t.space || (st.word_break == WordBreak::Normal && st.overflow_wrap == OverflowWrap::Normal) ||
+                if (!wrap || t.space || (st.word_break < WordBreak::BreakAll && st.overflow_wrap == OverflowWrap::Normal) ||
                     (st.word_break == WordBreak::BreakAll ? cur_x + t.w <= full : t.w <= full)) {
                     place_text(p, t.word, t.w, t.space_w);
                     continue;
                 }
                 // word-break: break-all, overflow-wrap: as many characters as fit
                 std::vector<size_t> bounds;
-                collect_utf8_boundaries(t.word, bounds);
+                collect_clusters(t.word, bounds);
                 for (size_t i = 0; i + 1 < bounds.size();) {
                     const float room = lines.back().avail - cur_x + kFitTolerance;
                     size_t lo = i, hi = bounds.size() - 1;
@@ -2136,7 +2166,7 @@ struct LayoutCtx {
 
     float widest_character(std::string_view word, const ComputedStyle& st) const {
         std::vector<size_t> bounds;
-        collect_utf8_boundaries(word, bounds);
+        collect_clusters(word, bounds);
         float w = 0.0f;
         for (size_t i = 0; i + 1 < bounds.size(); ++i) w = std::max(w, measure_text_spaced(word.substr(bounds[i], bounds[i + 1] - bounds[i]), st));
         return w;
@@ -2238,15 +2268,17 @@ struct LayoutCtx {
                     if (t.back() == ' ') flush_word();
                     return;
                 }
-                const bool any = pst.word_break != WordBreak::Normal || pst.overflow_wrap == OverflowWrap::Anywhere;
+                const bool any = pst.word_break >= WordBreak::BreakAll || pst.overflow_wrap == OverflowWrap::Anywhere;
+                const TextBreaks breaks(t);
                 for (size_t pos = 0; pos < t.size();) {
                     bool after = false;
-                    const size_t end = next_token(t, pos, pst, after);
+                    const size_t end = next_token(t, pos, pst, after, breaks);
                     const std::string_view w = std::string_view(t).substr(pos, end - pos);
                     pos = end;
                     if (w == " " || w == "\n") flush_word();
                     else if (any) best = std::max(best, widest_character(w, pst));
                     else cur_word_w += measure_text_spaced(w, pst);
+                    if (after && w.ends_with("\xC2\xAD")) cur_word_w += measure_text_spaced("-", pst);
                     if (after) flush_word();
                 }
                 return;

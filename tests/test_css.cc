@@ -3155,6 +3155,36 @@ void test_width_by_ratio() {
     }
 }
 
+// UAX 14, also through inline elements; no line begins with a comma
+void test_line_breaks() {
+    Browser b(1280, 800, true);
+    b.load_html(R"_(<!DOCTYPE html><meta charset=utf-8><style>div{font-size:16px;white-space:normal}</style>
+        <div id=a style="width:49px">你好，世界</div><div id=b style="width:33px">你好，世界</div>
+        <div id=c style="width:17px">漢<b>字</b>漢</div><div id=d style="width:17px;word-break:keep-all">你好 世界</div>
+        <div id=e style="width:1px">café—bar a b “x”</div><div id=f style="width:1px;word-break:break-all">éa</div>
+        <div id=g style="width:1px">Do­nau</div><div id=h>Do­nau</div>)_", Url::parse("https://lines.test/"));
+    b.update();
+    const auto lines = [&](const char* id) {
+        std::string out;
+        float y = -1.0f;
+        std::vector<const LayoutBox*> todo{b.layout_root()->find_box(b.document()->get_element_by_id(id))};
+        if (!todo[0]) return out;
+        for (const auto& run : todo[0]->inline_runs) {
+            const float base = run.rect.y + run.rect.h;
+            if (y >= 0.0f && base > y + 4.0f) out += '|';
+            y = base;
+            out += run.text;
+        }
+        return out;
+    };
+    const char* const want[][2] = {{"a", "你好，|世界"}, {"b", "你|好，|世界"}, {"c", "漢|字|漢"},
+                                   {"d", "你好|世界"}, {"e", "café|—|bar|a b|“x”"}, {"f", "é|a"}, {"g", "Do­-|nau"}, {"h", "Do­nau"}};
+    for (const auto& w : want) {
+        CHECK(lines(w[0]) == w[1]);
+        if (lines(w[0]) != w[1]) std::fprintf(stderr, "%s: %s\n", w[0], lines(w[0]).c_str());
+    }
+}
+
 // Media queries of a frame follow its size
 void test_frame_media_queries() {
     Browser b(1600, 700, true);
@@ -3256,6 +3286,7 @@ void run_css_tests() {
     test_repaint_without_layout();
     test_frame_media_queries();
     test_width_by_ratio();
+    test_line_breaks();
     test_scroll_positions();
     test_scroll_events();
     test_scroll_styles();

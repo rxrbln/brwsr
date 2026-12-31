@@ -159,7 +159,7 @@ void parse_css_font_family(std::string_view val, FontFamily& out_generic,
                            std::shared_ptr<const FontFamilyList>& out_stack);
 enum class ObjectFit : uint8_t { Fill, Cover, Contain, None, ScaleDown };
 enum class BgSize : uint8_t { Auto, Cover, Contain, Explicit };
-enum class WordBreak : uint8_t { Normal, BreakAll, BreakWord };
+enum class WordBreak : uint8_t { Normal, KeepAll, BreakAll, BreakWord };
 enum class OverflowWrap : uint8_t { Normal, BreakWord, Anywhere };
 enum class Direction : uint8_t { Ltr, Rtl };
 enum class WritingMode : uint8_t { HorizontalTb, VerticalRl, VerticalLr };

@@ -3693,7 +3693,7 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
     case PropId::WordBreak:
         if (ascii_ieq(val, "break-all")) st.word_break = WordBreak::BreakAll;
         else if (ascii_ieq(val, "break-word")) st.word_break = WordBreak::BreakWord;
-        else st.word_break = WordBreak::Normal;
+        else st.word_break = ascii_ieq(val, "keep-all") ? WordBreak::KeepAll : WordBreak::Normal;
         break;
     case PropId::OverflowWrap:
     case PropId::WordWrap:
