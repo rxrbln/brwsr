@@ -9183,13 +9183,14 @@ void test_phase1_gfx_webgl_svg_avif_woff_security() {
 #ifndef BRWSR_KRNL
         std::atomic<bool> done{false};
         std::shared_ptr<Image> img = c.image();
+        bool sizes_match = true; // the check counters belong to the main thread
         std::thread reader([&]() {
             while (!done.load(std::memory_order_acquire)) {
                 (void)img->valid();
                 std::lock_guard<std::mutex> lk(img->pixels_mu);
                 if (img->valid_unlocked()) {
                     const size_t expect = static_cast<size_t>(img->width) * static_cast<size_t>(img->height) * 4u;
-                    CHECK(img->active_rgba().size() == expect);
+                    sizes_match &= img->active_rgba().size() == expect;
                 }
             }
         });
@@ -9200,6 +9201,7 @@ void test_phase1_gfx_webgl_svg_avif_woff_security() {
         }
         done.store(true, std::memory_order_release);
         reader.join();
+        CHECK(sizes_match);
 #endif
     }
 
