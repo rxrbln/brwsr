@@ -3464,6 +3464,11 @@ uint32_t context_document_id(const JSRuntime* rt, const DomBridge* b) {
     return responsible_document_id(b, static_cast<uint32_t>(toNumber(rt->alsContext)));
 }
 
+// The document that runs itself, also if it has its origin from another one
+uint32_t running_document_id(const JSRuntime* rt, const DomBridge* b) {
+    return isNum(rt->alsContext) ? static_cast<uint32_t>(asNum(rt->alsContext)) : b->root_document;
+}
+
 // The document that contains an iframe element, or the one that runs while the element is in no document
 uint32_t embedding_document_id(const DomBridge* b, const Node* iframe) {
     const Node* top = iframe;
@@ -22625,7 +22630,7 @@ void init_dom_bindings(DomBridge* b) {
         const auto result = [&](const std::optional<std::string>& v) { return v ? fromPtr(TAG_STR, r->newString(*v)) : JS_NULL; };
         const int op = static_cast<int>(asNum(a[1]));
         const std::string url = op >= 3 ? document_url(br, context_document_id(r, br)) : std::string();
-        const StorageWriter by{br->storage, isNum(r->alsContext) ? static_cast<uint32_t>(asNum(r->alsContext)) : 0u, url};
+        const StorageWriter by{br->storage, running_document_id(r, br), url};
         switch (op) {
         case 0: return fromNum(static_cast<double>(area.size()));
         case 1: return argc > 2 && isNum(a[2]) ? result(area.key(static_cast<size_t>(asNum(a[2])))) : JS_NULL;
@@ -22674,7 +22679,8 @@ void init_dom_bindings(DomBridge* b) {
     }, "__brwsr_idb_load"));
 
     set_hook(b, rt, "__brwsr_idb_client", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal*, u32) -> JSVal {
-        return isNum(r->alsContext) ? r->alsContext : fromNum(0);
+        const auto* br = get_bridge(r);
+        return br ? fromNum(running_document_id(r, br)) : JS_UNDEF;
     }, "__brwsr_idb_client"));
 
     set_hook(b, rt, "__brwsr_document_shown", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
