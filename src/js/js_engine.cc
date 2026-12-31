@@ -3414,6 +3414,14 @@ JSVal inline_handler(DomBridge* b, Node* n, const std::string& attr, const std::
 
 bool dispatch_event_internal_impl(DomBridge* b, uint32_t start_nid, JSVal ev_val, bool bubbles);
 
+// on... attributes of <body> that belong to the window (_bodyWindowEvents in the prelude); all others are its own
+bool is_body_window_event(std::string_view type) {
+    static const std::unordered_set<std::string_view> kTypes = {
+        "blur", "error", "focus", "load", "resize", "scroll", "afterprint", "beforeprint", "beforeunload", "hashchange", "languagechange",
+        "message", "messageerror", "offline", "online", "pagehide", "pageshow", "popstate", "rejectionhandled", "storage", "unhandledrejection", "unload"};
+    return kTypes.contains(type);
+}
+
 [[gnu::noinline]] bool dispatch_event_internal(DomBridge* b, uint32_t start_nid, JSVal ev_val, bool bubbles) {
     if (!b || !b->rt || b->detached || !isTag(ev_val, TAG_OBJ)) return false;
     JSRuntime* rt = b->rt;
@@ -3715,7 +3723,7 @@ bool dispatch_event_internal_impl(DomBridge* b, uint32_t start_nid, JSVal ev_val
                 if (isTag(rt->getProp(rt->globalThisVal, pid_idl), TAG_FUNC)) {
                     has_any_listener = true; break;
                 }
-                if (b->doc) {
+                if (b->doc && is_body_window_event(ev_type)) {
                     if (Node* bd = b->doc->body(); bd && bd->is_element() && bd->has_attr(on_attr_name)) {
                         has_any_listener = true; break;
                     }
@@ -3822,8 +3830,8 @@ bool dispatch_event_internal_impl(DomBridge* b, uint32_t start_nid, JSVal ev_val
                 else if (v == JS_NULL && nid != kWinNodeId) idl_fn = JS_NULL; // attribute handler was cleared
             }
             if (idl_fn == JS_UNDEF) {
-                if (nid == kWinNodeId && b->doc) {
-                    attr_node = b->doc->body();
+                if (nid == kWinNodeId) {
+                    if (b->doc && is_body_window_event(ev_type)) attr_node = b->doc->body();
                 } else if (nid != kDocNodeId) {
                     attr_node = find_node(b, nid);
                 }

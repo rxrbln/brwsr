@@ -606,6 +606,15 @@ void test_idb_files() {
     ::unsetenv("BRWSR_STORAGE_DIR");
 }
 
+// A handler of <body> runs there; only those of the window's own events belong to the window
+void test_body_handlers() {
+    Page p("<html><body onclick=\"seen.push('body', this === document.body)\" onmessage=\"seen.push('window', this === window)\"><p id=p>x</p></body></html>");
+    p.eval("var seen = []; document.getElementById('p').click();");
+    CHECK(p.expect("seen.join()", "body,true"));
+    CHECK(p.expect("seen.length = 0; document.documentElement.click(); seen.length", "0"));
+    CHECK(p.expect("window.dispatchEvent(new Event('message')); seen.join()", "window,true"));
+}
+
 void test_text_decoder() {
     Page p("<body></body>");
     const std::string codes = "var codes = s => [...s].map(c => c.codePointAt(0).toString(16)).join('+'), bytes = (...b) => new Uint8Array(b); ";
@@ -988,6 +997,7 @@ void run_frame_tests() {
     test_idb_place();
     test_idb_transactions();
     test_idb_files();
+    test_body_handlers();
     test_text_decoder();
     test_clone_values();
     test_clone_robustness();
