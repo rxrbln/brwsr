@@ -6,6 +6,8 @@
 #include "core/str.h"
 #include "css/invalidation.h"
 
+#include <algorithm>
+#include <cstdio>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -588,6 +590,190 @@ std::string Node::selected_option_label() const {
     return std::string(trim_view(label));
 }
 
+bool is_contenteditable(const Node* n) {
+    for (const Node* cur = n; cur; cur = cur->parent) {
+        if (!cur->is_element()) continue;
+        if (const std::string* ce = cur->find_attr_lower("contenteditable")) {
+            if (ce->empty() || ascii_ieq(*ce, "true") || ascii_ieq(*ce, "plaintext-only")) return true;
+            if (ascii_ieq(*ce, "false")) return false;
+        }
+    }
+    return false;
+}
+
+bool is_plaintext_only_editable(const Node* n) {
+    for (const Node* cur = n; cur; cur = cur->parent) {
+        if (!cur->is_element()) continue;
+        if (const std::string* ce = cur->find_attr_lower("contenteditable")) {
+            if (ascii_ieq(*ce, "plaintext-only")) return true;
+            if (ce->empty() || ascii_ieq(*ce, "true") || ascii_ieq(*ce, "false")) return false;
+        }
+    }
+    return false;
+}
+
+Node* editable_host(Node* n) {
+    Node* host = nullptr;
+    for (Node* cur = n; cur; cur = cur->parent) {
+        if (!cur->is_element()) continue;
+        if (const std::string* ce = cur->find_attr_lower("contenteditable")) {
+            if (ascii_ieq(*ce, "false")) return host;
+            if (ce->empty() || ascii_ieq(*ce, "true") || ascii_ieq(*ce, "plaintext-only")) {
+                host = cur;
+            }
+        }
+    }
+    return host;
+}
+
+bool normalize_hex_color(std::string_view in, std::string& out) {
+    std::string_view s = trim_view(in);
+    if (s.size() != 7 || s[0] != '#') return false;
+    std::string norm;
+    norm.reserve(7);
+    norm.push_back('#');
+    for (size_t i = 1; i < 7; ++i) {
+        char c = s[i];
+        if (c >= '0' && c <= '9') norm.push_back(c);
+        else if (c >= 'a' && c <= 'f') norm.push_back(c);
+        else if (c >= 'A' && c <= 'F') norm.push_back(static_cast<char>(c - 'A' + 'a'));
+        else return false;
+    }
+    out = std::move(norm);
+    return true;
+}
+
+int days_in_month(int year, int month) {
+    static constexpr int kDays[12] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
+    if (month < 1 || month > 12) return 31;
+    if (month == 2) {
+        const bool leap = (year % 4 == 0) && ((year % 100 != 0) || (year % 400 == 0));
+        return leap ? 29 : 28;
+    }
+    return kDays[month - 1];
+}
+
+namespace {
+bool parse_uint_digits(std::string_view s, int& out) {
+    if (s.empty()) return false;
+    int v = 0;
+    for (char c : s) {
+        if (c < '0' || c > '9') return false;
+        v = v * 10 + (c - '0');
+    }
+    out = v;
+    return true;
+}
+} // namespace
+
+bool parse_iso_date(std::string_view in, int& year, int& month, int& day) {
+    std::string_view s = trim_view(in);
+    if (s.size() != 10 || s[4] != '-' || s[7] != '-') return false;
+    int y = 0, m = 0, d = 0;
+    if (!parse_uint_digits(s.substr(0, 4), y) ||
+        !parse_uint_digits(s.substr(5, 2), m) ||
+        !parse_uint_digits(s.substr(8, 2), d)) {
+        return false;
+    }
+    if (y < 1 || y > 9999 || m < 1 || m > 12) return false;
+    if (d < 1 || d > days_in_month(y, m)) return false;
+    year = y;
+    month = m;
+    day = d;
+    return true;
+}
+
+std::string format_iso_date(int year, int month, int day) {
+    year = std::clamp(year, 1, 9999);
+    month = std::clamp(month, 1, 12);
+    day = std::clamp(day, 1, days_in_month(year, month));
+    char buf[16];
+    std::snprintf(buf, sizeof(buf), "%04d-%02d-%02d", year, month, day);
+    return std::string(buf);
+}
+
+void step_iso_date(int& year, int& month, int& day, int segment, int delta) {
+    if (delta == 0) return;
+    if (segment == 0) {
+        year = std::clamp(year + delta, 1, 9999);
+        day = std::min(day, days_in_month(year, month));
+    } else if (segment == 1) {
+        int total_m = (year * 12 + (month - 1)) + delta;
+        if (total_m < 12) total_m = 12;
+        if (total_m > 9999 * 12 + 11) total_m = 9999 * 12 + 11;
+        year = total_m / 12;
+        month = (total_m % 12) + 1;
+        day = std::min(day, days_in_month(year, month));
+    } else {
+        int rem = delta;
+        while (rem > 0) {
+            int dim = days_in_month(year, month);
+            if (day + rem <= dim) {
+                day += rem;
+                rem = 0;
+            } else {
+                rem -= (dim - day + 1);
+                day = 1;
+                if (++month > 12) {
+                    month = 1;
+                    if (year < 9999) ++year;
+                }
+            }
+        }
+        while (rem < 0) {
+            if (day + rem >= 1) {
+                day += rem;
+                rem = 0;
+            } else {
+                rem += day;
+                if (--month < 1) {
+                    month = 12;
+                    if (year > 1) --year;
+                }
+                day = days_in_month(year, month);
+            }
+        }
+    }
+}
+
+bool parse_iso_time(std::string_view in, int& hour, int& minute) {
+    std::string_view s = trim_view(in);
+    if (s.size() != 5 && s.size() != 8) return false;
+    if (s[2] != ':') return false;
+    if (s.size() == 8 && s[5] != ':') return false;
+    int hh = 0, mm = 0, ss = 0;
+    if (!parse_uint_digits(s.substr(0, 2), hh) ||
+        !parse_uint_digits(s.substr(3, 2), mm)) {
+        return false;
+    }
+    if (s.size() == 8) {
+        if (!parse_uint_digits(s.substr(6, 2), ss) || ss < 0 || ss > 59) return false;
+    }
+    if (hh < 0 || hh > 23 || mm < 0 || mm > 59) return false;
+    hour = hh;
+    minute = mm;
+    return true;
+}
+
+std::string format_iso_time(int hour, int minute) {
+    hour = std::clamp(hour, 0, 23);
+    minute = std::clamp(minute, 0, 59);
+    char buf[16];
+    std::snprintf(buf, sizeof(buf), "%02d:%02d", hour, minute);
+    return std::string(buf);
+}
+
+void step_iso_time(int& hour, int& minute, int segment, int delta) {
+    if (delta == 0) return;
+    if (segment == 0) {
+        hour = ((hour + delta) % 24 + 24) % 24;
+    } else {
+        int total = ((hour * 60 + minute + delta) % (24 * 60) + (24 * 60)) % (24 * 60);
+        hour = total / 60;
+        minute = total % 60;
+    }
+}
+
 std::string Node::get_control_value() const {
     if (!is_element()) return {};
     if (tag == "select") {
@@ -596,9 +782,27 @@ std::string Node::get_control_value() const {
         if (opt->has_attr_lower("value")) return std::string(opt->attr_lower("value"));
         return std::string(trim_view(opt->text_content()));
     }
-    if (_form_state && _form_state->value_dirty) return _form_state->value;
-    if (tag == "textarea") return text_content();
-    return std::string(attr_lower("value"));
+    std::string raw;
+    if (_form_state && _form_state->value_dirty) raw = _form_state->value;
+    else if (tag == "textarea") raw = text_content();
+    else raw = std::string(attr_lower("value"));
+
+    if (tag == "input") {
+        std::string_view t = attr_lower("type");
+        if (ascii_ieq(t, "color")) {
+            std::string norm;
+            return normalize_hex_color(raw, norm) ? norm : std::string("#000000");
+        }
+        if (ascii_ieq(t, "date") && !raw.empty()) {
+            int y = 0, m = 0, d = 0;
+            return parse_iso_date(raw, y, m, d) ? format_iso_date(y, m, d) : std::string{};
+        }
+        if (ascii_ieq(t, "time") && !raw.empty()) {
+            int hh = 0, mm = 0;
+            return parse_iso_time(raw, hh, mm) ? format_iso_time(hh, mm) : std::string{};
+        }
+    }
+    return raw;
 }
 
 void Node::set_control_value(std::string_view v) {
@@ -618,8 +822,22 @@ void Node::set_control_value(std::string_view v) {
         }
         return;
     }
+    std::string sanitized(v.data(), v.size());
+    if (tag == "input") {
+        std::string_view t = attr_lower("type");
+        if (ascii_ieq(t, "color")) {
+            std::string norm;
+            sanitized = normalize_hex_color(v, norm) ? std::move(norm) : std::string("#000000");
+        } else if (ascii_ieq(t, "date") && !v.empty()) {
+            int y = 0, m = 0, d = 0;
+            sanitized = parse_iso_date(v, y, m, d) ? format_iso_date(y, m, d) : std::string{};
+        } else if (ascii_ieq(t, "time") && !v.empty()) {
+            int hh = 0, mm = 0;
+            sanitized = parse_iso_time(v, hh, mm) ? format_iso_time(hh, mm) : std::string{};
+        }
+    }
     if (!_form_state) _form_state = std::make_unique<FormControlState>();
-    _form_state->value.assign(v.data(), v.size());
+    _form_state->value = std::move(sanitized);
     _form_state->value_dirty = true;
     if (caret_pos > _form_state->value.size()) caret_pos = _form_state->value.size();
 }

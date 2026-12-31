@@ -151,6 +151,8 @@ struct DomBridge {
     JSObject*   focus_event_proto = nullptr;
     JSObject*   input_event_proto = nullptr;
     JSObject*   touch_event_proto = nullptr;
+    JSObject*   drag_event_proto = nullptr;
+    JSVal       active_data_transfer = JS_NULL;
     JSObject*   html_collection_proto = nullptr;
     JSObject*   node_list_proto = nullptr;
     JSObject*   doc_obj = nullptr;
@@ -205,6 +207,7 @@ struct DomBridge {
     u32         pid_ev_repeat = UINT32_MAX;
     u32         pid_ev_data = UINT32_MAX;
     u32         pid_ev_inputType = UINT32_MAX;
+    u32         pid_ev_dataTransfer = UINT32_MAX;
     u32         pid_ev_submitter = UINT32_MAX;
     u32         pid_on_mousemove = UINT32_MAX;
     u32         pid_on_pointermove = UINT32_MAX;
@@ -4594,6 +4597,12 @@ constexpr const char* kWebApiPrelude = R"JS(
     set popoverTargetElement(v) { _setPopoverTargetEl(this, v); }
     get popoverTargetAction() { return _getPopoverTargetAction(this); }
     set popoverTargetAction(v) { _setPopoverTargetAction(this, v); }
+    get list() {
+      const id = this.getAttribute('list');
+      if (!id || !G.document) return null;
+      const el = G.document.getElementById(id);
+      return (el && el.localName === 'datalist') ? el : null;
+    }
   }
   class HTMLButtonElement extends HTMLElement {
     get formAction() {
@@ -7087,22 +7096,26 @@ constexpr const char* kWebApiPrelude = R"JS(
   }
   Range.START_TO_START = 0; Range.START_TO_END = 1; Range.END_TO_END = 2; Range.END_TO_START = 3;
   class Selection {
-    constructor() { this._ranges = []; }
+    constructor() {
+      this._ranges = [];
+      this._anchorNode = null; this._anchorOffset = 0;
+      this._focusNode = null; this._focusOffset = 0;
+    }
     get rangeCount() { return this._ranges.length; }
     get isCollapsed() { return this._ranges.length === 0 || this._ranges[0].collapsed; }
-    get anchorNode() { return this._ranges.length ? this._ranges[0].startContainer : null; }
-    get anchorOffset() { return this._ranges.length ? this._ranges[0].startOffset : 0; }
-    get focusNode() { return this._ranges.length ? this._ranges[0].endContainer : null; }
-    get focusOffset() { return this._ranges.length ? this._ranges[0].endOffset : 0; }
+    get anchorNode() { return this._ranges.length ? (this._anchorNode || this._ranges[0].startContainer) : null; }
+    get anchorOffset() { return this._ranges.length ? (this._anchorNode ? this._anchorOffset : this._ranges[0].startOffset) : 0; }
+    get focusNode() { return this._ranges.length ? (this._focusNode || this._ranges[0].endContainer) : null; }
+    get focusOffset() { return this._ranges.length ? (this._focusNode ? this._focusOffset : this._ranges[0].endOffset) : 0; }
     get type() { return this._ranges.length ? (this.isCollapsed ? 'Caret' : 'Range') : 'None'; }
     getRangeAt(i) {
       const idx = i | 0;
       if (idx < 0 || idx >= this._ranges.length) throw new RangeError('IndexSizeError: Invalid range index');
       return this._ranges[idx];
     }
-    addRange(r) { if (r) this._ranges.push(r); }
-    removeRange(r) { const i = this._ranges.indexOf(r); if (i >= 0) this._ranges.splice(i, 1); }
-    removeAllRanges() { this._ranges.length = 0; }
+    addRange(r) { if (r) { this._anchorNode = null; this._focusNode = null; this._ranges.push(r); } }
+    removeRange(r) { const i = this._ranges.indexOf(r); if (i >= 0) { this._ranges.splice(i, 1); this._anchorNode = null; this._focusNode = null; } }
+    removeAllRanges() { this._ranges.length = 0; this._anchorNode = null; this._focusNode = null; }
     empty() { this.removeAllRanges(); }
     collapse(node, offset) {
       if (!node) { this.removeAllRanges(); return; }
@@ -7110,13 +7123,15 @@ constexpr const char* kWebApiPrelude = R"JS(
       r.setStart(node, offset | 0);
       r.collapse(true);
       this._ranges = [r];
+      this._anchorNode = node; this._anchorOffset = offset | 0;
+      this._focusNode = node; this._focusOffset = offset | 0;
     }
-    collapseToStart() { if (this._ranges.length) this._ranges[0].collapse(true); }
-    collapseToEnd() { if (this._ranges.length) this._ranges[0].collapse(false); }
+    collapseToStart() { if (this._ranges.length) { this._ranges[0].collapse(true); this._anchorNode = null; this._focusNode = null; } }
+    collapseToEnd() { if (this._ranges.length) { this._ranges[0].collapse(false); this._anchorNode = null; this._focusNode = null; } }
     setPosition(node, offset) { this.collapse(node, offset); }
     extend(node, offset) {
       if (!this._ranges.length) { this.collapse(node, offset); return; }
-      this._ranges[0].setEnd(node, offset | 0);
+      this.setBaseAndExtent(this.anchorNode, this.anchorOffset, node, offset | 0);
     }
     setBaseAndExtent(an, ao, fn, fo) {
       const r = new Range();
@@ -7126,8 +7141,10 @@ constexpr const char* kWebApiPrelude = R"JS(
         r.setStart(fn, fo | 0); r.setEnd(an, ao | 0);
       }
       this._ranges = [r];
+      this._anchorNode = an; this._anchorOffset = ao | 0;
+      this._focusNode = fn; this._focusOffset = fo | 0;
     }
-    selectAllChildren(node) { const r = new Range(); r.selectNodeContents(node); this._ranges = [r]; }
+    selectAllChildren(node) { const r = new Range(); r.selectNodeContents(node); this._ranges = [r]; this._anchorNode = null; this._focusNode = null; }
     deleteFromDocument() { if (this._ranges.length) this._ranges[0].deleteContents(); }
     containsNode(node, partial) {
       return this._ranges.some(r => partial ? r.intersectsNode(node) : (r._isContained(node) || r.startContainer === node || r.endContainer === node));
@@ -18577,6 +18594,7 @@ void init_dom_bindings(DomBridge* b) {
     b->pid_ev_repeat           = rt->internProp("repeat");
     b->pid_ev_data             = rt->internProp("data");
     b->pid_ev_inputType        = rt->internProp("inputType");
+    b->pid_ev_dataTransfer     = rt->internProp("dataTransfer");
     b->pid_ev_submitter        = rt->internProp("submitter");
     b->pid_on_mousemove        = rt->internProp("onmousemove");
     b->pid_on_pointermove      = rt->internProp("onpointermove");
@@ -22052,6 +22070,7 @@ void init_dom_bindings(DomBridge* b) {
     b->focus_event_proto = get_ctor_proto("FocusEvent");
     b->input_event_proto = get_ctor_proto("InputEvent");
     b->touch_event_proto = get_ctor_proto("TouchEvent");
+    b->drag_event_proto = get_ctor_proto("DragEvent");
     b->html_collection_proto = get_ctor_proto("HTMLCollection");
     b->node_list_proto = get_ctor_proto("NodeList");
     if (b->html_collection_proto) rt->markProtoChain(b->html_collection_proto);
@@ -22462,6 +22481,8 @@ void mark_dom_bridge_roots(JSRuntime* rt, void* userdata) {
     if (b->focus_event_proto) rt->markObj(b->focus_event_proto);
     if (b->input_event_proto) rt->markObj(b->input_event_proto);
     if (b->touch_event_proto) rt->markObj(b->touch_event_proto);
+    if (b->drag_event_proto) rt->markObj(b->drag_event_proto);
+    if (b->active_data_transfer != JS_NULL) rt->markVal(b->active_data_transfer);
     if (b->html_collection_proto) rt->markObj(b->html_collection_proto);
     if (b->node_list_proto) rt->markObj(b->node_list_proto);
     rt->markVal(b->ce_upgrade_fn);
@@ -23993,6 +24014,170 @@ bool JsEngine::dispatch_window_event(std::string_view event_type) {
     });
 }
 
+namespace {
+size_t utf8_byte_to_utf16_off(std::string_view s, size_t byte_off) {
+    const size_t limit = std::min(byte_off, s.size());
+    size_t u16 = 0;
+    size_t i = 0;
+    while (i < limit) {
+        unsigned char c = static_cast<unsigned char>(s[i]);
+        if (c < 0x80u) {
+            ++u16;
+            ++i;
+        } else if ((c & 0xE0u) == 0xC0u) {
+            ++u16;
+            i += 2;
+        } else if ((c & 0xF0u) == 0xE0u) {
+            ++u16;
+            i += 3;
+        } else if ((c & 0xF8u) == 0xF0u) {
+            u16 += 2; // surrogate pair in UTF-16
+            i += 4;
+        } else {
+            ++u16;
+            ++i;
+        }
+    }
+    return u16;
+}
+} // namespace
+
+void JsEngine::set_selection(Node* anchor_node, size_t anchor_offset, Node* focus_node, size_t focus_offset,
+                             bool fire_selectionchange) {
+    if (!anchor_node || !focus_node) {
+        clear_selection(fire_selectionchange);
+        return;
+    }
+    host_call(_impl->active, kHandlerBudgetMs, false, [&](DomBridge& br, JSRuntime& rt) {
+        JSVal get_sel = rt.globals[rt.internGlobal("getSelection")];
+        if (!isTag(get_sel, TAG_FUNC)) return false;
+        JSVal roots[4] = {JS_UNDEF, JS_UNDEF, JS_UNDEF, JS_UNDEF};
+        GcFrame gf{rt.gcTop, roots, 4};
+        rt.gcTop = &gf;
+        roots[0] = rt.call(get_sel, rt.globalThisVal, nullptr, 0);
+        if (!isTag(roots[0], TAG_OBJ)) { rt.gcTop = gf.prev; return false; }
+        JSObject* sel_obj = asPtr<JSObject>(roots[0]);
+        roots[1] = rt.getObjProp(sel_obj, rt.internProp("setBaseAndExtent"));
+        if (!isTag(roots[1], TAG_FUNC)) { rt.gcTop = gf.prev; return false; }
+        roots[2] = wrap_node(&br, anchor_node);
+        roots[3] = wrap_node(&br, focus_node);
+        size_t ao = anchor_node->is_text() ? utf8_byte_to_utf16_off(anchor_node->text, anchor_offset) : anchor_offset;
+        size_t fo = focus_node->is_text() ? utf8_byte_to_utf16_off(focus_node->text, focus_offset) : focus_offset;
+        JSVal args[4] = {roots[2], fromNum(static_cast<double>(ao)), roots[3], fromNum(static_cast<double>(fo))};
+        rt.call(roots[1], roots[0], args, 4);
+        rt.gcTop = gf.prev;
+        if (fire_selectionchange) {
+            fire_event(br, rt, nullptr, "selectionchange", nullptr);
+        }
+        return true;
+    });
+}
+
+void JsEngine::clear_selection(bool fire_selectionchange) {
+    host_call(_impl->active, kHandlerBudgetMs, false, [&](DomBridge& br, JSRuntime& rt) {
+        JSVal get_sel = rt.globals[rt.internGlobal("getSelection")];
+        if (!isTag(get_sel, TAG_FUNC)) return false;
+        JSVal roots[2] = {JS_UNDEF, JS_UNDEF};
+        GcFrame gf{rt.gcTop, roots, 2};
+        rt.gcTop = &gf;
+        roots[0] = rt.call(get_sel, rt.globalThisVal, nullptr, 0);
+        if (isTag(roots[0], TAG_OBJ)) {
+            roots[1] = rt.getObjProp(asPtr<JSObject>(roots[0]), rt.internProp("removeAllRanges"));
+            if (isTag(roots[1], TAG_FUNC)) rt.call(roots[1], roots[0], nullptr, 0);
+        }
+        rt.gcTop = gf.prev;
+        if (fire_selectionchange) {
+            fire_event(br, rt, nullptr, "selectionchange", nullptr);
+        }
+        return true;
+    });
+}
+
+void JsEngine::begin_drag_session(std::string_view default_text, std::string_view default_uri) {
+    host_call(_impl->active, kHandlerBudgetMs, false, [&](DomBridge& br, JSRuntime& rt) {
+        JSVal dt_ctor = rt.globals[rt.internGlobal("DataTransfer")];
+        if (!isTag(dt_ctor, TAG_FUNC)) {
+            br.active_data_transfer = JS_NULL;
+            return false;
+        }
+        JSVal roots[4] = {JS_NULL, JS_UNDEF, JS_UNDEF, JS_UNDEF};
+        GcFrame gf{rt.gcTop, roots, 4};
+        rt.gcTop = &gf;
+        roots[0] = rt.construct(dt_ctor, nullptr, 0);
+        br.active_data_transfer = roots[0];
+        if (isTag(roots[0], TAG_OBJ)) {
+            JSObject* dt_obj = asPtr<JSObject>(roots[0]);
+            roots[1] = rt.getObjProp(dt_obj, rt.internProp("setData"));
+            if (isTag(roots[1], TAG_FUNC)) {
+                if (!default_uri.empty()) {
+                    roots[2] = fromPtr(TAG_STR, rt.newString("text/uri-list"));
+                    roots[3] = fromPtr(TAG_STR, rt.newString(default_uri));
+                    rt.call(roots[1], roots[0], &roots[2], 2);
+                }
+                if (!default_text.empty()) {
+                    roots[2] = fromPtr(TAG_STR, rt.newString("text/plain"));
+                    roots[3] = fromPtr(TAG_STR, rt.newString(default_text));
+                    rt.call(roots[1], roots[0], &roots[2], 2);
+                }
+            }
+        }
+        rt.gcTop = gf.prev;
+        return true;
+    });
+}
+
+bool JsEngine::dispatch_drag_event(Node* target, std::string_view event_type, const DomPointerEvent& info) {
+    return host_call(_impl->active, kHandlerBudgetMs, true, [&](DomBridge& br, JSRuntime& rt) {
+        const bool cancelable = !(event_type == "dragleave" || event_type == "dragend");
+        JSObject* proto = br.drag_event_proto ? br.drag_event_proto
+                        : (br.mouse_event_proto ? br.mouse_event_proto
+                        : (rt.eventProto ? rt.eventProto : rt.objProto));
+        JSObject* ev = rt.newObject(0, proto);
+        JSVal ev_root = fromPtr(TAG_OBJ, ev);
+        GcFrame gf{rt.gcTop, &ev_root, 1};
+        rt.gcTop = &gf;
+        rt.setObjProp(ev, br.pid_ev_type, fromPtr(TAG_STR, rt.newString(event_type)));
+        rt.setObjProp(ev, br.pid_ev_bubbles, JS_TRUE);
+        rt.setObjProp(ev, br.pid_ev_cancelable, cancelable ? JS_TRUE : JS_FALSE);
+        rt.setObjProp(ev, br.pid_ev_composed, JS_TRUE);
+        rt.setObjProp(ev, br.pid_ev_defaultPrevented, JS_FALSE);
+        rt.setObjProp(ev, br.pid_ev_target, JS_NULL);
+        rt.setObjProp(ev, br.pid_ev_currentTarget, JS_NULL);
+        rt.setObjProp(ev, br.pid_ev_view, rt.globalThisVal);
+        rt.setObjProp(ev, br.pid_ev_detail, fromNum(0.0));
+        rt.setObjProp(ev, br.pid_ev_clientX, fromNum(info.client_x));
+        rt.setObjProp(ev, br.pid_ev_clientY, fromNum(info.client_y));
+        rt.setObjProp(ev, br.pid_ev_pageX, fromNum(info.page_x));
+        rt.setObjProp(ev, br.pid_ev_pageY, fromNum(info.page_y));
+        rt.setObjProp(ev, br.pid_ev_screenX, fromNum(info.client_x));
+        rt.setObjProp(ev, br.pid_ev_screenY, fromNum(info.client_y));
+        rt.setObjProp(ev, br.pid_ev_button, fromNum(static_cast<double>(info.button)));
+        rt.setObjProp(ev, br.pid_ev_buttons, fromNum(static_cast<double>(info.buttons)));
+        rt.setObjProp(ev, br.pid_ev_ctrlKey, info.ctrl ? JS_TRUE : JS_FALSE);
+        rt.setObjProp(ev, br.pid_ev_shiftKey, info.shift ? JS_TRUE : JS_FALSE);
+        rt.setObjProp(ev, br.pid_ev_altKey, info.alt ? JS_TRUE : JS_FALSE);
+        rt.setObjProp(ev, br.pid_ev_metaKey, info.meta ? JS_TRUE : JS_FALSE);
+        rt.setObjProp(ev, br.pid_ev_relatedTarget,
+                      info.related_target ? wrap_node(&br, info.related_target) : JS_NULL);
+        rt.setObjProp(ev, br.pid_ev_dataTransfer, br.active_data_transfer);
+        rt.setObjProp(ev, br.pid_ev_timeStamp, fromNum(vmNowMs() - rt.startTimeMs));
+        rt.setObjProp(ev, br.pid_ev_stopProp, JS_FALSE);
+        rt.setObjProp(ev, br.pid_ev_stopImm, JS_FALSE);
+
+        uint32_t start_nid = target ? target->id : kDocNodeId;
+        dispatch_event_internal(&br, start_nid, ev_root, true);
+        bool allowed = !isTruthy(rt.getObjProp(ev, br.pid_ev_defaultPrevented));
+        rt.gcTop = gf.prev;
+        return allowed;
+    });
+}
+
+void JsEngine::end_drag_session() {
+    if (_impl->active && !_impl->active->bridge.detached) {
+        _impl->active->bridge.active_data_transfer = JS_NULL;
+    }
+}
+
 void JsEngine::sync_visual_viewport(float offset_x, float offset_y, float page_x, float page_y,
                                     float width, float height, float scale) {
     host_call(_impl->active, 3000.0, false, [&](DomBridge&, JSRuntime& rt) {
@@ -24372,6 +24557,11 @@ bool JsEngine::dispatch_focus_event(Node*, std::string_view, Node*) { return tru
 bool JsEngine::dispatch_input_event(Node*, std::string_view, const DomInputEvent&) { return true; }
 bool JsEngine::dispatch_submit_event(Node*, Node*) { return true; }
 bool JsEngine::dispatch_touch_event(Node*, std::string_view, float, float, int64_t) { return false; }
+void JsEngine::set_selection(Node*, size_t, Node*, size_t, bool) {}
+void JsEngine::clear_selection(bool) {}
+void JsEngine::begin_drag_session(std::string_view, std::string_view) {}
+bool JsEngine::dispatch_drag_event(Node*, std::string_view, const DomPointerEvent&) { return true; }
+void JsEngine::end_drag_session() {}
 bool JsEngine::dispatch_window_event(std::string_view) { return false; }
 void JsEngine::tick_timers(double, int64_t, bool) {}
 void JsEngine::set_virtual_time(bool) {}

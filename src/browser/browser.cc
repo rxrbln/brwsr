@@ -493,6 +493,15 @@ void Browser::close_document() {
     _dragging_range = nullptr;
     _open_select = nullptr;
     _open_select_hover = -1;
+    _open_datalist = nullptr;
+    _open_datalist_hover = -1;
+    _open_picker = nullptr;
+    _picker_type_buf.clear();
+    _selection = {};
+    _selection_rects.clear();
+    _has_ce_caret = false;
+    _ce_caret_rect = {};
+    _dnd = {};
     _active_transitions.clear();
     _find_matches.clear();
     _find_active = -1;
@@ -1133,6 +1142,16 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
         if (_scrubbing_media == n) _scrubbing_media = nullptr;
         if (_dragging_range == n) _dragging_range = nullptr;
         if (_open_select == n) { _open_select = nullptr; _open_select_hover = -1; }
+        if (_open_datalist == n) { _open_datalist = nullptr; _open_datalist_hover = -1; }
+        if (_open_picker == n) { _open_picker = nullptr; _picker_type_buf.clear(); }
+        if (_selection.anchor.node.get() == n || _selection.focus.node.get() == n) {
+            _selection = {};
+            _selection_rects.clear();
+            _has_ce_caret = false;
+        }
+        if (_dnd.candidate.get() == n) { _dnd.candidate = nullptr; _dnd.pending = false; }
+        if (_dnd.source.get() == n) { _dnd.source = nullptr; _dnd.active = false; }
+        if (_dnd.current_target.get() == n) { _dnd.current_target = nullptr; _dnd.drop_accepted = false; }
         _active_transitions.erase(n);
         if (_styles.erase(n) > 0) {
             _layout_node_died = true;
@@ -4574,6 +4593,12 @@ void Browser::recompute_styles() {
         _styles = compute_styles(*_doc, _author_sheets, media_env(), &_style_rule_cache);
         dirty_roots.push_back(_doc->root.get());
     }
+    // HTML5 §4.10.8: <datalist> represents hidden autocomplete options and must not render inline
+    for (auto& kv : _styles) {
+        if (kv.first && kv.first->is_element() && kv.first->tag == "datalist") {
+            kv.second.display = Display::None;
+        }
+    }
 
     // CSS Transitions Runtime: compare previous TransitionSnap vs newly computed style
     // when transition_duration > 0 and smoothly interpolate opacity/background/color/transform.
@@ -4939,6 +4964,20 @@ void Browser::update() {
         next_dl->generation = _dl_gen;
         build_display_list(_layout.get(), *next_dl);
         _dl_gen = next_dl->generation;
+
+        // Native modern form input rendering (<input type="color|date|time"> swatches & cues)
+        paint_modern_input_widgets(next_dl->cmds);
+
+        // Multi-node text selection highlights & active contenteditable caret
+        recompute_selection_visuals();
+        for (const Rect& sr : _selection_rects) {
+            DisplayList::fill_rect_into(next_dl->cmds, sr, Color::rgba(59, 130, 246, 95), 2.0f);
+        }
+        Color ce_caret_col = Color::rgb(15, 23, 42);
+        _has_ce_caret = compute_contenteditable_caret(_ce_caret_rect, ce_caret_col);
+        if (_has_ce_caret) {
+            DisplayList::fill_rect_into(next_dl->cmds, _ce_caret_rect, ce_caret_col, 0.0f);
+        }
 
         // Find-in-Page translucent yellow/orange highlight rects over matched InlineRuns
         if (_find_open && !_find_matches.empty()) {
@@ -6539,6 +6578,8 @@ void Browser::paint_status_banner(std::vector<DrawCmd>& dst) const {
 
 void Browser::paint_overlays(std::vector<DrawCmd>& dst) const {
     paint_select_popup(dst);
+    paint_datalist_popup(dst);
+    paint_picker_popup(dst);
     paint_autocomplete_popup(dst);
     paint_devtools_drawer(dst);
     paint_status_banner(dst);
@@ -6560,6 +6601,17 @@ bool is_text_editable_input(const Node* n) {
     return ascii_ieq(t, "text") || ascii_ieq(t, "search") || ascii_ieq(t, "email") ||
            ascii_ieq(t, "url") || ascii_ieq(t, "tel") || ascii_ieq(t, "number") ||
            ascii_ieq(t, "password");
+}
+
+bool is_modern_picker_input(const Node* n) {
+    if (!n || !n->is_element() || n->tag != "input") return false;
+    std::string_view t = n->attr("type");
+    return ascii_ieq(t, "color") || ascii_ieq(t, "date") || ascii_ieq(t, "time");
+}
+
+bool is_native_form_widget(const Node* n) {
+    if (!n || !n->is_element()) return false;
+    return n->tag == "input" || n->tag == "textarea" || n->tag == "select" || n->tag == "button";
 }
 
 bool is_focusable_node(const Node* n) {
@@ -6586,10 +6638,167 @@ bool is_tab_focusable(const Node* n, const StyleMap& styles) {
 }
 
 Node* nearest_focusable(Node* n) {
+    bool blocked_ce = false;
     for (Node* p = n; p; p = p->parent) {
-        if (is_focusable_node(p)) return p;
+        if (!p->is_element()) continue;
+        if (const std::string* ce = p->find_attr_lower("contenteditable")) {
+            if (ascii_ieq(*ce, "false")) blocked_ce = true;
+            else if (!blocked_ce && (ce->empty() || ascii_ieq(*ce, "true") || ascii_ieq(*ce, "plaintext-only"))) {
+                return editable_host(p);
+            }
+        }
+        if (is_focusable_node(p)) {
+            if (!(p->has_attr("contenteditable") && blocked_ce)) return p;
+        }
     }
     return nullptr;
+}
+
+Node* find_draggable_ancestor(Node* n) {
+    for (Node* cur = n; cur; cur = cur->parent) {
+        if (!cur->is_element()) continue;
+        if (const std::string* d = cur->find_attr_lower("draggable")) {
+            if (ascii_ieq(*d, "true")) return cur;
+            if (ascii_ieq(*d, "false")) return nullptr;
+        }
+        if (cur->tag == "img") return cur;
+        if (cur->tag == "a" && cur->has_attr("href")) return cur;
+        // Stop climbing out of an editable host unless an ancestor has explicit draggable="true"
+        if (cur->has_attr("contenteditable") && !ascii_ieq(cur->attr("contenteditable"), "false")) return nullptr;
+    }
+    return nullptr;
+}
+
+static constexpr const char* kColorPalette[18] = {
+    "#ef4444", "#f97316", "#f59e0b", "#10b981", "#06b6d4", "#3b82f6",
+    "#6366f1", "#8b5cf6", "#ec4899", "#f43f5e", "#84cc16", "#14b8a6",
+    "#000000", "#334155", "#64748b", "#94a3b8", "#e2e8f0", "#ffffff",
+};
+
+int hex_digit_val(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
+    if (c >= 'A' && c <= 'F') return 10 + (c - 'A');
+    return -1;
+}
+
+bool parse_hex_rgb(std::string_view hex, Color& out) {
+    std::string norm;
+    if (!normalize_hex_color(hex, norm)) return false;
+    int r = hex_digit_val(norm[1]) * 16 + hex_digit_val(norm[2]);
+    int g = hex_digit_val(norm[3]) * 16 + hex_digit_val(norm[4]);
+    int b = hex_digit_val(norm[5]) * 16 + hex_digit_val(norm[6]);
+    out = Color::rgb(static_cast<uint8_t>(r), static_cast<uint8_t>(g), static_cast<uint8_t>(b));
+    return true;
+}
+
+char to_lower_char(char c) {
+    return (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c;
+}
+
+bool ascii_contains_ci(std::string_view haystack, std::string_view needle) {
+    if (needle.empty()) return true;
+    if (needle.size() > haystack.size()) return false;
+    for (size_t i = 0; i + needle.size() <= haystack.size(); ++i) {
+        bool ok = true;
+        for (size_t j = 0; j < needle.size(); ++j) {
+            if (to_lower_char(haystack[i + j]) != to_lower_char(needle[j])) { ok = false; break; }
+        }
+        if (ok) return true;
+    }
+    return false;
+}
+
+int compare_dom_points(const Node* na, size_t oa, const Node* nb, size_t ob) {
+    if (!na && !nb) return 0;
+    if (!na) return -1;
+    if (!nb) return 1;
+    if (na == nb) return (oa < ob) ? -1 : (oa > ob ? 1 : 0);
+    std::vector<const Node*> pa, pb;
+    for (const Node* p = na; p; p = p->parent) pa.push_back(p);
+    for (const Node* p = nb; p; p = p->parent) pb.push_back(p);
+    std::reverse(pa.begin(), pa.end());
+    std::reverse(pb.begin(), pb.end());
+    size_t i = 0;
+    const size_t nmin = std::min(pa.size(), pb.size());
+    while (i < nmin && pa[i] == pb[i]) ++i;
+    if (i == pa.size()) {
+        // na is an ancestor of nb
+        return (oa <= pb[i]->_child_slot) ? -1 : 1;
+    }
+    if (i == pb.size()) {
+        // nb is an ancestor of na
+        return (pa[i]->_child_slot < ob) ? -1 : 1;
+    }
+    return (pa[i]->_child_slot < pb[i]->_child_slot) ? -1 : 1;
+}
+
+size_t map_run_byte_to_text_byte(std::string_view node_text, size_t text_start, size_t text_end,
+                                 std::string_view run_slice, size_t target_run_byte) {
+    if (target_run_byte == 0) return text_start;
+    if (target_run_byte >= run_slice.size()) return text_end;
+    size_t ni = text_start;
+    size_t ri = 0;
+    while (ri < target_run_byte && ni < text_end) {
+        char rc = run_slice[ri];
+        char nc = node_text[ni];
+        if (rc == nc || to_lower_char(rc) == to_lower_char(nc)) {
+            ++ri;
+            ++ni;
+        } else if (rc == ' ' && is_ascii_space(nc)) {
+            ++ri;
+            while (ni < text_end && is_ascii_space(node_text[ni])) ++ni;
+        } else if (is_ascii_space(nc)) {
+            ++ni;
+        } else {
+            ++ri;
+            ++ni;
+        }
+    }
+    return std::min(ni, text_end);
+}
+
+size_t map_text_byte_to_run_byte(std::string_view node_text, size_t text_start, size_t text_end,
+                                 std::string_view run_slice, size_t target_text_byte) {
+    if (target_text_byte <= text_start) return 0;
+    if (target_text_byte >= text_end) return run_slice.size();
+    size_t ni = text_start;
+    size_t ri = 0;
+    while (ni < target_text_byte && ri < run_slice.size()) {
+        char rc = run_slice[ri];
+        char nc = node_text[ni];
+        if (rc == nc || to_lower_char(rc) == to_lower_char(nc)) {
+            ++ri;
+            ++ni;
+        } else if (rc == ' ' && is_ascii_space(nc)) {
+            ++ri;
+            while (ni < text_end && is_ascii_space(node_text[ni])) ++ni;
+        } else if (is_ascii_space(nc)) {
+            ++ni;
+        } else {
+            ++ri;
+            ++ni;
+        }
+    }
+    return std::min(ri, run_slice.size());
+}
+
+void collect_editable_text_nodes(Node* host, std::vector<Node*>& out) {
+    if (!host) return;
+    walk_nodes(host, false, [&](Node* n) {
+        if (n != host && n->is_element()) {
+            if (const std::string* ce = n->find_attr_lower("contenteditable")) {
+                if (ascii_ieq(*ce, "false")) return false;
+            }
+        }
+        if (n->is_text()) out.push_back(n);
+        return true;
+    });
+}
+
+bool is_word_char(unsigned char c) {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+           (c >= '0' && c <= '9') || c == '_' || c >= 0x80;
 }
 
 Node* owning_form(Node* n) {
@@ -6678,6 +6887,1510 @@ bool Browser::select_popup_rect(Rect& out_rect, std::vector<Node*>& out_opts) co
     return true;
 }
 
+// ---------------------------------------------------------------------------
+// Text Run Mapping, Multi-Node Text Selection & Contenteditable Editing
+// ---------------------------------------------------------------------------
+
+void Browser::collect_mapped_text_runs(std::vector<MappedTextRun>& out, const Node* scope) const {
+    out.clear();
+    if (!_layout || !_doc) return;
+    struct ParentCursor {
+        size_t child_idx = 0;
+        size_t byte_off = 0;
+    };
+    std::unordered_map<const Node*, ParentCursor> cursors;
+
+    auto measure_run = [&](const InlineRun& r, std::string_view sv) -> float {
+        return _fonts.measure_text(sv, r.font_family, r.font_size, r.font_weight, r.font_italic, r.font_families.get());
+    };
+
+    std::vector<const LayoutBox*> stack;
+    stack.push_back(_layout.get());
+    while (!stack.empty()) {
+        const LayoutBox* box = stack.back();
+        stack.pop_back();
+        if (!box) continue;
+        // Skip synthetic runs inside native form controls
+        const bool is_ctrl = box->node && box->node->is_element() &&
+                             (box->node->tag == "input" || box->node->tag == "textarea" || box->node->tag == "select");
+        if (!is_ctrl) {
+            for (const InlineRun& run : box->inline_runs) {
+                if (!run.visible || run.text.empty() || !run.node || !run.node->is_element()) continue;
+                if (scope && !node_contains(scope, run.node)) continue;
+                Node* parent = const_cast<Node*>(run.node);
+                ParentCursor& cur = cursors[parent];
+
+                size_t run_pos = 0;
+                float slice_x = run.rect.x + run.pad_x;
+                const size_t nch = parent->children.size();
+                ParentCursor saved_cur = cur;
+                size_t emitted = 0;
+
+                while (run_pos < run.text.size()) {
+                    // Find next direct Text child with remaining characters matching run.text[run_pos]
+                    size_t scan_ci = cur.child_idx;
+                    size_t scan_bo = cur.byte_off;
+                    bool found = false;
+                    while (scan_ci < nch) {
+                        Node* ch = parent->children[scan_ci].get();
+                        if (!ch || !ch->is_text() || scan_bo >= ch->text.size()) {
+                            ++scan_ci;
+                            scan_bo = 0;
+                            continue;
+                        }
+                        const std::string& nt = ch->text;
+                        size_t try_bo = scan_bo;
+                        if (run.text[run_pos] != ' ') {
+                            while (try_bo < nt.size() && is_ascii_space(nt[try_bo])) ++try_bo;
+                        }
+                        if (try_bo >= nt.size()) {
+                            ++scan_ci;
+                            scan_bo = 0;
+                            continue;
+                        }
+                        char rc = run.text[run_pos];
+                        char nc = nt[try_bo];
+                        const bool first_match = (rc == nc) ||
+                                                 (to_lower_char(rc) == to_lower_char(nc)) ||
+                                                 (rc == ' ' && is_ascii_space(nc));
+                        if (!first_match) {
+                            // Try skipping whitespace-only text node or advance to next text child
+                            if (trim_view(std::string_view(nt).substr(scan_bo)).empty()) {
+                                ++scan_ci;
+                                scan_bo = 0;
+                                continue;
+                            }
+                            break;
+                        }
+                        // Match as far as possible within this Text node
+                        size_t r0 = run_pos;
+                        size_t t0 = try_bo;
+                        size_t r1 = r0;
+                        size_t t1 = t0;
+                        while (r1 < run.text.size() && t1 < nt.size()) {
+                            char rch = run.text[r1];
+                            char nch_c = nt[t1];
+                            if (rch == nch_c || to_lower_char(rch) == to_lower_char(nch_c)) {
+                                ++r1;
+                                ++t1;
+                            } else if (rch == ' ' && is_ascii_space(nch_c)) {
+                                ++r1;
+                                while (t1 < nt.size() && is_ascii_space(nt[t1])) ++t1;
+                            } else if (is_ascii_space(nch_c) && r1 > r0 && run.text[r1 - 1] == ' ') {
+                                ++t1;
+                            } else {
+                                break;
+                            }
+                        }
+                        if (r1 > r0) {
+                            std::string_view matched_sv = std::string_view(run.text).substr(r0, r1 - r0);
+                            float slice_w = (r0 == 0 && r1 == run.text.size())
+                                                ? std::max(1.0f, run.rect.w - run.pad_x * 2.0f)
+                                                : std::max(1.0f, measure_run(run, matched_sv));
+                            MappedTextRun mr;
+                            mr.run = &run;
+                            mr.box = box;
+                            mr.text_node = ch;
+                            mr.run_byte_start = r0;
+                            mr.run_byte_end = r1;
+                            mr.text_byte_start = t0;
+                            mr.text_byte_end = t1;
+                            mr.rect = {slice_x, run.rect.y, slice_w, run.rect.h};
+                            out.push_back(mr);
+                            ++emitted;
+                            slice_x += slice_w;
+                            run_pos = r1;
+                            cur.child_idx = scan_ci;
+                            cur.byte_off = t1;
+                            if (cur.byte_off >= nt.size()) {
+                                ++cur.child_idx;
+                                cur.byte_off = 0;
+                            }
+                            found = true;
+                            break;
+                        }
+                        ++scan_ci;
+                        scan_bo = 0;
+                    }
+                    if (!found) {
+                        if (emitted == 0) cur = saved_cur; // Likely a list bullet or pseudo-element run
+                        break;
+                    }
+                }
+            }
+        }
+        for (size_t i = box->children.size(); i-- > 0;) {
+            stack.push_back(box->children[i].get());
+        }
+    }
+}
+
+bool Browser::hit_test_text_point(float doc_x, float doc_y, DomPoint& out, const Node* scope) const {
+    std::vector<MappedTextRun> runs;
+    collect_mapped_text_runs(runs, scope);
+    if (runs.empty()) return false;
+
+    const MappedTextRun* best = nullptr;
+    float best_score = 1e30f;
+    for (const auto& m : runs) {
+        if (!m.text_node || !m.run) continue;
+        float dy = 0.0f;
+        if (doc_y < m.rect.y) dy = m.rect.y - doc_y;
+        else if (doc_y > m.rect.y + m.rect.h) dy = doc_y - (m.rect.y + m.rect.h);
+        float dx = 0.0f;
+        if (doc_x < m.rect.x) dx = m.rect.x - doc_x;
+        else if (doc_x > m.rect.x + m.rect.w) dx = doc_x - (m.rect.x + m.rect.w);
+        // Strongly prioritize runs on the same vertical line, then horizontal proximity
+        float score = dy * 1000.0f + dx;
+        if (score < best_score) {
+            best_score = score;
+            best = &m;
+        }
+    }
+    if (!best) return false;
+
+    out.node = best->text_node;
+    if (doc_x <= best->rect.x) {
+        out.offset = best->text_byte_start;
+        return true;
+    }
+    if (doc_x >= best->rect.x + best->rect.w) {
+        out.offset = best->text_byte_end;
+        return true;
+    }
+
+    const InlineRun& r = *best->run;
+    const std::string slice = r.text.substr(best->run_byte_start, best->run_byte_end - best->run_byte_start);
+    const float rel_x = doc_x - best->rect.x;
+    size_t best_rb = 0;
+    float best_dist = rel_x;
+    size_t cur = 0;
+    while (cur < slice.size()) {
+        size_t next = utf8_next_char(slice, cur);
+        float w = _fonts.measure_text(std::string_view(slice).substr(0, next),
+                                      r.font_family, r.font_size, r.font_weight, r.font_italic, r.font_families.get());
+        float d = std::fabs(w - rel_x);
+        if (d <= best_dist) {
+            best_dist = d;
+            best_rb = next;
+        }
+        cur = next;
+    }
+    out.offset = map_run_byte_to_text_byte(best->text_node->text, best->text_byte_start, best->text_byte_end,
+                                           slice, best_rb);
+    return true;
+}
+
+std::string Browser::selected_text() const {
+    if (!_doc || !_selection.active) return {};
+    Node* an = _selection.anchor.node.get();
+    Node* fn = _selection.focus.node.get();
+    if (!an || !fn) return {};
+    size_t ao = _selection.anchor.offset;
+    size_t fo = _selection.focus.offset;
+    int cmp = compare_dom_points(an, ao, fn, fo);
+    if (cmp == 0) return {};
+    Node* sn = (cmp < 0) ? an : fn;
+    size_t so = (cmp < 0) ? ao : fo;
+    Node* en = (cmp < 0) ? fn : an;
+    size_t eo = (cmp < 0) ? fo : ao;
+
+    if (sn == en && sn->is_text()) {
+        size_t s0 = std::min(so, sn->text.size());
+        size_t s1 = std::min(eo, sn->text.size());
+        return (s1 > s0) ? sn->text.substr(s0, s1 - s0) : std::string{};
+    }
+
+    std::string out;
+    bool started = false;
+    bool done = false;
+    walk_nodes(_doc->root.get(), false, [&](Node* n) {
+        if (done) return false;
+        if (n->is_element()) {
+            auto sit = _styles.find(n);
+            if (sit != _styles.end() && sit->second.display == Display::None) return false;
+        }
+        if (n->is_text()) {
+            if (!started) {
+                int c_start = compare_dom_points(n, n->text.size(), sn, so);
+                if (c_start < 0) return true;
+                started = true;
+            }
+            size_t b0 = 0;
+            size_t b1 = n->text.size();
+            if (n == sn) b0 = std::min(so, b1);
+            if (n == en) {
+                b1 = std::min(eo, b1);
+                done = true;
+            } else if (compare_dom_points(n, 0, en, eo) >= 0) {
+                done = true;
+                return false;
+            }
+            if (b1 > b0) out.append(n->text.data() + b0, b1 - b0);
+        } else if (n == sn && n->is_element()) {
+            // Element boundary start: handled naturally via compare_dom_points on descendant text nodes
+        }
+        return !done;
+    });
+    return out;
+}
+
+void Browser::sync_selection_to_js(bool fire_selectionchange) {
+    if (!_doc) return;
+    if (!_selection.active || !_selection.anchor.node || !_selection.focus.node) {
+        _js.clear_selection(fire_selectionchange);
+        return;
+    }
+    _js.set_selection(_selection.anchor.node.get(), _selection.anchor.offset,
+                      _selection.focus.node.get(), _selection.focus.offset,
+                      fire_selectionchange);
+}
+
+void Browser::clear_page_selection(bool fire_selectionchange) {
+    const bool had = _selection.active || !_selection_rects.empty();
+    _selection = {};
+    _selection_rects.clear();
+    _has_ce_caret = false;
+    _ce_caret_rect = {};
+    if (had) {
+        _js.clear_selection(fire_selectionchange);
+        if (_doc) _doc->dirty_paint = true;
+        _dirty_present = true;
+    }
+}
+
+void Browser::recompute_selection_visuals() {
+    _selection_rects.clear();
+    if (!_doc || !_layout || !_selection.active) return;
+    Node* an = _selection.anchor.node.get();
+    Node* fn = _selection.focus.node.get();
+    if (!an || !fn) return;
+    int cmp = compare_dom_points(an, _selection.anchor.offset, fn, _selection.focus.offset);
+    if (cmp == 0) return;
+
+    Node* sn = (cmp < 0) ? an : fn;
+    size_t so = (cmp < 0) ? _selection.anchor.offset : _selection.focus.offset;
+    Node* en = (cmp < 0) ? fn : an;
+    size_t eo = (cmp < 0) ? _selection.focus.offset : _selection.anchor.offset;
+
+    std::vector<MappedTextRun> runs;
+    collect_mapped_text_runs(runs, nullptr);
+    for (const auto& m : runs) {
+        if (!m.text_node || !m.run) continue;
+        // Skip runs wholly before start or wholly after end
+        if (compare_dom_points(m.text_node, m.text_byte_end, sn, so) <= 0) continue;
+        if (compare_dom_points(m.text_node, m.text_byte_start, en, eo) >= 0) continue;
+
+        size_t sel_s = m.text_byte_start;
+        size_t sel_e = m.text_byte_end;
+        if (m.text_node == sn) sel_s = std::max(sel_s, so);
+        if (m.text_node == en) sel_e = std::min(sel_e, eo);
+        if (sel_e <= sel_s) continue;
+
+        const InlineRun& r = *m.run;
+        std::string_view slice = std::string_view(r.text).substr(m.run_byte_start, m.run_byte_end - m.run_byte_start);
+        size_t rb0 = map_text_byte_to_run_byte(m.text_node->text, m.text_byte_start, m.text_byte_end, slice, sel_s);
+        size_t rb1 = map_text_byte_to_run_byte(m.text_node->text, m.text_byte_start, m.text_byte_end, slice, sel_e);
+        float x0 = m.rect.x;
+        if (rb0 > 0) {
+            x0 += _fonts.measure_text(slice.substr(0, rb0), r.font_family, r.font_size,
+                                      r.font_weight, r.font_italic, r.font_families.get());
+        }
+        float x1 = (rb1 >= slice.size())
+                       ? (m.rect.x + m.rect.w)
+                       : (m.rect.x + _fonts.measure_text(slice.substr(0, rb1), r.font_family, r.font_size,
+                                                         r.font_weight, r.font_italic, r.font_families.get()));
+        float w = std::max(2.0f, x1 - x0);
+        _selection_rects.push_back({x0, m.rect.y, w, m.rect.h});
+    }
+}
+
+bool Browser::compute_contenteditable_caret(Rect& out_rect, Color& out_color) const {
+    if (!_doc || !_layout || !_doc->focused_node || !_selection.active) return false;
+    Node* host = editable_host(_doc->focused_node);
+    if (!host) return false;
+    Node* fn = _selection.focus.node.get();
+    if (!fn || !node_contains(host, fn)) return false;
+
+    const LayoutBox* host_box = _layout->find_box(host);
+    out_color = host_box ? host_box->style.color : Color::rgb(15, 23, 42);
+    if (out_color.transparent()) out_color = Color::rgb(15, 23, 42);
+
+    std::vector<MappedTextRun> runs;
+    collect_mapped_text_runs(runs, host);
+
+    if (fn->is_text()) {
+        const size_t off = std::min(_selection.focus.offset, fn->text.size());
+        const MappedTextRun* matched = nullptr;
+        for (const auto& m : runs) {
+            if (m.text_node != fn) continue;
+            if (off >= m.text_byte_start && off <= m.text_byte_end) {
+                matched = &m;
+                break;
+            }
+            if (!matched || m.text_byte_end <= off) matched = &m;
+        }
+        if (matched && matched->run) {
+            const InlineRun& r = *matched->run;
+            std::string_view slice = std::string_view(r.text).substr(
+                matched->run_byte_start, matched->run_byte_end - matched->run_byte_start);
+            size_t rb = map_text_byte_to_run_byte(fn->text, matched->text_byte_start, matched->text_byte_end, slice, off);
+            float cx = matched->rect.x;
+            if (rb > 0) {
+                cx += _fonts.measure_text(slice.substr(0, rb), r.font_family, r.font_size,
+                                          r.font_weight, r.font_italic, r.font_families.get());
+            }
+            out_color = r.color.transparent() ? out_color : r.color;
+            out_rect = {cx, matched->rect.y + 1.0f, 1.5f, std::max(10.0f, matched->rect.h - 2.0f)};
+            return true;
+        }
+        // Empty text node right after a <br> (e.g. pressing Enter at end of line)
+        if (fn->prev_sibling && fn->prev_sibling->is_element() && fn->prev_sibling->tag == "br" && !runs.empty()) {
+            const MappedTextRun* prev_r = nullptr;
+            for (const auto& m : runs) {
+                if (compare_dom_points(m.text_node, m.text_byte_end, fn, 0) <= 0) prev_r = &m;
+            }
+            if (prev_r) {
+                float lx = host_box ? host_box->content_box.x : prev_r->rect.x;
+                out_rect = {lx, prev_r->rect.y + prev_r->rect.h + 1.0f, 1.5f, std::max(10.0f, prev_r->rect.h - 2.0f)};
+                return true;
+            }
+        }
+        if (fn->parent) {
+            if (const LayoutBox* pbox = _layout->find_box(fn->parent)) {
+                float lh = std::max(12.0f, pbox->style.font_size * pbox->style.line_height);
+                out_rect = {pbox->content_box.x, pbox->content_box.y + 1.0f, 1.5f, std::max(10.0f, lh - 2.0f)};
+                return true;
+            }
+        }
+    }
+
+    if (const LayoutBox* fbox = _layout->find_box(fn->is_element() ? fn : host)) {
+        float lh = std::max(12.0f, fbox->style.font_size * fbox->style.line_height);
+        out_rect = {fbox->content_box.x, fbox->content_box.y + 1.0f, 1.5f, std::max(10.0f, lh - 2.0f)};
+        return true;
+    }
+    if (host_box) {
+        float lh = std::max(12.0f, host_box->style.font_size * host_box->style.line_height);
+        out_rect = {host_box->content_box.x, host_box->content_box.y + 1.0f, 1.5f, std::max(10.0f, lh - 2.0f)};
+        return true;
+    }
+    return false;
+}
+
+bool Browser::contenteditable_caret_rect(Rect& out) const {
+    if (!_has_ce_caret) return false;
+    out = _ce_caret_rect;
+    return true;
+}
+
+void Browser::move_contenteditable_caret(Node* host, KeyCode key, bool extend_selection) {
+    if (!host || !_doc) return;
+    std::vector<Node*> tnodes;
+    collect_editable_text_nodes(host, tnodes);
+
+    if (!_selection.active || !_selection.focus.node || !node_contains(host, _selection.focus.node.get())) {
+        if (!tnodes.empty()) {
+            _selection.anchor = {tnodes.back(), tnodes.back()->text.size()};
+            _selection.focus = _selection.anchor;
+        } else {
+            _selection.anchor = {host, 0};
+            _selection.focus = _selection.anchor;
+        }
+        _selection.active = true;
+    }
+
+    DomPoint cur = _selection.focus;
+    const bool collapsed = (compare_dom_points(_selection.anchor.node.get(), _selection.anchor.offset,
+                                               _selection.focus.node.get(), _selection.focus.offset) == 0);
+
+    // Collapsing an existing selection on Left/Right without Shift
+    if (!extend_selection && !collapsed && (key == KeyCode::Left || key == KeyCode::Right)) {
+        int cmp = compare_dom_points(_selection.anchor.node.get(), _selection.anchor.offset,
+                                     _selection.focus.node.get(), _selection.focus.offset);
+        DomPoint dst = ((key == KeyCode::Left) == (cmp < 0)) ? _selection.anchor : _selection.focus;
+        _selection.anchor = dst;
+        _selection.focus = dst;
+        sync_selection_to_js(true);
+        _doc->dirty_paint = true;
+        _dirty_present = true;
+        return;
+    }
+
+    auto find_tidx = [&](const Node* n) -> int {
+        for (size_t i = 0; i < tnodes.size(); ++i) {
+            if (tnodes[i] == n) return static_cast<int>(i);
+        }
+        return -1;
+    };
+
+    if (key == KeyCode::Left) {
+        if (cur.node && cur.node->is_text()) {
+            if (cur.offset > 0) {
+                cur.offset = utf8_prev_char(cur.node->text, cur.offset);
+            } else {
+                int idx = find_tidx(cur.node.get());
+                if (idx > 0) {
+                    Node* prev = tnodes[static_cast<size_t>(idx - 1)];
+                    cur.node = prev;
+                    cur.offset = prev->text.size();
+                    // If moving between adjacent inline text nodes with no <br>/block break, step 1 char left
+                    if (!prev->text.empty() && prev->parent == _selection.focus.node->parent &&
+                        prev->next_sibling == _selection.focus.node.get()) {
+                        cur.offset = utf8_prev_char(prev->text, prev->text.size());
+                    }
+                }
+            }
+        } else if (!tnodes.empty()) {
+            cur = {tnodes.front(), 0};
+        }
+    } else if (key == KeyCode::Right) {
+        if (cur.node && cur.node->is_text()) {
+            if (cur.offset < cur.node->text.size()) {
+                cur.offset = utf8_next_char(cur.node->text, cur.offset);
+            } else {
+                int idx = find_tidx(cur.node.get());
+                if (idx >= 0 && static_cast<size_t>(idx + 1) < tnodes.size()) {
+                    Node* next = tnodes[static_cast<size_t>(idx + 1)];
+                    cur.node = next;
+                    cur.offset = 0;
+                    if (!next->text.empty() && next->parent == _selection.focus.node->parent &&
+                        _selection.focus.node->next_sibling == next) {
+                        cur.offset = utf8_next_char(next->text, 0);
+                    }
+                }
+            }
+        } else if (!tnodes.empty()) {
+            cur = {tnodes.back(), tnodes.back()->text.size()};
+        }
+    } else if (key == KeyCode::Home || key == KeyCode::End) {
+        // Jump to visual line start/end if mapped runs exist; otherwise start/end of editable host
+        std::vector<MappedTextRun> runs;
+        collect_mapped_text_runs(runs, host);
+        Rect caret_r{};
+        Color tmp_c;
+        bool moved_line = false;
+        if (!runs.empty() && compute_contenteditable_caret(caret_r, tmp_c)) {
+            const float cy = caret_r.y + caret_r.h * 0.5f;
+            const MappedTextRun* target_run = nullptr;
+            for (const auto& m : runs) {
+                if (cy >= m.rect.y - 2.0f && cy <= m.rect.y + m.rect.h + 2.0f) {
+                    if (!target_run) target_run = &m;
+                    else if (key == KeyCode::Home && m.rect.x < target_run->rect.x) target_run = &m;
+                    else if (key == KeyCode::End && (m.rect.x + m.rect.w) > (target_run->rect.x + target_run->rect.w)) target_run = &m;
+                }
+            }
+            if (target_run && target_run->text_node) {
+                cur.node = target_run->text_node;
+                cur.offset = (key == KeyCode::Home) ? target_run->text_byte_start : target_run->text_byte_end;
+                moved_line = true;
+            }
+        }
+        if (!moved_line && !tnodes.empty()) {
+            if (key == KeyCode::Home) cur = {tnodes.front(), 0};
+            else cur = {tnodes.back(), tnodes.back()->text.size()};
+        }
+    }
+
+    _selection.focus = cur;
+    if (!extend_selection) _selection.anchor = cur;
+    _selection.active = true;
+    sync_selection_to_js(true);
+    _doc->dirty_paint = true;
+    _dirty_present = true;
+}
+
+bool Browser::delete_selection_in_host(Node* host) {
+    if (!host || !_doc || !_selection.active) return false;
+    Node* an = _selection.anchor.node.get();
+    Node* fn = _selection.focus.node.get();
+    if (!an || !fn || !node_contains(host, an) || !node_contains(host, fn)) return false;
+    int cmp = compare_dom_points(an, _selection.anchor.offset, fn, _selection.focus.offset);
+    if (cmp == 0) return false;
+
+    Node* sn = (cmp < 0) ? an : fn;
+    size_t so = (cmp < 0) ? _selection.anchor.offset : _selection.focus.offset;
+    Node* en = (cmp < 0) ? fn : an;
+    size_t eo = (cmp < 0) ? _selection.focus.offset : _selection.anchor.offset;
+
+    if (sn == en && sn->is_text()) {
+        size_t s0 = std::min(so, sn->text.size());
+        size_t s1 = std::min(eo, sn->text.size());
+        if (s1 > s0) sn->text.erase(s0, s1 - s0);
+        _selection.anchor = {sn, s0};
+        _selection.focus = _selection.anchor;
+        return true;
+    }
+
+    // Multi-node deletion inside host: collect affected nodes before mutating
+    std::vector<Node*> to_clear_text;
+    std::vector<Node*> to_remove;
+    walk_nodes(host, false, [&](Node* n) {
+        if (n == host) return true;
+        if (n == sn || n == en) return true;
+        if (node_contains(n, sn) || node_contains(n, en)) return true;
+        int c0 = compare_dom_points(n, 0, sn, so);
+        int c1 = compare_dom_points(n, n->is_text() ? n->text.size() : n->children.size(), en, eo);
+        if (c0 >= 0 && c1 <= 0) {
+            to_remove.push_back(n);
+            return false; // remove entire enclosed subtree
+        }
+        return true;
+    });
+
+    if (sn->is_text()) {
+        size_t s0 = std::min(so, sn->text.size());
+        sn->text.erase(s0);
+    }
+    if (en->is_text()) {
+        size_t e0 = std::min(eo, en->text.size());
+        en->text.erase(0, e0);
+    }
+    for (Node* rem : to_remove) {
+        if (rem && rem->parent && rem != host && !node_contains(rem, sn) && !node_contains(rem, en)) {
+            rem->parent->remove_child(rem);
+        }
+    }
+    if (sn->is_text()) {
+        size_t caret_off = std::min(so, sn->text.size());
+        if (en != sn && en->is_text() && en->parent == sn->parent) {
+            sn->text += en->text;
+            en->parent->remove_child(en);
+        }
+        _selection.anchor = {sn, caret_off};
+        _selection.focus = _selection.anchor;
+    } else if (en->is_text()) {
+        _selection.anchor = {en, 0};
+        _selection.focus = _selection.anchor;
+    } else {
+        _selection.anchor = {host, 0};
+        _selection.focus = _selection.anchor;
+    }
+    return true;
+}
+
+bool Browser::handle_contenteditable_text_input(NodeRef host, std::string_view text, std::string_view input_type) {
+    if (!host || !_doc || text.empty()) return false;
+    DomInputEvent bi{std::string(text), std::string(input_type)};
+    if (!_js.dispatch_input_event(host, "beforeinput", bi) || !host) return false;
+
+    const bool had_sel = delete_selection_in_host(host);
+    // Ensure caret points to a Text node inside host
+    Node* tnode = nullptr;
+    size_t off = 0;
+    if (_selection.active && _selection.focus.node && node_contains(host, _selection.focus.node.get())) {
+        Node* fn = _selection.focus.node.get();
+        if (fn->is_text()) {
+            tnode = fn;
+            off = std::min(_selection.focus.offset, fn->text.size());
+        } else if (fn->is_element()) {
+            size_t idx = std::min(_selection.focus.offset, fn->children.size());
+            auto nt = _doc->create_text("");
+            tnode = fn->insert_child_before(std::move(nt), idx);
+            off = 0;
+        }
+    }
+    if (!tnode) {
+        std::vector<Node*> tnodes;
+        collect_editable_text_nodes(host, tnodes);
+        if (!tnodes.empty()) {
+            tnode = tnodes.back();
+            off = tnode->text.size();
+        } else {
+            tnode = host->append_child(_doc->create_text(""));
+            off = 0;
+        }
+    }
+
+    tnode->text.insert(off, text.data(), text.size());
+    off += text.size();
+    _selection.anchor = {tnode, off};
+    _selection.focus = _selection.anchor;
+    _selection.active = true;
+
+    mark_dom_mutated(_doc.get(), host, had_sel, true);
+    _js.tree_changed_by_host();
+    sync_selection_to_js(true);
+    _js.dispatch_input_event(host, "input", bi);
+    return true;
+}
+
+bool Browser::handle_contenteditable_key(NodeRef host, const InputEvent& ev) {
+    if (!host || !_doc) return false;
+
+    if (ev.ctrl && ev.key == KeyCode::CharA) {
+        std::vector<Node*> tnodes;
+        collect_editable_text_nodes(host, tnodes);
+        if (!tnodes.empty()) {
+            _selection.anchor = {tnodes.front(), 0};
+            _selection.focus = {tnodes.back(), tnodes.back()->text.size()};
+        } else {
+            _selection.anchor = {host, 0};
+            _selection.focus = {host, host->children.size()};
+        }
+        _selection.active = true;
+        sync_selection_to_js(true);
+        _doc->dirty_paint = true;
+        _dirty_present = true;
+        return true;
+    }
+
+    if (ev.ctrl && ev.key == KeyCode::CharC) {
+        std::string txt = selected_text();
+        if (!txt.empty()) PlatformWindow::set_clipboard_text(txt);
+        return true;
+    }
+
+    if (ev.ctrl && ev.key == KeyCode::CharX) {
+        std::string txt = selected_text();
+        if (!txt.empty()) {
+            PlatformWindow::set_clipboard_text(txt);
+            DomInputEvent bi{"", "deleteByCut"};
+            if (_js.dispatch_input_event(host, "beforeinput", bi) && host) {
+                if (delete_selection_in_host(host)) {
+                    mark_dom_mutated(_doc.get(), host, true, true);
+                    _js.tree_changed_by_host();
+                    sync_selection_to_js(true);
+                    _js.dispatch_input_event(host, "input", bi);
+                }
+            }
+        }
+        return true;
+    }
+
+    if (ev.ctrl && ev.key == KeyCode::CharV) {
+        std::string clip = PlatformWindow::get_clipboard_text();
+        if (!clip.empty()) {
+            handle_contenteditable_text_input(host, clip, "insertFromPaste");
+        }
+        return true;
+    }
+
+    if (ev.key == KeyCode::Left || ev.key == KeyCode::Right || ev.key == KeyCode::Home || ev.key == KeyCode::End) {
+        move_contenteditable_caret(host, ev.key, ev.shift);
+        return true;
+    }
+
+    if (ev.key == KeyCode::Backspace) {
+        DomInputEvent bi{"", "deleteContentBackward"};
+        if (!_js.dispatch_input_event(host, "beforeinput", bi) || !host) return true;
+        bool changed = false;
+        bool elem_changed = false;
+        if (delete_selection_in_host(host)) {
+            changed = true;
+            elem_changed = true;
+        } else if (_selection.active && _selection.focus.node && node_contains(host, _selection.focus.node.get())) {
+            Node* fn = _selection.focus.node.get();
+            if (fn->is_text()) {
+                size_t off = std::min(_selection.focus.offset, fn->text.size());
+                if (off > 0) {
+                    size_t prev = utf8_prev_char(fn->text, off);
+                    fn->text.erase(prev, off - prev);
+                    _selection.anchor = {fn, prev};
+                    _selection.focus = _selection.anchor;
+                    changed = true;
+                } else {
+                    // At offset 0 of a text node: check preceding <br>, block merge, or previous text node
+                    if (fn->prev_sibling && fn->prev_sibling->is_element() && fn->prev_sibling->tag == "br") {
+                        Node* br = fn->prev_sibling;
+                        Node* before_br = br->prev_sibling;
+                        br->parent->remove_child(br);
+                        if (before_br && before_br->is_text()) {
+                            size_t join_off = before_br->text.size();
+                            before_br->text += fn->text;
+                            fn->parent->remove_child(fn);
+                            _selection.anchor = {before_br, join_off};
+                            _selection.focus = _selection.anchor;
+                        }
+                        changed = true;
+                        elem_changed = true;
+                    } else if (fn->parent && fn->parent != host && fn->parent->parent == host &&
+                               (fn->parent->tag == "p" || fn->parent->tag == "div") &&
+                               fn->parent->prev_sibling && fn->parent->prev_sibling->is_element()) {
+                        Node* cur_blk = fn->parent;
+                        Node* prev_blk = cur_blk->prev_sibling;
+                        std::vector<Node*> prev_ts;
+                        collect_editable_text_nodes(prev_blk, prev_ts);
+                        Node* join_node = prev_ts.empty() ? nullptr : prev_ts.back();
+                        size_t join_off = join_node ? join_node->text.size() : 0;
+                        auto moved = cur_blk->children.take_all();
+                        for (auto& ch : moved) prev_blk->append_child(std::move(ch));
+                        host->remove_child(cur_blk);
+                        if (join_node) {
+                            _selection.anchor = {join_node, join_off};
+                            _selection.focus = _selection.anchor;
+                        } else {
+                            _selection.anchor = {fn, 0};
+                            _selection.focus = _selection.anchor;
+                        }
+                        changed = true;
+                        elem_changed = true;
+                    } else {
+                        std::vector<Node*> tnodes;
+                        collect_editable_text_nodes(host, tnodes);
+                        for (size_t i = 1; i < tnodes.size(); ++i) {
+                            if (tnodes[i] == fn) {
+                                Node* prev = tnodes[i - 1];
+                                if (!prev->text.empty()) {
+                                    size_t p = utf8_prev_char(prev->text, prev->text.size());
+                                    prev->text.erase(p);
+                                    _selection.anchor = {prev, p};
+                                    _selection.focus = _selection.anchor;
+                                    changed = true;
+                                }
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if (changed) {
+            mark_dom_mutated(_doc.get(), host, elem_changed, true);
+            _js.tree_changed_by_host();
+            sync_selection_to_js(true);
+            _js.dispatch_input_event(host, "input", bi);
+        }
+        return true;
+    }
+
+    if (ev.key == KeyCode::Delete) {
+        DomInputEvent bi{"", "deleteContentForward"};
+        if (!_js.dispatch_input_event(host, "beforeinput", bi) || !host) return true;
+        bool changed = false;
+        bool elem_changed = false;
+        if (delete_selection_in_host(host)) {
+            changed = true;
+            elem_changed = true;
+        } else if (_selection.active && _selection.focus.node && node_contains(host, _selection.focus.node.get())) {
+            Node* fn = _selection.focus.node.get();
+            if (fn->is_text()) {
+                size_t off = std::min(_selection.focus.offset, fn->text.size());
+                if (off < fn->text.size()) {
+                    size_t next = utf8_next_char(fn->text, off);
+                    fn->text.erase(off, next - off);
+                    _selection.anchor = {fn, off};
+                    _selection.focus = _selection.anchor;
+                    changed = true;
+                } else if (fn->next_sibling && fn->next_sibling->is_element() && fn->next_sibling->tag == "br") {
+                    Node* br = fn->next_sibling;
+                    Node* after_br = br->next_sibling;
+                    br->parent->remove_child(br);
+                    if (after_br && after_br->is_text()) {
+                        fn->text += after_br->text;
+                        after_br->parent->remove_child(after_br);
+                    }
+                    changed = true;
+                    elem_changed = true;
+                } else if (fn->parent && fn->parent != host && fn->parent->parent == host &&
+                           (fn->parent->tag == "p" || fn->parent->tag == "div") &&
+                           fn->parent->next_sibling && fn->parent->next_sibling->is_element()) {
+                    Node* cur_blk = fn->parent;
+                    Node* next_blk = cur_blk->next_sibling;
+                    auto moved = next_blk->children.take_all();
+                    for (auto& ch : moved) cur_blk->append_child(std::move(ch));
+                    host->remove_child(next_blk);
+                    changed = true;
+                    elem_changed = true;
+                } else {
+                    std::vector<Node*> tnodes;
+                    collect_editable_text_nodes(host, tnodes);
+                    for (size_t i = 0; i + 1 < tnodes.size(); ++i) {
+                        if (tnodes[i] == fn) {
+                            Node* next = tnodes[i + 1];
+                            if (!next->text.empty()) {
+                                size_t n1 = utf8_next_char(next->text, 0);
+                                next->text.erase(0, n1);
+                                changed = true;
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if (changed) {
+            mark_dom_mutated(_doc.get(), host, elem_changed, true);
+            _js.tree_changed_by_host();
+            sync_selection_to_js(true);
+            _js.dispatch_input_event(host, "input", bi);
+        }
+        return true;
+    }
+
+    if (ev.key == KeyCode::Return) {
+        const bool plaintext = is_plaintext_only_editable(host);
+        if (plaintext) {
+            return handle_contenteditable_text_input(host, "\n", "insertLineBreak");
+        }
+        const std::string itype = ev.shift ? "insertLineBreak" : "insertParagraph";
+        DomInputEvent bi{ev.shift ? "\n" : "", itype};
+        if (!_js.dispatch_input_event(host, "beforeinput", bi) || !host) return true;
+
+        delete_selection_in_host(host);
+        Node* fn = (_selection.active && _selection.focus.node && node_contains(host, _selection.focus.node.get()))
+                       ? _selection.focus.node.get() : nullptr;
+        size_t off = _selection.focus.offset;
+        if (!fn) {
+            std::vector<Node*> tnodes;
+            collect_editable_text_nodes(host, tnodes);
+            if (!tnodes.empty()) {
+                fn = tnodes.back();
+                off = fn->text.size();
+            } else {
+                fn = host->append_child(_doc->create_text(""));
+                off = 0;
+            }
+        }
+
+        // If inside a direct <p>/<div> block child of host (and not Shift+Enter), split the block cleanly
+        Node* split_blk = nullptr;
+        if (!ev.shift) {
+            for (Node* p = fn->is_element() ? fn : fn->parent; p && p != host; p = p->parent) {
+                if (p->parent == host && p->is_element() && (p->tag == "p" || p->tag == "div")) {
+                    split_blk = p;
+                    break;
+                }
+            }
+        }
+
+        if (split_blk && fn->is_text() && fn->parent == split_blk) {
+            off = std::min(off, fn->text.size());
+            std::string tail = fn->text.substr(off);
+            fn->text.erase(off);
+            auto new_blk_u = _doc->create_element(split_blk->tag);
+            Node* new_blk = new_blk_u.get();
+            Node* tail_node = new_blk->append_child(_doc->create_text(tail));
+            // Move any following siblings inside split_blk into new_blk
+            size_t fn_idx = split_blk->children.index_of(fn);
+            while (fn_idx + 1 < split_blk->children.size()) {
+                auto mv = split_blk->remove_child(split_blk->children[fn_idx + 1].get());
+                if (mv) new_blk->append_child(std::move(mv));
+            }
+            size_t blk_idx = host->children.index_of(split_blk);
+            host->insert_child_before(std::move(new_blk_u), blk_idx + 1);
+            _selection.anchor = {tail_node, 0};
+            _selection.focus = _selection.anchor;
+            _selection.active = true;
+        } else if (fn->is_text() && fn->parent) {
+            off = std::min(off, fn->text.size());
+            std::string tail = fn->text.substr(off);
+            fn->text.erase(off);
+            Node* parent = fn->parent;
+            size_t idx = parent->children.index_of(fn);
+            parent->insert_child_before(_doc->create_element("br"), idx + 1);
+            Node* tail_node = parent->insert_child_before(_doc->create_text(tail), idx + 2);
+            _selection.anchor = {tail_node, 0};
+            _selection.focus = _selection.anchor;
+            _selection.active = true;
+        } else {
+            Node* container = fn->is_element() ? fn : host.get();
+            size_t idx = std::min(off, container->children.size());
+            container->insert_child_before(_doc->create_element("br"), idx);
+            Node* tail_node = container->insert_child_before(_doc->create_text(""), idx + 1);
+            _selection.anchor = {tail_node, 0};
+            _selection.focus = _selection.anchor;
+            _selection.active = true;
+        }
+
+        mark_dom_mutated(_doc.get(), host, true, true);
+        _js.tree_changed_by_host();
+        sync_selection_to_js(true);
+        _js.dispatch_input_event(host, "input", bi);
+        return true;
+    }
+
+    if (ev.key == KeyCode::Escape) {
+        focus_node(nullptr);
+        return true;
+    }
+
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+// Interactive <datalist> Dropdown & Modern Form Inputs (color, date, time)
+// ---------------------------------------------------------------------------
+
+bool Browser::datalist_popup_rect(Rect& out_rect, std::vector<DatalistOption>& out_opts) const {
+    out_opts.clear();
+    if (!_open_datalist || !_layout || !_open_datalist->owner_doc) return false;
+    std::string_view list_id = _open_datalist->attr("list");
+    if (list_id.empty()) return false;
+    Node* dl = _open_datalist->owner_doc->get_element_by_id(list_id);
+    if (!dl || !dl->is_element() || dl->tag != "datalist") return false;
+
+    const std::string cur_val = _open_datalist->get_control_value();
+    walk_nodes(dl, false, [&](Node* n) {
+        if (n == dl) return true;
+        if (n->is_element() && n->tag == "option" && !n->has_attr("disabled")) {
+            std::string val = n->has_attr("value") ? std::string(n->attr("value")) : std::string(trim_view(n->text_content()));
+            std::string lbl = n->has_attr("label") ? std::string(n->attr("label")) : std::string(trim_view(n->text_content()));
+            if (lbl.empty()) lbl = val;
+            if (!val.empty() && (cur_val.empty() || ascii_contains_ci(val, cur_val) || ascii_contains_ci(lbl, cur_val))) {
+                out_opts.push_back({std::move(val), std::move(lbl)});
+            }
+        }
+        return true;
+    });
+    if (out_opts.empty()) return false;
+
+    float ox = 0.0f, oy = 0.0f;
+    const LayoutBox* box = box_of(_open_datalist, ox, oy);
+    if (!box) return false;
+    const float sx = _overscroll_x + (box->border_box.x - ox - _scroll_x) * _zoom;
+    const float sy = chrome_height() + _overscroll_y + (box->border_box.y - oy + box->border_box.h - _scroll_y) * _zoom;
+    const float w = std::max(140.0f, box->border_box.w * _zoom);
+    const int vis_n = std::min(static_cast<int>(out_opts.size()), 8);
+    const float h = static_cast<float>(vis_n) * 26.0f + 4.0f;
+    float py = sy + 2.0f;
+    if (py + h > static_cast<float>(_h) && sy - box->border_box.h * _zoom - h - 2.0f >= chrome_height()) {
+        py = sy - box->border_box.h * _zoom - h - 2.0f;
+    }
+    float px = std::clamp(sx, 2.0f, std::max(2.0f, static_cast<float>(_w) - w - 2.0f));
+    out_rect = {px, py, std::min(w, static_cast<float>(_w) - 4.0f), h};
+    return true;
+}
+
+void Browser::refresh_datalist_popup(Node* input) {
+    if (!input || !input->is_element() || input->tag != "input" || !input->has_attr("list") ||
+        input->has_attr("disabled") || input->has_attr("readonly")) {
+        if (_open_datalist) {
+            _open_datalist = nullptr;
+            _open_datalist_hover = -1;
+            _dirty_chrome = true;
+        }
+        return;
+    }
+    _open_datalist = input;
+    Rect pr;
+    std::vector<DatalistOption> opts;
+    if (!datalist_popup_rect(pr, opts) || opts.empty()) {
+        _open_datalist = nullptr;
+        _open_datalist_hover = -1;
+    } else if (_open_datalist_hover >= static_cast<int>(opts.size())) {
+        _open_datalist_hover = static_cast<int>(opts.size()) - 1;
+    }
+    _dirty_chrome = true;
+    _dirty_present = true;
+}
+
+void Browser::paint_datalist_popup(std::vector<DrawCmd>& dst) const {
+    Rect pr;
+    std::vector<DatalistOption> opts;
+    if (!datalist_popup_rect(pr, opts) || opts.empty()) return;
+    const float row_h = 26.0f;
+    DisplayList::fill_rect_into(dst, pr, Color::white(), 6.0f);
+    DrawCmd border;
+    border.op = DrawOp::BorderRect;
+    border.rect = pr;
+    border.radius = 6.0f;
+    border.bt = border.br = border.bb = border.bl = 1.0f;
+    border.ct = border.cr = border.cb = border.cl = Color::rgb(100, 116, 139);
+    dst.push_back(std::move(border));
+
+    DisplayList::push_clip_into(dst, {pr.x + 1.0f, pr.y + 1.0f, std::max(0.0f, pr.w - 2.0f), std::max(0.0f, pr.h - 2.0f)});
+    const int max_vis = std::min(static_cast<int>(opts.size()), 8);
+    for (int i = 0; i < max_vis; ++i) {
+        float ry = pr.y + 2.0f + static_cast<float>(i) * row_h;
+        bool hl = (i == _open_datalist_hover);
+        if (hl) {
+            DisplayList::fill_rect_into(dst, {pr.x + 2.0f, ry, std::max(0.0f, pr.w - 4.0f), row_h},
+                                        Color::rgb(37, 99, 235), 4.0f);
+        }
+        const auto& opt = opts[static_cast<size_t>(i)];
+        std::string text = opt.value;
+        if (!opt.label.empty() && opt.label != opt.value) text += "  (" + opt.label + ")";
+        DrawCmd t;
+        t.op = DrawOp::Text;
+        t.rect = {pr.x + 8.0f, ry + 4.0f, std::max(0.0f, pr.w - 16.0f), row_h - 6.0f};
+        t.text = std::move(text);
+        t.color = hl ? Color::white() : Color::rgb(15, 23, 42);
+        t.font_size = 13.0f;
+        dst.push_back(std::move(t));
+    }
+    DisplayList::pop_clip_into(dst);
+}
+
+bool Browser::picker_popup_rect(Rect& out_rect) const {
+    if (!_open_picker || !_layout || !is_modern_picker_input(_open_picker)) return false;
+    float ox = 0.0f, oy = 0.0f;
+    const LayoutBox* box = box_of(_open_picker, ox, oy);
+    if (!box) return false;
+    std::string_view type = _open_picker->attr("type");
+    float w = 188.0f, h = 110.0f;
+    if (ascii_ieq(type, "color")) { w = 188.0f; h = 104.0f; }
+    else if (ascii_ieq(type, "date")) { w = 218.0f; h = 186.0f; }
+    else if (ascii_ieq(type, "time")) { w = 168.0f; h = 112.0f; }
+
+    const float sx = _overscroll_x + (box->border_box.x - ox - _scroll_x) * _zoom;
+    const float sy = chrome_height() + _overscroll_y + (box->border_box.y - oy + box->border_box.h - _scroll_y) * _zoom;
+    float py = sy + 2.0f;
+    if (py + h > static_cast<float>(_h) && sy - box->border_box.h * _zoom - h - 2.0f >= chrome_height()) {
+        py = sy - box->border_box.h * _zoom - h - 2.0f;
+    }
+    float px = std::clamp(sx, 2.0f, std::max(2.0f, static_cast<float>(_w) - w - 2.0f));
+    out_rect = {px, py, std::min(w, static_cast<float>(_w) - 4.0f), h};
+    return true;
+}
+
+void Browser::paint_picker_popup(std::vector<DrawCmd>& dst) const {
+    Rect pr;
+    if (!picker_popup_rect(pr)) return;
+    DisplayList::fill_rect_into(dst, {pr.x + 2.0f, pr.y + 2.0f, pr.w, pr.h}, Color::rgba(0, 0, 0, 64), 6.0f);
+    DisplayList::fill_rect_into(dst, pr, Color::white(), 6.0f);
+    DrawCmd border;
+    border.op = DrawOp::BorderRect;
+    border.rect = pr;
+    border.radius = 6.0f;
+    border.bt = border.br = border.bb = border.bl = 1.0f;
+    border.ct = border.cr = border.cb = border.cl = Color::rgb(100, 116, 139);
+    dst.push_back(std::move(border));
+
+    std::string_view type = _open_picker->attr("type");
+    if (ascii_ieq(type, "color")) {
+        const std::string cur = _open_picker->get_control_value();
+        for (int i = 0; i < 18; ++i) {
+            int col = i % 6;
+            int row = i / 6;
+            Rect sr{pr.x + 8.0f + static_cast<float>(col) * 29.0f,
+                    pr.y + 8.0f + static_cast<float>(row) * 29.0f,
+                    24.0f, 24.0f};
+            Color sw = Color::black();
+            parse_hex_rgb(kColorPalette[i], sw);
+            DisplayList::fill_rect_into(dst, sr, sw, 4.0f);
+            DrawCmd sb;
+            sb.op = DrawOp::BorderRect;
+            sb.rect = sr;
+            sb.radius = 4.0f;
+            const bool active = ascii_ieq(cur, kColorPalette[i]);
+            sb.bt = sb.br = sb.bb = sb.bl = active ? 2.0f : 1.0f;
+            sb.ct = sb.cr = sb.cb = sb.cl = active ? Color::rgb(37, 99, 235) : Color::rgb(148, 163, 184);
+            dst.push_back(std::move(sb));
+        }
+    } else if (ascii_ieq(type, "date")) {
+        // Header: [<]  YYYY-MM  [>]
+        DisplayList::fill_rect_into(dst, {pr.x + 6.0f, pr.y + 6.0f, 24.0f, 22.0f}, Color::rgb(241, 245, 249), 4.0f);
+        DisplayList::fill_rect_into(dst, {pr.x + pr.w - 30.0f, pr.y + 6.0f, 24.0f, 22.0f}, Color::rgb(241, 245, 249), 4.0f);
+        char hdr[32];
+        std::snprintf(hdr, sizeof(hdr), "%04d-%02d", _picker_view_year, _picker_view_month);
+        auto emit_txt = [&](Rect r, std::string txt, Color c, float sz = 12.0f) {
+            DrawCmd t;
+            t.op = DrawOp::Text;
+            t.rect = r;
+            t.text = std::move(txt);
+            t.color = c;
+            t.font_size = sz;
+            dst.push_back(std::move(t));
+        };
+        emit_txt({pr.x + 13.0f, pr.y + 9.0f, 12.0f, 16.0f}, "<", Color::rgb(15, 23, 42));
+        emit_txt({pr.x + 76.0f, pr.y + 9.0f, 70.0f, 16.0f}, hdr, Color::rgb(15, 23, 42), 13.0f);
+        emit_txt({pr.x + pr.w - 22.0f, pr.y + 9.0f, 12.0f, 16.0f}, ">", Color::rgb(15, 23, 42));
+
+        int sel_y = 0, sel_m = 0, sel_d = 0;
+        const bool has_sel = parse_iso_date(_open_picker->get_control_value(), sel_y, sel_m, sel_d);
+        const int dim = days_in_month(_picker_view_year, _picker_view_month);
+        for (int d = 1; d <= dim; ++d) {
+            int col = (d - 1) % 7;
+            int row = (d - 1) / 7;
+            Rect cr{pr.x + 8.0f + static_cast<float>(col) * 29.0f,
+                    pr.y + 34.0f + static_cast<float>(row) * 28.0f,
+                    26.0f, 24.0f};
+            const bool is_sel = has_sel && sel_y == _picker_view_year && sel_m == _picker_view_month && sel_d == d;
+            if (is_sel) DisplayList::fill_rect_into(dst, cr, Color::rgb(37, 99, 235), 4.0f);
+            char dbuf[16];
+            std::snprintf(dbuf, sizeof(dbuf), "%d", d);
+            emit_txt({cr.x + 5.0f, cr.y + 5.0f, 20.0f, 16.0f}, dbuf, is_sel ? Color::white() : Color::rgb(15, 23, 42));
+        }
+    } else if (ascii_ieq(type, "time")) {
+        int hh = 12, mm = 0;
+        parse_iso_time(_open_picker->get_control_value(), hh, mm);
+        auto emit_btn = [&](Rect r, const char* lbl) {
+            DisplayList::fill_rect_into(dst, r, Color::rgb(241, 245, 249), 4.0f);
+            DrawCmd t;
+            t.op = DrawOp::Text;
+            t.rect = {r.x + 14.0f, r.y + 4.0f, r.w - 16.0f, r.h - 4.0f};
+            t.text = lbl;
+            t.color = Color::rgb(15, 23, 42);
+            t.font_size = 13.0f;
+            dst.push_back(std::move(t));
+        };
+        emit_btn({pr.x + 16.0f, pr.y + 10.0f, 44.0f, 24.0f}, "+H");
+        emit_btn({pr.x + 108.0f, pr.y + 10.0f, 44.0f, 24.0f}, "+M");
+        emit_btn({pr.x + 16.0f, pr.y + 76.0f, 44.0f, 24.0f}, "-H");
+        emit_btn({pr.x + 108.0f, pr.y + 76.0f, 44.0f, 24.0f}, "-M");
+        DrawCmd val_t;
+        val_t.op = DrawOp::Text;
+        val_t.rect = {pr.x + 56.0f, pr.y + 44.0f, 64.0f, 22.0f};
+        val_t.text = format_iso_time(hh, mm);
+        val_t.color = Color::rgb(15, 23, 42);
+        val_t.font_size = 16.0f;
+        val_t.font_weight = 700;
+        dst.push_back(std::move(val_t));
+    }
+}
+
+bool Browser::handle_picker_click(float mx, float my) {
+    Rect pr;
+    if (!picker_popup_rect(pr) || !pr.contains(mx, my)) return false;
+    const NodeRef inp = _open_picker;
+    std::string_view type = inp->attr("type");
+    if (ascii_ieq(type, "color")) {
+        for (int i = 0; i < 18; ++i) {
+            int col = i % 6;
+            int row = i / 6;
+            Rect sr{pr.x + 8.0f + static_cast<float>(col) * 29.0f,
+                    pr.y + 8.0f + static_cast<float>(row) * 29.0f,
+                    24.0f, 24.0f};
+            if (sr.contains(mx, my)) {
+                _open_picker = nullptr;
+                _dirty_chrome = true;
+                apply_modern_input_value(inp, kColorPalette[i], true);
+                return true;
+            }
+        }
+        return true;
+    }
+    if (ascii_ieq(type, "date")) {
+        Rect prev_r{pr.x + 6.0f, pr.y + 6.0f, 24.0f, 22.0f};
+        Rect next_r{pr.x + pr.w - 30.0f, pr.y + 6.0f, 24.0f, 22.0f};
+        if (prev_r.contains(mx, my)) {
+            int d = 1;
+            step_iso_date(_picker_view_year, _picker_view_month, d, 1, -1);
+            _dirty_chrome = true;
+            return true;
+        }
+        if (next_r.contains(mx, my)) {
+            int d = 1;
+            step_iso_date(_picker_view_year, _picker_view_month, d, 1, 1);
+            _dirty_chrome = true;
+            return true;
+        }
+        const int dim = days_in_month(_picker_view_year, _picker_view_month);
+        for (int d = 1; d <= dim; ++d) {
+            int col = (d - 1) % 7;
+            int row = (d - 1) / 7;
+            Rect cr{pr.x + 8.0f + static_cast<float>(col) * 29.0f,
+                    pr.y + 34.0f + static_cast<float>(row) * 28.0f,
+                    26.0f, 24.0f};
+            if (cr.contains(mx, my)) {
+                _open_picker = nullptr;
+                _dirty_chrome = true;
+                apply_modern_input_value(inp, format_iso_date(_picker_view_year, _picker_view_month, d), true);
+                return true;
+            }
+        }
+        return true;
+    }
+    if (ascii_ieq(type, "time")) {
+        int hh = 12, mm = 0;
+        parse_iso_time(inp->get_control_value(), hh, mm);
+        Rect plus_h{pr.x + 16.0f, pr.y + 10.0f, 44.0f, 24.0f};
+        Rect plus_m{pr.x + 108.0f, pr.y + 10.0f, 44.0f, 24.0f};
+        Rect minus_h{pr.x + 16.0f, pr.y + 76.0f, 44.0f, 24.0f};
+        Rect minus_m{pr.x + 108.0f, pr.y + 76.0f, 44.0f, 24.0f};
+        if (plus_h.contains(mx, my)) step_iso_time(hh, mm, 0, 1);
+        else if (minus_h.contains(mx, my)) step_iso_time(hh, mm, 0, -1);
+        else if (plus_m.contains(mx, my)) step_iso_time(hh, mm, 1, 1);
+        else if (minus_m.contains(mx, my)) step_iso_time(hh, mm, 1, -1);
+        else return true;
+        _dirty_chrome = true;
+        apply_modern_input_value(inp, format_iso_time(hh, mm), true);
+        return true;
+    }
+    return true;
+}
+
+void Browser::paint_modern_input_widgets(std::vector<DrawCmd>& dst) const {
+    if (!_layout) return;
+    std::vector<const LayoutBox*> stack;
+    stack.push_back(_layout.get());
+    while (!stack.empty()) {
+        const LayoutBox* box = stack.back();
+        stack.pop_back();
+        if (!box) continue;
+        if (box->style.visible && box->node && box->node->is_element() && box->node->tag == "input") {
+            std::string_view type = box->node->attr("type");
+            const Rect& bb = box->border_box;
+            const Rect& cb = box->content_box;
+            if (ascii_ieq(type, "color") && bb.w >= 12.0f && bb.h >= 10.0f) {
+                Color sw = Color::black();
+                parse_hex_rgb(box->node->get_control_value(), sw);
+                const float pad = 3.0f;
+                const float sh = std::max(6.0f, bb.h - pad * 2.0f);
+                const float sw_w = (bb.w >= 86.0f) ? std::min(22.0f, sh + 4.0f) : std::max(6.0f, bb.w - pad * 2.0f);
+                Rect sr = (bb.w >= 86.0f)
+                              ? Rect{bb.x + bb.w - sw_w - pad - 1.0f, bb.y + pad, sw_w, sh}
+                              : Rect{bb.x + pad, bb.y + pad, sw_w, sh};
+                DisplayList::fill_rect_into(dst, sr, sw, 3.0f);
+                DrawCmd b;
+                b.op = DrawOp::BorderRect;
+                b.rect = sr;
+                b.radius = 3.0f;
+                b.bt = b.br = b.bb = b.bl = 1.0f;
+                b.ct = b.cr = b.cb = b.cl = Color::rgba(15, 23, 42, 120);
+                dst.push_back(std::move(b));
+            } else if ((ascii_ieq(type, "date") || ascii_ieq(type, "time")) && bb.w >= 24.0f && bb.h >= 12.0f) {
+                if (box->node->get_control_value().empty() && !cb.empty()) {
+                    DrawCmd ph;
+                    ph.op = DrawOp::Text;
+                    ph.rect = cb;
+                    ph.text = ascii_ieq(type, "date") ? "yyyy-mm-dd" : "--:--";
+                    ph.color = Color::rgb(148, 163, 184);
+                    ph.font_size = box->style.font_size;
+                    ph.font_family = box->style.font_family;
+                    ph.font_families = box->style.font_families;
+                    dst.push_back(std::move(ph));
+                }
+                // Subtle right-side indicator glyph (calendar / clock badge)
+                const float iw = 12.0f;
+                const float ih = 12.0f;
+                Rect ir{bb.x + bb.w - iw - 5.0f, bb.y + (bb.h - ih) * 0.5f, iw, ih};
+                DrawCmd ib;
+                ib.op = DrawOp::BorderRect;
+                ib.rect = ir;
+                ib.radius = ascii_ieq(type, "time") ? 6.0f : 2.0f;
+                ib.bt = ib.br = ib.bb = ib.bl = 1.0f;
+                ib.ct = ib.cr = ib.cb = ib.cl = Color::rgb(100, 116, 139);
+                dst.push_back(std::move(ib));
+                if (ascii_ieq(type, "date")) {
+                    DisplayList::fill_rect_into(dst, {ir.x + 1.0f, ir.y + 1.0f, ir.w - 2.0f, 3.0f},
+                                                Color::rgb(100, 116, 139));
+                } else {
+                    DisplayList::fill_rect_into(dst, {ir.x + 5.5f, ir.y + 3.0f, 1.0f, 4.0f}, Color::rgb(100, 116, 139));
+                    DisplayList::fill_rect_into(dst, {ir.x + 5.5f, ir.y + 6.0f, 3.5f, 1.0f}, Color::rgb(100, 116, 139));
+                }
+            }
+        }
+        for (size_t i = box->children.size(); i-- > 0;) {
+            stack.push_back(box->children[i].get());
+        }
+    }
+}
+
+bool Browser::apply_modern_input_value(NodeRef input, std::string_view next_val, bool fire_change) {
+    if (!input || !input->is_element() || input->has_attr("disabled") || input->has_attr("readonly")) return false;
+    std::string_view type = input->attr("type");
+    std::string final_val(next_val);
+
+    // Respect min/max bounds for date and time inputs
+    if (ascii_ieq(type, "date") && !final_val.empty()) {
+        int y = 0, m = 0, d = 0;
+        if (!parse_iso_date(final_val, y, m, d)) return false;
+        int my = 0, mm = 0, md = 0;
+        if (input->has_attr("min") && parse_iso_date(input->attr("min"), my, mm, md)) {
+            if (y < my || (y == my && (m < mm || (m == mm && d < md)))) { y = my; m = mm; d = md; }
+        }
+        if (input->has_attr("max") && parse_iso_date(input->attr("max"), my, mm, md)) {
+            if (y > my || (y == my && (m > mm || (m == mm && d > md)))) { y = my; m = mm; d = md; }
+        }
+        final_val = format_iso_date(y, m, d);
+    } else if (ascii_ieq(type, "time") && !final_val.empty()) {
+        int hh = 0, mm = 0;
+        if (!parse_iso_time(final_val, hh, mm)) return false;
+        int mh = 0, mmin = 0;
+        if (input->has_attr("min") && parse_iso_time(input->attr("min"), mh, mmin)) {
+            if (hh * 60 + mm < mh * 60 + mmin) { hh = mh; mm = mmin; }
+        }
+        if (input->has_attr("max") && parse_iso_time(input->attr("max"), mh, mmin)) {
+            if (hh * 60 + mm > mh * 60 + mmin) { hh = mh; mm = mmin; }
+        }
+        final_val = format_iso_time(hh, mm);
+    } else if (ascii_ieq(type, "color")) {
+        std::string norm;
+        if (!normalize_hex_color(final_val, norm)) return false;
+        final_val = std::move(norm);
+    }
+
+    const bool changed = (input->get_control_value() != final_val);
+    if (!changed) return false;
+    input->set_control_value(final_val);
+    if (input->owner_doc) input->owner_doc->mark_dirty();
+    _dirty_present = true;
+    DomInputEvent ie{final_val, "insertReplacementText"};
+    _js.dispatch_input_event(input, "input", ie);
+    if (fire_change && input) {
+        _focus_initial_value = final_val;
+        _js.dispatch_event(input, "change");
+    }
+    return true;
+}
+
+bool Browser::handle_modern_input_key(NodeRef input, const InputEvent& ev) {
+    if (!input || !is_modern_picker_input(input)) return false;
+    if (input->has_attr("disabled") || input->has_attr("readonly")) return true;
+    std::string_view type = input->attr("type");
+
+    if (ev.key == KeyCode::Escape) {
+        if (_open_picker == input.get()) {
+            _open_picker = nullptr;
+            _dirty_chrome = true;
+        } else {
+            focus_node(nullptr);
+        }
+        return true;
+    }
+
+    if (ascii_ieq(type, "color")) {
+        if (ev.key == KeyCode::Space || ev.key == KeyCode::Return) {
+            if (!_picker_type_buf.empty()) {
+                std::string buf = _picker_type_buf;
+                _picker_type_buf.clear();
+                if (!buf.empty() && buf[0] != '#') buf.insert(buf.begin(), '#');
+                if (apply_modern_input_value(input, buf, true)) return true;
+            }
+            _open_picker = (_open_picker == input.get()) ? nullptr : input.get();
+            _dirty_chrome = true;
+            return true;
+        }
+        if (ev.key == KeyCode::Up || ev.key == KeyCode::Down || ev.key == KeyCode::Left || ev.key == KeyCode::Right) {
+            const std::string cur = input->get_control_value();
+            int idx = 0;
+            for (int i = 0; i < 18; ++i) {
+                if (ascii_ieq(cur, kColorPalette[i])) { idx = i; break; }
+            }
+            int delta = (ev.key == KeyCode::Right || ev.key == KeyCode::Down) ? 1 : -1;
+            idx = ((idx + delta) % 18 + 18) % 18;
+            apply_modern_input_value(input, kColorPalette[idx], true);
+            return true;
+        }
+        return true;
+    }
+
+    if (ascii_ieq(type, "date")) {
+        if (ev.key == KeyCode::Left) {
+            _picker_segment = std::max(0, _picker_segment - 1);
+            return true;
+        }
+        if (ev.key == KeyCode::Right) {
+            _picker_segment = std::min(2, _picker_segment + 1);
+            return true;
+        }
+        if (ev.key == KeyCode::Up || ev.key == KeyCode::Down) {
+            int y = 2026, m = 1, d = 1;
+            bool had = parse_iso_date(input->get_control_value(), y, m, d);
+            if (!had && input->has_attr("min")) parse_iso_date(input->attr("min"), y, m, d);
+            int delta = (ev.key == KeyCode::Up) ? 1 : -1;
+            if (had) step_iso_date(y, m, d, _picker_segment, delta);
+            _picker_view_year = y;
+            _picker_view_month = m;
+            apply_modern_input_value(input, format_iso_date(y, m, d), true);
+            return true;
+        }
+        if (ev.key == KeyCode::Backspace || ev.key == KeyCode::Delete) {
+            _picker_type_buf.clear();
+            apply_modern_input_value(input, "", true);
+            return true;
+        }
+        if (ev.key == KeyCode::Space || ev.key == KeyCode::Return) {
+            int y = 2026, m = 1, d = 1;
+            if (parse_iso_date(input->get_control_value(), y, m, d)) {
+                _picker_view_year = y;
+                _picker_view_month = m;
+            }
+            _open_picker = (_open_picker == input.get()) ? nullptr : input.get();
+            _dirty_chrome = true;
+            return true;
+        }
+        return true;
+    }
+
+    if (ascii_ieq(type, "time")) {
+        if (ev.key == KeyCode::Left) {
+            _picker_segment = 0;
+            return true;
+        }
+        if (ev.key == KeyCode::Right) {
+            _picker_segment = 1;
+            return true;
+        }
+        if (ev.key == KeyCode::Up || ev.key == KeyCode::Down) {
+            int hh = 0, mm = 0;
+            bool had = parse_iso_time(input->get_control_value(), hh, mm);
+            if (!had && input->has_attr("min")) parse_iso_time(input->attr("min"), hh, mm);
+            int delta = (ev.key == KeyCode::Up) ? 1 : -1;
+            if (had) step_iso_time(hh, mm, _picker_segment, delta);
+            apply_modern_input_value(input, format_iso_time(hh, mm), true);
+            return true;
+        }
+        if (ev.key == KeyCode::Backspace || ev.key == KeyCode::Delete) {
+            _picker_type_buf.clear();
+            apply_modern_input_value(input, "", true);
+            return true;
+        }
+        if (ev.key == KeyCode::Space || ev.key == KeyCode::Return) {
+            _open_picker = (_open_picker == input.get()) ? nullptr : input.get();
+            _dirty_chrome = true;
+            return true;
+        }
+        return true;
+    }
+    return false;
+}
+
+bool Browser::handle_modern_input_text(NodeRef input, std::string_view text) {
+    if (!input || !is_modern_picker_input(input) || text.empty()) return false;
+    if (input->has_attr("disabled") || input->has_attr("readonly")) return true;
+    std::string_view type = input->attr("type");
+    _picker_type_buf.append(text.data(), text.size());
+    if (_picker_type_buf.size() > 16) _picker_type_buf.erase(0, _picker_type_buf.size() - 16);
+
+    if (ascii_ieq(type, "color")) {
+        std::string cand = _picker_type_buf;
+        size_t hash = cand.rfind('#');
+        if (hash != std::string::npos) cand = cand.substr(hash);
+        if (cand.size() == 6 && cand[0] != '#') cand.insert(cand.begin(), '#');
+        std::string norm;
+        if (cand.size() >= 7 && normalize_hex_color(std::string_view(cand).substr(0, 7), norm)) {
+            _picker_type_buf.clear();
+            apply_modern_input_value(input, norm, true);
+        }
+        return true;
+    }
+    if (ascii_ieq(type, "date")) {
+        int y = 0, m = 0, d = 0;
+        if (parse_iso_date(_picker_type_buf, y, m, d)) {
+            _picker_type_buf.clear();
+            _picker_view_year = y;
+            _picker_view_month = m;
+            apply_modern_input_value(input, format_iso_date(y, m, d), true);
+            return true;
+        }
+        // Also support 8 contiguous digits YYYYMMDD
+        std::string digits;
+        for (char c : _picker_type_buf) if (c >= '0' && c <= '9') digits.push_back(c);
+        if (digits.size() == 8) {
+            std::string formatted = digits.substr(0, 4) + "-" + digits.substr(4, 2) + "-" + digits.substr(6, 2);
+            if (parse_iso_date(formatted, y, m, d)) {
+                _picker_type_buf.clear();
+                _picker_view_year = y;
+                _picker_view_month = m;
+                apply_modern_input_value(input, format_iso_date(y, m, d), true);
+            }
+        }
+        return true;
+    }
+    if (ascii_ieq(type, "time")) {
+        int hh = 0, mm = 0;
+        if (parse_iso_time(_picker_type_buf, hh, mm)) {
+            _picker_type_buf.clear();
+            apply_modern_input_value(input, format_iso_time(hh, mm), true);
+            return true;
+        }
+        std::string digits;
+        for (char c : _picker_type_buf) if (c >= '0' && c <= '9') digits.push_back(c);
+        if (digits.size() == 4) {
+            std::string formatted = digits.substr(0, 2) + ":" + digits.substr(2, 2);
+            if (parse_iso_time(formatted, hh, mm)) {
+                _picker_type_buf.clear();
+                apply_modern_input_value(input, format_iso_time(hh, mm), true);
+            }
+        }
+        return true;
+    }
+    return true;
+}
+
 DomPointerEvent Browser::make_pointer_event(const Node* target, float sx, float sy, float dx, float dy, int button,
                                             uint32_t buttons, int64_t pid, const char* ptype,
                                             bool ctrl, bool shift, bool alt, bool meta,
@@ -6761,7 +8474,7 @@ void Browser::focus_node(NodeRef target) {
     NodeRef prev = _doc->focused_node;
     if (prev == target) return;
 
-    if (prev && is_text_editable_input(prev)) {
+    if (prev && (is_text_editable_input(prev) || is_modern_picker_input(prev))) {
         if (prev->get_control_value() != _focus_initial_value) {
             const bool had_target = target;
             _js.dispatch_event(prev, "change");
@@ -6773,6 +8486,16 @@ void Browser::focus_node(NodeRef target) {
         _open_select_hover = -1;
         _dirty_chrome = true;
     }
+    if (_open_datalist && _open_datalist != target) {
+        _open_datalist = nullptr;
+        _open_datalist_hover = -1;
+        _dirty_chrome = true;
+    }
+    if (_open_picker && _open_picker != target) {
+        _open_picker = nullptr;
+        _dirty_chrome = true;
+    }
+    _picker_type_buf.clear();
 
     _doc->set_focused(target);
     for (const NodeRef& n : {prev, target}) {
@@ -6780,11 +8503,35 @@ void Browser::focus_node(NodeRef target) {
     }
     if (target) {
         if (_url_focused) { _url_focused = false; _dirty_chrome = true; }
-        _focus_initial_value = is_text_editable_input(target) ? target->get_control_value() : std::string{};
+        _focus_initial_value = (is_text_editable_input(target) || is_modern_picker_input(target))
+                                   ? target->get_control_value() : std::string{};
         target->caret_pos = _focus_initial_value.size();
+        if (is_modern_picker_input(target)) {
+            std::string_view t = target->attr("type");
+            _picker_segment = ascii_ieq(t, "date") ? 2 : (ascii_ieq(t, "time") ? 1 : 0);
+        }
+        if (target->tag == "input" && target->has_attr("list")) {
+            refresh_datalist_popup(target);
+        }
+        if (Node* ce_host = editable_host(target)) {
+            if (!_selection.active || !_selection.focus.node || !node_contains(ce_host, _selection.focus.node.get())) {
+                std::vector<Node*> tnodes;
+                collect_editable_text_nodes(ce_host, tnodes);
+                if (!tnodes.empty()) {
+                    _selection.anchor = {tnodes.back(), tnodes.back()->text.size()};
+                } else {
+                    _selection.anchor = {ce_host, 0};
+                }
+                _selection.focus = _selection.anchor;
+                _selection.active = true;
+                sync_selection_to_js(true);
+            }
+            _doc->dirty_paint = true;
+        }
         _doc->dirty_layout = true;
     } else {
         _focus_initial_value.clear();
+        if (prev && editable_host(prev)) _doc->dirty_paint = true;
     }
 
     if (prev) {
@@ -6935,6 +8682,19 @@ void Browser::update_hover(int mx, int my, const InputEvent* src_ev) {
             return;
         }
     }
+    if (_open_datalist) {
+        Rect pr;
+        std::vector<DatalistOption> opts;
+        if (datalist_popup_rect(pr, opts) && pr.contains(static_cast<float>(mx), static_cast<float>(my))) {
+            int idx = static_cast<int>((static_cast<float>(my) - pr.y - 2.0f) / 26.0f);
+            idx = std::clamp(idx, 0, static_cast<int>(opts.size()) - 1);
+            if (idx != _open_datalist_hover) {
+                _open_datalist_hover = idx;
+                _dirty_chrome = true;
+            }
+            return;
+        }
+    }
     if (!_layout || !_doc) return;
     float ch = chrome_height();
     float dx = 0.0f, dy = 0.0f;
@@ -6980,6 +8740,83 @@ void Browser::update_hover(int mx, int my, const InputEvent* src_ev) {
                                         0, btns, 1, "mouse", ctrl, shift, alt, meta, 0, nullptr);
         _js.dispatch_pointer_event(hit, "pointermove", pe_mv);
         _js.dispatch_mouse_event(hit, "mousemove", pe_mv);
+    }
+
+    // Native HTML Drag-and-Drop gesture tracking (threshold -> dragstart -> dragenter/dragover/dragleave)
+    if (_dnd.pending && (btns & 1u)) {
+        const float dist = std::hypot(static_cast<float>(mx) - _dnd.start_x,
+                                      static_cast<float>(my) - _dnd.start_y);
+        if (dist >= 5.0f) {
+            _dnd.pending = false;
+            NodeRef cand = _dnd.candidate;
+            if (cand) {
+                std::string def_text;
+                std::string def_uri;
+                if (cand->tag == "a" && cand->has_attr("href")) {
+                    Url u = Url::resolve(document_base(*cand), cand->attr("href"));
+                    def_uri = u.valid ? u.str() : std::string(cand->attr("href"));
+                    def_text = def_uri;
+                } else if (cand->tag == "img" && cand->has_attr("src")) {
+                    Url u = Url::resolve(document_base(*cand), cand->attr("src"));
+                    def_uri = u.valid ? u.str() : std::string(cand->attr("src"));
+                }
+                _js.begin_drag_session(def_text, def_uri);
+                auto pe_ds = make_pointer_event(cand, static_cast<float>(mx), static_cast<float>(my), dx, dy,
+                                                0, btns, 1, "mouse", ctrl, shift, alt, meta, 0, nullptr);
+                bool start_ok = _js.dispatch_drag_event(cand, "dragstart", pe_ds);
+                if (start_ok && cand) {
+                    _dnd.active = true;
+                    _dnd.source = cand;
+                    _dnd.current_target = nullptr;
+                    _dnd.drop_accepted = false;
+                    _selection.dragging = false;
+                } else {
+                    _js.end_drag_session();
+                    _dnd = {};
+                }
+            }
+        }
+    }
+    if (_dnd.active && (btns & 1u)) {
+        NodeRef prev_t = _dnd.current_target;
+        if (hit != prev_t) {
+            if (hit) {
+                auto pe_en = make_pointer_event(hit, static_cast<float>(mx), static_cast<float>(my), dx, dy,
+                                                0, btns, 1, "mouse", ctrl, shift, alt, meta, 0, prev_t);
+                _js.dispatch_drag_event(hit, "dragenter", pe_en);
+            }
+            if (prev_t) {
+                auto pe_lv = make_pointer_event(prev_t, static_cast<float>(mx), static_cast<float>(my), dx, dy,
+                                                0, btns, 1, "mouse", ctrl, shift, alt, meta, 0, hit);
+                _js.dispatch_drag_event(prev_t, "dragleave", pe_lv);
+            }
+            _dnd.current_target = hit;
+            _dnd.drop_accepted = false;
+        }
+        if (_dnd.current_target) {
+            auto pe_ov = make_pointer_event(_dnd.current_target, static_cast<float>(mx), static_cast<float>(my), dx, dy,
+                                            0, btns, 1, "mouse", ctrl, shift, alt, meta, 0, nullptr);
+            bool ov_allowed = _js.dispatch_drag_event(_dnd.current_target, "dragover", pe_ov);
+            // Per HTML DnD spec: calling preventDefault() on dragover accepts the drop
+            _dnd.drop_accepted = !ov_allowed;
+        }
+        return;
+    }
+
+    // Live mouse drag text selection across inline text nodes
+    if (_selection.dragging && (btns & 1u) && _layout) {
+        Node* scope = (_selection.anchor.node && editable_host(_selection.anchor.node.get()))
+                          ? editable_host(_selection.anchor.node.get()) : nullptr;
+        DomPoint pt;
+        if (hit_test_text_point(dx, dy, pt, scope)) {
+            if (pt.node.get() != _selection.focus.node.get() || pt.offset != _selection.focus.offset) {
+                _selection.focus = pt;
+                _selection.active = true;
+                sync_selection_to_js(true);
+                _doc->dirty_paint = true;
+                _dirty_present = true;
+            }
+        }
     }
 
     // Live <input type="range"> drag scrubbing while left mouse button is held
@@ -7071,7 +8908,47 @@ void Browser::handle_mouse_down(const InputEvent& ev) {
         }
     }
 
-    // 1. Check open <select> dropdown popup first
+    // 1. Check open <select>, <datalist>, and color/date/time picker popups first
+    if (_open_picker) {
+        Rect pr;
+        if (ev.button == 0 && picker_popup_rect(pr) && pr.contains(static_cast<float>(ev.x), static_cast<float>(ev.y))) {
+            handle_picker_click(static_cast<float>(ev.x), static_cast<float>(ev.y));
+            _mousedown_node = nullptr;
+            return;
+        }
+        _open_picker = nullptr;
+        _dirty_chrome = true;
+    }
+    if (_open_datalist) {
+        Rect pr;
+        std::vector<DatalistOption> opts;
+        if (ev.button == 0 && datalist_popup_rect(pr, opts) &&
+            pr.contains(static_cast<float>(ev.x), static_cast<float>(ev.y))) {
+            int idx = std::clamp(static_cast<int>((static_cast<float>(ev.y) - pr.y - 2.0f) / 26.0f),
+                                 0, static_cast<int>(opts.size()) - 1);
+            const NodeRef inp = _open_datalist;
+            std::string chosen = opts[static_cast<size_t>(idx)].value;
+            _open_datalist = nullptr;
+            _open_datalist_hover = -1;
+            _dirty_chrome = true;
+            if (inp) {
+                bool changed = (inp->get_control_value() != chosen);
+                inp->set_control_value(chosen);
+                inp->caret_pos = chosen.size();
+                if (inp->owner_doc) inp->owner_doc->mark_dirty();
+                if (changed) {
+                    _focus_initial_value = chosen;
+                    _js.dispatch_input_event(inp, "input", DomInputEvent{chosen, "insertReplacementText"});
+                    if (inp) _js.dispatch_event(inp, "change");
+                }
+            }
+            _mousedown_node = nullptr;
+            return;
+        }
+        _open_datalist = nullptr;
+        _open_datalist_hover = -1;
+        _dirty_chrome = true;
+    }
     if (_open_select) {
         Rect pr;
         std::vector<Node*> opts;
@@ -7233,6 +9110,87 @@ void Browser::handle_mouse_down(const InputEvent& ev) {
         focus_node(foc);
         if (foc && is_text_editable_input(foc)) {
             position_caret_at(foc, dx, dy);
+            if (foc->tag == "input" && foc->has_attr("list")) refresh_datalist_popup(foc);
+            clear_page_selection(true);
+        } else if (foc && editable_host(foc)) {
+            Node* host = editable_host(foc);
+            Node* explicit_drag = nullptr;
+            for (Node* cur = hit; cur && cur != host->parent; cur = cur->parent) {
+                if (cur->is_element() && cur->has_attr("draggable") && ascii_ieq(cur->attr("draggable"), "true")) {
+                    explicit_drag = cur;
+                    break;
+                }
+            }
+            if (explicit_drag) {
+                _dnd = {};
+                _dnd.candidate = explicit_drag;
+                _dnd.start_x = static_cast<float>(ev.x);
+                _dnd.start_y = static_cast<float>(ev.y);
+                _dnd.pending = true;
+            } else {
+                DomPoint pt;
+                if (!hit_test_text_point(dx, dy, pt, host)) {
+                    pt = {host, 0};
+                }
+                if (ev.shift && _selection.active && _selection.anchor.node &&
+                    node_contains(host, _selection.anchor.node.get())) {
+                    _selection.focus = pt;
+                } else if (_click_detail == 2 && pt.node && pt.node->is_text()) {
+                    const std::string& t = pt.node->text;
+                    size_t s0 = std::min(pt.offset, t.size());
+                    size_t s1 = s0;
+                    while (s0 > 0 && is_word_char(static_cast<unsigned char>(t[s0 - 1]))) --s0;
+                    while (s1 < t.size() && is_word_char(static_cast<unsigned char>(t[s1]))) ++s1;
+                    _selection.anchor = {pt.node, s0};
+                    _selection.focus = {pt.node, s1};
+                } else {
+                    _selection.anchor = pt;
+                    _selection.focus = pt;
+                }
+                _selection.active = true;
+                _selection.dragging = true;
+                _selection.drag_start_x = static_cast<float>(ev.x);
+                _selection.drag_start_y = static_cast<float>(ev.y);
+                sync_selection_to_js(true);
+                _doc->dirty_paint = true;
+                _dirty_present = true;
+            }
+        } else if (!is_native_form_widget(hit)) {
+            Node* drag_el = find_draggable_ancestor(hit);
+            if (drag_el) {
+                _dnd = {};
+                _dnd.candidate = drag_el;
+                _dnd.start_x = static_cast<float>(ev.x);
+                _dnd.start_y = static_cast<float>(ev.y);
+                _dnd.pending = true;
+            } else {
+                DomPoint pt;
+                if (hit_test_text_point(dx, dy, pt, nullptr)) {
+                    if (ev.shift && _selection.active && _selection.anchor.node) {
+                        _selection.focus = pt;
+                    } else if (_click_detail == 2 && pt.node && pt.node->is_text()) {
+                        const std::string& t = pt.node->text;
+                        size_t s0 = std::min(pt.offset, t.size());
+                        size_t s1 = s0;
+                        while (s0 > 0 && is_word_char(static_cast<unsigned char>(t[s0 - 1]))) --s0;
+                        while (s1 < t.size() && is_word_char(static_cast<unsigned char>(t[s1]))) ++s1;
+                        _selection.anchor = {pt.node, s0};
+                        _selection.focus = {pt.node, s1};
+                    } else {
+                        _selection.anchor = pt;
+                        _selection.focus = pt;
+                    }
+                    _selection.active = true;
+                    _selection.dragging = true;
+                    _selection.drag_start_x = static_cast<float>(ev.x);
+                    _selection.drag_start_y = static_cast<float>(ev.y);
+                    sync_selection_to_js(true);
+                    _doc->dirty_paint = true;
+                    _dirty_present = true;
+                } else {
+                    clear_page_selection(true);
+                }
+            }
         }
         // Start <input type="range"> drag-scrubbing immediately on left mouse press
         if (hit && hit->is_element() && hit->tag == "input" && ascii_ieq(hit->attr("type"), "range")) {
@@ -7294,6 +9252,45 @@ void Browser::handle_mouse_up(const InputEvent& ev) {
         return;
     }
 
+    if (_dnd.active && ev.button == 0) {
+        float ddx = 0.0f, ddy = 0.0f;
+        NodeRef drop_hit;
+        if (_layout && _doc && static_cast<float>(ev.y) >= chrome_height()) {
+            screen_to_doc(static_cast<float>(ev.x), static_cast<float>(ev.y), ddx, ddy);
+            drop_hit = hit_test_page(ddx, ddy);
+        }
+        NodeRef drop_target = _dnd.current_target ? _dnd.current_target : drop_hit;
+        NodeRef src = _dnd.source;
+        const bool accepted = _dnd.drop_accepted;
+        if (accepted && drop_target) {
+            auto pe_dr = make_pointer_event(drop_target, static_cast<float>(ev.x), static_cast<float>(ev.y), ddx, ddy,
+                                            0, _pointer_buttons, 1, "mouse",
+                                            ev.ctrl, ev.shift, ev.alt, ev.meta, 0, nullptr);
+            _js.dispatch_drag_event(drop_target, "drop", pe_dr);
+        }
+        if (src) {
+            auto pe_end = make_pointer_event(src, static_cast<float>(ev.x), static_cast<float>(ev.y), ddx, ddy,
+                                             0, _pointer_buttons, 1, "mouse",
+                                             ev.ctrl, ev.shift, ev.alt, ev.meta, 0, nullptr);
+            _js.dispatch_drag_event(src, "dragend", pe_end);
+        }
+        _js.end_drag_session();
+        _dnd = {};
+        _mousedown_node = nullptr;
+        return;
+    }
+    if (_dnd.pending && ev.button == 0) {
+        _dnd = {};
+    }
+
+    bool finished_text_drag = false;
+    if (_selection.dragging && ev.button == 0) {
+        const float drag_dist = std::hypot(static_cast<float>(ev.x) - _selection.drag_start_x,
+                                           static_cast<float>(ev.y) - _selection.drag_start_y);
+        _selection.dragging = false;
+        finished_text_drag = (drag_dist >= 5.0f && !selected_text().empty());
+    }
+
     if (!_layout || !_doc) { _mousedown_node = nullptr; return; }
     float dx = 0.0f, dy = 0.0f;
     NodeRef hit;
@@ -7315,7 +9312,7 @@ void Browser::handle_mouse_up(const InputEvent& ev) {
     Node* down_node = _mousedown_node;
     _mousedown_node = nullptr;
 
-    if (ev.button == 0 && hit && down_node) {
+    if (ev.button == 0 && hit && down_node && !finished_text_drag) {
         Node* click_target = common_ancestor(down_node, hit);
         if (click_target) activate_element(click_target, ev, dx, dy);
     } else if (ev.button == 1 && hit) {
@@ -7524,6 +9521,21 @@ void Browser::activate_element(NodeRef hit, const InputEvent& ev, float dx, floa
             if (ascii_ieq(type, "reset")) {
                 if (Node* form = owning_form(cur)) reset_form(form);
                 return;
+            }
+            if (is_modern_picker_input(cur)) {
+                if (ascii_ieq(type, "date")) {
+                    int y = 2026, m = 1, d = 1;
+                    if (parse_iso_date(cur->get_control_value(), y, m, d)) {
+                        _picker_view_year = y;
+                        _picker_view_month = m;
+                    }
+                }
+                _open_picker = (_open_picker == cur.get()) ? nullptr : cur.get();
+                _dirty_chrome = true;
+                return;
+            }
+            if (cur->has_attr("list")) {
+                refresh_datalist_popup(cur);
             }
             return;
         }
@@ -7837,7 +9849,16 @@ void Browser::handle_text_input(const InputEvent& ev) {
     }
     if (!_doc) return;
     const NodeRef foc = _doc->focused_node;
-    if (!foc || !is_text_editable_input(foc) || foc->has_attr("disabled") || foc->has_attr("readonly")) return;
+    if (!foc) return;
+    if (is_modern_picker_input(foc)) {
+        handle_modern_input_text(foc, ev.text);
+        return;
+    }
+    if (Node* ce_host = editable_host(foc)) {
+        handle_contenteditable_text_input(ce_host, ev.text, "insertText");
+        return;
+    }
+    if (!is_text_editable_input(foc) || foc->has_attr("disabled") || foc->has_attr("readonly")) return;
 
     DomInputEvent bi{ev.text, "insertText"};
     if (!_js.dispatch_input_event(foc, "beforeinput", bi) || !foc) return;
@@ -7857,6 +9878,7 @@ void Browser::handle_text_input(const InputEvent& ev) {
     foc->caret_pos = pos + ins.size();
     foc->set_control_value(val);
     foc->owner_doc->mark_dirty();
+    if (foc->tag == "input" && foc->has_attr("list")) refresh_datalist_popup(foc);
     _js.dispatch_input_event(foc, "input", bi);
 }
 
@@ -8022,14 +10044,64 @@ void Browser::handle_key_event(const InputEvent& ev, bool is_down) {
         }
     }
 
+    // 1b. Open <datalist> dropdown keyboard navigation
+    if (_open_datalist && _open_datalist == foc.get()) {
+        Rect pr;
+        std::vector<DatalistOption> opts;
+        if (datalist_popup_rect(pr, opts) && !opts.empty()) {
+            if (ev.key == KeyCode::Escape) {
+                _open_datalist = nullptr;
+                _open_datalist_hover = -1;
+                _dirty_chrome = true;
+                return;
+            }
+            if (ev.key == KeyCode::Down) {
+                _open_datalist_hover = (_open_datalist_hover + 1) % static_cast<int>(opts.size());
+                _dirty_chrome = true;
+                return;
+            }
+            if (ev.key == KeyCode::Up) {
+                _open_datalist_hover = (_open_datalist_hover <= 0)
+                                           ? static_cast<int>(opts.size()) - 1
+                                           : (_open_datalist_hover - 1);
+                _dirty_chrome = true;
+                return;
+            }
+            if (ev.key == KeyCode::Return && _open_datalist_hover >= 0 &&
+                _open_datalist_hover < static_cast<int>(opts.size())) {
+                const NodeRef inp = _open_datalist;
+                std::string chosen = opts[static_cast<size_t>(_open_datalist_hover)].value;
+                _open_datalist = nullptr;
+                _open_datalist_hover = -1;
+                _dirty_chrome = true;
+                bool changed = (inp->get_control_value() != chosen);
+                inp->set_control_value(chosen);
+                inp->caret_pos = chosen.size();
+                if (inp->owner_doc) inp->owner_doc->mark_dirty();
+                if (changed) {
+                    _focus_initial_value = chosen;
+                    _js.dispatch_input_event(inp, "input", DomInputEvent{chosen, "insertReplacementText"});
+                    if (inp) _js.dispatch_event(inp, "change");
+                }
+                return;
+            }
+        }
+    }
+
     // 2. Tab / Shift+Tab focus cycling
     if (ev.key == KeyCode::Tab) {
         cycle_focus(ev.shift);
         return;
     }
 
-    // 3. Focused form control keyboard handling
+    // 3. Focused form control & contenteditable keyboard handling
     if (foc) {
+        if (is_modern_picker_input(foc)) {
+            if (handle_modern_input_key(foc, ev)) return;
+        }
+        if (Node* ce_host = editable_host(foc)) {
+            if (handle_contenteditable_key(ce_host, ev)) return;
+        }
         if (is_text_editable_input(foc)) {
             const bool editable = !foc->has_attr("disabled") && !foc->has_attr("readonly");
             std::string val = foc->get_control_value();
@@ -8045,6 +10117,7 @@ void Browser::handle_key_event(const InputEvent& ev, bool is_down) {
                     foc->caret_pos = 0;
                     foc->set_control_value("");
                     foc->owner_doc->mark_dirty();
+                    if (foc->tag == "input" && foc->has_attr("list")) refresh_datalist_popup(foc);
                     _js.dispatch_input_event(foc, "input", DomInputEvent{"", "deleteByCut"});
                 }
                 return;
@@ -8066,6 +10139,7 @@ void Browser::handle_key_event(const InputEvent& ev, bool is_down) {
                     foc->caret_pos = prev;
                     foc->set_control_value(val);
                     foc->owner_doc->mark_dirty();
+                    if (foc->tag == "input" && foc->has_attr("list")) refresh_datalist_popup(foc);
                     _js.dispatch_input_event(foc, "input", DomInputEvent{"", "deleteContentBackward"});
                 }
                 return;
@@ -8077,6 +10151,7 @@ void Browser::handle_key_event(const InputEvent& ev, bool is_down) {
                     foc->caret_pos = pos;
                     foc->set_control_value(val);
                     foc->owner_doc->mark_dirty();
+                    if (foc->tag == "input" && foc->has_attr("list")) refresh_datalist_popup(foc);
                     _js.dispatch_input_event(foc, "input", DomInputEvent{"", "deleteContentForward"});
                 }
                 return;
@@ -8209,10 +10284,10 @@ void Browser::handle_key_event(const InputEvent& ev, bool is_down) {
         }
     }
 
-    // 4. Page-level Ctrl+C (copies focused/hovered text or current URL) & default page scrolling
+    // 4. Page-level Ctrl+C (copies active selection, focused/hovered text, or current URL) & default page scrolling
     if (ev.ctrl && ev.key == KeyCode::CharC) {
-        std::string txt;
-        if (foc) txt = trim(foc->text_content());
+        std::string txt = selected_text();
+        if (txt.empty() && foc) txt = trim(foc->text_content());
         if (txt.empty() && _hovered_node) txt = trim(_hovered_node->text_content());
         if (txt.empty() && _current_url.valid) txt = _current_url.str();
         if (!txt.empty()) PlatformWindow::set_clipboard_text(txt);
@@ -9063,7 +11138,10 @@ void Browser::open_context_menu(int mx, int my, Node* hit) {
         }
     }
 
-    if (_doc && _doc->focused_node && is_text_editable_input(_doc->focused_node)) {
+    std::string sel_txt = selected_text();
+    if (!sel_txt.empty()) {
+        _ctx_copy_text = std::move(sel_txt);
+    } else if (_doc && _doc->focused_node && is_text_editable_input(_doc->focused_node)) {
         _ctx_copy_text = _doc->focused_node->get_control_value();
     } else if (!_ctx_link_url.empty()) {
         _ctx_copy_text = _ctx_link_url;
@@ -9080,7 +11158,8 @@ void Browser::open_context_menu(int mx, int my, Node* hit) {
     _ctx_items.push_back({"Reload", ContextAction::Reload, _current_url.valid});
     _ctx_items.push_back({"Copy", ContextAction::Copy, !_ctx_copy_text.empty()});
     const bool can_paste = !PlatformWindow::get_clipboard_text().empty() &&
-                           (_url_focused || (_doc && _doc->focused_node && is_text_editable_input(_doc->focused_node)));
+                           (_url_focused || (_doc && _doc->focused_node &&
+                            (is_text_editable_input(_doc->focused_node) || editable_host(_doc->focused_node) != nullptr)));
     _ctx_items.push_back({"Paste", ContextAction::Paste, can_paste});
     if (!_ctx_image_url.empty()) {
         _ctx_items.push_back({"Save Image...", ContextAction::SaveImage, true});

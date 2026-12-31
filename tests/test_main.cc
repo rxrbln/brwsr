@@ -9731,6 +9731,7 @@ void record_test_result(bool ok, const char* file, int line, const char* expr) {
 void run_life_tests();
 void run_net_tests();
 void run_frame_tests();
+void run_editing_forms_tests();
 extern int g_net_pass, g_net_fail;
 void run_jsrt_tests();
 void run_css_tests();
@@ -10078,6 +10079,7 @@ int main() {
     run_life_tests();
     run_net_tests();
     run_frame_tests();
+    run_editing_forms_tests();
     g_pass += g_net_pass;
     g_fail += g_net_fail;
     run_gfx_tests();

@@ -226,7 +226,10 @@ public:
     void sync_scroll_from_compositor(float sx, float sy, float zoom);
     void copy_page_display_list(DisplayList& out) const;
     void copy_overlay_cmds(std::vector<DrawCmd>& out) const;
-    bool has_interactive_overlay() const { return _open_select != nullptr || _ctx_open || _devtools_open; }
+    bool has_interactive_overlay() const {
+        return _open_select != nullptr || _open_datalist != nullptr || _open_picker != nullptr ||
+               _ctx_open || _devtools_open;
+    }
     std::shared_ptr<const DisplayList> page_display_list_snapshot() const { return _page_dl_snap; }
     std::shared_ptr<const std::vector<ScrollableRegion>> scrollable_regions_snapshot() const { return _scrollable_regions_snap; }
 
@@ -302,6 +305,11 @@ public:
     const LayoutBox* layout_root() const { return _layout.get(); }
     Node* focused_node() const { return _doc ? _doc->focused_node : nullptr; }
     Node* open_select_node() const { return _open_select; }
+    Node* open_datalist_node() const { return _open_datalist; }
+    Node* open_picker_node() const { return _open_picker; }
+    std::string selected_text() const;
+    const std::vector<Rect>& selection_highlight_rects() const { return _selection_rects; }
+    bool contenteditable_caret_rect(Rect& out) const;
     const Url& current_url() const { return _current_url; }
     // Counts scrolls of the view that the page or a command asked for
     uint64_t scroll_requests() const { return _scroll_requests; }
@@ -363,6 +371,9 @@ private:
     void cross_nav_img_clear();
     void paint_overlays(std::vector<DrawCmd>& dst) const;
     void paint_select_popup(std::vector<DrawCmd>& dst) const;
+    void paint_datalist_popup(std::vector<DrawCmd>& dst) const;
+    void paint_picker_popup(std::vector<DrawCmd>& dst) const;
+    void paint_modern_input_widgets(std::vector<DrawCmd>& dst) const;
     void paint_context_menu(std::vector<DrawCmd>& dst) const;
     void paint_devtools_drawer(std::vector<DrawCmd>& dst) const;
     void paint_status_banner(std::vector<DrawCmd>& dst) const;
@@ -442,6 +453,62 @@ private:
     void reset_form(NodeRef form);
     void position_caret_at(Node* node, float doc_x, float doc_y);
     bool select_popup_rect(Rect& out_rect, std::vector<Node*>& out_opts) const;
+
+    struct DomPoint {
+        NodeRef node;
+        size_t  offset = 0; // UTF-8 byte offset in Text node, or child index in Element node
+    };
+    struct PageSelection {
+        DomPoint anchor;
+        DomPoint focus;
+        bool  active = false;
+        bool  dragging = false;
+        float drag_start_x = 0.0f;
+        float drag_start_y = 0.0f;
+    };
+    struct DragDropState {
+        NodeRef candidate;
+        NodeRef source;
+        NodeRef current_target;
+        float   start_x = 0.0f;
+        float   start_y = 0.0f;
+        bool    pending = false;
+        bool    active = false;
+        bool    drop_accepted = false;
+    };
+    struct MappedTextRun {
+        const InlineRun* run = nullptr;
+        const LayoutBox* box = nullptr;
+        Node*  text_node = nullptr;
+        size_t run_byte_start = 0;
+        size_t run_byte_end = 0;
+        size_t text_byte_start = 0;
+        size_t text_byte_end = 0;
+        Rect   rect;
+    };
+    struct DatalistOption {
+        std::string value;
+        std::string label;
+    };
+
+    void collect_mapped_text_runs(std::vector<MappedTextRun>& out, const Node* scope = nullptr) const;
+    bool hit_test_text_point(float doc_x, float doc_y, DomPoint& out, const Node* scope = nullptr) const;
+    void sync_selection_to_js(bool fire_selectionchange = true);
+    void clear_page_selection(bool fire_selectionchange = true);
+    void recompute_selection_visuals();
+    bool compute_contenteditable_caret(Rect& out_rect, Color& out_color) const;
+    void move_contenteditable_caret(Node* host, KeyCode key, bool extend_selection);
+    bool delete_selection_in_host(Node* host);
+    bool handle_contenteditable_text_input(NodeRef host, std::string_view text,
+                                           std::string_view input_type = "insertText");
+    bool handle_contenteditable_key(NodeRef host, const InputEvent& ev);
+    bool datalist_popup_rect(Rect& out_rect, std::vector<DatalistOption>& out_opts) const;
+    void refresh_datalist_popup(Node* input);
+    bool picker_popup_rect(Rect& out_rect) const;
+    bool handle_picker_click(float mx, float my);
+    bool apply_modern_input_value(NodeRef input, std::string_view next_val, bool fire_change);
+    bool handle_modern_input_key(NodeRef input, const InputEvent& ev);
+    bool handle_modern_input_text(NodeRef input, std::string_view text);
     void handle_touch_down(const InputEvent& ev);
     void handle_touch_move(const InputEvent& ev);
     void handle_touch_up(const InputEvent& ev, bool cancelled);
@@ -720,6 +787,18 @@ private:
     Node* _dragging_range = nullptr;
     Node* _open_select = nullptr;
     int   _open_select_hover = -1;
+    Node* _open_datalist = nullptr;
+    int   _open_datalist_hover = -1;
+    Node* _open_picker = nullptr;
+    int   _picker_segment = 2; // date: 0=Y,1=M,2=D; time: 0=H,1=M
+    int   _picker_view_year = 2026;
+    int   _picker_view_month = 1;
+    std::string _picker_type_buf;
+    PageSelection _selection;
+    std::vector<Rect> _selection_rects;
+    Rect  _ce_caret_rect{};
+    bool  _has_ce_caret = false;
+    DragDropState _dnd;
     std::string _focus_initial_value;
     uint32_t _pointer_buttons = 0;
     int   _last_mouse_x = 0, _last_mouse_y = 0;

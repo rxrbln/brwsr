@@ -411,4 +411,19 @@ void mark_dom_mutated(Document* doc, Node* target, bool affects_style = true, bo
 // After set_attr() or remove_attr(), which already marked what selectors make of the change.
 void mark_attr_mutated(Document* doc, Node* target, std::string_view name, bool affects_layout = true);
 
+// Contenteditable helpers (HTML §6.6)
+bool is_contenteditable(const Node* n);
+bool is_plaintext_only_editable(const Node* n);
+Node* editable_host(Node* n);
+
+// HTML5 color/date/time form input value parsing, formatting, and stepping helpers
+bool normalize_hex_color(std::string_view in, std::string& out);
+int  days_in_month(int year, int month);
+bool parse_iso_date(std::string_view in, int& year, int& month, int& day);
+std::string format_iso_date(int year, int month, int day);
+void step_iso_date(int& year, int& month, int& day, int segment, int delta);
+bool parse_iso_time(std::string_view in, int& hour, int& minute);
+std::string format_iso_time(int hour, int minute);
+void step_iso_time(int& hour, int& minute, int segment, int delta);
+
 } // namespace brwsr
