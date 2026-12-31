@@ -3085,6 +3085,21 @@ void test_scroll_styles() {
     CHECK(eval("scrollTo(0, 0); document.getElementById('i').focus({preventScroll: true}); const y = scrollY; document.getElementById('i').blur(); document.getElementById('i').focus(); y + ' ' + (scrollY > 1000)") == "0 true");
 }
 
+// HTML 6.6.7: the first element with a box gets the focus and is shown, but not if the address points into the page
+void test_autofocus() {
+    const char* page = "<!DOCTYPE html><style>body{margin:0}p{height:1000px;margin:0}</style><input id=a autofocus style='display:none'><p id=t></p><input id=b autofocus><input id=c autofocus>"
+                       "<script>var log = ''; addEventListener('focusin', e => log += e.target.id)</script>";
+    for (const char* url : {"https://autofocus.test/", "https://autofocus.test/#t"}) {
+        Browser b(400, 300, true);
+        b.load_html(page, Url::parse(url));
+        b.update();
+        std::string r, e;
+        b.js_engine().eval("document.activeElement.tagName + ' ' + document.activeElement.id + ' ' + log + ' ' + (scrollY > 700)", &r, &e);
+        CHECK(r == (std::string_view(url).ends_with("#t") ? "BODY   false" : "INPUT b b true"));
+        if (!e.empty()) std::fprintf(stderr, "%s\n", e.c_str());
+    }
+}
+
 // Values of the reference engine
 void test_offsets() {
     Browser b(1280, 800, true);
@@ -3244,5 +3259,6 @@ void run_css_tests() {
     test_scroll_positions();
     test_scroll_events();
     test_scroll_styles();
+    test_autofocus();
     test_offsets();
 }

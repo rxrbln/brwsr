@@ -1287,6 +1287,7 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
     _doc->encoding = encoding;
     _doc->url_hash = _current_url.fragment;
     _scroll_to_fragment = !_doc->url_hash.empty();
+    _autofocus_done = false;
     _restore_scroll_y = -1.0f;
     if (_history_idx >= 0 && static_cast<size_t>(_history_idx) < _history.size()) {
         _history[static_cast<size_t>(_history_idx)].document = ++_last_document;
@@ -2489,6 +2490,7 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
     }
     if (_is_cancelled && _is_cancelled()) { _js.set_bootstrap_gc_mode(false); return false; }
     if (sync_stylesheets()) _doc->mark_dirty();
+    apply_autofocus();
     if (_on_progress && (_doc->needs_style_recompute() || _doc->dirty_layout || _doc->dirty_paint)) {
         update();
         _on_progress(0.75f, true);
@@ -5859,6 +5861,7 @@ bool Browser::tick_css_transitions(float dt_sec) {
 
 // From now on there is no time limit, so what it left out is fetched.
 void Browser::finish_initial_load() {
+    apply_autofocus();
     _initial_load_done = true;
     if (!std::exchange(_images_left_out, false)) return;
     for (const ResourceScope& scope : resource_scopes()) scope.doc->resources_dirty = true;
@@ -9490,6 +9493,32 @@ DomKeyboardEvent Browser::make_keyboard_event(const InputEvent& ev) const {
         }
     }
     return ke;
+}
+
+// HTML 6.6.7: not if something has the focus already, or if the address points to a place in the page
+void Browser::apply_autofocus() {
+    if (_autofocus_done || !_doc || !_doc->root) return;
+    if (_doc->focused_node || !_doc->url_hash.empty()) {
+        _autofocus_done = true;
+        return;
+    }
+    std::vector<NodeRef> asking;
+    find_in_tree(_doc->root.get(), false, [&](Node* n) {
+        if (n->is_element() && n->has_attr("autofocus") && is_focusable_node(n)) asking.push_back(NodeRef(n));
+        return false;
+    });
+    if (asking.empty()) return;
+    flush_layout();
+    for (const NodeRef& n : asking) {
+        Rect r;
+        if (!n || !n->connected || !_layout || !_layout->node_rect(n, r)) continue;
+        _autofocus_done = true;
+        const NodeRef target = n;
+        focus_node(target);
+        if (target && target->connected)
+            scroll_into_view(*target, JsEngine::ScrollAlign::Needed, JsEngine::ScrollAlign::Needed, JsEngine::ScrollBehavior::Instant);
+        return;
+    }
 }
 
 void Browser::focus_node(NodeRef target) {

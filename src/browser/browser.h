@@ -460,6 +460,8 @@ private:
     void scroll_to_fragment();
     // Where url_hash of the document points to: an element, or the top if there is none; false if there is no such place
     static bool find_fragment(const Document& doc, const LayoutBox& layout, const Node*& target);
+    void apply_autofocus(); // gives the focus to the first element that asks for it
+    bool _autofocus_done = false;
     void scroll_view_to(float y);
     bool _scroll_to_fragment = false; // at the next layout
     bool _regions_dirty = false;       // a frame or listener changed since the last layout
