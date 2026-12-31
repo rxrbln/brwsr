@@ -1676,8 +1676,10 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
     });
     _js.set_computed_style_query([this](Node* n, std::string_view prop, std::string_view pseudo, std::string& out) -> bool {
         if (!n || !_doc) return false;
+        // Disconnected elements have no rendered box or document style; never trigger a full restyle for them.
+        if (!n->connected) return false;
         // The used width and height come from the layout box
-        if (n->connected && (prop == "width" || prop == "height")) flush_layout();
+        if (prop == "width" || prop == "height") flush_layout();
         if (_doc->needs_style_recompute() || _styles.empty()) {
             recompute_styles();
             _doc->dirty_paint = true;
@@ -2195,6 +2197,17 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
         }
         HttpRequest img_req = page_request(u, RequestDestination::Image);
         if (img_node) apply_crossorigin(img_req.policy, img_node->has_attr("crossorigin"), img_node->attr("crossorigin"));
+        if (!is_local && (u.scheme == "http" || u.scheme == "https")) {
+            // Queue remote HTMLImageElement.src fetches asynchronously so scripts creating
+            // lazy images or analytics pixels never block the main JS thread.
+            uint64_t fid = _http.fetch_async_shared(img_req, 6);
+            if (fid != 0) {
+                _pending_async_images[fid] = PendingImageFetch{key, ukey, img_node ? img_node->id : 0u};
+                out_w = -1;
+                out_h = -1;
+                return false;
+            }
+        }
         auto res = _http.fetch_shared(img_req);
         if (!res || !res->ok() || res->body.empty()) {
             if (!is_local) _failed_image_urls.insert(ukey);
@@ -3590,6 +3603,11 @@ bool Browser::drain_async_fetches() {
         std::shared_ptr<const HttpResponse> resp;
         std::vector<uint8_t> bytes;
         std::shared_ptr<Image> decoded;
+        uint32_t js_node_id = 0;
+    };
+    struct FailedJsImg {
+        uint32_t node_id = 0;
+        std::string raw_key;
     };
     struct PendingFontPrepare {
         PendingFontFetch meta;
@@ -3611,6 +3629,7 @@ bool Browser::drain_async_fetches() {
     };
 
     std::vector<PendingDecode> jobs;
+    std::vector<FailedJsImg> failed_js_imgs;
     std::vector<PendingFontPrepare> font_jobs;
     std::vector<ReadyAsyncScript> ready_scripts;
     std::vector<ReadyAsyncMedia> ready_media;
@@ -3691,10 +3710,13 @@ bool Browser::drain_async_fetches() {
         _pending_async_images.erase(pit);
         if (eff.ok() && !eff.body.empty()) {
             if (cf.shared_response) {
-                jobs.push_back({std::move(pif.raw_key), std::move(pif.resolved_url), std::move(cf.shared_response), {}, nullptr});
+                jobs.push_back({std::move(pif.raw_key), std::move(pif.resolved_url), std::move(cf.shared_response), {}, nullptr, pif.js_node_id});
             } else {
-                jobs.push_back({std::move(pif.raw_key), std::move(pif.resolved_url), nullptr, std::move(cf.response.body), nullptr});
+                jobs.push_back({std::move(pif.raw_key), std::move(pif.resolved_url), nullptr, std::move(cf.response.body), nullptr, pif.js_node_id});
             }
+        } else {
+            if (!pif.resolved_url.empty()) _failed_image_urls.insert(pif.resolved_url);
+            if (pif.js_node_id != 0) failed_js_imgs.push_back({pif.js_node_id, std::move(pif.raw_key)});
         }
     }
 
@@ -3739,9 +3761,21 @@ bool Browser::drain_async_fetches() {
                 new_img_keys.insert(j.resolved_url);
                 _images[j.resolved_url] = j.decoded;
             }
+            std::shared_ptr<Image> notify_img = j.decoded;
             _images[j.raw_key] = std::move(j.decoded);
+            if (j.js_node_id != 0) {
+                _js.notify_image_loaded(j.js_node_id, j.raw_key, std::move(notify_img), true);
+            }
             any_new = true;
+        } else {
+            if (!j.resolved_url.empty()) _failed_image_urls.insert(j.resolved_url);
+            if (j.js_node_id != 0) {
+                _js.notify_image_loaded(j.js_node_id, j.raw_key, nullptr, false);
+            }
         }
+    }
+    for (const auto& fj : failed_js_imgs) {
+        _js.notify_image_loaded(fj.node_id, fj.raw_key, nullptr, false);
     }
 
     // Complete non-blocking interactive media fetches
@@ -6150,9 +6184,13 @@ void Browser::render_dirty_iframes() {
         if (!n->media_image || !it->second.layout || size_changed || sdoc->needs_style_recompute() || sdoc->dirty_layout || sdoc->dirty_paint) {
             MediaEnv menv{static_cast<float>(iw), static_cast<float>(ih), _dpr, is_touch_device()};
             if (it->second.styles.empty() || size_changed || sdoc->needs_style_recompute()) {
-                it->second.styles = compute_styles(*sdoc, it->second.sheets, menv, &it->second.rule_cache);
-                sdoc->dirty_style = false;
-                sdoc->has_subtree_dirty_style = false;
+                if (!it->second.styles.empty() && !size_changed && !sdoc->dirty_style && sdoc->has_subtree_dirty_style) {
+                    update_styles(*sdoc, it->second.sheets, menv, it->second.styles, &it->second.rule_cache);
+                } else {
+                    it->second.styles = compute_styles(*sdoc, it->second.sheets, menv, &it->second.rule_cache);
+                    sdoc->dirty_style = false;
+                    sdoc->has_subtree_dirty_style = false;
+                }
                 sdoc->dirty_layout = true;
             }
             if (!it->second.layout || size_changed || sdoc->dirty_layout) {

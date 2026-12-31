@@ -400,7 +400,16 @@ struct HtmlParser {
                         if (tag == "title" || tag == "textarea") {
                             std::string txt = decode_html_entities(content);
                             elem->append_child(doc.create_text(txt));
-                            if (tag == "title") doc.title = trim(txt);
+                            if (tag == "title" && doc.title.empty()) {
+                                bool in_foreign = false;
+                                for (const Node* anc : stack) {
+                                    if (is_table_scope_barrier(anc->tag)) {
+                                        in_foreign = true;
+                                        break;
+                                    }
+                                }
+                                if (!in_foreign) doc.title = trim(txt);
+                            }
                         } else {
                             elem->append_child(doc.create_text(content));
                         }

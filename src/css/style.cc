@@ -575,6 +575,11 @@ bool parse_strict_int(std::string_view s, int& out) {
 // Memory that expanding var() and repeat() may add during one restyle, beyond the size of the CSS itself.
 struct ExpansionBudget {
     size_t bytes = 64u << 20;
+    struct ParsedFont {
+        FontFamily generic = FontFamily::Sans;
+        std::shared_ptr<const FontFamilyList> stack;
+    };
+    std::unordered_map<std::string, ParsedFont> font_family_cache;
     bool take(size_t n) {
         if (n > bytes) return false;
         bytes -= n;
@@ -3592,7 +3597,20 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
         st.font_italic = ascii_ieq(val, "italic") || ascii_ieq(val, "oblique");
         break;
     case PropId::FontFamily: {
-        parse_css_font_family(val, st.font_family, st.font_families);
+        if (budget) {
+            std::string key(val);
+            auto it = budget->font_family_cache.find(key);
+            if (it != budget->font_family_cache.end()) {
+                st.font_family = it->second.generic;
+                st.font_families = it->second.stack;
+            } else {
+                parse_css_font_family(val, st.font_family, st.font_families);
+                if (budget->font_family_cache.size() < 256)
+                    budget->font_family_cache.emplace(std::move(key), ExpansionBudget::ParsedFont{st.font_family, st.font_families});
+            }
+        } else {
+            parse_css_font_family(val, st.font_family, st.font_families);
+        }
         break;
     }
     case PropId::LineHeight: {

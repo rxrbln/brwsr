@@ -690,6 +690,7 @@ private:
     struct PendingImageFetch {
         std::string raw_key;
         std::string resolved_url;
+        uint32_t js_node_id = 0; // non-zero for async JS HTMLImageElement.src loads
     };
     struct PendingFontFetch {
         std::string family;

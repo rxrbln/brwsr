@@ -10463,6 +10463,59 @@ static void test_web_audio_dsp_and_mse_streaming() {
         player.mse_end_of_stream();
         CHECK(player.is_mse_eos());
     }
+    // 4. HTML §3.1.3 document.title: ignore foreign <svg><title> / <template><title> and keep first HTML <title>
+    {
+        auto d1 = brwsr::parse_html(
+            "<!doctype html><html><head><title>Real Page Title</title></head>"
+            "<body><svg><title>Chevron down</title></svg><title>Second Title</title></body></html>");
+        CHECK(d1 && d1->title == "Real Page Title");
+
+        auto d2 = brwsr::parse_html(
+            "<!doctype html><html><body><svg><title>Activity Indicator</title></svg>"
+            "<template><title>Inside Template</title></template>"
+            "<title>Archive Home</title></body></html>");
+        CHECK(d2 && d2->title == "Archive Home");
+    }
+
+    // 5. Dedicated Web Worker WorkerGlobalScope Web APIs + ErrorEvent + detached getComputedStyle
+    {
+        brwsr::Browser b;
+        b.load_html(
+            "<!doctype html><html><head><title>WorkerAPI</title></head><body><div id='out'>init</div><script>"
+            "var out = document.getElementById('out');"
+            "var det = document.createElement('div'); det.style.color = 'red';"
+            "var dcs = getComputedStyle(det).color;"
+            "var code = ["
+            "  'var ok = [];',"
+            "  'ok.push(typeof self.fetch === \"function\" ? \"fetch\" : \"nofetch\");',"
+            "  'ok.push(typeof self.Response === \"function\" ? \"resp\" : \"noresp\");',"
+            "  'ok.push(typeof self.Headers === \"function\" ? \"hdrs\" : \"nohdrs\");',"
+            "  'ok.push(typeof self.setTimeout === \"function\" ? \"tm\" : \"notm\");',"
+            "  'var u8 = new Uint8Array(8); self.crypto.getRandomValues(u8);',"
+            "  'ok.push(u8.length === 8 ? \"rand\" : \"norand\");',"
+            "  'ok.push(self.crypto.randomUUID().length === 36 ? \"uuid\" : \"nouuid\");',"
+            "  'ok.push(self.location.href.indexOf(\"example.test\") >= 0 ? \"loc\" : \"noloc\");',"
+            "  'self.crypto.subtle.digest(\"SHA-256\", new Uint8Array([97,98,99])).then(function(buf){',"
+            "  '  ok.push(buf.byteLength === 32 ? \"sha\" : \"nosha\");',"
+            "  '  self.postMessage(ok.join(\",\"));',"
+            "  '});'"
+            "].join('\\n');"
+            "var w = new Worker(URL.createObjectURL(new Blob([code], {type: 'application/javascript'})));"
+            "w.onmessage = function(ev) { out.textContent = ev.data + '|dcs=' + (typeof dcs); };"
+            "var badErr = '';"
+            "var bw = new Worker(URL.createObjectURL(new Blob(['throw new Error(\"boom-worker\");'], {type: 'application/javascript'})));"
+            "bw.onerror = function(ev) { badErr = String(ev && ev.message || ''); out.setAttribute('data-werr', badErr); };"
+            "</script></body></html>",
+            brwsr::Url::parse("https://example.test/app/page.html"));
+        for (int i = 0; i < 6; ++i) b.js_engine().tick_timers(16.0);
+        auto* out = b.document() ? b.document()->get_element_by_id("out") : nullptr;
+        CHECK(out != nullptr);
+        if (out) {
+            std::string txt = out->text_content();
+            CHECK(txt.find("fetch,resp,hdrs,tm,rand,uuid,loc,sha|dcs=string") != std::string::npos);
+            CHECK(out->attr("data-werr").find("boom-worker") != std::string::npos);
+        }
+    }
 }
 
 int main(int argc, char** argv) {
