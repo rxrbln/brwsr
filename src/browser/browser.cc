@@ -9373,6 +9373,8 @@ void Browser::handle_mouse_down(const InputEvent& ev) {
                 break;
             }
         }
+        // The slider has the press: no drag of what it is in, no text selection
+        if (_dragging_range || _scrubbing_media) _dnd.pending = _selection.dragging = false;
     }
 }
 
@@ -9501,6 +9503,7 @@ void Browser::handle_click(int mx, int my, bool from_touch) {
     md.from_touch = from_touch;
     md.type = EventType::MouseDown; md.x = mx; md.y = my; md.button = 0; md.buttons_mask = 1;
     handle_mouse_down(md);
+    _dnd.pending = _selection.dragging = false; // a click does not move
     if (flush_pending_navigation()) return;
     InputEvent mu{};
     mu.from_touch = from_touch;

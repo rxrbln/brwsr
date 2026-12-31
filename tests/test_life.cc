@@ -1958,6 +1958,48 @@ void test_touch_in_window() {
 }
 #endif
 
+// A press on a slider moves the slider only, and leaves no drag or text selection for the next press.
+void test_slider_starts_no_drag() {
+    for (const bool draggable : {false, true}) {
+        for (const int how : {0, 1, 2}) { // a tap, a click, a drag of the slider
+            Browser b(400, 300, true);
+            b.load_html(std::string("<html><body style='margin:0'><div id=d contenteditable ") + (draggable ? "draggable=true" : "") +
+                        " style='height:100px'><input id=r type=range style='display:block;width:200px;height:40px'><span>some words to select</span></div>"
+                        "<button id=k style='display:block;width:200px;height:40px'>k</button></body></html>", Url::parse("http://127.0.0.1:1/"));
+            b.update();
+            std::string r;
+            const auto eval = [&](const char* code) { return b.js_engine().eval(code, &r) ? r : std::string("error"); };
+            eval("var starts = 0; addEventListener('dragstart', function() { ++starts })");
+            const float top = b.chrome_height();
+            const auto mouse = [&](EventType type, int x, int y, uint32_t buttons) {
+                InputEvent ev{};
+                ev.type = type;
+                ev.x = x;
+                ev.y = static_cast<int>(top) + y;
+                ev.buttons_mask = buttons;
+                b.handle_event(ev);
+            };
+            const auto drag = [&](int x, int y, int to_x, int to_y) {
+                mouse(EventType::MouseDown, x, y, 1);
+                mouse(EventType::MouseMove, (x + to_x) / 2, (y + to_y) / 2, 1);
+                mouse(EventType::MouseMove, to_x, to_y, 1);
+                mouse(EventType::MouseUp, to_x, to_y, 0);
+            };
+            if (how == 0) {
+                b.handle_event(touch_event(EventType::TouchDown, 150, top + 20, 1, 1000));
+                b.handle_event(touch_event(EventType::TouchUp, 150, top + 20, 1, 1016));
+            } else if (how == 1) {
+                b.click_at(150, static_cast<int>(top) + 20);
+            } else {
+                drag(60, 20, 150, 20);
+            }
+            CHECK(std::atof(eval("document.getElementById('r').value").c_str()) > 60.0);
+            drag(20, 120, 120, 50); // from the button over the text
+            CHECK(eval("starts + String(getSelection())") == "0");
+        }
+    }
+}
+
 // A load that stops at any of its cancel points leaves a browser that can go on.
 void test_cancelled_load() {
     const Url u = Url::parse("http://127.0.0.1:1/");
@@ -2238,6 +2280,7 @@ void run_life_tests() {
     test_wheel_in_frames();
     test_wheel_events();
     test_touch_input();
+    test_slider_starts_no_drag();
 #ifndef BRWSR_KRNL
     test_wheel_waits_for_scripts();
     test_touch_in_window();
