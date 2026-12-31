@@ -567,6 +567,17 @@ void draw_gradient(Surface& sf, const DrawCmd& cmd, Rect r, CornerRadii radii) {
     }
 }
 
+// Half width of the row `py` from the centre of a box (half size hx, hy, corner radius r)
+// that keeps at least 2 pixels to its edge, or a negative value.
+float inside_half_width(float hx, float hy, float r, float py) {
+    constexpr float kMargin = 2.0f;
+    const float ex = hx - kMargin, ey = hy - kMargin, er = std::max(0.0f, std::min(r, std::min(hx, hy)) - kMargin);
+    const float ay = std::fabs(py);
+    if (ex <= 0.0f || ay >= ey) return -1.0f;
+    const float dy = ay - (ey - er);
+    return ex - er + (dy > 0.0f ? std::sqrt(std::max(0.0f, er * er - dy * dy)) : er);
+}
+
 void draw_border_ring(Surface& sf, const DrawCmd& cmd, Rect r, CornerRadii radii, float bt, float br, float bb, float bl) {
     const IClip area = sf.clip().intersect(pixel_bounds(r));
     if (area.empty()) return;
@@ -583,6 +594,11 @@ void draw_border_ring(Surface& sf, const DrawCmd& cmd, Rect r, CornerRadii radii
     const int flat_y0 = to_px(std::ceil(r.y + max_t + 1.0f));
     const int flat_y1 = to_px(std::floor(r.y + r.h - max_b - 1.0f));
 
+    // With one radius for all corners, outside and inside, both distances are exact, and
+    // points 2 pixels inside both shapes are covered by both, which leaves no border.
+    auto uniform = [](const CornerRadii& c) { return c.tl == c.tr && c.tl == c.br && c.tl == c.bl; };
+    const bool hollow = in.hx > 0.0f && in.hy > 0.0f && uniform(radii) && uniform(in.radii);
+
     RowClipper rc(area, sf.rclips);
     for (int y = area.y0; y < area.y1; ++y) {
         if (!rc.row(y)) continue;
@@ -598,8 +614,22 @@ void draw_border_ring(Surface& sf, const DrawCmd& cmd, Rect r, CornerRadii radii
             c.a = clamp_u8(static_cast<float>(c.a) * std::min(cov, 1.0f) * cmd.opacity);
             return c;
         };
+        // Pixels well inside the padding box have no border: skip them.
+        int hole0 = 0, hole1 = 0;
+        if (hollow) {
+            const float lo = std::max(-inside_half_width(hx, hy, radii.tl, py), in.ox - inside_half_width(in.hx, in.hy, in.radii.tl, py - in.oy));
+            const float hi = std::min(inside_half_width(hx, hy, radii.tl, py), in.ox + inside_half_width(in.hx, in.hy, in.radii.tl, py - in.oy));
+            if (lo < hi) {
+                hole0 = to_px(std::floor(lo + cx - 0.5f)) + 1;
+                hole1 = to_px(std::ceil(hi + cx - 0.5f));
+            }
+        }
         auto run = [&](int from, int to) {
             for (int x = std::max(from, rc.x0); x < std::min(to, rc.x1); ++x) {
+                if (x >= hole0 && x < hole1) {
+                    x = hole1 - 1;
+                    continue;
+                }
                 const Color c = color_at(x);
                 if (c.a) blend_px(d + static_cast<size_t>(x) * 4u, c.r, c.g, c.b, div255_round(c.a * rc.cov(x)));
             }
