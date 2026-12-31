@@ -1095,13 +1095,13 @@ void test_frame_leaves_nothing() {
 
 // Also frames that share the runtime of the page are collected, unless a script still has something of them
 void test_shared_frames_are_collected() {
-    for (const char* inner : {"<p>x</p>", "<script>var a = 1; window.kept = document; document.body.expando = window</script>", "<script>window.onmessage = () => {}; document.addEventListener('click', () => {})</script>",
+    for (const char* inner : {"<p>x</p>", "<script>var a = 1; window.kept = document; document.expando = window</script>", "<script>window.onmessage = () => {}; document.addEventListener('click', () => {})</script>",
                               "<script>const c = new MessageChannel(); c.port1.onmessage = () => {}; parent.postMessage(1, '*', [c.port2])</script>", "<iframe srcdoc='<script>var deep = parent.document</script>'></iframe>"})
         for (const char* use : {"", "f.contentWindow.seen = f", "f.contentDocument.body.append('text')"}) {
             Framed p("<div id=box></div><script>var refs = [];</script>");
-            p.eval("for (let i = 0; i < 4; i++) box.insertAdjacentHTML('beforeend', " + quoted(Framed::box("f", "", inner)) + "); refs.push(...[...box.children].map(f => new WeakRef(f))); 0");
+            p.eval("for (let i = 0; i < 4; i++) box.insertAdjacentHTML('beforeend', " + quoted(Framed::box("f", "", inner)) + "); (() => refs.push(...[...box.children].map(f => new WeakRef(f))))(); 0");
             p.settle();
-            p.eval("for (const f of box.children) { " + std::string(use) + "; } 0");
+            p.eval("(() => { for (const f of box.children) { " + std::string(use) + "; } })(); 0");
             CHECK(p.browser.js_engine().runtimes_are_separate() && p.expect(p.eval("refs.filter(r => r.deref()).length"), "4"));
             p.eval("box.textContent = ''; 0");
             p.settle();
@@ -1118,6 +1118,53 @@ void test_shared_frames_are_collected() {
     p.eval("doc = null; 0");
     CHECK(p.browser.js_engine().runtimes_are_separate());
     CHECK(p.expect(p.eval("[node.textContent, node.ownerDocument.nodeType, node.ownerDocument.getElementById('p') === node, node.parentNode.localName].join()"), "text,9,true,body"));
+}
+
+// Two collections, as the first one only frees the wrappers of some
+bool collected(Framed& p) {
+    const bool first = p.browser.js_engine().runtimes_are_separate();
+    return p.browser.js_engine().runtimes_are_separate() && first;
+}
+
+// What a page keeps of a frame that it removed goes on, and a frame in the page needs nobody who refers to it
+void test_kept_parts_of_frames() {
+    struct Case { const char *name, *script, *after, *want; };
+    const Case cases[] = {
+        {"function", "var n = 0; parent.keep = () => ++n + document.getElementById('p').textContent + window.mine;", "log.push(keep(), keep())", "1text7,2text7"},
+        {"timer", "setInterval(() => { parent.ticks++; parent.seen = document.getElementById('p').textContent + window.mine; }, 1);", "ticks = 0; seen = ''; setTimeout(() => log.push(ticks > 0, seen), 20)", "true,text7"},
+        {"promise", "new Promise(r => parent.keep = r).then(v => parent.log.push(v + document.getElementById('p').textContent + window.mine));", "keep('kept ')", "kept text7"},
+        {"async function", "(async () => { const p = document.getElementById('p'); await new Promise(r => parent.keep = r); parent.log.push(p.ownerDocument === document, p.textContent); })();", "keep()", "true,text"},
+        {"fetch", "parent.start = () => fetch('data:text/plain,body').then(r => r.text()).then(t => parent.log.push(t + document.getElementById('p').textContent + window.mine), e => parent.log.push('failed'));", "", "bodytext7"},
+        {"observer", "new MutationObserver(() => parent.log.push(document.getElementById('p').textContent + window.mine)).observe(parent.document.body, { childList: true });", "document.body.append('new')", "text7"},
+        {"listener", "parent.document.addEventListener('ping', () => parent.log.push(document.getElementById('p').textContent + window.mine));", "document.dispatchEvent(new Event('ping'))", "text7"},
+        {"port", "const c = new MessageChannel(); parent.keep = c.port2; c.port1.onmessage = e => c.port1.postMessage(e.data + document.getElementById('p').textContent + window.mine);", "keep.onmessage = e => log.push(e.data); keep.postMessage('got ')", "got text7"},
+        {"document", "document.mine = 5; parent.keep = document;", "log.push(keep.mine, keep.getElementById('p').textContent, keep.defaultView.mine)", "5,text,7"},
+        {"node", "parent.keep = document.getElementById('p');", "log.push(keep.textContent, keep.ownerDocument.body.contains(keep), keep.nextSibling === null)", "text,true,false"},
+    };
+    for (const Case& c : cases) {
+        Framed p("<script>var log = [], keep, start, ticks = 0, seen = '';</script>" + Framed::box("f", "", "<p id=p>text</p><script>window.mine = 7; " + std::string(c.script) + "</script>"));
+        p.eval("if (start) start(); start = null; document.getElementById('f').remove(); 0");
+        CHECK(collected(p));
+        p.settle();
+        CHECK(collected(p));
+        p.eval("log.length = " + std::string(*c.after ? "0" : "log.length") + "; " + c.after + "; 0");
+        CHECK(collected(p));
+        p.settle(8);
+        const std::string got = p.eval("log.join()");
+        if (got != c.want) std::fprintf(stderr, "  %s\n", c.name);
+        CHECK(p.expect(got, c.want));
+    }
+    // Shown, and no script has it; the same for a frame in a frame
+    for (const char* attrs : {"", "sandbox=allow-scripts"}) {
+        Framed p("<script>var log = []; onmessage = e => log.push(e.data);</script>" +
+                 Framed::box("f", attrs, "<p id=p>text</p><script>document.mine = 5; window.other = 6; document.getElementById('p').own = 7; document.addEventListener('ping', () => window.pinged = true);"
+                                         "(() => { const k = document.createElement('iframe'); document.body.append(k); k.contentDocument.mine = 8; k.contentWindow.other = 9; k.contentDocument.addEventListener('ping', () => k.contentWindow.pinged = true); })();</script>"));
+        CHECK(collected(p));
+        p.settle();
+        CHECK(collected(p));
+        CHECK(p.expect(p.in_frame("f", "document.dispatchEvent(new Event('ping')); const k = document.querySelector('iframe').contentWindow; k.document.dispatchEvent(new Event('ping'));"
+                                       "return [document.mine, window.other, document.getElementById('p').own, window.pinged, k.document.mine, k.other, k.pinged].join()"), "5,6,7,true,8,9,true"));
+    }
 }
 
 // Removed at an awkward moment
@@ -1164,18 +1211,17 @@ void test_frame_removal_cases() {
         p.settle();
         CHECK(p.expect(p.eval("log.join()"), "1 c") && p.expect(counts(p), "3 0"));
     }
-    // By its own handlers. Only a frame within the frame shares its runtime and can do that itself.
-    for (const char* own : {"onmessage = () => { frameElement.remove(); top.postMessage('after', '*'); }; postMessage(1, '*');", "setTimeout(() => { frameElement.remove(); top.postMessage('after', '*'); }, 1);"})
-        for (const char* attrs : {"sandbox=allow-scripts", ""}) {
-            const std::string code = "window." + std::string(own);
-            const std::string inner = std::string(own).starts_with("on") ? "<script>" + code + "</script>" : "<script>" + std::string(own) + "</script>";
-            Framed p(head + Framed::box("x", attrs, "<p>x</p>" + Framed::box("k", "", inner)));
-            p.settle(10);
-            CHECK(p.expect(p.eval("[log.join(), document.getElementById('x').contentWindow.length].join()"), "after,0"));
-            p.eval("document.getElementById('x').remove(); 0");
-            p.settle();
-            CHECK(p.browser.js_engine().runtimes_are_separate() && p.expect(counts(p), "1 0"));
-        }
+    // By its own handlers: a frame of the page's origin, and one that a sandboxed frame has made
+    for (const char* own : {"w.addEventListener('message', () => { w.frameElement.remove(); top.postMessage('after ' + d.body.localName, '*'); }); w.postMessage(1, '*');",
+                            "w.setTimeout(() => { w.frameElement.remove(); top.postMessage('after ' + d.body.localName, '*'); }, 1);"}) {
+        Framed p(head + Framed::box("x", "", "<script>const w = window, d = document; " + std::string(own) + "</script>") +
+                 Framed::box("y", "sandbox=allow-scripts", "<script>(() => { const k = document.createElement('iframe'); document.body.append(k); const w = k.contentWindow, d = k.contentDocument; " + std::string(own) + " })();</script>"));
+        p.settle(10);
+        CHECK(p.expect(p.eval("[log.join(), document.getElementById('x'), document.getElementById('y').contentWindow.length].join()"), "after body,after body,,0"));
+        p.eval("document.getElementById('y').remove(); 0");
+        p.settle();
+        CHECK(collected(p) && p.expect(counts(p), "1 0"));
+    }
     // By the page, while the frame waits in the middle of its work
     for (const char* own : {"onmessage = () => { parent.postMessage('go', '*'); postMessage(1, '*'); }; postMessage(1, '*');", "setInterval(() => parent.postMessage('go', '*'), 1);"}) {
         Framed p(head);
@@ -1241,6 +1287,7 @@ void run_frame_tests() {
     test_frame_drag();
     test_frame_leaves_nothing();
     test_shared_frames_are_collected();
+    test_kept_parts_of_frames();
     test_frame_removal_cases();
     test_frame_lifetime();
 }

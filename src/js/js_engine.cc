@@ -23806,15 +23806,14 @@ void mark_dom_bridge_roots(JSRuntime* rt, void* userdata) {
     if (b->current_iframe_win != JS_UNDEF) rt->markVal(b->current_iframe_win);
     if (b->current_iframe_el != JS_UNDEF) rt->markVal(b->current_iframe_el);
 
-    std::vector<Document*> live_iframe_docs;
-    if (b->doc && !b->iframe_root_to_el.empty()) {
-        for (const auto& kv : b->iframe_root_to_el) {
-            Node* iel = kv.second;
-            if (iel && iel->id != 0 && b->doc->find_by_node_id(iel->id) == iel &&
-                iel->connected && iel->iframe_doc && iel->iframe_doc->root &&
-                iel->iframe_doc->root->id == kv.first) {
-                live_iframe_docs.push_back(iel->iframe_doc.get());
-            }
+    // Documents of the frames that are shown, and of the frames in those
+    std::unordered_set<const void*> live_iframe_docs;
+    for (bool more = b->doc != nullptr; more;) {
+        more = false;
+        for (const auto& [root_id, iel] : b->iframe_root_to_el) {
+            if (!iel || iel->id == 0 || !iel->connected || !iel->iframe_doc || !iel->iframe_doc->root || iel->iframe_doc->root->id != root_id) continue;
+            if (iel->owner_doc != b->doc && !live_iframe_docs.count(iel->owner_doc)) continue;
+            more |= live_iframe_docs.insert(iel->iframe_doc.get()).second;
         }
     }
     for (const auto& kv : b->node_wrappers) {
@@ -23824,7 +23823,7 @@ void mark_dom_bridge_roots(JSRuntime* rt, void* userdata) {
         Node* n = b->doc ? b->doc->find_by_node_id(nid) : nullptr;
         bool connected = n && n->connected;
         if (connected && n->owner_doc != b->doc) {
-            connected = std::find(live_iframe_docs.begin(), live_iframe_docs.end(), n->owner_doc) != live_iframe_docs.end();
+            connected = live_iframe_docs.count(n->owner_doc) != 0;
         }
         if (connected) {
             rt->markObj(obj);
@@ -23839,8 +23838,8 @@ void mark_dom_bridge_roots(JSRuntime* rt, void* userdata) {
         }
     }
     // Those of removed frames live as long as a script has them; each leads to its window and its <iframe>
-    for (const Document* doc : live_iframe_docs) {
-        const auto it = b->iframe_doc_wrappers.find(doc->root->id);
+    for (const void* doc : live_iframe_docs) {
+        const auto it = b->iframe_doc_wrappers.find(static_cast<const Document*>(doc)->root->id);
         if (it != b->iframe_doc_wrappers.end() && it->second) rt->markObj(it->second);
     }
     for (const auto& kv : b->listeners_by_node) {
