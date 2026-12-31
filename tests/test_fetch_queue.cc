@@ -39,11 +39,11 @@ struct Server {
     std::atomic<int> sent{0};
 
     HttpResponse send(const HttpRequest& r, CancelToken cancel) {
-        ++sent;
         {
             std::lock_guard<std::mutex> lk(mu);
             peak[r.url.host] = std::max(peak[r.url.host], ++running[r.url.host]);
             total_peak = std::max(total_peak, ++total);
+            ++sent;
         }
         while (!(open || r.url.host == "fast") && !cancel.is_cancelled()) std::this_thread::sleep_for(std::chrono::milliseconds(1));
         HttpResponse res;
@@ -105,8 +105,8 @@ void run_fetch_queue_tests() {
         const uint64_t run = q.start(request("x")), keep = q.start(request("y"));
         CHECK(eventually([&] { return srv.sent == 2; }));
         const uint64_t waiting = q.start(request("z"));
+        q.cancel(waiting); // first: the end of another request would start it
         q.cancel(run);
-        q.cancel(waiting);
         q.cancel(keep, true);
         q.cancel(keep);
         q.cancel(12345);
