@@ -621,6 +621,19 @@ void test_deep_insertion_cost() {
     CHECK(at_depth <= 5 * at_top);
 }
 
+void test_template_markup() {
+    const char* inner = "<template id=\"a\"><p>1 &lt;</p><template id=\"b\"><style>i > b {}</style></template></template>";
+    Page p("<html><body><div id=d></div><div id=h></div></body></html>");
+    p.eval(("var d = document.getElementById('d'), m = '" + std::string(inner) + "'; d.innerHTML = m; var a = d.firstChild,"
+            "sr = document.getElementById('h').attachShadow({ mode: 'open' }), S = n => new XMLSerializer().serializeToString(n); sr.innerHTML = m").c_str());
+    CHECK(p.expect("d.innerHTML", inner));
+    CHECK(p.expect("[a.childNodes.length, a.content.childNodes.length, a.outerHTML === m, d.outerHTML === '<div id=\"d\">' + m + '</div>', sr.innerHTML === m].join()", "0,2,true,true,true"));
+    CHECK(p.expect("[S(a) === m, S(d) === d.outerHTML, S(a.content) === a.innerHTML, a.cloneNode(true).outerHTML === m].join()", "true,true,true,true"));
+    CHECK(p.expect("a.content.lastChild.innerHTML", "<style>i > b {}</style>"));
+    // Children of the element itself are not its contents
+    CHECK(p.expect("a.appendChild(document.createElement('u')); [a.childNodes.length, a.outerHTML === m].join()", "1,true"));
+}
+
 } // namespace
 
 void run_jsrt_tests() {
@@ -638,4 +651,5 @@ void run_jsrt_tests() {
     test_include_fragment();
     test_import_maps_after_changes();
     test_deep_insertion_cost();
+    test_template_markup();
 }

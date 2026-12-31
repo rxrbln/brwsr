@@ -1285,6 +1285,11 @@ void append_escaped_attr(std::string& out, std::string_view s) {
     }
 }
 
+// HTML "serializing HTML fragments": a template stands for its contents
+const ChildList& markup_children(const Node* n) {
+    return is_real_element(n) && n->tag == "template" && n->template_content ? n->template_content->children : n->children;
+}
+
 void serialize_html_node(const Node* start, std::string& out, bool start_raw = false) {
     struct Item { const Node* n; bool raw; bool close; };
     std::vector<Item> work{{start, start_raw, false}};
@@ -1325,7 +1330,8 @@ void serialize_html_node(const Node* start, std::string& out, bool start_raw = f
             child_raw = (n->tag == "script" || n->tag == "style");
             work.push_back({n, false, true});
         }
-        for (size_t i = n->children.size(); i-- > 0;) work.push_back({n->children[i].get(), child_raw, false});
+        const ChildList& children = markup_children(n);
+        for (size_t i = children.size(); i-- > 0;) work.push_back({children[i].get(), child_raw, false});
     }
 }
 
@@ -1333,7 +1339,7 @@ std::string serialize_inner_html(const Node* n) {
     if (!n) return {};
     std::string out;
     bool raw = is_real_element(n) && (n->tag == "script" || n->tag == "style");
-    for (const auto& ch : n->children) serialize_html_node(ch.get(), out, raw);
+    for (const auto& ch : markup_children(n)) serialize_html_node(ch.get(), out, raw);
     return out;
 }
 
@@ -16828,7 +16834,6 @@ void install_native_dom_prototypes(DomBridge* b, JSObject* node_proto, JSObject*
         [](JSRuntime* r, JSVal th, const JSVal*, u32) -> JSVal {
             Node* n = unwrap_node(r, th);
             if (!n) return fromPtr(TAG_STR, r->emptyStr);
-            if (n->is_element() && n->tag == "template" && n->template_content) n = n->template_content.get();
             return fromPtr(TAG_STR, r->newString(serialize_inner_html(n)));
         },
         [](JSRuntime* r, JSVal th, const JSVal* a, u32 argc) -> JSVal {
