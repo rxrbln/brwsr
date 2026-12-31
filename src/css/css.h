@@ -432,9 +432,12 @@ struct KeyframesRule {
 
 struct FontFaceRule {
     std::string family;
-    std::string src_url;
-    int         weight = 400;
-    bool        italic = false;
+    std::string src_url;                               // the first of `srcs`
+    std::vector<std::string> srcs;                     // in the order to try them, formats that cannot be used are left out
+    float       weight_min = 400.0f, weight_max = 400.0f;
+    float       stretch_min = 100.0f, stretch_max = 100.0f; // percent
+    bool        italic = false, upright = true;
+    std::vector<std::pair<uint32_t, uint32_t>> ranges; // unicode-range, empty for all characters
 };
 
 struct Stylesheet {
@@ -459,6 +462,10 @@ struct MediaEnv {
 
 bool eval_media_query(std::string_view mq, const MediaEnv& env);
 bool eval_media_query(std::string_view mq, float viewport_w, float viewport_h);
+// A length of a media feature or of `sizes`, where em is the initial font size. False for anything else.
+bool media_length(std::string_view s, const MediaEnv& env, float& px);
+// Width of an image by its `sizes` attribute (HTML 4.8.4.2.2), in CSS pixels
+float source_size(std::string_view sizes, const MediaEnv& env);
 // Reads the number at the start of `s` (CSS Syntax L3 §4.3.12), such as the 1e3 of `1e3px`, limited to the range of
 // float. Returns its length, 0 for none.
 size_t scan_css_number(std::string_view s, float& out);

@@ -942,7 +942,12 @@ bool decode_image(const uint8_t* data, size_t len, Image& out) {
             const Encoding xml = xml_encoding(sv);
             std::string text;
             sv = decode_view(sv, xml == Encoding::None ? Encoding::Utf8 : xml, text);
-            if (decode_svg(sv, 0, 0, Color::rgb(17, 24, 39), out)) return true;
+            if (decode_svg(sv, 0, 0, Color::rgb(17, 24, 39), out)) {
+                auto doc = std::make_shared<SvgDocument>();
+                doc->xml = sv;
+                out.svg_doc = std::move(doc);
+                return true;
+            }
             break;
         }
     }

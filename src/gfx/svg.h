@@ -21,6 +21,9 @@ bool rasterize_svg_node(const Node* svg_node, int target_w, int target_h, const 
 bool decode_svg(std::string_view svg_xml, int target_w, int target_h, Color current_color,
                 Image& out, FontEngine* fonts = nullptr);
 
+// The image drawn at another size if it comes from an SVG file, else the image itself (thread-safe).
+std::shared_ptr<Image> svg_at_size(const std::shared_ptr<Image>& img, float w, float h);
+
 // Materializes a deferred below-the-fold inline <svg> Image on demand (thread-safe).
 bool materialize_deferred_svg(Image& img, FontEngine* fonts = nullptr);
 

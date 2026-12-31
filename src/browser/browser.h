@@ -378,12 +378,15 @@ private:
     bool scroll_from(Node* start, float dx, float dy, float least);
     void collect_resources(Node* node);
     bool sync_stylesheets();
-    void load_web_fonts();
+    void declare_web_fonts();
+    // Loads the fonts that text needs, true if one of them is there now.
+    bool load_wanted_fonts();
     void load_iframes(bool allow_remote = true);
     void render_dirty_iframes();
     size_t run_iframe_scripts(uint32_t iframe_nid, int64_t deadline_ms, bool allow_remote);
     void flush_iframe_layout_if_dirty(Node* target_node);
     void collect_visible_images();
+    bool fire_image_events();
     bool drain_async_fetches();
     void run_scripts(Node* node);
     bool run_inline_script(Node* script);
@@ -688,6 +691,7 @@ private:
     std::unordered_map<std::string, CachedImageEntry> _cross_nav_images;
     size_t _cross_nav_img_bytes = 0;
     bool _has_deferred_lazy_images = false;
+    bool _image_events_due = false;
     float _last_lazy_check_scroll_y = 0.0f;
     std::unique_ptr<LayoutBox> _layout;
     std::shared_ptr<DisplayList> _page_dl = std::make_shared<DisplayList>();
@@ -701,11 +705,6 @@ private:
         std::string raw_key;
         std::string resolved_url;
         uint32_t js_node_id = 0; // non-zero for async JS HTMLImageElement.src loads
-    };
-    struct PendingFontFetch {
-        std::string family;
-        int weight = 400;
-        bool italic = false;
     };
     struct PendingScriptFetch {
         uint32_t node_id = 0;
@@ -738,7 +737,6 @@ private:
     std::shared_ptr<BgHistoryWriter> _bg_history = std::make_shared<BgHistoryWriter>();
 
     std::unordered_set<std::string> _seen_module_urls;
-    std::unordered_set<std::string> _loaded_font_urls;
     std::unordered_set<uint32_t>    _fired_links;
     std::unordered_set<std::string> _failed_sheet_urls;
     std::unordered_set<std::string> _prefetched_modulepreload_urls;
@@ -752,7 +750,7 @@ private:
     std::unordered_map<uint32_t, ReferrerPolicy> _frame_referrer_policies; // of the documents in _frame_urls
     std::unordered_map<uint32_t, Url> _frame_urls; // kept while timers of replaced documents run
     std::unordered_map<uint64_t, PendingImageFetch> _pending_async_images;
-    std::unordered_map<uint64_t, PendingFontFetch> _pending_async_fonts;
+    std::unordered_map<uint64_t, std::string> _pending_async_fonts; // URLs
     std::unordered_map<uint64_t, PendingScriptFetch> _pending_async_scripts;
     std::unordered_map<uint64_t, PendingMediaFetch> _pending_async_media;
     std::unordered_map<uint64_t, std::pair<std::string, std::string>> _pending_async_downloads;

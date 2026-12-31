@@ -169,6 +169,7 @@ private:
         int   font_weight = 400;
         bool  font_italic = false;
         FontFamily font_family = FontFamily::Sans;
+        std::shared_ptr<const FontFamilyList> font_families;
         std::string text_align = "start";
         std::string text_baseline = "alphabetic";
     };
@@ -186,6 +187,7 @@ private:
     struct TextRun;
     TextRun layout(std::string_view text, FontEngine& fonts) const;
     std::vector<Subpath> text_paths(const TextRun& run, float x, float y, float squeeze, FontEngine& fonts);
+    void draw_emoji(const TextRun& run, float x, float y, float squeeze, FontEngine& fonts);
     void draw_text(std::string_view text, float x, float y, FontEngine& fonts, float max_width, bool stroked);
 
     std::shared_ptr<Image> _img;

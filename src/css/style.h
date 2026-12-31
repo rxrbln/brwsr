@@ -290,6 +290,12 @@ struct CssGradient {
     bool operator==(const CssGradient&) const = default;
 };
 
+} // namespace brwsr
+
+#include "css/fill_style.h"
+
+namespace brwsr {
+
 struct ClipPath {
     enum class Kind : uint8_t { None, Inset, Circle, Ellipse, Polygon };
     Kind   kind = Kind::None;
@@ -392,6 +398,7 @@ struct ComputedStyle {
     std::shared_ptr<const FilterList> filters; // CSS filter functions in order, null for none
     float     backdrop_blur = 0.0f;    // backdrop-filter: blur(Npx)
     BlendMode mix_blend_mode = BlendMode::Normal;
+    FillStyleRef mask; // mask-image and its placement
     bool      isolate = false;         // isolation: isolate / contain: layout|paint / will-change
     bool      has_clearfix = false;    // ::after { clear: both }
     ListStyle list_style = ListStyle::Disc; // list-style-type

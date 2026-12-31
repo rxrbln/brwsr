@@ -194,6 +194,8 @@ public:
     void set_rtc_offer_handler(RtcOfferHandler fn);
     void set_rtc_answer_handler(RtcAnswerHandler fn);
     void set_image_loader_handler(ImageLoaderHandler fn);
+    // Whether the page listens for `type` on the node, or on the way to it
+    bool awaits_event(const Node* node, std::string_view type) const;
     void notify_image_loaded(uint32_t node_id, std::string_view expected_src, std::shared_ptr<Image> img, bool ok);
     void set_clipboard_read_handler(ClipboardReadHandler fn);
     void set_clipboard_write_handler(ClipboardWriteHandler fn);

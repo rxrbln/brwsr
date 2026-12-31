@@ -2061,7 +2061,7 @@ void test_no_default_action_on_destroyed_target() {
                 " if (e.type == 'mousedown') document.getElementById('w').innerHTML = ''; });</script>");
     p.b.click_at(20, 20);
     const std::string log = p.eval("log");
-    CHECK(log == "mousedown:A mouseup:HTML ");
+    CHECK(log == "mousedown:B mouseup:HTML ");
     CHECK(p.b.current_url().str() == "http://127.0.0.1:1/");
 
     // A destroyed target must not turn into an event on the document

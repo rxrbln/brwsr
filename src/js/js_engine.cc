@@ -5185,6 +5185,12 @@ constexpr const char* kWebApiPrelude = R"JS(
         this.__brwsr_img_h = 0;
         return;
       }
+      // The browser selects the source and tells when it is there
+      if (this.isConnected && (this.hasAttribute('srcset') || (this.parentNode && this.parentNode.localName === 'picture'))) {
+        this.__brwsr_img_complete = false;
+        this.__brwsr_img_w = this.__brwsr_img_h = 0;
+        return;
+      }
       let ok = false;
       let w = 0, h = 0;
       if (typeof _H.__brwsr_load_img === 'function') {
@@ -22700,6 +22706,7 @@ void init_dom_bindings(DomBridge* b) {
         std::string url = r->toString(a[1]);
         int w = 0, h = 0;
         bool ok = false;
+        if (Node* n = n_ref.get()) n->img_announced = image_url_hash(trim_view(url));
         if (ascii_istarts_with(url, "blob:")) {
             std::vector<uint8_t> bytes;
             bool got_bytes = false;
@@ -22851,9 +22858,10 @@ void init_dom_bindings(DomBridge* b) {
     set_hook(b, rt, "__brwsr_img_dims", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
         Node* n = (argc > 0) ? unwrap_node(r, a[0]) : nullptr;
         if (!n || !n->media_image || !n->media_image->valid()) return JS_NULL;
+        const float density = n->tag == "img" && n->img_density > 0.0f ? n->img_density : 1.0f;
         JSArray* arr = r->newArray(2);
-        arr->data[0] = fromNum(static_cast<double>(n->media_image->width));
-        arr->data[1] = fromNum(static_cast<double>(n->media_image->height));
+        arr->data[0] = fromNum(std::round(static_cast<double>(n->media_image->width) / density));
+        arr->data[1] = fromNum(std::round(static_cast<double>(n->media_image->height) / density));
         return fromPtr(TAG_ARR, arr);
     }, "__brwsr_img_dims"));
     set_hook(b, rt, "__brwsr_fetch", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
@@ -25444,13 +25452,30 @@ void JsEngine::notify_image_loaded(uint32_t node_id, std::string_view expected_s
         GcFrame gf{r->gcTop, &ov, 1};
         r->gcTop = &gf;
         r->setObjProp(o, r->internProp("__brwsr_img_complete"), JS_TRUE);
-        r->setObjProp(o, r->internProp("__brwsr_img_w"), fromNum(ok && img ? static_cast<double>(img->width) : 0.0));
-        r->setObjProp(o, r->internProp("__brwsr_img_h"), fromNum(ok && img ? static_cast<double>(img->height) : 0.0));
+        const double density = n->img_density > 0.0f ? static_cast<double>(n->img_density) : 1.0;
+        r->setObjProp(o, r->internProp("__brwsr_img_w"), fromNum(ok && img ? std::round(img->width / density) : 0.0));
+        r->setObjProp(o, r->internProp("__brwsr_img_h"), fromNum(ok && img ? std::round(img->height / density) : 0.0));
         r->gcTop = gf.prev;
-        dispatch_event(n, ok ? "load" : "error");
-    } else if (n->has_attr(ok ? "onload" : "onerror")) {
-        dispatch_event(n, ok ? "load" : "error");
     }
+    dispatch_event(n, ok ? "load" : "error");
+}
+
+bool JsEngine::awaits_event(const Node* node, std::string_view type) const {
+    const auto state = _impl->of(node);
+    if (!state || !state->rt || !node) return false;
+    DomBridge& b = state->bridge;
+    auto listens = [&](uint32_t id, bool target) {
+        const auto it = b.listeners_by_node.find(id);
+        return it != b.listeners_by_node.end() &&
+               std::any_of(it->second.begin(), it->second.end(), [&](const auto& l) { return (target || l->capture) && l->type == type; });
+    };
+    if (node->has_attr("on" + std::string(type)) || listens(node->id, true) || listens(kDocNodeId, false)) return true;
+    if (const auto it = b.node_wrappers.find(node->id); it != b.node_wrappers.end() && it->second) {
+        const JSVal handler = b.rt->getProp(fromPtr(TAG_OBJ, it->second), b.rt->internProp(("__on_" + std::string(type)).c_str()));
+        if (isTag(handler, TAG_FUNC)) return true;
+    }
+    for (const Node* p = node->parent; p; p = p->parent) if (listens(p->id, false)) return true;
+    return false;
 }
 
 void JsEngine::set_clipboard_read_handler(ClipboardReadHandler fn) {
@@ -27618,6 +27643,7 @@ void JsEngine::set_rtc_offer_handler(RtcOfferHandler) {}
 void JsEngine::set_rtc_answer_handler(RtcAnswerHandler) {}
 void JsEngine::set_image_loader_handler(ImageLoaderHandler) {}
 void JsEngine::notify_image_loaded(uint32_t, std::string_view, std::shared_ptr<Image>, bool) {}
+bool JsEngine::awaits_event(const Node*, std::string_view) const { return false; }
 void JsEngine::set_clipboard_read_handler(ClipboardReadHandler) {}
 void JsEngine::set_clipboard_write_handler(ClipboardWriteHandler) {}
 void JsEngine::set_fullscreen_handler(FullscreenHandler) {}

@@ -490,9 +490,19 @@ struct LayoutCtx {
 
     // 8-entry per-LayoutCtx MRU cache mapping (family, families, px_i, weight, italic) -> ASCII advance/kern snapshot.
     // Eliminates 10,000+ FontEngine shared_mutex acquisitions per layout pass.
-    struct FontMruEntry {
-        uint64_t key = 0xFFFFFFFFFFFFFFFFULL;
+    struct FontKey {
+        FontFamily fam = FontFamily::Sans;
+        float size_px = -1.0f;
+        int weight = 0;
+        bool italic = false;
         const FontFamilyList* families = nullptr;
+        bool operator==(const FontKey& o) const {
+            return size_px == o.size_px && weight == o.weight && fam == o.fam && italic == o.italic &&
+                   (families == o.families || (families && o.families && *families == *o.families));
+        }
+    };
+    struct FontMruEntry {
+        FontKey key;
         AsciiMetricsSnapshot snap;
     };
     mutable std::array<FontMruEntry, 8> font_mru{};
@@ -501,35 +511,17 @@ struct LayoutCtx {
 
     const AsciiMetricsSnapshot& get_font_snap(FontFamily fam, float size_px, int weight, bool italic,
                                               const FontFamilyList* families = nullptr) const {
-        const uint32_t fhash = families ? families->hash : 0u;
-        const uint32_t w = (fhash == 0u)
-            ? static_cast<uint32_t>(weight >= 600 ? 700 : 400)
-            : static_cast<uint32_t>(std::clamp(weight, 100, 900));
-        const int px = std::clamp(static_cast<int>(std::round(size_px)), 6, 128);
-        const uint64_t key = (static_cast<uint64_t>(fhash) << 32) |
-                             (static_cast<uint64_t>(static_cast<uint8_t>(fam)) << 20) |
-                             (static_cast<uint64_t>(w) << 9) |
-                             (static_cast<uint64_t>(italic ? 1u : 0u) << 8) |
-                             static_cast<uint64_t>(px & 0xFF);
-        auto same_stack = [](const FontFamilyList* a, const FontFamilyList* b) -> bool {
-            if (a == b) return true;
-            if (!a || !b) return false;
-            return *a == *b;
-        };
-        if (font_mru_count > 0 && font_mru[0].key == key && same_stack(font_mru[0].families, families))
+        const FontKey key{fam, size_px, weight, italic, families};
+        for (uint8_t i = 0; i < font_mru_count; ++i) {
+            if (!(font_mru[i].key == key)) continue;
+            if (i) std::swap(font_mru[0], font_mru[i]);
             return font_mru[0].snap;
-        for (uint8_t i = 1; i < font_mru_count; ++i) {
-            if (font_mru[i].key == key && same_stack(font_mru[i].families, families)) {
-                std::swap(font_mru[0], font_mru[i]);
-                return font_mru[0].snap;
-            }
         }
         const uint8_t target = (font_mru_count < 8) ? font_mru_count++ : uint8_t(7);
         for (uint8_t i = target; i > 0; --i) {
             font_mru[i] = std::move(font_mru[i - 1]);
         }
         font_mru[0].key = key;
-        font_mru[0].families = families;
         fonts.fill_ascii_snapshot(fam, size_px, weight, italic, font_mru[0].snap, families);
         return font_mru[0].snap;
     }
@@ -1928,7 +1920,7 @@ struct LayoutCtx {
             float iw = 0.0f, ih = 0.0f;
             bool img_ratio_only = false;
             if (auto img = find_img_for(node)) {
-                const float density = (node->tag == "img") ? std::max(1.0f, node->img_density) : 1.0f;
+                const float density = (node->tag == "img") ? node->img_density : 1.0f;
                 iw = static_cast<float>(img->width) / density;
                 ih = static_cast<float>(img->height) / density;
                 if (node->tag == "img" && img->svg_ratio_only && !node->has_attr("width") && !node->has_attr("height")) {
@@ -2395,6 +2387,7 @@ struct LayoutCtx {
             tb->style.filters.reset();
             tb->style.backdrop_blur = 0.0f;
             tb->style.mix_blend_mode = BlendMode::Normal;
+            tb->style.mask = {};
             tb->style.isolate = false;
             tb->style.column_count = 0;
             tb->style.column_width = Length::auto_len();
@@ -3935,6 +3928,7 @@ struct LayoutCtx {
                     cell->style.shadow = BoxShadow{};
                     cell->style.outline_width = 0.0f;
                     cell->style.opacity = 1.0f;
+                    cell->style.mask = {};
                     cell->style.transforms.clear();
                     cell->style.translate_x = cell->style.translate_y = Length::px(0.0f);
                     cell->style.scale_x = cell->style.scale_y = 1.0f;
@@ -4085,8 +4079,11 @@ struct LayoutCtx {
                 offset_tree(*ob, nx - ob->border_box.x, ny - ob->border_box.y);
             } else {
                 const auto& ost = style_of(item.node);
-                bool has_lr = !ost.left.is_auto() && !ost.right.is_auto() && ost.width.is_auto();
-                bool has_tb = !ost.top.is_auto() && !ost.bottom.is_auto() && ost.height.is_auto();
+                // A replaced element keeps its own size between the insets (CSS 2.1 10.3.8 and 10.6.5)
+                const std::string& tag = item.node->tag;
+                const bool replaced = tag == "img" || tag == "video" || tag == "canvas" || tag == "iframe" || tag == "svg";
+                bool has_lr = !replaced && !ost.left.is_auto() && !ost.right.is_auto() && ost.width.is_auto();
+                bool has_tb = !replaced && !ost.top.is_auto() && !ost.bottom.is_auto() && ost.height.is_auto();
                 float target_w = ref_w;
                 if (has_lr) target_w = std::max(0.0f, ref_w - len(ost.left, ref_w, ost.font_size) - len(ost.right, ref_w, ost.font_size));
                 float target_h = ref_h;
@@ -4295,7 +4292,7 @@ struct LayoutCtx {
             if (node->tag == "svg") {
                 get_svg_intrinsic(node, iw, ih, &svg_ratio_only);
             } else if (auto img = find_img_for(node)) {
-                const float density = (node->tag == "img") ? std::max(1.0f, node->img_density) : 1.0f;
+                const float density = (node->tag == "img") ? node->img_density : 1.0f;
                 iw = static_cast<float>(img->width) / density;
                 ih = static_cast<float>(img->height) / density;
                 if (node->tag == "img" && img->svg_ratio_only && !node->has_attr("width") && !node->has_attr("height")) {
@@ -4395,7 +4392,7 @@ struct LayoutCtx {
             bool def_h = has_definite_h(st.height, containing_h);
             if (auto img = find_img_for(node)) {
                 box->image = std::move(img);
-                const float density = (node->tag == "img") ? std::max(1.0f, node->img_density) : 1.0f;
+                const float density = (node->tag == "img") ? node->img_density : 1.0f;
                 float ih = static_cast<float>(box->image->height) / density;
                 float iw = static_cast<float>(box->image->width) / density;
                 if (def_h) {
@@ -4672,6 +4669,7 @@ struct LayoutCtx {
                     ab->style.filters.reset();
                     ab->style.backdrop_blur = 0.0f;
                     ab->style.mix_blend_mode = BlendMode::Normal;
+                    ab->style.mask = {};
                     ab->style.isolate = false;
                     ab->style.column_count = 0;
                     ab->style.column_width = Length::auto_len();
@@ -4830,7 +4828,7 @@ struct LayoutCtx {
                                 cst.border_bottom == 0.0f && cst.border_left == 0.0f &&
                                 cbox->pad_t == 0.0f && cbox->pad_b == 0.0f && cbox->pad_l == 0.0f && cbox->pad_r == 0.0f &&
                                 !cst.shadow.present && cst.opacity >= 1.0f && !cst.filters &&
-                                cst.mix_blend_mode == BlendMode::Normal && !cst.has_any_transform() &&
+                                cst.mix_blend_mode == BlendMode::Normal && !cst.mask && !cst.has_any_transform() &&
                                 cst.position == Position::Static && cst.height.is_auto();
                             if (splittable) {
                                 append_inline_lines(cbox->inline_runs, cbox->mar_t, cbox->mar_b, seg_frags);
@@ -5439,7 +5437,7 @@ bool hit_establishes_stacking_context(const LayoutBox& box, bool is_root, bool p
     if (!st.z_index_auto && (st.position != Position::Static || parent_flex_or_grid)) return true;
     if (st.opacity < 1.0f || st.isolate || st.mix_blend_mode != BlendMode::Normal ||
         st.backdrop_blur > 0.0f || st.clip_path.kind != ClipPath::Kind::None ||
-        st.filters)
+        st.filters || st.mask)
         return true;
     if (st.has_any_transform()) return true;
     return false;
@@ -5788,6 +5786,15 @@ bool materialize_deferred_svg(Image& img, FontEngine* fonts) {
     return img.valid_unlocked();
 }
 
+void LayoutBox::attach_mask_images(const ImageCache& images) {
+    if (!style.mask) return;
+    mask_images.assign(style.mask->images.size(), nullptr);
+    for (size_t i = 0; i < mask_images.size(); ++i) {
+        const auto it = images.find(style.mask->images[i].url);
+        if (it != images.end() && it->second && it->second->valid()) mask_images[i] = it->second;
+    }
+}
+
 std::unique_ptr<LayoutBox> compute_layout(const Document& doc,
                                           const StyleMap& styles,
                                           FontEngine& fonts,
@@ -5855,6 +5862,7 @@ std::unique_ptr<LayoutBox> compute_layout(const Document& doc,
 
         std::function<void(LayoutBox&, bool, bool)> finalize_box = [&](LayoutBox& b, bool collect_ext, bool is_doc_root) {
             if (b.node && bidx.find(b.node) == bidx.end()) bidx.emplace(b.node, &b);
+            b.attach_mask_images(images);
             if (b.node && b.node->is_element() && b.node->tag == "svg" && !b.image &&
                 b.style.visible && !b.style.visually_hidden &&
                 b.content_box.w >= 1.0f && b.content_box.h >= 1.0f) {

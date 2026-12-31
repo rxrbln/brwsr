@@ -1215,7 +1215,7 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
     _has_animated_images = false;
     _tiles.clear();
     _seen_module_urls.clear();
-    _loaded_font_urls.clear();
+    _fonts.cancel_font_loads();
     _fired_links.clear();
     _failed_sheet_urls.clear();
     _prefetched_modulepreload_urls.clear();
@@ -3339,8 +3339,8 @@ void Browser::collect_visible_images() {
         return ascii_istarts_with(u, "data:image/gif;base64,") && u.size() < 96;
     };
 
-    auto pick_srcset_url = [target_w, target_dpr, &is_tiny_gif_placeholder](
-                               std::string_view srcset, std::string_view fallback_src) -> SrcsetPick {
+    auto pick_srcset_url = [&menv, target_w, target_dpr, &is_tiny_gif_placeholder](
+                               std::string_view srcset, std::string_view fallback_src, std::string_view sizes) -> SrcsetPick {
         // HTML5 §4.8.4.3.1 & §4.8.4.3.6: parse srcset candidates, include non-empty src as an
         // implicit 1x candidate for density descriptors, and return both URL and chosen density.
         struct Candidate {
@@ -3432,23 +3432,17 @@ void Browser::collect_visible_images() {
             cands.push_back(Candidate{fb, 0.0f, 1.0f, false});
         }
 
+        // The lowest density that is enough for the screen, else the highest
         SrcsetPick best;
-        float best_score = -1e9f;
+        const float slot = has_width_desc ? std::max(1.0f, source_size(sizes, menv)) : 1.0f;
+        const float enough = has_width_desc ? std::min(target_dpr, target_w / slot) : target_dpr;
         for (const auto& c : cands) {
-            float score = 0.0f;
-            if (has_width_desc) {
-                if (!c.is_width) continue;
-                score = (c.width <= target_w) ? c.width : (target_w - (c.width - target_w) * 0.15f);
-            } else {
-                score = (c.density >= target_dpr)
-                    ? (1000.0f + 1000.0f / (1.0f + (c.density - target_dpr)))
-                    : (1000.0f * (c.density / std::max(0.1f, target_dpr)));
-            }
-            if (score > best_score) {
-                best_score = score;
-                best.url = std::string(c.url);
-                best.density = c.is_width ? 1.0f : c.density;
-            }
+            if (c.is_width != has_width_desc) continue;
+            const float density = c.is_width ? c.width / slot : c.density;
+            const bool better = best.url.empty() || (best.density < enough ? density > best.density : density >= enough && density < best.density);
+            if (!better) continue;
+            best.url = std::string(c.url);
+            best.density = density;
         }
         return best;
     };
@@ -3463,7 +3457,7 @@ void Browser::collect_visible_images() {
             if (ch->has_attr("type") && !is_supported_image_type(ch->attr("type"))) continue;
             std::string_view ss = ch->has_attr("srcset") ? ch->attr("srcset") : ch->attr("data-srcset");
             if (!ss.empty()) {
-                SrcsetPick p = pick_srcset_url(ss, {});
+                SrcsetPick p = pick_srcset_url(ss, {}, ch->attr("sizes"));
                 if (p.url.empty()) continue;
                 // Do not let a lazy 1x1 GIF placeholder <source> shadow a real <img src>
                 if (img_has_real_src && is_tiny_gif_placeholder(p.url)) continue;
@@ -3471,6 +3465,24 @@ void Browser::collect_visible_images() {
             }
         }
         return {};
+    };
+
+    auto select_source = [&](Node* node) {
+        SrcsetPick pick;
+        if (node->tag == "img") pick = pick_picture_src(node);
+        if (pick.url.empty()) {
+            std::string_view fallback_src = trim_view(node->attr("src"));
+            if (fallback_src.empty()) fallback_src = node->attr("data-src");
+            const char* set = node->has_attr("srcset") ? "srcset" : "data-srcset";
+            if (node->has_attr(set)) pick = pick_srcset_url(node->attr(set), fallback_src, node->attr("sizes"));
+            if (pick.url.empty() && !fallback_src.empty()) pick = {std::string(fallback_src), 1.0f};
+        }
+        if (node->tag == "img") {
+            node->img_density = pick.density;
+            if (!pick.url.empty() && pick.url != node->attr("src")) node->set_attr("data-resolved-src", pick.url);
+            else if (node->has_attr("data-resolved-src")) node->remove_attr("data-resolved-src");
+        }
+        return pick;
     };
 
     std::vector<std::pair<std::string, HttpRequest>> img_reqs;
@@ -3485,7 +3497,7 @@ void Browser::collect_visible_images() {
     bool any_deferred_lazy = false;
     _last_lazy_check_scroll_y = _scroll_y;
 
-    auto queue_img = [&](const std::string& raw, bool eager, const Node* img = nullptr) {
+    auto queue_img = [&](const std::string& raw, bool eager, const Node* img = nullptr, bool mask = false) {
         if (raw.empty() || _images.find(raw) != _images.end()) return;
         Url iu = Url::resolve(base_url(), raw);
         if (_csp.upgrade_insecure_requests() && iu.valid && iu.scheme == "http") {
@@ -3515,7 +3527,12 @@ void Browser::collect_visible_images() {
         if (!ascii_istarts_with(raw, "data:") && img_reqs.size() >= (eager ? 128u : 96u)) return;
         HttpRequest req = page_request(iu, RequestDestination::Image);
         if (img) apply_crossorigin(req.policy, img->has_attr("crossorigin"), img->attr("crossorigin"));
+        else if (mask) apply_crossorigin(req.policy, true, "");
         img_reqs.emplace_back(raw, std::move(req));
+    };
+    auto queue_masks = [&](const ComputedStyle& st) {
+        if (!st.mask) return;
+        for (const FillImage& i : st.mask->images) if (!i.url.empty()) queue_img(i.url, true, nullptr, true);
     };
 
     walk_nodes(_doc->root.get(), true, [&](Node* node) {
@@ -3526,37 +3543,18 @@ void Browser::collect_visible_images() {
                 if (sit->second.display == Display::None) return false;
                 if (!sit->second.background_image.empty())
                     queue_img(sit->second.background_image, true);
+                queue_masks(sit->second);
                 if (sit->second.before_style && sit->second.before_style->display != Display::None &&
                     !sit->second.before_style->background_image.empty())
                     queue_img(sit->second.before_style->background_image, true);
+                if (sit->second.before_style && sit->second.before_style->display != Display::None) queue_masks(*sit->second.before_style);
                 if (sit->second.after_style && sit->second.after_style->display != Display::None &&
                     !sit->second.after_style->background_image.empty())
                     queue_img(sit->second.after_style->background_image, true);
+                if (sit->second.after_style && sit->second.after_style->display != Display::None) queue_masks(*sit->second.after_style);
             }
             if (node->tag == "img" || node->tag == "a-img") {
-                SrcsetPick pick;
-                if (node->tag == "img") pick = pick_picture_src(node);
-                if (pick.url.empty()) {
-                    std::string_view fallback_src = node->attr("src");
-                    if (fallback_src.empty()) fallback_src = node->attr("data-src");
-                    if (node->has_attr("srcset")) {
-                        pick = pick_srcset_url(node->attr("srcset"), fallback_src);
-                    } else if (node->has_attr("data-srcset")) {
-                        pick = pick_srcset_url(node->attr("data-srcset"), fallback_src);
-                    }
-                    if (pick.url.empty() && !fallback_src.empty()) {
-                        pick.url = std::string(fallback_src);
-                        pick.density = 1.0f;
-                    }
-                }
-                if (node->tag == "img") {
-                    node->img_density = pick.density;
-                    if (!pick.url.empty() && pick.url != node->attr("src")) {
-                        node->set_attr("data-resolved-src", pick.url);
-                    } else if (node->has_attr("data-resolved-src")) {
-                        node->remove_attr("data-resolved-src");
-                    }
-                }
+                const SrcsetPick pick = select_source(node);
                 bool skip_placeholder = (node->tag == "img" && ascii_istarts_with(pick.url, "data:image/svg+xml") &&
                                          node->parent && node->parent->is_element() && node->parent->tag == "a-img" &&
                                          node->parent->has_attr("src"));
@@ -3588,6 +3586,18 @@ void Browser::collect_visible_images() {
         return true;
     }, false);
     _has_deferred_lazy_images = any_deferred_lazy;
+    // Those that are not displayed, if a script waits for them
+    walk_nodes(_doc->root.get(), true, [&](Node* node) {
+        if (!node->is_element()) return true;
+        if (node->tag == "noscript" || node->tag == "template") return false;
+        if (node->tag != "img" || !_js.awaits_event(node, "load")) return true;
+        const std::string url = select_source(node).url;
+        if (_images.count(url) || _attempted_image_keys.count(url) || seen_keys.count(url)) return true;
+        if (ascii_ieq(node->attr("loading"), "lazy") && !_headless) return true;
+        queue_img(url, false, node);
+        return true;
+    }, false);
+    _image_events_due = true;
 
     if (!img_reqs.empty()) {
         // Mark keys attempted immediately so failed/in-flight URLs never stall future hover/style passes
@@ -3706,10 +3716,10 @@ bool Browser::drain_async_fetches() {
         std::string raw_key;
     };
     struct PendingFontPrepare {
-        PendingFontFetch meta;
+        std::string url;
         std::shared_ptr<const HttpResponse> resp;
-        std::vector<uint8_t> bytes;
-        std::shared_ptr<void> prepared;
+        std::vector<uint8_t> bytes; // empty if the load failed
+        std::shared_ptr<const PreparedFont> prepared;
     };
     struct ReadyAsyncScript {
         PendingScriptFetch meta;
@@ -3738,15 +3748,14 @@ bool Browser::drain_async_fetches() {
         const HttpResponse& eff = cf.effective_response();
         auto fit = _pending_async_fonts.find(cf.id);
         if (fit != _pending_async_fonts.end()) {
-            PendingFontFetch pf = std::move(fit->second);
+            PendingFontPrepare fj;
+            fj.url = std::move(fit->second);
             _pending_async_fonts.erase(fit);
-            if (eff.ok() && !eff.body.empty()) {
-                if (cf.shared_response) {
-                    font_jobs.push_back({std::move(pf), std::move(cf.shared_response), {}, nullptr});
-                } else {
-                    font_jobs.push_back({std::move(pf), nullptr, std::move(cf.response.body), nullptr});
-                }
+            if (eff.ok()) {
+                if (cf.shared_response) fj.resp = std::move(cf.shared_response);
+                else fj.bytes = std::move(cf.response.body);
             }
+            font_jobs.push_back(std::move(fj));
             continue;
         }
         auto sit = _pending_async_scripts.find(cf.id);
@@ -3812,28 +3821,22 @@ bool Browser::drain_async_fetches() {
             }
         } else {
             if (!pif.resolved_url.empty()) _failed_image_urls.insert(pif.resolved_url);
+            _image_events_due = true;
             if (pif.js_node_id != 0) failed_js_imgs.push_back({pif.js_node_id, std::move(pif.raw_key)});
         }
     }
 
     // Off-thread WOFF2/WOFF1/TTF font preparation (outside FontEngine's exclusive lock)
-    if (font_jobs.size() > 1) {
-        global_thread_pool().parallel_for(font_jobs.size(), [&](size_t i) {
-            const uint8_t* ptr = font_jobs[i].resp ? font_jobs[i].resp->body.data() : font_jobs[i].bytes.data();
-            const size_t sz = font_jobs[i].resp ? font_jobs[i].resp->body.size() : font_jobs[i].bytes.size();
-            font_jobs[i].prepared = _fonts.prepare_font_memory(
-                font_jobs[i].meta.family, font_jobs[i].meta.weight >= 600, font_jobs[i].meta.italic, ptr, sz);
-        }, 4);
-    } else if (font_jobs.size() == 1) {
-        const uint8_t* ptr = font_jobs[0].resp ? font_jobs[0].resp->body.data() : font_jobs[0].bytes.data();
-        const size_t sz = font_jobs[0].resp ? font_jobs[0].resp->body.size() : font_jobs[0].bytes.size();
-        font_jobs[0].prepared = _fonts.prepare_font_memory(
-            font_jobs[0].meta.family, font_jobs[0].meta.weight >= 600, font_jobs[0].meta.italic, ptr, sz);
-    }
+    auto prepare = [&](size_t i) {
+        const auto& body = font_jobs[i].resp ? font_jobs[i].resp->body : font_jobs[i].bytes;
+        font_jobs[i].prepared = FontEngine::prepare_font(body.data(), body.size());
+    };
+    if (font_jobs.size() > 1) global_thread_pool().parallel_for(font_jobs.size(), prepare, 4);
+    else if (!font_jobs.empty()) prepare(0);
     for (auto& fj : font_jobs) {
-        if (fj.prepared && _fonts.commit_prepared_font(std::move(fj.prepared))) {
-            any_font_loaded = true;
-        }
+        if (!fj.prepared) log_console("[fonts] Not loaded: " + fj.url.substr(0, 200));
+        any_font_loaded |= fj.prepared != nullptr;
+        _fonts.finish_font(fj.url, std::move(fj.prepared));
     }
 
     if (!jobs.empty()) {
@@ -3847,6 +3850,7 @@ bool Browser::drain_async_fetches() {
     }
 
     bool any_new = false;
+    if (!jobs.empty() || !failed_js_imgs.empty()) _image_events_due = true;
     std::unordered_set<std::string> new_img_keys;
     for (auto& j : jobs) {
         if (j.decoded) {
@@ -3968,6 +3972,7 @@ bool Browser::drain_async_fetches() {
                             box->bg_image = bit->second;
                         }
                     }
+                    box->attach_mask_images(_images);
                     if (box->node && box->node->is_element()) {
                         if (box->node->tag == "img") {
                             if (box->node->media_image && box->node->media_image->valid()) {
@@ -5300,6 +5305,37 @@ bool Browser::tick_css_transitions(float dt_sec) {
 
 void Browser::update() {
     update_page(/*load_page_iframes=*/true);
+    if (fire_image_events() && _doc && (_doc->needs_style_recompute() || _doc->dirty_layout || _doc->dirty_paint || _doc->resources_dirty))
+        update_page(/*load_page_iframes=*/true);
+}
+
+// Tells the page about each <img> whose picture came or failed (HTML 4.8.4.3.5). new Image() reports by itself.
+bool Browser::fire_image_events() {
+    if (!_image_events_due || !_doc || !_doc->root) return false;
+    _image_events_due = false;
+    std::unordered_set<std::string_view> pending;
+    for (const auto& [id, fetch] : _pending_async_images) pending.insert(fetch.raw_key);
+    struct Event { NodeRef node; std::string url; std::shared_ptr<Image> image; };
+    std::vector<Event> events;
+    walk_nodes(_doc->root.get(), true, [&](Node* node) {
+        if (!node->is_element() || node->tag != "img") return true;
+        std::string_view url = node->attr("data-resolved-src");
+        if (url.empty()) url = trim_view(node->attr("src"));
+        const uint32_t hash = image_url_hash(url);
+        if (url.empty() || node->img_announced == hash) return true;
+        const std::string key(url);
+        const auto it = _images.find(key);
+        const bool loaded = it != _images.end() && it->second && it->second->valid();
+        if (!loaded && (pending.count(url) || !_attempted_image_keys.count(key))) return true;
+        node->img_announced = hash;
+        events.push_back({node, key, loaded ? it->second : nullptr});
+        return true;
+    }, false);
+    for (Event& e : events) {
+        const bool ok = e.image != nullptr;
+        if (e.node && _doc) _js.notify_image_loaded(e.node->id, {}, std::move(e.image), ok);
+    }
+    return !events.empty();
 }
 
 void Browser::update_page(bool load_page_iframes) {
@@ -5317,17 +5353,20 @@ void Browser::update_page(bool load_page_iframes) {
     if (_doc->needs_style_recompute()) {
         recompute_styles();
     }
+    if (load_wanted_fonts()) _doc->dirty_layout = true; // those of canvas text, or left over by the initial load
     if (_retry_truncated_layout) _doc->dirty_layout = true;
     _retry_truncated_layout = false;
     if (_doc->dirty_layout || !_layout || _layout_node_died || !_layout_notified || _doc->resources_dirty || !_fonts_synced) {
         if (_doc->resources_dirty || !_fonts_synced) {
-            load_web_fonts();
+            declare_web_fonts();
             collect_visible_images();
             _fonts_synced = true;
             _doc->resources_dirty = false;
         }
         if (_doc->dirty_layout || !_layout || _layout_node_died) {
-            _layout = compute_layout(*_doc, _styles, _fonts, _images, _layout_w, _layout_h);
+            do {
+                _layout = compute_layout(*_doc, _styles, _fonts, _images, _layout_w, _layout_h);
+            } while (load_wanted_fonts());
             _layout_node_died = false;
             report_truncated_layout(_layout.get());
             if (_has_deferred_lazy_images && !_headless && _layout) {
@@ -5637,71 +5676,69 @@ void Browser::paint_chrome(std::vector<DrawCmd>& dst) {
     }
 }
 
-void Browser::load_web_fonts() {
-    if (!_initial_load_done && initial_load_remaining_ms() < 3000) return;
-    struct FontReq {
-        std::string family;
-        int weight = 400;
-        bool italic = false;
-        Url url;
-    };
-    std::vector<FontReq> reqs;
-    std::vector<HttpRequest> font_reqs;
+void Browser::declare_web_fonts() {
+    std::vector<FontFaceDecl> decls;
     for (const auto& sheet : _author_sheets) {
         const Url sbase = sheet.base_url.empty() ? base_url() : Url::parse(sheet.base_url);
         const Url& font_base = sbase.valid ? sbase : base_url();
         for (const auto& ff : sheet.font_faces) {
-            if (_loaded_font_urls.size() >= 8) break;
-            if (ff.src_url.empty()) continue;
-            Url fu = Url::resolve(font_base, ff.src_url);
-            if (_csp.upgrade_insecure_requests() && fu.valid && fu.scheme == "http") {
-                fu.scheme = "https";
-                if (fu.port == 80) fu.port = 0;
+            FontFaceDecl d;
+            for (const auto& src : ff.srcs) {
+                Url u = Url::resolve(font_base, src);
+                if (_csp.upgrade_insecure_requests() && u.valid && u.scheme == "http") {
+                    u.scheme = "https";
+                    if (u.port == 80) u.port = 0;
+                }
+                if (u.valid) d.urls.push_back(u.str());
             }
-            if (!is_url_allowed_from(_current_url, fu) || !is_pna_allowed(_current_url, fu) || is_tracker_host(fu.host)) continue;
-            std::string key = fu.str();
+            if (ff.family.empty() || d.urls.empty()) continue;
+            d.family = ff.family;
+            d.weight_min = ff.weight_min;
+            d.weight_max = ff.weight_max;
+            d.stretch_min = ff.stretch_min;
+            d.stretch_max = ff.stretch_max;
+            d.italic = ff.italic;
+            d.upright = ff.upright;
+            d.ranges = ff.ranges;
+            decls.push_back(std::move(d));
+        }
+    }
+    _fonts.declare_fonts(std::move(decls));
+}
+
+bool Browser::load_wanted_fonts() {
+    if (!_fonts.wants_fonts() || (!_initial_load_done && initial_load_remaining_ms() < 3000)) return false;
+    std::vector<std::string> urls;
+    std::vector<HttpRequest> reqs;
+    while (_fonts.wants_fonts()) { // a refused one is replaced by the next of its rule
+        for (std::string& key : _fonts.take_wanted_fonts()) {
+            const Url u = Url::parse(key);
             if (_csp.active() && !_csp.allows("font-src", key, _current_url.origin())) {
-                log_console(std::string("[security] Blocked web font by CSP font-src: ") + key);
+                log_console("[security] Blocked web font by CSP font-src: " + key.substr(0, 200));
+            } else if (is_url_allowed_from(_current_url, u) && is_pna_allowed(_current_url, u) && !is_tracker_host(u.host)) {
+                reqs.push_back(page_request(u, RequestDestination::Font, RequestMode::Cors));
+                urls.push_back(std::move(key));
                 continue;
             }
-            if (!_loaded_font_urls.insert(key).second) continue;
-            font_reqs.push_back(page_request(fu, RequestDestination::Font, RequestMode::Cors));
-            reqs.push_back({ff.family, ff.weight, ff.italic, std::move(fu)});
+            _fonts.finish_font(key, nullptr);
         }
-        if (_loaded_font_urls.size() >= 8) break;
     }
-    if (reqs.empty()) return;
     if (!_headless) {
-        // Non-blocking font-display: swap in interactive mode (never stalls FCP!)
-        for (size_t i = 0; i < reqs.size(); ++i) {
-            const FontReq& rq = reqs[i];
-            uint64_t fid = _http.fetch_async_shared(font_reqs[i], 6);
-            _pending_async_fonts[fid] = PendingFontFetch{rq.family, rq.weight, rq.italic};
-        }
-        return;
+        // The text is shown in another font until its own arrives
+        for (size_t i = 0; i < reqs.size(); ++i) _pending_async_fonts[_http.fetch_async_shared(reqs[i], 6)] = std::move(urls[i]);
+        return false;
     }
-    auto fetched = fetch_resources(font_reqs, 8);
-    std::vector<std::shared_ptr<void>> prepared(reqs.size());
-    if (reqs.size() > 1) {
-        global_thread_pool().parallel_for(reqs.size(), [&](size_t i) {
-            auto it = fetched.find(reqs[i].url.str());
-            if (it != fetched.end() && it->second && it->second->ok() && !it->second->body.empty()) {
-                prepared[i] = _fonts.prepare_font_memory(
-                    reqs[i].family, reqs[i].weight >= 600, reqs[i].italic,
-                    it->second->body.data(), it->second->body.size());
-            }
-        }, 4);
-    } else if (reqs.size() == 1) {
-        auto it = fetched.find(reqs[0].url.str());
-        if (it != fetched.end() && it->second && it->second->ok() && !it->second->body.empty()) {
-            prepared[0] = _fonts.prepare_font_memory(
-                reqs[0].family, reqs[0].weight >= 600, reqs[0].italic,
-                it->second->body.data(), it->second->body.size());
-        }
+    if (reqs.empty()) return false;
+    const auto fetched = _http.fetch_batch_shared(reqs, 8);
+    std::vector<std::shared_ptr<const PreparedFont>> fonts(reqs.size());
+    global_thread_pool().parallel_for(reqs.size(), [&](size_t i) {
+        if (fetched[i] && fetched[i]->ok()) fonts[i] = FontEngine::prepare_font(fetched[i]->body.data(), fetched[i]->body.size());
+    }, 4);
+    for (size_t i = 0; i < reqs.size(); ++i) {
+        if (!fonts[i]) log_console("[fonts] Not loaded: " + urls[i].substr(0, 200));
+        _fonts.finish_font(urls[i], std::move(fonts[i]));
     }
-    for (auto& p : prepared) {
-        if (p) _fonts.commit_prepared_font(std::move(p));
-    }
+    return true;
 }
 
 bool Browser::sync_iframe_stylesheets(Node* iframe_node, IframeState& st, int64_t deadline_ms) {

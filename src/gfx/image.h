@@ -42,6 +42,17 @@ struct DeferredSvgSpec {
     SvgColors   colors;
 };
 
+struct Image;
+
+// Text of an SVG file and what svg_at_size() made of it
+struct SvgDocument {
+    std::string xml;
+    mutable std::vector<std::shared_ptr<Image>> sizes;
+#ifndef BRWSR_KRNL
+    mutable std::mutex mu;
+#endif
+};
+
 struct ImageFrame {
     std::vector<uint8_t> rgba; // width * height * 4 straight RGBA8
     uint32_t delay_ms = 100;   // frame duration in milliseconds
@@ -69,6 +80,7 @@ struct Image {
     bool     published = false;      // a display list holds it: a canvas must continue on a copy (page thread only)
     std::atomic<bool> has_deferred_svg{false}; // true while deferred_svg awaits materialization
     std::shared_ptr<const DeferredSvgSpec> deferred_svg; // guarded by pixels_mu when has_deferred_svg is set
+    std::shared_ptr<const SvgDocument> svg_doc; // set for SVG files, which svg_at_size() can draw at any size
 #ifndef BRWSR_KRNL
     mutable std::mutex pixels_mu; // guards width/height/rgba/deferred_svg across engine & render threads
 #endif
@@ -108,6 +120,7 @@ struct Image {
         gl_mip_version = 0;
         svg_ratio_only = o.svg_ratio_only;
         deferred_svg = o.deferred_svg;
+        svg_doc = o.svg_doc;
         has_deferred_svg.store(o.has_deferred_svg.load(std::memory_order_acquire), std::memory_order_relaxed);
     }
 
@@ -138,6 +151,7 @@ struct Image {
         gl_mip_version = 0;
         svg_ratio_only = o.svg_ratio_only;
         deferred_svg = o.deferred_svg;
+        svg_doc = o.svg_doc;
         has_deferred_svg.store(o.has_deferred_svg.load(std::memory_order_acquire), std::memory_order_relaxed);
         return *this;
     }
@@ -161,7 +175,8 @@ struct Image {
           gl_mip_version(o.gl_mip_version),
           svg_ratio_only(o.svg_ratio_only),
           has_deferred_svg(o.has_deferred_svg.load(std::memory_order_relaxed)),
-          deferred_svg(std::move(o.deferred_svg)) {
+          deferred_svg(std::move(o.deferred_svg)),
+          svg_doc(std::move(o.svg_doc)) {
         o.image_id = 0;
         o.gl_tex_id = 0;
         o.external_gl_tex_id = 0;
@@ -201,6 +216,7 @@ struct Image {
         svg_ratio_only = o.svg_ratio_only;
         has_deferred_svg.store(o.has_deferred_svg.load(std::memory_order_relaxed), std::memory_order_relaxed);
         deferred_svg = std::move(o.deferred_svg);
+        svg_doc = std::move(o.svg_doc);
         o.image_id = 0;
         o.gl_tex_id = 0;
         o.external_gl_tex_id = 0;
