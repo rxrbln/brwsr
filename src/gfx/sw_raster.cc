@@ -428,6 +428,16 @@ void draw_shadow_rect(Surface& sf, const DrawCmd& cmd, Rect r, CornerRadii radii
     RowClipper rc(area, sf.rclips);
     std::vector<uint8_t> line(static_cast<size_t>(area.x1 - area.x0));
     bool line_flat = false; // `line` holds a row from the middle, which all look the same
+
+    // The box itself: its coverage only changes along a row next to the sides
+    const Rect cut = snap_rect(sf.map(cmd.shadow_cut));
+    const CornerRadii& cut_css = cmd.shadow_cut_radii;
+    const CornerRadii cut_r = fit_radii({cut_css.tl * sf.scale, cut_css.tr * sf.scale, cut_css.br * sf.scale, cut_css.bl * sf.scale}, cut.w, cut.h);
+    const IClip cut_px = area.intersect(pixel_bounds(cut));
+    const float cut_side = cut_r.max_radius() + 1.0f;
+    const int cut_mid0 = std::clamp(to_px(std::ceil(cut.x + cut_side)), cut_px.x0, std::max(cut_px.x0, cut_px.x1));
+    const int cut_mid1 = std::clamp(to_px(std::floor(cut.x + cut.w - cut_side)), cut_mid0, std::max(cut_mid0, cut_px.x1));
+    std::vector<uint8_t> cut_line;
     for (int y = area.y0; y < area.y1; ++y) {
         if (!rc.row(y)) continue;
         const bool flat = y >= flat_y0 && y < flat_y1;
@@ -447,10 +457,24 @@ void draw_shadow_rect(Surface& sf, const DrawCmd& cmd, Rect r, CornerRadii radii
             eval(flat1, area.x1);
             line_flat = flat;
         }
+        const bool is_cut = !cut.empty() && !cut_px.empty() && y >= cut_px.y0 && y < cut_px.y1;
+        if (is_cut) {
+            cut_line = line;
+            const float py = static_cast<float>(y) + 0.5f - (cut.y + cut.h * 0.5f);
+            auto left = [&](int x) {
+                return 1.0f - shadow_coverage(static_cast<float>(x) + 0.5f - (cut.x + cut.w * 0.5f), py, cut.w * 0.5f, cut.h * 0.5f, cut_r, 0.0f);
+            };
+            const float mid = cut_mid1 > cut_mid0 ? left(cut_mid0) : 0.0f;
+            for (int x = cut_px.x0; x < cut_px.x1; ++x) {
+                uint8_t& v = cut_line[static_cast<size_t>(x - area.x0)];
+                v = clamp_u8(static_cast<float>(v) * (x >= cut_mid0 && x < cut_mid1 ? mid : left(x)));
+            }
+        }
         uint8_t* d = sf.px_row(y);
-        const int s0 = std::max(flat0, rc.f0), s1 = std::min(flat1, rc.f1);
+        const int s0 = std::max(flat0, rc.f0), s1 = is_cut ? s0 : std::min(flat1, rc.f1);
         for (int x = rc.x0; x < rc.x1; ++x) {
-            const uint8_t a = line[static_cast<size_t>(x - area.x0)];
+            const uint8_t a = (is_cut ? cut_line : line)[static_cast<size_t>(x - area.x0)];
+            if (!a) continue;
             if (x == s0 && s1 > s0) {
                 blend_span_solid(d + static_cast<size_t>(x) * 4u, s1 - s0, cmd.color.r, cmd.color.g, cmd.color.b, a);
                 x = s1 - 1;

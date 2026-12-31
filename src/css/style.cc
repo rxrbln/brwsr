@@ -1463,7 +1463,7 @@ void apply_css_wide_keyword(ComputedStyle& st, const ComputedStyle* parent, Prop
     case PropId::TransitionDuration: reset(&S::transition_duration); break;
     case PropId::Transition: reset(&S::transition_property, &S::transition_duration); break;
     case PropId::Opacity: reset(&S::opacity); break;
-    case PropId::BoxShadow: reset(&S::shadow); break;
+    case PropId::BoxShadow: reset(&S::shadows); break;
     case PropId::Font:
         inherit(&S::font_weight, &S::font_italic, &S::font_size, &S::font_size_absolute, &S::line_height, &S::line_height_px, &S::font_family, &S::font_families);
         break;
@@ -3485,44 +3485,29 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
         break;
     }
     case PropId::BoxShadow: {
-        if (ascii_ieq(val, "none")) {
-            st.shadow = BoxShadow{};
-        } else {
-            // Split top-level comma-separated shadow layers and apply the first valid shadow
-            size_t seg_s = 0;
-            int pd = 0;
-            for (size_t i = 0; i <= val.size(); ++i) {
-                if (i < val.size()) {
-                    if (val[i] == '(') ++pd;
-                    else if (val[i] == ')' && pd > 0) --pd;
+        std::vector<BoxShadow> list;
+        if (!ascii_ieq(val, "none")) {
+            for (std::string_view layer : split_top_level(val, ',')) {
+                BoxShadow bs;
+                bs.color = st.color;
+                std::vector<float> lengths;
+                bool has_color = false;
+                for (auto tok : split_css_tokens(layer)) {
+                    Length l;
+                    if (!bs.inset && ascii_ieq(tok, "inset")) bs.inset = true;
+                    else if (!has_color && parse_color_or_current(tok, st.color, bs.color)) has_color = true;
+                    else if (parse_length(tok, l, fp, root_font, vw, vh) && !l.is_auto() && l.unit != Length::Unit::Percent)
+                        lengths.push_back(l.resolve(0.0f, fp, root_font, vw, vh));
+                    else return;
                 }
-                if (i == val.size() || (val[i] == ',' && pd == 0)) {
-                    std::string_view seg = trim_view(val.substr(seg_s, i - seg_s));
-                    seg_s = i + 1;
-                    if (seg.empty()) continue;
-                    BoxShadow bs;
-                    float nums[4]{};
-                    int ncnt = 0;
-                    for (auto tok : split_css_tokens(seg)) {
-                        if (ascii_ieq(tok, "inset")) { bs.inset = true; continue; }
-                        Color c;
-                        Length l;
-                        if (parse_color_or_current(tok, st.color, c)) bs.color = c;
-                        else if (ncnt < 4 && parse_length(tok, l, fp, root_font, vw, vh) && !l.is_auto())
-                            nums[ncnt++] = l.resolve(0.0f, fp, root_font, vw, vh);
-                    }
-                    if (ncnt >= 2) {
-                        bs.offset_x = nums[0]; bs.offset_y = nums[1];
-                        bs.blur = (ncnt >= 3) ? nums[2] : 0.0f;
-                        bs.spread = (ncnt >= 4) ? nums[3] : 0.0f;
-                        if (bs.color.transparent()) bs.color = Color::rgba(0, 0, 0, 48);
-                        bs.present = true;
-                        st.shadow = bs;
-                        break;
-                    }
-                }
+                if (lengths.size() < 2 || lengths.size() > 4) return;
+                lengths.resize(4, 0.0f);
+                if (lengths[2] < 0.0f) return;
+                bs.offset_x = lengths[0]; bs.offset_y = lengths[1]; bs.blur = lengths[2]; bs.spread = lengths[3];
+                list.push_back(bs);
             }
         }
+        st.shadows = std::move(list);
         break;
     }
     case PropId::Font: {
@@ -6049,7 +6034,7 @@ void copy_paint_style(ComputedStyle& to, const ComputedStyle& from) {
     to.underline = from.underline;
     to.line_through = from.line_through;
     to.opacity = from.opacity;
-    to.shadow = from.shadow;
+    to.shadows = from.shadows;
     to.background = from.background;
     to.bg = from.bg;
     to.mask = from.mask;

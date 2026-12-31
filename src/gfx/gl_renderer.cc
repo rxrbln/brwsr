@@ -1661,23 +1661,30 @@ struct GlRenderer::Impl {
                 }
                 if (!visible(r, clips.back(), shadow_extent(blur)) ||
                     !shadow_visible(r.w, r.h, blur, static_cast<float>(cmd.color.a) * cmd.opacity)) break;
+                const Rect cut = cmd.shadow_cut.empty() ? Rect{} : view.snap(view.map(cmd.shadow_cut));
                 if (use_gpu) {
-                    gpu_accel.draw_sdf_shadow(r, cmd.color, blur, 0.0f, cr, false, cmd.opacity);
+                    gpu_accel.draw_sdf_shadow(r, cmd.color, blur, 0.0f, cr, false, cmd.opacity, 0.0f, 0.0f, cut, scaled(cmd.shadow_cut_radii, view.scale));
                     break;
                 }
+                // Without shaders: what is above, below, left and right of the box
+                auto around = [&](const Rect& o, const CornerRadii& radii, float opacity) {
+                    if (cut.empty()) return fill(o, cmd.color, radii, opacity);
+                    const float x1 = o.x + o.w, y1 = o.y + o.h;
+                    const float cx0 = std::clamp(cut.x, o.x, x1), cx1 = std::clamp(cut.x + cut.w, cx0, x1);
+                    const float cy0 = std::clamp(cut.y, o.y, y1), cy1 = std::clamp(cut.y + cut.h, cy0, y1);
+                    for (const Rect& part : {Rect{o.x, o.y, o.w, cy0 - o.y}, Rect{o.x, cy1, o.w, y1 - cy1},
+                                             Rect{o.x, cy0, cx0 - o.x, cy1 - cy0}, Rect{cx1, cy0, x1 - cx1, cy1 - cy0}}) fill(part, cmd.color, {}, opacity);
+                };
                 if (blur < 1.0f) {
-                    fill(r, cmd.color, cr, cmd.opacity);
+                    around(r, cr, cmd.opacity);
                     break;
                 }
                 for (int step = 3; step >= 1; --step) {
                     float grow = blur * (static_cast<float>(step) / 3.0f);
                     Rect sr{r.x - grow, r.y - grow, r.w + grow * 2.0f, r.h + grow * 2.0f};
-                    uint8_t a = clamp_u8(static_cast<float>(cmd.color.a) * cmd.opacity *
-                                         (0.28f / static_cast<float>(step)));
                     CornerRadii gr{cr.tl + grow * 0.5f, cr.tr + grow * 0.5f,
                                    cr.br + grow * 0.5f, cr.bl + grow * 0.5f};
-                    batch.push_rounded_rect(sr, gr,
-                                            cmd.color.r, cmd.color.g, cmd.color.b, a);
+                    around(sr, gr, cmd.opacity * (0.28f / static_cast<float>(step)));
                 }
                 break;
             }

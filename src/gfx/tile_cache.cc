@@ -222,6 +222,8 @@ uint64_t hash_draw_cmd(uint64_t h, const DrawCmd& cmd) {
         fnv_mix_float(h, cmd.shadow_dy);
         fnv_mix_float(h, cmd.shadow_spread);
         fnv_mix_u32(h, cmd.shadow_inset ? 1u : 0u);
+        for (float v : {cmd.shadow_cut.x, cmd.shadow_cut.y, cmd.shadow_cut.w, cmd.shadow_cut.h, cmd.shadow_cut_radii.tl, cmd.shadow_cut_radii.tr,
+                        cmd.shadow_cut_radii.br, cmd.shadow_cut_radii.bl}) fnv_mix_float(h, v);
         break;
     case DrawOp::BackdropBlur:
         fnv_mix_float(h, cmd.blur);

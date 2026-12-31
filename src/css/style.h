@@ -275,7 +275,6 @@ struct Edges {
 struct BoxShadow {
     float offset_x = 0, offset_y = 0, blur = 0, spread = 0;
     Color color = Color::clear();
-    bool  present = false;
     bool  inset = false;
 
     bool operator==(const BoxShadow&) const = default;
@@ -606,7 +605,7 @@ struct ComputedStyle {
     bool        in_svg = false;            // an <svg> or a part of it
     uint64_t    svg_rules = 0;             // hash of Node::svg_css with its variables
     float       opacity = 1.0f;
-    BoxShadow   shadow;
+    std::vector<BoxShadow> shadows; // the first one is on top
 
     // Typography (inherited)
     float         font_size = 16.0f;

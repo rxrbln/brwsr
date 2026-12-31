@@ -1558,7 +1558,7 @@ std::string painted_text(const LayoutBox& root) {
         work.pop_back();
         const ComputedStyle& s = b.style;
         std::snprintf(buf, sizeof buf, "%u [%g %g %g %g] op%g r%g,%g o%g sh%d,%g g%zu pe%d u%d", b.node ? b.node->id : 0u, b.border_box.x, b.border_box.y,
-                      b.border_box.w, b.border_box.h, s.opacity, s.border_radius_tl, s.border_radius_br, s.outline_width, s.shadow.present, s.shadow.blur,
+                      b.border_box.w, b.border_box.h, s.opacity, s.border_radius_tl, s.border_radius_br, s.outline_width, !s.shadows.empty(), s.shadows.empty() ? 0.0f : s.shadows[0].blur,
                       s.bg ? s.bg->images[0].gradient.stops.size() : 0u, s.pointer_events_none, s.underline);
         out += buf;
         if (s.mask) for (const FillImage& i : s.mask->images) out += " " + i.url;

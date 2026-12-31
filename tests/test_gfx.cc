@@ -1468,6 +1468,16 @@ void test_gl_same_shapes(Both& t) {
             dl.cmds.push_back(s);
             x += 80;
         }
+        DrawCmd ring = s; // not below the box itself
+        float ring_x = 20.3f;
+        for (float blur : {0.0f, 12.0f}) {
+            ring.rect = {ring_x, 200.6f, 50, 40};
+            ring.blur = blur;
+            ring.shadow_cut = {ring_x + 5, 206.6f, 42, 31};
+            ring.shadow_cut_radii = blur > 0.0f ? CornerRadii{12, 3, 0, 9} : CornerRadii{};
+            dl.cmds.push_back(ring);
+            ring_x += 90;
+        }
         s.shadow_inset = true;
         s.shadow_spread = 3;
         s.shadow_dx = 4;
@@ -2260,6 +2270,47 @@ void test_background_layers() {
     CHECK(half.is(20, 20, 255, 0, 0) && half.is(100, 50, 127, 127, 255) && half.is(100, 190, 127, 127, 255));
 }
 
+// All shadows of a list, the first on top, and none of them inside the box (CSS Backgrounds 3, 6.1)
+void test_box_shadows() {
+    const char* styles[] = {
+        "box-shadow:0 0 0 0 #fff0,0 0 0 1px transparent,0 0 #0000",
+        "box-shadow:0 0 0 5px #f00,0 0 0 10px #00f",
+        "background:rgba(255,0,0,.5);box-shadow:10px 10px 0 #000",
+        "background:#ff0;box-shadow:inset 0 0 0 5px #0f0,inset 0 0 0 10px #00f,10px 0 #f0f",
+        "color:#0a0;box-shadow:0 0 0 4px",
+        "border-radius:50%;box-shadow:0 0 0 10px #00f",
+        "background:#0f0;opacity:.5;box-shadow:0 0 0 10px #000",
+        "box-shadow:0 0 30px 10px #000",
+        "box-shadow:0 0 0 5px #f00;box-shadow:0 0 0 5px #00f,nonsense",
+        "box-shadow:0 0 0 5px #f00;box-shadow:0 0 -1px #00f",
+        "box-shadow:0 0 0 5px #f00;box-shadow:5px #00f",
+    };
+    std::string html = "<style>body{margin:0}div{position:absolute;width:60px;height:60px}</style>";
+    int n = 0;
+    for (const char* style : styles) {
+        html += "<div id=d" + std::to_string(n) + " style='left:" + std::to_string(20 + n * 100) + "px;top:20px;" + style + "'></div>";
+        ++n;
+    }
+    Page p(html, 1200, 120);
+    auto at = [&](int i, int x, int y, int r, int g, int b, int tol = 1) { return p.is(20 + i * 100 + x, 20 + y, r, g, b, tol); };
+    CHECK(at(0, 30, 30, 255, 255, 255) && at(0, -1, 30, 255, 255, 255));
+    CHECK(at(1, -3, 30, 255, 0, 0) && at(1, -8, 30, 0, 0, 255) && at(1, 30, 30, 255, 255, 255) && at(1, 0, 0, 255, 255, 255));
+    CHECK(at(2, 50, 50, 255, 127, 127) && at(2, 65, 65, 0, 0, 0));
+    CHECK(at(3, 2, 30, 0, 255, 0) && at(3, 7, 30, 0, 0, 255) && at(3, 30, 30, 255, 255, 0) && at(3, 65, 30, 255, 0, 255));
+    CHECK(at(4, -2, 30, 0, 170, 0));
+    CHECK(at(5, -5, 30, 0, 0, 255) && at(5, 30, 30, 255, 255, 255) && at(5, 2, 2, 0, 0, 255));
+    CHECK(at(6, 30, 30, 127, 255, 127) && at(6, -5, 30, 127, 127, 127));
+    CHECK(at(7, 30, 30, 255, 255, 255) && at(7, 1, 1, 255, 255, 255) && !at(7, -5, 30, 255, 255, 255, 60));
+    for (int i : {8, 9, 10}) CHECK(at(i, -3, 30, 255, 0, 0));
+    std::string res, err;
+    p.b.js_engine().eval("[1,3,7,0].map(i=>getComputedStyle(document.getElementById('d'+i)).boxShadow).join('|')+'|'+getComputedStyle(document.body).boxShadow", &res, &err);
+    CHECK(res == "rgb(255, 0, 0) 0px 0px 0px 5px, rgb(0, 0, 255) 0px 0px 0px 10px|"
+                 "rgb(0, 255, 0) 0px 0px 0px 5px inset, rgb(0, 0, 255) 0px 0px 0px 10px inset, rgb(255, 0, 255) 10px 0px 0px 0px|"
+                 "rgb(0, 0, 0) 0px 0px 30px 10px|"
+                 "rgba(255, 255, 255, 0) 0px 0px 0px 0px, rgba(0, 0, 0, 0) 0px 0px 0px 1px, rgba(0, 0, 0, 0) 0px 0px 0px 0px|none");
+    if (!err.empty() || res.empty()) std::fprintf(stderr, "box shadows: %s %s\n", res.c_str(), err.c_str());
+}
+
 // Opposite insets do not stretch a picture (CSS 2.1 10.3.8)
 void test_absolute_replaced() {
     Page p("<style>div{position:relative;width:200px;height:100px}img{position:absolute;left:0;top:0;right:0;bottom:0}</style>"
@@ -2416,6 +2467,7 @@ void run_gfx_tests() {
     test_image_events();
     test_absolute_replaced();
     test_background_layers();
+    test_box_shadows();
     test_svg_page_styles();
     test_svg_image();
     {

@@ -752,23 +752,24 @@ void paint_box_self(const LayoutBox& box, std::vector<DrawCmd>& out, float op, b
     const CornerRadii radii = st.resolve_border_radii(bb.w, bb.h);
 
     if (st.visible) {
-        // 1. Outset box shadow (below background)
-        if (st.shadow.present && !st.shadow.inset && !st.shadow.color.transparent()) {
-            Rect sr{bb.x + st.shadow.offset_x - st.shadow.spread,
-                    bb.y + st.shadow.offset_y - st.shadow.spread,
-                    bb.w + st.shadow.spread * 2.0f,
-                    bb.h + st.shadow.spread * 2.0f};
-            if (!sr.empty()) {
-                auto sh_r = [&](float r) { return (r > 0.0f) ? std::max(0.0f, r + st.shadow.spread) : 0.0f; };
-                DrawCmd cmd;
-                cmd.op = DrawOp::ShadowRect;
-                cmd.rect = sr;
-                cmd.color = st.shadow.color;
-                cmd.radii = {sh_r(radii.tl), sh_r(radii.tr), sh_r(radii.br), sh_r(radii.bl)};
-                cmd.blur = st.shadow.blur;
-                cmd.opacity = op;
-                out.push_back(std::move(cmd));
+        // 1. Outset box shadows, the first on top; nothing of them is seen through the box
+        const bool covered = &box != canvas_background && st.background.a == 255 && op >= 1.0f && !st.bg;
+        for (auto sh = st.shadows.rbegin(); sh != st.shadows.rend(); ++sh) {
+            const Rect sr{bb.x + sh->offset_x - sh->spread, bb.y + sh->offset_y - sh->spread, bb.w + sh->spread * 2.0f, bb.h + sh->spread * 2.0f};
+            if (sh->inset || sh->color.transparent() || sr.empty() || (sh->blur <= 0.0f && sr == bb && sh->spread == 0.0f)) continue;
+            auto sh_r = [&](float r) { return (r > 0.0f) ? std::max(0.0f, r + sh->spread) : 0.0f; };
+            DrawCmd cmd;
+            cmd.op = DrawOp::ShadowRect;
+            cmd.rect = sr;
+            cmd.color = sh->color;
+            cmd.radii = {sh_r(radii.tl), sh_r(radii.tr), sh_r(radii.br), sh_r(radii.bl)};
+            cmd.blur = sh->blur;
+            cmd.opacity = op;
+            if (!covered) {
+                cmd.shadow_cut = bb;
+                cmd.shadow_cut_radii = radii;
             }
+            out.push_back(std::move(cmd));
         }
 
         // 2. Background color and images
@@ -786,31 +787,25 @@ void paint_box_self(const LayoutBox& box, std::vector<DrawCmd>& out, float op, b
             else fill();
         }
 
-        // 2b. Inset box shadow (CSS Backgrounds & Borders L3 §7.1: inside padding box, above background, below borders)
-        if (st.shadow.present && st.shadow.inset && !st.shadow.color.transparent()) {
-            Rect pb_sh{bb.x + st.border_left,
-                       bb.y + st.border_top,
-                       std::max(0.0f, bb.w - st.border_left - st.border_right),
-                       std::max(0.0f, bb.h - st.border_top - st.border_bottom)};
-            if (!pb_sh.empty()) {
-                DrawCmd cmd;
-                cmd.op = DrawOp::ShadowRect;
-                cmd.rect = pb_sh;
-                cmd.color = st.shadow.color;
-                cmd.radii = {
-                    (radii.tl > 0.0f) ? std::max(0.0f, radii.tl - std::max(st.border_top, st.border_left)) : 0.0f,
-                    (radii.tr > 0.0f) ? std::max(0.0f, radii.tr - std::max(st.border_top, st.border_right)) : 0.0f,
-                    (radii.br > 0.0f) ? std::max(0.0f, radii.br - std::max(st.border_bottom, st.border_right)) : 0.0f,
-                    (radii.bl > 0.0f) ? std::max(0.0f, radii.bl - std::max(st.border_bottom, st.border_left)) : 0.0f,
-                };
-                cmd.blur = st.shadow.blur;
-                cmd.shadow_dx = st.shadow.offset_x;
-                cmd.shadow_dy = st.shadow.offset_y;
-                cmd.shadow_spread = st.shadow.spread;
-                cmd.shadow_inset = true;
-                cmd.opacity = op;
-                out.push_back(std::move(cmd));
-            }
+        // 2b. Inset box shadows (CSS Backgrounds 3, 6.1): inside the padding box, above the background, below the borders
+        for (auto sh = st.shadows.rbegin(); sh != st.shadows.rend(); ++sh) {
+            const Rect pb{bb.x + st.border_left, bb.y + st.border_top, std::max(0.0f, bb.w - st.border_left - st.border_right),
+                          std::max(0.0f, bb.h - st.border_top - st.border_bottom)};
+            if (!sh->inset || sh->color.transparent() || pb.empty()) continue;
+            auto inner = [](float r, float a, float b) { return r > 0.0f ? std::max(0.0f, r - std::max(a, b)) : 0.0f; };
+            DrawCmd cmd;
+            cmd.op = DrawOp::ShadowRect;
+            cmd.rect = pb;
+            cmd.color = sh->color;
+            cmd.radii = {inner(radii.tl, st.border_top, st.border_left), inner(radii.tr, st.border_top, st.border_right),
+                         inner(radii.br, st.border_bottom, st.border_right), inner(radii.bl, st.border_bottom, st.border_left)};
+            cmd.blur = sh->blur;
+            cmd.shadow_dx = sh->offset_x;
+            cmd.shadow_dy = sh->offset_y;
+            cmd.shadow_spread = sh->spread;
+            cmd.shadow_inset = true;
+            cmd.opacity = op;
+            out.push_back(std::move(cmd));
         }
 
         // 3. Borders

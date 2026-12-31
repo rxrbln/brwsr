@@ -1917,6 +1917,14 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
         }
         if (prop == "z-index") { out = st.z_index_auto ? "auto" : std::to_string(st.z_index); return true; }
         if (prop == "color") { out = fmt_color(st.color); return true; }
+        if (prop == "box-shadow") {
+            out.clear();
+            for (const BoxShadow& s : st.shadows)
+                out += (out.empty() ? "" : ", ") + fmt_color(s.color) + " " + fmt_px(s.offset_x) + " " + fmt_px(s.offset_y) + " " + fmt_px(s.blur) + " " +
+                       fmt_px(s.spread) + (s.inset ? " inset" : "");
+            if (out.empty()) out = "none";
+            return true;
+        }
         if (prop == "background-color") { out = fmt_color(st.background); return true; }
         if (prop == "font-size") { out = fmt_px(st.font_size); return true; }
         if (prop == "font-weight") { out = std::to_string(st.font_weight); return true; }
@@ -4943,7 +4951,7 @@ bool Browser::repaint_in_place(const std::vector<const Node*>& nodes) {
                 copy_paint_style(tb->style, st);
                 tb->style.background = own.background;
                 tb->style.bg = own.bg;
-                tb->style.shadow = own.shadow;
+                tb->style.shadows = std::move(own.shadows);
                 tb->style.opacity = own.opacity;
                 boxes.insert(tb);
             }

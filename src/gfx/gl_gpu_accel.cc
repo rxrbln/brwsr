@@ -763,6 +763,7 @@ std::string make_sdf_fs(ShaderDialect d) {
          "        float sh_alpha = 0.0;\n"
          "        if (u_inset == 0) {\n"
          "            sh_alpha = shadow_coverage(v_center, u_inner_half, u_inner_radii, u_sigma);\n"
+         "            if (u_half_size.x > 0.0) sh_alpha *= 1.0 - box_coverage(v_center - u_inner_off, u_half_size, u_radii);\n"
          "        } else {\n"
          "            float box_cov = box_coverage(v_center, u_half_size, u_radii);\n"
          "            float hole_cov = shadow_coverage(v_center - u_inner_off, u_inner_half, u_inner_radii, u_sigma);\n"
@@ -2388,7 +2389,7 @@ bool GlGpuAccel::draw_sdf_border(Rect r, float bt, float br, float bb, float bl,
 
 bool GlGpuAccel::draw_sdf_shadow(Rect box, Color color, float blur_radius, float spread,
                                  CornerRadii radii, bool inset, float opacity,
-                                 float offset_x, float offset_y) {
+                                 float offset_x, float offset_y, Rect cut, CornerRadii cut_radii) {
 #if defined(BRWSR_HAS_GL) || defined(BRWSR_KRNL)
     if (!_impl->ready || box.empty() || color.transparent() || opacity <= 0.0f) return false;
     Impl::AutoScope scope(_impl.get());
@@ -2396,7 +2397,8 @@ bool GlGpuAccel::draw_sdf_shadow(Rect box, Color color, float blur_radius, float
 
     const float blur = std::max(0.0f, blur_radius);
     const float sigma = blur * 0.5f;
-    const CornerRadii box_r = clamp_css_radii(radii, box.w, box.h);
+    CornerRadii box_r = clamp_css_radii(radii, box.w, box.h);
+    Rect own = box; // what u_half_size and u_radii describe
 
     auto adjust_radius = [](float r, float delta) -> float {
         if (r <= 0.0f && delta > 0.0f) return 0.0f;
@@ -2419,6 +2421,10 @@ bool GlGpuAccel::draw_sdf_shadow(Rect box, Color color, float blur_radius, float
         const float margin = std::ceil(sigma * 3.0f) + 1.0f;
         const float grow = std::max(0.0f, spread) + margin;
         quad = {box.x - grow, box.y - grow, box.w + grow * 2.0f, box.h + grow * 2.0f};
+        own = cut;
+        box_r = clamp_css_radii(cut_radii, cut.w, cut.h);
+        offset_x = cut.x + cut.w * 0.5f - (box.x + box.w * 0.5f);
+        offset_y = cut.y + cut.h * 0.5f - (box.y + box.h * 0.5f);
     } else {
         sh_w = std::max(0.0f, box.w - spread * 2.0f);
         sh_h = std::max(0.0f, box.h - spread * 2.0f);
@@ -2442,7 +2448,7 @@ bool GlGpuAccel::draw_sdf_shadow(Rect box, Color color, float blur_radius, float
     gl.Uniform2f(p.box_origin, box.x, box.y);
     gl.Uniform2f(p.box_center, box.x + box.w * 0.5f, box.y + box.h * 0.5f);
     gl.Uniform1i(p.kind, 2);
-    gl.Uniform2f(p.half_size, box.w * 0.5f, box.h * 0.5f);
+    gl.Uniform2f(p.half_size, own.w * 0.5f, own.h * 0.5f);
     gl.Uniform4f(p.radii, box_r.tl, box_r.tr, box_r.br, box_r.bl);
     gl.Uniform4f(p.color_t, color.r / 255.0f, color.g / 255.0f, color.b / 255.0f, color.a / 255.0f);
     gl.Uniform2f(p.inner_off, offset_x, offset_y);
@@ -2455,7 +2461,7 @@ bool GlGpuAccel::draw_sdf_shadow(Rect box, Color color, float blur_radius, float
     return true;
 #else
     (void)box; (void)color; (void)blur_radius; (void)spread; (void)radii; (void)inset; (void)opacity;
-    (void)offset_x; (void)offset_y;
+    (void)offset_x; (void)offset_y; (void)cut; (void)cut_radii;
     return false;
 #endif
 }

@@ -119,6 +119,8 @@ struct DrawCmd {
     float  shadow_dy = 0.0f;
     float  shadow_spread = 0.0f;
     bool   shadow_inset = false;
+    Rect        shadow_cut;       // an outset shadow is not painted in here
+    CornerRadii shadow_cut_radii;
 
     // Text params
     std::string text;

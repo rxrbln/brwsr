@@ -2675,7 +2675,7 @@ struct LayoutCtx {
             tb->style.transforms.clear();
             tb->style.background = Color::clear();
             tb->style.bg = {};
-            tb->style.shadow = {};
+            tb->style.shadows.clear();
             tb->style.border_top = tb->style.border_right = tb->style.border_bottom = tb->style.border_left = 0;
             tb->border_box = {0, 0, avail_w, 0};
             tb->content_box = {0, 0, avail_w, 0};
@@ -4222,7 +4222,7 @@ struct LayoutCtx {
         s.display = d;
         s.background = Color::clear();
         s.bg = {};
-        s.shadow = BoxShadow{};
+        s.shadows.clear();
         s.outline_width = 0.0f;
         s.opacity = 1.0f;
         s.mask = {};
@@ -5151,7 +5151,7 @@ struct LayoutCtx {
                     ab->style.rotate_deg = 0.0f;
                     ab->style.background = Color::clear();
                     ab->style.bg = {};
-                    ab->style.shadow = {};
+                    ab->style.shadows.clear();
                     ab->style.border_top = ab->style.border_right = ab->style.border_bottom = ab->style.border_left = 0.0f;
                     ab->border_box = {0.0f, 0.0f, col_w, h};
                     ab->content_box = {0.0f, 0.0f, col_w, h};
@@ -5292,7 +5292,7 @@ struct LayoutCtx {
                                 cst.background.transparent() && !cst.bg && cst.border_top == 0.0f && cst.border_right == 0.0f &&
                                 cst.border_bottom == 0.0f && cst.border_left == 0.0f &&
                                 cbox->pad_t == 0.0f && cbox->pad_b == 0.0f && cbox->pad_l == 0.0f && cbox->pad_r == 0.0f &&
-                                !cst.shadow.present && cst.opacity >= 1.0f && !cst.filters &&
+                                cst.shadows.empty() && cst.opacity >= 1.0f && !cst.filters &&
                                 cst.mix_blend_mode == BlendMode::Normal && !cst.mask && !cst.has_any_transform() &&
                                 cst.position == Position::Static && cst.height.is_auto();
                             if (splittable) {
@@ -6213,7 +6213,7 @@ bool needs_inline_box(const ComputedStyle& st) {
         if (pad->value != 0.0f || pad->calc_pct != 0.0f) return true;
     return !st.background.transparent() || st.bg || st.mask ||
            st.border_top > 0.0f || st.border_right > 0.0f || st.border_bottom > 0.0f || st.border_left > 0.0f ||
-           st.outline_width > 0.0f || st.before_style || st.after_style || st.position != Position::Static || st.opacity < 1.0f || st.filters || !(st.shadow == BoxShadow{});
+           st.outline_width > 0.0f || st.before_style || st.after_style || st.position != Position::Static || st.opacity < 1.0f || st.filters || !st.shadows.empty();
 }
 
 float used_line_height(const ComputedStyle& st, FontEngine& fonts) {
