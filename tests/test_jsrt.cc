@@ -557,6 +557,18 @@ void test_live_collections() {
                    "  if (a.children.length != [...a.childNodes].filter(x => x.nodeType == 1).length || a.childNodes[0] !== (a.firstChild || undefined)) bad++; } bad", "0"));
 }
 
+void test_namespace_lists() {
+    Page p("<html><body><div id=u xmlns:q='urn:q'><q:a id=a></q:a><a id=b></a></div></body></html>");
+    p.eval("var u = document.getElementById('u'), H = 'http://www.w3.org/1999/xhtml', q = u.getElementsByTagNameNS('urn:q', 'a'), h = u.getElementsByTagNameNS(H, 'a'),"
+           "any = document.getElementsByTagNameNS('*', 'A'), ids = () => [q, h, any].map(l => [...l].map(e => e.id).join('')).join()");
+    CHECK(p.expect("[q === u.getElementsByTagNameNS('urn:q', 'a'), q !== h, q instanceof HTMLCollection, ids()].join()", "true,true,true,a,b,ab"));
+    CHECK(p.expect("var c = document.createElement('a'); c.id = 'c'; u.prepend(c); ids()", "a,cb,cab"));
+    // Without its parent the element's prefix has no namespace any more
+    CHECK(p.expect("var a = document.getElementById('a'); a.remove(); ids()", ",cb,cb"));
+    CHECK(p.expect("u.append(a); ids()", "a,cb,cba"));
+    CHECK(p.expect("u.innerHTML = ''; [ids(), q.length + h.length + any.length].join()", ",,,0"));
+}
+
 // The content of an <include-fragment> is not a page: nothing of it moves into a <head>
 void test_include_fragment() {
     LoopbackServer server("<style>#a{height:13px}</style><p id=a>x</p>");
@@ -622,6 +634,7 @@ void run_jsrt_tests() {
     test_layout_reads();
     test_document_structure();
     test_live_collections();
+    test_namespace_lists();
     test_include_fragment();
     test_import_maps_after_changes();
     test_deep_insertion_cost();
