@@ -1664,6 +1664,56 @@ void test_shrink_to_fit_labels() {
     CHECK(rect("gap").h < 30.0f && rect("pre").h < 30.0f && rect("wrap").h < 30.0f && rect("keep").h < 30.0f && rect("ls").h < 30.0f && rect("neg").h < 30.0f);
 }
 
+// Controls shrink to their content and center it; boxes that stretch take their content along
+void test_controls_and_stretching() {
+    Browser b(800, 600, true);
+    b.load_html(R"(<!doctype html><style>
+        body { margin: 0; font: 16px/20px sans-serif }
+        button, input, select { border: 0; padding: 0; margin: 0; font: inherit }
+        button { height: 60px } button div { height: 20px }
+        .row { display: flex } .tall { height: 100px; width: 10px }
+        .in { width: 20px; height: 20px }
+        </style>
+        <button id=block style="display:block"><div id=t1>Label</div></button>
+        <button id=flex style="display:flex;align-items:center;height:auto;min-height:60px"><div id=t2>Label</div></button>
+        <button id=wide style="display:block;width:100%"><div id=t3>Label</div></button>
+        <input id=field value=Text style="display:block;height:60px">
+        <select id=sel style="display:block;height:60px"><option>One<option>A much longer option</select>
+        <select id=sel1 style="display:block"><option>One</select>
+        <a id=min style="display:inline-flex;align-items:center;min-height:48px"><i id=t4 style="display:block">Label</i></a>
+        <div class=row><div class=tall></div>
+            <div id=s1 style="display:flex;align-items:center"><div class=in id=t5></div></div>
+            <div style="display:flex;align-items:stretch"><div style="display:flex;align-items:flex-end"><div class=in id=t6></div></div></div>
+            <div style="display:flex;flex-direction:column;justify-content:center"><div class=in id=t7></div></div>
+            <div style="display:flex;flex-direction:column"><div style="flex:1" id=t8></div><div class=in></div></div>
+            <div style="display:grid;align-items:center"><div class=in id=t9></div></div>
+            <button style="height:auto"><div id=t10>Label</div></button></div>
+        <div style="display:grid;grid-template-columns:20px 100px"><div class=tall></div>
+            <div style="display:flex;align-items:center"><div class=in id=t11></div></div></div>
+        <div style="display:flex;height:40px;align-items:center"><div id=t12 style="height:60px;width:10px"></div></div>
+        )", Url::parse("https://controls.test/"));
+    b.update();
+    auto box = [&](const char* id) { return b.layout_root()->find_box(b.document()->get_element_by_id(id)); };
+    auto rel_y = [&](const char* id) { // to the parent
+        const Node* n = b.document()->get_element_by_id(id);
+        return b.layout_root()->find_box(n)->border_box.y - b.layout_root()->find_box(n->parent)->border_box.y;
+    };
+    CHECK(box("block")->border_box.w < 60.0f && box("flex")->border_box.w < 60.0f);
+    CHECK(box("wide")->border_box.w == 800.0f);
+    CHECK(rel_y("t1") == 20.0f && rel_y("t2") == 20.0f && rel_y("t3") == 20.0f);
+    CHECK(box("field")->border_box.w < 300.0f && box("sel")->border_box.w < 300.0f);
+    CHECK(box("sel1")->border_box.w < box("sel")->border_box.w - 60.0f);
+    for (const char* id : {"field", "sel"}) {
+        const LayoutBox* c = box(id);
+        CHECK(c->border_box.h == 60.0f && !c->inline_runs.empty() && c->inline_runs[0].rect.y == c->border_box.y + 20.0f);
+    }
+    CHECK(box("min")->border_box.h == 48.0f && rel_y("t4") == 14.0f);
+    CHECK(box("s1")->border_box.h == 100.0f && rel_y("t5") == 40.0f && rel_y("t6") == 80.0f && rel_y("t7") == 40.0f);
+    CHECK(box("t8")->border_box.h == 80.0f);
+    CHECK(rel_y("t9") == 40.0f && rel_y("t10") == 40.0f && rel_y("t11") == 40.0f);
+    CHECK(rel_y("t12") == -10.0f);
+}
+
 // All sheets of a page apply, however many it has
 void test_many_style_sheets() {
     std::string page = "<!doctype html>";
@@ -1824,6 +1874,7 @@ void run_css_tests() {
     test_list_styles();
     test_transitions_on_restyle();
     test_shrink_to_fit_labels();
+    test_controls_and_stretching();
     test_many_style_sheets();
     test_animated_text_color();
     test_hover_events();

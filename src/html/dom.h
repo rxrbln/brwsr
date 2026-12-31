@@ -277,6 +277,7 @@ struct Node {
     int selected_option_index() const;
     void select_option_index(int idx);
     std::string selected_option_label() const;
+    std::vector<std::string> option_labels() const;
 };
 
 // The sandbox attribute of a frame

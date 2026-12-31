@@ -625,13 +625,24 @@ void Node::select_option_index(int idx) {
     }
 }
 
-std::string Node::selected_option_label() const {
-    Node* opt = selected_option();
-    if (!opt) return {};
-    std::string label = opt->text_content();
-    if (label.empty()) label = std::string(opt->attr_lower("label"));
-    if (label.empty()) label = std::string(opt->attr_lower("value"));
+static std::string option_label(const Node& opt) {
+    std::string label = opt.text_content();
+    if (label.empty()) label = std::string(opt.attr_lower("label"));
+    if (label.empty()) label = std::string(opt.attr_lower("value"));
     return std::string(trim_view(label));
+}
+
+std::string Node::selected_option_label() const {
+    const Node* opt = selected_option();
+    return opt ? option_label(*opt) : std::string();
+}
+
+std::vector<std::string> Node::option_labels() const {
+    std::vector<Node*> opts;
+    collect_select_options(this, opts);
+    std::vector<std::string> labels;
+    for (const Node* opt : opts) labels.push_back(option_label(*opt));
+    return labels;
 }
 
 bool is_contenteditable(const Node* n) {
