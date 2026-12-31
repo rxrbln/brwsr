@@ -79,6 +79,7 @@ struct RedirectCsp {
 struct RequestPolicy {
     std::string origin;           // "" = browser UI, "null" = opaque, kFileOrigin, else scheme://host[:port]
     std::string site_for_cookies; // origin that SameSite is judged against; "" = browser UI, "null" = none
+    std::string embedder;         // origin of the page around a frame: its network limits hold for the frame, too
     std::string referrer;         // full URL of the document; trimmed to what each hop may see
     ReferrerPolicy referrer_policy = ReferrerPolicy::StrictOriginWhenCrossOrigin;
     RequestMode mode = RequestMode::Navigate;

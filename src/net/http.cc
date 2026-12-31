@@ -3438,9 +3438,10 @@ struct HttpClient::FetchState {
         if (url.scheme == "file" && policy.origin != kFileOrigin) return fail("Not allowed to load local resource");
         const bool top_level = policy.mode == RequestMode::Navigate && policy.destination == RequestDestination::Document;
         const Url init_url = Url::parse(policy.origin);
-        if (!top_level && !is_pna_allowed(init_url, url))
+        const Url embedder = Url::parse(policy.embedder);
+        if (!top_level && (!is_pna_allowed(init_url, url) || !is_pna_allowed(embedder, url)))
             return fail("Blocked by Private Network Access policy");
-        if (!top_level && is_mixed_content_blocked(init_url, url, policy.destination))
+        if (!top_level && (is_mixed_content_blocked(init_url, url, policy.destination) || is_mixed_content_blocked(embedder, url, policy.destination)))
             return fail("Blocked active mixed content");
 
         const bool http = is_http_url(url);
@@ -4371,7 +4372,7 @@ std::vector<std::shared_ptr<const HttpResponse>> HttpClient::fetch_batch_shared(
                                       fetch_destination_name(pol.destination) + '\n' +
                                       std::to_string(static_cast<int>(pol.credentials)) +
                                       std::to_string(static_cast<int>(pol.redirect)) +
-                                      std::to_string(static_cast<int>(pol.referrer_policy));
+                                      std::to_string(static_cast<int>(pol.referrer_policy)) + '\n' + pol.embedder;
         auto first = seen.emplace(signature, i);
         if (!first.second) {
             it.same_as = first.first->second;

@@ -919,6 +919,7 @@ HttpRequest Browser::page_request(const Url& url, RequestDestination dest, Reque
     // Cookies of a frame are first-party only while the frame belongs to the site in the address bar
     pol.site_for_cookies = pol.origin == document_origin(_current_url) || urls_same_site(_current_url, client)
                                ? document_origin(_current_url) : "null";
+    if (&client != &_current_url) pol.embedder = document_origin(_current_url);
     pol.referrer = client.str();
     pol.referrer_policy = _referrer_policy;
     pol.mode = mode;

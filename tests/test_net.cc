@@ -2969,6 +2969,18 @@ void test_mixed_content_and_bad_ports() {
     mreq.policy.destination = RequestDestination::Script;
     const HttpResponse mres = c.send(mreq, 0);
     CHECK(!mres.ok() && has(mres.error, "mixed content"));
+    // A sandboxed frame has an opaque origin, and the page around it still counts
+    mreq.policy.origin = "null";
+    mreq.policy.embedder = "https://site.invalid";
+    CHECK(has(c.send(mreq, 0).error, "mixed content"));
+    HttpRequest lreq = mreq;
+    lreq.url = Url::parse("http://127.0.0.1:25/app.js");
+    CHECK(has(c.send(lreq, 0).error, "Private Network"));
+    CHECK(has(c.fetch_batch_shared({lreq}, 1).at(0)->error, "Private Network"));
+    lreq.policy.embedder = "http://localhost:8080";
+    CHECK(has(c.send(lreq, 0).error, "port"));
+    mreq.policy.origin = "https://site.invalid";
+    mreq.policy.embedder.clear();
 
     // With CSP upgrade-insecure-requests, http:// upgrades to https:// before mixed content check
     HttpRequest ureq = mreq;
@@ -2977,6 +2989,21 @@ void test_mixed_content_and_bad_ports() {
     const HttpResponse ures = c.send(ureq, 0);
     CHECK(ures.final_url.scheme == "https");
     CHECK(has(ures.error, "port")); // upgraded to https://, passed mixed-content, caught by bad-port 25
+}
+
+// What a public page may not load, its sandboxed frame may not load either
+void test_private_network_from_sandbox() {
+    TestServer srv([](const std::string&) { return http_ok("console.log('local script ran')", "Content-Type: text/javascript\r\n"); });
+    const auto load = [&](const Url& page) {
+        Browser b(800, 600, true);
+        CHECK(b.load_html("<iframe sandbox='allow-scripts' srcdoc=\"<link rel=stylesheet href='" + srv.url("/s.css") + "'><script src='" + srv.url("/s.js") +
+                          "'></script>\"></iframe>", page));
+        for (int i = 0; i < 20; ++i) b.tick_frame();
+    };
+    load(Url::parse("https://site.invalid/page"));
+    CHECK(srv.last("GET /s.js ").empty() && srv.last("GET /s.css ").empty());
+    load(Url::parse(srv.url("/page")));
+    CHECK(!srv.last("GET /s.js ").empty() && !srv.last("GET /s.css ").empty());
 }
 
 void test_corp_coop_coep() {
@@ -3126,6 +3153,7 @@ void run_net_tests() {
     test_nosniff_and_mime();
     test_referrer_policy();
     test_mixed_content_and_bad_ports();
+    test_private_network_from_sandbox();
     test_corp_coop_coep();
     std::printf("net tests: %d passed, %d failed\n", g_net_pass, g_net_fail);
     std::fflush(stdout);
