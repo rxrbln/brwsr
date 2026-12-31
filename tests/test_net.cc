@@ -1047,6 +1047,8 @@ std::string console_until(Browser& b, const std::string& last) {
     for (int i = 0; i < 500 && all.find(last) == std::string::npos; ++i) {
         b.tick_frame();
         ::usleep(10000);
+        b.set_devtools_open(true); // takes over the lines logged since the page settled
+        b.set_devtools_open(false);
         all = "\n";
         for (const auto& m : b.console_messages()) all += m.substr(m.compare(0, 6, "[log] ") == 0 ? 6 : 0) + "\n";
     }
@@ -1059,13 +1061,17 @@ bool line_in(const std::string& all, const std::string& line) {
     return false;
 }
 
-// document.cookie belongs to the origin of the page, also through the engine's own functions
+// document.cookie belongs to the origin of the document that runs, also through the engine's own functions
 void test_script_cookies_stay_home() {
     std::string page_url, other_url;
     TestServer srv([&](const std::string& req) {
         if (req.compare(0, 11, "GET /frame ") == 0)
             return html("<script>let c; try { c = document.cookie; document.cookie = 'fr=1; Path=/'; } catch (e) { c = 'threw'; }"
-                        "console.log('frame ' + c);</script>");
+                        "console.log('frame ' + c);"
+                        "let o = document; while (o && !Object.prototype.hasOwnProperty.call(o, 'cookie')) o = Object.getPrototypeOf(o);"
+                        "const d = Object.getOwnPropertyDescriptor(o, 'cookie'), page = {location: {href: '" + page_url + "/'}};"
+                        "let p = ''; try { p = d.get.call(page); d.set.call(page, 'evil=3; Path=/'); } catch (_) {}"
+                        "console.log('page from frame ' + p);</script>");
         if (req.compare(0, 10, "GET /same ") == 0)
             return html("<script>document.cookie = 'in=1; Path=/'; console.log('inside ' + document.cookie);</script>");
         if (req.compare(0, 10, "GET /page ") == 0)
@@ -1080,7 +1086,8 @@ void test_script_cookies_stay_home() {
                         "const w = new Worker('data:text/javascript,postMessage(typeof __brwsr_cookie_get)');"
                         "w.onmessage = e => console.log('worker ' + e.data);</script>"
                         "<iframe src='" + other_url + "/frame'></iframe><iframe id=s src='/same'></iframe>"
-                        "<script>Promise.all([...document.querySelectorAll('iframe')].map(f => new Promise(r => f.onload = r))).then(() => {"
+                        "<script>console.log('blank ' + document.getElementById('s').contentDocument.cookie);"
+                        "Promise.all([...document.querySelectorAll('iframe')].map(f => new Promise(r => f.onload = r))).then(() => {"
                         "const f = document.getElementById('s').contentDocument; f.cookie = 'same=1; Path=/';"
                         "console.log('same ' + f.cookie); console.log('finished'); });</script>");
         return html("", has(req, "Host: localhost") ? "Set-Cookie: secret=42; Path=/\r\n"
@@ -1092,12 +1099,12 @@ void test_script_cookies_stay_home() {
     if (!b.js_engine().available()) return;
     CHECK(b.navigate(other_url + "/first") && b.navigate(page_url + "/first") && b.navigate(page_url + "/page"));
     const std::string got = console_until(b, "\nfinished\n");
-    CHECK(line_in(got, "page own=1; js=1") && line_in(got, "inside own=1; js=1; in=1") && line_in(got, "same own=1; js=1; in=1; same=1"));
+    CHECK(line_in(got, "page own=1; js=1") && line_in(got, "blank own=1; js=1") && line_in(got, "inside own=1; js=1; in=1") && line_in(got, "same own=1; js=1; in=1; same=1"));
     CHECK(line_in(got, "other ") && !has(got, "direct secret") && line_in(got, "names undefined undefined") && line_in(got, "worker undefined"));
-    CHECK(line_in(got, "frame ")); // refused in frames of other sites until a request knows its document
+    CHECK(line_in(got, "frame secret=42") && line_in(got, "page from frame "));
     CHECK(b.navigate(other_url + "/last") && b.navigate(page_url + "/last"));
     const auto last = srv.requests("GET /last ");
-    CHECK(last.size() == 2 && !has(last[0], "evil") && !has(last[0], "fr=1") && has(last[1], "js=1") && has(last[1], "same=1"));
+    CHECK(last.size() == 2 && !has(last[0], "evil") && has(last[0], "fr=1") && !has(last[1], "evil") && has(last[1], "js=1") && has(last[1], "same=1"));
 }
 
 // The text of a style sheet belongs to its origin: others can apply it, but read it only with a CORS grant
@@ -1250,6 +1257,127 @@ setTimeout(() => parent.postMessage('swap', '*'), 200); setTimeout(() => get('/f
     CHECK(frame.requests("GET /leak-").empty() && frame.requests("GET /got-granted ").size() == 1);
 }
 
+// A frame reaches the documents of its own origin, never those of the page, also if it holds the frame element
+void test_frame_access_by_caller() {
+    std::string page_url, other_url;
+    TestServer srv([&](const std::string& req) {
+        if (req.compare(0, 11, "GET /inner ") == 0)
+            return html("<p id=t>inner</p><script>console.log('inner sees ' + !!parent.document.getElementById('own').contentDocument)</script>");
+        if (req.compare(0, 11, "GET /frame ") == 0)
+            return html("<script>const mine = document.body.appendChild(document.createElement('iframe'));"
+                        "mine.contentDocument.write('<b>x</b>'); console.log('own child ' + !!mine.contentDocument.querySelector('b'));"
+                        "window.probe = (el, doc) => { let r = []; try { r.push(!!el.contentDocument); } catch (_) { r.push(false); }"
+                        "try { r.push(!!el.contentWindow.document); } catch (_) { r.push(false); }"
+                        "try { __brwsr_iframe_write(doc, '<p id=t>changed</p>'); } catch (_) {} console.log('probe ' + r); };"
+                        "addEventListener('message', () => { console.log('reached ' + !!Array.shared); probe(...Array.shared); });</script>");
+        return html("<iframe id=own src='/inner'></iframe><iframe id=x src='" + other_url + "/frame'></iframe><script>"
+                    "const own = document.getElementById('own'), x = document.getElementById('x');"
+                    "Promise.all([own, x].map(f => new Promise(r => f.onload = r))).then(() => { console.log('page sees ' + !!own.contentDocument + ' ' + !!x.contentDocument);"
+                    "const d = own.contentDocument; Array.shared = [own, d]; x.contentWindow.postMessage('go', '*');"
+                    "let forged = ''; try { forged = String(__brwsr_iframe_window(x, '" + page_url + "/').document); } catch (_) {}"
+                    "console.log('forged ' + (forged === '' || forged === 'undefined'));"
+                    "setTimeout(() => { console.log('text ' + d.getElementById('t').textContent); console.log('finished'); }, 300); });</script>");
+    });
+    page_url = srv.url("");
+    other_url = srv.url("", "localhost");
+    Browser b(800, 600, true);
+    if (!b.js_engine().available()) return;
+    CHECK(b.navigate(page_url + "/page"));
+    const std::string got = console_until(b, "\nfinished\n");
+    CHECK(line_in(got, "inner sees true") && line_in(got, "own child true") && line_in(got, "page sees true false"));
+    CHECK(line_in(got, "reached true") && line_in(got, "probe false,false") && line_in(got, "forged true") && line_in(got, "text inner"));
+}
+
+// A frame that a frame creates has the origin of that frame: never less apart from the page, never closer to it
+void test_nested_frames() {
+    std::string page_url, frame_url;
+    const std::string body = "<button id=pagemark></button>";
+    auto fill = [&](std::string t) {
+        for (const auto& [k, v] : {std::pair<std::string, std::string>{"PAGE", page_url}, {"FRAME", frame_url}})
+            for (size_t p; (p = t.find(k)) != std::string::npos;) t.replace(p, k.size(), v);
+        return t;
+    };
+    // The same script in both frames, NAME tells them apart
+    const std::string nest = R"JS(<script>
+const n = document.body.appendChild(document.createElement('iframe'));
+n.contentDocument.write(`<script>
+const see = f => { try { return f() || 'nothing'; } catch (_) { return 'nothing'; } };
+console.log('NAME cookie ' + see(() => document.cookie));
+console.log('NAME parent ' + see(() => !!parent.document.getElementById('pagemark') || !!top.document.getElementById('pagemark')));
+fetch('PAGE/NAME-page').then(r => r.text()).then(t => console.log('NAME read ' + t), () => console.log('NAME refused'));
+fetch('FRAME/NAME-frame').then(r => r.text()).then(t => console.log('NAME got ' + t), () => console.log('NAME denied'));
+setTimeout(() => fetch("PAGE/NAME-late").catch(() => {}).then(() => console.log('NAME done')), 20);
+<\/script>`);
+</script><iframe src="PAGE/deep"></iframe><iframe src="FRAME/deep"></iframe>)JS";
+    auto named = [&](const std::string& name) {
+        std::string t = fill(nest);
+        for (size_t p; (p = t.find("NAME")) != std::string::npos;) t.replace(p, 4, name);
+        return html(t);
+    };
+    TestServer srv([&](const std::string& req) {
+        if (req.compare(0, 10, "GET /page ") == 0)
+            return html(body + fill("<iframe src='PAGE/same'></iframe><iframe src='FRAME/cross'></iframe>"));
+        if (req.compare(0, 10, "GET /same ") == 0) return named("same");
+        if (req.compare(0, 11, "GET /cross ") == 0) return named("cross");
+        if (req.compare(0, 11, "GET /first ") == 0)
+            return html("", has(req, "Host: localhost") ? "Set-Cookie: fr=1; Path=/\r\n"
+                                                        : "Set-Cookie: st=1; Path=/; SameSite=Strict\r\nSet-Cookie: lx=1; Path=/\r\n");
+        return http_ok("private");
+    });
+    page_url = srv.url("");
+    frame_url = srv.url("", "localhost");
+    Browser b(800, 600, true);
+    if (!b.js_engine().available()) return;
+    CHECK(b.navigate(frame_url + "/first") && b.navigate(page_url + "/first") && b.navigate(page_url + "/page"));
+    std::string got = console_until(b, "\nsame done\n");
+    if (!has(got, "\ncross done\n")) got = console_until(b, "\ncross done\n");
+    // In a frame of the page's own site: like the page
+    for (const char* line : {"same cookie st=1; lx=1", "same parent true", "same read private", "same denied"}) CHECK(line_in(got, line));
+    // In a frame of the other site: like that frame, and nothing of the page
+    for (const char* line : {"cross parent nothing", "cross refused", "cross got private"}) CHECK(line_in(got, line));
+    CHECK(!has(got, "cross cookie st") && !has(got, "cross cookie lx"));
+    const auto about = [&](const std::string& path) {
+        const auto all = srv.requests("GET " + path + " ");
+        const std::string q = all.empty() ? std::string("not requested") : all.back();
+        return header_of(q, "Origin") + " " + header_of(q, "Sec-Fetch-Site") + " " + header_of(q, "Cookie");
+    };
+    for (const char* path : {"/same-page", "/same-late"}) CHECK(about(path) == "(none) same-origin st=1; lx=1");
+    CHECK(about("/same-frame") == page_url + " cross-site (none)");
+    for (const char* path : {"/cross-page", "/cross-late"}) CHECK(about(path) == frame_url + " cross-site (none)");
+    CHECK(about("/cross-frame") == "(none) same-origin (none)");
+    // Frames in the markup of a frame are not loaded yet; once they are, their requests belong in this test
+    CHECK(srv.requests("GET /deep ").empty());
+}
+
+// The document that is still loaded counts, not the attributes that the page changes around it
+void test_frame_keeps_origin() {
+    std::string other_url;
+    TestServer srv([&](const std::string& req) {
+        if (req.compare(0, 11, "GET /frame ") == 0) return html("secret");
+        if (req.compare(0, 9, "GET /own ") == 0)
+            return html("own<script>const n = document.body.appendChild(document.createElement('iframe'));"
+                        "const at = f => { try { return !!f(); } catch (_) { return false; } };"
+                        "console.log('sees page ' + [at(() => parent.document.body), at(() => top.document.body), at(() => document.cookie),"
+                        "at(() => Array.pageFrame.contentDocument.body)]);</script>");
+        return html("<iframe id=a src='" + other_url + "/frame'></iframe><iframe id=b src='/own' sandbox='allow-scripts'></iframe>"
+                    "<iframe id=c src='/own'></iframe><script>"
+                    "const [a, b, c] = ['a', 'b', 'c'].map(i => document.getElementById(i)), loaded = f => new Promise(r => f.onload = r);"
+                    "Array.pageFrame = document.body.appendChild(document.createElement('iframe')); document.cookie = 'k=v';"
+                    "const see = f => { try { return f.contentDocument.body.textContent.trim().slice(0, 6); } catch (_) { return 'refused'; } };"
+                    "Promise.all([a, b, c].map(loaded)).then(async () => {"
+                    "const next = loaded(a), got = [see(a), see(b)]; b.removeAttribute('sandbox'); got.push(see(b));"
+                    "a.removeAttribute('src'); got.push(see(a)); a.srcdoc = 'mine'; got.push(see(a)); a.removeAttribute('srcdoc'); a.src = '/own'; got.push(see(a));"
+                    "console.log('foreign ' + got); console.log('own ' + see(c).startsWith('own')); await next; console.log('after ' + see(a).startsWith('own'));"
+                    "console.log('finished'); });</script>");
+    });
+    other_url = srv.url("", "localhost");
+    Browser b(800, 600, true);
+    if (!b.js_engine().available()) return;
+    CHECK(b.navigate(srv.url("/page")));
+    const std::string got = console_until(b, "\nfinished\n");
+    for (const char* line : {"foreign refused,refused,refused,refused,refused,refused", "own true", "after true", "sees page false,false,false,false", "sees page true,true,true,true", "finished"}) CHECK(line_in(got, line));
+}
+
 volatile std::sig_atomic_t g_sigpipes = 0;
 
 void test_no_sigpipe() {
@@ -1287,6 +1415,9 @@ void run_net_tests() {
     test_script_cookies_stay_home();
     test_style_text_needs_cors();
     test_frame_origin();
+    test_frame_access_by_caller();
+    test_nested_frames();
+    test_frame_keeps_origin();
     std::printf("net tests: %d passed, %d failed\n", g_net_pass, g_net_fail);
     std::fflush(stdout);
 }

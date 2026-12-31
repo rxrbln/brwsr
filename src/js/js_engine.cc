@@ -219,6 +219,7 @@ struct DomBridge {
     JsEngine::ClipboardReadHandler*    clipboard_read_handler = nullptr;
     JsEngine::ClipboardWriteHandler*   clipboard_write_handler = nullptr;
     JsEngine::FullscreenHandler*       fullscreen_handler = nullptr;
+    JsEngine::DocumentUrlHandler*      document_url = nullptr;
     JsEngine::CookieGetterHandler*     cookie_getter = nullptr;
     JsEngine::CookieSetterHandler*     cookie_setter = nullptr;
     std::string                        clipboard_fallback;
@@ -516,12 +517,6 @@ static bool same_origin(std::string_view a, std::string_view b) {
     return eff_port(ua) == eff_port(ub);
 }
 
-// Scripts choose the URL they pass to the cookie functions: only the origin of the page counts
-static bool is_page_origin(const DomBridge* b, std::string_view url) {
-    const Url page = Url::parse(b->url), target = Url::parse(url);
-    return page.valid && target.valid && (target.scheme == "http" || target.scheme == "https") && target.origin() == page.origin();
-}
-
 static bool iframe_sandbox_allows_same_origin(const Node* iframe) {
     if (!iframe || !iframe->has_attr_lower("sandbox")) return true;
     auto tokens = split_ws(iframe->attr_lower("sandbox"));
@@ -548,10 +543,29 @@ static std::string iframe_effective_url(const DomBridge* b, const Node* iframe, 
     return "about:blank";
 }
 
+static uint32_t blank_document_owner(const DomBridge* b, const Node* iframe);
+static std::string document_url(const DomBridge* b, uint32_t id);
+uint32_t responsible_document_id(const DomBridge* b, uint32_t id);
+
+// Whether the document of a frame has the origin of the page
 static bool is_iframe_same_origin(const DomBridge* b, const Node* iframe, std::string_view url_override = {}) {
     if (!b || !iframe) return false;
+    // A loaded document keeps its origin, whatever the attributes of the element say by now
+    if (const Document* doc = iframe->iframe_doc.get(); doc && doc->root && b->document_url && *b->document_url) {
+        const uint32_t id = responsible_document_id(b, doc->root->id);
+        if (id == 0) return true;
+        const std::string url = (*b->document_url)(id);
+        if (url == "null") return false;
+        if (!url.empty()) return url == b->url || same_origin(b->url, url);
+    }
     if (!iframe_sandbox_allows_same_origin(iframe)) return false;
     std::string eff = iframe_effective_url(b, iframe, url_override);
+    if (is_inherits_origin_url(eff)) {
+        const uint32_t owner = blank_document_owner(b, iframe);
+        if (owner == 0) return true;
+        eff = document_url(b, owner);
+        if (eff.empty()) return false;
+    }
     return same_origin(b->url, eff);
 }
 
@@ -2956,6 +2970,56 @@ uint32_t context_document_id(const JSRuntime* rt, const DomBridge* b) {
     return responsible_document_id(b, static_cast<uint32_t>(toNumber(rt->alsContext)));
 }
 
+// The document that contains an iframe element, or the one that runs while the element is in no document
+uint32_t embedding_document_id(const DomBridge* b, const Node* iframe) {
+    const Node* top = iframe;
+    while (const Node* up = top->parent ? top->parent : top->shadow_host) top = up;
+    if (b->doc && top == b->doc->root.get()) return 0;
+    if (b->iframe_root_to_el.count(top->id)) return responsible_document_id(b, top->id);
+    return context_document_id(b->rt, b);
+}
+
+// The document whose origin a frame without a URL of its own has
+static uint32_t blank_document_owner(const DomBridge* b, const Node* iframe) {
+    const Document* doc = iframe->iframe_doc.get();
+    if (doc && doc->root && b->blank_doc_creator.count(doc->root->id)) return responsible_document_id(b, doc->root->id);
+    return embedding_document_id(b, iframe);
+}
+
+// Empty for sandboxed and unknown documents: they share their origin with nobody
+static std::string document_url(const DomBridge* b, uint32_t id) {
+    if (id == 0) return b->url;
+    std::string url = b->document_url && *b->document_url ? (*b->document_url)(id) : std::string();
+    return url == "null" ? std::string() : url;
+}
+
+// Whether the script that runs may touch the document in `iframe`
+bool caller_can_access_frame(const JSRuntime* rt, const DomBridge* b, const Node* iframe) {
+    const uint32_t caller = context_document_id(rt, b);
+    if (!iframe) return false;
+    const Document* doc = iframe->iframe_doc.get();
+    uint32_t target = ~0u;
+    if (doc && doc->root) target = responsible_document_id(b, doc->root->id);
+    else if (iframe_sandbox_allows_same_origin(iframe) && is_inherits_origin_url(iframe_effective_url(b, iframe)))
+        target = embedding_document_id(b, iframe); // its blank document will belong to it
+    if (caller == 0) return is_iframe_same_origin(b, iframe);
+    if (caller == target && caller != ~0u) return true;
+    const std::string url = document_url(b, caller);
+    if (url.empty()) return false;
+    if (same_origin(b->url, url)) return is_iframe_same_origin(b, iframe);
+    const std::string other = document_url(b, target);
+    return !other.empty() && same_origin(url, other);
+}
+
+// Scripts choose the URL they pass to the cookie functions: only the origin of the document that runs counts
+Url cookie_url(const JSRuntime* rt, const DomBridge* b, std::string_view wanted) {
+    const Url client = Url::parse(document_url(b, context_document_id(rt, b)));
+    if (!client.valid || (client.scheme != "http" && client.scheme != "https")) return {};
+    const Url url = Url::parse(wanted);
+    if (!url.valid || (url.scheme != "http" && url.scheme != "https")) return client;
+    return url.origin() == client.origin() ? url : Url{};
+}
+
 bool dispatch_event_internal_impl(DomBridge* b, uint32_t start_nid, JSVal ev_val, bool bubbles) {
     if (!b || !b->rt || b->detached || !isTag(ev_val, TAG_OBJ)) return false;
     DispatchDepthGuard guard(b->dispatch_depth);
@@ -4280,7 +4344,11 @@ constexpr const char* kWebApiPrelude = R"JS(
     set credentialless(v) { if (v) this.setAttribute('credentialless', ''); else this.removeAttribute('credentialless'); }
     get allow() { return this.getAttribute('allow') || ''; }
     set allow(v) { this.setAttribute('allow', String(v || '')); }
-    get contentDocument() { return (typeof _H.__brwsr_iframe_doc === 'function') ? _H.__brwsr_iframe_doc(this) : null; }
+    get contentDocument() {
+      const d = (typeof _H.__brwsr_iframe_doc === 'function') ? _H.__brwsr_iframe_doc(this) : null;
+      if (d && !d.defaultView) _H.__brwsr_iframe_window(this); // completes a new blank document
+      return d;
+    }
     get contentWindow() {
       if (typeof _H.__brwsr_iframe_window === 'function') return _H.__brwsr_iframe_window(this);
       const d = this.contentDocument;
@@ -8401,12 +8469,12 @@ R"JS(
   if (typeof _H.__brwsr_register_iframe_factory === 'function') {
     _H.__brwsr_register_iframe_factory(_getOrCreateIframeWin);
   }
-  _H.__brwsr_iframe_window = function(iframe, urlOverride) {
+  _H.__brwsr_iframe_window = function(iframe) {
     if (!iframe) return null;
     if (typeof _H.__brwsr_iframe_is_same_origin === 'function' && !_H.__brwsr_iframe_is_same_origin(iframe)) {
       return _getOrCreateXoIframeWin(iframe);
     }
-    return _getOrCreateIframeWin(iframe, urlOverride, null, false);
+    return _getOrCreateIframeWin(iframe, null, null, !_H.__brwsr_iframe_is_same_origin(iframe, true));
   };
   if (_coarse) {
     G.ontouchstart = null;
@@ -17380,7 +17448,7 @@ static JSVal get_or_create_iframe_doc_obj(DomBridge* br, JSRuntime* r, Node* n) 
         if (blank && blank->root) {
             blank->join_page(*br->doc);
             // A sandboxed frame stays unknown to the browser, which gives it an opaque origin
-            if (iframe_sandbox_allows_same_origin(n)) br->blank_doc_creator[blank->root->id] = context_document_id(r, br);
+            if (iframe_sandbox_allows_same_origin(n)) br->blank_doc_creator[blank->root->id] = embedding_document_id(br, n);
             n->iframe_doc = std::shared_ptr<Document>(std::move(blank));
         }
     }
@@ -17912,14 +17980,16 @@ void init_dom_bindings(DomBridge* b) {
         if (!br || argc < 1) return JS_FALSE;
         Node* n = unwrap_node(r, a[0]);
         if (!n) return JS_FALSE;
-        return is_iframe_same_origin(br, n) ? JS_TRUE : JS_FALSE;
+        const bool with_page = argc >= 2 && isTruthy(a[1]); // the frame and the page, whoever asks
+        return (with_page ? is_iframe_same_origin(br, n) : caller_can_access_frame(r, br, n)) ? JS_TRUE : JS_FALSE;
     }, "__brwsr_iframe_is_same_origin"));
 
     set_hook(b, rt, "__brwsr_cookie_get", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
         auto* br = get_bridge(r);
         if (!br || !br->cookie_getter || !(*br->cookie_getter)) return JS_UNDEF;
         std::string target_url = (argc > 0 && isTag(a[0], TAG_STR)) ? r->toString(a[0]) : br->url;
-        return fromPtr(TAG_STR, r->newString(is_page_origin(br, target_url) ? (*br->cookie_getter)(target_url) : std::string()));
+        const Url u = cookie_url(r, br, target_url);
+        return fromPtr(TAG_STR, r->newString(u.valid ? (*br->cookie_getter)(u.str()) : std::string()));
     }, "__brwsr_cookie_get"));
 
     set_hook(b, rt, "__brwsr_cookie_set", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
@@ -17927,7 +17997,7 @@ void init_dom_bindings(DomBridge* b) {
         if (!br || !br->cookie_setter || !(*br->cookie_setter) || argc < 1) return JS_FALSE;
         std::string cookie_str = r->toString(a[0]);
         std::string target_url = (argc > 1 && isTag(a[1], TAG_STR)) ? r->toString(a[1]) : br->url;
-        if (is_page_origin(br, target_url)) (*br->cookie_setter)(target_url, cookie_str);
+        if (const Url u = cookie_url(r, br, target_url); u.valid) (*br->cookie_setter)(u.str(), cookie_str);
         return JS_TRUE;
     }, "__brwsr_cookie_set"));
 
@@ -20255,7 +20325,7 @@ void init_dom_bindings(DomBridge* b) {
         Node* n = unwrap_node(r, a[0]);
         if (!n) return JS_NULL;
         // Same-Origin Policy (HTML5 §7.2.3): block cross-origin contentDocument access
-        if (!is_iframe_same_origin(br, n)) return JS_NULL;
+        if (!caller_can_access_frame(r, br, n)) return JS_NULL;
         return get_or_create_iframe_doc_obj(br, r, n);
     }, "__brwsr_iframe_doc"));
 
@@ -20267,6 +20337,7 @@ void init_dom_bindings(DomBridge* b) {
         auto it = br->iframe_root_to_el.find(root->id);
         if (it == br->iframe_root_to_el.end() || !it->second || !it->second->iframe_doc) return JS_UNDEF;
         Node* iframe_el = it->second;
+        if (!caller_can_access_frame(r, br, iframe_el)) return JS_UNDEF;
         Document* sdoc = iframe_el->iframe_doc.get();
         std::string html = r->toString(a[1]);
         auto parsed = parse_html(html);
@@ -20298,7 +20369,7 @@ void init_dom_bindings(DomBridge* b) {
         JSVal iframe_val = wrap_node(br, iframe_el);
         JSVal url_val = fromPtr(TAG_STR, r->newString(base_url));
         JSVal doc_val = get_or_create_iframe_doc_obj(br, r, iframe_el);
-        const bool xo = !is_iframe_same_origin(br, iframe_el, base_url);
+        const bool xo = !is_iframe_same_origin(br, iframe_el);
         JSVal iwin = JS_UNDEF;
         if (isTag(br->iframe_win_factory, TAG_FUNC)) {
             JSVal gargs[4] = { iframe_val, url_val, doc_val, xo ? JS_TRUE : JS_FALSE };
@@ -21688,6 +21759,7 @@ struct JsEngine::Impl {
     JsEngine::ClipboardReadHandler    clipboard_read_handler;
     JsEngine::ClipboardWriteHandler   clipboard_write_handler;
     JsEngine::FullscreenHandler       fullscreen_handler;
+    JsEngine::DocumentUrlHandler      document_url;
     JsEngine::CookieGetterHandler     cookie_getter;
     JsEngine::CookieSetterHandler     cookie_setter;
 
@@ -22019,6 +22091,11 @@ void JsEngine::set_fullscreen_handler(FullscreenHandler fn) {
     if (_impl->active) _impl->active->bridge.fullscreen_handler = &_impl->fullscreen_handler;
 }
 
+void JsEngine::set_document_url_handler(DocumentUrlHandler h) {
+    _impl->document_url = std::move(h);
+    if (_impl->active) _impl->active->bridge.document_url = &_impl->document_url;
+}
+
 void JsEngine::set_cookie_handlers(CookieGetterHandler getter, CookieSetterHandler setter) {
     _impl->cookie_getter = std::move(getter);
     _impl->cookie_setter = std::move(setter);
@@ -22109,6 +22186,7 @@ void JsEngine::attach(Document* doc, const std::string& url, int vw, int vh,
     st->bridge.clipboard_read_handler = &_impl->clipboard_read_handler;
     st->bridge.clipboard_write_handler = &_impl->clipboard_write_handler;
     st->bridge.fullscreen_handler = &_impl->fullscreen_handler;
+    st->bridge.document_url = &_impl->document_url;
     st->bridge.cookie_getter = &_impl->cookie_getter;
     st->bridge.cookie_setter = &_impl->cookie_setter;
     st->rt->hostMarkRoots = mark_dom_bridge_roots;
@@ -23417,6 +23495,7 @@ void JsEngine::set_image_loader_handler(ImageLoaderHandler) {}
 void JsEngine::set_clipboard_read_handler(ClipboardReadHandler) {}
 void JsEngine::set_clipboard_write_handler(ClipboardWriteHandler) {}
 void JsEngine::set_fullscreen_handler(FullscreenHandler) {}
+void JsEngine::set_document_url_handler(DocumentUrlHandler) {}
 void JsEngine::set_cookie_handlers(CookieGetterHandler, CookieSetterHandler) {}
 void JsEngine::notify_layout_and_scroll(float, float, float, float) {}
 void JsEngine::attach(Document*, const std::string&, int, int, float, bool, std::shared_ptr<FontEngine>) {}

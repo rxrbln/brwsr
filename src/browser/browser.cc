@@ -1071,6 +1071,10 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
         for (const auto& kv : res.headers) out_res.headers.emplace_back(kv.first, kv.second);
         return true;
     });
+    _js.set_document_url_handler([this](uint32_t id) {
+        const Url& u = client_url(id);
+        return u.valid ? u.str() : std::string(_frame_urls.count(id) ? "null" : "");
+    });
     _js.set_cookie_handlers(
         [this](const std::string& url_str) -> std::string {
             Url u = url_str.empty() ? _current_url : Url::parse(url_str);

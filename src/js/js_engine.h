@@ -115,6 +115,9 @@ public:
     void set_clipboard_read_handler(ClipboardReadHandler fn);
     void set_clipboard_write_handler(ClipboardWriteHandler fn);
     void set_fullscreen_handler(FullscreenHandler fn);
+    // URL of the document with this active_document_id(); "null" = opaque origin, empty = not loaded by the browser
+    using DocumentUrlHandler = std::function<std::string(uint32_t document_id)>;
+    void set_document_url_handler(DocumentUrlHandler h);
     void set_cookie_handlers(CookieGetterHandler getter, CookieSetterHandler setter);
     void attach(Document* doc, const std::string& url, int viewport_w, int viewport_h,
                 float dpr = 1.0f, bool coarse_pointer = false,
