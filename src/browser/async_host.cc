@@ -172,6 +172,7 @@ WindowState AsyncBrowserHost::window_state(const Browser& browser, const WindowS
     st.find_query = browser.find_query();
     st.find_matches = browser.find_match_count();
     st.find_active = browser.find_active_index();
+    st.scroll_requests = browser.scroll_requests();
 
     std::vector<std::string> titles;
     titles.reserve(browser.tabs().size());
@@ -555,6 +556,12 @@ void AsyncBrowserHost::sync_snapshot_on_main() {
         _tile_scale = std::clamp(_zoom, 0.25f, 3.0f);
         _zoom_animating = false;
         _tiles.clear();
+    }
+    if (_active_snap->scroll_requests != _last_scroll_request) {
+        _last_scroll_request = _active_snap->scroll_requests;
+        _scroll_y = _target_scroll_y = _active_snap->view_scroll_y;
+        _vel_y = _overscroll_y = 0.0f;
+        _scroll_sync_pending = true;
     }
     if (!_url_focused && !_active_snap->url.empty()) {
         _url_input = _active_snap->url;

@@ -772,9 +772,23 @@ bool Browser::may_navigate_top(const Node* frame) const {
            (_user_activation && frame_allows(frame, "allow-top-navigation-by-user-activation"));
 }
 
-const Url& Browser::document_base(const Node& n) const {
+bool Browser::script_may_navigate_page() const {
+    const uint32_t id = _js.active_document_id();
+    if (id == 0) return true;
+    for (const auto& kv : _iframes) {
+        const Node* n = _doc->find_by_node_id(kv.first);
+        if (n && n->iframe_doc && n->iframe_doc->root && n->iframe_doc->root->id == id) return may_navigate_top(n);
+    }
+    return false;
+}
+
+Url Browser::document_base(const Node& n) const {
     const Document* doc = static_cast<const Document*>(n.owner_doc);
-    if (!doc || doc == _doc.get()) return base_url();
+    if (!doc || doc == _doc.get()) {
+        const Node* base = _doc ? _doc->base_element() : nullptr;
+        const Url u = base ? Url::resolve(_current_url, base->attr("href")) : Url{};
+        return u.valid ? u : _current_url;
+    }
     if (const Node* frame = containing_frame(doc))
         if (auto it = _iframes.find(frame->id); it != _iframes.end()) return it->second.base_url;
     return client_url(node_document_id(n));
@@ -824,6 +838,7 @@ void Browser::start_navigation(PendingNavigation nav, const Node& from, std::str
         to = may_navigate_top(containing_frame(static_cast<const Document*>(from.owner_doc))) ? Navigable::Page : Navigable::Blocked;
     if (to == Navigable::Blocked) return log_console("[security] Blocked navigation of a frame to " + nav.url.str());
     if (to == Navigable::Frame) return navigate_frame(*frame, nav, client);
+    if (to == Navigable::Page && nav.kind == PendingNavigation::Kind::Get && nav.fragment && same_document(nav.url)) return go_to_fragment(nav.url, false);
     nav.new_tab = to == Navigable::NewTab;
     _pending_nav = std::move(nav);
     set_pending_nav_client(client);
@@ -832,20 +847,21 @@ void Browser::start_navigation(PendingNavigation nav, const Node& from, std::str
 void Browser::navigate_frame(Node& frame, const PendingNavigation& nav, uint32_t client_document) {
     const Url& client = client_url(client_document);
     if (frame.owner_doc != _doc.get()) return log_console("[security] Blocked navigation of a nested frame to " + nav.url.str());
-    if (!is_url_allowed_from(client, nav.url) || !is_pna_allowed(_current_url, nav.url) || is_tracker_host(nav.url.host)) return;
-    if (_csp.active() && !_csp.allows("frame-src", nav.url.str(), _current_url.origin()))
-        return log_console("[security] Blocked iframe by CSP frame-src: " + nav.url.str());
-    if (auto it = _iframes.find(frame.id); it != _iframes.end() && frame.iframe_doc && nav.kind == PendingNavigation::Kind::Get &&
-                                           !nav.url.fragment.empty()) {
+    if (auto it = _iframes.find(frame.id); it != _iframes.end() && frame.iframe_doc && nav.kind == PendingNavigation::Kind::Get && nav.fragment) {
         Url here = nav.url;
         here.fragment = it->second.url.fragment;
         if (here.str() == it->second.url.str()) {
+            const std::string old = here.str();
             it->second.url.fragment = frame.iframe_doc->url_hash = nav.url.fragment;
+            it->second.scroll_to_fragment = true;
             frame.iframe_doc->mark_dirty();
-            _js.dispatch_iframe_window_event(&frame, "hashchange");
+            if (const std::string now = it->second.url.str(); now != old) _js.dispatch_iframe_window_event(&frame, "hashchange", old, now);
             return;
         }
     }
+    if (!is_url_allowed_from(client, nav.url) || !is_pna_allowed(_current_url, nav.url) || is_tracker_host(nav.url.host)) return;
+    if (_csp.active() && !_csp.allows("frame-src", nav.url.str(), _current_url.origin()))
+        return log_console("[security] Blocked iframe by CSP frame-src: " + nav.url.str());
     FrameNavigation fn;
     fn.req = page_request(nav.url, RequestDestination::Iframe, RequestMode::Navigate, client);
     if (nav.kind == PendingNavigation::Kind::PostForm) {
@@ -1092,6 +1108,7 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
     _doc = parse_html(html);
     if (!_doc) return false;
     _doc->url_hash = _current_url.fragment;
+    _scroll_to_fragment = !_doc->url_hash.empty();
     _doc->on_node_destroyed = [this](Node* n) {
         if (_destroying) return;
         if (_doc && _doc->focused_node == n) _doc->focused_node = nullptr;
@@ -1308,13 +1325,15 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
         // tearing down _js/_doc synchronously inside rivr would UAF the active JSRuntime.
         submit_form(form, submitter, false, true);
     });
+    _js.set_url_handler([this](std::string_view url, bool replace, bool fragment) {
+        const uint32_t id = _js.active_document_id();
+        // A frame may send the page to another place in it, but only the page's own site may rename it
+        const bool allowed = script_may_navigate_page() && (fragment || id == 0 || document_origin(client_url(id)) == document_origin(_current_url));
+        if (!allowed) return log_console("[security] Blocked change of the page's address by a frame");
+        document_url_changed(url, replace, fragment);
+    });
     _js.set_navigate_handler([this](std::string_view url, bool replace, bool reload_flag) {
-        if (const uint32_t id = _js.active_document_id(); id != 0) {
-            const Node* frame = nullptr;
-            for (const auto& kv : _iframes)
-                if (const Node* n = _doc->find_by_node_id(kv.first); n && n->iframe_doc && n->iframe_doc->root && n->iframe_doc->root->id == id) frame = n;
-            if (!frame || !may_navigate_top(frame)) return log_console("[security] Blocked navigation of the page by a frame");
-        }
+        if (!script_may_navigate_page()) return log_console("[security] Blocked navigation of the page by a frame");
         if (reload_flag) {
             _pending_nav = {};
             _pending_nav.kind = PendingNavigation::Kind::Reload;
@@ -1422,7 +1441,7 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
                 if (kv.second.doc_keepalive.get() == n->owner_doc && kv.second.layout) {
                     if (const LayoutBox* box = kv.second.layout->find_box(n)) {
                         x = box->border_box.x;
-                        y = box->border_box.y;
+                        y = box->border_box.y - kv.second.scroll_y;
                         w = box->border_box.w;
                         h = box->border_box.h;
                         return true;
@@ -3818,9 +3837,78 @@ void Browser::run_scripts(Node* root) {
     }
 }
 
+bool Browser::same_document(const Url& u) const {
+    Url a = _current_url, b = u;
+    a.fragment.clear();
+    b.fragment.clear();
+    return _doc && a.valid && b.valid && a.str() == b.str();
+}
+
+void Browser::go_to_fragment(const Url& u, bool replace) {
+    const Url to = u; // may be an entry of the history
+    if (_js.available()) { // sends hashchange
+        std::string quoted;
+        for (char c : to.str()) {
+            if (c == '\n' || c == '\r' || c == '\t') continue; // no part of a URL
+            if (c == '"' || c == '\\') quoted += '\\';
+            quoted += c;
+        }
+        _js.eval((replace ? "location.replace(\"" : "location.assign(\"") + quoted + "\")");
+        return;
+    }
+    _doc->url_hash = to.fragment;
+    _doc->mark_dirty();
+    document_url_changed(to.str(), replace, true);
+}
+
+void Browser::document_url_changed(std::string_view url, bool replace, bool fragment) {
+    Url u = Url::parse(url);
+    if (!u.valid || u.origin() != _current_url.origin()) return;
+    if (_history_idx < 0) {
+        _history.assign(1, _current_url);
+        _history_idx = 0;
+    }
+    if (!replace) {
+        _history.resize(static_cast<size_t>(++_history_idx));
+        _history.push_back(u);
+    } else {
+        _history[static_cast<size_t>(_history_idx)] = u;
+    }
+    _current_url = std::move(u);
+    _dirty_chrome = true;
+    if (fragment) _scroll_to_fragment = true;
+}
+
+bool Browser::find_fragment(const Document& doc, const LayoutBox& layout, float& y) {
+    const std::string name = Url::percent_decode(doc.url_hash);
+    const Node* n = doc.get_element_by_id(doc.url_hash);
+    if (!n) n = doc.get_element_by_id(name);
+    if (!n && !name.empty())
+        n = find_in_tree(doc.root.get(), false, [&](const Node* a) { return a->is_element() && a->tag == "a" && a->attr("name") == name; });
+    const bool top = !n && (name.empty() || ascii_ieq(name, "top"));
+    const LayoutBox* box = nullptr;
+    for (; n && !box; n = n->parent) box = layout.find_box(n); // inline ones: their block
+    if (box || top) y = box ? box->border_box.y : 0.0f;
+    return box || top;
+}
+
+void Browser::scroll_to_fragment() {
+    if (_initial_load_done) _scroll_to_fragment = false;
+    float y = 0.0f;
+    if (!_layout || !find_fragment(*_doc, *_layout, y)) return;
+    _scroll_to_fragment = false;
+    scroll_view_to(y);
+}
+
+void Browser::scroll_view_to(float y) {
+    set_scroll_y(std::max(0.0f, y));
+    ++_scroll_requests;
+}
+
 void Browser::go_back() {
     if (_history_idx > 0) {
         --_history_idx;
+        if (const Url& u = _history[static_cast<size_t>(_history_idx)]; same_document(u)) return go_to_fragment(u, true);
         navigate(_history[static_cast<size_t>(_history_idx)].str(), false);
     }
 }
@@ -3828,6 +3916,7 @@ void Browser::go_back() {
 void Browser::go_forward() {
     if (_history_idx + 1 < static_cast<int>(_history.size())) {
         ++_history_idx;
+        if (const Url& u = _history[static_cast<size_t>(_history_idx)]; same_document(u)) return go_to_fragment(u, true);
         navigate(_history[static_cast<size_t>(_history_idx)].str(), false);
     }
 }
@@ -4606,6 +4695,10 @@ void Browser::update() {
         load_iframes();
     }
     render_dirty_iframes();
+    for (const NodeRef& n : std::exchange(_scrolled_frames, {})) {
+        if (!n || !_doc) continue;
+        if (auto it = _iframes.find(n->id); it != _iframes.end()) _js.scroll_iframe_window(n, it->second.scroll_y);
+    }
 
     if (_doc->needs_style_recompute()) {
         recompute_styles();
@@ -4646,6 +4739,7 @@ void Browser::update() {
                                      static_cast<float>(_w) / std::max(0.1f, _zoom),
                                      std::max(1.0f, static_cast<float>(_h) - chrome_height()) / std::max(0.1f, _zoom));
     }
+    if (_scroll_to_fragment) scroll_to_fragment();
     if (_doc->dirty_paint) {
         // Build viewport-independent DisplayList directly into a fresh shared_ptr
         // so page_display_list_snapshot() is truly zero-copy with no concurrent mutation!
@@ -5444,6 +5538,7 @@ void Browser::load_iframes(bool allow_remote) {
 
         IframeState st;
         st.loaded_key = std::move(item.key);
+        st.scroll_to_fragment = !sdoc->url_hash.empty();
         st.loaded_nav_gen = item.nav_gen;
         sdoc->sandbox = item.sandbox;
         st.url = item.sub_url;
@@ -5564,10 +5659,18 @@ void Browser::render_dirty_iframes() {
                 sdoc->dirty_layout = false;
                 report_truncated_layout(it->second.layout.get());
             }
+            const LayoutBox& root = *it->second.layout;
+            float to = it->second.scroll_y;
+            if (it->second.scroll_to_fragment && find_fragment(*sdoc, root, to)) it->second.scroll_to_fragment = false;
+            to = std::clamp(to, 0.0f, std::max(0.0f, std::max(root.border_box.h, root.scroll_h) - static_cast<float>(ih)));
+            if (to != it->second.scroll_y) {
+                it->second.scroll_y = to;
+                _scrolled_frames.emplace_back(n);
+            }
             DisplayList sdl;
             build_display_list(it->second.layout.get(), sdl, /*transparent_canvas=*/true);
             it->second.sw.resize(iw, ih);
-            it->second.sw.render(sdl, _fonts);
+            it->second.sw.render(sdl, _fonts, to);
             auto img = std::make_shared<Image>();
             img->width = iw;
             img->height = ih;
@@ -6385,9 +6488,9 @@ DomPointerEvent Browser::make_pointer_event(const Node* target, float sx, float 
     DomPointerEvent pe;
     pe.client_x = (sx - _overscroll_x) / std::max(0.1f, _zoom);
     pe.client_y = (sy - chrome_height() - _overscroll_y) / std::max(0.1f, _zoom);
-    if (frame_of(target, nullptr, &dx, &dy)) {
+    if (const IframeState* fr = frame_of(target, nullptr, &dx, &dy)) {
         pe.client_x = dx;
-        pe.client_y = dy;
+        pe.client_y = dy - fr->scroll_y;
     }
     pe.page_x = dx;
     pe.page_y = dy;
@@ -7068,7 +7171,7 @@ const Browser::IframeState* Browser::frame_of(const Node* n, Node** element, flo
             const LayoutBox* fb = _layout ? _layout->find_box(el) : nullptr;
             if (!fb) return nullptr;
             *x -= fb->content_box.x;
-            *y -= fb->content_box.y;
+            *y -= fb->content_box.y - st.scroll_y;
         }
         return &st;
     }
@@ -7105,10 +7208,10 @@ Node* Browser::hit_test_page(float dx, float dy) {
     // The frame's layout holds raw node pointers, too: bring it up to date first
     Node* root = hit->iframe_doc->root.get();
     flush_iframe_layout_if_dirty(root);
+    const LayoutBox* box = _layout->find_box(hit);
+    if (!box || !box->content_box.contains(dx, dy)) return hit;
     const IframeState* fr = frame_of(root, nullptr, &dx, &dy);
     if (!fr || !fr->layout || root->owner_doc->dirty_layout) return hit;
-    const Rect cb = _layout->find_box(hit)->content_box;
-    if (dx < 0.0f || dy < 0.0f || dx > cb.w || dy > cb.h) return hit;
     const Node* inner = fr->layout->hit_test(dx, dy);
     return inner && inner->connected ? const_cast<Node*>(inner) : hit;
 }
@@ -7279,6 +7382,7 @@ void Browser::activate_element(NodeRef hit, const InputEvent& ev, float dx, floa
                 PendingNavigation nav;
                 nav.kind = PendingNavigation::Kind::Get;
                 nav.url = std::move(next);
+                nav.fragment = raw_href.find('#') != std::string_view::npos;
                 start_navigation(std::move(nav), *cur, navigation_target(*cur));
             }
             return;
@@ -7337,9 +7441,9 @@ void Browser::cycle_focus(bool backwards) {
         if (const LayoutBox* box = _layout->find_box(chosen)) {
             const float vis_h = std::max(1.0f, (static_cast<float>(_h) - chrome_height()) / std::max(0.1f, _zoom));
             if (box->border_box.y < _scroll_y) {
-                set_scroll_y(std::max(0.0f, box->border_box.y - 24.0f));
+                scroll_view_to(box->border_box.y - 24.0f);
             } else if (box->border_box.y + box->border_box.h > _scroll_y + vis_h) {
-                set_scroll_y(std::max(0.0f, box->border_box.y + box->border_box.h - vis_h + 24.0f));
+                scroll_view_to(box->border_box.y + box->border_box.h - vis_h + 24.0f);
             }
         }
     }
@@ -8475,8 +8579,7 @@ void Browser::update_find_matches(bool scroll_to_first) {
         }
         if (scroll_to_first) {
             const float vis_h = std::max(1.0f, (static_cast<float>(_h) - chrome_height()) / std::max(0.1f, _zoom));
-            float ty = std::max(0.0f, _find_matches[static_cast<size_t>(_find_active)].rect.y - vis_h * 0.35f);
-            set_scroll_y(ty);
+            scroll_view_to(_find_matches[static_cast<size_t>(_find_active)].rect.y - vis_h * 0.35f);
         }
     }
     if (_doc) _doc->dirty_paint = true;
@@ -8494,8 +8597,7 @@ void Browser::find_next(bool backwards) {
         _find_active = (_find_active + (backwards ? (n - 1) : 1)) % n;
     }
     const float vis_h = std::max(1.0f, (static_cast<float>(_h) - chrome_height()) / std::max(0.1f, _zoom));
-    float ty = std::max(0.0f, _find_matches[static_cast<size_t>(_find_active)].rect.y - vis_h * 0.35f);
-    set_scroll_y(ty);
+    scroll_view_to(_find_matches[static_cast<size_t>(_find_active)].rect.y - vis_h * 0.35f);
     if (_doc) _doc->dirty_paint = true;
     _dirty_chrome = true;
     _dirty_present = true;

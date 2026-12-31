@@ -25,7 +25,7 @@ struct LayerBitmap {
 class SoftwareRenderer {
 public:
     void resize(int width, int height);
-    void render(const DisplayList& dl, FontEngine& fonts);
+    void render(const DisplayList& dl, FontEngine& fonts, float scroll_y = 0.0f);
     void render_tiled(TileCache& cache, const DisplayList& dl, FontEngine& fonts,
                       float scroll_y, float chrome_y, int scroll_dir = 1);
     void render_tiled(TileCache& cache, const DisplayList& dl, FontEngine& fonts,

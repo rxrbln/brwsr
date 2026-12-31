@@ -289,6 +289,8 @@ public:
     Node* focused_node() const { return _doc ? _doc->focused_node : nullptr; }
     Node* open_select_node() const { return _open_select; }
     const Url& current_url() const { return _current_url; }
+    // Counts scrolls of the view that the page or a command asked for
+    uint64_t scroll_requests() const { return _scroll_requests; }
     const Url& base_url() const { return _base_url.valid ? _base_url : _current_url; }
     JsEngine& js_engine() { return _js; }
     BrowserMediaSession& media_session() { return _media_session; }
@@ -346,6 +348,17 @@ private:
     void paint_devtools_drawer(std::vector<DrawCmd>& dst) const;
     void paint_status_banner(std::vector<DrawCmd>& dst) const;
     void paint_autocomplete_popup(std::vector<DrawCmd>& dst) const;
+    // Differs from the page's address in the fragment at most
+    bool same_document(const Url& u) const;
+    void go_to_fragment(const Url& u, bool replace);
+    void document_url_changed(std::string_view url, bool replace, bool fragment);
+    void scroll_to_fragment();
+    // Where url_hash of the document points to; false if there is no such place
+    static bool find_fragment(const Document& doc, const LayoutBox& layout, float& y);
+    void scroll_view_to(float y);
+    bool _scroll_to_fragment = false; // at the next layout
+    std::vector<NodeRef> _scrolled_frames; // their windows do not know yet
+    uint64_t _scroll_requests = 0;
     void save_active_tab_state();
     void sync_active_tab_meta();
     void update_find_matches(bool scroll_to_first);
@@ -450,6 +463,8 @@ private:
         std::vector<std::string> loaded_sheet_keys;
         bool sheets_synced = false;
         bool retry_truncated_layout = false; // see _retry_truncated_layout
+        bool scroll_to_fragment = false;     // at the next layout
+        float scroll_y = 0.0f;
         std::shared_ptr<Document> doc_keepalive;
         StyleMap styles;
         std::unique_ptr<LayoutBox> layout;
@@ -483,7 +498,8 @@ private:
     Node* containing_frame(const Document* doc) const;
     bool frame_allows(const Node* frame, std::string_view token) const; // its sandbox and those around it
     bool may_navigate_top(const Node* frame) const;
-    const Url& document_base(const Node& n) const;
+    bool script_may_navigate_page() const; // the script that runs now
+    Url document_base(const Node& n) const;
     Navigable choose_navigable(const Node& from, std::string_view target, Node*& frame) const;
     void start_navigation(PendingNavigation nav, const Node& from, std::string_view target);
     void navigate_frame(Node& frame, const PendingNavigation& nav, uint32_t client_document);
@@ -702,6 +718,7 @@ private:
         std::string body;
         std::string content_type;
         bool push_history = true;
+        bool fragment = false; // the address has a "#", even with nothing after it
         bool new_tab = false;
         bool in_frame = false; // `client` is the URL of the frame document that navigates, maybe invalid
         Url client;

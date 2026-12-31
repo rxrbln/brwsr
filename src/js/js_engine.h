@@ -74,6 +74,8 @@ public:
     using FocusHandler = std::function<void(Node* target)>;
     using SubmitHandler = std::function<void(Node* form, Node* submitter)>;
     using NavigateHandler = std::function<void(std::string_view url, bool replace, bool reload)>;
+    // The page changed its address without a load; `fragment`: it went to a place in the page
+    using UrlHandler = std::function<void(std::string_view url, bool replace, bool fragment)>;
     using MediaOpHandler = std::function<std::string(Node* media_node, std::string_view op, std::string_view arg)>;
     using MediaAppendHandler = std::function<bool(Node* media_node, const uint8_t* data, size_t len, std::string_view mime_type)>;
     using AudioDecodeHandler = std::function<bool(const uint8_t* data, size_t len, uint32_t& rate, uint32_t& channels, std::vector<float>& pcm)>;
@@ -107,6 +109,7 @@ public:
     void set_focus_handler(FocusHandler fn);
     void set_submit_handler(SubmitHandler fn);
     void set_navigate_handler(NavigateHandler fn);
+    void set_url_handler(UrlHandler fn);
     void set_media_op_handler(MediaOpHandler fn);
     void set_media_append_handler(MediaAppendHandler fn);
     void set_audio_decode_handler(AudioDecodeHandler fn);
@@ -149,7 +152,10 @@ public:
     Node* frame_element(const Document& doc) const;
     bool eval_in_iframe(Node* iframe, std::string_view code, std::string_view base_url,
                         std::string* out_error = nullptr, bool is_module = false);
-    bool dispatch_iframe_window_event(Node* iframe, std::string_view event_type);
+    // The URLs are those of a hashchange; new_url becomes the location of the frame's window
+    bool dispatch_iframe_window_event(Node* iframe, std::string_view event_type,
+                                      std::string_view old_url = {}, std::string_view new_url = {});
+    bool scroll_iframe_window(Node* iframe, float y);
     bool resolve_blob_url(std::string_view url, std::string& out_data);
     void set_current_script(Node* script_node);
     void notify_node_destroyed(const Node* n);
@@ -197,6 +203,8 @@ public:
     bool available() const;
 
 private:
+    // scroll_y below 0: no change
+    bool send_iframe_window(Node* iframe, std::string_view event_type, std::string_view old_url, std::string_view new_url, float scroll_y);
     struct Impl;
     std::unique_ptr<Impl> _impl;
 };

@@ -1200,23 +1200,23 @@ bool SoftwareRenderer::render_layer(const std::vector<DrawCmd>& cmds, const Disp
     return true;
 }
 
-void SoftwareRenderer::render(const DisplayList& dl, FontEngine& fonts) {
+void SoftwareRenderer::render(const DisplayList& dl, FontEngine& fonts, float scroll_y) {
     if (_w <= 0 || _h <= 0) return;
     ensure_fb();
     clear_rows(_fb.data(), _w, 0, _h, dl.clear_color);
     const IClip full{0, 0, _w, _h};
-    render_cmds(dl.cmds, fonts, _fb.data(), _w, _h, 0.0f, full);
+    render_cmds(dl.cmds, fonts, _fb.data(), _w, _h, -scroll_y, full);
     for (const auto& sl : dl.sticky_layers) {
         IClip sclip = full;
         if (sl.has_clip) {
             sclip = full.intersect({static_cast<int>(std::floor(sl.clip_rect.x)),
-                                    static_cast<int>(std::floor(sl.clip_rect.y)),
+                                    static_cast<int>(std::floor(sl.clip_rect.y - scroll_y)),
                                     static_cast<int>(std::ceil(sl.clip_rect.x + sl.clip_rect.w)),
-                                    static_cast<int>(std::ceil(sl.clip_rect.y + sl.clip_rect.h))});
+                                    static_cast<int>(std::ceil(sl.clip_rect.y - scroll_y + sl.clip_rect.h))});
             if (sclip.empty()) continue;
         }
-        float clamped_y = std::clamp(sl.sticky_top, sl.min_y, sl.max_y);
-        render_cmds(sl.cmds, fonts, _fb.data(), _w, _h, clamped_y - sl.orig_y, sclip);
+        float clamped_y = std::clamp(scroll_y + sl.sticky_top, sl.min_y, sl.max_y);
+        render_cmds(sl.cmds, fonts, _fb.data(), _w, _h, clamped_y - sl.orig_y - scroll_y, sclip);
     }
     render_cmds(dl.fixed_cmds, fonts, _fb.data(), _w, _h, 0.0f, full);
     render_cmds(dl.chrome_cmds, fonts, _fb.data(), _w, _h, 0.0f, full);

@@ -46,6 +46,7 @@ struct WindowState {
     std::string find_query;
     size_t find_matches = 0;
     int   find_active = -1;
+    uint64_t scroll_requests = 0;
     std::shared_ptr<const std::vector<BookmarkEntry>> bookmarks;
     std::shared_ptr<const std::vector<HistoryEntry>> recent_history;
 
@@ -91,6 +92,7 @@ public:
     void render_software();
     const SoftwareRenderer& software_renderer() const { return _sw; }
     std::string window_title() const;
+    float scroll_y() const { return _scroll_y; }
     uint64_t published_snapshots() const { return _n_published.load(std::memory_order_acquire); }
     std::shared_ptr<const FrameSnapshot> latest_snapshot() const;
 
@@ -178,6 +180,7 @@ private:
     std::vector<DrawCmd>                 _chrome_cmds;
     uint64_t      _last_dl_gen = 0;
     uint64_t      _last_nav_gen = 0;
+    uint64_t      _last_scroll_request = 0;
 
     float _scroll_x = 0.0f, _target_scroll_x = 0.0f;
     float _scroll_y = 0.0f, _target_scroll_y = 0.0f;

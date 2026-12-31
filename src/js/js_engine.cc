@@ -218,6 +218,7 @@ struct DomBridge {
     JsEngine::FocusHandler*  focus_handler = nullptr;
     JsEngine::SubmitHandler* submit_handler = nullptr;
     JsEngine::NavigateHandler* navigate_handler = nullptr;
+    JsEngine::UrlHandler* url_handler = nullptr;
     JsEngine::MediaOpHandler* media_op_handler = nullptr;
     JsEngine::MediaAppendHandler* media_append_handler = nullptr;
     JsEngine::AudioDecodeHandler* audio_decode_handler = nullptr;
@@ -8014,7 +8015,7 @@ R"JS(
     _loc = next;
     const sameDoc = prev.origin === next.origin && prev.pathname === next.pathname && prev.search === next.search;
     if (sameDoc) {
-      if (typeof _H.__brwsr_set_url_hash === 'function') _H.__brwsr_set_url_hash(_loc.hash);
+      _urlChanged(!!replace || prev.href === next.href, true);
       if (prev.href !== next.href) {
         const ev = new G.HashChangeEvent('hashchange');
         ev.oldURL = prev.href; ev.newURL = next.href;
@@ -8045,7 +8046,7 @@ R"JS(
     set hash(v) {
       const prev = _loc.href;
       try { const u = new G.URL(_loc.href); u.hash = String(v); _loc = parseUrlParts(u.href); } catch (_) {}
-      if (typeof _H.__brwsr_set_url_hash === 'function') _H.__brwsr_set_url_hash(_loc.hash);
+      _urlChanged(prev === _loc.href, true);
       if (prev !== _loc.href) {
         const ev = new G.HashChangeEvent('hashchange');
         ev.oldURL = prev; ev.newURL = _loc.href;
@@ -8102,24 +8103,27 @@ R"JS(
     Object.defineProperty(h, 'go', { value: function() {}, writable: true, enumerable: true, configurable: true });
     return h;
   }
-  History.prototype.pushState = function(state, _unused, url) {
-    if (this === G.history) {
-      _histState = state === undefined ? null : state;
-      _histLen++;
-      if (url !== undefined && url !== null && url !== '') {
-        _loc = parseUrlParts(String(url), _loc.href);
-        if (typeof _H.__brwsr_set_url_hash === 'function') _H.__brwsr_set_url_hash(_loc.hash);
-      }
+  function _urlChanged(replace, fragment) {
+    if (typeof _H.__brwsr_url_changed === 'function') _H.__brwsr_url_changed(_loc.href, _loc.hash, replace, fragment);
+  }
+  function _setState(state, url, replace) {
+    if (url !== undefined && url !== null && url !== '') {
+      const next = parseUrlParts(String(url), (G.document && G.document.baseURI) || _loc.href);
+      const http = /^https?:$/.test(_loc.protocol);
+      if (next.protocol !== _loc.protocol || next.host !== _loc.host ||
+          (!http && (next.pathname !== _loc.pathname || next.search !== _loc.search)))
+        throw new G.DOMException("A history state object with URL '" + next.href + "' cannot be created in this document", 'SecurityError');
+      _loc = next;
     }
+    _histState = state === undefined ? null : state;
+    if (!replace) _histLen++;
+    if (url !== undefined && url !== null && url !== '') _urlChanged(replace, false);
+  }
+  History.prototype.pushState = function(state, _unused, url) {
+    if (this === G.history) _setState(state, url, false);
   };
   History.prototype.replaceState = function(state, _unused, url) {
-    if (this === G.history) {
-      _histState = state === undefined ? null : state;
-      if (url !== undefined && url !== null && url !== '') {
-        _loc = parseUrlParts(String(url), _loc.href);
-        if (typeof _H.__brwsr_set_url_hash === 'function') _H.__brwsr_set_url_hash(_loc.hash);
-      }
-    }
+    if (this === G.history) _setState(state, url, true);
   };
   History.prototype.back = function() {};
   History.prototype.forward = function() {};
@@ -8127,21 +8131,8 @@ R"JS(
   G.history = _makeHistory(
     () => _histLen,
     () => _histState,
-    function pushState(state, _unused, url) {
-      _histState = state === undefined ? null : state;
-      _histLen++;
-      if (url !== undefined && url !== null && url !== '') {
-        _loc = parseUrlParts(String(url), _loc.href);
-        if (typeof _H.__brwsr_set_url_hash === 'function') _H.__brwsr_set_url_hash(_loc.hash);
-      }
-    },
-    function replaceState(state, _unused, url) {
-      _histState = state === undefined ? null : state;
-      if (url !== undefined && url !== null && url !== '') {
-        _loc = parseUrlParts(String(url), _loc.href);
-        if (typeof _H.__brwsr_set_url_hash === 'function') _H.__brwsr_set_url_hash(_loc.hash);
-      }
-    }
+    function pushState(state, _unused, url) { _setState(state, url, false); },
+    function replaceState(state, _unused, url) { _setState(state, url, true); }
   );
 
   // --- navigator ---
@@ -18494,17 +18485,19 @@ void init_dom_bindings(DomBridge* b) {
         br->doc->mark_stylesheets_dirty();
         return JS_UNDEF;
     }, "__brwsr_set_doc_css"));
-    set_hook(b, rt, "__brwsr_set_url_hash", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+    set_hook(b, rt, "__brwsr_url_changed", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
         auto* br = get_bridge(r);
-        if (!br || !br->doc) return JS_UNDEF;
-        std::string h = (argc > 0) ? r->toString(a[0]) : std::string{};
+        if (!br || !br->doc || argc < 4) return JS_UNDEF;
+        std::string h = r->toString(a[1]);
         if (!h.empty() && h[0] == '#') h.erase(0, 1);
         if (br->doc->url_hash != h) {
             br->doc->url_hash = std::move(h);
             mark_dom_mutated(br->doc, nullptr, true, true);
         }
+        br->url = r->toString(a[0]);
+        if (br->url_handler && *br->url_handler) (*br->url_handler)(br->url, isTruthy(a[2]), isTruthy(a[3]));
         return JS_UNDEF;
-    }, "__brwsr_set_url_hash"));
+    }, "__brwsr_url_changed"));
 
     auto def_acc = [&](JSObject* obj, const char* name, JSNativeFn get_fn, JSNativeFn set_fn) {
         u32 pid = rt->internProp(name);
@@ -22231,6 +22224,7 @@ struct JsEngine::Impl {
     JsEngine::FocusHandler  focus_handler;
     JsEngine::SubmitHandler submit_handler;
     JsEngine::NavigateHandler navigate_handler;
+    JsEngine::UrlHandler url_handler;
     JsEngine::MediaOpHandler media_op_handler;
     JsEngine::MediaAppendHandler media_append_handler;
     JsEngine::AudioDecodeHandler audio_decode_handler;
@@ -22542,6 +22536,11 @@ void JsEngine::set_submit_handler(SubmitHandler fn) {
     if (_impl->active) _impl->active->bridge.submit_handler = &_impl->submit_handler;
 }
 
+void JsEngine::set_url_handler(UrlHandler fn) {
+    _impl->url_handler = std::move(fn);
+    if (_impl->active) _impl->active->bridge.url_handler = &_impl->url_handler;
+}
+
 void JsEngine::set_navigate_handler(NavigateHandler fn) {
     _impl->navigate_handler = std::move(fn);
     if (_impl->active) _impl->active->bridge.navigate_handler = &_impl->navigate_handler;
@@ -22691,6 +22690,7 @@ void JsEngine::attach(Document* doc, const std::string& url, int vw, int vh,
     st->bridge.focus_handler = &_impl->focus_handler;
     st->bridge.submit_handler = &_impl->submit_handler;
     st->bridge.navigate_handler = &_impl->navigate_handler;
+    st->bridge.url_handler = &_impl->url_handler;
     st->bridge.media_op_handler = &_impl->media_op_handler;
     st->bridge.media_append_handler = &_impl->media_append_handler;
     st->bridge.audio_decode_handler = &_impl->audio_decode_handler;
@@ -23190,7 +23190,15 @@ bool JsEngine::eval_in_iframe(Node* iframe, std::string_view code, std::string_v
     }
 }
 
-bool JsEngine::dispatch_iframe_window_event(Node* iframe, std::string_view event_type) {
+bool JsEngine::scroll_iframe_window(Node* iframe, float y) {
+    return send_iframe_window(iframe, "scroll", {}, {}, y);
+}
+
+bool JsEngine::dispatch_iframe_window_event(Node* iframe, std::string_view event_type, std::string_view old_url, std::string_view new_url) {
+    return send_iframe_window(iframe, event_type, old_url, new_url, -1.0f);
+}
+
+bool JsEngine::send_iframe_window(Node* iframe, std::string_view event_type, std::string_view old_url, std::string_view new_url, float scroll_y) {
     auto state = _impl->active;
     if (!state || !state->rt || state->bridge.detached || !iframe || !iframe->iframe_doc) return false;
     JSRuntime* volatile rt_ptr = state->rt.get();
@@ -23210,6 +23218,7 @@ bool JsEngine::dispatch_iframe_window_event(Node* iframe, std::string_view event
             JSVal gargs[4] = { roots[0], JS_UNDEF, doc_v, xo ? JS_TRUE : JS_FALSE };
             GcFrame gf_doc{rt.gcTop, gargs, 4};
             rt.gcTop = &gf_doc;
+            if (!new_url.empty()) gargs[1] = fromPtr(TAG_STR, rt.newString(new_url)); // the window's location
             roots[1] = rt.call(b->iframe_win_factory, rt.globalThisVal, gargs, 4);
             rt.gcTop = gf_doc.prev;
         } else {
@@ -23218,11 +23227,20 @@ bool JsEngine::dispatch_iframe_window_event(Node* iframe, std::string_view event
             roots[1] = rt.call(get_win, rt.globalThisVal, &roots[0], 1);
         }
         if (!isTag(roots[1], TAG_OBJ)) { rt.errTop = ef.prev; rt.gcTop = gf.prev; return false; }
+        if (scroll_y >= 0.0f) {
+            const JSVal own = rt.getProp(roots[1], rt.internProp("_brwsr_own"));
+            for (const char* name : {"scrollY", "pageYOffset"})
+                if (isTag(own, TAG_OBJ)) rt.setObjProp(asPtr<JSObject>(own), rt.internProp(name), fromNum(scroll_y));
+        }
         JSVal disp = rt.getProp(roots[1], rt.internProp("dispatchEvent"));
         if (isTag(disp, TAG_FUNC)) {
             JSObject* ev = rt.newObject(0, rt.eventProto ? rt.eventProto : rt.objProto);
             roots[2] = fromPtr(TAG_OBJ, ev);
             rt.setObjProp(ev, rt.internProp("type"), fromPtr(TAG_STR, rt.newString(event_type)));
+            if (!new_url.empty()) {
+                rt.setObjProp(ev, rt.internProp("oldURL"), fromPtr(TAG_STR, rt.newString(old_url)));
+                rt.setObjProp(ev, rt.internProp("newURL"), fromPtr(TAG_STR, rt.newString(new_url)));
+            }
             rt.call(disp, roots[1], &roots[2], 1);
             rt.drainMicrotasks();
         }
@@ -24050,6 +24068,7 @@ void JsEngine::set_user_agent(std::string) {}
 void JsEngine::set_focus_handler(FocusHandler) {}
 void JsEngine::set_submit_handler(SubmitHandler) {}
 void JsEngine::set_navigate_handler(NavigateHandler) {}
+void JsEngine::set_url_handler(UrlHandler) {}
 void JsEngine::set_media_op_handler(MediaOpHandler) {}
 void JsEngine::set_media_append_handler(MediaAppendHandler) {}
 void JsEngine::set_audio_decode_handler(AudioDecodeHandler) {}
@@ -24075,7 +24094,8 @@ void JsEngine::sync_visual_viewport(float, float, float, float, float, float, fl
 bool JsEngine::eval(std::string_view, std::string*, std::string*, std::string_view) { return false; }
 bool JsEngine::eval_module(std::string_view, std::string_view, std::string*, std::string*) { return false; }
 bool JsEngine::eval_in_iframe(Node*, std::string_view, std::string_view, std::string*, bool) { return false; }
-bool JsEngine::dispatch_iframe_window_event(Node*, std::string_view) { return false; }
+bool JsEngine::dispatch_iframe_window_event(Node*, std::string_view, std::string_view, std::string_view) { return false; }
+bool JsEngine::scroll_iframe_window(Node*, float) { return false; }
 bool JsEngine::resolve_blob_url(std::string_view, std::string&) { return false; }
 void JsEngine::set_current_script(Node*) {}
 void JsEngine::notify_node_destroyed(const Node*) {}

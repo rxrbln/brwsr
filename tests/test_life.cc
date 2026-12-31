@@ -989,7 +989,143 @@ void test_window_state_on_engine_thread() {
     CHECK(before->tab_titles && before->tab_titles->size() == 1 && before->tab_titles->front() == "one");
     CHECK(after->tab_titles && after->tab_titles->size() == 1 && after->tab_titles->front() == "two");
     CHECK(after->bookmarks == before->bookmarks && after->recent_history == before->recent_history);
+
+    // The view follows a link to a place in the page
+    host.navigate("data:text/html,<title>one</title><style>body{margin:0}a{display:block;width:200px;height:40px}p{height:3000px}</style><a href='%23b'>x</a><p></p><div id=b>b</div><p></p>");
+    CHECK(wait(8000, [&]() { const auto s = host.latest_snapshot(); return title_is("one") && s && !s->loading && s->content_h > 5000; }));
+    InputEvent ev{};
+    ev.x = 20;
+    ev.y = static_cast<int>(Browser::kChromeHeight) + 20;
+    for (EventType type : {EventType::MouseDown, EventType::MouseUp}) {
+        ev.type = type;
+        host.handle_event(ev);
+    }
+    CHECK(wait(4000, [&]() { return host.scroll_y() > 3000.0f; }));
+    wait(200, []() { return false; });
+    CHECK(host.scroll_y() > 3000.0f && host.scroll_y() < 3200.0f);
 #endif
+}
+
+// A link to a place in the page scrolls there. The page stays, and the address follows, as it does for pushState().
+void test_fragment_navigation() {
+    const std::string page = "<html><head><style>body{margin:0}a{display:block;width:200px;height:40px}p{margin:0;height:2000px}:target{color:#f00}</style></head>"
+        "<body><a id=l href='#%C3%A4'>x</a><a href='#' onclick='++clicks'>y</a><a href='sub#q'>z</a><p>text</p><div id='ä'>place</div><p>text</p>"
+        "<script>window.clicks = 0; window.log = ''; addEventListener('hashchange', function(e) { log += e.oldURL + '>' + e.newURL + ' ' })</script></body></html>";
+    const std::string at = "http://127.0.0.1:1/dir/page";
+    Browser b(400, 300, true);
+    b.load_html(page, Url::parse(at));
+    b.update();
+    auto eval = [&](const char* code) {
+        std::string r, e;
+        return b.js_engine().eval(code, &r, &e) ? r : "error: " + e;
+    };
+    auto click = [&](int y) {
+        b.click_at(20, static_cast<int>(b.chrome_height()) + y);
+        b.tick_frame(true, 0.016f);
+        b.update();
+    };
+    const Document* doc = b.document();
+    eval("document.title = 'kept'");
+    click(20);
+    CHECK(b.document() == doc && b.document()->title == "kept");
+    CHECK(b.current_url().str() == at + "#%C3%A4" && eval("location.href") == at + "#%C3%A4");
+    CHECK(eval("log") == at + ">" + at + "#%C3%A4 ");
+    CHECK(b.scroll_y() == 2120.0f && b.can_go_back());
+    b.go_back();
+    b.update();
+    CHECK(b.document()->title == "kept" && b.current_url().str() == at && b.scroll_y() == 0.0f && b.can_go_forward());
+    b.go_forward();
+    b.update();
+    CHECK(b.document()->title == "kept" && b.scroll_y() == 2120.0f);
+    b.set_scroll_y(0.0f);
+    click(60);
+    CHECK(eval("clicks") == "1" && b.document()->title == "kept" && eval("location.hash") == "");
+    eval("location.hash = 'ä'");
+    b.update();
+    CHECK(b.scroll_y() == 2120.0f);
+
+    // The address of pushState() is what links and the address bar go by; it moves nothing
+    b.set_scroll_y(0.0f);
+    eval("history.pushState(1, '', '../other/#ä'); log = ''");
+    b.update();
+    CHECK(eval("document.querySelectorAll('a')[2].href") == "http://127.0.0.1:1/other/sub#q");
+    CHECK(b.current_url().path == "/other/" && b.scroll_y() == 0.0f && eval("log") == "");
+    CHECK(eval("try { history.pushState(2, '', 'http://127.0.0.2:1/'); 'no error' } catch (e) { e.name + history.state }") == "SecurityError1");
+    CHECK(b.current_url().host == "127.0.0.1");
+    eval("history.replaceState(3, '', '/third')");
+    CHECK(b.current_url().path == "/third" && b.document() == doc);
+
+    // A line break is not part of an address
+    eval("history.replaceState(0, '', '/dir/page'); document.querySelector('a').setAttribute('href', '#\\n\"\\\\q'); log = ''");
+    b.update();
+    b.set_scroll_y(0.0f);
+    click(20);
+    CHECK(b.document() == doc && eval("log !== '' && location.hash.indexOf('\\n') < 0") == "true");
+
+    // A link in a frame does not scroll the page
+    for (const char* frame : {"srcdoc=\"<body style='margin:0'><a style='display:block;height:40px' href='#b'>x</a>\"",
+                              "src=\"data:text/html,<body style='margin:0'><a style='display:block;height:40px' href='http://127.0.0.1:1/dir/page%23b' onclick='this.title=1'>x</a>\""}) {
+        Browser f(400, 300, true);
+        f.load_html("<html><body style='margin:0'><iframe style='border:0;width:300px;height:100px' " + std::string(frame) + "></iframe><p style='height:2000px'></p><div id=b>b</div><p style='height:2000px'></p></body></html>", Url::parse(at));
+        f.tick_frame(true, 0.016f);
+        f.update();
+        f.click_at(20, static_cast<int>(f.chrome_height()) + 20);
+        f.update();
+        CHECK(f.scroll_y() == 0.0f);
+    }
+
+    // An address with a fragment opens there
+    Browser c(400, 300, true);
+    c.load_html(page, Url::parse(at + "#%C3%A4"));
+    c.update();
+    CHECK(c.scroll_y() == 2120.0f);
+}
+
+// A link to a place in a frame's own document scrolls the frame: no load, and nothing happens to the page.
+void test_frame_fragment_navigation() {
+    const std::string at = "http://127.0.0.1:1/dir/page";
+    for (const char* sandbox : {"", "sandbox", "sandbox='allow-scripts allow-same-origin'"}) {
+        const bool scripts = !*sandbox || std::string_view(sandbox).find("allow-scripts") != std::string_view::npos;
+        Browser b(400, 300, true);
+        b.load_html("<html><body style='margin:0'><iframe id=f style='border:0;width:300px;height:100px' " + std::string(sandbox) +
+                    " srcdoc=\"<html><head><style>body{margin:0}a,p,div{margin:0;display:block;height:40px}p{height:1000px}</style></head><body>"
+                    "<a href='#b'>x</a><p></p><div id=b style='background:#f00'></div><a id=up href='#'>up</a><a href='#b' target=_top>top</a><p></p>"
+                    "<script>window.log='';addEventListener('hashchange',e=>{window.log+=e.oldURL.split('#')[1]+'>'+e.newURL.split('#')[1]+' '});"
+                    "addEventListener('scroll',()=>{window.log+='scroll'+window.scrollY+' '});document.addEventListener('mousedown',e=>{window.log+='at'+e.clientY+','+e.pageY+' '})</script></body></html>\"></iframe>"
+                    "<p style='height:2000px'></p><div id=b>b</div><p style='height:2000px'></p></body></html>", Url::parse(at));
+        b.tick_frame(true, 0.016f);
+        b.update();
+        auto eval = [&](const char* code) {
+            std::string r, e;
+            return b.js_engine().eval(code, &r, &e) ? r : "error: " + e;
+        };
+        auto click = [&](int y) {
+            b.click_at(20, static_cast<int>(b.chrome_height()) + y);
+            b.tick_frame(true, 0.016f);
+            b.update();
+            b.update();
+        };
+        const Node* frame = b.document()->get_element_by_id("f");
+        const Document* doc = frame->iframe_doc.get();
+        auto pixel = [&](int y) { return frame->media_image->rgba[static_cast<size_t>(y * frame->media_image->width + 250) * 4u + 1u]; };
+        auto still = [&]() { return frame->iframe_doc.get() == doc && b.current_url().str() == at && !b.can_go_back(); };
+        eval("var w = document.getElementById('f').contentWindow, d = w && w.document");
+        click(20);
+        CHECK(still() && doc->url_hash == "b" && b.scroll_y() == 0.0f);
+        CHECK(pixel(20) == 0 && frame->media_image->rgba[(20u * 300u + 250u) * 4u] == 255); // #b is at the top now
+        if (scripts) {
+            CHECK(eval("w.location.hash + ' ' + w.scrollY + ' ' + d.getElementById('b').getBoundingClientRect().top") == "#b 1040 0");
+            CHECK(eval("w.log").find("undefined>b") != std::string::npos && eval("w.log").find("scroll1040") != std::string::npos);
+        }
+        click(60); // hits what is shown there
+        CHECK(still() && doc->url_hash.empty() && b.scroll_y() == 0.0f);
+        if (scripts) CHECK(eval("w.log").find("at60,1100") != std::string::npos);
+        if (scripts) CHECK(eval("w.scrollY + ' ' + d.getElementById('b').getBoundingClientRect().top") == "0 1040");
+        click(20);
+        click(90); // target=_top: the same address is a place in the page
+        const bool top = !*sandbox;
+        CHECK(frame->iframe_doc.get() == doc && (top ? b.scroll_y() > 2000.0f : b.scroll_y() == 0.0f) && b.current_url().str() == at + (top ? "#b" : ""));
+    }
 }
 
 // A load that stops at any of its cancel points leaves a browser that can go on.
@@ -1263,6 +1399,8 @@ void run_life_tests() {
     test_errors_in_host_calls();
     test_time_limit_ends_with_script();
     test_window_state_on_engine_thread();
+    test_fragment_navigation();
+    test_frame_fragment_navigation();
     test_cancelled_load();
     test_handlers_destroy_target();
     test_hover_path_survives_handlers();
