@@ -1714,6 +1714,58 @@ void test_controls_and_stretching() {
     CHECK(rel_y("t12") == -10.0f);
 }
 
+// Tables shrink to their content, honor heights, spans, captions and the alignment of blocks
+void test_tables() {
+    Browser b(1000, 800, true);
+    auto load = [&](const std::string& html) { b.load_html(html, Url::parse("https://tables.test/")); b.update(); };
+    auto rect = [&](const char* id) { return b.layout_root()->find_box(b.document()->get_element_by_id(id))->border_box; };
+    auto style = [&](const char* id) { return b.layout_root()->find_box(b.document()->get_element_by_id(id))->style; };
+    const std::string head = "<!doctype html><style>body{margin:0;font:16px/20px sans-serif}td,th{padding:0}table{border-spacing:0}"
+                             ".b{width:100px;height:20px}</style>";
+    load(head + R"(
+        <table id=shrink><tr><td><div class=b></div><td id=c2><div class=b></div></table>
+        <table id=mid style="margin:0 auto"><tr><td><div class=b></div></table>
+        <center id=cen><table id=ct><tr><td id=ctd>x</table><div style="width:200px" id=cd></div></center>
+        <div align=right><table width="50%" id=rt><tr><td>x</table></div>
+        <table id=high height=300><tr style="height:50px"><td><tr id=r2><td id=low valign=bottom><div class=b id=lowb></div></table>
+        <table id=wide width=600><tr><td width=100 id=w1>a<td width="50%" id=w2>b<td id=w3>c</table>
+        <table id=pct><tr><td width="50%"><div class=b></div><td><div class=b style="width:50px"></div></table>
+        <table id=small style="width:10px"><tr><td><div class=b></div></table>)");
+    CHECK(rect("shrink").w == 200.0f && rect("c2").x == 100.0f);
+    CHECK(rect("mid").x == 450.0f);
+    CHECK(rect("ct").w < 50.0f && std::fabs(rect("ct").x + rect("ct").w * 0.5f - 500.0f) < 1.0f && rect("cd").x == 400.0f);
+    CHECK(style("cen").text_align == TextAlign::Center && style("ctd").text_align == TextAlign::Left);
+    CHECK(rect("rt").w == 500.0f && rect("rt").x == 500.0f);
+    CHECK(rect("high").h == 300.0f && rect("low").h == 250.0f && rect("lowb").y == rect("high").y + 280.0f);
+    CHECK(rect("wide").w == 600.0f && rect("w1").w == 100.0f && rect("w2").w == 300.0f && std::fabs(rect("w3").w - 200.0f) < 0.01f);
+    CHECK(rect("pct").w == 200.0f && rect("small").w == 100.0f);
+
+    load(head + R"(
+        <table id=t><caption id=cap><div class=b></div></caption>
+        <tr><td rowspan=2 id=a><div class=b style="height:100px"></div><td id=b><div class=b></div>
+        <tr><td id=c><div class=b></div>
+        <tr><td colspan=2 id=d><div class=b style="width:300px"></div></table><p id=after style="margin:0">x
+        <table id=gaps style="border-spacing:10px"><tr><td id=g1><div class=b></div><td id=g2><div class=b></div></table>
+        <table id=coll style="border-collapse:collapse"><tr><td style="border:1px solid" id=k1><div class=b></div><td style="border:1px solid" id=k2><div class=b></div></table>
+        <table id=fix style="table-layout:fixed;width:300px"><tr><td width=50 id=f1><td id=f2><div class=b style="width:400px"></div></table>
+        <div id=loose><div style="display:table-cell" id=l1><div class=b></div></div><div style="display:table-cell" id=l2><div class=b style="height:40px"></div></div></div>
+        <table style="display:block"><tr><td id=o1><div class=b></div><td id=o2>x</table>)");
+    CHECK(rect("t").w == 300.0f && rect("cap").w == 300.0f && rect("cap").y + rect("cap").h == rect("t").y);
+    CHECK(rect("a").h == 100.0f && rect("b").h == 50.0f && rect("c").y == rect("b").y + 50.0f && rect("c").x == rect("b").x);
+    CHECK(rect("d").w == 300.0f && rect("d").y == rect("a").y + 100.0f && rect("after").y == rect("d").y + 20.0f);
+    CHECK(rect("gaps").w == 230.0f && rect("g1").x == 10.0f && rect("g2").x == 120.0f);
+    CHECK(rect("coll").w == 203.0f && rect("k2").x == 101.0f);
+    CHECK(rect("fix").w == 300.0f && rect("f1").w == 50.0f && rect("f2").w == 250.0f);
+    CHECK(rect("loose").h == 40.0f && rect("l1").h == 40.0f && rect("l2").x == 100.0f && rect("o2").x == 100.0f);
+
+    // Quirks mode: tables do not inherit the font
+    const std::string font = "<body style='font-size:30px;text-align:center'><table><tr><td id=q>x</table>";
+    load(font);
+    CHECK(style("q").font_size == 16.0f && style("q").text_align == TextAlign::Left);
+    load("<!DOCTYPE HTML PUBLIC \"-//W3C//DTD HTML 4.01 Transitional//EN\" \"http://www.w3.org/TR/html4/loose.dtd\">" + font);
+    CHECK(style("q").font_size == 30.0f && style("q").text_align == TextAlign::Center);
+}
+
 // All sheets of a page apply, however many it has
 void test_many_style_sheets() {
     std::string page = "<!doctype html>";
@@ -1875,6 +1927,7 @@ void run_css_tests() {
     test_transitions_on_restyle();
     test_shrink_to_fit_labels();
     test_controls_and_stretching();
+    test_tables();
     test_many_style_sheets();
     test_animated_text_color();
     test_hover_events();

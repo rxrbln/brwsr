@@ -150,6 +150,8 @@ enum class PropId : uint16_t {
     BorderBottomLeftRadius,
     BorderBottomRightRadius,
     BorderSpacing,
+    BorderCollapse,
+    TableLayout,
     Outline,
     OutlineWidth,
     OutlineStyle,

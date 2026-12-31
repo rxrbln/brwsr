@@ -302,6 +302,7 @@ struct Document {
     std::unique_ptr<Node> root;
     std::string title;
     Encoding encoding = Encoding::Utf8;   // of the bytes it came from; the text here is always UTF-8
+    bool quirks = false; // HTML quirks mode
     bool dirty_style = true;
     bool dirty_layout = true;
     bool dirty_paint = true;

@@ -1881,6 +1881,9 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
             case Display::Table:       out = "table"; break;
             case Display::TableRow:    out = "table-row"; break;
             case Display::TableCell:   out = "table-cell"; break;
+            case Display::TableRowGroup: out = "table-row-group"; break;
+            case Display::TableCaption: out = "table-caption"; break;
+            case Display::TableColumn: out = "table-column"; break;
             case Display::ListItem:    out = "list-item"; break;
             }
             return true;

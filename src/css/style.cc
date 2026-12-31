@@ -1377,6 +1377,8 @@ void apply_css_wide_keyword(ComputedStyle& st, const ComputedStyle* parent, Prop
         st.sync_border_radius_scalar();
         break;
     case PropId::BorderSpacing: inherit(&S::border_spacing); break;
+    case PropId::BorderCollapse: inherit(&S::border_collapse); break;
+    case PropId::TableLayout: reset(&S::table_layout_fixed); break;
     case PropId::Outline: reset(&S::outline_width, &S::outline_style, &S::outline_color); break;
     case PropId::OutlineWidth: reset(&S::outline_width); break;
     case PropId::OutlineStyle: reset(&S::outline_style); break;
@@ -1424,7 +1426,7 @@ void apply_css_wide_keyword(ComputedStyle& st, const ComputedStyle* parent, Prop
     case PropId::FontStyle: inherit(&S::font_italic); break;
     case PropId::FontFamily: inherit(&S::font_family, &S::font_families); break;
     case PropId::LineHeight: inherit(&S::line_height, &S::line_height_px); break;
-    case PropId::TextAlign: inherit(&S::text_align, &S::text_align_set); break;
+    case PropId::TextAlign: inherit(&S::text_align, &S::text_align_set, &S::block_align); break;
     case PropId::Direction: inherit(&S::direction); break;
     case PropId::WritingMode: inherit(&S::writing_mode); break;
     case PropId::TextOverflow: reset(&S::text_ellipsis); break;
@@ -2045,6 +2047,9 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
         else if (ascii_ieq(val, "table")) st.display = Display::Table;
         else if (ascii_ieq(val, "table-row")) st.display = Display::TableRow;
         else if (ascii_ieq(val, "table-cell")) st.display = Display::TableCell;
+        else if (ascii_ieq(val, "table-row-group") || ascii_ieq(val, "table-header-group") || ascii_ieq(val, "table-footer-group")) st.display = Display::TableRowGroup;
+        else if (ascii_ieq(val, "table-caption")) st.display = Display::TableCaption;
+        else if (ascii_ieq(val, "table-column") || ascii_ieq(val, "table-column-group")) st.display = Display::TableColumn;
         else if (ascii_ieq(val, "list-item")) st.display = Display::ListItem;
         break;
     }
@@ -2891,6 +2896,8 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
         }
         break;
     }
+    case PropId::BorderCollapse: st.border_collapse = ascii_ieq(val, "collapse"); break;
+    case PropId::TableLayout: st.table_layout_fixed = ascii_ieq(val, "fixed"); break;
     case PropId::BorderSpacing: {
         auto t = split_css_tokens(val);
         if (!t.empty()) st.border_spacing = parse_px_val(t[0], fp, root_font, vw, vh, 0.0f);
@@ -3666,6 +3673,14 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
     }
     case PropId::TextAlign:
         st.text_align_set = true;
+        st.block_align = BlockAlign::None;
+        if (ascii_istarts_with(val, "-webkit-") || ascii_istarts_with(val, "-moz-")) {
+            const std::string_view side = val.substr(val.find('-', 1) + 1);
+            if (ascii_ieq(side, "center")) st.block_align = BlockAlign::Center;
+            else if (ascii_ieq(side, "right")) st.block_align = BlockAlign::Right;
+            else if (ascii_ieq(side, "left")) st.block_align = BlockAlign::Left;
+            val = side;
+        }
         if (ascii_ieq(val, "center")) st.text_align = TextAlign::Center;
         else if (ascii_ieq(val, "right")) st.text_align = TextAlign::Right;
         else if (ascii_ieq(val, "left")) st.text_align = TextAlign::Left;
@@ -4759,6 +4774,8 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
         st.line_height_px = parent->line_height_px;
         st.text_align = parent->text_align;
         st.text_align_set = parent->text_align_set;
+        st.block_align = parent->block_align;
+        st.border_collapse = parent->border_collapse;
         st.text_transform = parent->text_transform;
         st.text_indent = parent->text_indent;
         st.white_space = parent->white_space;
@@ -4984,6 +5001,19 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
         auto is_pass1 = [](PropId pid) {
             return pid == PropId::FontSize || pid == PropId::WritingMode || pid == PropId::Color;
         };
+        // HTML 15.3.10: tables start over in quirks mode
+        if (node->tag == "table" && node->owner_doc && node->owner_doc->quirks) {
+            const ComputedStyle initial;
+            st.font_size = initial.font_size;
+            st.font_weight = initial.font_weight;
+            st.font_italic = initial.font_italic;
+            st.white_space = initial.white_space;
+            st.line_height = initial.line_height;
+            st.line_height_px = initial.line_height_px;
+            st.text_align = initial.text_align;
+            st.text_align_set = false;
+            st.block_align = BlockAlign::None;
+        }
         // Pass 1: font-size, writing-mode & color (UA -> HTML5 §15 <font>/<body text> hints -> author/inline)
         // Applying `color` before Pass 2 ensures `currentColor` in background/border/outline/shadow always
         // sees the element's final computed `color` regardless of declaration order (CSS Color 4 §4.4).
@@ -5052,7 +5082,7 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
             };
             if (tag == "img" || tag == "svg" || tag == "video" || tag == "canvas" ||
                 tag == "iframe" || tag == "object" || tag == "embed" ||
-                tag == "table" || tag == "td" || tag == "th" || tag == "tr" || tag == "hr") {
+                tag == "table" || tag == "td" || tag == "th" || tag == "tr" || tag == "hr" || tag == "col" || tag == "colgroup") {
                 if (node->has_attr("width")) parse_html_dim(node->attr("width"), st.width);
                 if (node->has_attr("height")) parse_html_dim(node->attr("height"), st.height);
             }
@@ -5070,9 +5100,10 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
                            tag == "h4" || tag == "h5" || tag == "h6" || tag == "td" || tag == "th" ||
                            tag == "tr" || tag == "thead" || tag == "tbody" || tag == "tfoot" ||
                            tag == "caption" || tag == "hr") {
-                    if (ascii_ieq(al, "left")) { st.text_align = TextAlign::Left; st.text_align_set = true; }
-                    else if (ascii_ieq(al, "center") || ascii_ieq(al, "middle")) { st.text_align = TextAlign::Center; st.text_align_set = true; }
-                    else if (ascii_ieq(al, "right")) { st.text_align = TextAlign::Right; st.text_align_set = true; }
+                    const bool blocks = tag == "div" || tag == "td" || tag == "th" || tag == "tr" || tag == "thead" || tag == "tbody" || tag == "tfoot";
+                    if (ascii_ieq(al, "left")) { st.text_align = TextAlign::Left; st.text_align_set = true; st.block_align = blocks ? BlockAlign::Left : BlockAlign::None; }
+                    else if (ascii_ieq(al, "center") || ascii_ieq(al, "middle")) { st.text_align = TextAlign::Center; st.text_align_set = true; st.block_align = blocks ? BlockAlign::Center : BlockAlign::None; }
+                    else if (ascii_ieq(al, "right")) { st.text_align = TextAlign::Right; st.text_align_set = true; st.block_align = blocks ? BlockAlign::Right : BlockAlign::None; }
                 }
             }
             if ((tag == "td" || tag == "th" || tag == "tr" || tag == "thead" || tag == "tbody" || tag == "tfoot") &&
@@ -5189,6 +5220,10 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
                 apply_mask_decl(st, parent, m.decl->property, m.decl->value, root_font, vw, vh, &budget);
             else
                 apply_decl(st, parent, m.decl->prop_id, m.decl->value, pfont, root_font, vw, vh, &content_expr, &budget);
+        }
+        if (node->tag == "table" && st.block_align != BlockAlign::None) { // stays outside of the table
+            st.text_align = TextAlign::Left;
+            st.block_align = BlockAlign::None;
         }
         // CSS Overflow L3 §3.1: computed values of overflow-x/overflow-y.
         auto finalize_line_height = [](ComputedStyle& s) {
@@ -5500,7 +5535,7 @@ const Stylesheet& default_ua_stylesheet() {
         input[type="hidden"] { display: none !important; }
         html, body, div, p, section, article, aside, header, footer, main, nav, figure, figcaption,
         blockquote, pre, hr, form, fieldset, dl, dt, dd, address, details, summary, hgroup, center { display: block; }
-        center { text-align: center; }
+        center { text-align: -webkit-center; }
         html { color: #111827; font-size: 16px; }
         body { margin: 8px; }
         h1 { display: block; font-size: 32px; font-weight: 700; margin: 16px 0 10px 0; }
@@ -5538,10 +5573,13 @@ const Stylesheet& default_ua_stylesheet() {
         pre { font-family: monospace; white-space: pre; margin: 12px 0; padding: 12px; background-color: #f1f5f9; border-radius: 6px; }
         blockquote { margin: 12px 24px; padding-left: 12px; border-left: 3px solid #cbd5e1; color: #475569; }
         hr { height: 1px; background-color: #cbd5e1; margin: 16px 0; }
-        table { display: table; border-collapse: collapse; margin: 10px 0; }
+        table { display: table; border-collapse: separate; border-spacing: 2px; box-sizing: border-box; text-indent: 0; }
+        thead, tbody, tfoot { display: table-row-group; }
+        col, colgroup { display: table-column; }
+        caption { display: table-caption; text-align: -webkit-center; }
         tr { display: table-row; }
-        td, th { display: table-cell; padding: 6px 10px; vertical-align: middle; }
-        th { font-weight: 700; }
+        td, th { display: table-cell; padding: 1px; vertical-align: middle; }
+        th { font-weight: 700; text-align: center; }
         img, svg, video, canvas, iframe { display: inline-block; }
         iframe { border: 1px solid #cbd5e1; }
         audio[controls] { display: inline-block; width: 300px; height: 36px; background-color: #0f172a; border-radius: 6px; }
