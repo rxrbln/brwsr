@@ -153,7 +153,14 @@ test-tsan:
 # Native krnl user-space build (freestanding C++20 over wm-srv, libGL, /net)
 # ---------------------------------------------------------------------------
 ARCH ?= x86_64
-KRNL_DIR := $(BUILD)/krnl/$(ARCH)
+KRNL_JS ?= 0
+ifeq ($(KRNL_JS),1)
+ifneq ($(ARCH),x86_64)
+$(error KRNL_JS=1 requires ARCH=x86_64)
+endif
+KRNL_JS_FLAGS := -DBRWSR_HAS_RIVR_JS -DRIVR_BACKEND_X86 -Ikrnl/rivr -Ikrnl/rivr/comp -Ikrnl/rivr/examples/vm
+endif
+KRNL_DIR := $(BUILD)/krnl$(if $(filter 1,$(KRNL_JS)),-js)/$(ARCH)
 # krnl's kit for programs outside its tree: compiler, flags and libraries of the architecture
 KRNL_SDK := krnl/build/$(ARCH)/sdk.mk
 ifneq ($(filter krnl-link $(KRNL_DIR)/%,$(MAKECMDGOALS)),)
@@ -164,6 +171,10 @@ KRNL_APP_CXXFLAGS = -isystem krnl/include/c++ $(KRNL_CXXFLAGS) -O2 -Wall -Wextra
 
 KRNL_SRC := $(CORE_SRC) src/js/js_engine.cc src/media/jit_dsp.cc src/platform/platform_krnl.cc src/main.cc
 KRNL_OBJ := $(KRNL_SRC:%.cc=$(KRNL_DIR)/%.o)
+
+ifeq ($(KRNL_JS),1)
+$(KRNL_DIR)/src/js/js_engine.o: KRNL_APP_CXXFLAGS += $(KRNL_JS_FLAGS) -Wno-unknown-warning-option -Wno-deprecated-volatile -Wno-unused-function
+endif
 
 $(KRNL_DIR)/src/net/public_suffix.o: src/net/public_suffix_list.dat
 

@@ -38,7 +38,12 @@ git submodule update --init --recursive
 make              # Build rivr/build/librivr-host.a + build/brwsr
 make test         # Build and run automated unit, layout, PNG, JS/DOM, and render tests
 make krnl         # Cross-build native krnl user-space binary (build/krnl/x86_64/brwsr.elf)
+make krnl KRNL_JS=1  # x86-64 only, build/krnl-js/x86_64/brwsr.elf
 ```
+
+The optional JavaScript build embeds the x86-64 VM from `krnl/rivr`. Use the same
+revision for the SDK and VM, with support for krnl job queues and single-mapped JIT code.
+Run `brwsr --headless --eval "[1,2,3].join()" about:blank` to check the engine.
 
 ### Pure Dependency-Free Linux Build
 

@@ -34,7 +34,6 @@
 
 #ifdef BRWSR_HAS_RIVR_JS
 
-#include <optional>
 #include "common/image_png.h"
 
 // Embed rivr's ES6+ SSA JIT directly without duplicating its 45KLOC source.
@@ -1327,7 +1326,7 @@ void serialize_html_node(const Node* start, std::string& out, bool start_raw = f
     struct Item { const Node* n; bool raw; bool close; };
     std::vector<Item> work{{start, start_raw, false}};
     while (!work.empty()) {
-        const auto [n, raw_text, close] = work.back();
+        auto [n, raw_text, close] = work.back();
         work.pop_back();
         if (!n) continue;
         if (close) {
@@ -2942,7 +2941,8 @@ struct BoolFlagGuard {
 bool near_stack_limit(const JSRuntime& rt) {
     constexpr uintptr_t kReserve = 256 * 1024;
     constexpr int kReserveCalls = 128;
-    const auto sp = reinterpret_cast<uintptr_t>(__builtin_frame_address(0));
+    volatile char stack_probe;
+    const auto sp = reinterpret_cast<uintptr_t>(&stack_probe);
     return (rt.cStackLimit && sp < rt.cStackLimit + kReserve) || rt.callDepth >= 2048 - kReserveCalls;
 }
 
@@ -3193,7 +3193,7 @@ JSProto* compile_inline_handler(DomBridge* b, const std::string& code, bool fram
     if (prog->list.size() != 1 || prog->list[0]->kind != AstKind::ExprStmt || !prog->list[0]->a ||
         prog->list[0]->a->kind != AstKind::Func)
         rt->throwSyntaxError("Event handler is not a function body");
-    std::optional<Parser> frame_parser;
+    std::unique_ptr<Parser> frame_parser;
     if (frame) {
         const std::vector<std::string> names = free_names(parser);
         std::string head = "(function(__brwsr_w){return function(event){\nvar __brwsr_o={}", tail;
@@ -3202,7 +3202,7 @@ JSProto* compile_inline_handler(DomBridge* b, const std::string& code, bool fram
             tail += "if(" + nm + "!==__brwsr_o." + nm + ")__brwsr_w." + nm + "=" + nm + ";";
         }
         wrapped = head + ";\ntry{return " + wrapped + ".apply(this,arguments)}finally{" + tail + "}}})";
-        frame_parser.emplace(wrapped, rt);
+        frame_parser = std::make_unique<Parser>(wrapped, rt);
         prog = frame_parser->parseProgram();
     }
     Parser& used = frame ? *frame_parser : parser;
@@ -16715,7 +16715,7 @@ static std::string collect_inner_text(const Node* root) {
     auto walk = [&](const Node* top, bool top_pre) {
         levels.push_back({top, 0, top_pre, false, 0});
         while (!levels.empty()) {
-            const auto [node, next, in_pre, node_blk, node_before] = levels.back();
+            auto [node, next, in_pre, node_blk, node_before] = levels.back();
             if (next == node->children.size()) {
                 levels.pop_back();
                 if (node_blk && out.size() > node_before) push_break();
@@ -24220,7 +24220,12 @@ void JsEngine::tick_timers(double advance_ms, int64_t budget_ms, bool run_frames
     if (br.detached) return;
     JSRuntime& rt = *rt_ptr;
     const double advance = advance_vol;
-    const double micro_budget = (budget_ms > 0)
+    const double micro_budget =
+#ifdef BRWSR_KRNL
+        // Allow more time for initial loading and JIT compilation, keeping the frame limit.
+        budget_ms > 100 ? static_cast<double>(std::min<int64_t>(budget_ms, 1500)) :
+#endif
+        (budget_ms > 0)
         ? std::min<double>(std::max<double>(8.0, static_cast<double>(budget_ms) * 2.0), 100.0)
         : 5000.0;
     if (!rt.microtasks.empty() || !rt.nextTicks.empty()) {
