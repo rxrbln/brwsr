@@ -9678,7 +9678,7 @@ void Browser::handle_click(int mx, int my, bool from_touch) {
 }
 
 const Browser::IframeState* Browser::frame_of(const Node* n, Node** element, float* x, float* y) const {
-    const Document* d = n ? n->owner_doc : nullptr;
+    const Document* d = n ? static_cast<const Document*>(n->owner_doc) : nullptr;
     if (!d || !_doc || d == _doc.get()) return nullptr;
     for (const auto& [id, st] : _iframes) {
         if (st.doc_keepalive.get() != d) continue;
