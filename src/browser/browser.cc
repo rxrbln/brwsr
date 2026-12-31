@@ -867,18 +867,23 @@ Browser::Navigable Browser::choose_navigable(const Node& from, std::string_view 
     }
     if (!keyword("_blank")) {
         const std::string origin = document_origin(client_url(node_document_id(from)));
-        for (const auto& kv : _iframes) {
-            Node* n = _doc->find_by_node_id(kv.first);
-            if (!n || n->attr("name") != target) continue;
+        Node* n = nullptr; // it may not have loaded anything yet
+        walk_nodes(_doc->root.get(), false, [&](Node* e) {
+            if (!n && (e->tag == "iframe" || e->tag == "frame") && e->attr("name") == target) n = e;
+            return !n;
+        });
+        if (n) {
             const auto same = [&](const Url& u) { return origin != "null" && origin == document_origin(u); };
             const bool reachable = in_page || n == own ||
                                    (!loaded_sandbox(*own).active && frame_allows(own, "allow-same-origin") &&
                                     (same(_current_url) || (n->iframe_doc && n->iframe_doc->root && same(client_url(n->iframe_doc->root->id)))));
-            if (!reachable) break;
-            frame = n;
-            return Navigable::Frame;
+            if (reachable) {
+                frame = n;
+                return Navigable::Frame;
+            }
         }
-        if (in_page) return Navigable::Page;
+        // No such frame: a new window by the standard, which takes a gesture of the user
+        if (in_page) return _user_activation ? Navigable::Page : Navigable::Blocked;
     }
     return frame_allows(own, "allow-popups") ? Navigable::NewTab : Navigable::Blocked;
 }

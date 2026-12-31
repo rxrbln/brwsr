@@ -20,6 +20,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <mutex>
 #include <chrono>
 #include <cstdio>
 #include <ctime>
@@ -1263,6 +1264,34 @@ void test_script_errors() {
     CHECK(ok);
 }
 
+// A form finds the frame that a script made just before; without one the page stays
+void test_form_into_new_frame() {
+    std::mutex m;
+    std::vector<std::string> asked;
+    LoopbackServer server([&](const std::string& req) {
+        const std::lock_guard<std::mutex> lock(m);
+        asked.push_back(req.substr(0, req.find(" HTTP")));
+        return std::string("<body>answer");
+    });
+    CHECK(server.ok());
+    brwsr::Browser b(400, 300, true);
+    CHECK(b.load_html("<body><p id=stay></p><script>const post = (t, a) => { const o = document.createElement('form'); o.method = 'POST'; o.target = t; o.action = a; document.body.append(o); o.submit(); o.remove(); };"
+                      "const i = document.createElement('iframe'); i.style.display = 'none'; i.name = 'hidden'; document.body.append(i); post('hidden', '/one'); setTimeout(() => post('nowhere', '/two'), 1);</script></body>",
+                      brwsr::Url::parse(server.url("/"))));
+    const auto came = [&](const char* what) {
+        const std::lock_guard<std::mutex> lock(m);
+        return std::count(asked.begin(), asked.end(), what);
+    };
+    for (int i = 0; i < 200 && !came("POST /one"); ++i) {
+        b.tick_frame(true, 1.0f / 60.0f);
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    for (int i = 0; i < 20; ++i) b.tick_frame(true, 1.0f / 60.0f);
+    std::string res;
+    CHECK(came("POST /one") == 1 && came("POST /two") == 0);
+    CHECK(b.js_engine().eval("!!document.getElementById('stay') && location.pathname", &res) && res == "/");
+}
+
 } // namespace
 
 int print_random_numbers() {
@@ -1272,6 +1301,7 @@ int print_random_numbers() {
 
 void run_jsrt_tests() {
     test_script_errors();
+    test_form_into_new_frame();
     test_random_differs_between_starts();
     test_globals_in_compiled_code();
     if (!brwsr::JsEngine().available()) return;
