@@ -88,8 +88,11 @@ inline void blend_px(uint8_t* dst, uint8_t sr, uint8_t sg, uint8_t sb, uint8_t s
 }
 
 inline void clear_rows(uint8_t* fb, int w, int y0, int y1, Color c) {
+    const uint8_t r = (c.a == 255) ? c.r : div255_round(static_cast<uint32_t>(c.r) * c.a);
+    const uint8_t g = (c.a == 255) ? c.g : div255_round(static_cast<uint32_t>(c.g) * c.a);
+    const uint8_t b = (c.a == 255) ? c.b : div255_round(static_cast<uint32_t>(c.b) * c.a);
     for (int y = y0; y < y1; ++y) {
-        fill_span_opaque(fb + static_cast<size_t>(y) * w * 4, w, c.r, c.g, c.b, 255);
+        fill_span_opaque(fb + static_cast<size_t>(y) * w * 4, w, r, g, b, c.a);
     }
 }
 

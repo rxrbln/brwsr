@@ -961,6 +961,41 @@ void test_flex_auto_min_size_carousel() {
     CHECK(sp1 && sp2 && sp1->border_box.w < 100.0f && sp2->border_box.w >= 20.0f);
 }
 
+// Regression test: nested browsing contexts (<iframe>) have a transparent canvas by default
+// per HTML §15.3.2 & CSS Backgrounds & Borders L3 §2.11.2, so dark parent pages show through
+// transparent iframes instead of rendering an opaque white block.
+void test_transparent_iframe_canvas() {
+    Browser b(140, 140, true);
+    b.load_html(R"HTML(<!DOCTYPE html><html><head><style>
+        html, body { margin: 0; padding: 0; background: #000000; }
+        iframe { display: block; border: 0; width: 120px; height: 40px; }
+    </style></head><body>
+    <iframe id="f1" srcdoc="<!doctype html><html><body style='margin:0'><div style='width:20px;height:20px;background:#ff8800'></div></body></html>"></iframe>
+    <iframe id="f2" srcdoc="<!doctype html><html><body style='margin:0;background:#224488'></body></html>"></iframe>
+    <iframe id="f3" srcdoc="<!doctype html><html><body style='margin:0'><div style='width:40px;height:40px;background:rgba(255,0,0,0.5)'></div></body></html>"></iframe>
+    </body></html>)HTML", Url{});
+    b.render_software();
+    const auto& sw = b.software_renderer();
+    auto px = [&](int x, int y) { return sw.pixels() + (static_cast<size_t>(y) * sw.width() + x) * 4u; };
+    // f1 (y=0..40): top-left 20x20 is orange #ff8800; right side (x=60, y=20) MUST be black #000000 (not white!)
+    CHECK(near_px(px(10, 10), 255, 136, 0, 3, "iframe_f1_box", 10, 10));
+    CHECK(near_px(px(60, 20), 0, 0, 0, 3, "iframe_f1_bg", 60, 20));
+    // f2 (y=40..80): explicit inner body background #224488 fills iframe
+    CHECK(near_px(px(60, 60), 34, 68, 136, 3, "iframe_f2_bg", 60, 60));
+    // f3 (y=80..120): semi-transparent inner box blends over black parent to ~(128, 0, 0); right side stays black
+    CHECK(near_px(px(20, 100), 128, 0, 0, 4, "iframe_f3_alpha", 20, 100));
+    CHECK(near_px(px(80, 100), 0, 0, 0, 3, "iframe_f3_bg", 80, 100));
+    const_cast<Document*>(b.document())->on_node_destroyed = nullptr;
+    // Top-level document with no explicit background still defaults to opaque white
+    Browser top(32, 32, true);
+    top.load_html("<!DOCTYPE html><html><body style='margin:0'></body></html>", Url{});
+    top.render_software();
+    const auto& tsw = top.software_renderer();
+    const uint8_t* tp = tsw.pixels() + (16u * tsw.width() + 16u) * 4u;
+    CHECK(near_px(tp, 255, 255, 255, 3, "toplevel_default_white", 16, 16));
+    const_cast<Document*>(top.document())->on_node_destroyed = nullptr;
+}
+
 } // namespace
 
 void run_gfx_tests() {
@@ -978,6 +1013,7 @@ void run_gfx_tests() {
     test_per_corner_border_radius_pixels();
     test_css_svg_mask_icons();
     test_flex_auto_min_size_carousel();
+    test_transparent_iframe_canvas();
     test_huge_blur();
     test_layers();
     test_huge_filters();

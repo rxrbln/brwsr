@@ -306,6 +306,7 @@ private:
     void update_viewport_metrics();
     void sync_js_visual_viewport();
     void screen_to_doc(float sx, float sy, float& doc_x, float& doc_y) const;
+    Node* hit_test_page(float& doc_x, float& doc_y);
     void preload_html_subresources(std::string_view html);
     void rebuild_scrollable_regions();
     void collect_resources(Node* node);

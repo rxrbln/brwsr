@@ -1090,7 +1090,10 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
         if (op == "setLoop") { mp->loop = (arg == "1"); return "1"; }
         if (op == "currentSrc") return mp->current_src;
         if (op == "getCurrentTime") return std::to_string(mp->current_time);
-        if (op == "getDuration") return std::to_string(mp->duration);
+        if (op == "getDuration") {
+            if (std::isinf(mp->duration)) return "Infinity";
+            return std::to_string(mp->duration);
+        }
         if (op == "getPaused") return mp->paused ? "1" : "0";
         if (op == "getEnded") return mp->ended ? "1" : "0";
         if (op == "getMuted") return mp->muted ? "1" : "0";
@@ -4215,6 +4218,10 @@ void Browser::update() {
             }
             _doc->dirty_layout = false;
             _doc->dirty_paint = true;
+            if (!_iframes.empty()) {
+                // Re-render any iframe whose laid-out content box size changed from its initial 300x150 default
+                render_dirty_iframes();
+            }
         }
         rebuild_scrollable_regions();
         _content_w = _layout ? std::max(_layout->border_box.w, _layout->scroll_w) : _layout_w;
@@ -4774,7 +4781,10 @@ size_t Browser::run_iframe_scripts(uint32_t iframe_nid, int64_t deadline_ms, boo
             }
             ++ran_in_round;
             std::string err;
-            if (!_js.eval_in_iframe(rn, code, sc_url.str(), &err, is_module) && !err.empty()) {
+            // Preserve the iframe document's URL (including query parameters & hash) as its
+            // window.location; only module scripts need the script URL as module base_url.
+            const std::string eval_url = is_module ? sc_url.str() : sit->second.url.str();
+            if (!_js.eval_in_iframe(rn, code, eval_url, &err, is_module) && !err.empty()) {
                 std::fprintf(stderr, "[js-iframe] %s: %s\n", sc_url.str().c_str(), err.c_str());
             }
             if (has_src) {
@@ -4997,6 +5007,14 @@ void Browser::load_iframes(bool allow_remote) {
         sdoc->url_hash = item.sub_url.fragment;
 
         sdoc->join_page(*_doc);
+        sdoc->on_node_destroyed = [this](Node* dn) {
+            if (_destroying) return;
+            if (_doc && _doc->focused_node == dn) _doc->focused_node = nullptr;
+            if (_hovered_node == dn) _hovered_node = nullptr;
+            if (_active_node == dn) _active_node = nullptr;
+            if (_mousedown_node == dn) _mousedown_node = nullptr;
+            _js.notify_node_destroyed(dn);
+        };
 
         IframeState st;
         st.loaded_key = std::move(item.key);
@@ -5111,13 +5129,25 @@ void Browser::render_dirty_iframes() {
                 sdoc->dirty_layout = false;
             }
             DisplayList sdl;
-            build_display_list(it->second.layout.get(), sdl);
+            build_display_list(it->second.layout.get(), sdl, /*transparent_canvas=*/true);
             it->second.sw.resize(iw, ih);
             it->second.sw.render(sdl, _fonts);
             auto img = std::make_shared<Image>();
             img->width = iw;
             img->height = ih;
-            img->rgba.assign(it->second.sw.pixels(), it->second.sw.pixels() + static_cast<size_t>(iw) * ih * 4);
+            const size_t nbytes = static_cast<size_t>(iw) * static_cast<size_t>(ih) * 4u;
+            img->rgba.assign(it->second.sw.pixels(), it->second.sw.pixels() + nbytes);
+            // SoftwareRenderer produces premultiplied RGBA on transparent canvases; un-premultiply
+            // translucent pixels so ImageSampler / GL texture upload see straight RGBA.
+            uint8_t* px = img->rgba.data();
+            for (size_t i = 0; i < nbytes; i += 4u) {
+                const uint32_t a = px[i + 3u];
+                if (a > 0u && a < 255u) {
+                    px[i + 0u] = static_cast<uint8_t>(std::min<uint32_t>(255u, (static_cast<uint32_t>(px[i + 0u]) * 255u + (a >> 1)) / a));
+                    px[i + 1u] = static_cast<uint8_t>(std::min<uint32_t>(255u, (static_cast<uint32_t>(px[i + 1u]) * 255u + (a >> 1)) / a));
+                    px[i + 2u] = static_cast<uint8_t>(std::min<uint32_t>(255u, (static_cast<uint32_t>(px[i + 2u]) * 255u + (a >> 1)) / a));
+                }
+            }
             n->media_image = std::move(img);
             sdoc->dirty_paint = false;
             _doc->dirty_paint = true;
@@ -5142,11 +5172,13 @@ void Browser::load_media_element(Node* node, std::string_view override_src, bool
     MediaElementPlayer* mp = ensure_media_player(node);
     if (!mp) return;
     std::string raw(override_src);
+    std::string mime_hint(node->attr("type"));
     if (raw.empty()) raw = std::string(node->attr("src"));
     if (raw.empty()) {
         for (const auto& ch : node->children) {
             if (ch->is_element() && ch->tag == "source" && ch->has_attr("src")) {
                 raw = std::string(ch->attr("src"));
+                if (mime_hint.empty()) mime_hint = std::string(ch->attr("type"));
                 break;
             }
         }
@@ -5157,15 +5189,46 @@ void Browser::load_media_element(Node* node, std::string_view override_src, bool
     const bool is_remote = (u.scheme == "http" || u.scheme == "https");
     if (!allow_remote && is_remote) return;
     const std::string ustr = u.str();
-    if ((mp->ready_state > 0 || (mp->network_state == 3 && override_src.empty())) && mp->current_src == ustr) return;
+    if ((mp->ready_state > 0 || mp->is_live_stream() || (mp->network_state == 3 && override_src.empty())) && mp->current_src == ustr) return;
     if (!_initial_load_done && is_remote &&
         initial_load_elapsed_ms() >= kInitialLoadTotalBudgetMs) return;
     if (!mp->current_src.empty() && mp->current_src != ustr) {
+        mp->stop_live_stream();
         mp->ready_state = 0;
         mp->current_time = 0.0;
         if (!_headless) _audio.clear();
     }
     mp->current_src = ustr;
+#ifndef BRWSR_KRNL
+    if (is_remote && node->tag == "audio") {
+        // Use bounded incremental live HTTP streaming for remote <audio> streams
+        // (Icecast/Shoutcast MP3/AAC/Ogg/FLAC/WAV and extensionless live endpoints)
+        // so infinite radio streams start playing immediately without buffering to EOF.
+        std::string p_low = ascii_lower(u.path);
+        std::string m_low = ascii_lower(mime_hint);
+        auto ends_with_ci = [](const std::string& s, std::string_view suf) {
+            return s.size() >= suf.size() && s.compare(s.size() - suf.size(), suf.size(), suf) == 0;
+        };
+        const bool needs_container_demux =
+            ends_with_ci(p_low, ".mp4") || ends_with_ci(p_low, ".m4a") || ends_with_ci(p_low, ".m4v") ||
+            ends_with_ci(p_low, ".webm") || ends_with_ci(p_low, ".mkv") ||
+            ends_with_ci(p_low, ".m3u8") || ends_with_ci(p_low, ".mpd") ||
+            m_low.find("mp4") != std::string::npos || m_low.find("webm") != std::string::npos ||
+            m_low.find("mpegurl") != std::string::npos;
+        if (!needs_container_demux) {
+            if (mp->start_live_stream(_http, u, node, mime_hint)) {
+                if (node->has_attr("autoplay")) {
+                    if (!_headless && !_audio.is_open()) _audio.open(48000, 2);
+                    mp->play();
+                    _js.dispatch_event(node, "play");
+                }
+                mp->sync_node_ui(node);
+                if (_doc) { _doc->dirty_paint = true; _dirty_present = true; }
+                return;
+            }
+        }
+    }
+#endif
     if (allow_async && !_headless && is_remote) {
         for (const auto& kv : _pending_async_media) {
             if (kv.second.node_id == node->id && kv.second.url == ustr) return;
@@ -5260,9 +5323,16 @@ bool Browser::tick_media_players(float dt_sec) {
     for (auto& kv : _media_players) {
         Node* n = _doc->find_by_node_id(kv.first);
         if (!n || !kv.second) continue;
+        const int prev_ready = kv.second->ready_state;
         bool timeupdate = false, ended = false;
         if (kv.second->tick(static_cast<double>(dt_sec), _headless ? nullptr : &_audio, n, timeupdate, ended)) {
             any_dirty = true;
+        }
+        if (prev_ready == 0 && kv.second->ready_state >= 3) {
+            _js.dispatch_event(n, "loadedmetadata");
+            _js.dispatch_event(n, "canplay");
+            _js.dispatch_event(n, "canplaythrough");
+            if (!kv.second->paused) _js.dispatch_event(n, "playing");
         }
         if (timeupdate) _js.dispatch_event(n, "timeupdate");
         if (ended) _js.dispatch_event(n, "ended");
@@ -6125,7 +6195,7 @@ void Browser::update_hover(int mx, int my, const InputEvent* src_ev) {
     Node* hit = nullptr;
     if (static_cast<float>(my) >= ch) {
         screen_to_doc(static_cast<float>(mx), static_cast<float>(my), dx, dy);
-        hit = const_cast<Node*>(_layout->hit_test(dx, dy));
+        hit = hit_test_page(dx, dy);
     }
 
     const bool ctrl = src_ev ? src_ev->ctrl : false;
@@ -6395,7 +6465,7 @@ void Browser::handle_mouse_down(const InputEvent& ev) {
 
     float dx = 0.0f, dy = 0.0f;
     screen_to_doc(static_cast<float>(ev.x), static_cast<float>(ev.y), dx, dy);
-    Node* hit = const_cast<Node*>(_layout->hit_test(dx, dy));
+    Node* hit = hit_test_page(dx, dy);
     _mousedown_node = hit;
     if (!hit) {
         focus_node(nullptr);
@@ -6494,7 +6564,7 @@ void Browser::handle_mouse_up(const InputEvent& ev) {
     Node* hit = nullptr;
     if (static_cast<float>(ev.y) >= chrome_height()) {
         screen_to_doc(static_cast<float>(ev.x), static_cast<float>(ev.y), dx, dy);
-        hit = const_cast<Node*>(_layout->hit_test(dx, dy));
+        hit = hit_test_page(dx, dy);
     }
 
     if (hit) {
@@ -6548,6 +6618,29 @@ void Browser::handle_click(int mx, int my) {
     mu.type = EventType::MouseUp; mu.x = mx; mu.y = my; mu.button = 0; mu.buttons_mask = 0;
     handle_mouse_up(mu);
     flush_pending_navigation();
+}
+
+Node* Browser::hit_test_page(float& dx, float& dy) {
+    if (!_layout) return nullptr;
+    Node* hit = const_cast<Node*>(_layout->hit_test(dx, dy));
+    if (hit && hit->is_element() && hit->tag == "iframe") {
+        auto it = _iframes.find(hit->id);
+        if (it != _iframes.end() && it->second.layout) {
+            if (const LayoutBox* ib = _layout->find_box(hit)) {
+                const float ix = dx - ib->content_box.x;
+                const float iy = dy - ib->content_box.y;
+                if (ix >= 0.0f && iy >= 0.0f &&
+                    ix <= ib->content_box.w && iy <= ib->content_box.h) {
+                    if (const Node* inner = it->second.layout->hit_test(ix, iy)) {
+                        dx = ix;
+                        dy = iy;
+                        return const_cast<Node*>(inner);
+                    }
+                }
+            }
+        }
+    }
+    return hit;
 }
 
 void Browser::activate_element(Node* hit, const InputEvent& ev, float dx, float dy) {
@@ -8456,7 +8549,7 @@ bool Browser::has_active_work() const {
     if (_banner_timer_sec > 0.0f || _zoom_animating) return true;
     if (std::hypot(_vel_x, _vel_y) >= 12.0f) return true;
     for (const auto& kv : _media_players) {
-        if (kv.second && !kv.second->paused) return true;
+        if (kv.second && (!kv.second->paused || (kv.second->is_live_stream() && kv.second->network_state == 2))) return true;
     }
     if (_js.has_pending_work()) return true;
     return false;

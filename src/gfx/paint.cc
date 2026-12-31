@@ -962,12 +962,18 @@ void paint_box_self(const LayoutBox& box, std::vector<DrawCmd>& out, float op, b
         DisplayList::push_clip_into(out, pb, clip_radii);
     }
 
-    // 5. Image / inline SVG payload (including deferred below-the-fold SVGs)
-    if (st.visible && box.image && box.image->has_content()) {
+    // 5. Image / inline SVG payload (including deferred below-the-fold SVGs and live iframe/canvas/video media_image)
+    std::shared_ptr<Image> draw_img = box.image;
+    if (box.node && box.node->is_element() &&
+        (box.node->tag == "iframe" || box.node->tag == "canvas" || box.node->tag == "video") &&
+        box.node->media_image && box.node->media_image->valid()) {
+        draw_img = box.node->media_image;
+    }
+    if (st.visible && draw_img && draw_img->has_content()) {
         DrawCmd cmd;
         cmd.op = DrawOp::Image;
         cmd.rect = cb;
-        cmd.image = box.image;
+        cmd.image = std::move(draw_img);
         cmd.object_fit = st.object_fit;
         cmd.opacity = op;
         cmd.radii = {
@@ -1571,7 +1577,7 @@ void paint_stacking_context(const LayoutBox& box, std::vector<DrawCmd>& target,
 
 } // namespace
 
-void build_display_list(const LayoutBox* root, DisplayList& out) {
+void build_display_list(const LayoutBox* root, DisplayList& out, bool transparent_canvas) {
     out.cmds.clear();
     out.sticky_layers.clear();
     out.fixed_cmds.clear();
@@ -1590,7 +1596,19 @@ void build_display_list(const LayoutBox* root, DisplayList& out) {
             }
         }
     }
-    if (clear.transparent()) clear = Color::white();
+    if (!transparent_canvas) {
+        if (clear.transparent()) {
+            clear = Color::white();
+        } else if (clear.a < 255) {
+            // Top-level canvas backdrop is opaque white (CSS Backgrounds L3 §2.11.2)
+            const uint32_t a = clear.a;
+            const uint32_t inv = 255u - a;
+            clear = Color::rgb(
+                static_cast<uint8_t>((static_cast<uint32_t>(clear.r) * a + 255u * inv + 127u) / 255u),
+                static_cast<uint8_t>((static_cast<uint32_t>(clear.g) * a + 255u * inv + 127u) / 255u),
+                static_cast<uint8_t>((static_cast<uint32_t>(clear.b) * a + 255u * inv + 127u) / 255u));
+        }
+    }
     out.clear_color = clear;
     out.content_height = std::max(root->border_box.h, root->scroll_h);
 

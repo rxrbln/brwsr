@@ -7,6 +7,8 @@
 #ifndef BRWSR_KRNL
 #include "browser/async_host.h"
 #include <chrono>
+#else
+#include "libc/time.h"
 #endif
 #include "gfx/gl_renderer.h"
 #include "gfx/image.h"
@@ -351,7 +353,12 @@ int main(int argc, char** argv) {
 
     std::vector<brwsr::InputEvent> events;
     std::string last_title = browser.window_title();
-    auto prev_frame = std::chrono::steady_clock::now();
+    auto krnl_now_ms = []() -> int64_t {
+        struct timespec ts{};
+        if (::clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0;
+        return static_cast<int64_t>(ts.tv_sec) * 1000LL + static_cast<int64_t>(ts.tv_nsec / 1000000L);
+    };
+    int64_t prev_frame_ms = krnl_now_ms();
     bool wait_next = false;
     bool running = true;
     while (running) {
@@ -374,9 +381,9 @@ int main(int argc, char** argv) {
         }
         if (!running) break;
 
-        auto now_frame = std::chrono::steady_clock::now();
-        float dt_sec = std::clamp(std::chrono::duration<float>(now_frame - prev_frame).count(), 0.001f, 0.1f);
-        prev_frame = now_frame;
+        int64_t now_frame_ms = krnl_now_ms();
+        float dt_sec = std::clamp(static_cast<float>(now_frame_ms - prev_frame_ms) * 0.001f, 0.001f, 0.1f);
+        prev_frame_ms = now_frame_ms;
         if (browser.tick_frame(true, dt_sec)) {
             std::string cur_title = browser.window_title();
             if (cur_title != last_title) {
