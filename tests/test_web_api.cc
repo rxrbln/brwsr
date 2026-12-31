@@ -176,6 +176,41 @@ void test_element_interfaces() {
          "vp.dispatchEvent(e); [...z, e.defaultPrevented, e.getModifierState('Shift'), e.getModifierState('Alt')].join()", "true,true,false,true,true,false");
 }
 
+// Request and Response share the Body of the Fetch Standard
+void test_fetch_body() {
+    Page p("<html><body></body></html>");
+    p.eval("globalThis.out = [];"
+           "const say = (n, v) => Promise.resolve(v).then(x => out.push(n + '=' + x), e => out.push(n + '!' + e.name));"
+           "const form = new FormData(); form.append('a', '1\\r\\n2'); form.append('q\"', ''); form.append('f', new Blob(['\\u00e4'], { type: 'x/y' }), 'n.txt');"
+           "const post = (body, more) => new Request('/r?q', Object.assign({ method: 'post', body }, more));"
+           "(async () => {"
+           " const j = post('{\"a\":[1]}'), copy = j.clone();"
+           " await say('url', j.url + ' ' + j.method + ' ' + j.headers.get('content-type') + ' ' + j.destination + '|' + j.bodyUsed);"
+           " await say('json', j.json().then(v => v.a[0])); await say('used', j.bodyUsed); await say('again', j.text()); await say('copy', copy.text());"
+           " await say('form', post(form).formData().then(async f => JSON.stringify([f.get('a'), f.get('q\"'), f.get('f').name, f.get('f').type, await f.get('f').text()])));"
+           " await say('query', post(new URLSearchParams('x=1&y=%20')).formData().then(f => [...f].join('|')));"
+           " await say('noform', post('x').formData());"
+           " await say('buffer', post(new Uint8Array([1, 2, 3]).subarray(1)).arrayBuffer().then(b => new Uint8Array(b).join()));"
+           " const from = post('moved'), to = new Request(from, { headers: { b: '2', A: '1' } });"
+           " await say('moved', to.text().then(t => t + ' ' + from.bodyUsed + ' ' + [...to.headers].join('|')));"
+           " const s = new ReadableStream({ start(c) { c.enqueue(new Uint8Array([104])); c.enqueue(new Uint8Array([105])); c.close(); } });"
+           " const r = new Response(s), twin = r.clone(); await say('stream', Promise.all([r.text(), twin.text()]));"
+           " const half = new Response('ab'); const reader = half.body.getReader(); await reader.read(); reader.releaseLock(); await say('read', half.text());"
+           " await say('badjson', new Response('<html>').json()); await say('nobody', new Response().json());"
+           " await say('null', [new Response().body, new Request('/').body, new Response('').body === null]);"
+           " await say('ctor', [new Response('x').headers.get('content-type'), new Response('x').statusText === '', Response.json([1]).headers.get('content-type'), Response.error().status, Response.redirect('/z').headers.get('location')]);"
+           "})()");
+    CHECK(p.expect("out.slice(0, 5).join('\\n')", "url=https://example.com/r?q POST text/plain;charset=UTF-8 |false\njson=1\nused=true\nagain!TypeError\ncopy={\"a\":[1]}"));
+    CHECK(p.expect("out.slice(5, 9).join('\\n')", "form=[\"1\\r\\n2\",\"\",\"n.txt\",\"x/y\",\"\xc3\xa4\"]\nquery=x,1|y, \nnoform!TypeError\nbuffer=2,3"));
+    CHECK(p.expect("out.slice(9, 14).join('\\n')", "moved=moved true a,1|b,2\nstream=hi,hi\nread!TypeError\nbadjson!SyntaxError\nnobody!SyntaxError"));
+    CHECK(p.expect("out.slice(14).join('\\n')", "null=,,false\nctor=text/plain;charset=UTF-8,true,application/json,0,https://example.com/z"));
+    CHECK(p.expect("[() => new Request('/', { body: 'x' }), () => new Request('http://['), () => new Request('/', { method: 'TRACE' }), () => new Response('x', { status: 204 }),"
+                   " () => new Response('', { status: 99 }), () => new Headers({ 'a b': '1' })].map(f => { try { f(); return 'none'; } catch (e) { return e.name; } }).join()",
+                   "TypeError,TypeError,TypeError,TypeError,RangeError,TypeError"));
+    CHECK(p.expect("const h = new Headers(new Map([['X', ' 1 ']])); h.append('x', '2'); h.append('Set-Cookie', 'a'); h.append('set-cookie', 'b'); [...h].join('|') + h.getSetCookie().length",
+                   "set-cookie,a|set-cookie,b|x,1, 22"));
+}
+
 } // namespace
 
 void run_web_api_tests() {
@@ -185,4 +220,5 @@ void run_web_api_tests() {
     test_raw_text_markup();
     test_immediate_scripts();
     test_element_interfaces();
+    test_fetch_body();
 }
