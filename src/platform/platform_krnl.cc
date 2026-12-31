@@ -5,35 +5,79 @@
 #include "platform/platform.h"
 
 #include <algorithm>
+#include <atomic>
+#include <cstdint>
 #include "GL/gl.h"
 #include "abi/wm.h"
+#include "libc/fcntl.h"
+#include "libc/poll.h"
+#include "libc/time.h"
 #include "libc/unistd.h"
 
 namespace brwsr {
 
+namespace {
+
+std::atomic<int>  g_wake_wfd{-1};
+std::atomic<bool> g_wake_pending{false};
+
+int64_t krnl_monotonic_ms() {
+    struct timespec ts{};
+    if (::clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0;
+    return static_cast<int64_t>(ts.tv_sec) * 1000LL + static_cast<int64_t>(ts.tv_nsec / 1000000L);
+}
+
+} // namespace
+
 struct PlatformWindow::Impl {
-    int  w = 1024, h = 768;
-    bool gl_ok = false;
-    bool fullscreen = false;
+    int     w = 1024, h = 768;
+    bool    gl_ok = false;
+    bool    fullscreen = false;
+    int     wake_rfd = -1;
+    int     wake_wfd = -1;
+    int64_t last_activity_ms = 0;
 };
 
 PlatformWindow::PlatformWindow() : _impl(std::make_unique<Impl>()) {}
 PlatformWindow::~PlatformWindow() { destroy(); }
 
 bool PlatformWindow::create(const std::string& title, int width, int height, bool want_gl) {
-    (void)title;
     (void)want_gl;
+    destroy();
     _impl->w = width;
     _impl->h = height;
+    if (!title.empty()) glWindowTitle(title.c_str());
     if (!glCreateWindowContext(GL_TRUE, width, height)) {
         if (!glCreateContext()) return false;
     }
     _impl->gl_ok = true;
+    int fds[2] = {-1, -1};
+    if (::pipe2(fds, O_NONBLOCK | O_CLOEXEC) == 0) {
+        _impl->wake_rfd = fds[0];
+        _impl->wake_wfd = fds[1];
+        g_wake_pending.store(false, std::memory_order_release);
+        g_wake_wfd.store(fds[1], std::memory_order_release);
+    }
+    _impl->last_activity_ms = krnl_monotonic_ms();
     return true;
 }
 
 void PlatformWindow::destroy() {
-    _impl->gl_ok = false;
+    if (_impl->wake_wfd >= 0) {
+        int expected = _impl->wake_wfd;
+        (void)g_wake_wfd.compare_exchange_strong(expected, -1, std::memory_order_acq_rel);
+        g_wake_pending.store(false, std::memory_order_release);
+        ::close(_impl->wake_wfd);
+        _impl->wake_wfd = -1;
+    }
+    if (_impl->wake_rfd >= 0) {
+        ::close(_impl->wake_rfd);
+        _impl->wake_rfd = -1;
+    }
+    if (_impl->gl_ok) {
+        glDestroyContext();
+        _impl->gl_ok = false;
+    }
 }
 
 void PlatformWindow::set_title(const std::string&) {}
@@ -46,6 +90,7 @@ int  PlatformWindow::width() const { return _impl->w; }
 int  PlatformWindow::height() const { return _impl->h; }
 
 void PlatformWindow::poll_events(std::vector<InputEvent>& out) {
+    const size_t before = out.size();
     abi::WmEvent ev{};
     while (glPollWmEvent(&ev, sizeof(ev)) == static_cast<int>(sizeof(ev))) {
         InputEvent ie;
@@ -147,16 +192,65 @@ void PlatformWindow::poll_events(std::vector<InputEvent>& out) {
             break;
         }
     }
+    if (out.size() > before) {
+        _impl->last_activity_ms = krnl_monotonic_ms();
+    }
 }
 
 void PlatformWindow::wait_events(std::vector<InputEvent>& out, int timeout_ms) {
     poll_events(out);
     if (!out.empty() || timeout_ms <= 0) return;
-    sleep_ms(std::min(timeout_ms, 8));
-    poll_events(out);
+
+    const int64_t start_ms = krnl_monotonic_ms();
+    const int64_t deadline_ms = start_ms + static_cast<int64_t>(timeout_ms);
+
+    for (;;) {
+        const int64_t now_ms = krnl_monotonic_ms();
+        const int64_t rem_ms = deadline_ms - now_ms;
+        if (rem_ms <= 0) break;
+
+        // libgl exposes non-blocking glPollWmEvent() (wm-srv polls input at ~16ms and does not
+        // yet implement kServePoll on /wm/session). Block in kernel poll() on our wakeup pipe
+        // for zero-latency wake_event_loop() wakeups, with adaptive idle backoff (16 -> 32 -> 64ms)
+        // so idle ULV devices do not spin at 8ms intervals.
+        const int64_t idle_ms = (now_ms >= _impl->last_activity_ms) ? (now_ms - _impl->last_activity_ms) : 0;
+        int slice_ms = (idle_ms < 250) ? 16 : (idle_ms < 2000 ? 32 : 64);
+        if (rem_ms < static_cast<int64_t>(slice_ms)) slice_ms = static_cast<int>(rem_ms);
+        if (slice_ms < 1) slice_ms = 1;
+
+        if (_impl->wake_rfd >= 0) {
+            struct pollfd pfd{};
+            pfd.fd = _impl->wake_rfd;
+            pfd.events = POLLIN;
+            pfd.revents = 0;
+            const int pr = ::poll(&pfd, 1, slice_ms);
+            if (pr > 0 && (pfd.revents & POLLIN) != 0) {
+                uint8_t drain[64];
+                while (::read(_impl->wake_rfd, drain, sizeof(drain)) > 0) {}
+                g_wake_pending.store(false, std::memory_order_release);
+                _impl->last_activity_ms = krnl_monotonic_ms();
+                poll_events(out);
+                return;
+            }
+        } else {
+            sleep_ms(slice_ms);
+        }
+
+        poll_events(out);
+        if (!out.empty()) return;
+    }
 }
 
-void PlatformWindow::wake_event_loop() {}
+void PlatformWindow::wake_event_loop() {
+    const int wfd = g_wake_wfd.load(std::memory_order_acquire);
+    if (wfd < 0) return;
+    if (!g_wake_pending.exchange(true, std::memory_order_acq_rel)) {
+        const uint8_t b = 1u;
+        if (::write(wfd, &b, 1) < 0) {
+            g_wake_pending.store(false, std::memory_order_release);
+        }
+    }
+}
 
 void PlatformWindow::swap_gl() {
     if (_impl->gl_ok) glSwapBuffers(true);

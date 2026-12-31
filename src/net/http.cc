@@ -4024,6 +4024,47 @@ HttpResponse HttpClient::send(const HttpRequest& req, int max_redirects, CancelT
                           true, true, effective_cancel(cancel), req.priority);
 }
 
+static bool is_cors_safelisted_response_header(std::string_view lower_name) {
+    return lower_name == "cache-control" || lower_name == "content-language" ||
+           lower_name == "content-length" || lower_name == "content-type" ||
+           lower_name == "expires" || lower_name == "last-modified" ||
+           lower_name == "pragma";
+}
+
+// Fetch Standard §4.6: CORS-filtered response exposes only CORS-safelisted response headers
+// plus names listed in Access-Control-Expose-Headers (or '*' when credentials mode != include),
+// and never exposes Set-Cookie / Set-Cookie2.
+static void filter_cors_response_headers(HttpResponse& res, bool credentials) {
+    bool expose_all = false;
+    std::unordered_set<std::string> exposed;
+    if (auto it = res.headers.find("access-control-expose-headers"); it != res.headers.end()) {
+        std::string_view csv = it->second;
+        size_t pos = 0;
+        while (pos < csv.size()) {
+            size_t comma = csv.find(',', pos);
+            if (comma == std::string_view::npos) comma = csv.size();
+            std::string_view tok = trim_view(csv.substr(pos, comma - pos));
+            pos = comma + 1;
+            if (tok.empty()) continue;
+            if (tok == "*" && !credentials) {
+                expose_all = true;
+            } else {
+                std::string lt = ascii_lower(tok);
+                if (lt != "set-cookie" && lt != "set-cookie2") {
+                    exposed.insert(std::move(lt));
+                }
+            }
+        }
+    }
+    for (auto it = res.headers.begin(); it != res.headers.end(); ) {
+        const std::string& k = it->first;
+        const bool keep = (k != "set-cookie" && k != "set-cookie2") &&
+                          (expose_all || is_cors_safelisted_response_header(k) || exposed.count(k) != 0u);
+        if (!keep) it = res.headers.erase(it);
+        else ++it;
+    }
+}
+
 HttpResponse HttpClient::send_cors(const HttpRequest& req, std::string_view page_origin,
                                    bool credentials, int max_redirects, CancelToken cancel) {
     return send_cors(req, page_origin, FetchMode::Cors,
@@ -4057,17 +4098,9 @@ HttpResponse HttpClient::send_cors(const HttpRequest& req, std::string_view page
         return fetch_file(req.url);
     }
 
-    // Private Network Access (PNA) / SSRF protection
-    if (enforce_pna && orig_url.valid && !is_pna_allowed(orig_url, req.url)) {
-        HttpResponse blocked;
-        blocked.final_url = req.url;
-        blocked.error = "Blocked by Private Network Access policy";
-        return blocked;
-    }
-
-    std::string meth = req.method.empty() ? std::string("GET") : req.method;
-    for (char& c : meth) if (c >= 'a' && c <= 'z') c = static_cast<char>(c - ('a' - 'A'));
-    if (!is_valid_http_token(meth)) {
+    std::string cur_meth = req.method.empty() ? std::string("GET") : req.method;
+    for (char& c : cur_meth) if (c >= 'a' && c <= 'z') c = static_cast<char>(c - ('a' - 'A'));
+    if (!is_valid_http_token(cur_meth)) {
         HttpResponse blocked;
         blocked.final_url = req.url;
         blocked.error = "Invalid HTTP method";
@@ -4075,138 +4108,228 @@ HttpResponse HttpClient::send_cors(const HttpRequest& req, std::string_view page
     }
 
     // Fetch Standard §2.2.2: strip forbidden request-header names and invalid/CTL headers.
-    std::vector<std::pair<std::string, std::string>> safe_hdrs;
-    safe_hdrs.reserve(req.headers.size());
+    std::vector<std::pair<std::string, std::string>> cur_hdrs;
+    cur_hdrs.reserve(req.headers.size());
     for (const auto& kv : req.headers) {
         std::string_view kn = trim_view(kv.first);
         if (!is_valid_http_token(kn) || has_ctl_chars(kv.second)) continue;
         if (is_fetch_forbidden_header(kn)) continue;
-        safe_hdrs.emplace_back(std::string(kn), kv.second);
+        cur_hdrs.emplace_back(std::string(kn), kv.second);
     }
 
-    const std::string target_origin = req.url.origin();
-    const bool is_same_origin = !orig.empty() && ascii_ieq(target_origin, orig);
-    const bool is_same_site = orig_url.valid ? urls_same_site(orig_url, req.url) : false;
+    Url cur_url = req.url;
+    std::string cur_body = req.body;
+    std::string cur_origin(orig);
+    bool tainted_origin = false;
+    bool was_cross_origin = false;
+    const bool cors_creds = (credentials == FetchCredentials::Include);
+    const int hop_limit = std::max(0, max_redirects);
 
-    const bool send_cookies = (credentials == FetchCredentials::Include) ||
-                              (credentials == FetchCredentials::SameOrigin && is_same_origin);
-
-    if (is_same_origin) {
-        if (meth == "GET" && safe_hdrs.empty() && req.body.empty() &&
-            req.priority == HttpPriority::Normal && send_cookies) {
-            return fetch(req.url, max_redirects, req.xhr, eff_cancel);
-        }
-        return fetch_uncached(req.url, max_redirects, req.xhr, meth, &safe_hdrs, req.body,
-                              send_cookies, true, eff_cancel, req.priority);
-    }
-
-    // Cross-origin request handling
-    if (mode == FetchMode::SameOrigin) {
-        HttpResponse blocked;
-        blocked.final_url = req.url;
-        blocked.error = "CORS blocked: request mode is same-origin";
-        return blocked;
-    }
-
-    if (mode == FetchMode::NoCors) {
-        if (!cors_is_simple_method(meth)) {
+    for (int hop = 0; hop <= hop_limit; ++hop) {
+        // Private Network Access (PNA) / SSRF protection on every hop
+        if (enforce_pna && orig_url.valid && !is_pna_allowed(orig_url, cur_url)) {
             HttpResponse blocked;
-            blocked.final_url = req.url;
-            blocked.error = "CORS blocked: non-simple method in no-cors mode";
+            blocked.final_url = cur_url;
+            blocked.error = "Blocked by Private Network Access policy";
             return blocked;
         }
-        std::vector<std::pair<std::string, std::string>> simple_hdrs;
-        for (const auto& kv : safe_hdrs) {
-            if (cors_is_simple_header(kv.first, kv.second)) simple_hdrs.push_back(kv);
-        }
-        if (meth == "POST" && !orig.empty()) {
-            simple_hdrs.emplace_back("Origin", std::string(orig));
-        }
-        HttpResponse raw = fetch_uncached(req.url, max_redirects, true, meth, &simple_hdrs, req.body,
-                                          send_cookies, is_same_site, eff_cancel, req.priority);
-        if (!raw.error.empty()) return raw;
-        // Fetch Standard §4.6: opaque filtered response hides status, headers, and body from JS.
-        HttpResponse opaque;
-        opaque.status = 0;
-        opaque.final_url = req.url;
-        return opaque;
-    }
 
-    const bool cors_creds = (credentials == FetchCredentials::Include);
+        const std::string target_origin = cur_url.origin();
+        const bool is_same_origin = !tainted_origin && !orig.empty() && ascii_ieq(target_origin, orig);
+        const bool is_same_site = orig_url.valid ? urls_same_site(orig_url, cur_url) : false;
+        const bool send_cookies = (credentials == FetchCredentials::Include) ||
+                                  (credentials == FetchCredentials::SameOrigin && is_same_origin);
 
-    std::vector<std::string> non_simple_hdrs;
-    for (const auto& kv : safe_hdrs) {
-        if (!cors_is_simple_header(kv.first, kv.second)) {
-            std::string lh = ascii_lower(trim_view(kv.first));
-            if (std::find(non_simple_hdrs.begin(), non_simple_hdrs.end(), lh) == non_simple_hdrs.end()) {
-                non_simple_hdrs.push_back(std::move(lh));
-            }
-        }
-    }
-    std::sort(non_simple_hdrs.begin(), non_simple_hdrs.end());
-
-    // Fetch Standard: OPTIONS preflight for non-simple cross-origin requests, with Max-Age cache
-    if (!cors_is_simple_request(meth, safe_hdrs)) {
-        const std::string req_url_s = req.url.str();
-        const int64_t now_ep = current_epoch_sec();
-        bool preflight_cached = false;
-        {
-#ifndef BRWSR_KRNL
-            std::lock_guard<std::mutex> lk(_cors_mu);
-#endif
-            preflight_cached = _cors_preflight_cache.lookup(orig, req_url_s, meth, non_simple_hdrs, cors_creds, now_ep);
-        }
-
-        if (!preflight_cached) {
-            std::vector<std::pair<std::string, std::string>> pre_hdrs;
-            pre_hdrs.emplace_back("Origin", std::string(orig));
-            pre_hdrs.emplace_back("Access-Control-Request-Method", meth);
-            if (!non_simple_hdrs.empty()) {
-                std::string joined;
-                for (size_t i = 0; i < non_simple_hdrs.size(); ++i) {
-                    if (i) joined += ", ";
-                    joined += non_simple_hdrs[i];
+        HttpResponse res;
+        if (is_same_origin) {
+            if (hop == 0 && cur_meth == "GET" && cur_hdrs.empty() && cur_body.empty() &&
+                req.priority == HttpPriority::Normal && send_cookies) {
+                res = fetch(cur_url, 0, req.xhr, eff_cancel);
+                // Never bypass CORS via a cached response that previously followed a cross-origin redirect.
+                if (res.final_url.valid && !ascii_ieq(res.final_url.origin(), orig)) {
+                    res = fetch_uncached(cur_url, 0, req.xhr, cur_meth, &cur_hdrs, cur_body,
+                                         send_cookies, true, eff_cancel, req.priority);
                 }
-                pre_hdrs.emplace_back("Access-Control-Request-Headers", std::move(joined));
+            } else {
+                res = fetch_uncached(cur_url, 0, req.xhr, cur_meth, &cur_hdrs, cur_body,
+                                     send_cookies, true, eff_cancel, req.priority);
             }
-            HttpResponse pre_res = fetch_uncached(req.url, 0, true, "OPTIONS", &pre_hdrs, {}, false, false, eff_cancel);
-            if (!cors_check_preflight(pre_res, orig, meth, non_simple_hdrs, cors_creds)) {
+        } else {
+            was_cross_origin = true;
+            if (mode == FetchMode::SameOrigin) {
                 HttpResponse blocked;
-                blocked.final_url = req.url;
-                blocked.error = "CORS preflight rejected";
+                blocked.final_url = cur_url;
+                blocked.error = "CORS blocked: request mode is same-origin";
                 return blocked;
             }
-            int64_t max_age = 0;
-            if (cors_parse_max_age(pre_res, max_age) && max_age > 0) {
+
+            if (mode == FetchMode::NoCors) {
+                if (!cors_is_simple_method(cur_meth)) {
+                    HttpResponse blocked;
+                    blocked.final_url = cur_url;
+                    blocked.error = "CORS blocked: non-simple method in no-cors mode";
+                    return blocked;
+                }
+                std::vector<std::pair<std::string, std::string>> simple_hdrs;
+                for (const auto& kv : cur_hdrs) {
+                    if (cors_is_simple_header(kv.first, kv.second)) simple_hdrs.push_back(kv);
+                }
+                if (cur_meth == "POST" && !cur_origin.empty()) {
+                    simple_hdrs.emplace_back("Origin", cur_origin);
+                }
+                res = fetch_uncached(cur_url, 0, true, cur_meth, &simple_hdrs, cur_body,
+                                     send_cookies, is_same_site, eff_cancel, req.priority);
+                if (!res.error.empty()) return res;
+            } else {
+                // FetchMode::Cors
+                std::vector<std::string> non_simple_hdrs;
+                for (const auto& kv : cur_hdrs) {
+                    if (!cors_is_simple_header(kv.first, kv.second)) {
+                        std::string lh = ascii_lower(trim_view(kv.first));
+                        if (std::find(non_simple_hdrs.begin(), non_simple_hdrs.end(), lh) == non_simple_hdrs.end()) {
+                            non_simple_hdrs.push_back(std::move(lh));
+                        }
+                    }
+                }
+                std::sort(non_simple_hdrs.begin(), non_simple_hdrs.end());
+
+                if (!cors_is_simple_request(cur_meth, cur_hdrs)) {
+                    const std::string req_url_s = cur_url.str();
+                    const int64_t now_ep = current_epoch_sec();
+                    bool preflight_cached = false;
+                    {
 #ifndef BRWSR_KRNL
-                std::lock_guard<std::mutex> lk(_cors_mu);
+                        std::lock_guard<std::mutex> lk(_cors_mu);
 #endif
-                _cors_preflight_cache.store(orig, req_url_s, meth, non_simple_hdrs, cors_creds,
-                                            max_age, current_epoch_sec());
+                        preflight_cached = _cors_preflight_cache.lookup(cur_origin, req_url_s, cur_meth,
+                                                                        non_simple_hdrs, cors_creds, now_ep);
+                    }
+
+                    if (!preflight_cached) {
+                        std::vector<std::pair<std::string, std::string>> pre_hdrs;
+                        if (!cur_origin.empty()) pre_hdrs.emplace_back("Origin", cur_origin);
+                        pre_hdrs.emplace_back("Access-Control-Request-Method", cur_meth);
+                        if (!non_simple_hdrs.empty()) {
+                            std::string joined;
+                            for (size_t i = 0; i < non_simple_hdrs.size(); ++i) {
+                                if (i) joined += ", ";
+                                joined += non_simple_hdrs[i];
+                            }
+                            pre_hdrs.emplace_back("Access-Control-Request-Headers", std::move(joined));
+                        }
+                        HttpResponse pre_res = fetch_uncached(cur_url, 0, true, "OPTIONS", &pre_hdrs, {},
+                                                              false, is_same_site, eff_cancel);
+                        if (!cors_check_preflight(pre_res, cur_origin, cur_meth, non_simple_hdrs, cors_creds)) {
+                            HttpResponse blocked;
+                            blocked.final_url = cur_url;
+                            blocked.error = "CORS preflight rejected";
+                            return blocked;
+                        }
+                        int64_t max_age = 0;
+                        if (cors_parse_max_age(pre_res, max_age) && max_age > 0) {
+#ifndef BRWSR_KRNL
+                            std::lock_guard<std::mutex> lk(_cors_mu);
+#endif
+                            _cors_preflight_cache.store(cur_origin, req_url_s, cur_meth, non_simple_hdrs,
+                                                        cors_creds, max_age, current_epoch_sec());
+                        }
+                    }
+                }
+
+                std::vector<std::pair<std::string, std::string>> actual_hdrs = cur_hdrs;
+                if (!cur_origin.empty()) {
+                    actual_hdrs.emplace_back("Origin", cur_origin);
+                }
+
+                res = fetch_uncached(cur_url, 0, true, cur_meth, &actual_hdrs, cur_body,
+                                     send_cookies, is_same_site, eff_cancel, req.priority);
+                if (!cors_check_response(res, cur_origin, cors_creds)) {
+                    HttpResponse blocked;
+                    blocked.final_url = res.final_url.valid ? res.final_url : cur_url;
+                    blocked.error = "CORS blocked: Access-Control-Allow-Origin check failed";
+                    return blocked;
+                }
             }
         }
+
+        // Fetch Standard §4.4: handle 3xx redirects hop-by-hop with CORS & PNA checks on every hop.
+        if (res.error.empty() && is_redirect_status(res.status) && hop < hop_limit) {
+            auto lit = res.headers.find("location");
+            if (lit != res.headers.end() && !trim_view(lit->second).empty()) {
+                Url next = Url::resolve(cur_url, trim_view(lit->second));
+                if (!next.valid) return res;
+                if (next.fragment.empty() && !cur_url.fragment.empty()) {
+                    next.fragment = cur_url.fragment;
+                }
+                if ((cur_url.scheme == "http" || cur_url.scheme == "https") &&
+                    next.scheme != "http" && next.scheme != "https") {
+                    HttpResponse blocked;
+                    blocked.final_url = cur_url;
+                    blocked.error = "Blocked cross-scheme redirect";
+                    return blocked;
+                }
+                if (!is_pna_allowed(cur_url, next) ||
+                    (enforce_pna && orig_url.valid && !is_pna_allowed(orig_url, next))) {
+                    HttpResponse blocked;
+                    blocked.final_url = cur_url;
+                    blocked.error = "Blocked redirect to private network";
+                    return blocked;
+                }
+
+                bool drop_body = false;
+                if (res.status == 303) {
+                    if (!ascii_ieq(cur_meth, "HEAD")) cur_meth = "GET";
+                    drop_body = true;
+                } else if (res.status == 301 || res.status == 302) {
+                    if (ascii_ieq(cur_meth, "POST")) {
+                        cur_meth = "GET";
+                        drop_body = true;
+                    }
+                }
+
+                const bool hop_cross_origin = !ascii_ieq(cur_url.scheme, next.scheme) ||
+                                              !ascii_ieq(cur_url.host, next.host) ||
+                                              cur_url.effective_port() != next.effective_port();
+                if (drop_body) cur_body.clear();
+                if (drop_body || hop_cross_origin) {
+                    std::vector<std::pair<std::string, std::string>> next_hdrs;
+                    next_hdrs.reserve(cur_hdrs.size());
+                    for (const auto& kv : cur_hdrs) {
+                        std::string lk = ascii_lower(kv.first);
+                        if (drop_body && (lk == "content-type" || lk == "content-length" || lk == "content-encoding")) continue;
+                        if (hop_cross_origin && (lk == "authorization" || lk == "cookie")) continue;
+                        next_hdrs.push_back(kv);
+                    }
+                    cur_hdrs = std::move(next_hdrs);
+                }
+                // Fetch Standard §4.4 step 14: taint Origin to "null" on cross-origin -> cross-origin redirect.
+                if (was_cross_origin && hop_cross_origin &&
+                    !orig.empty() && !ascii_ieq(next.origin(), orig)) {
+                    tainted_origin = true;
+                    cur_origin = "null";
+                }
+                cur_url = std::move(next);
+                continue;
+            }
+        }
+
+        if (was_cross_origin && mode == FetchMode::NoCors) {
+            // Fetch Standard §4.6: opaque filtered response hides status, headers, and body from JS.
+            HttpResponse opaque;
+            opaque.status = 0;
+            opaque.final_url = cur_url;
+            return opaque;
+        }
+        if (was_cross_origin && mode == FetchMode::Cors) {
+            filter_cors_response_headers(res, cors_creds);
+        }
+        return res;
     }
 
-    std::vector<std::pair<std::string, std::string>> actual_hdrs = std::move(safe_hdrs);
-    if (!orig.empty()) {
-        actual_hdrs.emplace_back("Origin", std::string(orig));
-    }
-
-    HttpResponse res = fetch_uncached(req.url, max_redirects, true, meth, &actual_hdrs, req.body,
-                                      send_cookies, is_same_site, eff_cancel, req.priority);
-    if (enforce_pna && orig_url.valid && res.final_url.valid && !is_pna_allowed(orig_url, res.final_url)) {
-        HttpResponse blocked;
-        blocked.final_url = res.final_url;
-        blocked.error = "Blocked by Private Network Access policy";
-        return blocked;
-    }
-    if (!cors_check_response(res, orig, cors_creds)) {
-        HttpResponse blocked;
-        blocked.final_url = res.final_url.valid ? res.final_url : req.url;
-        blocked.error = "CORS blocked: Access-Control-Allow-Origin check failed";
-        return blocked;
-    }
-    return res;
+    HttpResponse failed;
+    failed.final_url = cur_url;
+    failed.error = "Too many redirects";
+    return failed;
 }
 
 HttpResponse HttpClient::follow_redirect(const Url& from_url, int status, std::string_view location,
@@ -5060,6 +5183,7 @@ std::string HttpClient::cookie_header_for_js(const Url& url) const {
 #endif
     if (_cookies_by_domain.empty() || req_host.empty()) return cookie_hdr;
 
+    std::vector<const StoredCookie*> matched;
     std::string suffix = req_host;
     bool exact_host = true;
     for (;;) {
@@ -5075,14 +5199,21 @@ std::string HttpClient::cookie_header_for_js(const Url& url) const {
                                 req_path.substr(0, c.path.size()) == c.path &&
                                 (c.path.back() == '/' || req_path[c.path.size()] == '/'));
                 if (!path_ok) continue;
-                if (!cookie_hdr.empty()) cookie_hdr += "; ";
-                cookie_hdr += c.name + "=" + c.value;
+                matched.push_back(&c);
             }
         }
         size_t dot = suffix.find('.');
         if (dot == std::string::npos || dot + 1 >= suffix.size()) break;
         suffix.erase(0, dot + 1);
         exact_host = false;
+    }
+    // RFC 6265bis §5.4: more-specific (longer) cookie paths precede shorter paths.
+    std::stable_sort(matched.begin(), matched.end(), [](const StoredCookie* a, const StoredCookie* b) {
+        return a->path.size() > b->path.size();
+    });
+    for (const StoredCookie* c : matched) {
+        if (!cookie_hdr.empty()) cookie_hdr += "; ";
+        cookie_hdr += c->name + "=" + c->value;
     }
     return cookie_hdr;
 }

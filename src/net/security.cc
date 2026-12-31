@@ -237,6 +237,9 @@ void CspPolicy::append_one(std::string_view header) {
                 } else if (ascii_ieq(inner, "unsafe-eval")) {
                     ps.kind = ParsedSource::Kind::UnsafeEval;
                     dir.has_unsafe_eval = true;
+                } else if (ascii_ieq(inner, "unsafe-hashes")) {
+                    ps.kind = ParsedSource::Kind::None;
+                    ps.value = "unsafe-hashes";
                 } else if (ascii_ieq(inner, "strict-dynamic")) {
                     dir.has_strict_dynamic = true;
                 } else if (ascii_istarts_with(inner, "nonce-")) {
@@ -430,9 +433,20 @@ bool CspPolicy::policy_allows(const DirectiveMap& policy, std::string_view direc
                               std::string_view nonce_or_hash, bool parser_inserted) {
     const ParsedDirective* dir = resolve_directive(policy, directive);
     if (!dir) return true; // No applicable directive => allowed
-    const bool strict_dynamic = dir->has_strict_dynamic &&
+    const bool is_attr_dir = ascii_ieq(directive, "script-src-attr") || ascii_ieq(directive, "style-src-attr");
+    const bool strict_dynamic = dir->has_strict_dynamic && !is_attr_dir &&
                                 (ascii_istarts_with(directive, "script-src") || ascii_ieq(directive, "worker-src"));
     if (dir->sources.empty()) return false;
+
+    bool has_unsafe_hashes = false;
+    if (is_attr_dir) {
+        for (const auto& src : dir->sources) {
+            if (src.kind == ParsedSource::Kind::None && src.value == "unsafe-hashes") {
+                has_unsafe_hashes = true;
+                break;
+            }
+        }
+    }
 
     auto matches_nonce_or_hash = [&]() -> bool {
         if (!dir->has_nonce_or_hash || nonce_or_hash.empty()) return false;
@@ -445,11 +459,13 @@ bool CspPolicy::policy_allows(const DirectiveMap& policy, std::string_view direc
         const size_t dash_c = clean.find('-');
         for (const auto& src : dir->sources) {
             if (src.kind == ParsedSource::Kind::Nonce) {
+                if (is_attr_dir) continue; // CSP3 §6.6.1.2: nonces do not apply to *-attr
                 if (!src.value.empty() && src.value.size() == supplied_nonce.size() &&
                     crypto::equal(src.value.data(), supplied_nonce.data(), src.value.size())) {
                     return true;
                 }
             } else if (src.kind == ParsedSource::Kind::Hash) {
+                if (is_attr_dir && !has_unsafe_hashes) continue; // CSP3 §6.6.1.2: hashes require 'unsafe-hashes' for *-attr
                 if (dash_c != std::string_view::npos && dash_c == src.scheme.size() &&
                     ascii_ieq(src.scheme, clean.substr(0, dash_c))) {
                     std::string_view b2 = clean.substr(dash_c + 1);
@@ -485,16 +501,35 @@ bool CspPolicy::policy_allows(const DirectiveMap& policy, std::string_view direc
     // CSP3 §6.7.1.1: 'strict-dynamic' replaces every host, scheme and 'self' source
     if (strict_dynamic) return !parser_inserted;
 
+    // CSP3 §6.7.2.1: non-network local schemes (blob:, filesystem:, mediastream:) never match
+    // 'self', '*', or host sources — ONLY an explicit matching scheme source (e.g. "blob:").
+    // Handle before Url::resolve() so Url::resolve() cannot misinterpret them as relative paths.
+    if (ascii_istarts_with(rurl, "blob:") || ascii_istarts_with(rurl, "filesystem:") ||
+        ascii_istarts_with(rurl, "mediastream:")) {
+        const std::string rscheme = ascii_lower(rurl.substr(0, rurl.find(':')));
+        for (const auto& src : dir->sources) {
+            if (src.kind == ParsedSource::Kind::Scheme && csp_scheme_matches(src.scheme, rscheme)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     Url page_url = Url::parse(page_origin);
     Url res_url = page_url.valid ? Url::resolve(page_url, rurl) : Url::parse(rurl);
     if (!res_url.valid) return false;
 
+    auto scheme_default_port = [](std::string_view sch) -> uint16_t {
+        if (ascii_ieq(sch, "http") || ascii_ieq(sch, "ws")) return 80;
+        if (ascii_ieq(sch, "https") || ascii_ieq(sch, "wss")) return 443;
+        return 0;
+    };
+
     const std::string lres_host = ascii_lower(res_url.host);
-    const uint16_t res_port = res_url.effective_port();
-    const uint16_t page_port = page_url.valid ? page_url.effective_port() : 0;
-    uint16_t res_def_port = 0;
-    if (res_url.scheme == "http" || res_url.scheme == "ws") res_def_port = 80;
-    else if (res_url.scheme == "https" || res_url.scheme == "wss") res_def_port = 443;
+    const uint16_t res_def_port = scheme_default_port(res_url.scheme);
+    const uint16_t page_def_port = page_url.valid ? scheme_default_port(page_url.scheme) : 0;
+    const uint16_t res_port = res_url.port ? res_url.port : res_def_port;
+    const uint16_t page_port = page_url.valid ? (page_url.port ? page_url.port : page_def_port) : 0;
     const std::string_view rpath = res_url.path.empty() ? std::string_view("/") : std::string_view(res_url.path);
 
     for (const auto& src : dir->sources) {
@@ -506,11 +541,22 @@ bool CspPolicy::policy_allows(const DirectiveMap& policy, std::string_view direc
         case ParsedSource::Kind::Hash:
             break;
         case ParsedSource::Kind::Self:
-            if (page_url.valid &&
-                ascii_ieq(res_url.scheme, page_url.scheme) &&
-                ascii_ieq(res_url.host, page_url.host) &&
-                res_port == page_port) {
-                return true;
+            if (page_url.valid && !page_url.host.empty() && ascii_ieq(res_url.host, page_url.host)) {
+                // CSP3 §6.7.2.3: 'self' matches exact scheme+port, plus secure/WebSocket upgrades
+                // (http -> https/ws/wss, https -> wss, ws -> wss) on matching or default ports.
+                const bool exact_scheme = ascii_ieq(res_url.scheme, page_url.scheme);
+                const bool self_upgrade =
+                    (ascii_ieq(page_url.scheme, "https") && ascii_ieq(res_url.scheme, "wss")) ||
+                    (ascii_ieq(page_url.scheme, "http") &&
+                     (ascii_ieq(res_url.scheme, "https") || ascii_ieq(res_url.scheme, "ws") || ascii_ieq(res_url.scheme, "wss"))) ||
+                    (ascii_ieq(page_url.scheme, "ws") && ascii_ieq(res_url.scheme, "wss"));
+                if (exact_scheme && res_port == page_port) {
+                    return true;
+                }
+                if (self_upgrade &&
+                    (res_port == page_port || (res_def_port != 0 && res_port == res_def_port && page_port == page_def_port))) {
+                    return true;
+                }
             }
             break;
         case ParsedSource::Kind::WildcardAll:
@@ -885,7 +931,9 @@ bool cors_check_preflight(const HttpResponse& preflight_res,
         auto hit = preflight_res.headers.find("access-control-allow-headers");
         if (hit == preflight_res.headers.end()) return false;
         for (const auto& h : req_headers) {
-            if (!header_list_contains(hit->second, h, true, !credentials)) return false;
+            // Fetch §4.9 step 7: '*' in Access-Control-Allow-Headers never covers Authorization.
+            const bool allow_wild = !credentials && !ascii_ieq(trim_view(h), "authorization");
+            if (!header_list_contains(hit->second, h, true, allow_wild)) return false;
         }
     }
     return true;

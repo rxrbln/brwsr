@@ -382,10 +382,12 @@ void test_response_framing() {
     // Scripts see a network error, not a short body
     Browser b(800, 600, true);
     CHECK(b.navigate(srv.url("/ok")));
-    std::string seen;
-    b.js_engine().eval("var x = new XMLHttpRequest(); x.open('GET', '/short', false);"
-                       "try { x.send(); } catch (e) {} String(x.status) + x.responseText", &seen);
-    CHECK(seen == "0");
+    if (b.js_engine().available()) {
+        std::string seen;
+        b.js_engine().eval("var x = new XMLHttpRequest(); x.open('GET', '/short', false);"
+                           "try { x.send(); } catch (e) {} String(x.status) + x.responseText", &seen);
+        CHECK(seen == "0");
+    }
 
     CHECK(stream("/ok").ok() && stream("/ok").bytes_received == 8);
     CHECK(stream("/chunked").ok() && stream("/chunked").bytes_received == 5);
@@ -789,6 +791,250 @@ void test_csp_and_sri() {
     const uint8_t abc[] = {'a', 'b', 'c'};
     CHECK(verify_sri("md5-kAFQmDzST7DWlj99KOF/cg==", abc, 3) && verify_sri("  ", abc, 3) && verify_sri("junk", abc, 3));
     CHECK(!verify_sri("junk sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=", abc, 3));
+
+    // CSP3 blob:/filesystem: never match 'self' or '*', only explicit scheme source
+    auto self_only = CspPolicy::parse("script-src 'self'");
+    CHECK(!self_only.allows("script-src-elem", "blob:https://site.example/abc-123", page));
+    CHECK(!CspPolicy::parse("script-src *").allows("script-src-elem", "blob:https://site.example/abc-123", page));
+    CHECK(CspPolicy::parse("script-src blob:").allows("script-src-elem", "blob:https://site.example/abc-123", page));
+    CHECK(CspPolicy::parse("img-src https: data: blob:").allows("img-src", "blob:https://site.example/img", page));
+    CHECK(CspPolicy::parse("img-src https: data:").allows("img-src", "data:image/png;base64,AA==", page));
+    CHECK(CspPolicy::parse("img-src https:").allows("img-src", "https://cdn.other.example/a.png", page));
+
+    // Wildcard subdomains match subdomains only, never bare apex
+    auto wild = CspPolicy::parse("script-src *.example.com");
+    CHECK(wild.allows("script-src", "https://sub.example.com/a.js", page));
+    CHECK(wild.allows("script-src", "https://a.b.example.com/a.js", page));
+    CHECK(!wild.allows("script-src", "https://example.com/a.js", page));
+    CHECK(!wild.allows("script-src", "https://notexample.com/a.js", page));
+
+    // CSP3 ws:/wss: default port matching & 'self' scheme upgrade (§6.7.2.3)
+    auto ws_csp = CspPolicy::parse("connect-src 'self' wss://*.chat.example");
+    CHECK(ws_csp.allows("connect-src", "wss://site.example/socket", page));
+    CHECK(ws_csp.allows("connect-src", "wss://eu.chat.example/socket", page));
+    CHECK(!ws_csp.allows("connect-src", "ws://eu.chat.example/socket", page));
+    CHECK(CspPolicy::parse("connect-src 'self'").allows("connect-src", "https://site.example/api", "http://site.example"));
+    CHECK(CspPolicy::parse("connect-src 'self'").allows("connect-src", "ws://site.example/sock", "http://site.example"));
+
+    // CSP3 'unsafe-hashes' for *-attr (§6.6.1.2)
+    const std::string attr_hash = compute_sri_hash("sha256", reinterpret_cast<const uint8_t*>("doIt()"), 6);
+    auto no_uh = CspPolicy::parse("script-src-attr '" + attr_hash + "' 'nonce-n1'");
+    CHECK(!no_uh.allows_inline("script-src-attr", page, "", "doIt()"));
+    CHECK(!no_uh.allows_inline("script-src-attr", page, "n1", "doIt()"));
+    auto with_uh = CspPolicy::parse("script-src-attr 'unsafe-hashes' '" + attr_hash + "'");
+    CHECK(with_uh.allows_inline("script-src-attr", page, "", "doIt()"));
+    CHECK(!with_uh.allows_inline("script-src-attr", page, "", "evil()"));
+}
+
+void test_cors_preflight_expose_and_redirects() {
+    TestServer api([](const std::string& req) {
+        const bool is_opt = req.compare(0, 8, "OPTIONS ") == 0;
+        if (has(req, " /gql HTTP/1.1\r\n")) {
+            if (is_opt) {
+                return http_ok("",
+                    "Access-Control-Allow-Origin: https://app.example\r\n"
+                    "Access-Control-Allow-Methods: GET, POST\r\n"
+                    "Access-Control-Allow-Headers: Client-ID, Content-Type\r\n"
+                    "Access-Control-Max-Age: 600\r\n",
+                    "204 No Content");
+            }
+            return http_ok("{\"ok\":true}",
+                "Content-Type: application/json\r\n"
+                "Access-Control-Allow-Origin: https://app.example\r\n"
+                "Access-Control-Expose-Headers: X-Public\r\n"
+                "X-Public: visible\r\n"
+                "X-Secret: hidden\r\n");
+        }
+        if (has(req, " /wild-expose HTTP/1.1\r\n")) {
+            return http_ok("ok",
+                "Content-Type: text/plain\r\n"
+                "Access-Control-Allow-Origin: https://app.example\r\n"
+                "Access-Control-Allow-Credentials: true\r\n"
+                "Access-Control-Expose-Headers: *\r\n"
+                "X-Custom: val\r\n");
+        }
+        if (has(req, " /wild-auth HTTP/1.1\r\n")) {
+            if (is_opt) {
+                return http_ok("",
+                    "Access-Control-Allow-Origin: *\r\n"
+                    "Access-Control-Allow-Methods: GET\r\n"
+                    "Access-Control-Allow-Headers: *\r\n",
+                    "204 No Content");
+            }
+            return http_ok("secret", "Access-Control-Allow-Origin: *\r\n");
+        }
+        if (has(req, " /echo-origin HTTP/1.1\r\n")) {
+            std::string orig_line = "none";
+            const size_t p = req.find("Origin: ");
+            if (p != std::string::npos) {
+                const size_t e = req.find("\r\n", p);
+                orig_line = req.substr(p + 8, e - (p + 8));
+            }
+            const bool had_cookie = has(req, "Cookie: ");
+            return http_ok(orig_line + (had_cookie ? "|cookie" : "|nocookie"),
+                "Access-Control-Allow-Origin: *\r\n");
+        }
+        if (has(req, " /no-acao HTTP/1.1\r\n")) {
+            return http_ok("private-data", "Content-Type: text/plain\r\n");
+        }
+        return http_ok("", {}, "404 Not Found");
+    });
+
+    TestServer redir([&](const std::string& req) {
+        if (has(req, " /to-api HTTP/1.1\r\n")) {
+            return "HTTP/1.1 302 Found\r\nLocation: " + api.url("/echo-origin", "localhost") +
+                   "\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        }
+        if (has(req, " /to-no-acao HTTP/1.1\r\n")) {
+            return "HTTP/1.1 302 Found\r\nLocation: " + api.url("/no-acao", "localhost") +
+                   "\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        }
+        if (has(req, " /xorigin-redir-no-acao HTTP/1.1\r\n")) {
+            return "HTTP/1.1 302 Found\r\nLocation: " + api.url("/echo-origin", "localhost") +
+                   "\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        }
+        return http_ok("ok");
+    });
+
+    HttpClient c;
+
+    // 1. OPTIONS preflight with custom headers + preflight cache reuse + Access-Control-Expose-Headers
+    HttpRequest gql;
+    gql.url = Url::parse(api.url("/gql"));
+    gql.method = "POST";
+    gql.headers = {{"Client-ID", "abc123"}, {"Content-Type", "application/json"}};
+    gql.body = "{\"query\":\"{}\"}";
+    HttpResponse r1 = c.send_cors(gql, "https://app.example", FetchMode::Cors, FetchCredentials::SameOrigin, 4, {}, false);
+    CHECK(r1.ok() && r1.body_text() == "{\"ok\":true}");
+    CHECK(r1.headers.count("content-type") == 1);
+    CHECK(r1.headers.count("x-public") == 1 && r1.headers["x-public"] == "visible");
+    CHECK(r1.headers.count("x-secret") == 0);
+    // Second identical request hits CorsPreflightCache (only 1 OPTIONS sent)
+    HttpResponse r2 = c.send_cors(gql, "https://app.example", FetchMode::Cors, FetchCredentials::SameOrigin, 4, {}, false);
+    CHECK(r2.ok());
+    CHECK(api.requests("OPTIONS /gql ").size() == 1);
+    CHECK(api.requests("POST /gql ").size() == 2);
+
+    // 2. Access-Control-Expose-Headers: * exposes custom headers without credentials, NOT with credentials
+    HttpRequest wreq;
+    wreq.url = Url::parse(api.url("/wild-expose"));
+    HttpResponse w_nocred = c.send_cors(wreq, "https://app.example", FetchMode::Cors, FetchCredentials::Omit, 4, {}, false);
+    CHECK(w_nocred.ok() && w_nocred.headers.count("x-custom") == 1);
+    HttpResponse w_cred = c.send_cors(wreq, "https://app.example", FetchMode::Cors, FetchCredentials::Include, 4, {}, false);
+    CHECK(w_cred.ok() && w_cred.headers.count("x-custom") == 0);
+
+    // 3. Access-Control-Allow-Headers: * must NOT authorize the Authorization header (Fetch §4.9)
+    HttpRequest auth_req;
+    auth_req.url = Url::parse(api.url("/wild-auth"));
+    auth_req.headers = {{"Authorization", "Bearer tok"}};
+    HttpResponse auth_res = c.send_cors(auth_req, "https://app.example", FetchMode::Cors, FetchCredentials::Omit, 4, {}, false);
+    CHECK(!auth_res.ok() && has(auth_res.error, "preflight"));
+
+    // 4. Same-origin -> cross-origin redirect enforces Origin, ACAO, and strips SameOrigin cookies
+    const std::string redir_origin = Url::parse(redir.url("/")).origin();
+    c.store_set_cookie(Url::parse(api.url("/", "localhost")), "sid=secret; Path=/");
+    HttpRequest s2x;
+    s2x.url = Url::parse(redir.url("/to-api"));
+    HttpResponse s2x_res = c.send_cors(s2x, redir_origin, FetchMode::Cors, FetchCredentials::SameOrigin, 4, {}, false);
+    CHECK(s2x_res.ok() && s2x_res.body_text() == redir_origin + "|nocookie");
+
+    HttpRequest s2x_blocked;
+    s2x_blocked.url = Url::parse(redir.url("/to-no-acao"));
+    HttpResponse s2x_blk_res = c.send_cors(s2x_blocked, redir_origin, FetchMode::Cors, FetchCredentials::SameOrigin, 4, {}, false);
+    CHECK(!s2x_blk_res.ok() && has(s2x_blk_res.error, "CORS"));
+
+    // 5. Cross-origin -> cross-origin redirect checks ACAO on 302 hop AND taints Origin to "null"
+    HttpRequest x2x;
+    x2x.url = Url::parse(redir.url("/to-api"));
+    HttpResponse x2x_res = c.send_cors(x2x, "https://app.example", FetchMode::Cors, FetchCredentials::Omit, 4, {}, false);
+    CHECK(x2x_res.ok() && x2x_res.body_text() == "null|nocookie");
+
+    HttpRequest x2x_bad;
+    x2x_bad.url = Url::parse(redir.url("/xorigin-redir-no-acao"));
+    HttpResponse x2x_bad_res = c.send_cors(x2x_bad, "https://app.example", FetchMode::Cors, FetchCredentials::Omit, 4, {}, false);
+    CHECK(!x2x_bad_res.ok() && has(x2x_bad_res.error, "CORS"));
+}
+
+void test_csp_browser_report_only_and_strict_dynamic() {
+    RawServer srv({
+        {"/report-only", http_ok(
+            "<!doctype html><html><body><div id=\"out\">init</div>"
+            "<script>document.getElementById('out').textContent='ran';</script></body></html>",
+            "Content-Type: text/html\r\nContent-Security-Policy-Report-Only: script-src 'none'\r\n")},
+        {"/enforced", http_ok(
+            "<!doctype html><html><body><div id=\"out\">init</div>"
+            "<script>document.getElementById('out').textContent='ran';</script></body></html>",
+            "Content-Type: text/html\r\nContent-Security-Policy: script-src 'none'\r\n")},
+        {"/strict-dyn", http_ok(
+            "<!doctype html><html><body><div id=\"out\">init</div>"
+            "<script src=\"/untrusted.js\"></script>"
+            "<script nonce=\"tok123\">"
+            "var s = document.createElement('script'); s.src = '/dyn.js'; document.body.appendChild(s);"
+            "</script></body></html>",
+            "Content-Type: text/html\r\nContent-Security-Policy: script-src 'nonce-tok123' 'strict-dynamic'\r\n")},
+        {"/untrusted.js", http_ok("document.getElementById('out').textContent='EVIL';", "Content-Type: text/javascript\r\n")},
+        {"/dyn.js", http_ok("document.getElementById('out').textContent='DYN-OK';", "Content-Type: text/javascript\r\n")},
+    });
+
+    Browser b(800, 600, true);
+    if (!b.js_engine().available()) return;
+
+    std::string out;
+    CHECK(b.navigate(srv.url("/report-only")));
+    b.js_engine().eval("document.getElementById('out').textContent", &out);
+    CHECK(out == "ran");
+
+    out.clear();
+    CHECK(b.navigate(srv.url("/enforced")));
+    b.js_engine().eval("document.getElementById('out').textContent", &out);
+    CHECK(out == "init");
+
+    out.clear();
+    CHECK(b.navigate(srv.url("/strict-dyn")));
+    b.tick_frame(false, 1.0f / 60.0f);
+    b.js_engine().eval("document.getElementById('out').textContent", &out);
+    CHECK(out == "DYN-OK");
+    CHECK(srv.requests("GET /untrusted.js ").empty());
+    CHECK(srv.requests("GET /dyn.js ").size() == 1);
+}
+
+void test_js_cookie_bridge() {
+    HttpClient c;
+    const Url u = Url::parse("https://app.example/sub/page");
+
+    // Server sets HttpOnly + normal cookie
+    c.store_set_cookie(u, "sess=secret; Path=/; HttpOnly; Secure");
+    c.store_set_cookie(u, "theme=dark; Path=/");
+    CHECK(c.cookie_header_for_js(u) == "theme=dark");
+    CHECK(has(c.build_cookie_header(u, false, true, true), "sess=secret"));
+
+    // JS cannot overwrite or delete HttpOnly cookie
+    c.set_cookie_from_js(u, "sess=hacked; Path=/");
+    c.set_cookie_from_js(u, "sess=; Path=/; Max-Age=0");
+    CHECK(has(c.build_cookie_header(u, false, true, true), "sess=secret"));
+
+    // JS sets and deletes cookies via Max-Age=0, Max-Age=-1, and Expires (IMF & RFC 850)
+    c.set_cookie_from_js(u, "a=1; Path=/");
+    c.set_cookie_from_js(u, "b=2; Path=/");
+    c.set_cookie_from_js(u, "c=3; Path=/");
+    CHECK(has(c.cookie_header_for_js(u), "a=1") && has(c.cookie_header_for_js(u), "b=2") &&
+          has(c.cookie_header_for_js(u), "c=3"));
+    c.set_cookie_from_js(u, "a=; Path=/; Max-Age=0");
+    CHECK(!has(c.cookie_header_for_js(u), "a="));
+    c.set_cookie_from_js(u, "b=; Path=/; Max-Age=-1");
+    CHECK(!has(c.cookie_header_for_js(u), "b="));
+    c.set_cookie_from_js(u, "c=; Path=/; Expires=Thu, 01-Jan-1970 00:00:00 GMT");
+    CHECK(!has(c.cookie_header_for_js(u), "c="));
+
+    // SameSite defaults to Lax: sent on top-level nav, NOT sent on cross-site subresource/XHR
+    CHECK(has(c.build_cookie_header(u, false, false, true), "theme=dark"));
+    CHECK(!has(c.build_cookie_header(u, false, false, false), "theme=dark"));
+
+    // Longer path precedes shorter path (RFC 6265bis §5.4)
+    c.set_cookie_from_js(u, "p=root; Path=/");
+    c.set_cookie_from_js(u, "p=sub; Path=/sub");
+    const std::string js_hdr = c.cookie_header_for_js(u);
+    CHECK(js_hdr.find("p=sub") < js_hdr.find("p=root"));
 }
 
 volatile std::sig_atomic_t g_sigpipes = 0;
@@ -822,6 +1068,9 @@ void run_net_tests() {
 #endif
     test_request_headers();
     test_csp_and_sri();
+    test_cors_preflight_expose_and_redirects();
+    test_csp_browser_report_only_and_strict_dynamic();
+    test_js_cookie_bridge();
     std::printf("net tests: %d passed, %d failed\n", g_net_pass, g_net_fail);
     std::fflush(stdout);
 }

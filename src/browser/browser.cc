@@ -905,11 +905,19 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
         if (_is_cancelled && _is_cancelled()) return false;
     }
 
-    _js.set_module_fetcher([this](std::string_view url_str, std::string& out_code) -> bool {
+    auto upgrade_if_csp = [this](Url& u) {
+        if (_csp.upgrade_insecure_requests() && u.valid && u.scheme == "http") {
+            u.scheme = "https";
+            if (u.port == 80) u.port = 0;
+        }
+    };
+    _js.set_module_fetcher([this, upgrade_if_csp](std::string_view url_str, std::string& out_code) -> bool {
         if (!_initial_load_done && initial_load_elapsed_ms() >= kInitialLoadScriptBudgetMs) return false;
         Url u = Url::parse(url_str);
+        upgrade_if_csp(u);
         if (!is_url_allowed_from(_current_url, u) || !is_pna_allowed(_current_url, u) || is_tracker_host(u.host)) return false;
-        if (_csp.active() && !_csp.allows("script-src-elem", u.str(), _current_url.origin())) {
+        // Module imports are initiated by an already-authorized module script (non-parser-inserted for 'strict-dynamic').
+        if (_csp.active() && !_csp.allows("script-src-elem", u.str(), _current_url.origin(), {}, false)) {
             log_console(std::string("[security] Blocked module script by CSP: ") + u.str());
             return false;
         }
@@ -918,15 +926,16 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
         out_code = res->body_text();
         return true;
     });
-    _js.set_module_batch_prefetcher([this](const std::vector<std::string>& urls) {
+    _js.set_module_batch_prefetcher([this, upgrade_if_csp](const std::vector<std::string>& urls) {
         if (urls.empty()) return;
         if (!_initial_load_done && initial_load_elapsed_ms() >= kInitialLoadScriptBudgetMs) return;
         std::vector<Url> to_fetch;
         to_fetch.reserve(urls.size());
         for (const auto& ustr : urls) {
             Url u = Url::parse(ustr);
+            upgrade_if_csp(u);
             if (!is_url_allowed_from(_current_url, u) || !is_pna_allowed(_current_url, u) || is_tracker_host(u.host)) continue;
-            if (_csp.active() && !_csp.allows("script-src-elem", u.str(), _current_url.origin())) continue;
+            if (_csp.active() && !_csp.allows("script-src-elem", u.str(), _current_url.origin(), {}, false)) continue;
             if (u.scheme == "http" || u.scheme == "https" || u.scheme == "file" || u.scheme == "data") {
                 to_fetch.push_back(std::move(u));
             }
@@ -936,9 +945,10 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
         }
     });
     _js.set_virtual_time(_headless);
-    _js.set_http_fetcher([this](const JsHttpRequest& req, JsHttpResponse& out_res) -> bool {
+    _js.set_http_fetcher([this, upgrade_if_csp](const JsHttpRequest& req, JsHttpResponse& out_res) -> bool {
         if (!_initial_load_done && initial_load_elapsed_ms() >= kInitialLoadTotalBudgetMs) return false;
         Url u = Url::resolve(this->base_url(), trim_view(req.url));
+        upgrade_if_csp(u);
         if (!is_url_allowed_from(_current_url, u) || !is_pna_allowed(_current_url, u) || is_tracker_host(u.host)) return false;
         if (_csp.active() && !_csp.allows("connect-src", u.str(), _current_url.origin())) {
             log_console(std::string("[security] Blocked fetch/XHR by CSP connect-src: ") + u.str());
@@ -2317,6 +2327,10 @@ bool Browser::sync_stylesheets() {
                 for (auto tok : split_ws(rel)) if (tok == "stylesheet") is_css = true;
                 if (is_css && (!node->has_attr("media") || eval_media_query(node->attr("media"), menv))) {
                     Url cu = Url::resolve(base_url(), node->attr("href"));
+                    if (_csp.upgrade_insecure_requests() && cu.valid && cu.scheme == "http") {
+                        cu.scheme = "https";
+                        if (cu.port == 80) cu.port = 0;
+                    }
                     if (is_url_allowed_from(_current_url, cu) && is_pna_allowed(_current_url, cu) && !is_tracker_host(cu.host)) {
                         std::string ustr = cu.str();
                         if (_csp.active() && !_csp.allows("style-src-elem", ustr, _current_url.origin(), node->attr("nonce"))) {
@@ -2432,8 +2446,16 @@ bool Browser::sync_stylesheets() {
                     Url sb = sh->base_url.empty() ? base_url() : Url::parse(sh->base_url);
                     iu = Url::resolve(sb.valid ? sb : base_url(), raw_imp);
                 }
-                if (!iu.valid || !is_url_allowed_from(_current_url, iu) || is_tracker_host(iu.host)) continue;
+                if (_csp.upgrade_insecure_requests() && iu.valid && iu.scheme == "http") {
+                    iu.scheme = "https";
+                    if (iu.port == 80) iu.port = 0;
+                }
+                if (!iu.valid || !is_url_allowed_from(_current_url, iu) || !is_pna_allowed(_current_url, iu) || is_tracker_host(iu.host)) continue;
                 std::string ustr = iu.str();
+                if (_csp.active() && !_csp.allows("style-src-elem", ustr, _current_url.origin())) {
+                    log_console(std::string("[security] Blocked @import stylesheet by CSP style-src: ") + ustr);
+                    continue;
+                }
                 std::string ikey = "link:" + ustr;
                 if (!seen_import_urls.insert(ustr).second) continue;
                 next_frontier.push_back(ikey);
@@ -2675,6 +2697,10 @@ void Browser::collect_visible_images() {
     auto queue_img = [&](const std::string& raw, bool eager) {
         if (raw.empty() || _images.find(raw) != _images.end()) return;
         Url iu = Url::resolve(base_url(), raw);
+        if (_csp.upgrade_insecure_requests() && iu.valid && iu.scheme == "http") {
+            iu.scheme = "https";
+            if (iu.port == 80) iu.port = 0;
+        }
         if (!is_url_allowed_from(_current_url, iu) || !is_pna_allowed(_current_url, iu) || is_tracker_host(iu.host)) return;
         std::string ukey = iu.str();
         if (_csp.active() && !_csp.allows("img-src", ukey, _current_url.origin())) {
@@ -3229,6 +3255,21 @@ void Browser::run_scripts(Node* root) {
         bool hit_batch_limit = false;
     };
 
+    // Snapshot the maximum DOM node ID present before any script executes during initial load so
+    // CSP3 'strict-dynamic' accurately distinguishes parser-inserted <script> elements from
+    // scripts dynamically inserted by an already-trusted script (document.createElement('script')).
+    uint32_t initial_parser_max_id = 0u;
+    if (!_initial_load_done && _executed_scripts.empty()) {
+        std::function<void(Node*)> find_max_id = [&](Node* n) {
+            if (!n) return;
+            if (static_cast<uint32_t>(n->id) > initial_parser_max_id) {
+                initial_parser_max_id = static_cast<uint32_t>(n->id);
+            }
+            for (const auto& ch : n->children) find_max_id(ch.get());
+        };
+        find_max_id(root);
+    }
+
     auto run_round = [&]() -> RoundResult {
         std::vector<ScriptSlot> slots;
         std::vector<Url> phase0_urls;
@@ -3270,7 +3311,8 @@ void Browser::run_scripts(Node* root) {
                                 _executed_scripts.insert(node->id);
                             } else if (ascii_istarts_with(raw_src, "blob:")) {
                                 _executed_scripts.insert(node->id);
-                                if (_csp.active() && !_csp.allows("script-src-elem", raw_src, _current_url.origin(), node->attr("nonce"), true)) {
+                                const bool is_parser_inserted = (initial_parser_max_id != 0u && static_cast<uint32_t>(node->id) <= initial_parser_max_id);
+                                if (_csp.active() && !_csp.allows("script-src-elem", raw_src, _current_url.origin(), node->attr("nonce"), is_parser_inserted)) {
                                     log_console(std::string("[security] Blocked blob script by CSP script-src: ") + std::string(raw_src));
                                     slots.push_back({node, node->id, false, is_mod, phase, true, {}, std::string(raw_src)});
                                 } else {
@@ -3285,9 +3327,14 @@ void Browser::run_scripts(Node* root) {
                                 }
                             } else {
                                 Url su = Url::resolve(base_url(), raw_src);
+                                if (_csp.upgrade_insecure_requests() && su.valid && su.scheme == "http") {
+                                    su.scheme = "https";
+                                    if (su.port == 80) su.port = 0;
+                                }
                                 const std::string su_str = su.valid ? su.str() : std::string{};
+                                const bool is_parser_inserted = (initial_parser_max_id != 0u && static_cast<uint32_t>(node->id) <= initial_parser_max_id);
                                 const bool csp_blocked = _csp.active() && su.valid &&
-                                                         !_csp.allows("script-src-elem", su_str, _current_url.origin(), node->attr("nonce"), true);
+                                                         !_csp.allows("script-src-elem", su_str, _current_url.origin(), node->attr("nonce"), is_parser_inserted);
                                 if (!is_url_allowed_from(_current_url, su) || !is_pna_allowed(_current_url, su) ||
                                     is_tracker_host(su.host) || csp_blocked) {
                                     if (csp_blocked) {
@@ -4455,8 +4502,16 @@ void Browser::load_web_fonts() {
             if (_loaded_font_urls.size() >= 8) break;
             if (ff.src_url.empty()) continue;
             Url fu = Url::resolve(font_base, ff.src_url);
-            if (!is_url_allowed_from(_current_url, fu) || is_tracker_host(fu.host)) continue;
+            if (_csp.upgrade_insecure_requests() && fu.valid && fu.scheme == "http") {
+                fu.scheme = "https";
+                if (fu.port == 80) fu.port = 0;
+            }
+            if (!is_url_allowed_from(_current_url, fu) || !is_pna_allowed(_current_url, fu) || is_tracker_host(fu.host)) continue;
             std::string key = fu.str();
+            if (_csp.active() && !_csp.allows("font-src", key, _current_url.origin())) {
+                log_console(std::string("[security] Blocked web font by CSP font-src: ") + key);
+                continue;
+            }
             if (!_loaded_font_urls.insert(key).second) continue;
             urls.push_back(fu);
             reqs.push_back({ff.family, ff.weight, ff.italic, std::move(fu)});
@@ -8267,6 +8322,9 @@ size_t Browser::layout_box_count() const {
 
 void Browser::log_console(std::string msg) {
     if (msg.empty()) return;
+    if (std::getenv("BRWSR_TRACE") && ascii_istarts_with(msg, "[security]")) {
+        std::fprintf(stderr, "%s\n", msg.c_str());
+    }
     _console_logs.push_back(std::move(msg));
     if (_console_logs.size() > 200u) {
         _console_logs.erase(_console_logs.begin(),
