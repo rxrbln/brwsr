@@ -185,6 +185,7 @@ struct Node {
     std::string tag;       // name for Element / DocumentType
     std::string text;      // data for Text / Comment
     std::vector<std::pair<std::string, std::string>> attrs;
+    mutable uint64_t style_bits = 0; // node_bloom_bits(), 0: a change of the attributes made it unknown
     Node* parent = nullptr;
     Node* prev_sibling = nullptr;
     Node* next_sibling = nullptr;

@@ -85,6 +85,19 @@ void test_all_keyword() {
     CHECK(out == "3px 20px|1px 2px 3px 4px|2px solid rgb(255, 0, 0)|2px solid rgb(255, 0, 0)|rgb(255, 0, 0)|auto|row nowrap|auto");
 }
 
+// Matching asks a filter of the tag, id and classes first, which every change of them renews
+void test_class_filter() {
+    Browser b(800, 600, true);
+    b.load_html("<!doctype html><p id=a class='x y'><b id=c>z</b></p>", Url::parse("https://filter.test/"));
+    b.update();
+    std::string out, err;
+    CHECK(b.js_engine().eval(R"_((()=>{const o=[],a=document.getElementById('a'),c=a.firstChild,m=(e,s)=>o.push(+e.matches(s));
+        m(a,'.x.y');m(c,'p.x > b');a.className='z';m(a,'.x');m(a,'.z');m(c,'.x b');m(c,'.z b');a.classList.add('x');m(c,'p.z.x b');
+        a.id='q';m(c,'#a b');m(c,'#q b');a.removeAttribute('class');m(a,'.x');m(a,':is(.x,p)');const k=a.cloneNode(true);k.className='w';m(k,'#q.w');m(a,'.w');
+        a.setAttribute('CLASS','v');m(a,'p.v');a.toggleAttribute('class');m(a,'.v');return o.join('')})())_", &out, &err));
+    CHECK(out == "110101101011010");
+}
+
 // CSS Generated Content: escapes, attributes and quotes; escapes of symbols are what icon fonts need
 void test_generated_text() {
     Browser b(800, 600, true);
@@ -2921,6 +2934,7 @@ void test_math_functions() {
 void run_css_tests() {
     test_math_functions();
     test_all_keyword();
+    test_class_filter();
     test_generated_text();
     test_an_plus_b_range();
     test_condition_grammar();

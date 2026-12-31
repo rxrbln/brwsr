@@ -218,6 +218,7 @@ void Node::append_attr_initial(std::string_view name, std::string_view value) {
             key = heap_buf;
         }
     }
+    style_bits = 0;
     for (auto& kv : attrs) {
         if (kv.first == key) {
             kv.second.assign(value.data(), value.size());
@@ -298,6 +299,7 @@ void Node::set_attr(std::string_view name, std::string_view value) {
             owner_doc->resources_dirty = true;
         }
     }
+    style_bits = 0;
     for (auto& kv : attrs) {
         if (kv.first == key) {
             if (kv.second == value) return;
@@ -321,6 +323,7 @@ void Node::remove_attr(std::string_view name) {
         if (ascii_ieq(name, "src") || ascii_ieq(name, "srcdoc") || ascii_ieq(name, "srcset") || ascii_ieq(name, "poster"))
             owner_doc->resources_dirty = true;
     }
+    style_bits = 0;
     for (auto it = attrs.begin(); it != attrs.end(); ++it) {
         if (ascii_ieq(it->first, name)) {
             const auto [key, old] = std::move(*it);

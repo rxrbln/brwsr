@@ -72,6 +72,7 @@ bool has_token(std::string_view s, std::string_view want) {
 
 uint64_t node_bloom_bits(const Node* n) {
     if (!n || !n->is_element()) return 0;
+    if (n->style_bits) return n->style_bits;
     uint64_t bits = selector_bloom_bits('t', n->tag);
     bool seen_id = false, seen_cls = false;
     for (const auto& kv : n->attrs) {
@@ -91,6 +92,7 @@ uint64_t node_bloom_bits(const Node* n) {
         }
         if (seen_id && seen_cls) break;
     }
+    n->style_bits = bits;
     return bits;
 }
 

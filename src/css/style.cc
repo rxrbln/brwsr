@@ -4503,7 +4503,7 @@ void collect_shadow_styles(const Node* host, ShadowSheetCache& cache, const Medi
 }
 
 struct RuleEntry {
-    uint64_t ancestor_bloom;
+    uint64_t ancestor_bloom, subject_bloom;
     uint32_t sheet_idx;
     uint32_t rule_idx;
     uint32_t sel_idx;
@@ -4659,7 +4659,7 @@ RuleIndex build_rule_index(const std::vector<const Stylesheet*>& sheets) {
                 if (back.has_nth_of_type) idx.has_nth_of_type = true;
 
                 const RuleEntry entry{
-                    sel.ancestor_bloom,
+                    sel.ancestor_bloom, sel.subject_bloom,
                     static_cast<uint32_t>(s_idx),
                     static_cast<uint32_t>(r_idx),
                     static_cast<uint32_t>(sel_idx),
@@ -4923,10 +4923,11 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
         scratch.hits_before.clear();
         scratch.hits_after.clear();
 
+        const uint64_t own_bits = node_bloom_bits(node);
         auto eval_bucket = [&](const std::vector<RuleEntry>& bucket) {
             for (const auto& e : bucket) {
                 // O(1) 64-bit ancestor Bloom filter rejection before dereferencing StyleRule
-                if ((e.ancestor_bloom & ~ancestor_bloom) != 0) continue;
+                if ((e.ancestor_bloom & ~ancestor_bloom) != 0 || (e.subject_bloom & ~own_bits) != 0) continue;
                 const auto& rule = sheets[e.sheet_idx]->rules[e.rule_idx];
                 const auto& sel = rule.selectors[e.sel_idx];
                 const Node* scope_root = nullptr;

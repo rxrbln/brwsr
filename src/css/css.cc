@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "css/css.h"
+#include "css/invalidation.h"
 #include "css/style.h"
 #include "core/str.h"
 #include "core/url.h"
@@ -736,7 +737,8 @@ ComplexSelector parse_complex_selector(std::string_view raw, int depth, const Se
     // Siblings share their ancestors, so what `:is()`/`&` demands above any compound holds for the subject.
     for (const auto& part : cs.parts) ab |= is_lists_bloom(part, [](const ComplexSelector& alt) { return alt.ancestor_bloom; });
     cs.ancestor_bloom = ab;
-    cs.subject_bloom = compound_bloom(cs.parts.back());
+    for (auto& part : cs.parts) part.bloom = compound_bloom(part);
+    cs.subject_bloom = cs.parts.back().bloom;
     return cs;
 }
 
@@ -2116,6 +2118,7 @@ bool match_simple(const Node* node, const SimpleSelector& ss, PseudoElement expe
     if (shadow_host && node == shadow_host) {
         if (!ss.has_host_pseudo) return false;
     }
+    if (ss.bloom & ~node_bloom_bits(node)) return false;
     if (!ss.tag.empty() && ss.tag != "*" && node->tag != ss.tag) return false;
     if (!ss.id.empty() && node->id_attr() != ss.id) return false;
     for (const auto& cls : ss.classes)

@@ -399,6 +399,7 @@ struct SimpleSelector {
     bool has_host_pseudo = false; // may match the shadow host
     bool host_only = false;       // matches nothing but the shadow host
     uint16_t nest_refs = 0;       // number of `&` in this compound
+    uint64_t bloom = 0;           // filter of the tag, id and classes that a match must have
 };
 
 struct ComplexSelector {
