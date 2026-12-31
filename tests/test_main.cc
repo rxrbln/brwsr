@@ -8055,6 +8055,11 @@ void test_phase1_js_sop_dom_wasm_security() {
             auto so_doc = parse_html("<!doctype html><html><body><div id='so_inner'>same_ok</div></body></html>");
             so_doc->join_page(*doc);
             so_el->iframe_doc = std::shared_ptr<Document>(std::move(so_doc));
+            // As the browser does: only it knows where a document came from
+            const uint32_t xo_id = xo_el->iframe_doc->root->id, so_id = so_el->iframe_doc->root->id;
+            js.set_document_url_handler([=](uint32_t id) -> std::string {
+                return id == 0 ? "https://trusted.example/app" : id == xo_id ? "https://evil.example/frame.html" : id == so_id ? "https://trusted.example/same.html" : "";
+            });
 
             std::string res, err;
             // Host sets a secret on window and listens for postMessage
