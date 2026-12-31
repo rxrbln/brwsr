@@ -1518,6 +1518,7 @@ SSL_CTX* get_shared_ssl_ctx() {
 } // namespace
 
 struct TlsStream::Impl {
+    bool first_byte_timeout = false;
     int fd = -1;
     bool is_nonblock = false;
 #ifdef BRWSR_HAS_OPENSSL
@@ -1918,6 +1919,7 @@ struct TlsStream::Impl {
 
     bool native_handshake(const std::string& host, std::string& error, bool offer_h2,
                           const CancelToken& cancel, int timeout_ms) {
+        first_byte_timeout = false;
         negotiated_alpn_proto.clear();
         is_tls12 = false;
         const int64_t deadline_ms = (timeout_ms > 0) ? (tls_monotonic_ms() + timeout_ms) : 0;
@@ -2035,6 +2037,14 @@ struct TlsStream::Impl {
         }
 
         std::vector<uint8_t> hs_buf;
+#ifdef BRWSR_KRNL
+        // Only a silent peer is retryable. Once a record arrives, all errors are final.
+        if (deadline_ms > 0 && !wait_fd_cancelable(fd, POLLIN, cancel, deadline_ms, nullptr, &first_byte_timeout)) {
+            error = cancel.is_cancelled() ? "TLS handshake cancelled" :
+                    first_byte_timeout ? "TLS timeout waiting for ServerHello" : "TLS handshake poll failed";
+            return false;
+        }
+#endif
         std::vector<uint8_t> sh;
         if (!recv_hs_msg(hs_buf, sh, false, cancel, deadline_ms, error)) return false;
         if (sh.size() < 42 || sh[0] != 2) {
@@ -2491,6 +2501,8 @@ size_t TlsStream::pending() const {
 #endif
     return 0;
 }
+
+bool TlsStream::first_byte_timed_out() const { return _impl && _impl->first_byte_timeout; }
 
 std::string TlsStream::negotiated_alpn() const {
 #ifdef BRWSR_HAS_OPENSSL

@@ -51,6 +51,7 @@ public:
     bool connect(int sock_fd, const std::string& host, std::string& error, bool offer_h2 = false);
     bool connect(int sock_fd, const std::string& host, std::string& error, bool offer_h2,
                  uint16_t port, const CancelToken& cancel = {}, int timeout_ms = 5000);
+    bool first_byte_timed_out() const;
     std::string negotiated_alpn() const;
     size_t pending() const;
     ssize_t read(uint8_t* buf, size_t len);
