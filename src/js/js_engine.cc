@@ -318,7 +318,7 @@ struct DomBridge {
     std::unordered_map<uint32_t, JSObject*> node_wrappers;
     // Which node an object stands for, by address: scripts can neither see nor change it. Pruned in every GC sweep
     enum class Bound : uint8_t { Node, Style, Dataset, ClassList };
-    struct Binding { uint32_t nid = 0; Bound kind = Bound::Node; };
+    struct Binding { uint32_t nid = 0; Bound kind = Bound::Node; const char* attr = "class"; }; // attr: of a DOMTokenList
     std::unordered_map<const JSObject*, Binding> bound_objects;
     std::unordered_map<uint32_t, JSObject*> iframe_doc_wrappers;
     std::unordered_map<uint32_t, Node*>     iframe_root_to_el;
@@ -947,9 +947,32 @@ uint32_t bound_id(const DomBridge* b, JSVal v, DomBridge::Bound kind) {
     return it != b->bound_objects.end() && it->second.kind == kind ? it->second.nid : 0;
 }
 
+// The namespace that the place of an element gives it; an integration point holds HTML again
+const char* namespace_of(const Node* n) {
+    for (const Node* p = n; p; p = p->parent) {
+        if (!p->is_element()) continue;
+        if (p->tag == "svg") return "http://www.w3.org/2000/svg";
+        if (p->tag == "math") return "http://www.w3.org/1998/Math/MathML";
+        if (p != n && (ascii_ieq(p->tag, "foreignObject") || p->tag == "annotation-xml")) break;
+    }
+    return "http://www.w3.org/1999/xhtml";
+}
+
 Node* bound_node(DomBridge* b, JSVal v, DomBridge::Bound kind) {
     const uint32_t id = bound_id(b, v, kind);
     return id ? find_node(b, id) : nullptr;
+}
+
+// The attribute that a DOMTokenList shows
+const char* token_attr(const DomBridge* b, JSVal v) {
+    const auto it = b->bound_objects.find(asPtr<JSObject>(v));
+    return it != b->bound_objects.end() ? it->second.attr : "class";
+}
+
+bool has_token(const Node* n, const char* attr, std::string_view tok) {
+    if (attr == std::string_view("class")) return n->has_class(tok);
+    const auto toks = split_ws(n->attr(attr));
+    return std::find(toks.begin(), toks.end(), tok) != toks.end();
 }
 
 Node* unwrap_node(JSRuntime* rt, JSVal v) {
@@ -1979,18 +2002,18 @@ std::vector<std::string> arg_strings(JSRuntime* r, const JSVal* a, u32 argc) {
 
 // DOMTokenList: edit(ordered token set), then the update steps
 template <typename Edit>
-void update_class_list(DomBridge* br, Node* n, Edit&& edit) {
+void update_token_list(DomBridge* br, Node* n, const char* attr, Edit&& edit) {
     std::vector<std::string_view> toks;
-    for (std::string_view t : split_ws(n->attr("class")))
+    for (std::string_view t : split_ws(n->attr(attr)))
         if (std::find(toks.begin(), toks.end(), t) == toks.end()) toks.push_back(t);
     edit(toks);
-    if (toks.empty() && !n->has_attr("class")) return;
+    if (toks.empty() && !n->has_attr(attr)) return;
     std::string joined;
     for (std::string_view t : toks) {
         if (!joined.empty()) joined.push_back(' ');
         joined.append(t);
     }
-    change_attribute(br, n, "class", joined);
+    change_attribute(br, n, attr, joined);
 }
 
 bool inline_prop_matches(std::string_view raw_prop, std::string_view norm_prop, bool is_custom) {
@@ -2262,15 +2285,15 @@ bool parse_nonneg_index(std::string_view s, size_t& out) {
     return true;
 }
 
-JSVal make_classlist_obj(DomBridge* b, uint32_t nid) {
+JSVal make_token_list(DomBridge* b, uint32_t nid, const char* attr) {
     JSRuntime* rt = b->rt;
     JSObject* cl = rt->newObject(0, b->dom_token_list_proto ? b->dom_token_list_proto : rt->objProto);
     JSVal roots[2] = {fromPtr(TAG_OBJ, cl), fromPtr(TAG_OBJ, b->classlist_handler)};
     GcFrame gf{rt->gcTop, roots, 2};
     rt->gcTop = &gf;
-    b->bound_objects[cl] = {nid, DomBridge::Bound::ClassList};
+    b->bound_objects[cl] = {nid, DomBridge::Bound::ClassList, attr};
     JSVal res = rt->construct(rt->globals[b->gid_proxy], roots, 2);
-    if (isTag(res, TAG_OBJ)) b->bound_objects[asPtr<JSObject>(res)] = {nid, DomBridge::Bound::ClassList};
+    if (isTag(res, TAG_OBJ)) b->bound_objects[asPtr<JSObject>(res)] = {nid, DomBridge::Bound::ClassList, attr};
     rt->gcTop = gf.prev;
     return res;
 }
@@ -2467,32 +2490,36 @@ void init_shared_dom_proxy_handlers(DomBridge* b) {
         auto* br = get_bridge(r);
         if (!br || !isTag(th, TAG_OBJ)) return fromNum(0.0);
         Node* nd = bound_node(br, th, DomBridge::Bound::ClassList);
+        const char* const attr = nd ? token_attr(br, th) : "class";
         if (!nd) return fromNum(0.0);
-        return fromNum(nd ? static_cast<double>(split_ws(nd->attr("class")).size()) : 0.0);
+        return fromNum(nd ? static_cast<double>(split_ws(nd->attr(attr)).size()) : 0.0);
     }, "length"), false);
     rt->defineAccessor(clp, rt->internProp("value"), make_native_fn(rt, [](JSRuntime* r, JSVal th, const JSVal*, u32) -> JSVal {
         auto* br = get_bridge(r);
         if (!br || !isTag(th, TAG_OBJ)) return fromPtr(TAG_STR, r->emptyStr);
         Node* nd = bound_node(br, th, DomBridge::Bound::ClassList);
+        const char* const attr = nd ? token_attr(br, th) : "class";
         if (!nd) return fromPtr(TAG_STR, r->emptyStr);
-        return fromPtr(TAG_STR, nd ? r->newString(nd->attr("class")) : r->emptyStr);
+        return fromPtr(TAG_STR, nd ? r->newString(nd->attr(attr)) : r->emptyStr);
     }, "value"), false);
     rt->defineAccessor(clp, rt->internProp("value"), make_native_fn(rt, [](JSRuntime* r, JSVal th, const JSVal* a, u32 argc) -> JSVal {
         auto* br = get_bridge(r);
         if (!br || !isTag(th, TAG_OBJ) || argc == 0) return JS_UNDEF;
         Node* nd = bound_node(br, th, DomBridge::Bound::ClassList);
+        const char* const attr = nd ? token_attr(br, th) : "class";
         if (!nd) return JS_UNDEF;
-        if (nd) change_attribute(br, nd, "class", r->toString(a[0]));
+        if (nd) change_attribute(br, nd, attr, r->toString(a[0]));
         return JS_UNDEF;
     }, "value"), true);
     rt->setObjProp(clp, rt->internProp("add"), make_native_fn(rt, [](JSRuntime* r, JSVal th, const JSVal* a, u32 n) -> JSVal {
         DomBridge* br = get_bridge(r);
         if (!br || !isTag(th, TAG_OBJ)) return JS_UNDEF;
         Node* nd = bound_node(br, th, DomBridge::Bound::ClassList);
+        const char* const attr = nd ? token_attr(br, th) : "class";
         if (!nd) return JS_UNDEF;
         if (nd) {
             const auto names = arg_strings(r, a, n);
-            update_class_list(br, nd, [&](std::vector<std::string_view>& toks) {
+            update_token_list(br, nd, attr, [&](std::vector<std::string_view>& toks) {
                 for (const auto& s : names)
                     if (!s.empty() && std::find(toks.begin(), toks.end(), s) == toks.end()) toks.push_back(s);
             });
@@ -2503,10 +2530,11 @@ void init_shared_dom_proxy_handlers(DomBridge* b) {
         DomBridge* br = get_bridge(r);
         if (!br || !isTag(th, TAG_OBJ)) return JS_UNDEF;
         Node* nd = bound_node(br, th, DomBridge::Bound::ClassList);
+        const char* const attr = nd ? token_attr(br, th) : "class";
         if (!nd) return JS_UNDEF;
         if (nd) {
             const auto names = arg_strings(r, a, n);
-            update_class_list(br, nd, [&](std::vector<std::string_view>& toks) {
+            update_token_list(br, nd, attr, [&](std::vector<std::string_view>& toks) {
                 for (const auto& s : names) toks.erase(std::remove(toks.begin(), toks.end(), s), toks.end());
             });
         }
@@ -2516,12 +2544,13 @@ void init_shared_dom_proxy_handlers(DomBridge* b) {
         DomBridge* br = get_bridge(r);
         if (!br || !isTag(th, TAG_OBJ) || n == 0) return JS_FALSE;
         Node* nd = bound_node(br, th, DomBridge::Bound::ClassList);
+        const char* const attr = nd ? token_attr(br, th) : "class";
         if (!nd) return JS_FALSE;
         const std::string cls = r->toString(a[0]);
-        const bool had = nd->has_class(cls);
+        const bool had = has_token(nd, attr, cls);
         const bool on = (n >= 2 && a[1] != JS_UNDEF) ? isTruthy(a[1]) : !had;
         if (on != had && !cls.empty()) {
-            update_class_list(br, nd, [&](std::vector<std::string_view>& toks) {
+            update_token_list(br, nd, attr, [&](std::vector<std::string_view>& toks) {
                 if (on) toks.push_back(cls);
                 else toks.erase(std::remove(toks.begin(), toks.end(), cls), toks.end());
             });
@@ -2532,18 +2561,20 @@ void init_shared_dom_proxy_handlers(DomBridge* b) {
         DomBridge* br = get_bridge(r);
         if (!br || !isTag(th, TAG_OBJ) || n == 0) return JS_FALSE;
         Node* nd = bound_node(br, th, DomBridge::Bound::ClassList);
+        const char* const attr = nd ? token_attr(br, th) : "class";
         if (!nd) return JS_FALSE;
-        return (nd && nd->has_class(r->toString(a[0]))) ? JS_TRUE : JS_FALSE;
+        return (nd && has_token(nd, attr, r->toString(a[0]))) ? JS_TRUE : JS_FALSE;
     }, "contains"));
     rt->setObjProp(clp, rt->internProp("replace"), make_native_fn(rt, [](JSRuntime* r, JSVal th, const JSVal* a, u32 n) -> JSVal {
         DomBridge* br = get_bridge(r);
         if (!br || !isTag(th, TAG_OBJ) || n < 2) return JS_FALSE;
         Node* nd = bound_node(br, th, DomBridge::Bound::ClassList);
+        const char* const attr = nd ? token_attr(br, th) : "class";
         if (!nd) return JS_FALSE;
         const std::string old_c = r->toString(a[0]);
         const std::string new_c = r->toString(a[1]);
-        if (!nd->has_class(old_c)) return JS_FALSE;
-        update_class_list(br, nd, [&](std::vector<std::string_view>& toks) {
+        if (!has_token(nd, attr, old_c)) return JS_FALSE;
+        update_token_list(br, nd, attr, [&](std::vector<std::string_view>& toks) {
             auto oit = std::find(toks.begin(), toks.end(), old_c);
             auto nit = std::find(toks.begin(), toks.end(), new_c);
             if (nit == toks.end()) { *oit = new_c; return; }
@@ -2553,15 +2584,28 @@ void init_shared_dom_proxy_handlers(DomBridge* b) {
         });
         return JS_TRUE;
     }, "replace"));
-    rt->setObjProp(clp, rt->internProp("supports"), make_native_fn(rt, [](JSRuntime*, JSVal, const JSVal*, u32) -> JSVal {
-        return JS_FALSE;
+    rt->setObjProp(clp, rt->internProp("supports"), make_native_fn(rt, [](JSRuntime* r, JSVal th, const JSVal* a, u32 argc) -> JSVal {
+        DomBridge* br = get_bridge(r);
+        Node* nd = br ? bound_node(br, th, DomBridge::Bound::ClassList) : nullptr;
+        const std::string_view attr = nd ? token_attr(br, th) : "class";
+        // Only what this browser acts on
+        static constexpr std::string_view kLink[] = {"stylesheet", "preload", "modulepreload", "preconnect", "dns-prefetch"};
+        static constexpr std::string_view kAnchor[] = {"noopener", "noreferrer", "opener"};
+        const auto known = [&](const auto& list) {
+            const std::string token = argc ? ascii_lower(r->toString(a[0])) : std::string();
+            return std::find(std::begin(list), std::end(list), token) != std::end(list) ? JS_TRUE : JS_FALSE;
+        };
+        if (attr == "rel") return nd->tag == "link" ? known(kLink) : known(kAnchor);
+        r->throwTypeError("DOMTokenList has no supported tokens.");
+        return JS_UNDEF;
     }, "supports"));
     rt->setObjProp(clp, rt->internProp("item"), make_native_fn(rt, [](JSRuntime* r, JSVal th, const JSVal* a, u32 n) -> JSVal {
         DomBridge* br = get_bridge(r);
         if (!br || !isTag(th, TAG_OBJ) || n == 0) return JS_NULL;
         Node* nd = bound_node(br, th, DomBridge::Bound::ClassList);
+        const char* const attr = nd ? token_attr(br, th) : "class";
         if (!nd) return JS_NULL;
-        auto toks = split_ws(nd->attr("class"));
+        auto toks = split_ws(nd->attr(attr));
         int64_t idx = static_cast<int64_t>(toNumber(a[0]));
         if (idx < 0 || static_cast<size_t>(idx) >= toks.size()) return JS_NULL;
         return fromPtr(TAG_STR, r->newString(toks[static_cast<size_t>(idx)]));
@@ -2570,15 +2614,17 @@ void init_shared_dom_proxy_handlers(DomBridge* b) {
         DomBridge* br = get_bridge(r);
         if (!br || !isTag(th, TAG_OBJ)) return fromPtr(TAG_STR, r->emptyStr);
         Node* nd = bound_node(br, th, DomBridge::Bound::ClassList);
+        const char* const attr = nd ? token_attr(br, th) : "class";
         if (!nd) return fromPtr(TAG_STR, r->emptyStr);
-        return fromPtr(TAG_STR, nd ? r->newString(nd->attr("class")) : r->emptyStr);
+        return fromPtr(TAG_STR, nd ? r->newString(nd->attr(attr)) : r->emptyStr);
     }, "toString"));
     rt->setObjProp(clp, rt->internProp("forEach"), make_native_fn(rt, [](JSRuntime* r, JSVal th, const JSVal* a, u32 n) -> JSVal {
         DomBridge* br = get_bridge(r);
         if (!br || !isTag(th, TAG_OBJ) || n == 0 || !isTag(a[0], TAG_FUNC)) return JS_UNDEF;
         Node* nd = bound_node(br, th, DomBridge::Bound::ClassList);
+        const char* const attr = nd ? token_attr(br, th) : "class";
         if (!nd) return JS_UNDEF;
-        auto toks = split_ws(nd->attr("class"));
+        auto toks = split_ws(nd->attr(attr));
         JSVal this_arg = (n >= 2) ? a[1] : JS_UNDEF;
         for (size_t i = 0; i < toks.size(); ++i) {
             JSVal cb_args[3] = {fromPtr(TAG_STR, r->newString(toks[i])), fromNum(static_cast<double>(i)), th};
@@ -2591,8 +2637,9 @@ void init_shared_dom_proxy_handlers(DomBridge* b) {
         JSArray* arr = r->newArray(0);
         if (br && isTag(th, TAG_OBJ)) {
             Node* nd = bound_node(br, th, DomBridge::Bound::ClassList);
+            const char* const attr = nd ? token_attr(br, th) : "class";
             if (nd) {
-                auto toks = split_ws(nd->attr("class"));
+                auto toks = split_ws(nd->attr(attr));
                 r->arrEnsure(arr, static_cast<u32>(toks.size()));
                 for (size_t i = 0; i < toks.size(); ++i)
                     r->arrAppend(arr, fromPtr(TAG_STR, r->newString(toks[i])));
@@ -2609,8 +2656,9 @@ void init_shared_dom_proxy_handlers(DomBridge* b) {
         JSArray* arr = r->newArray(0);
         if (br && isTag(th, TAG_OBJ)) {
             Node* nd = bound_node(br, th, DomBridge::Bound::ClassList);
+            const char* const attr = nd ? token_attr(br, th) : "class";
             if (nd) {
-                auto toks = split_ws(nd->attr("class"));
+                auto toks = split_ws(nd->attr(attr));
                 r->arrEnsure(arr, static_cast<u32>(toks.size()));
                 for (size_t i = 0; i < toks.size(); ++i)
                     arr->data[arr->len++] = fromNum(static_cast<double>(i));
@@ -2625,8 +2673,9 @@ void init_shared_dom_proxy_handlers(DomBridge* b) {
         JSArray* arr = r->newArray(0);
         if (br && isTag(th, TAG_OBJ)) {
             Node* nd = bound_node(br, th, DomBridge::Bound::ClassList);
+            const char* const attr = nd ? token_attr(br, th) : "class";
             if (nd) {
-                auto toks = split_ws(nd->attr("class"));
+                auto toks = split_ws(nd->attr(attr));
                 r->arrEnsure(arr, static_cast<u32>(toks.size()));
                 for (size_t i = 0; i < toks.size(); ++i) {
                     JSArray* pair = r->newArray(2);
@@ -2652,8 +2701,9 @@ void init_shared_dom_proxy_handlers(DomBridge* b) {
             DomBridge* br = get_bridge(r);
             if (!br) return JS_UNDEF;
             Node* nd = bound_node(br, a[0], DomBridge::Bound::ClassList);
+            const char* const attr = nd ? token_attr(br, a[0]) : "class";
             if (!nd) return JS_UNDEF;
-            auto toks = split_ws(nd->attr("class"));
+            auto toks = split_ws(nd->attr(attr));
             if (idx < toks.size()) return fromPtr(TAG_STR, r->newString(toks[idx]));
             return JS_UNDEF;
         }
@@ -2671,7 +2721,8 @@ void init_shared_dom_proxy_handlers(DomBridge* b) {
             if (parse_nonneg_index(r->toString(a[1]), idx)) {
                 DomBridge* br = get_bridge(r);
                 Node* nd = br ? bound_node(br, a[0], DomBridge::Bound::ClassList) : nullptr;
-                return (nd && idx < split_ws(nd->attr("class")).size()) ? JS_TRUE : JS_FALSE;
+                const char* const attr = nd ? token_attr(br, a[0]) : "class";
+                return (nd && idx < split_ws(nd->attr(attr)).size()) ? JS_TRUE : JS_FALSE;
             }
         }
         return r->evalBin(B_IN, a[1], a[0]);
@@ -2681,8 +2732,9 @@ void init_shared_dom_proxy_handlers(DomBridge* b) {
         if (argc < 1 || !isTag(a[0], TAG_OBJ)) return fromPtr(TAG_ARR, arr);
         DomBridge* br = get_bridge(r);
         Node* nd = br ? bound_node(br, a[0], DomBridge::Bound::ClassList) : nullptr;
+        const char* const attr = nd ? token_attr(br, a[0]) : "class";
         if (nd) {
-            auto toks = split_ws(nd->attr("class"));
+            auto toks = split_ws(nd->attr(attr));
             r->arrEnsure(arr, static_cast<u32>(toks.size()));
             for (size_t i = 0; i < toks.size(); ++i)
                 r->arrAppend(arr, fromPtr(TAG_STR, r->newString(std::to_string(i))));
@@ -2696,8 +2748,9 @@ void init_shared_dom_proxy_handlers(DomBridge* b) {
             if (parse_nonneg_index(r->toString(a[1]), idx)) {
                 DomBridge* br = get_bridge(r);
                 Node* nd = br ? bound_node(br, a[0], DomBridge::Bound::ClassList) : nullptr;
+                const char* const attr = nd ? token_attr(br, a[0]) : "class";
                 if (!nd) return JS_UNDEF;
-                auto toks = split_ws(nd->attr("class"));
+                auto toks = split_ws(nd->attr(attr));
                 if (idx >= toks.size()) return JS_UNDEF;
                 JSObject* desc = r->newObject(0, r->objProto);
                 r->setObjProp(desc, r->internProp("value"), fromPtr(TAG_STR, r->newString(toks[idx])));
@@ -3046,13 +3099,17 @@ JSVal wrap_node(DomBridge* b, Node* n) {
         if (is_shadow && b->shadow_root_proto) proto = b->shadow_root_proto;
         else if (b->fragment_proto) proto = b->fragment_proto;
     } else if (n->type == NodeType::Element) {
-        auto pit = b->tag_protos.find(n->tag);
-        if (pit != b->tag_protos.end() && pit->second) {
+        const std::string_view ns = namespace_of(n);
+        const auto pit = b->tag_protos.find(n->tag);
+        if (ns.ends_with("svg")) {
+            const auto sit = b->tag_protos.find("svg " + n->tag);
+            if (sit != b->tag_protos.end()) proto = sit->second;
+            else if (pit != b->tag_protos.end()) proto = pit->second;
+            else if (b->svg_elem_proto) proto = b->svg_elem_proto;
+        } else if (ns.ends_with("MathML")) {
+            if (const auto mit = b->tag_protos.find("math"); mit != b->tag_protos.end()) proto = mit->second;
+        } else if (pit != b->tag_protos.end()) {
             proto = pit->second;
-        } else if (b->svg_elem_proto) {
-            for (const Node* p = n->parent; p; p = p->parent) {
-                if (p->is_element() && p->tag == "svg") { proto = b->svg_elem_proto; break; }
-            }
         }
     }
     uint32_t prev_wrapping = b->wrapping_node_id;
@@ -4752,7 +4809,7 @@ constexpr const char* kWebApiPrelude = R"JS(
       const activeOwn = _H.__brwsr_active_iframe_own;
       const activeReg = (activeOwn && activeOwn.customElements) ? activeOwn.customElements : G.customElements;
       let tag = (ctor && activeReg && activeReg._ctorToTag) ? activeReg._ctorToTag.get(ctor) : undefined;
-      let targetDoc = (tag && activeOwn && activeOwn.document) ? activeOwn.document : null;
+      let targetDoc = tag ? ((activeOwn && activeOwn.document) || G.document) : null;
       if (!tag && ctor) {
         tag = _ceCtorToTag.get(ctor);
         if (tag) targetDoc = G.document;
@@ -4770,6 +4827,7 @@ constexpr const char* kWebApiPrelude = R"JS(
           return el;
         }
       }
+      throw new TypeError('Illegal constructor');
     }
   }
   class HTMLScriptElement extends HTMLElement {
@@ -4887,8 +4945,6 @@ constexpr const char* kWebApiPrelude = R"JS(
     }
     get validationMessage() { return this._customValidity || ''; }
     setCustomValidity(msg) { this._customValidity = String(msg || ''); }
-    checkValidity() { return this.validity.valid; }
-    reportValidity() { return this.validity.valid; }
     get popoverTargetElement() { return _getPopoverTargetEl(this); }
     set popoverTargetElement(v) { _setPopoverTargetEl(this, v); }
     get popoverTargetAction() { return _getPopoverTargetAction(this); }
@@ -4913,8 +4969,6 @@ constexpr const char* kWebApiPrelude = R"JS(
     }
     get validationMessage() { return this._customValidity || ''; }
     setCustomValidity(msg) { this._customValidity = String(msg || ''); }
-    checkValidity() { return this.validity.valid; }
-    reportValidity() { return this.validity.valid; }
     get popoverTargetElement() { return _getPopoverTargetEl(this); }
     set popoverTargetElement(v) { _setPopoverTargetEl(this, v); }
     get popoverTargetAction() { return _getPopoverTargetAction(this); }
@@ -5402,6 +5456,7 @@ constexpr const char* kWebApiPrelude = R"JS(
   class SVGAnimatedTransformList { constructor() { this.baseVal = []; this.animVal = []; } }
   class SVGAnimatedPreserveAspectRatio { constructor() { this.baseVal = { align: 6, meetOrSlice: 1 }; this.animVal = this.baseVal; } }
   class SVGAnimatedAngle { constructor() { this.baseVal = { value: 0, unitType: 1 }; this.animVal = this.baseVal; } }
+  class MathMLElement extends Element {}
   class SVGElement extends Element {
     get className() {
       const self = this;
@@ -5438,10 +5493,21 @@ constexpr const char* kWebApiPrelude = R"JS(
       return { x: f('x'), y: f('y'), width: f('width'), height: f('height') };
     }
   }
-  class SVGSVGElement extends SVGElement {}
+  class SVGGraphicsElement extends SVGElement {}
+  class SVGSVGElement extends SVGGraphicsElement {}
+  const _dataOffset = (d, at) => {
+    at >>>= 0;
+    if (at > d.length) throw new G.DOMException('The offset ' + at + ' is larger than the length ' + d.length + '.', 'IndexSizeError');
+    return at;
+  };
   class CharacterData extends Node {
     get data() { return this.nodeValue; }
-    set data(value) { this.nodeValue = value; }
+    set data(value) { this.nodeValue = value === null ? '' : value; }
+    substringData(from, n) { const d = this.data; return d.slice(_dataOffset(d, from), (from >>> 0) + (n >>> 0)); }
+    appendData(v) { this.data += v; }
+    insertData(at, v) { this.replaceData(at, 0, v); }
+    deleteData(at, n) { this.replaceData(at, n, ''); }
+    replaceData(at, n, v) { const d = this.data, from = _dataOffset(d, at); this.data = d.slice(0, from) + v + d.slice(from + (n >>> 0)); }
   }
   class Attr extends Node {
     get nodeType() { return 2; }
@@ -6987,7 +7053,8 @@ constexpr const char* kWebApiPrelude = R"JS(
   G.SVGAnimatedRect = SVGAnimatedRect; G.SVGAnimatedLengthList = SVGAnimatedLengthList;
   G.SVGAnimatedNumberList = SVGAnimatedNumberList; G.SVGAnimatedTransformList = SVGAnimatedTransformList;
   G.SVGAnimatedPreserveAspectRatio = SVGAnimatedPreserveAspectRatio; G.SVGAnimatedAngle = SVGAnimatedAngle;
-  G.SVGSVGElement = SVGSVGElement; G.CharacterData = CharacterData; G.Attr = Attr;
+  G.MathMLElement = MathMLElement;
+  G.SVGGraphicsElement = SVGGraphicsElement; G.SVGSVGElement = SVGSVGElement; G.CharacterData = CharacterData; G.Attr = Attr;
   G.Text = Text; G.CDATASection = CDATASection; G.ProcessingInstruction = ProcessingInstruction;
   G.Comment = Comment; G.DocumentType = DocumentType; G.DocumentFragment = DocumentFragment;
   G.ShadowRoot = ShadowRoot;
@@ -7094,15 +7161,210 @@ constexpr const char* kWebApiPrelude = R"JS(
     'HTMLTrackElement','HTMLPictureElement','HTMLAreaElement','HTMLMapElement','HTMLProgressElement',
     'HTMLMeterElement','HTMLOutputElement','HTMLDListElement','HTMLModElement','HTMLQuoteElement',
     'HTMLTimeElement','HTMLDataElement','HTMLDataListElement','HTMLOptGroupElement','HTMLTitleElement',
-    'HTMLBaseElement','HTMLObjectElement','HTMLEmbedElement','HTMLMenuElement']) {
-    if (!G[nm]) G[nm] = class extends HTMLElement {};
+    'HTMLBaseElement','HTMLObjectElement','HTMLEmbedElement','HTMLMenuElement','HTMLTableCaptionElement',
+    'HTMLTableColElement','HTMLLegendElement']) {
+    if (!G[nm]) Object.defineProperty(G[nm] = class extends HTMLElement {}, 'name', { value: nm, configurable: true });
   }
-  for (const nm of ['SVGPathElement','SVGGElement','SVGRectElement','SVGCircleElement','SVGLineElement',
-    'SVGPolygonElement','SVGPolylineElement','SVGTextElement','SVGUseElement','SVGDefsElement',
-    'SVGClipPathElement','SVGLinearGradientElement','SVGRadialGradientElement','SVGStopElement',
-    'SVGImageElement','SVGSymbolElement','SVGMaskElement','SVGFilterElement','SVGForeignObjectElement']) {
-    if (!G[nm]) G[nm] = class extends SVGElement {};
+  for (const [base, names] of [
+    ['SVGElement', 'SVGGraphicsElement SVGGradientElement SVGClipPathElement SVGStopElement SVGSymbolElement SVGMaskElement SVGFilterElement'],
+    ['SVGGraphicsElement', 'SVGGeometryElement SVGTextElement SVGGElement SVGUseElement SVGDefsElement SVGImageElement SVGForeignObjectElement'],
+    ['SVGGradientElement', 'SVGLinearGradientElement SVGRadialGradientElement'],
+    ['SVGGeometryElement', 'SVGPathElement SVGRectElement SVGCircleElement SVGEllipseElement SVGLineElement SVGPolygonElement SVGPolylineElement']])
+    for (const nm of names.split(' ')) if (!G[nm]) Object.defineProperty(G[nm] = class extends G[base] {}, 'name', { value: nm, configurable: true });
+  // Attributes as properties (HTML 2.6.1): name[:attribute] of strings (s), nullable strings (n), booleans (b),
+  // numbers (u, with a default) and token lists (t). What is there already stays.
+  {
+    const tokenLists = new WeakMap();
+    const tokens = (el, attr) => {
+      let of = tokenLists.get(el);
+      if (!of) tokenLists.set(el, of = Object.create(null));
+      return of[attr] || (of[attr] = _H.__brwsr_token_list(el, attr));
+    };
+    const put = (el, attr, v) => { el.setAttribute(attr, String(v)); };
+    const kinds = {
+      s: (a) => [function() { return this.getAttribute(a) || ''; }, function(v) { put(this, a, v); }],
+      n: (a) => [function() { return this.getAttribute(a); }, function(v) { if (v === null || v === undefined) this.removeAttribute(a); else put(this, a, v); }],
+      b: (a) => [function() { return this.hasAttribute(a); }, function(v) { if (v) this.setAttribute(a, ''); else this.removeAttribute(a); }],
+      u: (a, def) => [function() { const m = /^[\t\n\f\r ]*\+?(\d+)/.exec(this.getAttribute(a) || ''); return m && +m[1] <= 2147483647 && (+m[1] || def <= 0) ? +m[1] : def; },
+        function(v) { v = Math.trunc(+v) || 0; if (v < 0 && def < 0) throw new G.DOMException('The value provided (' + v + ') is negative.', 'IndexSizeError'); put(this, a, v < 0 || v > 2147483647 ? Math.max(def, 0) : v); }],
+      t: (a) => [function() { return tokens(this, a); }, function(v) { put(this, a, v); }],
+    };
+    const accessor = (proto, name, get, set) => {
+      if (name in proto) return;
+      Object.defineProperty(get, 'name', { value: 'get ' + name });
+      Object.defineProperty(proto, name, { get, set, enumerable: true, configurable: true });
+    };
+    const method = (proto, name, value) => { if (!(name in proto)) Object.defineProperty(proto, name, { value, writable: true, enumerable: true, configurable: true }); };
+    const reflect = (ctors, kind, list, def) => {
+      for (const c of ctors.split(' ')) for (const item of list.split(' ')) {
+        const [name, attr] = item.split(':');
+        const f = kinds[kind](attr || name.toLowerCase(), def);
+        accessor((c === 'Element' ? Element : G['HTML' + c + 'Element'] || HTMLElement).prototype, name, f[0], f[1]);
+      }
+    };
+    reflect('Element', 'n', 'role ' + ['Atomic', 'AutoComplete', 'BrailleLabel', 'BrailleRoleDescription', 'Busy', 'Checked', 'ColCount', 'ColIndex', 'ColIndexText',
+      'ColSpan', 'Current', 'Description', 'Disabled', 'Expanded', 'HasPopup', 'Hidden', 'Invalid', 'KeyShortcuts', 'Label', 'Level', 'Live', 'Modal', 'MultiLine',
+      'MultiSelectable', 'Orientation', 'Placeholder', 'PosInSet', 'Pressed', 'ReadOnly', 'Relevant', 'Required', 'RoleDescription', 'RowCount', 'RowIndex', 'RowIndexText',
+      'RowSpan', 'Selected', 'SetSize', 'Sort', 'ValueMax', 'ValueMin', 'ValueNow', 'ValueText'].map((n) => 'aria' + n + ':aria-' + n.toLowerCase()).join(' '));
+    reflect('Element', 't', 'part');
+    reflect('', 's', 'accessKey enterKeyHint inputMode');
+    reflect('', 'b', 'autofocus');
+    reflect('Anchor Area Link Form', 't', 'relList:rel');
+    reflect('Anchor Area Link IFrame Image', 's', 'referrerPolicy');
+    reflect('Anchor Link', 's', 'hreflang');
+    reflect('Link', 's', 'as imageSizes imageSrcset integrity');
+    reflect('Link', 't', 'sizes');
+    reflect('Link', 'n', 'crossOrigin');
+    reflect('Output', 't', 'htmlFor:for');
+    reflect('Label', 's', 'htmlFor:for');
+    reflect('Image', 's', 'useMap align border');
+    reflect('Image', 'b', 'isMap');
+    reflect('Input', 's', 'accept max min pattern step');
+    reflect('Input TextArea', 'u', 'maxLength minLength', -1);
+    reflect('Input', 'u', 'size', 20);
+    reflect('Input Button', 'b', 'formNoValidate');
+    reflect('Input Button', 's', 'formTarget');
+    reflect('Input Select TextArea Form', 's', 'autocomplete');
+    reflect('Form', 's', 'acceptCharset:accept-charset');
+    reflect('Form', 'b', 'noValidate');
+    reflect('Select', 'u', 'size', 0);
+    reflect('TextArea', 'u', 'cols', 20);
+    reflect('TextArea', 'u', 'rows', 2);
+    reflect('TextArea', 's', 'wrap');
+    accessor(HTMLAnchorElement.prototype, 'text', function() { return this.textContent; }, function(v) { this.textContent = v; });
+    for (const c of ['Image', 'IFrame'])
+      accessor(G['HTML' + c + 'Element'].prototype, 'loading', function() { return String(this.getAttribute('loading')).toLowerCase() === 'lazy' ? 'lazy' : 'eager'; }, function(v) { put(this, 'loading', v); });
+    for (const n of ['x', 'y'])
+      accessor(HTMLImageElement.prototype, n, function() { const r = this.getBoundingClientRect(); return Math.round(n === 'x' ? r.left + (G.scrollX || 0) : r.top + (G.scrollY || 0)); }, undefined);
+    const spell = (el) => { for (let e = el; e; e = e.parentElement) { const v = e.getAttribute('spellcheck'); if (v !== null) return v.toLowerCase() !== 'false'; } return true; };
+    accessor(HTMLElement.prototype, 'spellcheck', function() { return spell(this); }, function(v) { put(this, 'spellcheck', !!v); });
+    accessor(HTMLElement.prototype, 'translate', function() {
+      for (let e = this; e; e = e.parentElement) { const v = e.getAttribute('translate'); if (v !== null) return v.toLowerCase() !== 'no'; }
+      return true;
+    }, function(v) { put(this, 'translate', v ? 'yes' : 'no'); });
+
+    // Forms
+    const labels = function() {
+      const all = this.getRootNode().querySelectorAll('label');
+      return Array.prototype.filter.call(all, (l) => l.control === this);
+    };
+    const labelable = 'button,input:not([type=hidden]),meter,output,progress,select,textarea';
+    for (const c of ['Input', 'Button', 'Select', 'TextArea', 'Output', 'Progress', 'Meter']) accessor(G['HTML' + c + 'Element'].prototype, 'labels', labels, undefined);
+    accessor(G.HTMLLabelElement.prototype, 'control', function() {
+      const id = this.getAttribute('for');
+      if (id === null) return this.querySelector(labelable);
+      const root = this.getRootNode(), el = root.getElementById ? root.getElementById(id) : null;
+      return el && el.matches(labelable) ? el : null;
+    }, undefined);
+    accessor(G.HTMLLabelElement.prototype, 'form', function() { const c = this.control; return c ? c.form : null; }, undefined);
+    for (const C of [HTMLInputElement, HTMLTextAreaElement]) {
+      method(C.prototype, 'select', function() { try { this.setSelectionRange(0, String(this.value).length); } catch (_) {} });
+      method(C.prototype, 'setRangeText', function(text, start, end, mode) {
+        const v = String(this.value), n = v.length;
+        const from = arguments.length > 1 ? Math.min(start >>> 0, n) : this.selectionStart, to = arguments.length > 1 ? Math.min(end >>> 0, n) : this.selectionEnd;
+        if (from > to) throw new G.DOMException('The start is after the end.', 'IndexSizeError');
+        let s0 = this.selectionStart, s1 = this.selectionEnd;
+        text = String(text);
+        const last = from + text.length, move = (p) => p > to ? p + text.length - (to - from) : p > from ? (mode === 'keep' ? from : last) : p;
+        this.value = v.slice(0, from) + text + v.slice(to);
+        if (mode === 'select') { s0 = from; s1 = last; }
+        else if (mode === 'start') s0 = s1 = from;
+        else if (mode === 'end') s0 = s1 = last;
+        else { s0 = s0 > to ? s0 + text.length - (to - from) : s0 > from ? from : s0; s1 = s1 > to ? s1 + text.length - (to - from) : s1 > from ? last : s1; }
+        this.setSelectionRange(s0, s1);
+      });
+    }
+    accessor(HTMLTextAreaElement.prototype, 'textLength', function() { return String(this.value).length; }, undefined);
+    const day = 864e5, dates = { date: [/^\d{4,}-\d\d-\d\d$/, (v) => Date.parse(v + 'T00:00:00Z'), (t) => new Date(t).toISOString().slice(0, 10), day],
+      time: [/^\d\d:\d\d(:\d\d(\.\d{1,3})?)?$/, (v) => Date.parse('1970-01-01T' + (v.length === 5 ? v + ':00' : v) + 'Z'), (t) => { const s = new Date(((t % day) + day) % day).toISOString().slice(11, 23); return s.endsWith(':00.000') ? s.slice(0, 5) : s.replace(/\.000$/, ''); }, 6e4],
+      'datetime-local': [/^\d{4,}-\d\d-\d\d[T ]\d\d:\d\d(:\d\d(\.\d{1,3})?)?$/, (v) => Date.parse(v.replace(' ', 'T') + (v.length === 16 ? ':00' : '') + 'Z'), (t) => new Date(t).toISOString().slice(0, 23).replace(/(:00)?\.000$/, ''), 6e4] };
+    const isNumber = (el) => el.type === 'number' || el.type === 'range';
+    const toNum = (el, v) => { const d = dates[el.type]; return isNumber(el) ? (v.trim() === '' ? NaN : +v) : d && d[0].test(v) ? d[1](v) : NaN; };
+    const noNumber = () => new G.DOMException("This input element does not support Number values.", 'InvalidStateError');
+    accessor(HTMLInputElement.prototype, 'valueAsNumber', function() { return toNum(this, String(this.value)); }, function(v) {
+      const d = dates[this.type];
+      if (!d && !isNumber(this)) throw noNumber();
+      v = +v;
+      if (v === Infinity || v === -Infinity) throw new TypeError('The value provided is infinite.');
+      this.value = v !== v ? '' : d ? d[2](v) : String(v);
+    });
+    accessor(HTMLInputElement.prototype, 'valueAsDate', function() { const n = this.type === 'date' || this.type === 'time' ? this.valueAsNumber : NaN; return n === n ? new Date(n) : null; }, function(v) {
+      if (this.type !== 'date' && this.type !== 'time') throw new G.DOMException("This input element does not support Date values.", 'InvalidStateError');
+      this.valueAsNumber = v === null ? NaN : v.getTime();
+    });
+    const stepBy = (el, n) => {
+      const d = dates[el.type];
+      if (!d && !isNumber(el)) throw new G.DOMException('This form element is not steppable.', 'InvalidStateError');
+      const raw = el.getAttribute('step'), scale = d ? (el.type === 'date' ? day : 1000) : 1;
+      if (raw !== null && raw.toLowerCase() === 'any') throw new G.DOMException('This form element does not have an allowed value step.', 'InvalidStateError');
+      const step = +raw > 0 ? +raw * scale : d ? d[3] : 1, min = toNum(el, el.getAttribute('min') || ''), max = toNum(el, el.getAttribute('max') || '');
+      const base = min === min ? min : toNum(el, el.getAttribute('value') || '') || 0;
+      const v0 = toNum(el, String(el.value)) || 0, k = (v0 - base) / step, whole = Math.abs(k - Math.round(k)) < 1e-9;
+      let v = whole ? base + (Math.round(k) + n) * step : base + (n > 0 ? Math.ceil(k) + n - 1 : Math.floor(k) + n + 1) * step;
+      if (min === min && max === max && min > max) return;
+      if (min === min && v < min) v = min;
+      if (max === max && v > max) v = base + Math.floor((max - base) / step + 1e-9) * step;
+      if (n > 0 ? v < v0 : v > v0) return;
+      const digits = Math.max(...[step, base].map((x) => (String(x).split('.')[1] || '').length));
+      el.valueAsNumber = d ? v : +v.toFixed(Math.min(digits, 100));
+    };
+    method(HTMLInputElement.prototype, 'stepUp', function(n) { stepBy(this, n === undefined ? 1 : n | 0); });
+    method(HTMLInputElement.prototype, 'stepDown', function(n) { stepBy(this, -(n === undefined ? 1 : n | 0)); });
+
+    const barred = (el) => el.disabled || el.readOnly || /^(hidden|reset|button)$/.test(el.type) || !!el.closest('datalist');
+    const checked = (el) => {
+      if (!el.willValidate || !el.validity || el.validity.valid) return true;
+      el.dispatchEvent(new G.Event('invalid', { cancelable: true }));
+      return false;
+    };
+    for (const c of ['Input', 'Button', 'Select', 'TextArea', 'FieldSet', 'Output', 'Object']) {
+      const p = G['HTML' + c + 'Element'].prototype, plain = /FieldSet|Output|Object/.test(c);
+      accessor(p, 'willValidate', function() { return !plain && !barred(this); }, undefined);
+      accessor(p, 'validity', function() { return this._validity || (this._validity = new ValidityState(this)); }, undefined);
+      accessor(p, 'validationMessage', function() { return this._customValidity || ''; }, undefined);
+      method(p, 'setCustomValidity', function(m) { this._customValidity = String(m); });
+      method(p, 'checkValidity', function() { return checked(this); });
+      method(p, 'reportValidity', function() { return checked(this); });
+    }
+    const valid = function() { return Array.prototype.filter.call(this.elements, (el) => !checked(el)).length === 0; };
+    method(HTMLFormElement.prototype, 'checkValidity', valid);
+    method(HTMLFormElement.prototype, 'reportValidity', valid);
+    for (const n of ['enctype', 'encoding'])
+      accessor(HTMLFormElement.prototype, n, function() { const v = String(this.getAttribute('enctype')).toLowerCase(); return v === 'multipart/form-data' || v === 'text/plain' ? v : 'application/x-www-form-urlencoded'; }, function(v) { put(this, 'enctype', v); });
+    method(HTMLSelectElement.prototype, 'item', function(i) { return this.options[i >>> 0] || null; });
+    method(HTMLSelectElement.prototype, 'namedItem', function(n) { return Array.prototype.find.call(this.options, (o) => o.id === String(n) || o.getAttribute('name') === String(n)) || null; });
+    method(HTMLSelectElement.prototype, 'add', function(el, before) {
+      const ref = typeof before === 'number' ? this.options[before] : before;
+      if (ref) ref.parentNode.insertBefore(el, ref); else this.appendChild(el);
+    });
+
+    // Nodes and events
+    method(Node.prototype, 'normalize', function() {
+      const list = [], walk = (n) => { for (let c = n.firstChild; c; c = c.nextSibling) if (c.nodeType === 3) list.push(c); else walk(c); };
+      walk(this);
+      for (const t of list) {
+        if (!t.parentNode) continue;
+        if (!t.data) { t.remove(); continue; }
+        for (let n; (n = t.nextSibling) && n.nodeType === 3;) { if (n.data) t.appendData(n.data); n.remove(); }
+      }
+    });
+    method(Element.prototype, 'checkVisibility', function(o) {
+      const css = (e, p) => _H.__brwsr_computed_style(e, p, '');
+      if (!this.isConnected || css(this, 'display') === 'contents') return false;
+      const op = o && (o.opacityProperty || o.checkOpacity), vis = o && (o.visibilityProperty || o.checkVisibilityCSS);
+      if (vis && css(this, 'visibility') !== 'visible') return false;
+      for (let e = this; e; e = e.assignedSlot || e.parentElement || (e.getRootNode().host || null))
+        if (css(e, 'display') === 'none' || (op && +css(e, 'opacity') === 0) || (e !== this && css(e, 'content-visibility') === 'hidden')) return false;
+      return true;
+    });
+    const ep = G.Event.prototype;
+    accessor(ep, 'srcElement', function() { return this.target || null; }, undefined);
+    accessor(ep, 'returnValue', function() { return !this.defaultPrevented; }, function(v) { if (!v) this.preventDefault(); });
+    accessor(ep, 'cancelBubble', function() { return !!this.__stopProp; }, function(v) { if (v) this.stopPropagation(); });
+    const keys = { Alt: 'altKey', Control: 'ctrlKey', Meta: 'metaKey', Shift: 'shiftKey' };
+    for (const C of [MouseEvent, KeyboardEvent]) method(C.prototype, 'getModifierState', function(k) { return !!this[keys[k]]; });
   }
+
   // Service Workers & Cache Storage lazy-loaded on first access via kLazyServiceWorker
 
   // --- W3C DOM Range, StaticRange & Selection ---
@@ -7966,7 +8228,13 @@ constexpr const char* kWebApiPrelude = R"JS(
       this._waiters = ownerDoc ? new Map() : _ceWaiters;
     }
     define(name, ctor) {
-      const k = String(name).toLowerCase();
+      const k = String(name);
+      if (typeof ctor !== 'function' || !ctor.prototype) throw new TypeError("Failed to execute 'define' on 'CustomElementRegistry': parameter 2 is not a constructor.");
+      if (!/^[a-z][^A-Z\0\t\n\f\r />]*$/.test(k) || k.indexOf('-') < 0 ||
+          /^(annotation-xml|color-profile|font-face(-src|-uri|-format|-name)?|missing-glyph)$/.test(k))
+        throw new G.DOMException("'" + k + "' is not a valid custom element name", 'SyntaxError');
+      if (this._defs.has(k) || this._ctorToTag.has(ctor))
+        throw new G.DOMException("the name '" + k + "' or this constructor has already been used with this registry", 'NotSupportedError');
       this._defs.set(k, ctor);
       this._ctorToTag.set(ctor, k);
       const obsRaw = ctor && ctor.observedAttributes;
@@ -9201,9 +9469,8 @@ R"JS(
           const el = rawCens.call(this, ns, tag);
           if (el) {
             if (ns) el.__brwsr_ns = String(ns);
-            if (ns === 'http://www.w3.org/2000/svg' && !(el instanceof SVGElement)) {
-              try { Object.setPrototypeOf(el, SVGElement.prototype); } catch (_) {}
-            }
+            const foreign = ns && _H.__brwsr_foreign_proto(String(ns), String(tag));
+            if (foreign) Object.setPrototypeOf(el, foreign);
             if (!ns || ns === 'http://www.w3.org/1999/xhtml') {
               const raw = String(tag || '');
               const ci = raw.indexOf(':');
@@ -12192,9 +12459,8 @@ R"JS(
         const el = _rawCreateElementNS.call(this, ns, tag);
         if (el) {
           if (ns) el.__brwsr_ns = String(ns);
-          if (ns === 'http://www.w3.org/2000/svg' && !(el instanceof SVGElement)) {
-            try { Object.setPrototypeOf(el, SVGElement.prototype); } catch (_) {}
-          }
+          const foreign = ns && _H.__brwsr_foreign_proto(String(ns), String(tag));
+          if (foreign) Object.setPrototypeOf(el, foreign);
           if (!ns || ns === 'http://www.w3.org/1999/xhtml') {
             const raw = String(tag || '');
             const ci = raw.indexOf(':');
@@ -12302,6 +12568,16 @@ R"JS(
       configurable: false
     });
   }
+  // WebIDL 3.7.6: the interface prototype object names its interface. Lazy globals stay unread
+  for (const name of Object.getOwnPropertyNames(G)) {
+    if (!/^[A-Z][a-z]|^[A-Z]{2,}[A-Za-z]/.test(name) || /^(Object|Function|Array|Number|Boolean|String|Date|RegExp|Buffer|Image|Audio|Option|.*Error)$/.test(name)) continue;
+    const d = Object.getOwnPropertyDescriptor(G, name), p = d && typeof d.value === 'function' ? d.value.prototype : null;
+    if (p && typeof p === 'object' && !Object.prototype.hasOwnProperty.call(p, Symbol.toStringTag))
+      Object.defineProperty(p, Symbol.toStringTag, { value: name, configurable: true });
+  }
+  for (const [o, name] of [[G, 'Window'], [G.document, 'HTMLDocument'], [G.navigator, 'Navigator'], [G.location, 'Location'], [G.history, 'History'], [G.screen, 'Screen'], [G.performance, 'Performance'], [G.localStorage, 'Storage'], [G.crypto, 'Crypto']])
+    if (o && o[Symbol.toStringTag] !== name) Object.defineProperty(o, Symbol.toStringTag, { value: name, configurable: true });
+
 })(globalThis, this);
 )JS";
 
@@ -17685,7 +17961,7 @@ void install_native_dom_prototypes(DomBridge* b, JSObject* node_proto, JSObject*
             if (cached != JS_UNDEF) return cached;
             const uint32_t nid = bound_id(br, th, DomBridge::Bound::Node);
             if (!nid) return JS_UNDEF;
-            JSVal cl = make_classlist_obj(br, nid);
+            JSVal cl = make_token_list(br, nid, "class");
             r->setObjProp(o, br->pid_classList, cl);
             return cl;
         }, nullptr);
@@ -17699,12 +17975,7 @@ void install_native_dom_prototypes(DomBridge* b, JSObject* node_proto, JSObject*
             Node* n = unwrap_node(r, th);
             if (!n) return JS_NULL;
             if (n->is_element()) {
-                if (n->tag == "svg") return fromPtr(TAG_STR, r->newString("http://www.w3.org/2000/svg"));
-                for (const Node* p = n->parent; p; p = p->parent) {
-                    if (p->is_element() && p->tag == "svg")
-                        return fromPtr(TAG_STR, r->newString("http://www.w3.org/2000/svg"));
-                }
-                return fromPtr(TAG_STR, r->newString("http://www.w3.org/1999/xhtml"));
+                return fromPtr(TAG_STR, r->newString(namespace_of(n)));
             }
             return JS_NULL;
         }, nullptr);
@@ -22478,6 +22749,26 @@ void init_dom_bindings(DomBridge* b) {
         return fromPtr(TAG_ARR, arr);
     }, "__brwsr_layout_rect"));
 
+    set_hook(b, rt, "__brwsr_token_list", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        auto* br = get_bridge(r);
+        const uint32_t id = br && argc > 1 ? bound_id(br, a[0], DomBridge::Bound::Node) : 0;
+        if (!id) return JS_NULL;
+        const std::string name = r->toString(a[1]);
+        for (const char* attr : {"rel", "part", "sizes", "for"}) if (name == attr) return make_token_list(br, id, attr);
+        return JS_NULL;
+    }, "__brwsr_token_list"));
+    set_hook(b, rt, "__brwsr_foreign_proto", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        auto* br = get_bridge(r);
+        if (!br || argc < 2) return JS_NULL;
+        const std::string ns = r->toString(a[0]);
+        std::string key = r->toString(a[1]);
+        if (const size_t colon = key.find(':'); colon != std::string::npos) key.erase(0, colon + 1);
+        const bool svg = ns == "http://www.w3.org/2000/svg";
+        if (!svg && ns != "http://www.w3.org/1998/Math/MathML") return JS_NULL;
+        auto it = br->tag_protos.find(!svg ? "math" : key == "svg" ? key : "svg " + key);
+        if (it != br->tag_protos.end()) return fromPtr(TAG_OBJ, it->second);
+        return br->svg_elem_proto ? fromPtr(TAG_OBJ, br->svg_elem_proto) : JS_NULL;
+    }, "__brwsr_foreign_proto"));
     set_hook(b, rt, "__brwsr_computed_style", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
         auto* br = get_bridge(r);
         if (!br || !br->computed_style_query || !(*br->computed_style_query) || argc < 2) return JS_NULL;
@@ -23985,6 +24276,27 @@ void init_dom_bindings(DomBridge* b) {
         {"select", "HTMLSelectElement"}, {"option", "HTMLOptionElement"}, {"textarea", "HTMLTextAreaElement"},
         {"video", "HTMLVideoElement"}, {"audio", "HTMLAudioElement"}, {"source", "HTMLSourceElement"}, {"svg", "SVGSVGElement"},
         {"dialog", "HTMLDialogElement"},
+        {"ul", "HTMLUListElement"}, {"ol", "HTMLOListElement"}, {"li", "HTMLLIElement"}, {"p", "HTMLParagraphElement"},
+        {"h1", "HTMLHeadingElement"}, {"h2", "HTMLHeadingElement"}, {"h3", "HTMLHeadingElement"}, {"h4", "HTMLHeadingElement"},
+        {"h5", "HTMLHeadingElement"}, {"h6", "HTMLHeadingElement"}, {"table", "HTMLTableElement"}, {"tr", "HTMLTableRowElement"},
+        {"td", "HTMLTableCellElement"}, {"th", "HTMLTableCellElement"}, {"tbody", "HTMLTableSectionElement"},
+        {"thead", "HTMLTableSectionElement"}, {"tfoot", "HTMLTableSectionElement"}, {"caption", "HTMLTableCaptionElement"},
+        {"col", "HTMLTableColElement"}, {"colgroup", "HTMLTableColElement"}, {"pre", "HTMLPreElement"}, {"br", "HTMLBRElement"},
+        {"hr", "HTMLHRElement"}, {"label", "HTMLLabelElement"}, {"fieldset", "HTMLFieldSetElement"}, {"legend", "HTMLLegendElement"},
+        {"details", "HTMLDetailsElement"}, {"track", "HTMLTrackElement"}, {"picture", "HTMLPictureElement"}, {"area", "HTMLAreaElement"},
+        {"map", "HTMLMapElement"}, {"progress", "HTMLProgressElement"}, {"meter", "HTMLMeterElement"}, {"output", "HTMLOutputElement"},
+        {"dl", "HTMLDListElement"}, {"ins", "HTMLModElement"}, {"del", "HTMLModElement"}, {"blockquote", "HTMLQuoteElement"},
+        {"q", "HTMLQuoteElement"}, {"time", "HTMLTimeElement"}, {"data", "HTMLDataElement"}, {"datalist", "HTMLDataListElement"},
+        {"optgroup", "HTMLOptGroupElement"}, {"title", "HTMLTitleElement"}, {"object", "HTMLObjectElement"}, {"embed", "HTMLEmbedElement"},
+        {"menu", "HTMLMenuElement"}, {"math", "MathMLElement"},
+        {"svg path", "SVGPathElement"}, {"svg g", "SVGGElement"}, {"svg rect", "SVGRectElement"}, {"svg circle", "SVGCircleElement"},
+        {"svg ellipse", "SVGEllipseElement"}, {"svg line", "SVGLineElement"}, {"svg polygon", "SVGPolygonElement"},
+        {"svg polyline", "SVGPolylineElement"}, {"svg text", "SVGTextElement"}, {"svg use", "SVGUseElement"}, {"svg defs", "SVGDefsElement"},
+        {"svg clipPath", "SVGClipPathElement"}, {"svg clippath", "SVGClipPathElement"},
+        {"svg linearGradient", "SVGLinearGradientElement"}, {"svg lineargradient", "SVGLinearGradientElement"},
+        {"svg radialGradient", "SVGRadialGradientElement"}, {"svg radialgradient", "SVGRadialGradientElement"},
+        {"svg stop", "SVGStopElement"}, {"svg image", "SVGImageElement"}, {"svg symbol", "SVGSymbolElement"}, {"svg mask", "SVGMaskElement"},
+        {"svg filter", "SVGFilterElement"}, {"svg foreignObject", "SVGForeignObjectElement"}, {"svg foreignobject", "SVGForeignObjectElement"},
     };
     b->tag_protos.clear();
     for (const auto& tc : kTagCtors) {

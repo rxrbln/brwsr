@@ -129,6 +129,53 @@ void test_immediate_scripts() {
     CHECK(c.js_engine().eval("log.join()", &res) && res == ".,1,n.");
 }
 
+// Every element has the interface that its name and namespace give it, and the attributes of it as properties
+void test_element_interfaces() {
+    brwsr::Browser b(400, 300, true);
+    CHECK(b.load_html("<body><form id=f><label id=l for=i>L</label><input id=i type=number min=1 max=10 step=3 value=1><textarea id=t>hello</textarea><select id=s><option>a<option id=o>b</select></form>"
+                      "<svg id=g><path id=p /><foreignObject><div id=fd></div></foreignObject></svg><math id=m><mi id=mi>x</mi></math><div id=v><p id=vp></p></div></body>", brwsr::Url::parse("https://example.com/")));
+    const auto same = [&](const char* code, const char* want) {
+        std::string res, err;
+        if (!b.js_engine().eval(code, &res, &err)) res = err;
+        if (res != want) std::fprintf(stderr, "  %s\n  got:  %s\n  want: %s\n", code, res.c_str(), want);
+        CHECK(res == want);
+    };
+    same("var c = (n) => document.createElement(n); [c('li') instanceof HTMLLIElement, c('h2') instanceof HTMLHeadingElement, l instanceof HTMLLabelElement, l instanceof HTMLTableElement,"
+         "p instanceof SVGPathElement, p instanceof SVGGeometryElement, g instanceof SVGGraphicsElement, fd instanceof HTMLDivElement, mi instanceof MathMLElement, mi instanceof HTMLElement].join()",
+         "true,true,true,false,true,true,true,true,true,false");
+    same("[mi.namespaceURI, fd.namespaceURI, p.namespaceURI].map(s => s.slice(-7)).join()", "/MathML,9/xhtml,000/svg");
+    same("var S = 'http://www.w3.org/2000/svg', M = 'http://www.w3.org/1998/Math/MathML'; [document.createElementNS(S, 'circle') instanceof SVGCircleElement, document.createElementNS(S, 'x') instanceof SVGElement,"
+         "document.createElementNS(M, 'mfrac') instanceof MathMLElement].join()", "true,true,true");
+    // Custom elements made with new, as routers do
+    same("class T extends HTMLElement { constructor() { super(); this.x = this.localName; } connectedCallback() { this.on = true; } } customElements.define('t-t', T); var tt = new T; v.append(tt); var got = [tt.x, tt.on, v.lastChild === tt]; tt.remove(); got.join()", "t-t,true,true");
+    same("[() => new HTMLElement, () => customElements.define('t-t', class extends HTMLElement {}), () => customElements.define('t-u', T), () => customElements.define('Tx', class extends HTMLElement {}), () => customElements.define('t-v', {})]"
+         ".map(f => { try { f(); return 'none'; } catch (e) { return e.name; } }).join()", "TypeError,NotSupportedError,NotSupportedError,SyntaxError,TypeError");
+    same("[v, c('table'), p, window, document, navigator, location, new Event('x'), v.classList, v.childNodes, tt].map(o => Object.prototype.toString.call(o).slice(8, -1)).join() + String(v) + HTMLLIElement.name",
+         "HTMLDivElement,HTMLTableElement,SVGPathElement,Window,HTMLDocument,Navigator,Location,Event,DOMTokenList,NodeList,HTMLElement[object HTMLDivElement]HTMLLIElement");
+    // Token lists
+    same("var k = c('link'); k.rel = 'preload x'; [k.relList.length, k.relList[1], k.relList.contains('x'), k.relList === k.relList, k.relList instanceof DOMTokenList, k.classList.length].join()", "2,x,true,true,true,0");
+    same("k.relList.add('y', 'x'); k.relList.remove('preload'); k.relList.toggle('z'); k.relList.replace('y', 'w'); k.rel + '|' + k.className + '|' + [...k.relList]", "x w z||x,w,z");
+    same("k.relList = 'a b'; k.sizes = '16x16'; k.rel + k.sizes.length + k.relList.supports('modulepreload') + k.relList.supports('nothing')", "a b1truefalse");
+    same("try { k.classList.supports('x') } catch (e) { e.name }", "TypeError");
+    // Reflection
+    same("var a = c('a'); a.ariaLabel = 'n'; a.role = 'tab'; [a.outerHTML, a.ariaHidden, (a.ariaLabel = null, a.outerHTML)].join()", "<a aria-label=\"n\" role=\"tab\"></a>,,<a role=\"tab\"></a>");
+    same("[i.max, i.step, i.pattern === '', i.maxLength, i.size, t.rows, t.cols, f.enctype, f.noValidate, l.htmlFor, a.spellcheck].join()", "10,3,true,-1,20,2,20,application/x-www-form-urlencoded,false,i,true");
+    same("try { i.maxLength = -2 } catch (e) { e.name }", "IndexSizeError");
+    // Forms
+    same("[l.control === i, i.labels.length, i.valueAsNumber, (i.stepUp(), i.value), (i.stepUp(9), i.value), (i.stepDown(), i.value)].join()", "true,1,1,4,10,7");
+    same("var d = c('input'); d.type = 'date'; d.value = '2020-02-28'; d.stepUp(2); [d.value, d.valueAsNumber, d.valueAsDate.getUTCDate()].join()", "2020-03-01,1583020800000,1");
+    same("try { var x = c('input'); x.valueAsNumber = 1 } catch (e) { [t.textLength, e.name].join() }", "5,InvalidStateError");
+    same("t.setRangeText('ELL', 1, 4, 'end'); [t.value, t.selectionEnd].join()", "hELLo,4");
+    same("s.add(new Option('c'), 1); [s.item(1).text, s.namedItem('o') === o, s.options.length].join()", "c,true,3");
+    same("var n = 0; f.addEventListener('invalid', () => n++, true); var r = [f.checkValidity()]; i.required = true; i.value = ''; r.push(f.checkValidity(), n, i.checkValidity(), n); r.join()", "true,false,1,false,2");
+    // Nodes and events
+    same("v.append('a', 'b', '', c('b'), '', 'c'); v.normalize(); v.childNodes.length + v.textContent", "4abc");
+    same("var w = document.createTextNode('abc'); w.replaceData(1, 9, 'x'); w.insertData(0, '-'); w.appendData('y'); w.deleteData(1, 1); try { w.deleteData(9, 1) } catch (e) { [w.data, w.substringData(1, 1), e.name].join() }", "-xy,x,IndexSizeError");
+    same("var q = [v.checkVisibility(), c('p').checkVisibility()]; v.style.display = 'none'; q.push(vp.checkVisibility()); v.style.display = ''; v.style.opacity = 0; q.push(vp.checkVisibility(), vp.checkVisibility({ checkOpacity: true })); q.join()", "true,false,false,true,false");
+    same("var e = new MouseEvent('x', { cancelable: true, bubbles: true, shiftKey: true }), z; vp.addEventListener('x', y => { z = [y.srcElement === vp, y.returnValue, y.cancelBubble]; y.returnValue = false; y.cancelBubble = true; }); v.addEventListener('x', () => z.push('up'));"
+         "vp.dispatchEvent(e); [...z, e.defaultPrevented, e.getModifierState('Shift'), e.getModifierState('Alt')].join()", "true,true,false,true,true,false");
+}
+
 } // namespace
 
 void run_web_api_tests() {
@@ -137,4 +184,5 @@ void run_web_api_tests() {
     test_timer_arguments();
     test_raw_text_markup();
     test_immediate_scripts();
+    test_element_interfaces();
 }
