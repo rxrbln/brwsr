@@ -7,6 +7,7 @@
 #include "core/color.h"
 #include "css/filter_ops.h"
 #include "css/css.h"
+#include "css/length_math.h"
 #include "html/dom.h"
 
 #include <cmath>
@@ -181,6 +182,7 @@ struct Length {
     float value = 0.0f;
     float calc_pct = 0.0f; // for calc(pct% + px)
     Unit  unit = Unit::Auto;
+    MathRef math{}; // for Calc: replaces both values; calc_pct is not 0 then
 
     bool is_auto() const { return unit == Unit::Auto; }
     bool is_intrinsic() const {
@@ -193,6 +195,7 @@ struct Length {
     static Length min_content() { return {0.0f, 0.0f, Unit::MinContent}; }
     static Length fit_content() { return {0.0f, 0.0f, Unit::FitContent}; }
     static Length calc(float pct_v, float px_v) { return {px_v, pct_v, Unit::Calc}; }
+    static Length math_expr(MathExpr expr) { return {0.0f, 1.0f, Unit::Calc, MathRef(std::move(expr))}; }
 
     float resolve(float ref_px, float font_px, float root_font_px, float vw, float vh) const {
         switch (unit) {
@@ -207,7 +210,7 @@ struct Length {
         case Unit::Vw:         return vw * (value * 0.01f);
         case Unit::Vh:         return vh * (value * 0.01f);
         case Unit::Fr:         return value;
-        case Unit::Calc:       return ref_px * (calc_pct * 0.01f) + value;
+        case Unit::Calc:       return math ? math.eval(ref_px) : ref_px * (calc_pct * 0.01f) + value;
         }
         return 0.0f;
     }

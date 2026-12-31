@@ -1,0 +1,61 @@
+// min(), max() and clamp() with percentages: evaluated when the reference size is known
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
+#pragma once
+
+#include <cstdint>
+#include <vector>
+
+namespace brwsr {
+
+struct MathOp {
+    enum class Kind : uint8_t {
+        Push,  // a% + b px
+        Add,   // sum of the last two values
+        Scale, // last value times a
+        Min,   // of the last argc values
+        Max,
+    };
+    Kind kind = Kind::Push;
+    uint32_t argc = 0;
+    float a = 0.0f, b = 0.0f;
+
+    bool operator==(const MathOp&) const = default;
+};
+using MathExpr = std::vector<MathOp>; // postfix
+
+// Counted reference to a shared expression. Three bytes, so that Length keeps its 12 bytes in every style and box.
+class MathRef {
+public:
+    MathRef() = default;
+    explicit MathRef(MathExpr expr);
+    MathRef(const MathRef& o) { set(o.id()); if (*this) retain(); }
+    MathRef(MathRef&& o) noexcept { set(o.id()); o.set(0); }
+    ~MathRef() { if (*this) release(); }
+    MathRef& operator=(MathRef o) noexcept {
+        const uint32_t mine = id();
+        set(o.id());
+        o.set(mine);
+        return *this;
+    }
+    explicit operator bool() const { return id() != 0; }
+    float eval(float percent_base) const;
+    bool operator==(const MathRef& o) const;
+
+    static size_t live(); // expressions in use
+
+private:
+    uint32_t id() const { return _id[0] | (static_cast<uint32_t>(_id[1]) << 8) | (static_cast<uint32_t>(_id[2]) << 16); }
+    void set(uint32_t v) {
+        _id[0] = static_cast<uint8_t>(v);
+        _id[1] = static_cast<uint8_t>(v >> 8);
+        _id[2] = static_cast<uint8_t>(v >> 16);
+    }
+    void retain() const;
+    void release() const;
+
+    uint8_t _id[3] = {0, 0, 0};
+};
+
+} // namespace brwsr

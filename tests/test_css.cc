@@ -2,6 +2,7 @@
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
+#include "browser/browser.h"
 #include "css/css.h"
 #include "css/invalidation.h"
 #include "css/style.h"
@@ -1045,6 +1046,41 @@ void test_line_height_inheritance() {
     CHECK(p["ps"].before_style && std::fabs(height(*p["ps"].before_style) - 30.0f) < 0.01f);
 }
 
+// Percentages inside of min(), max() and clamp() refer to the containing block, not to the viewport
+void test_math_with_percentages() {
+    static_assert(sizeof(Length) == 12);
+    const size_t live = MathRef::live();
+    const struct { const char* value; float at200, at1000; } cases[] = {
+        {"min(50%, 300px)", 100, 300}, {"max(10%, 50px)", 50, 100}, {"clamp(80px, 30%, 250px)", 80, 250}, {"min(300px)", 300, 300},
+        {"calc(100% - min(10%, 40px))", 180, 960}, {"calc(2 * max(10%, 30px) + 1px)", 61, 201}, {"max(min(50%, 90px), 20%)", 90, 200},
+        {"min(calc(100% - 20px), 25%, 90px)", 50, 90}, {"calc(-1 * max(-10%, -30px))", 20, 30}, {"calc(min(10%, 30px) / 2)", 10, 15},
+        {"clamp(100px, calc(50% + 10px), 90%)", 110, 510}, {"min(1px, 2px, 3px, 4px, 5px, 6px, 7px, 8px, 9px, 0.5px)", 0.5f, 0.5f},
+        {"max(1%, 2%, 3%, 4%, 5%, 6%, 7%, 8%, 9%, 10%)", 20, 100}};
+    for (const auto& c : cases) {
+        Styled p(std::string("#x { width: ") + c.value + " }", "<div id=x></div>");
+        const Length w = p["x"].width;
+        const float a = w.resolve(200, 16, 16, 1280, 800), b = w.resolve(1000, 16, 16, 1280, 800);
+        const bool ok = std::fabs(a - c.at200) < 0.01f && std::fabs(b - c.at1000) < 0.01f;
+        if (!ok) std::fprintf(stderr, "%s: %g at 200, %g at 1000\n", c.value, a, b);
+        CHECK(ok);
+    }
+    for (const char* bad : {"clamp(1px, 50%)", "min()", "min(10%, )", "calc(min(10%, 5px)", "max(10% 5px)", "clamp(1px, 2px, 3px, 4%)"}) {
+        Styled p(std::string("#x { width: 7px; width: ") + bad + " }", "<div id=x></div>");
+        CHECK(p["x"].width.resolve(100, 16, 16, 1280, 800) == 7.0f);
+    }
+    CHECK(MathRef::live() == live);
+
+    Browser b(1000, 500, true);
+    b.load_html("<html><head><style>body{margin:0}#w{width:400px}#a{width:min(50%,300px)}#b{padding-left:max(5%,3px);width:10px}"
+                "#c{height:min(50%,40px)}#d{height:200px}#e{height:min(50%,150px)}</style></head><body><div id=w><div id=a>x</div><div id=b>x</div>"
+                "<div id=c></div><div id=d><div id=e></div></div></div></body></html>", Url::parse("http://127.0.0.1:1/"));
+    b.update();
+    auto box = [&](const char* id) { return b.layout_root()->find_box(b.document()->get_element_by_id(id))->border_box; };
+    auto near = [](float x, float want) { return std::fabs(x - want) < 0.01f; };
+    CHECK(near(box("a").w, 200) && near(box("b").w, 30));
+    CHECK(box("c").h == 0.0f && near(box("e").h, 100)); // of an automatic height: auto
+}
+
 } // namespace
 
 void run_css_tests() {
@@ -1071,4 +1107,5 @@ void run_css_tests() {
     test_invalidation_in_shadow_trees();
     test_invalidation_cost();
     test_line_height_inheritance();
+    test_math_with_percentages();
 }

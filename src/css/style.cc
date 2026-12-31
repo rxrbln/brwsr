@@ -67,7 +67,33 @@ bool parse_length(std::string_view raw, Length& out, float font_px = 16.0f, floa
 
 // Evaluates CSS Values 4 calc() expressions (including nested calc(), parens, min/max/clamp)
 // producing a linear combination (pct_coeff% + px_val px) with zero heap allocations.
-struct CalcVal { float pct = 0.0f, px = 0.0f; bool ok = false; };
+struct CalcVal {
+    float pct = 0.0f, px = 0.0f;
+    bool ok = false;
+    MathExpr ops{}; // instead of pct and px when the result is not linear in the percentage base
+
+    bool is_px() const { return ops.empty() && pct == 0.0f; }
+    void scale(float k) {
+        pct *= k;
+        px *= k;
+        if (!ops.empty()) ops.push_back({MathOp::Kind::Scale, 1, k, 0.0f});
+    }
+    // Makes `ops` hold the value and appends another one
+    void append(CalcVal&& o) {
+        if (ops.empty()) ops.push_back({MathOp::Kind::Push, 0, pct, px});
+        if (o.ops.empty()) ops.push_back({MathOp::Kind::Push, 0, o.pct, o.px});
+        else ops.insert(ops.end(), o.ops.begin(), o.ops.end());
+    }
+    void add(CalcVal&& o) {
+        if (ops.empty() && o.ops.empty()) {
+            pct += o.pct;
+            px += o.px;
+            return;
+        }
+        append(std::move(o));
+        ops.push_back({MathOp::Kind::Add, 2, 0.0f, 0.0f});
+    }
+};
 
 struct CalcParser {
     std::string_view expr;
@@ -86,43 +112,38 @@ struct CalcParser {
         while (i < n && is_ascii_space(expr[i])) ++i;
     }
 
-    float approx(const CalcVal& c) const {
-        return vw * (c.pct * 0.01f) + c.px;
+    static CalcVal pick(std::vector<CalcVal>&& args, bool smallest) {
+        CalcVal best = std::move(args[0]);
+        if (args.size() == 1) return best;
+        bool all_px = best.is_px();
+        for (size_t k = 1; k < args.size(); ++k) all_px &= args[k].is_px();
+        for (size_t k = 1; k < args.size(); ++k) {
+            if (all_px) best.px = smallest ? std::min(best.px, args[k].px) : std::max(best.px, args[k].px);
+            else best.append(std::move(args[k]));
+        }
+        if (!all_px) best.ops.push_back({smallest ? MathOp::Kind::Min : MathOp::Kind::Max, static_cast<uint32_t>(args.size()), 0.0f, 0.0f});
+        return best;
     }
 
+    // Percentages depend on a size that only layout knows: such a function stays an expression.
     CalcVal eval_math_fn(std::string_view fn) {
-        const bool is_min = ascii_ieq(fn, "min");
-        const bool is_max = !is_min && ascii_ieq(fn, "max");
-        const bool is_clamp = !is_min && !is_max && ascii_ieq(fn, "clamp");
-        CalcVal args[8];
-        size_t argc = 0;
-        CalcVal running_best{};
+        std::vector<CalcVal> args;
         for (;;) {
-            CalcVal a = parse_add();
-            if (!a.ok) return {};
-            if (argc == 0) {
-                running_best = a;
-            } else if (is_min) {
-                if (approx(a) < approx(running_best)) running_best = a;
-            } else if (is_max) {
-                if (approx(a) > approx(running_best)) running_best = a;
-            }
-            if (argc < 8) args[argc] = a;
-            ++argc;
+            args.push_back(parse_add());
+            if (!args.back().ok) return {};
             skip();
             if (i < n && expr[i] == ',') { ++i; continue; }
             if (i < n && expr[i] == ')') { ++i; break; }
             return {};
         }
-        if (argc == 0) return {};
-        if (is_min || is_max) return running_best;
-        if (is_clamp && argc >= 3) {
-            float lo = approx(args[0]), mid = approx(args[1]), hi = approx(args[2]);
-            if (mid < lo) return args[0];
-            if (mid > hi) return args[2];
-            return args[1];
-        }
-        return args[0];
+        if (fn != "clamp") return pick(std::move(args), fn == "min");
+        if (args.size() != 3) return {};
+        std::vector<CalcVal> upper;
+        upper.push_back(std::move(args[1]));
+        upper.push_back(std::move(args[2]));
+        args.resize(1);
+        args.push_back(pick(std::move(upper), true));
+        return pick(std::move(args), false);
     }
 
     CalcVal parse_atom() {
@@ -168,7 +189,7 @@ struct CalcParser {
                 ++i;
                 CalcVal v = parse_atom();
                 if (!v.ok) return {};
-                if (neg) { v.pct = -v.pct; v.px = -v.px; }
+                if (neg) v.scale(-1.0f);
                 return v;
             }
         }
@@ -226,19 +247,17 @@ struct CalcParser {
             CalcVal rhs = parse_atom();
             if (!rhs.ok) return {};
             if (op == '*') {
-                if (rhs.pct == 0.0f) {
-                    lhs.pct *= rhs.px;
-                    lhs.px *= rhs.px;
-                } else if (lhs.pct == 0.0f) {
-                    lhs.pct = rhs.pct * lhs.px;
-                    lhs.px = rhs.px * lhs.px;
+                if (rhs.is_px()) {
+                    lhs.scale(rhs.px);
+                } else if (lhs.is_px()) {
+                    rhs.scale(lhs.px);
+                    lhs = std::move(rhs);
                 } else {
                     return {};
                 }
             } else {
-                if (rhs.pct != 0.0f || std::fabs(rhs.px) < 1e-6f) return {};
-                lhs.pct /= rhs.px;
-                lhs.px /= rhs.px;
+                if (!rhs.is_px() || std::fabs(rhs.px) < 1e-6f) return {};
+                lhs.scale(1.0f / rhs.px);
             }
         }
         return lhs;
@@ -253,8 +272,8 @@ struct CalcParser {
             char op = expr[i++];
             CalcVal rhs = parse_mul();
             if (!rhs.ok) return {};
-            if (op == '+') { lhs.pct += rhs.pct; lhs.px += rhs.px; }
-            else { lhs.pct -= rhs.pct; lhs.px -= rhs.px; }
+            if (op == '-') rhs.scale(-1.0f);
+            lhs.add(std::move(rhs));
         }
         return lhs;
     }
@@ -305,44 +324,12 @@ bool parse_length(std::string_view raw, Length& out, float font_px, float root_p
         out = Length::px(0.0f);
         return true;
     }
-    if (ascii_istarts_with(s, "calc(") && has_matching_outer_paren(s, 4)) {
-        CalcVal cv = eval_calc_expr(s.substr(5, s.size() - 6), font_px, root_px, vw, vh);
+    if ((ascii_istarts_with(s, "calc(") || ascii_istarts_with(s, "min(") || ascii_istarts_with(s, "max(") || ascii_istarts_with(s, "clamp(")) &&
+        has_matching_outer_paren(s, s.find('('))) {
+        CalcVal cv = eval_calc_expr(s, font_px, root_px, vw, vh);
         if (!cv.ok) return false;
-        out = (std::fabs(cv.pct) < 1e-6f) ? Length::px(cv.px) : Length::calc(cv.pct, cv.px);
-        return true;
-    }
-    if ((ascii_istarts_with(s, "min(") || ascii_istarts_with(s, "max(") || ascii_istarts_with(s, "clamp(")) && s.back() == ')') {
-        size_t open = s.find('(');
-        std::string_view fn = s.substr(0, open);
-        std::string_view inner = s.substr(open + 1, s.size() - open - 2);
-        const bool is_min = ascii_ieq(fn, "min");
-        const bool is_max = !is_min && ascii_ieq(fn, "max");
-        float vals[8];
-        size_t vcnt = 0;
-        float best_mm = 0.0f;
-        size_t p = 0, st = 0;
-        int d = 0;
-        while (p <= inner.size()) {
-            if (p < inner.size()) { if (inner[p] == '(') ++d; else if (inner[p] == ')' && d > 0) --d; }
-            if (p == inner.size() || (inner[p] == ',' && d == 0)) {
-                Length arg;
-                if (parse_length(inner.substr(st, p - st), arg, font_px, root_px, vw, vh) && !arg.is_auto()) {
-                    float rv = arg.resolve(vw, font_px, root_px, vw, vh);
-                    if (vcnt == 0) best_mm = rv;
-                    else if (is_min) best_mm = std::min(best_mm, rv);
-                    else if (is_max) best_mm = std::max(best_mm, rv);
-                    if (vcnt < 8) vals[vcnt] = rv;
-                    ++vcnt;
-                }
-                st = p + 1;
-            }
-            ++p;
-        }
-        if (vcnt == 0) return false;
-        float res = vals[0];
-        if (is_min || is_max) res = best_mm;
-        else if (vcnt >= 3) res = std::clamp(vals[1], vals[0], vals[2]);
-        out = Length::px(res);
+        if (!cv.ops.empty()) out = Length::math_expr(std::move(cv.ops));
+        else out = (std::fabs(cv.pct) < 1e-6f) ? Length::px(cv.px) : Length::calc(cv.pct, cv.px);
         return true;
     }
 
@@ -2080,7 +2067,7 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
             st.z_index_auto = parent->z_index_auto;
         } else if (ascii_istarts_with(val, "calc(") && has_matching_outer_paren(val, 4)) {
             CalcVal cv = eval_calc_expr(val.substr(5, val.size() - 6), fp, root_font, vw, vh);
-            if (cv.ok) {
+            if (cv.ok && cv.is_px()) {
                 st.z_index = static_cast<int>(std::lround(cv.px));
                 st.z_index_auto = false;
             }
