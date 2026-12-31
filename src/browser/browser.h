@@ -606,6 +606,8 @@ private:
         SoftwareRenderer sw;
         std::unordered_set<uint32_t> executed_scripts;
     };
+    // The policy for what a document or its Worker loads, null = none; self is its 'self'
+    std::shared_ptr<const CspPolicy> policy_for(const JsHttpRequest& req, std::string& self) const;
     bool csp_admits(HttpRequest& req, const Node& element); // with the policy of the page; then it holds for redirects, too
     bool sync_iframe_stylesheets(Node* iframe_node, IframeState& st, int64_t deadline_ms);
 

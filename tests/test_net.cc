@@ -2290,6 +2290,165 @@ void test_fetch_omit_and_worker_origin() {
     CHECK(header_of(srv.last("GET /same "), "Cookie") == "a=1");
 }
 
+// The requests of a Worker follow the rules of the document that made it, with its own script as the referrer
+void test_worker_requests() {
+    std::string own, other;
+    const std::string js = "Content-Type: text/javascript\r\n";
+    const std::string open = "Access-Control-Allow-Origin: *\r\nX-Secret: s\r\nSet-Cookie: w=1\r\n";
+    const std::string say = "const say = (n, p) => p.then(r => postMessage(n + ' ' + r), e => postMessage(n + ' ' + e.name)); const ended = (l) => Promise.all(l).then(() => postMessage('ended'));";
+    TestServer srv([&](const std::string& req) {
+        const auto is = [&](const char* path) { return req.compare(req.find(' ') + 1, std::strlen(path), path) == 0; };
+        if (is("/open")) return http_ok("open", "Content-Type: text/plain\r\n" + open);
+        if (is("/closed") || is("/dir/data")) return http_ok("text", "Content-Type: text/plain\r\nX-Secret: s\r\n");
+        if (is("/away ")) return std::string("HTTP/1.1 302 Found\r\nLocation: ") + other + "/closed/away\r\nContent-Length: 0\r\n\r\n";
+        if (is("/go ")) return std::string("HTTP/1.1 302 Found\r\nLocation: ") + other + "/open/go\r\nContent-Length: 0\r\n\r\n";
+        if (is("/mine")) return http_ok("mine", "Content-Type: text/plain\r\nAccess-Control-Allow-Origin: " + header_of(req, "Origin") + "\r\nAccess-Control-Allow-Credentials: true\r\n");
+        if (is("/lib.js")) return http_ok("const shared = 'const'; class Lib {}; var count = (self.count || 0) + 1;", js);
+        if (is("/throws.js")) return http_ok("var before = 1; null.x;", js);
+        if (is("/lib.txt")) return http_ok("self.wrong = 1;", "Content-Type: text/plain\r\n");
+        if (is("/lib.none")) return http_ok("self.wrong = 1;");
+        if (is("/text.js")) return http_ok("postMessage('ran');", "Content-Type: text/plain\r\n");
+        if (is("/dir/w.js"))
+            return http_ok(say + "const o = '" + other + "';"
+                "const see = (u, i) => fetch(u, i).then(async r => [r.type, r.status, r.ok, r.redirected, (await r.text()).length, r.headers.get('content-type'), r.headers.get('x-secret'), r.headers.get('set-cookie')].join());"
+                "ended([say('place', Promise.resolve(location.pathname)), say('relative', see('data')), say('open', see(o + '/open')), say('closed', see(o + '/closed')),"
+                "say('opaque', see(o + '/closed/opaque', { mode: 'no-cors' })), say('same-origin', see(o + '/open/same', { mode: 'same-origin' })),"
+                "say('omit', see('/closed/omit', { credentials: 'omit' })), say('include', see(o + '/open/include', { credentials: 'include' })),"
+                "say('own same-origin', see('/closed/same', { credentials: 'same-origin' })), say('own include', see('/closed/include', { credentials: 'include' })), say('mine', see(o + '/mine', { credentials: 'include' })), say('go', see('/go')),"
+                "say('away', see('/away')), say('manual', see('/away', { redirect: 'manual' })), say('stop', see('/away', { redirect: 'error' })),"
+                "say('forged', see('/closed/forged', { headers: { Cookie: 'x=1', Origin: 'http://forged.test', Referer: 'http://forged.test/', 'X-Own': 'yes' } })),"
+                "say('trace', see('/closed/trace', { method: 'TRACE' })), say('mode', see('/closed/mode', { mode: 'navigate' })), say('file', see('file:///etc/hostname')),"
+                "say('post', see('/closed/post', { method: 'post', body: new Uint8Array([97, 0, 98]) })), say('body', see('/closed/body', { body: 'x' })),"
+                "say('stopped', (async () => { const c = new AbortController(), p = see('/closed/stopped', { signal: c.signal }); c.abort(); return p; })())]);", js + "Referrer-Policy: unsafe-url\r\n");
+        if (is("/import.js"))
+            return http_ok("const at = (f) => { try { return f(); } catch (e) { return e.name; } };"
+                "const got = [at(() => { importScripts('" + other + "/lib.js', 'lib.js'); return shared + typeof Lib + count; }), at(() => importScripts('/lib.txt')), at(() => importScripts('/lib.none')), at(() => importScripts('/gone.js')),"
+                "at(() => importScripts('http://:x')), at(() => importScripts('" + other + "/lib.txt')), at(() => importScripts('/throws.js', '/lib.js')), before + ' ' + count, typeof wrong, at(() => importScripts())]; postMessage('import ' + got); postMessage('ended');", js);
+        if (is("/frame ")) return html("<script>const w = new Worker('/frame.js'); w.onmessage = e => console.log('frame ' + e.data);</script>");
+        if (is("/frame.js")) return http_ok(say + "ended([say('own', fetch('/closed/frame').then(r => r.type)), say('page', fetch('" + own + "/closed/page', { credentials: 'include' }).then(r => r.type)), say('mine', fetch('" + own + "/mine/page', { credentials: 'include' }).then(r => r.type))]);", js);
+        if (is("/box ")) return html("<script>const log = (n, u) => { const w = new Worker(u); w.onmessage = e => console.log(n + ' ' + e.data); w.onerror = () => console.log(n + ' refused'); }; log('box net', '/frame.js');"
+                                     "log('box', URL.createObjectURL(new Blob([\"" + say + "ended([say('own', fetch('" + own + "/closed/box', { credentials: 'include' }).then(r => r.type)), say('open', fetch('" + own + "/open/box').then(r => r.type))]);\"])));</script>");
+        if (!is("/page ")) return std::string("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n");
+        return html("<iframe sandbox='allow-scripts' src='/box'></iframe><script>const log = (n, u) => new Promise(r => { const w = new Worker(u); w.onmessage = e => e.data === 'ended' ? r() : console.log(n + ' ' + e.data); w.onerror = () => { console.log(n + ' refused'); r(); }; });"
+                    "const text = c => URL.createObjectURL(new Blob([\"" + say + "\" + c]));"
+                    "(async () => { await log('net', '/dir/w.js'); await log('net', '/import.js'); await log('text', '/text.js'); await log('foreign', '" + other + "/import.js');"
+                    "const some = \"ended([say('own', fetch('" + own + "/closed/KIND').then(r => r.type)), say('open', fetch('" + other + "/open/KIND').then(r => r.type)), say('relative', (async () => fetch('/closed'))())]);\";"
+                    "await log('blob', text(some.replaceAll('KIND', 'blob'))); await log('data', 'data:text/javascript,' + encodeURIComponent(\"" + say + "\" + some.replaceAll('KIND', 'data')));"
+                    "try { new Worker('http://:x'); } catch (e) { console.log('address ' + e.name); }"
+                    "const f = document.createElement('iframe'); f.src = '" + other + "/frame'; document.body.append(f); await new Promise(r => f.onload = r); console.log('finished'); })();</script>",
+                    "Set-Cookie: a=1; Path=/\r\n");
+    });
+    own = srv.url("");
+    other = srv.url("", "localhost");
+    for (const bool headless : {true, false}) {
+        Browser b(800, 600, headless);
+        if (!b.js_engine().available()) return;
+        CHECK(b.navigate(srv.url("/page")));
+        std::string got = console_until(b, "\nfinished\n");
+        got = console_until(b, "\nframe ended\n");
+        got = console_until(b, "\nbox ended\n");
+        for (const char* line : {"net place /dir/w.js", "net relative basic,200,true,false,4,text/plain,s,", "net open cors,200,true,false,4,text/plain,,", "net closed TypeError",
+                                 "net opaque opaque,0,false,false,0,,,", "net same-origin TypeError", "net omit basic,200,true,false,4,text/plain,s,", "net include TypeError",
+                                 "net away TypeError", "net manual opaqueredirect,0,false,false,0,,,", "net stop TypeError", "net forged basic,200,true,false,4,text/plain,s,",
+                                 "net trace TypeError", "net mode TypeError", "net file TypeError", "net post basic,200,true,false,4,text/plain,s,", "net body TypeError", "net stopped AbortError",
+                                 "net import constfunction2,NetworkError,NetworkError,NetworkError,SyntaxError,NetworkError,TypeError,1 2,undefined,", "text refused", "foreign refused",
+                                 "blob own basic", "blob open cors", "blob relative TypeError", "data own TypeError", "data open cors", "data relative TypeError", "address SyntaxError",
+                                 "net own same-origin basic,200,true,false,4,text/plain,s,", "net own include basic,200,true,false,4,text/plain,s,", "net mine cors,200,true,false,4,text/plain,,", "net go cors,200,true,true,4,text/plain,,",
+                                 "frame own basic", "frame page TypeError", "frame mine cors", "box net refused", "box own TypeError", "box open cors"})
+            CHECK(line_in(got, line));
+        const auto sent = [&](const char* start, const char* name) { return header_of(srv.last(start), name); };
+        const std::string worker = srv.url("/dir/w.js");
+        CHECK(sent("GET /dir/data ", "Referer") == worker && sent("GET /dir/data ", "Cookie") == "a=1" && sent("GET /dir/data ", "Origin") == "(none)");
+        CHECK(sent("GET /open ", "Referer") == worker && sent("GET /open ", "Origin") == own && sent("GET /open ", "Cookie") == "(none)");
+        CHECK(sent("GET /closed/omit ", "Cookie") == "(none)" && sent("GET /closed/same ", "Cookie") == "a=1" && sent("GET /closed/include ", "Cookie") == "a=1");
+        CHECK(sent("GET /open/go ", "Origin") == own && sent("GET /open/go ", "Cookie") == "(none)");
+        CHECK(sent("GET /closed/box ", "Origin") == "null" && sent("GET /closed/box ", "Cookie") == "(none)" && sent("GET /closed/box ", "Referer") == "(none)");
+        CHECK(sent("GET /mine/page ", "Origin") == other && sent("GET /mine/page ", "Cookie") == "(none)");
+        CHECK(sent("GET /closed/forged ", "Cookie") == "a=1" && sent("GET /closed/forged ", "Origin") == "(none)" && sent("GET /closed/forged ", "Referer") == worker);
+        CHECK(sent("GET /closed/forged ", "X-Own") == "yes");
+        CHECK(srv.last("POST /closed/post ").ends_with(std::string("\r\n\r\na\0b", 7)) && sent("POST /closed/post ", "Origin") == own);
+        CHECK(srv.requests("TRACE").empty() && srv.requests("GET /closed/mode").empty());
+        CHECK(sent("GET /open/blob ", "Origin") == own && sent("GET /open/blob ", "Referer") == "(none)" && sent("GET /closed/blob ", "Cookie") == "a=1");
+        CHECK(sent("GET /open/data ", "Origin") == "null" && sent("GET /open/data ", "Referer") == "(none)");
+        CHECK(sent("GET /closed/data ", "Cookie") == "(none)");
+        CHECK(sent("GET /closed/page ", "Origin") == other && sent("GET /closed/page ", "Cookie") == "(none)");
+    }
+}
+
+// A Worker has the policy of its script; one without an address of its own has that of the document
+void test_worker_policy() {
+    std::string own, other;
+    const std::string ask = "const t = (n, f) => { try { f(); return n; } catch (e) { return n + ' ' + e.name; } };"
+                            "Promise.all(['/open', '%/open'].map((u, i) => fetch(i ? u.replace('%', 'OTHER') : 'OWN' + u).then(() => 'yes', () => 'no'))).then(l => postMessage([...l, t('import', () => importScripts('OWN/lib.js')), t('import', () => importScripts('OTHER/lib.js'))].join()));";
+    const auto worker = [&] {
+        std::string s = ask;
+        for (const auto& [name, url] : {std::pair<std::string, const std::string&>{"OWN", own}, {"OTHER", other}})
+            for (size_t p; (p = s.find(name)) != std::string::npos;) s.replace(p, name.size(), url);
+        return s;
+    };
+    TestServer srv([&](const std::string& req) {
+        const auto is = [&](const char* path) { return req.compare(4, std::strlen(path), path) == 0; };
+        const std::string js = "Content-Type: text/javascript\r\n";
+        if (is("/open")) return http_ok("open", "Access-Control-Allow-Origin: *\r\n");
+        if (is("/lib.js")) return http_ok("1;", js);
+        if (is("/free.js")) return http_ok(worker(), js);
+        if (is("/strict.js")) return http_ok(worker(), js + "Content-Security-Policy: connect-src " + other + "; script-src " + other + "\r\n");
+        if (is("/away.js")) return std::string("HTTP/1.1 302 Found\r\nLocation: /none/w.js\r\nContent-Length: 0\r\n\r\n");
+        if (is("/none/w.js")) return http_ok("postMessage('ran');", js);
+        if (is("/plain ") || is("/frame ") || is("/page ") || is("/noblob ")) {
+            std::string policy;
+            if (is("/page ")) policy = "Content-Security-Policy: script-src 'self' 'unsafe-inline'; connect-src 'self'; worker-src 'self' blob:; frame-src *\r\n";
+            if (is("/noblob ")) policy = "Content-Security-Policy: script-src 'self' 'unsafe-inline'; worker-src 'self'\r\n";
+            const std::string frame = is("/page ") ? "<iframe src='" + other + "/frame'></iframe>" : "";
+            return html("<script>const n = location.pathname.slice(1), log = (k, u) => new Promise(r => { const w = new Worker(u); w.onmessage = e => r(console.log(n + ' ' + k + ' ' + e.data)); w.onerror = () => r(console.log(n + ' ' + k + ' refused')); });"
+                        "(async () => { for (const u of ['/free.js', '/strict.js', '/away.js']) await log(u, u); await log('blob', URL.createObjectURL(new Blob([\"" + worker() + "\"]))); await log('data', 'data:text/javascript,postMessage(1)');"
+                        "console.log(n + ' fetch ' + await fetch('" + (is("/frame ") ? own : other) + "/open').then(() => 'yes', () => 'no')); console.log(n + ' ended'); })();</script>" + frame, policy);
+        }
+        return std::string("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n");
+    });
+    own = srv.url("");
+    other = srv.url("", "localhost");
+    const std::string all = " yes,yes,import,import", strict = "/strict.js no,yes,import NetworkError,import";
+    const auto run = [&](const char* page, const char* last, const std::vector<std::string>& lines) {
+        Browser b(800, 600, true);
+        if (!b.js_engine().available()) return;
+        CHECK(b.navigate(srv.url(page)));
+        std::string got = console_until(b, last);
+        for (const std::string& line : lines) CHECK(line_in(got, line));
+    };
+    run("/plain", "\nplain ended\n", {"plain /free.js" + all, "plain " + strict, "plain /away.js ran", "plain blob" + all, "plain data 1", "plain fetch yes"});
+    run("/page", "\npage ended\n", {"page /free.js" + all, "page " + strict, "page /away.js ran", "page blob yes,no,import,import NetworkError", "page data refused", "page fetch no"});
+    run("/noblob", "\nnoblob ended\n", {"noblob /free.js" + all, "noblob blob refused", "noblob data refused", "noblob fetch yes"});
+    run("/page", "\nframe ended\n", {"frame /free.js" + all, "frame blob" + all, "frame data 1", "frame fetch yes"});
+}
+
+// The page goes on while its Worker waits, and nothing comes from a Worker that ended
+void test_worker_waits() {
+    TestServer srv([&](const std::string& req) {
+        const auto is = [&](const char* path) { return req.compare(4, std::strlen(path), path) == 0; };
+        const std::string js = "Content-Type: text/javascript\r\n";
+        if (is("/slow")) ::usleep(400000);
+        if (is("/long.js")) ::usleep(2300000);
+        if (is("/long.js")) return http_ok("var late = 'late';", js);
+        if (is("/w.js")) return http_ok("onmessage = e => { postMessage(e.data); }; fetch('/slow').then(r => r.text()).then(t => { postMessage('slow ' + t); fetch('/slow/2').then(() => postMessage('second')); });", js);
+        if (is("/import.js")) return http_ok("importScripts('/long.js'); postMessage(late);", js);
+        if (is("/frame ")) return html("<script>const w = new Worker('/w.js'); w.onmessage = e => parent.console.log('frame ' + e.data); w.postMessage('up');</script>");
+        if (is("/page "))
+            return html("<iframe id=f src='/frame'></iframe><script>const w = new Worker('/w.js'), gone = new Worker('/w.js');"
+                        "const log = (n, x) => x.onmessage = e => { console.log(n + ' ' + e.data); if (e.data === 'second') log('i', new Worker('/import.js')); if (n === 'i') console.log('finished'); }; log('w', w); log('gone', gone);"
+                        "w.postMessage('hello'); gone.postMessage('hello'); setTimeout(() => { console.log('page'); gone.terminate(); }, 0);"
+                        "f.onload = () => { f.remove(); console.log('removed'); };</script>");
+        return http_ok("x");
+    });
+    Browser b(800, 600, false);
+    if (!b.js_engine().available()) return;
+    CHECK(b.navigate(srv.url("/page")));
+    const std::string got = console_until(b, "\nfinished\n");
+    for (const char* line : {"w hello", "gone hello", "page", "w slow x", "w second", "i late", "removed", "frame up"}) CHECK(line_in(got, line));
+    CHECK(got.find("\npage\n") < got.find("\nw slow x\n"));
+    CHECK(got.find("\ngone slow") == std::string::npos && got.find("\nframe slow") == std::string::npos);
+}
+
 // The document that is still loaded counts, not the attributes that the page changes around it
 void test_frame_keeps_origin() {
     std::string other_url;
@@ -3357,6 +3516,9 @@ void run_net_tests() {
     test_blank_link_owner();
     test_page_fetch();
     test_fetch_omit_and_worker_origin();
+    test_worker_requests();
+    test_worker_policy();
+    test_worker_waits();
     test_csp_after_redirects();
     test_one_user_agent();
     test_hsts();

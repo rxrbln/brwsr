@@ -105,6 +105,7 @@ struct FetchWaiter { // a request of the transport that is not finished
     std::string fail_key;
     double      start_ms = 0.0;
     bool        keepalive = false;
+    uint32_t    worker = 0; // number of the Worker that asked, it keeps the callbacks itself
 };
 // A live HTMLCollection or NodeList. Scripts read its array directly, so the engine updates it with every change of
 // the tree. The registry does not keep the array alive.
@@ -363,7 +364,13 @@ struct DomBridge {
         std::unique_ptr<JSRuntime> rt;
         std::vector<std::string> outbox;
         DomBridge* owner = nullptr;
-        std::string base_url;
+        uint32_t id = 0;
+        std::string url;              // of its script
+        uint32_t document = 0;        // that made it
+        uint32_t client_document = 0; // whose origin and policy it has
+        JSVal context = JS_UNDEF;     // of `document`, for its messages
+        JSVal settle = JS_UNDEF;      // function of the Worker that takes the answers of its requests
+        JsWorkerClient client;
         bool terminated = false;
     };
     std::unordered_map<uint32_t, std::unique_ptr<WorkerState>> workers;
@@ -8051,39 +8058,27 @@ constexpr const char* kWebApiPrelude = R"JS(
   // --- Dedicated Web Worker (isolated child JSRuntime) ---
   _H.__brwsr_blob_urls = new Map();
   _H.__brwsr_blob_objs = new Map();
+  const _workers = new Map(); // those which run, by number
+  _H.__brwsr_worker_messages = (id, msgs) => { const w = _workers.get(id); if (w) w._deliver(msgs); };
   class Worker extends G.EventTarget {
     constructor(url, opts) {
       super();
       this.onmessage = null;
       this.onerror = null;
       this._id = 0;
-      const u = String(url || '');
-      let src = '';
-      let resolved = G.location.href || '';
-      if (_H.__brwsr_blob_urls.has(u)) {
-        src = _H.__brwsr_blob_urls.get(u);
-      } else if (typeof _H.__brwsr_fetch === 'function') {
-        resolved = u;
-        try { resolved = new URL(u, G.location.href).href; } catch (_) {}
-        const r = _H.__brwsr_fetch('GET', resolved, [], '', { mode: 'same-origin' });
-        if (r && r.status >= 200 && r.status < 300) src = r.body || '';
+      let u;
+      try { u = new URL(String(url), G.location.href).href; } catch (_) { throw new G.DOMException("Failed to construct 'Worker': '" + url + "' is not a valid URL.", 'SyntaxError'); }
+      const res = _H.__brwsr_worker_create(u, _H.__brwsr_blob_urls.get(u.split('#')[0]));
+      if (res && res.id > 0) {
+        this._id = res.id;
+        _workers.set(this._id, this);
+        if (Array.isArray(res.messages) && res.messages.length > 0) G.queueMicrotask(() => this._deliver(res.messages));
+        return;
       }
-      let errMsg = '';
-      if (src && typeof _H.__brwsr_worker_create === 'function') {
-        const res = _H.__brwsr_worker_create(src, resolved, !!(opts && opts.type === 'module'));
-        if (res && res.id > 0) {
-          this._id = res.id;
-          if (Array.isArray(res.messages) && res.messages.length > 0) {
-            const msgs = res.messages;
-            G.queueMicrotask(() => this._deliver(msgs));
-          }
-          return;
-        }
-        if (res && res.error) errMsg = String(res.error);
-      }
+      const errMsg = res && res.error ? String(res.error) : '';
       G.queueMicrotask(() => {
         const ev = typeof G.ErrorEvent === 'function'
-          ? new G.ErrorEvent('error', { message: errMsg || 'Worker script load failed', filename: resolved })
+          ? new G.ErrorEvent('error', { message: errMsg || 'Worker script load failed', filename: u })
           : new G.Event('error');
         this.dispatchEvent(ev);
         if (typeof this.onerror === 'function') this.onerror(ev);
@@ -8112,6 +8107,7 @@ constexpr const char* kWebApiPrelude = R"JS(
       if (this._id && typeof _H.__brwsr_worker_terminate === 'function') {
         _H.__brwsr_worker_terminate(this._id);
       }
+      _workers.delete(this._id);
       this._id = 0;
     }
   }
@@ -19370,7 +19366,7 @@ JSVal make_http_response(JSRuntime* r, const JsHttpResponse& res) {
 }
 
 std::string fetch_fail_key(const JsHttpRequest& req) {
-    return std::to_string(req.client_document) + " " + req.mode + " " + req.credentials + " " + req.redirect + " " + req.method + " " + req.url;
+    return (req.worker ? "worker " + req.worker->url + " " : "") + std::to_string(req.client_document) + " " + req.mode + " " + req.credentials + " " + req.redirect + " " + req.method + " " + req.url;
 }
 
 // A request that failed four times in a row is not repeated for five seconds
@@ -19392,6 +19388,7 @@ void note_fetch_result(DomBridge* br, const std::string& key, bool ok) {
 }
 
 #include "frame_windows.h"
+#include "worker_requests.h"
 
 void init_dom_bindings(DomBridge* b) {
     JSRuntime* rt = b->rt;
@@ -22831,16 +22828,20 @@ void init_dom_bindings(DomBridge* b) {
     }, "__brwsr_crypto_pbkdf2"));
 
     // --- Dedicated Web Worker native hooks (isolated sandboxed child JSRuntime) ---
+    // (url, text of a blob: address)
     set_hook(b, rt, "__brwsr_worker_create", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
         auto* br = get_bridge(r);
         if (!br || argc < 1) return JS_NULL;
-        std::string code = r->toString(a[0]);
+        const std::string url = r->toString(a[0]);
+        std::string code, blob;
+        const bool is_blob = argc > 1 && isTag(a[1], TAG_STR);
+        if (is_blob) blob = r->toString(a[1]);
         auto ws = std::make_unique<DomBridge::WorkerState>();
         ws->rt = std::make_unique<JSRuntime>();
         ws->rt->jitEnabled = (std::getenv("BRWSR_NO_JIT") == nullptr);
         ws->owner = br;
-        ws->base_url = (argc >= 2 && a[1] != JS_UNDEF && a[1] != JS_NULL) ? r->toString(a[1]) : br->url;
-        if (ws->base_url.empty()) ws->base_url = br->url;
+        ws->id = br->next_worker_id++;
+        if (!load_worker_script(r, br, url, is_blob ? &blob : nullptr, *ws, code)) return JS_NULL;
         JSRuntime* wrt = ws->rt.get();
         // Close Node.js RCE in Web Workers: disable host APIs & strip all Node globals
         sandbox_js_runtime(wrt);
@@ -22864,61 +22865,7 @@ void init_dom_bindings(DomBridge* b) {
             return JS_UNDEF;
         }, "__w_post");
 
-        wrt->globals[wrt->internGlobal("__w_fetch")] = make_native_fn(wrt, [](JSRuntime* wr, JSVal, const JSVal* wa, u32 wac) -> JSVal {
-            auto it = worker_rt_map().find(wr);
-            if (it == worker_rt_map().end() || !it->second || !it->second->owner || wac < 2) return JS_NULL;
-            DomBridge* owner = it->second->owner;
-            if (!owner->http_fetcher || !*owner->http_fetcher) return JS_NULL;
-            JsHttpRequest req;
-            req.method = wr->toString(wa[0]);
-            std::string raw_url = wr->toString(wa[1]);
-            Url resolved = Url::resolve(Url::parse(it->second->base_url), raw_url);
-            req.url = resolved.valid ? resolved.str() : raw_url;
-            if (wac >= 3 && isTag(wa[2], TAG_ARR)) {
-                JSArray* ha = asPtr<JSArray>(wa[2]);
-                for (u32 i = 0; i < ha->len; ++i) {
-                    JSVal pair = wr->arrGetAt(ha, i);
-                    if (isTag(pair, TAG_ARR)) {
-                        JSArray* pa = asPtr<JSArray>(pair);
-                        if (pa->len >= 2)
-                            req.headers.emplace_back(wr->toString(wr->arrGetAt(pa, 0)), wr->toString(wr->arrGetAt(pa, 1)));
-                    }
-                }
-            }
-            if (wac >= 4 && wa[3] != JS_UNDEF && wa[3] != JS_NULL) {
-                std::vector<uint8_t> bbytes;
-                if (extract_bytes_val(wr, wa[3], bbytes))
-                    req.body.assign(reinterpret_cast<const char*>(bbytes.data()), bbytes.size());
-                else
-                    req.body = wr->toString(wa[3]);
-            }
-            JsHttpResponse resp;
-            if (!(*owner->http_fetcher)(req, resp)) return JS_NULL;
-            JSObject* ro = wr->newObject(0, wr->objProto);
-            JSArray* rh = wr->newArray(static_cast<u32>(resp.headers.size()));
-            JSVal ab = make_array_buffer(wr, reinterpret_cast<const uint8_t*>(resp.body.data()), resp.body.size());
-            JSVal roots[3] = { fromPtr(TAG_OBJ, ro), fromPtr(TAG_ARR, rh), ab };
-            GcFrame gf{wr->gcTop, roots, 3};
-            wr->gcTop = &gf;
-            for (size_t i = 0; i < resp.headers.size(); ++i) {
-                JSArray* pair = wr->newArray(2);
-                JSVal pv = fromPtr(TAG_ARR, pair);
-                GcFrame pgf{wr->gcTop, &pv, 1};
-                wr->gcTop = &pgf;
-                wr->arrSetAt(pair, 0, fromPtr(TAG_STR, wr->newString(resp.headers[i].first)));
-                wr->arrSetAt(pair, 1, fromPtr(TAG_STR, wr->newString(resp.headers[i].second)));
-                wr->arrSetAt(rh, static_cast<u32>(i), pv);
-                wr->gcTop = pgf.prev;
-            }
-            wr->setObjProp(ro, wr->internProp("status"), fromNum(static_cast<double>(resp.status)));
-            wr->setObjProp(ro, wr->internProp("statusText"), fromPtr(TAG_STR, wr->newString(resp.status_text)));
-            wr->setObjProp(ro, wr->internProp("url"), fromPtr(TAG_STR, wr->newString(resp.final_url.empty() ? req.url : resp.final_url)));
-            wr->setObjProp(ro, wr->internProp("body"), fromPtr(TAG_STR, wr->newString(resp.body)));
-            wr->setObjProp(ro, wr->internProp("bodyBuffer"), roots[2]);
-            wr->setObjProp(ro, wr->internProp("headers"), roots[1]);
-            wr->gcTop = gf.prev;
-            return roots[0];
-        }, "__w_fetch");
+        install_worker_requests(wrt);
 
         wrt->globals[wrt->internGlobal("__w_crypto_random")] = make_native_fn(wrt, [](JSRuntime*, JSVal, const JSVal* wa, u32 wac) -> JSVal {
             if (wac >= 1 && isTag(wa[0], TAG_TYPED)) {
@@ -22989,13 +22936,13 @@ void init_dom_bindings(DomBridge* b) {
         }, "__w_has_webgl2");
 
         wrt->globals[wrt->internGlobal("__w_ua")] = fromPtr(TAG_STR, wrt->newString(br->user_agent));
-        wrt->globals[wrt->internGlobal("__w_href")] = fromPtr(TAG_STR, wrt->newString(br->url));
+        wrt->globals[wrt->internGlobal("__w_href")] = fromPtr(TAG_STR, wrt->newString(ws->url));
         std::string prelude =
             "(function(G){\n"
-            "  var _post = G.__w_post, _fetch = G.__w_fetch, _gl2 = G.__w_has_webgl2, _ua = G.__w_ua, _href = G.__w_href || 'about:blank';\n"
+            "  var _post = G.__w_post, _gl2 = G.__w_has_webgl2, _ua = G.__w_ua, _href = G.__w_href || 'about:blank';\n"
             "  var _cRand = G.__w_crypto_random, _cUuid = G.__w_crypto_uuid, _cDig = G.__w_crypto_digest,\n"
             "      _cGcm = G.__w_crypto_aes_gcm, _cCtr = G.__w_crypto_aes_ctr, _cHmac = G.__w_crypto_hmac_sign, _cPbk = G.__w_crypto_pbkdf2;\n"
-            "  delete G.__w_post; delete G.__w_fetch; delete G.__w_has_webgl2; delete G.__w_ua; delete G.__w_href;\n"
+            "  delete G.__w_post; delete G.__w_has_webgl2; delete G.__w_ua; delete G.__w_href;\n"
             "  delete G.__w_crypto_random; delete G.__w_crypto_uuid; delete G.__w_crypto_digest;\n"
             "  delete G.__w_crypto_aes_gcm; delete G.__w_crypto_aes_ctr; delete G.__w_crypto_hmac_sign; delete G.__w_crypto_pbkdf2;\n"
             "  G.self = G;\n"
@@ -23006,12 +22953,6 @@ void init_dom_bindings(DomBridge* b) {
             "  G.onmessage = null;\n"
             "  G.onerror = null;\n"
             "  G.close = function(){};\n"
-            "  G.importScripts = function(){\n"
-            "    for (var i = 0; i < arguments.length; i++) {\n"
-            "      var r = _fetch('GET', String(arguments[i]), [], '');\n"
-            "      if (r && r.status >= 200 && r.status < 300 && r.body) (0, eval)(r.body);\n"
-            "    }\n"
-            "  };\n"
             "  if (typeof G.setTimeout !== 'function') {\n"
             "    var _tid = 1;\n"
             "    G.setTimeout = function(fn){ var id = _tid++; if (typeof fn === 'function') Promise.resolve().then(fn); return id; };\n"
@@ -23062,20 +23003,6 @@ void init_dom_bindings(DomBridge* b) {
             "      clone() { return new G.Response(this._body, { status: this.status, statusText: this.statusText, url: this.url, headers: this.headers, _ab: this._ab }); }\n"
             "    };\n"
             "  }\n"
-            "  G.fetch = function(input, init) {\n"
-            "    init = init || {};\n"
-            "    var u = typeof input === 'string' ? input : (input && input.url ? String(input.url) : String(input));\n"
-            "    var method = String(init.method || (input && input.method) || 'GET').toUpperCase();\n"
-            "    var hdrs = [];\n"
-            "    if (init.headers) {\n"
-            "      if (typeof init.headers.forEach === 'function') init.headers.forEach(function(v, k){ hdrs.push([k, v]); });\n"
-            "      else if (Array.isArray(init.headers)) hdrs = init.headers;\n"
-            "      else for (var k in init.headers) if (Object.prototype.hasOwnProperty.call(init.headers, k)) hdrs.push([k, String(init.headers[k])]);\n"
-            "    }\n"
-            "    var r = _fetch(method, u, hdrs, init.body !== undefined ? init.body : '');\n"
-            "    if (!r || r.status === 0) return Promise.reject(new TypeError('Failed to fetch'));\n"
-            "    return Promise.resolve(new G.Response(r.body || '', { status: r.status, statusText: r.statusText, url: r.url, headers: r.headers, _ab: r.bodyBuffer }));\n"
-            "  };\n"
             "  G.crypto = {\n"
             "    getRandomValues: function(arr) { _cRand(arr); return arr; },\n"
             "    randomUUID: function() { return _cUuid(); },\n"
@@ -23152,10 +23079,11 @@ void init_dom_bindings(DomBridge* b) {
             "    if (typeof G.onmessage === 'function') G.onmessage(ev);\n"
             "  };\n"
             "})(globalThis);\n";
-        std::string full_src = prelude + code;
+        std::string full_src = prelude + kWorkerRequests + code;
         std::string worker_err;
         bool ok = eval_worker_script_safe(wrt, full_src, &worker_err);
         if (!ok) {
+            drop_worker(*br, ws->id); // its requests
             worker_rt_map().erase(wrt);
             if (!worker_err.empty()) {
                 if (br->engine) {
@@ -23174,7 +23102,7 @@ void init_dom_bindings(DomBridge* b) {
             return JS_NULL;
         }
 
-        uint32_t id = br->next_worker_id++;
+        const uint32_t id = ws->id;
         std::vector<std::string> msgs = std::move(ws->outbox);
         ws->outbox.clear();
         br->workers[id] = std::move(ws);
@@ -23221,11 +23149,7 @@ void init_dom_bindings(DomBridge* b) {
         auto* br = get_bridge(r);
         if (!br || argc < 1) return JS_UNDEF;
         uint32_t id = static_cast<uint32_t>(toNumber(a[0]));
-        auto it = br->workers.find(id);
-        if (it != br->workers.end()) {
-            if (it->second && it->second->rt) worker_rt_map().erase(it->second->rt.get());
-            br->workers.erase(it);
-        }
+        drop_worker(*br, id);
         return JS_UNDEF;
     }, "__brwsr_worker_terminate"));
 
@@ -24093,6 +24017,12 @@ struct JsEngine::Impl {
         const uint32_t realm = runtimes.realm_of(document);
         const auto ended = runtimes.leave(document);
         state.window_of.erase(document);
+        runtimes.each([&](RuntimeState& st) {
+            std::vector<uint32_t> workers;
+            for (const auto& [id, w] : st.bridge.workers)
+                if (w->document == document) workers.push_back(id);
+            for (const uint32_t id : workers) drop_worker(st.bridge, id);
+        });
         if (!ended) return;
         end(*ended);
         state.hub.drop(realm);
@@ -26363,6 +26293,10 @@ bool poll_fetches(JSRuntime& rt, DomBridge& br, int wait_ms) {
         const FetchWaiter w = std::move(it->second);
         br.fetch_waiters.erase(it);
         note_fetch_result(&br, w.fail_key, c.ok);
+        if (w.worker) {
+            settle_worker_fetch(rt, br, w.worker, c);
+            continue;
+        }
         JSVal v[4] = { w.done, JS_NULL, w.als, rt.alsContext };
         GcFrame gf{rt.gcTop, v, 4};
         rt.gcTop = &gf;

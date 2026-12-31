@@ -18,6 +18,14 @@ namespace brwsr {
 class FontEngine;
 class SessionAreas; // js/web_storage.h
 
+// The Worker that sends a request; client_document is the document that made it
+struct JsWorkerClient {
+    std::string url;            // http(s) address of its script, else empty: the referrer
+    bool opaque_origin = false; // made from a data: address
+    bool own_policy = false;    // the headers of its script count, not those of the document
+    std::string csp, referrer_policy;
+};
+
 struct JsHttpRequest {
     std::string method = "GET";
     std::string url;
@@ -26,10 +34,12 @@ struct JsHttpRequest {
     std::string mode = "cors";               // "no-cors", "same-origin"
     std::string credentials = "same-origin"; // "omit", "include"
     std::string redirect = "follow";         // "error", "manual"
-    std::string destination;                 // "script": loaded by the engine itself, not visible to scripts
+    // "script", "worker" (the script of a Worker), "importscripts": loaded by the engine itself, not visible to scripts
+    std::string destination;
     std::string nonce;                       // of the script element, for CSP
     uint32_t client_document = 0; // root node id of the frame document that asks, 0 = the page
     bool keepalive = false;       // the server gets it even if the page goes away
+    const JsWorkerClient* worker = nullptr; // during the call
 };
 
 struct JsHttpResponse {

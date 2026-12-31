@@ -987,6 +987,30 @@ Browser::FetchedMap Browser::fetch_resources(const std::vector<HttpRequest>& req
     return out;
 }
 
+std::shared_ptr<const CspPolicy> Browser::policy_for(const JsHttpRequest& req, std::string& self) const {
+    if (req.worker && req.worker->own_policy) {
+        self = client_url(req.client_document).origin();
+        return std::make_shared<const CspPolicy>(CspPolicy::parse(req.worker->csp));
+    }
+    self = _current_url.origin();
+    const auto frame = std::find_if(_iframes.begin(), _iframes.end(), [&](const auto& kv) {
+        const auto& doc = kv.second.doc_keepalive;
+        return req.client_document && doc && doc->root && doc->root->id == req.client_document;
+    });
+    if (_csp.empty() || (frame != _iframes.end() && !frame->second.page_csp)) return nullptr;
+    if (!_shared_csp) _shared_csp = std::make_shared<const CspPolicy>(_csp);
+    return _shared_csp;
+}
+
+// What a Worker asks for: it has the origin of its document, unless it was made from a data: address
+static void apply_worker_client(const JsWorkerClient& worker, RequestPolicy& pol) {
+    pol.referrer = worker.url;
+    if (worker.own_policy) pol.referrer_policy = parse_referrer_policy(worker.referrer_policy);
+    if (!worker.opaque_origin) return;
+    if (pol.embedder.empty()) pol.embedder = pol.origin;
+    pol.origin = pol.site_for_cookies = "null";
+}
+
 bool Browser::prepare_page_fetch(const JsHttpRequest& req, const Url& u, HttpRequest& out) const {
     const Url& client = client_url(req.client_document);
     RequestMode mode = RequestMode::Cors;
@@ -1336,29 +1360,44 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
     });
     _js.set_virtual_time(_headless);
     // Everything about a request that needs the page: false = refused
-    auto admit_page_fetch = [this, upgrade_if_csp](const JsHttpRequest& req, HttpRequest& out) -> bool {
+    auto admit_page_fetch = [this](const JsHttpRequest& req, HttpRequest& out) -> bool {
         if (!_initial_load_done && initial_load_elapsed_ms() >= kInitialLoadTotalBudgetMs) return false;
         const Url& client = client_url(req.client_document);
-        Url u = Url::resolve(this->base_url(), trim_view(req.url));
-        upgrade_if_csp(u);
+        const bool blob = req.destination == "worker" && ascii_istarts_with(req.url, "blob:");
+        Url u = req.worker ? Url::parse(req.url) : Url::resolve(this->base_url(), trim_view(req.url));
+        if (blob) { // no address of the network, Url does not know it
+            u = Url{};
+            u.scheme = "blob";
+            u.path = req.url.substr(5);
+            u.valid = true;
+        }
+        std::string self;
+        const auto csp = policy_for(req, self);
+        if (csp && csp->upgrade_insecure_requests() && u.valid && u.scheme == "http") {
+            u.scheme = "https";
+            if (u.port == 80) u.port = 0;
+        }
         if (!is_url_allowed_from(client, u) || !is_pna_allowed(_current_url, u) || !is_pna_allowed(client, u) || is_tracker_host(u.host)) return false;
-        const bool script = req.destination == "script"; // <script src> loaded by the engine, never visible to scripts
-        if (_csp.active() && !(script ? _csp.allows("script-src-elem", u.str(), _current_url.origin(), req.nonce, false)
-                                      : _csp.allows("connect-src", u.str(), _current_url.origin()))) {
-            log_console(std::string("[security] Blocked ") + (script ? "script by CSP script-src: " : "fetch/XHR by CSP connect-src: ") + u.str());
+        const bool worker = req.destination == "worker", script = req.destination == "script" || req.destination == "importscripts";
+        const RedirectCsp policy{csp, worker ? "worker-src" : script ? "script-src-elem" : "connect-src", self, req.nonce, false};
+        const std::string address = blob ? req.url : u.str();
+        if (csp && !csp->allows(policy.directive, address, self, req.nonce, false)) {
+            log_console(std::string("[security] Blocked ") + (worker ? "Worker by CSP worker-src: " : script ? "script by CSP script-src: " : "fetch/XHR by CSP connect-src: ") + address);
             return false;
         }
-        if (script) {
-            out = page_request(u, RequestDestination::Script, RequestMode::NoCors, client, client_referrer_policy(req.client_document));
-            out.policy.csp.nonce = req.nonce;
-            out.policy.csp.parser_inserted = false;
+        if (script || worker) {
+            out = page_request(u, worker ? RequestDestination::Worker : RequestDestination::Script, worker ? RequestMode::SameOrigin : RequestMode::NoCors,
+                               client, client_referrer_policy(req.client_document));
+            if (worker) out.policy.credentials = CredentialsMode::SameOrigin;
+            if (req.worker) apply_worker_client(*req.worker, out.policy);
+            out.policy.csp = policy;
             return true;
         }
         // When JS (e.g. Vite's modulepreload polyfill) sequentially fetches dynamically inserted
         // <link rel="modulepreload"> dependencies, fan out sibling unprefetched modulepreload
         // URLs onto HttpClient's background worker pool so they download in parallel and coalesce
         // via singleflight deduplication instead of serializing 1-by-1 over high-RTT HTTP/1.1.
-        if ((req.method.empty() || ascii_ieq(req.method, "GET")) && _doc && _doc->root &&
+        if (!req.worker && (req.method.empty() || ascii_ieq(req.method, "GET")) && _doc && _doc->root &&
             (u.scheme == "http" || u.scheme == "https")) {
             const std::string req_ustr = u.str();
             if (_prefetched_modulepreload_urls.find(req_ustr) == _prefetched_modulepreload_urls.end()) {
@@ -1392,7 +1431,10 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
                 }
             }
         }
-        return prepare_page_fetch(req, u, out);
+        if (!prepare_page_fetch(req, u, out)) return false;
+        if (req.worker) apply_worker_client(*req.worker, out.policy);
+        out.policy.csp = policy;
+        return true;
     };
     auto trace_fetch = [](const HttpRequest& req, const HttpResponse& res) {
         if (!std::getenv("BRWSR_TRACE")) return;
@@ -1404,9 +1446,16 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
     _js.set_http_fetcher([this, admit_page_fetch, trace_fetch](const JsHttpRequest& req, JsHttpResponse& out_res) -> bool {
         HttpRequest hreq;
         if (!admit_page_fetch(req, hreq)) return false;
-        if (req.destination == "script") {
+        if (!req.destination.empty()) {
+            if (req.destination == "worker" && hreq.url.scheme == "blob") return true; // the engine has the text itself
             auto res = _http.fetch_shared(hreq);
             if (!res->ok()) return false;
+            const auto type = res->headers.find("content-type");
+            const bool remote = hreq.url.scheme == "http" || hreq.url.scheme == "https";
+            if (req.destination != "script" && remote && !is_valid_script_mime(type == res->headers.end() ? "" : type->second)) {
+                log_console("[security] Blocked script of a Worker, its type is no JavaScript: " + hreq.url.str());
+                return false;
+            }
             HttpResponse copy = *res;
             return convert_page_response(std::move(copy), out_res);
         }
