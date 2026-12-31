@@ -6,6 +6,8 @@
 
 #include "abi/endian.h"
 #include "core/str.h"
+#include "net/socket.h"
+#include "net/webcrypto.h"
 #include "crypto/aead.h"
 #include "crypto/gcm.h"
 #include "crypto/hmac.h"
@@ -21,20 +23,23 @@
 #include "net/security.h"
 
 #include <algorithm>
+#ifndef _WIN32
 #include <arpa/inet.h>
+#endif
 #include <cerrno>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
-#include <poll.h>
-#include <sys/socket.h>
 #include <time.h>
 #include <unistd.h>
 #include <vector>
 
 #ifndef BRWSR_KRNL
 #include <mutex>
+#ifndef _WIN32
 #include <sys/random.h>
+#endif
 #endif
 
 #ifdef BRWSR_HAS_OPENSSL
@@ -69,8 +74,8 @@ bool wait_fd_cancelable(int fd, short events, const CancelToken& cancel, int64_t
             return false;
         }
         int slice = static_cast<int>(std::min<int64_t>(rem, 50));
-        struct pollfd pfd{fd, events, 0};
-        int pr = ::poll(&pfd, 1, slice);
+        auto pfd = sockets::poll_fd(fd, events);
+        int pr = sockets::poll(&pfd, 1, slice);
         if (pr > 0) return true;
         if (pr < 0 && errno != EINTR) return false;
     }
@@ -83,7 +88,7 @@ bool read_exact_cancelable(int fd, uint8_t* dst, size_t n, const CancelToken& ca
             const int64_t eff_deadline = (deadline_ms > 0) ? deadline_ms : (tls_monotonic_ms() + 10000);
             if (!wait_fd_cancelable(fd, POLLIN, cancel, eff_deadline)) return false;
         }
-        ssize_t r = ::recv(fd, dst + got, n - got, 0);
+        ssize_t r = sockets::recv(fd, dst + got, n - got, 0);
         if (r < 0 && errno == EINTR) continue;
         if (r < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
             if (cancel.gen == nullptr && deadline_ms <= 0) {
@@ -104,7 +109,7 @@ bool write_all_cancelable(int fd, const uint8_t* src, size_t n, const CancelToke
             const int64_t eff_deadline = (deadline_ms > 0) ? deadline_ms : (tls_monotonic_ms() + 10000);
             if (!wait_fd_cancelable(fd, POLLOUT, cancel, eff_deadline)) return false;
         }
-        ssize_t w = ::send(fd, src + sent, n - sent, 0);
+        ssize_t w = sockets::send(fd, src + sent, n - sent, 0);
         if (w < 0 && errno == EINTR) continue;
         if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
             if (cancel.gen == nullptr && deadline_ms <= 0) {
@@ -119,6 +124,9 @@ bool write_all_cancelable(int fd, const uint8_t* src, size_t n, const CancelToke
 }
 
 bool fill_random(uint8_t* out, size_t n) {
+#ifdef _WIN32
+    return try_webcrypto_random(out, n);
+#else
     if (!out || n == 0) return true;
     size_t got = 0;
 #ifndef BRWSR_KRNL
@@ -147,6 +155,7 @@ bool fill_random(uint8_t* out, size_t n) {
     }
     ::close(fd);
     return got == n;
+#endif
 }
 
 // ---------------------------------------------------------------------------
@@ -1574,7 +1583,17 @@ SSL_CTX* get_shared_ssl_ctx() {
     std::call_once(g_ssl_ctx_once, []() {
         SSL_CTX* c = SSL_CTX_new(TLS_client_method());
         if (c) {
+#ifdef _WIN32
+            // Honor OpenSSL's explicit CA file alongside the native trust store.
+            const char* ca = std::getenv("SSL_CERT_FILE");
+            if (SSL_CTX_load_verify_store(c, "org.openssl.winstore:") != 1 ||
+                (ca && *ca && SSL_CTX_load_verify_file(c, ca) != 1)) {
+                SSL_CTX_free(c);
+                return;
+            }
+#else
             SSL_CTX_set_default_verify_paths(c);
+#endif
             SSL_CTX_set_verify(c, SSL_VERIFY_PEER, nullptr);
             SSL_CTX_set_min_proto_version(c, TLS1_2_VERSION);
             SSL_CTX_set_mode(c, SSL_MODE_ENABLE_PARTIAL_WRITE |
@@ -2456,8 +2475,8 @@ bool TlsStream::connect(int sock_fd, const std::string& host, std::string& error
     if (host.empty() || host.size() > 255) { error = "TLS invalid hostname"; return false; }
     if (cancel.is_cancelled()) { error = "TLS handshake cancelled"; return false; }
 
-    int orig_flags = ::fcntl(sock_fd, F_GETFL, 0);
-    _impl->is_nonblock = (orig_flags >= 0 && (orig_flags & O_NONBLOCK) != 0);
+    int orig_flags = sockets::get_flags(sock_fd);
+    _impl->is_nonblock = (orig_flags >= 0 && (orig_flags & sockets::kNonblocking) != 0);
 
 #ifdef BRWSR_HAS_OPENSSL
     SSL_CTX* shared_ctx = get_shared_ssl_ctx();
@@ -2509,9 +2528,9 @@ bool TlsStream::connect(int sock_fd, const std::string& host, std::string& error
     }
 
     // Non-blocking handshake loop with <=50 ms cancel-aware poll slices.
-    // Zero fcntl() syscalls when socket is already permanently O_NONBLOCK.
+    // Avoid changing the socket mode when it is already nonblocking.
     if (!_impl->is_nonblock && orig_flags >= 0) {
-        ::fcntl(sock_fd, F_SETFL, orig_flags | O_NONBLOCK);
+        sockets::set_flags(sock_fd, orig_flags | sockets::kNonblocking);
     }
     const int64_t deadline_ms = tls_monotonic_ms() + (timeout_ms > 0 ? timeout_ms : 5000);
     bool hs_ok = false;
@@ -2535,7 +2554,7 @@ bool TlsStream::connect(int sock_fd, const std::string& host, std::string& error
         break;
     }
     if (!_impl->is_nonblock && orig_flags >= 0) {
-        ::fcntl(sock_fd, F_SETFL, orig_flags);
+        sockets::set_flags(sock_fd, orig_flags);
     }
 
     if (!hs_ok) {
@@ -2667,9 +2686,9 @@ ssize_t TlsStream::read_cancelable(uint8_t* buf, size_t len, const CancelToken& 
     const int64_t deadline_ms = tls_monotonic_ms() + (timeout_ms > 0 ? timeout_ms : 10000);
     int orig_flags = -1;
     if (!_impl->is_nonblock) {
-        orig_flags = ::fcntl(_impl->fd, F_GETFL, 0);
-        if (orig_flags >= 0 && (orig_flags & O_NONBLOCK) == 0) {
-            ::fcntl(_impl->fd, F_SETFL, orig_flags | O_NONBLOCK);
+        orig_flags = sockets::get_flags(_impl->fd);
+        if (orig_flags >= 0 && (orig_flags & sockets::kNonblocking) == 0) {
+            sockets::set_flags(_impl->fd, orig_flags | sockets::kNonblocking);
         } else if (orig_flags >= 0) {
             _impl->is_nonblock = true;
         }
@@ -2707,8 +2726,8 @@ ssize_t TlsStream::read_cancelable(uint8_t* buf, size_t len, const CancelToken& 
         ret = -1;
         break;
     }
-    if (!_impl->is_nonblock && orig_flags >= 0 && (orig_flags & O_NONBLOCK) == 0) {
-        ::fcntl(_impl->fd, F_SETFL, orig_flags);
+    if (!_impl->is_nonblock && orig_flags >= 0 && (orig_flags & sockets::kNonblocking) == 0) {
+        sockets::set_flags(_impl->fd, orig_flags);
     }
     return ret;
 #else
@@ -2764,9 +2783,9 @@ ssize_t TlsStream::write_cancelable(const uint8_t* buf, size_t len, const Cancel
     const int64_t deadline_ms = tls_monotonic_ms() + (timeout_ms > 0 ? timeout_ms : 10000);
     int orig_flags = -1;
     if (!_impl->is_nonblock) {
-        orig_flags = ::fcntl(_impl->fd, F_GETFL, 0);
-        if (orig_flags >= 0 && (orig_flags & O_NONBLOCK) == 0) {
-            ::fcntl(_impl->fd, F_SETFL, orig_flags | O_NONBLOCK);
+        orig_flags = sockets::get_flags(_impl->fd);
+        if (orig_flags >= 0 && (orig_flags & sockets::kNonblocking) == 0) {
+            sockets::set_flags(_impl->fd, orig_flags | sockets::kNonblocking);
         } else if (orig_flags >= 0) {
             _impl->is_nonblock = true;
         }
@@ -2796,8 +2815,8 @@ ssize_t TlsStream::write_cancelable(const uint8_t* buf, size_t len, const Cancel
         ret = -1;
         break;
     }
-    if (!_impl->is_nonblock && orig_flags >= 0 && (orig_flags & O_NONBLOCK) == 0) {
-        ::fcntl(_impl->fd, F_SETFL, orig_flags);
+    if (!_impl->is_nonblock && orig_flags >= 0 && (orig_flags & sockets::kNonblocking) == 0) {
+        sockets::set_flags(_impl->fd, orig_flags);
     }
     return ret;
 #else
@@ -2850,7 +2869,7 @@ TlsIoResult TlsStream::try_read_nonblock(uint8_t* buf, size_t len, size_t& out_b
     }
     for (;;) {
         uint8_t tmp[4096];
-        ssize_t r = ::recv(_impl->fd, tmp, sizeof(tmp), 0);
+        ssize_t r = sockets::recv(_impl->fd, tmp, sizeof(tmp), 0);
         if (r > 0) {
             _impl->nb_raw_rx.insert(_impl->nb_raw_rx.end(), tmp, tmp + r);
         } else if (r == 0) {
@@ -2917,7 +2936,7 @@ TlsIoResult TlsStream::try_write_nonblock(const uint8_t* buf, size_t len, size_t
         out_bytes = chunk;
     }
     while (_impl->nb_tx_off < _impl->nb_raw_tx.size()) {
-        ssize_t w = ::send(_impl->fd, _impl->nb_raw_tx.data() + _impl->nb_tx_off,
+        ssize_t w = sockets::send(_impl->fd, _impl->nb_raw_tx.data() + _impl->nb_tx_off,
                            _impl->nb_raw_tx.size() - _impl->nb_tx_off, 0);
         if (w > 0) {
             _impl->nb_tx_off += static_cast<size_t>(w);
@@ -2941,8 +2960,8 @@ TlsIdleState TlsStream::check_idle_alive() {
     if (!_impl->ssl) return TlsIdleState::Dead;
     if (SSL_pending(_impl->ssl) > 0) return TlsIdleState::HasAppData;
 
-    struct pollfd pfd{_impl->fd, POLLIN | POLLERR | POLLHUP, 0};
-    int pr = ::poll(&pfd, 1, 0);
+    auto pfd = sockets::poll_fd(_impl->fd, POLLIN);
+    int pr = sockets::poll(&pfd, 1, 0);
     if (pr < 0 || (pfd.revents & (POLLERR | POLLHUP | POLLNVAL))) return TlsIdleState::Dead;
     if (pr == 0 || (pfd.revents & POLLIN) == 0) return TlsIdleState::Alive;
 
@@ -2950,9 +2969,9 @@ TlsIdleState TlsStream::check_idle_alive() {
     // via non-blocking SSL_peek without consuming application bytes.
     int orig_flags = -1;
     if (!_impl->is_nonblock) {
-        orig_flags = ::fcntl(_impl->fd, F_GETFL, 0);
-        if (orig_flags >= 0 && (orig_flags & O_NONBLOCK) == 0) {
-            ::fcntl(_impl->fd, F_SETFL, orig_flags | O_NONBLOCK);
+        orig_flags = sockets::get_flags(_impl->fd);
+        if (orig_flags >= 0 && (orig_flags & sockets::kNonblocking) == 0) {
+            sockets::set_flags(_impl->fd, orig_flags | sockets::kNonblocking);
         } else if (orig_flags >= 0) {
             _impl->is_nonblock = true;
         }
@@ -2960,8 +2979,8 @@ TlsIdleState TlsStream::check_idle_alive() {
     uint8_t b = 0;
     int r = SSL_peek(_impl->ssl, &b, 1);
     int err = (r <= 0) ? SSL_get_error(_impl->ssl, r) : SSL_ERROR_NONE;
-    if (!_impl->is_nonblock && orig_flags >= 0 && (orig_flags & O_NONBLOCK) == 0) {
-        ::fcntl(_impl->fd, F_SETFL, orig_flags);
+    if (!_impl->is_nonblock && orig_flags >= 0 && (orig_flags & sockets::kNonblocking) == 0) {
+        sockets::set_flags(_impl->fd, orig_flags);
     }
 
     if (r > 0) return TlsIdleState::HasAppData;
@@ -2975,17 +2994,17 @@ TlsIdleState TlsStream::check_idle_alive() {
     if (!_impl->native_ready) return TlsIdleState::Dead;
     if (_impl->rx_off < _impl->rx_plain.size()) return TlsIdleState::HasAppData;
 
-    struct pollfd pfd{_impl->fd, POLLIN | POLLERR | POLLHUP, 0};
-    int pr = ::poll(&pfd, 1, 0);
+    auto pfd = sockets::poll_fd(_impl->fd, POLLIN);
+    int pr = sockets::poll(&pfd, 1, 0);
     if (pr < 0 || (pfd.revents & (POLLERR | POLLHUP | POLLNVAL))) return TlsIdleState::Dead;
     if (pr == 0 || (pfd.revents & POLLIN) == 0) return TlsIdleState::Alive;
 
     // Drain any TLS 1.3 NewSessionTicket (handshake type 22) records cleanly without blocking.
     int orig_flags = -1;
     if (!_impl->is_nonblock) {
-        orig_flags = ::fcntl(_impl->fd, F_GETFL, 0);
-        if (orig_flags >= 0 && (orig_flags & O_NONBLOCK) == 0) {
-            ::fcntl(_impl->fd, F_SETFL, orig_flags | O_NONBLOCK);
+        orig_flags = sockets::get_flags(_impl->fd);
+        if (orig_flags >= 0 && (orig_flags & sockets::kNonblocking) == 0) {
+            sockets::set_flags(_impl->fd, orig_flags | sockets::kNonblocking);
         } else if (orig_flags >= 0) {
             _impl->is_nonblock = true;
         }
@@ -2993,8 +3012,8 @@ TlsIdleState TlsStream::check_idle_alive() {
     uint8_t dummy = 0;
     size_t got = 0;
     TlsIoResult res = try_read_nonblock(&dummy, 1, got);
-    if (!_impl->is_nonblock && orig_flags >= 0 && (orig_flags & O_NONBLOCK) == 0) {
-        ::fcntl(_impl->fd, F_SETFL, orig_flags);
+    if (!_impl->is_nonblock && orig_flags >= 0 && (orig_flags & sockets::kNonblocking) == 0) {
+        sockets::set_flags(_impl->fd, orig_flags);
     }
     if (res == TlsIoResult::WantRead || res == TlsIoResult::WantWrite) {
         return TlsIdleState::Alive;

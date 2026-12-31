@@ -20,10 +20,12 @@
 #include <iterator>
 #include <memory>
 #include <string>
+#ifndef _WIN32
 #include <sys/file.h>
 #include <sys/prctl.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
+#endif
 #include <thread>
 #include <unistd.h>
 #include <vector>
@@ -31,6 +33,7 @@
 void record_test_result(bool ok, const char* file, int line, const char* expr);
 void run_frame_tests();
 
+#ifndef _WIN32
 // Takes the place of the one in the C library, to be a file system without locks
 static int g_flock_error = 0;
 extern "C" int flock(int fd, int operation) noexcept {
@@ -38,6 +41,7 @@ extern "C" int flock(int fd, int operation) noexcept {
     errno = g_flock_error;
     return -1;
 }
+#endif
 
 namespace {
 
@@ -171,6 +175,7 @@ void test_origin_files() {
         CHECK(a.size() == 0 && a.set("k", bad) && a.flush());
     }
     CHECK(content(file + ".damaged") == "first" && content(file + ".damaged-1") == "second" && content(file + ".damaged-2") == "third" && StorageArea({file, ""}).get("k") == "third");
+#ifndef _WIN32
     // A file system without locks: written after the check, a change of somebody else is still merged
     for (const int error : {ENOLCK, EOPNOTSUPP}) {
         g_flock_error = error;
@@ -224,6 +229,7 @@ void test_origin_files() {
     CHECK(a.flush() && StorageArea({file, ""}).get("k") == "hung" && StorageArea({file, ""}).get("o") == "last words");
     ::close(fd);
     for (const auto& e : std::filesystem::directory_iterator(dir.path)) CHECK(e.path().filename().string().find(".new") == std::string::npos);
+#endif
     // Foreign areas below one site share a limit, other sites and the page itself are not concerned
     const auto place = [&](const std::string& origin, const std::string& site) { return brwsr::OriginPlace{dir.path + "/ls_" + origin + "_" + site + ".dat", "_" + site + ".dat"}; };
     const std::string full(StorageArea::kQuotaBytes - 1, 'x');
@@ -335,7 +341,11 @@ void test_storage_objects() {
 // Every address of an origin leads to the same file, also one with spaces
 void test_idb_place() {
     const TestDir dir("idb_place");
+#ifdef _WIN32
+    _putenv_s("BRWSR_STORAGE_DIR", dir.path.c_str());
+#else
     ::setenv("BRWSR_STORAGE_DIR", dir.path.c_str(), 1);
+#endif
     const auto files = [&] {
         size_t n = 0;
         for (const auto& e : std::filesystem::directory_iterator(dir.path)) n += e.path().filename().string().starts_with("idb_") && e.path().extension() == ".dat";
@@ -352,7 +362,11 @@ void test_idb_place() {
         CHECK(files() == (n < 4 ? 1u : 2u));
     }
     p.js.detach();
+#ifdef _WIN32
+    _putenv("BRWSR_STORAGE_DIR=");
+#else
     ::unsetenv("BRWSR_STORAGE_DIR");
+#endif
 }
 
 // Pages on one storage directory, each with an engine of its own as if it were another process
@@ -446,6 +460,9 @@ void test_idb_long_transaction() {
 }
 
 void test_idb_files() {
+#ifdef _WIN32
+    return;
+#else
     const TestDir dir("idb_files");
     ::setenv("BRWSR_STORAGE_DIR", dir.path.c_str(), 1);
     const auto content = [](const std::string& name) {
@@ -622,6 +639,7 @@ void test_idb_files() {
         CHECK(content(path) == before);
     }
     ::unsetenv("BRWSR_STORAGE_DIR");
+#endif
 }
 
 // A handler of <body> runs there; only those of the window's own events belong to the window

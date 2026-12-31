@@ -14,6 +14,7 @@
 #include "gfx/image.h"
 #include "media/live_stream.h"
 #include "platform/platform.h"
+#include "platform/windows_runtime.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -66,6 +67,10 @@ bool parse_point(const char* s, int& x, int& y) {
 extern "C" // the startup code looks for the plain name
 #endif
 int main(int argc, char** argv) {
+#ifdef _WIN32
+    prime_windows_rivr_tls();
+    install_windows_crash_report();
+#endif
     std::string url = "about:home";
     std::string dump_png, dump_ppm, dump_bmp;
     std::string pre_eval_code, eval_code;
@@ -87,7 +92,11 @@ int main(int argc, char** argv) {
         if (std::strcmp(argv[i], "--headless") == 0) {
             headless = true;
         } else if (std::strcmp(argv[i], "--no-mse") == 0) {
+#ifdef _WIN32
+            _putenv_s("BRWSR_NO_MSE", "1");
+#else
             setenv("BRWSR_NO_MSE", "1", 1);
+#endif
         } else if (std::strcmp(argv[i], "--dump-layout") == 0) {
             dump_layout = true;
             headless = true;

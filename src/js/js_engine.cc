@@ -31,9 +31,15 @@
 #include <limits>
 #ifndef BRWSR_KRNL
 #include <mutex>
+#ifndef _WIN32
 #include <sys/random.h>
 #endif
+#endif
 #include <sys/stat.h>
+#ifdef _WIN32
+#include <direct.h>
+#include "platform/windows_runtime.h"
+#endif
 
 #ifdef BRWSR_HAS_RIVR_JS
 
@@ -76,6 +82,14 @@ constexpr uint32_t kDocNodeId = 0;
 constexpr uint32_t kWinNodeId = UINT32_MAX;
 constexpr int kMaxLoadedModules = 1024;
 constexpr double kFetchWaitMs = 10000.0; // virtual time does not wait longer for one request
+
+bool js_jit_enabled() {
+#ifdef BRWSR_NO_NATIVE_JIT
+    return false;
+#else
+    return std::getenv("BRWSR_NO_JIT") == nullptr;
+#endif
+}
 
 uint64_t next_runtime_id() {
     static std::atomic<uint64_t> last{0};
@@ -554,7 +568,11 @@ static std::string webgl_encode_png_data_url(const Image* img) {
 static OriginPlace origin_place(const StorageKey& key, const char* kind) {
     const char* dir = std::getenv("BRWSR_STORAGE_DIR");
     if (!dir || !*dir) return {};
+#ifdef _WIN32
+    ::_mkdir(dir);
+#else
     ::mkdir(dir, 0755);
+#endif
     const auto hash = [](const std::string& text) {
         std::vector<uint8_t> h;
         webcrypto_digest("SHA-256", reinterpret_cast<const uint8_t*>(text.data()), text.size(), h);
@@ -576,17 +594,23 @@ struct ScopedExecDeadline {
     // Only restores at its end; an error that leaves a frame with longjmp() skips the guards inside
     explicit ScopedExecDeadline(JSRuntime& r) : rt(r), prev_deadline(r.execDeadlineMs), prev_timed_out(r.execTimedOut) {}
     ScopedExecDeadline(JSRuntime& r, double budget_ms) : ScopedExecDeadline(r) {
-        double now = vmNowMs();
-        double target = now + budget_ms;
+        start(budget_ms);
+    }
+    void start(double budget_ms) const {
+        const double now = vmNowMs();
+        const double target = now + budget_ms;
         if (prev_deadline <= now || target < prev_deadline) {
             rt.execDeadlineMs = target;
+        } else {
+            rt.execDeadlineMs = prev_deadline;
         }
         rt.execTimedOut = false;
     }
-    ~ScopedExecDeadline() {
+    void restore() const {
         rt.execDeadlineMs = prev_deadline;
         rt.execTimedOut = prev_timed_out;
     }
+    ~ScopedExecDeadline() { restore(); }
 };
 
 // Strip all Node.js host APIs from a JSRuntime (main page or Web Worker) so untrusted web JS
@@ -626,7 +650,9 @@ static void sandbox_js_runtime(JSRuntime* rt) {
     rt->shapes[match].nonNumMask |= 6;
     // rivr starts Math.random() with the same number in every process
     u64 seed = 0;
-#ifndef BRWSR_KRNL
+#if defined(_WIN32)
+    if (try_webcrypto_random(reinterpret_cast<uint8_t*>(&seed), sizeof seed) && seed) rt->randomState = seed;
+#elif !defined(BRWSR_KRNL)
     if (::getrandom(&seed, sizeof seed, 0) == static_cast<ssize_t>(sizeof seed) && seed) rt->randomState = seed;
 #else
     seed = static_cast<u64>(std::chrono::steady_clock::now().time_since_epoch().count()) ^
@@ -3274,6 +3300,9 @@ void publish_uncaught_error(JSRuntime& rt, DomBridge* br, JSVal err_val) {
                 rt.errTop = ef.prev;
             }
         }
+#ifdef _WIN32
+        report_windows_js_error(msg_str.c_str(), stack_str.c_str(), false);
+#endif
         if (!stack_str.empty())
             std::fprintf(stderr, "[js-uncaught] %s | %s\n", msg_str.c_str(), stack_str.c_str());
         else
@@ -8700,7 +8729,7 @@ R"JS(
   const _chromeMajor = / Chrome\/(\d+)/.exec(_ua);
   const _navUaData = {
     brands: _chromeMajor ? _uaBrands(+_chromeMajor[1]) : Object.freeze([]),
-    mobile: / Mobile /.test(_ua), platform: _coarse ? 'Android' : 'Linux',
+    mobile: / Mobile /.test(_ua), platform: _coarse ? 'Android' : ')JS" BRWSR_UADATA_PLATFORM R"JS(',
     getHighEntropyValues() { return Promise.resolve({ brands: this.brands, mobile: this.mobile, platform: this.platform }); }
   };
   Object.defineProperties(Navigator.prototype, {
@@ -8710,7 +8739,7 @@ R"JS(
     vendor: { get() { return _navVendor; }, enumerable: true, configurable: true },
     language: { get() { return 'en-US'; }, enumerable: true, configurable: true },
     languages: { get() { return _navLanguages; }, enumerable: true, configurable: true },
-    platform: { get() { return _coarse ? 'Linux armv8l' : 'Linux x86_64'; }, enumerable: true, configurable: true },
+    platform: { get() { return _coarse ? 'Linux armv8l' : ')JS" BRWSR_NAVIGATOR_PLATFORM R"JS('; }, enumerable: true, configurable: true },
     onLine: { get() { return true; }, enumerable: true, configurable: true },
     cookieEnabled: { get() { return true; }, enumerable: true, configurable: true },
     doNotTrack: { get() { return null; }, enumerable: true, configurable: true },
@@ -22879,7 +22908,7 @@ void init_dom_bindings(DomBridge* b) {
         if (is_blob) blob = r->toString(a[1]);
         auto ws = std::make_unique<DomBridge::WorkerState>();
         ws->rt = std::make_unique<JSRuntime>();
-        ws->rt->jitEnabled = (std::getenv("BRWSR_NO_JIT") == nullptr);
+        ws->rt->jitEnabled = js_jit_enabled();
         ws->owner = br;
         ws->id = br->next_worker_id++;
         if (!load_worker_script(r, br, url, is_blob ? &blob : nullptr, *ws, code)) return JS_NULL;
@@ -24684,7 +24713,7 @@ std::shared_ptr<RuntimeState> JsEngine::Impl::create(Document* doc, const std::s
                                                                      float dpr, bool coarse_pointer, std::shared_ptr<FontEngine> fonts) {
     auto st = std::make_shared<RuntimeState>();
     st->rt = std::make_unique<JSRuntime>();
-    st->rt->jitEnabled = (std::getenv("BRWSR_NO_JIT") == nullptr);
+    st->rt->jitEnabled = js_jit_enabled();
     sandbox_js_runtime(st->rt.get());
     {
         const MemoryProfile mp = active_memory_profile();
@@ -24833,6 +24862,35 @@ namespace {
 }
 } // namespace
 
+static void describe_eval_error(JSRuntime& rt, [[maybe_unused]] std::string_view source, std::string& error) {
+    ErrFrame frame;
+    rt.pushErrFrame(frame);
+    if (setjmp(frame.env) != 0) {
+        rt.errTop = frame.prev;
+        error = "JavaScript error";
+        return;
+    }
+    std::string message = rt.toString(rt.thrownVal);
+    std::string stack;
+    if (isTag(rt.thrownVal, TAG_OBJ)) {
+        JSVal value = rt.getObjProp(asPtr<JSObject>(rt.thrownVal), rt.internProp("stack"));
+        if (isTag(value, TAG_STR)) stack = rt.toString(value);
+    }
+    rt.errTop = frame.prev;
+#ifdef _WIN32
+    std::string label = source.empty() ? "<eval>" : std::string(source);
+    report_windows_js_error(label.c_str(), stack.empty() ? message.c_str() : stack.c_str(), false);
+#endif
+    // Keep the console summary at two frames.
+    size_t first = stack.find('\n');
+    if (first != std::string::npos) {
+        size_t end = stack.find('\n', first + 1);
+        if (end != std::string::npos) end = stack.find('\n', end + 1);
+        message += " | " + stack.substr(first + 1, (end == std::string::npos) ? std::string::npos : (end - first - 1));
+    }
+    error = std::move(message);
+}
+
 bool JsEngine::eval(std::string_view code, std::string* out_result, std::string* out_error,
                     std::string_view script_url) {
     return Impl::eval(_impl->runtimes.page(), code, out_result, out_error, script_url);
@@ -24847,10 +24905,21 @@ bool JsEngine::Impl::eval(const std::shared_ptr<RuntimeState> state, std::string
     size_t volatile code_size = code.size();
     // Scale execution budget for large bundles and exclude parse/compile time so
     // multi-MB SPA bundles (e.g. Polymer/React apps) aren't aborted mid-init.
+#ifdef _WIN32
+    // A small inline launcher can synchronously initialize a large, already
+    // compiled application. Include the loaded runtime in its bounded budget.
+    const bool large_app = rt_ptr->protos.size() >= 10000;
+    const double exec_budget_ms = large_app ? 30000.0 :
+        std::clamp(6000.0 + static_cast<double>(code_size) * 0.003, 6000.0, 30000.0);
+    const bool volatile previous_jit = rt_ptr->jitEnabled;
+#else
     const double exec_budget_ms = std::clamp(6000.0 + static_cast<double>(code_size) * 0.001, 6000.0, 18000.0);
+#endif
     std::string prev_parse_file = rt_ptr->currentParseFile;
     if (!script_url.empty()) rt_ptr->currentParseFile.assign(script_url.data(), script_url.size());
-    ScopedExecDeadline restore_deadline(*rt_ptr);
+    // A VM throw longjmps to ef, skipping destructors inside the success branch.
+    // Save the outer budget before setjmp, but start timing only after compilation.
+    ScopedExecDeadline deadline(*rt_ptr);
     ErrFrame ef;
     rt_ptr->pushErrFrame(ef);
     if (setjmp(ef.env) == 0) {
@@ -24864,51 +24933,39 @@ bool JsEngine::Impl::eval(const std::shared_ptr<RuntimeState> state, std::string
         JSVal res = JS_UNDEF;
         GcFrame res_gf{rt_ptr->gcTop, &res, 1};
         rt_ptr->gcTop = &res_gf;
-        {
-            ScopedExecDeadline deadline_guard(*rt_ptr, exec_budget_ms);
-            res = rt_ptr->runFunc(cl, rt_ptr->globalThisVal, nullptr, 0);
-        }
+#ifdef _WIN32
+        // Avoid compiling thousands of one-shot startup functions. Later
+        // event handlers and hot loops still use the configured JIT tier.
+        if (code_size >= 1024 * 1024) rt_ptr->jitEnabled = false;
+#endif
+        deadline.start(exec_budget_ms);
+        res = rt_ptr->runFunc(cl, rt_ptr->globalThisVal, nullptr, 0);
         if (!state->bridge.detached) {
-            ScopedExecDeadline micro_guard(*rt_ptr, 5000.0);
+            deadline.start(5000.0);
             rt_ptr->drainMicrotasks();
         }
         if (out_result) {
-            ScopedExecDeadline conversion_guard(*rt_ptr, 5000.0);
+            deadline.start(5000.0);
             *out_result = rt_ptr->toString(res);
         }
         rt_ptr->gcTop = res_gf.prev;
+        deadline.restore();
+#ifdef _WIN32
+        rt_ptr->jitEnabled = previous_jit;
+#endif
         rt_ptr->errTop = ef.prev;
         rt_ptr->currentParseFile = std::move(prev_parse_file);
         sync_dirty_webgl(&state->bridge);
         return true;
     } else {
+        deadline.restore();
+#ifdef _WIN32
+        rt_ptr->jitEnabled = previous_jit;
+#endif
         rt_ptr->errTop = ef.prev;
         rt_ptr->currentParseFile = std::move(prev_parse_file);
         sync_dirty_webgl(&state->bridge);
-        if (out_error) {
-            ErrFrame ef2;
-            rt_ptr->pushErrFrame(ef2);
-            if (setjmp(ef2.env) == 0) {
-                std::string msg = rt_ptr->toString(rt_ptr->thrownVal);
-                if (isTag(rt_ptr->thrownVal, TAG_OBJ)) {
-                    JSVal st = rt_ptr->getObjProp(asPtr<JSObject>(rt_ptr->thrownVal), rt_ptr->internProp("stack"));
-                    if (isTag(st, TAG_STR)) {
-                        std::string ss = rt_ptr->toString(st);
-                        size_t nl1 = ss.find('\n');
-                        if (nl1 != std::string::npos) {
-                            size_t nl3 = ss.find('\n', nl1 + 1);
-                            if (nl3 != std::string::npos) nl3 = ss.find('\n', nl3 + 1);
-                            msg += " | " + ss.substr(nl1 + 1, (nl3 == std::string::npos) ? std::string::npos : (nl3 - nl1 - 1));
-                        }
-                    }
-                }
-                *out_error = std::move(msg);
-                rt_ptr->errTop = ef2.prev;
-            } else {
-                rt_ptr->errTop = ef2.prev;
-                *out_error = "JavaScript error";
-            }
-        }
+        if (out_error) describe_eval_error(*rt_ptr, script_url, *out_error);
         return false;
     }
 }
@@ -24971,30 +25028,7 @@ bool JsEngine::Impl::eval_module(const std::shared_ptr<RuntimeState> state, std:
     } else {
         rt_ptr->errTop = ef.prev;
         sync_dirty_webgl(b);
-        if (out_error) {
-            ErrFrame ef2;
-            rt_ptr->pushErrFrame(ef2);
-            if (setjmp(ef2.env) == 0) {
-                std::string msg = rt_ptr->toString(rt_ptr->thrownVal);
-                if (isTag(rt_ptr->thrownVal, TAG_OBJ)) {
-                    JSVal st = rt_ptr->getObjProp(asPtr<JSObject>(rt_ptr->thrownVal), rt_ptr->internProp("stack"));
-                    if (isTag(st, TAG_STR)) {
-                        std::string ss = rt_ptr->toString(st);
-                        size_t nl1 = ss.find('\n');
-                        if (nl1 != std::string::npos) {
-                            size_t nl3 = ss.find('\n', nl1 + 1);
-                            if (nl3 != std::string::npos) nl3 = ss.find('\n', nl3 + 1);
-                            msg += " | " + ss.substr(nl1 + 1, (nl3 == std::string::npos) ? std::string::npos : (nl3 - nl1 - 1));
-                        }
-                    }
-                }
-                *out_error = std::move(msg);
-                rt_ptr->errTop = ef2.prev;
-            } else {
-                rt_ptr->errTop = ef2.prev;
-                *out_error = "JavaScript error";
-            }
-        }
+        if (out_error) describe_eval_error(*rt_ptr, resolved_url, *out_error);
         return false;
     }
 }
@@ -25272,30 +25306,7 @@ bool JsEngine::eval_in_iframe(Node* iframe, std::string_view code, std::string_v
         b->current_iframe_el = prev_iframe_el;
         b->current_iframe_id = prev_iframe_id;
         rt_ptr->errTop = ef.prev;
-        if (out_error) {
-            ErrFrame ef2;
-            rt_ptr->pushErrFrame(ef2);
-            if (setjmp(ef2.env) == 0) {
-                std::string msg = rt_ptr->toString(rt_ptr->thrownVal);
-                if (isTag(rt_ptr->thrownVal, TAG_OBJ)) {
-                    JSVal st = rt_ptr->getObjProp(asPtr<JSObject>(rt_ptr->thrownVal), rt_ptr->internProp("stack"));
-                    if (isTag(st, TAG_STR)) {
-                        std::string ss = rt_ptr->toString(st);
-                        size_t nl1 = ss.find('\n');
-                        if (nl1 != std::string::npos) {
-                            size_t nl3 = ss.find('\n', nl1 + 1);
-                            if (nl3 != std::string::npos) nl3 = ss.find('\n', nl3 + 1);
-                            msg += " | " + ss.substr(nl1 + 1, (nl3 == std::string::npos) ? std::string::npos : (nl3 - nl1 - 1));
-                        }
-                    }
-                }
-                *out_error = std::move(msg);
-                rt_ptr->errTop = ef2.prev;
-            } else {
-                rt_ptr->errTop = ef2.prev;
-                *out_error = "JavaScript error";
-            }
-        }
+        if (out_error) describe_eval_error(*rt_ptr, base_url, *out_error);
         return false;
     }
 }
@@ -25463,7 +25474,7 @@ inline u32 cached_on_event_pid(DomBridge& br, JSRuntime& rt, std::string_view ev
 
 // Fast zero-allocation pre-check for mouse/pointer events: skips JSObject allocation
 // and 25+ property writes when no addEventListener, inline on* attr, or IDL on* handler exists.
-bool has_mouse_or_pointer_listener(DomBridge& br, JSRuntime& rt, Node* target, std::string_view event_type) {
+bool lookup_mouse_or_pointer_listener(DomBridge& br, JSRuntime& rt, Node* target, std::string_view event_type) {
     if (!br.listener_type_counts.empty()) {
         std::string key(event_type);
         if (auto cit = br.listener_type_counts.find(key);
@@ -25513,6 +25524,20 @@ bool has_mouse_or_pointer_listener(DomBridge& br, JSRuntime& rt, Node* target, s
         cur = cur->parent ? cur->parent : cur->shadow_host;
     }
     return false;
+}
+
+// Reading window.on* or document.on* may execute a proxy trap or a getter.
+bool has_mouse_or_pointer_listener(DomBridge& br, JSRuntime& rt, Node* target, std::string_view event_type) {
+    ErrFrame frame;
+    rt.pushErrFrame(frame);
+    if (setjmp(frame.env) != 0) {
+        rt.errTop = frame.prev;
+        report_uncaught_error(rt, rt.thrownVal);
+        return false;
+    }
+    bool found = lookup_mouse_or_pointer_listener(br, rt, target, event_type);
+    rt.errTop = frame.prev;
+    return found;
 }
 
 bool fire_event(DomBridge& br, JSRuntime& rt, Node* target, std::string_view event_type, bool* out_default_prevented) {

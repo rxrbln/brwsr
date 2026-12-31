@@ -6,13 +6,16 @@
 #include "browser/browser.h"
 #include "html/parser.h"
 #include "js/js_engine.h"
+#include "net/socket.h"
 #include "net/websocket.h"
 
+#ifndef _WIN32
 #include <netinet/in.h>
 #include <poll.h>
 #include <spawn.h>
 #include <sys/socket.h>
 #include <sys/wait.h>
+#endif
 #include <unistd.h>
 
 #include <algorithm>
@@ -40,9 +43,14 @@ namespace {
 #define CHECK(cond) record_test_result((cond), __FILE__, __LINE__, #cond)
 
 double thread_cpu_ms() {
+#ifdef _WIN32
+    using namespace std::chrono;
+    return duration<double, std::milli>(steady_clock::now().time_since_epoch()).count();
+#else
     timespec t{};
     clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t);
     return static_cast<double>(t.tv_sec) * 1e3 + static_cast<double>(t.tv_nsec) / 1e6;
+#endif
 }
 
 struct Page {
@@ -74,7 +82,7 @@ public:
         a.sin_family = AF_INET;
         a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
         socklen_t len = sizeof(a);
-        _fd = ::socket(AF_INET, SOCK_STREAM, 0);
+        _fd = brwsr::sockets::socket(AF_INET, SOCK_STREAM, 0);
         _ok = _fd >= 0 && ::bind(_fd, reinterpret_cast<sockaddr*>(&a), len) == 0 && ::listen(_fd, 64) == 0 &&
               ::getsockname(_fd, reinterpret_cast<sockaddr*>(&a), &len) == 0;
         _port = ntohs(a.sin_port);
@@ -84,7 +92,7 @@ public:
         _stop = true;
         if (_thread.joinable()) _thread.join();
         for (auto& t : _connections) t.join();
-        if (_fd >= 0) ::close(_fd);
+        if (_fd >= 0) brwsr::sockets::close(_fd);
     }
     bool ok() const { return _ok; }
     std::string url(const char* path) const { return "http://127.0.0.1:" + std::to_string(_port) + path; }
@@ -92,24 +100,24 @@ public:
 private:
     void run() {
         while (!_stop) {
-            pollfd p{_fd, POLLIN, 0};
-            if (::poll(&p, 1, 20) <= 0) continue;
-            const int c = ::accept(_fd, nullptr, nullptr);
+            auto p = brwsr::sockets::poll_fd(_fd, POLLIN);
+            if (brwsr::sockets::poll(&p, 1, 20) <= 0) continue;
+            const int c = brwsr::sockets::accept(_fd);
             if (c >= 0) _connections.emplace_back([this, c] { answer(c); });
         }
     }
     void answer(int c) {
         std::string req;
         char buf[4096];
-        for (ssize_t n; req.find("\r\n\r\n") == std::string::npos && (n = ::recv(c, buf, sizeof(buf), 0)) > 0;) req.append(buf, static_cast<size_t>(n));
+        for (ssize_t n; req.find("\r\n\r\n") == std::string::npos && (n = brwsr::sockets::recv(c, buf, sizeof(buf), 0)) > 0;) req.append(buf, static_cast<size_t>(n));
         const std::string body = _handler(req);
         const std::string out = "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nConnection: close\r\nContent-Length: " + std::to_string(body.size()) + "\r\n\r\n" + body;
         for (size_t off = 0; off < out.size();) {
-            const ssize_t n = ::send(c, out.data() + off, out.size() - off, MSG_NOSIGNAL);
+            const ssize_t n = brwsr::sockets::send(c, out.data() + off, out.size() - off, MSG_NOSIGNAL);
             if (n <= 0) break;
             off += static_cast<size_t>(n);
         }
-        ::close(c);
+        brwsr::sockets::close(c);
     }
 
     Handler _handler;
@@ -153,14 +161,23 @@ void test_no_mse_toggle() {
     const char* prev = std::getenv("BRWSR_NO_MSE");
     std::string saved = prev ? prev : "";
     bool had_prev = (prev != nullptr);
+#ifdef _WIN32
+    _putenv_s("BRWSR_NO_MSE", "1");
+#else
     setenv("BRWSR_NO_MSE", "1", 1);
+#endif
     {
         Page p("<html><body></body></html>");
         CHECK(p.expect("[typeof MediaSource, typeof SourceBuffer, typeof MediaStream, typeof TimeRanges, typeof MediaSource].join(',')",
                        "undefined,undefined,function,function,undefined"));
     }
+#ifdef _WIN32
+    if (had_prev) _putenv_s("BRWSR_NO_MSE", saved.c_str());
+    else _putenv("BRWSR_NO_MSE=");
+#else
     if (had_prev) setenv("BRWSR_NO_MSE", saved.c_str(), 1);
     else unsetenv("BRWSR_NO_MSE");
+#endif
     {
         Page p("<html><body></body></html>");
         CHECK(p.expect("[typeof MediaSource, typeof SourceBuffer, typeof MediaStream].join(',')",
@@ -843,7 +860,7 @@ Array.all = Array.all || {}; Array.all.NAME = () => { for (const f of Array.fire
 
 // Accepts `count` WebSocket connections; each gets one message and a close frame
 struct SocketServer {
-    int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    int fd = brwsr::sockets::socket(AF_INET, SOCK_STREAM, 0);
     uint16_t port = 0;
     std::thread thread;
 
@@ -857,28 +874,32 @@ struct SocketServer {
         thread = std::thread([this, count] {
             std::vector<std::jthread> open;
             for (int i = 0; i < count; ++i) {
-                pollfd p{fd, POLLIN, 0};
-                if (::poll(&p, 1, 10000) <= 0) return;
-                const int c = ::accept(fd, nullptr, nullptr);
+                auto p = brwsr::sockets::poll_fd(fd, POLLIN);
+                if (brwsr::sockets::poll(&p, 1, 10000) <= 0) return;
+                const int c = brwsr::sockets::accept(fd);
                 if (c < 0) return;
                 open.emplace_back([c] {
                     serve(c);
-                    ::close(c);
+                    brwsr::sockets::close(c);
                 });
             }
         });
     }
     ~SocketServer() {
+#ifdef _WIN32
+        ::shutdown(fd, SD_BOTH);
+#else
         ::shutdown(fd, SHUT_RDWR);
+#endif
         if (thread.joinable()) thread.join();
-        ::close(fd);
+        brwsr::sockets::close(fd);
     }
     static void serve(int c) {
         std::string req;
         const auto more = [&] {
             char buf[2048];
-            pollfd p{c, POLLIN, 0};
-            const ssize_t n = ::poll(&p, 1, 10000) > 0 ? ::recv(c, buf, sizeof buf, 0) : 0;
+            auto p = brwsr::sockets::poll_fd(c, POLLIN);
+            const ssize_t n = brwsr::sockets::poll(&p, 1, 10000) > 0 ? brwsr::sockets::recv(c, buf, sizeof buf, 0) : 0;
             if (n > 0) req.append(buf, static_cast<size_t>(n));
             return n > 0;
         };
@@ -892,7 +913,7 @@ struct SocketServer {
         const uint8_t text[] = {'h', 'i'}, normal[] = {0x03, 0xE8};
         for (const auto& f : {brwsr::ws_encode_frame(brwsr::WsOpcode::Text, text, 2, false, 0), brwsr::ws_encode_frame(brwsr::WsOpcode::Close, normal, 2, false, 0)})
             out.append(f.begin(), f.end());
-        if (::send(c, out.data(), out.size(), MSG_NOSIGNAL) == static_cast<ssize_t>(out.size())) while (more()) {}
+        if (brwsr::sockets::send(c, out.data(), out.size(), MSG_NOSIGNAL) == static_cast<ssize_t>(out.size())) while (more()) {}
     }
 };
 
@@ -1146,6 +1167,7 @@ void test_fetch_over_http() {
     stop = true;
 }
 
+#ifndef _WIN32
 // What a new process prints for --random
 std::string random_numbers_of_new_process() {
     int fds[2];
@@ -1168,6 +1190,7 @@ std::string random_numbers_of_new_process() {
     if (rc != 0 || waitpid(pid, &status, 0) != pid || status != 0) return "";
     return out;
 }
+#endif
 
 // Compiled code sees what the browser and scripts write to global variables
 void test_globals_in_compiled_code() {
@@ -1193,9 +1216,11 @@ void test_globals_in_compiled_code() {
 }
 
 void test_random_differs_between_starts() {
+#ifndef _WIN32
     const std::string first = random_numbers_of_new_process(), second = random_numbers_of_new_process();
     CHECK(first.starts_with("0.") && second.starts_with("0."));
     CHECK(first != second);
+#endif
 }
 
 } // namespace

@@ -6,8 +6,15 @@
 
 #include <dirent.h>
 #include <fcntl.h>
-#ifndef BRWSR_KRNL
+#if !defined(BRWSR_KRNL) && !defined(_WIN32)
 #include <sys/file.h>
+#endif
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <process.h>
+#include <windows.h>
 #endif
 #include <unistd.h>
 
@@ -26,7 +33,7 @@ std::string directory_of(const std::string& path) {
 // The kernel drops the lock when its process ends. Without locks on the file system nobody has it.
 class DirectoryLock {
 public:
-#ifdef BRWSR_KRNL
+#if defined(BRWSR_KRNL) || defined(_WIN32)
     explicit DirectoryLock(const std::string&) {}
     ~DirectoryLock() = default;
     bool held() const { return true; }
@@ -50,7 +57,7 @@ public:
     DirectoryLock(const DirectoryLock&) = delete;
     DirectoryLock& operator=(const DirectoryLock&) = delete;
 
-#ifndef BRWSR_KRNL
+#if !defined(BRWSR_KRNL) && !defined(_WIN32)
 private:
     int _fd;
     bool _held = false, _busy = false;
@@ -62,8 +69,13 @@ private:
 bool OriginFile::changed() const {
     struct stat now {};
     if (::stat(_place.path.c_str(), &now) != 0) return _stamp.st_ino != 0;
+#ifdef _WIN32
+    return now.st_ino != _stamp.st_ino || now.st_dev != _stamp.st_dev || now.st_size != _stamp.st_size ||
+           now.st_mtime != _stamp.st_mtime;
+#else
     return now.st_ino != _stamp.st_ino || now.st_dev != _stamp.st_dev || now.st_size != _stamp.st_size ||
            now.st_mtim.tv_sec != _stamp.st_mtim.tv_sec || now.st_mtim.tv_nsec != _stamp.st_mtim.tv_nsec;
+#endif
 }
 
 OriginFile::Read OriginFile::read(std::string& out) {
@@ -93,12 +105,18 @@ void OriginFile::damaged() { _damaged = true; }
 bool OriginFile::set_aside() const {
     for (unsigned n = 0;; ++n) {
         const std::string name = _place.path + ".damaged" + (n ? "-" + std::to_string(n) : "");
+#ifndef _WIN32
         if (::link(_place.path.c_str(), name.c_str()) == 0) return true;
         if (errno == EEXIST) continue;
         // No hard links on this file system
         struct stat st {};
         if (::lstat(name.c_str(), &st) == 0) continue;
         return std::rename(_place.path.c_str(), name.c_str()) == 0;
+#else
+        struct stat st {};
+        if (::stat(name.c_str(), &st) == 0) continue;
+        return ::MoveFileExA(_place.path.c_str(), name.c_str(), MOVEFILE_REPLACE_EXISTING) != 0;
+#endif
     }
 }
 
@@ -111,7 +129,10 @@ uint64_t OriginFile::group_bytes() const {
     while (const dirent* e = ::readdir(d)) {
         const std::string_view name = e->d_name;
         struct stat st {};
-#ifdef BRWSR_KRNL
+#ifdef _WIN32
+        const std::string full = (dir.back() == '/' ? dir : dir + "/") + e->d_name;
+        if (name != own && name.ends_with(_place.group) && ::stat(full.c_str(), &st) == 0)
+#elif defined(BRWSR_KRNL)
         const std::string full = (dir.back() == '/' ? dir : dir + "/") + e->d_name;
         if (name != own && name.ends_with(_place.group) && ::lstat(full.c_str(), &st) == 0)
 #else
@@ -146,7 +167,11 @@ OriginFile::Write OriginFile::replace(std::string_view bytes, bool last) {
     if (!fp) return Write::Failed;
     struct stat stamp {};
     bool ok = std::fwrite(bytes.data(), 1, bytes.size(), fp) == bytes.size() && std::fflush(fp) == 0 && ::fstat(::fileno(fp), &stamp) == 0;
+#ifdef _WIN32
+    ok = std::fclose(fp) == 0 && ok && ::MoveFileExA(next.c_str(), _place.path.c_str(), MOVEFILE_REPLACE_EXISTING) != 0;
+#else
     ok = std::fclose(fp) == 0 && ok && std::rename(next.c_str(), _place.path.c_str()) == 0;
+#endif
     if (ok) _stamp = stamp;
     else std::remove(next.c_str());
     return ok ? Write::Ok : Write::Failed;
@@ -155,9 +180,13 @@ OriginFile::Write OriginFile::replace(std::string_view bytes, bool last) {
 OriginLock::State OriginLock::acquire() {
     if (held()) return State::Held;
     if (_path.empty()) return State::Failed;
+#ifdef _WIN32
+    const int fd = ::open(_path.c_str(), O_RDWR | O_CREAT, _S_IREAD | _S_IWRITE);
+#else
     const int fd = ::open(_path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0644);
+#endif
     if (fd < 0) return State::Failed;
-#ifdef BRWSR_KRNL
+#if defined(BRWSR_KRNL) || defined(_WIN32)
     _fd = fd;
     _since = {};
     return State::Held;

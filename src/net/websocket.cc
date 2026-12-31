@@ -5,6 +5,8 @@
 #include "net/websocket.h"
 
 #include "abi/endian.h"
+#include "net/socket.h"
+#include "net/webcrypto.h"
 #include "core/str.h"
 #include "crypto/sha1.h"
 #include "net/security.h"
@@ -13,6 +15,7 @@
 #include <cerrno>
 #include <cstdio>
 #include <cstring>
+#ifndef _WIN32
 #include <fcntl.h>
 #include <netdb.h>
 #include <poll.h>
@@ -22,6 +25,9 @@
 #include <unistd.h>
 #ifndef BRWSR_KRNL
 #include <sys/random.h>
+#endif
+#else
+#include <time.h>
 #endif
 
 namespace brwsr {
@@ -55,6 +61,9 @@ int64_t ws_monotonic_ms() {
 }
 
 bool fill_ws_random(uint8_t* out, size_t n) {
+#ifdef _WIN32
+    return try_webcrypto_random(out, n);
+#else
     if (!out || n == 0) return true;
     size_t got = 0;
 #ifndef BRWSR_KRNL
@@ -83,6 +92,7 @@ bool fill_ws_random(uint8_t* out, size_t n) {
     }
     ::close(fd);
     return got == n;
+#endif
 }
 
 int connect_tcp_timeout(const std::string& host, uint16_t port, int timeout_sec) {
@@ -95,16 +105,18 @@ int connect_tcp_timeout(const std::string& host, uint16_t port, int timeout_sec)
     if (::getaddrinfo(host.c_str(), port_s, &hints, &res) != 0 || !res) return -1;
     int fd = -1;
     for (struct addrinfo* p = res; p; p = p->ai_next) {
-        int s = ::socket(p->ai_family, p->ai_socktype, p->ai_protocol);
+        int s = sockets::socket(p->ai_family, p->ai_socktype, p->ai_protocol);
         if (s < 0) continue;
-        struct timeval tv{timeout_sec, 0};
-        ::setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-        ::setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+        sockets::set_timeout(s, timeout_sec * 1000);
+#ifdef _WIN32
+        if (sockets::connect_timeout(s, *p, timeout_sec * 1000)) {
+#else
         if (::connect(s, p->ai_addr, p->ai_addrlen) == 0) {
+#endif
             fd = s;
             break;
         }
-        ::close(s);
+        sockets::close(s);
     }
     ::freeaddrinfo(res);
     return fd;
@@ -294,7 +306,7 @@ void WebSocketClient::close_socket() {
         _tls.reset();
     }
     if (_fd >= 0) {
-        ::close(_fd);
+        sockets::close(_fd);
         _fd = -1;
     }
     _state = State::Closed;
@@ -305,7 +317,7 @@ bool WebSocketClient::write_raw(const uint8_t* data, size_t len) {
     size_t sent = 0;
     while (sent < len) {
         ssize_t w = _use_tls ? _tls->write(data + sent, len - sent)
-                             : ::send(_fd, data + sent, len - sent, MSG_NOSIGNAL);
+                             : sockets::send(_fd, data + sent, len - sent, MSG_NOSIGNAL);
         if (w <= 0) return false;
         sent += static_cast<size_t>(w);
     }
@@ -318,8 +330,8 @@ ssize_t WebSocketClient::read_raw_nonblock(uint8_t* buf, size_t len) {
         ssize_t r = _tls->read(buf, len);
         return r > 0 ? r : -1;
     }
-    struct pollfd pfd{_fd, POLLIN, 0};
-    int pr = ::poll(&pfd, 1, 0);
+    auto pfd = sockets::poll_fd(_fd, POLLIN);
+    int pr = sockets::poll(&pfd, 1, 0);
     if (pr == 0) return 0; // no data ready
     if (pr < 0) return -1;
     if (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) {
@@ -329,7 +341,7 @@ ssize_t WebSocketClient::read_raw_nonblock(uint8_t* buf, size_t len) {
         ssize_t r = _tls->read(buf, len);
         return r > 0 ? r : -1;
     }
-    ssize_t r = ::recv(_fd, buf, len, MSG_DONTWAIT);
+    ssize_t r = sockets::recv_nowait(_fd, buf, len, 0);
     if (r < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return 0;
     return r == 0 ? -1 : r;
 }
@@ -437,8 +449,8 @@ bool WebSocketClient::connect(const Url& url, const std::string& origin, const s
             return false;
         }
         if (!_use_tls || !_tls || _tls->pending() == 0) {
-            struct pollfd pfd{_fd, POLLIN, 0};
-            int pr = ::poll(&pfd, 1, static_cast<int>(std::min<int64_t>(rem_ms, 1000)));
+            auto pfd = sockets::poll_fd(_fd, POLLIN);
+            int pr = sockets::poll(&pfd, 1, static_cast<int>(std::min<int64_t>(rem_ms, 1000)));
             if (pr == 0) continue;
             if (pr < 0) {
                 if (errno == EINTR) continue;
@@ -446,7 +458,7 @@ bool WebSocketClient::connect(const Url& url, const std::string& origin, const s
                 return false;
             }
         }
-        ssize_t r = _use_tls ? _tls->read(tmp, sizeof(tmp)) : ::recv(_fd, tmp, sizeof(tmp), 0);
+        ssize_t r = _use_tls ? _tls->read(tmp, sizeof(tmp)) : sockets::recv(_fd, tmp, sizeof(tmp), 0);
         if (r < 0 && errno == EINTR) continue;
         if (r <= 0) {
             close_socket();

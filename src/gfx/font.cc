@@ -11,6 +11,13 @@
 #include "core/memory_profile.h"
 #include "core/thread_pool.h"
 
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
+
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -658,8 +665,25 @@ void load_sys_font_bytes_locked(CachedSysFontSlot& slot, int fam, int style) {
     if (slot.bytes_attempted) return;
     slot.bytes_attempted = true;
     const char* const* paths = sys_font_paths(fam, style);
-    for (int i = 0; paths[i]; ++i) {
-        FILE* fp = std::fopen(paths[i], "rb");
+#ifdef _WIN32
+    static constexpr const wchar_t* names[3][4] = {
+        {L"arial.ttf", L"arialbd.ttf", L"ariali.ttf", L"arialbi.ttf"},
+        {L"times.ttf", L"timesbd.ttf", L"timesi.ttf", L"timesbi.ttf"},
+        {L"cour.ttf", L"courbd.ttf", L"couri.ttf", L"courbi.ttf"},
+    };
+    wchar_t dir[MAX_PATH];
+    const UINT len = GetWindowsDirectoryW(dir, MAX_PATH);
+    FILE* native = nullptr;
+    if (len && len < MAX_PATH) {
+        const auto path = std::wstring(dir, len) + L"/Fonts/" +
+                          names[std::clamp(fam, 0, 2)][std::clamp(style, 0, 3)];
+        native = _wfopen(path.c_str(), L"rb");
+    }
+#else
+    FILE* native = nullptr;
+#endif
+    for (int i = 0; native || paths[i];) {
+        FILE* fp = native ? std::exchange(native, nullptr) : std::fopen(paths[i++], "rb");
         if (!fp) continue;
         std::fseek(fp, 0, SEEK_END);
         long sz = std::ftell(fp);

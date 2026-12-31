@@ -24,6 +24,9 @@
 #include <errno.h>
 #include <sys/stat.h>
 #include <thread>
+#ifdef _WIN32
+#include <filesystem>
+#endif
 #endif
 
 namespace brwsr {
@@ -305,6 +308,10 @@ std::string sanitize_tsv_field(std::string_view s) {
 }
 
 std::string default_config_dir() {
+#ifdef _WIN32
+    if (const char* local = std::getenv("LOCALAPPDATA"); local && *local)
+        return std::string(local) + "/brwsr";
+#endif
     if (const char* xdg = std::getenv("XDG_CONFIG_HOME"); xdg && xdg[0]) {
         return std::string(xdg) + "/brwsr";
     }
@@ -315,6 +322,11 @@ std::string default_config_dir() {
 }
 
 std::string default_download_dir() {
+#ifdef _WIN32
+    if (const char* profile = std::getenv("USERPROFILE"); profile && *profile)
+        return std::string(profile) + "/Downloads";
+    if (const char* temp = std::getenv("TEMP"); temp && *temp) return temp;
+#endif
     if (const char* home = std::getenv("HOME"); home && home[0]) {
         return std::string(home) + "/Downloads";
     }
@@ -323,6 +335,11 @@ std::string default_download_dir() {
 
 bool ensure_dir_recursive(const std::string& path) {
     if (path.empty()) return false;
+#ifdef _WIN32
+    std::error_code ec;
+    std::filesystem::create_directories(path, ec);
+    return !ec && std::filesystem::is_directory(path, ec);
+#else
     std::string cur;
     cur.reserve(path.size());
     size_t i = 0;
@@ -345,6 +362,7 @@ bool ensure_dir_recursive(const std::string& path) {
         i = next + 1;
     }
     return true;
+#endif
 }
 #endif
 
@@ -11392,12 +11410,16 @@ void Browser::save_history() const {
                 if (FILE* f = std::fopen(tmp_path.c_str(), "wb")) {
                     bool ok = payload.empty() ||
                               (std::fwrite(payload.data(), 1, payload.size(), f) == payload.size());
-                    std::fclose(f);
-                    if (ok) {
-                        std::rename(tmp_path.c_str(), final_path.c_str());
-                    } else {
-                        std::remove(tmp_path.c_str());
-                    }
+                    if (std::fclose(f) != 0) ok = false;
+#ifdef _WIN32
+                    // CRT rename fails when the previous history file exists.
+                    std::error_code ec;
+                    if (ok) std::filesystem::rename(tmp_path, final_path, ec);
+                    if (ec) ok = false;
+#else
+                    if (ok) ok = std::rename(tmp_path.c_str(), final_path.c_str()) == 0;
+#endif
+                    if (!ok) std::remove(tmp_path.c_str());
                 }
             }
             --writer->inflight;

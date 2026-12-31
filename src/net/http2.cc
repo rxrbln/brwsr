@@ -12,16 +12,14 @@
 #include <time.h>
 
 #ifndef BRWSR_KRNL
+#include "net/socket.h"
+
 #include <atomic>
 #include <cerrno>
 #include <chrono>
 #include <condition_variable>
-#include <fcntl.h>
 #include <mutex>
-#include <poll.h>
-#include <sys/socket.h>
 #include <thread>
-#include <unistd.h>
 #include <unordered_map>
 #endif
 
@@ -914,7 +912,11 @@ struct H2Session::Impl {
     void wake_io() {
         if (wake_fds[1] >= 0 && !wake_pending.exchange(true, std::memory_order_seq_cst)) {
             uint8_t b = 1;
+#ifdef _WIN32
+            ssize_t r = sockets::send(wake_fds[1], &b, 1, 0);
+#else
             ssize_t r = ::write(wake_fds[1], &b, 1);
+#endif
             (void)r;
         }
     }
@@ -922,7 +924,11 @@ struct H2Session::Impl {
     void drain_wake() {
         if (wake_fds[0] < 0) return;
         uint8_t tmp[64];
+#ifdef _WIN32
+        while (sockets::recv(wake_fds[0], tmp, sizeof(tmp), 0) > 0) {}
+#else
         while (::read(wake_fds[0], tmp, sizeof(tmp)) > 0) {}
+#endif
         wake_pending.store(false, std::memory_order_seq_cst);
     }
 
@@ -1427,7 +1433,7 @@ struct H2Session::Impl {
             }
             if (any_queued) continue;
 
-            // 3. Poll socket + wake pipe (no unconditional 50 ms busy polling; wake_fds handles events)
+            // 3. Poll the connection and the wake channel.
             int poll_ms = 5000;
             if (active_streams.empty()) {
                 if (goaway.load(std::memory_order_acquire)) break;
@@ -1439,10 +1445,10 @@ struct H2Session::Impl {
             short fd_ev = POLLIN;
             if (tx_want_write || rx_want_write || tx_off < tx_buf.size()) fd_ev |= POLLOUT;
             struct pollfd pfds[2] = {
-                {fd, fd_ev, 0},
-                {wake_fds[0], POLLIN, 0},
+                sockets::poll_fd(fd, fd_ev),
+                sockets::poll_fd(wake_fds[0], POLLIN),
             };
-            int pr = ::poll(pfds, 2, poll_ms);
+            int pr = sockets::poll(pfds, 2, poll_ms);
             if (pr > 0) {
                 if (pfds[1].revents & POLLIN) drain_wake();
                 if (pfds[0].revents & (POLLERR | POLLNVAL)) {
@@ -1457,24 +1463,73 @@ struct H2Session::Impl {
 
         fail_all_streams(close_reason);
         if (tls) { tls->close(); tls.reset(); }
-        if (fd >= 0) { ::close(fd); fd = -1; }
+        if (fd >= 0) { sockets::close(fd); fd = -1; }
     }
 };
+
+#ifdef _WIN32
+namespace {
+
+// WSAPoll accepts sockets only. Use a loopback connection for wake bytes.
+bool open_wake_channel(int (&fds)[2]) {
+    int listener = sockets::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (listener < 0) return false;
+    sockaddr_in local{};
+    local.sin_family = AF_INET;
+    local.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    socklen_t len = sizeof(local);
+    if (::bind(listener, reinterpret_cast<sockaddr*>(&local), len) != 0 ||
+        ::listen(listener, 1) != 0 ||
+        ::getsockname(listener, reinterpret_cast<sockaddr*>(&local), &len) != 0) {
+        sockets::close(listener);
+        return false;
+    }
+    int writer = sockets::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (writer < 0 || ::connect(writer, reinterpret_cast<sockaddr*>(&local), len) != 0) {
+        if (writer >= 0) sockets::close(writer);
+        sockets::close(listener);
+        return false;
+    }
+    int reader_fd = sockets::accept(listener);
+    sockets::close(listener);
+    if (reader_fd < 0) {
+        sockets::close(writer);
+        return false;
+    }
+    if (!sockets::set_flags(reader_fd, sockets::kNonblocking) ||
+        !sockets::set_flags(writer, sockets::kNonblocking)) {
+        sockets::close(reader_fd);
+        sockets::close(writer);
+        return false;
+    }
+    fds[0] = reader_fd;
+    fds[1] = writer;
+    return true;
+}
+
+} // namespace
+#endif
 
 H2Session::H2Session(std::unique_ptr<Impl> impl) : _impl(std::move(impl)) {}
 
 std::shared_ptr<H2Session> H2Session::create(int sock_fd, std::unique_ptr<TlsStream> tls) {
     if (sock_fd < 0 || !tls) return nullptr;
     auto impl = std::make_unique<Impl>();
-    if (::pipe(impl->wake_fds) != 0) {
+#ifdef _WIN32
+    if (!open_wake_channel(impl->wake_fds)) return nullptr;
+#else
+    if (::pipe(impl->wake_fds) != 0) return nullptr;
+    for (int fd : impl->wake_fds) {
+        int flags = sockets::get_flags(fd);
+        if (flags >= 0) sockets::set_flags(fd, flags | sockets::kNonblocking);
+    }
+#endif
+    int flags = sockets::get_flags(sock_fd);
+    if (flags >= 0 && (flags & sockets::kNonblocking) == 0 &&
+        !sockets::set_flags(sock_fd, flags | sockets::kNonblocking)) {
+        for (int fd : impl->wake_fds) sockets::close(fd);
         return nullptr;
     }
-    for (int i = 0; i < 2; ++i) {
-        int fl = ::fcntl(impl->wake_fds[i], F_GETFL, 0);
-        if (fl >= 0) ::fcntl(impl->wake_fds[i], F_SETFL, fl | O_NONBLOCK);
-    }
-    int sfl = ::fcntl(sock_fd, F_GETFL, 0);
-    if (sfl >= 0 && (sfl & O_NONBLOCK) == 0) ::fcntl(sock_fd, F_SETFL, sfl | O_NONBLOCK);
 
     impl->fd = sock_fd;
     impl->tls = std::move(tls);
@@ -1497,7 +1552,7 @@ void H2Session::shutdown() {
     }
     for (int i = 0; i < 2; ++i) {
         if (_impl->wake_fds[i] >= 0) {
-            ::close(_impl->wake_fds[i]);
+            sockets::close(_impl->wake_fds[i]);
             _impl->wake_fds[i] = -1;
         }
     }

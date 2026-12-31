@@ -5,7 +5,7 @@
 #include "media/jit_dsp.h"
 #include "media/jit.h"
 
-#ifdef BRWSR_HAS_RIVR_JS
+#if defined(BRWSR_HAS_RIVR_JS) && !defined(BRWSR_NO_NATIVE_JIT)
 
 #if defined(__GNUC__) || defined(__clang__)
 #pragma GCC diagnostic push

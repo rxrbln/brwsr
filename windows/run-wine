@@ -1,0 +1,6 @@
+#!/bin/sh
+# Copyright (C) 2026 René Rebe <rene@exactco.de>
+# Keep the development browser expendable when the Linux host is low on RAM.
+set -eu
+printf '1000\n' > /proc/self/oom_score_adj
+exec "${WINE:-wine}" "${BRWSR_EXE:-build/win/dist/brwsr.exe}" "$@"

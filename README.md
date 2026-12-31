@@ -51,6 +51,11 @@ Run `brwsr --headless --eval "[1,2,3].join()" about:blank` to check the engine.
 make USE_SDL2=0 USE_GL=0 USE_FREETYPE=0 USE_OPENSSL=0 USE_RIVR_JS=0
 ```
 
+### Windows x64 Cross-Build
+
+See [Windows build and testing](windows/README.md) for the MinGW toolchain,
+SDL2, ANGLE and OpenSSL dependencies, packaging and the offline WebGL 2 test.
+
 ### Usage
 
 ```sh

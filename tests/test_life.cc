@@ -6,19 +6,22 @@
 #include "browser/browser.h"
 #include "html/parser.h"
 #include "js/js_engine.h"
+#include "net/socket.h"
 
 #include <algorithm>
+#ifndef _WIN32
 #include <arpa/inet.h>
+#include <netinet/in.h>
+#include <poll.h>
+#include <sys/socket.h>
+#endif
 #include <atomic>
 #include <chrono>
 #include <ctime>
 #include <cstdio>
 #include <memory>
 #include <mutex>
-#include <netinet/in.h>
-#include <poll.h>
 #include <string>
-#include <sys/socket.h>
 #include <string_view>
 #include <thread>
 #include <type_traits>
@@ -412,7 +415,7 @@ void test_meta_refresh_javascript() {
 class PageServer {
 public:
     explicit PageServer(std::string body) : _body(std::move(body)) {
-        _fd = ::socket(AF_INET, SOCK_STREAM, 0);
+        _fd = sockets::socket(AF_INET, SOCK_STREAM, 0);
         sockaddr_in a{};
         a.sin_family = AF_INET;
         a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
@@ -423,14 +426,14 @@ public:
         port = std::to_string(ntohs(a.sin_port));
         _thread = std::thread([this]() {
             while (!_stop) {
-                pollfd p{_fd, POLLIN, 0};
-                if (::poll(&p, 1, 20) <= 0) continue;
-                const int c = ::accept(_fd, nullptr, nullptr);
+                auto p = sockets::poll_fd(_fd, POLLIN);
+                if (sockets::poll(&p, 1, 20) <= 0) continue;
+                const int c = sockets::accept(_fd);
                 if (c < 0) continue;
                 std::string req;
                 char buf[4096];
                 while (req.find("\r\n\r\n") == std::string::npos) {
-                    const ssize_t n = ::recv(c, buf, sizeof(buf), 0);
+                    const ssize_t n = sockets::recv(c, buf, sizeof(buf), 0);
                     if (n <= 0) break;
                     req.append(buf, static_cast<size_t>(n));
                 }
@@ -440,15 +443,15 @@ public:
                 }
                 const std::string resp = "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nConnection: close\r\nContent-Length: " +
                                          std::to_string(_body.size()) + "\r\n\r\n" + _body;
-                if (::send(c, resp.data(), resp.size(), MSG_NOSIGNAL) < 0) std::perror("send");
-                ::close(c);
+                if (sockets::send(c, resp.data(), resp.size(), MSG_NOSIGNAL) < 0) std::perror("send");
+                sockets::close(c);
             }
         });
     }
     ~PageServer() {
         _stop = true;
         _thread.join();
-        ::close(_fd);
+        sockets::close(_fd);
     }
     std::string requests() {
         std::lock_guard<std::mutex> lk(_mu);

@@ -12,6 +12,8 @@
 #include "crypto/sha256.h"
 #include "crypto/x25519.h"
 #include "net/http2.h"
+#include "net/socket.h"
+#include "net/webcrypto.h"
 
 #include <algorithm>
 #include <cerrno>
@@ -21,10 +23,12 @@
 #include <unistd.h>
 
 #ifndef BRWSR_KRNL
+#ifndef _WIN32
 #include <netdb.h>
 #include <poll.h>
 #include <sys/random.h>
 #include <sys/socket.h>
+#endif
 #endif
 
 namespace brwsr {
@@ -147,6 +151,9 @@ constexpr uint8_t kQuicV1InitialSalt[20] = {
 }
 
 bool quic_fill_random(uint8_t* out, size_t n) {
+#ifdef _WIN32
+    return try_webcrypto_random(out, n);
+#else
     if (!out || n == 0) return true;
     size_t got = 0;
 #ifndef BRWSR_KRNL
@@ -175,6 +182,7 @@ bool quic_fill_random(uint8_t* out, size_t n) {
     }
     ::close(fd);
     return got == n;
+#endif
 }
 
 void quic_hkdf_expand_label(uint8_t* out, size_t out_len, const uint8_t secret[32], const char* label) {
@@ -914,14 +922,14 @@ bool QuicTransport::connect_udp(const std::string& host, uint16_t port, std::str
     }
     int s = -1;
     for (struct addrinfo* p = res; p; p = p->ai_next) {
-        s = ::socket(p->ai_family, p->ai_socktype, p->ai_protocol);
+        s = sockets::socket(p->ai_family, p->ai_socktype, p->ai_protocol);
         if (s < 0) continue;
-        int fl = ::fcntl(s, F_GETFL, 0);
-        if (fl >= 0) ::fcntl(s, F_SETFL, fl | O_NONBLOCK);
+        int fl = sockets::get_flags(s);
+        if (fl >= 0) sockets::set_flags(s, fl | sockets::kNonblocking);
         if (::connect(s, p->ai_addr, p->ai_addrlen) == 0) {
             break;
         }
-        ::close(s);
+        sockets::close(s);
         s = -1;
     }
     ::freeaddrinfo(res);
@@ -985,7 +993,7 @@ ssize_t QuicTransport::send_datagram(const uint8_t* data, size_t len) {
 #else
     if (_fd < 0 || !data || len == 0) return -1;
     for (;;) {
-        ssize_t w = ::send(_fd, data, len, 0);
+        ssize_t w = sockets::send(_fd, data, len, 0);
         if (w < 0 && errno == EINTR) continue;
         return w;
     }
@@ -1007,10 +1015,10 @@ ssize_t QuicTransport::recv_datagram(uint8_t* buf, size_t cap, const CancelToken
         int64_t rem = deadline_ms - quic_monotonic_ms();
         if (rem <= 0) return -1;
         int slice = static_cast<int>(std::min<int64_t>(rem, 50));
-        struct pollfd pfd{_fd, POLLIN, 0};
-        int pr = ::poll(&pfd, 1, slice);
+        auto pfd = sockets::poll_fd(_fd, POLLIN);
+        int pr = sockets::poll(&pfd, 1, slice);
         if (pr > 0 && (pfd.revents & POLLIN)) {
-            ssize_t r = ::recv(_fd, buf, cap, 0);
+            ssize_t r = sockets::recv(_fd, buf, cap, 0);
             if (r < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) continue;
             return r;
         }
@@ -1022,7 +1030,7 @@ ssize_t QuicTransport::recv_datagram(uint8_t* buf, size_t cap, const CancelToken
 
 void QuicTransport::close() {
     if (_fd >= 0) {
-        ::close(_fd);
+        sockets::close(_fd);
         _fd = -1;
     }
     _dcid.clear();

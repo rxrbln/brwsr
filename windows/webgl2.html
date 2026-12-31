@@ -1,0 +1,70 @@
+<!doctype html>
+<!-- Copyright (C) 2026 René Rebe <rene@exactco.de> -->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>brwsr WebGL 2 test</title>
+<style>
+body { background:#101927; color:#e6eef7; font:18px sans-serif; margin:48px; }
+h1 { font-size:32px; }
+#result { color:#ffb199; font-size:24px; }
+p { max-width:780px; line-height:1.5; }
+</style>
+</head>
+<body>
+<h1>brwsr WebGL 2 test</h1>
+<p id="result">Waiting for JavaScript</p>
+<canvas id="demo" width="480" height="240"></canvas>
+<p id="renderer"></p>
+<p id="version"></p>
+<script>
+(function () {
+  const result = document.getElementById('result');
+  try {
+    const gl = document.getElementById('demo').getContext('webgl2');
+    if (!gl) throw new Error('WebGL 2 unavailable. Check the ANGLE DLL and graphics driver.');
+    document.getElementById('renderer').textContent = gl.getParameter(gl.RENDERER);
+    document.getElementById('version').textContent = gl.getParameter(gl.VERSION);
+    const program = gl.createProgram();
+    function attach(type, source) {
+      const shader = gl.createShader(type);
+      gl.shaderSource(shader, '#version 300 es\n' + source);
+      gl.compileShader(shader);
+      if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS))
+        throw new Error('Compile failed ' + gl.getShaderInfoLog(shader));
+      gl.attachShader(program, shader);
+    }
+    attach(gl.VERTEX_SHADER, 'in vec2 pos; void main(){gl_Position=vec4(pos,0.0,1.0);}');
+    attach(gl.FRAGMENT_SHADER, 'precision highp float; out vec4 color; void main(){color=vec4(0.0,1.0,0.5,1.0);}');
+    gl.linkProgram(program);
+    if (!gl.getProgramParameter(program, gl.LINK_STATUS))
+      throw new Error('Link failed ' + gl.getProgramInfoLog(program));
+    gl.useProgram(program);
+    gl.bindVertexArray(gl.createVertexArray());
+    gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer());
+    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-0.6,-0.75,0.6,-0.75,0,0.75]), gl.STATIC_DRAW);
+    const pos = gl.getAttribLocation(program, 'pos');
+    gl.enableVertexAttribArray(pos);
+    gl.vertexAttribPointer(pos, 2, gl.FLOAT, false, 0, 0);
+    gl.viewport(0, 0, 480, 240);
+    gl.clearColor(0, 0.25, 0.75, 1);
+    gl.clear(gl.COLOR_BUFFER_BIT);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+    function check(x, y, r, g, b) {
+      const p = new Uint8Array(4);
+      gl.readPixels(x, y, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, p);
+      if (Math.abs(p[0]-r)>1 || Math.abs(p[1]-g)>1 || Math.abs(p[2]-b)>1 || p[3]!==255)
+        throw new Error('Unexpected pixel at ' + x + ',' + y + ' (' + Array.from(p).join(',') + ')');
+    }
+    check(240, 120, 0, 255, 128);
+    check(2, 2, 0, 64, 191);
+    const error = gl.getError();
+    if (error) throw new Error('GL error ' + error);
+    result.textContent = 'PASS - Green triangle on blue. Both pixels verified.';
+    result.style.color = '#50ffb0';
+  } catch (error) {
+    result.textContent = 'FAIL - ' + error.message;
+  }
+})();
+</script>
+</body></html>

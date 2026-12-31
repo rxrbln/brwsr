@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "test_dir.h"
+#include "platform/windows_runtime.h"
 #include "js/wasm.h"
 #include "media/jit.h"
 #include "media/jit_dsp.h"
@@ -58,9 +59,12 @@
 #include <string>
 #include <vector>
 #ifndef BRWSR_KRNL
+#include "net/socket.h"
+#include <filesystem>
+#ifndef _WIN32
 #include <arpa/inet.h>
 #include <netinet/in.h>
-#include <sys/socket.h>
+#endif
 #include <thread>
 #include <unistd.h>
 #endif
@@ -542,6 +546,19 @@ void test_js_dom_integration() {
     js.attach(doc.get(), "https://example.com/test", 800, 600); // about: pages have no storage
 
     std::string res, err;
+    // Indexed stores and filling the last hole can both select packed integers.
+    CHECK(js.eval(R"JS((function() {
+        function argumentsAsText() { return Array.from(arguments).join(','); }
+        const results = [];
+        for (const values of [[], new Array(6)]) {
+            for (let i = 0; i < 6; ++i) values[i] = i + 1;
+            results.push(argumentsAsText.apply(null, values));
+            values.copyWithin(1, 3, 5);
+            results.push(values.join(','));
+        }
+        return results.join('|');
+    })())JS", &res, &err) &&
+          res == "1,2,3,4,5,6|1,4,5,4,5,6|1,2,3,4,5,6|1,4,5,4,5,6");
     CHECK(js.eval("document.doctype instanceof DocumentType && document.doctype.nodeType === 10 && "
                   "document.firstChild === document.doctype && document.childNodes[0] === document.doctype && "
                   "document.firstElementChild === document.documentElement && "
@@ -578,6 +595,32 @@ void test_js_dom_integration() {
     auto* btn = doc->get_element_by_id("btn");
     CHECK(js.dispatch_event(btn, "click"));
     CHECK(out->text_content() == "clicked:1:click");
+
+#ifdef _WIN32
+    CHECK(js.eval("navigator.platform + '/' + navigator.userAgent.includes('Windows NT')",
+                  &res, &err) && res == "Win32/true");
+#endif
+    // Geometry builders add methods and computed metadata to typed views.
+    CHECK(js.eval(R"JS((() => {
+        const a = new Float32Array(6), b = a.subarray(0);
+        a.components = 3;
+        a.put = function(x) { this[0] = x; };
+        Object.defineProperty(a, 'count', {get() { return this.length / this.components; }});
+        a.put(12);
+        const result = [a.count, b[0], typeof b.put, 'put' in a, Object.keys(a).includes('put')];
+        delete a.put;
+        return result.concat(typeof a.put).join(',');
+    })())JS", &res, &err) && res == "2,12,undefined,true,true,undefined");
+    // Template callbacks retain their with environment, including the receiver.
+    CHECK(js.eval(R"JS((() => {
+        const make = Function('data', 'with(data){return function(x){return format(x)}}');
+        const callback = make({x: 99, prefix: 'item', format(x) { return this.prefix + x; }});
+        return [1,2].map(callback).join(',');
+    })())JS", &res, &err) && res == "item1,item2");
+    // Removing a visited entry shifts the next one and deletes the last index.
+    CHECK(js.eval("(()=>{const a=[1,2,3], seen=[]; a.forEach((v,i)=>{seen.push(v);"
+                  "if(i===0)a.splice(i,1)});return seen.join(',')})()", &res, &err)
+          && res == "1,3");
 
     // Reflected attributes & modern Web Platform globals
     std::string web_res, web_err;
@@ -1805,7 +1848,11 @@ void test_webcrypto_storage_worker_and_wasm() {
 
     // 3. JS integration: crypto.subtle, persistent localStorage, IndexedDB, Web Worker, WebAssembly!
     const TestDir storage_dir("test_storage");
+#ifdef _WIN32
+    _putenv_s("BRWSR_STORAGE_DIR", storage_dir.path.c_str());
+#else
     setenv("BRWSR_STORAGE_DIR", storage_dir.path.c_str(), 1);
+#endif
     std::string wasm_js_arr = "[";
     for (size_t i = 0; i < wasm_bin.size(); ++i) {
         if (i) wasm_js_arr += ",";
@@ -1874,25 +1921,36 @@ void test_webcrypto_storage_worker_and_wasm() {
         CHECK(b2.js_engine().eval("window.__persistedLS", &s) && s == "dark");
         CHECK(b2.js_engine().eval("window.__persistedIDB", &s) && s == "99");
     }
+#ifdef _WIN32
+    _putenv("BRWSR_STORAGE_DIR=");
+#else
     unsetenv("BRWSR_STORAGE_DIR");
+#endif
 }
 
-void test_webgl_rendering_context() {
+void test_webgl_rendering_context(bool webgl2) {
     brwsr::Browser b(320, 240, true);
     b.load_html(
         "<!doctype html><html><body style='margin:0'>"
         "<canvas id='glc' width='64' height='64'></canvas>"
         "<script>"
+        "(function(){"
         "const c = document.getElementById('glc');"
-        "const gl = c.getContext('webgl');"
+        "const es3 = " + std::string(webgl2 ? "true" : "false") + ";"
+        "const gl = c.getContext(es3 ? 'webgl2' : 'webgl');"
+        "if (es3 && !gl) { window.__gl2Unavailable = true; return; }"
+        "if (es3) gl.bindVertexArray(gl.createVertexArray());"
         "gl.viewport(0, 0, 64, 64);"
         "gl.clearColor(0.0, 0.0, 1.0, 1.0);"
         "gl.clear(gl.COLOR_BUFFER_BIT);"
         "const vs = gl.createShader(gl.VERTEX_SHADER);"
-        "gl.shaderSource(vs, 'attribute vec2 aPos; void main() { gl_Position = vec4(aPos, 0.0, 1.0); }');"
+        "gl.shaderSource(vs, (es3 ? '#version 300 es\\nin' : 'attribute') + "
+        "  ' vec2 aPos; void main() { gl_Position = vec4(aPos, 0.0, 1.0); }');"
         "gl.compileShader(vs);"
         "const fs = gl.createShader(gl.FRAGMENT_SHADER);"
-        "gl.shaderSource(fs, 'uniform vec4 uColor; void main() { gl_FragColor = uColor; }');"
+        "gl.shaderSource(fs, es3 ? '#version 300 es\\nprecision highp float; out vec4 color; "
+        "  uniform vec4 uColor; void main() { color = uColor; }' : "
+        "  'uniform vec4 uColor; void main() { gl_FragColor = uColor; }');"
         "gl.compileShader(fs);"
         "const prog = gl.createProgram();"
         "gl.attachShader(prog, vs); gl.attachShader(prog, fs); gl.linkProgram(prog); gl.useProgram(prog);"
@@ -1909,16 +1967,23 @@ void test_webgl_rendering_context() {
         "window.__glCenter = Array.from(px).join(',');"
         "gl.readPixels(2, 2, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, px);"
         "window.__glCorner = Array.from(px).join(',');"
+        "})();"
         "</script></body></html>",
         brwsr::Url::parse("https://example.com/webgl"));
 
     if (b.js_engine().available()) {
         std::string s;
+        if (webgl2 && b.js_engine().eval("String(!!window.__gl2Unavailable)", &s) && s == "true") {
+            return;
+        }
         // Center of triangle is pure red (255,0,0,255); corner is pure blue clearColor (0,0,255,255)
         CHECK(b.js_engine().eval("window.__glCenter", &s) && s == "255,0,0,255");
         CHECK(b.js_engine().eval("window.__glCorner", &s) && s == "0,0,255,255");
         const brwsr::Node* cn = b.document()->get_element_by_id("glc");
-        CHECK(cn && cn->media_image && cn->media_image->valid() && cn->media_image->width == 64 && cn->media_image->height == 64);
+        const bool valid_image = cn && cn->media_image && cn->media_image->valid() &&
+                                 cn->media_image->width == 64 && cn->media_image->height == 64;
+        CHECK(valid_image);
+        if (!valid_image) return;
         const size_t center_off = (32u * 64u + 32u) * 4u;
         CHECK(cn->media_image->rgba[center_off] == 255 && cn->media_image->rgba[center_off + 1] == 0 && cn->media_image->rgba[center_off + 2] == 0);
     }
@@ -1927,7 +1992,9 @@ void test_webgl_rendering_context() {
 void test_rivr_media_jit_and_binary_streaming() {
     // 1. Verify rivr SSA/SIMD JIT media DSP kernels match scalar reference bit-for-bit
     bool jit_ok = brwsr::init_rivr_media_jit();
-#ifdef BRWSR_HAS_RIVR_JS
+#ifdef BRWSR_NO_NATIVE_JIT
+    CHECK(!jit_ok && !brwsr::rivr_media_jit_active());
+#elif defined(BRWSR_HAS_RIVR_JS)
     CHECK(jit_ok && brwsr::rivr_media_jit_active());
 #else
     (void)jit_ok;
@@ -2159,7 +2226,7 @@ void test_hit_test_live_stream_webrtc_and_benchmarks() {
     }
 
     // 4. End-to-end LiveBroadcaster (Capture -> H.264 + AAC -> RTMP 1.0 -> RtmpLoopbackServer)
-#ifndef BRWSR_KRNL
+#if !defined(BRWSR_KRNL) && !defined(_WIN32)
     {
         int sv[2] = {-1, -1};
         if (::socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0) {
@@ -3825,15 +3892,19 @@ void test_agent4_net_security_quic() {
 #ifndef BRWSR_KRNL
     // 7. Loopback HTTP/1.1 integration test: Disk Cache, 304 Conditional Revalidation, Accept: image/avif, Alt-Svc & CORS Preflight
     {
-        int srv = ::socket(AF_INET, SOCK_STREAM, 0);
+        int srv = brwsr::sockets::socket(AF_INET, SOCK_STREAM, 0);
+        CHECK(srv >= 0);
         if (srv >= 0) {
             int opt = 1;
-            ::setsockopt(srv, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+            brwsr::sockets::set_option(srv, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
             struct sockaddr_in addr{};
             addr.sin_family = AF_INET;
             addr.sin_addr.s_addr = ::htonl(INADDR_LOOPBACK);
             addr.sin_port = 0;
-            if (::bind(srv, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr)) == 0 && ::listen(srv, 16) == 0) {
+            bool listening = ::bind(srv, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr)) == 0 &&
+                             ::listen(srv, 16) == 0;
+            CHECK(listening);
+            if (listening) {
                 socklen_t alen = sizeof(addr);
                 ::getsockname(srv, reinterpret_cast<struct sockaddr*>(&addr), &alen);
                 const uint16_t port = ::ntohs(addr.sin_port);
@@ -3853,12 +3924,12 @@ void test_agent4_net_security_quic() {
                         FD_ZERO(&rfds);
                         FD_SET(srv, &rfds);
                         if (::select(srv + 1, &rfds, nullptr, nullptr, &tv) <= 0) continue;
-                        int cfd = ::accept(srv, nullptr, nullptr);
+                        int cfd = brwsr::sockets::accept(srv);
                         if (cfd < 0) continue;
                         std::string req;
                         char buf[4096];
                         while (req.find("\r\n\r\n") == std::string::npos) {
-                            ssize_t n = ::recv(cfd, buf, sizeof(buf), 0);
+                            ssize_t n = brwsr::sockets::recv(cfd, buf, sizeof(buf), 0);
                             if (n <= 0) break;
                             req.append(buf, static_cast<size_t>(n));
                         }
@@ -3927,11 +3998,11 @@ void test_agent4_net_security_quic() {
                         }
                         size_t off = 0;
                         while (off < resp.size()) {
-                            ssize_t w = ::send(cfd, resp.data() + off, resp.size() - off, 0);
+                            ssize_t w = brwsr::sockets::send(cfd, resp.data() + off, resp.size() - off, 0);
                             if (w <= 0) break;
                             off += static_cast<size_t>(w);
                         }
-                        ::close(cfd);
+                        brwsr::sockets::close(cfd);
                     }
                 });
 
@@ -3998,7 +4069,7 @@ void test_agent4_net_security_quic() {
                 stop_srv.store(true);
                 srv_thread.join();
             }
-            ::close(srv);
+            brwsr::sockets::close(srv);
         }
     }
 #endif
@@ -4174,6 +4245,18 @@ void test_agent5_browser_ux_transitions() {
             CHECK(b2.is_bookmarked("https://exactcode.com/"));
             auto sugg = b2.autocomplete_suggestions("rust", 5);
             CHECK(!sugg.empty() && sugg[0].url == "https://docs.rust-lang.org/std/");
+        }
+        // A later session must replace an existing history file.
+        {
+            brwsr::Browser next(800, 600, true);
+            next.set_config_dir(tmp_cfg);
+            next.load_html("<title>Second session</title>", brwsr::Url::parse("https://second.example.test/"));
+        }
+        {
+            brwsr::Browser reopened(800, 600, true);
+            reopened.set_config_dir(tmp_cfg);
+            auto suggestions = reopened.autocomplete_suggestions("second.example.test", 5);
+            CHECK(!suggestions.empty() && suggestions[0].url == "https://second.example.test/");
         }
 #endif
     }
@@ -6448,6 +6531,7 @@ void test_rivr_wasm_jit_and_regressions() {
         CHECK(b.scroll_y() >= 1199.0f);
     }
 
+#ifndef BRWSR_NO_NATIVE_JIT
     // 2. rivr Wasm 2.0 + 128-bit SIMD SSA JIT integration in JS (live zero-copy Memory, i64 BigInt, multi-value, SIMD)
     {
         brwsr::Browser b(320, 200, true);
@@ -6523,6 +6607,7 @@ void test_rivr_wasm_jit_and_regressions() {
             CHECK(res == "true|add64,swap,simd,bump|1000000000234|42:9|33|107|107|1|true|131072|12|true");
         }
     }
+#endif
 
     // 3. Interactive <input type="range"> drag (horizontal & vertical, input + change events, CSS --position update)
     {
@@ -7196,10 +7281,10 @@ void test_timeout_and_network_loader_regressions() {
 
 #ifndef BRWSR_KRNL
     {
-        int srv = ::socket(AF_INET, SOCK_STREAM, 0);
+        int srv = brwsr::sockets::socket(AF_INET, SOCK_STREAM, 0);
         if (srv >= 0) {
             int one = 1;
-            ::setsockopt(srv, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+            brwsr::sockets::set_option(srv, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
             struct sockaddr_in addr{};
             addr.sin_family = AF_INET;
             addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
@@ -7222,11 +7307,11 @@ void test_timeout_and_network_loader_regressions() {
                         FD_SET(srv, &rfds);
                         struct timeval tv{0, 20000};
                         if (::select(srv + 1, &rfds, nullptr, nullptr, &tv) <= 0) continue;
-                        int cfd = ::accept(srv, nullptr, nullptr);
+                        int cfd = brwsr::sockets::accept(srv);
                         if (cfd < 0) continue;
                         char buf[4096];
-                        ssize_t n = ::recv(cfd, buf, sizeof(buf) - 1, 0);
-                        if (n <= 0) { ::close(cfd); continue; }
+                        ssize_t n = brwsr::sockets::recv(cfd, buf, sizeof(buf) - 1, 0);
+                        if (n <= 0) { brwsr::sockets::close(cfd); continue; }
                         buf[n] = '\0';
                         std::string req(buf, static_cast<size_t>(n));
                         std::string path = "/";
@@ -7299,8 +7384,8 @@ void test_timeout_and_network_loader_regressions() {
                         } else {
                             resp = make_resp(404, "Not Found", "text/plain", "404");
                         }
-                        (void)::send(cfd, resp.data(), resp.size(), 0);
-                        ::close(cfd);
+                        (void)brwsr::sockets::send(cfd, resp.data(), resp.size(), 0);
+                        brwsr::sockets::close(cfd);
                     }
                 });
 
@@ -7430,7 +7515,7 @@ void test_timeout_and_network_loader_regressions() {
                 stop.store(true, std::memory_order_release);
                 server_thread.join();
             }
-            ::close(srv);
+            brwsr::sockets::close(srv);
         }
     }
 #endif
@@ -8013,10 +8098,10 @@ void test_wave2_browser_loader_redirects() {
 
 #ifndef BRWSR_KRNL
     {
-        int sfd = ::socket(AF_INET, SOCK_STREAM, 0);
+        int sfd = brwsr::sockets::socket(AF_INET, SOCK_STREAM, 0);
         CHECK(sfd >= 0);
         int opt = 1;
-        ::setsockopt(sfd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+        brwsr::sockets::set_option(sfd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
         sockaddr_in addr{};
         addr.sin_family = AF_INET;
         addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
@@ -8038,10 +8123,10 @@ void test_wave2_browser_loader_redirects() {
                 timeval tv{0, 50000};
                 int sr = ::select(sfd + 1, &rfds, nullptr, nullptr, &tv);
                 if (sr <= 0) continue;
-                int cfd = ::accept(sfd, nullptr, nullptr);
+                int cfd = brwsr::sockets::accept(sfd);
                 if (cfd < 0) continue;
                 char buf[2048];
-                ssize_t n = ::recv(cfd, buf, sizeof(buf) - 1, 0);
+                ssize_t n = brwsr::sockets::recv(cfd, buf, sizeof(buf) - 1, 0);
                 if (n > 0) {
                     buf[n] = '\0';
                     std::string req(buf, static_cast<size_t>(n));
@@ -8086,12 +8171,12 @@ void test_wave2_browser_loader_redirects() {
                     }
                     size_t sent = 0;
                     while (sent < resp.size()) {
-                        ssize_t w = ::send(cfd, resp.data() + sent, resp.size() - sent, 0);
+                        ssize_t w = brwsr::sockets::send(cfd, resp.data() + sent, resp.size() - sent, 0);
                         if (w <= 0) break;
                         sent += static_cast<size_t>(w);
                     }
                 }
-                ::close(cfd);
+                brwsr::sockets::close(cfd);
             }
         });
 
@@ -8137,7 +8222,7 @@ void test_wave2_browser_loader_redirects() {
 
         stop_srv.store(true, std::memory_order_release);
         srv.join();
-        ::close(sfd);
+        brwsr::sockets::close(sfd);
     }
 #endif
 }
@@ -8442,7 +8527,11 @@ void test_phase1_js_sop_dom_wasm_security() {
     // -----------------------------------------------------------------------
     {
         const TestDir sdir("phase1_idb_sec");
+#ifdef _WIN32
+        _putenv_s("BRWSR_STORAGE_DIR", sdir.path.c_str());
+#else
         setenv("BRWSR_STORAGE_DIR", sdir.path.c_str(), 1);
+#endif
         const std::string origin_url = "https://storage-sec.example/index.html";
         std::string origin_key = "https://storage-sec.example:443";
         std::vector<uint8_t> h;
@@ -8505,7 +8594,11 @@ void test_phase1_js_sop_dom_wasm_security() {
             CHECK(js.eval("window.__idb_done", &res, &err) && res == "val1");
         }
         js.detach();
+#ifdef _WIN32
+        _putenv("BRWSR_STORAGE_DIR=");
+#else
         unsetenv("BRWSR_STORAGE_DIR");
+#endif
     }
 
     // document.write() inside <head> injects <style>/<link> in exact cascade order (MacRumors regression)
@@ -8789,17 +8882,17 @@ void test_phase1_net_cors_csp_tls_security() {
 #ifndef BRWSR_KRNL
     {
         auto start_loopback = [](int& out_fd, uint16_t& out_port) -> bool {
-            out_fd = ::socket(AF_INET, SOCK_STREAM, 0);
+            out_fd = brwsr::sockets::socket(AF_INET, SOCK_STREAM, 0);
             if (out_fd < 0) return false;
             int one = 1;
-            ::setsockopt(out_fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+            brwsr::sockets::set_option(out_fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
             sockaddr_in addr{};
             addr.sin_family = AF_INET;
             addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
             addr.sin_port = 0;
             if (::bind(out_fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0 ||
                 ::listen(out_fd, 16) != 0) {
-                ::close(out_fd);
+                brwsr::sockets::close(out_fd);
                 out_fd = -1;
                 return false;
             }
@@ -8828,14 +8921,13 @@ void test_phase1_net_cors_csp_tls_security() {
                     FD_SET(srv, &rfds);
                     timeval tv{0, 50000};
                     if (::select(srv + 1, &rfds, nullptr, nullptr, &tv) <= 0) continue;
-                    int cfd = ::accept(srv, nullptr, nullptr);
+                    int cfd = brwsr::sockets::accept(srv);
                     if (cfd < 0) continue;
-                    timeval rtv{2, 0};
-                    ::setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &rtv, sizeof(rtv));
+                    brwsr::sockets::set_timeout(cfd, 2000);
                     std::string req;
                     char buf[2048];
                     while (req.find("\r\n\r\n") == std::string::npos && req.size() < 16384) {
-                        ssize_t r = ::recv(cfd, buf, sizeof(buf), 0);
+                        ssize_t r = brwsr::sockets::recv(cfd, buf, sizeof(buf), 0);
                         if (r <= 0) break;
                         req.append(buf, static_cast<size_t>(r));
                     }
@@ -8884,11 +8976,11 @@ void test_phase1_net_cors_csp_tls_security() {
                     }
                     size_t off = 0;
                     while (off < resp.size()) {
-                        ssize_t w = ::send(cfd, resp.data() + off, resp.size() - off, 0);
+                        ssize_t w = brwsr::sockets::send(cfd, resp.data() + off, resp.size() - off, 0);
                         if (w <= 0) break;
                         off += static_cast<size_t>(w);
                     }
-                    ::close(cfd);
+                    brwsr::sockets::close(cfd);
                 }
             });
 
@@ -9000,7 +9092,7 @@ void test_phase1_net_cors_csp_tls_security() {
 
             stop.store(true);
             srv_thread.join();
-            ::close(srv);
+            brwsr::sockets::close(srv);
         }
     }
 #endif
@@ -9781,10 +9873,10 @@ void test_wave3_live_http_audio_streaming() {
 
     // 4. End-to-end start_live_stream() against a local loopback infinite HTTP/1.1 audio/mpeg server
     {
-        int srv = ::socket(AF_INET, SOCK_STREAM, 0);
+        int srv = brwsr::sockets::socket(AF_INET, SOCK_STREAM, 0);
         CHECK(srv >= 0);
         int one = 1;
-        ::setsockopt(srv, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+        brwsr::sockets::set_option(srv, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
         sockaddr_in addr{};
         addr.sin_family = AF_INET;
         addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
@@ -9806,32 +9898,32 @@ void test_wave3_live_http_audio_streaming() {
                 "\r\n";
             const size_t hdr_len = std::strlen(resp_hdr);
             while (!stop_server.load(std::memory_order_acquire)) {
-                pollfd pfd{srv, POLLIN, 0};
-                int pr = ::poll(&pfd, 1, 20);
+                auto pfd = brwsr::sockets::poll_fd(srv, POLLIN);
+                int pr = brwsr::sockets::poll(&pfd, 1, 20);
                 if (pr <= 0) continue;
-                int cfd = ::accept(srv, nullptr, nullptr);
+                int cfd = brwsr::sockets::accept(srv);
                 if (cfd < 0) continue;
                 clients_served.fetch_add(1, std::memory_order_relaxed);
                 // Read HTTP request headers briefly
                 char req_buf[1024];
-                pollfd rpfd{cfd, POLLIN, 0};
-                if (::poll(&rpfd, 1, 200) > 0) {
-                    (void)::recv(cfd, req_buf, sizeof(req_buf), 0);
+                auto rpfd = brwsr::sockets::poll_fd(cfd, POLLIN);
+                if (brwsr::sockets::poll(&rpfd, 1, 200) > 0) {
+                    (void)brwsr::sockets::recv(cfd, req_buf, sizeof(req_buf), 0);
                 }
-                if (::send(cfd, resp_hdr, hdr_len, MSG_NOSIGNAL) == static_cast<ssize_t>(hdr_len)) {
+                if (brwsr::sockets::send(cfd, resp_hdr, hdr_len, MSG_NOSIGNAL) == static_cast<ssize_t>(hdr_len)) {
                     // Stream MP3 frames forever in non-aligned 211-byte slices (no EOF!)
                     size_t off = 0;
                     while (!stop_server.load(std::memory_order_acquire)) {
                         const size_t n = std::min<size_t>(211u, sizeof(kMp3Clip) - off);
-                        ssize_t sent = ::send(cfd, kMp3Clip + off, n, MSG_NOSIGNAL);
+                        ssize_t sent = brwsr::sockets::send(cfd, kMp3Clip + off, n, MSG_NOSIGNAL);
                         if (sent <= 0) break;
                         off = (off + static_cast<size_t>(sent)) % sizeof(kMp3Clip);
                         std::this_thread::sleep_for(std::chrono::milliseconds(3));
                     }
                 }
-                ::close(cfd);
+                brwsr::sockets::close(cfd);
             }
-            ::close(srv);
+            brwsr::sockets::close(srv);
         });
 
         HttpClient http;
@@ -10901,6 +10993,9 @@ void test_navigation_first_paint() {
 }
 
 int main(int argc, char** argv) {
+#ifdef _WIN32
+    prime_windows_rivr_tls();
+#endif
     if (argc > 1 && std::string_view(argv[1]) == "--random") return print_random_numbers();
     run_jsrt_tests();
     run_life_tests();
@@ -10941,7 +11036,10 @@ int main(int argc, char** argv) {
     test_observers_webfonts_and_iframes();
     test_websocket_sse_and_http2();
     test_webcrypto_storage_worker_and_wasm();
-    test_webgl_rendering_context();
+    test_webgl_rendering_context(false);
+#if defined(BRWSR_HAS_GL) && defined(BRWSR_HAS_RIVR_JS)
+    test_webgl_rendering_context(true);
+#endif
     test_rivr_media_jit_and_binary_streaming();
     test_hit_test_live_stream_webrtc_and_benchmarks();
     test_cssom_grid_typography_clip_and_sticky();
