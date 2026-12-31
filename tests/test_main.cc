@@ -9735,6 +9735,7 @@ void record_test_result(bool ok, const char* file, int line, const char* expr) {
 }
 
 void run_life_tests();
+void run_script_tests();
 void run_net_tests();
 void run_frame_tests();
 void run_editing_forms_tests();
@@ -10468,6 +10469,7 @@ int main(int argc, char** argv) {
     if (argc > 1 && std::string_view(argv[1]) == "--random") return print_random_numbers();
     run_jsrt_tests();
     run_life_tests();
+    run_script_tests();
     run_net_tests();
     run_frame_tests();
     run_editing_forms_tests();

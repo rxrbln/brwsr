@@ -1,0 +1,109 @@
+// Which <script> elements run, by how they come into a document and what happens to them next
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
+#include "browser/browser.h"
+
+#include <cstdio>
+#include <initializer_list>
+#include <string>
+#include <unistd.h>
+
+void record_test_result(bool ok, const char* file, int line, const char* expr);
+void run_script_tests();
+
+namespace {
+
+#define CHECK(cond) record_test_result((cond), __FILE__, __LINE__, #cond)
+
+using namespace brwsr;
+
+struct Case {
+    const char* code; // s: a new <script>, J and K: sources that log 1 and 2, B: a box of the page, F: the body of a frame
+    const char* log;
+};
+
+void check(std::initializer_list<Case> cases, const std::string& head = {}) {
+    for (const Case& c : cases)
+        for (const bool headless : {true, false}) {
+            Browser b(800, 600, headless);
+            b.load_html(head + "<body><div id=box></div><iframe id=f srcdoc='<p>x</p>'></iframe><script nonce=n1>var log = [];</script></body>", Url::parse("http://127.0.0.1:1/page"));
+            const auto tick = [&] {
+                for (int i = 0; i < 12; ++i) {
+                    b.tick_frame(true, 0.016f);
+                    ::usleep(5000);
+                }
+            };
+            tick();
+            std::string res, err;
+            const bool ok = b.js_engine().eval("{ const B = box, F = f.contentDocument.body, J = 'data:text/javascript,(window.log||parent.log).push(1)', K = 'data:text/javascript,(window.log||parent.log).push(2)', s = document.createElement('script');"
+                                               "s.onload = () => log.push('load'); s.onerror = () => log.push('error'); " + std::string(c.code) + " } 0", &res, &err);
+            tick();
+            b.js_engine().eval("log.join()", &res);
+            if (!ok || res != c.log) std::fprintf(stderr, "  code: %s\n  got:  %s %s\n  want: %s\n", c.code, res.c_str(), err.c_str(), c.log);
+            CHECK(ok && res == c.log);
+        }
+}
+
+// HTML 8.5: scripts that come from a string stay as they are, whatever is done with them. Two ways are exceptions
+void test_scripts_from_strings() {
+    check({
+        {"B.innerHTML = '<script>log.push(3)</' + 'script>';", ""},
+        {"B.innerHTML = `<script src=\"${J}\"></` + 'script>'; B.textContent = '';", ""},
+        {"B.innerHTML = '<div><script>log.push(3)</' + 'script></div>'; const d = B.firstChild; d.remove(); document.body.append(d);", ""},
+        {"B.innerHTML = '<script></' + 'script>'; B.firstChild.src = J;", ""},
+        {"B.insertAdjacentHTML('beforeend', '<script>log.push(3)</' + 'script>');", ""},
+        {"B.innerHTML = '<p></p>'; B.firstChild.outerHTML = '<script>log.push(3)</' + 'script>';", ""},
+        {"B.attachShadow({ mode: 'open' }).innerHTML = '<script>log.push(3)</' + 'script>';", ""},
+        {"const t = document.createElement('template'); t.innerHTML = '<script>log.push(3)</' + 'script>'; B.append(t.content.cloneNode(true)); B.append(t.content);", ""},
+        {"B.append(new DOMParser().parseFromString('<script>log.push(3)</' + 'script>', 'text/html').querySelector('script'));", ""},
+        {"F.innerHTML = '<script>parent.log.push(3)</' + 'script>';", ""},
+        {"s.text = 'log.push(3)'; B.append(s); setTimeout(() => B.append(s.cloneNode(true)), 30);", "3"},
+        {"B.innerHTML = '<script>log.push(3)</' + 'script>'; const o = B.firstChild; s.text = o.text; o.replaceWith(s);", "3"},
+        {"B.append(document.createRange().createContextualFragment('<script>log.push(3)</' + 'script>'));", "3"},
+        {"document.write('<script>log.push(3)</' + 'script>');", "3"},
+        {"B.innerHTML = '<script>log.push(3)</' + 'script>'; B.append(B.firstChild.cloneNode(true)); document.body.append(document.importNode(B, true));", ""},
+        {"s.text = 'log.push(3)'; B.append(s); setTimeout(() => { s.remove(); document.body.append(s); }, 30);", "3"},
+    });
+    // Only a script that could run counts as started
+    check({
+        {"s.type = 'text/plain'; s.text = 'log.push(3)'; B.append(s); setTimeout(() => { s.type = ''; document.body.append(s); }, 30);", "3"},
+        {"s.type = 'text/plain'; s.text = 'log.push(3)'; B.append(s); setTimeout(() => { const c = s.cloneNode(true); c.type = 'text/javascript'; B.append(c); }, 30);", "3"},
+        {"B.append(s); setTimeout(() => { s.text = 'log.push(3)'; }, 30);", "3"},
+        {"B.append(s); setTimeout(() => { s.src = J; }, 30);", "1,load"},
+        {"s.text = 'log.push(3)'; s.noModule = true; B.append(s); setTimeout(() => { s.noModule = false; document.body.append(s); }, 30);", ""},
+        {"s.text = 'log.push(3)'; s.noModule = true; s.type = 'module'; B.append(s);", "3"},
+        {"F.append(s); setTimeout(() => { s.text = 'parent.log.push(3)'; }, 30);", "3"},
+        {"s.type = 'text/plain'; s.text = 'parent.log.push(3)'; F.append(s); setTimeout(() => { s.type = ''; F.prepend(s); }, 30);", "3"},
+        {"s.text = 'parent.log.push(3)'; s.noModule = true; F.append(s); setTimeout(() => { s.noModule = false; F.prepend(s); }, 30);", ""},
+    });
+    // The template of a page is parsed with it
+    Browser b(800, 600, true);
+    b.load_html("<body><template id=t><script>log.push(1)</script></template><div id=box></div><script>var log = []; box.append(t.content.cloneNode(true)); box.append(t.content.cloneNode(true));</script></body>", Url::parse("http://127.0.0.1:1/page"));
+    for (int i = 0; i < 6; ++i) b.tick_frame(true, 0.016f);
+    std::string res;
+    CHECK(b.js_engine().eval("log.join()", &res) && res == "1,1");
+}
+
+// The policy of the page holds for every way that lets a script run
+void test_script_policy() {
+    check({
+        {"B.append(document.createRange().createContextualFragment('<script>log.push(3)</' + 'script><script nonce=n1>log.push(4)</' + 'script>'));", "4"},
+        {"document.write('<script>log.push(3)</' + 'script><script nonce=n1>log.push(4)</' + 'script>');", "4"},
+        {"B.innerHTML = '<script nonce=n1>log.push(3)</' + 'script>'; B.append(B.firstChild.cloneNode(true));", ""},
+        {"s.text = 'log.push(3)'; B.append(s); setTimeout(() => { s.setAttribute('nonce', 'n1'); document.body.append(s); }, 30);", ""},
+        {"s.text = 'log.push(3)'; s.setAttribute('nonce', 'n1'); B.append(s); setTimeout(() => B.append(s.cloneNode(true)), 30);", "3"},
+        {"const t = document.createElement('template'); t.setAttribute('nonce', 'n1'); s.text = 'log.push(3)'; t.content.append(s); B.append(t.content.cloneNode(true));", ""},
+        {"s.src = J; B.append(s);", "error"},
+        {"s.src = J; s.setAttribute('nonce', 'n1'); B.append(s);", "1,load"},
+        {"s.text = 'parent.log.push(3)'; F.append(s);", ""},
+        {"s.text = 'parent.log.push(3)'; s.setAttribute('nonce', 'n1'); F.append(s);", "3"},
+    }, "<meta http-equiv=Content-Security-Policy content=\"script-src 'nonce-n1'\">");
+}
+
+} // namespace
+
+void run_script_tests() {
+    test_scripts_from_strings();
+    test_script_policy();
+}

@@ -1248,6 +1248,7 @@ std::unique_ptr<Node> clone_node(DomBridge* br, Document* doc, Document* owner, 
         copy->tag = from->tag;
         copy->text = from->text;
         copy->attrs = from->attrs;
+        copy->script_started = from->script_started;
         owner->adopt(copy.get());
         if (br) {
             auto nit = br->crypto_nonces.find(from->id);
@@ -7251,6 +7252,7 @@ constexpr const char* kWebApiPrelude = R"JS(
       if (!frag || !G.document) return frag;
       const tmp = _rawCreateElement ? _rawCreateElement.call(_mainDoc, 'div') : G.document.createElement('div');
       _setRawInnerHtml(tmp, String(html || ''));
+      _H.__brwsr_scripts_run(tmp);
       while (tmp.firstChild) _doRawAppend(frag, tmp.firstChild);
       return frag;
     }
@@ -11692,6 +11694,7 @@ R"JS(
       if (!html) return;
       const tmp = _rawCreateElement ? _rawCreateElement.call(_mainDoc, 'div') : this.createElement('div');
       _setRawInnerHtml(tmp, html);
+      _H.__brwsr_scripts_run(tmp);
       const frag = _rawCreateFrag ? _rawCreateFrag.call(_mainDoc) : this.createDocumentFragment();
       let lastNode = null;
       while (tmp.firstChild) {
@@ -19452,6 +19455,15 @@ void init_dom_bindings(DomBridge* b) {
     ObjSlabPool::markSlow(b->module_cache);
     rt->globals[rt->internGlobal("__rv_esm_import")] = make_native_fn(rt, brwsr_esm_import, "__rv_esm_import");
     rt->globals[rt->internGlobal("__rv_dyn_import")] = make_native_fn(rt, brwsr_dyn_import, "__rv_dyn_import");
+    // document.write() and createContextualFragment() parse like innerHTML, but their scripts run
+    set_hook(b, rt, "__brwsr_scripts_run", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        if (Node* top = argc > 0 ? unwrap_node(r, a[0]) : nullptr) {
+            walk_nodes(top, true, [](Node* n) {
+                if (n->tag == "script") n->script_started = false;
+            });
+        }
+        return JS_UNDEF;
+    }, "__brwsr_scripts_run"));
     set_hook(b, rt, "__brwsr_attach_shadow", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
         auto* br = get_bridge(r);
         Node* host = (argc > 0) ? unwrap_node(r, a[0]) : nullptr;

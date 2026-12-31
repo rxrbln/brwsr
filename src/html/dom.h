@@ -167,7 +167,7 @@ struct Node {
     bool custom_defined : 1;
     bool dirty_style_subtree : 1;
     bool connected : 1;
-    bool script_started : 1; // ran as part of document.write()
+    bool script_started : 1; // HTML "already started": does not run (again)
     // HTML5 §4.8.4.3.1: density descriptor (e.g. 2.0 for 2x srcset candidate) for intrinsic sizing
     float img_density = 1.0f;
 

@@ -3965,11 +3965,12 @@ void Browser::run_scripts(Node* root) {
                     if (is_loadable_link && _fired_links.insert(node->id).second)
                         onload_links.push_back(node);
                 } else if (node->tag == "script") {
-                    if (_executed_scripts.find(node->id) == _executed_scripts.end()) {
+                    if (!node->script_started && _executed_scripts.find(node->id) == _executed_scripts.end()) {
                         std::string_view type = node->attr("type");
                         const bool is_mod = ascii_ieq(trim_view(type), "module");
                         const bool is_js = is_mod || is_js_mime_type(type);
                         const bool has_src = node->has_attr("src");
+                        if (!is_js || (!has_src && node->text_content().empty())) return true; // may still get a type or text
                         const bool has_async = node->has_attr("async");
                         const bool has_defer = node->has_attr("defer");
                         // HTML5 §4.12.1.1: parser-blocking classic scripts run first (phase 0)
@@ -3978,7 +3979,8 @@ void Browser::run_scripts(Node* root) {
                         const uint8_t phase = is_mod
                             ? (has_async ? 2u : 1u)
                             : (has_src ? (has_async ? 2u : (has_defer ? 1u : 0u)) : 0u);
-                        if (node->has_attr("nomodule") || !is_js) {
+                        node->script_started = true; // nor does a clone of it run
+                        if (node->has_attr("nomodule") && !is_mod) {
                             _executed_scripts.insert(node->id);
                         } else if (has_src) {
                             std::string_view raw_src = trim_view(node->attr("src"));
@@ -4019,6 +4021,7 @@ void Browser::run_scripts(Node* root) {
                                     slots.push_back({node->id, false, is_mod, phase, true, {}, {}});
                                 } else if (ext_count >= kExtFetchBatchSize) {
                                     hit_batch_limit = true;
+                                    node->script_started = false;
                                     return false;
                                 } else {
                                     _executed_scripts.insert(node->id);
@@ -5651,7 +5654,9 @@ size_t Browser::run_iframe_scripts(uint32_t iframe_nid, int64_t deadline_ms, boo
         walk_nodes(cur_n->iframe_doc->root.get(), false, [&](Node* sn) {
             if (sn->is_element() && (sn->tag == "noscript" || sn->tag == "template")) return false;
             if (sn->is_element() && sn->tag == "script") {
-                if (!sn->script_started && !sit0->second.executed_scripts.count(sn->id)) scripts.push_back(sn);
+                const std::string_view type = sn->attr("type");
+                if (!sn->script_started && !sit0->second.executed_scripts.count(sn->id) && (ascii_ieq(trim_view(type), "module") || is_js_mime_type(type)))
+                    scripts.push_back(sn);
             }
             return true;
         });
@@ -5704,20 +5709,19 @@ size_t Browser::run_iframe_scripts(uint32_t iframe_nid, int64_t deadline_ms, boo
             if (sit == _iframes.end()) break;
             Node* sc = rn->iframe_doc->find_by_node_id(sc_id);
             if (!sc || !sc->is_element() || sc->tag != "script" || !sc->connected) continue;
-            if (sc->has_attr("nomodule")) {
-                sit->second.executed_scripts.insert(sc_id);
-                continue;
-            }
             if (sc->script_started || sit->second.executed_scripts.count(sc_id)) continue;
-            sit->second.executed_scripts.insert(sc_id);
             std::string_view type = sc->attr("type");
             const bool is_module = ascii_ieq(trim_view(type), "module");
             if (!is_module && !is_js_mime_type(type)) {
                 continue;
             }
+            const bool has_src = sc->has_attr("src");
+            if (!has_src && sc->text_content().empty()) continue;
+            sit->second.executed_scripts.insert(sc_id);
+            sc->script_started = true;
+            if (sc->has_attr("nomodule") && !is_module) continue;
             std::string code;
             Url sc_url = iframe_base_url;
-            const bool has_src = sc->has_attr("src");
             bool fetch_failed = false;
             if (has_src) {
                 std::string_view raw_src = trim_view(sc->attr("src"));

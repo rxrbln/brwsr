@@ -139,6 +139,7 @@ struct HtmlParser {
     std::string_view src;
     size_t pos = 0;
     std::vector<Node*> stack;
+    bool fragment = false; // for innerHTML and its like: scripts never run
     std::unique_ptr<Node> late_html{}, late_body{}; // tags inside other content: only their attributes count
 
     void parse_into(Node* container) {
@@ -354,6 +355,7 @@ struct HtmlParser {
             else if (cur_tag == "head" && !is_head_content_tag(tag) && tag != "noscript") stack.pop_back(); // </head> is optional
         }
 
+        elem->script_started = fragment;
         Node* inserted = current_target()->append_child(std::move(elem));
         tag = inserted->tag;
 
@@ -602,6 +604,7 @@ void parse_html_fragment(Document& doc, Node* container, std::string_view html) 
     if (!container) return;
     container->clear_children();
     HtmlParser parser{doc, html, 0, {}};
+    parser.fragment = true;
     parser.parse_into(container);
     mark_dom_mutated(&doc, container, true, true);
 }
