@@ -414,6 +414,12 @@ void test_document_structure() {
     const auto& top = q.doc->root->children;
     CHECK(top.size() == 2 && top[0]->type == brwsr::NodeType::Comment && top[1]->tag == "html");
     CHECK(q.expect("document.body.innerHTML", "<p>x</p><!--b-->"));
+    // The document's own children, as a live list
+    Page d("<!--a-->\n<!doctype html>\n<html><head></head><body></body></html>\n<!--z-->\n");
+    CHECK(d.expect("var l = document.childNodes, k = document.children, names = () => [...l].map(n => n.nodeName).join(); [names(), k.length, k[0] === document.documentElement].join()",
+                   "#comment,HTML,#comment,1,true"));
+    CHECK(d.expect("[document.firstChild === l[0], document.lastChild === l[2], l === document.childNodes, k === document.children].join()", "true,true,true,true"));
+    CHECK(d.expect("document.firstChild.remove(); [names(), document.firstChild === document.documentElement].join()", "HTML,#comment,true"));
 
     brwsr::Browser b(800, 600, true);
     CHECK(b.load_html("<body style='margin:0'><iframe id=f style='border:0;width:400px' srcdoc='<body style=\"margin:0\"><div id=g>x</div>'></iframe>",
@@ -422,6 +428,76 @@ void test_document_structure() {
     std::string got, err;
     CHECK(b.js_engine().eval("var f = document.getElementById('f'), r = f.contentDocument.getElementById('g').getBoundingClientRect();"
                              "[f.getBoundingClientRect().left, r.left, r.top, r.width].join()", &got, &err) && got == "0,0,0,400");
+}
+
+void test_live_collections() {
+    Page p("<html><body><ul id=u><li id=a class='x y'>1</li>t<li id=b>2</li></ul><p id=o></p></body></html>");
+    p.eval("var $ = s => document.getElementById(s), u = $('u'), o = $('o'), li = (id, c) => { const e = document.createElement('li'); if (id) e.id = id; if (c) e.className = c; return e; };"
+           "var ch = u.children, cn = u.childNodes, tag = u.getElementsByTagName('li'), all = document.getElementsByTagName('LI'), cls = document.getElementsByClassName('x'), star = u.getElementsByTagName('*');"
+           "var ids = l => [...l].map(e => e.id || e.nodeName).join('')");
+    // One object per element and argument, with the right type
+    CHECK(p.expect("[ch === u.children, cn === u.childNodes, tag === u.getElementsByTagName('LI'), all === document.getElementsByTagName('li'), tag !== all, ch !== o.children].join()",
+                   "true,true,true,true,true,true"));
+    CHECK(p.expect("[ch instanceof HTMLCollection, cn instanceof NodeList, tag instanceof HTMLCollection, ch.item(1).id, ch.item(9), ch.b === $('b'), ch.namedItem('a') === $('a')].join()",
+                   "true,true,true,b,,true,true"));
+    // Lists held by the script follow every kind of change
+    auto lists = [&](const char* change, const char* want) {
+        p.eval(change);
+        return p.expect("[ch, cn, tag, all, cls, star].map(ids).join()", want);
+    };
+    CHECK(lists("0", "ab,a#textb,ab,ab,a,ab"));
+    CHECK(lists("u.appendChild(li('c', 'x'))", "abc,a#textbc,abc,abc,ac,abc"));
+    CHECK(lists("u.insertBefore(li('d', 'x'), $('b'))", "adbc,a#textdbc,adbc,adbc,adc,adbc"));
+    CHECK(lists("u.insertBefore($('c'), u.firstChild)", "cadb,ca#textdb,cadb,cadb,cad,cadb"));
+    CHECK(lists("$('d').remove()", "cab,ca#textb,cab,cab,ca,cab"));
+    CHECK(lists("var f = document.createDocumentFragment(); f.append(li('e'), 'z', li('f', 'x')); u.insertBefore(f, $('b'))", "caefb,ca#texte#textfb,caefb,caefb,caf,caefb"));
+    CHECK(lists("u.replaceChild(li('g'), $('e'))", "cagfb,ca#textg#textfb,cagfb,cagfb,caf,cagfb"));
+    CHECK(lists("o.append($('g'))", "cafb,ca#text#textfb,cafb,cafbg,caf,cafb"));
+    CHECK(lists("$('f').innerHTML = '<ol><li id=h class=x></li></ol>'", "cafb,ca#text#textfb,cafhb,cafhbg,cafh,cafOLhb"));
+    CHECK(lists("$('h').parentNode.outerHTML = '<li id=i></li><b id=j class=x></b>'", "cafb,ca#text#textfb,cafib,cafibg,cafj,cafijb"));
+    CHECK(lists("$('f').textContent = 'q'", "cafb,ca#text#textfb,cafb,cafbg,caf,cafb"));
+    CHECK(lists("$('b').classList.add('x'); $('c').className = 'xx'; $('g').setAttribute('class', 'x')", "cafb,ca#text#textfb,cafb,cafbg,afbg,cafb"));
+    CHECK(lists("u.replaceChildren(li('k'), li('l', 'x'))", "kl,kl,kl,klg,lg,kl"));
+    CHECK(lists("u.innerHTML = ''", ",,,g,g,"));
+    // Named access follows ids, names and the tree
+    p.eval("u.innerHTML = '<li id=n1></li><li id=n2 name=m></li><li name=m></li>'");
+    CHECK(p.expect("[ch.n1 === ch[0], ch.m === ch[1], ch.length].join()", "true,true,3"));
+    CHECK(p.expect("var t2 = ch[1]; ch[0].id = 'n3'; t2.remove(); [ch.n1, ch.n3 === ch[0], ch.n2, ch.m === ch[1], ch.length].join()", ",true,,true,2"));
+    CHECK(p.expect("u.prepend(t2); [ch.m === t2, ch.n2 === t2].join()", "true,true"));
+    // getElementsByName is live, querySelectorAll is not
+    CHECK(p.expect("var nm = document.getElementsByName('m'), q = document.querySelectorAll('[name=m]'); const r = [nm.length, q.length]; ch[1].setAttribute('name', 'm'); t2.removeAttribute('name');"
+                   "ch[2].setAttribute('name', 'm'); r.concat(nm.length, q.length, nm[0] === ch[1]).join()", "2,2,2,2,true"));
+    // Removed trees and a loop which empties the element
+    CHECK(p.expect("var d = document.createElement('div'), dc = d.children; d.append(li(), li()); const n0 = dc.length; while (dc.length) d.removeChild(dc[0]); [n0, dc.length, d.childNodes.length].join()", "2,0,0"));
+    // An index loop sees the nodes it inserts and removes itself
+    CHECK(p.expect("u.innerHTML = '<li id=p></li><li id=r></li><li id=s></li><li id=t></li><li id=q></li>'; var seen = '';"
+                   "for (let i = 0; i < u.children.length; i++) { const e = u.children[i]; seen += e.id;"
+                   "  if (e.id == 'p') u.insertBefore(li('n'), e.nextSibling); if (e.id == 'r') { e.remove(); i--; } if (e.id == 's') e.nextElementSibling.remove(); }"
+                   "[seen, ids(ch), ch === u.children].join()", "pnrsq,pnsq,true"));
+    p.eval("u.innerHTML = '<li></li><li></li><li></li>'");
+    // A list a script has changed itself is repaired with the next access
+    CHECK(p.expect("ch.length = 0; u.children.length + ',' + (u.children === ch)", "3,true"));
+    // Nodes the browser inserts itself, like the content of an <include-fragment>
+    p.eval("u.innerHTML = '<li id=v1></li>'; var hn = ch.length + ':' + all.length");
+    brwsr::Node* ul = p.doc->get_elements_by_tag("ul").front();
+    ul->children.front()->set_attr("id", "v2");
+    ul->append_child(p.doc->create_element("li"));
+    p.js.tree_changed_by_host();
+    CHECK(p.expect("[hn, ch.length + ':' + all.length, ch === u.children, ch.v1, ch.v2 === ch[0], tag[1] === u.lastChild].join()", "1:2,2:3,true,,true,true"));
+    // document.open() and write() of a frame
+    CHECK(p.expect("var fr = document.createElement('iframe'); document.body.append(fr); var fd = fr.contentDocument, fl = fd.getElementsByTagName('i'), n0 = fl.length;"
+                   "fd.write('<i></i><i></i>'); var n1 = fl.length; fd.open(); [n0, n1, fl.length, fl === fd.getElementsByTagName('i')].join()", "0,2,0,true"));
+    // Random changes give the same lists as a new search
+    CHECK(p.expect("let seed = 7, bad = 0; const rnd = n => (seed = (seed * 1103515245 + 12345) % 2147483648) % n, box = document.createElement('div'); document.body.append(box);"
+                   "const L = [box.getElementsByTagName('i'), box.getElementsByClassName('k'), box.getElementsByTagName('*'), document.getElementsByTagName('i')];"
+                   "const Q = () => [box.querySelectorAll('i'), box.querySelectorAll('.k'), box.querySelectorAll('*'), document.querySelectorAll('i')];"
+                   "for (let i = 0; i < 1500; i++) { const e = [box, ...box.querySelectorAll('*')], a = e[rnd(e.length)], b = e[rnd(e.length)], c = document.createElement('ib'[rnd(2)]);"
+                   "  if (rnd(3) == 0) c.className = 'k'; const op = rnd(e.length > 60 ? 9 : 7);"
+                   "  try { if (op < 3) a.insertBefore(c, a.childNodes[rnd(a.childNodes.length + 1)] || null); else if (op == 3) a.append(c, 't', document.createElement('i'));"
+                   "    else if (op == 4 && b !== box) a.appendChild(b); else if (op == 5) a.classList.toggle('k'); else if (op == 6 && a !== box) a.replaceWith(c);"
+                   "    else if (op > 6 && a !== box) a.remove(); } catch (x) { if (x.name != 'HierarchyRequestError') throw x; }"
+                   "  const w = Q(); L.forEach((l, k) => { if (l.length != w[k].length || [...l].some((x, m) => x !== w[k][m])) bad++; });"
+                   "  if (a.children.length != [...a.childNodes].filter(x => x.nodeType == 1).length || a.childNodes[0] !== (a.firstChild || undefined)) bad++; } bad", "0"));
 }
 
 } // namespace
@@ -436,4 +512,5 @@ void run_jsrt_tests() {
     test_real_time_pacing();
     test_layout_reads();
     test_document_structure();
+    test_live_collections();
 }

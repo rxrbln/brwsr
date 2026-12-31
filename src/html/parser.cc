@@ -465,7 +465,12 @@ void ensure_html_structure(Document& doc) {
             stage = 4;
         }
     }
-    if (stage == 3) return;
+    if (stage == 3) {
+        // A document has no text of its own: drop the white space around <html>
+        for (auto& ch : root->children.take_all())
+            if (!ch->is_text()) root->append_child(std::move(ch));
+        return;
+    }
 
     struct Item { std::unique_ptr<Node> node; bool in_html; bool after_html; };
     std::vector<Item> items;

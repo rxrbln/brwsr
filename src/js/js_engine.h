@@ -182,6 +182,8 @@ public:
         return !t || dispatch_touch_event(t.get(), type, client_x, client_y, touch_id);
     }
     bool dispatch_window_event(std::string_view event_type);
+    // Call after the host itself inserted or removed nodes: updates the live collections scripts hold
+    void tree_changed_by_host();
     // Virtual time (default, headless): a tick moves the page clock by advance_ms without waiting. Timers and
     // animation frames run at their own times on it. Real time: advance_ms is ignored, only due timers fire.
     void set_virtual_time(bool on);

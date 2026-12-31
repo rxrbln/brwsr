@@ -2216,6 +2216,7 @@ void Browser::collect_resources(Node* root) {
             fr.first->clear_children();
             fr.first->insert_children_before(0, fbody->children.take_all());
         }
+        _js.tree_changed_by_host();
     }
 }
 

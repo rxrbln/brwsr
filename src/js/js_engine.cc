@@ -85,6 +85,19 @@ struct FrameCallback {
     JSVal    fn = JS_UNDEF;
     JSVal    als = JS_UNDEF; // rt->alsContext of the request, as timers have it
 };
+// A live HTMLCollection or NodeList. Scripts read its array directly, so the engine updates it with every change of
+// the tree. The registry does not keep the array alive.
+struct LiveList {
+    enum class Kind : uint8_t { Children, ChildNodes, Tag, Class, Name };
+    Kind        kind = Kind::Children;
+    bool        self = false; // the root itself may be in the list
+    std::string arg;
+    JSArray*    arr = nullptr;
+    std::vector<uint32_t> ids; // node ids of the elements of arr
+    std::unordered_map<std::string, uint32_t> names; // properties of arr by id and name attribute
+
+    bool named() const { return kind != Kind::ChildNodes && kind != Kind::Name; } // an HTMLCollection
+};
 using ListenerList = std::vector<std::shared_ptr<EventListener>>;
 
 struct DomBridge {
@@ -259,6 +272,7 @@ struct DomBridge {
     std::unordered_map<uint32_t, ListenerList> listeners_by_node;
     std::unordered_map<std::string, JSProto*> inline_protos; // compiled on<type> attributes by source; rt never frees a proto
     uint64_t next_listener_seq = 1;
+    std::unordered_map<uint32_t, std::vector<std::shared_ptr<LiveList>>> live_lists; // by id of the root node
     std::vector<FrameCallback> frame_callbacks; // requestAnimationFrame, for the next frame
     std::vector<FrameCallback> frame_running;   // callbacks of the frame which runs right now
     uint32_t next_frame_id = 1;
@@ -986,6 +1000,11 @@ std::unique_ptr<Node> detach_node(DomBridge* b, Node* child) {
     return nullptr;
 }
 
+// Call after the insertion, or before or after the removal, while the nodes are alive
+void live_lists_inserted(DomBridge* b, Node* parent, const std::vector<Node*>& nodes);
+void live_lists_removed(DomBridge* b, Node* parent, const std::vector<Node*>& nodes);
+void live_lists_attribute(DomBridge* b, Node* n, std::string_view name, const std::string& old_value);
+
 bool holds_template_content(const Node* n, const Node* content) {
     std::vector<const Node*> work{n};
     while (!work.empty()) {
@@ -1023,25 +1042,34 @@ bool insert_node_before(DomBridge* b, Node* parent, Node* child, Node* ref) {
         }
         std::vector<std::unique_ptr<Node>> moved;
         moved = child->children.take_all();
+        std::vector<Node*> nodes;
+        for (const auto& m : moved) nodes.push_back(m.get());
         parent->insert_children_before(pos, std::move(moved));
         mark_dom_mutated(b->doc, parent, true, true);
+        live_lists_removed(b, child, nodes);
+        live_lists_inserted(b, parent, nodes);
         return true;
     }
 
     if (ref && ref->parent != parent) return false;
     if (child == ref || (child->parent == parent && child->next_sibling == ref)) return true;
+    Node* old_parent = child->parent;
     auto owned = detach_node(b, child);
     if (!owned) return false;
 
     if (!ref) {
         parent->append_child(std::move(owned));
         mark_dom_mutated(b->doc, parent, true, true);
+        live_lists_removed(b, old_parent, {child});
+        live_lists_inserted(b, parent, {child});
         return true;
     }
 
     if (const size_t pos = parent->children.index_of(ref); pos < parent->children.size()) {
         parent->insert_child_before(std::move(owned), pos);
         mark_dom_mutated(b->doc, parent, true, true);
+        live_lists_removed(b, old_parent, {child});
+        live_lists_inserted(b, parent, {child});
         return true;
     }
 
@@ -1301,12 +1329,6 @@ std::string serialize_inner_html(const Node* n) {
     return out;
 }
 
-void find_tag_subtree(Node* n, std::string_view tag_low, std::vector<Node*>& out, bool include_self) {
-    walk_nodes(n, false, [&](Node* c) {
-        if ((include_self || c != n) && is_real_element(c) && (tag_low == "*" || c->tag == tag_low)) out.push_back(c);
-    });
-}
-
 std::string_view resolve_node_ns(const Node* n, std::string_view prefix) {
     for (const Node* cur = n; cur; cur = cur->parent) {
         if (!cur->is_element()) continue;
@@ -1351,17 +1373,6 @@ void find_tag_ns_subtree(Node* top, std::string_view ns, std::string_view local_
             }
             if (ns_ok) out.push_back(n);
         }
-    });
-}
-
-void find_class_subtree(Node* n, const std::vector<std::string_view>& classes, std::vector<Node*>& out, bool include_self) {
-    if (classes.empty()) return;
-    walk_nodes(n, false, [&](Node* c) {
-        if ((!include_self && c == n) || !is_real_element(c)) return;
-        for (auto cls : classes) {
-            if (!c->has_class(cls)) return;
-        }
-        out.push_back(c);
     });
 }
 
@@ -1537,8 +1548,10 @@ void write_attribute(DomBridge* br, Node* n, std::string_view name, const std::s
     // Assigning the same URL again starts a new load
     const bool reload = ascii_ieq(name, "src") || ascii_ieq(name, "srcdoc") || ascii_ieq(name, "srcset");
     if (changed || reload) {
+        const std::string before = (cur && !br->live_lists.empty()) ? *cur : std::string();
         if (value) n->set_attr(name, *value);
         else n->remove_attr(name);
+        if (!br->live_lists.empty()) live_lists_attribute(br, n, name, before);
         if (n->tag == "canvas" && (ascii_ieq(name, "width") || ascii_ieq(name, "height"))) resize_webgl_canvas(br, n);
         mark_attr_mutated(br->doc, n, name);
     }
@@ -1622,6 +1635,7 @@ bool detach_to_bridge(DomBridge* br, Node* n) {
     if (!owned) return false;
     br->detached_nodes[owned->id] = std::move(owned);
     mark_dom_mutated(br->doc, parent, true, true);
+    live_lists_removed(br, parent, {n});
     return true;
 }
 
@@ -2480,6 +2494,230 @@ JSVal wrap_html_collection(DomBridge* b, const std::vector<Node*>& nodes) {
     }
     rt->gcTop = gf.prev;
     return arr_val;
+}
+
+bool live_list_matches(const LiveList& l, const Node* n) {
+    if (!is_real_element(n)) return false;
+    switch (l.kind) {
+    case LiveList::Kind::Tag: return l.arg == "*" || n->tag == l.arg;
+    case LiveList::Kind::Name: return n->attr("name") == l.arg;
+    case LiveList::Kind::Class: {
+        const auto classes = split_ws(l.arg);
+        return !classes.empty() && std::all_of(classes.begin(), classes.end(), [&](auto c) { return n->has_class(c); });
+    }
+    default: return true;
+    }
+}
+
+// The nodes of the subtree of n which belong into the list, in tree order
+void live_list_collect(const LiveList& l, Node* n, std::vector<Node*>& out) {
+    if (l.kind == LiveList::Kind::ChildNodes) {
+        out.push_back(n);
+        return;
+    }
+    if (live_list_matches(l, n)) out.push_back(n);
+    if (l.kind == LiveList::Kind::Children) return;
+    for (const auto& ch : n->children) live_list_collect(l, ch.get(), out);
+}
+
+// Tree order of two nodes with a common root
+bool node_precedes(const Node* a, const Node* b) {
+    auto depth = [](const Node* n) { size_t d = 0; for (; n->parent; n = n->parent) ++d; return d; };
+    size_t da = depth(a), db = depth(b);
+    const bool a_higher = da < db;
+    for (; da > db; --da) a = a->parent;
+    for (; db > da; --db) b = b->parent;
+    if (a == b) return a_higher; // an ancestor comes first
+    while (a->parent != b->parent) a = a->parent, b = b->parent;
+    return a->parent && a->parent->children.index_of(a) < b->parent->children.index_of(b);
+}
+
+// One name property; the first element in tree order wins. arr has to be rooted.
+void live_list_add_name(DomBridge* b, LiveList& l, Node* n, const std::string& key) {
+    if (key.empty() || std::all_of(key.begin(), key.end(), [](char c) { return c >= '0' && c <= '9'; })) return;
+    JSRuntime* rt = b->rt;
+    const u32 pid = rt->internProp(key);
+    auto it = l.names.find(key);
+    if (it != l.names.end()) {
+        const Node* first = find_node(b, it->second);
+        if (it->second == n->id || (first && node_precedes(first, n))) return;
+    } else {
+        if (pid == rt->propLength) return;
+        for (JSObject* p = b->html_collection_proto; p; p = p->proto)
+            if (rt->objHasOwn(p, pid)) return;
+        if ((l.arr->flags & ARR_HAS_PROPS) && l.arr->propsObj && rt->objHasOwn(l.arr->propsObj, pid)) return;
+    }
+    l.names[key] = n->id;
+    rt->setProp(fromPtr(TAG_ARR, l.arr), pid, wrap_node(b, n));
+}
+
+void live_list_add_names(DomBridge* b, LiveList& l, Node* n) {
+    if (!l.named() || !is_real_element(n)) return;
+    for (const char* attr : {"id", "name"}) live_list_add_name(b, l, n, std::string(n->attr(attr)));
+}
+
+void live_list_drop_name(DomBridge* b, LiveList& l, uint32_t id, const std::string& key) {
+    auto it = l.names.find(key);
+    if (it == l.names.end() || it->second != id) return;
+    l.names.erase(it);
+    b->rt->delProp(fromPtr(TAG_ARR, l.arr), b->rt->internProp(key));
+    // The name may belong to another element now
+    for (uint32_t other : std::vector<uint32_t>(l.ids)) {
+        Node* n = other != id ? find_node(b, other) : nullptr;
+        if (n && (n->attr("id") == key || n->attr("name") == key)) {
+            live_list_add_name(b, l, n, key);
+            return;
+        }
+    }
+}
+
+void live_list_insert(DomBridge* b, LiveList& l, size_t pos, const std::vector<Node*>& nodes) {
+    JSRuntime* rt = b->rt;
+    const size_t old = l.ids.size(), n = nodes.size();
+    rt->arrEnsure(l.arr, static_cast<u32>(old + n));
+    std::memmove(l.arr->data + pos + n, l.arr->data + pos, (old - pos) * sizeof(JSVal));
+    std::fill_n(l.arr->data + pos, n, JS_UNDEF);
+    l.arr->len = static_cast<u32>(old + n);
+    std::vector<uint32_t> ids;
+    for (Node* x : nodes) ids.push_back(x->id);
+    l.ids.insert(l.ids.begin() + static_cast<ptrdiff_t>(pos), ids.begin(), ids.end());
+    for (size_t i = 0; i < n; ++i) {
+        JSVal v = wrap_node(b, nodes[i]);
+        l.arr->data[pos + i] = v;
+        l.arr->flags |= arrValFlags(v);
+    }
+    for (Node* x : nodes) live_list_add_names(b, l, x);
+}
+
+void live_list_erase(DomBridge* b, LiveList& l, uint32_t id, Node* n) {
+    auto it = std::find(l.ids.begin(), l.ids.end(), id);
+    if (it == l.ids.end()) return;
+    const size_t pos = static_cast<size_t>(it - l.ids.begin());
+    l.ids.erase(it);
+    std::memmove(l.arr->data + pos, l.arr->data + pos + 1, (l.ids.size() - pos) * sizeof(JSVal));
+    l.arr->len = static_cast<u32>(l.ids.size());
+    l.arr->data[l.arr->len] = JS_UNDEF;
+    if (l.named() && !l.names.empty() && is_real_element(n))
+        for (const char* attr : {"id", "name"}) live_list_drop_name(b, l, id, std::string(n->attr(attr)));
+}
+
+// Calls fn(list) for the lists of root with a rooted array. A GC in fn may drop other lists from the registry.
+template <typename Fn>
+void for_live_lists(DomBridge* b, const Node* root, Fn fn) {
+    auto it = b->live_lists.find(root->id);
+    if (it == b->live_lists.end()) return;
+    const auto lists = it->second;
+    for (const auto& l : lists) {
+        if (!l->arr || l->arr->len != l->ids.size()) continue; // changed by a script; rebuilt with the next access
+        JSVal v = fromPtr(TAG_ARR, l->arr);
+        GcFrame gf{b->rt->gcTop, &v, 1};
+        b->rt->gcTop = &gf;
+        fn(*l);
+        b->rt->gcTop = gf.prev;
+    }
+}
+
+bool is_child_list(const LiveList& l) { return l.kind == LiveList::Kind::Children || l.kind == LiveList::Kind::ChildNodes; }
+
+void live_lists_inserted(DomBridge* b, Node* parent, const std::vector<Node*>& nodes) {
+    if (b->live_lists.empty() || !parent || nodes.empty()) return;
+    for (Node* root = parent; root; root = root->parent) {
+        for_live_lists(b, root, [&](LiveList& l) {
+            if (is_child_list(l) && root != parent) return;
+            std::vector<Node*> add;
+            for (Node* n : nodes) live_list_collect(l, n, add);
+            if (add.empty()) return;
+            // Mostly the end, otherwise a binary search in tree order
+            size_t lo = 0, hi = l.ids.size();
+            for (size_t mid = hi ? hi - 1 : 0; lo < hi; mid = lo + (hi - lo) / 2) {
+                const Node* m = find_node(b, l.ids[mid]);
+                if (m && node_precedes(m, add.front())) lo = mid + 1;
+                else hi = mid;
+            }
+            live_list_insert(b, l, lo, add);
+        });
+    }
+}
+
+void live_lists_removed(DomBridge* b, Node* parent, const std::vector<Node*>& nodes) {
+    if (b->live_lists.empty() || !parent) return;
+    for (Node* root = parent; root; root = root->parent) {
+        for_live_lists(b, root, [&](LiveList& l) {
+            if (is_child_list(l) && root != parent) return;
+            std::vector<Node*> gone;
+            for (Node* n : nodes) live_list_collect(l, n, gone);
+            for (Node* n : gone) live_list_erase(b, l, n->id, n);
+        });
+    }
+}
+
+void live_lists_attribute(DomBridge* b, Node* n, std::string_view name, const std::string& old_value) {
+    const bool is_name = ascii_ieq(name, "name"), is_id = ascii_ieq(name, "id"), is_class = ascii_ieq(name, "class");
+    if (!is_name && !is_id && !is_class) return;
+    for (Node* root = n; root; root = root->parent) {
+        for_live_lists(b, root, [&](LiveList& l) {
+            if ((root == n && !l.self) || (is_child_list(l) && root != n->parent)) return;
+            const bool member = std::find(l.ids.begin(), l.ids.end(), n->id) != l.ids.end();
+            if ((is_class && l.kind == LiveList::Kind::Class) || (is_name && l.kind == LiveList::Kind::Name)) {
+                const bool match = live_list_matches(l, n);
+                if (member && !match) live_list_erase(b, l, n->id, n);
+                if (!member && match) {
+                    size_t pos = 0;
+                    while (pos < l.ids.size() && node_precedes(find_node(b, l.ids[pos]), n)) ++pos;
+                    live_list_insert(b, l, pos, {n});
+                }
+            } else if (member && l.named() && !is_class) {
+                if (n->attr("id") != old_value && n->attr("name") != old_value) live_list_drop_name(b, l, n->id, old_value);
+                live_list_add_names(b, l, n);
+            }
+        });
+    }
+}
+
+// Searches again; arr has to be rooted
+void live_list_rebuild(DomBridge* b, LiveList& l, Node* root) {
+    for (const auto& kv : l.names) b->rt->delProp(fromPtr(TAG_ARR, l.arr), b->rt->internProp(kv.first));
+    l.names.clear();
+    l.ids.clear();
+    l.arr->len = 0;
+    std::vector<Node*> nodes;
+    if (l.self) live_list_collect(l, root, nodes);
+    else for (const auto& ch : root->children) live_list_collect(l, ch.get(), nodes);
+    if (!nodes.empty()) live_list_insert(b, l, 0, nodes);
+}
+
+// The same object for the same arguments as long as a script can see it
+JSVal live_list(DomBridge* b, Node* root, LiveList::Kind kind, std::string arg = {}, bool self = false) {
+    std::shared_ptr<LiveList> l;
+    if (auto it = b->live_lists.find(root->id); it != b->live_lists.end())
+        for (const auto& c : it->second)
+            if (c->arr && c->kind == kind && c->self == self && c->arg == arg) l = c;
+    auto in_sync = [&] {
+        if (l->arr->len != l->ids.size()) return false;
+        return kind != LiveList::Kind::ChildNodes || l->ids.size() == root->children.size();
+    };
+    if (l && in_sync()) return fromPtr(TAG_ARR, l->arr);
+    JSRuntime* rt = b->rt;
+    const bool fresh = !l;
+    if (fresh) {
+        l = std::make_shared<LiveList>();
+        l->kind = kind;
+        l->self = self;
+        l->arg = std::move(arg);
+        l->arr = rt->newArray(0);
+        if (JSObject* proto = l->named() ? b->html_collection_proto : b->node_list_proto) {
+            l->arr->flags |= ARR_CUSTOM_PROTO;
+            ArraySlabPool::markDirty(l->arr);
+            rt->exoticProtos[l->arr] = fromPtr(TAG_OBJ, proto);
+        }
+    }
+    JSVal v = fromPtr(TAG_ARR, l->arr);
+    GcFrame gf{rt->gcTop, &v, 1};
+    rt->gcTop = &gf;
+    live_list_rebuild(b, *l, root);
+    if (fresh) b->live_lists[root->id].push_back(l);
+    rt->gcTop = gf.prev;
+    return v;
 }
 
 JSVal wrap_node(DomBridge* b, Node* n) {
@@ -10940,17 +11178,6 @@ R"JS(
       images: { get() { return this.getElementsByTagName('img'); }, enumerable: true, configurable: true },
       forms: { get() { return this.getElementsByTagName('form'); }, enumerable: true, configurable: true }
     });
-    Object.defineProperty(doc, 'firstChild', { get() { return doc.documentElement || null; }, configurable: true });
-    Object.defineProperty(doc, 'lastChild', { get() { return doc.documentElement || null; }, configurable: true });
-    Object.defineProperty(doc, 'childNodes', { get() { return doc.documentElement ? [doc.documentElement] : []; }, configurable: true });
-    Object.defineProperty(doc, 'children', {
-      get() {
-        const col = new HTMLCollection();
-        if (doc.documentElement) col.push(doc.documentElement);
-        return _populateCollectionNames(col);
-      },
-      configurable: true
-    });
     const _collectStyleSheets = () => {
       const out = [];
       const nodes = doc.querySelectorAll('style, link');
@@ -11516,7 +11743,7 @@ R"JS(
     Document.prototype.createNodeIterator = function(root, whatToShow, filter) {
       return new NodeIterator(root, whatToShow, filter);
     };
-    Document.prototype.getElementsByName = function(name) { return this.querySelectorAll('[name="' + String(name).replace(/"/g, '\\"') + '"]'); };
+    Document.prototype.getElementsByName = function(name) { return _H.__brwsr_elements_by_name(this, String(name)); };
     Document.prototype.execCommand = doc.execCommand;
 
     // HTML §8.1.7.2 GlobalEventHandlers & WindowEventHandlers IDL attributes
@@ -16366,9 +16593,11 @@ void replace_children_with_text(DomBridge* br, Node* n, const std::string& text)
     const uint32_t host_sr_id = n->shadow_root ? n->shadow_root->id : 0;
     const bool had_slot = enc_sr && subtree_has_slot(n);
     std::vector<Node*> old_ce;
+    live_lists_removed(br, n, child_ptrs(n));
     detach_and_collect_ce_children(br, n, old_ce);
     untrack_children(br, n);
     n->set_text_content(text);
+    live_lists_inserted(br, n, child_ptrs(n));
     mark_dom_mutated(br->doc, n, true, true);
     rec.added(child_ptrs(n));
     rec.queue();
@@ -16623,9 +16852,11 @@ void install_native_dom_prototypes(DomBridge* b, JSObject* node_proto, JSObject*
             const bool had_slot = enc_sr && subtree_has_slot(n);
             const bool was_connected = !is_template && is_connected_node(target_doc->root.get(), n);
             std::vector<Node*> old_ce;
+            live_lists_removed(br, n, child_ptrs(n));
             if (was_connected) detach_and_collect_ce_children(br, n, old_ce);
             untrack_children(br, n);
             parse_html_fragment(*target_doc, n, html);
+            live_lists_inserted(br, n, child_ptrs(n));
             const bool slot_after = enc_sr_id != 0 && (had_slot || subtree_has_slot(n));
             std::vector<uint32_t> new_ce_ids;
             if (!is_template && br->has_custom_elements) {
@@ -16654,6 +16885,7 @@ void install_native_dom_prototypes(DomBridge* b, JSObject* node_proto, JSObject*
                 if (!n->template_content) {
                     Document* target_doc = n->owner_doc ? static_cast<Document*>(n->owner_doc) : br->doc;
                     n->template_content = target_doc->create_element("#document-fragment");
+                    live_lists_removed(br, n, child_ptrs(n));
                     for (auto& ch : n->children) {
                         n->template_content->append_child(std::move(ch));
                     }
@@ -16717,6 +16949,7 @@ void install_native_dom_prototypes(DomBridge* b, JSObject* node_proto, JSObject*
             const std::vector<Node*> added = child_ptrs(tmp.get());
             parent->insert_children_before(pos, tmp->children.take_all());
             detach_to_bridge(br, n);
+            live_lists_inserted(br, parent, added);
             rec.added(added);
             rec.queue();
             if (old_has_ce) {
@@ -16984,28 +17217,18 @@ void install_native_dom_prototypes(DomBridge* b, JSObject* node_proto, JSObject*
             return wrap_node(br, n->parent);
         }, nullptr);
 
-    def_acc(el_proto, "children",
-        [](JSRuntime* r, JSVal th, const JSVal*, u32) -> JSVal {
-            Node* n = unwrap_node(r, th);
-            auto* br = get_bridge(r);
-            std::vector<Node*> chs;
-            if (n) {
-                for (const auto& c : n->children)
-                    if (is_real_element(c.get())) chs.push_back(c.get());
-            }
-            return wrap_html_collection(br, chs);
-        }, nullptr);
+    for (JSObject* obj : {el_proto, b->doc_obj}) {
+        def_acc(obj, "children",
+            [](JSRuntime* r, JSVal th, const JSVal*, u32) -> JSVal {
+                Node* n = unwrap_node(r, th);
+                return n ? live_list(get_bridge(r), n, LiveList::Kind::Children) : wrap_html_collection(get_bridge(r), {});
+            }, nullptr);
+    }
 
     def_acc(node_proto, "childNodes",
         [](JSRuntime* r, JSVal th, const JSVal*, u32) -> JSVal {
             Node* n = unwrap_node(r, th);
-            auto* br = get_bridge(r);
-            std::vector<Node*> chs;
-            if (n) {
-                chs.reserve(n->children.size());
-                for (const auto& c : n->children) chs.push_back(c.get());
-            }
-            return wrap_node_list(br, chs);
+            return n ? live_list(get_bridge(r), n, LiveList::Kind::ChildNodes) : wrap_node_list(get_bridge(r), {});
         }, nullptr);
 
     def_acc(el_proto, "childElementCount",
@@ -17495,9 +17718,7 @@ void install_native_dom_prototypes(DomBridge* b, JSObject* node_proto, JSObject*
         auto* br = get_bridge(r);
         Node* n = unwrap_node(r, th);
         if (!br || !n || argc == 0) return wrap_html_collection(br, {});
-        std::vector<Node*> out;
-        find_tag_subtree(n, ascii_lower(r->toString(a[0])), out, false);
-        return wrap_html_collection(br, out);
+        return live_list(br, n, LiveList::Kind::Tag, ascii_lower(r->toString(a[0])));
     }, "getElementsByTagName"));
 
     rt->setObjProp(el_proto, rt->internProp("getElementsByTagNameNS"), make_native_fn(rt, [](JSRuntime* r, JSVal th, const JSVal* a, u32 argc) -> JSVal {
@@ -17515,11 +17736,7 @@ void install_native_dom_prototypes(DomBridge* b, JSObject* node_proto, JSObject*
         auto* br = get_bridge(r);
         Node* n = unwrap_node(r, th);
         if (!br || !n || argc == 0) return wrap_html_collection(br, {});
-        std::string q = r->toString(a[0]);
-        auto classes = split_ws(q);
-        std::vector<Node*> out;
-        find_class_subtree(n, classes, out, false);
-        return wrap_html_collection(br, out);
+        return live_list(br, n, LiveList::Kind::Class, r->toString(a[0]));
     }, "getElementsByClassName"));
 
     rt->setObjProp(node_proto, rt->internProp("addEventListener"), make_native_fn(rt, [](JSRuntime* r, JSVal th, const JSVal* a, u32 argc) -> JSVal {
@@ -17632,16 +17849,12 @@ static JSVal get_or_create_iframe_doc_obj(DomBridge* br, JSRuntime* r, Node* n) 
     def_get("childNodes", [](JSRuntime* rr, JSVal th, const JSVal*, u32) -> JSVal {
         auto* b2 = get_bridge(rr);
         Node* rn = unwrap_node(rr, th);
-        std::vector<Node*> out;
-        if (rn) for (const auto& ch : rn->children) out.push_back(ch.get());
-        return b2 ? wrap_node_list(b2, out) : fromPtr(TAG_ARR, rr->newArray(0));
+        return b2 && rn ? live_list(b2, rn, LiveList::Kind::ChildNodes) : fromPtr(TAG_ARR, rr->newArray(0));
     });
     def_get("children", [](JSRuntime* rr, JSVal th, const JSVal*, u32) -> JSVal {
         auto* b2 = get_bridge(rr);
         Node* rn = unwrap_node(rr, th);
-        std::vector<Node*> out;
-        if (rn) for (const auto& ch : rn->children) if (ch->is_element()) out.push_back(ch.get());
-        return b2 ? wrap_html_collection(b2, out) : fromPtr(TAG_ARR, rr->newArray(0));
+        return b2 && rn ? live_list(b2, rn, LiveList::Kind::Children) : fromPtr(TAG_ARR, rr->newArray(0));
     });
 
     r->setObjProp(dobj, r->internProp("title"), fromPtr(TAG_STR, r->newString(sdoc->title)));
@@ -17658,33 +17871,19 @@ static JSVal get_or_create_iframe_doc_obj(DomBridge* br, JSRuntime* r, Node* n) 
         auto* b2 = get_bridge(rr);
         Node* root = unwrap_node(rr, th);
         if (!b2 || !root || ac < 1) return wrap_html_collection(b2, {});
-        std::string tag = ascii_lower(rr->toString(aa[0]));
-        std::vector<Node*> out;
-        walk_nodes(root, false, [&](Node* cur) {
-            if (cur->is_element() && (tag == "*" || cur->tag == tag)) out.push_back(cur);
-        });
-        return wrap_html_collection(b2, out);
+        return live_list(b2, root, LiveList::Kind::Tag, ascii_lower(rr->toString(aa[0])), true);
     }, "getElementsByTagName"));
     r->setObjProp(dobj, r->internProp("getElementsByClassName"), make_native_fn(r, [](JSRuntime* rr, JSVal th, const JSVal* aa, u32 ac) -> JSVal {
         auto* b2 = get_bridge(rr);
         Node* root = unwrap_node(rr, th);
         if (!b2 || !root || ac < 1) return wrap_html_collection(b2, {});
-        std::string q = rr->toString(aa[0]);
-        auto classes = split_ws(q);
-        std::vector<Node*> out;
-        find_class_subtree(root, classes, out, false);
-        return wrap_html_collection(b2, out);
+        return live_list(b2, root, LiveList::Kind::Class, rr->toString(aa[0]), true);
     }, "getElementsByClassName"));
     r->setObjProp(dobj, r->internProp("getElementsByName"), make_native_fn(r, [](JSRuntime* rr, JSVal th, const JSVal* aa, u32 ac) -> JSVal {
         auto* b2 = get_bridge(rr);
         Node* root = unwrap_node(rr, th);
         if (!b2 || !root || ac < 1) return wrap_node_list(b2, {});
-        std::string nm = rr->toString(aa[0]);
-        std::vector<Node*> out;
-        walk_nodes(root, false, [&](Node* cur) {
-            if (cur->is_element() && cur->attr("name") == nm) out.push_back(cur);
-        });
-        return wrap_node_list(b2, out);
+        return live_list(b2, root, LiveList::Kind::Name, rr->toString(aa[0]), true);
     }, "getElementsByName"));
     r->setObjProp(dobj, r->internProp("querySelector"), make_native_fn(r, [](JSRuntime* rr, JSVal th, const JSVal* aa, u32 ac) -> JSVal {
         auto* b2 = get_bridge(rr);
@@ -17791,7 +17990,9 @@ static JSVal get_or_create_iframe_doc_obj(DomBridge* br, JSRuntime* r, Node* n) 
             for (const auto& ch : root->children) {
                 if (ch->is_element() && ch->tag == "html") {
                     for (const auto& hch : ch->children) {
-                        if (hch->is_element() && hch->tag == "body") hch->clear_children();
+                        if (!hch->is_element() || hch->tag != "body") continue;
+                        live_lists_removed(get_bridge(rr), hch.get(), child_ptrs(hch.get()));
+                        hch->clear_children();
                     }
                 }
             }
@@ -18220,8 +18421,8 @@ void init_dom_bindings(DomBridge* b) {
 
     rt->setObjProp(b->doc_obj, rt->internProp("getElementsByTagName"), make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
         auto* br = get_bridge(r);
-        if (!br || !br->doc || argc == 0) return wrap_html_collection(br, {});
-        return wrap_html_collection(br, br->doc->get_elements_by_tag(r->toString(a[0])));
+        if (!br || !br->doc || !br->doc->root || argc == 0) return wrap_html_collection(br, {});
+        return live_list(br, br->doc->root.get(), LiveList::Kind::Tag, ascii_lower(r->toString(a[0])), true);
     }, "getElementsByTagName"));
 
     rt->setObjProp(b->doc_obj, rt->internProp("getElementsByTagNameNS"), make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
@@ -18237,11 +18438,7 @@ void init_dom_bindings(DomBridge* b) {
     rt->setObjProp(b->doc_obj, rt->internProp("getElementsByClassName"), make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
         auto* br = get_bridge(r);
         if (!br || !br->doc || !br->doc->root || argc == 0) return wrap_html_collection(br, {});
-        std::string q = r->toString(a[0]);
-        auto classes = split_ws(q);
-        std::vector<Node*> out;
-        find_class_subtree(br->doc->root.get(), classes, out, false);
-        return wrap_html_collection(br, out);
+        return live_list(br, br->doc->root.get(), LiveList::Kind::Class, r->toString(a[0]), true);
     }, "getElementsByClassName"));
 
     rt->setObjProp(b->doc_obj, rt->internProp("createElement"), make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
@@ -20115,6 +20312,12 @@ void init_dom_bindings(DomBridge* b) {
         return prev;
     }, "__brwsr_set_document"));
 
+    set_hook(b, rt, "__brwsr_elements_by_name", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        auto* br = get_bridge(r);
+        Node* root = (br && argc > 1) ? unwrap_node(r, a[0]) : nullptr;
+        if (!root && br && br->doc) root = br->doc->root.get();
+        return root ? live_list(br, root, LiveList::Kind::Name, r->toString(a[1]), true) : wrap_node_list(br, {});
+    }, "__brwsr_elements_by_name"));
     set_hook(b, rt, "__brwsr_inline_handler", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
         auto* br = get_bridge(r);
         Node* n = (br && argc > 2) ? unwrap_node(r, a[0]) : nullptr;
@@ -20455,8 +20658,10 @@ void init_dom_bindings(DomBridge* b) {
         auto parsed = parse_html(html);
         if (!parsed || !parsed->root) return JS_UNDEF;
 
+        live_lists_removed(br, sdoc->root.get(), child_ptrs(sdoc->root.get()));
         sdoc->root->clear_children();
         sdoc->root->insert_children_before(0, parsed->root->children.take_all());
+        live_lists_inserted(br, sdoc->root.get(), child_ptrs(sdoc->root.get()));
         sdoc->title = parsed->title;
         sdoc->mark_dirty();
         br->doc->mark_dirty();
@@ -22056,6 +22261,15 @@ void sweep_dom_bridge_weak_refs(JSRuntime* rt, void* userdata) {
         if ((it->first->flags & GC_PIN) || ObjSlabPool::isMarkedBit(it->first)) ++it;
         else it = b->bound_objects.erase(it);
     }
+    for (auto it = b->live_lists.begin(); it != b->live_lists.end();) {
+        auto& v = it->second;
+        v.erase(std::remove_if(v.begin(), v.end(), [&](const std::shared_ptr<LiveList>& l) {
+            if (rt->isValMarked(fromPtr(TAG_ARR, l->arr))) return false;
+            l->arr = nullptr;
+            return true;
+        }), v.end());
+        it = v.empty() ? b->live_lists.erase(it) : std::next(it);
+    }
     std::vector<uint32_t> dead_detached_roots;
     std::vector<uint32_t> swept_non_root_nids;
     for (auto it = b->node_wrappers.begin(); it != b->node_wrappers.end(); ) {
@@ -23415,6 +23629,16 @@ void run_frame_callbacks(JSRuntime& rt, DomBridge& br) {
 
 } // namespace
 
+void JsEngine::tree_changed_by_host() {
+    auto state = _impl->active;
+    if (!state || !state->rt || state->bridge.detached) return;
+    DomBridge& br = state->bridge;
+    std::vector<uint32_t> roots;
+    for (const auto& kv : br.live_lists) roots.push_back(kv.first);
+    for (uint32_t id : roots)
+        if (Node* root = find_node(&br, id)) for_live_lists(&br, root, [&](LiveList& l) { live_list_rebuild(&br, l, root); });
+}
+
 bool JsEngine::has_pending_work() const {
     auto state = _impl->active;
     if (!state || !state->rt || state->bridge.detached) return false;
@@ -23666,6 +23890,7 @@ bool JsEngine::dispatch_touch_event(Node*, std::string_view, float, float, int64
 bool JsEngine::dispatch_window_event(std::string_view) { return false; }
 void JsEngine::tick_timers(double, int64_t, bool) {}
 void JsEngine::set_virtual_time(bool) {}
+void JsEngine::tree_changed_by_host() {}
 void JsEngine::run_animation_frame() {}
 double JsEngine::next_wakeup_ms() const { return -1.0; }
 bool JsEngine::has_pending_work() const { return false; }
