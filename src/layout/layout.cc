@@ -4193,8 +4193,8 @@ struct LayoutCtx {
     }
 
     // An anonymous box: inherited properties only
-    static ComputedStyle anonymous_style(const ComputedStyle& parent, Display d) {
-        ComputedStyle s = parent;
+    static void anonymous_style(ComputedStyle& s, const ComputedStyle& parent, Display d) {
+        s = parent;
         s.display = d;
         s.background = Color::clear();
         s.background_image.clear();
@@ -4220,13 +4220,12 @@ struct LayoutCtx {
         s.width = s.height = s.min_width = s.min_height = s.max_width = s.max_height = Length::auto_len();
         s.before_style.reset();
         s.after_style.reset();
-        return s;
     }
 
     std::unique_ptr<LayoutBox> layout_anonymous_cell(const LayoutBox& table, const TableCell& c, float cw) {
         auto cell = std::make_unique<LayoutBox>();
         cell->node = table.node;
-        cell->style = anonymous_style(table.style, Display::TableCell);
+        anonymous_style(cell->style, table.style, Display::TableCell);
         cell->border_box = cell->content_box = {0.0f, 0.0f, cw, 0.0f};
         float cy = 0.0f, fbot = 0.0f;
         std::vector<InlineNode> batch;
@@ -4414,7 +4413,7 @@ struct LayoutCtx {
         const TableGrid g = build_table(parts);
         auto box = std::make_unique<LayoutBox>();
         box->node = parent.node;
-        box->style = anonymous_style(parent.style, Display::Table);
+        anonymous_style(box->style, parent.style, Display::Table);
         box->dom_order = parts.empty() ? parent.dom_order : order_of(parts[0]);
         const TableColumns t = measure_table(g, box->style, avail);
         const float w = std::max(t.min_sum, std::min(t.max_sum, avail));
@@ -4428,6 +4427,50 @@ struct LayoutCtx {
         std::vector<const Node*> children;
         collect_flow_children(table, children);
         return build_table(children);
+    }
+
+    // Not inlined: layout_element_impl() is on the stack once for each level of the page
+    __attribute__((noinline)) static float align_shift(BlockAlign align, float free_w) {
+        if (free_w <= 0.0f || align == BlockAlign::None) return 0.0f;
+        return align == BlockAlign::Center ? free_w * 0.5f : free_w;
+    }
+    __attribute__((noinline)) float within_min_max_h(const ComputedStyle& st, float h, float containing_h, float pb) const {
+        const float ch = std::max(0.0f, containing_h);
+        if (has_definite_h(st.max_height, containing_h)) h = std::min(h, std::max(0.0f, len(st.max_height, ch, st.font_size) - pb));
+        if (has_definite_h(st.min_height, containing_h)) h = std::max(h, len(st.min_height, ch, st.font_size) - pb);
+        return h;
+    }
+    __attribute__((noinline)) bool has_block_in_flow(const LayoutBox& b) const {
+        return std::any_of(b.children.begin(), b.children.end(), [this](const auto& c) { return !c->inline_fragment && !is_out_of_flow(c->style); });
+    }
+    __attribute__((noinline)) static void push_generated(std::vector<InlineNode>& batch, const Node* node, const std::shared_ptr<ComputedStyle>& pst) {
+        batch.push_back({node, pst.get()});
+    }
+    // A control has its content in the middle of its height
+    __attribute__((noinline)) void center_content(LayoutBox& box, float natural_h, std::vector<DeferredOof>& deferred) const {
+        const float dy = (box.content_box.h - natural_h) * 0.5f;
+        shift_content(box, dy);
+        for (auto& oof : deferred) oof.static_dy += dy;
+    }
+    __attribute__((noinline)) float table_min_width(const Node* table, const ComputedStyle& st, float avail) {
+        return measure_table(build_table(table), st, avail).min_sum;
+    }
+    __attribute__((noinline)) void layout_table_of(LayoutBox& box, const Node* table, float x, float y, float w, float h) {
+        layout_table(box, build_table(table), x, y, w, h);
+    }
+    // The parts of a table from children[i] on, up to the last one; returns the y below them
+    __attribute__((noinline)) float layout_loose_table_parts(LayoutBox& box, const std::vector<const Node*>& children, size_t& i, float x, float y, float w) {
+        std::vector<const Node*> parts;
+        for (; i < children.size(); ++i) {
+            const Node* n = children[i];
+            if (n->is_text() ? !trim_view(n->text).empty() : !is_table_part(style_of(n).display) && style_of(n).display != Display::None) break;
+            parts.push_back(n);
+        }
+        --i;
+        auto tb = layout_anonymous_table(box, parts, x, y, w);
+        const float bottom = tb->border_box.y + tb->border_box.h;
+        box.children.push_back(std::move(tb));
+        return bottom;
     }
 
     // CSS 2.1 §10.1 & §10.6.4: resolve deferred out-of-flow boxes against their true finalized
@@ -4742,7 +4785,7 @@ struct LayoutCtx {
                 border_w = std::max(border_w, mw);
             }
             if (st.display == Display::Table && !(st.table_layout_fixed && !st.width.is_auto()))
-                border_w = std::max(border_w, measure_table(build_table(node), st, std::max(0.0f, border_w - horiz_pb)).min_sum + horiz_pb);
+                border_w = std::max(border_w, table_min_width(node, st, std::max(0.0f, border_w - horiz_pb)) + horiz_pb);
         }
 
         float bx = x + box->mar_l;
@@ -4751,9 +4794,7 @@ struct LayoutCtx {
         } else if (!has_forced_w && !shrink_to_fit && st.margin.left.is_auto() && border_w < containing_w) {
             bx = x + (containing_w - border_w - box->mar_r);
         } else if (const Node* p = node->parent; p && p->is_element() && !has_forced_w && !shrink_to_fit && !st.margin.right.is_auto()) {
-            const float free_w = containing_w - border_w - box->mar_l - box->mar_r;
-            const BlockAlign al = style_of(p).block_align;
-            if (free_w > 0.0f && al != BlockAlign::None) bx += al == BlockAlign::Center ? free_w * 0.5f : free_w;
+            bx += align_shift(style_of(p).block_align, containing_w - border_w - box->mar_l - box->mar_r);
         }
         float by = y + box->mar_t;
 
@@ -4770,10 +4811,7 @@ struct LayoutCtx {
         } else if (has_definite_h(st.height, containing_h)) {
             float dh = len(st.height, std::max(0.0f, containing_h), st.font_size);
             child_ch = (st.box_sizing == BoxSizing::BorderBox) ? std::max(0.0f, dh - vert_pb) : dh;
-            const float pb = st.box_sizing == BoxSizing::BorderBox ? vert_pb : 0.0f;
-            const float ch = std::max(0.0f, containing_h);
-            if (has_definite_h(st.max_height, containing_h)) child_ch = std::min(child_ch, std::max(0.0f, len(st.max_height, ch, st.font_size) - pb));
-            if (has_definite_h(st.min_height, containing_h)) child_ch = std::max(child_ch, len(st.min_height, ch, st.font_size) - pb);
+            child_ch = within_min_max_h(st, child_ch, containing_h, st.box_sizing == BoxSizing::BorderBox ? vert_pb : 0.0f);
         } else if (node->tag == "html") {
             child_ch = vh;
         }
@@ -4978,7 +5016,7 @@ struct LayoutCtx {
         } else if (st.display == Display::Grid || st.display == Display::InlineGrid) {
             layout_grid(*box, content_x, content_y, content_w, child_ch, deferred_out_of_flow, subgrid);
         } else if (st.display == Display::Table) {
-            layout_table(*box, build_table(node), content_x, content_y, content_w, child_ch);
+            layout_table_of(*box, node, content_x, content_y, content_w, child_ch);
         } else if (st.writing_mode == WritingMode::HorizontalTb && content_w > 0.0f &&
                    (st.column_count > 0 || !st.column_width.is_auto()) &&
                    (st.display == Display::Block || st.display == Display::InlineBlock ||
@@ -5472,25 +5510,16 @@ struct LayoutCtx {
             }();
             }
 
-            if (is_inline_content(st.before_style)) inline_batch.push_back({node, st.before_style.get()});
+            if (is_inline_content(st.before_style)) push_generated(inline_batch, node, st.before_style);
             for (size_t ci = 0; ci < raw_children.size(); ++ci) {
                 const Node* ch = raw_children[ci];
                 if (ch->is_element()) {
                     const auto& cst = style_of(ch);
                     if (cst.display == Display::None) continue;
                     if (is_table_part(cst.display) && !is_out_of_flow(cst) && cst.float_mode == FloatMode::None) {
-                        std::vector<const Node*> parts;
-                        for (; ci < raw_children.size(); ++ci) {
-                            const Node* n = raw_children[ci];
-                            if (n->is_text() ? !trim_view(n->text).empty() : !is_table_part(style_of(n).display) && style_of(n).display != Display::None) break;
-                            parts.push_back(n);
-                        }
-                        --ci;
                         flush_inlines();
                         flush_prev_mar();
-                        auto tb = layout_anonymous_table(*box, parts, content_x, cur_y, content_w);
-                        cur_y = tb->border_box.y + tb->border_box.h;
-                        box->children.push_back(std::move(tb));
+                        cur_y = layout_loose_table_parts(*box, raw_children, ci, content_x, cur_y, content_w);
                         continue;
                     }
                     if (is_out_of_flow(cst)) {
@@ -5556,8 +5585,7 @@ struct LayoutCtx {
                                                     cbox->pad_t == 0.0f && cbox->pad_b == 0.0f &&
                                                     cbox->style.border_top == 0.0f && cbox->style.border_bottom == 0.0f &&
                                                     !has_definite_h(cst.height, child_ch) && !has_definite_h(cst.min_height, child_ch) &&
-                                                    cbox->inline_runs.empty() &&
-                                                    std::all_of(cbox->children.begin(), cbox->children.end(), [&](const auto& c) { return c->inline_fragment || is_out_of_flow(c->style); }));
+                                                    cbox->inline_runs.empty() && !has_block_in_flow(*cbox));
                             if (self_collapsing) {
                                 prev_pos_mar = std::max(coll_pos, std::max(0.0f, cbox->mar_b));
                                 prev_neg_mar = std::min(coll_neg, std::min(0.0f, cbox->mar_b));
@@ -5581,7 +5609,7 @@ struct LayoutCtx {
                 }
                 inline_batch.push_back(ch);
             }
-            if (is_inline_content(st.after_style)) inline_batch.push_back({node, st.after_style.get()});
+            if (is_inline_content(st.after_style)) push_generated(inline_batch, node, st.after_style);
             flush_inlines();
 
             if (st.after_style && !is_out_of_flow(*st.after_style) && is_block_level(st.after_style->display)) {
@@ -5642,9 +5670,7 @@ struct LayoutCtx {
 
         box->border_box.h = box->content_box.h + vert_pb;
         if (is_control(node) && !is_flex_or_grid(st.display) && box->content_box.h != natural_h) {
-            const float dy = (box->content_box.h - natural_h) * 0.5f;
-            shift_content(*box, dy);
-            for (auto& oof : deferred_out_of_flow) oof.static_dy += dy;
+            center_content(*box, natural_h, deferred_out_of_flow);
         }
 
         // Enqueue direct out-of-flow children and ::before/::after pseudo-elements into their
