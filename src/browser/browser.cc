@@ -280,6 +280,10 @@ std::string extract_disposition_filename(std::string_view disp) {
     return sanitize_filename(rest);
 }
 
+bool has_animation(const ComputedStyle& st) {
+    return !st.animation_name.empty() && st.animation_duration > 0.0f;
+}
+
 bool color_eq(Color a, Color b) {
     return a.r == b.r && a.g == b.g && a.b == b.b && a.a == b.a;
 }
@@ -4195,75 +4199,77 @@ void Browser::recompute_styles() {
             _doc->dirty_layout = true;
         }
     }
-    // Fast path: subtree-only restyle (e.g. range slider drag / single-node inline style mutation)
-    if (!_doc->dirty_style && _doc->has_subtree_dirty_style && !_styles.empty()) {
-        const bool need_layout = _doc->dirty_layout;
-        std::vector<Node*> dirty_roots;
-        update_styles(*_doc, _author_sheets, media_env(), _styles, &_style_rule_cache, &dirty_roots);
-        if (!need_layout && _layout) {
-            // Paint-only inline style change: sync ONLY the dirty LayoutBox subtrees in-place!
-            std::function<void(LayoutBox*)> sync_box = [&](LayoutBox* b) {
-                if (!b) return;
-                if (b->node) {
-                    if (auto sit = _styles.find(b->node); sit != _styles.end()) {
-                        b->style = sit->second;
-                        for (auto& run : b->inline_runs) {
-                            if (run.node == b->node || (run.node && run.node->parent == b->node)) {
-                                run.color = b->style.color;
-                            }
+    // Subtree-only restyle (e.g. range slider drag / single-node mutation) or the whole document
+    const bool subtrees = !_doc->dirty_style && _doc->has_subtree_dirty_style && !_styles.empty();
+    bool need_layout = !subtrees || _doc->dirty_layout || !_layout;
+    std::vector<Node*> dirty_roots;
+    auto sync_boxes = [&] {
+        // Paint-only inline style change: sync ONLY the dirty LayoutBox subtrees in-place!
+        std::function<void(LayoutBox*)> sync_box = [&](LayoutBox* b) {
+            if (!b) return;
+            if (b->node) {
+                if (auto sit = _styles.find(b->node); sit != _styles.end()) {
+                    b->style = sit->second;
+                    for (auto& run : b->inline_runs) {
+                        if (run.node == b->node || (run.node && run.node->parent == b->node)) {
+                            run.color = b->style.color;
                         }
                     }
                 }
-                for (auto& ch : b->children) sync_box(ch.get());
-            };
-            for (Node* root : dirty_roots) {
-                if (LayoutBox* lb = const_cast<LayoutBox*>(_layout->find_box(root))) {
-                    sync_box(lb);
-                }
             }
-        } else {
-            _doc->dirty_layout = true;
+            for (auto& ch : b->children) sync_box(ch.get());
+        };
+        for (Node* root : dirty_roots) {
+            if (LayoutBox* lb = const_cast<LayoutBox*>(_layout->find_box(root))) {
+                sync_box(lb);
+            }
         }
-        _doc->dirty_paint = true;
-        return;
-    }
+    };
 
-    // Compact TransitionSnap: extract only nodes with active transition_duration > 0
-    // instead of keeping a 2x full StyleMap copy (~68 MB) alive during compute_styles()!
+    // Compact TransitionSnap: only what transitions interpolate, instead of keeping
+    // a 2x full StyleMap copy (~68 MB) alive during compute_styles()!
     struct TransitionSnap {
         float opacity = 1.0f;
         Color background;
         Color color;
         float tx = 0.0f, ty = 0.0f, sx = 1.0f, sy = 1.0f, rot = 0.0f;
+        bool shown = true;
     };
     std::unordered_map<const Node*, TransitionSnap> prev_snaps;
-    for (const auto& kv : _styles) {
-        const ComputedStyle& ps = kv.second;
-        if (ps.transition_duration > 0.0f && ps.transition_property != "none") {
-            TransitionSnap ts;
-            ts.opacity = ps.opacity;
-            ts.background = ps.background;
-            ts.color = ps.color;
-            extract_transform_values(ps, ts.tx, ts.ty, ts.sx, ts.sy, ts.rot);
-            prev_snaps.emplace(kv.first, ts);
-        }
+    const StyleObserver snap = [&prev_snaps](const Node* n, const ComputedStyle& ps) {
+        TransitionSnap ts;
+        ts.shown = ps.display != Display::None;
+        ts.opacity = ps.opacity;
+        ts.background = ps.background;
+        ts.color = ps.color;
+        extract_transform_values(ps, ts.tx, ts.ty, ts.sx, ts.sy, ts.rot);
+        prev_snaps.emplace(n, ts);
+    };
+    if (subtrees) {
+        update_styles(*_doc, _author_sheets, media_env(), _styles, &_style_rule_cache, &dirty_roots, snap);
+    } else {
+        // Often a stylesheet arrived: that must not fade in what had no transition before
+        for (const auto& [n, ps] : _styles)
+            if (ps.transition_duration > 0.0f && ps.transition_property != "none") snap(n, ps);
+        _styles.clear();
+        _styles = compute_styles(*_doc, _author_sheets, media_env(), &_style_rule_cache);
+        dirty_roots.push_back(_doc->root.get());
     }
-    _styles.clear();
-    _styles = compute_styles(*_doc, _author_sheets, media_env(), &_style_rule_cache);
 
     // CSS Transitions Runtime: compare previous TransitionSnap vs newly computed style
     // when transition_duration > 0 and smoothly interpolate opacity/background/color/transform.
     if (!prev_snaps.empty()) {
-        for (auto& kv : _styles) {
-            const Node* node = kv.first;
-            ComputedStyle& new_st = kv.second;
-            if (new_st.transition_duration <= 0.0f || new_st.transition_property == "none") {
+        for (const auto& [node, prev_st] : prev_snaps) {
+            auto nit = _styles.find(node);
+            if (nit == _styles.end()) {
                 _active_transitions.erase(node);
                 continue;
             }
-            auto oit = prev_snaps.find(node);
-            if (oit == prev_snaps.end()) continue;
-            const TransitionSnap& prev_st = oit->second;
+            ComputedStyle& new_st = nit->second;
+            if (!prev_st.shown || new_st.transition_duration <= 0.0f || new_st.transition_property == "none") {
+                _active_transitions.erase(node);
+                continue;
+            }
 
             const std::string& tp = new_st.transition_property;
             const bool allow_all = tp.empty() || tp == "all";
@@ -4352,21 +4358,30 @@ void Browser::recompute_styles() {
                     new_st.scale_x = psx;
                     new_st.scale_y = psy;
                     new_st.rotate_deg = prot;
+                    need_layout = true;
                 }
                 _active_transitions[node] = tr;
+            } else {
+                _active_transitions.erase(node); // went back to the current value
             }
         }
     }
 
-    _animated_nodes.clear();
-    for (const auto& kv : _styles) {
-        if (!kv.second.animation_name.empty() && kv.second.animation_duration > 0.0f) {
-            _animated_nodes.push_back(kv.first);
-        }
+    // Nodes outside of the restyled subtrees stay as they are
+    std::unordered_set<const Node*> animated;
+    for (const Node* n : _animated_nodes)
+        if (auto it = _styles.find(n); it != _styles.end() && has_animation(it->second)) animated.insert(n);
+    for (Node* root : dirty_roots) {
+        walk_nodes(root, true, [&](const Node* n) {
+            if (auto it = _styles.find(n); it != _styles.end() && has_animation(it->second)) animated.insert(n);
+        });
     }
+    _animated_nodes.assign(animated.begin(), animated.end());
     _has_active_animations = !_animated_nodes.empty();
     _doc->dirty_style = false;
-    _doc->dirty_layout = true;
+    if (need_layout) _doc->dirty_layout = true;
+    else sync_boxes();
+    _doc->dirty_paint = true;
 }
 
 bool Browser::tick_css_transitions(float dt_sec) {

@@ -1265,6 +1265,62 @@ void test_list_styles() {
     CHECK(marker() == "vii. ");
 }
 
+// Every way to change a style starts a transition; going back or hiding the element ends it
+void test_transitions_on_restyle() {
+    const std::string page =
+        "<!doctype html><html><head><style>#t { height: 50px; opacity: 1; transition: opacity 0.4s } #t.g { opacity: .2 }"
+        "#t[data-x] { opacity: .2 } .on #t { opacity: .2 } .on + p #t { opacity: .2 } #u { opacity: 1 } #u.g { opacity: .2; transition: opacity 0.4s }"
+        "@keyframes k { from { opacity: 0 } to { opacity: 1 } } #u.k { animation: k 2s } .off { display: none }</style></head>"
+        "<body id=b><i id=i></i><p><b id=t style='display:block'>x</b></p><div id=u>y</div></body></html>";
+    auto opacity = [](Browser& b, const char* id) {
+        const LayoutBox* box = b.layout_root() ? b.layout_root()->find_box(b.document()->get_element_by_id(id)) : nullptr;
+        return box ? box->style.opacity : -1.0f;
+    };
+    for (const char* js : {"t.className='g'", "t.classList.add('g')", "t.setAttribute('class','g')", "t.dataset.x=1", "t.style.opacity='.2'",
+                           "t.setAttribute('style','display:block;opacity:.2')", "document.body.className='on'", "i.className='on'",
+                           "u.className='g'"}) {
+        Browser b(320, 200, true);
+        b.load_html(page, Url::parse("https://trans.test/"));
+        b.update();
+        const char* id = js[0] == 'u' ? "u" : "t";
+        bool ok = b.active_transition_count() == 0 && opacity(b, id) == 1.0f;
+        ok &= b.js_engine().eval("var i=document.getElementById('i'),t=document.getElementById('t'),u=document.getElementById('u');" + std::string(js));
+        b.update();
+        ok &= b.active_transition_count() == 1 && opacity(b, id) == 1.0f;
+        for (int k = 0; k < 4; ++k) b.tick_frame(false, 0.05f);
+        ok &= opacity(b, id) > 0.3f && opacity(b, id) < 0.9f;
+        for (int k = 0; k < 6; ++k) b.tick_frame(false, 0.05f);
+        ok &= b.active_transition_count() == 0 && std::fabs(opacity(b, id) - 0.2f) < 0.01f;
+        if (!ok) std::fprintf(stderr, "transition: %s\n", js);
+        CHECK(ok);
+    }
+
+    Browser b(320, 200, true);
+    b.load_html(page, Url::parse("https://trans.test/"));
+    b.update();
+    auto run = [&](const char* js) { CHECK(b.js_engine().eval(js)); b.update(); };
+    run("var t=document.getElementById('t'),u=document.getElementById('u');t.className='g'");
+    run("t.className=''"); // nothing painted in between: back at the start value
+    CHECK(b.active_transition_count() == 0 && opacity(b, "t") == 1.0f);
+    run("t.className='g'");
+    for (int k = 0; k < 10; ++k) b.tick_frame(false, 0.05f);
+    CHECK(std::fabs(opacity(b, "t") - 0.2f) < 0.01f);
+    run("t.className=''"); // a removed class fades back
+    CHECK(b.active_transition_count() == 1 && std::fabs(opacity(b, "t") - 0.2f) < 0.01f);
+    run("document.body.dataset.y=1;t.setAttribute('title','x')"); // unrelated changes keep it running
+    CHECK(b.active_transition_count() == 1);
+    run("t.parentNode.className='off'");
+    run("t.className='g';t.parentNode.className=''"); // shown again: starts with its new style
+    CHECK(b.active_transition_count() == 0 && std::fabs(opacity(b, "t") - 0.2f) < 0.01f);
+
+    run("u.className='k'"); // keyframes start from a class change, too
+    for (int k = 0; k < 4; ++k) b.tick_frame(false, 0.05f);
+    CHECK(opacity(b, "u") < 0.9f);
+    run("u.className=''");
+    b.tick_frame(false, 0.05f);
+    CHECK(opacity(b, "u") == 1.0f);
+}
+
 } // namespace
 
 void run_css_tests() {
@@ -1296,4 +1352,5 @@ void run_css_tests() {
     test_number_syntax();
     test_selector_validity();
     test_list_styles();
+    test_transitions_on_restyle();
 }

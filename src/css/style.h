@@ -12,6 +12,7 @@
 
 #include <cmath>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -677,12 +678,16 @@ void fit_grid_repeat(std::vector<GridTrack>& tracks, GridAutoRepeat& rep, float 
 std::string format_counter(int value, ListStyle style);
 std::string list_marker_text(int ordinal, ListStyle style);
 
+// Called with each style that is about to be replaced or dropped; the first call for a node counts.
+using StyleObserver = std::function<void(const Node*, const ComputedStyle&)>;
+
 // Smart incremental style update: handles full dirty (`doc.dirty_style` or empty `styles`)
 // or subtree-only dirty (`doc.has_subtree_dirty_style`) automatically and clears dirty flags.
 // If `out_dirty_roots` is non-null, populates it with the restyled subtree roots (or `{doc.root.get()}` on full restyle).
 void update_styles(Document& doc, const std::vector<Stylesheet>& author_sheets,
                    const MediaEnv& env, StyleMap& styles,
                    StyleRuleCache* cache = nullptr,
-                   std::vector<Node*>* out_dirty_roots = nullptr);
+                   std::vector<Node*>* out_dirty_roots = nullptr,
+                   const StyleObserver& before_replace = {});
 
 } // namespace brwsr

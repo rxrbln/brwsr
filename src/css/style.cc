@@ -4401,6 +4401,7 @@ struct StyleWalker {
     CounterEnv counters;
     std::vector<WalkFrame> stack;
     ExpansionBudget budget;
+    const StyleObserver* before_replace = nullptr;
     bool counters_touched = false; // counters of an element (or its old style) reach past its subtree
 
     // Styles `root` and all its descendants.
@@ -4959,6 +4960,7 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
     }
 
     const auto [it, fresh] = out.emplace(node, ComputedStyle{});
+    if (!fresh && before_replace && *before_replace) (*before_replace)(node, it->second);
     if (rule_index.has_counters && !counters_touched) {
         auto uses = [](const ComputedStyle& s) {
             auto own = [](const ComputedStyle* c) { return c && !(c->counter_reset.empty() && c->counter_increment.empty()); };
@@ -4969,7 +4971,10 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
     if (!fresh && st.display == Display::None && it->second.display != Display::None) {
         // Nothing below has a style any more
         walk_nodes(node, true, [&](const Node* n) {
-            if (n != node) out.erase(n);
+            const auto old = n != node ? out.find(n) : out.end();
+            if (old == out.end()) return;
+            if (before_replace && *before_replace) (*before_replace)(n, old->second);
+            out.erase(old);
         });
     }
     it->second = std::move(st);
@@ -5415,7 +5420,7 @@ std::vector<Node*> collect_restyle_roots(Node* root) {
 
 // Restyles the given subtrees; false when that takes a restyle of the whole document.
 bool restyle_subtrees(const Document& doc, const std::vector<Node*>& roots, const std::vector<Stylesheet>& author_sheets,
-                      const MediaEnv& env, StyleMap& styles, StyleRuleCache* cache) {
+                      const MediaEnv& env, StyleMap& styles, StyleRuleCache* cache, const StyleObserver* before_replace) {
     if (styles.empty()) return false;
     for (const Node* r : roots)
         if (r == doc.root.get() || (r->is_element() && r->tag == "html")) return false;
@@ -5428,7 +5433,7 @@ bool restyle_subtrees(const Document& doc, const std::vector<Node*>& roots, cons
         if (auto rit = styles.find(doc_el); rit != styles.end()) root_font = rit->second.font_size;
     ScopedMatchMemo match_memo;
     StyleWalker walker{compiled->reg_props, compiled->default_root_custom_props, styles, env, doc.url_hash,
-                       sync_selector_deps(doc, all, compiled, false), {}, {}, {}, {}, {}, {}, {}};
+                       sync_selector_deps(doc, all, compiled, false), {}, {}, {}, {}, {}, {}, {}, before_replace};
     for (Node* root : roots) {
         if (!root->is_element() && !root->is_document()) {
             root->dirty_style_subtree = false;
@@ -5478,19 +5483,21 @@ void compute_styles_subtree(const Document& doc, const Node* subtree_root,
                             const MediaEnv& env, StyleMap& styles,
                             StyleRuleCache* cache) {
     if (!doc.root) return;
-    if (!subtree_root || !restyle_subtrees(doc, {const_cast<Node*>(subtree_root)}, author_sheets, env, styles, cache))
+    if (!subtree_root || !restyle_subtrees(doc, {const_cast<Node*>(subtree_root)}, author_sheets, env, styles, cache, nullptr))
         styles = compute_styles(doc, author_sheets, env, cache);
 }
 
 void update_styles(Document& doc, const std::vector<Stylesheet>& author_sheets,
                    const MediaEnv& env, StyleMap& styles, StyleRuleCache* cache,
-                   std::vector<Node*>* out_dirty_roots) {
+                   std::vector<Node*>* out_dirty_roots, const StyleObserver& before_replace) {
     if (out_dirty_roots) out_dirty_roots->clear();
     if (!doc.root) return;
     if (!doc.needs_style_recompute() && !styles.empty()) return;
     std::vector<Node*> roots;
     if (!doc.dirty_style) roots = collect_restyle_roots(doc.root.get());
-    if (doc.dirty_style || !restyle_subtrees(doc, roots, author_sheets, env, styles, cache)) {
+    if (doc.dirty_style || !restyle_subtrees(doc, roots, author_sheets, env, styles, cache, &before_replace)) {
+        if (before_replace)
+            for (const auto& [n, st] : styles) before_replace(n, st);
         styles = compute_styles(doc, author_sheets, env, cache);
         clear_dirty_subtree_flags(doc.root.get());
         roots.assign(1, doc.root.get());
