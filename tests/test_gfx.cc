@@ -14,6 +14,7 @@
 #include "gfx/image.h"
 #include "gfx/paint.h"
 #include "gfx/paint_damage.h"
+#include "gfx/svg.h"
 #include "gfx/sw_raster.h"
 #include "html/parser.h"
 #include "layout/layout.h"
@@ -2205,12 +2206,49 @@ void test_svg_image() {
     const std::string png = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAIAAAABCAIAAAB7QOjdAAAADUlEQVR4nGP4zwAE/wEHAAH/4iOeWQAAAABJRU5ErkJggg==";
     const std::string svg = "<svg style='display:block' width='40' height='20' viewBox='0 0 40 20'>";
     Page p(svg + "<image width='40' height='20' href='" + png + "'/></svg>" +
-           svg + "<image width='20' height='20' preserveAspectRatio='xMaxYMid slice' xlink:href='" + png + "'/></svg>" +
+           svg + "<image width='20' height='20' preserveAspectRatio='xMaxYMid slice' xlink:href='" + png + "#part'/></svg>" +
            svg + "<rect width='40' height='20' fill='url(#pt)'/><defs><pattern id='pt' patternContentUnits='objectBoundingBox' width='1' height='1'>"
                  "<use xlink:href='#im' transform='scale(.5 1)'/></pattern><image id='im' width='2' height='1' xlink:href='" + png + "'/></defs></svg>", 100, 100);
     CHECK(p.is(3, 10, 255, 0, 0) && p.is(36, 10, 0, 0, 255));
     CHECK(p.is(18, 30, 0, 0, 255) && p.is(30, 30, 255, 255, 255));
     CHECK(p.is(3, 50, 255, 0, 0) && p.is(36, 50, 0, 0, 255));
+}
+
+// Wide pictures, many elements and many references: maps, charts, separators across the page
+void test_svg_sizes() {
+    const std::string wide = "viewBox='0 0 1600 200'><rect width='1600' height='200' fill='#f00'/><rect x='1500' y='150' width='100' height='50' fill='#00f'/></svg>";
+    std::string many = "<svg style='display:block' width='300' height='100' viewBox='0 0 300 100'>", uses = many + "<path id='dot' d='M0 0h1v1h-1z'/>", refs = many;
+    for (int i = 0; i < 30000; ++i) many += "<path d='M0 0h1v1z'/>";
+    for (int i = 0; i < 30000; ++i) uses += "<use href='#dot'/>";
+    for (int i = 0; i < 100; ++i) refs += "<rect width='1' height='1' fill='url(#g" + std::to_string(i) + ")'/>";
+    const std::string last = "<rect x='200' width='100' height='100' fill='#0f0'/></svg>";
+    std::string defs = "<svg style='position:absolute' width='0' height='0'>";
+    for (int i = 0; i < 101; ++i) defs += "<linearGradient id='g" + std::to_string(i) + "'><stop stop-color='#f0f'/></linearGradient>";
+    // The last ones lie far below, where the drawing is put off and needs a copy of the elements
+    Page p(defs + "</svg><svg style='display:block' width='1600' height='200' " + wide + many + last + uses + "<use href='#dot' transform='translate(200) scale(100)' fill='#0f0'/></svg>" +
+           "<div style='height:300px'></div>" + many + last + refs + "<rect x='200' width='100' height='100' fill='url(#g100)'/></svg>", 1600, 400);
+    CHECK(p.is(800, 3, 255, 0, 0) && p.is(800, 197, 255, 0, 0) && p.is(1550, 170, 0, 0, 255) && p.is(1490, 170, 255, 0, 0) && p.is(1550, 140, 255, 0, 0));
+    CHECK(p.is(250, 250, 0, 255, 0));
+    CHECK(p.is(250, 350, 0, 255, 0));
+    p.b.set_scroll_y(500.0f);
+    p.b.render_software();
+    CHECK(p.is(250, 250, 0, 255, 0) && p.is(250, 350, 255, 0, 255));
+
+    Image img;
+    CHECK(decode_svg("<svg xmlns='http://www.w3.org/2000/svg' width='1600' height='200' " + wide, 0, 0, Color::black(), img) && img.width == 1600 && img.height == 200);
+    CHECK(decode_svg("<svg width='100' viewBox='0 0 24 48'></svg>", 0, 0, Color::black(), img) && img.width == 100 && img.height == 200);
+    CHECK(decode_svg("<svg height='100' viewBox='0 0 24 48'></svg>", 0, 0, Color::black(), img) && img.width == 50 && img.height == 100);
+
+    // Memory limits the pixels, not one side, and leaves the ratio as it is
+    auto fit = [](float w, float h) { fit_svg_picture(w, h); return std::pair(static_cast<int>(w), static_cast<int>(h)); };
+    CHECK(fit(3840.0f, 2160.0f) == std::pair(3840, 2160) && fit(0.2f, 10000.4f) == std::pair(1, 10000));
+    const auto [w, h] = fit(40000.0f, 20000.0f);
+    CHECK(static_cast<size_t>(w) * static_cast<size_t>(h) * 4 <= svg_picture_bytes() && std::abs(w - 2 * h) <= 2 && w > 2048);
+    CHECK(fit(static_cast<float>(w), static_cast<float>(h)) == std::pair(w, h));
+    set_active_device_tier(DeviceTier::WatchULV);
+    const auto small = fit(4000.0f, 4000.0f);
+    set_active_device_tier(DeviceTier::Desktop);
+    CHECK(small == std::pair(1024, 1024));
 }
 
 // The rules of the page and its variables reach the parts of an inline <svg>, also those <use> refers to
@@ -2597,6 +2635,7 @@ void run_gfx_tests() {
     test_box_shadows();
     test_svg_page_styles();
     test_svg_image();
+    test_svg_sizes();
     {
         Browser probe(64, 64, true);
         if (probe.js_engine().available()) {

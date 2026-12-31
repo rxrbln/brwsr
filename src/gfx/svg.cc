@@ -4,6 +4,7 @@
 
 #include "gfx/svg.h"
 #include "abi/utf8.h"
+#include "core/memory_profile.h"
 #include "core/stack.h"
 #include "core/str.h"
 #include "core/url.h"
@@ -16,6 +17,7 @@
 #include "html/parser.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <deque>
 #include <cstdlib>
@@ -146,29 +148,31 @@ struct SvgEffects {
 enum : uint8_t { kClipDone = 1, kMaskDone = 2, kOpacityDone = 4, kFilterDone = 8, kAllDone = 15 };
 
 struct SvgContext {
-    static constexpr int kMaxSvgElements = 20000;
-    static constexpr int kMaxSvgIndexVisits = 50000;
     const Node* svg_root = nullptr;
     const Node* doc_root = nullptr;
     FontEngine* fonts = nullptr;
     std::shared_ptr<const CustomPropMap> vars; // of the root
     float vb_w = 24.0f;
     float vb_h = 24.0f;
-    int elem_visits = 0;
-    int bbox_visits = 0;
-    int index_visits = 0;
+    size_t elements = 0;              // of the tree itself
+    size_t bbox_visits = 0;
+    size_t repeated = 0;              // elements drawn once more by a reference
+    bool   out_of_time = false;
+    std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
     std::vector<Stylesheet> sheets;
     bool spreads = false;             // a filter or marker may draw outside the shapes
     std::vector<const Node*> active;  // masks, patterns and markers being drawn
     int layers = 0;                   // nested offscreen buffers
     std::unordered_map<const Node*, std::unique_ptr<Image>> images; // decoded <image> elements
+    int64_t canvas_px = 0;            // size of the picture
+    int64_t live_px = 0;              // offscreen buffers that exist now
     int64_t layer_px = 0;             // cost of all offscreen buffers so far, in pixels
     std::unordered_map<std::string, const Node*, StringViewHash, StringViewEq> id_map;
 
     void index_tree(const Node* n, bool collect_styles) {
         if (!n || stack_low()) return;
-        if (++index_visits > kMaxSvgIndexVisits) return;
         if (n->is_element()) {
+            ++elements;
             std::string_view id = n->id_attr();
             if (!id.empty() && id_map.find(id) == id_map.end()) {
                 id_map.emplace(std::string(id), n);
@@ -180,6 +184,12 @@ struct SvgContext {
             }
         }
         for (const auto& ch : n->children) index_tree(ch.get(), collect_styles);
+    }
+
+    // References to references multiply without end: past the first ones only time limits them.
+    bool may_repeat() {
+        if (++repeated > 20000 && repeated % 256 == 0 && std::chrono::steady_clock::now() - start > std::chrono::seconds(1)) out_of_time = true;
+        return !out_of_time;
     }
 
     const Node* find_by_id(std::string_view id) {
@@ -219,20 +229,28 @@ private:
 // a few elements that refer to each other could otherwise need any amount of memory and time.
 class LayerScope {
 public:
-    LayerScope(SvgContext& ctx, int w, int h, int cost = 1) : _ctx(ctx) {
-        ctx.layer_px += static_cast<int64_t>(w) * h * cost;
-        ok = ctx.layers < kMaxNested && ctx.layer_px <= kMaxPixels;
-        if (ok) ++ctx.layers;
+    LayerScope(SvgContext& ctx, int w, int h, int cost = 1) : _ctx(ctx), _px(static_cast<int64_t>(w) * h) {
+        ctx.layer_px += _px * cost;
+        const int64_t live = std::max<int64_t>(active_memory_profile().image_cache_bytes, 128 << 20) / 4;
+        ok = ctx.layers < kMaxNested && ctx.live_px + _px <= live && ctx.layer_px <= std::max(kMaxPixels, 256 * ctx.canvas_px);
+        if (!ok) return;
+        ++ctx.layers;
+        ctx.live_px += _px;
     }
-    ~LayerScope() { if (ok) --_ctx.layers; }
+    ~LayerScope() {
+        if (!ok) return;
+        --_ctx.layers;
+        _ctx.live_px -= _px;
+    }
     LayerScope(const LayerScope&) = delete;
     LayerScope& operator=(const LayerScope&) = delete;
     bool ok = false;
 
 private:
     static constexpr int kMaxNested = 32;
-    static constexpr int64_t kMaxPixels = 1024ll << 20; // 1024 buffers of the largest picture
+    static constexpr int64_t kMaxPixels = 1024ll << 20;
     SvgContext& _ctx;
+    const int64_t _px;
 };
 
 // One tile of a <pattern>, rendered for the scale at which it is used.
@@ -963,7 +981,8 @@ void estimate_svg_bbox_rec(const Node* n, const Mat2D& xf, SvgContext& ctx,
                            float inherited_sw, int use_depth = 0, bool is_ref_root = false,
                            float exact_scale = 0.0f) {
     if (!bounded || !n || !n->is_element() || use_depth > 8 || stack_low()) return;
-    if (++ctx.bbox_visits > SvgContext::kMaxSvgElements) {
+    // Nested effects measure their content again. Without bounds they take the whole picture.
+    if (++ctx.bbox_visits > std::max<size_t>(20000, 64 * ctx.elements)) {
         bounded = false;
         return;
     }
@@ -1251,10 +1270,10 @@ bool resolve_pattern(const Node* node, const Mat2D& m, const Rect& box, SvgConte
     const Mat2D place = m.mul(parse_transform(attr("patterntransform"))).mul(Mat2D{1, 0, 0, 1, t.x, t.y});
     Mat2D inv;
     if (!place.invert(inv)) return false;
-    static constexpr float kMaxSide = 2048.0f; // twice the largest picture
-    auto pixels = [](float v) { return static_cast<int>(std::clamp(std::ceil(v - 0.01f), 1.0f, kMaxSide)); };
-    out.w = pixels(t.w * std::hypot(place.a, place.b));
-    out.h = pixels(t.h * std::hypot(place.c, place.d));
+    float pw = std::ceil(t.w * std::hypot(place.a, place.b) - 0.01f), ph = std::ceil(t.h * std::hypot(place.c, place.d) - 0.01f);
+    fit_svg_picture(pw, ph);
+    out.w = static_cast<int>(pw);
+    out.h = static_cast<int>(ph);
     const Mat2D to_texel{static_cast<float>(out.w) / t.w, 0, 0, static_cast<float>(out.h) / t.h, 0, 0};
     out.px_to_tile = to_texel.mul(inv);
     out.rgba.assign(static_cast<size_t>(out.w) * static_cast<size_t>(out.h) * 4u, 0);
@@ -1386,7 +1405,7 @@ void draw_image(const Node* n, const Mat2D& m, float opacity, SvgContext& ctx, u
         cached = std::make_unique<Image>();
         std::vector<uint8_t> file;
         std::string type;
-        decode_data_url(href.substr(5), type, file);
+        decode_data_url(Url::parse(href).path, type, file);
         decode_image(file.data(), file.size(), *cached);
     }
     const Image& img = *cached;
@@ -1432,7 +1451,7 @@ void render_svg_rec(const Node* n, const Mat2D& xf, SvgStyle st, SvgContext& ctx
                     uint8_t* rgba, int w, int h, int use_depth,
                     bool is_ref_root, uint8_t done) {
     if (!n || !n->is_element() || use_depth > 8 || stack_low()) return;
-    if (++ctx.elem_visits > SvgContext::kMaxSvgElements) return;
+    if (use_depth > 0 && !ctx.may_repeat()) return;
 
     if (!is_ref_root) {
         if (n->tag == "defs" || n->tag == "symbol" || n->tag == "title" || n->tag == "desc" ||
@@ -1723,6 +1742,16 @@ void render_svg_rec(const Node* n, const Mat2D& xf, SvgStyle st, SvgContext& ctx
 
 } // namespace
 
+size_t svg_picture_bytes() { return std::max<size_t>(4u << 20, active_memory_profile().image_cache_bytes / 8); }
+
+void fit_svg_picture(float& w, float& h) {
+    static constexpr double kMaxSide = 16384.0; // of a texture
+    const double dw = std::clamp(std::round(static_cast<double>(w)), 1.0, 1e9), dh = std::clamp(std::round(static_cast<double>(h)), 1.0, 1e9);
+    const double k = std::min({1.0, std::sqrt(static_cast<double>(svg_picture_bytes() / 4) / (dw * dh)), kMaxSide / std::max(dw, dh)});
+    w = static_cast<float>(k < 1.0 ? std::max(1.0, std::floor(dw * k)) : dw);
+    h = static_cast<float>(k < 1.0 ? std::max(1.0, std::floor(dh * k)) : dh);
+}
+
 bool rasterize_svg_node(const Node* svg_node, int target_w, int target_h, const SvgColors& colors,
                         Image& out, FontEngine* fonts, const std::shared_ptr<const CustomPropMap>& vars) {
     if (!svg_node || !svg_node->is_element()) return false;
@@ -1748,29 +1777,17 @@ bool rasterize_svg_node(const Node* svg_node, int target_w, int target_h, const 
         vbh = has_ah ? attr_h : 24.0f;
     }
 
-    int w = 0, h = 0;
-    if (target_w > 0 && target_h > 0) {
-        w = target_w;
-        h = target_h;
-    } else if (target_w > 0) {
-        w = target_w;
-        h = static_cast<int>(std::round(static_cast<float>(target_w) * vbh / vbw));
-    } else if (target_h > 0) {
-        h = target_h;
-        w = static_cast<int>(std::round(static_cast<float>(target_h) * vbw / vbh));
-    } else {
-        float iw = has_aw ? attr_w : vbw;
-        float ih = has_ah ? attr_h : vbh;
-        if (iw > 1024.0f || ih > 1024.0f) {
-            float down = 1024.0f / std::max(iw, ih);
-            iw *= down;
-            ih *= down;
-        }
-        w = static_cast<int>(std::round(iw));
-        h = static_cast<int>(std::round(ih));
+    float fw = static_cast<float>(target_w), fh = static_cast<float>(target_h);
+    if (target_w <= 0 && target_h <= 0) {
+        fw = has_aw ? attr_w : has_ah && has_vb ? attr_h * vbw / vbh : vbw;
+        fh = has_ah ? attr_h : has_aw && has_vb ? attr_w * vbh / vbw : vbh;
+    } else if (target_h <= 0) {
+        fh = fw * vbh / vbw;
+    } else if (target_w <= 0) {
+        fw = fh * vbw / vbh;
     }
-    w = std::clamp(w, 1, 1024);
-    h = std::clamp(h, 1, 1024);
+    fit_svg_picture(fw, fh);
+    const int w = static_cast<int>(fw), h = static_cast<int>(fh);
 
     out.width = w;
     out.height = h;
@@ -1796,6 +1813,7 @@ bool rasterize_svg_node(const Node* svg_node, int target_w, int target_h, const 
     ctx.vars = vars;
     ctx.vb_w = vbw;
     ctx.vb_h = vbh;
+    ctx.canvas_px = static_cast<int64_t>(w) * h;
     const Node* dr = svg_node;
     while (dr->parent) dr = dr->parent;
     ctx.doc_root = dr;
@@ -1822,9 +1840,8 @@ bool decode_svg(std::string_view svg_xml, int target_w, int target_h, Color curr
 
 std::shared_ptr<Image> svg_at_size(const std::shared_ptr<Image>& img, float w, float h) {
     if (!img || !img->svg_doc || !(w > 0.0f) || !(h > 0.0f)) return img;
-    // Larger ones are scaled
-    const float k = std::min(1.0f, 2048.0f / std::max(w, h));
-    const int tw = std::max(1, static_cast<int>(std::lround(w * k))), th = std::max(1, static_cast<int>(std::lround(h * k)));
+    fit_svg_picture(w, h);
+    const int tw = static_cast<int>(w), th = static_cast<int>(h);
     if (tw == img->width && th == img->height) return img;
     const SvgDocument& doc = *img->svg_doc;
 #ifndef BRWSR_KRNL
@@ -1834,7 +1851,9 @@ std::shared_ptr<Image> svg_at_size(const std::shared_ptr<Image>& img, float w, f
     auto out = std::make_shared<Image>();
     if (!decode_svg(doc.xml, tw, th, Color::rgb(17, 24, 39), *out) || !out->valid()) return img;
     // Sizes that nothing shows any more go first
-    if (doc.sizes.size() >= 8)
+    size_t bytes = out->rgba.size();
+    for (const auto& s : doc.sizes) bytes += s->rgba.size();
+    if (doc.sizes.size() >= 8 || bytes > svg_picture_bytes())
         doc.sizes.erase(std::remove_if(doc.sizes.begin(), doc.sizes.end(), [](const auto& s) { return s.use_count() == 1; }), doc.sizes.end());
     doc.sizes.push_back(out);
     return out;

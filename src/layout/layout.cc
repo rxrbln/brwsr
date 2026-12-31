@@ -147,12 +147,14 @@ void collect_svg_refs(std::string_view name, std::string_view value, std::vector
     }
 }
 
-void hash_svg_tree(const Node* top, const CustomPropMap* vars, uint64_t& h, std::vector<std::string>& refs) {
+void hash_svg_tree(const Node* top, const CustomPropMap* vars, uint64_t& h, std::vector<std::string>& refs,
+                   std::unordered_set<const Node*>& seen) {
     std::string value;
     walk_nodes(top, false, [&](const Node* n) {
         h ^= static_cast<uint64_t>(n->type);
         h *= 1099511628211ull;
         if (n->is_element()) {
+            if (!n->id_attr().empty()) seen.insert(n);
             hash_fnv1a_bytes(h, n->tag);
             for_each_svg_property(n, [&](const std::string& name, const std::string& text) {
                 hash_fnv1a_bytes(h, name);
@@ -174,13 +176,11 @@ void hash_svg_tree(const Node* top, const CustomPropMap* vars, uint64_t& h, std:
 uint64_t hash_svg(const Node* svg, const CustomPropMap* vars) {
     uint64_t h = 14695981039346656037ull;
     std::vector<std::string> refs;
-    std::vector<const Node*> seen{svg};
-    hash_svg_tree(svg, vars, h, refs);
-    for (size_t i = 0; svg->owner_doc && i < refs.size() && seen.size() < 256; ++i) {
+    std::unordered_set<const Node*> seen;
+    hash_svg_tree(svg, vars, h, refs, seen);
+    for (size_t i = 0; svg->owner_doc && i < refs.size(); ++i) {
         const Node* target = svg->owner_doc->get_element_by_id(refs[i]);
-        if (!target || std::find(seen.begin(), seen.end(), target) != seen.end()) continue;
-        seen.push_back(target);
-        hash_svg_tree(target, vars, h, refs);
+        if (target && seen.insert(target).second) hash_svg_tree(target, vars, h, refs, seen);
     }
     return h;
 }
@@ -263,15 +263,6 @@ std::mutex g_svg_cache_mu;
 #endif
 SvgRasterCache* g_svg_cache = nullptr;
 
-size_t svg_cache_byte_budget() {
-    switch (active_memory_profile().tier) {
-    case DeviceTier::WatchULV: return 2u * 1024u * 1024u;
-    case DeviceTier::Mobile:   return 8u * 1024u * 1024u;
-    case DeviceTier::Desktop:
-    default:                   return 32u * 1024u * 1024u;
-    }
-}
-
 std::shared_ptr<Image> lookup_svg_cached(const Node* node, int tw, int th, const SvgColors& colors, const CustomPropMap* vars) {
     const uint64_t chash = hash_svg(node, vars);
     const SvgCacheKey key{chash, tw, th, colors};
@@ -319,7 +310,7 @@ std::shared_ptr<Image> rasterize_svg_cached(const Node* node, int tw, int th, co
             g_svg_cache->touch(it->second.get());
             return it->second->img;
         }
-        const size_t budget = svg_cache_byte_budget();
+        const size_t budget = 2 * svg_picture_bytes();
         if (entry_bytes > budget) return svg_img;
         while (g_svg_cache->tail && g_svg_cache->total_bytes + entry_bytes > budget) {
             g_svg_cache->evict_lru();
@@ -336,11 +327,9 @@ std::shared_ptr<Image> rasterize_svg_cached(const Node* node, int tw, int th, co
     }
 }
 
-std::unique_ptr<Node> clone_svg_node_rec(const Node* src, int& budget,
-                                         std::unordered_set<std::string>& local_ids,
+std::unique_ptr<Node> clone_svg_node_rec(const Node* src, std::unordered_set<std::string>& local_ids,
                                          std::vector<std::string>& ref_ids) {
-    if (!src || budget <= 0 || stack_low()) return nullptr;
-    --budget;
+    if (!src || stack_low()) return nullptr;
     auto dst = std::make_unique<Node>();
     dst->type = src->type;
     dst->tag = src->tag;
@@ -354,8 +343,7 @@ std::unique_ptr<Node> clone_svg_node_rec(const Node* src, int& budget,
         if (src->svg_css) dst->svg_css = std::make_unique<std::vector<std::pair<std::string, std::string>>>(*src->svg_css);
     }
     for (const auto& ch : src->children) {
-        if (budget <= 0) break;
-        if (auto c = clone_svg_node_rec(ch.get(), budget, local_ids, ref_ids)) {
+        if (auto c = clone_svg_node_rec(ch.get(), local_ids, ref_ids)) {
             c->parent = dst.get();
             dst->children.push_back(std::move(c));
         }
@@ -365,26 +353,23 @@ std::unique_ptr<Node> clone_svg_node_rec(const Node* src, int& budget,
 
 std::shared_ptr<const Node> clone_svg_subtree_detached(const Node* svg_node) {
     if (!svg_node || !svg_node->is_element()) return nullptr;
-    int budget = 20000;
     std::unordered_set<std::string> local_ids;
     std::vector<std::string> ref_ids;
-    auto root = clone_svg_node_rec(svg_node, budget, local_ids, ref_ids);
+    auto root = clone_svg_node_rec(svg_node, local_ids, ref_ids);
     if (!root) return nullptr;
 
     // If the inline <svg> references external #id symbols/gradients/clipPaths in its Document,
     // clone those referenced subtrees into a synthetic <defs> child so deferred rasterization
     // remains completely self-contained even after the original Document is destroyed.
     const Document* doc = svg_node->owner_doc;
-    if (doc && !ref_ids.empty() && budget > 0) {
+    if (doc && !ref_ids.empty()) {
         std::unique_ptr<Node> ext_defs;
-        size_t ext_cloned = 0;
-        constexpr size_t kMaxExternalRefs = 64;
-        for (size_t i = 0; i < ref_ids.size() && ext_cloned < kMaxExternalRefs && budget > 0; ++i) {
-            const std::string& rid = ref_ids[i];
+        for (size_t i = 0; i < ref_ids.size(); ++i) {
+            const std::string rid = ref_ids[i]; // the list grows
             if (rid.empty() || local_ids.find(rid) != local_ids.end()) continue;
             local_ids.insert(rid);
             if (const Node* target = doc->get_element_by_id(rid)) {
-                if (auto tc = clone_svg_node_rec(target, budget, local_ids, ref_ids)) {
+                if (auto tc = clone_svg_node_rec(target, local_ids, ref_ids)) {
                     if (!ext_defs) {
                         ext_defs = std::make_unique<Node>();
                         ext_defs->type = NodeType::Element;
@@ -393,7 +378,6 @@ std::shared_ptr<const Node> clone_svg_subtree_detached(const Node* svg_node) {
                     }
                     tc->parent = ext_defs.get();
                     ext_defs->children.push_back(std::move(tc));
-                    ++ext_cloned;
                 }
             }
         }
@@ -6403,8 +6387,9 @@ std::unique_ptr<LayoutBox> compute_layout(const Document& doc,
             if (b.node && b.node->is_element() && b.node->tag == "svg" && !b.image &&
                 b.style.visible && !b.style.visually_hidden &&
                 b.content_box.w >= 1.0f && b.content_box.h >= 1.0f) {
-                const int tw = std::clamp(static_cast<int>(std::round(b.content_box.w)), 1, 1024);
-                const int th = std::clamp(static_cast<int>(std::round(b.content_box.h)), 1, 1024);
+                float pw = b.content_box.w, ph = b.content_box.h;
+                fit_svg_picture(pw, ph);
+                const int tw = static_cast<int>(pw), th = static_cast<int>(ph);
                 const SvgColors colors{b.style.color, b.style.svg_fill, b.style.svg_fill_current};
                 if (auto cached = lookup_svg_cached(b.node, tw, th, colors, b.style.custom_props.get())) {
                     b.image = std::move(cached);

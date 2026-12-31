@@ -13,6 +13,12 @@
 
 namespace brwsr {
 
+// Memory that the picture of one <svg> may take.
+size_t svg_picture_bytes();
+
+// Rounds a size to pixels. One that needs more memory than that is made smaller in the same ratio.
+void fit_svg_picture(float& w, float& h);
+
 // Rasterizes an inline <svg> DOM subtree into an RGBA8 Image at target pixel size.
 bool rasterize_svg_node(const Node* svg_node, int target_w, int target_h, const SvgColors& colors,
                         Image& out, FontEngine* fonts = nullptr, const std::shared_ptr<const CustomPropMap>& vars = nullptr);
