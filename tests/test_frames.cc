@@ -982,6 +982,17 @@ void test_frame_windows() {
     CHECK(p.expect(p.eval("(() => { let n = 0; const walk = w => { if (++n > 20) return; for (const f of Array.from(w.frames)) walk(f); }; walk(window); return n; })()"), "4"));
 }
 
+void test_ancestor_origins() {
+    const std::string list = "const l = location.ancestorOrigins; return [l.length, [...l], l instanceof DOMStringList, l === location.ancestorOrigins].join('|')";
+    Framed p(Framed::box("x", "", "<iframe id=in srcdoc='<p>'></iframe>") + Framed::box("y", "sandbox=allow-scripts", "x") +
+             Framed::box("z", "sandbox=allow-scripts referrerpolicy=no-referrer", "x"));
+    CHECK(p.expect(p.eval("location.ancestorOrigins.length"), "0"));
+    CHECK(p.expect(p.in_frame("x", list), "1|http://127.0.0.1:1|true|true"));
+    CHECK(p.expect(p.eval("[...x.contentWindow.frames[0].location.ancestorOrigins].join()"), "http://127.0.0.1:1,http://127.0.0.1:1"));
+    CHECK(p.expect(p.in_frame("y", list), "1|http://127.0.0.1:1|true|true"));
+    CHECK(p.expect(p.in_frame("z", list), "1|null|true|true"));
+}
+
 void test_frame_window_proxy() {
     Framed p("<iframe name=plain id=plain></iframe>" + Framed::box("x", "name=boxed sandbox=allow-scripts", "<iframe name=kid></iframe><script>var secret = 1</script>") +
              Framed::box("y", "name=other sandbox=allow-scripts", "<script>var second = 1</script>"));
@@ -1466,6 +1477,7 @@ void run_frame_tests() {
     test_frame_reach();
     test_frame_window_proxy();
     test_frame_windows();
+    test_ancestor_origins();
     test_frame_messages();
     test_frame_drag();
     test_frame_leaves_nothing();

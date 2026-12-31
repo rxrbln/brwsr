@@ -9025,12 +9025,22 @@ R"JS(
       }
     },
     get origin() { return _loc.origin; },
-    ancestorOrigins: [],
+    get ancestorOrigins() { return _ancestorOrigins(_loc); },
     assign(u) { _navTo(u, false); },
     replace(u) { _navTo(u, true); },
     reload() { if (typeof _H.__brwsr_navigate === 'function') _H.__brwsr_navigate(_loc.href, true, true); },
     toString() { return _loc.href; }
   };
+  // HTML 7.2.4: the origins of the documents around this one, from the inside; always the same object
+  const _ancestorLists = new WeakMap();
+  function _ancestorOrigins(of, frame) {
+    let list = _ancestorLists.get(of);
+    if (!list) {
+      const names = _H.__brwsr_ancestor_origins(frame);
+      _ancestorLists.set(of, list = Object.defineProperty(Object.assign(Object.create(G.DOMStringList.prototype), names), 'length', { value: names.length }));
+    }
+    return list;
+  }
   // [PutForwards=href]: assigning an address opens it
   const _locationAccessor = { get() { return locationObj; }, set(v) { locationObj.href = v; }, enumerable: true, configurable: false };
   Object.defineProperty(G, 'location', _locationAccessor);
@@ -9465,7 +9475,7 @@ R"JS(
         iGo(u.href, true);
       },
       get origin() { return iloc.origin; },
-      ancestorOrigins: [_loc.origin],
+      get ancestorOrigins() { return _ancestorOrigins(iloc, iframe); },
       assign(u) { iGo(u); },
       replace(u) { iGo(u); },
       reload() {},
@@ -20167,6 +20177,31 @@ void note_fetch_result(DomBridge* br, const std::string& key, bool ok) {
 #include "frame_windows.h"
 #include "worker_requests.h"
 
+// HTML 7.2.4, from the parent to the page. An iframe with referrerpolicy=no-referrer hides who is around it.
+std::vector<std::string> ancestor_origins(const DomBridge* b, const Node* frame) {
+    const EngineState& e = *b->engine;
+    const auto frame_of = [&](uint32_t document) -> const Node* {
+        const auto window = e.window_of.find(document);
+        const auto it = window != e.window_of.end() ? e.windows.find(window->second) : e.windows.end();
+        return it != e.windows.end() ? it->second.element.get() : nullptr;
+    };
+    if (!frame && b->window) frame = window_element(e, b->window);
+    std::vector<std::string> out;
+    std::string hidden; // the origin that a policy hides, also further out while it is the same
+    while (frame) {
+        const Node* top = frame;
+        while (const Node* up = top->parent ? top->parent : top->shadow_host) top = up;
+        const Node* outer = frame_of(top->id);
+        const std::string key = origin_key(b, outer ? responsible_document_id(b, top->id) : 0);
+        const std::string origin = key.empty() || key.starts_with("null") ? "null" : key;
+        if (ascii_ieq(frame->attr("referrerpolicy"), "no-referrer")) hidden = key;
+        out.push_back(!hidden.empty() && hidden == key ? "null" : origin);
+        if (hidden != key) hidden.clear();
+        frame = outer;
+    }
+    return out;
+}
+
 void init_dom_bindings(DomBridge* b) {
     JSRuntime* rt = b->rt;
     bool prev_gc_enabled = rt->gcEnabled;
@@ -20286,6 +20321,23 @@ void init_dom_bindings(DomBridge* b) {
         }
         return fromPtr(TAG_STR, r->newString(key));
     }, "__brwsr_origin_key"));
+
+    // Origins of the documents around an iframe element or around this runtime
+    set_hook(b, rt, "__brwsr_ancestor_origins", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        auto* br = get_bridge(r);
+        std::vector<std::string> origins;
+        if (br) origins = ancestor_origins(br, argc > 0 ? unwrap_node(r, a[0]) : nullptr);
+        JSArray* list = r->newArray(static_cast<u32>(origins.size()));
+        JSVal root = fromPtr(TAG_ARR, list);
+        GcFrame gf{r->gcTop, &root, 1};
+        r->gcTop = &gf;
+        for (u32 i = 0; i < origins.size(); ++i) {
+            JSString* s = r->newString(origins[i]);
+            asPtr<JSArray>(root)->data[i] = fromPtr(TAG_STR, s);
+        }
+        r->gcTop = gf.prev;
+        return root;
+    }, "__brwsr_ancestor_origins"));
 
     // Copy of a value; the buffers in the list are detached
     set_hook(b, rt, "__brwsr_clone", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
