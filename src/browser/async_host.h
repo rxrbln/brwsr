@@ -66,6 +66,7 @@ struct FrameSnapshot : WindowState {
     std::shared_ptr<const std::vector<DrawCmd>> overlay_cmds;
     std::shared_ptr<const std::vector<ScrollableRegion>> scrollable_regions;
     bool  restore_view = false;
+    bool  scroll_smooth = false; // the last request of a script: the window goes there step by step
     float view_scroll_x = 0.0f;
     float view_scroll_y = 0.0f;
     float view_zoom = 1.0f;

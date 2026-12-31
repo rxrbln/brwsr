@@ -2987,6 +2987,126 @@ void test_math_functions() {
     }
 }
 
+// Values of the reference engine
+void test_scroll_positions() {
+    const char* const page = R"_(<!DOCTYPE html><style>body{margin:0}#a{width:100px;height:50px;overflow:auto;padding:5px;border:3px solid;position:relative}
+        #a>i{display:block;width:300.4px;height:400.6px}#h{overflow:hidden;width:50px;height:50px}#h i,#v i,#r i,#c i{display:block;width:90px;height:90px}
+        #v{width:50px;height:50px}#c{overflow:clip;width:50px;height:50px}#r{direction:rtl;overflow:auto;width:50px;height:50px}#m{height:20px;width:20px;margin-top:100px;scroll-margin:7px}
+        #p{scroll-padding:4px 3px;overflow:auto;width:80px;height:80px}#p i{display:block;width:200px;height:100px}</style>
+        <div id=a><i></i></div><div id=h><i></i></div><div id=v><i></i></div><div id=c><i></i></div><div id=r><i></i></div>
+        <div id=p><i></i><div id=m></div><i></i></div><div style="height:3000px;width:2000px"></div>)_";
+    Browser b(1280, 800, true);
+    b.load_html(page, Url::parse("https://scroll.test/"));
+    b.update();
+    const auto eval = [&](const std::string& code) {
+        std::string r, e;
+        return b.js_engine().eval(code, &r, &e) ? r : "error: " + e;
+    };
+    const auto is = [&](const char* code, const std::string& want) {
+        const std::string got = eval(code);
+        CHECK(got == want);
+        if (got != want) std::fprintf(stderr, "%s: %s\n", code, got.c_str());
+    };
+    eval("var $ = id => document.getElementById(id), at = e => e.scrollLeft + ' ' + e.scrollTop, all = e => [at(e), e.scrollWidth, e.scrollHeight, e.clientWidth, e.clientHeight].join(' '), a = $('a'), h = document.documentElement");
+    is("all(a)", "0 0 310 411 110 60");
+    is("[...'hvcr'].map(i => all($(i))).join()", "0 0 90 90 50 50,0 0 90 90 50 50,0 0 90 90 50 50,0 0 90 90 50 50");
+    is("[10.4, 10.5, 10.6, -5, 1e9, '20', NaN, Infinity, null, undefined, 'x'].map(v => (a.scrollTop = v, a.scrollTop)).join()", "10,11,11,0,351,20,0,0,0,0,0");
+    is("a.scrollLeft = 1e9; at(a)", "200 0");
+    is("a.scrollTo(5, 6); at(a)", "5 6");
+    is("a.scrollTo({top: 9}); at(a)", "5 9");
+    is("a.scrollBy(3, -2); at(a)", "8 7");
+    is("a.scrollBy({left: -100}); at(a)", "0 7");
+    is("a.scroll(); a.scroll(null); a.scroll(5); at(a)", "0 7");
+    is("a.firstChild.getBoundingClientRect().top + ' ' + a.firstChild.offsetTop", "1 5");
+    // Only what is a scroll container moves; from right to left the positions are negative
+    is("[...'hvc'].map(i => ($(i).scrollTop = 7, $(i).scrollLeft = 8, at($(i)))).join()", "8 7,0 0,0 0");
+    is("[-10, 10, -1e9].map(x => ($('r').scrollLeft = x, at($('r')))).join()", "-10 0,0 0,-40 0");
+    is("$('r').scrollLeft = 0; $('r').firstChild.getBoundingClientRect().left", "-40");
+    is("var into = o => { $('p').scrollTo(0, 0); scrollTo(0, 0); $('m').scrollIntoView(o); return at($('p')) + ' ' + scrollY; };"
+       "[undefined, true, false, {block: 'center'}, {block: 'nearest'}, {block: 'end', inline: 'end'}, {}].map(into).join()",
+       "0 189 270,0 189 270,0 151 0,0 170 0,0 151 0,0 151 0,0 189 270");
+    is("scrollTo(10.6, 20.4); [scrollX, scrollY, pageXOffset, pageYOffset, at(h), at(document.body)].join(' ')", "11 20 11 20 11 20 0 0");
+    is("document.body.scrollTop = 5; h.scrollTop = 44; scrollBy(1, 1); scrollX + ' ' + scrollY + ' ' + h.getBoundingClientRect().top", "12 45 -45");
+    is("scroll({top: 1e9, left: 1e9}); [h.scrollTop + h.clientHeight == h.scrollHeight, h.scrollLeft + h.clientWidth == h.scrollWidth, h.scrollWidth]", "true,true,2000");
+    CHECK(b.scroll_x() == 720.0f && b.scroll_y() > 2000.0f);
+
+    b.load_html(std::string(page).substr(15), Url::parse("https://quirks.test/"));
+    b.update();
+    is("h = document.documentElement; var d = document.body; scrollTo(0, 30); [h.scrollTop, d.scrollTop, d.clientHeight == innerHeight, d.scrollWidth, document.scrollingElement == d].join()", "0,30,true,2000,true");
+    is("d.scrollTop = 70; h.scrollTop = 5; scrollY", "70");
+}
+
+void test_scroll_events() {
+    Browser b(400, 300, true);
+    b.load_html(R"_(<!DOCTYPE html><style>#a{width:50px;height:50px;overflow:auto}p{height:2000px}</style><div id=a><p></p></div><p></p>
+        <iframe id=f srcdoc="<!DOCTYPE html><body><p style='height:900px'></p><b id=t>x</b><script>addEventListener('scroll', () => parent.log.push('frame' + scrollY))</script>"></iframe>
+        <script>var log = []; const a = document.getElementById('a');
+        for (const [t, n] of [[a, 'a'], [document, 'doc'], [window, 'win']]) for (const e of ['scroll', 'scrollend'])
+            t.addEventListener(e, x => log.push(n + ':' + e + x.bubbles + x.cancelable + x.eventPhase));</script>)_", Url::parse("https://events.test/"));
+    b.update();
+    const auto eval = [&](const std::string& code) {
+        std::string r, e;
+        return b.js_engine().eval(code, &r, &e) ? r : "error: " + e;
+    };
+    CHECK(eval("log = []; a.scrollTop = 5; a.scrollTop = 9; scrollTo(0, 50); scrollTo(0, 60); log.push('sync')") == "1");
+    b.update();
+    b.update();
+    CHECK(eval("log.join(' ')") == "sync a:scrollfalsefalse2 a:scrollendfalsefalse2 doc:scrolltruefalse2 win:scrolltruefalse3 doc:scrollendtruefalse2 win:scrollendtruefalse3");
+    eval("log = []; a.scrollTop = 9; scrollTo(0, 60)");
+    b.update();
+    CHECK(eval("log.length") == "0");
+    b.set_scroll_y(80.0f); // the user
+    b.update();
+    CHECK(eval("scrollY + log[0]") == "80doc:scrolltruefalse2");
+    // In a frame, and the page around it
+    eval("log = []; scrollTo(0, 0); const w = document.getElementById('f').contentWindow; w.scrollTo(0, 30); log.push(w.scrollY)");
+    CHECK(eval("log[0] + ' ' + w.document.documentElement.scrollTop") == "30 30");
+    b.update();
+    b.update();
+    CHECK(eval("log.includes('frame30')") == "true");
+    eval("w.document.getElementById('t').scrollIntoView()");
+    CHECK(eval("w.scrollY > 700 && scrollY > 1500") == "true");
+}
+
+void test_scroll_styles() {
+    Browser b(400, 300, true);
+    b.load_html(R"_(<!DOCTYPE html><style>html{scroll-padding-top:60px;scroll-behavior:smooth}body{margin:0}p{height:1000px;margin:0}#t{scroll-margin:1px 2px 3px}
+        #e{scroll-padding:10% auto;scroll-margin:5%;scroll-margin:-4px}</style><p></p><b id=t style="display:block">x</b><p></p><div id=e></div><input id=i>)_", Url::parse("https://styles.test/#t"));
+    b.update();
+    const auto eval = [&](const std::string& code) {
+        std::string r, e;
+        return b.js_engine().eval(code, &r, &e) ? r : "error: " + e;
+    };
+    CHECK(b.scroll_y() == 939.0f); // the fixed header does not cover it
+    CHECK(eval("var cs = id => getComputedStyle(document.getElementById(id)); [cs('t').scrollMargin, cs('t').scrollMarginLeft, cs('e').scrollPadding, cs('e').scrollMargin,"
+               "getComputedStyle(document.documentElement).scrollBehavior, cs('t').scrollBehavior, 'scrollMarginInline' in document.body.style].join('|')")
+          == "1px 2px 3px|2px|10% auto|-4px|smooth|auto|true");
+    // focus() shows the field
+    CHECK(eval("scrollTo(0, 0); document.getElementById('i').focus({preventScroll: true}); const y = scrollY; document.getElementById('i').blur(); document.getElementById('i').focus(); y + ' ' + (scrollY > 1000)") == "0 true");
+}
+
+// Values of the reference engine
+void test_offsets() {
+    Browser b(1280, 800, true);
+    b.load_html(R"_(<!DOCTYPE html><style>body{margin:10px}#w{position:relative;border:4px solid;padding:3px;width:200px;height:90px;overflow:auto}
+        #in{margin:5.5px;width:100.6px;height:40.4px;border:2px solid;border-left-width:6px;padding:1px}table{border-spacing:2px}td{width:50px;height:20px;padding:0;border:1px solid}
+        #ab{position:absolute;left:30px;top:20px;width:10px;height:10px}#tr{transform:translate(20px,30px);width:30px;height:30px}#rel{position:relative;left:5px;top:6px}#n{display:none}</style>
+        <div id=w><div id=in></div><div id=big style="height:300px"></div></div><table id=t><tr id=r><td id=d1><i id=i1>x</i><td id=d2></table><div id=ab></div>
+        <div id=tr><u id=u>k</u></div><div id=rel><em id=e>q</em></div><div id=n></div><button id=b style="border:3px solid;width:80px;height:30px">b</button>)_", Url::parse("https://offsets.test/"));
+    b.update();
+    std::string r, e;
+    b.js_engine().eval(R"_(scrollTo(0, 5); const all = {}; for (const e of document.querySelectorAll('[id]'))
+        all[e.id] = [e.offsetLeft, e.offsetTop, e.clientLeft, e.clientTop, e.clientWidth, e.clientHeight, e.offsetParent && (e.offsetParent.id || e.offsetParent.tagName)].join(' ');
+        document.getElementById('w').scrollTop = 50; all.moved = document.getElementById('in').offsetTop; JSON.stringify(all))_", &r, &e);
+    const char* const want[] = {
+        R"("w":"10 10 4 4 206 96 BODY")", R"("in":"9 9 6 2 103 42 w")", R"("big":"3 60 0 0 200 300 w")", R"("t":"10 114 0 0 110 26 BODY")",
+        R"("d1":"2 2 1 1 50 20 t")", R"("d2":"56 2 1 1 50 20 t")", R"("ab":"30 20 0 0 10 10 BODY")", R"("tr":"10 140 0 0 30 30 BODY")",
+        R"("n":"0 0 0 0 0 0 ")", R"("moved":9)"};
+    for (const char* w : want) CHECK(r.find(w) != std::string::npos);
+    CHECK(r.find(R"("i1":"0 )") != std::string::npos && r.find(R"("u":"0 0 0 0 0 0 tr")") != std::string::npos && r.find(R"("rel":"15 176 )") != std::string::npos);
+    for (const char* w : want) if (r.find(w) == std::string::npos) return void(std::fprintf(stderr, "%s\nnot in %s\n", w, r.c_str()));
+}
+
 // Media queries of a frame follow its size
 void test_frame_media_queries() {
     Browser b(1600, 700, true);
@@ -3087,4 +3207,8 @@ void run_css_tests() {
     test_hover_events();
     test_repaint_without_layout();
     test_frame_media_queries();
+    test_scroll_positions();
+    test_scroll_events();
+    test_scroll_styles();
+    test_offsets();
 }

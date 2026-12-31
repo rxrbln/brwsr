@@ -6026,36 +6026,17 @@ struct LayoutCtx {
             const float pb_y = box->border_box.y + st.border_top;
             const float client_w = std::max(0.0f, box->border_box.w - st.border_left - st.border_right);
             const float client_h = std::max(0.0f, box->border_box.h - st.border_top - st.border_bottom);
-            float content_r = pb_x;
-            float content_b = pb_y;
-            std::function<void(const LayoutBox&)> gather_extents = [&](const LayoutBox& b) {
-                for (const auto& r : b.inline_runs) {
-                    content_r = std::max(content_r, r.rect.x + r.rect.w);
-                    content_b = std::max(content_b, r.rect.y + r.rect.h);
-                }
-                for (const auto& ch : b.children) {
-                    if (ch->style.position == Position::Fixed) continue;
-                    content_r = std::max(content_r, ch->border_box.x + ch->border_box.w + ch->mar_r);
-                    content_b = std::max(content_b, ch->border_box.y + ch->border_box.h + ch->mar_b);
-                    if (!has_scroll_overflow(ch->style) &&
-                        ch->style.overflow_x == Overflow::Visible &&
-                        ch->style.overflow_y == Overflow::Visible) {
-                        gather_extents(*ch);
-                    }
-                }
-            };
-            gather_extents(*box);
-            float max_r = pb_x + client_w;
-            float max_b = pb_y + client_h;
-            if (content_r > pb_x) max_r = std::max(max_r, content_r + box->pad_r);
-            if (content_b > pb_y) max_b = std::max(max_b, content_b + box->pad_b);
-            box->scroll_w = std::max(client_w, max_r - pb_x);
-            box->scroll_h = std::max(client_h, max_b - pb_y);
+            const Rect all = box->content_extent();
+            const bool rtl = st.direction == Direction::Rtl; // it begins at the right and scrolls to the left
+            float over_x = rtl ? pb_x - all.x : all.x + all.w - pb_x - client_w;
+            if (all.w > 0.0f) over_x += rtl ? box->pad_l : box->pad_r;
+            const float over_y = all.y + all.h - pb_y - client_h + (all.h > 0.0f ? box->pad_b : 0.0f);
+            box->scroll_w = client_w + std::max(0.0f, over_x);
+            box->scroll_h = client_h + std::max(0.0f, over_y);
 
-            const float max_sx = std::max(0.0f, box->scroll_w - client_w);
-            const float max_sy = std::max(0.0f, box->scroll_h - client_h);
-            const float sx = std::clamp(node->scroll_left, 0.0f, max_sx);
-            const float sy = std::clamp(node->scroll_top, 0.0f, max_sy);
+            const Rect range = box->scroll_range();
+            const float sx = std::clamp(node->scroll_left, range.x, range.x + range.w);
+            const float sy = std::clamp(node->scroll_top, range.y, range.y + range.h);
             box->scroll_left = sx;
             box->scroll_top = sy;
             if (sx != 0.0f || sy != 0.0f) {
@@ -6102,7 +6083,7 @@ struct LayoutCtx {
             const Rect view = scroller ? scroller->content_box : Rect{0.0f, 0.0f, vw, vh};
             Rect area = block->content_box;
             if (block == scroller) {
-                area = {view.x - scroller->scroll_left, view.y - scroller->scroll_top, scroller->scroll_w - scroller->pad_l - scroller->pad_r,
+                area = {view.x - scroller->scroll_left + scroller->scroll_range().x, view.y - scroller->scroll_top, scroller->scroll_w - scroller->pad_l - scroller->pad_r,
                         scroller->scroll_h - scroller->pad_t - scroller->pad_b};
             }
             auto axis = [&](const Length& near, const Length& far, float pos, float size, float from, float to, float extent) {
@@ -6590,6 +6571,43 @@ bool LayoutBox::node_rect(const Node* target, Rect& out) const {
         }
     }
     return found;
+}
+
+Rect LayoutBox::content_extent() const {
+    const Rect port = padding_box();
+    float l = port.x + port.w, t = port.y, r = port.x, b = port.y;
+    const auto add = [&](float x0, float x1, float y1) {
+        l = std::min(l, x0);
+        r = std::max(r, x1);
+        b = std::max(b, y1);
+    };
+    std::vector<const LayoutBox*> todo{this};
+    while (!todo.empty()) {
+        const LayoutBox& box = *todo.back();
+        todo.pop_back();
+        for (const auto& run : box.inline_runs) add(run.rect.x, run.rect.x + run.rect.w, run.rect.y + run.rect.h);
+        for (const auto& ch : box.children) {
+            if (ch->style.position == Position::Fixed) continue;
+            const Rect& c = ch->border_box;
+            add(c.x - ch->mar_l, c.x + c.w + ch->mar_r, c.y + c.h + ch->mar_b);
+            if (ch->style.overflow_x == Overflow::Visible && ch->style.overflow_y == Overflow::Visible) todo.push_back(ch.get());
+        }
+    }
+    return {std::min(l, r), t, std::max(0.0f, r - l), b - t};
+}
+
+Rect LayoutBox::padding_box() const {
+    return {border_box.x + style.border_left, border_box.y + style.border_top, std::max(0.0f, border_box.w - style.border_left - style.border_right),
+            std::max(0.0f, border_box.h - style.border_top - style.border_bottom)};
+}
+
+Rect LayoutBox::scroll_range() const {
+    const Rect port = padding_box();
+    const auto over = [](Overflow o, float inner, float outer) {
+        return o == Overflow::Visible || o == Overflow::Clip ? 0.0f : std::max(0.0f, std::round(inner) - std::round(outer));
+    };
+    const float w = over(style.overflow_x, scroll_w, port.w);
+    return {style.direction == Direction::Rtl ? -w : 0.0f, 0.0f, w, over(style.overflow_y, scroll_h, port.h)};
 }
 
 const LayoutBox* LayoutBox::find_box(const Node* target) const {

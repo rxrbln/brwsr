@@ -93,6 +93,11 @@ struct LayoutBox {
     const Node* hit_test(float px, float py, float scroll_x = 0.0f, float scroll_y = 0.0f) const;
     const LayoutBox* find_box(const Node* target) const;
     void attach_fill_images(const ImageCache& images);
+    // Where the content is, also outside of the box; no more than the inner edge at the top
+    Rect content_extent() const;
+    Rect padding_box() const;
+    // The positions that a box with scroll_w and scroll_h can scroll to; x is below 0 from right to left
+    Rect scroll_range() const;
     bool node_rect(const Node* target, Rect& out) const; // border box, also of inline elements
 };
 

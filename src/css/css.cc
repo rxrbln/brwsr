@@ -2854,6 +2854,16 @@ PropId lookup_prop_id(std::string_view p) {
         if (p == "row-gap") return PropId::RowGap;
         return PropId::Unknown;
     case 's':
+        if (p == "scroll-behavior") return PropId::ScrollBehavior;
+        if (p.starts_with("scroll-padding") || p.starts_with("scroll-margin")) {
+            static constexpr std::string_view kEdges[] = {"", "-top", "-right", "-bottom", "-left", "-block", "-inline",
+                                                          "-block-start", "-inline-end", "-block-end", "-inline-start"};
+            const bool margin = p[7] == 'm';
+            const auto it = std::find(std::begin(kEdges), std::end(kEdges), p.substr(margin ? 13 : 14));
+            if (it == std::end(kEdges)) return PropId::Unknown;
+            const auto at = it - std::begin(kEdges);
+            return static_cast<PropId>(static_cast<int>(margin ? PropId::ScrollMargin : PropId::ScrollPadding) + (at < 7 ? at : at - 6));
+        }
         if (p == "stroke" || p == "stroke-width" || p == "stroke-opacity" ||
             p == "stroke-linecap" || p == "stroke-linejoin" ||
             p == "stroke-dasharray" || p == "stroke-dashoffset" || p == "stroke-miterlimit" ||

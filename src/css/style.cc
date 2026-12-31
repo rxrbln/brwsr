@@ -405,6 +405,40 @@ bool parse_color_or_current(std::string_view tok, Color current_color, Color& ou
     return parse_css_color_with_current(tok, current_color, out);
 }
 
+// Sets those sides of scroll-padding or scroll-margin that the property is for
+void set_scroll_edges(ComputedStyle& st, PropId pid, const Edges& to) {
+    static constexpr uint8_t kSides[] = {15, 1, 2, 4, 8, 5, 10};
+    ScrollStyle s = st.scroll ? *st.scroll : ScrollStyle{};
+    const bool margin = pid >= PropId::ScrollMargin;
+    const int sides = kSides[static_cast<int>(pid) - static_cast<int>(margin ? PropId::ScrollMargin : PropId::ScrollPadding)];
+    Edges& e = margin ? s.margin : s.padding;
+    if (sides & 1) e.top = to.top;
+    if (sides & 2) e.right = to.right;
+    if (sides & 4) e.bottom = to.bottom;
+    if (sides & 8) e.left = to.left;
+    st.scroll = std::make_shared<const ScrollStyle>(std::move(s));
+}
+
+bool parse_scroll_edges(PropId pid, std::string_view val, Edges& out, float font_px, float root_px, float vw, float vh) {
+    const bool margin = pid >= PropId::ScrollMargin;
+    const int kind = static_cast<int>(pid) - static_cast<int>(margin ? PropId::ScrollMargin : PropId::ScrollPadding);
+    const auto toks = split_css_tokens(val);
+    if (toks.empty() || toks.size() > (kind == 0 ? 4u : kind > 4 ? 2u : 1u)) return false;
+    Length v[4];
+    for (size_t i = 0; i < toks.size(); ++i) {
+        if (!parse_length(toks[i], v[i], font_px, root_px, vw, vh) || v[i].is_intrinsic() || v[i].unit == Length::Unit::Fr) return false;
+        if (margin ? v[i].is_auto() || v[i].unit == Length::Unit::Percent || v[i].calc_pct != 0.0f : v[i].unit != Length::Unit::Calc && v[i].value < 0.0f) return false;
+    }
+    const size_t n = toks.size();
+    if (kind > 4) { // start and end
+        out.top = out.left = v[0];
+        out.bottom = out.right = v[n > 1 ? 1 : 0];
+    } else {
+        out = {v[0], v[n > 1 ? 1 : 0], v[n > 2 ? 2 : 0], v[n > 3 ? 3 : n > 1 ? 1 : 0]};
+    }
+    return true;
+}
+
 // Parses `none` or a list of filter functions. Returns false for invalid or unsupported values.
 bool parse_filter_list(std::string_view val, FilterList& out, Color current_color,
                        float font_px, float root_px, float vw, float vh) {
@@ -1518,6 +1552,20 @@ void apply_css_wide_keyword(ComputedStyle& st, const ComputedStyle* parent, Prop
     case PropId::ColumnRuleColor: reset(&S::column_rule_color, &S::column_rule_color_set); break;
     case PropId::ColumnSpan: reset(&S::column_span_all); break;
     case PropId::BreakInside: reset(&S::break_inside_avoid); break;
+    case PropId::ScrollBehavior: {
+        ScrollStyle s = st.scroll ? *st.scroll : ScrollStyle{};
+        s.smooth = reset_src.scroll && reset_src.scroll->smooth;
+        st.scroll = std::make_shared<const ScrollStyle>(std::move(s));
+        break;
+    }
+    case PropId::ScrollPadding: case PropId::ScrollPaddingTop: case PropId::ScrollPaddingRight: case PropId::ScrollPaddingBottom:
+    case PropId::ScrollPaddingLeft: case PropId::ScrollPaddingBlock: case PropId::ScrollPaddingInline:
+    case PropId::ScrollMargin: case PropId::ScrollMarginTop: case PropId::ScrollMarginRight: case PropId::ScrollMarginBottom:
+    case PropId::ScrollMarginLeft: case PropId::ScrollMarginBlock: case PropId::ScrollMarginInline: {
+        const ScrollStyle from = reset_src.scroll ? *reset_src.scroll : ScrollStyle{};
+        set_scroll_edges(st, pid, pid >= PropId::ScrollMargin ? from.margin : from.padding);
+        break;
+    }
     case PropId::GridTemplateColumns:
         reset(&S::grid_cols, &S::grid_col_lines, &S::grid_cols_repeat, &S::grid_subgrid_cols);
         break;
@@ -2171,6 +2219,7 @@ bool known_keyword(PropId pid, std::string_view val) {
     case PropId::OverflowWrap:
     case PropId::WordWrap: return any({"normal", "break-word", "anywhere"});
     case PropId::FlexDirection: return any({"row", "row-reverse", "column", "column-reverse"});
+    case PropId::ScrollBehavior: return any({"auto", "smooth"});
     case PropId::FlexWrap: return any({"nowrap", "wrap", "wrap-reverse"});
     default: return true;
     }
@@ -4004,6 +4053,18 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
     case PropId::ColumnSpan:
         if (ascii_ieq(val, "all")) st.column_span_all = true;
         else if (ascii_ieq(val, "none")) st.column_span_all = false;
+        break;
+    case PropId::ScrollBehavior: {
+        ScrollStyle s = st.scroll ? *st.scroll : ScrollStyle{};
+        s.smooth = ascii_ieq(val, "smooth");
+        st.scroll = std::make_shared<const ScrollStyle>(std::move(s));
+        break;
+    }
+    case PropId::ScrollPadding: case PropId::ScrollPaddingTop: case PropId::ScrollPaddingRight: case PropId::ScrollPaddingBottom:
+    case PropId::ScrollPaddingLeft: case PropId::ScrollPaddingBlock: case PropId::ScrollPaddingInline:
+    case PropId::ScrollMargin: case PropId::ScrollMarginTop: case PropId::ScrollMarginRight: case PropId::ScrollMarginBottom:
+    case PropId::ScrollMarginLeft: case PropId::ScrollMarginBlock: case PropId::ScrollMarginInline:
+        if (Edges e; parse_scroll_edges(pid, val, e, fp, root_font, vw, vh)) set_scroll_edges(st, pid, e);
         break;
     case PropId::BreakInside:
         if (ascii_ieq(val, "avoid") || ascii_ieq(val, "avoid-column") || ascii_ieq(val, "avoid-page")) {
@@ -6232,6 +6293,7 @@ StyleChange compare_styles(const ComputedStyle& a, const ComputedStyle& b) {
     ComputedStyle t = a;
     // Neither layout nor paint reads these
     t.custom_props = b.custom_props;
+    t.scroll = b.scroll;
     t.animation_name = b.animation_name;
     t.animation_duration = b.animation_duration;
     t.animation_delay = b.animation_delay;

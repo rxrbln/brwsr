@@ -278,6 +278,13 @@ struct Edges {
     bool operator==(const Edges&) const = default;
 };
 
+// scroll-behavior, scroll-padding, scroll-margin
+struct ScrollStyle {
+    bool  smooth = false;
+    Edges padding{Length::auto_len(), Length::auto_len(), Length::auto_len(), Length::auto_len()};
+    Edges margin;
+};
+
 struct BoxShadow {
     float offset_x = 0, offset_y = 0, blur = 0, spread = 0;
     Color color = Color::clear();
@@ -435,6 +442,7 @@ struct ComputedStyle {
     bool      visually_hidden = false; // clip: rect(0,0,0,0) / sr-only
     ClipPath  clip_path;               // geometric clip-path: inset/circle/ellipse/polygon
     std::shared_ptr<const FilterList> filters; // CSS filter functions in order, null for none
+    std::shared_ptr<const ScrollStyle> scroll; // null for the initial values
     float     backdrop_blur = 0.0f;    // backdrop-filter: blur(Npx)
     BlendMode mix_blend_mode = BlendMode::Normal;
     FillStyleRef mask; // mask-image and its placement

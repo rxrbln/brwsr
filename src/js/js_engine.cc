@@ -274,6 +274,10 @@ struct DomBridge {
     JsEngine::FrameFragmentHandler* frame_fragment_handler = nullptr;
     bool placing_frame = false; // the browser sets the address of a frame
     JsEngine::HistoryHandlers* history = nullptr;
+    JsEngine::ScrollHandlers* scrolling = nullptr;
+    struct Scrolled { NodeRef target; bool moved, ended; };
+    std::vector<Scrolled> scrolled; // for the next frame
+    bool viewport_resized = false, viewport_scrolled = false; // events of visualViewport for the next frame
     JsEngine::MediaOpHandler* media_op_handler = nullptr;
     JsEngine::MediaAppendHandler* media_append_handler = nullptr;
     JsEngine::AudioDecodeHandler* audio_decode_handler = nullptr;
@@ -1014,6 +1018,26 @@ Node* unwrap_node(JSRuntime* rt, JSVal v) {
 
 bool is_inert_document(const DomBridge* b, const Node* n) {
     return n && !b->inert_documents.empty() && b->inert_documents.count(n->id);
+}
+
+// The time that a script waits for layout does not count, up to a limit
+template <typename F> bool with_layout_grace(JSRuntime& rt, DomBridge& br, F&& query) {
+    const double t0 = vmNowMs();
+    const bool ok = query();
+    const double dt = vmNowMs() - t0;
+    if (rt.execDeadlineMs > 0.0 && dt > 5.0) {
+        if (rt.execDeadlineMs != br.layout_grace_deadline_ms) {
+            br.layout_grace_deadline_ms = rt.execDeadlineMs;
+            br.layout_grace_used_ms = 0.0;
+        }
+        const double add = std::min(dt, std::max(0.0, 1200.0 - br.layout_grace_used_ms));
+        if (add > 0.0) {
+            rt.execDeadlineMs += add;
+            br.layout_grace_deadline_ms = rt.execDeadlineMs;
+            br.layout_grace_used_ms += add;
+        }
+    }
+    return ok;
 }
 
 // The root of the document a method of Document is called on
@@ -6226,10 +6250,45 @@ constexpr const char* kWebApiPrelude = R"JS(
     return new DOMRect(0, 0, this.offsetWidth || 0, this.offsetHeight || 0);
   };
   Element.prototype.getClientRects = function() { return [this.getBoundingClientRect()]; };
-  Element.prototype.scroll = function() {};
-  Element.prototype.scrollTo = function() {};
-  Element.prototype.scrollBy = function() {};
-  Element.prototype.scrollIntoView = function() {};
+  // --- CSSOM View: scrolling. A document stands for its viewport. ---
+  const _scrollMetrics = (n) => n && typeof _H.__brwsr_scroll_metrics === 'function' ? _H.__brwsr_scroll_metrics(n) : null;
+  const _scrollNumber = (v) => { v = +v; return isFinite(v) ? v : 0; };
+  const _scrollBehaviors = ['auto', 'instant', 'smooth'], _scrollAligns = ['start', 'center', 'end', 'nearest'];
+  const _choice = (list, v, other) => { const i = v === undefined ? -1 : list.indexOf(String(v)); return i < 0 ? other : i; };
+  const _scrollNode = (n, x, y, how) => { if (n && typeof _H.__brwsr_scroll_to === 'function') _H.__brwsr_scroll_to(n, x, y, how); };
+  // scroll(x, y) or scroll({left, top, behavior})
+  function _scrollCall(n, args, by) {
+    let x = NaN, y = NaN, how = 0;
+    if (args.length > 1) { x = _scrollNumber(args[0]); y = _scrollNumber(args[1]); }
+    else {
+      const o = args[0];
+      if (o === null || typeof o !== 'object') return;
+      if (o.left !== undefined) x = _scrollNumber(o.left);
+      if (o.top !== undefined) y = _scrollNumber(o.top);
+      how = _choice(_scrollBehaviors, o.behavior, 0);
+    }
+    if (by) {
+      const m = _scrollMetrics(n);
+      if (!m) return;
+      x += m[0]; y += m[1];
+    }
+    _scrollNode(n, x, y, how);
+  }
+  _H.__brwsr_scroll_call = _scrollCall;
+  Object.assign(Element.prototype, {
+    scroll(x, y) { _scrollCall(this, arguments, false); },
+    scrollTo(x, y) { _scrollCall(this, arguments, false); },
+    scrollBy(x, y) { _scrollCall(this, arguments, true); },
+    scrollIntoView(arg) {
+      if (typeof _H.__brwsr_scroll_into_view !== 'function') return;
+      const o = arg !== null && typeof arg === 'object' ? arg : { block: arg === undefined || arg ? 'start' : 'end' };
+      _H.__brwsr_scroll_into_view(this, _choice(_scrollAligns, o.block, 0), _choice(_scrollAligns, o.inline, 3), _choice(_scrollBehaviors, o.behavior, 0));
+    },
+    scrollIntoViewIfNeeded(center) {
+      const how = center === undefined || center ? 4 : 5;
+      if (typeof _H.__brwsr_scroll_into_view === 'function') _H.__brwsr_scroll_into_view(this, how, how, 0);
+    }
+  });
   Element.prototype.setAttributeNS = function(_ns, name, value) {
     const k = String(name || '');
     const ci = k.indexOf(':');
@@ -6779,21 +6838,37 @@ constexpr const char* kWebApiPrelude = R"JS(
     }
     return 0;
   }
-  for (const wProp of ['clientWidth', 'offsetWidth', 'scrollWidth']) {
-    Object.defineProperty(Element.prototype, wProp, {
-      get() { return _elemWidth(this); },
-      configurable: true
+  Object.defineProperty(Element.prototype, 'offsetWidth', { get() { return _elemWidth(this); }, configurable: true });
+  Object.defineProperty(Element.prototype, 'offsetHeight', { get() { return _elemHeight(this); }, configurable: true });
+  // Places in what __brwsr_scroll_metrics() returns; an inline element has no such box, but one that is not laid out yet may have a size
+  [['clientLeft', 4], ['clientTop', 5], ['clientWidth', 6, _elemWidth], ['clientHeight', 7, _elemHeight],
+   ['scrollWidth', 2, _elemWidth], ['scrollHeight', 3, _elemHeight]].forEach(([name, at, other]) => {
+    Object.defineProperty(Element.prototype, name, {
+      get() {
+        const m = _scrollMetrics(this);
+        if (m) return Math.round(m[at]);
+        return other && !(typeof _H.__brwsr_layout_rect === 'function' && _H.__brwsr_layout_rect(this)) ? other(this) : 0;
+      },
+      enumerable: true, configurable: true
     });
-  }
-  for (const hProp of ['clientHeight', 'offsetHeight', 'scrollHeight']) {
-    Object.defineProperty(Element.prototype, hProp, {
-      get() { return _elemHeight(this); },
-      configurable: true
+  });
+  [['scrollLeft', 0], ['scrollTop', 1]].forEach(([name, at]) => {
+    Object.defineProperty(Element.prototype, name, {
+      get() { const m = _scrollMetrics(this); return m ? m[at] : 0; },
+      set(v) { v = _scrollNumber(v); _scrollNode(this, at ? NaN : v, at ? v : NaN, 0); },
+      enumerable: true, configurable: true
     });
+  });
+  function _offsetOf(el, at) {
+    if (typeof _H.__brwsr_offset !== 'function' || !el.isConnected || el === el.ownerDocument.body) return 0;
+    const parent = el.offsetParent;
+    // <body> counts from the page, unless it is positioned itself
+    const from = parent && (parent !== el.ownerDocument.body || _compPropFast(parent, 'position') !== 'static') ? parent : null;
+    const at_ = _H.__brwsr_offset(el, from);
+    return at_ ? Math.round(at_[at]) : 0;
   }
-  for (const m of ['offsetTop', 'offsetLeft', 'clientTop', 'clientLeft', 'scrollTop', 'scrollLeft']) {
-    Object.defineProperty(Element.prototype, m, { value: 0, writable: true, configurable: true });
-  }
+  Object.defineProperty(HTMLElement.prototype, 'offsetLeft', { get() { return _offsetOf(this, 0); }, enumerable: true, configurable: true });
+  Object.defineProperty(HTMLElement.prototype, 'offsetTop', { get() { return _offsetOf(this, 1); }, enumerable: true, configurable: true });
   function _compPropFast(el, prop) {
     if (el && typeof _H.__brwsr_computed_style === 'function') {
       const v = _H.__brwsr_computed_style(el, prop, '');
@@ -6820,7 +6895,7 @@ constexpr const char* kWebApiPrelude = R"JS(
         if (_compPropFast(p, 'display') === 'none') return null;
         if (p === body || p === root) return p;
         const pos = _compPropFast(p, 'position');
-        if (pos && pos !== 'static') return p;
+        if ((pos && pos !== 'static') || !/^(?:none)?$/.test(_compPropFast(p, 'transform'))) return p;
         if (selfStatic) {
           const tag = p.localName;
           if (tag === 'td' || tag === 'th' || tag === 'table') return p;
@@ -6964,8 +7039,10 @@ constexpr const char* kWebApiPrelude = R"JS(
     configurable: true
   });
 
-  HTMLElement.prototype.focus = function() {
+  HTMLElement.prototype.focus = function(options) {
     if (typeof _H.__brwsr_focus === 'function') _H.__brwsr_focus(this);
+    if (!(options && options.preventScroll) && this.isConnected && this.ownerDocument.activeElement === this &&
+        typeof _H.__brwsr_scroll_into_view === 'function') _H.__brwsr_scroll_into_view(this, 4, 4, 0);
   };
   HTMLElement.prototype.blur = function() {
     if (typeof _H.__brwsr_blur === 'function') _H.__brwsr_blur(this);
@@ -9478,18 +9555,15 @@ R"JS(
       frameElement: iframe,
       frames: null,
       name: iframe.getAttribute('name') || '',
-      innerWidth: parseInt(iframe.getAttribute('width'), 10) || 800,
-      innerHeight: parseInt(iframe.getAttribute('height'), 10) || 600,
-      outerWidth: parseInt(iframe.getAttribute('width'), 10) || 800,
-      outerHeight: parseInt(iframe.getAttribute('height'), 10) || 600,
+      get innerWidth() { return iframe.clientWidth; },
+      get innerHeight() { return iframe.clientHeight; },
+      get outerWidth() { return G.outerWidth; },
+      get outerHeight() { return G.outerHeight; },
       devicePixelRatio: _dpr,
       scrollX: 0, scrollY: 0, pageXOffset: 0, pageYOffset: 0,
-      scrollTo(x, y) {
-        if (x && typeof x === 'object') { own.scrollX = own.pageXOffset = +x.left || 0; own.scrollY = own.pageYOffset = +x.top || 0; }
-        else { own.scrollX = own.pageXOffset = +x || 0; own.scrollY = own.pageYOffset = +y || 0; }
-      },
-      scrollBy(dx, dy) { own.scrollTo(own.scrollX + (+dx || 0), own.scrollY + (+dy || 0)); },
-      scroll(x, y) { own.scrollTo(x, y); },
+      scrollTo(x, y) { _H.__brwsr_scroll_call(own.document, arguments, false); },
+      scrollBy(x, y) { _H.__brwsr_scroll_call(own.document, arguments, true); },
+      scroll(x, y) { _H.__brwsr_scroll_call(own.document, arguments, false); },
       focus() {}, blur() {}, close() {},
       addEventListener(type, fn, opts) {
         if (typeof fn !== 'function' && !(fn && typeof fn.handleEvent === 'function')) return;
@@ -9732,7 +9806,9 @@ R"JS(
 #include "frame_windows.js.h"
 #include "iframe_element.js.h"
 R"JS(
-  G.scroll = function() {}; G.scrollTo = function() {}; G.scrollBy = function() {};
+  G.scroll = function scroll(x, y) { _H.__brwsr_scroll_call(G.document, arguments, false); };
+  G.scrollTo = function scrollTo(x, y) { _H.__brwsr_scroll_call(G.document, arguments, false); };
+  G.scrollBy = function scrollBy(x, y) { _H.__brwsr_scroll_call(G.document, arguments, true); };
   G.open = function() { return null; }; G.close = function() {};
   G.focus = function() {}; G.blur = function() {};
   G.alert = function() {}; G.confirm = function() { return false; };
@@ -9754,6 +9830,7 @@ R"JS(
   const _cssSides = ['top', 'right', 'bottom', 'left'];
   const _cssShorthands = {
     'padding': _cssSides.map(s => 'padding-' + s), 'margin': _cssSides.map(s => 'margin-' + s), 'inset': _cssSides,
+    'scroll-padding': _cssSides.map(s => 'scroll-padding-' + s), 'scroll-margin': _cssSides.map(s => 'scroll-margin-' + s),
     'border-width': _cssSides.map(s => 'border-' + s + '-width'), 'border-style': _cssSides.map(s => 'border-' + s + '-style'),
     'border-color': _cssSides.map(s => 'border-' + s + '-color'),
     'outline': ['outline-color', 'outline-style', 'outline-width'], 'flex-flow': ['flex-direction', 'flex-wrap'],
@@ -23258,21 +23335,7 @@ void init_dom_bindings(DomBridge* b) {
         Node* n = unwrap_node(r, a[0]);
         if (!n) return JS_NULL;
         float x = 0, y = 0, w = 0, h = 0;
-        const double t0 = vmNowMs();
-        const bool ok = (*br->layout_rect_query)(n, x, y, w, h);
-        const double dt = vmNowMs() - t0;
-        if (r->execDeadlineMs > 0.0 && dt > 5.0) {
-            if (r->execDeadlineMs != br->layout_grace_deadline_ms) {
-                br->layout_grace_deadline_ms = r->execDeadlineMs;
-                br->layout_grace_used_ms = 0.0;
-            }
-            const double add = std::min(dt, std::max(0.0, 1200.0 - br->layout_grace_used_ms));
-            if (add > 0.0) {
-                r->execDeadlineMs += add;
-                br->layout_grace_deadline_ms = r->execDeadlineMs;
-                br->layout_grace_used_ms += add;
-            }
-        }
+        const bool ok = with_layout_grace(*r, *br, [&] { return (*br->layout_rect_query)(n, x, y, w, h); });
         if (!ok) return JS_NULL;
         JSArray* arr = r->newArray(4);
         arr->data[0] = fromNum(x);
@@ -23282,6 +23345,52 @@ void init_dom_bindings(DomBridge* b) {
         arr->len = 4;
         return fromPtr(TAG_ARR, arr);
     }, "__brwsr_layout_rect"));
+
+    // (element or document) -> [x, y, width, height, left, top, view width, view height] or null
+    set_hook(b, rt, "__brwsr_scroll_metrics", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        auto* br = get_bridge(r);
+        Node* n = br && br->scrolling && br->scrolling->metrics && argc > 0 ? unwrap_node(r, a[0]) : nullptr;
+        JsEngine::ScrollMetrics m;
+        if (!n || !with_layout_grace(*r, *br, [&] { return br->scrolling->metrics(*n, m); })) return JS_NULL;
+        JSArray* arr = r->newArray(8);
+        size_t at = 0;
+        for (const float v : {m.x, m.y, m.width, m.height, m.left, m.top, m.view_w, m.view_h}) arr->data[at++] = fromNum(v);
+        return fromPtr(TAG_ARR, arr);
+    }, "__brwsr_scroll_metrics"));
+    // (element, offset parent or null) -> [x, y] or null
+    set_hook(b, rt, "__brwsr_offset", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        auto* br = get_bridge(r);
+        Node* n = br && br->scrolling && br->scrolling->offset && argc > 1 ? unwrap_node(r, a[0]) : nullptr;
+        float x = 0.0f, y = 0.0f;
+        if (!n || !with_layout_grace(*r, *br, [&] { return br->scrolling->offset(*n, unwrap_node(r, a[1]), x, y); })) return JS_NULL;
+        JSArray* arr = r->newArray(2);
+        arr->data[0] = fromNum(x);
+        arr->data[1] = fromNum(y);
+        return fromPtr(TAG_ARR, arr);
+    }, "__brwsr_offset"));
+    // (element or document, x, y, behavior); NaN stays as it is
+    set_hook(b, rt, "__brwsr_scroll_to", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        auto* br = get_bridge(r);
+        Node* n = br && br->scrolling && br->scrolling->scroll_to && argc > 3 ? unwrap_node(r, a[0]) : nullptr;
+        if (!n || !isNum(a[1]) || !isNum(a[2]) || !isNum(a[3])) return JS_UNDEF;
+        with_layout_grace(*r, *br, [&] {
+            br->scrolling->scroll_to(*n, static_cast<float>(asNum(a[1])), static_cast<float>(asNum(a[2])), static_cast<JsEngine::ScrollBehavior>(static_cast<int>(asNum(a[3]))));
+            return true;
+        });
+        return JS_UNDEF;
+    }, "__brwsr_scroll_to"));
+    // (element, block, inline, behavior)
+    set_hook(b, rt, "__brwsr_scroll_into_view", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        auto* br = get_bridge(r);
+        Node* n = br && br->scrolling && br->scrolling->into_view && argc > 3 ? unwrap_node(r, a[0]) : nullptr;
+        if (!n || !isNum(a[1]) || !isNum(a[2]) || !isNum(a[3])) return JS_UNDEF;
+        const auto align = [](JSVal v) { return static_cast<JsEngine::ScrollAlign>(static_cast<int>(asNum(v))); };
+        with_layout_grace(*r, *br, [&] {
+            br->scrolling->into_view(*n, align(a[1]), align(a[2]), static_cast<JsEngine::ScrollBehavior>(static_cast<int>(asNum(a[3]))));
+            return true;
+        });
+        return JS_UNDEF;
+    }, "__brwsr_scroll_into_view"));
 
     set_hook(b, rt, "__brwsr_token_list", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
         auto* br = get_bridge(r);
@@ -24951,6 +25060,7 @@ struct JsEngine::Impl {
     JsEngine::LinkHandler link_handler;
     JsEngine::FrameFragmentHandler frame_fragment_handler;
     JsEngine::HistoryHandlers history;
+    JsEngine::ScrollHandlers scrolling;
     JsEngine::MediaOpHandler media_op_handler;
     JsEngine::MediaAppendHandler media_append_handler;
     JsEngine::AudioDecodeHandler audio_decode_handler;
@@ -25346,6 +25456,8 @@ void JsEngine::set_link_handler(LinkHandler fn) {
     _impl->link_handler = std::move(fn);
 }
 
+void JsEngine::set_scroll_handlers(ScrollHandlers handlers) { _impl->scrolling = std::move(handlers); }
+
 void JsEngine::set_history_handlers(HistoryHandlers fns) {
     _impl->history = std::move(fns);
 }
@@ -25642,6 +25754,7 @@ std::shared_ptr<RuntimeState> JsEngine::Impl::create(Document* doc, const std::s
     st->bridge.link_handler = &link_handler;
     st->bridge.frame_fragment_handler = &frame_fragment_handler;
     st->bridge.history = &history;
+    st->bridge.scrolling = &scrolling;
     st->bridge.media_op_handler = &media_op_handler;
     st->bridge.media_append_handler = &media_append_handler;
     st->bridge.audio_decode_handler = &audio_decode_handler;
@@ -26228,9 +26341,8 @@ template <typename State, typename F> bool host_call(const std::shared_ptr<State
 bool fire_window_event(DomBridge& br, JSRuntime& rt, std::string_view event_type);
 } // namespace
 
-bool JsEngine::scroll_iframe_window(Node* iframe, float y) {
-    return send_iframe_window(iframe, "scroll", {}, {}, y);
-}
+
+void JsEngine::set_frame_scroll(Node* iframe, float y) { send_iframe_window(iframe, {}, {}, {}, y); }
 
 bool JsEngine::dispatch_iframe_window_event(Node* iframe, std::string_view event_type, std::string_view old_url, std::string_view new_url) {
     return send_iframe_window(iframe, event_type, old_url, new_url, -1.0f);
@@ -26241,15 +26353,19 @@ bool JsEngine::send_iframe_window(Node* iframe, std::string_view event_type, std
     if (!state || !state->rt || state->bridge.detached || !iframe || !iframe->iframe_doc) return false;
     if (state->bridge.doc == iframe->iframe_doc.get())
         return host_call(state, 2000.0, false, [&](DomBridge& br, JSRuntime& rt) {
-            if (new_url.empty() && scroll_y < 0.0f) return fire_window_event(br, rt, event_type);
-            JSVal roots[5] = {get_hook(&br, &rt, "__brwsr_frame_event"), JS_UNDEF, JS_UNDEF, JS_UNDEF, fromNum(scroll_y)};
-            GcFrame gf{rt.gcTop, roots, 5};
+            if (event_type.empty()) {
+                for (const char* name : {"scrollY", "pageYOffset"}) storeGlobalSlot(&rt, rt.internGlobal(name), fromNum(scroll_y));
+                return true;
+            }
+            if (new_url.empty()) return fire_window_event(br, rt, event_type);
+            JSVal roots[4] = {get_hook(&br, &rt, "__brwsr_frame_event"), JS_UNDEF, JS_UNDEF, JS_UNDEF};
+            GcFrame gf{rt.gcTop, roots, 4};
             rt.gcTop = &gf;
             roots[1] = fromPtr(TAG_STR, rt.newString(event_type));
             roots[2] = fromPtr(TAG_STR, rt.newString(old_url));
             roots[3] = fromPtr(TAG_STR, rt.newString(new_url));
             if (!new_url.empty()) br.url = std::string(new_url);
-            rt.call(roots[0], rt.globalThisVal, &roots[1], 4);
+            rt.call(roots[0], rt.globalThisVal, &roots[1], 3);
             rt.drainMicrotasks();
             rt.gcTop = gf.prev;
             return true;
@@ -26288,7 +26404,7 @@ bool JsEngine::send_iframe_window(Node* iframe, std::string_view event_type, std
             for (const char* name : {"scrollY", "pageYOffset"})
                 if (isTag(own, TAG_OBJ)) rt.setObjProp(asPtr<JSObject>(own), rt.internProp(name), fromNum(scroll_y));
         }
-        JSVal disp = rt.getProp(roots[1], rt.internProp("dispatchEvent"));
+        JSVal disp = event_type.empty() ? JS_UNDEF : rt.getProp(roots[1], rt.internProp("dispatchEvent"));
         if (isTag(disp, TAG_FUNC)) {
             JSObject* ev = rt.newObject(0, rt.eventProto ? rt.eventProto : rt.objProto);
             roots[2] = fromPtr(TAG_OBJ, ev);
@@ -26459,8 +26575,9 @@ bool has_mouse_or_pointer_listener(DomBridge& br, JSRuntime& rt, Node* target, s
 }
 
 bool fire_event(DomBridge& br, JSRuntime& rt, Node* target, std::string_view event_type, bool* out_default_prevented) {
+    const bool scroll = event_type == "scroll" || event_type == "scrollend";
     bool bubbles = !(event_type == "load" || event_type == "error" || event_type == "readystatechange" ||
-                     event_type == "focus" || event_type == "blur" || event_type == "scroll" ||
+                     event_type == "focus" || event_type == "blur" || (scroll && target && target->is_element()) ||
                      event_type == "resize" || event_type == "mouseenter" || event_type == "mouseleave" ||
                      event_type == "pointerenter" || event_type == "pointerleave");
 
@@ -26470,7 +26587,7 @@ bool fire_event(DomBridge& br, JSRuntime& rt, Node* target, std::string_view eve
     rt.gcTop = &gf;
     rt.setObjProp(ev, br.pid_ev_type, fromPtr(TAG_STR, rt.newString(event_type)));
     rt.setObjProp(ev, br.pid_ev_bubbles, bubbles ? JS_TRUE : JS_FALSE);
-    rt.setObjProp(ev, br.pid_ev_cancelable, JS_TRUE);
+    rt.setObjProp(ev, br.pid_ev_cancelable, scroll ? JS_FALSE : JS_TRUE);
     rt.setObjProp(ev, br.pid_ev_composed, JS_TRUE);
     rt.setObjProp(ev, br.pid_ev_defaultPrevented, JS_FALSE);
     rt.setObjProp(ev, br.pid_ev_target, JS_NULL);
@@ -26790,7 +26907,19 @@ bool fire_window_event(DomBridge& br, JSRuntime& rt, std::string_view event_type
     return handled;
 }
 
-void sync_viewport(JSRuntime& rt, float offset_x, float offset_y, float page_x, float page_y,
+void fire_visual_viewport_event(JSRuntime& rt, const char* type) {
+    const JSVal vv = rt.globals[rt.internGlobal("visualViewport")];
+    if (!isTag(vv, TAG_OBJ)) return;
+    JSObject* o = asPtr<JSObject>(vv);
+    const JSVal fn = rt.getObjProp(o, rt.internProp("dispatchEvent"));
+    if (!isTag(fn, TAG_FUNC)) return;
+    JSObject* ev = rt.newObject(0, rt.eventProto ? rt.eventProto : rt.objProto);
+    rt.setObjProp(ev, rt.internProp("type"), fromPtr(TAG_STR, rt.newString(type)));
+    fire_vv_event_safe(&rt, o, vv, fn, fromPtr(TAG_OBJ, ev), rt.internProp(std::string("on") + type));
+}
+
+// in_script: the events wait for the next frame
+void sync_viewport(DomBridge& br, JSRuntime& rt, bool in_script, float offset_x, float offset_y, float page_x, float page_y,
                    float width, float height, float scale) {
     JSVal vv = rt.globals[rt.internGlobal("visualViewport")];
     if (!isTag(vv, TAG_OBJ)) return;
@@ -26811,19 +26940,15 @@ void sync_viewport(JSRuntime& rt, float offset_x, float offset_y, float page_x, 
     storeGlobalSlot(&rt, rt.internGlobal("scrollY"), fromNum(page_y));
     storeGlobalSlot(&rt, rt.internGlobal("pageXOffset"), fromNum(page_x));
     storeGlobalSlot(&rt, rt.internGlobal("pageYOffset"), fromNum(page_y));
-    auto fire_vv = [&](const char* type) {
-        JSVal fn = rt.getObjProp(o, rt.internProp("dispatchEvent"));
-        if (!isTag(fn, TAG_FUNC)) return;
-        JSObject* ev = rt.newObject(0, rt.eventProto ? rt.eventProto : rt.objProto);
-        rt.setObjProp(ev, rt.internProp("type"), fromPtr(TAG_STR, rt.newString(type)));
-        u32 on_pid = rt.internProp(std::string("on") + type);
-        JSVal arg = fromPtr(TAG_OBJ, ev);
-        fire_vv_event_safe(&rt, o, vv, fn, arg, on_pid);
-    };
-    if (std::fabs(prev_s - scale) > 1e-3 || std::fabs(prev_w - width) > 0.5 || std::fabs(prev_h - height) > 0.5)
-        fire_vv("resize");
-    if (std::fabs(prev_px - page_x) > 0.5 || std::fabs(prev_py - page_y) > 0.5)
-        fire_vv("scroll");
+    const bool resized = std::fabs(prev_s - scale) > 1e-3 || std::fabs(prev_w - width) > 0.5 || std::fabs(prev_h - height) > 0.5;
+    const bool scrolled = std::fabs(prev_px - page_x) > 0.5 || std::fabs(prev_py - page_y) > 0.5;
+    if (in_script) {
+        br.viewport_resized |= resized;
+        br.viewport_scrolled |= scrolled;
+        return;
+    }
+    if (resized) fire_visual_viewport_event(rt, "resize");
+    if (scrolled) fire_visual_viewport_event(rt, "scroll");
 }
 
 constexpr double kHandlerBudgetMs = 60000.0; // as for a timer
@@ -27250,8 +27375,9 @@ void JsEngine::end_drag_session() {
 
 void JsEngine::sync_visual_viewport(float offset_x, float offset_y, float page_x, float page_y,
                                     float width, float height, float scale) {
-    host_call(_impl->runtimes.page(), 3000.0, false, [&](DomBridge&, JSRuntime& rt) {
-        sync_viewport(rt, offset_x, offset_y, page_x, page_y, width, height, scale);
+    const bool in_script = script_running();
+    host_call(_impl->runtimes.page(), 3000.0, false, [&](DomBridge& br, JSRuntime& rt) {
+        sync_viewport(br, rt, in_script, offset_x, offset_y, page_x, page_y, width, height, scale);
         return true;
     });
 }
@@ -27270,9 +27396,37 @@ void advance_clock(JSRuntime& rt, DomBridge& br, double ms) {
     br.clock_offset_ms += ms;
 }
 
+// CSSOM View "run the scroll steps": one event for all that an element or a document was scrolled since the last frame
+void run_scroll_steps(JSRuntime& rt, DomBridge& br) {
+    if (br.viewport_resized || br.viewport_scrolled) {
+        const bool resized = std::exchange(br.viewport_resized, false), scrolled = std::exchange(br.viewport_scrolled, false);
+        run_guarded(rt, br, [&] {
+            if (resized) fire_visual_viewport_event(rt, "resize");
+            if (scrolled) fire_visual_viewport_event(rt, "scroll");
+        });
+    }
+    if (br.scrolled.empty()) return;
+    const auto list = std::exchange(br.scrolled, {});
+    for (const auto& s : list) {
+        for (const bool end : {false, true}) {
+            if (br.detached || !br.doc) return;
+            if (!s.target || !(end ? s.ended : s.moved)) continue;
+            const Document* doc = s.target->owner_doc;
+            if (!s.target->connected && !(doc && s.target.get() == doc->root.get())) continue;
+            fire_event(br, rt, s.target.get() == br.doc->root.get() ? nullptr : s.target.get(), end ? "scrollend" : "scroll", nullptr);
+            if (!br.detached && (!rt.microtasks.empty() || !rt.nextTicks.empty())) drain_microtasks_safe(rt);
+        }
+    }
+}
+
+bool frame_is_due(const DomBridge& br) {
+    return !br.frame_callbacks.empty() || !br.scrolled.empty() || br.viewport_resized || br.viewport_scrolled;
+}
+
 // HTML "run the animation frame callbacks": one timestamp, callbacks requested meanwhile wait for the next frame.
 void run_frame_callbacks(JSRuntime& rt, DomBridge& br) {
-    if (br.frame_callbacks.empty() || !br.frame_running.empty()) return;
+    if (br.frame_running.empty()) run_scroll_steps(rt, br);
+    if (br.detached || br.frame_callbacks.empty() || !br.frame_running.empty()) return;
     const double now = vmNowMs();
     br.next_frame_ms = (now - br.next_frame_ms > kFrameMs) ? now + kFrameMs : br.next_frame_ms + kFrameMs;
     const double ts = now - rt.startTimeMs;
@@ -27359,7 +27513,7 @@ void JsEngine::tree_changed_by_host() {
 static bool runtime_has_work(const JSRuntime& rt, const DomBridge& br) {
     if (br.detached) return false;
     if (!rt.microtasks.empty() || !rt.nextTicks.empty()) return true;
-    if (rt.hasActiveTimers() || !br.frame_callbacks.empty()) return true;
+    if (rt.hasActiveTimers() || frame_is_due(br)) return true;
     if (!br.websockets.empty() || !br.dirty_webgl_nodes.empty()) return true;
     if (rt.hasPendingWasmAsync()) return true;
     // In real time the transport wakes the host up
@@ -27389,6 +27543,36 @@ void JsEngine::run_animation_frame() {
     }
 }
 
+void JsEngine::scrolled(Node* target, bool ended) {
+    const auto state = target ? _impl->of(target) : nullptr;
+    if (!state || state->bridge.detached) return;
+    auto& list = state->bridge.scrolled;
+    const auto it = std::find_if(list.begin(), list.end(), [&](const auto& s) { return s.target.get() == target; });
+    if (it == list.end()) list.push_back({NodeRef(target), true, ended});
+    else it->moved = true, it->ended = ended;
+}
+
+void JsEngine::scroll_ended(Node* target) {
+    const auto state = target ? _impl->of(target) : nullptr;
+    if (!state || state->bridge.detached) return;
+    auto& list = state->bridge.scrolled;
+    const auto it = std::find_if(list.begin(), list.end(), [&](const auto& s) { return s.target.get() == target; });
+    if (it == list.end()) list.push_back({NodeRef(target), false, true});
+    else it->ended = true;
+}
+
+void JsEngine::run_scroll_steps() {
+    if (script_running()) return;
+    for (const auto& state : _impl->runtimes.all()) {
+        if (!state->rt || state->bridge.detached) continue;
+        const RunningScope running(state->bridge);
+        const ScopedExecDeadline guard(*state->rt, 60000.0);
+        brwsr::run_scroll_steps(*state->rt, state->bridge);
+    }
+}
+
+bool JsEngine::script_running() const { return _impl->state.running != nullptr; }
+
 double JsEngine::next_wakeup_ms() const {
     const auto all = _impl->runtimes.all();
     if (all.empty()) return -1.0;
@@ -27398,7 +27582,7 @@ double JsEngine::next_wakeup_ms() const {
         if (state->bridge.detached) continue;
         if (state->bridge.resized) return 0.0;
         if (!state->rt->timers.empty()) due = std::min(due, state->rt->timers.front().fireAtMs);
-        if (!state->bridge.frame_callbacks.empty()) due = std::min(due, state->bridge.next_frame_ms);
+        if (frame_is_due(state->bridge)) due = std::min(due, state->bridge.next_frame_ms);
         const auto& audio = state->bridge.audio_contexts;
         if (!state->bridge.virtual_time && std::any_of(audio.begin(), audio.end(), [](const auto& kv) { return kv.second && kv.second->has_active_sources(); }))
             due = std::min(due, vmNowMs() + 10.0);
@@ -27479,7 +27663,7 @@ static void tick_runtime(DomBridge& br, double advance_ms, int64_t budget_ms, bo
     double volatile advance_vol = br.virtual_time ? std::max(0.0, advance_ms) : 0.0;
     // Zero-cost idle fast path: skip clock/syscall/setjmp work when completely idle
     if (br.websockets.empty() && rt_ptr->timers.empty() && rt_ptr->microtasks.empty() &&
-        rt_ptr->nextTicks.empty() && br.dirty_webgl_nodes.empty() && br.frame_callbacks.empty() && br.fetch_waiters.empty()) {
+        rt_ptr->nextTicks.empty() && br.dirty_webgl_nodes.empty() && !frame_is_due(br) && br.fetch_waiters.empty()) {
         advance_clock(*rt_ptr, br, advance_vol);
         return;
     }
@@ -27567,7 +27751,7 @@ static void tick_runtime(DomBridge& br, double advance_ms, int64_t budget_ms, bo
                 --fired; // the callbacks of a waiting tick are limited by time only
                 if (!poll_fetches(rt, br, 0) || br.detached) break;
             }
-            const bool frames = br.virtual_time && run_frames && !br.frame_callbacks.empty();
+            const bool frames = br.virtual_time && run_frames && frame_is_due(br);
             if (frames && br.next_frame_ms <= now_ms &&
                 (rt.timers.empty() || br.next_frame_ms <= rt.timers.front().fireAtMs)) {
                 run_frame_callbacks(rt, br);
@@ -27703,6 +27887,7 @@ JsEngine::Census JsEngine::census() const { return {}; }
 void JsEngine::set_ready_state(Node*, std::string_view, std::string_view) {}
 void JsEngine::set_url_handler(UrlHandler) {}
 void JsEngine::set_history_handlers(HistoryHandlers) {}
+void JsEngine::set_scroll_handlers(ScrollHandlers) {}
 void JsEngine::set_link_handler(LinkHandler) {}
 void JsEngine::set_frame_fragment_handler(FrameFragmentHandler) {}
 bool JsEngine::traverse_history(std::string_view, uint32_t) { return true; }
@@ -27734,7 +27919,11 @@ bool JsEngine::eval(std::string_view, std::string*, std::string*, std::string_vi
 bool JsEngine::eval_module(std::string_view, std::string_view, std::string*, std::string*) { return false; }
 bool JsEngine::eval_in_iframe(Node*, std::string_view, std::string_view, std::string*, bool) { return false; }
 bool JsEngine::dispatch_iframe_window_event(Node*, std::string_view, std::string_view, std::string_view) { return false; }
-bool JsEngine::scroll_iframe_window(Node*, float) { return false; }
+void JsEngine::set_frame_scroll(Node*, float) {}
+void JsEngine::scrolled(Node*, bool) {}
+void JsEngine::scroll_ended(Node*) {}
+void JsEngine::run_scroll_steps() {}
+bool JsEngine::script_running() const { return false; }
 bool JsEngine::resolve_blob_url(std::string_view, std::string&) { return false; }
 void JsEngine::set_current_script(Node*) {}
 void JsEngine::report_script_error(bool) {}

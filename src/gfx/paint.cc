@@ -374,7 +374,7 @@ void paint_box_scrollbars(const LayoutBox& box, std::vector<DrawCmd>& out, float
         if (ov_h && box.scroll_w > 0.0f) {
             const float thumb_w = std::clamp(track_w * (client_w / box.scroll_w), std::min(16.0f, track_w), track_w);
             const float max_sx = std::max(1.0f, box.scroll_w - client_w);
-            const float frac = std::clamp(box.scroll_left / max_sx, 0.0f, 1.0f);
+            const float frac = std::clamp(box.scroll_left / max_sx + (st.direction == Direction::Rtl ? 1.0f : 0.0f), 0.0f, 1.0f);
             const float thumb_x = tx + (track_w - thumb_w) * frac;
             DisplayList::fill_rect_into(out, {thumb_x, ty, thumb_w, kBar}, thumb_col, kBar * 0.5f, op);
         }

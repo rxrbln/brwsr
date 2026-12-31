@@ -206,6 +206,7 @@ public:
 
     float scroll_x() const { return _scroll_x; }
     float scroll_y() const { return _scroll_y; }
+    float target_scroll_x() const { return _target_scroll_x; }
     float target_scroll_y() const { return _target_scroll_y; }
     float zoom_scale() const { return _zoom; }
     float target_zoom_scale() const { return _target_zoom; }
@@ -347,6 +348,7 @@ public:
     const Url& current_url() const { return _current_url; }
     // Counts scrolls of the view that the page or a command asked for
     uint64_t scroll_requests() const { return _scroll_requests; }
+    bool scroll_request_smooth() const { return _scroll_request_smooth; } // the last one goes to target_scroll_x() and _y()
     const Url& base_url() const { return _base_url.valid ? _base_url : _current_url; }
     JsEngine& js_engine() { return _js; }
     BrowserMediaSession& media_session() { return _media_session; }
@@ -456,14 +458,32 @@ private:
     bool in_history(int64_t index) const { return index >= 0 && index < static_cast<int64_t>(_history.size()); }
     bool leaves_document(int64_t index) const; // the entry belongs to another one
     void scroll_to_fragment();
-    // Where url_hash of the document points to; false if there is no such place
-    static bool find_fragment(const Document& doc, const LayoutBox& layout, float& y);
+    // Where url_hash of the document points to: an element, or the top if there is none; false if there is no such place
+    static bool find_fragment(const Document& doc, const LayoutBox& layout, const Node*& target);
     void scroll_view_to(float y);
     bool _scroll_to_fragment = false; // at the next layout
     bool _regions_dirty = false;       // a frame or listener changed since the last layout
     uint64_t _regions_listeners = 0;   // JsEngine::scroll_listeners_version() of the regions
     std::shared_ptr<const BlockingRegions> _wheel_blocking, _touch_blocking;
-    std::vector<NodeRef> _scrolled_frames; // their windows do not know yet
+    // Scrolling by scripts; see JsEngine::ScrollHandlers
+    bool scroll_metrics(Node& n, JsEngine::ScrollMetrics& out);
+    bool offset_from(Node& n, Node* parent, float& x, float& y);
+    void scroll_to(Node& n, float x, float y, JsEngine::ScrollBehavior how);
+    void scroll_into_view(Node& n, JsEngine::ScrollAlign block, JsEngine::ScrollAlign inline_, JsEngine::ScrollBehavior how);
+    Node* scroll_target(Node& n); // the root node of the document when n stands for its viewport
+    const ComputedStyle* style_of(const Node& n) const;
+    const LayoutBox* flushed_layout(Node& n, IframeState** frame = nullptr); // of the document of n
+    void set_scroll_position(Node& n, IframeState* frame, float x, float y, bool ended);
+    void note_scrolled(Node* target, bool ended);
+    bool step_smooth_scrolls();
+    void stop_smooth_scroll(const Node* target);
+    struct SmoothScroll { NodeRef target; float x, y; };
+    std::vector<SmoothScroll> _smooth_scrolls; // of elements and frames; the page has _target_scroll_x and _y
+    std::vector<NodeRef> _scrolling;           // without a scrollend event yet
+    float _scroll_quiet_sec = 0.0f;            // until that comes
+    float _told_scroll_x = 0.0f, _told_scroll_y = 0.0f; // what the page knows
+    bool _scroll_request_smooth = false;
+    bool _instant_scroll = false; // the page moves by a script, not by the user
     uint64_t _scroll_requests = 0;
     void save_active_tab_state();
     void sync_active_tab_meta();

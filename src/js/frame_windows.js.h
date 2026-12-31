@@ -106,10 +106,9 @@ R"JS(
     G.name = _H.__brwsr_window_name;
   }
 
-  // From the browser; y below 0: no change
-  _H.__brwsr_frame_event = function(type, oldURL, newURL, y) {
+  // From the browser
+  _H.__brwsr_frame_event = function(type, oldURL, newURL) {
     if (newURL) _loc = parseUrlParts(newURL);
-    if (y >= 0) G.scrollY = G.pageYOffset = y;
     _fireWindow(newURL ? new G.HashChangeEvent(type, { oldURL, newURL }) : new G.Event(type));
   };
 
