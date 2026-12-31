@@ -522,6 +522,18 @@ void test_font_sizes() {
 
 } // namespace
 
+// A script that reads a size makes a layout before the page has its fonts and pictures
+void test_early_layout() {
+    Browser b(800, 600, true);
+    b.load_html("<!DOCTYPE html><style>@font-face{font-family:F;src:url(" + data_url(make_font({{'A', 700, 700, 800}})) + ")}span{font:100px F}</style><span id=a>A</span>"
+                "<img id=i src=\"data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='120' height='50'/%3E\">"
+                "<script>window.early = document.getElementById('a').offsetWidth</script>", Url::parse("https://font.test/"));
+    b.update();
+    std::string res;
+    CHECK(b.js_engine().eval("typeof early + ' ' + ['a','i'].map(i => Math.round(document.getElementById(i).getBoundingClientRect().width)).join()", &res));
+    CHECK(res == "number 70,120");
+}
+
 void run_font_tests() {
     test_font_file();
     test_variable_font();
@@ -530,6 +542,7 @@ void run_font_tests() {
     test_font_loading();
     test_fallback_fonts();
     test_fonts_on_page();
+    test_early_layout();
     test_font_sizes();
     test_kerning();
     std::fprintf(stderr, "font tests: %d passed, %d failed\n", g_font_pass, g_font_fail);

@@ -118,7 +118,8 @@ public:
                              const FontFamilyList* families = nullptr);
     void prewarm_glyphs(const std::vector<PrewarmGlyphReq>& reqs);
     // The @font-face rules of the page, in the order of the sheets. A file is only wanted once text needs it.
-    void declare_fonts(std::vector<FontFaceDecl> decls);
+    // True if they differ from the ones before
+    bool declare_fonts(std::vector<FontFaceDecl> decls);
     bool wants_fonts() const { return _wanted.load(std::memory_order_relaxed); }
     std::vector<std::string> take_wanted_fonts();
     // Decodes a font file, on any thread; null if it cannot be used.

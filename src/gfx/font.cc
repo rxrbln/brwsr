@@ -1907,11 +1907,11 @@ std::shared_ptr<const PreparedFont> FontEngine::prepare_font(const uint8_t* data
     return make_prepared(std::move(sfnt));
 }
 
-void FontEngine::declare_fonts(std::vector<FontFaceDecl> decls) {
+bool FontEngine::declare_fonts(std::vector<FontFaceDecl> decls) {
 #ifndef BRWSR_KRNL
     std::unique_lock<std::shared_mutex> lk(_impl->mu);
 #endif
-    if (decls == _impl->declared) return;
+    if (decls == _impl->declared) return false;
     using WebFace = Impl::WebFace;
     // Files that are there are kept
     std::unordered_map<std::string, std::shared_ptr<const PreparedFont>> have;
@@ -1939,6 +1939,7 @@ void FontEngine::declare_fonts(std::vector<FontFaceDecl> decls) {
     }
     _impl->declared = std::move(decls);
     _impl->web_font_gen.fetch_add(1u, std::memory_order_relaxed);
+    return true;
 }
 
 std::vector<std::string> FontEngine::take_wanted_fonts() {

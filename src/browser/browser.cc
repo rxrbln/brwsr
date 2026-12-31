@@ -2276,6 +2276,7 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
             if (ukey != key) _images[ukey] = cached;
             if (img_node) img_node->media_image = cached;
             if (cached->is_animated()) _has_animated_images = true;
+            if (_doc) _doc->dirty_layout = _doc->dirty_paint = true;
             out_w = cached->width;
             out_h = cached->height;
             return true;
@@ -3522,6 +3523,7 @@ void Browser::collect_visible_images() {
             _images[raw] = cached;
             if (ukey != raw) _images[ukey] = cached;
             if (cached->is_animated()) _has_animated_images = true;
+            _doc->dirty_layout = true;
             return;
         }
         if (_attempted_image_keys.find(raw) != _attempted_image_keys.end()) return;
@@ -3640,6 +3642,7 @@ void Browser::collect_visible_images() {
             }, 8);
             for (size_t i = 0; i < sync_reqs.size(); ++i) {
                 if (decoded[i]) {
+                    _doc->dirty_layout = true;
                     if (decoded[i]->is_animated()) _has_animated_images = true;
                     cross_nav_img_put(sync_reqs[i].second.url.str(), decoded[i]);
                     _images[sync_reqs[i].first] = std::move(decoded[i]);
@@ -5731,7 +5734,7 @@ void Browser::declare_web_fonts() {
             decls.push_back(std::move(d));
         }
     }
-    _fonts.declare_fonts(std::move(decls));
+    if (_fonts.declare_fonts(std::move(decls))) _doc->dirty_layout = true;
 }
 
 bool Browser::load_wanted_fonts() {
