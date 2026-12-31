@@ -529,7 +529,7 @@ struct LayoutCtx {
     float measure_text_fast(std::string_view text, FontFamily fam, float size_px, int weight, bool italic,
                             const FontFamilyList* families = nullptr) const {
         const size_t n = text.size();
-        if (n == 0) return 0.0f;
+        if (n == 0 || size_px <= 0.0f) return 0.0f;
         const AsciiMetricsSnapshot& snap = get_font_snap(fam, size_px, weight, italic, families);
         if (snap.has_kern && !snap.fast_kern) {
             return fonts.measure_text(text, fam, size_px, weight, italic, families);
@@ -981,6 +981,11 @@ struct LayoutCtx {
         return fonts.metrics(st.font_family, st.font_size, st.font_weight, st.font_italic, st.font_families.get());
     }
 
+    float space_width(const ComputedStyle& st) const {
+        return st.font_size > 0.0f ? get_font_snap(st.font_family, st.font_size, st.font_weight, st.font_italic, st.font_families.get()).space_w : 0.0f;
+    }
+    float line_height_of(const ComputedStyle& st) const { return used_line_height(st, fonts); }
+
     static bool collapses_spaces(const ComputedStyle& st) {
         return st.white_space != WhiteSpace::Pre && st.white_space != WhiteSpace::PreWrap;
     }
@@ -993,7 +998,7 @@ struct LayoutCtx {
         case VerticalAlign::Middle: return parent.font_size * 0.25f - (above - below) * 0.5f;
         case VerticalAlign::TextTop: return metrics_of(parent).ascent - above;
         case VerticalAlign::TextBottom: return below - metrics_of(parent).descent;
-        case VerticalAlign::Length: return len(st.vertical_align_len, st.font_size * st.line_height, st.font_size);
+        case VerticalAlign::Length: return len(st.vertical_align_len, line_height_of(st), st.font_size);
         default: return 0.0f;
         }
     }
@@ -1001,7 +1006,7 @@ struct LayoutCtx {
     // Heights of a line of text over and under its baseline, with the leading
     void text_extent(const ComputedStyle& st, float& above, float& below) const {
         const FontMetrics m = metrics_of(st);
-        const float lh = st.font_size * st.line_height;
+        const float lh = line_height_of(st);
         above = (lh - (m.ascent + m.descent)) * 0.5f + m.ascent;
         below = lh - above;
     }
@@ -1244,7 +1249,7 @@ struct LayoutCtx {
 
     // Width of a line of text, as the sum of the tokens that the line builder places
     float measure_words(std::string_view text, const ComputedStyle& st) const {
-        const float space_w = get_font_snap(st.font_family, st.font_size, st.font_weight, st.font_italic, st.font_families.get()).space_w;
+        const float space_w = space_width(st);
         float w = 0.0f;
         for (size_t i = 0; i < text.size();) {
             bool brk = false;
@@ -1381,7 +1386,7 @@ struct LayoutCtx {
         };
 
         const float indent = len(ps.text_indent, avail_w, ps.font_size);
-        const float strut_h = ps.font_size * ps.line_height;
+        const float strut_h = line_height_of(ps);
         float cur_y = start_y, cur_x = 0.0f;
         std::vector<BuiltLine> lines(1);
         line_bounds_at(cur_y, lines[0].lx, lines[0].avail);
@@ -1451,7 +1456,7 @@ struct LayoutCtx {
         for (InlinePiece& p : pieces) {
             if (p.kind == Kind::Text) {
                 const ComputedStyle& st = *p.style;
-                const float space_w = get_font_snap(st.font_family, st.font_size, st.font_weight, st.font_italic, st.font_families.get()).space_w;
+                const float space_w = space_width(st);
                 for (size_t i = 0; i < p.text.size();) {
                     bool after = false;
                     const size_t end = next_token(p.text, i, st, after);
@@ -4578,7 +4583,7 @@ struct LayoutCtx {
 
         float ch = 0.0f;
         if (!pst.content.empty()) {
-            float lh = pst.font_size * pst.line_height;
+            float lh = line_height_of(pst);
             InlineRun run;
             run.node = owner;
             run.text = pst.content;
@@ -4828,7 +4833,7 @@ struct LayoutCtx {
                 // HTML5 §4.10.5.1.13 Range state: track + thumb painted in paint.cc; no text runs
                 box->content_box.h = 16.0f;
             } else if (node->tag == "select") {
-                float lh = st.font_size * st.line_height;
+                float lh = line_height_of(st);
                 std::string label = node->selected_option_label();
                 if (!label.empty()) {
                     InlineRun r;
@@ -4855,7 +4860,7 @@ struct LayoutCtx {
                     for (unsigned char c : raw_val) if ((c & 0xC0) != 0x80) ++cp;
                     disp_val.assign(cp, '*');
                 }
-                float lh = st.font_size * st.line_height;
+                float lh = line_height_of(st);
                 Color text_col = showing_placeholder ? Color::rgb(148, 163, 184) : st.color;
                 if (node->tag == "textarea") {
                     // Split multi-line textarea content on '\n'
@@ -5253,7 +5258,7 @@ struct LayoutCtx {
                 std::string clean = trim(collapse_whitespace(txt));
                 if (clean.empty()) return;
                 clean = apply_text_transform(std::move(clean), tst.text_transform);
-                const float col_w_step = std::max(8.0f, tst.font_size * tst.line_height);
+                const float col_w_step = std::max(8.0f, line_height_of(tst));
                 const float char_h_step = std::max(8.0f, tst.font_size * 1.15f);
                 float cy = content_y;
                 float cx = is_rl ? (cursor_x - col_w_step) : cursor_x;
@@ -5414,7 +5419,7 @@ struct LayoutCtx {
                 bullet.node = node;
                 bullet.text = list_marker_text(list_ordinal(node), st.list_style);
                 const float marker_w = st.list_style < ListStyle::Decimal ? 16.0f : measure_text_spaced(bullet.text, st);
-                bullet.rect = {content_x - marker_w, cur_y, marker_w, st.font_size * st.line_height};
+                bullet.rect = {content_x - marker_w, cur_y, marker_w, line_height_of(st)};
                 bullet.color = st.color;
                 bullet.font_size = st.font_size;
                 bullet.font_family = st.font_family;
@@ -6143,6 +6148,13 @@ bool needs_inline_box(const ComputedStyle& st) {
     return !st.background.transparent() || !st.background_image.empty() || !st.bg_gradient.stops.empty() ||
            st.border_top > 0.0f || st.border_right > 0.0f || st.border_bottom > 0.0f || st.border_left > 0.0f ||
            st.outline_width > 0.0f || st.before_style || st.after_style || st.position != Position::Static || st.opacity < 1.0f || st.filters || !(st.shadow == BoxShadow{});
+}
+
+float used_line_height(const ComputedStyle& st, FontEngine& fonts) {
+    if (st.line_height >= 0.0f) return st.font_size * st.line_height;
+    if (st.font_size <= 0.0f) return 0.0f;
+    const FontMetrics m = fonts.metrics(st.font_family, st.font_size, st.font_weight, st.font_italic, st.font_families.get());
+    return std::round(m.ascent) + std::round(m.descent) + std::max(0.0f, m.line_height - m.ascent - m.descent);
 }
 
 bool LayoutBox::node_rect(const Node* target, Rect& out) const {

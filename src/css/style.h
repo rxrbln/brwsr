@@ -159,6 +159,8 @@ enum class BgRepeat : uint8_t { Repeat, NoRepeat, RepeatX, RepeatY };
 enum class WordBreak : uint8_t { Normal, BreakAll, BreakWord };
 enum class Direction : uint8_t { Ltr, Rtl };
 enum class WritingMode : uint8_t { HorizontalTb, VerticalRl, VerticalLr };
+constexpr float kNormalLineHeight = -1.0f; // `normal`: the font decides
+
 enum class VerticalAlign : uint8_t { Baseline, Top, Middle, Bottom, Sub, Super, TextTop, TextBottom, Length };
 enum class BorderStyle : uint8_t { Solid, Dashed, Dotted, None };
 enum class BlendMode : uint8_t {
@@ -617,9 +619,11 @@ struct ComputedStyle {
     float         font_size = 16.0f;
     int           font_weight = 400;
     bool          font_italic = false;
-    FontFamily    font_family = FontFamily::Sans;
+    bool          font_size_absolute = false; // given as a length that does not depend on a font
+    bool          font_mono_only = false;     // font-family is `monospace` alone, which has a smaller default size
+    FontFamily    font_family = FontFamily::Serif;
     std::shared_ptr<const FontFamilyList> font_families;
-    float         line_height = 1.35f;    // multiple of font_size
+    float         line_height = kNormalLineHeight; // multiple of font_size
     float         line_height_px = -1.0f; // a line-height given as a length, which descendants inherit; < 0 for a number
     TextAlign     text_align = TextAlign::Left;
     bool          text_align_set = false;

@@ -1686,7 +1686,7 @@ std::vector<ShapedGlyph> FontEngine::layout_text(std::string_view utf8_text, Fon
 float FontEngine::measure_text(std::string_view utf8_text, FontFamily fam, float size_px, int weight, bool italic,
                                const FontFamilyList* families) {
     const size_t n = utf8_text.size();
-    if (n == 0) return 0.0f;
+    if (n == 0 || size_px <= 0.0f) return 0.0f;
     size_t i = 0;
 #ifndef BRWSR_KRNL
     {

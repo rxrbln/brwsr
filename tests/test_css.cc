@@ -1127,10 +1127,10 @@ void test_line_height_inheritance() {
                      body += std::string("<div class=o id=") + id + "><i id=" + id + "-i></i></div>";
                  return body;
              }());
-    auto height = [](const ComputedStyle& s) { return s.font_size * s.line_height; };
+    auto height = [](const ComputedStyle& s) { return s.font_size * s.line_height; }; // negative: normal
     const struct { const char* id; float own, child; } cases[] = {
         {"px", 30, 30}, {"em", 30, 30}, {"pc", 30, 30}, {"num", 30, 15}, {"calc", 30, 15}, {"calcpx", 30, 30}, {"zero", 0, 0}, {"big", 400, 400},
-        {"bad", 30, 30}, {"sh", 30, 30}, {"shn", 30, 15}, {"shd", 27, 13.5f}, {"back", 30, 13.5f}, {"late", 80, 80}, {"ps", 30, 30}, {"inh", 30, 30}};
+        {"bad", 30, 30}, {"sh", 30, 30}, {"shn", 30, 15}, {"shd", -20, -10}, {"back", 30, -10}, {"late", 80, 80}, {"ps", 30, 30}, {"inh", 30, 30}};
     for (const auto& c : cases) {
         const float own = height(p[c.id]), child = height(p[(std::string(c.id) + "-i").c_str()]);
         const bool ok = std::fabs(own - c.own) < 0.01f && std::fabs(child - c.child) < 0.01f;
@@ -1790,6 +1790,32 @@ void test_tables() {
     CHECK(style("q").font_size == 30.0f && style("q").text_align == TextAlign::Center);
 }
 
+// Keywords, sizes that depend on the parent, the smaller default of monospace, `font` in the order of the cascade
+void test_font_sizes() {
+    auto fonts = std::make_shared<FontEngine>();
+    Browser b(800, 600, true, DeviceProfile::Desktop, fonts);
+    b.load_html(R"(<!doctype html><style>.o { font-size: 30px } .o { font: 20px serif } .p { font: 20px/2 serif; font-size: 30px } tt, pre { font-family: monospace } tt, u { display: block }</style>
+        <p id=a style="font-size:smaller"></p><p id=b style="font-size:larger"></p><p id=c style="font-size:xxx-large"></p><p id=d style="font-size:0">text</p>
+        <tt id=e><u id=e1 style="font-size:1.2em"></u></tt><pre><tt id=f></tt></pre><tt id=g style="font-family:Arial,monospace"></tt>
+        <p style="font-size:20px"><tt id=h></tt></p><tt id=i style="font-size:small"></tt><p id=j class=o></p><p id=k class=p></p>
+        <p id=l style="font-size:300px"></p><p id=m style="font-family:monospace,monospace;font-size:1em"></p><p id=n style="font:italic 1em monospace"></p>)", Url::parse("https://font.test/"));
+    b.update();
+    auto style = [&](const char* id) -> const ComputedStyle& { return b.layout_root()->find_box(b.document()->get_element_by_id(id))->style; };
+    auto size = [&](const char* id, float px) { return std::fabs(style(id).font_size - px) < 0.01f; };
+    CHECK(size("a", 13.3333f) && size("b", 19.2f) && size("c", 48.0f) && size("d", 0.0f) && size("l", 300.0f));
+    CHECK(size("j", 20.0f) && size("k", 30.0f) && style("k").line_height == 2.0f);
+    CHECK(b.layout_root()->find_box(b.document()->get_element_by_id("d"))->border_box.h == 0.0f);
+
+    // line-height: normal is that of the font
+    b.load_html(R"(<!doctype html><p id=a style="font-size:20px">x</p><p id=b style="font-size:20px;line-height:1.5">x</p>)", Url::parse("https://font.test/"));
+    b.update();
+    const ComputedStyle& st = style("a");
+    const FontMetrics m = fonts->metrics(st.font_family, 20.0f, 400, false);
+    const float h = b.layout_root()->find_box(b.document()->get_element_by_id("a"))->border_box.h;
+    CHECK(h >= std::round(m.ascent) + std::round(m.descent) && h < 27.0f);
+    CHECK(b.layout_root()->find_box(b.document()->get_element_by_id("b"))->border_box.h == 30.0f);
+}
+
 // Inline boxes have margins, borders and padding on their own sides, generated content and a baseline
 void test_inline_boxes() {
     Browser b(800, 600, true);
@@ -2013,6 +2039,7 @@ void run_css_tests() {
     test_tables();
     test_grid_shorthands();
     test_inline_boxes();
+    test_font_sizes();
     test_many_style_sheets();
     test_animated_text_color();
     test_hover_events();

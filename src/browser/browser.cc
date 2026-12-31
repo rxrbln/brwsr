@@ -1915,7 +1915,7 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
             }
             return true;
         }
-        if (prop == "line-height") { out = fmt_px(st.font_size * st.line_height); return true; }
+        if (prop == "line-height") { out = st.line_height < 0.0f ? "normal" : fmt_px(st.font_size * st.line_height); return true; }
         if (prop == "overflow") {
             const char* ox = overflow_str(st.overflow_x);
             const char* oy = overflow_str(st.overflow_y);
@@ -7730,7 +7730,7 @@ bool Browser::compute_contenteditable_caret(Rect& out_rect, Color& out_color) co
         }
         if (fn->parent) {
             if (const LayoutBox* pbox = _layout->find_box(fn->parent)) {
-                float lh = std::max(12.0f, pbox->style.font_size * pbox->style.line_height);
+                float lh = std::max(12.0f, used_line_height(pbox->style, _fonts));
                 out_rect = {pbox->content_box.x, pbox->content_box.y + 1.0f, 1.5f, std::max(10.0f, lh - 2.0f)};
                 return true;
             }
@@ -7738,12 +7738,12 @@ bool Browser::compute_contenteditable_caret(Rect& out_rect, Color& out_color) co
     }
 
     if (const LayoutBox* fbox = _layout->find_box(fn->is_element() ? fn : host)) {
-        float lh = std::max(12.0f, fbox->style.font_size * fbox->style.line_height);
+        float lh = std::max(12.0f, used_line_height(fbox->style, _fonts));
         out_rect = {fbox->content_box.x, fbox->content_box.y + 1.0f, 1.5f, std::max(10.0f, lh - 2.0f)};
         return true;
     }
     if (host_box) {
-        float lh = std::max(12.0f, host_box->style.font_size * host_box->style.line_height);
+        float lh = std::max(12.0f, used_line_height(host_box->style, _fonts));
         out_rect = {host_box->content_box.x, host_box->content_box.y + 1.0f, 1.5f, std::max(10.0f, lh - 2.0f)};
         return true;
     }
@@ -9034,7 +9034,7 @@ void Browser::position_caret_at(Node* node, float doc_x, float doc_y) {
     const std::string val = node->get_control_value();
     const bool is_pw = (node->tag == "input" && ascii_ieq(node->attr("type"), "password"));
     const auto& st = box->style;
-    const float lh = st.font_size * st.line_height;
+    const float lh = used_line_height(st, _fonts);
     const float rel_x = std::max(0.0f, doc_x - box->content_box.x);
 
     size_t line_start = 0, line_end = val.size();

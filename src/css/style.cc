@@ -1435,9 +1435,9 @@ void apply_css_wide_keyword(ComputedStyle& st, const ComputedStyle* parent, Prop
     case PropId::Opacity: reset(&S::opacity); break;
     case PropId::BoxShadow: reset(&S::shadow); break;
     case PropId::Font:
-        inherit(&S::font_weight, &S::font_italic, &S::font_size, &S::line_height, &S::line_height_px, &S::font_family, &S::font_families);
+        inherit(&S::font_weight, &S::font_italic, &S::font_size, &S::font_size_absolute, &S::line_height, &S::line_height_px, &S::font_family, &S::font_families);
         break;
-    case PropId::FontSize: inherit(&S::font_size); break;
+    case PropId::FontSize: inherit(&S::font_size, &S::font_size_absolute); break;
     case PropId::FontWeight: inherit(&S::font_weight); break;
     case PropId::FontStyle: inherit(&S::font_italic); break;
     case PropId::FontFamily: inherit(&S::font_family, &S::font_families); break;
@@ -1998,11 +1998,37 @@ bool is_unitless(std::string_view v) {
     return true;
 }
 
+// CSS Fonts 4 2.5; the keywords have own sizes for `monospace` alone
+bool parse_font_size(ComputedStyle& st, std::string_view val, float parent_px, float root_px, float vw, float vh) {
+    static constexpr std::pair<std::string_view, std::pair<float, float>> kKeywords[] = {
+        {"xx-small", {9.0f, 9.0f}}, {"x-small", {10.0f, 10.0f}}, {"small", {13.0f, 12.0f}}, {"medium", {16.0f, 13.0f}},
+        {"large", {18.0f, 16.0f}}, {"x-large", {24.0f, 20.0f}}, {"xx-large", {32.0f, 26.0f}}, {"xxx-large", {48.0f, 39.0f}}};
+    for (const auto& [name, px] : kKeywords) {
+        if (!ascii_ieq(val, name)) continue;
+        st.font_size = st.font_mono_only ? px.second : px.first;
+        st.font_size_absolute = false;
+        return true;
+    }
+    if (ascii_ieq(val, "smaller") || ascii_ieq(val, "larger")) {
+        st.font_size = ascii_ieq(val, "larger") ? parent_px * 1.2f : parent_px / 1.2f;
+        return true;
+    }
+    Length l;
+    if (!parse_length(val, l, parent_px, root_px, vw, vh) || l.is_auto() || l.is_intrinsic()) return false;
+    const float px = l.resolve(parent_px, parent_px, root_px, vw, vh);
+    if (!(px >= 0.0f) || !std::isfinite(px)) return false;
+    st.font_size = std::min(px, 10000.0f);
+    std::string_view unit = val.substr(std::min(val.size(), val.find_first_not_of("+-.0123456789")));
+    static constexpr std::string_view kRelative[] = {"%", "em", "rem", "ex", "ch", "lh", "rlh"};
+    if (std::none_of(std::begin(kRelative), std::end(kRelative), [&](std::string_view u) { return ascii_ieq(unit, u); })) st.font_size_absolute = true;
+    return true;
+}
+
 // A number stays a multiple of each inheriting element's font size; a length or percentage is computed here once.
 bool set_line_height(ComputedStyle& st, std::string_view val, float font_px, float root_px, float vw, float vh) {
     Length l;
     if (ascii_ieq(val, "normal")) {
-        st.line_height = 1.35f;
+        st.line_height = kNormalLineHeight;
         st.line_height_px = -1.0f;
         return true;
     }
@@ -3605,18 +3631,16 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
                 if (ascii_ieq(t, "normal") || ascii_ieq(t, "lighter")) { continue; }
                 if (ascii_ieq(t, "italic") || ascii_ieq(t, "oblique")) { parsed_italic = true; continue; }
                 if (ascii_ieq(t, "small-caps")) { continue; }
-                int w = 0;
-                if (t.size() == 3 && t[0] >= '1' && t[0] <= '9' && t[1] == '0' && t[2] == '0' && parse_int(t, w)) {
-                    parsed_weight = w;
+                float w = 0.0f;
+                if (scan_css_number(t, w) == t.size() && w >= 1.0f && w <= 1000.0f) {
+                    parsed_weight = static_cast<int>(w);
                     continue;
                 }
                 size_t sl = t.find('/');
                 std::string_view sz_part = (sl == std::string_view::npos) ? t : t.substr(0, sl);
-                Length l;
-                if (parse_length(sz_part, l, parent_font, root_font, vw, vh) && !l.is_auto()) {
-                    float px = l.resolve(parent_font, parent_font, root_font, vw, vh);
-                    if (px >= 1.0f && px <= 200.0f) {
-                        parsed_size = px;
+                {
+                    if (parse_font_size(st, sz_part, parent_font, root_font, vw, vh)) {
+                        parsed_size = st.font_size;
                         found_size = true;
                         if (sl != std::string_view::npos) {
                             line_height = t.substr(sl + 1);
@@ -3630,7 +3654,6 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
         if (found_size) {
             st.font_weight = parsed_weight;
             st.font_italic = parsed_italic;
-            st.font_size = parsed_size;
             if (!set_line_height(st, line_height, parsed_size, root_font, vw, vh)) set_line_height(st, "normal", parsed_size, root_font, vw, vh);
             if (family_pos < n) {
                 std::string_view fam_sv = trim_view(val.substr(family_pos));
@@ -3648,18 +3671,7 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
         break;
     }
     case PropId::FontSize: {
-        static constexpr std::pair<std::string_view, float> kSizes[] = {{"xx-small", 9.0f}, {"x-small", 10.0f}, {"small", 13.0f}, {"medium", 16.0f},
-            {"large", 18.0f}, {"x-large", 24.0f}, {"xx-large", 32.0f}, {"xxx-large", 48.0f}};
-        const auto named = std::find_if(std::begin(kSizes), std::end(kSizes), [&](const auto& k) { return ascii_ieq(val, k.first); });
-        Length l;
-        if (named != std::end(kSizes)) {
-            st.font_size = named->second;
-        } else if (ascii_ieq(val, "larger") || ascii_ieq(val, "smaller")) {
-            st.font_size = ascii_ieq(val, "larger") ? parent_font * 1.2f : parent_font / 1.2f;
-        } else if (parse_length(val, l, parent_font, root_font, vw, vh) && !l.is_auto()) {
-            const float px = l.resolve(parent_font, parent_font, root_font, vw, vh);
-            if (px >= 0.0f) st.font_size = std::min(px, 10000.0f);
-        }
+        parse_font_size(st, val, parent_font, root_font, vw, vh);
         break;
     }
     case PropId::FontWeight: {
@@ -4853,6 +4865,8 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
         st.svg_fill = parent->svg_fill;
         st.svg_fill_current = parent->svg_fill_current;
         st.font_size = parent->font_size;
+        st.font_size_absolute = parent->font_size_absolute;
+        st.font_mono_only = parent->font_mono_only;
         st.font_weight = parent->font_weight;
         st.font_italic = parent->font_italic;
         st.font_family = parent->font_family;
@@ -5086,12 +5100,36 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
         float pfont = parent ? parent->font_size : 16.0f;
         resolve_custom_props(st, parent, matched, reg_props, root_font, vw, vh, budget);
         auto is_pass1 = [](PropId pid) {
-            return pid == PropId::FontSize || pid == PropId::WritingMode || pid == PropId::Color;
+            return pid == PropId::FontSize || pid == PropId::Font || pid == PropId::WritingMode || pid == PropId::Color;
+        };
+        // `font` runs again in pass 2 for its other parts; the size of pass 1 stays, whichever came last
+        auto is_done = [&](PropId pid) { return pid != PropId::Font && is_pass1(pid); };
+        auto apply_rest = [&](ComputedStyle& s, const ComputedStyle* par, const Declaration& d, float par_font, std::string* content) {
+            const float size = s.font_size;
+            const bool absolute = s.font_size_absolute;
+            apply_decl(s, par, d.prop_id, d.value, par_font, root_font, vw, vh, content, &budget);
+            if (d.prop_id != PropId::Font) return;
+            s.font_size = size;
+            s.font_size_absolute = absolute;
+        };
+        // `monospace` alone has 13 px where others have 16; sizes in px or relative to such stay
+        auto select_mono = [&](ComputedStyle& s, const std::vector<MatchedDecl>& decls, float& par_font) {
+            const bool before = s.font_mono_only;
+            for (const auto& m : decls) {
+                const std::string_view v = trim_view(m.decl->value);
+                if (m.decl->prop_id == PropId::FontFamily && !ascii_ieq(v, "inherit") && !ascii_ieq(v, "unset")) s.font_mono_only = ascii_ieq(v, "monospace");
+                else if (m.decl->prop_id == PropId::Font && !ascii_ieq(v, "inherit") && !ascii_ieq(v, "unset"))
+                    s.font_mono_only = v.size() > 10 && ascii_ieq(v.substr(v.size() - 10), " monospace") && v.find(',') == std::string_view::npos;
+            }
+            if (s.font_mono_only == before || s.font_size_absolute) return;
+            par_font *= s.font_mono_only ? 13.0f / 16.0f : 16.0f / 13.0f;
+            s.font_size = par_font;
         };
         // HTML 15.3.10: tables start over in quirks mode
         if (node->tag == "table" && node->owner_doc && node->owner_doc->quirks) {
             const ComputedStyle initial;
             st.font_size = initial.font_size;
+            st.font_size_absolute = st.font_mono_only = false;
             st.font_weight = initial.font_weight;
             st.font_italic = initial.font_italic;
             st.white_space = initial.white_space;
@@ -5101,6 +5139,7 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
             st.text_align_set = false;
             st.block_align = BlockAlign::None;
         }
+        select_mono(st, matched, pfont);
         // Pass 1: font-size, writing-mode & color (UA -> HTML5 §15 <font>/<body text> hints -> author/inline)
         // Applying `color` before Pass 2 ensures `currentColor` in background/border/outline/shadow always
         // sees the element's final computed `color` regardless of declaration order (CSS Color 4 §4.4).
@@ -5152,11 +5191,11 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
         std::string content_expr;
         for (const auto& m : matched) {
             if (m.decl->important || m.origin != 0) continue;
-            if (is_pass1(m.decl->prop_id)) continue;
+            if (is_done(m.decl->prop_id)) continue;
             if (m.decl->prop_id == PropId::SvgStyle)
                 apply_mask_decl(st, parent, m.decl->property, m.decl->value, root_font, vw, vh, &budget);
             else
-                apply_decl(st, parent, m.decl->prop_id, m.decl->value, pfont, root_font, vw, vh, &content_expr, &budget);
+                apply_rest(st, parent, *m.decl, pfont, &content_expr);
         }
 
         // Pass 2b: HTML5 §15 Rendering — Presentational Hints (specificity 0, start of author origin)
@@ -5302,11 +5341,11 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
         // Pass 2c: author, inline, and !important declarations
         for (const auto& m : matched) {
             if (!m.decl->important && m.origin == 0) continue;
-            if (is_pass1(m.decl->prop_id)) continue;
+            if (is_done(m.decl->prop_id)) continue;
             if (m.decl->prop_id == PropId::SvgStyle)
                 apply_mask_decl(st, parent, m.decl->property, m.decl->value, root_font, vw, vh, &budget);
             else
-                apply_decl(st, parent, m.decl->prop_id, m.decl->value, pfont, root_font, vw, vh, &content_expr, &budget);
+                apply_rest(st, parent, *m.decl, pfont, &content_expr);
         }
         if (node->tag == "table" && st.block_align != BlockAlign::None) { // stays outside of the table
             st.text_align = TextAlign::Left;
@@ -5348,6 +5387,8 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
                 ps->min_height = Length::auto_len();
                 ps->color = st.color;
                 ps->font_size = st.font_size;
+                ps->font_size_absolute = st.font_size_absolute;
+                ps->font_mono_only = st.font_mono_only;
                 ps->font_weight = st.font_weight;
                 ps->font_italic = st.font_italic;
                 ps->font_family = st.font_family;
@@ -5361,17 +5402,19 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
                 ps->visible = st.visible;
                 ps->custom_props = inherit_custom_props(&st, root_custom_props);
                 resolve_custom_props(*ps, &st, pdecls, reg_props, root_font, vw, vh, budget);
+                float own_font = st.font_size;
+                select_mono(*ps, pdecls, own_font);
                 for (const auto& m : pdecls) {
                     if (is_pass1(m.decl->prop_id))
-                        apply_decl(*ps, &st, m.decl->prop_id, m.decl->value, st.font_size, root_font, vw, vh, nullptr, &budget);
+                        apply_decl(*ps, &st, m.decl->prop_id, m.decl->value, own_font, root_font, vw, vh, nullptr, &budget);
                 }
                 std::string pcontent_expr;
                 for (const auto& m : pdecls) {
-                    if (is_pass1(m.decl->prop_id)) continue;
+                    if (is_done(m.decl->prop_id)) continue;
                     if (m.decl->prop_id == PropId::SvgStyle)
                         apply_mask_decl(*ps, &st, m.decl->property, m.decl->value, root_font, vw, vh, &budget);
                     else
-                        apply_decl(*ps, &st, m.decl->prop_id, m.decl->value, st.font_size, root_font, vw, vh, &pcontent_expr, &budget);
+                        apply_rest(*ps, &st, *m.decl, own_font, &pcontent_expr);
                 }
                 finalize_overflow(*ps);
                 finalize_line_height(*ps);
