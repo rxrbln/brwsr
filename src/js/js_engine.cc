@@ -19677,7 +19677,8 @@ JSVal make_http_response(JSRuntime* r, const JsHttpResponse& res) {
     JSVal roots[2] = {fromPtr(TAG_OBJ, obj), fromPtr(TAG_ARR, hdrs)};
     GcFrame gf{r->gcTop, roots, 2};
     r->gcTop = &gf;
-    for (const auto& kv : res.headers) {
+    for (u32 i = 0; i < res.headers.size(); ++i) {
+        const auto& kv = res.headers[i];
         JSArray* pair = r->newArray(2);
         JSVal pRoot = fromPtr(TAG_ARR, pair);
         GcFrame gf2{r->gcTop, &pRoot, 1};
@@ -19686,8 +19687,7 @@ JSVal make_http_response(JSRuntime* r, const JsHttpResponse& res) {
         pair->data[1] = fromPtr(TAG_STR, r->newString(text_of_header(kv.second)));
         pair->len = 2;
         pair->flags |= ARR_HAS_HEAP;
-        r->arrEnsure(hdrs, hdrs->len + 1);
-        hdrs->data[hdrs->len++] = pRoot;
+        hdrs->data[i] = pRoot;
         hdrs->flags |= ARR_HAS_HEAP;
         r->gcTop = gf2.prev;
     }
