@@ -6,6 +6,7 @@
 #include "browser/browser.h"
 #include "html/parser.h"
 #include "js/js_engine.h"
+#include "net/websocket.h"
 
 #include <netinet/in.h>
 #include <poll.h>
@@ -735,6 +736,91 @@ Array.all = Array.all || {}; Array.all.NAME = () => { for (const f of Array.fire
     for (const char* name : {"p", "s", "x"}) CHECK(!seen.count(std::string(name) + "-removed") && !seen.count(std::string(name) + "-forged"));
 }
 
+// Accepts `count` WebSocket connections; each gets one message and a close frame
+struct SocketServer {
+    int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    uint16_t port = 0;
+    std::thread thread;
+
+    explicit SocketServer(int count) {
+        sockaddr_in a{};
+        a.sin_family = AF_INET;
+        a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        socklen_t len = sizeof a;
+        if (::bind(fd, reinterpret_cast<sockaddr*>(&a), sizeof a) || ::listen(fd, 4) || ::getsockname(fd, reinterpret_cast<sockaddr*>(&a), &len)) return;
+        port = ntohs(a.sin_port);
+        thread = std::thread([this, count] {
+            std::vector<std::jthread> open;
+            for (int i = 0; i < count; ++i) {
+                pollfd p{fd, POLLIN, 0};
+                if (::poll(&p, 1, 10000) <= 0) return;
+                const int c = ::accept(fd, nullptr, nullptr);
+                if (c < 0) return;
+                open.emplace_back([c] {
+                    serve(c);
+                    ::close(c);
+                });
+            }
+        });
+    }
+    ~SocketServer() {
+        ::shutdown(fd, SHUT_RDWR);
+        if (thread.joinable()) thread.join();
+        ::close(fd);
+    }
+    static void serve(int c) {
+        std::string req;
+        const auto more = [&] {
+            char buf[2048];
+            pollfd p{c, POLLIN, 0};
+            const ssize_t n = ::poll(&p, 1, 10000) > 0 ? ::recv(c, buf, sizeof buf, 0) : 0;
+            if (n > 0) req.append(buf, static_cast<size_t>(n));
+            return n > 0;
+        };
+        while (req.find("\r\n\r\n") == std::string::npos) if (!more()) return;
+        const std::string name = "Sec-WebSocket-Key: ";
+        const size_t k = req.find(name);
+        if (k == std::string::npos) return;
+        const std::string key = req.substr(k + name.size(), req.find("\r\n", k) - k - name.size());
+        std::string out = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: " +
+                          brwsr::ws_compute_accept_key(key) + "\r\n\r\n";
+        const uint8_t text[] = {'h', 'i'}, normal[] = {0x03, 0xE8};
+        for (const auto& f : {brwsr::ws_encode_frame(brwsr::WsOpcode::Text, text, 2, false, 0), brwsr::ws_encode_frame(brwsr::WsOpcode::Close, normal, 2, false, 0)})
+            out.append(f.begin(), f.end());
+        if (::send(c, out.data(), out.size(), MSG_NOSIGNAL) == static_cast<ssize_t>(out.size())) while (more()) {}
+    }
+};
+
+// The tick delivers what a socket receives, as the document that opened the socket
+void test_websocket_context() {
+    SocketServer server(2);
+    CHECK(server.port != 0);
+    brwsr::Browser b(800, 600, true);
+    CHECK(b.load_html("<body><iframe id=s srcdoc='<p>frame</p>'></iframe></body>", brwsr::Url::parse("http://127.0.0.1:1/")));
+    if (!b.js_engine().available() || !server.port) return;
+    std::map<std::string, std::set<uint32_t>> seen;
+    b.js_engine().set_http_fetcher([&](const brwsr::JsHttpRequest& req, brwsr::JsHttpResponse& res) {
+        seen[req.url.substr(req.url.rfind('/') + 1)].insert(req.client_document);
+        res.status = 200;
+        return true;
+    });
+    const auto code = [&](const std::string& name) {
+        return "{ const ask = k => { const x = new XMLHttpRequest(); x.open('GET', 'http://127.0.0.1:1/" + name + "-' + k, false); x.send(); };"
+               "const ws = new WebSocket('ws://127.0.0.1:" + std::to_string(server.port) + "/'); ask('now');"
+               "ws.addEventListener('message', () => ask('listener')); ws.onmessage = e => ask('message-' + e.data); ws.onclose = () => ask('close'); }";
+    };
+    brwsr::Node* frame = const_cast<brwsr::Document*>(b.document())->get_element_by_id("s");
+    CHECK(b.js_engine().eval(code("p")) && frame && b.js_engine().eval_in_iframe(frame, code("s"), "http://127.0.0.1:1/"));
+    const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (!(seen.count("p-close") && seen.count("s-close")) && std::chrono::steady_clock::now() < end) {
+        b.js_engine().tick_timers(1.0);
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    CHECK(seen["p-now"] == std::set<uint32_t>{0} && seen["s-now"].size() == 1 && seen["s-now"] != seen["p-now"]);
+    for (const std::string name : {"p", "s"})
+        for (const char* k : {"-listener", "-message-hi", "-close"}) CHECK(seen[name + k] == seen[name + "-now"]);
+}
+
 } // namespace
 
 void run_jsrt_tests() {
@@ -755,4 +841,5 @@ void run_jsrt_tests() {
     test_template_markup();
     test_callback_errors();
     test_callback_contexts();
+    test_websocket_context();
 }
