@@ -31,6 +31,11 @@ double kilobytes(const char* file, const std::string& key) {
     return -1;
 }
 
+double in_use() {
+    const auto m = ::mallinfo2();
+    return static_cast<double>(m.uordblks + m.hblkhd) / 1024 / 1024;
+}
+
 // "/page/<count>/<kind of frames>", "/busy/<count>" with frames of another origin that open storage, databases, ports and timers,
 // "/hop" goes to itself for every message
 std::string reply(const std::string& request) {
@@ -49,6 +54,7 @@ std::string reply(const std::string& request) {
         body += "<div id=box></div><script>var ready = 0, ports = []; onmessage = e => { ready++; ports.push(...e.ports); };"
                 "function fill(n, path) { ready = 0; ports = []; for (let i = 0; i < n; i++) { const f = document.createElement('iframe'); f.src = 'http://localhost" + port + "' + path; if (i % 2) f.sandbox = 'allow-scripts'; box.append(f); } }"
                 "function empty() { box.textContent = ''; ports = []; }"
+                "const shared = (n, path) => { ready = 0; for (let i = 0; i < n; i++) { const f = document.createElement('iframe'); f.src = path; box.append(f); } };"
                 "fill(" + std::to_string(std::atoi(path.c_str() + 6)) + ", '/worker');</script>";
     } else if (path == "/worker") {
         body += "<script>const c = new MessageChannel(); c.port1.onmessage = () => {}; setInterval(() => c.port1.postMessage(1), 5); const big = Array(1e4).fill('x');"
@@ -131,8 +137,8 @@ void churn(const std::string& host, const std::string& kind) {
     };
     const auto show = [&](int round) {
         const auto c = b.js_engine().census();
-        std::printf("  round %3d: resident %7.1f MB   runtimes %zu documents %zu windows %zu ports %zu storage %zu databases %zu\n", round,
-                    kilobytes("/proc/self/status", "VmRSS:") / 1024, c.runtimes, c.documents, c.windows, c.ports, c.storage_areas, c.idb_areas);
+        std::printf("  round %3d: resident %7.1f MB   in use %7.1f MB   runtimes %zu documents %zu windows %zu ports %zu storage %zu databases %zu\n", round,
+                    kilobytes("/proc/self/status", "VmRSS:") / 1024, in_use(), c.runtimes, c.documents, c.windows, c.ports, c.storage_areas, c.idb_areas);
         std::fflush(stdout);
     };
     const auto wait = [&](int count) {
@@ -148,8 +154,8 @@ void churn(const std::string& host, const std::string& kind) {
         if (kind == "navigate") {
             b.navigate(host + "/busy/20?" + std::to_string(round % 2));
             wait(20);
-        } else if (kind == "remove") {
-            value("fill(20, '/worker'); 0");
+        } else if (kind != "hop") {
+            value(kind == "remove" ? "fill(20, '/worker'); 0" : kind == "shared" ? "shared(20, '/frame'); 0" : "shared(20, '/worker'); 0");
             wait(20);
             value("empty(); 0");
         } else {
@@ -187,7 +193,7 @@ int main(int argc, char** argv) {
     const pid_t server = ::fork();
     if (server == 0) serve(fd);
     if (argc > 1 && std::string(argv[1]) == "churn") {
-        for (const char* kind : {"remove", "navigate", "hop"}) {
+        for (const char* kind : {"remove", "shared", "shared, timers", "navigate", "hop"}) {
             const pid_t child = ::fork();
             if (child == 0) {
                 churn("http://127.0.0.1:" + std::to_string(ntohs(a.sin_port)), kind);
