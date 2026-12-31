@@ -129,6 +129,7 @@ public:
     void sync_node_ui(Node* target_node) const;
 
     bool   paused = true;
+    bool   in_page = false; // when last looked at
     bool   ended = false;
     bool   muted = false;
     bool   loop = false;

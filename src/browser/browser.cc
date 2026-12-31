@@ -785,6 +785,13 @@ Node* Browser::containing_frame(const Document* doc) const {
     return _js.frame_element(*doc);
 }
 
+// Also true in a frame, if that is in the page
+bool Browser::in_page(const Node& n) const {
+    const Node* cur = &n;
+    while (cur && cur->connected && cur->owner_doc != _doc.get()) cur = containing_frame(static_cast<const Document*>(cur->owner_doc));
+    return cur && cur->connected;
+}
+
 bool Browser::frame_allows(const Node* frame, std::string_view token) const {
     for (; frame; frame = containing_frame(static_cast<const Document*>(frame->owner_doc))) {
         if (!loaded_sandbox(*frame).allows(token)) return false;
@@ -6363,10 +6370,23 @@ bool Browser::tick_media_players(float dt_sec) {
     };
     std::vector<NodeRef> nodes;
     nodes.reserve(_media_players.size());
-    for (auto& kv : _media_players) nodes.emplace_back(_doc->find_by_node_id(kv.first));
+    for (auto it = _media_players.begin(); it != _media_players.end();) {
+        nodes.emplace_back(_doc->find_by_node_id(it->first));
+        it = nodes.back() ? std::next(it) : _media_players.erase(it);
+    }
     for (const NodeRef& n : nodes) {
         MediaElementPlayer* player = player_of(n);
         if (!player) continue;
+        // HTML 4.8.11.8: an element that leaves the page pauses; one that never was in it plays
+        const bool left = std::exchange(player->in_page, in_page(*n)) && !player->in_page;
+        if (left && !player->paused) {
+            player->pause();
+            player->sync_node_ui(n);
+            _js.dispatch_event(n, "timeupdate");
+            _js.dispatch_event(n, "pause");
+            any_dirty = true;
+            if (!(player = player_of(n))) continue;
+        }
         const int prev_ready = player->ready_state;
         bool timeupdate = false, ended = false;
         if (player->tick(static_cast<double>(dt_sec), _headless ? nullptr : &_audio, n, timeupdate, ended)) {

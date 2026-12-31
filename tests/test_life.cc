@@ -2243,9 +2243,40 @@ void test_transition_and_link_handlers_destroy_nodes() {
     CHECK(q.eval("window.n") == "1");
 }
 
+// A player stops when its element or the frame around it leaves the page; one that was never in it goes on
+void test_media_leaves_the_page() {
+    Browser b(800, 600, true);
+    b.load_html("<body><div id=box></div><iframe id=f srcdoc='<p>frame</p>'></iframe><script>var log = [], els = {};"
+                "const n = 80000, w = new Uint8Array(44 + n).fill(128), d = new DataView(w.buffer), s = (at, t) => { for (let i = 0; i < 4; i++) w[at + i] = t.charCodeAt(i); };"
+                "s(0, 'RIFF'); d.setUint32(4, 36 + n, true); s(8, 'WAVE'); s(12, 'fmt '); d.setUint32(16, 16, true); d.setUint16(20, 1, true); d.setUint16(22, 1, true); d.setUint32(24, 8000, true);"
+                "d.setUint32(28, 8000, true); d.setUint16(32, 1, true); d.setUint16(34, 8, true); s(36, 'data'); d.setUint32(40, n, true); const src = 'data:audio/wav;base64,' + btoa(String.fromCharCode(...w));"
+                "const add = (name, to, doc = document) => { const a = els[name] = doc.createElement('audio'); a.onpause = () => log.push(name); a.src = src; if (to) to.append(a); a.play(); };</script></body>",
+                Url::parse("http://127.0.0.1:1/"));
+    const auto run = [&](const std::string& code) {
+        std::string res, err;
+        const bool ok = b.js_engine().eval(code, &res, &err);
+        for (int i = 0; i < 4; ++i) b.tick_frame(true, 0.016f);
+        return ok ? res : "error: " + err;
+    };
+    const auto is = [&](const std::string& want) {
+        const std::string got = run("log.join() + ' ' + Object.keys(els).filter(k => !els[k].paused).join()");
+        if (got != want) std::fprintf(stderr, "  got:  %s\n  want: %s\n", got.c_str(), want.c_str());
+        return got == want;
+    };
+    run("add('gone', box); add('moved', box); add('free'); add('framed', f.contentDocument.body, f.contentDocument); 0");
+    CHECK(is(" gone,moved,free,framed"));
+    run("els.gone.remove(); els.moved.remove(); document.body.append(els.moved); 0");
+    CHECK(is("gone moved,free,framed"));
+    run("f.remove(); 0");
+    CHECK(is("gone,framed moved,free"));
+    run("els.gone.play(); 0"); // may play again outside
+    CHECK(is("gone,framed gone,moved,free"));
+}
+
 } // namespace
 
 void run_life_tests() {
+    test_media_leaves_the_page();
     test_adopt_invariant();
     test_frame_documents();
     test_node_ref_follows_join();

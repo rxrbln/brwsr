@@ -628,6 +628,7 @@ private:
     struct PendingNavigation;
     enum class Navigable { Page, Frame, NewTab, Blocked };
     Node* containing_frame(const Document* doc) const;
+    bool in_page(const Node& n) const;
     bool frame_allows(const Node* frame, std::string_view token) const; // its sandbox and those around it
     bool may_navigate_top(const Node* frame) const;
     bool script_may_navigate_frame(uint32_t document_id, const Node& frame) const;
