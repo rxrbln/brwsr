@@ -138,8 +138,8 @@ void measure(const std::string& url, int count, int out) {
     if (::write(out, line.data(), line.size()) < 0) std::perror("write");
 }
 
-// What stays of a frame with a runtime of its own, by what it did
-void churn_parts(const std::string& host, const std::string& parts) {
+// What stays of a frame, by what it did
+void churn_parts(const std::string& host, const std::string& parts, bool shared) {
     brwsr::Browser b(1280, 900, true);
     const auto value = [&](const std::string& code) {
         std::string res;
@@ -150,7 +150,7 @@ void churn_parts(const std::string& host, const std::string& parts) {
     settle();
     double before = 0;
     for (int round = 1; round <= 40; ++round) {
-        value("fill(20, '/parts/" + parts + "'); 0");
+        value((shared ? "shared(20, '/parts/" : "fill(20, '/parts/") + parts + "'); 0");
         const double start = now_ms();
         while (value("ready") < 20 && now_ms() - start < 20000) b.tick_frame(true, 0.016f);
         if (value("ready") < 20) std::printf("not all frames loaded\n");
@@ -167,7 +167,7 @@ void churn_parts(const std::string& host, const std::string& parts) {
     std::fflush(stdout);
 }
 
-void churn(const std::string& host, const std::string& kind) {
+void churn(const std::string& host, const std::string& kind, int rounds) {
     std::printf("%s\n", kind.c_str());
     brwsr::Browser b(1280, 900, true);
     const auto value = [&](const std::string& code) {
@@ -189,7 +189,7 @@ void churn(const std::string& host, const std::string& kind) {
     b.navigate(host + "/busy/0");
     settle();
     show(0);
-    for (int round = 1; round <= 50; ++round) {
+    for (int round = 1; round <= rounds; ++round) {
         if (kind == "navigate") {
             b.navigate(host + "/busy/20?" + std::to_string(round % 2));
             wait(20);
@@ -204,19 +204,19 @@ void churn(const std::string& host, const std::string& kind) {
             }
         }
         settle();
-        if (round % 10 == 0) show(round);
+        if (round % (rounds < 5 ? 1 : rounds / 5) == 0) show(round);
     }
     if (kind == "navigate") b.navigate(host + "/busy/0");
     else value("empty(); 0");
     settle();
-    show(51);
+    show(rounds + 1);
     b.js_engine().runtimes_are_separate(); // collects garbage
     settle();
-    show(52);
+    show(rounds + 2);
     const double t = now_ms();
     ::malloc_trim(0);
     std::printf("  malloc_trim() %.1f ms\n", now_ms() - t);
-    show(53);
+    show(rounds + 3);
 }
 
 } // namespace
@@ -231,12 +231,15 @@ int main(int argc, char** argv) {
     if (::bind(fd, reinterpret_cast<sockaddr*>(&a), sizeof a) || ::listen(fd, 64) || ::getsockname(fd, reinterpret_cast<sockaddr*>(&a), &len)) return 1;
     const pid_t server = ::fork();
     if (server == 0) serve(fd);
-    if (const std::string mode = argc > 1 ? argv[1] : ""; mode == "churn" || mode == "parts") {
+    if (const std::string mode = argc > 1 ? argv[1] : ""; mode == "churn" || mode == "parts" || mode == "shared-parts") {
         const std::vector<const char*> parts = {"none", "big", "port", "timer", "storage", "database", "port+timer", "storage+database", "big+port+timer+storage", "big+port+timer+database", "big+port+timer+storage+database"};
-        for (const char* kind : mode == "parts" ? parts : std::vector<const char*>{"remove", "shared", "shared, timers", "navigate", "hop"}) {
+        for (const char* kind : mode != "churn" ? parts : std::vector<const char*>{"remove", "shared", "shared, timers", "navigate", "hop"}) {
+            if (argc > 3 && std::string(argv[3]) != kind) continue;
             const pid_t child = ::fork();
             if (child == 0) {
-                (mode == "parts" ? churn_parts : churn)("http://127.0.0.1:" + std::to_string(ntohs(a.sin_port)), kind);
+                const std::string host = "http://127.0.0.1:" + std::to_string(ntohs(a.sin_port));
+                if (mode != "churn") churn_parts(host, kind, mode == "shared-parts");
+                else churn(host, kind, argc > 2 ? std::atoi(argv[2]) : 50);
                 ::_exit(0);
             }
             int status = 0;
