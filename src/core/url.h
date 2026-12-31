@@ -4,6 +4,8 @@
 
 #pragma once
 
+#include "core/encoding.h"
+
 #include <cstdint>
 #include <string>
 #include <string_view>
@@ -18,13 +20,18 @@ struct Url {
     std::string query;
     std::string fragment;
     bool        valid = false;
+    // Of the document whose base this is: the query of an address that is resolved against it has this encoding
+    Encoding    query_encoding = Encoding::Utf8;
 
     uint16_t effective_port() const;
     std::string request_target() const;
     std::string str() const;
+    // For people: an international host name and the characters of path, query and fragment as such
+    std::string for_display() const;
     std::string origin() const;
+    std::string bracketed_host() const; // brackets only for IPv6
 
-    static Url parse(std::string_view input);
+    static Url parse(std::string_view input, Encoding query_encoding = Encoding::Utf8);
     static Url resolve(const Url& base, std::string_view relative);
     static std::string percent_decode(std::string_view input);
 };

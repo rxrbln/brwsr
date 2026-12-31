@@ -939,6 +939,9 @@ bool decode_image(const uint8_t* data, size_t len, Image& out) {
             (data[i + 2] == 'v' || data[i + 2] == 'V') &&
             (data[i + 3] == 'g' || data[i + 3] == 'G')) {
             std::string_view sv(reinterpret_cast<const char*>(data), len);
+            const Encoding xml = xml_encoding(sv);
+            std::string text;
+            sv = decode_view(sv, xml == Encoding::None ? Encoding::Utf8 : xml, text);
             if (decode_svg(sv, 0, 0, Color::rgb(17, 24, 39), out)) return true;
             break;
         }

@@ -17,7 +17,7 @@ USE_OPENSSL  ?= 1
 USE_RIVR_JS  ?= 1
 
 CORE_SRC := \
-	src/core/encoding.cc \
+	src/core/encoding.cc src/core/file_name.cc src/core/idna.cc src/core/segment.cc \
 	src/core/url.cc \
 	src/net/tls.cc \
 	src/net/http2.cc \
@@ -125,6 +125,7 @@ $(BUILD)/host/src/media/jit_dsp.o: src/media/jit_dsp.cc $(RIVR_LIB)
 
 $(BUILD)/host/src/net/public_suffix.o: src/net/public_suffix_list.dat
 $(BUILD)/host/src/core/encoding.o: src/core/encodings.dat
+$(BUILD)/host/src/core/idna.o: src/core/idna.dat
 
 $(BUILD)/host/%.o: %.cc
 	@mkdir -p $(dir $@)
@@ -187,6 +188,7 @@ endif
 
 $(KRNL_DIR)/src/net/public_suffix.o: src/net/public_suffix_list.dat
 $(KRNL_DIR)/src/core/encoding.o: src/core/encodings.dat
+$(KRNL_DIR)/src/core/idna.o: src/core/idna.dat
 
 $(KRNL_DIR)/%.o: %.cc
 	@mkdir -p $(dir $@)
@@ -249,7 +251,7 @@ $(BUILD)/host/tests/compliance/parser.o: src/html/parser.cc
 	@mkdir -p $(dir $@)
 	$(CXX) $(HOST_CXXFLAGS) -DBRWSR_TEST_TOKENIZER -c -o $@ $<
 
-$(BUILD)/compliance-probe: $(PROBE_OBJ) $(BUILD)/host/src/core/url.o $(BUILD)/host/src/html/dom.o $(BUILD)/host/src/css/invalidation.o
+$(BUILD)/compliance-probe: $(PROBE_OBJ) $(BUILD)/host/src/core/url.o $(BUILD)/host/src/core/idna.o $(BUILD)/host/src/core/encoding.o $(BUILD)/host/src/html/dom.o $(BUILD)/host/src/css/invalidation.o
 	$(CXX) $(BITS_FLAG) -o $@ $^ $(EXTRA_LDFLAGS)
 
 -include $(PROBE_OBJ:.o=.d)

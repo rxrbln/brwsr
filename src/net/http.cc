@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "net/http.h"
+#include "core/idna.h"
 #include "core/memory_profile.h"
 #include "core/str.h"
 #include "core/thread_pool.h"
@@ -521,9 +522,9 @@ std::string guess_mime(std::string_view path) {
     auto ends = [&](std::string_view ext) {
         return path.size() >= ext.size() && ascii_ieq(path.substr(path.size() - ext.size()), ext);
     };
-    if (ends(".html") || ends(".htm")) return "text/html; charset=utf-8";
-    if (ends(".css")) return "text/css; charset=utf-8";
-    if (ends(".js") || ends(".mjs")) return "application/javascript; charset=utf-8";
+    if (ends(".html") || ends(".htm")) return "text/html";
+    if (ends(".css")) return "text/css";
+    if (ends(".js") || ends(".mjs")) return "application/javascript";
     if (ends(".png")) return "image/png";
     if (ends(".jpg") || ends(".jpeg")) return "image/jpeg";
     if (ends(".avif")) return "image/avif";
@@ -535,7 +536,7 @@ std::string guess_mime(std::string_view path) {
     if (ends(".ppm")) return "image/x-portable-pixmap";
     if (ends(".svg")) return "image/svg+xml";
     if (ends(".json")) return "application/json";
-    return "text/plain; charset=utf-8";
+    return "text/plain";
 }
 
 // Streaming chunked Transfer-Encoding decoder (zero full-body RAM buffering).
@@ -4758,7 +4759,7 @@ HttpResponse HttpClient::fetch_data(const Url& url) {
     std::string_view data = std::string_view(url.path).substr(comma + 1);
     bool is_b64 = meta.size() >= 7 && ascii_ieq(meta.substr(meta.size() - 7), ";base64");
     if (is_b64) meta.remove_suffix(7);
-    r.content_type = meta.empty() ? "text/plain; charset=utf-8" : std::string(meta);
+    r.content_type = meta.empty() ? "text/plain;charset=US-ASCII" : (meta[0] == ';' ? "text/plain" : "") + std::string(meta);
     if (is_b64) {
         decode_base64(data, r.body);
     } else {
@@ -4877,7 +4878,8 @@ void HttpClient::store_set_cookie_impl(const Url& url, std::string_view set_cook
         if (ascii_ieq(aname, "domain") && !aval.empty()) {
             has_domain_attr = true;
             if (aval.front() == '.') aval.remove_prefix(1);
-            std::string d = ascii_lower(aval);
+            std::string d = host_to_ascii(aval);
+            if (d.empty()) d = ascii_lower(aval);
             if (!d.empty()) {
                 c.domain = req_host;
                 c.host_only = true;
@@ -5464,8 +5466,8 @@ HttpHeaderList HttpClient::build_request_headers(const Hop& hop) {
 
 static std::string url_authority(const Url& url) {
     const uint16_t port = url.effective_port();
-    if (port == (url.scheme == "https" ? 443 : 80)) return url.host;
-    return url.host + ":" + std::to_string(port);
+    if (port == (url.scheme == "https" ? 443 : 80)) return url.bracketed_host();
+    return url.bracketed_host() + ":" + std::to_string(port);
 }
 
 HttpHeaderList HttpClient::to_h2_headers(HttpHeaderList headers, const Hop& hop) {

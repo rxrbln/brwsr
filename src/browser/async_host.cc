@@ -15,6 +15,11 @@ namespace brwsr {
 
 namespace {
 
+std::string shown_address(std::string_view url) {
+    const Url u = Url::parse(url);
+    return u.valid ? u.for_display() : std::string(url);
+}
+
 int64_t now_monotonic_ms() {
     return std::chrono::duration_cast<std::chrono::milliseconds>(
                std::chrono::steady_clock::now().time_since_epoch())
@@ -150,7 +155,7 @@ void AsyncBrowserHost::set_initial_zoom(float zoom) {
 
 void AsyncBrowserHost::navigate(std::string_view url) {
     uint64_t g = _cancel_gen.fetch_add(1, std::memory_order_acq_rel) + 1;
-    _address.set(url);
+    _address.set(shown_address(url));
     _url_focused = false;
     _local_loading = true;
     _local_progress = 0.06f;
@@ -646,7 +651,7 @@ void AsyncBrowserHost::sync_snapshot_on_main() {
         _scroll_sync_pending = true;
     }
     if (!_url_focused && !_active_snap->url.empty()) {
-        _address.set(_active_snap->url);
+        _address.set(shown_address(_active_snap->url));
     }
     if (_active_snap->nav_gen == _cancel_gen.load(std::memory_order_acquire)) {
         _local_loading = _active_snap->loading;
@@ -1287,7 +1292,7 @@ bool AsyncBrowserHost::handle_chrome_key(const InputEvent& ev) {
             _url_focused = false;
             _autocomplete_items.clear();
             _autocomplete_idx = -1;
-            if (_active_snap && !_active_snap->url.empty()) _address.set(_active_snap->url);
+            if (_active_snap && !_active_snap->url.empty()) _address.set(shown_address(_active_snap->url));
             _dirty_chrome = true;
             _dirty_present = true;
             return true;

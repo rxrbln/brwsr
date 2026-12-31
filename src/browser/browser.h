@@ -76,6 +76,7 @@ struct TabState {
     float zoom = 1.0f;
     RequestPolicy nav_policy{}; // of the link that opened a tab that was not loaded yet
     std::shared_ptr<SessionAreas> session = JsEngine::new_session();
+    Encoding encoding = Encoding::Utf8; // of the bytes html_cache was made of
 };
 
 struct FindMatch {
@@ -178,7 +179,8 @@ public:
     // The default policy is a navigation by the browser UI; pages navigate with navigation_policy().
     bool navigate(std::string_view url_str, bool push_history = true, const RequestPolicy& policy = {});
     bool load_html(std::string_view html, const Url& base_url, std::string_view csp_header = {},
-                   ReferrerPolicy referrer_policy = ReferrerPolicy::StrictOriginWhenCrossOrigin);
+                   ReferrerPolicy referrer_policy = ReferrerPolicy::StrictOriginWhenCrossOrigin,
+                   Encoding encoding = Encoding::Utf8); // what the bytes had, `html` is UTF-8
     const CspPolicy& csp_policy() const { return _csp; }
     void go_back();
     void go_forward();

@@ -445,6 +445,7 @@ struct Stylesheet {
     std::vector<std::string> layer_order; // ordered cascade layers (earliest = lowest normal priority)
     std::vector<std::string> imports;     // resolved @import URLs (matching active media query)
     std::string base_url;                 // base URL of this stylesheet for relative url() resolution
+    Encoding encoding = Encoding::None;   // of the file, None for one that is part of a document
     uint64_t sheet_id = 0;
     uint64_t source_hash = 0; // FNV-1a hash of original CSS source text
 };

@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include "core/encoding.h"
 #include "core/id_map.h"
 
 #include <cstdint>
@@ -295,6 +296,7 @@ struct Document {
 
     std::unique_ptr<Node> root;
     std::string title;
+    Encoding encoding = Encoding::Utf8;   // of the bytes it came from; the text here is always UTF-8
     bool dirty_style = true;
     bool dirty_layout = true;
     bool dirty_paint = true;

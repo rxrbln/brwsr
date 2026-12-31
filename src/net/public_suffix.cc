@@ -4,6 +4,7 @@
 
 #include "net/public_suffix.h"
 
+#include "core/idna.h"
 #include "core/str.h"
 
 #include <algorithm>
@@ -55,78 +56,10 @@ namespace {
 
 enum RuleBits : uint8_t { kNormal = 1, kWildcard = 2, kException = 4 };
 
-// RFC 3492 Punycode for one label; false on malformed UTF-8.
-bool label_to_ascii(std::string_view label, std::string& out) {
-    std::vector<uint32_t> cps;
-    for (size_t i = 0; i < label.size();) {
-        const uint8_t c = static_cast<uint8_t>(label[i]);
-        const size_t n = c < 0x80 ? 1 : (c >> 5) == 0x6 ? 2 : (c >> 4) == 0xE ? 3 : (c >> 3) == 0x1E ? 4 : 0;
-        if (n == 0 || i + n > label.size()) return false;
-        uint32_t cp = n == 1 ? c : c & (0x7Fu >> n);
-        for (size_t k = 1; k < n; ++k) {
-            const uint8_t cc = static_cast<uint8_t>(label[i + k]);
-            if ((cc & 0xC0) != 0x80) return false;
-            cp = (cp << 6) | (cc & 0x3Fu);
-        }
-        cps.push_back(cp);
-        i += n;
-    }
-    std::string enc;
-    for (uint32_t cp : cps)
-        if (cp < 0x80) enc.push_back(static_cast<char>(cp));
-    const size_t basic = enc.size();
-    if (basic == cps.size()) {
-        out += enc;
-        return true;
-    }
-    if (basic > 0) enc.push_back('-');
-    uint64_t n = 128, delta = 0, bias = 72;
-    size_t done = basic;
-    while (done < cps.size()) {
-        uint64_t m = UINT32_MAX;
-        for (uint32_t cp : cps)
-            if (cp >= n && cp < m) m = cp;
-        delta += (m - n) * (done + 1);
-        n = m;
-        for (uint32_t cp : cps) {
-            if (cp < n) ++delta;
-            if (cp != n) continue;
-            uint64_t q = delta;
-            for (uint64_t k = 36;; k += 36) {
-                const uint64_t t = k <= bias ? 1 : (k >= bias + 26 ? 26 : k - bias);
-                const uint64_t digit = q < t ? q : t + (q - t) % (36 - t);
-                enc.push_back(static_cast<char>(digit < 26 ? 'a' + digit : '0' + (digit - 26)));
-                if (q < t) break;
-                q = (q - t) / (36 - t);
-            }
-            delta = done == basic ? delta / 700 : delta / 2;
-            delta += delta / (done + 1);
-            uint64_t k = 0;
-            while (delta > 455) { delta /= 35; k += 36; }
-            bias = k + 36 * delta / (delta + 38);
-            delta = 0;
-            ++done;
-        }
-        ++delta;
-        ++n;
-    }
-    out += "xn--" + enc;
-    return true;
-}
-
 std::string normalize_host(std::string_view host) {
     if (!host.empty() && host.back() == '.') host.remove_suffix(1);
-    std::string lower = ascii_lower(host);
-    if (std::all_of(lower.begin(), lower.end(), [](char c) { return static_cast<uint8_t>(c) < 0x80; })) return lower;
-    std::string out;
-    for (size_t pos = 0; pos <= lower.size();) {
-        size_t dot = lower.find('.', pos);
-        if (dot == std::string::npos) dot = lower.size();
-        if (pos > 0) out.push_back('.');
-        if (!label_to_ascii(std::string_view(lower).substr(pos, dot - pos), out)) return lower;
-        pos = dot + 1;
-    }
-    return out;
+    const std::string ascii = host_to_ascii(host);
+    return ascii.empty() ? ascii_lower(host) : ascii;
 }
 
 struct SuffixRules {
