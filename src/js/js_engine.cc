@@ -10290,6 +10290,12 @@ R"JS(
   G.ReportingObserver = ReportingObserver;
 
   // --- Fetch / Headers / Request / Response / XHR / Blob / FormData / CSS ---
+  function _byteString(v) {
+    const s = String(v);
+    for (let i = 0; i < s.length; i++)
+      if (s.charCodeAt(i) > 0xFF) throw new TypeError('A header has a character beyond U+00FF');
+    return s;
+  }
   class Headers {
     constructor(init) {
       this._m = new Map();
@@ -10302,12 +10308,13 @@ R"JS(
       }
     }
     get(k) { const s = String(k).toLowerCase(); return this._m.has(s) ? this._m.get(s) : null; }
-    set(k, v) { this._m.set(String(k).toLowerCase(), String(v)); }
+    set(k, v) { this._m.set(String(k).toLowerCase(), _byteString(v)); }
     has(k) { return this._m.has(String(k).toLowerCase()); }
     delete(k) { this._m.delete(String(k).toLowerCase()); }
     append(k, v) {
       const s = String(k).toLowerCase();
-      this._m.set(s, this._m.has(s) ? (this._m.get(s) + ', ' + String(v)) : String(v));
+      v = _byteString(v);
+      this._m.set(s, this._m.has(s) ? (this._m.get(s) + ', ' + v) : v);
     }
     forEach(cb, thisArg) { for (const [k, v] of this._m.entries()) cb.call(thisArg, v, k, this); }
     entries() { return this._m.entries(); }
@@ -10980,7 +10987,7 @@ R"JS(
     _requireOpened() {
       if (this._readyState !== 1 || this._sent) throw new G.DOMException('The object must be opened and not sent.', 'InvalidStateError');
     }
-    setRequestHeader(k, v) { this._requireOpened(); this._reqHeaders.push([String(k), String(v)]); }
+    setRequestHeader(k, v) { this._requireOpened(); this._reqHeaders.push([String(k), _byteString(v)]); }
     send(body) {
       this._requireOpened();
       let url = this._url;
@@ -19134,6 +19141,21 @@ JSVal unpack_worker_outbox(JSRuntime* r, const std::vector<std::string>& msgs) {
     return root;
 }
 
+// Headers are byte strings for scripts: each byte is a character up to U+00FF
+std::string text_of_header(std::string_view bytes) {
+    std::string out;
+    for (const char c : bytes) append_utf8(out, static_cast<uint8_t>(c));
+    return out;
+}
+std::string bytes_of_header(std::string_view text) {
+    std::string out;
+    for (const char *p = text.data(), *end = p + text.size(); p < end;) {
+        const uint32_t c = utf8::take(p, end);
+        out.push_back(c < 0x100 ? static_cast<char>(c) : '?');
+    }
+    return out;
+}
+
 // (method, url, headers, body, options) of the fetch hooks
 JsHttpRequest read_http_request(JSRuntime* r, const DomBridge* br, const JSVal* a, u32 argc) {
     JsHttpRequest req;
@@ -19147,7 +19169,7 @@ JsHttpRequest read_http_request(JSRuntime* r, const DomBridge* br, const JSVal* 
             if (isTag(pair, TAG_ARR)) {
                 JSArray* pa = asPtr<JSArray>(pair);
                 if (pa->len >= 2)
-                    req.headers.emplace_back(r->toString(r->arrGetAt(pa, 0)), r->toString(r->arrGetAt(pa, 1)));
+                    req.headers.emplace_back(r->toString(r->arrGetAt(pa, 0)), bytes_of_header(r->toString(r->arrGetAt(pa, 1))));
             }
         }
     }
@@ -19238,7 +19260,7 @@ JSVal make_http_response(JSRuntime* r, const JsHttpResponse& res) {
         GcFrame gf2{r->gcTop, &pRoot, 1};
         r->gcTop = &gf2;
         pair->data[0] = fromPtr(TAG_STR, r->newString(kv.first));
-        pair->data[1] = fromPtr(TAG_STR, r->newString(kv.second));
+        pair->data[1] = fromPtr(TAG_STR, r->newString(text_of_header(kv.second)));
         pair->len = 2;
         pair->flags |= ARR_HAS_HEAP;
         r->arrEnsure(hdrs, hdrs->len + 1);
@@ -19247,7 +19269,7 @@ JSVal make_http_response(JSRuntime* r, const JsHttpResponse& res) {
         r->gcTop = gf2.prev;
     }
     r->setObjProp(obj, r->internProp("status"), fromNum(static_cast<double>(res.status)));
-    r->setObjProp(obj, r->internProp("statusText"), fromPtr(TAG_STR, r->newString(res.status_text)));
+    r->setObjProp(obj, r->internProp("statusText"), fromPtr(TAG_STR, r->newString(text_of_header(res.status_text))));
     r->setObjProp(obj, r->internProp("url"), fromPtr(TAG_STR, r->newString(res.final_url)));
     r->setObjProp(obj, r->internProp("type"), fromPtr(TAG_STR, r->newString(res.type)));
     r->setObjProp(obj, r->internProp("redirected"), res.redirected ? JS_TRUE : JS_FALSE);
@@ -19438,7 +19460,9 @@ void init_dom_bindings(DomBridge* b) {
         if (!br || !br->cookie_getter || !(*br->cookie_getter)) return JS_UNDEF;
         std::string target_url = (argc > 0 && isTag(a[0], TAG_STR)) ? r->toString(a[0]) : br->url;
         const Url u = cookie_url(r, br, target_url);
-        return fromPtr(TAG_STR, r->newString(u.valid ? (*br->cookie_getter)(u.str()) : std::string()));
+        const std::string cookies = u.valid ? (*br->cookie_getter)(u.str()) : std::string();
+        std::string text;
+        return fromPtr(TAG_STR, r->newString(decode_view(cookies, Encoding::Utf8, text)));
     }, "__brwsr_cookie_get"));
 
     set_hook(b, rt, "__brwsr_cookie_set", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {

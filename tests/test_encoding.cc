@@ -198,8 +198,8 @@ private:
             }
             const size_t at = req.find(' ') + 1;
             const auto f = _files.find(req.substr(at, req.find_first_of(" ?", at) - at));
-            const File none, &file = f == _files.end() ? none : f->second;
-            std::string res = std::string("HTTP/1.1 ") + (f == _files.end() ? "404 Not Found" : "200 OK") + "\r\nConnection: close\r\n";
+            const File none, request{"text/plain", req}, &file = req.starts_with("GET /request ") ? request : f == _files.end() ? none : f->second;
+            std::string res = std::string("HTTP/1.1 ") + (&file == &none ? "404 Not Found" : "200 OK") + "\r\nConnection: close\r\n";
             if (!file.type.empty()) res += "Content-Type: " + file.type + "\r\n";
             res += "Content-Length: " + std::to_string(file.body.size()) + "\r\n\r\n" + file.body;
             for (size_t sent = 0; sent < res.size();) {
@@ -301,7 +301,7 @@ void test_parts_of_a_page() {
 
 void test_scripts_apis() {
     const auto js = [](int line, const std::string& script, std::string_view want) {
-        check_page(line, {{"/p", {"text/html; charset=koi8-r", "<p>x"}}, {"/w", {"text/plain; charset=windows-1251", "\xCF\xF0"}}, {"/n", {"text/plain", "\xC3\xA9\xFF"}},
+        check_page(line, {{"/p", {"text/html; charset=koi8-r", "<p>x"}}, {"/w", {"text/plain; charset=windows-1251", "\xCF\xF0"}}, {"/n", {"text/plain", "\xC3\xA9\xFF"}}, {"/b", {"text/plain; x=\xE9\xD0\r\nSet-Cookie: a=\xC3\xA9\xFF", ""}},
                           {"/h", {"text/html", "<meta charset=windows-1251><p>\xCF\xF0"}}, {"/worker", {"text/javascript", "postMessage(new TextDecoder('koi8-r').decode(new Uint8Array([0xF0, 0xD2])) + '\xC3\xA9')"}}}, script, want);
     };
     js(__LINE__, "[new TextDecoder().encoding, new TextDecoder(' Latin1 ').encoding, new TextDecoder('sjis').encoding, new TextDecoder('unicode').encoding].join()", "utf-8,windows-1252,shift_jis,utf-16le");
@@ -324,6 +324,10 @@ void test_scripts_apis() {
     xhr(__LINE__, "/w", "x.overrideMimeType('text/plain; charset=x-user-defined');", "x.responseText.charCodeAt(0).toString(16)", "f7cf");
     xhr(__LINE__, "/w", "x.overrideMimeType('text/html');", "x.responseText", "Пр");
     xhr(__LINE__, "/h", "x.responseType = 'document';", "x.response.querySelector('p').textContent", "Пр");
+    // Headers are bytes for scripts, cookies are text
+    xhr(__LINE__, "/b", "", "x.getResponseHeader('content-type') + document.cookie", "text/plain; x=éÐa=é\uFFFD");
+    js(__LINE__, "fetch('/request', { headers: { 'x-a': 'é' } }).then((r) => r.arrayBuffer()).then((a) => new TextDecoder('koi8-r').decode(a).match(/x-a: (.*)/i)[1].trim())", "И");
+    js(__LINE__, "(() => { try { new Headers({ a: 'П' }); return 'no'; } catch (e) { return e.name; } })()", "TypeError");
     js(__LINE__, "fetch('/w').then((r) => r.text())", "\uFFFD\uFFFD"); // always UTF-8
     js(__LINE__, "fetch('/n').then((r) => r.text())", "é\uFFFD");
     js(__LINE__, "fetch('data:text/plain,%C3%A9%ff%zz').then((r) => r.arrayBuffer()).then((a) => [...new Uint8Array(a)].join())", "195,169,255,37,122,122");
