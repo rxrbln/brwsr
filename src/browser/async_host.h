@@ -4,6 +4,8 @@
 
 #pragma once
 
+#include "browser/address_bar.h"
+
 #include "browser/browser.h"
 #include "gfx/font.h"
 #include "gfx/gl_renderer.h"
@@ -241,7 +243,7 @@ private:
     bool  _zoom_animating = false;
 
     bool        _url_focused = false;
-    std::string _url_input;
+    AddressBar  _address;
     bool        _find_open = false;
     bool        _find_focused = false;
     std::string _find_query;

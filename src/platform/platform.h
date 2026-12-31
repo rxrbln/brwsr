@@ -69,6 +69,7 @@ struct InputEvent {
     EventType type = EventType::Quit;
     int       x = 0, y = 0;
     int       button = 0;       // W3C MouseEvent.button: 0=left, 1=middle, 2=right
+    uint8_t   clicks = 1;       // W3C MouseEvent.detail click count (1=single, 2=double, 3=triple)
     uint32_t  buttons_mask = 0; // W3C MouseEvent.buttons bitmask (1=left, 2=right, 4=middle)
     int       wheel_x = 0;
     int       wheel_y = 0;

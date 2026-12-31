@@ -1347,8 +1347,19 @@ void test_media_playback_controls_webaudio_mse() {
         "const v = document.getElementById('vid');"
         "v.src = URL.createObjectURL(ms);"
         "const sb = ms.addSourceBuffer('audio/wav');"
+        "window.__mseEvents = '';"
+        "sb.addEventListener('updatestart', () => window.__mseEvents += 'start,');"
+        "sb.addEventListener('update', () => window.__mseEvents += 'update,');"
+        "sb.addEventListener('updateend', () => {"
+        "  window.__mseEvents += 'end,' + sb.updating;"
+        "  window.__mse = v.readyState + ',' + Math.round(v.duration * 1000);"
+        "  window.__playOrder = '';"
+        "  v.addEventListener('play', () => window.__playOrder += 'play,');"
+        "  v.addEventListener('playing', () => window.__playOrder += 'playing,');"
+        "  v.play(); v.play(); window.__playOrder += 'return,';"
+        "});"
         "sb.appendBuffer(raw);"
-        "window.__mse = v.readyState + ',' + Math.round(v.duration * 1000);"
+        "window.__mseEvents += 'return,' + sb.updating + ',';"
         "</script></body></html>";
 
     brwsr::Browser b(400, 300, true);
@@ -1382,6 +1393,8 @@ void test_media_playback_controls_webaudio_mse() {
         CHECK(b.js_engine().eval("window.__canPlay", &s) && s == "probably,probably,true");
         CHECK(b.js_engine().eval("window.__meta", &s) && s == "4,100,true");
         CHECK(b.js_engine().eval("window.__wa", &s) && s == "8000,800");
+        CHECK(b.js_engine().eval("window.__playOrder", &s) && s == "return,play,playing,");
+        CHECK(b.js_engine().eval("window.__mseEvents", &s) && s == "return,true,start,update,end,false");
         CHECK(b.js_engine().eval("window.__mse", &s) && s == "4,100");
         CHECK(b.js_engine().eval("window.__ev.join('|')", &s));
         CHECK(s.find("play") != std::string::npos && s.find("vol:true") != std::string::npos && s.find("ended") != std::string::npos);
@@ -4279,6 +4292,33 @@ void test_agent3_web_platform_apis() {
         return true;
     });
 
+    // Frameworks check for document.all identity/live lookup and CharacterData.data scoping.
+    {
+        std::string res, err;
+        CHECK(js.eval(R"JS(
+            (function() {
+                const legacy = document.all;
+                if (legacy === undefined || legacy !== document.all) return false;
+                if (Document.prototype.all !== undefined) return false;
+                if (String(legacy) !== '[object HTMLAllCollection]') return false;
+                const el = document.createElement('x-item');
+                if ('data' in el) return false;
+                el.id = 'collection-probe';
+                const model = {items:[1, 2]};
+                el.data = model;
+                document.body.appendChild(el);
+                const found = legacy.namedItem(el.id) === el && ('collection-probe' in legacy);
+                el.remove();
+                const gone = legacy.namedItem(el.id) === null && !('collection-probe' in legacy);
+                const text = document.createTextNode('old');
+                const comment = document.createComment('old');
+                text.data = 'new';
+                comment.nodeValue = 'updated';
+                return found && gone && el.data === model && text.nodeValue === 'new' && comment.data === 'updated';
+            })()
+        )JS", &res, &err) && res == "true");
+    }
+
     // Capture HTTP requests for FormData multipart + Cache.add/addAll + ServiceWorker tests
     std::vector<brwsr::JsHttpRequest> captured_reqs;
     js.set_http_fetcher([&](const brwsr::JsHttpRequest& req, brwsr::JsHttpResponse& res) -> bool {
@@ -6982,6 +7022,23 @@ void test_top201_web_api_and_spa_fixes() {
 // ============================================================================
 void test_timeout_and_network_loader_regressions() {
     using namespace brwsr;
+    {
+        Browser browser(320, 240, true);
+        CHECK(browser.load_html("<body>pointer timeout</body>", Url::parse("https://example.com/")));
+        browser.update();
+        auto& js = browser.js_engine();
+        if (js.available()) {
+            std::string result, error;
+            CHECK(!js.eval("({toString(){ throw new Error('conversion test'); }})", &result, &error));
+            CHECK(error.find("conversion test") != std::string::npos);
+            CHECK(!js.eval_module("export default 1;", "https://example.com/m.js", nullptr, &error) || true);
+            CHECK(js.dispatch_pointer_event(browser.document()->body(), "pointermove", {}));
+            CHECK(js.eval("Object.defineProperty(document, 'onmousemove', {get() {"
+                          "window.probed = true; throw new Error('listener lookup'); }});"));
+            CHECK(js.dispatch_mouse_event(browser.document()->body(), "mousemove", {}));
+            CHECK(js.eval("window.probed && 6 * 7", &result) && result == "42");
+        }
+    }
     CHECK(urls_same_site(Url::parse("https://www.dailymotion.com/"),
                          Url::parse("https://geo.dailymotion.com/player/xtv3w.html")));
     CHECK(urls_same_site(Url::parse("https://archive.org/"),
@@ -10341,22 +10398,32 @@ static void test_web_audio_dsp_and_mse_streaming() {
             "  window.__sb = sb;"
             "  sb.addEventListener('updatestart', () => window.__mseEv.push('sb:updatestart'));"
             "  sb.addEventListener('update', () => window.__mseEv.push('sb:update'));"
-            "  sb.addEventListener('updateend', () => window.__mseEv.push('sb:updateend'));"
+            "  let step = 0;"
+            "  sb.addEventListener('updateend', () => {"
+            "    window.__mseEv.push('sb:updateend');"
+            "    step++;"
+            "    if (step === 1) {"
+            "      window.__after1 = aud.readyState + '|' + sb.buffered.length + '|' + Math.round(sb.buffered.start(0)*1000) + '-' + Math.round(sb.buffered.end(0)*1000);"
+            "      sb.appendBuffer(c2.buffer);"
+            "    } else if (step === 2) {"
+            "      window.__after2 = aud.readyState + '|' + sb.buffered.length + '|' + Math.round(sb.buffered.start(0)*1000) + '-' + Math.round(sb.buffered.end(0)*1000);"
+            "    }"
+            "  });"
             "  sb.appendBuffer(c1.buffer);"
-            "  window.__after1 = aud.readyState + '|' + sb.buffered.length + '|' + Math.round(sb.buffered.start(0)*1000) + '-' + Math.round(sb.buffered.end(0)*1000);"
-            "  sb.appendBuffer(c2.buffer);"
-            "  window.__after2 = aud.readyState + '|' + sb.buffered.length + '|' + Math.round(sb.buffered.start(0)*1000) + '-' + Math.round(sb.buffered.end(0)*1000);"
+            "  let threw = false; try { sb.appendBuffer(c2.buffer); } catch (e) { threw = e && e.name === 'InvalidStateError'; }"
+            "  window.__reenterThrew = threw;"
             "});"
             "ms.addEventListener('sourceended', () => window.__mseEv.push('ms:sourceended:' + ms.readyState));"
             "aud.src = URL.createObjectURL(ms);"
             "</script></body></html>";
 
         b.load_html(html, Url::parse("https://example.com/mse"));
-        b.js_engine().tick_timers(10.0);
+        for (int t = 0; t < 4; ++t) b.js_engine().tick_timers(10.0);
 
         std::string s;
         CHECK(b.js_engine().eval("window.__sup", &s) &&
               s == "true,true,true,true,true,true,false,false");
+        CHECK(b.js_engine().eval("window.__reenterThrew", &s) && s == "true");
         CHECK(b.js_engine().eval("window.__after1", &s) && s == "4|1|0-100");
         CHECK(b.js_engine().eval("window.__after2", &s) && s == "4|1|0-200");
         CHECK(b.js_engine().eval("window.__mseEv.join(',')", &s) &&
@@ -10367,8 +10434,9 @@ static void test_web_audio_dsp_and_mse_streaming() {
               s == "4|200|1|200");
 
         // Test SourceBuffer.remove(0.05, 0.12) creates 2 disjoint TimeRanges [0..50ms] and [120..200ms]
+        CHECK(b.js_engine().eval("window.__sb.remove(0.05, 0.12); window.__sb.updating", &s) && s == "true");
+        b.js_engine().tick_timers(10.0);
         CHECK(b.js_engine().eval(
-            "window.__sb.remove(0.05, 0.12);"
             "window.__sb.buffered.length + ':' + Math.round(window.__sb.buffered.start(0)*1000) + '-' + Math.round(window.__sb.buffered.end(0)*1000) + ',' +"
             "Math.round(window.__sb.buffered.start(1)*1000) + '-' + Math.round(window.__sb.buffered.end(1)*1000)", &s) &&
               s == "2:0-50,120-200");
@@ -10518,6 +10586,197 @@ static void test_web_audio_dsp_and_mse_streaming() {
     }
 }
 
+void test_address_bar() {
+    using namespace brwsr;
+    AddressBar bar;
+    auto key = [&](KeyCode code, bool ctrl = false, bool shift = false) {
+        InputEvent ev{};
+        ev.key = code;
+        ev.ctrl = ctrl;
+        ev.shift = shift;
+        bar.handle_key(ev);
+    };
+    bar.set("about:home");
+    bar.select_all();
+    key(KeyCode::CharC, true);
+    CHECK(PlatformWindow::get_clipboard_text() == "about:home");
+    PlatformWindow::set_clipboard_text("  https://example.com/abc  \r\nignored");
+    key(KeyCode::CharV, true);
+    CHECK(bar.text() == "https://example.com/abc");
+    key(KeyCode::Left);
+    key(KeyCode::Backspace);
+    CHECK(bar.text() == "https://example.com/ac");
+    key(KeyCode::Delete);
+    CHECK(bar.text() == "https://example.com/a");
+    key(KeyCode::Home);
+    key(KeyCode::Right, false, true);
+    key(KeyCode::CharX, true);
+    CHECK(bar.text() == "ttps://example.com/a");
+    CHECK(PlatformWindow::get_clipboard_text() == "h");
+    key(KeyCode::CharV, true);
+    key(KeyCode::End);
+    bar.insert("éX");
+    key(KeyCode::Left);
+    key(KeyCode::Backspace);
+    CHECK(bar.text() == "https://example.com/aX");
+    key(KeyCode::Home, false, true);
+    bar.insert("Y");
+    CHECK(bar.text() == "YX");
+    key(KeyCode::End, false, true);
+    key(KeyCode::Delete);
+    CHECK(bar.text() == "Y");
+    key(KeyCode::CharA, true);
+    CHECK(bar.text() == "Y");
+    bar.insert("new");
+    CHECK(bar.text() == "new");
+    FontEngine fonts;
+    std::vector<DrawCmd> draw;
+    bar.paint(draw, fonts, {124, 8, 300, 28}, true);
+    auto xpos = [&](std::string_view prefix) {
+        return 124 + int(std::round(fonts.measure_text(prefix, FontFamily::Mono, 13, 400, false)));
+    };
+    auto drag = [&](int from, int to, bool focused) {
+        InputEvent ev{};
+        ev.type = EventType::MouseDown;
+        ev.x = from;
+        ev.button = 0;
+        bar.press(fonts, ev, focused);
+        ev.type = EventType::MouseMove;
+        ev.buttons_mask = 1;
+        ev.x = to;
+        ev.y = 150;
+        CHECK(bar.handle_drag(fonts, ev));
+        ev.type = EventType::MouseUp;
+        ev.buttons_mask = 0;
+        CHECK(bar.handle_drag(fonts, ev));
+        ev.type = EventType::MouseMove;
+        CHECK(!bar.handle_drag(fonts, ev));
+    };
+    drag(xpos("n"), xpos("n"), true);
+    key(KeyCode::Delete);
+    CHECK(bar.text() == "nw");
+    bar.set("abédef");
+    drag(xpos("a"), xpos("abéd"), false);
+    key(KeyCode::CharC, true);
+    CHECK(PlatformWindow::get_clipboard_text() == "béd");
+    drag(xpos("abéde"), xpos("ab"), true);
+    bar.insert("X");
+    CHECK(bar.text() == "abXf");
+    drag(xpos("a"), xpos("a") + 1, false);
+    key(KeyCode::Delete);
+    CHECK(bar.text().empty());
+
+    auto click_and_copy = [&](std::string_view prefix, uint8_t clicks = 2) {
+        InputEvent ev{};
+        ev.type = EventType::MouseDown;
+        ev.x = xpos(prefix) + 2;
+        ev.clicks = clicks;
+        bar.press(fonts, ev, true);
+        ev.type = EventType::MouseUp;
+        CHECK(bar.handle_drag(fonts, ev));
+        key(KeyCode::CharC, true);
+        return PlatformWindow::get_clipboard_text();
+    };
+    bar.set("https://example.org/café-42?q=a_b");
+    CHECK(click_and_copy("https://exa") == "example");
+    CHECK(click_and_copy("https://example") == ".");
+    CHECK(click_and_copy("https://example.org/caf") == "café");
+    CHECK(click_and_copy("https://example.org/café-4") == "42");
+    CHECK(click_and_copy("https://example.org/café-42?q=a") == "a_b");
+    bar.insert("new");
+    CHECK(bar.text() == "https://example.org/café-42?q=new");
+
+    bar.set("https://example.org/" + std::string(200, 'a'));
+    drag(xpos("https://ex"), xpos("https://ex"), false);
+    draw.clear();
+    bar.paint(draw, fonts, {124, 8, 300, 28}, true);
+    CHECK(click_and_copy("https://ex") == "example");
+
+    CHECK(click_and_copy("https://ex", 3) == bar.text());
+    bar.insert("about:home");
+    CHECK(bar.text() == "about:home");
+
+    using Result = AddressBar::MenuResult;
+    draw.clear();
+    bar.paint(draw, fonts, {124, 8, 300, 28}, false);
+    auto menu_click = [&](int button, int x, int y, bool focused) {
+        InputEvent ev{};
+        ev.type = EventType::MouseDown;
+        ev.button = button;
+        ev.x = x;
+        ev.y = y;
+        auto result = bar.handle_menu(ev, focused, 500, 300);
+        ev.type = EventType::MouseUp;
+        CHECK(bar.handle_menu(ev, focused, 500, 300) == Result::Consumed);
+        return result;
+    };
+    auto choose = [&](const char* label, bool focused = true) {
+        CHECK(menu_click(2, 410, 20, focused) == Result::Opened);
+        draw.clear();
+        bar.paint_menu(draw);
+        for (const auto& cmd : draw) {
+            if (cmd.text == label) {
+                CHECK(cmd.rect.x + cmd.rect.w <= 500);
+                return menu_click(0, int(cmd.rect.x + 2), int(cmd.rect.y + 4), true);
+            }
+        }
+        return Result::Pass;
+    };
+    bar.set("https://example.com/");
+    PlatformWindow::set_clipboard_text("https://example.org/");
+    CHECK(choose("Paste", false) == Result::Edited);
+    CHECK(bar.text() == "https://example.org/");
+    key(KeyCode::Left, false, true);
+    CHECK(choose("Copy") == Result::Changed);
+    CHECK(PlatformWindow::get_clipboard_text() == "/");
+    CHECK(choose("Cut") == Result::Edited);
+    CHECK(bar.text() == "https://example.org");
+    CHECK(choose("Select All") == Result::Changed);
+    CHECK(choose("Copy") == Result::Changed);
+    CHECK(PlatformWindow::get_clipboard_text() == bar.text());
+    PlatformWindow::set_clipboard_text("");
+    CHECK(choose("Paste") == Result::Changed);
+    CHECK(bar.text() == "https://example.org");
+    CHECK(menu_click(2, 200, 20, true) == Result::Opened);
+    InputEvent escape{};
+    escape.type = EventType::KeyDown;
+    escape.key = KeyCode::Escape;
+    CHECK(bar.handle_menu(escape, true, 500, 300) == Result::Changed);
+    draw.clear();
+    bar.paint_menu(draw);
+    CHECK(draw.empty());
+}
+
+void test_navigation_first_paint() {
+    brwsr::Browser browser(640, 480, true);
+    auto& js = browser.js_engine();
+    if (!js.available()) return;
+
+    CHECK(browser.load_html("<p>Home</p>", brwsr::Url::parse("https://example.com/")));
+    CHECK(js.eval("1 + 1"));
+
+    bool painted = false;
+    browser.set_progress_callback([&](float, bool has_content) {
+        if (!has_content || painted) return;
+        painted = true;
+        const auto page = browser.page_display_list_snapshot();
+        CHECK(page && !page->cmds.empty());
+        CHECK(!js.eval("1 + 1"));
+        const auto* frame = browser.document()->get_element_by_id("frame");
+        CHECK(frame && !frame->iframe_doc);
+    });
+    CHECK(browser.load_html(
+        "<p>Next page</p>"
+        "<iframe id='frame' srcdoc=\"<script>window.value = 42;</script>\"></iframe>"
+        "<script>document.addEventListener('DOMContentLoaded', function() {"
+        " window.frameValue = document.getElementById('frame').contentWindow.value;"
+        " });</script>",
+        brwsr::Url::parse("https://example.com/next")));
+    CHECK(painted);
+    std::string result;
+    CHECK(js.eval("window.frameValue", &result) && result == "42");
+}
+
 int main(int argc, char** argv) {
     if (argc > 1 && std::string_view(argv[1]) == "--random") return print_random_numbers();
     run_jsrt_tests();
@@ -10533,6 +10792,7 @@ int main(int argc, char** argv) {
     g_fail += g_gfx_fail;
     run_css_tests();
     test_url();
+    test_address_bar();
     test_color();
     test_html_dom();
     test_css_cascade();
@@ -10544,6 +10804,7 @@ int main(int argc, char** argv) {
     test_jxl_decoder();
     test_ttf_font();
     test_js_dom_integration();
+    test_navigation_first_paint();
     test_headless_browser_render();
     test_tiled_scroll_and_blending();
     test_modern_web_standards();

@@ -2273,11 +2273,14 @@ void test_media_leaves_the_page() {
     run("els.gone.play(); 0"); // may play again outside
     CHECK(is("gone,framed gone,moved,free"));
     // Moved within one task, over a fragment and twice
-    run("log = []; for (const k in els) els[k].pause(); log = []; add('moved', box); 0");
+    run("log = []; for (const k in els) els[k].pause(); 0");
+    b.js_engine().tick_timers(1.0);
+    run("log = []; add('moved', box); 0");
     run("const m = els.moved, r = document.createDocumentFragment(); r.append(m); box.textContent = ''; box.append(r); m.remove(); document.body.prepend(m); 0");
     CHECK(is(" moved"));
     // With a MediaSource: the source stays attached and the element can go on after it is put back
     run("var m = document.createElement('audio'), ms = new MediaSource(), u = URL.createObjectURL(ms); ms.onsourceopen = () => { const sb = ms.addSourceBuffer('audio/wav'); sb.onupdateend = () => m.play(); sb.appendBuffer(w); }; m.src = u; box.append(m); 0");
+    b.js_engine().tick_timers(1.0);
     const char* const state = "[m.paused, m.currentSrc === u, m.src === u, ms.readyState].join()";
     CHECK(run(state) == "false,true,true,open");
     run("m.remove(); 0");

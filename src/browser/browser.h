@@ -4,6 +4,8 @@
 
 #pragma once
 
+#include "browser/address_bar.h"
+
 #include "core/url.h"
 #include "css/css.h"
 #include "css/style.h"
@@ -384,6 +386,7 @@ private:
     void run_scripts(Node* node);
     int64_t initial_load_elapsed_ms() const;
     int64_t initial_load_remaining_ms() const;
+    void update_page(bool load_page_iframes);
     void recompute_styles();
     bool can_keep_layout(const Node* n, const ComputedStyle& old_style, const ComputedStyle& new_style,
                          std::vector<const Node*>& repaint) const;
@@ -822,7 +825,7 @@ private:
     bool  _dirty_chrome = true;
     bool  _dirty_present = true;
     bool  _url_focused = false;
-    std::string _url_input;
+    AddressBar _address;
     Node* _hovered_node = nullptr;
     Node* _active_node = nullptr;
     std::vector<NodeRef> _hover_path, _active_path; // where the states are set, also after the leaf is gone

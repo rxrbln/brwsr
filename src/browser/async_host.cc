@@ -66,7 +66,7 @@ void AsyncBrowserHost::update_autocomplete() {
         _autocomplete_idx = -1;
         return;
     }
-    std::string q = ascii_lower(trim_view(_url_input));
+    std::string q = ascii_lower(trim_view(_address.text()));
     if (q.empty()) {
         _autocomplete_idx = -1;
         return;
@@ -150,7 +150,7 @@ void AsyncBrowserHost::set_initial_zoom(float zoom) {
 
 void AsyncBrowserHost::navigate(std::string_view url) {
     uint64_t g = _cancel_gen.fetch_add(1, std::memory_order_acq_rel) + 1;
-    _url_input = std::string(url);
+    _address.set(url);
     _url_focused = false;
     _local_loading = true;
     _local_progress = 0.06f;
@@ -646,7 +646,7 @@ void AsyncBrowserHost::sync_snapshot_on_main() {
         _scroll_sync_pending = true;
     }
     if (!_url_focused && !_active_snap->url.empty()) {
-        _url_input = _active_snap->url;
+        _address.set(_active_snap->url);
     }
     if (_active_snap->nav_gen == _cancel_gen.load(std::memory_order_acquire)) {
         _local_loading = _active_snap->loading;
@@ -849,16 +849,7 @@ void AsyncBrowserHost::paint_chrome_into(std::vector<DrawCmd>& dst) const {
         dst.push_back(std::move(b));
     }
 
-    DisplayList::push_clip_into(dst, {bar_x + 8, pad_y, bar_w - 16, 28});
-    DrawCmd ut;
-    ut.op = DrawOp::Text;
-    ut.rect = {bar_x + 10, pad_y, bar_w - 20, 28};
-    ut.text = _url_focused ? (_url_input + "|") : _url_input;
-    ut.color = Color::rgb(241, 245, 249);
-    ut.font_size = 13.0f;
-    ut.font_family = FontFamily::Mono;
-    dst.push_back(std::move(ut));
-    DisplayList::pop_clip_into(dst);
+    _address.paint(dst, *_fonts, {bar_x + 10, pad_y, bar_w - 20, 28}, _url_focused);
 
     float rx = bar_x + bar_w + 6.0f;
     if (show_star) {
@@ -992,6 +983,7 @@ void AsyncBrowserHost::paint_chrome_into(std::vector<DrawCmd>& dst) const {
     if (_active_snap && _active_snap->overlay_cmds && !_active_snap->overlay_cmds->empty()) {
         dst.insert(dst.end(), _active_snap->overlay_cmds->begin(), _active_snap->overlay_cmds->end());
     }
+    _address.paint_menu(dst);
 }
 
 bool AsyncBrowserHost::handle_chrome_mousedown(const InputEvent& ev) {
@@ -1157,6 +1149,8 @@ bool AsyncBrowserHost::handle_chrome_mousedown(const InputEvent& ev) {
             return true;
         }
         if (ev.x >= 114) {
+            _address.press(*_fonts, ev, _url_focused);
+            _autocomplete_idx = -1;
             _url_focused = true;
             _find_focused = false;
             update_autocomplete();
@@ -1199,6 +1193,8 @@ bool AsyncBrowserHost::handle_chrome_key(const InputEvent& ev) {
         return true;
     }
     if (ev.ctrl && ev.key == KeyCode::CharL) {
+        _address.select_all();
+        _autocomplete_idx = -1;
         _url_focused = true;
         _find_focused = false;
         update_autocomplete();
@@ -1260,18 +1256,8 @@ bool AsyncBrowserHost::handle_chrome_key(const InputEvent& ev) {
         return true;
     }
     if (_url_focused) {
-        if (ev.ctrl && ev.key == KeyCode::CharC) {
-            PlatformWindow::set_clipboard_text(_url_input);
-            return true;
-        }
-        if (ev.ctrl && ev.key == KeyCode::CharV) {
-            _url_input += PlatformWindow::get_clipboard_text();
-            update_autocomplete();
-            _dirty_chrome = _dirty_present = true;
-            return true;
-        }
-        if (ev.ctrl && ev.key == KeyCode::CharA) {
-            _url_input.clear();
+        if (_address.handle_key(ev)) {
+            _autocomplete_idx = -1;
             update_autocomplete();
             _dirty_chrome = _dirty_present = true;
             return true;
@@ -1288,7 +1274,7 @@ bool AsyncBrowserHost::handle_chrome_key(const InputEvent& ev) {
             return true;
         }
         if (ev.key == KeyCode::Return) {
-            std::string target = _url_input;
+            std::string target = _address.text();
             if (_autocomplete_idx >= 0 && _autocomplete_idx < static_cast<int>(_autocomplete_items.size())) {
                 target = _autocomplete_items[static_cast<size_t>(_autocomplete_idx)].url;
             }
@@ -1301,17 +1287,7 @@ bool AsyncBrowserHost::handle_chrome_key(const InputEvent& ev) {
             _url_focused = false;
             _autocomplete_items.clear();
             _autocomplete_idx = -1;
-            if (_active_snap && !_active_snap->url.empty()) _url_input = _active_snap->url;
-            _dirty_chrome = true;
-            _dirty_present = true;
-            return true;
-        }
-        if (ev.key == KeyCode::Backspace && !_url_input.empty()) {
-            // Pop one UTF-8 codepoint
-            while (!_url_input.empty() && (static_cast<unsigned char>(_url_input.back()) & 0xC0u) == 0x80u)
-                _url_input.pop_back();
-            if (!_url_input.empty()) _url_input.pop_back();
-            update_autocomplete();
+            if (_active_snap && !_active_snap->url.empty()) _address.set(_active_snap->url);
             _dirty_chrome = true;
             _dirty_present = true;
             return true;
@@ -1653,6 +1629,27 @@ void AsyncBrowserHost::handle_touch_up(const InputEvent& ev, bool cancelled) {
 }
 
 bool AsyncBrowserHost::handle_event(const InputEvent& ev) {
+    if (_address.handle_drag(*_fonts, ev)) {
+        _dirty_chrome = _dirty_present = true;
+        return true;
+    }
+    const auto result = _address.handle_menu(ev, _url_focused, _w, _h);
+    if (result == AddressBar::MenuResult::Dismissed) {
+        _dirty_chrome = _dirty_present = true;
+    } else if (result != AddressBar::MenuResult::Pass) {
+        if (result == AddressBar::MenuResult::Consumed) return true;
+        if (result == AddressBar::MenuResult::Opened) {
+            _url_focused = true;
+            _find_focused = false;
+            _autocomplete_idx = -1;
+            _autocomplete_items.clear();
+        } else if (result == AddressBar::MenuResult::Edited) {
+            _autocomplete_idx = -1;
+            update_autocomplete();
+        }
+        _dirty_chrome = _dirty_present = true;
+        return true;
+    }
     switch (ev.type) {
     case EventType::Quit:
         return false;
@@ -1726,7 +1723,8 @@ bool AsyncBrowserHost::handle_event(const InputEvent& ev) {
             UiCmd c; c.kind = CmdKind::SetFindQuery; c.text = _find_query;
             enqueue(std::move(c));
         } else if (_url_focused) {
-            _url_input += ev.text;
+            _address.insert(ev.text);
+            _autocomplete_idx = -1;
             update_autocomplete();
             _dirty_chrome = true;
             _dirty_present = true;
@@ -1758,6 +1756,7 @@ bool AsyncBrowserHost::tick_compositor(bool allow_idle_prerender, float dt_sec) 
     settle_wheels();
     settle_touches();
     const float dt = std::clamp(dt_sec, 0.001f, 0.05f);
+    if (_address.tick_drag(dt)) _dirty_chrome = _dirty_present = true;
     bool moved = false;
 
     // Gentle progress-bar creep while network/JS is working so UI feels alive,
@@ -1900,7 +1899,7 @@ int AsyncBrowserHost::idle_wait_ms() const {
         std::fabs(_overscroll_y) >= 0.25f) {
         return 0;
     }
-    if (_scroll_sync_pending || !_wheels.empty() || !_waiting_touches.empty()) return 16;
+    if (_scroll_sync_pending || !_wheels.empty() || !_waiting_touches.empty() || _address.scrolling_selection()) return 16;
     if (_local_loading) return 66;
     return 250;
 }

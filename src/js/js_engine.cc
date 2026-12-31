@@ -5080,16 +5080,19 @@ constexpr const char* kWebApiPrelude = R"JS(
     }
     load() { this._mop('load'); }
     play() {
+      const wasPaused = this.paused;
       const ok = this._mop('play');
-      if (ok === '1') {
+      if (ok !== '1' || !wasPaused) return Promise.resolve();
+      return new Promise(resolve => G.setTimeout(() => {
         this.dispatchEvent(new G.Event('play'));
-        this.dispatchEvent(new G.Event('playing'));
-      }
-      return Promise.resolve();
+        if (!this.paused) this.dispatchEvent(new G.Event('playing'));
+        resolve();
+      }, 0));
     }
     pause() {
+      if (this.paused) return;
       this._mop('pause');
-      this.dispatchEvent(new G.Event('pause'));
+      G.setTimeout(() => this.dispatchEvent(new G.Event('pause')), 0);
     }
     canPlayType(mime) {
       const m = String(mime || '').toLowerCase();
@@ -5324,7 +5327,10 @@ constexpr const char* kWebApiPrelude = R"JS(
     }
   }
   class SVGSVGElement extends SVGElement {}
-  class CharacterData extends Node {}
+  class CharacterData extends Node {
+    get data() { return this.nodeValue; }
+    set data(value) { this.nodeValue = value; }
+  }
   class Attr extends Node {
     get nodeType() { return 2; }
     get name() { return this._name || ''; }
@@ -5668,6 +5674,15 @@ constexpr const char* kWebApiPrelude = R"JS(
         }
       };
       return gr;
+    }
+    const brace = t.indexOf('{');
+    if (brace > 0 && !t.startsWith('@') && t.endsWith('}') && t.indexOf('}') === t.length - 1) {
+      const rule = new CSSStyleRule();
+      rule.cssText = raw;
+      rule.selectorText = t.slice(0, brace).trim();
+      rule.style.cssText = t.slice(brace + 1, -1).trim();
+      rule.parentStyleSheet = parentSheet || null;
+      return rule;
     }
     return {
       type: 1,
@@ -11579,6 +11594,54 @@ R"JS(
         },
         enumerable: true, configurable: true
       },
+      // Legacy HTMLAllCollection: stable identity per document, live lookup without clobbering prototype.
+      all: {
+        get() {
+          if (!this || this === G.Document.prototype) return undefined;
+          if (this._all) return this._all;
+          const owner = this;
+          const elements = () => owner.getElementsByTagName('*');
+          const named = key => {
+            if (key === undefined || key === null) return null;
+            const str = String(key);
+            if (!str) return null;
+            const matches = new HTMLCollection();
+            for (const el of elements()) {
+              if (el.id === str || el.getAttribute('name') === str) matches.push(el);
+            }
+            return matches.length > 1 ? matches : matches[0] || null;
+          };
+          const item = key => {
+            if (key === undefined) return null;
+            const str = String(key);
+            return /^(0|[1-9][0-9]*)$/.test(str) ? elements()[Number(str)] || null : named(str);
+          };
+          const collection = new Proxy(item, {
+            get(target, key) {
+              if (key === 'length') return elements().length;
+              if (key === 'item') return item;
+              if (key === 'namedItem') return named;
+              if (key === Symbol.iterator) return function() { return elements()[Symbol.iterator](); };
+              if (key === Symbol.toStringTag) return 'HTMLAllCollection';
+              if (typeof key === 'string') {
+                const hit = item(key);
+                if (hit !== null) return hit;
+                if (key in Object.prototype) return Object.prototype[key];
+                return undefined;
+              }
+              return target[key];
+            },
+            has(target, key) {
+              if (key === 'length' || key === 'item' || key === 'namedItem') return true;
+              if (typeof key === 'string') return item(key) !== null || (key in Object.prototype);
+              return key in target;
+            }
+          });
+          this._all = collection;
+          return collection;
+        },
+        enumerable: true, configurable: true
+      },
       scripts: { get() { return this.getElementsByTagName('script'); }, enumerable: true, configurable: true },
       links: { get() { return this.querySelectorAll('a[href]'); }, enumerable: true, configurable: true },
       images: { get() { return this.getElementsByTagName('img'); }, enumerable: true, configurable: true },
@@ -12329,7 +12392,9 @@ R"JS(
     regLazy(1, ['WebGLRenderingContext', 'WebGL2RenderingContext', 'WebGLBuffer', 'WebGLShader', 'WebGLProgram', 'WebGLTexture', 'WebGLFramebuffer', 'WebGLRenderbuffer', 'WebGLVertexArrayObject', 'WebGLSampler', 'WebGLSync', 'WebGLQuery', 'WebGLUniformLocation', 'WebGLActiveInfo', 'WebGLShaderPrecisionFormat', 'WebGLContextEvent']);
     regLazy(2, ['Cache', 'CacheStorage', 'ServiceWorker', 'ServiceWorkerRegistration', 'ServiceWorkerContainer', 'caches']);
     regLazy(3, ['IDBKeyRange', 'IDBRequest', 'IDBOpenDBRequest', 'IDBObjectStore', 'IDBIndex', 'IDBCursor', 'IDBCursorWithValue', 'IDBTransaction', 'IDBDatabase', 'IDBFactory', 'indexedDB']);
-    regLazy(4, ['MediaSource', 'SourceBuffer', 'TimeRanges', 'MediaStreamTrack', 'MediaStream', 'MediaDeviceInfo', 'MediaDevices', 'MediaRecorder', 'RTCSessionDescription', 'RTCIceCandidate', 'RTCDataChannel', 'RTCRtpSender', 'RTCRtpReceiver', 'RTCRtpTransceiver', 'RTCPeerConnection', 'webkitRTCPeerConnection', 'AudioBuffer', 'AudioParam', 'AudioNode', 'AudioDestinationNode', 'GainNode', 'OscillatorNode', 'AudioBufferSourceNode', 'BiquadFilterNode', 'StereoPannerNode', 'DelayNode', 'AnalyserNode', 'DynamicsCompressorNode', 'ChannelSplitterNode', 'ChannelMergerNode', 'BaseAudioContext', 'AudioContext', 'webkitAudioContext', 'OfflineAudioContext', 'webkitOfflineAudioContext']);
+    const mediaAPIs = ['TimeRanges', 'MediaStreamTrack', 'MediaStream', 'MediaDeviceInfo', 'MediaDevices', 'MediaRecorder', 'RTCSessionDescription', 'RTCIceCandidate', 'RTCDataChannel', 'RTCRtpSender', 'RTCRtpReceiver', 'RTCRtpTransceiver', 'RTCPeerConnection', 'webkitRTCPeerConnection', 'AudioBuffer', 'AudioParam', 'AudioNode', 'AudioDestinationNode', 'GainNode', 'OscillatorNode', 'AudioBufferSourceNode', 'BiquadFilterNode', 'StereoPannerNode', 'DelayNode', 'AnalyserNode', 'DynamicsCompressorNode', 'ChannelSplitterNode', 'ChannelMergerNode', 'BaseAudioContext', 'AudioContext', 'webkitAudioContext', 'OfflineAudioContext', 'webkitOfflineAudioContext'];
+    if (!_H.__brwsr_no_mse) mediaAPIs.push('MediaSource', 'SourceBuffer');
+    regLazy(4, mediaAPIs);
     regLazy(5, ['ReadableStream', 'WritableStream', 'TransformStream', 'TextEncoderStream', 'TextDecoderStream', 'DecompressionStream', 'CompressionStream', 'ByteLengthQueuingStrategy', 'CountQueuingStrategy']);
   }
 
@@ -14883,6 +14948,10 @@ constexpr const char* kLazyMedia = R"JS(
     }
     appendBuffer(data) {
       if (!data) return;
+      if (this.updating) throw new G.DOMException('SourceBuffer is updating', 'InvalidStateError');
+      const bytes = ArrayBuffer.isView(data)
+        ? new Uint8Array(data.buffer, data.byteOffset, data.byteLength).slice()
+        : new Uint8Array(data).slice();
       if (this._ms && this._ms.readyState === 'ended') {
         this._ms.readyState = 'open';
         if (this._ms._mediaEl && typeof this._ms._mediaEl._mop === 'function') {
@@ -14890,39 +14959,66 @@ constexpr const char* kLazyMedia = R"JS(
         }
       }
       this.updating = true;
-      _fireEv(this, new G.Event('updatestart'));
-      let ok = false;
-      if (typeof _H.__brwsr_mse_append === 'function') {
-        ok = !!_H.__brwsr_mse_append(this._ms._id, this._id, data);
-      } else if (this._ms._mediaEl && typeof _H.__brwsr_media_append === 'function') {
-        ok = !!_H.__brwsr_media_append(this._ms._mediaEl, data, this.mimeType);
-      }
-      this.updating = false;
-      if (ok || !this._ms._mediaEl) {
-        _fireEv(this, new G.Event('update'));
-      } else {
-        _fireEv(this, new G.Event('error'));
-      }
-      _fireEv(this, new G.Event('updateend'));
+      const _st = G.setTimeout;
+      let task = 0;
+      task = _st(() => {
+        if (!this.updating || this._pendingTask !== task) return;
+        _fireEv(this, new G.Event('updatestart'));
+        if (!this.updating || this._pendingTask !== task) return;
+        let ok = false;
+        if (typeof _H.__brwsr_mse_append === 'function') {
+          ok = !!_H.__brwsr_mse_append(this._ms._id, this._id, bytes);
+        } else if (this._ms._mediaEl && typeof _H.__brwsr_media_append === 'function') {
+          ok = !!_H.__brwsr_media_append(this._ms._mediaEl, bytes, this.mimeType);
+        }
+        if (!this.updating || this._pendingTask !== task) return;
+        this._pendingTask = 0;
+        this.updating = false;
+        if (ok || !this._ms._mediaEl) {
+          _fireEv(this, new G.Event('update'));
+        } else {
+          _fireEv(this, new G.Event('error'));
+        }
+        _fireEv(this, new G.Event('updateend'));
+      }, 0);
+      this._pendingTask = task;
     }
     remove(start, end) {
       const s = Number(start), e = Number(end);
       if (!isFinite(s) || !isFinite(e) || s < 0 || e <= s) return;
+      if (this.updating) throw new G.DOMException('SourceBuffer is updating', 'InvalidStateError');
       this.updating = true;
-      _fireEv(this, new G.Event('updatestart'));
-      if (typeof _H.__brwsr_mse_remove === 'function') {
-        _H.__brwsr_mse_remove(this._ms._id, this._id, s, e);
-      } else if (this._ms._mediaEl && typeof this._ms._mediaEl._mop === 'function') {
-        this._ms._mediaEl._mop('mseRemove', s + ',' + e + ',' + this.mimeType);
-      }
-      this.updating = false;
-      _fireEv(this, new G.Event('update'));
-      _fireEv(this, new G.Event('updateend'));
+      const _st = G.setTimeout;
+      let task = 0;
+      task = _st(() => {
+        if (!this.updating || this._pendingTask !== task) return;
+        _fireEv(this, new G.Event('updatestart'));
+        if (!this.updating || this._pendingTask !== task) return;
+        if (typeof _H.__brwsr_mse_remove === 'function') {
+          _H.__brwsr_mse_remove(this._ms._id, this._id, s, e);
+        } else if (this._ms._mediaEl && typeof this._ms._mediaEl._mop === 'function') {
+          this._ms._mediaEl._mop('mseRemove', s + ',' + e + ',' + this.mimeType);
+        }
+        if (!this.updating || this._pendingTask !== task) return;
+        this._pendingTask = 0;
+        this.updating = false;
+        _fireEv(this, new G.Event('update'));
+        _fireEv(this, new G.Event('updateend'));
+      }, 0);
+      this._pendingTask = task;
     }
     changeType(mime) { this.mimeType = String(mime || ''); }
     abort() {
+      if (!this.updating) return;
+      if (this._pendingTask) {
+        G.clearTimeout(this._pendingTask);
+        this._pendingTask = 0;
+      }
       this.updating = false;
-      _fireEv(this, new G.Event('abort'));
+      G.setTimeout(() => {
+        _fireEv(this, new G.Event('abort'));
+        _fireEv(this, new G.Event('updateend'));
+      }, 0);
     }
   }
   class MediaSource extends G.EventTarget {
@@ -15000,8 +15096,10 @@ constexpr const char* kLazyMedia = R"JS(
     return false;
   };
   G.TimeRanges = TimeRanges;
-  G.MediaSource = MediaSource;
-  G.SourceBuffer = SourceBuffer;
+  if (!_H.__brwsr_no_mse) {
+    G.MediaSource = MediaSource;
+    G.SourceBuffer = SourceBuffer;
+  }
 
   // --- W3C Media Capture & Streams, MediaRecorder & WebRTC (Zoom, Meet, Discord, Live) ---
   let _nextTrackId = 1, _nextStreamId = 1;
@@ -17667,7 +17765,6 @@ void install_native_dom_prototypes(DomBridge* b, JSObject* node_proto, JSObject*
         return JS_UNDEF;
     };
     def_acc(node_proto, "nodeValue", get_node_val, set_node_val);
-    def_acc(node_proto, "data", get_node_val, set_node_val);
 
     // Lazy cached style / classList / dataset accessors (CSSOM / HTMLOrSVGElement)
     def_acc(el_proto, "style",
@@ -21685,6 +21782,8 @@ void init_dom_bindings(DomBridge* b) {
     set_hook(b, rt, "__brwsr_vw", fromNum(static_cast<double>(b->vw)));
     set_hook(b, rt, "__brwsr_vh", fromNum(static_cast<double>(b->vh)));
     set_hook(b, rt, "__brwsr_dpr", fromNum(static_cast<double>(b->dpr)));
+    const char* no_mse_env = std::getenv("BRWSR_NO_MSE");
+    set_hook(b, rt, "__brwsr_no_mse", (no_mse_env && no_mse_env[0] && no_mse_env[0] != '0') ? JS_TRUE : JS_FALSE);
     set_hook(b, rt, "__brwsr_coarse", b->coarse_pointer ? JS_TRUE : JS_FALSE);
     set_hook(b, rt, "__brwsr_ua", fromPtr(TAG_STR, rt->newString(b->user_agent)));
     set_hook(b, rt, "__brwsr_vendor", fromPtr(TAG_STR, rt->newString(BRWSR_VENDOR)));
@@ -24761,6 +24860,8 @@ bool JsEngine::Impl::eval(const std::shared_ptr<RuntimeState> state, std::string
         JSProto* p = comp.compileProgram(prog, out_result != nullptr);
         JSClosure* cl = rt_ptr->newClosure(p);
         JSVal res = JS_UNDEF;
+        GcFrame res_gf{rt_ptr->gcTop, &res, 1};
+        rt_ptr->gcTop = &res_gf;
         {
             ScopedExecDeadline deadline_guard(*rt_ptr, exec_budget_ms);
             res = rt_ptr->runFunc(cl, rt_ptr->globalThisVal, nullptr, 0);
@@ -24769,10 +24870,14 @@ bool JsEngine::Impl::eval(const std::shared_ptr<RuntimeState> state, std::string
             ScopedExecDeadline micro_guard(*rt_ptr, 5000.0);
             rt_ptr->drainMicrotasks();
         }
+        if (out_result) {
+            ScopedExecDeadline conversion_guard(*rt_ptr, 5000.0);
+            *out_result = rt_ptr->toString(res);
+        }
+        rt_ptr->gcTop = res_gf.prev;
         rt_ptr->errTop = ef.prev;
         rt_ptr->currentParseFile = std::move(prev_parse_file);
         sync_dirty_webgl(&state->bridge);
-        if (out_result) *out_result = rt_ptr->toString(res);
         return true;
     } else {
         rt_ptr->errTop = ef.prev;
@@ -24849,11 +24954,17 @@ bool JsEngine::Impl::eval_module(const std::shared_ptr<RuntimeState> state, std:
     rt_ptr->pushErrFrame(ef);
     if (setjmp(ef.env) == 0) {
         JSVal eval_ret = JS_UNDEF;
+        GcFrame ret_gf{rt_ptr->gcTop, &eval_ret, 1};
+        rt_ptr->gcTop = &ret_gf;
         eval_wrapped_module(b, code, resolved_url, should_cache, &eval_ret);
         rt_ptr->drainMicrotasks();
+        if (out_result) {
+            ScopedExecDeadline conversion_guard(*rt_ptr, 5000.0);
+            *out_result = rt_ptr->toString(eval_ret);
+        }
+        rt_ptr->gcTop = ret_gf.prev;
         rt_ptr->errTop = ef.prev;
         sync_dirty_webgl(b);
-        if (out_result) *out_result = rt_ptr->toString(eval_ret);
         return true;
     } else {
         rt_ptr->errTop = ef.prev;

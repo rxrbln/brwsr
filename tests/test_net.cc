@@ -6,6 +6,7 @@
 #include "browser/browser.h"
 #include "net/http.h"
 #include "net/http2.h"
+#include "net/p384.h"
 #include "net/public_suffix.h"
 #include "net/security.h"
 #include "net/user_agent.h"
@@ -3161,9 +3162,154 @@ void test_corp_coop_coep() {
     }));
 }
 
+void test_p384_ecdsa() {
+    auto from_hex = [](const char* hex, uint8_t* out, size_t n) {
+        auto hv = [](char c) -> uint8_t {
+            if (c >= '0' && c <= '9') return static_cast<uint8_t>(c - '0');
+            if (c >= 'a' && c <= 'f') return static_cast<uint8_t>(c - 'a' + 10);
+            return static_cast<uint8_t>(c - 'A' + 10);
+        };
+        for (size_t i = 0; i < n; ++i) {
+            out[i] = static_cast<uint8_t>((hv(hex[i * 2]) << 4) | hv(hex[i * 2 + 1]));
+        }
+    };
+
+    // RFC 6979 Appendix A.2.6 (ECDSA, P-384 / secp384r1, message = "sample")
+    uint8_t pub_xy[96]{};
+    from_hex("ec3a4e415b4e19a4568618029f427fa5da9a8bc4ae92e02e06aae5286b300c64def8f0ea9055866064a254515480bc13",
+             pub_xy, 48);
+    from_hex("8015d9b72d7d57244ea8ef9ac0c621896708a59367f9dfb9f54ca84b3f1c9db1288b231c3ae0d4fe7344fd2533264720",
+             pub_xy + 48, 48);
+
+    // SHA-384("sample") vector
+    uint8_t h384[48]{}, r384[48]{}, s384[48]{};
+    from_hex("9a9083505bc92276aec4be312696ef7bf3bf603f4bbd381196a029f340585312313bca4a9b5b890efee42c77b1ee25fe", h384, 48);
+    from_hex("94edbb92a5ecb8aad4736e56c691916b3f88140666ce9fa73d64c4ea95ad133c81a648152e44acf96e36dd1e80fabe46", r384, 48);
+    from_hex("99ef4aeb15f178cea1fe40db2603138f130e740a19624526203b6351d0a3a94fa329c145786e679e7b82c71a38628ac8", s384, 48);
+    CHECK(ecdsa_p384_verify(pub_xy, h384, r384, s384));
+
+    // SHA-256("sample") right-aligned in 48-byte big-endian integer (FIPS 186-4 §6.4)
+    uint8_t h256[48]{}, r256[48]{}, s256[48]{};
+    from_hex("af2bdbe1aa9b6ec1e2ade1d694f41fc71a831d0268e9891562113d8a62add1bf", h256 + 16, 32);
+    from_hex("21b13d1e013c7fa1392d03c5f99af8b30c570c6f98d4ea8e354b63a21d3daa33bde1e888e63355d92fa2b3c36d8fb2cd", r256, 48);
+    from_hex("f3aa443fb107745bf4bd77cb3891674632068a10ca67e3d45db2266fa7d1feebefdc63eccd1ac42ec0cb8668a4fa0ab0", s256, 48);
+    CHECK(ecdsa_p384_verify(pub_xy, h256, r256, s256));
+
+    // SHA-512("sample") truncated to leftmost 48 bytes (FIPS 186-4 §6.4)
+    uint8_t h512[48]{}, r512[48]{}, s512[48]{};
+    from_hex("39a5e04aaff7455d9850c605364f514c11324ce64016960d23d5dc57d3ffd8f49a739468ab8049bf18eef820cdb1ad6c", h512, 48);
+    from_hex("ed0959d5880ab2d869ae7f6c2915c6d60f96507f9cb3e047c0046861da4a799cfe30f35cc900056d7c99cd7882433709", r512, 48);
+    from_hex("512c8cceee3890a84058ce1e22dbc2198f42323ce8aca9135329f03c068e5112dc7cc3ef3446defceb01a45c2667fdd5", s512, 48);
+    CHECK(ecdsa_p384_verify(pub_xy, h512, r512, s512));
+
+    // Negative tests: r == 0, s == 0, r == n, s == n, r > n, s > n
+    uint8_t zero[48]{};
+    uint8_t order_n[48]{};
+    from_hex("ffffffffffffffffffffffffffffffffffffffffffffffffc7634d81f4372ddf581a0db248b0a77aecec196accc52973", order_n, 48);
+    uint8_t over_n[48]{};
+    std::memcpy(over_n, order_n, 48);
+    over_n[47] += 1u;
+
+    CHECK(!ecdsa_p384_verify(pub_xy, h384, zero, s384));
+    CHECK(!ecdsa_p384_verify(pub_xy, h384, r384, zero));
+    CHECK(!ecdsa_p384_verify(pub_xy, h384, order_n, s384));
+    CHECK(!ecdsa_p384_verify(pub_xy, h384, r384, order_n));
+    CHECK(!ecdsa_p384_verify(pub_xy, h384, over_n, s384));
+    CHECK(!ecdsa_p384_verify(pub_xy, h384, r384, over_n));
+
+    // Negative tests: flipped bit in hash, r, s
+    uint8_t bad_h[48]{}, bad_r[48]{}, bad_s[48]{};
+    std::memcpy(bad_h, h384, 48); bad_h[47] ^= 0x01u;
+    std::memcpy(bad_r, r384, 48); bad_r[0]  ^= 0x80u;
+    std::memcpy(bad_s, s384, 48); bad_s[23] ^= 0x10u;
+    CHECK(!ecdsa_p384_verify(pub_xy, bad_h, r384, s384));
+    CHECK(!ecdsa_p384_verify(pub_xy, h384, bad_r, s384));
+    CHECK(!ecdsa_p384_verify(pub_xy, h384, r384, bad_s));
+
+    // Negative tests: off-curve public key, (0, 0), x >= p, null pointers
+    uint8_t bad_pub[96]{};
+    std::memcpy(bad_pub, pub_xy, 96);
+    bad_pub[95] ^= 0x01u;
+    CHECK(!ecdsa_p384_verify(bad_pub, h384, r384, s384));
+
+    uint8_t zero_pub[96]{};
+    CHECK(!ecdsa_p384_verify(zero_pub, h384, r384, s384));
+
+    uint8_t prime_pub[96]{};
+    from_hex("fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffeffffffff0000000000000000ffffffff", prime_pub, 48);
+    std::memcpy(prime_pub + 48, pub_xy + 48, 48);
+    CHECK(!ecdsa_p384_verify(prime_pub, h384, r384, s384));
+
+    CHECK(!ecdsa_p384_verify(nullptr, h384, r384, s384));
+    CHECK(!ecdsa_p384_verify(pub_xy, nullptr, r384, s384));
+    CHECK(!ecdsa_p384_verify(pub_xy, h384, nullptr, s384));
+    CHECK(!ecdsa_p384_verify(pub_xy, h384, r384, nullptr));
+
+#ifdef BRWSR_HAS_OPENSSL
+    // End-to-end native X.509 verification with a P-384 root CA signing P-384 leaves
+    // using SHA-384, SHA-256, and SHA-512 (verifies DER SPKI parsing + native ecdsa_p384_verify).
+    auto make_cert_der = [](EVP_PKEY* subj_key, EVP_PKEY* issuer_key, const char* subj_cn,
+                            const char* issuer_cn, bool is_ca, const char* san_dns, const EVP_MD* md) {
+        X509* c = X509_new();
+        X509_set_version(c, X509_VERSION_3);
+        ASN1_INTEGER_set(X509_get_serialNumber(c), is_ca ? 1 : 2);
+        X509_gmtime_adj(X509_getm_notBefore(c), -3600);
+        X509_gmtime_adj(X509_getm_notAfter(c), 86400);
+        X509_set_pubkey(c, subj_key);
+        X509_NAME* sn = X509_NAME_new();
+        X509_NAME_add_entry_by_txt(sn, "CN", MBSTRING_ASC, reinterpret_cast<const unsigned char*>(subj_cn), -1, -1, 0);
+        X509_set_subject_name(c, sn);
+        X509_NAME_free(sn);
+        X509_NAME* in = X509_NAME_new();
+        X509_NAME_add_entry_by_txt(in, "CN", MBSTRING_ASC, reinterpret_cast<const unsigned char*>(issuer_cn), -1, -1, 0);
+        X509_set_issuer_name(c, in);
+        X509_NAME_free(in);
+        auto add_ext = [&](int nid, const char* val) {
+            X509V3_CTX ctx;
+            X509V3_set_ctx_nodb(&ctx);
+            X509V3_set_ctx(&ctx, c, c, nullptr, nullptr, 0);
+            X509_EXTENSION* ext = X509V3_EXT_conf_nid(nullptr, &ctx, nid, val);
+            if (ext) {
+                X509_add_ext(c, ext, -1);
+                X509_EXTENSION_free(ext);
+            }
+        };
+        if (is_ca) add_ext(NID_basic_constraints, "critical,CA:TRUE");
+        if (san_dns) add_ext(NID_subject_alt_name, san_dns);
+        X509_sign(c, issuer_key, md);
+        int len = i2d_X509(c, nullptr);
+        std::vector<uint8_t> der(len > 0 ? static_cast<size_t>(len) : 0u);
+        unsigned char* p = der.data();
+        if (len > 0) i2d_X509(c, &p);
+        X509_free(c);
+        return der;
+    };
+
+    EVP_PKEY* ca_key = EVP_EC_gen("P-384");
+    EVP_PKEY* leaf_key = EVP_EC_gen("P-384");
+    CHECK(ca_key != nullptr && leaf_key != nullptr);
+    if (ca_key && leaf_key) {
+        std::vector<uint8_t> root_der = make_cert_der(ca_key, ca_key, "Test P384 Root", "Test P384 Root", true, nullptr, EVP_sha384());
+        const std::vector<std::vector<uint8_t>> roots{root_der};
+        for (const EVP_MD* md : {EVP_sha384(), EVP_sha256(), EVP_sha512()}) {
+            std::vector<uint8_t> leaf_der = make_cert_der(leaf_key, ca_key, "p384.example", "Test P384 Root", false, "DNS:p384.example", md);
+            std::string err;
+            CHECK(verify_x509_chain({leaf_der}, "p384.example", 0, err, &roots));
+            // Flip last byte of signature -> must reject
+            leaf_der.back() ^= 0x01u;
+            err.clear();
+            CHECK(!verify_x509_chain({leaf_der}, "p384.example", 0, err, &roots));
+        }
+    }
+    if (ca_key) EVP_PKEY_free(ca_key);
+    if (leaf_key) EVP_PKEY_free(leaf_key);
+#endif
+}
+
 } // namespace
 
 void run_net_tests() {
+    test_p384_ecdsa();
     test_public_suffixes();
     test_cookie_domains();
     test_cookie_limits();

@@ -176,6 +176,7 @@ void translate_sdl_event(const SDL_Event& ev, int& win_w, int& win_h, std::vecto
     case SDL_MOUSEBUTTONDOWN:
     case SDL_MOUSEBUTTONUP: {
         ie.type = (ev.type == SDL_MOUSEBUTTONDOWN) ? EventType::MouseDown : EventType::MouseUp;
+        ie.clicks = ev.button.clicks;
         ie.x = ev.button.x;
         ie.y = ev.button.y;
         ie.button = (ev.button.button == SDL_BUTTON_LEFT) ? 0
@@ -403,7 +404,9 @@ std::string g_fallback_clipboard;
 
 std::string PlatformWindow::get_clipboard_text() {
 #ifdef BRWSR_HAS_SDL2
-    if (SDL_WasInit(SDL_INIT_VIDEO) && SDL_HasClipboardText()) {
+    if (SDL_WasInit(SDL_INIT_VIDEO)) {
+        // An empty system clipboard must not paste a previous copy.
+        if (!SDL_HasClipboardText()) return {};
         char* s = SDL_GetClipboardText();
         if (s) {
             std::string out(s);

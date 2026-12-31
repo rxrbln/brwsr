@@ -121,6 +121,53 @@ private:
     std::thread _thread;
 };
 
+void test_text_decoder_utf8() {
+    Page p("<html><body></body></html>");
+    CHECK(p.expect("new TextDecoder().decode(new Uint8Array([65,226,130,172]))", "A€"));
+    CHECK(p.expect("(() => { const decoder = new TextDecoder();"
+                   "return decoder.decode(new Uint8Array([226,130]), {stream:true}) + "
+                   "decoder.decode(new Uint8Array([172])); })()", "€"));
+}
+
+void test_class_and_style_rules() {
+    Page p("<html><head></head><body></body></html>");
+    CHECK(p.expect(R"JS((() => {
+        const C = class { constructor(value) { this.value = value; } read() { return this.value; } };
+        const c = new C(42);
+        return c.read();
+    })())JS", "42"));
+    CHECK(p.expect(R"JS((() => {
+        const doc = document.implementation.createHTMLDocument('');
+        const style = doc.createElement('style');
+        doc.head.appendChild(style);
+        const sheet = style.sheet;
+        sheet.insertRule(':where(.item) { color: red; }', 0);
+        const rule = sheet.cssRules[0];
+        return rule instanceof CSSStyleRule && rule instanceof CSSRule &&
+               rule.style instanceof CSSStyleDeclaration && rule.parentStyleSheet === sheet &&
+               rule.selectorText === ':where(.item)' && rule.cssText.includes('color: red');
+    })())JS", "true"));
+}
+
+void test_no_mse_toggle() {
+    const char* prev = std::getenv("BRWSR_NO_MSE");
+    std::string saved = prev ? prev : "";
+    bool had_prev = (prev != nullptr);
+    setenv("BRWSR_NO_MSE", "1", 1);
+    {
+        Page p("<html><body></body></html>");
+        CHECK(p.expect("[typeof MediaSource, typeof SourceBuffer, typeof MediaStream, typeof TimeRanges, typeof MediaSource].join(',')",
+                       "undefined,undefined,function,function,undefined"));
+    }
+    if (had_prev) setenv("BRWSR_NO_MSE", saved.c_str(), 1);
+    else unsetenv("BRWSR_NO_MSE");
+    {
+        Page p("<html><body></body></html>");
+        CHECK(p.expect("[typeof MediaSource, typeof SourceBuffer, typeof MediaStream].join(',')",
+                       "function,function,function"));
+    }
+}
+
 void test_event_dispatch() {
     Page p("<html><body><div id=a><p id=p><span id=s>x</span></p></div></body></html>");
     CHECK(p.expect("var $ = i => document.getElementById(i), s = $('s'), pp = $('p'); 1", "1"));
@@ -1162,6 +1209,9 @@ void run_jsrt_tests() {
     test_random_differs_between_starts();
     test_globals_in_compiled_code();
     if (!brwsr::JsEngine().available()) return;
+    test_text_decoder_utf8();
+    test_class_and_style_rules();
+    test_no_mse_toggle();
     test_event_dispatch();
     test_dom_writes();
     test_inline_handler_gc();

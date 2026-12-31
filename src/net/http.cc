@@ -1946,13 +1946,14 @@ std::vector<DnsCache::CachedAddr> interleave_happy_eyeballs(const std::vector<Dn
 #endif
 
 int connect_tcp(const std::string& host, uint16_t port, std::string& error,
-                int timeout_ms = 5000, const CancelToken& cancel = {}) {
+                int timeout_ms = 5000, const CancelToken& cancel = {}, bool* connect_timeout = nullptr) {
+    if (connect_timeout) *connect_timeout = false;
     if (cancel.is_cancelled()) {
         error = "TCP connect cancelled";
         return -1;
     }
 #ifdef BRWSR_KRNL
-    (void)timeout_ms;
+    const int64_t deadline = monotonic_ms() + (timeout_ms > 0 ? timeout_ms : 5000);
     struct hostent* he = ::gethostbyname(host.c_str());
     if (!he || !he->h_addr_list || !he->h_addr_list[0]) {
         error = "DNS resolution failed for " + host;
@@ -1967,9 +1968,38 @@ int connect_tcp(const std::string& host, uint16_t port, std::string& error,
     sa.sin_family = AF_INET;
     sa.sin_port = abi::cpu_to_be16(port);
     std::memcpy(&sa.sin_addr, he->h_addr_list[0], 4);
-    if (::connect(fd, reinterpret_cast<const struct sockaddr*>(&sa), sizeof(sa)) != 0) {
+    // krnl socket timeouts do not bound a blocking connect. Wait in cancellable slices.
+    const int flags = ::fcntl(fd, F_GETFL, 0);
+    if (flags < 0 || ::fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0) {
         ::close(fd);
-        error = "TCP connect failed to " + host + ":" + std::to_string(port);
+        error = "TCP nonblocking mode unavailable";
+        return -1;
+    }
+    bool connected = ::connect(fd, reinterpret_cast<const struct sockaddr*>(&sa), sizeof(sa)) == 0;
+    if (!connected && errno == EINPROGRESS) {
+        while (!cancel.is_cancelled()) {
+            const int64_t remaining = deadline - monotonic_ms();
+            if (remaining <= 0) {
+                if (connect_timeout) *connect_timeout = true;
+                error = "TCP connect timed out";
+                ::close(fd);
+                return -1;
+            }
+            struct pollfd pfd{fd, POLLOUT, 0};
+            const int ready = ::poll(&pfd, 1, static_cast<int>(std::min<int64_t>(remaining, 50)));
+            if (ready == 0 || (ready < 0 && errno == EINTR)) continue;
+            if (ready < 0) break;
+            int status = 0;
+            socklen_t len = sizeof(status);
+            connected = (pfd.revents & POLLOUT) &&
+                        ::getsockopt(fd, SOL_SOCKET, SO_ERROR, &status, &len) == 0 && status == 0;
+            break;
+        }
+    }
+    if (!connected || ::fcntl(fd, F_SETFL, flags) < 0) {
+        ::close(fd);
+        error = cancel.is_cancelled() ? "TCP connect cancelled" :
+                "TCP connect failed to " + host + ":" + std::to_string(port);
         return -1;
     }
     return fd;
@@ -5690,27 +5720,42 @@ HttpResponse HttpClient::fetch_http(const Hop& hop, const CancelToken& cancel) {
             r.error = "Origin recently unreachable: " + origin_key;
             return false;
         }
-        const int conn_to = effective_timeout_ms(5000);
-        if (conn_to <= 0) { r.error = "HTTP request timed out"; return false; }
-        fd = connect_tcp(url.host, port, r.error, conn_to, cancel);
-        if (fd < 0) {
-            if (_pool && !cancel.is_cancelled() && (conn_to >= 2000 || r.error.find("DNS") != std::string::npos))
-                _pool->mark_failed(origin_key, url.host);
-            return false;
-        }
-        if (use_tls) {
-            const int tls_to = effective_timeout_ms(4500);
-            if (tls_to <= 0) { r.error = "HTTP request timed out"; close_conn(); return false; }
-            set_sock_timeout_ms(fd, tls_to);
-            tls = std::make_unique<TlsStream>();
-            if (!tls->connect(fd, url.host, r.error, allow_h2, port, cancel, tls_to)) {
-                if (_pool && !cancel.is_cancelled() && tls_to >= 2000) _pool->mark_failed(origin_key, url.host);
-                close_conn();
+        for (int attempt = 0; ; ++attempt) {
+            const int conn_to = effective_timeout_ms(5000);
+            if (conn_to <= 0) { r.error = "HTTP request timed out"; return false; }
+            bool connect_timeout = false;
+            fd = connect_tcp(url.host, port, r.error, conn_to, cancel, &connect_timeout);
+            if (fd < 0) {
+                if (use_tls && attempt == 0 && connect_timeout && !cancel.is_cancelled() &&
+                    effective_timeout_ms(5000) > 0) {
+                    r.error.clear();
+                    continue;
+                }
+                if (_pool && !cancel.is_cancelled() && (conn_to >= 2000 || r.error.find("DNS") != std::string::npos))
+                    _pool->mark_failed(origin_key, url.host);
                 return false;
             }
-            if (tls->negotiated_alpn() == "h2") {
-                h2 = std::make_unique<H2ConnState>();
+            if (use_tls) {
+                const int tls_to = effective_timeout_ms(4500);
+                if (tls_to <= 0) { r.error = "HTTP request timed out"; close_conn(); return false; }
+                set_sock_timeout_ms(fd, tls_to);
+                tls = std::make_unique<TlsStream>();
+                if (!tls->connect(fd, url.host, r.error, allow_h2, port, cancel, tls_to)) {
+                    if (attempt == 0 && tls->first_byte_timed_out() && !cancel.is_cancelled() &&
+                        effective_timeout_ms(5000) > 0) {
+                        close_conn();
+                        r.error.clear();
+                        continue;
+                    }
+                    if (_pool && !cancel.is_cancelled() && tls_to >= 2000) _pool->mark_failed(origin_key, url.host);
+                    close_conn();
+                    return false;
+                }
+                if (tls->negotiated_alpn() == "h2") {
+                    h2 = std::make_unique<H2ConnState>();
+                }
             }
+            break;
         }
         if (_pool) _pool->mark_succeeded(origin_key);
         return true;

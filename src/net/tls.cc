@@ -16,6 +16,7 @@
 #include "crypto/sha256.h"
 #include "crypto/sha512.h"
 #include "crypto/x25519.h"
+#include "net/p384.h"
 #include "net/public_suffix.h"
 #include "net/security.h"
 
@@ -669,6 +670,7 @@ enum class CertSigKind : uint8_t {
     RsaPss,
     EcdsaSha256,
     EcdsaSha384,
+    EcdsaSha512,
 };
 
 struct CertSigAlg {
@@ -690,6 +692,7 @@ bool parse_alg_identifier(DerSlice& s, CertSigAlg& out) {
     static constexpr uint8_t kOidRsaPss[]      = {0x2a,0x86,0x48,0x86,0xf7,0x0d,0x01,0x01,0x0a};
     static constexpr uint8_t kOidEcdsaSha256[] = {0x2a,0x86,0x48,0xce,0x3d,0x04,0x03,0x02};
     static constexpr uint8_t kOidEcdsaSha384[] = {0x2a,0x86,0x48,0xce,0x3d,0x04,0x03,0x03};
+    static constexpr uint8_t kOidEcdsaSha512[] = {0x2a,0x86,0x48,0xce,0x3d,0x04,0x03,0x04};
     static constexpr uint8_t kOidSha256[]      = {0x60,0x86,0x48,0x01,0x65,0x03,0x04,0x02,0x01};
     static constexpr uint8_t kOidSha384[]      = {0x60,0x86,0x48,0x01,0x65,0x03,0x04,0x02,0x02};
     static constexpr uint8_t kOidSha512[]      = {0x60,0x86,0x48,0x01,0x65,0x03,0x04,0x02,0x03};
@@ -704,6 +707,8 @@ bool parse_alg_identifier(DerSlice& s, CertSigAlg& out) {
         out.kind = CertSigKind::EcdsaSha256;
     } else if (oid_eq(oid, kOidEcdsaSha384, sizeof(kOidEcdsaSha384))) {
         out.kind = CertSigKind::EcdsaSha384;
+    } else if (oid_eq(oid, kOidEcdsaSha512, sizeof(kOidEcdsaSha512))) {
+        out.kind = CertSigKind::EcdsaSha512;
     } else if (oid_eq(oid, kOidRsaPss, sizeof(kOidRsaPss))) {
         out.kind = CertSigKind::RsaPss;
         out.pss_hash = HashAlg::Sha256;
@@ -748,7 +753,7 @@ bool parse_alg_identifier(DerSlice& s, CertSigAlg& out) {
 }
 
 struct ParsedX509 {
-    enum class KeyType : uint8_t { Unknown = 0, Rsa, EcP256 };
+    enum class KeyType : uint8_t { Unknown = 0, Rsa, EcP256, EcP384 };
 
     std::vector<uint8_t> raw_der;
     std::vector<uint8_t> tbs_der;
@@ -764,7 +769,7 @@ struct ParsedX509 {
     KeyType key_type = KeyType::Unknown;
     std::vector<uint8_t> rsa_n;
     std::vector<uint8_t> rsa_e;
-    uint8_t ec_p256_pub[65]{};
+    uint8_t ec_pub[97]{};
 
     std::string subject_cn;
     bool has_san = false;
@@ -886,10 +891,15 @@ bool parse_x509_der(const uint8_t* der, size_t len, ParsedX509& out) {
     } else if (oid_eq(spki_oid, kOidEcPubKey, sizeof(kOidEcPubKey))) {
         DerSlice curve_oid;
         if (!spki_alg.empty() && der_read_tlv(spki_alg, tag, curve_oid) && tag == 0x06u &&
-            oid_eq(curve_oid, kOidSecp256r1, sizeof(kOidSecp256r1)) &&
-            pk_bytes.rem() == 65u && pk_bytes.p[0] == 0x04u) {
-            out.key_type = ParsedX509::KeyType::EcP256;
-            std::memcpy(out.ec_p256_pub, pk_bytes.p, 65u);
+            spki_alg.empty() && pk_bytes.rem() && pk_bytes.p[0] == 0x04u) {
+            static constexpr uint8_t kOidSecp384r1[] = {0x2b, 0x81, 0x04, 0x00, 0x22};
+            if (oid_eq(curve_oid, kOidSecp256r1, sizeof(kOidSecp256r1)) && pk_bytes.rem() == 65u) {
+                out.key_type = ParsedX509::KeyType::EcP256;
+                std::memcpy(out.ec_pub, pk_bytes.p, 65u);
+            } else if (oid_eq(curve_oid, kOidSecp384r1, sizeof(kOidSecp384r1)) && pk_bytes.rem() == 97u) {
+                out.key_type = ParsedX509::KeyType::EcP384;
+                std::memcpy(out.ec_pub, pk_bytes.p, 97u);
+            }
         }
     }
 
@@ -965,6 +975,39 @@ bool parse_x509_der(const uint8_t* der, size_t len, ParsedX509& out) {
     return true;
 }
 
+bool ecdsa_p384_verify_der(const uint8_t pub97[97], HashAlg alg,
+                           const uint8_t* msg, size_t msg_len,
+                           const uint8_t* sig_der, size_t sig_der_len) {
+    if (!pub97 || pub97[0] != 0x04u || !sig_der || sig_der_len < 8u) return false;
+    if (alg != HashAlg::Sha256 && alg != HashAlg::Sha384 && alg != HashAlg::Sha512) return false;
+
+    DerSlice s{sig_der, sig_der + sig_der_len};
+    uint8_t tag = 0;
+    DerSlice seq;
+    if (!der_read_tlv(s, tag, seq) || tag != 0x30u || !s.empty()) return false;
+    std::vector<uint8_t> r_vec, s_vec;
+    if (!der_read_unsigned_int(seq, r_vec) || !der_read_unsigned_int(seq, s_vec) || !seq.empty()) return false;
+    if (r_vec.size() > 48u || s_vec.size() > 48u) return false;
+
+    uint8_t r_be[48]{}, s_be[48]{};
+    std::memcpy(r_be + (48u - r_vec.size()), r_vec.data(), r_vec.size());
+    std::memcpy(s_be + (48u - s_vec.size()), s_vec.data(), s_vec.size());
+
+    uint8_t digest[64]{};
+    if (!compute_hash(alg, msg, msg_len, digest)) return false;
+
+    // FIPS 186-4 §6.4: hashes shorter than 384 bits are right-aligned as big-endian integers;
+    // hashes >= 384 bits are truncated to their leftmost 384 bits (48 bytes).
+    uint8_t hash48[48]{};
+    const size_t hlen = hash_digest_len(alg);
+    if (hlen < 48u) {
+        std::memcpy(hash48 + (48u - hlen), digest, hlen);
+    } else {
+        std::memcpy(hash48, digest, 48u);
+    }
+    return ecdsa_p384_verify(pub97 + 1, hash48, r_be, s_be);
+}
+
 bool verify_pub_signature(const ParsedX509& signer, const CertSigAlg& alg,
                           const uint8_t* msg, size_t msg_len,
                           const uint8_t* sig, size_t sig_len) {
@@ -982,16 +1025,29 @@ bool verify_pub_signature(const ParsedX509& signer, const CertSigAlg& alg,
         return signer.key_type == ParsedX509::KeyType::Rsa &&
                rsa_pss_verify(signer.rsa_n, signer.rsa_e, alg.pss_hash, alg.pss_salt_len, msg, msg_len, sig, sig_len);
     case CertSigKind::EcdsaSha256:
+        if (signer.key_type == ParsedX509::KeyType::EcP384)
+            return ecdsa_p384_verify_der(signer.ec_pub, HashAlg::Sha256, msg, msg_len, sig, sig_len);
 #ifdef BRWSR_HAS_P256
         return signer.key_type == ParsedX509::KeyType::EcP256 &&
-               ecdsa_p256_verify(signer.ec_p256_pub, HashAlg::Sha256, msg, msg_len, sig, sig_len);
+               ecdsa_p256_verify(signer.ec_pub, HashAlg::Sha256, msg, msg_len, sig, sig_len);
 #else
         return false;
 #endif
     case CertSigKind::EcdsaSha384:
+        if (signer.key_type == ParsedX509::KeyType::EcP384)
+            return ecdsa_p384_verify_der(signer.ec_pub, HashAlg::Sha384, msg, msg_len, sig, sig_len);
 #ifdef BRWSR_HAS_P256
         return signer.key_type == ParsedX509::KeyType::EcP256 &&
-               ecdsa_p256_verify(signer.ec_p256_pub, HashAlg::Sha384, msg, msg_len, sig, sig_len);
+               ecdsa_p256_verify(signer.ec_pub, HashAlg::Sha384, msg, msg_len, sig, sig_len);
+#else
+        return false;
+#endif
+    case CertSigKind::EcdsaSha512:
+        if (signer.key_type == ParsedX509::KeyType::EcP384)
+            return ecdsa_p384_verify_der(signer.ec_pub, HashAlg::Sha512, msg, msg_len, sig, sig_len);
+#ifdef BRWSR_HAS_P256
+        return signer.key_type == ParsedX509::KeyType::EcP256 &&
+               ecdsa_p256_verify(signer.ec_pub, HashAlg::Sha512, msg, msg_len, sig, sig_len);
 #else
         return false;
 #endif
@@ -1002,7 +1058,12 @@ bool verify_pub_signature(const ParsedX509& signer, const CertSigAlg& alg,
 
 bool verify_tls_sig_scheme(const ParsedX509& leaf, uint16_t sig_scheme,
                            const uint8_t* msg, size_t msg_len,
-                           const uint8_t* sig, size_t sig_len) {
+                           const uint8_t* sig, size_t sig_len,
+                           bool is_tls13 = false) {
+    if (is_tls13) {
+        if (sig_scheme == 0x0403u && leaf.key_type != ParsedX509::KeyType::EcP256) return false;
+        if (sig_scheme == 0x0503u && leaf.key_type != ParsedX509::KeyType::EcP384) return false;
+    }
     CertSigAlg alg;
     switch (sig_scheme) {
     case 0x0401u: alg.kind = CertSigKind::RsaPkcs1Sha256; break;
@@ -1136,24 +1197,38 @@ struct RootCaStore {
     void ensure_system_loaded_locked() {
         if (system_loaded) return;
         system_loaded = true;
-#ifndef BRWSR_KRNL
         static constexpr const char* kPaths[] = {
             "/etc/ssl/certs/ca-certificates.crt",
+#ifdef BRWSR_KRNL
+            "/ext2/etc/ssl/certs/ca-certificates.crt",
+#else
             "/etc/pki/tls/certs/ca-bundle.crt",
             "/etc/ssl/ca-bundle.pem",
             "/etc/ssl/cert.pem",
+#endif
         };
         for (const char* path : kPaths) {
             FILE* fp = std::fopen(path, "rb");
-            if (!fp) continue;
+            if (!fp) {
+#ifdef BRWSR_KRNL
+                // Fail closed on access or I/O errors.
+                if (errno != ENOENT) return;
+#endif
+                continue;
+            }
             std::string pem;
             char buf[16384];
             for (size_t n; (n = std::fread(buf, 1, sizeof(buf), fp)) > 0;) pem.append(buf, n);
+            const bool failed = std::ferror(fp);
             std::fclose(fp);
+            if (failed) return;
             parse_pem_into(pem, system_roots);
+#ifdef BRWSR_KRNL
+            return; // An empty system store deliberately trusts no public roots.
+#else
             if (!system_roots.empty()) break;
-        }
 #endif
+        }
     }
 };
 
@@ -1518,6 +1593,7 @@ SSL_CTX* get_shared_ssl_ctx() {
 } // namespace
 
 struct TlsStream::Impl {
+    bool first_byte_timeout = false;
     int fd = -1;
     bool is_nonblock = false;
 #ifdef BRWSR_HAS_OPENSSL
@@ -1858,7 +1934,7 @@ struct TlsStream::Impl {
                 std::memcpy(signed_buf + 64u, kCtxLabel, 33u);
                 signed_buf[64u + 33u] = 0x00u;
                 std::memcpy(signed_buf + 64u + 34u, thash, HL);
-                if (!verify_tls_sig_scheme(leaf_cert, sig_scheme, signed_buf, sizeof(signed_buf), cv + 4, sig_len)) {
+                if (!verify_tls_sig_scheme(leaf_cert, sig_scheme, signed_buf, sizeof(signed_buf), cv + 4, sig_len, true)) {
                     error = "TLS CertificateVerify signature verification failed";
                     return false;
                 }
@@ -1918,6 +1994,7 @@ struct TlsStream::Impl {
 
     bool native_handshake(const std::string& host, std::string& error, bool offer_h2,
                           const CancelToken& cancel, int timeout_ms) {
+        first_byte_timeout = false;
         negotiated_alpn_proto.clear();
         is_tls12 = false;
         const int64_t deadline_ms = (timeout_ms > 0) ? (tls_monotonic_ms() + timeout_ms) : 0;
@@ -1978,9 +2055,9 @@ struct TlsStream::Impl {
         push_u16(exts, 0x000b); push_u16(exts, 2); exts.push_back(1); exts.push_back(0);
         // extended_master_secret (RFC 7627)
         push_u16(exts, 0x0017); push_u16(exts, 0);
-        // signature_algorithms (only algorithms verified natively: ECDSA-P256, RSA-PSS, RSA-PKCS#1)
+        // signature_algorithms (algorithms verified natively: ECDSA-P256/P384, RSA-PSS, RSA-PKCS#1)
         static constexpr uint16_t kSigAlgs[] = {
-            0x0403, 0x0804, 0x0805, 0x0806, 0x0401, 0x0501, 0x0601
+            0x0403, 0x0503, 0x0804, 0x0805, 0x0806, 0x0401, 0x0501, 0x0601
         };
         push_u16(exts, 0x000d);
         push_u16(exts, static_cast<uint16_t>(sizeof(kSigAlgs) + 2));
@@ -2035,6 +2112,14 @@ struct TlsStream::Impl {
         }
 
         std::vector<uint8_t> hs_buf;
+#ifdef BRWSR_KRNL
+        // Only a silent peer is retryable. Once a record arrives, all errors are final.
+        if (deadline_ms > 0 && !wait_fd_cancelable(fd, POLLIN, cancel, deadline_ms, nullptr, &first_byte_timeout)) {
+            error = cancel.is_cancelled() ? "TLS handshake cancelled" :
+                    first_byte_timeout ? "TLS timeout waiting for ServerHello" : "TLS handshake poll failed";
+            return false;
+        }
+#endif
         std::vector<uint8_t> sh;
         if (!recv_hs_msg(hs_buf, sh, false, cancel, deadline_ms, error)) return false;
         if (sh.size() < 42 || sh[0] != 2) {
@@ -2491,6 +2576,8 @@ size_t TlsStream::pending() const {
 #endif
     return 0;
 }
+
+bool TlsStream::first_byte_timed_out() const { return _impl && _impl->first_byte_timeout; }
 
 std::string TlsStream::negotiated_alpn() const {
 #ifdef BRWSR_HAS_OPENSSL
