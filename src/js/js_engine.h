@@ -103,6 +103,7 @@ public:
     void set_module_batch_prefetcher(ModuleBatchPrefetcher fn);
     void set_bootstrap_gc_mode(bool on);
     void set_http_fetcher(HttpFetcher fn);
+    void set_user_agent(std::string ua); // navigator.userAgent of documents attached afterwards
     void set_focus_handler(FocusHandler fn);
     void set_submit_handler(SubmitHandler fn);
     void set_navigate_handler(NavigateHandler fn);

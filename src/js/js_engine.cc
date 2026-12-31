@@ -17,6 +17,7 @@
 #ifndef RIVR_JS_WASM
 #include "js/wasm.h"
 #endif
+#include "net/user_agent.h"
 #include "net/webcrypto.h"
 #include "net/websocket.h"
 #include "abi/endian.h"
@@ -93,6 +94,7 @@ struct DomBridge {
     int         vw = 1280, vh = 800;
     float       dpr = 1.0f;
     bool        coarse_pointer = false;
+    std::string user_agent;
     bool        detached = false;
     bool        reporting_error = false;
     int         dispatch_depth = 0;
@@ -7747,9 +7749,7 @@ R"JS(
   // --- navigator ---
   const _dpr = (typeof _H.__brwsr_dpr === 'number' && _H.__brwsr_dpr > 0) ? _H.__brwsr_dpr : 1;
   const _coarse = !!_H.__brwsr_coarse;
-  const _ua = _coarse
-    ? 'Mozilla/5.0 (Linux; Android 14; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) brwsr/0.1 Mobile Safari/537.36'
-    : 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36 brwsr/1.0';
+  const _ua = _H.__brwsr_ua;
   class ClipboardItem {
     constructor(items, options) {
       this._items = new Map();
@@ -7898,11 +7898,11 @@ R"JS(
   const _navPlugins = [];
   const _navMimeTypes = [];
   const _navPermissions = { query() { return Promise.resolve({ state: 'granted', addEventListener() {}, removeEventListener() {} }); } };
-  const _navUaData = { brands: [], mobile: _coarse, platform: _coarse ? 'Android' : 'Linux', getHighEntropyValues() { return Promise.resolve({}); } };
+  const _navUaData = { brands: [], mobile: / Mobile /.test(_ua), platform: _coarse ? 'Android' : 'Linux', getHighEntropyValues() { return Promise.resolve({}); } };
   Object.defineProperties(Navigator.prototype, {
     userAgent: { get() { return _ua; }, enumerable: true, configurable: true },
     appName: { get() { return 'Netscape'; }, enumerable: true, configurable: true },
-    appVersion: { get() { return _coarse ? '5.0 (Linux; Android 14; Mobile)' : '5.0 (X11; Linux x86_64)'; }, enumerable: true, configurable: true },
+    appVersion: { get() { return _ua.slice(8); }, enumerable: true, configurable: true },
     vendor: { get() { return ''; }, enumerable: true, configurable: true },
     language: { get() { return 'en-US'; }, enumerable: true, configurable: true },
     languages: { get() { return _navLanguages; }, enumerable: true, configurable: true },
@@ -19760,6 +19760,7 @@ void init_dom_bindings(DomBridge* b) {
     set_hook(b, rt, "__brwsr_vh", fromNum(static_cast<double>(b->vh)));
     set_hook(b, rt, "__brwsr_dpr", fromNum(static_cast<double>(b->dpr)));
     set_hook(b, rt, "__brwsr_coarse", b->coarse_pointer ? JS_TRUE : JS_FALSE);
+    set_hook(b, rt, "__brwsr_ua", fromPtr(TAG_STR, rt->newString(b->user_agent)));
     set_hook(b, rt, "__brwsr_match_media", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
         auto* br = get_bridge(r);
         if (!br || argc == 0) return JS_FALSE;
@@ -20896,10 +20897,11 @@ void init_dom_bindings(DomBridge* b) {
             return JS_TRUE;
         }, "__w_has_webgl2");
 
+        wrt->globals[wrt->internGlobal("__w_ua")] = fromPtr(TAG_STR, wrt->newString(br->user_agent));
         std::string prelude =
             "(function(G){\n"
-            "  var _post = G.__w_post, _gl2 = G.__w_has_webgl2;\n"
-            "  delete G.__w_post; delete G.__w_has_webgl2;\n"
+            "  var _post = G.__w_post, _gl2 = G.__w_has_webgl2, _ua = G.__w_ua;\n"
+            "  delete G.__w_post; delete G.__w_has_webgl2; delete G.__w_ua;\n"
             "  G.self = G;\n"
             "  G.postMessage = function(v){ try { _post(JSON.stringify(v === undefined ? null : v)); } catch(_) { _post('null'); } };\n"
             "  G.onmessage = null;\n"
@@ -20926,7 +20928,7 @@ void init_dom_bindings(DomBridge* b) {
             "    }\n"
             "    return !ev.defaultPrevented;\n"
             "  };\n"
-            "  G.navigator = { userAgent: 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36', language: 'en-US', languages: ['en-US', 'en'], onLine: true, hardwareConcurrency: 4 };\n"
+            "  G.navigator = { userAgent: _ua, language: 'en-US', languages: ['en-US', 'en'], onLine: true, hardwareConcurrency: 4 };\n"
             "  G.location = { href: 'about:blank', origin: 'null', protocol: 'about:', host: '', hostname: '', port: '', pathname: 'blank', search: '', hash: '' };\n"
             "  if (!G.performance) G.performance = { timeOrigin: Date.now(), now: function(){ return Date.now() - this.timeOrigin; } };\n"
             "  G.OffscreenCanvas = class OffscreenCanvas {\n"
@@ -21844,6 +21846,7 @@ struct JsEngine::Impl {
     JsEngine::ModuleFetcher module_fetcher;
     JsEngine::ModuleBatchPrefetcher module_batch_prefetcher;
     JsEngine::HttpFetcher   http_fetcher;
+    std::string             user_agent;
     JsEngine::FocusHandler  focus_handler;
     JsEngine::SubmitHandler submit_handler;
     JsEngine::NavigateHandler navigate_handler;
@@ -22133,6 +22136,8 @@ void JsEngine::set_bootstrap_gc_mode(bool on) {
     }
 }
 
+void JsEngine::set_user_agent(std::string ua) { _impl->user_agent = std::move(ua); }
+
 void JsEngine::set_http_fetcher(HttpFetcher fn) {
     _impl->http_fetcher = std::move(fn);
     if (_impl->active) _impl->active->bridge.http_fetcher = &_impl->http_fetcher;
@@ -22288,6 +22293,7 @@ void JsEngine::attach(Document* doc, const std::string& url, int vw, int vh,
     st->bridge.vh = vh;
     st->bridge.dpr = (dpr > 0.1f) ? dpr : 1.0f;
     st->bridge.coarse_pointer = coarse_pointer;
+    st->bridge.user_agent = !_impl->user_agent.empty() ? _impl->user_agent : (coarse_pointer ? kUserAgentMobile : kUserAgentDesktop);
     st->bridge.rt = st->rt.get();
     st->bridge.canvas_fonts = std::move(shared_fonts);
     st->bridge.module_fetcher = &_impl->module_fetcher;
@@ -23606,6 +23612,7 @@ void JsEngine::set_module_fetcher(ModuleFetcher) {}
 void JsEngine::set_module_batch_prefetcher(ModuleBatchPrefetcher) {}
 void JsEngine::set_bootstrap_gc_mode(bool) {}
 void JsEngine::set_http_fetcher(HttpFetcher) {}
+void JsEngine::set_user_agent(std::string) {}
 void JsEngine::set_focus_handler(FocusHandler) {}
 void JsEngine::set_submit_handler(SubmitHandler) {}
 void JsEngine::set_navigate_handler(NavigateHandler) {}

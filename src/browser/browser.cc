@@ -592,13 +592,9 @@ void Browser::cross_nav_img_clear() {
 }
 
 void Browser::apply_device_user_agent() {
-    if (_profile == DeviceProfile::Mobile) {
-        _http.set_user_agent("Mozilla/5.0 (Linux; Android 14; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) brwsr/0.1 Mobile Safari/537.36");
-    } else if (_profile == DeviceProfile::Tablet) {
-        _http.set_user_agent("Mozilla/5.0 (Linux; Android 14; Tablet) AppleWebKit/537.36 (KHTML, like Gecko) brwsr/0.1 Safari/537.36");
-    } else {
-        _http.set_user_agent("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) brwsr/0.1 Safari/537.36");
-    }
+    _http.set_user_agent(_profile == DeviceProfile::Mobile   ? kUserAgentMobile
+                         : _profile == DeviceProfile::Tablet ? kUserAgentTablet
+                                                             : kUserAgentDesktop);
 }
 
 void Browser::set_device_profile(DeviceProfile profile) {
@@ -2041,6 +2037,7 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
         if (_doc) { _doc->dirty_layout = true; _doc->dirty_paint = true; }
         return true;
     });
+    _js.set_user_agent(_http.user_agent());
     _js.attach(_doc.get(), _current_url.str(),
                static_cast<int>(std::round(_layout_w)),
                static_cast<int>(std::round(_layout_h)),

@@ -8,6 +8,7 @@
 #include "net/quic.h"
 #include "net/security.h"
 #include "net/tls.h"
+#include "net/user_agent.h"
 
 #include <cstdint>
 #include <deque>
@@ -405,7 +406,7 @@ private:
     void disk_writer_loop();
 #endif
 
-    std::string _user_agent = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) brwsr/0.1 Safari/537.36";
+    std::string _user_agent = kUserAgentDesktop;
     std::string _cache_dir;
     std::list<std::string> _cache_lru;
     std::unordered_map<std::string, CacheEntry> _cache;

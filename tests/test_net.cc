@@ -2108,6 +2108,33 @@ void test_csp_after_redirects() {
     }
 }
 
+// One string for HTTP, the page, its frames and workers
+void test_one_user_agent() {
+    TestServer srv([](const std::string&) {
+        return http_ok("<iframe srcdoc=\"<script>parent.frameUa = navigator.userAgent</script>\"></iframe>", "Content-Type: text/html\r\n");
+    });
+    for (DeviceProfile prof : {DeviceProfile::Desktop, DeviceProfile::Tablet, DeviceProfile::Mobile}) {
+        Browser b(800, 600, true, prof);
+        CHECK(b.navigate(srv.url("/ua")));
+        const std::string sent = srv.requests("GET /ua ").back();
+        const size_t at = sent.find("\r\nUser-Agent: ") + 14;
+        const std::string ua = sent.substr(at, sent.find("\r\n", at) - at);
+        CHECK(has(ua, " Chrome/131.0.0.0 ") && has(ua, " brwsr/0.1") && has(ua, " Mobile ") == (prof == DeviceProfile::Mobile));
+        CHECK(has(ua, "Android") == (prof != DeviceProfile::Desktop));
+        if (!b.js_engine().available()) continue;
+        b.js_engine().eval("var w = new Worker('data:text/javascript,postMessage(navigator.userAgent)');"
+                           "w.onmessage = e => { window.workerUa = e.data; };");
+        for (int i = 0; i < 20; ++i) b.tick_frame();
+        std::string got;
+        CHECK(b.js_engine().eval("navigator.userAgent", &got) && got == ua);
+        CHECK(b.js_engine().eval("String(window.frameUa)", &got) && got == ua);
+        CHECK(b.js_engine().eval("String(window.workerUa)", &got) && got == ua);
+        CHECK(b.js_engine().eval("'Mozilla/' + navigator.appVersion", &got) && got == ua);
+        CHECK(b.js_engine().eval("[navigator.userAgentData.mobile, navigator.userAgentData.platform].join()", &got) &&
+              got == (prof == DeviceProfile::Desktop ? "false,Linux" : prof == DeviceProfile::Tablet ? "false,Android" : "true,Android"));
+    }
+}
+
 // Audio and video obey media-src like images obey img-src
 void test_media_src() {
     TestServer other([](const std::string&) { return http_ok("x", "Content-Type: audio/wav\r\n"); });
@@ -2275,6 +2302,7 @@ void run_net_tests() {
     test_blank_navigation_owner();
     test_page_fetch();
     test_csp_after_redirects();
+    test_one_user_agent();
     std::printf("net tests: %d passed, %d failed\n", g_net_pass, g_net_fail);
     std::fflush(stdout);
 }
