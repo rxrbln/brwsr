@@ -1614,6 +1614,7 @@ void test_animated_text_color() {
     const std::string page =
         "<!doctype html><style>#t, #t2 { color: #000; transition: color .4s } .g { color: #f00 !important } i { color: #00f }"
         "#t::after { content: 'arrow'; position: absolute } #t2::before { content: 'pre'; display: block } #t2::after { content: 'post'; display: block; color: #00f }"
+        "#t2 { border-bottom: 1px solid; outline: 1px solid; box-shadow: 0 0 2px; text-decoration: underline }"
         "@keyframes k { from { color: #000 } to { color: #f00 } } .k { animation: k .4s 1 }</style>"
         "<p id=o>out <a id=t>link <b id=b>bold</b> <i>own</i></a></p><div id=t2>block <b>bold</b> <i>own</i><p>inner</p><table><tr><td>cell</table></div>";
     Browser b(320, 200, true);
@@ -1677,6 +1678,32 @@ void test_animated_text_color() {
         run("t.className='';t.style.transition=''");
         ticks(12);
         all(block, black);
+    }
+
+    // Nested animations that start with the same color; many, as the order of their addresses is random
+    std::string nested = "<!doctype html><style>@keyframes r { from { color: #000 } to { color: #f00 } } @keyframes g { from { color: #000 } to { color: #0f0 } }"
+                         ".r { animation: r .4s 1 } .g { animation: g .4s 1 }</style>";
+    for (int i = 0; i < 12; ++i) nested += "<div class=r>r <p class=g>g <b>g</b> <i class=r>r</i></p><span class=g>g</span></div>";
+    b.load_html(nested, Url::parse("https://trans.test/"));
+    b.update();
+    for (int k = 1; k <= 12; ++k) {
+        ticks(1);
+        const std::string shown = painted_text(*b.layout_root());
+        bool ok = true;
+        std::function<void(const LayoutBox&)> walk = [&](const LayoutBox& box) {
+            for (const InlineRun& r : box.inline_runs) {
+                const std::string_view t = trim_view(r.text);
+                if (t.empty()) continue;
+                const int on = t == "r" ? r.color.r : r.color.g, off = t == "r" ? r.color.g : r.color.r;
+                ok &= off == 0 && r.color.b == 0 && (k < 3 || on > 20) && (k < 9 || on == 255);
+            }
+            for (const auto& ch : box.children) walk(*ch);
+        };
+        walk(*b.layout_root());
+        CHECK(ok);
+        b.document()->root->owner_doc->dirty_layout = true;
+        b.update();
+        CHECK(shown == painted_text(*b.layout_root()));
     }
 }
 

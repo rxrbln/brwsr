@@ -4429,7 +4429,16 @@ void Browser::recompute_styles() {
             if (auto it = _styles.find(n); it != _styles.end() && has_animation(it->second)) animated.insert(n);
         });
     }
-    _animated_nodes.assign(animated.begin(), animated.end());
+    // Outer elements first: the animation of an inner one replaces the color that it inherits
+    std::vector<std::pair<int, const Node*>> by_depth;
+    for (const Node* n : animated) {
+        int depth = 0;
+        for (const Node* p = n; p; p = p->parent ? p->parent : p->shadow_host) ++depth;
+        by_depth.emplace_back(depth, n);
+    }
+    std::sort(by_depth.begin(), by_depth.end());
+    _animated_nodes.clear();
+    for (const auto& [depth, n] : by_depth) _animated_nodes.push_back(n);
     _has_active_animations = !_animated_nodes.empty();
     _doc->dirty_style = false;
     if (need_layout || !repaint_in_place(repaint)) _doc->dirty_layout = true;
@@ -4457,7 +4466,7 @@ void Browser::set_animated_color(const Node* n, Color color, Recolored& changed)
         cit->second.color = color;
         set_pseudo(cit->second.before_style);
         set_pseudo(cit->second.after_style);
-        changed[cur] = {before, color};
+        changed.emplace(cur, std::make_pair(before, color)).first->second.second = color; // boxes show the first one
         for (const auto& ch : cur->children)
             if (ch->is_element()) todo.push_back(ch.get());
         if (cur->shadow_root)
