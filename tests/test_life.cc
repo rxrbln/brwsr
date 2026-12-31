@@ -2059,7 +2059,7 @@ void test_no_default_action_on_destroyed_target() {
                 "for (const t of ['mousedown', 'mouseup', 'click']) document.addEventListener(t, function(e) {"
                 " log += e.type + ':' + (e.target === document ? 'document' : e.target.tagName) + ' ';"
                 " if (e.type == 'mousedown') document.getElementById('w').innerHTML = ''; });</script>");
-    p.b.click_at(20, 20);
+    p.b.click_at(10, 10); // in the line, which is 19 high as in Chromium
     const std::string log = p.eval("log");
     CHECK(log == "mousedown:B mouseup:HTML ");
     CHECK(p.b.current_url().str() == "http://127.0.0.1:1/");
