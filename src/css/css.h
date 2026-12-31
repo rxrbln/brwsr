@@ -203,6 +203,7 @@ enum class PropId : uint16_t {
     TextDecoration,
     TextDecorationLine,
     WhiteSpace,
+    TextWrap,
     FlexDirection,
     FlexWrap,
     FlexFlow,

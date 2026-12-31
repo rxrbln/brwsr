@@ -1011,8 +1011,9 @@ bool eval_supports_feature(std::string_view low) {
     }
     if (prop == "animation-timeline" || prop == "anchor-name" ||
         prop == "position-anchor" || prop == "container-type" || prop == "container-name" ||
-        prop == "overflow-clip-margin" || prop == "text-wrap" || prop == "field-sizing")
+        prop == "overflow-clip-margin" || prop == "field-sizing")
         return false;
+    if (prop == "text-wrap") return val == "wrap" || val == "nowrap";
     if (val.find("subgrid") != std::string_view::npos || val.find("anchor(") != std::string_view::npos)
         return false;
     return true;
@@ -2746,6 +2747,7 @@ PropId lookup_prop_id(std::string_view p) {
         if (p == "text-decoration") return PropId::TextDecoration;
         if (p == "text-decoration-line") return PropId::TextDecorationLine;
         if (p == "text-transform") return PropId::TextTransform;
+        if (p == "text-wrap" || p == "text-wrap-mode") return PropId::TextWrap;
         if (p == "text-overflow") return PropId::TextOverflow;
         if (p == "text-indent") return PropId::TextIndent;
         if (p == "transform") return PropId::Transform;

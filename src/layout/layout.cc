@@ -433,6 +433,9 @@ struct SubgridTracks {
 // Keeps the locals of rare branches out of the frame of recursive functions.
 #define NOINLINE_LAMBDA __attribute__((noinline))
 
+// Float sums of padding and text may exceed a width measured from the same content
+constexpr float kFitTolerance = 1.0f / 64.0f;
+
 struct LayoutCtx {
     const StyleMap&   styles;
     FontEngine&       fonts;
@@ -942,6 +945,10 @@ struct LayoutCtx {
                     txt = " ";
                 } else {
                     txt = collapse_whitespace(node->text);
+                    // CSS Text 3 4.1.1: a space after another collapsible one collapses across elements
+                    if (txt.front() == ' ' && !out.empty() && !out.back().is_box && !out.back().is_br && !out.back().text.empty() &&
+                        out.back().text.back() == ' ' && out.back().style->white_space != WhiteSpace::Pre && out.back().style->white_space != WhiteSpace::PreWrap)
+                        txt.erase(0, 1);
                 }
             }
             if (txt.empty()) return;
@@ -1009,6 +1016,44 @@ struct LayoutCtx {
         if (st.letter_spacing != 0.0f) {
             size_t ncp = utf8_codepoint_count(text);
             if (ncp > 1) w = std::max(0.0f, w + st.letter_spacing * static_cast<float>(ncp - 1));
+        }
+        return w;
+    }
+
+    // Width of a text item, broken at preserved newlines only
+    float text_item_width(const Node* n, const ComputedStyle& st) const {
+        const bool keep = st.white_space == WhiteSpace::Pre || st.white_space == WhiteSpace::PreWrap;
+        std::string t = keep ? n->text : st.white_space == WhiteSpace::PreLine ? collapse_spaces_keep_newlines(n->text)
+                                                                               : trim(collapse_whitespace(n->text));
+        t = apply_text_transform(std::move(t), st.text_transform);
+        float w = 0.0f;
+        for (size_t i = 0; i <= t.size();) {
+            const size_t end = std::min(t.find('\n', i), t.size());
+            w = std::max(w, measure_words(std::string_view(t).substr(i, end - i), st));
+            i = end + 1;
+        }
+        return w;
+    }
+
+    static std::string button_label(const Node* node) {
+        std::string label = node->get_control_value();
+        if (label.empty() && !node->has_attr("value")) {
+            if (ascii_ieq(node->attr("type"), "submit")) label = "Submit";
+            else if (ascii_ieq(node->attr("type"), "reset")) label = "Reset";
+        }
+        return label;
+    }
+
+    // Width of collapsed text on one line, as the sum of the words that the line builder places
+    float measure_words(std::string_view text, const ComputedStyle& st) const {
+        if (st.white_space == WhiteSpace::NoWrap || st.white_space == WhiteSpace::Pre) return measure_text_spaced(text, st);
+        const float space_w = get_font_snap(st.font_family, st.font_size, st.font_weight, st.font_italic, st.font_families.get()).space_w;
+        float w = 0.0f;
+        for (size_t i = 0; i < text.size();) {
+            const size_t end = std::min(text.find(' ', i), text.size());
+            if (end > i) w += measure_text_spaced(text.substr(i, end - i), st) + (i ? st.letter_spacing : 0.0f);
+            if (end < text.size()) w += space_w + (end ? st.letter_spacing : 0.0f);
+            i = end + 1;
         }
         return w;
     }
@@ -1251,7 +1296,7 @@ struct LayoutCtx {
                 if (piece.box) {
                     float bw = piece.box->border_box.w + piece.box->mar_l + piece.box->mar_r;
                     float bh = piece.box->border_box.h + piece.box->mar_t + piece.box->mar_b;
-                    if (cur_x > 0.0f && cur_x + bw > lines.back().avail) flush_line();
+                    if (cur_x > 0.0f && cur_x + bw > lines.back().avail + kFitTolerance) flush_line();
                     LineItem it;
                     it.is_box = true;
                     it.valign = piece.style ? piece.style->vertical_align : VerticalAlign::Baseline;
@@ -1290,11 +1335,11 @@ struct LayoutCtx {
                        pk.pad_x == pieces[toks[k - 1].piece_idx].pad_x &&
                        pk.pad_y == pieces[toks[k - 1].piece_idx].pad_y &&
                        pk.opacity == pieces[toks[k - 1].piece_idx].opacity);
-                cluster_w += merges ? tk.tw : (tk.tw + pk.pad_x * 2.0f);
+                cluster_w += merges ? tk.tw + sk.letter_spacing : (tk.tw + pk.pad_x * 2.0f);
             }
 
             const float max_w = lines.back().avail;
-            if ((tok.allow_wrap || tok.can_break_before) && cur_x > 0.0f && cur_x + cluster_w > max_w) {
+            if ((tok.allow_wrap || tok.can_break_before) && cur_x > 0.0f && cur_x + cluster_w > max_w + kFitTolerance) {
                 const auto& st0 = *pieces[tok.piece_idx].style;
                 if (tok.allow_wrap && cluster_end == ti + 1 && st0.word_break == WordBreak::BreakAll && !tok.is_single_sp) {
                     // Break right at cur_x across UTF-8 codepoint boundaries
@@ -1312,14 +1357,14 @@ struct LayoutCtx {
                 const auto& piece = pieces[tk.piece_idx];
                 const ComputedStyle& st = *piece.style;
                 bool merges = can_merge_chunk(piece, st);
-                float full_w = merges ? tk.tw : (tk.tw + piece.pad_x * 2.0f);
+                float full_w = merges ? tk.tw + st.letter_spacing : (tk.tw + piece.pad_x * 2.0f);
 
                 const float cur_max_w = lines.back().avail;
                 // CSS Text L3: word-break: break-all or overflow-wrap/word-break: break-word
                 // Binary search over UTF-8 codepoint boundaries avoids O(W^2) font measurements.
                 if (tk.allow_wrap && !tk.is_single_sp &&
-                    ((st.word_break == WordBreak::BreakAll && cur_x + full_w > cur_max_w) ||
-                     (st.word_break == WordBreak::BreakWord && full_w > cur_max_w))) {
+                    ((st.word_break == WordBreak::BreakAll && cur_x + full_w > cur_max_w + kFitTolerance) ||
+                     (st.word_break == WordBreak::BreakWord && full_w > cur_max_w + kFitTolerance))) {
                     std::vector<size_t> cp_bounds;
                     collect_utf8_boundaries(tk.word, cp_bounds);
                     size_t cp_idx = 0;
@@ -1367,7 +1412,7 @@ struct LayoutCtx {
             if (line.empty()) return;
             float total_w = 0.0f;
             for (const auto& it : line) total_w += it.w;
-            if (!force_append && total_w <= bl.avail) return;
+            if (!force_append && total_w <= bl.avail + kFitTolerance) return;
 
             const std::string ell = "\xE2\x80\xA6"; // U+2026 HORIZONTAL ELLIPSIS
             while (line.size() > 1) {
@@ -1728,14 +1773,15 @@ struct LayoutCtx {
                 if (k->is_element() && is_out_of_flow(style_of(k))) continue;
                 float kw = 0.0f;
                 if (k->is_text()) {
+                    if (trim_view(k->text).empty()) continue;
                     kw = compute_min_content_width(k, inner_max, depth + 1);
                 } else {
                     const auto& kst = style_of(k);
+                    if (kst.display == Display::None) continue;
                     float kmar = (kst.margin.left.is_auto() ? 0.0f : std::max(0.0f, len(kst.margin.left, inner_max, kst.font_size))) +
                                  (kst.margin.right.is_auto() ? 0.0f : std::max(0.0f, len(kst.margin.right, inner_max, kst.font_size)));
                     kw = compute_min_content_width(k, inner_max, depth + 1) + kmar;
                 }
-                if (kw <= 0.0f) continue;
                 if (is_row && nowrap) {
                     if (cnt > 0) res += st.col_gap;
                     res += kw;
@@ -1748,12 +1794,10 @@ struct LayoutCtx {
         }
         float best = 0.0f;
         float cur_word_w = 0.0f;
-        bool has_text_word = false;
         auto flush_word = [&]() {
             if (cur_word_w > 0.0f) {
-                best = std::max(best, cur_word_w + (has_text_word ? 1.0f : 0.0f));
+                best = std::max(best, cur_word_w);
                 cur_word_w = 0.0f;
-                has_text_word = false;
             }
         };
         std::function<void(const Node*, int)> walk = [&](const Node* n, int d) {
@@ -1768,7 +1812,6 @@ struct LayoutCtx {
                     std::string_view tv = trim_view(t);
                     if (!tv.empty()) {
                         cur_word_w += measure_text_spaced(tv, pst);
-                        has_text_word = true;
                     }
                     if (t.back() == ' ') flush_word();
                     return;
@@ -1784,7 +1827,6 @@ struct LayoutCtx {
                     while (pos < tn && t[pos] != ' ') ++pos;
                     std::string_view w(t.data() + ws, pos - ws);
                     cur_word_w += measure_text_spaced(w, pst);
-                    has_text_word = true;
                     if (w.back() == '-') flush_word();
                 }
                 return;
@@ -1915,8 +1957,7 @@ struct LayoutCtx {
             if (node->tag == "input" && (ascii_ieq(type, "radio") || ascii_ieq(type, "checkbox")))
                 return clamp_intrinsic_w(st, 14.0f, 0.0f, max_w, unconstrained);
             if (node->tag == "input" && (ascii_ieq(type, "submit") || ascii_ieq(type, "button") || ascii_ieq(type, "reset"))) {
-                std::string_view label = node->has_attr("value") ? node->attr("value") : std::string_view("Submit");
-                return clamp_intrinsic_w(st, measure_text_spaced(label, st) + pad + 8.0f, pad, max_w, unconstrained);
+                return clamp_intrinsic_w(st, measure_text_spaced(button_label(node), st) + pad, pad, max_w, unconstrained);
             }
             return clamp_intrinsic_w(st, 140.0f, pad, max_w, unconstrained);
         }
@@ -1934,12 +1975,11 @@ struct LayoutCtx {
                 if (k->is_element() && is_out_of_flow(style_of(k))) continue;
                 float kw = 0.0f;
                 if (k->is_text()) {
-                    std::string collapsed = collapse_whitespace(k->text);
-                    std::string ts = apply_text_transform(std::string(trim_view(collapsed)), st.text_transform);
-                    kw = measure_text_spaced(ts, st);
+                    if (trim_view(k->text).empty()) continue;
+                    kw = text_item_width(k, st);
                 } else {
                     const auto& kst = style_of(k);
-                    if (kst.display == Display::None || kst.visually_hidden) continue;
+                    if (kst.display == Display::None) continue;
                     if (is_pct_len(kst.margin.left) || is_pct_len(kst.margin.right) ||
                         is_pct_len(kst.padding.left) || is_pct_len(kst.padding.right) ||
                         is_pct_len(kst.flex_basis)) {
@@ -1963,7 +2003,6 @@ struct LayoutCtx {
                     }
                     kw = kiw + kmar;
                 }
-                if (kw <= 0.0f) continue;
                 if (is_row) {
                     if (cnt > 0) content_sum += st.col_gap;
                     content_sum += kw;
@@ -2067,10 +2106,11 @@ struct LayoutCtx {
         // stack block children vertically (max) and accumulate inline siblings horizontally (sum), breaking on <br> / '\n'.
         float max_line_w = 0.0f;
         float cur_line_w = 0.0f;
-        bool has_text = false;
+        float end_space_w = -1.0f; // of a collapsible space at the end of the line so far
         auto flush_line = [&]() {
-            max_line_w = std::max(max_line_w, cur_line_w);
+            max_line_w = std::max(max_line_w, cur_line_w - std::max(0.0f, end_space_w));
             cur_line_w = 0.0f;
+            end_space_w = -1.0f;
         };
         std::function<void(const Node*, int)> measure_rec = [&](const Node* n, int d) {
             if (!n || d > 32) return;
@@ -2089,8 +2129,8 @@ struct LayoutCtx {
                         size_t nl = t.find('\n', pos);
                         std::string_view seg(t.data() + pos, (nl == std::string::npos ? t.size() : nl) - pos);
                         if (!seg.empty()) {
-                            cur_line_w += measure_text_spaced(seg, pst);
-                            has_text = true;
+                            cur_line_w += measure_words(seg, pst);
+                            end_space_w = -1.0f;
                         }
                         if (nl == std::string::npos) break;
                         flush_line();
@@ -2100,10 +2140,10 @@ struct LayoutCtx {
                 }
                 std::string t = apply_text_transform(collapse_whitespace(n->text), pst.text_transform);
                 std::string_view tv = t;
-                if (cur_line_w == 0.0f && !tv.empty() && tv.front() == ' ') tv.remove_prefix(1);
+                if ((cur_line_w == 0.0f || end_space_w >= 0.0f) && !tv.empty() && tv.front() == ' ') tv.remove_prefix(1);
                 if (!tv.empty()) {
-                    cur_line_w += measure_text_spaced(tv, pst);
-                    has_text = true;
+                    cur_line_w += measure_words(tv, pst);
+                    end_space_w = tv.back() == ' ' ? measure_words(" ", pst) : -1.0f;
                 }
                 return;
             }
@@ -2171,6 +2211,7 @@ struct LayoutCtx {
                 float cw = compute_intrinsic_width(n, inner_max, d + 1, unconstrained, &c_indep);
                 if (!c_indep) indep = false;
                 cur_line_w += cw + nmar;
+                end_space_w = -1.0f;
                 return;
             }
 
@@ -2183,7 +2224,7 @@ struct LayoutCtx {
         collect_flow_children(node, root_chs);
         for (const Node* ch : root_chs) measure_rec(ch, depth + 1);
         flush_line();
-        float total = max_line_w + pad + (has_text ? 2.0f : 0.0f);
+        float total = max_line_w + pad;
         return clamp_intrinsic_w(st, total, pad, max_w, unconstrained);
     }
 
@@ -2642,8 +2683,8 @@ struct LayoutCtx {
             FlexItem fi;
             fi.node = n;
             if (n->is_text()) {
-                std::string t = trim(collapse_whitespace(n->text));
-                fi.basis = std::min(content_w, measure_text_spaced(t, st) + 2.0f);
+                fi.min_w = compute_min_content_width(n, content_w);
+                fi.basis = std::max(fi.min_w, std::min(content_w, text_item_width(n, st)));
                 fi.hypo = fi.basis;
             } else {
                 const auto& cst = style_of(n);
@@ -4401,11 +4442,7 @@ struct LayoutCtx {
                 const bool is_btn = (node->tag == "input" &&
                                      (ascii_ieq(type, "submit") || ascii_ieq(type, "button") || ascii_ieq(type, "reset")));
                 const bool is_pw = (node->tag == "input" && ascii_ieq(type, "password"));
-                std::string raw_val = node->get_control_value();
-                if (is_btn && raw_val.empty()) {
-                    if (ascii_ieq(type, "submit")) raw_val = "Submit";
-                    else if (ascii_ieq(type, "reset")) raw_val = "Reset";
-                }
+                std::string raw_val = is_btn ? button_label(node) : node->get_control_value();
                 const bool showing_placeholder = (!is_btn && raw_val.empty());
                 std::string disp_val = showing_placeholder ? std::string(node->attr("placeholder")) : raw_val;
                 if (is_pw && !showing_placeholder) {

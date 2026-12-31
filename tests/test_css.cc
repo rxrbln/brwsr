@@ -1613,6 +1613,49 @@ void test_repaint_without_layout() {
     CHECK(n_kept > 100);
 }
 
+// A label never wraps in a box that takes its width from the label
+void test_shrink_to_fit_labels() {
+    const char* const labels[] = {"Log in", "Sign in", "Start building", "Create a free account"};
+    std::string page = "<!doctype html><style>body{margin:0;font-family:sans-serif}ul{display:flex;margin:0;padding:0}li{display:block;margin:0}"
+                       "a{display:inline-flex;line-height:20px;gap:4px}</style>";
+    int count = 0;
+    for (int size = 11; size < 24; ++size)
+        for (const char* pad : {"0", "0 12px", "0 13.3px"})
+            for (const char* label : labels)
+                page += "<ul><li><a id=a" + std::to_string(count++) + " style='font-size:" + std::to_string(size) + "px;padding:" + pad + "'>" + label + "</a></li></ul>";
+    Browser b(1280, 800, true);
+    b.load_html(page, Url::parse("https://labels.test/"));
+    b.update();
+    int wrapped = 0;
+    for (int i = 0; i < count; ++i) {
+        const LayoutBox* box = b.layout_root()->find_box(b.document()->get_element_by_id("a" + std::to_string(i)));
+        wrapped += !box || box->border_box.h > 30.0f;
+    }
+    CHECK(wrapped == 0);
+
+    // A row is as wide as its items at every level, so none of them has to shrink
+    b.load_html("<!doctype html><style>body{margin:0;font-family:sans-serif}.row{display:flex;justify-content:flex-end}.row>div{display:flex;flex-shrink:0}"
+                "a{display:inline-flex}span{white-space:nowrap}</style><div class=row><div id=in><p><a><span>Help</span></a></p><p><a><span>Sign up</span></a></p>"
+                "<p id=last><a>Log in</a></p></div></div><div style='position:absolute' id=abs> Two words <b> and more </b> </div>",
+                Url::parse("https://labels.test/"));
+    b.update();
+    auto rect = [&](const char* id) { return b.layout_root()->find_box(b.document()->get_element_by_id(id))->border_box; };
+    CHECK(rect("last").h < 30.0f);
+    CHECK(std::fabs(rect("last").x + rect("last").w - rect("in").x - rect("in").w) < 0.1f);
+    CHECK(rect("abs").h < 30.0f);
+
+    // Empty items have their gap, preserved spaces their width
+    b.load_html("<!doctype html><style>body{margin:0;font-family:sans-serif;width:1000px}.row{display:flex}.row div{display:flex;gap:20px}</style>"
+                "<div class=row><div id=gap><b>In The Lab</b><i></i></div></div>"
+                "<div class=row style='white-space:pre-wrap'><div id=pre><b>Sign up</b>  It's   free   </div></div>"
+                "<div class=row><div><b style='letter-spacing:3px' id=ls>In a new lab</b></div></div>"
+                "<div class=row><div><b style='letter-spacing:-2px' id=neg>In a new lab</b></div></div>"
+                "<div style='width:40px;text-wrap:nowrap' id=wrap>It is free</div>"
+                "<div style='width:40px;white-space:preserve nowrap' id=keep>It is  free</div>", Url::parse("https://labels.test/"));
+    b.update();
+    CHECK(rect("gap").h < 30.0f && rect("pre").h < 30.0f && rect("wrap").h < 30.0f && rect("keep").h < 30.0f && rect("ls").h < 30.0f && rect("neg").h < 30.0f);
+}
+
 // All sheets of a page apply, however many it has
 void test_many_style_sheets() {
     std::string page = "<!doctype html>";
@@ -1772,6 +1815,7 @@ void run_css_tests() {
     test_selector_errors();
     test_list_styles();
     test_transitions_on_restyle();
+    test_shrink_to_fit_labels();
     test_many_style_sheets();
     test_animated_text_color();
     test_hover_events();

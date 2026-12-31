@@ -1477,7 +1477,8 @@ void apply_css_wide_keyword(ComputedStyle& st, const ComputedStyle* parent, Prop
     case PropId::TextIndent: inherit(&S::text_indent); break;
     case PropId::TextDecoration:
     case PropId::TextDecorationLine: reset(&S::underline, &S::line_through); break;
-    case PropId::WhiteSpace: inherit(&S::white_space); break;
+    case PropId::WhiteSpace:
+    case PropId::TextWrap: inherit(&S::white_space); break;
     case PropId::FlexDirection: reset(&S::flex_dir); break;
     case PropId::FlexWrap: reset(&S::flex_wrap); break;
     case PropId::FlexFlow: reset(&S::flex_dir, &S::flex_wrap); break;
@@ -3695,8 +3696,26 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
         else if (ascii_ieq(val, "pre")) st.white_space = WhiteSpace::Pre;
         else if (ascii_ieq(val, "pre-wrap")) st.white_space = WhiteSpace::PreWrap;
         else if (ascii_ieq(val, "pre-line")) st.white_space = WhiteSpace::PreLine;
-        else st.white_space = WhiteSpace::Normal;
+        else {
+            bool keep = false, keep_nl = false, wrap = true;
+            for (auto tok : split_ws(val)) {
+                if (ascii_ieq(tok, "preserve") || ascii_ieq(tok, "break-spaces")) keep = true;
+                else if (ascii_ieq(tok, "preserve-breaks")) keep_nl = true;
+                else if (ascii_ieq(tok, "nowrap")) wrap = false;
+            }
+            st.white_space = keep ? (wrap ? WhiteSpace::PreWrap : WhiteSpace::Pre) : !wrap ? WhiteSpace::NoWrap
+                           : keep_nl ? WhiteSpace::PreLine : WhiteSpace::Normal;
+        }
         break;
+    case PropId::TextWrap: { // the wrap mode of white-space; balancing is left to the browser
+        bool nowrap = false;
+        for (auto tok : split_ws(val)) nowrap |= ascii_ieq(tok, "nowrap");
+        auto& ws = st.white_space;
+        if (nowrap) ws = ws == WhiteSpace::PreWrap || ws == WhiteSpace::Pre ? WhiteSpace::Pre : WhiteSpace::NoWrap;
+        else if (ws == WhiteSpace::NoWrap) ws = WhiteSpace::Normal;
+        else if (ws == WhiteSpace::Pre) ws = WhiteSpace::PreWrap;
+        break;
+    }
     case PropId::FlexDirection:
         if (ascii_ieq(val, "column")) st.flex_dir = FlexDir::Column;
         else if (ascii_ieq(val, "row-reverse")) st.flex_dir = FlexDir::RowReverse;
