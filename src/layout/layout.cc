@@ -1169,9 +1169,20 @@ struct LayoutCtx {
         }
         for (const auto& ch : b.children) {
             float v = 0.0f;
-            if (!is_out_of_flow(ch->style) && ch->style.float_mode == FloatMode::None && find_baseline(*ch, last, v)) add(v);
+            if (is_out_of_flow(ch->style) || ch->style.float_mode != FloatMode::None) continue;
+            const Display d = ch->style.display;
+            const bool atomic = d == Display::InlineBlock || d == Display::InlineFlex || d == Display::InlineGrid ||
+                                (d == Display::Inline && ch->node && (replaced(ch->node) || is_control(ch->node)));
+            if (atomic) add(ch->border_box.y - ch->mar_t + box_baseline(*ch, ch->node == b.node));
+            else if (find_baseline(*ch, last, v)) add(v);
         }
         return found;
+    }
+
+    // Baseline of an item of a flex or grid box, from the top of its margin box; the lower edge if it has no text
+    float item_baseline(const LayoutBox& b) const {
+        float y = 0.0f;
+        return find_baseline(b, false, y) ? y - b.border_box.y + b.mar_t : b.border_box.h + b.mar_t;
     }
 
     // Baseline of an atomic inline box, from the top of its margin box
@@ -3095,7 +3106,7 @@ struct LayoutCtx {
             lines.back().push_back(std::move(fi));
         }
 
-        struct LineSize { std::vector<float> target_w; float h = 0.0f, y = 0.0f; };
+        struct LineSize { std::vector<float> target_w; float h = 0.0f, y = 0.0f, base = 0.0f; };
         std::vector<LineSize> sizes(lines.size());
         for (size_t li = 0; li < lines.size(); ++li) {
             auto& line = lines[li];
@@ -3108,7 +3119,7 @@ struct LayoutCtx {
             }
             std::vector<float> target_w = resolve_flex_lengths(solve_items, content_w, total_gap);
 
-            float max_h = 0.0f;
+            float max_h = 0.0f, above = 0.0f, below = 0.0f;
             for (size_t i = 0; i < line.size(); ++i) {
                 auto& fi = line[i];
                 if (fi.node->is_text()) {
@@ -3147,9 +3158,16 @@ struct LayoutCtx {
                     cur_pending_abs = saved_a;
                     cur_pending_fixed = saved_f;
                 }
-                if (fi.laid) max_h = std::max(max_h, fi.laid->border_box.h + fi.laid->mar_t + fi.laid->mar_b);
+                if (!fi.laid) continue;
+                const float h = fi.laid->border_box.h + fi.laid->mar_t + fi.laid->mar_b;
+                max_h = std::max(max_h, h);
+                if (by_baseline(fi.node, st)) {
+                    const float base = item_baseline(*fi.laid);
+                    above = std::max(above, base);
+                    below = std::max(below, h - base);
+                }
             }
-            sizes[li] = {std::move(target_w), max_h, 0.0f};
+            sizes[li] = {std::move(target_w), std::max(max_h, above + below), 0.0f, above};
         }
 
         // CSS Flexbox 9.4 step 8 and 9.6: the heights of the lines and where they are
@@ -3232,6 +3250,8 @@ struct LayoutCtx {
                     if (mt_auto && mb_auto) iy = cur_y + free_y * 0.5f;
                     else if (mt_auto) iy = cur_y + free_y;
                     else iy = cur_y + fi.laid->mar_t;
+                } else if (al == AlignItems::Baseline) {
+                    iy = cur_y + sizes[li].base - item_baseline(*fi.laid) + fi.laid->mar_t;
                 } else if (al == AlignItems::Center) {
                     iy = cur_y + (line_cross_h - item_h) * 0.5f + fi.laid->mar_t;
                 } else if (al == AlignItems::FlexEnd) {
@@ -3352,6 +3372,13 @@ struct LayoutCtx {
 
     static bool replaced(const Node* n) {
         return n->is_element() && (n->tag == "img" || n->tag == "video" || n->tag == "canvas" || n->tag == "iframe" || n->tag == "svg");
+    }
+
+    // CSS Align 9: auto margins win over the baseline
+    bool by_baseline(const Node* item, const ComputedStyle& container) const {
+        const ComputedStyle& st = style_of(item);
+        const AlignItems al = item->is_element() && st.align_self != AlignItems::Auto ? st.align_self : container.align_items;
+        return al == AlignItems::Baseline && !(item->is_element() && (st.margin.top.is_auto() || st.margin.bottom.is_auto()));
     }
 
     static bool relative_to_container(const Length& l) { return l.unit == Length::Unit::Percent || (l.unit == Length::Unit::Calc && l.calc_pct != 0.0f); }
@@ -3736,6 +3763,8 @@ struct LayoutCtx {
             std::vector<PendingOof> pending_fixed;
             float given_h = -1.0f; // of the area, as far as known before the rows were
             float forced_w = -1.0f;
+            bool by_sub_rows = false; // its rows are measured one by one
+            float shim = 0.0f; // above the item, to the common baseline of the row
         };
         std::vector<Placed> placed(plan.items.size());
         for (size_t i = 0; i < placed.size(); ++i) static_cast<GridItem&>(placed[i]) = plan.items[i];
@@ -3875,36 +3904,43 @@ struct LayoutCtx {
             if (pl.needs_sg_row_pass2) pl.pass1_row_h = last_grid_row_h;
             pending_subgrid = nullptr;
 
-            if (pl.box) {
-                if (is_row_subgrid && !all_rows_fixed && !last_grid_row_h.empty()) {
-                    // Contribute each sub-row's intrinsic height to the corresponding parent row track
-                    for (size_t k = 0; k < pl.row_span && k < last_grid_row_h.size() && pl.row + k < nrows; ++k) {
-                        float contrib = last_grid_row_h[k];
-                        if (k == 0) contrib += pl.box->mar_t + pl.box->pad_t + pl.box->style.border_top;
-                        if (k + 1 == pl.row_span) contrib += pl.box->mar_b + pl.box->pad_b + pl.box->style.border_bottom;
-                        needs.push_back({pl.row + k, 1, contrib, contrib, contrib});
-                    }
-                } else if (!sg_rows && pl.row < nrows) {
-                    const LayoutBox& ib = *pl.box;
-                    const float edges = ib.pad_t + ib.pad_b + ib.style.border_top + ib.style.border_bottom, mar = ib.mar_t + ib.mar_b;
-                    const size_t span = std::min(pl.row_span, nrows - pl.row);
-                    float least = ib.border_box.h;
-                    if (!has_definite_h(cst.height, -1.0f)) {
-                        bool flexible = false, bounded = true;
-                        float room = eff_row_gap * static_cast<float>(span - 1);
-                        for (size_t r = pl.row; r < pl.row + span; ++r) {
-                            const bool fr = rows[r].max_len.unit == Length::Unit::Fr;
-                            flexible |= fr;
-                            bounded &= !fr && has_definite_h(rows[r].max_len, content_h);
-                            if (bounded) room += len(rows[r].max_len, std::max(0.0f, content_h), st.font_size);
-                        }
-                        if (has_definite_h(cst.min_height, -1.0f)) least = std::max(edges, len(cst.min_height, 0.0f, cst.font_size) + (cst.box_sizing == BoxSizing::ContentBox ? edges : 0.0f));
-                        else if (has_scroll_overflow(cst) || (span > 1 && flexible)) least = edges;
-                        else if (bounded) least = std::max(edges, std::min(least, room - mar));
-                    }
-                    const float h = std::max(0.0f, ib.border_box.h + mar);
-                    needs.push_back({pl.row, span, std::max(0.0f, std::min(least, ib.border_box.h) + mar), h, h});
+            if (pl.box && is_row_subgrid && !all_rows_fixed && !last_grid_row_h.empty()) {
+                pl.by_sub_rows = true;
+                // Contribute each sub-row's intrinsic height to the corresponding parent row track
+                for (size_t k = 0; k < pl.row_span && k < last_grid_row_h.size() && pl.row + k < nrows; ++k) {
+                    float contrib = last_grid_row_h[k];
+                    if (k == 0) contrib += pl.box->mar_t + pl.box->pad_t + pl.box->style.border_top;
+                    if (k + 1 == pl.row_span) contrib += pl.box->mar_b + pl.box->pad_b + pl.box->style.border_bottom;
+                    needs.push_back({pl.row + k, 1, contrib, contrib, contrib});
                 }
+            }
+        }
+        if (!sg_rows) {
+            std::vector<float> base(nrows, 0.0f);
+            for (const Placed& pl : placed) if (pl.box && by_baseline(pl.node, st)) base[pl.row] = std::max(base[pl.row], item_baseline(*pl.box));
+            for (Placed& pl : placed) {
+                if (!pl.box || pl.by_sub_rows) continue;
+                const auto& cst = style_of(pl.node);
+                if (by_baseline(pl.node, st)) pl.shim = base[pl.row] - item_baseline(*pl.box);
+                const LayoutBox& ib = *pl.box;
+                const float edges = ib.pad_t + ib.pad_b + ib.style.border_top + ib.style.border_bottom, mar = ib.mar_t + ib.mar_b;
+                const size_t span = std::min(pl.row_span, nrows - pl.row);
+                float least = ib.border_box.h;
+                if (!has_definite_h(cst.height, -1.0f)) {
+                    bool flexible = false, bounded = true;
+                    float room = eff_row_gap * static_cast<float>(span - 1);
+                    for (size_t r = pl.row; r < pl.row + span; ++r) {
+                        const bool fr = rows[r].max_len.unit == Length::Unit::Fr;
+                        flexible |= fr;
+                        bounded &= !fr && has_definite_h(rows[r].max_len, content_h);
+                        if (bounded) room += len(rows[r].max_len, std::max(0.0f, content_h), st.font_size);
+                    }
+                    if (has_definite_h(cst.min_height, -1.0f)) least = std::max(edges, len(cst.min_height, 0.0f, cst.font_size) + (cst.box_sizing == BoxSizing::ContentBox ? edges : 0.0f));
+                    else if (has_scroll_overflow(cst) || (span > 1 && flexible)) least = edges;
+                    else if (bounded) least = std::max(edges, std::min(least, room - mar));
+                }
+                const float h = std::max(0.0f, ib.border_box.h + mar + pl.shim);
+                needs.push_back({pl.row, span, std::max(0.0f, std::min(least, ib.border_box.h) + mar + pl.shim), h, h});
             }
         }
 
@@ -4022,7 +4058,7 @@ struct LayoutCtx {
                 ix = col_x[pl.col] + (cell_w - iw) + ch.mar_l;
             }
 
-            float iy = row_y[pl.row] + ch.mar_t;
+            float iy = row_y[pl.row] + ch.mar_t + pl.shim;
             float ih = ch.border_box.h + ch.mar_t + ch.mar_b;
             AlignItems al = (own.align_self != AlignItems::Auto) ? own.align_self : st.align_items;
             if (own.margin.top.is_auto() && own.margin.bottom.is_auto() && ih < cell_h) {

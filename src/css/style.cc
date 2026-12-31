@@ -1228,6 +1228,19 @@ bool validate_property_syntax(std::string_view syntax, std::string_view val, Col
 enum class CssWideKw : uint8_t { Unset, Initial, Inherit };
 
 // Applies CSS-wide keywords (`inherit`, `initial`, `unset`) to any property per CSS Cascade L4 §7.3.
+// CSS Align 4: one value of align-items, justify-self and so on; `other` for auto and normal
+AlignItems parse_alignment(std::string_view val, AlignItems other) {
+    const auto toks = split_css_tokens(val);
+    if (toks.empty()) return other;
+    const std::string_view t = toks[toks.size() - 1];
+    if (ascii_ieq(t, "stretch")) return AlignItems::Stretch;
+    if (ascii_ieq(t, "center")) return AlignItems::Center;
+    if (ascii_ieq(t, "flex-start") || ascii_ieq(t, "start") || ascii_ieq(t, "self-start") || ascii_ieq(t, "left")) return AlignItems::FlexStart;
+    if (ascii_ieq(t, "flex-end") || ascii_ieq(t, "end") || ascii_ieq(t, "self-end") || ascii_ieq(t, "right")) return AlignItems::FlexEnd;
+    if (ascii_ieq(t, "baseline")) return ascii_ieq(toks[0], "last") ? AlignItems::FlexEnd : AlignItems::Baseline;
+    return other;
+}
+
 void apply_css_wide_keyword(ComputedStyle& st, const ComputedStyle* parent, PropId pid, CssWideKw kw) {
     static const ComputedStyle initial;
     const ComputedStyle& inh = parent ? *parent : initial;
@@ -3772,42 +3785,21 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
         }
         break;
     }
-    case PropId::AlignItems:
-        if (ascii_ieq(val, "center")) st.align_items = AlignItems::Center;
-        else if (ascii_ieq(val, "flex-start") || ascii_ieq(val, "start")) st.align_items = AlignItems::FlexStart;
-        else if (ascii_ieq(val, "flex-end") || ascii_ieq(val, "end")) st.align_items = AlignItems::FlexEnd;
-        else st.align_items = AlignItems::Stretch;
-        break;
-    case PropId::JustifyItems:
-        if (ascii_ieq(val, "center")) st.justify_items = AlignItems::Center;
-        else if (ascii_ieq(val, "flex-start") || ascii_ieq(val, "start") || ascii_ieq(val, "left")) st.justify_items = AlignItems::FlexStart;
-        else if (ascii_ieq(val, "flex-end") || ascii_ieq(val, "end") || ascii_ieq(val, "right")) st.justify_items = AlignItems::FlexEnd;
-        else st.justify_items = AlignItems::Stretch;
-        break;
+    case PropId::AlignItems: st.align_items = parse_alignment(val, AlignItems::Stretch); break;
+    case PropId::JustifyItems: st.justify_items = parse_alignment(val, AlignItems::Stretch); break;
     case PropId::PlaceItems: {
-        auto toks = split_css_tokens(val);
-        auto parse_ai = [](std::string_view t) {
-            if (ascii_ieq(t, "center")) return AlignItems::Center;
-            if (ascii_ieq(t, "flex-start") || ascii_ieq(t, "start")) return AlignItems::FlexStart;
-            if (ascii_ieq(t, "flex-end") || ascii_ieq(t, "end")) return AlignItems::FlexEnd;
-            return AlignItems::Stretch;
-        };
-        if (!toks.empty()) {
-            st.align_items = parse_ai(toks[0]);
-            st.justify_items = (toks.size() >= 2) ? parse_ai(toks[1]) : st.align_items;
-        }
+        const auto toks = split_css_tokens(val);
+        if (toks.empty()) break;
+        // "first baseline", "safe center": the first word belongs to the second
+        const bool one = toks.size() < 2 || ascii_ieq(toks[0], "first") || ascii_ieq(toks[0], "last") || ascii_ieq(toks[0], "safe") || ascii_ieq(toks[0], "unsafe");
+        st.align_items = parse_alignment(one ? val : toks[0], AlignItems::Stretch);
+        st.justify_items = one ? st.align_items : parse_alignment(toks[toks.size() - 1], AlignItems::Stretch);
         break;
     }
     case PropId::AlignSelf:
     case PropId::JustifySelf:
     case PropId::PlaceSelf: {
-        auto parse_as = [](std::string_view t) {
-            if (ascii_ieq(t, "center")) return AlignItems::Center;
-            if (ascii_ieq(t, "flex-start") || ascii_ieq(t, "start") || ascii_ieq(t, "left")) return AlignItems::FlexStart;
-            if (ascii_ieq(t, "flex-end") || ascii_ieq(t, "end") || ascii_ieq(t, "right")) return AlignItems::FlexEnd;
-            if (ascii_ieq(t, "stretch")) return AlignItems::Stretch;
-            return AlignItems::Auto;
-        };
+        auto parse_as = [](std::string_view t) { return parse_alignment(t, AlignItems::Auto); };
         if (pid == PropId::AlignSelf) st.align_self = parse_as(val);
         else if (pid == PropId::JustifySelf) st.justify_self = parse_as(val);
         else {

@@ -2060,6 +2060,35 @@ void test_flex_column_lines() {
     }
 }
 
+// CSS Align 9: items of a flex line or grid row with a common baseline; numbers of the reference engine
+void test_item_baselines() {
+    Browser b(1280, 800, true);
+    b.load_html(R"_(<!doctype html><style>body{margin:0;font-size:0;line-height:0}.f{display:flex;align-items:baseline;width:300px}u{display:inline-block;height:20px;width:20px}</style>
+        <div class=f id=a0 style="height:80px"><p style="margin:0" id=a1><u style="height:40px"></u></p><p style="margin:0" id=a2><u></u></p></div>
+        <div class=f id=b0><p id=b1 style="margin:0;padding-top:20px"><u></u></p><p style="margin:0;padding-bottom:20px" id=b2><u></u></p><p id=b3 style="margin:5px 0;height:30px"></p></div>
+        <div class=f id=c0 style="height:70px;align-items:center"><p id=c1 style="align-self:baseline;margin:9px 0 0"><u></u></p><p id=c2 style="align-self:first baseline;margin:0"><u></u></p><p id=c3 style="margin:0"><u></u></p></div>
+        <div class=f id=d0 style="flex-wrap:wrap;width:50px"><p id=d1 style="margin:0;padding-top:20px"><u></u></p><p style="margin:0" id=d2><u></u></p><p id=d3 style="margin:0;padding-top:7px"><u></u></p><p style="margin:0" id=d4><u></u></p></div>
+        <div style="display:grid;grid-template-columns:50px 50px;align-items:baseline" id=e0><p id=e1 style="margin:0;padding-top:20px"><u></u></p><p id=e2 style="margin:0;padding-bottom:20px"><u></u></p><p id=e3 style="margin:0"><u></u></p><p id=e4 style="margin:0"><u></u></p></div>
+        <div class=f id=f0><div id=f1 style="display:flex;padding-top:7px"><p style="margin:0"><u></u></p></div><p id=f2 style="margin:0"><u></u></p></div>
+        <div class=f id=g0 style="height:60px"><p id=g1 style="margin:auto 0 0"><u></u></p><p id=g2 style="margin:0"><u></u></p></div>
+        <div class=f id=h0 style="flex-direction:column"><p id=h1 style="margin:0"><u></u></p></div>)_", Url::parse("https://item-baselines.test/"));
+    b.update();
+    const struct { const char* id; float x, y, w, h; } want[] = {
+        {"a0", 0, 0, 300, 80}, {"a1", 0, 0, 20, 40}, {"a2", 20, 20, 20, 20}, {"b0", 0, 80, 300, 60}, {"b1", 0, 80, 20, 40}, {"b2", 20, 100, 20, 40},
+        {"b3", 40, 90, 0, 30}, {"c0", 0, 140, 300, 70}, {"c1", 0, 149, 20, 20}, {"c2", 20, 149, 20, 20}, {"c3", 40, 165, 20, 20},
+        {"d0", 0, 210, 50, 67}, {"d1", 0, 210, 20, 40}, {"d2", 20, 230, 20, 20}, {"d3", 0, 250, 20, 27}, {"d4", 20, 257, 20, 20},
+        {"e0", 0, 277, 1280, 80}, {"e1", 0, 277, 50, 40}, {"e2", 50, 297, 50, 40}, {"e3", 0, 337, 50, 20}, {"e4", 50, 337, 50, 20},
+        {"f0", 0, 357, 300, 27}, {"f1", 0, 357, 20, 27}, {"f2", 20, 364, 20, 20}, {"g0", 0, 384, 300, 60}, {"g1", 0, 424, 20, 20},
+        {"g2", 20, 384, 20, 20}, {"h0", 0, 444, 300, 20}, {"h1", 0, 444, 20, 20}};
+    for (const auto& w : want) {
+        const LayoutBox* box = b.layout_root()->find_box(b.document()->get_element_by_id(w.id));
+        const Rect r = box ? box->border_box : Rect{-1, -1, -1, -1};
+        const bool ok = std::fabs(r.x - w.x) < 0.6f && std::fabs(r.y - w.y) < 0.6f && std::fabs(r.w - w.w) < 0.6f && std::fabs(r.h - w.h) < 0.6f;
+        if (!ok) std::fprintf(stderr, "item_baselines %s: %g %g %g %g, not %g %g %g %g\n", w.id, r.x, r.y, r.w, r.h, w.x, w.y, w.w, w.h);
+        CHECK(ok);
+    }
+}
+
 // CSS Flexbox 9.4 to 9.6: heights of the lines and align-content; top and height as in the reference engine
 void test_flex_lines() {
     Browser b(1280, 800, true);
@@ -2715,6 +2744,7 @@ void run_css_tests() {
     test_unknown_keywords();
     test_floats_in_lines();
     test_flex_column_lines();
+    test_item_baselines();
     test_flex_lines();
     test_grid_row_sizes();
     test_grid_column_sizes();

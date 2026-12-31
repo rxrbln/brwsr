@@ -2015,6 +2015,7 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
             case AlignItems::FlexStart: out = "flex-start"; break;
             case AlignItems::FlexEnd:   out = "flex-end"; break;
             case AlignItems::Center:    out = "center"; break;
+            case AlignItems::Baseline:  out = "baseline"; break;
             case AlignItems::Auto:      out = "normal"; break;
             }
             return true;
