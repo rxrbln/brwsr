@@ -1099,6 +1099,11 @@ void test_shared_frames_are_collected() {
                               "<script>const c = new MessageChannel(); c.port1.onmessage = () => {}; parent.postMessage(1, '*', [c.port2])</script>", "<iframe srcdoc='<script>var deep = parent.document</script>'></iframe>"})
         for (const char* use : {"", "f.contentWindow.seen = f", "f.contentDocument.body.append('text')"}) {
             Framed p("<div id=box></div><script>var refs = [];</script>");
+            // The first frame that a page loads stays with it, one and no more; the others count
+            p.eval("box.innerHTML = " + quoted(Framed::box("f", "", inner)) + "; 0");
+            p.settle();
+            p.eval("box.textContent = ''; 0");
+            p.settle();
             p.eval("for (let i = 0; i < 4; i++) box.insertAdjacentHTML('beforeend', " + quoted(Framed::box("f", "", inner)) + "); (() => refs.push(...[...box.children].map(f => new WeakRef(f))))(); 0");
             p.settle();
             p.eval("(() => { for (const f of box.children) { " + std::string(use) + "; } })(); 0");
