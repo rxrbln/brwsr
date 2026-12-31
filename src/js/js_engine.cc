@@ -5323,7 +5323,27 @@ constexpr const char* kWebApiPrelude = R"JS(
   for (const m of ['offsetTop', 'offsetLeft', 'clientTop', 'clientLeft', 'scrollTop', 'scrollLeft']) {
     Object.defineProperty(Element.prototype, m, { value: 0, writable: true, configurable: true });
   }
-  Object.defineProperty(HTMLElement.prototype, 'offsetParent', { value: null, writable: true, configurable: true });
+  // Libraries use the offset parent to convert viewport coordinates into
+  // coordinates relative to a positioned container.
+  Object.defineProperty(HTMLElement.prototype, 'offsetParent', {
+    configurable: true,
+    get() {
+      if (this.localName === 'body' || this.localName === 'html' || !this.isConnected) return null;
+      const style = G.getComputedStyle(this);
+      if (style.display === 'none' || style.position === 'fixed') return null;
+      const allowTable = style.position === 'static';
+      for (let p = this.parentElement; p; p = p.parentElement) {
+        const ps = G.getComputedStyle(p);
+        if (ps.display === 'none') return null;
+        if (ps.display === 'contents') continue;
+        if (p.localName === 'body' || (ps.position && ps.position !== 'static') ||
+            (ps.transform && ps.transform !== 'none') ||
+            (allowTable && (p.localName === 'td' || p.localName === 'th' || p.localName === 'table')))
+          return p;
+      }
+      return null;
+    }
+  });
 
   // Canvas2D & OffscreenCanvas lazy-loaded on first access via kLazyCanvas2D
   HTMLElement.prototype.transferControlToOffscreen = function() {

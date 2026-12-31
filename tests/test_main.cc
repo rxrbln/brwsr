@@ -832,6 +832,18 @@ void test_shadow_dom_esm_and_standards() {
 }
 
 void test_spa_js_and_layout_standards() {
+    {
+        brwsr::Browser b(640, 480, true);
+        b.load_html("<div id='panel' style='position:relative'><div><span id='item' "
+                    "style='position:absolute;left:5px;top:10px'>x</span></div></div>",
+                    brwsr::Url::parse("https://example.test/geometry"));
+        b.update();
+        if (b.js_engine().available()) {
+            std::string value;
+            CHECK(b.js_engine().eval("document.getElementById('item').offsetParent.id", &value)
+                  && value == "panel");
+        }
+    }
     // 1. CSS 2.1 §10.1 absolute containing blocks + flex percentage max-width + <video> 300x150 default box
     auto doc = brwsr::parse_html(
         "<html><body style='margin:0'>"
@@ -1420,6 +1432,12 @@ void test_observers_webfonts_and_iframes() {
         CHECK(b.js_engine().eval("document.getElementById('box').style.width = '200px'; ''"));
         b.update();
         CHECK(b.js_engine().eval("window.__ro.join('|')", &s) && s.find("200x60") != std::string::npos);
+        // A new box needs geometry immediately, even during the layout throttle.
+        CHECK(b.js_engine().eval(
+            "(() => { const box = document.getElementById('box');"
+            "box.style.height = '61px'; box.getBoundingClientRect();"
+            "box.innerHTML = '<div style=\"position:absolute;width:125px;height:20px\"></div>';"
+            "return box.firstChild.getBoundingClientRect().width; })()", &s) && s == "125");
         // Real getBoundingClientRect()
         CHECK(b.js_engine().eval("Math.round(document.getElementById('box').getBoundingClientRect().width)", &s) && s == "200");
     }

@@ -5214,7 +5214,7 @@ const Stylesheet& default_ua_stylesheet() {
         hr { height: 1px; background-color: #cbd5e1; margin: 16px 0; }
         table { display: table; border-collapse: collapse; margin: 10px 0; }
         tr { display: table-row; }
-        td, th { display: table-cell; padding: 6px 10px; vertical-align: middle; }
+        td, th { display: table-cell; padding: 1px; vertical-align: middle; }
         th { font-weight: 700; }
         img, svg, video, canvas, iframe { display: inline-block; }
         iframe { border: 1px solid #cbd5e1; }

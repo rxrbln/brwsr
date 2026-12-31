@@ -1145,7 +1145,7 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
             if (auto sit = _styles.find(n); sit != _styles.end() && sit->second.display == Display::None) {
                 known_hidden = true;
             }
-            const bool missing_visible = connected && !known_hidden && !existing && !_layout;
+            const bool missing_visible = connected && !known_hidden && !existing;
             const int64_t now_ms = mono_ms();
             const int64_t min_interval = (!_initial_load_done && _styles.size() > 1000)
                 ? std::clamp<int64_t>(_last_layout_flush_dur_ms * 4, 80, 1500)
