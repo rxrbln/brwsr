@@ -11,9 +11,11 @@ namespace brwsr {
 // Distance in pixels over which a blur of `sigma` spreads colour.
 int blur_margin(float sigma);
 
-// Blurs `channels` interleaved 8-bit channels in place. Pixels outside count as zero, or as the
+// Blurs `channels` interleaved channels in place. Pixels outside count as zero, or as the
 // nearest edge pixel with `extend_edges`. RGBA has to be premultiplied.
 void gaussian_blur(uint8_t* px, int w, int h, int channels, float sigma_x, float sigma_y,
+                   bool extend_edges = false);
+void gaussian_blur(float* px, int w, int h, int channels, float sigma_x, float sigma_y,
                    bool extend_edges = false);
 
 } // namespace brwsr

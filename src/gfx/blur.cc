@@ -60,23 +60,28 @@ void box_pass(const float* a, float* b, int total, const Box& box) {
     }
 }
 
+uint8_t to_sample(float v, uint8_t*) { return static_cast<uint8_t>(std::clamp(v + 0.5f, 0.0f, 255.0f)); }
+float to_sample(float v, float*) { return v; }
+
 // Blur of a line that is short compared to sigma: every sample gets nearly the same weight, and the
 // extended edges count by the share of the Gaussian beyond them. Needs no padding for any sigma.
-void wide_blur_line(uint8_t* p, size_t step, int n, float sigma, bool extend_edges) {
+template <class T> void wide_blur_line(T* p, size_t step, int n, float sigma, bool extend_edges) {
     double sum = 0.0;
-    for (int i = 0; i < n; ++i) sum += p[static_cast<size_t>(i) * step];
+    for (int i = 0; i < n; ++i) sum += static_cast<double>(p[static_cast<size_t>(i) * step]);
     const float inner = static_cast<float>(sum / static_cast<double>(n));
-    const float first = extend_edges ? p[0] : 0.0f;
-    const float last = extend_edges ? p[static_cast<size_t>(n - 1) * step] : 0.0f;
+    const float first = extend_edges ? static_cast<float>(p[0]) : 0.0f;
+    const float last = extend_edges ? static_cast<float>(p[static_cast<size_t>(n - 1) * step]) : 0.0f;
     const float inv = 0.70710678f / sigma;
     for (int i = 0; i < n; ++i) {
         const float x = static_cast<float>(i) + 0.5f;
         const float before = 0.5f - 0.5f * erf_approx(x * inv);
         const float after = 0.5f - 0.5f * erf_approx((static_cast<float>(n) - x) * inv);
         const float v = first * before + last * after + inner * (1.0f - before - after);
-        p[static_cast<size_t>(i) * step] = static_cast<uint8_t>(std::clamp(v + 0.5f, 0.0f, 255.0f));
+        p[static_cast<size_t>(i) * step] = to_sample(v, p);
     }
 }
+
+template <class T> void blur_axes(T* px, int w, int h, int channels, float sigma_x, float sigma_y, bool extend_edges);
 
 } // namespace
 
@@ -85,6 +90,16 @@ int blur_margin(float sigma) {
 }
 
 void gaussian_blur(uint8_t* px, int w, int h, int channels, float sigma_x, float sigma_y, bool extend_edges) {
+    blur_axes(px, w, h, channels, sigma_x, sigma_y, extend_edges);
+}
+
+void gaussian_blur(float* px, int w, int h, int channels, float sigma_x, float sigma_y, bool extend_edges) {
+    blur_axes(px, w, h, channels, sigma_x, sigma_y, extend_edges);
+}
+
+namespace {
+
+template <class T> void blur_axes(T* px, int w, int h, int channels, float sigma_x, float sigma_y, bool extend_edges) {
     if (!px || w <= 0 || h <= 0 || channels <= 0) return;
     for (int axis = 0; axis < 2; ++axis) {
         const float sigma = axis == 0 ? sigma_x : sigma_y;
@@ -127,13 +142,13 @@ void gaussian_blur(uint8_t* px, int w, int h, int channels, float sigma_x, float
             std::fill(a.begin(), a.end(), 0.0f);
             uint8_t any = 0;
             for (int k = 0; k < cnt; ++k) {
-                const uint8_t* p = px + line_start(l0 + static_cast<size_t>(k));
+                const T* p = px + line_start(l0 + static_cast<size_t>(k));
                 float* o = a.data() + static_cast<size_t>(pad) * kBatch + k;
-                const float first = p[0], last = p[static_cast<size_t>(n - 1) * step];
+                const float first = static_cast<float>(p[0]), last = static_cast<float>(p[static_cast<size_t>(n - 1) * step]);
                 for (int i = 0; i < n; ++i) {
-                    const uint8_t v = p[static_cast<size_t>(i) * step];
-                    any |= v;
-                    o[static_cast<size_t>(i / cell) * kBatch] += v;
+                    const T v = p[static_cast<size_t>(i) * step];
+                    any |= v != T{};
+                    o[static_cast<size_t>(i / cell) * kBatch] += static_cast<float>(v);
                 }
                 if (cell > 1) {
                     if (extend_edges) o[static_cast<size_t>(cells - 1) * kBatch] += last * static_cast<float>(cells * cell - n);
@@ -166,7 +181,7 @@ void gaussian_blur(uint8_t* px, int w, int h, int channels, float sigma_x, float
                 }
             }
             for (int k = 0; k < cnt; ++k) {
-                uint8_t* p = px + line_start(l0 + static_cast<size_t>(k));
+                T* p = px + line_start(l0 + static_cast<size_t>(k));
                 const float* s = a.data() + static_cast<size_t>(pad) * kBatch + k;
                 if (cell > 1) {
                     for (int i = 0; i < n; ++i) {
@@ -174,16 +189,18 @@ void gaussian_blur(uint8_t* px, int w, int h, int channels, float sigma_x, float
                         const int c = static_cast<int>(std::floor(at));
                         const float lo = s[static_cast<ptrdiff_t>(c) * kBatch], hi = s[static_cast<ptrdiff_t>(c + 1) * kBatch];
                         p[static_cast<size_t>(i) * step] =
-                            static_cast<uint8_t>(std::clamp(lo + (hi - lo) * (at - static_cast<float>(c)) + 0.5f, 0.0f, 255.0f));
+                            to_sample(lo + (hi - lo) * (at - static_cast<float>(c)), p);
                     }
                     continue;
                 }
                 for (int i = 0; i < n; ++i)
                     p[static_cast<size_t>(i) * step] =
-                        static_cast<uint8_t>(std::clamp(s[static_cast<size_t>(i) * kBatch] + 0.5f, 0.0f, 255.0f));
+                        to_sample(s[static_cast<size_t>(i) * kBatch], p);
             }
         }
     }
 }
+
+} // namespace
 
 } // namespace brwsr

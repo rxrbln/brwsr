@@ -11,6 +11,7 @@
 #include "gfx/image_sampler.h"
 #include "gfx/path_raster.h"
 #include "gfx/pixel_ops.h"
+#include "gfx/svg_filter.h"
 #include "html/parser.h"
 
 #include <algorithm>
@@ -135,11 +136,11 @@ struct SvgStyle {
 struct SvgEffects {
     bool  display_none = false;
     float opacity = 1.0f;
-    std::string clip_path, mask; // IDs
+    std::string clip_path, mask, filter; // IDs
 };
 
 // Effects that a call of render_svg_rec leaves to its caller, from the outermost to the innermost.
-enum : uint8_t { kClipDone = 1, kMaskDone = 2, kOpacityDone = 4, kAllDone = 7 };
+enum : uint8_t { kClipDone = 1, kMaskDone = 2, kOpacityDone = 4, kFilterDone = 8, kAllDone = 15 };
 
 struct SvgContext {
     static constexpr int kMaxSvgElements = 20000;
@@ -153,7 +154,7 @@ struct SvgContext {
     int bbox_visits = 0;
     int index_visits = 0;
     std::vector<Stylesheet> sheets;
-    bool spreads = false;             // a marker may draw outside the shapes
+    bool spreads = false;             // a filter or marker may draw outside the shapes
     std::vector<const Node*> active;  // masks, patterns and markers being drawn
     int layers = 0;                   // nested offscreen buffers
     int64_t layer_px = 0;             // cost of all offscreen buffers so far, in pixels
@@ -167,7 +168,7 @@ struct SvgContext {
             if (!id.empty() && id_map.find(id) == id_map.end()) {
                 id_map.emplace(std::string(id), n);
             }
-            if (n->tag == "marker") spreads = true;
+            if (n->tag == "filter" || n->tag == "marker" || n->has_attr("filter")) spreads = true;
             if (collect_styles && n->tag == "style") {
                 std::string css = n->text_content();
                 if (!css.empty()) sheets.push_back(parse_css(css));
@@ -846,6 +847,8 @@ void apply_svg_style(const Node* node, SvgStyle& st, SvgContext& ctx, SvgEffects
             fx.clip_path = extract_url_or_ref_id(v);
         } else if (ascii_ieq(k, "mask")) {
             fx.mask = extract_url_or_ref_id(v);
+        } else if (ascii_ieq(k, "filter")) {
+            fx.filter = extract_url_or_ref_id(v);
         } else if (ascii_istarts_with(k, "marker") && !ascii_ieq(v, "inherit")) {
             const Node* mk = ctx.find_by_id(extract_url_or_ref_id(v));
             if (mk && mk->tag != "marker") mk = nullptr;
@@ -1153,6 +1156,25 @@ void render_masked(const Node* n, const Mat2D& xf, const SvgStyle& st, SvgContex
     composite_layer_rect(rgba, w, h, b.x0, b.y0, layer.data(), bw, bh, 1.0f, mask.data());
 }
 
+void render_filtered(const Node* n, const Mat2D& xf, const SvgStyle& st, SvgContext& ctx, uint8_t* rgba, int w, int h,
+                     int use_depth, bool is_ref_root, const Node& filter, const Mat2D& m, Color current_color) {
+    const Rect box = object_bbox(n, m, ctx);
+    SvgFilterFrame frame{m, box.x, box.y, box.w, box.h, ctx.vb_w, ctx.vb_h, current_color};
+    // What lies a little outside the picture can still be blurred or moved into it.
+    const int gx = w / 4 + 1, gy = h / 4 + 1;
+    const PixelRect b = svg_filter_area(filter, frame).intersect({-gx, -gy, w + gx, h + gy});
+    if (b.empty()) return;
+    const int bw = b.x1 - b.x0, bh = b.y1 - b.y0;
+    const LayerScope scope(ctx, bw, bh, 2 + 4 * static_cast<int>(std::min<size_t>(filter.children.size(), 1000)));
+    if (!scope.ok) return;
+    const Mat2D shift{1.0f, 0.0f, 0.0f, 1.0f, -static_cast<float>(b.x0), -static_cast<float>(b.y0)};
+    frame.to_px = shift.mul(m);
+    std::vector<uint8_t> layer(static_cast<size_t>(bw) * static_cast<size_t>(bh) * 4u);
+    render_svg_rec(n, shift.mul(xf), st, ctx, layer.data(), bw, bh, use_depth, is_ref_root, kAllDone);
+    apply_svg_filter(filter, frame, layer.data(), bw, bh);
+    composite_layer_rect(rgba, w, h, b.x0, b.y0, layer.data(), bw, bh, 1.0f);
+}
+
 // Renders one tile of pattern `node` for a shape with bounding box `box`; `m` maps user space to pixels.
 bool resolve_pattern(const Node* node, const Mat2D& m, const Rect& box, SvgContext& ctx, Color current_color,
                      int use_depth, PatternTile& out) {
@@ -1370,12 +1392,14 @@ void render_svg_rec(const Node* n, const Mat2D& xf, SvgStyle st, SvgContext& ctx
             return;
         }
     }
+    const Node* filter = (done & kFilterDone) || fx.filter.empty() ? nullptr : ctx.find_by_id(fx.filter);
+    if (filter && filter->tag != "filter") filter = nullptr;
 
     // SVG group / container opacity: clip offscreen buffer tightly to container bounding box
     const bool is_container = (n->tag == "g" || n->tag == "svg" || n->tag == "use" ||
                                n->tag == "symbol" || n->tag == "a" || !n->children.empty());
     if (!(done & kOpacityDone) && fx.opacity < 0.999f) {
-        if (is_container) {
+        if (is_container || filter) {
             int bx0 = 0, by0 = 0, bw = w, bh = h;
             compute_clipped_layer_box(n, xf, ctx, w, h, st.stroke_w, is_ref_root, bx0, by0, bw, bh);
             if (bw <= 0 || bh <= 0) return;
@@ -1391,6 +1415,10 @@ void render_svg_rec(const Node* n, const Mat2D& xf, SvgStyle st, SvgContext& ctx
             return;
         }
         st.opacity *= fx.opacity;
+    }
+    if (filter) {
+        render_filtered(n, xf, orig_st, ctx, rgba, w, h, use_depth, is_ref_root, *filter, m, st.current_color);
+        return;
     }
 
     auto attr_f = [&](std::string_view k, float def = 0.0f) {

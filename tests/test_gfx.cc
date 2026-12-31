@@ -647,6 +647,29 @@ void test_svg_marker() {
     CHECK(p.is(185, 47, 0, 255, 0) && p.is(205, 47, 255, 255, 255)); // points away from the line
 }
 
+void test_svg_filter() {
+    Page p = svg_page("<defs><filter id=b x=-1 y=-1 width=3 height=3><feGaussianBlur stdDeviation=5 /></filter>"
+                      "<filter id=s x=-1 y=-1 width=3 height=3><feOffset in=SourceAlpha dx=20 dy=10 result=o /><feFlood flood-color=lime />"
+                      "<feComposite in2=o operator=in /><feMerge><feMergeNode /><feMergeNode in=SourceGraphic /></feMerge></filter>"
+                      "<filter id=m color-interpolation-filters=sRGB><feColorMatrix values=\"0 1 0 0 0  1 0 0 0 0  0 0 1 0 0  0 0 0 1 0\"/></filter>"
+                      "<filter id=x><feFlood flood-color=red /><feTurbulence /></filter></defs>"
+                      "<rect x=30 y=30 width=40 height=40 fill=black filter=\"url(#b)\"/>"
+                      "<rect x=110 y=30 width=30 height=30 fill=blue filter=\"url(#s)\"/>"
+                      "<rect x=200 y=20 width=30 height=30 fill=red filter=\"url(#m)\"/>"
+                      "<rect x=250 y=20 width=30 height=30 fill=blue filter=\"url(#x)\"/>");
+    for (int x : {20, 25, 30, 35, 40}) {
+        const double cover = 0.5 * std::erfc((30.0 - (x + 0.5)) / (5.0 * std::sqrt(2.0))) - 0.5 * std::erfc((70.0 - (x + 0.5)) / (5.0 * std::sqrt(2.0)));
+        CHECK(std::abs(p.at(x, 50)[0] - 255.0 * (1.0 - cover)) <= 5.0);
+    }
+    CHECK(p.is(115, 35, 0, 0, 255) && p.is(150, 60, 0, 255, 0) && p.is(150, 32, 255, 255, 255));
+    CHECK(p.is(215, 35, 0, 255, 0));
+    CHECK(p.is(265, 35, 0, 0, 255)); // a filter with an unknown primitive is left out completely
+    // Opacity applies to the filtered result.
+    Page o = svg_page("<filter id=s x=-1 y=-1 width=3 height=3><feDropShadow dx=10 dy=0 stdDeviation=0 flood-color=red /></filter>"
+                      "<rect x=30 y=30 width=40 height=40 fill=blue opacity=0.5 filter=\"url(#s)\"/>");
+    CHECK(o.is(50, 50, 127, 127, 255, 2) && o.is(75, 50, 255, 127, 127, 2));
+}
+
 void test_canvas_size() {
     Page p(R"HTML(<canvas id=w width=2560 height=20 style="display:block"></canvas>
         <canvas id=h width=10 height=5000 style="display:block"></canvas><script>
@@ -1665,6 +1688,7 @@ void run_gfx_tests() {
     test_svg_mask();
     test_svg_pattern();
     test_svg_marker();
+    test_svg_filter();
     test_canvas_size();
     {
         Browser probe(64, 64, true);
