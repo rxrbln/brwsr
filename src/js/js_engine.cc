@@ -32,6 +32,7 @@
 #ifndef BRWSR_KRNL
 #include <mutex>
 #endif
+#include <sys/random.h>
 #include <sys/stat.h>
 
 #ifdef BRWSR_HAS_RIVR_JS
@@ -612,6 +613,9 @@ static void sandbox_js_runtime(JSRuntime* rt) {
     rt->protoEpoch += ++serial << 32;
     const u32 match = rt->transitionShape(rt->transitionShape(rt->transitionShape(0, rt->internProp("index")), rt->internProp("input")), rt->internProp("groups"));
     rt->shapes[match].nonNumMask |= 6;
+    // rivr starts Math.random() with the same number in every process
+    u64 seed = 0;
+    if (::getrandom(&seed, sizeof seed, 0) == static_cast<ssize_t>(sizeof seed) && seed) rt->randomState = seed;
 }
 
 static bool is_inherits_origin_url(std::string_view s) {

@@ -9740,6 +9740,7 @@ void run_frame_tests();
 void run_editing_forms_tests();
 extern int g_net_pass, g_net_fail;
 void run_jsrt_tests();
+int print_random_numbers();
 void run_css_tests();
 
 void test_phase2_js_hooks_streams_webgl2_apis() {
@@ -10436,7 +10437,8 @@ static void test_web_audio_dsp_and_mse_streaming() {
     }
 }
 
-int main() {
+int main(int argc, char** argv) {
+    if (argc > 1 && std::string_view(argv[1]) == "--random") return print_random_numbers();
     run_jsrt_tests();
     run_life_tests();
     run_net_tests();

@@ -10,7 +10,9 @@
 
 #include <netinet/in.h>
 #include <poll.h>
+#include <spawn.h>
 #include <sys/socket.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -29,6 +31,7 @@
 
 void record_test_result(bool ok, const char* file, int line, const char* expr);
 void run_jsrt_tests();
+int print_random_numbers();
 
 void run_fetch_queue_tests();
 
@@ -1096,9 +1099,44 @@ void test_fetch_over_http() {
     stop = true;
 }
 
+// What a new process prints for --random
+std::string random_numbers_of_new_process() {
+    int fds[2];
+    if (pipe(fds) != 0) return "";
+    posix_spawn_file_actions_t actions;
+    posix_spawn_file_actions_init(&actions);
+    posix_spawn_file_actions_adddup2(&actions, fds[1], STDOUT_FILENO);
+    posix_spawn_file_actions_addclose(&actions, fds[0]);
+    char exe[] = "/proc/self/exe", arg[] = "--random";
+    char* argv[] = {exe, arg, nullptr};
+    pid_t pid = 0;
+    const int rc = posix_spawn(&pid, exe, &actions, nullptr, argv, environ);
+    posix_spawn_file_actions_destroy(&actions);
+    close(fds[1]);
+    std::string out;
+    char buf[256];
+    for (ssize_t n; rc == 0 && (n = read(fds[0], buf, sizeof buf)) > 0;) out.append(buf, static_cast<size_t>(n));
+    close(fds[0]);
+    int status = -1;
+    if (rc != 0 || waitpid(pid, &status, 0) != pid || status != 0) return "";
+    return out;
+}
+
+void test_random_differs_between_starts() {
+    const std::string first = random_numbers_of_new_process(), second = random_numbers_of_new_process();
+    CHECK(first.starts_with("0.") && second.starts_with("0."));
+    CHECK(first != second);
+}
+
 } // namespace
 
+int print_random_numbers() {
+    Page page("<p>x</p>");
+    return std::puts(page.eval("[Math.random(), Math.random()].map(n => n.toFixed(15)).join()").c_str()) < 0;
+}
+
 void run_jsrt_tests() {
+    test_random_differs_between_starts();
     if (!brwsr::JsEngine().available()) return;
     test_event_dispatch();
     test_dom_writes();
