@@ -68,6 +68,7 @@ struct GpuTextureQuadParams {
     uint32_t        tex_id = 0;
     Rect            dst_rect{};
     float           u0 = 0.0f, v0 = 0.0f, u1 = 1.0f, v1 = 1.0f;
+    float           uv_min[2] = {0.0f, 0.0f}, uv_max[2] = {1.0f, 1.0f}; // samples stay inside
     bool            flip_y = false;        // true for bottom-left origin GL FBO textures (WebGL)
     bool            premultiplied = false; // true if texture RGB is premultiplied by alpha
     float           opacity = 1.0f;
@@ -92,7 +93,7 @@ struct GpuTextureQuadParams {
     }
 };
 
-// Self-contained OpenGL 3.3+ (with optional OpenGL 4.3 compute) 2D GPU acceleration backend.
+// Self-contained OpenGL 3.3+ 2D GPU acceleration backend.
 // Works identically on krnl native libGL and Linux OpenGL, and degrades cleanly
 // (available() == false) when no shader-capable GL context is active.
 class GlGpuAccel {
@@ -107,7 +108,6 @@ public:
     bool init();
     void shutdown();
     bool available() const;
-    bool has_compute() const;
     int  glsl_version() const;
     const char* last_error() const;
     bool has_mipmaps() const;
@@ -167,19 +167,8 @@ public:
                                float u1 = 1.0f, float v1 = 1.0f,
                                CornerRadii radii = {}, bool flip_y = false);
 
-    // Runs a separable H+V Gaussian blur (GL 4.3 compute shader when available, else FBO ping-pong)
-    // on src_tex and returns an internal blurred GL_TEXTURE_2D handle (valid until next blur call
-    // or shutdown). If out_u_max / out_v_max are non-null, returns the valid UV subrect [0..u_max,
-    // 0..v_max] inside the pooled texture; if null, ensures [0..1, 0..1] covers the exact blurred
-    // result with zero padding. Returns 0 on failure.
-    uint32_t blur_texture_fbo(uint32_t src_tex, int width, int height,
-                              float sigma_px, bool half_res = true,
-                              float* out_u_max = nullptr, float* out_v_max = nullptr);
-
-    // Captures the current framebuffer region under r, runs separable Gaussian blur on GPU,
-    // and composites the blurred backdrop back with optional rounded-rect SDF mask & CSS filter.
-    bool draw_backdrop_blur(Rect r, float blur_radius_px, CornerRadii radii = {},
-                            float opacity = 1.0f, const CssFilterParams* extra_filter = nullptr);
+    // Blurs what is in the framebuffer under `r`, given in window pixels, as far as `clip` shows it.
+    bool draw_backdrop_blur(Rect r, const Rect& clip, float sigma, CornerRadii radii, float opacity);
 
     // 6. Zero-Readback GPU WebGL / Canvas / External Texture Layer Compositor
     bool draw_gpu_texture_quad(const GpuTextureQuadParams& params);

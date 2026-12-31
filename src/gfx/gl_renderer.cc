@@ -1363,6 +1363,62 @@ struct GlRenderer::Impl {
         }
     }
 
+    static CornerRadii scaled(const CornerRadii& r, float s) { return {r.tl * s, r.tr * s, r.br * s, r.bl * s}; }
+
+    // Maps command coordinates to the window. With a uniform scale, shapes are drawn in window pixels and
+    // snapped to them like in the software renderer; other transforms are left to GL.
+    struct View {
+        const float* base = nullptr;
+        float shift_y = 0.0f;
+        std::vector<std::array<float, 6>> groups;
+        float m[6] = {1.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f}; // after adding shift_y
+        bool  direct = true;
+        float scale = 1.0f;   // of direct drawing, else 1
+        float stretch = 1.0f; // largest scale of what is left to GL
+
+        View(const float* base_xform, float shift) : base(base_xform), shift_y(shift) { update(); }
+
+        void push(const float t[6]) {
+            std::array<float, 6> next;
+            if (groups.empty()) std::copy(t, t + 6, next.begin());
+            else ComputedStyle::mul_affine(groups.back().data(), t, next.data());
+            groups.push_back(next);
+            update();
+        }
+        void pop() {
+            if (!groups.empty()) groups.pop_back();
+            update();
+        }
+        void update() {
+            float g[6] = {1.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f};
+            if (!groups.empty()) {
+                std::copy(groups.back().begin(), groups.back().end(), g);
+                g[4] -= g[2] * shift_y;
+                g[5] += shift_y - g[3] * shift_y;
+            }
+            if (base) ComputedStyle::mul_affine(base, g, m);
+            else std::copy(g, g + 6, m);
+            direct = m[0] > 0.0f && std::fabs(m[1]) < 1e-6f && std::fabs(m[2]) < 1e-6f && std::fabs(m[0] - m[3]) < 1e-6f * m[0];
+            const float s = std::max(std::hypot(m[0], m[1]), std::hypot(m[2], m[3]));
+            scale = direct ? m[0] : 1.0f;
+            stretch = direct ? 1.0f : s;
+        }
+        Rect map(const Rect& r) const {
+            if (!direct) return {r.x, r.y + shift_y, r.w, r.h};
+            return {r.x * scale + m[4], (r.y + shift_y) * scale + m[5], r.w * scale, r.h * scale};
+        }
+        Rect snap(const Rect& r) const { return direct ? snap_rect(r) : r; }
+        float width(float w) const { return direct ? snap_width(w * scale) : w; }
+        // Window bounds of a mapped rect.
+        Rect bounds(const Rect& r) const { return direct ? r : rect_transform(m, r); }
+        // Glyph pixels per mapped unit. Sizes the font engine does not have are drawn from the nearest one.
+        float glyph_scale(float font_size) const {
+            const float want = font_size * scale * stretch;
+            if (direct && (groups.empty() || (want >= 6.0f && want <= 128.0f))) return 1.0f;
+            return want > 0.0f ? std::clamp(want, 6.0f, 128.0f) / (font_size * scale) : 1.0f;
+        }
+    };
+
     void render_cmds(const std::vector<DrawCmd>& cmds, FontEngine& fonts,
                      float shift_y, Rect initial_clip, int vw, int vh,
                      const float* base_xform = nullptr) {
@@ -1370,22 +1426,17 @@ struct GlRenderer::Impl {
         const bool use_gpu = gpu_accel.available();
 
         // Pre-populate glyph atlas ONLY for visible Text commands intersecting initial_clip +- 48px
-        const float pre_y0 = initial_clip.y - 48.0f;
-        const float pre_y1 = initial_clip.y + initial_clip.h + 48.0f;
-        int pre_xform = 0;
+        View pre(base_xform, shift_y);
         for (const auto& cmd : cmds) {
-            if (cmd.op == DrawOp::PushTransform) { ++pre_xform; continue; }
-            if (cmd.op == DrawOp::PopTransform) { if (pre_xform > 0) --pre_xform; continue; }
+            if (cmd.op == DrawOp::PushTransform) { pre.push(cmd.transform); continue; }
+            if (cmd.op == DrawOp::PopTransform) { pre.pop(); continue; }
             if (cmd.op != DrawOp::Text) continue;
-            if (pre_xform == 0 && !base_xform) {
-                float cy0 = cmd.rect.y + shift_y;
-                float cy1 = cy0 + cmd.rect.h;
-                if (cy1 < pre_y0 || cy0 > pre_y1) continue;
-            }
+            const Rect r = pre.bounds(pre.map(cmd.rect));
+            if (r.y + r.h < initial_clip.y - 48.0f || r.y > initial_clip.y + initial_clip.h + 48.0f) continue;
+            const float size = std::max(1.0f, cmd.font_size * pre.scale * pre.glyph_scale(cmd.font_size));
             utf8::decode(cmd.text.data(), cmd.text.size(), [&](uint32_t cp) {
                 if (cp == utf8::kInvalid) cp = utf8::kReplacement;
-                get_glyph(fonts, cp, cmd.font_family, cmd.font_size, cmd.font_weight, cmd.font_italic,
-                          cmd.font_families.get());
+                get_glyph(fonts, cp, cmd.font_family, size, cmd.font_weight, cmd.font_italic, cmd.font_families.get());
             });
         }
         flush_atlas();
@@ -1394,99 +1445,104 @@ struct GlRenderer::Impl {
             Rect rect;
             CornerRadii radii{};
             std::shared_ptr<const ClipGeo> geo;
-            float shift_y = 0.0f;
         };
         std::vector<Rect> clips;
         std::vector<bool> clip_is_rounded;
         std::vector<StencilShape> rclip_shapes;
-        std::vector<std::array<float, 6>> doc_xforms;
         int stencil_depth = 0;
         clips.push_back(initial_clip);
         clip_is_rounded.push_back(false);
 
-        bool has_eff_xform = false;
-        float eff_xform[6] = {1.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f};
-
+        View view(base_xform, shift_y);
         auto sync_xform = [&]() {
-            if (doc_xforms.empty() && !base_xform) {
-                has_eff_xform = false;
-                eff_xform[0] = 1.0f; eff_xform[1] = 0.0f;
-                eff_xform[2] = 0.0f; eff_xform[3] = 1.0f;
-                eff_xform[4] = 0.0f; eff_xform[5] = 0.0f;
-                if (use_gpu) gpu_accel.clear_transform();
-                else batch.clear_transform();
-                return;
-            }
-            has_eff_xform = true;
-            if (doc_xforms.empty()) {
-                for (int k = 0; k < 6; ++k) eff_xform[k] = base_xform[k];
+            if (use_gpu) {
+                if (view.direct) gpu_accel.clear_transform();
+                else gpu_accel.set_transform_2d(view.m);
             } else {
-                const auto& m = doc_xforms.back();
-                float m_gl[6] = {
-                    m[0], m[1], m[2], m[3],
-                    m[4] - m[2] * shift_y,
-                    m[5] + shift_y - m[3] * shift_y
-                };
-                if (base_xform) ComputedStyle::mul_affine(base_xform, m_gl, eff_xform);
-                else for (int k = 0; k < 6; ++k) eff_xform[k] = m_gl[k];
+                if (view.direct) batch.clear_transform();
+                else batch.set_transform(view.m);
             }
-            if (use_gpu) gpu_accel.set_transform_2d(eff_xform);
-            else batch.set_transform(eff_xform);
         };
 
         sync_xform();
         apply_scissor(clips.back(), vw, vh);
 
-        auto map_eff_pt = [&](float& x, float& y) {
-            if (!has_eff_xform) return;
-            float nx = eff_xform[0] * x + eff_xform[2] * y + eff_xform[4];
-            float ny = eff_xform[1] * x + eff_xform[3] * y + eff_xform[5];
-            x = nx; y = ny;
+        auto visible = [&](const Rect& r, const Rect& clip, float pad = 0.0f) -> bool {
+            const Rect bb = view.bounds({r.x - pad, r.y - pad, r.w + pad * 2.0f, r.h + pad * 2.0f});
+            return !clip.empty() && bb.y + bb.h > clip.y && bb.y < clip.y + clip.h &&
+                   bb.x + bb.w > clip.x && bb.x < clip.x + clip.w;
+        };
+        auto fill = [&](const Rect& r, Color c, const CornerRadii& cr, float opacity) {
+            if (r.empty() || c.transparent()) return;
+            if (!use_gpu) batch.push_rounded_rect(r, cr, c.r, c.g, c.b, clamp_u8(static_cast<float>(c.a) * opacity));
+            else if (cr.max_radius() >= 0.5f) gpu_accel.draw_sdf_rect(r, c, cr, opacity);
+            else gpu_accel.draw_solid_quad(r, c, opacity);
         };
 
-        auto transform_aabb = [&](const Rect& r) -> Rect {
-            if (!has_eff_xform) return r;
-            float xs[2] = {r.x, r.x + r.w};
-            float ys[2] = {r.y, r.y + r.h};
-            float min_x = 0, min_y = 0, max_x = 0, max_y = 0;
-            bool first = true;
-            for (int ix = 0; ix < 2; ++ix) {
-                for (int iy = 0; iy < 2; ++iy) {
-                    float px = xs[ix], py = ys[iy];
-                    map_eff_pt(px, py);
-                    if (first) { min_x = max_x = px; min_y = max_y = py; first = false; }
-                    else {
-                        min_x = std::min(min_x, px); min_y = std::min(min_y, py);
-                        max_x = std::max(max_x, px); max_y = std::max(max_y, py);
-                    }
-                }
-            }
-            return {min_x, min_y, std::max(0.0f, max_x - min_x), std::max(0.0f, max_y - min_y)};
-        };
-
-        auto rect_visible_y = [&](const Rect& r, const Rect& clip, float pad = 0.0f) -> bool {
-            Rect bb = transform_aabb({r.x - pad, r.y - pad, r.w + pad * 2.0f, r.h + pad * 2.0f});
-            return !(bb.y + bb.h <= clip.y || bb.y >= clip.y + clip.h);
-        };
-
-        auto draw_stencil_mask = [&](const Rect& sr, CornerRadii radii, const std::shared_ptr<const ClipGeo>& geo, float sy) {
+        auto draw_stencil_mask = [&](const StencilShape& shape) {
+            const ClipGeo* geo = shape.geo.get();
             const std::vector<std::pair<float, float>>* pre_tris =
                 (geo && geo->shape == ClipShape::Polygon && geo->poly.size() >= 3)
                     ? &get_polygon_tris(*geo)
                     : nullptr;
             if (use_gpu) {
+                if (geo) gpu_accel.set_transform_2d(view.m); // its points are not mapped
                 tri_scratch.clear();
-                if (geo) emit_clip_geo_tris(tri_scratch, *geo, sy, pre_tris);
-                else emit_rounded_rect_tris(tri_scratch, sr, radii);
+                if (geo) emit_clip_geo_tris(tri_scratch, *geo, shift_y, pre_tris);
+                else emit_rounded_rect_tris(tri_scratch, shape.rect, shape.radii);
                 if (tri_scratch.size() >= 6) {
                     gpu_accel.draw_solid_triangles(tri_scratch.data(), tri_scratch.size() / 2, Color::white(), 1.0f);
                 }
                 gpu_accel.flush();
             } else {
-                if (geo) batch.push_clip_geo(*geo, sy, pre_tris);
-                else batch.push_rounded_rect(sr, radii, 255, 255, 255, 255);
+                if (geo) batch.set_transform(view.m);
+                if (geo) batch.push_clip_geo(*geo, shift_y, pre_tris);
+                else batch.push_rounded_rect(shape.rect, shape.radii, 255, 255, 255, 255);
                 batch.flush();
             }
+            if (geo) sync_xform();
+        };
+        auto push_stencil = [&](StencilShape shape) {
+            if (use_gpu) gpu_accel.flush();
+            else batch.flush();
+            if (stencil_depth == 0) {
+                glEnable(GL_STENCIL_TEST);
+                glStencilMask(0xFF);
+                glClearStencil(0);
+                glClear(GL_STENCIL_BUFFER_BIT);
+            }
+            glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
+            glStencilMask(0xFF);
+            glStencilFunc(GL_EQUAL, stencil_depth, 0xFF);
+            glStencilOp(GL_KEEP, GL_KEEP, GL_INCR);
+            draw_stencil_mask(shape);
+            ++stencil_depth;
+            glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+            glStencilMask(0x00);
+            glStencilFunc(GL_EQUAL, stencil_depth, 0xFF);
+            glStencilOp(GL_KEEP, GL_KEEP, GL_KEEP);
+            rclip_shapes.push_back(std::move(shape));
+        };
+        auto pop_stencil = [&]() {
+            if (use_gpu) gpu_accel.flush();
+            else batch.flush();
+            const StencilShape shape = std::move(rclip_shapes.back());
+            rclip_shapes.pop_back();
+            --stencil_depth;
+            if (stencil_depth == 0) {
+                glDisable(GL_STENCIL_TEST);
+                glStencilMask(0xFF);
+                return;
+            }
+            glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
+            glStencilMask(0xFF);
+            glStencilFunc(GL_EQUAL, stencil_depth + 1, 0xFF);
+            glStencilOp(GL_KEEP, GL_KEEP, GL_DECR);
+            draw_stencil_mask(shape);
+            glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+            glStencilMask(0x00);
+            glStencilFunc(GL_EQUAL, stencil_depth, 0xFF);
+            glStencilOp(GL_KEEP, GL_KEEP, GL_KEEP);
         };
 
         const bool has_layers = std::any_of(cmds.begin(), cmds.end(), [](const DrawCmd& c) { return c.op == DrawOp::PushLayer; });
@@ -1503,7 +1559,7 @@ struct GlRenderer::Impl {
                 ci = g.end;
                 if (clip.empty() || g.content.empty() || !cmd.layer || cmd.layer->opacity <= 0.0f) break;
                 // Resolution of the texture: the largest stretch of the transform in effect.
-                const float* m = eff_xform;
+                const float* m = view.m;
                 const float scale = std::max(std::hypot(m[0], m[1]), std::hypot(m[2], m[3]));
                 const float det = m[0] * m[3] - m[1] * m[2];
                 if (!(scale > 1e-4f) || !(std::fabs(det) > 1e-9f)) break;
@@ -1516,141 +1572,78 @@ struct GlRenderer::Impl {
                 const float is = 1.0f / scale;
                 Rect r{static_cast<float>(lt->x) * is, static_cast<float>(lt->y) * is + shift_y,
                        static_cast<float>(lt->w) * is, static_cast<float>(lt->h) * is};
-                const bool aligned = std::fabs(m[1]) < 1e-6f && std::fabs(m[2]) < 1e-6f && m[0] > 0.0f &&
-                                     std::fabs(m[0] - m[3]) < 1e-6f * scale;
+                const bool aligned = view.direct;
                 if (aligned) { // one texel per pixel
-                    r = {std::round(r.x * scale + m[4]), std::round(r.y * scale + m[5]),
+                    r = {snap_px(r.x * scale + m[4]), snap_px(r.y * scale + m[5]),
                          static_cast<float>(lt->w), static_cast<float>(lt->h)};
                 }
                 if (use_gpu) {
-                    if (aligned) { gpu_accel.flush(); gpu_accel.clear_transform(); }
                     if (cmd.layer->blend == BlendMode::Normal ||
                         !gpu_accel.draw_blended_quad(lt->tex, r, cmd.layer->opacity, cmd.layer->blend)) {
                         gpu_accel.draw_textured_quad(lt->tex, r, 0.0f, 0.0f, 1.0f, 1.0f, Color::white(), cmd.layer->opacity);
                     }
                     gpu_accel.flush();
                 } else {
-                    if (aligned) { batch.flush(); batch.clear_transform(); }
                     batch.set_tex(lt->tex);
                     batch.push_quad(r.x, r.y, r.x + r.w, r.y + r.h, 0.0f, 0.0f, 1.0f, 1.0f, 255, 255, 255,
                                     clamp_u8(255.0f * cmd.layer->opacity));
                     batch.flush();
                 }
-                if (aligned) sync_xform();
                 break;
             }
-            case DrawOp::PushTransform: {
-                std::array<float, 6> next;
-                if (doc_xforms.empty()) {
-                    for (int k = 0; k < 6; ++k) next[k] = cmd.transform[k];
-                } else {
-                    ComputedStyle::mul_affine(doc_xforms.back().data(), cmd.transform, next.data());
-                }
-                doc_xforms.push_back(next);
+            case DrawOp::PushTransform:
+                view.push(cmd.transform);
                 sync_xform();
                 break;
-            }
             case DrawOp::PopTransform:
-                if (!doc_xforms.empty()) doc_xforms.pop_back();
+                view.pop();
                 sync_xform();
                 break;
             case DrawOp::PushClip: {
-                Rect shifted{cmd.rect.x, cmd.rect.y + shift_y, cmd.rect.w, cmd.rect.h};
-                Rect sc_rect = transform_aabb(shifted);
-                const Rect& p = clips.back();
-                float x0 = std::max(p.x, sc_rect.x);
-                float y0 = std::max(p.y, sc_rect.y);
-                float x1 = std::min(p.x + p.w, sc_rect.x + sc_rect.w);
-                float y1 = std::min(p.y + p.h, sc_rect.y + sc_rect.h);
-                clips.push_back({x0, y0, std::max(0.0f, x1 - x0), std::max(0.0f, y1 - y0)});
+                const Rect r = cmd.clip_geo ? view.map(cmd.rect) : view.snap(view.map(cmd.rect));
+                clips.push_back(rect_intersect(clips.back(), view.bounds(r)));
                 apply_scissor(clips.back(), vw, vh);
-                const CornerRadii cr = fit_radii(cmd.effective_radii(), shifted.w, shifted.h);
-                const bool use_stencil = (stencil_bits > 0 && !clips.back().empty() && stencil_depth < 250 &&
-                                          (cmd.clip_geo != nullptr || cr.max_radius() >= 0.75f));
-                if (use_stencil) {
-                    if (use_gpu) gpu_accel.flush();
-                    else batch.flush();
-                    if (stencil_depth == 0) {
-                        glEnable(GL_STENCIL_TEST);
-                        glStencilMask(0xFF);
-                        glClearStencil(0);
-                        glClear(GL_STENCIL_BUFFER_BIT);
-                    }
-                    glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
-                    glStencilMask(0xFF);
-                    glStencilFunc(GL_EQUAL, stencil_depth, 0xFF);
-                    glStencilOp(GL_KEEP, GL_KEEP, GL_INCR);
-                    draw_stencil_mask(shifted, cr, cmd.clip_geo, shift_y);
-                    ++stencil_depth;
-                    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
-                    glStencilMask(0x00);
-                    glStencilFunc(GL_EQUAL, stencil_depth, 0xFF);
-                    glStencilOp(GL_KEEP, GL_KEEP, GL_KEEP);
-                    clip_is_rounded.push_back(true);
-                    rclip_shapes.push_back({shifted, cr, cmd.clip_geo, shift_y});
-                } else {
-                    clip_is_rounded.push_back(false);
-                }
+                const CornerRadii cr = fit_radii(scaled(cmd.effective_radii(), view.scale), r.w, r.h);
+                const bool use_stencil = stencil_bits > 0 && !clips.back().empty() && stencil_depth < 250 &&
+                                         (cmd.clip_geo || cr.max_radius() >= 0.5f);
+                if (use_stencil) push_stencil({r, cr, cmd.clip_geo});
+                clip_is_rounded.push_back(use_stencil);
                 break;
             }
             case DrawOp::PopClip:
                 if (clips.size() > 1) {
-                    if (clip_is_rounded.back()) {
-                        if (use_gpu) gpu_accel.flush();
-                        else batch.flush();
-                        StencilShape ss = std::move(rclip_shapes.back());
-                        rclip_shapes.pop_back();
-                        --stencil_depth;
-                        if (stencil_depth == 0) {
-                            glDisable(GL_STENCIL_TEST);
-                            glStencilMask(0xFF);
-                        } else {
-                            glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
-                            glStencilMask(0xFF);
-                            glStencilFunc(GL_EQUAL, stencil_depth + 1, 0xFF);
-                            glStencilOp(GL_KEEP, GL_KEEP, GL_DECR);
-                            draw_stencil_mask(ss.rect, ss.radii, ss.geo, ss.shift_y);
-                            glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
-                            glStencilMask(0x00);
-                            glStencilFunc(GL_EQUAL, stencil_depth, 0xFF);
-                            glStencilOp(GL_KEEP, GL_KEEP, GL_KEEP);
-                        }
-                    }
+                    if (clip_is_rounded.back()) pop_stencil();
                     clip_is_rounded.pop_back();
                     clips.pop_back();
                     apply_scissor(clips.back(), vw, vh);
                 }
                 break;
             case DrawOp::BackdropBlur: {
-                const Rect& clip = clips.back();
-                if (clip.empty() || cmd.blur <= 0.1f) break;
-                Rect r{cmd.rect.x, cmd.rect.y + shift_y, cmd.rect.w, cmd.rect.h};
-                if (!rect_visible_y(r, clip)) break;
-                if (use_gpu) {
-                    Rect screen_r = has_eff_xform ? transform_aabb(r) : r;
-                    gpu_accel.draw_backdrop_blur(screen_r, cmd.blur, cmd.effective_radii(), cmd.opacity);
+                const Rect r = view.snap(view.map(cmd.rect));
+                if (use_gpu && visible(r, clips.back())) {
+                    const float s = view.scale * view.stretch;
+                    gpu_accel.draw_backdrop_blur(view.bounds(r), clips.back(), cmd.blur * s * 0.5f, scaled(cmd.effective_radii(), s), cmd.opacity);
                 }
                 break;
             }
             case DrawOp::ShadowRect: {
-                const Rect& clip = clips.back();
-                if (clip.empty()) break;
-                Rect r{cmd.rect.x, cmd.rect.y + shift_y, cmd.rect.w, cmd.rect.h};
+                const float blur = std::max(0.0f, cmd.blur) * view.scale;
+                const Rect box = view.map(cmd.rect), r = cmd.shadow_inset || blur < 1.0f ? view.snap(box) : box;
+                const CornerRadii cr = scaled(cmd.effective_radii(), view.scale);
                 if (cmd.shadow_inset) {
-                    if (r.empty() || !rect_visible_y(r, clip) ||
-                        static_cast<float>(cmd.color.a) * cmd.opacity < 0.5f) break;
+                    if (r.empty() || !visible(r, clips.back()) || static_cast<float>(cmd.color.a) * cmd.opacity < 0.5f) break;
                     if (use_gpu) {
-                        gpu_accel.draw_sdf_shadow(r, cmd.color, std::max(0.0f, cmd.blur), cmd.shadow_spread,
-                                                  cmd.effective_radii(), true, cmd.opacity,
-                                                  cmd.shadow_dx, cmd.shadow_dy);
+                        gpu_accel.draw_sdf_shadow(r, cmd.color, blur, cmd.shadow_spread * view.scale, cr, true, cmd.opacity,
+                                                  cmd.shadow_dx * view.scale, cmd.shadow_dy * view.scale);
                         break;
                     }
                     // Legacy non-GPU GL fallback: stepped inner shadow bands clipped inside `r`
-                    const float blur = std::max(1.0f, cmd.blur);
-                    const float band_t = std::max(0.0f, cmd.shadow_spread + cmd.shadow_dy + blur * 0.5f);
-                    const float band_b = std::max(0.0f, cmd.shadow_spread - cmd.shadow_dy + blur * 0.5f);
-                    const float band_l = std::max(0.0f, cmd.shadow_spread + cmd.shadow_dx + blur * 0.5f);
-                    const float band_r = std::max(0.0f, cmd.shadow_spread - cmd.shadow_dx + blur * 0.5f);
+                    const float soft = std::max(1.0f, blur), spread = cmd.shadow_spread * view.scale;
+                    const float dx = cmd.shadow_dx * view.scale, dy = cmd.shadow_dy * view.scale;
+                    const float band_t = std::max(0.0f, spread + dy + soft * 0.5f);
+                    const float band_b = std::max(0.0f, spread - dy + soft * 0.5f);
+                    const float band_l = std::max(0.0f, spread + dx + soft * 0.5f);
+                    const float band_r = std::max(0.0f, spread - dx + soft * 0.5f);
                     for (int step = 3; step >= 1; --step) {
                         const float f = static_cast<float>(step) / 3.0f;
                         const uint8_t a = clamp_u8(static_cast<float>(cmd.color.a) * cmd.opacity * (0.28f / static_cast<float>(step)));
@@ -1665,13 +1658,14 @@ struct GlRenderer::Impl {
                     }
                     break;
                 }
-                float blur = std::max(2.0f, cmd.blur);
-                if (!rect_visible_y(r, clip, blur) ||
+                if (!visible(r, clips.back(), shadow_extent(blur)) ||
                     !shadow_visible(r.w, r.h, blur, static_cast<float>(cmd.color.a) * cmd.opacity)) break;
-                const CornerRadii cr = cmd.effective_radii();
                 if (use_gpu) {
-                    gpu_accel.draw_sdf_shadow(r, cmd.color, blur, 0.0f,
-                                              cr, false, cmd.opacity);
+                    gpu_accel.draw_sdf_shadow(r, cmd.color, blur, 0.0f, cr, false, cmd.opacity);
+                    break;
+                }
+                if (blur < 1.0f) {
+                    fill(r, cmd.color, cr, cmd.opacity);
                     break;
                 }
                 for (int step = 3; step >= 1; --step) {
@@ -1687,40 +1681,30 @@ struct GlRenderer::Impl {
                 break;
             }
             case DrawOp::FillRect: {
-                const Rect& clip = clips.back();
-                if (clip.empty()) break;
-                Rect r{cmd.rect.x, cmd.rect.y + shift_y, cmd.rect.w, cmd.rect.h};
-                if (!rect_visible_y(r, clip)) break;
-                const CornerRadii cr = cmd.effective_radii();
-                if (use_gpu) {
-                    if (cr.max_radius() >= 0.75f) {
-                        gpu_accel.draw_sdf_rect(r, cmd.color, cr, cmd.opacity);
-                    } else {
-                        gpu_accel.draw_solid_quad(r, cmd.color, cmd.opacity);
-                    }
-                    break;
-                }
-                uint8_t a = clamp_u8(static_cast<float>(cmd.color.a) * cmd.opacity);
-                batch.push_rounded_rect(r, cr, cmd.color.r, cmd.color.g, cmd.color.b, a);
+                const Rect r = view.snap(view.map(cmd.rect));
+                if (visible(r, clips.back())) fill(r, cmd.color, scaled(cmd.effective_radii(), view.scale), cmd.opacity);
                 break;
             }
             case DrawOp::Gradient: {
-                const Rect& clip = clips.back();
-                if (clip.empty() || !cmd.gradient || cmd.gradient->stop_count <= 0) break;
-                Rect r{cmd.rect.x, cmd.rect.y + shift_y, cmd.rect.w, cmd.rect.h};
-                if (!rect_visible_y(r, clip)) break;
-                const CornerRadii cr = cmd.effective_radii();
+                if (!cmd.gradient || cmd.gradient->stop_count <= 0) break;
+                const Rect r = view.snap(view.map(cmd.rect));
+                if (!visible(r, clips.back())) break;
+                const CornerRadii cr = scaled(cmd.effective_radii(), view.scale);
                 if (use_gpu) {
                     GpuGradientParams gp = *cmd.gradient;
                     gp.radii = cr;
                     gp.opacity = cmd.opacity;
+                    gp.x0 *= view.scale;
+                    gp.y0 *= view.scale;
+                    if (gp.kind != GpuGradientKind::Conic) gp.x1 *= view.scale; // an angle there
+                    gp.y1 *= view.scale;
                     gpu_accel.draw_gradient(r, gp);
                     break;
                 }
-                GLuint gtex = ensure_fallback_gradient_tex(*cmd.gradient, r.w, r.h);
+                GLuint gtex = ensure_fallback_gradient_tex(*cmd.gradient, cmd.rect.w, cmd.rect.h);
                 uint8_t a = clamp_u8(255.0f * cmd.opacity);
                 batch.set_tex(gtex);
-                if (cr.max_radius() >= 0.75f) {
+                if (cr.max_radius() >= 0.5f) {
                     batch.push_rounded_textured_rect(r, cr, 0.0f, 0.0f, 1.0f, 1.0f, 255, 255, 255, a);
                 } else {
                     batch.push_quad(r.x, r.y, r.x + r.w, r.y + r.h, 0.0f, 0.0f, 1.0f, 1.0f, 255, 255, 255, a);
@@ -1729,180 +1713,139 @@ struct GlRenderer::Impl {
             }
             case DrawOp::BorderRect: {
                 const Rect& clip = clips.back();
-                if (clip.empty() || cmd.border_style == BorderStyle::None) break;
-                Rect r{cmd.rect.x, cmd.rect.y + shift_y, cmd.rect.w, cmd.rect.h};
-                if (!rect_visible_y(r, clip)) break;
-                const bool vis_t = (cmd.bt > 0.0f && !cmd.ct.transparent());
-                const bool vis_r = (cmd.br > 0.0f && !cmd.cr.transparent());
-                const bool vis_b = (cmd.bb > 0.0f && !cmd.cb.transparent());
-                const bool vis_l = (cmd.bl > 0.0f && !cmd.cl.transparent());
-                if (!vis_t && !vis_r && !vis_b && !vis_l) break;
-                const bool same_col = (cmd.ct.r == cmd.cr.r && cmd.ct.g == cmd.cr.g && cmd.ct.b == cmd.cr.b && cmd.ct.a == cmd.cr.a &&
-                                       cmd.ct.r == cmd.cb.r && cmd.ct.g == cmd.cb.g && cmd.ct.b == cmd.cb.b && cmd.ct.a == cmd.cb.a &&
-                                       cmd.ct.r == cmd.cl.r && cmd.ct.g == cmd.cl.g && cmd.ct.b == cmd.cl.b && cmd.ct.a == cmd.cl.a);
-                const bool uniform_4 = vis_t && vis_r && vis_b && vis_l && same_col &&
-                                       std::fabs(cmd.bt - cmd.br) < 0.25f &&
-                                       std::fabs(cmd.bt - cmd.bb) < 0.25f &&
-                                       std::fabs(cmd.bt - cmd.bl) < 0.25f;
-                float bw = std::max({vis_t ? cmd.bt : 0.0f, vis_r ? cmd.br : 0.0f,
-                                     vis_b ? cmd.bb : 0.0f, vis_l ? cmd.bl : 0.0f});
-                const CornerRadii cr = cmd.effective_radii();
-                if (cr.max_radius() >= 0.75f && bw > 0.0f && (use_gpu || uniform_4)) {
-                    if (use_gpu && cmd.border_style == BorderStyle::Solid) {
-                        gpu_accel.draw_sdf_border(r, cmd.bt, cmd.br, cmd.bb, cmd.bl,
-                                                  cmd.ct, cmd.cr, cmd.cb, cmd.cl,
+                const Rect r = view.snap(view.map(cmd.rect));
+                if (cmd.border_style == BorderStyle::None || r.empty() || !visible(r, clip)) break;
+                const float bt = view.width(cmd.bt), br = view.width(cmd.br);
+                const float bb = view.width(cmd.bb), bl = view.width(cmd.bl);
+                const CornerRadii cr = fit_radii(scaled(cmd.effective_radii(), view.scale), r.w, r.h);
+                const bool uniform = bt > 0.0f && std::fabs(bt - br) < 0.25f && std::fabs(bt - bb) < 0.25f &&
+                                     std::fabs(bt - bl) < 0.25f && cmd.ct == cmd.cr && cmd.ct == cmd.cb && cmd.ct == cmd.cl;
+                if (cmd.border_style == BorderStyle::Solid) {
+                    if (use_gpu && border_needs_ring(cmd, cr)) {
+                        gpu_accel.draw_sdf_border(r, bt, br, bb, bl, cmd.ct, cmd.cr, cmd.cb, cmd.cl,
                                                   cr, cmd.opacity);
-                        break;
-                    }
-                    if (uniform_4) {
-                        Color bc = cmd.ct;
-                        uint8_t a = clamp_u8(static_cast<float>(bc.a) * cmd.opacity);
-                        if (use_gpu) {
-                            tri_scratch.clear();
-                            emit_rounded_border_dashed_tris(tri_scratch, r, cr, bw,
-                                                            cmd.border_style == BorderStyle::Dotted);
-                            if (tri_scratch.size() >= 6) {
-                                gpu_accel.draw_solid_triangles(tri_scratch.data(), tri_scratch.size() / 2, bc, cmd.opacity);
-                            }
-                        } else if (cmd.border_style == BorderStyle::Solid) {
-                            batch.push_rounded_border(r, cr, bw, bc.r, bc.g, bc.b, a);
-                        } else {
-                            batch.push_rounded_border_dashed(r, cr, bw,
-                                                             cmd.border_style == BorderStyle::Dotted,
-                                                             bc.r, bc.g, bc.b, a);
-                        }
-                        break;
-                    }
-                }
-                {
-                    auto draw_edge = [&](Rect er, Color ec, bool horiz, float ebw) {
-                        if (ebw <= 0.0f || ec.transparent()) return;
-                        uint8_t a = clamp_u8(static_cast<float>(ec.a) * cmd.opacity);
-                        if (a == 0) return;
-                        if (cmd.border_style == BorderStyle::Solid) {
-                            if (use_gpu) gpu_accel.draw_solid_quad(er, ec, cmd.opacity);
-                            else batch.push_rounded_rect(er, 0.0f, ec.r, ec.g, ec.b, a);
-                            return;
-                        }
-                        const bool dotted = (cmd.border_style == BorderStyle::Dotted);
-                        const float seg = dotted ? std::max(1.5f, ebw) : std::max(4.0f, ebw * 3.0f);
-                        const float step = dotted ? std::max(3.0f, ebw * 2.5f) : std::max(7.0f, ebw * 5.0f);
-                        const float len = horiz ? er.w : er.h;
-                        if (!std::isfinite(len) || len <= 0.0f) return;
-                        float start_p = 0.0f, end_p = len;
-                        if (!has_eff_xform) {
-                            const float vis_lo = horiz ? (clip.x - er.x) : (clip.y - er.y);
-                            const float vis_hi = horiz ? (clip.x + clip.w - er.x) : (clip.y + clip.h - er.y);
-                            end_p = std::min(len, vis_hi);
-                            if (end_p <= 0.0f || vis_lo >= len) return;
-                            if (vis_lo > 0.0f) start_p = std::floor(vis_lo / step) * step;
-                        }
-                        for (float p = start_p; p < end_p; p += step) {
-                            if (p + step <= p) break;
-                            float d = std::min(seg, len - p);
-                            Rect sr = horiz ? Rect{er.x + p, er.y, d, er.h} : Rect{er.x, er.y + p, er.w, d};
-                            if (use_gpu) {
-                                if (dotted && ebw * 0.5f >= 0.75f) gpu_accel.draw_sdf_rect(sr, ec, ebw * 0.5f, cmd.opacity);
-                                else gpu_accel.draw_solid_quad(sr, ec, cmd.opacity);
-                            } else {
-                                batch.push_rounded_rect(sr, dotted ? ebw * 0.5f : 0.0f, ec.r, ec.g, ec.b, a);
-                            }
-                        }
-                    };
-                    draw_edge({r.x, r.y, r.w, cmd.bt}, cmd.ct, true, cmd.bt);
-                    draw_edge({r.x, r.y + r.h - cmd.bb, r.w, cmd.bb}, cmd.cb, true, cmd.bb);
-                    draw_edge({r.x, r.y, cmd.bl, r.h}, cmd.cl, false, cmd.bl);
-                    draw_edge({r.x + r.w - cmd.br, r.y, cmd.br, r.h}, cmd.cr, false, cmd.br);
-                }
-                break;
-            }
-            case DrawOp::Text: {
-                const Rect& clip = clips.back();
-                if (clip.empty()) break;
-                Rect r{cmd.rect.x, cmd.rect.y + shift_y, cmd.rect.w, cmd.rect.h};
-                if (!rect_visible_y(r, clip, 4.0f)) break;
-                FontMetrics fm = fonts.metrics(cmd.font_family, cmd.font_size, cmd.font_weight, cmd.font_italic,
-                                               cmd.font_families.get());
-                float pen_x = r.x;
-                float baseline = r.y + (r.h - (fm.ascent + fm.descent)) * 0.5f + fm.ascent;
-
-                if (use_gpu) {
-                    glyph_quad_scratch.clear();
-                    utf8::decode(cmd.text.data(), cmd.text.size(), [&](uint32_t cp) {
-                        if (cp == utf8::kInvalid) cp = utf8::kReplacement;
-                        const AtlasEntry& e = get_glyph(fonts, cp, cmd.font_family, cmd.font_size,
-                                                        cmd.font_weight, cmd.font_italic,
-                                                        cmd.font_families.get());
-                        if (atlas_dirty) {
-                            if (!glyph_quad_scratch.empty()) {
-                                gpu_accel.draw_glyph_quads(atlas_tex, glyph_quad_scratch.data(),
-                                                           glyph_quad_scratch.size(), atlas_r8, cmd.opacity);
-                                glyph_quad_scratch.clear();
-                            }
-                            gpu_accel.flush();
-                            flush_atlas();
-                        }
-                        if (e.w > 0 && e.h > 0) {
-                            float gx = std::round(pen_x) + static_cast<float>(e.bx);
-                            float gy = std::round(baseline) - static_cast<float>(e.by);
-                            glyph_quad_scratch.push_back({
-                                gx, gy, gx + static_cast<float>(e.w), gy + static_cast<float>(e.h),
-                                e.u0, e.v0, e.u1, e.v1, cmd.color
-                            });
-                        }
-                        pen_x += e.adv + cmd.letter_spacing;
-                    });
-                    if (!glyph_quad_scratch.empty()) {
-                        gpu_accel.draw_glyph_quads(atlas_tex, glyph_quad_scratch.data(),
-                                                   glyph_quad_scratch.size(), atlas_r8, cmd.opacity);
-                    }
-                    if (cmd.underline) {
-                        gpu_accel.draw_solid_quad({r.x, baseline + 2.0f, pen_x - r.x, 1.0f}, cmd.color, cmd.opacity);
-                    }
-                    if (cmd.line_through) {
-                        gpu_accel.draw_solid_quad({r.x, baseline - fm.ascent * 0.35f, pen_x - r.x, 1.0f}, cmd.color, cmd.opacity);
+                    } else if (cr.max_radius() >= 0.5f && uniform) {
+                        batch.push_rounded_border(r, cr, bt, cmd.ct.r, cmd.ct.g, cmd.ct.b,
+                                                  clamp_u8(static_cast<float>(cmd.ct.a) * cmd.opacity));
+                    } else {
+                        const float mid = std::max(0.0f, r.h - bt - bb);
+                        fill({r.x, r.y, r.w, bt}, cmd.ct, {}, cmd.opacity);
+                        fill({r.x, r.y + r.h - bb, r.w, bb}, cmd.cb, {}, cmd.opacity);
+                        fill({r.x, r.y + bt, bl, mid}, cmd.cl, {}, cmd.opacity);
+                        fill({r.x + r.w - br, r.y + bt, br, mid}, cmd.cr, {}, cmd.opacity);
                     }
                     break;
                 }
-
-                uint8_t a = clamp_u8(static_cast<float>(cmd.color.a) * cmd.opacity);
-                batch.set_tex(atlas_tex);
+                const bool dotted = cmd.border_style == BorderStyle::Dotted;
+                if (cr.max_radius() >= 0.5f && uniform) {
+                    if (cmd.ct.transparent()) break;
+                    if (use_gpu) {
+                        tri_scratch.clear();
+                        emit_rounded_border_dashed_tris(tri_scratch, r, cr, bt, dotted);
+                        if (tri_scratch.size() >= 6)
+                            gpu_accel.draw_solid_triangles(tri_scratch.data(), tri_scratch.size() / 2, cmd.ct, cmd.opacity);
+                    } else {
+                        batch.push_rounded_border_dashed(r, cr, bt, dotted, cmd.ct.r, cmd.ct.g, cmd.ct.b,
+                                                         clamp_u8(static_cast<float>(cmd.ct.a) * cmd.opacity));
+                    }
+                    break;
+                }
+                const bool rounded = cr.max_radius() >= 0.5f && stencil_bits > 0 && stencil_depth < 250;
+                if (rounded) push_stencil({r, cr, nullptr});
+                auto draw_edge = [&](Rect er, Color ec, bool horiz, float bw) {
+                    if (bw <= 0.0f || ec.transparent()) return;
+                    const float seg = dotted ? std::max(1.5f, bw) : std::max(4.0f, bw * 3.0f);
+                    const float step = dotted ? std::max(3.0f, bw * 2.5f) : std::max(7.0f, bw * 5.0f);
+                    const float len = horiz ? er.w : er.h;
+                    if (!std::isfinite(len) || len <= 0.0f) return;
+                    float start_p = 0.0f, end_p = len;
+                    if (view.direct) {
+                        const float vis_lo = horiz ? (clip.x - er.x) : (clip.y - er.y);
+                        const float vis_hi = horiz ? (clip.x + clip.w - er.x) : (clip.y + clip.h - er.y);
+                        end_p = std::min(len, vis_hi);
+                        if (end_p <= 0.0f || vis_lo >= len) return;
+                        if (vis_lo > 0.0f) start_p = std::floor(vis_lo / step) * step;
+                    }
+                    for (float p = start_p; p < end_p; p += step) {
+                        if (p + step <= p) break;
+                        const float d = std::min(seg, len - p);
+                        fill(horiz ? Rect{er.x + p, er.y, d, er.h} : Rect{er.x, er.y + p, er.w, d}, ec,
+                             CornerRadii::uniform(dotted ? bw * 0.5f : 0.0f), cmd.opacity);
+                    }
+                };
+                draw_edge({r.x, r.y, r.w, bt}, cmd.ct, true, bt);
+                draw_edge({r.x, r.y + r.h - bb, r.w, bb}, cmd.cb, true, bb);
+                draw_edge({r.x, r.y, bl, r.h}, cmd.cl, false, bl);
+                draw_edge({r.x + r.w - br, r.y, br, r.h}, cmd.cr, false, br);
+                if (rounded) pop_stencil();
+                break;
+            }
+            case DrawOp::Text: {
+                const Rect r = view.map(cmd.rect);
+                const float pad = std::max(8.0f, cmd.font_size * view.scale * 0.75f);
+                const Rect bb = view.bounds({r.x - pad, r.y - pad, r.w + pad * 2.0f, r.h + pad * 2.0f});
+                const Rect& clip = clips.back();
+                if (clip.empty() || bb.y + bb.h <= clip.y || bb.y >= clip.y + clip.h) break;
+                // Laid out in glyph pixels, which are `gs` per unit of `r`.
+                const float gs = view.glyph_scale(cmd.font_size), ig = 1.0f / gs;
+                const float size = std::max(1.0f, cmd.font_size * view.scale * gs);
+                const float line_scale = view.scale * gs;
+                const FontMetrics fm = fonts.metrics(cmd.font_family, size, cmd.font_weight, cmd.font_italic,
+                                                     cmd.font_families.get());
+                const bool snap = view.direct && gs == 1.0f;
+                const float x0 = r.x * gs;
+                const float baseline = r.y * gs + (r.h * gs - (fm.ascent + fm.descent)) * 0.5f + fm.ascent;
+                const float spacing = cmd.letter_spacing * line_scale;
+                const uint8_t a = clamp_u8(static_cast<float>(cmd.color.a) * cmd.opacity);
+                float pen_x = x0;
+                int count = 0;
+                auto flush_glyphs = [&]() {
+                    if (glyph_quad_scratch.empty()) return;
+                    gpu_accel.draw_glyph_quads(atlas_tex, glyph_quad_scratch.data(), glyph_quad_scratch.size(), atlas_r8, cmd.opacity);
+                    glyph_quad_scratch.clear();
+                };
+                if (use_gpu) glyph_quad_scratch.clear();
+                else batch.set_tex(atlas_tex);
                 utf8::decode(cmd.text.data(), cmd.text.size(), [&](uint32_t cp) {
                     if (cp == utf8::kInvalid) cp = utf8::kReplacement;
-                    const AtlasEntry& e = get_glyph(fonts, cp, cmd.font_family, cmd.font_size,
-                                                    cmd.font_weight, cmd.font_italic,
+                    const AtlasEntry& e = get_glyph(fonts, cp, cmd.font_family, size, cmd.font_weight, cmd.font_italic,
                                                     cmd.font_families.get());
                     if (atlas_dirty) {
-                        batch.flush();
-                        flush_atlas();
-                        batch.set_tex(atlas_tex);
+                        if (use_gpu) {
+                            flush_glyphs();
+                            gpu_accel.flush();
+                            flush_atlas();
+                        } else {
+                            batch.flush();
+                            flush_atlas();
+                            batch.set_tex(atlas_tex);
+                        }
                     }
                     if (e.w > 0 && e.h > 0) {
-                        float gx = std::round(pen_x) + static_cast<float>(e.bx);
-                        float gy = std::round(baseline) - static_cast<float>(e.by);
-                        batch.push_quad(gx, gy, gx + static_cast<float>(e.w), gy + static_cast<float>(e.h),
-                                        e.u0, e.v0, e.u1, e.v1,
-                                        cmd.color.r, cmd.color.g, cmd.color.b, a);
+                        const float gx = (snap ? snap_px(pen_x) : pen_x) + static_cast<float>(e.bx);
+                        const float gy = (snap ? snap_px(baseline) : baseline) - static_cast<float>(e.by);
+                        const float gx1 = (gx + static_cast<float>(e.w)) * ig, gy1 = (gy + static_cast<float>(e.h)) * ig;
+                        if (use_gpu) glyph_quad_scratch.push_back({gx * ig, gy * ig, gx1, gy1, e.u0, e.v0, e.u1, e.v1, cmd.color});
+                        else batch.push_quad(gx * ig, gy * ig, gx1, gy1, e.u0, e.v0, e.u1, e.v1, cmd.color.r, cmd.color.g, cmd.color.b, a);
                     }
-                    pen_x += e.adv + cmd.letter_spacing;
+                    pen_x += e.adv + spacing;
+                    ++count;
                 });
+                if (use_gpu) flush_glyphs();
 
-                if (cmd.underline) {
-                    batch.push_rounded_rect({r.x, baseline + 2.0f, pen_x - r.x, 1.0f}, 0.0f,
-                                            cmd.color.r, cmd.color.g, cmd.color.b, a);
-                }
-                if (cmd.line_through) {
-                    batch.push_rounded_rect({r.x, baseline - fm.ascent * 0.35f, pen_x - r.x, 1.0f}, 0.0f,
-                                            cmd.color.r, cmd.color.g, cmd.color.b, a);
-                }
+                const float x1 = std::max(x0, pen_x - (count > 0 ? spacing : 0.0f));
+                auto line = [&](float y) {
+                    const float h = std::max(1.0f, snap_px(line_scale));
+                    if (snap) fill({std::floor(x0), snap_px(y), std::ceil(x1) - std::floor(x0), h}, cmd.color, {}, cmd.opacity);
+                    else fill({x0 * ig, y * ig, (x1 - x0) * ig, h * ig}, cmd.color, {}, cmd.opacity);
+                };
+                if (cmd.underline) line(baseline + 2.0f * line_scale);
+                if (cmd.line_through) line(baseline - fm.ascent * 0.35f);
                 break;
             }
             case DrawOp::Image: {
-                const Rect& clip = clips.back();
-                if (clip.empty()) break;
-                Rect r{cmd.rect.x, cmd.rect.y + shift_y, cmd.rect.w, cmd.rect.h};
-                if (!rect_visible_y(r, clip)) break;
-                if (!cmd.image) break;
+                Rect r = view.map(cmd.rect);
+                if (!cmd.image || !visible(r, clips.back(), 1.0f)) break;
                 if (cmd.image->has_deferred_svg.load(std::memory_order_acquire)) {
                     materialize_deferred_svg(*cmd.image, &fonts);
                 }
@@ -1915,15 +1858,15 @@ struct GlRenderer::Impl {
                     img_w = cmd.image->width;
                     img_h = cmd.image->height;
                 }
-                const ImagePlacement pl = place_image(
-                    cmd, {cmd.tile.x, cmd.tile.y + shift_y, cmd.tile.w, cmd.tile.h}, r);
+                const ImagePlacement pl = place_image(cmd, cmd.tile.empty() ? Rect{} : view.map(cmd.tile), r);
                 if (pl.area.empty() || pl.cell.empty()) break;
                 r = pl.area;
                 const float du = (pl.u1 - pl.u0) / pl.cell.w, dv = (pl.v1 - pl.v0) / pl.cell.h;
                 const float u0 = pl.u0 + (r.x - pl.cell.x) * du, u1 = u0 + r.w * du;
                 const float v0 = pl.v0 + (r.y - pl.cell.y) * dv, v1 = v0 + r.h * dv;
-                const float px_scale = has_eff_xform
-                    ? std::max(1e-6f, std::sqrt(std::fabs(eff_xform[0] * eff_xform[3] - eff_xform[1] * eff_xform[2]))) : 1.0f;
+                const float px_scale = view.direct
+                    ? 1.0f : std::max(1e-6f, std::sqrt(std::fabs(view.m[0] * view.m[3] - view.m[1] * view.m[2])));
+                const CornerRadii cr = fit_radii(scaled(cmd.effective_radii(), view.scale), r.w, r.h);
                 const float src_per_dst = std::max(du * static_cast<float>(img_w),
                                                    dv * static_cast<float>(img_h)) / px_scale;
                 const bool mip = use_gpu && gpu_accel.has_mipmaps() && ImageSampler::level_for(src_per_dst) > 0;
@@ -1931,7 +1874,6 @@ struct GlRenderer::Impl {
                 const bool has_css_filter = (cmd.filter_invert > 0.005f ||
                                              cmd.filter_grayscale > 0.005f ||
                                              std::fabs(cmd.filter_brightness - 1.0f) > 0.005f);
-                const CornerRadii cr = cmd.effective_radii();
                 if (use_gpu) {
                     ImageTexEntry* tex_entry = nullptr;
                     GLuint base_tex = ensure_image_tex(*cmd.image, 0.0f, 0.0f, 1.0f, &tex_entry);
@@ -1943,7 +1885,7 @@ struct GlRenderer::Impl {
                                            cmd.repeat_x, cmd.repeat_y);
                         if (mip) tex_entry->mip_version = want;
                     }
-                    if (!has_css_filter && cr.max_radius() < 0.75f) {
+                    if (!has_css_filter && cr.max_radius() < 0.5f) {
                         gpu_accel.draw_textured_quad(base_tex, r, u0, v0, u1, v1, Color::white(), cmd.opacity);
                     } else {
                         GpuTextureQuadParams qp;
@@ -1967,7 +1909,7 @@ struct GlRenderer::Impl {
                 if (special) set_image_sampling(tex, false, false, cmd.repeat_x, cmd.repeat_y);
                 uint8_t a = clamp_u8(255.0f * cmd.opacity);
                 batch.set_tex(tex);
-                if (cr.max_radius() >= 0.75f) {
+                if (cr.max_radius() >= 0.5f) {
                     batch.push_rounded_textured_rect(r, cr, u0, v0, u1, v1, 255, 255, 255, a);
                 } else {
                     batch.push_quad(r.x, r.y, r.x + r.w, r.y + r.h, u0, v0, u1, v1, 255, 255, 255, a);

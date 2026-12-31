@@ -1246,6 +1246,85 @@ void test_per_corner_border_radius_pixels() {
     CHECK(p.is(99, 139, 204, 0, 0));
 }
 
+// Shapes at fractional positions and scales look the same in both renderers.
+void test_gl_same_shapes(Both& t) {
+    auto shapes = [](DisplayList& dl) {
+        const CornerRadii mixed{12, 3, 0, 20};
+        DrawCmd s;
+        s.op = DrawOp::ShadowRect;
+        s.color = Color::rgba(0, 0, 0, 200);
+        float x = 20.3f;
+        for (float blur : {0.0f, 1.0f, 6.0f, 24.0f}) {
+            s.rect = {x, 20.6f, 40, 30};
+            s.blur = blur;
+            s.radii = blur > 1.0f ? mixed : CornerRadii{};
+            dl.cmds.push_back(s);
+            x += 80;
+        }
+        s.shadow_inset = true;
+        s.shadow_spread = 3;
+        s.shadow_dx = 4;
+        s.rect = {x, 20.6f, 50, 40};
+        dl.cmds.push_back(s);
+        DrawCmd b;
+        b.op = DrawOp::BorderRect;
+        b.rect = {20.4f, 90.4f, 70.3f, 40.3f};
+        b.bt = 1.4f; b.br = 3; b.bb = 5.5f; b.bl = 2;
+        b.ct = Color::rgb(200, 0, 0); b.cr = Color::rgb(0, 150, 0); b.cb = Color::rgb(0, 0, 200); b.cl = Color::rgb(120, 120, 0);
+        dl.cmds.push_back(b); // mitered
+        b.rect.x = 110.4f;
+        b.radii = mixed;
+        dl.cmds.push_back(b);
+        b.rect.x = 200.4f;
+        b.radii = {};
+        b.ct = b.cr = b.cb = b.cl = Color::rgba(0, 0, 0, 128);
+        dl.cmds.push_back(b); // corners are drawn once
+        DisplayList::fill_rect_into(dl.cmds, {290.5f, 90.5f, 60.2f, 40.7f}, Color::rgb(0, 100, 200), mixed);
+        dl.fill_rect({20.2f, 150.7f, 100, 0.4f}, Color::black()); // hairline
+        dl.fill_rect({20.5f, 156.5f, 30.6f, 9.6f}, Color::rgb(0, 100, 0));
+    };
+    DisplayList dl;
+    shapes(dl);
+    t.draw(dl);
+    CHECK(t.same(0, 0, kGlW, kGlH, 4));
+    CHECK(t.is(60, 151, 0, 0, 0) || t.is(60, 150, 0, 0, 0)); // at least one full row
+    for (float scale : {1.25f, 0.8f}) {
+        DisplayList z;
+        const float m[6] = {scale, 0, 0, scale, 3.3f, 7.7f};
+        DisplayList::push_transform_into(z.cmds, m);
+        shapes(z);
+        DrawCmd c;
+        c.op = DrawOp::Text;
+        c.text = "Scaled text";
+        c.font_size = 15;
+        c.rect = {20, 180, 120, 18};
+        z.cmds.push_back(c);
+        c.underline = c.line_through = true;
+        c.rect.x = 160.4f;
+        z.cmds.push_back(c);
+        DisplayList::pop_transform_into(z.cmds);
+        t.draw(z);
+        CHECK(t.same(0, 0, kGlW, kGlH, 4));
+    }
+}
+
+// The backdrop blur of an element uses only the pixels below the element, like the software renderer.
+void test_gl_backdrop(Both& t) {
+    for (float blur : {4.0f, 20.0f, 60.0f}) {
+        DisplayList dl;
+        dl.fill_rect({0, 0, 100, 200}, Color::black());
+        dl.fill_rect({180, 0, 60, 200}, Color::rgb(200, 0, 0));
+        DrawCmd c;
+        c.op = DrawOp::BackdropBlur;
+        c.rect = {40, 40, 130, 100};
+        c.blur = blur;
+        dl.cmds.push_back(c);
+        t.draw(dl);
+        CHECK(t.same(0, 0, 260, 210, 8));
+        CHECK(t.is(169, 90, 255, 255, 255, 40)); // nothing of the red beside the element
+    }
+}
+
 void test_gl_per_corner_radii(Both& t) {
     DisplayList dl;
     DisplayList::fill_rect_into(dl.cmds, {10, 10, 100, 50}, Color::rgb(0, 102, 102), CornerRadii{16, 16, 0, 0});
@@ -1277,7 +1356,7 @@ void test_gl_per_corner_radii(Both& t) {
     CHECK(t.is(109, 80, 40, 80, 200));
     CHECK(t.is(10, 129, 40, 80, 200));
     CHECK(t.is(109, 129, 40, 80, 200));
-    CHECK(t.same(0, 0, 240, 75, 26)); // linear AA (SW) vs smoothstep AA (GL SDF) on curved edges
+    CHECK(t.same(0, 0, 240, 75, 4));
 }
 
 // Regression test for Crates.io UnoCSS/Iconify CSS `mask` / `-webkit-mask` SVG data-URI icons.
@@ -1491,6 +1570,8 @@ void run_gfx_tests() {
         test_gl_huge_blur(t);
         test_gl_layers(t);
         test_gl_per_corner_radii(t);
+        test_gl_same_shapes(t);
+        test_gl_backdrop(t);
         test_gl_partial_upload(t);
     });
     test_gradient_page();
