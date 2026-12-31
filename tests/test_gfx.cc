@@ -706,22 +706,26 @@ void test_gl_partial_upload(Both& t) {
 #endif
 }
 
-// Backdrops close to the border between the first two tiles, with something below them to blur.
+// Two backdrops at the border between the first two tiles: a wide blur on one side carries changes to the border,
+// a narrow one on the other side reads a little of it. Which side is which is random.
 void border_commands(Rng& g, std::vector<DrawCmd>& out) {
-    for (int i = 0; i < 9; ++i) {
-        DrawCmd c;
-        c.rect = {g.real(-20, 150), g.real(400, 560), g.real(80, 250), g.real(20, 110)};
-        const bool blur = i % 3 != 0, clipped = blur && g.upto(3) == 0;
-        if (blur) {
-            c.op = DrawOp::BackdropBlur;
-            c.blur = g.real(10, 60);
-        } else {
-            c.color = Color::rgb(static_cast<uint8_t>(g.upto(256)), static_cast<uint8_t>(g.upto(256)), static_cast<uint8_t>(g.upto(256)));
-        }
-        if (clipped) DisplayList::push_clip_into(out, {c.rect.x, 400, 200, g.real(20, 112)}, 0.0f);
-        out.push_back(c);
-        if (clipped) DisplayList::pop_clip_into(out);
+    const bool mirror = g.upto(2) != 0;
+    auto place = [&](float x, float y, float w, float h) { return Rect{x, mirror ? 1024.0f - y - h : y, w, h}; };
+    for (int i = 0; i < 3; ++i) {
+        const Color c = Color::rgb(static_cast<uint8_t>(g.upto(256)), static_cast<uint8_t>(g.upto(256)), static_cast<uint8_t>(g.upto(256)));
+        DisplayList::fill_rect_into(out, place(g.real(-20, 150), g.real(538, 600), g.real(80, 250), g.real(30, 80)), c);
     }
+    DrawCmd c;
+    c.op = DrawOp::BackdropBlur;
+    c.rect = place(g.real(-20, 60), 512.0f + g.real(0, 6), g.real(200, 300), g.real(70, 120));
+    c.blur = g.real(40, 80);
+    out.push_back(c);
+    c.rect = place(g.real(-20, 60), g.real(420, 490), g.real(200, 300), g.real(100, 140));
+    c.blur = g.real(6, 16);
+    const bool clipped = g.upto(2) != 0;
+    if (clipped) DisplayList::push_clip_into(out, place(-20, 400, 320, g.real(106, 112)), 0.0f);
+    out.push_back(c);
+    if (clipped) DisplayList::pop_clip_into(out);
 }
 
 // True if a backdrop in one of the first two tiles reads another one that lies completely outside of that tile.
