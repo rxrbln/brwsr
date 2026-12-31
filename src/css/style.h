@@ -81,10 +81,11 @@ struct FontFamilyList {
     std::vector<std::string> names; // lowercased, unquoted family names in CSS priority order
     bool generic = false;           // a generic family follows them
     uint32_t hash = 0;              // non-zero FNV-1a hash of `names`
+    bool ligatures = true;          // off for spaced letters, so that each keeps its place
 
     bool empty() const noexcept { return names.empty(); }
     bool operator==(const FontFamilyList& o) const noexcept {
-        return hash == o.hash && names == o.names;
+        return hash == o.hash && ligatures == o.ligatures && names == o.names;
     }
     bool operator!=(const FontFamilyList& o) const noexcept { return !(*this == o); }
 };
@@ -642,6 +643,7 @@ struct ComputedStyle {
     bool          text_ellipsis = false;
     int           line_clamp = 0;
     float         letter_spacing = 0.0f;
+    uint8_t       no_ligatures = 0; // 1 by font-variant-ligatures, 2 by font-feature-settings
     WordBreak     word_break = WordBreak::Normal;
     Direction     direction = Direction::Ltr;
     WritingMode   writing_mode = WritingMode::HorizontalTb;

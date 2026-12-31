@@ -64,6 +64,13 @@ public:
     int32_t kerning(uint32_t left, uint32_t right) const;
     // The glyph that the font makes of these, 0 if it has none for all of them.
     uint32_t ligature(std::vector<uint32_t> gids) const;
+    // Common ligatures: replaces glyphs, `lengths` (1 each) becomes the number of glyphs that went into them.
+    bool has_ligatures() const;
+    void join(std::vector<uint32_t>& gids, std::vector<uint32_t>& lengths) const;
+    // Adds the glyphs that may follow this one in a ligature.
+    void ligature_starts(uint32_t gid, std::vector<uint32_t>& second) const;
+    // The same for all instances of a font
+    const void* identity() const;
     // The picture of a glyph (PNG) in the size that fits best, for `ppem` pixels per em. Empty without one.
     struct Picture {
         FontBytes png;

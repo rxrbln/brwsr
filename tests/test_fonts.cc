@@ -46,6 +46,7 @@ struct FontOptions {
     bool variable = false; // wght 100 to 900, the heaviest is 200 units wider
     bool avar = false;     // half way to the heaviest is a quarter
     Bytes gpos = {};
+    Bytes gsub = {};
 };
 
 Bytes cff_index(const std::vector<Bytes>& items) {
@@ -154,6 +155,7 @@ Bytes make_font(const std::vector<Glyph>& glyphs, const FontOptions& opt = {}) {
         tables.push_back({"gvar", gvar});
     }
     if (!opt.gpos.empty()) tables.push_back({"GPOS", opt.gpos});
+    if (!opt.gsub.empty()) tables.push_back({"GSUB", opt.gsub});
     if (opt.avar) {
         Bytes avar;
         for (const int v : {1, 0, 0, 1, 4, -0x4000, -0x4000, 0, 0, 0x2000, 0x1000, 0x4000, 0x4000}) u16(avar, v);
@@ -520,6 +522,48 @@ void test_font_sizes() {
     const_cast<Document*>(wide.document())->on_node_destroyed = nullptr;
 }
 
+// Icon fonts make one glyph of a word
+void test_ligatures() {
+    FontOptions opt;
+    auto numbers = [&](std::initializer_list<int> v) { for (const int i : v) u16(opt.gsub, i); };
+    numbers({1, 0, 10, 30, 44, 1});
+    add(opt.gsub, {'l', 'a', 't', 'n'});
+    numbers({8, 4, 0, 0, 0xFFFF, 1, 0, 1});
+    add(opt.gsub, {'l', 'i', 'g', 'a'});
+    numbers({8, 0, 1, 0, 1, 4, 4, 0, 1, 8});
+    numbers({1, 8, 1, 14, 1, 1, 1, 2, 6, 14, 5, 3, 2, 3, 6, 2, 2}); // glyphs 1 2 3 are 5, 1 2 are 6
+    const Bytes f = make_font({{'A', 1000, 1000, 100}, {'B', 1000, 1000, 100}, {'C', 1000, 1000, 100}, {0x42F, 1000, 1000, 100}, {0xE000, 500, 500, 800}, {0xE001, 700, 700, 100}}, opt);
+    FontEngine e;
+    CHECK(e.register_web_font("lig", 400, false, f.data(), f.size()));
+    const auto list = make_font_family_list({"lig"});
+    FontFamilyList spaced = *list;
+    spaced.ligatures = false;
+    const struct { const char* text; float width, alone; } cases[] = {
+        {"ABC", 50, 300}, {"AB", 70, 200}, {"ABA", 170, 300}, {"CAB", 170, 300}, {"AAB", 170, 300}, {"BC", 200, 200}, {"ABCABC", 100, 600},
+        {"AB\xD0\xAF", 170, 300}, {"A\xE2\x80\x8C" "B", 200, 200},
+    };
+    for (const auto& c : cases) {
+        const bool ok = near(e.measure_text(c.text, FontFamily::Sans, 100.0f, 400, false, list.get()), c.width) &&
+                        near(e.measure_text(c.text, FontFamily::Sans, 100.0f, 400, false, &spaced), c.alone);
+        CHECK(ok);
+        if (!ok) std::fprintf(stderr, "  ligature: %s\n", c.text);
+    }
+    const auto glyphs = e.shape_text("ABC", FontFamily::Sans, 100.0f, 400, false, list.get());
+    CHECK(glyphs.size() == 1);
+    CHECK(near(ink(e.glyph(glyphs[0].codepoint, FontFamily::Sans, 100.0f, 400, false, list.get())), 4000.0f, 1.0f));
+
+    Browser b(1300, 300, true);
+    b.load_html("<!doctype html><style>@font-face{font-family:q;src:url(" + data_url(f) + ")}body{font:100px q}p{margin:0;width:max-content}</style>"
+                "<p id=a>ABC<p id=b style='letter-spacing:1px'>ABC<p id=c style='font-variant-ligatures:none'>ABC<p id=d style='font-feature-settings:\"kern\", \"liga\" 0'>ABC"
+                "<p id=e style='letter-spacing:1px'><span style='letter-spacing:normal'>ABC</span>", Url{});
+    for (int i = 0; i < 5; ++i) { b.tick_frame(false, 0.016f); b.update(); }
+    for (const auto& [id, width] : {std::pair{"a", 50.0f}, {"b", 303.0f}, {"c", 300.0f}, {"d", 300.0f}, {"e", 50.0f}}) {
+        const LayoutBox* box = b.layout_root()->find_box(b.document()->get_element_by_id(id));
+        CHECK(box && near(box->content_box.w, width, 1.1f));
+    }
+    const_cast<Document*>(b.document())->on_node_destroyed = nullptr;
+}
+
 } // namespace
 
 // A script that reads a size makes a layout before the page has its fonts and pictures
@@ -535,6 +579,7 @@ void test_early_layout() {
 }
 
 void run_font_tests() {
+    test_ligatures();
     test_font_file();
     test_variable_font();
     test_damaged_fonts();

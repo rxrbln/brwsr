@@ -572,6 +572,7 @@ struct LayoutCtx {
             }
             if (ktbl && i > 0 && prev >= 32u && b >= 32u) {
                 int16_t k = ktbl[static_cast<size_t>(prev - 32u) * 96u + static_cast<size_t>(b - 32u)];
+                if (k == kMayJoin) return fonts.measure_text(text, fam, size_px, weight, italic, families);
                 if (k) w += static_cast<float>(k) * snap.kern_scale;
             }
             w += snap.advance[b];

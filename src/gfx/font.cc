@@ -27,6 +27,8 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <map>
+#include <tuple>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -219,8 +221,10 @@ struct FaceKernFast {
     bool      has_ascii_kern = false;
     bool      gpos = false; // the font file knows the other pairs
     std::shared_ptr<const std::vector<int16_t>> ascii_kern_fu; // 96 * 96 when has_ascii_kern == true (18 KiB)
+    std::shared_ptr<const std::vector<int16_t>> ascii_joined;  // the same with kMayJoin, null without ligatures
 
     void clear() {
+        ascii_joined.reset();
         table.pairs.clear();
         std::memset(ascii_gid, 0, sizeof(ascii_gid));
         has_ascii_kern = gpos = false;
@@ -228,6 +232,24 @@ struct FaceKernFast {
     }
 
     void build(const FontFile& tf, KernTable&& kt) {
+        build_kerning(tf, std::move(kt));
+        if (!tf.has_ligatures()) return;
+        auto joined = ascii_kern_fu ? std::make_shared<std::vector<int16_t>>(*ascii_kern_fu) : std::make_shared<std::vector<int16_t>>(96u * 96u, 0);
+        std::vector<uint32_t> second;
+        bool any = false;
+        for (uint32_t l = 32; l < 128u; ++l) {
+            second.clear();
+            if (ascii_gid[l]) tf.ligature_starts(ascii_gid[l], second);
+            for (uint32_t r = 32; r < 128u && !second.empty(); ++r) {
+                if (!ascii_gid[r] || std::find(second.begin(), second.end(), ascii_gid[r]) == second.end()) continue;
+                (*joined)[(l - 32u) * 96u + (r - 32u)] = kMayJoin;
+                any = true;
+            }
+        }
+        if (any) ascii_joined = std::move(joined);
+    }
+
+    void build_kerning(const FontFile& tf, KernTable&& kt) {
         clear();
         table = std::move(kt);
         for (uint32_t c = 0; c < 128u; ++c) {
@@ -240,7 +262,7 @@ struct FaceKernFast {
             for (uint32_t l = 32; l < 128u; ++l) {
                 for (uint32_t r = 32; r < 128u && ascii_gid[l]; ++r) {
                     const int32_t v = ascii_gid[r] ? tf.kerning(ascii_gid[l], ascii_gid[r]) : 0;
-                    (*own)[(l - 32u) * 96u + (r - 32u)] = static_cast<int16_t>(std::clamp(v, -32768, 32767));
+                    (*own)[(l - 32u) * 96u + (r - 32u)] = static_cast<int16_t>(std::clamp(v, -32767, 32767));
                     has_ascii_kern |= v != 0;
                 }
             }
@@ -267,7 +289,7 @@ struct FaceKernFast {
             if (!tbl) {
                 tbl = std::make_shared<std::vector<int16_t>>(96u * 96u, 0);
             }
-            (*tbl)[static_cast<size_t>(itl->second) * 96u + static_cast<size_t>(itr->second)] = p.value;
+            (*tbl)[static_cast<size_t>(itl->second) * 96u + static_cast<size_t>(itr->second)] = std::max<int16_t>(p.value, -32767);
         }
         if (tbl) {
             ascii_kern_fu = std::move(tbl);
@@ -901,12 +923,24 @@ struct FontEngine::Impl {
     std::unordered_map<uint64_t, WebFace*> fallback_for;
     const FontFamilies& installed = installed_families();
 
-    struct EmojiSequence {
+    // Characters that are one glyph together: an emoji sequence, or a ligature of `font`
+    struct Sequence {
         std::vector<uint32_t> characters;
         uint32_t gid = 0; // in the emoji font, 0 for the text style of the first character
+        const void* font = nullptr;
+        bool operator<(const Sequence& o) const { return std::tie(font, gid, characters) < std::tie(o.font, o.gid, o.characters); }
     };
     static constexpr uint32_t kFirstSequence = 0x110000u;
-    std::vector<EmojiSequence> sequences;
+    std::vector<Sequence> sequences;
+    std::map<Sequence, uint32_t> sequence_number;
+
+    uint32_t number_of(Sequence seq) {
+        if (const auto it = sequence_number.find(seq); it != sequence_number.end()) return it->second;
+        const uint32_t number = kFirstSequence + static_cast<uint32_t>(sequences.size());
+        sequence_number.emplace(seq, number);
+        sequences.push_back(std::move(seq));
+        return number;
+    }
 
     std::unordered_map<std::string, WebFamily> web_families;
     std::unordered_map<std::string, WebFamily> installed_used;
@@ -973,6 +1007,9 @@ struct FontEngine::Impl {
         std::array<bool, 128> pending{}; // a font that is not loaded has this character
         size_t pending_count = 0;
         bool usable(uint8_t ch) const { return ch < 128u && !pending[ch]; }
+        bool may_join(uint8_t left, uint8_t right) const {
+            return kern_fu && left >= 32u && right >= 32u && (*kern_fu)[(left - 32u) * 96u + (right - 32u)] == kMayJoin;
+        }
         float kerning(uint32_t left, uint32_t right) const {
             if (!kern_fu || left < 32u || left >= 128u || right < 32u || right >= 128u) return 0.0f;
             return static_cast<float>((*kern_fu)[(left - 32u) * 96u + (right - 32u)]) * kern_scale;
@@ -1030,6 +1067,7 @@ struct FontEngine::Impl {
         }
         // An @font-face may replace a generic family
         if (auto it = web_families.find(generic_name(fam)); it != web_families.end()) mix_family(it->second);
+        if (sig && joins(families) && !(sig ^= 0x5851F42D4C957F2Dull)) sig = 1;
         return sig;
     }
 
@@ -1104,13 +1142,49 @@ struct FontEngine::Impl {
                 for (; i < end; ++i) text[w++] = text[i];
                 continue;
             }
-            EmojiSequence seq{{text.begin() + static_cast<ptrdiff_t>(i), text.begin() + static_cast<ptrdiff_t>(end)}, gid};
-            auto known = std::find_if(sequences.begin(), sequences.end(), [&](const EmojiSequence& q) { return q.characters == seq.characters; });
-            if (known == sequences.end()) known = sequences.insert(known, std::move(seq));
-            text[w++] = kFirstSequence + static_cast<uint32_t>(known - sequences.begin());
+            text[w++] = number_of({{text.begin() + static_cast<ptrdiff_t>(i), text.begin() + static_cast<ptrdiff_t>(end)}, gid});
             i = end;
         }
         text.resize(w);
+    }
+
+    static bool joins(const FontFamilyList* families) { return families && families->ligatures; }
+
+    // Replaces the ligatures of web and named fonts by one number each.
+    void join_ligatures_locked(std::vector<BidiVisualItem>& items, FontFamily fam, float size_px, int weight, bool italic, const FontFamilyList* families) {
+        const int px = to_px(size_px);
+        std::vector<uint32_t> gids, lengths;
+        size_t w = 0;
+        for (size_t i = 0; i < items.size();) {
+            const uint8_t level = items[i].level;
+            const FontFile* font = nullptr;
+            size_t end = i;
+            gids.clear();
+            for (; end < items.size() && items[end].level == level && !(level & 1u) && items[end].cp < kFirstSequence && !default_ignorable(items[end].cp); ++end) {
+                const Resolved r = resolve_locked(items[end].cp, fam, families, weight, italic, px, false);
+                const FontFile* f = r.face && r.gid ? (*r.face)->file.get() : nullptr;
+                if (!f || !f->has_ligatures() || (font && f != font)) break;
+                font = f;
+                gids.push_back(r.gid);
+            }
+            if (gids.empty()) {
+                items[w++] = items[i++];
+                continue;
+            }
+            lengths.assign(gids.size(), 1);
+            font->join(gids, lengths);
+            for (size_t k = 0; k < gids.size(); ++k) {
+                BidiVisualItem item = items[i];
+                if (lengths[k] > 1) {
+                    Sequence seq{{}, gids[k], font->identity()};
+                    for (size_t c = i; c < i + lengths[k]; ++c) seq.characters.push_back(items[c].cp);
+                    item.cp = number_of(std::move(seq));
+                }
+                items[w++] = item;
+                i += lengths[k];
+            }
+        }
+        items.resize(w);
     }
 
     // The font for a character: the families in their order, then icon fonts and the system.
@@ -1120,7 +1194,12 @@ struct FontEngine::Impl {
         uint32_t emoji_gid = 0;
         if (cp >= kFirstSequence) {
             if (cp - kFirstSequence >= sequences.size()) return out;
-            const EmojiSequence& seq = sequences[cp - kFirstSequence];
+            const Sequence& seq = sequences[cp - kFirstSequence];
+            if (seq.font) {
+                out = resolve_locked(seq.characters[0], fam, families, weight, italic, px, want);
+                if (out.face && (*out.face)->file->identity() == seq.font) out.gid = seq.gid;
+                return out;
+            }
             cp = seq.characters[0];
             emoji_gid = seq.gid;
             emoji = emoji_gid != 0;
@@ -1406,6 +1485,11 @@ struct FontEngine::Impl {
         auto& tbl = ascii_tables[key];
         const Face* faces[128]{};
         const Face* main = nullptr;
+        auto table_of = [&](const Face* f) -> const std::shared_ptr<const std::vector<int16_t>>& {
+            static const std::shared_ptr<const std::vector<int16_t>> none;
+            if (!f || !f->kern) return none;
+            return joins(families) && f->kern->ascii_joined ? f->kern->ascii_joined : f->kern->ascii_kern_fu;
+        };
         bool mixed = false;
         for (uint32_t ch = 0; ch < 128u; ++ch) {
             const Resolved r = resolve_locked(ch, fam, families, weight, italic, px, false);
@@ -1413,22 +1497,23 @@ struct FontEngine::Impl {
             tbl.advance[ch] = faces[ch] ? face_advance(*faces[ch], r.gid, px) : fallback_advance(size_px);
             tbl.pending[ch] = r.pending;
             tbl.pending_count += r.pending;
-            if (!main && ch > 32u && faces[ch] && faces[ch]->kern && faces[ch]->kern->ascii_kern_fu) main = faces[ch];
+            if (!main && ch > 32u && table_of(faces[ch])) main = faces[ch];
         }
         if (!main) return tbl;
         for (uint32_t ch = 32; ch < 128u; ++ch) mixed |= faces[ch] != main;
         tbl.kern_scale = main->file->scale(em(px));
-        tbl.kern_fu = main->kern->ascii_kern_fu;
+        tbl.kern_fu = table_of(main);
         if (!mixed) return tbl;
         // Only two characters of the same font have kerning; that of other fonts goes into the units of `main`.
         auto own = std::make_shared<std::vector<int16_t>>(96u * 96u, 0);
         for (uint32_t l = 32; l < 128u; ++l) {
-            const auto* kern = faces[l] && faces[l]->kern ? faces[l]->kern->ascii_kern_fu.get() : nullptr;
+            const auto* kern = table_of(faces[l]).get();
             if (!kern) continue;
             const float k = faces[l]->file->scale(em(px)) / tbl.kern_scale;
             for (uint32_t r = 32; r < 128u; ++r) {
                 const size_t at = (l - 32u) * 96u + (r - 32u);
-                if (faces[l] == faces[r]) (*own)[at] = static_cast<int16_t>(std::lround(std::clamp((*kern)[at] * k, -32768.0f, 32767.0f)));
+                if (faces[l] != faces[r]) continue;
+                (*own)[at] = (*kern)[at] == kMayJoin ? kMayJoin : static_cast<int16_t>(std::lround(std::clamp((*kern)[at] * k, -32767.0f, 32767.0f)));
             }
         }
         tbl.kern_fu = std::move(own);
@@ -1461,8 +1546,10 @@ struct FontEngine::Impl {
                          float size_px, int weight, bool italic,
                          const FontFamilyList* families) {
         if (left_cp == 0 || right_cp == 0) return 0.0f;
-        if (left_cp < 128u && right_cp < 128u)
-            return get_ascii_table_locked(fam, size_px, weight, italic, families).kerning(left_cp, right_cp);
+        if (left_cp < 128u && right_cp < 128u) {
+            const auto& tbl = get_ascii_table_locked(fam, size_px, weight, italic, families);
+            if (!tbl.may_join(static_cast<uint8_t>(left_cp), static_cast<uint8_t>(right_cp))) return tbl.kerning(left_cp, right_cp);
+        }
         const int px = to_px(size_px);
         const Resolved l = resolve_locked(left_cp, fam, families, weight, italic, px, false);
         if (!l.gid || ((*l.face)->kern->table.empty() && !(*l.face)->kern->gpos)) return 0.0f;
@@ -1491,7 +1578,7 @@ struct FontEngine::Impl {
         std::vector<uint32_t> logical = decode_locked(utf8_text);
         std::vector<BidiVisualItem> visual;
         bidi_resolve_visual(logical, base_dir, visual);
-        return place_locked(visual, fam, size_px, weight, italic, families);
+        return place_locked(std::move(visual), fam, size_px, weight, italic, families);
     }
 
     std::vector<uint32_t> decode_locked(std::string_view text) {
@@ -1502,8 +1589,9 @@ struct FontEngine::Impl {
         return out;
     }
 
-    std::vector<ShapedGlyph> place_locked(const std::vector<BidiVisualItem>& visual, FontFamily fam, float size_px, int weight, bool italic,
+    std::vector<ShapedGlyph> place_locked(std::vector<BidiVisualItem> visual, FontFamily fam, float size_px, int weight, bool italic,
                                           const FontFamilyList* families) {
+        if (joins(families)) join_ligatures_locked(visual, fam, size_px, weight, italic, families);
         std::vector<ShapedGlyph> out;
         out.reserve(visual.size());
         float pen_x = 0.0f;
@@ -1526,12 +1614,15 @@ struct FontEngine::Impl {
         if (ascii_layout(tbl, text, out)) return out;
         std::vector<BidiVisualItem> items;
         for (const uint32_t cp : decode_locked(text)) items.push_back({cp, 0u});
-        return place_locked(items, fam, size_px, weight, italic, families);
+        return place_locked(std::move(items), fam, size_px, weight, italic, families);
     }
 
-    // False if the text has other characters or needs a font that is not loaded.
+    // False if the text has other characters or ligatures, or needs a font that is not loaded.
     static bool ascii_layout(const AsciiMetricsTable& tbl, std::string_view text, std::vector<ShapedGlyph>& out) {
-        for (const char c : text) if (!tbl.usable(static_cast<uint8_t>(c))) return false;
+        for (size_t i = 0; i < text.size(); ++i) {
+            const uint8_t ch = static_cast<uint8_t>(text[i]);
+            if (!tbl.usable(ch) || (i && tbl.may_join(static_cast<uint8_t>(text[i - 1]), ch))) return false;
+        }
         out.reserve(text.size());
         float pen_x = 0.0f;
         uint8_t prev = 0;
@@ -1551,7 +1642,7 @@ struct FontEngine::Impl {
         uint8_t prev = 0;
         for (end = 0; end < text.size(); ++end) {
             const uint8_t ch = static_cast<uint8_t>(text[end]);
-            if (!tbl.usable(ch)) break;
+            if (!tbl.usable(ch) || tbl.may_join(prev, ch)) break;
             w += tbl.kerning(prev, ch) + tbl.advance[ch];
             prev = ch;
         }
@@ -1659,7 +1750,8 @@ float FontEngine::kerning(uint32_t left_cp, uint32_t right_cp, FontFamily fam,
 #ifndef BRWSR_KRNL
     if (left_cp < 128u && right_cp < 128u) {
         std::shared_lock<std::shared_mutex> slk(_impl->mu);
-        if (const auto* tbl = _impl->find_ascii_table(fam, size_px, weight, italic, families)) return tbl->kerning(left_cp, right_cp);
+        const auto* tbl = _impl->find_ascii_table(fam, size_px, weight, italic, families);
+        if (tbl && !tbl->may_join(static_cast<uint8_t>(left_cp), static_cast<uint8_t>(right_cp))) return tbl->kerning(left_cp, right_cp);
     }
     std::unique_lock<std::shared_mutex> ulk(_impl->mu);
 #endif

@@ -25,7 +25,7 @@ enum class TextDirection : uint8_t {
 };
 
 struct ShapedGlyph {
-    uint32_t codepoint = 0; // above U+10FFFF the number of an emoji sequence, for glyph() of the same engine
+    uint32_t codepoint = 0; // above U+10FFFF the number of an emoji sequence or ligature, for glyph() of the same engine
     float x = 0.0f;
     float advance = 0.0f;
     bool rtl = false;
@@ -56,6 +56,9 @@ struct FontMetrics {
     float descent = 4.0f;
     float line_height = 18.0f;
 };
+
+// In a kerning table: the two may be the start of a ligature, so the text has to be shaped
+inline constexpr int16_t kMayJoin = -32768;
 
 struct AsciiMetricsSnapshot {
     float advance[128]{};

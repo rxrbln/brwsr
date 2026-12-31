@@ -198,6 +198,8 @@ enum class PropId : uint16_t {
     WebkitLineClamp,
     LineClamp,
     LetterSpacing,
+    FontVariant,
+    FontFeatureSettings,
     WordBreak,
     OverflowWrap,
     WordWrap,

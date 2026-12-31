@@ -432,6 +432,7 @@ struct FontFile::Tables {
     std::vector<uint8_t> bytes;
     FontBytes head, hhea, hmtx, maxp, cmap, glyf, loca, os2, gvar, avar, hvar, gsub, gpos, cblc, cbdt;
     std::vector<uint32_t> kern_lookups; // of gpos, in order
+    std::vector<uint32_t> liga_lookups; // of gsub, in order
     std::vector<Axis> axes;
     Cff cff;
     bool has_cff = false, symbol = false;
@@ -460,7 +461,8 @@ struct FontFile::Tables {
         if (!glyphs || !head.u16(18) || !hhea.u16(34) || hmtx.n == 0) return false;
         has_cff = cff2.n ? cff.load(cff2) : cff1.n && cff.load(cff1);
         choose_map();
-        find_kerning();
+        kern_lookups = feature_lookups(gpos, {tag("kern")});
+        liga_lookups = feature_lookups(gsub, {tag("liga"), tag("clig"), tag("rlig")});
         const uint32_t axis_count = fvar.u16(8), axis_size = fvar.u16(10);
         for (uint32_t i = 0; i < axis_count && axis_size >= 20; ++i) {
             const FontBytes a = fvar.sub(size_t{fvar.u16(4)} + size_t{i} * axis_size, 20);
@@ -581,24 +583,42 @@ struct FontFile::Tables {
         return 0;
     }
 
-    // The lookups of the feature "kern" for Latin or else for any script
-    void find_kerning() {
-        const FontBytes scripts = gpos.sub(gpos.u16(4)), features = gpos.sub(gpos.u16(6));
+    // The lookups of some features for Latin or else for any script, in their order
+    static std::vector<uint32_t> feature_lookups(FontBytes table, std::initializer_list<uint32_t> names) {
+        std::vector<uint32_t> out;
+        const FontBytes scripts = table.sub(table.u16(4)), features = table.sub(table.u16(6));
         FontBytes script;
-        for (uint32_t i = 0; gpos.n && i < scripts.u16(0); ++i) {
+        for (uint32_t i = 0; table.n && i < scripts.u16(0); ++i) {
             const uint32_t name = scripts.u32(2 + size_t{i} * 6);
             if (name == tag("latn") || (name == tag("DFLT") && !script.n)) script = scripts.sub(scripts.u16(6 + size_t{i} * 6));
         }
-        if (!script.n || !script.u16(0)) return;
+        if (!script.n || !script.u16(0)) return out;
         const FontBytes lang = script.sub(script.u16(0));
         for (uint32_t i = 0; i < lang.u16(4); ++i) {
             const size_t f = 2 + size_t{lang.u16(6 + size_t{i} * 2)} * 6;
-            if (f + 6 > features.n || features.u32(f) != tag("kern")) continue;
+            if (f + 6 > features.n || std::find(names.begin(), names.end(), features.u32(f)) == names.end()) continue;
             const FontBytes feature = features.sub(features.u16(f + 4));
-            for (uint32_t k = 0; k < feature.u16(2); ++k) kern_lookups.push_back(feature.u16(4 + size_t{k} * 2));
+            for (uint32_t k = 0; k < feature.u16(2); ++k) out.push_back(feature.u16(4 + size_t{k} * 2));
         }
-        std::sort(kern_lookups.begin(), kern_lookups.end());
-        kern_lookups.erase(std::unique(kern_lookups.begin(), kern_lookups.end()), kern_lookups.end());
+        std::sort(out.begin(), out.end());
+        out.erase(std::unique(out.begin(), out.end()), out.end());
+        return out;
+    }
+
+    // Calls fn(subtable) for the ligature subtables of a lookup.
+    template <typename F> void each_ligature_table(uint32_t lookup, F fn) const {
+        const FontBytes lookups = gsub.sub(gsub.u16(8));
+        if (!gsub.n || lookup >= lookups.u16(0)) return;
+        const FontBytes l = lookups.sub(lookups.u16(2 + size_t{lookup} * 2));
+        for (uint32_t k = 0; k < l.u16(4); ++k) {
+            FontBytes sub = l.sub(l.u16(6 + size_t{k} * 2));
+            uint32_t type = l.u16(0);
+            if (type == 7) { // extension
+                type = sub.u16(2);
+                sub = sub.sub(sub.u32(4));
+            }
+            if (type == 4 && sub.u16(0) == 1) fn(sub);
+        }
     }
 
     // Reads one pair adjustment subtable; false if it says nothing about the pair.
@@ -631,13 +651,15 @@ struct FontFile::Tables {
         return true;
     }
 
-    // Applies one ligature subtable to the glyphs.
-    static void ligate(FontBytes t, std::vector<uint32_t>& gids) {
-        if (t.u16(0) != 1) return;
+    static FontBytes ligature_set(FontBytes t, uint32_t gid) {
+        const int64_t at = coverage_index(t.sub(t.u16(2)), gid);
+        return at < 0 || at >= t.u16(4) ? FontBytes{} : t.sub(t.u16(6 + static_cast<size_t>(at) * 2));
+    }
+
+    // Applies one ligature subtable to the glyphs; `lengths` counts the glyphs that are in each.
+    static void ligate(FontBytes t, std::vector<uint32_t>& gids, std::vector<uint32_t>& lengths) {
         for (size_t at = 0; at < gids.size(); ++at) {
-            const int64_t set_index = coverage_index(t.sub(t.u16(2)), gids[at]);
-            if (set_index < 0 || set_index >= t.u16(4)) continue;
-            const FontBytes set = t.sub(t.u16(6 + static_cast<size_t>(set_index) * 2));
+            const FontBytes set = ligature_set(t, gids[at]);
             for (uint32_t i = 0; i < set.u16(0); ++i) {
                 const FontBytes lig = set.sub(set.u16(2 + size_t{i} * 2));
                 const uint32_t parts = lig.u16(2);
@@ -646,7 +668,10 @@ struct FontFile::Tables {
                 for (uint32_t k = 1; k < parts && same; ++k) same = lig.u16(4 + size_t{k - 1} * 2) == gids[at + k];
                 if (!same) continue;
                 gids[at] = lig.u16(0);
-                gids.erase(gids.begin() + static_cast<ptrdiff_t>(at) + 1, gids.begin() + static_cast<ptrdiff_t>(at + parts));
+                for (uint32_t k = 1; k < parts; ++k) lengths[at] += lengths[at + k];
+                const auto first = static_cast<ptrdiff_t>(at) + 1, last = static_cast<ptrdiff_t>(at + parts);
+                gids.erase(gids.begin() + first, gids.begin() + last);
+                lengths.erase(lengths.begin() + first, lengths.begin() + last);
                 break;
             }
         }
@@ -933,21 +958,30 @@ int32_t FontFile::kerning(uint32_t left, uint32_t right) const {
 }
 
 uint32_t FontFile::ligature(std::vector<uint32_t> gids) const {
-    const FontBytes lookups = _t->gsub.sub(_t->gsub.u16(8));
-    if (!_t->gsub.n) return 0;
-    for (uint32_t i = 0; i < lookups.u16(0) && gids.size() > 1; ++i) {
-        const FontBytes l = lookups.sub(lookups.u16(2 + size_t{i} * 2));
-        for (uint32_t k = 0; k < l.u16(4); ++k) {
-            FontBytes sub = l.sub(l.u16(6 + size_t{k} * 2));
-            uint32_t type = l.u16(0);
-            if (type == 7) { // extension
-                type = sub.u16(2);
-                sub = sub.sub(sub.u32(4));
-            }
-            if (type == 4) Tables::ligate(sub, gids);
-        }
-    }
+    std::vector<uint32_t> lengths(gids.size(), 1);
+    const uint32_t count = _t->gsub.n ? _t->gsub.sub(_t->gsub.u16(8)).u16(0) : 0;
+    for (uint32_t i = 0; i < count && gids.size() > 1; ++i) _t->each_ligature_table(i, [&](FontBytes t) { Tables::ligate(t, gids, lengths); });
     return gids.size() == 1 && gids[0] < _t->glyphs ? gids[0] : 0;
+}
+
+bool FontFile::has_ligatures() const { return !_t->liga_lookups.empty(); }
+const void* FontFile::identity() const { return _t.get(); }
+
+void FontFile::join(std::vector<uint32_t>& gids, std::vector<uint32_t>& lengths) const {
+    for (const uint32_t i : _t->liga_lookups) _t->each_ligature_table(i, [&](FontBytes t) { Tables::ligate(t, gids, lengths); });
+    for (uint32_t& gid : gids) if (gid >= _t->glyphs) gid = 0;
+}
+
+void FontFile::ligature_starts(uint32_t gid, std::vector<uint32_t>& second) const {
+    for (const uint32_t i : _t->liga_lookups) {
+        _t->each_ligature_table(i, [&](FontBytes t) {
+            const FontBytes set = Tables::ligature_set(t, gid);
+            for (uint32_t k = 0; k < set.u16(0); ++k) {
+                const FontBytes lig = set.sub(set.u16(2 + size_t{k} * 2));
+                if (lig.u16(2) > 1) second.push_back(lig.u16(4));
+            }
+        });
+    }
 }
 
 FontFile::Picture FontFile::picture(uint32_t gid, float em_px) const {

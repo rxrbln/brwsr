@@ -2718,6 +2718,8 @@ PropId lookup_prop_id(std::string_view p) {
         if (p == "font-family") return PropId::FontFamily;
         if (p == "font-style") return PropId::FontStyle;
         if (p == "font") return PropId::Font;
+        if (p == "font-variant" || p == "font-variant-ligatures") return PropId::FontVariant;
+        if (p == "font-feature-settings") return PropId::FontFeatureSettings;
         if (p == "flex") return PropId::Flex;
         if (p == "flex-direction") return PropId::FlexDirection;
         if (p == "flex-wrap") return PropId::FlexWrap;

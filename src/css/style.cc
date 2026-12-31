@@ -1480,6 +1480,8 @@ void apply_css_wide_keyword(ComputedStyle& st, const ComputedStyle* parent, Prop
     case PropId::WebkitLineClamp:
     case PropId::LineClamp: reset(&S::line_clamp); break;
     case PropId::LetterSpacing: inherit(&S::letter_spacing); break;
+    case PropId::FontVariant:
+    case PropId::FontFeatureSettings: inherit(&S::no_ligatures); break;
     case PropId::WordBreak:
     case PropId::OverflowWrap:
     case PropId::WordWrap: inherit(&S::word_break); break;
@@ -2080,6 +2082,15 @@ bool set_line_height(ComputedStyle& st, std::string_view val, float font_px, flo
         st.line_height_px = v; // the multiple follows when the font size is final
     }
     return true;
+}
+
+// CSS Text 3 §8.2: no common ligatures between spaced letters
+void finalize_ligatures(ComputedStyle& s) {
+    const bool on = s.no_ligatures == 0 && s.letter_spacing == 0.0f;
+    if (!s.font_families || s.font_families->ligatures == on) return;
+    auto list = std::make_shared<FontFamilyList>(*s.font_families);
+    list->ligatures = on;
+    s.font_families = std::move(list);
 }
 
 // Applies every declaration but custom properties, which resolve_custom_props() handles beforehand.
@@ -3604,6 +3615,23 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
             if (parse_int(val, n) && n > 0) st.line_clamp = n;
         }
         break;
+    case PropId::FontVariant: {
+        const auto words = split_css_tokens(val);
+        auto has = [&](std::string_view w) { return std::any_of(words.begin(), words.end(), [&](std::string_view t) { return ascii_ieq(t, w); }); };
+        st.no_ligatures = static_cast<uint8_t>((st.no_ligatures & 2u) | (has("none") || has("no-common-ligatures") ? 1u : 0u));
+        break;
+    }
+    case PropId::FontFeatureSettings: {
+        // "liga" 0, or off; without a value it is on
+        uint8_t off = 0;
+        for (std::string_view item : color_detail::split_top_level_commas(val)) {
+            const auto words = split_css_tokens(item);
+            if (words.size() < 2 || words[0].size() != 6 || words[0].substr(1, 4) != "liga") continue;
+            off = words[1] == "0" || ascii_ieq(words[1], "off") ? 2 : 0;
+        }
+        st.no_ligatures = static_cast<uint8_t>((st.no_ligatures & 1u) | off);
+        break;
+    }
     case PropId::LetterSpacing:
         if (ascii_ieq(val, "normal")) st.letter_spacing = 0.0f;
         else st.letter_spacing = parse_px_val(val, fp, root_font, vw, vh, 0.0f);
@@ -4743,6 +4771,7 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
         st.text_indent = parent->text_indent;
         st.white_space = parent->white_space;
         st.letter_spacing = parent->letter_spacing;
+        st.no_ligatures = parent->no_ligatures;
         st.word_break = parent->word_break;
         st.direction = parent->direction;
         st.writing_mode = parent->writing_mode;
@@ -5234,6 +5263,7 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
         };
         finalize_overflow(st);
         finalize_line_height(st);
+        finalize_ligatures(st);
         if (st.display != Display::None && !sprites) {
             if (rule_index.has_counters || !st.counter_reset.empty() || !st.counter_increment.empty())
                 apply_counters(st, counters, parent_saves);
@@ -5283,6 +5313,7 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
                 }
                 finalize_overflow(*ps);
                 finalize_line_height(*ps);
+                finalize_ligatures(*ps);
                 if (ps->display == Display::None) return nullptr;
                 if (rule_index.has_counters || !ps->counter_reset.empty() || !ps->counter_increment.empty()) {
                     std::vector<CounterSave> pseudo_saves;
