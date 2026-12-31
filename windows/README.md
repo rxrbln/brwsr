@@ -3,7 +3,7 @@
 Copyright (C) 2026 René Rebe <rene@exactco.de>
 
 Use Debian 13 with g++-mingw-w64-x86-64-posix, binutils-mingw-w64-x86-64,
-GNU Make, Python 3, curl, tar, zstd, zip and unzip. Run these commands from the
+GNU Make, patch, Python 3, curl, tar, zstd, zip and unzip. Run these commands from the
 brwsr root.
 
 ```sh
@@ -61,9 +61,12 @@ For an online smoke test, open these pages in the address bar.
 The default Windows build enables the embedded rivr JIT. The adapter in
 `windows/rivr/embed.py` generates a browser VM under `build/win/generated`
 without the POSIX Node.js shell and event loop. It depends on the source
-layout of the pinned rivr revision. The Windows build also enables rivr's
-WebAssembly JIT. The Windows entry point initializes C++ thread cleanup
-before the browser or JIT starts worker threads.
+layout of the pinned rivr revision. It generates MinGW adapters for aligned
+allocation, stack limits and regular expressions. The Windows build applies
+`windows/rivr/jit.patch` to a build-local copy of the linker so recompiled
+functions can update their callers while code and unwind data stay read-only.
+The default build also enables rivr's WebAssembly JIT. The Windows entry point
+initializes C++ thread cleanup before the browser or JIT starts worker threads.
 
 Windows appends diagnostics to `%TEMP%\brwsr-crash.log`. Each entry includes
 the UTC time, PE build timestamp, process ID and thread ID. Native exceptions

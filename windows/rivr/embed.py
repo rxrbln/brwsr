@@ -24,7 +24,7 @@ for header in ('arpa/inet.h', 'netdb.h', 'netinet/in.h', 'poll.h', 'pwd.h',
                'sys/socket.h', 'sys/utsname.h', 'sys/wait.h'):
     js = js.replace(f'#include <{header}>\n', '')
 for first, stop in (
-    ('// --- Node.js path module', 'static JSVal natGlobalGet('),
+    ('// --- Node.js path module', 'static bool globalOnTarget('),
     ('// --- Node.js process global', '// --- Node.js EventEmitter'),
     ('// --- Node.js os (', '// --- eval, new Function'),
     ('  if (enableNodeHostAPIs) {\n    // Live Proxy-backed process.env', '  initTier1Builtins();'),
@@ -79,10 +79,15 @@ for reason in ('Uncaught exception', 'Uncaught [exception]'):
 js = replace_once(js, '    exit(1);\n  }\n  void expect(int k)',
                   '    report_windows_js_error("Parser error", msg, true);\n    exit(1);\n  }\n  void expect(int k)')
 
-# Trace the first completed native invocation when BRWSR_JIT_STATS=1 is set so
-# code generation and execution are independently observable.
-js = replace_once(js, 'stats = std::getenv("BRWSR_JIT_STATS") != nullptr;',
-                  'stats = std::getenv("BRWSR_JIT_STATS") != nullptr;\n  bool reportedNative = false;')
+# Regular expressions have a native compiler independent of the JS tiering flag.
+regex_jit = section(js, '    if (jitProg.supported && maxGrps >= ngrps) {', '    if (isPureLit) {')
+js = replace_once(js, regex_jit, '#ifndef BRWSR_NO_NATIVE_JIT\n' + regex_jit + '#endif\n')
+compile_start = section(js, '[[gnu::cold]] bool JSRuntime::jitCompileBatch(', '\n')
+js = replace_once(js, compile_start, compile_start + '\n#ifdef BRWSR_NO_NATIVE_JIT\n  return false;\n#endif')
+# The existing --stats flag prints compilation details. Trace the first
+# completed native invocation as well so code generation and execution are
+# independently observable with BRWSR_JIT_STATS=1.
+js = replace_once(js, 'stats = false;', 'stats = std::getenv("BRWSR_JIT_STATS") != nullptr; bool reportedNative = false;')
 for call in ('proto->jitEntry(this, cl, thisVal, args, argc)', 'it->second(this, cl, thisVal, locCopy.data())'):
     statement = f'JSVal r = {call};'
     js = replace_once(js, statement, statement + r"""
@@ -92,4 +97,21 @@ for call in ('proto->jitEntry(this, cl, thisVal, args, argc)', 'it->second(this,
       }""")
 
 out = Path(sys.argv[1])
+slab = (vm / 'vm_slab.h').read_text()
+slab = replace_once(slab, 'std::free(h);', '_aligned_free(h);')
+slab = replace_once(slab, 'posix_memalign(&raw, ALIGN, ALIGN) != 0 || !raw',
+                    '!(raw = _aligned_malloc(ALIGN, ALIGN))')
+(out.parent / 'vm_slab.h').write_text('#include <malloc.h>\n' + slab)
+regex = replace_once((vm / 'vm_regex_jit.h').read_text(), '= &std::memchr;', '= &vmReHostMemchr;')
+(out.parent / 'vm_regex_jit.h').write_text(regex)
+# Keep the VM's stack guard on Windows 8 and later.
+jit = (vm / 'vm_jit.h').read_text()
+jit = replace_once(jit, 'inline uintptr_t vmGetStackLimit(size_t reserveBytes = 512u * 1024u) {', """
+extern "C" __declspec(dllimport) void __stdcall GetCurrentThreadStackLimits(uintptr_t*, uintptr_t*);
+inline uintptr_t vmGetStackLimit(size_t reserveBytes = 512u * 1024u) {
+  uintptr_t low = 0, high = 0;
+  GetCurrentThreadStackLimits(&low, &high);
+  return low + std::min(reserveBytes, (high - low) / 4);
+""")
+(out.parent / 'vm_jit.h').write_text(jit)
 out.write_text(js)
