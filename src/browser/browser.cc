@@ -492,6 +492,7 @@ void Browser::close_document() {
     _find_active = -1;
     _animated_nodes.clear();
     _layout.reset();
+    _truncated_layout_reported = _retry_truncated_layout = false;
     _styles.clear();
     _style_rule_cache.clear();
     clear_svg_raster_cache();
@@ -2515,12 +2516,20 @@ void Browser::flush_layout() {
         _layout = compute_layout(*_doc, _styles, _fonts, _images, _layout_w, _layout_h);
         _content_w = _layout ? std::max(_layout->border_box.w, _layout->scroll_w) : _layout_w;
         _content_h = _layout ? std::max(_layout->border_box.h, _layout->scroll_h) : _layout_h;
+        // Cut short with a script below on the stack: update() lays out again with all of the stack
+        _retry_truncated_layout = _layout && _layout->truncated;
         _doc->dirty_layout = false;
         _doc->dirty_paint = true;
         _layout_notified = false;
         _layout_node_died = false;
     }
     _in_layout_query = false;
+}
+
+void Browser::report_truncated_layout(const LayoutBox* root) {
+    if (!root || !root->truncated || _truncated_layout_reported) return;
+    _truncated_layout_reported = true;
+    log_console("[warning] Elements are nested too deeply: the innermost ones are not displayed");
 }
 
 Node* Browser::hit_node(float doc_x, float doc_y) {
@@ -4470,6 +4479,8 @@ void Browser::update() {
     if (_doc->needs_style_recompute()) {
         recompute_styles();
     }
+    if (_retry_truncated_layout) _doc->dirty_layout = true;
+    _retry_truncated_layout = false;
     if (_doc->dirty_layout || !_layout || !_layout_notified || _doc->resources_dirty || !_fonts_synced) {
         if (_doc->resources_dirty || !_fonts_synced) {
             load_web_fonts();
@@ -4480,6 +4491,7 @@ void Browser::update() {
         if (_doc->dirty_layout || !_layout) {
             _layout = compute_layout(*_doc, _styles, _fonts, _images, _layout_w, _layout_h);
             _layout_node_died = false;
+            report_truncated_layout(_layout.get());
             if (_has_deferred_lazy_images && !_headless && _layout) {
                 // Now that layout boxes exist, load any loading="lazy" images near the initial viewport
                 collect_visible_images();
@@ -5108,6 +5120,7 @@ void Browser::flush_iframe_layout_if_dirty(Node* target_node) {
             if (!st.layout || target_doc->dirty_layout) {
                 st.layout = compute_layout(*target_doc, st.styles, _fonts, st.images,
                                            static_cast<float>(st.width), static_cast<float>(st.height));
+                st.retry_truncated_layout = st.layout && st.layout->truncated;
                 target_doc->dirty_layout = false;
                 target_doc->dirty_paint = true;
             }
@@ -5338,6 +5351,7 @@ void Browser::load_iframes(bool allow_remote) {
             saved.styles = compute_styles(*n->iframe_doc, saved.sheets, menv, &saved.rule_cache);
             saved.layout = compute_layout(*n->iframe_doc, saved.styles, _fonts, saved.images,
                                           static_cast<float>(saved.width), static_cast<float>(saved.height));
+            report_truncated_layout(saved.layout.get());
             n->iframe_doc->dirty_style = false;
             n->iframe_doc->has_subtree_dirty_style = false;
             n->iframe_doc->dirty_layout = false;
@@ -5406,6 +5420,8 @@ void Browser::render_dirty_iframes() {
         if (sdoc->stylesheets_dirty || !it->second.sheets_synced) {
             sync_iframe_stylesheets(n, it->second, mono_ms() + 2000);
         }
+        if (it->second.retry_truncated_layout) sdoc->dirty_layout = true;
+        it->second.retry_truncated_layout = false;
         if (!n->media_image || !it->second.layout || size_changed || sdoc->needs_style_recompute() || sdoc->dirty_layout || sdoc->dirty_paint) {
             MediaEnv menv{static_cast<float>(iw), static_cast<float>(ih), _dpr, is_touch_device()};
             if (it->second.styles.empty() || size_changed || sdoc->needs_style_recompute()) {
@@ -5418,6 +5434,7 @@ void Browser::render_dirty_iframes() {
                 it->second.layout = compute_layout(*sdoc, it->second.styles, _fonts, it->second.images,
                                                    static_cast<float>(iw), static_cast<float>(ih));
                 sdoc->dirty_layout = false;
+                report_truncated_layout(it->second.layout.get());
             }
             DisplayList sdl;
             build_display_list(it->second.layout.get(), sdl, /*transparent_canvas=*/true);

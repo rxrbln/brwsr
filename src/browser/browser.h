@@ -370,6 +370,7 @@ private:
                                        int detail, Node* related) const;
     DomKeyboardEvent make_keyboard_event(const InputEvent& ev) const;
     void flush_layout();
+    void report_truncated_layout(const LayoutBox* root);
     bool layout_has_dead_nodes() const { return _layout_node_died && _doc && _doc->dirty_layout; }
     // The layout tree holds raw node pointers: look nodes up through this, not through _layout.
     Node* hit_node(float doc_x, float doc_y);
@@ -393,6 +394,8 @@ private:
     bool  _headless = false;
     bool  _destroying = false;
     bool _in_layout_query = false;
+    bool _truncated_layout_reported = false;
+    bool _retry_truncated_layout = false;
     bool _layout_node_died = false;
     DeviceProfile _profile = DeviceProfile::Desktop;
     float _dpr = 1.0f;
@@ -427,6 +430,7 @@ private:
         std::vector<Stylesheet> sheets;
         std::vector<std::string> loaded_sheet_keys;
         bool sheets_synced = false;
+        bool retry_truncated_layout = false; // see _retry_truncated_layout
         std::shared_ptr<Document> doc_keepalive;
         StyleMap styles;
         std::unique_ptr<LayoutBox> layout;

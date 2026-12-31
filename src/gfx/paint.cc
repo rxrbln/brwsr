@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "gfx/paint.h"
+#include "core/stack.h"
 #include "core/str.h"
 #include "core/url.h"
 #include "gfx/display_index.h"
@@ -92,6 +93,7 @@ bool box_clip_rect(const LayoutBox& box, Rect& out_pb, CornerRadii& out_radii) {
 
 void accumulate_subtree_bounds(const LayoutBox& box, bool stop_at_positioned,
                                float& x0, float& y0, float& x1, float& y1) {
+    if (stack_low()) return;
     const Rect& r = box.border_box;
     if (r.w > 0.0f && r.h > 0.0f) {
         x0 = std::min(x0, r.x);
@@ -1205,6 +1207,7 @@ void collect_sc_layers(const LayoutBox& parent, float inherited_opacity, bool in
                        std::vector<ScLayer>& neg_sc, std::vector<ScLayer>& zero_pos,
                        std::vector<ScLayer>& pos_sc, std::vector<ScLayer>& sticky_sc,
                        std::vector<ScLayer>& fixed_sc) {
+    if (stack_low()) return;
     const bool pfg = is_flex_or_grid_container(parent);
     for_each_paint_child(parent, [&](const LayoutBox* ch) {
         const auto& cst = ch->style;
@@ -1276,6 +1279,7 @@ void collect_sc_layers(const LayoutBox& parent, float inherited_opacity, bool in
 }
 
 void paint_normal_flow_children(const LayoutBox& parent, std::vector<DrawCmd>& out, float inherited_opacity) {
+    if (stack_low()) return;
     const bool pfg = is_flex_or_grid_container(parent);
     for_each_paint_child(parent, [&](const LayoutBox* ch) {
         const auto& cst = ch->style;
@@ -1298,7 +1302,7 @@ void paint_stacking_context(const LayoutBox& box, std::vector<DrawCmd>& target,
                             PaintScratch& scratch, std::vector<LayerPtr>& effects, size_t sc_depth,
                             bool has_clip, Rect clip_rect) {
     const auto& st = box.style;
-    if (st.visually_hidden) return;
+    if (st.visually_hidden || stack_low()) return;
     if (inherited_opacity * st.opacity <= 0.0f) return;
     const float op = inherited_opacity; // the context's own opacity applies to its layer
 

@@ -5,6 +5,7 @@
 #include "layout/layout.h"
 #include "abi/utf8.h"
 #include "core/memory_profile.h"
+#include "core/stack.h"
 #include "core/str.h"
 #include "gfx/svg.h"
 
@@ -113,20 +114,20 @@ void hash_fnv1a_bytes(uint64_t& h, std::string_view s) {
     h *= 1099511628211ull;
 }
 
-void hash_svg_rec(const Node* n, uint64_t& h, int depth = 0) {
-    if (!n || depth > 32) return;
-    h ^= static_cast<uint64_t>(n->type);
-    h *= 1099511628211ull;
-    if (n->is_element()) {
-        hash_fnv1a_bytes(h, n->tag);
-        for (const auto& kv : n->attrs) {
-            hash_fnv1a_bytes(h, kv.first);
-            hash_fnv1a_bytes(h, kv.second);
+void hash_svg(const Node* top, uint64_t& h) {
+    walk_nodes(top, false, [&](const Node* n) {
+        h ^= static_cast<uint64_t>(n->type);
+        h *= 1099511628211ull;
+        if (n->is_element()) {
+            hash_fnv1a_bytes(h, n->tag);
+            for (const auto& kv : n->attrs) {
+                hash_fnv1a_bytes(h, kv.first);
+                hash_fnv1a_bytes(h, kv.second);
+            }
+        } else if (n->is_text()) {
+            hash_fnv1a_bytes(h, n->text);
         }
-        for (const auto& ch : n->children) hash_svg_rec(ch.get(), h, depth + 1);
-    } else if (n->is_text()) {
-        hash_fnv1a_bytes(h, n->text);
-    }
+    });
 }
 
 struct SvgCacheKey {
@@ -216,7 +217,7 @@ size_t svg_cache_byte_budget() {
 
 std::shared_ptr<Image> lookup_svg_cached(const Node* node, int tw, int th, Color svg_col) {
     uint64_t chash = 14695981039346656037ull;
-    hash_svg_rec(node, chash, 0);
+    hash_svg(node, chash);
     const uint32_t rgba = (static_cast<uint32_t>(svg_col.r) << 24) |
                           (static_cast<uint32_t>(svg_col.g) << 16) |
                           (static_cast<uint32_t>(svg_col.b) << 8) |
@@ -237,7 +238,7 @@ std::shared_ptr<Image> lookup_svg_cached(const Node* node, int tw, int th, Color
 
 std::shared_ptr<Image> rasterize_svg_cached(const Node* node, int tw, int th, Color svg_col, FontEngine* fonts) {
     uint64_t chash = 14695981039346656037ull;
-    hash_svg_rec(node, chash, 0);
+    hash_svg(node, chash);
     const uint32_t rgba = (static_cast<uint32_t>(svg_col.r) << 24) |
                           (static_cast<uint32_t>(svg_col.g) << 16) |
                           (static_cast<uint32_t>(svg_col.b) << 8) |
@@ -304,10 +305,10 @@ void collect_svg_id_refs(std::string_view val, std::vector<std::string>& out_ref
     }
 }
 
-std::unique_ptr<Node> clone_svg_node_rec(const Node* src, int depth, int& budget,
+std::unique_ptr<Node> clone_svg_node_rec(const Node* src, int& budget,
                                          std::unordered_set<std::string>& local_ids,
                                          std::vector<std::string>& ref_ids) {
-    if (!src || depth > 128 || budget <= 0) return nullptr;
+    if (!src || budget <= 0 || stack_low()) return nullptr;
     --budget;
     auto dst = std::make_unique<Node>();
     dst->type = src->type;
@@ -332,7 +333,7 @@ std::unique_ptr<Node> clone_svg_node_rec(const Node* src, int depth, int& budget
     }
     for (const auto& ch : src->children) {
         if (budget <= 0) break;
-        if (auto c = clone_svg_node_rec(ch.get(), depth + 1, budget, local_ids, ref_ids)) {
+        if (auto c = clone_svg_node_rec(ch.get(), budget, local_ids, ref_ids)) {
             c->parent = dst.get();
             dst->children.push_back(std::move(c));
         }
@@ -345,7 +346,7 @@ std::shared_ptr<const Node> clone_svg_subtree_detached(const Node* svg_node) {
     int budget = 20000;
     std::unordered_set<std::string> local_ids;
     std::vector<std::string> ref_ids;
-    auto root = clone_svg_node_rec(svg_node, 0, budget, local_ids, ref_ids);
+    auto root = clone_svg_node_rec(svg_node, budget, local_ids, ref_ids);
     if (!root) return nullptr;
 
     // If the inline <svg> references external #id symbols/gradients/clipPaths in its Document,
@@ -361,7 +362,7 @@ std::shared_ptr<const Node> clone_svg_subtree_detached(const Node* svg_node) {
             if (rid.empty() || local_ids.find(rid) != local_ids.end()) continue;
             local_ids.insert(rid);
             if (const Node* target = doc->get_element_by_id(rid)) {
-                if (auto tc = clone_svg_node_rec(target, 1, budget, local_ids, ref_ids)) {
+                if (auto tc = clone_svg_node_rec(target, budget, local_ids, ref_ids)) {
                     if (!ext_defs) {
                         ext_defs = std::make_unique<Node>();
                         ext_defs->type = NodeType::Element;
@@ -433,6 +434,9 @@ struct SubgridTracks {
     float row_gap = 0.0f;
 };
 
+// Keeps the locals of rare branches out of the frame of recursive functions.
+#define NOINLINE_LAMBDA __attribute__((noinline))
+
 struct LayoutCtx {
     const StyleMap&   styles;
     FontEngine&       fonts;
@@ -494,8 +498,7 @@ struct LayoutCtx {
     };
     mutable std::array<FontMruEntry, 8> font_mru{};
     mutable uint8_t font_mru_count = 0;
-    int layout_depth = 0;
-    static constexpr int kMaxLayoutDepth = 512;
+    mutable bool truncated = false; // stack_low() cut off part of the tree
 
     const AsciiMetricsSnapshot& get_font_snap(FontFamily fam, float size_px, int weight, bool italic,
                                               const FontFamilyList* families = nullptr) const {
@@ -885,8 +888,12 @@ struct LayoutCtx {
     };
 
     void collect_inline_pieces(const Node* node, std::vector<InlinePiece>& out, float avail_w, float containing_h,
-                               float cur_opacity = 1.0f, int depth = 0) {
-        if (!node || depth >= kMaxLayoutDepth) return;
+                               float cur_opacity = 1.0f) {
+        if (!node) return;
+        if (stack_low()) {
+            truncated = true;
+            return;
+        }
         if (node->is_text()) {
             const Node* pnode = node->parent ? node->parent : node;
             const auto& pst = style_of(pnode);
@@ -956,7 +963,7 @@ struct LayoutCtx {
         std::vector<const Node*> chs;
         collect_flow_children(node, chs);
         for (const Node* ch : chs)
-            collect_inline_pieces(ch, out, avail_w, containing_h, next_opacity, depth + 1);
+            collect_inline_pieces(ch, out, avail_w, containing_h, next_opacity);
         if (styled_inline) {
             float px = len(st.padding.left, avail_w, st.font_size);
             float py = len(st.padding.top, avail_w, st.font_size);
@@ -3409,8 +3416,12 @@ struct LayoutCtx {
             if (!ar.cells.empty()) rows.push_back(std::move(ar));
             loose.clear();
         };
-        std::function<void(const Node*, const Node*, int)> walk = [&](const Node* n, const Node* cur_sec, int depth) {
-            if (!n || depth >= kMaxLayoutDepth) return;
+        std::function<void(const Node*, const Node*)> walk = [&](const Node* n, const Node* cur_sec) {
+            if (!n) return;
+            if (stack_low()) {
+                truncated = true;
+                return;
+            }
             for (const auto& ch : n->children) {
                 if (ch->is_element()) {
                     const auto& cst = style_of(ch.get());
@@ -3424,7 +3435,7 @@ struct LayoutCtx {
                         rows.push_back(std::move(rg));
                     } else if (ch->tag == "thead" || ch->tag == "tbody" || ch->tag == "tfoot") {
                         flush_loose(cur_sec);
-                        walk(ch.get(), ch.get(), depth + 1);
+                        walk(ch.get(), ch.get());
                     } else if (ch->tag == "colgroup" || ch->tag == "col" || ch->tag == "caption") {
                         continue;
                     } else {
@@ -3436,7 +3447,7 @@ struct LayoutCtx {
             }
             flush_loose(cur_sec);
         };
-        walk(tbl, nullptr, 0);
+        walk(tbl, nullptr);
         return rows;
     }
 
@@ -3960,12 +3971,7 @@ struct LayoutCtx {
                                                    std::vector<FloatRect>* bfc_floats = nullptr) {
         const SubgridTracks* subgrid = pending_subgrid;
         pending_subgrid = nullptr;
-        if (!node || layout_depth >= kMaxLayoutDepth) return nullptr;
-        struct DepthGuard {
-            int& d;
-            explicit DepthGuard(int& v) : d(v) { ++d; }
-            ~DepthGuard() { --d; }
-        } depth_guard{layout_depth};
+        if (!node) return nullptr;
         const auto& st = style_of(node);
         if (st.display == Display::None) return nullptr;
 
@@ -4107,6 +4113,7 @@ struct LayoutCtx {
             // Inline <svg> rasterization is deferred until finalize_box() (or on-demand at paint/tile-raster
             // for below-the-fold SVGs) so intermediate flex/grid measurement passes never waste CPU rasterizing.
         } else if (node->is_element() && (node->tag == "img" || node->tag == "video" || node->tag == "canvas" || node->tag == "iframe")) {
+            [&]() NOINLINE_LAMBDA {
             bool def_h = has_definite_h(st.height, containing_h);
             if (auto img = find_img_for(node)) {
                 box->image = std::move(img);
@@ -4151,7 +4158,9 @@ struct LayoutCtx {
                 }
                 box->content_box.h = ah;
             }
+            }();
         } else if (node->is_element() && (node->tag == "input" || node->tag == "textarea" || node->tag == "select")) {
+            [&]() NOINLINE_LAMBDA {
             std::string_view type = node->attr("type");
             if (node->tag == "input" && (ascii_ieq(type, "radio") || ascii_ieq(type, "checkbox"))) {
                 box->pad_t = box->pad_r = box->pad_b = box->pad_l = 0.0f;
@@ -4269,6 +4278,9 @@ struct LayoutCtx {
                     box->content_box.h = lh;
                 }
             }
+            }();
+        } else if (stack_low()) {
+            truncated = true; // the box stays, without its content
         } else if (st.display == Display::Flex || st.display == Display::InlineFlex) {
             layout_flex(*box, content_x, content_y, content_w, child_ch, deferred_out_of_flow);
         } else if (st.display == Display::Grid || st.display == Display::InlineGrid) {
@@ -4276,6 +4288,7 @@ struct LayoutCtx {
         } else if (st.display == Display::Table) {
             layout_table(*box, content_x, content_y, content_w);
         } else if (st.writing_mode != WritingMode::HorizontalTb) {
+            [&]() NOINLINE_LAMBDA {
             // CSS Writing Modes L3: vertical-rl / vertical-lr block & inline vertical flow
             const bool is_rl = (st.writing_mode == WritingMode::VerticalRl);
             std::vector<const Node*> raw_children;
@@ -4369,6 +4382,7 @@ struct LayoutCtx {
                     }
                 }
             }
+            }();
         } else {
             // Block Formatting Context with float: left/right, clear, CSS 2.1 §8.3.1 sibling margin collapsing, and inline groups
             float cur_y = content_y;
@@ -4444,6 +4458,7 @@ struct LayoutCtx {
             };
 
             if (st.display == Display::ListItem && st.list_marker && st.float_mode == FloatMode::None) {
+            [&]() NOINLINE_LAMBDA {
                 InlineRun bullet;
                 bullet.node = node;
                 bullet.text = "\xE2\x80\xA2";
@@ -4454,9 +4469,11 @@ struct LayoutCtx {
                 bullet.font_families = st.font_families;
                 bullet.visible = st.visible;
                 box->inline_runs.push_back(std::move(bullet));
+            }();
             }
 
             if (st.before_style && !is_out_of_flow(*st.before_style) && is_block_level(st.before_style->display)) {
+            [&]() NOINLINE_LAMBDA {
                 if (auto pb = layout_pseudo_box(node, *st.before_style, content_w, child_ch, content_x, cur_y, box->dom_order)) {
                     cur_y += pb->mar_t + pb->border_box.h;
                     prev_pos_mar = std::max(0.0f, pb->mar_b);
@@ -4464,6 +4481,7 @@ struct LayoutCtx {
                     has_prev_mar = true;
                     box->children.push_back(std::move(pb));
                 }
+            }();
             }
 
             for (const Node* ch : raw_children) {
@@ -4559,6 +4577,7 @@ struct LayoutCtx {
             flush_inlines();
 
             if (st.after_style && !is_out_of_flow(*st.after_style) && is_block_level(st.after_style->display)) {
+            [&]() NOINLINE_LAMBDA {
                 if (auto pb = layout_pseudo_box(node, *st.after_style, content_w, child_ch, content_x, cur_y, end_order_of(node))) {
                     float coll_pos = has_prev_mar ? std::max(prev_pos_mar, std::max(0.0f, pb->mar_t)) : std::max(0.0f, pb->mar_t);
                     float coll_neg = has_prev_mar ? std::min(prev_neg_mar, std::min(0.0f, pb->mar_t)) : std::min(0.0f, pb->mar_t);
@@ -4571,6 +4590,7 @@ struct LayoutCtx {
                     has_prev_mar = true;
                     box->children.push_back(std::move(pb));
                 }
+            }();
             }
             flush_prev_mar();
 
@@ -4652,6 +4672,7 @@ struct LayoutCtx {
         // CSS Overflow L3: compute overflow content extents (scroll_w/scroll_h) and apply
         // sub-container scroll offset (-node->scroll_left, -node->scroll_top) to children & inline runs
         if (has_scroll_overflow(st) && node->is_element() && node->tag != "html" && node->tag != "body") {
+            [&]() NOINLINE_LAMBDA {
             const float pb_x = box->border_box.x + st.border_left;
             const float pb_y = box->border_box.y + st.border_top;
             const float client_w = std::max(0.0f, box->border_box.w - st.border_left - st.border_right);
@@ -4698,6 +4719,7 @@ struct LayoutCtx {
                         offset_tree(*ch, -sx, -sy);
                 }
             }
+            }();
         }
 
         if (st.position == Position::Relative) {
@@ -4948,7 +4970,7 @@ std::unique_ptr<LayoutBox> compute_layout(const Document& doc,
                                           float viewport_h) {
     std::vector<PendingOof> root_pending_abs;
     std::vector<PendingOof> root_pending_fixed;
-    LayoutCtx ctx{styles, fonts, images, viewport_w, viewport_h, 16.0f, {}, {}, &root_pending_abs, &root_pending_fixed, nullptr, {}, {}, {}, {}, {}, {}, 0, 0};
+    LayoutCtx ctx{styles, fonts, images, viewport_w, viewport_h, 16.0f, {}, {}, &root_pending_abs, &root_pending_fixed, nullptr, {}, {}, {}, {}, {}, {}, 0, false};
     Node* root_elem = doc.document_element();
     if (!root_elem) return nullptr;
 
@@ -5124,6 +5146,7 @@ std::unique_ptr<LayoutBox> compute_layout(const Document& doc,
             b.visual_bounds = {x0, y0, std::max(0.0f, x1 - x0), std::max(0.0f, y1 - y0)};
         };
         finalize_box(*root_box, true, true);
+        root_box->truncated = ctx.truncated;
         root_box->scroll_w = std::max(root_box->border_box.w, doc_max_r - root_box->border_box.x);
         root_box->scroll_h = std::max(root_box->border_box.h, doc_max_b - root_box->border_box.y);
     }

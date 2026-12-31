@@ -743,6 +743,59 @@ void test_handlers_destroy_target() {
     CHECK(fired > 300);
 }
 
+// Boxes are laid out as deep as the stack allows. The page works on without the rest.
+void deep_layout(int levels, bool complete = false) {
+    InputPage p("<div id=r></div><p id=after>after</p><script>var leaf = document.createElement('p'), e = leaf; leaf.textContent = 'x';"
+                "for (var i = 0; i < " + std::to_string(levels) + "; ++i) { var d = document.createElement('div'); d.appendChild(e); e = d; }"
+                "var r = document.getElementById('r'); r.appendChild(e);</script>");
+    p.b.tick_frame(true, 0.016f);
+    std::string out;
+    CHECK(p.b.js_engine().eval("leaf.getBoundingClientRect().height > 0", &out));
+    CHECK(!complete || out == "true");
+    CHECK(p.b.js_engine().eval("leaf.scrollIntoView(); leaf.offsetTop; leaf.click(); r.getBoundingClientRect().width > 0", &out) && out == "true");
+    CHECK(p.b.js_engine().eval("document.getElementById('after').getBoundingClientRect().height > 0", &out) && out == "true");
+    // From a script that has used up most of the stack itself, then again with all of it
+    p.b.js_engine().eval("function f(n) { try { return f(n + 1); } catch (e) { return r.getBoundingClientRect().width; } }"
+                         "leaf.textContent = 'y'; f(0)");
+    p.send(EventType::MouseMove, 5, 5);
+    p.b.click_at(5, 5);
+    p.b.update();
+    p.b.tick_frame(true, 0.016f);
+    CHECK(p.b.js_engine().eval("leaf.getBoundingClientRect().height > 0", &out) && (!complete || out == "true"));
+    CHECK(p.b.js_engine().eval("r.innerHTML = '<svg id=s width=20 height=20>' + '<g>'.repeat(5000) + '<rect width=9 height=9 />'; 1"));
+    p.b.update();
+    p.b.tick_frame(true, 0.016f);
+}
+
+// Reads in a frame which is too deep for any stack do not lay it out again and again.
+void test_deep_frame_reads() {
+    InputPage p("<iframe id=f srcdoc='<!doctype html><body><div id=r></div><p id=q>q</p>'></iframe>");
+    CHECK(p.eval("var fd = document.getElementById('f').contentDocument, leaf = fd.createElement('p'), e = leaf; leaf.textContent = 'x';"
+                 "for (var i = 0; i < 50000; ++i) { var d = fd.createElement('div'); d.appendChild(e); e = d; }"
+                 "fd.getElementById('r').appendChild(e); var q = fd.getElementById('q'); q.nodeName") == "P");
+    const std::string read = "for (var i = 0; i < N; ++i) q.getBoundingClientRect().height; q.getBoundingClientRect().height > 0";
+    auto ms = [&](const char* n) {
+        const std::clock_t t0 = std::clock();
+        CHECK(p.eval(std::string(read).replace(read.find('N'), 1, n)) == "true");
+        return cpu_ms_since(t0);
+    };
+    const double first = ms("1"), many = ms("100");
+    CHECK(many < first * 10 + 20);
+    p.b.update();
+    p.b.tick_frame(true, 0.016f);
+    CHECK(ms("100") < first * 10 + 20);
+}
+
+void test_deep_layout() {
+    auto all = [] {
+        deep_layout(1000, true);
+        deep_layout(5000);
+        deep_layout(50000);
+    };
+    all();
+    std::thread(all).join();
+}
+
 // A load that stops at any of its cancel points leaves a browser that can go on.
 void test_cancelled_load() {
     const Url u = Url::parse("http://127.0.0.1:1/");
@@ -862,6 +915,8 @@ void run_life_tests() {
     test_cross_site_frame_event_handlers();
     test_deep_script_tree();
     test_deep_tree_in_browser();
+    test_deep_layout();
+    test_deep_frame_reads();
     test_cancelled_load();
     test_handlers_destroy_target();
     test_hover_path_survives_handlers();

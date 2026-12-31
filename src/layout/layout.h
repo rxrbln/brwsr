@@ -54,6 +54,7 @@ struct LayoutBox {
 
     // Scrollable sub-container overflow content extents & clamped scroll offset
     float scroll_w = 0.0f;
+    bool truncated = false; // root only: the stack was too small for all levels of the page
     float scroll_h = 0.0f;
     float scroll_left = 0.0f;
     float scroll_top = 0.0f;
