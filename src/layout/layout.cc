@@ -628,6 +628,34 @@ struct LayoutCtx {
         return (it != styles.end()) ? it->second : kDefault;
     }
 
+    std::unordered_map<const Node*, int> list_ordinals{};
+
+    // HTML ordinal value of a list item; the first request numbers its whole list.
+    int list_ordinal(const Node* item) {
+        if (auto it = list_ordinals.find(item); it != list_ordinals.end()) return it->second;
+        auto is_list = [](const Node* n) { return n->tag == "ol" || n->tag == "ul" || n->tag == "menu"; };
+        const Node* owner = item->parent;
+        while (owner && !is_list(owner)) owner = owner->parent;
+        if (!owner) owner = item->parent;
+        std::vector<const Node*> items;
+        walk_nodes(owner, false, [&](const Node* n) {
+            if (n == owner) return true;
+            const Display d = n->is_element() ? style_of(n).display : Display::None;
+            if (d == Display::ListItem) items.push_back(n);
+            return d != Display::None && !is_list(n);
+        });
+        const bool ol = owner && owner->tag == "ol";
+        const bool reversed = ol && owner->has_attr("reversed");
+        int next = reversed ? static_cast<int>(items.size()) : 1;
+        if (ol && owner->has_attr("start")) parse_int(owner->attr("start"), next);
+        for (const Node* n : items) {
+            if (n->tag == "li" && n->has_attr("value")) parse_int(n->attr("value"), next);
+            list_ordinals[n] = next;
+            next = static_cast<int>(static_cast<unsigned>(next) + (reversed ? -1u : 1u));
+        }
+        return list_ordinals.emplace(item, 1).first->second;
+    }
+
     float len(const Length& l, float ref_px, float font_px) const {
         return l.resolve(ref_px, font_px, root_font, vw, vh);
     }
@@ -4475,12 +4503,13 @@ struct LayoutCtx {
                 inline_batch.clear();
             };
 
-            if (st.display == Display::ListItem && st.list_marker && st.float_mode == FloatMode::None) {
+            if (st.display == Display::ListItem && st.list_style != ListStyle::None && st.float_mode == FloatMode::None) {
             [&]() NOINLINE_LAMBDA {
                 InlineRun bullet;
                 bullet.node = node;
-                bullet.text = "\xE2\x80\xA2";
-                bullet.rect = {content_x - 16.0f, cur_y, 12.0f, st.font_size * st.line_height};
+                bullet.text = list_marker_text(list_ordinal(node), st.list_style);
+                const float marker_w = st.list_style < ListStyle::Decimal ? 16.0f : measure_text_spaced(bullet.text, st);
+                bullet.rect = {content_x - marker_w, cur_y, marker_w, st.font_size * st.line_height};
                 bullet.color = st.color;
                 bullet.font_size = st.font_size;
                 bullet.font_family = st.font_family;

@@ -334,6 +334,11 @@ struct CustomPropMap {
     void erase_local(std::string_view key);
 };
 
+enum class ListStyle : uint8_t {
+    None, Disc, Circle, Square, DisclosureOpen, DisclosureClosed,
+    Decimal, DecimalLeadingZero, LowerAlpha, UpperAlpha, LowerRoman, UpperRoman, LowerGreek
+};
+
 struct ComputedStyle {
     Display   display = Display::Inline;
     Position  position = Position::Static;
@@ -353,7 +358,7 @@ struct ComputedStyle {
     BlendMode mix_blend_mode = BlendMode::Normal;
     bool      isolate = false;         // isolation: isolate / contain: layout|paint / will-change
     bool      has_clearfix = false;    // ::after { clear: both }
-    bool      list_marker = true;  // list-style-type != none
+    ListStyle list_style = ListStyle::Disc; // list-style-type
     int       z_index = 0;
     bool      z_index_auto = true;
     float     aspect_ratio = 0.0f; // width / height, 0 = auto
@@ -667,6 +672,10 @@ void compute_styles_subtree(const Document& doc, const Node* subtree_root,
 // is not known. `needed` limits auto-fit: the number of tracks that the items take, 0 for no limit.
 void fit_grid_repeat(std::vector<GridTrack>& tracks, GridAutoRepeat& rep, float size, float gap, size_t needed,
                      float font_px, float root_px, float vw, float vh);
+
+// Counter value or symbol in a list style; a marker also has the separator behind a number.
+std::string format_counter(int value, ListStyle style);
+std::string list_marker_text(int ordinal, ListStyle style);
 
 // Smart incremental style update: handles full dirty (`doc.dirty_style` or empty `styles`)
 // or subtree-only dirty (`doc.has_subtree_dirty_style`) automatically and clears dirty flags.

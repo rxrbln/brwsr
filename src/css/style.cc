@@ -931,44 +931,34 @@ void parse_counter_list(std::string_view val, int default_num,
     }
 }
 
-std::string format_counter_value(int val, std::string_view style) {
-    style = trim_view(style);
-    if (style.empty() || ascii_ieq(style, "decimal")) {
-        return std::to_string(val);
+// Unknown names are valid, as they could be from @counter-style; they count in decimal numbers.
+ListStyle parse_list_style(std::string_view name) {
+    static constexpr struct { std::string_view name; ListStyle style; } kStyles[] = {
+        {"none", ListStyle::None}, {"disc", ListStyle::Disc}, {"circle", ListStyle::Circle}, {"square", ListStyle::Square},
+        {"disclosure-open", ListStyle::DisclosureOpen}, {"disclosure-closed", ListStyle::DisclosureClosed},
+        {"decimal-leading-zero", ListStyle::DecimalLeadingZero}, {"lower-alpha", ListStyle::LowerAlpha},
+        {"lower-latin", ListStyle::LowerAlpha}, {"upper-alpha", ListStyle::UpperAlpha}, {"upper-latin", ListStyle::UpperAlpha},
+        {"lower-roman", ListStyle::LowerRoman}, {"upper-roman", ListStyle::UpperRoman}, {"lower-greek", ListStyle::LowerGreek}};
+    for (const auto& s : kStyles)
+        if (ascii_ieq(name, s.name)) return s.style;
+    // Strings and symbols() as markers are not supported and get the initial value
+    return name.find_first_of("\"'(") != std::string_view::npos ? ListStyle::Disc : ListStyle::Decimal;
+}
+
+// The position and the image are not supported; `none` stands for the type unless there is another one.
+ListStyle parse_list_style_shorthand(std::string_view val) {
+    bool none = false, image = false;
+    for (size_t i = 0; i < val.size();) {
+        const size_t start = i;
+        int paren = 0;
+        for (; i < val.size() && (paren > 0 || !is_ascii_space(val[i])); ++i) paren += (val[i] == '(') - (val[i] == ')');
+        const std::string_view tok = val.substr(start, i - start);
+        if (tok.empty()) ++i;
+        else if (ascii_ieq(tok, "none")) none = true;
+        else if (tok.find('(') != std::string_view::npos) image = true;
+        else if (!ascii_ieq(tok, "inside") && !ascii_ieq(tok, "outside")) return parse_list_style(tok);
     }
-    if (ascii_ieq(style, "decimal-leading-zero")) {
-        if (val >= 0 && val < 10) return "0" + std::to_string(val);
-        if (val < 0 && val > -10) return "-0" + std::to_string(-val);
-        return std::to_string(val);
-    }
-    if (ascii_ieq(style, "lower-alpha") || ascii_ieq(style, "lower-latin") ||
-        ascii_ieq(style, "upper-alpha") || ascii_ieq(style, "upper-latin")) {
-        if (val <= 0) return std::to_string(val);
-        char base = (style[0] == 'u' || style[0] == 'U') ? 'A' : 'a';
-        std::string rev;
-        int n = val;
-        while (n > 0) {
-            --n;
-            rev.push_back(static_cast<char>(base + (n % 26)));
-            n /= 26;
-        }
-        std::reverse(rev.begin(), rev.end());
-        return rev;
-    }
-    if (ascii_ieq(style, "lower-roman") || ascii_ieq(style, "upper-roman")) {
-        if (val <= 0 || val >= 4000) return std::to_string(val);
-        static constexpr int kVals[] = {1000, 900, 500, 400, 100, 90, 50, 40, 10, 9, 5, 4, 1};
-        static constexpr const char* kUpper[] = {"M", "CM", "D", "CD", "C", "XC", "L", "XL", "X", "IX", "V", "IV", "I"};
-        static constexpr const char* kLower[] = {"m", "cm", "d", "cd", "c", "xc", "l", "xl", "x", "ix", "v", "iv", "i"};
-        const char* const* syms = (style[0] == 'u' || style[0] == 'U') ? kUpper : kLower;
-        std::string out;
-        int n = val;
-        for (int k = 0; k < 13; ++k) {
-            while (n >= kVals[k]) { out += syms[k]; n -= kVals[k]; }
-        }
-        return out;
-    }
-    return std::to_string(val);
+    return none && !image ? ListStyle::None : ListStyle::Disc;
 }
 
 void eval_content_value(std::string_view raw, const CounterEnv& env, bool& has_content, std::string& out) {
@@ -1039,7 +1029,7 @@ void eval_content_value(std::string_view raw, const CounterEnv& env, bool& has_c
                 std::string_view cstyle;
                 if (!is_plural && args.size() >= 2) cstyle = args[1];
                 else if (is_plural && args.size() >= 3) cstyle = args[2];
-                res += format_counter_value(cval, cstyle);
+                res += format_counter(cval, cstyle.empty() ? ListStyle::Decimal : parse_list_style(trim_view(cstyle)));
                 any = true;
             }
         } else {
@@ -1183,7 +1173,7 @@ void apply_css_wide_keyword(ComputedStyle& st, const ComputedStyle* parent, Prop
     case PropId::Visibility: inherit(&S::visible); break;
     case PropId::PointerEvents: inherit(&S::pointer_events_none); break;
     case PropId::ListStyle:
-    case PropId::ListStyleType: inherit(&S::list_marker); break;
+    case PropId::ListStyleType: inherit(&S::list_style); break;
     case PropId::BoxSizing: reset(&S::box_sizing); break;
     case PropId::Overflow: reset(&S::overflow, &S::overflow_x, &S::overflow_y); break;
     case PropId::OverflowX: reset(&S::overflow_x); break;
@@ -1727,11 +1717,8 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
         else st.pointer_events_none = false;
         break;
     }
-    case PropId::ListStyle:
-    case PropId::ListStyleType: {
-        st.list_marker = !ascii_icontains(val, "none");
-        break;
-    }
+    case PropId::ListStyle: st.list_style = parse_list_style_shorthand(val); break;
+    case PropId::ListStyleType: st.list_style = parse_list_style(val); break;
     case PropId::BoxSizing: {
         if (ascii_ieq(val, "border-box")) st.box_sizing = BoxSizing::BorderBox;
         else if (ascii_ieq(val, "content-box") || ascii_ieq(val, "initial")) st.box_sizing = BoxSizing::ContentBox;
@@ -4463,7 +4450,7 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
         st.writing_mode = parent->writing_mode;
         st.visible = parent->visible;
         st.pointer_events_none = parent->pointer_events_none;
-        st.list_marker = parent->list_marker;
+        st.list_style = parent->list_style;
     }
     st.custom_props = inherit_custom_props(parent, root_custom_props);
     if (node->is_element()) {
@@ -5202,6 +5189,18 @@ const Stylesheet& default_ua_stylesheet() {
         h6 { display: block; font-size: 12px; font-weight: 700; margin: 8px 0 4px 0; }
         p { margin: 10px 0; }
         ul, ol { display: block; margin: 10px 0; padding-left: 28px; }
+        ul { list-style-type: disc; }
+        :is(ul, ol) ul { list-style-type: circle; }
+        :is(ul, ol) :is(ul, ol) ul { list-style-type: square; }
+        ol, li[type="1"] { list-style-type: decimal; }
+        ol[type="a" s], li[type="a" s] { list-style-type: lower-alpha; }
+        ol[type="A" s], li[type="A" s] { list-style-type: upper-alpha; }
+        ol[type="i" s], li[type="i" s] { list-style-type: lower-roman; }
+        ol[type="I" s], li[type="I" s] { list-style-type: upper-roman; }
+        ul[type="none" i], li[type="none" i] { list-style-type: none; }
+        ul[type="disc" i], li[type="disc" i] { list-style-type: disc; }
+        ul[type="circle" i], li[type="circle" i] { list-style-type: circle; }
+        ul[type="square" i], li[type="square" i] { list-style-type: square; }
         li { display: list-item; margin: 4px 0; }
         a { color: #2563eb; text-decoration: underline; }
         strong, b { font-weight: 700; }
@@ -5530,6 +5529,48 @@ void fit_grid_repeat(std::vector<GridTrack>& tracks, GridAutoRepeat& rep, float 
     out.insert(out.end(), first + static_cast<std::ptrdiff_t>(rep.count * rep.tracks.size()), tracks.end());
     tracks = std::move(out);
     rep.count = count;
+}
+
+std::string format_counter(int value, ListStyle style) {
+    // Digits without a zero: 26 letters give a..z, aa..
+    auto alphabetic = [value](unsigned first, unsigned n, unsigned gap) {
+        std::vector<unsigned> digits;
+        for (unsigned v = static_cast<unsigned>(value); v > 0; v = (v - 1) / n) digits.push_back((v - 1) % n);
+        std::string out;
+        for (size_t i = digits.size(); i-- > 0;) append_utf8(out, first + digits[i] + (digits[i] >= gap));
+        return out;
+    };
+    switch (style) {
+    case ListStyle::None: return {};
+    case ListStyle::Disc: return "\xE2\x80\xA2";
+    case ListStyle::Circle: return "\xE2\x97\xA6";
+    case ListStyle::Square: return "\xE2\x96\xAA";
+    case ListStyle::DisclosureOpen: return "\xE2\x96\xBE";
+    case ListStyle::DisclosureClosed: return "\xE2\x96\xB8";
+    case ListStyle::DecimalLeadingZero:
+        if (value > -10 && value < 10) return (value < 0 ? "-0" : "0") + std::to_string(std::abs(value));
+        break;
+    case ListStyle::LowerAlpha: if (value > 0) return alphabetic('a', 26, 26); break;
+    case ListStyle::UpperAlpha: if (value > 0) return alphabetic('A', 26, 26); break;
+    case ListStyle::LowerGreek: if (value > 0) return alphabetic(0x3B1, 24, 17); break; // without the final sigma
+    case ListStyle::LowerRoman:
+    case ListStyle::UpperRoman: {
+        if (value <= 0 || value >= 4000) break;
+        static constexpr struct { int value; const char* lower; const char* upper; } kRoman[] = {
+            {1000, "m", "M"}, {900, "cm", "CM"}, {500, "d", "D"}, {400, "cd", "CD"}, {100, "c", "C"}, {90, "xc", "XC"}, {50, "l", "L"},
+            {40, "xl", "XL"}, {10, "x", "X"}, {9, "ix", "IX"}, {5, "v", "V"}, {4, "iv", "IV"}, {1, "i", "I"}};
+        std::string out;
+        for (const auto& r : kRoman)
+            for (; value >= r.value; value -= r.value) out += style == ListStyle::LowerRoman ? r.lower : r.upper;
+        return out;
+    }
+    case ListStyle::Decimal: break;
+    }
+    return std::to_string(value);
+}
+
+std::string list_marker_text(int ordinal, ListStyle style) {
+    return format_counter(ordinal, style) + (style >= ListStyle::Decimal ? ". " : "");
 }
 
 const CustomPropMap::Entry* CustomPropMap::find_local(std::string_view key) const noexcept {

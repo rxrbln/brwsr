@@ -1201,6 +1201,66 @@ void test_selector_validity() {
     CHECK(query_selector(doc->root.get(), "p:not([a='1'") == nullptr && query_selector(doc->root.get(), "p:not([a='2'") != nullptr);
 }
 
+// Markers of all list items in the order of their boxes
+std::string markers(const std::string& page) {
+    Browser b(800, 600, true);
+    b.load_html("<!doctype html>" + page, Url::parse("http://127.0.0.1:1/"));
+    b.update();
+    std::string out;
+    walk_nodes(b.document()->root.get(), false, [&](const Node* n) {
+        const LayoutBox* box = n->is_element() && b.layout_root() ? b.layout_root()->find_box(n) : nullptr;
+        if (box && box->style.display == Display::ListItem && !box->inline_runs.empty() && box->inline_runs[0].rect.x < box->border_box.x)
+            out += box->inline_runs[0].text + "|";
+    });
+    return out;
+}
+
+void test_list_styles() {
+    const struct { int value; ListStyle style; const char* text; } counters[] = {
+        {0, ListStyle::Decimal, "0"}, {-3, ListStyle::DecimalLeadingZero, "-03"}, {7, ListStyle::DecimalLeadingZero, "07"},
+        {10, ListStyle::DecimalLeadingZero, "10"}, {1, ListStyle::LowerAlpha, "a"}, {26, ListStyle::LowerAlpha, "z"}, {27, ListStyle::UpperAlpha, "AA"},
+        {702, ListStyle::LowerAlpha, "zz"}, {703, ListStyle::LowerAlpha, "aaa"}, {0, ListStyle::LowerAlpha, "0"}, {17, ListStyle::LowerGreek, "ρ"},
+        {18, ListStyle::LowerGreek, "σ"}, {24, ListStyle::LowerGreek, "ω"}, {25, ListStyle::LowerGreek, "αα"}, {1994, ListStyle::UpperRoman, "MCMXCIV"},
+        {4000, ListStyle::LowerRoman, "4000"}, {5, ListStyle::Disc, "•"}, {5, ListStyle::None, ""},
+        {std::numeric_limits<int>::min(), ListStyle::DecimalLeadingZero, "-2147483648"}};
+    for (const auto& c : counters) CHECK(format_counter(c.value, c.style) == c.text);
+
+    const struct { const char* page; const char* expect; } pages[] = {
+        {"<ol><li>x<li>x</ol><ul><li>x</ul>", "1. |2. |•|"},
+        {"<ol start=9><li>x<li>x<li value=3>x<li>x</ol>", "9. |10. |3. |4. |"},
+        {"<ol reversed><li>x<li>x<li>x</ol>", "3. |2. |1. |"},
+        {"<ol><li>x<li style='display:none'>x<li style='display:block'>x<li style='list-style:none'>x<li>x</ol>", "1. |3. |"},
+        {"<ol><li>x<ol><li>x<li>x</ol><li>x</ol>", "1. |1. |2. |2. |"},
+        {"<ul><li>x<ul><li>x<ul><li>x</ul></ul></ul>", "•|◦|▪|"},
+        {"<ol type=a><li>x<li type=I>x</ol><ol type=A><li>x</ol><ol type=i><li>x<li>x</ol>", "a. |II. |A. |i. |ii. |"},
+        {"<ol style='list-style-type:lower-greek'><li>x</ol><ol style='list-style:inside upper-roman url(none.png)'><li>x</ol>", "α. |I. |"},
+        {"<ul style='list-style:none'><li>x</ul><ul style='list-style:none url(x.png)'><li>x</ul><ul style='list-style:none disc'><li>x</ul>", "•|•|"},
+        {"<ul style='list-style-type:decimal'><li>x<li style='list-style-type:initial'>x<li style='list-style-type:nonesuch'>x</ul>", "1. |•|3. |"},
+        {"<style>li::before{content:counter(n,upper-roman)}li{counter-increment:n 4;list-style:none}</style><ol><li></ol>", ""}};
+    for (const auto& c : pages) {
+        const std::string got = markers(c.page);
+        if (got != c.expect) std::fprintf(stderr, "list: %s\n  '%s' instead of '%s'\n", c.page, got.c_str(), c.expect);
+        CHECK(got == c.expect);
+    }
+
+    // An inserted item renumbers the following ones, a new type changes all
+    Browser b(800, 600, true);
+    b.load_html("<!doctype html><ol id=l><li>x<li id=i>x</ol>", Url::parse("http://127.0.0.1:1/"));
+    b.update();
+    auto marker = [&] {
+        b.update();
+        const LayoutBox* box = b.layout_root()->find_box(b.document()->get_element_by_id("i"));
+        return box && !box->inline_runs.empty() ? box->inline_runs[0].text : std::string();
+    };
+    CHECK(marker() == "2. ");
+    b.js_engine().eval("l.insertBefore(document.createElement('li'), l.firstChild)");
+    CHECK(marker() == "3. ");
+    b.js_engine().eval("l.style.listStyleType = 'lower-roman'");
+    CHECK(marker() == "iii. ");
+    b.js_engine().eval("l.start = 5; l.setAttribute('start', 5)");
+    CHECK(marker() == "vii. ");
+}
+
 } // namespace
 
 void run_css_tests() {
@@ -1231,4 +1291,5 @@ void run_css_tests() {
     test_grid_auto_repeat();
     test_number_syntax();
     test_selector_validity();
+    test_list_styles();
 }
