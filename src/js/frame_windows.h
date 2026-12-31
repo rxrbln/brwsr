@@ -45,6 +45,60 @@ bool window_open(const EngineState& e, uint32_t window) {
     return e.page != nullptr;
 }
 
+// (iframe, timer or animation frame, which of the two): it was set on the window of the frame and ends with that
+JSVal own_frame_job(JSRuntime* r, JSVal, const JSVal* a, u32 argc) {
+    DomBridge* b = get_bridge(r);
+    if (!b || !b->engine || argc < 3) return argc > 1 ? a[1] : JS_UNDEF;
+    const JSVal number = isTag(a[1], TAG_OBJ) ? r->getObjProp(asPtr<JSObject>(a[1]), r->internProp("_id")) : a[1];
+    const double value = isNum(number) ? toNumber(number) : 0.0;
+    if (!(value >= 1.0)) return a[1];
+    const uint32_t id = static_cast<uint32_t>(value);
+    EngineState& e = *b->engine;
+    Node* frame = unwrap_node(r, a[0]);
+    uint32_t window = 0;
+    if (frame && frame->connected) window = enter_window(e, frame);
+    else if (frame) {
+        // Removed, but perhaps inserted again within this task
+        const auto it = e.window_number.find(static_cast<uint32_t>(frame->id));
+        if (it != e.window_number.end()) window = it->second;
+    }
+    if (!window) window = ~0u; // closed for good: ends before it runs
+    if (a[2] != JS_TRUE) b->frame_timers[id] = window;
+    else if (!b->frame_callbacks.empty() && b->frame_callbacks.back().id == id) b->frame_callbacks.back().window = window;
+    return a[1];
+}
+
+// Ends timers and animation frames which were set on the windows of frames in this runtime
+template <class Ended>
+void end_frame_jobs(DomBridge& b, const Ended& ended) {
+    if (!b.rt || b.detached) return;
+    if (!b.frame_timers.empty()) {
+        std::unordered_set<uint32_t> ids;
+        for (const auto& [id, window] : b.frame_timers)
+            if (ended(window)) ids.insert(id);
+        for (JSTimer& tm : b.rt->timers) {
+            if (!ids.erase(tm.id)) continue;
+            tm.cancelled = true;
+            tm.fn = tm.alsSnap = JS_UNDEF;
+            tm.args.clear();
+            b.frame_timers.erase(tm.id);
+        }
+        b.rt->cancelledTimers.insert(ids.begin(), ids.end()); // an interval in its own callback
+    }
+    std::erase_if(b.frame_callbacks, [&](const FrameCallback& c) { return c.window && ended(c.window); });
+    for (FrameCallback& c : b.frame_running)
+        if (c.window && ended(c.window)) c.fn = JS_UNDEF;
+}
+
+// Not while a callback runs: its interval is not in the list then
+void forget_ended_timers(DomBridge& b) {
+    if (!b.rt || b.detached || b.frame_timers.empty()) return;
+    std::unordered_map<uint32_t, uint32_t> live;
+    for (const JSTimer& tm : b.rt->timers)
+        if (const auto it = b.frame_timers.find(tm.id); it != b.frame_timers.end()) live.insert(*it);
+    b.frame_timers.swap(live);
+}
+
 // Null if the window is closed or shows nothing yet
 Document* window_document(const EngineState& e, uint32_t window) {
     if (!window_open(e, window)) return nullptr;

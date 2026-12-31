@@ -96,6 +96,7 @@ struct FrameCallback {
     uint32_t id = 0;
     JSVal    fn = JS_UNDEF;
     JSVal    als = JS_UNDEF; // rt->alsContext of the request, as timers have it
+    uint32_t window = 0;     // of a frame that shares the runtime
 };
 struct FetchWaiter { // a request of the transport that is not finished
     JSVal       done = JS_UNDEF;
@@ -325,6 +326,7 @@ struct DomBridge {
     std::vector<FrameCallback> frame_callbacks; // requestAnimationFrame, for the next frame
     std::unordered_map<uint64_t, FetchWaiter> fetch_waiters; // by handle of the transport
     std::vector<FrameCallback> frame_running;   // callbacks of the frame which runs right now
+    std::unordered_map<uint32_t, uint32_t> frame_timers; // timers set on windows of frames that share the runtime
     uint32_t next_frame_id = 1;
     double   next_frame_ms = 0.0;               // same clock as JSTimer::fireAtMs
     bool     virtual_time = true;
@@ -8828,14 +8830,14 @@ R"JS(
         const args = [];
         for (let i = 2; i < arguments.length; i++) args.push(arguments[i]);
         const wrapped = (typeof cb === 'function') ? _withIframeOwn(cb) : cb;
-        return G.setTimeout.apply(G, [wrapped, delay].concat(args));
+        return _H.__brwsr_frame_job(iframe, G.setTimeout.apply(G, [wrapped, delay].concat(args)), false);
       },
       clearTimeout(id) { return G.clearTimeout(id); },
       setInterval(cb, delay) {
         const args = [];
         for (let i = 2; i < arguments.length; i++) args.push(arguments[i]);
         const wrapped = (typeof cb === 'function') ? _withIframeOwn(cb) : cb;
-        return G.setInterval.apply(G, [wrapped, delay].concat(args));
+        return _H.__brwsr_frame_job(iframe, G.setInterval.apply(G, [wrapped, delay].concat(args)), false);
       },
       clearInterval(id) { return G.clearInterval(id); },
       queueMicrotask(cb) {
@@ -8855,7 +8857,7 @@ R"JS(
         if (typeof cb !== 'function') return 0;
         const wrapped = _withIframeOwn(cb);
         const hostRaf = _H.__brwsr_host_raf || G.requestAnimationFrame;
-        return hostRaf(() => wrapped(_iPerf.now()));
+        return _H.__brwsr_frame_job(iframe, hostRaf(() => wrapped(_iPerf.now())), true);
       },
       cancelAnimationFrame(id) { return G.cancelAnimationFrame(id); },
       parent: G,
@@ -18718,6 +18720,7 @@ void install_native_dom_prototypes(DomBridge* b, JSObject* node_proto, JSObject*
 }
 
 uint32_t enter_window(EngineState& e, Node* frame);
+JSVal own_frame_job(JSRuntime* r, JSVal, const JSVal* a, u32 argc);
 
 // Decides once which runtime the document in a frame belongs to
 void enter_frame_document(DomBridge* b, Node* frame) {
@@ -21954,9 +21957,10 @@ void init_dom_bindings(DomBridge* b) {
         auto* br = get_bridge(r);
         if (!br || argc == 0 || !isTag(a[0], TAG_FUNC)) return fromNum(0.0);
         const uint32_t id = br->next_frame_id++;
-        br->frame_callbacks.push_back({id, a[0], r->alsContext});
+        br->frame_callbacks.push_back({id, a[0], r->alsContext, 0});
         return fromNum(static_cast<double>(id));
     }, "__brwsr_request_frame"));
+    set_hook(b, rt, "__brwsr_frame_job", make_native_fn(rt, own_frame_job, "__brwsr_frame_job"));
     set_hook(b, rt, "__brwsr_cancel_frame", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
         auto* br = get_bridge(r);
         const double id = argc > 0 ? toNumber(a[0]) : 0.0;
@@ -24023,8 +24027,12 @@ void JsEngine::frame_loaded(Node* iframe, std::string_view url, int vw, int vh) 
     const auto main = _impl->runtimes.page();
     if (!main || main->bridge.detached || !iframe || !iframe->iframe_doc || !iframe->iframe_doc->root) return;
     _impl->leave_closed();
+    const uint32_t window = enter_window(_impl->state, iframe);
+    const uint32_t before = _impl->state.windows[window].document;
     enter_frame_document(&main->bridge, iframe);
-    FrameWindow& w = _impl->state.windows[enter_window(_impl->state, iframe)];
+    FrameWindow& w = _impl->state.windows[window];
+    if (before && before != w.document) // navigated: the timers of the old document end
+        _impl->runtimes.each([&](RuntimeState& st) { end_frame_jobs(st.bridge, [&](uint32_t owner) { return owner == window; }); });
     w.url = std::string(url);
     w.vw = vw;
     w.vh = vh;
@@ -24329,6 +24337,7 @@ void JsEngine::Impl::leave_closed() {
     const auto gone = [](const Node* frame) { return !frame || !frame->connected; };
     std::erase_if(state.window_number, [&](const auto& kv) { return gone(window_element(state, kv.second)); });
     std::erase_if(state.windows, [&](const auto& kv) { return gone(kv.second.element.get()); });
+    runtimes.each([&](RuntimeState& st) { end_frame_jobs(st.bridge, [&](uint32_t window) { return !window_open(state, window); }); });
 }
 
 void JsEngine::drain_console_logs(std::vector<std::string>& out) {
@@ -26180,6 +26189,7 @@ static void tick_runtime(DomBridge& br, double advance_ms, int64_t budget_ms, bo
 }
 
 void JsEngine::tick_timers(double advance_ms, int64_t budget_ms, bool run_frames) {
+    _impl->runtimes.each([](RuntimeState& st) { forget_ended_timers(st.bridge); });
     _impl->leave_closed();
     // What a frame and the page do in turn takes several ticks: virtual time does not leap over it
     constexpr double kStepMs = 10.0;

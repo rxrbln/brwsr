@@ -1159,7 +1159,7 @@ void test_kept_parts_of_frames() {
     struct Case { const char *name, *script, *after, *want; };
     const Case cases[] = {
         {"function", "var n = 0; parent.keep = () => ++n + document.getElementById('p').textContent + window.mine;", "log.push(keep(), keep())", "1text7,2text7"},
-        {"timer", "setInterval(() => { parent.ticks++; parent.seen = document.getElementById('p').textContent + window.mine; }, 1);", "ticks = 0; seen = ''; setTimeout(() => log.push(ticks > 0, seen), 20)", "true,text7"},
+        {"timer", "setInterval(() => { parent.ticks++; parent.seen = document.getElementById('p').textContent + window.mine; }, 1);", "ticks = 0; seen = ''; setTimeout(() => log.push(ticks > 0, seen), 20)", "false,"}, // ends with the document
         {"promise", "new Promise(r => parent.keep = r).then(v => parent.log.push(v + document.getElementById('p').textContent + window.mine));", "keep('kept ')", "kept text7"},
         {"async function", "(async () => { const p = document.getElementById('p'); await new Promise(r => parent.keep = r); parent.log.push(p.ownerDocument === document, p.textContent); })();", "keep()", "true,text"},
         {"fetch", "parent.start = () => fetch('data:text/plain,body').then(r => r.text()).then(t => parent.log.push(t + document.getElementById('p').textContent + window.mine), e => parent.log.push('failed'));", "", "bodytext7"},
@@ -1192,6 +1192,72 @@ void test_kept_parts_of_frames() {
         CHECK(collected(p));
         CHECK(p.expect(p.in_frame("f", "document.dispatchEvent(new Event('ping')); const k = document.querySelector('iframe').contentWindow; k.document.dispatchEvent(new Event('ping'));"
                                        "return [document.mine, window.other, document.getElementById('p').own, window.pinged, k.document.mine, k.other, k.pinged].join()"), "5,6,7,true,8,9,true"));
+    }
+}
+
+// Timers and animation frames belong to the window that they were set on, whoever set them, and end with it
+void test_frame_jobs_end() {
+    const std::string head = "<div id=box></div><script>var log = [], n = {}; const count = k => { n[k] = (n[k] || 0) + 1; }; const ran = () => { const s = Object.keys(n).sort().join(); n = {}; return s; };</script>";
+    const std::string jobs = "w.setInterval(() => count('NAMEinterval'), 1); (function chain() { count('NAMEchain'); w.setTimeout(chain, 1); })(); (function draw() { count('NAMEdraw'); w.requestAnimationFrame(draw); })();";
+    const auto named = [&](const std::string& name, std::string code) {
+        for (size_t at; (at = code.find("NAME")) != std::string::npos;) code.replace(at, 4, name);
+        return code;
+    };
+    const auto rest = [](Framed& p) { p.settle(12); p.eval("n = {}; 0"); p.settle(12); return p.eval("ran()"); };
+    {
+        // Of the frame, of a frame in it, set by the page on its window, and those it set on the window of the page
+        Framed p(head);
+        p.eval("box.innerHTML = " + quoted(Framed::box("x", "", "<script>var count = parent.count; { const w = window; " + named("x", jobs) + " } parent.setInterval(() => count('page'), 1);"
+                                                                    "{ const k = document.createElement('iframe'); document.body.append(k); const w = k.contentWindow; " + named("k", jobs) + " }</script>")) + "; 0");
+        p.settle();
+        p.eval("var x = document.getElementById('x'), w = x.contentWindow; w.setInterval(() => count('set'), 1); w.requestAnimationFrame(function f() { count('setdraw'); w.requestAnimationFrame(f); }); 0");
+        CHECK(p.expect(rest(p), "kchain,kdraw,kinterval,page,set,setdraw,xchain,xdraw,xinterval"));
+        // Moved within one task: the document stays
+        p.eval("x.remove(); document.body.append(x); 0");
+        CHECK(p.expect(rest(p), "kchain,kdraw,kinterval,page,set,setdraw,xchain,xdraw,xinterval"));
+        p.eval("x.remove(); 0");
+        CHECK(p.expect(rest(p), "page"));
+        // Nothing starts again on the closed window
+        p.eval("w.setTimeout(() => count('late'), 1); w.setInterval(() => count('late'), 1); w.requestAnimationFrame(() => count('late')); 0");
+        CHECK(p.expect(rest(p), "page"));
+    }
+    {
+        // A blank frame that comes back has timers again; writing into a frame ends none, going elsewhere all
+        Framed p(head + "<iframe id=x></iframe>");
+        p.eval("var x = document.getElementById('x'); const start = k => x.contentWindow.setInterval(() => count(k), 1); start('first'); 0");
+        CHECK(p.expect(rest(p), "first"));
+        p.eval("x.remove(); 0");
+        CHECK(p.expect(rest(p), ""));
+        p.eval("document.body.append(x); 0");
+        p.settle();
+        p.eval("start('second'); 0");
+        CHECK(p.expect(rest(p), "second"));
+        p.eval("x.contentDocument.open(); x.contentDocument.write('<p>written</p>'); x.contentDocument.close(); 0");
+        CHECK(p.expect(rest(p), "second"));
+        p.eval("x.srcdoc = '<p>other</p>'; 0");
+        CHECK(p.expect(rest(p), ""));
+        p.eval("start('third'); 0");
+        CHECK(p.expect(rest(p), "third"));
+    }
+    {
+        // Ended from its own callback, together with what waits for the same moment
+        Framed p(head + Framed::box("x", "", "<script>setInterval(() => { parent.count('own'); frameElement?.remove(); }, 1); setInterval(() => parent.count('other'), 50);</script>") +
+                 Framed::box("y", "", "<script>requestAnimationFrame(function f() { parent.count('draw'); frameElement?.remove(); requestAnimationFrame(f); });</script>"));
+        p.settle(12);
+        CHECK(p.expect(p.eval("[!!n.own, !!n.draw, document.querySelectorAll('iframe').length].join()"), "true,true,0"));
+        CHECK(p.expect(rest(p), ""));
+        CHECK(collected(p) && p.expect(rest(p), ""));
+    }
+    {
+        // In a frame with a runtime of its own
+        Framed p(head + "<script>onmessage = e => count(e.data);</script>" +
+                 Framed::box("x", "sandbox=allow-scripts", "<script>const count = d => parent.postMessage(d, '*'); { const k = document.createElement('iframe'); document.body.append(k); const w = k.contentWindow;"
+                                                           "w.setInterval(() => count('inner'), 1); setInterval(() => count('outer'), 1); onmessage = () => k.remove(); }</script>"));
+        CHECK(p.expect(rest(p), "inner,outer"));
+        p.eval("document.getElementById('x').contentWindow.postMessage(1, '*'); 0");
+        CHECK(p.expect(rest(p), "outer"));
+        p.eval("document.getElementById('x').remove(); 0");
+        CHECK(p.expect(rest(p), ""));
     }
 }
 
@@ -1317,6 +1383,7 @@ void run_frame_tests() {
     test_shared_frames_are_collected();
     test_iframe_properties();
     test_kept_parts_of_frames();
+    test_frame_jobs_end();
     test_frame_removal_cases();
     test_frame_lifetime();
 }
