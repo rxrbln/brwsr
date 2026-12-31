@@ -8251,12 +8251,27 @@ R"JS(
   const _navPlugins = [];
   const _navMimeTypes = [];
   const _navPermissions = { query() { return Promise.resolve({ state: 'granted', addEventListener() {}, removeEventListener() {} }); } };
-  const _navUaData = { brands: [], mobile: / Mobile /.test(_ua), platform: _coarse ? 'Android' : 'Linux', getHighEntropyValues() { return Promise.resolve({}); } };
+  // Like Chrome, the version decides the order of the brands and the made-up one among them
+  const _uaBrands = (major) => {
+    const chars = ' (:-./);=?_', order = [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]][major % 6];
+    const list = [];
+    list[order[0]] = { brand: 'Not' + chars[major % 11] + 'A' + chars[(major + 1) % 11] + 'Brand', version: ['8', '99', '24'][major % 3] };
+    list[order[1]] = { brand: 'Chromium', version: String(major) };
+    list[order[2]] = { brand: _navBrand, version: String(major) };
+    return Object.freeze(list.map(Object.freeze));
+  };
+  const _navVendor = _H.__brwsr_vendor, _navBrand = _H.__brwsr_brand;
+  const _chromeMajor = / Chrome\/(\d+)/.exec(_ua);
+  const _navUaData = {
+    brands: _chromeMajor ? _uaBrands(+_chromeMajor[1]) : Object.freeze([]),
+    mobile: / Mobile /.test(_ua), platform: _coarse ? 'Android' : 'Linux',
+    getHighEntropyValues() { return Promise.resolve({ brands: this.brands, mobile: this.mobile, platform: this.platform }); }
+  };
   Object.defineProperties(Navigator.prototype, {
     userAgent: { get() { return _ua; }, enumerable: true, configurable: true },
     appName: { get() { return 'Netscape'; }, enumerable: true, configurable: true },
     appVersion: { get() { return _ua.slice(8); }, enumerable: true, configurable: true },
-    vendor: { get() { return ''; }, enumerable: true, configurable: true },
+    vendor: { get() { return _navVendor; }, enumerable: true, configurable: true },
     language: { get() { return 'en-US'; }, enumerable: true, configurable: true },
     languages: { get() { return _navLanguages; }, enumerable: true, configurable: true },
     platform: { get() { return _coarse ? 'Linux armv8l' : 'Linux x86_64'; }, enumerable: true, configurable: true },
@@ -20065,6 +20080,8 @@ void init_dom_bindings(DomBridge* b) {
     set_hook(b, rt, "__brwsr_dpr", fromNum(static_cast<double>(b->dpr)));
     set_hook(b, rt, "__brwsr_coarse", b->coarse_pointer ? JS_TRUE : JS_FALSE);
     set_hook(b, rt, "__brwsr_ua", fromPtr(TAG_STR, rt->newString(b->user_agent)));
+    set_hook(b, rt, "__brwsr_vendor", fromPtr(TAG_STR, rt->newString(BRWSR_VENDOR)));
+    set_hook(b, rt, "__brwsr_brand", fromPtr(TAG_STR, rt->newString(BRWSR_BRAND)));
     set_hook(b, rt, "__brwsr_match_media", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
         auto* br = get_bridge(r);
         if (!br || argc == 0) return JS_FALSE;

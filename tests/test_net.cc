@@ -8,6 +8,7 @@
 #include "net/http2.h"
 #include "net/public_suffix.h"
 #include "net/security.h"
+#include "net/user_agent.h"
 
 #include <algorithm>
 #include <arpa/inet.h>
@@ -2177,6 +2178,15 @@ void test_one_user_agent() {
         CHECK(b.js_engine().eval("'Mozilla/' + navigator.appVersion", &got) && got == ua);
         CHECK(b.js_engine().eval("[navigator.userAgentData.mobile, navigator.userAgentData.platform].join()", &got) &&
               got == (prof == DeviceProfile::Desktop ? "false,Linux" : prof == DeviceProfile::Tablet ? "false,Android" : "true,Android"));
+        // The list of Chrome 131; another BRWSR_CHROME_MAJOR has another order and third brand
+        const std::string brands = "[{\"brand\":\"" BRWSR_BRAND "\",\"version\":\"131\"},{\"brand\":\"Chromium\",\"version\":\"131\"},"
+                                   "{\"brand\":\"Not_A Brand\",\"version\":\"24\"}]";
+        CHECK(b.js_engine().eval("navigator.vendor", &got) && got == BRWSR_VENDOR);
+        CHECK(b.js_engine().eval("JSON.stringify(navigator.userAgentData.brands)", &got) && got == brands);
+        CHECK(b.js_engine().eval("Object.isFrozen(navigator.userAgentData.brands)", &got) && got == "true");
+        b.js_engine().eval("navigator.userAgentData.getHighEntropyValues([]).then(v => { window.uaValues = JSON.stringify(v.brands); })");
+        b.tick_frame();
+        CHECK(b.js_engine().eval("String(window.uaValues)", &got) && got == brands);
     }
 }
 
