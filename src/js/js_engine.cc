@@ -4854,16 +4854,21 @@ constexpr const char* kWebApiPrelude = R"JS(
     }
     load() { this._mop('load'); }
     play() {
+      const wasPaused = this.paused;
       const ok = this._mop('play');
-      if (ok === '1') {
+      if (ok !== '1' || !wasPaused) return Promise.resolve();
+      // Media events run as tasks. Synchronous dispatch re-enters a player
+      // while it is still setting up buffers and starting playback.
+      return new Promise(resolve => G.setTimeout(() => {
         this.dispatchEvent(new G.Event('play'));
-        this.dispatchEvent(new G.Event('playing'));
-      }
-      return Promise.resolve();
+        if (!this.paused) this.dispatchEvent(new G.Event('playing'));
+        resolve();
+      }, 0));
     }
     pause() {
+      if (this.paused) return;
       this._mop('pause');
-      this.dispatchEvent(new G.Event('pause'));
+      G.setTimeout(() => this.dispatchEvent(new G.Event('pause')), 0);
     }
     canPlayType(mime) {
       const m = String(mime || '').toLowerCase();
@@ -14487,20 +14492,39 @@ constexpr const char* kLazyMedia = R"JS(
     }
     appendBuffer(data) {
       if (!data) return;
+      if (this.updating) throw new G.DOMException('SourceBuffer is updating', 'InvalidStateError');
+      const bytes = ArrayBuffer.isView(data)
+        ? new Uint8Array(data.buffer, data.byteOffset, data.byteLength).slice()
+        : new Uint8Array(data).slice();
+      // A player may submit its next segment from updateend. Run the append
+      // in a task so that each submission unwinds before the next begins.
       this.updating = true;
-      this._appendedBytes += (data.byteLength || data.length || 0);
-      this.dispatchEvent(new G.Event('updatestart'));
-      if (this._ms._mediaEl && typeof _H.__brwsr_media_append === 'function') {
-        _H.__brwsr_media_append(this._ms._mediaEl, data, this.mimeType);
-      } else {
-        this._pending.push(data);
-      }
-      this.updating = false;
-      this.dispatchEvent(new G.Event('update'));
-      this.dispatchEvent(new G.Event('updateend'));
+      this._appendTask = G.setTimeout(() => {
+        this.dispatchEvent(new G.Event('updatestart'));
+        if (!this.updating || this._appendTask !== task) return;
+        this._appendedBytes += bytes.byteLength;
+        if (this._ms._mediaEl && typeof _H.__brwsr_media_append === 'function') {
+          _H.__brwsr_media_append(this._ms._mediaEl, bytes, this.mimeType);
+        } else {
+          this._pending.push(bytes);
+        }
+        if (!this.updating || this._appendTask !== task) return;
+        this.updating = false;
+        this.dispatchEvent(new G.Event('update'));
+        this.dispatchEvent(new G.Event('updateend'));
+      }, 0);
+      const task = this._appendTask;
     }
     changeType(mime) { this.mimeType = String(mime || ''); }
-    abort() {}
+    abort() {
+      if (!this.updating) return;
+      G.clearTimeout(this._appendTask);
+      this.updating = false;
+      G.setTimeout(() => {
+        this.dispatchEvent(new G.Event('abort'));
+        this.dispatchEvent(new G.Event('updateend'));
+      }, 0);
+    }
     remove() {}
   }
   class MediaSource extends G.EventTarget {

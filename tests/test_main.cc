@@ -1346,8 +1346,19 @@ void test_media_playback_controls_webaudio_mse() {
         "const v = document.getElementById('vid');"
         "v.src = URL.createObjectURL(ms);"
         "const sb = ms.addSourceBuffer('audio/wav');"
+        "window.__mseEvents = '';"
+        "sb.addEventListener('updatestart', () => window.__mseEvents += 'start,');"
+        "sb.addEventListener('update', () => window.__mseEvents += 'update,');"
+        "sb.addEventListener('updateend', () => {"
+        "  window.__mseEvents += 'end,' + sb.updating;"
+        "  window.__mse = v.readyState + ',' + Math.round(v.duration * 1000);"
+        "  window.__playOrder = '';"
+        "  v.addEventListener('play', () => window.__playOrder += 'play,');"
+        "  v.addEventListener('playing', () => window.__playOrder += 'playing,');"
+        "  v.play(); v.play(); window.__playOrder += 'return,';"
+        "});"
         "sb.appendBuffer(raw);"
-        "window.__mse = v.readyState + ',' + Math.round(v.duration * 1000);"
+        "window.__mseEvents += 'return,' + sb.updating + ',';"
         "</script></body></html>";
 
     brwsr::Browser b(400, 300, true);
@@ -1381,6 +1392,8 @@ void test_media_playback_controls_webaudio_mse() {
         CHECK(b.js_engine().eval("window.__canPlay", &s) && s == "probably,probably,true");
         CHECK(b.js_engine().eval("window.__meta", &s) && s == "4,100,true");
         CHECK(b.js_engine().eval("window.__wa", &s) && s == "8000,800");
+        CHECK(b.js_engine().eval("window.__playOrder", &s) && s == "return,play,playing,");
+        CHECK(b.js_engine().eval("window.__mseEvents", &s) && s == "return,true,start,update,end,false");
         CHECK(b.js_engine().eval("window.__mse", &s) && s == "4,100");
         CHECK(b.js_engine().eval("window.__ev.join('|')", &s));
         CHECK(s.find("play") != std::string::npos && s.find("vol:true") != std::string::npos && s.find("ended") != std::string::npos);
