@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "browser/browser.h"
+#include "core/file_name.h"
 #include "core/memory_profile.h"
 #include "core/segment.h"
 #include "core/str.h"
@@ -271,43 +272,6 @@ bool parse_meta_refresh(std::string_view content, int& out_delay_sec, std::strin
     rest = trim_view(rest);
     if (!rest.empty()) out_url.assign(rest.data(), rest.size());
     return true;
-}
-
-std::string sanitize_filename(std::string_view raw) {
-    std::string_view s = trim_view(raw);
-    size_t slash = s.find_last_of("/\\");
-    if (slash != std::string_view::npos) s = s.substr(slash + 1);
-    std::string out;
-    out.reserve(s.size());
-    for (unsigned char c : s) {
-        if (c < 32 || c == '/' || c == '\\' || c == ':' || c == '*' || c == '?' ||
-            c == '"' || c == '<' || c == '>' || c == '|') {
-            out.push_back('_');
-        } else {
-            out.push_back(static_cast<char>(c));
-        }
-    }
-    while (!out.empty() && out.front() == '.') out.erase(out.begin());
-    if (out.empty()) out = "download.bin";
-    return out;
-}
-
-std::string extract_disposition_filename(std::string_view disp) {
-    std::string low = ascii_lower(disp);
-    size_t pos = low.find("filename=");
-    if (pos == std::string::npos) return {};
-    std::string_view rest = trim_view(disp.substr(pos + 9));
-    if (rest.empty()) return {};
-    if (rest.front() == '"' || rest.front() == '\'') {
-        char q = rest.front();
-        rest.remove_prefix(1);
-        size_t end = rest.find(q);
-        if (end != std::string_view::npos) rest = rest.substr(0, end);
-    } else {
-        size_t end = rest.find(';');
-        if (end != std::string_view::npos) rest = trim_view(rest.substr(0, end));
-    }
-    return sanitize_filename(rest);
 }
 
 bool has_animation(const ComputedStyle& st) {
@@ -1143,8 +1107,8 @@ bool Browser::navigate(std::string_view url_str, bool push_history, const Reques
                 _status_text = "Download failed: " + res.error;
                 return false;
             }
-            std::string fname = extract_disposition_filename(h.second);
-            if (fname.empty()) fname = sanitize_filename(final_u.path);
+            std::string fname = disposition_file_name(h.second);
+            if (fname.empty()) fname = path_file_name(final_u.path);
             return save_downloaded_bytes(final_u.str(), fname, res.body);
         }
     }
@@ -3798,7 +3762,7 @@ bool Browser::drain_async_fetches() {
             if (eff.ok()) {
                 for (const auto& h : eff.headers) {
                     if (ascii_ieq(h.first, "content-disposition")) {
-                        std::string disp_name = extract_disposition_filename(h.second);
+                        std::string disp_name = disposition_file_name(h.second);
                         if (!disp_name.empty()) dfname = std::move(disp_name);
                     }
                 }
@@ -11725,11 +11689,11 @@ bool Browser::execute_context_action(ContextAction action) {
     case ContextAction::SaveImage:
         if (!_ctx_image_url.empty()) {
             Url u = Url::parse(_ctx_image_url);
-            if (u.valid) return start_download(u, sanitize_filename(u.path), navigation_policy(_current_url, _referrer_policy));
+            if (u.valid) return start_download(u, path_file_name(u.path), navigation_policy(_current_url, _referrer_policy));
         }
         return false;
     case ContextAction::SavePage: {
-        std::string fname = _current_url.valid ? sanitize_filename(_current_url.path) : "page.html";
+        std::string fname = _current_url.valid ? path_file_name(_current_url.path) : "page.html";
         if (fname == "download.bin" || fname.find('.') == std::string::npos) fname = "page.html";
         std::vector<uint8_t> bytes(_active_html_source.begin(), _active_html_source.end());
         if (_doc && _doc->encoding != Encoding::Utf8) bytes.insert(bytes.begin(), {0xEF, 0xBB, 0xBF}); // wins over its <meta>
@@ -11851,7 +11815,7 @@ void Browser::show_banner(std::string msg, float seconds) {
 
 bool Browser::save_downloaded_bytes(std::string_view url_str, std::string_view suggested_name,
                                     const std::vector<uint8_t>& data) {
-    std::string fname = sanitize_filename(suggested_name);
+    std::string fname = safe_file_name(suggested_name);
     DownloadRecord rec;
     rec.url = std::string(url_str);
     rec.filename = fname;
@@ -11928,7 +11892,7 @@ bool Browser::start_download(const Url& url, std::string_view suggested_name, co
     req.url = url;
     req.policy = policy;
     std::string fname = trim_view(suggested_name).empty()
-                            ? sanitize_filename(url.path) : sanitize_filename(suggested_name);
+                            ? path_file_name(url.path) : safe_file_name(suggested_name);
 #ifndef BRWSR_KRNL
     if (url.scheme == "http" || url.scheme == "https") {
         std::string dir = _download_dir.empty() ? default_download_dir() : _download_dir;
@@ -11962,7 +11926,7 @@ bool Browser::start_download(const Url& url, std::string_view suggested_name, co
                             [&](const HttpStreamHead& head) -> bool {
                                 for (const auto& h : head.headers) {
                                     if (ascii_ieq(h.first, "content-disposition")) {
-                                        std::string dn = extract_disposition_filename(h.second);
+                                        std::string dn = disposition_file_name(h.second);
                                         if (!dn.empty()) final_name = std::move(dn);
                                     }
                                 }
@@ -12018,7 +11982,7 @@ bool Browser::start_download(const Url& url, std::string_view suggested_name, co
                     [&](const HttpStreamHead& head) -> bool {
                         for (const auto& h : head.headers) {
                             if (ascii_ieq(h.first, "content-disposition")) {
-                                std::string dn = extract_disposition_filename(h.second);
+                                std::string dn = disposition_file_name(h.second);
                                 if (!dn.empty()) final_name = std::move(dn);
                             }
                         }
@@ -12082,7 +12046,7 @@ bool Browser::start_download(const Url& url, std::string_view suggested_name, co
     }
     for (const auto& h : res.headers) {
         if (ascii_ieq(h.first, "content-disposition")) {
-            std::string dn = extract_disposition_filename(h.second);
+            std::string dn = disposition_file_name(h.second);
             if (!dn.empty()) fname = std::move(dn);
         }
     }

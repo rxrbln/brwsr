@@ -4,6 +4,7 @@
 
 #include "browser/browser.h"
 #include "core/encoding.h"
+#include "core/file_name.h"
 #include "core/str.h"
 #include "core/url.h"
 
@@ -361,6 +362,33 @@ void test_addresses() {
                "(location.hash = '#П', getComputedStyle(document.querySelector('p')).color)", "rgb(1, 2, 3)");
 }
 
+void test_file_names() {
+    const std::pair<std::string_view, std::string_view> headers[] = {
+        {"attachment; filename=a.txt", "a.txt"},
+        {"attachment; filename=\"a; b \\\"c.txt\"; size=3", "a; b _c.txt"},
+        {"attachment; filename=\"x.txt\"; filename*=UTF-8''%D0%9F%20%E2%82%AC.txt", "П €.txt"},
+        {"attachment; FileName*=iso-8859-1'en'%E9.txt; filename=x", "é.txt"},
+        {"attachment; filename*=nonsense''%E9; filename=x", "x"},
+        {"attachment; filename=\xD0\x9F.txt", "П.txt"},
+        {"attachment; filename=\xE9.txt", "é.txt"},
+        {"attachment; filename*=UTF-8''..%2F..%2Fetc%2Fpasswd", "passwd"},
+        {"attachment; filename*=UTF-8''a%00%0Ab%E2%80%AEgpj.exe", "a__b_gpj.exe"},
+        {"attachment; notfilename=x", ""},
+        {"attachment", ""},
+    };
+    for (const auto& [header, name] : headers) {
+        const std::string got = disposition_file_name(header);
+        if (got != name) std::fprintf(stderr, "  got:  %s\n", got.c_str());
+        CHECK(got == name);
+    }
+    CHECK(path_file_name("/x/%D0%9F%2Fb.html") == "b.html" && path_file_name("/%D0%9F.html") == "П.html" && path_file_name("/%E9") == "é" && path_file_name("/x/") == "download.bin");
+    CHECK(safe_file_name("..") == "download.bin" && safe_file_name(" .a. ") == "a" && safe_file_name("a\xFF") == "a\uFFFD" && safe_file_name("a:b") == "a_b");
+    std::string many;
+    for (int i = 0; i < 100; ++i) many += "e\u0301";
+    const std::string cut = safe_file_name(many + ".tar");
+    CHECK(cut.size() == 250 + 4 - 250 % 3 && cut.ends_with("e\u0301.tar"));
+}
+
 } // namespace
 
 void run_encoding_tests() {
@@ -373,4 +401,5 @@ void run_encoding_tests() {
     test_parts_of_a_page();
     test_scripts_apis();
     test_addresses();
+    test_file_names();
 }

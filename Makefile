@@ -17,7 +17,7 @@ USE_OPENSSL  ?= 1
 USE_RIVR_JS  ?= 1
 
 CORE_SRC := \
-	src/core/encoding.cc src/core/segment.cc \
+	src/core/encoding.cc src/core/file_name.cc src/core/segment.cc \
 	src/core/url.cc \
 	src/net/tls.cc \
 	src/net/http2.cc \
