@@ -12921,13 +12921,18 @@ R"JS(
     });
   }
   // WebIDL 3.7.6: the interface prototype object names its interface. Lazy globals stay unread
+  // What ECMAScript defines, and the named constructors, are no interfaces
+  const _notInterfaces = new Set(('AggregateError Array ArrayBuffer AsyncDisposableStack BigInt BigInt64Array BigUint64Array Boolean DataView Date DisposableStack Error ' +
+    'EvalError FinalizationRegistry Float16Array Float32Array Float64Array Function Int8Array Int16Array Int32Array Iterator Map Number Object Promise Proxy RangeError ' +
+    'ReferenceError RegExp Set SharedArrayBuffer String SuppressedError Symbol SyntaxError TypeError Uint8Array Uint8ClampedArray Uint16Array Uint32Array URIError ' +
+    'WeakMap WeakRef WeakSet Buffer Image Audio Option').split(' '));
   for (const name of Object.getOwnPropertyNames(G)) {
-    if (!/^[A-Z][a-z]|^[A-Z]{2,}[A-Za-z]/.test(name) || /^(Object|Function|Array|Number|Boolean|String|Date|RegExp|Buffer|Image|Audio|Option|.*Error)$/.test(name)) continue;
-    const d = Object.getOwnPropertyDescriptor(G, name), p = d && typeof d.value === 'function' ? d.value.prototype : null;
-    if (p && typeof p === 'object' && !Object.prototype.hasOwnProperty.call(p, Symbol.toStringTag))
-      Object.defineProperty(p, Symbol.toStringTag, { value: name, configurable: true });
+    if (!/^[A-Z][a-z]|^[A-Z]{2,}[A-Za-z]/.test(name) || _notInterfaces.has(name)) continue;
+    const c = Object.getOwnPropertyDescriptor(G, name), p = c && typeof c.value === 'function' ? c.value.prototype : null;
+    const d = p && typeof p === 'object' ? Object.getOwnPropertyDescriptor(p, Symbol.toStringTag) : null;
+    if (d === undefined || (d && d.value === name)) Object.defineProperty(p, Symbol.toStringTag, { value: name, writable: false, enumerable: false, configurable: true });
   }
-  for (const [o, name] of [[G, 'Window'], [G.document, 'HTMLDocument'], [G.navigator, 'Navigator'], [G.location, 'Location'], [G.history, 'History'], [G.screen, 'Screen'], [G.performance, 'Performance'], [G.localStorage, 'Storage'], [G.crypto, 'Crypto']])
+  for (const [o, name] of [[G, 'Window'], [G.document, 'HTMLDocument'], [G.navigator, 'Navigator'], [G.location, 'Location'], [G.history, 'History'], [G.screen, 'Screen'], [G.performance, 'Performance'], [G.crypto, 'Crypto']])
     if (o && o[Symbol.toStringTag] !== name) Object.defineProperty(o, Symbol.toStringTag, { value: name, configurable: true });
 
 })(globalThis, this);

@@ -298,6 +298,17 @@ void test_replaced_timers() {
     CHECK(p.expect("o.sort().join() + ' ' + calls", "abort,frame,idle,mutation,timer,window 1"));
 }
 
+// The prototype of an interface names it; those of ECMAScript stay as that standard says
+void test_interface_tags() {
+    Page p("<html><body></body></html>");
+    CHECK(p.expect("['Event', 'Element', 'HTMLDivElement', 'Headers', 'DOMException'].filter(n => { const d = Object.getOwnPropertyDescriptor(window[n].prototype, Symbol.toStringTag);"
+                   "  return !d || d.value !== n || d.writable || d.enumerable || !d.configurable; }).join()", ""));
+    CHECK(p.expect("['Int8Array', 'Uint8Array', 'Uint8ClampedArray', 'Int16Array', 'Uint16Array', 'Int32Array', 'Uint32Array', 'Float32Array', 'Float64Array', 'BigInt64Array', 'BigUint64Array',"
+                   "  'Object', 'Array', 'Date', 'Error', 'TypeError', 'RegExp'].filter(n => Object.hasOwn(window[n].prototype, Symbol.toStringTag)).join()", ""));
+    CHECK(p.expect("(() => { const get = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(Uint8Array.prototype), Symbol.toStringTag).get;"
+                   "  return [get.call(new Uint8Array(1)), get.call(new Float64Array(1)), get.call([]), new Uint8Array(1)[Symbol.toStringTag]].join(); })()", "Uint8Array,Float64Array,,Uint8Array"));
+}
+
 } // namespace
 
 void run_web_api_tests() {
@@ -316,4 +327,5 @@ void run_web_api_tests() {
     test_names_of_new_elements();
     test_replaced_timers();
     test_navigator();
+    test_interface_tags();
 }
