@@ -969,6 +969,12 @@ bool subtree_has_slot(const Node* n) {
     return find_in_tree(n, false, [](const Node* c) { return is_real_element(c) && c->tag == "slot"; }) != nullptr;
 }
 
+// The shadow root around parent, if inserting or removing child there can change its slots
+Node* slot_shadow_root(Node* parent, const Node* child) {
+    const bool slots = (is_real_element(parent) && parent->tag == "slot") || subtree_has_slot(child);
+    return slots ? find_enclosing_shadow_root(parent) : nullptr;
+}
+
 void notify_slot_change(DomBridge* br, JSRuntime* r, Node* sr) {
     if (!br || !r || !sr || !sr->shadow_host || !isTag(br->slot_change_fn, TAG_FUNC)) return;
     JSVal arg = wrap_node(br, sr);
@@ -1021,6 +1027,7 @@ bool holds_template_content(const Node* n, const Node* content) {
 
 // DOM "host-including inclusive ancestor": continues from a shadow root or template content at its host
 bool is_host_including_ancestor(const DomBridge* b, const Node* anc, const Node* node) {
+    if (anc != node && anc->children.empty() && !anc->shadow_root && !anc->template_content) return false; // no walk for a leaf
     const Node* cur = node;
     for (;;) {
         if (cur == anc) return true;
@@ -17403,8 +17410,8 @@ void install_native_dom_prototypes(DomBridge* b, JSObject* node_proto, JSObject*
         const bool track_ce = br->has_custom_elements && br->doc != nullptr;
         const bool was_frag = is_fragment(child);
         Node* old_parent = was_frag ? nullptr : child->parent;
-        Node* old_enc_sr = old_parent ? find_enclosing_shadow_root(old_parent) : nullptr;
-        Node* new_enc_sr = find_enclosing_shadow_root(parent);
+        Node* old_enc_sr = old_parent ? slot_shadow_root(old_parent, child) : nullptr;
+        Node* new_enc_sr = slot_shadow_root(parent, child);
         const uint32_t old_parent_sr_id = (old_parent && old_parent != parent && old_parent->shadow_root) ? old_parent->shadow_root->id : 0;
         const uint32_t parent_sr_id = parent->shadow_root ? parent->shadow_root->id : 0;
         const uint32_t old_enc_sr_id = (old_enc_sr && old_enc_sr != new_enc_sr) ? old_enc_sr->id : 0;
@@ -17458,8 +17465,8 @@ void install_native_dom_prototypes(DomBridge* b, JSObject* node_proto, JSObject*
         const bool track_ce = br->has_custom_elements && br->doc != nullptr && !same_as_ref;
         const bool was_frag = is_fragment(child);
         Node* old_parent = was_frag ? nullptr : child->parent;
-        Node* old_enc_sr = old_parent ? find_enclosing_shadow_root(old_parent) : nullptr;
-        Node* new_enc_sr = find_enclosing_shadow_root(parent);
+        Node* old_enc_sr = old_parent ? slot_shadow_root(old_parent, child) : nullptr;
+        Node* new_enc_sr = slot_shadow_root(parent, child);
         const uint32_t old_parent_sr_id = (old_parent && old_parent != parent && old_parent->shadow_root) ? old_parent->shadow_root->id : 0;
         const uint32_t parent_sr_id = parent->shadow_root ? parent->shadow_root->id : 0;
         const uint32_t old_enc_sr_id = (old_enc_sr && old_enc_sr != new_enc_sr) ? old_enc_sr->id : 0;
@@ -17508,7 +17515,7 @@ void install_native_dom_prototypes(DomBridge* b, JSObject* node_proto, JSObject*
         if (br && parent && child) {
             if (child->parent != parent)
                 r->throwVal(makeDomError(r, "NotFoundError", "The node to be removed is not a child of this node"));
-            Node* enc_sr = find_enclosing_shadow_root(parent);
+            Node* enc_sr = slot_shadow_root(parent, child);
             const uint32_t parent_sr_id = parent->shadow_root ? parent->shadow_root->id : 0;
             const uint32_t enc_sr_id = enc_sr ? enc_sr->id : 0;
             const bool removed_slot = enc_sr && (subtree_has_slot(child) || (is_real_element(parent) && parent->tag == "slot"));
@@ -17541,8 +17548,9 @@ void install_native_dom_prototypes(DomBridge* b, JSObject* node_proto, JSObject*
         const bool track_ce = br->has_custom_elements && br->doc != nullptr;
         const bool was_frag = is_fragment(nw);
         Node* old_nw_parent = was_frag ? nullptr : nw->parent;
-        Node* old_nw_sr = old_nw_parent ? find_enclosing_shadow_root(old_nw_parent) : nullptr;
-        Node* enc_sr = find_enclosing_shadow_root(parent);
+        Node* old_nw_sr = old_nw_parent ? slot_shadow_root(old_nw_parent, nw) : nullptr;
+        Node* enc_sr = slot_shadow_root(parent, nw);
+        if (!enc_sr) enc_sr = slot_shadow_root(parent, old);
         const uint32_t old_nw_parent_sr_id = (old_nw_parent && old_nw_parent != parent && old_nw_parent->shadow_root) ? old_nw_parent->shadow_root->id : 0;
         const uint32_t parent_sr_id = parent->shadow_root ? parent->shadow_root->id : 0;
         const uint32_t old_nw_sr_id = (old_nw_sr && old_nw_sr != enc_sr) ? old_nw_sr->id : 0;
@@ -17589,7 +17597,7 @@ void install_native_dom_prototypes(DomBridge* b, JSObject* node_proto, JSObject*
         Node* n = unwrap_node(r, th);
         if (br && n && n->parent) {
             Node* old_parent = n->parent;
-            Node* enc_sr = find_enclosing_shadow_root(old_parent);
+            Node* enc_sr = slot_shadow_root(old_parent, n);
             const uint32_t old_parent_sr_id = old_parent->shadow_root ? old_parent->shadow_root->id : 0;
             const uint32_t enc_sr_id = enc_sr ? enc_sr->id : 0;
             const bool removed_slot = enc_sr && (subtree_has_slot(n) || (is_real_element(old_parent) && old_parent->tag == "slot"));

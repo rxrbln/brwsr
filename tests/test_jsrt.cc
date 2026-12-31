@@ -15,6 +15,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdio>
+#include <ctime>
 #include <memory>
 #include <string>
 #include <thread>
@@ -588,6 +589,26 @@ void test_import_maps_after_changes() {
     CHECK(import("c") == "https://example.com/c1.js");
 }
 
+// Inserting and removing a leaf costs the same at any depth
+void test_deep_insertion_cost() {
+    Page p("<html><body></body></html>");
+    p.eval("var deep = document.body, flat = document.body; for (let i = 0; i < 4000; i++) deep = deep.appendChild(document.createElement('div'));"
+           "var leaf = document.createElement('i'), run = (at) => { for (let i = 0; i < 3000; i++) { at.appendChild(leaf); at.removeChild(leaf); at.insertBefore(leaf, null); leaf.remove(); } }; run(flat); run(deep);");
+    auto cpu = [&](const char* code) {
+        std::clock_t best = 0;
+        for (int i = 0; i < 5; ++i) {
+            const std::clock_t t = std::clock();
+            p.eval(code);
+            const std::clock_t d = std::clock() - t;
+            if (i == 0 || d < best) best = d;
+        }
+        return static_cast<double>(best);
+    };
+    const double at_top = cpu("run(flat)"), at_depth = cpu("run(deep)");
+    if (at_depth > 5 * at_top) std::fprintf(stderr, "  top: %.0f us, 4000 levels down: %.0f us\n", at_top, at_depth);
+    CHECK(at_depth <= 5 * at_top);
+}
+
 } // namespace
 
 void run_jsrt_tests() {
@@ -603,4 +624,5 @@ void run_jsrt_tests() {
     test_live_collections();
     test_include_fragment();
     test_import_maps_after_changes();
+    test_deep_insertion_cost();
 }
