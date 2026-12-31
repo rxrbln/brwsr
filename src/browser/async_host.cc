@@ -5,6 +5,7 @@
 #include "browser/async_host.h"
 
 #include "core/str.h"
+#include "core/text.h"
 
 #include <algorithm>
 #include <chrono>
@@ -1248,9 +1249,7 @@ bool AsyncBrowserHost::handle_chrome_key(const InputEvent& ev) {
             return true;
         }
         if (ev.key == KeyCode::Backspace && !_find_query.empty()) {
-            while (!_find_query.empty() && (static_cast<unsigned char>(_find_query.back()) & 0xC0u) == 0x80u)
-                _find_query.pop_back();
-            if (!_find_query.empty()) _find_query.pop_back();
+            _find_query.resize(previous_grapheme(_find_query, _find_query.size()));
             _dirty_chrome = _dirty_present = true;
             UiCmd c; c.kind = CmdKind::SetFindQuery; c.text = _find_query; enqueue(std::move(c));
             return true;

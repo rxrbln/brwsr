@@ -9,9 +9,10 @@
 #include "gfx/system_fonts.h"
 #include "gfx/woff2.h"
 #include "abi/endian.h"
-#include "abi/utf8.h"
+#include "unicode/utf8.h"
 #include "common/decompress.h"
 #include "core/memory_profile.h"
+#include "core/str.h"
 #include "core/thread_pool.h"
 
 #ifdef _WIN32
@@ -609,24 +610,6 @@ void bidi_resolve_visual(const std::vector<uint32_t>& logical, TextDirection bas
     }
 }
 
-void append_utf8_cp(std::string& out, uint32_t cp) {
-    if (cp <= 0x7Fu) {
-        out.push_back(static_cast<char>(cp));
-    } else if (cp <= 0x7FFu) {
-        out.push_back(static_cast<char>(0xC0u | (cp >> 6)));
-        out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
-    } else if (cp <= 0xFFFFu) {
-        out.push_back(static_cast<char>(0xE0u | (cp >> 12)));
-        out.push_back(static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu)));
-        out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
-    } else if (cp <= 0x10FFFFu) {
-        out.push_back(static_cast<char>(0xF0u | (cp >> 18)));
-        out.push_back(static_cast<char>(0x80u | ((cp >> 12) & 0x3Fu)));
-        out.push_back(static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu)));
-        out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
-    }
-}
-
 } // namespace
 
 bool is_rtl_codepoint(uint32_t cp) {
@@ -645,15 +628,12 @@ std::vector<uint32_t> bidi_reorder_visual(const std::vector<uint32_t>& logical, 
 
 std::string bidi_reorder_utf8(std::string_view utf8_text, TextDirection base_dir) {
     std::vector<uint32_t> logical;
-    utf8::decode(utf8_text.data(), utf8_text.size(), [&](uint32_t cp) {
-        if (cp == utf8::kInvalid) cp = utf8::kReplacement;
-        logical.push_back(cp);
-    });
+    utf8::decode_shown(utf8_text.data(), utf8_text.size(), [&](uint32_t cp) { logical.push_back(cp); });
     std::vector<BidiVisualItem> items;
     bidi_resolve_visual(logical, base_dir, items);
     std::string out;
     out.reserve(utf8_text.size());
-    for (const auto& it : items) append_utf8_cp(out, it.cp);
+    for (const auto& it : items) append_utf8(out, it.cp);
     return out;
 }
 
@@ -1709,7 +1689,7 @@ struct FontEngine::Impl {
     std::vector<uint32_t> decode_locked(std::string_view text) {
         std::vector<uint32_t> out;
         out.reserve(text.size());
-        utf8::decode(text.data(), text.size(), [&](uint32_t cp) { out.push_back(cp == utf8::kInvalid ? utf8::kReplacement : cp); });
+        utf8::decode_shown(text.data(), text.size(), [&](uint32_t cp) { out.push_back(cp); });
         join_emoji_locked(out);
         return out;
     }
@@ -2008,9 +1988,7 @@ float FontEngine::measure_text(std::string_view utf8_text, FontFamily fam, float
     if (i == n) return w;
 
     bool has_rtl = false;
-    utf8::decode(utf8_text.data() + i, n - i, [&](uint32_t cp) {
-        if (cp != utf8::kInvalid && is_rtl_codepoint(cp)) has_rtl = true;
-    });
+    utf8::decode_shown(utf8_text.data() + i, n - i, [&](uint32_t cp) { has_rtl = has_rtl || is_rtl_codepoint(cp); });
     const auto laid = has_rtl ? _impl->layout_text_locked(utf8_text, fam, size_px, weight, italic, TextDirection::Auto, families)
                               : _impl->shape_text_locked(utf8_text, fam, size_px, weight, italic, families);
     return laid.empty() ? 0.0f : laid.back().x + laid.back().advance;

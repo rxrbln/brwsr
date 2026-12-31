@@ -4,7 +4,7 @@
 
 #include "gfx/text_lines.h"
 
-#include "core/segment.h"
+#include "core/text.h"
 
 #include <algorithm>
 #include <cmath>

@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "gfx/tile_cache.h"
-#include "abi/utf8.h"
+#include "unicode/utf8.h"
 #include "core/memory_profile.h"
 #include "core/thread_pool.h"
 #include "gfx/display_index.h"
@@ -124,8 +124,7 @@ void prewarm_areas(const DisplayList& dl, const PaintSnapshot& snap, FontEngine&
         if (seen_metrics.insert(mkey).second) {
             (void)fonts.metrics(cmd.font_family, fsz, cmd.font_weight, cmd.font_italic, cmd.font_families.get());
         }
-        utf8::decode(cmd.text.data(), cmd.text.size(), [&](uint32_t cp) {
-            if (cp == utf8::kInvalid) cp = utf8::kReplacement;
+        utf8::decode_shown(cmd.text.data(), cmd.text.size(), [&](uint32_t cp) {
             if (seen_glyphs.insert({fkey, cp, static_cast<uint16_t>(px)}).second) {
                 uniq_reqs.push_back({cp, cmd.font_family, fsz, cmd.font_weight, cmd.font_italic, cmd.font_families});
             }

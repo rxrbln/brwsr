@@ -5,8 +5,8 @@
 #include "browser/browser.h"
 #include "core/encoding.h"
 #include "core/file_name.h"
-#include "core/idna.h"
 #include "core/str.h"
+#include "core/text.h"
 #include "core/url.h"
 #include "file_server.h"
 
@@ -337,7 +337,7 @@ void test_file_names() {
     CHECK(cut.size() == 250 + 4 - 250 % 3 && cut.ends_with("e\u0301.tar"));
 }
 
-// The complete IdnaTestV2.txt and NormalizationTest.txt of Unicode ran against this; these are samples of each rule
+// krnl's tests/unicode.cc has the complete IdnaTestV2.txt of Unicode; these are samples of each rule
 void test_host_names() {
     const std::tuple<std::string_view, std::string_view, std::string_view> hosts[] = {
         {"EXAMPLE.com", "example.com", "example.com"},
@@ -356,7 +356,7 @@ void test_host_names() {
         {"a\u200Db", "", ""}, {"\uFDD0", "", ""}, {"اa.b", "", ""}, {"a\u2100b", "", ""},
     };
     for (const auto& [host, ascii, shown] : hosts) {
-        const std::string got = host_to_ascii(host), display = host_for_display(got);
+        const std::string got = host_to_ascii(host), display = utf8::host_for_display(got);
         if (got != ascii || display != shown) std::fprintf(stderr, "  got:  %s, %s\n", got.c_str(), display.c_str());
         CHECK(got == ascii && display == shown);
     }

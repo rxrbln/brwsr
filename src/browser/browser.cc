@@ -8,8 +8,8 @@
 #include "layout/space3d.h"
 #include "core/file_name.h"
 #include "core/memory_profile.h"
-#include "core/segment.h"
 #include "core/stack.h"
+#include "core/text.h"
 #include "core/str.h"
 #include "core/thread_pool.h"
 #include "css/computed_names.h"
@@ -166,7 +166,7 @@ std::string page_markup(const HttpResponse& res, const Url& url, Encoding& encod
 
 std::string script_text(const HttpResponse& res, const Node* script, const Document& doc, bool is_module) {
     if (is_module) return decode_text(bytes_of(res), Encoding::Utf8);
-    return script_text(bytes_of(res), res.content_type, script ? script->attr("charset") : std::string_view(), doc.encoding);
+    return brwsr::script_text(bytes_of(res), res.content_type, script ? script->attr("charset") : std::string_view(), doc.encoding);
 }
 
 // `around` is the encoding of the page or sheet that names it
@@ -8599,10 +8599,10 @@ void collect_editable_text_nodes(Node* host, std::vector<Node*>& out) {
 }
 
 // What a double click at `pos` selects: a word also when it is hit at its end
-WordSpan clicked_word(std::string_view text, size_t pos) {
-    const WordSpan word = word_at(text, pos);
+utf8::Word clicked_word(std::string_view text, size_t pos) {
+    const utf8::Word word = word_at(text, pos);
     if (word.letters || word.from != pos || pos == 0) return word;
-    const WordSpan before = word_at(text, pos - 1);
+    const utf8::Word before = word_at(text, pos - 1);
     return before.letters ? before : word;
 }
 
@@ -10482,7 +10482,7 @@ namespace {
 // Where the word ends or begins that Ctrl with an arrow goes to
 size_t word_end_after(std::string_view text, size_t pos) {
     while (pos < text.size()) {
-        const WordSpan word = word_at(text, pos);
+        const utf8::Word word = word_at(text, pos);
         if (word.to <= pos) break;
         pos = word.to;
         if (word.letters) break;
@@ -10492,7 +10492,7 @@ size_t word_end_after(std::string_view text, size_t pos) {
 
 size_t word_start_before(std::string_view text, size_t pos) {
     while (pos > 0) {
-        const WordSpan word = word_at(text, previous_grapheme(text, pos));
+        const utf8::Word word = word_at(text, previous_grapheme(text, pos));
         if (word.from >= pos) break;
         pos = word.from;
         if (word.letters) break;
@@ -10550,7 +10550,7 @@ std::pair<size_t, size_t> Browser::field_unit_at(Node* field, float x, float y) 
     if (_field_unit == SelectBy::Character) return {pos, pos};
     const std::string value = field->get_control_value();
     if (_field_unit == SelectBy::Word && !is_password(*field)) {
-        const WordSpan word = clicked_word(value, pos);
+        const utf8::Word word = clicked_word(value, pos);
         return {word.from, word.to};
     }
     if (field->tag != "textarea") return {0, value.size()};
@@ -11229,7 +11229,7 @@ void Browser::handle_mouse_down(const InputEvent& ev) {
                     node_contains(host, _selection.anchor.node())) {
                     _selection.focus = pt;
                 } else if (_click_detail == 2 && pt.node && pt.node->is_text()) {
-                    const WordSpan word = clicked_word(pt.node->text, pt.offset);
+                    const utf8::Word word = clicked_word(pt.node->text, pt.offset);
                     _selection.anchor = {pt.node, word.from};
                     _selection.focus = {pt.node, word.to};
                 } else {
@@ -11256,7 +11256,7 @@ void Browser::handle_mouse_down(const InputEvent& ev) {
                     if (ev.shift && _selection.active && _selection.anchor.node()) {
                         _selection.focus = pt;
                     } else if (_click_detail == 2 && pt.node && pt.node->is_text()) {
-                        const WordSpan word = clicked_word(pt.node->text, pt.offset);
+                        const utf8::Word word = clicked_word(pt.node->text, pt.offset);
                         _selection.anchor = {pt.node, word.from};
                         _selection.focus = {pt.node, word.to};
                     } else {

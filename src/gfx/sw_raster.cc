@@ -3,7 +3,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "gfx/sw_raster.h"
-#include "abi/utf8.h"
 #include "gfx/blur.h"
 #include "gfx/display_index.h"
 #include "gfx/gradient_ramp.h"

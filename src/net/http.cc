@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "net/http.h"
-#include "core/idna.h"
+#include "core/text.h"
 #include "core/memory_profile.h"
 #include "core/str.h"
 #include "core/thread_pool.h"

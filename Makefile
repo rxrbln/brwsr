@@ -17,7 +17,7 @@ USE_OPENSSL  ?= 1
 USE_RIVR_JS  ?= 1
 
 CORE_SRC := \
-	src/core/color.cc src/core/css_math.cc src/core/encoding.cc src/core/file_name.cc src/core/idna.cc src/core/segment.cc \
+	src/core/color.cc src/core/css_math.cc src/core/encoding.cc src/core/file_name.cc krnl/lib/encoding/encoding.cc \
 	src/core/url.cc \
 	src/net/tls.cc \
 	src/net/http2.cc \
@@ -135,8 +135,7 @@ $(BUILD)/host/src/media/jit_dsp.o: src/media/jit_dsp.cc $(RIVR_LIB)
 	$(CXX) $(RIVR_JS_CXXFLAGS) -c -o $@ $<
 
 $(BUILD)/host/src/net/public_suffix.o: src/net/public_suffix_list.dat
-$(BUILD)/host/src/core/encoding.o: src/core/encodings.dat
-$(BUILD)/host/src/core/idna.o: src/core/idna.dat
+$(BUILD)/host/krnl/lib/encoding/encoding.o: krnl/lib/encoding/indexes.dat
 
 $(BUILD)/host/%.o: %.cc
 	@mkdir -p $(dir $@)
@@ -198,8 +197,7 @@ $(KRNL_DIR)/src/js/js_engine.o: KRNL_APP_CXXFLAGS += $(KRNL_JS_FLAGS) -Wno-unkno
 endif
 
 $(KRNL_DIR)/src/net/public_suffix.o: src/net/public_suffix_list.dat
-$(KRNL_DIR)/src/core/encoding.o: src/core/encodings.dat
-$(KRNL_DIR)/src/core/idna.o: src/core/idna.dat
+$(KRNL_DIR)/krnl/lib/encoding/encoding.o: krnl/lib/encoding/indexes.dat
 
 $(KRNL_DIR)/%.o: %.cc
 	@mkdir -p $(dir $@)
@@ -262,7 +260,7 @@ $(BUILD)/host/tests/compliance/parser.o: src/html/parser.cc
 	@mkdir -p $(dir $@)
 	$(CXX) $(HOST_CXXFLAGS) -DBRWSR_TEST_TOKENIZER -c -o $@ $<
 
-$(BUILD)/compliance-probe: $(PROBE_OBJ) $(BUILD)/host/src/core/url.o $(BUILD)/host/src/core/idna.o $(BUILD)/host/src/core/encoding.o $(BUILD)/host/src/html/dom.o $(BUILD)/host/src/html/form_values.o $(BUILD)/host/src/html/live_point.o $(BUILD)/host/src/html/tree_builder.o $(BUILD)/host/src/css/invalidation.o
+$(BUILD)/compliance-probe: $(PROBE_OBJ) $(BUILD)/host/src/core/url.o $(BUILD)/host/src/core/encoding.o $(BUILD)/host/krnl/lib/encoding/encoding.o $(BUILD)/host/src/html/dom.o $(BUILD)/host/src/html/form_values.o $(BUILD)/host/src/html/live_point.o $(BUILD)/host/src/html/tree_builder.o $(BUILD)/host/src/css/invalidation.o
 	$(CXX) $(BITS_FLAG) -o $@ $^ $(EXTRA_LDFLAGS)
 
 -include $(PROBE_OBJ:.o=.d)

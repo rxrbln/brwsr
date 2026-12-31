@@ -17770,23 +17770,6 @@ struct ImportMapJsonParser {
         if (pos < s.size() && s[pos] == c) { ++pos; return true; }
         return false;
     }
-    static void append_utf8(std::string& out, uint32_t cp) {
-        if (cp < 0x80) {
-            out.push_back(static_cast<char>(cp));
-        } else if (cp < 0x800) {
-            out.push_back(static_cast<char>(0xC0 | (cp >> 6)));
-            out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
-        } else if (cp < 0x10000) {
-            out.push_back(static_cast<char>(0xE0 | (cp >> 12)));
-            out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
-            out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
-        } else if (cp <= 0x10FFFF) {
-            out.push_back(static_cast<char>(0xF0 | (cp >> 18)));
-            out.push_back(static_cast<char>(0x80 | ((cp >> 12) & 0x3F)));
-            out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
-            out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
-        }
-    }
     bool parse_hex4(uint32_t& out) {
         if (pos + 4 > s.size()) return false;
         uint32_t v = 0;
@@ -19968,7 +19951,7 @@ std::string text_of_header(std::string_view bytes) {
 std::string bytes_of_header(std::string_view text) {
     std::string out;
     for (const char *p = text.data(), *end = p + text.size(); p < end;) {
-        const uint32_t c = utf8::take(p, end);
+        const uint32_t c = utf8::take_wtf(p, end);
         out.push_back(c < 0x100 ? static_cast<char>(c) : '?');
     }
     return out;

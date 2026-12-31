@@ -1,10 +1,10 @@
-// UTF-8 and ASCII string helpers built on krnl abi/utf8.h
+// ASCII string helpers, and UTF-8 from krnl's shared library
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
 #pragma once
 
-#include "abi/utf8.h"
+#include "unicode/utf8.h"
 
 #include <algorithm>
 #include <cctype>

@@ -4,8 +4,8 @@
 
 #include "core/file_name.h"
 #include "core/encoding.h"
-#include "core/segment.h"
 #include "core/str.h"
+#include "core/text.h"
 #include "core/url.h"
 
 namespace brwsr {

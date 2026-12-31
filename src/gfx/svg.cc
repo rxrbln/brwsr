@@ -3,12 +3,11 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "gfx/svg.h"
-#include "abi/utf8.h"
 #include "core/memory_profile.h"
 #include "core/stack.h"
 #include "core/str.h"
 #include "core/url.h"
-#include "core/segment.h"
+#include "core/text.h"
 #include "css/css.h"
 #include "css/style.h"
 #include "gfx/display_index.h"

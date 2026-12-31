@@ -3,7 +3,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "gfx/gl_renderer.h"
-#include "abi/utf8.h"
 #include "gfx/display_index.h"
 #include "gfx/gl_gpu_accel.h"
 #include "gfx/gl_tex_retire.h"

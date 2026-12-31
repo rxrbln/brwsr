@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #pragma once
 
-#include "core/segment.h"
+#include "core/text.h"
 #include "core/str.h"
 #include "gfx/display_list.h"
 #include "gfx/font.h"

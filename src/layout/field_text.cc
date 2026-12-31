@@ -4,7 +4,7 @@
 #include "layout/field_text.h"
 
 #include "abi/utf8.h"
-#include "core/segment.h"
+#include "core/text.h"
 #include "core/str.h"
 #include "html/form_values.h"
 #include "layout/layout.h"
@@ -77,13 +77,12 @@ std::vector<FieldText::Part> FieldText::parts() const {
 // Spaces at the end of a line hang; a word that is wider than the field is cut between characters
 void FieldText::wrap(size_t from, size_t to, float full) {
     float left = lines.empty() ? _indent : 0.0f, width = full - left;
-    std::vector<LineBreak> breaks;
-    line_breaks(std::string_view(shown).substr(from, to - from), breaks);
-    breaks.push_back({to - from, true});
+    utf8::LineBreaks breaks(shown.data() + from, to - from);
     size_t start = from, done = from;
     float w = 0.0f, done_w = 0.0f; // of the line with its last spaces, and without them
-    for (const LineBreak& b : breaks) {
-        const size_t end = from + b.at;
+    for (bool last = false; !last;) { // once for an empty line, too
+        const size_t end = breaks.next() ? from + breaks.at() : to;
+        last = end == to;
         size_t text_end = end;
         while (text_end > done && (shown[text_end - 1] == ' ' || shown[text_end - 1] == '\t')) --text_end;
         float part = measure(done, text_end);

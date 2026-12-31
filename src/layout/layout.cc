@@ -5,11 +5,11 @@
 #include "layout/layout.h"
 #include "layout/field_text.h"
 #include "layout/space3d.h"
-#include "abi/utf8.h"
+#include "unicode/utf8.h"
 #include "core/memory_profile.h"
-#include "core/segment.h"
 #include "core/stack.h"
 #include "core/str.h"
+#include "core/text.h"
 #include "core/url.h"
 #include "gfx/svg.h"
 #include "gfx/svg_file.h"
@@ -69,8 +69,7 @@ void reorder_rtl_text_in_place(std::string& s) {
     std::vector<uint32_t> cps;
     cps.reserve(s.size());
     bool has_rtl = false;
-    utf8::decode(s.data(), s.size(), [&](uint32_t cp) {
-        if (cp == utf8::kInvalid) cp = utf8::kReplacement;
+    utf8::decode_shown(s.data(), s.size(), [&](uint32_t cp) {
         if (is_rtl_codepoint(cp)) has_rtl = true;
         cps.push_back(cp);
     });
@@ -1915,14 +1914,17 @@ struct LayoutCtx {
 
     // The breaks of UAX 14 in the text of a paragraph; none are looked up for ASCII, whose rules are in next_token()
     struct TextBreaks {
-        std::vector<LineBreak> at;
+        std::vector<size_t> at;
         size_t size = 0;
         bool used = false;
-        explicit TextBreaks(std::string_view text) : size(text.size()), used(!is_ascii(text)) { if (used) line_breaks(text, at); }
+        explicit TextBreaks(std::string_view text) : size(text.size()), used(!is_ascii(text)) {
+            if (!used) return;
+            for (utf8::LineBreaks b(text.data(), size); b.next() && b.at() < size;) at.push_back(b.at());
+        }
         // The first one behind `pos`
         size_t behind(size_t pos) const {
-            const auto it = std::upper_bound(at.begin(), at.end(), pos, [](size_t p, const LineBreak& b) { return p < b.at; });
-            return it != at.end() ? it->at : std::string_view::npos;
+            const auto it = std::upper_bound(at.begin(), at.end(), pos);
+            return it != at.end() ? *it : std::string_view::npos;
         }
         bool has(size_t pos) const { return pos > 0 && behind(pos - 1) == pos; }
     };
@@ -1930,8 +1932,7 @@ struct LayoutCtx {
     // word-break: keep-all has no break between letters, also not between those of Chinese and Japanese
     static bool between_letters(std::string_view t, size_t pos) {
         const auto letter = [](std::string_view c) {
-            const WordSpan w = word_at(c, 0);
-            return w.letters;
+            return word_at(c, 0).letters;
         };
         return pos > 0 && pos < t.size() && letter(t.substr(previous_grapheme(t, pos), pos - previous_grapheme(t, pos))) &&
                letter(t.substr(pos, next_grapheme(t, pos) - pos));
@@ -6975,8 +6976,7 @@ struct LayoutCtx {
                 float cy = content_y;
                 float cx = is_rl ? (cursor_x - col_w_step) : cursor_x;
                 bool started = false;
-                utf8::decode(clean.data(), clean.size(), [&](uint32_t cp) {
-                    if (cp == utf8::kInvalid) cp = utf8::kReplacement;
+                utf8::decode_shown(clean.data(), clean.size(), [&](uint32_t cp) {
                     if (started && cy + char_h_step > content_y + col_limit_h + 0.5f) {
                         cy = content_y;
                         cursor_x += is_rl ? -col_w_step : col_w_step;

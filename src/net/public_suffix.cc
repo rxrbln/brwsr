@@ -4,7 +4,7 @@
 
 #include "net/public_suffix.h"
 
-#include "core/idna.h"
+#include "core/text.h"
 #include "core/str.h"
 
 #include <algorithm>

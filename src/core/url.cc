@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "core/url.h"
-#include "core/idna.h"
+#include "core/text.h"
 #include "core/str.h"
 
 #include <algorithm>
@@ -125,7 +125,7 @@ static bool hides(uint32_t c) {
 std::string Url::for_display() const {
     if (!valid || scheme == "about" || scheme == "data" || scheme == "javascript") return str();
     Url shown = *this;
-    shown.host = host_for_display(host);
+    shown.host = utf8::host_for_display(host);
     const std::string s = shown.str();
     std::string out;
     for (size_t i = 0; i < s.size();) {
@@ -193,8 +193,7 @@ std::string encode_query(std::string_view query, std::string_view scheme, Encodi
     StreamEncoder encoder(output_encoding(encoding));
     std::string out, bytes;
     for (const char *p = query.data(), *end = p + query.size(); p < end;) {
-        const uint32_t c = utf8::take(p, end);
-        if (const uint32_t missing = encoder.encode(c == utf8::kInvalid ? 0xFFFDu : c, bytes))
+        if (const uint32_t missing = encoder.encode(utf8::take_wtf(p, end), bytes))
             out += percent_encode(std::exchange(bytes, {}), kSet) + "%26%23" + std::to_string(missing) + "%3B";
     }
     encoder.finish(bytes);
