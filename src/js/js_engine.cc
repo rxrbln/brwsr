@@ -12130,7 +12130,9 @@ R"JS(
     regLazy(1, ['WebGLRenderingContext', 'WebGL2RenderingContext', 'WebGLBuffer', 'WebGLShader', 'WebGLProgram', 'WebGLTexture', 'WebGLFramebuffer', 'WebGLRenderbuffer', 'WebGLVertexArrayObject', 'WebGLSampler', 'WebGLSync', 'WebGLQuery', 'WebGLUniformLocation', 'WebGLActiveInfo', 'WebGLShaderPrecisionFormat', 'WebGLContextEvent']);
     regLazy(2, ['Cache', 'CacheStorage', 'ServiceWorker', 'ServiceWorkerRegistration', 'ServiceWorkerContainer', 'caches']);
     regLazy(3, ['IDBKeyRange', 'IDBRequest', 'IDBOpenDBRequest', 'IDBObjectStore', 'IDBIndex', 'IDBCursor', 'IDBCursorWithValue', 'IDBTransaction', 'IDBDatabase', 'IDBFactory', 'indexedDB']);
-    regLazy(4, ['MediaSource', 'SourceBuffer', 'MediaStreamTrack', 'MediaStream', 'MediaDeviceInfo', 'MediaDevices', 'MediaRecorder', 'RTCSessionDescription', 'RTCIceCandidate', 'RTCDataChannel', 'RTCRtpSender', 'RTCRtpReceiver', 'RTCRtpTransceiver', 'RTCPeerConnection', 'webkitRTCPeerConnection', 'AudioBuffer', 'AudioNode', 'GainNode', 'OscillatorNode', 'AudioBufferSourceNode', 'AudioContext', 'webkitAudioContext', 'OfflineAudioContext', 'webkitOfflineAudioContext']);
+    const mediaAPIs = ['MediaStreamTrack', 'MediaStream', 'MediaDeviceInfo', 'MediaDevices', 'MediaRecorder', 'RTCSessionDescription', 'RTCIceCandidate', 'RTCDataChannel', 'RTCRtpSender', 'RTCRtpReceiver', 'RTCRtpTransceiver', 'RTCPeerConnection', 'webkitRTCPeerConnection', 'AudioBuffer', 'AudioNode', 'GainNode', 'OscillatorNode', 'AudioBufferSourceNode', 'AudioContext', 'webkitAudioContext', 'OfflineAudioContext', 'webkitOfflineAudioContext'];
+    if (!_H.__brwsr_no_mse) mediaAPIs.push('MediaSource', 'SourceBuffer');
+    regLazy(4, mediaAPIs);
     regLazy(5, ['ReadableStream', 'WritableStream', 'TransformStream', 'TextEncoderStream', 'TextDecoderStream', 'DecompressionStream', 'CompressionStream', 'ByteLengthQueuingStrategy', 'CountQueuingStrategy']);
   }
 
@@ -14546,8 +14548,10 @@ constexpr const char* kLazyMedia = R"JS(
            m.includes('vp8') || m.includes('vp9') || m.includes('vp09') || m.includes('av01') ||
            m.includes('mp4a') || m.includes('aac') || m.includes('opus');
   };
-  G.MediaSource = MediaSource;
-  G.SourceBuffer = SourceBuffer;
+  if (!_H.__brwsr_no_mse) {
+    G.MediaSource = MediaSource;
+    G.SourceBuffer = SourceBuffer;
+  }
 
   // --- W3C Media Capture & Streams, MediaRecorder & WebRTC (Zoom, Meet, Discord, Live) ---
   let _nextTrackId = 1, _nextStreamId = 1;
@@ -20337,6 +20341,7 @@ void init_dom_bindings(DomBridge* b) {
     set_hook(b, rt, "__brwsr_vw", fromNum(static_cast<double>(b->vw)));
     set_hook(b, rt, "__brwsr_vh", fromNum(static_cast<double>(b->vh)));
     set_hook(b, rt, "__brwsr_dpr", fromNum(static_cast<double>(b->dpr)));
+    set_hook(b, rt, "__brwsr_no_mse", std::getenv("BRWSR_NO_MSE") ? JS_TRUE : JS_FALSE);
     set_hook(b, rt, "__brwsr_coarse", b->coarse_pointer ? JS_TRUE : JS_FALSE);
     set_hook(b, rt, "__brwsr_ua", fromPtr(TAG_STR, rt->newString(b->user_agent)));
     set_hook(b, rt, "__brwsr_vendor", fromPtr(TAG_STR, rt->newString(BRWSR_VENDOR)));

@@ -86,6 +86,8 @@ int main(int argc, char** argv) {
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--headless") == 0) {
             headless = true;
+        } else if (std::strcmp(argv[i], "--no-mse") == 0) {
+            setenv("BRWSR_NO_MSE", "1", 1);
         } else if (std::strcmp(argv[i], "--dump-layout") == 0) {
             dump_layout = true;
             headless = true;
@@ -143,7 +145,7 @@ int main(int argc, char** argv) {
             }
             custom_size = true;
         } else if (std::strcmp(argv[i], "-h") == 0 || std::strcmp(argv[i], "--help") == 0) {
-            std::printf("usage: brwsr [url] [--mobile|--tablet] [--dpr F] [--zoom F] [--size WxH] [--width W] [--height H] [--scroll-x X] [--scroll-y Y] [--click X,Y] [--tick-frames N] [--eval JS] [--stream-rtmp rtmp(s)://...] [--stream-frames N] [--sw] [--headless] [--dump-png FILE] [--dump-ppm FILE] [--dump-bmp FILE] [--dump-layout]\n");
+            std::printf("usage: brwsr [url] [--mobile|--tablet] [--no-mse] [--dpr F] [--zoom F] [--size WxH] [--width W] [--height H] [--scroll-x X] [--scroll-y Y] [--click X,Y] [--tick-frames N] [--eval JS] [--stream-rtmp rtmp(s)://...] [--stream-frames N] [--sw] [--headless] [--dump-png FILE] [--dump-ppm FILE] [--dump-bmp FILE] [--dump-layout]\n");
             return 0;
         } else if (argv[i][0] != '-') {
             url = argv[i];
