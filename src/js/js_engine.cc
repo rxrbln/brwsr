@@ -18870,14 +18870,14 @@ void enter_frame_document(DomBridge* b, Node* frame) {
     w.document = id;
     e.window_of[id] = static_cast<uint32_t>(frame->id);
     if (e.runtimes.realm_of(id)) return;
-    const Sandbox& sandbox = frame->iframe_doc->sandbox;
-    if (sandbox.active && !sandbox.allows("allow-same-origin")) {
-        e.runtimes.add(id);
-        return;
-    }
     const auto* around = static_cast<const Document*>(frame->owner_doc);
-    if (around && around->root) e.runtimes.join(id, static_cast<uint32_t>(around->root->id));
-    if (!e.runtimes.realm_of(id) && b->doc && b->doc->root) e.runtimes.join(id, static_cast<uint32_t>(b->doc->root->id));
+    if (!around || !around->root || !e.runtimes.realm_of(static_cast<uint32_t>(around->root->id))) around = b->doc;
+    const uint32_t outer = static_cast<uint32_t>(around->root->id);
+    const Sandbox& sandbox = frame->iframe_doc->sandbox;
+    const DomBridge* embedder = e.bridge_of(outer);
+    const bool opaque = sandbox.active && !sandbox.allows("allow-same-origin");
+    if (opaque || (embedder && !is_iframe_same_origin(embedder, frame))) e.runtimes.add(id);
+    else e.runtimes.join(id, outer);
 }
 
 // The document lives in the runtime of `b`, as far as anybody knows
