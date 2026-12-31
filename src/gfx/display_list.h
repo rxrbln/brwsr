@@ -22,6 +22,7 @@ struct Rect {
     bool contains(float px, float py) const {
         return px >= x && py >= y && px < x + w && py < y + h;
     }
+    bool operator==(const Rect&) const = default;
 };
 
 enum class DrawOp : uint8_t {

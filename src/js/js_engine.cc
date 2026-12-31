@@ -155,6 +155,7 @@ struct DomBridge {
     JSObject*   touch_event_proto = nullptr;
     JSObject*   drag_event_proto = nullptr;
     JSVal       active_data_transfer = JS_NULL;
+    JSObject*   wheel_event_proto = nullptr;
     JSObject*   html_collection_proto = nullptr;
     JSObject*   node_list_proto = nullptr;
     JSObject*   doc_obj = nullptr;
@@ -297,6 +298,9 @@ struct DomBridge {
     std::unordered_map<uint32_t, ListenerList> listeners_by_node;
     std::unordered_map<std::string, JSProto*> inline_protos; // compiled on<type> attributes by source; rt never frees a proto
     uint64_t next_listener_seq = 1;
+    uint64_t scroll_listeners_version = 0; // of the listeners which can stop scrolling; unique among all pages
+    std::unordered_set<uint32_t> scroll_handler_nodes; // on<type> was set by a script
+    std::unordered_map<uint32_t, std::unordered_map<std::string, uint32_t>> frame_window_blocks; // by document id: not passive ones
     std::unordered_map<uint32_t, std::vector<std::shared_ptr<LiveList>>> live_lists; // by id of the root node
     bool import_maps_stale = true; // the tree changed since the last search for import maps
     std::vector<FrameCallback> frame_callbacks; // requestAnimationFrame, for the next frame
@@ -769,6 +773,15 @@ std::string kebab_to_camel(std::string_view s) {
 
 Node* find_in_subtree(Node* n, uint32_t nid) {
     return find_with_frames(n, [nid](const Node* c) { return c->id == nid; });
+}
+
+bool is_scroll_input(std::string_view type) {
+    return type == "wheel" || type == "mousewheel" || type == "touchstart" || type == "touchmove";
+}
+
+void scroll_listeners_changed(DomBridge* br) {
+    static std::atomic<uint64_t> last{0};
+    br->scroll_listeners_version = last.fetch_add(1, std::memory_order_relaxed) + 1;
 }
 
 Node* find_node(DomBridge* b, uint32_t nid) {
@@ -1607,6 +1620,7 @@ void write_attribute(DomBridge* br, Node* n, std::string_view name, const std::s
         if (n->tag == "script") br->import_maps_stale = true;
         if (n->tag == "canvas" && (ascii_ieq(name, "width") || ascii_ieq(name, "height"))) resize_webgl_canvas(br, n);
         mark_attr_mutated(br->doc, n, name);
+        if (ascii_istarts_with(name, "on") && is_scroll_input(name.substr(2))) scroll_listeners_changed(br);
     }
     if (observed) notify_attribute_changed(br, n, name, had ? &old_v : nullptr, value ? &new_v : nullptr);
     notify_attr_slot_change(br, br->rt, n, name, changed);
@@ -2845,6 +2859,7 @@ void drop_listener(DomBridge* br, uint32_t nid, uint64_t seq) {
         (*it)->removed = true;
         auto cit = br->listener_type_counts.find((*it)->type);
         if (cit != br->listener_type_counts.end() && cit->second > 0) --cit->second;
+        if (!(*it)->passive && is_scroll_input((*it)->type)) scroll_listeners_changed(br);
         vec.erase(it);
         if (vec.empty()) br->listeners_by_node.erase(mit);
         return;
@@ -2876,12 +2891,12 @@ bool has_signal_option(JSRuntime* r, const JSVal* a, u32 argc) {
 }
 
 // DOM Standard "default passive value"
-bool default_passive(const DomBridge* br, uint32_t nid, std::string_view type) {
-    if (type != "touchstart" && type != "touchmove" && type != "wheel" && type != "mousewheel") return false;
+bool default_passive(DomBridge* br, uint32_t nid, std::string_view type) {
+    if (!is_scroll_input(type)) return false;
     if (nid == kWinNodeId || nid == kDocNodeId) return true;
-    const Node* de = br->doc ? br->doc->document_element() : nullptr;
-    const Node* bd = br->doc ? br->doc->body() : nullptr;
-    return (de && de->id == nid) || (bd && bd->id == nid);
+    const Node* n = find_node(br, nid);
+    const Document* d = n ? static_cast<const Document*>(n->owner_doc) : nullptr;
+    return d && (n == d->root.get() || n == d->document_element() || n == d->body());
 }
 
 void add_listener(DomBridge* br, JSRuntime* r, uint32_t nid, const JSVal* a, u32 argc) {
@@ -2926,6 +2941,7 @@ void add_listener(DomBridge* br, JSRuntime* r, uint32_t nid, const JSVal* a, u32
         if (!live) return;
     }
     br->listener_type_counts[l->type] += 1;
+    if (!l->passive && is_scroll_input(l->type)) scroll_listeners_changed(br);
     br->listeners_by_node[nid].push_back(std::move(l));
 }
 
@@ -3699,6 +3715,8 @@ bool dispatch_event_internal_impl(DomBridge* b, uint32_t start_nid, JSVal ev_val
         rt->setObjProp(ev, pid_curr, this_val);
 
         if (isTag(idl_fn, TAG_FUNC) || !attr_code.empty()) {
+            const bool passive = default_passive(b, nid, ev_type);
+            if (passive) rt->setObjProp(ev, b->pid_ev_inPassive, JS_TRUE);
             ErrFrame ef;
             rt->pushErrFrame(ef);
             if (setjmp(ef.env) == 0) {
@@ -3706,7 +3724,7 @@ bool dispatch_event_internal_impl(DomBridge* b, uint32_t start_nid, JSVal ev_val
                     : inline_handler(b, attr_node, on_attr_name, attr_code);
                 if (isTag(local_roots[2], TAG_FUNC)) {
                     JSVal ret = rt->call(local_roots[2], this_val, &roots[0], 1);
-                    if (ret == JS_FALSE && ev_type != "error" && ev_type != "beforeunload" &&
+                    if (ret == JS_FALSE && !passive && ev_type != "error" && ev_type != "beforeunload" &&
                         isTruthy(rt->getObjProp(ev, b->pid_ev_cancelable)))
                         rt->setObjProp(ev, b->pid_ev_defaultPrevented, JS_TRUE);
                     handled = true;
@@ -3717,6 +3735,7 @@ bool dispatch_event_internal_impl(DomBridge* b, uint32_t start_nid, JSVal ev_val
                 rt->errTop = ef.prev;
                 report_uncaught_error(*rt, rt->thrownVal);
             }
+            if (passive) rt->setObjProp(ev, b->pid_ev_inPassive, JS_FALSE);
         }
 
         for (const auto& l : snap) {
@@ -8775,6 +8794,7 @@ R"JS(
       function replaceState(st, _u, url) { iHistState = st === undefined ? null : st; if (url) iloc = parseUrlParts(String(url), iloc.href); }
     );
     const iListeners = new Map();
+    const _iPassive = (k) => k === 'wheel' || k === 'mousewheel' || k === 'touchstart' || k === 'touchmove'; // by default
     const _iPerfNowBase = () => (G.performance && G.performance.now) ? G.performance.now() : 0;
     const _iOrigin = _iPerfNowBase();
     const _iPerf = {
@@ -8869,7 +8889,9 @@ R"JS(
         const signal = opts && opts.signal;
         if ((signal && signal.aborted) || arr.some(e => e.fn === fn)) return;
         const call = _bindContext(typeof fn === 'function' ? fn : (ev) => fn.handleEvent(ev));
-        arr.push({ fn, call, once: !!(opts && opts.once), removed: false });
+        const passive = opts && opts.passive !== undefined ? !!opts.passive : _iPassive(k);
+        arr.push({ fn, call, passive, once: !!(opts && opts.once), removed: false });
+        if (!passive && _iPassive(k)) _H.__brwsr_scroll_listener(docId, k, true);
         if (signal) signal.addEventListener('abort', () => own.removeEventListener(k, fn));
       },
       removeEventListener(type, fn) {
@@ -8877,7 +8899,10 @@ R"JS(
         const arr = iListeners.get(k);
         if (!arr) return;
         const idx = arr.findIndex(e => e.fn === fn);
-        if (idx >= 0) arr.splice(idx, 1)[0].removed = true;
+        if (idx < 0) return;
+        const entry = arr.splice(idx, 1)[0];
+        entry.removed = true;
+        if (!entry.passive && _iPassive(k)) _H.__brwsr_scroll_listener(docId, k, false);
       },
       dispatchEvent(ev) {
         if (!ev) return true;
@@ -8896,6 +8921,7 @@ R"JS(
             if (code !== null) onProp = _H.__brwsr_inline_handler(body, 'on' + k, code);
           }
           if (typeof onProp === 'function') {
+            ev.__inPassive = _iPassive(k);
             try { onProp.call(iwinProxy, ev); } catch (_) {}
           }
           const arr = iListeners.get(k);
@@ -8905,10 +8931,12 @@ R"JS(
               const entry = snap[i];
               if (entry.removed) continue;
               if (entry.once) own.removeEventListener(k, entry.fn);
+              ev.__inPassive = entry.passive;
               entry.call.call(iwinProxy, ev);
             }
           }
         } finally {
+          ev.__inPassive = false;
           _H.__brwsr_active_iframe_own = prevOwn;
           _setDocument(prevCtx);
         }
@@ -12111,6 +12139,7 @@ R"JS(
         },
         set(v) {
           this[slot] = (typeof v === 'function') ? v : null;
+          if (ev === 'wheel') _H.__brwsr_scroll_listener(_nodeId(this), ev);
         },
         enumerable: true,
         configurable: true
@@ -21630,6 +21659,22 @@ void init_dom_bindings(DomBridge* b) {
         return id ? fromNum(static_cast<double>(id)) : JS_UNDEF;
     }, "__brwsr_node_id"));
 
+    // (node, type): on<type> was set; (document, type, added): listeners of a frame's window which are not passive
+    set_hook(b, rt, "__brwsr_scroll_listener", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        auto* br = get_bridge(r);
+        if (!br || argc < 2 || !isNum(a[0])) return JS_UNDEF;
+        const uint32_t id = static_cast<uint32_t>(asNum(a[0]));
+        if (argc < 3) {
+            br->scroll_handler_nodes.insert(id);
+        } else {
+            uint32_t& count = br->frame_window_blocks[id][r->toString(a[1])];
+            if (isTruthy(a[2])) ++count;
+            else if (count > 0) --count;
+        }
+        scroll_listeners_changed(br);
+        return JS_UNDEF;
+    }, "__brwsr_scroll_listener"));
+
     // The function in the context of the caller, whoever calls it later
     set_hook(b, rt, "__brwsr_bind_context", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
         return argc > 0 && isTag(a[0], TAG_FUNC) ? bind_context(r, a[0]) : JS_UNDEF;
@@ -23029,6 +23074,7 @@ void init_dom_bindings(DomBridge* b) {
     b->input_event_proto = get_ctor_proto("InputEvent");
     b->touch_event_proto = get_ctor_proto("TouchEvent");
     b->drag_event_proto = get_ctor_proto("DragEvent");
+    b->wheel_event_proto = get_ctor_proto("WheelEvent");
     b->html_collection_proto = get_ctor_proto("HTMLCollection");
     b->node_list_proto = get_ctor_proto("NodeList");
     if (b->html_collection_proto) rt->markProtoChain(b->html_collection_proto);
@@ -23441,6 +23487,7 @@ void mark_dom_bridge_roots(JSRuntime* rt, void* userdata) {
     if (b->touch_event_proto) rt->markObj(b->touch_event_proto);
     if (b->drag_event_proto) rt->markObj(b->drag_event_proto);
     if (b->active_data_transfer != JS_NULL) rt->markVal(b->active_data_transfer);
+    if (b->wheel_event_proto) rt->markObj(b->wheel_event_proto);
     if (b->html_collection_proto) rt->markObj(b->html_collection_proto);
     if (b->node_list_proto) rt->markObj(b->node_list_proto);
     rt->markVal(b->ce_upgrade_fn);
@@ -24455,6 +24502,7 @@ bool has_mouse_or_pointer_listener(DomBridge& br, JSRuntime& rt, Node* target, s
     }
     const bool is_click = (event_type == "click");
     if (is_click && br.has_top_layer_open) return true;
+    if (target && target->owner_doc && target->owner_doc != br.doc) return true; // listeners of the frame's window are not known here
 
     const u32 pid_idl = cached_on_event_pid(br, rt, event_type);
     if (isTag(rt.getProp(rt.globalThisVal, pid_idl), TAG_FUNC)) return true;
@@ -24526,11 +24574,13 @@ bool fire_event(DomBridge& br, JSRuntime& rt, Node* target, std::string_view eve
     return handled;
 }
 
-bool fire_mouse_event(DomBridge& br, JSRuntime& rt, Node* target, std::string_view event_type, const DomPointerEvent& info) {
+bool fire_mouse_event(DomBridge& br, JSRuntime& rt, Node* target, std::string_view event_type, const DomPointerEvent& info,
+                      const DomWheelEvent* wheel = nullptr) {
     if (!has_mouse_or_pointer_listener(br, rt, target, event_type)) return true;
     const bool bubbles = !(event_type == "mouseenter" || event_type == "mouseleave");
-    const bool cancelable = !(event_type == "mouseenter" || event_type == "mouseleave");
-    JSObject* proto = br.mouse_event_proto ? br.mouse_event_proto
+    const bool cancelable = !(event_type == "mouseenter" || event_type == "mouseleave" || (wheel && !wheel->cancelable));
+    JSObject* proto = wheel && br.wheel_event_proto ? br.wheel_event_proto
+                    : br.mouse_event_proto ? br.mouse_event_proto
                     : (rt.eventProto ? rt.eventProto : rt.objProto);
     JSObject* ev = rt.newObject(0, proto);
     JSVal ev_root = fromPtr(TAG_OBJ, ev);
@@ -24564,6 +24614,12 @@ bool fire_mouse_event(DomBridge& br, JSRuntime& rt, Node* target, std::string_vi
     rt.setObjProp(ev, br.pid_ev_stopImm, JS_FALSE);
 
     uint32_t start_nid = target ? target->id : kDocNodeId;
+    if (wheel) {
+        rt.setObjProp(ev, rt.internProp("deltaX"), fromNum(wheel->delta_x));
+        rt.setObjProp(ev, rt.internProp("deltaY"), fromNum(wheel->delta_y));
+        rt.setObjProp(ev, rt.internProp("deltaZ"), fromNum(0.0));
+        rt.setObjProp(ev, rt.internProp("deltaMode"), fromNum(0.0)); // DOM_DELTA_PIXEL
+    }
     dispatch_event_internal(&br, start_nid, ev_root, bubbles);
     bool allowed = !isTruthy(rt.getObjProp(ev, br.pid_ev_defaultPrevented));
     rt.gcTop = gf.prev;
@@ -24927,6 +24983,52 @@ bool JsEngine::dispatch_mouse_event(Node* target, std::string_view event_type, c
     return host_call(_impl->active, kHandlerBudgetMs, true, [&](DomBridge& br, JSRuntime& rt) {
         return fire_mouse_event(br, rt, target, event_type, info);
     });
+}
+
+bool JsEngine::dispatch_wheel_event(Node* target, const DomWheelEvent& info) {
+    return host_call(_impl->active, kHandlerBudgetMs, true, [&](DomBridge& br, JSRuntime& rt) {
+        return fire_mouse_event(br, rt, target, "wheel", info, &info);
+    });
+}
+
+uint64_t JsEngine::scroll_listeners_version() const {
+    return _impl->active ? _impl->active->bridge.scroll_listeners_version : 0;
+}
+
+bool JsEngine::blocking_listeners(std::string_view type, std::vector<Node*>& nodes) {
+    const auto state = _impl->active;
+    if (!state || !state->rt || !state->bridge.doc || state->bridge.detached || !state->bridge.scroll_listeners_version) return false;
+    DomBridge& br = state->bridge;
+    bool page = false;
+    std::vector<uint32_t> ids;
+    for (const auto& [id, list] : br.listeners_by_node) {
+        if (std::none_of(list.begin(), list.end(), [&](const auto& l) { return !l->passive && l->type == type; })) continue;
+        if (id == kWinNodeId || id == kDocNodeId) page = true;
+        else ids.push_back(id);
+    }
+    for (auto it = br.frame_window_blocks.begin(); it != br.frame_window_blocks.end();) {
+        if (!find_node(&br, it->first)) {
+            it = br.frame_window_blocks.erase(it);
+            continue;
+        }
+        if (auto count = it->second.find(std::string(type)); count != it->second.end() && count->second > 0) ids.push_back(it->first);
+        ++it;
+    }
+    if (!br.scroll_handler_nodes.empty()) {
+        const std::vector<uint32_t> set(br.scroll_handler_nodes.begin(), br.scroll_handler_nodes.end());
+        host_call(state, 1000.0, false, [&](DomBridge& b, JSRuntime& rt) {
+            const u32 pid = rt.internProp("on" + std::string(type));
+            for (const uint32_t id : set) {
+                const auto w = b.node_wrappers.find(id);
+                if (w == b.node_wrappers.end() || !w->second) b.scroll_handler_nodes.erase(id);
+                else if (!default_passive(&b, id, type) && isTag(get_idl_handler(&b, w->second, pid), TAG_FUNC)) ids.push_back(id);
+            }
+            return true;
+        });
+    }
+    for (const uint32_t id : ids)
+        if (Node* n = find_node(&br, id); n && n->connected) nodes.push_back(n);
+    return page;
 }
 
 bool JsEngine::dispatch_pointer_event(Node* target, std::string_view event_type, const DomPointerEvent& info) {
@@ -25576,6 +25678,9 @@ void JsEngine::set_current_script(Node*) {}
 void JsEngine::notify_node_destroyed(const Node*) {}
 bool JsEngine::dispatch_event(Node*, std::string_view, bool* out_dp) { if (out_dp) *out_dp = false; return false; }
 bool JsEngine::dispatch_mouse_event(Node*, std::string_view, const DomPointerEvent&) { return true; }
+bool JsEngine::dispatch_wheel_event(Node*, const DomWheelEvent&) { return true; }
+uint64_t JsEngine::scroll_listeners_version() const { return 0; }
+bool JsEngine::blocking_listeners(std::string_view, std::vector<Node*>&) { return false; }
 bool JsEngine::dispatch_pointer_event(Node*, std::string_view, const DomPointerEvent&) { return true; }
 bool JsEngine::dispatch_keyboard_event(Node*, std::string_view, const DomKeyboardEvent&) { return true; }
 bool JsEngine::dispatch_focus_event(Node*, std::string_view, Node*) { return true; }

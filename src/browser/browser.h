@@ -22,6 +22,7 @@
 #include "net/http.h"
 #include "platform/platform.h"
 
+#include <algorithm>
 #include <atomic>
 #include <list>
 #include <memory>
@@ -134,6 +135,17 @@ struct ScrollableRegion {
     float max_y = 0.0f;
 };
 
+// Where a listener can stop scrolling, in page coordinates. The window waits for scripts only there.
+struct BlockingRegions {
+    bool page = false; // everywhere
+    std::vector<Rect> rects;
+
+    bool contains(float x, float y) const {
+        return page || std::any_of(rects.begin(), rects.end(), [&](const Rect& r) { return r.contains(x, y); });
+    }
+    bool operator==(const BlockingRegions&) const = default;
+};
+
 class Browser {
 public:
     static constexpr float kChromeHeight = 44.0f;
@@ -232,6 +244,13 @@ public:
     }
     std::shared_ptr<const DisplayList> page_display_list_snapshot() const { return _page_dl_snap; }
     std::shared_ptr<const std::vector<ScrollableRegion>> scrollable_regions_snapshot() const { return _scrollable_regions_snap; }
+    void sync_scroll_regions(); // before the regions are published
+    // The same object until something changes; null if there are none
+    std::shared_ptr<const BlockingRegions> wheel_blocking_regions() const { return _wheel_blocking; }
+    // Sends the wheel event to the scripts; false if one stopped its default action
+    bool send_wheel(const InputEvent& ev, bool cancelable);
+    // Scrolls the container or frame under the pointer; false if it is up to the page
+    bool scroll_wheel_container(const InputEvent& ev);
 
     // Multi-Tab UI
     size_t tab_count() const { return _tabs.size(); }
@@ -392,7 +411,9 @@ private:
     static bool find_fragment(const Document& doc, const LayoutBox& layout, float& y);
     void scroll_view_to(float y);
     bool _scroll_to_fragment = false; // at the next layout
-    bool _regions_dirty = false;       // a frame changed since the last layout
+    bool _regions_dirty = false;       // a frame or listener changed since the last layout
+    uint64_t _regions_listeners = 0;   // JsEngine::scroll_listeners_version() of the regions
+    std::shared_ptr<const BlockingRegions> _wheel_blocking;
     std::vector<NodeRef> _scrolled_frames; // their windows do not know yet
     uint64_t _scroll_requests = 0;
     void save_active_tab_state();

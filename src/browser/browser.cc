@@ -1097,6 +1097,7 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
     _layout_notified = false;
     _page_dl_snap.reset();
     _scrollable_regions_snap.reset();
+    _wheel_blocking.reset();
     _images.clear();
     _has_deferred_lazy_images = false;
     _last_lazy_check_scroll_y = 0.0f;
@@ -2711,33 +2712,89 @@ float Browser::user_scroll_range(const Node& frame, const IframeState& st) const
 
 void Browser::rebuild_scrollable_regions() {
     auto regs = std::make_shared<std::vector<ScrollableRegion>>();
+    BlockingRegions wheel;
+    std::vector<Node*> found;
+    wheel.page = _js.blocking_listeners("wheel", found);
+    const std::unordered_set<const Node*> listening(found.begin(), found.end());
+    std::unordered_set<const Node*> seen;
+    for (const Node* n : found)
+        wheel.page |= _doc && (n == _doc->root.get() || n == _doc->document_element() || n == _doc->body());
+
+    struct Around {
+        float x = 0.0f, y = 0.0f;   // moves into the page
+        const Rect* clip = nullptr; // what a frame shows
+        bool listening = false;     // an ancestor has a listener
+        bool moving = false;        // an ancestor is not where its box says: fixed, sticky or transformed
+    };
+    const auto listens = [&](const Node* n) {
+        if (listening.contains(n)) seen.insert(n);
+        return listening.contains(n) || (n->has_attr("onwheel") && n->tag != "html" && n->tag != "body");
+    };
+    const auto on_page = [](Rect r, const Around& at) {
+        r.x += at.x;
+        r.y += at.y;
+        return at.clip ? common_part(r, *at.clip) : r;
+    };
     // Inner ones first; a frame adds its own, moved to the page and cut to what it shows
-    std::function<void(const LayoutBox&, float, float, const Rect*)> walk = [&](const LayoutBox& lb, float ox, float oy, const Rect* clip) {
+    std::function<void(const LayoutBox&, const Around&)> walk = [&](const LayoutBox& lb, const Around& around) {
+        const bool element = lb.node && lb.node->is_element();
+        Around in = around;
+        const bool pinned = lb.is_sticky || lb.style.position == Position::Fixed;
+        float m[6];
+        in.moving |= pinned || (lb.style.has_any_transform() &&
+                                lb.style.compute_transform_matrix(lb.border_box.x, lb.border_box.y, lb.border_box.w, lb.border_box.h, m) &&
+                                !ComputedStyle::is_pure_translation(m));
+        in.listening |= element && listens(lb.node);
+        if (in.listening && (pinned || (!around.listening && in.moving))) wheel.page = true;
+        if (in.listening && !around.listening) wheel.rects.push_back(on_page(lb.visual_bounds, around));
+        const Node* last = lb.node;
+        for (const auto& run : lb.inline_runs) { // inline elements have no box
+            for (const Node* n = run.node == last ? nullptr : run.node; n && n != lb.node; n = n->parent ? n->parent : n->shadow_host)
+                if (n->is_element() && listens(n) && !in.listening) wheel.rects.push_back(on_page(run.rect, around));
+            last = run.node;
+        }
         for (const auto& ch : lb.children)
-            if (ch) walk(*ch, ox, oy, clip);
-        if (!lb.node || !lb.node->is_element() || lb.node->tag == "html" || lb.node->tag == "body") return;
-        const auto add = [&](Rect r, ScrollRange range, float x, float y) {
-            r.x += ox;
-            r.y += oy;
-            if (clip) r = common_part(r, *clip);
+            if (ch) walk(*ch, in);
+        if (!element || lb.node->tag == "html" || lb.node->tag == "body") return;
+        const auto add = [&](const Rect& box, ScrollRange range, float x, float y) {
+            const Rect r = on_page(box, around);
             if ((range.x > 0.0f || range.y > 0.0f) && !r.empty()) regs->push_back({r, range.x > 0.0f, range.y > 0.0f, x, y, range.x, range.y});
         };
         if (lb.node->tag == "iframe") {
             const auto it = _iframes.find(lb.node->id);
-            if (it == _iframes.end() || !it->second.layout) return;
+            const Document* doc = lb.node->iframe_doc.get();
+            // Its boxes may name dead nodes until render_dirty_iframes() makes new ones, which calls this again
+            if (it == _iframes.end() || !it->second.layout || !doc || doc->dirty_layout || doc->needs_style_recompute()) return;
             const IframeState& st = it->second;
-            Rect shown = lb.content_box;
-            shown.x += ox;
-            shown.y += oy;
-            if (clip) shown = common_part(shown, *clip);
-            walk(*st.layout, ox + lb.content_box.x, oy + lb.content_box.y - st.scroll_y, &shown);
+            const Rect shown = on_page(lb.content_box, around);
+            for (const Node* n : {static_cast<const Node*>(doc->root.get()), static_cast<const Node*>(doc->document_element()), static_cast<const Node*>(doc->body())}) {
+                if (!n || !listening.contains(n)) continue;
+                if (seen.insert(n).second) wheel.rects.push_back(shown);
+                wheel.page |= in.moving;
+            }
+            walk(*st.layout, {around.x + lb.content_box.x, around.y + lb.content_box.y - st.scroll_y, &shown, false, in.moving});
             add(lb.content_box, {0.0f, user_scroll_range(*lb.node, st)}, 0.0f, st.scroll_y);
             return;
         }
         add(lb.border_box, scroll_range(lb), lb.node->scroll_left, lb.node->scroll_top);
     };
-    if (_layout) walk(*_layout, 0.0f, 0.0f, nullptr);
+    if (_layout) walk(*_layout, {});
+    for (const Node* n : found) {
+        if (seen.contains(n)) continue;
+        // No box of its own, but its content may have one (display: contents)
+        const IframeState* fr = frame_of(n);
+        const StyleMap& styles = fr ? fr->styles : _styles;
+        bool hidden = !fr && n->owner_doc != _doc.get();
+        for (const Node* up = n; up && !hidden; up = up->parent ? up->parent : up->shadow_host) {
+            const auto it = styles.find(up);
+            hidden = it != styles.end() && it->second.display == Display::None;
+        }
+        if (!hidden) wheel.page = true;
+    }
+    if (!wheel.page && wheel.rects.empty()) _wheel_blocking.reset();
+    else if (!_wheel_blocking || *_wheel_blocking != wheel) _wheel_blocking = std::make_shared<BlockingRegions>(std::move(wheel));
     _scrollable_regions_snap = std::move(regs);
+    _regions_listeners = _js.scroll_listeners_version();
     _regions_dirty = false;
 }
 
@@ -2776,6 +2833,38 @@ bool Browser::scroll_at(float doc_x, float doc_y, float dx, float dy) {
         cur = element;
     }
     return false;
+}
+
+void Browser::sync_scroll_regions() {
+    if (!_regions_dirty && _js.scroll_listeners_version() == _regions_listeners) return;
+    // With a layout to come, the boxes may name dead nodes: update() makes new regions then
+    if (_layout && _doc && !_doc->dirty_layout && !_doc->needs_style_recompute()) rebuild_scrollable_regions();
+}
+
+bool Browser::send_wheel(const InputEvent& ev, bool cancelable) {
+    if (!_doc || ev.y < static_cast<int>(chrome_height())) return true;
+    const float z = std::max(0.1f, _zoom), scale = 96.0f / std::max(0.25f, _zoom);
+    const float x = _scroll_x + static_cast<float>(ev.x) / z;
+    const float y = _scroll_y + (static_cast<float>(ev.y) - chrome_height()) / z;
+    NodeRef hit = hit_test_page(x, y);
+    if (!hit) hit = _doc->document_element();
+    if (!hit) return true;
+    DomWheelEvent we;
+    static_cast<DomPointerEvent&>(we) = make_pointer_event(hit, static_cast<float>(ev.x), static_cast<float>(ev.y), x, y, 0, ev.buttons_mask,
+                                                           1, "mouse", ev.ctrl, ev.shift, ev.alt, ev.meta, 0, nullptr);
+    we.delta_x = static_cast<float>(ev.wheel_x) * scale;
+    we.delta_y = -static_cast<float>(ev.wheel_y) * scale;
+    we.cancelable = cancelable;
+    return _js.dispatch_wheel_event(hit.get(), we);
+}
+
+bool Browser::scroll_wheel_container(const InputEvent& ev) {
+    if (!_layout || !_doc || ev.y < static_cast<int>(chrome_height())) return false;
+    const float z = std::max(0.1f, _zoom), scale = 96.0f / std::max(0.25f, _zoom);
+    const bool moved = scroll_at(_scroll_x + static_cast<float>(ev.x) / z, _scroll_y + (static_cast<float>(ev.y) - chrome_height()) / z,
+                                 static_cast<float>(ev.wheel_x) * scale, -static_cast<float>(ev.wheel_y) * scale);
+    if (moved) _dirty_present = true;
+    return moved;
 }
 
 bool Browser::sync_stylesheets() {
@@ -4470,6 +4559,7 @@ bool Browser::tick_frame(bool allow_idle_prerender, float dt_sec) {
             return true;
         }
         render_dirty_iframes();
+        sync_scroll_regions();
     }
 
     if (moved) {
@@ -4977,7 +5067,7 @@ void Browser::update() {
                                      static_cast<float>(_w) / std::max(0.1f, _zoom),
                                      std::max(1.0f, static_cast<float>(_h) - chrome_height()) / std::max(0.1f, _zoom));
     }
-    if (_regions_dirty && _layout) rebuild_scrollable_regions();
+    sync_scroll_regions();
     if (_restore_scroll_y >= 0.0f) scroll_view_to(std::exchange(_restore_scroll_y, -1.0f));
     if (_scroll_to_fragment) scroll_to_fragment();
     if (_doc->dirty_paint) {
@@ -10529,27 +10619,16 @@ bool Browser::handle_event(const InputEvent& ev) {
         handle_mouse_up(ev);
         break;
     case EventType::MouseWheel:
+        if (!send_wheel(ev, true)) break;
         if (ev.ctrl) {
             float factor = (ev.wheel_y > 0) ? 1.15f : (1.0f / 1.15f);
             float fx = (ev.fx > 0.0f || ev.fy > 0.0f) ? ev.fx : static_cast<float>(_w) * 0.5f;
             float fy = (ev.fx > 0.0f || ev.fy > 0.0f) ? ev.fy : static_cast<float>(_h) * 0.5f;
             zoom_at(_zoom * factor, fx, fy, false);
-        } else {
+        } else if (!scroll_wheel_container(ev)) {
+            // Smooth scrolling: never rebuilds DisplayList, just eases scroll_x/y over pre-rendered tiles!
             const float scale = 96.0f / std::max(0.25f, _zoom);
-            const float dx = static_cast<float>(ev.wheel_x) * scale;
-            const float dy = -static_cast<float>(ev.wheel_y) * scale;
-            bool consumed_by_sub = false;
-            if (_layout && _doc && ev.y >= static_cast<int>(chrome_height())) {
-                const float z = std::max(0.1f, _zoom);
-                const float doc_x = _scroll_x + static_cast<float>(ev.x) / z;
-                const float doc_y = _scroll_y + (static_cast<float>(ev.y) - chrome_height()) / z;
-                consumed_by_sub = scroll_at(doc_x, doc_y, dx, dy);
-                if (consumed_by_sub) _dirty_present = true;
-            }
-            if (!consumed_by_sub) {
-                // Smooth scrolling: never rebuilds DisplayList, just eases scroll_x/y over pre-rendered tiles!
-                scroll_by_2d(dx, dy, true);
-            }
+            scroll_by_2d(static_cast<float>(ev.wheel_x) * scale, -static_cast<float>(ev.wheel_y) * scale, true);
         }
         break;
     case EventType::TouchDown:

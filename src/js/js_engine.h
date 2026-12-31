@@ -72,6 +72,11 @@ struct DomPointerEvent {
     NodeRef related_target;
 };
 
+struct DomWheelEvent : DomPointerEvent {
+    float delta_x = 0.0f, delta_y = 0.0f; // CSS pixels
+    bool cancelable = true;
+};
+
 struct DomKeyboardEvent {
     std::string key;
     std::string code;
@@ -196,6 +201,12 @@ public:
     void notify_node_destroyed(const Node* n);
     bool dispatch_event(Node* target, std::string_view event_type, bool* out_default_prevented = nullptr);
     bool dispatch_mouse_event(Node* target, std::string_view event_type, const DomPointerEvent& info);
+    // Returns false if a script stopped the scroll
+    bool dispatch_wheel_event(Node* target, const DomWheelEvent& info);
+    // Changes when a listener is added or removed that can stop scrolling: not passive, for wheel or touch
+    uint64_t scroll_listeners_version() const;
+    // The nodes with such listeners, a document stands for its window too; true: window or document of the page has one
+    bool blocking_listeners(std::string_view type, std::vector<Node*>& nodes);
     bool dispatch_pointer_event(Node* target, std::string_view event_type, const DomPointerEvent& info);
     bool dispatch_keyboard_event(Node* target, std::string_view event_type, const DomKeyboardEvent& info);
     bool dispatch_focus_event(Node* target, std::string_view event_type, Node* related_target = nullptr);

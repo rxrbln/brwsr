@@ -104,6 +104,14 @@ void AsyncBrowserHost::enqueue(UiCmd cmd) {
                 _cmd_cv.notify_one();
                 return;
             }
+            if (cmd.kind == CmdKind::Wheel && back.kind == CmdKind::Wheel && cmd.scrolled && back.scrolled &&
+                cmd.ev.ctrl == back.ev.ctrl && cmd.ev.shift == back.ev.shift && cmd.ev.alt == back.ev.alt && cmd.ev.meta == back.ev.meta) {
+                cmd.ev.wheel_x += back.ev.wheel_x;
+                cmd.ev.wheel_y += back.ev.wheel_y;
+                back = std::move(cmd);
+                _cmd_cv.notify_one();
+                return;
+            }
         }
         _cmds.push_back(std::move(cmd));
     }
@@ -173,6 +181,7 @@ WindowState AsyncBrowserHost::window_state(const Browser& browser, const WindowS
     st.find_matches = browser.find_match_count();
     st.find_active = browser.find_active_index();
     st.scroll_requests = browser.scroll_requests();
+    st.wheel_blocking = browser.wheel_blocking_regions();
 
     std::vector<std::string> titles;
     titles.reserve(browser.tabs().size());
@@ -204,6 +213,7 @@ void AsyncBrowserHost::publish(std::shared_ptr<const FrameSnapshot> snap) {
 
 void AsyncBrowserHost::publish_snapshot(Browser& browser, EngineSnapCache& cache,
                                         bool loading, float progress, uint64_t nav_gen) {
+    browser.sync_scroll_regions();
     auto snap = std::make_shared<FrameSnapshot>();
     static_cast<WindowState&>(*snap) = cache.published = window_state(browser, cache.published);
     snap->dl = browser.page_display_list_snapshot();
@@ -433,6 +443,30 @@ void AsyncBrowserHost::engine_loop() {
                 }
                 break;
             }
+            case CmdKind::Wheel: {
+                active_nav_gen = _cancel_gen.load(std::memory_order_acquire);
+                browser->set_cancel_token(CancelToken{&_cancel_gen, active_nav_gen});
+                browser->sync_scroll_from_compositor(cmd.fx, cmd.fy, cmd.fz);
+                const bool waits = cmd.ticket && cmd.ticket->state.load(std::memory_order_acquire) == WheelTicket::Waiting;
+                const bool allowed = browser->send_wheel(cmd.ev, waits);
+                bool container = false;
+                if (!cmd.ticket) {
+                    container = !cmd.scrolled;
+                    if (container) browser->scroll_wheel_container(cmd.ev);
+                } else if (cmd.ticket->take(WheelTicket::Deciding)) {
+                    container = allowed && !cmd.ev.ctrl && browser->scroll_wheel_container(cmd.ev);
+                    cmd.ticket->state.store(!allowed ? WheelTicket::Stopped : container ? WheelTicket::Container : WheelTicket::Page,
+                                            std::memory_order_release);
+                    PlatformWindow::wake_event_loop();
+                } else {
+                    cmd.ticket->state.store(WheelTicket::Late, std::memory_order_release);
+                }
+                if (container && _cancel_gen.load(std::memory_order_acquire) == active_nav_gen) {
+                    batch_needs_update = true;
+                    force_publish = true;
+                }
+                break;
+            }
             case CmdKind::NewTab:
                 active_nav_gen = _cancel_gen.fetch_add(1, std::memory_order_acq_rel) + 1;
                 browser->set_cancel_token(CancelToken{&_cancel_gen, active_nav_gen});
@@ -555,6 +589,8 @@ void AsyncBrowserHost::sync_snapshot_on_main() {
             ? std::clamp(_active_snap->view_zoom, _zoom_min, _zoom_max) : _base_zoom;
         _tile_scale = std::clamp(_zoom, 0.25f, 3.0f);
         _zoom_animating = false;
+        _wheels.clear();
+        _late_wheel.reset();
         _tiles.clear();
     }
     if (_active_snap->scroll_requests != _last_scroll_request) {
@@ -1280,6 +1316,90 @@ bool AsyncBrowserHost::handle_chrome_key(const InputEvent& ev) {
     return false;
 }
 
+void AsyncBrowserHost::send_wheel(const InputEvent& ev, bool scrolled, std::shared_ptr<WheelTicket> ticket) {
+    UiCmd c;
+    c.kind = CmdKind::Wheel;
+    c.ev = ev;
+    c.fx = _scroll_x;
+    c.fy = _scroll_y;
+    c.fz = _zoom;
+    c.scrolled = scrolled;
+    c.ticket = std::move(ticket);
+    enqueue(std::move(c));
+    _last_scroll_sync_ms = now_monotonic_ms();
+    _scroll_sync_pending = false;
+}
+
+bool AsyncBrowserHost::container_takes_wheel(const InputEvent& ev) const {
+    if (ev.ctrl || !_active_snap || !_active_snap->scrollable_regions) return false;
+    const float z = std::max(0.1f, _zoom);
+    const float x = _scroll_x + static_cast<float>(ev.x) / z;
+    const float y = _scroll_y + (static_cast<float>(ev.y) - chrome_height()) / z;
+    return std::any_of(_active_snap->scrollable_regions->begin(), _active_snap->scrollable_regions->end(), [&](const ScrollableRegion& r) {
+        return r.rect.contains(x, y) &&
+               ((r.can_y && ((ev.wheel_y < 0 && r.scroll_y < r.max_y - 0.5f) || (ev.wheel_y > 0 && r.scroll_y > 0.5f))) ||
+                (r.can_x && ((ev.wheel_x > 0 && r.scroll_x < r.max_x - 0.5f) || (ev.wheel_x < 0 && r.scroll_x > 0.5f))));
+    });
+}
+
+void AsyncBrowserHost::scroll_by_wheel(const InputEvent& ev) {
+    if (ev.ctrl) {
+        float factor = (ev.wheel_y > 0) ? 1.15f : (1.0f / 1.15f);
+        float fx = (ev.fx > 0.0f || ev.fy > 0.0f) ? ev.fx : static_cast<float>(_w) * 0.5f;
+        float fy = (ev.fx > 0.0f || ev.fy > 0.0f) ? ev.fy : static_cast<float>(_h) * 0.5f;
+        zoom_at(_zoom * factor, fx, fy, false);
+        return;
+    }
+    const float scale = 96.0f / std::max(0.25f, _zoom);
+    _target_scroll_x += static_cast<float>(ev.wheel_x) * scale;
+    _target_scroll_y -= static_cast<float>(ev.wheel_y) * scale;
+    if (ev.wheel_y < 0) _scroll_dir = 1;
+    else if (ev.wheel_y > 0) _scroll_dir = -1;
+    clamp_scroll();
+    _dirty_present = true;
+    _scroll_sync_pending = true;
+}
+
+void AsyncBrowserHost::handle_wheel(const InputEvent& ev) {
+    if (ev.y < static_cast<int>(chrome_height())) return scroll_by_wheel(ev);
+    const int64_t now = now_monotonic_ms();
+    if (now - _last_wheel_ms > _wheel_gap_ms || ev.ctrl != _wheel_ctrl) _wheel_flows = false;
+    _last_wheel_ms = now;
+    _wheel_ctrl = ev.ctrl;
+
+    const bool busy = _late_wheel && _late_wheel->state.load(std::memory_order_acquire) != WheelTicket::Late;
+    const float z = std::max(0.1f, _zoom);
+    const bool blocks = _active_snap && _active_snap->wheel_blocking &&
+                        _active_snap->wheel_blocking->contains(_scroll_x + static_cast<float>(ev.x) / z,
+                                                               _scroll_y + (static_cast<float>(ev.y) - chrome_height()) / z);
+    if (!_wheels.empty() || (blocks && !_wheel_flows && !busy)) {
+        _wheels.push_back({std::make_shared<WheelTicket>(), ev, now});
+        return send_wheel(ev, false, _wheels.back().ticket);
+    }
+    const bool container = container_takes_wheel(ev);
+    send_wheel(ev, !container, nullptr);
+    if (!container) scroll_by_wheel(ev);
+}
+
+// Scrolls for the answered events; a script that is too slow is not waited for any longer
+void AsyncBrowserHost::settle_wheels() {
+    while (!_wheels.empty()) {
+        const WaitingWheel w = _wheels.front();
+        uint8_t state = w.ticket->state.load(std::memory_order_acquire);
+        if (state == WheelTicket::Waiting) {
+            // Only the engine can scroll a container
+            const bool give_up = _wheel_flows || now_monotonic_ms() - w.since_ms >= _wheel_wait_ms;
+            if (!give_up || container_takes_wheel(w.ev) || !w.ticket->take(WheelTicket::TakenBack)) return;
+            _late_wheel = w.ticket;
+            state = WheelTicket::Page;
+        }
+        if (state == WheelTicket::Deciding) return;
+        _wheel_flows = state != WheelTicket::Stopped;
+        if (state == WheelTicket::Page) scroll_by_wheel(w.ev);
+        _wheels.pop_front();
+    }
+}
+
 void AsyncBrowserHost::handle_touch_down(const InputEvent& ev) {
     ActiveTouch t;
     t.id = ev.finger_id;
@@ -1418,49 +1538,7 @@ bool AsyncBrowserHost::handle_event(const InputEvent& ev) {
         break;
     }
     case EventType::MouseWheel:
-        if (ev.ctrl) {
-            float factor = (ev.wheel_y > 0) ? 1.15f : (1.0f / 1.15f);
-            float fx = (ev.fx > 0.0f || ev.fy > 0.0f) ? ev.fx : static_cast<float>(_w) * 0.5f;
-            float fy = (ev.fx > 0.0f || ev.fy > 0.0f) ? ev.fy : static_cast<float>(_h) * 0.5f;
-            zoom_at(_zoom * factor, fx, fy, false);
-        } else {
-            const float scale = 96.0f / std::max(0.25f, _zoom);
-            const float dx = static_cast<float>(ev.wheel_x) * scale;
-            const float dy = -static_cast<float>(ev.wheel_y) * scale;
-            // Forward wheel to Engine Thread when cursor is over a scrollable overflow:auto/scroll sub-container
-            bool forwarded_sub = false;
-            if (_active_snap && _active_snap->scrollable_regions && !_active_snap->scrollable_regions->empty() &&
-                ev.y >= static_cast<int>(chrome_height())) {
-                const float z = std::max(0.1f, _zoom);
-                const float doc_x = _scroll_x + static_cast<float>(ev.x) / z;
-                const float doc_y = _scroll_y + (static_cast<float>(ev.y) - chrome_height()) / z;
-                for (const auto& sr : *_active_snap->scrollable_regions) {
-                    if (!sr.rect.contains(doc_x, doc_y)) continue;
-                    const bool absorbs_y = sr.can_y && ((dy > 0.0f && sr.scroll_y < sr.max_y - 0.5f) ||
-                                                        (dy < 0.0f && sr.scroll_y > 0.5f));
-                    const bool absorbs_x = sr.can_x && ((dx > 0.0f && sr.scroll_x < sr.max_x - 0.5f) ||
-                                                        (dx < 0.0f && sr.scroll_x > 0.5f));
-                    if (absorbs_y || absorbs_x) {
-                        send_scroll_sync();
-                        UiCmd c;
-                        c.kind = CmdKind::ForwardEvent;
-                        c.ev = ev;
-                        enqueue(std::move(c));
-                        forwarded_sub = true;
-                        break;
-                    }
-                }
-            }
-            if (!forwarded_sub) {
-                _target_scroll_x += dx;
-                _target_scroll_y += dy;
-                if (dy > 0.0f) _scroll_dir = 1;
-                else if (dy < 0.0f) _scroll_dir = -1;
-                clamp_scroll();
-                _dirty_present = true;
-                _scroll_sync_pending = true;
-            }
-        }
+        handle_wheel(ev);
         break;
     case EventType::PinchZoom:
         if (_user_scalable && ev.pinch_scale > 0.05f) {
@@ -1544,6 +1622,7 @@ bool AsyncBrowserHost::handle_event(const InputEvent& ev) {
 
 bool AsyncBrowserHost::tick_compositor(bool allow_idle_prerender, float dt_sec) {
     sync_snapshot_on_main();
+    settle_wheels();
     const float dt = std::clamp(dt_sec, 0.001f, 0.05f);
     bool moved = false;
 
@@ -1677,7 +1756,7 @@ int AsyncBrowserHost::idle_wait_ms() const {
         std::fabs(_overscroll_y) >= 0.25f) {
         return 0;
     }
-    if (_scroll_sync_pending) return 16;
+    if (_scroll_sync_pending || !_wheels.empty()) return 16;
     if (_local_loading) return 66;
     return 250;
 }

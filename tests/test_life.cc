@@ -1369,6 +1369,238 @@ void test_wheel_in_frames() {
 #endif
 }
 
+InputEvent wheel_event(int x, int y, int clicks) {
+    InputEvent ev{};
+    ev.type = EventType::MouseWheel;
+    ev.x = x;
+    ev.y = y;
+    ev.fx = static_cast<float>(x);
+    ev.fy = static_cast<float>(y);
+    ev.wheel_y = clicks;
+    return ev;
+}
+
+// Scripts get the wheel before it scrolls, in the page and in frames, and may stop it.
+void test_wheel_events() {
+    const std::string page =
+        "<html><head><style>html,body{margin:0}p{margin:0;height:1000px}</style></head><body>"
+        "<div id=box style='overflow:auto;height:60px'><p id=in></p></div>"
+        "<iframe id=f style='display:block;border:0;width:300px;height:100px' srcdoc=\"<html><head><style>html,body{margin:0}p{margin:0;height:1000px}</style></head>"
+        "<body><div id=d style='height:50px'></div><p id=q></p></body></html>\"></iframe><p id=far></p><p></p></body></html>";
+    struct Page {
+        Browser b{400, 300, true};
+        explicit Page(const std::string& html) {
+            b.load_html(html, Url::parse("http://127.0.0.1:1/"));
+            settle();
+        }
+        void settle() {
+            for (int i = 0; i < 40; ++i) b.tick_frame(true, 0.016f);
+            b.update();
+        }
+        std::string eval(const std::string& c) {
+            std::string r, e;
+            return b.js_engine().eval(c, &r, &e) ? r : "error: " + e;
+        }
+        void frame(const std::string& c) { b.js_engine().eval_in_iframe(b.document()->get_element_by_id("f"), c, "http://127.0.0.1:1/"); }
+        void wheel(int y, int clicks, bool ctrl = false) {
+            InputEvent ev = wheel_event(20, static_cast<int>(b.chrome_height()) + y, clicks);
+            ev.ctrl = ctrl;
+            b.handle_event(ev);
+            settle();
+        }
+        float frame_top() {
+            for (const auto& r : *b.scrollable_regions_snapshot())
+                if (r.rect.h == 100.0f) return r.scroll_y;
+            return -1.0f;
+        }
+        float box_top() { return b.document()->get_element_by_id("box")->scroll_top; }
+        const BlockingRegions* blocking() { return b.wheel_blocking_regions().get(); }
+    };
+    const std::string note = "function(e) { log.push([e.type, e instanceof WheelEvent, e.target.id, this === window ? 'window' : this.id, e.deltaX, e.deltaY, e.deltaZ, "
+                             "e.deltaMode, e.clientX, e.clientY, e.pageY, e.shiftKey, e.ctrlKey, e.cancelable, e.bubbles].join()) }";
+    {
+        Page p(page);
+        p.eval("var log = [], before = -1; addEventListener('wheel', " + note + "); document.getElementById('box').addEventListener('wheel', " + note + ", {passive: true});"
+               "document.addEventListener('wheel', function() { before = document.getElementById('in').getBoundingClientRect().top })");
+        CHECK(!p.blocking());
+        InputEvent ev = wheel_event(20, static_cast<int>(p.b.chrome_height()) + 30, -2);
+        ev.wheel_x = 1;
+        ev.shift = true;
+        p.b.handle_event(ev);
+        CHECK(p.eval("log.join(' ')") == "wheel,true,in,box,96,192,0,0,20,30,30,true,false,true,true wheel,true,in,window,96,192,0,0,20,30,30,true,false,true,true");
+        CHECK(p.eval("before") == "0" && p.box_top() == 192.0f);
+        // In a frame: its own coordinates, and nothing for the page
+        p.eval("log = []");
+        p.wheel(140, -1);
+        CHECK(p.frame_top() == 96.0f && p.eval("log.length") == "0");
+        p.frame("top.log = []; document.getElementById('q').addEventListener('wheel', " + note + "); window.addEventListener('wheel', function(e) { top.log.push(e.target.id + e.pageY) })");
+        p.wheel(140, -1);
+        CHECK(p.eval("log.join(' ')") == "wheel,true,q,q,0,96,0,0,20,80,176,false,false,true,true q176");
+        CHECK(p.frame_top() == 192.0f);
+    }
+    // What stops the scroll, and what cannot
+    struct Case {
+        const char* script;
+        bool in_frame;
+        int y;
+        bool stops;
+    };
+    const Case cases[] = {
+        {"addEventListener('wheel', stop)", false, 200, false},
+        {"document.addEventListener('wheel', stop)", false, 200, false},
+        {"document.body.addEventListener('wheel', stop)", false, 200, false},
+        {"document.documentElement.addEventListener('wheel', stop)", false, 200, false},
+        {"document.body.onwheel = function() { return false }", false, 200, false},
+        {"window.onwheel = stop", false, 200, false},
+        {"document.getElementById('far').addEventListener('wheel', stop, {passive: true})", false, 200, false},
+        {"addEventListener('wheel', stop, {passive: false})", false, 200, true},
+        {"document.addEventListener('wheel', stop, {passive: false})", false, 200, true},
+        {"document.getElementById('far').addEventListener('wheel', stop)", false, 200, true},
+        {"document.getElementById('far').addEventListener('wheel', stop)", false, 30, false},
+        {"document.getElementById('far').onwheel = function() { return false }", false, 200, true},
+        {"document.getElementById('far').setAttribute('onwheel', 'return false')", false, 200, true},
+        {"document.getElementById('box').addEventListener('wheel', stop)", false, 30, true},
+        {"addEventListener('wheel', stop)", true, 140, false},
+        {"document.addEventListener('wheel', stop)", true, 140, false},
+        {"document.body.addEventListener('wheel', stop)", true, 140, false},
+        {"window.onwheel = stop", true, 140, false},
+        {"window.addEventListener('wheel', stop, {passive: false})", true, 140, true},
+        {"document.addEventListener('wheel', stop, {passive: false})", true, 140, true},
+        {"document.getElementById('q').addEventListener('wheel', stop)", true, 140, true},
+        {"document.getElementById('q').addEventListener('wheel', stop)", true, 200, false},
+    };
+    for (const Case& c : cases) {
+        Page p(page);
+        const std::string code = std::string("var stop = window.stop = function(e) { top.got = 1; e.preventDefault() }; ") + c.script;
+        if (c.in_frame) p.frame(code);
+        else p.eval(code);
+        p.settle();
+        const auto place = [&] { return std::to_string(p.b.scroll_y()) + " " + std::to_string(p.box_top()) + " " + std::to_string(p.frame_top()); };
+        const std::string before = place();
+        const bool waits = p.blocking() && p.blocking()->contains(20.0f, static_cast<float>(c.y));
+        p.wheel(c.y, -1);
+        const bool ok = (place() == before) == c.stops && waits == c.stops;
+        CHECK(ok);
+        if (!ok) std::fprintf(stderr, "  %s%s\n", c.in_frame ? "frame: " : "", c.script);
+    }
+    {
+        // Zooming with the wheel is a default action, too; a removed listener stops nothing
+        Page p(page);
+        p.eval("var f = function(e) { e.preventDefault() }; document.getElementById('far').addEventListener('wheel', f)");
+        p.settle();
+        p.wheel(200, 1, true);
+        CHECK(p.b.zoom_scale() == 1.0f && p.blocking());
+        p.eval("document.getElementById('far').removeEventListener('wheel', f)");
+        p.settle();
+        CHECK(!p.blocking());
+        p.wheel(200, 1, true);
+        CHECK(p.b.zoom_scale() > 1.0f);
+        p.frame("window.g = function() {}; window.addEventListener('wheel', g, {passive: false})");
+        p.settle();
+        CHECK(p.blocking() && !p.blocking()->page);
+        p.frame("window.removeEventListener('wheel', g)");
+        p.settle();
+        CHECK(!p.blocking());
+    }
+    // Elements without a box of their own or not where their box says; hidden ones do not count
+    for (const auto& [html, page_wide, rects] : {std::tuple<const char*, bool, size_t>{"<p>a <span id=x>text</span></p>", false, 1}, {"<div id=x style='display:contents'><p>a</p></div>", true, 0},
+                                                 {"<div id=x style='position:fixed;top:0'>a</div>", true, 1}, {"<div style='display:none'><p id=x>a</p></div>", false, 0},
+                                                 {"<div id=x><div style='position:sticky;top:0'>a</div></div>", true, 1}, {"<div style='transform:rotate(9deg)'><p id=x>a</p></div>", true, 1}}) {
+        Page p(std::string("<html><body>") + html + "</body></html>");
+        p.eval("document.getElementById('x').addEventListener('wheel', function() {})");
+        p.settle();
+        const BlockingRegions* r = p.blocking();
+        const bool ok = r ? r->page == page_wide && r->rects.size() == rects : !page_wide && !rects;
+        CHECK(ok);
+        if (!ok) std::fprintf(stderr, "  %s: %d %zu\n", html, r && r->page, r ? r->rects.size() : 0);
+    }
+    {
+        // Listeners may destroy what they are called for
+        Page p(page);
+        p.frame("document.getElementById('q').addEventListener('wheel', function(e) { top.document.getElementById('f').remove() })");
+        p.wheel(140, -1);
+        p.b.set_scroll_y(0.0f);
+        p.eval("document.getElementById('in').addEventListener('wheel', function(e) { document.getElementById('box').remove() })");
+        p.wheel(30, -1);
+        CHECK(p.eval("document.getElementById('f') === null && document.getElementById('box') === null") == "true");
+    }
+}
+
+#ifndef BRWSR_KRNL
+// The window scrolls on its own; it waits for a script only where that may stop the scroll, and not for long.
+void test_wheel_waits_for_scripts() {
+    struct Host {
+        AsyncBrowserHost h{400, 300};
+        explicit Host(const std::string& script, bool patient = true) {
+            if (patient) h.set_wheel_timing(60000, 60000);
+            h.navigate("data:text/html,<html><head><title>start</title></head><body style='margin:0'><div id=d style='height:200px'></div><p style='margin:0;height:3000px'></p>"
+                       "<script>var d = document.getElementById('d'), n = 0; function busy(ms) { for (var t = Date.now(); Date.now() - t < ms;); } " + script + "</script></body></html>");
+            CHECK(wait([&] { first = h.latest_snapshot(); return title(first) == "ready"; }, 10000));
+            h.tick_compositor(false, 0.01f); // shows it
+        }
+        ~Host() { h.shutdown(); }
+        std::shared_ptr<const FrameSnapshot> first; // with the finished page
+        std::string title() { return title(h.latest_snapshot()); }
+        static std::string title(const std::shared_ptr<const FrameSnapshot>& s) {
+            return s && !s->loading ? s->title.substr(0, s->title.find(" \xE2\x80\x94")) : std::string();
+        }
+        bool wait(const std::function<bool()>& done, int ms) {
+            const auto end = std::chrono::steady_clock::now() + std::chrono::milliseconds(ms);
+            while (!done()) {
+                if (std::chrono::steady_clock::now() >= end) return false;
+                h.tick_compositor(false, 0.01f);
+                std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            }
+            return true;
+        }
+        void wheel(int y, int clicks) { h.handle_event(wheel_event(20, static_cast<int>(Browser::kChromeHeight) + y, clicks)); }
+    };
+    const std::string ready = "document.title = 'ready';";
+    {
+        // No listener that may stop it: it scrolls in the next frame, though the engine is busy
+        Host p("addEventListener('wheel', function(e) { n += e.deltaY; if (!e.cancelable) document.title = 'got ' + n }); d.onclick = function() { document.title = 'busy'; setTimeout(function() { busy(2000) }, 20) };" + ready);
+        InputEvent click{};
+        click.x = 20;
+        click.y = static_cast<int>(Browser::kChromeHeight) + 20;
+        for (const auto type : {EventType::MouseDown, EventType::MouseUp}) {
+            click.type = type;
+            p.h.handle_event(click);
+        }
+        CHECK(p.wait([&] { return p.title() == "busy"; }, 10000));
+        std::this_thread::sleep_for(std::chrono::milliseconds(400));
+        for (int i = 0; i < 3; ++i) p.wheel(100, -1);
+        p.h.tick_compositor(false, 0.016f);
+        CHECK(p.h.scroll_y() > 0.0f && p.title() == "busy");
+        CHECK(p.wait([&] { return p.title() == "got 288"; }, 10000) && p.h.scroll_y() == 288.0f); // the script hears of all of it
+    }
+    {
+        Host p("d.addEventListener('wheel', function(e) { e.preventDefault(); document.title = 'stopped ' + ++n + e.cancelable });" + ready);
+        CHECK(p.first->wheel_blocking && p.first->wheel_blocking->contains(20.0f, 100.0f));
+        p.wheel(100, -1);
+        p.wheel(100, -1);
+        CHECK(p.wait([&] { return p.title() == "stopped 2true"; }, 10000));
+        CHECK(!p.wait([&] { return p.h.scroll_y() > 0.0f; }, 300));
+        p.wheel(220, -1); // elsewhere
+        CHECK(p.wait([&] { return p.h.scroll_y() == 96.0f; }, 10000) && p.title() == "stopped 2true");
+    }
+    {
+        // Let through once: the rest of the gesture does not wait
+        Host p("d.addEventListener('wheel', function(e) { document.title = (++n) + ' ' + e.cancelable; });" + ready);
+        p.wheel(150, -1);
+        CHECK(p.wait([&] { return p.h.scroll_y() > 0.0f; }, 10000) && p.title() == "1 true");
+        p.wheel(20, -1);
+        CHECK(p.wait([&] { return p.title() == "2 false"; }, 10000));
+    }
+    {
+        // Too slow: the page scrolls while the script still runs, and its preventDefault() comes too late
+        Host p("d.addEventListener('wheel', function(e) { busy(3000); e.preventDefault(); document.title = 'done ' + e.defaultPrevented });" + ready, false);
+        p.wheel(100, -1);
+        CHECK(p.wait([&] { return p.h.scroll_y() > 0.0f; }, 10000) && p.title() == "ready");
+        CHECK(p.wait([&] { return p.title() == "done true"; }, 10000) && p.h.scroll_y() == 96.0f);
+    }
+}
+#endif
+
 // A load that stops at any of its cancel points leaves a browser that can go on.
 void test_cancelled_load() {
     const Url u = Url::parse("http://127.0.0.1:1/");
@@ -1646,6 +1878,10 @@ void run_life_tests() {
     test_script_clicks_follow_links();
     test_refused_address_changes();
     test_wheel_in_frames();
+    test_wheel_events();
+#ifndef BRWSR_KRNL
+    test_wheel_waits_for_scripts();
+#endif
     test_cancelled_load();
     test_handlers_destroy_target();
     test_hover_path_survives_handlers();
