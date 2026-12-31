@@ -85,6 +85,19 @@ void test_all_keyword() {
     CHECK(out == "3px 20px|1px 2px 3px 4px|2px solid rgb(255, 0, 0)|2px solid rgb(255, 0, 0)|rgb(255, 0, 0)|auto|row nowrap|auto");
 }
 
+// Shrink-to-fit widths count the space after a box or text that has no width
+void test_space_after_nothing() {
+    Browser b(800, 600, true);
+    b.load_html(R"_(<!doctype html><style>div{float:left;clear:left}u{display:inline-block;width:20px;height:9px}label{font-size:0}</style>
+        <div id=a><u></u> <u></u></div><div id=b><label>x</label> <u></u></div><div id=c><label></label> <u></u></div><div id=d><label>x y</label> <u></u></div>
+        <div id=e><u style="width:0"></u> <u></u></div><div id=f><b></b> <u></u> </div>)_", Url::parse("https://space.test/"));
+    b.update();
+    auto rect = [&](const char* id) { return b.layout_root()->find_box(b.document()->get_element_by_id(id))->border_box; };
+    const float w = rect("a").w - 20.0f;
+    CHECK(w > 22.0f && rect("c").w == 20.0f && rect("f").w == 20.0f);
+    for (const char* id : {"b", "d", "e"}) CHECK(std::fabs(rect(id).w - w) < 0.1f && rect(id).h < rect("a").h * 1.5f);
+}
+
 // Matching asks a filter of the tag, id and classes first, which every change of them renews
 void test_class_filter() {
     Browser b(800, 600, true);
@@ -2934,6 +2947,7 @@ void test_math_functions() {
 void run_css_tests() {
     test_math_functions();
     test_all_keyword();
+    test_space_after_nothing();
     test_class_filter();
     test_generated_text();
     test_an_plus_b_range();

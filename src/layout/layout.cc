@@ -2447,10 +2447,12 @@ struct LayoutCtx {
         float max_line_w = 0.0f;
         float cur_line_w = 0.0f;
         float end_space_w = -1.0f; // of a collapsible space at the end of the line so far
+        bool line_begins = true;    // nothing is in the line that keeps a space, not even without a width
         auto flush_line = [&]() {
             max_line_w = std::max(max_line_w, cur_line_w - std::max(0.0f, end_space_w));
             cur_line_w = 0.0f;
             end_space_w = -1.0f;
+            line_begins = true;
         };
         auto measure_pseudo = [&](const Node* owner, const ComputedStyle& pst) {
             if (pst.display == Display::Inline) {
@@ -2459,6 +2461,7 @@ struct LayoutCtx {
                 cur_line_w += pb->border_box.w + pb->mar_l + pb->mar_r;
             }
             end_space_w = -1.0f;
+            line_begins = false;
         };
         std::function<void(const Node*, int)> measure_rec = [&](const Node* n, int d) {
             if (!n || d > 32) return;
@@ -2479,6 +2482,7 @@ struct LayoutCtx {
                         if (!seg.empty()) {
                             cur_line_w += measure_words(seg, pst);
                             end_space_w = -1.0f;
+                            line_begins = false;
                         }
                         if (nl == std::string::npos) break;
                         flush_line();
@@ -2488,10 +2492,11 @@ struct LayoutCtx {
                 }
                 std::string t = apply_text_transform(collapse_whitespace(n->text), pst.text_transform);
                 std::string_view tv = t;
-                if ((cur_line_w == 0.0f || end_space_w >= 0.0f) && !tv.empty() && tv.front() == ' ') tv.remove_prefix(1);
+                if ((line_begins || end_space_w >= 0.0f) && !tv.empty() && tv.front() == ' ') tv.remove_prefix(1);
                 if (!tv.empty()) {
                     cur_line_w += measure_words(tv, pst);
                     end_space_w = tv.back() == ' ' ? measure_words(" ", pst) : -1.0f;
+                    line_begins = false;
                 }
                 return;
             }
@@ -2570,6 +2575,7 @@ struct LayoutCtx {
                 if (!c_indep) indep = false;
                 cur_line_w += cw + nmar;
                 end_space_w = -1.0f;
+                line_begins = false;
                 return;
             }
 
