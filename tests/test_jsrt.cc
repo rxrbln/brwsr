@@ -18,6 +18,7 @@
 #include <memory>
 #include <string>
 #include <thread>
+#include <vector>
 
 void record_test_result(bool ok, const char* file, int line, const char* expr);
 void run_jsrt_tests();
@@ -567,6 +568,26 @@ void test_include_fragment() {
     CHECK(got == "<style>#a{height:13px}</style><p id=\"a\">x</p>13");
 }
 
+void test_import_maps_after_changes() {
+    Page p("<html><head><script type='importmap'>{\"imports\":{\"a\":\"/a1.js\"}}</script></head><body></body></html>");
+    std::vector<std::string> urls;
+    p.js.set_module_fetcher([&](std::string_view url, std::string& code) {
+        urls.emplace_back(url);
+        code = "export default 1;";
+        return true;
+    });
+    auto import = [&](const char* spec) {
+        p.eval((std::string("import('") + spec + "').catch(() => 0); 0").c_str());
+        for (int i = 0; i < 3; ++i) p.js.tick_timers(20.0);
+        return urls.empty() ? std::string() : urls.back();
+    };
+    CHECK(import("a") == "https://example.com/a1.js");
+    p.eval("var m = document.createElement('script'); m.type = 'importmap'; m.textContent = '{\"imports\":{\"b\":\"/b1.js\"}}'; document.head.appendChild(m)");
+    CHECK(import("b") == "https://example.com/b1.js");
+    p.eval("document.body.innerHTML = '<div><script type=importmap>{\"imports\":{\"c\":\"/c1.js\"}}</' + 'script></div>'");
+    CHECK(import("c") == "https://example.com/c1.js");
+}
+
 } // namespace
 
 void run_jsrt_tests() {
@@ -581,4 +602,5 @@ void run_jsrt_tests() {
     test_document_structure();
     test_live_collections();
     test_include_fragment();
+    test_import_maps_after_changes();
 }

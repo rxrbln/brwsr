@@ -273,6 +273,7 @@ struct DomBridge {
     std::unordered_map<std::string, JSProto*> inline_protos; // compiled on<type> attributes by source; rt never frees a proto
     uint64_t next_listener_seq = 1;
     std::unordered_map<uint32_t, std::vector<std::shared_ptr<LiveList>>> live_lists; // by id of the root node
+    bool import_maps_stale = true; // the tree changed since the last search for import maps
     std::vector<FrameCallback> frame_callbacks; // requestAnimationFrame, for the next frame
     std::vector<FrameCallback> frame_running;   // callbacks of the frame which runs right now
     uint32_t next_frame_id = 1;
@@ -1552,6 +1553,7 @@ void write_attribute(DomBridge* br, Node* n, std::string_view name, const std::s
         if (value) n->set_attr(name, *value);
         else n->remove_attr(name);
         if (!br->live_lists.empty()) live_lists_attribute(br, n, name, before);
+        if (n->tag == "script") br->import_maps_stale = true;
         if (n->tag == "canvas" && (ascii_ieq(name, "width") || ascii_ieq(name, "height"))) resize_webgl_canvas(br, n);
         mark_attr_mutated(br->doc, n, name);
     }
@@ -2620,6 +2622,7 @@ void for_live_lists(DomBridge* b, const Node* root, Fn fn) {
 bool is_child_list(const LiveList& l) { return l.kind == LiveList::Kind::Children || l.kind == LiveList::Kind::ChildNodes; }
 
 void live_lists_inserted(DomBridge* b, Node* parent, const std::vector<Node*>& nodes) {
+    b->import_maps_stale = true;
     if (b->live_lists.empty() || !parent || nodes.empty()) return;
     for (Node* root = parent; root; root = root->parent) {
         for_live_lists(b, root, [&](LiveList& l) {
@@ -15991,7 +15994,8 @@ void parse_import_map_into(DomBridge* b, std::string_view json_text) {
 }
 
 void refresh_import_maps(DomBridge* b) {
-    if (!b || !b->doc || !b->doc->root) return;
+    if (!b || !b->doc || !b->doc->root || !b->import_maps_stale) return;
+    b->import_maps_stale = false;
     walk_nodes(b->doc->root.get(), false, [&](Node* n) {
         if (n->is_element() && n->tag == "script") {
             std::string t = ascii_lower(trim(n->attr("type")));
@@ -23633,6 +23637,7 @@ void JsEngine::tree_changed_by_host() {
     auto state = _impl->active;
     if (!state || !state->rt || state->bridge.detached) return;
     DomBridge& br = state->bridge;
+    br.import_maps_stale = true;
     std::vector<uint32_t> roots;
     for (const auto& kv : br.live_lists) roots.push_back(kv.first);
     for (uint32_t id : roots)
