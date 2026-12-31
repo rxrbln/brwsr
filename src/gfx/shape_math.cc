@@ -19,27 +19,21 @@ ImagePlacement place_image(const DrawCmd& cmd, const Rect& tile, const Rect& dst
         p.cell = {snap_px(tile.x), snap_px(tile.y), tile.w, tile.h};
         return p;
     }
-    Rect r = dst;
-    const float src_ar = static_cast<float>(cmd.image->width) / static_cast<float>(std::max(1, cmd.image->height));
-    const float dst_ar = dst.w / std::max(0.001f, dst.h);
-    if (cmd.object_fit == ObjectFit::Cover) {
-        if (src_ar > dst_ar) {
-            p.u0 = (1.0f - dst_ar / src_ar) * 0.5f;
-            p.u1 = 1.0f - p.u0;
-        } else {
-            p.v0 = (1.0f - src_ar / dst_ar) * 0.5f;
-            p.v1 = 1.0f - p.v0;
-        }
-    } else if (cmd.object_fit == ObjectFit::Contain) {
-        if (src_ar > dst_ar) {
-            r.h = dst.w / src_ar;
-            r.y += (dst.h - r.h) * 0.5f;
-        } else {
-            r.w = dst.h * src_ar;
-            r.x += (dst.w - r.w) * 0.5f;
-        }
+    p.area = p.cell = snap_rect(dst);
+    if (cmd.object.empty() || cmd.rect.empty()) return p;
+    const float kx = dst.w / cmd.rect.w, ky = dst.h / cmd.rect.h;
+    const Rect whole{dst.x + (cmd.object.x - cmd.rect.x) * kx, dst.y + (cmd.object.y - cmd.rect.y) * ky, cmd.object.w * kx, cmd.object.h * ky};
+    const float x0 = std::max(dst.x, whole.x), y0 = std::max(dst.y, whole.y);
+    const float x1 = std::min(dst.x + dst.w, whole.x + whole.w), y1 = std::min(dst.y + dst.h, whole.y + whole.h);
+    if (x1 <= x0 || y1 <= y0) {
+        p.area = p.cell = {};
+        return p;
     }
-    p.area = p.cell = snap_rect(r);
+    p.u0 = (x0 - whole.x) / whole.w;
+    p.v0 = (y0 - whole.y) / whole.h;
+    p.u1 = (x1 - whole.x) / whole.w;
+    p.v1 = (y1 - whole.y) / whole.h;
+    p.area = p.cell = snap_rect({x0, y0, x1 - x0, y1 - y0});
     return p;
 }
 

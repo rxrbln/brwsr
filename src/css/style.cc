@@ -1280,6 +1280,7 @@ void apply_css_wide_keyword(ComputedStyle& st, const ComputedStyle* parent, Prop
     case PropId::OverflowX: reset(&S::overflow_x); break;
     case PropId::OverflowY: reset(&S::overflow_y); break;
     case PropId::ObjectFit: reset(&S::object_fit); break;
+    case PropId::ObjectPosition: reset(&S::object_x, &S::object_y); break;
     case PropId::AspectRatio: reset(&S::aspect_ratio); break;
     case PropId::Clip: reset(&S::visually_hidden); break;
     case PropId::ClipPath: reset(&S::clip_path); break;
@@ -2212,9 +2213,14 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
         break;
     }
     case PropId::ObjectFit: {
-        if (ascii_ieq(val, "cover")) st.object_fit = ObjectFit::Cover;
-        else if (ascii_ieq(val, "contain") || ascii_ieq(val, "scale-down")) st.object_fit = ObjectFit::Contain;
-        else st.object_fit = ObjectFit::Fill;
+        static constexpr std::pair<std::string_view, ObjectFit> kNames[] = {
+            {"fill", ObjectFit::Fill}, {"cover", ObjectFit::Cover}, {"contain", ObjectFit::Contain}, {"none", ObjectFit::None}, {"scale-down", ObjectFit::ScaleDown}};
+        parse_keyword(val, kNames, st.object_fit);
+        break;
+    }
+    case PropId::ObjectPosition: {
+        const SmallTokens<8> toks = split_css_tokens(val);
+        parse_fill_position({toks.begin(), toks.end()}, {st.color, fp, root_font, vw, vh}, st.object_x, st.object_y);
         break;
     }
     case PropId::AspectRatio: {
@@ -5619,6 +5625,7 @@ const Stylesheet& default_ua_stylesheet() {
         td, th { display: table-cell; padding: 1px; vertical-align: middle; }
         th { font-weight: 700; text-align: center; }
         img, svg, video, canvas, iframe { display: inline-block; }
+        video { object-fit: contain; }
         iframe { border: 1px solid #cbd5e1; }
         audio[controls] { display: inline-block; width: 300px; height: 36px; background-color: #0f172a; border-radius: 6px; }
         button { display: inline-block; padding: 4px 12px; background-color: #e2e8f0; color: #0f172a; border: 1px solid #94a3b8; border-radius: 6px; }

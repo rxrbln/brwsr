@@ -153,7 +153,7 @@ inline bool font_family_lists_equal(const std::shared_ptr<const FontFamilyList>&
 // Parse a CSS font-family declaration value into (generic fallback, normalized named stack).
 void parse_css_font_family(std::string_view val, FontFamily& out_generic,
                            std::shared_ptr<const FontFamilyList>& out_stack);
-enum class ObjectFit : uint8_t { Fill, Cover, Contain };
+enum class ObjectFit : uint8_t { Fill, Cover, Contain, None, ScaleDown };
 enum class BgSize : uint8_t { Auto, Cover, Contain, Explicit };
 enum class WordBreak : uint8_t { Normal, BreakAll, BreakWord };
 enum class Direction : uint8_t { Ltr, Rtl };
@@ -406,6 +406,7 @@ struct ComputedStyle {
     Overflow  overflow_x = Overflow::Visible;
     Overflow  overflow_y = Overflow::Visible;
     ObjectFit object_fit = ObjectFit::Fill;
+    Length    object_x = Length::pct(50.0f), object_y = Length::pct(50.0f); // object-position
     bool      visible = true;      // visibility: visible vs hidden
     bool      pointer_events_none = false; // pointer-events: none (inherited)
     bool      visually_hidden = false; // clip: rect(0,0,0,0) / sr-only

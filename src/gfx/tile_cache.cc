@@ -261,8 +261,8 @@ uint64_t hash_draw_cmd(uint64_t h, const DrawCmd& cmd) {
         if (!cmd.text.empty()) fnv_mix_bytes(h, cmd.text.data(), cmd.text.size());
         break;
     case DrawOp::Image:
-        fnv_mix_u32(h, static_cast<uint32_t>(cmd.object_fit) | (cmd.repeat_x ? 0x100u : 0u) |
-                       (cmd.repeat_y ? 0x200u : 0u));
+        fnv_mix_u32(h, (cmd.repeat_x ? 1u : 0u) | (cmd.repeat_y ? 2u : 0u));
+        fnv_mix_rect(h, cmd.object);
         fnv_mix_rect(h, cmd.tile);
         fnv_mix_float(h, cmd.filter_invert);
         fnv_mix_float(h, cmd.filter_brightness);

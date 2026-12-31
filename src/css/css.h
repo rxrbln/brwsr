@@ -59,6 +59,7 @@ enum class PropId : uint16_t {
     OverflowX,
     OverflowY,
     ObjectFit,
+    ObjectPosition,
     AspectRatio,
     Clip,
     ClipPath,

@@ -639,6 +639,19 @@ void paint_clipped(std::vector<DrawCmd>& out, Fill fill, Shape shape) {
     DisplayList::pop_layer_into(out);
 }
 
+// Where a picture of w x h lies in its box, empty if it fills it (CSS Images 3, 5.5)
+Rect fit_object(const ComputedStyle& st, const Rect& box, float w, float h, bool only_ratio) {
+    if (st.object_fit == ObjectFit::Fill || box.empty() || !(w > 0.0f) || !(h > 0.0f)) return {};
+    const float inside = std::min(box.w / w, box.h / h);
+    float k = 1.0f;
+    if (st.object_fit == ObjectFit::Cover) k = std::max(box.w / w, box.h / h);
+    else if (st.object_fit == ObjectFit::Contain || only_ratio) k = inside;
+    else if (st.object_fit == ObjectFit::ScaleDown) k = std::min(1.0f, inside);
+    w *= k;
+    h *= k;
+    return {box.x + st.object_x.resolve(box.w - w, st.font_size, 16.0f, box.w, box.h), box.y + st.object_y.resolve(box.h - h, st.font_size, 16.0f, box.w, box.h), w, h};
+}
+
 void paint_box_self(const LayoutBox& box, std::vector<DrawCmd>& out, float op, bool& pushed_clip) {
     const auto& st = box.style;
     if (op <= 0.001f) return;
@@ -765,7 +778,8 @@ void paint_box_self(const LayoutBox& box, std::vector<DrawCmd>& out, float op, b
         cmd.op = DrawOp::Image;
         cmd.rect = cb;
         cmd.image = std::move(draw_img);
-        cmd.object_fit = st.object_fit;
+        const float density = box.node && box.node->tag == "img" ? std::max(1e-3f, box.node->img_density) : 1.0f;
+        cmd.object = fit_object(st, cb, static_cast<float>(cmd.image->width) / density, static_cast<float>(cmd.image->height) / density, cmd.image->svg_ratio_only);
         cmd.opacity = op;
         cmd.radii = {
             std::max(0.0f, radii.tl - std::max(st.border_top, st.border_left)),
@@ -773,7 +787,15 @@ void paint_box_self(const LayoutBox& box, std::vector<DrawCmd>& out, float op, b
             std::max(0.0f, radii.br - std::max(st.border_bottom, st.border_right)),
             std::max(0.0f, radii.bl - std::max(st.border_bottom, st.border_left)),
         };
+        // Round corners belong to the box, not to a smaller picture in it
+        const Rect& o = cmd.object;
+        const bool clip = cmd.radii.any() && !o.empty() && (o.x > cb.x + 0.01f || o.y > cb.y + 0.01f || o.x + o.w < cb.x + cb.w - 0.01f || o.y + o.h < cb.y + cb.h - 0.01f);
+        if (clip) {
+            DisplayList::push_clip_into(out, cb, cmd.radii);
+            cmd.radii = {};
+        }
         out.push_back(std::move(cmd));
+        if (clip) DisplayList::pop_clip_into(out);
     }
 
     // 5b. Native form control indicators (checked checkbox/radio, range slider, select chevron)

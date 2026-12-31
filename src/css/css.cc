@@ -2814,6 +2814,7 @@ PropId lookup_prop_id(std::string_view p) {
         if (p == "outline-color") return PropId::OutlineColor;
         if (p == "outline-offset") return PropId::OutlineOffset;
         if (p == "object-fit") return PropId::ObjectFit;
+        if (p == "object-position") return PropId::ObjectPosition;
         if (p == "order") return PropId::Order;
         return PropId::Unknown;
     case 'p':

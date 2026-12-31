@@ -134,7 +134,7 @@ struct DrawCmd {
 
     // Image payload
     std::shared_ptr<Image> image;
-    ObjectFit object_fit = ObjectFit::Fill;
+    Rect      object; // where the whole picture would be, if not just in `rect`
     float     filter_invert = 0.0f;
     float     filter_brightness = 1.0f;
     float     filter_grayscale = 0.0f;

@@ -2313,6 +2313,30 @@ void test_gradient_syntax() {
     }
 }
 
+// Pictures keep their ratio and place in a box of another shape (CSS Images 3, 5.5)
+void test_object_fit() {
+    // 40x20: red on the left, blue on the right
+    const std::string img = "<img src=\"data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='40' height='20'%3E%3Crect width='20' height='20' fill='red'/%3E"
+                            "%3Crect x='20' width='20' height='20' fill='blue'/%3E%3C/svg%3E\" style='";
+    const char* styles[] = {
+        "object-fit:contain", "object-fit:contain;object-position:0 100%", "object-fit:cover;object-position:left", "object-fit:cover;object-position:right top",
+        "object-fit:none;object-position:10px bottom", "object-fit:scale-down;object-position:right 5px top 5px", "object-fit:scale-down;width:20px;height:20px;margin-right:80px",
+        "object-fit:none;object-position:-20px 0", "object-fit:contain;border-radius:40px", "object-fit:contain;object-fit:nonsense",
+    };
+    std::string html = "<style>body{font-size:0}img{width:80px;height:80px;background:#0f0;margin-right:20px}</style>";
+    for (const char* s : styles) html += img + s + "'>";
+    Page p(html, 1100, 100);
+    const Color r = Color::rgb(255, 0, 0), b = Color::rgb(0, 0, 255), g = Color::rgb(0, 255, 0), w = Color::white();
+    struct Dot { int i, x, y; Color c; };
+    for (const Dot& d : {Dot{0, 10, 40, r}, {0, 70, 40, b}, {0, 40, 10, g}, {0, 40, 70, g}, {1, 10, 70, r}, {1, 10, 35, g}, {2, 10, 5, r}, {2, 75, 75, r}, {3, 5, 5, b}, {3, 75, 75, b},
+                         {4, 15, 70, r}, {4, 45, 70, b}, {4, 5, 70, g}, {4, 55, 70, g}, {4, 15, 55, g}, {5, 40, 10, r}, {5, 70, 20, b}, {5, 78, 10, g}, {5, 40, 2, g},
+                         {7, 5, 10, b}, {7, 25, 10, g}, {8, 5, 25, r}, {8, 3, 5, w}, {9, 10, 40, r}, {9, 40, 10, g}}) {
+        const bool ok = p.is(d.i * 100 + d.x, d.y, d.c.r, d.c.g, d.c.b, 6);
+        CHECK(ok);
+        if (!ok) std::fprintf(stderr, "object: %s at %d %d\n", styles[d.i], d.x, d.y);
+    }
+}
+
 // All shadows of a list, the first on top, and none of them inside the box (CSS Backgrounds 3, 6.1)
 void test_box_shadows() {
     const char* styles[] = {
@@ -2511,6 +2535,7 @@ void run_gfx_tests() {
     test_absolute_replaced();
     test_background_layers();
     test_gradient_syntax();
+    test_object_fit();
     test_box_shadows();
     test_svg_page_styles();
     test_svg_image();
