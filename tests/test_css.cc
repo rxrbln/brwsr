@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "css/css.h"
+#include "css/invalidation.h"
 #include "css/style.h"
 #include "html/parser.h"
 
@@ -42,6 +43,7 @@ struct Styled {
 
     Styled(const std::string& css, const std::string& body)
         : doc(parse_html("<!DOCTYPE html><html><head></head><body>" + body + "</body></html>")) {
+        doc->stylesheets_dirty = false; // as the browser does once it has collected them
         sheets.push_back(parse_css(css));
         styles = compute_styles(*doc, sheets, 1280.0f, 800.0f);
     }
@@ -739,6 +741,283 @@ void test_has() {
     CHECK(p["o"].width.value == 1.0f); // :has(#nope, b) weighs (1,0,0)
 }
 
+// Properties set by the invalidation tests, as one comparable text per element
+std::string style_text(const StyleMap& styles, const Node* n, size_t n_props) {
+    const auto it = styles.find(n);
+    if (it == styles.end()) return "none";
+    std::string out = std::to_string(it->second.color.r) + "/" + std::to_string(it->second.width.value);
+    for (size_t k = 0; k < n_props; ++k) {
+        const std::string* v = it->second.custom_props ? it->second.custom_props->lookup("--m" + std::to_string(k)) : nullptr;
+        out += v ? "1" : "0";
+    }
+    const auto* mask = it->second.custom_props ? it->second.custom_props->find_local("-brwsr-mask-image") : nullptr;
+    return mask && !mask->removed ? out + mask->kv.second : out;
+}
+
+// Applies pending changes and compares every visible element with a complete computation.
+int stale_after_update(Styled& p, size_t n_props) {
+    update_styles(*p.doc, p.sheets, MediaEnv{}, p.styles);
+    const auto deps = p.doc->selector_deps; // the reference must not reset the bookkeeping under test
+    p.doc->selector_deps = nullptr;
+    const StyleMap fresh = compute_styles(*p.doc, p.sheets, 1280.0f, 800.0f);
+    p.doc->selector_deps = deps;
+    int bad = 0;
+    walk_nodes(p.doc->root.get(), true, [&](const Node* n) {
+        if (n->is_element() && fresh.count(n)) bad += style_text(p.styles, n, n_props) != style_text(fresh, n, n_props);
+    });
+    return bad;
+}
+
+void test_invalidation_against_full_restyle() {
+    SelectorOracle gen;
+    int wrong = 0;
+    const char* fixed[] = {
+        "p:empty + p", "div:has(p:empty)", ".a:empty ~ .b", "[data-x] ~ p", "div:has(> [data-x='2'])", ":checked ~ .c", ".b:has(:checked)",
+        ".a:not(:has(.b)) > p", "p:nth-last-child(2)", "div:has(p + div)", "#k ~ .d", "p:only-child", ".c:has(~ .d .a) p", ":is(.a > .b) + *",
+        "p:has(~ :not(.a))", "div:not(:is(.a .b)) + p", "input:placeholder-shown + p", ":nth-child(2 of [data-x]) p"};
+    const int n_fixed = static_cast<int>(std::size(fixed));
+    for (int round = 0; round < 6 * n_fixed; ++round) {
+        Styled p("", "<div id=r></div>");
+        grow_tree(p, gen, 30, 6, 3);
+        std::vector<Node*> nodes;
+        walk_nodes(p.doc->get_element_by_id("r"), false, [&](Node* n) { nodes.push_back(n); });
+        for (int k = 0; k < 4; ++k) {
+            Node* in = nodes[static_cast<size_t>(gen.pick(static_cast<int>(nodes.size())))]->append_child(p.doc->create_element("input"));
+            in->set_attr("placeholder", "x");
+            nodes.push_back(in);
+        }
+        // One rule at a time: another one would mark more and hide a missing dependency
+        const std::vector<std::string> sels{round % 6 ? fixed[round / 6] : gen.chain(0).text};
+        std::string css;
+        for (size_t k = 0; k < sels.size(); ++k) css += sels[k] + " { --m" + std::to_string(k) + ": 1 }\n";
+        p.sheets = {parse_css(css)};
+        p.doc->dirty_style = true;
+        update_styles(*p.doc, p.sheets, MediaEnv{}, p.styles);
+
+        for (int step = 0; step < 40; ++step) {
+            std::string what;
+            for (int k = 1 + gen.pick(2); k > 0; --k) {
+                Node* n = nodes[static_cast<size_t>(gen.pick(static_cast<int>(nodes.size())))];
+                const int kind = gen.pick(8);
+                what += " " + std::to_string(kind);
+                if (kind <= 2) {
+                    std::string cls;
+                    for (char c = 'a'; c <= 'd'; ++c)
+                        if (gen.pick(3) == 0) cls += std::string(1, c) + " ";
+                    n->set_attr("class", cls);
+                    mark_attr_mutated(p.doc.get(), n, "class");
+                } else if (kind == 3) {
+                    if (gen.pick(2)) n->set_attr("data-x", std::to_string(gen.pick(3)));
+                    else n->remove_attr("data-x");
+                    mark_attr_mutated(p.doc.get(), n, "data-x");
+                } else if (kind == 4) {
+                    if (Node* k0 = p.doc->get_element_by_id("k")) k0->remove_attr("id");
+                    if (n != nodes[0]) n->set_attr("id", "k");
+                    mark_attr_mutated(p.doc.get(), n, "id");
+                } else if (kind == 5) {
+                    if (n->tag != "input") continue;
+                    if (gen.pick(2)) n->set_checked(!n->is_checked());
+                    else n->set_control_value(gen.pick(2) ? "v" : "");
+                } else if (kind == 6) {
+                    if (n->first_element_child()) continue;
+                    n->set_text_content(n->children.empty() ? "t" : "");
+                    mark_dom_mutated(p.doc.get(), n);
+                } else {
+                    // Move below another element outside of its own subtree
+                    Node* to = nodes[static_cast<size_t>(gen.pick(static_cast<int>(nodes.size())))];
+                    bool inside = n == nodes[0];
+                    for (Node* up = to; up; up = up->parent) inside |= up == n;
+                    if (inside || !n->parent || !to->connected) continue;
+                    Node* from = n->parent;
+                    auto owned = from->remove_child(n);
+                    mark_dom_mutated(p.doc.get(), from);
+                    to->insert_child_before(std::move(owned), static_cast<size_t>(gen.pick(3)));
+                    mark_dom_mutated(p.doc.get(), to);
+                }
+            }
+            if (const int bad = stale_after_update(p, sels.size())) {
+                if (wrong++ < 5) std::fprintf(stderr, "%d stale after%s with:\n%s", bad, what.c_str(), css.c_str());
+                break;
+            }
+        }
+    }
+    CHECK(wrong == 0);
+}
+
+// Changes that only one kind of dependency covers; #x is red after some of them only
+void test_invalidation_cases() {
+    struct Case {
+        const char* css;
+        const char* body;
+        const char* changed;
+        std::function<void(Node&)> change;
+    };
+    auto set_class = [](const char* c) { return [c](Node& n) { n.set_attr("class", c); mark_attr_mutated(n.owner_doc, &n, "class"); }; };
+    auto set_text = [](const char* t) { return [t](Node& n) { n.set_text_content(t); mark_dom_mutated(n.owner_doc, &n); }; };
+    auto add = [](const char* tag) { return [tag](Node& n) { n.append_child(n.owner_doc->create_element(tag)); mark_dom_mutated(n.owner_doc, &n); }; };
+    const Case cases[] = {
+        {"#x:has(p:not(:empty))", "<div id=x><i><p id=c></p></i></div>", "c", set_text("t")},
+        {"#x:has(u:not(:last-child))", "<div id=x><i><b id=c><u></u></b></i></div>", "c", add("s")},
+        {"#x:has(s)", "<div id=x><i><b id=c></b></i></div>", "c", add("s")},
+        {"#x:has(:is(.a .b))", "<div id=c><div id=x><p class=b></p></div></div>", "c", set_class("a")},
+        {"#x:has(~ div .a)", "<div id=x></div><p></p><div><b><i id=c></i></b></div>", "c", set_class("a")},
+        {"input:not(:placeholder-shown) + #x", "<input id=c placeholder=p><p id=x></p>", "c", [](Node& n) { n.set_control_value("v"); }},
+        {"input:checked ~ div #x", "<input id=c><p></p><div><p id=x></p></div>", "c", [](Node& n) { n.set_checked(true); }},
+        {"#x:nth-child(1 of .a)", "<b class=a></b><p id=c></p><p class=a id=x></p>", "c", [](Node& n) {
+             Node* b = n.prev_element_sibling();
+             b->set_attr("class", "");
+             mark_attr_mutated(n.owner_doc, b, "class");
+         }},
+        {":not(:empty) + #x", "<p id=c></p><p id=x></p>", "c", set_text("t")},
+        {"[lang=de] p:lang(de)", "<div id=c><b><p id=x></p></b></div>", "c", [](Node& n) { n.set_attr("lang", "de"); mark_attr_mutated(n.owner_doc, &n, "lang"); }},
+        {"#c + #x", "<p id=c0></p><p id=x></p>", "c0", [](Node& n) { n.set_attr("id", "c"); mark_attr_mutated(n.owner_doc, &n, "id"); }},
+    };
+    for (const Case& c : cases) {
+        Styled p(std::string(c.css) + " { color: red }", c.body);
+        update_styles(*p.doc, p.sheets, MediaEnv{}, p.styles);
+        p.doc->dirty_style = false;
+        const bool before = p.red("x");
+        c.change(*p.doc->get_element_by_id(c.changed));
+        const bool narrow = !p.doc->dirty_style || std::string_view(c.css).find(":is(") != std::string_view::npos;
+        const bool ok = !before && narrow && stale_after_update(p, 0) == 0 && p.red("x");
+        if (!ok) std::fprintf(stderr, "invalidation: %s\n", c.css);
+        CHECK(ok);
+    }
+
+    // Masks are kept in the element's own custom properties
+    Styled m(".on > #x, .on + #y { mask-image: url(m.svg) }", "<div id=c><p id=x><b id=z></b></p></div><p id=y></p>");
+    update_styles(*m.doc, m.sheets, MediaEnv{}, m.styles);
+    m.doc->dirty_style = false;
+    for (const char* cls : {"on", "", "on"}) {
+        set_class(cls)(*m.doc->get_element_by_id("c"));
+        CHECK(stale_after_update(m, 0) == 0);
+        for (const char* id : {"x", "y", "z"})
+            CHECK((style_text(m.styles, m.node(id), 0).find("m.svg") != std::string::npos) == (*cls != 0 && *id != 'z'));
+    }
+
+    // The same parent again after a restyle
+    Styled p(":empty + #x { color: red }", "<p id=c></p><p id=x></p>");
+    p.doc->dirty_style = false;
+    Node* c = p.doc->get_element_by_id("c");
+    set_text("t")(*c);
+    CHECK(stale_after_update(p, 0) == 0 && !p.red("x"));
+    set_text("")(*c);
+    CHECK(stale_after_update(p, 0) == 0 && p.red("x"));
+}
+
+void test_invalidation_scope() {
+    Styled p(".p.on + .q { width: 111px } .w:has(.on) { width: 222px } #c:checked ~ .z { width: 77px } .t:hover b { color: red } .f { color: red }"
+             "ol { counter-reset: n } li { counter-increment: n } li.skip { counter-increment: none } li::before { content: counter(n) }",
+             "<div class=w id=w><div class=p id=p></div><div class=q id=q></div><div class=q id=q2></div></div>"
+             "<input type=checkbox id=c><i id=i></i><div class=z id=z></div><div id=n style='display:none'><b id=nb><u id=nu></u></b></div>"
+             "<ol><li id=l1></li><li id=l2></li></ol>");
+    Document& d = *p.doc;
+    auto clean = [&] { update_styles(d, p.sheets, MediaEnv{}, p.styles); d.dirty_style = d.dirty_layout = d.dirty_paint = false; };
+    auto node = [&](const char* id) { return d.get_element_by_id(id); };
+    clean();
+
+    // No rule mentions these
+    for (const char* name : {"class", "id", "data-x", "aria-label"}) {
+        node("i")->set_attr(name, "other");
+        mark_attr_mutated(&d, d.get_element_by_id("other") ? node("other") : node("i"), name);
+        if (Node* o = d.get_element_by_id("other")) o->set_attr("id", "i");
+    }
+    CHECK(!d.needs_style_recompute() && !d.dirty_layout && !d.dirty_paint);
+    // Presentation still follows
+    node("i")->set_attr("style", "width: 5px");
+    mark_attr_mutated(&d, node("i"), "style");
+    clean();
+    CHECK(p["i"].width.value == 5.0f);
+
+    node("p")->set_attr("class", "p on");
+    mark_attr_mutated(&d, node("p"), "class");
+    CHECK(!d.dirty_style && node("q")->dirty_style_subtree && !node("q2")->dirty_style_subtree);
+    clean();
+    CHECK(p["q"].width.value == 111.0f && p["w"].width.value == 222.0f && p["q2"].width.is_auto());
+    node("c")->set_checked(true);
+    clean();
+    CHECK(p["z"].width.value == 77.0f);
+
+    // Changes below display:none wait for the element to be shown
+    node("nu")->set_attr("class", "f");
+    mark_attr_mutated(&d, node("nu"), "class");
+    std::vector<Node*> roots;
+    update_styles(d, p.sheets, MediaEnv{}, p.styles, nullptr, &roots);
+    CHECK(roots.size() == 1 && roots[0] == node("nu"));
+    node("n")->remove_attr("style");
+    mark_attr_mutated(&d, node("n"), "style");
+    clean();
+    CHECK(p.red("nu"));
+
+    // Counters reach later elements
+    CHECK(p["l2"].before_style && p["l2"].before_style->content == "2");
+    node("l1")->set_attr("class", "skip");
+    mark_attr_mutated(&d, node("l1"), "class");
+    clean();
+    CHECK(p["l2"].before_style && p["l2"].before_style->content == "1");
+}
+
+void test_invalidation_in_shadow_trees() {
+    Styled p(".deep b { color: red }", "<div id=before></div><div id=h><p id=l>x</p></div><div id=after class=deep></div>");
+    Document& d = *p.doc;
+    auto element = [&](Node* parent, const char* tag, const char* cls) {
+        Node* n = parent->append_child(d.create_element(tag));
+        n->set_attr("class", cls);
+        return n;
+    };
+    Node* host = d.get_element_by_id("h");
+    host->shadow_root = d.create_element("#document-fragment");
+    host->shadow_root->shadow_host = host;
+    host->shadow_root->connected = true;
+    Node* box = element(host->shadow_root.get(), "div", "");
+    Node* slot = element(box, "slot", "");
+    Node* tail = element(host->shadow_root.get(), "p", "");
+    host->shadow_css.push_back(":host(.on) p { width: 5px } ::slotted(.s) { width: 6px } .x ::slotted(p) { height: 7px }"
+                               ".c { color: red } .x + p { height: 8px } :host:has(~ .a) p { opacity: 0.5 }");
+    p.styles.clear();
+    auto change = [&](Node* n, const char* cls) {
+        n->set_attr("class", cls);
+        mark_attr_mutated(&d, n, "class");
+        CHECK(!d.dirty_style);
+        CHECK(stale_after_update(p, 0) == 0);
+    };
+    update_styles(d, p.sheets, MediaEnv{}, p.styles);
+    change(host, "on");
+    CHECK(p.styles.at(tail).width.value == 5.0f);
+    change(d.get_element_by_id("l"), "s");
+    CHECK(p["l"].width.value == 6.0f);
+    change(box, "x");
+    CHECK(p["l"].height.value == 7.0f && p.styles.at(tail).height.value == 8.0f);
+    change(slot, "c"); // slotted nodes inherit from the slot
+    CHECK(p.red("l"));
+    change(d.get_element_by_id("after"), "a");
+    CHECK(p.styles.at(tail).opacity == 0.5f);
+}
+
+void test_invalidation_cost() {
+    Styled p(".on ~ i { color: red } .none:has(b) { color: red } i:has(+ .on) { width: 1px }", "<p id=s></p>" + repeat("<i></i>", 20000) + "<div id=r></div>");
+    Document& d = *p.doc;
+    update_styles(d, p.sheets, MediaEnv{}, p.styles);
+    d.dirty_style = false;
+    const auto t0 = std::chrono::steady_clock::now();
+    Node* s = d.get_element_by_id("s");
+    for (int i = 0; i < 5; ++i) {
+        s->set_attr("class", i % 2 ? "" : "on");
+        mark_attr_mutated(&d, s, "class");
+        update_styles(d, p.sheets, MediaEnv{}, p.styles);
+    }
+    for (int i = 0; i < 20000; ++i) {
+        Node* r = d.get_element_by_id("r");
+        r->append_child(d.create_element("b"));
+        mark_dom_mutated(&d, r);
+    }
+    update_styles(d, p.sheets, MediaEnv{}, p.styles);
+    const double ms = ms_since(t0);
+    CHECK(p.styles.at(s->next_element_sibling()).color.r == 255);
+    if (ms >= 4000) std::fprintf(stderr, "invalidation: %.0f ms\n", ms);
+    CHECK(ms < 4000);
+}
+
 } // namespace
 
 void run_css_tests() {
@@ -759,4 +1038,9 @@ void run_css_tests() {
     test_has_across_shadow_trees();
     test_matching_cost();
     test_has();
+    test_invalidation_against_full_restyle();
+    test_invalidation_cases();
+    test_invalidation_scope();
+    test_invalidation_in_shadow_trees();
+    test_invalidation_cost();
 }

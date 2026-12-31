@@ -143,6 +143,11 @@ struct StringViewEq {
     }
 };
 
+// Element state other than attributes that pseudo-classes test
+enum class StyleState : uint8_t { Hover, Active, Focus, FocusWithin, Checked, Value, Defined, Count };
+
+struct SelectorDeps;
+
 struct FormControlState {
     std::string value;
     bool value_dirty = false;
@@ -292,6 +297,8 @@ struct Document {
     std::unordered_set<std::string> defined_custom_elements;
     std::vector<std::string> adopted_css; // CSS text from document.adoptedStyleSheets
     std::string url_hash;                 // URL fragment (without leading '#') for :target
+    // Selectors of the rules last applied; decide what a change restyles (css/invalidation.h)
+    mutable std::shared_ptr<SelectorDeps> selector_deps;
 
     Document();
     ~Document();
@@ -375,5 +382,7 @@ Sandbox sandbox_of(const Node& frame);
 bool sandbox_allows(const Node& frame, std::string_view token);
 
 void mark_dom_mutated(Document* doc, Node* target, bool affects_style = true, bool affects_layout = true);
+// After set_attr() or remove_attr(), which already marked what selectors make of the change.
+void mark_attr_mutated(Document* doc, Node* target, std::string_view name, bool affects_layout = true);
 
 } // namespace brwsr

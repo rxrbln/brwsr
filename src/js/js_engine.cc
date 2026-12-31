@@ -1515,8 +1515,7 @@ void resize_webgl_canvas(DomBridge* br, Node* n) {
 
 // Every script-visible attribute write goes through here; a null value removes the attribute.
 // Writing the present value queues a record, but causes no style or layout work.
-void write_attribute(DomBridge* br, Node* n, std::string_view name, const std::string_view* value,
-                     bool affects_style, bool affects_layout) {
+void write_attribute(DomBridge* br, Node* n, std::string_view name, const std::string_view* value) {
     const std::string* cur = n->find_attr(name);
     if (ascii_ieq(name, "nonce") && (cur || value)) br->crypto_nonces[n->id] = value ? std::string(*value) : std::string{};
     if (!cur && !value) return;
@@ -1532,19 +1531,18 @@ void write_attribute(DomBridge* br, Node* n, std::string_view name, const std::s
         if (value) n->set_attr(name, *value);
         else n->remove_attr(name);
         if (n->tag == "canvas" && (ascii_ieq(name, "width") || ascii_ieq(name, "height"))) resize_webgl_canvas(br, n);
-        mark_dom_mutated(br->doc, n, affects_style, affects_layout);
+        mark_attr_mutated(br->doc, n, name);
     }
     if (observed) notify_attribute_changed(br, n, name, had ? &old_v : nullptr, value ? &new_v : nullptr);
     notify_attr_slot_change(br, br->rt, n, name, changed);
 }
 
-void change_attribute(DomBridge* br, Node* n, std::string_view name, std::string_view value,
-                      bool affects_style = true, bool affects_layout = true) {
-    write_attribute(br, n, name, &value, affects_style, affects_layout);
+void change_attribute(DomBridge* br, Node* n, std::string_view name, std::string_view value) {
+    write_attribute(br, n, name, &value);
 }
 
 void remove_attribute(DomBridge* br, Node* n, std::string_view name) {
-    write_attribute(br, n, name, nullptr, true, true);
+    write_attribute(br, n, name, nullptr);
 }
 
 void change_character_data(DomBridge* br, Node* n, std::string text) {
@@ -1658,9 +1656,9 @@ void mark_inline_style_dirty(DomBridge* b, Node* n, std::string_view prop,
     if (n && !n->connected) return;
     if (is_paint_only_style_prop(prop, new_val) &&
         (old_val.empty() || is_paint_only_style_prop(prop, old_val))) {
-        mark_dom_mutated(b->doc, n, true, false);
+        mark_attr_mutated(b->doc, n, "style", false);
     } else if (n && n->is_element()) {
-        mark_dom_mutated(b->doc, n, true, true);
+        mark_attr_mutated(b->doc, n, "style");
     } else {
         mark_dom_mutated(b->doc, nullptr, true, true);
     }
@@ -16648,7 +16646,7 @@ void install_native_dom_prototypes(DomBridge* b, JSObject* node_proto, JSObject*
             std::string val = r->toString(a[0]);
             Node* n = find_node(br, nid);
             if (!n || !n->is_element() || n->tag == "template") return JS_UNDEF;
-            change_attribute(br, n, "content", val, false, false);
+            change_attribute(br, n, "content", val);
             return JS_UNDEF;
         });
 
@@ -16921,7 +16919,7 @@ void install_native_dom_prototypes(DomBridge* b, JSObject* node_proto, JSObject*
         },
         [](JSRuntime* r, JSVal th, const JSVal* a, u32 argc) -> JSVal {
             if (Node* n = unwrap_node(r, th); n && argc > 0) {
-                change_attribute(get_bridge(r), n, "tabindex", std::to_string(static_cast<int>(toNumber(a[0]))), true, false);
+                change_attribute(get_bridge(r), n, "tabindex", std::to_string(static_cast<int>(toNumber(a[0]))));
             }
             return JS_UNDEF;
         });

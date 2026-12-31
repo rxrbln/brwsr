@@ -30,6 +30,7 @@ CORE_SRC := \
 	src/html/dom.cc \
 	src/html/parser.cc \
 	src/css/css.cc \
+	src/css/invalidation.cc \
 	src/css/style.cc \
 	src/layout/layout.cc \
 	src/gfx/font.cc \

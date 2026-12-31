@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "css/style.h"
+#include "css/invalidation.h"
 #include "core/str.h"
 
 #include <algorithm>
@@ -4148,12 +4149,15 @@ SheetLayerRanks build_layer_ranks(const std::vector<const Stylesheet*>& sheets, 
 }
 
 void collect_shadow_styles(const Node* host, ShadowSheetCache& cache, const MediaEnv& env,
-                           std::vector<const Stylesheet*>& out_sheets) {
+                           std::vector<const Stylesheet*>& out_sheets, SelectorDeps& deps) {
     if (!host) return;
     auto add_css = [&](const std::string& css) {
         if (css.empty()) return;
         auto it = cache.find(css);
-        if (it == cache.end()) it = cache.emplace(css, parse_css(css, env)).first;
+        if (it == cache.end()) {
+            it = cache.emplace(css, parse_css(css, env)).first;
+            deps.add_shadow_sheet(it->second);
+        }
         out_sheets.push_back(&it->second);
     };
     const Node* sroot = host->shadow_root.get();
@@ -4227,30 +4231,6 @@ struct StyleScratch {
     std::vector<MatchedDecl> matched_before;
     std::vector<MatchedDecl> matched_after;
 };
-
-uint64_t node_bloom_bits(const Node* n) {
-    if (!n || !n->is_element()) return 0;
-    uint64_t bits = selector_bloom_bits('t', n->tag);
-    bool seen_id = false, seen_cls = false;
-    for (const auto& kv : n->attrs) {
-        if (!seen_id && ascii_ieq(kv.first, "id")) {
-            seen_id = true;
-            if (!kv.second.empty()) bits |= selector_bloom_bits('#', kv.second);
-        } else if (!seen_cls && ascii_ieq(kv.first, "class")) {
-            seen_cls = true;
-            std::string_view cs = kv.second;
-            size_t i = 0, len = cs.size();
-            while (i < len) {
-                while (i < len && is_ascii_space(cs[i])) ++i;
-                size_t s = i;
-                while (i < len && !is_ascii_space(cs[i])) ++i;
-                if (i > s) bits |= selector_bloom_bits('.', cs.substr(s, i - s));
-            }
-        }
-        if (seen_id && seen_cls) break;
-    }
-    return bits;
-}
 
 // Bucket each selector by its rightmost SimpleSelector (#id > .class > tag > :root > :is/:where > [attr] > universal)
 // to turn O(N*R) rule matching into O(N*k) while preserving exact CSS Cascade L5 semantics.
@@ -4446,6 +4426,7 @@ struct StyleWalker {
     StyleMap& out;
     const MediaEnv& env;
     std::string_view doc_hash;
+    SelectorDeps& deps;
     StyleScratch scratch;
     ShadowSheetCache shadow_cache;
     ShadowRuleCache shadow_rule_cache;
@@ -4453,6 +4434,7 @@ struct StyleWalker {
     CounterEnv counters;
     std::vector<WalkFrame> stack;
     ExpansionBudget budget;
+    bool counters_touched = false; // counters of an element (or its old style) reach past its subtree
 
     // Styles `root` and all its descendants.
     void run(const Node* root, const ComputedStyle* parent, float root_font, const TreeRules& rules,
@@ -4517,7 +4499,7 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
 
     std::vector<const Stylesheet*> own_shadow_sheets;
     if (node->is_element() && (node->shadow_root || !node->shadow_css.empty())) {
-        collect_shadow_styles(node, shadow_cache, env, own_shadow_sheets);
+        collect_shadow_styles(node, shadow_cache, env, own_shadow_sheets, deps);
         if (!own_shadow_sheets.empty()) host_sheets[node] = own_shadow_sheets;
     }
 
@@ -5002,7 +4984,21 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
         st.display = Display::Block;
     }
 
-    auto [it, _] = out.insert_or_assign(node, std::move(st));
+    const auto [it, fresh] = out.emplace(node, ComputedStyle{});
+    if (rule_index.has_counters && !counters_touched) {
+        auto uses = [](const ComputedStyle& s) {
+            auto own = [](const ComputedStyle* c) { return c && !(c->counter_reset.empty() && c->counter_increment.empty()); };
+            return own(&s) || own(s.before_style.get()) || own(s.after_style.get());
+        };
+        counters_touched = uses(st) || uses(it->second);
+    }
+    if (!fresh && st.display == Display::None && it->second.display != Display::None) {
+        // Nothing below has a style any more
+        walk_nodes(node, true, [&](const Node* n) {
+            if (n != node) out.erase(n);
+        });
+    }
+    it->second = std::move(st);
     const ComputedStyle* self_st = &it->second;
     if (self_st->display == Display::None) return; // skip subtree styling for display:none
 
@@ -5351,6 +5347,22 @@ static void build_light_doc_sheets(const Document& doc,
     }
 }
 
+// Rules of shadow trees seen since are dropped past this many; they return as their hosts are styled.
+static constexpr size_t kMaxShadowDepSheets = 4096;
+
+static SelectorDeps& sync_selector_deps(const Document& doc, const std::vector<const Stylesheet*>& all,
+                                        const std::shared_ptr<const CompiledRuleSet>& compiled, bool full) {
+    auto& deps = doc.selector_deps;
+    if (!deps || (full && (deps->rule_set != compiled || deps->shadow_sheets() > kMaxShadowDepSheets)))
+        deps = std::make_shared<SelectorDeps>();
+    if (deps->rule_set != compiled) {
+        for (const Stylesheet* s : all) deps->add_sheet(*s);
+        deps->rule_set = compiled;
+    }
+    deps->restyled();
+    return *deps;
+}
+
 StyleMap compute_styles(const Document& doc, const std::vector<Stylesheet>& author_sheets,
                         const MediaEnv& env, StyleRuleCache* cache) {
     std::vector<const Stylesheet*> all;
@@ -5363,7 +5375,7 @@ StyleMap compute_styles(const Document& doc, const std::vector<Stylesheet>& auth
     out.reserve(doc.node_count() / 2u + 8u);
     if (doc.root) {
         StyleWalker walker{compiled->reg_props, compiled->default_root_custom_props, out, env, doc.url_hash,
-                           {}, {}, {}, {}, {}, {}, {}};
+                           sync_selector_deps(doc, all, compiled, true), {}, {}, {}, {}, {}, {}, {}};
         walker.run(doc.root.get(), nullptr, 16.0f, {&all, &compiled->ranks, &compiled->rule_index, nullptr}, 0ull, nullptr);
     }
     return out;
@@ -5381,122 +5393,96 @@ StyleMap compute_styles(const Document& doc, const std::vector<Stylesheet>& auth
 
 namespace {
 
-// Returns true if a full document recompute was performed as fallback.
-bool compute_styles_subtree_impl(const Document& doc, const Node* subtree_root,
-                                 const std::vector<Stylesheet>& author_sheets,
-                                 const MediaEnv& env, StyleMap& styles,
-                                 StyleRuleCache* cache,
-                                 const std::vector<const Stylesheet*>* prebuilt_all = nullptr,
-                                 const std::shared_ptr<const CompiledRuleSet>* prebuilt_compiled = nullptr) {
-    if (!doc.root) return false;
-    if (subtree_root && !subtree_root->is_element() && !subtree_root->is_document()) {
-        if (subtree_root->dirty_style_subtree) const_cast<Node*>(subtree_root)->dirty_style_subtree = false;
-        return false;
-    }
-    if (!subtree_root || subtree_root == doc.root.get() || styles.empty() ||
-        (subtree_root->is_element() && subtree_root->tag == "html")) {
-        styles = compute_styles(doc, author_sheets, env, cache);
-        return true;
-    }
+const Node* style_parent(const Node* n) {
+    return n->parent && n->parent->shadow_host ? n->parent->shadow_host : n->parent;
+}
 
-    // Locate parent style and check if subtree_root lives inside a ShadowRoot
-    const Node* enclosing_shadow_host = nullptr;
-    for (const Node* p = subtree_root->parent; p; p = p->parent) {
-        if (p->shadow_host) { enclosing_shadow_host = p->shadow_host; break; }
-    }
-    const Node* style_parent_node = (subtree_root->parent && subtree_root->parent->shadow_host)
-        ? subtree_root->parent->shadow_host
-        : subtree_root->parent;
-    auto pit = style_parent_node ? styles.find(style_parent_node) : styles.end();
-    if (pit == styles.end()) {
-        styles = compute_styles(doc, author_sheets, env, cache);
-        return true;
-    }
-    const ComputedStyle* parent_st = &pit->second;
+const Node* enclosing_shadow_host(const Node* n) {
+    for (const Node* p = n->parent; p; p = p->parent)
+        if (p->shadow_host) return p->shadow_host;
+    return nullptr;
+}
 
+bool contains_slot(const Node* root) {
+    bool hit = false;
+    walk_nodes(root, false, [&](const Node* n) { return !(hit = hit || (n->is_element() && n->tag == "slot")); });
+    return hit;
+}
+
+// Nodes in slots take rules and inherited values from the shadow tree: both are restyled from the host.
+std::vector<Node*> collect_restyle_roots(Node* root) {
+    for (;;) {
+        std::vector<Node*> roots;
+        collect_dirty_subtrees(root, roots);
+        bool widened = false;
+        for (Node* n : roots) {
+            Node* host = n->parent && n->parent->shadow_root ? n->parent : nullptr;
+            if (!host) {
+                host = const_cast<Node*>(enclosing_shadow_host(n));
+                if (host && (host->children.empty() || !contains_slot(n))) host = nullptr;
+            }
+            if (host) widened = host->dirty_style_subtree = true;
+        }
+        if (!widened) return roots;
+    }
+}
+
+// Restyles the given subtrees; false when that takes a restyle of the whole document.
+bool restyle_subtrees(const Document& doc, const std::vector<Node*>& roots, const std::vector<Stylesheet>& author_sheets,
+                      const MediaEnv& env, StyleMap& styles, StyleRuleCache* cache) {
+    if (styles.empty()) return false;
+    for (const Node* r : roots)
+        if (r == doc.root.get() || (r->is_element() && r->tag == "html")) return false;
+
+    std::vector<const Stylesheet*> all;
+    build_light_doc_sheets(doc, author_sheets, all);
+    const auto compiled = get_or_build_compiled(all, cache);
     float root_font = 16.0f;
-    if (const Node* doc_el = doc.document_element()) {
-        auto rit = styles.find(doc_el);
-        if (rit != styles.end()) root_font = rit->second.font_size;
-    }
-
-    // Compute ancestor Bloom filter from parent chain (O(depth))
-    uint64_t anc_bloom = 0;
-    if (enclosing_shadow_host) {
-        for (const Node* p = subtree_root->parent; p; p = p->parent) {
-            if (p->shadow_host) {
-                anc_bloom |= node_bloom_bits(p->shadow_host);
-                break;
-            }
-            anc_bloom |= node_bloom_bits(p);
-        }
-    } else {
-        for (const Node* p = subtree_root->parent; p; p = p->parent) {
-            anc_bloom |= node_bloom_bits(p);
-        }
-    }
-
-    std::vector<const Stylesheet*> local_all;
-    const std::vector<const Stylesheet*>* all_ptr = prebuilt_all;
-    if (!all_ptr) {
-        build_light_doc_sheets(doc, author_sheets, local_all);
-        all_ptr = &local_all;
-    }
-    const auto& all = *all_ptr;
-    std::shared_ptr<const CompiledRuleSet> local_compiled;
-    const CompiledRuleSet* compiled_ptr = prebuilt_compiled ? prebuilt_compiled->get() : nullptr;
-    if (!compiled_ptr) {
-        local_compiled = get_or_build_compiled(all, cache);
-        compiled_ptr = local_compiled.get();
-    }
-    const CompiledRuleSet* compiled = compiled_ptr;
+    if (const Node* doc_el = doc.document_element())
+        if (auto rit = styles.find(doc_el); rit != styles.end()) root_font = rit->second.font_size;
     ScopedMatchMemo match_memo;
-
     StyleWalker walker{compiled->reg_props, compiled->default_root_custom_props, styles, env, doc.url_hash,
-                       {}, {}, {}, {}, {}, {}, {}};
-
-    if (enclosing_shadow_host) {
-        std::vector<const Stylesheet*> own_shadow;
-        collect_shadow_styles(enclosing_shadow_host, walker.shadow_cache, env, own_shadow);
-        if (!own_shadow.empty()) walker.host_sheets[enclosing_shadow_host] = own_shadow;
-        std::vector<const Stylesheet*> scoped;
-        scoped.reserve(1 + own_shadow.size());
-        scoped.push_back(&default_ua_stylesheet());
-        for (const Stylesheet* ss : own_shadow) scoped.push_back(ss);
-        const ShadowCompiled& sc = get_or_build_shadow_compiled(scoped, walker.shadow_rule_cache);
-        walker.run(subtree_root, parent_st, root_font, {&sc.key_sheets, &sc.ranks, &sc.index, enclosing_shadow_host},
-                   anc_bloom, nullptr);
-        return false;
-    }
-
-    // Recompute SiblingInfo for subtree_root if parent has element children
-    SiblingInfo sinfo;
-    const SiblingInfo* sptr = nullptr;
-    if (subtree_root->is_element() && subtree_root->parent) {
-        int total_elems = 0, elem_idx = 0, total_type = 0, type_idx = 0;
-        const bool need_type = compiled->rule_index.has_nth_of_type;
-        for (const auto& ch : subtree_root->parent->children) {
-            if (!ch->is_element()) continue;
-            ++total_elems;
-            if (need_type && ch->tag == subtree_root->tag) ++total_type;
-            if (ch.get() == subtree_root) {
-                elem_idx = total_elems;
-                type_idx = total_type;
-            }
+                       sync_selector_deps(doc, all, compiled, false), {}, {}, {}, {}, {}, {}, {}};
+    for (Node* root : roots) {
+        if (!root->is_element() && !root->is_document()) {
+            root->dirty_style_subtree = false;
+            continue;
         }
-        if (elem_idx > 0) {
-            sinfo.node = subtree_root;
-            sinfo.elem_index = elem_idx;
-            sinfo.total_elems = total_elems;
-            sinfo.of_type_index = need_type ? type_idx : 0;
-            sinfo.total_of_type = need_type ? total_type : 0;
-            sptr = &sinfo;
+        const Node* parent = style_parent(root);
+        const auto pit = parent ? styles.find(parent) : styles.end();
+        if (pit == styles.end()) {
+            // Nothing below display:none has a style; it is computed when that changes
+            bool hidden = false;
+            for (const Node* p = parent; p && !hidden; p = style_parent(p))
+                if (auto it = styles.find(p); it != styles.end()) hidden = it->second.display == Display::None;
+            if (!hidden) return false;
+            clear_dirty_subtree_flags(root);
+            continue;
         }
-    }
+        if (pit->second.display == Display::None) {
+            clear_dirty_subtree_flags(root);
+            continue;
+        }
 
-    walker.run(subtree_root, parent_st, root_font, {&all, &compiled->ranks, &compiled->rule_index, nullptr},
-               anc_bloom, sptr);
-    return false;
+        uint64_t anc_bloom = 0;
+        const Node* const host = enclosing_shadow_host(root);
+        for (const Node* p = style_parent(root); p; p = style_parent(p)) {
+            anc_bloom |= node_bloom_bits(p);
+            if (p == host) break;
+        }
+        walker.counters = {};
+        TreeRules rules{&all, &compiled->ranks, &compiled->rule_index, nullptr};
+        if (host) {
+            std::vector<const Stylesheet*> scoped{&default_ua_stylesheet()};
+            collect_shadow_styles(host, walker.shadow_cache, env, scoped, walker.deps);
+            if (scoped.size() > 1) walker.host_sheets[host] = {scoped.begin() + 1, scoped.end()};
+            const ShadowCompiled& sc = get_or_build_shadow_compiled(scoped, walker.shadow_rule_cache);
+            rules = {&sc.key_sheets, &sc.ranks, &sc.index, host};
+        }
+        walker.run(root, &pit->second, root_font, rules, anc_bloom, nullptr);
+        if (walker.counters_touched) return false;
+    }
+    return true;
 }
 
 } // namespace
@@ -5505,7 +5491,9 @@ void compute_styles_subtree(const Document& doc, const Node* subtree_root,
                             const std::vector<Stylesheet>& author_sheets,
                             const MediaEnv& env, StyleMap& styles,
                             StyleRuleCache* cache) {
-    compute_styles_subtree_impl(doc, subtree_root, author_sheets, env, styles, cache);
+    if (!doc.root) return;
+    if (!subtree_root || !restyle_subtrees(doc, {const_cast<Node*>(subtree_root)}, author_sheets, env, styles, cache))
+        styles = compute_styles(doc, author_sheets, env, cache);
 }
 
 void update_styles(Document& doc, const std::vector<Stylesheet>& author_sheets,
@@ -5513,37 +5501,17 @@ void update_styles(Document& doc, const std::vector<Stylesheet>& author_sheets,
                    std::vector<Node*>* out_dirty_roots) {
     if (out_dirty_roots) out_dirty_roots->clear();
     if (!doc.root) return;
-    if (doc.dirty_style || styles.empty()) {
+    if (!doc.needs_style_recompute() && !styles.empty()) return;
+    std::vector<Node*> roots;
+    if (!doc.dirty_style) roots = collect_restyle_roots(doc.root.get());
+    if (doc.dirty_style || !restyle_subtrees(doc, roots, author_sheets, env, styles, cache)) {
         styles = compute_styles(doc, author_sheets, env, cache);
-        if (doc.has_subtree_dirty_style) clear_dirty_subtree_flags(doc.root.get());
-        doc.dirty_style = false;
-        doc.has_subtree_dirty_style = false;
-        if (out_dirty_roots) out_dirty_roots->push_back(doc.root.get());
-        return;
+        clear_dirty_subtree_flags(doc.root.get());
+        roots.assign(1, doc.root.get());
     }
-    if (!doc.has_subtree_dirty_style) return;
-
-    std::vector<Node*> dirty_roots;
-    collect_dirty_subtrees(doc.root.get(), dirty_roots);
-    std::vector<const Stylesheet*> all;
-    std::shared_ptr<const CompiledRuleSet> compiled;
-    if (!dirty_roots.empty()) {
-        build_light_doc_sheets(doc, author_sheets, all);
-        compiled = get_or_build_compiled(all, cache);
-    }
-    for (Node* r : dirty_roots) {
-        if (compute_styles_subtree_impl(doc, r, author_sheets, env, styles, cache, &all, &compiled)) {
-            clear_dirty_subtree_flags(doc.root.get());
-            doc.has_subtree_dirty_style = false;
-            if (out_dirty_roots) {
-                out_dirty_roots->clear();
-                out_dirty_roots->push_back(doc.root.get());
-            }
-            return;
-        }
-    }
+    doc.dirty_style = false;
     doc.has_subtree_dirty_style = false;
-    if (out_dirty_roots) *out_dirty_roots = std::move(dirty_roots);
+    if (out_dirty_roots) *out_dirty_roots = std::move(roots);
 }
 
 const CustomPropMap::Entry* CustomPropMap::find_local(std::string_view key) const noexcept {

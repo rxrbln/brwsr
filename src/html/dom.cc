@@ -4,6 +4,7 @@
 
 #include "html/dom.h"
 #include "core/str.h"
+#include "css/invalidation.h"
 
 #include <unordered_map>
 
@@ -20,6 +21,11 @@ bool is_all_lower_ascii(std::string_view s) {
 
 bool is_stylesheet_node(const Node* n) {
     return n && n->is_element() && (n->tag == "style" || n->tag == "link");
+}
+
+// Null while changes of this node need no marking of their own.
+SelectorDeps* style_deps(const Node* n) {
+    return n->connected && n->owner_doc && !n->owner_doc->dirty_style ? n->owner_doc->selector_deps.get() : nullptr;
 }
 
 bool is_resource_node(const Node* n) {
@@ -235,19 +241,16 @@ void Node::set_attr(std::string_view name, std::string_view value) {
     }
     for (auto& kv : attrs) {
         if (kv.first == key) {
-            if (is_id) {
-                if (kv.second == value) return;
-                std::string old_id = std::move(kv.second);
-                kv.second.assign(value.data(), value.size());
-                if (owner_doc) owner_doc->_on_id_changed(this, old_id, kv.second);
-            } else {
-                kv.second.assign(value.data(), value.size());
-            }
+            if (kv.second == value) return;
+            const std::string old = std::exchange(kv.second, std::string(value));
+            if (is_id && owner_doc) owner_doc->_on_id_changed(this, old, kv.second);
+            if (auto* deps = style_deps(this)) deps->attr_changed(*this, key, &old, &kv.second);
             return;
         }
     }
     attrs.emplace_back(std::string(key), std::string(value));
     if (is_id && owner_doc) owner_doc->_on_id_changed(this, {}, attrs.back().second);
+    if (auto* deps = style_deps(this)) deps->attr_changed(*this, key, nullptr, &attrs.back().second);
 }
 
 void Node::remove_attr(std::string_view name) {
@@ -259,10 +262,10 @@ void Node::remove_attr(std::string_view name) {
     }
     for (auto it = attrs.begin(); it != attrs.end(); ++it) {
         if (ascii_ieq(it->first, name)) {
-            std::string old_id;
-            if (is_id) old_id = std::move(it->second);
+            const auto [key, old] = std::move(*it);
             attrs.erase(it);
-            if (is_id && owner_doc && !old_id.empty()) owner_doc->_on_id_changed(this, old_id, {});
+            if (is_id && owner_doc && !old.empty()) owner_doc->_on_id_changed(this, old, {});
+            if (auto* deps = style_deps(this)) deps->attr_changed(*this, key, &old, nullptr);
             return;
         }
     }
@@ -333,6 +336,7 @@ void Node::set_connected_recursive(bool val) {
                 if (is_stylesheet_node(n)) n->owner_doc->stylesheets_dirty = true;
                 if (is_resource_node(n)) n->owner_doc->resources_dirty = true;
             }
+            if (n->owner_doc && n->owner_doc->selector_deps) n->owner_doc->selector_deps->connection_changed(*n);
             if (n->shadow_root) work.push_back(n->shadow_root.get());
             for (const auto& ch : n->children) work.push_back(ch.get());
         }
@@ -582,6 +586,7 @@ std::string Node::get_control_value() const {
 
 void Node::set_control_value(std::string_view v) {
     if (!is_element()) return;
+    if (auto* deps = style_deps(this)) deps->state_changed(*this, StyleState::Value);
     if (tag == "select") {
         std::vector<Node*> opts;
         collect_select_options(this, opts);
@@ -608,14 +613,21 @@ bool Node::is_checked() const {
 }
 
 void Node::set_checked(bool c) {
+    const bool was = is_checked();
     if (!_form_state) _form_state = std::make_unique<FormControlState>();
     _form_state->checked = c;
     _form_state->checked_dirty = true;
+    if (was == c) return;
+    if (auto* deps = style_deps(this)) deps->state_changed(*this, StyleState::Checked);
 }
 
 void Node::reset_control() {
     _form_state.reset();
     caret_pos = 0;
+    if (auto* deps = style_deps(this)) {
+        deps->state_changed(*this, StyleState::Checked);
+        deps->state_changed(*this, StyleState::Value);
+    }
 }
 
 Document::Document() : _table(std::make_shared<NodeTable>()) {
@@ -746,59 +758,78 @@ Sandbox sandbox_of(const Node& frame) { return {frame.has_attr("sandbox"), std::
 
 bool sandbox_allows(const Node& frame, std::string_view token) { return sandbox_of(frame).allows(token); }
 
-void mark_dom_mutated(Document* doc, Node* target, bool affects_style, bool affects_layout) {
-    if (!doc) return;
-    if (target) {
-        if (!target->connected) return; // No-op for detached subtrees & <template> content
-        if (target->owner_doc && target->owner_doc != doc) {
-            mark_dom_mutated(target->owner_doc, target, affects_style, affects_layout);
-            doc->dirty_paint = true;
-            return;
-        }
-        if (target->is_element()) {
-            const std::string& t = target->tag;
-            if (t == "style" || t == "link") {
-                doc->stylesheets_dirty = true;
-                doc->dirty_style = true;
-                doc->dirty_layout = true;
-                doc->dirty_paint = true;
-                return;
-            }
-            if (t == "img" || t == "picture" || t == "source" || t == "video" ||
-                t == "audio" || t == "iframe" || t == "script") {
-                doc->resources_dirty = true;
-            }
-        } else if (target->parent && target->parent->is_element() &&
-                   (target->parent->tag == "style" || target->parent->tag == "link")) {
-            doc->stylesheets_dirty = true;
-            doc->dirty_style = true;
-            doc->dirty_layout = true;
-            doc->dirty_paint = true;
-            return;
-        }
-        if (doc->stylesheets_dirty) {
-            doc->dirty_style = true;
-            doc->dirty_layout = true;
-            doc->dirty_paint = true;
-            return;
-        }
-        if (affects_style) {
-            Node* scope = target;
-            if (!scope->is_element() && !scope->is_document()) scope = scope->parent;
-            if (scope && scope->shadow_host) scope = scope->shadow_host;
-            doc->mark_style_dirty(scope, affects_layout);
-        } else {
-            if (affects_layout) doc->dirty_layout = true;
-            doc->dirty_paint = true;
-        }
+namespace {
+
+// `children`: child nodes or text of the target changed, not just its attributes.
+void mark_mutated(Document* doc, Node* target, bool affects_style, bool affects_layout, bool children) {
+    if (!target->connected) return; // No-op for detached subtrees & <template> content
+    if (target->owner_doc && target->owner_doc != doc) {
+        mark_mutated(target->owner_doc, target, affects_style, affects_layout, children);
+        doc->dirty_paint = true;
         return;
     }
+    if (is_stylesheet_node(target->is_element() ? target : target->parent)) {
+        doc->mark_stylesheets_dirty();
+        return;
+    }
+    if (is_resource_node(target) || (target->is_element() && target->tag == "script")) doc->resources_dirty = true;
+    if (doc->stylesheets_dirty) {
+        doc->mark_style_dirty();
+        return;
+    }
+    if (affects_style) {
+        Node* scope = target;
+        if (!scope->is_element() && !scope->is_document()) scope = scope->parent;
+        if (scope && children)
+            if (auto* deps = style_deps(scope)) deps->structure_changed(*scope);
+        if (scope && scope->shadow_host) scope = scope->shadow_host;
+        doc->mark_style_dirty(scope, affects_layout);
+    } else {
+        if (affects_layout) doc->dirty_layout = true;
+        doc->dirty_paint = true;
+    }
+}
+
+// Attributes that layout, painting and presentational hints never read
+bool only_selectors_read(const Node* n, std::string_view name) {
+    if (ascii_istarts_with(name, "data-")) {
+        if (ascii_ieq(name, "data-src") || ascii_ieq(name, "data-srcset") || ascii_ieq(name, "data-resolved-src")) return false;
+    } else if (!ascii_istarts_with(name, "aria-") && !ascii_ieq(name, "class") && !ascii_ieq(name, "id") &&
+               !ascii_ieq(name, "role") && !ascii_ieq(name, "tabindex") && !ascii_ieq(name, "content")) {
+        return false;
+    }
+    for (; n; n = n->parent)
+        if (n->tag == "svg") return false; // drawn from the DOM, with references by id
+    return true;
+}
+
+} // namespace
+
+void mark_dom_mutated(Document* doc, Node* target, bool affects_style, bool affects_layout) {
+    if (!doc) return;
+    if (target) return mark_mutated(doc, target, affects_style, affects_layout, true);
     if (affects_style) {
         doc->dirty_style = true;
         doc->has_subtree_dirty_style = false;
     }
     if (affects_layout) doc->dirty_layout = true;
     doc->dirty_paint = true;
+}
+
+void mark_attr_mutated(Document* doc, Node* target, std::string_view name, bool affects_layout) {
+    if (!doc || !target || !target->connected) return;
+    Document* own = target->owner_doc ? static_cast<Document*>(target->owner_doc) : doc;
+    if (own->selector_deps && !is_stylesheet_node(target) && only_selectors_read(target, name)) {
+        if (own != doc && own->needs_style_recompute()) doc->dirty_paint = true;
+        return;
+    }
+    mark_mutated(doc, target, true, affects_layout, false);
+    // Assignment to another slot changes what nodes elsewhere inherit
+    if (ascii_ieq(name, "slot") && target->parent && target->parent->shadow_root) own->mark_style_dirty(target->parent);
+    if (target->tag == "slot" && ascii_ieq(name, "name")) {
+        for (Node* p = target->parent; p; p = p->parent)
+            if (p->shadow_host) { own->mark_style_dirty(p->shadow_host); break; }
+    }
 }
 
 void Document::_invalidate_id_map() const {
