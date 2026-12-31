@@ -386,6 +386,8 @@ private:
     size_t run_iframe_scripts(uint32_t iframe_nid, int64_t deadline_ms, bool allow_remote);
     void flush_iframe_layout_if_dirty(Node* target_node);
     void collect_visible_images();
+    void trim_images();
+    void finish_initial_load();
     bool fire_image_events();
     bool drain_async_fetches();
     void run_scripts(Node* node);
@@ -755,6 +757,7 @@ private:
     std::unordered_map<uint64_t, PendingMediaFetch> _pending_async_media;
     std::unordered_map<uint64_t, std::pair<std::string, std::string>> _pending_async_downloads;
     bool                            _initial_load_done = false;
+    bool                            _images_left_out = false; // by the time limit of the load
     int64_t                         _load_start_ms = 0;
     int64_t                         _last_load_ms = 0;
     int64_t                         _iframe_load_ms = 0;

@@ -573,6 +573,30 @@ void Browser::sheet_cache_clear() {
     _sheet_cache_lru.clear();
 }
 
+// Lets the pixels of an image go when there are too many; at once if they are that already
+static void keep_file(Image& img, std::shared_ptr<const std::vector<uint8_t>> file) {
+    img.set_encoded(std::move(file));
+    if (Image::droppable_bytes.load(std::memory_order_relaxed) > active_memory_profile().image_cache_bytes) img.drop_pixels();
+}
+
+// Drops the pixels of the images that were not painted for the longest time, so that a page may have any number.
+void Browser::trim_images() {
+    const uint32_t now = Image::paint_clock.fetch_add(1u, std::memory_order_relaxed);
+    const size_t budget = active_memory_profile().image_cache_bytes;
+    if (Image::droppable_bytes.load(std::memory_order_relaxed) <= budget) return;
+    std::vector<std::pair<uint32_t, Image*>> old;
+    for (const auto& [url, img] : _images) {
+        if (!img) continue;
+        const uint32_t age = now - img->last_paint.load(std::memory_order_relaxed);
+        if (age > 2u) old.emplace_back(age, img.get());
+    }
+    std::sort(old.begin(), old.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+    for (const auto& [age, img] : old) {
+        if (Image::droppable_bytes.load(std::memory_order_relaxed) <= budget - budget / 4u) break;
+        img->drop_pixels();
+    }
+}
+
 std::shared_ptr<Image> Browser::cross_nav_img_get(const std::string& abs_url) {
     auto it = _cross_nav_images.find(abs_url);
     if (it == _cross_nav_images.end()) return nullptr;
@@ -581,9 +605,9 @@ std::shared_ptr<Image> Browser::cross_nav_img_get(const std::string& abs_url) {
 }
 
 void Browser::cross_nav_img_put(const std::string& abs_url, const std::shared_ptr<Image>& img) {
-    if (!img || !img->valid()) return;
+    if (!img || !img->has_content()) return;
     if (!ascii_istarts_with(abs_url, "http://") && !ascii_istarts_with(abs_url, "https://")) return;
-    size_t approx = img->rgba.size();
+    size_t approx = static_cast<size_t>(img->width) * static_cast<size_t>(img->height) * 4u;
     for (const auto& f : img->frames) approx += f.rgba.size();
     if (approx < 64u) approx = 64u;
     const size_t budget = active_memory_profile().image_cache_bytes;
@@ -599,7 +623,7 @@ void Browser::cross_nav_img_put(const std::string& abs_url, const std::shared_pt
         _cross_nav_img_lru.splice(_cross_nav_img_lru.begin(), _cross_nav_img_lru, it->second.lru_it);
     } else {
         while ((!_cross_nav_img_lru.empty()) &&
-               (_cross_nav_img_bytes + approx > budget || _cross_nav_images.size() >= 256u)) {
+               _cross_nav_img_bytes + approx > budget) {
             const std::string& evict = _cross_nav_img_lru.back();
             auto eit = _cross_nav_images.find(evict);
             if (eit != _cross_nav_images.end()) {
@@ -2219,7 +2243,7 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
         if (trimmed.empty()) return false;
         std::string key(trimmed);
         auto it = _images.find(key);
-        if (it != _images.end() && it->second && it->second->valid()) {
+        if (it != _images.end() && it->second && it->second->has_content()) {
             if (img_node) img_node->media_image = it->second;
             out_w = it->second->width;
             out_h = it->second->height;
@@ -2245,7 +2269,7 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
         if (_csp.active() && !_csp.allows("img-src", u.str(), _current_url.origin())) return false;
         std::string ukey = u.str();
         auto it2 = _images.find(ukey);
-        if (it2 != _images.end() && it2->second && it2->second->valid()) {
+        if (it2 != _images.end() && it2->second && it2->second->has_content()) {
             if (ukey != key) _images[key] = it2->second;
             if (img_node) img_node->media_image = it2->second;
             out_w = it2->second->width;
@@ -2265,7 +2289,6 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
         const bool is_local = (u.scheme == "data" || u.scheme == "file");
         if (!is_local) {
             if (_failed_image_urls.count(ukey)) return false;
-            if (_images.size() >= 512) return false;
             if (!_initial_load_done && initial_load_elapsed_ms() >= kInitialLoadTotalBudgetMs) return false;
         }
         HttpRequest img_req = page_request(u, RequestDestination::Image);
@@ -2291,6 +2314,7 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
             if (!is_local) _failed_image_urls.insert(ukey);
             return false;
         }
+        keep_file(*img, {res, &res->body});
         out_w = img->width;
         out_h = img->height;
         if (img_node) img_node->media_image = img;
@@ -2382,7 +2406,7 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
             update();
         }
         _pending_interactive_iframes = true;
-        _initial_load_done = true;
+        finish_initial_load();
         _last_load_ms = mono_ms() - _load_start_ms;
         sync_active_tab_meta();
         record_history(_current_url, _doc ? _doc->title : "");
@@ -2471,7 +2495,7 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
         _pending_nav.push_history = false;
         if (try_flush_initial_nav()) return true;
     }
-    _initial_load_done = true;
+    finish_initial_load();
     _last_load_ms = mono_ms() - _load_start_ms;
     sync_active_tab_meta();
     record_history(_current_url, _doc ? _doc->title : "");
@@ -3472,7 +3496,6 @@ void Browser::collect_visible_images() {
 
     std::vector<std::pair<std::string, HttpRequest>> img_reqs;
     std::unordered_set<std::string> seen_keys;
-    const size_t total_budget = 256;
     const bool allow_remote_imgs = _initial_load_done || (initial_load_elapsed_ms() < kInitialLoadTotalBudgetMs);
     const float z = std::max(0.1f, _zoom);
     const float vis_h = std::max(1.0f, (static_cast<float>(_h) - chrome_height()) / z);
@@ -3482,7 +3505,7 @@ void Browser::collect_visible_images() {
     bool any_deferred_lazy = false;
     _last_lazy_check_scroll_y = _scroll_y;
 
-    auto queue_img = [&](const std::string& raw, bool eager, const Node* img = nullptr, bool mask = false) {
+    auto queue_img = [&](const std::string& raw, const Node* img = nullptr, bool mask = false) {
         if (raw.empty() || _images.find(raw) != _images.end()) return;
         Url iu = Url::resolve(base_url(), raw);
         if (_csp.upgrade_insecure_requests() && iu.valid && iu.scheme == "http") {
@@ -3495,8 +3518,11 @@ void Browser::collect_visible_images() {
             log_console(std::string("[security] Blocked image by CSP img-src: ") + ukey);
             return;
         }
-        if (!allow_remote_imgs && (iu.scheme == "http" || iu.scheme == "https")) return;
-        if (auto it = _images.find(ukey); it != _images.end() && it->second && it->second->valid()) {
+        if (!allow_remote_imgs && (iu.scheme == "http" || iu.scheme == "https")) {
+            _images_left_out = true;
+            return;
+        }
+        if (auto it = _images.find(ukey); it != _images.end() && it->second && it->second->has_content()) {
             _images[raw] = it->second;
             return;
         }
@@ -3509,16 +3535,14 @@ void Browser::collect_visible_images() {
         }
         if (_attempted_image_keys.find(raw) != _attempted_image_keys.end()) return;
         if (!seen_keys.insert(raw).second) return;
-        if (_images.size() + _pending_async_images.size() + img_reqs.size() >= total_budget) return;
-        if (!ascii_istarts_with(raw, "data:") && img_reqs.size() >= (eager ? 128u : 96u)) return;
         HttpRequest req = page_request(iu, RequestDestination::Image);
         if (img) apply_crossorigin(req.policy, img->has_attr("crossorigin"), img->attr("crossorigin"));
         else if (mask) apply_crossorigin(req.policy, true, "");
         img_reqs.emplace_back(raw, std::move(req));
     };
     auto queue_fills = [&](const ComputedStyle& st) {
-        if (st.bg) for (const FillImage& i : st.bg->images) if (!i.url.empty()) queue_img(i.url, true);
-        if (st.mask) for (const FillImage& i : st.mask->images) if (!i.url.empty()) queue_img(i.url, true, nullptr, true);
+        if (st.bg) for (const FillImage& i : st.bg->images) if (!i.url.empty()) queue_img(i.url);
+        if (st.mask) for (const FillImage& i : st.mask->images) if (!i.url.empty()) queue_img(i.url, nullptr, true);
     };
 
     walk_nodes(_doc->root.get(), true, [&](Node* node) {
@@ -3548,17 +3572,17 @@ void Browser::collect_visible_images() {
                             if (by1 < lazy_min_y || by0 > lazy_max_y) {
                                 any_deferred_lazy = true;
                             } else {
-                                queue_img(pick.url, false, node);
+                                queue_img(pick.url, node);
                             }
                         } else {
-                            queue_img(pick.url, false, node);
+                            queue_img(pick.url, node);
                         }
                     } else {
-                        queue_img(pick.url, !lazy, node);
+                        queue_img(pick.url, node);
                     }
                 }
             } else if (node->tag == "video" && node->has_attr("poster")) {
-                queue_img(std::string(node->attr("poster")), true);
+                queue_img(std::string(node->attr("poster")));
             }
         }
         return true;
@@ -3572,7 +3596,7 @@ void Browser::collect_visible_images() {
         const std::string url = select_source(node).url;
         if (_images.count(url) || _attempted_image_keys.count(url) || seen_keys.count(url)) return true;
         if (ascii_ieq(node->attr("loading"), "lazy") && !_headless) return true;
-        queue_img(url, false, node);
+        queue_img(url, node);
         return true;
     }, false);
     _image_events_due = true;
@@ -3604,16 +3628,26 @@ void Browser::collect_visible_images() {
             for (const auto& kv : sync_reqs) reqs.push_back(kv.second);
             auto img_res = fetch_resources(reqs, 8);
             std::vector<std::shared_ptr<Image>> decoded(sync_reqs.size());
+            std::vector<uint8_t> late(sync_reqs.size());
             global_thread_pool().parallel_for(sync_reqs.size(), [&](size_t i) {
-                if (!_initial_load_done && initial_load_elapsed_ms() >= kInitialLoadTotalBudgetMs + 2000) return;
+                if (!_initial_load_done && initial_load_elapsed_ms() >= kInitialLoadTotalBudgetMs + 2000) {
+                    late[i] = 1;
+                    return;
+                }
                 auto it = img_res.find(sync_reqs[i].second.url.str());
                 if (it != img_res.end() && it->second && it->second->ok() && !it->second->body.empty()) {
                     auto img = std::make_shared<Image>();
-                    if (decode_image(it->second->body.data(), it->second->body.size(), *img))
+                    if (decode_image(it->second->body.data(), it->second->body.size(), *img)) {
+                        keep_file(*img, {it->second, &it->second->body});
                         decoded[i] = std::move(img);
+                    }
                 }
             }, 8);
             for (size_t i = 0; i < sync_reqs.size(); ++i) {
+                if (late[i]) {
+                    _attempted_image_keys.erase(sync_reqs[i].first);
+                    _images_left_out = true;
+                }
                 if (decoded[i]) {
                     _doc->dirty_layout = true;
                     if (decoded[i]->is_animated()) _has_animated_images = true;
@@ -3629,7 +3663,7 @@ void Browser::collect_visible_images() {
             auto try_attach = [&](std::string_view k) -> bool {
                 if (k.empty()) return false;
                 auto it = _images.find(std::string(k));
-                if (it != _images.end() && it->second && it->second->valid()) {
+                if (it != _images.end() && it->second && it->second->has_content()) {
                     node->media_image = it->second;
                     return true;
                 }
@@ -3820,11 +3854,13 @@ bool Browser::drain_async_fetches() {
 
     if (!jobs.empty()) {
         global_thread_pool().parallel_for(jobs.size(), [&](size_t i) {
-            const uint8_t* ptr = jobs[i].resp ? jobs[i].resp->body.data() : jobs[i].bytes.data();
-            const size_t sz = jobs[i].resp ? jobs[i].resp->body.size() : jobs[i].bytes.size();
+            const std::shared_ptr<const std::vector<uint8_t>> file =
+                jobs[i].resp ? std::shared_ptr<const std::vector<uint8_t>>(jobs[i].resp, &jobs[i].resp->body)
+                             : std::make_shared<const std::vector<uint8_t>>(std::move(jobs[i].bytes));
             auto img = std::make_shared<Image>();
-            if (decode_image(ptr, sz, *img) && img->valid())
-                jobs[i].decoded = std::move(img);
+            if (!decode_image(file->data(), file->size(), *img) || !img->valid()) return;
+            keep_file(*img, file);
+            jobs[i].decoded = std::move(img);
         }, 8);
     }
 
@@ -3916,7 +3952,7 @@ bool Browser::drain_async_fetches() {
                         auto try_attach = [&](std::string_view k) -> bool {
                             if (k.empty()) return false;
                             auto it = _images.find(std::string(k));
-                            if (it != _images.end() && it->second && it->second->valid()) {
+                            if (it != _images.end() && it->second && it->second->has_content()) {
                                 node->media_image = it->second;
                                 return true;
                             }
@@ -3947,19 +3983,19 @@ bool Browser::drain_async_fetches() {
                     box->attach_fill_images(_images);
                     if (box->node && box->node->is_element()) {
                         if (box->node->tag == "img") {
-                            if (box->node->media_image && box->node->media_image->valid()) {
+                            if (box->node->media_image && box->node->media_image->has_content()) {
                                 box->image = box->node->media_image;
                             } else if (box->node->parent && box->node->parent->is_element() &&
                                        box->node->parent->tag == "a-img") {
                                 auto ait = _images.find(std::string(box->node->parent->attr("src")));
-                                if (ait != _images.end() && ait->second && ait->second->valid()) {
+                                if (ait != _images.end() && ait->second && ait->second->has_content()) {
                                     box->image = ait->second;
                                 }
                             }
                         } else if (box->node->tag == "video" && !box->node->media_image &&
                                    box->node->has_attr("poster")) {
                             auto pit = _images.find(std::string(box->node->attr("poster")));
-                            if (pit != _images.end() && pit->second && pit->second->valid()) {
+                            if (pit != _images.end() && pit->second && pit->second->has_content()) {
                                 box->image = pit->second;
                             }
                         }
@@ -5306,8 +5342,15 @@ bool Browser::tick_css_transitions(float dt_sec) {
     return any_changed;
 }
 
+// From now on there is no time limit, so what it left out is fetched.
+void Browser::finish_initial_load() {
+    _initial_load_done = true;
+    if (std::exchange(_images_left_out, false) && _doc) _doc->resources_dirty = true;
+}
+
 void Browser::update() {
     update_page(/*load_page_iframes=*/true);
+    trim_images();
     if (fire_image_events() && _doc && (_doc->needs_style_recompute() || _doc->dirty_layout || _doc->dirty_paint || _doc->resources_dirty))
         update_page(/*load_page_iframes=*/true);
 }
@@ -5328,7 +5371,7 @@ bool Browser::fire_image_events() {
         if (url.empty() || node->img_announced == hash) return true;
         const std::string key(url);
         const auto it = _images.find(key);
-        const bool loaded = it != _images.end() && it->second && it->second->valid();
+        const bool loaded = it != _images.end() && it->second && it->second->has_content();
         if (!loaded && (pending.count(url) || !_attempted_image_keys.count(key))) return true;
         node->img_announced = hash;
         events.push_back({node, key, loaded ? it->second : nullptr});

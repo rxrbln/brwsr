@@ -868,7 +868,7 @@ struct LayoutCtx {
         auto try_key = [&](std::string_view key) -> std::shared_ptr<Image> {
             if (key.empty()) return nullptr;
             auto it = images.find(std::string(key));
-            if (it != images.end() && it->second && it->second->valid()) return it->second;
+            if (it != images.end() && it->second && it->second->has_content()) return it->second;
             return nullptr;
         };
         // Prefer parent <a-img src="..."> over gray SVG data-URI placeholders
@@ -879,11 +879,11 @@ struct LayoutCtx {
             }
         }
         if (node->tag == "canvas" || node->tag == "iframe") {
-            if (node->media_image && node->media_image->valid()) return node->media_image;
+            if (node->media_image && node->media_image->has_content()) return node->media_image;
             return nullptr;
         }
         if (node->tag == "video") {
-            if (node->media_image && node->media_image->valid()) return node->media_image;
+            if (node->media_image && node->media_image->has_content()) return node->media_image;
             if (auto p = try_key(node->attr("poster"))) return p;
             return nullptr;
         }
@@ -6325,7 +6325,7 @@ void LayoutBox::attach_fill_images(const ImageCache& images) {
         to.resize(fill->images.size());
         for (size_t i = 0; i < to.size(); ++i) {
             const auto it = images.find(fill->images[i].url);
-            if (it != images.end() && it->second && it->second->valid()) to[i] = it->second;
+            if (it != images.end() && it->second && it->second->has_content()) to[i] = it->second;
         }
     };
     attach(style.bg, bg_images);

@@ -349,7 +349,7 @@ struct Canvas2D::PaintSource {
 #ifndef BRWSR_KRNL
                 std::lock_guard<std::mutex> slk(sh.image->pixels_mu);
 #endif
-                if (!sh.image->valid_unlocked()) return;
+                if (!sh.image->restore_unlocked()) return;
                 snap.width = sh.image->width;
                 snap.height = sh.image->height;
                 snap.rgba = sh.image->active_rgba();
@@ -953,7 +953,7 @@ void Canvas2D::draw_image(const Image& src, float sx, float sy, float sw, float 
 #ifndef BRWSR_KRNL
         std::lock_guard<std::mutex> slk(src.pixels_mu);
 #endif
-        if (!src.valid_unlocked()) return;
+        if (!src.restore_unlocked()) return;
         src_snap.width = src.width;
         src_snap.height = src.height;
         src_snap.rgba = src.active_rgba();

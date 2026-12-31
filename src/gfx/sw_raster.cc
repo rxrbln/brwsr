@@ -788,7 +788,8 @@ void draw_image(Surface& sf, const DrawCmd& cmd, Rect dst, CornerRadii radii) {
 #ifndef BRWSR_KRNL
     std::lock_guard<std::mutex> lk(img.pixels_mu);
 #endif
-    if (!img.valid_unlocked()) return;
+    img.stamp_paint();
+    if (!img.restore_unlocked()) return;
     const uint32_t op = clamp_u8(std::clamp(cmd.opacity, 0.0f, 1.0f) * 255.0f);
     if (op == 0) return;
     const ImagePlacement pl = place_image(cmd, sf.map(cmd.tile), dst);

@@ -1161,6 +1161,7 @@ struct GlRenderer::Impl {
             snap_cv = img.content_version.load(std::memory_order_acquire);
             snap_av = img.anim_version.load(std::memory_order_acquire);
             if (snap_w <= 0 || snap_h <= 0) return 0;
+            img.restore_unlocked();
             const std::vector<uint8_t>& px = img.active_rgba();
             const size_t need_bytes = static_cast<size_t>(snap_w) * static_cast<size_t>(snap_h) * 4u;
             if (px.size() < need_bytes) return 0;
@@ -1872,7 +1873,8 @@ struct GlRenderer::Impl {
 #ifndef BRWSR_KRNL
                     std::lock_guard<std::mutex> lk(cmd.image->pixels_mu);
 #endif
-                    if (!cmd.image->valid_unlocked()) break;
+                    cmd.image->stamp_paint();
+                    if (!cmd.image->has_content_unlocked()) break;
                     img_w = cmd.image->width;
                     img_h = cmd.image->height;
                 }

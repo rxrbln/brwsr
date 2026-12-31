@@ -82,6 +82,11 @@ struct Image {
     bool     published = false;      // a display list holds it: a canvas must continue on a copy (page thread only)
     std::atomic<bool> has_deferred_svg{false}; // true while deferred_svg awaits materialization
     std::shared_ptr<const DeferredSvgSpec> deferred_svg; // guarded by pixels_mu when has_deferred_svg is set
+    std::shared_ptr<const std::vector<uint8_t>> encoded; // the file, from which dropped pixels come back
+    size_t counted_bytes = 0;                  // part of droppable_bytes
+    mutable std::atomic<uint32_t> last_paint{0}; // paint_clock of that time
+    static inline std::atomic<uint32_t> paint_clock{1};
+    static inline std::atomic<size_t> droppable_bytes{0}; // pixels of all images that have `encoded`
     std::shared_ptr<const SvgDocument> svg_doc; // set for SVG files, which svg_at_size() can draw at any size
 #ifndef BRWSR_KRNL
     mutable std::mutex pixels_mu; // guards width/height/rgba/deferred_svg across engine & render threads
@@ -90,6 +95,7 @@ struct Image {
     Image() = default;
 
     ~Image() {
+        droppable_bytes.fetch_sub(counted_bytes, std::memory_order_relaxed);
         if (image_id != 0) {
             retire_image_id(image_id);
             image_id = 0;
@@ -100,11 +106,13 @@ struct Image {
         }
     }
 
+    // A copy has pixels of its own and keeps them
     Image(const Image& o)
         : image_id(next_unique_image_id()) {
 #ifndef BRWSR_KRNL
         std::lock_guard<std::mutex> lk(o.pixels_mu);
 #endif
+        o.restore_unlocked();
         width = o.width;
         height = o.height;
         rgba = o.rgba;
@@ -136,6 +144,8 @@ struct Image {
             retire_gl_texture(gl_tex_id);
             gl_tex_id = 0;
         }
+        o.restore_unlocked();
+        forget_encoded();
         width = o.width;
         height = o.height;
         rgba = o.rgba;
@@ -179,6 +189,7 @@ struct Image {
           has_deferred_svg(o.has_deferred_svg.load(std::memory_order_relaxed)),
           deferred_svg(std::move(o.deferred_svg)),
           svg_doc(std::move(o.svg_doc)) {
+        take_encoded(o);
         o.image_id = 0;
         o.gl_tex_id = 0;
         o.external_gl_tex_id = 0;
@@ -199,6 +210,8 @@ struct Image {
             retire_gl_texture(gl_tex_id);
             gl_tex_id = 0;
         }
+        forget_encoded();
+        take_encoded(o);
         width = o.width;
         height = o.height;
         rgba = std::move(o.rgba);
@@ -237,17 +250,55 @@ struct Image {
         if (width <= 0 || height <= 0) return false;
         return active_rgba().size() == static_cast<size_t>(width) * static_cast<size_t>(height) * 4u;
     }
+    // Whether there are pixels to read; decodes them again if they were dropped.
     bool valid() const {
 #ifndef BRWSR_KRNL
         std::lock_guard<std::mutex> lk(pixels_mu);
 #endif
-        return valid_unlocked();
+        return restore_unlocked();
     }
+    bool dropped_unlocked() const { return encoded && rgba.empty() && width > 0 && height > 0; }
+    // With pixels_mu held: valid_unlocked() after decoding dropped pixels again.
+    bool restore_unlocked() const;
+    void stamp_paint() const { last_paint.store(paint_clock.load(std::memory_order_relaxed), std::memory_order_relaxed); }
+
+    // Keeps the file, so that the pixels may be dropped. Not for animations.
+    void set_encoded(std::shared_ptr<const std::vector<uint8_t>> file) {
+        if (!file || frames.size() > 1u || file->size() >= rgba.size()) return;
+        forget_encoded();
+        encoded = std::move(file);
+        count_pixels();
+    }
+    void drop_pixels() {
+#ifndef BRWSR_KRNL
+        std::lock_guard<std::mutex> lk(pixels_mu);
+#endif
+        if (!encoded) return;
+        std::vector<uint8_t>().swap(rgba);
+        count_pixels();
+    }
+    void count_pixels() {
+        droppable_bytes.fetch_add(rgba.size() - counted_bytes, std::memory_order_relaxed);
+        counted_bytes = rgba.size();
+    }
+    void forget_encoded() {
+        encoded.reset();
+        droppable_bytes.fetch_sub(counted_bytes, std::memory_order_relaxed);
+        counted_bytes = 0;
+    }
+    void take_encoded(Image& o) {
+        encoded = std::move(o.encoded);
+        counted_bytes = std::exchange(o.counted_bytes, 0);
+    }
+    bool has_content_unlocked() const {
+        return (has_deferred_svg.load(std::memory_order_acquire) && width > 0 && height > 0) || dropped_unlocked() || valid_unlocked();
+    }
+    // The same without decoding
     bool has_content() const {
 #ifndef BRWSR_KRNL
         std::lock_guard<std::mutex> lk(pixels_mu);
 #endif
-        return (has_deferred_svg.load(std::memory_order_acquire) && width > 0 && height > 0) || valid_unlocked();
+        return has_content_unlocked();
     }
     bool is_animated() const { return frames.size() > 1u; }
     // Lock-free concurrent-safe pixel snapshot: static images incur zero atomic overhead;

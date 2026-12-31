@@ -716,6 +716,7 @@ void reset_anim_state(Image& out) {
     out.gl_mip_version = 0;
     out.has_deferred_svg.store(false, std::memory_order_relaxed);
     out.deferred_svg.reset();
+    out.forget_encoded();
 }
 
 size_t compute_anim_frame_cap(uint32_t w, uint32_t h) {
@@ -956,6 +957,16 @@ bool decode_image(const uint8_t* data, size_t len, Image& out) {
         return from_media_frame(std::move(frame), out);
     }
     return false;
+}
+
+bool Image::restore_unlocked() const {
+    if (!dropped_unlocked()) return valid_unlocked();
+    Image again;
+    if (!decode_image(encoded->data(), encoded->size(), again) || again.width != width || again.height != height) return false;
+    Image& self = const_cast<Image&>(*this);
+    self.rgba = std::move(again.rgba);
+    self.count_pixels();
+    return valid_unlocked();
 }
 
 bool write_png(const std::string& path, int w, int h, const uint8_t* rgba) {

@@ -3,6 +3,8 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "browser/browser.h"
+#include "common/image_png.h"
+#include "core/memory_profile.h"
 #include "css/css.h"
 #include "css/style.h"
 #include "gfx/blur.h"
@@ -2313,6 +2315,54 @@ void test_gradient_syntax() {
     }
 }
 
+// A page has any number of pictures; only their pixels are bounded, and come back when they are needed
+void test_many_images() {
+    const DeviceTier before = active_memory_profile().tier;
+    set_active_device_tier(DeviceTier::WatchULV);
+    const size_t budget = active_memory_profile().image_cache_bytes;
+    constexpr int kCount = 700, kLarge = 30, kSide = 512;
+    auto color_of = [](int i) { return std::array<int, 3>{i * 53 % 256, i * 97 % 256, i / 3}; };
+    std::string html = "<style>img{display:block;width:100px;height:20px}</style>";
+    for (int i = 0; i < kCount; ++i) {
+        const int side = i % (kCount / kLarge) == 0 ? kSide : 2;
+        std::vector<uint8_t> px(static_cast<size_t>(side) * side * 4u, 255), png;
+        for (size_t k = 0; k < px.size(); k += 4) for (size_t c = 0; c < 3; ++c) px[k + c] = static_cast<uint8_t>(color_of(i)[c]);
+        CHECK(usr::encode_png_rgba(side, side, px.data(), png));
+        html += "<img src='data:image/png;base64,";
+        for (size_t k = 0; k < png.size(); k += 3) {
+            const uint32_t v = static_cast<uint32_t>(png[k]) << 16 | (k + 1 < png.size() ? png[k + 1] : 0u) << 8 | (k + 2 < png.size() ? png[k + 2] : 0u);
+            for (size_t d = 0; d < 4; ++d) html += d <= png.size() - k ? "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"[v >> (18 - 6 * d) & 63] : '=';
+        }
+        html += "'>";
+    }
+    {
+        Page p(html, 200, 400);
+        std::string got;
+        CHECK(p.b.js_engine().eval("[...document.images].filter(i => i.complete && i.naturalWidth > 0).length", &got) && got == std::to_string(kCount));
+        CHECK(Image::droppable_bytes.load() <= budget + size_t{kSide} * kSide * 4u);
+        for (const int first : {kCount - 20, 0, kCount / 2, 0}) {
+            p.b.set_scroll_y(static_cast<float>(first * 20));
+            for (int i = 0; i < 3; ++i) { p.b.tick_frame(false, 0.016f); p.b.update(); }
+            p.b.render_software();
+            for (int i = 0; i < 20; ++i) {
+                const auto c = color_of(first + i);
+                CHECK(p.is(50, i * 20 + 10, c[0], c[1], c[2]));
+            }
+        }
+        // Scripts read the pixels of pictures that are not in view
+        CHECK(p.b.js_engine().eval("(() => { const c = document.createElement('canvas').getContext('2d'); return [0, 23, 322, 690].map(i => {"
+                                   "c.drawImage(document.images[i], 0, 0, 10, 10); return [...c.getImageData(5, 5, 1, 1).data].slice(0, 3); }).join(' ') })()", &got));
+        std::string want;
+        for (const int i : {0, 23, 322, 690}) {
+            const auto c = color_of(i);
+            want += (i ? " " : "") + std::to_string(c[0]) + "," + std::to_string(c[1]) + "," + std::to_string(c[2]);
+        }
+        CHECK(got == want);
+        CHECK(Image::droppable_bytes.load() <= budget + size_t{kSide} * kSide * 4u * 4u);
+    }
+    set_active_device_tier(before);
+}
+
 // Pictures keep their ratio and place in a box of another shape (CSS Images 3, 5.5)
 void test_object_fit() {
     // 40x20: red on the left, blue on the right
@@ -2536,6 +2586,7 @@ void run_gfx_tests() {
     test_background_layers();
     test_gradient_syntax();
     test_object_fit();
+    test_many_images();
     test_box_shadows();
     test_svg_page_styles();
     test_svg_image();

@@ -769,7 +769,7 @@ void paint_box_self(const LayoutBox& box, std::vector<DrawCmd>& out, float op, b
     std::shared_ptr<Image> draw_img = box.image;
     if (box.node && box.node->is_element() &&
         (box.node->tag == "iframe" || box.node->tag == "canvas" || box.node->tag == "video") &&
-        box.node->media_image && box.node->media_image->valid()) {
+        box.node->media_image && box.node->media_image->has_content()) {
         draw_img = box.node->media_image;
     }
     if (st.visible && draw_img && draw_img->has_content()) {
