@@ -2211,6 +2211,7 @@ struct LayoutCtx {
             return clamp_intrinsic_w(st, w, pad, max_w, true);
         }
         if (atomic) return compute_intrinsic_width(node, max_w, depth + 1, true);
+        if (st.container_type != ContainerType::Normal) return clamp_intrinsic_w(st, pad, pad, max_w, true);
         float inner_max = std::max(0.0f, max_w - pad);
         if (st.display == Display::Table) return measure_table(build_table(node), st, inner_max).min_sum + pad;
         if (st.display == Display::Grid || st.display == Display::InlineGrid)
@@ -2366,6 +2367,8 @@ struct LayoutCtx {
                 return clamp_intrinsic_w(st, w, pad, max_w, unconstrained);
             }
         }
+        // CSS Containment 3: the size of a container does not depend on what is in it
+        if (st.container_type != ContainerType::Normal && !replaced(node) && !is_control(node)) return clamp_intrinsic_w(st, pad, pad, max_w, unconstrained);
         if (node->is_element() && (node->tag == "img" || node->tag == "video" || node->tag == "canvas" || node->tag == "iframe")) {
             float iw = 0.0f, ih = 0.0f;
             bool img_ratio_only = false;
@@ -3390,7 +3393,7 @@ struct LayoutCtx {
 
     // CSS 2.1 9.4.1: boxes that contain their floats and keep the margins of their children
     static bool is_bfc_root(const Node* n, const ComputedStyle& st) {
-        return (st.display != Display::Block && st.display != Display::ListItem && st.display != Display::Inline) || st.flow_root || st.contain_layout || has_scroll_overflow(st) ||
+        return (st.display != Display::Block && st.display != Display::ListItem && st.display != Display::Inline) || st.flow_root || st.contain_layout || st.container_type != ContainerType::Normal || has_scroll_overflow(st) ||
                st.column_count > 0 || !st.column_width.is_auto() || st.float_mode != FloatMode::None || st.position == Position::Absolute ||
                st.position == Position::Fixed || n->tag == "html" || n->tag == "fieldset" || fits_content(n) || replaced(n);
     }
@@ -5998,6 +6001,7 @@ struct LayoutCtx {
             box->content_box.h = std::max(0.0f, cur_y - content_y);
         }
 
+        if (st.container_type == ContainerType::Size && !is_control(node) && !replaced(node)) box->content_box.h = 0.0f; // as if it was empty
         const float natural_h = box->content_box.h;
         box->flow_h = natural_h;
         // CSS Box Sizing L4 §6: aspect-ratio applies to all formatting contexts (Block, Flex, Grid, Table)
@@ -6630,6 +6634,30 @@ bool LayoutBox::node_rect(const Node* target, Rect& out) const {
         }
     }
     return found;
+}
+
+bool update_containers(Document& doc, const LayoutBox& root, bool& fresh) {
+    fresh = false;
+    if (!doc.has_containers) return false;
+    std::unordered_map<const Node*, Document::ContainerSize> now;
+    std::vector<const LayoutBox*> todo{&root};
+    bool changed = false;
+    while (!todo.empty()) {
+        const LayoutBox& b = *todo.back();
+        todo.pop_back();
+        for (const auto& ch : b.children) todo.push_back(ch.get());
+        if (b.style.container_type == ContainerType::Normal || !b.node || !b.node->is_element() || b.inline_fragment) continue;
+        const Document::ContainerSize size{b.content_box.w, b.content_box.h};
+        const auto was = doc.containers.find(b.node);
+        const bool same = was != doc.containers.end() && std::fabs(was->second.w - size.w) < 0.01f &&
+                          (b.style.container_type != ContainerType::Size || std::fabs(was->second.h - size.h) < 0.01f);
+        if (!now.emplace(b.node, size).second || same) continue;
+        doc.mark_style_dirty(const_cast<Node*>(b.node));
+        changed = true;
+        fresh |= was == doc.containers.end();
+    }
+    doc.containers = std::move(now);
+    return changed;
 }
 
 Rect LayoutBox::content_extent() const {

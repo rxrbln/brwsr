@@ -836,8 +836,8 @@ void test_modern_web_standards() {
     auto sheet = brwsr::parse_css(
         "@supports (display: grid) { .box { padding: 10px; } }"
         "@supports (display: subgrid) { .box { padding: 99px; } }"
-        "@container (min-width: 600px) { .box { margin-top: 12px; } }"
-        "@container (max-width: 500px) { .box { margin-top: 99px; } }"
+        "@media (min-width: 600px) { .box { margin-top: 12px; } }"
+        "@container (max-width: 5000px) { .box { margin-top: 99px; } }"
         "@media (600px <= width <= 1600px) { .box { width: 200px; } }"
         ".box { &:has(> .badge):lang(en) { background: #10b981; } }"
         "#thumb { width: 160px; } #thumb::before { content: ''; display: block; width: 100%; padding-top: 56.25%; background: #e5e7eb; }",

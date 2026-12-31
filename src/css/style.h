@@ -278,6 +278,8 @@ struct Edges {
     bool operator==(const Edges&) const = default;
 };
 
+enum class ContainerType : uint8_t { Normal, InlineSize, Size };
+
 // scroll-behavior, scroll-padding, scroll-margin
 struct ScrollStyle {
     bool  smooth = false;
@@ -449,6 +451,8 @@ struct ComputedStyle {
     bool      isolate = false;         // isolation: isolate / contain: layout|paint / will-change
     bool      flow_root = false;       // display: flow-root
     bool      contain_layout = false;
+    ContainerType container_type = ContainerType::Normal;
+    std::shared_ptr<const std::vector<std::string>> container_names;
     ListStyle list_style = ListStyle::Disc; // list-style-type
     bool list_style_inside = false;
     bool appearance_none = false;

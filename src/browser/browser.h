@@ -424,6 +424,10 @@ private:
     int64_t initial_load_remaining_ms() const;
     void update_page(bool load_page_iframes);
     void recompute_styles();
+    // Lays out; what is in query containers gets the styles for their new sizes (CSS Containment 3)
+    void layout_page();
+    void layout_frame(Document& doc, IframeState& st, const MediaEnv& env);
+    bool _fresh_containers = false; // their content has no transitions from the styles before
     bool can_keep_layout(const Node* n, const ComputedStyle& old_style, const ComputedStyle& new_style,
                          std::vector<const Node*>& repaint) const;
     bool repaint_in_place(const std::vector<const Node*>& nodes);

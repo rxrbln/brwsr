@@ -307,6 +307,11 @@ struct Document {
     mutable bool _base_known = false; // _base is current; cleared when a <base> or its href changes
     mutable Node* _base = nullptr;
 
+    // Content boxes of the query containers in the last layout, for @container and cqw; the nodes may be gone
+    struct ContainerSize { float w = 0.0f, h = 0.0f; };
+    std::unordered_map<const Node*, ContainerSize> containers;
+    bool has_containers = false; // some element was one
+
     std::unique_ptr<Node> root;
     std::string title;
     Encoding encoding = Encoding::Utf8;   // of the bytes it came from; the text here is always UTF-8

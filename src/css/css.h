@@ -7,6 +7,7 @@
 #include "html/dom.h"
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -248,6 +249,9 @@ enum class PropId : uint16_t {
     ColumnRuleColor,
     ColumnSpan,
     BreakInside,
+    ContainerType,
+    ContainerName,
+    ContainerShorthand,
     ScrollBehavior,
     ScrollPadding, // each group in this order: all, top, right, bottom, left, block, inline
     ScrollPaddingTop,
@@ -439,12 +443,22 @@ struct ScopeCondition {
     std::vector<ComplexSelector> limit; // optional to (<limit>)
 };
 
+// CSS Containment 3: @container <name>? <query>?
+struct ContainerCondition {
+    std::string name;
+    std::string query;
+    bool needs_inline = false, needs_block = false; // asks for that size
+    bool operator==(const ContainerCondition&) const = default;
+};
+using ContainerConditions = std::vector<std::shared_ptr<const ContainerCondition>>; // outermost to innermost
+
 struct StyleRule {
     std::vector<ComplexSelector> selectors;
     std::vector<Declaration> declarations;
     uint32_t order = 0;
     std::string layer; // cascade layer name (empty = unlayered)
     std::vector<ScopeCondition> scopes; // enclosing @scope blocks (outermost to innermost)
+    ContainerConditions containers;     // enclosing @container blocks
 };
 
 struct PropertyRule {
@@ -493,7 +507,11 @@ struct MediaEnv {
     float dpr = 1.0f;
     bool  coarse_pointer = false; // smartphones & tablets (pointer: coarse, hover: none)
     uint32_t frame = 0;           // the <iframe> of the document, 0 for the page
+    float em = 16.0f, rem = 16.0f; // of a container query
 };
+
+// `custom` gives the value of a custom property of the container, or null
+bool eval_container_condition(const ContainerCondition& c, const MediaEnv& size, const std::function<const std::string*(std::string_view)>& custom);
 
 bool eval_media_query(std::string_view mq, const MediaEnv& env);
 bool eval_media_query(std::string_view mq, float viewport_w, float viewport_h);

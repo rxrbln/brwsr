@@ -2055,6 +2055,15 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
             out = v == TextLines::kAuto ? "auto" : fmt_px(v);
             return true;
         }
+        if (prop == "container-type") {
+            out = st.container_type == ContainerType::Size ? "size" : st.container_type == ContainerType::InlineSize ? "inline-size" : "normal";
+            return true;
+        }
+        if (prop == "container-name") {
+            out = st.container_names ? "" : "none";
+            if (st.container_names) for (const std::string& name : *st.container_names) out += (out.empty() ? "" : " ") + name;
+            return true;
+        }
         if (prop == "scroll-behavior") { out = st.scroll && st.scroll->smooth ? "smooth" : "auto"; return true; }
         if (prop.starts_with("scroll-padding-") || prop.starts_with("scroll-margin-")) {
             const ScrollStyle s = st.scroll ? *st.scroll : ScrollStyle{};
@@ -2959,6 +2968,27 @@ void Browser::preload_html_subresources(std::string_view html) {
     }
 }
 
+void Browser::layout_page() {
+    _layout = compute_layout(*_doc, _styles, _fonts, _images, _layout_w, _layout_h);
+    // Every round settles one more level of nested containers
+    for (size_t round = 0; _layout && update_containers(*_doc, *_layout, _fresh_containers) && round <= _doc->containers.size(); ++round) {
+        recompute_styles();
+        _layout = compute_layout(*_doc, _styles, _fonts, _images, _layout_w, _layout_h);
+    }
+    _fresh_containers = false;
+}
+
+void Browser::layout_frame(Document& doc, IframeState& st, const MediaEnv& env) {
+    st.layout = compute_layout(doc, st.styles, _fonts, st.images, env.vw, env.vh);
+    bool fresh = false;
+    for (size_t round = 0; st.layout && update_containers(doc, *st.layout, fresh) && round <= doc.containers.size(); ++round) {
+        if (doc.dirty_style) st.styles = compute_styles(doc, st.sheets, env, &st.rule_cache);
+        else update_styles(doc, st.sheets, env, st.styles, &st.rule_cache);
+        doc.dirty_style = doc.has_subtree_dirty_style = false;
+        st.layout = compute_layout(doc, st.styles, _fonts, st.images, env.vw, env.vh);
+    }
+}
+
 // Brings style and layout up to date if, and only if, something changed
 void Browser::flush_layout() {
     if (_in_layout_query || !_doc) return;
@@ -2968,7 +2998,7 @@ void Browser::flush_layout() {
         recompute_styles();
     }
     if (_doc->dirty_layout || !_layout) {
-        _layout = compute_layout(*_doc, _styles, _fonts, _images, _layout_w, _layout_h);
+        layout_page();
         _content_w = _layout ? std::max(_layout->border_box.w, _layout->scroll_w) : _layout_w;
         _content_h = _layout ? std::max(_layout->border_box.h, _layout->scroll_h) : _layout_h;
         // Cut short with a script below on the stack: update() lays out again with all of the stack
@@ -5520,9 +5550,9 @@ void Browser::recompute_styles() {
         bool shown = true;
     };
     std::unordered_map<const Node*, TransitionSnap> prev_snaps;
-    auto snap = [&prev_snaps](const Node* n, const ComputedStyle& ps) {
+    auto snap = [this, &prev_snaps](const Node* n, const ComputedStyle& ps) {
         TransitionSnap ts;
-        ts.shown = ps.display != Display::None;
+        ts.shown = ps.display != Display::None && !_fresh_containers;
         ts.opacity = ps.opacity;
         ts.background = ps.background;
         ts.color = ps.color;
@@ -5935,7 +5965,7 @@ void Browser::update_page(bool load_page_iframes) {
         }
         if (_doc->dirty_layout || !_layout || _layout_node_died) {
             do {
-                _layout = compute_layout(*_doc, _styles, _fonts, _images, _layout_w, _layout_h);
+                layout_page();
             } while (load_wanted_fonts());
             _layout_node_died = false;
             report_truncated_layout(_layout.get());
@@ -5967,7 +5997,7 @@ void Browser::update_page(bool load_page_iframes) {
             if (_doc->needs_style_recompute()) recompute_styles();
             if (_doc->dirty_layout || !_layout || _layout_node_died) {
                 do {
-                    _layout = compute_layout(*_doc, _styles, _fonts, _images, _layout_w, _layout_h);
+                    layout_page();
                 } while (load_wanted_fonts());
                 _layout_node_died = false;
                 report_truncated_layout(_layout.get());
@@ -6583,8 +6613,7 @@ void Browser::flush_iframe_layout_if_dirty(Node* target_node) {
                 target_doc->dirty_layout = target_doc->resources_dirty = true;
             }
             if (!st.layout || target_doc->dirty_layout) {
-                st.layout = compute_layout(*target_doc, st.styles, _fonts, st.images,
-                                           static_cast<float>(st.width), static_cast<float>(st.height));
+                layout_frame(*target_doc, st, menv);
                 st.retry_truncated_layout = st.layout && st.layout->truncated;
                 target_doc->dirty_layout = false;
                 target_doc->dirty_paint = true;
@@ -6835,8 +6864,7 @@ void Browser::load_iframes(bool allow_remote) {
         {
             MediaEnv menv{static_cast<float>(saved.width), static_cast<float>(saved.height), _dpr, is_touch_device(), iframe_nid};
             saved.styles = compute_styles(*n->iframe_doc, saved.sheets, menv, &saved.rule_cache);
-            saved.layout = compute_layout(*n->iframe_doc, saved.styles, _fonts, saved.images,
-                                          static_cast<float>(saved.width), static_cast<float>(saved.height));
+            layout_frame(*n->iframe_doc, saved, menv);
             report_truncated_layout(saved.layout.get());
             n->iframe_doc->dirty_style = false;
             n->iframe_doc->has_subtree_dirty_style = false;
@@ -6913,8 +6941,7 @@ void Browser::render_dirty_iframes() {
             if (std::exchange(sdoc->resources_dirty, false)) collect_images(resource_scope(it->first));
             if (!it->second.layout || size_changed || sdoc->dirty_layout) {
                 do {
-                    it->second.layout = compute_layout(*sdoc, it->second.styles, _fonts, it->second.images,
-                                                       static_cast<float>(iw), static_cast<float>(ih));
+                    layout_frame(*sdoc, it->second, menv);
                 } while (load_wanted_fonts());
                 sdoc->dirty_layout = false;
                 report_truncated_layout(it->second.layout.get());

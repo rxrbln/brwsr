@@ -68,6 +68,37 @@ std::string_view background_part(PropId pid);
 void copy_mask_property(FillStyle& to, const FillStyle& from, std::string_view name);
 bool parse_length(std::string_view raw, Length& out, float font_px = 16.0f, float root_px = 16.0f, float vw = 1280.0f, float vh = 800.0f);
 
+// What cqw and cqh refer to while the styles of an element are computed
+struct ContainerUnits {
+    const void* walker;
+    const Node* node;
+    const ComputedStyle* own;
+    void (*sizes)(const ContainerUnits& u, float& w, float& h);
+};
+thread_local const ContainerUnits* g_container_units = nullptr;
+
+struct ContainerUnitsScope {
+    const ContainerUnits* outer;
+    explicit ContainerUnitsScope(const ContainerUnits* u) : outer(std::exchange(g_container_units, u)) {}
+    ~ContainerUnitsScope() { g_container_units = outer; }
+    ContainerUnitsScope(const ContainerUnitsScope&) = delete;
+    ContainerUnitsScope& operator=(const ContainerUnitsScope&) = delete;
+};
+
+// A length in cqw, cqh, cqi, cqb, cqmin or cqmax; of the window outside of a container
+bool container_length(std::string_view unit, float v, float vw, float vh, float& px) {
+    if (!ascii_istarts_with(unit, "cq")) return false;
+    unit.remove_prefix(2);
+    if (g_container_units) g_container_units->sizes(*g_container_units, vw, vh);
+    if (ascii_ieq(unit, "w") || ascii_ieq(unit, "i")) px = vw;
+    else if (ascii_ieq(unit, "h") || ascii_ieq(unit, "b")) px = vh;
+    else if (ascii_ieq(unit, "min")) px = std::min(vw, vh);
+    else if (ascii_ieq(unit, "max")) px = std::max(vw, vh);
+    else return false;
+    px *= v * 0.01f;
+    return true;
+}
+
 // Evaluates CSS Values 4 calc() expressions (including nested calc(), parens, min/max/clamp)
 // producing a linear combination (pct_coeff% + px_val px) with zero heap allocations.
 struct CalcVal {
@@ -206,16 +237,17 @@ struct CalcParser {
         std::string_view u = expr.substr(ustart, i - ustart);
         if (u == "%") return {v, 0.0f, true};
         if (ascii_ieq(u, "em")) return {0.0f, v * font_px, true};
+        if (float px = 0.0f; container_length(u, v, vw, vh, px)) return {0.0f, px, true};
         if (ascii_ieq(u, "rem")) return {0.0f, v * root_px, true};
         if (ascii_ieq(u, "vw") || ascii_ieq(u, "dvw") || ascii_ieq(u, "svw") || ascii_ieq(u, "lvw") ||
-            ascii_ieq(u, "cqw") || ascii_ieq(u, "cqi") || ascii_ieq(u, "vi"))
+            ascii_ieq(u, "vi"))
             return {0.0f, vw * v * 0.01f, true};
         if (ascii_ieq(u, "vh") || ascii_ieq(u, "dvh") || ascii_ieq(u, "svh") || ascii_ieq(u, "lvh") ||
-            ascii_ieq(u, "cqh") || ascii_ieq(u, "cqb") || ascii_ieq(u, "vb"))
+            ascii_ieq(u, "vb"))
             return {0.0f, vh * v * 0.01f, true};
-        if (ascii_ieq(u, "vmin") || ascii_ieq(u, "svmin") || ascii_ieq(u, "dvmin") || ascii_ieq(u, "lvmin") || ascii_ieq(u, "cqmin"))
+        if (ascii_ieq(u, "vmin") || ascii_ieq(u, "svmin") || ascii_ieq(u, "dvmin") || ascii_ieq(u, "lvmin"))
             return {0.0f, std::min(vw, vh) * v * 0.01f, true};
-        if (ascii_ieq(u, "vmax") || ascii_ieq(u, "svmax") || ascii_ieq(u, "dvmax") || ascii_ieq(u, "lvmax") || ascii_ieq(u, "cqmax"))
+        if (ascii_ieq(u, "vmax") || ascii_ieq(u, "svmax") || ascii_ieq(u, "dvmax") || ascii_ieq(u, "lvmax"))
             return {0.0f, std::max(vw, vh) * v * 0.01f, true};
         if (ascii_ieq(u, "lh")) return {0.0f, v * font_px * 1.35f, true};
         if (ascii_ieq(u, "rlh")) return {0.0f, v * root_px * 1.35f, true};
@@ -332,16 +364,17 @@ bool parse_length(std::string_view raw, Length& out, float font_px, float root_p
     v = limit_length(v);
     std::string_view unit = trim_view(s.substr(u));
     if (unit.empty() || ascii_ieq(unit, "px")) out = {v, 0, Length::Unit::Px};
+    else if (float px = 0.0f; container_length(unit, v, vw, vh, px)) out = {px, 0, Length::Unit::Px};
     else if (unit == "%") out = {v, 0, Length::Unit::Percent};
     else if (ascii_ieq(unit, "em")) out = {v, 0, Length::Unit::Em};
     else if (ascii_ieq(unit, "rem")) out = {v, 0, Length::Unit::Rem};
     else if (ascii_ieq(unit, "vw") || ascii_ieq(unit, "dvw") || ascii_ieq(unit, "svw") || ascii_ieq(unit, "lvw") ||
-             ascii_ieq(unit, "cqw") || ascii_ieq(unit, "cqi") || ascii_ieq(unit, "vi")) out = {v, 0, Length::Unit::Vw};
+             ascii_ieq(unit, "vi")) out = {v, 0, Length::Unit::Vw};
     else if (ascii_ieq(unit, "vh") || ascii_ieq(unit, "dvh") || ascii_ieq(unit, "svh") || ascii_ieq(unit, "lvh") ||
-             ascii_ieq(unit, "cqh") || ascii_ieq(unit, "cqb") || ascii_ieq(unit, "vb")) out = {v, 0, Length::Unit::Vh};
-    else if (ascii_ieq(unit, "vmin") || ascii_ieq(unit, "svmin") || ascii_ieq(unit, "dvmin") || ascii_ieq(unit, "lvmin") || ascii_ieq(unit, "cqmin"))
+             ascii_ieq(unit, "vb")) out = {v, 0, Length::Unit::Vh};
+    else if (ascii_ieq(unit, "vmin") || ascii_ieq(unit, "svmin") || ascii_ieq(unit, "dvmin") || ascii_ieq(unit, "lvmin"))
         out = {std::min(vw, vh) * v * 0.01f, 0, Length::Unit::Px};
-    else if (ascii_ieq(unit, "vmax") || ascii_ieq(unit, "svmax") || ascii_ieq(unit, "dvmax") || ascii_ieq(unit, "lvmax") || ascii_ieq(unit, "cqmax"))
+    else if (ascii_ieq(unit, "vmax") || ascii_ieq(unit, "svmax") || ascii_ieq(unit, "dvmax") || ascii_ieq(unit, "lvmax"))
         out = {std::max(vw, vh) * v * 0.01f, 0, Length::Unit::Px};
     else if (ascii_ieq(unit, "lh")) out = {v * font_px * 1.35f, 0, Length::Unit::Px};
     else if (ascii_ieq(unit, "rlh")) out = {v * root_px * 1.35f, 0, Length::Unit::Px};
@@ -406,6 +439,20 @@ bool parse_color_or_current(std::string_view tok, Color current_color, Color& ou
 }
 
 // Sets those sides of scroll-padding or scroll-margin that the property is for
+void set_container_type(ComputedStyle& st, std::string_view val) {
+    st.container_type = ContainerType::Normal;
+    for (std::string_view tok : split_css_tokens(val)) {
+        if (ascii_ieq(tok, "size")) st.container_type = ContainerType::Size;
+        else if (ascii_ieq(tok, "inline-size")) st.container_type = ContainerType::InlineSize;
+    }
+}
+
+void set_container_names(ComputedStyle& st, std::string_view val) {
+    std::vector<std::string> names;
+    if (!ascii_ieq(val, "none")) for (std::string_view tok : split_css_tokens(val)) names.emplace_back(tok);
+    st.container_names = names.empty() ? nullptr : std::make_shared<const std::vector<std::string>>(std::move(names));
+}
+
 void set_scroll_edges(ComputedStyle& st, PropId pid, const Edges& to) {
     static constexpr uint8_t kSides[] = {15, 1, 2, 4, 8, 5, 10};
     ScrollStyle s = st.scroll ? *st.scroll : ScrollStyle{};
@@ -1314,6 +1361,9 @@ void apply_css_wide_keyword(ComputedStyle& st, const ComputedStyle* parent, Prop
     case PropId::Isolation:
     case PropId::WillChange: reset(&S::isolate); break;
     case PropId::Contain: reset(&S::isolate, &S::contain_layout); break;
+    case PropId::ContainerType: reset(&S::container_type); break;
+    case PropId::ContainerName: reset(&S::container_names); break;
+    case PropId::ContainerShorthand: reset(&S::container_type, &S::container_names); break;
     case PropId::ZIndex: reset(&S::z_index, &S::z_index_auto); break;
     case PropId::CounterReset: reset(&S::counter_reset); break;
     case PropId::CounterIncrement: reset(&S::counter_increment); break;
@@ -2220,6 +2270,7 @@ bool known_keyword(PropId pid, std::string_view val) {
     case PropId::WordWrap: return any({"normal", "break-word", "anywhere"});
     case PropId::FlexDirection: return any({"row", "row-reverse", "column", "column-reverse"});
     case PropId::ScrollBehavior: return any({"auto", "smooth"});
+    case PropId::ContainerType: return any({"normal", "size", "inline-size", "scroll-state", "size scroll-state", "inline-size scroll-state", "scroll-state size", "scroll-state inline-size"});
     case PropId::FlexWrap: return any({"nowrap", "wrap", "wrap-reverse"});
     default: return true;
     }
@@ -2626,6 +2677,14 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
                 }
             }
         }
+        break;
+    }
+    case PropId::ContainerType: set_container_type(st, val); break;
+    case PropId::ContainerName: set_container_names(st, val); break;
+    case PropId::ContainerShorthand: {
+        const size_t slash = val.find('/');
+        set_container_names(st, trim_view(val.substr(0, slash)));
+        set_container_type(st, slash == std::string_view::npos ? std::string_view("normal") : trim_view(val.substr(slash + 1)));
         break;
     }
     case PropId::WillChange: {
@@ -4853,7 +4912,64 @@ struct StyleWalker {
                     const std::vector<SlotProjection>* slotted_chain, const SiblingInfo* sib_info);
     void push_children(const Node* node, const ComputedStyle* st, const decltype(Node::children)& list,
                        const TreeRules& rules, float root_font, uint64_t bloom, bool check_slots);
+
+    // Calls `use(container, style)` for the containers around a node, the nearest first, until it returns true.
+    // `own` is the style of the node, for its pseudo-elements, which it contains itself
+    template <typename F>
+    bool each_container(const Node* node, const ComputedStyle* own, F&& use) const {
+        if (own && use(node, *own)) return true;
+        for (const Node* n = node; (n = n->parent ? n->parent : n->shadow_host);) {
+            if (!n->is_element()) continue;
+            if (const auto it = out.find(n); it != out.end() && use(n, it->second)) return true;
+        }
+        return false;
+    }
+    bool in_containers(const Node* node, const ComputedStyle* own, const ContainerConditions& conditions, float root_font) const;
+    void unit_sizes(const Node* node, const ComputedStyle* own, float& w, float& h) const;
 };
+
+// CSS Containment 3: the nearest container that has the name and the asked size decides; without a layout yet nothing matches
+bool StyleWalker::in_containers(const Node* node, const ComputedStyle* own, const ContainerConditions& conditions, float root_font) const {
+    return std::all_of(conditions.begin(), conditions.end(), [&](const auto& c) {
+        bool ok = false;
+        each_container(node, own, [&](const Node* n, const ComputedStyle& cst) {
+            if ((c->needs_block && cst.container_type != ContainerType::Size) || (c->needs_inline && cst.container_type == ContainerType::Normal)) return false;
+            if (!c->name.empty() && (!cst.container_names || std::find(cst.container_names->begin(), cst.container_names->end(), c->name) == cst.container_names->end())) return false;
+            MediaEnv size;
+            size.em = cst.font_size;
+            size.rem = root_font;
+            if (c->needs_inline || c->needs_block) {
+                const auto& known = n->owner_doc->containers;
+                const auto it = known.find(n);
+                if (it == known.end()) return true;
+                size.vw = it->second.w;
+                size.vh = it->second.h;
+            }
+            ok = eval_container_condition(*c, size, [&](std::string_view name) -> const std::string* {
+                if (!cst.custom_props) return nullptr;
+                const auto it = cst.custom_props->find(std::string(name));
+                return it != cst.custom_props->end() ? &it->second : nullptr;
+            });
+            return true;
+        });
+        return ok;
+    });
+}
+
+void StyleWalker::unit_sizes(const Node* node, const ComputedStyle* own, float& w, float& h) const {
+    if (!node->owner_doc || !node->owner_doc->has_containers) return;
+    const auto& known = node->owner_doc->containers;
+    bool have_w = false;
+    each_container(node, own, [&](const Node* n, const ComputedStyle& cst) {
+        if (cst.container_type == ContainerType::Normal) return false;
+        const auto it = known.find(n);
+        if (it == known.end()) return false;
+        if (!std::exchange(have_w, true)) w = it->second.w;
+        if (cst.container_type != ContainerType::Size) return false;
+        h = it->second.h;
+        return true;
+    });
+}
 
 void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, float root_font, const TreeRules& rules,
                              std::vector<CounterSave>& parent_saves, uint64_t ancestor_bloom,
@@ -4924,6 +5040,8 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
         if (!own_shadow_sheets.empty()) host_sheets[node] = own_shadow_sheets;
     }
 
+    ContainerUnits unit_scope{this, node, nullptr, [](const ContainerUnits& u, float& w, float& h) { static_cast<const StyleWalker*>(u.walker)->unit_sizes(u.node, u.own, w, h); }};
+    const ContainerUnitsScope use_units(node->is_element() ? &unit_scope : nullptr);
     if (node->is_element()) {
         auto& matched = scratch.matched;
         auto& matched_before = scratch.matched_before;
@@ -4941,7 +5059,7 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
                 for (const auto& sel : rule.selectors) {
                     if (sel.parts.empty() || sel.parts.back().pseudo_element != PseudoElement::None) continue;
                     if (!sel.parts.back().has_host_pseudo) continue;
-                    if (matches_selector_in_shadow(node, sel, node, PseudoElement::None, doc_hash)) {
+                    if (matches_selector_in_shadow(node, sel, node, PseudoElement::None, doc_hash) && in_containers(node, nullptr, rule.containers, root_font)) {
                         hit = true;
                         best_spec = std::max(best_spec, sel.specificity.packed());
                     }
@@ -4966,7 +5084,7 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
                         uint32_t best_spec = 0;
                         for (const auto& sel : rule.selectors) {
                             if (sel.parts.empty() || sel.parts.back().pseudo_element != PseudoElement::Slotted) continue;
-                            if (matches_slotted_selector(node, sp.slot_node, sel, sp.shadow_host, doc_hash)) {
+                            if (matches_slotted_selector(node, sp.slot_node, sel, sp.shadow_host, doc_hash) && in_containers(node, nullptr, rule.containers, root_font)) {
                                 hit = true;
                                 best_spec = std::max(best_spec, sel.specificity.packed());
                             }
@@ -5004,6 +5122,7 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
                 }
                 bool ok = matches_selector_ex(node, sel, scope_root, shadow_host, e.pe, doc_hash, sib_info);
                 if (!ok) continue;
+                if (e.pe == PseudoElement::None && !in_containers(node, nullptr, rule.containers, root_font)) continue;
                 if (e.pe == PseudoElement::None)
                     scratch.hits_none.push_back({e.sheet_idx, e.rule_idx, e.specificity, scope_prox});
                 else if (e.pe == PseudoElement::Before)
@@ -5425,6 +5544,10 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
                 eval_content_value(content_expr, counters, node, st.has_content, st.content);
 
             if (!rule_index.universal_pseudo.empty()) eval_bucket(rule_index.universal_pseudo);
+            // The element itself is a container for them
+            unit_scope.own = &st;
+            for (auto* hits : {&scratch.hits_before, &scratch.hits_after})
+                hits->erase(std::remove_if(hits->begin(), hits->end(), [&](const auto& h) { return !in_containers(node, &st, sheets[h.sheet_idx]->rules[h.rule_idx].containers, root_font); }), hits->end());
             emit_hits(scratch.hits_before, matched_before);
             emit_hits(scratch.hits_after, matched_after);
 
@@ -5503,6 +5626,7 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
         return;
     }
 
+    if (st.container_type != ContainerType::Normal) node->owner_doc->has_containers = true;
     const auto [it, fresh] = out.emplace(node, ComputedStyle{});
     if (before_replace && *before_replace) (*before_replace)(node, fresh ? nullptr : &it->second, &st);
     if (rule_index.has_counters && !counters_touched) {
@@ -6526,8 +6650,8 @@ void parse_css_font_family(std::string_view val, FontFamily& out_generic,
 
 bool media_length(std::string_view s, const MediaEnv& env, float& px) {
     Length len;
-    if (!parse_length(s, len, 16.0f, 16.0f, env.vw, env.vh) || !is_fixed_size(len) || len.unit == Length::Unit::Percent) return false;
-    px = len.resolve(0.0f, 16.0f, 16.0f, env.vw, env.vh);
+    if (!parse_length(s, len, env.em, env.rem, env.vw, env.vh) || !is_fixed_size(len) || len.unit == Length::Unit::Percent) return false;
+    px = len.resolve(0.0f, env.em, env.rem, env.vw, env.vh);
     return true;
 }
 

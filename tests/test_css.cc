@@ -185,7 +185,7 @@ void test_condition_grammar() {
     CHECK(rules("@supports selector(:has(a)) { a { color: red } }") == 1);
     CHECK(rules("@supports (display: grid) and (display: masonry) { a { color: red } }") == 0);
     CHECK(rules("@container side (min-width: 100px) { a { color: red } }") == 1);
-    CHECK(rules("@container not (min-width: 100px) { a { color: red } }") == 0);
+    CHECK(rules("@container not (min-width: 100px) { a { color: red } }") == 1); // decided for each element
 }
 
 void test_parser_recursion() {
@@ -3133,6 +3133,48 @@ void test_inline_rects() {
     CHECK(r[0].y == std::floor((20.0f - r[0].h) * 0.5f) && r[1].y == 20.0f + std::floor((40.0f - r[1].h) * 0.5f) && r[2].y == 60.0f);
 }
 
+// CSS Containment 3: @container and cqw follow the size of the containers. Widths of the reference engine
+void test_container_queries() {
+    Browser b(1280, 800, true);
+    b.load_html(R"_(<!DOCTYPE html><style>
+        body{margin:0;font:16px/20px sans-serif} .w{container-type:inline-size;width:400px} .n{container:side / inline-size;width:300px}
+        p{margin:0;width:10px;height:10px;font-size:16px}
+        @container (max-width: 448px){.a{width:20px}} @container (min-width: 500px){.a{width:99px}}
+        @container side (width > 250px){.b{width:30px}} @container other (width > 1px){.b{width:99px}}
+        @container (min-height: 1px){.c{width:99px}} @container style(--k: v){.d{width:40px}} @container style(--k: w){.d{width:99px}}
+        .w{--k:v} .e{width:10cqw;height:10cqh} .f{width:calc(5cqi + 1px)}
+        @container (max-width: 20em){.g{width:50px}} .em{font-size:20px}
+        .s{container-type:size;width:200px;height:100px} @container (orientation: landscape) and (height = 100px){.h{width:60px}} .i{width:50cqmin;height:50cqmax}
+        .auto{container-type:size} .auto p{height:50px}
+        .fl{display:inline-block;container-type:inline-size;padding:3px}
+        .ps{container-type:inline-size;width:320px} @container (width = 320px){.ps::before{content:"";display:block;width:70px;height:7px}}
+        .out{container-type:inline-size;width:500px} .in{container-type:inline-size;width:50%} @container (width = 500px){.in{width:60%}} @container (width = 300px){.j{width:80px}}
+        .k{width:10px} @container not (width < 100px){.k{width:90px}} @container (width < 100px) or (width > 390px){.l{width:15px}}
+        .nest{width:10px;@container (width = 400px){width:25px}}
+        </style>
+        <p class="a o"></p>
+        <div class=w><p class=a></p><p class=b></p><p class=c></p><p class=d></p><p class=e></p><p class=f></p><p class=l></p><p class=nest></p>
+        <div class=n><p class=a></p><p class=b></p><p class=k></p></div></div>
+        <div class="w em"><p class=g></p></div>
+        <div class=s><p class=h></p><p class=i></p></div>
+        <div class=auto><p></p></div><span class=fl>text</span>
+        <div class=ps></div><div class=out><div class=in><p class=j></p></div></div><p class=e></p>)_", Url::parse("https://containers.test/"));
+    b.update();
+    auto eval = [&b](const char* js) {
+        std::string r, e;
+        b.js_engine().eval(js, &r, &e);
+        if (!e.empty()) std::fprintf(stderr, "%s\n", e.c_str());
+        return r;
+    };
+    const char* const widths = "[...document.querySelectorAll('p,div,span')].map(e => (e.className || e.tagName) + ' ' + Math.round(e.getBoundingClientRect().width)).join()";
+    const std::string all = eval(widths);
+    CHECK(all == "a o 10,w 400,a 20,b 10,c 10,d 40,e 40,f 21,l 15,nest 25,n 300,a 20,b 30,k 90,w em 400,g 50,s 200,h 60,i 50,auto 1280,P 10,fl 6,ps 320,out 500,in 300,j 80,e 128");
+    if (all.find("w 400") == std::string::npos) std::fprintf(stderr, "%s\n", all.c_str());
+    CHECK(eval("[...document.querySelectorAll('.s,.i,.auto,.ps')].map(e => e.offsetHeight).join()") == "100,100,0,7");
+    CHECK(eval("const w = document.querySelector('.w'); w.style.width = '600px'; [...w.children].slice(0, 6).map(e => e.offsetWidth).join()") == "99,10,10,40,60,31");
+    CHECK(eval("getComputedStyle(document.querySelector('.n')).containerType + ' ' + getComputedStyle(document.querySelector('.n')).containerName") == "inline-size side");
+}
+
 // HTML 6.6.7: the first element with a box gets the focus and is shown, but not if the address points into the page
 void test_autofocus() {
     const char* page = "<!DOCTYPE html><style>body{margin:0}p{height:1000px;margin:0}</style><input id=a autofocus style='display:none'><p id=t></p><input id=b autofocus><input id=c autofocus>"
@@ -3340,6 +3382,7 @@ void run_css_tests() {
     test_scroll_styles();
     test_autofocus();
     test_inline_rects();
+    test_container_queries();
     test_letter_spacing();
     test_floats_in_inline_elements();
     test_offsets();
