@@ -2324,10 +2324,10 @@ bool match_simple(const Node* node, const SimpleSelector& ss, PseudoElement expe
             if (!(node->is_checked() || (node->tag == "option" && node->has_attr_lower("selected")))) return false;
             break;
         case ParsedPseudo::Kind::Disabled:
-            if (!node->has_attr_lower("disabled")) return false;
+            if (!node->is_disabled()) return false;
             break;
         case ParsedPseudo::Kind::Enabled:
-            if (node->has_attr_lower("disabled")) return false;
+            if (!node->can_be_disabled() || node->is_disabled()) return false;
             break;
         case ParsedPseudo::Kind::Defined:
             if (node->tag.find('-') != std::string::npos && !node->custom_defined) return false;

@@ -3161,6 +3161,32 @@ void test_static_positions_and_svg() {
     if (red.find("48") == std::string::npos) std::fprintf(stderr, "%s\n", red.c_str());
 }
 
+// HTML 6.6: what can take the focus, and what loses it; answers of the reference engine
+void test_focusable() {
+    Browser b(1280, 800, true);
+    b.load_html(R"_(<!DOCTYPE html><style>.h{display:none}.v{visibility:hidden}</style><input id=a><input id=b><input id=c><div id=d>x</div><p class=h><input id=e></p>
+        <input id=k disabled><fieldset id=fs disabled><legend><input id=g></legend><input id=l></fieldset><div inert><input id=m></div><p style="display:contents" tabindex=0 id=o>x</p><input id=v class=v>)_", Url::parse("https://focus.test/"));
+    b.update();
+    const auto eval = [&](const char* code) {
+        std::string r, e;
+        return b.js_engine().eval(code, &r, &e) ? r : "error: " + e;
+    };
+    CHECK(eval("var log = [], $ = i => document.getElementById(i), at = () => document.activeElement.id || document.activeElement.tagName;"
+               "for (const x of 'abc') $(x).addEventListener('blur', () => log.push('blur ' + x)); $('a').focus();"
+               "[...'deklmov'].map(x => ($(x).focus(), at())).join('') + log") == "aaaaaaa");
+    CHECK(eval("$('g').focus(); at()") == "g");
+    CHECK(eval("[...document.querySelectorAll(':disabled')].map(e => e.id) + ' ' + document.querySelectorAll('div:enabled').length") == "k,fs,l 0");
+    eval("$('a').focus(); $('a').className = 'h'");
+    b.update();
+    CHECK(eval("at() + log") == "BODYblur a");
+    eval("$('b').focus(); $('b').className = 'v'");
+    b.update();
+    CHECK(eval("at()") == "BODY");
+    eval("$('c').focus(); $('c').disabled = true");
+    b.update();
+    CHECK(eval("at() + log") == "BODYblur a,blur b,blur c");
+}
+
 // CSS Text 4 6.2: lines of the reference engine
 void test_text_balance() {
     Browser b(1280, 800, true);
@@ -3441,6 +3467,7 @@ void run_css_tests() {
     test_inline_rects();
     test_container_queries();
     test_text_balance();
+    test_focusable();
     test_static_positions_and_svg();
     test_letter_spacing();
     test_floats_in_inline_elements();

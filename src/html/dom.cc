@@ -641,6 +641,24 @@ std::string Node::selected_option_label() const {
     return opt ? option_label(*opt) : std::string();
 }
 
+bool Node::can_be_disabled() const {
+    return tag == "input" || tag == "button" || tag == "select" || tag == "textarea" || tag == "fieldset" || tag == "option" || tag == "optgroup";
+}
+
+bool Node::is_disabled() const {
+    if (!can_be_disabled()) return false;
+    if (has_attr("disabled")) return true;
+    if (tag == "option") return parent && parent->tag == "optgroup" && parent->has_attr("disabled");
+    if (tag == "optgroup") return false;
+    for (const Node* p = parent, *from = this; p; from = p, p = p->parent) {
+        if (p->tag != "fieldset" || !p->has_attr("disabled")) continue;
+        // Not what is in its first legend
+        const auto legend = std::find_if(p->children.begin(), p->children.end(), [](const auto& ch) { return ch->tag == "legend"; });
+        if (legend == p->children.end() || legend->get() != from) return true;
+    }
+    return false;
+}
+
 std::vector<std::string> Node::option_labels() const {
     std::vector<Node*> opts;
     collect_select_options(this, opts);

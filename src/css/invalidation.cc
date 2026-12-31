@@ -308,6 +308,7 @@ void SelectorDeps::attr_changed(Node& n, std::string_view name, const std::strin
         if (!now.empty()) lookup(_ids, now);
     }
     lookup(_attrs, name);
+    if (name == "disabled" && (n.tag == "fieldset" || n.tag == "optgroup") && _attrs.find(name) != _attrs.end()) spread(n, {Reach::Subtree}); // :disabled
 }
 
 void SelectorDeps::state_changed(Node& n, StyleState state) const {

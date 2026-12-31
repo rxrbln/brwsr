@@ -515,6 +515,7 @@ private:
     void collect_media_elements(bool allow_remote = true);
     void clamp_scroll(bool allow_overscroll = false);
     void focus_node(NodeRef target);
+    bool can_focus(const Node* n); // HTML 6.6.2: also asks if it is shown
     void clear_active_state();
     void set_active_state(Node* node);
     DomPointerEvent make_pointer_event(const Node* target, float sx, float sy, float dx, float dy, int button,

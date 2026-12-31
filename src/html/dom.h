@@ -285,6 +285,8 @@ struct Node {
     void select_option_index(int idx);
     std::string selected_option_label() const;
     std::vector<std::string> option_labels() const;
+    bool can_be_disabled() const;
+    bool is_disabled() const; // HTML 4.10.18.5, 4.10.10.1: by its own attribute, or that of a fieldset or optgroup
     int list_rows() const; // a <select> that is a list shows this many options, 0 = a menu
 };
 

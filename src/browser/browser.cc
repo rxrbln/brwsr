@@ -1585,7 +1585,7 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
         });
     _js.set_inline_script_runner([this](Node* script) { return run_inline_script(script); });
     _js.set_focus_handler([this](Node* target) {
-        focus_node(target);
+        if (!target || can_focus(target)) focus_node(target);
     });
     _js.set_submit_handler([this](Node* form, Node* submitter) {
         // Defer form submission until the active JS call unwinds (HTML5 §7.4.2):
@@ -5954,6 +5954,7 @@ void Browser::update_page(bool load_page_iframes) {
     }
     render_dirty_iframes();
     _js.run_scroll_steps();
+    if (_doc && _doc->focused_node && !can_focus(_doc->focused_node)) focus_node(nullptr); // HTML 6.6.4: it was hidden or disabled
     if (!_doc) return;
 
     if (_doc->needs_style_recompute()) {
@@ -7685,7 +7686,7 @@ bool is_native_form_widget(const Node* n) {
 
 bool is_focusable_node(const Node* n) {
     if (!n || !n->is_element()) return false;
-    if (n->has_attr("disabled") || n->has_attr("hidden")) return false;
+    if (n->is_disabled() || n->has_attr("hidden")) return false;
     if (n->tag == "input" && ascii_ieq(n->attr("type"), "hidden")) return false;
     if (n->tag == "input" || n->tag == "textarea" || n->tag == "select" || n->tag == "button") return true;
     if ((n->tag == "video" || n->tag == "audio") && n->has_attr("controls")) return true;
@@ -9554,6 +9555,22 @@ void Browser::apply_autofocus() {
     }
 }
 
+bool Browser::can_focus(const Node* n) {
+    if (!_doc || !is_focusable_node(n) || !n->connected || !n->owner_doc) return false;
+    for (const Node* p = n; p; p = p->parent ? p->parent : p->shadow_host) if (p->has_attr("inert")) return false;
+    const StyleMap* styles = &_styles;
+    if (n->owner_doc == _doc.get()) {
+        if ((_doc->needs_style_recompute() || _styles.empty()) && !_in_layout_query) recompute_styles();
+    } else {
+        flush_iframe_layout_if_dirty(const_cast<Node*>(n));
+        const auto frame = std::find_if(_iframes.begin(), _iframes.end(), [&](const auto& f) { return f.second.doc_keepalive.get() == n->owner_doc; });
+        if (frame == _iframes.end()) return false;
+        styles = &frame->second.styles;
+    }
+    const auto it = styles->find(n);
+    return it != styles->end() && it->second.display != Display::None && it->second.display != Display::Contents && it->second.visible;
+}
+
 void Browser::focus_node(NodeRef target) {
     if (!_doc) return;
     if (target && !is_focusable_node(target)) target = nullptr;
@@ -10786,7 +10803,7 @@ void Browser::submit_form(NodeRef form, NodeRef submitter, bool fire_event, bool
     std::vector<std::pair<std::string, std::string>> pairs;
     std::vector<size_t> charset_fields; // they tell the server the encoding
     walk_nodes(form.get(), false, [&](Node* n) {
-        if (n->is_element() && !n->has_attr("disabled")) {
+        if (n->is_element() && !n->is_disabled()) {
             std::string_view name = n->attr("name");
             if (!name.empty()) {
                 if (n->tag == "input") {
