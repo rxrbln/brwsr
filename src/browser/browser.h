@@ -382,6 +382,9 @@ private:
     // Loads the fonts that text needs, true if one of them is there now.
     bool load_wanted_fonts();
     void load_iframes(bool allow_remote = true);
+    int64_t load_tick_budget_ms() const;
+    bool load_event_delayed() const;
+    void finish_document_load();
     void render_dirty_iframes();
     size_t run_iframe_scripts(uint32_t iframe_nid, int64_t deadline_ms, bool allow_remote);
     void flush_iframe_layout_if_dirty(Node* target_node);
@@ -729,6 +732,7 @@ private:
         std::string resolved_url;
         uint32_t frame = 0;      // the <iframe> that shows it, 0 for the page
         uint32_t js_node_id = 0; // non-zero for async JS HTMLImageElement.src loads
+        bool delays_load = true; // the load event of the document; not if loading=lazy
     };
     struct PendingScriptFetch {
         uint32_t node_id = 0;
@@ -900,6 +904,7 @@ private:
     bool     _has_active_animations = false;
     bool     _has_animated_images = false;
     bool     _pending_interactive_iframes = false;
+    bool _load_event_pending = false; // the document is parsed, its load event is still due
     struct PendingNavigation {
         enum class Kind { None, Get, PostForm, Reload, Traverse };
         Kind kind = Kind::None;

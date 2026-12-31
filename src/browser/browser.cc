@@ -21,6 +21,8 @@
 #include <ctime>
 #include <time.h>
 #include <set>
+#include <chrono>
+#include <thread>
 #include <unordered_set>
 #ifndef BRWSR_KRNL
 #include <atomic>
@@ -28,7 +30,6 @@
 #include <cstdlib>
 #include <errno.h>
 #include <sys/stat.h>
-#include <thread>
 #ifdef _WIN32
 #include <filesystem>
 #endif
@@ -207,6 +208,8 @@ int64_t mono_ms() {
 constexpr int64_t kInitialLoadTotalBudgetMs  = 60000;
 constexpr int64_t kInitialLoadScriptBudgetMs = 45000;
 constexpr int64_t kInitialLoadIframeBudgetMs = 6000;
+constexpr int64_t kLoadTickMs = 16;
+constexpr int64_t kLoadEventWaitMs = 5000; // of a headless navigation; the event itself can come later
 constexpr int64_t kPerIframeScriptBudgetMs   = 8000;
 constexpr int     kMaxInitialNavHops         = 3;
 
@@ -1254,6 +1257,7 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
     _http.cancel_pending_async();
     _initial_load_done = false;
     _pending_interactive_iframes = false;
+    _load_event_pending = false;
     _load_start_ms = mono_ms();
     _iframe_load_ms = 0;
     _total_ext_scripts = 0;
@@ -2299,7 +2303,8 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
             // lazy images or analytics pixels never block the main JS thread.
             uint64_t fid = _http.fetch_async_shared(img_req, 6);
             if (fid != 0) {
-                _pending_async_images[fid] = PendingImageFetch{key, ukey, scope.frame, img_node ? img_node->id : 0u};
+                _pending_async_images[fid] = PendingImageFetch{key, ukey, scope.frame, img_node ? img_node->id : 0u,
+                                                               !img_node || !ascii_ieq(img_node->attr("loading"), "lazy")};
                 out_w = -1;
                 out_h = -1;
                 return false;
@@ -2363,7 +2368,7 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
     if (try_flush_initial_nav()) return true;
     {
         const int64_t dcl_deadline = mono_ms() + 2000;
-        _js.tick_timers(50.0, static_cast<uint32_t>(std::clamp<int64_t>(initial_load_remaining_ms(), 100, 1500)));
+        _js.tick_timers(50.0, load_tick_budget_ms());
         if (try_flush_initial_nav()) return true;
         drain_async_fetches();
         if (mono_ms() < dcl_deadline && !(_is_cancelled && _is_cancelled())) run_scripts(_doc->root.get());
@@ -2376,12 +2381,7 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
         _on_progress(0.75f, true);
     }
 
-    _js.eval("if (document) document.readyState = 'complete';");
-    _js.dispatch_event(_doc->root.get(), "readystatechange");
-    if (try_flush_initial_nav()) return true;
-    _js.dispatch_window_event("load");
-    if (_is_cancelled && _is_cancelled()) { _js.set_bootstrap_gc_mode(false); return false; }
-    if (try_flush_initial_nav()) return true;
+    _load_event_pending = true;
 
     // Pump timers, async fetches, dynamic scripts, and stylesheets so SPAs hydrate.
     // In interactive threaded mode (_on_progress set), run a single brief settle step and
@@ -2406,7 +2406,9 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
         if (!_layout || !_layout_notified || _doc->needs_style_recompute() || _doc->dirty_layout || _doc->dirty_paint || _dirty_chrome) {
             update();
         }
-        _pending_interactive_iframes = true;
+        _pending_interactive_iframes = _doc->_has_iframes;
+        finish_document_load(); // else a later tick does it
+        if (try_flush_initial_nav()) return true;
         finish_initial_load();
         _last_load_ms = mono_ms() - _load_start_ms;
         sync_active_tab_meta();
@@ -2416,6 +2418,24 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
         if (_find_open && !_find_query.empty()) update_find_matches(false);
         _on_progress(1.0f, true);
         return true;
+    }
+
+    // What delays the load event: the images of the first layout, frames, and what their scripts start
+    collect_media_elements(true);
+    if (!_layout || !_layout_notified || _doc->needs_style_recompute() || _doc->dirty_layout || _doc->dirty_paint) update();
+    if (try_flush_initial_nav()) return true;
+    load_iframes(true);
+    if (try_flush_initial_nav()) return true;
+    for (const int64_t end = mono_ms() + kLoadEventWaitMs;;) {
+        drain_async_fetches();
+        run_scripts(_doc->root.get());
+        if (try_flush_initial_nav()) return true;
+        finish_document_load();
+        if (try_flush_initial_nav()) return true;
+        if (!_load_event_pending || mono_ms() >= end || (_is_cancelled && _is_cancelled())) break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(4));
+        _js.tick_timers(0.0, kLoadTickMs);
+        if (try_flush_initial_nav()) return true;
     }
 
     static constexpr double kSettleSteps[] = { 100.0, 200.0, 1050.0 };
@@ -2504,6 +2524,26 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
     sync_js_console();
     if (_find_open && !_find_query.empty()) update_find_matches(false);
     return true;
+}
+
+// Headless ticks wait for fetch(), which must not hold up what the load event waits for
+int64_t Browser::load_tick_budget_ms() const {
+    return _headless ? kLoadTickMs : std::clamp<int64_t>(initial_load_remaining_ms(), 100, 1500);
+}
+
+bool Browser::load_event_delayed() const {
+    return !_pending_async_scripts.empty() || _pending_interactive_iframes ||
+           std::any_of(_pending_async_images.begin(), _pending_async_images.end(), [](const auto& kv) { return kv.second.delays_load; });
+}
+
+// HTML 13.2.7: the document is complete once nothing delays its load event any more
+void Browser::finish_document_load() {
+    if (!_load_event_pending || load_event_delayed()) return;
+    if (fire_image_events() && (load_event_delayed() || has_pending_navigation())) return; // the pictures tell first
+    _load_event_pending = false;
+    _js.eval("if (document) document.readyState = 'complete';");
+    _js.dispatch_event(_doc->root.get(), "readystatechange");
+    if (!has_pending_navigation()) _js.dispatch_window_event("load");
 }
 
 void Browser::collect_resources(Node* root) {
@@ -3569,6 +3609,7 @@ void Browser::collect_images(const ResourceScope& scope) {
 
     std::vector<std::pair<std::string, HttpRequest>> img_reqs;
     std::unordered_set<std::string> seen_keys;
+    std::unordered_set<std::string> lazy_keys;
     const bool allow_remote_imgs = _initial_load_done || (initial_load_elapsed_ms() < kInitialLoadTotalBudgetMs);
     const float z = std::max(0.1f, _zoom);
     const float vis_h = std::max(1.0f, (static_cast<float>(_h) - chrome_height()) / z);
@@ -3580,6 +3621,8 @@ void Browser::collect_images(const ResourceScope& scope) {
 
     auto queue_img = [&](const std::string& raw, const Node* img = nullptr, bool mask = false) {
         if (raw.empty() || images.find(raw) != images.end()) return;
+        const bool lazy = img && ascii_ieq(img->attr("loading"), "lazy");
+        if (!lazy) lazy_keys.erase(raw);
         if (attempted.count(raw) || seen_keys.count(raw)) return;
         HttpRequest req;
         if (!image_request(scope, raw, img, mask, req)) return;
@@ -3601,6 +3644,7 @@ void Browser::collect_images(const ResourceScope& scope) {
             return;
         }
         seen_keys.insert(raw);
+        if (lazy) lazy_keys.insert(raw);
         img_reqs.emplace_back(raw, std::move(req));
     };
     auto queue_fills = [&](const ComputedStyle& st) {
@@ -3676,7 +3720,7 @@ void Browser::collect_images(const ResourceScope& scope) {
                 if (kv.second.url.scheme == "http" || kv.second.url.scheme == "https") {
                     std::string resolved = kv.second.url.str();
                     uint64_t fid = _http.fetch_async_shared(kv.second, 6);
-                    _pending_async_images[fid] = PendingImageFetch{kv.first, std::move(resolved), scope.frame};
+                    _pending_async_images[fid] = PendingImageFetch{kv.first, std::move(resolved), scope.frame, 0, !lazy_keys.count(kv.first)};
                 } else {
                     sync_reqs.push_back(std::move(kv));
                 }
@@ -4440,10 +4484,7 @@ void Browser::run_scripts(Node* root) {
         if (!_initial_load_done && initial_load_elapsed_ms() >= kInitialLoadScriptBudgetMs) break;
         drain_async_fetches();
         if (sync_stylesheets() && _doc) _doc->mark_dirty();
-        const uint32_t timer_budget = !_initial_load_done
-            ? static_cast<uint32_t>(std::clamp<int64_t>(initial_load_remaining_ms(), 100, 1500))
-            : 0u;
-        _js.tick_timers(20.0, timer_budget);
+        _js.tick_timers(20.0, _initial_load_done ? 0 : load_tick_budget_ms());
         drain_async_fetches();
         if (!_initial_load_done && _on_progress && _doc &&
             (_doc->needs_style_recompute() || _doc->dirty_layout || _doc->dirty_paint)) {
@@ -4913,6 +4954,11 @@ bool Browser::tick_frame(bool allow_idle_prerender, float dt_sec) {
                 run_iframe_scripts(iid, ifr_script_dl, true);
             }
         }
+        if (has_any_pending_navigation()) {
+            flush_pending_navigation();
+            return true;
+        }
+        finish_document_load();
         if (has_any_pending_navigation()) {
             flush_pending_navigation();
             return true;
@@ -12128,7 +12174,7 @@ bool Browser::save_downloaded_bytes(std::string_view url_str, std::string_view s
 }
 
 bool Browser::has_active_work() const {
-    if (needs_redraw() || has_any_pending_navigation() || !_script_links.empty() || _pending_interactive_iframes) return true;
+    if (needs_redraw() || has_any_pending_navigation() || !_script_links.empty() || _pending_interactive_iframes || (_load_event_pending && !load_event_delayed())) return true;
     if (_has_active_animations || !_active_transitions.empty() || _has_animated_images) return true;
     if (!_pending_async_images.empty() || !_pending_async_fonts.empty() ||
         !_pending_async_scripts.empty() || !_pending_async_media.empty() ||

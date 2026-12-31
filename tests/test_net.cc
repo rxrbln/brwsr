@@ -2043,6 +2043,61 @@ void test_expando_survives_gc() {
     CHECK(line_in(console_until(b, "\nfinished\n"), "expando kept"));
 }
 
+// By HTML an image delays the load event of its document, also one of a script; timers run on meanwhile.
+// Lazy images and fetch() do not.
+void test_load_event_waits() {
+    TestServer srv([](const std::string& req) {
+        const bool late = req.compare(0, 9, "GET /late") == 0;
+        if (!late && req.compare(0, 9, "GET /slow") != 0)
+            return html("<script>const say = (s) => console.log(s + ' ' + document.readyState);"
+                        "document.addEventListener('readystatechange', () => say('state'));"
+                        "const im = new Image(); im.onload = () => say('image'); im.src = '/slow.svg';"
+                        "const lazy = new Image(); lazy.loading = 'lazy'; lazy.onload = () => say('lazy'); lazy.src = '/late.svg';"
+                        "fetch('/late').then(() => { say('fetched'); setTimeout(say, 300, 'finished'); });"
+                        "setTimeout(say, 50, 'timer'); onload = () => say('load ' + im.complete);</script><img src='/slow.svg?2' onload=\"say('markup')\">");
+        ::usleep(late ? 1300000 : 600000);
+        return http_ok("<svg xmlns='http://www.w3.org/2000/svg' width='7' height='5'></svg>", "Content-Type: image/svg+xml\r\n");
+    });
+    Browser b(800, 600, true);
+    if (!b.js_engine().available()) return;
+    CHECK(b.navigate(srv.url("/page")));
+    const std::string got = console_until(b, "\nfinished complete\n");
+    size_t at = 0;
+    for (const char* line : {"\ntimer interactive\n", "\nimage interactive\n", "\nstate complete\n", "\nload true complete\n", "\nfetched complete\n"}) {
+        const size_t next = got.find(line, at);
+        CHECK(next != std::string::npos);
+        if (next == std::string::npos) std::fprintf(stderr, "not in this place: %s in:%s\n", line, got.c_str());
+        else at = next;
+    }
+    CHECK(line_in(got, "lazy complete") && line_in(got, "markup interactive"));
+}
+
+// In a window everything but the load event goes on while an image hangs
+void test_hanging_image() {
+    std::atomic<bool> let_go{false};
+    TestServer srv([&](const std::string& req) {
+        if (req.compare(0, 9, "GET /hang") != 0)
+            return html("<body><p id=p>text</p><img src=/hang.svg><script>let n = 0, frames = 0; const iv = setInterval(() => {"
+                        "if (++n === 5) { p.style.color = 'red'; const s = document.createElement('script'); s.textContent = 'console.log(\"script \" + document.readyState)'; document.body.append(s); }"
+                        "if (n === 20) { clearInterval(iv); console.log('ticks ' + (frames > 3) + ' ' + document.readyState); } }, 10);"
+                        "requestAnimationFrame(function f() { ++frames; requestAnimationFrame(f); });"
+                        "onload = () => console.log('load ' + n);</script>");
+        for (int i = 0; i < 1000 && !let_go; ++i) ::usleep(10000);
+        return http_ok("<svg xmlns='http://www.w3.org/2000/svg' width='7' height='5'></svg>", "Content-Type: image/svg+xml\r\n");
+    });
+    Browser b(800, 600, false);
+    if (!b.js_engine().available()) return;
+    b.set_progress_callback([](float, bool) {});
+    CHECK(b.navigate(srv.url("/page")));
+    const std::string before = console_until(b, "\nticks true interactive\n");
+    CHECK(line_in(before, "script interactive") && line_in(before, "ticks true interactive") && before.find("\nload ") == std::string::npos);
+    b.update();
+    const LayoutBox* box = b.layout_root()->find_box(b.document()->get_element_by_id("p"));
+    CHECK(box && !box->inline_runs.empty() && box->inline_runs[0].color.r == 255); // what the next picture shows
+    let_go = true;
+    CHECK(line_in(console_until(b, "\nload 20\n"), "load 20"));
+}
+
 // Ordinary subresources from another site
 void test_page_requests() {
     TestServer other([](const std::string& req) {
@@ -3564,6 +3619,8 @@ void run_net_tests() {
     test_script_removed_at_once();
     test_closed_shadow_root();
     test_media_src();
+    test_load_event_waits();
+    test_hanging_image();
     test_page_requests();
     test_page_navigations();
     test_location_assignment();
